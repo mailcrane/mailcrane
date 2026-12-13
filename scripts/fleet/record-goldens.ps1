@@ -1,0 +1,114 @@
+<#
+.SYNOPSIS
+Dispatches record-goldens.yml for a branch and prints the new run's id (#2090, rule 127).
+
+.DESCRIPTION
+`gh workflow run record-goldens.yml --ref <b> && sleep 5; gh run list ...` in one blocking call stalled dev1
+twice on 13 Dec (about 115 minutes in all): one gh call that never returned held the whole seat. This script
+puts a timeout on every gh call (a hung gh and its children are killed) and a deadline on the wait for the new
+run, and always ends.
+
+It reads the branch's recent record-goldens runs, dispatches, then polls the run list until a run id
+that wasn't there before appears. It prints `record-goldens: run <id> <url>` and exits 0.
+
+Exit codes: 0 the run id was printed; 1 a gh call failed or the arguments are wrong; 2 a gh call timed out or
+no new run appeared before the deadline (the message says which, and whether the dispatch may have gone through:
+check `gh run list --workflow record-goldens.yml --branch <b>` before dispatching again).
+
+.PARAMETER Pr
+The pull request number; its head branch is looked up.
+
+.PARAMETER Branch
+The branch to record on. Give -Pr or -Branch.
+
+.PARAMETER CallTimeoutSeconds
+The longest any one gh call may take. Default 60.
+
+.PARAMETER DeadlineSeconds
+The longest to wait for the new run to show up in the run list. Default 120.
+
+.PARAMETER PollSeconds
+Seconds between run-list polls. Default 5.
+
+.PARAMETER Gh
+The gh executable. Default: gh (a test swaps it).
+
+.EXAMPLE
+scripts/fleet/record-goldens.ps1 -Pr 2001
+#>
+param(
+    [int] $Pr,
+    [string] $Branch,
+    [int] $CallTimeoutSeconds = 60,
+    [int] $DeadlineSeconds = 120,
+    [int] $PollSeconds = 5,
+    [string] $Gh = 'gh',
+    [string] $Repo = 'mailcrane/mailcrane'
+)
+$ErrorActionPreference = 'Stop'
+$Workflow = 'record-goldens.yml'
+
+function Stop-Script([int] $Code, [string] $Message) {
+    # Not Write-Error: under Stop it throws and the exit after it never runs.
+    [Console]::Error.WriteLine("record-goldens: $Message")
+    exit $Code
+}
+
+# One gh call with a timeout. Returns @{ Code; Out; Err; TimedOut }. A call that runs over is killed with its
+# child processes (taskkill /T), so nothing keeps running behind a failed run.
+function Invoke-GhTimed([string[]] $GhArgs) {
+    $quoted = $GhArgs | ForEach-Object { if ($_ -match '[\s"]') { '"' + ($_ -replace '"', '\"') + '"' } else { $_ } }
+    $psi = New-Object Diagnostics.ProcessStartInfo
+    $psi.FileName = $Gh
+    $psi.Arguments = $quoted -join ' '
+    $psi.UseShellExecute = $false
+    $psi.RedirectStandardOutput = $true
+    $psi.RedirectStandardError = $true
+    $psi.CreateNoWindow = $true
+    $proc = [Diagnostics.Process]::Start($psi)
+    # Both streams are read asynchronously: a full pipe would hold the call, and ReadToEnd would wait past the timeout.
+    $out = $proc.StandardOutput.ReadToEndAsync()
+    $err = $proc.StandardError.ReadToEndAsync()
+    if (-not $proc.WaitForExit($CallTimeoutSeconds * 1000)) {
+        $null = & taskkill.exe /PID $proc.Id /T /F 2>&1
+        return @{ Code = -1; Out = ''; Err = ''; TimedOut = $true }
+    }
+    $proc.WaitForExit()
+    return @{ Code = $proc.ExitCode; Out = $out.Result; Err = $err.Result; TimedOut = $false }
+}
+
+function Invoke-GhOrStop([string[]] $GhArgs, [string] $What, [string] $MaybeDone = '') {
+    $r = Invoke-GhTimed $GhArgs
+    if ($r.TimedOut) { Stop-Script 2 "$What timed out after $CallTimeoutSeconds s. $MaybeDone".Trim() }
+    if ($r.Code -ne 0) { Stop-Script 1 "$What failed (gh exit $($r.Code)): $("$($r.Err)".Trim())" }
+    return "$($r.Out)"
+}
+
+function Get-RunIds([string] $Ref) {
+    $json = Invoke-GhOrStop @('run', 'list', '--repo', $Repo, '--workflow', $Workflow, '--branch', $Ref, '--event', 'workflow_dispatch', '--limit', '20', '--json', 'databaseId,url') 'listing the runs'
+    try { return @($json | ConvertFrom-Json | ForEach-Object { $_ }) } catch { Stop-Script 1 "gh's run list isn't JSON: $json" }
+}
+
+if (-not $Pr -and -not $Branch) { Stop-Script 1 'give -Pr <number> or -Branch <name>.' }
+if ($Pr -and -not $Branch) {
+    $json = Invoke-GhOrStop @('pr', 'view', "$Pr", '--repo', $Repo, '--json', 'headRefName') "reading PR #$Pr"
+    try { $Branch = "$(($json | ConvertFrom-Json).headRefName)" } catch { Stop-Script 1 "gh's PR view isn't JSON: $json" }
+    if (-not $Branch) { Stop-Script 1 "PR #$Pr has no head branch." }
+}
+if ($Branch -eq 'main') { Stop-Script 1 'record-goldens.yml refuses to run on main.' }
+
+$before = @(Get-RunIds $Branch | ForEach-Object { "$($_.databaseId)" })
+$null = Invoke-GhOrStop @('workflow', 'run', $Workflow, '--repo', $Repo, '--ref', $Branch) 'dispatching the workflow' 'It may still have started: look at the run list before dispatching again.'
+$deadline = [datetime]::UtcNow.AddSeconds($DeadlineSeconds)
+while ($true) {
+    $new = @(Get-RunIds $Branch | Where-Object { "$($_.databaseId)" -notin $before })
+    if ($new.Count -gt 0) {
+        $run = @($new | Sort-Object { [int64] $_.databaseId } -Descending)[0]
+        Write-Output "record-goldens: run $($run.databaseId) $($run.url)"
+        exit 0
+    }
+    if ([datetime]::UtcNow -ge $deadline) {
+        Stop-Script 2 "no new $Workflow run appeared for $Branch within $DeadlineSeconds s. The dispatch may still have gone through: check gh run list --workflow $Workflow --branch $Branch before dispatching again."
+    }
+    Start-Sleep -Seconds $PollSeconds
+}

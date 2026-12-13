@@ -45,6 +45,7 @@
   "qa-pass.test.ps1": 21,
   "qa-shots.test.ps1": 15,
   "queue-gate.test.ps1": 8,
+  "record-goldens.test.ps1": 51,
   "retro.test.ps1": 2,
   "review-clearance.test.ps1": 1,
   "review-comment-prefix.test.ps1": 4,
