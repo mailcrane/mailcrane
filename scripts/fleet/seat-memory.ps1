@@ -20,6 +20,12 @@ For the tests, -ProcessFile is a JSON list shaped like Win32_Process (ProcessId,
 CommandLine, WorkingSetSize), -FreeMB the free memory to assume, -StateFile the state file and -Now the
 time.
 
+Context (#1090): a seat's latest transcript (the newest <SessionRoot>/*mailcrane*/*.jsonl whose first records name
+`mailbot.<seat>`) says how many tokens its last turn read: input plus cache-read. Over -ContextTokens (300000)
+the seat is flagged RESTART as well, for the lead's next merge boundary: a context that big makes every turn
+cost its whole size again. -SessionRoot defaults to ~/.claude/projects; with -ProcessFile and no -SessionRoot
+(the tests) no transcript is read. A seat with no transcript just shows no context.
+
 Exit codes: 0 nothing to restart, 1 at least one seat flagged, 2 an error.
 
 .EXAMPLE
@@ -29,6 +35,8 @@ scripts/fleet/seat-memory.ps1
 param(
     [double] $ThresholdMB = 600,
     [double] $GrowthMBPerHour = 100,
+    [double] $ContextTokens = 300000,
+    [string] $SessionRoot,
     [string] $ProcessFile,
     [double] $FreeMB = -1,
     [string] $StateFile,
@@ -56,6 +64,36 @@ function Get-SeatProcesses($Processes) {
             mb = [math]::Round([double]$p.WorkingSetSize / 1MB, 0)
         }
     }
+}
+
+# The tokens a seat's latest turn read (input + cache read, #1090), from its newest transcript under $Root, or
+# $null when there is none. A seat's sessions share its name (every launch starts a new one), so the newest
+# by last write is the current one. The name is in the first records; the usage is in the last 2 MB.
+function Get-SeatContextTokens([string] $Root, [string] $Seat) {
+    if (-not $Root -or -not (Test-Path -LiteralPath $Root)) { return $null }
+    $needle = '"customTitle":"mailbot.' + $Seat + '"'
+    foreach ($dir in @(Get-ChildItem -LiteralPath $Root -Directory -Filter '*mailcrane*' -ErrorAction SilentlyContinue)) {
+        foreach ($f in @(Get-ChildItem -LiteralPath $dir.FullName -Filter '*.jsonl' -File -ErrorAction SilentlyContinue | Sort-Object LastWriteTimeUtc -Descending)) {
+            try {
+                $named = $false
+                foreach ($line in ([IO.File]::ReadLines($f.FullName) | Select-Object -First 40)) { if ($line.Contains($needle)) { $named = $true; break } }
+                if (-not $named) { continue }
+                $stream = [IO.File]::Open($f.FullName, 'Open', 'Read', 'ReadWrite')
+                try {
+                    $take = [int][Math]::Min($stream.Length, 2MB)
+                    $null = $stream.Seek(-$take, 'End')
+                    $buf = New-Object byte[] $take
+                    $got = $stream.Read($buf, 0, $take)
+                    $text = [Text.Encoding]::UTF8.GetString($buf, 0, $got)
+                } finally { $stream.Dispose() }
+                $m = [regex]::Matches($text, '"input_tokens":(\d+)[^}]*?"cache_read_input_tokens":(\d+)')
+                if ($m.Count -eq 0) { return $null }
+                $last = $m[$m.Count - 1]
+                return ([double]$last.Groups[1].Value + [double]$last.Groups[2].Value)
+            } catch { continue }
+        }
+    }
+    return $null
 }
 
 # The expected seats with no running process (#951), in -Expected's order.
@@ -145,6 +183,8 @@ $processList = Get-FleetProcessList $ProcessFile
 $seats = @(Get-SeatProcesses $processList | Sort-Object mb -Descending)
 $free = if ($FreeMB -ge 0) { $FreeMB } else { [math]::Round((Get-CimInstance Win32_OperatingSystem).FreePhysicalMemory / 1KB, 0) }
 
+# Transcripts: the default root when asked for no root and not under test (a process file is the tests').
+$root = if ($SessionRoot) { $SessionRoot } elseif (-not $ProcessFile) { Join-Path $HOME '.claude\projects' } else { $null }
 $flagged = 0
 $state = [ordered]@{}
 Write-Output ('seat-memory: {0:n0} MB free; restart over {1} MB or growing over {2} MB/h' -f $free, $ThresholdMB, $GrowthMBPerHour)
@@ -159,8 +199,14 @@ foreach ($s in $seats) {
     $why = @()
     if ($s.mb -gt $ThresholdMB) { $why += "over $ThresholdMB MB" }
     if ($null -ne $rate -and $rate -gt $GrowthMBPerHour) { $why += "growing over $GrowthMBPerHour MB/h" }
+    $ctx = Get-SeatContextTokens $root "$($s.seat)"
+    $ctxText = ''
+    if ($null -ne $ctx) {
+        $ctxText = '{0:n0}k tokens' -f [math]::Round($ctx / 1000, 0)
+        if ($ctx -gt $ContextTokens) { $why += ('context {0:n0}k tokens, over {1:n0}k' -f [math]::Round($ctx / 1000, 0), [math]::Round($ContextTokens / 1000, 0)) }
+    }
     $flag = if ($why.Count -gt 0) { $flagged++; "RESTART ($($why -join ', '))" } else { '' }
-    Write-Output ('  mailbot.{0,-8} {1,6:n0} MB  {2,-12} {3}' -f $s.seat, $s.mb, $growth, $flag).TrimEnd()
+    Write-Output ('  mailbot.{0,-8} {1,6:n0} MB  {2,-12} {3,-13} {4}' -f $s.seat, $s.mb, $growth, $ctxText, $flag).TrimEnd()
     $state["$($s.seat)"] = [ordered]@{ mb = $s.mb; time = $time.ToString('o') }
 }
 if ($seats.Count -eq 0) { Write-Output '  no fleet seats running' }

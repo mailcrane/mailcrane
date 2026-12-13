@@ -56,7 +56,7 @@
   "review-comment-prefix.test.ps1": 4,
   "run-fleet-tests.test.ps1": 108,
   "schedule-kick.test.ps1": 17,
-  "seat-memory.test.ps1": 4,
+  "seat-memory.test.ps1": 8,
   "spec-lint.test.ps1": 12,
   "spec-refs.test.ps1": 4,
   "start-fleet.test.ps1": 40,
