@@ -62,7 +62,7 @@ $taps = @($r.Log | Where-Object { $_ -match 'input tap' } | ForEach-Object { ($_
 Check (($taps -join '|') -eq '100 120|100 220|100 320|100 420|100 520|100 720|100 820|100 1020|100 1120|100 1220') "it taps each label's centre, IMAP fields first, SMTP last (got $($taps -join '|'))"
 $typed = @($r.Log | Where-Object { $_ -match 'input text' } | ForEach-Object { ($_ -replace '^.*input text ', '').Trim() })
 Check (($typed -join '|') -eq 'test@example.org|127.0.0.1|1993|127.0.0.1|1465|test@example.org|password') "it types the email, IMAP and SMTP host and SSL/TLS port from docs/dev-mail.md, the user name and the password (got $($typed -join '|'))"
-Check ($r.Out -cnotmatch 'password') 'the password is not printed (it is masked, and text-env names only the variable)'
+Check ($r.Out -cnotmatch 'password') 'the password is not printed (text-env names only the variable)'
 
 $r = Run @('-Serial', $S, '-Account', 'test2')
 CheckRun $r ($r.Code -eq 0 -and ($r.Log -join "`n") -match 'input text test2@example.org') 'test2 adds the second account'

@@ -17,6 +17,14 @@ The flow file has one step per line; blank lines and lines starting with # are i
                                The match is the WHOLE text or content description of one node, case-sensitive:
                                "Reply" does not match "noreply@example.com" or "reply". A timeout fails the
                                step (and says so when uiautomator never got an idle screen). It never costs a turn.
+  tap-text "<text>" [seconds] [first|last]
+                               polls like wait-text, then taps the centre of the node whose text or content-desc is
+                               the whole text (the first such node on screen, or the last with "last"; default wait
+                               10 s). Fails with a clear message when the text never shows or its node has no bounds (#722).
+  clear                        empties the focused text field (End, then 64 Delete presses)
+  text-env <NAME>              types the value of the environment variable NAME (a secret stays out of the flow
+                               file and out of every message: only the name is printed); it takes the same
+                               characters as text, and fails when NAME is unset or has others
   shot <name>                  one screenshot, <name>.png
   shots <name>                 light, dark and large text (font_scale 1.3): <name>-light.png, -dark.png,
                                -large.png; light and 1.0 are put back afterwards, even after a failure.
@@ -60,7 +68,7 @@ foreach ($raw in (Get-Content -LiteralPath $Flow -Encoding UTF8)) {
     $name = ($line -split '\s+', 2)[0]
     $rest = if ($line.Length -gt $name.Length) { $line.Substring($name.Length).Trim() } else { '' }
     # Doubled spaces and tabs outside quotes are one space (so aligned columns still parse).
-    if ($name -ne 'wait-text') { $rest = $rest -replace '\s+', ' ' }
+    if ($name -notin 'wait-text', 'tap-text') { $rest = $rest -replace '\s+', ' ' }
     $arg = $null
     switch ($name) {
         'tap' { if ($rest -notmatch '^\d+ \d+$') { $bad = 'tap needs <x> <y>' } else { $arg = $rest -split ' ' } }
@@ -72,6 +80,12 @@ foreach ($raw in (Get-Content -LiteralPath $Flow -Encoding UTF8)) {
             if ($rest -notmatch '^"([^"]+)"(?: (\d{1,3}))?$') { $bad = 'wait-text needs "<text>" [seconds]' }
             else { $arg = @($Matches[1], $(if ($Matches[2]) { [int]$Matches[2] } else { 20 })) }
         }
+        'tap-text' {
+            if ($rest -notmatch '^"([^"]+)"(?: (\d{1,3}))?(?: (first|last))?$') { $bad = 'tap-text needs "<text>" [seconds] [first|last]' }
+            else { $arg = @($Matches[1], $(if ($Matches[2]) { [int]$Matches[2] } else { 10 }), $(if ($Matches[3]) { $Matches[3] } else { 'first' })) }
+        }
+        'clear' { if ($rest) { $bad = 'clear takes no argument' } else { $arg = '' } }
+        'text-env' { if ($rest -cnotmatch '^[A-Z][A-Z0-9_]{0,63}$') { $bad = 'text-env needs the NAME of an environment variable (capitals, digits, _)' } else { $arg = $rest } }
         { $_ -in 'shot', 'shots' } { if ($rest -notmatch '^[A-Za-z0-9_-]+$') { $bad = "$name needs a plain name" } else { $arg = $rest } }
         default { $bad = "unknown step '$name'" }
     }
@@ -118,6 +132,43 @@ function Save-Shot([string] $Name) {
     Write-Output $file
     $script:shotCount++
 }
+# The bounds of the node whose text or content-desc is the whole text, as @(x1, y1, x2, y2), from a uiautomator dump:
+# the first such node, or the last. $null when there is none, or its node has no bounds="[x1,y1][x2,y2]".
+function Get-NodeBounds([string] $Dump, [string] $Text, [string] $Which) {
+    $android = $Text.Replace('&', '&amp;').Replace('<', '&lt;').Replace('>', '&gt;').Replace('"', '&quot;')
+    $needles = @($android, [Security.SecurityElement]::Escape($Text), $Text, ($Text -replace "'", '&apos;')) | Select-Object -Unique
+    $found = @()
+    foreach ($m in [regex]::Matches($Dump, '<node\b[^>]*>')) {
+        foreach ($needle in $needles) {
+            if ($m.Value -cmatch ('(?:^|\s)(?:text|content-desc)="' + [regex]::Escape($needle) + '"')) {
+                if ($m.Value -match 'bounds="\[(\d+),(\d+)\]\[(\d+),(\d+)\]"') { $found += , @([int]$Matches[1], [int]$Matches[2], [int]$Matches[3], [int]$Matches[4]) } else { $found += , $null }
+                break
+            }
+        }
+    }
+    if ($found.Count -eq 0) { return $null }
+    if ($Which -eq 'last') { return $found[-1] }
+    return $found[0]
+}
+function Tap-Text([string] $Text, [int] $Seconds, [string] $Which) {
+    $deadline = [DateTime]::UtcNow.AddSeconds($Seconds)
+    $idleError = $false
+    $noBounds = $false
+    do {
+        $dump = (Invoke-Adb $Serial @('shell', 'uiautomator', 'dump', '/dev/tty') -KeepErr).Out
+        if ($dump -match 'could not get idle state') { $idleError = $true }
+        $b = Get-NodeBounds $dump $Text $Which
+        if ($null -ne $b -and $b.Count -eq 4) {
+            Invoke-Step @('shell', 'input', 'tap', [string][int](($b[0] + $b[2]) / 2), [string][int](($b[1] + $b[3]) / 2))
+            return
+        }
+        if ($null -ne $b) { $noBounds = $true }
+        if ($dump -cmatch ('(?:text|content-desc)="' + [regex]::Escape($Text) + '"') -and $dump -notmatch 'bounds="') { $noBounds = $true }
+        Start-Sleep -Milliseconds $pollMs
+    } while ([DateTime]::UtcNow -lt $deadline)
+    $why = if ($noBounds) { " (a node has that text but no bounds to tap)" } elseif ($idleError) { " (uiautomator said 'could not get idle state': the screen never went idle; wait for it to stop first)" } else { '' }
+    throw "timeout after $Seconds s: no node with the text '$Text' to tap$why"
+}
 function Wait-Text([string] $Text, [int] $Seconds) {
     # The whole attribute value must equal the text, case-sensitively. Forms tried: Android's own escaping
     # (& < > " only, an apostrophe stays), the .NET one (also &apos;), the plain text, and &apos; alone.
@@ -148,6 +199,13 @@ try {
                 'key' { $k = $s.Arg.ToUpperInvariant(); if (-not $k.StartsWith('KEYCODE_')) { $k = "KEYCODE_$k" }; Invoke-Step @('shell', 'input', 'keyevent', $k) }
                 'sleep' { Start-Sleep -Milliseconds ([int]($s.Arg * 1000)) }
                 'wait-text' { Wait-Text $s.Arg[0] $s.Arg[1] }
+                'tap-text' { Tap-Text $s.Arg[0] $s.Arg[1] $s.Arg[2] }
+                'clear' { Invoke-Step (@('shell', 'input', 'keyevent', 'KEYCODE_MOVE_END') + @(1..64 | ForEach-Object { 'KEYCODE_DEL' })) }
+                'text-env' {
+                    $v = [Environment]::GetEnvironmentVariable($s.Arg)
+                    if (-not $v -or $v -notmatch '^[A-Za-z0-9@._-]+$') { throw "environment variable $($s.Arg) is unset, or holds characters text can't type" }
+                    Invoke-Step @('shell', 'input', 'text', $v)
+                }
                 'shot' { Save-Shot $s.Arg }
                 'shots' {
                     $touchedLook = $true

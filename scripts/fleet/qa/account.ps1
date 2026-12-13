@@ -39,6 +39,10 @@ $imap = @((Get-Row 'IMAP server'))
 $smtp = @((Get-Row 'SMTP server'))
 if (-not $email -or -not $password -or $imap.Count -lt 2 -or $smtp.Count -lt 2) { Write-Output 'qa/account: could not read the account from docs/dev-mail.md'; exit 1 }
 $imapHost = $imap[0]; $imapPort = $imap[1]; $smtpHost = $smtp[0]; $smtpPort = $smtp[1]
+# qa-flow's text step takes only these characters: a row that holds others is named here, not left to a parse error.
+foreach ($v in @(@{ N = 'email'; V = $email }, @{ N = 'password'; V = $password }, @{ N = 'IMAP server'; V = $imapHost }, @{ N = 'IMAP port'; V = $imapPort }, @{ N = 'SMTP server'; V = $smtpHost }, @{ N = 'SMTP port'; V = $smtpPort })) {
+    if ($v.V -notmatch '^[A-Za-z0-9@._-]+$') { Write-Output "qa/account: the $($v.N) in docs/dev-mail.md holds characters the text step cannot type"; exit 1 }
+}
 
 if (-not (Test-Foreground $Serial)) {
     # monkey's launcher intent starts the debug app's own launcher activity; nothing else is named.
@@ -80,7 +84,9 @@ wait-text "Inbox" 60
 $tmp = Join-Path ([IO.Path]::GetTempPath()) "qa-account-$PID.flow"
 Set-Content -LiteralPath $tmp -Encoding ascii -Value $flow
 $env:QA_ACCOUNT_PASSWORD = $password
+$oldFlowAdb = $env:QA_FLOW_ADB
 $env:QA_FLOW_ADB = $adbExe
+$ErrorActionPreference = 'Continue'   # stderr of the child must not become a terminating error
 try {
     $out = & powershell -NoProfile -NonInteractive -ExecutionPolicy Bypass -File (Join-Path $PSScriptRoot '..\qa-flow.ps1') -Flow $tmp -Serial $Serial 2>&1
     $code = $LASTEXITCODE
@@ -88,10 +94,11 @@ try {
 finally {
     Remove-Item -LiteralPath $tmp -Force -ErrorAction SilentlyContinue
     Remove-Item Env:QA_ACCOUNT_PASSWORD -ErrorAction SilentlyContinue
+    if ($null -eq $oldFlowAdb) { Remove-Item Env:QA_FLOW_ADB -ErrorAction SilentlyContinue } else { $env:QA_FLOW_ADB = $oldFlowAdb }
 }
-# Whatever the flow printed, never the password (it would only appear if a step echoed it).
-$text = (@($out) -join "`n").Replace($password, '***')
-Write-Output $text
+# text-env prints only the variable name, so the password is never in the output; nothing is masked, so a
+# message that has the word in it stays readable.
+Write-Output ((@($out | ForEach-Object { "$_" })) -join "`n")
 if ($code -ne 0) { Write-Output "qa/account: failed (qa-flow exit $code) for $email on $Serial"; exit 1 }
 Write-Output "qa/account: $email added on $Serial"
 exit 0
