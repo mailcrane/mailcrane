@@ -1123,6 +1123,11 @@ impl Depth {
             let Some(closer) = tag_end(bytes, closer_name_end) else {
                 return ControlFlow::Continue(());
             };
+            // html5ever pops the element, from the top; ammonia sees no tag,
+            // but the tokenizer and tree builder do, so it counts (#2162
+            // self-review).
+            self.work.tags = self.work.tags.saturating_add(1);
+            self.stop_if_over()?;
             self.read_attrs(&closer, false)?;
             i = closer.end;
         }
@@ -1191,7 +1196,8 @@ impl Depth {
 
     /// Whether html5ever may walk the stack of open elements at the tag
     /// `name` (#2162). It doesn't only for a few tags, and only while the
-    /// model is plainly html5ever's in-body state: no formatting element
+    /// model is plainly html5ever's in-body state (or in a cell or a
+    /// caption, which hand them to it): no formatting element
     /// open (its reconstruct points walk down to the innermost one on the
     /// list), none pending or removed, nothing inert or foreign, no tags
     /// counted from text. Then a `<br>`, a `<span>` or an `<img>` adds an
@@ -1214,7 +1220,9 @@ impl Depth {
             && self.in_text == 0
             && !self.not_yet
             && self.class.get(FORMATTING).is_none_or(Vec::is_empty)
-            && self.mode() == Mode::Body;
+            // In a cell or a caption html5ever hands these tags to the
+            // in-body rules after matching their names (#2162 self-review).
+            && matches!(self.mode(), Mode::Body | Mode::Cell | Mode::Caption);
         if !plain {
             return true;
         }
@@ -3304,6 +3312,8 @@ mod tests {
             ("<FORM><IMG>", 3 + 4),
             // `</form>` clears the pointer.
             ("<form></form><img>", 3 + 4),
+            // A raw-text element's end tag walks nothing.
+            ("<title></title><textarea></textarea>", 3 + 3),
         ] {
             let html = format!("{divs}{tail}");
             assert_eq!(walk_work(&html), 3 + walk, "{tail}");
@@ -3342,6 +3352,14 @@ mod tests {
         let cdata_form = "<div><svg><![CDATA[<form>]]></svg><img>";
         let before_img = walk_work("<div><svg><![CDATA[<form>]]></svg>");
         assert!(walk_work(cdata_form) > before_img);
+        // A raw-text element's end tag is a tag too.
+        assert_eq!(work_classes("<title></title>").tags, 2);
+        // In a cell, as in body, a `<br>` or a `<span>` walks nothing.
+        let cell = "<table><tr><td>";
+        assert_eq!(
+            walk_work(&format!("{cell}<br><span></span>")),
+            walk_work(cell)
+        );
         let reopened = work_classes("<p><b x=1><i></p>x");
         assert_eq!((reopened.copies, reopened.attr_pairs), (192, 0));
     }
