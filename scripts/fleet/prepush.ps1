@@ -126,11 +126,11 @@ if ($workflow.Count -gt 0) {
 }
 
 # A fleet test the branch adds needs its entry in test-times.json, and the shard plan must fit CI's limit (#2092): CI's
-# fleet job fails otherwise. Only the plan runs, no test. -Shards is the one ci.yml gives run-fleet-tests.ps1 (3 if it
+# fleet job fails otherwise. Only the plan runs, no test. -Shards is the one ci.yml gives run-fleet-tests.ps1 (4 if it
 # can't be read).
 $fleetTests = @($changed | Where-Object { $_ -match '^scripts/fleet/[^/]+\.test\.ps1$' -or $_ -eq 'scripts/fleet/test-times.json' })
 if ($fleetTests.Count -gt 0) {
-    $shards = 3
+    $shards = 4
     $ciYml = Join-Path $root '.github/workflows/ci.yml'
     if (Test-Path -LiteralPath $ciYml) {
         $m = [regex]::Match((Get-Content -Raw -LiteralPath $ciYml), 'run-fleet-tests\.ps1[^\r\n]*-Shards (\d+)')

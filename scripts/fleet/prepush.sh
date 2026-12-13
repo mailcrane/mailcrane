@@ -212,7 +212,7 @@ if [ -n "$fleet_tests" ]; then
     else
         shards=$(sed -n 's/.*run-fleet-tests\.ps1.* -Shards \([0-9][0-9]*\).*/\1/p' .github/workflows/ci.yml 2>/dev/null | head -n 1)
         new_tests=$(printf '%s\n' "$fleet_tests" | grep -E '\.test\.ps1$' | sed 's|.*/||' | paste -sd, - || true)
-        "$ps" -NoProfile -ExecutionPolicy Bypass -File "$(cd "$(dirname "$0")" && pwd)/run-fleet-tests.ps1" -CheckTimes -Dir "$root/scripts/fleet" -Shards "${shards:-3}" -Files "$new_tests" || failed=1
+        "$ps" -NoProfile -ExecutionPolicy Bypass -File "$(cd "$(dirname "$0")" && pwd)/run-fleet-tests.ps1" -CheckTimes -Dir "$root/scripts/fleet" -Shards "${shards:-4}" -Files "$new_tests" || failed=1
     fi
 fi
 if [ -z "$kotlin" ] && [ -z "$rust" ]; then

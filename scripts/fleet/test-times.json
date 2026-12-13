@@ -39,7 +39,7 @@
   "prepush-actionlint.test.ps1": 7,
   "prepush-clippy.test.ps1": 7,
   "prepush-queue.test.ps1": 12,
-  "prepush-times.test.ps1": 18,
+  "prepush-times.test.ps1": 10,
   "project-sync.test.ps1": 9,
   "qa-batch.test.ps1": 150,
   "qa-flow.test.ps1": 40,
