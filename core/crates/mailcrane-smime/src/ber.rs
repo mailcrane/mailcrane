@@ -12,8 +12,14 @@
 //! Content that was already DER comes out byte for byte the same, so a SET OF (signed attributes
 //! in particular, whose exact bytes a signature covers) is never reordered. Sizes, nesting depth
 //! and the number of elements are capped before and while reading, each with its own error.
+//!
+//! A PKCS#12 file's key bag can pass through here in the clear, so every buffer that holds
+//! contents is a [`Buf`]: sized once from lengths worked out first, never grown (growing frees the
+//! old copy unwiped), and zeroised on drop, on the error path too (#2147). The result is
+//! [`Zeroizing`] for the same reason.
 
 use thiserror::Error;
+use zeroize::{Zeroize, Zeroizing};
 
 /// The most elements (tag-length-value triples) one input may hold.
 pub const MAX_BER_ELEMENTS: usize = 200_000;
@@ -83,7 +89,7 @@ pub enum BerError {
 }
 
 /// Rewrites one BER element as DER. See the module documentation.
-pub fn to_der(input: &[u8], limits: &Limits) -> Result<Vec<u8>, BerError> {
+pub fn to_der(input: &[u8], limits: &Limits) -> Result<Zeroizing<Vec<u8>>, BerError> {
     if input.len() > limits.max_bytes {
         return Err(BerError::TooLarge);
     }
@@ -97,9 +103,42 @@ pub fn to_der(input: &[u8], limits: &Limits) -> Result<Vec<u8>, BerError> {
     if state.pos != input.len() {
         return Err(BerError::TrailingData);
     }
-    let mut out = Vec::new();
+    let mut out = Buf::sized(element.encoded_len(), limits.max_bytes)?;
     element.write(&mut out, limits.max_bytes)?;
-    Ok(out)
+    Ok(Zeroizing::new(std::mem::take(&mut out.0)))
+}
+
+/// A buffer that may hold key bytes (#2147). It is made at its final size and never grows, since
+/// a `Vec` that grows frees its old copy without wiping it, and it is zeroised when dropped.
+struct Buf(Vec<u8>);
+
+impl Buf {
+    /// An empty buffer for `size` bytes, refused past `max` (or on overflow, `None`).
+    fn sized(size: Option<usize>, max: usize) -> Result<Self, BerError> {
+        let size = size.filter(|n| *n <= max).ok_or(BerError::TooLarge)?;
+        #[cfg(test)]
+        tracking::made();
+        Ok(Self(Vec::with_capacity(size)))
+    }
+
+    /// Appends `bytes`. Every size is worked out before a buffer is made, so this never needs
+    /// more room; if it ever did, it fails rather than grow.
+    fn put(&mut self, bytes: &[u8]) -> Result<(), BerError> {
+        if self.0.capacity() - self.0.len() < bytes.len() {
+            return Err(BerError::TooLarge);
+        }
+        self.0.extend_from_slice(bytes);
+        Ok(())
+    }
+}
+
+impl Drop for Buf {
+    fn drop(&mut self) {
+        #[cfg(test)]
+        tracking::dropped(self.0.len() == self.0.capacity());
+        // `Vec::zeroize` wipes the whole allocation, spare capacity included.
+        self.0.zeroize();
+    }
 }
 
 /// One element read from the input, ready to be written as DER.
@@ -107,26 +146,30 @@ struct Element {
     /// The identifier octets as read, with the constructed bit cleared for a flattened string.
     tag: Vec<u8>,
     /// The DER contents (already including the children's own headers).
-    contents: Vec<u8>,
+    contents: Buf,
 }
 
 impl Element {
-    fn write(&self, out: &mut Vec<u8>, max: usize) -> Result<(), BerError> {
-        let len = encode_length(self.contents.len());
-        let total = self
-            .tag
+    /// The size of this element written as DER: tag, length and contents.
+    fn encoded_len(&self) -> Option<usize> {
+        self.tag
             .len()
-            .checked_add(len.len())
-            .and_then(|n| n.checked_add(self.contents.len()))
-            .and_then(|n| n.checked_add(out.len()))
+            .checked_add(encode_length(self.contents.0.len()).len())
+            .and_then(|n| n.checked_add(self.contents.0.len()))
+    }
+
+    fn write(&self, out: &mut Buf, max: usize) -> Result<(), BerError> {
+        let len = encode_length(self.contents.0.len());
+        let total = self
+            .encoded_len()
+            .and_then(|n| n.checked_add(out.0.len()))
             .ok_or(BerError::TooLarge)?;
         if total > max {
             return Err(BerError::TooLarge);
         }
-        out.extend_from_slice(&self.tag);
-        out.extend_from_slice(&len);
-        out.extend_from_slice(&self.contents);
-        Ok(())
+        out.put(&self.tag)?;
+        out.put(&len)?;
+        out.put(&self.contents.0)
     }
 }
 
@@ -244,12 +287,11 @@ impl State<'_> {
                 return Err(BerError::BadLength);
             };
             let end = self.pos.checked_add(len).ok_or(BerError::Truncated)?;
-            let contents = self.input.get(self.pos..end).ok_or(BerError::Truncated)?;
+            let read = self.input.get(self.pos..end).ok_or(BerError::Truncated)?;
             self.pos = end;
-            return Ok(Element {
-                tag,
-                contents: contents.to_vec(),
-            });
+            let mut contents = Buf::sized(Some(read.len()), self.limits.max_bytes)?;
+            contents.put(read)?;
+            return Ok(Element { tag, contents });
         }
         if depth >= self.limits.max_depth {
             return Err(BerError::TooDeep);
@@ -259,7 +301,7 @@ impl State<'_> {
         let number = first & 0x1f;
         if universal && is_universal_string(number) {
             // X.690 §8.7.3 / §10.2: a constructed string is written as one primitive string.
-            let contents = flatten(number, children)?;
+            let contents = flatten(number, children, self.limits.max_bytes)?;
             if let Some(t) = tag.first_mut() {
                 *t &= !0x20;
             }
@@ -276,7 +318,10 @@ impl State<'_> {
         if sorted && children.len() > MAX_SET_ELEMENTS {
             return Err(BerError::TooManyElements);
         }
-        let mut contents = Vec::new();
+        let size = children.iter().try_fold(0usize, |n, c| {
+            c.encoded_len().and_then(|l| n.checked_add(l))
+        });
+        let mut contents = Buf::sized(size, self.limits.max_bytes)?;
         for child in &children {
             child.write(&mut contents, self.limits.max_bytes)?;
         }
@@ -317,9 +362,16 @@ impl State<'_> {
 /// Joins the pieces of a constructed string. Each piece must be the same universal type (itself
 /// already flattened, so primitive). For a BIT STRING every piece but the last has no unused bits
 /// (X.690 §8.6.4).
-fn flatten(number: u8, pieces: Vec<Element>) -> Result<Vec<u8>, BerError> {
+fn flatten(number: u8, pieces: Vec<Element>, max: usize) -> Result<Buf, BerError> {
     let count = pieces.len();
-    let mut out = Vec::new();
+    // A BIT STRING's first byte, its unused-bits count, is written once the last piece is read;
+    // each piece's own count byte is dropped.
+    let lead = usize::from(number == 3);
+    let size = pieces.iter().try_fold(lead, |n, p| {
+        n.checked_add(p.contents.0.len().saturating_sub(lead))
+    });
+    let mut out = Buf::sized(size, max)?;
+    out.put(&[0][..lead])?;
     let mut unused = 0u8;
     for (i, piece) in pieces.into_iter().enumerate() {
         // X.690 §8.23.5: the pieces of a constructed restricted character string are OCTET
@@ -330,20 +382,52 @@ fn flatten(number: u8, pieces: Vec<Element>) -> Result<Vec<u8>, BerError> {
             return Err(BerError::BadString);
         }
         if number == 3 {
-            let (&bits, rest) = piece.contents.split_first().ok_or(BerError::BadString)?;
+            let (&bits, rest) = piece.contents.0.split_first().ok_or(BerError::BadString)?;
             if bits > 7 || (bits != 0 && i + 1 != count) || (bits != 0 && rest.is_empty()) {
                 return Err(BerError::BadString);
             }
             unused = bits;
-            out.extend_from_slice(rest);
+            out.put(rest)?;
         } else {
-            out.extend_from_slice(&piece.contents);
+            out.put(&piece.contents.0)?;
         }
     }
-    if number == 3 {
-        out.insert(0, unused);
+    if let Some(first) = out.0.first_mut().filter(|_| number == 3) {
+        *first = unused;
     }
     Ok(out)
+}
+
+/// Counts, per thread, the buffers made and dropped, so a test can check each one was wiped.
+#[cfg(test)]
+mod tracking {
+    use std::cell::Cell;
+
+    thread_local! {
+        static MADE: Cell<usize> = const { Cell::new(0) };
+        static DROPPED: Cell<usize> = const { Cell::new(0) };
+        static NOT_FULL: Cell<usize> = const { Cell::new(0) };
+    }
+
+    pub(super) fn made() {
+        MADE.with(|n| n.set(n.get() + 1));
+    }
+
+    pub(super) fn dropped(full: bool) {
+        DROPPED.with(|n| n.set(n.get() + 1));
+        if !full {
+            NOT_FULL.with(|n| n.set(n.get() + 1));
+        }
+    }
+
+    /// (made, dropped, dropped before they were filled) on this thread so far.
+    pub(super) fn counts() -> (usize, usize, usize) {
+        (
+            MADE.with(Cell::get),
+            DROPPED.with(Cell::get),
+            NOT_FULL.with(Cell::get),
+        )
+    }
 }
 
 #[cfg(test)]
@@ -351,7 +435,7 @@ mod tests {
     use super::*;
 
     fn der(input: &[u8]) -> Result<Vec<u8>, BerError> {
-        to_der(input, &Limits::new(1 << 20))
+        to_der(input, &Limits::new(1 << 20)).map(|d| d.to_vec())
     }
 
     #[test]
@@ -534,6 +618,64 @@ mod tests {
             Err(BerError::BadString)
         );
         Ok(())
+    }
+
+    /// A BER keyBag-like value: an indefinite SEQUENCE holding a version, a constructed OCTET
+    /// STRING whose pieces join to `KEY` (as a streamed PKCS#8 key would), and a BIT STRING in two
+    /// pieces. `cut` drops that many bytes from the end, for the error path.
+    fn streamed_key(cut: usize) -> Vec<u8> {
+        let mut input = vec![0x30, 0x80, 0x02, 0x01, 0x00, 0x24, 0x80];
+        for piece in KEY.chunks(5) {
+            input.extend_from_slice(&[0x04, piece.len() as u8]);
+            input.extend_from_slice(piece);
+        }
+        input.extend_from_slice(&[0x00, 0x00, 0x23, 0x80, 0x03, 0x02, 0x00, 0xaa]);
+        input.extend_from_slice(&[0x03, 0x02, 0x04, 0xf0, 0x00, 0x00, 0x00, 0x00]);
+        input.truncate(input.len() - cut);
+        input
+    }
+
+    const KEY: &[u8] = b"private-key-bytes-in-the-clear";
+
+    #[test]
+    fn every_buffer_is_sized_once_and_wiped() -> Result<(), BerError> {
+        // #2147: each buffer is made at its final size (none dropped part-filled, so none grew and
+        // left an unwiped copy behind) and every one made is dropped, which wipes it.
+        let before = tracking::counts();
+        let out = to_der(&streamed_key(0), &Limits::new(1 << 20))?;
+        assert!(out.windows(KEY.len()).any(|w| w == KEY));
+        assert_eq!(out.len(), out.capacity());
+        drop(out);
+        let (made, dropped, not_full) = tracking::counts();
+        assert!(
+            made - before.0 > 5,
+            "the input has nested and flattened elements"
+        );
+        assert_eq!(
+            made - before.0,
+            dropped - before.1,
+            "a buffer was never dropped"
+        );
+        assert_eq!(
+            not_full, before.2,
+            "a buffer was dropped before it was filled"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn buffers_are_wiped_when_the_input_is_refused() {
+        // #2147: an error part-way through drops (and so wipes) what was already read.
+        for cut in [1, 2, 9] {
+            let before = tracking::counts();
+            assert!(
+                to_der(&streamed_key(cut), &Limits::new(1 << 20)).is_err(),
+                "cut {cut}"
+            );
+            let (made, dropped, _) = tracking::counts();
+            assert!(made > before.0, "cut {cut}: the key's pieces were read");
+            assert_eq!(made - before.0, dropped - before.1, "cut {cut}");
+        }
     }
 
     impl Limits {
