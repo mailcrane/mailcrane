@@ -48,6 +48,7 @@ function Test-TurnsFleetOn([string] $File) {
 # The paths each test reads: literals joined to the repo root.
 $paths = @{}
 $self = Split-Path $PSCommandPath -Leaf
+$repoTop = Split-Path (Split-Path $PSScriptRoot -Parent) -Parent
 foreach ($t in Get-ChildItem -LiteralPath $PSScriptRoot -Filter '*.test.ps1') {
     if ($t.Name -eq $self) { continue }
     $text = [IO.File]::ReadAllText($t.FullName)
@@ -67,6 +68,8 @@ foreach ($t in Get-ChildItem -LiteralPath $PSScriptRoot -Filter '*.test.ps1') {
     foreach ($f in $found) {
         $rel = ($f -replace '\\', '/').Trim('/')
         if ($rel -eq 'scripts/fleet' -or $rel.StartsWith('scripts/fleet/')) { continue }
+        # Not in the repository: a fake the test makes (emu.test.ps1's `..\..\adb.cmd` under its scratch folder).
+        if (-not (Test-Path -LiteralPath (Join-Path $repoTop $rel))) { continue }
         if (-not $paths.ContainsKey($rel)) { $paths[$rel] = @() }
         $paths[$rel] += $t.Name
     }
