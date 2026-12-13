@@ -14,6 +14,9 @@ on a commit nobody had reviewed for 26 s (#743). So this script:
    thread is named (path:line, its link, and the first 60 characters of its first comment on one line,
    with any @ dropped so nothing is mentioned). Over 100 threads, or a read that fails, also refuses:
    it never clears on a read it couldn't make;
+1c. refuses a head whose clippy prepush skipped (a `<!-- prepush:clippy-skipped <full sha> -->` comment for
+   that exact SHA from the fleet account, #2130) until CI's `lint` check run on it has concluded success or
+   skipped;
 2. sets the status on that full SHA, never on "the head", with the SHA in its description;
 3. reads the head again: if it moved meanwhile, it takes the label off, says so and exits 2. The status
    stays on the reviewed commit, where it's true; auto-queue and merge.ps1 read the head's own statuses
@@ -167,6 +170,44 @@ if ($unresolved -is [string]) { Exit-Refused $unresolved }
 if (@($unresolved).Count -gt 0) {
     $lines = @($unresolved | ForEach-Object { "  - $_" })
     Exit-Refused ("$(@($unresolved).Count) review thread(s) are unresolved; resolve or answer them first:`n" + ($lines -join "`n"))
+}
+
+# #2130: prepush skipped clippy on this head (MAILCRANE_PREPUSH_SKIP_CLIPPY=1), so it waits for CI's lint job.
+# Only the exact marker for this full SHA, on a line of its own, counts, and only from the fleet account (`gh api
+# user`, the account prepush posts it with): comment text is anyone's to write on this public repository (rule 96),
+# and an outsider's marker could hold any head. Each comment comes back as one JSON line, [login, body]. The jq
+# strings carry no double quotes, which Windows PowerShell 5.1 strips from a native argument (#811). The read is
+# retried once, as the other gh steps are: it now gates every clearance.
+$rows = Invoke-Retried { Invoke-Gh @('api', '--paginate', "repos/$Repo/issues/$Pr/comments", '--jq', '.[] | [.user.login, .body] | tojson') }
+if ($null -eq $rows) { Exit-Error "#$Pr's comments couldn't be read, so a clippy skip on $short can't be ruled out" }
+$marker = "<!-- prepush:clippy-skipped $head -->"
+$markedBy = @(foreach ($row in @("$rows" -split "`r?`n" | Where-Object { $_.Trim() })) {
+        $pair = ConvertFrom-Json $row  # one object, the array itself: @() would wrap it
+        if (@("$($pair[1])" -split "`r?`n" | Where-Object { $_.Trim() -ceq $marker }).Count -gt 0) { "$($pair[0])" }
+    })
+$me = ''
+if ($markedBy.Count -gt 0) {
+    $me = Invoke-Retried { Invoke-Gh @('api', 'user', '--jq', '.login') }
+    if (-not "$me".Trim()) { Exit-Error "the fleet account couldn't be read, so the clippy-skip marker on $short can't be checked" }
+    $me = "$me".Trim()
+}
+if (@($markedBy | Where-Object { $_ -eq $me }).Count -gt 0) {
+    # The newest lint run on the head decides; a missing, queued or running one isn't green. `skipped` is, but
+    # only after a `changes` job that succeeded: it skips lint when the PR's diff has no code, so there's nothing
+    # for clippy to have missed. lint `needs: changes`, so a failed, cancelled or timed-out `changes` skips it
+    # too, and then lint never ran.
+    $conclusion = '.check_runs | sort_by(.started_at) | last | .conclusion // empty'
+    $lint = Invoke-Gh @('api', "repos/$Repo/commits/$head/check-runs?check_name=lint&per_page=100", '--jq', $conclusion)
+    if ($null -eq $lint) { Exit-Error "the lint check on $short couldn't be read" }
+    $lint = "$lint".Trim()
+    if ($lint -eq 'skipped') {
+        $changes = Invoke-Gh @('api', "repos/$Repo/commits/$head/check-runs?check_name=changes&per_page=100", '--jq', $conclusion)
+        if ($null -eq $changes) { Exit-Error "the changes check on $short couldn't be read" }
+        if ("$changes".Trim() -ne 'success') { $lint = "skipped after changes $("$changes".Trim())" }
+    }
+    if ($lint -notin @('success', 'skipped')) {
+        Exit-Refused "lint not green on $short (clippy was skipped locally): wait for CI's lint job to pass on it, then clear again."
+    }
 }
 
 # The status goes on the reviewed commit by its full SHA, never on whatever the head is by then.
