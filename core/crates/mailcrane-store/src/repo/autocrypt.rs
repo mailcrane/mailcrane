@@ -34,6 +34,12 @@ pub struct AutocryptPeer {
     pub gossip_timestamp: Option<i64>,
     /// The newest key gossiped for them, binary.
     pub gossip_key: Option<Vec<u8>>,
+    /// The effective date of the message whose header last replaced `public_key` with a key of
+    /// another fingerprint, while the user hasn't acknowledged the change (#2030).
+    pub key_changed_at: Option<i64>,
+    /// The fingerprint of the key the user last knew, before that change: set exactly when
+    /// `key_changed_at` is.
+    pub previous_fingerprint: Option<String>,
 }
 
 impl fmt::Debug for AutocryptPeer {
@@ -46,9 +52,59 @@ impl fmt::Debug for AutocryptPeer {
             .field("prefer_encrypt", &self.prefer_encrypt)
             .field("gossip_timestamp", &self.gossip_timestamp)
             .field("gossip_key_len", &self.gossip_key.as_ref().map(Vec::len))
+            .field("key_changed_at", &self.key_changed_at)
+            .field("previous_fingerprint", &self.previous_fingerprint.is_some())
             .finish()
     }
 }
+
+/// Where a [`AutocryptPeerKey`] came from.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PeerKeySource {
+    /// The peer's own newest Autocrypt header.
+    Autocrypt,
+    /// The newest `Autocrypt-Gossip` header naming them, when it isn't the same key.
+    Gossip,
+}
+
+/// One key the account holds for a correspondent, for the contacts' keys list (#2030).
+#[derive(Clone, PartialEq, Eq)]
+pub struct AutocryptPeerKey {
+    /// The address, lower-cased.
+    pub addr: String,
+    /// Which header gave the key.
+    pub source: PeerKeySource,
+    /// The binary transferable public key.
+    pub key: Vec<u8>,
+    /// The effective date of the message that gave it.
+    pub key_timestamp: i64,
+    /// The newest effective date of any message from them; `None` when known only from gossip.
+    pub last_seen: Option<i64>,
+    /// `prefer-encrypt=mutual` in their own header; always false for a gossiped key.
+    pub prefer_encrypt: bool,
+    /// An unacknowledged change of their own key (see [`AutocryptPeer`]); `None` for gossip.
+    pub key_changed_at: Option<i64>,
+    /// The fingerprint before that change; `None` for gossip.
+    pub previous_fingerprint: Option<String>,
+}
+
+impl fmt::Debug for AutocryptPeerKey {
+    // The address and key identify a person: only the source, dates and size reach a log.
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("AutocryptPeerKey")
+            .field("source", &self.source)
+            .field("key_len", &self.key.len())
+            .field("key_timestamp", &self.key_timestamp)
+            .field("last_seen", &self.last_seen)
+            .field("prefer_encrypt", &self.prefer_encrypt)
+            .field("key_changed_at", &self.key_changed_at)
+            .field("previous_fingerprint", &self.previous_fingerprint.is_some())
+            .finish()
+    }
+}
+
+/// The most entries [`Store::autocrypt_peer_keys_page`] returns at once.
+pub const MAX_PEER_KEYS_PAGE: u32 = 200;
 
 /// A valid Autocrypt header's key and preference, as the core accepted it.
 #[derive(Clone, Copy)]
@@ -79,7 +135,7 @@ impl fmt::Debug for PeerUpdate {
 }
 
 const COLUMNS: &str = "addr, last_seen, autocrypt_timestamp, public_key, prefer_encrypt, \
-                       gossip_timestamp, gossip_key";
+                       gossip_timestamp, gossip_key, key_changed_at, previous_fingerprint";
 
 fn row(r: &Row<'_>) -> rusqlite::Result<AutocryptPeer> {
     Ok(AutocryptPeer {
@@ -90,7 +146,37 @@ fn row(r: &Row<'_>) -> rusqlite::Result<AutocryptPeer> {
         prefer_encrypt: r.get::<_, i64>(4)? != 0,
         gossip_timestamp: r.get(5)?,
         gossip_key: r.get(6)?,
+        key_changed_at: r.get(7)?,
+        previous_fingerprint: r.get(8)?,
     })
+}
+
+fn peer_key(r: &Row<'_>) -> rusqlite::Result<AutocryptPeerKey> {
+    let gossip = r.get::<_, i64>(1)? != 0;
+    Ok(AutocryptPeerKey {
+        addr: r.get(0)?,
+        source: if gossip {
+            PeerKeySource::Gossip
+        } else {
+            PeerKeySource::Autocrypt
+        },
+        key: r.get(2)?,
+        key_timestamp: r.get(3)?,
+        last_seen: r.get(4)?,
+        prefer_encrypt: r.get::<_, i64>(5)? != 0,
+        key_changed_at: r.get(6)?,
+        previous_fingerprint: r.get(7)?,
+    })
+}
+
+/// A fingerprint as the table's CHECK takes it: 32 to 64 characters.
+fn check_fingerprint(fingerprint: &str) -> Result<(), StoreError> {
+    if !(32..=64).contains(&fingerprint.len()) {
+        return Err(StoreError::Invalid {
+            field: "fingerprint",
+        });
+    }
+    Ok(())
 }
 
 fn check(addr: &str, key: Option<&[u8]>) -> Result<(), StoreError> {
@@ -229,6 +315,98 @@ impl Store {
         };
         tx.commit()?;
         Ok(update)
+    }
+
+    /// Marks the replacement of `addr`'s own key by `key` (fingerprint `new_fingerprint`) at
+    /// effective date `at`, the key before it having had `previous_fingerprint` (#2030). Nothing
+    /// changes unless `key` is still the stored `public_key`, so a newer header processed in the
+    /// meantime wins. An earlier unacknowledged change keeps its previous fingerprint: the mark
+    /// shows the key the user last knew. A change back to that key clears the mark. Returns
+    /// whether the row was updated.
+    pub fn record_peer_key_change(
+        &self,
+        account: AccountId,
+        addr: &str,
+        key: &[u8],
+        previous_fingerprint: &str,
+        new_fingerprint: &str,
+        at: i64,
+    ) -> Result<bool, StoreError> {
+        check(addr, Some(key))?;
+        check_fingerprint(previous_fingerprint)?;
+        check_fingerprint(new_fingerprint)?;
+        // SET expressions read the row as it was, so both see the old previous_fingerprint.
+        let n = self.conn.execute(
+            "UPDATE autocrypt_peers SET \
+             key_changed_at = CASE WHEN COALESCE(previous_fingerprint, ?4) = ?5 \
+                 THEN NULL ELSE ?6 END, \
+             previous_fingerprint = CASE WHEN COALESCE(previous_fingerprint, ?4) = ?5 \
+                 THEN NULL ELSE COALESCE(previous_fingerprint, ?4) END \
+             WHERE account_id = ?1 AND addr = ?2 AND public_key = ?3",
+            params![
+                account.0,
+                addr,
+                key,
+                previous_fingerprint,
+                new_fingerprint,
+                at
+            ],
+        )?;
+        Ok(n > 0)
+    }
+
+    /// Clears the key-change mark on `addr` (lower-cased), once the user has seen it. Returns
+    /// whether a mark was set.
+    pub fn clear_peer_key_change(
+        &self,
+        account: AccountId,
+        addr: &str,
+    ) -> Result<bool, StoreError> {
+        let n = self.conn.execute(
+            "UPDATE autocrypt_peers SET previous_fingerprint = NULL, key_changed_at = NULL \
+             WHERE account_id = ?1 AND addr = ?2 AND key_changed_at IS NOT NULL",
+            params![account.0, addr],
+        )?;
+        Ok(n > 0)
+    }
+
+    /// One page of the keys `account` holds for its correspondents (#2030), ordered by address,
+    /// then the peer's own key before a gossiped one: `offset` entries skipped, at most `limit`
+    /// (capped at [`MAX_PEER_KEYS_PAGE`]) returned. A gossiped key identical to the peer's own
+    /// isn't listed twice. A page shorter than `limit` is the last.
+    pub fn autocrypt_peer_keys_page(
+        &self,
+        account: AccountId,
+        offset: u32,
+        limit: u32,
+    ) -> Result<Vec<AutocryptPeerKey>, StoreError> {
+        let limit = limit.min(MAX_PEER_KEYS_PAGE);
+        if limit == 0 {
+            return Ok(Vec::new());
+        }
+        // The page is chosen on (addr, source) alone, then joined back for the keys, so no
+        // key blob is sorted.
+        let mut stmt = self.conn.prepare_cached(
+            "WITH entries (addr, gossip) AS ( \
+                 SELECT addr, 0 FROM autocrypt_peers \
+                 WHERE account_id = ?1 AND public_key IS NOT NULL \
+                 UNION ALL \
+                 SELECT addr, 1 FROM autocrypt_peers \
+                 WHERE account_id = ?1 AND gossip_key IS NOT NULL \
+                 AND gossip_key IS NOT public_key), \
+             page AS (SELECT addr, gossip FROM entries ORDER BY addr, gossip LIMIT ?2 OFFSET ?3) \
+             SELECT p.addr, page.gossip, \
+                 CASE page.gossip WHEN 0 THEN p.public_key ELSE p.gossip_key END, \
+                 CASE page.gossip WHEN 0 THEN p.autocrypt_timestamp ELSE p.gossip_timestamp END, \
+                 p.last_seen, \
+                 CASE page.gossip WHEN 0 THEN p.prefer_encrypt ELSE 0 END, \
+                 CASE page.gossip WHEN 0 THEN p.key_changed_at END, \
+                 CASE page.gossip WHEN 0 THEN p.previous_fingerprint END \
+             FROM page JOIN autocrypt_peers p ON p.account_id = ?1 AND p.addr = page.addr \
+             ORDER BY page.addr, page.gossip",
+        )?;
+        let rows = stmt.query_map(params![account.0, limit, offset], peer_key)?;
+        Ok(rows.collect::<Result<_, _>>()?)
     }
 
     /// The account's own `prefer-encrypt` setting; `None` when the account doesn't exist.

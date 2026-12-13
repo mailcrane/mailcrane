@@ -14,7 +14,10 @@ use mailcrane_mime::autocrypt::{autocrypt_fields, AutocryptFields};
 use mailcrane_pgp::{
     format_autocrypt, minimal_key, parse_autocrypt, AutocryptHeader, HeaderKind, PreferEncrypt,
 };
-use mailcrane_store::{AccountId, AutocryptPeer, AutocryptSeen, FolderRole, Store};
+use mailcrane_store::{
+    AccountId, AutocryptPeer, AutocryptPeerKey, AutocryptSeen, FolderRole, Store,
+    MAX_PEER_KEYS_PAGE,
+};
 
 use super::open::{ContentKind, Encryption, Opened};
 use super::send::{newest_for, usable};
@@ -47,13 +50,25 @@ pub enum Recommendation {
     Encrypt,
 }
 
-/// A peer's key replaced by a newer header (tricky input 7): fingerprints only, for #529 to show.
-#[derive(Debug, Clone, PartialEq, Eq)]
+/// A peer's key replaced by a newer header (tricky input 7). [`intake`] also marks it on the
+/// peer's row, for the contacts' keys list to show until the user acknowledges it (#2030).
+#[derive(Clone, PartialEq, Eq)]
 pub struct KeyChange {
+    /// The peer's address, lower-cased.
+    pub addr: String,
     /// The fingerprint of the key that was stored, or `None` if it no longer parses.
     pub old_fingerprint: Option<String>,
     /// The fingerprint of the new key.
     pub new_fingerprint: String,
+}
+
+impl std::fmt::Debug for KeyChange {
+    // The address and fingerprints identify a person (AGENTS.md §4.4).
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("KeyChange")
+            .field("old_fingerprint", &self.old_fingerprint.is_some())
+            .finish_non_exhaustive()
+    }
 }
 
 /// Why a received message doesn't update peer state.
@@ -183,9 +198,24 @@ pub fn intake(
     let change = KeyChange {
         old_fingerprint: fingerprint(&old, now),
         new_fingerprint: fingerprint(&header.keydata, now).unwrap_or_default(),
+        addr: from,
+    };
+    // The same key re-armored (another minimal form) isn't a change the user needs to see, and a
+    // stored key that no longer parses has no fingerprint to show as the previous one.
+    let marked = match change.old_fingerprint.as_deref() {
+        Some(old) if old != change.new_fingerprint && !change.new_fingerprint.is_empty() => store
+            .record_peer_key_change(
+            account,
+            &change.addr,
+            &header.keydata,
+            old,
+            &change.new_fingerprint,
+            effective,
+        )?,
+        _ => false,
     };
     // No fingerprints in the log (AGENTS.md §4.4): the caller gets them in the `KeyChange`.
-    tracing::info!("Autocrypt peer key changed");
+    tracing::info!(marked, "Autocrypt peer key changed");
     Ok(Some(change))
 }
 
@@ -434,6 +464,66 @@ pub(crate) fn peer_key(
     Ok(target_key(&peer)
         .filter(|k| mailcrane_pgp::can_encrypt_to(k, now))
         .map(<[u8]>::to_vec))
+}
+
+/// One key `account` holds for a correspondent, for the contacts' keys list (#2030).
+#[derive(Clone, PartialEq, Eq)]
+pub struct PeerKey {
+    /// The stored entry: address, source, dates, preference and the key-change mark.
+    pub entry: AutocryptPeerKey,
+    /// What the key's verified self-signatures say at the time asked; `None` when it no longer
+    /// parses (say after a library upgrade made parsing stricter), so it's still listed.
+    pub info: Option<mailcrane_pgp::KeyInfo>,
+}
+
+impl std::fmt::Debug for PeerKey {
+    // The entry's own Debug hides the address and key; the info's user ids and fingerprint too.
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("PeerKey")
+            .field("entry", &self.entry)
+            .field("readable", &self.info.is_some())
+            .finish()
+    }
+}
+
+/// One page of the keys `account` holds for its correspondents (#2030): each peer's own Autocrypt
+/// key, then the gossiped one when it's another key, ordered by address. `offset` entries are
+/// skipped and at most `limit` returned (1 to [`MAX_PEER_KEYS_PAGE`]; 0 counts as 1, so a caller
+/// can't loop on empty pages); a page shorter than asked is the last. `NotFound` for an unknown
+/// account. Keys are read at `now`.
+pub fn peer_keys(
+    store: &Store,
+    account: AccountId,
+    offset: u32,
+    limit: u32,
+    now: i64,
+) -> Result<Vec<PeerKey>, PgpError> {
+    if own_address(store, account)?.is_none() {
+        return Err(PgpError::NotFound);
+    }
+    let limit = limit.clamp(1, MAX_PEER_KEYS_PAGE);
+    Ok(store
+        .autocrypt_peer_keys_page(account, offset, limit)?
+        .into_iter()
+        .map(|entry| {
+            let info = mailcrane_pgp::public_key_info_at(&entry.key, now).ok();
+            PeerKey { entry, info }
+        })
+        .collect())
+}
+
+/// Clears the key-change mark on `addr` in `account`, once the user has seen the change (#2030).
+/// Safe to repeat: no peer or no mark is `Ok(false)`. `NotFound` for an unknown account.
+pub fn acknowledge_key_change(
+    store: &Store,
+    account: AccountId,
+    addr: &str,
+) -> Result<bool, PgpError> {
+    if own_address(store, account)?.is_none() {
+        return Err(PgpError::NotFound);
+    }
+    let addr = addr.trim().to_ascii_lowercase();
+    Ok(store.clear_peer_key_change(account, &addr)?)
 }
 
 #[cfg(test)]

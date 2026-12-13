@@ -68,6 +68,7 @@ pub(crate) const MIGRATIONS: &[&str] = &[
     include_str!("../migrations/0060_read_receipts.sql"),
     include_str!("../migrations/0061_text_search_state.sql"),
     include_str!("../migrations/0062_pgp_screen_lock.sql"),
+    include_str!("../migrations/0063_autocrypt_key_change.sql"),
 ];
 
 /// The first line of a migration that rebuilds a table others reference
@@ -1567,6 +1568,48 @@ mod tests {
         assert!(conn
             .execute("UPDATE accounts SET pgp_require_screen_lock = 2", [])
             .is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn existing_peers_start_with_no_key_change_mark() -> R {
+        // #2030: a peer stored before v63 has no change to show; the two columns are set
+        // together, and a fingerprint must be 32 to 64 characters.
+        let mut conn = Connection::open_in_memory()?;
+        run(&mut conn, before("-- Schema v63")?)?;
+        conn.execute_batch(
+            "INSERT INTO accounts (display_name, email, imap_host, imap_port, imap_security, \
+             smtp_host, smtp_port, smtp_security, username) VALUES \
+             ('A','a@example.org','i',993,'tls','s',465,'tls','a'); \
+             INSERT INTO autocrypt_peers (account_id, addr, last_seen, autocrypt_timestamp, \
+             public_key) VALUES (1, 'bob@example.org', 5, 5, x'01');",
+        )?;
+        run(&mut conn, MIGRATIONS)?;
+        assert_eq!(user_version(&conn)?, i64::try_from(MIGRATIONS.len())?);
+        let (at, fp): (Option<i64>, Option<String>) = conn.query_row(
+            "SELECT key_changed_at, previous_fingerprint FROM autocrypt_peers",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )?;
+        assert_eq!((at, fp), (None, None));
+        let fp40 = "A".repeat(40);
+        for (at, fp, ok) in [
+            ("7", format!("'{fp40}'"), true),
+            ("NULL", "NULL".to_owned(), true),
+            ("7", "NULL".to_owned(), false),
+            ("NULL", format!("'{fp40}'"), false),
+            ("7", format!("'{}'", "A".repeat(31)), false),
+            ("7", format!("'{}'", "A".repeat(65)), false),
+        ] {
+            let done = conn.execute(
+                &format!(
+                    "UPDATE autocrypt_peers SET key_changed_at = {at}, \
+                     previous_fingerprint = {fp}"
+                ),
+                [],
+            );
+            assert_eq!(done.is_ok(), ok, "{at} {fp}");
+        }
         Ok(())
     }
 }

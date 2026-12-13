@@ -76,7 +76,10 @@ pub use repo::{
     COPY_WAKE_ATTEMPTS, MAX_DRAFT_ATTACHMENT_BYTES, MAX_SIGNATURE_BYTES, MDN_SENT,
     ORPHAN_HIDE_MAX_AGE, SCHEDULE_RECHECK_MAX_SECS,
 };
-pub use repo::{AutocryptPeer, AutocryptSeen, PeerUpdate, MAX_AUTOCRYPT_KEY_BYTES};
+pub use repo::{
+    AutocryptPeer, AutocryptPeerKey, AutocryptSeen, PeerKeySource, PeerUpdate,
+    MAX_AUTOCRYPT_KEY_BYTES, MAX_PEER_KEYS_PAGE,
+};
 pub use repo::{
     DueSnooze, KeywordedMessage, NewSnooze, Snooze, SnoozeId, SnoozeNotice, SnoozeSeen,
     SnoozeState, Snoozing, SNOOZE_RECHECK_SECS,

@@ -31,6 +31,8 @@ fn peer(
         prefer_encrypt,
         gossip_timestamp: gossip_key.map(|_| 1),
         gossip_key: gossip_key.map(<[u8]>::to_vec),
+        key_changed_at: None,
+        previous_fingerprint: None,
     }
 }
 
