@@ -522,6 +522,43 @@ fn malformed_envelope_or_structure_is_flagged_with_its_uid() {
     }
 }
 
+/// #1994: an unreadable FETCH gives back only the value of a top-level
+/// `UID` item (RFC 9051 §7.5.2, `msg-att`), never a word inside `FLAGS
+/// (...)` or a `BODY[...]` section, and only as an `nz-number` (§9). The
+/// expected UIDs are read by hand from the bytes.
+#[test]
+fn a_malformed_fetch_recovers_only_a_top_level_uid() {
+    for (line, want) in [
+        (
+            "* 5 FETCH (FLAGS (\\Seen uid 99) UID 12 MODSEQ (x))\r\n",
+            Some(12),
+        ),
+        ("* 5 FETCH (FLAGS (\\Seen UID 99) MODSEQ (x))\r\n", None),
+        (
+            "* 5 FETCH (BODY[HEADER.FIELDS (UID)] {3}\r\nabc UID 7 MODSEQ (x))\r\n",
+            None,
+        ),
+        ("* 5 FETCH (UID 0 MODSEQ (x))\r\n", None),
+        ("* 5 FETCH (UID 12 MODSEQ (x))\r\n", Some(12)),
+        ("* 5 FETCH (uid 12 MODSEQ (x))\r\n", Some(12)),
+        ("* 5 FETCH (MODSEQ (x) UID 12)\r\n", Some(12)),
+        ("* 5 FETCH (UID 12x MODSEQ (x))\r\n", None),
+        ("* 5 FETCH (UID +12 MODSEQ (x))\r\n", None),
+        ("* 5 FETCH (UID 4294967296 MODSEQ (x))\r\n", None),
+        ("* 5 FETCH (UID (12) MODSEQ (x))\r\n", None),
+        ("* 5 FETCH (XUID 4 UIDX 4 MODSEQ (x))\r\n", None),
+        ("* 5 FETCH (FLAGS (\\Seen UID 3\r\n", None),
+        ("* 5 FETCH ) UID 3 (\r\n", None),
+        ("* 5 FETCH (MODSEQ (x)) UID 3\r\n", None),
+    ] {
+        assert_eq!(
+            fetch(line),
+            Untagged::FetchMalformed { uid: want },
+            "{line}"
+        );
+    }
+}
+
 #[test]
 fn deeply_nested_structure_is_rejected_not_overflowed() {
     let nested = "(".repeat(5000);

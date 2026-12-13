@@ -2972,3 +2972,105 @@ async fn an_unanswered_top_window_costs_one_search() {
     assert_eq!(uid_searches_after(&unreadable, skip).await, 1);
     assert!(store.list_uids(folder).expect("uids").is_empty());
 }
+
+/// #1993: a server that answers SELECT with `UIDVALIDITY 0` (an
+/// `nz-number` in RFC 9051 §9) and supports QRESYNC. QRESYNC needs a valid
+/// UIDVALIDITY (RFC 7162 §3.2.5), so with 0 stored each sync takes a plain
+/// SELECT and CONDSTORE, and keeps working; with 7 it is QRESYNC as before.
+/// The expected strategy comes from the testkit's settings.
+#[tokio::test]
+async fn a_zero_uidvalidity_syncs_through_a_plain_select() {
+    for (uidvalidity, strategy) in [(0, Strategy::Condstore), (7, Strategy::Qresync)] {
+        let imap = fake(10, None, &[]).await;
+        let mailbox = imap.mailbox();
+        mailbox.set_uidvalidity(uidvalidity);
+        let (store, account, folder) = setup();
+        let events = Events::default();
+        let mut session = connect(&imap).await;
+        synced(&store, &mut session, &events, account, folder).await;
+        assert!(stored_modseq(&store, folder).is_some(), "{uidvalidity}");
+        let row = store.get_folder(folder).expect("folder").expect("exists");
+        assert_eq!(row.details.uidvalidity, Some(i64::from(uidvalidity)));
+        for uid in [3, 4] {
+            mailbox.add_flag(INBOX, uid, FLAGGED).await;
+            let report = sync_changes(&store, &mut session, &events, account, folder).await;
+            assert_eq!(report.strategy, strategy, "{uidvalidity} {uid}");
+            assert_eq!(
+                store_state(&store, folder),
+                server_state(&imap).await,
+                "{uidvalidity} {uid}: the flag reached the store"
+            );
+        }
+    }
+}
+
+/// #1993: a folder stored with `UIDVALIDITY 0` that comes back as 5 was
+/// renumbered, and is cleared and fetched again once.
+#[tokio::test]
+async fn a_zero_uidvalidity_that_changes_is_a_renumbering() {
+    let imap = fake(10, None, &[]).await;
+    let mailbox = imap.mailbox();
+    mailbox.set_uidvalidity(0);
+    let (store, account, folder) = setup();
+    let events = Events::default();
+    let mut session = connect(&imap).await;
+    synced(&store, &mut session, &events, account, folder).await;
+
+    mailbox.set_uidvalidity(5);
+    mailbox.replace_folder(INBOX, raws(3)).await;
+    let report = sync_changes(&store, &mut session, &events, account, folder).await;
+    assert_eq!((report.strategy, report.new), (Strategy::Initial, 3));
+    assert_eq!(store.list_uids(folder).expect("uids"), [1, 2, 3]);
+    let row = store.get_folder(folder).expect("folder").expect("exists");
+    assert_eq!(row.details.uidvalidity, Some(5));
+    let report = sync_changes(&store, &mut session, &events, account, folder).await;
+    assert_ne!(report.strategy, Strategy::Initial, "cleared once only");
+}
+
+/// #1993, same root cause: `UIDNEXT 0` is also an `nz-number` (RFC 9051
+/// §9). A server that reports it still syncs, first and incremental.
+#[tokio::test]
+async fn a_zero_uidnext_still_syncs() {
+    for (quirk, _) in STRATEGIES {
+        let imap = fake(5, quirk, &[]).await;
+        imap.mailbox().report_uidnext(Some(0)).await;
+        let (store, account, folder) = setup();
+        let events = Events::default();
+        let mut session = connect(&imap).await;
+        let mut syncer = FolderSyncer::new(
+            &store,
+            &mut session,
+            &events,
+            account,
+            SyncConfig::default(),
+        );
+        syncer.sync_folder(folder).await.expect("first sync");
+        for _ in 0..2 {
+            syncer.sync_changes(folder).await.expect("syncs changes");
+        }
+    }
+}
+
+/// #1994: an unreadable flags response with `uid 99` among its keywords
+/// and the real `UID 12` after them. The compare takes 12 as present, not
+/// 99, so it keeps 12 and deletes only the real expunge.
+#[tokio::test]
+async fn a_uid_keyword_in_an_unreadable_fetch_deletes_nothing_else() {
+    let imap = fake(12, Some(Quirk::NoCondstore), &[]).await;
+    let mailbox = imap.mailbox();
+    let (store, account, folder) = setup();
+    let events = Events::default();
+    let mut session = connect(&imap).await;
+    synced(&store, &mut session, &events, account, folder).await;
+
+    mailbox.expunge(INBOX, 3).await;
+    mailbox
+        .replace_flags_line_once(12, "* 11 FETCH (FLAGS (\\Seen uid 99) UID 12 MODSEQ (x))")
+        .await;
+    let report = sync_changes(&store, &mut session, &events, account, folder).await;
+    assert_eq!(report.strategy, Strategy::Compare);
+    assert_eq!(
+        store.list_uids(folder).expect("uids"),
+        [1, 2, 4, 5, 6, 7, 8, 9, 10, 11, 12]
+    );
+}

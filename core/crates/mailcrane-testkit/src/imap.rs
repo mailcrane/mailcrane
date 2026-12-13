@@ -1438,7 +1438,7 @@ async fn select_response(
     let uidvalidity = mailbox.uidvalidity();
     let mut out = format!(
         "* {count} EXISTS\r\n* OK [UIDVALIDITY {uidvalidity}]\r\n* OK [UIDNEXT {}]\r\n",
-        mailbox.uidnext(folder).await
+        mailbox.selected_uidnext(folder).await
     );
     // RFC 9051 §7.1: `\*` means new keywords can be stored permanently.
     if quirks.contains(&Quirk::NoCustomKeywords)

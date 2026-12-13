@@ -798,19 +798,62 @@ pub(crate) fn parse_uid_ranges(set: &[u8]) -> Option<Vec<(u32, u32)>> {
         .collect()
 }
 
-/// Looks for `UID <number>` as a whole word before any literal or string.
+/// Looks for a top-level `UID <nz-number>` item in an unreadable FETCH,
+/// before any literal or string (#1994). RFC 9051 §7.5.2: `msg-att` is a
+/// parenthesised list of item names and values, so `UID` names an item only
+/// at the top level of that list, never inside `FLAGS (...)` or a
+/// `BODY[...]` section; its value is a `uniqueid`, an `nz-number` (§9).
+/// Anything it can't be sure of gives `None`, which makes the caller delete
+/// nothing.
 fn find_uid(bytes: &[u8]) -> Option<u32> {
-    let end = bytes
-        .iter()
-        .position(|&b| b == b'"' || b == b'{')
-        .unwrap_or(bytes.len());
-    let head = bytes.get(..end)?;
-    let text = String::from_utf8_lossy(head).to_ascii_uppercase();
-    let mut words = text.split([' ', '(', ')']).filter(|w| !w.is_empty());
-    while let Some(word) = words.next() {
-        if word == "UID" {
-            return words.next()?.parse().ok();
+    // Depth 1 is inside the items' own `(`, where an item name stands.
+    let mut depth = 0u32;
+    let mut word_start: Option<usize> = None;
+    // The word before was a top-level `UID`.
+    let mut after_uid = false;
+    for (i, &b) in bytes.iter().enumerate() {
+        if !matches!(
+            b,
+            b' ' | b'(' | b')' | b'[' | b']' | b'\r' | b'\n' | b'"' | b'{'
+        ) {
+            word_start.get_or_insert(i);
+            continue;
+        }
+        if let Some(start) = word_start.take() {
+            let word = bytes.get(start..i)?;
+            if after_uid {
+                // The value ends at a space, a `)` or the line's end; `{`,
+                // `"`, `(` or `[` straight after it is no number.
+                return matches!(b, b' ' | b')' | b'\r' | b'\n')
+                    .then(|| nz_number(word))
+                    .flatten();
+            }
+            after_uid = depth == 1 && word.eq_ignore_ascii_case(b"UID");
+        } else if after_uid && b != b' ' {
+            // `UID (` or `UID [`: no number follows.
+            return None;
+        }
+        match b {
+            b'(' | b'[' => depth = depth.checked_add(1)?,
+            // Back at depth 0, the items have ended without a top-level UID;
+            // below it, the brackets don't balance.
+            b')' | b']' => depth = depth.checked_sub(1).filter(|d| *d > 0)?,
+            b' ' => {}
+            // A string, a literal or the line's end: stop.
+            _ => return None,
         }
     }
     None
+}
+
+/// An `nz-number` (RFC 9051 §9) that fits a `u32`: digits only, not 0.
+fn nz_number(word: &[u8]) -> Option<u32> {
+    if word.is_empty() || !word.iter().all(u8::is_ascii_digit) {
+        return None;
+    }
+    std::str::from_utf8(word)
+        .ok()?
+        .parse::<u32>()
+        .ok()
+        .filter(|n| *n > 0)
 }
