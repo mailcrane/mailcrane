@@ -231,6 +231,25 @@ try {
     $env:FAKE_PR_FILES = (@(1..105 | ForEach-Object { "core/f$_.rs" })) -join "`n"
     Test-Merge '112 files, the paginated call comes back short' (New-Pr -Files $first100 -ChangedFiles 112) 2 'file list is cut short \(100 of 112\)'
     Remove-Item Env:FAKE_PR_FILES
+    # #1866: a negated sentence is no dependency.
+    foreach ($neg in @('Nothing here depends on #99', 'Nothing depends on #99',
+            'No other PR depends on #99', 'Nothing in this PR depends on #99', '- **Nothing** here depends on #99', 'None of this depends on #99')) {
+        Test-Merge "negated: $neg" (New-Pr -Body "$neg`nSelf-review: done (0 findings, 0 fixed)") 0 'passes every check \(dry run' -Extra @('-DryRun')
+    }
+    # Real forms still count, even beside a negated line.
+    Test-Merge 'real dependency, plain' (New-Pr -Body "Depends on #99`nSelf-review: done (0 findings, 0 fixed)") 2 'it depends on #99'
+    Test-Merge 'real dependency, bold colon' (New-Pr -Body "**Depends on:** #99`nSelf-review: done (0 findings, 0 fixed)") 2 'it depends on #99'
+    Test-Merge 'real dependency, list item' (New-Pr -Body "- Depends on #99`nSelf-review: done (0 findings, 0 fixed)") 2 'it depends on #99'
+    foreach ($real in @('Not ready, depends on #99', 'Fixes the no-op path. Depends on #99', "This isn't mergeable yet - depends on #99", 'No. 3 of the series depends on #99',
+            "Doesn't work alone and depends on #99", 'Not tested yet but depends on #99', 'Nothing is done yet, so it depends on #99',
+            'No review yet because it depends on #99', 'Not finished though it depends on #99', 'Not passing while it depends on #99',
+            "Isn't ready yet, which depends on #99", 'Nothing works until the tests pass and it depends on #99', 'Not tested yet depends on #99',
+            'No hurry depends on #99', 'No tests yet depends on #99', 'Part no 3 depends on #99', 'None of the checks run depends on #99', 'Nothing here is ready, it depends on #99')) {
+        Test-Merge "real despite a negation word: $real" (New-Pr -Body "$real`nSelf-review: done (0 findings, 0 fixed)") 2 'it depends on #99'
+    }
+    # A CRLF body (edited in the web UI): the line start is found by the newline character, not a culture-sensitive search.
+    Test-Merge 'real dependency after a negated CRLF line' (New-Pr -Body "Nothing here`r`nDepends on #99`r`nSelf-review: done (0 findings, 0 fixed)") 2 'it depends on #99'
+    Test-Merge 'real dependency after a negated line' (New-Pr -Body "Nothing here depends on #98`nDepends on #99`nSelf-review: done (0 findings, 0 fixed)") 2 'it depends on #99'
     Test-Merge 'draft' (New-Pr -Draft $true) 2 'is a draft'
     $env:FAKE_JOBS = ''
     Test-Merge 'red CI' (New-Pr -Ci 'FAILURE') 2 'ci-ok on the head is failure'
