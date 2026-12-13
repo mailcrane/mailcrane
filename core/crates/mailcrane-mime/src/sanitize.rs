@@ -1683,6 +1683,85 @@ mod tests {
         }
     }
 
+    /// #2170: text under a formatting element left open below 1,000 levels
+    /// makes html5ever reconstruct at each character token, and each
+    /// reconstruct walks the stack down to the `<b>`: 5,000,000 tokens of
+    /// about 1,000 steps each. `x\r` took 3.5 s in a release build on a
+    /// desktop before the scan charged it; `x\n` is as slow where the
+    /// tokenizer has no SIMD fast path. It falls back to plain text now,
+    /// and the fallback is stable.
+    #[test]
+    fn text_under_deep_open_formatting_falls_back_to_text() {
+        let deep = "<div>".repeat(1000);
+        for (label, html) in [
+            ("<b> x\\n", format!("<b>{deep}{}", "x\n".repeat(2_500_000))),
+            ("<b> x\\r", format!("<b>{deep}{}", "x\r".repeat(2_500_000))),
+            ("<b> \\r", format!("<b>{deep}{}", "\r".repeat(5_000_000))),
+            ("<b> x\\0", format!("<b>{deep}{}", "x\0".repeat(2_500_000))),
+            ("<b> x<", format!("<b>{deep}{}", "x< ".repeat(1_600_000))),
+            (
+                "<font> x\\r",
+                format!("<font>{deep}{}", "x\r".repeat(2_500_000)),
+            ),
+            ("<i> x\\r", format!("<i>{deep}{}", "x\r".repeat(2_500_000))),
+            (
+                "<nobr> x\\r",
+                format!("<nobr>{deep}{}", "x\r".repeat(2_500_000)),
+            ),
+            // Fostered out of a table too: no marker stops the walk there.
+            (
+                "<b> fostered x\\r",
+                format!("<b>{deep}<table>{}", "x\r".repeat(2_500_000)),
+            ),
+            // The same root cause at a void tag: each `<br>` reconstructs
+            // too, and the per-tag walk already charges it.
+            ("<b> <br>", format!("<b>{deep}{}", "<br>".repeat(1_000_000))),
+        ] {
+            assert!(!nesting::too_deep(&html, MAX_NESTING), "{label}");
+            // The arithmetic of the issue, not the code under test: over
+            // a million tokens, each walking 1,000 levels.
+            assert!(nesting::walk_work(&html) > MAX_WALK_WORK, "{label}");
+            let out = run(&html, true);
+            assert!(out.html.starts_with("<pre>"), "{label}");
+            assert!(!out.html.contains("<div"), "{label}");
+            assert!(out.html == fallback(&html), "{label}");
+            assert_eq!(run(&out.html, true).html, out.html, "{label}");
+        }
+    }
+
+    /// #2170: the same text with no formatting element open, or with one
+    /// closed again, isn't charged per token: html5ever's reconstruct stops
+    /// at once at an empty list.
+    #[test]
+    fn text_with_no_formatting_open_is_not_charged_per_token() {
+        let deep = "<div>".repeat(1000);
+        let text = "x\r".repeat(1000);
+        // What the text adds to the walk after `head` and the levels.
+        let added = |head: &str| {
+            nesting::walk_work(&format!("{head}{deep}{text}"))
+                .saturating_sub(nesting::walk_work(&format!("{head}{deep}")))
+        };
+        assert_eq!(added(""), 0);
+        assert_eq!(added("<b></b>"), 0);
+        assert_eq!(added("<i>x</i>"), 0);
+        // 1,000 `\r`s, 3,001 tokens at most, each charged 1,001 levels.
+        assert_eq!(added("<b>"), 3001 * 1001);
+    }
+
+    /// #2170: a normal message with a formatting element left open at depth
+    /// 20 and 100 KB of text, in lines and with references, stays HTML.
+    #[test]
+    fn long_text_under_open_formatting_at_normal_depth_stays_html() {
+        let line = "Lorem ipsum dolor sit amet, consectetur &amp; adipiscing elit.\r\n";
+        let html = format!(
+            "{}<font face=\"Arial\"><b>{}",
+            "<div>".repeat(20),
+            line.repeat(100_000 / line.len() + 1)
+        );
+        assert!(html.len() > 100_000);
+        assert_unchanged("<font><b> 100 KB at depth 20", &html);
+    }
+
     /// The plain-text fallback for `html`, built as the sanitiser builds it.
     fn fallback(html: &str) -> String {
         format!(
@@ -2650,6 +2729,50 @@ mod tests {
                     w.tags
                 );
             }
+        }
+    }
+
+    /// #2170: times text under an open formatting element below 1,000
+    /// levels, a text token at a time, with and without the budgets. Run by
+    /// hand, in a release build: `cargo test -p mailcrane-mime --release --
+    /// --ignored measure_formatting_text --nocapture`.
+    #[test]
+    #[ignore = "timing table for #2170, run by hand in a release build"]
+    fn measure_formatting_text() {
+        use std::time::Instant;
+        let deep = "<div>".repeat(1000);
+        let shapes: Vec<(&str, String)> = vec![
+            ("<b> x\\n", format!("<b>{deep}{}", "x\n".repeat(2_500_000))),
+            ("<b> x\\r", format!("<b>{deep}{}", "x\r".repeat(2_500_000))),
+            ("<b> \\r", format!("<b>{deep}{}", "\r".repeat(5_000_000))),
+            ("<b> x\\0", format!("<b>{deep}{}", "x\0".repeat(2_500_000))),
+            (
+                "<b> x&lt;",
+                format!("<b>{deep}{}", "x&lt;".repeat(1_000_000)),
+            ),
+            ("<b> x<", format!("<b>{deep}{}", "x< ".repeat(1_600_000))),
+            ("no <b> x\\r", format!("{deep}{}", "x\r".repeat(2_500_000))),
+            (
+                "<b> on top x\\r",
+                format!("{deep}<b>{}", "x\r".repeat(2_500_000)),
+            ),
+        ];
+        println!("| shape | bytes | walk | over_budget | unlimited | sanitize_html | fell back |");
+        println!("|---|---|---|---|---|---|---|");
+        for (label, html) in &shapes {
+            let over = nesting::over_budget(html, &LIMITS.budget);
+            let start = Instant::now();
+            let _ = run_unlimited(html);
+            let unlimited = start.elapsed();
+            let start = Instant::now();
+            let out = run(html, true);
+            let limited = start.elapsed();
+            println!(
+                "| {label} | {} | {} | {over} | {unlimited:?} | {limited:?} | {} |",
+                html.len(),
+                nesting::walk_work(html),
+                out.html.starts_with("<pre>")
+            );
         }
     }
 }

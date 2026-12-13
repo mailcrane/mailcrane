@@ -68,9 +68,11 @@ pub(super) struct Budget {
 #[derive(Clone, Copy, Default, PartialEq, Eq, Debug)]
 pub(super) struct Work {
     /// The estimated open depth at each tag where html5ever may walk the
-    /// stack of open elements, and at each text inside an open `<a>` (the
-    /// link pass walks its frames there) (#1530, #2162). A tag the scan
-    /// can't place is charged as a walker.
+    /// stack of open elements, at each text inside an open `<a>` (the
+    /// link pass walks its frames there) (#1530, #2162), and at each
+    /// character token of text while a formatting element is open
+    /// (html5ever reconstructs there, #2170). A tag the scan can't place is
+    /// charged as a walker.
     pub(super) walk: usize,
     /// The formatting elements html5ever opens again, [`STEPS_PER_COPY`]
     /// a unit of [`weight`] (#1531).
@@ -1391,7 +1393,9 @@ impl Depth {
     /// Inside an open `<a>` the link pass looks over its whole frame stack
     /// for each text (`Visibility::look`), and with pending formatting
     /// elements html5ever may walk the stack to open them again, so then
-    /// the text is charged the depth as a walker (#2162).
+    /// the text is charged the depth as a walker (#2162). With a formatting
+    /// element open, each character token of the text is charged the open
+    /// depth: see [`text_tokens`] (#2170).
     fn text_gap(&mut self, text: &str) {
         if self.pending > 0 || self.at.get("a").is_some_and(|at| !at.is_empty()) {
             self.work.walk = self.work.walk.saturating_add(self.depth());
@@ -1403,6 +1407,18 @@ impl Depth {
         let fostered = matches!(self.mode(), Mode::Table | Mode::TableBody | Mode::Row)
             && text.bytes().any(|b| !b.is_ascii_whitespace())
             && !self.foreign();
+        // With a formatting element open, each character token html5ever
+        // makes of the text reconstructs, and `is_marker_or_open` walks the
+        // stack down to it (#2170): the whole stack, to err high.
+        if !self.foreign()
+            && (body || fostered)
+            && self.class.get(FORMATTING).is_some_and(|f| !f.is_empty())
+        {
+            self.work.walk = self
+                .work
+                .walk
+                .saturating_add(self.open.len().saturating_mul(text_tokens(text)));
+        }
         if self.not_yet {
             if !self.foreign() && (body || fostered) {
                 self.reopen_at_top();
@@ -2918,6 +2934,26 @@ impl Depth {
         }
         self.html_start(name, tag)
     }
+}
+
+/// At most how many character tokens html5ever's tokenizer makes of `text`
+/// in its data state (#2170). It hands a run of text over as one token up
+/// to the next `\r`, `\0`, `&` or `<`, and up to the next `\n` too where it
+/// has no SIMD fast path (html5ever 0.40's `tokenizer/mod.rs`,
+/// `states::Data`). Each of those bytes can make up to three: its own (a
+/// character reference's text for `&`, the `<` that starts no tag), the one
+/// character the tokenizer reads alone after it (after a `\r`, or one it
+/// consumes again), and the run after that. The tree builder's in-body
+/// rules don't split a token at whitespace (`rules.rs`, `InBody`, any
+/// `Characters`), and neither do cells, captions, templates or the table
+/// text it fosters, so a run between those bytes is one token whatever it
+/// holds. A linear pass over the bytes.
+fn text_tokens(text: &str) -> usize {
+    let breaks = text
+        .bytes()
+        .filter(|b| matches!(b, b'\n' | b'\r' | b'\0' | b'&' | b'<'))
+        .count();
+    breaks.saturating_mul(3).saturating_add(1)
 }
 
 /// How many tags `text` holds: `<` and a letter.
