@@ -330,3 +330,62 @@ async fn an_empty_message_id_is_queued_again_without_a_query() {
     assert_queued(&s, id, NOW);
     assert_eq!(queries(&s), 0);
 }
+
+/// A server busy for now (RFC 8620 §3.6.2) says nothing about Sent: the
+/// message is held, never sent twice.
+#[tokio::test]
+async fn a_busy_server_holds_it_rather_than_sending_it_again() {
+    for kind in ["rateLimit", "serverUnavailable", "serverFail", "serverPartialFail"] {
+        let s = setup(vec![email("e1", "mb-sent", "r1@example.org")]).await;
+        let id = left_sending(&s, "<r1@example.org>");
+        let mut j = syncer(&s).await;
+        j.refresh_mailboxes().await.expect("mailboxes");
+        s.server.fail_method_with("Email/query", kind);
+        let held = j.recover_interrupted_outbox(NOW, &nothing_in_flight).await;
+        assert!(
+            matches!(held, Err(SyncError::SearchUnanswered)),
+            "{kind}: {held:?}"
+        );
+        assert_eq!(row(&s, id).state, OutboxState::Sending, "{kind}");
+    }
+}
+
+/// Drafts and Sent as one mailbox: the imported copy, still `$draft`,
+/// was never submitted, so it isn't "sent": queued again, not lost.
+#[tokio::test]
+async fn a_draft_copy_in_sent_is_not_sent() {
+    let s = setup(vec![email("d1", "mb-sent", "r1@example.org")]).await;
+    s.server.set_keyword("d1", "$draft");
+    let id = left_sending(&s, "<r1@example.org>");
+    let found = syncer(&s)
+        .await
+        .recover_interrupted_outbox(NOW, &nothing_in_flight)
+        .await
+        .expect("recovered");
+    assert_eq!(found, 0);
+    assert_queued(&s, id, NOW);
+}
+
+/// #1932 on JMAP: once the server can't be reached, the rest aren't asked
+/// about (each would wait out its own timeout); all are held.
+#[tokio::test]
+async fn an_unreachable_server_is_asked_once() {
+    let s = setup(vec![]).await;
+    let first = left_sending(&s, "<r1@example.org>");
+    let second = left_sending(&s, "<r2@example.org>");
+    let mut j = syncer(&s).await;
+    j.refresh_mailboxes().await.expect("mailboxes");
+    s.server.fail_email_query_with(500);
+    let held = j.recover_interrupted_outbox(NOW, &nothing_in_flight).await;
+    assert!(matches!(held, Err(SyncError::SearchUnanswered)), "{held:?}");
+    for id in [first, second] {
+        assert_eq!(row(&s, id).state, OutboxState::Sending);
+    }
+    let asked = s
+        .server
+        .failed_api_bodies()
+        .iter()
+        .filter(|b| b.contains("\"Email/query\""))
+        .count();
+    assert_eq!(asked, 1);
+}

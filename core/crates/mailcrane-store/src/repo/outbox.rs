@@ -1125,11 +1125,23 @@ impl Store {
     /// finished meanwhile has recorded what really happened. Returns
     /// whether it was changed.
     pub fn recovered_sent(&self, id: OutboxId, now: i64) -> Result<bool, StoreError> {
+        self.recovered_sent_with_copy(id, now, SentCopy::Pending)
+    }
+
+    /// [`Self::recovered_sent`] with its Sent copy recorded as `copy` in the
+    /// same write (#1961): a JMAP server filed the copy itself, so it is
+    /// `Saved`, never left due for an upload. A read receipt's is skipped.
+    pub fn recovered_sent_with_copy(
+        &self,
+        id: OutboxId,
+        now: i64,
+        copy: SentCopy,
+    ) -> Result<bool, StoreError> {
         let n = self.conn.execute(
             "UPDATE outbox SET state = 'sent', rejected = ?3, sent_at = ?2, last_error = NULL, \
-             sent_copy = CASE WHEN receipt = 1 THEN 'skipped' ELSE 'pending' END, \
+             sent_copy = CASE WHEN receipt = 1 THEN 'skipped' ELSE ?4 END, \
              copy_next_attempt_at = ?2 WHERE id = ?1 AND state = 'sending'",
-            params![id.0, now, lines(&[])],
+            params![id.0, now, lines(&[]), copy.as_str()],
         )?;
         Ok(n > 0)
     }

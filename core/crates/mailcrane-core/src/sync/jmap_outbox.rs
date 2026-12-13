@@ -16,6 +16,9 @@ enum Answer {
     NotInSent,
     /// No answer: it may be in Sent.
     Unanswered,
+    /// No answer, and the server can't be reached: the rest aren't asked
+    /// about, each would wait out its own timeout (as IMAP stops, #1932).
+    Unreachable,
 }
 
 impl JmapSyncer<'_> {
@@ -56,16 +59,21 @@ impl JmapSyncer<'_> {
         };
         let mut found = 0;
         let mut held = false;
+        let mut reachable = true;
         for message in interrupted {
             if in_flight(message.id) {
                 continue;
             }
             let answer = match &sent {
                 Err(()) => Answer::Unanswered,
+                Ok(Some(_)) if !reachable => Answer::Unanswered,
                 // Nowhere it could be found: sent again rather than lost.
                 Ok(None) => Answer::NotInSent,
                 Ok(Some(mailbox)) => self.answer(&message, mailbox).await?,
             };
+            if matches!(answer, Answer::Unreachable) {
+                reachable = false;
+            }
             // A send may have started on it while the query was out.
             if in_flight(message.id) {
                 continue;
@@ -73,9 +81,12 @@ impl JmapSyncer<'_> {
             match answer {
                 // Only while it is still `sending` (#1947 review), as on IMAP.
                 Answer::InSent => {
-                    if self.store.recovered_sent(message.id, now)? {
-                        // Nothing appends a JMAP copy: the server filed it.
-                        self.store.set_sent_copy(message.id, SentCopy::Saved)?;
+                    // Nothing appends a JMAP copy: the server filed it. One
+                    // write, so it is never left due for an upload.
+                    if self
+                        .store
+                        .recovered_sent_with_copy(message.id, now, SentCopy::Saved)?
+                    {
                         // Suggestions only, as in `record` (#1940).
                         if crate::contacts::record_sent(self.store, &message, now).is_err() {
                             tracing::warn!(
@@ -86,7 +97,7 @@ impl JmapSyncer<'_> {
                         found += 1;
                     }
                 }
-                Answer::Unanswered
+                Answer::Unanswered | Answer::Unreachable
                     if now
                         < message
                             .next_attempt_at
@@ -141,23 +152,39 @@ impl JmapSyncer<'_> {
         }
         Ok(match self.emails_with_message_id(id, None).await {
             Ok(emails) => {
-                if emails
-                    .iter()
-                    .any(|e| e.mailbox_ids.iter().any(|m| m == sent))
-                {
+                // A `$draft` copy is the imported one not yet submitted
+                // (RFC 8621 §4.1.1), in Sent when Drafts and Sent are one
+                // mailbox: not sent.
+                if emails.iter().any(|e| {
+                    e.mailbox_ids.iter().any(|m| m == sent)
+                        && !e.keywords.iter().any(|k| k.eq_ignore_ascii_case("$draft"))
+                }) {
                     Answer::InSent
                 } else {
                     Answer::NotInSent
                 }
+            }
+            // A server busy for now (RFC 8620 §3.6.2): it may be in Sent.
+            Err(SyncError::Jmap(JmapError::Method(kind)))
+                if matches!(
+                    kind.as_str(),
+                    "serverUnavailable" | "serverFail" | "serverPartialFail" | "rateLimit"
+                ) =>
+            {
+                Answer::Unanswered
             }
             // The server refused the query itself, such as an
             // `unsupportedFilter` for the `header` condition (RFC 8621
             // §4.4.1): it can't be checked, so it is sent again rather than
             // lost, as IMAP does for a refused SEARCH.
             Err(SyncError::Jmap(JmapError::Method(_))) => Answer::NotInSent,
-            // A dropped connection, a 5xx, a malformed or too large reply
-            // (`TooLarge`, never "not found"): it may be in Sent.
-            Err(SyncError::Jmap(_)) => Answer::Unanswered,
+            // A malformed or too large reply (`TooLarge`, never "not
+            // found"): it may be in Sent, and the next message may still be
+            // asked about.
+            Err(SyncError::Jmap(JmapError::TooLarge | JmapError::Malformed)) => Answer::Unanswered,
+            // A dropped connection, a timeout, a 5xx, a refused sign-in:
+            // it may be in Sent, and the server can't answer the rest.
+            Err(SyncError::Jmap(_)) => Answer::Unreachable,
             Err(e) => return Err(e),
         })
     }
