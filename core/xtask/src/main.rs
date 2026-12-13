@@ -918,17 +918,7 @@ fn test(ctx: &Ctx) -> Result<Outcome, Error> {
         TestRunner::Nextest { profile, .. } if extras => Some(doc_test_args(profile)),
         TestRunner::Nextest { .. } | TestRunner::CargoTest => None,
     };
-    // The fixture loader's tests (#289), in the core and through the FFI.
-    let fixtures = [
-        ("mailcrane-core", "fixtures"),
-        ("mailcrane-ffi", DEBUG_FIXTURES),
-    ]
-    .map(|(krate, feature)| {
-        test_args(
-            nextest,
-            &["-p", krate, "--features", feature, "--lib", "fixtures"],
-        )
-    });
+    let fixtures = fixture_test_args(nextest);
     // Each command runs even when one before it failed, as the doctests did
     // when one cargo test ran them all, and the step names every one that
     // failed, so one run shows every broken test.
@@ -941,6 +931,28 @@ fn test(ctx: &Ctx) -> Result<Outcome, Error> {
         results.push((args.as_slice(), run(&ctx.core, &cargo(), args)?));
     }
     Ok(failed_commands(&results).map_or(Outcome::Passed, Outcome::Failed))
+}
+
+/// The tests that need a fixtures feature (#289, #1724), in the core and through the
+/// FFI: all of each crate's lib tests with the feature on, with no name filter, so a
+/// gated test whose path lacks `fixtures` is not skipped. The workspace run has the
+/// feature off, so it never ran them.
+fn fixture_test_args(nextest: bool) -> [Vec<&'static str>; 2] {
+    [
+        ("mailcrane-core", "fixtures"),
+        ("mailcrane-ffi", DEBUG_FIXTURES),
+    ]
+    .map(|(krate, feature)| {
+        let rest = [
+            "-p",
+            krate,
+            "--features",
+            feature,
+            "--lib",
+            "--no-fail-fast",
+        ];
+        test_args(nextest, &rest)
+    })
 }
 
 // ---------------------------------------------------------- release guard
@@ -1532,6 +1544,35 @@ mod tests {
             test_args(false, &rest),
             ["test", "-p", "mailcrane-core", "--lib", "fixtures"]
         );
+    }
+
+    /// #1724: the feature-gated tests run without a name filter, so one named without
+    /// "fixtures" is not skipped.
+    #[test]
+    fn the_fixture_commands_carry_no_name_filter() {
+        for nextest in [true, false] {
+            let [core, ffi] = fixture_test_args(nextest);
+            let head: &[&str] = if nextest {
+                &["nextest", "run"]
+            } else {
+                &["test"]
+            };
+            for (got, krate, feature) in [
+                (core, "mailcrane-core", "fixtures"),
+                (ffi, "mailcrane-ffi", "debug-fixtures"),
+            ] {
+                let tail = [
+                    "-p",
+                    krate,
+                    "--features",
+                    feature,
+                    "--lib",
+                    "--no-fail-fast",
+                ];
+                let want: Vec<&str> = head.iter().copied().chain(tail).collect();
+                assert_eq!(got, want);
+            }
+        }
     }
 
     /// #1617: the doctests and the fixture loader tests run in exactly one part, the last.

@@ -141,7 +141,8 @@ fn an_unset_clock_is_the_wall_clock() {
 /// the Undo window completes only the actions that are due, so Undo still
 /// works; `next_action_due` says when the held one is due.
 /// Needs `load_test_mail`, so it runs with `debug-fixtures`, as CI's
-/// `cargo test -p mailcrane-ffi --features debug-fixtures` does.
+/// `cargo test -p mailcrane-ffi --features debug-fixtures --lib` does, with no name
+/// filter (#1724).
 #[cfg(feature = "debug-fixtures")]
 #[test]
 fn a_local_account_keeps_a_held_action_until_its_window_ends() {

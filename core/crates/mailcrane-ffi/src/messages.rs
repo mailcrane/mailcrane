@@ -3233,9 +3233,8 @@ b@example.net"
 
     /// #1405 property: for every message fixture, stored through the body download's own path
     /// (`import_fixtures` saves with `sync::initial::save_body`, as sync does), the paperclip
-    /// is there exactly when the reader lists a file. Needs `debug-fixtures`; its name holds
-    /// "fixtures", so CI's `cargo test -p mailcrane-ffi --features debug-fixtures --lib
-    /// fixtures` runs it.
+    /// is there exactly when the reader lists a file. Needs `debug-fixtures`; CI's
+    /// `cargo test -p mailcrane-ffi --features debug-fixtures --lib` runs it (#1724).
     #[cfg(feature = "debug-fixtures")]
     #[test]
     fn the_paperclip_matches_the_reader_for_all_fixtures() {
@@ -4538,7 +4537,8 @@ b@example.net"
     /// path) has no rows for PGP/MIME's own parts. Opened with no usable key, it lists no
     /// attachments, not the ciphertext; with alice's key, the decrypted message's own. Needs
     /// `load_test_mail`, so it runs with `debug-fixtures`, as CI's
-    /// `cargo test -p mailcrane-ffi --features debug-fixtures` does.
+    /// `cargo test -p mailcrane-ffi --features debug-fixtures --lib` does, with no name
+    /// filter (#1724).
     #[cfg(feature = "debug-fixtures")]
     #[test]
     fn an_encrypted_message_lists_no_protocol_parts_with_or_without_a_key() {
