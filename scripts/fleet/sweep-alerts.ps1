@@ -132,3 +132,30 @@ function Update-TunnelState([string] $Path, [bool] $Down, [datetime] $At) {
 function Test-EmuHasStatus([string] $EmuPath) {
     try { return [bool]((Get-Content -Raw -LiteralPath $EmuPath) -match "ValidateSet\([^)]*'status'[^)]*\)\]\s*\[string\]\s*\`$Verb") } catch { return $false }
 }
+
+# Gradle daemons in a Win32_Process-shaped list (ProcessId, CommandLine, WorkingSetSize), for the memory row (#2066).
+# Gradle's daemon JVM names org.gradle.launcher.daemon.bootstrap.GradleDaemon on its command line. Daemons are
+# shared by Gradle version and JVM settings, not kept per worktree, so one `gradlew --stop` from any android/
+# checkout stops them all. $null (the list wasn't read) gives $null.
+function Get-GradleDaemons($Procs) {
+    if ($null -eq $Procs) { return $null }
+    return @(@($Procs) | Where-Object { $_ -and "$($_.CommandLine)" -match 'GradleDaemon' } |
+        ForEach-Object { [pscustomobject]@{ Id = [int]$_.ProcessId; MB = [int]([double]$_.WorkingSetSize / 1MB) } })
+}
+
+# The MEMORY LOW row (#1971, #2066), or $null when memory is fine. Below $StopUnder (2.5 GB) it names the top
+# users and says what to do: `gradlew --stop` when Gradle daemons run (or when they couldn't be counted); below
+# $HoldUnder (2 GB) it also says to hold heavy jobs. $Top: strings "name pid MB". $Daemons: Get-GradleDaemons' rows or $null.
+function Get-MemoryRow($AvailMB, [int] $HoldUnder, [int] $StopUnder, [string[]] $Top, $Daemons) {
+    if ($null -eq $AvailMB -or [int]$AvailMB -ge [Math]::Max($HoldUnder, $StopUnder)) { return $null }
+    $limit = if ([int]$AvailMB -lt $HoldUnder) { $HoldUnder } else { $StopUnder }
+    $actions = @()
+    if ($null -eq $Daemons) { $actions += 'run `gradlew --stop` in an android/ checkout if Gradle daemons run (they could not be counted)' }
+    elseif (@($Daemons).Count -gt 0) {
+        $mb = [int](@($Daemons) | Measure-Object -Property MB -Sum).Sum
+        $actions += "$(@($Daemons).Count) Gradle daemon(s) hold $mb MB: run ``gradlew --stop`` in an android/ checkout (it stops them all, whichever worktree started them)"
+    }
+    if ([int]$AvailMB -lt $HoldUnder) { $actions += 'hold heavy jobs' }
+    if ($actions.Count -eq 0) { $actions += 'no Gradle daemon is running: close the biggest user above or wait' }
+    return "MEMORY LOW: $AvailMB MB available (under $limit); using the most: $(@($Top) -join '; '). Claude Code stops background processes when memory runs out: $($actions -join '; ') (#1971, #2066)."
+}
