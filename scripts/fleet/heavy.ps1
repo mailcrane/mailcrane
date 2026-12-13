@@ -1349,11 +1349,11 @@ try {
 } finally {
     Remove-PriorityMarker
     Remove-LockIfOurs $PID $myStart
-    # Before the slot is let go, so only the holder writes while it holds it (#737).
-    Write-LogRow $(if ($code -eq 0) { 'ok' } else { 'failed' }) $code
     Release-Slots
     $mutex1.Dispose()
     $mutex2.Dispose()
+    # After the slot is let go (#737 review): stopping the sampler never holds up the next run. The log has its own mutex.
+    Write-LogRow $(if ($code -eq 0) { 'ok' } else { 'failed' }) $code
     # A server (#1210) runs on with the record ended: its process is still alive, so it reads as live.
     Write-JobRecord ([DateTime]::UtcNow.Ticks) $code
 }

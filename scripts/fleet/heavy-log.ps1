@@ -47,7 +47,7 @@ function Get-HeavyCommandClass([string[]] $Words) {
         $tasks = @($words | Select-Object -Skip ($gradleAt + 1) | Where-Object { $_ -notmatch '^-' })
         $text = $tasks -join ' '
         if ($text -match '(?i)roborazzi') { return 'gradle-roborazzi' }
-        if ($text -match '(?i)connected|androidtest') { return 'gradle-connected' }
+        if ($text -match '(?i)connected') { return 'gradle-connected' }
         if ($text -match '(?i)lint|detekt') { return 'gradle-lint' }
         if ($text -match '(?i)test') { return 'gradle-test' }
         if ($text -match '(?i)assemble|bundle|build|compile') { return 'gradle-assemble' }
@@ -88,6 +88,7 @@ function Add-HeavyLogRow([DateTime] $Started, [string] $Seat, [string] $Class, $
         )
         $lock = [System.Threading.Mutex]::new($false, "$LockName-log")
         try { $have = $lock.WaitOne(5000) } catch [System.Threading.AbandonedMutexException] { $have = $true }
+        if (-not $have) { throw 'the log is locked by another writer' }
         $max = if ($env:MAILCRANE_HEAVY_LOG_MAX_BYTES) { [long]$env:MAILCRANE_HEAVY_LOG_MAX_BYTES } else { 5MB }
         if ((Test-Path -LiteralPath $path) -and (Get-Item -LiteralPath $path).Length -ge $max) {
             Move-Item -Force -LiteralPath $path -Destination ([IO.Path]::ChangeExtension($path, '1.csv'))

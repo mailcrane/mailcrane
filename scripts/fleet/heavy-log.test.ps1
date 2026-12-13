@@ -68,6 +68,7 @@ $cases = @(
     @{ w = @('./gradlew', ':app:lintDebug'); c = 'gradle-lint' }
     @{ w = @('./gradlew', ':app:verifyRoborazziDebug'); c = 'gradle-roborazzi' }
     @{ w = @('./gradlew', ':app:connectedDebugAndroidTest'); c = 'gradle-connected' }
+    @{ w = @('./gradlew', ':app:assembleDebugAndroidTest'); c = 'gradle-assemble' }
     @{ w = @('powershell', '-Command', 'exit 0'); c = 'other' }
 )
 foreach ($case in $cases) {
