@@ -38,6 +38,7 @@ import app.mailcrane.core.SignInKind
 import app.mailcrane.core.SyncErrorKind
 import app.mailcrane.oauth.OAuthResult
 import app.mailcrane.oauth.OAuthSignIn
+import app.mailcrane.ui.ViewModelsUnderTest
 import app.mailcrane.ui.messagelist.errorText
 import app.mailcrane.ui.theme.MailcraneTheme
 import kotlinx.coroutines.Dispatchers
@@ -163,16 +164,25 @@ class SignInAgainTest {
         Dispatchers.setMain(UnconfinedTestDispatcher())
     }
 
+    /** Every view model a test made: `@After` clears them before `resetMain()`, so none outlives its test (#2026). */
+    private val views = ViewModelsUnderTest()
+
     @After
     fun tearDown() {
-        Dispatchers.resetMain()
+        try {
+            views.clear()
+        } finally {
+            Dispatchers.resetMain()
+        }
     }
 
     private val live = FakeLive()
     private val inbox = FakeInbox()
 
     private fun viewModel(core: MailcraneCore) =
-        SignInAgainViewModel(core, inbox, live).apply { io = UnconfinedTestDispatcher() }
+        views.make(SignInAgainViewModel::class) { SignInAgainViewModel(core, inbox, live) }.apply {
+            io = UnconfinedTestDispatcher()
+        }
 
     @Test
     fun aFinishedSignInIsKeptForTheSameAccountAndTheAccountsAreReadAgain() =
@@ -526,7 +536,10 @@ class SignInAgainTest {
 
                     override suspend fun unsentCount(accountId: Long): Int = 0
                 }
-            val vm = SignInAgainViewModel(SignInAgainCore(), inbox, live, details)
+            val vm =
+                views.make(SignInAgainViewModel::class) {
+                    SignInAgainViewModel(SignInAgainCore(), inbox, live, details)
+                }
             assertEquals(AccountDetailsLoader("ann", "imap.example.org"), vm.detailsFor(7))
             assertEquals(AccountDetailsLoader(), vm.detailsFor(8))
             assertEquals(AccountDetailsLoader("ann", "api.example.org", jmap = true), vm.detailsFor(9))

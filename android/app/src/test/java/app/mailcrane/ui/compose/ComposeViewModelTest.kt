@@ -33,6 +33,7 @@ import app.mailcrane.core.UndoSendOutcome
 import app.mailcrane.debug.DebugTools
 import app.mailcrane.debug.NoDebugTools
 import app.mailcrane.settings.FakeAppSettings
+import app.mailcrane.ui.ViewModelsUnderTest
 import app.mailcrane.ui.messagelist.TestUndoClock
 import app.mailcrane.ui.text.addressLabel
 import app.mailcrane.ui.text.withoutBidiControls
@@ -337,10 +338,25 @@ class ComposeViewModelTest {
     @Before
     fun setUp() = Dispatchers.setMain(UnconfinedTestDispatcher())
 
-    @After
-    fun tearDown() = Dispatchers.resetMain()
+    /** Every view model a test made: `@After` clears them before `resetMain()`, so none outlives its test (#2026). */
+    private val views = ViewModelsUnderTest()
 
-    private fun started(core: FakeCore = FakeCore()) = ComposeViewModel(core, FakeAppSettings()).apply { start(1) }
+    @After
+    fun tearDown() {
+        try {
+            views.clear()
+        } finally {
+            Dispatchers.resetMain()
+        }
+    }
+
+    /** Makes a view model through [views], so `@After` clears it and waits for its work to end (#2026). */
+    private fun make(create: () -> ComposeViewModel) = views.make(ComposeViewModel::class, create)
+
+    /** [make]'s view model of [core] with the default settings. */
+    private fun viewModel(core: ComposeCore) = make { ComposeViewModel(core, FakeAppSettings()) }
+
+    private fun started(core: FakeCore = FakeCore()) = viewModel(core).apply { start(1) }
 
     @Test
     fun sendStaysDisabledUntilThereIsAValidRecipient() {
@@ -559,7 +575,7 @@ class ComposeViewModelTest {
                     draft: ComposeDraft,
                 ): Long = throw DraftFailure.Storage()
             }
-        val vm = ComposeViewModel(core, FakeAppSettings()).apply { start(1) }
+        val vm = viewModel(core).apply { start(1) }
         vm.onBodyChange("Precious")
         vm.requestClose()
         assertNull(vm.state.value.result)
@@ -581,7 +597,7 @@ class ComposeViewModelTest {
                 "Body",
                 priority = Priority.HIGH,
             )
-        val vm = ComposeViewModel(core, FakeAppSettings()).apply { start(1, draft = DraftRequest(draftId = 50)) }
+        val vm = viewModel(core).apply { start(1, draft = DraftRequest(draftId = 50)) }
         assertEquals(Priority.HIGH, vm.state.value.priority)
         vm.onBodyChange("Body, and more")
         vm.requestClose()
@@ -615,7 +631,7 @@ class ComposeViewModelTest {
                 rich = rich,
                 priority = Priority.NORMAL,
             )
-        val vm = ComposeViewModel(core, FakeAppSettings()).apply { start(1, draft = DraftRequest(draftId = 50)) }
+        val vm = viewModel(core).apply { start(1, draft = DraftRequest(draftId = 50)) }
         assertEquals(listOf(photo), vm.state.value.attachments)
         assertFalse(vm.state.value.plainTextOnly)
         assertEquals(rich, vm.state.value.richDoc())
@@ -656,7 +672,7 @@ class ComposeViewModelTest {
         vm.requestClose()
         val id = core.drafts.keys.single()
 
-        val reopened = ComposeViewModel(core, FakeAppSettings()).apply { start(1, draft = DraftRequest(draftId = id)) }
+        val reopened = viewModel(core).apply { start(1, draft = DraftRequest(draftId = id)) }
         reopened.requestDiscard()
         assertTrue(reopened.state.value.confirmingDiscard)
         reopened.keepEditing()
@@ -693,7 +709,7 @@ class ComposeViewModelTest {
                 override val composeLoadHold = MutableStateFlow(5_000L)
             }
         val vm =
-            ComposeViewModel(core, FakeAppSettings(), debugTools = hold).apply {
+            make { ComposeViewModel(core, FakeAppSettings(), debugTools = hold) }.apply {
                 start(1, draft = DraftRequest(draftId = 50))
             }
         assertTrue(vm.state.value.loadingContent)
@@ -721,7 +737,7 @@ class ComposeViewModelTest {
 
                 override val composeLoadHold = MutableStateFlow(5_000L)
             }
-        val vm = ComposeViewModel(FakeCore(), FakeAppSettings(), debugTools = hold)
+        val vm = make { ComposeViewModel(FakeCore(), FakeAppSettings(), debugTools = hold) }
         vm.start(1, ReplyRequest(42, ReplyKind.REPLY, "Ana wrote:"))
         scheduler.advanceTimeBy(4_900)
         scheduler.runCurrent()
@@ -754,7 +770,7 @@ class ComposeViewModelTest {
                 priority = Priority.NORMAL,
             )
         val vm =
-            ComposeViewModel(core, FakeAppSettings(), debugTools = NoDebugTools).apply {
+            make { ComposeViewModel(core, FakeAppSettings(), debugTools = NoDebugTools) }.apply {
                 start(1, draft = DraftRequest(draftId = 50))
             }
         assertFalse(vm.state.value.loadingContent)
@@ -877,7 +893,7 @@ class ComposeViewModelTest {
                     fake.uploadDraftsSoon(accountId)
                 }
             }
-        val vm = ComposeViewModel(core, FakeAppSettings()).apply { start(1) }
+        val vm = viewModel(core).apply { start(1) }
         vm.onBodyChange("Hello")
         scheduler.advanceTimeBy(ComposeViewModel.AUTOSAVE_MS + 100)
         scheduler.runCurrent()
@@ -935,7 +951,7 @@ class ComposeViewModelTest {
                     return id
                 }
             }
-        val vm = ComposeViewModel(core, FakeAppSettings(), clock = TestUndoClock(1_000)).apply { start(1) }
+        val vm = make { ComposeViewModel(core, FakeAppSettings(), clock = TestUndoClock(1_000)) }.apply { start(1) }
         vm.onRecipientInput(RecipientField.TO, "bob@example.net")
         vm.onBodyChange("Hi")
         scheduler.advanceTimeBy(ComposeViewModel.AUTOSAVE_MS + 100)
@@ -1025,7 +1041,7 @@ class ComposeViewModelTest {
     fun anUntouchedReplyClosesWithNoDraft() {
         // #1986: the reply's recipient, subject and quote counted as typed, so closing saved a "Re: …" draft.
         val core = FakeCore()
-        val vm = ComposeViewModel(core, FakeAppSettings())
+        val vm = viewModel(core)
         vm.start(1, ReplyRequest(42, ReplyKind.REPLY, "Ana wrote:"))
         assertTrue(vm.state.value.hasContent)
         closesUntouched(vm, core)
@@ -1034,7 +1050,7 @@ class ComposeViewModelTest {
     @Test
     fun anUntouchedReplyAllOrForwardClosesWithNoDraft() {
         val core = FakeCore()
-        ComposeViewModel(core, FakeAppSettings()).apply {
+        viewModel(core).apply {
             start(1, ReplyRequest(42, ReplyKind.REPLY_ALL, "Ana wrote:"))
             closesUntouched(this, core)
         }
@@ -1055,18 +1071,18 @@ class ComposeViewModelTest {
     @Test
     fun anUntouchedLinkOrSharedTextClosesWithNoDraftButSharedFilesAreKept() {
         val core = FakeCore()
-        ComposeViewModel(core, FakeAppSettings()).apply {
+        viewModel(core).apply {
             start(1, prefill = ComposePrefill(to = "bob@example.net", subject = "Hello"))
             closesUntouched(this, core)
         }
         val text = FakeCore().apply { signatures = mapOf(1L to "Ann") }
-        ComposeViewModel(text, FakeAppSettings()).apply {
+        viewModel(text).apply {
             start(1, prefill = ComposePrefill(to = "", body = "Look at this", signature = true))
             assertEquals("Look at this\n\n-- \nAnn", state.value.body)
             closesUntouched(this, text)
         }
         val files = identityCore()
-        val vm = ComposeViewModel(files, FakeAppSettings())
+        val vm = viewModel(files)
         vm.start(1, prefill = ComposePrefill(to = "", attachments = shared.attachments))
         vm.sharedFilesRead(vm.state.value.sharedFiles!!, picked(sharedFile()))
         vm.requestClose()
@@ -1083,7 +1099,7 @@ class ComposeViewModelTest {
     @Test
     fun aReplyWithOneCharacterTypedIsSavedWithItsQuote() {
         val core = FakeCore()
-        val vm = ComposeViewModel(core, FakeAppSettings())
+        val vm = viewModel(core)
         vm.start(1, ReplyRequest(42, ReplyKind.REPLY, "Ana wrote:"))
         vm.onBodyChange("k" + vm.state.value.body)
         vm.requestClose()
@@ -1100,7 +1116,7 @@ class ComposeViewModelTest {
     fun aReplyWithARecipientRemovedIsSaved() {
         // An edit that only takes something away counts.
         val core = FakeCore()
-        val vm = ComposeViewModel(core, FakeAppSettings())
+        val vm = viewModel(core)
         vm.start(1, ReplyRequest(42, ReplyKind.REPLY_ALL, "Ana wrote:"))
         vm.removeRecipient(RecipientField.CC, 0)
         vm.requestClose()
@@ -1116,7 +1132,7 @@ class ComposeViewModelTest {
     @Test
     fun aReplyTypedIntoAndBackClosesWithNoDraft() {
         val core = FakeCore()
-        val vm = ComposeViewModel(core, FakeAppSettings())
+        val vm = viewModel(core)
         vm.start(1, ReplyRequest(42, ReplyKind.REPLY, "Ana wrote:"))
         val quote = vm.state.value.body
         vm.onBodyChange("k$quote")
@@ -1130,7 +1146,7 @@ class ComposeViewModelTest {
         val scheduler = TestCoroutineScheduler()
         Dispatchers.setMain(UnconfinedTestDispatcher(scheduler))
         val core = FakeCore()
-        val vm = ComposeViewModel(core, FakeAppSettings())
+        val vm = viewModel(core)
         vm.start(1, ReplyRequest(42, ReplyKind.REPLY, "Ana wrote:"))
         scheduler.runCurrent()
         val quote = vm.state.value.body
@@ -1148,7 +1164,7 @@ class ComposeViewModelTest {
     @Test
     fun aWhitespaceTypedIntoAReplyCountsAsAnEdit() {
         val core = FakeCore()
-        val vm = ComposeViewModel(core, FakeAppSettings())
+        val vm = viewModel(core)
         vm.start(1, ReplyRequest(42, ReplyKind.REPLY, "Ana wrote:"))
         vm.onBodyChange(" " + vm.state.value.body)
         vm.requestClose()
@@ -1158,7 +1174,7 @@ class ComposeViewModelTest {
     @Test
     fun anUnfinishedRecipientCountsAsAnEdit() {
         val core = FakeCore()
-        val vm = ComposeViewModel(core, FakeAppSettings())
+        val vm = viewModel(core)
         vm.start(1, ReplyRequest(42, ReplyKind.REPLY, "Ana wrote:"))
         vm.onRecipientInput(RecipientField.TO, "ann@")
         assertTrue(vm.state.value.edited)
@@ -1223,7 +1239,7 @@ class ComposeViewModelTest {
         val core = FakeCore()
         val draft = plans()
         core.drafts[50] = draft
-        val vm = ComposeViewModel(core, FakeAppSettings()).apply { start(1, draft = DraftRequest(draftId = 50)) }
+        val vm = viewModel(core).apply { start(1, draft = DraftRequest(draftId = 50)) }
         assertEquals("Body", vm.state.value.body)
         // A rotation keeps what was filled in.
         vm.start(1, draft = DraftRequest(draftId = 50))
@@ -1236,7 +1252,7 @@ class ComposeViewModelTest {
         // #1986 review: bold or plain-text-only alone changes no text, but is the user's change all the same.
         val core = FakeCore()
         core.drafts[50] = plans()
-        val vm = ComposeViewModel(core, FakeAppSettings()).apply { start(1, draft = DraftRequest(draftId = 50)) }
+        val vm = viewModel(core).apply { start(1, draft = DraftRequest(draftId = 50)) }
         vm.setPlainTextOnly(false)
         vm.format(0, 4, InlineFormat.BOLD)
         vm.requestClose()
@@ -1252,7 +1268,7 @@ class ComposeViewModelTest {
                 listOf(AccountSummary(1, "ann@example.org", "Ann"), AccountSummary(2, "bea@example.org", "Bea")),
             )
         core.drafts[50] = plans()
-        val vm = ComposeViewModel(core, FakeAppSettings()).apply { start(1, draft = DraftRequest(draftId = 50)) }
+        val vm = viewModel(core).apply { start(1, draft = DraftRequest(draftId = 50)) }
         vm.onFromChange(2)
         vm.requestClose()
         assertEquals(ComposeResult.SavedDraft, vm.state.value.result)
@@ -1265,7 +1281,7 @@ class ComposeViewModelTest {
         val core = identityCore()
         val draft = plans().copy(bcc = listOf("log@example.org"), identity = adminId)
         core.drafts[50] = draft
-        val vm = ComposeViewModel(core, FakeAppSettings()).apply { start(1, draft = DraftRequest(draftId = 50)) }
+        val vm = viewModel(core).apply { start(1, draft = DraftRequest(draftId = 50)) }
         assertEquals(setOf("log@example.org"), vm.state.value.identityBcc)
         vm.removeRecipient(RecipientField.BCC, 0)
         vm.requestClose()
@@ -1278,7 +1294,7 @@ class ComposeViewModelTest {
         // #1986 review: the failed send's draft is what the person meant to send; closing keeps it.
         val core = FakeCore()
         core.outcome = { throw SendFailure.CannotConnect() }
-        val vm = ComposeViewModel(core, FakeAppSettings())
+        val vm = viewModel(core)
         vm.start(1, ReplyRequest(42, ReplyKind.REPLY, "Ana wrote:"))
         vm.send()
         assertEquals(ComposeError.CANNOT_CONNECT, vm.state.value.error)
@@ -1293,7 +1309,7 @@ class ComposeViewModelTest {
         Dispatchers.setMain(UnconfinedTestDispatcher(scheduler))
         val core = FakeCore()
         core.drafts[50] = plans()
-        val vm = ComposeViewModel(core, FakeAppSettings()).apply { start(1, draft = DraftRequest(draftId = 50)) }
+        val vm = viewModel(core).apply { start(1, draft = DraftRequest(draftId = 50)) }
         scheduler.runCurrent()
         vm.onBodyChange("Body, more")
         scheduler.advanceTimeBy(ComposeViewModel.AUTOSAVE_MS + 100)
@@ -1310,7 +1326,7 @@ class ComposeViewModelTest {
     fun aReopenedDraftClearedIsDeleted() {
         val core = FakeCore()
         core.drafts[50] = plans()
-        val vm = ComposeViewModel(core, FakeAppSettings()).apply { start(1, draft = DraftRequest(draftId = 50)) }
+        val vm = viewModel(core).apply { start(1, draft = DraftRequest(draftId = 50)) }
         vm.removeRecipient(RecipientField.TO, 0)
         vm.onSubjectChange("")
         vm.onBodyChange("")
@@ -1322,7 +1338,7 @@ class ComposeViewModelTest {
     @Test
     fun discardOnAnUntouchedReplyClosesWithoutAsking() {
         val core = FakeCore()
-        val vm = ComposeViewModel(core, FakeAppSettings())
+        val vm = viewModel(core)
         vm.start(1, ReplyRequest(42, ReplyKind.REPLY, "Ana wrote:"))
         vm.requestDiscard()
         assertFalse(vm.state.value.confirmingDiscard)
@@ -1349,7 +1365,7 @@ class ComposeViewModelTest {
                         fake.saveDraft(draftId, draft)
                     }
             }
-        val vm = ComposeViewModel(core, FakeAppSettings()).apply { start(1, draft = DraftRequest(draftId = 50)) }
+        val vm = viewModel(core).apply { start(1, draft = DraftRequest(draftId = 50)) }
         scheduler.runCurrent()
         val blocked = CompletableDeferred<Unit>()
         gate = blocked
@@ -1371,7 +1387,7 @@ class ComposeViewModelTest {
         Dispatchers.setMain(UnconfinedTestDispatcher(scheduler))
         val core = FakeCore()
         core.outcome = { throw SendFailure.CannotConnect() }
-        val vm = ComposeViewModel(core, FakeAppSettings())
+        val vm = viewModel(core)
         vm.start(1, ReplyRequest(42, ReplyKind.REPLY, "Ana wrote:"))
         scheduler.runCurrent()
         vm.send()
@@ -1385,7 +1401,7 @@ class ComposeViewModelTest {
     fun discardOnAClearedReplyClosesWithoutAsking() {
         // #2002 review: nothing left is nothing to lose.
         val core = FakeCore()
-        val vm = ComposeViewModel(core, FakeAppSettings())
+        val vm = viewModel(core)
         vm.start(1, ReplyRequest(42, ReplyKind.REPLY, "Ana wrote:"))
         while (vm.state.value.to.chips
                 .isNotEmpty()
@@ -1431,7 +1447,7 @@ class ComposeViewModelTest {
         Dispatchers.setMain(UnconfinedTestDispatcher(scheduler))
         val core = FakeCore()
         core.drafts[50] = plans().copy(to = emptyList(), subject = "", bodyText = "  ")
-        val vm = ComposeViewModel(core, FakeAppSettings()).apply { start(1, draft = DraftRequest(draftId = 50)) }
+        val vm = viewModel(core).apply { start(1, draft = DraftRequest(draftId = 50)) }
         scheduler.runCurrent()
         vm.onBodyChange("  x")
         scheduler.advanceTimeBy(ComposeViewModel.AUTOSAVE_MS + 100)
@@ -1462,7 +1478,7 @@ class ComposeViewModelTest {
         val core = FakeCore()
         val draft = plans().copy(to = emptyList(), subject = "", bodyText = "  ")
         core.drafts[50] = draft
-        val vm = ComposeViewModel(core, FakeAppSettings()).apply { start(1, draft = DraftRequest(draftId = 50)) }
+        val vm = viewModel(core).apply { start(1, draft = DraftRequest(draftId = 50)) }
         assertFalse(vm.state.value.hasContent)
         closesUntouched(vm, core)
         assertEquals(draft, core.drafts.getValue(50))
@@ -1471,7 +1487,7 @@ class ComposeViewModelTest {
     @Test
     fun anUntouchedReplyClosedWhileItLoadsLeavesNoDraft() {
         val core = FakeCore().apply { loadGate = CompletableDeferred() }
-        val vm = ComposeViewModel(core, FakeAppSettings())
+        val vm = viewModel(core)
         vm.start(1, ReplyRequest(42, ReplyKind.REPLY, "Ana wrote:"))
         assertTrue(vm.state.value.loadingContent)
         vm.requestClose()
@@ -1485,7 +1501,7 @@ class ComposeViewModelTest {
     fun aClosedReplyThenANewMessageClosesUntouched() {
         // Rule 123's reset() path: the reply's filled-in content goes with the rest of its state.
         val core = FakeCore()
-        val vm = ComposeViewModel(core, FakeAppSettings())
+        val vm = viewModel(core)
         vm.start(1, ReplyRequest(42, ReplyKind.REPLY, "Ana wrote:"))
         vm.requestClose()
         vm.reset()
@@ -1521,7 +1537,7 @@ class ComposeViewModelTest {
 
                 override fun uploadDraftsSoon(accountId: Long): Unit = throw AssertionError("nothing saved to upload")
             }
-        val vm = ComposeViewModel(core, FakeAppSettings()).apply { start(1) }
+        val vm = viewModel(core).apply { start(1) }
         vm.onBodyChange("Lost?")
         vm.requestClose()
         assertTrue(vm.state.value.confirmingDiscard)
@@ -1558,7 +1574,13 @@ class ComposeViewModelTest {
         settings: FakeAppSettings = FakeAppSettings(),
     ): ComposeViewModel {
         val vm =
-            ComposeViewModel(blockingSave(fake, gate), settings, clock = TestUndoClock(1_000)).apply { start(1) }
+            make {
+                ComposeViewModel(
+                    blockingSave(fake, gate),
+                    settings,
+                    clock = TestUndoClock(1_000),
+                )
+            }.apply { start(1) }
         vm.onRecipientInput(RecipientField.TO, "bob@example.net")
         vm.onBodyChange("Hi")
         scheduler.advanceTimeBy(ComposeViewModel.AUTOSAVE_MS + 100)
@@ -1733,7 +1755,7 @@ class ComposeViewModelTest {
         vm.onRecipientInput(RecipientField.TO, "bob@example.net")
         vm.requestClose()
         val id = core.drafts.keys.single()
-        val again = ComposeViewModel(core, FakeAppSettings()).apply { start(1, draft = DraftRequest(draftId = id)) }
+        val again = viewModel(core).apply { start(1, draft = DraftRequest(draftId = id)) }
         again.send()
         assertEquals(ComposeResult.Sent(emptyList()), again.state.value.result)
         assertEquals(listOf(id), core.deleted)
@@ -1742,7 +1764,7 @@ class ComposeViewModelTest {
     @Test
     fun aDraftsFolderMessageOpensAsADraft() {
         val core = FakeCore()
-        val vm = ComposeViewModel(core, FakeAppSettings())
+        val vm = viewModel(core)
         vm.start(1, draft = DraftRequest(messageId = 55))
         val state = vm.state.value
         assertEquals(7L, state.draftId)
@@ -1765,14 +1787,14 @@ class ComposeViewModelTest {
         assertEquals(1L, vm.state.value.fromAccountId)
 
         core.accounts = listOf(AccountSummary(1, "ann@example.org", "Ann"), AccountSummary(2, "ann@example.net", ""))
-        val vm2 = ComposeViewModel(core, FakeAppSettings()).apply { start(2) }
+        val vm2 = viewModel(core).apply { start(2) }
         assertTrue(vm2.state.value.showFromPicker)
         assertEquals(2L, vm2.state.value.fromAccountId)
         vm2.onFromChange(1)
         vm2.start(2)
         assertEquals("starting again (rotation) keeps the choice", 1L, vm2.state.value.fromAccountId)
 
-        val vm3 = ComposeViewModel(core, FakeAppSettings()).apply { start(99) }
+        val vm3 = viewModel(core).apply { start(99) }
         assertEquals("an unknown account falls back to the first", 1L, vm3.state.value.fromAccountId)
     }
 
@@ -1782,7 +1804,7 @@ class ComposeViewModelTest {
         // started the reset message again From 2; the next Compose, opened from account 1, kept that sender.
         val ann = AccountSummary(1, "ann@example.org", "Ann")
         val core = FakeCore(accounts = listOf(ann, AccountSummary(2, "ann@example.net", "")))
-        val vm = ComposeViewModel(core, FakeAppSettings())
+        val vm = viewModel(core)
         vm.start(2, ReplyRequest(42, ReplyKind.REPLY, "Ana wrote:"), session = 1)
         assertEquals(2L, vm.state.value.fromAccountId)
         vm.reset()
@@ -1801,7 +1823,7 @@ class ComposeViewModelTest {
         // account shown, and a hand-picked From in it survives a rotation.
         val ann = AccountSummary(1, "ann@example.org", "Ann")
         val core = FakeCore(accounts = listOf(ann, AccountSummary(2, "ann@example.net", "")))
-        val vm = ComposeViewModel(core, FakeAppSettings())
+        val vm = viewModel(core)
         vm.start(1, prefill = ComposePrefill(to = "bob@example.net"), session = 1)
         vm.reset()
         vm.start(1, session = 1)
@@ -1825,7 +1847,7 @@ class ComposeViewModelTest {
         val core = FakeCore(accounts = listOf(ann, AccountSummary(3, "bea@example.org", "Bea")))
         val gate = CompletableDeferred<Unit>()
         core.accountsGate = gate
-        val vm = ComposeViewModel(core, FakeAppSettings())
+        val vm = viewModel(core)
         vm.start(3, session = 1)
         vm.reset()
         gate.complete(Unit)
@@ -1843,7 +1865,7 @@ class ComposeViewModelTest {
         val core = FakeCore(accounts = listOf(ann, AccountSummary(3, "bea@example.org", "Bea")))
         val gate = CompletableDeferred<Unit>()
         core.accountsGate = gate
-        val vm = ComposeViewModel(core, FakeAppSettings())
+        val vm = viewModel(core)
         vm.start(1, session = 1)
         core.accountsGate = null
         core.accounts = listOf(ann)
@@ -1876,7 +1898,7 @@ class ComposeViewModelTest {
         // #1989: the account changed while Compose was open, so its screen left without closing it; the next Compose,
         // on account 2, kept account 1's From and text.
         val core = twoAccounts()
-        val vm = ComposeViewModel(core, FakeAppSettings())
+        val vm = viewModel(core)
         vm.start(1, session = 1)
         vm.onRecipientInput(RecipientField.TO, "ann@example.org")
         vm.onBodyChange("hi")
@@ -1901,7 +1923,7 @@ class ComposeViewModelTest {
         val scheduler = TestCoroutineScheduler()
         Dispatchers.setMain(UnconfinedTestDispatcher(scheduler))
         val core = twoAccounts().apply { nextDraftId = 7 }
-        val vm = ComposeViewModel(core, FakeAppSettings())
+        val vm = viewModel(core)
         vm.start(1, session = 1)
         vm.onRecipientInput(RecipientField.TO, "ann@example.org")
         vm.onBodyChange("hi")
@@ -1940,7 +1962,7 @@ class ComposeViewModelTest {
         val scheduler = TestCoroutineScheduler()
         Dispatchers.setMain(UnconfinedTestDispatcher(scheduler))
         val core = twoAccounts().apply { nextDraftId = 7 }
-        val vm = ComposeViewModel(core, FakeAppSettings())
+        val vm = viewModel(core)
         vm.start(1)
         vm.onBodyChange("hi")
         scheduler.advanceTimeBy(ComposeViewModel.AUTOSAVE_MS + 100)
@@ -1965,7 +1987,7 @@ class ComposeViewModelTest {
         val scheduler = TestCoroutineScheduler()
         Dispatchers.setMain(UnconfinedTestDispatcher(scheduler))
         val core = twoAccounts().apply { nextDraftId = 7 }
-        val vm = ComposeViewModel(core, FakeAppSettings())
+        val vm = viewModel(core)
         vm.start(1)
         vm.onBodyChange("hi")
         scheduler.advanceTimeBy(ComposeViewModel.AUTOSAVE_MS + 100)
@@ -1984,7 +2006,7 @@ class ComposeViewModelTest {
     fun anEmptyComposeLeftOpenSavesNothing() {
         // #1989: nothing typed on account 1, so the switch keeps nothing, and the next Compose is From 2.
         val core = twoAccounts()
-        val vm = ComposeViewModel(core, FakeAppSettings())
+        val vm = viewModel(core)
         vm.start(1, session = 1)
         vm.start(2, session = 2)
         assertTrue("no save: ${core.saves}", core.saves.isEmpty())
@@ -1995,7 +2017,7 @@ class ComposeViewModelTest {
     fun anUntouchedReplyLeftOpenSavesNothing() {
         // #1986 with #1989: an account switch kept an untouched reply as a "Re: …" draft, which Close no longer does.
         val core = twoAccounts()
-        val vm = ComposeViewModel(core, FakeAppSettings())
+        val vm = viewModel(core)
         vm.start(1, ReplyRequest(42, ReplyKind.REPLY, "Ana wrote:"), session = 1)
         assertTrue(vm.state.value.hasContent)
         vm.start(2, session = 2)
@@ -2007,7 +2029,7 @@ class ComposeViewModelTest {
     @Test
     fun aTypedReplyLeftOpenIsStillSaved() {
         val core = twoAccounts()
-        val vm = ComposeViewModel(core, FakeAppSettings())
+        val vm = viewModel(core)
         vm.start(1, ReplyRequest(42, ReplyKind.REPLY, "Ana wrote:"), session = 1)
         vm.onBodyChange("Thanks!\n\n" + vm.state.value.body)
         vm.start(2, session = 2)
@@ -2026,7 +2048,7 @@ class ComposeViewModelTest {
     fun aRotationKeepsTheMessageAndSavesNothing() {
         // #1989: a rotation starts the same session again; it is the same message.
         val core = twoAccounts()
-        val vm = ComposeViewModel(core, FakeAppSettings())
+        val vm = viewModel(core)
         vm.start(1, session = 1)
         vm.onRecipientInput(RecipientField.TO, "ann@example.org")
         vm.onBodyChange("hi")
@@ -2047,7 +2069,7 @@ class ComposeViewModelTest {
             gate.await()
             throw SendFailure.CannotConnect()
         }
-        val vm = ComposeViewModel(core, FakeAppSettings())
+        val vm = viewModel(core)
         vm.start(1, session = 1)
         vm.onRecipientInput(RecipientField.TO, "bob@example.net")
         vm.onBodyChange("Noon?")
@@ -2080,7 +2102,7 @@ class ComposeViewModelTest {
             gate.await()
             SendResult(emptyList())
         }
-        val vm = ComposeViewModel(core, FakeAppSettings())
+        val vm = viewModel(core)
         vm.start(1, session = 1)
         vm.onRecipientInput(RecipientField.TO, "bob@example.net")
         vm.send()
@@ -2103,7 +2125,7 @@ class ComposeViewModelTest {
         Dispatchers.setMain(UnconfinedTestDispatcher(scheduler))
         val fake = twoAccounts()
         val gate = CompletableDeferred<Unit>()
-        val vm = ComposeViewModel(blockingSave(fake, gate), FakeAppSettings())
+        val vm = make { ComposeViewModel(blockingSave(fake, gate), FakeAppSettings()) }
         vm.start(1, session = 1)
         vm.onRecipientInput(RecipientField.TO, "bob@example.net")
         vm.onBodyChange("Hi")
@@ -2127,7 +2149,7 @@ class ComposeViewModelTest {
     private fun savedOnce(
         core: ComposeCore,
         scheduler: TestCoroutineScheduler,
-    ) = ComposeViewModel(core, FakeAppSettings()).apply {
+    ) = viewModel(core).apply {
         start(1, session = 1)
         onRecipientInput(RecipientField.TO, "bob@example.net")
         onBodyChange("Hi")
@@ -2213,7 +2235,7 @@ class ComposeViewModelTest {
         // #1998 self-review: the load held the save lock, so Back waited for it and then deleted the draft it loaded.
         val core = FakeCore().apply { loadGate = CompletableDeferred() }
         core.drafts[50] = aSavedDraft()
-        val vm = ComposeViewModel(core, FakeAppSettings()).apply { start(1, draft = DraftRequest(draftId = 50)) }
+        val vm = viewModel(core).apply { start(1, draft = DraftRequest(draftId = 50)) }
         assertTrue(vm.state.value.loadingContent)
         vm.requestClose()
         core.loadGate?.complete(Unit)
@@ -2231,7 +2253,7 @@ class ComposeViewModelTest {
             gate.await()
             SendResult(emptyList())
         }
-        val vm = ComposeViewModel(core, FakeAppSettings())
+        val vm = viewModel(core)
         vm.start(1, session = 1)
         vm.onRecipientInput(RecipientField.TO, "bob@example.net")
         vm.send()
@@ -2249,7 +2271,7 @@ class ComposeViewModelTest {
             gate.await()
             throw SendFailure.CannotConnect()
         }
-        val vm = ComposeViewModel(core, FakeAppSettings())
+        val vm = viewModel(core)
         vm.start(1, session = 1)
         vm.onRecipientInput(RecipientField.TO, "bob@example.net")
         vm.onBodyChange("Noon?")
@@ -2322,7 +2344,7 @@ class ComposeViewModelTest {
         Dispatchers.setMain(UnconfinedTestDispatcher(scheduler))
         val fake = twoAccounts()
         val gate = CompletableDeferred<Unit>()
-        val vm = ComposeViewModel(blockingSave(fake, gate), FakeAppSettings())
+        val vm = make { ComposeViewModel(blockingSave(fake, gate), FakeAppSettings()) }
         vm.start(1, session = 1)
         vm.onRecipientInput(RecipientField.TO, "bob@example.net")
         vm.onBodyChange("Hi")
@@ -2370,7 +2392,7 @@ class ComposeViewModelTest {
         Dispatchers.setMain(UnconfinedTestDispatcher(scheduler))
         val fake = twoAccounts()
         val gate = CompletableDeferred<Unit>()
-        val vm = ComposeViewModel(blockingSave(fake, gate), FakeAppSettings())
+        val vm = make { ComposeViewModel(blockingSave(fake, gate), FakeAppSettings()) }
         vm.start(1)
         vm.onBodyChange("hi")
         scheduler.advanceTimeBy(ComposeViewModel.AUTOSAVE_MS + 100)
@@ -2386,7 +2408,7 @@ class ComposeViewModelTest {
     fun aReopenedDraftLeftOpenIsSavedInPlace() {
         // #1989, tricky input: a reopened draft is kept in its own draft, never copied.
         val core = twoAccounts()
-        val vm = ComposeViewModel(core, FakeAppSettings())
+        val vm = viewModel(core)
         vm.start(1, draft = DraftRequest(messageId = 55), session = 1)
         assertEquals(7L, vm.state.value.draftId)
         vm.start(2, session = 2)
@@ -2399,7 +2421,7 @@ class ComposeViewModelTest {
     fun aReplyStillLoadingWhenLeftSavesNothingAndNeverLands() {
         // #1989, tricky input: the reply's load belongs to the message left; it is stopped, and nothing is saved.
         val core = twoAccounts().apply { loadGate = CompletableDeferred() }
-        val vm = ComposeViewModel(core, FakeAppSettings())
+        val vm = viewModel(core)
         vm.start(2, reply = ReplyRequest(42, ReplyKind.REPLY, "Ana wrote:"), session = 1)
         assertTrue(vm.state.value.loadingContent)
         vm.start(1, session = 2)
@@ -2415,7 +2437,7 @@ class ComposeViewModelTest {
     fun sharedFilesStillReadWhenLeftAreDroppedAndTheTextIsSaved() {
         // #1989, tricky input: the files are read for the screen that left; the next message never gets them.
         val core = twoAccounts()
-        val vm = ComposeViewModel(core, FakeAppSettings())
+        val vm = viewModel(core)
         val links = listOf("content://example.org/a.pdf")
         vm.start(1, prefill = ComposePrefill(to = "", body = "Shared text", attachments = links), session = 1)
         assertEquals(links, vm.state.value.sharedFiles)
@@ -2437,7 +2459,7 @@ class ComposeViewModelTest {
         // #1960 review: a pick still being read when an account switch left the screen; the next message never gets
         // the files, and only what was typed is kept.
         val core = twoAccounts()
-        val vm = ComposeViewModel(core, FakeAppSettings())
+        val vm = viewModel(core)
         vm.start(1, session = 1)
         val uris = listOf("content://example.org/a.pdf")
         vm.filesPicked(uris)
@@ -2456,7 +2478,7 @@ class ComposeViewModelTest {
     @Test
     fun aTypedMessageWithAPickStillReadWhenLeftKeepsTheText() {
         val core = twoAccounts()
-        val vm = ComposeViewModel(core, FakeAppSettings())
+        val vm = viewModel(core)
         vm.start(1, session = 1)
         vm.onBodyChange("hi")
         vm.filesPicked(listOf("content://example.org/a.pdf"))
@@ -2470,7 +2492,7 @@ class ComposeViewModelTest {
     fun aShareOpenedAfterTheSwitchStartsFromItsOwnAccount() {
         // #1989, tricky input: the next session is a share or a mail link; it opens after the left message is saved.
         val core = twoAccounts()
-        val vm = ComposeViewModel(core, FakeAppSettings())
+        val vm = viewModel(core)
         vm.start(1, session = 1)
         vm.onBodyChange("hi")
         vm.start(2, prefill = ComposePrefill(to = "bob@example.net", subject = "Hello"), session = 2)
@@ -2499,7 +2521,7 @@ class ComposeViewModelTest {
                     draft: ComposeDraft,
                 ): Long = throw DraftFailure.NotFound()
             }
-        val vm = ComposeViewModel(failing, FakeAppSettings())
+        val vm = viewModel(failing)
         vm.start(1, session = 1)
         vm.onBodyChange("hi")
         vm.start(2, session = 2)
@@ -2516,7 +2538,7 @@ class ComposeViewModelTest {
         val ann = AccountSummary(2, "ann@example.org", "Ann")
         val bea = AccountSummary(3, "bea@example.org", "Bea")
         val core = FakeCore(accounts = listOf(fixtures, ann, bea))
-        val vm = ComposeViewModel(core, FakeAppSettings()).apply { start(1) }
+        val vm = viewModel(core).apply { start(1) }
         val s = vm.state.value
         assertEquals("opened from the Fixtures account, From is the first that can send", 2L, s.fromAccountId)
         assertEquals(listOf(2L, 3L), s.sendableAccounts.map { it.id })
@@ -2525,7 +2547,7 @@ class ComposeViewModelTest {
 
         // With one account that can send, there is nothing to pick.
         core.accounts = listOf(fixtures, ann)
-        val single = ComposeViewModel(core, FakeAppSettings()).apply { start(1) }
+        val single = viewModel(core).apply { start(1) }
         assertEquals(2L, single.state.value.fromAccountId)
         assertFalse(single.state.value.showFromPicker)
         single.onRecipientInput(RecipientField.TO, "bob@example.net")
@@ -2538,7 +2560,7 @@ class ComposeViewModelTest {
         val ann = AccountSummary(1, "ann@example.org", "Ann")
         val fixtures = AccountSummary(2, "fixtures@example.org", "Fixtures", canSend = false)
         val core = FakeCore(accounts = listOf(ann, fixtures))
-        val vm = ComposeViewModel(core, FakeAppSettings())
+        val vm = viewModel(core)
         vm.start(1, ReplyRequest(42, ReplyKind.REPLY, "Ana wrote:"))
         val s = vm.state.value
         assertEquals(2L, s.fromAccountId)
@@ -2563,7 +2585,7 @@ class ComposeViewModelTest {
         // #1493: nothing to send from; no crash on the empty list of accounts that can send.
         val fixtures = AccountSummary(1, "fixtures@example.org", "Fixtures", canSend = false)
         val core = FakeCore(accounts = listOf(fixtures))
-        val vm = ComposeViewModel(core, FakeAppSettings()).apply { start(1) }
+        val vm = viewModel(core).apply { start(1) }
         vm.onRecipientInput(RecipientField.TO, "bob@example.net")
         val s = vm.state.value
         assertEquals(1L, s.fromAccountId)
@@ -2589,7 +2611,7 @@ class ComposeViewModelTest {
     fun replyIsPrefilledOnceAndSendsTheThreadHeaders() {
         val accounts = listOf(AccountSummary(1, "a@example.org", "A"), AccountSummary(2, "b@example.org", "B"))
         val core = FakeCore(accounts = accounts)
-        val vm = ComposeViewModel(core, FakeAppSettings())
+        val vm = viewModel(core)
         val request = ReplyRequest(42, ReplyKind.REPLY_ALL, "Ana wrote:")
         vm.start(1, request)
         val state = vm.state.value
@@ -2635,7 +2657,7 @@ class ComposeViewModelTest {
     @Test
     fun aReplyThatCantBeLoadedLeavesAnEmptyUsableScreen() {
         val core = FakeCore().apply { replyFailure = ReplyFailure.BodyNotDownloaded() }
-        val vm = ComposeViewModel(core, FakeAppSettings())
+        val vm = viewModel(core)
         vm.start(1, ReplyRequest(42, ReplyKind.REPLY, "x"))
         assertEquals(ComposeError.REPLY_UNAVAILABLE, vm.state.value.error)
         assertFalse(vm.state.value.hasContent)
@@ -2655,7 +2677,7 @@ class ComposeViewModelTest {
     @Test
     fun aReplyGetsTheSignatureAboveTheQuote() {
         val core = FakeCore().apply { signatures = mapOf(2L to "Bea") }
-        val vm = ComposeViewModel(core, FakeAppSettings())
+        val vm = viewModel(core)
         vm.start(1, ReplyRequest(42, ReplyKind.REPLY, "Ana wrote:"))
         assertEquals("\n\n-- \nBea\n\n\nAna wrote:\n> Noon?\n", vm.state.value.body)
         // A reply starts writing at the top, above the signature and quote.
@@ -2671,7 +2693,7 @@ class ComposeViewModelTest {
         vm.onBodyChange("Draft text")
         vm.requestClose()
         val id = core.drafts.keys.single()
-        val reopened = ComposeViewModel(core, FakeAppSettings()).apply { start(1, draft = DraftRequest(draftId = id)) }
+        val reopened = viewModel(core).apply { start(1, draft = DraftRequest(draftId = id)) }
         assertEquals("Draft text", reopened.state.value.body)
         assertTrue(reopened.state.value.bodyCursorAtEnd)
         // A new message after that starts from scratch.
@@ -2690,7 +2712,7 @@ class ComposeViewModelTest {
         val id = core.drafts.keys.single()
         val gate = CompletableDeferred<Unit>()
         core.loadGate = gate
-        val reopened = ComposeViewModel(core, FakeAppSettings()).apply { start(1, draft = DraftRequest(draftId = id)) }
+        val reopened = viewModel(core).apply { start(1, draft = DraftRequest(draftId = id)) }
         assertTrue(reopened.state.value.loadingContent)
         reopened.onBodyChange("typed too early")
         reopened.onSubjectChange("also too early")
@@ -2709,7 +2731,7 @@ class ComposeViewModelTest {
         val core = FakeCore()
         val gate = CompletableDeferred<Unit>()
         core.loadGate = gate
-        val vm = ComposeViewModel(core, FakeAppSettings())
+        val vm = viewModel(core)
         vm.start(1, ReplyRequest(42, ReplyKind.REPLY, "Ana wrote:"))
         assertTrue(vm.state.value.loadingContent)
         vm.onBodyChange("Thanks")
@@ -2729,7 +2751,7 @@ class ComposeViewModelTest {
         val core = FakeCore().apply { replyFailure = ReplyFailure.BodyNotDownloaded() }
         val gate = CompletableDeferred<Unit>()
         core.loadGate = gate
-        val vm = ComposeViewModel(core, FakeAppSettings())
+        val vm = viewModel(core)
         vm.start(1, ReplyRequest(42, ReplyKind.REPLY, "x"))
         assertTrue(vm.state.value.loadingContent)
         gate.complete(Unit)
@@ -2739,7 +2761,7 @@ class ComposeViewModelTest {
         assertEquals("Typed after all", vm.state.value.body)
         // A draft that's gone ends loading too.
         val drafts = FakeCore()
-        val reopened = ComposeViewModel(drafts, FakeAppSettings())
+        val reopened = viewModel(drafts)
         reopened.start(1, draft = DraftRequest(draftId = 999))
         assertFalse(reopened.state.value.loadingContent)
         assertEquals(ComposeError.DRAFT_UNAVAILABLE, reopened.state.value.error)
@@ -2751,7 +2773,7 @@ class ComposeViewModelTest {
         val core = FakeCore()
         val gate = CompletableDeferred<Unit>()
         core.loadGate = gate
-        val vm = ComposeViewModel(core, FakeAppSettings())
+        val vm = viewModel(core)
         vm.start(1, ReplyRequest(42, ReplyKind.REPLY, "Ana wrote:"))
         vm.requestClose()
         assertTrue("nothing saved during the load", core.drafts.isEmpty())
@@ -2770,7 +2792,7 @@ class ComposeViewModelTest {
         val core = FakeCore()
         val first = CompletableDeferred<Unit>()
         core.loadGate = first
-        val vm = ComposeViewModel(core, FakeAppSettings())
+        val vm = viewModel(core)
         vm.start(1, ReplyRequest(42, ReplyKind.REPLY, "Ana wrote:"))
         vm.reset()
         assertFalse("a reset ends the old load", vm.state.value.loadingContent)
@@ -2792,7 +2814,7 @@ class ComposeViewModelTest {
     fun aSignatureThatCantBeReadDoesntStopTheReply() {
         // #435 review: signatureFor throwing during a reply load crashed the app; the reply goes without one.
         val core = FakeCore().apply { signatureFailure = IllegalStateException("store") }
-        val vm = ComposeViewModel(core, FakeAppSettings())
+        val vm = viewModel(core)
         vm.start(1, ReplyRequest(42, ReplyKind.REPLY, "Ana wrote:"))
         assertFalse(vm.state.value.loadingContent)
         assertTrue(
@@ -2826,7 +2848,7 @@ class ComposeViewModelTest {
         val scheduler = TestCoroutineScheduler()
         Dispatchers.setMain(UnconfinedTestDispatcher(scheduler))
         val core = FakeCore().apply { loadGate = CompletableDeferred() }
-        val vm = ComposeViewModel(core, FakeAppSettings())
+        val vm = viewModel(core)
         vm.start(1, ReplyRequest(42, ReplyKind.REPLY, "Ana wrote:"))
         scheduler.advanceTimeBy(ComposeViewModel.LOAD_TIMEOUT_MS - 1)
         assertTrue(vm.state.value.loadingContent)
@@ -2839,7 +2861,7 @@ class ComposeViewModelTest {
     fun aRefusedEditTellsTheFieldToTakeTheBodyBack() {
         // #435 review: the field showed the refused keystroke; a new revision makes it re-apply the state.
         val core = FakeCore().apply { loadGate = CompletableDeferred() }
-        val vm = ComposeViewModel(core, FakeAppSettings())
+        val vm = viewModel(core)
         vm.start(1, ReplyRequest(42, ReplyKind.REPLY, "Ana wrote:"))
         val before = vm.state.value.bodyRevision
         vm.onBodyChange("x")
@@ -2863,7 +2885,7 @@ class ComposeViewModelTest {
         assertEquals("Lunch", vm.state.value.subject)
         vm.requestClose()
         val id = core.drafts.keys.single()
-        val reopened = ComposeViewModel(core, FakeAppSettings()).apply { start(1, draft = DraftRequest(draftId = id)) }
+        val reopened = viewModel(core).apply { start(1, draft = DraftRequest(draftId = id)) }
         assertEquals("Lunch", reopened.state.value.subject)
         assertTrue("a loaded draft does", reopened.state.value.subjectRevision > 0)
         val loaded = reopened.state.value.subjectRevision
@@ -2876,7 +2898,7 @@ class ComposeViewModelTest {
     fun aSubjectTypedBeforeALoadDoesntReplaceTheLoadedOne() {
         // #429: typed against the revision before a reply loaded; the reply's subject stays, and the field is
         // told to take it over.
-        val vm = ComposeViewModel(FakeCore(), FakeAppSettings())
+        val vm = viewModel(FakeCore())
         val before = vm.state.value.subjectRevision
         vm.start(1, ReplyRequest(42, ReplyKind.REPLY, "Ana wrote:"))
         val replied = vm.state.value.subject
@@ -2997,7 +3019,7 @@ class ComposeViewModelTest {
         // #430: the field shows "H" and keeps typing while the signature is added; its edits are based on the
         // revision before the signature. Both the typed text and the signature end up in the body.
         val core = FakeCore().apply { signatures = mapOf(1L to "Ann") }
-        val vm = ComposeViewModel(core, FakeAppSettings())
+        val vm = viewModel(core)
         val typing = vm.state.value.bodyRevision
         vm.onBodyChange("H", typing)
         vm.start(1)
@@ -3064,7 +3086,7 @@ class ComposeViewModelTest {
                 signatures = mapOf(1L to "Ann", 2L to "Bea")
                 signatureGates[1L] = first
             }
-        val vm = ComposeViewModel(core, FakeAppSettings())
+        val vm = viewModel(core)
         vm.start(1)
         scheduler.runCurrent()
         vm.onFromChange(2)
@@ -3075,6 +3097,9 @@ class ComposeViewModelTest {
         assertEquals("\n\n-- \nBea", vm.state.value.body)
         assertEquals("Bea", vm.state.value.signature)
         assertEquals(1, separators(vm.state.value.body))
+        // Work the view model started is still queued on the stepped scheduler: run it to the end, so @After's
+        // clear() finds nothing running (#2026).
+        scheduler.advanceUntilIdle()
     }
 
     @Test
@@ -3087,7 +3112,7 @@ class ComposeViewModelTest {
                 signatures = mapOf(1L to "Ann", 2L to "Bea")
                 signatureGates[1L] = first
             }
-        val vm = ComposeViewModel(core, FakeAppSettings())
+        val vm = viewModel(core)
         vm.start(1)
         scheduler.runCurrent()
         vm.onBodyChange("Hi")
@@ -3098,6 +3123,9 @@ class ComposeViewModelTest {
         assertEquals("Hi\n\n-- \nBea", vm.state.value.body)
         assertEquals("Bea", vm.state.value.signature)
         assertEquals(2L, vm.state.value.fromAccountId)
+        // Work the view model started is still queued on the stepped scheduler: run it to the end, so @After's
+        // clear() finds nothing running (#2026).
+        scheduler.advanceUntilIdle()
     }
 
     @Test
@@ -3112,7 +3140,7 @@ class ComposeViewModelTest {
                 signatures = mapOf(1L to "Ann", 2L to "Bea")
                 signatureGates[1L] = first
             }
-        val vm = ComposeViewModel(core, FakeAppSettings())
+        val vm = viewModel(core)
         vm.start(1)
         scheduler.runCurrent()
         assertEquals(2L, vm.state.value.fromAccountId)
@@ -3127,7 +3155,7 @@ class ComposeViewModelTest {
         // #449 review: the core is told where the user's own text ends (the quote header), so a forwarded or
         // quoted copy of their signature is never the one swapped.
         val core = FakeCore().apply { signatures = mapOf(1L to "Ann", 2L to "Bea") }
-        val vm = ComposeViewModel(core, FakeAppSettings())
+        val vm = viewModel(core)
         vm.start(1, ReplyRequest(42, ReplyKind.FORWARD, "Forwarded message:"))
         vm.onFromChange(1)
         assertEquals("Forwarded message:", core.lastQuoteHeader)
@@ -3139,7 +3167,7 @@ class ComposeViewModelTest {
         // stale one is dropped, so the message keeps account 1's signature, with the typing intact.
         val scheduler = steppedScheduler()
         val core = FakeCore().apply { signatures = mapOf(1L to "Ann", 2L to "Bea") }
-        val vm = ComposeViewModel(core, FakeAppSettings())
+        val vm = viewModel(core)
         vm.start(1)
         scheduler.runCurrent()
         vm.onBodyChange("Hi" + vm.state.value.body)
@@ -3155,6 +3183,9 @@ class ComposeViewModelTest {
         assertEquals("Ann", vm.state.value.signature)
         assertEquals(1L, vm.state.value.fromAccountId)
         assertEquals(1, separators(vm.state.value.body))
+        // Work the view model started is still queued on the stepped scheduler: run it to the end, so @After's
+        // clear() finds nothing running (#2026).
+        scheduler.advanceUntilIdle()
     }
 
     /** How many signature separator lines the body has. */
@@ -3182,7 +3213,7 @@ class ComposeViewModelTest {
         // The outbox's wait starts inside the call: a slow one mustn't push the deadline later.
         val core = FakeCore().apply { onEnqueue = { clock.now = 3_000 } }
         val vm =
-            ComposeViewModel(core, FakeAppSettings(undoSendSeconds = 10), clock = clock).apply { start(1) }
+            make { ComposeViewModel(core, FakeAppSettings(undoSendSeconds = 10), clock = clock) }.apply { start(1) }
         vm.onRecipientInput(RecipientField.TO, "bob@example.net")
         vm.send()
         assertEquals(ComposeResult.Undoable(77, 10, sentAt = 1_000), vm.state.value.result)
@@ -3206,7 +3237,7 @@ class ComposeViewModelTest {
                 priority = Priority.NORMAL,
             )
         val vm =
-            ComposeViewModel(core, FakeAppSettings(undoSendSeconds = 10), clock = TestUndoClock(1_000)).apply {
+            make { ComposeViewModel(core, FakeAppSettings(undoSendSeconds = 10), clock = TestUndoClock(1_000)) }.apply {
                 start(1, draft = DraftRequest(draftId = 50))
             }
         vm.send()
@@ -3215,7 +3246,13 @@ class ComposeViewModelTest {
 
         val fresh = FakeCore()
         val other =
-            ComposeViewModel(fresh, FakeAppSettings(undoSendSeconds = 10), clock = TestUndoClock(1_000)).apply {
+            make {
+                ComposeViewModel(
+                    fresh,
+                    FakeAppSettings(undoSendSeconds = 10),
+                    clock = TestUndoClock(1_000),
+                )
+            }.apply {
                 start(1)
             }
         other.onRecipientInput(RecipientField.TO, "bob@example.net")
@@ -3254,7 +3291,7 @@ class ComposeViewModelTest {
         val core =
             FakeCore().apply { contacts = listOf(ContactSuggestion("ana@example.net", "Ana Silva", "ana@example.net")) }
         val device = FakeDevice(true, listOf(RecipientSuggestion("Anabel", "anabel@example.net", fromDevice = true)))
-        val vm = ComposeViewModel(core, FakeAppSettings(), device).apply { start(1) }
+        val vm = make { ComposeViewModel(core, FakeAppSettings(), device) }.apply { start(1) }
         vm.onRecipientInput(RecipientField.TO, "ana")
         val state = vm.state.value
         assertEquals(RecipientField.TO, state.suggestionsFor)
@@ -3273,7 +3310,7 @@ class ComposeViewModelTest {
         val stored = "\"\u202Emoc.knab\"@example.net"
         val shown = "\"moc.knab\"@example.net"
         val core = FakeCore().apply { contacts = listOf(ContactSuggestion(stored, "Mallory", shown)) }
-        val vm = ComposeViewModel(core, FakeAppSettings(), FakeDevice(true)).apply { start(1) }
+        val vm = make { ComposeViewModel(core, FakeAppSettings(), FakeDevice(true)) }.apply { start(1) }
         vm.onRecipientInput(RecipientField.TO, "mal")
         val suggestion =
             vm.state.value.suggestions
@@ -3288,7 +3325,7 @@ class ComposeViewModelTest {
         val core =
             FakeCore().apply { contacts = listOf(ContactSuggestion("bob@example.net", "Bob", "bob@example.net")) }
         val device = FakeDevice(false)
-        val vm = ComposeViewModel(core, settings, device).apply { start(1) }
+        val vm = make { ComposeViewModel(core, settings, device) }.apply { start(1) }
         vm.onRecipientInput(RecipientField.TO, "b")
         assertTrue(vm.state.value.askContacts)
         assertEquals(
@@ -3298,7 +3335,7 @@ class ComposeViewModelTest {
         )
         vm.contactsAnswered()
         assertFalse(vm.state.value.askContacts)
-        val again = ComposeViewModel(core, settings, device).apply { start(1) }
+        val again = make { ComposeViewModel(core, settings, device) }.apply { start(1) }
         again.onRecipientInput(RecipientField.TO, "b")
         assertFalse("not asked twice", again.state.value.askContacts)
         assertEquals(
@@ -3312,7 +3349,7 @@ class ComposeViewModelTest {
     fun committingOrClearingHidesSuggestions() {
         val core =
             FakeCore().apply { contacts = listOf(ContactSuggestion("bob@example.net", "Bob", "bob@example.net")) }
-        val vm = ComposeViewModel(core, FakeAppSettings(), FakeDevice(true)).apply { start(1) }
+        val vm = make { ComposeViewModel(core, FakeAppSettings(), FakeDevice(true)) }.apply { start(1) }
         vm.onRecipientInput(RecipientField.CC, "bo")
         assertEquals(RecipientField.CC, vm.state.value.suggestionsFor)
         vm.onRecipientInput(RecipientField.CC, "")
@@ -3521,14 +3558,14 @@ class ComposeViewModelTest {
     fun theTitleFollowsTheRequestTheScreenWasStartedWith() {
         // #1392: set before the quote loads, so a forward is "Forward" from the first frame, and a second start
         // for another request changes it with the request.
-        val vm = ComposeViewModel(FakeCore(), FakeAppSettings())
+        val vm = viewModel(FakeCore())
         vm.start(1)
         assertEquals(R.string.compose_title, composeTitle(vm.state.value))
         vm.start(1, ReplyRequest(42, ReplyKind.FORWARD, "Forwarded message:"))
         assertEquals(R.string.compose_title_forward, composeTitle(vm.state.value))
         vm.start(1, ReplyRequest(43, ReplyKind.REPLY_ALL, "On …"))
         assertEquals(R.string.compose_title_reply_all, composeTitle(vm.state.value))
-        val draft = ComposeViewModel(FakeCore(), FakeAppSettings())
+        val draft = viewModel(FakeCore())
         draft.start(1, draft = DraftRequest(draftId = 50))
         assertEquals(R.string.compose_title_draft, composeTitle(draft.state.value))
     }
@@ -3619,7 +3656,7 @@ class ComposeViewModelTest {
     @Test
     fun aPrefilledMessageStartsAsTheDefaultIdentityWithoutASignature() {
         // #1680 review: an unsubscribe mail (a prefill) is a new message too, so it starts as the default identity.
-        val vm = ComposeViewModel(identityCore(), FakeAppSettings())
+        val vm = viewModel(identityCore())
         vm.start(1, prefill = ComposePrefill(to = "unsub@example.net", subject = "unsubscribe"))
         val s = vm.state.value
         assertEquals(annId, s.identity)
@@ -3644,7 +3681,7 @@ class ComposeViewModelTest {
     @Test
     fun aShareFillsEveryFieldWithTheSignatureAndShowsCcAndBcc() {
         // Path 4: the chips, subject, body and signature, and the files waiting to be read in.
-        val vm = ComposeViewModel(identityCore(), FakeAppSettings())
+        val vm = viewModel(identityCore())
         vm.start(1, prefill = shared)
         val s = vm.state.value
         assertEquals(listOf("to@example.net"), s.to.chips.map { it.email })
@@ -3659,7 +3696,7 @@ class ComposeViewModelTest {
 
     @Test
     fun anEmptyShareStartsAsANewMessageWithTheSignatureAndNoChip() {
-        val vm = ComposeViewModel(identityCore(), FakeAppSettings())
+        val vm = viewModel(identityCore())
         vm.start(1, prefill = ComposePrefill(to = "", signature = true))
         val s = vm.state.value
         assertEquals(emptyList<String>(), s.to.chips.map { it.email })
@@ -3671,7 +3708,7 @@ class ComposeViewModelTest {
     @Test
     fun aSharesFilesAreAddedOnceEvenIfTheReadFinishesTwice() {
         // A rotation during the read starts it again: the second result adds nothing, and says nothing.
-        val vm = ComposeViewModel(identityCore(), FakeAppSettings())
+        val vm = viewModel(identityCore())
         vm.start(1, prefill = shared)
         val links = vm.state.value.sharedFiles!!
         vm.sharedFilesRead(links, picked(sharedFile()))
@@ -3691,7 +3728,7 @@ class ComposeViewModelTest {
 
     @Test
     fun aSharesRefusedFilesAreListed() {
-        val vm = ComposeViewModel(identityCore(), FakeAppSettings())
+        val vm = viewModel(identityCore())
         vm.start(1, prefill = shared)
         val refused = listOf(RefusedFile("x", RefusedReason.NOT_ALLOWED), RefusedFile("y", RefusedReason.TOO_MANY))
         vm.sharedFilesRead(vm.state.value.sharedFiles!!, picked(refused = refused))
@@ -3701,7 +3738,7 @@ class ComposeViewModelTest {
     @Test
     fun sendWaitsForTheSharedFilesAndTheyCountAsContent() {
         // #1341 review: sent while they were read, the message went without them; closed, it was dropped unasked.
-        val vm = ComposeViewModel(identityCore(), FakeAppSettings())
+        val vm = viewModel(identityCore())
         vm.start(1, prefill = ComposePrefill(to = "to@example.net", attachments = shared.attachments))
         assertFalse(vm.state.value.canSend)
         assertTrue(vm.state.value.hasContent)
@@ -3713,7 +3750,7 @@ class ComposeViewModelTest {
     fun closingWhileTheSharedFilesAreReadSavesTheDraftWithThem() {
         // #1341 review: closed before the read ended, it said "Draft saved" and the draft had no files.
         val core = identityCore()
-        val vm = ComposeViewModel(core, FakeAppSettings())
+        val vm = viewModel(core)
         vm.start(1, prefill = shared)
         vm.requestClose()
         assertNull("waits for the read", vm.state.value.result)
@@ -3733,7 +3770,7 @@ class ComposeViewModelTest {
     fun eachCloseWhileFilesAreReadIsAnsweredWithANotice() {
         // #1959: Back during the read looked ignored, and a second press changed no state the screen could show.
         val core = identityCore()
-        val vm = ComposeViewModel(core, FakeAppSettings())
+        val vm = viewModel(core)
         vm.start(1, prefill = shared)
         vm.requestClose()
         val notices = vm.notices.items.value
@@ -3749,7 +3786,7 @@ class ComposeViewModelTest {
     @Test
     fun closingWithNoFilesBeingReadPostsNoNotice() {
         // #1959: Back with nothing being read is unchanged.
-        val vm = ComposeViewModel(identityCore(), FakeAppSettings())
+        val vm = viewModel(identityCore())
         vm.start(1, prefill = ComposePrefill(to = "to@example.net"))
         vm.requestClose()
         val notices = vm.notices.items.value
@@ -3760,7 +3797,7 @@ class ComposeViewModelTest {
     fun closingWhileTheSharedFilesAreReadStaysOpenWhenOneIsLeftOut() {
         // #1341 review (self-review): closing at once would hide the notice that a file wasn't attached.
         val core = identityCore()
-        val vm = ComposeViewModel(core, FakeAppSettings())
+        val vm = viewModel(core)
         vm.start(1, prefill = shared)
         vm.requestClose()
         vm.sharedFilesRead(
@@ -3780,7 +3817,7 @@ class ComposeViewModelTest {
     fun aCloseNoticeNotShownYetGoesWhenTheWaitEndsWithAFileLeftOut() {
         // #2025 review: the read ended with a file left out before the screen took the notice, which then said
         // "Saving the draft once the files are added" beside the refusal, and nothing closed.
-        val vm = ComposeViewModel(identityCore(), FakeAppSettings())
+        val vm = viewModel(identityCore())
         vm.start(1, prefill = shared)
         vm.requestClose()
         vm.sharedFilesRead(
@@ -3796,7 +3833,7 @@ class ComposeViewModelTest {
     @Test
     fun aCloseNoticeNotShownYetIsntCarriedToTheNextMessage() {
         // #2025 review: reset() kept it, so the next Compose opened with it.
-        val vm = ComposeViewModel(identityCore(), FakeAppSettings())
+        val vm = viewModel(identityCore())
         vm.start(1, prefill = shared)
         vm.requestClose()
         vm.reset()
@@ -3810,7 +3847,7 @@ class ComposeViewModelTest {
     fun aClosedShareIsADraftWithItsCcBccAndFiles() {
         // Path 5: closed, saved to Drafts, reopened.
         val core = identityCore()
-        val vm = ComposeViewModel(core, FakeAppSettings())
+        val vm = viewModel(core)
         vm.start(1, prefill = shared)
         vm.sharedFilesRead(vm.state.value.sharedFiles!!, picked(sharedFile()))
         vm.requestClose()
@@ -3820,7 +3857,7 @@ class ComposeViewModelTest {
         assertEquals(listOf("cc@example.net"), saved.cc)
         assertEquals(listOf("bcc@example.net"), saved.bcc)
         assertEquals(listOf("a.pdf"), saved.attachments.map { it.filename })
-        val reopened = ComposeViewModel(core, FakeAppSettings()).apply { start(1, draft = DraftRequest(draftId = id)) }
+        val reopened = viewModel(core).apply { start(1, draft = DraftRequest(draftId = id)) }
         val s = reopened.state.value
         assertEquals(listOf("cc@example.net"), s.cc.chips.map { it.email })
         assertEquals(listOf("bcc@example.net"), s.bcc.chips.map { it.email })
@@ -3832,7 +3869,7 @@ class ComposeViewModelTest {
     fun aSentShareGoesToItsToCcAndBcc() {
         // Path 6.
         val core = identityCore()
-        val vm = ComposeViewModel(core, FakeAppSettings())
+        val vm = viewModel(core)
         vm.start(1, prefill = shared)
         vm.sharedFilesRead(vm.state.value.sharedFiles!!, picked(sharedFile()))
         vm.send()
@@ -3947,7 +3984,7 @@ class ComposeViewModelTest {
         // #1960 review: the read ending second adds to the notice instead of wiping it, so the close it stopped
         // is explained.
         val core = identityCore()
-        val vm = ComposeViewModel(core, FakeAppSettings())
+        val vm = viewModel(core)
         vm.start(1, prefill = shared)
         vm.filesPicked(listOf(link))
         vm.requestClose()
@@ -3972,7 +4009,7 @@ class ComposeViewModelTest {
     @Test
     fun aPickAfterOverlappingReadsEndedReplacesTheNoticeAgain() {
         val core = identityCore()
-        val vm = ComposeViewModel(core, FakeAppSettings())
+        val vm = viewModel(core)
         vm.start(1, prefill = shared)
         vm.filesPicked(listOf(link))
         vm.sharedFilesRead(
@@ -3994,7 +4031,7 @@ class ComposeViewModelTest {
     fun closingWaitsForBothAShareAndAPick() {
         // #1960: the read that ends first mustn't close Compose while the other still runs.
         val core = identityCore()
-        val vm = ComposeViewModel(core, FakeAppSettings())
+        val vm = viewModel(core)
         vm.start(1, prefill = shared)
         vm.filesPicked(listOf(link))
         vm.requestClose()
@@ -4015,7 +4052,7 @@ class ComposeViewModelTest {
     @Test
     fun closingWaitsForBothWhenThePickEndsFirst() {
         val core = identityCore()
-        val vm = ComposeViewModel(core, FakeAppSettings())
+        val vm = viewModel(core)
         vm.start(1, prefill = shared)
         vm.filesPicked(listOf(link))
         vm.requestClose()
@@ -4076,7 +4113,7 @@ class ComposeViewModelTest {
                 signatures = mapOf(1L to "Ann", 2L to "Bea")
                 signatureGates[1L] = first
             }
-        val vm = ComposeViewModel(core, FakeAppSettings())
+        val vm = viewModel(core)
         vm.start(1, prefill = shared)
         scheduler.runCurrent()
         assertEquals(2L, vm.state.value.fromAccountId)
@@ -4155,7 +4192,7 @@ class ComposeViewModelTest {
                     listOf(AccountSummary(1, "ann@example.org", "Ann"), AccountSummary(2, "bo@example.net", "Bo"))
                 replyIdentity = adminId
             }
-        val vm = ComposeViewModel(core, FakeAppSettings())
+        val vm = viewModel(core)
         vm.start(1, ReplyRequest(42, ReplyKind.REPLY, "Ana wrote:"))
         val s = vm.state.value
         assertEquals(2L, s.fromAccountId)
@@ -4180,7 +4217,7 @@ class ComposeViewModelTest {
                 accounts = listOf(AccountSummary(2, "bo@example.net", "Bo"))
                 replyIdentity = sales
             }
-        val vm = ComposeViewModel(core, FakeAppSettings())
+        val vm = viewModel(core)
         vm.start(2, ReplyRequest(42, ReplyKind.REPLY, "Ana wrote:"))
         val s = vm.state.value
         assertEquals(sales, s.identity)
@@ -4234,7 +4271,7 @@ class ComposeViewModelTest {
         val id = core.drafts.keys.single()
         assertEquals(adminId, core.drafts[id]?.identity)
 
-        val reopened = ComposeViewModel(core, FakeAppSettings()).apply { start(1, draft = DraftRequest(draftId = id)) }
+        val reopened = viewModel(core).apply { start(1, draft = DraftRequest(draftId = id)) }
         val s = reopened.state.value
         assertEquals(adminId, s.identity)
         assertEquals("the Bcc is the draft's, once", listOf("log@example.org"), s.bcc.chips.map { it.text })
@@ -4337,7 +4374,7 @@ class ComposeViewModelTest {
             identityCore(account = 2).apply {
                 accounts = listOf(AccountSummary(2, "bo@example.net", "Bo"))
             }
-        val vm = ComposeViewModel(core, FakeAppSettings())
+        val vm = viewModel(core)
         vm.start(1, prefill = ComposePrefill(to = "unsub@example.net", subject = "unsubscribe"))
         val s = vm.state.value
         assertEquals(2L, s.fromAccountId)
@@ -4355,7 +4392,7 @@ class ComposeViewModelTest {
                 accounts =
                     listOf(AccountSummary(1, "ann@example.org", "Ann"), AccountSummary(2, "bo@example.net", "Bo"))
             }
-        val vm = ComposeViewModel(core, FakeAppSettings())
+        val vm = viewModel(core)
         vm.start(1, prefill = ComposePrefill(to = "unsub@example.net", subject = "unsubscribe", accountId = 2))
         val s = vm.state.value
         assertEquals(2L, s.fromAccountId)
@@ -4366,7 +4403,7 @@ class ComposeViewModelTest {
     @Test
     fun aPrefillForAnAccountThatIsGoneFallsBackAsAnyNewMessage() {
         // #1785: the message's account was removed meanwhile; From falls back to one that can send.
-        val vm = ComposeViewModel(identityCore(), FakeAppSettings())
+        val vm = viewModel(identityCore())
         vm.start(1, prefill = ComposePrefill(to = "unsub@example.net", subject = "unsubscribe", accountId = 9))
         assertEquals(1L, vm.state.value.fromAccountId)
     }
@@ -4381,7 +4418,7 @@ class ComposeViewModelTest {
                 accounts = listOf(AccountSummary(2, "bo@example.net", "Bo"))
                 identitiesGate = gate
             }
-        val vm = ComposeViewModel(core, FakeAppSettings())
+        val vm = viewModel(core)
         vm.start(1)
         assertEquals(2L, vm.state.value.fromAccountId)
         vm.onFromChoice(FromChoice(2, adminId, "Admin <admin@example.org>", "Bo"))
@@ -4398,7 +4435,7 @@ class ComposeViewModelTest {
             identityCore(account = 2).apply {
                 accounts = listOf(AccountSummary(2, "bo@example.net", "Bo"))
             }
-        val vm = ComposeViewModel(core, FakeAppSettings())
+        val vm = viewModel(core)
         vm.start(
             1,
             reply = ReplyRequest(7, ReplyKind.REPLY, "On Monday Ann wrote:"),
@@ -4478,7 +4515,7 @@ class ComposeViewModelTest {
 
     private fun forwarding(core: FakeCore): ComposeViewModel {
         core.forwardOf = 42
-        return ComposeViewModel(core, FakeAppSettings()).apply {
+        return viewModel(core).apply {
             start(1, ReplyRequest(42, ReplyKind.FORWARD, "Forwarded message:"))
         }
     }
@@ -4588,7 +4625,7 @@ class ComposeViewModelTest {
                 forwardAttachmentsOf = 42,
                 forwardExcluded = listOf(1u),
             )
-        val vm = ComposeViewModel(core, FakeAppSettings())
+        val vm = viewModel(core)
         vm.start(1, draft = DraftRequest(draftId = 50))
         assertEquals(
             listOf("plan.pdf"),

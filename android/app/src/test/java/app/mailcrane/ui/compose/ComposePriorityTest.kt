@@ -44,17 +44,21 @@ class ComposePriorityTest {
     @Before
     fun setUp() = Dispatchers.setMain(UnconfinedTestDispatcher())
 
-    private val made = ViewModelsUnderTest()
+    /** Every view model a test made: `@After` clears them before `resetMain()`, so none outlives its test (#2026). */
+    private val views = ViewModelsUnderTest()
 
     @After
     fun tearDown() {
         // Their saves must end before Main is reset (#2003).
-        made.clear()
-        Dispatchers.resetMain()
+        try {
+            views.clear()
+        } finally {
+            Dispatchers.resetMain()
+        }
     }
 
     private fun viewModel(core: ComposeViewModelTest.FakeCore) =
-        made.make(ComposeViewModel::class) { ComposeViewModel(core, FakeAppSettings()) }
+        views.make(ComposeViewModel::class) { ComposeViewModel(core, FakeAppSettings()) }
 
     private val one = listOf(AccountSummary(1, "ann@example.org", "Ann"))
 
@@ -144,7 +148,7 @@ class ComposePriorityTest {
                 override val composeLoadHold = MutableStateFlow(1_000L)
             }
         val vm =
-            made.make(ComposeViewModel::class) {
+            views.make(ComposeViewModel::class) {
                 ComposeViewModel(core, FakeAppSettings(), debugTools = hold)
             }
         vm.start(1, draft = DraftRequest(draftId = 50))
