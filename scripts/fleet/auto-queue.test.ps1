@@ -75,9 +75,9 @@ function Write-Status([string] $Sha, [string] $State = 'success', [string] $By =
         Set-Content -Encoding utf8 (Join-Path $dir "status-$Sha.json")
 }
 function New-Node([int] $N, [string[]] $Labels = @('fleet', 'review-cleared'), [string] $Body = '', [string] $Base = 'main',
-    $Queue = $null, $Auto = $null, [object[]] $Removed = @(), [bool] $Draft = $false, [string[]] $Files = @('core/src/lib.rs'), [string] $Commit = '', [int[]] $Linked = @()) {
+    $Queue = $null, $Auto = $null, [object[]] $Removed = @(), [bool] $Draft = $false, [string[]] $Files = @('core/src/lib.rs'), [string] $Commit = '', [int[]] $Linked = @(), [string] $Author = 'fleet-account') {
     @{
-        id = "PR_node_$N"; number = $N; baseRefName = $Base; headRefOid = (Head $N); body = $Body; isDraft = $Draft
+        id = "PR_node_$N"; number = $N; baseRefName = $Base; headRefOid = (Head $N); body = $Body; isDraft = $Draft; author = @{ login = $Author }
         labels = @{ nodes = @($Labels | ForEach-Object { @{ name = $_ } }) }
         commits = @{ nodes = @($(if ($Commit) { @{ commit = @{ committedDate = $Commit } } })) }
         files = @{ totalCount = @($Files).Count; nodes = @($Files | ForEach-Object { @{ path = $_ } }) }
@@ -139,11 +139,12 @@ $nodes = @(
     (New-Node 34 -Auto @{ enabledAt = '2026-11-28T21:00:00Z' } -Commit '2026-11-28T20:00:00Z' -Body "Closes #50 and closes #51`n`n## Notes`nfixes #51 again; deferred to #60"),  # every closing issue named: left alone
     (New-Node 35 -Auto @{ enabledAt = '2026-11-28T21:00:00Z' } -Commit '2026-11-28T20:00:00Z' -Body "Closes #50" -Linked @(52)),   # a sidebar link no line names: disarmed
     (New-Node 36 -Queue @{ state = 'QUEUED' } -Commit '2026-11-28T20:00:00Z' -Body "Closes #50`n`n## Notes`nfixes #53"),   # queued, stray: dequeued; its note is there already
-    (New-Node 37 -Auto @{ enabledAt = '2026-11-28T21:00:00Z' } -Commit '2026-11-28T20:00:00Z' -Body "Closes #50`n`n## Notes`nfixes #54" -Removed @(@{ createdAt = '2026-11-28T21:30:00Z'; reason = 'removed' }))   # stray with a second set: a second note
+    (New-Node 37 -Auto @{ enabledAt = '2026-11-28T21:00:00Z' } -Commit '2026-11-28T20:00:00Z' -Body "Closes #50`n`n## Notes`nfixes #54" -Removed @(@{ createdAt = '2026-11-28T21:30:00Z'; reason = 'removed' })),   # stray with a second set: a second note
+    (New-Node 38 -Auto @{ enabledAt = '2026-11-28T21:00:00Z' } -Commit '2026-11-28T20:00:00Z' -Body "Closes #50`n`n## Notes`nupstream: fixes #55" -Author 'app/renovate')   # Renovate: exempt
 )
 @{ data = @{ repository = @{ pullRequests = @{ nodes = $nodes } } } } | ConvertTo-Json -Depth 10 |
     Set-Content -Encoding utf8 (Join-Path $dir 'list.json')
-foreach ($n in 1..37) { Write-Pr $n }
+foreach ($n in 1..38) { Write-Pr $n }
 # #36 already has its note (this head, this stray set); #37 has a note for another set on the same head.
 @{ comments = @(@{ body = "**auto-queue:** ...`n`n<!-- auto-queue-disarmed $(Head 36) --><!-- auto-queue-body $(Head 36) #53 -->"; author = @{ login = 'github-actions' } }) } |
     ConvertTo-Json -Depth 4 | Set-Content -Encoding utf8 (Join-Path $dir 'comments-36.json')
@@ -227,8 +228,9 @@ try {
     Check ($note33.Count -eq 1) 'one note for it'
     Check ($out -match '#34 skipped: already queued \(armed on this head\)' -and @($lines -match '^pr (merge|comment) 34 ').Count -eq 0) "a body whose closing issues are all named is left alone:`n$out"
     Check ($out -match '#35 disarmed: its merge would also close #52' -and @($lines -match '^pr merge 35 .*--disable-auto').Count -eq 1) "a Development-sidebar link no line names disarms:`n$out"
-    Check ($out -match '#36 disarmed: its merge would also close #53' -and @($lines -match '^dequeue id=PR_node_36$').Count -eq 1 -and @($lines -match '^pr comment 36 ').Count -eq 0) "a queued PR is dequeued, with no second note for the same head and set:`n$out"
+    Check ($out -match '#36 disarmed: its merge would also close #53' -and @($lines -match '^dequeue id=PR_node_36$').Count -eq 1 -and @($lines -match '^pr comment 36 ').Count -eq 1) "a queued PR is dequeued and gets a note, even with an older note for the same head and set (a second disarm must not read as an ejection):`n$out"
     Check ($out -match '#37 disarmed' -and @($lines -match '^pr comment 37 ').Count -eq 1) 'another stray set on the same head gets its own note'
+    Check ($out -match '#38 skipped' -and @($lines -match '^pr (merge|comment) 38 ').Count -eq 0) "Renovate's PR is exempt, as in merge.ps1:`n$out"
     Check ($out -match '#9 \| merge: #9 refused: ci-ok on the head is failure') "merge.ps1's own guards still apply (red CI)"
     Check ($out -match "#10 \| merge: #10 refused: it was opened by a-contributor") "a contributor's PR is refused"
     Check ($out -match '#11 skipped: the merge queue removed it \(merge_group_failure\)') 'an evicted PR is not queued again'

@@ -68,6 +68,7 @@ query($o: String!, $n: String!) {
     pullRequests(states: OPEN, labels: ["fleet"], first: 100) {
       nodes {
         id number baseRefName headRefOid isDraft body
+        author { login }
         closingIssuesReferences(first: 50) { nodes { number repository { name owner { login } } } }
         labels(first: 30) { nodes { name } }
         files(first: 100) { totalCount nodes { path } }
@@ -171,10 +172,10 @@ function Clear-Armed($Pr, [string] $Why, [string] $BodyTag = '') {
     if ($null -eq $raw) { return }
     $comments = @((($raw | ConvertFrom-Json).comments))
     if ($BodyTag) {
-        # A body edit (#1650): one note per head and per set of stray issues. The base marker stays in the note
-        # (Test-OwnDequeue reads it, so this dequeue isn't taken for an ejection), the tag makes it per set.
+        # A body edit (#1650): a note for every real disarm (a repeat run finds nothing left to turn off and returns
+        # above). A note is needed each time: Test-OwnDequeue reads its base marker, so this dequeue isn't taken for
+        # an ejection when the body goes stray again on the same head. The tag names the stray set.
         $tagMarker = "<!-- auto-queue-body $($Pr.headRefOid) $BodyTag -->"
-        if (@($comments | Where-Object { "$($_.body)".Contains($tagMarker) }).Count -gt 0) { return }
         Add-Comment $n "**auto-queue:** $Why, so $($done -join ' and '). Name the issue on a ``Closes #n`` line at the top of the body, or reword the mention or unlink it; auto-queue re-queues the PR by itself once the body is right, with no new commit (#1650).`n`n$marker$tagMarker"
         return
     }
@@ -240,7 +241,7 @@ foreach ($pr in ($prs | Sort-Object number)) {
     if ($pr.mergeQueueEntry -or $pr.autoMergeRequest) {
         # The body first (#1650): it changes with no new commit, so the armed-on-this-head skip below must not
         # hide a closing keyword added after merge.ps1 queued the PR. A hold label doesn't excuse it either.
-        $stray = Get-BodyStray $pr
+        $stray = if ("$($pr.author.login)" -eq 'app/renovate') { $null } else { Get-BodyStray $pr }
         if ($null -ne $stray -and @($stray).Count -gt 0) {
             $list = @($stray) -join ', '
             Write-Output "auto-queue: #$n disarmed: its merge would also close $list, which no Closes line at the top names."
