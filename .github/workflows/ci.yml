@@ -715,7 +715,18 @@ jobs:
           key: lint
           save-if: ${{ github.ref == 'refs/heads/main' }}
 
-      - uses: taiki-e/install-action@fe3acb53a98b62c772db35de75ce0e4595e7ca8c # v2.90.8
+      - id: install-tools
+        uses: taiki-e/install-action@fe3acb53a98b62c772db35de75ce0e4595e7ca8c # v2.90.8
+        continue-on-error: true
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+        with:
+          # cargo-about checks the in-app licences list (#366).
+          tool: cargo-deny,cargo-about@0.9.3
+      - if: steps.install-tools.outcome == 'failure'
+        uses: taiki-e/install-action@fe3acb53a98b62c772db35de75ce0e4595e7ca8c # v2.90.8
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
         with:
           # cargo-about checks the in-app licences list (#366).
           tool: cargo-deny,cargo-about@0.9.3
@@ -752,7 +763,17 @@ jobs:
           key: lint
           save-if: false
 
-      - uses: taiki-e/install-action@fe3acb53a98b62c772db35de75ce0e4595e7ca8c # v2.90.8
+      - id: install-tools
+        uses: taiki-e/install-action@fe3acb53a98b62c772db35de75ce0e4595e7ca8c # v2.90.8
+        continue-on-error: true
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+        with:
+          tool: cargo-deny
+      - if: steps.install-tools.outcome == 'failure'
+        uses: taiki-e/install-action@fe3acb53a98b62c772db35de75ce0e4595e7ca8c # v2.90.8
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
         with:
           tool: cargo-deny
 
@@ -800,7 +821,17 @@ jobs:
       # The test step runs cargo-nextest when it's installed: a process per test, binaries side by
       # side (#1541). The ci profile is in core/.config/nextest.toml. release.yml and nightly.yml's
       # proptest job install the same version, so every CI path runs the tests the same way.
-      - uses: taiki-e/install-action@fe3acb53a98b62c772db35de75ce0e4595e7ca8c # v2.90.8
+      - id: install-tools
+        uses: taiki-e/install-action@fe3acb53a98b62c772db35de75ce0e4595e7ca8c # v2.90.8
+        continue-on-error: true
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+        with:
+          tool: cargo-nextest@0.9.152
+      - if: steps.install-tools.outcome == 'failure'
+        uses: taiki-e/install-action@fe3acb53a98b62c772db35de75ce0e4595e7ca8c # v2.90.8
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
         with:
           tool: cargo-nextest@0.9.152
       - run: cargo xtask ci --strict --only test
@@ -984,7 +1015,17 @@ jobs:
       # The test step runs cargo-nextest when it's installed: a process per test, binaries side by
       # side (#1541). The ci profile is in core/.config/nextest.toml. release.yml and nightly.yml's
       # proptest job install the same version, so every CI path runs the tests the same way.
-      - uses: taiki-e/install-action@fe3acb53a98b62c772db35de75ce0e4595e7ca8c # v2.90.8
+      - id: install-tools
+        uses: taiki-e/install-action@fe3acb53a98b62c772db35de75ce0e4595e7ca8c # v2.90.8
+        continue-on-error: true
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+        with:
+          tool: cargo-nextest@0.9.152
+      - if: steps.install-tools.outcome == 'failure'
+        uses: taiki-e/install-action@fe3acb53a98b62c772db35de75ce0e4595e7ca8c # v2.90.8
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
         with:
           tool: cargo-nextest@0.9.152
       - run: cargo xtask ci --strict --only test

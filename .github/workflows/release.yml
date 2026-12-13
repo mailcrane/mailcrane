@@ -123,7 +123,21 @@ jobs:
 
       # No Rust cache: a release builds the core from scratch, so nothing a
       # cache holds can end up in it.
-      - uses: taiki-e/install-action@fe3acb53a98b62c772db35de75ce0e4595e7ca8c # v2.90.8
+      - id: install-tools
+        uses: taiki-e/install-action@fe3acb53a98b62c772db35de75ce0e4595e7ca8c # v2.90.8
+        continue-on-error: true
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+        with:
+          # cargo-ndk pinned for reproducible release builds (docs/fdroid.md).
+          # cargo-about checks the in-app licences list (#366); without it
+          # `cargo xtask ci --strict` fails the deny step (#413). cargo-nextest:
+          # the tests run as in ci.yml's test job (#1541).
+          tool: cargo-deny,cargo-ndk@4.1.2,cargo-about@0.9.3,cargo-nextest@0.9.152
+      - if: steps.install-tools.outcome == 'failure'
+        uses: taiki-e/install-action@fe3acb53a98b62c772db35de75ce0e4595e7ca8c # v2.90.8
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
         with:
           # cargo-ndk pinned for reproducible release builds (docs/fdroid.md).
           # cargo-about checks the in-app licences list (#366); without it
