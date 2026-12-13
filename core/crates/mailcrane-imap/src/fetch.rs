@@ -8,7 +8,7 @@ use crate::command::Arg;
 use crate::error::ImapError;
 use crate::parser::{Code, FetchData, Untagged};
 use crate::session::{expect_ok, Session};
-use crate::store_cmds::refused_for_now;
+use crate::store_cmds::{refused_for_now, ChangeError};
 
 /// The most messages one `UID SEARCH` asks about. Its `* SEARCH` answer is
 /// then at most 4096 UIDs of at most 10 digits and a space each, about
@@ -266,15 +266,23 @@ impl Session {
     /// the server listed it. Fails if the server does not report
     /// `UIDVALIDITY` and `UIDNEXT`.
     pub async fn select(&mut self, raw_name: &str) -> Result<SelectInfo, ImapError> {
+        self.select_telling(raw_name).await.map_err(|(e, _)| e)
+    }
+
+    /// [`Session::select`], its error paired with whether the server refused
+    /// the folder only for now: a `NO` with a temporary RFC 5530 §3 code such
+    /// as `[INUSE]` or `[UNAVAILABLE]` (#2197 review).
+    async fn select_telling(&mut self, raw_name: &str) -> Result<SelectInfo, (ImapError, bool)> {
         // A failed SELECT leaves no folder selected (RFC 9051 §6.3.2): forget
         // the old one first, so `select_reusing` never skips a SELECT on its
         // say-so (#1107 review).
         self.selected = None;
         let done = self
             .run_command("SELECT", &[Arg::Str(raw_name.as_bytes())])
-            .await?;
-        expect_ok(&done)?;
-        let info = select_info(&done.untagged)?;
+            .await
+            .map_err(|e| (e, false))?;
+        expect_ok(&done).map_err(|e| (e, refused_for_now(&done)))?;
+        let info = select_info(&done.untagged).map_err(|e| (e, false))?;
         self.selected = Some((raw_name.to_owned(), info));
         Ok(info)
     }
@@ -301,10 +309,47 @@ impl Session {
         other: &str,
         work: impl AsyncFnOnce(&mut Session, SelectInfo) -> Result<T, E>,
     ) -> Result<T, E> {
+        self.in_folder_or(other, |e, _| e.into(), work).await
+    }
+
+    /// [`Session::in_folder`], but a `SELECT` of `other` the server refuses
+    /// only for now (a `NO` with a temporary RFC 5530 §3 code such as
+    /// `[INUSE]`) fails as `ChangeError::Refused { transient: true }`, so the
+    /// caller tries again later rather than take the folder for one it can't
+    /// select (#2197 review). Any other failure is `ChangeError::Imap`, as
+    /// there.
+    pub async fn in_folder_for_now<T>(
+        &mut self,
+        other: &str,
+        work: impl AsyncFnOnce(&mut Session, SelectInfo) -> Result<T, ChangeError>,
+    ) -> Result<T, ChangeError> {
+        self.in_folder_or(
+            other,
+            |e, for_now| {
+                if for_now {
+                    ChangeError::Refused { transient: true }
+                } else {
+                    ChangeError::Imap(e)
+                }
+            },
+            work,
+        )
+        .await
+    }
+
+    /// [`Session::in_folder`], with `refused` making the error of a failed
+    /// `SELECT` of `other` from its `ImapError` and whether the server
+    /// refused only for now.
+    async fn in_folder_or<T, E: From<ImapError>>(
+        &mut self,
+        other: &str,
+        refused: impl FnOnce(ImapError, bool) -> E,
+        work: impl AsyncFnOnce(&mut Session, SelectInfo) -> Result<T, E>,
+    ) -> Result<T, E> {
         let before = self.selected.as_ref().map(|(name, _)| name.clone());
-        let result = match self.select(other).await {
+        let result = match self.select_telling(other).await {
             Ok(info) => work(self, info).await,
-            Err(e) => Err(e.into()),
+            Err((e, for_now)) => Err(refused(e, for_now)),
         };
         if let Some(before) = before {
             if self.selected_folder() != Some(before.as_str()) {

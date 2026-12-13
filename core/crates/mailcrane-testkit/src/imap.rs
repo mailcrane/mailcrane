@@ -2396,19 +2396,23 @@ async fn handle_uid_text(
                                 && (!charset
                                     || search_keys_match(m, args.get(2..).unwrap_or_default()))
                         }
-                        // `HEADER <name> <value> [DELETED]`: a substring match
-                        // on that header, case-insensitive, and with `DELETED`
-                        // only among messages flagged \Deleted (RFC 9051
-                        // §6.4.4).
+                        // `HEADER <name> <value> [DELETED | UNDELETED]`: a
+                        // substring match on that header, case-insensitive,
+                        // and with `DELETED` only among messages flagged
+                        // \Deleted, with `UNDELETED` only among the others
+                        // (RFC 9051 §6.4.4).
                         Some("HEADER") => {
+                            let deleted =
+                                m.flags.iter().any(|f| f.eq_ignore_ascii_case("\\Deleted"));
                             header_contains(
                                 &m.raw,
                                 args.get(1).copied().unwrap_or(""),
                                 args.get(2).copied().unwrap_or("").trim_matches('"'),
-                            ) && (!args
-                                .get(3)
-                                .is_some_and(|k| k.eq_ignore_ascii_case("DELETED"))
-                                || m.flags.iter().any(|f| f.eq_ignore_ascii_case("\\Deleted")))
+                            ) && match args.get(3).map(|k| k.to_ascii_uppercase()).as_deref() {
+                                Some("DELETED") => deleted,
+                                Some("UNDELETED") => !deleted,
+                                _ => true,
+                            }
                         }
                         // `CHARSET UTF-8 <keys>`: every key must match.
                         Some(_) if charset => search_keys_match(m, args),

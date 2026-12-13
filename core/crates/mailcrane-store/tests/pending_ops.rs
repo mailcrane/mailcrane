@@ -223,6 +223,61 @@ fn move_hides_then_completes_or_fails() -> R {
     Ok(())
 }
 
+/// #2197: a move's destination floor is read back with the op, is kept
+/// once per UIDVALIDITY (a later attempt never raises it past a copy an
+/// earlier COPY may have made), and is replaced by a new UIDVALIDITY.
+#[test]
+fn a_moves_target_floor_is_kept_once_per_uidvalidity() -> R {
+    let f = fixture(Store::open_in_memory()?)?;
+    let a = f.messages[0];
+    let op = f
+        .store
+        .queue_op(f.account, OpKind::Move, f.inbox, Some(f.archive), &[a], 100)?
+        .ok_or("queued")?;
+    let target = |f: &Fixture| -> Result<Option<OpTarget>, StoreError> {
+        Ok(f.store
+            .pending_ops(f.account)?
+            .first()
+            .and_then(|op| op.target))
+    };
+    assert_eq!(target(&f)?, None, "a new op has none");
+
+    let first = OpTarget {
+        uidvalidity: 7,
+        uidnext: 40,
+    };
+    f.store.set_op_target(op, first)?;
+    assert_eq!(target(&f)?, Some(first));
+    f.store.set_op_target(
+        op,
+        OpTarget {
+            uidvalidity: 7,
+            uidnext: 45,
+        },
+    )?;
+    assert_eq!(target(&f)?, Some(first), "not raised by a later attempt");
+    let renumbered = OpTarget {
+        uidvalidity: 8,
+        uidnext: 3,
+    };
+    f.store.set_op_target(op, renumbered)?;
+    assert_eq!(target(&f)?, Some(renumbered));
+
+    // The Message-ID and size of each message, from its row while it is
+    // still that message (#503).
+    let other = OpMessage {
+        message_id: a.message_id,
+        uid: 99,
+    };
+    let ids = f.store.op_message_ids(f.inbox, &[a, other])?;
+    let read: Vec<_> = ids
+        .iter()
+        .map(|m| (m.message_id_header.as_deref(), m.size.is_some()))
+        .collect();
+    assert_eq!(read, [(Some("<1@example.org>"), true), (None, false)]);
+    Ok(())
+}
+
 #[test]
 fn failed_flag_action_is_undone() -> R {
     let f = fixture(Store::open_in_memory()?)?;
@@ -1490,7 +1545,9 @@ fn migration_0039_gives_each_colour_its_copys_session() -> R {
         // and 0048's table, triggers and columns (#527), and 0051's table (#1246), and 0053's column (#1476).
         let db = rusqlite::Connection::open(&path)?;
         db.execute_batch(
-            "ALTER TABLE autocrypt_peers DROP COLUMN previous_fingerprint;
+            "ALTER TABLE pending_ops DROP COLUMN target_uidnext;
+             ALTER TABLE pending_ops DROP COLUMN target_uidvalidity;
+             ALTER TABLE autocrypt_peers DROP COLUMN previous_fingerprint;
              ALTER TABLE autocrypt_peers DROP COLUMN key_changed_at;
              ALTER TABLE accounts DROP COLUMN pgp_require_screen_lock;
              DROP INDEX idx_messages_text_state;

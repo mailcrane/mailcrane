@@ -4,7 +4,7 @@
 use crate::command::Arg;
 use crate::parser::{Code, StatusKind};
 use crate::session::{SearchAnswer, Session};
-use crate::store_cmds::ChangeError;
+use crate::store_cmds::{refused_for_now, ChangeError};
 
 /// Flags for an appended message.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -118,6 +118,34 @@ impl Session {
         id: &str,
         deleted: bool,
     ) -> Result<SearchAnswer, ChangeError> {
+        match self
+            .search_message_id(id, deleted.then_some("DELETED"))
+            .await
+        {
+            Err(ChangeError::Refused { .. }) => Err(ChangeError::Refused { transient: false }),
+            answer => answer,
+        }
+    }
+
+    /// [`Session::uid_search_message_id`], only among messages not flagged
+    /// `\Deleted` (the `UNDELETED` search key, RFC 9051 §6.4.4): the copies
+    /// still there, for a move without `MOVE` that looks for its own copy
+    /// (#2197 review). A search the server refuses only for now (a `NO` with
+    /// a temporary RFC 5530 §3 code) is a transient refusal.
+    pub async fn uid_search_live_message_id(
+        &mut self,
+        id: &str,
+    ) -> Result<SearchAnswer, ChangeError> {
+        self.search_message_id(id, Some("UNDELETED")).await
+    }
+
+    /// `UID SEARCH HEADER Message-ID <id> [key]`; a refusal is transient
+    /// when the server refused only for now (RFC 5530 §3).
+    async fn search_message_id(
+        &mut self,
+        id: &str,
+        key: Option<&'static str>,
+    ) -> Result<SearchAnswer, ChangeError> {
         let value = format!("<{id}>");
         let mut args = vec![
             Arg::Raw("SEARCH"),
@@ -125,12 +153,12 @@ impl Session {
             Arg::Raw("Message-ID"),
             Arg::Str(value.as_bytes()),
         ];
-        if deleted {
-            args.push(Arg::Raw("DELETED"));
-        }
+        args.extend(key.map(Arg::Raw));
         let done = self.run_command("UID", &args).await?;
         if done.status != StatusKind::Ok {
-            return Err(ChangeError::Refused { transient: false });
+            return Err(ChangeError::Refused {
+                transient: refused_for_now(&done),
+            });
         }
         // `* SEARCH`, or `* ESEARCH` from an IMAP4rev2 server (#1753). The
         // shared rule tells nothing found from no answer (#1924): a rev1
