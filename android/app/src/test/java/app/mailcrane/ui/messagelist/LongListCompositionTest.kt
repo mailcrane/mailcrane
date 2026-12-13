@@ -28,8 +28,12 @@ import org.robolectric.annotation.Config
 import java.time.ZonedDateTime
 
 /**
- * A long list composes only the rows near the screen (#2171): a jump to its end, a reload that moves every row by
- * one and the next page arriving each compose at most the visible rows plus [SLACK], never the whole list.
+ * A long list composes only the rows near the screen (#2171): a fling composes only rows between the screen it
+ * left and the one it reached, plus [PREFETCH]; a jump to its end, a reload that moves every row by one and the
+ * next page arriving each compose at most the visible rows plus [SLACK], never the whole list.
+ *
+ * It counts distinct rows, not how often a row's content runs (#2228): a row already composed runs again as it
+ * recomposes (selection, an item animation, the lookahead pass), which is not the freeze and made the count flaky.
  */
 @RunWith(RobolectricTestRunner::class)
 // A plain Application: the real one loads the native core, which these tests don't need.
@@ -47,7 +51,8 @@ class LongListCompositionTest {
     ) = MessageSummary(
         priority = Priority.NORMAL,
         id = id,
-        accountId = 1,
+        // Its own account per row: the label lookup is the probe that names the row composed (#2228).
+        accountId = id,
         fromName = "Sender $id",
         fromAddr = "sender$id@example.org",
         subject = "Subject $id",
@@ -58,13 +63,18 @@ class LongListCompositionTest {
         hasAttachments = false,
     )
 
-    /** Counts the rows composed: each message row looks its account's label up as it composes. */
+    /**
+     * The rows composed: each message row looks its account's label up as it composes, and each row has its own
+     * account. [reads] counts every lookup, recompositions included, and is only printed (#2228).
+     */
     private class CountingLabels : AbstractMap<Long, String>() {
         var reads = 0
+        val rows = HashSet<Long>()
         override val entries: Set<Map.Entry<Long, String>> = emptySet()
 
         override fun get(key: Long): String? {
             reads++
+            rows += key
             return null
         }
     }
@@ -120,25 +130,41 @@ class LongListCompositionTest {
 
     private fun visibleRows() = listState.layoutInfo.visibleItemsInfo.count { it.contentType == "message" }
 
+    /** The ids of the message rows on screen: a row's key is its message's id. */
+    private fun visibleIds() = listState.layoutInfo.visibleItemsInfo.mapNotNull { it.key as? Long }
+
     /**
-     * The rows [step] composes, checked against the bound: the rows on screen plus [SLACK], and for a scroll
-     * ([travelled]) the rows it passed on the way.
+     * The distinct rows [step] composes, checked against its bound. A scroll ([travelled]) may compose only rows from
+     * the one above the first shown before it to [PREFETCH] past the last shown after it: ids grow down the list, so
+     * that is an id range, and a row composed far from it fails with its id. Any other step may compose the rows on
+     * screen plus [SLACK].
      */
     private fun assertBounded(
         what: String,
         travelled: Boolean = false,
         step: () -> Unit,
     ) {
-        val from = listState.firstVisibleItemIndex
+        val before = visibleIds()
         labels.reads = 0
+        labels.rows.clear()
         step()
         compose.waitForIdle()
         compose.mainClock.advanceTimeBy(2_000)
         compose.waitForIdle()
-        val passed = if (travelled) kotlin.math.abs(listState.firstVisibleItemIndex - from) else 0
-        val bound = passed + visibleRows() + SLACK
-        println("#2171 $what: ${labels.reads} rows composed, bound $bound")
-        if (labels.reads > bound) overs += "$what composed ${labels.reads} rows, more than $bound"
+        val composed = labels.rows.size
+        if (travelled) {
+            val shown = before + visibleIds()
+            val window = (shown.min() - 1)..(shown.max() + PREFETCH)
+            val outside = labels.rows.filterNot { it in window }.sorted()
+            println("#2171 $what: $composed rows composed (${labels.reads} reads), all within $window")
+            if (outside.isNotEmpty()) {
+                overs += "$what composed ${outside.size} rows outside $window: ids ${outside.first()}..${outside.last()}"
+            }
+        } else {
+            val bound = visibleRows() + SLACK
+            println("#2171 $what: $composed rows composed (${labels.reads} reads), bound $bound")
+            if (composed > bound) overs += "$what composed $composed rows, more than $bound"
+        }
     }
 
     private fun jumpToTheEnd() =
@@ -193,5 +219,11 @@ class LongListCompositionTest {
     private companion object {
         /** Prefetch and the rows an animation keeps around, generously (#2171 spec: visible plus 20). */
         const val SLACK = 20
+
+        /**
+         * The rows past the screen a scroll may compose: the next row in its direction (1.12's prefetch, #2171) and
+         * one more as a fling settles (#2228).
+         */
+        const val PREFETCH = 2
     }
 }
