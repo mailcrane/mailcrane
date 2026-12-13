@@ -19,16 +19,20 @@ function Get-OpenDependencies([string] $Repo, [string] $Body, [switch] $IssuesNe
     $refs = @()
     foreach ($m in [regex]::Matches($Body, '(?im)\bdepends\s+on[*_]*:?[*_]*\s+((?:[\w.-]+/[\w.-]+)?#\d+(?:\s*(?:,|and|&)\s*(?:[\w.-]+/[\w.-]+)?#\d+)*)')) {
         # A negated sentence ("Nothing here depends on #N") is no dependency (#1866).
-        # Only a subject negation that directly governs "depends on" cancels it: "nothing", "nobody", "none",
-        # "no" or "never" within four words before it, with no conjunction (and, but, so, yet, which, because,
-        # though, while ...) or punctuation in between. Every unclear case ("Not tested yet but depends on #N")
-        # stays a dependency: a wrong refusal is harmless, a wrong pass is not.
+        # Only a negated subject that directly governs "depends on" cancels it, and only the clause's own start:
+        # "Nothing here", "Nobody", "None of this PR", "No other PR" (then a few filler words) before it, with no
+        # conjunction or punctuation in between. Every unclear case ("No hurry depends on #N", "Not tested yet
+        # but depends on #N", a sentence wrapped onto the next line) stays a dependency: a wrong refusal is
+        # harmless, a wrong pass is not. ASCII-only: the dashes are \u escapes (Windows PowerShell 5.1 reads
+        # a BOM-less file as ANSI).
         $lineStart = $Body.LastIndexOf("`n", [Math]::Max(0, $m.Index - 1)) + 1
         if ($m.Index -lt $lineStart) { $lineStart = 0 }
         $before = $Body.Substring($lineStart, $m.Index - $lineStart)
-        $clause = ($before -split '[.;:,!?()]|\s[-–—]\s')[-1]
+        $clause = ($before -split '[.;:,!?()]|\s[-\u2013\u2014]\s')[-1]
         $clause = ($clause -split '(?i)\b(?:and|but|so|yet|which|because|though|although|while|whereas|then|however|also|or)\b')[-1]
-        if ($clause -match "(?i)\b(?:nothing|nobody|none|no|never|neither|nor)\b(?![-.])(?:\s+[\w'’]+){0,4}\s*$") { continue }
+        $subject = '(?:nothing|nobody|no\s+one|none(?:\s+of)?|no\s+(?:other\s+)?(?:pr|pull\s+request|issue|change|file|code|work)s?)'
+        $filler = '(?:here|else|in|of|on|at|all|this|that|the|our|pr|pull|request|change|diff|branch|patch|work|code|anywhere|whatsoever)'
+        if ($clause -match "(?i)^[\s*_>#-]*$subject(?:[\s*_]+$filler)*[\s*_]*$") { continue }
         foreach ($ref in [regex]::Matches($m.Groups[1].Value, '(?:([\w.-]+/[\w.-]+))?#(\d+)')) {
             $where = if ($ref.Groups[1].Success) { $ref.Groups[1].Value } else { $Repo }
             $refs += , @($where, $ref.Groups[2].Value)
