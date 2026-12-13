@@ -19,7 +19,10 @@ For an open pull request:
 For an open issue:
 - with an open fleet PR that closes it ("Closes/Fixes #N" in that PR's body): the PR's Status and Seat;
 - otherwise, labelled `agent-ready` -> Ready, and with no Status yet -> Backlog. A Status set by hand
-  (In progress, In review, QA) is left alone, so a lead's correction isn't undone.
+  (In progress, In review, QA) is left alone, so a lead's correction isn't undone, until it has stood
+  for -StuckHours (48) with no open PR: then it goes back to Ready (agent-ready) or Backlog (#1064, gap C).
+  The 48 h run from the Status value's own updatedAt. Those writes are planned and printed on every run
+  but made only with -Unstick; the workflow doesn't pass it yet.
 
 Two boards (#1015): the app board (project -Project, "Mailcrane") and the fleet board ("Mailcrane
 fleet", found by title; board-setup.ps1 creates it). board-route.ps1's Get-ItemBoard says which board an
@@ -59,6 +62,10 @@ param(
     # With -DryRun and no fleet board yet: plan as if an empty one existed, to see the first move
     # before board-setup.ps1 creates it.
     [switch] $PlanFleet,
+    # Gap C of #1064: write the un-sticking of a hand-set In progress, In review or QA with no open PR after
+    # -StuckHours. Without it the run only says what it would do (the new write is opt-in).
+    [switch] $Unstick,
+    [int] $StuckHours = 48,
     # Only this item (and the issues its PR closes), from -Item or BOARD_SYNC_ITEM, for a run by hand. The
     # workflow no longer passes it (#1203): its event runs share one queued concurrency group, where a newer
     # event replaces the queued run, so a run for one item would drop the replaced run's item.
@@ -136,7 +143,7 @@ function Get-PrStatus($Pr) {
 
 # What every item should look like: a list of @{ Number; NodeId; Status; Seat; Why }. Pure.
 # $Current maps an item number to its present @{ Status; Seat } on the board.
-function Get-Desired($Data, [string] $Fleet, [string[]] $SeatOptions, [hashtable] $Current) {
+function Get-Desired($Data, [string] $Fleet, [string[]] $SeatOptions, [hashtable] $Current, [datetime] $StaleBefore = [datetime]::MinValue) {
     $repo = $Data.data.repository
     $want = [ordered]@{}
     $fromPr = @{}
@@ -162,9 +169,19 @@ function Get-Desired($Data, [string] $Fleet, [string[]] $SeatOptions, [hashtable
         }
         $labels = @($issue.labels.nodes | ForEach-Object { $_.name })
         $now = if ($Current.ContainsKey($n)) { $Current[$n].Status } else { $null }
-        if ($now -in 'In progress', 'In review', 'QA') { continue }   # set by hand: left alone
+        $stuck = $false
+        if ($now -in 'In progress', 'In review', 'QA') {
+            # Set by hand: left alone, until it has stood past $StaleBefore with no open PR (#1064, gap C). No
+            # timestamp (an older read) never counts as stale.
+            $at = $Current[$n].StatusAt
+            if ($null -eq $at -or $at -ge $StaleBefore) { continue }
+            $stuck = $true
+        }
         if ($labels -contains 'agent-ready') {
-            $want["$n"] = @{ Number = $n; NodeId = $issue.id; Status = 'Ready'; Seat = $null; Why = 'issue: agent-ready' }
+            $want["$n"] = @{ Number = $n; NodeId = $issue.id; Status = 'Ready'; Seat = $null; Unstick = $stuck
+                Why = $(if ($stuck) { "issue: stuck in $now with no open PR, agent-ready" } else { 'issue: agent-ready' }) }
+        } elseif ($stuck) {
+            $want["$n"] = @{ Number = $n; NodeId = $issue.id; Status = 'Backlog'; Seat = $null; Unstick = $true; Why = "issue: stuck in $now with no open PR" }
         } elseif (-not $now -and $Current.ContainsKey($n)) {
             $want["$n"] = @{ Number = $n; NodeId = $issue.id; Status = 'Backlog'; Seat = $null; Why = 'issue: no Status yet' }
         }
@@ -182,7 +199,7 @@ function Get-Desired($Data, [string] $Fleet, [string[]] $SeatOptions, [hashtable
 #   board they're removed. An open item marked Done goes back to Ready (agent-ready) or Backlog.
 # - Closed issues and merged or closed PRs on a board: Done, on the board they belong on (moved there
 #   if they're on the other one). Ones on no board are left off.
-function Get-BoardPlan($Open, [hashtable] $Boards, [string] $Fleet, [string[]] $SeatOptions, [hashtable] $Alpha = @{}) {
+function Get-BoardPlan($Open, [hashtable] $Boards, [string] $Fleet, [string[]] $SeatOptions, [hashtable] $Alpha = @{}, [datetime] $StaleBefore = [datetime]::MinValue) {
     $hasFleet = $null -ne $Boards.fleet
     $where = @{}   # number -> @{ app = item; fleet = item }
     foreach ($b in @('app', 'fleet')) {
@@ -199,10 +216,11 @@ function Get-BoardPlan($Open, [hashtable] $Boards, [string] $Fleet, [string[]] $
         $both = @($where[$n].fleet, $where[$n].app) | Where-Object { $_ }
         $st = @($both | Where-Object { $_.Status } | Select-Object -First 1)
         $se = @($both | Where-Object { $_.Seat } | Select-Object -First 1)
-        $current[$n] = @{ Status = $(if ($st) { $st[0].Status } else { $null }); Seat = $(if ($se) { $se[0].Seat } else { $null }) }
+        $current[$n] = @{ Status = $(if ($st) { $st[0].Status } else { $null }); Seat = $(if ($se) { $se[0].Seat } else { $null })
+            StatusAt = $(if ($st -and $st[0].StatusAt) { $st[0].StatusAt } else { $null }) }
     }
     $desired = @{}
-    foreach ($w in (Get-Desired $Open $Fleet $SeatOptions $current)) { $desired[[int]$w.Number] = $w }
+    foreach ($w in (Get-Desired $Open $Fleet $SeatOptions $current $StaleBefore)) { $desired[[int]$w.Number] = $w }
 
     $content = @{}
     $repo = $Open.data.repository
@@ -258,7 +276,8 @@ function Get-BoardPlan($Open, [hashtable] $Boards, [string] $Fleet, [string[]] $
         if (-not $wantSeat -and $carrySeat) { $wantSeat = $carrySeat }
         $statusNow = if ($have) { $have.Status } else { $null }
         if ($wantStatus -and $wantStatus -ne $statusNow) {
-            $plan.Add(@{ Kind = 'set'; Board = $target; Number = $n; Field = 'Status'; Value = $wantStatus; Why = $why })
+            $plan.Add(@{ Kind = 'set'; Board = $target; Number = $n; Field = 'Status'; Value = $wantStatus; Why = $why
+                Gated = [bool]($desired.ContainsKey($n) -and $desired[$n].Unstick) })
         }
         if ($wantSeat -and $wantSeat -ne $nowSeat) {
             $plan.Add(@{ Kind = 'set'; Board = $target; Number = $n; Field = 'Seat'; Value = $wantSeat; Why = $why })
@@ -312,7 +331,7 @@ query($p: ID!, $after: String) {
             ... on PullRequest { id number state body repository { nameWithOwner } labels(first: 30) { nodes { name } } files(first: 100) { nodes { path } } }
           }
           fieldValues(first: 20) {
-            nodes { ... on ProjectV2ItemFieldSingleSelectValue { name field { ... on ProjectV2SingleSelectField { name } } } }
+            nodes { ... on ProjectV2ItemFieldSingleSelectValue { name updatedAt field { ... on ProjectV2SingleSelectField { name } } } }
           }
         }
       }
@@ -320,6 +339,16 @@ query($p: ID!, $after: String) {
   }
 }
 '@
+
+# A timestamp as UTC: ConvertFrom-Json already turns an ISO string into a DateTime (Windows PowerShell and 7), but a
+# string is parsed too. $null when there is none or it doesn't parse.
+function ConvertTo-UtcDate($Value) {
+    if ($null -eq $Value -or "$Value" -eq '') { return $null }
+    if ($Value -is [datetime]) { return $Value.ToUniversalTime() }
+    $d = [datetime]::MinValue
+    if ([datetime]::TryParse("$Value", [Globalization.CultureInfo]::InvariantCulture, 'AdjustToUniversal,AssumeUniversal', [ref] $d)) { return $d }
+    return $null
+}
 
 # A board's items, every page (boards hold more than 100; #964), as @{ Number; ItemId; Status; Seat;
 # Content }, or $null when it can't be read. At most 30 pages.
@@ -337,12 +366,12 @@ function Get-BoardItems([string] $ProjectId) {
             # Only this repository's items: a board can hold another repository's #12 too, and items are
             # matched by number.
             if ("$($it.content.repository.nameWithOwner)" -and "$($it.content.repository.nameWithOwner)" -ne $Repo) { continue }
-            $f = @{ Status = $null; Seat = $null }
+            $f = @{ Status = $null; Seat = $null; StatusAt = $null }
             foreach ($v in @($it.fieldValues.nodes)) {
-                if ($v.field.name -eq 'Status') { $f.Status = "$($v.name)" }
+                if ($v.field.name -eq 'Status') { $f.Status = "$($v.name)"; $f.StatusAt = ConvertTo-UtcDate $v.updatedAt }
                 if ($v.field.name -eq 'Seat') { $f.Seat = "$($v.name)" }
             }
-            $out += @{ Number = [int]$it.content.number; ItemId = $it.id; Status = $f.Status; Seat = $f.Seat; Content = $it.content }
+            $out += @{ Number = [int]$it.content.number; ItemId = $it.id; Status = $f.Status; StatusAt = $f.StatusAt; Seat = $f.Seat; Content = $it.content }
         }
         if (-not $items.pageInfo.hasNextPage) { break }
         $after = $items.pageInfo.endCursor
@@ -384,7 +413,7 @@ $deleteItem = 'mutation($p: ID!, $i: ID!) { deleteProjectV2Item(input: {projectI
 $setField = 'mutation($p: ID!, $i: ID!, $f: ID!, $o: String!) { updateProjectV2ItemFieldValue(input: {projectId: $p, itemId: $i, fieldId: $f, value: {singleSelectOptionId: $o}}) { projectV2Item { id } } }'
 
 $alpha = Get-AlphaNumbers "$($data.data.repository.alphaChecklist.body)"
-$plan = Get-BoardPlan $data $boards $FleetAccount $seatOptions $alpha
+$plan = Get-BoardPlan $data $boards $FleetAccount $seatOptions $alpha ([datetime]::UtcNow.AddHours(-$StuckHours))
 if ($Item -gt 0) {
     # A run for one item (-Item, by hand): it, and the issues it closes if it's an open PR.
     $keep = @($Item)
@@ -416,6 +445,7 @@ foreach ($a in $plan) {
     $board = $meta[$a.Board]
     $text = switch ($a.Kind) { 'add' { "add to the $($a.Board) board" } 'delete' { "remove from the $($a.Board) board" } default { "$($a.Field) $($a.Value) on the $($a.Board) board" } }
     Write-Output "board-sync: #$($a.Number) -> $text ($($a.Why))"
+    if ($a.Gated -and -not $Unstick) { Write-Output "board-sync: #$($a.Number) not written: un-sticking is opt-in (-Unstick, #1064)."; continue }
     if ($DryRun) { continue }
     if ($writes -ge $MaxWrites) {
         Write-Output "board-sync: $MaxWrites writes this run (rule 128): the rest waits for the next run."
