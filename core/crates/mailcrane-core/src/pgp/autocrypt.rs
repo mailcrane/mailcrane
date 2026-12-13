@@ -479,11 +479,12 @@ impl std::fmt::Debug for PeerKey {
 }
 
 /// One page of the keys `account` holds for its correspondents (#2030): each peer's own Autocrypt
-/// key, then the gossiped one when it's another key, ordered by address. `after` is the last
-/// entry of the page before, as its address and source (`None` for the first page); at most
-/// `limit` are returned (1 to [`MAX_PEER_KEYS_PAGE`]; 0 counts as 1, so a caller can't loop on
-/// empty pages); a page shorter than asked is the last. `NotFound` for an unknown account. Keys
-/// are read at `now`.
+/// key, then the gossiped one when it's another key, ordered by address. A gossiped key with the
+/// own key's fingerprint is the same key, however differently exported (another subkey order, a
+/// re-issued self-signature), and isn't listed. `after` is the last entry of the page before, as
+/// its address and source (`None` for the first page); at most `limit` are returned (1 to
+/// [`MAX_PEER_KEYS_PAGE`]; 0 counts as 1, so a caller can't loop on empty pages); a page shorter
+/// than asked is the last. `NotFound` for an unknown account. Keys are read at `now`.
 pub fn peer_keys(
     store: &Store,
     account: AccountId,
@@ -494,15 +495,48 @@ pub fn peer_keys(
     if own_address(store, account)?.is_none() {
         return Err(PgpError::NotFound);
     }
-    let limit = limit.clamp(1, MAX_PEER_KEYS_PAGE);
-    Ok(store
-        .autocrypt_peer_keys_page(account, after, limit)?
-        .into_iter()
-        .map(|entry| {
+    let limit = limit.clamp(1, MAX_PEER_KEYS_PAGE) as usize;
+    let mut out: Vec<PeerKey> = Vec::with_capacity(limit);
+    let mut cursor = after.map(|(addr, source)| (addr.to_owned(), source));
+    // The last own key read, as its address and fingerprint: a gossiped entry follows its peer's
+    // own one, so it's read from the store only when that was on the page before.
+    let mut own: Option<(String, Option<String>)> = None;
+    loop {
+        // Entries left out are made up by reading on, so a short page still means the last.
+        let want = limit - out.len();
+        let page = store.autocrypt_peer_keys_page(
+            account,
+            cursor
+                .as_ref()
+                .map(|(addr, source)| (addr.as_str(), *source)),
+            u32::try_from(want).unwrap_or(MAX_PEER_KEYS_PAGE),
+        )?;
+        let full = page.len() == want;
+        for entry in page {
+            cursor = Some((entry.addr.clone(), entry.source));
             let info = mailcrane_pgp::public_key_info_at(&entry.key, now).ok();
-            PeerKey { entry, info }
-        })
-        .collect())
+            let fp = info.as_ref().map(|i| i.fingerprint.clone());
+            match entry.source {
+                PeerKeySource::Autocrypt => own = Some((entry.addr.clone(), fp)),
+                PeerKeySource::Gossip => {
+                    let own_fp = match &own {
+                        Some((addr, own_fp)) if *addr == entry.addr => own_fp.clone(),
+                        _ => store
+                            .autocrypt_peer(account, &entry.addr)?
+                            .and_then(|p| p.public_key)
+                            .and_then(|k| fingerprint(&k, now)),
+                    };
+                    if fp.is_some() && fp == own_fp {
+                        continue;
+                    }
+                }
+            }
+            out.push(PeerKey { entry, info });
+        }
+        if !full || out.len() == limit {
+            return Ok(out);
+        }
+    }
 }
 
 /// Clears the key-change mark on `addr` in `account`, once the user has seen the change (#2030).

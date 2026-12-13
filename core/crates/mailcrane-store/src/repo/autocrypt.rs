@@ -235,9 +235,26 @@ fn mark_change(
     Ok(n > 0)
 }
 
-/// How many times [`Store::update_autocrypt_peer_marking`] reads the stored key again when
-/// another writer replaced it between the fingerprinting and the write.
+/// How many tries [`Store::update_autocrypt_peer_marking`] makes in all: each but the last reads
+/// the stored key's fingerprint before the write transaction, the last inside it.
 const MARK_ATTEMPTS: usize = 3;
+
+/// How one try of [`Store::update_autocrypt_peer_marking`] decides the key-change mark.
+enum Mark<'a> {
+    /// No mark can be set.
+    Never,
+    /// Read before the transaction: `before` is the stored key then, `fps` its fingerprint and
+    /// the header key's (old, new) when they differ in bytes and both were read.
+    Read {
+        before: Option<Vec<u8>>,
+        fps: Option<(String, String)>,
+    },
+    /// Read inside the transaction, from the key it replaces; `new` is the header key's.
+    InTx {
+        fingerprint: &'a dyn Fn(&[u8]) -> Option<String>,
+        new: &'a str,
+    },
+}
 
 impl Store {
     /// The state kept for `addr` (lower-cased) in `account`, if any.
@@ -269,11 +286,14 @@ impl Store {
     /// of another fingerprint, as `fingerprint` reads both, the mark is set as
     /// [`Self::record_peer_key_change`] sets it. A key `fingerprint` can't read sets no mark.
     ///
-    /// Key parsing never holds up other writers (the rule `sync::initial` keeps by running
+    /// Key parsing doesn't hold up other writers (the rule `sync::initial` keeps by running
     /// intake after the urgent mark): both fingerprints are read before the write transaction,
     /// which only checks that the stored key is still the one fingerprinted. When another writer
-    /// replaced it in between, this reads it again, [`MARK_ATTEMPTS`] times in all, then fails
-    /// with `SQLITE_BUSY` and changes nothing.
+    /// replaced it in between, this reads it again; the last of [`MARK_ATTEMPTS`] tries reads the
+    /// replaced key's fingerprint inside the transaction instead, so the message's `last_seen`
+    /// and key are never lost and the mark still names the key really replaced. When no mark can
+    /// be set (no header, or a header key `fingerprint` can't read), the stored key isn't
+    /// checked at all and one try is enough.
     pub fn update_autocrypt_peer_marking(
         &self,
         account: AccountId,
@@ -284,43 +304,49 @@ impl Store {
     ) -> Result<PeerUpdate, StoreError> {
         check(addr, header.map(|h| h.key))?;
         let new_fp = header.and_then(|h| fingerprint(h.key));
-        for _ in 0..MARK_ATTEMPTS {
-            let before = peer_in(&self.conn, account, addr)?.and_then(|p| p.public_key);
-            let fps = match (header, before.as_deref(), new_fp.as_deref()) {
-                (Some(h), Some(k), Some(new)) if k != h.key => {
-                    fingerprint(k).map(|old| (old, new.to_owned()))
-                }
-                _ => None,
+        let (Some(h), Some(new)) = (header, new_fp.as_deref()) else {
+            // Nothing to mark: whatever key is stored now is the one replaced.
+            return self
+                .update_peer_seen(account, addr, effective, header, Mark::Never)
+                .map(Option::unwrap_or_default);
+        };
+        let mut attempt = 1;
+        loop {
+            let mark = if attempt < MARK_ATTEMPTS {
+                let before = peer_in(&self.conn, account, addr)?.and_then(|p| p.public_key);
+                let fps = match before.as_deref() {
+                    Some(k) if k != h.key => fingerprint(k).map(|old| (old, new.to_owned())),
+                    _ => None,
+                };
+                Mark::Read { before, fps }
+            } else {
+                Mark::InTx { fingerprint, new }
             };
-            if let Some(update) =
-                self.update_peer_seen(account, addr, effective, header, before.as_deref(), fps)?
-            {
+            if let Some(update) = self.update_peer_seen(account, addr, effective, header, mark)? {
                 return Ok(update);
             }
+            attempt += 1;
         }
-        Err(StoreError::Sqlite(rusqlite::Error::SqliteFailure(
-            rusqlite::ffi::Error::new(rusqlite::ffi::SQLITE_BUSY),
-            Some("the peer's key kept changing while it was read".to_owned()),
-        )))
     }
 
-    /// One try of [`Self::update_autocrypt_peer_marking`]: `before` is the stored key the
-    /// fingerprints `fps` (old, new) were read for. `None` when the stored key isn't `before` any
-    /// more, so the caller reads again; nothing is written then.
+    /// One try of [`Self::update_autocrypt_peer_marking`]. `None` when `mark` was read for a
+    /// stored key that isn't the stored one any more, so the caller reads again; nothing is
+    /// written then. Never `None` for [`Mark::Never`] or [`Mark::InTx`].
     fn update_peer_seen(
         &self,
         account: AccountId,
         addr: &str,
         effective: i64,
         header: Option<AutocryptSeen<'_>>,
-        before: Option<&[u8]>,
-        fps: Option<(String, String)>,
+        mark: Mark<'_>,
     ) -> Result<Option<PeerUpdate>, StoreError> {
         let tx = self.write_tx()?;
         let old = peer_in(&tx, account, addr)?;
         let old_key = old.as_ref().and_then(|p| p.public_key.as_deref());
-        if header.is_some() && old_key != before {
-            return Ok(None);
+        if let Mark::Read { before, .. } = &mark {
+            if old_key != before.as_deref() {
+                return Ok(None);
+            }
         }
         let stored_at = old.as_ref().and_then(|p| p.autocrypt_timestamp);
         if stored_at.is_some_and(|at| effective < at) {
@@ -355,11 +381,20 @@ impl Store {
                     ],
                 )?;
                 let replaced = old_key.filter(|k| *k != h.key);
-                let marked = match (replaced, fps) {
-                    (Some(_), Some((old, new))) => {
+                let fps = match (replaced, mark) {
+                    (Some(_), Mark::Read { fps, .. }) => fps,
+                    // The last try: parsed under the write lock, but only for a real
+                    // replacement, after two races.
+                    (Some(k), Mark::InTx { fingerprint, new }) => {
+                        fingerprint(k).map(|old| (old, new.to_owned()))
+                    }
+                    _ => None,
+                };
+                let marked = match fps {
+                    Some((old, new)) => {
                         mark_change(&tx, account, addr, h.key, &old, &new, effective)?
                     }
-                    _ => false,
+                    None => false,
                 };
                 PeerUpdate {
                     key_stored: true,
@@ -471,10 +506,11 @@ impl Store {
     /// One page of the keys `account` holds for its correspondents (#2030), ordered by address,
     /// then the peer's own key before a gossiped one: the entries after `after` (the last entry
     /// of the page before, as its address and source; `None` for the first page), at most
-    /// `limit` (capped at [`MAX_PEER_KEYS_PAGE`]). A gossiped key identical to the peer's own
-    /// isn't listed twice. A page shorter than `limit` is the last. Paging by the last entry
-    /// rather than a count means a peer added by sync between two pages is never listed twice
-    /// nor makes another skipped.
+    /// `limit` (capped at [`MAX_PEER_KEYS_PAGE`]). A gossiped key byte-identical to the peer's
+    /// own isn't listed twice; the core's `peer_keys` also leaves out one with the same
+    /// fingerprint, which only a key parser can tell. A page shorter than `limit` is the last.
+    /// Paging by the last entry rather than a count means a peer added by sync between two
+    /// pages is never listed twice nor makes another skipped.
     pub fn autocrypt_peer_keys_page(
         &self,
         account: AccountId,

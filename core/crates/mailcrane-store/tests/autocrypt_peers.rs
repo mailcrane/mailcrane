@@ -419,23 +419,59 @@ fn a_marked_update_reads_fingerprints_outside_the_transaction_and_again_after_a_
         (Some(200), Some(FP3))
     );
 
-    // A key that keeps changing under it fails, changing nothing.
+    Ok(())
+}
+
+/// #2030 self-review: a stored key that keeps changing under the fingerprinting doesn't make the
+/// message's update fail; the last try reads the replaced key inside the transaction, so
+/// `last_seen` and the key are kept and the mark names the key really replaced.
+#[test]
+fn a_marked_update_after_repeated_races_still_applies_and_marks() -> R {
+    const FP4: &str = "DDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDD";
+    let (s, a) = store()?;
+    s.update_autocrypt_peer(a, BOB, 100, seen(b"k2", false))?;
+    let races = std::cell::Cell::new(0);
     let busy = |key: &[u8]| {
-        let next: &[u8] = if key == b"k1" { b"k3" } else { b"k1" };
-        let at = s.autocrypt_peer(a, BOB).ok()??.autocrypt_timestamp? + 1;
-        s.update_autocrypt_peer(a, BOB, at, seen(next, false))
-            .ok()?;
-        Some(FP1.to_owned())
+        if key != b"k9" && races.get() < 2 {
+            races.set(races.get() + 1);
+            // Another writer replaces the key each time it's parsed outside the transaction.
+            let next: &[u8] = if key == b"k1" { b"k3" } else { b"k1" };
+            let at = s.autocrypt_peer(a, BOB).ok()??.autocrypt_timestamp? + 1;
+            assert!(
+                s.update_autocrypt_peer(a, BOB, at, seen(next, false))
+                    .is_ok(),
+                "no transaction is open while keys are parsed"
+            );
+        }
+        match key {
+            b"k1" => Some(FP1.to_owned()),
+            b"k2" => Some(FP2.to_owned()),
+            b"k3" => Some(FP3.to_owned()),
+            b"k9" => Some(FP4.to_owned()),
+            _ => None,
+        }
     };
-    let before = s.autocrypt_peer(a, BOB)?.ok_or("row")?.public_key;
-    assert!(s
-        .update_autocrypt_peer_marking(a, BOB, 10_000, seen(b"k9", false), &busy)
-        .is_err());
-    let after = s.autocrypt_peer(a, BOB)?.ok_or("row")?;
-    assert_ne!(after.public_key.as_deref(), Some(&b"k9"[..]));
-    assert_ne!(
-        after.public_key, before,
-        "only the racing writer changed it"
+    let update = s.update_autocrypt_peer_marking(a, BOB, 10_000, seen(b"k9", false), &busy)?;
+    assert_eq!(races.get(), 2, "two tries lost a race");
+    assert!(update.key_stored && update.marked);
+    assert_eq!(update.replaced.as_deref(), Some(&b"k3"[..]));
+    let peer = s.autocrypt_peer(a, BOB)?.ok_or("row")?;
+    assert_eq!(peer.public_key.as_deref(), Some(&b"k9"[..]));
+    assert_eq!(peer.last_seen, Some(10_000));
+    assert_eq!(
+        (peer.key_changed_at, peer.previous_fingerprint.as_deref()),
+        (Some(10_000), Some(FP3))
     );
+
+    // A header key that can't be read can't mark: one try, whatever is stored is replaced.
+    let calls = std::cell::Cell::new(0);
+    let unread = |_: &[u8]| {
+        calls.set(calls.get() + 1);
+        None
+    };
+    let update = s.update_autocrypt_peer_marking(a, BOB, 20_000, seen(b"k8", false), &unread)?;
+    assert_eq!(calls.get(), 1, "only the header key is parsed");
+    assert!(update.key_stored && !update.marked);
+    assert_eq!(update.replaced.as_deref(), Some(&b"k9"[..]));
     Ok(())
 }

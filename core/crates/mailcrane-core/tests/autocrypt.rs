@@ -696,6 +696,63 @@ fn the_peer_keys_list() {
     ));
 }
 
+/// #2030 self-review: a gossiped key that is the peer's own key exported differently (here its
+/// first packet's header in the other format, RFC 9580 §4.2) has another byte form but the same
+/// fingerprint, and isn't listed a second time; paging reads on past it, so a page is still short
+/// only at the end.
+#[test]
+fn a_gossiped_copy_of_the_own_key_is_listed_once() {
+    let full = &keys()[1];
+    // Tag 6 (public key) with a one-octet length, old format (0x98) or new (0xC6): below 192
+    // the same length octet works in both.
+    let other: Vec<u8> = match full.as_slice() {
+        [0x98, len, rest @ ..] if *len < 192 => [&[0xC6, *len][..], rest].concat(),
+        [0xC6, len, rest @ ..] if *len < 192 => [&[0x98, *len][..], rest].concat(),
+        _ => panic!("unexpected first packet header {:02X?}", full.get(..2)),
+    };
+    assert_ne!(full, &other);
+    assert_eq!(
+        fingerprint(full),
+        fingerprint(&other),
+        "one key, two byte forms"
+    );
+
+    let (s, a) = ann();
+    let t = now() - DAY;
+    s.update_autocrypt_peer(
+        a,
+        "zoe@example.org",
+        t,
+        Some(AutocryptSeen {
+            key: full,
+            prefer_encrypt: false,
+        }),
+    )
+    .unwrap();
+    s.update_autocrypt_gossip(a, "zoe@example.org", t, &other)
+        .unwrap();
+    s.update_autocrypt_gossip(a, "zz@example.org", t, &keys()[0])
+        .unwrap();
+    let entries = |after, limit| -> Vec<(String, PeerKeySource)> {
+        peer_keys(&s, a, after, limit, now())
+            .unwrap()
+            .into_iter()
+            .map(|k| (k.entry.addr, k.entry.source))
+            .collect()
+    };
+    let zoe = ("zoe@example.org".to_owned(), PeerKeySource::Autocrypt);
+    let zz = ("zz@example.org".to_owned(), PeerKeySource::Gossip);
+    assert_eq!(entries(None, 10), vec![zoe.clone(), zz.clone()]);
+    assert_eq!(entries(None, 2), vec![zoe.clone(), zz.clone()]);
+    assert_eq!(entries(None, 1), vec![zoe]);
+    // The page after zoe's own key starts with the left-out copy: it's read past, not returned
+    // as a short (last) page, also when zoe's own key isn't on this page.
+    let after_zoe = Some(("zoe@example.org", PeerKeySource::Autocrypt));
+    assert_eq!(entries(after_zoe, 1), vec![zz]);
+    let after_zz = Some(("zz@example.org", PeerKeySource::Gossip));
+    assert!(entries(after_zz, 10).is_empty());
+}
+
 #[derive(Debug, Clone)]
 struct Msg {
     at: i64,
