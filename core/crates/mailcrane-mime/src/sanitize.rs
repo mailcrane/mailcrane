@@ -247,7 +247,7 @@ pub struct LinkText {
 
 impl std::fmt::Debug for SanitizedHtml {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        // Never print message content (AGENTS.md Â§4.4).
+        // Never print message content (AGENTS.md §4.4).
         f.debug_struct("SanitizedHtml")
             .field("html_bytes", &self.html.len())
             .field("remote_resources_blocked", &self.remote_resources_blocked)
@@ -1009,7 +1009,7 @@ fn reach_px(d: &css_number::Dimension, font_px: f32, hundred_px: f32) -> Option<
 /// `min-content`/`max-content`/`fit-content` don't: they're the image's own
 /// size, 1 px for a tracker; `fit-content(<length>)` holds it open only above
 /// the limit. A `min-height` percentage doesn't: against an auto-height
-/// container it computes to 0 (CSS 2.1 Â§10.7), as `auto_height` treats a `%`
+/// container it computes to 0 (CSS 2.1 §10.7), as `auto_height` treats a `%`
 /// height (#1118 review). `auto` (0 for an image outside flex and grid),
 /// `initial`, `inherit`, `unset`, `0`, a negative length (invalid) or anything
 /// unknown doesn't hold a 1px image open either.
@@ -1024,7 +1024,7 @@ fn holds_open(value: &str, axis: &str) -> bool {
     ) {
         return true;
     }
-    // The image's own size: a 1Ã—1 tracker's is 1 px, so these don't hold it open (#1123,
+    // The image's own size: a 1×1 tracker's is 1 px, so these don't hold it open (#1123,
     // correcting #1114's spec). `fit-content(<length>)` holds it open only above the limit.
     if matches!(v.as_str(), "min-content" | "max-content" | "fit-content") {
         return false;
@@ -1332,7 +1332,7 @@ fn tiny_length(value: &str) -> bool {
 }
 
 /// An HTML `width`/`height` attribute as pixels, by HTML's rules for parsing
-/// dimension values (HTML Â§2.3.4.4; #1100 review): leading ASCII whitespace
+/// dimension values (HTML §2.3.4.4; #1100 review): leading ASCII whitespace
 /// skipped, an optional `+`, digits with an optional fraction, and whatever
 /// follows ignored, so `0.5&nbsp;`, `1px` and `2pt` are 0.5, 1 and 2 pixels.
 /// A percentage isn't a size in pixels: `None`, as is no leading number. The
@@ -1341,7 +1341,7 @@ fn html_dimension_px(value: &str) -> Option<f32> {
     html_dimension(value).and_then(|(n, percent)| (!percent).then_some(n))
 }
 
-/// An HTML dimension value (HTML Â§2.3.4.4) as its number and whether it is a
+/// An HTML dimension value (HTML §2.3.4.4) as its number and whether it is a
 /// percentage: the number as [`html_dimension_px`] reads it, a percentage
 /// when a `%` follows it, or follows a `.` with no digits after (`800.%`),
 /// whatever comes after the `%` (#1123 self-review).
@@ -2189,7 +2189,10 @@ mod tests {
         let start = std::time::Instant::now();
         let out = run(html, true);
         let took = start.elapsed();
-        assert!(took < std::time::Duration::from_secs(10), "{label}: {took:?}");
+        assert!(
+            took < std::time::Duration::from_secs(10),
+            "{label}: {took:?}"
+        );
         out
     }
 
@@ -2298,13 +2301,7 @@ mod tests {
     /// build), 24 are too deep.
     #[test]
     fn selectedcontent_is_bounded_by_the_depth() {
-        let html = |n: usize| {
-            format!(
-                "{}{}",
-                "<div>".repeat(1000),
-                "<selectedcontent>".repeat(n)
-            )
-        };
+        let html = |n: usize| format!("{}{}", "<div>".repeat(1000), "<selectedcontent>".repeat(n));
         assert!(nesting::walk_work(&html(24)) < MAX_WALK_WORK);
         stays_html("23", &html(23));
         falls_back("24", &html(24));
@@ -2437,7 +2434,11 @@ mod tests {
         println!("|---|---|---|---|---|---|---|---|---|---|---|---|---|");
         for (label, head, tag, most) in &shapes {
             let all = [0, 100, 500, 1000];
-            let levels_list: &[usize] = if label.starts_with("copies") { &all[..1] } else { &all };
+            let levels_list: &[usize] = if label.starts_with("copies") {
+                &all[..1]
+            } else {
+                &all
+            };
             for &levels in levels_list {
                 let make = |n: usize| format!("{head}{}x{}", "<div>".repeat(levels), tag.repeat(n));
                 let over = |n: usize| nesting::over_budget(&make(n), &LIMITS.budget);
@@ -2446,7 +2447,7 @@ mod tests {
                     lo = hi;
                 }
                 while lo < hi {
-                    let mid = lo + (hi - lo + 1) / 2;
+                    let mid = lo + (hi - lo).div_ceil(2);
                     if over(mid) {
                         hi = mid - 1;
                     } else {

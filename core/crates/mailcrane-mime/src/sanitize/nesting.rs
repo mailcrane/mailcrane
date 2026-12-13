@@ -1222,7 +1222,9 @@ impl Depth {
                 .is_none_or(|e| e.ns == Ns::Html && (e.key == name || special(&e.key)));
             return !(stops && (formatting(name) || inline(name)));
         }
-        !(inline(name) || void(name) && name != "hr" || formatting(name) && !matches!(name, "a" | "nobr"))
+        !(inline(name)
+            || void(name) && name != "hr"
+            || formatting(name) && !matches!(name, "a" | "nobr"))
     }
 
     /// Adds the work of text the scan skips but html5ever may read as
