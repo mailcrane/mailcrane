@@ -935,11 +935,14 @@ class MessageListViewModel
                         } else {
                             // A failed read counts as a failed load, so the list's end doesn't ask again by
                             // itself and fetch page after page while the database can't be read (#2172 review).
-                            failed = !reload()
+                            // BUSY doesn't: a sync is saving mail, nothing was said, and the end asks again.
+                            failed = reload().let { it != null && it != SyncErrorKind.BUSY }
                         }
                     }
                 } catch (e: SyncFailure.Failed) {
-                    failed = true
+                    // BUSY is said nowhere, so it isn't marked: the list's end would stop asking with no word
+                    // why (#2172 review).
+                    failed = e.kind != SyncErrorKind.BUSY
                     postSyncFailure(e.kind)
                 } finally {
                     // In one update: the list's end reads both as the load ends (#2172).
@@ -984,8 +987,8 @@ class MessageListViewModel
                 )
             }
 
-        /** Re-reads the loaded range from the database; false when the read failed (it says so itself). */
-        private suspend fun reload(): Boolean =
+        /** Re-reads the loaded range from the database; why the read failed (it says so itself), or null. */
+        private suspend fun reload(): SyncErrorKind? =
             reading.withLock {
                 try {
                     // The window this read asks for: a scroll can grow it while the conversations are read
@@ -1001,14 +1004,14 @@ class MessageListViewModel
                             .withThreads(threads, it, full = messages.size >= size)
                     }
                     pruneSelection()
-                    true
+                    null
                 } catch (e: SyncFailure.Failed) {
                     if (_state.value.messages.isEmpty()) {
                         _state.update { it.copy(isLoading = false, loadError = e.kind) }
                     } else {
                         if (e.kind != SyncErrorKind.BUSY) errors.post(e.kind)
                     }
-                    false
+                    e.kind
                 }
             }
 

@@ -471,6 +471,38 @@ class MessageListViewModelTest {
     }
 
     @Test
+    fun aBusyOlderLoadIsNotMarkedFailedAndTheNextLoadWorks() {
+        // #2172 review: BUSY (a sync saving mail) says nothing, so it isn't marked failed: the list's end asks again
+        // once the load ends, and that load works.
+        val core = FakeMailbox(stored = 10, onServer = 100)
+        val vm = MessageListViewModel(core, FakeAppSettings(), FOLDER, TestUndoClock())
+        core.loadOlderFailure = SyncErrorKind.BUSY
+        vm.loadMore()
+        assertFalse(vm.state.value.olderFailed)
+        assertFalse(vm.state.value.isLoadingOlder)
+        core.loadOlderFailure = null
+        vm.loadMore()
+        assertEquals(60, vm.state.value.messages.size)
+    }
+
+    @Test
+    fun aBusyReadAfterOlderMailLoadsIsNotMarkedFailed() {
+        // #2172 review: the page arrived but the read back was BUSY; the next load shows it.
+        val core = FakeMailbox(stored = 10, onServer = 100)
+        val vm = MessageListViewModel(core, FakeAppSettings(), FOLDER, TestUndoClock())
+        val gate = CompletableDeferred<Unit>()
+        core.loadOlderGate = gate
+        vm.loadMore()
+        core.listFailure = SyncErrorKind.BUSY
+        gate.complete(Unit)
+        assertFalse(vm.state.value.olderFailed)
+        assertFalse(vm.state.value.isLoadingOlder)
+        core.listFailure = null
+        vm.loadMore()
+        assertTrue(vm.state.value.messages.size > 10)
+    }
+
+    @Test
     fun aFailedReadAfterOlderMailLoadsCountsAsAFailedLoad() {
         // #2172 review: the page arrived but couldn't be read back; the list's end doesn't ask again by itself.
         val core = FakeMailbox(stored = 10, onServer = 100)
