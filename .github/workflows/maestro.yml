@@ -82,6 +82,9 @@ jobs:
             git fetch --no-tags --deepen=100 origin || echo "::warning::could not deepen the checkout"
             git fetch --no-tags --depth=100 origin "$BASE_SHA" || echo "::warning::could not fetch the base commit"
           fi
+          # The emulator step's lines run under plain sh, one at a time, so it
+          # reads this file with $(cat ...): every path in it passed the
+          # script's fixed pattern (no space or shell character).
           python3 scripts/maestro_flows.py "$EVENT_NAME" "$BASE_SHA" | tee maestro-flows.txt
           echo "Flows to run:"
           cat maestro-flows.txt
@@ -114,8 +117,7 @@ jobs:
           emulator-options: -no-window -gpu swiftshader_indirect -no-snapshot -noaudio -no-boot-anim
           script: |
             adb install -r android/app/build/outputs/apk/debug/app-debug.apk
-            mapfile -t flows < "$GITHUB_WORKSPACE/maestro-flows.txt"
-            maestro test "${flows[@]}" --format junit --output "$GITHUB_WORKSPACE/maestro-report.xml" --debug-output "$GITHUB_WORKSPACE/maestro-debug" --flatten-debug-output
+            maestro test $(cat "$GITHUB_WORKSPACE/maestro-flows.txt") --format junit --output "$GITHUB_WORKSPACE/maestro-report.xml" --debug-output "$GITHUB_WORKSPACE/maestro-debug" --flatten-debug-output
 
       # The report, screenshots and Maestro's logs, kept for a week, pass or fail.
       - if: always()

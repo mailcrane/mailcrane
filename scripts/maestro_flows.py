@@ -17,15 +17,15 @@ from pathlib import Path
 
 MAESTRO = "android/maestro"
 PR_DIR = f"{MAESTRO}/pr"
-PATTERN = re.compile(r"^android/maestro/pr/[A-Za-z0-9._-]+\.yaml$")
-# A name starting with a dash or a dot is refused on top of the pattern.
+PATTERN = re.compile(r"android/maestro/pr/[A-Za-z0-9][A-Za-z0-9._-]*\.yaml")
+# The first character is a letter or digit: no leading dash (an option) or dot.
 WARN_ABOVE = 20
 
 
 def git_diff_added_modified(base):
     """Paths under pr/ added or modified between the merge base and HEAD."""
     out = subprocess.run(
-        ["git", "diff", "--name-only", "-z", "--diff-filter=AM", f"{base}...HEAD", "--", PR_DIR],
+        ["git", "diff", "--name-only", "-z", "--diff-filter=AM", "--no-renames", f"{base}...HEAD", "--", PR_DIR],
         check=True, capture_output=True, text=True,
     ).stdout
     return [p for p in out.split("\0") if p]
@@ -42,8 +42,7 @@ def all_pr_flows(root):
 def accept(paths, root, warn):
     kept = []
     for path in sorted(set(paths)):
-        name = path.rsplit("/", 1)[-1]
-        if not PATTERN.match(path) or name.startswith(("-", ".")):
+        if not PATTERN.fullmatch(path):
             warn(f"skipping {path!r}: not a plain android/maestro/pr/<name>.yaml path")
         elif not (root / path).is_file():
             warn(f"skipping {path!r}: the file does not exist")

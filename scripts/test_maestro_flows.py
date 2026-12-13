@@ -77,6 +77,7 @@ class MaestroFlowsTest(unittest.TestCase):
             "android/maestro/x.yaml",
             "../etc/x.yaml",
             "android/maestro/pr/x.yml",
+            "android/maestro/pr/x.yaml\n",
         ]
         out, w = run("pull_request", [], bad)
         self.assertEqual(out, SMOKE)
