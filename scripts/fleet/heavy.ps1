@@ -354,6 +354,8 @@ if ($Command[0] -eq '-Watch') {
             }
             Stop-Tree $runPid $runStart | Out-Null
             Complete-HeavyJobRecord $lockPath $runPid $runStart 'stopped'
+            # The run can't log itself now (#737 review).
+            Add-HeavyLogRowForRecord (Get-HeavyJobRecordPath $lockPath $runPid) @('stopped') $mutexName
             exit 0
         }
         # Without a job: its descendants, remembered while the run is alive (once it's gone, they can't
@@ -372,6 +374,8 @@ if ($Command[0] -eq '-Watch') {
     Remove-LockIfOurs $runPid $runStart
     # A run that ended normally has written its own end; one killed from outside hasn't.
     Complete-HeavyJobRecord $lockPath $runPid $runStart 'killed'
+    # Its row too (#737 review), unless it ended by itself (it logged) or -Cancel or -Release ended it (they log).
+    Add-HeavyLogRowForRecord (Get-HeavyJobRecordPath $lockPath $runPid) @('killed') $mutexName
     exit 0
 }
 
@@ -417,6 +421,8 @@ if ($Command[0] -eq '-Cancel') {
         # Recorded first: the watchdog sees the run gone before this is done and would call it 'killed'.
         Complete-HeavyJobRecord $lockPath ([int]$h.pid) ([long]$h.pidStart) 'cancelled'
         if (-not (Stop-Tree ([int]$h.pid) ([long]$h.pidStart))) {
+            # Still running: not cancelled after all, and it writes its own end and log row (#737 review).
+            Undo-HeavyJobRecordEnd $lockPath ([int]$h.pid) ([long]$h.pidStart) 'cancelled'
             Write-Host "heavy: couldn't stop $(Format-Holder $h); nothing changed."
             $code = 1
             continue
@@ -424,13 +430,9 @@ if ($Command[0] -eq '-Cancel') {
         Stop-GradleDaemons $h
         Remove-LockIfOurs ([int]$h.pid) ([long]$h.pidStart)
         Complete-HeavyJobRecord $lockPath ([int]$h.pid) ([long]$h.pidStart) 'cancelled'
-        # The stopped run can't log itself (#737). Its job record says when it began waiting and when it got the
-        # slot; its lock record's time is the slot's.
-        $jobRec = @(Get-HeavyJobRecords $lockPath | Where-Object { [int]$_.pid -eq [int]$h.pid -and [long]$_.pidStart -eq [long]$h.pidStart }) | Select-Object -First 1
-        $cancelNow = [DateTime]::UtcNow.Ticks
-        $cancelHeld = if ($jobRec -and $jobRec.heldTicks) { [long]$jobRec.heldTicks } else { [long]$h.sinceTicks }
-        $cancelSince = if ($jobRec -and $jobRec.sinceTicks) { [long]$jobRec.sinceTicks } else { $cancelHeld }
-        Add-HeavyLogRow ([DateTime]::new($cancelSince, [DateTimeKind]::Utc)) $h.seat (Get-HeavyCommandClass @("$($h.command)" -split ' ')) (($cancelHeld - $cancelSince) / 1e7) (($cancelNow - $cancelHeld) / 1e7) $null $null $null $null 'cancelled' $mutexName
+        # The stopped run can't log itself (#737): its row, from its job record (when it began waiting, when it
+        # got the slot), unless one was written already.
+        Add-HeavyLogRowForRecord (Get-HeavyJobRecordPath $lockPath ([int]$h.pid)) @('cancelled') $mutexName
         Write-Host "heavy: cancelled $(Format-Holder $h); the mutex is free."
     }
     exit $code
@@ -459,7 +461,10 @@ if ($Command[0] -eq '-Release') {
         }
         $holderPid = [int]$h.pid
         if (Test-Alive $holderPid ([long]$h.pidStart) -Sure) {
+            # Recorded first, as -Cancel does: the watchdog sees the run gone before this is done and would call it 'killed'.
+            Complete-HeavyJobRecord $lockPath $holderPid ([long]$h.pidStart) 'released'
             if (-not (Stop-Tree $holderPid ([long]$h.pidStart))) {
+                Undo-HeavyJobRecordEnd $lockPath $holderPid ([long]$h.pidStart) 'released'
                 Write-Host "heavy: couldn't stop $(Format-Holder $h); nothing changed."
                 $code = 1
                 continue
@@ -473,6 +478,9 @@ if ($Command[0] -eq '-Release') {
         }
         Remove-LockIfOurs $holderPid ([long]$h.pidStart)
         Complete-HeavyJobRecord $lockPath $holderPid ([long]$h.pidStart) 'released'
+        # Its row (#737 review), unless it has one: a holder already gone may have been logged by its watchdog,
+        # and one that died with no watchdog left to log it is logged here with the end its record has.
+        Add-HeavyLogRowForRecord (Get-HeavyJobRecordPath $lockPath $holderPid) @('released', 'killed', 'stopped') $mutexName
         Write-Host "heavy: released $(Format-Holder $h): $why."
         $released++
     }
@@ -548,18 +556,26 @@ $logWritten = $false
 function Write-LogRow([string] $Outcome, $ExitCode) {
     if ($script:logWritten) { return }
     $script:logWritten = $true
-    # -Cancel logged this run already when it stopped it; a run that still reaches here doesn't log it twice.
-    try {
-        $mine = Get-Content -Raw -LiteralPath $script:jobRecordPath -ErrorAction Stop | ConvertFrom-Json
-        if ("$($mine.exit)" -eq 'cancelled') { return }
-    } catch {}
     $now = [DateTime]::UtcNow
+    # The sampler stops on every path, whether this run writes its row or not (#737 review).
     $seen = Stop-HeavySampler $script:logSampler
     $script:logSampler = $null
     $held = $script:logHeldAt
     $wait = if ($held) { ($held - $script:logStarted).TotalSeconds } else { ($now - $script:logStarted).TotalSeconds }
     $ran = if ($held) { ($now - $held).TotalSeconds } else { 0 }
-    Add-HeavyLogRow $script:logStarted (Get-Seat) (Get-HeavyCommandClass $Command) $wait $ran $ExitCode $seen.peak $seen.freeStart $seen.freeMin $Outcome $mutexName
+    try {
+        Use-HeavyLogLock $mutexName {
+            # A row written for this run already (by a stopper that thought it gone) isn't written twice. Its
+            # record's 'cancelled' alone doesn't count: -Cancel writes it before a stop that can fail (#737 review).
+            $mine = $null
+            if ($script:jobRecordPath) { try { $mine = Get-Content -Raw -LiteralPath $script:jobRecordPath -ErrorAction Stop | ConvertFrom-Json } catch {} }
+            if ($mine -and $mine.logged) { return }
+            Add-HeavyLogRow $script:logStarted (Get-Seat) (Get-HeavyCommandClass $Command) $wait $ran $ExitCode $seen.peak $seen.freeStart $seen.freeMin $Outcome $mutexName
+            if ($mine) { Set-HeavyJobRecordLogged $script:jobRecordPath }
+        }
+    } catch {
+        [Console]::Error.WriteLine("heavy: couldn't write the heavy log row ($($_.Exception.Message))")
+    }
 }
 
 # A first -Priority (#2020) is dropped here, checked once the command is known.
@@ -1067,7 +1083,7 @@ function Write-JobRecord($EndedTicks = $null, $ExitCode = $null) {
             target = $jobTarget; sinceTicks = $script:jobSince; endedTicks = $EndedTicks; exit = $ExitCode
             # Whether this run waits for a slot (false once it holds one, and at its end, a server's too) and
             # whether it is a stress run, from its whole command line (#2013).
-            heldTicks = $script:jobHeldTicks; stress = [bool]$script:isStress; waiting = ($null -eq $EndedTicks -and $script:jobWaiting)
+            heldTicks = $script:jobHeldTicks; logged = [bool]$script:logWritten; stress = [bool]$script:isStress; waiting = ($null -eq $EndedTicks -and $script:jobWaiting)
         } | ConvertTo-Json -Compress | Set-Content -Encoding utf8 -LiteralPath $jobRecordPath -ErrorAction Stop
     } catch {}
 }

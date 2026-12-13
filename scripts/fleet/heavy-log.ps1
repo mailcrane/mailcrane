@@ -10,10 +10,13 @@ checkout is found, %LOCALAPPDATA%\mailcrane\heavy-log.csv). Columns:
 It holds a class of command, never a command line, a path or an argument. Times are ISO 8601 UTC and numbers
 use '.' whatever the locale, so retro.ps1 and the coach read it as it is. At about 5 MB (MAILCRANE_HEAVY_LOG_MAX_BYTES)
 the file moves to heavy-log.1.csv, replacing the last one.
-Outcomes: ok, failed, cancelled, timed-out-waiting, memory-gate, and refused (a disk or stress refusal).
-A field that couldn't be known (a cancelled run's peak, say) is empty.
+Outcomes: ok, failed, cancelled, timed-out-waiting, memory-gate, refused (a disk or stress refusal), and for a run
+stopped from outside, stopped (the watchdog, when its caller went away), killed (it died some other way) and
+released (-Release). A field that couldn't be known (a cancelled run's peak, say) is empty.
 Rows are appended under a short named mutex, so the runs that write (the holder after its run, a waiter that
-gave up, -Cancel for a run it stopped) never interleave.
+gave up, -Cancel, -Release or the watchdog for a run they ended) never interleave. Each run gets exactly one row:
+whoever writes it marks the run's job record `logged` under that mutex, and no one writes a row for a record
+already marked.
 A failed write never changes a run: one line on stderr says the row wasn't kept.
 #>
 
@@ -109,10 +112,74 @@ function Add-HeavyLogRow([DateTime] $Started, [string] $Seat, [string] $Class, $
     }
 }
 
+# Runs $Body with the log's mutex held (same thread, so an Add-HeavyLogRow inside it takes it again at once).
+# Throws when the mutex can't be had within 5 s.
+function Use-HeavyLogLock([string] $LockName, [scriptblock] $Body) {
+    $logLock = [System.Threading.Mutex]::new($false, "$LockName-log")
+    $logHave = $false
+    try {
+        try { $logHave = $logLock.WaitOne(5000) } catch [System.Threading.AbandonedMutexException] { $logHave = $true }
+        if (-not $logHave) { throw 'the log is locked by another writer' }
+        & $Body
+    } finally {
+        if ($logHave) { try { $logLock.ReleaseMutex() } catch {} }
+        $logLock.Dispose()
+    }
+}
+
+# Marks a job record as logged: its run has its row. Called with the log's mutex held.
+function Set-HeavyJobRecordLogged([string] $RecordPath) {
+    $r = Get-Content -Raw -LiteralPath $RecordPath -ErrorAction Stop | ConvertFrom-Json
+    $r | Add-Member -NotePropertyName logged -NotePropertyValue $true -Force
+    $r | ConvertTo-Json -Compress | Set-Content -Encoding utf8 -LiteralPath $RecordPath -ErrorAction Stop
+}
+
+# The row of a run that something else ended (#737 review): -Cancel, -Release or the watchdog, which stopped it
+# before it could write its own. From its job record, and only when the record's end is one of $Accept (the end
+# this caller gave it, so a run that ended by itself, or one another stopper is logging, is left alone) and no
+# row was written for the run yet.
+function Add-HeavyLogRowForRecord([string] $RecordPath, [string[]] $Accept, [string] $LockName) {
+    try {
+        Use-HeavyLogLock $LockName {
+            $r = Get-Content -Raw -LiteralPath $RecordPath -ErrorAction Stop | ConvertFrom-Json
+            if ($r.logged -or $Accept -notcontains "$($r.exit)") { return }
+            $end = if ($r.endedTicks) { [long]$r.endedTicks } else { [DateTime]::UtcNow.Ticks }
+            $since = if ($r.sinceTicks) { [long]$r.sinceTicks } else { $end }
+            $held = if ($r.heldTicks) { [long]$r.heldTicks } else { $null }
+            $wait = if ($held) { ($held - $since) / 1e7 } else { ($end - $since) / 1e7 }
+            $ran = if ($held) { ($end - $held) / 1e7 } else { 0 }
+            Add-HeavyLogRow ([DateTime]::new($since, [DateTimeKind]::Utc)) "$($r.seat)" (Get-HeavyCommandClass @("$($r.command)" -split ' ')) $wait $ran $null $null $null $null "$($r.exit)" $LockName
+            Set-HeavyJobRecordLogged $RecordPath
+        }
+    } catch {
+        [Console]::Error.WriteLine("heavy: couldn't write the heavy log row ($($_.Exception.Message))")
+    }
+}
+
+# The run's Java memory (MB): the working sets of java.exe and javaw.exe in its process tree (#737 review: never
+# another seat's or an IDE's daemons). $Mine (pid -> $true, the root in it) is kept from one sample to the next: a
+# Gradle or Kotlin daemon outlives the client that started it, and once that client exits it can't be found by
+# parent any more. The sampler runs it in its own runspace, from this text.
+function Get-HeavyTreeJavaMB {
+    param($All, [hashtable] $Mine)
+    do {
+        $grew = $false
+        foreach ($p in $All) {
+            if ($Mine.ContainsKey([int]$p.ParentProcessId) -and -not $Mine.ContainsKey([int]$p.ProcessId)) { $Mine[[int]$p.ProcessId] = $true; $grew = $true }
+        }
+    } while ($grew)
+    $sum = 0.0
+    foreach ($p in $All) {
+        if ($p.Name -match '^javaw?\.exe$' -and $Mine.ContainsKey([int]$p.ProcessId)) { $sum += [double]$p.WorkingSetSize }
+    }
+    return $sum / 1MB
+}
+
 # What the sampler runs, in its own runspace so it keeps going while the command blocks the script. Each
 # round is one process query and one memory reading; it sleeps in short slices so a stop is seen at once.
 $script:HeavySamplerBody = {
-    param($State, [double] $Interval, [int] $RootPid)
+    param($State, [double] $Interval, [int] $RootPid, [string] $TreeJava)
+    ${function:Get-HeavyTreeJavaMB} = [scriptblock]::Create($TreeJava)
     function Read-Memory {
         if ($env:MAILCRANE_HEAVY_FREE_MB_FILE) {
             try { return [int](Get-Content -Raw $env:MAILCRANE_HEAVY_FREE_MB_FILE).Trim() } catch { return $null }
@@ -127,22 +194,10 @@ $script:HeavySamplerBody = {
         if ($env:MAILCRANE_HEAVY_JAVA_MB_FILE) {
             try { return [double](Get-Content -Raw $env:MAILCRANE_HEAVY_JAVA_MB_FILE).Trim() } catch { return 0 }
         }
-        $all = @(Get-CimInstance Win32_Process -ErrorAction SilentlyContinue | Select-Object Name, ProcessId, ParentProcessId, WorkingSetSize, CommandLine)
-        # The run's descendants, and Gradle's and Kotlin's daemons, which outlive the process that started them.
-        $mine = @{ $RootPid = $true }
-        do {
-            $grew = $false
-            foreach ($p in $all) {
-                if ($mine.ContainsKey([int]$p.ParentProcessId) -and -not $mine.ContainsKey([int]$p.ProcessId)) { $mine[[int]$p.ProcessId] = $true; $grew = $true }
-            }
-        } while ($grew)
-        $sum = 0.0
-        foreach ($p in $all) {
-            if ($p.Name -notmatch '^javaw?\.exe$') { continue }
-            if ($mine.ContainsKey([int]$p.ProcessId) -or "$($p.CommandLine)" -match 'GradleDaemon|KotlinCompileDaemon') { $sum += [double]$p.WorkingSetSize }
-        }
-        return $sum / 1MB
+        $all = @(Get-CimInstance Win32_Process -ErrorAction SilentlyContinue | Select-Object Name, ProcessId, ParentProcessId, WorkingSetSize)
+        return (Get-HeavyTreeJavaMB $all $mine)
     }
+    $mine = @{ $RootPid = $true }
     while (-not $State.stop) {
         try {
             $java = Read-JavaMB
@@ -167,7 +222,8 @@ function Start-HeavySampler([int] $RootPid) {
         $rs.Open()
         $ps = [powershell]::Create()
         $ps.Runspace = $rs
-        [void]$ps.AddScript($script:HeavySamplerBody.ToString()).AddArgument($state).AddArgument($interval).AddArgument($RootPid)
+        $tree = (Get-Item function:Get-HeavyTreeJavaMB).ScriptBlock.ToString()
+        [void]$ps.AddScript($script:HeavySamplerBody.ToString()).AddArgument($state).AddArgument($interval).AddArgument($RootPid).AddArgument($tree)
         $handle = $ps.BeginInvoke()
         return [pscustomobject]@{ State = $state; Ps = $ps; Rs = $rs; Handle = $handle }
     } catch { return $null }

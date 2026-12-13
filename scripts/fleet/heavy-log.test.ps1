@@ -4,9 +4,10 @@ Tests the heavy-job log (#737): heavy.ps1 appends one row to the log when a run 
 
 .DESCRIPTION
 Private mutex, lock file and log, short sleeps, never a real build. Each outcome (ok, failed, timed-out-waiting,
-memory-gate, refused, cancelled) gives one row; the row holds a class and no command line; the peak and free
-memory come from the sampler (its readings set by files); the file rotates at its limit. Exits 1 on the first
-failure.
+memory-gate, refused, cancelled, and killed, stopped and released for a run stopped from outside) gives exactly
+one row; a run whose -Cancel failed still logs itself; the row holds a class and no command line; the peak and
+free memory come from the sampler (its readings set by files), the peak from the run's own process tree only; the
+file rotates at its limit. Exits 1 on the first failure.
 #>
 $ErrorActionPreference = 'Stop'
 $here = Split-Path -Parent $MyInvocation.MyCommand.Path
@@ -52,6 +53,15 @@ function Start-Heavy([string[]] $Wrapped) {
     $p = Start-Process powershell.exe -PassThru -WindowStyle Hidden -ArgumentList (@('-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', $heavy) + $Wrapped)
     $null = $p.Handle
     return $p
+}
+function Wait-Rows([int] $Count) {
+    $until = (Get-Date).AddSeconds(30)
+    while (@(Get-Rows).Count -lt $Count -and (Get-Date) -lt $until) { Start-Sleep -Milliseconds 200 }
+    return @(Get-Rows)
+}
+# The record of the run that holds the slot now: the newest one not ended.
+function Get-LiveRecord {
+    return @(Get-HeavyJobRecords $env:MAILCRANE_HEAVY_LOCK_FILE | Where-Object { $null -eq $_.endedTicks } | Sort-Object { [long]$_.sinceTicks } -Descending) | Select-Object -First 1
 }
 function Wait-Holder {
     $until = (Get-Date).AddSeconds(30)
@@ -129,15 +139,92 @@ Check ($rows.Count -eq 6 -and $rows[5].outcome -eq 'cancelled' -and $rows[5].sea
 if ($rows.Count -eq 6) { Check ([double]::Parse($rows[5].run, [Globalization.CultureInfo]::InvariantCulture) -ge 1) "the cancelled row's run_s counts from taking the slot ($($rows[5].run))" }
 if (-not $holder.HasExited) { Stop-Process -Id $holder.Id -Force -ErrorAction SilentlyContinue }
 
-# 6b. A run that -Cancel already logged doesn't log itself again, if it reaches its end anyway.
+# 6b. A run whose row a stopper wrote already doesn't log itself again, if it reaches its end anyway.
 Reset-Log
 $ghost = Start-Heavy @('powershell.exe', '-NoProfile', '-Command', 'Start-Sleep -Seconds 4')
 Wait-Holder
 Start-Sleep -Seconds 1
-$rec = @(Get-HeavyJobRecords $env:MAILCRANE_HEAVY_LOCK_FILE | Where-Object { $null -eq $_.endedTicks }) | Select-Object -First 1
+$rec = Get-LiveRecord
+if ($rec) {
+    Complete-HeavyJobRecord $env:MAILCRANE_HEAVY_LOCK_FILE ([int]$rec.pid) ([long]$rec.pidStart) 'cancelled'
+    Add-HeavyLogRowForRecord $rec.Path @('cancelled') $env:MAILCRANE_HEAVY_MUTEX
+}
+$ghost.WaitForExit(60000) | Out-Null
+$rows = @(Get-Rows)
+Check ($rec -and $rows.Count -eq 1 -and $rows[0].outcome -eq 'cancelled') "a run whose row is written already writes none of its own ($($rows.Count) rows)"
+
+# 6c. A run that -Cancel marked cancelled but failed to stop (its record says cancelled, no row written) still
+# logs its own end (#737 review): without the fix, it wrote no row at all.
+Reset-Log
+$ghost = Start-Heavy @('powershell.exe', '-NoProfile', '-Command', 'Start-Sleep -Seconds 4')
+Wait-Holder
+Start-Sleep -Seconds 1
+$rec = Get-LiveRecord
 if ($rec) { Complete-HeavyJobRecord $env:MAILCRANE_HEAVY_LOCK_FILE ([int]$rec.pid) ([long]$rec.pidStart) 'cancelled' }
 $ghost.WaitForExit(60000) | Out-Null
-Check ($rec -and @(Get-Rows).Count -eq 0) "a run whose record says cancelled writes no row of its own ($(@(Get-Rows).Count) rows)"
+$rows = @(Get-Rows)
+Check ($rec -and $rows.Count -eq 1 -and $rows[0].outcome -eq 'ok' -and $rows[0].peak -eq '1234.5') "a run -Cancel failed to stop logs its own end, with its samples ($($rows.Count) rows: $($rows | ConvertTo-Json -Compress))"
+# And -Cancel takes its mark back when the stop fails, so the record reads as running again (a made-up record:
+# a real one's watchdog would see it).
+$fakePath = Get-HeavyJobRecordPath $env:MAILCRANE_HEAVY_LOCK_FILE 2147480000
+Set-Content -Encoding utf8 -LiteralPath $fakePath -Value (([pscustomobject]@{ pid = 2147480000; pidStart = 42; endedTicks = 1; exit = 'cancelled' }) | ConvertTo-Json -Compress)
+Undo-HeavyJobRecordEnd $env:MAILCRANE_HEAVY_LOCK_FILE 2147480000 42 'cancelled'
+$back = Get-Content -Raw $fakePath | ConvertFrom-Json
+Remove-Item -Force -LiteralPath $fakePath -ErrorAction SilentlyContinue
+Check ($null -eq $back.endedTicks -and $null -eq $back.exit) "a failed stop's mark is taken back ($($back | ConvertTo-Json -Compress))"
+
+# 6d. A run killed from outside: its watchdog writes a killed row (#737 review).
+Reset-Log
+$victim = Start-Heavy @('powershell.exe', '-NoProfile', '-Command', 'Start-Sleep -Seconds 60')
+Wait-Holder
+Start-Sleep -Seconds 1
+$rec = Get-LiveRecord
+if ($rec) { Stop-Process -Id ([int]$rec.pid) -Force -ErrorAction SilentlyContinue }
+$rows = Wait-Rows 1
+$victim.WaitForExit(60000) | Out-Null
+Start-Sleep -Seconds 2
+$rows = @(Get-Rows)
+Check ($rec -and $rows.Count -eq 1 -and $rows[0].outcome -eq 'killed' -and $rows[0].seat -eq 'log-seat' -and $rows[0].cls -eq 'other') "a killed run gets one killed row from its watchdog ($($rows.Count) rows: $($rows | ConvertTo-Json -Compress))"
+
+# 6e. A run whose caller went away: its watchdog stops it and writes a stopped row.
+Reset-Log
+$victim = Start-Heavy @('powershell.exe', '-NoProfile', '-Command', 'Start-Sleep -Seconds 60')
+Wait-Holder
+Start-Sleep -Seconds 1
+$rec = Get-LiveRecord
+# The copy of heavy.ps1 started here relaunched the run: it is the run's parent.
+Stop-Process -Id $victim.Id -Force -ErrorAction SilentlyContinue
+$rows = Wait-Rows 1
+Start-Sleep -Seconds 2
+$rows = @(Get-Rows)
+Check ($rec -and $rows.Count -eq 1 -and $rows[0].outcome -eq 'stopped' -and [double]::Parse($rows[0].run, [Globalization.CultureInfo]::InvariantCulture) -ge 1) "a run whose caller is gone gets one stopped row ($($rows.Count) rows: $($rows | ConvertTo-Json -Compress))"
+
+# 6f. -Release of a stale holder writes a released row, and only that one.
+Reset-Log
+$victim = Start-Heavy @('powershell.exe', '-NoProfile', '-Command', 'Start-Sleep -Seconds 60')
+Wait-Holder
+Start-Sleep -Seconds 2
+$env:MAILCRANE_HEAVY_MAX_HOLD_MINUTES = '0'
+$env:DEV_SYNC_SEAT = 'mailbot.lead'
+$out = (& powershell.exe -NoProfile -ExecutionPolicy Bypass -File $heavy -Release) -join "`n"
+$env:DEV_SYNC_SEAT = 'log-seat'
+Remove-Item Env:\MAILCRANE_HEAVY_MAX_HOLD_MINUTES
+$victim.WaitForExit(60000) | Out-Null
+Start-Sleep -Seconds 3
+$rows = @(Get-Rows)
+Check ($rows.Count -eq 1 -and $rows[0].outcome -eq 'released' -and $rows[0].seat -eq 'log-seat') "-Release writes one released row for the holder it stops ($($rows.Count) rows: $($rows | ConvertTo-Json -Compress))" $out
+
+# 6g. The peak counts Java in the run's own tree, a daemon whose client has exited included, never another's.
+$mine = @{ 100 = $true }
+$procs = @(
+    [pscustomobject]@{ Name = 'java.exe'; ProcessId = 101; ParentProcessId = 100; WorkingSetSize = 100MB }
+    [pscustomobject]@{ Name = 'java.exe'; ProcessId = 102; ParentProcessId = 101; WorkingSetSize = 500MB }
+    [pscustomobject]@{ Name = 'java.exe'; ProcessId = 200; ParentProcessId = 1; WorkingSetSize = 2000MB }
+    [pscustomobject]@{ Name = 'cargo.exe'; ProcessId = 103; ParentProcessId = 100; WorkingSetSize = 900MB }
+)
+$first = Get-HeavyTreeJavaMB $procs $mine
+$second = Get-HeavyTreeJavaMB @($procs | Where-Object { $_.ProcessId -ne 101 }) $mine
+Check ($first -eq 600 -and $second -eq 500) "the peak is the run's own Java only, its daemon kept after the client exits ($first, $second)"
 
 # 7. Two runs at once: whole rows, one each.
 Reset-Log
@@ -157,6 +244,7 @@ Check ((Test-Path $rotated) -and $rows.Count -eq 1 -and (Get-Content $logFile -T
 
 Remove-Item Env:\MAILCRANE_HEAVY_MUTEX, Env:\MAILCRANE_HEAVY_LOCK_FILE, Env:\MAILCRANE_HEAVY_WATCH_SECONDS, Env:\MAILCRANE_HEAVY_REFUSALS_FILE, Env:\MAILCRANE_HEAVY_LOG_FILE, Env:\MAILCRANE_HEAVY_FREE_MB_FILE, Env:\MAILCRANE_HEAVY_JAVA_MB_FILE, Env:\MAILCRANE_HEAVY_FREE_DISK_GB, Env:\MAILCRANE_HEAVY_POLL_SECONDS, Env:\MAILCRANE_HEAVY_MEMORY_POLL_SECONDS, Env:\MAILCRANE_HEAVY_SAMPLE_SECONDS, Env:\DEV_SYNC_SEAT -ErrorAction SilentlyContinue
 Remove-Item -Force $logFile, $rotated, $plenty, $javaFile -ErrorAction SilentlyContinue
+Remove-Item -Force "${tmp}heavy-log-test-$PID.lock*" -ErrorAction SilentlyContinue
 if ($failed) { exit 1 }
 Write-Host 'all heavy-log tests passed'
 exit 0
