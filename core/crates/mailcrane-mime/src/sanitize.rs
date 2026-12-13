@@ -1713,6 +1713,37 @@ mod tests {
                 "<b> fostered x\\r",
                 format!("<b>{deep}<table>{}", "x\r".repeat(2_500_000)),
             ),
+            // Whitespace is fostered too where the current node is an
+            // element fostered out of the table, and where a stray `<`
+            // makes the whole pending table text non-whitespace (#2202
+            // review).
+            (
+                "<b> <table><div> \\r",
+                format!("<b>{deep}<table><div>{}", "\r".repeat(5_000_000)),
+            ),
+            (
+                "<b> <table> \\r <",
+                format!("<b>{deep}<table>{}<", "\r".repeat(5_000_000)),
+            ),
+            // In a `<colgroup>`, html5ever pops it at the first
+            // non-whitespace character and fosters the text (#2202 review).
+            (
+                "<b> <colgroup> x\\r",
+                format!("<b>{deep}<table><colgroup>{}", "x\r".repeat(2_500_000)),
+            ),
+            // CDATA at an integration point: the tokenizer emits a token at
+            // each NUL, read with the in-body rules (#2202 review).
+            (
+                "<foreignObject> CDATA x\\0",
+                format!(
+                    "<b>{deep}<svg><foreignObject><![CDATA[{}]]>",
+                    "x\0".repeat(2_500_000)
+                ),
+            ),
+            (
+                "<mi> CDATA x\\0",
+                format!("<b>{deep}<math><mi><![CDATA[{}]]>", "x\0".repeat(2_500_000)),
+            ),
             // The same root cause at a void tag: each `<br>` reconstructs
             // too, and the per-tag walk already charges it.
             ("<b> <br>", format!("<b>{deep}{}", "<br>".repeat(1_000_000))),

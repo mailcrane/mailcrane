@@ -1018,6 +1018,11 @@ impl Depth {
                     // Its characters are text: in an integration point,
                     // html5ever opens the pending formatting elements again
                     // for them, as for any text.
+                    // At an integration point each character token of it
+                    // reconstructs too (#2202 review): see `cdata_tokens`.
+                    if !text.is_empty() {
+                        self.charge_walks(cdata_tokens(text));
+                    }
                     if !text.is_empty() && self.not_yet {
                         self.maybe_reopen_at_top();
                     }
@@ -1423,11 +1428,17 @@ impl Depth {
     /// [`Depth::text_gap`] charged the first token's walk already, with
     /// elements pending (#2162).
     fn charge_tokens(&mut self, text: &str, first_charged: bool) {
-        let walk = self.reconstruct_walk();
         let mut tokens = text_tokens(text);
         if first_charged {
             tokens = tokens.saturating_sub(1);
         }
+        self.charge_walks(tokens);
+    }
+
+    /// Charges `tokens` character tokens what html5ever's reconstruct may
+    /// walk at each.
+    fn charge_walks(&mut self, tokens: usize) {
+        let walk = self.reconstruct_walk();
         if walk > 0 {
             self.work.walk = self.work.walk.saturating_add(walk.saturating_mul(tokens));
         }
@@ -1453,17 +1464,32 @@ impl Depth {
         if first_charged || self.at.get("a").is_some_and(|at| !at.is_empty()) {
             self.work.walk = self.work.walk.saturating_add(self.depth());
         }
+        let nonspace = text.bytes().any(|b| !b.is_ascii_whitespace());
+        // In a `<colgroup>`, html5ever pops it at the first non-whitespace
+        // character and reads the text again in the table, which fosters
+        // it (`InColumnGroup`, #2202 review).
+        if nonspace
+            && !self.foreign()
+            && matches!(self.mode(), Mode::ColumnGroup)
+            && self.top_is("colgroup")
+        {
+            self.pop();
+        }
         let body = matches!(
             self.mode(),
             Mode::Body | Mode::Cell | Mode::Caption | Mode::Template
         );
-        let fostered = matches!(self.mode(), Mode::Table | Mode::TableBody | Mode::Row)
-            && text.bytes().any(|b| !b.is_ascii_whitespace())
-            && !self.foreign();
+        let table =
+            matches!(self.mode(), Mode::Table | Mode::TableBody | Mode::Row) && !self.foreign();
+        let fostered = table && nonspace;
         // Each character token html5ever makes of the text reconstructs
         // (#2170). Text in SVG or MathML is charged too: at an integration
-        // point html5ever reads it with the in-body rules.
-        if body || fostered || self.foreign() {
+        // point html5ever reads it with the in-body rules. So is whitespace
+        // in a table, to err high: html5ever fosters it with the in-body
+        // rules where its current node is an element fostered out of the
+        // table, or where a stray `<` later in the same table text makes
+        // the whole run non-whitespace (#2202 review).
+        if body || table || self.foreign() {
             self.charge_tokens(text, first_charged);
         }
         if self.not_yet {
@@ -3003,6 +3029,15 @@ fn text_tokens(text: &str) -> usize {
     breaks.saturating_mul(3).saturating_add(1)
 }
 
+/// How many character tokens html5ever's tokenizer makes of the text of a
+/// CDATA section (#2202 review). Its `CdataSection` state (html5ever 0.40's
+/// `tokenizer/mod.rs`) gathers the text and hands it over at the end, but
+/// at each NUL it hands over what it has and the NUL as one more token.
+fn cdata_tokens(text: &str) -> usize {
+    let nuls = text.bytes().filter(|&b| b == b'\0').count();
+    nuls.saturating_mul(2).saturating_add(1)
+}
+
 /// How many tags `text` holds: `<` and a letter.
 fn tags_in(text: &str) -> usize {
     text.as_bytes()
@@ -3411,12 +3446,13 @@ mod tests {
     #[test]
     fn each_charge_goes_to_its_class() {
         let ten: String = (0..10).map(|i| format!(" a{i}")).collect();
-        // `<div>` at 0, `<svg>` at 1, then 5 end tags in the CDATA at 2.
+        // `<div>` at 0, `<svg>` at 1, then 5 end tags in the CDATA at 2,
+        // and its one character token at 2 (#2202 review).
         let cdata = format!("<div><svg><![CDATA[{}]]>", "</p>".repeat(5));
         assert_eq!(
             work_classes(&cdata),
             Work {
-                walk: 1 + 5 * 2,
+                walk: 1 + 5 * 2 + 2,
                 copies: 0,
                 attr_pairs: 0,
                 tags: 2 + 5,
