@@ -1114,10 +1114,12 @@ $clearedOf = if ($Json) {
     if (-not "$account".Trim()) { Write-Output "pr-sweep: can't tell the fleet's account (set MERGE_FLEET_ACCOUNT or sign gh in)."; exit 2 }
     # One statuses read per head per run (#2073): the four questions share it, a failed read ($null) too.
     # Read-HeadStatuses asks for per_page=100, newest first, and doesn't page: past 100 statuses the oldest
-    # fall off, as for every other caller.
+    # fall off, as for every other caller. A failed read is cached on purpose
+    # (#2073): the PR shows as not cleared for this run; the next sweep reads again.
     $statusCache = @{}
     $statusesOf = {
         param($head)
+        if (-not "$head") { return $null }
         if (-not $statusCache.ContainsKey($head)) { $statusCache[$head] = Read-HeadStatuses $Repo $head }
         , $statusCache[$head]
     }.GetNewClosure()
