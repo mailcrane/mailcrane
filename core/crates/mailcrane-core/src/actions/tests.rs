@@ -1913,6 +1913,7 @@ async fn a_renumber_finishes_only_the_messages_whose_copy_landed() {
     assert!(!flagged_deleted(&imap, "INBOX", 2).await);
     assert_eq!(copies_of(&imap, "Archive", 1).await, 1);
     assert_eq!(copies_of(&imap, "Archive", 2).await, 0);
+    assert_eq!(folder_reset_reasons(&events), [SyncErrorKind::FolderReset]);
     assert_eq!(s.store.count_pending_ops(s.account).expect("count"), 0);
 }
 
@@ -1979,7 +1980,7 @@ async fn a_lost_move_reply_then_a_renumber_leaves_one_copy() {
 /// #2204 review: a batch of two whose COPY reached Archive for the first
 /// only, and the finishing pass cut off at the `UID EXPUNGE`. No step was
 /// saved for the op, so the next pass doesn't take the second message for
-/// copied: it stays in the inbox, unflagged, and is reported.
+/// copied: it stays in the inbox, unflagged, and is reported as dropped.
 #[tokio::test]
 async fn a_partly_copied_move_cut_off_keeps_the_uncopied_message() {
     let imap = fake_with_ids(
@@ -2012,10 +2013,9 @@ async fn a_partly_copied_move_cut_off_keeps_the_uncopied_message() {
     assert_eq!(copies_of(&imap, "INBOX", 2).await, 1, "never copied, kept");
     assert!(!flagged_deleted(&imap, "INBOX", 2).await);
     assert_eq!(copies_of(&imap, "Archive", 1).await, 1);
-    assert_eq!(
-        folder_reset_reasons(&events),
-        [SyncErrorKind::FolderResetUnfinished]
-    );
+    // The second's move never reached the server, so it is dropped as an
+    // action not yet started, not as a half-done one.
+    assert_eq!(folder_reset_reasons(&events), [SyncErrorKind::FolderReset]);
     assert_eq!(s.store.count_pending_ops(s.account).expect("count"), 0);
 }
 
