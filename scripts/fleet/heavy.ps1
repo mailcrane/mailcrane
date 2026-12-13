@@ -117,7 +117,10 @@ In a fleet seat, a PreToolUse hook (scripts/fleet/heavy-guard.ps1) refuses heavy
 through this wrapper; it's best-effort, so the rule, not the hook, is what binds. scripts/fleet/heavy.sh
 is the Git Bash twin and shares the same mutex.
 
-Exit codes: the command's own; 2 for usage; 3 when it waited too long. A run stopped by its watchdog or
+Stress runs (#2013): a command with -Repeat or a repeat loop is refused with exit 4 while another job that isn't
+a stress run waits for a slot.
+
+Exit codes: the command's own; 2 for usage; 3 when it waited too long; 4 for a refused stress run. A run stopped by its watchdog or
 by -Cancel ends with a forced exit code.
 
 .EXAMPLE
@@ -668,6 +671,33 @@ if ($priorityAsked) {
     $isDevMailBuild = ($serverBuilds -and $exe -match '(^|[\\/])cargo(\.exe|\.cmd|\.bat)?$' -and $arguments -contains 'xtask' -and $arguments -contains 'dev-mail')
     if ($fromKeeper -and $isDevMailBuild) { $priority = $true }
     else { Write-Host "heavy: -Priority is only for the dev-mail build that emu.ps1 starts; running this as a normal request." }
+}
+
+# Stress runs (#2013): a 10-run stress job held the slot for 25 minutes while merge-path work waited. A
+# command with a -Repeat argument (--repeat too) or a repeat loop (for/foreach/while (...), 1..N |) is a
+# stress run, and is refused with exit 4 while any other heavy job that isn't a stress run waits for a
+# slot (it has a live job record but holds no slot). Only a run starting while one waits is refused: one
+# already running isn't stopped. Every other job counts as merge-path work: the
+# command line can't tell a merge-path job from any other.
+function Test-StressCommand([string[]] $Words) {
+    # The loop patterns need the whole command line, the -Repeat test each word.
+    $text = $Words -join ' '
+    foreach ($w in @($Words | ForEach-Object { "$_" -split '\s+' })) { if ($w -match '^--?repeat([=:]|$)') { return $true } }
+    foreach ($w in @($text)) {
+        if ($w -match '\b(for|foreach|while)\s*\(' -or $w -match '\b\d+\s*\.\.\s*\d+\s*\|') { return $true }
+    }
+    return $false
+}
+if (-not $isSweep -and (Test-StressCommand $Command)) {
+    $holderPids = @(foreach ($p in $lockPaths) { $h = Read-Holder $p; if ($h) { [int]$h.pid } })
+    $queued = @(Get-HeavyJobRecords $lockPath | Where-Object {
+        [int]$_.pid -ne $PID -and $null -eq $_.endedTicks -and ([int]$_.pid -notin $holderPids) -and
+        -not (Test-StressCommand @("$($_.command)")) -and (Test-HeavyJobAlive ([int]$_.pid) ([long]$_.pidStart))
+    })
+    if ($queued.Count -gt 0) {
+        Write-Host "heavy: stress run refused: $($queued[0].seat) has a job waiting for a slot ($($queued[0].command)); try again when it has run."
+        exit 4
+    }
 }
 
 # Available memory in MB: free plus the standby cache Windows reclaims at once (#763). Tests point

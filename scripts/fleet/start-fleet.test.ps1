@@ -572,6 +572,17 @@ foreach ($c in 'adb shell dumpsys window windows', 'adb devices -l', 'git checko
     Check ((Get-Verdict $c) -eq 'ask') "still asks: $c (got $(Get-Verdict $c))"
 }
 
+# #2013: no start under 4 GB of free memory unless -Force.
+Check ($null -ne (Get-MemoryRefusal 3000 $false)) 'under 4 GB free: the start is refused'
+Check ((Get-MemoryRefusal 3000 $false) -match '3,000 MB.*-Force') 'the refusal names the free memory and -Force'
+Check ($null -eq (Get-MemoryRefusal 3000 $true)) '-Force starts anyway'
+Check ($null -eq (Get-MemoryRefusal 4096 $false)) 'exactly 4 GB free: allowed'
+$env:MAILCRANE_START_FREE_MB = '2000'
+Check ($null -ne (Get-MemoryRefusal)) 'a mocked reading of 2000 MB is refused'
+$env:MAILCRANE_START_FREE_MB = '8000'
+Check ($null -eq (Get-MemoryRefusal)) 'a mocked reading of 8000 MB is allowed'
+Remove-Item Env:MAILCRANE_START_FREE_MB
+
 Remove-Item -Recurse -Force $tmp -ErrorAction SilentlyContinue
 if ($failed -gt 0) { Write-Host "$failed check(s) failed"; exit 1 }
 Write-Host 'all checks passed'
