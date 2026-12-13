@@ -182,7 +182,8 @@ $status = (& powershell.exe -NoProfile -ExecutionPolicy Bypass -File $heavy -Sta
 Check (([regex]::Matches($status, 'heavy: held by')).Count -eq 2) '-Status names both holders'
 $out = (& powershell.exe -NoProfile -ExecutionPolicy Bypass -File $heavy -Cancel) -join "`n"
 Check ($LASTEXITCODE -eq 0 -and (([regex]::Matches($out, 'cancelled')).Count -eq 2)) '-Cancel stops this seat''s jobs in both slots'
-Start-Sleep -Seconds 2
+$until = (Get-Date).AddSeconds(60)
+while ((Get-Date) -lt $until -and ((Test-Path $env:MAILCRANE_HEAVY_LOCK_FILE) -or (Test-Path $lock2))) { Start-Sleep -Milliseconds 250 }
 Check (-not (Test-Path $env:MAILCRANE_HEAVY_LOCK_FILE) -and -not (Test-Path $lock2)) 'both lock files are gone after -Cancel'
 $longs | Stop-Process -Force -ErrorAction SilentlyContinue
 
