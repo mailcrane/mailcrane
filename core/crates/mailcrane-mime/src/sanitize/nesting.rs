@@ -68,9 +68,11 @@ pub(super) struct Budget {
 #[derive(Clone, Copy, Default, PartialEq, Eq, Debug)]
 pub(super) struct Work {
     /// The estimated open depth at each tag where html5ever may walk the
-    /// stack of open elements, and at each text inside an open `<a>` (the
-    /// link pass walks its frames there) (#1530, #2162). A tag the scan
-    /// can't place is charged as a walker.
+    /// stack of open elements, at each text inside an open `<a>` (the
+    /// link pass walks its frames there) (#1530, #2162), and at each
+    /// character token of text, the levels html5ever's reconstruct may walk
+    /// there (#2170). A tag the scan can't place is
+    /// charged as a walker.
     pub(super) walk: usize,
     /// The formatting elements html5ever opens again, [`STEPS_PER_COPY`]
     /// a unit of [`weight`] (#1531).
@@ -923,6 +925,21 @@ struct Depth {
     seq: u64,
     /// Text that follows the element just opened.
     text: Option<Text>,
+    /// The table text html5ever holds back in `InTableText` so far, while
+    /// only a stray `<` or a `</>` came between its runs (#2202 review).
+    table_text: TableText,
+}
+
+/// The character tokens of the table text html5ever's `InTableText` holds
+/// back: it puts whitespace straight into the table, but once any of the
+/// text is non-whitespace it fosters all of it with the in-body rules,
+/// which reconstruct at each token (#2202 review).
+#[derive(Clone, Copy, Default)]
+struct TableText {
+    /// Whitespace tokens not charged yet.
+    whitespace: usize,
+    /// Whether the text holds non-whitespace: then all of it is fostered.
+    nonspace: bool,
 }
 
 impl Depth {
@@ -958,6 +975,7 @@ impl Depth {
             inert_entries: HashMap::new(),
             seq: 0,
             text: None,
+            table_text: TableText::default(),
         }
     }
 
@@ -977,6 +995,7 @@ impl Depth {
                 // A comment node ends the text node before it. ammonia
                 // drops it, but the text on either side stays two nodes.
                 self.end_run();
+                self.table_text = TableText::default();
                 // `<!-->` and `<!--->` end at once.
                 let body = lt.saturating_add(4);
                 let tail = lower.get(body..).unwrap_or_default();
@@ -1004,6 +1023,7 @@ impl Depth {
                     && self.foreign()
                 {
                     // A CDATA section, in SVG and MathML only: text.
+                    self.table_text = TableText::default();
                     let section = html.get(lt..).unwrap_or_default();
                     let end = section.find("]]>");
                     // Count its tags for good, in case html5ever reads it
@@ -1016,6 +1036,11 @@ impl Depth {
                     // Its characters are text: in an integration point,
                     // html5ever opens the pending formatting elements again
                     // for them, as for any text.
+                    // At an integration point each character token of it
+                    // reconstructs too (#2202 review): see `cdata_tokens`.
+                    if !text.is_empty() {
+                        self.charge_walks(cdata_tokens(text));
+                    }
                     if !text.is_empty() && self.not_yet {
                         self.maybe_reopen_at_top();
                     }
@@ -1030,6 +1055,7 @@ impl Depth {
                     i = lt.saturating_add(end).saturating_add(3);
                 } else if matches!(bytes.get(after), Some(b'!' | b'?' | b'/')) {
                     // A bogus comment or a doctype, to the next `>`.
+                    self.table_text = TableText::default();
                     let Some(gt) = lower.get(after..).and_then(|r| r.find('>')) else {
                         return ControlFlow::Continue(());
                     };
@@ -1059,6 +1085,8 @@ impl Depth {
                 return ControlFlow::Continue(());
             };
             i = tag.end;
+            // A tag ends the table text html5ever holds back.
+            self.table_text = TableText::default();
             self.read_attrs(&tag, !closing)?;
             self.count_work(name, closing)?;
             if closing {
@@ -1101,6 +1129,12 @@ impl Depth {
                 self.check(0)?;
                 self.count_text_work(text)?;
                 self.hedge_markup(text)?;
+            }
+            // `<plaintext>` leaves the tree builder in its mode: each
+            // character token of the rest reconstructs, as text between
+            // tags does (#2170 self-review).
+            if matches!(text, Text::Plain) {
+                self.charge_tokens(content, false);
             }
             // The text stays in the tree unless ammonia drops the element
             // with its content, and its references are decoded there.
@@ -1379,6 +1413,58 @@ impl Depth {
         }
     }
 
+    /// The levels html5ever's `reconstruct_active_formatting_elements` may
+    /// walk at one character token of text (#2170). Its first check,
+    /// `is_marker_or_open`, looks down the stack of open elements from the
+    /// top for the last entry on the list of active formatting elements,
+    /// and stops at once when that's a marker. So with nothing pending or
+    /// opened again in the current segment, the walk ends at the formatting
+    /// elements opened above the last marker (a cell, a caption, a
+    /// template, an object): the lowest of them bounds it, and with none it
+    /// costs nothing. With elements pending or copies opened again, or
+    /// where the model may not follow html5ever, the whole depth, to err
+    /// high.
+    fn reconstruct_walk(&self) -> usize {
+        let segment = self.segments.last();
+        if segment.is_some_and(|s| s.count > 0)
+            || self.removed > 0
+            || self.desync
+            || self.in_text > 0
+            || !self.inert.is_empty()
+        {
+            return self.depth();
+        }
+        let Some(formatting) = self.class.get(FORMATTING) else {
+            return 0;
+        };
+        let marker = segment.map_or(0, |s| s.start);
+        let from = formatting.partition_point(|&at| at < marker);
+        formatting
+            .get(from)
+            .map_or(0, |&lowest| self.open.len().saturating_sub(lowest))
+    }
+
+    /// Charges the walk for the character tokens html5ever makes of `text`
+    /// at a point where it reconstructs for each (#2170). `first_charged`:
+    /// [`Depth::text_gap`] charged the first token's walk already, with
+    /// elements pending (#2162).
+    fn charge_tokens(&mut self, text: &str, first_charged: bool) {
+        let mut tokens = text_tokens(text);
+        if first_charged {
+            tokens = tokens.saturating_sub(1);
+        }
+        self.charge_walks(tokens);
+    }
+
+    /// Charges `tokens` character tokens what html5ever's reconstruct may
+    /// walk at each.
+    fn charge_walks(&mut self, tokens: usize) {
+        let walk = self.reconstruct_walk();
+        if walk > 0 {
+            self.work.walk = self.work.walk.saturating_add(walk.saturating_mul(tokens));
+        }
+    }
+
     /// Text between tags: html5ever's in-body rules reconstruct for any
     /// character, whitespace too, and so do cells, captions and templates,
     /// and the table modes for text they foster parent. Whitespace in a
@@ -1391,18 +1477,41 @@ impl Depth {
     /// Inside an open `<a>` the link pass looks over its whole frame stack
     /// for each text (`Visibility::look`), and with pending formatting
     /// elements html5ever may walk the stack to open them again, so then
-    /// the text is charged the depth as a walker (#2162).
+    /// the text is charged the depth as a walker (#2162). Each character
+    /// token of the text is charged what html5ever's reconstruct may walk
+    /// there: see [`Depth::reconstruct_walk`] and [`text_tokens`] (#2170).
     fn text_gap(&mut self, text: &str) {
-        if self.pending > 0 || self.at.get("a").is_some_and(|at| !at.is_empty()) {
+        let first_charged = self.pending > 0;
+        if first_charged || self.at.get("a").is_some_and(|at| !at.is_empty()) {
             self.work.walk = self.work.walk.saturating_add(self.depth());
+        }
+        let nonspace = text.bytes().any(|b| !b.is_ascii_whitespace());
+        // In a `<colgroup>`, html5ever pops it at the first non-whitespace
+        // character and reads the text again in the table, which fosters
+        // it (`InColumnGroup`, #2202 review).
+        if nonspace
+            && !self.foreign()
+            && matches!(self.mode(), Mode::ColumnGroup)
+            && self.top_is("colgroup")
+        {
+            self.pop();
         }
         let body = matches!(
             self.mode(),
             Mode::Body | Mode::Cell | Mode::Caption | Mode::Template
         );
-        let fostered = matches!(self.mode(), Mode::Table | Mode::TableBody | Mode::Row)
-            && text.bytes().any(|b| !b.is_ascii_whitespace())
-            && !self.foreign();
+        let table =
+            matches!(self.mode(), Mode::Table | Mode::TableBody | Mode::Row) && !self.foreign();
+        let fostered = table && nonspace;
+        // Each character token html5ever makes of the text reconstructs
+        // (#2170). Text in SVG or MathML is charged too: at an integration
+        // point html5ever reads it with the in-body rules.
+        if body || fostered || self.foreign() {
+            self.charge_tokens(text, first_charged);
+        }
+        if table {
+            self.table_whitespace(text, nonspace, first_charged);
+        }
         if self.not_yet {
             if !self.foreign() && (body || fostered) {
                 self.reopen_at_top();
@@ -1413,6 +1522,38 @@ impl Depth {
         match self.fostered.last_mut() {
             Some(run) if fostered => run.add(text.as_bytes()),
             _ => self.run.add(text.as_bytes()),
+        }
+    }
+
+    /// Whitespace in a table that html5ever fosters with the in-body rules,
+    /// which reconstruct at each token (#2202 review): all of it where its
+    /// current node is an element fostered out of the table
+    /// (`process_chars_in_table`), and the table text it holds back once
+    /// any of it is non-whitespace, across a stray `<` or a `</>`
+    /// ([`TableText`]). The rest goes straight into the table, and costs
+    /// no walk.
+    fn table_whitespace(&mut self, text: &str, nonspace: bool, first_charged: bool) {
+        let in_table = ["table", "tbody", "thead", "tfoot", "tr"]
+            .iter()
+            .any(|name| self.top_is(name));
+        if !in_table {
+            if !nonspace {
+                self.charge_tokens(text, first_charged);
+            }
+            return;
+        }
+        if nonspace {
+            let held = std::mem::take(&mut self.table_text.whitespace);
+            self.charge_walks(held);
+            self.table_text.nonspace = true;
+        } else if self.table_text.nonspace {
+            self.charge_tokens(text, first_charged);
+        } else {
+            let mut tokens = text_tokens(text);
+            if first_charged {
+                tokens = tokens.saturating_sub(1);
+            }
+            self.table_text.whitespace = self.table_text.whitespace.saturating_add(tokens);
         }
     }
 
@@ -2920,6 +3061,35 @@ impl Depth {
     }
 }
 
+/// At most how many character tokens html5ever's tokenizer makes of `text`
+/// in its data state (#2170). It hands a run of text over as one token up
+/// to the next `\r`, `\0`, `&` or `<`, and up to the next `\n` too where it
+/// has no SIMD fast path (html5ever 0.40's `tokenizer/mod.rs`,
+/// `states::Data`). Each of those bytes can make up to three: its own (a
+/// character reference's text for `&`, the `<` that starts no tag), the one
+/// character the tokenizer reads alone after it (after a `\r`, or one it
+/// consumes again), and the run after that. The tree builder's in-body
+/// rules don't split a token at whitespace (`rules.rs`, `InBody`, any
+/// `Characters`), and neither do cells, captions, templates or the table
+/// text it fosters, so a run between those bytes is one token whatever it
+/// holds. A linear pass over the bytes.
+fn text_tokens(text: &str) -> usize {
+    let breaks = text
+        .bytes()
+        .filter(|b| matches!(b, b'\n' | b'\r' | b'\0' | b'&' | b'<'))
+        .count();
+    breaks.saturating_mul(3).saturating_add(1)
+}
+
+/// How many character tokens html5ever's tokenizer makes of the text of a
+/// CDATA section (#2202 review). Its `CdataSection` state (html5ever 0.40's
+/// `tokenizer/mod.rs`) gathers the text and hands it over at the end, but
+/// at each NUL it hands over what it has and the NUL as one more token.
+fn cdata_tokens(text: &str) -> usize {
+    let nuls = text.bytes().filter(|&b| b == b'\0').count();
+    nuls.saturating_mul(2).saturating_add(1)
+}
+
 /// How many tags `text` holds: `<` and a letter.
 fn tags_in(text: &str) -> usize {
     text.as_bytes()
@@ -3328,12 +3498,13 @@ mod tests {
     #[test]
     fn each_charge_goes_to_its_class() {
         let ten: String = (0..10).map(|i| format!(" a{i}")).collect();
-        // `<div>` at 0, `<svg>` at 1, then 5 end tags in the CDATA at 2.
+        // `<div>` at 0, `<svg>` at 1, then 5 end tags in the CDATA at 2,
+        // and its one character token at 2 (#2202 review).
         let cdata = format!("<div><svg><![CDATA[{}]]>", "</p>".repeat(5));
         assert_eq!(
             work_classes(&cdata),
             Work {
-                walk: 1 + 5 * 2,
+                walk: 1 + 5 * 2 + 2,
                 copies: 0,
                 attr_pairs: 0,
                 tags: 2 + 5,
