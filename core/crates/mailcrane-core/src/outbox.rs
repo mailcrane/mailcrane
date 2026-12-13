@@ -6,15 +6,25 @@
 //!
 //! A message is claimed (`sending`) before it goes to the server, so two
 //! senders never send it twice. If the app stops mid-send, the message stays
-//! `sending`; [`recover_interrupted`] then looks for its Message-ID in the
-//! Sent folder. Found: it went out, so it's marked sent. Not found: it is
-//! sent again. That can duplicate a message the server accepted but didn't
-//! file in Sent (a server that doesn't save sent mail, before M2-07 saves a
-//! copy); a lost message would be worse. A search the server must answer
-//! but didn't (#1924) is neither: the message stays `sending` and is
-//! checked again next time, for up to [`GIVE_UP_AFTER_SECS`] after it was
-//! due. After that it is sent again as for "not found", by the same
-//! trade-off.
+//! `sending`, and recovery settles it by the account's protocol (#1961):
+//!
+//! - IMAP: [`recover_interrupted`] looks for its Message-ID in the Sent
+//!   folder.
+//! - JMAP: `JmapSyncer::recover_interrupted_outbox` asks the server for
+//!   emails with its Message-ID, and only one in the Sent mailbox counts.
+//!   A server that drops the submitted email on success (RFC 8621 §7.5
+//!   `onSuccessDestroyEmail`) or has no Sent mailbox keeps no copy to
+//!   find, so the message is sent again: the same trade-off as below.
+//! - Local (#289): [`recover_local_interrupted`] queues it again without
+//!   asking anything, as nothing of it can have left the device.
+//!
+//! Found: it went out, so it's marked sent. Not found: it is sent again.
+//! That can duplicate a message the server accepted but didn't file in
+//! Sent (a server that doesn't save sent mail, before M2-07 saves a copy);
+//! a lost message would be worse. A search the server must answer but
+//! didn't (#1924) is neither: the message stays `sending` and is checked
+//! again next time, for up to [`GIVE_UP_AFTER_SECS`] after it was due.
+//! After that it is sent again as for "not found", by the same trade-off.
 //!
 //! A send the server accepted is recorded with [`record_sent`], tried again
 //! after each of [`RECORD_PAUSES`] while the store fails (#1996): left
@@ -787,7 +797,7 @@ pub async fn recover_interrupted(
 /// probe, and is looked for in Sent as any other (#1970 review). A hold
 /// cut off and found only after its time is looked for too: not there, it
 /// is sent again, the same outcome.
-fn is_hand_over(message: &OutboxMessage, now: i64) -> bool {
+pub(crate) fn is_hand_over(message: &OutboxMessage, now: i64) -> bool {
     message.schedule_mode == ScheduleMode::Pending && message.not_before > now
 }
 
@@ -822,6 +832,28 @@ pub fn recover_interrupted_holds(
         }
     }
     Ok(moved)
+}
+
+/// Recovery for a local account (#289, #1961): each message left
+/// `sending` that `in_flight` doesn't claim is queued again, due at `now`.
+/// Nothing of it can have left the device, since a local account's send
+/// fails with [`SendError::NoServer`] before any network, so this never
+/// sends one twice; the next pass records that failure as for any send from
+/// it. Opens no connection. Returns how many were queued again: one a send
+/// recorded meanwhile isn't counted.
+pub fn recover_local_interrupted(
+    store: &Store,
+    account: AccountId,
+    now: i64,
+    in_flight: &dyn Fn(OutboxId) -> bool,
+) -> Result<usize, StoreError> {
+    let mut queued = 0;
+    for message in store.interrupted_outbox(account)? {
+        if !in_flight(message.id) && store.requeue_interrupted(message.id, now)? {
+            queued += 1;
+        }
+    }
+    Ok(queued)
 }
 
 /// [`recover_interrupted`], leaving alone the messages `in_flight` says are

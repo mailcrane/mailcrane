@@ -2268,6 +2268,9 @@ fn unescape_segment(segment: &str) -> Cow<'_, str> {
     Cow::Owned(out)
 }
 
+#[path = "jmap_outbox.rs"]
+mod outbox;
+
 #[cfg(test)]
 mod path_tests {
     use super::{escape_segment, jmap_path_names, merged_by_a_slash, unescape_segment};
