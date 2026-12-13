@@ -315,6 +315,15 @@ When memory is short, or you'd rather not wait, run only `scripts/fleet/prepush.
 - Start a new seat only when at least 4 GB of memory is free with no Gradle running (each seat costs about 0.6 GB). A sub-agent needs no new window: prefer one over a seat of its own (#1234).
 - **Same-file android PRs merge as a cluster, oldest first** (lead, 30 Nov; coach). The later ones rebase and get QA re-recorded **once**, after the earlier ones land, not after each merge. The hot pair on 30 Nov: `ui/message/MessageScreen.kt` and `MessageViewModel.kt`.
 
+### Fleet script pitfalls
+
+Short list of traps that cost the fleet hours or review rounds (#2093). The scripts run on Windows PowerShell 5.1 and call `gh`.
+
+- **Never chain `sleep` or a read after `gh workflow run` in one blocking call** (#474 rule 148). A hung `gh` then holds the seat for an hour or more (dev1 lost about 115 minutes on 13 Dec). Dispatch, then read the run in its own call with a short timeout. For golden recording use `scripts/fleet/record-goldens.ps1`, which waits with a deadline. For other calls use `scripts/fleet/gh-call.ps1`.
+- **After a local run is killed for memory, push and let CI run it** (rule 149). Don't rerun it locally and lose the slot again. Local heavy jobs go through `scripts/fleet/heavy.ps1` as before (see "Heavy jobs and memory").
+- **Test a script that reads `gh --json` against real output** (rule 150). Capture the output of the real command into `scripts/fleet/fixtures/` and test against that, not a shape you wrote by hand: #2079 read a field that does not exist. Check the field names with `gh <cmd> --json` (no value) first.
+- **PowerShell 5.1 syntax** (#2079, #1289). There is no `&&`, `||`, ternary or `??`: use `A; if ($?) { B }` and `if/else`. `Set-Content` and `Add-Content` write ANSI and `>` writes UTF-8 with a BOM: pass `-Encoding utf8` knowingly, and use `[System.IO.File]::WriteAllText` when a file must have no BOM. Under `$ErrorActionPreference = 'Stop'`, a native exe's stderr text becomes a terminating error: don't use `2>&1` on `gh` or `git`, and check `$LASTEXITCODE` instead. Quote arguments for native exes by hand, since an empty string or an embedded double quote is dropped or split: pass a body with `--body-file`.
+
 ## Running it
 
 One-time setup, by the maintainer:
