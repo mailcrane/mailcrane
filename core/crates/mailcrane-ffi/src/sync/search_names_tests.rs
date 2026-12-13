@@ -41,7 +41,7 @@ fn search_finds_a_message_by_its_file_name_before_the_body_is_downloaded() {
         .account_id;
 
     let found =
-        search_messages(path.clone(), account.0, None, "q3-report".into(), 50).expect("search");
+        search_messages(path.clone(), account.0, None, "q3-report".into(), 50, 0).expect("search");
     assert_eq!(found.len(), 1, "found by its file name");
     assert_eq!(found[0].subject, "Numbers");
     let row = store
@@ -49,8 +49,10 @@ fn search_finds_a_message_by_its_file_name_before_the_body_is_downloaded() {
         .expect("get")
         .expect("row");
     assert_eq!(row.body_state, BodyState::None, "headers only");
-    assert!(search_messages(path, account.0, None, "report".into(), 50)
-        .expect("search")
-        .iter()
-        .all(|m| m.subject == "Numbers"));
+    assert!(
+        search_messages(path, account.0, None, "report".into(), 50, 0)
+            .expect("search")
+            .iter()
+            .all(|m| m.subject == "Numbers")
+    );
 }

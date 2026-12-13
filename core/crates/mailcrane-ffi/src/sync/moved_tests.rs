@@ -144,6 +144,7 @@ impl Moved {
             folder.map(|f| f.0),
             query.into(),
             50,
+            0,
         )
         .expect("search")
     }
@@ -233,7 +234,7 @@ fn search_finds_a_message_moved_into_an_unopened_folder() {
     let by_name = m.search(None, "in:QA46box cafe");
     assert_eq!(by_name.len(), 1);
     assert_eq!(by_name[0].id, found[0].id);
-    let unified = search_all_accounts(m.path.clone(), "cafe".into(), 50).expect("search");
+    let unified = search_all_accounts(m.path.clone(), "cafe".into(), 50, 0).expect("search");
     assert_eq!(unified.len(), 1);
     assert_eq!(unified[0].account_id, m.account.0);
     assert_eq!(unified[0].folder_id, m.dest.0);
@@ -407,7 +408,8 @@ fn search_finds_a_message_moved_in_a_local_account() {
         .expect("applies")
         .expect("queued");
     assert_eq!(engine.replay_actions(account.0), Ok(0));
-    let found = search_messages(path.clone(), account.0, None, "cafe".into(), 50).expect("search");
+    let found =
+        search_messages(path.clone(), account.0, None, "cafe".into(), 50, 0).expect("search");
     assert_eq!(found.len(), 1, "the message is kept");
     assert_eq!(found[0].folder_id, dest.0);
     let store = Store::open(&path).expect("store");

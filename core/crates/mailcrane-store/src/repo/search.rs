@@ -48,6 +48,19 @@ impl Store {
     /// `one_copy_each` in `repo/messages.rs`), and `limit` counts messages,
     /// not copies.
     pub fn search_messages(&self, filter: &SearchFilter) -> Result<Vec<MessageHeader>, StoreError> {
+        self.search_messages_from(filter, 0)
+    }
+
+    /// Like [`Self::search_messages`], leaving out the first `offset`
+    /// matches (#2135): a page of `filter.limit` matches of the same newest
+    /// first order. Date then id orders every match, so consecutive pages
+    /// neither repeat nor skip one while the matches stay the same. An
+    /// offset past the last match gives an empty page.
+    pub fn search_messages_from(
+        &self,
+        filter: &SearchFilter,
+        offset: u32,
+    ) -> Result<Vec<MessageHeader>, StoreError> {
         let mut args: Vec<Value> = Vec::new();
         let mut sql = format!(
             "SELECT m.*, {{RANK}} FROM messages m JOIN folders f ON f.id = m.folder_id \
@@ -62,7 +75,12 @@ impl Store {
             ));
         }
         args.push(Value::Integer(i64::from(filter.limit)));
-        let tail = format!("ORDER BY m.date DESC, m.id DESC LIMIT ?{}", args.len());
+        args.push(Value::Integer(i64::from(offset)));
+        let tail = format!(
+            "ORDER BY m.date DESC, m.id DESC LIMIT ?{} OFFSET ?{}",
+            args.len() - 1,
+            args.len()
+        );
         let sql = one_copy_each(&sql, &tail);
         let mut stmt = self.conn.prepare(&sql)?;
         let mut rows = stmt.query(rusqlite::params_from_iter(args))?;
