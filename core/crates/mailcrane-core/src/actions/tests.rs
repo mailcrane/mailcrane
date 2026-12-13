@@ -2063,6 +2063,63 @@ async fn a_destination_refusing_every_search_lets_the_folder_reset() {
     assert!(!flagged_deleted(&imap, "INBOX", 1).await);
 }
 
+/// #2204 review: a sync finds the source renumbered while the destination
+/// refuses the step-0 move's search for now. The sync leaves the move as it
+/// is (attempts and backoff), so a replay that read it already still claims
+/// it; only the replay counts the search's tries.
+#[tokio::test]
+async fn a_sync_refused_the_destination_search_leaves_the_move_unclaimed() {
+    let imap = fake_with_ids(
+        &[Quirk::NoMove],
+        &[Fault::RefuseCommandWithCode {
+            text: "HEADER MESSAGE-ID".into(),
+            code: "INUSE".into(),
+        }],
+    )
+    .await;
+    let s = setup(&imap, Store::open_in_memory().expect("store")).await;
+    let events = Events::default();
+    act(&s, 1, Action::Archive, &events);
+    let ops = s.store.pending_ops(s.account).expect("ops");
+    let mv = ops.first().expect("the move");
+    s.store
+        .set_op_target(
+            mv.id,
+            mailcrane_store::OpTarget {
+                uidvalidity: imap.mailbox().uidvalidity(),
+                uidnext: imap.mailbox().uidnext("Archive").await,
+            },
+        )
+        .expect("recorded");
+    s.store
+        .defer_op(mv.id, 1, NOW + 300, "network")
+        .expect("deferred");
+    imap.mailbox().deliver("Archive", with_id(1)).await;
+    renumber_inbox_keeping_archive(&imap, &s, &[3, 1, 2]).await;
+
+    let mut session = connect(&imap).await;
+    let synced = FolderSyncer::new(
+        &s.store,
+        &mut session,
+        &events,
+        s.account,
+        SyncConfig::default(),
+    )
+    .sync_folder(s.inbox)
+    .await;
+    session.logout().await;
+
+    assert!(synced.is_err(), "not reset while the search is refused");
+    let ops = s.store.pending_ops(s.account).expect("ops");
+    let after = ops.first().expect("the move kept");
+    assert_eq!(
+        (after.attempts, after.next_attempt_at),
+        (1, NOW + 300),
+        "left as it was"
+    );
+    assert_eq!(copies_of(&imap, "INBOX", 1).await, 1, "nothing deleted");
+}
+
 /// The hold in whole seconds for an action applied on a whole second.
 const HOLD: i64 = 6;
 

@@ -135,7 +135,7 @@ pub async fn replay(
                     // queue is intact (`run` left the folder selected): a
                     // dropped connection leaves them queued and the folder
                     // as it is, for the next replay (#541).
-                    match finish_half_done(store, session, op.folder_id).await {
+                    match finish_half_done(store, session, op.folder_id, true).await {
                         Ok(finished) => report.done = report.done.saturating_add(finished),
                         Err(ChangeError::Imap(ImapError::Store(e))) => return Err(e.into()),
                         Err(error) => {
@@ -304,6 +304,13 @@ pub async fn sync_moved_into(
 /// a local database error is returned as `ImapError::Store`. Returns how
 /// many actions were finished.
 ///
+/// `count_tries`: only the replay counts a step-0 move's destination
+/// search tries on the move (#2204 review). A sync may run beside a replay
+/// that has read the move already, and changing its attempts there would
+/// make that replay's claim fail and skip it, letting later actions
+/// overtake it; the sync leaves the move as it is, and the replay's count
+/// still ends a destination that never answers.
+///
 /// What an unfinished message is left as on the server, pinned by tests
 /// (#1436); nothing is expunged in any of them:
 /// - a move that only copied (step 1): in both folders, unflagged, and
@@ -318,6 +325,7 @@ pub(crate) async fn finish_half_done(
     store: &Store,
     session: &mut Session,
     folder: FolderId,
+    count_tries: bool,
 ) -> Result<usize, ChangeError> {
     let ops = store
         .half_done_ops(folder)
@@ -330,7 +338,7 @@ pub(crate) async fn finish_half_done(
             let copied = match copies_before_renumber(store, session, &op).await {
                 Ok(copied) => copied,
                 Err(e) => {
-                    if matches!(e, ChangeError::Refused { transient: true }) {
+                    if count_tries && matches!(e, ChangeError::Refused { transient: true }) {
                         // Counted on this op, whichever op hit the renumber:
                         // its tries end at COPY_SEARCH_TRIES, so a
                         // destination that never answers can't hold up the
