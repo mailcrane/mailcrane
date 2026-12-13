@@ -27,6 +27,7 @@
   "heavy-slots.test.ps1": 139,
   "heavy-stress.test.ps1": 45,
   "heavy-threads.test.ps1": 47,
+  "issue-blocked.test.ps1": 7,
   "issue-refs.test.ps1": 1,
   "merge-check.test.ps1": 33,
   "merge-feed.test.ps1": 10,

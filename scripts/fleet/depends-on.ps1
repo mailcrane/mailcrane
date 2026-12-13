@@ -11,10 +11,12 @@ reading it fits rule 96.
 Dot-source this file. It needs Invoke-Gh (gh's stdout, or $null when gh fails) in the caller's scope.
 #>
 
-# The dependencies in $Body that aren't done yet, as "#N" (or "owner/repo#N"), in order.
-function Get-OpenDependencies([string] $Repo, [string] $Body) {
+# The dependencies in $Body that aren't done yet, as "#N" (or "owner/repo#N"), in order. "Depends on:" with a
+# colon counts too (a spec's line, #734). With -IssuesNeedCompleted an issue closed as not planned isn't done:
+# it comes back as "#N (not planned)" (issue-blocked.ps1); a PR's own dependencies keep the plain rule.
+function Get-OpenDependencies([string] $Repo, [string] $Body, [switch] $IssuesNeedCompleted) {
     $refs = @()
-    foreach ($m in [regex]::Matches($Body, '(?im)\bdepends\s+on\s+((?:[\w.-]+/[\w.-]+)?#\d+(?:\s*(?:,|and|&)\s*(?:[\w.-]+/[\w.-]+)?#\d+)*)')) {
+    foreach ($m in [regex]::Matches($Body, '(?im)\bdepends\s+on[*_]*:?[*_]*\s+((?:[\w.-]+/[\w.-]+)?#\d+(?:\s*(?:,|and|&)\s*(?:[\w.-]+/[\w.-]+)?#\d+)*)')) {
         foreach ($ref in [regex]::Matches($m.Groups[1].Value, '(?:([\w.-]+/[\w.-]+))?#(\d+)')) {
             $where = if ($ref.Groups[1].Success) { $ref.Groups[1].Value } else { $Repo }
             $refs += , @($where, $ref.Groups[2].Value)
@@ -32,6 +34,7 @@ function Get-OpenDependencies([string] $Repo, [string] $Body) {
         $done = $item.state -eq 'closed'
         if ($item.pull_request) { $done = [bool]$item.pull_request.merged_at }
         if (-not $done) { $open += $label }
+        elseif ($IssuesNeedCompleted -and -not $item.pull_request -and $item.state_reason -eq 'not_planned') { $open += "$label (not planned)" }
     }
     return , $open
 }
