@@ -669,6 +669,18 @@ param($Sweep, $Wt, $Cw, $Procs, $Lock)
     & powershell -NoProfile -File $sweep -WorktreesDir $r3c.wt -Crates x -Targets none -CargoOnly -FreeGB 100 -Apply -HeavyLockFile $lock3 | Out-Null
     Assert-Equal $true (Test-Path -LiteralPath (Join-Path $r3c.wt 'target-job')) 'idle: a live heavy-job record keeps the folder'
 
+    # A folder kept whole only because a cargo names no folder (it could be building anywhere) still gets its
+    # per-crate sweep, a dry run and -Apply alike (review of #2148): 10 units, the 2 beyond the 8 newest go.
+    $r3d = New-Roots 'idle3d'
+    New-Target (Join-Path $r3d.wt 'target-quiet')
+    $bare3d = Join-Path $r3d.base 'bare.json'
+    Save-Procs $bare3d @(@{ ProcessId = 702; ParentProcessId = 1; Name = 'cargo.exe'; CommandLine = 'cargo build' })
+    $o = Invoke-Reach $r3d $bare3d -Dry
+    Assert-Equal $true ($o.text -match 'cargo build/\s+[\d.,]+ (GB|MB|KB|B)\s+\(2 items\)') "idle: a dry run still reports the per-crate sweep of a folder kept for an unattributed cargo (got: $($o.text))"
+    Assert-Equal 10 (Get-Units (Join-Path $r3d.wt 'target-quiet')) 'idle: a dry run deletes nothing'
+    $o = Invoke-Reach $r3d $bare3d
+    Assert-Equal 8 (Get-Units (Join-Path $r3d.wt 'target-quiet')) "idle: -Apply sweeps the per-crate units of a folder kept whole for an unattributed cargo (got: $($o.text))"
+    Assert-Equal $true (Test-Path -LiteralPath (Join-Path $r3d.wt 'target-quiet')) 'idle: and keeps the folder itself'
     # A junction is never followed: a target-* that is one, and one inside an idle folder.
     $r4 = New-IdleFixture 'idle4' @('target-holder')
     $outside = Join-Path $r4.base 'outside'
@@ -707,12 +719,35 @@ param($Sweep, $Wt, $Cw, $Procs, $Lock)
 
     # qa-artifacts: screenshots and logs over 7 days go, newer ones stay, an APK is left to the PR rules.
     $r6q = New-IdleFixture 'qa' @()
-    $qa6 = Join-Path $r6q.wt 'qa-artifacts\123-x'
+    $qa6 = Join-Path $r6q.wt 'qa-artifacts\main-x'
     New-Item -ItemType Directory -Force $qa6 | Out-Null
     foreach ($n in 'old.png', 'old.log', 'new.png', 'new.log', 'keep.apk') { Set-Content -LiteralPath (Join-Path $qa6 $n) -Value 'x' -Encoding ascii }
     foreach ($n in 'old.png', 'old.log', 'keep.apk') { (Get-Item -LiteralPath (Join-Path $qa6 $n)).LastWriteTime = (Get-Date).AddDays(-8) }
     $o = Invoke-Idle $r6q @('-FreeGB', '100', '-Apply', '-QaDir', (Join-Path $r6q.wt 'qa-artifacts'))
     Assert-Equal 'keep.apk,new.log,new.png' ((@(Get-ChildItem -LiteralPath $qa6 -File).Name | Sort-Object) -join ',') "qa: old screenshots and logs go, newer stay (got: $o)"
+    # Only a merged or closed PR's files, and main-* and flow-*, are aged out; an open PR's, one whose state can't
+    # be read, other folders and files in the root stay at any age (rule 64; review of #2148).
+    $fakeGhQa = Join-Path $r6q.base 'gh-qa.ps1'
+    Set-Content -LiteralPath $fakeGhQa -Encoding utf8 -Value @(
+        '$n = $args[2]',
+        '$state = @{ "101" = "MERGED"; "102" = "OPEN"; "103" = "CLOSED" }[$n]',
+        'if (-not $state) { [Console]::Error.WriteLine(''HTTP 404''); exit 1 }',
+        '$state',
+        'exit 0')
+    $env:DISK_SWEEP_GH = $fakeGhQa
+    $qaRoot = Join-Path $r6q.wt 'qa-artifacts'
+    $qaFiles = @('101-merged\shot.png', '102-open\shot.png', '103-closed\run.log', '104-unknown\shot.png', 'main-abc\shot.png', 'flow-x\shot.png', 'withheld\shot.png', 'loose.png')
+    foreach ($f in $qaFiles) {
+        $full = Join-Path $qaRoot $f
+        New-Item -ItemType Directory -Force (Split-Path $full) | Out-Null
+        Set-Content -LiteralPath $full -Value 'x' -Encoding ascii
+        (Get-Item -LiteralPath $full).LastWriteTime = (Get-Date).AddDays(-9)
+    }
+    $o = Invoke-Idle $r6q @('-FreeGB', '100', '-QaDir', $qaRoot)
+    Assert-Equal $true ($o -match 'QA screenshots/logs \(old\)\s+[\d.,]+ (GB|MB|KB|B)\s+\(4 items\)') "qa: a dry run counts only merged, closed, main-* and flow-* files (got: $o)"
+    $o = Invoke-Idle $r6q @('-FreeGB', '100', '-Apply', '-QaDir', $qaRoot)
+    $left = @($qaFiles | Where-Object { Test-Path -LiteralPath (Join-Path $qaRoot $_) })
+    Assert-Equal '102-open\shot.png,104-unknown\shot.png,withheld\shot.png,loose.png' ($left -join ',') "qa: an open PR's, an unreadable one's, other folders' and root files stay; the rest go (got: $o)"
 } finally {
     Remove-Item Env:MAILCRANE_HEAVY, Env:DISK_SWEEP_GIT, Env:DISK_SWEEP_GH, Env:DISK_SWEEP_FAKE, Env:DISK_SWEEP_FAKE_LOG, Env:DISK_SWEEP_FAKE_GH_FAIL, Env:DISK_SWEEP_NO_IDLE_TARGETS -ErrorAction SilentlyContinue
     Remove-Item -LiteralPath $fixture -Recurse -Force -ErrorAction SilentlyContinue

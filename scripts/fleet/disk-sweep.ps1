@@ -31,8 +31,8 @@ per category, and with -Apply deletes:
    swept. One `gh pr list` per branch per run, never on a timer: disk-watch's hourly dry run passes
    -SkipAgentWorktrees.
 3. QA: *.apk files in .worktrees/qa-artifacts/<pr>-*/ whose PR is merged or
-   closed, and main-* APKs older than the newest; and screenshots, videos and logs there older than
-   -QaKeepDays (7) (#2145).
+   closed, and main-* APKs older than the newest; and screenshots, videos and logs older than -QaKeepDays (7)
+   in the folders of merged or closed PRs and in main-* and flow-* (an open PR's stay, #2145).
 3b. sccache (#2145): .worktrees/sccache is trimmed to -SccacheCapGB (8) by removing its oldest files first.
 4. Report only, never deleted: AVDs and system images, the Gradle caches,
    Temp, and qa-target.
@@ -692,16 +692,21 @@ foreach ($rootDir in @($worktrees, $agentRoot | Where-Object { $_ })) {
         $top = $target.FullName.TrimEnd('\')
         if (Test-Reparse $target) { continue }   # reported by the cargo section below
         if (Test-WrittenAfter $top $idleCutoff) { continue }   # active: the per-crate rules below apply
+        # A process or job that names this folder keeps it whole and from the per-crate rules too. One that names no
+        # folder (an unattributed cargo, an unreadable process table) only keeps it whole: noted, not added to
+        # $keptTops, so the per-crate rules below still sweep it, in a dry run and with -Apply alike.
         $why = Get-BusyReason $busy $top
-        if (-not $why -and $busy.cargo) { $why = "busy ($("$($busy.cargo.Name)" -replace '(?i)\.exe$', '') pid $($busy.cargo.ProcessId), naming no folder, may be building in it)" }
-        if (-not $why -and $script:procsUnknown) { $why = 'process table unavailable (no process check possible)' }
         if ($why) { Add-Kept $top $why; continue }
-        if ($Apply -and $scanProcesses) {
+        $note = $null
+        if ($busy.cargo) { $note = "busy ($("$($busy.cargo.Name)" -replace '(?i)\.exe$', '') pid $($busy.cargo.ProcessId), naming no folder, may be building in it); kept whole" }
+        elseif ($script:procsUnknown) { $note = 'process table unavailable (no process check possible); kept whole' }
+        if (-not $note -and $Apply -and $scanProcesses) {
             $again = Get-BusyInfo (Get-ProcessTable)
             $why = Get-BusyReason $again $top
-            if (-not $why -and $again.cargo) { $why = 'a cargo or rustc naming no folder started' }
             if ($why) { Add-Kept $top $why; continue }
+            if ($again.cargo) { $note = 'a cargo or rustc naming no folder started; kept whole' }
         }
+        if ($note) { $kept.Add("$(Get-Label $top): $note"); continue }
         $before = if ($report.Contains('idle target folders')) { $report['idle target folders'].count } else { 0 }
         Remove-Swept 'idle target folders' @($target) $top
         # Handled only when counted (removed, or in a dry run measured clean): a folder kept for a junction in it still gets the per-crate rules.
@@ -952,7 +957,23 @@ if (-not $CargoOnly) {
 if ((-not $CargoOnly) -or $QaDir) {
     $qaOld = if ($QaDir) { $QaDir } else { Join-Path $worktrees 'qa-artifacts' }
     $qaCutoff = [datetime]::UtcNow.AddDays(-$QaKeepDays)
-    $old = @(Get-FilesNoFollow $qaOld | Where-Object { $_.Extension -match '^\.(png|jpe?g|webp|gif|mp4|webm|mov|log|txt)$' -and $_.LastWriteTimeUtc -lt $qaCutoff })
+    # Only the files of a merged or closed PR (as the APK rule above), and of main-* and flow-* folders: an open
+    # PR's screenshots stay at any age (the maintainer attaches them, qa-shots -Backfill posts them), and so
+    # does a folder whose PR state can't be read, or one that is no PR's (rule 64, #474).
+    if (-not $prState) { $prState = @{} }
+    $old = @()
+    foreach ($dir in (Get-ChildItem -LiteralPath $qaOld -Directory -ErrorAction SilentlyContinue)) {
+        if ($dir.Name -notlike 'main-*' -and $dir.Name -notlike 'flow-*') {
+            if ($dir.Name -notmatch '^(\d+)(-|$)') { continue }
+            $pr = $Matches[1]
+            if (-not $prState.ContainsKey($pr)) {
+                $state = & $script:GhCmd pr view $pr --json state --jq .state 2>$null
+                $prState[$pr] = if ($LASTEXITCODE -eq 0) { "$state".Trim() } else { 'UNKNOWN' }
+            }
+            if ($prState[$pr] -notin 'MERGED', 'CLOSED') { continue }
+        }
+        $old += @(Get-FilesNoFollow $dir.FullName | Where-Object { $_.Extension -match '^\.(png|jpe?g|webp|gif|mp4|webm|mov|log|txt)$' -and $_.LastWriteTimeUtc -lt $qaCutoff })
+    }
     if ($old.Count -gt 0) { Remove-Swept 'QA screenshots/logs (old)' $old (Get-Normal $qaOld) }
 }
 
