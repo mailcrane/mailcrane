@@ -34,6 +34,7 @@
   "merge.test.ps1": 80,
   "overlap.test.ps1": 3,
   "owner-report.test.ps1": 2,
+  "pr-body-lint.test.ps1": 7,
   "pr-sweep.test.ps1": 50,
   "prepush.test.ps1": 4,
   "prepush-actionlint.test.ps1": 7,

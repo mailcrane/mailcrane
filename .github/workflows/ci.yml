@@ -1645,6 +1645,37 @@ jobs:
               exit 0
             fi
           fi
+          # The body lint (#2091): scripts/fleet/pr-body-lint.ps1 on main, fetched as data with what it
+          # reads (issue-refs.ps1, self-review.pattern), so a PR can't loosen it. A bad body stays a draft
+          # with one comment per distinct problem text; if the script isn't on main yet (or can't be
+          # fetched), the lint is skipped rather than stranding the PR that adds it.
+          lintdir="$RUNNER_TEMP/pr-body-lint"
+          mkdir -p "$lintdir"
+          fetched=true
+          for name in pr-body-lint.ps1 issue-refs.ps1 self-review.pattern; do
+            gh api "repos/$REPO/contents/scripts/fleet/$name?ref=main" -H 'Accept: application/vnd.github.raw' > "$lintdir/$name" 2> /dev/null || fetched=false
+          done
+          if [ "$fetched" = true ] && command -v pwsh > /dev/null; then
+            lintrc=0
+            lintout=$(cd "$lintdir" && GH_TOKEN="$GH_TOKEN" pwsh -NoProfile -File "$lintdir/pr-body-lint.ps1" -Pr "$PR" -Repo "$REPO") || lintrc=$?
+            if [ "$lintrc" -eq 1 ]; then
+              echo "$lintout"
+              echo "The body lint found problems: stays a draft (#2091)."
+              marker="<!-- auto-ready:body-lint $(printf '%s' "$lintout" | sha256sum | cut -c1-12) -->"
+              if ! gh api "repos/$REPO/issues/$PR/comments" --paginate --jq '.[].body' | grep -F -e "$marker" > /dev/null; then
+                gh pr comment "$PR" --repo "$REPO" --body "$marker
+          Every check but Windows passed, but this draft stays a draft: \`scripts/fleet/pr-body-lint.ps1 -Pr $PR\` found a problem in the body. Fix it (a body edit starts no CI run, so then run \`gh pr ready $PR\` or push):
+
+          \`\`\`
+          $lintout
+          \`\`\`" || echo "Couldn't post the comment."
+              fi
+              exit 0
+            fi
+            echo "Body lint: exit $lintrc."
+          else
+            echo "Body lint skipped: not on main yet, or pwsh missing."
+          fi
           gh pr ready "$PR" --repo "$REPO"
           echo "Marked #$PR ready: every check but windows passed on $TESTED; ci-ok still gates the merge."
 
