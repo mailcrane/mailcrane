@@ -1689,7 +1689,8 @@ async fn finishing_cut_off_by_a_dropped_connection_is_tried_again() {
 /// `order` numbered from 1 again. The fake's UIDVALIDITY is one for every
 /// folder, so the only op's Archive floor is recorded again under the new
 /// value with its UIDNEXT kept: Archive reads as not renumbered, its UIDs
-/// unchanged, as on a server that renumbers one folder only.
+/// unchanged, as on a server that renumbers one folder only. The op is the
+/// one move that recorded its floor.
 async fn renumber_inbox_keeping_archive(imap: &FakeImap, s: &Setup, order: &[usize]) {
     let new = imap.mailbox().uidvalidity().wrapping_add(1);
     imap.mailbox().set_uidvalidity(new);
@@ -1697,7 +1698,7 @@ async fn renumber_inbox_keeping_archive(imap: &FakeImap, s: &Setup, order: &[usi
         .replace_folder("INBOX", order.iter().map(|n| with_id(*n)).collect())
         .await;
     let ops = s.store.pending_ops(s.account).expect("ops");
-    let op = ops.first().expect("an op");
+    let op = ops.iter().find(|op| op.target.is_some()).expect("a move");
     let target = op.target.expect("recorded before the COPY");
     s.store
         .set_op_target(
@@ -1973,6 +1974,93 @@ async fn a_lost_move_reply_then_a_renumber_leaves_one_copy() {
     assert_eq!(copies_of(&imap, "Archive", 1).await, 1);
     assert_eq!(copies_of(&imap, "INBOX", 1).await, 0);
     assert_eq!(s.store.count_pending_ops(s.account).expect("count"), 0);
+}
+
+/// #2204 review: a batch of two whose COPY reached Archive for the first
+/// only, and the finishing pass cut off at the `UID EXPUNGE`. No step was
+/// saved for the op, so the next pass doesn't take the second message for
+/// copied: it stays in the inbox, unflagged, and is reported.
+#[tokio::test]
+async fn a_partly_copied_move_cut_off_keeps_the_uncopied_message() {
+    let imap = fake_with_ids(
+        &[Quirk::NoMove],
+        &[Fault::DropAfterCommandOnce("UID COPY".into())],
+    )
+    .await;
+    let s = setup(&imap, Store::open_in_memory().expect("store")).await;
+    let events = Events::default();
+    act_on(&s, &[1, 2], Action::Archive, &events);
+    replay_now(&imap, &s, &events, NOW).await;
+    imap.mailbox()
+        .replace_folder("Archive", vec![with_id(1)])
+        .await;
+    renumber_inbox_keeping_archive(&imap, &s, &[3, 1, 2]).await;
+
+    let second = replay_again_with(
+        &imap,
+        &s,
+        &events,
+        Fault::DropAfterCommandOnce("UID EXPUNGE".into()),
+    )
+    .await;
+    assert_eq!(second.remaining, 1);
+    assert_eq!(op_step(&s), 0, "no step for a partly copied op");
+
+    let third = replay_now(&imap, &s, &events, NOW + 600).await;
+    assert_eq!((third.done, third.failed), (0, 1));
+    assert_eq!(copies_of(&imap, "INBOX", 1).await, 0);
+    assert_eq!(copies_of(&imap, "INBOX", 2).await, 1, "never copied, kept");
+    assert!(!flagged_deleted(&imap, "INBOX", 2).await);
+    assert_eq!(copies_of(&imap, "Archive", 1).await, 1);
+    assert_eq!(
+        folder_reset_reasons(&events),
+        [SyncErrorKind::FolderResetUnfinished]
+    );
+    assert_eq!(s.store.count_pending_ops(s.account).expect("count"), 0);
+}
+
+/// #2204 review: another op of the folder hits the renumber and the
+/// destination refuses the step-0 move's search for now every time. The
+/// tries are counted on the move, so after COPY_SEARCH_TRIES the folder is
+/// reset and nothing deleted, rather than hold up the queue for good.
+#[tokio::test]
+async fn a_destination_refusing_every_search_lets_the_folder_reset() {
+    let imap = fake_with_ids(
+        &[Quirk::NoMove],
+        &[Fault::RefuseCommandWithCode {
+            text: "HEADER MESSAGE-ID".into(),
+            code: "INUSE".into(),
+        }],
+    )
+    .await;
+    let s = setup(&imap, Store::open_in_memory().expect("store")).await;
+    let events = Events::default();
+    act(&s, 2, Action::MarkRead, &events);
+    act(&s, 1, Action::Archive, &events);
+    // The move's floor recorded and its COPY run, its OK lost.
+    let ops = s.store.pending_ops(s.account).expect("ops");
+    let mv = ops.get(1).expect("the move");
+    s.store
+        .set_op_target(
+            mv.id,
+            mailcrane_store::OpTarget {
+                uidvalidity: imap.mailbox().uidvalidity(),
+                uidnext: imap.mailbox().uidnext("Archive").await,
+            },
+        )
+        .expect("recorded");
+    imap.mailbox().deliver("Archive", with_id(1)).await;
+    renumber_inbox_keeping_archive(&imap, &s, &[3, 1, 2]).await;
+
+    let mut runs = 0;
+    while s.store.count_pending_ops(s.account).expect("count") > 0 && runs < 8 {
+        runs += 1;
+        replay_now(&imap, &s, &events, NOW + 10_000 * runs).await;
+    }
+    assert_eq!(s.store.count_pending_ops(s.account).expect("count"), 0);
+    assert!(runs <= 6, "reset after the tries, not {runs} runs");
+    assert_eq!(copies_of(&imap, "INBOX", 1).await, 1, "nothing deleted");
+    assert!(!flagged_deleted(&imap, "INBOX", 1).await);
 }
 
 /// The hold in whole seconds for an action applied on a whole second.

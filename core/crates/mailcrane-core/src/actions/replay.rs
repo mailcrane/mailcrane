@@ -327,7 +327,28 @@ pub(crate) async fn finish_half_done(
         // Which messages reached the destination: all of them once a step
         // was saved; for a step-0 move, those with a copy found there.
         let copied = if op.step < STEP_COPIED {
-            let copied = copies_before_renumber(store, session, &op).await?;
+            let copied = match copies_before_renumber(store, session, &op).await {
+                Ok(copied) => copied,
+                Err(e) => {
+                    if matches!(e, ChangeError::Refused { transient: true }) {
+                        // Counted on this op, whichever op hit the renumber:
+                        // its tries end at COPY_SEARCH_TRIES, so a
+                        // destination that never answers can't hold up the
+                        // folder's reset for good (#2204 review). Due again
+                        // at once; the op that hit the renumber is deferred.
+                        store
+                            .defer_op(op.id, op.attempts.saturating_add(1), 0, error_code(&e))
+                            .map_err(|e| ChangeError::Imap(ImapError::Store(e)))?;
+                    }
+                    return Err(e);
+                }
+            };
+            // The op's folder is selected again after the destination's;
+            // with none selected (its SELECT refused), the searches below
+            // would find nothing and drop the other ops as unfinished.
+            if session.selected_info().is_none() {
+                return Err(ChangeError::Refused { transient: true });
+            }
             if !copied.contains(&true) {
                 // Nothing was copied: dropped and reported by the reset as an
                 // action that never reached the server.
@@ -347,6 +368,10 @@ pub(crate) async fn finish_half_done(
             vec![true; op.messages.len()]
         };
         let flagged = op.step >= STEP_FLAGGED_DELETED;
+        // Some messages never copied: no step is saved for the op, since a
+        // later pass would take a saved step for every message (#2204
+        // review); they stay at step 0 and a retry searches every message.
+        let unfinished_copy = copied.contains(&false);
         // Finished or gone already, and the ones found again: (id, UID).
         let mut finished: Vec<MessageId> = Vec::new();
         let mut found: Vec<(MessageId, u32)> = Vec::new();
@@ -386,7 +411,7 @@ pub(crate) async fn finish_half_done(
         }
         if !found.is_empty() {
             let uids: Vec<u32> = found.iter().map(|(_, uid)| *uid).collect();
-            match finish(store, session, &op, &uids).await {
+            match finish(store, session, &op, &uids, !unfinished_copy).await {
                 Ok(()) => finished.extend(found.iter().map(|(id, _)| *id)),
                 Err(e)
                     if e.is_transient() || matches!(e, ChangeError::Imap(ImapError::Store(_))) =>
@@ -494,19 +519,24 @@ async fn same_size(
 /// The rest of [`delete_for_good`] for `uids` found again after a renumber:
 /// `\Deleted` unless that step was done (and saved, so a retry looks among
 /// flagged messages only), then `UID EXPUNGE` when the server has it.
+/// Without `save_step` (an op some of whose messages were never copied,
+/// #2204) the step isn't saved: a retry searches every message again.
 async fn finish(
     store: &Store,
     session: &mut Session,
     op: &mailcrane_store::HalfDoneOp,
     uids: &[u32],
+    save_step: bool,
 ) -> Result<(), ChangeError> {
     if op.step < STEP_FLAGGED_DELETED {
         session
             .uid_store_flag(uids, SystemFlag::Deleted, true)
             .await?;
-        store
-            .set_op_step(op.id, STEP_FLAGGED_DELETED)
-            .map_err(|e| ChangeError::Imap(ImapError::Store(e)))?;
+        if save_step {
+            store
+                .set_op_step(op.id, STEP_FLAGGED_DELETED)
+                .map_err(|e| ChangeError::Imap(ImapError::Store(e)))?;
+        }
     }
     if session.supports_uid_expunge() {
         session.uid_expunge(uids).await?;
