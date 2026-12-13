@@ -460,9 +460,9 @@ pub fn secret_key(
     Ok(secret)
 }
 
-/// Clears every secret key that can't be unwrapped any more because its platform key is gone,
-/// keeping their public parts, so the policy's platform key can be made again (ADR 0010). Returns
-/// how many were cleared.
+/// Clears every secret key that can't be unwrapped any more because its platform key is gone, or
+/// whose policy code this build doesn't know (a damaged row), keeping their public parts, so the
+/// policy's platform key can be made again (ADR 0010). Returns how many were cleared.
 ///
 /// It asks the platform once per policy whether its key is missing or invalidated, and unwraps
 /// nothing: no key is decrypted, and no screen-lock prompt is raised (#857 review).
@@ -473,16 +473,17 @@ pub fn remove_unusable_secret_keys(store: &Store, kw: &dyn KeyWrap) -> Result<us
         let Some(wrapped) = &row.wrapped else {
             continue;
         };
-        // An unknown policy code is damage, not a lost platform key: not this function's to clear.
-        let Some(policy) = WrapPolicy::from_code(wrapped.policy) else {
-            continue;
+        // An unknown policy code is damage: no platform key can unwrap it, so it is as unusable
+        // as a lost one's, and listed so (#2030 review). The platform isn't asked about it.
+        let unusable = match WrapPolicy::from_code(wrapped.policy) {
+            Some(policy) => *gone.entry(wrapped.policy).or_insert_with(|| {
+                matches!(
+                    kw.key_state(policy),
+                    Ok(KeyState::Missing) | Err(WrapError::Invalidated)
+                )
+            }),
+            None => true,
         };
-        let unusable = *gone.entry(wrapped.policy).or_insert_with(|| {
-            matches!(
-                kw.key_state(policy),
-                Ok(KeyState::Missing) | Err(WrapError::Invalidated)
-            )
-        });
         if unusable && store.clear_pgp_wrapped_private(&row.fingerprint)? {
             cleared += 1;
         }

@@ -896,6 +896,98 @@ fn the_switch_racing_an_import_covers_the_new_key_too() {
 }
 
 #[test]
+fn a_secret_cleared_during_the_rewrap_is_not_written_back() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("m.db");
+    let store = Store::open(&path).unwrap();
+    let a = new_account(&store, "ann@example.org");
+    let kw = Racing::default();
+    let mine = pgp::generate(
+        &store,
+        &kw.memory,
+        "Ann <ann@example.org>",
+        Some(a),
+        WrapPolicy::Plain,
+        NOW,
+    )
+    .unwrap();
+    let other = path.clone();
+    let cleared = mine.clone();
+    *kw.hook.lock().unwrap() = Some(Box::new(move |_: &MemoryKeyWrap| {
+        // "Remove unusable secret keys" (or a delete of the secret) commits while the switch
+        // re-wraps it.
+        let store = Store::open(&other).unwrap();
+        assert!(store.clear_pgp_wrapped_private(&cleared).unwrap());
+    }));
+    pgp::set_screen_lock(&store, &kw, a, true).unwrap();
+    assert_eq!(store.pgp_key(&mine).unwrap().unwrap().wrapped, None);
+    assert_eq!(store.pgp_require_screen_lock(a).unwrap(), Some(true));
+}
+
+#[test]
+fn an_account_removed_during_the_rewrap_keeps_its_keys_blobs() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("m.db");
+    let store = Store::open(&path).unwrap();
+    let a = new_account(&store, "ann@example.org");
+    let kw = Racing::default();
+    let mine = pgp::generate(
+        &store,
+        &kw.memory,
+        "Ann <ann@example.org>",
+        Some(a),
+        WrapPolicy::Plain,
+        NOW,
+    )
+    .unwrap();
+    let before = blobs(&store);
+    let other = path.clone();
+    *kw.hook.lock().unwrap() = Some(Box::new(move |_: &MemoryKeyWrap| {
+        let store = Store::open(&other).unwrap();
+        assert!(store.delete_account(a).unwrap());
+    }));
+    assert!(matches!(
+        pgp::set_screen_lock(&store, &kw, a, true),
+        Err(PgpError::NotFound)
+    ));
+    assert_eq!(blobs(&store), before);
+    assert_eq!(policy_of(&store, &mine), WrapPolicy::Plain.code());
+    pgp::secret_key(&store, &kw, &mine).unwrap();
+}
+
+#[test]
+fn a_damaged_policy_code_is_counted_and_cleared_so_the_switch_works_again() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("m.db");
+    let store = Store::open(&path).unwrap();
+    let kw = Counting::default();
+    let a = new_account(&store, "ann@example.org");
+    let keys = generate_keys(&store, &kw, a, 2);
+    let raw = rusqlite::Connection::open(&path).unwrap();
+    raw.execute_batch("PRAGMA ignore_check_constraints = ON")
+        .unwrap();
+    raw.execute(
+        "UPDATE pgp_keys SET wrap_policy = 5 WHERE fingerprint = ?1",
+        [&keys[1]],
+    )
+    .unwrap();
+    drop(raw);
+    assert!(matches!(
+        pgp::set_screen_lock(&store, &kw, a, true),
+        Err(PgpError::SecretDamaged)
+    ));
+    // Listed as unusable, so counted and cleared like a lost platform key's.
+    assert_eq!(pgp::unusable_secret_key_count(&store, &kw).unwrap(), 1);
+    assert_eq!(pgp::remove_unusable_secret_keys(&store, &kw).unwrap(), 1);
+    assert_eq!(pgp::unusable_secret_key_count(&store, &kw).unwrap(), 0);
+    let row = store.pgp_key(&keys[1]).unwrap().unwrap();
+    assert_eq!(row.wrapped, None);
+    // The good key keeps its secret, and the switch works again.
+    pgp::set_screen_lock(&store, &kw, a, true).unwrap();
+    assert_eq!(policy_of(&store, &keys[0]), WrapPolicy::ScreenLock.code());
+}
+
+#[test]
 fn a_public_import_never_adopts_a_secret_key_left_with_no_account() {
     let dir = tempfile::tempdir().unwrap();
     let store = Store::open(dir.path().join("m.db")).unwrap();

@@ -5,7 +5,7 @@
 use std::collections::BTreeMap;
 
 use mailcrane_pgp::{ParsedKey, SecretKeyMaterial};
-use mailcrane_store::{AccountId, Store, WrappedPrivate};
+use mailcrane_store::{AccountId, Store, StoreError, WrappedPrivate};
 use zeroize::Zeroizing;
 
 use super::{PgpError, SECRET_LABEL};
@@ -55,8 +55,9 @@ pub fn set_screen_lock(
     Err(super::raced())
 }
 
-/// One attempt of [`set_screen_lock`]: `false` when a key of the account was added or changed
-/// while it worked (an import or a generate running at the same time), with nothing written.
+/// One attempt of [`set_screen_lock`]: `false` when a key of the account was added, changed or
+/// had its secret cleared while it worked (an import, a generate or the removal running at the
+/// same time), with nothing written; [`PgpError::NotFound`] when the account was removed meanwhile.
 fn try_set_screen_lock(
     store: &Store,
     kw: &dyn KeyWrap,
@@ -102,27 +103,68 @@ fn try_set_screen_lock(
         };
         rewrapped.insert(fingerprint, (wrapped, new));
     }
-    Ok(store.in_transaction(|tx| {
-        // Every key of the account now is either already under the target or one re-wrapped above
-        // from the blob still stored; otherwise one arrived or changed meanwhile: start again.
+    let outcome = store.in_transaction(|tx| {
+        if tx.pgp_require_screen_lock(account)?.is_none() {
+            // Removed meanwhile: its keys have no account now, and nothing is written.
+            return Ok(Commit::Gone);
+        }
+        // Each re-wrapped key still holds the blob it was made from, under this account: a secret
+        // cleared meanwhile ("Remove unusable secret keys") or a key that changed hands must not
+        // be written back (#2030 review).
+        for (fingerprint, (old, _)) in &rewrapped {
+            let still = tx.pgp_key(fingerprint)?.is_some_and(|row| {
+                row.account == Some(account) && row.wrapped.as_ref() == Some(old)
+            });
+            if !still {
+                return Ok(Commit::Raced);
+            }
+        }
+        // Every other key of the account is already under the target; otherwise one arrived or
+        // changed meanwhile: start again.
         for row in tx.pgp_wrapped_keys_of(account)? {
             let Some(stored) = row.wrapped else {
                 continue;
             };
-            let current = match rewrapped.get(&row.fingerprint) {
-                Some((old, _)) => *old == stored,
-                None => stored.policy == target.code(),
-            };
-            if !current {
-                return Ok(false);
+            if !rewrapped.contains_key(&row.fingerprint) && stored.policy != target.code() {
+                return Ok(Commit::Raced);
             }
         }
+        // Checked above in this transaction, so a `false` here is a lost race all the same: the
+        // error rolls back what was written before it.
         for (fingerprint, (_, new)) in &rewrapped {
-            tx.set_pgp_wrapped_private(fingerprint, new)?;
+            if !tx.set_pgp_wrapped_private(fingerprint, new)? {
+                return Err(lost_race());
+            }
         }
-        tx.set_pgp_require_screen_lock(account, require)?;
-        Ok(true)
-    })?)
+        if !tx.set_pgp_require_screen_lock(account, require)? {
+            return Err(lost_race());
+        }
+        Ok(Commit::Done)
+    });
+    match outcome {
+        Ok(Commit::Done) => Ok(true),
+        Ok(Commit::Raced) => Ok(false),
+        Ok(Commit::Gone) => Err(PgpError::NotFound),
+        Err(StoreError::Invalid { field }) if field == LOST_RACE => Ok(false),
+        Err(e) => Err(e.into()),
+    }
+}
+
+/// How the commit of [`try_set_screen_lock`] ended.
+enum Commit {
+    /// Written.
+    Done,
+    /// A key changed meanwhile; nothing written.
+    Raced,
+    /// The account was removed meanwhile; nothing written.
+    Gone,
+}
+
+/// The `field` of the error that rolls back a commit which lost its race half-way.
+const LOST_RACE: &str = "pgp_rewrap_lost_race";
+
+fn lost_race() -> StoreError {
+    StoreError::Invalid { field: LOST_RACE }
 }
 
 /// The user's secret key, locked with `passphrase` and ASCII-armored, for a backup or another
@@ -150,12 +192,13 @@ pub fn unusable_secret_key_count(store: &Store, kw: &dyn KeyWrap) -> Result<usiz
         let Some(wrapped) = &row.wrapped else {
             continue;
         };
-        let Some(policy) = WrapPolicy::from_code(wrapped.policy) else {
-            continue;
+        // An unknown code: damage the removal clears too, without asking the platform.
+        let unusable = match WrapPolicy::from_code(wrapped.policy) {
+            Some(policy) => *gone
+                .entry(wrapped.policy)
+                .or_insert_with(|| policy_unusable(kw, policy)),
+            None => true,
         };
-        let unusable = *gone
-            .entry(wrapped.policy)
-            .or_insert_with(|| policy_unusable(kw, policy));
         if unusable {
             count += 1;
         }
