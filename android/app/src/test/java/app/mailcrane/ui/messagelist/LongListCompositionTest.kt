@@ -67,6 +67,12 @@ class LongListCompositionTest {
     }
 
     private val labels = CountingLabels()
+
+    /** The steps that composed more than their bound, asserted once a run ends, so every step is printed. */
+    private val overs = mutableListOf<String>()
+
+    @org.junit.After
+    fun noStepComposedTooMany() = assertTrue(overs.joinToString("\n"), overs.isEmpty())
     private val listState = LazyListState()
     private lateinit var state: androidx.compose.runtime.MutableState<MessageListState>
 
@@ -124,7 +130,7 @@ class LongListCompositionTest {
         val passed = if (travelled) kotlin.math.abs(listState.firstVisibleItemIndex - from) else 0
         val bound = passed + visibleRows() + SLACK
         println("#2171 $what: ${labels.reads} rows composed, bound $bound")
-        assertTrue("$what composed ${labels.reads} rows, more than $bound", labels.reads <= bound)
+        if (labels.reads > bound) overs += "$what composed ${labels.reads} rows, more than $bound"
     }
 
     private fun jumpToTheEnd() =
@@ -159,6 +165,13 @@ class LongListCompositionTest {
                     s.copy(isLoadingOlder = false, messages = s.messages + (2_001..2_100L).map { message(it, apart) })
             }
         }
+    }
+
+    @Test
+    fun aHundredFlingsDownALongListComposeOnlyTheRowsTheyPass() {
+        // #2171: QA's recipe froze after 101 flings down 1,794 rows, grouping off.
+        show(rows = 1_794, apart = 3 * 3_600)
+        repeat(101) { assertBounded("fling ${it + 1}", travelled = true) { fling() } }
     }
 
     @Test
