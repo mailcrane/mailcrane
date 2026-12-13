@@ -17,14 +17,16 @@ not run and counted as failed. So even several hangs end the run itself, with it
 GitHub's job timeout kills it with neither. Before this, a hang ran to the job's timeout, GitHub kept no
 log, and nobody could tell which test hung (#1122's ejection on 30 Nov).
 
--Shard and -Shards split the tests between parallel jobs (#1351, #2040), by measured time: test-times.json
-(in -Dir, or -TimesFile) gives each file's seconds, and the files are dealt longest first, each to the shard
-with the least planned time so far (the lowest shard number on a tie). A file without a usable entry weighs
--DefaultSeconds (60), so a new test is never assumed free; an entry for a file that isn't there is ignored; a
-missing or malformed times file gives a ::warning and every file the same weight. The split is the same on
-every runner. A shard runs its files in name order. Each file's own elapsed seconds are printed after its
-output ("-- <name> <n> s"), so the times file can be refreshed from any run's log. -PlanOnly prints every
-shard's planned size and files, runs nothing and exits 0.
+-Shard and -Shards split the tests between parallel jobs (#1351, #2040), by measured time: one file per test
+in test-times.d (in -Dir, or -TimesDir), named "<test file name>.json" and holding { "seconds": <n> }, gives
+each file's seconds (#2127: one file each, so two PRs that add or retime different tests never conflict).
+The files are dealt longest first, each to the shard with the least planned time so far (the lowest shard
+number on a tie). A test without a usable time file (missing, or not a positive finite "seconds") weighs the
+median of the usable ones, with one ::warning naming the file to add, so a new test is never assumed free; a
+time file for a test that isn't there is ignored. With no usable time file at all, every test weighs
+-DefaultSeconds (60), with one warning. The split is the same on every runner. A shard runs its files in name
+order. Each file's own elapsed seconds are printed after its output ("-- <name> <n> s"), so the time files can
+be refreshed from any run's log. -PlanOnly prints every shard's planned size and files, runs nothing and exits 0.
 
 Exit code: 0 when every test passed, 1 when any failed, timed out or didn't run (or none was found), with
 the final "::error title=Fleet script tests::failed: <names>" line.
@@ -35,15 +37,14 @@ Runs every fleet test with the 5-minute limit and the 13-minute deadline.
 
 .EXAMPLE
 scripts/fleet/run-fleet-tests.ps1 -Shard 2 -Shards 2
-Runs the second of two shards of the tests, split by the times in test-times.json.
+Runs the second of two shards of the tests, split by the times in test-times.d.
 
--CheckTimes (#2092) is prepush's check: it runs nothing, prints one "fleet-times:" line per missing entry (with the
-line to add) and per shard planned over -LimitSeconds (600), and exits 1 on any. -Files (comma-separated names)
-limits the missing-entry check to the files a branch adds.
+-CheckTimes (#2092) is prepush's check: it runs nothing, prints one "fleet-times:" line per shard planned over
+-LimitSeconds (600), and exits 1 on any. A test with no time file only warns (#2127): it is planned at the median.
 
 .EXAMPLE
-scripts/fleet/run-fleet-tests.ps1 -CheckTimes -Shards 3 -Files new.test.ps1
-Fails when new.test.ps1 has no entry in test-times.json, or the 3-shard plan is over 600 s.
+scripts/fleet/run-fleet-tests.ps1 -CheckTimes -Shards 3
+Fails when the 3-shard plan is over 600 s; warns for each test with no file in test-times.d.
 
 .EXAMPLE
 scripts/fleet/run-fleet-tests.ps1 -PlanOnly -Shards 4
@@ -57,15 +58,13 @@ param(
     [int] $DeadlineSeconds = 780,
     [int] $Shard = 1,
     [int] $Shards = 1,
-    # Measured seconds per file; default <Dir>/test-times.json.
-    [string] $TimesFile = '',
-    # The weight of a file with no usable entry in the times file.
+    # The folder of measured seconds, one "<test file name>.json" per test (#2127); default <Dir>/test-times.d.
+    [string] $TimesDir = '',
+    # The weight of every file when no test has a usable time file.
     [int] $DefaultSeconds = 60,
     [switch] $PlanOnly,
-    # Prepush's check (#2092): run nothing; exit 1 when a file in -Files (default: every file) has no usable entry in
-    # the times file, or a shard's planned seconds are over -LimitSeconds, printing the lines to add.
+    # Prepush's check (#2092): run nothing; exit 1 when a shard's planned seconds are over -LimitSeconds.
     [switch] $CheckTimes,
-    [string] $Files = '',
     [int] $LimitSeconds = 600
 )
 $ErrorActionPreference = 'Stop'
@@ -86,27 +85,50 @@ if ($all.Count -eq 0) {
     Write-Host "::error title=Fleet script tests::no fleet test scripts found in $Dir"
     exit 1
 }
-# Split by measured time (#2040). Weights: seconds from the times file; anything that isn't a positive number
-# (0, negative, a string, null, no entry) weighs -DefaultSeconds. A missing or unreadable file gives every file
-# that weight, with a warning.
-if (-not $TimesFile) { $TimesFile = Join-Path $Dir 'test-times.json' }
-$times = @{}
-try {
-    if (-not (Test-Path -LiteralPath $TimesFile -PathType Leaf)) { throw 'it does not exist' }
-    $json = ConvertFrom-Json -InputObject (Get-Content -LiteralPath $TimesFile -Raw -Encoding UTF8)
-    if ($null -eq $json -or $json -is [array] -or $json -isnot [Management.Automation.PSCustomObject]) { throw 'it is not a JSON object' }
-    foreach ($prop in $json.PSObject.Properties) {
+# Split by measured time (#2040, #2127). Each test's seconds come from <TimesDir>/<name>.json, { "seconds": <n> },
+# matched by exact name. A file that is missing, unreadable, not a JSON object, or whose "seconds" isn't a positive
+# finite number (0, negative, a string, null, absent) counts as no file: that test weighs the median of the usable
+# ones, with a warning. With none usable, every test weighs -DefaultSeconds, with one warning.
+if (-not $TimesDir) { $TimesDir = Join-Path $Dir 'test-times.d' }
+$timeFiles = New-Object 'Collections.Generic.HashSet[string]' ([StringComparer]::Ordinal)
+if (Test-Path -LiteralPath $TimesDir -PathType Container) {
+    foreach ($tf in @(Get-ChildItem -LiteralPath $TimesDir -File -Filter '*.json')) { [void]$timeFiles.Add($tf.Name) }
+}
+$times = New-Object 'Collections.Generic.Dictionary[string,double]' ([StringComparer]::Ordinal)
+foreach ($f in $all) {
+    $name = "$($f.Name).json"
+    if (-not $timeFiles.Contains($name)) { continue }
+    try {
+        $text = Get-Content -LiteralPath (Join-Path $TimesDir $name) -Raw -Encoding UTF8
+        # Only an object: Windows PowerShell 5.1 and pwsh unwrap arrays differently, so check the text itself.
+        if ($null -eq $text -or $text.TrimStart([char]0xFEFF, ' ', "`t", "`r", "`n") -notmatch '^\{') { continue }
+        $json = ConvertFrom-Json -InputObject $text
+        if ($json -isnot [Management.Automation.PSCustomObject]) { continue }
+        $prop = $json.PSObject.Properties['seconds']
+        if ($null -eq $prop) { continue }
         $v = $prop.Value
-        if (($v -is [int] -or $v -is [long] -or $v -is [double] -or $v -is [decimal]) -and $v -gt 0 -and -not [double]::IsInfinity([double]$v)) {
-            $times[$prop.Name] = [double]$v
+        if (($v -is [int] -or $v -is [long] -or $v -is [double] -or $v -is [decimal]) -and $v -gt 0 -and
+            -not [double]::IsInfinity([double]$v) -and -not [double]::IsNaN([double]$v)) {
+            $times[$f.Name] = [double]$v
         }
+    } catch {
+        # Bad JSON or an unreadable file: no file.
     }
-} catch {
-    $times = @{}
-    Write-Host "::warning title=Fleet script tests::can't use $TimesFile ($($_.Exception.Message)): every test weighs the same $DefaultSeconds s"
+}
+$fallback = [double]$DefaultSeconds
+if ($times.Count -eq 0) {
+    Write-Host "::warning title=Fleet script tests::no usable time file in $TimesDir`: every test weighs the same $DefaultSeconds s"
+} else {
+    $sorted = @($times.Values | Sort-Object)
+    $mid = [int][math]::Floor($sorted.Count / 2)
+    $fallback = if ($sorted.Count % 2 -eq 1) { $sorted[$mid] } else { ($sorted[$mid - 1] + $sorted[$mid]) / 2 }
+    foreach ($f in $all) {
+        if ($times.ContainsKey($f.Name)) { continue }
+        Write-Host "::warning title=Fleet script tests::$($f.Name) has no usable time file, so it is planned at the median, $([math]::Round($fallback)) s. Add scripts/fleet/test-times.d/$($f.Name).json holding { `"seconds`": <n> }, with the seconds it prints when run (`"-- $($f.Name) <n> s`")."
+    }
 }
 $weight = @{}
-foreach ($f in $all) { $weight[$f.Name] = if ($times.ContainsKey($f.Name)) { $times[$f.Name] } else { [double]$DefaultSeconds } }
+foreach ($f in $all) { $weight[$f.Name] = if ($times.ContainsKey($f.Name)) { $times[$f.Name] } else { $fallback } }
 # Longest first, ties by name in the invariant culture; each to the shard with the least so far (lowest on a tie).
 $order = @($all | Sort-Object @{ Expression = { $weight[$_.Name] }; Descending = $true }, @{ Expression = { $_.Name } } -Culture '')
 $load = New-Object 'double[]' $Shards
@@ -123,18 +145,11 @@ for ($i = 0; $i -lt $Shards; $i++) {
     Write-Host "shard $($i + 1) of ${Shards}: $($count[$i]) files, about $([math]::Round($load[$i])) s by the times file"
 }
 if ($CheckTimes) {
-    $wanted = @($Files -split ',' | ForEach-Object { $_.Trim() } | Where-Object { $_ })
-    $missing = @($all | Where-Object { -not $times.ContainsKey($_.Name) -and ($wanted.Count -eq 0 -or $wanted -contains $_.Name) })
     $problems = 0
-    foreach ($m in $missing) {
-        $problems++
-        Write-Host "fleet-times: $($m.Name) has no entry in $(Split-Path -Leaf $TimesFile), so it is planned at $DefaultSeconds s. Add this line in name order, with the seconds the file prints when run (`"-- $($m.Name) <n> s`"):"
-        Write-Host "  `"$($m.Name)`": <seconds>,"
-    }
     for ($i = 0; $i -lt $Shards; $i++) {
         if ($load[$i] -gt $LimitSeconds) {
             $problems++
-            Write-Host "fleet-times: shard $($i + 1) is planned at $([math]::Round($load[$i])) s, over the $LimitSeconds s limit: CI's fleet job would fail. Shorten a test or fix an entry."
+            Write-Host "fleet-times: shard $($i + 1) is planned at $([math]::Round($load[$i])) s, over the $LimitSeconds s limit: CI's fleet job would fail. Shorten a test or fix its time file."
         }
     }
     if ($problems -gt 0) { exit 1 }
