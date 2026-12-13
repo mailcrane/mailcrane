@@ -1339,6 +1339,25 @@ try {
 $cNone = Get-FlakeTestRows @{ Runs = { $null }; PrHead = { $null } } (Read-FlakyState '') $flNow
 Check ($cNone.Rows.Count -eq 0 -and $cNone.Notes[0] -match 'could not be read') 'FLAKY: an unreadable run list is a note, never an error'
 
+# Review: a log that could not be read is retried after an hour, not cached for 7 days; a run with no created_at
+# doesn't drop the whole check; a group commit with one parent (no PR head) is cached, so it costs one call.
+$gone = ConvertTo-FlFixture $flFix
+$goneIo = New-FlakyFixtureIo $gone
+$goneIo.Log = { param($id) $null }
+$goneState = Read-FlakyState ''
+$goneRows = @((Get-FlakeTestRows $goneIo $goneState $flNow).Rows)
+Check ($goneRows.Count -ge 1 -and $goneRows[0].test -eq '(test not found in log)' -and $goneRows[0].flagged) 'FLAKY: an unreadable log gives "(test not found in log)", still flagged'
+Check (Test-FlakyFresh $goneState.logs['100/1/1001'] $flNow.AddMinutes(30) $FlakyLogTtl -and -not (Test-FlakyFresh $goneState.logs['100/1/1001'] $flNow.AddHours(2) $FlakyLogTtl)) 'FLAKY: an unreadable log is cached for an hour only'
+$badRun = ConvertTo-FlFixture (Merge-Fl $flFix @{ flakyRuns = @($flFix.flakyRuns) + @(@{ id = 999; run_attempt = 1; conclusion = $null; event = 'pull_request'; head_sha = ('9' * 40); head_branch = 'x'; created_at = $null; pull_requests = @() }) })
+Check (@((Get-FlakeTestRows (New-FlakyFixtureIo $badRun) (Read-FlakyState '') $flNow).Rows).Count -eq 3) 'FLAKY: a run with no created_at is skipped, the other rows stay'
+$sq = New-FlCounter (New-FlakyFixtureIo (ConvertTo-FlFixture (Merge-Fl $flFix @{ flakyParents = @{} })))
+$sqState = Read-FlakyState ''
+$null = Get-FlakeTestRows $sq.Io $sqState $flNow
+$sqState.listing = $null
+$before = $sq.Count.n
+$null = Get-FlakeTestRows $sq.Io $sqState $flNow
+Check (-not (@($sqState.parents.Keys).Count -eq 0) -and ($sq.Count.n - $before) -le 1 + 2) 'FLAKY: a group commit with no PR head is cached'
+
 # End to end through the script: a table row and exit 1 for UNFILED, the json `flaky` array, and a filed one
 # alone doesn't flag.
 $flDir = Join-Path ([IO.Path]::GetTempPath()) "pr-sweep-flaky-e2e-$PID"

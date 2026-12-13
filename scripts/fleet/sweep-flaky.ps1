@@ -173,6 +173,7 @@ function Save-FlakyState([string] $Path, $State) {
         $State | ConvertTo-Json -Depth 12 | Set-Content -LiteralPath $Path -Encoding utf8
     } catch { Write-Warning "pr-sweep: flaky cache not saved: $($_.Exception.Message)" }
 }
+function Test-FlakyDate($Value) { $d = [datetime]::MinValue; return [datetime]::TryParse("$Value", [ref] $d) }
 function Test-FlakyFresh($Entry, [datetime] $Now, [timespan] $Ttl) {
     if (-not $Entry -or -not $Entry.at) { return $false }
     try { return (($Now - ([datetime]$Entry.at).ToUniversalTime()) -lt $Ttl) } catch { return $false }
@@ -184,24 +185,26 @@ function Test-FlakyFresh($Entry, [datetime] $Now, [timespan] $Ttl) {
 function Get-FlakeTestRows($Io, $State, [datetime] $Now) {
     $notes = @()
     $now = $Now.ToUniversalTime()
+    $iso = { param($d) $d.ToString('o') }
     # The group commit's PR head never changes: cached with the rest.
     $rawPrHead = $Io.PrHead
     $Io = @{} + $Io
     $Io.PrHead = {
         param($sha)
-        if ($State.parents.ContainsKey("$sha")) { return $State.parents["$sha"] }
+        $e = $State.parents["$sha"]
+        if ($e -and (Test-FlakyFresh $e $now $FlakyLogTtl)) { if ($e.head) { return "$($e.head)" } else { return $null } }
         $h = & $rawPrHead "$sha"
-        if ($h) { $State.parents["$sha"] = "$h" }
+        # A group commit with one parent (a squash queue) has no PR head: that is cached too, so it costs one call.
+        $State.parents["$sha"] = @{ at = (& $iso $now); head = "$h" }
         return $h
     }.GetNewClosure()
-    $iso ={ param($d) $d.ToString('o') }
     $runs = $null
     if (Test-FlakyFresh $State.listing $now $FlakyListingTtl) {
         $runs = @($State.listing.runs); $capped = [bool]$State.listing.capped
     } else {
         $res = & $Io.Runs
         if ($null -eq $res) { return [pscustomobject]@{ Rows = @(); Notes = @('flaky: the CI run list could not be read, so no flake was checked.') } }
-        $runs = @($res.Runs); $capped = [bool]$res.Capped
+        $runs = @(@($res.Runs) | Where-Object { $_ -and $_.created_at -and (Test-FlakyDate $_.created_at) }); $capped = [bool]$res.Capped
         $State.listing = @{ at = (& $iso $now); runs = $runs; capped = $capped }
     }
     if ($capped) { $notes += 'flaky: listing capped (more than 300 CI runs in 24 h; the oldest are missed).' }
@@ -227,7 +230,9 @@ function Get-FlakeTestRows($Io, $State, [datetime] $Now) {
                 else {
                     $log = & $Io.Log "$($j.Id)"
                     $names = if ($null -eq $log) { @() } else { Get-FlakyTestNames "$log" }
-                    $State.logs[$lk] = @{ at = (& $iso $now); names = @($names) }
+                    # A log that could not be read may be a hiccup: kept for an hour, not the 7 days of a log that was read.
+                    $logAt = if ($null -eq $log) { $now.Subtract($FlakyLogTtl).Add([timespan]::FromHours(1)) } else { $now }
+                    $State.logs[$lk] = @{ at = (& $iso $logAt); names = @($names) }
                 }
                 if ($names.Count -eq 0) { $names = @('(test not found in log)') }
                 foreach ($name in $names) {
@@ -264,7 +269,7 @@ function Get-FlakeTestRows($Io, $State, [datetime] $Now) {
 
 # Prune what is older than its ttl, so the file doesn't grow for ever.
 function Optimize-FlakyState($State, [datetime] $Now) {
-    foreach ($k in 'jobs', 'logs') {
+    foreach ($k in 'jobs', 'logs', 'parents') {
         foreach ($key in @($State[$k].Keys)) { if (-not (Test-FlakyFresh $State[$k][$key] $Now $FlakyLogTtl)) { $State[$k].Remove($key) } }
     }
     foreach ($key in @($State.issues.Keys)) { if (-not (Test-FlakyFresh $State.issues[$key] $Now $FlakyIssueTtl)) { $State.issues.Remove($key) } }
