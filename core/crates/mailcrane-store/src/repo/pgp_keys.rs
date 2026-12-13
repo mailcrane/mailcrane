@@ -175,4 +175,46 @@ impl Store {
             |r| r.get(0),
         )?)
     }
+
+    /// Every key of `account` with a wrapped private part, by fingerprint. Keys whose account was
+    /// removed (`account_id` NULL) and other accounts' keys are not listed.
+    pub fn pgp_wrapped_keys_of(&self, account: AccountId) -> Result<Vec<PgpKeyRow>, StoreError> {
+        let mut stmt = self.conn.prepare(&format!(
+            "SELECT {COLUMNS} FROM pgp_keys WHERE account_id = ?1 AND wrapped_private IS NOT NULL \
+             ORDER BY fingerprint"
+        ))?;
+        let rows = stmt
+            .query_map(params![account.0], row)?
+            .collect::<Result<Vec<_>, _>>()?;
+        Ok(rows)
+    }
+
+    /// Whether the account's secret keys are wrapped under the platform key that needs the screen
+    /// lock (#2030); `None` when the account doesn't exist.
+    pub fn pgp_require_screen_lock(&self, account: AccountId) -> Result<Option<bool>, StoreError> {
+        Ok(self
+            .conn
+            .query_row(
+                "SELECT pgp_require_screen_lock FROM accounts WHERE id = ?1",
+                params![account.0],
+                |r| r.get::<_, i64>(0),
+            )
+            .optional()?
+            .map(|v| v != 0))
+    }
+
+    /// Saves the account's screen-lock setting. Returns whether the account exists. It opens no
+    /// transaction of its own, so it can run inside [`Store::in_transaction`] with the re-wrapped
+    /// keys' [`Store::set_pgp_wrapped_private`].
+    pub fn set_pgp_require_screen_lock(
+        &self,
+        account: AccountId,
+        require: bool,
+    ) -> Result<bool, StoreError> {
+        let n = self.conn.execute(
+            "UPDATE accounts SET pgp_require_screen_lock = ?2 WHERE id = ?1",
+            params![account.0, require],
+        )?;
+        Ok(n > 0)
+    }
 }

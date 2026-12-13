@@ -67,6 +67,7 @@ pub(crate) const MIGRATIONS: &[&str] = &[
     include_str!("../migrations/0059_schedule_recheck.sql"),
     include_str!("../migrations/0060_read_receipts.sql"),
     include_str!("../migrations/0061_text_search_state.sql"),
+    include_str!("../migrations/0062_pgp_screen_lock.sql"),
 ];
 
 /// The first line of a migration that rebuilds a table others reference
@@ -391,9 +392,14 @@ mod tests {
         // (#264, #949), 0035's (#975), 0037's (#999), 0038's (#1053), 0039's (#1129; 0038's
         // per-copy session columns are dropped again), 0040's (#1042), 0042's (#1261), 0044's
         // (#1350), 0045's (#1386), 0047's (#528), 0048's (#527), 0050's (#1347), 0059's
-        // (#1973), 0060's (#264), 0061's (#2052).
+        // (#1973), 0060's (#264), 0061's (#2052), 0062's (#2030).
         let mut out = sql
             .replace(" AUTOINCREMENT", "")
+            .replace(
+                ", pgp_require_screen_lock INTEGER NOT NULL DEFAULT 0 \
+                 CHECK (pgp_require_screen_lock IN (0, 1))",
+                "",
+            )
             .replace(
                 ", read_receipts TEXT NOT NULL DEFAULT 'ask'
     CHECK (read_receipts IN ('ask', 'never'))",
@@ -1536,6 +1542,30 @@ mod tests {
         // Only the four states of the table can be stored.
         assert!(conn
             .execute("UPDATE messages SET text_state = 4 WHERE id = 11", [])
+            .is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn the_screen_lock_setting_starts_off_for_existing_accounts() -> R {
+        // #2030: every account before v62 had its keys wrapped under the
+        // plain policy, so the setting starts at 0; only 0 and 1 are stored.
+        let mut conn = Connection::open_in_memory()?;
+        run(&mut conn, before("-- Schema v62")?)?;
+        conn.execute_batch(
+            "INSERT INTO accounts (display_name, email, imap_host, imap_port, imap_security, \
+             smtp_host, smtp_port, smtp_security, username) VALUES \
+             ('A','a@example.org','i',993,'tls','s',465,'tls','a');",
+        )?;
+        run(&mut conn, MIGRATIONS)?;
+        assert_eq!(user_version(&conn)?, i64::try_from(MIGRATIONS.len())?);
+        let on: i64 = conn.query_row("SELECT pgp_require_screen_lock FROM accounts", [], |r| {
+            r.get(0)
+        })?;
+        assert_eq!(on, 0);
+        conn.execute("UPDATE accounts SET pgp_require_screen_lock = 1", [])?;
+        assert!(conn
+            .execute("UPDATE accounts SET pgp_require_screen_lock = 2", [])
             .is_err());
         Ok(())
     }

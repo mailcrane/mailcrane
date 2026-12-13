@@ -141,3 +141,100 @@ fn wrapped_private_debug_shows_no_bytes() {
     assert!(printed.contains("ciphertext_len: 48"));
     assert!(!printed.contains("[7"));
 }
+
+#[test]
+fn the_screen_lock_setting_round_trips_and_starts_off() -> R {
+    // #2030: off for a new account; None and false for one that doesn't exist.
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("m.db");
+    let store = Store::open(&path)?;
+    let a = store.insert_account(&account("alice@example.org"))?;
+    assert_eq!(store.pgp_require_screen_lock(a)?, Some(false));
+    assert!(store.set_pgp_require_screen_lock(a, true)?);
+    drop(store);
+    let store = Store::open(&path)?;
+    assert_eq!(store.pgp_require_screen_lock(a)?, Some(true));
+    assert!(store.set_pgp_require_screen_lock(a, false)?);
+    assert_eq!(store.pgp_require_screen_lock(a)?, Some(false));
+    let gone = AccountId(a.0 + 1);
+    assert_eq!(store.pgp_require_screen_lock(gone)?, None);
+    assert!(!store.set_pgp_require_screen_lock(gone, true)?);
+    Ok(())
+}
+
+#[test]
+fn the_setting_and_the_blobs_commit_or_roll_back_together() -> R {
+    let dir = tempfile::tempdir()?;
+    let store = Store::open(dir.path().join("m.db"))?;
+    let a = store.insert_account(&account("alice@example.org"))?;
+    store.upsert_pgp_public_key(&key(ALICE, Some(a)))?;
+    store.set_pgp_wrapped_private(ALICE, &wrapped(0))?;
+    let failed: Result<(), StoreError> = store.in_transaction(|tx| {
+        tx.set_pgp_wrapped_private(ALICE, &wrapped(1))?;
+        tx.set_pgp_require_screen_lock(a, true)?;
+        Err(StoreError::Invalid { field: "test" })
+    });
+    assert!(failed.is_err());
+    assert_eq!(store.pgp_require_screen_lock(a)?, Some(false));
+    assert_eq!(
+        store.pgp_key(ALICE)?.ok_or("missing")?.wrapped,
+        Some(wrapped(0))
+    );
+    store.in_transaction(|tx| {
+        tx.set_pgp_wrapped_private(ALICE, &wrapped(1))?;
+        tx.set_pgp_require_screen_lock(a, true)?;
+        Ok(())
+    })?;
+    assert_eq!(store.pgp_require_screen_lock(a)?, Some(true));
+    assert_eq!(
+        store.pgp_key(ALICE)?.ok_or("missing")?.wrapped,
+        Some(wrapped(1))
+    );
+    Ok(())
+}
+
+#[test]
+fn an_accounts_wrapped_keys_are_only_its_own_with_a_secret() -> R {
+    const CAROL: &str = "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA";
+    const DAVE: &str = "BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB";
+    let dir = tempfile::tempdir()?;
+    let store = Store::open(dir.path().join("m.db"))?;
+    let a = store.insert_account(&account("alice@example.org"))?;
+    let b = store.insert_account(&account("bob@example.org"))?;
+    store.upsert_pgp_public_key(&key(ALICE, Some(a)))?;
+    store.set_pgp_wrapped_private(ALICE, &wrapped(0))?;
+    // Public only, of the same account.
+    store.upsert_pgp_public_key(&key(BOB, Some(a)))?;
+    // Another account's.
+    store.upsert_pgp_public_key(&key(CAROL, Some(b)))?;
+    store.set_pgp_wrapped_private(CAROL, &wrapped(0))?;
+    // No account.
+    store.upsert_pgp_public_key(&key(DAVE, None))?;
+    store.set_pgp_wrapped_private(DAVE, &wrapped(1))?;
+    let mine: Vec<_> = store
+        .pgp_wrapped_keys_of(a)?
+        .into_iter()
+        .map(|r| r.fingerprint)
+        .collect();
+    assert_eq!(mine, [ALICE]);
+    Ok(())
+}
+
+#[test]
+fn removing_an_account_keeps_its_keys_under_their_policy() -> R {
+    // #2030 path: the setting goes with the account; its keys stay, wrapped
+    // as they were, with no account.
+    let dir = tempfile::tempdir()?;
+    let store = Store::open(dir.path().join("m.db"))?;
+    let a = store.insert_account(&account("alice@example.org"))?;
+    store.set_pgp_require_screen_lock(a, true)?;
+    store.upsert_pgp_public_key(&key(ALICE, Some(a)))?;
+    store.set_pgp_wrapped_private(ALICE, &wrapped(1))?;
+    assert!(store.delete_account(a)?);
+    assert_eq!(store.pgp_require_screen_lock(a)?, None);
+    let row = store.pgp_key(ALICE)?.ok_or("missing")?;
+    assert_eq!(row.account, None);
+    assert_eq!(row.wrapped, Some(wrapped(1)));
+    assert!(store.pgp_wrapped_keys_of(a)?.is_empty());
+    Ok(())
+}
