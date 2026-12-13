@@ -58,7 +58,8 @@ foreach ($f in $files) {
         }
         Check ($b.Body -notmatch 'continue-on-error') "$name`:$($b.Line) retry has no continue-on-error, so a second failure fails the job"
         Check ($b.Body -match [regex]::Escape($token)) "$name`:$($b.Line) retry passes $token"
-        $with = { param($s) $m = [regex]::Match($s, '(?ms)^\s*with:\n(.*?)(?=^\s*[A-Za-z-]+:|\z)'); $m.Value.Trim() }
+        # with: is the last key of each step, so it runs to the end of the block.
+        $with = { param($s) $m = [regex]::Match($s, '(?s)\n\s*with:\n(.*)\z'); if ($m.Success) { $m.Groups[1].Value.Trim() } else { '' } }
         $pin = { param($s) [regex]::Match($s, 'uses: (taiki-e/install-action@[0-9a-f]{40})').Groups[1].Value }
         Check ((& $with $a.Body) -eq (& $with $b.Body) -and (& $with $a.Body) -ne '') "$at retry has the same with: as the first attempt"
         Check ((& $pin $a.Body) -ne '' -and (& $pin $a.Body) -eq (& $pin $b.Body)) "$at both attempts use the same full-SHA pin"
