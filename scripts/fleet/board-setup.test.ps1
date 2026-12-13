@@ -62,10 +62,11 @@ $log = Join-Path $PSScriptRoot 'calls.log'
 $mode = (Get-Content -Raw -LiteralPath (Join-Path $PSScriptRoot 'mode.txt')).Trim()
 $a = @($args | ForEach-Object { $_ })   # the script passes its GraphQL arguments as one array
 if ($a[0] -eq 'api' -and $a[1] -eq 'graphql') {
-    $views = if ($mode -eq 'have') { '[{"name":"Board"},{"name":"By seat"},{"name":"Ready queue"}]' } else { '[{"name":"Board"}]' }
+    $views = if ($mode -in 'have', 'unlinked') { '[{"name":"Board"},{"name":"By seat"},{"name":"Ready queue"}]' } else { '[{"name":"Board"}]' }
     $f = '[{"name":"Status","options":[{"name":"Backlog"},{"name":"Ready"},{"name":"In progress"},{"name":"In review"},{"name":"QA"},{"name":"Done"}]},{"name":"Seat","options":[{"name":"dev1"}]}]'
     $proj = '{"id":"P1","title":"Mailcrane","views":{"nodes":' + $views + '},"fields":{"nodes":' + $f + '}}'
-    $fleet = '{"id":"P2","number":2,"title":"Mailcrane fleet","closed":false,"items":{"totalCount":0},"repositories":{"nodes":[{"nameWithOwner":"mailcrane/mailcrane"}]},"views":{"nodes":' + $views + '},"fields":{"nodes":' + $f + '}}'
+    $repos = if ($mode -eq 'unlinked') { '[]' } else { '[{"nameWithOwner":"mailcrane/mailcrane"}]' }
+    $fleet = '{"id":"P2","number":2,"title":"Mailcrane fleet","closed":false,"items":{"totalCount":0},"repositories":{"nodes":' + $repos + '},"views":{"nodes":' + $views + '},"fields":{"nodes":' + $f + '}}'
     '{"data":{"repository":{"id":"R"},"organization":{"id":"O","projectV2":' + $proj + ',"projectsV2":{"nodes":[' + $fleet + ']}}}}'
     exit 0
 }
@@ -98,6 +99,9 @@ try {
     Check (-not ($r.Posts -match '"name":"Board"')) 'the existing Board view is not created again'
     $r = Invoke-Setup 'have'
     Check ($r.Code -eq 0 -and $r.Posts.Count -eq 0 -and $r.Out -match 'nothing to do') "a second run with all views present: no POST (got $($r.Posts.Count): $($r.Out))"
+    # The review of #1063: a setup step (here the link) must not blank the views already read, or they'd be made twice.
+    $r = Invoke-Setup 'unlinked'
+    Check ($r.Code -eq 0 -and $r.Out -match 'link:' -and $r.Posts.Count -eq 0) "an unlinked fleet board that has its views: linked, no view POSTed (got $($r.Posts.Count): $($r.Out))"
     $r = Invoke-Setup 'refuse'
     Check ($r.Code -eq 1 -and $r.Out -match "couldn't create view") "a refused POST: said, exit 1 (code $($r.Code): $($r.Out))"
 } finally { Remove-Item -Recurse -Force -LiteralPath $work -ErrorAction SilentlyContinue }

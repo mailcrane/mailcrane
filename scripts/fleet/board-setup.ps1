@@ -101,7 +101,7 @@ function Get-ViewPlan($ExistingNames, $FieldIds) {
 }
 
 $fieldsFragment = 'fields(first: 30) { nodes { ... on ProjectV2SingleSelectField { id name options { id name color description } } } }'
-$readQuery = "query(`$o: String!, `$ro: String!, `$n: String!, `$p: Int!) { repository(owner: `$ro, name: `$n) { id } organization(login: `$o) { id projectV2(number: `$p) { id title views(first: 50) { nodes { name } } $fieldsFragment } projectsV2(first: 20, query: `"$FleetBoardTitle`") { nodes { id number title closed items(first: 1) { totalCount } repositories(first: 10) { nodes { nameWithOwner } } views(first: 50) { nodes { name } } $fieldsFragment } } } }"
+$readQuery = "query(`$o: String!, `$ro: String!, `$n: String!, `$p: Int!) { repository(owner: `$ro, name: `$n) { id } organization(login: `$o) { id projectV2(number: `$p) { id title views(first: 100) { nodes { name } } $fieldsFragment } projectsV2(first: 20, query: `"$FleetBoardTitle`") { nodes { id number title closed items(first: 1) { totalCount } repositories(first: 10) { nodes { nameWithOwner } } views(first: 100) { nodes { name } } $fieldsFragment } } } }"
 
 if ($env:BOARD_SETUP_LIB) { return }
 
@@ -137,8 +137,8 @@ function Update-Views([bool] $Write) {
             $file = [IO.Path]::GetTempFileName()
             try {
                 [IO.File]::WriteAllText($file, $v.Body)
-                $null = & $gh api -X POST -H "X-GitHub-Api-Version: $ViewsApiVersion" "orgs/$Owner/projectsV2/$($b.Number)/views" --input $file 2>$null
-                if ($LASTEXITCODE -ne 0) { Write-Output "board-setup: couldn't create view ""$($v.Name)"" on $($b.Label) (the token needs organization Projects write)."; $script:viewFailures++ }
+                $err = & $gh api -X POST -H "X-GitHub-Api-Version: $ViewsApiVersion" "orgs/$Owner/projectsV2/$($b.Number)/views" --input $file 2>&1 | Out-String
+                if ($LASTEXITCODE -ne 0) { Write-Output "board-setup: couldn't create view ""$($v.Name)"" on $($b.Label): $($err.Trim()) (a refusal can mean the token lacks organization Projects write)."; $script:viewFailures++ }
                 else { Write-Output "board-setup: created view ""$($v.Name)"" on $($b.Label)." }
             } finally { Remove-Item -Force -LiteralPath $file -ErrorAction SilentlyContinue }
         }
@@ -168,7 +168,7 @@ foreach ($s in $plan) {
             if (-not $r) { Write-Output "board-setup: couldn't create '$FleetBoardTitle'."; exit 1 }
             $created = ($r | ConvertFrom-Json).data.createProjectV2.projectV2
             $projectId = $created.id
-            $fleet = [pscustomobject]@{ id = $created.id; number = $created.number; fields = $created.fields; itemCount = 0; linked = $false }
+            $fleet = [pscustomobject]@{ id = $created.id; number = $created.number; fields = $created.fields; itemCount = 0; linked = $false; views = @{ nodes = @() } }
             Write-Output "board-setup: created '$FleetBoardTitle' as project $($created.number)."
         }
         'link' {
@@ -187,7 +187,6 @@ foreach ($s in $plan) {
         'report' { }
     }
 }
-$fleet | Add-Member -NotePropertyName views -NotePropertyValue @{ nodes = @() } -Force
 Update-Views $true
 Write-Output "board-setup: done."
 exit $(if ($script:viewFailures -gt 0) { 1 } else { 0 })
