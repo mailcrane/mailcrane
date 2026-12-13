@@ -29,6 +29,7 @@ if ($args[0] -eq 'api' -and $args[1] -match '^repos/.+/commits/([0-9a-f]+)/pulls
     if (Test-Path $f) { Get-Content -Raw $f; exit 0 }
     exit 1
 }
+if ($args[0] -eq 'issue' -and $args[1] -eq 'view' -and (Test-Path (Join-Path $d "closed-$($args[2])"))) { '{"state":"CLOSED","title":"t"}'; exit 0 }
 if ($args[0] -eq 'issue' -and $args[1] -eq 'view' -and (Test-Path (Join-Path $d 'ratelimit'))) {
     Add-Content -LiteralPath (Join-Path $d 'views.txt') -Value "view $($args[2])"
     # Write-Error: close-issue runs this fake in-process, where only the error stream reaches gh-call.
@@ -55,6 +56,16 @@ if ($args[0] -eq 'api' -and $args.Count -eq 2 -and $args[1] -match '^repos/.+/is
     $f = Join-Path $d "issue-$($Matches[1]).json"
     if (Test-Path $f) { Get-Content -Raw $f; exit 0 }
     exit 1
+}
+if ($args[0] -eq 'api' -and $args.Count -eq 2 -and $args[1] -match '^repos/.+/pulls/(\d+)$') {
+    $f = Join-Path $d "pull-$($Matches[1]).json"
+    if (Test-Path $f) { Get-Content -Raw $f; exit 0 }
+    exit 1
+}
+if ($args[0] -eq 'api' -and $args[1] -match '^repos/.+/pulls\?state=all&head=') {
+    $f = Join-Path $d 'parent.json'
+    if (Test-Path $f) { Get-Content -Raw $f } else { '[]' }
+    exit 0
 }
 if ($args[0] -eq 'issue' -and $args[1] -eq 'comment') { Add-Content -LiteralPath $log -Value "comment $($args[2]) $($args[-1])"; exit 0 }
 if ($args[0] -eq 'api' -and $all -match 'PATCH') { Add-Content -LiteralPath $log -Value "close $all"; exit 0 }
@@ -167,6 +178,34 @@ try {
     $rawCalls = if (Test-Path $calls) { Get-Content -Raw $calls } else { '' }
     Check ($code -ne 0 -and $out -match "can't read #77's comments" -and -not ($rawCalls -match 'comment 77')) "a failed read of the comments is an error and posts nothing (exit $code):`n$out"
     Remove-Item -LiteralPath (Join-Path $dir 'comments-fail')
+
+    # #727: a fleet PR merged into a stacked parent comments where the fix went and closes nothing; once only;
+    # not for another author's PR, a closed issue, an unmerged PR, or a PR into main or website.
+    @{ number = 20; merged_at = '2026-11-29T13:00:00Z'; base = @{ ref = 'stack-parent' }; user = @{ login = 'fleet-account' }
+        body = "Closes #80`nCloses #81`nPart of #82" } | ConvertTo-Json -Depth 4 | Set-Content -Encoding utf8 (Join-Path $dir 'pull-20.json')
+    New-Item -ItemType File (Join-Path $dir 'closed-81') | Out-Null
+    '[{"number":19}]' | Set-Content -Encoding utf8 (Join-Path $dir 'parent.json')
+    Remove-Item -LiteralPath $calls -ErrorAction SilentlyContinue
+    $out = (& powershell -NoProfile -ExecutionPolicy Bypass -File $script -Pr 20) -join "`n"
+    $rawCalls = if (Test-Path $calls) { Get-Content -Raw $calls } else { '' }
+    Check ($LASTEXITCODE -eq 0 -and $rawCalls -match "comment 80 .*#20 merged into a stacked branch\. Fixed in #20, merged into #19's branch" -and $rawCalls -match 'closes when that reaches main') "a stacked merge comments on #80 with the parent:`n$out`n$rawCalls"
+    Check (-not ($rawCalls -match 'PATCH|comment 81|comment 82') -and $out -match '#81 is closed already') "it closes nothing, skips a closed issue and 'Part of':`n$out`n$rawCalls"
+    '["**auto-close:** #20 merged into a stacked branch. Fixed in #20."]' | Set-Content -Encoding utf8 (Join-Path $dir 'comments-80.json')
+    Remove-Item -LiteralPath $calls -ErrorAction SilentlyContinue
+    $out = (& powershell -NoProfile -ExecutionPolicy Bypass -File $script -Pr 20) -join "`n"
+    Check (-not (Test-Path $calls) -and $out -match 'done on #80 already') "a repeat run posts nothing:`n$out"
+    Remove-Item -LiteralPath (Join-Path $dir 'comments-80.json')
+    Remove-Item -LiteralPath $calls -ErrorAction SilentlyContinue
+    $out = (& powershell -NoProfile -ExecutionPolicy Bypass -File $script -Pr 20 -DryRun) -join "`n"
+    Check (-not (Test-Path $calls) -and $out -match 'would post on #80') "a dry run posts nothing:`n$out"
+    @{ number = 21; merged_at = '2026-11-29T13:00:00Z'; base = @{ ref = 'stack-parent' }; user = @{ login = 'someone' }; body = 'Closes #83' } | ConvertTo-Json -Depth 4 | Set-Content -Encoding utf8 (Join-Path $dir 'pull-21.json')
+    @{ number = 22; merged_at = $null; base = @{ ref = 'stack-parent' }; user = @{ login = 'fleet-account' }; body = 'Closes #84' } | ConvertTo-Json -Depth 4 | Set-Content -Encoding utf8 (Join-Path $dir 'pull-22.json')
+    @{ number = 23; merged_at = '2026-11-29T13:00:00Z'; base = @{ ref = 'website' }; user = @{ login = 'fleet-account' }; body = 'Closes #85' } | ConvertTo-Json -Depth 4 | Set-Content -Encoding utf8 (Join-Path $dir 'pull-23.json')
+    Remove-Item -LiteralPath $calls -ErrorAction SilentlyContinue
+    $out = ((21, 22, 23 | ForEach-Object { & powershell -NoProfile -ExecutionPolicy Bypass -File $script -Pr $_ }) -join "`n")
+    Check (-not (Test-Path $calls)) "another author's PR, an unmerged one and one into website post nothing:`n$out"
+    $out = (& powershell -NoProfile -ExecutionPolicy Bypass -File $script -Pr 99) -join "`n"
+    Check ($LASTEXITCODE -eq 1 -and $out -match "can't read the PR") "an unreadable PR fails the run:`n$out"
 } finally {
     Remove-Item Env:\CLOSE_MERGED_GH, Env:\CLOSE_ISSUE_GH, Env:\CLOSE_ISSUE_FLEET_ACCOUNT, Env:\FAKE_DIR -ErrorAction SilentlyContinue
     Remove-Item -Recurse -Force -LiteralPath $dir -ErrorAction SilentlyContinue
