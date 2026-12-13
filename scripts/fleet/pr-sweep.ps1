@@ -1112,13 +1112,22 @@ $clearedOf = if ($Json) {
     $account = if ($env:MERGE_FLEET_ACCOUNT) { $env:MERGE_FLEET_ACCOUNT } else { "$(Invoke-Gh @('api', 'user', '--jq', '.login'))".Trim() }
     # Without it no clearance can be checked (#830): stop rather than show every PR as uncleared.
     if (-not "$account".Trim()) { Write-Output "pr-sweep: can't tell the fleet's account (set MERGE_FLEET_ACCOUNT or sign gh in)."; exit 2 }
-    { param($pr) Get-ReviewClearance $Repo $pr.headRefOid $account }.GetNewClosure()
+    # One statuses read per head per run (#2073): the four questions share it, a failed read ($null) too.
+    # Read-HeadStatuses asks for per_page=100, newest first, and doesn't page: past 100 statuses the oldest
+    # fall off, as for every other caller.
+    $statusCache = @{}
+    $statusesOf = {
+        param($head)
+        if (-not $statusCache.ContainsKey($head)) { $statusCache[$head] = Read-HeadStatuses $Repo $head }
+        , $statusCache[$head]
+    }.GetNewClosure()
+    { param($pr) $list = & $statusesOf $pr.headRefOid; Get-ReviewClearance $Repo $pr.headRefOid $account -Statuses $list }.GetNewClosure()
 }
 $qaOf = if ($Json) {
     # A fixture's QA pass: qaPassedAtHead, or (older fixtures) the qa-verified or qa-light label.
     { param($pr) if ($pr.qaPassedAt) { [datetime]$pr.qaPassedAt } else { [bool]$pr.qaPassedAtHead -or @($pr.labels.nodes | Where-Object { $_.name -in 'qa-verified', 'qa-light' }).Count -gt 0 } }
 } else {
-    { param($pr) Get-QaPass $Repo $pr.headRefOid $account }.GetNewClosure()
+    { param($pr) $list = & $statusesOf $pr.headRefOid; Get-QaPass $Repo $pr.headRefOid $account -Statuses $list }.GetNewClosure()
 }
 # Review's and QA's findings on the head (#1822): a fixture's findingsAt / findingsAtHead (qaFindingsAt /
 # qaFindingsAtHead, or qaFindingsAnsweredAt for QA's answered without a push), or the fleet account's
@@ -1126,13 +1135,13 @@ $qaOf = if ($Json) {
 $findingsOf = if ($Json) {
     { param($pr) if ($pr.findingsAt) { @{ At = [datetime]$pr.findingsAt; Description = "$($pr.findingsDescription)" } } else { [bool]$pr.findingsAtHead } }
 } else {
-    { param($pr) Get-ReviewFindings $Repo $pr.headRefOid $account }.GetNewClosure()
+    { param($pr) $list = & $statusesOf $pr.headRefOid; Get-ReviewFindings $Repo $pr.headRefOid $account -Statuses $list }.GetNewClosure()
 }
 $qaFindingsOf = if ($Json) {
     { param($pr) if ($pr.qaFindingsAt) { @{ At = [datetime]$pr.qaFindingsAt; Description = "$($pr.qaFindingsDescription)" } }
         elseif ($pr.qaFindingsAnsweredAt) { @{ AnsweredAt = [datetime]$pr.qaFindingsAnsweredAt } } else { [bool]$pr.qaFindingsAtHead } }
 } else {
-    { param($pr) Get-QaFindingsState $Repo $pr.headRefOid $account }.GetNewClosure()
+    { param($pr) $list = & $statusesOf $pr.headRefOid; Get-QaFindingsState $Repo $pr.headRefOid $account -Statuses $list }.GetNewClosure()
 }
 $rows = Get-SweepRows $data $Now.ToUniversalTime() $clearedOf $qaOf $findingsOf $qaFindingsOf
 $flagged = @($rows | Where-Object { $_.Flags })
