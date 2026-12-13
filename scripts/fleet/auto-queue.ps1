@@ -61,6 +61,7 @@ function Invoke-Gh([string[]] $Arguments, [switch] $Once) { Invoke-GhCall $gh $A
 . (Join-Path $PSScriptRoot 'review-clearance.ps1')
 . (Join-Path $PSScriptRoot 'release-window.ps1')
 . (Join-Path $PSScriptRoot 'issue-refs.ps1')
+. (Join-Path $PSScriptRoot 'queued-rules.ps1')
 
 $query = @'
 query($o: String!, $n: String!) {
@@ -176,7 +177,7 @@ function Clear-Armed($Pr, [string] $Why, [string] $BodyTag = '') {
         # above). A note is needed each time: Test-OwnDequeue reads its base marker, so this dequeue isn't taken for
         # an ejection when the body goes stray again on the same head. The tag names the stray set.
         $tagMarker = "<!-- auto-queue-body $($Pr.headRefOid) $BodyTag -->"
-        Add-Comment $n "**auto-queue:** $Why, so $($done -join ' and '). Name the issue on a ``Closes #n`` line at the top of the body, or reword the mention or unlink it; auto-queue re-queues the PR by itself once the body is right, with no new commit (#1650).`n`n$marker$tagMarker"
+        Add-Comment $n "**auto-queue:** $Why, so $($done -join ' and '). Fix what it names (for a closing reference, name the issue on a ``Closes #n`` line at the top of the body, or reword the mention or unlink it); auto-queue re-queues the PR by itself once it is right, with no new commit (#1650, #2192, #2193, #2194, #2195).`n`n$marker$tagMarker"
         return
     }
     # One note per head, whichever of the two wrote it (the head-moved job's marker counts too).
@@ -185,13 +186,21 @@ function Clear-Armed($Pr, [string] $Why, [string] $BodyTag = '') {
     Add-Comment $n "**auto-queue:** new head $("$($Pr.headRefOid)".Substring(0, 7)): $Why, so $($done -join ' and ') until review and QA cover it. auto-queue re-queues it by itself (#1111, #690).`n`n$marker"
 }
 
-# The closing-reference check of a queued or armed PR's body (#1650), as merge.ps1 made it when it queued the
-# PR: the body can change with no new commit. Returns the stray issues ("#n", the same rule as merge.ps1, through
-# Get-StrayClosingOf), @() when none, or $null when the body wasn't in the answer (never a reason to disarm).
-function Get-BodyStray($Pr) {
+# The re-check of a queued or armed PR (#1650, #2192-#2195): what merge.ps1 judged when it queued the PR can change
+# with no new commit (the body, the labels, a dependency, the release window). The same rules as merge.ps1, through
+# Get-QueuedProblems. Returns the problems ({Key; Text; Short}), @() when none, or $null when the body wasn't in the
+# answer (never a reason to disarm). An unreadable dependency or window is no reason either: the PR stays as it is.
+function Get-ArmedProblems($Pr) {
     if ($null -eq $Pr.body) { return $null }
-    $info = [pscustomobject]@{ body = "$($Pr.body)"; closingIssuesReferences = @($Pr.closingIssuesReferences.nodes) }
-    return , @((Get-StrayClosingOf $info $Repo).Stray)
+    $files = @($Pr.files.nodes | ForEach-Object { $_.path })
+    $info = [pscustomobject]@{
+        Number = [int]$Pr.number; Body = "$($Pr.body)"; Author = "$($Pr.author.login)"; Base = "$($Pr.baseRefName)"
+        Labels = @($Pr.labels.nodes | ForEach-Object { $_.name }); Files = $files
+        Total = $(if ($null -ne $Pr.files.totalCount) { [int]$Pr.files.totalCount } else { $files.Count })
+        Linked = @($Pr.closingIssuesReferences.nodes)
+    }
+    # The window was asked once for this run, and a failed ask is $null: no PR is disarmed on it.
+    return , @(Get-QueuedProblems $info $Repo { $script:windowState })
 }
 
 # The markers of auto-queue's own dequeues (this script's and the head-moved job's): the removal `$At` was
@@ -227,7 +236,8 @@ function Test-MovedSinceArmed($Pr) {
 
 # The release window is the same for every PR: one gh call per run, and merge.ps1 takes the answer. Set
 # only around each merge.ps1 call, so a local run never leaves a stale answer in the caller's shell.
-$releaseWindow = if (Test-ReleaseWindow $Repo) { '1' } else { '0' }
+$windowState = Get-ReleaseWindow $Repo
+$releaseWindow = if ($null -eq $windowState -or $windowState) { '1' } else { '0' }
 
 $errors = 0
 # One row per PR not queued, for the job summary: the coach counts refusals per PR from it (#871).
@@ -239,13 +249,14 @@ foreach ($pr in ($prs | Sort-Object number)) {
     $labels = @($pr.labels.nodes | ForEach-Object { $_.name })
     if ($labels -notcontains 'fleet') { Write-Output "auto-queue: #$n skipped: no fleet label."; continue }
     if ($pr.mergeQueueEntry -or $pr.autoMergeRequest) {
-        # The body first (#1650): it changes with no new commit, so the armed-on-this-head skip below must not
-        # hide a closing keyword added after merge.ps1 queued the PR. A hold label doesn't excuse it either.
-        $stray = if ("$($pr.author.login)" -in 'renovate', 'app/renovate') { $null } else { Get-BodyStray $pr }
-        if ($null -ne $stray -and @($stray).Count -gt 0) {
-            $list = @($stray) -join ', '
-            Write-Output "auto-queue: #$n disarmed: its merge would also close $list, which no Closes line at the top names."
-            if (-not $DryRun) { Clear-Armed $pr "its body would also close $list, which no Closes line at the top names (#1516)" ((@($stray) -join ',')) }
+        # What merge.ps1 judged first (#1650, #2192-#2195): the body, the labels and the dependencies change with no
+        # new commit, so the armed-on-this-head skip below must not hide it. A hold label doesn't excuse it either.
+        $problems = Get-ArmedProblems $pr
+        if ($null -ne $problems -and @($problems).Count -gt 0) {
+            $why = (@($problems | ForEach-Object { "$($_.Short)".TrimEnd('.') }) -join '; ')
+            $tag = (@($problems | ForEach-Object { $_.Key }) -join ',')
+            Write-Output "auto-queue: #$n disarmed: $why."
+            if (-not $DryRun) { Clear-Armed $pr $why $tag }
             continue
         }
         # Re-checked on its current head, not skipped, held or not (#1111).

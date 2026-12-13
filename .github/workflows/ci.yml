@@ -1378,6 +1378,9 @@ jobs:
       # data in merge groups, so it holds no write scope (#1121 review).
       pull-requests: read
       statuses: read
+      # The queue gate's re-checks (#2193, #2195) read a dependency issue's state and the open
+      # `release-window` issue, as merge.ps1 does when it queues. Read only.
+      issues: read
     steps:
       # The queue gate runs main's rules, not the group's: the group commit
       # holds the PR's own scripts/, and so may base_sha for a PR queued
@@ -1414,6 +1417,8 @@ jobs:
           REPO: ${{ github.repository }}
           HEAD_REF: ${{ github.event.merge_group.head_ref }}
           FLEET: ${{ vars.FLEET_ACCOUNT }}
+          # The fixes-only release window's variable, as auto-queue.yml passes it (#2195).
+          RELEASE_WINDOW: ${{ vars.RELEASE_WINDOW }}
         run: |
           set -euo pipefail
           gate=base/scripts/pr_checks.py
@@ -1458,7 +1463,7 @@ jobs:
           prs=$(awk -v at="$at" '$1 <= at { print $2 }' "$RUNNER_TEMP/entries.txt" | grep -E '^[0-9]+$' | sort -un)
           failed=0
           for n in $prs; do
-            fetch "$RUNNER_TEMP/pr.json" gh pr view "$n" --repo "$REPO" --json author,labels,files,changedFiles,headRefOid,body,closingIssuesReferences
+            fetch "$RUNNER_TEMP/pr.json" gh pr view "$n" --repo "$REPO" --json number,author,labels,baseRefName,files,changedFiles,headRefOid,body,closingIssuesReferences
             head=$(jq -r .headRefOid "$RUNNER_TEMP/pr.json")
             if [[ ! "$head" =~ ^[0-9a-f]{40}$ ]]; then
               echo "::error::#$n's head couldn't be read, so the queue gate fails closed (#1111)."
@@ -1467,13 +1472,20 @@ jobs:
             fetch "$RUNNER_TEMP/statuses.json" statuses "$head"
             echo "#$n head ${head:0:7}"
             python3 "$gate" queue-gate "$n" "$RUNNER_TEMP/pr.json" "$RUNNER_TEMP/statuses.json" "$FLEET" || failed=1
-            # A closing keyword or sidebar link added to the body after merge.ps1 queued the PR (#1650): main's
-            # stray-closing.ps1, the rule merge.ps1 uses (#1516), reads the body as data. An unreadable body fails
-            # closed. Until the PR that adds the script has merged, it is skipped.
+            # What merge.ps1 judged when it queued the PR, read again (#1650, #2192-#2195): a closing keyword or
+            # sidebar link, the Self-review line, a Depends on line, the issue reference, and the release window with
+            # the bug label can all change with no new commit. main's stray-closing.ps1 runs the rules merge.ps1 uses
+            # (queued-rules.ps1), reads the body as data and prints one line per problem. A PR ahead of this one in
+            # the group counts as merged for a dependency. An unreadable body or dependency fails closed. Until the
+            # PR that adds the script has merged, it is skipped.
             if [ -f "$stray" ]; then
-              strayout=$(pwsh -NoProfile -File "$stray" -PrJson "$RUNNER_TEMP/pr.json" -Repo "$REPO" -FleetAccount "$FLEET" 2>&1) && strayrc=0 || strayrc=$?
+              earlier=$(awk -v n="$n" 'NR == FNR { if ($2 == n) p = $1; next } $1 < p { print $2 }' "$RUNNER_TEMP/entries.txt" "$RUNNER_TEMP/entries.txt" | tr '\n' ' ')
+              # Only until the PR that adds the parameter has merged: main's older script doesn't take it.
+              extra=()
+              if grep -q 'EarlierInGroup' "$stray"; then extra=(-EarlierInGroup "$earlier"); fi
+              strayout=$(pwsh -NoProfile -File "$stray" -PrJson "$RUNNER_TEMP/pr.json" -Repo "$REPO" -FleetAccount "$FLEET" "${extra[@]}" 2>&1) && strayrc=0 || strayrc=$?
               if [ "$strayrc" != 0 ]; then
-                echo "::error::#$n: $strayout"
+                while IFS= read -r line; do echo "::error::#$n: $line"; done <<< "$strayout"
                 failed=1
               fi
             fi
