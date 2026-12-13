@@ -625,3 +625,94 @@ fn mail_too_big_to_download_is_text_indexed_under_the_same_conditions() {
     idle(&engine);
     assert_eq!(runtime.block_on(imap.received_fetch_items()).len(), asked);
 }
+
+#[test]
+fn a_jmap_email_too_big_to_download_is_text_indexed_too() {
+    use mailcrane_testkit::{FakeEmail, FakeJmap};
+    let runtime = runtime_for_fakes();
+    let raw = String::from_utf8(too_big_with_text("aardwolf")).expect("ascii");
+    let server = runtime.block_on(async {
+        FakeJmap::builder()
+            .user("ana@example.org", "pw")
+            .email(FakeEmail {
+                id: "m1".into(),
+                mailbox_id: "mb-inbox".into(),
+                received_at: "2024-01-01T10:00:00Z".into(),
+                subject: "Holiday photo".into(),
+                from: "bob@example.org".into(),
+                seen: false,
+                raw,
+            })
+            .start()
+            .await
+            .expect("fake jmap")
+    });
+    let dir = tempfile::tempdir().expect("tempdir");
+    let path = dir.path().join("j.db").to_string_lossy().into_owned();
+    let store = Store::open(&path).expect("store");
+    let account = store
+        .insert_jmap_account(
+            &NewAccount {
+                display_name: "Ana".into(),
+                email: "ana@example.org".into(),
+                imap_host: String::new(),
+                imap_port: 0,
+                imap_security: Security::Tls,
+                smtp_host: String::new(),
+                smtp_port: 0,
+                smtp_security: Security::Tls,
+                username: "ana@example.org".into(),
+            },
+            &server.base_url(),
+        )
+        .expect("account");
+    drop(store);
+    let _lease = share_for_test();
+    let engine = SyncEngine::new(path.clone(), Arc::new(Collect::default()));
+    *engine.extra_root_cert.lock().expect("lock") = Some(server.root_cert_der().to_vec());
+    let inbox = engine
+        .refresh_folders(account.0)
+        .expect("folders")
+        .expect("an inbox");
+    let folder = FolderId(inbox);
+    let idle = |engine: &SyncEngine| {
+        wait_while_progressing(
+            "text index",
+            Duration::from_millis(50),
+            || 0,
+            || engine.prefetch.wait(Duration::ZERO),
+        );
+    };
+    // Until the app reports, nothing is fetched.
+    assert_eq!(engine.sync_folder(inbox), Ok(1));
+    idle(&engine);
+    assert!(found(&path, folder, "aardwolf").is_empty());
+
+    engine.set_device_conditions(on_wifi());
+    engine.prefetch_after_sync(folder);
+    idle(&engine);
+    assert_eq!(found(&path, folder, "aardwolf").len(), 1);
+    // The text values alone: no blob was downloaded, and the email is still
+    // unread on the server.
+    assert_eq!(cached(&path, folder), 0);
+    let requests = runtime.block_on(server.requests());
+    assert!(
+        !requests.iter().any(|r| r.path.starts_with("/download/")),
+        "a download"
+    );
+    let keywords = server.email_keywords("m1").expect("email");
+    assert!(!keywords.iter().any(|k| k == "$seen"), "{keywords:?}");
+    // A later run asks for nothing again.
+    let text_calls = || {
+        server
+            .api_bodies()
+            .iter()
+            .filter(|b| b.contains("fetchTextBodyValues"))
+            .count()
+    };
+    let asked = text_calls();
+    assert_eq!(asked, 1);
+    engine.prefetch_after_sync(folder);
+    idle(&engine);
+    assert_eq!(text_calls(), asked);
+}

@@ -8,8 +8,9 @@
 //! it gives way to any call waiting for that lock, such as opening a
 //! message: that call waits for at most the batch in progress.
 //!
-//! Once no body is left to download, an IMAP account's thread goes on to
-//! index the text part alone of the inbox's other messages, newest first and
+//! Once no body is left to download, the thread goes on to index the text
+//! alone of the inbox's other messages (an IMAP message's text part, a JMAP
+//! email's `textBody` values, never an attachment), newest first and
 //! at most [`text_index::MAX_PER_RUN`] a run (#2052), under the same
 //! conditions, lock and give-way: a search then finds words in mail that was
 //! never downloaded.
@@ -434,20 +435,21 @@ impl Link<'_> {
         }
     }
 
-    /// Indexes one batch's text parts (#2052). IMAP only: a JMAP link
-    /// indexes nothing.
+    /// Indexes one batch's text (#2052): the text parts over IMAP, the
+    /// `textBody` values over JMAP. Blocking, as [`Self::batch`].
     fn text_batch(
         &mut self,
+        runtime: &tokio::runtime::Runtime,
         job: &PrefetchJob,
         store: &Store,
         batch: &[Candidate],
     ) -> Result<prefetch::BatchOutcome, CoreSyncError> {
-        let Link::Imap {
-            remote_name,
-            uidvalidity,
-        } = self
-        else {
-            return Ok(prefetch::BatchOutcome::default());
+        let (remote_name, uidvalidity) = match self {
+            Link::Imap {
+                remote_name,
+                uidvalidity,
+            } => (remote_name, uidvalidity),
+            Link::Jmap(syncer, _) => return runtime.block_on(syncer.text_batch(batch)),
         };
         let login = || imap_login(store, job.account, job.extra_root_cert.as_deref());
         let ctx = (store, remote_name.as_str(), *uidvalidity, job.folder, batch);
@@ -475,10 +477,13 @@ impl Link<'_> {
     }
 }
 
-/// Whether the background thread indexes `account`'s text parts (#2052):
-/// IMAP accounts only, for now.
+/// Whether the background thread indexes `account`'s text (#2052): an
+/// account with a server, IMAP or JMAP.
 fn indexes_text(store: &Store, account: AccountId) -> bool {
-    matches!(store.account_protocol(account), Ok(Some(Protocol::Imap)))
+    matches!(
+        store.account_protocol(account),
+        Ok(Some(Protocol::Imap | Protocol::Jmap { .. }))
+    )
 }
 
 /// Records a JMAP server's rejection of the password (#1814) and, for a
@@ -626,7 +631,7 @@ fn download(prefetcher: &Prefetcher, job: &PrefetchJob, cancel: &AtomicBool) {
             Link::Imap { .. } => None,
         };
         let result = if text {
-            open.text_batch(job, &store, batch)
+            open.text_batch(&runtime, job, &store, batch)
         } else {
             open.batch(&runtime, job, &store, batch, limits.max_size)
         };
