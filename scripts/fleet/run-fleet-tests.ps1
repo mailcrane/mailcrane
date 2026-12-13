@@ -50,11 +50,11 @@ not changed by either, so a slow run that passes still passes.
 -LimitSeconds (600), and exits 1 on any. A test with no time file only warns (#2127): it is planned at the median.
 
 .EXAMPLE
-scripts/fleet/run-fleet-tests.ps1 -CheckTimes -Shards 3
-Fails when the 3-shard plan is over 600 s; warns for each test with no file in test-times.d.
+scripts/fleet/run-fleet-tests.ps1 -CheckTimes -Shards 5
+Fails when the 5-shard plan is over 600 s; warns for each test with no file in test-times.d.
 
 .EXAMPLE
-scripts/fleet/run-fleet-tests.ps1 -PlanOnly -Shards 4
+scripts/fleet/run-fleet-tests.ps1 -PlanOnly -Shards 5
 Prints each shard's planned seconds and files.
 #>
 [CmdletBinding()]
@@ -437,7 +437,7 @@ foreach ($t in $tests) {
             Write-Host "-- $($t.Name) $([math]::Round($secs)) s"
             # Drift (#2212): a test with a recorded time that now takes much longer. A test with no entry has
             # the median warning above, not this one, and the floor keeps a busy runner's small blips quiet.
-            if ($times.ContainsKey($t.Name)) {
+            if ($times.ContainsKey($t.Name) -and $failed -notcontains $t.Name) {
                 $rec = $times[$t.Name]
                 if ($secs -gt $DriftFactor * $rec -and ($secs - $rec) -gt $DriftMinSeconds) {
                     Write-Host "::warning title=Fleet script tests::$($t.Name) took $([math]::Round($secs)) s, recorded $([math]::Round($rec)) s: update scripts/fleet/test-times.d/$($t.Name).json to { `"seconds`": $([math]::Round($secs)) } so the shards stay balanced"

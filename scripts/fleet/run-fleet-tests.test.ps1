@@ -235,14 +235,13 @@ a step 2") "a blank line in a test's output is kept:`n$($r.Out)"
     $slowWarn = @($drift | Where-Object { $_ -match 'slow\.test\.ps1 took' })
     Check ($slowWarn.Count -eq 1 -and $slowWarn[0] -match 'slow\.test\.ps1 took \d+ s, recorded 2 s' -and $slowWarn[0] -match 'test-times\.d/slow\.test\.ps1\.json') "the warning names the test, both numbers and the file to update:`n$($r.Out)"
     # The real floor: a recorded 1 s test that runs 5 s is 5x but only 4 s over, so it doesn't warn at 20 s.
-    $r = Invoke-Runner $d 30
-    Check ($r.Out -notmatch '::warning title=Fleet script tests::\S+ took ') "a slow small test under the 20 s floor does not warn:`n$($r.Out)"
+    $noWarn = Invoke-Runner $d 30
+    Check ($noWarn.Out -notmatch '::warning title=Fleet script tests::\S+ took ') "a slow small test under the 20 s floor does not warn:`n$($noWarn.Out)"
     # A shard total over -ShardErrorSeconds is an ::error (and a step summary line); under it, none. Exit stays 0.
     $r = Invoke-Runner $d 30 -Extra '-ShardErrorSeconds', '5'
     Check ($r.Code -eq 0 -and $r.Out -match '::error title=Fleet script tests::shard 1 of 1 took \d+ s, over 5 s') "a shard total over the limit is an error annotation, and the run still passes (exit $($r.Code)):`n$($r.Out)"
     Check ($r.Out -notmatch 'took \d+ s, over 600 s') "the default limit is not reached by a short run"
-    $r = Invoke-Runner $d 30
-    Check ($r.Out -notmatch '::error title=Fleet script tests::shard') "a shard total under 600 s is no error:`n$($r.Out)"
+    Check ($noWarn.Out -notmatch '::error title=Fleet script tests::shard') "a shard total under 600 s is no error:`n$($noWarn.Out)"
 
     # The real folder with its real time files: every shard planned inside the run's deadline minus a 180 s margin
     # (780 - 180 = 600 s, the issue's bar; 780 is ci.yml's -DeadlineSeconds), and together exactly the folder's
