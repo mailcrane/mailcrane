@@ -188,8 +188,10 @@ Check (($taps -join '|') -eq '400 1050|300 440|300 1540|5 5') "it taps the centr
 $r = Run "tap-text `"Missing`" 1`nshot never" @{ FAKE_DUMP = $dump }
 CheckRun $r ($r.Code -eq 1 -and $r.Out -match "FAIL step 1 .*timeout after 1 s: no node with the text 'Missing' to tap") 'tap-text fails with a clear line when the text never shows'
 Check ($r.Log -notmatch 'input tap' -and -not (Test-Path (Join-Path $r.Work 'out/never.png'))) 'nothing is tapped and later steps do not run'
-$r = Run "tap-text `"Server`" 1" @{ FAKE_DUMP = '<node text="Server" />' }
-CheckRun $r ($r.Code -eq 1 -and $r.Out -match 'no bounds') 'a node without bounds is named, not tapped'
+$r = Run "tap-text `"Server`" 1" @{ FAKE_DUMP = '<node text="Server" /><node text="Other" bounds="[0,0][4,4]" />' }
+CheckRun $r ($r.Code -eq 1 -and $r.Out -match 'no bounds') 'a node without bounds is named, not tapped, among nodes that have them'
+$r = Run "tap-text `"Server`" 1" @{ FAKE_DUMP = '<node text="Server" /><node text="Server" bounds="[10,10][30,30]" />' }
+CheckRun $r ($r.Code -eq 0 -and $r.Log -match 'input tap 20 20') 'a first match without bounds does not hide a later one that has them'
 $r = Run "tap-text `"Server`" 1" @{ FAKE_IDLE_ERR = '1' }
 CheckRun $r ($r.Code -eq 1 -and $r.Out -match 'never went idle') 'tap-text names an idle-state error too'
 $r = Run "tap-text Server" @{}

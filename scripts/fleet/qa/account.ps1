@@ -77,7 +77,6 @@ clear
 text $email
 tap-text "Password" 20
 text-env QA_ACCOUNT_PASSWORD
-key BACK
 tap-text "Sign in" 20
 wait-text "Inbox" 60
 "@

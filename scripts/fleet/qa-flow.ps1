@@ -24,7 +24,8 @@ The flow file has one step per line; blank lines and lines starting with # are i
   clear                        empties the focused text field (End, then 64 Delete presses)
   text-env <NAME>              types the value of the environment variable NAME (a secret stays out of the flow
                                file and out of every message: only the name is printed); it takes the same
-                               characters as text, and fails when NAME is unset or has others
+                               characters as text, and fails when NAME is unset or has others. The value is on the adb
+                               command line while it is typed, so use it for the public dev-mail password only
   shot <name>                  one screenshot, <name>.png
   shots <name>                 light, dark and large text (font_scale 1.3): <name>-light.png, -dark.png,
                                -large.png; light and 1.0 are put back afterwards, even after a failure.
@@ -141,7 +142,7 @@ function Get-NodeBounds([string] $Dump, [string] $Text, [string] $Which) {
     foreach ($m in [regex]::Matches($Dump, '<node\b[^>]*>')) {
         foreach ($needle in $needles) {
             if ($m.Value -cmatch ('(?:^|\s)(?:text|content-desc)="' + [regex]::Escape($needle) + '"')) {
-                if ($m.Value -match 'bounds="\[(\d+),(\d+)\]\[(\d+),(\d+)\]"') { $found += , @([int]$Matches[1], [int]$Matches[2], [int]$Matches[3], [int]$Matches[4]) } else { $found += , $null }
+                if ($m.Value -match 'bounds="\[(\d+),(\d+)\]\[(\d+),(\d+)\]"') { $found += , @([int]$Matches[1], [int]$Matches[2], [int]$Matches[3], [int]$Matches[4]) } else { $script:NodeWithoutBounds = $true }
                 break
             }
         }
@@ -153,19 +154,19 @@ function Get-NodeBounds([string] $Dump, [string] $Text, [string] $Which) {
 function Tap-Text([string] $Text, [int] $Seconds, [string] $Which) {
     $deadline = [DateTime]::UtcNow.AddSeconds($Seconds)
     $idleError = $false
-    $noBounds = $false
+    $script:NodeWithoutBounds = $false
     do {
         $dump = (Invoke-Adb $Serial @('shell', 'uiautomator', 'dump', '/dev/tty') -KeepErr).Out
         if ($dump -match 'could not get idle state') { $idleError = $true }
         $b = Get-NodeBounds $dump $Text $Which
         if ($null -ne $b -and $b.Count -eq 4) {
             Invoke-Step @('shell', 'input', 'tap', [string][int](($b[0] + $b[2]) / 2), [string][int](($b[1] + $b[3]) / 2))
+            Start-Sleep -Milliseconds 400   # the field takes the focus before the next step types into it
             return
         }
-        if ($null -ne $b) { $noBounds = $true }
-        if ($dump -cmatch ('(?:text|content-desc)="' + [regex]::Escape($Text) + '"') -and $dump -notmatch 'bounds="') { $noBounds = $true }
         Start-Sleep -Milliseconds $pollMs
     } while ([DateTime]::UtcNow -lt $deadline)
+    $noBounds = $script:NodeWithoutBounds
     $why = if ($noBounds) { " (a node has that text but no bounds to tap)" } elseif ($idleError) { " (uiautomator said 'could not get idle state': the screen never went idle; wait for it to stop first)" } else { '' }
     throw "timeout after $Seconds s: no node with the text '$Text' to tap$why"
 }
