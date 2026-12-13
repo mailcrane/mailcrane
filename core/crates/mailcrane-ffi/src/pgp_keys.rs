@@ -445,6 +445,8 @@ pub fn pgp_test_keys_only() -> bool {
 /// sees what an import adds. Needs no passphrase and no key wrap.
 #[uniffi::export]
 pub fn pgp_preview_keys(data: Vec<u8>) -> Result<Vec<PgpKeyPreview>, PgpFailure> {
+    // The file may hold an unprotected secret key: zeroed when dropped, like the passphrase.
+    let data = Zeroizing::new(data);
     let keys = pgp::preview(&data).map_err(|e| logged("pgp_preview_keys", (&e).into()))?;
     Ok(keys
         .iter()
@@ -465,6 +467,8 @@ pub fn pgp_import_keys(
     data: Vec<u8>,
     passphrase: Option<Vec<u8>>,
 ) -> Result<Vec<ImportedKey>, PgpFailure> {
+    // The file may hold an unprotected secret key: zeroed when dropped, like the passphrase.
+    let data = Zeroizing::new(data);
     let passphrase = passphrase.map(Zeroizing::new);
     import_keys(
         installed().as_deref(),
