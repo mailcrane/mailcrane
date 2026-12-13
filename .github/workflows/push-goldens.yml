@@ -12,6 +12,12 @@
 # fleet's account and labelled fleet, and the PR's head is still the commit that
 # was recorded.
 #
+# It also refuses a PR that conflicts with main (#878): GitHub starts no CI on a conflicting PR, so a goldens
+# commit pushed to one could never get ci-ok (#873). The PR gets one note, "rebase on main first, then run
+# record-goldens again", and nothing is pushed. That check runs scripts/fleet/pr-mergeable.ps1 from main's
+# copy (a sparse checkout of main), before any PR code is checked out. The job's token can write PR comments
+# for that note; the push itself uses the roadmap app's token.
+#
 # A compare run (record-goldens.yml with compare=true, run name "Compare goldens",
 # #1081) records nothing, so it is skipped by name. The name is record-goldens.yml's
 # run-name: change both together. If they ever drift apart, the first step still
@@ -42,7 +48,8 @@ jobs:
     timeout-minutes: 10
     permissions:
       contents: read
-      pull-requests: read
+      # Read the PR, and post the one conflict note (#878).
+      pull-requests: write
       # The recorded run's artifact.
       actions: read
     env:
@@ -84,6 +91,27 @@ jobs:
           head="$(jq -r '.[0].headRefOid' <<< "$prs")"
           [ "$head" = "$SHA" ] || { echo "::error::the PR's head moved to ${head:0:7} since ${SHA:0:7} was recorded: record it again."; exit 1; }
           echo "number=$(jq -r '.[0].number' <<< "$prs")" >> "$GITHUB_OUTPUT"
+
+      # Main's copy of the fleet scripts, never the PR's: the conflict check below runs from it.
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        if: steps.art.outputs.found == 'true'
+        with:
+          ref: ${{ github.event.repository.default_branch }}
+          path: main-scripts
+          sparse-checkout: scripts/fleet
+          persist-credentials: false
+
+      - name: The PR can merge with main
+        if: steps.art.outputs.found == 'true'
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          PR: ${{ steps.pr.outputs.number }}
+        run: |
+          ./main-scripts/scripts/fleet/pr-mergeable.ps1 -Pr ([int]$env:PR) -Repo $env:REPO
+          if ($LASTEXITCODE -eq 1) { Write-Output "::error::The PR conflicts with main: rebase it first, then run record-goldens again."; exit 1 }
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
       - name: Get the roadmap app's token
         id: app
