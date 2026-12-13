@@ -2908,7 +2908,10 @@ class MessageViewModelTest {
             val opened = openedFiles(vm)
             assertEquals(1, opened.size)
             assertTrue(opened.single().exists())
-            assertFalse(vm.effects.items.value.any { it.value == MessageEffect.AttachmentCantOpen })
+            assertFalse(
+                vm.effects.items.value
+                    .any { it.value == MessageEffect.AttachmentCantOpen },
+            )
         }
 
     @Test
