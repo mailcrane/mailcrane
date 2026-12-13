@@ -868,6 +868,9 @@ function Life-Data([bool] $Board = $true) {
                         (Life-Issue 711 -Labels @('agent-ready') -LabelledAt '2026-11-29T08:00:00Z' -Assignees @('level-98')),
                         # Parked on purpose: not flagged.
                         (Life-Issue 712 -Labels @('agent-ready', 'post-1.0') -LabelledAt '2026-11-29T08:00:00Z'),
+                        # wontfix and duplicate hold it too (#1079: label-migrate keeps them while an issue carries one).
+                        (Life-Issue 713 -Labels @('agent-ready', 'wontfix') -LabelledAt '2026-11-29T08:00:00Z'),
+                        (Life-Issue 714 -Labels @('agent-ready', 'duplicate') -LabelledAt '2026-11-29T08:00:00Z'),
                         # Labelled 5 h ago (the issue is older): not yet.
                         (Life-Issue 705 -Labels @('agent-ready') -Created '2026-11-20T08:00:00Z' -LabelledAt '2026-11-29T15:00:00Z'),
                         # A bug, ready only 7 h: still listed before the older non-bugs.
