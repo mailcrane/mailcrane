@@ -114,6 +114,7 @@ For the tests: a Win32_Process-shaped JSON list, as seat-memory.ps1 takes (and -
 .PARAMETER NoBus
 Don't run bus-watchdog.ps1 (#883). Without it, a table sweep on this machine checks the Synapse bus, restarts
 it once when it's down, and prints a BUS row; it's never run with -Json, -Out json or in GitHub Actions.
+It also skips board-tasks.ps1 -Apply (#1205), which marks Synapse board tasks done when their PR merged.
 
 .PARAMETER NoDisk
 Don't run disk-watch.ps1 (#1067). Without it, a table sweep on this machine checks the free space on the
@@ -1527,6 +1528,12 @@ if (-not $NoBus -and -not $Json -and -not $env:GITHUB_ACTIONS) {
     $busCode = $LASTEXITCODE
     $busOut | ForEach-Object { Write-Output $_ }
     $busDown = $busCode -ne 0
+    # Board tasks (#1205): done for a merged PR or closed issue, the owner told once. Lines show only what changed or
+    # what it left (a PR closed unmerged, its issue open). Never with the bus down; a failure is one line.
+    if (-not $busDown) {
+        $btOut = & (Get-Process -Id $PID).Path -NoProfile -ExecutionPolicy Bypass -File (Join-Path $PSScriptRoot 'board-tasks.ps1') -Apply
+        $btOut | ForEach-Object { Write-Output $_ }
+    }
 }
 # The disk (#1067): DISK LOW under 50 GB, a sweep started by itself under 30 GB, DISK CRITICAL under 10 GB.
 $diskLow = $false
