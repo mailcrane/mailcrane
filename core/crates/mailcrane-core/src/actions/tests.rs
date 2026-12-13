@@ -1755,12 +1755,13 @@ async fn a_renumber_after_a_move_that_never_copied_drops_it_as_before() {
     let events = Events::default();
     act(&s, 1, Action::Archive, &events);
     // Login (three commands), SELECT, the SELECT of Archive and of INBOX
-    // again that record Archive's UIDNEXT, then a drop at the UID COPY.
+    // again that record Archive's UIDNEXT answered, then a drop at the
+    // UID COPY.
     let flaky = FakeImap::builder()
         .mailbox(imap.mailbox().clone())
         .user(USER, PASSWORD)
         .quirk(Quirk::NoMove)
-        .fault(Fault::DropAfterCommands(7))
+        .fault(Fault::DropAfterCommands(6))
         .start()
         .await
         .expect("starts");
@@ -1796,7 +1797,7 @@ async fn an_older_copy_or_one_of_another_size_is_not_taken_after_a_renumber() {
         .mailbox(imap.mailbox().clone())
         .user(USER, PASSWORD)
         .quirk(Quirk::NoMove)
-        .fault(Fault::DropAfterCommands(7))
+        .fault(Fault::DropAfterCommands(6))
         .start()
         .await
         .expect("starts");
@@ -1838,11 +1839,11 @@ async fn a_renumbered_destination_keeps_the_source_after_a_renumber() {
     assert_eq!(s.store.count_pending_ops(s.account).expect("count"), 0);
 }
 
-/// #2204 (#1924): the search of Archive gets no answer. Whether the COPY
-/// ran is unknown, so the op is kept and the folder not reset; the next
-/// replay finds the copy.
+/// #2204 (#2197): the search of Archive gets an answer that can't be read.
+/// Whether the COPY ran is unknown, so the op is kept and the folder not
+/// reset; the next replay finds the copy.
 #[tokio::test]
-async fn a_renumber_with_no_answer_from_the_destination_keeps_the_move() {
+async fn a_renumber_with_an_unreadable_destination_search_keeps_the_move() {
     let (imap, s, events) = archive_with_lost_copy_reply().await;
     renumber_inbox_keeping_archive(&imap, &s, &[3, 1, 2]).await;
 
@@ -1850,7 +1851,7 @@ async fn a_renumber_with_no_answer_from_the_destination_keeps_the_move() {
         &imap,
         &s,
         &events,
-        Fault::SearchWithoutAnswerOnce("HEADER MESSAGE-ID".into()),
+        Fault::EsearchUnreadableOnce("HEADER MESSAGE-ID".into()),
     )
     .await;
     assert_eq!((second.remaining, second.failed), (1, 0));
