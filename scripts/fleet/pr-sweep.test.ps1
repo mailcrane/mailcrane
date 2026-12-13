@@ -1206,9 +1206,9 @@ function Sw-Pr([int] $N, [object[]] $Comments = @(), [string[]] $Labels = @('fle
         labels = @{ nodes = @($Labels | ForEach-Object { @{ name = $_ } }) }; comments = @{ nodes = @($Comments) } }
 }
 function Sw-Data([object[]] $Prs) { @{ data = @{ repository = @{ pullRequests = @{ nodes = @($Prs) } } } } | ConvertTo-Json -Depth 20 | ConvertFrom-Json }
-function Sw-Row([int] $N, [string] $Waiting, [bool] $Cleared = $false, $ClearedAt = $null, $GreenAt = $null, $ReadyAt = $null, [string] $ReadySource = 'ready', $PushedAt = $null, $FindingsAt = $null, [string] $Flags = '') {
+function Sw-Row([int] $N, [string] $Waiting, [bool] $Cleared = $false, $ClearedAt = $null, $GreenAt = $null, $ReadyAt = $null, [string] $ReadySource = 'ready', $PushedAt = $null, $FindingsAt = $null, [string] $Flags = '', $ReviewAnsweredAt = $null) {
     [pscustomobject]@{ PR = $N; Waiting = $Waiting; Cleared = $Cleared; ClearedAt = $ClearedAt; GreenAt = $GreenAt; ReadyAt = $ReadyAt
-        ReadySource = $ReadySource; PushedAt = $PushedAt; FindingsAt = $FindingsAt; Flags = $Flags }
+        ReadySource = $ReadySource; PushedAt = $PushedAt; FindingsAt = $FindingsAt; Flags = $Flags; ReviewAnsweredAt = $ReviewAnsweredAt }
 }
 $minAgo = { param([int] $Min) $sNow.AddMinutes(-$Min) }
 
@@ -1216,12 +1216,13 @@ $minAgo = { param([int] $Min) $sNow.AddMinutes(-$Min) }
 $qbData = Sw-Data @((Sw-Pr 2201 @(Qb-Note)), (Sw-Pr 2202 @(Qb-Note -Head 'fff1234def5678abc1234def5678abc1234def56')),
     (Sw-Pr 2203 @(Qb-Note -Type 'User' -Login 'stranger')), (Sw-Pr 2204 @(Qb-Note) -Queue @{ state = 'QUEUED' }),
     (Sw-Pr 2205), (Sw-Pr 2206 @(Qb-Note -Type 'User' -Login 'fleet-account')), (Sw-Pr 2207 @(Qb-Note) -Labels @('fleet', 'hold')),
-    (Sw-Pr 2208 @(Qb-Note -Reason 'merge.ps1 refused it: @someone | pipes')))
+    (Sw-Pr 2208 @(Qb-Note -Reason 'merge.ps1 refused it: @someone | pipes')), (Sw-Pr 2209 @(Qb-Note)), (Sw-Pr 2210 @(Qb-Note -At '2026-12-13T11:51:00Z')))
 $qbRows = @((Sw-Row 2201 'owner' $true), (Sw-Row 2202 'owner' $true), (Sw-Row 2203 'owner' $true), (Sw-Row 2204 'queue' $true),
-    (Sw-Row 2205 'owner' $true), (Sw-Row 2206 'owner' $true), (Sw-Row 2207 'owner' $true), (Sw-Row 2208 'owner' $true))
+    (Sw-Row 2205 'owner' $true), (Sw-Row 2206 'owner' $true), (Sw-Row 2207 'owner' $true), (Sw-Row 2208 'lead' $true),
+    (Sw-Row 2209 'QA' $true), (Sw-Row 2210 'lead' $true))
 $qb = @(Get-QueueBlockedRows $qbData $qbRows $sNow @{ 2201 = 'dev2' } 'fleet-account')
 function QbRow([int] $N) { $qb | Where-Object { $_.Ref -eq "#$N" } }
-Check ((QbRow 2201).Flag -eq 'QUEUE BLOCKED' -and (QbRow 2201).Detail -match 'the ci-ok check is not green on the head\.' -and (QbRow 2201).Detail -match 'Owner: mailbot\.dev2' -and (QbRow 2201).Detail -match '30 min ago' -and (QbRow 2201).Detail -match 'cleared at abc1234') "QUEUE BLOCKED names the note's reason, the owner and the age (got '$((QbRow 2201).Detail)')"
+Check ((QbRow 2201).Flag -eq 'QUEUE BLOCKED' -and (QbRow 2201).Detail -match 'the ci-ok check is not green on the head\.' -and (QbRow 2201).Detail -match 'Owner: mailbot\.dev2' -and (QbRow 2201).Detail -match '30 min after' -and (QbRow 2201).Detail -match 'cleared at abc1234') "QUEUE BLOCKED names the note's reason, the owner and the age (got '$((QbRow 2201).Detail)')"
 Check (-not (QbRow 2202)) 'QUEUE BLOCKED: a note on an older head is not the current head''s'
 Check (-not (QbRow 2203)) 'QUEUE BLOCKED: a note from someone else (not an app or the fleet account) is ignored (rule 96)'
 Check (-not (QbRow 2204)) 'QUEUE BLOCKED: a queued PR has no row'
@@ -1229,16 +1230,21 @@ Check (-not (QbRow 2205)) 'QUEUE BLOCKED: no note, no row'
 Check ((QbRow 2206) -and (QbRow 2206).Detail -match 'Owner: lead') "QUEUE BLOCKED: the fleet account's note counts; no seat means lead (got '$((QbRow 2206).Detail)')"
 Check (-not (QbRow 2207)) 'QUEUE BLOCKED: a held PR has no row'
 Check ((QbRow 2208).Detail -notmatch '@' -and (QbRow 2208).Detail -notmatch '\|') "QUEUE BLOCKED: the reason loses @ and | (got '$((QbRow 2208).Detail)')"
+Check (-not (QbRow 2209)) 'QUEUE BLOCKED: a head waiting on QA (refused for that) has no row'
+Check (-not (QbRow 2210)) 'QUEUE BLOCKED: none 9 min after the note (auto-queue tries again first)'
 Check ($qb.Count -eq 3) "QUEUE BLOCKED: three rows (got $($qb.Count))"
 
 # STAGE-WAIT review: 90 min ready with no review; 89 min none; from the later of ready and green.
 $swData = Sw-Data @(2211..2240 | ForEach-Object { Sw-Pr $_ })
 $sw = { param($Rows, $Existing = @(), $Seat = @{}) @(Get-StageWaitRows $swData $Rows $sNow $Seat $Existing) }
 $swr = @(& $sw @((Sw-Row 2211 'review' -ReadyAt (& $minAgo 90) -GreenAt (& $minAgo 95))))
-Check ($swr.Count -eq 1 -and $swr[0].Flag -eq 'STAGE-WAIT' -and $swr[0].Detail -match '^review: ready 90 min' -and $swr[0].Detail -match 'Owner: mailbot\.review') "STAGE-WAIT review at 90 min (got '$($swr.Detail)')"
+Check ($swr.Count -eq 1 -and $swr[0].Flag -eq 'STAGE-WAIT' -and $swr[0].Detail -match '^review: waiting 90 min' -and $swr[0].Detail -match 'Owner: mailbot\.review') "STAGE-WAIT review at 90 min (got '$($swr.Detail)')"
 Check ((& $sw @((Sw-Row 2211 'review' -ReadyAt (& $minAgo 89) -GreenAt (& $minAgo 95)))).Count -eq 0) 'STAGE-WAIT review: none at 89 min'
 Check ((& $sw @((Sw-Row 2211 'review' -ReadyAt (& $minAgo 120) -GreenAt (& $minAgo 89)))).Count -eq 0) 'STAGE-WAIT review counts from the later green ci-ok'
 $swr = @(& $sw @((Sw-Row 2212 'review' -ReadyAt (& $minAgo 100) -ReadySource 'opened')))
+Check ((& $sw @((Sw-Row 2219 'review' -ReadyAt (& $minAgo 200) -ReviewAnsweredAt (& $minAgo 10)))).Count -eq 0) 'STAGE-WAIT review counts from findings answered without a push'
+$ans = @(& $sw @((Sw-Row 2219 'review' -ReadyAt (& $minAgo 200) -ReviewAnsweredAt (& $minAgo 95))))
+Check ($ans.Count -eq 1 -and $ans[0].Detail -match '^review: waiting 95 min since its findings were answered') "STAGE-WAIT review says it counts from the answer (got '$($ans.Detail)')"
 Check ($swr.Count -eq 1 -and $swr[0].Detail -match '\(since opened\)') "STAGE-WAIT review says when it counts from opening (got '$($swr.Detail)')"
 
 # queue: cleared 60 min and not queued; the owner from Waiting.
@@ -1276,6 +1282,8 @@ $swPr2 = New-Pr 2231; $swPr2.createdAt = '2026-11-28T16:00:00Z'
 $swRow2 = (Find-Rows @($swPr2)).Rows | Where-Object { $_.PR -eq 2231 }
 Check ($swRow2.ReadySource -eq 'opened') "Get-SweepRows falls back to the opening time (got $($swRow2.ReadySource))"
 $fRow = (Find-Rows @((New-Pr 2232 -Head $oldHead)) $onOld).Rows | Where-Object { $_.PR -eq 2232 }
+$aRow = (Find-Rows @((New-Pr 2233)) { param($pr) @{ AnsweredAt = [datetime]'2026-11-28T19:20:00Z' } }).Rows | Where-Object { $_.PR -eq 2233 }
+Check ($aRow.Waiting -eq 'review' -and ([datetime]$aRow.ReviewAnsweredAt).ToUniversalTime() -eq [datetime]::Parse('2026-11-28T19:20:00Z').ToUniversalTime()) "Get-SweepRows: review's findings answered without a push are review's turn, from the answer (got $($aRow.Waiting) $($aRow.ReviewAnsweredAt))"
 Check ($fRow.Waiting -eq 'owner (findings)' -and ([datetime]$fRow.FindingsAt).ToUniversalTime() -eq [datetime]::Parse('2026-11-28T19:05:00Z').ToUniversalTime()) "Get-SweepRows keeps the findings time (got $($fRow.FindingsAt))"
 
 # End to end: a fixture sweep prints both rows and fails, and -Out json has them in alerts; the cleared PR
@@ -1293,7 +1301,7 @@ try {
     Check ($swTable -match 'QUEUE BLOCKED' -and $swTable -match 'STAGE-WAIT') "the table prints both rows: $swTable"
     $swAlerts = @(($swJson | ConvertFrom-Json).alerts)
     Check (@($swAlerts | Where-Object { $_.Flag -eq 'QUEUE BLOCKED' -and $_.Ref -eq '#2240' }).Count -eq 1) "the sweep's json has the QUEUE BLOCKED row: $swJson"
-    Check (@($swAlerts | Where-Object { $_.Flag -eq 'STAGE-WAIT' -and $_.Ref -eq '#2241' -and $_.Detail -match '^review: ready 120 min' }).Count -eq 1) "the sweep's json has the STAGE-WAIT review row: $swJson"
+    Check (@($swAlerts | Where-Object { $_.Flag -eq 'STAGE-WAIT' -and $_.Ref -eq '#2241' -and $_.Detail -match '^review: waiting 120 min' }).Count -eq 1) "the sweep's json has the STAGE-WAIT review row: $swJson"
     Check (@($swAlerts | Where-Object { $_.Ref -eq '#2240' }).Count -eq 1) 'one row for the blocked PR, not a STAGE-WAIT queue row too'
     Check ($swExit -eq 1) "the rows fail the sweep (exit $swExit)"
 } finally { Remove-Item -Recurse -Force -LiteralPath $swDir -ErrorAction SilentlyContinue }
