@@ -54,7 +54,7 @@ A pull request runs only the jobs its files need (the `changes` job decides, #53
 | Job | Runs on | Checks |
 |---|---|---|
 | `lint` | Ubuntu | The design check and the release-notes script tests, fmt, clippy and xtask's lints (release guard, string placeholders), `cargo deny` and the open-source licences check (cargo-about; after changing Rust dependencies run `cargo xtask licences` and commit the result). |
-| `test` | Ubuntu | The core's tests. |
+| `test (1/3)`, `test (2/3)`, `test (3/3)` | Ubuntu | The core's tests in three shards (`--strict --only test` with `MAILCRANE_TEST_PARTITION=m/3`, nextest's `--partition hash:m/3`); the third also runs the doctests and the fixture tests (#2045). |
 | `android-lint` | Ubuntu | ktlint, then Android lint. |
 | `android-test` | Ubuntu | The app's unit tests. |
 | `android-apk` | Ubuntu | The debug build (the core cross-compiled for arm64-v8a and x86_64), the free-dependencies check, and a check that the APK packages the debug core. In the merge queue, on `main` and in a run started by hand, also the release build and a check that each APK packages its own core (`--only android-release`, #1542): a pull request skips it, so a release-only failure (an R8 rule, say) first shows in the queue. To check one earlier, run `cargo xtask ci --only android-release` locally, or `gh workflow run ci.yml --ref <branch>` if you can start workflows on the repository. The debug APK is uploaded as the `android-debug-apk` artifact for 7 days, so you can install it with `adb install` without building. |
