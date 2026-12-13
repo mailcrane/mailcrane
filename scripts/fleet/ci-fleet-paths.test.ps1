@@ -58,12 +58,24 @@ foreach ($t in Get-ChildItem -LiteralPath $PSScriptRoot -Filter '*.test.ps1') {
     foreach ($v in $roots) {
         foreach ($x in [regex]::Matches($text, "Join-Path \`$$v '([^']+)'")) { $found += $x.Groups[1].Value }
     }
+    # `git ls-files '<path>'` lists a tracked folder, from anywhere in the tree.
+    foreach ($x in [regex]::Matches($text, "ls-files '([^']+)'")) { $found += $x.Groups[1].Value }
+    # A one-level `'..\<name>'` is scripts/<name>, when that is a real file (qa-shots uses `'..\outside'` as a bad input).
+    foreach ($x in [regex]::Matches($text, "'\.\.[\\/]([^.'\\/][^']*)'")) {
+        if (Test-Path -LiteralPath (Join-Path $PSScriptRoot "..\$($x.Groups[1].Value)")) { $found += "scripts/$($x.Groups[1].Value)" }
+    }
     foreach ($f in $found) {
         $rel = ($f -replace '\\', '/').Trim('/')
         if ($rel -eq 'scripts/fleet' -or $rel.StartsWith('scripts/fleet/')) { continue }
         if (-not $paths.ContainsKey($rel)) { $paths[$rel] = @() }
         $paths[$rel] += $t.Name
     }
+}
+# Reads the scan can't see: a path joined from a variable (qa-batch.test.ps1 reads each flow file
+# screens.json names, under android/maestro/flows, and checks its rules against android/app/src/main).
+foreach ($rel in 'android/maestro/flows', 'android/app/src/main') {
+    if (-not $paths.ContainsKey($rel)) { $paths[$rel] = @() }
+    $paths[$rel] += 'qa-batch.test.ps1 (listed here by hand)'
 }
 Check ($paths.Count -ge 4) "the scan found the paths the fleet tests read (got $($paths.Count): $($paths.Keys -join ', '))"
 foreach ($rel in ($paths.Keys | Sort-Object)) {

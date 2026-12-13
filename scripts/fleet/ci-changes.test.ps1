@@ -94,12 +94,22 @@ $agentMd = New-Commit 'a role file' @{ '.claude/agents/mailcrane-dev.md' = "b`n"
 $boardSync = New-Commit 'board-sync.yml' @{ '.github/workflows/board-sync.yml' = "b`n" }
 $agentsMd = New-Commit 'AGENTS.md' @{ 'AGENTS.md' = "b`n" }
 $readme = New-Commit 'README.md' @{ 'README.md' = "b`n" }
-$changelog = New-Commit 'a changelog fragment' @{ 'docs/changelog.d/1234.fix.md' = "Mentions fleet.md#rules-for-every-seat in prose.`n" }
+$changelog = New-Commit 'a changelog fragment' @{ 'docs/changelog.d/1234.fix.md' = "Fixed a thing.`n" }
+# fleet-sections.test.ps1 reads every .md under docs, fragments too, so a linked fragment runs fleet.
+$changelogLinked = New-Commit 'a changelog fragment with a link' @{ 'docs/changelog.d/1235.fix.md' = "See fleet.md#rules-for-every-seat.`n" }
 $arch = New-Commit 'docs/architecture.md' @{ 'docs/architecture.md' = "No link to the fleet doc here.`n" }
 $linked = New-Commit 'a doc that links to fleet.md#' @{ 'docs/guide.md' = "See [rules](fleet.md#rules-for-every-seat).`n" }
 $linkedSh = New-Commit 'a script that links to fleet.md#' @{ 'scripts/helper.sh' = "# see docs/fleet.md#rules-for-every-seat`n" }
 $plainSh = New-Commit 'a script with no fleet link' @{ 'scripts/other.sh' = "echo hi`n" }
 $maestro = New-Commit 'the maestro screens map' @{ 'android/maestro/screens.json' = "{}`n" }
+# qa-batch.test.ps1 lists android/app/src/main (git ls-files) and checks the Maestro flow files exist: a file
+# added or edited under src/main is fine, one deleted or renamed away is not; any maestro change counts.
+$srcAdded = New-Commit 'a file under src/main' @{ 'android/app/src/main/K.kt' = "a`n" }
+$srcEdited = New-Commit 'edit it' @{ 'android/app/src/main/K.kt' = "b`n" }
+$flow = New-Commit 'a maestro flow' @{ 'android/maestro/flows/open.yaml' = "b`n" }
+Invoke-Git @('rm', '-q', 'android/app/src/main/K.kt') | Out-Null
+Invoke-Git @('commit', '-q', '-m', 'delete it') | Out-Null
+$srcDeleted = Invoke-Git @('rev-parse', 'HEAD')
 # A doc with a link, then moved out of docs/: --no-renames lists the old path, absent at HEAD.
 Invoke-Git @('mv', 'docs/guide.md', 'website/guide.md') | Out-Null
 $moved = Invoke-Git @('commit', '-q', '-m', 'move the linked doc out of docs/') | Out-Null
@@ -220,6 +230,11 @@ foreach ($c in @(
         @('a docs file that links to fleet.md#rules-for-every-seat', $linked, $fleetOnly),
         @('a docs file with no fleet.md#', $arch, $none),
         @('a changelog fragment', $changelog, $none),
+        @('a changelog fragment that links to fleet.md#', $changelogLinked, $fleetOnly),
+        @('a file added under android/app/src/main', $srcAdded, 'lint=true linux=true apk=true windows=false fleet=false actionlint=false'),
+        @('an edit under android/app/src/main', $srcEdited, 'lint=true linux=true apk=true windows=false fleet=false actionlint=false'),
+        @('a Maestro flow', $flow, 'lint=true linux=true apk=true windows=false fleet=true actionlint=false'),
+        @('a file deleted under android/app/src/main', $srcDeleted, 'lint=true linux=true apk=true windows=false fleet=true actionlint=false'),
         @('a script outside scripts/fleet that links to fleet.md#', $linkedSh, 'lint=true linux=true apk=true windows=true fleet=true actionlint=false'),
         @('a script outside scripts/fleet with no link', $plainSh, 'lint=true linux=true apk=true windows=true fleet=false actionlint=false'),
         @('android/maestro/screens.json', $maestro, 'lint=true linux=true apk=true windows=false fleet=true actionlint=false'),

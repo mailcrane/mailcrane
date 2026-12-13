@@ -61,9 +61,10 @@
 #   fleet (scripts/fleet/**, .claude/**, the PR and issue templates)
 #            lint, and fleet when scripts/fleet changed
 #   files a fleet test reads (#1990): docs/fleet.md, .claude/**, every .github/workflows/**
-#            file, AGENTS.md, CONTRIBUTING.md, README.md, android/maestro/screens.json, and any
-#            other docs/** or scripts/** .md/.ps1/.sh/.yml file that links to fleet.md#<anchor>
-#            also run fleet; other docs (changelog fragments) don't
+#            file, AGENTS.md, CONTRIBUTING.md, README.md, android/maestro/**, a file deleted or
+#            renamed under android/app/src/main, and any other docs/** (changelog fragments too)
+#            or scripts/** .md/.ps1/.sh/.yml file that links to fleet.md#<anchor> also run
+#            fleet; other docs don't
 #   android/**   lint, test, android-lint, android-test, android-apk
 #   .github/workflows/ci.yml, .github/actions/**   every job, and actionlint
 #   another .github/workflows/** file, .github/actionlint.yaml
@@ -267,13 +268,18 @@ jobs:
                 "") ;;
                 docs/dev-mail.md) other=true; if links_fleet "$f"; then fleet_reads=true; fi ;;
                 docs/fleet.md) fleet_reads=true ;;
-                # A fragment may mention fleet.md# in prose: it is never checked.
-                docs/changelog.d/*) ;;
-                # Other docs run the fleet tests only when they link to fleet.md#<anchor>, so the
-                # changelog fragments and ordinary docs still skip them (#1990).
+                # Other docs, changelog fragments too (fleet-sections.test.ps1 reads every .md under
+                # docs), run the fleet tests only when they link to fleet.md#<anchor> (#1990).
                 docs/*) if links_fleet "$f"; then fleet_reads=true; fi ;;
                 website/*) ;;
-                android/maestro/screens.json) android=true; fleet_reads=true ;;
+                # qa-batch.test.ps1 reads screens.json and each flow file it names.
+                android/maestro/*) android=true; fleet_reads=true ;;
+                # It also lists the tracked files here (git ls-files) to check screens.json's path
+                # rules: a file deleted or renamed away (not at HEAD) can break a rule.
+                android/app/src/main/*)
+                  android=true
+                  if ! git cat-file -e "HEAD:$f" 2>/dev/null; then fleet_reads=true; fi
+                  ;;
                 android/*) android=true ;;
                 core/* | Cargo.* | rust-toolchain* | .cargo/*) core=true ;;
                 # actionlint's canary: only the actionlint job reads it (#1201 review).
