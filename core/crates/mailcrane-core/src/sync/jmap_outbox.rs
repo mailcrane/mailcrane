@@ -171,21 +171,42 @@ impl JmapSyncer<'_> {
             Ok(emails) => emails,
             Err(e) => return unanswered(e),
         };
+        // A `$draft` copy is the imported one not yet submitted (RFC 8621
+        // §4.1.1), in Sent when Drafts and Sent are one mailbox: not sent.
+        let in_sent: Vec<_> = emails
+            .iter()
+            .filter(|e| {
+                e.mailbox_ids.iter().any(|m| m == sent)
+                    && !e.keywords.iter().any(|k| k.eq_ignore_ascii_case("$draft"))
+            })
+            .collect();
         // The server decides what matches the `header` condition (RFC 8621
         // §4.4.1), so only an email whose own Message-ID is this one counts
-        // (#2198 review). A `$draft` copy is the imported one not yet
-        // submitted (RFC 8621 §4.1.1), in Sent when Drafts and Sent are one
-        // mailbox: not sent.
-        let sent_copy = emails.iter().any(|e| {
-            e.message_id.as_deref() == Some(id)
-                && e.mailbox_ids.iter().any(|m| m == sent)
-                && !e.keywords.iter().any(|k| k.eq_ignore_ascii_case("$draft"))
-        });
-        if sent_copy {
+        // (#2198 review). One whose Message-ID the server couldn't parse
+        // (`null`, RFC 8621 §4.1.2.3) may be it: no answer.
+        if in_sent.iter().any(|e| {
+            e.message_id
+                .as_deref()
+                .is_some_and(|m| same_message_id(m, id))
+        }) {
             Answer::InSent
+        } else if in_sent.iter().any(|e| e.message_id.is_none()) {
+            Answer::Unanswered
         } else {
             Answer::NotInSent
         }
+    }
+}
+
+/// Whether two Message-IDs (without angle brackets) name the same message:
+/// the part after the last `@` is a domain, compared without regard to case
+/// (RFC 5322 §3.6.4, RFC 5321 §2.4), the part before it exactly.
+fn same_message_id(a: &str, b: &str) -> bool {
+    match (a.rsplit_once('@'), b.rsplit_once('@')) {
+        (Some((local_a, domain_a)), Some((local_b, domain_b))) => {
+            local_a == local_b && domain_a.eq_ignore_ascii_case(domain_b)
+        }
+        _ => a == b,
     }
 }
 
@@ -206,5 +227,19 @@ fn unanswered(error: JmapError) -> Answer {
         // A dropped connection, a timeout, a 5xx, a refused sign-in: the
         // server can't answer the rest.
         _ => Answer::Unreachable,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::same_message_id;
+
+    #[test]
+    fn a_message_id_s_domain_is_compared_without_case() {
+        assert!(same_message_id("abc@Example.ORG", "abc@example.org"));
+        assert!(!same_message_id("ABC@example.org", "abc@example.org"));
+        assert!(!same_message_id("abc@example.org", "abc@example.net"));
+        assert!(same_message_id("no-at-sign", "no-at-sign"));
+        assert!(!same_message_id("no-at-sign", "No-at-sign"));
     }
 }
