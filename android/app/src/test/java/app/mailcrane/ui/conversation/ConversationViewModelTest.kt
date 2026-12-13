@@ -842,10 +842,11 @@ class ConversationViewModelTest {
     fun aTrashConversationShowsItsTrashMessages() =
         runTest {
             val inTrash = (1L..3L).map { threadMessage(it, TRASH) }
-            val core = FakeThreadCore().apply {
-                thread = emptyList()
-                inFolder = mapOf(TRASH to inTrash)
-            }
+            val core =
+                FakeThreadCore().apply {
+                    thread = emptyList()
+                    inFolder = mapOf(TRASH to inTrash)
+                }
             val vm = ConversationViewModel(core, FakeAppSettings(), THREAD, TestUndoClock(), originFolderId = TRASH)
             assertEquals(inTrash, vm.messages.value)
             core.events.tryEmit(CoreEvent.MessagesChanged(TRASH))
@@ -857,10 +858,11 @@ class ConversationViewModelTest {
     fun aSpamConversationShowsItsSpamMessages() =
         runTest {
             val inSpam = (1L..3L).map { threadMessage(it, SPAM) }
-            val core = FakeThreadCore().apply {
-                thread = emptyList()
-                inFolder = mapOf(SPAM to inSpam)
-            }
+            val core =
+                FakeThreadCore().apply {
+                    thread = emptyList()
+                    inFolder = mapOf(SPAM to inSpam)
+                }
             val vm = ConversationViewModel(core, FakeAppSettings(), THREAD, TestUndoClock(), originFolderId = SPAM)
             assertEquals(inSpam, vm.messages.value)
         }
@@ -879,11 +881,12 @@ class ConversationViewModelTest {
     @Test
     fun deletingTheLastTrashMessageEmptiesTheConversation() =
         runTest {
-            val core = FakeThreadCore().apply {
-                thread = emptyList()
-                inFolder = mapOf(TRASH to listOf(threadMessage(4, TRASH)))
-                deleteRemoves = true
-            }
+            val core =
+                FakeThreadCore().apply {
+                    thread = emptyList()
+                    inFolder = mapOf(TRASH to listOf(threadMessage(4, TRASH)))
+                    deleteRemoves = true
+                }
             val vm = ConversationViewModel(core, FakeAppSettings(), THREAD, TestUndoClock(), originFolderId = TRASH)
             assertEquals(listOf(threadMessage(4, TRASH)), vm.messages.value)
             vm.swipe(threadMessage(4, TRASH), SwipeAction.DELETE)
