@@ -52,33 +52,17 @@ Each run puts right anything a missed event or a hand edit left wrong.
 
 The app board also has **Group** (a batch handed out together), **Phase** (M3 to M8, post-1.0) and **Priority** (P1 to P4). The fleet board has only Status and Seat.
 
-## Setting up the views (once, by hand)
+## The views
 
-GitHub can't create or change a board's views through its API, so these steps are by hand, in a web browser, signed in as an organisation owner. Do them on **each** board. This page describes where to click in words; there are no screenshots.
+The three views below are made by `.github/workflows/board-views.yml` (#1063), on both boards, every Monday and on request (Actions, **Board views**, **Run workflow**). It lists each board's views and creates only the ones whose name is missing, through GitHub's REST endpoint for new views, so a run with all three present writes nothing, and a view you changed by hand is never touched. It needs no click from you. The endpoint takes the layout, the filter, the "column by" field and the sort, so nothing is left to set in the browser. A view it can't build (the board lacks the Seat field, say) is reported in the run's log, not made half done.
 
-**1. "Board": columns by Status**
+- **Board**: a board layout, columns by **Status**.
+- **By seat**: a board layout, columns by **Seat**, filter `-status:Done`, so only open work shows.
+- **Ready queue**: a table, filter `status:Ready`, sorted by **Milestone**.
 
-1. Open the board. Click the first view's tab name (often "View 1"), then **Rename** in its menu, and type `Board`.
-2. Open the view's menu (the **▾** next to its name). Under **Layout**, choose **Board**.
-3. In the same menu, under **Column by**, choose **Status**.
-4. Click **Save** (top right of the view).
+To change one, change it in the browser: the workflow keeps your version. To have the workflow rebuild one, delete it and run the workflow. To run it from a terminal, `scripts/fleet/board-setup.ps1 -DryRun` says what it would create; without `-DryRun` it needs a sign-in with the `project` scope.
 
-**2. "By seat": columns by Seat**
-
-1. Click **+ New view** (next to the view tabs).
-2. Open its menu. Under **Layout**, choose **Board**, not Table, so each seat gets a column.
-3. Under **Column by**, choose **Seat**.
-4. In the filter bar at the top, type `-status:Done`, so only open work shows.
-5. Rename the view `By seat`, then click **Save**.
-
-**3. "Ready queue": what can be started next**
-
-1. Click **+ New view**. Leave the layout as **Table**.
-2. In the filter bar, type `status:Ready`.
-3. Open the view's menu, choose **Sort by**, and pick **Milestone**.
-4. Rename the view `Ready queue`, then click **Save**.
-
-**4. Hide Done items after 7 days**
+**Hide Done items after 7 days (by hand)**
 
 1. Open the board's **⋯** menu (top right), then **Workflows**.
 2. Choose **Auto-archive items**. Set its filter to `is:closed updated:<@today-7d`, then **Save and turn on workflow**.
