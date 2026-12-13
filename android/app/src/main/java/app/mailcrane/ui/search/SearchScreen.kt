@@ -488,20 +488,26 @@ class SearchViewModel
                     var shorter = false
                     _state.update {
                         shorter = false
+                        // The rows listed now with these matches, the last answer's left out: a page added while
+                        // this was merged stays (#2135 self-review).
+                        val listed = it.results.orEmpty().filter { r -> r.id !in it.serverIds }
+                        val intoListed = { mergeResults(listed, matches) }
                         when {
                             // Another folder shown while this was merged: its own search shows, not this answer
                             // for the last folder (#1390 review).
                             folder != folderId -> it
                             // Only for the query it was asked for (#808).
                             it.query.trim() != query -> it.copy(searchingServer = false)
-                            // A page was added while this read the local results (#2135): its rows stay, and the
-                            // local search reads them all again, with these server matches.
+                            // A page was added while this read the local results (#2135): its rows stay, with these
+                            // matches, and the local search reads them all again, so a failed read still lists the
+                            // matches (#2135 self-review).
                             localFound != null && it.resultsQuery == query && it.localRead > localFound.asked -> {
                                 shorter = true
                                 it.copy(
                                     searchingServer = false,
                                     serverSearched = found.asked,
                                     serverIds = ids,
+                                    results = intoListed(),
                                     unsearched = unsearched,
                                     indexing = indexing,
                                 )
@@ -512,7 +518,10 @@ class SearchViewModel
                                         searchingServer = false,
                                         serverSearched = found.asked,
                                         serverIds = ids,
-                                        results = results,
+                                        // A failed local read merges into the rows listed now, not those listed
+                                        // when this began.
+                                        results =
+                                            if (local == null && it.resultsQuery == query) intoListed() else results,
                                         drafts = drafts.orEmpty(),
                                         resultsQuery = query,
                                         failed = drafts == null || (if (local == null) it.failed else false),

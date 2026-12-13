@@ -91,6 +91,9 @@ private class FakeSearch : MailboxCore {
     /** When set, the first page waits for it (#2135 self-review). */
     var firstPageGate: CompletableDeferred<Unit>? = null
 
+    /** When set, the first page fails (#2135 self-review). */
+    var firstPageFails = false
+
     /** When set, a page after the first fails (#2135). */
     var laterPagesFail = false
 
@@ -102,6 +105,7 @@ private class FakeSearch : MailboxCore {
     ): List<MessageSummary> {
         pagesRead += offset
         if (offset == 0) firstPageGate?.await()
+        if (offset == 0 && firstPageFails) throw SyncFailure.Failed(SyncErrorKind.STORAGE)
         if (offset > 0) {
             pageGate?.await()
             if (laterPagesFail) throw SyncFailure.Failed(SyncErrorKind.STORAGE)
@@ -158,6 +162,9 @@ private class FakeSearch : MailboxCore {
 
     var matchesReadAgain = 0
 
+    /** When set, the next read of the server's matches waits for it (#2135 self-review). */
+    var matchesGate: CompletableDeferred<Unit>? = null
+
     /** Server matches the query's filters no longer keep (read with `is:unread`, say). */
     var filteredOut = setOf<Long>()
 
@@ -171,6 +178,7 @@ private class FakeSearch : MailboxCore {
         shownIds: List<Long>,
     ): List<MessageSummary> {
         matchesReadAgain++
+        matchesGate?.also { matchesGate = null }?.await()
         return messageIds
             .filter { it !in gone && it !in filteredOut && copyOf[it] !in shownIds }
             .mapNotNull { stored[it] }
@@ -1562,6 +1570,60 @@ class SearchViewModelTest {
         gate.complete(Unit)
         scheduler.runCurrent()
         assertEquals(all.take(400).map { it.id }, vm.shownIds())
+        assertEquals(400, vm.state.value.localRead)
+    }
+
+    /** A server search for "lun" over 500 local matches, its answer held while the next page is added. */
+    private fun serverAnswerHeldWhileAPageIsAdded(core: FakeSearch): SearchViewModel {
+        val all = matches(500)
+        val stored = summary(5_000, date = 2_000_000L)
+        core.local = mapOf("lun" to all)
+        core.afterServer = mapOf("lun" to listOf(stored) + all)
+        core.server = mapOf("lun" to listOf(stored))
+        val vm = SearchViewModel(core, FakeAppSettings(), 1, 7)
+        scheduler.runCurrent()
+        vm.searched("lun")
+        assertEquals(200, vm.shownIds()?.size)
+        return vm
+    }
+
+    @Test
+    fun theServersMatchesStayListedWhenTheReadAfterAPageAddedFails() {
+        // #2135 self-review: a page added while the server's answer was merged makes the local search read again;
+        // when that read fails, the server's matches are listed all the same, with every row read.
+        val core = FakeSearch()
+        val vm = serverAnswerHeldWhileAPageIsAdded(core)
+        val gate = CompletableDeferred<Unit>()
+        core.matchesGate = gate
+        vm.searchServer()
+        scheduler.runCurrent()
+        vm.loadMore()
+        scheduler.runCurrent()
+        core.localFailure = SyncErrorKind.STORAGE
+        gate.complete(Unit)
+        scheduler.runCurrent()
+        assertTrue(vm.state.value.serverSearched)
+        // The stored match moved every later row down one, so the added page began with one already listed.
+        assertEquals(listOf(5_000L) + (1..399L), vm.shownIds())
+    }
+
+    @Test
+    fun aPageAddedWhileTheServersMatchesMergeAfterAFailedReadStays() {
+        // #2135 self-review: the local search failed, so the answer goes into the rows listed; a page added while it
+        // was merged stays, rather than the list going back to the rows listed when it began.
+        val core = FakeSearch()
+        val vm = serverAnswerHeldWhileAPageIsAdded(core)
+        val gate = CompletableDeferred<Unit>()
+        core.matchesGate = gate
+        core.firstPageFails = true
+        vm.searchServer()
+        scheduler.runCurrent()
+        vm.loadMore()
+        scheduler.runCurrent()
+        gate.complete(Unit)
+        scheduler.runCurrent()
+        // The stored match moved every later row down one, so the added page began with one already listed.
+        assertEquals(listOf(5_000L) + (1..399L), vm.shownIds())
         assertEquals(400, vm.state.value.localRead)
     }
 }
