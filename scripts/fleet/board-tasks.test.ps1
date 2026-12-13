@@ -62,14 +62,16 @@ $tasks = @(
     (Task 'task-8' '#100 feat x' 'mailbot.dev2'),
     (Task 'task-9' 'Fix the thing' 'mailbot.dev3' 'review' '108-fix-thing'),
     (Task 'task-10' 'no number here' 'mailbot.dev1'),
-    (Task 'task-11' '#109 retried as #110' 'mailbot.dev1')
+    (Task 'task-11' '#109 retried as #110' 'mailbot.dev1'),
+    (Task 'task-12' 'More work, follow-up of #100' 'mailbot.dev2' 'in-progress'),
+    (Task 'task-13' 'Spec #107, depends on #100' 'mailbot.dev3' 'in-progress')
 )
 @{ tasks = $tasks } | ConvertTo-Json -Depth 6 | Set-Content (Join-Path $dir 'tasks.json') -Encoding utf8
 function Node([string] $Type, [string] $State, [bool] $Merged = $false) { @{ __typename = $Type; state = $State; merged = $Merged } }
 @{ data = @{ repository = @{
             n100 = (Node 'PullRequest' 'MERGED' $true); n101 = (Node 'PullRequest' 'MERGED' $true); n102 = (Node 'PullRequest' 'OPEN')
             n103 = (Node 'Issue' 'CLOSED'); n104 = (Node 'PullRequest' 'MERGED' $true); n105 = (Node 'Issue' 'CLOSED')
-            n106 = (Node 'PullRequest' 'CLOSED'); n107 = (Node 'PullRequest' 'OPEN'); n108 = (Node 'Issue' 'CLOSED'); n109 = (Node 'PullRequest' 'CLOSED'); n110 = (Node 'Issue' 'CLOSED')
+            n106 = (Node 'PullRequest' 'CLOSED'); n107 = (Node 'PullRequest' 'OPEN'); n108 = (Node 'Issue' 'CLOSED'); n109 = (Node 'PullRequest' 'CLOSED'); n110 = (Node 'PullRequest' 'MERGED' $true)
         } } } | ConvertTo-Json -Depth 6 | Set-Content (Join-Path $dir 'graphql.json') -Encoding utf8
 
 function Invoke-Tasks([switch] $Apply) {
@@ -85,6 +87,7 @@ try {
     Check ($r.Code -eq 0) "dry run exits 0 (got $($r.Code)):`n$($r.Out)"
     Check ($r.Changes.Count -eq 0) 'without -Apply nothing is written'
     foreach ($t in 'task-1', 'task-3', 'task-4', 'task-8', 'task-9', 'task-11') { Check ($r.Out -match "(?m)^BOARD-TASK done $t\b") "dry run says $t would be done" }
+    Check ($r.Out -notmatch 'task-12|task-13') 'a number after follow-up of / depends on is not the task''s own'
     Check ($r.Out -match '(?m)^BOARD-TASK left task-5\b.*#106') 'a PR closed unmerged with the issue open is listed'
 
     $r = Invoke-Tasks -Apply

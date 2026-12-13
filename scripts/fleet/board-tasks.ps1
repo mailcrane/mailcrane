@@ -57,7 +57,11 @@ $tasks = @(@($board.tasks) | Where-Object { $_ -and "$($_.status)" -ne 'done' })
 # The numbers each open task names: every #n in the title, and the branch's "<n>-" prefix.
 $refs = @{}
 foreach ($t in $tasks) {
-    $nums = @([regex]::Matches("$($t.title)", '#(\d{1,7})\b') | ForEach-Object { [int]$_.Groups[1].Value })
+    # A number after "follow-up of", "after", "depends on", "blocked by" or "needs" is someone else's work, not this task's.
+    $nums = @([regex]::Matches("$($t.title)", '#(\d{1,7})\b') | Where-Object {
+            $before = "$($t.title)".Substring(0, $_.Index)
+            $before -cnotmatch '(?i)(follow-?ups?( (of|to|on))?|after|depends on|blocked by|needs|requires)[\s:(]*$'
+        } | ForEach-Object { [int]$_.Groups[1].Value })
     if ("$($t.branch)" -match '^(\d{1,7})-') { $nums += [int]$Matches[1] }
     $refs[$t.id] = @($nums | Select-Object -Unique)
 }
@@ -91,8 +95,8 @@ foreach ($t in $tasks) {
     if (@($states | Where-Object { $null -eq $_ }).Count -gt 0) { continue }   # a number GitHub doesn't know: not ours to judge
     if (@($states | Where-Object { -not $_.Done -and $_.What -ne 'closed unmerged' }).Count -gt 0) { continue }   # something is still open
     $owner = "$($t.owner)".Trim()
-    # A PR closed unmerged is only a loose end while no closed issue among the numbers settles the work.
-    $settled = @($states | Where-Object { $_.Kind -eq 'issue' -and $_.Done }).Count -gt 0
+    # A PR closed unmerged is only a loose end while no closed issue or merged PR among the numbers settles the work.
+    $settled = @($states | Where-Object { $_.Done }).Count -gt 0
     if (-not $settled -and @($states | Where-Object { -not $_.Done }).Count -gt 0) {
         $bad = @($states | Where-Object { -not $_.Done } | ForEach-Object { "$($_.Kind) #$($_.Number) $($_.What)" })
         Write-Output "BOARD-TASK left $($t.id)$(if ($owner) { " $owner" }): $($bad -join ', '), not merged; its issue is not closed (#$($nums -join ', #'))."
@@ -105,7 +109,7 @@ foreach ($t in $tasks) {
     $note = ($note + $(if ($note) { "`n" } else { '' }) + "board-tasks: $why, $now").Trim()
     try { Invoke-BoardBus 'PATCH' "tasks/$($t.id)" @{ status = 'done'; description = $note } | Out-Null }
     catch { Write-Output "board-tasks: couldn't mark $($t.id) done ($($_.Exception.Message))."; continue }
-    # The message follows the mark, so a task that is done is never told twice.
+    # The message follows the mark, so a task that is done is never told twice (and, if the bus fails here, not at all: the line says so).
     if ($owner) {
         try { Invoke-BoardBus 'POST' 'message/direct' @{ from = 'mailbot.lead'; to = $owner; content = "${why}: task $($t.id) is marked done, you're free." } | Out-Null }
         catch { Write-Output "board-tasks: $($t.id) is done, but $owner couldn't be told ($($_.Exception.Message))." }
