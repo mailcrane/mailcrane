@@ -743,7 +743,7 @@ $isStress = Test-StressCommand $Command
 if (-not $isSweep -and $isStress) {
     $queued = @(Get-HeavyJobRecords $lockPath | Where-Object {
         [int]$_.pid -ne $PID -and $null -eq $_.endedTicks -and $_.waiting -eq $true -and $_.stress -ne $true -and
-        (Test-HeavyJobAlive ([int]$_.pid) ([long]$_.pidStart) $_.endedTicks)
+        (Test-HeavyJobAlive ([int]$_.pid) ([long]$_.pidStart))
     })
     if ($queued.Count -gt 0) {
         Write-Host "heavy: stress run refused: $($queued[0].seat) has a job waiting for a slot ($($queued[0].command)); try again when it has run."

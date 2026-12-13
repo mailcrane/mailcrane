@@ -204,7 +204,10 @@ function Test-HeavyJobProcessName([string] $Name) {
 # 1 ms of the recorded start (WMI and Process.StartTime differ by a few ticks), so a process that started
 # later under a reused id is another process. A running id whose start can't be read (an elevated process
 # seen from a normal shell) counts as alive only when it runs under a name a job uses
-# (Test-HeavyJobProcessName): disk-sweep keeps its folder, pr-sweep doesn't flag it.
+# (Test-HeavyJobProcessName): disk-sweep keeps its folder, pr-sweep doesn't flag it. The name list must cover
+# the process a record's pid names (heavy.ps1's own host: powershell or pwsh). Known limits: an unreadable
+# process of such a name that reused a pid still reads as live; and -Cancel or -Release write a record's end
+# before they stop the job, so for that short window the job reads as not live (a failed stop takes the end back).
 function Test-HeavyJobAlive([int] $Id, [long] $StartTicks, $EndedTicks = $null) {
     if ($Id -le 0 -or $StartTicks -le 0) { return $false }
     if ($null -ne $EndedTicks -and "$EndedTicks" -ne '') { return $false }
@@ -213,6 +216,7 @@ function Test-HeavyJobAlive([int] $Id, [long] $StartTicks, $EndedTicks = $null) 
     try { $start = [long]$p.StartTime.ToUniversalTime().Ticks } catch { return (Test-HeavyJobProcessName $p.ProcessName) }
     return ([Math]::Abs($start - $StartTicks) -lt 10000)
 }
+
 function Get-HeavyJobRecordPath([string] $LockPath, [int] $Id) { return "$LockPath.job-$Id.json" }
 
 # Every job record beside this lock file, each with its Path. Unreadable ones are skipped.
