@@ -83,8 +83,8 @@ function Wait-For([scriptblock] $Ready, [string] $What = 'the condition', [scrip
         if ((Get-Date) -ge $until) { break }
         Start-Sleep -Milliseconds 250
     }
-    $held = if ($Held) { try { "$(& $Held)" } catch { "(unreadable: $($_.Exception.Message))" } } else { '' }
-    Write-Host "timed out after $Seconds s waiting for $What$(if ($held) { "; it held: $held" })"
+    $heldText = if ($Held) { try { "$(& $Held)" } catch { "(unreadable: $($_.Exception.Message))" } } else { '' }
+    Write-Host "timed out after $Seconds s waiting for $What$(if ($heldText) { "; it held: $heldText" })"
     return $false
 }
 function Read-Raw([string] $Path) { try { Get-Content -Raw -LiteralPath $Path -ErrorAction Stop } catch { "(no file: $Path)" } }

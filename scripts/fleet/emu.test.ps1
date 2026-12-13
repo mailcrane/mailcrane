@@ -211,7 +211,7 @@ CheckRun $r ($r.Code -eq 0 -and $r.Out -match 'dev-mail stopped') 'and one stop 
 $env:EMU_KEEPER_DELAY_MS = '3000'
 $starter = Start-Process -FilePath powershell -ArgumentList @('-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', "`"$script`"", 'dev-mail', 'start') -WindowStyle Hidden -PassThru -RedirectStandardOutput (Join-Path $dir 'start-during-stop.txt')
 $null = $starter.Handle
-for ($i = 0; $i -lt 1200 -and -not (Read-StateFile).tokenHash; $i++) { Start-Sleep -Milliseconds 50 }
+for ($i = 0; $i -lt 200 -and -not (Read-StateFile).tokenHash; $i++) { Start-Sleep -Milliseconds 50 }
 $tokenSeen = [bool](Read-StateFile).tokenHash
 $tokenPlain = [bool](Read-StateFile).token
 $r = Run @('dev-mail', 'stop')
