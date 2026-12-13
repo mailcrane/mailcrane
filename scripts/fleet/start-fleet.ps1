@@ -580,7 +580,7 @@ function Get-BusOnline([string] $ConfigFile = (Join-Path ([Environment]::GetFold
         throw "the bus on port $port did not answer"
     }
     if ($null -eq $answer -or $null -eq $answer.online) { throw "the bus on port $port gave no online list" }
-    return @($answer.online | ForEach-Object { "$_" })
+    return @($answer.online | ForEach-Object { if ($_ -is [string]) { $_ } elseif ($_.name) { "$($_.name)" } else { "$_" } })
 }
 
 # Watches each of $Seats for $TimeoutSeconds after its launch (#1074) and says, per seat, whether its new
@@ -612,8 +612,9 @@ function Watch-SeatProcesses([string[]] $Seats, [int[]] $Before, [double] $Timeo
         foreach ($try in 1, 2) {
             try { $procs = @(& $List); break } catch { $procs = $null; if ($try -eq 1) { & $Wait 1 } }
         }
+        $names = @()
         if ($Bus) {
-            try { $names = @(& $Bus); $busRead = $true; foreach ($n in $names) { $onBus["$n"] = $true } }
+            try { $names = @(& $Bus); $busRead = $true }
             catch { $busWhy = "$($_.Exception.Message)" }
         }
         foreach ($seat in $Seats) {
@@ -622,6 +623,8 @@ function Watch-SeatProcesses([string[]] $Seats, [int[]] $Before, [double] $Timeo
             $new = @(Get-SeatProcesses $procs | Where-Object { $_.seat -eq $seat -and $Before -notcontains $_.pid })
             if ($new.Count -gt 0) {
                 $seen[$seat] = $true
+                # Only a listing taken while the seat's new process runs counts: a stale entry from an old session doesn't.
+                if ($names -contains "mailbot.$seat") { $onBus["mailbot.$seat"] = $true }
                 $result[$seat] = if (-not $Bus) { 'up' } elseif ($onBus["mailbot.$seat"]) { 'up' } elseif ($busRead) { 'offbus' } else { 'up-unchecked' }
             }
             elseif ($seen[$seat]) { $result[$seat] = 'exited' }

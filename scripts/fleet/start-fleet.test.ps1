@@ -327,6 +327,9 @@ $fake.T = 0
 $w = Watch-SeatProcesses @('dev1') @() 90 { New-SeatProc 70 'dev1' } $tick $at -Bus { if ($fake.T -ge 30) { @('mailbot.dev1') } else { @('mailbot.lead') } }
 Check ($w['dev1'] -eq 'up') "a seat running and online on the bus by 30 s is up (got $($w['dev1']))"
 $fake.T = 0
+$w = Watch-SeatProcesses @('dev1') @() 90 { if ($fake.T -ge 60) { New-SeatProc 74 'dev1' } } $tick $at -Bus { if ($fake.T -lt 60) { @('mailbot.dev1') } else { @('mailbot.lead') } }
+Check ($w['dev1'] -eq 'offbus') "a stale bus entry from before the new process doesn't count (got $($w['dev1']))"
+$fake.T = 0
 $w = Watch-SeatProcesses @('dev1') @() 90 { New-SeatProc 71 'dev1' } $tick $at -Bus { @('mailbot.lead', 'mailbot.review') }
 Check ($w['dev1'] -eq 'offbus') "a running seat the bus never lists is 'offbus' (got $($w['dev1']))"
 $fake.T = 0
@@ -345,6 +348,7 @@ $probe = New-Object Net.Sockets.TcpListener ([Net.IPAddress]::Loopback), 0
 $probe.Start(); $busPort = $probe.LocalEndpoint.Port; $probe.Stop()
 $cfg = Join-Path $tmp 'synapse.config.json'
 [IO.File]::WriteAllText($cfg, "{ `"server`": { `"port`": $busPort } }", $utf8)
+$realKey = $env:SYNAPSE_KEY_MAILCRANE
 $env:SYNAPSE_KEY_MAILCRANE = $fakeKey
 $msgs = @()
 try { Get-BusOnline $cfg 'mailcrane' 1 | Out-Null } catch { $msgs += "$($_.Exception.Message)" }
@@ -381,10 +385,12 @@ Remove-Item Env:SYNAPSE_KEY_MAILCRANE
 $msgs = @()
 try { Get-BusOnline $cfg 'mailcrane' 1 | Out-Null } catch { $msgs += "$($_.Exception.Message)" }
 Check ($msgs.Count -eq 1 -and $msgs[0] -match 'not set') "a missing key throws 'not set' (couldn't tell) (got '$($msgs -join ' / ')')"
-# The script reads the key by env var only: no argument, and nothing prints or logs it.
-$srcText = Get-Content -Raw (Join-Path $PSScriptRoot 'start-fleet.ps1')
-$busFn = [regex]::Match($srcText, '(?s)function Get-BusOnline.*?\n}').Value
-Check ($busFn -and -not ($busFn -match 'Write-(Host|Output|Warning|Verbose)|Start-Process|Out-File|Add-Content|Set-Content') -and ([regex]::Matches($busFn, '\$key').Count -eq 3)) 'Get-BusOnline uses the key only for its header: no output, log or child process in it'
+if ($realKey) { $env:SYNAPSE_KEY_MAILCRANE = $realKey }
+# Behaviour: every stream of a failing call, with the fake key set, holds no key.
+$env:SYNAPSE_KEY_MAILCRANE = $fakeKey
+$all = & { try { Get-BusOnline $cfg 'mailcrane' 1 } catch { "$_" } } *>&1 | Out-String
+if ($realKey) { $env:SYNAPSE_KEY_MAILCRANE = $realKey } else { Remove-Item Env:SYNAPSE_KEY_MAILCRANE }
+Check ($all -and -not $all.Contains($fakeKey)) 'a failing bus call leaks the key in no output stream'
 # A failure after a window opened exits 4 and names it; before any, 1 (Stop-Fleet exits, so in a child).
 $sf = Join-Path $PSScriptRoot 'start-fleet.ps1'
 foreach ($case in @(@{ Started = "'dev1'"; Code = 4 }, @{ Started = ''; Code = 1 })) {
