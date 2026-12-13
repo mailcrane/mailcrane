@@ -9,6 +9,7 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.semantics.SemanticsActions
 import androidx.compose.ui.semantics.SemanticsProperties
 import androidx.compose.ui.semantics.getOrNull
@@ -300,6 +301,69 @@ class ConversationContentTest {
         compose.onNodeWithTag("conversation").performScrollToIndex(1)
         compose.waitForIdle()
         assertEquals(true, shown[2L])
+    }
+
+    /**
+     * #2220: a card whose header starts below the middle of the screen loads at once, with no scroll, though it
+     * doesn't count as seen yet; a card below the screen neither loads nor shows. Without the fix the second card
+     * showed its progress line until scrolled.
+     */
+    @Test
+    fun aCardWhoseHeaderAloneShowsLoadsButIsNotSeen() {
+        val shown = mutableMapOf<Long, Boolean>()
+        val visible = mutableMapOf<Long, Boolean>()
+        compose.setContent {
+            MailcraneTheme {
+                ConversationContent(
+                    title = "Lunch?",
+                    messages =
+                        listOf(
+                            message(1, "Ana", "Lunch?"),
+                            message(2, "Bob", "Re: Lunch?"),
+                            message(3, "Cy", "Re: Lunch?"),
+                        ),
+                    onBack = {},
+                    expanded = setOf(1L, 2L, 3L),
+                    expandedBody = { m ->
+                        shown[m.id] = this.shown
+                        visible[m.id] = this.visible
+                        LoadWhenVisible(shown = this.shown, visible = this.visible) {
+                            Box(
+                                Modifier
+                                    .fillMaxWidth()
+                                    .height(if (m.id == 1L) 250.dp else 2_000.dp)
+                                    .testTag("body-${m.id}"),
+                            )
+                        }
+                    },
+                )
+            }
+        }
+        compose.waitForIdle()
+        // Where the second card's header is comes from the layout, not from the code under test.
+        val list = compose.onNodeWithTag("conversation").fetchSemanticsNode().boundsInRoot
+        val header = compose.onNodeWithText("Bob").fetchSemanticsNode().boundsInRoot
+        assertTrue("below the middle: $header in $list", header.top > list.center.y && header.top < list.bottom)
+        assertEquals("its header shows", true, visible[2L])
+        assertEquals("but it isn't seen yet", false, shown[2L])
+        compose.onNodeWithTag("body-2").assertExists()
+        assertTrue("the third, below the screen: $visible", visible[3L] != true)
+        compose.onNodeWithTag("body-3").assertDoesNotExist()
+    }
+
+    /** #2220: any part of an item on screen counts; one at the bottom edge, or prefetched beyond either edge, doesn't. */
+    @Test
+    fun partlyOnScreenNeedsOnePixelInside() {
+        // A viewport of 1,000 pixels.
+        fun on(
+            offset: Int,
+            size: Int = 100,
+        ) = partlyOnScreen(offset, size, viewportStart = 0, viewportEnd = 1_000)
+        assertFalse("at the bottom edge", on(1_000))
+        assertTrue("one pixel in", on(999))
+        assertTrue("under the top bar", on(-50))
+        assertFalse("above the screen", on(-100))
+        assertTrue("taller than the screen", on(-500, size = 5_000))
     }
 
     /** #1383 review (6): half an item, or half the screen for an item taller than it, counts as on screen. */

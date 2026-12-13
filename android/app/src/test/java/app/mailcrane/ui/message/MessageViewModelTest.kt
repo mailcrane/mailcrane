@@ -100,8 +100,22 @@ private fun messageViewModel(
     refresher: FolderRefresher = FolderRefresher {},
     snoozeWakes: SnoozeWakeSchedule = SnoozeWakeSchedule {},
     saved: SavedStateHandle = SavedStateHandle(),
+    markWhenShown: Boolean = false,
 ) = madeViewModels.make(MessageViewModel::class) {
-    MessageViewModel(core, settings, cleaner, checker, trust, clock, handOff, refresher, snoozeWakes, saved, ID)
+    MessageViewModel(
+        core,
+        settings,
+        cleaner,
+        checker,
+        trust,
+        clock,
+        handOff,
+        refresher,
+        snoozeWakes,
+        saved,
+        ID,
+        markWhenShown,
+    )
 }
 
 /** Every view model a test made: `@After` clears them before `resetMain()`, so none outlives its test (#2003). */
@@ -249,6 +263,10 @@ private class FakeMessageCore(
                 holdRemoteGet = null
                 it.await()
             }
+        }
+        holdGet?.let {
+            holdGet = null
+            it.await()
         }
         // The real core: once #1026's refresh dropped the gone original's row, it says MESSAGE_GONE (#1120).
         if (messageId == ID && rowDropped) throw SyncFailure.Failed(SyncErrorKind.MESSAGE_GONE)
@@ -487,6 +505,9 @@ private class FakeMessageCore(
 
     /** The next read with remote images waits for this (#555 self-review). */
     var holdRemoteGet: CompletableDeferred<Unit>? = null
+
+    /** The next read of the message waits for this (#2220). */
+    var holdGet: CompletableDeferred<Unit>? = null
 
     /** This action is refused. */
     var refuse: MessageAction? = null
@@ -1450,6 +1471,57 @@ class MessageViewModelTest {
             core.copyGetFailure = SyncErrorKind.STORAGE
             vm.onShown(keepShown = true)
             assertEquals(MessageState.Failed(SyncErrorKind.STORAGE), vm.state.value)
+        }
+
+    /**
+     * #2220: a conversation card loads once its header shows, but "On open" waits until it's on screen enough (#1383):
+     * read with no mark, then marked once, however often the screen says so.
+     */
+    @Test
+    fun aCardLoadedBeforeItIsSeenIsMarkedReadOnlyOnceShownEnough() =
+        runTest {
+            val core = FakeMessageCore()
+            val settings = FakeAppSettings().apply { markRead.value = MarkReadMode.ON_OPEN }
+            val vm = messageViewModel(core, settings, markWhenShown = true)
+            assertTrue("loaded", vm.state.value is MessageState.Ready)
+            assertFalse("not marked read while only its header shows", "markRead" in core.calls)
+            assertFalse(ready(vm).message.isSeen)
+
+            vm.onShownEnough()
+            assertEquals(1, core.calls.count { it == "markRead" })
+            assertTrue(ready(vm).message.isSeen)
+            vm.onShownEnough()
+            assertEquals("once", 1, core.calls.count { it == "markRead" })
+        }
+
+    /** #2220: a card on screen enough before its read ends is marked read as soon as the read ends, once. */
+    @Test
+    fun aCardSeenWhileItLoadsIsMarkedReadWhenTheReadEnds() =
+        runTest {
+            val gate = CompletableDeferred<Unit>()
+            val core = FakeMessageCore().apply { holdGet = gate }
+            val settings = FakeAppSettings().apply { markRead.value = MarkReadMode.ON_OPEN }
+            val vm = messageViewModel(core, settings, markWhenShown = true)
+            assertEquals(MessageState.Loading, vm.state.value)
+            vm.onShownEnough()
+            assertFalse("markRead" in core.calls)
+
+            gate.complete(Unit)
+            assertTrue(vm.state.value is MessageState.Ready)
+            assertEquals(1, core.calls.count { it == "markRead" })
+        }
+
+    /** #2220: with "After 2 seconds" or "Never", a card on screen enough isn't marked read by being seen. */
+    @Test
+    fun aCardSeenIsNotMarkedReadInAnotherMode() =
+        runTest {
+            for (mode in listOf(MarkReadMode.AFTER_DELAY, MarkReadMode.MANUAL)) {
+                val core = FakeMessageCore()
+                val settings = FakeAppSettings().apply { markRead.value = mode }
+                val vm = messageViewModel(core, settings, markWhenShown = true)
+                vm.onShownEnough()
+                assertFalse("$mode", "markRead" in core.calls)
+            }
         }
 
     /** #2137 self-review: a card shown again is read again, even when its page is kept through a passing failure. */

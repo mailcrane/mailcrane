@@ -866,6 +866,7 @@ fun ConversationScreen(
             ExpandedMessageBody(
                 message = message,
                 shown = this.shown,
+                visible = this.visible,
                 snackbar = snackbar,
                 onReply = onReply,
                 onOpenMessage = onOpenMessage,
@@ -979,6 +980,16 @@ fun ConversationContent(
                     .mapTo(HashSet()) { it.key }
             }
         }
+        // The items with any part on screen (#2220): their cards load, though only [onScreen] ones count as seen.
+        // Never one only prefetched below (or above) the screen.
+        val partlyVisible by remember(listState) {
+            derivedStateOf {
+                val info = listState.layoutInfo
+                info.visibleItemsInfo
+                    .filter { partlyOnScreen(it.offset, it.size, info.viewportStartOffset, info.viewportEndOffset) }
+                    .mapTo(HashSet()) { it.key }
+            }
+        }
         // TalkBack's swipe actions go on the row's own node (#1459), passed to [content] as a modifier.
         val swipeRow = @Composable { message: MessageSummary, content: @Composable (Modifier) -> Unit ->
             SwipeableRow(
@@ -1021,7 +1032,10 @@ fun ConversationContent(
                                     current = item.message.id in openMessageIds,
                                 ) { onToggle(item.message.id) }
                             }
-                            ExpandedCardScope(item.key in onScreen).expandedBody(item.message)
+                            ExpandedCardScope(
+                                shown = item.key in onScreen,
+                                visible = item.key in partlyVisible,
+                            ).expandedBody(item.message)
                         }
                         is ConversationItem.Fold -> FoldRow(item.count) { onRevealFold(item.ids) }
                     }
@@ -1159,6 +1173,8 @@ private fun ExpandedMessageBody(
     message: MessageSummary,
     /** Whether enough of the card is on screen to count as seen (#1383 review). */
     shown: Boolean,
+    /** Whether any part of the card is on screen (#2220): it loads then, but isn't marked read before [shown]. */
+    visible: Boolean,
     snackbar: SnackbarHostState,
     onReply: (ReplyRequest) -> Unit,
     onOpenMessage: (Long) -> Unit,
@@ -1166,24 +1182,56 @@ private fun ExpandedMessageBody(
     /** The conversation's own view model store, cleared with it (#1383 review). */
     store: ViewModelStoreOwner,
 ) {
-    // Nothing is read, nor marked read "On open", before the card is first on screen enough (#1383 review): a card
-    // the list only prefetched below the screen shows its progress line. Saved, so a rotation shows the body at once.
+    LoadWhenVisible(shown = shown, visible = visible) { loadingHeight ->
+        LoadedMessageBody(message, shown, loadingHeight, snackbar, onReply, onOpenMessage, conversation, store)
+    }
+}
+
+/**
+ * Composes [content] (so the card's view model, and its read) once any part of the card is on screen (#2220): a card
+ * whose header alone shows loads too, or it would show its progress line until scrolled. Before that, a card the list
+ * only prefetched below the screen shows its progress line, so nothing off screen is read (#1383 review). Saved, so a
+ * rotation shows the body at once. Being read isn't being seen: [content] marks read only once [shown].
+ */
+@Composable
+internal fun LoadWhenVisible(
+    shown: Boolean,
+    visible: Boolean,
+    content: @Composable (loadingHeight: Dp) -> Unit,
+) {
     var opened by rememberSaveable { mutableStateOf(false) }
-    LaunchedEffect(shown) { if (shown) opened = true }
-    // Loading takes the screen's height, so the cards below a loading one are off screen and never count as shown
-    // before it has its real size (#1383 review).
+    LaunchedEffect(shown, visible) { if (shown || visible) opened = true }
+    // Loading takes the screen's height, so the cards below a loading one are off screen and never load, nor count
+    // as shown, before it has its real size (#1383 review, #2220).
     val screenHeight = LocalWindowInfo.current.containerSize.height
     val loadingHeight = with(LocalDensity.current) { screenHeight.toDp() }
-    if (!opened && !shown) {
+    if (!opened && !shown && !visible) {
         ExpandedMessageCard(state = MessageState.Loading, onRetry = {}, loadingHeight = loadingHeight)
         return
     }
+    content(loadingHeight)
+}
+
+/** [ExpandedMessageBody] once its card is on screen: its view model, read now, marked read once [shown] (#2220). */
+@Composable
+private fun LoadedMessageBody(
+    message: MessageSummary,
+    shown: Boolean,
+    loadingHeight: Dp,
+    snackbar: SnackbarHostState,
+    onReply: (ReplyRequest) -> Unit,
+    onOpenMessage: (Long) -> Unit,
+    conversation: ConversationViewModel,
+    store: ViewModelStoreOwner,
+) {
     val viewModel =
         hiltViewModel<MessageViewModel, MessageViewModel.Factory>(
             viewModelStoreOwner = store,
             key = "message-${message.id}",
-            creationCallback = { factory -> factory.create(message.id) },
+            // "On open" waits until the card is on screen enough (#2220, #1383 review).
+            creationCallback = { factory -> factory.create(message.id, markWhenShown = true) },
         )
+    LaunchedEffect(viewModel, shown) { if (shown) viewModel.onShownEnough() }
     val state by viewModel.state.collectAsStateWithLifecycle()
     val context = LocalContext.current
     val resources = LocalResources.current
@@ -1313,6 +1361,11 @@ class ExpandedCardScope(
      * one taller than that. A card the list only prefetched, or whose header alone peeks in, isn't.
      */
     val shown: Boolean,
+    /**
+     * Whether any part of the card is on screen (#2220), its header alone included: it loads then. A card the list
+     * only prefetched isn't.
+     */
+    val visible: Boolean = shown,
 )
 
 /**
@@ -1345,6 +1398,17 @@ internal fun shownEnough(
     val visible = minOf(viewportEnd, offset + size) - maxOf(viewportStart, offset)
     return visible > 0 && visible * 2 >= minOf(size, viewportEnd - viewportStart)
 }
+
+/**
+ * Whether an item at [offset] of [size] has any part between [viewportStart] and [viewportEnd] (#2220): one starting
+ * at the bottom edge, or only prefetched beyond it, hasn't.
+ */
+internal fun partlyOnScreen(
+    offset: Int,
+    size: Int,
+    viewportStart: Int,
+    viewportEnd: Int,
+): Boolean = offset < viewportEnd && offset + size > viewportStart
 
 /**
  * An expanded message under its header (#1383): a progress line while it loads, the error and Try again if it
