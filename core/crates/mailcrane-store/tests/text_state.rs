@@ -291,7 +291,8 @@ fn text_state_upgrade_from_0060_backfills_downloaded_bodies() -> R {
     } = f;
     drop(store);
     Connection::open(&path)?.execute_batch(
-        "DROP INDEX idx_messages_text_state;
+        "ALTER TABLE accounts DROP COLUMN pgp_require_screen_lock;
+         DROP INDEX idx_messages_text_state;
          ALTER TABLE messages DROP COLUMN text_state;
          PRAGMA user_version = 60;",
     )?;

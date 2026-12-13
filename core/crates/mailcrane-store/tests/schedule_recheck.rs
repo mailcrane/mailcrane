@@ -127,7 +127,8 @@ fn an_old_database_gets_the_columns_with_their_defaults() -> R {
     let path = dir.path().join("m.db");
     let a = account(&Store::open(&path)?, "ann@example.org")?;
     Connection::open(&path)?.execute_batch(
-        "DROP INDEX idx_messages_text_state;
+        "ALTER TABLE accounts DROP COLUMN pgp_require_screen_lock;
+         DROP INDEX idx_messages_text_state;
          ALTER TABLE messages DROP COLUMN text_state;
          ALTER TABLE accounts DROP COLUMN read_receipts;
          ALTER TABLE drafts DROP COLUMN request_read_receipt;
@@ -165,7 +166,8 @@ fn an_upgrade_keeps_the_quick_look_for_a_failed_hand_over() -> R {
         (ann, bob)
     };
     Connection::open(&path)?.execute_batch(
-        "DROP INDEX idx_messages_text_state;
+        "ALTER TABLE accounts DROP COLUMN pgp_require_screen_lock;
+         DROP INDEX idx_messages_text_state;
          ALTER TABLE messages DROP COLUMN text_state;
          ALTER TABLE accounts DROP COLUMN read_receipts;
          ALTER TABLE drafts DROP COLUMN request_read_receipt;

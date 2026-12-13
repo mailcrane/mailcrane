@@ -226,7 +226,8 @@ async fn a_v15_database_with_partial_gmail_rows_syncs_with_v16_code() {
     {
         let conn = rusqlite::Connection::open(&path).expect("open");
         conn.execute_batch(
-            "DROP INDEX idx_messages_text_state;
+            "ALTER TABLE accounts DROP COLUMN pgp_require_screen_lock;
+             DROP INDEX idx_messages_text_state;
              ALTER TABLE messages DROP COLUMN text_state;
              ALTER TABLE accounts DROP COLUMN schedule_recheck_at;
              ALTER TABLE accounts DROP COLUMN schedule_recheck_failures;
