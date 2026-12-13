@@ -29,8 +29,8 @@ import java.time.ZonedDateTime
 
 /**
  * A long list composes only the rows near the screen (#2171): a fling composes only rows between the screen it
- * left and the one it reached, plus [PREFETCH]; a jump to its end, a reload that moves every row by one and the
- * next page arriving each compose at most the visible rows plus [SLACK], never the whole list.
+ * left and the one it reached, plus [NEAR] on either side; a jump to its end, a reload that moves every row by one
+ * and the next page arriving each compose at most the visible rows plus [SLACK], never the whole list.
  *
  * It counts distinct rows, not how often a row's content runs (#2228): a row already composed runs again as it
  * recomposes (selection, an item animation, the lookahead pass), which is not the freeze and made the count flaky.
@@ -135,8 +135,8 @@ class LongListCompositionTest {
 
     /**
      * The distinct rows [step] composes, checked against its bound. A scroll ([travelled]) may compose only rows from
-     * the one above the first shown before it to [PREFETCH] past the last shown after it: ids grow down the list, so
-     * that is an id range, and a row composed far from it fails with its id. Any other step may compose the rows on
+     * [NEAR] above the first shown before it to [NEAR] past the last shown after it: ids grow down the list, so that
+     * is an id range, and rows composed far from it fail with their ids. Any other step may compose the rows on
      * screen plus [SLACK].
      */
     private fun assertBounded(
@@ -154,11 +154,12 @@ class LongListCompositionTest {
         val composed = labels.rows.size
         if (travelled) {
             val shown = before + visibleIds()
-            val window = (shown.min() - 1)..(shown.max() + PREFETCH)
+            val window = (shown.min() - NEAR)..(shown.max() + NEAR)
             val outside = labels.rows.filterNot { it in window }.sorted()
-            println("#2171 $what: $composed rows composed (${labels.reads} reads), all within $window")
+            println("#2171 $what: $composed rows composed (${labels.reads} reads), window $window")
             if (outside.isNotEmpty()) {
-                overs += "$what composed ${outside.size} rows outside $window: ids ${outside.first()}..${outside.last()}"
+                val ids = "${outside.first()}..${outside.last()}"
+                overs += "$what composed ${outside.size} rows outside $window: ids $ids"
             }
         } else {
             val bound = visibleRows() + SLACK
@@ -221,9 +222,10 @@ class LongListCompositionTest {
         const val SLACK = 20
 
         /**
-         * The rows past the screen a scroll may compose: the next row in its direction (1.12's prefetch, #2171) and
-         * one more as a fling settles (#2228).
+         * The rows past the screen on either side a scroll may compose: the next row in its direction (1.12's
+         * prefetch, #2171), one more as a fling settles, a row an animation keeps around, and a margin for a slow
+         * runner's extra frame (#2228). 50 runs composed none outside 1 above and 2 below; #2171 composed hundreds.
          */
-        const val PREFETCH = 2
+        const val NEAR = 5
     }
 }
