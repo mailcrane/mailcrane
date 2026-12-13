@@ -507,17 +507,19 @@ class SearchViewModel
                                 )
                             }
                             else -> {
-                                it.copy(
-                                    searchingServer = false,
-                                    serverSearched = found.asked,
-                                    serverIds = ids,
-                                    results = results,
-                                    drafts = drafts.orEmpty(),
-                                    resultsQuery = query,
-                                    failed = drafts == null || (if (local == null) it.failed else false),
-                                    unsearched = unsearched,
-                                    indexing = indexing,
-                                ).let { s -> if (localFound == null) s else s.readLocal(localFound) }
+                                val merged =
+                                    it.copy(
+                                        searchingServer = false,
+                                        serverSearched = found.asked,
+                                        serverIds = ids,
+                                        results = results,
+                                        drafts = drafts.orEmpty(),
+                                        resultsQuery = query,
+                                        failed = drafts == null || (if (local == null) it.failed else false),
+                                        unsearched = unsearched,
+                                        indexing = indexing,
+                                    )
+                                if (localFound == null) merged else merged.readLocal(localFound)
                             }
                         }
                     }
