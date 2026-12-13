@@ -490,9 +490,11 @@ pub struct TextValue {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct EmailText {
     pub id: String,
-    /// The message itself is encrypted: its top-level `Content-Type` is
-    /// `multipart/encrypted` (RFC 1847 §2.2) or `application/pkcs7-mime`
-    /// (RFC 8551 §3.2).
+    /// The reader opens the message as encrypted content: in the server's
+    /// `bodyStructure`, a `multipart/encrypted` (RFC 1847 §2.2),
+    /// `application/pkcs7-mime` (RFC 8551 §3.2) or `pgp-encrypted` part is
+    /// the message or the first part of a multipart, before any text. Also
+    /// set when the structure is missing or nested too deep to follow.
     pub encrypted: bool,
     /// The `text/plain` and `text/html` parts of `textBody`, in order.
     pub parts: Vec<TextValue>,
@@ -502,7 +504,56 @@ pub struct EmailText {
 }
 
 /// The `Email/get` properties [`get_text_bodies`] asks for.
-const TEXT_PROPERTIES: &[&str] = &["id", "textBody", "bodyValues", "header:Content-Type:asRaw"];
+const TEXT_PROPERTIES: &[&str] = &["id", "textBody", "bodyValues", "bodyStructure"];
+
+/// How deep [`opens_encrypted`] follows `subParts`: deeper than this, the
+/// email is read as encrypted, so nothing is indexed (a real message nests
+/// a few levels).
+const MAX_PART_DEPTH: usize = 32;
+
+/// The part types whose content is ciphertext (RFC 1847 §2.2, RFC 8551
+/// §3.2, RFC 3156 §4).
+const ENCRYPTED_TYPES: &[&str] = &[
+    "multipart/encrypted",
+    "application/pkcs7-mime",
+    "application/x-pkcs7-mime",
+    "application/pgp-encrypted",
+];
+
+/// Whether the reader opens `part` as encrypted content, the same rule as
+/// the IMAP text locator: an encrypted part that is the message itself, or
+/// the first part of its multipart, with no text of `text_ids` before it.
+/// An encrypted file attached after readable text is not the message.
+/// `seen_text` records a `textBody` part met in document order.
+fn opens_encrypted(
+    part: &Value,
+    first: bool,
+    depth: usize,
+    text_ids: &[&str],
+    seen_text: &mut bool,
+) -> bool {
+    if depth > MAX_PART_DEPTH {
+        return true;
+    }
+    if first && !*seen_text && ENCRYPTED_TYPES.iter().any(|t| has_type(part, t)) {
+        return true;
+    }
+    match part.get("subParts").and_then(Value::as_array) {
+        Some(children) => children.iter().enumerate().any(|(i, child)| {
+            opens_encrypted(child, i == 0, depth.saturating_add(1), text_ids, seen_text)
+        }),
+        None => {
+            if part
+                .get("partId")
+                .and_then(Value::as_str)
+                .is_some_and(|id| text_ids.contains(&id))
+            {
+                *seen_text = true;
+            }
+            false
+        }
+    }
+}
 
 /// The text of these emails, without downloading them (#2052): `Email/get`
 /// with `textBody` and its `bodyValues` (RFC 8621 §4.2,
@@ -528,7 +579,7 @@ pub async fn get_text_bodies(
             "accountId": session.mail_account_id,
             "ids": ids,
             "properties": TEXT_PROPERTIES,
-            "bodyProperties": ["partId", "type"],
+            "bodyProperties": ["partId", "type", "subParts"],
             "fetchTextBodyValues": true,
             "maxBodyValueBytes": TEXT_VALUE_MAX_BYTES,
         }),
@@ -551,28 +602,25 @@ pub fn parse_text_bodies(args: &Value) -> Result<Vec<EmailText>, JmapError> {
         .iter()
         .filter_map(|e| {
             let id = e.get("id").and_then(Value::as_str)?.to_owned();
-            let top = e
-                .get("header:Content-Type:asRaw")
-                .and_then(Value::as_str)
-                .unwrap_or_default()
-                .trim_start()
-                .to_ascii_lowercase();
-            let encrypted = [
-                "multipart/encrypted",
-                "application/pkcs7-mime",
-                "application/x-pkcs7-mime",
-            ]
-            .iter()
-            .any(|t| top.starts_with(t));
-            let values = e.get("bodyValues");
-            let mut parts = Vec::new();
-            let mut incomplete = false;
-            for part in e
+            let text_body = e
                 .get("textBody")
                 .and_then(Value::as_array)
                 .map(Vec::as_slice)
-                .unwrap_or_default()
-            {
+                .unwrap_or_default();
+            let text_ids: Vec<&str> = text_body
+                .iter()
+                .filter_map(|p| p.get("partId").and_then(Value::as_str))
+                .collect();
+            // The server's own parse of the parts, the one its `textBody`
+            // comes from. No structure: read as encrypted, so nothing is
+            // indexed.
+            let encrypted = e
+                .get("bodyStructure")
+                .is_none_or(|root| opens_encrypted(root, true, 0, &text_ids, &mut false));
+            let values = e.get("bodyValues");
+            let mut parts = Vec::new();
+            let mut incomplete = false;
+            for part in text_body {
                 // Images and other media in `textBody` have no text.
                 let html = has_type(part, "text/html");
                 if !html && !has_type(part, "text/plain") {
@@ -770,7 +818,11 @@ mod tests {
     fn text_bodies_parse() {
         let big = "x".repeat(TEXT_VALUE_MAX_BYTES + 1);
         let args = json!({"list": [
-            {"id": "M1", "header:Content-Type:asRaw": " multipart/mixed; boundary=b",
+            {"id": "M1", "bodyStructure": {"type": "multipart/mixed", "subParts": [
+                {"partId": "1", "type": "text/plain"},
+                {"partId": "2", "type": "image/png"},
+                {"partId": "3", "type": "TEXT/HTML"},
+                {"partId": "4", "type": "application/pkcs7-mime"}]},
              "textBody": [
                 {"partId": "1", "type": "text/plain"},
                 {"partId": "2", "type": "image/png"},
@@ -778,9 +830,13 @@ mod tests {
              "bodyValues": {
                 "1": {"value": "hello", "isTruncated": false},
                 "3": {"value": "<p>cut", "isTruncated": true}}},
-            {"id": "M2", "header:Content-Type:asRaw": "\r\n Multipart/Encrypted; protocol=x",
+            {"id": "M2", "bodyStructure": {"type": "Multipart/Encrypted", "subParts": [
+                {"partId": "1", "type": "application/pgp-encrypted"},
+                {"partId": "2", "type": "application/octet-stream"}]},
              "textBody": [], "bodyValues": {}},
-            {"id": "M3", "textBody": [
+            {"id": "M3", "bodyStructure": {"type": "multipart/mixed", "subParts": [
+                {"partId": "1", "type": "text/plain"}, {"partId": "9", "type": "text/plain"}]},
+             "textBody": [
                 {"partId": "1", "type": "text/plain"},
                 {"partId": "9", "type": "text/plain"}],
              "bodyValues": {"1": {"value": big}}},
@@ -808,6 +864,27 @@ mod tests {
         assert!(list[2].incomplete, "part 9 has no value");
         assert!(list[2].parts[0].truncated && list[2].parts[0].value.is_empty());
         assert_eq!(parse_text_bodies(&json!({})), Err(JmapError::Malformed));
+        // S/MIME as the first part of a multipart, before its footer text,
+        // is the message (RFC 8551 §3.2); so is a missing or too deep
+        // structure.
+        let mut deep = json!({"partId": "1", "type": "text/plain"});
+        for _ in 0..=MAX_PART_DEPTH {
+            deep = json!({"type": "multipart/mixed", "subParts": [deep]});
+        }
+        let args = json!({"list": [
+            {"id": "S1", "bodyStructure": {"type": "multipart/mixed", "subParts": [
+                {"type": "multipart/alternative", "subParts": [
+                    {"partId": "1", "type": "application/x-pkcs7-mime"}]},
+                {"partId": "2", "type": "text/plain"}]},
+             "textBody": [{"partId": "2", "type": "text/plain"}],
+             "bodyValues": {"2": {"value": "footer"}}},
+            {"id": "S2", "textBody": [], "bodyValues": {}},
+            {"id": "S3", "bodyStructure": deep,
+             "textBody": [{"partId": "1", "type": "text/plain"}],
+             "bodyValues": {"1": {"value": "deep"}}}
+        ]});
+        let list = parse_text_bodies(&args).expect("parse");
+        assert!(list.iter().all(|e| e.encrypted), "{list:?}");
         let many: Vec<Value> = (0..=MAX_TEXT_PARTS)
             .map(|i| json!({"partId": i.to_string(), "type": "text/plain"}))
             .collect();

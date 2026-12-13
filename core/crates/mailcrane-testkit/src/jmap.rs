@@ -1140,8 +1140,8 @@ fn email_json(e: &Stored) -> Value {
     })
 }
 
-/// Adds `textBody`, its `bodyValues` and `header:Content-Type:asRaw` (RFC
-/// 8621 §4.1.4, §4.2) to an email's JSON, enough for the fake: the email's
+/// Adds `textBody`, its `bodyValues` and `bodyStructure` (RFC 8621
+/// §4.1.4, §4.2) to an email's JSON, enough for the fake: the email's
 /// plain text as one `text/plain` part, else its HTML as one `text/html`
 /// part, else no part (an encrypted or attachment-only email). A value
 /// over `max` bytes is cut at a character boundary and `isTruncated`.
@@ -1180,14 +1180,15 @@ fn add_text_body(json: &mut Value, e: &Stored, max: Option<usize>) {
     if let Some(object) = json.as_object_mut() {
         object.insert("textBody".into(), text_body);
         object.insert("bodyValues".into(), values);
-        object.insert(
-            "header:Content-Type:asRaw".into(),
-            if content_type.is_empty() {
-                Value::Null
-            } else {
-                Value::String(format!(" {content_type}"))
-            },
-        );
+        // The top part alone, enough for the fake: a single part is the
+        // `textBody` part, a multipart lists no `subParts`.
+        let top = lower.split(';').next().unwrap_or_default().trim();
+        let structure = if top.is_empty() || top.starts_with("text/") {
+            json!({"partId": "1", "type": if top.is_empty() { "text/plain" } else { top }})
+        } else {
+            json!({"partId": null, "type": top})
+        };
+        object.insert("bodyStructure".into(), structure);
     }
 }
 
