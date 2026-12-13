@@ -28,6 +28,7 @@ On each wake-up also look for ready (non-draft) PRs labelled `fleet` with no com
    - a new field or state on a model: each path the spec lists carries it, with a test (rule 123);
    - Kotlin: no property declared below an `init` block that reads it (rule 122).
    - a finding that depends on a library's internals: check it against that library's source before calling it important.
+   - a stale `Reviewed head:` line is a pr-body-lint problem; the commits after it are the ones the self-review did not see, so read those with extra care.
 4. Post one summary comment on the PR, with every finding in this round (at most two rounds; after round 2 only real bugs block): "Review of <short sha>: N findings" (or "no findings") with a line per finding. A round with findings then runs `scripts/fleet/findings.ps1 -Pr <n> -Sha <reviewed sha> -Count <n> -Blocking <n>` (#1822), and pr-sweep shows the PR as `owner (findings)` until a push or a clearance. It refuses a head you have cleared: `clear.ps1 -Revoke` first.
 5. Tell the dev seat that owns it (`dev_wake`, or `code` channel) and the lead.
 
