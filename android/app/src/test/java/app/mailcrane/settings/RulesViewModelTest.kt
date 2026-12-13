@@ -164,6 +164,7 @@ private class FakeMailbox : MailboxCore {
         folderId: Long?,
         query: String,
         limit: Int,
+        offset: Int,
     ) = emptyList<MessageSummary>()
 
     override suspend fun searchServer(
@@ -174,6 +175,7 @@ private class FakeMailbox : MailboxCore {
     override suspend fun searchAllAccounts(
         query: String,
         limit: Int,
+        offset: Int,
     ) = emptyList<MessageSummary>()
 }
 

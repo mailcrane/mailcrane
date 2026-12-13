@@ -74,6 +74,7 @@ private class UndoRecordingCore : MailboxCore {
         folderId: Long?,
         query: String,
         limit: Int,
+        offset: Int,
     ) = emptyList<MessageSummary>()
 
     override suspend fun searchServer(
@@ -84,6 +85,7 @@ private class UndoRecordingCore : MailboxCore {
     override suspend fun searchAllAccounts(
         query: String,
         limit: Int,
+        offset: Int,
     ) = emptyList<MessageSummary>()
 }
 

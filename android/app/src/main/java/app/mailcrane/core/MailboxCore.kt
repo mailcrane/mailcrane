@@ -97,12 +97,16 @@ interface MailboxCore {
     /** How many messages in [selection] a Delete would delete for good (asked before deleting). @throws ActionFailure */
     suspend fun countDeletedForGood(selection: BulkSelection): Int = 0
 
-    /** Searches the stored mail (works offline), newest first. */
+    /**
+     * Searches the stored mail (works offline), newest first: the matches from the [offset]th on, at most [limit]
+     * of them (#2135). A page shorter than [limit] is the last; an [offset] past the end gives an empty page.
+     */
     suspend fun searchMessages(
         accountId: Long,
         folderId: Long?,
         query: String,
         limit: Int,
+        offset: Int = 0,
     ): List<MessageSummary>
 
     /**
@@ -155,10 +159,11 @@ interface MailboxCore {
         shownIds: List<Long>,
     ): List<MessageSummary>? = null
 
-    /** Searches the stored mail of every account (M4-21); each row names its account. */
+    /** Searches the stored mail of every account (M4-21); each row names its account. Pages as [searchMessages]. */
     suspend fun searchAllAccounts(
         query: String,
         limit: Int,
+        offset: Int = 0,
     ): List<MessageSummary> = emptyList()
 
     /**
@@ -651,8 +656,18 @@ class UniffiMailboxCore(
         folderId: Long?,
         query: String,
         limit: Int,
+        offset: Int,
     ): List<MessageSummary> =
-        withContext(io) { searchMessages(dbPath, accountId, folderId, query, limit.coerceAtLeast(0).toUInt()) }
+        withContext(io) {
+            searchMessages(
+                dbPath,
+                accountId,
+                folderId,
+                query,
+                limit.coerceAtLeast(0).toUInt(),
+                offset.coerceAtLeast(0).toUInt(),
+            )
+        }
 
     override suspend fun searchServer(
         folderId: Long,
@@ -686,7 +701,11 @@ class UniffiMailboxCore(
     override suspend fun searchAllAccounts(
         query: String,
         limit: Int,
-    ): List<MessageSummary> = withContext(io) { searchAllAccounts(dbPath, query, limit.coerceAtLeast(0).toUInt()) }
+        offset: Int,
+    ): List<MessageSummary> =
+        withContext(io) {
+            searchAllAccounts(dbPath, query, limit.coerceAtLeast(0).toUInt(), offset.coerceAtLeast(0).toUInt())
+        }
 
     override suspend fun searchDrafts(
         accountId: Long?,

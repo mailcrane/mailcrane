@@ -41,4 +41,8 @@
     <string name="search_server_not_asked">This search can\'t be sent to this folder\'s server. Only this phone was searched.</string>
     <!-- Above the results, or in place of "No results", when an after: or before: date in the query couldn't be read (#1406); the search looked for it as a word instead. %1$s is the date as typed (at most 40 characters). Keep YYYY-MM-DD and 2026-12-03 as they are: that is the format to type. -->
     <string name="search_date_not_understood">Couldn\'t read the date “%1$s”. Write dates as YYYY-MM-DD, for example 2026-12-03.</string>
+    <!-- What TalkBack says for the progress row at the end of the search results while the next ones are read (#2135). -->
+    <string name="search_loading_more">Loading more results</string>
+    <!-- At the end of the search results when the next ones couldn't be read (#2135); a Try again button follows, and the results above stay. -->
+    <string name="search_more_failed">More results couldn\'t be loaded.</string>
 </resources>

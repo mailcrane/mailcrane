@@ -121,6 +121,7 @@ internal class FakeSnoozes : MailboxCore {
         folderId: Long?,
         query: String,
         limit: Int,
+        offset: Int,
     ) = emptyList<MessageSummary>()
 
     override suspend fun searchServer(
@@ -131,6 +132,7 @@ internal class FakeSnoozes : MailboxCore {
     override suspend fun searchAllAccounts(
         query: String,
         limit: Int,
+        offset: Int,
     ) = emptyList<MessageSummary>()
 }
 
