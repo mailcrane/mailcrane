@@ -343,4 +343,23 @@ $r = Run @('dev-mail', 'stop')
 CheckRun $r ($r.Code -eq 0 -and $r.Log -notmatch 'adb disconnect') 'and stop then leaves the link alone'
 Set-TestEnv
 
+# Two seats at once (#1962 review): a start that connected (`connected to`) finds a keeper another start launched
+# on an `already connected` link. It must not drop that link, and it records nothing of it.
+$env:FAKE_CONNECT = 'already'
+$r = Run @('dev-mail', 'start')
+Remove-Item Env:\FAKE_CONNECT
+$r = Run @('dev-mail', 'start')
+CheckRun $r ($r.Code -eq 0 -and $r.Out -match 'already running' -and $r.Log -notmatch 'adb disconnect') 'a start that connected leaves the link a live keeper uses (no adb disconnect)'
+
+# A keeper serves one emulator: a start for another one is refused, non-zero, with a message; the keeper stays.
+$cfgTwo = Join-Path $dir 'two.json'
+Set-Content -LiteralPath $cfgTwo -Value '{"emulators":[{"name":"vm1","port":5557},{"name":"vm2","port":5558,"host":"10.0.0.2"}]}'
+$env:EMU_CONFIG = $cfgTwo
+$before = (Read-StateFile).pid
+$r = Run @('dev-mail', 'start', '-Emulator', 'vm2')
+CheckRun $r ($r.Code -eq 1 -and $r.Out -match 'serves 127\.0\.0\.1:5557, not 10\.0\.0\.2:5558' -and (Read-StateFile).pid -eq $before -and @(Get-Keepers).Count -eq 1) 'a start for another emulator is refused while the keeper serves the first'
+Set-TestEnv
+$r = Run @('dev-mail', 'stop')
+CheckRun $r ($r.Code -eq 0) 'and stop stops it'
+
 Complete-EmuTest

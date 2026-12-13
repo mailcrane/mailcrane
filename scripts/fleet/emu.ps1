@@ -250,6 +250,13 @@ $script:connectedByUs = $false
 $script:connectedSerial = $null
 function Disconnect-Ours {
     if ($script:connectedByUs -and $script:connectedSerial) {
+        # The link is shared by every seat (#1962 review): never drop a serial that a live keeper's record names,
+        # whoever connected first. It is that keeper's (or its stop's) to drop.
+        $rec = Read-State
+        if ($rec -and "$($rec.serial)" -ceq $script:connectedSerial -and (Test-Keeper $rec) -ne 'no') {
+            $script:connectedByUs = $false
+            return
+        }
         Invoke-Native $adbExe @('disconnect', $script:connectedSerial) | Out-Null
         $script:connectedByUs = $false
     }
@@ -514,6 +521,10 @@ function Start-DevMail {
     $alive = Test-Keeper $st
     if ($alive -eq 'unknown') { Exit-Refused "can't tell whether the recorded keeper (pid $($st.pid)) still runs (WMI didn't answer). Nothing was started." }
     if ($alive -eq 'yes') {
+        # The keeper serves one emulator (--serial): another one gets no ports and no CA from it (#1962 review).
+        if ("$($st.serial)" -cne $serial) {
+            Exit-Refused "dev-mail's keeper (pid $($st.pid), started by $($st.seat)) serves $($st.serial), not $serial, so $serial would get no ports and no CA. Run 'emu.ps1 dev-mail stop' first, then start it for $serial."
+        }
         # Its build may still be running (an earlier start that gave up): the ports only once they listen.
         $kp = Get-Process -Id ([int]$st.pid) -ErrorAction SilentlyContinue
         if ((Wait-Port $startWait $kp) -ne 'open') {
