@@ -113,7 +113,7 @@ For the tests: a Win32_Process-shaped JSON list, as seat-memory.ps1 takes (and -
 
 .PARAMETER SessionRoot
 The folder of the seats' Claude Code transcripts (#1090). A CONTEXT row names each running seat whose last turn read
-over 300k tokens (input plus cache read): the lead restarts it at its next merge boundary. A table sweep reads
+over -ContextTokens (300k; input plus cache-creation plus cache-read): the lead restarts it at its next merge boundary. A table sweep reads
 ~/.claude/projects; with -ProcessFile, only a given -SessionRoot is read.
 
 .PARAMETER NoBus
@@ -1199,7 +1199,7 @@ if ($ProcessFile -or (-not $Json -and -not $NoBoard -and -not $env:GITHUB_ACTION
     $contextRoot = if ($SessionRoot) { $SessionRoot } elseif (-not $ProcessFile) { Join-Path $HOME '.claude\projects' } else { $null }
     $procResult = & {
         # Names that seat-memory.ps1's own param() block doesn't use, which the dot-source would reset.
-        param($SeatLib, $SeatProcs, $WantSeats, $SeatState, $SeatRoot)
+        param($SeatLib, $SeatProcs, $WantSeats, $SeatState, $SeatRoot, $SeatCtxLimit)
         $env:MAILCRANE_SEAT_MEMORY_LIB = '1'
         try { . $SeatLib } finally { Remove-Item Env:MAILCRANE_SEAT_MEMORY_LIB -ErrorAction SilentlyContinue }
         $procList = Get-FleetProcessList $SeatProcs
@@ -1207,16 +1207,17 @@ if ($ProcessFile -or (-not $Json -and -not $NoBoard -and -not $env:GITHUB_ACTION
                 $seen = Get-SeatLastSeen $SeatState $m
                 [pscustomobject]@{ Seat = $m; LastSeen = if ($seen) { "last seen $($seen.ToString('HH:mm')) UTC $($seen.ToString('yyyy-MM-dd'))" } else { 'not seen by seat-memory' } }
             })
-        # Over 300k tokens of context (#1090), from each running seat's newest transcript.
+        # Over -ContextTokens of context (#1090), from each running seat's newest transcript. The limit comes in as
+        # $SeatCtxLimit: the dot-source above reset $ContextTokens here to seat-memory.ps1's own 300k default.
         $bigOnes = @()
         if ($SeatRoot) {
             foreach ($seat in @(Get-SeatProcesses $procList | ForEach-Object { "$($_.seat)" } | Sort-Object -Unique)) {
                 $tokens = Get-SeatContextTokens $SeatRoot $seat
-                if ($null -ne $tokens -and $tokens -gt $ContextTokens) { $bigOnes += [pscustomobject]@{ Seat = $seat; Tokens = $tokens } }
+                if ($null -ne $tokens -and $tokens -gt $SeatCtxLimit) { $bigOnes += [pscustomobject]@{ Seat = $seat; Tokens = $tokens } }
             }
         }
         [pscustomobject]@{ Offline = $missing; Running = @(Get-SeatProcesses $procList | ForEach-Object { "$($_.seat)" } | Sort-Object -Unique); Context = $bigOnes }
-    } (Join-Path $PSScriptRoot 'seat-memory.ps1') $ProcessFile $ExpectedSeats $stateFile $contextRoot
+    } (Join-Path $PSScriptRoot 'seat-memory.ps1') $ProcessFile $ExpectedSeats $stateFile $contextRoot $ContextTokens
     $offline = @($procResult.Offline)
     $runningSeats = @($procResult.Running)
     $bigContext = @($procResult.Context)
