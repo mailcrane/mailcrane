@@ -24,7 +24,7 @@ a run that finds that comment does nothing.
 push run covers): it closes nothing, since the fix has not reached main and may never (the parent can be
 abandoned). For a fleet PR it posts one comment on each open issue the PR names with a closing keyword,
 saying where the fix went; once the parent merges into main, the push run closes the issue as usual. Once
-per PR and issue (the comment is the marker). Run by close-merged.yml on `pull_request: closed`.
+per PR and issue (the comment is the marker). Run by close-merged.yml on `pull_request_target: closed`.
 
 A refusal is printed and isn't an error. Exit code: 0, or 1 when GitHub couldn't be read or
 close-issue.ps1 hit an error (#871: one item's refusal doesn't fail the run).

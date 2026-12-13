@@ -26,7 +26,7 @@ name: Close merged
 on:
   push:
     branches: [main, website]
-  pull_request_target:
+  pull_request_target: # zizmor: ignore[dangerous-triggers] main's script only; nothing from the PR is checked out or run (only its number reaches the script)
     types: [closed]
     branches-ignore: [main, website]
 
