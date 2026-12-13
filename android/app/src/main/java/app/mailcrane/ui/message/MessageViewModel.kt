@@ -641,7 +641,7 @@ class MessageViewModel
          * sign-in, a reset folder) shows, with its action (#2137 review). A kept page reloads the images refused
          * while it was closed: no read publishes it to do that (#2137 review).
          */
-        private fun keepPage(
+        private suspend fun keepPage(
             kind: SyncErrorKind,
             keepShown: Boolean,
         ): Boolean {
@@ -649,6 +649,12 @@ class MessageViewModel
             if (!keepShown || kind !in PASSING_KINDS || shown == null) return false
             val pageLoad = pageLoadAfterRead()
             if (pageLoad != shown.pageLoad) _state.value = shown.copy(pageLoad = pageLoad)
+            // Shown again, so read again, as a read that worked does: the kept page's seen flag may be from before
+            // the list marked it unread (#2137 self-review).
+            if (settings.markReadMode.first() == MarkReadMode.ON_OPEN) {
+                val now = _state.value as? MessageState.Ready
+                if (now != null) markShownRead(now.copy(message = now.message.copy(isSeen = false)))
+            }
             return true
         }
 
@@ -1191,7 +1197,8 @@ class MessageViewModel
                     var file = attachmentFile(attachment.partId, dir)
                     // A rotation moved the decrypted files to a new folder while this one saved, deleting its copy:
                     // the screen is still there, so it saves again into the new one (#2009 self-review).
-                    if (file == null && folder != decryptedFolderName && generation == openGeneration.get()) {
+                    val moved = folder != decryptedFolderName
+                    if (file == null && moved && generation == openGeneration.get() && isActive) {
                         file = attachmentFile(attachment.partId, dir)
                     }
                     // The screen was left for good while the (uncancellable) save ran: nothing opens on a later

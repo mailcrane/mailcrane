@@ -1452,6 +1452,24 @@ class MessageViewModelTest {
             assertEquals(MessageState.Failed(SyncErrorKind.STORAGE), vm.state.value)
         }
 
+    /** #2137 self-review: a card shown again is read again, even when its page is kept through a passing failure. */
+    @Test
+    fun aKeptPageIsMarkedReadAgain() =
+        runTest {
+            val core = FakeMessageCore()
+            val settings = FakeAppSettings().apply { markRead.value = MarkReadMode.ON_OPEN }
+            val vm = messageViewModel(core, settings)
+            vm.onShown()
+            assertEquals(1, core.calls.count { it == "markRead" })
+
+            // Marked unread in the list; the card scrolls back while the phone is busy.
+            core.seen = false
+            core.getFailure = SyncErrorKind.BUSY
+            vm.onShown(keepShown = true)
+            assertEquals(2, core.calls.count { it == "markRead" })
+            assertTrue(ready(vm).message.isSeen)
+        }
+
     /** #2137 review: a page kept through a passing failure still loads the images refused while it was closed. */
     @Test
     fun aKeptPageLoadsAgainForImagesRefusedWhileClosed() =
