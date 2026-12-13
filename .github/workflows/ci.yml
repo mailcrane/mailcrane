@@ -745,6 +745,13 @@ jobs:
           # Same version as rust-toolchain.toml.
           toolchain: "1.100.0"
 
+      # lint's cache, read only: xtask builds here from lint's saved dependencies, and this job saves nothing.
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          workspaces: core
+          key: lint
+          save-if: false
+
       - uses: taiki-e/install-action@fe3acb53a98b62c772db35de75ce0e4595e7ca8c # v2.90.8
         with:
           tool: cargo-deny
