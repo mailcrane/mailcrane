@@ -351,6 +351,71 @@ class ConversationContentTest {
         compose.onNodeWithTag("body-3").assertDoesNotExist()
     }
 
+    /**
+     * #2220 review: a card loaded while only its header showed, then left (which closes its inline images and
+     * decrypted copy), reads again when it comes back shown enough. Its view model's first `onShown` only notes the
+     * card was shown, so it's made on the first visit, peek or not. Without the fix the peek never made it, so the
+     * return used it up and nothing was read again: `cid:` images stayed refused.
+     */
+    @Test
+    fun aCardFirstLoadedOnAPeekReadsAgainWhenItComesBack() {
+        // As MessageViewModel.onShown: the first call only notes it, each later one reads again.
+        var firstShowDone = false
+        var readsAgain = 0
+        val cardsOn = mutableSetOf<Long>()
+        var present by mutableStateOf(true)
+        var shown by mutableStateOf(false)
+        compose.setContent {
+            if (present) {
+                ReadAgainWhenBack(
+                    key = 1L,
+                    shown = shown,
+                    firstShowDone = { firstShowDone },
+                    cardOn = { cardsOn.add(1L) },
+                    onShown = { if (firstShowDone) readsAgain++ else firstShowDone = true },
+                    onLeft = { cardsOn -= 1L },
+                )
+            }
+        }
+        compose.waitForIdle()
+        assertTrue("the peek's first visit is the first onShown", firstShowDone)
+        assertEquals("the first visit reads nothing again", 0, readsAgain)
+
+        present = false
+        compose.waitForIdle()
+        present = true
+        compose.waitForIdle()
+        assertEquals("back, but only its header shows", 0, readsAgain)
+        shown = true
+        compose.waitForIdle()
+        assertEquals("back and shown enough: read again", 1, readsAgain)
+        shown = false
+        compose.waitForIdle()
+        shown = true
+        compose.waitForIdle()
+        assertEquals("once per visit", 1, readsAgain)
+    }
+
+    /** #2220 review: a card shown enough on its first visit reads nothing again then, as before. */
+    @Test
+    fun aCardShownOnItsFirstVisitDoesNotReadAgain() {
+        var firstShowDone = false
+        var readsAgain = 0
+        compose.setContent {
+            ReadAgainWhenBack(
+                key = 1L,
+                shown = true,
+                firstShowDone = { firstShowDone },
+                cardOn = { true },
+                onShown = { if (firstShowDone) readsAgain++ else firstShowDone = true },
+                onLeft = {},
+            )
+        }
+        compose.waitForIdle()
+        assertTrue(firstShowDone)
+        assertEquals(0, readsAgain)
+    }
+
     /** #2220: any part of an item on screen counts; one at the bottom edge, or prefetched beyond either edge, doesn't. */
     @Test
     fun partlyOnScreenNeedsOnePixelInside() {

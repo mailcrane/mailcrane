@@ -401,6 +401,13 @@ class MessageViewModel
         private var markedRead = false
         private var shown = false
 
+        /**
+         * Whether [onShown] was called yet (#2220 review): a conversation card makes that first call as soon as it's
+         * composed, so a card loaded while only its header showed still reads again when it comes back.
+         */
+        val firstShowDone: Boolean
+            get() = shown
+
         /** Whether "On open" may mark it read: at once in the reader, once [onShownEnough] in a conversation (#2220). */
         private var seenEnough = !markWhenShown
         private var loading: Job? = null

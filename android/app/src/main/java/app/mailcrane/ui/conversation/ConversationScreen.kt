@@ -1191,7 +1191,8 @@ private fun ExpandedMessageBody(
  * Composes [content] (so the card's view model, and its read) once any part of the card is on screen (#2220): a card
  * whose header alone shows loads too, or it would show its progress line until scrolled. Before that, a card the list
  * only prefetched below the screen shows its progress line, so nothing off screen is read (#1383 review). Saved, so a
- * rotation shows the body at once. Being read isn't being seen: [content] marks read only once [shown].
+ * rotation shows the body at once. Being read isn't being seen: [content] marks read only once [shown]. A trusted
+ * sender's remote images still load on that peek; #2225 is to hold them back until [shown].
  */
 @Composable
 internal fun LoadWhenVisible(
@@ -1236,27 +1237,21 @@ private fun LoadedMessageBody(
     val context = LocalContext.current
     val resources = LocalResources.current
     val activity = LocalActivity.current
-    // Back after leaving (scrolled back, expanded again, back from "Open message"), and once on screen enough: read
-    // again as the reader does (#372 QA), which opens the inline images closed below again and marks read a message
-    // marked unread since (#1383 review). Never for a rotation, and the body stays shown meanwhile, so nothing jumps.
-    var back by remember { mutableStateOf(false) }
-    DisposableEffect(viewModel) {
-        back = conversation.cardOn(message.id)
-        onDispose {
+    ReadAgainWhenBack(
+        key = viewModel,
+        shown = shown,
+        firstShowDone = { viewModel.firstShowDone },
+        cardOn = { conversation.cardOn(message.id) },
+        onShown = { viewModel.onShown(keepShown = true) },
+        onLeft = {
             cardLeft(
                 leaving = activity?.isChangingConfigurations != true,
                 hidden = { viewModel.onHidden(leftForGood = it) },
                 closeFiles = { viewModel.closeDecryptedAttachments(keepOpened = it) },
                 cardOff = { conversation.cardOff(message.id) },
             )
-        }
-    }
-    LaunchedEffect(back, shown) {
-        if (back && shown) {
-            back = false
-            viewModel.onShown(keepShown = true)
-        }
-    }
+        },
+    )
     // "Mark as read: After 2 seconds" (M4-15): counts only while this message is on screen enough and the app is in
     // front, so collapsing it or scrolling it away sooner keeps it unread. The view model marks it once.
     val markReadMode by viewModel.markReadMode.collectAsStateWithLifecycle()
@@ -1367,6 +1362,38 @@ class ExpandedCardScope(
      */
     val visible: Boolean = shown,
 )
+
+/**
+ * Back after leaving (scrolled back, expanded again, back from "Open message"), and once on screen enough: read again
+ * as the reader does (#372 QA), which opens the inline images closed below again and marks read a message marked
+ * unread since (#1383 review). Never for a rotation, and the body stays shown meanwhile, so nothing jumps. [cardOn]
+ * says whether the card came on now (false after a rotation), and [onLeft] runs when it leaves the composition.
+ *
+ * The view model's first [onShown] only notes that it was shown (its `init` read the message), so it is made as soon
+ * as the card is composed, shown enough or not (#2220 review): a card loaded while only its header showed, then left
+ * (which closes its inline images and decrypted copy), reads again when it comes back.
+ */
+@Composable
+internal fun ReadAgainWhenBack(
+    key: Any,
+    shown: Boolean,
+    firstShowDone: () -> Boolean,
+    cardOn: () -> Boolean,
+    onShown: () -> Unit,
+    onLeft: () -> Unit,
+) {
+    var back by remember { mutableStateOf(false) }
+    DisposableEffect(key) {
+        back = cardOn()
+        onDispose(onLeft)
+    }
+    LaunchedEffect(back, shown) {
+        if (back && (shown || !firstShowDone())) {
+            back = false
+            onShown()
+        }
+    }
+}
 
 /**
  * A card left the composition. Scrolled away, collapsed or closed ([leaving]): a link or file still waiting never

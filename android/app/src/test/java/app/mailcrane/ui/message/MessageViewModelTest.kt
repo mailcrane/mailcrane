@@ -1416,6 +1416,26 @@ class MessageViewModelTest {
         }
 
     /**
+     * #2220 review: a card loaded on a peek makes its first [MessageViewModel.onShown] then, so once it has left
+     * (its images closed) and comes back, the next one reads it again and serves the images refused meanwhile.
+     */
+    @Test
+    fun aCardLoadedOnAPeekReadsAgainOnItsReturn() =
+        runTest {
+            val png = InlinePart("image/png", byteArrayOf(1))
+            val core = FakeMessageCore().apply { parts[ID] = mapOf("logo@example.org" to png) }
+            val vm = messageViewModel(core, markWhenShown = true)
+            assertFalse(vm.firstShowDone)
+            vm.onShown(keepShown = true)
+            assertTrue(vm.firstShowDone)
+
+            vm.closeDecryptedAttachments(release = {}, delete = {})
+            assertNull(vm.inlinePart("logo@example.org"))
+            vm.onShown(keepShown = true)
+            assertEquals(png, vm.inlinePart("logo@example.org"))
+        }
+
+    /**
      * #2007: a card back on screen is read again while its page stays shown. A passing failure keeps that page, so
      * the card doesn't shrink to an error row under the finger; a message that's gone still says so.
      */
