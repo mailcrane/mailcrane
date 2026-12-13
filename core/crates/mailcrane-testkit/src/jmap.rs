@@ -150,6 +150,8 @@ struct State {
     fail_email_get_status: u16,
     /// When set, `fail_email_get` fails only requests naming this email id.
     fail_email_get_only: Option<String>,
+    /// [`FakeJmap::fail_email_get_after`]: `Email/get` requests still answered.
+    email_gets_before_failing: Option<usize>,
     /// The body of every API request answered, oldest first (#1347).
     api_bodies: Vec<String>,
     /// When not 0, API requests with an `Email/query` call answer this HTTP status (#1912).
@@ -789,6 +791,14 @@ impl FakeJmap {
         state.fail_email_get_only = Some(id.to_owned());
     }
 
+    /// Like [`Self::fail_email_get`], after `n` more `Email/get` requests are answered, as a
+    /// server going down partway through a batch does (#2156 self-review).
+    pub fn fail_email_get_after(&self, n: usize) {
+        let mut state = lock(&self.state);
+        state.fail_email_get = true;
+        state.email_gets_before_failing = Some(n);
+    }
+
     /// From now on, every API request with an `Email/query` call answers HTTP `status`, as a
     /// server failing on a folder's query does (#1912). Ended by [`Self::accept_api`].
     pub fn fail_email_query_with(&self, status: u16) {
@@ -818,6 +828,7 @@ impl FakeJmap {
         state.fail_email_get = false;
         state.fail_email_get_status = 0;
         state.fail_email_get_only = None;
+        state.email_gets_before_failing = None;
     }
 
     /// Adds `keyword` to email `id` on the server, as another client would.
@@ -1863,10 +1874,16 @@ async fn jmap_response(
             let text = String::from_utf8_lossy(&bytes).into_owned();
             let failing = {
                 let mut state = lock(&config.state);
-                let named = state
+                let mut named = state
                     .fail_email_get_only
                     .as_ref()
                     .is_none_or(|id| text.contains(&format!("\"{id}\"")));
+                if let Some(left) = state.email_gets_before_failing.as_mut() {
+                    if *left > 0 && text.contains("\"Email/get\"") {
+                        *left -= 1;
+                        named = false;
+                    }
+                }
                 let failing = (state.fail_email_get && named && text.contains("\"Email/get\""))
                     .then_some(state.fail_email_get_status)
                     .or_else(|| {

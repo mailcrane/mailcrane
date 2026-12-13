@@ -4241,9 +4241,8 @@ async fn text_of_an_email_gone_from_the_server_is_not_asked_for_again() {
 
 /// #2139 follow-up: a server that keeps failing on one email (a lasting
 /// HTTP 500 for any request that names it) doesn't stop the text pass at
-/// every run. That email gets no text, the others are found, and the emails
-/// a failed call didn't ask for one by one are asked for in a later batch,
-/// not skipped for the run.
+/// every run. The others are found, and the emails a failed call didn't ask
+/// for one by one are asked for in a later batch, not skipped for the run.
 #[tokio::test]
 async fn text_of_the_others_is_found_when_the_server_fails_on_one_email() {
     let words = [
@@ -4272,7 +4271,13 @@ async fn text_of_the_others_is_found_when_the_server_fails_on_one_email() {
             assert_eq!(found, [format!("Subject m{i}")], "{w}");
         }
     }
-    assert_eq!(unsearched(&s.store, inbox), 0);
+    // No answer came after it in its batch, so the server may have gone
+    // down there: it keeps no state, and each run asks for it again, alone
+    // (#2156 self-review).
+    assert_eq!(unsearched(&s.store, inbox), 1);
+    index_text(&s, inbox).await;
+    assert_eq!(unsearched(&s.store, inbox), 1);
+    assert!(text_found(&s.store, inbox, "dingo").is_empty());
 }
 
 /// Emails `m0` (the oldest) to `m{n-1}`, each with its own word.
@@ -4338,6 +4343,29 @@ async fn a_failing_email_doesnt_stop_a_server_that_gets_one_email_at_a_time() {
         }
         assert_eq!(unsearched(&s.store, inbox), 0, "{poisoned}");
     }
+}
+
+/// #2156 self-review: a server going down partway through a batch, after
+/// some emails were read, doesn't mark the others as having no text.
+#[tokio::test]
+async fn a_server_going_down_mid_batch_marks_nothing_more_as_searched() {
+    let words = ["aardvark", "bonobo", "caracal", "dingo", "eland", "fossa"];
+    let (s, inbox) = text_setup_words(&words).await;
+    s.server.set_max_objects_in_get(1);
+    s.server.fail_email_get_after(2);
+    let mut j = syncer(&s).await;
+    let todo = mailcrane_core::sync::text_index::candidates(
+        &s.store,
+        inbox,
+        20,
+        &std::collections::HashSet::new(),
+    )
+    .expect("candidates");
+    assert!(j.text_batch(&todo).await.is_err());
+    // The two newest were read; the others keep no state.
+    assert_eq!(text_found(&s.store, inbox, "fossa"), ["Subject m5"]);
+    assert_eq!(text_found(&s.store, inbox, "eland"), ["Subject m4"]);
+    assert_eq!(unsearched(&s.store, inbox), 4);
 }
 
 /// #2139 follow-up: a server failing on every email's text writes nothing,
