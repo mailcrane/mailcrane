@@ -1,0 +1,12 @@
+subject=CN=Oscar Far Future
+issuer=CN=Example Test CA,O=Example Org
+serial=05CA
+notBefore=2026-01-01 00:00:00Z
+notAfter=9999-12-31 23:59:59Z
+sha256 Fingerprint=7A:6F:36:6F:D4:EA:B2:F2:05:91:C0:DB:A3:86:1D:3C:FB:5B:C5:30:AB:27:E0:5D:F5:5C:57:83:77:5B:A5:68
+X509v3 Subject Alternative Name: 
+    email:oscar@example.org
+X509v3 Key Usage: critical
+    Digital Signature, Key Encipherment
+X509v3 Extended Key Usage: 
+    E-mail Protection

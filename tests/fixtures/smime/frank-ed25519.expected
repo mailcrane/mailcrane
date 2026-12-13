@@ -1,0 +1,12 @@
+subject=CN=Frank Ed25519
+issuer=CN=Example Test CA,O=Example Org
+serial=0F2A
+notBefore=2026-01-01 00:00:00Z
+notAfter=2036-01-01 00:00:00Z
+sha256 Fingerprint=10:B7:44:26:3B:DE:BA:6F:FF:D2:59:3D:6A:29:8A:4D:07:5D:98:27:D5:F9:8E:15:6F:EA:69:4C:8F:FE:C2:39
+X509v3 Subject Alternative Name: 
+    email:frank@example.org
+X509v3 Key Usage: critical
+    Digital Signature, Key Encipherment
+X509v3 Extended Key Usage: 
+    E-mail Protection

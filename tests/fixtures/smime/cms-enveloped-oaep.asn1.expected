@@ -1,0 +1,29 @@
+    0:d=0  hl=4 l= 491 cons: SEQUENCE          
+    4:d=1  hl=2 l=   9 prim:  OBJECT            :pkcs7-envelopedData
+   15:d=1  hl=4 l= 476 cons:  cont [ 0 ]        
+   19:d=2  hl=4 l= 472 cons:   SEQUENCE          
+   23:d=3  hl=2 l=   1 prim:    INTEGER           :00
+   26:d=3  hl=4 l= 339 cons:    SET               
+   30:d=4  hl=4 l= 335 cons:     SEQUENCE          
+   34:d=5  hl=2 l=   1 prim:      INTEGER           :00
+   37:d=5  hl=2 l=  55 cons:      SEQUENCE          
+   39:d=6  hl=2 l=  48 cons:       SEQUENCE          
+   41:d=7  hl=2 l=  20 cons:        SET               
+   43:d=8  hl=2 l=  18 cons:         SEQUENCE          
+   45:d=9  hl=2 l=   3 prim:          OBJECT            :organizationName
+   50:d=9  hl=2 l=  11 prim:          UTF8STRING        :Example Org
+   63:d=7  hl=2 l=  24 cons:        SET               
+   65:d=8  hl=2 l=  22 cons:         SEQUENCE          
+   67:d=9  hl=2 l=   3 prim:          OBJECT            :commonName
+   72:d=9  hl=2 l=  15 prim:          UTF8STRING        :Example Test CA
+   89:d=6  hl=2 l=   3 prim:       INTEGER           :0A11CE
+   94:d=5  hl=2 l=  13 cons:      SEQUENCE          
+   96:d=6  hl=2 l=   9 prim:       OBJECT            :rsaesOaep
+  107:d=6  hl=2 l=   0 cons:       SEQUENCE          
+  109:d=5  hl=4 l= 256 prim:      OCTET STRING      [HEX DUMP]:6B948B910EDCC412BB559024C4313F09C7F7F6025504BB045103680077AF921508EEAC906EED273E9CF7C2D971F5D54CC5EF53714E848B5879A197A7FDB50806CAEF16B04FB242B647CCB5B032B300E8FFCD6C2DA0F08479154EA3D03701773102DD31A03415BAB52CB6668CD31DBCBD0A18CC27B603B6B2D3B1AC985F7E8E385121D93D3F14AE09331F4114C3F97F682A5DA6F86EBCE0339284AA7E0C7B7EDCE707135E74EBDE6DC61DA899CB30FFEF93CF1DDE7DB9A06B8851BB5DD6A5938DA88971F2E4CACB9FEC9B4451280E93E28856EED6E6EC3DD418E997B221EA0D16C0C84A414C1EAFF8A22C62EA1B86D46BE1D4B8D0D72F171383806120152D2E60
+  369:d=3  hl=2 l= 124 cons:    SEQUENCE          
+  371:d=4  hl=2 l=   9 prim:     OBJECT            :pkcs7-data
+  382:d=4  hl=2 l=  29 cons:     SEQUENCE          
+  384:d=5  hl=2 l=   9 prim:      OBJECT            :aes-256-cbc
+  395:d=5  hl=2 l=  16 prim:      OCTET STRING      [HEX DUMP]:C5FCDF4EA31D34D58988BBB0948C61D6
+  413:d=4  hl=2 l=  80 prim:     cont [ 0 ]        

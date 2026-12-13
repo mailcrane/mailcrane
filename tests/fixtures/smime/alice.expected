@@ -1,0 +1,12 @@
+subject=CN=Alice Example,O=Example Org
+issuer=CN=Example Test CA,O=Example Org
+serial=0A11CE
+notBefore=2026-01-01 00:00:00Z
+notAfter=2036-01-01 00:00:00Z
+sha256 Fingerprint=3B:23:F0:2D:43:10:15:F1:7B:F8:37:15:FB:99:3F:54:14:4F:FE:15:AD:1D:7E:B0:7F:73:BD:9E:22:97:8F:17
+X509v3 Subject Alternative Name: 
+    email:alice@example.org, email:Alice.Second@Example.org
+X509v3 Key Usage: critical
+    Digital Signature, Key Encipherment
+X509v3 Extended Key Usage: 
+    E-mail Protection

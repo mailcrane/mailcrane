@@ -17,6 +17,7 @@ mailcrane-imap = { path = "../crates/mailcrane-imap" }
 mailcrane-mime = { path = "../crates/mailcrane-mime" }
 mailcrane-pgp = { path = "../crates/mailcrane-pgp" }
 mailcrane-sieve = { path = "../crates/mailcrane-sieve" }
+mailcrane-smime = { path = "../crates/mailcrane-smime" }
 
 # Its own workspace, so Cargo never treats it as part of core/.
 [workspace]
@@ -94,3 +95,24 @@ bench = false
 
 [profile.release]
 debug = 1
+
+[[bin]]
+name = "smime_cert_parse"
+path = "fuzz_targets/smime_cert_parse.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "smime_cms_parse"
+path = "fuzz_targets/smime_cms_parse.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "smime_pkcs12_parse"
+path = "fuzz_targets/smime_pkcs12_parse.rs"
+test = false
+doc = false
+bench = false

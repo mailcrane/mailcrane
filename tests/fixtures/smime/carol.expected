@@ -1,0 +1,10 @@
+subject=emailAddress=carol@example.org,CN=Carol Example
+issuer=CN=Example Test CA,O=Example Org
+serial=0CA201
+notBefore=2026-01-01 00:00:00Z
+notAfter=2036-01-01 00:00:00Z
+sha256 Fingerprint=41:82:DD:BE:B8:F8:7D:C8:CD:D8:65:A4:CF:2B:43:DA:0F:D3:0A:E6:C3:EB:3E:4E:8E:7F:53:4A:04:31:16:09
+X509v3 Key Usage: critical
+    Digital Signature, Non Repudiation
+X509v3 Extended Key Usage: 
+    E-mail Protection

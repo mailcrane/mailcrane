@@ -1,0 +1,12 @@
+subject=CN=Grace PSS
+issuer=CN=Example Test CA,O=Example Org
+serial=06CE
+notBefore=2026-01-01 00:00:00Z
+notAfter=2036-01-01 00:00:00Z
+sha256 Fingerprint=10:B8:02:43:71:65:91:B0:5E:3D:B6:06:4C:60:B8:FA:49:5C:F1:60:DD:0B:B8:7F:6B:65:61:F8:28:1C:DC:2A
+X509v3 Subject Alternative Name: 
+    email:grace@example.org
+X509v3 Key Usage: critical
+    Digital Signature, Key Encipherment
+X509v3 Extended Key Usage: 
+    E-mail Protection

@@ -1,0 +1,8 @@
+subject=CN=Heidi No Usage
+issuer=CN=Example Test CA,O=Example Org
+serial=4E1D
+notBefore=2026-01-01 00:00:00Z
+notAfter=2036-01-01 00:00:00Z
+sha256 Fingerprint=7D:53:08:0F:FF:00:A2:BC:F2:44:08:77:F9:74:28:82:52:58:11:9E:84:D8:BC:79:73:29:65:6F:DF:56:29:CD
+X509v3 Subject Alternative Name: 
+    email:heidi@example.org

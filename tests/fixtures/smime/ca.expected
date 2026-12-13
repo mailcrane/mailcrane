@@ -1,0 +1,8 @@
+subject=CN=Example Test CA,O=Example Org
+issuer=CN=Example Test CA,O=Example Org
+serial=01
+notBefore=2026-01-01 00:00:00Z
+notAfter=2036-01-01 00:00:00Z
+sha256 Fingerprint=C2:BA:D0:A6:1B:D1:49:A9:88:39:E1:90:47:3A:43:C0:8A:FB:4F:44:26:44:B7:DF:2C:53:B6:1C:82:A5:07:2D
+X509v3 Key Usage: critical
+    Certificate Sign, CRL Sign

@@ -20,7 +20,7 @@ Limits we work within:
 ### Library and crate
 
 - **rPGP** (crate `pgp`, 0.21.1 when this was written, MIT OR Apache-2.0, pure Rust) is the OpenPGP implementation.
-- A new crate, **`core/crates/mailcrane-pgp`**, holds the OpenPGP code: `#![forbid(unsafe_code)]`, workspace lints, and no knowledge of the database, `SecretStore` or Android. Its API takes and returns bytes and plain types. `mailcrane-core` does the glue (the store, the wrapping below, events). S/MIME gets a sibling crate, `mailcrane-smime` (#665), under its own decision (0012).
+- A new crate, **`core/crates/mailcrane-pgp`**, holds the OpenPGP code: `#![forbid(unsafe_code)]`, workspace lints, and no knowledge of the database, `SecretStore` or Android. Its API takes and returns bytes and plain types. `mailcrane-core` does the glue (the store, the wrapping below, events). S/MIME gets a sibling crate, `mailcrane-smime` (#665), under its own decision ([0015](0015-smime-library-and-crate.md)).
 - Keys are **OpenPGP v4**. New keys are an Ed25519 primary key (sign and certify) with a Cv25519 encryption subkey. v6 keys (RFC 9580) are imported if rPGP supports them, or refused with a typed error, never a panic. #525 records which, here, once it's measured.
 - Messages are encrypted with SEIPD with MDC (v1 for v4 keys), never the old unprotected SED packet (#527).
 

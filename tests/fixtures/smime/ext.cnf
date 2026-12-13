@@ -1,0 +1,42 @@
+# X.509 extensions for make-fixtures.sh. Every identity is synthetic and uses example.org only.
+[alice]
+basicConstraints = CA:FALSE
+subjectAltName = email:alice@example.org, email:Alice.Second@Example.org
+keyUsage = critical, digitalSignature, keyEncipherment
+extendedKeyUsage = emailProtection
+subjectKeyIdentifier = hash
+authorityKeyIdentifier = keyid
+
+[sign_only]
+basicConstraints = CA:FALSE
+keyUsage = critical, digitalSignature, nonRepudiation
+extendedKeyUsage = emailProtection
+subjectKeyIdentifier = hash
+
+[dave]
+basicConstraints = CA:FALSE
+subjectAltName = email:dave@example.org
+keyUsage = critical, digitalSignature
+extendedKeyUsage = emailProtection
+
+[plain_san]
+basicConstraints = CA:FALSE
+subjectAltName = email:${ENV::FIXTURE_EMAIL}
+keyUsage = critical, digitalSignature, keyEncipherment
+extendedKeyUsage = emailProtection
+
+[no_usage]
+basicConstraints = CA:FALSE
+subjectAltName = email:heidi@example.org
+
+[any_eku]
+basicConstraints = CA:FALSE
+subjectAltName = email:ivan@example.org
+keyUsage = critical, digitalSignature
+extendedKeyUsage = anyExtendedKeyUsage
+
+[server_auth]
+basicConstraints = CA:FALSE
+subjectAltName = email:judy@example.org
+keyUsage = critical, digitalSignature, keyEncipherment
+extendedKeyUsage = serverAuth
