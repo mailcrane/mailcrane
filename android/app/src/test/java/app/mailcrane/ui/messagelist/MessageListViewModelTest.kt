@@ -472,14 +472,17 @@ class MessageListViewModelTest {
 
     @Test
     fun aBusyOlderLoadIsNotMarkedFailedAndTheNextLoadWorks() {
-        // #2172 review: BUSY (a sync saving mail) says nothing, so it isn't marked failed: the list's end asks again
-        // once the load ends, and that load works.
+        // #2172 review: BUSY (a sync saving mail) says nothing, so it isn't marked failed but busy, which the next
+        // read of the list clears; the load after works.
         val core = FakeMailbox(stored = 10, onServer = 100)
         val vm = MessageListViewModel(core, FakeAppSettings(), FOLDER, TestUndoClock())
         core.loadOlderFailure = SyncErrorKind.BUSY
         vm.loadMore()
         assertFalse(vm.state.value.olderFailed)
+        assertTrue(vm.state.value.olderBusy)
         assertFalse(vm.state.value.isLoadingOlder)
+        assertTrue(core.events.tryEmit(CoreEvent.MessagesChanged(FOLDER)))
+        assertFalse(vm.state.value.olderBusy)
         core.loadOlderFailure = null
         vm.loadMore()
         assertEquals(60, vm.state.value.messages.size)
@@ -487,7 +490,8 @@ class MessageListViewModelTest {
 
     @Test
     fun aBusyReadAfterOlderMailLoadsIsNotMarkedFailed() {
-        // #2172 review: the page arrived but the read back was BUSY; the next load shows it.
+        // #2172 review: the page arrived but the read back was BUSY; it's marked busy, not failed, and the sync's
+        // own change shows the page without fetching another.
         val core = FakeMailbox(stored = 10, onServer = 100)
         val vm = MessageListViewModel(core, FakeAppSettings(), FOLDER, TestUndoClock())
         val gate = CompletableDeferred<Unit>()
@@ -496,10 +500,12 @@ class MessageListViewModelTest {
         core.listFailure = SyncErrorKind.BUSY
         gate.complete(Unit)
         assertFalse(vm.state.value.olderFailed)
+        assertTrue(vm.state.value.olderBusy)
         assertFalse(vm.state.value.isLoadingOlder)
         core.listFailure = null
-        vm.loadMore()
-        assertTrue(vm.state.value.messages.size > 10)
+        assertTrue(core.events.tryEmit(CoreEvent.MessagesChanged(FOLDER)))
+        assertFalse(vm.state.value.olderBusy)
+        assertEquals(60, vm.state.value.messages.size)
     }
 
     @Test

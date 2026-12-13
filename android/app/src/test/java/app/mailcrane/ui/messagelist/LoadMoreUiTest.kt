@@ -108,6 +108,27 @@ class LoadMoreUiTest {
     }
 
     @Test
+    fun aBusyLoadAsksAgainOnlyOnceAReadWorks() {
+        // #2172 review: BUSY says nothing; the end doesn't ask while the sync runs, and asks once a read clears it.
+        showAtTheEnd()
+        repeat(3) {
+            shown { it.copy(isLoadingOlder = true) }
+            shown { it.copy(isLoadingOlder = false, olderBusy = true, olderLoadsEnded = it.olderLoadsEnded + 1) }
+        }
+        assertEquals("no ask while busy", 0, asks)
+        shown { it.copy(olderBusy = false) }
+        assertEquals("asks once a read works", 1, asks)
+    }
+
+    @Test
+    fun aLoadThatStartsAndEndsInOneFrameAsksAgain() {
+        // #2172 self-review: both changes land in one frame, so idle never changes; the loads ended do.
+        showAtTheEnd()
+        shown { it.copy(olderLoadsEnded = it.olderLoadsEnded + 1) }
+        assertEquals(1, asks)
+    }
+
+    @Test
     fun theFoldersEndIsNotAskedAgain() {
         showAtTheEnd()
         repeat(3) {

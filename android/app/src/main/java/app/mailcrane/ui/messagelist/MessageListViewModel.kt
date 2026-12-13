@@ -55,6 +55,14 @@ data class MessageListState(
      * itself as each load ends (#2172), so an offline list doesn't ask over and over.
      */
     val olderFailed: Boolean = false,
+    /**
+     * The last load of older messages met BUSY (a sync saving mail, which says nothing): the end of the list doesn't
+     * ask again by itself until a read of the list works, as a sync's own changes read it, so it neither stalls nor
+     * fetches page after page while the sync runs (#2172 review).
+     */
+    val olderBusy: Boolean = false,
+    /** How many loads of older messages have ended: the list's end asks again after each, even two in a frame. */
+    val olderLoadsEnded: Int = 0,
     /** The server has no older messages. */
     val endReached: Boolean = false,
     /** Reading the database failed and nothing could be shown. */
@@ -920,9 +928,10 @@ class MessageListViewModel
         fun loadMore() {
             val current = _state.value
             if (current.isLoading || current.isLoadingOlder || current.endReached) return
-            _state.update { it.copy(isLoadingOlder = true, olderFailed = false) }
+            _state.update { it.copy(isLoadingOlder = true, olderFailed = false, olderBusy = false) }
             viewModelScope.launch {
                 var failed = false
+                var busy = false
                 try {
                     val shown = _state.value.messages.size
                     val moreStored = shown >= window
@@ -935,18 +944,28 @@ class MessageListViewModel
                         } else {
                             // A failed read counts as a failed load, so the list's end doesn't ask again by
                             // itself and fetch page after page while the database can't be read (#2172 review).
-                            // BUSY doesn't: a sync is saving mail, nothing was said, and the end asks again.
-                            failed = reload().let { it != null && it != SyncErrorKind.BUSY }
+                            // BUSY is marked apart: nothing was said, and the next read of the list shows the page.
+                            val read = reload()
+                            busy = read == SyncErrorKind.BUSY
+                            failed = read != null && !busy
                         }
                     }
                 } catch (e: SyncFailure.Failed) {
-                    // BUSY is said nowhere, so it isn't marked: the list's end would stop asking with no word
-                    // why (#2172 review).
-                    failed = e.kind != SyncErrorKind.BUSY
+                    // BUSY is said nowhere, so it isn't marked failed, which only scrolling back clears: the next
+                    // read of the list asks again (#2172 review).
+                    busy = e.kind == SyncErrorKind.BUSY
+                    failed = !busy
                     postSyncFailure(e.kind)
                 } finally {
                     // In one update: the list's end reads both as the load ends (#2172).
-                    _state.update { it.copy(isLoadingOlder = false, olderFailed = failed) }
+                    _state.update {
+                        it.copy(
+                            isLoadingOlder = false,
+                            olderFailed = failed,
+                            olderBusy = busy,
+                            olderLoadsEnded = it.olderLoadsEnded + 1,
+                        )
+                    }
                 }
             }
         }
@@ -1000,7 +1019,7 @@ class MessageListViewModel
                     val threads = readThreads()
                     _state.update {
                         it
-                            .copy(messages = messages, isLoading = false, loadError = null)
+                            .copy(messages = messages, isLoading = false, loadError = null, olderBusy = false)
                             .withThreads(threads, it, full = messages.size >= size)
                     }
                     pruneSelection()
