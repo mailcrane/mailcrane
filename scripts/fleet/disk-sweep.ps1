@@ -698,13 +698,13 @@ foreach ($rootDir in @($worktrees, $agentRoot | Where-Object { $_ })) {
         $why = Get-BusyReason $busy $top
         if ($why) { Add-Kept $top $why; continue }
         $note = $null
-        if ($busy.cargo) { $note = "busy ($("$($busy.cargo.Name)" -replace '(?i)\.exe$', '') pid $($busy.cargo.ProcessId), naming no folder, may be building in it); kept whole" }
-        elseif ($script:procsUnknown) { $note = 'process table unavailable (no process check possible); kept whole' }
+        if ($busy.cargo) { $note = "busy ($("$($busy.cargo.Name)" -replace '(?i)\.exe$', '') pid $($busy.cargo.ProcessId), naming no folder, may be building in it); kept whole, its per-crate rules still apply" }
+        elseif ($script:procsUnknown) { $note = 'process table unavailable (no process check possible); kept whole, its per-crate rules still apply' }
         if (-not $note -and $Apply -and $scanProcesses) {
             $again = Get-BusyInfo (Get-ProcessTable)
             $why = Get-BusyReason $again $top
             if ($why) { Add-Kept $top $why; continue }
-            if ($again.cargo) { $note = 'a cargo or rustc naming no folder started; kept whole' }
+            if ($again.cargo) { $note = 'a cargo or rustc naming no folder started; kept whole, its per-crate rules still apply' }
         }
         if ($note) { $kept.Add("$(Get-Label $top): $note"); continue }
         $before = if ($report.Contains('idle target folders')) { $report['idle target folders'].count } else { 0 }
@@ -963,6 +963,8 @@ if ((-not $CargoOnly) -or $QaDir) {
     if (-not $prState) { $prState = @{} }
     $old = @()
     foreach ($dir in (Get-ChildItem -LiteralPath $qaOld -Directory -ErrorAction SilentlyContinue)) {
+        $dirOld = @(Get-FilesNoFollow $dir.FullName | Where-Object { $_.Extension -match '^\.(png|jpe?g|webp|gif|mp4|webm|mov|log|txt)$' -and $_.LastWriteTimeUtc -lt $qaCutoff })
+        if ($dirOld.Count -eq 0) { continue }   # no gh call for a folder with nothing old
         if ($dir.Name -notlike 'main-*' -and $dir.Name -notlike 'flow-*') {
             if ($dir.Name -notmatch '^(\d+)(-|$)') { continue }
             $pr = $Matches[1]
@@ -972,7 +974,7 @@ if ((-not $CargoOnly) -or $QaDir) {
             }
             if ($prState[$pr] -notin 'MERGED', 'CLOSED') { continue }
         }
-        $old += @(Get-FilesNoFollow $dir.FullName | Where-Object { $_.Extension -match '^\.(png|jpe?g|webp|gif|mp4|webm|mov|log|txt)$' -and $_.LastWriteTimeUtc -lt $qaCutoff })
+        $old += $dirOld
     }
     if ($old.Count -gt 0) { Remove-Swept 'QA screenshots/logs (old)' $old (Get-Normal $qaOld) }
 }
