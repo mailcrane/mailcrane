@@ -61,6 +61,8 @@ if ($q -match 'addProjectV2ItemById') {
     $c = ($args | Where-Object { $_ -match '^c=' } | Select-Object -First 1).Substring(2)
     '{"data":{"addProjectV2ItemById":{"item":{"id":"NEW-' + $c + '"}}}}'; exit 0
 }
+if ($q -match 'unarchiveProjectV2Item') { Add-Content (Join-Path $d 'writes.txt') "unarchive $vars"; '{}'; exit 0 }
+if ($q -match 'archiveProjectV2Item') { Add-Content (Join-Path $d 'writes.txt') "archive $vars"; '{}'; exit 0 }
 if ($q -match 'deleteProjectV2Item') { Add-Content (Join-Path $d 'writes.txt') "delete $vars"; '{}'; exit 0 }
 if ($q -match 'updateProjectV2ItemFieldValue') { Add-Content (Join-Path $d 'writes.txt') "set $vars"; '{}'; exit 0 }
 if ($q -match 'node\(id: \$p\)') {
@@ -83,7 +85,7 @@ function Item([string] $Board, $Content, [string] $Status, [string] $Seat, [stri
     $v = @()
     if ($Status) { $v += @{ name = $Status; updatedAt = $(if ($At) { $At } else { $null }); field = @{ name = 'Status' } } }
     if ($Seat) { $v += @{ name = $Seat; field = @{ name = 'Seat' } } }
-    @{ id = "$Board-ITEM$($Content.number)"; content = $Content; fieldValues = @{ nodes = $v } }
+    @{ id = "$Board-ITEM$($Content.number)"; isArchived = $false; content = $Content; fieldValues = @{ nodes = $v } }
 }
 function Board([string] $Id, [int] $Number, [string] $Title) {
     $statusOpts = 'Backlog', 'Ready', 'In progress', 'In review', 'QA', 'Done' | ForEach-Object { @{ id = "$Id-S-$_"; name = $_ } }
@@ -119,6 +121,12 @@ $i123 = Issue 123 @('agent-ready')   # QA for 72 h, but an open PR closes it: fo
 $i124 = Issue 124 @('agent-ready')   # In progress for 72 h, an open PR says Part of #124: left alone
 $i125 = Issue 125 @('agent-ready')   # In progress for 72 h; a maintainer's PR with no fleet label closes it: left alone
 $i126 = Issue 126 @('agent-ready')   # same, the non-fleet PR says Part of #126
+# #1064, gap B: Done items by how long ago they closed.
+function Closed([int] $N, [int] $DaysAgo) { $c = Issue $N -State 'CLOSED'; if ($DaysAgo -ge 0) { $c.closedAt = [datetime]::UtcNow.AddDays(-$DaysAgo).ToString('yyyy-MM-ddTHH:mm:ssZ') }; $c }
+$c130 = Closed 130 20   # Done, closed 20 days ago: archived
+$c131 = Closed 131 3    # Done, closed 3 days ago: stays
+$c132 = Closed 132 20   # closed 20 days ago but Ready: gets Done first, archived by a later run
+$c133 = Closed 133 -1   # Done, no closedAt: stays
 $other102 = @{ id = 'OTHER102'; number = 102; state = 'CLOSED'; body = ''; repository = @{ nameWithOwner = 'mailcrane/other' }; labels = (Labels @()) }
 $repo = @{
     pullRequests = @{ nodes = @(
@@ -171,6 +179,10 @@ $appItems = @(
     (Item 'APP' $i124 'In progress' 'dev1' $old),
     (Item 'APP' $i125 'In progress' 'dev1' $old),
     (Item 'APP' $i126 'In progress' 'dev1' $old),
+    (Item 'APP' $c130 'Done' ''),
+    (Item 'APP' $c131 'Done' ''),
+    (Item 'APP' $c132 'Ready' ''),
+    (Item 'APP' $c133 'Done' ''),
     (Item 'APP' $other102 'Ready' ''))        # another repository's #102: never touched
 function Write-Data([bool] $WithFleet) {
     # The app board by number; the fleet board from a title search, which can return look-alikes.
@@ -299,6 +311,33 @@ try {
 
     $out = Invoke-Sync @('-DryRun','-Unstick')
     Check (-not (Test-Path $writes) -and $out -match '#120 -> Status Ready') 'a dry run with -Unstick writes nothing'
+    # #1064, gap B: Done items closed over 14 days ago are archived, behind -Archive.
+    $out = Invoke-Sync
+    Check ($out -match '#130 -> archive from the app board \(Done, closed' -and $out -match '#130 not written: archiving is opt-in') "an old Done item is reported without -Archive:`n$out"
+    Check (-not ($w -match 'archive')) 'without -Archive nothing is archived'
+    Check (-not ($out -match '#131 ') -and -not ($out -match '#133 -> archive') -and -not ($out -match '#132 -> archive') -and -not ($out -match '#103 -> archive')) 'a recent, undated, not-yet-Done or open item is not archived'
+    $out = Invoke-Sync @('-Archive')
+    Check (@($w | Where-Object { $_ -eq 'archive p=APP i=APP-ITEM130' }).Count -eq 1 -and @($w | Where-Object { $_ -match '^archive' }).Count -eq 1) 'with -Archive, only the Done item closed over 14 days ago is archived'
+    # Nothing to archive: no empty entry joins the plan (a wrapped empty array once printed a blank '#  ->' line).
+    Write-Items 'APP' @($appItems | Where-Object { $_.content.number -ne 130 })
+    $out = Invoke-Sync @('-Archive')
+    Check (-not ($out -match '#\s+->') -and -not ($w -match '^archive')) "with nothing to archive the plan has no blank entry:`n$out"
+    Write-Items 'APP' $appItems
+
+    # Review of #2123: an item already archived is skipped (the list still returns it), and an open one comes back.
+    $a134 = Item 'APP' (Closed 134 20) 'Done' ''; $a134.isArchived = $true
+    Write-Items 'APP' (@($appItems) + @($a134))
+    $out = Invoke-Sync @('-Archive')
+    Check (-not ($out -match '#134 ') -and @($w | Where-Object { $_ -eq 'archive p=APP i=APP-ITEM134' }).Count -eq 0 -and @($w | Where-Object { $_ -eq 'archive p=APP i=APP-ITEM130' }).Count -eq 1) "an already archived item is not archived again:`n$out"
+    $r140 = Item 'APP' (Issue 140 @('agent-ready')) 'Done' ''; $r140.isArchived = $true
+    Write-Items 'APP' (@($appItems) + @($r140))
+    $out = Invoke-Sync @('-Archive')
+    $iu = [array]::IndexOf(@($w), 'unarchive p=APP i=APP-ITEM140'); $is = [array]::IndexOf(@($w), @($w | Where-Object { $_ -match 'i=APP-ITEM140 ' -and $_ -match '^set' })[0])
+    Check ($iu -ge 0 -and $is -gt $iu -and $out -match '#140 -> unarchive on the app board') "a reopened archived item is unarchived, before its Status is set:`n$out`n$($w -join "`n")"
+    Write-Items 'APP' $appItems
+
+    $out = Invoke-Sync @('-DryRun', '-Archive')
+    Check (-not (Test-Path $writes) -and $out -match '#130 -> archive') 'a dry run with -Archive writes nothing'
 
     $out = Invoke-Sync @('-DryRun')
     Check (-not (Test-Path $writes) -and $out -match '#3 -> Status QA' -and $out -match 'planned \(dry run: none written\)') "a dry run says what it would do and writes nothing:`n$out"
