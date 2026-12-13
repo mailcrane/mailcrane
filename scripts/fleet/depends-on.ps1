@@ -18,13 +18,17 @@ Dot-source this file. It needs Invoke-Gh (gh's stdout, or $null when gh fails) i
 function Get-OpenDependencies([string] $Repo, [string] $Body, [switch] $IssuesNeedCompleted) {
     $refs = @()
     foreach ($m in [regex]::Matches($Body, '(?im)\bdepends\s+on[*_]*:?[*_]*\s+((?:[\w.-]+/[\w.-]+)?#\d+(?:\s*(?:,|and|&)\s*(?:[\w.-]+/[\w.-]+)?#\d+)*)')) {
-        # A negated sentence ("Nothing here depends on #N", "No PR depends on #N") is no dependency (#1866):
-        # a negation word earlier in the same clause cancels the match.
+        # A negated sentence ("Nothing here depends on #N") is no dependency (#1866).
+        # Only a subject negation that directly governs "depends on" cancels it: "nothing", "nobody", "none",
+        # "no" or "never" within four words before it, with no conjunction (and, but, so, yet, which, because,
+        # though, while ...) or punctuation in between. Every unclear case ("Not tested yet but depends on #N")
+        # stays a dependency: a wrong refusal is harmless, a wrong pass is not.
         $lineStart = $Body.LastIndexOf("`n", [Math]::Max(0, $m.Index - 1)) + 1
         if ($m.Index -lt $lineStart) { $lineStart = 0 }
         $before = $Body.Substring($lineStart, $m.Index - $lineStart)
-        $clause = ($before -split '[.;:,!?]|\s[-–—]\s')[-1]
-        if ($clause -match "(?i)\b(?:nothing|nobody|no|not|none|never|neither|nor|without)\b(?![-.])|n't\b|n’t\b") { continue }
+        $clause = ($before -split '[.;:,!?()]|\s[-–—]\s')[-1]
+        $clause = ($clause -split '(?i)\b(?:and|but|so|yet|which|because|though|although|while|whereas|then|however|also|or)\b')[-1]
+        if ($clause -match "(?i)\b(?:nothing|nobody|none|no|never|neither|nor)\b(?![-.])(?:\s+[\w'’]+){0,4}\s*$") { continue }
         foreach ($ref in [regex]::Matches($m.Groups[1].Value, '(?:([\w.-]+/[\w.-]+))?#(\d+)')) {
             $where = if ($ref.Groups[1].Success) { $ref.Groups[1].Value } else { $Repo }
             $refs += , @($where, $ref.Groups[2].Value)
