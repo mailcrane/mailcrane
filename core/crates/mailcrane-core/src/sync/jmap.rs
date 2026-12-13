@@ -16,7 +16,9 @@ use super::initial::{save_body, SyncConfig, SyncError};
 use crate::events::{AccountId, CoreEvent, EventListener, FolderId};
 use crate::folder_admin::{CreatePlan, FolderAdminError, RenamePlan};
 use mailcrane_jmap::{Auth, ClientConfig, JmapEmail, JmapError, MailboxRole, Session};
-use mailcrane_store::{BodyState, Folder, FolderRole, MessageId, NewFolder, Store, VirtualRole};
+use mailcrane_store::{
+    BodyState, Folder, FolderRole, MessageId, NewFolder, Store, TextState, VirtualRole,
+};
 use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
@@ -435,6 +437,79 @@ impl<'a> JmapSyncer<'a> {
             }
         }
         Ok(outcome)
+    }
+
+    /// Indexes one batch's text without downloading the emails (#2052; see
+    /// [`super::text_index`]): `Email/get` with the `textBody` values, at
+    /// most [`mailcrane_jmap::TEXT_VALUE_MAX_BYTES`] of each, in calls of at
+    /// most the server's `maxObjectsInGet`. Each row is written only while
+    /// it still holds that email (#503) and has no downloaded body. Every
+    /// row of the batch gets a state, so none is asked for again: one the
+    /// server doesn't return, or whose answer alone is over the response
+    /// cap, has no text to index. When a call fails nothing more is
+    /// written, and the rest stay for a later run. Sends no events.
+    pub async fn text_batch(
+        &mut self,
+        batch: &[super::prefetch::Candidate],
+    ) -> Result<super::prefetch::BatchOutcome, SyncError> {
+        let mut outcome = super::prefetch::BatchOutcome {
+            saved: 0,
+            tried: batch.iter().map(|c| c.id).collect(),
+        };
+        let mut rows: Vec<(MessageId, String)> = Vec::new();
+        for candidate in batch {
+            if let Some(row) = self.store.jmap_row(candidate.id)? {
+                rows.push((candidate.id, row.email_id));
+            }
+        }
+        for chunk in rows.chunks(self.get_batch()) {
+            let ids: Vec<String> = chunk.iter().map(|(_, e)| e.clone()).collect();
+            let texts = self.text_bodies(&ids).await?;
+            for (message, email_id) in chunk {
+                let (text, snippet, state) = texts
+                    .iter()
+                    .find(|t| t.id == *email_id)
+                    .map(super::text_index::jmap_text)
+                    .unwrap_or((String::new(), String::new(), TextState::NoText));
+                let identity = mailcrane_store::RowIdentity::Jmap {
+                    account: self.account,
+                    email_id,
+                };
+                if self
+                    .store
+                    .index_text_part_for(*message, identity, &text, &snippet, state)?
+                {
+                    outcome.saved = outcome.saved.saturating_add(1);
+                }
+            }
+        }
+        Ok(outcome)
+    }
+
+    /// [`mailcrane_jmap::get_text_bodies`] for `ids`; an answer over the
+    /// response cap is asked for again one email at a time, and an email
+    /// whose answer alone is over it is left out.
+    async fn text_bodies(
+        &self,
+        ids: &[String],
+    ) -> Result<Vec<mailcrane_jmap::EmailText>, JmapError> {
+        let (session, auth, config) = (&self.session, &self.auth, &self.config);
+        match mailcrane_jmap::get_text_bodies(session, auth, config, ids).await {
+            Err(JmapError::TooLarge) if ids.len() > 1 => {
+                let mut out = Vec::new();
+                for id in ids {
+                    let one = std::slice::from_ref(id);
+                    match mailcrane_jmap::get_text_bodies(session, auth, config, one).await {
+                        Ok(texts) => out.extend(texts),
+                        Err(JmapError::TooLarge) => {}
+                        Err(e) => return Err(e),
+                    }
+                }
+                Ok(out)
+            }
+            Err(JmapError::TooLarge) => Ok(Vec::new()),
+            other => other,
+        }
     }
 
     /// Carries the account's queued message actions out on the server,
