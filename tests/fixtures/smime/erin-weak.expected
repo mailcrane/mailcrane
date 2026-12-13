@@ -1,0 +1,12 @@
+subject=CN=Erin Weak
+issuer=CN=Example Test CA,O=Example Org
+serial=0E21
+notBefore=2026-01-01 00:00:00Z
+notAfter=2036-01-01 00:00:00Z
+sha256 Fingerprint=E7:15:DB:11:EF:68:3A:17:0C:08:22:90:3A:9C:17:04:37:47:83:54:82:20:B0:CB:F8:F4:85:B4:80:0D:EE:1F
+X509v3 Subject Alternative Name: 
+    email:erin@example.org
+X509v3 Key Usage: critical
+    Digital Signature, Key Encipherment
+X509v3 Extended Key Usage: 
+    E-mail Protection

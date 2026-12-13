@@ -1,0 +1,126 @@
+    0:d=0  hl=4 l=1548 cons: SEQUENCE          
+    4:d=1  hl=2 l=   9 prim:  OBJECT            :pkcs7-signedData
+   15:d=1  hl=4 l=1533 cons:  cont [ 0 ]        
+   19:d=2  hl=4 l=1529 cons:   SEQUENCE          
+   23:d=3  hl=2 l=   1 prim:    INTEGER           :01
+   26:d=3  hl=2 l=  13 cons:    SET               
+   28:d=4  hl=2 l=  11 cons:     SEQUENCE          
+   30:d=5  hl=2 l=   9 prim:      OBJECT            :sha256
+   41:d=3  hl=2 l=  11 cons:    SEQUENCE          
+   43:d=4  hl=2 l=   9 prim:     OBJECT            :pkcs7-data
+   54:d=3  hl=4 l= 907 cons:    cont [ 0 ]        
+   58:d=4  hl=4 l= 903 cons:     SEQUENCE          
+   62:d=5  hl=4 l= 623 cons:      SEQUENCE          
+   66:d=6  hl=2 l=   3 cons:       cont [ 0 ]        
+   68:d=7  hl=2 l=   1 prim:        INTEGER           :02
+   71:d=6  hl=2 l=   3 prim:       INTEGER           :0A11CE
+   76:d=6  hl=2 l=  13 cons:       SEQUENCE          
+   78:d=7  hl=2 l=   9 prim:        OBJECT            :sha256WithRSAEncryption
+   89:d=7  hl=2 l=   0 prim:        NULL              
+   91:d=6  hl=2 l=  48 cons:       SEQUENCE          
+   93:d=7  hl=2 l=  20 cons:        SET               
+   95:d=8  hl=2 l=  18 cons:         SEQUENCE          
+   97:d=9  hl=2 l=   3 prim:          OBJECT            :organizationName
+  102:d=9  hl=2 l=  11 prim:          UTF8STRING        :Example Org
+  115:d=7  hl=2 l=  24 cons:        SET               
+  117:d=8  hl=2 l=  22 cons:         SEQUENCE          
+  119:d=9  hl=2 l=   3 prim:          OBJECT            :commonName
+  124:d=9  hl=2 l=  15 prim:          UTF8STRING        :Example Test CA
+  141:d=6  hl=2 l=  30 cons:       SEQUENCE          
+  143:d=7  hl=2 l=  13 prim:        UTCTIME           :260101000000Z
+  158:d=7  hl=2 l=  13 prim:        UTCTIME           :360101000000Z
+  173:d=6  hl=2 l=  46 cons:       SEQUENCE          
+  175:d=7  hl=2 l=  20 cons:        SET               
+  177:d=8  hl=2 l=  18 cons:         SEQUENCE          
+  179:d=9  hl=2 l=   3 prim:          OBJECT            :organizationName
+  184:d=9  hl=2 l=  11 prim:          UTF8STRING        :Example Org
+  197:d=7  hl=2 l=  22 cons:        SET               
+  199:d=8  hl=2 l=  20 cons:         SEQUENCE          
+  201:d=9  hl=2 l=   3 prim:          OBJECT            :commonName
+  206:d=9  hl=2 l=  13 prim:          UTF8STRING        :Alice Example
+  221:d=6  hl=4 l= 290 cons:       SEQUENCE          
+  225:d=7  hl=2 l=  13 cons:        SEQUENCE          
+  227:d=8  hl=2 l=   9 prim:         OBJECT            :rsaEncryption
+  238:d=8  hl=2 l=   0 prim:         NULL              
+  240:d=7  hl=4 l= 271 prim:        BIT STRING        
+  515:d=6  hl=3 l= 171 cons:       cont [ 3 ]        
+  518:d=7  hl=3 l= 168 cons:        SEQUENCE          
+  521:d=8  hl=2 l=   9 cons:         SEQUENCE          
+  523:d=9  hl=2 l=   3 prim:          OBJECT            :X509v3 Basic Constraints
+  528:d=9  hl=2 l=   2 prim:          OCTET STRING      [HEX DUMP]:3000
+  532:d=8  hl=2 l=  54 cons:         SEQUENCE          
+  534:d=9  hl=2 l=   3 prim:          OBJECT            :X509v3 Subject Alternative Name
+  539:d=9  hl=2 l=  47 prim:          OCTET STRING      [HEX DUMP]:302D8111616C696365406578616D706C652E6F72678118416C6963652E5365636F6E64404578616D706C652E6F7267
+  588:d=8  hl=2 l=  14 cons:         SEQUENCE          
+  590:d=9  hl=2 l=   3 prim:          OBJECT            :X509v3 Key Usage
+  595:d=9  hl=2 l=   1 prim:          BOOLEAN           :255
+  598:d=9  hl=2 l=   4 prim:          OCTET STRING      [HEX DUMP]:030205A0
+  604:d=8  hl=2 l=  19 cons:         SEQUENCE          
+  606:d=9  hl=2 l=   3 prim:          OBJECT            :X509v3 Extended Key Usage
+  611:d=9  hl=2 l=  12 prim:          OCTET STRING      [HEX DUMP]:300A06082B06010505070304
+  625:d=8  hl=2 l=  29 cons:         SEQUENCE          
+  627:d=9  hl=2 l=   3 prim:          OBJECT            :X509v3 Subject Key Identifier
+  632:d=9  hl=2 l=  22 prim:          OCTET STRING      [HEX DUMP]:0414707A8DFEA0B494D4E5E427BEBE07BCC3600CABA8
+  656:d=8  hl=2 l=  31 cons:         SEQUENCE          
+  658:d=9  hl=2 l=   3 prim:          OBJECT            :X509v3 Authority Key Identifier
+  663:d=9  hl=2 l=  24 prim:          OCTET STRING      [HEX DUMP]:30168014FDCBFECDFFC23B45021D8B38EA476D9AF9A288D7
+  689:d=5  hl=2 l=  13 cons:      SEQUENCE          
+  691:d=6  hl=2 l=   9 prim:       OBJECT            :sha256WithRSAEncryption
+  702:d=6  hl=2 l=   0 prim:       NULL              
+  704:d=5  hl=4 l= 257 prim:      BIT STRING        
+  965:d=3  hl=4 l= 583 cons:    SET               
+  969:d=4  hl=4 l= 579 cons:     SEQUENCE          
+  973:d=5  hl=2 l=   1 prim:      INTEGER           :01
+  976:d=5  hl=2 l=  55 cons:      SEQUENCE          
+  978:d=6  hl=2 l=  48 cons:       SEQUENCE          
+  980:d=7  hl=2 l=  20 cons:        SET               
+  982:d=8  hl=2 l=  18 cons:         SEQUENCE          
+  984:d=9  hl=2 l=   3 prim:          OBJECT            :organizationName
+  989:d=9  hl=2 l=  11 prim:          UTF8STRING        :Example Org
+ 1002:d=7  hl=2 l=  24 cons:        SET               
+ 1004:d=8  hl=2 l=  22 cons:         SEQUENCE          
+ 1006:d=9  hl=2 l=   3 prim:          OBJECT            :commonName
+ 1011:d=9  hl=2 l=  15 prim:          UTF8STRING        :Example Test CA
+ 1028:d=6  hl=2 l=   3 prim:       INTEGER           :0A11CE
+ 1033:d=5  hl=2 l=  11 cons:      SEQUENCE          
+ 1035:d=6  hl=2 l=   9 prim:       OBJECT            :sha256
+ 1046:d=5  hl=3 l= 228 cons:      cont [ 0 ]        
+ 1049:d=6  hl=2 l=  24 cons:       SEQUENCE          
+ 1051:d=7  hl=2 l=   9 prim:        OBJECT            :contentType
+ 1062:d=7  hl=2 l=  11 cons:        SET               
+ 1064:d=8  hl=2 l=   9 prim:         OBJECT            :pkcs7-data
+ 1075:d=6  hl=2 l=  28 cons:       SEQUENCE          
+ 1077:d=7  hl=2 l=   9 prim:        OBJECT            :signingTime
+ 1088:d=7  hl=2 l=  15 cons:        SET               
+ 1090:d=8  hl=2 l=  13 prim:         UTCTIME           :261213111935Z
+ 1105:d=6  hl=2 l=  47 cons:       SEQUENCE          
+ 1107:d=7  hl=2 l=   9 prim:        OBJECT            :messageDigest
+ 1118:d=7  hl=2 l=  34 cons:        SET               
+ 1120:d=8  hl=2 l=  32 prim:         OCTET STRING      [HEX DUMP]:60B7A210B81656A870DA261891E0C452578DA1A36CE1A8B8F56AF971D1B81AF7
+ 1154:d=6  hl=2 l= 121 cons:       SEQUENCE          
+ 1156:d=7  hl=2 l=   9 prim:        OBJECT            :S/MIME Capabilities
+ 1167:d=7  hl=2 l= 108 cons:        SET               
+ 1169:d=8  hl=2 l= 106 cons:         SEQUENCE          
+ 1171:d=9  hl=2 l=  11 cons:          SEQUENCE          
+ 1173:d=10 hl=2 l=   9 prim:           OBJECT            :aes-256-cbc
+ 1184:d=9  hl=2 l=  11 cons:          SEQUENCE          
+ 1186:d=10 hl=2 l=   9 prim:           OBJECT            :aes-192-cbc
+ 1197:d=9  hl=2 l=  11 cons:          SEQUENCE          
+ 1199:d=10 hl=2 l=   9 prim:           OBJECT            :aes-128-cbc
+ 1210:d=9  hl=2 l=  10 cons:          SEQUENCE          
+ 1212:d=10 hl=2 l=   8 prim:           OBJECT            :des-ede3-cbc
+ 1222:d=9  hl=2 l=  14 cons:          SEQUENCE          
+ 1224:d=10 hl=2 l=   8 prim:           OBJECT            :rc2-cbc
+ 1234:d=10 hl=2 l=   2 prim:           INTEGER           :80
+ 1238:d=9  hl=2 l=  13 cons:          SEQUENCE          
+ 1240:d=10 hl=2 l=   8 prim:           OBJECT            :rc2-cbc
+ 1250:d=10 hl=2 l=   1 prim:           INTEGER           :40
+ 1253:d=9  hl=2 l=   7 cons:          SEQUENCE          
+ 1255:d=10 hl=2 l=   5 prim:           OBJECT            :des-cbc
+ 1262:d=9  hl=2 l=  13 cons:          SEQUENCE          
+ 1264:d=10 hl=2 l=   8 prim:           OBJECT            :rc2-cbc
+ 1274:d=10 hl=2 l=   1 prim:           INTEGER           :28
+ 1277:d=5  hl=2 l=  13 cons:      SEQUENCE          
+ 1279:d=6  hl=2 l=   9 prim:       OBJECT            :rsaEncryption
+ 1290:d=6  hl=2 l=   0 prim:       NULL              
+ 1292:d=5  hl=4 l= 256 prim:      OCTET STRING      [HEX DUMP]:5D899E49BB1798EA2C357CE6EE828190915931EF0969E4F3B4D80EB3DDBBC677CDBB5C3E71A962FE0242FAE81C3A9E0554159F2A04FE82619E23F1020FD95ACC9D7FB4991F86371FAF0EFA1C1C601C96CB43BFEBA7AE00CC9CC5F8DB64E70333C6B8BAF9262019DE8A897A4286BCDEF0F392A1D3C2FAE71E838131558E822B1B91F2C9B3403954D17D4F197901AC89AACFF82D7E01B7D01E6E185D5F128C7FB4DA0E487D34F9620EEE47E8B84931163F38CB05BE2643B3722BD8E96CD6BDCE8E12E190E283EBB6616A302010687D8E714822A9AC73B83F5D9EAE285288FA57CA2A28F3DBD120CCD2E5D90E8AD70AE6CCC01511AC910F7898CA3ABFFF62E8FC6D

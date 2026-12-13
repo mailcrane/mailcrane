@@ -1,6 +1,6 @@
 # End-to-end encryption: design note
 
-How OpenPGP (#65, parts #525–#529) and S/MIME (#66, parts #665–#669) fit into Mailcrane. The decisions are in [0010](decisions/0010-openpgp-library-and-crate.md) (OpenPGP) and 0012 (S/MIME, to come); this note is the map they hang on. All crypto UI stays behind a feature flag that's off in every build until the lead turns it on.
+How OpenPGP (#65, parts #525–#529) and S/MIME (#66, parts #665–#669) fit into Mailcrane. The decisions are in [0010](decisions/0010-openpgp-library-and-crate.md) (OpenPGP) and [0015](decisions/0015-smime-library-and-crate.md) (S/MIME); this note is the map they hang on. All crypto UI stays behind a feature flag that's off in every build until the lead turns it on.
 
 ## What we protect, and from whom
 

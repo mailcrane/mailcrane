@@ -1,0 +1,3 @@
+Content-Type: text/plain
+
+Hello from the example.org S/MIME fixtures.

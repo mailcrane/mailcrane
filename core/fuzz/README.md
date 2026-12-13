@@ -16,6 +16,9 @@ target for 10 minutes and keeps the corpus between runs.
 | `pgp_key_parse` | `mailcrane_pgp::parse_keys`, then each key's info, armored export and a merge with itself | `tests/fixtures/pgp/*.asc` |
 | `pgp_mime_parse` | `mailcrane_mime::protected::protection` (PGP/MIME and inline PGP structure) | `tests/fixtures/pgp/*.eml` |
 | `ics_parse` | `mailcrane_mime::calendar::method_of` and `parse_invite`, then `reply_ics` for the first attendee | `tests/fixtures/calendar/*.ics` |
+| `smime_cert_parse` | `mailcrane_smime::parse_certificate`, each address through `is_valid_address`, and `parse_smime_capabilities` | `tests/fixtures/smime/*.der` |
+| `smime_cms_parse` | `mailcrane_smime::parse_content_info` (BER included), then every certificate a SignedData carries | `tests/fixtures/smime/*.der` |
+| `smime_pkcs12_parse` | `mailcrane_smime::pkcs12::parse`, with the fixtures' password and an empty one | `tests/fixtures/smime/*.p12` |
 
 ## Running a target
 

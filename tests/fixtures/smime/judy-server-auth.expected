@@ -1,0 +1,12 @@
+subject=CN=Judy Server Auth
+issuer=CN=Example Test CA,O=Example Org
+serial=07D1
+notBefore=2026-01-01 00:00:00Z
+notAfter=2036-01-01 00:00:00Z
+sha256 Fingerprint=EC:43:B6:39:37:63:8B:C6:40:76:66:55:77:8D:28:C7:C1:5B:86:2F:E4:13:AC:07:75:B1:7D:13:79:B5:2D:37
+X509v3 Subject Alternative Name: 
+    email:judy@example.org
+X509v3 Key Usage: critical
+    Digital Signature, Key Encipherment
+X509v3 Extended Key Usage: 
+    TLS Web Server Authentication

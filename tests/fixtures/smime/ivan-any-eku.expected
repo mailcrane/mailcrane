@@ -1,0 +1,12 @@
+subject=CN=Ivan Any EKU
+issuer=CN=Example Test CA,O=Example Org
+serial=1BA4
+notBefore=2026-01-01 00:00:00Z
+notAfter=2036-01-01 00:00:00Z
+sha256 Fingerprint=64:4A:30:8E:3A:C4:AB:F7:1B:32:14:86:D0:27:CD:FF:89:0E:B2:2C:BF:F1:3A:5B:97:6E:D0:FB:C6:B7:7C:13
+X509v3 Subject Alternative Name: 
+    email:ivan@example.org
+X509v3 Key Usage: critical
+    Digital Signature
+X509v3 Extended Key Usage: 
+    Any Extended Key Usage

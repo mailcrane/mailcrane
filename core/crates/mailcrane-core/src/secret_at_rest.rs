@@ -8,8 +8,8 @@
 //! and an id (for an OpenPGP secret key, its fingerprint). A blob copied onto another row, reused for
 //! another purpose, or written in an older format fails to unwrap.
 //!
-//! This module is the only caller of [`KeyWrap`]. OpenPGP (#525) and S/MIME (0012) both use it, so
-//! neither depends on the other.
+//! This module is the only caller of [`KeyWrap`]. OpenPGP (#525) uses it; S/MIME doesn't, since its
+//! private keys stay in the platform keystore (ADR 0015).
 
 use std::fmt;
 

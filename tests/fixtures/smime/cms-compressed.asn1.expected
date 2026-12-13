@@ -1,0 +1,11 @@
+    0:d=0  hl=3 l= 133 cons: SEQUENCE          
+    3:d=1  hl=2 l=  11 prim:  OBJECT            :id-smime-ct-compressedData
+   16:d=1  hl=2 l= 118 cons:  cont [ 0 ]        
+   18:d=2  hl=2 l= 116 cons:   SEQUENCE          
+   20:d=3  hl=2 l=   1 prim:    INTEGER           :00
+   23:d=3  hl=2 l=  13 cons:    SEQUENCE          
+   25:d=4  hl=2 l=  11 prim:     OBJECT            :zlib compression
+   38:d=3  hl=2 l=  96 cons:    SEQUENCE          
+   40:d=4  hl=2 l=   9 prim:     OBJECT            :pkcs7-data
+   51:d=4  hl=2 l=  83 cons:     cont [ 0 ]        
+   53:d=5  hl=2 l=  81 prim:      OCTET STRING      [HEX DUMP]:789C73CECF2B49CD2BD10DA92C48B5522849AD28D12FC849CCCCE3E5E2E5F248CDC9C957482BCACF5528C9485548AD48CC2DC849D5CB2F4A5708D6F7F5F4755548CBAC28292D4A2DD6E3E50200A53C188F

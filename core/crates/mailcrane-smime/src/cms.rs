@@ -1,0 +1,358 @@
+//! The structure of a CMS message (RFC 5652), parse only.
+//!
+//! [`parse_content_info`] says what kind of CMS content a message holds and exposes what #667
+//! needs to pick keys and certificates: signer and recipient identifiers, algorithm OIDs, and the
+//! certificates a signed message carries. It never verifies a signature or decrypts anything.
+
+use cms::content_info::ContentInfo;
+use cms::enveloped_data::{
+    KeyAgreeRecipientIdentifier, RecipientIdentifier, RecipientInfo, RecipientInfos,
+};
+use cms::signed_data::{SignedData, SignerIdentifier};
+use der::asn1::ObjectIdentifier;
+use der::{Any, Decode, Encode, Tag, TagNumber, Tagged};
+use spki::AlgorithmIdentifierOwned;
+use thiserror::Error;
+
+use crate::ber::{self, BerError};
+use crate::cert::{parse_smime_capabilities, SmimeCapability};
+use crate::{oid_string, MAX_CERTS_PER_MESSAGE, MAX_CMS_BYTES, MAX_SIGNERS};
+
+const ID_DATA: ObjectIdentifier = ObjectIdentifier::new_unwrap("1.2.840.113549.1.7.1");
+const ID_SIGNED_DATA: ObjectIdentifier = ObjectIdentifier::new_unwrap("1.2.840.113549.1.7.2");
+const ID_ENVELOPED_DATA: ObjectIdentifier = ObjectIdentifier::new_unwrap("1.2.840.113549.1.7.3");
+/// id-ct-authEnvelopedData (RFC 5083 §1).
+const ID_AUTH_ENVELOPED_DATA: ObjectIdentifier =
+    ObjectIdentifier::new_unwrap("1.2.840.113549.1.9.16.1.23");
+/// id-ct-compressedData (RFC 3274 §1.1).
+const ID_COMPRESSED_DATA: ObjectIdentifier =
+    ObjectIdentifier::new_unwrap("1.2.840.113549.1.9.16.1.9");
+/// smimeCapabilities (RFC 8551 §2.5.2).
+const SMIME_CAPABILITIES: ObjectIdentifier = ObjectIdentifier::new_unwrap("1.2.840.113549.1.9.15");
+
+/// Why a CMS message was refused. Never carries input bytes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Error)]
+pub enum CmsError {
+    /// Over [`MAX_CMS_BYTES`].
+    #[error("CMS message over the size limit")]
+    TooLarge,
+    /// The BER normaliser refused it (depth, element count, bad encoding).
+    #[error("CMS encoding refused: {0}")]
+    Encoding(BerError),
+    /// More than [`MAX_CERTS_PER_MESSAGE`] certificates.
+    #[error("too many certificates")]
+    TooManyCertificates,
+    /// More than [`MAX_SIGNERS`] signers.
+    #[error("too many signers")]
+    TooManySigners,
+    /// Not a CMS ContentInfo, or one whose fields don't decode.
+    #[error("not a valid CMS message")]
+    Malformed,
+}
+
+/// A signer or recipient as CMS names it (RFC 5652 §5.3, §6.2.1).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum CmsIdentifier {
+    /// issuerAndSerialNumber: the issuer Name (DER) and the serial's content octets.
+    IssuerAndSerial {
+        /// The issuer, DER.
+        issuer: Vec<u8>,
+        /// The serial number's content octets.
+        serial: Vec<u8>,
+    },
+    /// subjectKeyIdentifier.
+    SubjectKeyId(Vec<u8>),
+}
+
+/// One SignerInfo (RFC 5652 §5.3).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SignerSummary {
+    /// Who signed.
+    pub id: CmsIdentifier,
+    /// digestAlgorithm, dotted.
+    pub digest_algorithm: String,
+    /// signatureAlgorithm, dotted.
+    pub signature_algorithm: String,
+    /// Whether signed attributes are present.
+    pub has_signed_attributes: bool,
+    /// The SMIMECapabilities signed attribute, when present and readable.
+    pub smime_capabilities: Option<Vec<SmimeCapability>>,
+}
+
+/// signed-data (RFC 5652 §5).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SignedSummary {
+    /// digestAlgorithms, dotted.
+    pub digest_algorithms: Vec<String>,
+    /// eContentType, dotted.
+    pub content_type: String,
+    /// No eContent: a detached signature (multipart/signed).
+    pub detached: bool,
+    /// The X.509 certificates it carries, DER, at most [`MAX_CERTS_PER_MESSAGE`].
+    pub certificates: Vec<Vec<u8>>,
+    /// The signers, at most [`MAX_SIGNERS`].
+    pub signers: Vec<SignerSummary>,
+}
+
+/// What kind of RecipientInfo (RFC 5652 §6.2).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RecipientKind {
+    /// ktri: key transport (RSA).
+    KeyTransport,
+    /// kari: key agreement (ECDH).
+    KeyAgreement,
+    /// kekri: a previously shared key.
+    Kek,
+    /// pwri: a password.
+    Password,
+    /// ori: anything else.
+    Other,
+}
+
+/// One RecipientInfo.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RecipientSummary {
+    /// Its kind.
+    pub kind: RecipientKind,
+    /// The certificates it names: one for key transport, one per recipient for key agreement,
+    /// none for the other kinds.
+    pub ids: Vec<CmsIdentifier>,
+    /// keyEncryptionAlgorithm, dotted, when the kind has one.
+    pub key_encryption_algorithm: Option<String>,
+    /// The wrapped content key, for key transport only: what
+    /// [`crate::SmimeKeyOps::decrypt_key_transport`] unwraps.
+    pub encrypted_key: Option<Vec<u8>>,
+}
+
+/// enveloped-data (RFC 5652 §6).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EnvelopedSummary {
+    /// The recipients.
+    pub recipients: Vec<RecipientSummary>,
+    /// contentEncryptionAlgorithm, dotted.
+    pub content_encryption_algorithm: String,
+}
+
+/// What a CMS ContentInfo holds.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum CmsContent {
+    /// signed-data.
+    Signed(SignedSummary),
+    /// enveloped-data.
+    Enveloped(EnvelopedSummary),
+    /// authEnveloped-data (RFC 5083); recognised by OID only in this release.
+    AuthEnveloped,
+    /// compressed-data (RFC 3274).
+    Compressed,
+    /// Plain data.
+    Data,
+    /// Any other content type, dotted.
+    Other(String),
+}
+
+/// Classifies a CMS ContentInfo, DER or BER. See [`CmsContent`].
+pub fn parse_content_info(input: &[u8]) -> Result<CmsContent, CmsError> {
+    if input.len() > MAX_CMS_BYTES {
+        return Err(CmsError::TooLarge);
+    }
+    let der = ber::to_der(input, &ber::Limits::new(MAX_CMS_BYTES)).map_err(|e| match e {
+        BerError::TooLarge => CmsError::TooLarge,
+        other => CmsError::Encoding(other),
+    })?;
+    let info = ContentInfo::from_der(&der).map_err(|_| CmsError::Malformed)?;
+    let content = info.content.to_der().map_err(|_| CmsError::Malformed)?;
+    Ok(match info.content_type {
+        ID_SIGNED_DATA => CmsContent::Signed(signed(&content)?),
+        ID_ENVELOPED_DATA => CmsContent::Enveloped(enveloped(&content)?),
+        ID_AUTH_ENVELOPED_DATA => CmsContent::AuthEnveloped,
+        ID_COMPRESSED_DATA => CmsContent::Compressed,
+        ID_DATA => CmsContent::Data,
+        other => CmsContent::Other(oid_string(&other)),
+    })
+}
+
+fn identifier_from_issuer_serial(
+    issuer: &x509_cert::name::Name,
+    serial: &x509_cert::serial_number::SerialNumber,
+) -> Result<CmsIdentifier, CmsError> {
+    Ok(CmsIdentifier::IssuerAndSerial {
+        issuer: issuer.to_der().map_err(|_| CmsError::Malformed)?,
+        serial: serial.as_bytes().to_vec(),
+    })
+}
+
+fn signed(content: &[u8]) -> Result<SignedSummary, CmsError> {
+    let data = SignedData::from_der(content).map_err(|_| CmsError::Malformed)?;
+    let mut certificates = Vec::new();
+    for choice in data.certificates.iter().flat_map(|set| set.0.iter()) {
+        if let cms::cert::CertificateChoices::Certificate(cert) = choice {
+            if certificates.len() == MAX_CERTS_PER_MESSAGE {
+                return Err(CmsError::TooManyCertificates);
+            }
+            certificates.push(cert.to_der().map_err(|_| CmsError::Malformed)?);
+        }
+    }
+    if data.signer_infos.0.len() > MAX_SIGNERS {
+        return Err(CmsError::TooManySigners);
+    }
+    let mut signers = Vec::new();
+    for info in data.signer_infos.0.iter() {
+        let id = match &info.sid {
+            SignerIdentifier::IssuerAndSerialNumber(i) => {
+                identifier_from_issuer_serial(&i.issuer, &i.serial_number)?
+            }
+            SignerIdentifier::SubjectKeyIdentifier(ski) => {
+                CmsIdentifier::SubjectKeyId(ski.0.as_bytes().to_vec())
+            }
+        };
+        let smime_capabilities = info
+            .signed_attrs
+            .iter()
+            .flat_map(|attrs| attrs.iter())
+            .find(|a| a.oid == SMIME_CAPABILITIES)
+            .and_then(|a| a.values.iter().next())
+            .and_then(|v| v.to_der().ok())
+            .and_then(|v| parse_smime_capabilities(&v).ok());
+        signers.push(SignerSummary {
+            id,
+            digest_algorithm: oid_string(&info.digest_alg.oid),
+            signature_algorithm: oid_string(&info.signature_algorithm.oid),
+            has_signed_attributes: info.signed_attrs.is_some(),
+            smime_capabilities,
+        });
+    }
+    Ok(SignedSummary {
+        digest_algorithms: data
+            .digest_algorithms
+            .iter()
+            .map(|a| oid_string(&a.oid))
+            .collect(),
+        content_type: oid_string(&data.encap_content_info.econtent_type),
+        detached: data.encap_content_info.econtent.is_none(),
+        certificates,
+        signers,
+    })
+}
+
+/// Reads EnvelopedData (RFC 5652 §6.1) field by field rather than with `cms`'s strict type, so
+/// an encryptedContent sent as a constructed `[0]` (OpenSSL `-stream`, which a schema-less BER
+/// normaliser can't flatten) still classifies.
+fn enveloped(content: &[u8]) -> Result<EnvelopedSummary, CmsError> {
+    let fields = Vec::<Any>::from_der(content).map_err(|_| CmsError::Malformed)?;
+    let mut fields = fields.into_iter();
+    let version = fields.next().ok_or(CmsError::Malformed)?;
+    if version.tag() != Tag::Integer {
+        return Err(CmsError::Malformed);
+    }
+    let mut next = fields.next().ok_or(CmsError::Malformed)?;
+    let originator_info = Tag::ContextSpecific {
+        constructed: true,
+        number: TagNumber::N0,
+    };
+    if next.tag() == originator_info {
+        next = fields.next().ok_or(CmsError::Malformed)?;
+    }
+    let infos = RecipientInfos::from_der(&next.to_der().map_err(|_| CmsError::Malformed)?)
+        .map_err(|_| CmsError::Malformed)?;
+    let encrypted = fields.next().ok_or(CmsError::Malformed)?;
+    let encrypted = Vec::<Any>::from_der(&encrypted.to_der().map_err(|_| CmsError::Malformed)?)
+        .map_err(|_| CmsError::Malformed)?;
+    let algorithm = encrypted.get(1).ok_or(CmsError::Malformed)?;
+    let algorithm = algorithm
+        .decode_as::<AlgorithmIdentifierOwned>()
+        .map_err(|_| CmsError::Malformed)?;
+    let mut recipients = Vec::new();
+    for info in infos.0.iter() {
+        recipients.push(recipient(info)?);
+    }
+    Ok(EnvelopedSummary {
+        recipients,
+        content_encryption_algorithm: oid_string(&algorithm.oid),
+    })
+}
+
+fn recipient(info: &RecipientInfo) -> Result<RecipientSummary, CmsError> {
+    Ok(match info {
+        RecipientInfo::Ktri(k) => RecipientSummary {
+            kind: RecipientKind::KeyTransport,
+            ids: vec![match &k.rid {
+                RecipientIdentifier::IssuerAndSerialNumber(i) => {
+                    identifier_from_issuer_serial(&i.issuer, &i.serial_number)?
+                }
+                RecipientIdentifier::SubjectKeyIdentifier(ski) => {
+                    CmsIdentifier::SubjectKeyId(ski.0.as_bytes().to_vec())
+                }
+            }],
+            key_encryption_algorithm: Some(oid_string(&k.key_enc_alg.oid)),
+            encrypted_key: Some(k.enc_key.as_bytes().to_vec()),
+        },
+        RecipientInfo::Kari(k) => {
+            let mut ids = Vec::new();
+            for key in k.recipient_enc_keys.iter() {
+                ids.push(match &key.rid {
+                    KeyAgreeRecipientIdentifier::IssuerAndSerialNumber(i) => {
+                        identifier_from_issuer_serial(&i.issuer, &i.serial_number)?
+                    }
+                    KeyAgreeRecipientIdentifier::RKeyId(r) => {
+                        CmsIdentifier::SubjectKeyId(r.subject_key_identifier.0.as_bytes().to_vec())
+                    }
+                });
+            }
+            RecipientSummary {
+                kind: RecipientKind::KeyAgreement,
+                ids,
+                key_encryption_algorithm: Some(oid_string(&k.key_enc_alg.oid)),
+                encrypted_key: None,
+            }
+        }
+        RecipientInfo::Kekri(k) => RecipientSummary {
+            kind: RecipientKind::Kek,
+            ids: Vec::new(),
+            key_encryption_algorithm: Some(oid_string(&k.key_enc_alg.oid)),
+            encrypted_key: None,
+        },
+        RecipientInfo::Pwri(p) => RecipientSummary {
+            kind: RecipientKind::Password,
+            ids: Vec::new(),
+            key_encryption_algorithm: Some(oid_string(&p.key_enc_alg.oid)),
+            encrypted_key: None,
+        },
+        RecipientInfo::Ori(_) => RecipientSummary {
+            kind: RecipientKind::Other,
+            ids: Vec::new(),
+            key_encryption_algorithm: None,
+            encrypted_key: None,
+        },
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn garbage_and_oversized_input_is_refused() {
+        assert_eq!(
+            parse_content_info(&[]),
+            Err(CmsError::Encoding(BerError::Truncated))
+        );
+        assert_eq!(parse_content_info(&[0x30, 0x00]), Err(CmsError::Malformed));
+        assert_eq!(
+            parse_content_info(&vec![0; MAX_CMS_BYTES + 1]),
+            Err(CmsError::TooLarge)
+        );
+    }
+
+    #[test]
+    fn an_unknown_content_type_is_classified_as_other() -> Result<(), Box<dyn std::error::Error>> {
+        // ContentInfo { 1.2.3.4, [0] NULL }
+        let input = [
+            0x30, 0x09, 0x06, 0x03, 0x2a, 0x03, 0x04, 0xa0, 0x02, 0x05, 0x00,
+        ];
+        assert_eq!(
+            parse_content_info(&input)?,
+            CmsContent::Other("1.2.3.4".into())
+        );
+        Ok(())
+    }
+}

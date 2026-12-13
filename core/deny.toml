@@ -46,17 +46,20 @@ deny = [
 yanked = "deny"
 # Both come in through rPGP (pgp 0.21.1, ADR 0010) and can't be upgraded until
 # it moves. The lead accepted them on #525, with the maintainer's permission.
-# Revisit with #677, before 1.0 (#67).
+# Revisit with #677, before 1.0 (#67). mailcrane-smime (ADR 0015) pulls in the
+# same rsa 0.9 and crypto-bigint 0.5, but uses only their public-key side in
+# the app: S/MIME private keys stay in the platform keystore, and the in-Rust
+# private-key operations are test-only (its `test-key-ops` feature, #665).
 ignore = [
     # The Marvin attack: a timing side channel in RSA private-key decryption
     # (rsa 0.9). Reached only with an imported RSA secret key, once per message
     # opened on the phone, which gives the sender no timing to measure. Our own
     # keys are Ed25519/Cv25519. Fixed by rsa 0.10.
-    { id = "RUSTSEC-2023-0071", reason = "rsa 0.9 through rPGP; imported RSA secret keys only, no remote timing oracle; revisit with #677" },
+    { id = "RUSTSEC-2023-0071", reason = "rsa 0.9 through rPGP (and mailcrane-smime, public keys only outside tests); imported RSA secret keys only, no remote timing oracle; revisit with #677" },
     # Timing variability in crypto-bigint 0.5 (through elliptic-curve 0.13 for
     # NIST P-256/384/521, and cx448). Reached only with imported NIST or X448
     # secret keys, under the same conditions. Fixed by crypto-bigint 0.6.
-    { id = "RUSTSEC-2026-0387", reason = "crypto-bigint 0.5 through rPGP; imported NIST/X448 secret keys only, no remote timing oracle; revisit with #677" },
+    { id = "RUSTSEC-2026-0387", reason = "crypto-bigint 0.5 through rPGP (and mailcrane-smime, public keys only outside tests); imported NIST/X448 secret keys only, no remote timing oracle; revisit with #677" },
     # A wrong result from the AVX-512 backend of curve25519-dalek 4.0.0 to 4.1.3
     # (through rPGP). That backend is chosen at run time only in builds made with
     # a nightly compiler (its `simd` backend needs nightly features); the
