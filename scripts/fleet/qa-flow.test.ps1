@@ -225,6 +225,8 @@ $r = Run "tap-text-if `"I understand`" 1`ntap 1 2" @{ FAKE_DUMP = $dump }
 CheckRun $r ($r.Code -eq 0 -and $r.Out -match 'ok, 2 steps' -and $r.Log -match 'input tap 1 2') 'tap-text-if goes on when the dialog never shows'
 $r = Run "tap-text-if `"Server`" 1" @{ FAKE_DUMP = '<node text="Server" />' }
 CheckRun $r ($r.Code -eq 1 -and $r.Out -match 'no bounds') 'tap-text-if still fails for a node it cannot tap'
+$r = Run "tap-text-if `"I understand`" 1" @{ FAKE_DUMP = 'UI hierarchy dumped to: /dev/tty' }
+CheckRun $r ($r.Code -eq 1 -and $r.Out -match 'no screen XML') 'tap-text-if does not skip when uiautomator gave no screen at all'
 $r = Run "key 111`nkey back"
 CheckRun $r ($r.Code -eq 0 -and $r.Log -match 'keyevent 111' -and $r.Log -match 'keyevent KEYCODE_BACK') 'key 111 is sent as the number'
 

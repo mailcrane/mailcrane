@@ -191,7 +191,8 @@ function Tap-Text([string] $Text, [int] $Seconds, [string] $Which, [switch] $Opt
         }
         Start-Sleep -Milliseconds $pollMs
     } while ([DateTime]::UtcNow -lt $deadline)
-    if ($Optional -and -not $script:NodeWithoutBounds) { return }
+    # An optional step may find nothing, but not because uiautomator gave no screen at all (#2211 review).
+    if ($Optional -and -not $script:NodeWithoutBounds -and -not $script:DumpError -and -not $script:IdleError) { return }
     $noBounds = $script:NodeWithoutBounds
     $why = if ($noBounds) { " (a node has that text but no bounds to tap)" } elseif ($script:IdleError) { " (uiautomator said 'could not get idle state': the screen never went idle; wait for it to stop first)" } elseif ($script:DumpError) { " ($script:DumpError)" } else { '' }
     throw "timeout after $Seconds s: no node with the text '$Text' to tap$why"
