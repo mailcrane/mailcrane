@@ -548,6 +548,11 @@ $logWritten = $false
 function Write-LogRow([string] $Outcome, $ExitCode) {
     if ($script:logWritten) { return }
     $script:logWritten = $true
+    # -Cancel logged this run already when it stopped it; a run that still reaches here doesn't log it twice.
+    try {
+        $mine = Get-Content -Raw -LiteralPath $script:jobRecordPath -ErrorAction Stop | ConvertFrom-Json
+        if ("$($mine.exit)" -eq 'cancelled') { return }
+    } catch {}
     $now = [DateTime]::UtcNow
     $seen = Stop-HeavySampler $script:logSampler
     $script:logSampler = $null

@@ -12,6 +12,7 @@ $ErrorActionPreference = 'Stop'
 $here = Split-Path -Parent $MyInvocation.MyCommand.Path
 $heavy = Join-Path $here 'heavy.ps1'
 . (Join-Path $here 'heavy-log.ps1')
+. (Join-Path $here 'heavy-jobs.ps1')
 $failed = $false
 $tmp = [IO.Path]::GetTempPath()
 $env:MAILCRANE_HEAVY_MUTEX = "Global\mailcrane-heavy-log-test-$PID"
@@ -127,6 +128,16 @@ $rows = @(Get-Rows)
 Check ($rows.Count -eq 6 -and $rows[5].outcome -eq 'cancelled' -and $rows[5].seat -eq 'log-seat') "-Cancel writes a cancelled row for the run it stops ($($rows.Count) rows)"
 if ($rows.Count -eq 6) { Check ([double]::Parse($rows[5].run, [Globalization.CultureInfo]::InvariantCulture) -ge 1) "the cancelled row's run_s counts from taking the slot ($($rows[5].run))" }
 if (-not $holder.HasExited) { Stop-Process -Id $holder.Id -Force -ErrorAction SilentlyContinue }
+
+# 6b. A run that -Cancel already logged doesn't log itself again, if it reaches its end anyway.
+Reset-Log
+$ghost = Start-Heavy @('powershell.exe', '-NoProfile', '-Command', 'Start-Sleep -Seconds 4')
+Wait-Holder
+Start-Sleep -Seconds 1
+$rec = @(Get-HeavyJobRecords $env:MAILCRANE_HEAVY_LOCK_FILE | Where-Object { $null -eq $_.endedTicks }) | Select-Object -First 1
+if ($rec) { Complete-HeavyJobRecord $env:MAILCRANE_HEAVY_LOCK_FILE ([int]$rec.pid) ([long]$rec.pidStart) 'cancelled' }
+$ghost.WaitForExit(60000) | Out-Null
+Check ($rec -and @(Get-Rows).Count -eq 0) "a run whose record says cancelled writes no row of its own ($(@(Get-Rows).Count) rows)"
 
 # 7. Two runs at once: whole rows, one each.
 Reset-Log

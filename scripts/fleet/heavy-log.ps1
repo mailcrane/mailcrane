@@ -49,8 +49,9 @@ function Get-HeavyCommandClass([string[]] $Words) {
         if ($text -match '(?i)roborazzi') { return 'gradle-roborazzi' }
         if ($text -match '(?i)connected') { return 'gradle-connected' }
         if ($text -match '(?i)lint|detekt') { return 'gradle-lint' }
+        if ($text -match '(?i)assemble|bundle') { return 'gradle-assemble' }
         if ($text -match '(?i)test') { return 'gradle-test' }
-        if ($text -match '(?i)assemble|bundle|build|compile') { return 'gradle-assemble' }
+        if ($text -match '(?i)build|compile') { return 'gradle-assemble' }
         return 'other'
     }
     if ($words[0] -match '(^|[\\/])cargo(\.exe|\.cmd|\.bat)?$') {
