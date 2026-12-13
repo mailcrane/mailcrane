@@ -636,15 +636,22 @@ pub fn parse_text_bodies(args: &Value) -> Result<Vec<EmailText>, JmapError> {
             let text_ids: HashSet<&str> = text_body
                 .iter()
                 .take(MAX_TEXT_BODY_IDS)
+                // Only readable text ends the walk: an inline image listed in
+                // `textBody` (§4.1.4) is not text before the encrypted part.
+                .filter(|p| has_type(p, "text/plain") || has_type(p, "text/html"))
                 .filter_map(|p| p.get("partId").and_then(Value::as_str))
                 .collect();
             // The server's own parse of the parts, the one its `textBody`
-            // comes from. No structure, or one too large to follow before its
-            // text: read as encrypted, so nothing is indexed.
+            // comes from. No structure (missing or `null`), or one too large
+            // to follow before its text: read as encrypted, so nothing is
+            // indexed.
             let mut nodes_left = MAX_PART_NODES;
-            let encrypted = e.get("bodyStructure").is_none_or(|root| {
-                opens_encrypted(root, true, 0, &text_ids, &mut false, &mut nodes_left)
-            });
+            let encrypted = e
+                .get("bodyStructure")
+                .filter(|root| root.is_object())
+                .is_none_or(|root| {
+                    opens_encrypted(root, true, 0, &text_ids, &mut false, &mut nodes_left)
+                });
             let values = e.get("bodyValues");
             let mut parts = Vec::new();
             let mut incomplete = false;
@@ -947,6 +954,20 @@ mod tests {
         ]});
         let list = parse_text_bodies(&args).expect("parse");
         assert!(list.iter().all(|e| !e.encrypted), "{list:?}");
+        // A `null` structure is no structure; an inline image listed in
+        // `textBody` ahead of S/MIME is not readable text before it.
+        let args = json!({"list": [
+            {"id": "N1", "bodyStructure": null,
+             "textBody": [{"partId": "1", "type": "text/plain"}],
+             "bodyValues": {"1": {"value": "x"}}},
+            {"id": "I1", "bodyStructure": {"type": "multipart/mixed", "subParts": [
+                {"partId": "1", "type": "image/png"},
+                {"type": "multipart/mixed", "subParts": [
+                    {"partId": "2", "type": "application/pkcs7-mime"}]}]},
+             "textBody": [{"partId": "1", "type": "image/png"}], "bodyValues": {}}
+        ]});
+        let list = parse_text_bodies(&args).expect("parse");
+        assert!(list.iter().all(|e| e.encrypted), "{list:?}");
         let many: Vec<Value> = (0..=MAX_TEXT_PARTS)
             .map(|i| json!({"partId": i.to_string(), "type": "text/plain"}))
             .collect();
