@@ -789,11 +789,14 @@ fn importing_another_accounts_key_keeps_its_owner_and_its_protection() {
     assert_eq!(policy_of(&store, ALICE), WrapPolicy::Plain.code());
 }
 
+/// What a [`Racing`] key wrap runs once, on its first `wrap`.
+type Hook = Box<dyn FnOnce(&MemoryKeyWrap) + Send>;
+
 /// `MemoryKeyWrap` that runs `hook` once, on its first `wrap`: the other side of a race.
 #[derive(Default)]
 struct Racing {
     memory: MemoryKeyWrap,
-    hook: Mutex<Option<Box<dyn FnOnce(&MemoryKeyWrap) + Send>>>,
+    hook: Mutex<Option<Hook>>,
 }
 
 impl KeyWrap for Racing {
