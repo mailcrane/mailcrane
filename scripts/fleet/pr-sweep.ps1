@@ -124,7 +124,11 @@ It also skips board-tasks.ps1 -Apply (#1205), which marks Synapse board tasks do
 .PARAMETER NoDisk
 Don't run disk-watch.ps1 (#1067). Without it, a table sweep on this machine checks the free space on the
 .worktrees drive: under 50 GB a DISK LOW row (a flag), under 30 GB it also starts disk-sweep -Apply through
-heavy.ps1 by itself, and under 10 GB a DISK CRITICAL line for the lead to pass to the maintainer.
+heavy.ps1 by itself, and under 10 GB a DISK CRITICAL line for the lead to pass to the maintainer. With -Report the same check runs
+after the report (#1525), or one line "disk watch skipped (<reason>)" says why not (-NoDisk, -Json, CI).
+
+.PARAMETER DiskStateFile
+For the tests: disk-watch.ps1's -StateFile, so a test never reads or writes the real state in .worktrees.
 
 .PARAMETER DiskFreeGB
 For the tests: the free space disk-watch.ps1 assumes, in GB. Giving it runs the disk check with -Json too.
@@ -186,6 +190,8 @@ param(
     # Skip the disk check (disk-watch.ps1, #1067). It's skipped anyway with -Json, -Out json and in CI.
     [switch] $NoDisk,
     [double] $DiskFreeGB = -1,
+# For the tests: disk-watch.ps1's state file (-StateFile), so a test never touches the real one in .worktrees.
+[string] $DiskStateFile = '',
     # Skip the memory check (#1971). It's skipped anyway with -Json, -Out json and in CI.
     [switch] $NoMemory,
     [double] $MemoryFreeMB = -1,
@@ -1323,6 +1329,47 @@ if ($flakyFixture -or $flakyLive) {
 }
 $flakyFlagged = @($flaky | Where-Object { $_.flagged })
 
+# The Synapse bus (#883) and the disk (#1067) are checked by the table sweep and by -Report (#1525), through these.
+$busDown = $false
+$diskLow = $false
+# Up, restarted (post the alert line it prints), or down.
+function Invoke-BusWatch {
+    if (-not $NoBus -and -not $Json -and -not $env:GITHUB_ACTIONS) {
+        $busOut = & (Get-Process -Id $PID).Path -NoProfile -ExecutionPolicy Bypass -File (Join-Path $PSScriptRoot 'bus-watchdog.ps1')
+        $busCode = $LASTEXITCODE
+        $busOut | ForEach-Object { Write-Output $_ }
+        $script:busDown = $busCode -ne 0
+        # Board tasks (#1205): done for a merged PR or closed issue, the owner told once. Lines show only what changed or
+        # what it left (a PR closed unmerged, its issue open). Never with the bus down; a failure is one line.
+        if (-not $script:busDown) {
+            $btOut = & (Get-Process -Id $PID).Path -NoProfile -ExecutionPolicy Bypass -File (Join-Path $PSScriptRoot 'board-tasks.ps1') -Apply
+            $btOut | ForEach-Object { Write-Output $_ }
+        }
+    }
+}
+# DISK LOW under 50 GB, a sweep started by itself under 30 GB, DISK CRITICAL under 10 GB. With -SayWhenSkipped (-Report), a
+# skipped check says so in one line instead of saying nothing.
+function Invoke-DiskWatch([switch] $SayWhenSkipped) {
+    # -DiskFreeGB (the tests) runs it anywhere, CI included; otherwise only a table sweep on this machine.
+    $skip = $null
+    if ($NoDisk) { $skip = '-NoDisk' }
+    elseif ($DiskFreeGB -lt 0) {
+        if ($env:GITHUB_ACTIONS) { $skip = 'CI' }
+        elseif ($Json) { $skip = '-Json' }
+        elseif ($Out -ne 'table') { $skip = "-Out $Out" }
+    }
+    if ($skip) {
+        if ($SayWhenSkipped) { Write-Output "disk watch skipped ($skip)" }
+        return
+    }
+    $diskArgs = @(if ($DiskFreeGB -ge 0) { '-FreeGB', "$DiskFreeGB" }; if ($DiskStateFile) { '-StateFile', $DiskStateFile })
+    $diskOut = & (Get-Process -Id $PID).Path -NoProfile -ExecutionPolicy Bypass -File (Join-Path $PSScriptRoot 'disk-watch.ps1') @diskArgs
+    $diskCode = $LASTEXITCODE
+    $diskOut | ForEach-Object { Write-Output $_ }
+    # 10 is low; any other failure is the check itself breaking, shown as such rather than as a silent flag.
+    if ($diskCode -eq 10) { $script:diskLow = $true }
+    elseif ($diskCode -ne 0) { Write-Output "DISK CHECK ERROR: disk-watch.ps1 exited $diskCode; run it by hand to see why."; $script:diskLow = $true }
+}
 if ($Report) {
     # UTF-8 out: the arrows and marks would reach gh garbled in the console's code page.
     try { [Console]::OutputEncoding = New-Object Text.UTF8Encoding $false } catch { }
@@ -1451,11 +1498,15 @@ if ($Report) {
     }
     # A relative -ReportDir is resolved against PowerShell's location, not .NET's current directory (they differ after cd).
     if ($ReportDir) { $ReportDir = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($ReportDir) }
+    # The bus and the disk (#1525): checked on every report run too, so hours of report-only sweeps can't let the disk fill up. Their lines
+    # come after the report, so the report's own format (#1069) is unchanged at the top; a failing check never hides the report.
+    $hostLines = @(Invoke-BusWatch; Invoke-DiskWatch -SayWhenSkipped)
     # News is anything since the last report of either edition, so an hourly doesn't repeat the daily's.
     if ($Edition -eq 'hourly' -and -not (Test-OwnerNews $figures $previousAny)) {
         # Remove the last run's files, so nothing that reads the folder posts them again.
         if ($ReportDir) { foreach ($f in 'owner-report-discord.txt', 'owner-report-data.txt', 'owner-report-merged.txt') { Remove-Item -LiteralPath (Join-Path $ReportDir $f) -Force -ErrorAction SilentlyContinue } }
         Write-Output "pr-sweep: nothing new since $(Format-OwnerTime $windowStart 'HH:mm') UTC: no report to post."
+        $hostLines | Write-Output
         exit 3
     }
     $reportLines = Format-OwnerReport $Edition $windowStart $windowEnd $figures $previous
@@ -1470,9 +1521,11 @@ if ($Report) {
         $mergedFile = Join-Path $ReportDir 'owner-report-merged.txt'
         [IO.File]::WriteAllText($mergedFile, $split.Merged, $utf8)
         Write-Output "pr-sweep: owner report written: $discordFile ($($split.Parts.Count) message(s), $(@($split.Parts | ForEach-Object { $_.Length }) -join ' + ') characters); $dataFile ($($split.Data.Length) characters); $mergedFile (for the lead, not posted)."
+        $hostLines | Write-Output
         exit 0
     }
     $reportLines | Write-Output
+    $hostLines | Write-Output
     exit 0
 }
 
@@ -1545,32 +1598,8 @@ if ($decisions.Count -gt 0) {
     $decisions | Format-Table -AutoSize -Wrap Item, Age, Seat, Title, Flag | Out-String -Width 220 | Write-Output
     $decisions | Where-Object { $_.Alert } | ForEach-Object { Write-Output $_.Alert }
 }
-# The Synapse bus (#883): up, restarted (post the alert line it prints), or down.
-$busDown = $false
-if (-not $NoBus -and -not $Json -and -not $env:GITHUB_ACTIONS) {
-    $busOut = & (Get-Process -Id $PID).Path -NoProfile -ExecutionPolicy Bypass -File (Join-Path $PSScriptRoot 'bus-watchdog.ps1')
-    $busCode = $LASTEXITCODE
-    $busOut | ForEach-Object { Write-Output $_ }
-    $busDown = $busCode -ne 0
-    # Board tasks (#1205): done for a merged PR or closed issue, the owner told once. Lines show only what changed or
-    # what it left (a PR closed unmerged, its issue open). Never with the bus down; a failure is one line.
-    if (-not $busDown) {
-        $btOut = & (Get-Process -Id $PID).Path -NoProfile -ExecutionPolicy Bypass -File (Join-Path $PSScriptRoot 'board-tasks.ps1') -Apply
-        $btOut | ForEach-Object { Write-Output $_ }
-    }
-}
-# The disk (#1067): DISK LOW under 50 GB, a sweep started by itself under 30 GB, DISK CRITICAL under 10 GB.
-$diskLow = $false
-# -DiskFreeGB (the tests) runs it anywhere, CI included; otherwise only a table sweep on this machine.
-if (-not $NoDisk -and ($DiskFreeGB -ge 0 -or (-not $Json -and $Out -eq 'table' -and -not $env:GITHUB_ACTIONS))) {
-    $diskArgs = @(if ($DiskFreeGB -ge 0) { '-FreeGB', "$DiskFreeGB" })
-    $diskOut = & (Get-Process -Id $PID).Path -NoProfile -ExecutionPolicy Bypass -File (Join-Path $PSScriptRoot 'disk-watch.ps1') @diskArgs
-    $diskCode = $LASTEXITCODE
-    $diskOut | ForEach-Object { Write-Output $_ }
-    # 10 is low; any other failure is the check itself breaking, shown as such rather than as a silent flag.
-    if ($diskCode -eq 10) { $diskLow = $true }
-    elseif ($diskCode -ne 0) { Write-Output "DISK CHECK ERROR: disk-watch.ps1 exited $diskCode; run it by hand to see why."; $diskLow = $true }
-}
+Invoke-BusWatch
+Invoke-DiskWatch
 # Memory (#1971, #2066): MEMORY LOW under 2.5 GB available, with what uses the most. -MemoryFreeMB (the tests) runs it
 # anywhere; otherwise only a table sweep on this machine. No reading, no row.
 $memoryLow = $false
