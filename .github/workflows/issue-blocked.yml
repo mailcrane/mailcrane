@@ -1,0 +1,81 @@
+# The `blocked` label on fleet issues whose spec says "Depends on: #N" while #N isn't done (#734).
+#
+# scripts/fleet/issue-blocked.ps1, run from main: for each open `fleet` issue, the latest spec comment by the
+# fleet account is read (nobody else's counts), and `blocked` is added while a listed PR isn't merged or a
+# listed issue isn't closed as completed, and removed, with one comment, when all are done. It reads
+# "Depends on:" with the parser merge.ps1 and auto-queue use (scripts/fleet/depends-on.ps1). Nothing from a PR
+# is checked out or run.
+#
+# Triggers: a push to main (a merge may have finished a dependency), every 15 minutes (an issue closed by
+# hand), and by hand; a manual run can be a dry run that changes nothing.
+#
+# Token: the roadmap GitHub App's, as auto-queue.yml uses (ROADMAP_APP_ID, ROADMAP_APP_PRIVATE_KEY), with
+# issues write, and pull requests and contents read, so the labels are written by the same account the other
+# fleet workflows use. Without the app, or the FLEET_ACCOUNT variable,
+# the job says so and changes nothing. The token is masked and revoked when the job ends.
+name: Issue blocked
+
+on:
+  push:
+    branches: [main]
+  schedule:
+    - cron: "*/15 * * * *"
+  workflow_dispatch:
+    inputs:
+      dry_run:
+        description: Say what would change, change nothing
+        type: boolean
+        default: true
+
+permissions: {}
+
+jobs:
+  blocked:
+    if: github.repository == 'mailcrane/mailcrane'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    # One run at a time: two could both add the same label or post the same comment.
+    concurrency:
+      group: issue-blocked
+      cancel-in-progress: false
+    permissions:
+      contents: read
+    env:
+      # Secrets can't be tested in `if:`; this says only whether one is set.
+      HAS_APP_KEY: ${{ secrets.ROADMAP_APP_PRIVATE_KEY != '' }}
+      FLEET_ACCOUNT: ${{ vars.FLEET_ACCOUNT }}
+    steps:
+      - name: Get the roadmap app's token
+        id: app
+        if: vars.ROADMAP_APP_ID != '' && env.HAS_APP_KEY == 'true' && env.FLEET_ACCOUNT != ''
+        uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc # v3.4.0
+        with:
+          app-id: ${{ vars.ROADMAP_APP_ID }}
+          private-key: ${{ secrets.ROADMAP_APP_PRIVATE_KEY }}
+          permission-contents: read
+          permission-pull-requests: read
+          permission-issues: write
+
+      - name: Say why nothing is labelled
+        if: steps.app.outcome != 'success'
+        run: echo "::notice::Issue blocked needs ROADMAP_APP_ID, ROADMAP_APP_PRIVATE_KEY and the FLEET_ACCOUNT variable; until they're set, no issue is labelled blocked."
+
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        if: steps.app.outcome == 'success'
+        with:
+          ref: main
+          persist-credentials: false
+
+      - name: Label the issues
+        if: steps.app.outcome == 'success'
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ steps.app.outputs.token }}
+          MERGE_FLEET_ACCOUNT: ${{ vars.FLEET_ACCOUNT }}
+          REPO: ${{ github.repository }}
+          # A scheduled or push run changes labels; a manual one is a dry run unless the box is unticked.
+          DRY_RUN: ${{ github.event_name == 'workflow_dispatch' && inputs.dry_run }}
+        run: |
+          if ($env:DRY_RUN -eq 'true') { scripts/fleet/issue-blocked.ps1 -Repo $env:REPO -DryRun }
+          else { scripts/fleet/issue-blocked.ps1 -Repo $env:REPO }
+          exit $LASTEXITCODE
