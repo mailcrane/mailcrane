@@ -1097,7 +1097,7 @@ $jobWaiting = $true
 # Records of runs that started over 24 hours ago and have ended are of no use to anyone any more. A
 # server's (#1210) runs on all day, and keeps its target folder safe from disk-sweep while it does.
 foreach ($old in @(Get-HeavyJobRecords $lockPath)) {
-    if ([long]$old.sinceTicks -lt [DateTime]::UtcNow.AddHours(-24).Ticks -and -not (Test-HeavyJobAlive ([int]$old.pid) ([long]$old.pidStart))) {
+    if ([long]$old.sinceTicks -lt [DateTime]::UtcNow.AddHours(-24).Ticks -and -not (Test-HeavyJobAlive ([int]$old.pid) ([long]$old.pidStart) $old.endedTicks)) {
         Remove-Item -Force -LiteralPath $old.Path, "$($old.Path).logged" -ErrorAction SilentlyContinue
     }
 }

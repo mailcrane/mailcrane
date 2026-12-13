@@ -1697,7 +1697,7 @@ if (-not $NoHeavy -and ($HeavyLockFile -or $SeatStatusFile -or (-not $Json -and 
     $jobLock = if ($HeavyLockFile) { $HeavyLockFile } elseif ($env:MAILCRANE_HEAVY_LOCK_FILE) { $env:MAILCRANE_HEAVY_LOCK_FILE } else { Join-Path $env:LOCALAPPDATA 'mailcrane\heavy.lock' }
     try {
         $stalled = Get-StalledWaits @(Get-HeavyJobRecords $jobLock) (Read-SeatStatuses $SeatStatusFile) $Now.ToUniversalTime() {
-            param($r) Test-HeavyJobAlive ([int]$r.pid) ([long]$r.pidStart)
+            param($r) Test-HeavyJobAlive ([int]$r.pid) ([long]$r.pidStart) $r.endedTicks
         }
     } catch {
         $stalledError = $true

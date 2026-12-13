@@ -21,6 +21,7 @@
   "findings.test.ps1": 17,
   "fleet-sections.test.ps1": 2,
   "gh-call.test.ps1": 12,
+  "heavy-alive.test.ps1": 3,
   "heavy-jobs.test.ps1": 15,
   "heavy-log.test.ps1": 70,
   "heavy-priority.test.ps1": 101,
