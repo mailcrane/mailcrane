@@ -259,7 +259,14 @@ fn a_sent_receipt_is_not_kept_in_sent() {
     send_read_receipt(&s.store, m, NOW).expect("sent");
     let id = s.store.list_outbox(s.account).expect("outbox")[0].id;
     assert!(s.store.claim_due_outbox(id, NOW).expect("claim"));
-    s.store.outbox_sent(id, &[], NOW).expect("sent");
+    // Through the outbox run's own record (#2113), not `Store::outbox_sent`.
+    let accepted = crate::outbox::AcceptedSend {
+        id,
+        rejected: vec![],
+        filed_in_sent: false,
+        at: NOW,
+    };
+    assert!(crate::outbox::record_sent(&s.store, &accepted).expect("recorded"));
     let sent = s.store.get_outbox(id).expect("read").expect("there");
     assert_eq!(sent.state, OutboxState::Sent);
     assert_eq!(sent.sent_copy, SentCopy::Skipped);
