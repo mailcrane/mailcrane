@@ -11,12 +11,19 @@ reading it fits rule 96.
 Dot-source this file. It needs Invoke-Gh (gh's stdout, or $null when gh fails) in the caller's scope.
 #>
 
+# A negated mention ("Nothing here depends on #N") doesn't count (#1866).
 # The dependencies in $Body that aren't done yet, as "#N" (or "owner/repo#N"), in order. "Depends on:" with a
 # colon counts too (a spec's line, #734). With -IssuesNeedCompleted an issue closed as not planned isn't done:
 # it comes back as "#N (not planned)" (issue-blocked.ps1); a PR's own dependencies keep the plain rule.
 function Get-OpenDependencies([string] $Repo, [string] $Body, [switch] $IssuesNeedCompleted) {
     $refs = @()
     foreach ($m in [regex]::Matches($Body, '(?im)\bdepends\s+on[*_]*:?[*_]*\s+((?:[\w.-]+/[\w.-]+)?#\d+(?:\s*(?:,|and|&)\s*(?:[\w.-]+/[\w.-]+)?#\d+)*)')) {
+        # A negated sentence ("Nothing here depends on #N", "No PR depends on #N") is no dependency (#1866):
+        # a negation word earlier on the same line cancels the match.
+        $lineStart = $Body.LastIndexOf("`n", [Math]::Max(0, $m.Index - 1)) + 1
+        if ($m.Index -lt $lineStart) { $lineStart = 0 }
+        $before = $Body.Substring($lineStart, $m.Index - $lineStart)
+        if ($before -match "(?i)\b(?:nothing|nobody|no|not|none|never|neither|nor|without)\b|n't\b|n\u2019t\b") { continue }
         foreach ($ref in [regex]::Matches($m.Groups[1].Value, '(?:([\w.-]+/[\w.-]+))?#(\d+)')) {
             $where = if ($ref.Groups[1].Success) { $ref.Groups[1].Value } else { $Repo }
             $refs += , @($where, $ref.Groups[2].Value)
