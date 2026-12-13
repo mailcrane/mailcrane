@@ -491,6 +491,8 @@ function Read-UnattendedState([string] $StateFile) {
         foreach ($property in ($raw | ConvertFrom-Json).PSObject.Properties) { $state[$property.Name] = $property.Value }
         return $state
     } catch {
+        if ($script:unattendedWarned) { return $null }
+        $script:unattendedWarned = $true
         Write-Warning "start-fleet: the unattended-restart state file $StateFile can't be read ($($_.Exception.Message)); counting each seat as restarted just now, so no unattended restart happens for an hour. Fix or delete the file to lift that."
         return $null
     }
@@ -1041,7 +1043,11 @@ if ($isUnattended) {
     # One unattended restart an hour per seat (#984).
     # An unreadable file was warned about by Read-UnattendedState, and by the check before the restart (#1289).
     $state = Read-UnattendedState $unattendedState
-    if ($null -eq $state) { $state = @{} }
+    if ($null -eq $state) {
+        # The other seats' times can't be kept; the unreadable file is set aside, not lost.
+        $state = @{}
+        try { Copy-Item -LiteralPath $unattendedState -Destination "$unattendedState.corrupt" -Force } catch { }
+    }
     $state[$Restart] = [datetime]::UtcNow.ToString('o')
     # Written before the watch below, so a run stopped during it still counts against the hour.
     [IO.File]::WriteAllText($unattendedState, ($state | ConvertTo-Json), (New-Object Text.UTF8Encoding $false))

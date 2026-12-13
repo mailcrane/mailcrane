@@ -631,6 +631,7 @@ foreach ($case in @(@('invalid JSON', '{not json'), @('an empty file', ''), @('a
     [IO.File]::WriteAllText($bad, $case[1], $utf8)
     $when = Get-LastUnattendedRestart $bad 'dev1' 3>$null
     Check ($null -ne $when -and ([datetime]::UtcNow - $when).TotalMinutes -lt 1) "$($case[0]) in the state file counts as a restart just now, so no second restart within the hour (got '$when')"
+    $script:unattendedWarned = $false   # a warning is printed once per run
     $warn = @(& { $null = Get-LastUnattendedRestart $bad 'dev1' } 3>&1 | Where-Object { $_ -is [Management.Automation.WarningRecord] })
     Check ($warn.Count -eq 1 -and "$($warn[0])" -match 'unattended-bad\.json') "$($case[0]): one warning names the state file"
 }

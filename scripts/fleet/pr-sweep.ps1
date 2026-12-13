@@ -645,8 +645,6 @@ function Get-SeatSignals($Data, $PrRows, [datetime] $At, [string] $Fleet = '') {
     return @{ Busy = $busy; LastPush = $lastPush; Unattributed = $unattributed; PrSeat = $prSeat }
 }
 
-# seat-memory.ps1's state file, from git's common directory (forward slashes, as git prints it): the main
-# checkout's .worktrees\seat-memory.json, or '' when there's no repository (#951).
 # The git common dir, or '' outside a repository. `2>$null` under Stop is an error in Windows PowerShell 5.1 (#1289).
 function Get-GitCommonDir {
     $ErrorActionPreference = 'Continue'
@@ -655,6 +653,8 @@ function Get-GitCommonDir {
     return "$dir"
 }
 
+# seat-memory.ps1's state file, from git's common directory (forward slashes, as git prints it): the main
+# checkout's .worktrees\seat-memory.json, or '' when there's no repository (#951).
 function Get-SeatStateFile([string] $CommonDir) {
     if (-not "$CommonDir".Trim()) { return '' }
     $parent = Split-Path ("$CommonDir".Trim() -replace '/', '\') -Parent
