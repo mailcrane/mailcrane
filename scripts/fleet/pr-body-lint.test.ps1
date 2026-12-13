@@ -56,6 +56,14 @@ $p = Lint "Closes #10`n$review`n" -Sidebar @('#30')
 Check ($p.Count -eq 1 -and $p[0] -match '#30' -and $p[0] -match 'Development sidebar') "an issue linked in the sidebar (got $($p -join ' | '))"
 Check ((Lint "Closes #10`nCloses #11`n$review`n" @(11)).Count -eq 1) 'Closes lines on their own lines: the bug one still needs its line'
 
+# A bug issue closed by a keyword in the notes, or by the sidebar, needs the line too.
+$p = Lint "Closes #10`n$review`nAlso fixes #11`n" @(11)
+Check (@($p | Where-Object { $_ -match 'Fails-without-fix' }).Count -eq 1) 'a bug closed by a keyword in the notes needs the line'
+$p = Lint "Closes #10`n$review`n" @(11) -Sidebar @('#11')
+Check (@($p | Where-Object { $_ -match 'Fails-without-fix' }).Count -eq 1) 'a bug linked in the sidebar needs the line'
+# Renovate bodies quote release notes: no stray-closing problem.
+$p = @(Get-BodyProblems -Body "Bump x`nfixes #12`n" -Repo $repo -BugIssues @() -SelfReviewExempt $true -SelfReviewPattern $pattern -SkipClosing $true)
+Check ($p.Count -eq 0) 'a Renovate body is not checked for closing keywords'
 # The shared check, as merge.ps1 calls it.
 $stray = @((Get-StrayClosing @('#10', '#20') "Closes #10`nand fixes #20`n" $repo))
 Check ($stray.Count -eq 0 -or $stray -contains '#20') 'Get-StrayClosing returns the issues the Closes lines do not name'

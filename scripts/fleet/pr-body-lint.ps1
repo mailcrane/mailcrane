@@ -30,7 +30,7 @@ owner/name. Default: mailcrane/mailcrane.
 With -BodyFile: the issue numbers to treat as bug or flaky issues. With -Pr they're read from GitHub.
 
 .PARAMETER SelfReviewExempt
-With -BodyFile: skip the Self-review check, as for a docs-only PR. With -Pr it's worked out from the files.
+Skip the Self-review check, as for a docs-only PR (CI passes it: auto-ready checks that line itself). With -Pr docs-only and Renovate PRs are exempt anyway.
 
 .EXAMPLE
 scripts/fleet/pr-body-lint.ps1 -Pr 2096
@@ -47,12 +47,14 @@ $ErrorActionPreference = 'Stop'
 
 # The problems in a body, one string each; none when it's clean. $ByGitHub: the issues GitHub's sidebar
 # links as closed ("#n"), which close like a keyword does.
-function Get-BodyProblems([string] $Body, [string] $Repo, [int[]] $BugIssues, [bool] $SelfReviewExempt, [string] $SelfReviewPattern, [string[]] $ByGitHub = @()) {
+function Get-BodyProblems([string] $Body, [string] $Repo, [int[]] $BugIssues, [bool] $SelfReviewExempt, [string] $SelfReviewPattern, [string[]] $ByGitHub = @(), [bool] $SkipClosing = $false) {
     $problems = @()
     $clean = Remove-BodyNoise $Body
 
-    $named = @((Get-ClosingLineIssues $Body $Repo))
-    $bugs = @($named | Where-Object { $m = [regex]::Match("$_", '^#(\d+)$'); $m.Success -and $BugIssues -contains [int]$m.Groups[1].Value })
+    # Every issue the merge would close (top Closes lines, a keyword anywhere, the sidebar), as merge.ps1 sees them.
+    $byKeyword = @((Get-ClosedIssues $Body $Repo) | ForEach-Object { "#$_" })
+    $closing = @(@((Get-ClosingLineIssues $Body $Repo)) + @($ByGitHub) + @($byKeyword) | Where-Object { $_ } | Select-Object -Unique)
+    $bugs = @($closing | Where-Object { $m = [regex]::Match("$_", '^#(\d+)$'); $m.Success -and $BugIssues -contains [int]$m.Groups[1].Value })
     if ($bugs.Count -gt 0 -and $clean -notmatch '(?im)^[ \t]*Fails-without-fix:[ \t]*[^<\s]') {
         $problems += "closes $($bugs -join ', '), a bug or flaky issue, but has no 'Fails-without-fix:' line: add 'Fails-without-fix: <test> failed on <sha or main> with <what it showed>' from your run of the new test against the old code (docs/fleet.md, Pipeline rules)."
     }
@@ -65,9 +67,8 @@ function Get-BodyProblems([string] $Body, [string] $Repo, [int[]] $BugIssues, [b
         }
     }
 
-    $byKeyword = @((Get-ClosedIssues $Body $Repo) | ForEach-Object { "#$_" })
-    $closing = @(@($ByGitHub) + @($byKeyword) | Where-Object { $_ } | Select-Object -Unique)
-    $stray = @((Get-StrayClosing $closing $Body $Repo))
+    # Renovate bodies quote upstream release notes ("fixes #12"): merge.ps1 skips this check for them too.
+    $stray = if ($SkipClosing) { @() } else { @((Get-StrayClosing $closing $Body $Repo)) }
     if ($stray.Count -gt 0) {
         $viaSidebar = @($stray | Where-Object { $byKeyword -notcontains $_ }).Count -gt 0
         $problems += "the merge would also close $($stray -join ', '), which no Closes line at the top names: a closing keyword anywhere in the body (fix: #n, closes #n)$(if ($viaSidebar) { ' or a link in the Development sidebar' }) closes it. Name it on a 'Closes #n' line at the top, or reword the mention (deferred to #n)$(if ($viaSidebar) { ' or unlink it' }) (#1516)."
@@ -86,6 +87,7 @@ if (-not $Pr -and -not $BodyFile) { Stop-Lint 'give -Pr <number> or -BodyFile <p
 $patternFile = Join-Path $PSScriptRoot 'self-review.pattern'
 $pattern = if (Test-Path -LiteralPath $patternFile) { "$(Get-Content -Raw -Encoding UTF8 -LiteralPath $patternFile)".Trim() } else { '' }
 $exempt = [bool] $SelfReviewExempt
+$renovate = $false
 $sidebar = @()
 if ($BodyFile) {
     if (-not (Test-Path -LiteralPath $BodyFile)) { Stop-Lint "$BodyFile doesn't exist." }
@@ -103,18 +105,19 @@ if ($BodyFile) {
     # As merge.ps1 and auto-ready: docs-only PRs (a list of 100 may be cut short) and Renovate's are exempt.
     $docsOnly = $files.Count -gt 0 -and $files.Count -lt 100 -and
         @($files | Where-Object { $_ -notlike 'docs/*' -and $_ -notlike 'website/*' -and $_ -notlike '.claude/agents/*' -and $_ -notmatch '^[^/]+\.md$' }).Count -eq 0
-    if ($docsOnly -or "$($info.author.login)" -eq 'app/renovate') { $exempt = $true }
+    $renovate = "$($info.author.login)" -eq 'app/renovate'
+    if ($docsOnly -or $renovate) { $exempt = $true }
     $BugIssues = @()
-    foreach ($n in @((Get-ClosingLineIssues $body $Repo) | ForEach-Object { $m = [regex]::Match("$_", '^#(\d+)$'); if ($m.Success) { [int]$m.Groups[1].Value } })) {
+    foreach ($n in @((@((Get-ClosingLineIssues $body $Repo)) + @((Get-ClosedIssues $body $Repo) | ForEach-Object { "#$_" }) + @($sidebar)) | Select-Object -Unique | ForEach-Object { $m = [regex]::Match("$_", '^#(\d+)$'); if ($m.Success) { [int]$m.Groups[1].Value } })) {
         $issueJson = & gh issue view $n --repo $Repo --json labels,title
         if ($LASTEXITCODE -ne 0) { Stop-Lint "gh issue view $n failed (exit $LASTEXITCODE)." }
         $issue = $issueJson | ConvertFrom-Json
         $labels = @($issue.labels | ForEach-Object { $_.name })
-        if ($labels -contains 'bug' -or $labels -contains 'flaky' -or "$($issue.title)" -match '(?i)\bflak(y|e)') { $BugIssues += $n }
+        if ($labels -contains 'bug' -or $labels -contains 'flaky' -or "$($issue.title)" -match '(?i)\bflaky\b') { $BugIssues += $n }
     }
 }
 
-$problems = @(Get-BodyProblems -Body $body -Repo $Repo -BugIssues $BugIssues -SelfReviewExempt $exempt -SelfReviewPattern $pattern -ByGitHub $sidebar)
+$problems = @(Get-BodyProblems -Body $body -Repo $Repo -BugIssues $BugIssues -SelfReviewExempt $exempt -SelfReviewPattern $pattern -ByGitHub $sidebar -SkipClosing $renovate)
 if ($problems.Count -eq 0) { Write-Output 'pr-body-lint: ok'; exit 0 }
 foreach ($p in $problems) { Write-Output "pr-body-lint: $p" }
 exit 1

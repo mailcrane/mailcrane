@@ -96,6 +96,7 @@ function Get-StrayClosing([string[]] $Closing, [string] $Body, [string] $Repo) {
     $named = @((Get-ClosingLineIssues $Body $Repo))
     return , @(@($Closing) | Where-Object { $_ -and $named -notcontains $_ })
 }
+
 # Why this body names no issue, or $null when it does.
 function Test-IssueRefs([string] $Body, [string] $Repo) {
     $b = Remove-BodyNoise $Body

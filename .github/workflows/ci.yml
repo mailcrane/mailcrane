@@ -1647,7 +1647,7 @@ jobs:
           fi
           # The body lint (#2091): scripts/fleet/pr-body-lint.ps1 on main, fetched as data with what it
           # reads (issue-refs.ps1, self-review.pattern), so a PR can't loosen it. A bad body stays a draft
-          # with one comment per distinct problem text; if the script isn't on main yet (or can't be
+          # with one comment per distinct problem text (the Self-review line is checked above, so the lint skips it); if the script isn't on main yet (or can't be
           # fetched), the lint is skipped rather than stranding the PR that adds it.
           lintdir="$RUNNER_TEMP/pr-body-lint"
           mkdir -p "$lintdir"
@@ -1657,7 +1657,7 @@ jobs:
           done
           if [ "$fetched" = true ] && command -v pwsh > /dev/null; then
             lintrc=0
-            lintout=$(cd "$lintdir" && GH_TOKEN="$GH_TOKEN" pwsh -NoProfile -File "$lintdir/pr-body-lint.ps1" -Pr "$PR" -Repo "$REPO") || lintrc=$?
+            lintout=$(cd "$lintdir" && GH_TOKEN="$GH_TOKEN" pwsh -NoProfile -File "$lintdir/pr-body-lint.ps1" -Pr "$PR" -Repo "$REPO" -SelfReviewExempt) || lintrc=$?
             if [ "$lintrc" -eq 1 ]; then
               echo "$lintout"
               echo "The body lint found problems: stays a draft (#2091)."
@@ -1672,7 +1672,10 @@ jobs:
               fi
               exit 0
             fi
-            echo "Body lint: exit $lintrc."
+            if [ "$lintrc" -ne 0 ]; then
+              echo "The body lint failed to run (exit $lintrc): stays a draft (#2091)."
+              exit 0
+            fi
           else
             echo "Body lint skipped: not on main yet, or pwsh missing."
           fi
