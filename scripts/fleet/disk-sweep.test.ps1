@@ -9,6 +9,8 @@ scripts/fleet/disk-sweep.test.ps1
 Prints "ok" and exits 0, or the failed checks and exits 1.
 #>
 $sweep = Join-Path $PSScriptRoot 'disk-sweep.ps1'
+# The per-crate tests' fixtures are old all through, which the whole-folder rule (#2145) would remove: it is off for them.
+$env:DISK_SWEEP_NO_IDLE_TARGETS = '1'
 $fixture = Join-Path ([IO.Path]::GetTempPath()) "disk-sweep-test-$PID"
 $failed = 0
 
@@ -594,8 +596,123 @@ param($Sweep, $Wt, $Cw, $Procs, $Lock)
     $t9 = Invoke-Qa $p9b
     Assert-Equal $false (Test-Path -LiteralPath (Join-Path $qa9 'main-old\app.apk')) "case 9: with no process naming it, the older main APK goes (got: $t9)"
     Assert-Equal $true (Test-Path -LiteralPath (Join-Path $qa9 'main-new\app.apk')) 'case 9: the newest main APK stays'
+    # --- #2145: whole idle target folders, sccache cap, old QA screenshots and logs ------------------------
+    $env:MAILCRANE_HEAVY = '1'
+    Remove-Item Env:DISK_SWEEP_NO_IDLE_TARGETS -ErrorAction SilentlyContinue
+    function Set-Aged([string] $Path, [double] $HoursAgo) {
+        $when = (Get-Date).AddHours(-$HoursAgo)
+        foreach ($i in @(Get-ChildItem -LiteralPath $Path -Recurse -Force | Sort-Object { $_.FullName.Length } -Descending)) { $i.LastWriteTime = $when }
+        (Get-Item -LiteralPath $Path).LastWriteTime = $when
+    }
+    function New-IdleFixture([string] $Name, [string[]] $Targets) {
+        $base = Join-Path $fixture $Name
+        $wt = Join-Path $base 'wt'
+        foreach ($t in $Targets) {
+            $f = Join-Path $wt "$t\debug\deps\x.rlib"
+            New-Item -ItemType Directory -Force (Split-Path $f) | Out-Null
+            Set-Content -LiteralPath $f -Value ('x' * 4096) -Encoding ascii
+        }
+        New-Item -ItemType Directory -Force $wt | Out-Null
+        return [pscustomobject]@{ base = $base; wt = $wt }
+    }
+    function Invoke-Idle($R, [string[]] $Extra = @()) {
+        $a = @('-NoProfile', '-File', $sweep, '-WorktreesDir', $R.wt, '-Crates', 'x', '-Targets', 'none', '-CargoOnly', '-HeavyLockFile', (Join-Path $R.base 'none.lock')) + $Extra
+        return ((& powershell @a *>&1 | ForEach-Object { "$_" }) -join "`n")
+    }
+    $emptyProcs = Join-Path $fixture 'idle-procs.json'
+    Set-Content -LiteralPath $emptyProcs -Value '[]' -Encoding utf8
+
+    # An idle folder (6.5 h) is reported by a dry run, kept, and removed with -Apply; a folder written an hour ago,
+    # and one with a single new file deep inside, stay. Its size is its own report line.
+    $ri = New-IdleFixture 'idle1' @('target-idle', 'target-fresh', 'target-deep')
+    Set-Aged (Join-Path $ri.wt 'target-idle') 6.5
+    Set-Aged (Join-Path $ri.wt 'target-fresh') 1
+    Set-Aged (Join-Path $ri.wt 'target-deep') 20
+    (Get-Item -LiteralPath (Join-Path $ri.wt 'target-deep\debug\deps\x.rlib')).LastWriteTime = (Get-Date).AddHours(-1)
+    $o = Invoke-Idle $ri @('-FreeGB', '100')
+    Assert-Equal $true ($o -match 'idle target folders\s+[\d.,]+ GB\s+\(1 items\)') "idle: a dry run reports the folder on its own line (got: $o)"
+    Assert-Equal $true (Test-Path -LiteralPath (Join-Path $ri.wt 'target-idle')) 'idle: a dry run deletes nothing'
+    $o = Invoke-Idle $ri @('-FreeGB', '100', '-Apply')
+    Assert-Equal $false (Test-Path -LiteralPath (Join-Path $ri.wt 'target-idle')) "idle: -Apply removes the idle folder (got: $o)"
+    Assert-Equal $true (Test-Path -LiteralPath (Join-Path $ri.wt 'target-fresh')) 'idle: a folder written within the cutoff stays'
+    Assert-Equal $true (Test-Path -LiteralPath (Join-Path $ri.wt 'target-deep\debug\deps\x.rlib')) 'idle: one new file deep inside keeps the folder'
+
+    # Under 30 GB free the cutoff is 2 h: 3 h idle goes, and not with plenty of space.
+    $r2 = New-IdleFixture 'idle2' @('target-three')
+    Set-Aged (Join-Path $r2.wt 'target-three') 3
+    Invoke-Idle $r2 @('-FreeGB', '100', '-Apply') | Out-Null
+    Assert-Equal $true (Test-Path -LiteralPath (Join-Path $r2.wt 'target-three')) 'idle: 3 h old with 100 GB free stays (6 h)'
+    Invoke-Idle $r2 @('-FreeGB', '25', '-Apply') | Out-Null
+    Assert-Equal $false (Test-Path -LiteralPath (Join-Path $r2.wt 'target-three')) 'idle: 3 h old with 25 GB free goes (2 h)'
+
+    # A process naming the folder, an unattributed cargo, or a live heavy job keeps an idle folder.
+    $r3 = New-IdleFixture 'idle3' @('target-named', 'target-other')
+    Set-Aged (Join-Path $r3.wt 'target-named') 10
+    Set-Aged (Join-Path $r3.wt 'target-other') 10
+    $named = Join-Path $r3.base 'named.json'
+    ConvertTo-Json -Depth 3 @(@{ ProcessId = 700; ParentProcessId = 1; Name = 'rustc.exe'; CommandLine = "rustc --out-dir=$($r3.wt)\target-named\debug\deps" }) | Set-Content -LiteralPath $named -Encoding utf8
+    $o = Invoke-Idle $r3 @('-FreeGB', '100', '-Apply', '-ProcessesFile', $named)
+    Assert-Equal $true (Test-Path -LiteralPath (Join-Path $r3.wt 'target-named')) 'idle: a process naming the folder keeps it'
+    Assert-Equal $false (Test-Path -LiteralPath (Join-Path $r3.wt 'target-other')) "idle: another idle folder still goes (got: $o)"
+    $r3b = New-IdleFixture 'idle3b' @('target-a')
+    Set-Aged (Join-Path $r3b.wt 'target-a') 10
+    $bare = Join-Path $r3b.base 'bare.json'
+    ConvertTo-Json -Depth 3 @(@{ ProcessId = 701; ParentProcessId = 1; Name = 'cargo.exe'; CommandLine = 'cargo build' }) | Set-Content -LiteralPath $bare -Encoding utf8
+    Invoke-Idle $r3b @('-FreeGB', '100', '-Apply', '-ProcessesFile', $bare) | Out-Null
+    Assert-Equal $true (Test-Path -LiteralPath (Join-Path $r3b.wt 'target-a')) 'idle: a cargo naming no folder keeps every target'
+    $r3c = New-IdleFixture 'idle3c' @('target-job')
+    Set-Aged (Join-Path $r3c.wt 'target-job') 10
+    $lock3 = Join-Path $r3c.base 'heavy.lock'
+    [pscustomobject]@{ pid = $PID; pidStart = $meStart; seat = 'mailbot.dev1'; dir = 'C:\w'; command = 'cargo clippy'
+        target = (Join-Path $r3c.wt 'target-job'); sinceTicks = [DateTime]::UtcNow.Ticks; endedTicks = $null; exit = $null
+    } | ConvertTo-Json -Compress | Set-Content -Encoding utf8 -LiteralPath "$lock3.job-$PID.json"
+    & powershell -NoProfile -File $sweep -WorktreesDir $r3c.wt -Crates x -Targets none -CargoOnly -FreeGB 100 -Apply -HeavyLockFile $lock3 | Out-Null
+    Assert-Equal $true (Test-Path -LiteralPath (Join-Path $r3c.wt 'target-job')) 'idle: a live heavy-job record keeps the folder'
+
+    # A junction is never followed: a target-* that is one, and one inside an idle folder.
+    $r4 = New-IdleFixture 'idle4' @('target-holder')
+    $outside = Join-Path $r4.base 'outside'
+    New-Item -ItemType Directory -Force $outside | Out-Null
+    Set-Content -LiteralPath (Join-Path $outside 'precious.txt') -Value 'keep' -Encoding ascii
+    New-Item -ItemType Junction -Path (Join-Path $r4.wt 'target-link') -Target $outside | Out-Null
+    New-Item -ItemType Junction -Path (Join-Path $r4.wt 'target-holder\link') -Target $outside | Out-Null
+    Set-Aged (Join-Path $r4.wt 'target-holder') 10
+    (Get-Item -LiteralPath $outside).LastWriteTime = (Get-Date).AddHours(-10)
+    (Get-Item -LiteralPath (Join-Path $outside 'precious.txt')).LastWriteTime = (Get-Date).AddHours(-10)
+    $o = Invoke-Idle $r4 @('-FreeGB', '100', '-Apply')
+    Assert-Equal $true (Test-Path -LiteralPath (Join-Path $outside 'precious.txt')) "idle: nothing behind a junction is deleted (got: $o)"
+    Assert-Equal $true (Test-Path -LiteralPath (Join-Path $r4.wt 'target-holder')) 'idle: a folder holding a junction stays'
+    Assert-Equal $true ($o -match 'holds a junction or symlink') 'idle: the junction is reported'
+    Assert-Equal $true (Test-Path -LiteralPath (Join-Path $r4.wt 'target-link')) 'idle: a target-* that is a junction stays'
+
+    # sccache: trimmed to the cap, oldest first.
+    $r5 = New-IdleFixture 'sc' @()
+    $sc5 = Join-Path $r5.wt 'sccache'
+    foreach ($n in 1..4) {
+        $f = Join-Path $sc5 "ab\f$n.bin"
+        New-Item -ItemType Directory -Force (Split-Path $f) | Out-Null
+        [IO.File]::WriteAllBytes($f, (New-Object byte[] 1MB))
+        (Get-Item -LiteralPath $f).LastWriteTime = (Get-Date).AddHours(-$n)   # f4 oldest
+    }
+    $capGB = 2.5 / 1024   # 2.5 MB: two of the four go
+    $o = Invoke-Idle $r5 @('-FreeGB', '100', '-SccacheDir', $sc5, '-SccacheCapGB', "$capGB")
+    Assert-Equal $true ($o -match 'sccache \(over cap\)\s+[\d.,]+ GB\s+\(2 items\)') "sccache: a dry run reports the two oldest (got: $o)"
+    Assert-Equal 4 @(Get-ChildItem -LiteralPath $sc5 -Recurse -File).Count 'sccache: a dry run deletes nothing'
+    Invoke-Idle $r5 @('-FreeGB', '100', '-Apply', '-SccacheDir', $sc5, '-SccacheCapGB', "$capGB") | Out-Null
+    Assert-Equal 'f1.bin,f2.bin' ((@(Get-ChildItem -LiteralPath $sc5 -Recurse -File).Name | Sort-Object) -join ',') 'sccache: oldest removed first, the newest stay'
+    Invoke-Idle $r5 @('-FreeGB', '100', '-Apply', '-SccacheDir', $sc5, '-SccacheCapGB', '8') | Out-Null
+    Assert-Equal 2 @(Get-ChildItem -LiteralPath $sc5 -Recurse -File).Count 'sccache: under the cap, nothing goes'
+
+    # qa-artifacts: screenshots and logs over 7 days go, newer ones stay, an APK is left to the PR rules.
+    $r6q = New-IdleFixture 'qa' @()
+    $qa6 = Join-Path $r6q.wt 'qa-artifacts\123-x'
+    New-Item -ItemType Directory -Force $qa6 | Out-Null
+    foreach ($n in 'old.png', 'old.log', 'new.png', 'new.log', 'keep.apk') { Set-Content -LiteralPath (Join-Path $qa6 $n) -Value 'x' -Encoding ascii }
+    foreach ($n in 'old.png', 'old.log', 'keep.apk') { (Get-Item -LiteralPath (Join-Path $qa6 $n)).LastWriteTime = (Get-Date).AddDays(-8) }
+    $o = Invoke-Idle $r6q @('-FreeGB', '100', '-Apply', '-QaDir', (Join-Path $r6q.wt 'qa-artifacts'))
+    Assert-Equal 'keep.apk,new.log,new.png' ((@(Get-ChildItem -LiteralPath $qa6 -File).Name | Sort-Object) -join ',') "qa: old screenshots and logs go, newer stay (got: $o)"
 } finally {
-    Remove-Item Env:MAILCRANE_HEAVY, Env:DISK_SWEEP_GIT, Env:DISK_SWEEP_GH, Env:DISK_SWEEP_FAKE, Env:DISK_SWEEP_FAKE_LOG, Env:DISK_SWEEP_FAKE_GH_FAIL -ErrorAction SilentlyContinue
+    Remove-Item Env:MAILCRANE_HEAVY, Env:DISK_SWEEP_GIT, Env:DISK_SWEEP_GH, Env:DISK_SWEEP_FAKE, Env:DISK_SWEEP_FAKE_LOG, Env:DISK_SWEEP_FAKE_GH_FAIL, Env:DISK_SWEEP_NO_IDLE_TARGETS -ErrorAction SilentlyContinue
     Remove-Item -LiteralPath $fixture -Recurse -Force -ErrorAction SilentlyContinue
 }
 

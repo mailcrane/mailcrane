@@ -8,6 +8,12 @@ The seats' cargo target directories grow by about 20 GB a day each: every
 source change leaves a new hash directory behind (#615). This reports, in GB
 per category, and with -Apply deletes:
 
+0. Idle target folders (#2145): a whole target-* folder of either root goes when nothing under it (any file or
+   folder, however deep) was written for -TargetIdleHours (6; -TargetIdleLowHours, 2, while under
+   -TargetIdleLowGB, 30, is free), no live heavy job and no process names it, no cargo or rustc runs that names
+   no target folder (it may be building in any), and it is not a junction. A junction inside it keeps it. The
+   seat's state doesn't matter: sub-agents build into an offline seat's folder, so activity decides. Its size
+   is its own report line, 'idle target folders'.
 1. Cargo: in each target-*/<profile>/ (and <triple>/<profile>/) of both roots, .worktrees and
    .claude\worktrees (sub-agent targets, #1952), the hash directories under build/<crate>/ and
    incremental/ that belong to this workspace's own crates and targets (read from `cargo metadata`), and
@@ -25,7 +31,9 @@ per category, and with -Apply deletes:
    swept. One `gh pr list` per branch per run, never on a timer: disk-watch's hourly dry run passes
    -SkipAgentWorktrees.
 3. QA: *.apk files in .worktrees/qa-artifacts/<pr>-*/ whose PR is merged or
-   closed, and main-* APKs older than the newest. Screenshots and logs stay.
+   closed, and main-* APKs older than the newest; and screenshots, videos and logs there older than
+   -QaKeepDays (7) (#2145).
+3b. sccache (#2145): .worktrees/sccache is trimmed to -SccacheCapGB (8) by removing its oldest files first.
 4. Report only, never deleted: AVDs and system images, the Gradle caches,
    Temp, and qa-target.
 
@@ -101,7 +109,18 @@ param(
     [string] $ProcessesFile,
     # For the tests: the heavy lock file whose job records name the live jobs' target folders (#1673).
     # Default: MAILCRANE_HEAVY_LOCK_FILE, else heavy.ps1's own.
-    [string] $HeavyLockFile
+    [string] $HeavyLockFile,
+    # Whole idle target-* folders (#2145): removed when nothing under one was written for this many hours, or
+    # -TargetIdleLowHours while the drive has under -TargetIdleLowGB free.
+    [double] $TargetIdleHours = 6,
+    [double] $TargetIdleLowHours = 2,
+    [double] $TargetIdleLowGB = 30,
+    # The shared sccache is trimmed, oldest files first, to this many GB (#2145). For the tests: another folder.
+    [double] $SccacheCapGB = 8,
+    [string] $SccacheDir,
+    # QA screenshots and logs older than this many days go (#2145). For the tests: another qa-artifacts folder.
+    [double] $QaKeepDays = 7,
+    [string] $QaDir
 )
 
 # Not 'Stop': in Windows PowerShell that turns any stderr line from a native
@@ -625,6 +644,69 @@ function Remove-Swept([string] $Category, $Items, [string] $Top) {
     }
 }
 
+# Every file under $Dir, never through a junction or symlink (a folder that can't be listed is skipped).
+function Get-FilesNoFollow([string] $Dir) {
+    $item = Get-Item -LiteralPath $Dir -Force -ErrorAction SilentlyContinue
+    if (-not $item -or (Test-Reparse $item) -or $item -isnot [IO.DirectoryInfo]) { return }
+    $stack = New-Object System.Collections.Stack
+    $stack.Push($item)
+    while ($stack.Count -gt 0) {
+        $d = $stack.Pop()
+        try { $entries = $d.GetFileSystemInfos() } catch { continue }
+        foreach ($e in $entries) {
+            if (Test-Reparse $e) { continue }
+            if ($e -is [IO.DirectoryInfo]) { $stack.Push($e) } else { $e }
+        }
+    }
+}
+
+# Whether anything under $Top (itself, any folder or file, however deep, never through a junction) was
+# written after $Cutoff; stops at the first. A folder that can't be listed counts as written (unknown).
+function Test-WrittenAfter([string] $Top, [datetime] $Cutoff) {
+    $item = Get-Item -LiteralPath $Top -Force -ErrorAction SilentlyContinue
+    if (-not $item) { return $false }
+    $stack = New-Object System.Collections.Stack
+    $stack.Push($item)
+    while ($stack.Count -gt 0) {
+        $d = $stack.Pop()
+        if ($d.LastWriteTimeUtc -gt $Cutoff) { return $true }
+        try { $entries = $d.GetFileSystemInfos() } catch { return $true }
+        foreach ($e in $entries) {
+            if (Test-Reparse $e) { continue }
+            if ($e.LastWriteTimeUtc -gt $Cutoff) { return $true }
+            if ($e -is [IO.DirectoryInfo]) { $stack.Push($e) }
+        }
+    }
+    return $false
+}
+
+# --- 0. Idle target folders ------------------------------------------------------
+
+$idleHours = if ($freeNow -lt $TargetIdleLowGB) { $TargetIdleLowHours } else { $TargetIdleHours }
+$idleCutoff = [datetime]::UtcNow.AddHours(-$idleHours)
+$wholeDone = New-Object 'System.Collections.Generic.HashSet[string]' ([StringComparer]::OrdinalIgnoreCase)
+# For the tests of the per-crate rules, whose fixtures are old all through: DISK_SWEEP_NO_IDLE_TARGETS=1 skips this section.
+foreach ($rootDir in @($worktrees, $agentRoot | Where-Object { $_ })) {
+    if ($env:DISK_SWEEP_NO_IDLE_TARGETS -eq '1') { break }
+    foreach ($target in (Get-ChildItem -LiteralPath $rootDir -Directory -Filter 'target-*' -ErrorAction SilentlyContinue)) {
+        $top = $target.FullName.TrimEnd('\')
+        if (Test-Reparse $target) { continue }   # reported by the cargo section below
+        if (Test-WrittenAfter $top $idleCutoff) { continue }   # active: the per-crate rules below apply
+        $why = Get-BusyReason $busy $top
+        if (-not $why -and $busy.cargo) { $why = "busy ($("$($busy.cargo.Name)" -replace '(?i)\.exe$', '') pid $($busy.cargo.ProcessId), naming no folder, may be building in it)" }
+        if (-not $why -and $script:procsUnknown) { $why = 'process table unavailable (no process check possible)' }
+        if ($why) { Add-Kept $top $why; continue }
+        if ($Apply -and $scanProcesses) {
+            $again = Get-BusyInfo (Get-ProcessTable)
+            $why = Get-BusyReason $again $top
+            if (-not $why -and $again.cargo) { $why = 'a cargo or rustc naming no folder started' }
+            if ($why) { Add-Kept $top $why; continue }
+        }
+        Remove-Swept 'idle target folders' @($target) $top
+        if (-not ($Apply -and (Test-Path -LiteralPath $top))) { [void]$wholeDone.Add($top) }
+    }
+}
+
 # --- 1. Cargo ------------------------------------------------------------------
 
 $cargoRoots = @([pscustomobject]@{ dir = $worktrees; build = 'cargo build/'; incremental = 'cargo incremental/' })
@@ -634,6 +716,7 @@ if ($agentRoot) {
 foreach ($cr in $cargoRoots) {
     foreach ($target in (Get-ChildItem -LiteralPath $cr.dir -Directory -Filter 'target-*' -ErrorAction SilentlyContinue)) {
         $top = $target.FullName.TrimEnd('\')
+        if ($wholeDone.Contains($top)) { continue }
         if (Test-Reparse $target) { Add-Kept $top 'a junction or symlink, not followed'; continue }
         $why = Get-BusyReason $busy $top
         if ($why) { Add-Kept $top $why; continue }
@@ -859,6 +942,40 @@ if (-not $CargoOnly) {
     }
     if ($mainApks.Count -gt 1) {
         Remove-Swept 'QA APKs (older main)' @($mainApks | Sort-Object LastWriteTimeUtc -Descending | Select-Object -Skip 1) $qa
+    }
+}
+
+# --- 3b. QA screenshots and logs, sccache ------------------------------------------
+
+if ((-not $CargoOnly) -or $QaDir) {
+    $qaOld = if ($QaDir) { $QaDir } else { Join-Path $worktrees 'qa-artifacts' }
+    $qaCutoff = [datetime]::UtcNow.AddDays(-$QaKeepDays)
+    $old = @(Get-FilesNoFollow $qaOld | Where-Object { $_.Extension -match '^\.(png|jpe?g|webp|gif|mp4|webm|mov|log|txt)$' -and $_.LastWriteTimeUtc -lt $qaCutoff })
+    if ($old.Count -gt 0) { Remove-Swept 'QA screenshots/logs (old)' $old (Get-Normal $qaOld) }
+}
+
+if ((-not $CargoOnly) -or $SccacheDir) {
+    $sc = Get-Normal $(if ($SccacheDir) { $SccacheDir } else { Join-Path $worktrees 'sccache' })
+    if (Test-Path -LiteralPath $sc -PathType Container) {
+        if (-not (Test-SweepPath $sc)) { $kept.Add("$sc`: outside the roots or behind a junction or symlink, not touched") }
+        else {
+            $files = @(Get-FilesNoFollow $sc | Sort-Object LastWriteTimeUtc)
+            $left = 0.0
+            foreach ($f in $files) { $left += [double]$f.Length }
+            $cap = $SccacheCapGB * 1GB
+            if ($left -gt $cap -and (-not $Apply -or -not (Test-BusyNow $sc))) {
+                foreach ($f in $files) {
+                    if ($left -le $cap) { break }
+                    if (-not $Apply) { Add-Report 'sccache (over cap)' $f.Length; $left -= $f.Length; continue }
+                    try {
+                        Remove-Item -LiteralPath $f.FullName -Force -ErrorAction Stop
+                        Add-Report 'sccache (over cap)' $f.Length
+                        $script:deleted += $f.Length
+                        $left -= $f.Length
+                    } catch { $script:failures++ }
+                }
+            }
+        }
     }
 }
 
