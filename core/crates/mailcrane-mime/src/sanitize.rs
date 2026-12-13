@@ -48,6 +48,15 @@ const MAX_NESTING: usize = 1024;
 /// build on a desktop, measured with `</p>`, `<li>`, `<table>` and `<hr>`
 /// (0.1 to 0.26 s), and several times that on a phone. That is in the range
 /// of a flat 4 MB of `<br>` (0.64 s), which is no work at all here.
+///
+/// Measured again for #2160 (one call, release build, desktop): 1,000
+/// levels then 29,500 `</p>` 156 ms, `<li>` 148 ms, `<table>` 207 ms,
+/// `<hr>` 215 ms, so about 1 to 2 s on a phone. A cap of 6,000,000 still
+/// took 84 ms (`<hr>`), and it is below the 10 times headroom the fixtures
+/// need (`quote-html-nested-500.eml` comes to 250,001) and real-shaped mail
+/// (an unclosed `<font>` opened again in 30,000 paragraphs): the cost of
+/// the deep levels is not linear in this count, so a lower number alone
+/// does not fix it. Left as it is here; the follow-up is #2162.
 const MAX_NESTING_WORK: usize = 30_000_000;
 
 /// Most attributes on one tag that is sanitised as HTML (#1533).
@@ -57,7 +66,10 @@ const MAX_NESTING_WORK: usize = 30_000_000;
 /// count. Real mail has a few attributes a tag, about 20 at most; no
 /// fixture has more than 8. At this cap one tag costs about 1 ms, and the
 /// work budget charges each tag for its attributes, so many tags just
-/// under it fall back too.
+/// under it fall back too. Measured for #2160 (release, desktop): one tag
+/// of 2,000 attributes takes 1.5 ms, and the most such tags the work
+/// budget lets through, 120, take 184 ms, so this is bounded by
+/// [`MAX_NESTING_WORK`].
 const MAX_ATTRS_PER_TAG: usize = 2_000;
 
 /// Most escape work that is sanitised as HTML (#1534): for each text node
@@ -72,12 +84,22 @@ const MAX_ATTRS_PER_TAG: usize = 2_000;
 ///
 /// One unit is about 2.6 ps on a desktop for `&amp;` (the scan counts its
 /// five input bytes, the serialiser walks one), up to about 13 ps when
-/// every input byte stays in the text, so the cap is up to about 0.26 s,
-/// as for [`MAX_NESTING_WORK`]. Real mail is far below it: short text
-/// nodes between tags, each with a few references: no fixture passes
-/// 80,000, the layout fixtures repeated to 1 MB included. One text node of
-/// 1 MB with an `&` every 100 bytes comes to 10,000,000,000 and stays HTML.
-const MAX_CHAR_REF_WORK: u64 = 20_000_000_000;
+/// every input byte stays in the text, so the worst input under the cap
+/// costs about 13 ms per call in a release build on a desktop, and about
+/// 130 ms on a phone core 5 to 10 times slower. The reader sanitises up to
+/// 3 strings of a message (the body, then its `rest` and `quote`), and the
+/// cap applies to each call on its own.
+///
+/// It was 20,000,000,000 (about 0.26 s on a desktop) until #2160: the
+/// fuzzer found a 138 KB text node of 138,000 `&` that came to 1.9e10,
+/// just under it, so it was sanitised as HTML and took about 1 to 2.5 s
+/// per call on a phone, from any sender. Real mail is far below the cap:
+/// short text nodes between tags, each with a few references: no fixture
+/// passes 80,000, the layout fixtures repeated to 1 MB included, which
+/// leaves about 12,000 times headroom. One text node of 100 KB with an `&`
+/// every 100 bytes comes to 100,000,000 and stays HTML; the same at 1 MB
+/// (10,000,000,000) is shown as plain text.
+const MAX_CHAR_REF_WORK: u64 = 1_000_000_000;
 
 /// Largest ammonia output that goes on to the passes after it (#1531): a
 /// backstop for any growth the pre-scan's budgets miss, so `drop_hidden`,
@@ -91,7 +113,8 @@ const MAX_SANITIZED_BYTES: usize = 2 * crate::limits::MAX_INPUT_BYTES;
 /// scripts go) or a little larger: `&amp;` for a bare `&` is 5 times, `rel`
 /// on a bare `<a>` 11 (3 bytes to 33), and an unclosed `<font>` opened
 /// again in short paragraphs about 8. The #1531 case grew 400 times
-/// (164 KB to 70 MB).
+/// (164 KB to 70 MB). This and [`MAX_SANITIZED_BYTES`] bound the output's
+/// size, not the time: the pre-scan's budgets bound that (#2160).
 const MAX_SANITIZED_GROWTH: usize = 16;
 
 /// Output that is always allowed, whatever the growth: small messages never
@@ -207,7 +230,7 @@ pub struct LinkText {
 
 impl std::fmt::Debug for SanitizedHtml {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        // Never print message content (AGENTS.md §4.4).
+        // Never print message content (AGENTS.md Â§4.4).
         f.debug_struct("SanitizedHtml")
             .field("html_bytes", &self.html.len())
             .field("remote_resources_blocked", &self.remote_resources_blocked)
@@ -969,7 +992,7 @@ fn reach_px(d: &css_number::Dimension, font_px: f32, hundred_px: f32) -> Option<
 /// `min-content`/`max-content`/`fit-content` don't: they're the image's own
 /// size, 1 px for a tracker; `fit-content(<length>)` holds it open only above
 /// the limit. A `min-height` percentage doesn't: against an auto-height
-/// container it computes to 0 (CSS 2.1 §10.7), as `auto_height` treats a `%`
+/// container it computes to 0 (CSS 2.1 Â§10.7), as `auto_height` treats a `%`
 /// height (#1118 review). `auto` (0 for an image outside flex and grid),
 /// `initial`, `inherit`, `unset`, `0`, a negative length (invalid) or anything
 /// unknown doesn't hold a 1px image open either.
@@ -984,7 +1007,7 @@ fn holds_open(value: &str, axis: &str) -> bool {
     ) {
         return true;
     }
-    // The image's own size: a 1×1 tracker's is 1 px, so these don't hold it open (#1123,
+    // The image's own size: a 1Ã—1 tracker's is 1 px, so these don't hold it open (#1123,
     // correcting #1114's spec). `fit-content(<length>)` holds it open only above the limit.
     if matches!(v.as_str(), "min-content" | "max-content" | "fit-content") {
         return false;
@@ -1292,7 +1315,7 @@ fn tiny_length(value: &str) -> bool {
 }
 
 /// An HTML `width`/`height` attribute as pixels, by HTML's rules for parsing
-/// dimension values (HTML §2.3.4.4; #1100 review): leading ASCII whitespace
+/// dimension values (HTML Â§2.3.4.4; #1100 review): leading ASCII whitespace
 /// skipped, an optional `+`, digits with an optional fraction, and whatever
 /// follows ignored, so `0.5&nbsp;`, `1px` and `2pt` are 0.5, 1 and 2 pixels.
 /// A percentage isn't a size in pixels: `None`, as is no leading number. The
@@ -1301,7 +1324,7 @@ fn html_dimension_px(value: &str) -> Option<f32> {
     html_dimension(value).and_then(|(n, percent)| (!percent).then_some(n))
 }
 
-/// An HTML dimension value (HTML §2.3.4.4) as its number and whether it is a
+/// An HTML dimension value (HTML Â§2.3.4.4) as its number and whether it is a
 /// percentage: the number as [`html_dimension_px`] reads it, a percentage
 /// when a `%` follows it, or follows a `.` with no digits after (`800.%`),
 /// whatever comes after the `%` (#1123 self-review).
@@ -1718,12 +1741,68 @@ mod tests {
     }
 
     /// #1534: the same references in short text nodes are linear work, and
-    /// a text of 1 MB with an `&` every 100 bytes is under the budget.
+    /// a text of 100 KB with an `&` every 100 bytes is under the budget
+    /// (#2160: 1 MB is over it now).
     #[test]
     fn references_in_short_runs_stay_html() {
         assert_unchanged("short runs", &"<p>a&amp;b&nbsp;c</p>".repeat(50_000));
         let line = format!("{}&amp;", "x".repeat(95));
-        assert_unchanged("1 MB", &format!("<div>{}</div>", line.repeat(10_000)));
+        assert_unchanged("100 KB", &format!("<div>{}</div>", line.repeat(1_000)));
+    }
+
+    /// The escape work of one text node or value: its escape points times
+    /// its length, counted here and not by the code under test.
+    fn one_run_work(escapes: usize, bytes: usize) -> u64 {
+        u64::try_from(escapes * bytes).unwrap_or(u64::MAX)
+    }
+
+    /// #2160: the fuzzer's input, 138,000 `&` in one text node (1.9e10,
+    /// just under the old budget of 2e10, so 1 to 2.5 s a call on a phone),
+    /// is shown as plain text. So are the same count of literal U+00A0 and
+    /// one attribute value of 138,000 `&`.
+    #[test]
+    fn the_2160_fuzz_input_falls_back() {
+        let n = 138_000;
+        let prefix = "reference text ";
+        let text = format!("<p>{prefix}{}</p>", "&".repeat(n));
+        let work = one_run_work(n, prefix.len() + n);
+        assert!(work > MAX_CHAR_REF_WORK);
+        assert!(nesting::escape_work(&text) > MAX_CHAR_REF_WORK);
+        for (label, html) in [
+            ("text", text),
+            ("U+00A0", format!("<p>{prefix}{}</p>", "\u{a0}".repeat(n))),
+            ("value", format!("<p title=\"{}\">x</p>", "&".repeat(n))),
+        ] {
+            let out = run(&html, true);
+            assert!(out.html == fallback(&html), "{label}");
+            assert!(out.links.is_empty(), "{label}");
+        }
+    }
+
+    /// #2160: 30,000 `&` in one text node (9e8) is under the budget and
+    /// stays HTML, as without the budgets. The time bound is only a
+    /// backstop for a hang: the input of 138,000 took more than 10 s in a
+    /// debug build under the old budget, this one about 1 s at most.
+    #[test]
+    fn a_run_under_the_budget_stays_html() {
+        let n = 30_000;
+        let prefix = "reference text ";
+        let html = format!("<p>{prefix}{}</p>", "&".repeat(n));
+        let work = one_run_work(n, prefix.len() + n);
+        assert!(work <= MAX_CHAR_REF_WORK);
+        assert!(nesting::escape_work(&html) <= MAX_CHAR_REF_WORK);
+        let start = std::time::Instant::now();
+        let out = run(&html, true);
+        assert!(start.elapsed() < std::time::Duration::from_secs(10));
+        assert!(out.html.contains(&format!("{prefix}{}", "&amp;".repeat(n))));
+        assert!(out.html == run_unlimited(&html).html);
+        // The same 138,000 `&` as the fuzz input, split by a tag every
+        // 1,000: each node costs 1e6, so it is linear work.
+        let split = format!(
+            "<p>{}</p>",
+            format!("{}<b></b>", "&".repeat(1000)).repeat(138)
+        );
+        assert_unchanged("split", &split);
     }
 
     /// #1538 review: one `<b>` with a 1 MB `title`, opened again in each of
