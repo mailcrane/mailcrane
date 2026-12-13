@@ -86,7 +86,8 @@ impl Store {
     /// the new one (`mailcrane_pgp::merge_public`), never the new copy alone: a stale or stripped
     /// copy would erase a revocation or a renewed expiry (#824 review). An update keeps the account the key
     /// already has (its first owner, whose screen-lock setting covers it, #2030 review), takes
-    /// `row.account` only when it has none, and keeps any
+    /// `row.account` only when it has none (pass `None` not to give it one: a caller adopting a key
+    /// that still holds a secret must first wrap that secret for the new account), and keeps any
     /// wrapped private part: `row.wrapped` is ignored here, set it with
     /// [`Store::set_pgp_wrapped_private`].
     pub fn upsert_pgp_public_key(&self, row: &PgpKeyRow) -> Result<(), StoreError> {

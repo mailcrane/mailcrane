@@ -894,3 +894,66 @@ fn the_switch_racing_an_import_covers_the_new_key_too() {
         pgp::secret_key(&store, &kw, fp).unwrap();
     }
 }
+
+#[test]
+fn a_public_import_never_adopts_a_secret_key_left_with_no_account() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = Store::open(dir.path().join("m.db")).unwrap();
+    let kw = MemoryKeyWrap::new();
+    let gone = new_account(&store, "ann@example.org");
+    let b = new_account(&store, "ben@example.org");
+    pgp::import(
+        &store,
+        &kw,
+        &fixture("alice.sec.asc"),
+        None,
+        Some(gone),
+        WrapPolicy::Plain,
+        NOW,
+    )
+    .unwrap();
+    assert!(store.delete_account(gone).unwrap());
+    pgp::set_screen_lock(&store, &kw, b, true).unwrap();
+    // b requires the screen lock; the orphan's secret is under Plain. A public copy from b must not
+    // make b its owner while the secret stays under the weaker policy.
+    pgp::import(
+        &store,
+        &kw,
+        &fixture("alice.pub.asc"),
+        None,
+        Some(b),
+        WrapPolicy::ScreenLock,
+        NOW,
+    )
+    .unwrap();
+    let row = store.pgp_key(ALICE).unwrap().unwrap();
+    assert_eq!(row.account, None);
+    assert_eq!(policy_of(&store, ALICE), WrapPolicy::Plain.code());
+    pgp::secret_key(&store, &kw, ALICE).unwrap();
+    // The secret backup from b does adopt it, wrapped under b's setting.
+    pgp::import(
+        &store,
+        &kw,
+        &fixture("alice.sec.asc"),
+        None,
+        Some(b),
+        WrapPolicy::ScreenLock,
+        NOW,
+    )
+    .unwrap();
+    let row = store.pgp_key(ALICE).unwrap().unwrap();
+    assert_eq!(row.account, Some(b));
+    assert_eq!(policy_of(&store, ALICE), WrapPolicy::ScreenLock.code());
+}
+
+#[test]
+fn a_public_import_adopts_a_key_with_no_account_and_no_secret() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = Store::open(dir.path().join("m.db")).unwrap();
+    let kw = MemoryKeyWrap::new();
+    let b = new_account(&store, "ben@example.org");
+    let pub_key = fixture("alice.pub.asc");
+    pgp::import(&store, &kw, &pub_key, None, None, WrapPolicy::Plain, NOW).unwrap();
+    pgp::import(&store, &kw, &pub_key, None, Some(b), WrapPolicy::Plain, NOW).unwrap();
+    assert_eq!(store.pgp_key(ALICE).unwrap().unwrap().account, Some(b));
+}

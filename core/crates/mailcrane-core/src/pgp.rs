@@ -179,6 +179,8 @@ fn current_policy(
 /// stripped copy can't erase a revocation (#824 review). Returns the fingerprints. A secret key
 /// belongs to its first account, else to `account`, and that account's screen-lock setting decides
 /// its policy in the end, as in [`generate`]; `policy` is used as given for a key with no account.
+/// A public copy alone never gives `account` a key that has no account but still holds a secret:
+/// that secret is wrapped under its old account's setting, which may be weaker.
 pub fn import(
     store: &Store,
     kw: &dyn KeyWrap,
@@ -333,6 +335,14 @@ impl Batch {
                     let Some((bytes, info)) = public.get(fingerprint) else {
                         continue;
                     };
+                    // A public copy never adopts a key left with no account whose secret is still
+                    // stored: that secret is wrapped under its old account's setting, maybe weaker
+                    // than this one's (#2030 review). A secret in this batch is wrapped for this
+                    // account (checked above), so it may adopt.
+                    let adopts = secret.contains_key(fingerprint)
+                        || !tx
+                            .pgp_key(fingerprint)?
+                            .is_some_and(|row| row.account.is_none() && row.wrapped.is_some());
                     let primary_user_id = info
                         .primary_user_id
                         .and_then(|i| info.user_ids.get(i))
@@ -344,7 +354,7 @@ impl Batch {
                         primary_user_id,
                         created_at: info.created_at,
                         added_at: now,
-                        account,
+                        account: if adopts { account } else { None },
                         wrapped: None,
                     })?;
                     if let Some(wrapped) = secret.get(fingerprint) {
