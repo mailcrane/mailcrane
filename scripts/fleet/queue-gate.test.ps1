@@ -48,7 +48,9 @@ Check ($stepScript -match 'queue-gate') 'the step script was cut out whole'
 
 $dir = Join-Path ([IO.Path]::GetTempPath()) "queue-gate-test-$PID"
 # The step writes into tmp (its RUNNER_TEMP); the fake gh reads from fake.
-New-Item -ItemType Directory -Force -Path "$dir\base\scripts", "$dir\fake", "$dir\tmp" | Out-Null
+New-Item -ItemType Directory -Force -Path "$dir\base\scripts\fleet", "$dir\fake", "$dir\tmp" | Out-Null
+# main's checkout holds the closing-reference check (#1650): the real script and the rules it dot-sources.
+Copy-Item -LiteralPath (Join-Path $PSScriptRoot 'stray-closing.ps1'), (Join-Path $PSScriptRoot 'issue-refs.ps1') -Destination "$dir\base\scripts\fleet" -Force
 $unix = $dir -replace '\\', '/'
 $pyUnix = ($python -replace '\\', '/') -replace '^([A-Za-z]):', '/$1'
 $utf8 = New-Object Text.UTF8Encoding $false
@@ -72,13 +74,15 @@ jq() {
   "PYTHON" -c 'import json,sys; print(json.load(open(sys.argv[1]))["headRefOid"])' "$3"
 }
 python3() { "PYTHON" "$@"; }
+pwsh() { powershell.exe -NoProfile -ExecutionPolicy Bypass "$@"; }
 '@).Replace('PYTHON', $pyUnix)
 [IO.File]::WriteAllText("$dir\step.sh", ($prelude + "`n" + $stepScript + "`n"), $utf8)
 $mainGate = Join-Path $PSScriptRoot '..\pr_checks.py'
 
 function Set-Fake([string] $Name, [string] $Text) { [IO.File]::WriteAllText("$dir\fake\$Name", $Text, $utf8) }
-function New-Pr([int] $N, [string] $Head, [string[]] $Files = @('core/src/lib.rs'), [string[]] $Labels = @('fleet'), [string] $Author = 'fleet-account') {
-    $pr = @{ headRefOid = $Head; author = @{ login = $Author }; labels = @($Labels | ForEach-Object { @{ name = $_ } }); files = @($Files | ForEach-Object { @{ path = $_ } }) }
+function New-Pr([int] $N, [string] $Head, [string[]] $Files = @('core/src/lib.rs'), [string[]] $Labels = @('fleet'), [string] $Author = 'fleet-account', $Body = '', [int[]] $Linked = @()) {
+    $pr = @{ headRefOid = $Head; author = @{ login = $Author }; body = $Body
+        closingIssuesReferences = @($Linked | ForEach-Object { @{ number = $_; repository = @{ name = 'n'; owner = @{ login = 'o' } } } }); labels = @($Labels | ForEach-Object { @{ name = $_ } }); files = @($Files | ForEach-Object { @{ path = $_ } }) }
     Set-Fake "pr-$N.json" ($pr | ConvertTo-Json -Depth 4 -Compress)
 }
 function Set-Statuses([string] $Head, [string[]] $Contexts) {
@@ -148,6 +152,42 @@ try {
     New-Pr 7 $h7 -Labels @() -Author 'the-maintainer'
     $r = Invoke-Gate $ref7
     Check ($r.Code -eq 0) "a maintainer's unlabelled PR isn't checked (exit $($r.Code): $($r.Out))"
+    # #1650: the body is read again at the gate (it can change after merge.ps1 queued the PR).
+    $strayMsg = 'its merge would also close #51, which no Closes line at the top of its body names'
+    Set-Statuses $h7 @('mailbot-review/cleared')
+    New-Pr 7 $h7 -Body "Closes #50`n`n## Notes`nIts own fix: fixes #51"
+    $r = Invoke-Gate $ref7
+    Check ($r.Code -ne 0 -and $r.Out -match [regex]::Escape("#7: $strayMsg")) "a closing keyword added to the body fails the group and names the PR and issue (exit $($r.Code): $($r.Out))"
+    New-Pr 7 $h7 -Body "Closes #50 and closes #51`n`n## Notes`ndeferred to #60"
+    $r = Invoke-Gate $ref7
+    Check ($r.Code -eq 0) "every closing issue named at the top passes (exit $($r.Code): $($r.Out))"
+    New-Pr 7 $h7 -Body 'Closes #50' -Linked @(52)
+    $r = Invoke-Gate $ref7
+    Check ($r.Code -ne 0 -and $r.Out -match '#7: its merge would also close #52') "a sidebar link no line names fails (exit $($r.Code): $($r.Out))"
+    New-Pr 7 $h7 -Body "Closes #50`nfixes #51" -Author 'app/renovate' -Labels @()
+    $r = Invoke-Gate $ref7
+    Check ($r.Code -eq 0) "Renovate's PR is exempt from the closing-reference check (exit $($r.Code): $($r.Out))"
+    New-Pr 7 $h7 -Body 'No issue: a refactor'
+    $r = Invoke-Gate $ref7
+    Check ($r.Code -eq 0) "a PR with no closing keyword is untouched (exit $($r.Code): $($r.Out))"
+    New-Pr 7 $h7 -Body "Closes #50`n`n## Notes`nfixes #51" -Labels @() -Author 'the-maintainer'
+    $r = Invoke-Gate $ref7
+    Check ($r.Code -eq 0) "a person's unlabelled PR isn't checked for closing references (exit $($r.Code): $($r.Out))"
+    New-Pr 7 $h7 -Body "Closes #50`n`n## Notes`nfixes #51" -Labels @() -Author 'fleet-account'
+    Set-Statuses $h7 @('mailbot-review/cleared')
+    $r = Invoke-Gate $ref7
+    Check ($r.Code -ne 0 -and $r.Out -match '#7: its merge would also close #51') "the fleet account's PR without the label is checked (exit $($r.Code): $($r.Out))"
+    # An unreadable body (the key missing from the answer) fails closed.
+    Set-Fake 'pr-7.json' ('{"headRefOid":"' + $h7 + '","author":{"login":"fleet-account"},"labels":[{"name":"fleet"}],"files":[]}')
+    $r = Invoke-Gate $ref7
+    Check ($r.Code -ne 0 -and $r.Out -match "can't read the PR's body") "a PR whose body can't be read fails closed (exit $($r.Code): $($r.Out))"
+    # Until main has the script, the check is skipped.
+    Remove-Item -LiteralPath "$dir\base\scripts\fleet\stray-closing.ps1"
+    New-Pr 7 $h7 -Body "Closes #50`nfixes #51"
+    $r = Invoke-Gate $ref7
+    Check ($r.Code -eq 0) "main without stray-closing.ps1 skips the check (exit $($r.Code): $($r.Out))"
+    Copy-Item -LiteralPath (Join-Path $PSScriptRoot 'stray-closing.ps1') -Destination "$dir\base\scripts\fleet" -Force
+    New-Pr 7 $h7
     # Not a queue ref: fails closed.
     $r = Invoke-Gate 'main'
     Check ($r.Code -ne 0 -and $r.Out -match "isn't a queue ref") "a ref without a PR number fails closed (exit $($r.Code): $($r.Out))"

@@ -1417,6 +1417,7 @@ jobs:
         run: |
           set -euo pipefail
           gate=base/scripts/pr_checks.py
+          stray=base/scripts/fleet/stray-closing.ps1
           if ! grep -q 'queue-gate' "$gate"; then
             # Only until the PR that adds it has merged.
             echo "::warning::main's pr_checks.py has no queue-gate yet, so the queue gate is skipped (#1111)."
@@ -1457,7 +1458,7 @@ jobs:
           prs=$(awk -v at="$at" '$1 <= at { print $2 }' "$RUNNER_TEMP/entries.txt" | grep -E '^[0-9]+$' | sort -un)
           failed=0
           for n in $prs; do
-            fetch "$RUNNER_TEMP/pr.json" gh pr view "$n" --repo "$REPO" --json author,labels,files,changedFiles,headRefOid
+            fetch "$RUNNER_TEMP/pr.json" gh pr view "$n" --repo "$REPO" --json author,labels,files,changedFiles,headRefOid,body,closingIssuesReferences
             head=$(jq -r .headRefOid "$RUNNER_TEMP/pr.json")
             if [[ ! "$head" =~ ^[0-9a-f]{40}$ ]]; then
               echo "::error::#$n's head couldn't be read, so the queue gate fails closed (#1111)."
@@ -1466,6 +1467,16 @@ jobs:
             fetch "$RUNNER_TEMP/statuses.json" statuses "$head"
             echo "#$n head ${head:0:7}"
             python3 "$gate" queue-gate "$n" "$RUNNER_TEMP/pr.json" "$RUNNER_TEMP/statuses.json" "$FLEET" || failed=1
+            # A closing keyword or sidebar link added to the body after merge.ps1 queued the PR (#1650): main's
+            # stray-closing.ps1, the rule merge.ps1 uses (#1516), reads the body as data. An unreadable body fails
+            # closed. Until the PR that adds the script has merged, it is skipped.
+            if [ -f "$stray" ]; then
+              strayout=$(pwsh -NoProfile -File "$stray" -PrJson "$RUNNER_TEMP/pr.json" -Repo "$REPO" -FleetAccount "$FLEET" 2>&1) && strayrc=0 || strayrc=$?
+              if [ "$strayrc" != 0 ]; then
+                echo "::error::#$n: $strayout"
+                failed=1
+              fi
+            fi
           done
           exit "$failed"
 

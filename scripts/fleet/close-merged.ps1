@@ -14,6 +14,10 @@ links set by hand in the sidebar close nothing. close-issue.ps1 decides the rest
 (the PR merged, the fleet's PR or a body unedited since the merge, rule 96), so this script can't
 close anything a person couldn't with close-issue.ps1.
 
+In the fleet account's PRs only issues a Closes line at the top of the body names (Get-ClosingLineIssues) close (#1650): a keyword in the
+notes, added after the PR was queued, is refused with a line saying so and no close-issue.ps1 call. merge.ps1,
+auto-queue.ps1 and the queue gate refuse such a body before the merge; this is the last line of defence.
+
 For "Part of #n" (#1075, parsed by issue-refs.ps1), only in a PR the fleet's account opened (rule 96):
 "item N" before "remaining:" (or "items 2 and 4", "items 1-3") ticks those checklist boxes in the
 issue's body, counted over its `- [ ]` lines outside comments and code, and one comment per issue says
@@ -190,7 +194,17 @@ foreach ($commit in @($Sha -split '[\s,]+' | Where-Object { $_ })) {
         Update-PartOf $pr
         $issues = Get-ClosedIssues "$($pr.body)" $Repo
         if ($issues.Count -eq 0) { Write-Output "close-merged: #$($pr.number) closes no issue."; continue }
+        # Only an issue a closing line at the top names (#1650): merge.ps1 checks that when it queues, but a body
+        # edited afterwards, or a PR merged by hand, can name one in its notes ("its own fix: #1510").
+        # Only the fleet account's PRs, the ones merge.ps1 gates: a person's own PR keeps closing what it names.
+        $fleetAcct = "$env:CLOSE_ISSUE_FLEET_ACCOUNT"
+        $gated = $fleetAcct -and "$($pr.user.login)" -eq $fleetAcct
+        $named = @((Get-ClosingLineIssues "$($pr.body)" $Repo))
         foreach ($n in $issues) {
+            if ($gated -and $named -notcontains "#$n") {
+                Write-Output "close-merged: #$($pr.number) | refused: #$n isn't named on a Closes line at the top (#1650)."
+                continue
+            }
             [string[]] $closeArgs = @('-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', $closeIssue, "$n", '-Repo', $Repo)
             if ($DryRun) { $closeArgs += '-DryRun' }
             $out = & (Get-Process -Id $PID).Path @closeArgs

@@ -60,13 +60,16 @@ if (-not $account) { Write-Output "auto-queue: MERGE_FLEET_ACCOUNT is empty, so 
 function Invoke-Gh([string[]] $Arguments, [switch] $Once) { Invoke-GhCall $gh $Arguments -Once:$Once }
 . (Join-Path $PSScriptRoot 'review-clearance.ps1')
 . (Join-Path $PSScriptRoot 'release-window.ps1')
+. (Join-Path $PSScriptRoot 'issue-refs.ps1')
 
 $query = @'
 query($o: String!, $n: String!) {
   repository(owner: $o, name: $n) {
     pullRequests(states: OPEN, labels: ["fleet"], first: 100) {
       nodes {
-        id number baseRefName headRefOid isDraft
+        id number baseRefName headRefOid isDraft body
+        author { login }
+        closingIssuesReferences(first: 50) { nodes { number repository { name owner { login } } } }
         labels(first: 30) { nodes { name } }
         files(first: 100) { totalCount nodes { path } }
         commits(last: 1) { nodes { commit { committedDate } } }
@@ -149,7 +152,7 @@ function Get-ArmedProblem($Pr) {
 # Takes a PR out of auto-merge and the queue, with one note per head (#1111). The note's marker only stops a
 # repeat (rule 96).
 # One PR's failure is that PR's (#871): a warning, not a red run. The note says only what was done.
-function Clear-Armed($Pr, [string] $Why) {
+function Clear-Armed($Pr, [string] $Why, [string] $BodyTag = '') {
     $n = $Pr.number
     $done = @()
     if ($Pr.autoMergeRequest) {
@@ -167,10 +170,28 @@ function Clear-Armed($Pr, [string] $Why) {
     $marker = "<!-- $DisarmMarker $($Pr.headRefOid) -->"
     $raw = Invoke-Gh @('pr', 'view', "$n", '--repo', $Repo, '--json', 'comments')
     if ($null -eq $raw) { return }
+    $comments = @((($raw | ConvertFrom-Json).comments))
+    if ($BodyTag) {
+        # A body edit (#1650): a note for every real disarm (a repeat run finds nothing left to turn off and returns
+        # above). A note is needed each time: Test-OwnDequeue reads its base marker, so this dequeue isn't taken for
+        # an ejection when the body goes stray again on the same head. The tag names the stray set.
+        $tagMarker = "<!-- auto-queue-body $($Pr.headRefOid) $BodyTag -->"
+        Add-Comment $n "**auto-queue:** $Why, so $($done -join ' and '). Name the issue on a ``Closes #n`` line at the top of the body, or reword the mention or unlink it; auto-queue re-queues the PR by itself once the body is right, with no new commit (#1650).`n`n$marker$tagMarker"
+        return
+    }
     # One note per head, whichever of the two wrote it (the head-moved job's marker counts too).
     $other = "<!-- $HeadMovedMarker $($Pr.headRefOid) -->"
-    if (@((($raw | ConvertFrom-Json).comments) | Where-Object { "$($_.body)".Contains($marker) -or "$($_.body)".Contains($other) }).Count -gt 0) { return }
+    if (@($comments | Where-Object { "$($_.body)".Contains($marker) -or "$($_.body)".Contains($other) }).Count -gt 0) { return }
     Add-Comment $n "**auto-queue:** new head $("$($Pr.headRefOid)".Substring(0, 7)): $Why, so $($done -join ' and ') until review and QA cover it. auto-queue re-queues it by itself (#1111, #690).`n`n$marker"
+}
+
+# The closing-reference check of a queued or armed PR's body (#1650), as merge.ps1 made it when it queued the
+# PR: the body can change with no new commit. Returns the stray issues ("#n", the same rule as merge.ps1, through
+# Get-StrayClosingOf), @() when none, or $null when the body wasn't in the answer (never a reason to disarm).
+function Get-BodyStray($Pr) {
+    if ($null -eq $Pr.body) { return $null }
+    $info = [pscustomobject]@{ body = "$($Pr.body)"; closingIssuesReferences = @($Pr.closingIssuesReferences.nodes) }
+    return , @((Get-StrayClosingOf $info $Repo).Stray)
 }
 
 # The markers of auto-queue's own dequeues (this script's and the head-moved job's): the removal `$At` was
@@ -218,6 +239,15 @@ foreach ($pr in ($prs | Sort-Object number)) {
     $labels = @($pr.labels.nodes | ForEach-Object { $_.name })
     if ($labels -notcontains 'fleet') { Write-Output "auto-queue: #$n skipped: no fleet label."; continue }
     if ($pr.mergeQueueEntry -or $pr.autoMergeRequest) {
+        # The body first (#1650): it changes with no new commit, so the armed-on-this-head skip below must not
+        # hide a closing keyword added after merge.ps1 queued the PR. A hold label doesn't excuse it either.
+        $stray = if ("$($pr.author.login)" -in 'renovate', 'app/renovate') { $null } else { Get-BodyStray $pr }
+        if ($null -ne $stray -and @($stray).Count -gt 0) {
+            $list = @($stray) -join ', '
+            Write-Output "auto-queue: #$n disarmed: its merge would also close $list, which no Closes line at the top names."
+            if (-not $DryRun) { Clear-Armed $pr "its body would also close $list, which no Closes line at the top names (#1516)" ((@($stray) -join ',')) }
+            continue
+        }
         # Re-checked on its current head, not skipped, held or not (#1111).
         if (-not (Test-MovedSinceArmed $pr)) { Write-Output "auto-queue: #$n skipped: already queued (armed on this head)."; continue }
         $why = Get-ArmedProblem $pr
