@@ -95,11 +95,24 @@ try {
     # Under 50 GB free (#761) the cutoff is 6 h: of 12 units 1 to 12 h old, the 8 newest stay (1-8 h)
     # and the 4 older than 6 h beyond them go. -KeepHours given by hand still wins.
     $low = & powershell -NoProfile -File $sweep -WorktreesDir $fixture -Crates mailcrane-z -Targets none -CargoOnly -FreeGB 40
-    Assert-Equal $true (($low -join "`n") -match 'under 50 GB free .*cutoff is 6 h') 'low space says the cutoff is 6 h'
+    Assert-Equal $true (($low -join "`n") -match 'under 55 GB free .*cutoff is 6 h') 'low space says the cutoff is 6 h'
     & powershell -NoProfile -File $sweep -WorktreesDir $fixture -Crates mailcrane-z -Targets none -CargoOnly -Apply -FreeGB 40 -KeepHours 24 | Out-Null
     Assert-Equal 12 (Get-Count (Join-Path $build 'mailcrane-z')) 'an explicit -KeepHours overrides the low-space cutoff'
     & powershell -NoProfile -File $sweep -WorktreesDir $fixture -Crates mailcrane-z -Targets none -CargoOnly -Apply -FreeGB 40 | Out-Null
     Assert-Equal 8 (Get-Count (Join-Path $build 'mailcrane-z')) 'under 50 GB: units over 6 h beyond the newest 8 go'
+
+    # #872: no knife-edge at 50 GB. 50.4 GB free is the 6-h tier (it used to be 24 h), and so is exactly 55 GB;
+    # 55.1 GB is not, unless the target folders hold over 50 GB, and the output says why.
+    foreach ($case in @(@(50.4, 6, 'under 55 GB free'), @(55, 6, 'under 55 GB free'))) {
+        $o = (& powershell -NoProfile -File $sweep -WorktreesDir $fixture -Crates mailcrane-z -Targets none -CargoOnly -FreeGB $case[0] -TargetsGB 1) -join "`n"
+        Assert-Equal $true ($o -match ($case[2] + '.*cutoff is ' + $case[1] + ' h')) "$($case[0]) GB free: the 6-h tier"
+    }
+    $o = (& powershell -NoProfile -File $sweep -WorktreesDir $fixture -Crates mailcrane-z -Targets none -CargoOnly -FreeGB 55.1 -TargetsGB 49) -join "`n"
+    Assert-Equal $false ($o -match 'cutoff is') '55.1 GB free, targets 49 GB: the 24-h cutoff, no tier line'
+    $o = (& powershell -NoProfile -File $sweep -WorktreesDir $fixture -Crates mailcrane-z -Targets none -CargoOnly -FreeGB 80 -TargetsGB 52) -join "`n"
+    Assert-Equal $true ($o -match 'target folders hold 52\.0 GB, over 50 GB .*cutoff is 6 h') 'target folders over 50 GB: the 6-h tier, with the reason'
+    $o = (& powershell -NoProfile -File $sweep -WorktreesDir $fixture -Crates mailcrane-z -Targets none -CargoOnly -FreeGB 30 -TargetsGB 99) -join "`n"
+    Assert-Equal $true ($o -match 'under 40 GB free .*cutoff is 2 h') 'under 40 GB stays the 2-h tier whatever the targets hold'
 
     # Under 40 GB free (#795) the cutoff is 2 h. Fresh units: 12 aged 0.5 to about 5.5 h, so with 8
     # kept (0.5-3.7 h) the 4 oldest (4.1-5.5 h, all over 2 h) go; at 45 GB (the 6-h tier) none of them would.
@@ -197,7 +210,7 @@ try {
     function Get-Units([string] $Dir) { Get-Count (Join-Path $Dir 'debug\build\mailcrane-r') }
     function Save-Procs([string] $Path, $Procs) { ConvertTo-Json -Depth 3 -InputObject @($Procs) | Set-Content -LiteralPath $Path -Encoding utf8 }
     function Invoke-Reach($R, [string] $ProcFile, [switch] $Dry, [string] $Wt = $R.wt, [string] $Targets = 'none') {
-        $a = @('-NoProfile', '-File', $sweep, '-WorktreesDir', $Wt, '-AgentWorktreesDir', $R.cw, '-Crates', 'mailcrane-r,mailcrane-s', '-Targets', $Targets, '-CargoOnly', '-FreeGB', '100', '-ProcessesFile', $ProcFile, '-HeavyLockFile', (Join-Path $R.base 'none.lock'))
+        $a = @('-NoProfile', '-File', $sweep, '-WorktreesDir', $Wt, '-AgentWorktreesDir', $R.cw, '-Crates', 'mailcrane-r,mailcrane-s', '-Targets', $Targets, '-CargoOnly', '-FreeGB', '100', '-TargetsGB', '0', '-ProcessesFile', $ProcFile, '-HeavyLockFile', (Join-Path $R.base 'none.lock'))
         if (-not $Dry) { $a += '-Apply' }
         $out = & powershell @a *>&1
         return [pscustomobject]@{ code = $LASTEXITCODE; text = (@($out | ForEach-Object { "$_" }) -join "`n") }

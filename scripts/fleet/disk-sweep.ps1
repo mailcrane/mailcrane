@@ -64,9 +64,15 @@ param(
     # older command lines still parse.
     [switch] $HeavyJobHeld,
     # Hash directories younger than this are kept: 24 h, 6 h while the drive has under -LowSpaceGB
-    # free (#761), 2 h under -CriticalSpaceGB (#795). Giving -KeepHours yourself overrides all three.
+    # free or at most -LowSpaceGB (#761, #872: 50.4 GB free fell on the wrong side of a 50 GB line and freed 0.6 GB
+    # while 28 GB of build output was over 6 h old), or while the target folders hold over -TargetsLowGB;
+    # 2 h under -CriticalSpaceGB (#795). Giving -KeepHours yourself overrides all three.
     [double] $KeepHours = 24,
-    [double] $LowSpaceGB = 50,
+    [double] $LowSpaceGB = 55,
+    # The 6-h cutoff also applies when the roots' target-* folders together hold more than this (#872).
+    [double] $TargetsLowGB = 50,
+    # For the tests: the target folders' total in GB, instead of measuring them.
+    [double] $TargetsGB = -1,
     [double] $LowSpaceKeepHours = 6,
     [double] $CriticalSpaceGB = 40,
     [double] $CriticalSpaceKeepHours = 2,
@@ -550,12 +556,28 @@ $busy = Get-BusyInfo $(if ($scanProcesses) { Get-ProcessTable } else { @() })
 
 # --- Cutoff ----------------------------------------------------------------------
 
-# Two tiers: under -CriticalSpaceGB, 2 h (#795: active seats write about 6.5 GB of test builds an hour).
-$tierGB = $null
-if ($freeNow -lt $CriticalSpaceGB) { $tierGB = $CriticalSpaceGB; $tierHours = $CriticalSpaceKeepHours }
-elseif ($freeNow -lt $LowSpaceGB) { $tierGB = $LowSpaceGB; $tierHours = $LowSpaceKeepHours }
-if ($null -ne $tierGB -and -not $PSBoundParameters.ContainsKey('KeepHours')) { $KeepHours = $tierHours }
-if ($null -ne $tierGB) { Write-Output ('disk-sweep: under {0} GB free ({1:n1} GB), so the cutoff is {2} h.' -f $tierGB, $freeNow, $KeepHours) }
+# Two tiers: under -CriticalSpaceGB, 2 h (#795: active seats write about 6.5 GB of test builds an hour). At or
+# under -LowSpaceGB (55: #872, no knife-edge at 50), or with the target folders over -TargetsLowGB, 6 h.
+$tierWhy = $null
+$tierHours = $KeepHours
+if ($freeNow -lt $CriticalSpaceGB) { $tierWhy = ('under {0} GB free ({1:n1} GB)' -f $CriticalSpaceGB, $freeNow); $tierHours = $CriticalSpaceKeepHours }
+elseif ($freeNow -le $LowSpaceGB) { $tierWhy = ('under {0} GB free ({1:n1} GB)' -f $LowSpaceGB, $freeNow); $tierHours = $LowSpaceKeepHours }
+else {
+    $targetsNow = $TargetsGB
+    if ($targetsNow -lt 0) {
+        # Measured only when free space doesn't already decide; stops counting once past the line.
+        $targetsNow = 0.0
+        foreach ($root in @($worktrees, $agentRoot) | Where-Object { $_ }) {
+            foreach ($t in (Get-ChildItem -LiteralPath $root -Directory -Filter 'target-*' -ErrorAction SilentlyContinue | Where-Object { -not (Test-Reparse $_) })) {
+                if ($targetsNow -gt $TargetsLowGB) { break }
+                $targetsNow += (Measure-Tree $t.FullName 60).bytes / 1GB
+            }
+        }
+    }
+    if ($targetsNow -gt $TargetsLowGB) { $tierWhy = ('the target folders hold {0:n1} GB, over {1} GB ({2:n1} GB free)' -f $targetsNow, $TargetsLowGB, $freeNow); $tierHours = $LowSpaceKeepHours }
+}
+if ($null -ne $tierWhy -and -not $PSBoundParameters.ContainsKey('KeepHours')) { $KeepHours = $tierHours }
+if ($null -ne $tierWhy) { Write-Output ('disk-sweep: {0}, so the cutoff is {1} h.' -f $tierWhy, $KeepHours) }
 $cutoff = [datetime]::UtcNow.AddHours(-$KeepHours)
 
 function Add-Report([string] $Category, [double] $Bytes) {

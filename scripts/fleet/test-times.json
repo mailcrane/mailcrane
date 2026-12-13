@@ -11,7 +11,7 @@
   "clear.test.ps1": 6,
   "close-issue.test.ps1": 12,
   "close-merged.test.ps1": 9,
-  "disk-sweep.test.ps1": 66,
+  "disk-sweep.test.ps1": 70,
   "disk-watch.test.ps1": 42,
   "emu-direct.test.ps1": 58,
   "emu-restore.test.ps1": 160,
