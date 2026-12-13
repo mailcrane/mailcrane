@@ -4238,3 +4238,39 @@ async fn text_of_an_email_gone_from_the_server_is_not_asked_for_again() {
     assert!(text_found(&s.store, inbox, "wombat").is_empty());
     assert_eq!(unsearched(&s.store, inbox), 0);
 }
+
+/// #2139 follow-up: a server that keeps failing on one email (a lasting
+/// HTTP 500 for any request that names it) doesn't stop the text pass at
+/// every run. That email gets no text, the others are found, and the emails
+/// a failed call didn't ask for one by one are asked for in a later batch,
+/// not skipped for the run.
+#[tokio::test]
+async fn text_of_the_others_is_found_when_the_server_fails_on_one_email() {
+    let words = [
+        "aardvark", "bonobo", "caracal", "dingo", "eland", "fossa", "gerbil",
+    ];
+    let (s, inbox) = text_setup(
+        words
+            .iter()
+            .enumerate()
+            .map(|(i, w)| {
+                email_raw(
+                    &format!("m{i}"),
+                    &format!("From: ana@example.org\r\nSubject: S{i}\r\n\r\n{w}\r\n"),
+                )
+            })
+            .collect(),
+    )
+    .await;
+    s.server.fail_email_get_for("m3");
+    index_text(&s, inbox).await;
+    for (i, w) in words.iter().enumerate() {
+        let found = text_found(&s.store, inbox, w);
+        if i == 3 {
+            assert!(found.is_empty(), "{w}");
+        } else {
+            assert_eq!(found, [format!("Subject m{i}")], "{w}");
+        }
+    }
+    assert_eq!(unsearched(&s.store, inbox), 0);
+}

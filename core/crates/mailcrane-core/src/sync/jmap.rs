@@ -20,7 +20,7 @@ use mailcrane_store::{
     BodyState, Folder, FolderRole, MessageId, NewFolder, Store, TextState, VirtualRole,
 };
 use std::borrow::Cow;
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 /// The `Email` data type's state key in the store.
 const EMAIL: &str = "Email";
@@ -452,10 +452,12 @@ impl<'a> JmapSyncer<'a> {
     /// it still holds that email (#503) and has no downloaded body. Every
     /// row asked for gets a state, so none is asked for again: one the
     /// server doesn't return, or whose answer alone is over the response
-    /// cap, has no text to index. After an answer over the cap only the
-    /// first few of its call are asked for again ([`TEXT_ONE_BY_ONE`]); the
-    /// others keep no state, for a later batch. When a call fails nothing
-    /// more is written, and the rest stay for a later run. Sends no events.
+    /// cap or fails it with a lasting error, has no text to index. After an
+    /// answer over the cap or a lasting error only the first few of its call
+    /// are asked for again ([`TEXT_ONE_BY_ONE`]); the others keep no state and
+    /// aren't counted as tried, so a later batch asks for them. When a call
+    /// fails for now nothing more is written, and the rest stay for a later
+    /// run. Sends no events.
     pub async fn text_batch(
         &mut self,
         batch: &[super::prefetch::Candidate],
@@ -470,9 +472,17 @@ impl<'a> JmapSyncer<'a> {
                 rows.push((candidate.id, row.email_id));
             }
         }
+        let mut unasked: HashSet<MessageId> = HashSet::new();
         for chunk in rows.chunks(self.get_batch()) {
             let ids: Vec<String> = chunk.iter().map(|(_, e)| e.clone()).collect();
             let (texts, asked) = self.text_bodies(&ids).await?;
+            unasked.extend(
+                chunk
+                    .get(asked..)
+                    .unwrap_or_default()
+                    .iter()
+                    .map(|(m, _)| *m),
+            );
             for (message, email_id) in chunk.get(..asked).unwrap_or(chunk) {
                 let (text, snippet, state) = texts
                     .iter()
@@ -491,6 +501,9 @@ impl<'a> JmapSyncer<'a> {
                 }
             }
         }
+        // Not asked for: neither skipped for the rest of the run nor counted
+        // against its cap (#2139 follow-up). Each batch asks for at least one.
+        outcome.tried.retain(|id| !unasked.contains(id));
         Ok(outcome)
     }
 
@@ -2324,11 +2337,14 @@ mod catch_up_list_tests {
     }
 }
 
-/// Asks `get` for the text of `ids`. An answer over the response cap is asked
-/// for again one email at a time, for the first [`TEXT_ONE_BY_ONE`] only; an
-/// email whose answer alone is over it is left out. Returns the texts and how
-/// many of `ids`, from the first, were asked for: the others were not, and
-/// keep no state for a later batch.
+/// Asks `get` for the text of `ids`. An answer over the response cap, or a
+/// lasting failure that isn't about the account ([`is_lasting`],
+/// [`about_the_account`]), is asked for again one email at a time, for the
+/// first [`TEXT_ONE_BY_ONE`] only; an email that fails that way alone is left
+/// out, so it gets no text rather than being asked for at every run (#2139
+/// follow-up). A failure for now, or about the account, is returned. Returns
+/// the texts and how many of `ids`, from the first, were asked for: the
+/// others were not, and keep no state for a later batch.
 async fn text_bodies_with<'a, F, Fut>(
     ids: &'a [String],
     get: F,
@@ -2337,20 +2353,21 @@ where
     F: Fn(&'a [String]) -> Fut,
     Fut: std::future::Future<Output = Result<Vec<mailcrane_jmap::EmailText>, JmapError>>,
 {
+    let left_out = |e: &JmapError| is_lasting(e) && !about_the_account(e);
     match get(ids).await {
-        Err(JmapError::TooLarge) if ids.len() > 1 => {
+        Err(e) if left_out(&e) && ids.len() > 1 => {
             let asked = ids.len().min(TEXT_ONE_BY_ONE);
             let mut out = Vec::new();
             for id in ids.get(..asked).unwrap_or_default() {
                 match get(std::slice::from_ref(id)).await {
                     Ok(texts) => out.extend(texts),
-                    Err(JmapError::TooLarge) => {}
+                    Err(e) if left_out(&e) => {}
                     Err(e) => return Err(e),
                 }
             }
             Ok((out, asked))
         }
-        Err(JmapError::TooLarge) => Ok((Vec::new(), ids.len())),
+        Err(e) if left_out(&e) => Ok((Vec::new(), ids.len())),
         other => other.map(|texts| (texts, ids.len())),
     }
 }
@@ -2403,5 +2420,47 @@ mod text_tests {
         };
         let (texts, asked) = text_bodies_with(&ids, fits).await.expect("ok");
         assert_eq!((texts.len(), asked), (25, 25));
+    }
+
+    /// #2139 follow-up: a lasting failure on one email is asked around like
+    /// an answer over the cap; a failure for now, or about the account, isn't.
+    #[tokio::test]
+    async fn a_lasting_failure_leaves_out_only_the_email_that_fails() {
+        let ids: Vec<String> = (0..6).map(|i| format!("e{i}")).collect();
+        for lasting in [
+            JmapError::Http(500),
+            JmapError::Malformed,
+            JmapError::Method("invalidArguments".into()),
+        ] {
+            let poisoned = |ids: &[String]| {
+                let r = if ids.iter().any(|i| i == "e2") {
+                    Err(lasting.clone())
+                } else {
+                    Ok(ids.iter().map(|i| text(i)).collect())
+                };
+                async move { r }
+            };
+            let (texts, asked) = text_bodies_with(&ids, poisoned).await.expect("ok");
+            let got: Vec<&str> = texts.iter().map(|t| t.id.as_str()).collect();
+            assert_eq!(got, ["e0", "e1", "e3"], "{lasting:?}");
+            assert_eq!(asked, TEXT_ONE_BY_ONE);
+            let single = [String::from("e2")];
+            let (texts, asked) = text_bodies_with(&single, poisoned).await.expect("ok");
+            assert_eq!((texts.len(), asked), (0, 1));
+        }
+        for for_now in [
+            JmapError::Http(503),
+            JmapError::Method("serverUnavailable".into()),
+            JmapError::Method("unknownMethod".into()),
+        ] {
+            let calls = Cell::new(0);
+            let fails = |_: &[String]| {
+                calls.set(calls.get() + 1);
+                let e = for_now.clone();
+                async move { Err(e) }
+            };
+            assert!(text_bodies_with(&ids, fails).await.is_err(), "{for_now:?}");
+            assert_eq!(calls.get(), 1, "{for_now:?}");
+        }
     }
 }
