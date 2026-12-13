@@ -1719,15 +1719,24 @@ pub struct DroppedOp {
 
 /// A queued move or expunge partly carried out on the server (#541), with
 /// what it takes to find its messages again after their folder was
-/// renumbered.
+/// renumbered. Also a move without `MOVE` still at step 0 that recorded its
+/// destination (#2204): its `UID COPY` may have run with the OK lost.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct HalfDoneOp {
     /// The action.
     pub id: OpId,
     /// Move or expunge.
     pub kind: OpKind,
-    /// How far it got (see [`PendingOp::step`]); more than 0.
+    /// How far it got (see [`PendingOp::step`]); 0 only for a move with a
+    /// [`Self::target`].
     pub step: u8,
+    /// Where a move's messages go (see [`PendingOp::dest_folder_id`]).
+    pub dest_folder_id: Option<FolderId>,
+    /// A move's destination as recorded before its first `UID COPY` (see
+    /// [`PendingOp::target`]).
+    pub target: Option<OpTarget>,
+    /// Attempts so far (see [`PendingOp::attempts`]).
+    pub attempts: u32,
     /// Its messages.
     pub messages: Vec<HalfDoneMessage>,
 }
@@ -2264,19 +2273,33 @@ impl Store {
 
     /// The folder's queued moves and expunges that were partly carried out
     /// on the server (#541), oldest first, to be finished before the folder
-    /// is reset.
+    /// is reset. With them, the moves at step 0 that recorded a
+    /// [`PendingOp::target`] (#2204): one of their `UID COPY`s may have run
+    /// with its OK lost, which only the destination can tell.
     pub fn half_done_ops(&self, folder: FolderId) -> Result<Vec<HalfDoneOp>, StoreError> {
-        let ops: Vec<(i64, String, i64)> = {
+        type Row = (i64, String, i64, Option<i64>, i64, Option<i64>, Option<i64>);
+        let ops: Vec<Row> = {
             let mut stmt = self.conn.prepare(
-                "SELECT id, kind, step FROM pending_ops \
-                 WHERE folder_id = ?1 AND step > 0 AND kind IN ('move', 'expunge') ORDER BY id",
+                "SELECT id, kind, step, dest_folder_id, attempts, target_uidvalidity, \
+                 target_uidnext FROM pending_ops \
+                 WHERE folder_id = ?1 AND kind IN ('move', 'expunge') \
+                 AND (step > 0 OR (kind = 'move' AND target_uidnext IS NOT NULL)) ORDER BY id",
             )?;
-            let rows =
-                stmt.query_map(params![folder.0], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?;
+            let rows = stmt.query_map(params![folder.0], |r| {
+                Ok((
+                    r.get(0)?,
+                    r.get(1)?,
+                    r.get(2)?,
+                    r.get(3)?,
+                    r.get(4)?,
+                    r.get(5)?,
+                    r.get(6)?,
+                ))
+            })?;
             rows.collect::<Result<_, _>>()?
         };
         let mut out = Vec::with_capacity(ops.len());
-        for (id, kind, step) in ops {
+        for (id, kind, step, dest, attempts, target_uidvalidity, target_uidnext) in ops {
             let mut messages = Vec::new();
             for m in load_messages(&self.conn, OpId(id))? {
                 // Only from the row that is still that message (#503).
@@ -2301,6 +2324,9 @@ impl Store {
                 id: OpId(id),
                 kind: OpKind::parse(&kind)?,
                 step: narrow(step, "step")?,
+                dest_folder_id: dest.map(FolderId),
+                target: op_target(target_uidvalidity, target_uidnext),
+                attempts: narrow(attempts, "attempts")?,
                 messages,
             });
         }

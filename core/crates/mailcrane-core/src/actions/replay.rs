@@ -286,6 +286,15 @@ pub async fn sync_moved_into(
 /// original had. Then it is flagged `\Deleted` and `UID EXPUNGE`d, as the
 /// replay would have (never a plain `EXPUNGE`).
 ///
+/// A move without `MOVE` still at step 0 that recorded its destination
+/// ([`PendingOp::target`]) may have had its `UID COPY` run with the OK lost
+/// (#2204). Its destination is searched first, as the replay would have
+/// ([`copies_before_renumber`]): only the messages with a copy there are
+/// finished as for step 1 (step 1 is saved when all of them have one); the
+/// rest were never copied and stay in the action, which the reset drops
+/// and reports as before. None found: the action is left to the reset
+/// untouched.
+///
 /// An action whose messages are all finished, or gone already, is
 /// completed. A message that can't be told apart for sure (no
 /// `Message-ID`, several matches, another size, or the server refused)
@@ -314,13 +323,40 @@ pub(crate) async fn finish_half_done(
         .half_done_ops(folder)
         .map_err(|e| ChangeError::Imap(ImapError::Store(e)))?;
     let mut done = 0usize;
-    for op in ops {
+    for mut op in ops {
+        // Which messages reached the destination: all of them once a step
+        // was saved; for a step-0 move, those with a copy found there.
+        let copied = if op.step < STEP_COPIED {
+            let copied = copies_before_renumber(store, session, &op).await?;
+            if !copied.contains(&true) {
+                // Nothing was copied: dropped and reported by the reset as an
+                // action that never reached the server.
+                continue;
+            }
+            // Saved only when every message has its copy: from step 1 on, a
+            // later pass takes every message's original as copied and
+            // deletes it, which for one never copied would lose it.
+            if !copied.contains(&false) {
+                store
+                    .set_op_step(op.id, STEP_COPIED)
+                    .map_err(|e| ChangeError::Imap(ImapError::Store(e)))?;
+                op.step = STEP_COPIED;
+            }
+            copied
+        } else {
+            vec![true; op.messages.len()]
+        };
         let flagged = op.step >= STEP_FLAGGED_DELETED;
         // Finished or gone already, and the ones found again: (id, UID).
         let mut finished: Vec<MessageId> = Vec::new();
         let mut found: Vec<(MessageId, u32)> = Vec::new();
         let mut unfinished = false;
-        for m in &op.messages {
+        for (m, copied) in op.messages.iter().zip(copied) {
+            // Never copied: stays in the action, its original untouched.
+            if !copied {
+                unfinished = true;
+                continue;
+            }
             let Some(header) = &m.message_id_header else {
                 unfinished = true;
                 continue;
@@ -369,6 +405,67 @@ pub(crate) async fn finish_half_done(
         saved.map_err(|e| ChangeError::Imap(ImapError::Store(e)))?;
     }
     Ok(done)
+}
+
+/// For each message of `op`, a move without `MOVE` at step 0 in a folder
+/// just found renumbered, whether its copy is in the destination (#2204):
+/// its `UID COPY` may have run with the OK lost before the renumber. Found
+/// by [`copied_since`] with the floor the op recorded ([`PendingOp::target`]),
+/// so only a copy that arrived after its first attempt began counts. Selects
+/// the destination, and the op's folder again on every exit (#1129).
+///
+/// No copy known, so all `false` (nothing is deleted from the source; a
+/// possible duplicate is better than a lost message): no floor recorded, a
+/// destination removed here, one the server won't select, or one renumbered
+/// too (another `UIDVALIDITY`, RFC 9051 §2.3.1.1), where the floor names
+/// nothing now. A destination refused only for now, or a search refused for
+/// now or with no answer, is a transient refusal until the op has had
+/// [`COPY_SEARCH_TRIES`] attempts, so the op is kept and tried again.
+async fn copies_before_renumber(
+    store: &Store,
+    session: &mut Session,
+    op: &mailcrane_store::HalfDoneOp,
+) -> Result<Vec<bool>, ChangeError> {
+    let none = vec![false; op.messages.len()];
+    let Some(target) = op.target else {
+        return Ok(none);
+    };
+    let dest = match op.dest_folder_id {
+        Some(id) => store
+            .get_folder(id)
+            .map_err(|e| ChangeError::Imap(ImapError::Store(e)))?,
+        None => None,
+    };
+    let Some(dest) = dest else {
+        return Ok(none);
+    };
+    let mut selected = false;
+    let found = session
+        .in_folder_for_now(&dest.details.remote_name, async |session, info| {
+            selected = true;
+            if info.uidvalidity != target.uidvalidity {
+                tracing::info!("destination renumbered too; the move is dropped");
+                return Ok(none.clone());
+            }
+            copied_since(session, &op.messages, target.uidnext, op.attempts).await
+        })
+        .await;
+    match found {
+        Err(e @ ChangeError::Imap(_)) if !selected && !e.is_transient() => {
+            tracing::info!("destination can't be selected; the move is dropped");
+            Ok(none)
+        }
+        Err(ChangeError::Refused { transient: true })
+            if !selected && op.attempts >= COPY_SEARCH_TRIES =>
+        {
+            tracing::info!(
+                attempts = op.attempts,
+                "destination refused for now; the move is dropped"
+            );
+            Ok(none)
+        }
+        found => found,
+    }
 }
 
 /// Whether message `uid` has `size` bytes (`RFC822.SIZE`), the size its
@@ -864,42 +961,14 @@ async fn not_yet_copied(
                 }
                 return Ok(all.clone());
             };
-            // Per Message-ID, the UIDs at or above the floor not yet taken
-            // for one of the op's messages.
-            let mut unclaimed: Vec<(&str, Vec<u32>)> = Vec::new();
-            let mut missing = Vec::new();
-            for (m, row) in op.messages.iter().zip(&rows) {
-                let Some(header) = row.message_id_header.as_deref() else {
-                    missing.push(m.uid);
-                    continue;
-                };
-                let index = match unclaimed.iter().position(|(h, _)| *h == header) {
-                    Some(index) => index,
-                    None => {
-                        let hits = copies_since(session, header, floor, op.attempts).await?;
-                        unclaimed.push((header, hits));
-                        unclaimed.len() - 1
-                    }
-                };
-                let mut claimed = None;
-                if let Some((_, hits)) = unclaimed.get(index) {
-                    for (at, uid) in hits.iter().enumerate() {
-                        // Another message with the same Message-ID (a list's
-                        // copy with a footer) is not this move's copy.
-                        if same_size(session, *uid, row.size).await? {
-                            claimed = Some(at);
-                            break;
-                        }
-                    }
-                }
-                match (claimed, unclaimed.get_mut(index)) {
-                    (Some(at), Some((_, hits))) => {
-                        hits.remove(at);
-                    }
-                    _ => missing.push(m.uid),
-                }
-            }
-            Ok(missing)
+            let copied = copied_since(session, &rows, floor, op.attempts).await?;
+            Ok(op
+                .messages
+                .iter()
+                .zip(copied)
+                .filter(|(_, copied)| !copied)
+                .map(|(m, _)| m.uid)
+                .collect())
         })
         .await;
     match found {
@@ -921,6 +990,55 @@ async fn not_yet_copied(
         }
         found => found,
     }
+}
+
+/// For each of `rows`, whether the selected folder holds its copy at
+/// `floor` or above (#2197): a hit of [`copies_since`] with the message's
+/// own `RFC822.SIZE`. Messages sharing one Message-ID each need a hit of
+/// their own. A message without a Message-ID has none.
+async fn copied_since(
+    session: &mut Session,
+    rows: &[mailcrane_store::HalfDoneMessage],
+    floor: u32,
+    attempts: u32,
+) -> Result<Vec<bool>, ChangeError> {
+    // Per Message-ID, the UIDs at or above the floor not yet taken for one
+    // of the messages.
+    let mut unclaimed: Vec<(&str, Vec<u32>)> = Vec::new();
+    let mut copied = Vec::with_capacity(rows.len());
+    for row in rows {
+        let Some(header) = row.message_id_header.as_deref() else {
+            copied.push(false);
+            continue;
+        };
+        let index = match unclaimed.iter().position(|(h, _)| *h == header) {
+            Some(index) => index,
+            None => {
+                let hits = copies_since(session, header, floor, attempts).await?;
+                unclaimed.push((header, hits));
+                unclaimed.len() - 1
+            }
+        };
+        let mut claimed = None;
+        if let Some((_, hits)) = unclaimed.get(index) {
+            for (at, uid) in hits.iter().enumerate() {
+                // Another message with the same Message-ID (a list's copy
+                // with a footer) is not this move's copy.
+                if same_size(session, *uid, row.size).await? {
+                    claimed = Some(at);
+                    break;
+                }
+            }
+        }
+        match (claimed, unclaimed.get_mut(index)) {
+            (Some(at), Some((_, hits))) => {
+                hits.remove(at);
+                copied.push(true);
+            }
+            _ => copied.push(false),
+        }
+    }
+    Ok(copied)
 }
 
 /// The UIDs in the selected folder, at `floor` or above, of messages with

@@ -1685,6 +1685,295 @@ async fn finishing_cut_off_by_a_dropped_connection_is_tried_again() {
     assert_eq!(server_uids(&imap, "Archive").await.len(), 1, "one copy");
 }
 
+/// The server renumbers INBOX (#2204): a new UIDVALIDITY, its messages
+/// `order` numbered from 1 again. The fake's UIDVALIDITY is one for every
+/// folder, so the only op's Archive floor is recorded again under the new
+/// value with its UIDNEXT kept: Archive reads as not renumbered, its UIDs
+/// unchanged, as on a server that renumbers one folder only.
+async fn renumber_inbox_keeping_archive(imap: &FakeImap, s: &Setup, order: &[usize]) {
+    let new = imap.mailbox().uidvalidity().wrapping_add(1);
+    imap.mailbox().set_uidvalidity(new);
+    imap.mailbox()
+        .replace_folder("INBOX", order.iter().map(|n| with_id(*n)).collect())
+        .await;
+    let ops = s.store.pending_ops(s.account).expect("ops");
+    let op = ops.first().expect("an op");
+    let target = op.target.expect("recorded before the COPY");
+    s.store
+        .set_op_target(
+            op.id,
+            mailcrane_store::OpTarget {
+                uidvalidity: new,
+                uidnext: target.uidnext,
+            },
+        )
+        .expect("recorded");
+}
+
+/// Whether some message in `folder` with message `n`'s Message-ID is
+/// flagged `\Deleted`.
+async fn flagged_deleted(imap: &FakeImap, folder: &str, n: usize) -> bool {
+    let id = format!("Message-ID: <m{n}@example.org>");
+    imap.mailbox()
+        .messages(folder)
+        .await
+        .iter()
+        .any(|m| String::from_utf8_lossy(&m.raw).contains(&id) && deleted(&m.flags))
+}
+
+/// #2204: the COPY of a move without MOVE ran but its OK was lost, so the
+/// op stayed at step 0; then the server renumbered the inbox. The copy in
+/// Archive is found by Message-ID above the recorded floor and the
+/// original deleted, so one copy remains. Before the fix the op was
+/// dropped with the reset, leaving the message in both folders.
+#[tokio::test]
+async fn a_lost_copy_reply_then_a_renumbered_source_leaves_one_copy() {
+    let (imap, s, events) = archive_with_lost_copy_reply().await;
+    renumber_inbox_keeping_archive(&imap, &s, &[3, 1, 2]).await;
+
+    let report = replay_now(&imap, &s, &events, NOW + 60).await;
+    assert_eq!((report.done, report.failed), (1, 0));
+    assert_eq!(copies_of(&imap, "Archive", 1).await, 1, "one copy");
+    assert_eq!(copies_of(&imap, "INBOX", 1).await, 0, "the original went");
+    assert_eq!(server_uids(&imap, "INBOX").await, [1, 3]);
+    assert_eq!(s.store.count_pending_ops(s.account).expect("count"), 0);
+    assert!(
+        folder_reset_reasons(&events).is_empty(),
+        "nothing to report"
+    );
+    sync_one(&imap, &s, &events, s.inbox).await;
+    assert_eq!(s.visible_uids(s.inbox), [1, 3]);
+}
+
+/// #2204: the floor was recorded but the connection dropped before the
+/// COPY ran. Nothing is in Archive, so after the renumber the op is
+/// dropped and reported as before, and the original stays.
+#[tokio::test]
+async fn a_renumber_after_a_move_that_never_copied_drops_it_as_before() {
+    let imap = fake_with_ids(&[Quirk::NoMove], &[]).await;
+    let s = setup(&imap, Store::open_in_memory().expect("store")).await;
+    let events = Events::default();
+    act(&s, 1, Action::Archive, &events);
+    // Login (three commands), SELECT, the SELECT of Archive and of INBOX
+    // again that record Archive's UIDNEXT, then a drop at the UID COPY.
+    let flaky = FakeImap::builder()
+        .mailbox(imap.mailbox().clone())
+        .user(USER, PASSWORD)
+        .quirk(Quirk::NoMove)
+        .fault(Fault::DropAfterCommands(7))
+        .start()
+        .await
+        .expect("starts");
+    let mut session = connect(&flaky).await;
+    let first = replay(&s.store, &mut session, &events, s.account, NOW)
+        .await
+        .expect("replay");
+    assert_eq!(first.remaining, 1);
+    assert!(server_uids(&imap, "Archive").await.is_empty(), "no COPY");
+    renumber_inbox_keeping_archive(&imap, &s, &[3, 1, 2]).await;
+
+    let report = replay_now(&imap, &s, &events, NOW + 60).await;
+    assert_eq!((report.done, report.failed), (0, 1));
+    assert!(server_uids(&imap, "Archive").await.is_empty());
+    assert_eq!(server_uids(&imap, "INBOX").await, [1, 2, 3], "untouched");
+    assert_eq!(folder_reset_reasons(&events), [SyncErrorKind::FolderReset]);
+    assert_eq!(s.store.count_pending_ops(s.account).expect("count"), 0);
+}
+
+/// #2204: Archive holds the message's Message-ID twice, but neither is this
+/// move's copy: one was there before the move began (below the floor), the
+/// other arrived since with another size. The original is kept.
+#[tokio::test]
+async fn an_older_copy_or_one_of_another_size_is_not_taken_after_a_renumber() {
+    let imap = fake_with_ids(&[Quirk::NoMove], &[]).await;
+    imap.mailbox()
+        .replace_folder("Archive", vec![with_id(1)])
+        .await;
+    let s = setup(&imap, Store::open_in_memory().expect("store")).await;
+    let events = Events::default();
+    act(&s, 1, Action::Archive, &events);
+    let flaky = FakeImap::builder()
+        .mailbox(imap.mailbox().clone())
+        .user(USER, PASSWORD)
+        .quirk(Quirk::NoMove)
+        .fault(Fault::DropAfterCommands(7))
+        .start()
+        .await
+        .expect("starts");
+    let mut session = connect(&flaky).await;
+    replay(&s.store, &mut session, &events, s.account, NOW)
+        .await
+        .expect("replay");
+    imap.mailbox()
+        .deliver("Archive", with_id_other_body(1))
+        .await;
+    renumber_inbox_keeping_archive(&imap, &s, &[3, 1, 2]).await;
+
+    let report = replay_now(&imap, &s, &events, NOW + 60).await;
+    assert_eq!((report.done, report.failed), (0, 1));
+    assert_eq!(copies_of(&imap, "INBOX", 1).await, 1, "the original kept");
+    assert!(!flagged_deleted(&imap, "INBOX", 1).await);
+    assert_eq!(server_uids(&imap, "Archive").await, [1, 2]);
+    assert_eq!(folder_reset_reasons(&events), [SyncErrorKind::FolderReset]);
+}
+
+/// #2204: Archive was renumbered too, so the recorded floor names nothing
+/// there: the copy can't be told from an older message, and nothing is
+/// deleted from the source (a possible duplicate beats a lost message).
+#[tokio::test]
+async fn a_renumbered_destination_keeps_the_source_after_a_renumber() {
+    let (imap, s, events) = archive_with_lost_copy_reply().await;
+    // Every folder of the fake gets the new UIDVALIDITY, Archive included.
+    imap.mailbox().set_uidvalidity(2);
+    imap.mailbox()
+        .replace_folder("INBOX", [3, 1, 2].into_iter().map(with_id).collect())
+        .await;
+
+    let report = replay_now(&imap, &s, &events, NOW + 60).await;
+    assert_eq!((report.done, report.failed), (0, 1));
+    assert_eq!(copies_of(&imap, "INBOX", 1).await, 1, "the original kept");
+    assert!(!flagged_deleted(&imap, "INBOX", 1).await);
+    assert_eq!(copies_of(&imap, "Archive", 1).await, 1);
+    assert_eq!(folder_reset_reasons(&events), [SyncErrorKind::FolderReset]);
+    assert_eq!(s.store.count_pending_ops(s.account).expect("count"), 0);
+}
+
+/// #2204 (#1924): the search of Archive gets no answer. Whether the COPY
+/// ran is unknown, so the op is kept and the folder not reset; the next
+/// replay finds the copy.
+#[tokio::test]
+async fn a_renumber_with_no_answer_from_the_destination_keeps_the_move() {
+    let (imap, s, events) = archive_with_lost_copy_reply().await;
+    renumber_inbox_keeping_archive(&imap, &s, &[3, 1, 2]).await;
+
+    let second = replay_again_with(
+        &imap,
+        &s,
+        &events,
+        Fault::SearchWithoutAnswerOnce("HEADER MESSAGE-ID".into()),
+    )
+    .await;
+    assert_eq!((second.remaining, second.failed), (1, 0));
+    assert_eq!(copies_of(&imap, "INBOX", 1).await, 1, "untouched");
+    assert_eq!(s.store.count_pending_ops(s.account).expect("count"), 1);
+    assert!(folder_reset_reasons(&events).is_empty());
+
+    let third = replay_now(&imap, &s, &events, NOW + 600).await;
+    assert_eq!((third.done, third.failed), (1, 0));
+    assert_eq!(copies_of(&imap, "Archive", 1).await, 1);
+    assert_eq!(server_uids(&imap, "INBOX").await, [1, 3]);
+}
+
+/// #2204 (#1436): the copy is found, but two messages in the renumbered
+/// inbox share the original's Message-ID and size. Neither is deleted; the
+/// move is reported unfinished.
+#[tokio::test]
+async fn a_renumber_with_two_source_matches_deletes_nothing() {
+    let (imap, s, events) = archive_with_lost_copy_reply().await;
+    renumber_inbox_keeping_archive(&imap, &s, &[1, 1, 2]).await;
+
+    let report = replay_now(&imap, &s, &events, NOW + 60).await;
+    assert_eq!((report.done, report.failed), (0, 1));
+    assert_eq!(server_uids(&imap, "INBOX").await, [1, 2, 3], "untouched");
+    assert!(!flagged_deleted(&imap, "INBOX", 1).await);
+    assert_eq!(copies_of(&imap, "Archive", 1).await, 1);
+    assert_eq!(
+        folder_reset_reasons(&events),
+        [SyncErrorKind::FolderResetUnfinished]
+    );
+}
+
+/// #2204: a batch of two whose COPY reached Archive for the first only.
+/// Only that one's original is deleted; the other was never copied and
+/// stays, unflagged, in the inbox.
+#[tokio::test]
+async fn a_renumber_finishes_only_the_messages_whose_copy_landed() {
+    let imap = fake_with_ids(
+        &[Quirk::NoMove],
+        &[Fault::DropAfterCommandOnce("UID COPY".into())],
+    )
+    .await;
+    let s = setup(&imap, Store::open_in_memory().expect("store")).await;
+    let events = Events::default();
+    act_on(&s, &[1, 2], Action::Archive, &events);
+    let first = replay_now(&imap, &s, &events, NOW).await;
+    assert_eq!(first.remaining, 1);
+    // As if the server had copied the first message only.
+    imap.mailbox()
+        .replace_folder("Archive", vec![with_id(1)])
+        .await;
+    renumber_inbox_keeping_archive(&imap, &s, &[3, 1, 2]).await;
+
+    let report = replay_now(&imap, &s, &events, NOW + 60).await;
+    assert_eq!(report.failed, 1, "the second wasn't moved");
+    assert_eq!(copies_of(&imap, "INBOX", 1).await, 0);
+    assert_eq!(copies_of(&imap, "INBOX", 2).await, 1, "never copied, kept");
+    assert!(!flagged_deleted(&imap, "INBOX", 2).await);
+    assert_eq!(copies_of(&imap, "Archive", 1).await, 1);
+    assert_eq!(copies_of(&imap, "Archive", 2).await, 0);
+    assert_eq!(s.store.count_pending_ops(s.account).expect("count"), 0);
+}
+
+/// #2204: the first finishing pass is cut off after the original was
+/// flagged (the STORE's OK lost). The second pass finishes it without
+/// deleting anything twice.
+#[tokio::test]
+async fn a_renumber_finish_cut_off_is_finished_by_the_next_replay() {
+    let (imap, s, events) = archive_with_lost_copy_reply().await;
+    renumber_inbox_keeping_archive(&imap, &s, &[3, 1, 2]).await;
+
+    let second = replay_again_with(
+        &imap,
+        &s,
+        &events,
+        Fault::DropAfterCommandOnce("UID STORE".into()),
+    )
+    .await;
+    assert_eq!((second.remaining, second.failed), (1, 0));
+    assert_eq!(op_step(&s), 1, "the copy found was saved");
+
+    let third = replay_now(&imap, &s, &events, NOW + 600).await;
+    assert_eq!((third.done, third.failed), (1, 0));
+    assert_eq!(copies_of(&imap, "Archive", 1).await, 1);
+    assert_eq!(server_uids(&imap, "INBOX").await, [1, 3]);
+    assert!(folder_reset_reasons(&events).is_empty());
+}
+
+/// #2204: the user moved the copy back from Archive in another client
+/// before the renumber, so Archive holds nothing above the floor. Nothing
+/// is deleted: both messages stay in the inbox.
+#[tokio::test]
+async fn a_copy_moved_back_before_the_renumber_deletes_nothing() {
+    let (imap, s, events) = archive_with_lost_copy_reply().await;
+    imap.mailbox().replace_folder("Archive", Vec::new()).await;
+    renumber_inbox_keeping_archive(&imap, &s, &[1, 1, 2, 3]).await;
+
+    let report = replay_now(&imap, &s, &events, NOW + 60).await;
+    assert_eq!((report.done, report.failed), (0, 1));
+    assert_eq!(copies_of(&imap, "INBOX", 1).await, 2);
+    assert!(!flagged_deleted(&imap, "INBOX", 1).await);
+    assert_eq!(folder_reset_reasons(&events), [SyncErrorKind::FolderReset]);
+}
+
+/// #2204, same root cause: a MOVE is atomic, so one whose OK was lost before
+/// a renumber moved the message already; the op is dropped with the reset
+/// and no duplicate appears.
+#[tokio::test]
+async fn a_lost_move_reply_then_a_renumber_leaves_one_copy() {
+    let imap = fake_with_ids(&[], &[Fault::DropAfterCommandOnce("UID MOVE".into())]).await;
+    let s = setup(&imap, Store::open_in_memory().expect("store")).await;
+    let events = Events::default();
+    act(&s, 1, Action::Archive, &events);
+    let first = replay_now(&imap, &s, &events, NOW).await;
+    assert_eq!(first.remaining, 1);
+    imap.mailbox().set_uidvalidity(2);
+
+    replay_now(&imap, &s, &events, NOW + 60).await;
+    assert_eq!(copies_of(&imap, "Archive", 1).await, 1);
+    assert_eq!(copies_of(&imap, "INBOX", 1).await, 0);
+    assert_eq!(s.store.count_pending_ops(s.account).expect("count"), 0);
+}
+
 /// The hold in whole seconds for an action applied on a whole second.
 const HOLD: i64 = 6;
 
