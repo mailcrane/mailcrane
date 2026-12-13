@@ -1314,7 +1314,10 @@ private fun Results(
     accounts: List<AccountSummary>,
     openMessageIds: Set<Long> = emptySet(),
     noMessages: (@Composable () -> Unit)? = null,
-    /** Under the messages: what wasn't searched by its text (#2052). */
+    /**
+     * What wasn't searched by its text, with Search the server (#2052): under the messages, or above them while
+     * more pages follow, as nearing the end reads the next page and would keep it out of reach (#2135 review).
+     */
     unsearched: (@Composable () -> Unit)? = null,
     /** Whether more results follow the messages (#2135). */
     more: MoreResults = MoreResults.NONE,
@@ -1337,7 +1340,9 @@ private fun Results(
     LaunchedEffect(nearEnd, results.size, more) {
         if (nearEnd && more == MoreResults.MORE) loadMore()
     }
+    val unsearchedFirst = more != MoreResults.NONE
     LazyColumn(Modifier.fillMaxSize(), state = listState, flingBehavior = tapThroughFling()) {
+        if (unsearched != null && unsearchedFirst) item(key = "unsearched") { unsearched() }
         if (drafts.isNotEmpty()) {
             item(key = "drafts-heading") {
                 Text(
@@ -1377,7 +1382,7 @@ private fun Results(
             MoreResults.MORE, MoreResults.NONE -> Unit
         }
         if (noMessages != null) item(key = "no-messages") { noMessages() }
-        if (unsearched != null) item(key = "unsearched") { unsearched() }
+        if (unsearched != null && !unsearchedFirst) item(key = "unsearched") { unsearched() }
     }
 }
 
