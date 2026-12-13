@@ -1,22 +1,25 @@
 package app.mailcrane.ui.messagelist
 
 import android.app.Application
+import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.lazy.LazyListState
 import androidx.compose.material3.SnackbarHostState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.test.junit4.createComposeRule
-import androidx.compose.foundation.layout.Box
 import androidx.compose.ui.test.onRoot
 import androidx.compose.ui.test.performTouchInput
 import androidx.compose.ui.test.swipeUp
 import app.mailcrane.core.MessageSummary
-import app.mailcrane.ui.ComposeOrMailbox
 import app.mailcrane.core.Priority
+import app.mailcrane.ui.ComposeOrMailbox
+import app.mailcrane.ui.LazyListSetup
 import app.mailcrane.ui.theme.MailcraneTheme
 import kotlinx.coroutines.runBlocking
+import org.junit.After
 import org.junit.Assert.assertTrue
+import org.junit.Before
 import org.junit.Rule
 import org.junit.Test
 import org.junit.runner.RunWith
@@ -68,10 +71,14 @@ class LongListCompositionTest {
 
     private val labels = CountingLabels()
 
+    /** As the app does before any screen shows (#2171). */
+    @Before
+    fun prefetchAsTheAppDoes() = LazyListSetup.init()
+
     /** The steps that composed more than their bound, asserted once a run ends, so every step is printed. */
     private val overs = mutableListOf<String>()
 
-    @org.junit.After
+    @After
     fun noStepComposedTooMany() = assertTrue(overs.joinToString("\n"), overs.isEmpty())
     private val listState = LazyListState()
     private lateinit var state: androidx.compose.runtime.MutableState<MessageListState>
