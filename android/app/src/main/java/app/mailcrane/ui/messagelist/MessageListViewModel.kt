@@ -289,6 +289,15 @@ class MessageListViewModel
 
         private var shownBefore = false
 
+        /** The reads [retryAfterBusy] makes, cancelled by the next load. */
+        private var busyRetry: Job? = null
+
+        /**
+         * BUSY answers in a row, loads and the reads after them, reset by a load that ends otherwise. It picks the
+         * wait in [BUSY_RETRY_MS], so a `loadOlder` busy while reads work doesn't restart the backoff on every load.
+         */
+        private var busyStreak = 0
+
         init {
             // Follows the "Group by conversation" setting.
             viewModelScope.launch {
@@ -973,15 +982,6 @@ class MessageListViewModel
                 }
             }
         }
-
-        /** The reads [retryAfterBusy] makes, cancelled by the next load. */
-        private var busyRetry: Job? = null
-
-        /**
-         * BUSY answers in a row, loads and the reads after them, reset by a load that ends otherwise. It picks the
-         * wait in [BUSY_RETRY_MS], so a `loadOlder` busy while reads work doesn't restart the backoff on every load.
-         */
-        private var busyStreak = 0
 
         /**
          * After a load met BUSY, reads the list again after [BUSY_RETRY_MS], each wait doubled, until a read works,
