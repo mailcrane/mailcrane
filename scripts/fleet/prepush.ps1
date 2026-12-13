@@ -4,7 +4,8 @@ The light check every dev seat runs before each push (#564, docs/fleet.md).
 
 .DESCRIPTION
 Runs ktlint on the Kotlin files the branch changes, and `cargo fmt --check` when Rust changed, then clippy
-on the changed crates through heavy.ps1 (prepush-clippy.ps1, #908), and actionlint when a workflow file changed
+on the changed crates through heavy.ps1 (prepush-clippy.ps1, #908; heavy.ps1 busy fails the push unless
+MAILCRANE_PREPUSH_SKIP_CLIPPY=1, which records the skip on the PR, #2130), and actionlint when a workflow file changed
 and it's on PATH (prepush-actionlint.ps1, #1201). No Gradle and no cargo build, so it
 runs in seconds and isn't a heavy job. First, though, it refuses the push while the branch's newest CI run
 is still queued (prepush-queue.ps1, #1051, rule 130; -Force overrides here, and MAILCRANE_PREPUSH_FORCE=1
@@ -110,8 +111,11 @@ if ($rust.Count -gt 0) {
     } finally {
         Pop-Location
     }
-    # Clippy on the changed crates, through heavy.ps1 (#908); not worth its minutes when fmt already failed.
+    # Clippy on the changed crates, through heavy.ps1 (#908); not worth its minutes when fmt already failed. Any
+    # non-zero exit fails the push: 1 clippy failed, 2 no merge base, 4 heavy.ps1 busy without MAILCRANE_PREPUSH_SKIP_CLIPPY=1 (#2130).
     if (-not $failed) {
+        # Run by hand, the push is HEAD: no pushed refs from a hook (prepush.sh sets them, #2130).
+        Remove-Item Env:MAILCRANE_PREPUSH_REFS -ErrorAction SilentlyContinue
         & (Get-Process -Id $PID).Path -NoProfile -ExecutionPolicy Bypass -File (Join-Path $PSScriptRoot 'prepush-clippy.ps1') -Base $Base
         if ($LASTEXITCODE -ne 0) { $failed = $true }
     }
@@ -125,10 +129,10 @@ if ($workflow.Count -gt 0) {
     if ($LASTEXITCODE -ne 0) { $failed = $true }
 }
 
-# A fleet test the branch adds needs its entry in test-times.json, and the shard plan must fit CI's limit (#2092): CI's
-# fleet job fails otherwise. Only the plan runs, no test. -Shards is the one ci.yml gives run-fleet-tests.ps1 (4 if it
-# can't be read).
-$fleetTests = @($changed | Where-Object { $_ -match '^scripts/fleet/([^/]+\.test|test-[^/]+)\.ps1$' -or $_ -eq 'scripts/fleet/test-times.json' })
+# When the branch changes a fleet test or a time file in test-times.d, the shard plan must fit CI's limit (#2092): CI's
+# fleet job fails otherwise. Only the plan runs, no test. A test with no time file only warns, with the file to add
+# (#2127). -Shards is the one ci.yml gives run-fleet-tests.ps1 (4 if it can't be read).
+$fleetTests = @($changed | Where-Object { $_ -match '^scripts/fleet/(([^/]+\.test|test-[^/]+)\.ps1|test-times\.d/[^/]+\.json)$' })
 if ($fleetTests.Count -gt 0) {
     $shards = 4
     $ciYml = Join-Path $root '.github/workflows/ci.yml'
@@ -136,10 +140,7 @@ if ($fleetTests.Count -gt 0) {
         $m = [regex]::Match((Get-Content -Raw -LiteralPath $ciYml), 'run-fleet-tests\.ps1[^\r\n]*-Shards (\d+)')
         if ($m.Success) { $shards = [int]$m.Groups[1].Value }
     }
-    $newTests = @($fleetTests | Where-Object { $_ -like '*.ps1' } | ForEach-Object { Split-Path -Leaf $_ })
-    # An empty -Files value would be dropped by PowerShell 5.1 on the way to the child, so pass it only when set.
-    $filesArg = @(); if ($newTests.Count -gt 0) { $filesArg = @('-Files', ($newTests -join ',')) }
-    & (Get-Process -Id $PID).Path -NoProfile -ExecutionPolicy Bypass -File (Join-Path $PSScriptRoot 'run-fleet-tests.ps1') -CheckTimes -Dir (Join-Path $root 'scripts/fleet') -Shards $shards @filesArg
+    & (Get-Process -Id $PID).Path -NoProfile -ExecutionPolicy Bypass -File (Join-Path $PSScriptRoot 'run-fleet-tests.ps1') -CheckTimes -Dir (Join-Path $root 'scripts/fleet') -Shards $shards
     if ($LASTEXITCODE -ne 0) { $failed = $true }
 }
 if ($kotlin.Count -eq 0 -and $rust.Count -eq 0) {

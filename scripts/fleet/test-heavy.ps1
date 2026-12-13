@@ -56,6 +56,20 @@ function Format-Runs($Runs, [string[]] $Files) {
     return ($lines -join "`n")
 }
 
+# One budget for every wait on another process (#2151): a loaded runner takes seconds per CIM query, so the
+# watchdog's stop is several round trips behind its poll. The waits return as soon as the condition holds,
+# so a quiet machine pays nothing for the larger budget.
+$slow = 60
+# Polls $Condition every 300 ms until it is true or $Seconds pass; returns whether it held.
+function Wait-Until([scriptblock] $Condition, [int] $Seconds = $slow) {
+    $until = (Get-Date).AddSeconds($Seconds)
+    while ((Get-Date) -lt $until) {
+        if (& $Condition) { return $true }
+        Start-Sleep -Milliseconds 300
+    }
+    return [bool](& $Condition)
+}
+
 # 1. Two runs started at once run one after the other.
 $log = Join-Path $tmp "heavy-test-$PID.log"
 Remove-Item -Force $log -ErrorAction SilentlyContinue
@@ -134,7 +148,9 @@ $ErrorActionPreference = 'Stop'
 
 # 3. A killed run leaves no stale lock: the next run gets the mutex at once.
 $holder = Start-Heavy 'killed' @('powershell.exe', '-NoProfile', '-Command', 'Start-Sleep -Seconds 60')
-Start-Sleep -Seconds 3
+# Wait for the run's child to exist (a fixed sleep raced a slow start), then kill the wrapper.
+$childUp = Wait-Until { @(Get-CimInstance Win32_Process -Filter "ParentProcessId = $($holder.Id)").Count -gt 0 }
+Check $childUp 'the killed run started its child before the wrapper was killed'
 # Kill the wrapper first, as a crash or a closed window would, so it never releases the mutex; then its
 # child.
 $children = @(Get-CimInstance Win32_Process -Filter "ParentProcessId = $($holder.Id)")
@@ -303,7 +319,7 @@ Check ($otherCode -eq 1 -and $out -match 'stops only your own' -and -not $holder
 & powershell.exe -NoProfile -ExecutionPolicy Bypass -File $heavy -Cancel | Out-Null
 $cancelCode = $LASTEXITCODE
 Remove-Item Env:\DEV_SYNC_SEAT
-Start-Sleep -Seconds 1
+$null = Wait-Until { $holder.HasExited -and -not (Test-Path $env:MAILCRANE_HEAVY_LOCK_FILE) }
 Check ($cancelCode -eq 0 -and $holder.HasExited -and -not (Test-Path $env:MAILCRANE_HEAVY_LOCK_FILE)) '-Cancel stops your own job and clears the lock file'
 Check (Test-MutexFree) 'after -Cancel the mutex is free at once'
 
@@ -312,15 +328,35 @@ $parent = Start-Process powershell.exe -PassThru -WindowStyle Hidden -ArgumentLi
     '-NoProfile', '-Command',
     "& powershell.exe -NoProfile -ExecutionPolicy Bypass -File '$heavy' powershell.exe -NoProfile -Command 'Start-Sleep -Seconds 60'"
 )
-$until = (Get-Date).AddSeconds(15)
-while (-not (Test-Path $env:MAILCRANE_HEAVY_LOCK_FILE) -and (Get-Date) -lt $until) { Start-Sleep -Milliseconds 200 }
-$runPid = [int]((Get-Content -Raw $env:MAILCRANE_HEAVY_LOCK_FILE | ConvertFrom-Json).pid)
-Stop-Process -Id $parent.Id -Force
-$until = (Get-Date).AddSeconds(15)
-while ((Get-Process -Id $runPid -ErrorAction SilentlyContinue) -and (Get-Date) -lt $until) { Start-Sleep -Milliseconds 300 }
-Check (-not (Get-Process -Id $runPid -ErrorAction SilentlyContinue)) 'a run whose parent died is stopped'
-Check (-not (Test-Path $env:MAILCRANE_HEAVY_LOCK_FILE)) "the orphan's lock file is cleared"
-Check (Test-MutexFree) "an orphan's mutex is free at once"
+# The watchdog polls every second, but each poll reads the caller's start time over CIM and the stop
+# enumerates Win32_Process, so on a loaded runner the stop lands several round trips after the parent's
+# death, and the lock file and mutex follow it. The case waits on each state, not on a delay (#2151).
+# The file can show before its JSON is whole, so wait for a parsable pid, not just for the file.
+$runPid = 0
+$lockSeen = Wait-Until {
+    try { $script:runPid = [int]((Get-Content -Raw $env:MAILCRANE_HEAVY_LOCK_FILE | ConvertFrom-Json).pid) } catch { $script:runPid = 0 }
+    $script:runPid -gt 0
+}
+Check $lockSeen 'an orphan test run takes the lock' (Format-Runs @() @($env:MAILCRANE_HEAVY_LOCK_FILE))
+if ($lockSeen -and $runPid) {
+    Stop-Process -Id $parent.Id -Force
+    $gone = Wait-Until { -not (Get-Process -Id $runPid -ErrorAction SilentlyContinue) }
+    $detail = @(
+        "     run pid $runPid alive: $([bool](Get-Process -Id $runPid -ErrorAction SilentlyContinue))",
+        "     outer parent pid $($parent.Id) alive: $([bool](Get-Process -Id $parent.Id -ErrorAction SilentlyContinue))",
+        "     lock file: $(if (Test-Path $env:MAILCRANE_HEAVY_LOCK_FILE) { (Get-Content -Raw $env:MAILCRANE_HEAVY_LOCK_FILE).Trim() } else { 'absent' })",
+        (Format-Runs @() @($env:MAILCRANE_HEAVY_LOCK_FILE))
+    ) -join "`n"
+    Check $gone 'a run whose parent died is stopped' $detail
+    # When the run never stopped, the later waits would only repeat the failure for minutes.
+    $rest = if ($gone) { $slow } else { 1 }
+    $lockGone = Wait-Until { -not (Test-Path $env:MAILCRANE_HEAVY_LOCK_FILE) } $rest
+    Check $lockGone "the orphan's lock file is cleared"
+    $mutexFree = Wait-Until { Test-MutexFree } $rest
+    Check $mutexFree "an orphan's mutex is free at once"
+} else {
+    Stop-Process -Id $parent.Id -Force -ErrorAction SilentlyContinue
+}
 
 # 10. -Release: the lead only, a stale holder only.
 $holder = Start-Holder

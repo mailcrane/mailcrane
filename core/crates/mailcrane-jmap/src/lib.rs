@@ -27,8 +27,9 @@ pub mod submission;
 
 pub use actions::{apply, EmailAction, SetOutcome};
 pub use email::{
-    download_blob, email_changes, email_state, get_emails, query_by_message_id, query_mailbox,
-    EmailChanges, EmailPage, JmapAddress, JmapEmail,
+    download_blob, email_changes, email_state, get_emails, get_text_bodies, query_by_message_id,
+    query_mailbox, EmailChanges, EmailPage, EmailText, JmapAddress, JmapEmail, TextValue,
+    TEXT_VALUE_MAX_BYTES,
 };
 pub use error::JmapError;
 pub use http::{Auth, ClientConfig, ServerQuirk, MAX_RESPONSE_BYTES};

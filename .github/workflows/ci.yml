@@ -998,7 +998,7 @@ jobs:
   # Every scripts/fleet/*.test.ps1 and test-*.ps1 runs, so a new one needs no
   # change here. Four shards (#2100: three were full at 600 s each, so every new test
   # failed the plan check; run-fleet-tests.test.ps1 checks that -Shards, the matrix and the job name agree), split by the measured seconds in
-  # scripts/fleet/test-times.json (#1351, #2040): two shards dealt by name left one at
+  # scripts/fleet/test-times.d, one file per test (#1351, #2040, #2127): two shards dealt by name left one at
   # 771 s of its 780 s deadline, and a merge-queue run cut it off with every test
   # passing. Each shard is planned at about 450 s. The 780 s deadline stays as the backstop
   # for a hang. needs.fleet.result is failure if any shard failed, so ci-ok needs

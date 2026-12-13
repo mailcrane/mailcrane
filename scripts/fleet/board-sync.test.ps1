@@ -61,6 +61,9 @@ if ($q -match 'addProjectV2ItemById') {
     $c = ($args | Where-Object { $_ -match '^c=' } | Select-Object -First 1).Substring(2)
     '{"data":{"addProjectV2ItemById":{"item":{"id":"NEW-' + $c + '"}}}}'; exit 0
 }
+if ($q -match 'unarchiveProjectV2Item') { Add-Content (Join-Path $d 'writes.txt') "unarchive $vars"; '{}'; exit 0 }
+if ($q -match 'archiveProjectV2Item') { Add-Content (Join-Path $d 'writes.txt') "archive $vars"; '{}'; exit 0 }
+if ($q -match 'clearProjectV2ItemFieldValue') { Add-Content (Join-Path $d 'writes.txt') "clear $vars"; '{}'; exit 0 }
 if ($q -match 'deleteProjectV2Item') { Add-Content (Join-Path $d 'writes.txt') "delete $vars"; '{}'; exit 0 }
 if ($q -match 'updateProjectV2ItemFieldValue') { Add-Content (Join-Path $d 'writes.txt') "set $vars"; '{}'; exit 0 }
 if ($q -match 'node\(id: \$p\)') {
@@ -79,17 +82,20 @@ function Pr([int] $N, [bool] $Draft = $false, [string[]] $L = @('fleet'), [strin
         editor = $(if ($Editor) { @{ login = $Editor } } else { $null }); labels = (Labels $L); files = (Files $F) }
 }
 function Issue([int] $N, [string[]] $L = @(), [string] $State = 'OPEN', [string] $Body = '') { @{ id = "I$N"; number = $N; state = $State; body = $Body; labels = (Labels $L) } }
-function Item([string] $Board, $Content, [string] $Status, [string] $Seat, [string] $At = '') {
+function Item([string] $Board, $Content, [string] $Status, [string] $Seat, [string] $At = '', [hashtable] $Extra = @{}) {
     $v = @()
     if ($Status) { $v += @{ name = $Status; updatedAt = $(if ($At) { $At } else { $null }); field = @{ name = 'Status' } } }
+    foreach ($k in $Extra.Keys) { $v += @{ name = $Extra[$k]; field = @{ name = $k } } }
     if ($Seat) { $v += @{ name = $Seat; field = @{ name = 'Seat' } } }
-    @{ id = "$Board-ITEM$($Content.number)"; content = $Content; fieldValues = @{ nodes = $v } }
+    @{ id = "$Board-ITEM$($Content.number)"; isArchived = $false; content = $Content; fieldValues = @{ nodes = $v } }
 }
 function Board([string] $Id, [int] $Number, [string] $Title) {
     $statusOpts = 'Backlog', 'Ready', 'In progress', 'In review', 'QA', 'Done' | ForEach-Object { @{ id = "$Id-S-$_"; name = $_ } }
+    $phaseOpts = 'M3', 'M4', 'M5', 'M6', 'M7', 'M8', 'post-1.0' | ForEach-Object { @{ id = "$Id-O-$_"; name = $_ } }
+    $prioOpts = 'P1', 'P2', 'P3', 'P4' | ForEach-Object { @{ id = "$Id-O-$_"; name = $_ } }
     $seatOpts = 'dev1', 'dev2', 'dev3', 'review', 'qa', 'lead', 'windows', 'human', 'docs' | ForEach-Object { @{ id = "$Id-T-$_"; name = $_ } }
     @{ id = $Id; number = $Number; title = $Title; closed = $false
-        fields = @{ nodes = @(@{ id = "$Id-F-Status"; name = 'Status'; options = $statusOpts }, @{ id = "$Id-F-Seat"; name = 'Seat'; options = $seatOpts }) } }
+        fields = @{ nodes = @(@{ id = "$Id-F-Status"; name = 'Status'; options = $statusOpts }, @{ id = "$Id-F-Seat"; name = 'Seat'; options = $seatOpts }, @{ id = "$Id-F-Phase"; name = 'Phase'; options = $phaseOpts }, @{ id = "$Id-F-Priority"; name = 'Priority'; options = $prioOpts }) } }
 }
 function Write-Items([string] $Id, [object[]] $Items) {
     @{ data = @{ node = @{ items = @{ pageInfo = @{ hasNextPage = $false; endCursor = $null }; nodes = @($Items) } } } } |
@@ -119,6 +125,21 @@ $i123 = Issue 123 @('agent-ready')   # QA for 72 h, but an open PR closes it: fo
 $i124 = Issue 124 @('agent-ready')   # In progress for 72 h, an open PR says Part of #124: left alone
 $i125 = Issue 125 @('agent-ready')   # In progress for 72 h; a maintainer's PR with no fleet label closes it: left alone
 $i126 = Issue 126 @('agent-ready')   # same, the non-fleet PR says Part of #126
+# #1064, gap B: Done items by how long ago they closed.
+function Closed([int] $N, [int] $DaysAgo) { $c = Issue $N -State 'CLOSED'; if ($DaysAgo -ge 0) { $c.closedAt = [datetime]::UtcNow.AddDays(-$DaysAgo).ToString('yyyy-MM-ddTHH:mm:ssZ') }; $c }
+$c130 = Closed 130 20   # Done, closed 20 days ago: archived
+$c131 = Closed 131 3    # Done, closed 3 days ago: stays
+$c132 = Closed 132 20   # closed 20 days ago but Ready: gets Done first, archived by a later run
+$c133 = Closed 133 -1   # Done, no closedAt: stays
+# #1064, gap D: Phase from the milestone. Priority (gap E) is dropped: Priority is never read or written.
+function Backlogged([int] $N, [string[]] $L = @(), [string] $Milestone = '') { $x = Issue $N $L; if ($Milestone) { $x.milestone = @{ title = $Milestone } }; $x }
+$f140 = Backlogged 140 -Milestone 'm4'                   # Phase empty: set M4
+$f141 = Backlogged 141 @('post-1.0')                   # set post-1.0
+$f142 = Backlogged 142 -Milestone 'm3'                   # already M3: untouched
+$f143 = Backlogged 143                                 # Phase M5 set by hand, nothing maps: stays
+$f144 = Backlogged 144 @('P2')                         # a P label: Priority is not touched
+$f145 = Backlogged 145                                 # Priority P1 set by hand, no label: stays
+$f146 = Backlogged 146 -Milestone 'm1'                   # m1 is not a Phase: nothing, and a hand-set Phase stays
 $other102 = @{ id = 'OTHER102'; number = 102; state = 'CLOSED'; body = ''; repository = @{ nameWithOwner = 'mailcrane/other' }; labels = (Labels @()) }
 $repo = @{
     pullRequests = @{ nodes = @(
@@ -148,7 +169,8 @@ $repo = @{
             $i107,                               # open, marked Done: back to Backlog
             $i108,                               # area:ci but on the alpha checklist: stays on the app board
             $i109,                              # half moved: on both boards, the new item empty
-            $i120, $i121, $i122, $i123, $i124, $i125, $i126) }   # #1064 gap C, see above
+            $i120, $i121, $i122, $i123, $i124, $i125, $i126,   # #1064 gap C, see above
+            $f140, $f141, $f142, $f143, $f144, $f145, $f146) }   # #1064 gap D
 }
 $appItems = @(
     (Item 'APP' $pr2 'In review' 'dev3'),
@@ -171,6 +193,17 @@ $appItems = @(
     (Item 'APP' $i124 'In progress' 'dev1' $old),
     (Item 'APP' $i125 'In progress' 'dev1' $old),
     (Item 'APP' $i126 'In progress' 'dev1' $old),
+    (Item 'APP' $c130 'Done' ''),
+    (Item 'APP' $c131 'Done' ''),
+    (Item 'APP' $c132 'Ready' ''),
+    (Item 'APP' $c133 'Done' ''),
+    (Item 'APP' $f140 'Backlog' '' -Extra @{ Phase = $null }),
+    (Item 'APP' $f141 'Backlog' ''),
+    (Item 'APP' $f142 'Backlog' '' -Extra @{ Phase = 'M3' }),
+    (Item 'APP' $f143 'Backlog' '' -Extra @{ Phase = 'M5' }),
+    (Item 'APP' $f144 'Backlog' ''),
+    (Item 'APP' $f145 'Backlog' '' -Extra @{ Priority = 'P1' }),
+    (Item 'APP' $f146 'Backlog' '' -Extra @{ Phase = 'M4' }),
     (Item 'APP' $other102 'Ready' ''))        # another repository's #102: never touched
 function Write-Data([bool] $WithFleet) {
     # The app board by number; the fleet board from a title search, which can return look-alikes.
@@ -299,9 +332,48 @@ try {
 
     $out = Invoke-Sync @('-DryRun','-Unstick')
     Check (-not (Test-Path $writes) -and $out -match '#120 -> Status Ready') 'a dry run with -Unstick writes nothing'
+    # #1064, gap B: Done items closed over 14 days ago are archived, behind -Archive.
+    $out = Invoke-Sync
+    Check ($out -match '#130 -> archive from the app board \(Done, closed' -and $out -match '#130 not written: archiving is opt-in') "an old Done item is reported without -Archive:`n$out"
+    Check (-not ($w -match 'archive')) 'without -Archive nothing is archived'
+    Check (-not ($out -match '#131 ') -and -not ($out -match '#133 -> archive') -and -not ($out -match '#132 -> archive') -and -not ($out -match '#103 -> archive')) 'a recent, undated, not-yet-Done or open item is not archived'
+    $out = Invoke-Sync @('-Archive')
+    Check (@($w | Where-Object { $_ -eq 'archive p=APP i=APP-ITEM130' }).Count -eq 1 -and @($w | Where-Object { $_ -match '^archive' }).Count -eq 1) 'with -Archive, only the Done item closed over 14 days ago is archived'
+    # Nothing to archive: no empty entry joins the plan (a wrapped empty array once printed a blank '#  ->' line).
+    Write-Items 'APP' @($appItems | Where-Object { $_.content.number -ne 130 })
+    $out = Invoke-Sync @('-Archive')
+    Check (-not ($out -match '#\s+->') -and -not ($w -match '^archive')) "with nothing to archive the plan has no blank entry:`n$out"
+    Write-Items 'APP' $appItems
+
+    # Review of #2123: an item already archived is skipped (the list still returns it), and an open one comes back.
+    $a134 = Item 'APP' (Closed 134 20) 'Done' ''; $a134.isArchived = $true
+    Write-Items 'APP' (@($appItems) + @($a134))
+    $out = Invoke-Sync @('-Archive')
+    Check (-not ($out -match '#134 ') -and @($w | Where-Object { $_ -eq 'archive p=APP i=APP-ITEM134' }).Count -eq 0 -and @($w | Where-Object { $_ -eq 'archive p=APP i=APP-ITEM130' }).Count -eq 1) "an already archived item is not archived again:`n$out"
+    $r140 = Item 'APP' (Issue 140 @('agent-ready')) 'Done' ''; $r140.isArchived = $true
+    Write-Items 'APP' (@($appItems) + @($r140))
+    $out = Invoke-Sync @('-Archive')
+    $iu = [array]::IndexOf(@($w), 'unarchive p=APP i=APP-ITEM140'); $is = [array]::IndexOf(@($w), @($w | Where-Object { $_ -match 'i=APP-ITEM140 ' -and $_ -match '^set' })[0])
+    Check ($iu -ge 0 -and $is -gt $iu -and $out -match '#140 -> unarchive on the app board') "a reopened archived item is unarchived, before its Status is set:`n$out`n$($w -join "`n")"
+    Write-Items 'APP' $appItems
+
+    $out = Invoke-Sync @('-DryRun', '-Archive')
+    Check (-not (Test-Path $writes) -and $out -match '#130 -> archive') 'a dry run with -Archive writes nothing'
+    # #1064, gap D: Phase, behind -Fields.
+    $out = Invoke-Sync
+    Check ($out -match '#140 -> Phase M4 on the app board' -and $out -match '#140 not written: Phase is opt-in') "Phase is reported without -Fields:`n$out"
+    Check (-not ($w -match 'F-Phase') -and -not ($w -match 'F-Priority') -and -not ($w -match '^clear')) 'without -Fields nothing is written for Phase'
+    $out = Invoke-Sync @('-Fields')
+    Check (($w -contains 'set p=APP i=APP-ITEM140 f=APP-F-Phase o=APP-O-M4') -and ($w -contains 'set p=APP i=APP-ITEM141 f=APP-F-Phase o=APP-O-post-1.0')) 'with -Fields, the milestone and the post-1.0 label set Phase'
+    Check (-not ($w -match 'F-Priority') -and -not ($w -match 'ITEM14[45] ') -and -not ($out -match 'Priority')) 'Priority is never set or cleared, with or without a P label'
+    Check (-not ($w -match '^clear') -and -not ($w -match 'ITEM143 ')) 'with -Fields, a hand-set Phase with no milestone or label is kept, not cleared'
+    Check (-not ($w -match 'ITEM142 f=APP-F-Phase') -and -not ($w -match 'ITEM146 f=APP-F-')) 'an item already right, or with a milestone that maps to no Phase (its hand-set Phase stays), is not written'
+    $out = Invoke-Sync @('-DryRun', '-Fields')
+    Check (-not (Test-Path $writes) -and $out -match '#140 -> Phase M4') 'a dry run with -Fields writes nothing'
 
     $out = Invoke-Sync @('-DryRun')
     Check (-not (Test-Path $writes) -and $out -match '#3 -> Status QA' -and $out -match 'planned \(dry run: none written\)') "a dry run says what it would do and writes nothing:`n$out"
+    Check ($out -match 'held back \(opt-in: -Archive, -Fields, -Unstick\)') "the dry-run line names every opt-in that held something back:`n$out"
 } finally {
     Remove-Item Env:\BOARD_SYNC_GH, Env:\FAKE_DIR -ErrorAction SilentlyContinue
     Remove-Item -Recurse -Force -LiteralPath $dir -ErrorAction SilentlyContinue

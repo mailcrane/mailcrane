@@ -70,6 +70,64 @@ fn the_policy_keeps_to_network_battery_storage_and_setting() {
 }
 
 #[test]
+fn a_search_asks_the_server_unasked_only_on_a_network_the_setting_allows() {
+    // #2052 part D: the table of the spec, written out.
+    let cases = [
+        // (mode, unmetered, battery saver, free bytes, allowed)
+        (
+            PrefetchMode::UnmeteredOnly,
+            true,
+            false,
+            10 * MIN_FREE_BYTES,
+            true,
+        ),
+        (
+            PrefetchMode::UnmeteredOnly,
+            false,
+            false,
+            10 * MIN_FREE_BYTES,
+            false,
+        ),
+        (
+            PrefetchMode::Always,
+            false,
+            false,
+            10 * MIN_FREE_BYTES,
+            true,
+        ),
+        (PrefetchMode::Always, true, false, 10 * MIN_FREE_BYTES, true),
+        // Never is about downloading ahead: it doesn't stop a search on an
+        // unmetered network, and a metered one stops it.
+        (PrefetchMode::Never, true, false, 10 * MIN_FREE_BYTES, true),
+        (
+            PrefetchMode::Never,
+            false,
+            false,
+            10 * MIN_FREE_BYTES,
+            false,
+        ),
+        // Only the network counts: Battery Saver and low storage don't.
+        (PrefetchMode::UnmeteredOnly, true, true, 0, true),
+        (PrefetchMode::UnmeteredOnly, false, true, 0, false),
+    ];
+    for (mode, unmetered, battery_saver, free_bytes, allowed) in cases {
+        let conditions = PrefetchConditions {
+            mode,
+            unmetered,
+            battery_saver,
+            free_bytes,
+        };
+        assert_eq!(
+            conditions.allows_unasked_search(),
+            allowed,
+            "{conditions:?}"
+        );
+    }
+    // Until the app reports, the server isn't asked unasked.
+    assert!(!PrefetchConditions::UNKNOWN.allows_unasked_search());
+}
+
+#[test]
 fn the_default_limits_are_the_issue_s() {
     let limits = PrefetchLimits::default();
     assert_eq!(limits.max_age_secs, 14 * 24 * 3600);

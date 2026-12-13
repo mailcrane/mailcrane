@@ -1490,7 +1490,9 @@ fn migration_0039_gives_each_colour_its_copys_session() -> R {
         // and 0048's table, triggers and columns (#527), and 0051's table (#1246), and 0053's column (#1476).
         let db = rusqlite::Connection::open(&path)?;
         db.execute_batch(
-            "ALTER TABLE accounts DROP COLUMN pgp_require_screen_lock;
+            "ALTER TABLE autocrypt_peers DROP COLUMN previous_fingerprint;
+             ALTER TABLE autocrypt_peers DROP COLUMN key_changed_at;
+             ALTER TABLE accounts DROP COLUMN pgp_require_screen_lock;
              DROP INDEX idx_messages_text_state;
              ALTER TABLE messages DROP COLUMN text_state;
              ALTER TABLE accounts DROP COLUMN read_receipts;

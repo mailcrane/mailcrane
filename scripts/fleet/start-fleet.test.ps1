@@ -322,6 +322,134 @@ $fake.T = 0
 $fake.Fail = 1
 $w = Watch-SeatProcesses @('dev1') @() 90 { if ($fake.Fail -gt 0) { $fake.Fail--; throw 'once' }; New-SeatProc 55 'dev1' } $tick $at
 Check ($w['dev1'] -eq 'up') "one failed read is retried (got $($w['dev1']))"
+# #1164: the bus must list a running seat. A fake bus callback stands in for GET /api/status.
+$fake.T = 0
+$w = Watch-SeatProcesses @('dev1') @() 90 { New-SeatProc 70 'dev1' } $tick $at -Bus { if ($fake.T -ge 30) { @('mailbot.dev1') } else { @('mailbot.lead') } }
+Check ($w['dev1'] -eq 'up') "a seat running and online on the bus by 30 s is up (got $($w['dev1']))"
+$fake.T = 0
+$w = Watch-SeatProcesses @('dev1') @() 90 { if ($fake.T -ge 60) { New-SeatProc 74 'dev1' } } $tick $at -Bus { if ($fake.T -lt 60) { @('mailbot.dev1') } else { @('mailbot.lead') } }
+Check ($w['dev1'] -eq 'offbus') "a stale bus entry from before the new process doesn't count (got $($w['dev1']))"
+$fake.T = 0
+$w = Watch-SeatProcesses @('dev1') @() 90 { New-SeatProc 71 'dev1' } $tick $at -Bus { @('mailbot.lead', 'mailbot.review') }
+Check ($w['dev1'] -eq 'offbus') "a running seat the bus never lists is 'offbus' (got $($w['dev1']))"
+$fake.T = 0
+$w = Watch-SeatProcesses @('dev1') @() 90 { New-SeatProc 72 'dev1' } $tick $at -Bus { @('mailbot.dev10', 'dev1', 'mailbot.dev1x') }
+Check ($w['dev1'] -eq 'offbus') "mailbot.dev10 online doesn't count for dev1 (got $($w['dev1']))"
+$fake.T = 0
+$w = Watch-SeatProcesses @('dev1') @() 90 { New-SeatProc 73 'dev1' } $tick $at -Bus { throw 'SYNAPSE_KEY_MAILCRANE is not set in this shell' }
+Check ($w['dev1'] -eq 'up-unchecked' -and $w['_busWhy'] -match 'not set') "an unreadable bus gives 'up-unchecked' with the reason, never 'up' (got $($w['dev1']), '$($w['_busWhy'])')"
+$fake.T = 0
+$w = Watch-SeatProcesses @('dev1') @() 90 { $null } $tick $at -Bus { @('mailbot.dev1') }
+Check ($w['dev1'] -eq 'never') "a seat on the bus without a process is still 'never' (got $($w['dev1']))"
+
+# Get-BusOnline against a fake bus on a free local port, with fake keys in a temp Synapse home (#1164, #2159).
+# The fake bus proves itself with a fake bus secret. Nothing here reads the real ~/.synapse or prints a key.
+$fakeKey = 'fake-env-key-' + [guid]::NewGuid().ToString('N')
+$fileKey = 'fake-file-key-' + [guid]::NewGuid().ToString('N')
+$busHome = Join-Path $tmp 'synapse-home'
+New-Item -ItemType Directory -Force -Path (Join-Path $busHome 'data') | Out-Null
+$busSecret = ([guid]::NewGuid().ToString('N') + [guid]::NewGuid().ToString('N')).ToLowerInvariant()
+[IO.File]::WriteAllText((Join-Path $busHome 'data\bus-secret'), $busSecret, $utf8)
+$envFile = Join-Path $busHome '.env'
+$probe = New-Object Net.Sockets.TcpListener ([Net.IPAddress]::Loopback), 0
+$probe.Start(); $busPort = $probe.LocalEndpoint.Port; $probe.Stop()
+$cfg = Join-Path $busHome 'synapse.config.json'
+[IO.File]::WriteAllText($cfg, "{ `"server`": { `"port`": $busPort } }", $utf8)
+$realKey = $env:SYNAPSE_KEY_MAILCRANE
+$env:SYNAPSE_KEY_MAILCRANE = $fakeKey
+$msgs = @()
+try { Get-BusOnline $cfg 'mailcrane' 1 | Out-Null } catch { $msgs += "$($_.Exception.Message)" }
+Check ($msgs.Count -eq 1 -and $msgs[0] -match 'could not be proved') "a bus that doesn't answer throws 'could not be proved' (got '$($msgs -join ' / ')')"
+$listener = New-Object Net.HttpListener
+$listener.Prefixes.Add("http://127.0.0.1:$busPort/")
+$listener.Start()
+# The fake bus: /api/bus-proof answers the nonce (a wrong proof while $state.bad is set); each /api/status
+# answers the next body of $bodies and records the headers. It stops after $state.max requests.
+$seen = [hashtable]::Synchronized(@{ statusCount = 0; proofKeys = '' })
+$state = [hashtable]::Synchronized(@{ bad = $false; max = 12 })
+$bodies = @('{"online":["mailbot.lead","mailbot.dev1"],"developers":[]}', '{"developers":[]}', '{"online":["mailbot.dev1"]}', '{"online":["mailbot.review"]}')
+$job = [powershell]::Create().AddScript({
+    param($l, $seen, $state, $bodies, $secret)
+    for ($i = 0; $i -lt $state.max; $i++) {
+        try { $c = $l.GetContext() } catch { return }
+        $path = $c.Request.Url.AbsolutePath
+        if ($path -eq '/api/bus-proof') {
+            $seen.proofKeys += "$($c.Request.Headers['X-Dev-Key'])"
+            $nonce = $c.Request.QueryString['nonce']
+            $h = New-Object Security.Cryptography.HMACSHA256 (, [Text.Encoding]::UTF8.GetBytes($secret))
+            $proof = ([BitConverter]::ToString($h.ComputeHash([Text.Encoding]::UTF8.GetBytes("synapse-bus-proof-v1`n$nonce`n42`ninst1"))) -replace '-', '').ToLowerInvariant()
+            $h.Dispose()
+            if ($state.bad) { $proof = ('0' * 64) }
+            $body = "{`"proof`":`"$proof`",`"pid`":42,`"instance`":`"inst1`"}"
+        } else {
+            $n = $seen.statusCount
+            $seen["path$n"] = $path
+            $seen["key$n"] = $c.Request.Headers['X-Dev-Key']
+            $seen["project$n"] = $c.Request.Headers['X-Dev-Project']
+            $body = $bodies[[Math]::Min($n, $bodies.Count - 1)]
+            $seen.statusCount = $n + 1
+        }
+        $bytes = [Text.Encoding]::UTF8.GetBytes($body)
+        $c.Response.ContentType = 'application/json'
+        $c.Response.OutputStream.Write($bytes, 0, $bytes.Length)
+        $c.Response.Close()
+    }
+}).AddArgument($listener).AddArgument($seen).AddArgument($state).AddArgument($bodies).AddArgument($busSecret)
+$async = $job.BeginInvoke()
+# A call that throws must not stop the script with the listener thread still waiting (it would hang the run).
+$online = @(); $online2 = @(); $online3 = @(); $msgs = @(); $msgs4 = @()
+try {
+    # 1. The key from the environment, no .env file.
+    try { $online = @(Get-BusOnline $cfg 'mailcrane' 5) } catch { $msgs += "$($_.Exception.Message)" }
+    Check (($online -join ',') -eq 'mailbot.lead,mailbot.dev1') "Get-BusOnline returns the bus's online list (got '$($online -join ',')')"
+    try { Get-BusOnline $cfg 'mailcrane' 5 | Out-Null } catch { $msgs += "$($_.Exception.Message)" }
+    Check ($msgs.Count -ge 1 -and $msgs[0] -match 'no online list') "an answer without an online list throws (got '$($msgs -join ' / ')')"
+    # 2. No variable in the environment: the key comes from <home>/.env, as the Synapse client reads it (#2159).
+    Remove-Item Env:SYNAPSE_KEY_MAILCRANE
+    [IO.File]::WriteAllText($envFile, "# fake`r`nOTHER_KEY=x`r`nSYNAPSE_KEY_MAILCRANE=`"$fileKey`"`r`n", $utf8)
+    try { $online2 = @(Get-BusOnline $cfg 'mailcrane' 5) } catch { $msgs += "$($_.Exception.Message)" }
+    # 3. Both: the environment wins over the file.
+    $env:SYNAPSE_KEY_MAILCRANE = $fakeKey
+    try { $online3 = @(Get-BusOnline $cfg 'mailcrane' 5) } catch { $msgs += "$($_.Exception.Message)" }
+    # 4. A process on the port that fails the proof of bus never gets the key.
+    $state.bad = $true
+    try { Get-BusOnline $cfg 'mailcrane' 5 | Out-Null } catch { $msgs4 += "$($_.Exception.Message)" }
+    $state.bad = $false
+} finally { $listener.Stop() }
+[void]$async.AsyncWaitHandle.WaitOne(5000)
+$job.Dispose()
+Check ($seen['path0'] -eq '/api/status' -and $seen['key0'] -eq $fakeKey -and $seen['project0'] -eq 'mailcrane') 'the key and project ride as the X-Dev-Key and X-Dev-Project headers on /api/status'
+Check ((($online2 -join ',') -eq 'mailbot.dev1') -and $seen['key2'] -eq $fileKey) "with no variable set, the key is read from <home>/.env (got '$($online2 -join ',')', file key sent: $($seen['key2'] -eq $fileKey))"
+Check ((($online3 -join ',') -eq 'mailbot.review') -and $seen['key3'] -eq $fakeKey) "the environment's key wins over the .env file's (env key sent: $($seen['key3'] -eq $fakeKey))"
+Check ($msgs4.Count -eq 1 -and $msgs4[0] -match 'failed the proof' -and $seen.statusCount -eq 4) "a process failing the proof of bus gets no status call (got '$($msgs4 -join ' / ')', $($seen.statusCount) status calls)"
+Check (-not "$($seen.proofKeys)") 'the proof of bus carries no key'
+$allMsgs = (($online + $online2 + $online3 + $msgs + $msgs4) -join ' ')
+Check (-not $allMsgs.Contains($fakeKey) -and -not $allMsgs.Contains($fileKey)) 'the key is in no result or message'
+# 5. Neither the variable nor the file: "couldn't tell", and the message names no key.
+Remove-Item Env:SYNAPSE_KEY_MAILCRANE
+Remove-Item -LiteralPath $envFile
+$msgs = @()
+try { Get-BusOnline $cfg 'mailcrane' 1 | Out-Null } catch { $msgs += "$($_.Exception.Message)" }
+Check ($msgs.Count -eq 1 -and $msgs[0] -match "couldn't tell") "no key in the environment or .env throws couldn't tell (got '$($msgs -join ' / ')')"
+# With no config file given, the home is $env:SYNAPSE_HOME when set, as the client and Invoke-Bus use it.
+$realHome = $env:SYNAPSE_HOME
+$env:SYNAPSE_HOME = $busHome
+$msgs = @()
+try { Get-BusOnline | Out-Null } catch { $msgs += "$($_.Exception.Message)" }
+if ($realHome) { $env:SYNAPSE_HOME = $realHome } else { Remove-Item Env:SYNAPSE_HOME }
+Check ($msgs.Count -eq 1 -and $msgs[0].Contains((Join-Path $busHome '.env'))) "the default home is SYNAPSE_HOME when set (got '$($msgs -join ' / ')')"
+# A .env without the variable is the same.
+[IO.File]::WriteAllText($envFile, "OTHER_KEY=$fileKey`n", $utf8)
+$msgs = @()
+try { Get-BusOnline $cfg 'mailcrane' 1 | Out-Null } catch { $msgs += "$($_.Exception.Message)" }
+Check ($msgs.Count -eq 1 -and $msgs[0] -match "couldn't tell" -and -not $msgs[0].Contains($fileKey)) "a .env without SYNAPSE_KEY_MAILCRANE throws couldn't tell (got '$($msgs -join ' / ')')"
+# Behaviour: every stream of failing calls, with a key from the environment and then from the file, holds no key.
+[IO.File]::WriteAllText($envFile, "SYNAPSE_KEY_MAILCRANE=$fileKey`n", $utf8)
+$all = & { try { Get-BusOnline $cfg 'mailcrane' 1 } catch { "$_" } } *>&1 | Out-String
+$env:SYNAPSE_KEY_MAILCRANE = $fakeKey
+$all += & { try { Get-BusOnline $cfg 'mailcrane' 1 } catch { "$_" } } *>&1 | Out-String
+if ($realKey) { $env:SYNAPSE_KEY_MAILCRANE = $realKey } else { Remove-Item Env:SYNAPSE_KEY_MAILCRANE }
+Check ($all -and -not $all.Contains($fakeKey) -and -not $all.Contains($fileKey)) 'a failing bus call leaks the key in no output stream'
 # A failure after a window opened exits 4 and names it; before any, 1 (Stop-Fleet exits, so in a child).
 $sf = Join-Path $PSScriptRoot 'start-fleet.ps1'
 foreach ($case in @(@{ Started = "'dev1'"; Code = 4 }, @{ Started = ''; Code = 1 })) {

@@ -69,6 +69,16 @@ impl PrefetchConditions {
         };
         network && !self.battery_saver && self.free_bytes > MIN_FREE_BYTES
     }
+
+    /// Whether search may ask the server without a tap now (#2052): on an
+    /// unmetered network, or on any network with the setting `Always`. It
+    /// depends on the network only: `Never` is about downloading ahead, so
+    /// it stops nothing on an unmetered network, and Battery Saver or low
+    /// storage don't stop one small search. False until the app has
+    /// reported.
+    pub fn allows_unasked_search(&self) -> bool {
+        self.unmetered || self.mode == PrefetchMode::Always
+    }
 }
 
 impl Default for PrefetchConditions {

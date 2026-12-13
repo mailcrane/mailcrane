@@ -291,13 +291,15 @@ fn text_state_upgrade_from_0060_backfills_downloaded_bodies() -> R {
     } = f;
     drop(store);
     Connection::open(&path)?.execute_batch(
-        "ALTER TABLE accounts DROP COLUMN pgp_require_screen_lock;
+        "ALTER TABLE autocrypt_peers DROP COLUMN previous_fingerprint;
+         ALTER TABLE autocrypt_peers DROP COLUMN key_changed_at;
+         ALTER TABLE accounts DROP COLUMN pgp_require_screen_lock;
          DROP INDEX idx_messages_text_state;
          ALTER TABLE messages DROP COLUMN text_state;
          PRAGMA user_version = 60;",
     )?;
     let store = Store::open(&path)?;
-    assert_eq!(store.schema_version()?, 62);
+    assert_eq!(store.schema_version()?, 63);
     let conn = Connection::open(&path)?;
     let state = |id: MessageId| -> Result<i64, rusqlite::Error> {
         conn.query_row(

@@ -63,6 +63,17 @@ function Wait-Rows([int] $Count) {
 function Get-LiveRecord {
     return @(Get-HeavyJobRecords $env:MAILCRANE_HEAVY_LOCK_FILE | Where-Object { $null -eq $_.endedTicks } | Sort-Object { [long]$_.sinceTicks } -Descending) | Select-Object -First 1
 }
+# Waits for the live record: the lock file shows before the run's job record is written, and a loaded
+# runner takes longer than a fixed sleep (#2151). Returns it, or $null after the budget.
+function Wait-LiveRecord([int] $Seconds = 60) {
+    $until = (Get-Date).AddSeconds($Seconds)
+    while ((Get-Date) -lt $until) {
+        $r = Get-LiveRecord
+        if ($r) { return $r }
+        Start-Sleep -Milliseconds 200
+    }
+    return Get-LiveRecord
+}
 function Wait-Holder {
     $until = (Get-Date).AddSeconds(30)
     while (-not (Test-Path $env:MAILCRANE_HEAVY_LOCK_FILE) -and (Get-Date) -lt $until) { Start-Sleep -Milliseconds 200 }
@@ -141,10 +152,10 @@ if (-not $holder.HasExited) { Stop-Process -Id $holder.Id -Force -ErrorAction Si
 
 # 6b. A run whose row a stopper wrote already doesn't log itself again, if it reaches its end anyway.
 Reset-Log
-$ghost = Start-Heavy @('powershell.exe', '-NoProfile', '-Command', 'Start-Sleep -Seconds 4')
+$ghost = Start-Heavy @('powershell.exe', '-NoProfile', '-Command', 'Start-Sleep -Seconds 15')
 Wait-Holder
 Start-Sleep -Seconds 1
-$rec = Get-LiveRecord
+$rec = Wait-LiveRecord
 if ($rec) {
     Complete-HeavyJobRecord $env:MAILCRANE_HEAVY_LOCK_FILE ([int]$rec.pid) ([long]$rec.pidStart) 'cancelled'
     Add-HeavyLogRowForRecord $rec.Path @('cancelled') $env:MAILCRANE_HEAVY_MUTEX
@@ -156,10 +167,10 @@ Check ($rec -and $rows.Count -eq 1 -and $rows[0].outcome -eq 'cancelled') "a run
 # 6c. A run that -Cancel marked cancelled but failed to stop (its record says cancelled, no row written) still
 # logs its own end (#737 review): without the fix, it wrote no row at all.
 Reset-Log
-$ghost = Start-Heavy @('powershell.exe', '-NoProfile', '-Command', 'Start-Sleep -Seconds 4')
+$ghost = Start-Heavy @('powershell.exe', '-NoProfile', '-Command', 'Start-Sleep -Seconds 15')
 Wait-Holder
 Start-Sleep -Seconds 1
-$rec = Get-LiveRecord
+$rec = Wait-LiveRecord
 if ($rec) { Complete-HeavyJobRecord $env:MAILCRANE_HEAVY_LOCK_FILE ([int]$rec.pid) ([long]$rec.pidStart) 'cancelled' }
 $ghost.WaitForExit(60000) | Out-Null
 $rows = @(Get-Rows)
@@ -178,7 +189,7 @@ Reset-Log
 $victim = Start-Heavy @('powershell.exe', '-NoProfile', '-Command', 'Start-Sleep -Seconds 60')
 Wait-Holder
 Start-Sleep -Seconds 1
-$rec = Get-LiveRecord
+$rec = Wait-LiveRecord
 if ($rec) { Stop-Process -Id ([int]$rec.pid) -Force -ErrorAction SilentlyContinue }
 $rows = Wait-Rows 1
 $victim.WaitForExit(60000) | Out-Null
@@ -191,7 +202,7 @@ Reset-Log
 $victim = Start-Heavy @('powershell.exe', '-NoProfile', '-Command', 'Start-Sleep -Seconds 60')
 Wait-Holder
 Start-Sleep -Seconds 1
-$rec = Get-LiveRecord
+$rec = Wait-LiveRecord
 # The copy of heavy.ps1 started here relaunched the run: it is the run's parent.
 Stop-Process -Id $victim.Id -Force -ErrorAction SilentlyContinue
 $rows = Wait-Rows 1
@@ -210,6 +221,7 @@ $out = (& powershell.exe -NoProfile -ExecutionPolicy Bypass -File $heavy -Releas
 $env:DEV_SYNC_SEAT = 'log-seat'
 Remove-Item Env:\MAILCRANE_HEAVY_MAX_HOLD_MINUTES
 $victim.WaitForExit(60000) | Out-Null
+$null = Wait-Rows 1
 Start-Sleep -Seconds 3
 $rows = @(Get-Rows)
 Check ($rows.Count -eq 1 -and $rows[0].outcome -eq 'released' -and $rows[0].seat -eq 'log-seat') "-Release writes one released row for the holder it stops ($($rows.Count) rows: $($rows | ConvertTo-Json -Compress))" $out

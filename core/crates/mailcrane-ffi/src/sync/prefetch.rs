@@ -8,8 +8,9 @@
 //! it gives way to any call waiting for that lock, such as opening a
 //! message: that call waits for at most the batch in progress.
 //!
-//! Once no body is left to download, an IMAP account's thread goes on to
-//! index the text part alone of the inbox's other messages, newest first and
+//! Once no body is left to download, the thread goes on to index the text
+//! alone of the inbox's other messages (an IMAP message's text part, a JMAP
+//! email's `textBody` values, never an attachment), newest first and
 //! at most [`text_index::MAX_PER_RUN`] a run (#2052), under the same
 //! conditions, lock and give-way: a search then finds words in mail that was
 //! never downloaded.
@@ -79,6 +80,22 @@ impl SyncEngine {
     /// batch once the conditions no longer allow it.
     pub fn set_device_conditions(&self, conditions: DeviceConditions) {
         self.prefetch.set_conditions(conditions.into());
+    }
+
+    /// Whether search may ask the server by itself now, without the user
+    /// tapping Search the server (#2052): on an unmetered network, or on
+    /// any network with the setting Always, by the conditions last passed
+    /// to [`Self::set_device_conditions`]. False before that.
+    pub fn search_may_ask_server(&self) -> bool {
+        self.prefetch.allows_unasked_search()
+    }
+
+    /// Whether a background download, which also indexes the text of
+    /// messages never downloaded (#2052), runs now for `account_id`, or
+    /// with `None` for any account. A `BackgroundDownloadEnded` event says
+    /// when one ends.
+    pub fn downloading_in_background(&self, account_id: Option<i64>) -> bool {
+        self.prefetch.downloading(account_id.map(AccountId))
     }
 }
 
@@ -196,6 +213,34 @@ struct Running {
     thread: JoinHandle<()>,
     /// Set to stop this thread alone after its current batch (#1452).
     cancel: Arc<AtomicBool>,
+    /// Set by the thread once it is done downloading, just before it says
+    /// so with `BackgroundDownloadEnded` (#2052), so a caller that hears
+    /// the event never still sees the download running.
+    ended: Arc<AtomicBool>,
+    /// Earlier runs of the account this one replaced while they were still
+    /// saying they ended (#2052 self-review): tracked until they finish,
+    /// so [`Prefetcher::wait`] and [`Prefetcher::stop_account`] never let
+    /// go of a thread still calling into the app.
+    ending: Vec<JoinHandle<()>>,
+}
+
+impl Running {
+    fn downloading(&self) -> bool {
+        !self.ended.load(Ordering::SeqCst) && !self.thread.is_finished()
+    }
+
+    /// Whether this run and every earlier one it replaced have finished.
+    fn finished(&self) -> bool {
+        self.thread.is_finished() && self.ending.iter().all(JoinHandle::is_finished)
+    }
+
+    /// Joins this run and the earlier ones it replaced.
+    fn join(self) {
+        for thread in self.ending {
+            let _ = thread.join();
+        }
+        let _ = self.thread.join();
+    }
 }
 
 /// Background downloads of one engine: the conditions and the running
@@ -206,6 +251,24 @@ pub(crate) struct Prefetcher {
     running: Mutex<HashMap<i64, Running>>,
     /// Set when the engine is dropped: threads stop after their batch.
     stopped: AtomicBool,
+}
+
+/// Says a background run ended (#2052): marks it ended and sends
+/// [`CoreEvent::BackgroundDownloadEnded`] when dropped, so a run that panics
+/// says it too (#2052 review).
+pub(super) struct RunEnded {
+    pub(super) done: Arc<AtomicBool>,
+    pub(super) listener: Arc<dyn CoreEventListener>,
+    pub(super) account: i64,
+}
+
+impl Drop for RunEnded {
+    fn drop(&mut self) {
+        self.done.store(true, Ordering::SeqCst);
+        self.listener.on_event(CoreEvent::BackgroundDownloadEnded {
+            account_id: self.account,
+        });
+    }
 }
 
 /// What a download thread needs; it owns all of it.
@@ -249,6 +312,27 @@ impl Prefetcher {
                 .allows()
     }
 
+    /// Whether search may ask the server without a tap now (#2052), by
+    /// the network the app last reported.
+    pub(crate) fn allows_unasked_search(&self) -> bool {
+        !self.stopped.load(Ordering::SeqCst)
+            && self
+                .conditions
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .allows_unasked_search()
+    }
+
+    /// Whether a background download runs for `account`, or with `None`
+    /// for any account (#2052).
+    pub(crate) fn downloading(&self, account: Option<AccountId>) -> bool {
+        let running = self.running.lock().unwrap_or_else(|p| p.into_inner());
+        match account {
+            Some(account) => running.get(&account.0).is_some_and(Running::downloading),
+            None => running.values().any(Running::downloading),
+        }
+    }
+
     fn limits(&self) -> PrefetchLimits {
         *self.limits.lock().unwrap_or_else(|p| p.into_inner())
     }
@@ -290,9 +374,12 @@ impl Prefetcher {
             return;
         }
         let mut running = self.running.lock().unwrap_or_else(|p| p.into_inner());
+        // A run that has ended but is still saying so (`BackgroundDownloadEnded`
+        // calls into the app) takes no more work: a new run starts (#2052
+        // self-review).
         if running
             .get(&job.account.0)
-            .is_some_and(|r| !r.thread.is_finished())
+            .is_some_and(Running::downloading)
         {
             return;
         }
@@ -300,12 +387,40 @@ impl Prefetcher {
         let prefetcher = self.clone();
         let cancel = Arc::new(AtomicBool::new(false));
         let cancelled = cancel.clone();
+        let ended = Arc::new(AtomicBool::new(false));
+        let done = ended.clone();
         let spawned =
             crate::worker::job_thread(format!("mailcrane-prefetch-{account}"), move || {
-                download(&prefetcher, &job, &cancelled)
+                // Search's "Getting their text now." ends when this is dropped (#2052),
+                // even if the download panics (#2052 review).
+                let _ended = RunEnded {
+                    done,
+                    listener: job.listener.clone(),
+                    account,
+                };
+                download(&prefetcher, &job, &cancelled);
             });
         if let Ok(thread) = spawned {
-            running.insert(account, Running { thread, cancel });
+            // The run replaced, if any, stays tracked until it finishes.
+            let mut ending = Vec::new();
+            if let Some(old) = running.remove(&account) {
+                ending.extend(old.ending);
+                ending.push(old.thread);
+            }
+            let (finished, ending): (Vec<_>, Vec<_>) =
+                ending.into_iter().partition(JoinHandle::is_finished);
+            for thread in finished {
+                let _ = thread.join();
+            }
+            running.insert(
+                account,
+                Running {
+                    thread,
+                    cancel,
+                    ended,
+                    ending,
+                },
+            );
         }
     }
 
@@ -323,9 +438,9 @@ impl Prefetcher {
                     return true;
                 };
                 left.cancel.store(true, Ordering::SeqCst);
-                if left.thread.is_finished() {
+                if left.finished() {
                     if let Some(left) = running.remove(&account.0) {
-                        let _ = left.thread.join();
+                        left.join();
                     }
                     return true;
                 }
@@ -356,7 +471,7 @@ impl Prefetcher {
                 .lock()
                 .unwrap_or_else(|p| p.into_inner())
                 .values()
-                .any(|r| !r.thread.is_finished());
+                .any(|r| !r.finished());
             if !busy {
                 return true;
             }
@@ -434,20 +549,21 @@ impl Link<'_> {
         }
     }
 
-    /// Indexes one batch's text parts (#2052). IMAP only: a JMAP link
-    /// indexes nothing.
+    /// Indexes one batch's text (#2052): the text parts over IMAP, the
+    /// `textBody` values over JMAP. Blocking, as [`Self::batch`].
     fn text_batch(
         &mut self,
+        runtime: &tokio::runtime::Runtime,
         job: &PrefetchJob,
         store: &Store,
         batch: &[Candidate],
     ) -> Result<prefetch::BatchOutcome, CoreSyncError> {
-        let Link::Imap {
-            remote_name,
-            uidvalidity,
-        } = self
-        else {
-            return Ok(prefetch::BatchOutcome::default());
+        let (remote_name, uidvalidity) = match self {
+            Link::Imap {
+                remote_name,
+                uidvalidity,
+            } => (remote_name, uidvalidity),
+            Link::Jmap(syncer, _) => return runtime.block_on(syncer.text_batch(batch)),
         };
         let login = || imap_login(store, job.account, job.extra_root_cert.as_deref());
         let ctx = (store, remote_name.as_str(), *uidvalidity, job.folder, batch);
@@ -475,10 +591,13 @@ impl Link<'_> {
     }
 }
 
-/// Whether the background thread indexes `account`'s text parts (#2052):
-/// IMAP accounts only, for now.
+/// Whether the background thread indexes `account`'s text (#2052): an
+/// account with a server, IMAP or JMAP.
 fn indexes_text(store: &Store, account: AccountId) -> bool {
-    matches!(store.account_protocol(account), Ok(Some(Protocol::Imap)))
+    matches!(
+        store.account_protocol(account),
+        Ok(Some(Protocol::Imap | Protocol::Jmap { .. }))
+    )
 }
 
 /// Records a JMAP server's rejection of the password (#1814) and, for a
@@ -626,7 +745,7 @@ fn download(prefetcher: &Prefetcher, job: &PrefetchJob, cancel: &AtomicBool) {
             Link::Imap { .. } => None,
         };
         let result = if text {
-            open.text_batch(job, &store, batch)
+            open.text_batch(&runtime, job, &store, batch)
         } else {
             open.batch(&runtime, job, &store, batch, limits.max_size)
         };

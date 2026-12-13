@@ -307,7 +307,21 @@ class MessageListViewModel
         private suspend fun readThreads(): List<ThreadSummary>? {
             if (!_state.value.grouped || unified) return emptyList()
             return try {
-                core.listThreads(folderId, 0, window.coerceAtMost(READ_CHUNK * 2))
+                // A window of N messages holds at most N conversations. Read in chunks the core accepts, as the
+                // messages are: one read stopped the list at 500 conversations (#2134). New mail between two chunks
+                // shifts the offset, so a conversation can come twice: the first stays, the next event repairs it.
+                val size = window
+                val out = ArrayList<ThreadSummary>(minOf(size, READ_CHUNK * 2))
+                val seen = HashSet<Long>()
+                var offset = 0
+                while (offset < size) {
+                    val want = minOf(READ_CHUNK, size - offset)
+                    val chunk = core.listThreads(folderId, offset, want)
+                    chunk.filterTo(out) { seen.add(it.threadId) }
+                    offset += chunk.size
+                    if (chunk.size < want) break
+                }
+                out
             } catch (e: SyncFailure.Failed) {
                 if (e.kind != SyncErrorKind.BUSY) errors.post(e.kind)
                 null
@@ -1066,6 +1080,7 @@ private fun CoreEvent.isAbout(folderId: Long): Boolean =
         is CoreEvent.SyncError -> false
         is CoreEvent.ActionFailed -> false
         is CoreEvent.ColourFlagsLocalOnly -> false
+        is CoreEvent.BackgroundDownloadEnded -> false
     }
 
 /**

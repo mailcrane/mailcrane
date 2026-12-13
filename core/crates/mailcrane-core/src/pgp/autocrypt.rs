@@ -14,7 +14,10 @@ use mailcrane_mime::autocrypt::{autocrypt_fields, AutocryptFields};
 use mailcrane_pgp::{
     format_autocrypt, minimal_key, parse_autocrypt, AutocryptHeader, HeaderKind, PreferEncrypt,
 };
-use mailcrane_store::{AccountId, AutocryptPeer, AutocryptSeen, FolderRole, Store};
+use mailcrane_store::{
+    AccountId, AutocryptPeer, AutocryptPeerKey, AutocryptSeen, FolderRole, PeerKeySource, Store,
+    MAX_PEER_KEYS_PAGE,
+};
 
 use super::open::{ContentKind, Encryption, Opened};
 use super::send::{newest_for, usable};
@@ -47,13 +50,25 @@ pub enum Recommendation {
     Encrypt,
 }
 
-/// A peer's key replaced by a newer header (tricky input 7): fingerprints only, for #529 to show.
-#[derive(Debug, Clone, PartialEq, Eq)]
+/// A peer's key replaced by a newer header (tricky input 7). [`intake`] also marks it on the
+/// peer's row, for the contacts' keys list to show until the user acknowledges it (#2030).
+#[derive(Clone, PartialEq, Eq)]
 pub struct KeyChange {
+    /// The peer's address, lower-cased.
+    pub addr: String,
     /// The fingerprint of the key that was stored, or `None` if it no longer parses.
     pub old_fingerprint: Option<String>,
     /// The fingerprint of the new key.
     pub new_fingerprint: String,
+}
+
+impl std::fmt::Debug for KeyChange {
+    // The address and fingerprints identify a person (AGENTS.md §4.4).
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("KeyChange")
+            .field("old_fingerprint", &self.old_fingerprint.is_some())
+            .finish_non_exhaustive()
+    }
 }
 
 /// Why a received message doesn't update peer state.
@@ -176,16 +191,23 @@ pub fn intake(
         key: &h.keydata,
         prefer_encrypt: h.prefer_encrypt == PreferEncrypt::Mutual,
     });
-    let update = store.update_autocrypt_peer(account, &from, effective, seen)?;
+    // The key-change mark is written in the same transaction as the key (#2030). The same key
+    // re-armored (another minimal form) isn't a change the user needs to see, and a stored key
+    // that no longer parses has no fingerprint to show as the previous one: neither is marked.
+    let update = store.update_autocrypt_peer_marking(account, &from, effective, seen, &|key| {
+        fingerprint(key, now)
+    })?;
     let (Some(old), Some(header)) = (update.replaced, header) else {
         return Ok(None);
     };
     let change = KeyChange {
         old_fingerprint: fingerprint(&old, now),
         new_fingerprint: fingerprint(&header.keydata, now).unwrap_or_default(),
+        addr: from,
     };
+    let marked = update.marked;
     // No fingerprints in the log (AGENTS.md §4.4): the caller gets them in the `KeyChange`.
-    tracing::info!("Autocrypt peer key changed");
+    tracing::info!(marked, "Autocrypt peer key changed");
     Ok(Some(change))
 }
 
@@ -434,6 +456,127 @@ pub(crate) fn peer_key(
     Ok(target_key(&peer)
         .filter(|k| mailcrane_pgp::can_encrypt_to(k, now))
         .map(<[u8]>::to_vec))
+}
+
+/// One key `account` holds for a correspondent, for the contacts' keys list (#2030).
+#[derive(Clone, PartialEq, Eq)]
+pub struct PeerKey {
+    /// The stored entry: address, source, dates, preference and the key-change mark.
+    pub entry: AutocryptPeerKey,
+    /// What the key's verified self-signatures say at the time asked; `None` when it no longer
+    /// parses (say after a library upgrade made parsing stricter), so it's still listed.
+    pub info: Option<mailcrane_pgp::KeyInfo>,
+}
+
+impl std::fmt::Debug for PeerKey {
+    // The entry's own Debug hides the address and key; the info's user ids and fingerprint too.
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("PeerKey")
+            .field("entry", &self.entry)
+            .field("readable", &self.info.is_some())
+            .finish()
+    }
+}
+
+/// One page of the keys `account` holds for its correspondents (#2030): each peer's own Autocrypt
+/// key, then the gossiped one when it's another key, ordered by address. A gossiped key with the
+/// own key's fingerprint is the same key, however differently exported (another subkey order, a
+/// re-issued self-signature), and isn't listed. `after` is the last entry of the page before, as
+/// its address and source (`None` for the first page); at most `limit` are returned (1 to
+/// [`MAX_PEER_KEYS_PAGE`]; 0 counts as 1, so a caller can't loop on empty pages); a page shorter
+/// than asked is the last. `NotFound` for an unknown account. Keys are read at `now`.
+pub fn peer_keys(
+    store: &Store,
+    account: AccountId,
+    after: Option<(&str, PeerKeySource)>,
+    limit: u32,
+    now: i64,
+) -> Result<Vec<PeerKey>, PgpError> {
+    if own_address(store, account)?.is_none() {
+        return Err(PgpError::NotFound);
+    }
+    let limit = limit.clamp(1, MAX_PEER_KEYS_PAGE) as usize;
+    let mut out: Vec<PeerKey> = Vec::with_capacity(limit);
+    let mut cursor = after.map(|(addr, source)| (addr.to_owned(), source));
+    // The last own key read, as its address and fingerprint: a gossiped entry follows its peer's
+    // own one, so it's read from the store only when that was on the page before.
+    let mut own: Option<(String, Option<String>)> = None;
+    loop {
+        // Entries left out are made up by reading on, so a short page still means the last.
+        let want = limit - out.len();
+        let page = store.autocrypt_peer_keys_page(
+            account,
+            cursor
+                .as_ref()
+                .map(|(addr, source)| (addr.as_str(), *source)),
+            u32::try_from(want).unwrap_or(MAX_PEER_KEYS_PAGE),
+        )?;
+        let full = page.len() == want;
+        for entry in page {
+            cursor = Some((entry.addr.clone(), entry.source));
+            let info = mailcrane_pgp::public_key_info_at(&entry.key, now).ok();
+            let fp = info.as_ref().map(|i| i.fingerprint.clone());
+            match entry.source {
+                PeerKeySource::Autocrypt => own = Some((entry.addr.clone(), fp)),
+                PeerKeySource::Gossip => {
+                    let own_fp = match &own {
+                        Some((addr, own_fp)) if *addr == entry.addr => own_fp.clone(),
+                        _ => store
+                            .autocrypt_peer(account, &entry.addr)?
+                            .and_then(|p| p.public_key)
+                            .and_then(|k| fingerprint(&k, now)),
+                    };
+                    if fp.is_some() && fp == own_fp {
+                        continue;
+                    }
+                }
+            }
+            out.push(PeerKey { entry, info });
+        }
+        if !full || out.len() == limit {
+            return Ok(out);
+        }
+    }
+}
+
+/// Clears the key-change mark on `addr` in `account`, once the user has seen the change (#2030).
+/// `fingerprint` and `key_changed_at` are what the user was shown: the key's fingerprint (empty
+/// for a key that no longer parses, as the list shows it) and the mark's date. If `addr`'s key
+/// has changed again since, even back to the same key, the date moved and nothing is cleared, so
+/// a newer change is never acknowledged unseen. Safe to repeat: no peer, no mark or another
+/// change is `Ok(false)`. `NotFound` for an unknown account.
+pub fn acknowledge_key_change(
+    store: &Store,
+    account: AccountId,
+    addr: &str,
+    fingerprint: &str,
+    key_changed_at: i64,
+    now: i64,
+) -> Result<bool, PgpError> {
+    if own_address(store, account)?.is_none() {
+        return Err(PgpError::NotFound);
+    }
+    let addr = addr.trim().to_ascii_lowercase();
+    let Some(peer) = store.autocrypt_peer(account, &addr)? else {
+        return Ok(false);
+    };
+    let (Some(key), Some(changed_at)) = (peer.public_key, peer.key_changed_at) else {
+        return Ok(false);
+    };
+    if changed_at != key_changed_at {
+        return Ok(false);
+    }
+    let shown = fingerprint.trim();
+    let current = self::fingerprint(&key, now);
+    let same = match current {
+        Some(current) => current.eq_ignore_ascii_case(shown),
+        // A key that no longer parses is listed with no fingerprint (#2030 review).
+        None => shown.is_empty(),
+    };
+    if !same {
+        return Ok(false);
+    }
+    Ok(store.clear_peer_key_change(account, &addr, &key, key_changed_at)?)
 }
 
 #[cfg(test)]

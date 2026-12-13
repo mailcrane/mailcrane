@@ -14,14 +14,26 @@ prepush.ps1 and prepush.sh (the git pre-push hook) both run this, after ktlint a
   for the machine-wide mutex and the 2 GB memory gate (#1971), with the seat's own CARGO_TARGET_DIR. It waits
   at most MAILCRANE_PREPUSH_CLIPPY_WAIT seconds (default 120), not heavy.ps1's 9 minutes: a push shouldn't
   hang that long.
-- When heavy.ps1 is busy (its exit 3: no slot or not enough memory in time), clippy is skipped with a
-  message and the push goes on: CI stays the backstop (rule 99).
+- When heavy.ps1 is busy (its exit 3: no slot or not enough memory in time), clippy didn't run, and that
+  blocks the push (exit 4, #2130): a push that skipped clippy has failed CI's lint job on its own. The
+  message gives both ways out: run it again when the slot is free, or push with
+  MAILCRANE_PREPUSH_SKIP_CLIPPY=1 (exactly `1`; any other value counts as unset).
+- With MAILCRANE_PREPUSH_SKIP_CLIPPY=1 the push goes on (exit 0), and the skip is recorded on the branch's
+  open PR as the comment `<!-- prepush:clippy-skipped <full sha> -->`, once per head. Only a pushed commit
+  that is HEAD is marked, since clippy's file list described HEAD: the pushed refs come from
+  MAILCRANE_PREPUSH_REFS ("<sha> <branch>" lines from prepush.sh as the git hook, `none` for a push with no
+  branch), or HEAD and the checked-out branch when run by hand. When no pushed branch is at HEAD, nothing is
+  marked and the output says so, with each pushed ref's marker to post by hand. clear.ps1 then
+  won't clear that head until CI's `lint` job is green on it. With no open PR yet, nothing is posted:
+  ready-gate keeps the draft a draft until `lint` passes. A comment that can't be read or posted (no gh,
+  offline) prints the marker for the dev to post by hand and doesn't block the push.
 - A clippy failure blocks the push, with clippy's own output above.
 
-Exit code: 0 (passed, skipped, or no Rust change), 1 when clippy failed.
+Exit code: 0 (passed, no Rust change, or skipped with MAILCRANE_PREPUSH_SKIP_CLIPPY=1), 1 when clippy
+failed, 2 with no merge base, 4 when heavy.ps1 was busy and the skip wasn't allowed.
 
-For the tests: -Files gives the changed files instead of asking git, and MAILCRANE_PREPUSH_HEAVY swaps
-heavy.ps1 for a fake script.
+For the tests: -Files gives the changed files instead of asking git, MAILCRANE_PREPUSH_HEAVY swaps
+heavy.ps1 for a fake script, and PREPUSH_GH swaps gh (as in prepush-queue.ps1).
 
 .EXAMPLE
 scripts/fleet/prepush-clippy.ps1 -Base origin/main
@@ -29,8 +41,45 @@ scripts/fleet/prepush-clippy.ps1 -Base origin/main
 [CmdletBinding()]
 param(
     [string] $Base = 'origin/main',
-    [string[]] $Files
+    [string[]] $Files,
+    [string] $Repo = 'mailcrane/mailcrane'
 )
+
+# Records a skipped clippy on $Branch's open PR (#2130): the marker comment for $Sha, once per head. It never
+# blocks the push: when gh can't be used, it prints the marker for the dev to post.
+function Publish-ClippySkip([string] $Sha, [string] $Branch) {
+    $marker = "<!-- prepush:clippy-skipped $Sha -->"
+    $byHand = "prepush: post this line on the PR yourself, so review waits for CI's lint job: $marker"
+    $gh = if ($env:PREPUSH_GH) { $env:PREPUSH_GH } else { 'gh' }
+    $branch = $Branch
+    if (-not $branch -or $branch -eq 'HEAD') { Write-Host 'prepush: no branch checked out, so no PR to mark.'; Write-Host $byHand; return }
+    if (-not $env:PREPUSH_GH -and -not (Get-Command gh -ErrorAction SilentlyContinue)) { Write-Host "prepush: gh isn't on PATH."; Write-Host $byHand; return }
+    # The branch is one argument, never part of a command string.
+    $pr = "$((& $gh pr list --repo $Repo --head $branch --state open --json number --jq '.[0].number // empty' 2>$null) -join '')".Trim()
+    if ($LASTEXITCODE -ne 0) { Write-Host "prepush: couldn't look up $branch's PR."; Write-Host $byHand; return }
+    if ($pr -notmatch '^\d+$') {
+        Write-Host "prepush: $branch has no open PR yet, so nothing to mark: ready-gate keeps a new draft a draft until CI's lint job passes."
+        return
+    }
+    $bodies = @(& $gh api --paginate "repos/$Repo/issues/$pr/comments" --jq '.[].body' 2>$null)
+    if ($LASTEXITCODE -ne 0) { Write-Host "prepush: couldn't read #$pr's comments."; Write-Host $byHand; return }
+    if (@($bodies | ForEach-Object { "$_" -split "`r?`n" } | Where-Object { $_.Trim() -ceq $marker }).Count -gt 0) {
+        Write-Host "prepush: #$pr already records the skip on $($Sha.Substring(0, 7))."
+        return
+    }
+    $text = "$marker`nclippy skipped by prepush at $($Sha.Substring(0, 7)) (heavy slot busy); CI's lint job must be green before review clears"
+    # Through a file: Windows PowerShell 5.1 would split a body with quotes (#811).
+    $file = [IO.Path]::GetTempFileName()
+    try {
+        [IO.File]::WriteAllText($file, $text, (New-Object Text.UTF8Encoding $false))
+        & $gh pr comment $pr --repo $Repo --body-file $file 2>$null | Out-Null
+        $posted = $LASTEXITCODE -eq 0
+    } finally {
+        Remove-Item -LiteralPath $file -ErrorAction SilentlyContinue
+    }
+    if ($posted) { Write-Host "prepush: the skip is recorded on #${pr}: review can't clear $($Sha.Substring(0, 7)) until CI's lint job is green." }
+    else { Write-Host "prepush: couldn't comment on #$pr."; Write-Host $byHand }
+}
 
 $root = (git rev-parse --show-toplevel).Trim()
 # powershell -File passes a list as one comma-separated string.
@@ -94,7 +143,40 @@ try {
 switch ($code) {
     0 { Write-Host 'prepush: clippy ok'; exit 0 }
     3 {
-        Write-Host "prepush: clippy skipped: heavy.ps1 had no slot or not enough memory within $wait s. CI runs it (rule 99)."
+        if ($env:MAILCRANE_PREPUSH_SKIP_CLIPPY -ne '1') {
+            Write-Host "prepush: clippy didn't run: heavy.ps1 had no slot or not enough memory within $wait s, and a push without clippy is blocked (#2130)."
+            Write-Host '  Either run it again when the slot is free, or push with MAILCRANE_PREPUSH_SKIP_CLIPPY=1 (the skip goes on the PR, and review waits for CI''s lint job).'
+            exit 4
+        }
+        # Clippy's file list described HEAD ($Base...HEAD), so only a pushed commit that is HEAD gets the marker
+        # (review, #2132). As the git hook, prepush.sh passes each pushed branch and its commit ("none" when the
+        # push holds no branch, such as a tag); run by hand, it's HEAD and the checked-out branch.
+        $headSha = "$(& git rev-parse HEAD 2>$null)".Trim().ToLowerInvariant()
+        if ($headSha -notmatch '^[0-9a-f]{40}$') {
+            Write-Host "prepush: clippy didn't run (heavy.ps1 busy) and HEAD couldn't be read, so the skip can't be recorded."
+            exit 4
+        }
+        if ("$env:MAILCRANE_PREPUSH_REFS".Trim()) {
+            $refs = @("$env:MAILCRANE_PREPUSH_REFS" -split "`r?`n" | ForEach-Object { $_.Trim() } | Where-Object { $_ -and $_ -ne 'none' } | ForEach-Object {
+                    $sha, $branch = $_ -split '\s+', 2
+                    [pscustomobject]@{ Sha = "$sha".ToLowerInvariant(); Branch = "$branch" }
+                })
+        } else {
+            $refs = @([pscustomobject]@{ Sha = $headSha; Branch = "$(& git rev-parse --abbrev-ref HEAD 2>$null)".Trim() })
+        }
+        $pushed = @($refs | Where-Object { $_.Sha -eq $headSha })
+        if ($pushed.Count -eq 0) {
+            Write-Host "prepush: clippy skipped (heavy.ps1 busy, MAILCRANE_PREPUSH_SKIP_CLIPPY=1) on HEAD $($headSha.Substring(0, 7)), but no pushed branch is at HEAD, so nothing is marked."
+            foreach ($ref in $refs) {
+                Write-Host "  $($ref.Branch) is pushed at $($ref.Sha), which clippy's file list didn't cover: if it changes Rust, post <!-- prepush:clippy-skipped $($ref.Sha) --> on its PR yourself."
+            }
+            exit 0
+        }
+        foreach ($ref in $pushed) {
+            Write-Host "prepush: clippy skipped on $($ref.Sha) (heavy.ps1 busy, MAILCRANE_PREPUSH_SKIP_CLIPPY=1)"
+            Write-Host "<!-- prepush:clippy-skipped $($ref.Sha) -->"
+            Publish-ClippySkip $ref.Sha $ref.Branch
+        }
         exit 0
     }
     default {

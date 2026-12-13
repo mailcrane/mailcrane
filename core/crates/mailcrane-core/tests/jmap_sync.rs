@@ -3986,3 +3986,404 @@ async fn a_folder_two_mailboxes_shared_fills_again() {
     assert_eq!(subjects(&s.store, old), ["Subject e2"]);
     assert_eq!(subjects(&s.store, slashed), ["Subject e3"]);
 }
+
+// ---- Text indexing without the download (#2052 part C) ----
+
+/// The fake server's inbox mailbox id.
+const TEXT_INBOX: &str = "mb-inbox";
+
+/// An email of over 1 MiB: 2 KiB of text ending in `word`, then a large
+/// attachment.
+fn big_with_attachment(id: &str, word: &str) -> FakeEmail {
+    let mut text = String::new();
+    while text.len() < 2048 {
+        text.push_str("filler words for the text part ");
+    }
+    text.push_str(word);
+    let line = "QUJDREVGR0hJSktMTU5PUFFSU1RVVldYWVphYmNkZWZnaGlqa2xtbm9wcXJzdHV2\r\n";
+    let attachment = line.repeat(1_200_000 / line.len());
+    let raw = format!(
+        "From: ana@example.org\r\nTo: alice@example.org\r\nSubject: Photo {id}\r\n\
+         MIME-Version: 1.0\r\nContent-Type: multipart/mixed; boundary=\"bb\"\r\n\r\n\
+         --bb\r\nContent-Type: text/plain; charset=utf-8\r\n\r\n{text}\r\n\
+         --bb\r\nContent-Type: image/jpeg\r\nContent-Transfer-Encoding: base64\r\n\
+         Content-Disposition: attachment; filename=\"photo.jpg\"\r\n\r\n{attachment}--bb--\r\n"
+    );
+    FakeEmail {
+        raw,
+        ..email(id, TEXT_INBOX, "2024-01-01T10:00:00Z", false)
+    }
+}
+
+/// An email whose whole raw message is `raw`.
+fn email_raw(id: &str, raw: &str) -> FakeEmail {
+    FakeEmail {
+        raw: raw.into(),
+        ..email(id, TEXT_INBOX, "2024-01-01T10:00:00Z", false)
+    }
+}
+
+/// A store and server holding `emails`, with the inbox synced.
+async fn text_setup(emails: Vec<FakeEmail>) -> (Setup, FolderId) {
+    let store = Store::open_in_memory().expect("store");
+    let mut builder = FakeJmap::builder();
+    for e in emails {
+        builder = builder.email(e);
+    }
+    let server = builder.start().await.expect("server");
+    let account = store
+        .insert_jmap_account(
+            &NewAccount {
+                display_name: "Alice".into(),
+                email: "alice@example.org".into(),
+                imap_host: String::new(),
+                imap_port: 0,
+                imap_security: Security::Tls,
+                smtp_host: String::new(),
+                smtp_port: 0,
+                smtp_security: Security::Tls,
+                username: "alice@example.org".into(),
+            },
+            &server.base_url(),
+        )
+        .expect("account");
+    let config = ClientConfig {
+        timeout: HANG_GUARD,
+        extra_roots: vec![server.root_cert_der().to_vec()],
+    };
+    let s = Setup {
+        server,
+        store,
+        account,
+        config,
+    };
+    let inbox = {
+        let mut j = syncer(&s).await;
+        let inbox = j
+            .refresh_mailboxes()
+            .await
+            .expect("mailboxes")
+            .expect("inbox");
+        j.sync_folder(inbox).await.expect("sync");
+        inbox
+    };
+    (s, inbox)
+}
+
+/// Runs the text pass over the whole inbox, as the background job does:
+/// the rows written.
+async fn index_text(s: &Setup, inbox: FolderId) -> usize {
+    use mailcrane_core::sync::text_index::candidates;
+    let mut j = syncer(s).await;
+    let mut skip = std::collections::HashSet::new();
+    let mut saved = 0;
+    loop {
+        let todo = candidates(&s.store, inbox, 20, &skip).expect("candidates");
+        if todo.is_empty() {
+            break;
+        }
+        let outcome = j.text_batch(&todo).await.expect("text batch");
+        saved += outcome.saved;
+        skip.extend(outcome.tried);
+    }
+    saved
+}
+
+fn text_found(store: &Store, inbox: FolderId, word: &str) -> Vec<String> {
+    store
+        .search_messages(&text_filter(inbox, word))
+        .expect("search")
+        .into_iter()
+        .map(|m| m.details.subject)
+        .collect()
+}
+
+fn text_filter(inbox: FolderId, word: &str) -> mailcrane_store::SearchFilter {
+    mailcrane_store::SearchFilter {
+        account: None,
+        account_name: None,
+        folder: Some(inbox),
+        folder_name: None,
+        folder_role: None,
+        fts: Some(format!("\"{word}\"")),
+        unread: false,
+        flagged: false,
+        has_attachment: false,
+        labels: Vec::new(),
+        after: None,
+        before: None,
+        limit: 10,
+    }
+}
+
+/// Messages of `inbox` whose text was never searched.
+fn unsearched(store: &Store, inbox: FolderId) -> u64 {
+    store
+        .count_unsearched_text(&mailcrane_store::SearchFilter {
+            fts: None,
+            ..text_filter(inbox, "")
+        })
+        .expect("count")
+}
+
+async fn downloads(s: &Setup) -> usize {
+    s.server
+        .requests()
+        .await
+        .into_iter()
+        .filter(|r| r.path.starts_with("/download/"))
+        .count()
+}
+
+#[tokio::test]
+async fn text_of_a_big_email_is_found_without_downloading_it() {
+    let (s, inbox) = text_setup(vec![big_with_attachment("b1", "aardwolf")]).await;
+    assert!(text_found(&s.store, inbox, "aardwolf").is_empty());
+    assert_eq!(unsearched(&s.store, inbox), 1);
+
+    assert_eq!(index_text(&s, inbox).await, 1);
+    assert_eq!(text_found(&s.store, inbox, "aardwolf"), ["Subject b1"]);
+    assert_eq!(unsearched(&s.store, inbox), 0);
+    assert_eq!(downloads(&s).await, 0, "no blob download");
+    let row = s
+        .store
+        .list_messages(inbox, 1, 0)
+        .expect("list")
+        .pop()
+        .expect("row");
+    assert_eq!(row.body_state, mailcrane_store::BodyState::None);
+    assert!(
+        row.details.snippet.contains("filler"),
+        "{}",
+        row.details.snippet
+    );
+    // The attachment's base64 is not text.
+    assert!(text_found(
+        &s.store,
+        inbox,
+        "QUJDREVGR0hJSktMTU5PUFFSU1RVVldYWVphYmNkZWZnaGlqa2xtbm9wcXJzdHV2"
+    )
+    .is_empty());
+    // Nothing is asked for again.
+    assert_eq!(index_text(&s, inbox).await, 0);
+}
+
+#[tokio::test]
+async fn text_cut_at_the_value_cap_is_left_to_the_download() {
+    let mut text = "quokka ".to_string();
+    text.push_str(&"x".repeat(mailcrane_jmap::TEXT_VALUE_MAX_BYTES));
+    let raw = format!("From: ana@example.org\r\nSubject: Long\r\n\r\n{text}\r\n");
+    let (s, inbox) = text_setup(vec![email_raw("l1", &raw)]).await;
+    assert_eq!(index_text(&s, inbox).await, 1);
+    // `isTruncated`: no text is indexed from the cut value, and the row is
+    // not asked for again; the body download still indexes it whole.
+    assert!(text_found(&s.store, inbox, "quokka").is_empty());
+    assert_eq!(unsearched(&s.store, inbox), 0);
+    assert_eq!(downloads(&s).await, 0);
+}
+
+#[tokio::test]
+async fn text_of_an_html_only_email_is_its_visible_words() {
+    let raw = include_str!("fixtures/text_parts/html_only.eml");
+    let (s, inbox) = text_setup(vec![email_raw("h1", raw)]).await;
+    assert_eq!(index_text(&s, inbox).await, 1);
+    assert_eq!(text_found(&s.store, inbox, "quokka"), ["Subject h1"]);
+    for markup in ["div", "href", "hrefword", "zebracolumn", "color"] {
+        assert!(text_found(&s.store, inbox, markup).is_empty(), "{markup}");
+    }
+}
+
+#[tokio::test]
+async fn text_of_encrypted_mail_is_never_indexed() {
+    let (s, inbox) = text_setup(vec![
+        email_raw("p1", include_str!("fixtures/text_parts/pgp_encrypted.eml")),
+        email_raw("s1", include_str!("fixtures/text_parts/smime.eml")),
+        email_raw(
+            "a1",
+            "From: ana@example.org\r\nSubject: Inline\r\n\r\n-----BEGIN PGP MESSAGE-----\r\n\r\nhQEMA0inlinecipher\r\n-----END PGP MESSAGE-----\r\n",
+        ),
+    ])
+    .await;
+    assert_eq!(index_text(&s, inbox).await, 3);
+    for word in [
+        "hQEMA0secretcipher",
+        "hQEMA0inlinecipher",
+        "MIAGCSpzZWNyZXRjaXBoZXI",
+        "Version",
+    ] {
+        assert!(text_found(&s.store, inbox, word).is_empty(), "{word}");
+    }
+    assert_eq!(unsearched(&s.store, inbox), 0);
+    for row in s.store.list_messages(inbox, 10, 0).expect("list") {
+        assert_eq!(row.details.snippet, "", "{}", row.details.subject);
+    }
+}
+
+#[tokio::test]
+async fn text_of_an_email_gone_from_the_server_is_not_asked_for_again() {
+    let (s, inbox) = text_setup(vec![
+        email_raw(
+            "g1",
+            "From: ana@example.org\r\nSubject: Gone\r\n\r\nwombat\r\n",
+        ),
+        email_raw(
+            "k1",
+            "From: ana@example.org\r\nSubject: Kept\r\n\r\nnumbat\r\n",
+        ),
+    ])
+    .await;
+    s.server.forget_email("g1");
+    assert_eq!(index_text(&s, inbox).await, 2);
+    assert_eq!(text_found(&s.store, inbox, "numbat"), ["Subject k1"]);
+    assert!(text_found(&s.store, inbox, "wombat").is_empty());
+    assert_eq!(unsearched(&s.store, inbox), 0);
+}
+
+/// #2139 follow-up: a server that keeps failing on one email (a lasting
+/// HTTP 500 for any request that names it) doesn't stop the text pass at
+/// every run. The others are found, and the emails a failed call didn't ask
+/// for one by one are asked for in a later batch, not skipped for the run.
+#[tokio::test]
+async fn text_of_the_others_is_found_when_the_server_fails_on_one_email() {
+    let words = [
+        "aardvark", "bonobo", "caracal", "dingo", "eland", "fossa", "gerbil",
+    ];
+    let (s, inbox) = text_setup(
+        words
+            .iter()
+            .enumerate()
+            .map(|(i, w)| {
+                email_raw(
+                    &format!("m{i}"),
+                    &format!("From: ana@example.org\r\nSubject: S{i}\r\n\r\n{w}\r\n"),
+                )
+            })
+            .collect(),
+    )
+    .await;
+    s.server.fail_email_get_for("m3");
+    index_text(&s, inbox).await;
+    for (i, w) in words.iter().enumerate() {
+        let found = text_found(&s.store, inbox, w);
+        if i == 3 {
+            assert!(found.is_empty(), "{w}");
+        } else {
+            assert_eq!(found, [format!("Subject m{i}")], "{w}");
+        }
+    }
+    // No answer came after it in its batch, so the server may have gone
+    // down there: it keeps no state, and each run asks for it again, alone
+    // (#2156 self-review).
+    assert_eq!(unsearched(&s.store, inbox), 1);
+    index_text(&s, inbox).await;
+    assert_eq!(unsearched(&s.store, inbox), 1);
+    assert!(text_found(&s.store, inbox, "dingo").is_empty());
+}
+
+/// Emails `m0` (the oldest) to `m{n-1}`, each with its own word.
+async fn text_setup_words(words: &[&str]) -> (Setup, FolderId) {
+    text_setup(
+        words
+            .iter()
+            .enumerate()
+            .map(|(i, w)| {
+                email_raw(
+                    &format!("m{i}"),
+                    &format!("From: ana@example.org\r\nSubject: S{i}\r\n\r\n{w}\r\n"),
+                )
+            })
+            .collect(),
+    )
+    .await
+}
+
+/// #2156 review: the oldest email left is asked for alone. When the server
+/// keeps failing on it, the run goes on: it is skipped for this run, keeps no
+/// state, and the next run asks for it again.
+#[tokio::test]
+async fn a_failing_email_asked_for_alone_is_skipped_for_the_run() {
+    let words = ["aardvark", "bonobo", "caracal", "dingo", "eland"];
+    let (s, inbox) = text_setup_words(&words).await;
+    s.server.fail_email_get_for("m0");
+    index_text(&s, inbox).await;
+    for (i, w) in words.iter().enumerate().skip(1) {
+        assert_eq!(
+            text_found(&s.store, inbox, w),
+            [format!("Subject m{i}")],
+            "{w}"
+        );
+    }
+    assert!(text_found(&s.store, inbox, "aardvark").is_empty());
+    assert_eq!(unsearched(&s.store, inbox), 1);
+    // The next run asks for it again, and finds it once the server answers.
+    s.server.accept_api();
+    index_text(&s, inbox).await;
+    assert_eq!(text_found(&s.store, inbox, "aardvark"), ["Subject m0"]);
+    assert_eq!(unsearched(&s.store, inbox), 0);
+}
+
+/// #2156 review: with `maxObjectsInGet` 1 every call is one email. One the
+/// server keeps failing on doesn't stop the others; once they answered, it
+/// has no text.
+#[tokio::test]
+async fn a_failing_email_doesnt_stop_a_server_that_gets_one_email_at_a_time() {
+    let words = ["aardvark", "bonobo", "caracal", "dingo", "eland", "fossa"];
+    for poisoned in ["m5", "m2"] {
+        let (s, inbox) = text_setup_words(&words).await;
+        s.server.set_max_objects_in_get(1);
+        s.server.fail_email_get_for(poisoned);
+        index_text(&s, inbox).await;
+        for (i, w) in words.iter().enumerate() {
+            let found = text_found(&s.store, inbox, w);
+            if format!("m{i}") == poisoned {
+                assert!(found.is_empty(), "{w}");
+            } else {
+                assert_eq!(found, [format!("Subject m{i}")], "{poisoned}: {w}");
+            }
+        }
+        assert_eq!(unsearched(&s.store, inbox), 0, "{poisoned}");
+    }
+}
+
+/// #2156 self-review: a server going down partway through a batch, after
+/// some emails were read, doesn't mark the others as having no text.
+#[tokio::test]
+async fn a_server_going_down_mid_batch_marks_nothing_more_as_searched() {
+    let words = ["aardvark", "bonobo", "caracal", "dingo", "eland", "fossa"];
+    let (s, inbox) = text_setup_words(&words).await;
+    s.server.set_max_objects_in_get(1);
+    s.server.fail_email_get_after(2);
+    let mut j = syncer(&s).await;
+    let todo = mailcrane_core::sync::text_index::candidates(
+        &s.store,
+        inbox,
+        20,
+        &std::collections::HashSet::new(),
+    )
+    .expect("candidates");
+    assert!(j.text_batch(&todo).await.is_err());
+    // The two newest were read; the others keep no state.
+    assert_eq!(text_found(&s.store, inbox, "fossa"), ["Subject m5"]);
+    assert_eq!(text_found(&s.store, inbox, "eland"), ["Subject m4"]);
+    assert_eq!(unsearched(&s.store, inbox), 4);
+}
+
+/// #2139 follow-up: a server failing on every email's text writes nothing,
+/// and the text pass ends after a few calls.
+#[tokio::test]
+async fn a_server_failing_on_every_text_marks_nothing_as_searched() {
+    let words = ["aardvark", "bonobo", "caracal", "dingo", "eland", "fossa"];
+    let (s, inbox) = text_setup_words(&words).await;
+    s.server.set_max_objects_in_get(1);
+    s.server.fail_email_get();
+    let mut j = syncer(&s).await;
+    let todo = mailcrane_core::sync::text_index::candidates(
+        &s.store,
+        inbox,
+        20,
+        &std::collections::HashSet::new(),
+    )
+    .expect("candidates");
+    assert!(j.text_batch(&todo).await.is_err());
+    assert_eq!(unsearched(&s.store, inbox), 6);
+}

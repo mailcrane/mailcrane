@@ -7,6 +7,7 @@ use crate::session::Session;
 use crate::JmapError;
 use hyper::Method;
 use serde_json::{json, Value};
+use std::collections::HashSet;
 
 /// Most ids asked for in one `Email/query` page or `Email/get`.
 pub const MAX_PAGE: u32 = 500;
@@ -465,6 +466,236 @@ pub async fn get_emails(
     Ok((state, parse_emails(&args)?))
 }
 
+/// Most bytes of one text value asked for by [`get_text_bodies`] (#2052):
+/// `maxBodyValueBytes` (RFC 8621 §4.2), the same cap as an IMAP text part's.
+pub const TEXT_VALUE_MAX_BYTES: usize = 262_144;
+
+/// Most text parts read per email by [`get_text_bodies`]: an email with
+/// more is left to the body download.
+pub const MAX_TEXT_PARTS: usize = 16;
+
+/// One text value of an email's `textBody` (RFC 8621 §4.1.4), decoded by the
+/// server (§4.1.4 `bodyValues`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TextValue {
+    /// `text/html`; otherwise `text/plain`.
+    pub html: bool,
+    /// The value, up to [`TEXT_VALUE_MAX_BYTES`]. Empty when `truncated`
+    /// and the server sent more than that.
+    pub value: String,
+    /// The server cut the value (`isTruncated`), or sent more than asked for.
+    pub truncated: bool,
+}
+
+/// An email's readable text as [`get_text_bodies`] reads it (#2052).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EmailText {
+    pub id: String,
+    /// The reader opens the message as encrypted content: in the server's
+    /// `bodyStructure`, a `multipart/encrypted` (RFC 1847 §2.2),
+    /// `application/pkcs7-mime` (RFC 8551 §3.2) or `pgp-encrypted` part is
+    /// the message or the first part of a multipart, before any text. Also
+    /// set when the structure is missing or nested too deep to follow.
+    pub encrypted: bool,
+    /// The `text/plain` and `text/html` parts of `textBody`, in order.
+    pub parts: Vec<TextValue>,
+    /// Some text wasn't read: more than [`MAX_TEXT_PARTS`] text parts, or a
+    /// text part the server gave no value for.
+    pub incomplete: bool,
+}
+
+/// The `Email/get` properties [`get_text_bodies`] asks for.
+const TEXT_PROPERTIES: &[&str] = &["id", "textBody", "bodyValues", "bodyStructure"];
+
+/// How deep [`opens_encrypted`] follows `subParts`: deeper than this, the
+/// email is read as encrypted, so nothing is indexed (a real message nests
+/// a few levels).
+const MAX_PART_DEPTH: usize = 32;
+
+/// How many `bodyStructure` parts [`opens_encrypted`] visits before the
+/// first text part: a structure with more is read as encrypted, so nothing
+/// is indexed. A hostile server's answer can't make the walk run long while
+/// the account is locked (#2139 review). The walk ends at the first text
+/// part, so a real message with many attachments after its text is read.
+const MAX_PART_NODES: usize = 1024;
+
+/// How many `textBody` part ids [`opens_encrypted`] looks for (#2139
+/// review). `textBody` is in document order (RFC 8621 §4.1.4), so the first
+/// text part the walk can meet is among these.
+const MAX_TEXT_BODY_IDS: usize = 256;
+
+/// The part types whose content is ciphertext (RFC 1847 §2.2, RFC 8551
+/// §3.2, RFC 3156 §4).
+const ENCRYPTED_TYPES: &[&str] = &[
+    "multipart/encrypted",
+    "application/pkcs7-mime",
+    "application/x-pkcs7-mime",
+    "application/pgp-encrypted",
+];
+
+/// Whether the reader opens `part` as encrypted content, the same rule as
+/// the IMAP text locator: an encrypted part that is the message itself, or
+/// the first part of its multipart, with no text of `text_ids` before it.
+/// An encrypted file attached after readable text is not the message.
+/// `seen_text` records a `textBody` part met in document order.
+fn opens_encrypted(
+    part: &Value,
+    first: bool,
+    depth: usize,
+    text_ids: &HashSet<&str>,
+    seen_text: &mut bool,
+    nodes_left: &mut usize,
+) -> bool {
+    // Past readable text, no part can make the message encrypted.
+    if *seen_text {
+        return false;
+    }
+    if depth > MAX_PART_DEPTH || *nodes_left == 0 {
+        return true;
+    }
+    *nodes_left -= 1;
+    if first && !*seen_text && ENCRYPTED_TYPES.iter().any(|t| has_type(part, t)) {
+        return true;
+    }
+    match part.get("subParts").and_then(Value::as_array) {
+        Some(children) => children.iter().enumerate().any(|(i, child)| {
+            opens_encrypted(
+                child,
+                i == 0,
+                depth.saturating_add(1),
+                text_ids,
+                seen_text,
+                nodes_left,
+            )
+        }),
+        None => {
+            if part
+                .get("partId")
+                .and_then(Value::as_str)
+                .is_some_and(|id| text_ids.contains(id))
+            {
+                *seen_text = true;
+            }
+            false
+        }
+    }
+}
+
+/// The text of these emails, without downloading them (#2052): `Email/get`
+/// with `textBody` and its `bodyValues` (RFC 8621 §4.2,
+/// `fetchTextBodyValues`), at most [`TEXT_VALUE_MAX_BYTES`] of each value.
+/// `textBody` holds the HTML part when an email has no plain one (§4.1.4),
+/// so an HTML-only email gives its HTML. No blob is downloaded and no
+/// keyword changes. Emails the server doesn't return are left out.
+pub async fn get_text_bodies(
+    session: &Session,
+    auth: &Auth,
+    config: &ClientConfig,
+    ids: &[String],
+) -> Result<Vec<EmailText>, JmapError> {
+    if ids.is_empty() {
+        return Ok(Vec::new());
+    }
+    if ids.len() > MAX_PAGE as usize {
+        return Err(JmapError::TooLarge);
+    }
+    let calls = [MethodCall {
+        name: "Email/get".into(),
+        args: json!({
+            "accountId": session.mail_account_id,
+            "ids": ids,
+            "properties": TEXT_PROPERTIES,
+            "bodyProperties": ["partId", "type", "subParts"],
+            "fetchTextBodyValues": true,
+            "maxBodyValueBytes": TEXT_VALUE_MAX_BYTES,
+        }),
+        id: "t0".into(),
+    }];
+    let args = take(call(session, auth, config, &calls).await?, "t0")?;
+    parse_text_bodies(&args)
+}
+
+/// Reads [`get_text_bodies`]' answer.
+pub fn parse_text_bodies(args: &Value) -> Result<Vec<EmailText>, JmapError> {
+    let list = args
+        .get("list")
+        .and_then(Value::as_array)
+        .ok_or(JmapError::Malformed)?;
+    if list.len() > MAX_PAGE as usize {
+        return Err(JmapError::TooLarge);
+    }
+    Ok(list
+        .iter()
+        .filter_map(|e| {
+            let id = e.get("id").and_then(Value::as_str)?.to_owned();
+            let text_body = e
+                .get("textBody")
+                .and_then(Value::as_array)
+                .map(Vec::as_slice)
+                .unwrap_or_default();
+            let text_ids: HashSet<&str> = text_body
+                .iter()
+                .take(MAX_TEXT_BODY_IDS)
+                // Only readable text ends the walk: an inline image listed in
+                // `textBody` (§4.1.4) is not text before the encrypted part.
+                .filter(|p| has_type(p, "text/plain") || has_type(p, "text/html"))
+                .filter_map(|p| p.get("partId").and_then(Value::as_str))
+                .collect();
+            // The server's own parse of the parts, the one its `textBody`
+            // comes from. No structure (missing or `null`), or one too large
+            // to follow before its text: read as encrypted, so nothing is
+            // indexed.
+            let mut nodes_left = MAX_PART_NODES;
+            let encrypted = e
+                .get("bodyStructure")
+                .filter(|root| root.is_object())
+                .is_none_or(|root| {
+                    opens_encrypted(root, true, 0, &text_ids, &mut false, &mut nodes_left)
+                });
+            let values = e.get("bodyValues");
+            let mut parts = Vec::new();
+            let mut incomplete = false;
+            for part in text_body {
+                // Images and other media in `textBody` have no text.
+                let html = has_type(part, "text/html");
+                if !html && !has_type(part, "text/plain") {
+                    continue;
+                }
+                if parts.len() >= MAX_TEXT_PARTS {
+                    incomplete = true;
+                    break;
+                }
+                let value = part
+                    .get("partId")
+                    .and_then(Value::as_str)
+                    .and_then(|p| values?.get(p));
+                let Some(text) = value.and_then(|v| v.get("value")).and_then(Value::as_str) else {
+                    incomplete = true;
+                    continue;
+                };
+                // A server that sends more than asked for: keep none of it.
+                let over = text.len() > TEXT_VALUE_MAX_BYTES;
+                let truncated = over
+                    || value
+                        .and_then(|v| v.get("isTruncated"))
+                        .and_then(Value::as_bool)
+                        .unwrap_or(false);
+                parts.push(TextValue {
+                    html,
+                    value: if over { String::new() } else { text.to_owned() },
+                    truncated,
+                });
+            }
+            Some(EmailText {
+                id,
+                encrypted,
+                parts,
+                incomplete,
+            })
+        })
+        .collect())
+}
+
 /// What changed since `since_state` (RFC 8620 §5.2). A server that can't
 /// tell answers `cannotCalculateChanges`, returned as
 /// [`JmapError::Method`]; the caller then resyncs.
@@ -613,6 +844,140 @@ mod tests {
         assert_eq!(e.subject, "Hi  there", "no line breaks");
         assert!(e.attachment_names.is_empty(), "no attachments property");
         assert_eq!(parse_emails(&json!({})), Err(JmapError::Malformed));
+    }
+
+    /// #2052: the text parts of `textBody` with their values; media parts are
+    /// skipped, a cut or oversized value is marked, a part with no value
+    /// makes the email incomplete, and the top-level type says encrypted.
+    #[test]
+    fn text_bodies_parse() {
+        let big = "x".repeat(TEXT_VALUE_MAX_BYTES + 1);
+        let args = json!({"list": [
+            {"id": "M1", "bodyStructure": {"type": "multipart/mixed", "subParts": [
+                {"partId": "1", "type": "text/plain"},
+                {"partId": "2", "type": "image/png"},
+                {"partId": "3", "type": "TEXT/HTML"},
+                {"partId": "4", "type": "application/pkcs7-mime"}]},
+             "textBody": [
+                {"partId": "1", "type": "text/plain"},
+                {"partId": "2", "type": "image/png"},
+                {"partId": "3", "type": "TEXT/HTML"}],
+             "bodyValues": {
+                "1": {"value": "hello", "isTruncated": false},
+                "3": {"value": "<p>cut", "isTruncated": true}}},
+            {"id": "M2", "bodyStructure": {"type": "Multipart/Encrypted", "subParts": [
+                {"partId": "1", "type": "application/pgp-encrypted"},
+                {"partId": "2", "type": "application/octet-stream"}]},
+             "textBody": [], "bodyValues": {}},
+            {"id": "M3", "bodyStructure": {"type": "multipart/mixed", "subParts": [
+                {"partId": "1", "type": "text/plain"}, {"partId": "9", "type": "text/plain"}]},
+             "textBody": [
+                {"partId": "1", "type": "text/plain"},
+                {"partId": "9", "type": "text/plain"}],
+             "bodyValues": {"1": {"value": big}}},
+            {"noid": true}
+        ]});
+        let list = parse_text_bodies(&args).expect("parse");
+        assert_eq!(list.len(), 3);
+        assert!(!list[0].encrypted && !list[0].incomplete);
+        assert_eq!(
+            list[0].parts,
+            [
+                TextValue {
+                    html: false,
+                    value: "hello".into(),
+                    truncated: false
+                },
+                TextValue {
+                    html: true,
+                    value: "<p>cut".into(),
+                    truncated: true
+                }
+            ]
+        );
+        assert!(list[1].encrypted && list[1].parts.is_empty());
+        assert!(list[2].incomplete, "part 9 has no value");
+        assert!(list[2].parts[0].truncated && list[2].parts[0].value.is_empty());
+        assert_eq!(parse_text_bodies(&json!({})), Err(JmapError::Malformed));
+        // S/MIME as the first part of a multipart, before its footer text,
+        // is the message (RFC 8551 §3.2); so is a missing or too deep
+        // structure.
+        let mut deep = json!({"partId": "1", "type": "text/plain"});
+        for _ in 0..=MAX_PART_DEPTH {
+            deep = json!({"type": "multipart/mixed", "subParts": [deep]});
+        }
+        let args = json!({"list": [
+            {"id": "S1", "bodyStructure": {"type": "multipart/mixed", "subParts": [
+                {"type": "multipart/alternative", "subParts": [
+                    {"partId": "1", "type": "application/x-pkcs7-mime"}]},
+                {"partId": "2", "type": "text/plain"}]},
+             "textBody": [{"partId": "2", "type": "text/plain"}],
+             "bodyValues": {"2": {"value": "footer"}}},
+            {"id": "S2", "textBody": [], "bodyValues": {}},
+            {"id": "S3", "bodyStructure": deep,
+             "textBody": [{"partId": "1", "type": "text/plain"}],
+             "bodyValues": {"1": {"value": "deep"}}}
+        ]});
+        let list = parse_text_bodies(&args).expect("parse");
+        assert!(list.iter().all(|e| e.encrypted), "{list:?}");
+        // #2139 review: a hostile structure too wide to walk before any
+        // text is read as encrypted rather than walked in full while the
+        // account is locked.
+        let wide: Vec<Value> = (0..MAX_PART_NODES)
+            .map(|i| json!({"partId": format!("w{i}"), "type": "image/png"}))
+            .collect();
+        let args = json!({"list": [
+            {"id": "W1", "bodyStructure": {"type": "multipart/mixed", "subParts": wide},
+             "textBody": [{"partId": "zz", "type": "text/plain"}],
+             "bodyValues": {"zz": {"value": "never met"}}}
+        ]});
+        let list = parse_text_bodies(&args).expect("parse");
+        assert!(list[0].encrypted, "{list:?}");
+        // Text first, then more parts than the cap: the walk ends at the
+        // text, so the email is read. So is one with more `textBody` ids
+        // than are looked up, its text first.
+        let mut many = vec![json!({"partId": "t", "type": "text/plain"})];
+        many.extend(
+            (0..=MAX_PART_NODES).map(|i| json!({"partId": format!("a{i}"), "type": "image/png"})),
+        );
+        let long: Vec<Value> = (0..=MAX_TEXT_BODY_IDS)
+            .map(|i| json!({"partId": format!("a{i}"), "type": "image/png"}))
+            .collect();
+        let mut long_text = vec![json!({"partId": "t", "type": "text/plain"})];
+        long_text.extend(long);
+        let args = json!({"list": [
+            {"id": "W2", "bodyStructure": {"type": "multipart/mixed", "subParts": many},
+             "textBody": [{"partId": "t", "type": "text/plain"}],
+             "bodyValues": {"t": {"value": "text"}}},
+            {"id": "L1", "bodyStructure": {"type": "multipart/mixed", "subParts": many},
+             "textBody": long_text, "bodyValues": {"t": {"value": "text"}}}
+        ]});
+        let list = parse_text_bodies(&args).expect("parse");
+        assert!(list.iter().all(|e| !e.encrypted), "{list:?}");
+        // A `null` structure is no structure; an inline image listed in
+        // `textBody` ahead of S/MIME is not readable text before it.
+        let args = json!({"list": [
+            {"id": "N1", "bodyStructure": null,
+             "textBody": [{"partId": "1", "type": "text/plain"}],
+             "bodyValues": {"1": {"value": "x"}}},
+            {"id": "I1", "bodyStructure": {"type": "multipart/mixed", "subParts": [
+                {"partId": "1", "type": "image/png"},
+                {"type": "multipart/mixed", "subParts": [
+                    {"partId": "2", "type": "application/pkcs7-mime"}]}]},
+             "textBody": [{"partId": "1", "type": "image/png"}], "bodyValues": {}}
+        ]});
+        let list = parse_text_bodies(&args).expect("parse");
+        assert!(list.iter().all(|e| e.encrypted), "{list:?}");
+        let many: Vec<Value> = (0..=MAX_TEXT_PARTS)
+            .map(|i| json!({"partId": i.to_string(), "type": "text/plain"}))
+            .collect();
+        let values: serde_json::Map<String, Value> = (0..=MAX_TEXT_PARTS)
+            .map(|i| (i.to_string(), json!({"value": "a"})))
+            .collect();
+        let args = json!({"list": [{"id": "M4", "textBody": many, "bodyValues": values}]});
+        let list = parse_text_bodies(&args).expect("parse");
+        assert!(list[0].incomplete);
+        assert_eq!(list[0].parts.len(), MAX_TEXT_PARTS);
     }
 
     /// #1441: the names of the `attachments` that are filed, not shown in

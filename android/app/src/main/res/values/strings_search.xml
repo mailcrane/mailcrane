@@ -15,6 +15,18 @@
     <string name="search_only_downloaded">Only messages downloaded to this phone are searched by their text.</string>
     <!-- Under "No results on this phone", from All inboxes, which can't ask one server. -->
     <string name="search_only_downloaded_every_account">Only messages downloaded to this phone are searched by their text. Open one account\'s folder to search its server.</string>
+    <!-- Under the search results, or in place of "Only messages downloaded…" (#2052): the text of these messages was never downloaded, so a word only in their text can't find them yet. %1$d is how many (1 or more). A Search the server button may follow. -->
+    <plurals name="search_unsearched_text">
+        <item quantity="one">Text of %1$d message hasn\'t been searched on this phone yet.</item>
+        <item quantity="other">Text of %1$d messages hasn\'t been searched on this phone yet.</item>
+    </plurals>
+    <!-- As search_unsearched_text, while the background download is getting that text now (#2052); the count drops as it does. %1$d is how many (1 or more). -->
+    <plurals name="search_unsearched_text_indexing">
+        <item quantity="one">Text of %1$d message hasn\'t been searched on this phone yet. Getting its text now.</item>
+        <item quantity="other">Text of %1$d messages hasn\'t been searched on this phone yet. Getting their text now.</item>
+    </plurals>
+    <!-- From All inboxes, which can't ask one server (#2052): %1$s is search_unsearched_text (or its "Getting their text now." form), then how to search a server, as in search_only_downloaded_every_account. -->
+    <string name="search_unsearched_every_account">%1$s Open one account\'s folder to search its server.</string>
     <!-- The button that asks the account's mail server for matches (#1339). -->
     <string name="search_the_server">Search the server</string>
     <!-- Search found nothing on this phone, and the folder's server was asked and answered with no matches either (#1339). -->

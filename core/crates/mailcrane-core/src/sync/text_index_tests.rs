@@ -544,3 +544,65 @@ async fn opening_the_message_later_replaces_the_text_part() {
         .expect("candidates")
         .is_empty());
 }
+
+// ---- JMAP text values (#2052 part C) ----
+
+fn jmap_email(parts: &[(bool, &str)]) -> mailcrane_jmap::EmailText {
+    mailcrane_jmap::EmailText {
+        id: "e1".into(),
+        encrypted: false,
+        parts: parts
+            .iter()
+            .map(|(html, value)| mailcrane_jmap::TextValue {
+                html: *html,
+                value: (*value).into(),
+                truncated: false,
+            })
+            .collect(),
+        incomplete: false,
+    }
+}
+
+#[test]
+fn jmap_text_joins_the_parts_and_reads_html_as_visible_words() {
+    let (text, snippet, state) = jmap_text(&jmap_email(&[
+        (false, "first aardvark"),
+        (true, "<p class=\"zebracolumn\">second <b>quokka</b></p>"),
+    ]));
+    assert_eq!(state, TextState::TextPart);
+    assert!(
+        text.contains("aardvark") && text.contains("quokka"),
+        "{text}"
+    );
+    assert!(
+        !text.contains("zebracolumn") && !text.contains("<b>"),
+        "{text}"
+    );
+    assert!(snippet.contains("aardvark"), "{snippet}");
+}
+
+#[test]
+fn jmap_text_gives_nothing_for_what_it_cannot_read_whole() {
+    let armour =
+        "hi\r\n-----BEGIN PGP MESSAGE-----\r\n\r\nhQEMA0x\r\n-----END PGP MESSAGE-----\r\n";
+    let mut encrypted = jmap_email(&[(false, "plain words")]);
+    encrypted.encrypted = true;
+    let mut incomplete = jmap_email(&[(false, "plain words")]);
+    incomplete.incomplete = true;
+    let mut truncated = jmap_email(&[(false, "plain words"), (false, "cut")]);
+    truncated.parts[1].truncated = true;
+    for (name, email) in [
+        ("encrypted", encrypted),
+        ("incomplete", incomplete),
+        ("truncated", truncated),
+        ("armour", jmap_email(&[(false, "words"), (false, armour)])),
+        ("no parts", jmap_email(&[])),
+        ("blank", jmap_email(&[(false, " \r\n "), (true, "<p></p>")])),
+    ] {
+        assert_eq!(
+            jmap_text(&email),
+            (String::new(), String::new(), TextState::NoText),
+            "{name}"
+        );
+    }
+}

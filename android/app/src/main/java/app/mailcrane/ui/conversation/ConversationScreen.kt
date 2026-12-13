@@ -158,13 +158,18 @@ class ConversationViewModel
     constructor(
         private val core: MailboxCore,
         settings: AppSettings,
-        @Assisted private val threadId: Long,
+        @Assisted("thread") private val threadId: Long,
         private val clock: UndoClock,
         private val handOff: UndoHandOff = UndoHandOff(),
+        /** The Trash or Spam folder whose row opened it, whose messages it shows (#2150); null reads across folders. */
+        @Assisted("origin") private val originFolderId: Long? = null,
     ) : ViewModel() {
         @AssistedFactory
         interface Factory {
-            fun create(threadId: Long): ConversationViewModel
+            fun create(
+                @Assisted("thread") threadId: Long,
+                @Assisted("origin") originFolderId: Long?,
+            ): ConversationViewModel
         }
 
         private val _messages = MutableStateFlow<List<MessageSummary>?>(null)
@@ -206,6 +211,10 @@ class ConversationViewModel
 
         // Set when the screen really closed (#815): what completes after that goes to the list.
         private var closed = false
+
+        // Counts the closes (#2006): a delete started before one belongs to a screen that is gone, even when the
+        // conversation was opened again (which resets [closed]) before the core answered.
+        private var closes = 0
 
         private val _moveTargets = MutableStateFlow<Pair<Long, List<FolderSummary>>?>(null)
 
@@ -318,6 +327,7 @@ class ConversationViewModel
          */
         fun close() {
             closed = true
+            closes++
             // The question goes with the screen: it never pops up at a later open (#1383, as #1088 in the reader).
             cancelDeleteForGood()
             val left = _undo.value
@@ -507,6 +517,7 @@ class ConversationViewModel
             hold(message.id)
             _undo.update { it.copy(inFlight = it.inFlight + 1) }
             var asked = false
+            val openAt = closes
             viewModelScope
                 .launch {
                     val forGood = deletesForGood(message)
@@ -516,8 +527,9 @@ class ConversationViewModel
                             notApplied(message)
                             letGo(message.id, applied = false)
                         }
-                        // Closed while the core was asked: nothing deleted, and no question at a later open (#1088).
-                        forGood && closed -> letGo(message.id, applied = false)
+                        // Closed while the core was asked, even if opened again since: nothing deleted, and no
+                        // question at a later open (#1088, #2006).
+                        forGood && closes != openAt -> letGo(message.id, applied = false)
                         // Still acting and held: the question and then the confirmed delete let go (#1383 review).
                         forGood -> {
                             asked = true
@@ -698,7 +710,7 @@ class ConversationViewModel
          */
         private suspend fun load() {
             try {
-                val read = core.listThreadMessages(threadId)
+                val read = core.listThreadMessages(threadId, originFolderId)
                 // Before the messages, so the screen never shows them with nothing expanded (#1383).
                 if (!expandedAtOpen) {
                     expandedAtOpen = true
@@ -748,6 +760,11 @@ fun ConversationScreen(
     threadId: Long,
     title: String,
     onBack: () -> Unit,
+    /**
+     * The folder whose conversation row opened it (#2150): from Trash or Spam it shows that folder's messages, as
+     * the row counted them. Null from the Unified Inbox.
+     */
+    originFolderId: Long? = null,
     /** Opens message [Long] in the full reader: "Open message" on an expanded message (#1383). */
     onOpenMessage: (Long) -> Unit,
     /** Reply, Reply all or Forward on an expanded message (#1383), as the reader builds it. */
@@ -765,8 +782,9 @@ fun ConversationScreen(
     openMessageIds: Set<Long> = emptySet(),
     viewModel: ConversationViewModel =
         hiltViewModel<ConversationViewModel, ConversationViewModel.Factory>(
-            key = "thread-$threadId",
-            creationCallback = { factory -> factory.create(threadId) },
+            // By origin too: the same conversation opened from another folder shows other messages (#2150).
+            key = if (originFolderId == null) "thread-$threadId" else "thread-$threadId-in-$originFolderId",
+            creationCallback = { factory -> factory.create(threadId, originFolderId) },
         ),
     /**
      * What an expanded message shows under its header (#1383). Null for its body and actions from its own
@@ -1177,14 +1195,12 @@ private fun ExpandedMessageBody(
     DisposableEffect(viewModel) {
         back = conversation.cardOn(message.id)
         onDispose {
-            // Scrolled away, collapsed or closed: a link or file still waiting never opens by itself later, when the
-            // card shows again (#696, #1547). A rotation keeps it.
-            val leaving = activity?.isChangingConfigurations != true
-            viewModel.onHidden(leftForGood = leaving)
-            if (leaving) {
-                viewModel.closeDecryptedAttachments()
-                conversation.cardOff(message.id)
-            }
+            cardLeft(
+                leaving = activity?.isChangingConfigurations != true,
+                hidden = { viewModel.onHidden(leftForGood = it) },
+                closeFiles = { viewModel.closeDecryptedAttachments(keepOpened = it) },
+                cardOff = { conversation.cardOff(message.id) },
+            )
         }
     }
     LaunchedEffect(back, shown) {
@@ -1298,6 +1314,23 @@ class ExpandedCardScope(
      */
     val shown: Boolean,
 )
+
+/**
+ * A card left the composition. Scrolled away, collapsed or closed ([leaving]): a link or file still waiting never
+ * opens by itself later, when the card shows again (#696, #1547), and the card is off. A rotation keeps the message
+ * open and the card on, but still drops its decrypted files and a waiting "Open this file?", as the reader does
+ * (#1547 review, #2009): no plaintext copy stays on disk until the card leaves the screen.
+ */
+internal fun cardLeft(
+    leaving: Boolean,
+    hidden: (leftForGood: Boolean) -> Unit,
+    closeFiles: (keepOpened: Boolean) -> Unit,
+    cardOff: () -> Unit,
+) {
+    hidden(leaving)
+    closeFiles(!leaving)
+    if (leaving) cardOff()
+}
 
 /**
  * Whether an item at [offset] of [size] shows enough between [viewportStart] and [viewportEnd] to count as seen

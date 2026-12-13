@@ -13,6 +13,17 @@ Each function returns rows of { Flag, Ref, Detail }. Detail ends with what to do
   old and without `agent-ready` (issues held on purpose, by $Held, are left out).
 - FINDINGS-STALE: a fleet PR whose newest unresolved review thread is newer than the head commit (nothing
   pushed since) and over 45 minutes old; at 90 minutes the row says to re-dispatch the owner.
+- QUEUE BLOCKED (#2128): a PR cleared at its head, waiting on its owner or on auto-queue, not draft, wip or
+  held, still not queued 10 min after auto-queue's note on that head (Add-HeadNote, #871: posted once per head,
+  at merge.ps1's first refusal). The row has that first reason, the owner (the PR's board Seat, else `lead`) and the note's age. The note counts only from an
+  app (a Bot author, as auto-queue's token is) or the fleet account: anyone can comment on a public PR.
+- STAGE-WAIT (#2129): a PR that has waited too long for the seat owning its next step, where no older row
+  names it: review (ready 90 min, or 90 min since its findings were answered, with no clearance or findings on
+  the head; owner mailbot.review), queue (cleared
+  60 min and not queued; the owner from Waiting: the dev seat, ci, or lead (auto-queue)) and push (review's
+  or QA's findings on the head 120 min with no push; owner the dev seat). A PR that UNQUEUED or QUEUE
+  BLOCKED already names gets no queue row, and one FINDINGS-STALE names gets no push row, nor a review
+  row unless its findings were answered without a push.
 - TUNNEL-DOWN: a cleared android/ PR is waiting on QA (the sweep row's Waiting is 'QA') while QA's emulator
   tunnel has been down for over 10 minutes. $Status is $null when emu.ps1 has no status command (skipped,
   quietly), else @{ Down = <bool>; Since = <datetime or $null> }.
@@ -22,6 +33,12 @@ $AlertFlakyMinutes = 30
 $AlertFindingsMinutes = 45
 $AlertFindingsRedispatchMinutes = 90
 $AlertTunnelMinutes = 10
+# QUEUE BLOCKED (#2128): how long after auto-queue's note a head still not queued gets a row (as UNQUEUED).
+$QueueBlockedMinutes = 10
+# STAGE-WAIT thresholds (#2129), the lead's: a row at the threshold, none a minute under it.
+$StageWaitReviewMinutes = 90
+$StageWaitQueueMinutes = 60
+$StageWaitPushMinutes = 120
 
 function New-AlertRow([string] $Flag, $Ref, [string] $Detail) {
     [pscustomobject]@{ Flag = $Flag; Ref = "$Ref"; Detail = $Detail }
@@ -93,6 +110,124 @@ function Get-FindingsStaleRows($Data, [datetime] $At, [string[]] $Held = @()) {
         if ($age -le $AlertFindingsMinutes) { continue }
         $what = if ($age -gt $AlertFindingsRedispatchMinutes) { "re-dispatch the owner (dev_wake) with the open threads" } else { 'wake the owner if it is not on it' }
         $rows += New-AlertRow 'FINDINGS-STALE' "#$($pr.number)" "an unanswered review thread has sat $age min with no push since: $what."
+    }
+    return $rows
+}
+
+# Text someone else wrote, made safe for one table cell: one line, no `|` (the summary table's separator),
+# no @ (a pasted row then mentions no one), at most $Max characters.
+function Format-AlertText([string] $Text, [int] $Max = 200) {
+    $flat = ([regex]::Replace("$Text", '[\x00-\x1f\x7f\u2028\u2029]+', ' ') -replace '\|', '/' -replace '@', '' -replace '\s+', ' ').Trim()
+    if ($flat.Length -gt $Max) { $flat = $flat.Substring(0, $Max) + '...' }
+    return $flat
+}
+
+# auto-queue's note on the PR's current head (#871), as @{ Reason; At }, or $null. Only an app's comment (a
+# Bot author: auto-queue posts with the roadmap app's token) or the fleet account's counts, since anyone can
+# comment on a public PR; it must open as auto-queue's note does and carry the current head's marker.
+function Get-QueueNote($Pr, [string] $Fleet = '') {
+    $head = "$($Pr.headRefOid)"
+    if (-not $head) { return $null }
+    $marker = "<!-- auto-queue-note $head -->"
+    $note = @(@($Pr.comments.nodes) | Where-Object {
+            $_ -and $_.author -and ("$($_.author.__typename)" -eq 'Bot' -or ("$Fleet".Trim() -and "$($_.author.login)" -eq "$Fleet".Trim())) -and
+            "$($_.body)".StartsWith('**auto-queue:** cleared at ') -and "$($_.body)".Contains($marker) -and $_.createdAt
+        } | Sort-Object { [datetime]$_.createdAt }) | Select-Object -Last 1
+    if (-not $note) { return $null }
+    $body = "$($note.body)"
+    $reason = if ($body -match "(?s)but not queued: (.*?) It's tried again on every run") { $Matches[1] } else { '(no reason in the note)' }
+    return @{ Reason = (Format-AlertText $reason); At = ([datetime]$note.createdAt).ToUniversalTime() }
+}
+
+# The seat a PR's work falls to, for a row: `mailbot.<seat>` from $PrSeat (PR number -> board Seat, or the
+# Owner line, as the seat tables read it), else `lead`.
+function Get-AlertOwner($Number, [hashtable] $PrSeat) {
+    if ($PrSeat -and $PrSeat.ContainsKey([int]$Number) -and "$($PrSeat[[int]$Number])") { return "mailbot.$($PrSeat[[int]$Number])" }
+    return 'lead'
+}
+
+# Whether a PR is parked: a draft, wip, hold or a $Held label.
+function Test-AlertParked($Pr, [string[]] $Held = @()) {
+    if ($Pr.isDraft) { return $true }
+    $labels = @($Pr.labels.nodes | ForEach-Object { "$($_.name)" })
+    return (@($labels | Where-Object { $_ -in @('wip', 'hold') + $Held }).Count -gt 0)
+}
+
+# QUEUE BLOCKED rows (#2128). $SweepRows: Get-SweepRows' rows (Cleared, Waiting); $PrSeat: see Get-AlertOwner.
+function Get-QueueBlockedRows($Data, $SweepRows, [datetime] $At, [hashtable] $PrSeat = @{}, [string] $Fleet = '', [string[]] $Held = @()) {
+    $rows = @()
+    $byNumber = @{}
+    foreach ($r in @($SweepRows)) { if ($r) { $byNumber[[int]$r.PR] = $r } }
+    foreach ($pr in @($Data.data.repository.pullRequests.nodes)) {
+        if (-not $pr) { continue }
+        $r = $byNumber[[int]$pr.number]
+        # Only a head nothing else holds back: waiting on its owner or on auto-queue (lead). One waiting on QA
+        # or CI is refused for that, which QA-STALL, TUNNEL-DOWN and the CI flags already cover.
+        if (-not $r -or -not $r.Cleared -or "$($r.Waiting)" -notin 'owner', 'lead') { continue }
+        if (Test-AlertParked $pr $Held) { continue }
+        $note = Get-QueueNote $pr $Fleet
+        if (-not $note) { continue }
+        # auto-queue tries on every run; a head still refused $QueueBlockedMinutes after its note is stuck.
+        $age = [int][Math]::Floor(($At - $note.At).TotalMinutes)
+        if ($age -lt $QueueBlockedMinutes) { continue }
+        $owner = Get-AlertOwner $pr.number $PrSeat
+        $short = "$($pr.headRefOid)".Substring(0, [Math]::Min(7, "$($pr.headRefOid)".Length))
+        $rows += New-AlertRow 'QUEUE BLOCKED' "#$($pr.number)" "cleared at $short, still not queued $age min after auto-queue's note; its first refusal of this head said: $($note.Reason) Owner: $owner; fix the cause, or say why it waits."
+    }
+    return $rows
+}
+
+# STAGE-WAIT rows (#2129), each for a stage no older row covers. $Existing: the alert rows so far (FINDINGS-
+# STALE, QUEUE BLOCKED), so a PR they name gets no second row; UNQUEUED is read from the sweep row's Flags.
+# Minutes are whole minutes down, so a stage a minute under its threshold has no row; a time in the future
+# (clock skew) gives no row. Only fleet PRs; drafts, wip, hold and $Held labels, queued PRs and PRs from
+# forks have none.
+function Get-StageWaitRows($Data, $SweepRows, [datetime] $At, [hashtable] $PrSeat = @{}, $Existing = @(), [string[]] $Held = @()) {
+    $rows = @()
+    $named = @{}
+    foreach ($e in @($Existing)) { if ($e -and "$($e.Ref)" -match '^#(\d+)$') { $named["$($e.Flag)|$($Matches[1])"] = $true } }
+    $byNumber = @{}
+    foreach ($pr in @($Data.data.repository.pullRequests.nodes)) { if ($pr) { $byNumber[[int]$pr.number] = $pr } }
+    $minutes = { param($since) if (-not $since) { return $null }; $m = ($At - ([datetime]$since).ToUniversalTime()).TotalMinutes; if ($m -lt 0) { return $null }; [int][Math]::Floor($m) }
+    $latest = { param([object[]] $times) @($times | Where-Object { $_ } | ForEach-Object { ([datetime]$_).ToUniversalTime() } | Sort-Object) | Select-Object -Last 1 }
+    foreach ($r in @($SweepRows)) {
+        if (-not $r) { continue }
+        $n = [int]$r.PR
+        $pr = $byNumber[$n]
+        if (-not $pr -or $pr.isCrossRepository -or (Test-AlertParked $pr $Held)) { continue }
+        # The fleet's pipeline stages: auto-queue and review take only fleet PRs.
+        if (@($pr.labels.nodes | ForEach-Object { "$($_.name)" }) -notcontains 'fleet') { continue }
+        $waiting = "$($r.Waiting)"
+        if ($waiting -eq 'queue') { continue }
+        $dev = Get-AlertOwner $n $PrSeat
+        if ($waiting -eq 'review') {
+            # FINDINGS-STALE names the owner for unresolved threads newer than the push: one row, not a second
+            # naming review. Findings answered without a push (findings.ps1 -Answered) are review's turn even
+            # with the threads still open, so that row stays.
+            if ($named.ContainsKey("FINDINGS-STALE|$n") -and -not $r.ReviewAnsweredAt) { continue }
+            # Review's turn from the latest of turning ready, the head's green ci-ok and findings answered without
+            # a push (a push resets the first two).
+            $since = & $latest @($r.ReadyAt, $r.GreenAt, $r.PushedAt, $r.ReviewAnsweredAt)
+            $m = & $minutes $since
+            if ($null -eq $m -or $m -lt $StageWaitReviewMinutes) { continue }
+            $from = if ($r.ReviewAnsweredAt -and $since -eq ([datetime]$r.ReviewAnsweredAt).ToUniversalTime()) { ' since its findings were answered' }
+                elseif ("$($r.ReadySource)" -eq 'opened' -and $r.ReadyAt -and $since -eq ([datetime]$r.ReadyAt).ToUniversalTime()) { ' (since opened)' } else { '' }
+            $rows += New-AlertRow 'STAGE-WAIT' "#$n" "review: waiting $m min$from with no clearance or findings on the head. Owner: mailbot.review; review it."
+        } elseif ($r.Cleared -and $r.ClearedAt -and $waiting -in 'owner', 'CI', 'lead') {
+            if ("$($r.Flags)" -match '\bUNQUEUED\b' -or $named.ContainsKey("QUEUE BLOCKED|$n")) { continue }
+            $m = & $minutes (& $latest @($r.ClearedAt, $r.PushedAt))
+            if ($null -eq $m -or $m -lt $StageWaitQueueMinutes) { continue }
+            $owner = switch ($waiting) { 'owner' { $dev } 'CI' { 'ci' } default { 'lead (auto-queue)' } }
+            $rows += New-AlertRow 'STAGE-WAIT' "#$n" "queue: cleared $m min ago, not queued (waiting on $waiting). Owner: $owner; queue it or say why not."
+        } elseif ($waiting -in 'owner (findings)', 'owner (QA findings)' -and $r.FindingsAt) {
+            if ($named.ContainsKey("FINDINGS-STALE|$n")) { continue }
+            # Findings set before the head was pushed aren't the head's (a stale status): no row.
+            if ($r.PushedAt -and ([datetime]$r.FindingsAt).ToUniversalTime() -le ([datetime]$r.PushedAt).ToUniversalTime()) { continue }
+            $m = & $minutes $r.FindingsAt
+            if ($null -eq $m -or $m -lt $StageWaitPushMinutes) { continue }
+            $whose = if ($waiting -eq 'owner (QA findings)') { "QA's" } else { "review's" }
+            $rows += New-AlertRow 'STAGE-WAIT' "#$n" "push: $whose findings $m min old with no push since. Owner: $dev; push the fixes."
+        }
     }
     return $rows
 }

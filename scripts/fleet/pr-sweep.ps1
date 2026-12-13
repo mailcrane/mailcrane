@@ -31,6 +31,12 @@ activity, while waiting on someone), READY-TO-QUEUE, and UNQUEUED (ready to queu
 not in the merge queue: a stuck auto-queue or a lapsed app token; #951, rule 120)
 (cleared at the head, green, QA done or not needed, not queued).
 
+In the ALERTS table (sweep-alerts.ps1), each failing the sweep and in `-Out json`'s `alerts`: QUEUE BLOCKED
+(#2128: a cleared head auto-queue refused, with the reason from its note on that head, the owner and the
+note's age) and STAGE-WAIT (#2129: a fleet PR waiting too long for the seat that owns its next step: review
+90 min, queue 60 min, push after findings 120 min; one row per PR, none where UNQUEUED, QUEUE BLOCKED or
+FINDINGS-STALE already names it).
+
 Two more tables (#738): IDLE SEATS, the seats with nothing on GitHub showing them at work (rule 114,
 #929): no board item In progress or In review (QA: in QA), no push to one of their PRs in the last 20
 minutes, and no open PR waiting on them. A PR's seat is its board item's Seat field. Each idle row says
@@ -124,7 +130,11 @@ It also skips board-tasks.ps1 -Apply (#1205), which marks Synapse board tasks do
 .PARAMETER NoDisk
 Don't run disk-watch.ps1 (#1067). Without it, a table sweep on this machine checks the free space on the
 .worktrees drive: under 50 GB a DISK LOW row (a flag), under 30 GB it also starts disk-sweep -Apply through
-heavy.ps1 by itself, and under 10 GB a DISK CRITICAL line for the lead to pass to the maintainer.
+heavy.ps1 by itself, and under 10 GB a DISK CRITICAL line for the lead to pass to the maintainer. With -Report the same check runs
+after the report (#1525), or one line "disk watch skipped (<reason>)" says why not (-NoDisk, -Json, CI).
+
+.PARAMETER DiskStateFile
+For the tests: disk-watch.ps1's -StateFile, so a test never reads or writes the real state in .worktrees.
 
 .PARAMETER DiskFreeGB
 For the tests: the free space disk-watch.ps1 assumes, in GB. Giving it runs the disk check with -Json too.
@@ -186,6 +196,8 @@ param(
     # Skip the disk check (disk-watch.ps1, #1067). It's skipped anyway with -Json, -Out json and in CI.
     [switch] $NoDisk,
     [double] $DiskFreeGB = -1,
+    # For the tests: disk-watch.ps1's state file (-StateFile), so a test never touches the real one in .worktrees.
+    [string] $DiskStateFile = '',
     # Skip the memory check (#1971). It's skipped anyway with -Json, -Out json and in CI.
     [switch] $NoMemory,
     [double] $MemoryFreeMB = -1,
@@ -229,16 +241,20 @@ query($o: String!, $n: String!, $sq: String!) {
   repository(owner: $o, name: $n) {
     pullRequests(states: OPEN, first: 100, orderBy: {field: CREATED_AT, direction: ASC}) {
       nodes {
-        number title body isDraft headRefOid baseRefName mergeable mergeStateStatus updatedAt createdAt
+        number title body isDraft isCrossRepository headRefOid baseRefName mergeable mergeStateStatus updatedAt createdAt
         author { login } editor { login }
+        # auto-queue's note on the head, for QUEUE BLOCKED (#2128): the reason a cleared head wasn't queued.
+        comments(last: 30) { nodes { createdAt body author { __typename login } } }
         labels(first: 30) { nodes { name } }
         files(first: 100) { nodes { path changeType } }
         mergeQueueEntry { state position }
         # Unresolved threads' newest comment, for FINDINGS-STALE (#2012).
         reviewThreads(first: 50) { nodes { isResolved comments(last: 10) { nodes { createdAt body } } } }
-        timelineItems(last: 20, itemTypes: [REMOVED_FROM_MERGE_QUEUE_EVENT, ADDED_TO_MERGE_QUEUE_EVENT, HEAD_REF_FORCE_PUSHED_EVENT, PULL_REQUEST_COMMIT]) {
+        timelineItems(last: 20, itemTypes: [REMOVED_FROM_MERGE_QUEUE_EVENT, ADDED_TO_MERGE_QUEUE_EVENT, HEAD_REF_FORCE_PUSHED_EVENT, PULL_REQUEST_COMMIT, READY_FOR_REVIEW_EVENT]) {
           nodes {
             __typename
+            # When a draft turned ready, for STAGE-WAIT review (#2129).
+            ... on ReadyForReviewEvent { createdAt }
             ... on RemovedFromMergeQueueEvent { createdAt reason }
             ... on AddedToMergeQueueEvent { createdAt }
             ... on HeadRefForcePushedEvent { createdAt }
@@ -411,8 +427,9 @@ function Get-PushTime($Pr) {
 $QaStallMinutes = 20
 $UnqueuedMinutes = 10
 # $FindingsOf and $QaFindingsOf (#1822) answer review's or QA's findings on a PR's head (Get-ReviewFindings,
-# Get-QaFindingsState, or a fixture's), or $null; QA's may answer @{ AnsweredAt } for findings answered without
-# a push, which restarts the QA-STALL clock. Each is asked only for a PR it decides: ready, green and not cleared
+# Get-QaFindingsState, or a fixture's), or $null; either may answer @{ AnsweredAt } for findings answered
+# without a push (findings.ps1 -Answered), which hands the PR back (restarting the QA-STALL clock, and STAGE-WAIT
+# review's, #2129). Each is asked only for a PR it decides: ready, green and not cleared
 # (review's), or cleared without a QA pass (QA's), so a draft, red, queued or cleared PR costs no call.
 function Get-SweepRows($Data, [datetime] $At, [scriptblock] $ClearedOf, [scriptblock] $QaOf = $null,
         [scriptblock] $FindingsOf = $null, [scriptblock] $QaFindingsOf = $null) {
@@ -491,6 +508,7 @@ function Get-SweepRows($Data, [datetime] $At, [scriptblock] $ClearedOf, [scriptb
         $qaPassed = [bool]$qa
         # When QA's findings on this head were answered without a push (set below, for a PR waiting on QA).
         $qaAnsweredAt = $null
+        $reviewAnsweredAt = $null
         $qaAt = if ($qa -is [datetime]) { $qa.ToUniversalTime() } elseif ($qa -is [hashtable] -and $qa.At) { ([datetime]$qa.At).ToUniversalTime() } else { $null }
         $qaDone = -not $android -or $qaPassed
         $wip = $labels -contains 'wip' -or $labels -contains 'hold'
@@ -502,8 +520,10 @@ function Get-SweepRows($Data, [datetime] $At, [scriptblock] $ClearedOf, [scriptb
             elseif ($pr.isDraft) { 'owner (draft)' }
             elseif (-not $cleared) {
                 # Review's findings on this head: the owner's turn until a push leaves them behind, or a clearance.
+                # Answered without a push (findings.ps1 -Answered): review's turn again from that time.
                 $findings = if ($FindingsOf) { & $FindingsOf $pr } else { $null }
-                if ($findings) { 'owner (findings)' } else { 'review' }
+                $answeredAt = if ($findings -is [hashtable] -and $findings.AnsweredAt) { ([datetime]$findings.AnsweredAt).ToUniversalTime() } else { $null }
+                if ($findings -and -not $answeredAt) { 'owner (findings)' } else { $reviewAnsweredAt = $answeredAt; 'review' }
             }
             elseif (-not $qaDone) {
                 # QA's findings on this head (qa-pass.ps1 -Fail): the owner's turn, not QA's, so no QA-STALL.
@@ -540,6 +560,13 @@ function Get-SweepRows($Data, [datetime] $At, [scriptblock] $ClearedOf, [scriptb
         $idle = [int]($At - ([datetime]$pr.updatedAt).ToUniversalTime()).TotalMinutes
         if ($idle -gt 60 -and $waiting -notin 'queue', 'owner (wip)') { $flags += 'IDLE' }
 
+        # For the STAGE-WAIT rows (#2129): when it turned ready (the newest ReadyForReviewEvent, or when it was
+        # opened when the timeline no longer holds one), and when the findings it waits on were set.
+        $readyEvent = @($pr.timelineItems.nodes) | Where-Object { $_ -and $_.__typename -eq 'ReadyForReviewEvent' -and $_.createdAt } |
+                ForEach-Object { ([datetime]$_.createdAt).ToUniversalTime() } | Sort-Object | Select-Object -Last 1
+        $readyAt = if ($readyEvent) { $readyEvent } elseif ($pr.createdAt) { ([datetime]$pr.createdAt).ToUniversalTime() } else { $null }
+        $findingsAt = if ($waiting -in 'owner (findings)', 'owner (QA findings)' -and $findings -is [hashtable] -and $findings.At) { ([datetime]$findings.At).ToUniversalTime() } else { $null }
+
         if ($cleared) { $notes += 'cleared' }
         if ($android) { $notes += if ($qaDone) { 'QA passed' } else { 'needs QA' } }
         if ($findings -is [hashtable] -and "$($findings.Description)") { $notes += "$($findings.Description)" }
@@ -560,6 +587,13 @@ function Get-SweepRows($Data, [datetime] $At, [scriptblock] $ClearedOf, [scriptb
             PushedAt = $pushedAt
             # 'push' for a real push time, 'commit' when only the commit time is known (#1822).
             PushSource = if ($push) { $push.Kind } else { $null }
+            # Not in the table; for QUEUE BLOCKED and STAGE-WAIT (#2128, #2129).
+            ClearedAt = $clearedAt
+            GreenAt = $greenAt
+            ReadyAt = $readyAt
+            ReadySource = if ($readyEvent) { 'ready' } elseif ($readyAt) { 'opened' } else { $null }
+            FindingsAt = $findingsAt
+            ReviewAnsweredAt = $reviewAnsweredAt
         }
     }
     return , $rows
@@ -1082,7 +1116,7 @@ function Get-MigrationClashes($Data) {
 . (Join-Path $PSScriptRoot 'review-clearance.ps1')
 . (Join-Path $PSScriptRoot 'board-route.ps1')
 . (Join-Path $PSScriptRoot 'sweep-flaky.ps1')
-. (Join-Path $PSScriptRoot 'sweep-alerts.ps1')   # NIGHTLY-FAILED, FLAKY-UNSPECCED, FINDINGS-STALE, TUNNEL-DOWN (#2012)
+. (Join-Path $PSScriptRoot 'sweep-alerts.ps1')   # NIGHTLY-FAILED, FLAKY-UNSPECCED, FINDINGS-STALE, TUNNEL-DOWN (#2012), QUEUE BLOCKED (#2128), STAGE-WAIT (#2129)
 
 if ($env:PR_SWEEP_LIB) { return }
 
@@ -1152,13 +1186,16 @@ $qaOf = if ($Json) {
 } else {
     { param($pr) $list = & $statusesOf $pr.headRefOid; Get-QaPass $Repo $pr.headRefOid $account -Statuses $list }.GetNewClosure()
 }
-# Review's and QA's findings on the head (#1822): a fixture's findingsAt / findingsAtHead (qaFindingsAt /
+# Review's and QA's findings on the head (#1822): a fixture's findingsAt / findingsAtHead (findingsAnsweredAt
+# for review's answered without a push; qaFindingsAt /
 # qaFindingsAtHead, or qaFindingsAnsweredAt for QA's answered without a push), or the fleet account's
 # statuses, asked only for the PRs it decides.
 $findingsOf = if ($Json) {
-    { param($pr) if ($pr.findingsAt) { @{ At = [datetime]$pr.findingsAt; Description = "$($pr.findingsDescription)" } } else { [bool]$pr.findingsAtHead } }
+    { param($pr) if ($pr.findingsAt) { @{ At = [datetime]$pr.findingsAt; Description = "$($pr.findingsDescription)" } }
+        elseif ($pr.findingsAnsweredAt) { @{ AnsweredAt = [datetime]$pr.findingsAnsweredAt } } else { [bool]$pr.findingsAtHead } }
 } else {
-    { param($pr) $list = & $statusesOf $pr.headRefOid; Get-ReviewFindings $Repo $pr.headRefOid $account -Statuses $list }.GetNewClosure()
+    # The state, not just open findings: answered ones (@{ AnsweredAt }) date review's turn (#2129).
+    { param($pr) $list = & $statusesOf $pr.headRefOid; Get-FindingsState $Repo $pr.headRefOid $account $ReviewFindingsContext $ReviewStatusContext -Statuses $list }.GetNewClosure()
 }
 $qaFindingsOf = if ($Json) {
     { param($pr) if ($pr.qaFindingsAt) { @{ At = [datetime]$pr.qaFindingsAt; Description = "$($pr.qaFindingsDescription)" } }
@@ -1289,6 +1326,15 @@ if ($alertIn -or (-not $NoAlerts -and -not $Report -and -not $Json -and -not $en
     $alerts += @(Get-TunnelRows $rows $tunnel $alertNow)
 }
 $alerts += @(Get-FindingsStaleRows $data $alertNow $NotNow)
+# QUEUE BLOCKED (#2128) and STAGE-WAIT (#2129), from data already read: no further call per PR (rule 128).
+# The owner is the PR's seat as the seat tables read it: the board Seat, or the Owner line (alone with -NoBoard).
+$alertPrSeat = if ($signals -and $signals.PrSeat) { $signals.PrSeat } else {
+    $ps = @{}
+    foreach ($pr in @($data.data.repository.pullRequests.nodes)) { if ($pr) { $s = Get-PrSeat $pr @{} $fleetLogin; if ($s) { $ps[[int]$pr.number] = $s } } }
+    $ps
+}
+$alerts += @(Get-QueueBlockedRows $data $rows $alertNow $alertPrSeat $fleetLogin $NotNow)
+$alerts += @(Get-StageWaitRows $data $rows $alertNow $alertPrSeat $alerts $NotNow)
 
 # FLAKY rows (#1951): a failed test that passed on a re-run of the same head. A fixture supplies flakyRuns,
 # flakyJobs, flakyLogs and flakyIssues and makes no call; a table sweep on this machine reads
@@ -1323,6 +1369,49 @@ if ($flakyFixture -or $flakyLive) {
 }
 $flakyFlagged = @($flaky | Where-Object { $_.flagged })
 
+# The Synapse bus (#883) and the disk (#1067) are checked by the table sweep and by -Report (#1525), through these.
+$busDown = $false
+$diskLow = $false
+# Up, restarted (post the alert line it prints), or down.
+function Invoke-BusWatch([switch] $SayWhenSkipped) {
+    if ($NoBus -or $Json -or $env:GITHUB_ACTIONS) {
+        if ($SayWhenSkipped) { Write-Output ('bus watch skipped (' + $(if ($NoBus) { '-NoBus' } elseif ($env:GITHUB_ACTIONS) { 'CI' } else { '-Json' }) + ')') }
+    } else {
+        $busOut = & (Get-Process -Id $PID).Path -NoProfile -ExecutionPolicy Bypass -File (Join-Path $PSScriptRoot 'bus-watchdog.ps1')
+        $busCode = $LASTEXITCODE
+        $busOut | ForEach-Object { Write-Output $_ }
+        $script:busDown = $busCode -ne 0
+        # Board tasks (#1205): done for a merged PR or closed issue, the owner told once. Lines show only what changed or
+        # what it left (a PR closed unmerged, its issue open). Never with the bus down; a failure is one line.
+        if (-not $script:busDown) {
+            $btOut = & (Get-Process -Id $PID).Path -NoProfile -ExecutionPolicy Bypass -File (Join-Path $PSScriptRoot 'board-tasks.ps1') -Apply
+            $btOut | ForEach-Object { Write-Output $_ }
+        }
+    }
+}
+# DISK LOW under 50 GB, a sweep started by itself under 30 GB, DISK CRITICAL under 10 GB. With -SayWhenSkipped (-Report), a
+# skipped check says so in one line instead of saying nothing.
+function Invoke-DiskWatch([switch] $SayWhenSkipped) {
+    # -DiskFreeGB (the tests) runs it anywhere, CI included; otherwise only a table sweep on this machine.
+    $skip = $null
+    if ($NoDisk) { $skip = '-NoDisk' }
+    elseif ($DiskFreeGB -lt 0) {
+        if ($env:GITHUB_ACTIONS) { $skip = 'CI' }
+        elseif ($Json) { $skip = '-Json' }
+        elseif ($Out -ne 'table') { $skip = "-Out $Out" }
+    }
+    if ($skip) {
+        if ($SayWhenSkipped) { Write-Output "disk watch skipped ($skip)" }
+        return
+    }
+    $diskArgs = @(if ($DiskFreeGB -ge 0) { '-FreeGB', "$DiskFreeGB" }; if ($DiskStateFile) { '-StateFile', $DiskStateFile })
+    $diskOut = & (Get-Process -Id $PID).Path -NoProfile -ExecutionPolicy Bypass -File (Join-Path $PSScriptRoot 'disk-watch.ps1') @diskArgs
+    $diskCode = $LASTEXITCODE
+    $diskOut | ForEach-Object { Write-Output $_ }
+    # 10 is low; any other failure is the check itself breaking, shown as such rather than as a silent flag.
+    if ($diskCode -eq 10) { $script:diskLow = $true }
+    elseif ($diskCode -ne 0) { Write-Output "DISK CHECK ERROR: disk-watch.ps1 exited $diskCode; run it by hand to see why."; $script:diskLow = $true }
+}
 if ($Report) {
     # UTF-8 out: the arrows and marks would reach gh garbled in the console's code page.
     try { [Console]::OutputEncoding = New-Object Text.UTF8Encoding $false } catch { }
@@ -1451,11 +1540,15 @@ if ($Report) {
     }
     # A relative -ReportDir is resolved against PowerShell's location, not .NET's current directory (they differ after cd).
     if ($ReportDir) { $ReportDir = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($ReportDir) }
+    # The bus and the disk (#1525): checked on every report run too, so hours of report-only sweeps can't let the disk fill up. Their lines
+    # come after the report, so the report's own format (#1069) is unchanged at the top; a check that throws becomes one ERROR line, and the exit code stays the report's (0, or 3 for nothing new): the lines are the signal.
+    $hostLines = @(try { Invoke-BusWatch -SayWhenSkipped } catch { "BUS CHECK ERROR: $($_.Exception.Message)" }; try { Invoke-DiskWatch -SayWhenSkipped } catch { "DISK CHECK ERROR: $($_.Exception.Message)" })
     # News is anything since the last report of either edition, so an hourly doesn't repeat the daily's.
     if ($Edition -eq 'hourly' -and -not (Test-OwnerNews $figures $previousAny)) {
         # Remove the last run's files, so nothing that reads the folder posts them again.
         if ($ReportDir) { foreach ($f in 'owner-report-discord.txt', 'owner-report-data.txt', 'owner-report-merged.txt') { Remove-Item -LiteralPath (Join-Path $ReportDir $f) -Force -ErrorAction SilentlyContinue } }
         Write-Output "pr-sweep: nothing new since $(Format-OwnerTime $windowStart 'HH:mm') UTC: no report to post."
+        $hostLines | Write-Output
         exit 3
     }
     $reportLines = Format-OwnerReport $Edition $windowStart $windowEnd $figures $previous
@@ -1470,9 +1563,11 @@ if ($Report) {
         $mergedFile = Join-Path $ReportDir 'owner-report-merged.txt'
         [IO.File]::WriteAllText($mergedFile, $split.Merged, $utf8)
         Write-Output "pr-sweep: owner report written: $discordFile ($($split.Parts.Count) message(s), $(@($split.Parts | ForEach-Object { $_.Length }) -join ' + ') characters); $dataFile ($($split.Data.Length) characters); $mergedFile (for the lead, not posted)."
+        $hostLines | Write-Output
         exit 0
     }
     $reportLines | Write-Output
+    $hostLines | Write-Output
     exit 0
 }
 
@@ -1545,32 +1640,8 @@ if ($decisions.Count -gt 0) {
     $decisions | Format-Table -AutoSize -Wrap Item, Age, Seat, Title, Flag | Out-String -Width 220 | Write-Output
     $decisions | Where-Object { $_.Alert } | ForEach-Object { Write-Output $_.Alert }
 }
-# The Synapse bus (#883): up, restarted (post the alert line it prints), or down.
-$busDown = $false
-if (-not $NoBus -and -not $Json -and -not $env:GITHUB_ACTIONS) {
-    $busOut = & (Get-Process -Id $PID).Path -NoProfile -ExecutionPolicy Bypass -File (Join-Path $PSScriptRoot 'bus-watchdog.ps1')
-    $busCode = $LASTEXITCODE
-    $busOut | ForEach-Object { Write-Output $_ }
-    $busDown = $busCode -ne 0
-    # Board tasks (#1205): done for a merged PR or closed issue, the owner told once. Lines show only what changed or
-    # what it left (a PR closed unmerged, its issue open). Never with the bus down; a failure is one line.
-    if (-not $busDown) {
-        $btOut = & (Get-Process -Id $PID).Path -NoProfile -ExecutionPolicy Bypass -File (Join-Path $PSScriptRoot 'board-tasks.ps1') -Apply
-        $btOut | ForEach-Object { Write-Output $_ }
-    }
-}
-# The disk (#1067): DISK LOW under 50 GB, a sweep started by itself under 30 GB, DISK CRITICAL under 10 GB.
-$diskLow = $false
-# -DiskFreeGB (the tests) runs it anywhere, CI included; otherwise only a table sweep on this machine.
-if (-not $NoDisk -and ($DiskFreeGB -ge 0 -or (-not $Json -and $Out -eq 'table' -and -not $env:GITHUB_ACTIONS))) {
-    $diskArgs = @(if ($DiskFreeGB -ge 0) { '-FreeGB', "$DiskFreeGB" })
-    $diskOut = & (Get-Process -Id $PID).Path -NoProfile -ExecutionPolicy Bypass -File (Join-Path $PSScriptRoot 'disk-watch.ps1') @diskArgs
-    $diskCode = $LASTEXITCODE
-    $diskOut | ForEach-Object { Write-Output $_ }
-    # 10 is low; any other failure is the check itself breaking, shown as such rather than as a silent flag.
-    if ($diskCode -eq 10) { $diskLow = $true }
-    elseif ($diskCode -ne 0) { Write-Output "DISK CHECK ERROR: disk-watch.ps1 exited $diskCode; run it by hand to see why."; $diskLow = $true }
-}
+Invoke-BusWatch
+Invoke-DiskWatch
 # Memory (#1971, #2066): MEMORY LOW under 2.5 GB available, with what uses the most. -MemoryFreeMB (the tests) runs it
 # anywhere; otherwise only a table sweep on this machine. No reading, no row.
 $memoryLow = $false
@@ -1626,7 +1697,7 @@ if (-not $NoHeavy -and ($HeavyLockFile -or $SeatStatusFile -or (-not $Json -and 
     $jobLock = if ($HeavyLockFile) { $HeavyLockFile } elseif ($env:MAILCRANE_HEAVY_LOCK_FILE) { $env:MAILCRANE_HEAVY_LOCK_FILE } else { Join-Path $env:LOCALAPPDATA 'mailcrane\heavy.lock' }
     try {
         $stalled = Get-StalledWaits @(Get-HeavyJobRecords $jobLock) (Read-SeatStatuses $SeatStatusFile) $Now.ToUniversalTime() {
-            param($r) Test-HeavyJobAlive ([int]$r.pid) ([long]$r.pidStart)
+            param($r) Test-HeavyJobAlive ([int]$r.pid) ([long]$r.pidStart) $r.endedTicks
         }
     } catch {
         $stalledError = $true
