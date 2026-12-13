@@ -216,11 +216,29 @@ struct Running {
     /// so with `BackgroundDownloadEnded` (#2052), so a caller that hears
     /// the event never still sees the download running.
     ended: Arc<AtomicBool>,
+    /// Earlier runs of the account this one replaced while they were still
+    /// saying they ended (#2052 self-review): tracked until they finish,
+    /// so [`Prefetcher::wait`] and [`Prefetcher::stop_account`] never let
+    /// go of a thread still calling into the app.
+    ending: Vec<JoinHandle<()>>,
 }
 
 impl Running {
     fn downloading(&self) -> bool {
         !self.ended.load(Ordering::SeqCst) && !self.thread.is_finished()
+    }
+
+    /// Whether this run and every earlier one it replaced have finished.
+    fn finished(&self) -> bool {
+        self.thread.is_finished() && self.ending.iter().all(JoinHandle::is_finished)
+    }
+
+    /// Joins this run and the earlier ones it replaced.
+    fn join(self) {
+        for thread in self.ending {
+            let _ = thread.join();
+        }
+        let _ = self.thread.join();
     }
 }
 
@@ -362,12 +380,24 @@ impl Prefetcher {
                 });
             });
         if let Ok(thread) = spawned {
+            // The run replaced, if any, stays tracked until it finishes.
+            let mut ending = Vec::new();
+            if let Some(old) = running.remove(&account) {
+                ending.extend(old.ending);
+                ending.push(old.thread);
+            }
+            let (finished, ending): (Vec<_>, Vec<_>) =
+                ending.into_iter().partition(JoinHandle::is_finished);
+            for thread in finished {
+                let _ = thread.join();
+            }
             running.insert(
                 account,
                 Running {
                     thread,
                     cancel,
                     ended,
+                    ending,
                 },
             );
         }
@@ -387,9 +417,9 @@ impl Prefetcher {
                     return true;
                 };
                 left.cancel.store(true, Ordering::SeqCst);
-                if left.thread.is_finished() {
+                if left.finished() {
                     if let Some(left) = running.remove(&account.0) {
-                        let _ = left.thread.join();
+                        left.join();
                     }
                     return true;
                 }
@@ -420,7 +450,7 @@ impl Prefetcher {
                 .lock()
                 .unwrap_or_else(|p| p.into_inner())
                 .values()
-                .any(|r| !r.thread.is_finished());
+                .any(|r| !r.finished());
             if !busy {
                 return true;
             }

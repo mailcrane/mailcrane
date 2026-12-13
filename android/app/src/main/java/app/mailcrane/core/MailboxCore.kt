@@ -121,12 +121,13 @@ interface MailboxCore {
 
     /**
      * How many messages a search for [query] looks at without their text, as their text was never downloaded
-     * (#2052): those of account [accountId], or of every account with null. 0 for a query without a word or phrase,
-     * and when it can't be read (only a hint).
+     * (#2052): those of account [accountId], or of every account with null, and of folder [folderId] alone when not
+     * null. 0 for a query without a word or phrase, and when it can't be read (only a hint).
      */
     suspend fun unsearchedTextCount(
         accountId: Long?,
         query: String,
+        folderId: Long? = null,
     ): Int = 0
 
     /**
@@ -655,9 +656,10 @@ class UniffiMailboxCore(
     override suspend fun unsearchedTextCount(
         accountId: Long?,
         query: String,
+        folderId: Long?,
     ): Int =
         withContext(io) {
-            minOf(searchUnsearchedCount(dbPath, accountId, null, query), Int.MAX_VALUE.toUInt()).toInt()
+            minOf(searchUnsearchedCount(dbPath, accountId, folderId, query), Int.MAX_VALUE.toUInt()).toInt()
         }
 
     override suspend fun searchMayAskServer(): Boolean = withContext(io) { engine.searchMayAskServer() }

@@ -200,6 +200,9 @@ private class FakeSearch : MailboxCore {
     var unsearched = mapOf<String, Int>()
     var unsearchedOtherwise = 1
 
+    /** When set, the count for one folder (the one the server is asked about); otherwise as for the account. */
+    var unsearchedInFolder: Int? = null
+
     /** The accounts the unsearched count was asked for: null for every account. */
     val unsearchedAsked = mutableListOf<Long?>()
 
@@ -212,8 +215,10 @@ private class FakeSearch : MailboxCore {
     override suspend fun unsearchedTextCount(
         accountId: Long?,
         query: String,
+        folderId: Long?,
     ): Int {
         unsearchedAsked += accountId
+        if (folderId != null) unsearchedInFolder?.let { return it }
         return unsearched[query] ?: unsearchedOtherwise
     }
 
@@ -1056,6 +1061,7 @@ class SearchViewModelTest {
             val name: String,
             val local: List<MessageSummary> = emptyList(),
             val unsearched: Int = 3,
+            val inFolder: Int? = null,
             val mayAsk: Boolean = true,
             val imap: Boolean = true,
             val folder: Long = 7,
@@ -1066,6 +1072,7 @@ class SearchViewModelTest {
                 Case("nothing found, text unsearched, network allowed", asks = true),
                 Case("results already found here", local = listOf(summary(1)), asks = false),
                 Case("every text searched", unsearched = 0, asks = false),
+                Case("unsearched text only in other folders", inFolder = 0, asks = false),
                 Case("metered network under Unmetered only", mayAsk = false, asks = false),
                 Case("a JMAP or local account", imap = false, asks = false),
                 Case("All inboxes", folder = UNIFIED_FOLDER_ID, asks = false),
@@ -1076,6 +1083,7 @@ class SearchViewModelTest {
                     local = mapOf("okapi" to case.local)
                     everywhere = mapOf("okapi" to case.local)
                     unsearched = mapOf("okapi" to case.unsearched)
+                    unsearchedInFolder = case.inFolder
                     mayAskServer = case.mayAsk
                     imap = case.imap
                 }
@@ -1126,6 +1134,30 @@ class SearchViewModelTest {
         vm.submit()
         scheduler.runCurrent()
         assertEquals(1, core.serverAsked)
+    }
+
+    @Test
+    fun theSearchKeyAsksOnceEvenWhenTheServerWasNotAsked() {
+        // #2052 self-review: the folder left out (asked = false), so serverSearched stays false; the key still
+        // doesn't ask again for the query, and a new query may.
+        val core =
+            FakeSearch().apply {
+                local = mapOf("okapi" to emptyList(), "okapi2" to emptyList())
+                asked = false
+            }
+        val vm = SearchViewModel(core, FakeAppSettings(), 1, 7)
+        vm.onQueryChange("okapi")
+        vm.submit()
+        scheduler.runCurrent()
+        assertEquals(1, core.serverAsked)
+        assertFalse(vm.state.value.serverSearched)
+        vm.submit()
+        scheduler.runCurrent()
+        assertEquals(1, core.serverAsked)
+        vm.onQueryChange("okapi2")
+        vm.submit()
+        scheduler.runCurrent()
+        assertEquals(2, core.serverAsked)
     }
 
     @Test

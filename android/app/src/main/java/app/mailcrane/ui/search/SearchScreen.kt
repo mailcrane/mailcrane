@@ -157,6 +157,11 @@ data class SearchState(
      */
     val serverSearched: Boolean = false,
     /**
+     * The search key already asked the server about this [query] by itself (#2052 self-review), whatever it answered:
+     * it doesn't again; Search the server still does. A new query starts without it.
+     */
+    val serverAutoAsked: Boolean = false,
+    /**
      * Every server match for this [query] (#1339), kept while change events search again; [results] shows those
      * that still pass its filters and aren't another copy of a local result (#1339 review).
      */
@@ -201,7 +206,7 @@ private fun SearchState.withQuery(query: String): SearchState =
     if (query.trim() == this.query.trim()) {
         copy(query = query)
     } else {
-        copy(query = query, serverSearched = false, serverIds = emptyList())
+        copy(query = query, serverSearched = false, serverAutoAsked = false, serverIds = emptyList())
     }
 
 /** How long after the last change event shown results are searched again (#1026). */
@@ -393,8 +398,10 @@ class SearchViewModel
                     // The Unified Inbox is no one folder to ask the server about, nor is a JMAP or local account's
                     // folder (#1339 review).
                     if (everyAccount || !_state.value.canSearchServer) return@launch
-                    if (!fromButton && !asksUnasked(query)) return@launch
-                    _state.update { it.copy(searchingServer = true) }
+                    if (!fromButton && !asksUnasked(query, folder)) return@launch
+                    _state.update {
+                        it.copy(searchingServer = true, serverAutoAsked = it.serverAutoAsked || !fromButton)
+                    }
                     val found =
                         try {
                             core.searchServer(folder, query)
@@ -455,16 +462,21 @@ class SearchViewModel
         }
 
         /**
-         * Whether the search key asks the server about [query] without a tap (#2052): only when this phone found no
-         * message for it, some messages it looked at have text never downloaded, and the network is one the
-         * "Download messages in the background" setting allows (the core decides). Otherwise the line under the
-         * results offers Search the server. Once the server answered for the query, the search key doesn't ask it
-         * again; the button still does.
+         * Whether the search key asks the server about [query] in [folder] without a tap (#2052): only when this
+         * phone found no message for it, some messages of that folder, the one the server is asked about, have text
+         * never downloaded, and the network is one the "Download messages in the background" setting allows (the
+         * core decides). Otherwise the line under the results offers Search the server. Once the search key asked
+         * for the query, or the server answered it, the key doesn't ask again; the button still does.
          */
-        private suspend fun asksUnasked(query: String): Boolean {
+        private suspend fun asksUnasked(
+            query: String,
+            folder: Long,
+        ): Boolean {
             val now = _state.value
-            if (now.query.trim() != query || now.resultsQuery != query || now.serverSearched) return false
+            if (now.query.trim() != query || now.resultsQuery != query) return false
+            if (now.serverSearched || now.serverAutoAsked) return false
             if (now.results?.isEmpty() != true || now.unsearched <= 0) return false
+            if (core.unsearchedTextCount(accountId, query, folder) <= 0) return false
             return core.searchMayAskServer()
         }
 
