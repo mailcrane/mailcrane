@@ -170,6 +170,13 @@ try {
     New-Pr 7 $h7 -Body 'No issue: a refactor'
     $r = Invoke-Gate $ref7
     Check ($r.Code -eq 0) "a PR with no closing keyword is untouched (exit $($r.Code): $($r.Out))"
+    New-Pr 7 $h7 -Body "Closes #50`n`n## Notes`nfixes #51" -Labels @() -Author 'the-maintainer'
+    $r = Invoke-Gate $ref7
+    Check ($r.Code -eq 0) "a person's unlabelled PR isn't checked for closing references (exit $($r.Code): $($r.Out))"
+    New-Pr 7 $h7 -Body "Closes #50`n`n## Notes`nfixes #51" -Labels @() -Author 'fleet-account'
+    Set-Statuses $h7 @('mailbot-review/cleared')
+    $r = Invoke-Gate $ref7
+    Check ($r.Code -ne 0 -and $r.Out -match '#7: its merge would also close #51') "the fleet account's PR without the label is checked (exit $($r.Code): $($r.Out))"
     # An unreadable body (the key missing from the answer) fails closed.
     Set-Fake 'pr-7.json' ('{"headRefOid":"' + $h7 + '","author":{"login":"fleet-account"},"labels":[{"name":"fleet"}],"files":[]}')
     $r = Invoke-Gate $ref7

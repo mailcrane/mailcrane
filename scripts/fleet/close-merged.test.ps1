@@ -101,15 +101,21 @@ try {
     # #1650: a closing keyword in the notes, below the opening section, names no issue the PR may close: #1 closes,
     # #2 is refused with no close-issue.ps1 call, and "closes #3" under a heading too. A bare issue in a
     # "Closes #4, closes #5" run at the top is named.
-    Write-Pulls 'eeeeeee' @(@{ number = 12; merged_at = '2026-11-29T10:00:00Z'
+    Write-Pulls '1111111' @(@{ number = 12; merged_at = '2026-11-29T10:00:00Z'; user = @{ login = 'fleet-account' }
             body = "Closes #1, closes #4`n`n## Notes`nits own fix: fixes #2`n- closes #3" })
     Remove-Item -LiteralPath $calls -ErrorAction SilentlyContinue
-    $out = (& powershell -NoProfile -ExecutionPolicy Bypass -File $script -Sha eeeeeee) -join "`n"
+    $out = (& powershell -NoProfile -ExecutionPolicy Bypass -File $script -Sha 1111111) -join "`n"
     $lines = if (Test-Path $calls) { @(Get-Content $calls) } else { @() }
     $closed = @($lines | Where-Object { $_ -match 'issues/(\d+)' } | ForEach-Object { [regex]::Match($_, 'issues/(\d+)').Groups[1].Value })
     Check ($LASTEXITCODE -eq 0 -and ($closed -join ',') -eq '1,4') "only the issues a top Closes line names close (got '$($closed -join ',')'):`n$out"
     Check ($out -match "refused: #2 isn't named on a Closes line at the top" -and $out -match "refused: #3 isn't named") "the others are refused by name:`n$out"
     Check (-not ($out -match 'close-issue: #2 ')) 'close-issue.ps1 is not called for a refused issue'
+    # A person's own PR keeps closing what it names, wherever (review of #2196).
+    Write-Pulls '2222222' @(@{ number = 13; merged_at = '2026-11-29T10:00:00Z'; user = @{ login = 'a-person' }
+            body = "## Summary`nx`n## Linked issue`nCloses #6" })
+    Remove-Item -LiteralPath $calls -ErrorAction SilentlyContinue
+    $out = (& powershell -NoProfile -ExecutionPolicy Bypass -File $script -Sha 2222222) -join "`n"
+    Check (-not ($out -match 'refused') -and (Test-Path $calls) -and ((Get-Content $calls) -match 'issues/6')) "a person's PR is not refused:`n$out"
 
     Remove-Item -LiteralPath $calls -ErrorAction SilentlyContinue
     $out = (& powershell -NoProfile -ExecutionPolicy Bypass -File $script -Sha aaaaaaa -DryRun) -join "`n"

@@ -1471,7 +1471,7 @@ jobs:
             # stray-closing.ps1, the rule merge.ps1 uses (#1516), reads the body as data. An unreadable body fails
             # closed. Until the PR that adds the script has merged, it is skipped.
             if [ -f "$stray" ]; then
-              strayout=$(pwsh -NoProfile -File "$stray" -PrJson "$RUNNER_TEMP/pr.json" -Repo "$REPO") && strayrc=0 || strayrc=$?
+              strayout=$(pwsh -NoProfile -File "$stray" -PrJson "$RUNNER_TEMP/pr.json" -Repo "$REPO" -FleetAccount "$FLEET" 2>&1) && strayrc=0 || strayrc=$?
               if [ "$strayrc" != 0 ]; then
                 echo "::error::#$n: $strayout"
                 failed=1
