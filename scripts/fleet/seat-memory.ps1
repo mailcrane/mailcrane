@@ -168,9 +168,10 @@ foreach ($m in (Get-MissingSeats $processList $Expected)) {
     $seen = Get-SeatLastSeen $StateFile $m
     $when = if ($seen) { "last seen $($seen.ToString('HH:mm')) UTC $($seen.ToString('yyyy-MM-dd'))" } else { 'not seen by seat-memory before' }
     Write-Output ('  mailbot.{0,-8} MISSING ({1})' -f $m, $when)
-    # Keep its last entry, so "last seen" survives the next runs.
-    if ($previous.ContainsKey($m)) { $state[$m] = $previous[$m] }
 }
+# Keep the last entry of every seat not seen this run, expected or not (dev2, spec, ... start on demand), so
+# "last seen" survives the next runs.
+foreach ($k in @($previous.Keys)) { if (-not $state.Contains($k)) { $state[$k] = $previous[$k] } }
 try { $state | ConvertTo-Json | Set-Content -LiteralPath $StateFile -Encoding utf8 } catch { Write-Output "seat-memory: couldn't save $StateFile" }
 if ($flagged -gt 0) { exit 1 }
 exit 0

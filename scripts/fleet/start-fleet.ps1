@@ -493,21 +493,26 @@ function Read-UnattendedState([string] $StateFile) {
     } catch {
         if ($script:unattendedWarned) { return $null }
         $script:unattendedWarned = $true
-        Write-Warning "start-fleet: the unattended-restart state file $StateFile can't be read ($($_.Exception.Message)); counting each seat as restarted just now, so no unattended restart happens for an hour. Fix or delete the file to lift that."
+        Write-Warning "start-fleet: the unattended-restart state file $StateFile can't be read ($($_.Exception.Message)); counting each seat as restarted when the file was last written, so no unattended restart happens until an hour after that; the next restart then replaces the file."
         return $null
     }
 }
 
 # When a seat was last restarted unattended, from the state file, as UTC, or $null. A file that can't be
-# read counts as a restart just now: the one-restart-an-hour limit (#984) is kept, never reset (#1289).
+# read counts as a restart when the file was last written: the one-restart-an-hour limit (#984) is kept, not reset,
+# and it ends an hour later, when the restart's write replaces the file (#1289).
+function Get-StateFileTime([string] $StateFile) {
+    try { return (Get-Item -LiteralPath $StateFile -ErrorAction Stop).LastWriteTimeUtc } catch { return [datetime]::UtcNow }
+}
+
 function Get-LastUnattendedRestart([string] $StateFile, [string] $Seat) {
     $state = Read-UnattendedState $StateFile
-    if ($null -eq $state) { return [datetime]::UtcNow }
+    if ($null -eq $state) { return Get-StateFileTime $StateFile }
     $v = $state[$Seat]
     if (-not $v) { return $null }
     try { return ([datetime]$v).ToUniversalTime() } catch {
-        Write-Warning "start-fleet: $Seat's time in $StateFile isn't a date ('$v'); counting it as a restart just now."
-        return [datetime]::UtcNow
+        Write-Warning "start-fleet: $Seat's time in $StateFile isn't a date ('$v'); counting it as a restart when the file was last written."
+        return Get-StateFileTime $StateFile
     }
 }
 

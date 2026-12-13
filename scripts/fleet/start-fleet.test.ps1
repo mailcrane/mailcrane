@@ -640,7 +640,21 @@ $bad = Join-Path $tmp 'unattended-bad.json'
 $st = Read-UnattendedState $bad 3>$null
 Check ($null -eq $st) 'Read-UnattendedState gives nothing for a corrupt file, so the caller can tell it from an empty one'
 Check ((Read-UnattendedState (Join-Path $tmp 'no-such-state.json')) -is [hashtable]) 'Read-UnattendedState gives an empty table for no file'
-Remove-Item -Recurse -Force $tmp -ErrorAction SilentlyContinue
+# The limit is one hour, not forever (#2087 review): an unreadable file counts as a restart at its own last write,
+# so a restart an hour later is allowed, and the write path then replaces the file.
+foreach ($case in @(@('invalid JSON', '{not json'), @('an empty file', ''), @('a bad date', '{"dev1":"yesterday-ish"}'))) {
+    $old = Join-Path $tmp 'unattended-old.json'
+    [IO.File]::WriteAllText($old, $case[1], $utf8)
+    (Get-Item -LiteralPath $old).LastWriteTimeUtc = [datetime]::UtcNow.AddHours(-2)
+    $script:unattendedWarned = $false
+    $when = Get-LastUnattendedRestart $old 'dev1' 3>$null
+    Check ($null -ne $when -and ([datetime]::UtcNow - $when).TotalMinutes -gt 61) "$($case[0]), last written 2 hours ago: the last restart is that old, so a restart now is allowed (got '$when')"
+    $script:unattendedWarned = $false
+    $fresh = Join-Path $tmp 'unattended-fresh.json'
+    [IO.File]::WriteAllText($fresh, $case[1], $utf8)
+    $when = Get-LastUnattendedRestart $fresh 'dev1' 3>$null
+    Check ($null -ne $when -and ([datetime]::UtcNow - $when).TotalMinutes -lt 1) "$($case[0]), just written: still counts as a restart just now"
+}Remove-Item -Recurse -Force $tmp -ErrorAction SilentlyContinue
 if ($failed -gt 0) { Write-Host "$failed check(s) failed"; exit 1 }
 Write-Host 'all checks passed'
 exit 0

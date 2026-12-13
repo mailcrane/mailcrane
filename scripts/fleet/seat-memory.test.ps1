@@ -109,6 +109,13 @@ $warnings = @($got | Where-Object { $_ -is [Management.Automation.WarningRecord]
 $values = @($got | Where-Object { $_ -isnot [Management.Automation.WarningRecord] })
 Check ($warnings.Count -eq 1) "Get-SeatLastSeen on a corrupt state file warns once, not once per seat (got $($warnings.Count))"
 Check (@($values | Where-Object { $null -ne $_ }).Count -eq 0) 'Get-SeatLastSeen on a corrupt state file still returns nothing'
+
+# A plain run keeps the last-seen entries of seats outside -Expected (dev2, dev3, spec, docs, coach start on demand; #2087 review).
+$keepState = Join-Path $dir 'keep.json'
+'{"coach":{"mb":500,"time":"2026-11-29T09:00:00.0000000Z"},"dev3":{"mb":400,"time":"2026-11-29T08:00:00.0000000Z"}}' | Set-Content -LiteralPath $keepState -Encoding utf8
+$null = (& powershell.exe -NoProfile -ExecutionPolicy Bypass -File $script -ProcessFile $procFile -FreeMB 3500 -StateFile $keepState -Now '2026-11-29T12:00:00Z' 2>&1)
+$kept = Get-Content -Raw $keepState | ConvertFrom-Json
+Check ($kept.coach.time -match '^2026-11-29T09:00' -and $kept.dev3.time -match '^2026-11-29T08:00') 'a plain run keeps the last-seen entries of seats that are not expected'
 Remove-Item -Recurse -Force $dir -ErrorAction SilentlyContinue
 if ($failed -gt 0) { Write-Output "$failed check(s) failed"; exit 1 }
 Write-Output 'all checks passed'
