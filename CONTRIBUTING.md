@@ -53,7 +53,8 @@ A pull request runs only the jobs its files need (the `changes` job decides, #53
 
 | Job | Runs on | Checks |
 |---|---|---|
-| `lint` | Ubuntu | The design check and the release-notes script tests, fmt, clippy and xtask's lints (release guard, string placeholders), `cargo deny` and the open-source licences check (cargo-about; after changing Rust dependencies run `cargo xtask licences` and commit the result). |
+| `lint` | Ubuntu | The design check and the release-notes script tests, fmt, clippy and xtask's lints (release guard, string placeholders), `cargo deny` (bans, licences and sources) and the open-source licences check (cargo-about; after changing Rust dependencies run `cargo xtask licences` and commit the result). |
+| `advisories` | Ubuntu | `cargo deny check advisories` against the RustSec database, a job of its own (#1016). A new advisory turns it red on every PR and blocks the merge through `ci-ok`, but it doesn't cancel the other jobs. |
 | `test (1/3)`, `test (2/3)`, `test (3/3)` | Ubuntu | The core's tests in three shards (`--strict --only test` with `MAILCRANE_TEST_PARTITION=m/3`, nextest's `--partition hash:m/3`); the third also runs the doctests and the fixture tests (#2045). |
 | `android-lint` | Ubuntu | ktlint, then Android lint. |
 | `android-test` | Ubuntu | The app's unit tests. |

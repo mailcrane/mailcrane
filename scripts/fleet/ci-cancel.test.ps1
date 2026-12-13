@@ -32,7 +32,10 @@ $needs = [regex]::Match("$ciOk", '(?m)^    needs: \[([^\]]+)\]')
 Check $needs.Success "ci-ok's needs is one [a, b] line"
 $builds = @($needs.Groups[1].Value -split ',' | ForEach-Object { $_.Trim() } | Where-Object { $_ -and $_ -ne 'changes' })
 Check ($builds.Count -ge 7) "ci-ok needs the build jobs (got $($builds -join ', '))"
-foreach ($job in $builds) {
+# #1016: advisories is a merge condition (in ci-ok's needs) but has no cancel-on job: a new RustSec advisory
+# is red on every open PR at once, and must not cancel the other jobs of unrelated PRs.
+$noCancel = @('advisories')
+foreach ($job in $builds | Where-Object { $_ -notin $noCancel }) {
     $sibling = Get-Job "cancel-on-$job"
     Check ($null -ne $sibling) "$job has a cancel-on-$job job"
     if ($null -eq $sibling) { continue }
@@ -43,6 +46,16 @@ foreach ($job in $builds) {
     Check ($sibling -match '(?s)::error title=Failed: .*?gh run cancel "\$RUN" --repo "\$REPO" \|\|\s*echo "::warning::') "cancel-on-$job says it before cancelling (the cancel stops it), and a fork's refusal is a warning"
     Check ($sibling -match 'if \[ "\$left" = 0 \]; then') "cancel-on-$job skips the cancel when no other build is running"
 }
+foreach ($job in $noCancel) {
+    Check ($job -in $builds) "ci-ok needs $job (an unhandled advisory blocks a merge)"
+    Check ($null -eq (Get-Job "cancel-on-$job")) "$job has no cancel-on-$job job, so its failure cancels nothing"
+}
+$advisories = Get-Job 'advisories'
+Check ($null -ne $advisories) 'ci.yml has an advisories job of its own'
+Check ("$advisories" -match '(?m)^      - run: cargo xtask ci --strict --only advisories\s*$') 'the advisories job runs only the advisories step'
+Check ("$advisories" -match "(?m)^    if: needs\.changes\.outputs\.lint == 'true'\s*$") 'the advisories job runs when lint does'
+$lintJob = Get-Job 'lint'
+Check ("$lintJob" -notmatch '(?m)^      - run: cargo xtask ci .*\badvisories\b') 'the lint job no longer runs advisories (it would be counted twice, and cancel the run)'
 # And the other way round: a build job with a cancel-on-<job> sibling is one ci-ok needs. ci-ok's step judges
 # only its needs, so a build left out of them could fail and still merge (#1616 self-review).
 foreach ($m in [regex]::Matches($yaml, '(?m)^  cancel-on-([a-z0-9-]+):')) {
