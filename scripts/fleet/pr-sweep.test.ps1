@@ -1431,6 +1431,22 @@ try {
     Check ($filedOut -match 'filed #50' -and $filedOut -match '0 flaky test\(s\) to file' -and $LASTEXITCODE -eq 0) "open filed flakes alone don't flag the sweep (exit $LASTEXITCODE): $filedOut"
 } finally { Remove-Item -Recurse -Force -LiteralPath $flDir -ErrorAction SilentlyContinue }
 
+# #1289: outside a repository, the git common dir is '' and nothing throws, under Windows PowerShell 5.1's Stop.
+$outDir = Join-Path ([IO.Path]::GetTempPath()) "pr-sweep-notrepo-$PID"
+New-Item -ItemType Directory -Force $outDir | Out-Null
+$savedCeiling = $env:GIT_CEILING_DIRECTORIES
+$env:GIT_CEILING_DIRECTORIES = [IO.Path]::GetTempPath().TrimEnd('\')
+Push-Location $outDir
+try {
+    $threw = $null; $common = 'unset'
+    try { $common = Get-GitCommonDir } catch { $threw = $_.Exception.Message }
+    Check ($null -eq $threw -and $common -eq '') "Get-GitCommonDir gives '' outside a repository, without throwing (threw: $threw, got '$common')"
+} finally {
+    Pop-Location
+    if ($null -eq $savedCeiling) { Remove-Item Env:GIT_CEILING_DIRECTORIES -ErrorAction SilentlyContinue } else { $env:GIT_CEILING_DIRECTORIES = $savedCeiling }
+    Remove-Item -Recurse -Force -LiteralPath $outDir -ErrorAction SilentlyContinue
+}
+Check ((Get-GitCommonDir) -match '[\\/]') 'Get-GitCommonDir gives the common dir inside a repository'
 if ($failed -gt 0) { exit 1 }
 Write-Host 'ok'
 exit 0

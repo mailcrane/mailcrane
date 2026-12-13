@@ -94,7 +94,10 @@ try {
     $r = Invoke-Actionlint @('.github/workflows/ci.yml') -Shellcheck $fakeShellcheck -ShellcheckVersion '0.1.0'
     Check ($r.Args.Count -eq 3 -and $r.Args[2] -eq '-shellcheck=') "another shellcheck is turned off (got '$($r.Args -join ' ')')"
     Check ($r.Out -match "prepush: shellcheck 0\.1\.0 isn't CI's") "it says why shellcheck is off (got '$($r.Out)')"
-} finally {
+
+    # #1289: no merge base with -Base (and no -Files): fail closed with exit 2, never 0 on an empty file list.
+    $out = (& powershell -NoProfile -ExecutionPolicy Bypass -File $script -Base origin/no-such-branch-1289) -join "`n"
+    Check ($LASTEXITCODE -eq 2 -and $out -match 'prepush: no merge base with origin/no-such-branch-1289; fetch it \(git fetch origin main\) and run again') "no merge base: exit 2 with the fetch message (got $LASTEXITCODE):`n$out"} finally {
     Remove-Item Env:\MAILCRANE_PREPUSH_ACTIONLINT, Env:\MAILCRANE_PREPUSH_SHELLCHECK, Env:\FAKE_DIR, Env:\FAKE_ACTIONLINT_EXIT,
         Env:\FAKE_ACTIONLINT_VERSION, Env:\FAKE_SHELLCHECK_VERSION -ErrorAction SilentlyContinue
     Remove-Item -Recurse -Force -LiteralPath $dir -ErrorAction SilentlyContinue

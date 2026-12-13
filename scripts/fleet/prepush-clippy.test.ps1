@@ -66,7 +66,12 @@ try {
 
     $r = Invoke-Clippy @('core/crates/no-such-crate/src/lib.rs')
     Check ($r.Code -eq 0 -and $r.Args.Count -eq 0) 'a crate the branch deleted is skipped'
-} finally {
+
+    # #1289: no merge base with -Base (and no -Files): fail closed with exit 2, never 0 on an empty file list.
+    $env:FAKE_HEAVY_EXIT = '0'
+    Remove-Item -LiteralPath $log -ErrorAction SilentlyContinue
+    $out = (& powershell -NoProfile -ExecutionPolicy Bypass -File $script -Base origin/no-such-branch-1289) -join "`n"
+    Check ($LASTEXITCODE -eq 2 -and $out -match 'prepush: no merge base with origin/no-such-branch-1289; fetch it \(git fetch origin main\) and run again') "no merge base: exit 2 with the fetch message (got $LASTEXITCODE):`n$out"} finally {
     Remove-Item Env:\MAILCRANE_PREPUSH_HEAVY, Env:\FAKE_DIR, Env:\FAKE_HEAVY_EXIT -ErrorAction SilentlyContinue
     Remove-Item -Recurse -Force -LiteralPath $dir -ErrorAction SilentlyContinue
 }

@@ -33,8 +33,9 @@ param(
     [double] $FreeMB = -1,
     [string] $StateFile,
     [string] $Now,
-    # The seats that should be running (#951): each one that isn't is printed as MISSING.
-    [string[]] $Expected = @('lead', 'dev1', 'dev2', 'dev3', 'review', 'qa', 'spec', 'docs', 'coach')
+    # The seats that should be running (#951): each one that isn't is printed as MISSING. The four always-on seats (#1234, #1289);
+    # dev2, dev3, spec, docs and coach start on demand, so their absence is normal.
+    [string[]] $Expected = @('lead', 'dev1', 'review', 'qa')
 )
 
 # The processes to look at: Win32_Process, or a test file.
@@ -69,7 +70,13 @@ function Get-SeatLastSeen([string] $StateFile, [string] $Seat) {
     try {
         $entry = (Get-Content -Raw -LiteralPath $StateFile | ConvertFrom-Json).$Seat
         if ($entry -and $entry.time) { return ([datetime]$entry.time).ToUniversalTime() }
-    } catch { }
+    } catch {
+        # Unknown, not an error: a missing seat just shows no last-seen time. Said once per run (#1289).
+        if (-not $script:lastSeenWarned) {
+            $script:lastSeenWarned = $true
+            Write-Warning "seat-memory: the state file $StateFile can't be read ($($_.Exception.Message)); last-seen times are unknown."
+        }
+    }
     return $null
 }
 
@@ -126,7 +133,10 @@ if (-not $StateFile) {
 }
 $previous = @{}
 if (Test-Path -LiteralPath $StateFile) {
-    try { (Get-Content -Raw -LiteralPath $StateFile | ConvertFrom-Json).PSObject.Properties | ForEach-Object { $previous[$_.Name] = $_.Value } } catch { }
+    try { (Get-Content -Raw -LiteralPath $StateFile | ConvertFrom-Json).PSObject.Properties | ForEach-Object { $previous[$_.Name] = $_.Value } } catch {
+        # An unreadable file is the same as no earlier run: no growth rates this time, and the file is rewritten below (#1289).
+        Write-Output "seat-memory: warning: the state file $StateFile can't be read ($($_.Exception.Message)); growth is unknown this run."
+    }
 }
 
 # -Expected 'a,b' from powershell.exe -File arrives as one string (#811's lesson): split it.

@@ -77,6 +77,11 @@ function Exit-Refused([string] $Why) {
     exit 2
 }
 
+# -ReviewedHead is a commit prefix: 7 to 40 hex characters. A shorter or non-hex value would match almost any head (#1289).
+if ($ReviewedHead -notmatch '^[0-9a-fA-F]{7,40}$') {
+    Exit-Refused "-ReviewedHead must be 7 to 40 hex characters (the head review cleared, from its message), not '$ReviewedHead'."
+}
+
 function Exit-Error([string] $Why) {
     Write-Output "merge: error: $Why"
     exit 1

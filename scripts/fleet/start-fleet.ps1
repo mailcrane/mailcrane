@@ -479,14 +479,60 @@ function Find-LeftoverWindows($Processes, [string] $Seat) {
         } | ForEach-Object { [int]$_.ProcessId })
 }
 
-# When a seat was last restarted unattended, from the state file, as UTC, or $null.
-function Get-LastUnattendedRestart([string] $StateFile, [string] $Seat) {
-    if (-not (Test-Path -LiteralPath $StateFile)) { return $null }
+# The unattended-restart state file as a table of seat -> time, an empty table when there is no file, and
+# $null when it can't be read (invalid JSON, empty, locked) after a warning (#1289). The caller decides what
+# an unreadable file means; it must not mean "no restarts yet".
+function Read-UnattendedState([string] $StateFile) {
+    if (-not (Test-Path -LiteralPath $StateFile)) { return @{} }
     try {
-        $v = (Get-Content -Raw -LiteralPath $StateFile | ConvertFrom-Json).$Seat
-        if ($v) { return ([datetime]$v).ToUniversalTime() }
-    } catch { }
-    return $null
+        $raw = Get-Content -Raw -LiteralPath $StateFile
+        if (-not "$raw".Trim()) { throw 'the file is empty' }
+        $state = @{}
+        foreach ($property in ($raw | ConvertFrom-Json).PSObject.Properties) { $state[$property.Name] = $property.Value }
+        return $state
+    } catch {
+        Write-Warning "start-fleet: the unattended-restart state file $StateFile can't be read ($($_.Exception.Message)); counting each seat as restarted just now, so no unattended restart happens for an hour. Fix or delete the file to lift that."
+        return $null
+    }
+}
+
+# When a seat was last restarted unattended, from the state file, as UTC, or $null. A file that can't be
+# read counts as a restart just now: the one-restart-an-hour limit (#984) is kept, never reset (#1289).
+function Get-LastUnattendedRestart([string] $StateFile, [string] $Seat) {
+    $state = Read-UnattendedState $StateFile
+    if ($null -eq $state) { return [datetime]::UtcNow }
+    $v = $state[$Seat]
+    if (-not $v) { return $null }
+    try { return ([datetime]$v).ToUniversalTime() } catch {
+        Write-Warning "start-fleet: $Seat's time in $StateFile isn't a date ('$v'); counting it as a restart just now."
+        return [datetime]::UtcNow
+    }
+}
+
+# Closes a window and everything in it with taskkill /T. Under Windows PowerShell 5.1 a native command's
+# stderr (2>&1) is an error under Stop, so a window that's already closed would end -Restart half-way (#1289):
+# the call runs under Continue, its output isn't read (it's localised) and its exit code doesn't matter. The
+# caller checks the claude process itself.
+function Stop-WindowTree([int] $ProcessId, [string] $Taskkill = 'taskkill.exe') {
+    $ErrorActionPreference = 'Continue'
+    $null = & $Taskkill /PID $ProcessId /T /F 2>&1
+}
+
+# The repository's top folder from the current folder, or $null outside one. `2>$null` under Stop is an
+# error in 5.1, so the friendly "run this from inside the repository" never showed (#1289).
+function Get-RepoTopLevel {
+    $ErrorActionPreference = 'Continue'
+    $top = & git rev-parse --show-toplevel 2>$null
+    if ($LASTEXITCODE -ne 0 -or -not $top) { return $null }
+    return "$top"
+}
+
+# The GitHub login gh is signed in as, or $null (same 5.1 reason as Get-RepoTopLevel).
+function Get-GhLogin([string] $Gh = 'gh') {
+    $ErrorActionPreference = 'Continue'
+    $login = & $Gh api user --jq .login 2>$null
+    if ($LASTEXITCODE -ne 0 -or -not $login) { return $null }
+    return "$login".Trim()
 }
 
 # The seconds start-fleet watches a started seat (#1074): MAILCRANE_CONNECT_WAIT_SECONDS when it's a
@@ -626,7 +672,7 @@ if ($env:START_FLEET_LIB -eq '1') { return }
 
 # --- Checks ------------------------------------------------------------------
 
-$root = (& git rev-parse --show-toplevel 2>$null)
+$root = Get-RepoTopLevel
 if (-not $root) { Stop-Fleet 'run this from inside the mailcrane repository.' }
 $root = $root -replace '/', '\'
 $common = (& git -C $root rev-parse --path-format=absolute --git-common-dir) -replace '/', '\'
@@ -722,7 +768,7 @@ foreach ($tool in @('claude', 'gh', 'git')) {
     if (-not (Get-Command $tool -ErrorAction SilentlyContinue)) { Stop-Fleet "'$tool' is not on PATH." }
 }
 
-$login = (& gh api user --jq .login 2>$null)
+$login = Get-GhLogin
 if (-not $login) { Stop-Fleet "gh isn't signed in. Run 'gh auth login' first." }
 Write-Host "Fleet will act on GitHub as $login."
 
@@ -933,7 +979,7 @@ if ($restartWindow) {
         if ($again.At -and $again.At -gt $firstWake) { Stop-Fleet "mailbot.$Restart pushed meanwhile ($($again.What) on #$($again.Pr) at $($again.At.ToString('HH:mm')) UTC); nothing was closed." }
     }
     if (@(Get-HeavyHolder | Where-Object { $_ -in @($Restart, "mailbot.$Restart") }).Count -gt 0) { Stop-Fleet "mailbot.$Restart took the heavy-job mutex meanwhile; nothing was closed." }
-    & taskkill.exe /PID $restartWindow.window /T /F 2>&1 | Out-Null
+    Stop-WindowTree $restartWindow.window
     $deadline = (Get-Date).AddSeconds(15)
     while ((Get-Process -Id $restartWindow.claude -ErrorAction SilentlyContinue) -and (Get-Date) -lt $deadline) { Start-Sleep -Milliseconds 500 }
     if (Get-Process -Id $restartWindow.claude -ErrorAction SilentlyContinue) { Stop-Fleet "mailbot.$Restart's claude process (pid $($restartWindow.claude)) didn't stop; nothing was started." }
@@ -943,7 +989,7 @@ if ($restartWindow) {
 foreach ($w in $leftover) {
     # The crashed seat's window stays open (-NoExit) with its title: closed, so there aren't two
     # mailbot.<seat> windows and nobody closes the live one by mistake.
-    & taskkill.exe /PID $w /T /F 2>&1 | Out-Null
+    Stop-WindowTree $w
     Write-Host "  closed mailbot.$Restart's leftover window (PowerShell pid $w)"
 }
 
@@ -993,10 +1039,9 @@ foreach ($sub in (Get-SubAgentWorktrees $Seats $Restart)) {
 
 if ($isUnattended) {
     # One unattended restart an hour per seat (#984).
-    $state = @{}
-    if (Test-Path -LiteralPath $unattendedState) {
-        try { (Get-Content -Raw -LiteralPath $unattendedState | ConvertFrom-Json).PSObject.Properties | ForEach-Object { $state[$_.Name] = $_.Value } } catch { }
-    }
+    # An unreadable file was warned about by Read-UnattendedState, and by the check before the restart (#1289).
+    $state = Read-UnattendedState $unattendedState
+    if ($null -eq $state) { $state = @{} }
     $state[$Restart] = [datetime]::UtcNow.ToString('o')
     # Written before the watch below, so a run stopped during it still counts against the hour.
     [IO.File]::WriteAllText($unattendedState, ($state | ConvertTo-Json), (New-Object Text.UTF8Encoding $false))

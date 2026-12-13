@@ -91,6 +91,24 @@ Check ((Get-RestartRefusal 'dev1' $true $w 'mailbot.dev1') -match 'heavy-job mut
 Check ($null -eq (Get-RestartRefusal 'dev1' $true $w 'dev2')) "another seat's heavy job doesn't block it"
 Check ($null -eq (Get-RestartRefusal 'dev1' $true $w '')) 'confirmed, running, not holding the mutex: allowed'
 
+# #1289 item 4: with no -Expected, only the four seats the fleet runs (#1234) are reported missing.
+$m = (& powershell.exe -NoProfile -ExecutionPolicy Bypass -File $script -ProcessFile $procFile -FreeMB 3500 -StateFile (Join-Path $dir 'fresh.json') -Now '2026-11-29T12:00:00Z' 2>&1) -join "`n"
+Check ($m -match 'mailbot\.lead\s+MISSING') 'no -Expected: the lead (not running here) is MISSING'
+Check ($m -notmatch 'mailbot\.(dev2|dev3|coach)\s+MISSING') "no -Expected: dev2, dev3 and coach aren't reported missing (they start on demand)"
+Check ($m -notmatch 'mailbot\.(dev1|review|qa)\s+MISSING') 'no -Expected: the running seats are not missing'
+
+# #1289 item 6: an unreadable state file is reported, not silently treated as empty.
+$badState = Join-Path $dir 'bad-state.json'
+'{not json' | Set-Content -LiteralPath $badState -Encoding utf8
+$m = (& powershell.exe -NoProfile -ExecutionPolicy Bypass -File $script -ProcessFile $procFile -FreeMB 3500 -StateFile $badState -Now '2026-11-29T12:00:00Z' 2>&1) -join "`n"
+Check ($m -match 'seat-memory: warning: .*state file') "an unreadable state file gets a warning in the report:`n$m"
+$badState2 = Join-Path $dir 'bad-state2.json' # the run above rewrote $badState with a valid one
+'{not json' | Set-Content -LiteralPath $badState2 -Encoding utf8
+$got = @(& { Get-SeatLastSeen $badState2 'dev1'; Get-SeatLastSeen $badState2 'qa' } 3>&1)
+$warnings = @($got | Where-Object { $_ -is [Management.Automation.WarningRecord] })
+$values = @($got | Where-Object { $_ -isnot [Management.Automation.WarningRecord] })
+Check ($warnings.Count -eq 1) "Get-SeatLastSeen on a corrupt state file warns once, not once per seat (got $($warnings.Count))"
+Check (@($values | Where-Object { $null -ne $_ }).Count -eq 0) 'Get-SeatLastSeen on a corrupt state file still returns nothing'
 Remove-Item -Recurse -Force $dir -ErrorAction SilentlyContinue
 if ($failed -gt 0) { Write-Output "$failed check(s) failed"; exit 1 }
 Write-Output 'all checks passed'

@@ -43,7 +43,17 @@ Set-Location $root
 
 # The branch's changes against the base, plus anything not committed yet:
 # changed files and new files git doesn't track yet (#596).
-$changed = @(git diff --name-only --diff-filter=ACMR "$Base...HEAD") + @(git diff --name-only --diff-filter=ACMR HEAD) +
+# An empty list from a failed diff would pass the push unchecked, so a missing merge base stops it (#1289). Under
+# Stop, Windows PowerShell 5.1 turns git's stderr into an error, so the diff runs under Continue.
+$ErrorActionPreference = 'Continue'
+$sinceBase = @(git diff --name-only --diff-filter=ACMR "$Base...HEAD" 2>$null)
+$diffCode = $LASTEXITCODE
+$ErrorActionPreference = 'Stop'
+if ($diffCode -ne 0) {
+    Write-Host "prepush: no merge base with $Base; fetch it (git fetch origin main) and run again"
+    exit 2
+}
+$changed = $sinceBase + @(git diff --name-only --diff-filter=ACMR HEAD) +
     @(git ls-files --others --exclude-standard) |
     Where-Object { $_ } | Sort-Object -Unique
 $kotlin = @($changed | Where-Object { $_ -match '^android/.*\.kts?$' -and $_ -notmatch '/build/' })
@@ -64,7 +74,8 @@ if ($kotlin.Count -gt 0) {
         Invoke-WebRequest -UseBasicParsing -Uri $KtlintUrl -OutFile $part
         if ((Get-Sha256 $part) -ne $KtlintSha256) {
             Remove-Item -Force $part
-            Write-Error "prepush: the downloaded ktlint doesn't match its pinned SHA-256; not running it."
+            # Not Write-Error: under Stop it throws and the exit after it never runs (#1289).
+            [Console]::Error.WriteLine("prepush: the downloaded ktlint doesn't match its pinned SHA-256; not running it.")
             exit 2
         }
         Move-Item -Force $part $jar

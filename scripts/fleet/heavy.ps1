@@ -758,8 +758,12 @@ function Write-Refusal($Available) {
         $seat = if ($env:DEV_SYNC_SEAT) { $env:DEV_SYNC_SEAT } else { 'unknown' }
         # No reading is written as "unknown", never as an empty field the coach could take for 0 (#1636).
         $shownAvailable = if ($null -eq $Available) { 'unknown' } else { $Available }
-        "$([DateTime]::UtcNow.ToString('o')),$seat,$kind,$shownAvailable,$minFree" | Add-Content -LiteralPath $file
-    } catch {}
+        # UTF-8 without a byte order mark, whatever the seat's name (Add-Content writes the ANSI code page in 5.1; -Encoding utf8 adds a BOM there; #1289).
+        [IO.File]::AppendAllText($file, "$([DateTime]::UtcNow.ToString('o')),$seat,$kind,$shownAvailable,$minFree`r`n", (New-Object Text.UTF8Encoding $false))
+    } catch {
+        # A lost refusal record never changes the refusal itself, but one line says it wasn't kept (#1289).
+        [Console]::Error.WriteLine("heavy: couldn't record the refusal in $file ($($_.Exception.Message))")
+    }
 }
 
 function Wait-ForMemory {

@@ -647,6 +647,14 @@ function Get-SeatSignals($Data, $PrRows, [datetime] $At, [string] $Fleet = '') {
 
 # seat-memory.ps1's state file, from git's common directory (forward slashes, as git prints it): the main
 # checkout's .worktrees\seat-memory.json, or '' when there's no repository (#951).
+# The git common dir, or '' outside a repository. `2>$null` under Stop is an error in Windows PowerShell 5.1 (#1289).
+function Get-GitCommonDir {
+    $ErrorActionPreference = 'Continue'
+    $dir = & git rev-parse --path-format=absolute --git-common-dir 2>$null
+    if ($LASTEXITCODE -ne 0 -or -not $dir) { return '' }
+    return "$dir"
+}
+
 function Get-SeatStateFile([string] $CommonDir) {
     if (-not "$CommonDir".Trim()) { return '' }
     $parent = Split-Path ("$CommonDir".Trim() -replace '/', '\') -Parent
@@ -1176,7 +1184,7 @@ $offline = @()
 $runningSeats = $null
 if ($ProcessFile -or (-not $Json -and -not $NoBoard -and -not $env:GITHUB_ACTIONS)) {
     $ExpectedSeats = @($ExpectedSeats | ForEach-Object { $_ -split ',' } | ForEach-Object { $_.Trim() } | Where-Object { $_ })
-    $stateFile = if ($SeatStateFile) { $SeatStateFile } else { Get-SeatStateFile "$(& git rev-parse --path-format=absolute --git-common-dir 2>$null)" }
+    $stateFile = if ($SeatStateFile) { $SeatStateFile } else { Get-SeatStateFile (Get-GitCommonDir) }
     $procResult = & {
         # Names that seat-memory.ps1's own param() block doesn't use, which the dot-source would reset.
         param($SeatLib, $SeatProcs, $WantSeats, $SeatState)
@@ -1278,7 +1286,7 @@ if ($flakyFixture -or $flakyLive) {
         }
         if ($flakyIo) {
             $flakyFile = if ($FlakyStateFile) { $FlakyStateFile } elseif ($flakyLive) {
-                $sf = Get-SeatStateFile "$(& git rev-parse --path-format=absolute --git-common-dir 2>$null)"
+                $sf = Get-SeatStateFile (Get-GitCommonDir)
                 if ($sf) { Join-Path (Split-Path $sf -Parent) 'pr-sweep-flaky.json' } else { '' }
             } else { '' }
             $flakyState = Read-FlakyState $flakyFile
