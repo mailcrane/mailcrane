@@ -337,9 +337,12 @@ impl Prefetcher {
             return;
         }
         let mut running = self.running.lock().unwrap_or_else(|p| p.into_inner());
+        // A run that has ended but is still saying so (`BackgroundDownloadEnded`
+        // calls into the app) takes no more work: a new run starts (#2052
+        // self-review).
         if running
             .get(&job.account.0)
-            .is_some_and(|r| !r.thread.is_finished())
+            .is_some_and(Running::downloading)
         {
             return;
         }

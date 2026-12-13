@@ -96,8 +96,19 @@ class SearchUnsearchedLineTest {
     }
 
     @Test
-    fun withNothingUnsearchedThereIsNoLine() {
-        show(found.copy(unsearched = 0))
+    fun withNothingUnsearchedThereIsNoLineButTheServerIsStillOffered() {
+        // The search key doesn't ask the server when this phone found messages, so the button is the only way
+        // to find older mail by sender or subject (#2052 self-review).
+        var serverSearches = 0
+        show(found.copy(unsearched = 0), onSearchServer = { serverSearches++ })
+        compose.onNodeWithText(line(3)).assertDoesNotExist()
+        compose.onNodeWithText(string(R.string.search_the_server)).performClick()
+        compose.runOnIdle { assertEquals(1, serverSearches) }
+    }
+
+    @Test
+    fun withNothingUnsearchedAndNoServerToAskThereIsNothingUnderTheResults() {
+        show(found.copy(unsearched = 0, canSearchServer = false))
         lineNode().assertDoesNotExist()
         compose.onNodeWithText(string(R.string.search_the_server)).assertDoesNotExist()
     }

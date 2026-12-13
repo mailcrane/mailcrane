@@ -942,6 +942,8 @@ fun SearchContent(
                 else -> {
                     if (state.failed) SearchFailed(onRetry)
                     DateNotUnderstood(badDates)
+                    val unsearchedLine = unsearchedText(state)
+                    val offersServer = state.canSearchServer && !state.serverSearched
                     Results(
                         results = results,
                         drafts = state.drafts,
@@ -968,12 +970,13 @@ fun SearchContent(
                                 null
                             },
                         // What wasn't searched, under the messages found (#2052); without messages,
-                        // NoMessagesFound says it.
+                        // NoMessagesFound says it. Search the server stays offered even when every message's
+                        // text was searched, as the search key no longer asks the server then (#2052 self-review).
                         unsearched =
-                            unsearchedText(state)?.takeIf { results.isNotEmpty() }?.let { line ->
+                            if (results.isNotEmpty() && (unsearchedLine != null || offersServer)) {
                                 {
                                     UnsearchedLine(
-                                        line = line,
+                                        line = unsearchedLine,
                                         state = state,
                                         onSearchServer = {
                                             onSearchServer()
@@ -982,6 +985,8 @@ fun SearchContent(
                                         },
                                     )
                                 }
+                            } else {
+                                null
                             },
                     )
                 }
@@ -1002,14 +1007,15 @@ internal fun unsearchedText(state: SearchState): String? {
 }
 
 /**
- * Under the messages found (#2052): [line] says how many messages weren't searched by their text, so a missing
- * match isn't a silent one (P1). An IMAP folder offers Search the server while it wasn't asked; the Unified Inbox
+ * Under the messages found (#2052): [line], when not null, says how many messages weren't searched by their text, so
+ * a missing match isn't a silent one (P1). An IMAP folder offers Search the server while it wasn't asked, with or
+ * without the line, as the search key asks it by itself only when nothing was found; the Unified Inbox
  * says to open one account's folder; a JMAP or local account says nothing of a server. Plain text in a polite live
  * region, as it can appear after the typing pause (P8).
  */
 @Composable
 private fun UnsearchedLine(
-    line: String,
+    line: String?,
     state: SearchState,
     onSearchServer: () -> Unit,
 ) {
@@ -1019,14 +1025,16 @@ private fun UnsearchedLine(
             .padding(horizontal = 16.dp, vertical = 16.dp)
             .testTag("search-unsearched"),
     ) {
-        Text(
-            onlyDownloaded(line, everyAccount = state.everyAccount && !state.canSearchServer),
-            style = MaterialTheme.typography.bodyMedium,
-            color = MaterialTheme.colorScheme.onSurfaceVariant,
-            modifier = Modifier.semantics { liveRegion = LiveRegionMode.Polite },
-        )
+        if (line != null) {
+            Text(
+                onlyDownloaded(line, everyAccount = state.everyAccount && !state.canSearchServer),
+                style = MaterialTheme.typography.bodyMedium,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                modifier = Modifier.semantics { liveRegion = LiveRegionMode.Polite }.padding(bottom = 12.dp),
+            )
+        }
         if (state.canSearchServer && !state.serverSearched) {
-            Button(onClick = onSearchServer, modifier = Modifier.padding(top = 12.dp)) {
+            Button(onClick = onSearchServer) {
                 Text(stringResource(R.string.search_the_server))
             }
         }
