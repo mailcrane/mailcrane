@@ -17,30 +17,33 @@ function Check([bool] $Ok, [string] $What) {
 
 # The fake gh: a .cmd that runs a PowerShell script. FAKE_GH_MODE: ok | hang-dispatch | hang-list | no-new |
 # fail-dispatch. A dispatch writes a flag file; the run list shows run 111, and 222 too once the flag exists.
-$fake = Join-Path $dir 'fake-gh.ps1'
-$fakeLines = @(
-    '$a = "$args"',
-    'Add-Content -LiteralPath $env:FAKE_GH_LOG -Value $a',
-    '$flag = $env:FAKE_GH_LOG + ".dispatched"',
-    '$mode = $env:FAKE_GH_MODE',
-    'if ($a -match "^pr view") { ''{"headRefName":"feat-x"}''; exit 0 }',
-    'if ($a -match "^workflow run") {',
-    '    if ($mode -eq "hang-dispatch") { Start-Sleep -Seconds 120 }',
-    '    if ($mode -eq "fail-dispatch") { [Console]::Error.WriteLine("HTTP 422: nope"); exit 1 }',
-    '    Set-Content -LiteralPath $flag -Value 1',
-    '    exit 0',
-    '}',
-    'if ($a -match "^run list") {',
-    '    if ($mode -eq "hang-list" -and (Test-Path -LiteralPath $flag)) { Start-Sleep -Seconds 120 }',
-    '    if ((Test-Path -LiteralPath $flag) -and $mode -ne "no-new") { ''[{"databaseId":222,"url":"https://example/runs/222"},{"databaseId":111,"url":"https://example/runs/111"}]'' }',
-    '    else { ''[{"databaseId":111,"url":"https://example/runs/111"}]'' }',
-    '    exit 0',
-    '}',
-    'exit 0'
-)
-[IO.File]::WriteAllText($fake, ($fakeLines -join "`r`n") + "`r`n", (New-Object Text.UTF8Encoding $false))
 $ghCmd = Join-Path $dir 'fake-gh.cmd'
-[IO.File]::WriteAllText($ghCmd, "@powershell.exe -NoProfile -ExecutionPolicy Bypass -File `"$fake`" %*`r`n", (New-Object Text.ASCIIEncoding))
+$fakeLines = @(
+    '@echo %* >> "%FAKE_GH_LOG%"',
+    '@if "%1 %2"=="pr view" goto prview',
+    '@if "%1 %2"=="workflow run" goto dispatch',
+    '@if "%1 %2"=="run list" goto list',
+    '@exit /b 0',
+    ':prview',
+    '@echo {"headRefName":"feat-x"}',
+    '@exit /b 0',
+    ':dispatch',
+    '@if "%FAKE_GH_MODE%"=="hang-dispatch" ping -n 120 127.0.0.1 >nul',
+    '@if "%FAKE_GH_MODE%"=="fail-dispatch" echo HTTP 422: nope 1>&2',
+    '@if "%FAKE_GH_MODE%"=="fail-dispatch" exit /b 1',
+    '@echo 1> "%FAKE_GH_LOG%.dispatched"',
+    '@exit /b 0',
+    ':list',
+    '@if exist "%FAKE_GH_LOG%.dispatched" if "%FAKE_GH_MODE%"=="hang-list" ping -n 120 127.0.0.1 >nul',
+    '@if not exist "%FAKE_GH_LOG%.dispatched" goto old',
+    '@if "%FAKE_GH_MODE%"=="no-new" goto old',
+    '@echo [{"databaseId":222,"url":"https://example/runs/222"},{"databaseId":111,"url":"https://example/runs/111"}]',
+    '@exit /b 0',
+    ':old',
+    '@echo [{"databaseId":111,"url":"https://example/runs/111"}]',
+    '@exit /b 0'
+)
+[IO.File]::WriteAllText($ghCmd, ($fakeLines -join "`r`n") + "`r`n", (New-Object Text.ASCIIEncoding))
 $env:FAKE_GH_LOG = Join-Path $dir 'gh.log'
 
 function Invoke-Script([string] $Mode, [string[]] $Extra) {
@@ -57,7 +60,7 @@ function Invoke-Script([string] $Mode, [string[]] $Extra) {
     $out = $proc.StandardOutput.ReadToEndAsync()
     $err = $proc.StandardError.ReadToEndAsync()
     $ended = $proc.WaitForExit(60000)
-    if (-not $ended) { $null = & taskkill.exe /PID $proc.Id /T /F 2>&1 }
+    if (-not $ended) { try { $null = & taskkill.exe /PID $proc.Id /T /F 2>&1 } catch { } }
     $code = if ($ended) { $proc.ExitCode } else { -1 }
     [pscustomobject]@{ Ended = $ended; Code = $code; Out = $out.Result; Err = $err.Result; Secs = $watch.Elapsed.TotalSeconds }
 }
@@ -79,23 +82,23 @@ try {
     $r = Invoke-Script 'fail-dispatch' @('-Branch', 'feat-x')
     Check ($r.Code -eq 1 -and $r.Err -match 'dispatching the workflow failed' -and $r.Err -match 'HTTP 422') "a failing dispatch: exit 1 with gh's error (got $($r.Code): $($r.Err))"
 
-    $r = Invoke-Script 'hang-dispatch' @('-Branch', 'feat-x', '-CallTimeoutSeconds', '3')
-    Check ($r.Ended -and $r.Code -eq 2 -and $r.Err -match 'dispatching the workflow timed out after 3 s' -and $r.Err -match 'look at the run list') "a hung dispatch: exit 2 after the call timeout, with a clear message (ended $($r.Ended), $($r.Code), $($r.Secs) s: $($r.Err))"
+    $r = Invoke-Script 'hang-dispatch' @('-Branch', 'feat-x', '-CallTimeoutSeconds', '1')
+    Check ($r.Ended -and $r.Code -eq 2 -and $r.Err -match 'dispatching the workflow timed out after 1 s' -and $r.Err -match 'look at the run list') "a hung dispatch: exit 2 after the call timeout, with a clear message (ended $($r.Ended), $($r.Code), $($r.Secs) s: $($r.Err))"
     Check ($r.Secs -lt 40) "a hung dispatch returns within the timeout, not after gh's 120 s (took $($r.Secs) s)"
 
-    $r = Invoke-Script 'hang-list' @('-Branch', 'feat-x', '-CallTimeoutSeconds', '3')
-    Check ($r.Ended -and $r.Code -eq 2 -and $r.Err -match 'listing the runs timed out after 3 s') "a hung run list: exit 2 (ended $($r.Ended), $($r.Code): $($r.Err))"
+    $r = Invoke-Script 'hang-list' @('-Branch', 'feat-x', '-CallTimeoutSeconds', '1')
+    Check ($r.Ended -and $r.Code -eq 2 -and $r.Err -match 'listing the runs timed out after 1 s' -and $r.Err -match 'already dispatched') "a hung run list: exit 2 (ended $($r.Ended), $($r.Code): $($r.Err))"
 
-    $r = Invoke-Script 'no-new' @('-Branch', 'feat-x', '-DeadlineSeconds', '3')
-    Check ($r.Ended -and $r.Code -eq 2 -and $r.Err -match 'no new record-goldens\.yml run appeared for feat-x within 3 s') "no new run before the deadline: exit 2 (ended $($r.Ended), $($r.Code): $($r.Err))"
+    $r = Invoke-Script 'no-new' @('-Branch', 'feat-x', '-DeadlineSeconds', '1')
+    Check ($r.Ended -and $r.Code -eq 2 -and $r.Err -match 'no new record-goldens\.yml run appeared for feat-x within 1 s') "no new run before the deadline: exit 2 (ended $($r.Ended), $($r.Code): $($r.Err))"
 
     # The old chain (what stalled dev1): one blocking call, no timeout. With a gh that hangs it never returns.
     $env:FAKE_GH_MODE = 'hang-dispatch'
     $chainArgs = '/c ""' + $ghCmd + '" workflow run record-goldens.yml --ref feat-x && ping -n 6 127.0.0.1 >nul & "' + $ghCmd + '" run list"'
     $chain = Start-Process -FilePath cmd.exe -ArgumentList $chainArgs -PassThru -WindowStyle Hidden
-    $returned = $chain.WaitForExit(8000)
-    if (-not $returned) { $null = & taskkill.exe /PID $chain.Id /T /F 2>&1 }
-    Check (-not $returned) 'the plain chain with a hanging gh does not return within 8 s (the failure the script prevents)'
+    $returned = $chain.WaitForExit(2500)
+    if (-not $returned) { try { $null = & taskkill.exe /PID $chain.Id /T /F 2>&1 } catch { } }
+    Check (-not $returned) 'the plain chain with a hanging gh does not return within 2.5 s (the failure the script prevents)'
 } finally {
     Remove-Item Env:FAKE_GH_LOG, Env:FAKE_GH_MODE -ErrorAction SilentlyContinue
     Remove-Item -Recurse -Force $dir -ErrorAction SilentlyContinue

@@ -30,6 +30,9 @@ The longest to wait for the new run to show up in the run list. Default 120.
 .PARAMETER PollSeconds
 Seconds between run-list polls. Default 5.
 
+.PARAMETER Repo
+owner/name. Default: mailcrane/mailcrane.
+
 .PARAMETER Gh
 The gh executable. Default: gh (a test swaps it).
 
@@ -70,7 +73,8 @@ function Invoke-GhTimed([string[]] $GhArgs) {
     $out = $proc.StandardOutput.ReadToEndAsync()
     $err = $proc.StandardError.ReadToEndAsync()
     if (-not $proc.WaitForExit($CallTimeoutSeconds * 1000)) {
-        $null = & taskkill.exe /PID $proc.Id /T /F 2>&1
+        # Under Stop, taskkill's stderr (the process already gone) would be a terminating error in 5.1.
+        try { $null = & taskkill.exe /PID $proc.Id /T /F 2>&1 } catch { }
         return @{ Code = -1; Out = ''; Err = ''; TimedOut = $true }
     }
     $proc.WaitForExit()
@@ -84,8 +88,8 @@ function Invoke-GhOrStop([string[]] $GhArgs, [string] $What, [string] $MaybeDone
     return "$($r.Out)"
 }
 
-function Get-RunIds([string] $Ref) {
-    $json = Invoke-GhOrStop @('run', 'list', '--repo', $Repo, '--workflow', $Workflow, '--branch', $Ref, '--event', 'workflow_dispatch', '--limit', '20', '--json', 'databaseId,url') 'listing the runs'
+function Get-RunIds([string] $Ref, [string] $MaybeDone = '') {
+    $json = Invoke-GhOrStop @('run', 'list', '--repo', $Repo, '--workflow', $Workflow, '--branch', $Ref, '--event', 'workflow_dispatch', '--limit', '20', '--json', 'databaseId,url') 'listing the runs' $MaybeDone
     try { return @($json | ConvertFrom-Json | ForEach-Object { $_ }) } catch { Stop-Script 1 "gh's run list isn't JSON: $json" }
 }
 
@@ -101,7 +105,7 @@ $before = @(Get-RunIds $Branch | ForEach-Object { "$($_.databaseId)" })
 $null = Invoke-GhOrStop @('workflow', 'run', $Workflow, '--repo', $Repo, '--ref', $Branch) 'dispatching the workflow' 'It may still have started: look at the run list before dispatching again.'
 $deadline = [datetime]::UtcNow.AddSeconds($DeadlineSeconds)
 while ($true) {
-    $new = @(Get-RunIds $Branch | Where-Object { "$($_.databaseId)" -notin $before })
+    $new = @(Get-RunIds $Branch 'The workflow was already dispatched and may be running: do not dispatch again, look at the run list.' | Where-Object { "$($_.databaseId)" -notin $before })
     if ($new.Count -gt 0) {
         $run = @($new | Sort-Object { [int64] $_.databaseId } -Descending)[0]
         Write-Output "record-goldens: run $($run.databaseId) $($run.url)"
