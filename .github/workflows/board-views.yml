@@ -1,0 +1,63 @@
+# Keeps the three views on both project boards in place (#1063): "Board" (columns by Status), "By seat"
+# (columns by Seat, `-status:Done`) and "Ready queue" (a table, `status:Ready`, sorted by Milestone).
+# It runs scripts/fleet/board-setup.ps1 from main: that lists each board's views through GraphQL and creates
+# only the ones that are missing, through the REST endpoint POST /orgs/{org}/projectsV2/{n}/views (API
+# version 2026-03-10), so a run with all of them present writes nothing and an existing view, which a person
+# may have changed, is never touched. The same run also finishes the fleet board's setup (#1015) if
+# something is missing there: also idempotent.
+#
+# Token: the roadmap GitHub App's (#599), minted in this job only, with the organisation Projects write
+# permission board-sync.yml already uses; nothing new is asked of the app. Without the app, or its
+# permission, the job says so and changes nothing. It checks out main and runs no PR's code.
+name: Board views
+
+on:
+  schedule:
+    - cron: "17 5 * * 1"
+  workflow_dispatch:
+
+permissions: {}
+
+concurrency:
+  group: board-views
+  cancel-in-progress: false
+
+jobs:
+  views:
+    if: github.repository == 'mailcrane/mailcrane'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+    env:
+      HAS_APP_KEY: ${{ secrets.ROADMAP_APP_PRIVATE_KEY != '' }}
+    steps:
+      - name: Get the roadmap app's token
+        id: app
+        if: vars.ROADMAP_APP_ID != '' && env.HAS_APP_KEY == 'true'
+        continue-on-error: true
+        uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc # v3.4.0
+        with:
+          app-id: ${{ vars.ROADMAP_APP_ID }}
+          private-key: ${{ secrets.ROADMAP_APP_PRIVATE_KEY }}
+          owner: mailcrane
+          repositories: mailcrane
+          permission-organization-projects: write
+
+      - name: Say why nothing is done
+        if: steps.app.outcome != 'success'
+        run: |
+          echo "::warning::Projects permission missing on the roadmap app (or its id or key isn't set), see #753: no views checked."
+
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        if: steps.app.outcome == 'success'
+        with:
+          ref: main
+          persist-credentials: false
+
+      - name: Create the missing views
+        if: steps.app.outcome == 'success'
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ steps.app.outputs.token }}
+        run: scripts/fleet/board-setup.ps1

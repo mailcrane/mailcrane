@@ -12,7 +12,11 @@ board, which it finds by title (board-route.ps1). This makes that board:
   the board is empty, because replacing options clears values already set (a board with items and other
   options is reported, not changed);
 - a Seat field with the app board's Seat options, if it has none.
-Views can't be made through the API: docs/board.md has the checklist for the maintainer.
+- the three views (Board, By seat, Ready queue) on both boards, each one only if no view of that name exists
+  (#1063): created through the REST API (`POST /orgs/{org}/projectsV2/{n}/views`, version 2026-03-10), which
+  takes the layout, the filter, the column-by field and the sort. An existing view is never changed. The views
+  are listed through GraphQL (the REST API has no list), the field ids through REST. Needs a token with
+  organization Projects write; the weekly board-views.yml mints the roadmap app's.
 
 Every step is printed; -DryRun prints them without writing. Exit codes: 0 done (or nothing to do), 1 an
 error (the app board can't be read, or a write was refused). Uses your gh sign-in, which needs the
@@ -68,8 +72,36 @@ function Get-SetupPlan($Fleet, $App) {
     return , $plan
 }
 
+# The views every board gets (#1063). ColumnBy and SortBy name a field; a view whose field the board lacks is
+# reported, not made without it. Layout is the REST name (table, board, roadmap).
+$ViewsApiVersion = '2026-03-10'
+$DesiredViews = @(
+    @{ Name = 'Board'; Layout = 'board'; Filter = ''; ColumnBy = 'Status' },
+    @{ Name = 'By seat'; Layout = 'board'; Filter = '-status:Done'; ColumnBy = 'Seat' },
+    @{ Name = 'Ready queue'; Layout = 'table'; Filter = 'status:Ready'; SortBy = 'Milestone' }
+)
+
+# The views to make, as @{ Kind = create|report; Name; Why; Body }. Pure. $ExistingNames are the board's views,
+# $FieldIds maps a field name to its REST id. A name matches in any case; an existing view is left as it is.
+function Get-ViewPlan($ExistingNames, $FieldIds) {
+    $plan = @()
+    $have = @($ExistingNames | ForEach-Object { "$_".ToLowerInvariant() })
+    foreach ($v in $DesiredViews) {
+        if ($have -contains $v.Name.ToLowerInvariant()) { continue }
+        $need = @($v.ColumnBy, $v.SortBy | Where-Object { $_ })
+        $missing = @($need | Where-Object { -not $FieldIds -or -not $FieldIds.ContainsKey($_) })
+        if ($missing.Count) { $plan += @{ Kind = 'report'; Name = $v.Name; Why = "no $($missing -join ', ') field to build it on"; Body = $null }; continue }
+        $body = [ordered]@{ name = $v.Name; layout = $v.Layout }
+        if ($v.Filter) { $body.filter = $v.Filter }
+        if ($v.ColumnBy) { $body.vertical_group_by = @([int]$FieldIds[$v.ColumnBy]) }
+        if ($v.SortBy) { $body.sort_by = @(, @([int]$FieldIds[$v.SortBy], 'asc')) }
+        $plan += @{ Kind = 'create'; Name = $v.Name; Why = "$($v.Layout) view"; Body = ($body | ConvertTo-Json -Depth 5 -Compress) }
+    }
+    return , $plan
+}
+
 $fieldsFragment = 'fields(first: 30) { nodes { ... on ProjectV2SingleSelectField { id name options { id name color description } } } }'
-$readQuery = "query(`$o: String!, `$ro: String!, `$n: String!, `$p: Int!) { repository(owner: `$ro, name: `$n) { id } organization(login: `$o) { id projectV2(number: `$p) { id title $fieldsFragment } projectsV2(first: 20, query: `"$FleetBoardTitle`") { nodes { id number title closed items(first: 1) { totalCount } repositories(first: 10) { nodes { nameWithOwner } } $fieldsFragment } } } }"
+$readQuery = "query(`$o: String!, `$ro: String!, `$n: String!, `$p: Int!) { repository(owner: `$ro, name: `$n) { id } organization(login: `$o) { id projectV2(number: `$p) { id title views(first: 50) { nodes { name } } $fieldsFragment } projectsV2(first: 20, query: `"$FleetBoardTitle`") { nodes { id number title closed items(first: 1) { totalCount } repositories(first: 10) { nodes { nameWithOwner } } views(first: 50) { nodes { name } } $fieldsFragment } } } }"
 
 if ($env:BOARD_SETUP_LIB) { return }
 
@@ -81,14 +113,46 @@ $app = $data.organization.projectV2
 if (-not $app) { Write-Output "board-setup: project $Owner/$AppProject can't be read."; exit 1 }
 $fleetNode = @($data.organization.projectsV2.nodes | Where-Object { $_.title -eq $FleetBoardTitle -and -not $_.closed }) | Select-Object -First 1
 $fleet = if ($fleetNode) {
-    [pscustomobject]@{ id = $fleetNode.id; number = $fleetNode.number; fields = $fleetNode.fields; itemCount = $fleetNode.items.totalCount
+    [pscustomobject]@{ id = $fleetNode.id; number = $fleetNode.number; fields = $fleetNode.fields; itemCount = $fleetNode.items.totalCount; views = $fleetNode.views
         linked = @($fleetNode.repositories.nodes | Where-Object { $_.nameWithOwner -eq $Repo }).Count -gt 0 }
 } else { $null }
 
 $plan = Get-SetupPlan $fleet $app
-if ($plan.Count -eq 0) { Write-Output "board-setup: '$FleetBoardTitle' (project $($fleet.number)) is set up; nothing to do."; exit 0 }
+# The views of both boards (#1063): list, then create the missing ones. Counts the writes that failed in $script:viewFailures (a return value would mix with the lines it prints). Not for a
+# fleet board that doesn't exist yet (a dry run before the first one): it has no number.
+function Update-Views([bool] $Write) {
+    $script:viewFailures = 0
+    $boards = @(@{ Label = 'the app board'; Number = $AppProject; Views = $app.views })
+    if ($fleet -and $fleet.number) { $boards += @{ Label = "'$FleetBoardTitle'"; Number = [int]$fleet.number; Views = $fleet.views } }
+    foreach ($b in $boards) {
+        $lines = & $gh api -H "X-GitHub-Api-Version: $ViewsApiVersion" "orgs/$Owner/projectsV2/$($b.Number)/fields" --paginate --jq '.[] | "\(.id)\t\(.name)"' 2>$null
+        $ids = @{}
+        if ($LASTEXITCODE -eq 0) { foreach ($l in @($lines)) { $id, $name = "$l" -split "`t", 2; if ($name -and $id -match '^\d+$') { $ids[$name] = [int]$id } } }
+        else { Write-Output "board-setup: couldn't read the fields of $($b.Label), so no views were planned for it."; $script:viewFailures++; continue }
+        $vplan = Get-ViewPlan @($b.Views.nodes | ForEach-Object { $_.name }) $ids
+        if ($vplan.Count -eq 0) { Write-Output "board-setup: $($b.Label) has its views."; continue }
+        foreach ($v in $vplan) {
+            if ($v.Kind -eq 'report') { Write-Output "board-setup: view: $($v.Name) on $($b.Label) not made: $($v.Why)."; continue }
+            if (-not $Write) { Write-Output "board-setup: view: create ""$($v.Name)"" on $($b.Label) ($($v.Why))"; continue }
+            $file = [IO.Path]::GetTempFileName()
+            try {
+                [IO.File]::WriteAllText($file, $v.Body)
+                $null = & $gh api -X POST -H "X-GitHub-Api-Version: $ViewsApiVersion" "orgs/$Owner/projectsV2/$($b.Number)/views" --input $file 2>$null
+                if ($LASTEXITCODE -ne 0) { Write-Output "board-setup: couldn't create view ""$($v.Name)"" on $($b.Label) (the token needs organization Projects write)."; $script:viewFailures++ }
+                else { Write-Output "board-setup: created view ""$($v.Name)"" on $($b.Label)." }
+            } finally { Remove-Item -Force -LiteralPath $file -ErrorAction SilentlyContinue }
+        }
+    }
+}
+
+if ($plan.Count -eq 0) {
+    Write-Output "board-setup: '$FleetBoardTitle' (project $($fleet.number)) is set up; nothing to do."
+    if ($DryRun) { Write-Output 'board-setup: dry run, nothing written.' }
+    Update-Views (-not $DryRun)
+    exit $(if ($script:viewFailures -gt 0) { 1 } else { 0 })
+}
 foreach ($s in $plan) { Write-Output "board-setup: $($s.Kind): $($s.Why)" }
-if ($DryRun) { Write-Output 'board-setup: dry run, nothing written.'; exit 0 }
+if ($DryRun) { Write-Output 'board-setup: dry run, nothing written.'; Update-Views $false; exit 0 }
 
 # The app board's options as input: name, colour, description.
 function ConvertTo-OptionsJson($Field) {
@@ -123,5 +187,7 @@ foreach ($s in $plan) {
         'report' { }
     }
 }
-Write-Output "board-setup: done. Set its views by hand: docs/board.md."
-exit 0
+$fleet | Add-Member -NotePropertyName views -NotePropertyValue @{ nodes = @() } -Force
+Update-Views $true
+Write-Output "board-setup: done."
+exit $(if ($script:viewFailures -gt 0) { 1 } else { 0 })
