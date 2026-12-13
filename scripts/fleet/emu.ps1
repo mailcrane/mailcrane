@@ -171,8 +171,23 @@ function Get-Override([string] $Name) {
     if ($v) { return $v } else { return $null }
 }
 
-$adbExe = Get-Override 'EMU_ADB'
-if (-not $adbExe) { $adbExe = 'adb' }
+# adb: EMU_ADB (tests only), then platform-tools of the first SDK that has one (ANDROID_HOME, ANDROID_SDK_ROOT,
+# %LOCALAPPDATA%\Android\Sdk; as for aapt2), then whatever PATH says (#2081).
+function Find-Adb {
+    $override = Get-Override 'EMU_ADB'
+    if ($override) { return $override }
+    $sdks = @($env:ANDROID_HOME, $env:ANDROID_SDK_ROOT)
+    if ($env:LOCALAPPDATA) { $sdks += (Join-Path $env:LOCALAPPDATA 'Android\Sdk') }
+    foreach ($sdk in $sdks) {
+        if (-not $sdk) { continue }
+        foreach ($n in 'adb.exe', 'adb') {
+            $p = Join-Path (Join-Path $sdk 'platform-tools') $n
+            if (Test-Path -LiteralPath $p -PathType Leaf) { return $p }
+        }
+    }
+    return 'adb'
+}
+$adbExe = Find-Adb
 $heavyScript = Get-Override 'EMU_HEAVY'
 if (-not $heavyScript) { $heavyScript = Join-Path $PSScriptRoot 'heavy.ps1' }
 $configPath = Get-Override 'EMU_CONFIG'
@@ -1225,7 +1240,15 @@ function Invoke-Shutdown {
         & $psExeForHeavy -NoProfile -ExecutionPolicy Bypass -File $PSCommandPath dev-mail stop -Emulator $entry.name
         $dmFailed = $LASTEXITCODE -ne 0
     }
-    Invoke-Native $adbExe @('disconnect', $serial) | Out-Null
+    # A missing or failing adb only costs this step (#2081): the tunnel and the VM still go, and the exit is 1.
+    $adbFailed = $false
+    try {
+        $d = Invoke-Native $adbExe @('disconnect', $serial)
+        if ($d.Code -ne 0) { $adbFailed = $true; Write-Output "emu: WARNING: adb disconnect ($adbExe) exited $($d.Code): $($d.Out)" }
+    } catch {
+        $adbFailed = $true
+        Write-Output "emu: WARNING: adb not found or not runnable ($adbExe): $($_.Exception.Message). Set ANDROID_HOME or put platform-tools on PATH. Carrying on with the tunnel and the VM."
+    }
     # A tunnel that won't stop doesn't keep the VM up overnight: note it, stop the VM, exit 1 at the end.
     $tunnelOk = Stop-Tunnel -Soft
     $tport = [int]$entry.port
@@ -1238,6 +1261,7 @@ function Invoke-Shutdown {
     if (-not $tunnelOk) { Exit-Refused 'the VM is stopped, but the tunnel was not closed (above). Try shutdown again.' }
     if ($portOpen) { Exit-Refused "the VM is stopped, but port $tport still listens: not a tunnel this script opened (one opened by hand?). Close it yourself." }
     if ($dmFailed) { Exit-Refused 'the VM is stopped and the tunnel closed, but dev-mail did not stop (above).' }
+    if ($adbFailed) { Exit-Refused 'the VM is stopped and the tunnel closed, but adb disconnect failed (above): run adb disconnect yourself.' }
     $dmNote = if ($dmSkipped) { "dev-mail left running (started by $dmSkipped)" } else { 'dev-mail stopped' }
     Write-Output "emu: shut down: $dmNote, adb disconnected, tunnel closed, VM stopped."
     exit 0

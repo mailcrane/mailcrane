@@ -241,6 +241,27 @@ $r = Run @('restore', '-NoDevMail')
 CheckRun $r ($r.Code -eq 1 -and $r.Out -match "can't read the VM's state" -and -not ((Get-SshCalls $r) -contains 'start') -and (Get-TunnelRecord).pid -eq $first.pid -and (Test-PortAt $tunnelPort)) 'a status that never answers: exit 1, no start, tunnel untouched'
 Set-RestoreEnv
 
+# shutdown without a usable adb (#2081): a warning, the tunnel and the VM still go, exit 1 at the end.
+$r = Run @('restore', '-NoDevMail')
+$fakeAdb = $env:EMU_ADB
+$env:EMU_ADB = Join-Path $dir 'no-such-adb.exe'
+$r = Run @('shutdown')
+CheckRun $r ($r.Code -eq 1 -and $r.Out -match 'WARNING: adb not found' -and (Get-SshCalls $r) -contains 'stop' -and -not (Test-PortAt $tunnelPort) -and -not (Test-Path -LiteralPath $tunnelFile) -and (Get-Content -Raw $vmFile).Trim() -eq 'stopped') 'shutdown without adb: warns, tunnel closed, VM stopped, exit 1'
+# Without EMU_ADB the SDK's platform-tools come before PATH.
+$sdk = Join-Path $dir 'sdk'
+New-Item -ItemType Directory -Force -Path (Join-Path $sdk 'platform-tools') | Out-Null
+Copy-Item -LiteralPath (Join-Path $env:SystemRoot 'System32\cmd.exe') -Destination (Join-Path $sdk 'platform-tools\adb.exe')
+$env:EMU_ADB = $fakeAdb
+$r = Run @('restore', '-NoDevMail')
+Remove-Item Env:\EMU_ADB
+$savedHome = $env:ANDROID_HOME
+$env:ANDROID_HOME = $sdk
+$r = Run @('shutdown')
+$env:ANDROID_HOME = $savedHome
+if (-not $savedHome) { Remove-Item Env:\ANDROID_HOME -ErrorAction SilentlyContinue }
+CheckRun $r ($r.Out -match [regex]::Escape((Join-Path $sdk 'platform-tools\adb.exe')) -and (Get-Content -Raw $vmFile).Trim() -eq 'stopped') 'shutdown finds adb in ANDROID_HOME platform-tools before PATH'
+Set-RestoreEnv
+
 # shutdown leaves a dev seat's dev-mail running; the tunnel and VM still go.
 $r = Run @('restore', '-NoDevMail')
 $env:DEV_SYNC_SEAT = 'mailbot.dev1'
