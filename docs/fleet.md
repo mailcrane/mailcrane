@@ -230,6 +230,15 @@ Before Gradle, heavy.ps1 waits until 4 GB of memory is **available** (free plus 
 
 A table run of `pr-sweep.ps1` on this machine prints a `MEMORY LOW` row, with the five processes that use the most, while less than 2 GB is available (`MAILCRANE_HEAVY_MIN_FREE_MB_OTHER` changes that too; `-NoMemory` skips it). It is a warning: the summary says "memory is low", but the exit code doesn't change.
 
+pr-sweep prints an `ALERTS` table (#2012), one row per case, each saying what to do; any row fails the sweep. A failed read shows the row as `unknown`, never an error:
+
+- `NIGHTLY-FAILED`: the newest completed scheduled `nightly.yml` run failed; the row has the run link and the failing job.
+- `FLAKY-UNSPECCED`: an open issue with "flake" or "flaky" in its title, or the `flaky` label, over 30 min old without `agent-ready` (held issues are left out).
+- `FINDINGS-STALE`: a `fleet` PR with an unresolved review thread newer than its head commit and over 45 min old; over 90 min the row says to re-dispatch the owner.
+- `TUNNEL-DOWN`: a PR waits on QA while the emulator tunnel has been down over 10 min. Skipped quietly until `emu.ps1` has a `status` verb (exit 0 is up).
+
+`retro.ps1` also counts maintainer pings (the seats' `dev_notify_human` calls, from their transcripts) and memory kills (heavy jobs that ended `killed`).
+
 The work always runs in its own `powershell.exe`; a watchdog stops a run whose parent process died, and what it had started, so an orphan never keeps the mutex; `%LOCALAPPDATA%\mailcrane\heavy.lock` and `heavy-2.lock` name the holders. A PreToolUse hook, which `start-fleet.ps1` installs in each seat worktree's `.claude/settings.local.json` (seats only, never other contributors), refuses Gradle and `cargo build`/`test`/`clippy`/`xtask ci` run without it (#602). The hook is best-effort; the rule is what binds.
 
 **Run heavy.ps1 in the foreground** with a long timeout, never in a background shell: Claude Code's low-memory reaper kills idle background jobs (#474 rule 75). **Never stop a run with `TaskStop`:** it kills the parent shell and orphans the PowerShell child that holds the mutex, which blocks every seat (#474 rule 83). Stop your own job with `scripts/fleet/heavy.ps1 -Cancel`, which also frees the mutex; the lead clears stale holders with `heavy.ps1 -Release` (#649). A local emulator isn't run through heavy.ps1, so before starting one, check that no heavy.ps1 run is going, and stop it with `adb emu kill` afterwards. `cargo fmt`, `cargo check` and `scripts/fleet/prepush` (ktlint without Gradle) are fine at any time.
