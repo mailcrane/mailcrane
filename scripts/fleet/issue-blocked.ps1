@@ -75,30 +75,33 @@ foreach ($issue in $issues) {
     }
     if (-not $spec -and "$($issue.author.login)" -ieq $account -and (Test-SpecText "$($issue.body)")) { $spec = "$($issue.body)" }
     if (-not $spec) { continue }
-    # The last "Depends on" line outside any quoting; none means the spec doesn't say.
-    $line = $null
-    foreach ($l in ($spec -split "`r?`n")) { if ($l -match '^[\s*_]*depends\s+on\b') { $line = $l } }
-    if ($null -eq $line) { continue }
+    # Every "Depends on" line (a list marker or bold may open it); none, or none naming an item ("Depends on:
+    # none"), means the spec doesn't block, and a hand-set label stays.
+    $line = (@($spec -split "`r?`n" | Where-Object { $_ -match '^[\s>*_-]*depends\s+on\b' }) -join "`n")
+    if (-not [regex]::IsMatch($line, '#\d+')) { continue }
 
     $has = @($issue.labels | Where-Object { $_.name -eq 'blocked' }).Count -gt 0
     $open = Get-OpenDependencies $Repo $line -IssuesNeedCompleted   # an array, wrapped once by its `return ,`
-    if (@($open | Where-Object { $_ -match '\(unreadable\)' }).Count -gt 0) {
+    $open = @($open)
+    $unreadable = @($open | Where-Object { $_ -match '\(unreadable\)' })
+    if ($unreadable.Count -gt 0 -and $unreadable.Count -eq $open.Count) {
         Write-Output "issue-blocked: #${n}: can't read $($open -join ', '); left as it is."
         continue
     }
+    # Something readable is still open (an unreadable one beside it only holds back the unblock below).
     if ($open.Count -gt 0) {
         if (-not $has) {
             Write-Output "issue-blocked: #${n}: blocked by $($open -join ', ')$(if ($DryRun) { ' (dry run)' })."
             if (-not $DryRun) { Add-BlockedLabel $n }
             $changed++
         }
-        foreach ($o in @($open | Where-Object { $_ -match '^#(\d+) \(not planned\)$' })) {
-            $dep = ($o -replace '^#(\d+).*', '$1')
-            $marker = "<!-- issue-blocked-not-planned $dep -->"
+        foreach ($o in @($open | Where-Object { $_ -match '^(?:[\w.-]+/[\w.-]+)?#\d+ \(not planned\)$' })) {
+            $dep = ($o -replace ' \(not planned\)$', '')
+            $marker = "<!-- issue-blocked-not-planned $($dep -replace '^#', '') -->"
             if (@($issue.comments | Where-Object { "$($_.body)".Contains($marker) }).Count -gt 0) { continue }
-            Write-Output "issue-blocked: #${n}: #$dep was closed as not planned; noting it for the lead$(if ($DryRun) { ' (dry run)' })."
+            Write-Output "issue-blocked: #${n}: $dep was closed as not planned; noting it for the lead$(if ($DryRun) { ' (dry run)' })."
             if (-not $DryRun) {
-                Send-Comment $n "**issue-blocked:** #$dep was closed as not planned, so #$n stays blocked. The lead decides: change the spec's ``Depends on:`` line or close this issue.`n`n$marker"
+                Send-Comment $n "**issue-blocked:** $dep was closed as not planned, so #$n stays blocked. The lead decides: change the spec's ``Depends on:`` line or close this issue.`n`n$marker"
             }
             $changed++
         }

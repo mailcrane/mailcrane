@@ -16,7 +16,7 @@ Dot-source this file. It needs Invoke-Gh (gh's stdout, or $null when gh fails) i
 # it comes back as "#N (not planned)" (issue-blocked.ps1); a PR's own dependencies keep the plain rule.
 function Get-OpenDependencies([string] $Repo, [string] $Body, [switch] $IssuesNeedCompleted) {
     $refs = @()
-    foreach ($m in [regex]::Matches($Body, '(?im)\bdepends\s+on:?\s+((?:[\w.-]+/[\w.-]+)?#\d+(?:\s*(?:,|and|&)\s*(?:[\w.-]+/[\w.-]+)?#\d+)*)')) {
+    foreach ($m in [regex]::Matches($Body, '(?im)\bdepends\s+on[*_]*:?[*_]*\s+((?:[\w.-]+/[\w.-]+)?#\d+(?:\s*(?:,|and|&)\s*(?:[\w.-]+/[\w.-]+)?#\d+)*)')) {
         foreach ($ref in [regex]::Matches($m.Groups[1].Value, '(?:([\w.-]+/[\w.-]+))?#(\d+)')) {
             $where = if ($ref.Groups[1].Success) { $ref.Groups[1].Value } else { $Repo }
             $refs += , @($where, $ref.Groups[2].Value)

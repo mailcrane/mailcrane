@@ -65,7 +65,11 @@ $issues = @(
     (Issue 17 @('fleet') @((Spec 'Depends on: #999'))),                                # unreadable: nothing
     (Issue 18 @('fleet', 'blocked') @((Spec 'Depends on: #594'), $note)),              # note already posted
     (Issue 19 @('fleet') @((Spec 'Depends on: #592' 'someone'))),                      # a spec by someone else
-    (Issue 20 @('fleet') @((Spec 'Depends on: #592'), (Spec 'Depends on: none')))      # the latest spec wins
+    (Issue 20 @('fleet') @((Spec 'Depends on: #592'), (Spec 'Depends on: none'))),     # the latest spec wins
+    (Issue 21 @('fleet', 'blocked') @((Spec 'Depends on: none'))),                     # a hand-set label stays
+    (Issue 22 @('fleet') @((Spec '**Depends on:** #592'))),                            # bold line: blocked
+    (Issue 23 @('fleet', 'blocked') @((Spec "- Depends on: #593`nDepends on: #592"))), # every line counts: still blocked
+    (Issue 24 @('fleet') @((Spec 'Depends on: #592, #999')))                           # open beside unreadable: blocked
 )
 ConvertTo-Json -Depth 8 -InputObject $issues | Set-Content -LiteralPath (Join-Path $dir 'list.json') -Encoding utf8
 function Dep([int] $N, [string] $State, [string] $Reason = 'completed', [bool] $Pr = $false) {
@@ -102,6 +106,10 @@ try {
     Check ($c -notmatch 'issue (edit|comment) 17 ') 'unreadable dependency: nothing changes'
     Check ($c -notmatch 'issue (edit|comment) 18 ') 'not planned note already posted: no second comment'
     Check ($c -notmatch 'issue (edit|comment) 20 ') 'the latest fleet spec wins'
+    Check ($c -notmatch 'issue (edit|comment) 21 ') '"Depends on: none" leaves a hand-set blocked label alone'
+    Check ($c -match 'issue edit 22 .*--add-label blocked') 'a bold "Depends on:" line counts'
+    Check ($c -notmatch 'issue (edit|comment) 23 ') 'every Depends on line is read: one done, one open, stays blocked'
+    Check ($c -match 'issue edit 24 .*--add-label blocked') 'an open dependency blocks even beside an unreadable one'
     Check (@($r.Changes | Where-Object { $_ -match 'label create blocked' }).Count -le 1) 'the label is created at most once'
 
     $d = Invoke-Blocked -DryRun
