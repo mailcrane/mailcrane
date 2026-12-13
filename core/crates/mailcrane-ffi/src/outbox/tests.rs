@@ -70,11 +70,15 @@ fn options(s: &Setup) -> core::SendOptions {
 }
 
 fn draft(s: &Setup, subject: &str) -> ComposeDraft {
+    draft_of(s.account, subject)
+}
+
+fn draft_of(account: i64, subject: &str) -> ComposeDraft {
     ComposeDraft {
         security: Default::default(),
         priority: Default::default(),
         request_read_receipt: false,
-        account_id: s.account,
+        account_id: account,
         to: vec!["Bob <bob@example.net>".into()],
         cc: vec![],
         bcc: vec![],
@@ -993,25 +997,258 @@ async fn an_account_signed_out_for_sending_is_not_asked_to_hold() {
     );
 }
 
-/// #1947 self-review: recovery checks a held message over IMAP, so a JMAP
-/// account's message left `sending` is never checked by it. Counted as
-/// held, it would keep the app's sender waking every few minutes for the
-/// life of the process, settling nothing; it isn't counted.
-#[tokio::test]
-async fn a_jmap_message_left_sending_keeps_no_sender_looping() {
-    let s = setup(&[]).await;
-    let account = account_at(&s, Kind::Jmap, refused_port());
-    let id = schedule_in(&s, account, "JMAP left", now() + 3_600);
+/// Queues a message of `account` and leaves it `sending`, as a stopped
+/// app leaves it.
+fn left_sending_in(s: &Setup, account: i64, subject: &str) -> OutboxId {
+    let mut d = draft(s, subject);
+    d.account_id = account;
+    let id = enqueue_draft(&s.db_path, d).expect("queued");
     Store::open(&s.db_path)
         .expect("store")
-        .set_outbox_state(OutboxId(id), OutboxState::Sending)
+        .set_outbox_state(id, OutboxState::Sending)
         .expect("state");
-    let status = status(&s.db_path, AccountId(account)).expect("status");
-    assert_eq!((status.remaining, status.held), (0, 0));
-    assert_eq!(status.next_attempt_at, None);
-    // An IMAP account's is counted, and checked again.
-    left_sending(&s, "IMAP left");
-    assert_eq!(status_of(&s).held, 1);
+    id
+}
+
+/// Makes `account`'s protocol unreadable, as a damaged row would be: JMAP
+/// with no session URL.
+fn corrupt_protocol(s: &Setup, account: i64) {
+    rusqlite::Connection::open(&s.db_path)
+        .expect("db")
+        .execute(
+            "UPDATE accounts SET protocol = 'jmap', jmap_session_url = NULL WHERE id = ?1",
+            [account],
+        )
+        .expect("corrupt");
+    let store = Store::open(&s.db_path).expect("store");
+    assert!(store.account_protocol(AccountId(account)).is_err());
+}
+
+/// #1955, #1961: recovery settles a message left `sending` on every
+/// account whose protocol it can read (IMAP, JMAP, local), so the status
+/// counts it and `outbox_accounts` lists its account, by one rule. Before
+/// the fix a JMAP or local one was counted by neither, while the account
+/// was still listed: the worker retried it forever.
+#[tokio::test]
+async fn a_message_left_sending_is_counted_and_listed_by_one_rule() {
+    let s = setup(&[]).await;
+    let jmap = account_at(&s, Kind::Jmap, refused_port());
+    let local = account_at(&s, Kind::Local, 1);
+    let unreadable = account_at(&s, Kind::Tls, refused_port());
+    let queued_too = account_at(&s, Kind::Tls, refused_port());
+    for account in [s.account, jmap, local, unreadable, queued_too] {
+        left_sending_in(&s, account, "Left");
+    }
+    let mut d = draft(&s, "Queued");
+    d.account_id = queued_too;
+    enqueue_draft(&s.db_path, d).expect("queued");
+    corrupt_protocol(&s, unreadable);
+    corrupt_protocol(&s, queued_too);
+
+    let counted: Vec<(u32, u32)> = [s.account, jmap, local, unreadable, queued_too]
+        .into_iter()
+        .map(|a| {
+            let st = status(&s.db_path, AccountId(a)).expect("status");
+            (st.remaining, st.held)
+        })
+        .collect();
+    assert_eq!(counted, [(1, 1), (1, 1), (1, 1), (0, 0), (1, 0)]);
+    // An unreadable account is listed only for its queued message.
+    assert_eq!(
+        outbox_accounts(s.db_path.clone()).expect("accounts"),
+        [s.account, jmap, local, queued_too]
+    );
+}
+
+/// The JMAP engine for these tests: one JMAP account on `server`, and the
+/// lease on the shared password store (bound first, so it drops last).
+fn jmap_engine(
+    dir: &tempfile::TempDir,
+    server: &mailcrane_testkit::FakeJmap,
+) -> (
+    crate::secrets::SecretStoreLease,
+    std::sync::Arc<SyncEngine>,
+    String,
+    AccountId,
+) {
+    struct Quiet;
+    impl crate::sync::CoreEventListener for Quiet {
+        fn on_event(&self, _: crate::sync::CoreEvent) {}
+    }
+    let path = dir.path().join("j.db").to_string_lossy().into_owned();
+    let account = Store::open(&path)
+        .expect("store")
+        .insert_jmap_account(
+            &NewAccount {
+                display_name: "Ana".into(),
+                email: "ana@example.org".into(),
+                imap_host: String::new(),
+                imap_port: 0,
+                imap_security: Security::Tls,
+                smtp_host: String::new(),
+                smtp_port: 0,
+                smtp_security: Security::Tls,
+                username: "ana@example.org".into(),
+            },
+            &server.base_url(),
+        )
+        .expect("account");
+    let lease = crate::secrets::share_for_test();
+    let engine = SyncEngine::new(path.clone(), std::sync::Arc::new(Quiet));
+    engine.trust_root_for_test(server.root_cert_der());
+    (lease, engine, path, account)
+}
+
+fn jmap_runtime() -> tokio::runtime::Runtime {
+    tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(1)
+        .enable_all()
+        .build()
+        .expect("runtime")
+}
+
+/// A message of `account` in `path`, left `sending`; its Message-ID
+/// without angle brackets.
+fn jmap_left_sending(path: &str, account: AccountId) -> (OutboxId, String) {
+    let id = enqueue_draft(path, draft_of(account.0, "Left")).expect("queued");
+    let store = Store::open(path).expect("store");
+    store
+        .set_outbox_state(id, OutboxState::Sending)
+        .expect("state");
+    let m = store.get_outbox(id).expect("read").expect("row");
+    let bare = m
+        .message_id_header
+        .trim_matches(|c| c == '<' || c == '>')
+        .to_owned();
+    (id, bare)
+}
+
+/// An email in the fake's Sent mailbox with Message-ID `<message_id>`.
+fn sent_copy(message_id: &str) -> mailcrane_testkit::FakeEmail {
+    mailcrane_testkit::FakeEmail {
+        id: "e-sent".into(),
+        mailbox_id: "mb-sent".into(),
+        received_at: "2026-11-25T08:00:00Z".into(),
+        subject: "Left".into(),
+        from: "ana@example.org".into(),
+        seen: true,
+        raw: format!(
+            "From: ana@example.org\r\nTo: bob@example.net\r\nSubject: Left\r\n\
+             Message-ID: <{message_id}>\r\n\r\nHi\r\n"
+        ),
+    }
+}
+
+fn row_in(path: &str, id: OutboxId) -> mailcrane_store::OutboxMessage {
+    Store::open(path)
+        .expect("store")
+        .get_outbox(id)
+        .expect("read")
+        .expect("there")
+}
+
+/// #1961: a JMAP send stopped in the middle is settled by the app's
+/// recovery against the Sent mailbox: found there, it is sent, with its
+/// copy saved. Before the fix recovery went the IMAP way and failed, and
+/// the message stayed `sending` for good.
+#[test]
+fn jmap_recovery_marks_a_message_found_in_sent_as_sent() {
+    let runtime = jmap_runtime();
+    let server = runtime.block_on(async {
+        mailcrane_testkit::FakeJmap::builder()
+            .user("ana@example.org", "pw")
+            .start()
+            .await
+            .expect("server")
+    });
+    let dir = tempfile::tempdir().expect("dir");
+    let (_lease, engine, path, account) = jmap_engine(&dir, &server);
+    let (found, message_id) = jmap_left_sending(&path, account);
+    let (missing, _) = jmap_left_sending(&path, account);
+    server.deliver(sent_copy(&message_id));
+
+    assert_eq!(engine.recover_outbox(account.0), Ok(1));
+    let m = row_in(&path, found);
+    assert_eq!(
+        (m.state, m.sent_copy),
+        (OutboxState::Sent, mailcrane_store::SentCopy::Saved)
+    );
+    assert_eq!(row_in(&path, missing).state, OutboxState::Queued);
+    let left = status(&path, account).expect("status");
+    assert_eq!((left.remaining, left.held), (1, 0));
+}
+
+/// #1961, #1924's rule on JMAP: with no answer from the server the message
+/// is held, counted, and looked at again within the recheck time; one
+/// this process is sending is left alone.
+#[test]
+fn jmap_recovery_holds_a_message_while_the_server_does_not_answer() {
+    let runtime = jmap_runtime();
+    let server = runtime.block_on(async {
+        mailcrane_testkit::FakeJmap::builder()
+            .user("ana@example.org", "pw")
+            .start()
+            .await
+            .expect("server")
+    });
+    let dir = tempfile::tempdir().expect("dir");
+    let (_lease, engine, path, account) = jmap_engine(&dir, &server);
+    let (held, _) = jmap_left_sending(&path, account);
+    let (going, _) = jmap_left_sending(&path, account);
+    let mark = InFlight::mark(&Store::scope_of(&path), going);
+    // Mailboxes read while the server still answers.
+    assert_eq!(engine.recover_outbox(account.0), Ok(0));
+    assert_eq!(row_in(&path, held).state, OutboxState::Queued);
+    Store::open(&path)
+        .expect("store")
+        .set_outbox_state(held, OutboxState::Sending)
+        .expect("state");
+
+    server.fail_email_query_with(500);
+    let before = now();
+    assert!(engine.recover_outbox(account.0).is_err(), "no answer");
+    assert_eq!(row_in(&path, held).state, OutboxState::Sending);
+    assert_eq!(row_in(&path, going).state, OutboxState::Sending);
+    let left = status(&path, account).expect("status");
+    assert_eq!((left.remaining, left.held), (1, 1));
+    let at = left.next_attempt_at.expect("a time to look again");
+    assert!(at <= now() + outbox::HOLD_RECHECK_SECS && at >= before, "{at}");
+    drop(mark);
+}
+
+/// #1961: a local account's message left `sending` never left the device:
+/// recovery queues it again without connecting, unless this process is
+/// sending it, and the next pass fails it with `no_server` as any other.
+#[tokio::test]
+async fn local_recovery_queues_it_again_without_a_server() {
+    struct Quiet;
+    impl crate::sync::CoreEventListener for Quiet {
+        fn on_event(&self, _: crate::sync::CoreEvent) {}
+    }
+    let s = setup(&[]).await;
+    let local = account_at(&s, Kind::Local, 1);
+    let left = left_sending_in(&s, local, "Left");
+    let going = left_sending_in(&s, local, "Going");
+    let mark = InFlight::mark(&Store::scope_of(&s.db_path), going);
+    let engine = SyncEngine::new(s.db_path.clone(), std::sync::Arc::new(Quiet));
+    let db_path = s.db_path.clone();
+    let recovered = tokio::task::spawn_blocking(move || engine.recover_outbox(local))
+        .await
+        .expect("joined");
+    assert_eq!(recovered, Ok(0));
+    let m = stored(&s, left.0);
+    assert_eq!((m.state, m.attempts), (OutboxState::Queued, 0));
+    assert_eq!(stored(&s, going.0).state, OutboxState::Sending);
+    drop(mark);
+
+    send_outbox_with(&db_path, &s.secrets, AccountId(local), &options(&s))
+        .await
+        .expect("status");
+    let m = stored(&s, left.0);
+    assert_eq!(
+        (m.state, m.last_error.as_deref()),
+        (OutboxState::Failed, Some("no_server"))
+    );
 }
 
 /// #1978: makes the write that records a hold fail `times` times, from a

@@ -550,7 +550,9 @@ pub fn reschedule_outbox(
 pub struct OutboxStatus {
     /// Messages still to send: queued, or left `sending` and waiting for
     /// `recover_outbox` (held while the Sent search gets no answer, #1924),
-    /// not counting those this process is sending right now (#1932).
+    /// not counting those this process is sending right now (#1932). A
+    /// message left `sending` counts only when `recover_outbox` checks its
+    /// account, the rule `outbox_accounts` lists by too (#1955).
     pub remaining: u32,
     /// Of `remaining`, those left `sending` (#1947 review). While it isn't
     /// zero the app runs `recover_outbox` again before its next pass, and
@@ -731,19 +733,27 @@ fn due_ids(db_path: &str, account: AccountId) -> Result<Vec<OutboxId>, SyncFailu
         .collect())
 }
 
+/// Whether [`SyncEngine::recover_outbox`] checks the account's messages
+/// left `sending` (#1955): the one rule for [`status`] and
+/// [`outbox_accounts`], so the two never disagree. Recovery settles them
+/// for every account whose protocol it can read: over IMAP and JMAP in the
+/// Sent folder, on a local account by queueing them again (#1961). An
+/// account whose protocol can't be read (an error, or none for a removed
+/// account) isn't checked, as recovery fails for it: counting its rows
+/// would keep the sender waking for nothing.
+fn recovery_checks(store: &Store, account: AccountId) -> bool {
+    matches!(store.account_protocol(account), Ok(Some(_)))
+}
+
 /// Core's [`outbox::status`], leaving out what this process is sending
 /// right now (#1932).
 fn status(db_path: &str, account: AccountId) -> Result<OutboxStatus, SyncFailure> {
     let store = Store::open(db_path).map_err(|_| failed(events::SyncErrorKind::Storage))?;
     let scope = store.cache_scope();
-    // Recovery checks a message left `sending` in the Sent folder over IMAP.
-    // A JMAP or local account's is never checked by it, so it isn't counted
-    // (#1947 self-review): it would keep the sender waking every few minutes
-    // for nothing, as it stays `sending` either way.
-    let checked = matches!(
-        store.account_protocol(account),
-        Ok(Some(mailcrane_store::Protocol::Imap))
-    ) && !store.is_local_account(account).unwrap_or(false);
+    // A message left `sending` that recovery doesn't check isn't counted
+    // (#1947 self-review): it would keep the sender waking every few
+    // minutes for nothing, as it stays `sending` either way.
+    let checked = recovery_checks(&store, account);
     // A hold this process couldn't record (#1978) counts as held, whatever
     // the protocol: the next pass records it.
     let in_flight = |id| !is_unrecorded(scope, id) && (!checked || is_sending_now(scope, id));
@@ -890,15 +900,31 @@ pub fn list_outbox(db_path: String, account_id: i64) -> Result<Vec<OutboxEntry>,
         .collect())
 }
 
-/// Accounts with messages still to send, for the background sender.
+/// Accounts with messages still to send, for the background sender: one
+/// with a queued message, or one left `sending` that recovery checks
+/// (#1955), by the rule [`OutboxStatus::remaining`] counts with. An account
+/// whose only unsent message recovery can't settle isn't listed, so the
+/// worker doesn't retry for it forever.
 #[uniffi::export]
 pub fn outbox_accounts(db_path: String) -> Result<Vec<i64>, OutboxFailure> {
-    Ok(open(&db_path)?
+    let store = open(&db_path)?;
+    let mut listed = Vec::new();
+    for account in store
         .outbox_accounts()
         .map_err(|_| OutboxFailure::Storage)?
-        .into_iter()
-        .map(|a| a.0)
-        .collect())
+    {
+        // Listed for a `sending` message only when recovery checks it;
+        // otherwise only for a queued one.
+        let keep = recovery_checks(&store, account)
+            || store
+                .next_outbox_attempt(account)
+                .map_err(|_| OutboxFailure::Storage)?
+                .is_some();
+        if keep {
+            listed.push(account.0);
+        }
+    }
+    Ok(listed)
 }
 
 /// Accounts with a Sent copy due now (#1974), for the background sender
@@ -988,14 +1014,17 @@ pub fn edit_outbox(db_path: String, outbox_id: i64) -> Result<i64, OutboxFailure
 #[uniffi::export]
 impl SyncEngine {
     /// For messages left `sending` when the app stopped: marks them sent if
-    /// their Message-ID is in the Sent folder, otherwise queues them again.
-    /// Call on start-up, before `send_outbox`, and again while
-    /// `send_outbox` reports messages left. Returns how many were found
-    /// sent. Messages this process is sending right now are left alone
-    /// (#1932). Blocking.
+    /// their Message-ID is in the Sent folder (over IMAP, or the Sent
+    /// mailbox over JMAP, #1961), otherwise queues them again. A local
+    /// account's are queued again with no connection: nothing of it ever
+    /// left the device. Call on start-up, before `send_outbox`, and again
+    /// while `send_outbox` reports messages left. Returns how many were
+    /// found sent. Messages this process is sending right now are left
+    /// alone (#1932). An account whose protocol can't be read fails with
+    /// a storage error. Blocking.
     pub fn recover_outbox(&self, account_id: i64) -> Result<u32, SyncFailure> {
         let account = AccountId(account_id);
-        let (scope, interrupted) = {
+        let (scope, interrupted, protocol, local) = {
             let store = self.open_store()?;
             let scope = store.cache_scope().to_owned();
             // Messages deleted before the app stopped: their delete stands
@@ -1013,17 +1042,46 @@ impl SyncEngine {
                 .iter()
                 .filter(|m| !is_in_flight(&scope, m.id))
                 .count();
-            (scope, interrupted)
+            // Never guessed (#1961): an unreadable protocol fails as before.
+            let protocol = store
+                .account_protocol(account)
+                .map_err(|_| failed(events::SyncErrorKind::Storage))?
+                .ok_or_else(|| failed(events::SyncErrorKind::Storage))?;
+            // As `status` reads it (#1955): an error counts as not local.
+            let local = store.is_local_account(account).unwrap_or(false);
+            (scope, interrupted, protocol, local)
         };
         if interrupted == 0 {
             return Ok(0);
         }
-        let found = self.with_session(account, |store, session, _listener| {
-            Box::pin(async move {
-                let in_flight = |id| is_in_flight(&scope, id);
-                outbox::recover_interrupted_except(store, session, account, now(), &in_flight).await
+        if local {
+            let store = self.open_store()?;
+            outbox::recover_local_interrupted(&store, account, now(), &|id| {
+                is_in_flight(&scope, id)
             })
-        })?;
+            .map_err(|_| failed(events::SyncErrorKind::Storage))?;
+            return Ok(0);
+        }
+        let found = match protocol {
+            mailcrane_store::Protocol::Jmap { .. } => self
+                .run_jmap(account, |syncer| {
+                    Box::pin(async move {
+                        let in_flight = |id| is_in_flight(&scope, id);
+                        syncer.recover_interrupted_outbox(now(), &in_flight).await
+                    })
+                })
+                // No longer JMAP since the read above (#1961): as unreadable.
+                .unwrap_or_else(|| Err(failed(events::SyncErrorKind::Storage)))?,
+            mailcrane_store::Protocol::Imap => {
+                self.with_session(account, |store, session, _listener| {
+                    Box::pin(async move {
+                        let in_flight = |id| is_in_flight(&scope, id);
+                        outbox::recover_interrupted_except(store, session, account, now(), &in_flight)
+                            .await
+                    })
+                })?
+            }
+        };
         Ok(u32::try_from(found).unwrap_or(u32::MAX))
     }
 }

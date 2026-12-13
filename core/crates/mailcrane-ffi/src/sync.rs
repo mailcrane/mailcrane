@@ -1517,6 +1517,16 @@ impl SyncEngine {
         failed(kind)
     }
 
+    /// Trusts `der` as a root, for a test outside this module whose fake
+    /// server signs with it (#1961).
+    #[cfg(test)]
+    pub(crate) fn trust_root_for_test(&self, der: &[u8]) {
+        *self
+            .extra_root_cert
+            .lock()
+            .unwrap_or_else(|p| p.into_inner()) = Some(der.to_vec());
+    }
+
     /// The test root certificate, if one was set.
     fn extra_root_cert(&self) -> Option<Vec<u8>> {
         #[cfg(test)]
