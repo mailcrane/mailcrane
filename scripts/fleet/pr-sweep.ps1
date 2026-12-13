@@ -203,6 +203,8 @@ param(
     [string] $SeatStateFile,
     # Where the seats' Claude Code transcripts are (#1090); the default is ~/.claude/projects, and none with -ProcessFile.
     [string] $SessionRoot,
+    # The context size that gets a CONTEXT row; the same default as seat-memory.ps1's -ContextTokens.
+    [double] $ContextTokens = 300000,
     # For the tests: the FLAKY step's cache file (#1951); a table sweep otherwise keeps it in .worktrees.
     [string] $FlakyStateFile
 )
@@ -1210,7 +1212,7 @@ if ($ProcessFile -or (-not $Json -and -not $NoBoard -and -not $env:GITHUB_ACTION
         if ($SeatRoot) {
             foreach ($seat in @(Get-SeatProcesses $procList | ForEach-Object { "$($_.seat)" } | Sort-Object -Unique)) {
                 $tokens = Get-SeatContextTokens $SeatRoot $seat
-                if ($null -ne $tokens -and $tokens -gt 300000) { $bigOnes += [pscustomobject]@{ Seat = $seat; Tokens = $tokens } }
+                if ($null -ne $tokens -and $tokens -gt $ContextTokens) { $bigOnes += [pscustomobject]@{ Seat = $seat; Tokens = $tokens } }
             }
         }
         [pscustomobject]@{ Offline = $missing; Running = @(Get-SeatProcesses $procList | ForEach-Object { "$($_.seat)" } | Sort-Object -Unique); Context = $bigOnes }
@@ -1514,7 +1516,7 @@ if ($offline.Count -gt 0) {
     Write-Output "SEATS OFFLINE (no running process; rule 119): $(@($offline | ForEach-Object { "$($_.Seat) ($($_.LastSeen))" }) -join '; '). The lead restarts a seat listed on 2 sweeps in a row with start-fleet.ps1 -Restart <seat> -Unattended, at most once an hour (docs/fleet.md, a seat that crashed or vanished)."
 }
 if ($bigContext.Count -gt 0) {
-    Write-Output "CONTEXT (last turn over 300k tokens: every turn rereads it; #1090): $(@($bigContext | ForEach-Object { '{0} ({1:n0}k)' -f $_.Seat, [math]::Round($_.Tokens / 1000, 0) }) -join '; '). The lead restarts it at its next merge boundary (docs/fleet.md, Restarting a seat)."
+    Write-Output "CONTEXT (last turn over $([math]::Round($ContextTokens / 1000, 0))k tokens: every turn rereads it; #1090): $(@($bigContext | ForEach-Object { '{0} ({1:n0}k)' -f $_.Seat, [math]::Round($_.Tokens / 1000, 0) }) -join '; '). The lead restarts it at its next merge boundary (docs/fleet.md, Restarting a seat)."
 }
 if ($staleTasks.Count -gt 0) {
     # Not expected and not running, with work still on the board (#1234): fix the item, or start the seat

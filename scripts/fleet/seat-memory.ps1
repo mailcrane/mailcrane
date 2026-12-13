@@ -72,24 +72,35 @@ function Get-SeatProcesses($Processes) {
 function Get-SeatContextTokens([string] $Root, [string] $Seat) {
     if (-not $Root -or -not (Test-Path -LiteralPath $Root)) { return $null }
     $needle = '"customTitle":"mailbot.' + $Seat + '"'
-    foreach ($dir in @(Get-ChildItem -LiteralPath $Root -Directory -Filter '*mailcrane*' -ErrorAction SilentlyContinue)) {
-        foreach ($f in @(Get-ChildItem -LiteralPath $dir.FullName -Filter '*.jsonl' -File -ErrorAction SilentlyContinue | Sort-Object LastWriteTimeUtc -Descending)) {
+    # All project folders together (worktree seats have their own), newest first.
+    $files = @(Get-ChildItem -LiteralPath $Root -Directory -Filter '*mailcrane*' -ErrorAction SilentlyContinue | ForEach-Object {
+            Get-ChildItem -LiteralPath $_.FullName -Filter '*.jsonl' -File -ErrorAction SilentlyContinue } | Sort-Object LastWriteTimeUtc -Descending)
+    foreach ($f in $files) {
+        foreach ($once in 1) {
             try {
                 $named = $false
-                foreach ($line in ([IO.File]::ReadLines($f.FullName) | Select-Object -First 40)) { if ($line.Contains($needle)) { $named = $true; break } }
-                if (-not $named) { continue }
+                # Opened shared for writing: the seat's own process holds its live transcript.
                 $stream = [IO.File]::Open($f.FullName, 'Open', 'Read', 'ReadWrite')
                 try {
+                    $reader = New-Object IO.StreamReader($stream, [Text.Encoding]::UTF8, $false, 4096, $true)
+                    for ($i = 0; $i -lt 40 -and -not $reader.EndOfStream; $i++) { if ($reader.ReadLine().Contains($needle)) { $named = $true; break } }
+                    if (-not $named) { continue }
                     $take = [int][Math]::Min($stream.Length, 2MB)
                     $null = $stream.Seek(-$take, 'End')
                     $buf = New-Object byte[] $take
                     $got = $stream.Read($buf, 0, $take)
                     $text = [Text.Encoding]::UTF8.GetString($buf, 0, $got)
                 } finally { $stream.Dispose() }
-                $m = [regex]::Matches($text, '"input_tokens":(\d+)[^}]*?"cache_read_input_tokens":(\d+)')
-                if ($m.Count -eq 0) { return $null }
-                $last = $m[$m.Count - 1]
-                return ([double]$last.Groups[1].Value + [double]$last.Groups[2].Value)
+                # The seat's own last turn: not a sub-agent (sidechain) line, not an all-zero synthetic one.
+                $total = $null
+                foreach ($line in $text.Split("`n")) {
+                    if ($line.Contains('"isSidechain":true')) { continue }
+                    $m = [regex]::Match($line, '"input_tokens":(\d+)[^}]*?"cache_read_input_tokens":(\d+)')
+                    if (-not $m.Success) { continue }
+                    $sum = [double]$m.Groups[1].Value + [double]$m.Groups[2].Value
+                    if ($sum -gt 0) { $total = $sum }
+                }
+                return $total
             } catch { continue }
         }
     }
