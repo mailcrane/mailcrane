@@ -3,7 +3,7 @@
   "auto-ready.test.ps1": 19,
   "board-setup.test.ps1": 1,
   "board-sync-triggers.test.ps1": 1,
-  "board-sync.test.ps1": 13,
+  "board-sync.test.ps1": 17,
   "board-tasks.test.ps1": 3,
   "bus-watchdog.test.ps1": 8,
   "ci-cancel.test.ps1": 2,
