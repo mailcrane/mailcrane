@@ -64,8 +64,15 @@ fn the_floor_round_trips_survives_an_edit_and_an_upload_clears_it() -> R {
     let id = store.create_draft(account, &fields("One"), "a@example.org", NOW)?;
     assert_eq!(store.draft_upload_floor(id)?, None, "none on a new draft");
     let written = floor(drafts, 1);
-    store.set_draft_upload_floor(id, &written)?;
+    store.set_draft_upload_floor(id, Some(&written))?;
     assert_eq!(store.draft_upload_floor(id)?, Some(written));
+    store.set_draft_upload_floor(id, None)?;
+    assert_eq!(
+        store.draft_upload_floor(id)?,
+        None,
+        "a refused APPEND clears it"
+    );
+    store.set_draft_upload_floor(id, Some(&written))?;
 
     store.update_draft(id, &fields("Two"), NOW + 1)?;
     assert_eq!(
@@ -89,7 +96,7 @@ fn the_floor_round_trips_survives_an_edit_and_an_upload_clears_it() -> R {
 fn a_draft_deleted_with_an_upload_unfinished_leaves_its_floor() -> R {
     let (store, account, drafts) = fixture()?;
     let id = store.create_draft(account, &fields("One"), "a@example.org", NOW)?;
-    store.set_draft_upload_floor(id, &floor(drafts, 1))?;
+    store.set_draft_upload_floor(id, Some(&floor(drafts, 1)))?;
     store.delete_draft(id)?;
 
     let left = store.draft_upload_leftovers(account)?;
@@ -107,9 +114,9 @@ fn a_draft_deleted_with_an_upload_unfinished_leaves_its_floor() -> R {
 fn removing_the_account_leaves_nothing_behind() -> R {
     let (store, account, drafts) = fixture()?;
     let kept = store.create_draft(account, &fields("One"), "a@example.org", NOW)?;
-    store.set_draft_upload_floor(kept, &floor(drafts, 1))?;
+    store.set_draft_upload_floor(kept, Some(&floor(drafts, 1)))?;
     let deleted = store.create_draft(account, &fields("Two"), "b@example.org", NOW)?;
-    store.set_draft_upload_floor(deleted, &floor(drafts, 1))?;
+    store.set_draft_upload_floor(deleted, Some(&floor(drafts, 1)))?;
     store.delete_draft(deleted)?;
 
     assert!(store.delete_account(account)?);

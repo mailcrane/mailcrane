@@ -980,23 +980,24 @@ impl Store {
         Ok(())
     }
 
-    /// Records where an upload try begins, before its APPEND (#2205).
-    /// [`Store::draft_uploaded`] clears it.
+    /// Records where an upload try begins, before its APPEND (#2205), or
+    /// with `None` that no try is unfinished. [`Store::draft_uploaded`]
+    /// clears it too.
     pub fn set_draft_upload_floor(
         &self,
         id: DraftId,
-        floor: &DraftUploadFloor,
+        floor: Option<&DraftUploadFloor>,
     ) -> Result<(), StoreError> {
         self.conn.execute(
             "UPDATE drafts SET upload_folder_id = ?2, upload_uidvalidity = ?3, \
              upload_first_uidnext = ?4, upload_uidnext = ?5, upload_version = ?6 WHERE id = ?1",
             params![
                 id.0,
-                floor.folder.0,
-                floor.uidvalidity,
-                floor.first_uidnext,
-                floor.uidnext,
-                floor.version
+                floor.map(|f| f.folder.0),
+                floor.map(|f| f.uidvalidity),
+                floor.map(|f| f.first_uidnext),
+                floor.map(|f| f.uidnext),
+                floor.map(|f| f.version)
             ],
         )?;
         Ok(())

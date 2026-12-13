@@ -507,13 +507,9 @@ pub async fn upload_drafts(
         match remove_leftovers(store, session, account, &leftovers, folder, &raw_name).await {
             Ok(()) => {}
             Err(ChangeError::Imap(ImapError::Store(e))) => return Err(SyncError::Store(e)),
-            // Kept for the next upload; the drafts wait with them, as after
-            // any failed upload, without counting it against one of them.
-            Err(error) => {
-                tracing::info!(%error, "draft leftovers not removed yet");
-                report.remaining = pending.len();
-                return Ok(report);
-            }
+            // Kept for the next upload. The drafts still go: a leftover the
+            // server won't let go of must not hold them back (#2205 review).
+            Err(error) => tracing::info!(%error, "draft leftovers not removed yet"),
         }
     }
     for (index, draft) in pending.iter().enumerate() {
@@ -581,17 +577,39 @@ async fn remove_leftovers(
         .collect();
     for leftover in leftovers {
         // Another Drafts folder, or this one renumbered: they can't be told
-        // from other copies now. A draft of the account with the same id (an
-        // undone send, #1042) takes over its copies, which its own upload
-        // replaces.
+        // from other copies now.
         let void = leftover.folder != folder
             || info.uidvalidity == 0
-            || leftover.uidvalidity != info.uidvalidity
-            || store
-                .find_draft(&leftover.message_id_header)
+            || leftover.uidvalidity != info.uidvalidity;
+        // A draft of the account with the same id (an undone send, #1042)
+        // takes over its copies as its own unfinished upload's, so its next
+        // upload replaces them rather than keep them as conflicts. No version
+        // of it matches, so none is taken as that upload.
+        let restored = store
+            .find_draft(&leftover.message_id_header)
+            .map_err(store_error)?
+            .filter(|d| d.account_id == account);
+        if let (false, Some(draft)) = (void, &restored) {
+            let first_uidnext = store
+                .draft_upload_floor(draft.id)
                 .map_err(store_error)?
-                .is_some_and(|d| d.account_id == account);
-        if !void {
+                .filter(|f| f.folder == folder && f.uidvalidity == leftover.uidvalidity)
+                .map_or(leftover.first_uidnext, |f| {
+                    f.first_uidnext.min(leftover.first_uidnext)
+                });
+            store
+                .set_draft_upload_floor(
+                    draft.id,
+                    Some(&DraftUploadFloor {
+                        folder,
+                        uidvalidity: leftover.uidvalidity,
+                        first_uidnext,
+                        uidnext: u32::MAX,
+                        version: i64::MIN,
+                    }),
+                )
+                .map_err(store_error)?;
+        } else if !void {
             // No answer (#1924): tried again next time.
             let Some(hits) = session
                 .uid_search_message_id(&leftover.message_id_header)
@@ -744,19 +762,29 @@ async fn upload_one(
                 store
                     .set_draft_upload_floor(
                         draft.id,
-                        &DraftUploadFloor {
+                        Some(&DraftUploadFloor {
                             folder,
                             uidvalidity: info.uidvalidity,
                             first_uidnext,
                             uidnext: info.uidnext,
                             version: draft.version,
-                        },
+                        }),
                     )
                     .map_err(store_error)?;
             }
-            let appended = session
-                .append(raw_name, AppendFlags::Draft, message)
-                .await?;
+            let appended = match session.append(raw_name, AppendFlags::Draft, message).await {
+                Ok(appended) => appended,
+                // A tagged NO stored nothing: the floor goes back to what it
+                // was, so it doesn't widen over copies that aren't ours
+                // (#2205 review).
+                Err(ChangeError::Refused { transient: false }) => {
+                    store
+                        .set_draft_upload_floor(draft.id, floor.as_ref())
+                        .map_err(store_error)?;
+                    return Err(ChangeError::Refused { transient: false });
+                }
+                Err(error) => return Err(error),
+            };
             match appended {
                 Some(uid) => Some(uid),
                 // Without UIDPLUS: the new copy is the one that wasn't there

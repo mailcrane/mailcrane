@@ -1446,28 +1446,96 @@ async fn a_draft_retired_by_its_delete_after_a_lost_append_ok_leaves_no_copy() {
 /// replaces: one copy, no conflict draft (#2205).
 #[tokio::test]
 async fn an_undone_send_after_a_lost_append_ok_leaves_one_copy() {
+    // Uploaded before, the restored draft gets its old copy back: the lost
+    // OK's copy must still not become a conflict draft (#2205 review).
+    for uploaded_first in [false, true] {
+        let imap = fake(&[], true).await;
+        let store = Store::open_in_memory().expect("store");
+        let account = setup(&imap, &store).await;
+        let typed = DraftFields {
+            to: vec!["Bob <bob@example.net>".into()],
+            ..fields("Sent then undone")
+        };
+        let id = save_draft(&store, account, None, &typed, NOW).expect("saved");
+        let typed = if uploaded_first {
+            assert_eq!(upload(&imap, &store, account, NOW).await.uploaded, 1);
+            let edited = DraftFields {
+                subject: "Sent then undone, edited".into(),
+                ..typed
+            };
+            save_draft(&store, account, Some(id), &edited, NOW + 1).expect("saved");
+            edited
+        } else {
+            typed
+        };
+        upload_losing_the_append_ok(&imap, &store, account, NOW + 1).await;
+        let compose = compose_of_fields(account, typed);
+        let queued =
+            crate::outbox::enqueue_from_draft(&store, &compose, Some(id), NOW + 10, NOW + 2)
+                .expect("queued");
+        delete_draft(&store, id, NOW + 2).expect("deleted");
+        crate::outbox::undo_send(&store, queued, NOW + 3)
+            .expect("undo")
+            .expect("in time");
+
+        // As a sync does: the queued expunge of the old copy first (#1476).
+        let report = replay_and_upload(&imap, &store, account, LATER).await;
+        assert_eq!(
+            (report.uploaded, report.conflicts),
+            (1, 0),
+            "{uploaded_first}"
+        );
+        let live = live_drafts(&imap).await;
+        assert_eq!(live.len(), 1, "{uploaded_first}: {live:?}");
+        let drafts = store.list_drafts(account).expect("list");
+        assert_eq!(drafts.len(), 1, "{uploaded_first}");
+        assert_eq!(drafts[0].server_uid, Some(live[0].0), "{uploaded_first}");
+    }
+}
+
+#[tokio::test]
+async fn a_refused_append_leaves_no_floor() {
     let imap = fake(&[], true).await;
     let store = Store::open_in_memory().expect("store");
     let account = setup(&imap, &store).await;
-    let typed = DraftFields {
-        to: vec!["Bob <bob@example.net>".into()],
-        ..fields("Sent then undone")
-    };
-    let id = save_draft(&store, account, None, &typed, NOW).expect("saved");
-    upload_losing_the_append_ok(&imap, &store, account, NOW).await;
-    let compose = compose_of_fields(account, typed);
-    let queued = crate::outbox::enqueue_from_draft(&store, &compose, Some(id), NOW + 10, NOW)
-        .expect("queued");
-    delete_draft(&store, id, NOW).expect("deleted");
-    crate::outbox::undo_send(&store, queued, NOW + 1)
-        .expect("undo")
-        .expect("in time");
+    let id = save_draft(&store, account, None, &fields("Over quota"), NOW).expect("saved");
+    let refusing = flaky(
+        &imap,
+        &[Fault::RefuseCommand {
+            folder: None,
+            text: "APPEND".into(),
+        }],
+    )
+    .await;
+    let report = upload(&refusing, &store, account, NOW).await;
+    assert_eq!((report.uploaded, report.remaining), (0, 1));
+    assert_eq!(store.draft_upload_floor(id).expect("read"), None);
+    assert!(live_drafts(&imap).await.is_empty());
+}
 
-    let report = upload(&imap, &store, account, LATER).await;
-    assert_eq!((report.uploaded, report.conflicts), (1, 0));
-    let live = live_drafts(&imap).await;
-    assert_eq!(live.len(), 1, "{live:?}");
-    let drafts = store.list_drafts(account).expect("list");
-    assert_eq!(drafts.len(), 1);
-    assert_eq!(drafts[0].server_uid, Some(live[0].0));
+#[tokio::test]
+async fn a_leftover_the_server_keeps_refusing_does_not_hold_back_drafts() {
+    let imap = fake(&[], true).await;
+    let store = Store::open_in_memory().expect("store");
+    let account = setup(&imap, &store).await;
+    let gone = save_draft(&store, account, None, &fields("Deleted"), NOW).expect("saved");
+    upload_losing_the_append_ok(&imap, &store, account, NOW).await;
+    delete_draft(&store, gone, NOW + 1).expect("deleted");
+    save_draft(&store, account, None, &fields("Still going"), NOW + 2).expect("saved");
+
+    let refusing = flaky(
+        &imap,
+        &[Fault::RefuseCommand {
+            folder: None,
+            text: "STORE".into(),
+        }],
+    )
+    .await;
+    let report = upload(&refusing, &store, account, LATER).await;
+    assert_eq!(report.uploaded, 1, "the new draft still goes");
+    assert_eq!(
+        store.draft_upload_leftovers(account).expect("read").len(),
+        1,
+        "kept for the next try"
+    );
 }
