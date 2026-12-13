@@ -58,12 +58,13 @@ function Start-Run([string] $Name, [int] $Sleep) {
         'powershell.exe', '-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', $top, $pidFile, "$Sleep")
     $null = $p.Handle
     $until = (Get-Date).AddSeconds(120)
-    while (-not (Test-Path $pidFile) -and (Get-Date) -lt $until) { Start-Sleep -Milliseconds 200 }
+    while (-not ((Test-Path $pidFile) -and (Get-Content -Raw $pidFile -ErrorAction SilentlyContinue) -match '\d') -and (Get-Date) -lt $until) { Start-Sleep -Milliseconds 200 }
     $grandPid = 0
     if (Test-Path $pidFile) { $t = (Get-Content -Raw $pidFile).Trim(); if ($t) { $grandPid = [int]$t } }
     return [pscustomobject]@{ Process = $p; GrandPid = $grandPid; Name = $Name }
 }
 function Wait-Gone([int] $Id, [int] $Seconds) {
+    if ($Id -le 0) { return $false }
     $until = (Get-Date).AddSeconds($Seconds)
     while ((Get-Process -Id $Id -ErrorAction SilentlyContinue) -and (Get-Date) -lt $until) { Start-Sleep -Milliseconds 200 }
     return -not (Get-Process -Id $Id -ErrorAction SilentlyContinue)
@@ -113,8 +114,8 @@ try {
         'powershell.exe', '-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', $daemonTop, $pidFile, $leftFile)
     $null = $p.Handle
     Check ($p.WaitForExit(120000) -and (Test-Path $pidFile) -and (Test-Path $leftFile)) 'the run that starts the daemon ends' (Get-Output $dRun)
-    $daemonPid = if (Test-Path $pidFile) { [int]((Get-Content -Raw $pidFile).Trim()) } else { 0 }
-    $leftPid = if (Test-Path $leftFile) { [int]((Get-Content -Raw $leftFile).Trim()) } else { 0 }
+    $daemonPid = if ((Test-Path $pidFile) -and (Get-Content -Raw $pidFile) -match '\d') { [int]((Get-Content -Raw $pidFile).Trim()) } else { 0 }
+    $leftPid = if ((Test-Path $leftFile) -and (Get-Content -Raw $leftFile) -match '\d') { [int]((Get-Content -Raw $leftFile).Trim()) } else { 0 }
     $grandPids += $daemonPid, $leftPid
     # The watchdog has acted once it has stopped the ordinary leftover; only then does the daemon check mean anything.
     Check ($leftPid -gt 0 -and (Wait-Gone $leftPid 90)) "the watchdog stopped the run's ordinary leftover" (Get-Output $dRun)
@@ -127,7 +128,7 @@ try {
     foreach ($g in $grandPids) { if ($g) { Stop-Process -Id $g -Force -ErrorAction SilentlyContinue } }
     & powershell.exe -NoProfile -ExecutionPolicy Bypass -File $heavy -Cancel *> $null
     foreach ($v in & $envNames) { Remove-Item "Env:\$($v.Name)" -ErrorAction SilentlyContinue }
-    foreach ($k in $savedEnv.Keys) { Set-Item "Env:\$k" $savedEnv[$k] }
+    foreach ($k in $savedEnv.Keys) { try { Set-Item "Env:\$k" $savedEnv[$k] } catch { Write-Host "could not restore $k" } }
     Start-Sleep -Milliseconds 500
     Remove-Item -Recurse -Force $tmp -ErrorAction SilentlyContinue
 }
