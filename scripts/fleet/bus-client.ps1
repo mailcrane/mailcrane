@@ -109,12 +109,13 @@ function Read-BusHttpResponse([IO.Stream] $Stream, [Diagnostics.Stopwatch] $Cloc
 # writes the keyed request ($Method /api/$Path, $Body a JSON string or $null) to the SAME stream and returns the
 # parsed JSON answer. It never reconnects: when the peer closed after the proof (an idle timeout, a bus restart,
 # a swapped listener) or the proof answer says HTTP/1.0 or Connection: close, the call fails with 'bus proof
-# failed (...)' before any key byte is written. Throws, with no key in any message: 'bus host is not loopback',
+# failed (...)' before any key byte is written; a failure after the key request started is 'bus call failed (...)'.
+# For localhost it tries ::1, then 127.0.0.1, moving on only after a 'bus proof failed'. Throws, with no key in any message: 'bus host is not loopback',
 # 'bus proof failed (<reason>)', 'bus call failed (<reason>)', 'bus answered HTTP <code>', 'bus key is not a
 # token', 'no bus secret'. $TimeoutMs bounds the whole call, $MaxBytes the keyed answer's body (the proof's is
 # capped at 64 KB).
 function Invoke-BusKeyed([string] $SynapseHome, [string] $HostName, [int] $Port, [string] $Key, [string] $Method,
-    [string] $Path, [string] $Body = $null, [string] $Project = 'mailcrane', [int] $TimeoutMs = 5000, [int] $MaxBytes = 4194304) {
+    [string] $Path, [AllowNull()] $Body = $null, [string] $Project = 'mailcrane', [int] $TimeoutMs = 5000, [int] $MaxBytes = 4194304) {
     if ($HostName -notin '127.0.0.1', 'localhost', '::1') { throw 'bus host is not loopback' }
     # A key with a CR/LF or any byte outside printable ASCII would split the header: refuse, never write it.
     if (-not $Key -or $Key -notmatch '^[\x21-\x7e]+\z') { throw 'bus key is not a token' }
@@ -124,18 +125,33 @@ function Invoke-BusKeyed([string] $SynapseHome, [string] $HostName, [int] $Port,
     if ($Port -lt 1 -or $Port -gt 65535) { throw 'bus port is not valid' }
     try { $secret = Get-BusSecret $SynapseHome } catch { $secret = $null }
     if (-not $secret) { throw 'no bus secret' }
-    $nonce = New-BusNonce
-    # One address, from the validated host: localhost is the IPv4 loopback, ::1 the IPv6 one.
-    $addr = if ($HostName -eq '::1') { [Net.IPAddress]::IPv6Loopback } else { [Net.IPAddress]::Loopback }
-    $hostHeader = if ($HostName -eq '::1') { "[::1]:$Port" } else { "${HostName}:$Port" }
+    # The loopback addresses to try, in order, from the validated host: ::1 is IPv6, 127.0.0.1 IPv4, and localhost
+    # either (::1 first, as Windows resolves it). The next address is tried only after a 'bus proof failed', which
+    # always means no key byte was written; once the key is written nothing is retried.
+    $addrs = if ($HostName -eq '::1') { @([Net.IPAddress]::IPv6Loopback) } elseif ($HostName -eq 'localhost') { @([Net.IPAddress]::IPv6Loopback, [Net.IPAddress]::Loopback) } else { @([Net.IPAddress]::Loopback) }
     $clock = [Diagnostics.Stopwatch]::StartNew()
+    $failure = $null
+    foreach ($addr in $addrs) {
+        try { return (Invoke-BusKeyedOnce $addr $clock $secret $HostName $Port $Key $Method $Path $Body $Project $TimeoutMs $MaxBytes) }
+        catch { $failure = $_; if ("$($_.Exception.Message)" -notlike 'bus proof failed*') { throw } }
+    }
+    throw $failure
+}
+
+# One attempt of Invoke-BusKeyed on one loopback address (see there): connect, proof, then the keyed call, all on
+# the one connection. 'bus proof failed (...)' means no key byte was written; once the key request's first byte may
+# have gone out, every failure is 'bus call failed (...)'.
+function Invoke-BusKeyedOnce([Net.IPAddress] $addr, [Diagnostics.Stopwatch] $clock, [string] $secret, [string] $HostName, [int] $Port,
+    [string] $Key, [string] $Method, [string] $Path, $Body, [string] $Project, [int] $TimeoutMs, [int] $MaxBytes) {
+    $nonce = New-BusNonce
+    $hostHeader = if ($HostName -eq '::1') { "[::1]:$Port" } else { "${HostName}:$Port" }
     $client = New-Object Net.Sockets.TcpClient ($addr.AddressFamily)
     $phase = 'proof'
     try {
         try {
             $client.NoDelay = $true
             $iar = $client.BeginConnect($addr, $Port, $null, $null)
-            if (-not $iar.AsyncWaitHandle.WaitOne($TimeoutMs)) { throw 'BUSIO:no answer' }
+            if (-not $iar.AsyncWaitHandle.WaitOne([Math]::Max(1, $TimeoutMs - [int]$clock.ElapsedMilliseconds))) { throw 'BUSIO:no answer' }
             $client.EndConnect($iar)
             if (-not [Net.IPAddress]::IsLoopback($client.Client.RemoteEndPoint.Address)) { throw 'BUSIO:the peer is not loopback' }
             $stream = $client.GetStream()
@@ -151,7 +167,6 @@ function Invoke-BusKeyed([string] $SynapseHome, [string] $HostName, [int] $Port,
             # The peer must still be there, with nothing unsolicited waiting: a closed or chatty socket is not the
             # one that proved itself a moment ago.
             if ($client.Client.Poll(0, [Net.Sockets.SelectMode]::SelectRead) -or $client.Client.Available -gt 0) { throw 'BUSIO:the connection did not stay open after the proof' }
-            $phase = 'call'
             $payload = $null
             $hdr = "$Method /api/$Path HTTP/1.1`r`nHost: $hostHeader`r`nX-Dev-Key: $Key`r`nX-Dev-Project: $Project`r`nAccept: application/json`r`nConnection: close`r`n"
             if ($null -ne $Body) {
@@ -159,6 +174,8 @@ function Invoke-BusKeyed([string] $SynapseHome, [string] $HostName, [int] $Port,
                 $hdr += "Content-Type: application/json`r`nContent-Length: $($payload.Length)`r`n"
             }
             $out = [Text.Encoding]::ASCII.GetBytes($hdr + "`r`n")
+            # From here a key byte may be on the wire: every failure below is a call failure, never a proof failure.
+            $phase = 'call'
             $stream.Write($out, 0, $out.Length)
             if ($payload) { $stream.Write($payload, 0, $payload.Length) }
             $stream.Flush()
@@ -166,8 +183,6 @@ function Invoke-BusKeyed([string] $SynapseHome, [string] $HostName, [int] $Port,
         } catch {
             $m = "$($_.Exception.Message)"
             if ($m -like 'bus *' -or $m -like 'no bus *') { throw }
-            # The peer going away or a failed write right after the proof, before one answer byte, is the proof's failure.
-            if ($phase -eq 'call' -and ($m -eq 'BUSIO:the connection was closed' -or $m -notlike 'BUSIO:*')) { throw 'bus proof failed (the connection did not stay open after the proof)' }
             $why = if ($m -like 'BUSIO:*') { $m.Substring(6) } else { 'no answer in time, or the connection failed' }
             if ($phase -eq 'proof') { throw "bus proof failed ($why)" }
             throw "bus call failed ($why)"

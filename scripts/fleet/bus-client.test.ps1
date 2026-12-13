@@ -38,7 +38,7 @@ function Get-FreePort {
 # mode answers the proof, closes the connection, frees the port and starts an attacker listener on it that logs
 # everything it is sent. It runs in a runspace and stops when $State.stop is set.
 $serverScript = {
-    param($Port, $Mode, $Secret, $State)
+    param($Port, $Mode, $Secret, $State, $Bind)
     function Read-Req($st) {
         $buf = New-Object Collections.Generic.List[byte]; $one = New-Object byte[] 1
         while ($true) {
@@ -69,7 +69,7 @@ $serverScript = {
         if ($bad) { $p = '0' * 64 }
         return "{`"proof`":`"$p`",`"pid`":42,`"instance`":`"inst1`"}"
     }
-    $l = New-Object Net.Sockets.TcpListener ([Net.IPAddress]::Loopback), $Port
+    $l = New-Object Net.Sockets.TcpListener ([Net.IPAddress]::Parse($Bind)), $Port
     $l.Start()
     $connId = 0
     try {
@@ -126,6 +126,8 @@ $serverScript = {
                         $keyed = $rq.Head -match '(?im)^x-dev-key:'
                         $State.keyed.Add("$id") | Out-Null
                         switch ($Mode) {
+                            'stallkeyed'   { Start-Sleep -Seconds 6 }
+                            'closekeyed'   { $cl.Close() }
                             'notjsonkeyed' { Reply $st 'plain text' }
                             'bigkeyed'     { Reply $st ('{"x":"' + ('a' * 3000) + '"}') }
                             'http500'      { $b = [Text.Encoding]::UTF8.GetBytes('{}'); Send $st "HTTP/1.1 500 Oops`r`nContent-Length: 2`r`n`r`n{}" }
@@ -141,17 +143,17 @@ $serverScript = {
 $modeOf = @{ notjsonkeyed = 'ok'; bigkeyed = 'ok'; http500 = 'ok' }
 
 # Runs $Call against a fake bus in $Mode. Returns the result, the error message, and the fake's logs.
-function Invoke-Case([string] $Mode, [scriptblock] $Call, [int] $Port = (Get-FreePort)) {
+function Invoke-Case([string] $Mode, [scriptblock] $Call, [int] $Port = (Get-FreePort), [string] $Bind = '127.0.0.1') {
     $state = [hashtable]::Synchronized(@{ stop = $false
         log = [Collections.ArrayList]::Synchronized((New-Object Collections.ArrayList))
         attacker = [Collections.ArrayList]::Synchronized((New-Object Collections.ArrayList))
         nonces = [Collections.ArrayList]::Synchronized((New-Object Collections.ArrayList))
         keyed = [Collections.ArrayList]::Synchronized((New-Object Collections.ArrayList)) })
-    $ps = [powershell]::Create().AddScript($serverScript).AddArgument($Port).AddArgument($Mode).AddArgument($secret).AddArgument($state)
+    $ps = [powershell]::Create().AddScript($serverScript).AddArgument($Port).AddArgument($Mode).AddArgument($secret).AddArgument($state).AddArgument($Bind)
     $async = $ps.BeginInvoke()
     $up = $false
     for ($i = 0; $i -lt 100 -and -not $up; $i++) {
-        try { $t = New-Object Net.Sockets.TcpClient; $t.Connect('127.0.0.1', $Port); $t.Close(); $up = $true } catch { Start-Sleep -Milliseconds 50 }
+        try { $t = New-Object Net.Sockets.TcpClient; $t.Connect($Bind, $Port); $t.Close(); $up = $true } catch { Start-Sleep -Milliseconds 50 }
     }
     # The probe above is itself a connection: let the fake finish with it and clear its log.
     Start-Sleep -Milliseconds 150
@@ -164,7 +166,7 @@ function Invoke-Case([string] $Mode, [scriptblock] $Call, [int] $Port = (Get-Fre
     $ps.Dispose()
     return @{ Result = $r; Error = $err; State = $state; Log = @($state.log); Attacker = @($state.attacker) }
 }
-function Call-Keyed($Port, [string] $Method = 'GET', [string] $Path = 'tasks', [string] $Body = $null, [int] $TimeoutMs = 5000, [int] $MaxBytes = 4194304, [string] $Key = $fakeKey) {
+function Call-Keyed($Port, [string] $Method = 'GET', [string] $Path = 'tasks', $Body = $null, [int] $TimeoutMs = 5000, [int] $MaxBytes = 4194304, [string] $Key = $fakeKey) {
     return Invoke-BusKeyed $dir '127.0.0.1' $Port $Key $Method $Path $Body 'mailcrane' $TimeoutMs $MaxBytes
 }
 function Has-Key($Text) { return ("$Text").Contains($fakeKey) }
@@ -178,6 +180,7 @@ try {
     $conns = @($c.Log | ForEach-Object { ($_ -split '\|')[0] })
     Check ($c.Log.Count -eq 2 -and $conns[0] -eq $conns[1] -and $c.Log[0] -match 'GET /api/bus-proof\?nonce=' -and $c.Log[0] -notmatch '(?i)x-dev-key') 'the proof comes first, without the key, and the call is on the same connection'
     Check ((Keyed-Reqs $c).Count -eq 1 -and $c.Log[1] -match "X-Dev-Key: $([regex]::Escape($fakeKey))" -and $c.Log[1] -match 'X-Dev-Project: mailcrane') 'the key was seen exactly once, in the second request'
+    Check ($c.Log[1] -notmatch '(?i)content-length|content-type') 'a GET carries no body headers'
     Check ($c.Log[0] -match 'Connection: keep-alive') 'the proof asks to keep the connection'
 
     # 2. POST and PATCH with a body.
@@ -188,7 +191,7 @@ try {
 
     # 3. The listener is swapped between the proof and the call: the attacker gets nothing, and the message holds no key.
     $c = Invoke-Case 'drop' { param($p) Call-Keyed $p 'GET' 'tasks' }
-    Check ($c.Error -match '^bus proof failed' -and -not (Has-Key $c.Error)) "a connection closed after the proof fails closed (got '$($c.Error)')"
+    Check ($c.Error -match '^bus (proof|call) failed' -and -not (Has-Key $c.Error)) "a connection closed after the proof fails closed (got '$($c.Error)')"
     Check ($c.Attacker.Count -eq 0 -or -not (Has-Key ($c.Attacker -join ''))) 'the attacker that took the port received no key'
     Check (-not (Has-Key ($c.Attacker -join '')) -and -not (($c.Attacker -join '') -match '(?i)x-dev-key')) 'the attacker received no X-Dev-Key header at all'
     Check (@($c.Log | Where-Object { Has-Key $_ }).Count -eq 0) 'the bus itself never saw the key either'
@@ -226,6 +229,28 @@ try {
     $c = Invoke-Case 'bigkeyed' { param($p) Call-Keyed $p 'GET' 'tasks' $null 5000 1000 }
     Check ($c.Error -match '^bus call failed' -and $c.Error -match 'size cap' -and -not (Has-Key $c.Error)) "a keyed answer over the cap throws (got '$($c.Error)')"
 
+    # 6b. After the key request is written, a stall or a close is the call's failure, never a proof failure.
+    $c = Invoke-Case 'stallkeyed' { param($p) Call-Keyed $p 'GET' 'tasks' $null 700 }
+    Check ($c.Error -match '^bus call failed' -and $c.Error -notmatch 'proof' -and -not (Has-Key $c.Error)) "a bus that takes the call and stalls is 'bus call failed' (got '$($c.Error)')"
+    Check ((Keyed-Reqs $c).Count -eq 1) 'that stalled call did put the key on the wire once, to the proven connection'
+    $c = Invoke-Case 'closekeyed' { param($p) Call-Keyed $p }
+    Check ($c.Error -match '^bus call failed' -and $c.Error -notmatch 'proof' -and -not (Has-Key $c.Error)) "a close after the key request is 'bus call failed' (got '$($c.Error)')"
+
+    # 6c. localhost: ::1 first, then 127.0.0.1; the proof is needed on whichever answers. ::1 is skipped if this host has no IPv6 loopback.
+    $c = Invoke-Case 'honest' { param($p) Invoke-BusKeyed $dir 'localhost' $p $fakeKey 'GET' 'tasks' } (Get-FreePort)
+    Check ($c.Error -eq '' -and $c.Result.ok -eq $true -and (Keyed-Reqs $c).Count -eq 1) "localhost falls back to 127.0.0.1 when nothing listens on ::1 (got '$($c.Error)')"
+    $c = Invoke-Case 'badproof' { param($p) Invoke-BusKeyed $dir 'localhost' $p $fakeKey 'GET' 'tasks' } (Get-FreePort)
+    Check ($c.Error -match '^bus proof failed' -and @($c.Log | Where-Object { Has-Key $_ }).Count -eq 0) 'localhost with a wrong proof still sends no key'
+    $v6 = $false
+    try { $t6 = New-Object Net.Sockets.TcpListener ([Net.IPAddress]::IPv6Loopback), 0; $t6.Start(); $t6.Stop(); $v6 = $true } catch { }
+    if ($v6) {
+        $c = Invoke-Case 'honest' { param($p) Invoke-BusKeyed $dir 'localhost' $p $fakeKey 'GET' 'tasks' } (Get-FreePort) '::1'
+        Check ($c.Error -eq '' -and $c.Result.ok -eq $true -and (Keyed-Reqs $c).Count -eq 1) "localhost reaches a bus that listens on ::1 only (got '$($c.Error)')"
+        $c = Invoke-Case 'honest' { param($p) Invoke-BusKeyed $dir '::1' $p $fakeKey 'GET' 'tasks' } (Get-FreePort) '::1'
+        Check ($c.Error -eq '' -and $c.Result.ok -eq $true) "::1 reaches a bus on ::1 (got '$($c.Error)')"
+        $c = Invoke-Case 'honest' { param($p) Invoke-BusKeyed $dir '127.0.0.1' $p $fakeKey 'GET' 'tasks' } (Get-FreePort) '::1'
+        Check ($c.Error -match '^bus proof failed' -and $c.Log.Count -eq 0) '127.0.0.1 does not reach a bus that listens on ::1 only'
+    } else { Write-Host 'note: no IPv6 loopback here, the ::1 cases are skipped' }
     # 7. Refused before connecting: no secret, a bad secret, a non-loopback host, a key with CR/LF or a space.
     $c = Invoke-Case 'honest' { param($p) Call-Keyed $p 'GET' 'tasks' $null 5000 4194304 "$fakeKey`r`nX-Evil: 1" }
     Check ($c.Error -eq 'bus key is not a token' -and $c.Log.Count -eq 0) "a key with CR/LF is refused before any connection (got '$($c.Error)', $($c.Log.Count) requests)"
@@ -264,7 +289,7 @@ try {
         $c = Invoke-Case 'honest' { param($p) @((Invoke-Bus 'GET' 'tasks'), (Invoke-Bus 'POST' 'tasks' @{ title = 't' }), (Invoke-Bus 'PATCH' 'tasks/x' @{ status = 'done' })) } $port
         Check ($c.Error -eq '' -and $c.Result[0].line -eq 'GET /api/tasks HTTP/1.1' -and $c.Result[1].body -eq '{"title":"t"}' -and $c.Result[2].line -eq 'PATCH /api/tasks/x HTTP/1.1') "Invoke-Bus returns parsed objects for GET, POST and PATCH (got '$($c.Error)')"
         $c = Invoke-Case 'drop' { param($p) Invoke-Bus 'GET' 'tasks' } (Get-FreePort)
-        Check ($c.Error -match '^bus proof failed' -and -not (Has-Key $c.Error)) 'Invoke-Bus against a bus that drops after the proof fails closed'
+        Check ($c.Error -match '^bus (proof|call) failed' -and -not (Has-Key $c.Error)) 'Invoke-Bus against a bus that drops after the proof fails closed'
     } finally {
         if ($realHome) { $env:SYNAPSE_HOME = $realHome } else { Remove-Item Env:SYNAPSE_HOME -ErrorAction SilentlyContinue }
         if ($realKey) { $env:SYNAPSE_KEY_MAILCRANE = $realKey }
