@@ -683,6 +683,8 @@ param($Sweep, $Wt, $Cw, $Procs, $Lock)
     Assert-Equal $true (Test-Path -LiteralPath (Join-Path $outside 'precious.txt')) "idle: nothing behind a junction is deleted (got: $o)"
     Assert-Equal $true (Test-Path -LiteralPath (Join-Path $r4.wt 'target-holder')) 'idle: a folder holding a junction stays'
     Assert-Equal $true ($o -match 'holds a junction or symlink') 'idle: the junction is reported'
+    $o = Invoke-Idle $r4 @('-FreeGB', '100')
+    Assert-Equal $false ($o -match 'idle target folders') 'idle: a dry run doesn''t count a folder holding a junction'
     Assert-Equal $true (Test-Path -LiteralPath (Join-Path $r4.wt 'target-link')) 'idle: a target-* that is a junction stays'
 
     # sccache: trimmed to the cap, oldest first.

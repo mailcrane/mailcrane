@@ -702,8 +702,10 @@ foreach ($rootDir in @($worktrees, $agentRoot | Where-Object { $_ })) {
             if (-not $why -and $again.cargo) { $why = 'a cargo or rustc naming no folder started' }
             if ($why) { Add-Kept $top $why; continue }
         }
+        $before = if ($report.Contains('idle target folders')) { $report['idle target folders'].count } else { 0 }
         Remove-Swept 'idle target folders' @($target) $top
-        if (-not ($Apply -and (Test-Path -LiteralPath $top))) { [void]$wholeDone.Add($top) }
+        # Handled only when counted (removed, or in a dry run measured clean): a folder kept for a junction in it still gets the per-crate rules.
+        if ($report.Contains('idle target folders') -and $report['idle target folders'].count -gt $before) { [void]$wholeDone.Add($top) }
     }
 }
 
