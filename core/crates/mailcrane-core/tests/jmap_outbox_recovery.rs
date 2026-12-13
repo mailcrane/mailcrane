@@ -353,6 +353,48 @@ async fn a_busy_server_holds_it_rather_than_sending_it_again() {
     }
 }
 
+/// #2198 review: a failed `Email/get` of the emails the query named is no
+/// answer, whatever the method error: one of them may be the sent copy.
+#[tokio::test]
+async fn a_failed_read_of_the_matches_holds_it() {
+    for kind in ["forbidden", "requestTooLarge", "serverFail"] {
+        let s = setup(vec![email("e1", "mb-sent", "r1@example.org")]).await;
+        let id = left_sending(&s, "<r1@example.org>");
+        let mut j = syncer(&s).await;
+        j.refresh_mailboxes().await.expect("mailboxes");
+        s.server.fail_method_with("Email/get", kind);
+        let held = j.recover_interrupted_outbox(NOW, &nothing_in_flight).await;
+        assert!(
+            matches!(held, Err(SyncError::SearchUnanswered)),
+            "{kind}: {held:?}"
+        );
+        assert_eq!(row(&s, id).state, OutboxState::Sending, "{kind}");
+    }
+}
+
+/// #2198 review: the server decides what matches the `header` condition
+/// (RFC 8621 §4.4.1); an email it returns whose own Message-ID isn't this
+/// one doesn't count as sent.
+#[tokio::test]
+async fn a_match_with_another_message_id_is_not_sent() {
+    // The fake matches a substring, so this header matches the query for
+    // `<r1@example.org>`, while the email's Message-ID is another one.
+    let s = setup(vec![email(
+        "e1",
+        "mb-sent",
+        "other@example.org> <r1@example.org",
+    )])
+    .await;
+    let id = left_sending(&s, "<r1@example.org>");
+    let found = syncer(&s)
+        .await
+        .recover_interrupted_outbox(NOW, &nothing_in_flight)
+        .await
+        .expect("recovered");
+    assert_eq!(found, 0);
+    assert_queued(&s, id, NOW);
+}
+
 /// Drafts and Sent as one mailbox: the imported copy, still `$draft`,
 /// was never submitted, so it isn't "sent": queued again, not lost.
 #[tokio::test]

@@ -69,7 +69,7 @@ impl JmapSyncer<'_> {
                 Ok(Some(_)) if !reachable => Answer::Unanswered,
                 // Nowhere it could be found: sent again rather than lost.
                 Ok(None) => Answer::NotInSent,
-                Ok(Some(mailbox)) => self.answer(&message, mailbox).await?,
+                Ok(Some(mailbox)) => self.answer(&message, mailbox).await,
             };
             if matches!(answer, Answer::Unreachable) {
                 reachable = false;
@@ -138,9 +138,8 @@ impl JmapSyncer<'_> {
         Ok(None)
     }
 
-    /// Asks the server whether `message` is in the `sent` mailbox. Only a
-    /// store failure is an error.
-    async fn answer(&self, message: &OutboxMessage, sent: &str) -> Result<Answer, SyncError> {
+    /// Asks the server whether `message` is in the `sent` mailbox.
+    async fn answer(&self, message: &OutboxMessage, sent: &str) -> Answer {
         let id = message
             .message_id_header
             .trim()
@@ -148,44 +147,64 @@ impl JmapSyncer<'_> {
             .trim_end_matches('>');
         // Never asked with an empty value, which could match every email.
         if id.is_empty() {
-            return Ok(Answer::NotInSent);
+            return Answer::NotInSent;
         }
-        Ok(match self.emails_with_message_id(id, None).await {
-            Ok(emails) => {
-                // A `$draft` copy is the imported one not yet submitted
-                // (RFC 8621 §4.1.1), in Sent when Drafts and Sent are one
-                // mailbox: not sent.
-                if emails.iter().any(|e| {
-                    e.mailbox_ids.iter().any(|m| m == sent)
-                        && !e.keywords.iter().any(|k| k.eq_ignore_ascii_case("$draft"))
-                }) {
-                    Answer::InSent
-                } else {
-                    Answer::NotInSent
-                }
-            }
-            // A server busy for now (RFC 8620 §3.6.2): it may be in Sent.
-            Err(SyncError::Jmap(JmapError::Method(kind)))
-                if matches!(
-                    kind.as_str(),
-                    "serverUnavailable" | "serverFail" | "serverPartialFail" | "rateLimit"
-                ) =>
+        let ids =
+            match mailcrane_jmap::query_by_message_id(&self.session, &self.auth, &self.config, id)
+                .await
             {
-                Answer::Unanswered
-            }
-            // The server refused the query itself, such as an
-            // `unsupportedFilter` for the `header` condition (RFC 8621
-            // §4.4.1): it can't be checked, so it is sent again rather than
-            // lost, as IMAP does for a refused SEARCH.
-            Err(SyncError::Jmap(JmapError::Method(_))) => Answer::NotInSent,
-            // A malformed or too large reply (`TooLarge`, never "not
-            // found"): it may be in Sent, and the next message may still be
-            // asked about.
-            Err(SyncError::Jmap(JmapError::TooLarge | JmapError::Malformed)) => Answer::Unanswered,
-            // A dropped connection, a timeout, a 5xx, a refused sign-in:
-            // it may be in Sent, and the server can't answer the rest.
-            Err(SyncError::Jmap(_)) => Answer::Unreachable,
-            Err(e) => return Err(e),
-        })
+                Ok(ids) => ids,
+                // The server refused the query itself, such as an
+                // `unsupportedFilter` for the `header` condition (RFC 8621
+                // §4.4.1): it can't be checked, so it is sent again rather than
+                // lost, as IMAP does for a refused SEARCH. A busy server's
+                // temporary error (RFC 8620 §3.6.2) is no answer.
+                Err(JmapError::Method(kind)) if !is_temporary(&kind) => return Answer::NotInSent,
+                Err(e) => return unanswered(e),
+            };
+        if ids.is_empty() {
+            return Answer::NotInSent;
+        }
+        // Any failure to read the emails the query named is no answer: one
+        // of them may be the sent copy (#2198 review).
+        let emails = match self.get_in_batches(&ids).await {
+            Ok(emails) => emails,
+            Err(e) => return unanswered(e),
+        };
+        // The server decides what matches the `header` condition (RFC 8621
+        // §4.4.1), so only an email whose own Message-ID is this one counts
+        // (#2198 review). A `$draft` copy is the imported one not yet
+        // submitted (RFC 8621 §4.1.1), in Sent when Drafts and Sent are one
+        // mailbox: not sent.
+        let sent_copy = emails.iter().any(|e| {
+            e.message_id.as_deref() == Some(id)
+                && e.mailbox_ids.iter().any(|m| m == sent)
+                && !e.keywords.iter().any(|k| k.eq_ignore_ascii_case("$draft"))
+        });
+        if sent_copy {
+            Answer::InSent
+        } else {
+            Answer::NotInSent
+        }
+    }
+}
+
+/// A server busy for now (RFC 8620 §3.6.2): it may answer later.
+fn is_temporary(kind: &str) -> bool {
+    matches!(
+        kind,
+        "serverUnavailable" | "serverFail" | "serverPartialFail" | "rateLimit"
+    )
+}
+
+/// What a failed request means for one message: it may be in Sent.
+fn unanswered(error: JmapError) -> Answer {
+    match error {
+        // A method error, a malformed or too large reply (never "not
+        // found"): the next message may still be asked about.
+        JmapError::Method(_) | JmapError::TooLarge | JmapError::Malformed => Answer::Unanswered,
+        // A dropped connection, a timeout, a 5xx, a refused sign-in: the
+        // server can't answer the rest.
+        _ => Answer::Unreachable,
     }
 }
