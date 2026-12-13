@@ -252,6 +252,8 @@ private class FakeMessageCore(
         }
         // The real core: once #1026's refresh dropped the gone original's row, it says MESSAGE_GONE (#1120).
         if (messageId == ID && rowDropped) throw SyncFailure.Failed(SyncErrorKind.MESSAGE_GONE)
+        getFailure?.let { throw SyncFailure.Failed(it) }
+        if (messageId == movedTo) copyGetFailure?.let { throw SyncFailure.Failed(it) }
         gets += messageId
         calls += "get(remote=$allowRemote)"
         val body =
@@ -297,6 +299,12 @@ private class FakeMessageCore(
      * core does, and nothing can follow it any more (#1120). Until then a follow searches again.
      */
     var rowDropped = false
+
+    /** When set, reading the message fails with this, as a passing storage or network error would (#2007). */
+    var getFailure: SyncErrorKind? = null
+
+    /** Fails a read of the moved copy ([movedTo]) only, after a follow found it (#2137 review). */
+    var copyGetFailure: SyncErrorKind? = null
 
     /** How often the view model asked the core to fetch with a move followed. */
     var followed = 0
@@ -1384,6 +1392,116 @@ class MessageViewModelTest {
             assertEquals(png, vm.inlinePart("logo@example.org"))
             vm.onShown(keepShown = true)
             assertEquals("loaded again once", 1, ready(vm).pageLoad)
+        }
+
+    /**
+     * #2007: a card back on screen is read again while its page stays shown. A passing failure keeps that page, so
+     * the card doesn't shrink to an error row under the finger; a message that's gone still says so.
+     */
+    @Test
+    fun aCardKeptShownKeepsItsPageOnAPassingFailure() =
+        runTest {
+            val core = FakeMessageCore()
+            val vm = messageViewModel(core)
+            vm.onShown()
+            val shown = ready(vm)
+
+            for (kind in listOf(SyncErrorKind.STORAGE, SyncErrorKind.NETWORK, SyncErrorKind.BUSY)) {
+                core.getFailure = kind
+                vm.onShown(keepShown = true)
+                assertEquals("$kind keeps the page", shown.message, ready(vm).message)
+            }
+
+            // #2137 review: a failure that doesn't pass shows, with its action, over a kept page.
+            for (kind in listOf(
+                SyncErrorKind.AUTH,
+                SyncErrorKind.SIGN_IN_AGAIN,
+                SyncErrorKind.FOLDER_RESET,
+                SyncErrorKind.NOT_FOUND,
+            )) {
+                core.getFailure = null
+                vm.onShown(keepShown = true)
+                ready(vm)
+                core.getFailure = kind
+                vm.onShown(keepShown = true)
+                assertEquals("$kind shows", MessageState.Failed(kind), vm.state.value)
+            }
+
+            core.getFailure = null
+            vm.onShown(keepShown = true)
+            ready(vm)
+            core.rowDropped = true
+            vm.onShown(keepShown = true)
+            assertEquals(MessageState.Failed(SyncErrorKind.MESSAGE_GONE), vm.state.value)
+        }
+
+    /** #2137 review: followed to its moved copy, whose read then fails: the card says so, not the original's page. */
+    @Test
+    fun aCardKeptShownShowsAFailedReadOfItsMovedCopy() =
+        runTest {
+            val core = FakeMessageCore()
+            val vm = messageViewModel(core)
+            vm.onShown()
+            ready(vm)
+
+            core.downloaded = false
+            core.fetchFailure = SyncErrorKind.MESSAGE_GONE
+            core.movedTo = 77L
+            core.copyGetFailure = SyncErrorKind.STORAGE
+            vm.onShown(keepShown = true)
+            assertEquals(MessageState.Failed(SyncErrorKind.STORAGE), vm.state.value)
+        }
+
+    /** #2137 self-review: a card shown again is read again, even when its page is kept through a passing failure. */
+    @Test
+    fun aKeptPageIsMarkedReadAgain() =
+        runTest {
+            val core = FakeMessageCore()
+            val settings = FakeAppSettings().apply { markRead.value = MarkReadMode.ON_OPEN }
+            val vm = messageViewModel(core, settings)
+            vm.onShown()
+            assertEquals(1, core.calls.count { it == "markRead" })
+
+            // Marked unread in the list; the card scrolls back while the phone is busy.
+            core.seen = false
+            core.getFailure = SyncErrorKind.BUSY
+            vm.onShown(keepShown = true)
+            assertEquals(2, core.calls.count { it == "markRead" })
+            assertTrue(ready(vm).message.isSeen)
+        }
+
+    /** #2137 review: a page kept through a passing failure still loads the images refused while it was closed. */
+    @Test
+    fun aKeptPageLoadsAgainForImagesRefusedWhileClosed() =
+        runTest {
+            val png = InlinePart("image/png", byteArrayOf(1))
+            val core = FakeMessageCore().apply { parts[ID] = mapOf("logo@example.org" to png) }
+            val vm = messageViewModel(core)
+            vm.onShown()
+            assertEquals(0, ready(vm).pageLoad)
+
+            vm.closeDecryptedAttachments(release = {}, delete = {})
+            assertNull(vm.inlinePart("logo@example.org"))
+            core.getFailure = SyncErrorKind.BUSY
+            vm.onShown(keepShown = true)
+            assertEquals("kept, and loaded again", 1, ready(vm).pageLoad)
+        }
+
+    /** #2007 self-review: moved on the server, with the copy's body failing: the card says so, not the old page. */
+    @Test
+    fun aCardKeptShownShowsAFailedMovedCopy() =
+        runTest {
+            val core = FakeMessageCore()
+            val vm = messageViewModel(core)
+            vm.onShown()
+            ready(vm)
+
+            core.downloaded = false
+            core.fetchFailure = SyncErrorKind.MESSAGE_GONE
+            core.movedTo = 77L
+            core.copyFailure = SyncErrorKind.NETWORK
+            vm.onShown(keepShown = true)
+            assertEquals(MessageState.Failed(SyncErrorKind.NETWORK), vm.state.value)
         }
 
     /**
@@ -2846,6 +2964,51 @@ class MessageViewModelTest {
             val plain = requireNotNull(vm.pendingOpen.value)
             vm.closeDecryptedAttachments { it.deleteRecursively() }
             assertEquals(plain, vm.pendingOpen.value)
+        }
+
+    @Test
+    fun aWaitingOpenOfADecryptedFileGoesWhenTheFolderIsClosed() =
+        withCache { cache ->
+            // #2137 review: an open posted while the screen was stopped waits; a rotation deletes its file, so the
+            // open goes with it. An ordinary attachment's open stays.
+            val vm = messageViewModel(core = FakeMessageCore())
+            vm.openAttachment(attachment(partId = "pgp/2"), cache)
+            assertEquals(1, openedFiles(vm).size)
+            vm.closeDecryptedAttachments(keepOpened = true, release = {}) { it.deleteRecursively() }
+            assertTrue(openedFiles(vm).isEmpty())
+
+            vm.openAttachment(attachment(), cache)
+            vm.closeDecryptedAttachments(keepOpened = true, release = {}) { it.deleteRecursively() }
+            assertEquals(1, openedFiles(vm).size)
+        }
+
+    @Test
+    fun aRotationWhileADecryptedFileSavesStillOpensIt() =
+        withCache { cache ->
+            // #2009 self-review: a rotation moves the decrypted folder; the save that ended in the old one is redone.
+            val core = FakeMessageCore()
+            val vm = messageViewModel(core = core)
+            core.duringSave = {
+                core.duringSave = {}
+                vm.onHidden(leftForGood = false)
+                vm.closeDecryptedAttachments(keepOpened = true, release = {}) { it.deleteRecursively() }
+            }
+            vm.openAttachment(attachment(partId = "pgp/2"), cache)
+            // The old folder is deleted on the IO dispatcher, so the second save ends on another thread.
+            val deadline = System.nanoTime() + 10_000_000_000
+            while (vm.effects.items.value
+                    .isEmpty()
+            ) {
+                assertTrue("the open never ended", System.nanoTime() < deadline)
+                Thread.sleep(1)
+            }
+            val opened = openedFiles(vm)
+            assertEquals(1, opened.size)
+            assertTrue(opened.single().exists())
+            assertFalse(
+                vm.effects.items.value
+                    .any { it.value == MessageEffect.AttachmentCantOpen },
+            )
         }
 
     @Test
