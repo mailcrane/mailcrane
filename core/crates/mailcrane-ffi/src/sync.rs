@@ -142,6 +142,14 @@ pub enum CoreEvent {
         /// Row id of the account.
         account_id: i64,
     },
+    /// The account's background download ended (#2052): bodies and text
+    /// parts, for now, are indexed as far as this run went, so
+    /// `SyncEngine::downloading_in_background` is false for it until the
+    /// next run starts. Sent once per run, however it ended.
+    BackgroundDownloadEnded {
+        /// Row id of the account.
+        account_id: i64,
+    },
 }
 
 /// `folders` in first-seen order, each once.

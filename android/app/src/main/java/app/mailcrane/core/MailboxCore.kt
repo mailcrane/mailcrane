@@ -120,6 +120,29 @@ interface MailboxCore {
     suspend fun canSearchServer(folderId: Long): Boolean = false
 
     /**
+     * How many messages a search for [query] looks at without their text, as their text was never downloaded
+     * (#2052): those of account [accountId], or of every account with null, and of folder [folderId] alone when not
+     * null. 0 for a query without a word or phrase, and when it can't be read (only a hint).
+     */
+    suspend fun unsearchedTextCount(
+        accountId: Long?,
+        query: String,
+        folderId: Long? = null,
+    ): Int = 0
+
+    /**
+     * Whether search may ask the server without a tap now (#2052): an unmetered network, or any network with
+     * "Download messages in the background" set to Always.
+     */
+    suspend fun searchMayAskServer(): Boolean = false
+
+    /**
+     * Whether the background download, which also indexes the text of messages never downloaded (#2052), runs now
+     * for [accountId], or for any account with null. [CoreEvent.BackgroundDownloadEnded] says when one ends.
+     */
+    suspend fun indexingText(accountId: Long?): Boolean = false
+
+    /**
      * The rows of [messageIds] (server matches for [query] from [searchServer]) as stored now in account [accountId],
      * newest first (#1339): ones a sync removed, or that [query]'s filters no longer keep, are left out, and so are
      * other copies of messages in [shownIds] (the local results; #1339 review). Null when unknown, so the matches
@@ -629,6 +652,20 @@ class UniffiMailboxCore(
 
     override suspend fun canSearchServer(folderId: Long): Boolean =
         withContext(io) { canSearchServer(dbPath, folderId) }
+
+    override suspend fun unsearchedTextCount(
+        accountId: Long?,
+        query: String,
+        folderId: Long?,
+    ): Int =
+        withContext(io) {
+            minOf(searchUnsearchedCount(dbPath, accountId, folderId, query), Int.MAX_VALUE.toUInt()).toInt()
+        }
+
+    override suspend fun searchMayAskServer(): Boolean = withContext(io) { engine.searchMayAskServer() }
+
+    override suspend fun indexingText(accountId: Long?): Boolean =
+        withContext(io) { engine.downloadingInBackground(accountId) }
 
     override suspend fun searchMatchesNow(
         accountId: Long,
