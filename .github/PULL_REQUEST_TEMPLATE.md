@@ -14,6 +14,9 @@ Self-review: done (medium, <n> findings, <m> fixed)
      auto-ready only sees the line on the next push's green ci-ok. Until the line has numbers, auto-ready keeps the PR a
      draft and merge.ps1 won't queue it (#981, rule 117). Push new code later? Review it again and update the line.
      Exempt: docs-only PRs (every file under docs/, website/, .claude/agents/ or a top-level *.md). -->
+<!-- A PR that closes a bug or flaky issue (label bug or flaky, or flaky in the title) needs one line of its own, in this form, from your run of the new test against the old code (#2091; auto-ready keeps the PR a draft without it, and `scripts/fleet/pr-body-lint.ps1 -Pr <n>` checks it, with the Self-review line and stray closing keywords):
+     Fails-without-fix: <test name> failed on <sha7 or main> with <what it showed>
+     Leave it out for a feature PR; a line that is empty or starts with < does not count. -->
 <!-- For a stacked PR, also add: Builds on #<n> -->
 <!-- If other PRs or issues must merge or close first, add a line in exactly this form (no colon), so
      merge.ps1, auto-queue and QA wait for them (#647):

@@ -202,8 +202,7 @@ if (-not $renovate) {
     $byKeyword = @((Get-ClosedIssues "$($info.body)" $Repo) | ForEach-Object { "#$_" })
     $closing = @(@($byGitHub) + @($byKeyword) | Select-Object -Unique)
     Write-Output "merge: closes $(if ($closing.Count) { $closing -join ', ' } else { 'no issue' })."
-    $named = @((Get-ClosingLineIssues "$($info.body)" $Repo))
-    $stray = @($closing | Where-Object { $named -notcontains $_ })
+    $stray = @((Get-StrayClosing $closing "$($info.body)" $Repo))
     if ($stray.Count -gt 0) {
         $list = if ($stray.Count -eq 1) { $stray[0] } else { "$(($stray | Select-Object -SkipLast 1) -join ', ') and $($stray[-1])" }
         $why = if (@($stray | Where-Object { $byKeyword -notcontains $_ }).Count -gt 0) {

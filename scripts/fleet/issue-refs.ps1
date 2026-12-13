@@ -89,6 +89,14 @@ function Get-ClosingLineIssues([string] $Body, [string] $Repo) {
     return , @($out | Select-Object -Unique)
 }
 
+# The issues in $Closing ("#n" or "owner/name#n": what the merge would close, by a keyword or GitHub's
+# sidebar link) that no closing line of the body's opening section names (#1516). merge.ps1 refuses a PR with
+# any, and pr-body-lint.ps1 (#2091) reports them before it goes ready.
+function Get-StrayClosing([string[]] $Closing, [string] $Body, [string] $Repo) {
+    $named = @((Get-ClosingLineIssues $Body $Repo))
+    return , @(@($Closing) | Where-Object { $_ -and $named -notcontains $_ })
+}
+
 # Why this body names no issue, or $null when it does.
 function Test-IssueRefs([string] $Body, [string] $Repo) {
     $b = Remove-BodyNoise $Body
