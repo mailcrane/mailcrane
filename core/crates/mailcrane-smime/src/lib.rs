@@ -56,6 +56,13 @@ pub const MAX_CERTS_PER_MESSAGE: usize = 16;
 /// The most signers one CMS signed-data may name.
 pub const MAX_SIGNERS: usize = 16;
 
+/// The most recipients one CMS enveloped-data may name.
+pub const MAX_RECIPIENTS: usize = 256;
+
+/// The most attributes one signer may carry in its signed or unsigned set, and the most values
+/// one attribute may hold: `cms` sorts these sets when decoding them.
+pub const MAX_ATTRIBUTES: usize = 64;
+
 /// The highest PBKDF2 or PKCS#12 KDF iteration count [`pkcs12::parse`] runs: a hostile file must
 /// not keep a core busy for minutes.
 pub const MAX_KDF_ITERATIONS: u32 = 2_000_000;

@@ -6,7 +6,7 @@ mod common;
 
 use common::fixture;
 use mailcrane_smime::{
-    parse_certificate, parse_content_info, CmsContent, CmsIdentifier, RecipientKind,
+    parse_certificate, parse_content_info, CmsContent, CmsError, CmsIdentifier, RecipientKind,
 };
 
 const ID_DATA: &str = "1.2.840.113549.1.7.1";
@@ -126,4 +126,133 @@ fn auth_enveloped_and_compressed_are_recognised() {
 #[test]
 fn a_certificate_is_not_a_cms_message() {
     assert!(parse_content_info(&fixture("alice.der")).is_err());
+}
+
+/// One DER element: its (one-byte) tag and its contents.
+type Element = (u8, Vec<u8>);
+
+fn read_der(mut bytes: &[u8]) -> Vec<Element> {
+    let mut out = Vec::new();
+    while let [tag, first, rest @ ..] = bytes {
+        let (len, rest) = if *first < 0x80 {
+            (usize::from(*first), rest)
+        } else {
+            let n = usize::from(first & 0x7f);
+            let len = rest[..n].iter().fold(0, |l, b| l * 256 + usize::from(*b));
+            (len, &rest[n..])
+        };
+        out.push((*tag, rest[..len].to_vec()));
+        bytes = &rest[len..];
+    }
+    out
+}
+
+fn write_der(tag: u8, contents: &[u8]) -> Vec<u8> {
+    let mut out = vec![tag];
+    let len = contents.len();
+    if len < 0x80 {
+        out.push(len as u8);
+    } else {
+        let bytes: Vec<u8> = len
+            .to_be_bytes()
+            .into_iter()
+            .skip_while(|b| *b == 0)
+            .collect();
+        out.push(0x80 | bytes.len() as u8);
+        out.extend(bytes);
+    }
+    out.extend_from_slice(contents);
+    out
+}
+
+fn write_all(elements: &[Element]) -> Vec<u8> {
+    elements
+        .iter()
+        .flat_map(|(t, c)| write_der(*t, c))
+        .collect()
+}
+
+/// Rewrites the fields of a ContentInfo's content (the SignedData or EnvelopedData SEQUENCE).
+fn edit_fields(message: &[u8], edit: impl FnOnce(&mut Vec<Element>)) -> Vec<u8> {
+    let info = read_der(message);
+    let mut info = read_der(&info[0].1);
+    let content = read_der(&info[1].1);
+    let mut fields = read_der(&content[0].1);
+    edit(&mut fields);
+    info[1].1 = write_der(0x30, &write_all(&fields));
+    write_der(0x30, &write_all(&info))
+}
+
+/// Repeats the first member of the constructed field tagged `tag` until it has `count`.
+fn repeat_member(fields: &mut [Element], tag: u8, count: usize) {
+    let field = fields.iter_mut().find(|(t, _)| *t == tag).unwrap();
+    let first = read_der(&field.1)[0].clone();
+    let mut members = read_der(&field.1);
+    while members.len() < count {
+        members.push(first.clone());
+    }
+    field.1 = write_all(&members);
+}
+
+/// #2146 self-review: `cms`'s SignedData refused a certificate sent twice (an exact duplicate in
+/// a SET OF), and sorted the set before the certificate cap could run.
+#[test]
+fn a_certificate_sent_twice_is_read() {
+    let message = edit_fields(&fixture("cms-signed-opaque.der"), |fields| {
+        repeat_member(fields, 0xa0, 3)
+    });
+    let CmsContent::Signed(s) = parse_content_info(&message).unwrap() else {
+        panic!("not signed");
+    };
+    assert_eq!(s.certificates.len(), 3);
+    assert_eq!(s.certificates[0], s.certificates[2]);
+    assert_eq!(s.signers.len(), 1);
+    assert_eq!(s.digest_algorithms, [SHA256]);
+    let message = edit_fields(&fixture("cms-signed-opaque.der"), |fields| {
+        repeat_member(fields, 0xa0, 17)
+    });
+    assert_eq!(
+        parse_content_info(&message),
+        Err(CmsError::TooManyCertificates)
+    );
+}
+
+#[test]
+fn signers_and_their_attributes_are_counted_before_they_are_decoded() {
+    let message = edit_fields(&fixture("cms-signed-opaque.der"), |fields| {
+        let last = fields.len() - 1;
+        repeat_member(&mut fields[last..], 0x31, 17);
+    });
+    assert_eq!(parse_content_info(&message), Err(CmsError::TooManySigners));
+    let message = edit_fields(&fixture("cms-signed-opaque.der"), |fields| {
+        let infos = fields.last_mut().unwrap();
+        let mut signers = read_der(&infos.1);
+        let mut signer = read_der(&signers[0].1);
+        repeat_member(&mut signer, 0xa0, 65);
+        signers[0].1 = write_all(&signer);
+        infos.1 = write_all(&signers);
+    });
+    assert_eq!(
+        parse_content_info(&message),
+        Err(CmsError::TooManyAttributes)
+    );
+}
+
+#[test]
+fn recipients_are_read_one_by_one_and_counted() {
+    let message = edit_fields(&fixture("cms-enveloped.der"), |fields| {
+        repeat_member(fields, 0x31, 2)
+    });
+    let CmsContent::Enveloped(e) = parse_content_info(&message).unwrap() else {
+        panic!("not enveloped");
+    };
+    assert_eq!(e.recipients.len(), 2);
+    assert_eq!(e.recipients[1].ids, [alice_id()]);
+    let message = edit_fields(&fixture("cms-enveloped.der"), |fields| {
+        repeat_member(fields, 0x31, 257)
+    });
+    assert_eq!(
+        parse_content_info(&message),
+        Err(CmsError::TooManyRecipients)
+    );
 }

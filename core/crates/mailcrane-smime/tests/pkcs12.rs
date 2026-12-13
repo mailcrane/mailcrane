@@ -56,6 +56,16 @@ fn a_wrong_password_is_reported_as_such() {
         parse(&fixture("alice-no-mac.p12"), "wrong").err(),
         Some(Pkcs12Error::WrongPassword)
     );
+    // #2146 self-review: these wrong passwords leave valid padding (about 1 in 256 do), so
+    // they decrypt to garbage the parser refuses. That's still a wrong password, not a
+    // corrupt file (they were reported as Malformed).
+    for wrong in ["wrong-568", "wrong-830", "wrong-869"] {
+        assert_eq!(
+            parse(&fixture("alice-no-mac.p12"), wrong).err(),
+            Some(Pkcs12Error::WrongPassword),
+            "{wrong}"
+        );
+    }
 }
 
 #[test]

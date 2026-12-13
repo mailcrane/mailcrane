@@ -145,7 +145,8 @@ pub struct CertInfo {
     /// The subjectKeyIdentifier, to match a CMS SubjectKeyIdentifier against.
     pub subject_key_id: Option<Vec<u8>>,
     /// The e-mail addresses it claims: SAN rfc822Name entries, then the subject's emailAddress,
-    /// lower-cased, de-duplicated, only those [`is_valid_address`] accepts.
+    /// with the domain lower-cased and the local part as written (RFC 5280 §7.5: callers
+    /// compare it as they see fit), de-duplicated, only those [`is_valid_address`] accepts.
     pub addresses: Vec<String>,
     /// Whether its key may sign S/MIME: a supported algorithm, keyUsage absent or with
     /// digitalSignature or nonRepudiation, and extendedKeyUsage absent or with emailProtection or
@@ -339,9 +340,14 @@ fn push_address(bytes: &[u8], out: &mut Vec<String>) {
     if !is_valid_address(text) {
         return;
     }
-    let lower = text.to_ascii_lowercase();
-    if !out.contains(&lower) {
-        out.push(lower);
+    // RFC 5280 §7.5: only the domain is compared without regard to case; the local part is
+    // kept as written (#2146 self-review).
+    let Some((local, domain)) = text.rsplit_once('@') else {
+        return;
+    };
+    let address = format!("{local}@{}", domain.to_ascii_lowercase());
+    if !out.contains(&address) {
+        out.push(address);
     }
 }
 
@@ -419,14 +425,17 @@ mod tests {
         }
     }
 
+    /// RFC 5280 §7.5: the local part is case-sensitive, so only the domain is lower-cased
+    /// (#2146 self-review).
     #[test]
-    fn addresses_are_lower_cased_and_deduplicated() {
+    fn domains_are_lower_cased_and_addresses_deduplicated() {
         let mut out = Vec::new();
         push_address(b"A@EXAMPLE.ORG", &mut out);
+        push_address(b"A@example.org", &mut out);
         push_address(b"a@example.org", &mut out);
         push_address(b"Alice <b@example.org>", &mut out);
         push_address(&[0xff, b'@', b'x'], &mut out);
-        assert_eq!(out, ["a@example.org"]);
+        assert_eq!(out, ["A@example.org", "a@example.org"]);
     }
 
     #[test]

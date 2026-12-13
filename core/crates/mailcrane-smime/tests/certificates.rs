@@ -62,18 +62,16 @@ fn every_certificate_matches_openssl() {
             oracle(&expected, "sha256 Fingerprint").replace(':', ""),
             "{stem} fingerprint"
         );
-        // Every SAN address OpenSSL lists, lower-cased, comes back.
+        // Every SAN address OpenSSL lists comes back, its domain lower-cased (RFC 5280 §7.5).
         if let Some(i) = expected
             .lines()
             .position(|l| l.starts_with("X509v3 Subject Alternative Name"))
         {
             let line = expected.lines().nth(i + 1).unwrap();
             for entry in line.split(',') {
-                let address = entry
-                    .trim()
-                    .strip_prefix("email:")
-                    .unwrap()
-                    .to_ascii_lowercase();
+                let entry = entry.trim().strip_prefix("email:").unwrap();
+                let (local, domain) = entry.rsplit_once('@').unwrap();
+                let address = format!("{local}@{}", domain.to_ascii_lowercase());
                 assert!(
                     cert.addresses.contains(&address),
                     "{stem}: {address} missing"
@@ -99,7 +97,7 @@ fn alice_is_an_rsa_identity_that_signs_and_encrypts() {
     assert!(!cert.key.weak);
     assert_eq!(
         cert.addresses,
-        ["alice@example.org", "alice.second@example.org"]
+        ["alice@example.org", "Alice.Second@example.org"]
     );
     assert!(cert.can_sign && cert.can_encrypt);
     assert!(cert.subject_key_id.is_some());

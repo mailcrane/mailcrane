@@ -5,10 +5,8 @@
 //! certificates a signed message carries. It never verifies a signature or decrypts anything.
 
 use cms::content_info::ContentInfo;
-use cms::enveloped_data::{
-    KeyAgreeRecipientIdentifier, RecipientIdentifier, RecipientInfo, RecipientInfos,
-};
-use cms::signed_data::{SignedData, SignerIdentifier};
+use cms::enveloped_data::{KeyAgreeRecipientIdentifier, RecipientIdentifier, RecipientInfo};
+use cms::signed_data::{EncapsulatedContentInfo, SignerIdentifier, SignerInfo};
 use der::asn1::ObjectIdentifier;
 use der::{Any, Decode, Encode, Reader, SliceReader, Tag, TagNumber, Tagged};
 use spki::AlgorithmIdentifierOwned;
@@ -16,7 +14,9 @@ use thiserror::Error;
 
 use crate::ber::{self, BerError};
 use crate::cert::{parse_smime_capabilities, SmimeCapability};
-use crate::{oid_string, MAX_CERTS_PER_MESSAGE, MAX_CMS_BYTES, MAX_SIGNERS};
+use crate::{
+    oid_string, MAX_ATTRIBUTES, MAX_CERTS_PER_MESSAGE, MAX_CMS_BYTES, MAX_RECIPIENTS, MAX_SIGNERS,
+};
 
 const ID_DATA: ObjectIdentifier = ObjectIdentifier::new_unwrap("1.2.840.113549.1.7.1");
 const ID_SIGNED_DATA: ObjectIdentifier = ObjectIdentifier::new_unwrap("1.2.840.113549.1.7.2");
@@ -45,6 +45,12 @@ pub enum CmsError {
     /// More than [`MAX_SIGNERS`] signers.
     #[error("too many signers")]
     TooManySigners,
+    /// More than [`MAX_RECIPIENTS`] recipients.
+    #[error("too many recipients")]
+    TooManyRecipients,
+    /// A signer with more than [`MAX_ATTRIBUTES`] attributes, or an attribute with more values.
+    #[error("too many attributes")]
+    TooManyAttributes,
     /// Not a CMS ContentInfo, or one whose fields don't decode.
     #[error("not a valid CMS message")]
     Malformed,
@@ -181,14 +187,68 @@ fn identifier_from_issuer_serial(
     })
 }
 
+const CONTEXT_0: Tag = Tag::ContextSpecific {
+    constructed: true,
+    number: TagNumber::N0,
+};
+const CONTEXT_1: Tag = Tag::ContextSpecific {
+    constructed: true,
+    number: TagNumber::N1,
+};
+
+/// The members of a constructed element, as they come: not sorted, duplicates kept.
+fn members(element: &Any) -> Result<Vec<Any>, CmsError> {
+    let mut reader = SliceReader::new(element.value()).map_err(|_| CmsError::Malformed)?;
+    let mut out = Vec::new();
+    while !reader.is_finished() {
+        out.push(Any::decode(&mut reader).map_err(|_| CmsError::Malformed)?);
+    }
+    Ok(out)
+}
+
+/// Reads SignedData (RFC 5652 §5.1) field by field rather than with `cms`'s type. That type
+/// decodes each SET OF as a sorted set: it refuses an exact duplicate (a certificate sent twice,
+/// which some clients do), and it compares certificates by re-encoding them, in time that grows
+/// with the square of their count, before any cap here could run (#2146 self-review).
 fn signed(content: &[u8]) -> Result<SignedSummary, CmsError> {
-    let data = SignedData::from_der(content).map_err(|_| CmsError::Malformed)?;
-    let certificates = certificate_bytes(content)?;
-    if data.signer_infos.0.len() > MAX_SIGNERS {
+    let fields = Vec::<Any>::from_der(content).map_err(|_| CmsError::Malformed)?;
+    let mut fields = fields.iter();
+    let version = fields.next().ok_or(CmsError::Malformed)?;
+    let digests = fields.next().ok_or(CmsError::Malformed)?;
+    if version.tag() != Tag::Integer || digests.tag() != Tag::Set {
+        return Err(CmsError::Malformed);
+    }
+    let mut digest_algorithms = Vec::new();
+    for algorithm in members(digests)? {
+        let algorithm = algorithm
+            .decode_as::<AlgorithmIdentifierOwned>()
+            .map_err(|_| CmsError::Malformed)?;
+        digest_algorithms.push(oid_string(&algorithm.oid));
+    }
+    let encap = fields.next().ok_or(CmsError::Malformed)?;
+    let encap = encap
+        .decode_as::<EncapsulatedContentInfo>()
+        .map_err(|_| CmsError::Malformed)?;
+    let mut next = fields.next().ok_or(CmsError::Malformed)?;
+    let mut certificates = Vec::new();
+    if next.tag() == CONTEXT_0 {
+        certificates = certificate_bytes(next)?;
+        next = fields.next().ok_or(CmsError::Malformed)?;
+    }
+    if next.tag() == CONTEXT_1 {
+        // crls: not read.
+        next = fields.next().ok_or(CmsError::Malformed)?;
+    }
+    if next.tag() != Tag::Set || fields.next().is_some() {
+        return Err(CmsError::Malformed);
+    }
+    let infos = members(next)?;
+    if infos.len() > MAX_SIGNERS {
         return Err(CmsError::TooManySigners);
     }
     let mut signers = Vec::new();
-    for info in data.signer_infos.0.iter() {
+    for raw in &infos {
+        let info = signer_info(raw)?;
         let id = match &info.sid {
             SignerIdentifier::IssuerAndSerialNumber(i) => {
                 identifier_from_issuer_serial(&i.issuer, &i.serial_number)?
@@ -214,33 +274,43 @@ fn signed(content: &[u8]) -> Result<SignedSummary, CmsError> {
         });
     }
     Ok(SignedSummary {
-        digest_algorithms: data
-            .digest_algorithms
-            .iter()
-            .map(|a| oid_string(&a.oid))
-            .collect(),
-        content_type: oid_string(&data.encap_content_info.econtent_type),
-        detached: data.encap_content_info.econtent.is_none(),
+        digest_algorithms,
+        content_type: oid_string(&encap.econtent_type),
+        detached: encap.econtent.is_none(),
         certificates,
         signers,
     })
+}
+
+/// Decodes one SignerInfo, after checking on the raw element that its attribute sets
+/// (signedAttrs `[0]`, unsignedAttrs `[1]`) and each attribute's values, which `cms` sorts,
+/// stay within [`MAX_ATTRIBUTES`].
+fn signer_info(raw: &Any) -> Result<SignerInfo, CmsError> {
+    for field in members(raw)? {
+        if field.tag() != CONTEXT_0 && field.tag() != CONTEXT_1 {
+            continue;
+        }
+        let attributes = members(&field)?;
+        if attributes.len() > MAX_ATTRIBUTES {
+            return Err(CmsError::TooManyAttributes);
+        }
+        for attribute in &attributes {
+            let parts = members(attribute)?;
+            let values = parts.get(1).ok_or(CmsError::Malformed)?;
+            if members(values)?.len() > MAX_ATTRIBUTES {
+                return Err(CmsError::TooManyAttributes);
+            }
+        }
+    }
+    raw.decode_as::<SignerInfo>()
+        .map_err(|_| CmsError::Malformed)
 }
 
 /// The certificates of a SignedData (RFC 5652 §5.1, `certificates [0] IMPLICIT
 /// CertificateSet`) as the bytes the message carries, not as `x509-cert` would re-encode them:
 /// a certificate's signature covers its exact encoding. Only the `certificate` choice (a plain
 /// SEQUENCE) is kept; the other choices are context-tagged (RFC 5652 §10.2.2).
-fn certificate_bytes(content: &[u8]) -> Result<Vec<Vec<u8>>, CmsError> {
-    let fields = Vec::<Any>::from_der(content).map_err(|_| CmsError::Malformed)?;
-    let Some(set) = fields.iter().find(|f| {
-        f.tag()
-            == Tag::ContextSpecific {
-                constructed: true,
-                number: TagNumber::N0,
-            }
-    }) else {
-        return Ok(Vec::new());
-    };
+fn certificate_bytes(set: &Any) -> Result<Vec<Vec<u8>>, CmsError> {
     let mut reader = SliceReader::new(set.value()).map_err(|_| CmsError::Malformed)?;
     let mut certificates = Vec::new();
     while !reader.is_finished() {
@@ -267,15 +337,19 @@ fn enveloped(content: &[u8]) -> Result<EnvelopedSummary, CmsError> {
         return Err(CmsError::Malformed);
     }
     let mut next = fields.next().ok_or(CmsError::Malformed)?;
-    let originator_info = Tag::ContextSpecific {
-        constructed: true,
-        number: TagNumber::N0,
-    };
-    if next.tag() == originator_info {
+    if next.tag() == CONTEXT_0 {
+        // originatorInfo: not read.
         next = fields.next().ok_or(CmsError::Malformed)?;
     }
-    let infos = RecipientInfos::from_der(&next.to_der().map_err(|_| CmsError::Malformed)?)
-        .map_err(|_| CmsError::Malformed)?;
+    // recipientInfos is a SET OF: each member is decoded on its own, so `cms` never sorts it
+    // (see `signed`), after the count is checked.
+    if next.tag() != Tag::Set {
+        return Err(CmsError::Malformed);
+    }
+    let infos = members(&next)?;
+    if infos.len() > MAX_RECIPIENTS {
+        return Err(CmsError::TooManyRecipients);
+    }
     let encrypted = fields.next().ok_or(CmsError::Malformed)?;
     let encrypted = Vec::<Any>::from_der(&encrypted.to_der().map_err(|_| CmsError::Malformed)?)
         .map_err(|_| CmsError::Malformed)?;
@@ -284,8 +358,11 @@ fn enveloped(content: &[u8]) -> Result<EnvelopedSummary, CmsError> {
         .decode_as::<AlgorithmIdentifierOwned>()
         .map_err(|_| CmsError::Malformed)?;
     let mut recipients = Vec::new();
-    for info in infos.0.iter() {
-        recipients.push(recipient(info)?);
+    for info in &infos {
+        // A CHOICE: decoded from the whole element, tag included.
+        let info = RecipientInfo::from_der(&info.to_der().map_err(|_| CmsError::Malformed)?)
+            .map_err(|_| CmsError::Malformed)?;
+        recipients.push(recipient(&info)?);
     }
     Ok(EnvelopedSummary {
         recipients,

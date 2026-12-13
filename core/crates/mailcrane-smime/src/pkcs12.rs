@@ -196,7 +196,8 @@ pub fn parse(input: &[u8], password: &str) -> Result<Pkcs12Contents, Pkcs12Error
     if input.len() > MAX_PKCS12_BYTES {
         return Err(Pkcs12Error::OverLimit);
     }
-    let der = normalise(input)?;
+    // A plain keyBag in an unencrypted safe is in here: zeroised on drop.
+    let der = Zeroizing::new(normalise(input)?);
     let pfx = Pfx::from_der(&der).map_err(|_| Pkcs12Error::Malformed)?;
     if pfx.auth_safe.content_type != ID_DATA {
         // Public-key integrity mode (signed-data) isn't used for S/MIME identities.
@@ -209,17 +210,22 @@ pub fn parse(input: &[u8], password: &str) -> Result<Pkcs12Contents, Pkcs12Error
         Some(mac) => (vec![verify_mac(mac, auth_safe, &candidates, &work)?], true),
         None => (candidates.iter().collect(), false),
     };
-    let mut last = Pkcs12Error::WrongPassword;
     for pw in passwords {
-        match read_safes(auth_safe, &Ctx { pw, work: &work }) {
-            Ok(bags) => return assemble(bags),
+        // A shrouded key bag is decrypted in `read_safes` but only read in `assemble`, so a
+        // garbage key shows there.
+        match read_safes(auth_safe, &Ctx { pw, work: &work }).and_then(assemble) {
+            Ok(contents) => return Ok(contents),
             // With a verified MAC the password is right, so a decryption failure is corruption.
             Err(Pkcs12Error::WrongPassword) if mac_checked => return Err(Pkcs12Error::Malformed),
-            Err(e @ Pkcs12Error::WrongPassword) => last = e,
+            // Without a MAC, a wrong password that happens to leave valid padding (about 1 in
+            // 256) decrypts to garbage, which the parser then refuses: that is a wrong password
+            // too, and the next candidate is still tried (#2146 self-review).
+            Err(Pkcs12Error::WrongPassword | Pkcs12Error::Malformed | Pkcs12Error::OverLimit)
+                if !mac_checked => {}
             Err(e) => return Err(e),
         }
     }
-    Err(last)
+    Err(Pkcs12Error::WrongPassword)
 }
 
 fn normalise(input: &[u8]) -> Result<Vec<u8>, Pkcs12Error> {
@@ -364,7 +370,7 @@ enum Bag {
 }
 
 fn read_safes(auth_safe: &[u8], ctx: &Ctx<'_>) -> Result<Vec<Bag>, Pkcs12Error> {
-    let auth_safe = normalise(auth_safe)?;
+    let auth_safe = Zeroizing::new(normalise(auth_safe)?);
     let infos = Vec::<ContentInfo>::from_der(&auth_safe).map_err(|_| Pkcs12Error::Malformed)?;
     if infos.len() > MAX_BAGS {
         return Err(Pkcs12Error::OverLimit);
@@ -751,16 +757,13 @@ fn assemble(bags: Vec<Bag>) -> Result<Pkcs12Contents, Pkcs12Error> {
         }
     }
     let (pkcs8, key_id) = key.ok_or(Pkcs12Error::NoKey)?;
-    // A DER key (every exporter seen) is used as is. Only a BER one goes through the
-    // normaliser, whose intermediate buffers aren't zeroised (ADR 0015, decision 6).
-    let pkcs8 = if Any::from_der(&pkcs8).is_ok() {
-        pkcs8
-    } else {
-        Zeroizing::new(
-            ber::to_der(&pkcs8, &ber::Limits::new(MAX_PKCS12_BYTES))
-                .map_err(|_| Pkcs12Error::Malformed)?,
-        )
-    };
+    // Every key goes through the normaliser: a valid outer header says nothing of what's
+    // inside, and the keystore must get DER (#2146 self-review). DER comes out unchanged. The
+    // normaliser's intermediate buffers aren't zeroised yet (ADR 0015, #2147).
+    let pkcs8 = Zeroizing::new(
+        ber::to_der(&pkcs8, &ber::Limits::new(MAX_PKCS12_BYTES))
+            .map_err(|_| Pkcs12Error::Malformed)?,
+    );
     let (algorithm, public) = key_identity(&pkcs8)?;
     let by_id = key_id.as_ref().and_then(|id| {
         certs
