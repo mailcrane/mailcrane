@@ -512,14 +512,16 @@ const TEXT_PROPERTIES: &[&str] = &["id", "textBody", "bodyValues", "bodyStructur
 /// a few levels).
 const MAX_PART_DEPTH: usize = 32;
 
-/// How many `bodyStructure` parts [`opens_encrypted`] visits: a structure
-/// with more is read as encrypted, so nothing is indexed. A hostile server's
-/// answer can't make the walk run long while the account is locked (#2139
-/// review); a real message has a few dozen parts.
+/// How many `bodyStructure` parts [`opens_encrypted`] visits before the
+/// first text part: a structure with more is read as encrypted, so nothing
+/// is indexed. A hostile server's answer can't make the walk run long while
+/// the account is locked (#2139 review). The walk ends at the first text
+/// part, so a real message with many attachments after its text is read.
 const MAX_PART_NODES: usize = 1024;
 
-/// How many `textBody` part ids [`opens_encrypted`] looks for: an email with
-/// more is read as encrypted (#2139 review).
+/// How many `textBody` part ids [`opens_encrypted`] looks for (#2139
+/// review). `textBody` is in document order (RFC 8621 §4.1.4), so the first
+/// text part the walk can meet is among these.
 const MAX_TEXT_BODY_IDS: usize = 256;
 
 /// The part types whose content is ciphertext (RFC 1847 §2.2, RFC 8551
@@ -544,6 +546,10 @@ fn opens_encrypted(
     seen_text: &mut bool,
     nodes_left: &mut usize,
 ) -> bool {
+    // Past readable text, no part can make the message encrypted.
+    if *seen_text {
+        return false;
+    }
     if depth > MAX_PART_DEPTH || *nodes_left == 0 {
         return true;
     }
@@ -633,13 +639,12 @@ pub fn parse_text_bodies(args: &Value) -> Result<Vec<EmailText>, JmapError> {
                 .filter_map(|p| p.get("partId").and_then(Value::as_str))
                 .collect();
             // The server's own parse of the parts, the one its `textBody`
-            // comes from. No structure, or one too large to follow: read as
-            // encrypted, so nothing is indexed.
+            // comes from. No structure, or one too large to follow before its
+            // text: read as encrypted, so nothing is indexed.
             let mut nodes_left = MAX_PART_NODES;
-            let encrypted = text_body.len() > MAX_TEXT_BODY_IDS
-                || e.get("bodyStructure").is_none_or(|root| {
-                    opens_encrypted(root, true, 0, &text_ids, &mut false, &mut nodes_left)
-                });
+            let encrypted = e.get("bodyStructure").is_none_or(|root| {
+                opens_encrypted(root, true, 0, &text_ids, &mut false, &mut nodes_left)
+            });
             let values = e.get("bodyValues");
             let mut parts = Vec::new();
             let mut incomplete = false;
@@ -908,35 +913,40 @@ mod tests {
         ]});
         let list = parse_text_bodies(&args).expect("parse");
         assert!(list.iter().all(|e| e.encrypted), "{list:?}");
-        // #2139 review: a hostile structure too wide to walk, or a
-        // `textBody` too long to look up, is read as encrypted rather than
-        // walked in full while the account is locked.
+        // #2139 review: a hostile structure too wide to walk before any
+        // text is read as encrypted rather than walked in full while the
+        // account is locked.
         let wide: Vec<Value> = (0..MAX_PART_NODES)
-            .map(|i| json!({"partId": format!("w{i}"), "type": "text/plain"}))
-            .collect();
-        let long: Vec<Value> = (0..=MAX_TEXT_BODY_IDS)
-            .map(|i| json!({"partId": format!("t{i}"), "type": "image/png"}))
+            .map(|i| json!({"partId": format!("w{i}"), "type": "image/png"}))
             .collect();
         let args = json!({"list": [
             {"id": "W1", "bodyStructure": {"type": "multipart/mixed", "subParts": wide},
-             "textBody": [{"partId": "w0", "type": "text/plain"}],
-             "bodyValues": {"w0": {"value": "wide"}}},
-            {"id": "L1", "bodyStructure": {"partId": "1", "type": "text/plain"},
-             "textBody": long, "bodyValues": {}}
+             "textBody": [{"partId": "zz", "type": "text/plain"}],
+             "bodyValues": {"zz": {"value": "never met"}}}
         ]});
         let list = parse_text_bodies(&args).expect("parse");
-        assert!(list.iter().all(|e| e.encrypted), "{list:?}");
-        // Just under the caps, the same shapes are read as plain text.
-        let fits: Vec<Value> = (0..MAX_PART_NODES - 1)
-            .map(|i| json!({"partId": format!("w{i}"), "type": "text/plain"}))
+        assert!(list[0].encrypted, "{list:?}");
+        // Text first, then more parts than the cap: the walk ends at the
+        // text, so the email is read. So is one with more `textBody` ids
+        // than are looked up, its text first.
+        let mut many = vec![json!({"partId": "t", "type": "text/plain"})];
+        many.extend(
+            (0..=MAX_PART_NODES).map(|i| json!({"partId": format!("a{i}"), "type": "image/png"})),
+        );
+        let long: Vec<Value> = (0..=MAX_TEXT_BODY_IDS)
+            .map(|i| json!({"partId": format!("a{i}"), "type": "image/png"}))
             .collect();
+        let mut long_text = vec![json!({"partId": "t", "type": "text/plain"})];
+        long_text.extend(long);
         let args = json!({"list": [
-            {"id": "W2", "bodyStructure": {"type": "multipart/mixed", "subParts": fits},
-             "textBody": [{"partId": "w0", "type": "text/plain"}],
-             "bodyValues": {"w0": {"value": "fits"}}}
+            {"id": "W2", "bodyStructure": {"type": "multipart/mixed", "subParts": many},
+             "textBody": [{"partId": "t", "type": "text/plain"}],
+             "bodyValues": {"t": {"value": "text"}}},
+            {"id": "L1", "bodyStructure": {"type": "multipart/mixed", "subParts": many},
+             "textBody": long_text, "bodyValues": {"t": {"value": "text"}}}
         ]});
         let list = parse_text_bodies(&args).expect("parse");
-        assert!(!list[0].encrypted, "{list:?}");
+        assert!(list.iter().all(|e| !e.encrypted), "{list:?}");
         let many: Vec<Value> = (0..=MAX_TEXT_PARTS)
             .map(|i| json!({"partId": i.to_string(), "type": "text/plain"}))
             .collect();
