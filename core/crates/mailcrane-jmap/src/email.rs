@@ -7,6 +7,7 @@ use crate::session::Session;
 use crate::JmapError;
 use hyper::Method;
 use serde_json::{json, Value};
+use std::collections::HashSet;
 
 /// Most ids asked for in one `Email/query` page or `Email/get`.
 pub const MAX_PAGE: u32 = 500;
@@ -511,6 +512,16 @@ const TEXT_PROPERTIES: &[&str] = &["id", "textBody", "bodyValues", "bodyStructur
 /// a few levels).
 const MAX_PART_DEPTH: usize = 32;
 
+/// How many `bodyStructure` parts [`opens_encrypted`] visits: a structure
+/// with more is read as encrypted, so nothing is indexed. A hostile server's
+/// answer can't make the walk run long while the account is locked (#2139
+/// review); a real message has a few dozen parts.
+const MAX_PART_NODES: usize = 1024;
+
+/// How many `textBody` part ids [`opens_encrypted`] looks for: an email with
+/// more is read as encrypted (#2139 review).
+const MAX_TEXT_BODY_IDS: usize = 256;
+
 /// The part types whose content is ciphertext (RFC 1847 §2.2, RFC 8551
 /// §3.2, RFC 3156 §4).
 const ENCRYPTED_TYPES: &[&str] = &[
@@ -529,24 +540,33 @@ fn opens_encrypted(
     part: &Value,
     first: bool,
     depth: usize,
-    text_ids: &[&str],
+    text_ids: &HashSet<&str>,
     seen_text: &mut bool,
+    nodes_left: &mut usize,
 ) -> bool {
-    if depth > MAX_PART_DEPTH {
+    if depth > MAX_PART_DEPTH || *nodes_left == 0 {
         return true;
     }
+    *nodes_left -= 1;
     if first && !*seen_text && ENCRYPTED_TYPES.iter().any(|t| has_type(part, t)) {
         return true;
     }
     match part.get("subParts").and_then(Value::as_array) {
         Some(children) => children.iter().enumerate().any(|(i, child)| {
-            opens_encrypted(child, i == 0, depth.saturating_add(1), text_ids, seen_text)
+            opens_encrypted(
+                child,
+                i == 0,
+                depth.saturating_add(1),
+                text_ids,
+                seen_text,
+                nodes_left,
+            )
         }),
         None => {
             if part
                 .get("partId")
                 .and_then(Value::as_str)
-                .is_some_and(|id| text_ids.contains(&id))
+                .is_some_and(|id| text_ids.contains(id))
             {
                 *seen_text = true;
             }
@@ -607,16 +627,19 @@ pub fn parse_text_bodies(args: &Value) -> Result<Vec<EmailText>, JmapError> {
                 .and_then(Value::as_array)
                 .map(Vec::as_slice)
                 .unwrap_or_default();
-            let text_ids: Vec<&str> = text_body
+            let text_ids: HashSet<&str> = text_body
                 .iter()
+                .take(MAX_TEXT_BODY_IDS)
                 .filter_map(|p| p.get("partId").and_then(Value::as_str))
                 .collect();
             // The server's own parse of the parts, the one its `textBody`
-            // comes from. No structure: read as encrypted, so nothing is
-            // indexed.
-            let encrypted = e
-                .get("bodyStructure")
-                .is_none_or(|root| opens_encrypted(root, true, 0, &text_ids, &mut false));
+            // comes from. No structure, or one too large to follow: read as
+            // encrypted, so nothing is indexed.
+            let mut nodes_left = MAX_PART_NODES;
+            let encrypted = text_body.len() > MAX_TEXT_BODY_IDS
+                || e.get("bodyStructure").is_none_or(|root| {
+                    opens_encrypted(root, true, 0, &text_ids, &mut false, &mut nodes_left)
+                });
             let values = e.get("bodyValues");
             let mut parts = Vec::new();
             let mut incomplete = false;
@@ -885,6 +908,35 @@ mod tests {
         ]});
         let list = parse_text_bodies(&args).expect("parse");
         assert!(list.iter().all(|e| e.encrypted), "{list:?}");
+        // #2139 review: a hostile structure too wide to walk, or a
+        // `textBody` too long to look up, is read as encrypted rather than
+        // walked in full while the account is locked.
+        let wide: Vec<Value> = (0..MAX_PART_NODES)
+            .map(|i| json!({"partId": format!("w{i}"), "type": "text/plain"}))
+            .collect();
+        let long: Vec<Value> = (0..=MAX_TEXT_BODY_IDS)
+            .map(|i| json!({"partId": format!("t{i}"), "type": "image/png"}))
+            .collect();
+        let args = json!({"list": [
+            {"id": "W1", "bodyStructure": {"type": "multipart/mixed", "subParts": wide},
+             "textBody": [{"partId": "w0", "type": "text/plain"}],
+             "bodyValues": {"w0": {"value": "wide"}}},
+            {"id": "L1", "bodyStructure": {"partId": "1", "type": "text/plain"},
+             "textBody": long, "bodyValues": {}}
+        ]});
+        let list = parse_text_bodies(&args).expect("parse");
+        assert!(list.iter().all(|e| e.encrypted), "{list:?}");
+        // Just under the caps, the same shapes are read as plain text.
+        let fits: Vec<Value> = (0..MAX_PART_NODES - 1)
+            .map(|i| json!({"partId": format!("w{i}"), "type": "text/plain"}))
+            .collect();
+        let args = json!({"list": [
+            {"id": "W2", "bodyStructure": {"type": "multipart/mixed", "subParts": fits},
+             "textBody": [{"partId": "w0", "type": "text/plain"}],
+             "bodyValues": {"w0": {"value": "fits"}}}
+        ]});
+        let list = parse_text_bodies(&args).expect("parse");
+        assert!(!list[0].encrypted, "{list:?}");
         let many: Vec<Value> = (0..=MAX_TEXT_PARTS)
             .map(|i| json!({"partId": i.to_string(), "type": "text/plain"}))
             .collect();
