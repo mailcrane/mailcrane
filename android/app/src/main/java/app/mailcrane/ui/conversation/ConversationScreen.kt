@@ -1370,7 +1370,7 @@ class ExpandedCardScope(
  * says whether the card came on now (false after a rotation), and [onLeft] runs when it leaves the composition.
  *
  * The view model's first [onShown] only notes that it was shown (its `init` read the message), so it is made as soon
- * as the card is composed, shown enough or not (#2220 review): a card loaded while only its header showed, then left
+ * as the card is on, shown enough or not, before it can leave (#2220 review and self-review): a card loaded while only its header showed, then left
  * (which closes its inline images and decrypted copy), reads again when it comes back.
  */
 @Composable
@@ -1384,11 +1384,13 @@ internal fun ReadAgainWhenBack(
 ) {
     var back by remember { mutableStateOf(false) }
     DisposableEffect(key) {
-        back = cardOn()
+        val on = cardOn()
+        // Here, not in the effect below, which runs a frame later: a card flung past could leave before it.
+        if (firstShowDone()) back = on else onShown()
         onDispose(onLeft)
     }
     LaunchedEffect(back, shown) {
-        if (back && (shown || !firstShowDone())) {
+        if (back && shown) {
             back = false
             onShown()
         }

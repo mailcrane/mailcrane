@@ -411,7 +411,8 @@ private class FakeMessageCore(
     val closed = mutableListOf<Long>()
 
     override fun closeMessage(messageId: Long) {
-        closed += messageId
+        // A card's close after its read comes from an IO thread (#2220 self-review).
+        synchronized(closed) { closed += messageId }
     }
 
     val actions = mutableListOf<MessageAction>()
@@ -1433,6 +1434,31 @@ class MessageViewModelTest {
             assertNull(vm.inlinePart("logo@example.org"))
             vm.onShown(keepShown = true)
             assertEquals(png, vm.inlinePart("logo@example.org"))
+        }
+
+    /**
+     * #2220 self-review: a card that leaves while its read runs (it read once its header peeked in) closes the copy
+     * that read opened once the read ends, so no decrypted copy stays open behind a card that's gone (#1514).
+     */
+    @Test
+    fun aCardThatLeavesWhileItReadsClosesTheMessageWhenTheReadEnds() =
+        runTest {
+            val gate = CompletableDeferred<Unit>()
+            val core = FakeMessageCore().apply { holdGet = gate }
+            val vm = messageViewModel(core, markWhenShown = true)
+            vm.onShown(keepShown = true)
+            vm.closeDecryptedAttachments(release = { it() }, delete = {})
+            assertEquals(listOf(ID), core.closed)
+
+            gate.complete(Unit)
+            // The close after the read runs on an IO thread; a regression fails, never hangs.
+            val deadline = System.nanoTime() + 10_000_000_000
+            while (synchronized(core.closed) { core.closed.size } < 2 || vm.state.value !is MessageState.Ready) {
+                assertTrue("never closed again: ${core.closed}", System.nanoTime() < deadline)
+                Thread.sleep(1)
+            }
+            val closedNow = synchronized(core.closed) { core.closed.toList() }
+            assertEquals("closed again once the read ended", listOf(ID, ID), closedNow)
         }
 
     /**

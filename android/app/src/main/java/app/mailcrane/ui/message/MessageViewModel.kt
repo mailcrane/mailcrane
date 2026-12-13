@@ -403,7 +403,7 @@ class MessageViewModel
 
         /**
          * Whether [onShown] was called yet (#2220 review): a conversation card makes that first call as soon as it's
-         * composed, so a card loaded while only its header showed still reads again when it comes back.
+         * on, before it can leave, so a card loaded while only its header showed still reads again when it comes back.
          */
         val firstShowDone: Boolean
             get() = shown
@@ -445,9 +445,12 @@ class MessageViewModel
         fun onShownEnough() {
             if (seenEnough) return
             seenEnough = true
-            val ready = _state.value as? MessageState.Ready ?: return
+            if (_state.value !is MessageState.Ready) return
             viewModelScope.launch {
-                if (settings.markReadMode.first() == MarkReadMode.ON_OPEN) markShownRead(ready)
+                if (settings.markReadMode.first() != MarkReadMode.ON_OPEN) return@launch
+                // What shows now, not when this was called: a read again may have followed a move since (#2220
+                // self-review).
+                (_state.value as? MessageState.Ready)?.let { markShownRead(it) }
             }
         }
 
@@ -642,6 +645,12 @@ class MessageViewModel
                         }
                         // It opened (the copy, or the message itself after all): nothing to keep.
                         forgetWhereItWent()
+                        // The card left while this read (a conversation card reads once its header peeks in, #2220
+                        // self-review): its close came first, so the copy this read opened is closed now (#1514).
+                        if (inlineClosed) {
+                            val id = messageId
+                            withContext(Dispatchers.IO) { core.closeMessage(id) }
+                        }
                         _state.value =
                             MessageState.Ready(
                                 message,
