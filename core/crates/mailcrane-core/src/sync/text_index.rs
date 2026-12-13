@@ -165,7 +165,7 @@ fn whole_groups<'a>(bytes: &'a [u8], encoding: &str) -> &'a [u8] {
         for (i, b) in bytes.iter().enumerate() {
             if b.is_ascii_alphanumeric() || matches!(b, b'+' | b'/' | b'=') {
                 count = count.saturating_add(1);
-                if count % 4 == 0 {
+                if count.is_multiple_of(4) {
                     end = i.saturating_add(1);
                 }
             }
