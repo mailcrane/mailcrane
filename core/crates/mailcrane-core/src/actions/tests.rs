@@ -870,6 +870,37 @@ async fn a_destination_refused_for_now_on_the_retry_is_not_copied_into_again() {
     assert_eq!(server_uids(&imap, "INBOX").await, [2, 3]);
 }
 
+/// #2197 review: a destination refused for now on a first attempt, when no
+/// COPY can have run yet, is copied into as before; so is one still refused
+/// after the tries a move gets, so the account's later actions don't wait
+/// for good.
+#[tokio::test]
+async fn a_destination_refused_for_now_is_copied_into_first_and_after_its_tries() {
+    let imap = fake_with_ids(&[Quirk::NoMove], &[]).await;
+    let s = setup(&imap, Store::open_in_memory().expect("store")).await;
+    let events = Events::default();
+    let in_use = || Fault::RefuseCommandWithCode {
+        text: "SELECT Archive".into(),
+        code: "INUSE".into(),
+    };
+    act(&s, 1, Action::Archive, &events);
+    let first = replay_again_with(&imap, &s, &events, in_use()).await;
+    assert_eq!((first.done, first.failed), (1, 0), "first attempt");
+    assert_eq!(copies_of(&imap, "Archive", 1).await, 1);
+
+    act(&s, 2, Action::Archive, &events);
+    record_archive_floor(&imap, &s).await;
+    let ops = s.store.pending_ops(s.account).expect("ops");
+    let op = ops.first().expect("an op");
+    s.store
+        .defer_op(op.id, super::replay::COPY_SEARCH_TRIES, 0, "transient")
+        .expect("deferred");
+    let late = replay_again_with(&imap, &s, &events, in_use()).await;
+    assert_eq!((late.done, late.failed), (1, 0), "after its tries");
+    assert_eq!(copies_of(&imap, "Archive", 2).await, 1);
+    assert_eq!(server_uids(&imap, "INBOX").await, [3]);
+}
+
 /// #2197 review: on the retry the server refuses the Message-ID search for
 /// now (`NO [UNAVAILABLE]`, RFC 5530 §3). The op waits instead of copying
 /// again, and the next try finds the copy.
