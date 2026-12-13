@@ -76,7 +76,15 @@ restart the shared server and the job runs without the cache at once. A restart 
 outside heavy.ps1 (`cargo check`, rust-analyzer) that compile through it at that moment. These calls
 count against the wait budget: about 30 s with a hung server, 75 s with a restart, and up to 3 calls
 plus 10 s more (55 s) to wait for another run's restart, plus a call to check again. The cache never
-fails a job (#1841). To run a cargo job without it, set MAILCRANE_HEAVY_NO_SCCACHE=1 (only `1`, spaces
+fails a job (#1841). A server so hung that `--stop-server` times out is stopped directly (the process
+named sccache(.exe), in the folder of the sccache that was called, with no arguments: the server is
+started without any, a client wrapper compiling has some; only while no heavy job that uses sccache holds
+a slot), then started again and probed once. If it still doesn't answer, the run writes a stamp
+(<lock file>.sccache-skip: UTC time and seat) and for the next 10 minutes
+(MAILCRANE_HEAVY_SCCACHE_SKIP_MINUTES, a number above 0, else the default) a cargo run that finds a
+fresh stamp skips the probe and restart and runs uncached at once, with one line saying until when. An
+older stamp, one from the future, or an unreadable one is ignored; a successful probe deletes it.
+To run a cargo job without it, set MAILCRANE_HEAVY_NO_SCCACHE=1 (only `1`, spaces
 trimmed; `0` or `true` don't count): RUSTC_WRAPPER and CARGO_BUILD_RUSTC_WRAPPER are dropped for this
 run when they name sccache (another wrapper is kept), and sccache isn't called. Only these two
 environment variables are handled: a `build.rustc-wrapper` set in a cargo config file still applies. It
@@ -1006,7 +1014,7 @@ function Invoke-Sccache([string] $Exe, [string[]] $CallArgs) {
     $errTask = $p.StandardError.ReadToEndAsync()
     if (-not $p.WaitForExit([Math]::Max(0, [int]($probeSeconds * 1000 - $clock.ElapsedMilliseconds)))) {
         try { $p.Kill() } catch {}
-        return [pscustomobject]@{ Ok = $false; Line = "no answer within $probeSeconds s" }
+        return [pscustomobject]@{ Ok = $false; Line = "no answer within $probeSeconds s"; TimedOut = $true }
     }
     # The output is read to its end, but a process it started (the server, after --start-server) may
     # still hold the pipe: what has come within 2 s, or by the end of the call's time, is enough.
@@ -1018,16 +1026,69 @@ function Invoke-Sccache([string] $Exe, [string[]] $CallArgs) {
     $ok = ($p.ExitCode -eq 0) -and -not $dropped
     $line = @($lines | Where-Object { $_ -match 'error' }) + @($lines) | Select-Object -First 1
     if (-not $line) { $line = "exit code $($p.ExitCode)" }
-    return [pscustomobject]@{ Ok = $ok; Line = $line }
+    return [pscustomobject]@{ Ok = $ok; Line = $line; TimedOut = $false }
+}
+# The skip window (#1858): after a restart that didn't help, runs for a while go straight to an uncached
+# build instead of paying the probe and restart again. A value that isn't a number above 0 is ignored.
+$skipMinutes = 10.0
+$skipSetting = 0.0
+if ([double]::TryParse("$env:MAILCRANE_HEAVY_SCCACHE_SKIP_MINUTES", [Globalization.NumberStyles]::Float, [Globalization.CultureInfo]::InvariantCulture, [ref]$skipSetting) -and $skipSetting -gt 0 -and $skipSetting -le 1440) {
+    $skipMinutes = $skipSetting
+}
+$skipStamp = "$lockPath.sccache-skip"
+# When the stamp's window ends, or $null: no stamp, one that can't be read (half written), one from the
+# future (a clock change) or one past its window all count as none.
+function Get-SkipUntil {
+    try {
+        $s = Get-Content -Raw -LiteralPath $skipStamp -ErrorAction Stop | ConvertFrom-Json
+        $raw = $s.utc
+        # pwsh turns an ISO date string into a DateTime on its own; Windows PowerShell leaves a string.
+        $t = if ($raw -is [DateTime]) { $raw.ToUniversalTime() } else { [DateTime]::Parse([string]$raw, [Globalization.CultureInfo]::InvariantCulture, [Globalization.DateTimeStyles]::AdjustToUniversal -bor [Globalization.DateTimeStyles]::AssumeUniversal) }
+    } catch { return $null }
+    $now = [DateTime]::UtcNow
+    if ($t -gt $now) { return $null }
+    $end = $t.AddMinutes($skipMinutes)
+    if ($end -le $now) { return $null }
+    return $end
+}
+function Write-SkipStamp {
+    try {
+        $tmp = "$skipStamp.$PID.tmp"
+        [pscustomobject]@{ utc = [DateTime]::UtcNow.ToString('o'); seat = (Get-Seat) } | ConvertTo-Json -Compress | Set-Content -Encoding utf8 -LiteralPath $tmp
+        Move-Item -Force -LiteralPath $tmp -Destination $skipStamp
+    } catch {}
+}
+function Remove-SkipStamp { Remove-Item -Force -LiteralPath $skipStamp -ErrorAction SilentlyContinue }
+# Stops the hung server itself, when `--stop-server` couldn't reach it. Only a process whose image is
+# sccache.exe, from the folder of the sccache this run calls, and with no arguments: the server is started
+# without any, while a client wrapper (`sccache rustc ...`) always has some, so a compile in progress is
+# never hit. (Matching by being the oldest sccache process would hit a wrapper that outlived the server.)
+function Stop-SccacheServer([string] $Exe) {
+    $folder = Split-Path -Parent $Exe
+    $stopped = 0
+    try {
+        foreach ($proc in @(Get-CimInstance Win32_Process -Filter "Name = 'sccache.exe'" -ErrorAction Stop)) {
+            if (-not $proc.ExecutablePath -or (Split-Path -Parent $proc.ExecutablePath) -ine $folder) { continue }
+            $rest = ("$($proc.CommandLine)".Trim() -replace '^"[^"]*"|^\S+', '').Trim()
+            if ($rest) { continue }
+            try { Stop-Process -Id $proc.ProcessId -Force -ErrorAction Stop; $stopped++ } catch {}
+        }
+    } catch {}
+    return $stopped
 }
 $sccacheExe = $null
 if ($isCargo -and (Test-NamesSccache $env:RUSTC_WRAPPER)) {
     $found = Get-Command $env:RUSTC_WRAPPER.Trim().Trim('"') -CommandType Application -ErrorAction SilentlyContinue | Select-Object -First 1
     if ($found) { $sccacheExe = $found.Source }
 }
-if ($sccacheExe) {
+$skipEnd = if ($sccacheExe) { Get-SkipUntil } else { $null }
+if ($skipEnd) {
+    Write-Host "heavy: sccache didn't answer lately and a restart didn't help; running this job without it, no probe, until $($skipEnd.ToString('HH:mm:ss')) UTC."
+    Remove-SccacheWrapper
+} elseif ($sccacheExe) {
     $null = Invoke-Sccache $sccacheExe @('--start-server')
     $probe = Invoke-Sccache $sccacheExe @('rustc', '-vV')
+    if ($probe.Ok) { Remove-SkipStamp }
     if (-not $probe.Ok) {
         # One restart at a time, machine-wide: under a mutex of its own, so a run never stops the server
         # another run has just started. A run that had to wait for it probes again first: the other run
@@ -1048,6 +1109,7 @@ if ($sccacheExe) {
                 $busyWith = 'another run is restarting it'
             } elseif ($waited) {
                 $probe = Invoke-Sccache $sccacheExe @('rustc', '-vV')
+                if ($probe.Ok) { Remove-SkipStamp }
             }
             if (-not $probe.Ok -and -not $busyWith) {
                 # Every seat shares the server, so a restart breaks any other heavy job compiling through
@@ -1065,13 +1127,21 @@ if ($sccacheExe) {
             } elseif (-not $probe.Ok) {
                 # The line names this seat, so a failure the restart causes elsewhere can be traced here.
                 Write-Host "heavy: sccache didn't answer ($($probe.Line)); $(Get-Seat) is restarting its server once."
-                $null = Invoke-Sccache $sccacheExe @('--stop-server')
+                $stop = Invoke-Sccache $sccacheExe @('--stop-server')
+                if ($stop.TimedOut) {
+                    # So hung that it can't be asked to stop (#1858): stop the process itself.
+                    $n = Stop-SccacheServer $sccacheExe
+                    Write-Host "heavy: sccache --stop-server didn't answer; stopped $n server process(es) directly$(if ($n -eq 0) { ' (none found, or not readable by this user)' })."
+                }
                 $null = Invoke-Sccache $sccacheExe @('--start-server')
                 $probe = Invoke-Sccache $sccacheExe @('rustc', '-vV')
                 if ($probe.Ok) {
                     Write-Host 'heavy: sccache answers after the restart.'
+                    Remove-SkipStamp
                 } else {
                     Write-Host "heavy: sccache isn't answering ($($probe.Line)); running this job without it."
+                    Write-Host "heavy: the next runs skip sccache for $($skipMinutes.ToString('0.##', [Globalization.CultureInfo]::InvariantCulture)) min."
+                    Write-SkipStamp
                     Remove-SccacheWrapper
                 }
             }
