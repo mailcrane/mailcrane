@@ -28,7 +28,7 @@ else {
     Write-Output "qa/teardown: $Serial powered off and disconnected; stop the VM and the tunnel yourself"
 }
 if ($Gradle) {
-    $g = Invoke-Native 'git' @('rev-parse', '--path-format=absolute', '--show-toplevel')
+    $g = Invoke-Native 'git' @('-C', $PSScriptRoot, 'rev-parse', '--path-format=absolute', '--show-toplevel')
     $wrapper = Join-Path (Join-Path $g.Out.Trim() 'android') 'gradlew.bat'
     if ($g.Code -eq 0 -and (Test-Path -LiteralPath $wrapper)) {
         Invoke-Native $wrapper @('--stop') | Out-Null

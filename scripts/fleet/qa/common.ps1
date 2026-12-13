@@ -26,7 +26,7 @@ function Resolve-QaDevice([string] $Serial, [string] $Config) {
         if ($emus.Count -eq 0) { Exit-Refused "no enabled emulator in $cfg." }
         $Serial = Get-Serial $emus[0]
     }
-    if ($Serial -notmatch '^[A-Za-z0-9.:_-]+$') { Exit-Refused 'odd serial.' }
+    if ($Serial -notmatch '^[A-Za-z0-9][A-Za-z0-9.:_-]*$') { Exit-Refused 'odd serial.' }
     if (-not (Test-DeviceState $Serial)) { Exit-Refused "$Serial is offline or not connected." }
     if (-not (Test-IsEmulator $Serial)) { Exit-Refused "$Serial is not an emulator (ro.kernel.qemu / ro.boot.qemu isn't 1). Nothing was done." }
     return $Serial

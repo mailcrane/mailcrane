@@ -123,6 +123,9 @@ foreach ($h in $helpers) {
     CheckRun $r ($r.Code -eq 2 -and $calls.Count -eq $allowed.Count -and $calls.Count -gt 0 -and @($r.Log | Where-Object { $_ -match '^gh ' }).Count -eq 0) "$($h.File) refuses a phone after the state and qemu checks only, before any gh or other adb call"
 }
 
+$r = Run 'device.ps1' @('-Serial', '-d')
+CheckRun $r ($r.Code -eq 2 -and @($r.Log | Where-Object { $_ -match '^adb' }).Count -eq 0) 'device.ps1 refuses a serial that starts with a dash (adb would read it as an option)'
+
 # ---- foreground.ps1
 $r = Run 'foreground.ps1' @('-Serial', $S)
 CheckRun $r ($r.Code -eq 0 -and $r.Out -match 'has the focus') 'foreground.ps1 passes when the debug app has the focus'
