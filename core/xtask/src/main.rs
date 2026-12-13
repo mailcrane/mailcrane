@@ -152,7 +152,7 @@ Commands:
             copy its CA certificate to running emulators and forward its ports with adb reverse,
             so the app reaches it at 127.0.0.1 (docs/dev-mail.md). --no-build runs the already built
             dev-mail binary (CARGO_TARGET_DIR or core/target, debug/) and never starts cargo, even if
-            it is older than the sources; without it, a missing binary is an error. Not part of ci.
+            it is older than the sources; with it, a missing binary is an error (without it, it is built). Not part of ci.
   ispdb <checkout>
             import the ISPDB snapshot from a thunderbird/autoconfig checkout into
             mailcrane-core/data/ispdb/ and regenerate its index (ADR 0003). Not part of ci.
