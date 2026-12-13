@@ -11,7 +11,8 @@ prepush.ps1 and prepush.sh (the git pre-push hook) both run this, after ktlint a
 - Which crates: each changed crate by its package name (core/crates/<dir>/ and core/xtask/). The whole
   workspace when core/Cargo.toml, core/Cargo.lock or core/clippy.toml changed.
 - It runs `cargo clippy -p <crate>... --all-targets -- -D warnings` in core/ through heavy.ps1, so it waits
-  for the machine-wide mutex and the 2 GB memory gate (#1971), with the seat's own CARGO_TARGET_DIR. It waits
+  for the machine-wide mutex and the 2 GB memory gate (#1971), with the seat's own CARGO_TARGET_DIR (when none is set, a worktree under `.worktrees/` or `.claude/worktrees/`
+  gets its sibling `target-<worktree name>`, the folder disk-sweep already trims, #1877). It waits
   at most MAILCRANE_PREPUSH_CLIPPY_WAIT seconds (default 120), not heavy.ps1's 9 minutes: a push shouldn't
   hang that long.
 - When heavy.ps1 is busy (its exit 3: no slot or not enough memory in time), clippy didn't run, and that
@@ -129,6 +130,19 @@ if (-not $workspace) {
 $what = if ($workspace) { 'the whole workspace' } else { $crates -join ', ' }
 Write-Host "prepush: clippy on $what (through heavy.ps1)"
 
+# One target folder per worktree (#1877). A worktree under .worktrees/ or .claude/worktrees/ that has no
+# CARGO_TARGET_DIR gets <that folder>/target-<its name> (start-fleet.ps1 gives a seat .worktrees/target-<seat>, the same place, and a folder
+# disk-sweep trims), so two worktrees never build into one target or core/target. Any CARGO_TARGET_DIR already
+# set is kept; the main checkout stays on core/target.
+$targetBefore = $env:CARGO_TARGET_DIR
+if (-not $targetBefore) {
+    $parent = Split-Path $root -Parent
+    $parentName = Split-Path $parent -Leaf
+    $grandName = Split-Path (Split-Path $parent -Parent) -Leaf
+    if ($parentName -eq '.worktrees' -or ($parentName -eq 'worktrees' -and $grandName -eq '.claude')) {
+        $env:CARGO_TARGET_DIR = Join-Path $parent "target-$(Split-Path $root -Leaf)"
+    }
+}
 $heavy = if ($env:MAILCRANE_PREPUSH_HEAVY) { $env:MAILCRANE_PREPUSH_HEAVY } else { Join-Path $PSScriptRoot 'heavy.ps1' }
 $wait = if ($env:MAILCRANE_PREPUSH_CLIPPY_WAIT) { $env:MAILCRANE_PREPUSH_CLIPPY_WAIT } else { '120' }
 $before = $env:MAILCRANE_HEAVY_MAX_WAIT_SECONDS
@@ -139,6 +153,7 @@ try {
     $code = $LASTEXITCODE
 } finally {
     $env:MAILCRANE_HEAVY_MAX_WAIT_SECONDS = $before
+    $env:CARGO_TARGET_DIR = $targetBefore
 }
 switch ($code) {
     0 { Write-Host 'prepush: clippy ok'; exit 0 }
