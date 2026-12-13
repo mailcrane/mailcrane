@@ -341,6 +341,23 @@ Check ($w['dev1'] -eq 'up-unchecked' -and $w['_busWhy'] -match 'not set') "an un
 $fake.T = 0
 $w = Watch-SeatProcesses @('dev1') @() 90 { $null } $tick $at -Bus { @('mailbot.dev1') }
 Check ($w['dev1'] -eq 'never') "a seat on the bus without a process is still 'never' (got $($w['dev1']))"
+# #2169: after the first failed proof the watch asks the bus no more; once every seat is listed it doesn't either.
+$fake.T = 0; $fake.Calls = 0
+$w = Watch-SeatProcesses @('dev1') @() 90 { New-SeatProc 75 'dev1' } $tick $at -Bus { $fake.Calls++; throw 'the process on port 1 failed the proof of bus' }
+Check ($fake.Calls -eq 1 -and $w['dev1'] -eq 'up-unchecked' -and $w['_busWhy'] -match 'failed the proof') "a failed proof ends the bus polling for the run, still reported as up-unchecked (got $($fake.Calls) calls, $($w['dev1']), '$($w['_busWhy'])')"
+$fake.T = 0; $fake.Calls = 0
+$w = Watch-SeatProcesses @('dev1') @() 90 { New-SeatProc 76 'dev1' } $tick $at -Bus { $fake.Calls++; if ($fake.Calls -eq 1) { @('mailbot.lead') } else { throw 'the bus on port 1 could not be proved (x)' } }
+Check ($fake.Calls -eq 2 -and $w['dev1'] -eq 'offbus') "a proof that fails after a good read stops the polling too, and an unlisted seat is offbus (got $($fake.Calls) calls, $($w['dev1']))"
+$fake.T = 0; $fake.Calls = 0
+$w = Watch-SeatProcesses @('dev1') @() 90 { New-SeatProc 77 'dev1' } $tick $at -Bus { $fake.Calls++; throw 'the bus on port 1 did not answer' }
+Check ($fake.Calls -gt 2 -and $w['dev1'] -eq 'up-unchecked') "a bus that merely doesn't answer is asked again (got $($fake.Calls) calls)"
+$fake.T = 0; $fake.Calls = 0
+$w = Watch-SeatProcesses @('dev1', 'review') @() 90 { @((New-SeatProc 78 'dev1'), (New-SeatProc 79 'review')) } $tick $at -Bus { $fake.Calls++; @('mailbot.dev1', 'mailbot.review') }
+Check ($fake.Calls -eq 1 -and $w['dev1'] -eq 'up' -and $w['review'] -eq 'up') "once every seat is listed the bus is not asked again (got $($fake.Calls) calls, $($w['dev1']), $($w['review']))"
+$fake.T = 0; $fake.Calls = 0
+$w = Watch-SeatProcesses @('dev1', 'review') @() 90 { New-SeatProc 80 'dev1' } $tick $at -Bus { $fake.Calls++; @('mailbot.dev1', 'mailbot.review') }
+Check ($fake.Calls -gt 2 -and $w['review'] -eq 'never') "while a seat is still unlisted the bus is asked on (got $($fake.Calls) calls)"
+
 
 # Get-BusOnline against a fake bus on a free local port, with fake keys in a temp Synapse home (#1164, #2159).
 # The fake bus proves itself with a fake bus secret. Nothing here reads the real ~/.synapse or prints a key.
@@ -391,6 +408,7 @@ $job = [powershell]::Create().AddScript({
         }
         $bytes = [Text.Encoding]::UTF8.GetBytes($body)
         $c.Response.ContentType = 'application/json'
+        $c.Response.ContentLength64 = $bytes.Length
         $c.Response.OutputStream.Write($bytes, 0, $bytes.Length)
         $c.Response.Close()
     }

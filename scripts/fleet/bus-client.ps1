@@ -1,36 +1,176 @@
 <#
 .SYNOPSIS
-The Synapse bus over HTTP for the fleet scripts: proof of bus, the seat's key, one call (wake-gate.ps1, board-tasks.ps1).
+The Synapse bus over HTTP for the fleet scripts: proof of bus, the seat's key, one call (wake-gate.ps1, board-tasks.ps1, start-fleet.ps1).
 
 .DESCRIPTION
-Dot-source it. Invoke-Bus sends a request to the local bus only after the bus proved itself (the process on the port
-must answer a fresh nonce with an HMAC under the install's bus secret), so the key is never sent to anything else.
+Dot-source it. Invoke-BusKeyed (and Invoke-Bus, which wraps it) proves the bus and sends the keyed request on ONE
+TCP connection (#2169): the process on the port must answer a fresh nonce with an HMAC under the install's bus
+secret, and only then is the key written, to the very socket that gave the proof. Nothing reconnects after the
+proof, so a process that takes the port between two requests never receives the key. Any doubt (the peer closed,
+HTTP/1.0 or Connection: close, an answer with no usable Content-Length, a stall, a reply over the cap) fails
+closed with a message that holds no key.
 The key (the variable the registry binds, default SYNAPSE_KEY_MAILCRANE, from the environment or <home>/.env) goes
-only into the X-Dev-Key header of that call: it is never printed, logged or stored, and an error says "no bus key",
-never the value. Loopback hosts only.
+only into the X-Dev-Key header bytes of that request: it is never printed, logged or stored, and an error says
+"no bus key", never the value. Loopback hosts only.
+Works in Windows PowerShell 5.1 and pwsh (System.Net.Sockets only).
 #>
 
-# Proof of bus, as shared/bus-proof.cjs proveBus does it: the process on the port must answer a fresh nonce with
-# HMAC-SHA256(secret, "synapse-bus-proof-v1\n<nonce>\n<pid>\n<instance>"), the secret being the install's
-# <home>/data/bus-secret. No key is sent here.
-function Test-BusProof([string] $BaseUrl, [string] $SynapseHome) {
+# The bus secret of the install (<home>/data/bus-secret), or $null when it is missing, a reparse point or a
+# directory, or not 64 lowercase hex characters. A missing file throws (the caller turns it into a failed proof).
+function Get-BusSecret([string] $SynapseHome) {
     $file = Get-Item -LiteralPath (Join-Path $SynapseHome 'data\bus-secret') -Force -ErrorAction Stop
-    if ($file.PSIsContainer -or ($file.Attributes -band [IO.FileAttributes]::ReparsePoint)) { return $false }
+    if ($file.PSIsContainer -or ($file.Attributes -band [IO.FileAttributes]::ReparsePoint)) { return $null }
     $secret = (Get-Content -Raw -LiteralPath $file.FullName).Trim()
-    if ($secret -notmatch '^[0-9a-f]{64}$') { return $false }
+    if ($secret -notmatch '^[0-9a-f]{64}$') { return $null }
+    return $secret
+}
+
+# A fresh 32-byte nonce as 64 lowercase hex characters (never reused across calls).
+function New-BusNonce {
     $bytes = New-Object byte[] 32
     $rng = [Security.Cryptography.RandomNumberGenerator]::Create()
     try { $rng.GetBytes($bytes) } finally { $rng.Dispose() }
-    $nonce = ([BitConverter]::ToString($bytes) -replace '-', '').ToLowerInvariant()
-    $r = Invoke-RestMethod -Uri "$BaseUrl/api/bus-proof?nonce=$nonce" -TimeoutSec 5 -ErrorAction Stop
+    return ([BitConverter]::ToString($bytes) -replace '-', '').ToLowerInvariant()
+}
+
+# Proof of bus, as shared/bus-proof.cjs proveBus does it: the process on the port must answer the fresh nonce with
+# HMAC-SHA256(secret, "synapse-bus-proof-v1\n<nonce>\n<pid>\n<instance>"). $Answer is the parsed proof answer.
+# No key is involved here.
+function Test-BusProofAnswer($Answer, [string] $Nonce, [string] $Secret) {
+    $r = $Answer
     if (-not $r -or "$($r.proof)" -notmatch '^[0-9a-f]{64}$' -or "$($r.pid)" -notmatch '^\d{1,10}$' -or -not "$($r.instance)" -or "$($r.instance)".Length -gt 64) { return $false }
-    $h = New-Object Security.Cryptography.HMACSHA256 (, [Text.Encoding]::UTF8.GetBytes($secret))
-    try { $want = ([BitConverter]::ToString($h.ComputeHash([Text.Encoding]::UTF8.GetBytes("synapse-bus-proof-v1`n$nonce`n$($r.pid)`n$($r.instance)"))) -replace '-', '').ToLowerInvariant() }
+    $h = New-Object Security.Cryptography.HMACSHA256 (, [Text.Encoding]::UTF8.GetBytes($Secret))
+    try { $want = ([BitConverter]::ToString($h.ComputeHash([Text.Encoding]::UTF8.GetBytes("synapse-bus-proof-v1`n$Nonce`n$($r.pid)`n$($r.instance)"))) -replace '-', '').ToLowerInvariant() }
     finally { $h.Dispose() }
     $got = "$($r.proof)"
     $diff = 0
     for ($i = 0; $i -lt 64; $i++) { $diff = $diff -bor ([int][char]$want[$i] -bxor [int][char]$got[$i]) }
     return ($diff -eq 0)
+}
+
+# Reads one HTTP/1.x response from $Stream: the status line and headers byte by byte (so nothing past them is
+# consumed), then exactly Content-Length body bytes. Every refusal throws 'BUSIO:<reason>' (a fixed text).
+# Needs a Content-Length of 0..$MaxBody and no Transfer-Encoding (chunked answers are refused, not decoded: the
+# bus's JSON answers carry a Content-Length). $Clock is the call's stopwatch; $TimeoutMs the whole call's limit.
+function Read-BusHttpResponse([IO.Stream] $Stream, [Diagnostics.Stopwatch] $Clock, [int] $TimeoutMs, [int] $MaxBody) {
+    $one = New-Object byte[] 1
+    $head = New-Object Collections.Generic.List[byte]
+    while ($true) {
+        $left = $TimeoutMs - [int]$Clock.ElapsedMilliseconds
+        if ($left -le 0) { throw 'BUSIO:timed out' }
+        $Stream.ReadTimeout = $left
+        $n = $Stream.Read($one, 0, 1)
+        if ($n -lt 1) { throw 'BUSIO:the connection was closed' }
+        $head.Add($one[0])
+        $c = $head.Count
+        if ($c -ge 4 -and $head[$c - 4] -eq 13 -and $head[$c - 3] -eq 10 -and $head[$c - 2] -eq 13 -and $head[$c - 1] -eq 10) { break }
+        if ($c -gt 16384) { throw 'BUSIO:the headers are too long' }
+    }
+    $text = [Text.Encoding]::ASCII.GetString($head.ToArray())
+    $lines = $text -split "`r`n"
+    $m = [regex]::Match($lines[0], '^HTTP/(1\.[01]) (\d{3})(?: |$)')
+    if (-not $m.Success) { throw 'BUSIO:not an HTTP answer' }
+    $headers = @{}
+    for ($i = 1; $i -lt $lines.Count; $i++) {
+        if (-not $lines[$i]) { continue }
+        $k = $lines[$i].IndexOf(':')
+        if ($k -lt 1) { throw 'BUSIO:a malformed header' }
+        $name = $lines[$i].Substring(0, $k).Trim().ToLowerInvariant()
+        if ($headers.ContainsKey($name)) { $headers[$name] += ',' + $lines[$i].Substring($k + 1).Trim() }
+        else { $headers[$name] = $lines[$i].Substring($k + 1).Trim() }
+    }
+    if ($headers.ContainsKey('transfer-encoding')) { throw 'BUSIO:the answer is chunked or has no Content-Length' }
+    if (-not $headers.ContainsKey('content-length') -or $headers['content-length'] -notmatch '^\d{1,9}$') { throw 'BUSIO:the answer has no usable Content-Length' }
+    $len = [long]$headers['content-length']
+    if ($len -gt $MaxBody) { throw 'BUSIO:the answer is over the size cap' }
+    $buf = New-Object byte[] ([int]$len)
+    $got = 0
+    while ($got -lt $len) {
+        $left = $TimeoutMs - [int]$Clock.ElapsedMilliseconds
+        if ($left -le 0) { throw 'BUSIO:timed out' }
+        $Stream.ReadTimeout = $left
+        $n = $Stream.Read($buf, $got, [int]$len - $got)
+        if ($n -lt 1) { throw 'BUSIO:the connection was closed' }
+        $got += $n
+    }
+    return [pscustomobject]@{
+        Version = $m.Groups[1].Value
+        Status  = [int]$m.Groups[2].Value
+        Headers = $headers
+        Body    = [Text.Encoding]::UTF8.GetString($buf)
+    }
+}
+
+# Proof and keyed call on ONE TCP connection (#2169). Connects once to the loopback $HostName:$Port, sends
+# GET /api/bus-proof?nonce=<fresh> with keep-alive and no key, reads the answer, verifies the HMAC, and only then
+# writes the keyed request ($Method /api/$Path, $Body a JSON string or $null) to the SAME stream and returns the
+# parsed JSON answer. It never reconnects: when the peer closed after the proof (an idle timeout, a bus restart,
+# a swapped listener) or the proof answer says HTTP/1.0 or Connection: close, the call fails with 'bus proof
+# failed (...)' before any key byte is written. Throws, with no key in any message: 'bus host is not loopback',
+# 'bus proof failed (<reason>)', 'bus call failed (<reason>)', 'bus answered HTTP <code>', 'bus key is not a
+# token', 'no bus secret'. $TimeoutMs bounds the whole call, $MaxBytes the keyed answer's body (the proof's is
+# capped at 64 KB).
+function Invoke-BusKeyed([string] $SynapseHome, [string] $HostName, [int] $Port, [string] $Key, [string] $Method,
+    [string] $Path, [string] $Body = $null, [string] $Project = 'mailcrane', [int] $TimeoutMs = 5000, [int] $MaxBytes = 4194304) {
+    if ($HostName -notin '127.0.0.1', 'localhost', '::1') { throw 'bus host is not loopback' }
+    # A key with a CR/LF or any byte outside printable ASCII would split the header: refuse, never write it.
+    if (-not $Key -or $Key -notmatch '^[\x21-\x7e]+$') { throw 'bus key is not a token' }
+    if ($Method -cnotmatch '^[A-Z]{3,7}$') { throw 'bus method is not valid' }
+    if ($Path -notmatch '^[A-Za-z0-9._~!$&''()*+,;=:@/?%-]+$') { throw 'bus path is not valid' }
+    if ($Project -notmatch '^[A-Za-z0-9._-]+$') { throw 'bus project is not valid' }
+    if ($Port -lt 1 -or $Port -gt 65535) { throw 'bus port is not valid' }
+    try { $secret = Get-BusSecret $SynapseHome } catch { $secret = $null }
+    if (-not $secret) { throw 'no bus secret' }
+    $nonce = New-BusNonce
+    # One address, from the validated host: localhost is the IPv4 loopback, ::1 the IPv6 one.
+    $addr = if ($HostName -eq '::1') { [Net.IPAddress]::IPv6Loopback } else { [Net.IPAddress]::Loopback }
+    $hostHeader = if ($HostName -eq '::1') { "[::1]:$Port" } else { "${HostName}:$Port" }
+    $clock = [Diagnostics.Stopwatch]::StartNew()
+    $client = New-Object Net.Sockets.TcpClient ($addr.AddressFamily)
+    $phase = 'proof'
+    try {
+        try {
+            $client.NoDelay = $true
+            $iar = $client.BeginConnect($addr, $Port, $null, $null)
+            if (-not $iar.AsyncWaitHandle.WaitOne($TimeoutMs)) { throw 'BUSIO:no answer' }
+            $client.EndConnect($iar)
+            if (-not [Net.IPAddress]::IsLoopback($client.Client.RemoteEndPoint.Address)) { throw 'BUSIO:the peer is not loopback' }
+            $stream = $client.GetStream()
+            $stream.WriteTimeout = $TimeoutMs
+            $req = "GET /api/bus-proof?nonce=$nonce HTTP/1.1`r`nHost: $hostHeader`r`nAccept: application/json`r`nConnection: keep-alive`r`n`r`n"
+            $bytes = [Text.Encoding]::ASCII.GetBytes($req)
+            $stream.Write($bytes, 0, $bytes.Length)
+            $proofAnswer = Read-BusHttpResponse $stream $clock $TimeoutMs ([Math]::Min($MaxBytes, 65536))
+            if ($proofAnswer.Status -ne 200) { throw 'BUSIO:the proof answer was not HTTP 200' }
+            if ($proofAnswer.Version -ne '1.1' -or "$($proofAnswer.Headers['connection'])" -match '(?i)close') { throw 'BUSIO:the connection cannot be kept for the call' }
+            try { $parsed = $proofAnswer.Body | ConvertFrom-Json -ErrorAction Stop } catch { throw 'BUSIO:the proof answer is not JSON' }
+            if (-not (Test-BusProofAnswer $parsed $nonce $secret)) { throw 'BUSIO:the answer did not verify' }
+            # The peer must still be there, with nothing unsolicited waiting: a closed or chatty socket is not the
+            # one that proved itself a moment ago.
+            if ($client.Client.Poll(0, [Net.Sockets.SelectMode]::SelectRead) -or $client.Client.Available -gt 0) { throw 'BUSIO:the connection did not stay open after the proof' }
+            $phase = 'call'
+            $payload = $null
+            $hdr = "$Method /api/$Path HTTP/1.1`r`nHost: $hostHeader`r`nX-Dev-Key: $Key`r`nX-Dev-Project: $Project`r`nAccept: application/json`r`nConnection: close`r`n"
+            if ($null -ne $Body) {
+                $payload = [Text.Encoding]::UTF8.GetBytes($Body)
+                $hdr += "Content-Type: application/json`r`nContent-Length: $($payload.Length)`r`n"
+            }
+            $out = [Text.Encoding]::ASCII.GetBytes($hdr + "`r`n")
+            $stream.Write($out, 0, $out.Length)
+            if ($payload) { $stream.Write($payload, 0, $payload.Length) }
+            $stream.Flush()
+            $answer = Read-BusHttpResponse $stream $clock $TimeoutMs $MaxBytes
+        } catch {
+            $m = "$($_.Exception.Message)"
+            if ($m -like 'bus *' -or $m -like 'no bus *') { throw }
+            $why = if ($m -like 'BUSIO:*') { $m.Substring(6) } else { 'no answer in time, or the connection failed' }
+            if ($phase -eq 'proof') { throw "bus proof failed ($why)" }
+            throw "bus call failed ($why)"
+        }
+    } finally { $client.Close() }
+    if ($answer.Status -lt 200 -or $answer.Status -gt 299) { throw "bus answered HTTP $($answer.Status)" }
+    if (-not $answer.Body.Trim()) { return $null }
+    try { return ($answer.Body | ConvertFrom-Json -ErrorAction Stop) } catch { throw 'bus call failed (the answer is not JSON)' }
 }
 
 # The seat's bus key, found as the Synapse client does (app/client/index.js): the variable the registry binds for the
@@ -69,6 +209,7 @@ function Get-BusKey([string] $SynapseHome, [string] $Seat) {
 
 # One call to the bus: $Method GET/POST/PATCH, $Path under /api (`tasks`, `tasks/task-5`), $Body an object or $null.
 # Returns the parsed answer; throws (with no key in the message) when the bus can't be proved or answers an error.
+# Proof and call share one connection (Invoke-BusKeyed, #2169).
 function Invoke-Bus([string] $Method, [string] $Path, $Body = $null, [string] $Seat = 'mailbot.lead') {
     $synapseHome = if ($env:SYNAPSE_HOME) { $env:SYNAPSE_HOME } else { Join-Path $env:USERPROFILE '.synapse' }
     $port = 4560; $hostName = '127.0.0.1'
@@ -79,11 +220,8 @@ function Invoke-Bus([string] $Method, [string] $Path, $Body = $null, [string] $S
     } catch { }
     # The key goes in a header over plain http: only to this machine.
     if ($hostName -notin '127.0.0.1', 'localhost', '::1') { throw 'bus host is not loopback' }
-    if (-not (Test-BusProof "http://${hostName}:$port" $synapseHome)) { throw 'bus proof failed' }
     $key = Get-BusKey $synapseHome $Seat
     if (-not $key) { throw 'no bus key' }
-    $headers = @{ 'X-Dev-Key' = $key; 'X-Dev-Project' = 'mailcrane' }
-    $args_ = @{ Uri = "http://${hostName}:$port/api/$Path"; Method = $Method; Headers = $headers; TimeoutSec = 5; ErrorAction = 'Stop' }
-    if ($null -ne $Body) { $args_.Body = ($Body | ConvertTo-Json -Depth 6 -Compress); $args_.ContentType = 'application/json' }
-    return Invoke-RestMethod @args_
+    $json = if ($null -ne $Body) { $Body | ConvertTo-Json -Depth 6 -Compress } else { $null }
+    return Invoke-BusKeyed $synapseHome $hostName $port $key $Method $Path $json 'mailcrane'
 }

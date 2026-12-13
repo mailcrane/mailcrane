@@ -225,7 +225,7 @@ try {
                 $body = ConvertTo-Json @{ pid = $pid1; instance = $inst; proof = $proof } -Compress
             } elseif ($path -eq '/api/tasks') { $body = '{"tasks":[]}' }
             else { $body = '{"messages":[]}' }
-            $bytes = [Text.Encoding]::UTF8.GetBytes($body); $c.Response.ContentType = 'application/json'
+            $bytes = [Text.Encoding]::UTF8.GetBytes($body); $c.Response.ContentType = 'application/json'; $c.Response.ContentLength64 = $bytes.Length
             $c.Response.OutputStream.Write($bytes, 0, $bytes.Length); $c.Response.Close()
         }
     }
