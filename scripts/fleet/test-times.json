@@ -53,6 +53,7 @@
   "schedule-kick.test.ps1": 17,
   "seat-memory.test.ps1": 4,
   "spec-lint.test.ps1": 12,
+  "spec-refs.test.ps1": 4,
   "start-fleet.test.ps1": 40,
   "test-heavy.ps1": 91,
   "wake-gate.test.ps1": 15
