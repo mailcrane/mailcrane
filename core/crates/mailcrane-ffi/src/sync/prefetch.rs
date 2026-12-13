@@ -570,11 +570,10 @@ fn download(prefetcher: &Prefetcher, job: &PrefetchJob, cancel: &AtomicBool) {
     // Messages already tried in this run: one the server didn't return is
     // not asked for again until the next run.
     let mut tried: HashSet<MessageId> = HashSet::new();
-    // The same for the text pass (#2052), which starts once no body is
+    // The same for the text pass (#2052), which runs while no body is
     // left and stops after `text_index::MAX_PER_RUN` messages.
     let mut texts_tried: HashSet<MessageId> = HashSet::new();
     let index_text = indexes_text(&store, job.account);
-    let mut bodies_done = false;
     let mut link: Option<Link<'_>> = None;
     loop {
         if cancel.load(Ordering::SeqCst) || !prefetcher.allows() {
@@ -592,14 +591,11 @@ fn download(prefetcher: &Prefetcher, job: &PrefetchJob, cancel: &AtomicBool) {
             drop(guard);
             continue;
         }
-        let mut todo = if bodies_done {
-            Ok(Vec::new())
-        } else {
-            prefetch::candidates(&store, job.folder, unix_now(), &limits, &tried)
-        };
+        // Bodies first, asked again each batch: new mail's bodies come
+        // before the text pass's next batch.
+        let mut todo = prefetch::candidates(&store, job.folder, unix_now(), &limits, &tried);
         let text = matches!(&todo, Ok(t) if t.is_empty());
         if text {
-            bodies_done = true;
             let left = text_index::MAX_PER_RUN
                 .saturating_sub(u32::try_from(texts_tried.len()).unwrap_or(u32::MAX));
             if !index_text || left == 0 {

@@ -1506,10 +1506,58 @@ fn messages_without_readable_text_say_so() {
         // The protocol parameter missing: still RFC 1847 encrypted.
         "((\"TEXT\" \"PLAIN\" NIL NIL NIL \"7BIT\" 10 1)(\"TEXT\" \"PLAIN\" NIL NIL NIL \"7BIT\" 900 9) \"ENCRYPTED\")",
         "(\"APPLICATION\" \"PKCS7-MIME\" (\"SMIME-TYPE\" \"enveloped-data\") NIL NIL \"BASE64\" 900)",
-        "((\"TEXT\" \"PLAIN\" NIL NIL NIL \"7BIT\" 10 1)(\"APPLICATION\" \"X-PKCS7-MIME\" NIL NIL NIL \"BASE64\" 900) \"MIXED\")",
+        // RFC 8551 §3.2.1: often sent with `filename=smime.p7m`.
+        "(\"APPLICATION\" \"PKCS7-MIME\" (\"NAME\" \"smime.p7m\") NIL NIL \"BASE64\" 900 NIL (\"ATTACHMENT\" (\"FILENAME\" \"smime.p7m\")) NIL)",
+        "((\"APPLICATION\" \"X-PKCS7-MIME\" NIL NIL NIL \"BASE64\" 900)(\"TEXT\" \"PLAIN\" NIL NIL NIL \"7BIT\" 10 1) \"MIXED\")",
     ] {
         assert_eq!(text_of(structure), TextLocation::Encrypted, "{structure}");
     }
+}
+
+/// An encrypted file attached after readable text leaves the text
+/// readable: only encrypted content the reader opens as the message hides
+/// it.
+#[test]
+fn an_encrypted_attachment_leaves_the_text_readable() {
+    for attached in [
+        "(\"APPLICATION\" \"PKCS7-MIME\" (\"NAME\" \"contract.p7m\") NIL NIL \"BASE64\" 900 NIL (\"ATTACHMENT\" (\"FILENAME\" \"contract.p7m\")) NIL)",
+        "(\"APPLICATION\" \"X-PKCS7-MIME\" NIL NIL NIL \"BASE64\" 900)",
+    ] {
+        assert_eq!(
+            text_of(&format!(
+                "((\"TEXT\" \"PLAIN\" NIL NIL NIL \"7BIT\" 10 1){attached} \"MIXED\")"
+            )),
+            part("1", false, None, "7BIT", 10),
+            "{attached}"
+        );
+    }
+}
+
+/// The text is the first part a reader shows; only inside one
+/// `multipart/alternative` does its `text/plain` version win over its
+/// `text/html` one (RFC 2046 §5.1.4: the same content).
+#[test]
+fn plain_wins_over_html_only_as_its_alternative() {
+    // An HTML body and a plain footer added by a list: the body.
+    assert_eq!(
+        text_of(
+            "((\"TEXT\" \"HTML\" NIL NIL NIL \"7BIT\" 10 1)(\"TEXT\" \"PLAIN\" NIL NIL NIL \"7BIT\" 20 1 NIL (\"INLINE\" NIL) NIL) \"MIXED\")"
+        ),
+        part("1", true, None, "7BIT", 10)
+    );
+    assert_eq!(
+        text_of(
+            "((\"TEXT\" \"PLAIN\" NIL NIL NIL \"7BIT\" 10 1)(\"TEXT\" \"HTML\" NIL NIL NIL \"7BIT\" 20 1) \"ALTERNATIVE\")"
+        ),
+        part("1", false, None, "7BIT", 10)
+    );
+    // A plain part outside the HTML's alternative is not its version.
+    assert_eq!(
+        text_of(
+            "(((\"TEXT\" \"HTML\" NIL NIL NIL \"7BIT\" 10 1)(\"IMAGE\" \"PNG\" NIL NIL NIL \"BASE64\" 5 NIL) \"ALTERNATIVE\")(\"TEXT\" \"PLAIN\" NIL NIL NIL \"7BIT\" 20 1 NIL (\"INLINE\" NIL) NIL) \"MIXED\")"
+        ),
+        part("1.1", true, None, "7BIT", 10)
+    );
 }
 
 /// A charset or encoding that doesn't read as a name is not kept: it is

@@ -167,8 +167,9 @@ pub struct TextPart {
 /// Where a message's readable text is, as its `BODYSTRUCTURE` says (#2052).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum TextLocation {
-    /// The first `text/plain` part a reader shows, else the first
-    /// `text/html` one.
+    /// The first `text/plain` or `text/html` part a reader shows; in a
+    /// `multipart/alternative`, its `text/plain` part over its `text/html`
+    /// one.
     Part(TextPart),
     /// The message is encrypted (`multipart/encrypted`,
     /// `application/pkcs7-mime`): nothing in it is readable text.
@@ -199,10 +200,15 @@ struct Found {
     names: Vec<RawAttachmentName>,
     /// The parameters `names` holds, for [`MAX_ATTACHMENT_PARAMS`].
     params: usize,
-    /// The first `text/plain` part a reader shows.
-    plain: Option<TextPart>,
-    /// The first `text/html` part a reader shows.
-    html: Option<TextPart>,
+    /// The first `text/plain` or `text/html` part a reader shows, in
+    /// the structure's order.
+    text: Option<TextPart>,
+    /// When `text` is `text/html` directly in a `multipart/alternative`,
+    /// that multipart's part number: a `text/plain` sibling in it is the
+    /// same text, and preferred.
+    alternative: Option<String>,
+    /// The first such `text/plain` sibling.
+    plain_sibling: Option<TextPart>,
     /// Whether any part is encrypted content.
     encrypted: bool,
 }
@@ -212,7 +218,7 @@ impl Found {
     fn text_location(&mut self) -> TextLocation {
         if self.encrypted {
             TextLocation::Encrypted
-        } else if let Some(part) = self.plain.take().or_else(|| self.html.take()) {
+        } else if let Some(part) = self.plain_sibling.take().or_else(|| self.text.take()) {
             TextLocation::Part(part)
         } else {
             TextLocation::NoText
@@ -221,7 +227,8 @@ impl Found {
 
     /// Notes a single part as the text if it is the first `text/plain` or
     /// `text/html` part the full parse shows as a body, never filed
-    /// ([`filed`]) and never a protocol part.
+    /// ([`filed`]) and never a protocol part, or the `text/plain` sibling
+    /// of that first part when it is `text/html` in an alternative.
     fn note_text(
         &mut self,
         items: &[Value],
@@ -230,22 +237,35 @@ impl Found {
         section: &str,
     ) {
         let is = |i: usize, k: &str| items.get(i).is_some_and(|v| v.text_is(k));
-        if is(0, "APPLICATION")
+        // Encrypted content the reader opens as the message (RFC 8551
+        // §3.2: the message itself, or the first part of its multipart,
+        // often with `filename=smime.p7m`), not an encrypted file attached
+        // after readable text.
+        if place.first
+            && self.text.is_none()
+            && is(0, "APPLICATION")
             && (is(1, "PKCS7-MIME") || is(1, "X-PKCS7-MIME") || is(1, "PGP-ENCRYPTED"))
         {
             self.encrypted = true;
         }
         let html = is(1, "HTML");
-        if place.protocol || !is(0, "TEXT") || !(is(1, "PLAIN") || html) {
-            return;
-        }
-        let slot = if html { &self.html } else { &self.plain };
-        if slot.is_some() {
-            return;
-        }
         let kind = Disposition::of(disposition);
-        if filed(items, kind, place, has_file_name(items, disposition)) {
+        let shown = !filed(items, kind, place, has_file_name(items, disposition));
+        if !shown || place.protocol || !is(0, "TEXT") || !(is(1, "PLAIN") || html) {
             return;
+        }
+        // The multipart this part is directly in.
+        let parent = section.rsplit_once('.').map_or("", |(p, _)| p);
+        let in_alternative = place.parent == Parent::Alternative;
+        if self.text.is_some() {
+            // Only a plain sibling of an html text still counts.
+            let sibling = !html
+                && in_alternative
+                && self.plain_sibling.is_none()
+                && self.alternative.as_deref() == Some(parent);
+            if !sibling {
+                return;
+            }
         }
         let text = |i: usize| match items.get(i) {
             Some(Value::Text(t)) => Some(t.as_slice()),
@@ -271,10 +291,13 @@ impl Found {
             encoding: label(text(5)),
             size,
         };
-        if html {
-            self.html = Some(part);
+        if self.text.is_some() {
+            self.plain_sibling = Some(part);
         } else {
-            self.plain = Some(part);
+            if html && in_alternative {
+                self.alternative = Some(parent.to_owned());
+            }
+            self.text = Some(part);
         }
     }
 }

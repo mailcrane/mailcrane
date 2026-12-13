@@ -64,14 +64,9 @@ pub async fn imap_text_batch(
     let described = session.uid_fetch_headers(&uids).await?;
     let mut wanted: Vec<(u32, String)> = Vec::new();
     let mut parts: Vec<(u32, TextPart)> = Vec::new();
-    // A message whose description can't be read has no text this app can
-    // find either: not asked for again.
-    let mut none: Vec<u32> = described
-        .skipped
-        .into_iter()
-        .flatten()
-        .filter(|uid| uids.contains(uid))
-        .collect();
+    // A message whose description can't be read stays unsearched: only
+    // this run leaves it out (`tried`).
+    let mut none: Vec<u32> = Vec::new();
     for message in described.messages {
         let (Some(uid), Some(location)) = (message.uid, message.text_part) else {
             continue;
