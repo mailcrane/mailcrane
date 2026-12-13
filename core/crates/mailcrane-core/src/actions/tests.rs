@@ -36,9 +36,18 @@ fn raw(n: usize) -> Vec<u8> {
 }
 
 async fn fake(quirks: &[Quirk], faults: &[Fault]) -> FakeImap {
+    fake_of(raw, quirks, faults).await
+}
+
+/// [`fake`] whose INBOX messages have a `Message-ID`.
+async fn fake_with_ids(quirks: &[Quirk], faults: &[Fault]) -> FakeImap {
+    fake_of(with_id, quirks, faults).await
+}
+
+async fn fake_of(message: fn(usize) -> Vec<u8>, quirks: &[Quirk], faults: &[Fault]) -> FakeImap {
     let mut builder = FakeImap::builder()
         .user(USER, PASSWORD)
-        .folder("INBOX", (1..=3).map(raw).collect())
+        .folder("INBOX", (1..=3).map(message).collect())
         .folder("Archive", Vec::new())
         .folder("Trash", Vec::new())
         .folder("Work", Vec::new())
@@ -462,8 +471,115 @@ async fn a_copy_fallback_interrupted_after_copy_does_not_copy_again() {
     let s = setup(&imap, Store::open_in_memory().expect("store")).await;
     let events = Events::default();
     act(&s, 1, Action::Archive, &events);
-    // Answer login (three commands), SELECT and UID COPY, then drop at the
-    // UID STORE.
+    // Answer login (three commands), SELECT, the SELECT of Archive and of
+    // INBOX again that record Archive's UIDNEXT (#2197) and UID COPY, then
+    // drop at the UID STORE.
+    let flaky = FakeImap::builder()
+        .mailbox(imap.mailbox().clone())
+        .user(USER, PASSWORD)
+        .quirk(Quirk::NoMove)
+        .fault(Fault::DropAfterCommands(8))
+        .start()
+        .await
+        .expect("starts");
+    let mut session = connect(&flaky).await;
+    let first = replay(&s.store, &mut session, &events, s.account, NOW)
+        .await
+        .expect("replay");
+    assert_eq!(first.remaining, 1);
+    assert_eq!(server_uids(&imap, "Archive").await.len(), 1, "copied once");
+    let ops = s.store.pending_ops(s.account).expect("ops");
+    assert_eq!(ops[0].step, 1, "progress saved");
+
+    let sent = imap.received_commands().await.len();
+    let second = replay_now(&imap, &s, &events, NOW + 60).await;
+    assert_eq!(second.done, 1);
+    assert_eq!(
+        server_uids(&imap, "Archive").await.len(),
+        1,
+        "not copied twice"
+    );
+    assert_eq!(server_uids(&imap, "INBOX").await, [2, 3]);
+    let after = imap.received_commands().await;
+    assert!(
+        !after.iter().skip(sent).any(|c| c == "UID SEARCH"),
+        "step 1 saved: nothing to look for, {after:?}"
+    );
+}
+
+/// The copies of INBOX message `n` (by its `Message-ID`) in `folder`.
+async fn copies_of(imap: &FakeImap, folder: &str, n: usize) -> usize {
+    let id = format!("Message-ID: <m{n}@example.org>");
+    imap.mailbox()
+        .messages(folder)
+        .await
+        .iter()
+        .filter(|m| String::from_utf8_lossy(&m.raw).contains(&id))
+        .count()
+}
+
+fn act_on(s: &Setup, uids: &[u32], action: Action, listener: &Events) -> Applied {
+    let ids: Vec<MessageId> = uids.iter().map(|uid| s.message(*uid)).collect();
+    apply_action(&s.store, &ids, action, NOW, listener)
+        .expect("applies")
+        .expect("something to do")
+}
+
+/// Records Archive's UIDNEXT with the only queued op, as a first attempt
+/// does before its COPY (#2197).
+async fn record_archive_floor(imap: &FakeImap, s: &Setup) {
+    let ops = s.store.pending_ops(s.account).expect("ops");
+    let op = ops.first().expect("an op");
+    let target = mailcrane_store::OpTarget {
+        uidvalidity: imap.mailbox().uidvalidity(),
+        uidnext: imap.mailbox().uidnext("Archive").await,
+    };
+    s.store.set_op_target(op.id, target).expect("recorded");
+}
+
+fn op_step(s: &Setup) -> u8 {
+    let ops = s.store.pending_ops(s.account).expect("ops");
+    ops.first().expect("an op").step
+}
+
+/// #2197: the server ran the COPY but its OK never arrived, so step 1 was
+/// never saved. The replay finds the copy and doesn't make a second one.
+#[tokio::test]
+async fn a_copy_fallback_whose_reply_was_lost_does_not_copy_again() {
+    let imap = fake_with_ids(
+        &[Quirk::NoMove],
+        &[Fault::DropAfterCommandOnce("UID COPY".into())],
+    )
+    .await;
+    let s = setup(&imap, Store::open_in_memory().expect("store")).await;
+    let events = Events::default();
+    act(&s, 1, Action::Archive, &events);
+    let first = replay_now(&imap, &s, &events, NOW).await;
+    assert_eq!(first.remaining, 1);
+    assert_eq!(copies_of(&imap, "Archive", 1).await, 1, "the COPY ran");
+    assert_eq!(op_step(&s), 0, "its OK never came");
+
+    let second = replay_now(&imap, &s, &events, NOW + 60).await;
+    assert_eq!(second.done, 1);
+    assert_eq!(
+        server_uids(&imap, "Archive").await.len(),
+        1,
+        "not copied twice"
+    );
+    assert_eq!(server_uids(&imap, "INBOX").await, [2, 3]);
+    assert_eq!(s.store.count_pending_ops(s.account).expect("count"), 0);
+}
+
+/// #2197: the connection dropped after Archive's UIDNEXT was recorded but
+/// before the COPY was sent. The replay finds no copy, so it copies.
+#[tokio::test]
+async fn a_copy_fallback_dropped_before_its_copy_copies_once() {
+    let imap = fake_with_ids(&[Quirk::NoMove], &[]).await;
+    let s = setup(&imap, Store::open_in_memory().expect("store")).await;
+    let events = Events::default();
+    act(&s, 1, Action::Archive, &events);
+    // Login (three commands), SELECT INBOX, SELECT Archive, then drop at the
+    // SELECT of INBOX again: the COPY is never sent.
     let flaky = FakeImap::builder()
         .mailbox(imap.mailbox().clone())
         .user(USER, PASSWORD)
@@ -477,18 +593,470 @@ async fn a_copy_fallback_interrupted_after_copy_does_not_copy_again() {
         .await
         .expect("replay");
     assert_eq!(first.remaining, 1);
-    assert_eq!(server_uids(&imap, "Archive").await.len(), 1, "copied once");
+    assert!(
+        server_uids(&imap, "Archive").await.is_empty(),
+        "no COPY yet"
+    );
     let ops = s.store.pending_ops(s.account).expect("ops");
-    assert_eq!(ops[0].step, 1, "progress saved");
+    assert!(ops.first().and_then(|op| op.target).is_some(), "floor kept");
 
     let second = replay_now(&imap, &s, &events, NOW + 60).await;
     assert_eq!(second.done, 1);
+    assert_eq!(copies_of(&imap, "Archive", 1).await, 1);
+    assert_eq!(server_uids(&imap, "INBOX").await, [2, 3]);
+}
+
+/// #2197: a batch whose COPY ran for every message with the OK lost: none
+/// is copied again.
+#[tokio::test]
+async fn a_lost_copy_reply_for_a_batch_copies_none_again() {
+    let imap = fake_with_ids(
+        &[Quirk::NoMove],
+        &[Fault::DropAfterCommandOnce("UID COPY".into())],
+    )
+    .await;
+    let s = setup(&imap, Store::open_in_memory().expect("store")).await;
+    let events = Events::default();
+    act_on(&s, &[1, 2, 3], Action::Archive, &events);
+    let first = replay_now(&imap, &s, &events, NOW).await;
+    assert_eq!(first.remaining, 1);
+    assert_eq!(server_uids(&imap, "Archive").await.len(), 3);
+
+    let second = replay_now(&imap, &s, &events, NOW + 60).await;
+    assert_eq!(second.done, 1);
+    for n in 1..=3 {
+        assert_eq!(copies_of(&imap, "Archive", n).await, 1, "message {n}");
+    }
+    assert!(server_uids(&imap, "INBOX").await.is_empty());
+}
+
+/// #2197: only some of a batch reached the destination (a server that
+/// copied a prefix before the drop): only the others are copied.
+#[tokio::test]
+async fn a_partly_copied_batch_copies_only_the_missing_messages() {
+    let imap = fake_with_ids(&[Quirk::NoMove], &[]).await;
+    let s = setup(&imap, Store::open_in_memory().expect("store")).await;
+    let events = Events::default();
+    act_on(&s, &[1, 2, 3], Action::Archive, &events);
+    record_archive_floor(&imap, &s).await;
+    imap.mailbox()
+        .copy("INBOX", |uid| uid == 1, "Archive")
+        .await;
+
+    let report = replay_now(&imap, &s, &events, NOW).await;
+    assert_eq!(report.done, 1);
+    for n in 1..=3 {
+        assert_eq!(copies_of(&imap, "Archive", n).await, 1, "message {n}");
+    }
+    assert!(server_uids(&imap, "INBOX").await.is_empty());
+}
+
+/// #2197: a message with the same Message-ID already in the destination
+/// before the move (below the recorded UIDNEXT) isn't taken for this
+/// move's copy: the COPY still runs, so the original is never expunged
+/// without one.
+#[tokio::test]
+async fn an_older_copy_in_the_destination_is_not_taken_for_this_moves_copy() {
+    let imap = fake_with_ids(&[Quirk::NoMove], &[]).await;
+    let s = setup(&imap, Store::open_in_memory().expect("store")).await;
+    let events = Events::default();
+    imap.mailbox()
+        .copy("INBOX", |uid| uid == 1, "Archive")
+        .await;
+    act(&s, 1, Action::Archive, &events);
+    record_archive_floor(&imap, &s).await;
+
+    let report = replay_now(&imap, &s, &events, NOW).await;
+    assert_eq!(report.done, 1);
     assert_eq!(
-        server_uids(&imap, "Archive").await.len(),
-        1,
-        "not copied twice"
+        copies_of(&imap, "Archive", 1).await,
+        2,
+        "ours and the older"
     );
     assert_eq!(server_uids(&imap, "INBOX").await, [2, 3]);
+}
+
+/// #2197, #1924: a search answer that can't be read copies nothing on a
+/// guess; the op is tried again. (A server without MOVE speaks IMAP4rev1,
+/// where a left-out `* SEARCH` reads as nothing found, so the message is
+/// copied, as before #2197.)
+#[tokio::test]
+async fn an_unreadable_message_id_search_retries_the_move() {
+    let imap = fake_with_ids(
+        &[Quirk::NoMove],
+        &[Fault::EsearchUnreadableOnce("HEADER MESSAGE-ID".into())],
+    )
+    .await;
+    let s = setup(&imap, Store::open_in_memory().expect("store")).await;
+    let events = Events::default();
+    act(&s, 1, Action::Archive, &events);
+    record_archive_floor(&imap, &s).await;
+
+    let first = replay_now(&imap, &s, &events, NOW).await;
+    assert_eq!(first.remaining, 1);
+    assert!(server_uids(&imap, "Archive").await.is_empty());
+    assert_eq!(server_uids(&imap, "INBOX").await, [1, 2, 3]);
+    assert_eq!(op_step(&s), 0);
+
+    let second = replay_now(&imap, &s, &events, NOW + 60).await;
+    assert_eq!(second.done, 1);
+    assert_eq!(copies_of(&imap, "Archive", 1).await, 1);
+    assert_eq!(server_uids(&imap, "INBOX").await, [2, 3]);
+}
+
+/// #2197, review: after the tries an unreadable answer gets, the move
+/// copies anyway rather than hold up every later action of the account.
+#[tokio::test]
+async fn an_unreadable_message_id_search_after_its_tries_copies() {
+    let imap = fake_with_ids(
+        &[Quirk::NoMove],
+        &[Fault::EsearchUnreadableOnce("HEADER MESSAGE-ID".into())],
+    )
+    .await;
+    let s = setup(&imap, Store::open_in_memory().expect("store")).await;
+    let events = Events::default();
+    act(&s, 1, Action::Archive, &events);
+    record_archive_floor(&imap, &s).await;
+    let ops = s.store.pending_ops(s.account).expect("ops");
+    let op = ops.first().expect("an op");
+    s.store
+        .defer_op(op.id, super::replay::COPY_SEARCH_TRIES, 0, "transient")
+        .expect("deferred");
+
+    let report = replay_now(&imap, &s, &events, NOW).await;
+    assert_eq!(report.done, 1);
+    assert_eq!(copies_of(&imap, "Archive", 1).await, 1);
+    assert_eq!(server_uids(&imap, "INBOX").await, [2, 3]);
+}
+
+/// #2197, review: a message of another size with the same Message-ID (a
+/// list's copy with a footer) that arrived above the floor is not this
+/// move's copy: the COPY runs, so the original is never expunged without
+/// one.
+#[tokio::test]
+async fn a_same_message_id_of_another_size_is_not_taken_for_the_copy() {
+    let imap = fake_with_ids(&[Quirk::NoMove], &[]).await;
+    let s = setup(&imap, Store::open_in_memory().expect("store")).await;
+    let events = Events::default();
+    act(&s, 1, Action::Archive, &events);
+    record_archive_floor(&imap, &s).await;
+    let mut footed = with_id(1);
+    footed.extend_from_slice(b"-- \r\nThe list\r\n");
+    imap.mailbox()
+        .append("Archive", footed, Vec::new())
+        .await
+        .expect("appended");
+
+    let report = replay_now(&imap, &s, &events, NOW).await;
+    assert_eq!(report.done, 1);
+    let archive = imap.mailbox().messages("Archive").await;
+    assert!(archive.iter().any(|m| m.raw == with_id(1)), "ours copied");
+    assert_eq!(archive.len(), 2);
+    assert_eq!(server_uids(&imap, "INBOX").await, [2, 3]);
+}
+
+/// #2197, review: a destination the server won't select (copy-only rights,
+/// RFC 4314 `i` without `r`) still takes the COPY, as before #2197.
+#[tokio::test]
+async fn a_destination_that_cant_be_selected_is_still_copied_into() {
+    let imap = fake_with_ids(
+        &[Quirk::NoMove],
+        &[Fault::RefuseCommand {
+            folder: None,
+            text: "SELECT Archive".into(),
+        }],
+    )
+    .await;
+    let s = setup(&imap, Store::open_in_memory().expect("store")).await;
+    let events = Events::default();
+    act(&s, 1, Action::Archive, &events);
+
+    let report = replay_now(&imap, &s, &events, NOW).await;
+    assert_eq!((report.done, report.failed), (1, 0));
+    assert_eq!(copies_of(&imap, "Archive", 1).await, 1);
+    assert_eq!(server_uids(&imap, "INBOX").await, [2, 3]);
+}
+
+/// The second attempt of a move whose first COPY ran with its OK lost,
+/// against a server that shares `imap`'s mailbox, has no MOVE and answers
+/// with `fault`.
+async fn replay_again_with(
+    imap: &FakeImap,
+    s: &Setup,
+    events: &Events,
+    fault: Fault,
+) -> ReplayReport {
+    let other = FakeImap::builder()
+        .mailbox(imap.mailbox().clone())
+        .user(USER, PASSWORD)
+        .quirk(Quirk::NoMove)
+        .fault(fault)
+        .start()
+        .await
+        .expect("starts");
+    let mut session = connect(&other).await;
+    let report = replay(&s.store, &mut session, events, s.account, NOW + 60)
+        .await
+        .expect("replay");
+    session.logout().await;
+    report
+}
+
+/// A first attempt of a move of INBOX message 1 to Archive whose COPY ran
+/// but whose OK was lost (#2197).
+async fn archive_with_lost_copy_reply() -> (FakeImap, Setup, Events) {
+    let imap = fake_with_ids(
+        &[Quirk::NoMove],
+        &[Fault::DropAfterCommandOnce("UID COPY".into())],
+    )
+    .await;
+    let s = setup(&imap, Store::open_in_memory().expect("store")).await;
+    let events = Events::default();
+    act(&s, 1, Action::Archive, &events);
+    let first = replay_now(&imap, &s, &events, NOW).await;
+    assert_eq!(first.remaining, 1);
+    assert_eq!(copies_of(&imap, "Archive", 1).await, 1, "the COPY ran");
+    assert_eq!(op_step(&s), 0, "its OK never came");
+    (imap, s, events)
+}
+
+/// #2197 review: the copy the lost COPY made was deleted in another client
+/// (flagged `\Deleted`, not expunged yet) before the retry. It isn't taken
+/// for this move's copy, so the original is never expunged with only a
+/// deleted copy left.
+#[tokio::test]
+async fn a_copy_flagged_deleted_is_not_taken_for_this_moves_copy() {
+    let (imap, s, events) = archive_with_lost_copy_reply().await;
+    let copy = *server_uids(&imap, "Archive").await.first().expect("a copy");
+    imap.mailbox().add_flag("Archive", copy, "\\Deleted").await;
+
+    let second = replay_now(&imap, &s, &events, NOW + 60).await;
+    assert_eq!(second.done, 1);
+    let live = imap
+        .mailbox()
+        .messages("Archive")
+        .await
+        .into_iter()
+        .filter(|m| m.raw == with_id(1) && !m.flags.iter().any(|f| f == "\\Deleted"))
+        .count();
+    assert_eq!(live, 1, "copied again, not deleted");
+    assert_eq!(server_uids(&imap, "INBOX").await, [2, 3]);
+}
+
+/// #2197 review: on the retry the server refuses to select the destination
+/// for now (`NO [INUSE]`, RFC 5530 §3). The op waits; it doesn't copy
+/// everything again without looking, and the next try finds the copy.
+#[tokio::test]
+async fn a_destination_refused_for_now_on_the_retry_is_not_copied_into_again() {
+    let (imap, s, events) = archive_with_lost_copy_reply().await;
+
+    let second = replay_again_with(
+        &imap,
+        &s,
+        &events,
+        Fault::RefuseCommandWithCode {
+            text: "SELECT Archive".into(),
+            code: "INUSE".into(),
+        },
+    )
+    .await;
+    assert_eq!((second.remaining, second.failed), (1, 0));
+    assert_eq!(copies_of(&imap, "Archive", 1).await, 1, "not copied again");
+    assert_eq!(server_uids(&imap, "INBOX").await, [1, 2, 3]);
+
+    let third = replay_now(&imap, &s, &events, NOW + 600).await;
+    assert_eq!(third.done, 1);
+    assert_eq!(copies_of(&imap, "Archive", 1).await, 1);
+    assert_eq!(server_uids(&imap, "INBOX").await, [2, 3]);
+}
+
+/// #2197 review: a destination refused for now waits even on a first
+/// attempt (a later one may follow a COPY whose OK was lost with no floor
+/// recorded), but once the move has had its tries it is copied into, so the
+/// account's later actions don't wait for good.
+#[tokio::test]
+async fn a_destination_refused_for_now_waits_then_is_copied_into_after_its_tries() {
+    let imap = fake_with_ids(&[Quirk::NoMove], &[]).await;
+    let s = setup(&imap, Store::open_in_memory().expect("store")).await;
+    let events = Events::default();
+    let in_use = || Fault::RefuseCommandWithCode {
+        text: "SELECT Archive".into(),
+        code: "INUSE".into(),
+    };
+    act(&s, 1, Action::Archive, &events);
+    let first = replay_again_with(&imap, &s, &events, in_use()).await;
+    assert_eq!(
+        (first.remaining, first.failed),
+        (1, 0),
+        "first attempt waits"
+    );
+    assert!(server_uids(&imap, "Archive").await.is_empty());
+
+    defer_past_copy_search_tries(&s);
+    let late = replay_again_with(&imap, &s, &events, in_use()).await;
+    assert_eq!((late.done, late.failed), (1, 0), "after its tries");
+    assert_eq!(copies_of(&imap, "Archive", 1).await, 1);
+    assert_eq!(server_uids(&imap, "INBOX").await, [2, 3]);
+}
+
+/// #2197 review: a Message-ID search still refused for now once the move
+/// has had its tries copies again, a rare duplicate traded for an account
+/// whose later actions don't wait for good.
+#[tokio::test]
+async fn a_message_id_search_refused_for_now_after_its_tries_copies_again() {
+    let (imap, s, events) = archive_with_lost_copy_reply().await;
+    defer_past_copy_search_tries(&s);
+
+    let late = replay_again_with(
+        &imap,
+        &s,
+        &events,
+        Fault::RefuseCommandWithCode {
+            text: "HEADER MESSAGE-ID".into(),
+            code: "UNAVAILABLE".into(),
+        },
+    )
+    .await;
+    assert_eq!((late.done, late.failed), (1, 0));
+    assert_eq!(copies_of(&imap, "Archive", 1).await, 2, "copied again");
+    assert_eq!(server_uids(&imap, "INBOX").await, [2, 3]);
+}
+
+/// Gives the only queued op [`super::replay::COPY_SEARCH_TRIES`] attempts,
+/// due now.
+fn defer_past_copy_search_tries(s: &Setup) {
+    let ops = s.store.pending_ops(s.account).expect("ops");
+    let op = ops.first().expect("an op");
+    s.store
+        .defer_op(op.id, super::replay::COPY_SEARCH_TRIES, 0, "transient")
+        .expect("deferred");
+}
+
+/// #2197 review: on the retry the server refuses the Message-ID search for
+/// now (`NO [UNAVAILABLE]`, RFC 5530 §3). The op waits instead of copying
+/// again, and the next try finds the copy.
+#[tokio::test]
+async fn a_message_id_search_refused_for_now_does_not_copy_again() {
+    let (imap, s, events) = archive_with_lost_copy_reply().await;
+
+    let second = replay_again_with(
+        &imap,
+        &s,
+        &events,
+        Fault::RefuseCommandWithCode {
+            text: "HEADER MESSAGE-ID".into(),
+            code: "UNAVAILABLE".into(),
+        },
+    )
+    .await;
+    assert_eq!((second.remaining, second.failed), (1, 0));
+    assert_eq!(copies_of(&imap, "Archive", 1).await, 1, "not copied again");
+    assert_eq!(server_uids(&imap, "INBOX").await, [1, 2, 3]);
+
+    let third = replay_now(&imap, &s, &events, NOW + 600).await;
+    assert_eq!(third.done, 1);
+    assert_eq!(copies_of(&imap, "Archive", 1).await, 1);
+    assert_eq!(server_uids(&imap, "INBOX").await, [2, 3]);
+}
+
+/// #2197: the destination was renumbered since its UIDNEXT was recorded
+/// (another UIDVALIDITY): the old floor means nothing there, so the
+/// message is copied again. A rare duplicate beats a lost message.
+#[tokio::test]
+async fn a_renumbered_destination_copies_again() {
+    let imap = fake_with_ids(
+        &[Quirk::NoMove],
+        &[Fault::DropAfterCommandOnce("UID COPY".into())],
+    )
+    .await;
+    let s = setup(&imap, Store::open_in_memory().expect("store")).await;
+    let events = Events::default();
+    act(&s, 1, Action::Archive, &events);
+    let first = replay_now(&imap, &s, &events, NOW).await;
+    assert_eq!(first.remaining, 1);
+    assert_eq!(copies_of(&imap, "Archive", 1).await, 1);
+    // As recorded under an older UIDVALIDITY of Archive.
+    let ops = s.store.pending_ops(s.account).expect("ops");
+    let op = ops.first().expect("an op");
+    let old = mailcrane_store::OpTarget {
+        uidvalidity: imap.mailbox().uidvalidity().wrapping_add(1),
+        uidnext: 1,
+    };
+    s.store.set_op_target(op.id, old).expect("recorded");
+
+    let second = replay_now(&imap, &s, &events, NOW + 60).await;
+    assert_eq!(second.done, 1);
+    assert_eq!(copies_of(&imap, "Archive", 1).await, 2, "copied again");
+    assert_eq!(server_uids(&imap, "INBOX").await, [2, 3]);
+}
+
+/// #2197: a message without a Message-ID header can't be found again (the
+/// fake's envelope gives it a stand-in ID the copy doesn't carry), so a lost
+/// COPY reply still means a second copy, as before; nothing fails.
+#[tokio::test]
+async fn a_lost_copy_reply_without_a_message_id_copies_again() {
+    let imap = fake(
+        &[Quirk::NoMove],
+        &[Fault::DropAfterCommandOnce("UID COPY".into())],
+    )
+    .await;
+    let s = setup(&imap, Store::open_in_memory().expect("store")).await;
+    let events = Events::default();
+    act(&s, 1, Action::Archive, &events);
+    let first = replay_now(&imap, &s, &events, NOW).await;
+    assert_eq!(first.remaining, 1);
+
+    let second = replay_now(&imap, &s, &events, NOW + 60).await;
+    assert_eq!(second.done, 1);
+    assert_eq!(server_uids(&imap, "Archive").await.len(), 2);
+    assert_eq!(server_uids(&imap, "INBOX").await, [2, 3]);
+    assert_eq!(s.store.count_pending_ops(s.account).expect("count"), 0);
+}
+
+/// #2197: with MOVE nothing changes: no SELECT of the destination, no
+/// search.
+#[tokio::test]
+async fn a_move_with_move_neither_selects_nor_searches_the_destination() {
+    let imap = fake_with_ids(&[], &[]).await;
+    let s = setup(&imap, Store::open_in_memory().expect("store")).await;
+    let events = Events::default();
+    act(&s, 1, Action::Archive, &events);
+    let (sent_before, selected_before) = (
+        imap.received_commands().await.len(),
+        imap.selected_folders().await.len(),
+    );
+    let report = replay_now(&imap, &s, &events, NOW).await;
+    assert_eq!(report.done, 1);
+    let selected = imap.selected_folders().await;
+    assert_eq!(
+        selected.get(selected_before..),
+        Some(&["INBOX".to_string()][..])
+    );
+    let sent = imap.received_commands().await;
+    assert!(
+        !sent.iter().skip(sent_before).any(|c| c == "UID SEARCH"),
+        "{sent:?}"
+    );
+    assert_eq!(copies_of(&imap, "Archive", 1).await, 1);
+}
+
+/// #2197, same root cause: a MOVE whose OK was lost moved the message
+/// already; the replay's MOVE then finds nothing to move and the op ends,
+/// with one copy and no error loop.
+#[tokio::test]
+async fn a_move_whose_reply_was_lost_ends_with_one_copy() {
+    let imap = fake_with_ids(&[], &[Fault::DropAfterCommandOnce("UID MOVE".into())]).await;
+    let s = setup(&imap, Store::open_in_memory().expect("store")).await;
+    let events = Events::default();
+    act(&s, 1, Action::Archive, &events);
+    let first = replay_now(&imap, &s, &events, NOW).await;
+    assert_eq!(first.remaining, 1);
+
+    let second = replay_now(&imap, &s, &events, NOW + 60).await;
+    assert_eq!(second.done, 1);
+    assert_eq!(copies_of(&imap, "Archive", 1).await, 1);
+    assert_eq!(server_uids(&imap, "INBOX").await, [2, 3]);
+    assert_eq!(s.store.count_pending_ops(s.account).expect("count"), 0);
 }
 
 /// #1112: read then unread before replay sends both, in order, so the last one wins on the
@@ -845,12 +1413,14 @@ fn with_id(n: usize) -> Vec<u8> {
 async fn half_done_archive(imap: &FakeImap, s: &Setup, events: &Events) -> MessageId {
     let id = s.message(1);
     act(s, 1, Action::Archive, events);
-    // Login (three commands), SELECT and UID COPY, then drop at the STORE.
+    // Login (three commands), SELECT, the SELECT of Archive and of INBOX
+    // again that record Archive's UIDNEXT (#2197) and UID COPY, then drop at
+    // the STORE.
     let flaky = FakeImap::builder()
         .mailbox(imap.mailbox().clone())
         .user(USER, PASSWORD)
         .quirk(Quirk::NoMove)
-        .fault(Fault::DropAfterCommands(6))
+        .fault(Fault::DropAfterCommands(8))
         .start()
         .await
         .expect("starts");
@@ -1048,13 +1618,13 @@ async fn a_half_done_move_past_the_flag_is_found_among_flagged_messages_only() {
     let s = setup(&imap, Store::open_in_memory().expect("store")).await;
     let events = Events::default();
     act(&s, 1, Action::Archive, &events);
-    // Login, SELECT, UID COPY and UID STORE answered, then a drop at the
-    // UID EXPUNGE.
+    // Login, SELECT, the two SELECTs that record Archive's UIDNEXT (#2197),
+    // UID COPY and UID STORE answered, then a drop at the UID EXPUNGE.
     let flaky = FakeImap::builder()
         .mailbox(imap.mailbox().clone())
         .user(USER, PASSWORD)
         .quirk(Quirk::NoMove)
-        .fault(Fault::DropAfterCommands(7))
+        .fault(Fault::DropAfterCommands(9))
         .start()
         .await
         .expect("starts");
@@ -2248,7 +2818,8 @@ async fn an_unprovable_copy_is_asked_about_again_only_after_a_session_ends() {
 /// half done at `step`: 1, copied only (a move); 2, the source flagged
 /// `\Deleted` and not expunged. The fake carries out the command it drops
 /// at, so the connection drops at the `UID STORE` (login takes three, then
-/// `SELECT`, and a move's `UID COPY`), and the step and the flag are then
+/// `SELECT`, and for a move the two SELECTs that record the destination's
+/// UIDNEXT, #2197, and `UID COPY`), and the step and the flag are then
 /// set to what a drop just before or just after that STORE leaves.
 async fn half_done(
     imap: &FakeImap,
@@ -2261,7 +2832,7 @@ async fn half_done(
     let drop_at = if matches!(action, Action::Delete) {
         5
     } else {
-        6
+        8
     };
     act(s, 1, action, events);
     let flaky = FakeImap::builder()

@@ -177,6 +177,8 @@ fn an_old_database_asks_and_requests_nothing() -> R {
          ALTER TABLE drafts DROP COLUMN upload_first_uidnext;
          ALTER TABLE drafts DROP COLUMN upload_uidnext;
          ALTER TABLE drafts DROP COLUMN upload_version;
+         ALTER TABLE pending_ops DROP COLUMN target_uidnext;
+         ALTER TABLE pending_ops DROP COLUMN target_uidvalidity;
          ALTER TABLE autocrypt_peers DROP COLUMN previous_fingerprint;
          ALTER TABLE autocrypt_peers DROP COLUMN key_changed_at;
          ALTER TABLE accounts DROP COLUMN pgp_require_screen_lock;
@@ -191,7 +193,7 @@ fn an_old_database_asks_and_requests_nothing() -> R {
          PRAGMA user_version = 59;",
     )?;
     let store = Store::open(&path)?;
-    assert_eq!(store.schema_version()?, 64);
+    assert_eq!(store.schema_version()?, 65);
     assert_eq!(store.read_receipt_policy(a)?, Some(ReadReceiptPolicy::Ask));
     let fields = store.get_draft(draft)?.ok_or("draft")?.fields;
     assert!(!fields.request_read_receipt);

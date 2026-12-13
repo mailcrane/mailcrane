@@ -3,7 +3,9 @@
 use crate::events::{ActionKind, CoreEvent, EventListener, SyncErrorKind};
 use crate::sync::{FolderSyncer, SyncConfig, SyncError};
 use mailcrane_imap::{ChangeError, ImapError, Session, SystemFlag};
-use mailcrane_store::{AccountId, DroppedOp, FolderId, MessageId, OpKind, PendingOp, Store};
+use mailcrane_store::{
+    AccountId, DroppedOp, FolderId, MessageId, OpKind, OpTarget, PendingOp, Store,
+};
 
 /// The first retry waits this long.
 const FIRST_RETRY_SECS: i64 = 5;
@@ -668,10 +670,32 @@ async fn run(store: &Store, session: &mut Session, op: &PendingOp) -> Result<Out
                 return Ok(Outcome::Done { expunged: true });
             }
             // RFC 6851 §3.3 fallback: COPY, STORE \Deleted, UID EXPUNGE. The
-            // step is saved after each command, so a replay never copies
-            // twice.
+            // step is saved after each command's OK. A COPY whose OK never
+            // arrived (a dropped connection, or the app stopped before the
+            // step was saved) may still have run on the server, so first the
+            // destination is searched for copies this op made (#2197). Only
+            // a copy found by Message-ID at or above the recorded UIDNEXT
+            // counts; without a Message-ID, or with the destination
+            // renumbered, a message is copied again, accepting a rare
+            // duplicate over a lost message.
             if op.step < STEP_COPIED {
-                session.uid_copy(&uids, &to).await?;
+                let missing = not_yet_copied(store, session, op, &to).await?;
+                // The op's folder was selected again after `to`: its UIDs
+                // still name the op's messages only under the UIDVALIDITY
+                // checked above.
+                match session.selected_info() {
+                    Some(again) if again.uidvalidity == info.uidvalidity => {}
+                    Some(again) => {
+                        return Ok(Outcome::Renumbered {
+                            uidvalidity: again.uidvalidity,
+                            uidnext: again.uidnext,
+                        });
+                    }
+                    None => return Err(ChangeError::Refused { transient: true }),
+                }
+                if !missing.is_empty() {
+                    session.uid_copy(&missing, &to).await?;
+                }
                 set_step(store, op, STEP_COPIED)?;
             }
             delete_for_good(store, session, op, &uids).await
@@ -774,6 +798,168 @@ async fn delete_for_good(
     } else {
         Ok(Outcome::Done { expunged: false })
     }
+}
+
+/// Tries an unreadable Message-ID search answer gets before a move without
+/// `MOVE` copies anyway (#2197): it is tried again a few times, as an answer
+/// read wrong now may read next time (#1924), but a server whose answers
+/// never read must not hold up every later action of the account.
+pub(super) const COPY_SEARCH_TRIES: u32 = 4;
+
+/// The UIDs of `op`'s messages whose copy isn't in `to` yet, for a move
+/// without `MOVE` before its COPY's OK was saved (#2197). Selects `to`, and
+/// the op's folder again on every exit, error or not (#1129).
+///
+/// The first attempt records `to`'s UIDVALIDITY and UIDNEXT with the op
+/// (the store keeps the first one per UIDVALIDITY) and copies everything. A
+/// later attempt searches `to` for each message's Message-ID
+/// (`UID SEARCH HEADER`, RFC 9051 §6.4.4) at or above that UIDNEXT, and
+/// takes a hit of the message's own `RFC822.SIZE` as its copy: it arrived
+/// after the first attempt began, so it is this op's copy (or the same
+/// message put there by another client meanwhile, which is just as good).
+/// A message with the same Message-ID that was there before, an older copy
+/// or a stranger's forgery, sits below the floor and never counts, nor does
+/// one of another size (a list's copy with a footer). Messages sharing one
+/// Message-ID each need a hit of their own.
+///
+/// `to` renumbered since (a new UIDVALIDITY, RFC 9051 §2.3.1.1): the old
+/// floor names nothing now, so nothing is found, the new floor is recorded
+/// and every message is copied. A `SELECT` without UIDNEXT records nothing
+/// and copies everything, as before #2197; so does a `to` the server won't
+/// select (copy-only rights, RFC 4314 `i` without `r`), which takes a COPY
+/// all the same. One it refuses only for now (`NO [INUSE]`, RFC 5530 §3)
+/// defers the op instead, as a COPY may have run on an earlier attempt,
+/// until the op has had [`COPY_SEARCH_TRIES`] attempts; then it is copied
+/// into. See
+/// [`copies_since`] for a search refused or whose answer can't be read.
+async fn not_yet_copied(
+    store: &Store,
+    session: &mut Session,
+    op: &PendingOp,
+    to: &str,
+) -> Result<Vec<u32>, ChangeError> {
+    let all: Vec<u32> = op.messages.iter().map(|m| m.uid).collect();
+    let rows = store
+        .op_message_ids(op.folder_id, &op.messages)
+        .map_err(|e| ChangeError::Imap(ImapError::Store(e)))?;
+    let mut selected = false;
+    let found = session
+        .in_folder_for_now(to, async |session, target| {
+            selected = true;
+            let Some(floor) = op
+                .target
+                .filter(|t| t.uidvalidity == target.uidvalidity)
+                .map(|t| t.uidnext)
+            else {
+                if target.uidnext > 0 {
+                    store
+                        .set_op_target(
+                            op.id,
+                            OpTarget {
+                                uidvalidity: target.uidvalidity,
+                                uidnext: target.uidnext,
+                            },
+                        )
+                        .map_err(|e| ChangeError::Imap(ImapError::Store(e)))?;
+                }
+                return Ok(all.clone());
+            };
+            // Per Message-ID, the UIDs at or above the floor not yet taken
+            // for one of the op's messages.
+            let mut unclaimed: Vec<(&str, Vec<u32>)> = Vec::new();
+            let mut missing = Vec::new();
+            for (m, row) in op.messages.iter().zip(&rows) {
+                let Some(header) = row.message_id_header.as_deref() else {
+                    missing.push(m.uid);
+                    continue;
+                };
+                let index = match unclaimed.iter().position(|(h, _)| *h == header) {
+                    Some(index) => index,
+                    None => {
+                        let hits = copies_since(session, header, floor, op.attempts).await?;
+                        unclaimed.push((header, hits));
+                        unclaimed.len() - 1
+                    }
+                };
+                let mut claimed = None;
+                if let Some((_, hits)) = unclaimed.get(index) {
+                    for (at, uid) in hits.iter().enumerate() {
+                        // Another message with the same Message-ID (a list's
+                        // copy with a footer) is not this move's copy.
+                        if same_size(session, *uid, row.size).await? {
+                            claimed = Some(at);
+                            break;
+                        }
+                    }
+                }
+                match (claimed, unclaimed.get_mut(index)) {
+                    (Some(at), Some((_, hits))) => {
+                        hits.remove(at);
+                    }
+                    _ => missing.push(m.uid),
+                }
+            }
+            Ok(missing)
+        })
+        .await;
+    match found {
+        Err(e @ ChangeError::Imap(_)) if !selected && !e.is_transient() => {
+            tracing::info!("destination can't be selected; copying");
+            Ok(all)
+        }
+        // Refused for now: wait, as a COPY may have run on an earlier
+        // attempt (even one that recorded no floor, refused as now), but not
+        // for good, or the account's later actions would wait with it.
+        Err(ChangeError::Refused { transient: true })
+            if !selected && op.attempts >= COPY_SEARCH_TRIES =>
+        {
+            tracing::info!(
+                attempts = op.attempts,
+                "destination refused for now; copying"
+            );
+            Ok(all)
+        }
+        found => found,
+    }
+}
+
+/// The UIDs in the selected folder, at `floor` or above, of messages with
+/// Message-ID `header` not flagged `\Deleted` (#2197): a copy deleted in
+/// another client and not expunged yet is no copy (#2197 review). A search
+/// the server refuses finds none (the message is then copied, as before
+/// #2197). One refused only for now (RFC 5530 §3), or whose answer can't be
+/// read, is a transient refusal, so nothing is copied on a guess (#1924),
+/// until the op has had [`COPY_SEARCH_TRIES`] attempts; then it finds none
+/// too.
+async fn copies_since(
+    session: &mut Session,
+    header: &str,
+    floor: u32,
+    attempts: u32,
+) -> Result<Vec<u32>, ChangeError> {
+    let answer = match session.uid_search_live_message_id(header).await {
+        Ok(answer) => answer,
+        Err(ChangeError::Refused { transient: false }) => {
+            tracing::info!("Message-ID search refused; copying again");
+            return Ok(Vec::new());
+        }
+        Err(ChangeError::Refused { transient: true }) if attempts >= COPY_SEARCH_TRIES => {
+            tracing::info!(attempts, "Message-ID search refused for now; copying again");
+            return Ok(Vec::new());
+        }
+        Err(e) => return Err(e),
+    };
+    let Some(mut hits) = answer.hits() else {
+        if attempts < COPY_SEARCH_TRIES {
+            return Err(ChangeError::Refused { transient: true });
+        }
+        tracing::info!(attempts, "Message-ID search unreadable; copying again");
+        return Ok(Vec::new());
+    };
+    hits.retain(|uid| *uid >= floor);
+    hits.sort_unstable();
+    hits.dedup();
+    Ok(hits)
 }
 
 fn set_step(store: &Store, op: &PendingOp, step: u8) -> Result<(), ChangeError> {

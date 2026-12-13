@@ -233,6 +233,8 @@ async fn a_v15_database_with_partial_gmail_rows_syncs_with_v16_code() {
              ALTER TABLE drafts DROP COLUMN upload_first_uidnext;
              ALTER TABLE drafts DROP COLUMN upload_uidnext;
              ALTER TABLE drafts DROP COLUMN upload_version;
+             ALTER TABLE pending_ops DROP COLUMN target_uidnext;
+             ALTER TABLE pending_ops DROP COLUMN target_uidvalidity;
              ALTER TABLE autocrypt_peers DROP COLUMN previous_fingerprint;
              ALTER TABLE autocrypt_peers DROP COLUMN key_changed_at;
              ALTER TABLE accounts DROP COLUMN pgp_require_screen_lock;

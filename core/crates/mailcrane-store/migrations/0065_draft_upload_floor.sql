@@ -1,4 +1,4 @@
--- Schema v64: where a draft's interrupted uploads began (#2205).
+-- Schema v65: where a draft's interrupted uploads began (#2205).
 --
 -- An APPEND whose OK is lost may still have stored the copy. Before each APPEND
 -- the Drafts folder's UIDVALIDITY and UIDNEXT are written here, so the next try
