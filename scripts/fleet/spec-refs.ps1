@@ -12,7 +12,7 @@ spec-lint.ps1 uses, or a file with -Path) and prints one row per reference:
   MISSING   the file doesn't exist, or the name is nowhere
 A reference is a file name with a known extension (`core/x/y.rs`, or a bare name that matches one file in the
 tree), an optional `:<line>` or `~<line>`, and a name after it. URLs and #123 numbers are not paths. A bare
-name that matches no file or several is skipped. Exit 1 when any row is MISSING, 2 when GitHub or the ref can't be
+name that matches no file or several is skipped. Exit 1 when any row is MISSING or the issue has no spec, 2 when GitHub or the ref can't be
 read. Names go to `git grep -F` as arguments, never to a shell or a regex.
 
 Should spec-lint.ps1 call it? Not yet: spec-lint checks the shape of a spec before it is posted, when a cited
@@ -24,6 +24,9 @@ The issue whose spec to read (two `gh` calls). Not needed with -Path.
 
 .PARAMETER Path
 A file to read instead (for example docs/fleet.md): its paths are checked.
+
+.PARAMETER Repo
+The GitHub repository for -Issue.
 
 .PARAMETER Ref
 The git ref to check against. Default origin/main.
@@ -64,8 +67,8 @@ function Invoke-Git { & git -C $Root @args 2>$null }
 $tree = @(Invoke-Git ls-tree -r --name-only $Ref)
 if ($LASTEXITCODE -ne 0 -or $tree.Count -eq 0) { Write-Output "spec-refs: can't read $Ref in $Root"; exit 2 }
 $def = '(?:fn|const|static|class|struct|enum|trait|object|interface|val|var|fun|type)\s+([A-Za-z_]\w*)'
-$exts = 'rs|kt|kts|ps1|md|yml|yaml|toml|json|xml|sh|py|gradle'
-$fileRe = "(?<![\w/.:@-])([\w.-]+(?:/[\w.-]+)*\.(?:$exts))(?:\s*[:~]\s*(\d+))?(?:\s+``?(?:(?:fn|const|class|val|fun|struct|enum|trait)\s+)?([A-Za-z_]\w{3,}))?"
+$exts = 'rs|kts|kt|ps1|md|yml|yaml|toml|json|xml|sh|py|gradle'
+$fileRe = "(?<![\w/.:@-])([\w.-]+(?:/[\w.-]+)*\.(?:$exts)(?!\w))(?:\s*[:~]\s*(\d+))?(?:\s+(``?)(?:(?:fn|const|class|val|fun|struct|enum|trait)\s+)?([A-Za-z_]\w{3,}))?"
 $stop = '^(the|and|that|this|with|from|line|file|for|says|which|when|only|then|into|not|are|was|but|has|its)$'
 
 $rows = New-Object Collections.Generic.List[object]
@@ -80,7 +83,10 @@ foreach ($line in ($text -split "`r?`n")) {
     foreach ($m in [regex]::Matches($line, $fileRe)) {
         $file = $m.Groups[1].Value
         $at = if ($m.Groups[2].Success) { [int]$m.Groups[2].Value } else { 0 }
-        $name = if ($m.Groups[3].Success -and $m.Groups[3].Value -notmatch $stop) { $m.Groups[3].Value } else { '' }
+        $name = if ($m.Groups[4].Success -and $m.Groups[4].Value -notmatch $stop) { $m.Groups[4].Value } else { '' }
+        # Without backticks only an identifier-looking word counts (snake_case or camelCase), not prose like "returns early".
+        if ($name -and -not $m.Groups[3].Value -and $name -cnotmatch '_|[a-z][A-Z]') { $name = '' }
+        $file = $file -replace '^(\.\.?/)+', ''
         $paths = @($tree | Where-Object { $_ -eq $file })
         if ($paths.Count -eq 0 -and -not $file.Contains('/')) {
             $paths = @($tree | Where-Object { $_ -like "*/$file" })
@@ -89,13 +95,16 @@ foreach ($line in ($text -split "`r?`n")) {
         $what = "$file$(if ($at) { ":$at" })$(if ($name) { " $name" })"
         if ($paths.Count -eq 0) { Add-Row 'MISSING' $what 'no such file'; continue }
         $p = $paths[0]
-        if (-not $name -or -not $at) { Add-Row 'OK' $what ''; continue }
+        if (-not $name) { Add-Row 'OK' $what ''; continue }
         $src = @(Invoke-Git show "${Ref}:$p")
-        $lo = [Math]::Max(1, $at - 30); $hi = [Math]::Min($src.Count, $at + 30)
-        if (@($lo..$hi | Where-Object { $_ -le $src.Count -and $src[$_ - 1].Contains($name) }).Count -gt 0) { Add-Row 'OK' $what ''; continue }
-        $inFile = @(1..$src.Count | Where-Object { $src[$_ - 1].Contains($name) })
+        if ($src.Count -eq 0) { Add-Row 'MISSING' $what 'file is empty'; continue }
+        $word = '(?<!\w)' + [regex]::Escape($name) + '(?!\w)'
+        # No line: the name may be anywhere in the file.
+        if ($at) { $lo = [Math]::Max(1, $at - 30); $hi = [Math]::Min($src.Count, $at + 30) } else { $lo = 1; $hi = $src.Count }
+        if (@($lo..$hi | Where-Object { $src[$_ - 1] -match $word }).Count -gt 0) { Add-Row 'OK' $what ''; continue }
+        $inFile = @(1..$src.Count | Where-Object { $src[$_ - 1] -match $word })
         if ($inFile.Count -gt 0) { Add-Row 'MOVED' $what "line $at -> $($inFile[0])"; continue }
-        $hit = @(Invoke-Git grep -n -F -e $name $Ref -- . | Select-Object -First 1)
+        $hit = @(Invoke-Git grep -n -F -w -e $name $Ref -- . | Select-Object -First 1)
         if ($hit.Count -gt 0 -and "$($hit[0])" -match "^$([regex]::Escape($Ref)):([^:]+):(\d+):") { Add-Row 'MOVED' $what "now $($Matches[1]):$($Matches[2])"; continue }
         $near = New-Object Collections.Generic.List[string]
         foreach ($i in $lo..$hi) { if ($i -le $src.Count -and $src[$i - 1] -match $def) { $near.Add("$($Matches[1]) (line $i)") } }

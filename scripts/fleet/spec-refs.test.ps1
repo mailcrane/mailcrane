@@ -54,6 +54,9 @@ try {
     $r = Invoke-Refs 'Closes #733, see https://github.com/mailcrane/mailcrane/blob/main/core/gone.rs and docs.rs.'
     Check ($r.Code -eq 0 -and $r.Out -match 'no references found') 'URLs and issue numbers are not paths' $r.Out
 
+    $r = Invoke-Refs "Run ./scripts/x.ps1 and app/build.gradle.kts, then core/a/pending_ops.rs:20 returns early."
+    Check ($r.Code -eq 1 -and $r.Out -match 'OK\s+scripts/x.ps1' -and $r.Out -match 'MISSING\s+app/build.gradle.kts\s' -and $r.Out -notmatch 'returns') 'a leading ./ is dropped, .kts is not cut to .kt and a prose word is no symbol' $r.Out
+
     # -Issue: only the fleet account's spec comment counts; one gh call to read the issue.
     $issue = Join-Path $dir 'issue.json'
     $json = @{ author = @{ login = 'someone' }; body = 'x'; comments = @(
