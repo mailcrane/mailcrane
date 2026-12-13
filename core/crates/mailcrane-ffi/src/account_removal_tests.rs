@@ -119,7 +119,9 @@ async fn finished_sign_in(server: &FakeTokenEndpoint) -> (String, String) {
     let id = crate::oauth::complete_with(redirect, vec![server.root_cert_der().to_vec()])
         .await
         .expect("signed in");
-    let token = crate::oauth::finished_access_token(&id).expect("token");
+    let token = crate::oauth::finished_access_token(&id)
+        .expect("token")
+        .to_string();
     (id, token)
 }
 
