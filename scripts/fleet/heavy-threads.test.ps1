@@ -44,11 +44,21 @@ $fakeCargo = Join-Path $dir 'cargo.bat'
 @('@echo off', '>> "%MAILCRANE_FAKE_LOG%" echo cargo jobs=[%CARGO_BUILD_JOBS%] %*', 'exit /b 0') | Set-Content -Encoding ascii $fakeCargo
 $fakeGradle = Join-Path $dir 'gradlew.bat'
 @('@echo off', '>> "%MAILCRANE_FAKE_LOG%" echo gradle %*', 'exit /b 0') | Set-Content -Encoding ascii $fakeGradle
+# A gradlew that fails with 3, one in a folder with spaces, and one the test deletes before the stop.
+New-Item -ItemType Directory -Force (Join-Path $dir 'fail'), (Join-Path $dir 'with space'), (Join-Path $dir 'gone') | Out-Null
+$failGradle = Join-Path $dir 'fail\gradlew.bat'
+@('@echo off', '>> "%MAILCRANE_FAKE_LOG%" echo gradle %*', 'if "%1"=="--stop" exit /b 0', 'exit /b 3') | Set-Content -Encoding ascii $failGradle
+$spaceGradle = Join-Path $dir 'with space\gradlew.bat'
+Copy-Item $fakeGradle $spaceGradle
+$goneGradle = Join-Path $dir 'gone\gradlew.bat'
+Copy-Item $fakeGradle $goneGradle
 # A gradlew that logs the thread limit its build (cargo-ndk, say) would inherit.
 New-Item -ItemType Directory -Force (Join-Path $dir 'env') | Out-Null
 $envGradle = Join-Path $dir 'env\gradlew.bat'
 @('@echo off', '>> "%MAILCRANE_FAKE_LOG%" echo gradle-env jobs=[%CARGO_BUILD_JOBS%] %*', 'exit /b 0') | Set-Content -Encoding ascii $envGradle
 
+# Every line the fakes logged, the daemon stop included.
+function Read-RawLog { if (Test-Path $log) { @(Get-Content $log | ForEach-Object { $_.TrimEnd() }) } else { @() } }
 # The calls the command made, without the daemon stop heavy.ps1 runs after every Gradle job (rule 52).
 function Read-Log { if (Test-Path $log) { @(Get-Content $log | ForEach-Object { $_.TrimEnd() } | Where-Object { $_ -notmatch '^gradle.* --stop$' -and $_ -ne 'gradle --stop' }) } else { @() } }
 # One heavy.ps1 run: the given free memory (a number, or text that isn't one) and environment.
@@ -98,10 +108,25 @@ try {
     Check ($r.Code -eq 0 -and $r.Log.Count -eq 1 -and $r.Log[0] -eq 'gradle --max-workers=2 assembleDebug') 'gradlew as one whole argument (cmd /c gradlew.bat) gets --max-workers=2 right after it' (Format-Case $r)
     $r = Invoke-Case '65536' @{} @('cmd.exe', '/c', $fakeGradle, 'assembleDebug', '&&', $fakeCargo, 'check')
     Check ($r.Code -eq 0 -and $r.Log.Count -eq 2 -and $r.Log[0] -eq 'gradle --max-workers=2 assembleDebug' -and $r.Log[1] -eq 'cargo jobs=[4] check') 'a command after gradlew does not get --max-workers' (Format-Case $r)
-    # gradlew inside a longer string: run as it is, with a note.
+    # gradlew inside a longer string: run as it is, with a note; the daemon stop uses the gradlew token itself (#1972).
     $r = Invoke-Case '65536' @{} @('cmd.exe', '/c', "`"$fakeGradle`" assembleDebug")
-    # (Not the exit code: the daemon stop after it runs the whole string and fails, a bug of its own, #1972.)
-    Check ($r.Log.Count -eq 1 -and $r.Log[0] -eq 'gradle assembleDebug' -and $r.Out -match "as a separate argument, so --max-workers=2 wasn't added") 'gradlew inside a longer string runs unchanged, with a note' (Format-Case $r)
+    Check ($r.Code -eq 0 -and $r.Log.Count -eq 1 -and $r.Log[0] -eq 'gradle assembleDebug' -and $r.Out -match "as a separate argument, so --max-workers=2 wasn't added") 'gradlew inside a longer string runs unchanged, with a note, and exits with the build code' (Format-Case $r)
+    Check (@(Read-RawLog | Where-Object { $_ -eq 'gradle --stop' }).Count -eq 1) 'and the daemons are stopped with the gradlew token' (Format-Case $r)
+    # A failing build in that form exits with its own code, and the stop still runs.
+    $r = Invoke-Case '65536' @{} @('cmd.exe', '/c', "`"$failGradle`" assembleDebug")
+    Check ($r.Code -eq 3 -and @(Read-RawLog | Where-Object { $_ -eq 'gradle --stop' }).Count -eq 1) 'a failing build in a longer string exits 3, and the stop still runs' (Format-Case $r)
+    # A path with spaces in the quoted token: the stop gets the whole path.
+    $r = Invoke-Case '65536' @{} @('powershell.exe', '-NoProfile', '-Command', "& '$spaceGradle' assembleDebug; exit `$LASTEXITCODE")
+    Check ($r.Code -eq 0 -and @(Read-RawLog | Where-Object { $_ -eq 'gradle --stop' }).Count -eq 1) 'a gradlew path with spaces is stopped whole' (Format-Case $r)
+    # No token that resolves (./gradlew after a cd inside the command): the stop is skipped with a note, the build's code kept.
+    $r = Invoke-Case '65536' @{} @('cmd.exe', '/c', 'cd . & exit 4 & ./gradlew lintDebug')
+    Check ($r.Code -eq 4 -and $r.Out -match "couldn't pick out gradlew" -and $r.Out -match 'rule 52') 'a gradlew that resolves to no file skips the stop with a note and keeps the exit code' (Format-Case $r)
+    # A token that resolves but is gone when the stop runs: a note, the exit code unchanged.
+    $r = Invoke-Case '65536' @{} @('cmd.exe', '/c', "`"$goneGradle`" assembleDebug & del `"$goneGradle`"")
+    Check ($r.Code -eq 0 -and $r.Out -match "heavy: couldn't stop the Gradle daemons:") 'a stop that fails is a note and never changes the exit code' (Format-Case $r)
+    # A name that merely contains gradlew is no token: no stop is run, and the note says so.
+    $r = Invoke-Case '65536' @{} @('cmd.exe', '/c', 'echo mygradlew.bat')
+    Check ($r.Code -eq 0 -and $r.Out -match "couldn't pick out gradlew" -and @(Read-RawLog).Count -eq 0) 'mygradlew.bat is not a gradlew token' (Format-Case $r)
 
     # 3. Under 2 GB available a non-Gradle job waits and says why; above the fail-fast margin it waits out the
     #    budget and exits 3 (busy).

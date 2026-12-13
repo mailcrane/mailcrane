@@ -305,9 +305,28 @@ function Get-CimRetry([string] $Class, [string] $Filter) {
     return $null
 }
 
+# The program to run `--stop` with, from the argument that names gradlew (#1972): the argument itself when it ends in
+# gradlew or gradlew.bat (after a separator or at the start), else the first such token inside a longer string
+# (cmd /c "C:\my dir\gradlew.bat assembleDebug": quoted, with spaces, or bare), when it exists as a file. $null when there
+# is none, such as ./gradlew after a cd inside the command. Only the matched token is ever returned, never another part.
+function Get-GradlewToken([string] $Arg) {
+    if (-not $Arg) { return $null }
+    $name = '(?:[^"''\r\n]*[\\/])?gradlew(?:\.bat)?'
+    if ($Arg -match '(?i)^(?:.*[\\/])?gradlew(?:\.bat)?$') { return $Arg }
+    $best = $null
+    $q = [regex]::Match($Arg, "(?i)([`"'])($name)\1")
+    if ($q.Success) { $best = [pscustomobject]@{ Index = $q.Index; Token = $q.Groups[2].Value } }
+    $b = [regex]::Match($Arg, "(?i)(?<![^\s`"'])((?:[^\s`"']*[\\/])?gradlew(?:\.bat)?)(?=`$|[\s`"'])")
+    if ($b.Success -and (-not $best -or $b.Index -lt $best.Index)) { $best = [pscustomobject]@{ Index = $b.Index; Token = $b.Groups[1].Value } }
+    if (-not $best -or -not (Test-Path -LiteralPath $best.Token -PathType Leaf)) { return $null }
+    return $best.Token
+}
+
 # Runs `gradlew --stop` for a recorded Gradle run, so its daemons let go of their memory (rule 52).
 function Stop-GradleDaemons($Holder) {
     if (-not $Holder -or -not $Holder.gradlew) { return }
+    # The record is a file anyone as this user can edit: only a gradlew that exists is run (#1972).
+    if ("$($Holder.gradlew)" -notmatch '(?i)(^|[\\/])gradlew(\.bat)?$' -or -not (Test-Path -LiteralPath $Holder.gradlew -PathType Leaf)) { return }
     $ErrorActionPreference = 'Continue'
     & $Holder.gradlew --stop 2>&1 | Out-Null
 }
@@ -1170,8 +1189,11 @@ if ($serverBuilds) { $label = "build for $label" }
 if ($label.Length -gt 120) { $label = $label.Substring(0, 120) + '...' }
 $gradlewPath = $null
 if ($isGradle) {
-    $resolved = Resolve-Path -LiteralPath $gradlewArg -ErrorAction SilentlyContinue
-    $gradlewPath = if ($resolved) { $resolved.Path } else { $gradlewArg }
+    $token = Get-GradlewToken $gradlewArg
+    if ($token) {
+        $resolved = Resolve-Path -LiteralPath $token -ErrorAction SilentlyContinue
+        $gradlewPath = if ($resolved) { $resolved.Path } else { $token }
+    }
 }
 # Whether this run compiles through sccache, in its record: a run that doesn't (the server is broken, or
 # the switch is set) never stops another run's restart of the server (#1841).
@@ -1369,8 +1391,21 @@ try {
     }
 
     if ($isGradle) {
-        # Daemons keep their memory after the build (rule 52): stop them before letting go.
-        & $gradlewArg --stop | Out-Null
+        # Daemons keep their memory after the build (rule 52): stop them before letting go. A stop that can't run is a
+        # note and never the build's exit code (#1972).
+        if (-not $gradlewPath) {
+            Write-Host "heavy: couldn't pick out gradlew in '$gradlewArg', so the Gradle daemons weren't stopped; run gradlew --stop yourself (rule 52, #1972)."
+        } else {
+            $savedPreference = $ErrorActionPreference
+            try {
+                $ErrorActionPreference = 'Continue'
+                $null = & $gradlewPath --stop 2>&1
+            } catch {
+                Write-Host "heavy: couldn't stop the Gradle daemons: $($_.Exception.Message)"
+            } finally {
+                $ErrorActionPreference = $savedPreference
+            }
+        }
     }
 } finally {
     Remove-PriorityMarker
