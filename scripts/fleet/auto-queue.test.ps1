@@ -140,7 +140,7 @@ $nodes = @(
     (New-Node 35 -Auto @{ enabledAt = '2026-11-28T21:00:00Z' } -Commit '2026-11-28T20:00:00Z' -Body "Closes #50" -Linked @(52)),   # a sidebar link no line names: disarmed
     (New-Node 36 -Queue @{ state = 'QUEUED' } -Commit '2026-11-28T20:00:00Z' -Body "Closes #50`n`n## Notes`nfixes #53"),   # queued, stray: dequeued; its note is there already
     (New-Node 37 -Auto @{ enabledAt = '2026-11-28T21:00:00Z' } -Commit '2026-11-28T20:00:00Z' -Body "Closes #50`n`n## Notes`nfixes #54" -Removed @(@{ createdAt = '2026-11-28T21:30:00Z'; reason = 'removed' })),   # stray with a second set: a second note
-    (New-Node 38 -Auto @{ enabledAt = '2026-11-28T21:00:00Z' } -Commit '2026-11-28T20:00:00Z' -Body "Closes #50`n`n## Notes`nupstream: fixes #55" -Author 'app/renovate')   # Renovate: exempt
+    (New-Node 38 -Auto @{ enabledAt = '2026-11-28T21:00:00Z' } -Commit '2026-11-28T20:00:00Z' -Body "Closes #50`n`n## Notes`nupstream: fixes #55" -Author 'renovate')   # Renovate: exempt (GraphQL's login has no app/ prefix)
 )
 @{ data = @{ repository = @{ pullRequests = @{ nodes = $nodes } } } } | ConvertTo-Json -Depth 10 |
     Set-Content -Encoding utf8 (Join-Path $dir 'list.json')

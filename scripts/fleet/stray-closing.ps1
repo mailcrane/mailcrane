@@ -25,7 +25,7 @@ if ($null -eq $pr -or -not ($pr.PSObject.Properties.Name -contains 'body') -or $
     Write-Output "can't read the PR's body, so the closing-reference check fails closed (#1650)."
     exit 2
 }
-if ("$($pr.author.login)" -eq 'app/renovate') { exit 0 }
+if ("$($pr.author.login)" -in 'renovate', 'app/renovate') { exit 0 }
 $stray = @((Get-StrayClosingOf $pr $Repo).Stray)
 if ($stray.Count -eq 0) { exit 0 }
 Write-Output "its merge would also close $($stray -join ', '), which no Closes line at the top of its body names: name it there, or reword the mention (``deferred to #n``) or unlink it (#1516, #1650)."

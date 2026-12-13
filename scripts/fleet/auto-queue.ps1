@@ -241,7 +241,7 @@ foreach ($pr in ($prs | Sort-Object number)) {
     if ($pr.mergeQueueEntry -or $pr.autoMergeRequest) {
         # The body first (#1650): it changes with no new commit, so the armed-on-this-head skip below must not
         # hide a closing keyword added after merge.ps1 queued the PR. A hold label doesn't excuse it either.
-        $stray = if ("$($pr.author.login)" -eq 'app/renovate') { $null } else { Get-BodyStray $pr }
+        $stray = if ("$($pr.author.login)" -in 'renovate', 'app/renovate') { $null } else { Get-BodyStray $pr }
         if ($null -ne $stray -and @($stray).Count -gt 0) {
             $list = @($stray) -join ', '
             Write-Output "auto-queue: #$n disarmed: its merge would also close $list, which no Closes line at the top names."
