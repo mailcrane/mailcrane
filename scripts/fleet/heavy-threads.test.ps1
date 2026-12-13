@@ -124,6 +124,11 @@ try {
     # A token that resolves but is gone when the stop runs: a note, the exit code unchanged.
     $r = Invoke-Case '65536' @{} @('cmd.exe', '/c', "`"$goneGradle`" assembleDebug & del `"$goneGradle`"")
     Check ($r.Code -eq 0 -and $r.Out -match "heavy: couldn't stop the Gradle daemons:") 'a stop that fails is a note and never changes the exit code' (Format-Case $r)
+    # A relative token after a cd names another directory's wrapper: no stop. One glued to && is still found.
+    $r = Invoke-Case '65536' @{} @('cmd.exe', '/c', 'cd . && gradlew.bat assembleDebug')
+    Check ($r.Code -ne 0 -and $r.Out -match "couldn't pick out gradlew") 'a relative gradlew after a cd gets no stop' (Format-Case $r)
+    $r = Invoke-Case '65536' @{} @('cmd.exe', '/c', "`"$fakeGradle`"&&echo done")
+    Check (@(Read-RawLog | Where-Object { $_ -eq 'gradle --stop' }).Count -eq 1) 'a token glued to && is picked out' (Format-Case $r)
     # A name that merely contains gradlew is no token: no stop is run, and the note says so.
     $r = Invoke-Case '65536' @{} @('cmd.exe', '/c', 'echo mygradlew.bat')
     Check ($r.Code -eq 0 -and $r.Out -match "couldn't pick out gradlew" -and @(Read-RawLog).Count -eq 0) 'mygradlew.bat is not a gradlew token' (Format-Case $r)

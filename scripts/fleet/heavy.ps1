@@ -307,7 +307,7 @@ function Get-CimRetry([string] $Class, [string] $Filter) {
 
 # The program to run `--stop` with, from the argument that names gradlew (#1972): the argument itself when it ends in
 # gradlew or gradlew.bat (after a separator or at the start), else the first such token inside a longer string
-# (cmd /c "C:\my dir\gradlew.bat assembleDebug": quoted, with spaces, or bare), when it exists as a file. $null when there
+# (cmd /c "\"C:\my dir\gradlew.bat\" assembleDebug": a quoted path may hold spaces, a bare one may not), when it exists as a file and the string has no cd or pushd (a relative token would then name another directory's wrapper). $null when there
 # is none, such as ./gradlew after a cd inside the command. Only the matched token is ever returned, never another part.
 function Get-GradlewToken([string] $Arg) {
     if (-not $Arg) { return $null }
@@ -316,9 +316,10 @@ function Get-GradlewToken([string] $Arg) {
     $best = $null
     $q = [regex]::Match($Arg, "(?i)([`"'])($name)\1")
     if ($q.Success) { $best = [pscustomobject]@{ Index = $q.Index; Token = $q.Groups[2].Value } }
-    $b = [regex]::Match($Arg, "(?i)(?<![^\s`"'])((?:[^\s`"']*[\\/])?gradlew(?:\.bat)?)(?=`$|[\s`"'])")
+    $b = [regex]::Match($Arg, "(?i)(?<![^\s`"'])((?:[^\s`"']*[\\/])?gradlew(?:\.bat)?)(?=`$|[\s`"';&|)])")
     if ($b.Success -and (-not $best -or $b.Index -lt $best.Index)) { $best = [pscustomobject]@{ Index = $b.Index; Token = $b.Groups[1].Value } }
     if (-not $best -or -not (Test-Path -LiteralPath $best.Token -PathType Leaf)) { return $null }
+    if (-not [IO.Path]::IsPathRooted($best.Token) -and $Arg -match '(?i)(^|[\s;&|(])(cd|chdir|pushd|set-location|sl)(\s|$)') { return $null }
     return $best.Token
 }
 
@@ -328,7 +329,7 @@ function Stop-GradleDaemons($Holder) {
     # The record is a file anyone as this user can edit: only a gradlew that exists is run (#1972).
     if ("$($Holder.gradlew)" -notmatch '(?i)(^|[\\/])gradlew(\.bat)?$' -or -not (Test-Path -LiteralPath $Holder.gradlew -PathType Leaf)) { return }
     $ErrorActionPreference = 'Continue'
-    & $Holder.gradlew --stop 2>&1 | Out-Null
+    try { & $Holder.gradlew --stop 2>&1 | Out-Null } catch { Write-Host "heavy: couldn't stop the Gradle daemons: $($_.Exception.Message)" }
 }
 
 # A known server running outside the slot (#1210) leaves a record beside the lock file, so -Cancel can stop
