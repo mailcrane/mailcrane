@@ -211,14 +211,14 @@ try {
         '>> "%MAILCRANE_ORDER_LOG%" echo cargo %MAILCRANE_TAG% end',
         'exit 0'
     ) | Set-Content -Encoding ascii $slowCargo
-    $env:MAILCRANE_SLEEP = '6'
+    $env:MAILCRANE_SLEEP = '12'
     $j1 = Start-Plain 'J1' @($slowCargo, 'build')
-    Start-Sleep -Seconds 2
-    $env:MAILCRANE_SLEEP = '16'
+    Need (Wait-Log '^cargo J1 start' 90) 'J1 to start'
+    $env:MAILCRANE_SLEEP = '28'
     $j2 = Start-Plain 'J2' @($slowCargo, 'build')
-    Start-Sleep -Seconds 2
+    Need (Wait-Log '^cargo J2 start' 90) 'J2 to start'
     $x = Start-Proc @($heavy, 'powershell.exe', '-NoProfile', '-Command', "Add-Content '$log' 'X ran'")
-    # X takes slot 1 once J1 is done (about 6 s in) and waits there for slot 2, held by J2.
+    # X takes slot 1 once J1 is done (about 12 s in) and waits there for slot 2, held by J2.
     $null = Wait-Log '^cargo J1 end' 30
     Start-Sleep -Seconds 3
     $env:MAILCRANE_SLEEP = '1'
