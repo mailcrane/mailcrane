@@ -90,7 +90,7 @@ function Get-BodyProblems([string] $Body, [string] $Repo, [int[]] $BugIssues, [b
             foreach ($k in $keys) {
                 $m = [regex]::Match($clean, "(?im)^[ \t]*[-*][ \t]+$([regex]::Escape($k[0]))[ \t]*:[ \t]*([^\r\n]*)")
                 $answer = if ($m.Success) { $m.Groups[1].Value.Trim() } else { '' }
-                if (-not $m.Success -or $answer -eq '' -or $answer.StartsWith('<') -or $answer -match '(?i)^n/a[.!]?$') { $missing += $k[0] }
+                if (-not $m.Success -or $answer -eq '' -or $answer.StartsWith('<') -or $answer -match '(?i)^n/a[\s:.!-]*$') { $missing += $k[0] }
             }
             if ($missing.Count -gt 0) {
                 $problems += "its 'Self-check:' section has no answer for: $($missing -join '; ') (a line '- <question>: <what happens>'; 'n/a: <reason>' counts, a bare 'n/a' or a '<' placeholder doesn't) (#2181)."
@@ -184,7 +184,7 @@ $compare = {
     $rc = $LASTEXITCODE
     $ErrorActionPreference = $oldPref
     if ($rc -ne 0) {
-        if (($out -join ' ') -match 'HTTP 404|Not Found|No commit found') { return $null }
+        if (($out -join ' ') -match 'HTTP 404|HTTP 422|Not Found|No commit found|ambiguous') { return $null }
         Stop-Lint "gh api compare $Reviewed...$Head failed (exit $rc)."
     }
     return ($out -join '' | ConvertFrom-Json)

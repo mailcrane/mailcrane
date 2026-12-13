@@ -91,6 +91,8 @@ $p = Lint ($base + ($selfCheck -replace '- On an error or failed read: it refuse
 Check ($p.Count -eq 1 -and $p[0] -match 'no answer for: On an error or failed read\s*\(') "a whitespace-only answer is missing, naming that key only (got $($p -join ' | '))"
 $p = Lint ($base + ($selfCheck -replace '- Past a paging limit: n/a: one call\r?\n', '')) -NoSelfCheck
 Check ($p.Count -eq 1 -and $p[0] -match 'no answer for: Past a paging limit\s*\(') "a missing key line is named (got $($p -join ' | '))"
+$p = Lint ($base + ($selfCheck -replace 'n/a: one call', 'n/a:')) -NoSelfCheck
+Check ($p.Count -eq 1 -and $p[0] -match 'Past a paging limit') 'n/a with an empty reason is not an answer'
 $p = Lint ($base + ($selfCheck -replace 'n/a: one call', 'n/a')) -NoSelfCheck
 Check ($p.Count -eq 1 -and $p[0] -match 'Past a paging limit') "a bare n/a is not an answer (got $($p -join ' | '))"
 $p = Lint ($base + ($selfCheck -replace 'n/a: one call', 'n/a: one call')) -NoSelfCheck
