@@ -25,7 +25,7 @@ function Get-OpenDependencies([string] $Repo, [string] $Body, [switch] $IssuesNe
         # but depends on #N", a sentence wrapped onto the next line) stays a dependency: a wrong refusal is
         # harmless, a wrong pass is not. ASCII-only: the dashes are \u escapes (Windows PowerShell 5.1 reads
         # a BOM-less file as ANSI).
-        $lineStart = $Body.LastIndexOf("`n", [Math]::Max(0, $m.Index - 1)) + 1
+        $lineStart = $Body.LastIndexOf([char]10, [Math]::Max(0, $m.Index - 1)) + 1
         if ($m.Index -lt $lineStart) { $lineStart = 0 }
         $before = $Body.Substring($lineStart, $m.Index - $lineStart)
         $clause = ($before -split '[.;:,!?()]|\s[-\u2013\u2014]\s')[-1]

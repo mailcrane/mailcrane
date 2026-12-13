@@ -247,6 +247,8 @@ try {
             'No hurry depends on #99', 'No tests yet depends on #99', 'Part no 3 depends on #99', 'None of the checks run depends on #99', 'Nothing here is ready, it depends on #99')) {
         Test-Merge "real despite a negation word: $real" (New-Pr -Body "$real`nSelf-review: done (0 findings, 0 fixed)") 2 'it depends on #99'
     }
+    # A CRLF body (edited in the web UI): the line start is found by the newline character, not a culture-sensitive search.
+    Test-Merge 'real dependency after a negated CRLF line' (New-Pr -Body "Nothing here`r`nDepends on #99`r`nSelf-review: done (0 findings, 0 fixed)") 2 'it depends on #99'
     Test-Merge 'real dependency after a negated line' (New-Pr -Body "Nothing here depends on #98`nDepends on #99`nSelf-review: done (0 findings, 0 fixed)") 2 'it depends on #99'
     Test-Merge 'draft' (New-Pr -Draft $true) 2 'is a draft'
     $env:FAKE_JOBS = ''
