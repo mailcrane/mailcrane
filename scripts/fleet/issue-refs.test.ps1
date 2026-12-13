@@ -34,6 +34,25 @@ $nums = Get-ItemNumbers 'item 3 and item 5'
 Check (($nums -join ',') -eq '3,5') "item 3 and item 5 (got '$($nums -join ',')')"
 Check ($null -ne (Test-IssueRefs "~~~`nCloses #1`n~~~" $repo)) 'a Closes inside a ~~~ block names no issue'
 Check ($null -ne (Test-IssueRefs 'Part of #5, remaining:' $repo)) 'an empty remaining names nothing left'
+# #1650: Get-StrayClosingOf, the one rule merge.ps1, auto-queue.ps1, the queue gate and close-merged.ps1 share.
+function Link([int] $N, [string] $Owner = 'mailcrane', [string] $Name = 'mailcrane') {
+    @{ number = $N; repository = @{ name = $Name; owner = @{ login = $Owner } } }
+}
+function Info([string] $Body, [object[]] $Linked = @()) {
+    [pscustomobject]@{ body = $Body; closingIssuesReferences = @($Linked) }
+}
+function Stray($Info) { @((Get-StrayClosingOf $Info $repo).Stray) -join ',' }
+Check ((Stray (Info "Closes #50`n`n## Notes`nIts own fix: fixes #51")) -eq '#51') 'a keyword in the notes is stray'
+Check ((Stray (Info 'Closes #50' @(Link 50))) -eq '') 'a linked issue a top line names is not stray'
+Check ((Stray (Info 'Closes #50' @((Link 50), (Link 52)))) -eq '#52') 'a sidebar-only link is stray'
+Check ((Stray (Info "Closes #50`r`n`r`n## Notes`r`nfixes #51`r`n")) -eq '#51') 'a CRLF body is read like an LF one'
+Check ((Stray (Info 'Closes #50 and closes #51')) -eq '') 'two issues on the top line are both named'
+Check ((Stray (Info 'Closes mailcrane/mailcrane#50' @(Link 50))) -eq '') 'an owner/name reference to this repo is named'
+Check ((Stray (Info 'Closes #50' @(Link 9 'other' 'repo'))) -eq 'other/repo#9') 'a cross-repo sidebar link is stray'
+Check ((Stray (Info "Closes #50`n<!-- fixes #51 -->`n``````text`nfixes #52`n``````")) -eq '') 'a keyword in a comment or code block closes nothing'
+Check ((Stray (Info 'Bumps a crate. No keyword here.')) -eq '') 'a body with no keyword has no stray (Renovate-like)'
+Check ((Stray (Info '')) -eq '') 'an empty body has no stray'
+Check ((Get-StrayClosingOf (Info 'Closes #1') $repo).Closing -contains '#1') 'Closing lists what the merge closes'
 if ($failed -gt 0) { exit 1 }
 Write-Host 'ok'
 exit 0

@@ -14,6 +14,10 @@ links set by hand in the sidebar close nothing. close-issue.ps1 decides the rest
 (the PR merged, the fleet's PR or a body unedited since the merge, rule 96), so this script can't
 close anything a person couldn't with close-issue.ps1.
 
+Only issues a Closes line at the top of the body names (Get-ClosingLineIssues) close (#1650): a keyword in the
+notes, added after the PR was queued, is refused with a line saying so and no close-issue.ps1 call. merge.ps1,
+auto-queue.ps1 and the queue gate refuse such a body before the merge; this is the last line of defence.
+
 For "Part of #n" (#1075, parsed by issue-refs.ps1), only in a PR the fleet's account opened (rule 96):
 "item N" before "remaining:" (or "items 2 and 4", "items 1-3") ticks those checklist boxes in the
 issue's body, counted over its `- [ ]` lines outside comments and code, and one comment per issue says
