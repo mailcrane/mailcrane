@@ -32,6 +32,7 @@ $j = $rest -join ' '
 if ($rest[0] -eq 'get-state') { 'device' }
 elseif ($j -eq 'shell getprop ro.kernel.qemu') { if ($env:FAKE_PHONE) { '' } else { '1' } }
 elseif ($j -eq 'shell getprop ro.boot.qemu') { '' }
+elseif ($j -eq 'shell dumpsys input_method') { if ($env:FAKE_IME) { '  mInputShown=true' } else { '  mInputShown=false' } }
 elseif ($j -like 'shell input tap*') { if ($env:FAKE_TAP_FAIL) { exit 1 } }
 elseif ($j -like 'exec-out uiautomator dump*') {
     $c = Join-Path (Split-Path $env:FAKE_LOG) 'dumps.txt'
@@ -54,6 +55,7 @@ exit /b %ERRORLEVEL%
 "@
 $env:QA_FLOW_ADB = Join-Path $dir 'adb.cmd'
 $env:QA_FLOW_POLL_MS = '20'
+$env:QA_FLOW_CLEAR_MS = '20'
 
 $runCount = 0
 function Run([string] $FlowText, [hashtable] $EnvVars = @{}, [string[]] $Extra = @('-Serial', '127.0.0.1:5557'), [string[]] $OutArgs = $null, [string] $Cwd = $null) {
@@ -65,7 +67,7 @@ function Run([string] $FlowText, [hashtable] $EnvVars = @{}, [string[]] $Extra =
     Set-Content -LiteralPath $flow -Encoding utf8 -Value $FlowText
     $env:FAKE_LOG = Join-Path $work 'log.txt'
     Set-Content -LiteralPath $env:FAKE_LOG -Value ''
-    foreach ($k in 'FAKE_PHONE', 'FAKE_TAP_FAIL', 'FAKE_REPLY_AFTER', 'FAKE_DUMP', 'FAKE_IDLE_ERR') { Remove-Item "Env:$k" -ErrorAction SilentlyContinue }
+    foreach ($k in 'FAKE_PHONE', 'FAKE_TAP_FAIL', 'FAKE_REPLY_AFTER', 'FAKE_DUMP', 'FAKE_IDLE_ERR', 'FAKE_IME') { Remove-Item "Env:$k" -ErrorAction SilentlyContinue }
     foreach ($k in $EnvVars.Keys) { Set-Item "Env:$k" $EnvVars[$k] }
     if ($null -eq $OutArgs) { $OutArgs = @('-OutDir', (Join-Path $work 'out')) }
     if ($Cwd) { Push-Location $Cwd }
@@ -199,7 +201,15 @@ CheckRun $r ($r.Code -eq 2 -and $r.Out -match 'tap-text needs') 'tap-text withou
 $r = Run "tap-text `"Server`" 2" @{ FAKE_PHONE = '1' }
 CheckRun $r ($r.Code -eq 2 -and $r.Out -match 'not an emulator' -and $r.Log -notmatch 'uiautomator|input') 'tap-text never runs on a phone'
 $r = Run "clear`ntext-env QA_TEST_SECRET" @{ QA_TEST_SECRET = 'sEcr3t.pw' }
-CheckRun $r ($r.Code -eq 0 -and $r.Log -match 'input text sEcr3t.pw' -and $r.Log -match 'keyevent KEYCODE_MOVE_END (KEYCODE_DEL ){63}KEYCODE_DEL') 'clear presses End and 64 Delete, text-env types the variable'
+CheckRun $r ($r.Code -eq 0 -and $r.Log -match 'input text sEcr3t.pw' -and $r.Log -match 'keyevent KEYCODE_MOVE_END\r?\n' -and $r.Log -match 'keyevent (KEYCODE_DEL ){63}KEYCODE_DEL') 'clear presses End in a call of its own, then 64 Delete; text-env types the variable'
+$tt = @(Get-Content (Join-Path $r.Work 'times.txt') | Where-Object { $_ -match 'keyevent' } | ForEach-Object { [long]($_ -split '\|')[0] })
+Check ($tt.Count -eq 2 -and (($tt[1] - $tt[0]) / 10000) -ge 15) "clear waits between End and the Deletes (QA_FLOW_CLEAR_MS=20)"
+$r = Run "hide-keyboard`ntap 1 2" @{ FAKE_IME = '1' }
+CheckRun $r ($r.Code -eq 0 -and $r.Log -match 'input keyevent KEYCODE_BACK') 'hide-keyboard presses BACK while the keyboard shows'
+$r = Run "hide-keyboard`ntap 1 2"
+CheckRun $r ($r.Code -eq 0 -and $r.Log -notmatch 'KEYCODE_BACK' -and $r.Log -match 'dumpsys input_method') 'hide-keyboard sends nothing when no keyboard shows'
+$r = Run "hide-keyboard now"
+CheckRun $r ($r.Code -eq 2 -and $r.Out -match 'hide-keyboard takes no argument') 'hide-keyboard takes no argument'
 Check ($r.Out -notmatch 'sEcr3t') 'a text-env value is never printed'
 $r = Run "text-env QA_TEST_UNSET`nshot never" @{}
 CheckRun $r ($r.Code -eq 1 -and $r.Out -match 'FAIL step 1 \(text-env QA_TEST_UNSET\): environment variable QA_TEST_UNSET is unset') 'an unset text-env variable fails by name'

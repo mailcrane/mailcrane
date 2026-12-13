@@ -25,7 +25,10 @@ The flow file has one step per line; blank lines and lines starting with # are i
   tap-text-if "<text>" [seconds]
                                taps like tap-text, but when the text doesn't show within the seconds (default 3) the
                                step is done and the flow goes on: for a dialog that only some builds show (#2211).
-  clear                        empties the focused text field (End, then 64 Delete presses)
+  hide-keyboard                presses BACK only while `dumpsys input_method` says mInputShown=true, so it never
+                               leaves the screen when no keyboard is up (key 111 doesn't hide it on the emulator, #2211)
+  clear                        empties the focused text field: End on its own, a pause (QA_FLOW_CLEAR_MS, 800), then
+                               64 Delete presses (End and the Deletes in one call sometimes left a character, #2211)
   text-env <NAME>              types the value of the environment variable NAME (a secret stays out of the flow
                                file and out of every message: only the name is printed); it takes the same
                                characters as text, and fails when NAME is unset or has others. The value is on the adb
@@ -63,6 +66,8 @@ function Exit-Refused([string] $Why) { [Console]::Out.WriteLine("qa-flow: refuse
 try { $adbExe = Find-AdbExe $env:QA_FLOW_ADB } catch { Exit-Refused $_.Exception.Message }
 $pollMs = 1000
 if ($env:QA_FLOW_POLL_MS -match '^\d+$') { $pollMs = [int]$env:QA_FLOW_POLL_MS }
+$clearMs = 800
+if ($env:QA_FLOW_CLEAR_MS -match '^\d+$') { $clearMs = [int]$env:QA_FLOW_CLEAR_MS }
 
 if (-not (Test-Path -LiteralPath $Flow -PathType Leaf)) { Exit-Refused "no flow file at $Flow." }
 
@@ -97,6 +102,7 @@ foreach ($raw in (Get-Content -LiteralPath $Flow -Encoding UTF8)) {
             if ($rest -notmatch '^"([^"]+)"(?: (\d{1,3}))?$') { $bad = 'tap-text-if needs "<text>" [seconds]' }
             else { $arg = @($Matches[1], $(if ($Matches[2]) { [int]$Matches[2] } else { 3 }), 'first') }
         }
+        'hide-keyboard' { if ($rest) { $bad = 'hide-keyboard takes no argument' } else { $arg = '' } }
         'clear' { if ($rest) { $bad = 'clear takes no argument' } else { $arg = '' } }
         'text-env' { if ($rest -cnotmatch '^[A-Z][A-Z0-9_]{0,63}$') { $bad = 'text-env needs the NAME of an environment variable (capitals, digits, _)' } else { $arg = $rest } }
         { $_ -in 'shot', 'shots' } { if ($rest -notmatch '^[A-Za-z0-9_-]+$') { $bad = "$name needs a plain name" } else { $arg = $rest } }
@@ -228,7 +234,15 @@ try {
                 'wait-text' { Wait-Text $s.Arg[0] $s.Arg[1] }
                 'tap-text' { Tap-Text $s.Arg[0] $s.Arg[1] $s.Arg[2] }
                 'tap-text-if' { Tap-Text $s.Arg[0] $s.Arg[1] $s.Arg[2] -Optional }
-                'clear' { Invoke-Step (@('shell', 'input', 'keyevent', 'KEYCODE_MOVE_END') + @(1..64 | ForEach-Object { 'KEYCODE_DEL' })) }
+                'hide-keyboard' {
+                    $ime = Invoke-Adb $Serial @('shell', 'dumpsys', 'input_method')
+                    if ($ime.Out -match 'mInputShown=true') { Invoke-Step @('shell', 'input', 'keyevent', 'KEYCODE_BACK'); Wait-Settled }
+                }
+                'clear' {
+                    Invoke-Step @('shell', 'input', 'keyevent', 'KEYCODE_MOVE_END')
+                    Start-Sleep -Milliseconds $clearMs
+                    Invoke-Step (@('shell', 'input', 'keyevent') + @(1..64 | ForEach-Object { 'KEYCODE_DEL' }))
+                }
                 'text-env' {
                     $v = [Environment]::GetEnvironmentVariable($s.Arg)
                     if (-not $v -or $v -notmatch '^[A-Za-z0-9@._-]+$') { throw "environment variable $($s.Arg) is unset, or holds characters text can't type" }

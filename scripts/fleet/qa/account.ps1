@@ -9,7 +9,7 @@ After the emulator check (refused with exit 2 on anything that isn't an emulator
 makes sure app.mailcrane.debug is in the foreground (it starts it when it isn't), then drives Welcome ->
 Add account (and the debug-build dialog's "I understand", when the build shows it) -> Set up manually -> the IMAP, SMTP and login fields -> Sign in with qa-flow.ps1's tap-text,
 clear and text-env steps, and waits for the Inbox. The launch waits up to -LaunchSeconds (default 30) for the app's focus and then for its
-first screen (the splash may show meanwhile); the keyboard is hidden (keyevent 111) before each field is tapped,
+first screen (the splash may show meanwhile); the keyboard is hidden (BACK, only while it shows) before each field is tapped,
 so the fields below it stay reachable.
 
 The account details are read from the table in docs/dev-mail.md (email and user name, password, the IMAP and
@@ -57,8 +57,8 @@ if (-not (Test-Foreground $Serial)) {
 
 # Each field: tap its label, empty it, type. "Server" and "Port" show twice (IMAP above SMTP), so the SMTP
 # ones are the last on screen.
-# The first tap waits for the app's first screen (up to LaunchSeconds); the debug-build dialog is optional; key 111
-# (ESCAPE) hides the keyboard so the next label is on screen.
+# The first tap waits for the app's first screen (up to LaunchSeconds); the debug-build dialog is optional; hide-keyboard
+# hides the keyboard (BACK, only while it shows) so the next label is on screen.
 $flow = @"
 tap-text "Add account" $LaunchSeconds
 tap-text-if "I understand" 5
@@ -66,30 +66,30 @@ tap-text "Set up manually" 20
 tap-text "Email address" 20
 clear
 text $email
-key 111
+hide-keyboard
 tap-text "Server" 20 first
 clear
 text $imapHost
-key 111
+hide-keyboard
 tap-text "Port" 20 first
 clear
 text $imapPort
-key 111
+hide-keyboard
 tap-text "Server" 20 last
 clear
 text $smtpHost
-key 111
+hide-keyboard
 tap-text "Port" 20 last
 clear
 text $smtpPort
-key 111
+hide-keyboard
 tap-text "Username" 20
 clear
 text $email
-key 111
+hide-keyboard
 tap-text "Password" 20
 text-env QA_ACCOUNT_PASSWORD
-key 111
+hide-keyboard
 tap-text "Sign in" 20
 wait-text "Inbox" 60
 "@
