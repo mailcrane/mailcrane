@@ -263,16 +263,18 @@ fn a_moves_target_floor_is_kept_once_per_uidvalidity() -> R {
     f.store.set_op_target(op, renumbered)?;
     assert_eq!(target(&f)?, Some(renumbered));
 
-    // The Message-ID of each message, from its row while it is still that
-    // message (#503).
+    // The Message-ID and size of each message, from its row while it is
+    // still that message (#503).
     let other = OpMessage {
         message_id: a.message_id,
         uid: 99,
     };
-    assert_eq!(
-        f.store.op_message_id_headers(f.inbox, &[a, other])?,
-        [Some("<1@example.org>".to_string()), None]
-    );
+    let ids = f.store.op_message_ids(f.inbox, &[a, other])?;
+    let read: Vec<_> = ids
+        .iter()
+        .map(|m| (m.message_id_header.as_deref(), m.size.is_some()))
+        .collect();
+    assert_eq!(read, [(Some("<1@example.org>"), true), (None, false)]);
     Ok(())
 }
 

@@ -2394,26 +2394,34 @@ impl Store {
         Ok(())
     }
 
-    /// The `Message-ID` (without angle brackets) of each of `messages`, in
-    /// order, read from its local row while the row is still that message
-    /// in `folder` (#503); `None` for a message without one, or whose row
-    /// is gone or holds another message now (#2197).
-    pub fn op_message_id_headers(
+    /// The `Message-ID` (without angle brackets) and `RFC822.SIZE` of each
+    /// of `messages`, in order, read from its local row while the row is
+    /// still that message in `folder` (#503); both `None` for a message
+    /// whose row is gone or holds another message now, and the `Message-ID`
+    /// `None` for one without (#2197).
+    pub fn op_message_ids(
         &self,
         folder: FolderId,
         messages: &[OpMessage],
-    ) -> Result<Vec<Option<String>>, StoreError> {
+    ) -> Result<Vec<HalfDoneMessage>, StoreError> {
         let mut out = Vec::with_capacity(messages.len());
         for m in messages {
-            let header: Option<Option<String>> = self
+            let row: Option<(Option<String>, i64)> = self
                 .conn
                 .query_row(
-                    &format!("SELECT message_id_header FROM messages {SAME_MESSAGE}"),
+                    &format!("SELECT message_id_header, size FROM messages {SAME_MESSAGE}"),
                     params![m.message_id.0, folder.0, m.uid],
-                    |r| r.get(0),
+                    |r| Ok((r.get(0)?, r.get(1)?)),
                 )
                 .optional()?;
-            out.push(header.flatten().filter(|h| !h.is_empty()));
+            out.push(HalfDoneMessage {
+                message_id: m.message_id,
+                message_id_header: row
+                    .as_ref()
+                    .and_then(|(h, _)| h.clone())
+                    .filter(|h| !h.is_empty()),
+                size: row.map(|(_, size)| size),
+            });
         }
         Ok(out)
     }

@@ -704,6 +704,79 @@ async fn an_unreadable_message_id_search_retries_the_move() {
     assert_eq!(server_uids(&imap, "INBOX").await, [2, 3]);
 }
 
+/// #2197, review: after the tries an unreadable answer gets, the move
+/// copies anyway rather than hold up every later action of the account.
+#[tokio::test]
+async fn an_unreadable_message_id_search_after_its_tries_copies() {
+    let imap = fake_with_ids(
+        &[Quirk::NoMove],
+        &[Fault::EsearchUnreadableOnce("HEADER MESSAGE-ID".into())],
+    )
+    .await;
+    let s = setup(&imap, Store::open_in_memory().expect("store")).await;
+    let events = Events::default();
+    act(&s, 1, Action::Archive, &events);
+    record_archive_floor(&imap, &s).await;
+    let ops = s.store.pending_ops(s.account).expect("ops");
+    let op = ops.first().expect("an op");
+    s.store
+        .defer_op(op.id, super::replay::COPY_SEARCH_TRIES, 0, "transient")
+        .expect("deferred");
+
+    let report = replay_now(&imap, &s, &events, NOW).await;
+    assert_eq!(report.done, 1);
+    assert_eq!(copies_of(&imap, "Archive", 1).await, 1);
+    assert_eq!(server_uids(&imap, "INBOX").await, [2, 3]);
+}
+
+/// #2197, review: a message of another size with the same Message-ID (a
+/// list's copy with a footer) that arrived above the floor is not this
+/// move's copy: the COPY runs, so the original is never expunged without
+/// one.
+#[tokio::test]
+async fn a_same_message_id_of_another_size_is_not_taken_for_the_copy() {
+    let imap = fake_with_ids(&[Quirk::NoMove], &[]).await;
+    let s = setup(&imap, Store::open_in_memory().expect("store")).await;
+    let events = Events::default();
+    act(&s, 1, Action::Archive, &events);
+    record_archive_floor(&imap, &s).await;
+    let mut footed = with_id(1);
+    footed.extend_from_slice(b"-- \r\nThe list\r\n");
+    imap.mailbox()
+        .append("Archive", footed, Vec::new())
+        .await
+        .expect("appended");
+
+    let report = replay_now(&imap, &s, &events, NOW).await;
+    assert_eq!(report.done, 1);
+    let archive = imap.mailbox().messages("Archive").await;
+    assert!(archive.iter().any(|m| m.raw == with_id(1)), "ours copied");
+    assert_eq!(archive.len(), 2);
+    assert_eq!(server_uids(&imap, "INBOX").await, [2, 3]);
+}
+
+/// #2197, review: a destination the server won't select (copy-only rights,
+/// RFC 4314 `i` without `r`) still takes the COPY, as before #2197.
+#[tokio::test]
+async fn a_destination_that_cant_be_selected_is_still_copied_into() {
+    let imap = fake_with_ids(
+        &[Quirk::NoMove],
+        &[Fault::RefuseCommand {
+            folder: None,
+            text: "SELECT Archive".into(),
+        }],
+    )
+    .await;
+    let s = setup(&imap, Store::open_in_memory().expect("store")).await;
+    let events = Events::default();
+    act(&s, 1, Action::Archive, &events);
+
+    let report = replay_now(&imap, &s, &events, NOW).await;
+    assert_eq!((report.done, report.failed), (1, 0));
+    assert_eq!(copies_of(&imap, "Archive", 1).await, 1);
+    assert_eq!(server_uids(&imap, "INBOX").await, [2, 3]);
+}
+
 /// #2197: the destination was renumbered since its UIDNEXT was recorded
 /// (another UIDVALIDITY): the old floor means nothing there, so the
 /// message is copied again. A rare duplicate beats a lost message.
