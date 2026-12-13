@@ -68,13 +68,14 @@ pub use repo::PushSubscriptionRow;
 pub use repo::{is_valid_authserv_id, MAX_AUTHSERV_ID_LEN};
 pub use repo::{
     schedule_recheck_gap, CancelReport, ColourLabel, Correspondent, Draft, DraftAttachment,
-    DraftFields, DraftId, DraftOrigin, DraftSecurity, DroppedOp, HalfDoneMessage, HalfDoneOp,
-    KeptCandidate, KeptRow, NewOp, NewOutboxMessage, NewRule, OpId, OpKind, OpMessage, OpTarget,
-    OutboxBccCopy, OutboxId, OutboxMessage, OutboxState, PendingOp, QueuedOps, ReadReceiptPolicy,
-    Rule, RuleAction, RuleCondition, RuleId, SaveSentCopy, ScheduleMode, SearchFilter, SentCopy,
-    ServerCopy, SignatureSetting, ThreadSummary, UnthreadedMessage, ACCOUNT_COLOR_COUNT,
-    COPY_WAKE_ATTEMPTS, MAX_DRAFT_ATTACHMENT_BYTES, MAX_SIGNATURE_BYTES, MDN_SENT,
-    ORPHAN_HIDE_MAX_AGE, SCHEDULE_RECHECK_MAX_SECS,
+    DraftFields, DraftId, DraftOrigin, DraftSecurity, DraftUploadFloor, DraftUploadLeftover,
+    DroppedOp, HalfDoneMessage, HalfDoneOp, KeptCandidate, KeptRow, NewOp, NewOutboxMessage,
+    NewRule, OpId, OpKind, OpMessage, OpTarget, OutboxBccCopy, OutboxId, OutboxMessage,
+    OutboxState, PendingOp, QueuedOps, ReadReceiptPolicy, Rule, RuleAction, RuleCondition, RuleId,
+    SaveSentCopy, ScheduleMode, SearchFilter, SentCopy, ServerCopy, SignatureSetting,
+    ThreadSummary, UnthreadedMessage, ACCOUNT_COLOR_COUNT, COPY_WAKE_ATTEMPTS,
+    MAX_DRAFT_ATTACHMENT_BYTES, MAX_SIGNATURE_BYTES, MDN_SENT, ORPHAN_HIDE_MAX_AGE,
+    SCHEDULE_RECHECK_MAX_SECS,
 };
 pub use repo::{
     AutocryptPeer, AutocryptPeerKey, AutocryptSeen, PeerKeySource, PeerUpdate,
