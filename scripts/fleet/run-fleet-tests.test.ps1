@@ -24,7 +24,11 @@ $utf8 = New-Object Text.UTF8Encoding $false
 function New-Fakes([string] $Name, [hashtable] $Files) {
     $d = Join-Path $root $Name
     New-Item -ItemType Directory -Force -Path $d | Out-Null
-    foreach ($k in $Files.Keys) { [IO.File]::WriteAllText((Join-Path $d $k), $Files[$k], $utf8) }
+    foreach ($k in $Files.Keys) {
+        $path = Join-Path $d $k
+        New-Item -ItemType Directory -Force -Path (Split-Path -Parent $path) | Out-Null
+        [IO.File]::WriteAllText($path, $Files[$k], $utf8)
+    }
     return $d
 }
 function Invoke-Runner([string] $Dir, [int] $Timeout, [int] $Deadline = 780, [int] $Shard = 1, [int] $Shards = 1, [string[]] $Extra = @()) {
@@ -44,8 +48,10 @@ try {
     $r = Invoke-Runner $d 20
     Check ($r.Code -eq 0 -and $r.Out -match '== a-pass.test.ps1' -and $r.Out -match '2 fleet test scripts passed') "passing tests pass, and only matching names run (exit $($r.Code)):`n$($r.Out)"
     Check ($r.Out -match '(?s)a step 1.*a warns.*a step 2') "stdout and stderr come out in the order written:`n$($r.Out)"
-    Check ($r.Out -match "a warns?
-?
+    Check ($r.Out -match "a warns
+?
+
+?
 a step 2") "a blank line in a test's output is kept:`n$($r.Out)"
 
     # A failure and a hang (which starts a child process): the hang and its child are ended at the limit, it's
@@ -128,10 +134,10 @@ a step 2") "a blank line in a test's output is kept:`n$($r.Out)"
     # Three: a->1, b->2, c->3 (8), d->3 (11), e->2 (11), f->1 (11): {a,f}, {b,e}, {c,d}.
     $fakes = @{}
     foreach ($n in 'a', 'b', 'c', 'd', 'e', 'f') { $fakes["$n.test.ps1"] = "Write-Host 'ran $n'`nexit $(if ($n -eq 'c') { 1 } else { 0 })`n" }
-    $fakes['times.json'] = '{ "a.test.ps1": 10, "b.test.ps1": 9, "c.test.ps1": 8, "d.test.ps1": 3, "e.test.ps1": 2, "f.test.ps1": 1, "gone.test.ps1": 500 }'
+    foreach ($t in @(@('a', 10), @('b', 9), @('c', 8), @('d', 3), @('e', 2), @('f', 1), @('gone', 500))) {
+        $fakes["test-times.d/$($t[0]).test.ps1.json"] = "{ `"seconds`": $($t[1]) }`n"
+    }
     $d = New-Fakes 'shards' $fakes
-    $times = Join-Path $d 'times.json'
-    Move-Item -LiteralPath $times (Join-Path $d 'test-times.json')
     $ran = { param($r) @([regex]::Matches($r.Out, '(?m)^ran (\w+)') | ForEach-Object { $_.Groups[1].Value }) -join ',' }
     $s2 = 1..2 | ForEach-Object { Invoke-Runner $d 20 -Shard $_ -Shards 2 }
     Check ((& $ran $s2[0]) -ceq 'a,d,e,f' -and (& $ran $s2[1]) -ceq 'b,c') "two shards run the hand-worked lists (1: $(& $ran $s2[0]); 2: $(& $ran $s2[1]))"
@@ -150,33 +156,64 @@ a step 2") "a blank line in a test's output is kept:`n$($r.Out)"
     $r = Invoke-Runner $d 20 -Shard 7 -Shards 7
     Check ($r.Code -eq 1 -and $r.Out -match 'shard 7 of 7 has no tests') "an empty shard fails rather than passing (exit $($r.Code)):`n$($r.Out)"
 
-    # A new file with no entry weighs -DefaultSeconds (60 here: first, ahead of a's 10); weights of 0, "x", null
-    # and negative weigh the default too (all four land after n, in name order); a stale entry is ignored.
-    $d = New-Fakes 'default' @{
-        'n.test.ps1' = "Write-Host 'ran n'`nexit 0`n"
-        'z.test.ps1' = "Write-Host 'ran z'`nexit 0`n"
-        'a.test.ps1' = "Write-Host 'ran a'`nexit 0`n"
-        'b.test.ps1' = "Write-Host 'ran b'`nexit 0`n"
-        'c.test.ps1' = "Write-Host 'ran c'`nexit 0`n"
-        'test-times.json' = '{ "z.test.ps1": 1, "a.test.ps1": 0, "b.test.ps1": "x", "c.test.ps1": null, "gone.test.ps1": 999 }'
+    # A test with no usable time file (#2127) weighs the median of the usable ones and gets one warning naming the
+    # file to add; it still runs. Usable: p 10, q 20, r 90, so the median is 20 (worked out by hand). Every other kind
+    # of file counts as none. A time file for a test that isn't there, or one named in another case, is ignored.
+    $bad = [ordered]@{
+        'none' = $null; 'zero' = '{ "seconds": 0 }'; 'negative' = '{ "seconds": -5 }'; 'string' = '{ "seconds": "30" }'
+        'null' = '{ "seconds": null }'; 'noseconds' = '{ "secs": 30 }'; 'badjson' = '{ "seconds": '; 'array' = '[{ "seconds": 30 }]'
+        'number' = '30'; 'empty' = ''; 'huge' = '{ "seconds": 1e999 }'; 'nan' = '{ "seconds": NaN }'; 'bool' = '{ "seconds": true }'
+        'case' = $null
     }
-    $r = Invoke-Runner $d 20 -Shards 2 -Shard 1
-    $r2 = Invoke-Runner $d 20 -Shards 2 -Shard 2
-    # Weights: n 60 (no entry), a 60, b 60, c 60, z 1. Order a,b,c,n then z: a->1, b->2, c->1, n->2, z->1 (121 vs 120).
-    Check ((& $ran $r) -ceq 'a,c,z' -and (& $ran $r2) -ceq 'b,n' -and $r.Code -eq 0 -and $r2.Code -eq 0) "missing, zero, string and null weights take the default; a stale entry is ignored (1: $(& $ran $r); 2: $(& $ran $r2))"
+    $files = @{
+        'p.test.ps1' = "exit 0`n"; 'q.test.ps1' = "exit 0`n"; 'r.test.ps1' = "exit 0`n"
+        'test-times.d/p.test.ps1.json' = '{ "seconds": 10 }'; 'test-times.d/q.test.ps1.json' = '{ "seconds": 20 }'
+        'test-times.d/r.test.ps1.json' = '{ "seconds": 90 }'; 'test-times.d/gone.test.ps1.json' = '{ "seconds": 999 }'
+        'test-times.d/CASE.test.ps1.json' = '{ "seconds": 500 }'
+    }
+    foreach ($k in $bad.Keys) {
+        $files["$k.test.ps1"] = "Write-Host 'ran $k'`nexit 0`n"
+        if ($null -ne $bad[$k]) { $files["test-times.d/$k.test.ps1.json"] = $bad[$k] }
+    }
+    $d = New-Fakes 'median' $files
+    $r = Invoke-Runner $d 20 -Extra '-PlanOnly'
+    foreach ($k in $bad.Keys) {
+        Check ($r.Out -match "(?m)^plan: shard 1 $k\.test\.ps1 20 s$") "a $k time file weighs the median, 20 s:`n$($r.Out)"
+        $warns = @([regex]::Matches($r.Out, "(?m)^::warning title=Fleet script tests::$k\.test\.ps1 has no usable time file, so it is planned at the median, 20 s\. Add scripts/fleet/test-times\.d/$k\.test\.ps1\.json"))
+        Check ($warns.Count -eq 1) "a $k time file gives one warning naming the file to add ($($warns.Count)):`n$($r.Out)"
+    }
+    Check ($r.Code -eq 0 -and $r.Out -match '(?m)^plan: shard 1 r\.test\.ps1 90 s$' -and $r.Out -notmatch 'gone\.test\.ps1' -and $r.Out -notmatch '(?m)^plan: .* 500 s$' -and $r.Out -notmatch '(?m)^plan: .* 999 s$') "usable files keep their seconds; a stale or other-case file is ignored (exit $($r.Code)):`n$($r.Out)"
+    Check (@([regex]::Matches($r.Out, '(?m)^::warning')).Count -eq $bad.Count) "one warning per test with no usable file, none for the others:`n$($r.Out)"
+    # They still run, in the shard the plan gives them.
+    $r = Invoke-Runner $d 20 -Shard 1 -Shards 1
+    Check ($r.Code -eq 0 -and (& $ran $r) -ceq (@($bad.Keys | Sort-Object -Culture '') -join ',')) "tests with no usable file still run (exit $($r.Code)): $(& $ran $r)"
 
-    # A malformed, empty or absent times file warns, weighs every file the same, and drops no file.
-    foreach ($case in @(@('malformed', '{ not json'), @('empty', ''), @('array', '[1,2]'), @('absent', $null))) {
+    # The median of an even count (10, 20, 40, 90: 30) and of one (7); a file with a BOM and CRLF line ends is read.
+    $d = New-Fakes 'median-even' @{
+        'a.test.ps1' = "exit 0`n"; 'b.test.ps1' = "exit 0`n"; 'c.test.ps1' = "exit 0`n"; 'd.test.ps1' = "exit 0`n"; 'new.test.ps1' = "exit 0`n"
+        'test-times.d/a.test.ps1.json' = '{ "seconds": 10 }'; 'test-times.d/b.test.ps1.json' = '{ "seconds": 20 }'
+        'test-times.d/c.test.ps1.json' = '{ "seconds": 40 }'; 'test-times.d/d.test.ps1.json' = '{ "seconds": 90 }'
+    }
+    $r = Invoke-Runner $d 20 -Extra '-PlanOnly'
+    Check ($r.Out -match '(?m)^plan: shard 1 new\.test\.ps1 30 s$') "an even count's median is the mean of the middle two, 30 s:`n$($r.Out)"
+    $d = New-Fakes 'median-one' @{ 'a.test.ps1' = "exit 0`n"; 'new.test.ps1' = "exit 0`n"; 'test-times.d/a.test.ps1.json' = '{ "seconds": 7 }' }
+    [IO.File]::WriteAllText((Join-Path $d 'test-times.d/a.test.ps1.json'), "{`r`n  `"seconds`": 7`r`n}`r`n", (New-Object Text.UTF8Encoding $true))
+    $r = Invoke-Runner $d 20 -Extra '-PlanOnly'
+    Check ($r.Out -match '(?m)^plan: shard 1 a\.test\.ps1 7 s$' -and $r.Out -match '(?m)^plan: shard 1 new\.test\.ps1 7 s$') "a BOM and CRLF file is read, and one entry is its own median:`n$($r.Out)"
+
+    # An empty or absent test-times.d: every test weighs 60 s, with one warning, and drops no file.
+    foreach ($case in @('empty', 'absent')) {
         $files = @{ 'a.test.ps1' = "Write-Host 'ran a'`nexit 0`n"; 'b.test.ps1' = "Write-Host 'ran b'`nexit 0`n"; 'c.test.ps1' = "Write-Host 'ran c'`nexit 0`n" }
-        if ($null -ne $case[1]) { $files['test-times.json'] = $case[1] }
-        $d = New-Fakes "times-$($case[0])" $files
+        if ($case -eq 'empty') { $files['test-times.d/readme.txt'] = 'x' }
+        $d = New-Fakes "times-$case" $files
         $one = Invoke-Runner $d 20 -Shard 1 -Shards 2
         $two = Invoke-Runner $d 20 -Shard 2 -Shards 2
         $all = (@((& $ran $one), (& $ran $two)) -join ',') -split ',' | Sort-Object
-        Check ($one.Out -match "::warning title=Fleet script tests::can't use .*test-times\.json" -and ($all -join ',') -ceq 'a,b,c' -and $one.Code -eq 0 -and $two.Code -eq 0) "a $($case[0]) times file warns and every test still runs once (1: $(& $ran $one); 2: $(& $ran $two)):`n$($one.Out)"
+        $warns = @([regex]::Matches($one.Out, '(?m)^::warning title=Fleet script tests::no usable time file in .*test-times\.d: every test weighs the same 60 s$'))
+        Check ($warns.Count -eq 1 -and @([regex]::Matches($one.Out, '(?m)^::warning')).Count -eq 1 -and ($all -join ',') -ceq 'a,b,c' -and $one.Code -eq 0 -and $two.Code -eq 0) "an $case test-times.d warns once and every test still runs once (1: $(& $ran $one); 2: $(& $ran $two)):`n$($one.Out)"
     }
 
-    # The real folder with its real times file: every shard planned inside the run's deadline minus a 180 s margin
+    # The real folder with its real time files: every shard planned inside the run's deadline minus a 180 s margin
     # (780 - 180 = 600 s, the issue's bar; 780 is ci.yml's -DeadlineSeconds), and together exactly the folder's
     # test files, each once.
     $ceiling = 780 - 180
@@ -192,9 +229,8 @@ a step 2") "a blank line in a test's output is kept:`n$($r.Out)"
     $plan = 1..$n | ForEach-Object { Invoke-Runner $PSScriptRoot 20 -Shard $_ -Shards $n -Extra '-PlanOnly' }
     $planned = @([regex]::Matches($plan[0].Out, "(?m)^shard \d of ${n}: \d+ files, about (\d+) s") | ForEach-Object { [int]$_.Groups[1].Value })
     $onDisk = @(Get-ChildItem -LiteralPath $PSScriptRoot -File | Where-Object { $_.Name -like '*.test.ps1' -or $_.Name -like 'test-*.ps1' } | ForEach-Object { $_.Name } | Sort-Object)
-    $timesJson = ConvertFrom-Json -InputObject (Get-Content -LiteralPath (Join-Path $PSScriptRoot 'test-times.json') -Raw)
-    $noEntry = @($onDisk | Where-Object { $null -eq $timesJson.PSObject.Properties[$_] })
-    Check ($planned.Count -eq $n -and @($planned | Where-Object { $_ -gt $ceiling }).Count -eq 0) "each of the real folder's $n shards is planned at most $ceiling s ($($planned -join ', ')); files with no entry in scripts/fleet/test-times.json weigh 60 s each; add their measured seconds (a CI run's '-- <name> <n> s' lines): $($noEntry -join ', ')"
+    $noEntry = @($onDisk | Where-Object { -not (Test-Path -LiteralPath (Join-Path $PSScriptRoot "test-times.d\$_.json") -PathType Leaf) })
+    Check ($planned.Count -eq $n -and @($planned | Where-Object { $_ -gt $ceiling }).Count -eq 0) "each of the real folder's $n shards is planned at most $ceiling s ($($planned -join ', ')); tests with no file in scripts/fleet/test-times.d weigh the median; add their measured seconds (a CI run's '-- <name> <n> s' lines): $($noEntry -join ', ')"
     $listed = @([regex]::Matches($plan[0].Out, '(?m)^plan: shard \d (\S+) ') | ForEach-Object { $_.Groups[1].Value } | Sort-Object)
     Check (($listed -join '|') -ceq ($onDisk -join '|') -and @($listed | Select-Object -Unique).Count -eq $listed.Count) "the plan covers the folder's test files, each once ($($listed.Count) planned, $($onDisk.Count) on disk)"
     Check ($plan[0].Out -eq $plan[1].Out) "the plan is the same whichever shard asks"

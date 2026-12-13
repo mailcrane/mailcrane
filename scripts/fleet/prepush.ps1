@@ -129,10 +129,10 @@ if ($workflow.Count -gt 0) {
     if ($LASTEXITCODE -ne 0) { $failed = $true }
 }
 
-# A fleet test the branch adds needs its entry in test-times.json, and the shard plan must fit CI's limit (#2092): CI's
-# fleet job fails otherwise. Only the plan runs, no test. -Shards is the one ci.yml gives run-fleet-tests.ps1 (4 if it
-# can't be read).
-$fleetTests = @($changed | Where-Object { $_ -match '^scripts/fleet/([^/]+\.test|test-[^/]+)\.ps1$' -or $_ -eq 'scripts/fleet/test-times.json' })
+# When the branch changes a fleet test or a time file in test-times.d, the shard plan must fit CI's limit (#2092): CI's
+# fleet job fails otherwise. Only the plan runs, no test. A test with no time file only warns, with the file to add
+# (#2127). -Shards is the one ci.yml gives run-fleet-tests.ps1 (4 if it can't be read).
+$fleetTests = @($changed | Where-Object { $_ -match '^scripts/fleet/(([^/]+\.test|test-[^/]+)\.ps1|test-times\.d/[^/]+\.json)$' })
 if ($fleetTests.Count -gt 0) {
     $shards = 4
     $ciYml = Join-Path $root '.github/workflows/ci.yml'
@@ -140,10 +140,7 @@ if ($fleetTests.Count -gt 0) {
         $m = [regex]::Match((Get-Content -Raw -LiteralPath $ciYml), 'run-fleet-tests\.ps1[^\r\n]*-Shards (\d+)')
         if ($m.Success) { $shards = [int]$m.Groups[1].Value }
     }
-    $newTests = @($fleetTests | Where-Object { $_ -like '*.ps1' } | ForEach-Object { Split-Path -Leaf $_ })
-    # An empty -Files value would be dropped by PowerShell 5.1 on the way to the child, so pass it only when set.
-    $filesArg = @(); if ($newTests.Count -gt 0) { $filesArg = @('-Files', ($newTests -join ',')) }
-    & (Get-Process -Id $PID).Path -NoProfile -ExecutionPolicy Bypass -File (Join-Path $PSScriptRoot 'run-fleet-tests.ps1') -CheckTimes -Dir (Join-Path $root 'scripts/fleet') -Shards $shards @filesArg
+    & (Get-Process -Id $PID).Path -NoProfile -ExecutionPolicy Bypass -File (Join-Path $PSScriptRoot 'run-fleet-tests.ps1') -CheckTimes -Dir (Join-Path $root 'scripts/fleet') -Shards $shards
     if ($LASTEXITCODE -ne 0) { $failed = $true }
 }
 if ($kotlin.Count -eq 0 -and $rust.Count -eq 0) {
