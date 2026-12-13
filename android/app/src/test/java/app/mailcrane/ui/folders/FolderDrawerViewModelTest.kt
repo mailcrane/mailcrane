@@ -66,7 +66,16 @@ private class FakeFolders(
         return messageIds.filter { it in listed[folderId].orEmpty() }
     }
 
-    override suspend fun listThreadMessages(threadId: Long): List<MessageSummary> = threadMessages
+    /** The origin folder each conversation read was asked with (#2150). */
+    val threadOriginsAsked = mutableListOf<Long?>()
+
+    override suspend fun listThreadMessages(
+        threadId: Long,
+        originFolderId: Long?,
+    ): List<MessageSummary> {
+        threadOriginsAsked += originFolderId
+        return threadMessages
+    }
 
     /** The ids `draftToEdit` says are drafts in Drafts (#1043), copies of one there (#1245), and what was asked. */
     var drafts: Set<Long> = emptySet()
@@ -370,6 +379,21 @@ class FolderDrawerViewModelTest {
             val vm = FolderDrawerViewModel(core, ACCOUNT)
             assertEquals(listOf(5L, 6L), vm.idsNow(Origin(INBOX.id, 9, listOf(5L, 20L, 6L)), listOf(5L, 6L)))
             assertTrue("a conversation is read whole, not asked about", core.stillListedAsked.isEmpty())
+        }
+
+    @Test
+    fun aConversationIsReadFromTheFolderItWasOpenedFrom() =
+        runTest {
+            // #2150: a Trash conversation's neighbours are its Trash messages, read as the screen read them; the
+            // Unified Inbox asks with no folder.
+            val trash = folder(8, "Trash", FolderRole.TRASH)
+            val core = FakeFolders(stored = listOf(INBOX, trash))
+            core.threadMessages = listOf(5L, 6L).map(::summaryOf)
+            val vm = FolderDrawerViewModel(core, ACCOUNT)
+            vm.idsNow(Origin(trash.id, 9, listOf(5L, 6L)), listOf(5L))
+            vm.idsNow(Origin(INBOX.id, 9, listOf(5L, 6L)), listOf(5L))
+            vm.idsNow(Origin(UNIFIED_FOLDER_ID, 9, listOf(5L, 6L)), listOf(5L))
+            assertEquals(listOf(trash.id, INBOX.id, null), core.threadOriginsAsked)
         }
 
     // #1043: a draft opens in compose from every entry point, not only from the Drafts folder's list.

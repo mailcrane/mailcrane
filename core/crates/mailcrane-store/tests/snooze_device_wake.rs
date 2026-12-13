@@ -367,7 +367,7 @@ fn a_move_out_of_snoozed_to_trash_leaves_its_thread() -> R {
     let thread = f.store.create_thread(f.account, "Lunch", WAKE)?;
     let m = row(&f.store, f.snoozed, 7, true)?;
     sql(&f)?.execute("UPDATE messages SET thread_id = ?1", [thread.0])?;
-    assert_eq!(ids(&f.store.thread_messages(thread)?), [m]);
+    assert_eq!(ids(&f.store.thread_messages(thread, None)?), [m]);
     let message = [OpMessage {
         message_id: m,
         uid: 7,
@@ -383,7 +383,7 @@ fn a_move_out_of_snoozed_to_trash_leaves_its_thread() -> R {
         )?
         .ok_or("queued")?;
     assert_eq!(ids(&f.store.list_messages(trash, 10, 0)?), [m]);
-    assert!(f.store.thread_messages(thread)?.is_empty());
+    assert!(f.store.thread_messages(thread, None)?.is_empty());
     Ok(())
 }
 

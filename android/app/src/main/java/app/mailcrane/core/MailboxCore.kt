@@ -266,8 +266,15 @@ interface MailboxCore {
         limit: Int,
     ): List<ThreadSummary> = emptyList()
 
-    /** Every message of a conversation across folders, oldest first. */
-    suspend fun listThreadMessages(threadId: Long): List<MessageSummary> = emptyList()
+    /**
+     * Every message of a conversation across folders, oldest first. Opened from a conversation row of a Trash or
+     * Spam folder ([originFolderId], #2150), that folder's messages of it instead, as the row counted them; null
+     * (the Unified Inbox, search) or any other folder reads across folders.
+     */
+    suspend fun listThreadMessages(
+        threadId: Long,
+        originFolderId: Long? = null,
+    ): List<MessageSummary> = emptyList()
 
     /**
      * Which of [messageIds] are still listed in folder [folderId] (null: the Unified Inbox), not moved away,
@@ -627,8 +634,10 @@ class UniffiMailboxCore(
             listThreads(dbPath, folderId, offset.coerceAtLeast(0).toUInt(), limit.coerceAtLeast(0).toUInt())
         }
 
-    override suspend fun listThreadMessages(threadId: Long): List<MessageSummary> =
-        withContext(io) { listThreadMessages(dbPath, threadId) }
+    override suspend fun listThreadMessages(
+        threadId: Long,
+        originFolderId: Long?,
+    ): List<MessageSummary> = withContext(io) { listThreadMessages(dbPath, threadId, originFolderId) }
 
     override suspend fun stillListed(
         folderId: Long?,

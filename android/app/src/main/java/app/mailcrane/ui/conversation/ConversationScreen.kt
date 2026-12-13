@@ -158,13 +158,18 @@ class ConversationViewModel
     constructor(
         private val core: MailboxCore,
         settings: AppSettings,
-        @Assisted private val threadId: Long,
+        @Assisted("thread") private val threadId: Long,
         private val clock: UndoClock,
         private val handOff: UndoHandOff = UndoHandOff(),
+        /** The Trash or Spam folder whose row opened it, whose messages it shows (#2150); null reads across folders. */
+        @Assisted("origin") private val originFolderId: Long? = null,
     ) : ViewModel() {
         @AssistedFactory
         interface Factory {
-            fun create(threadId: Long): ConversationViewModel
+            fun create(
+                @Assisted("thread") threadId: Long,
+                @Assisted("origin") originFolderId: Long?,
+            ): ConversationViewModel
         }
 
         private val _messages = MutableStateFlow<List<MessageSummary>?>(null)
@@ -705,7 +710,7 @@ class ConversationViewModel
          */
         private suspend fun load() {
             try {
-                val read = core.listThreadMessages(threadId)
+                val read = core.listThreadMessages(threadId, originFolderId)
                 // Before the messages, so the screen never shows them with nothing expanded (#1383).
                 if (!expandedAtOpen) {
                     expandedAtOpen = true
@@ -755,6 +760,11 @@ fun ConversationScreen(
     threadId: Long,
     title: String,
     onBack: () -> Unit,
+    /**
+     * The folder whose conversation row opened it (#2150): from Trash or Spam it shows that folder's messages, as
+     * the row counted them. Null from the Unified Inbox.
+     */
+    originFolderId: Long? = null,
     /** Opens message [Long] in the full reader: "Open message" on an expanded message (#1383). */
     onOpenMessage: (Long) -> Unit,
     /** Reply, Reply all or Forward on an expanded message (#1383), as the reader builds it. */
@@ -772,8 +782,9 @@ fun ConversationScreen(
     openMessageIds: Set<Long> = emptySet(),
     viewModel: ConversationViewModel =
         hiltViewModel<ConversationViewModel, ConversationViewModel.Factory>(
-            key = "thread-$threadId",
-            creationCallback = { factory -> factory.create(threadId) },
+            // By origin too: the same conversation opened from another folder shows other messages (#2150).
+            key = if (originFolderId == null) "thread-$threadId" else "thread-$threadId-in-$originFolderId",
+            creationCallback = { factory -> factory.create(threadId, originFolderId) },
         ),
     /**
      * What an expanded message shows under its header (#1383). Null for its body and actions from its own

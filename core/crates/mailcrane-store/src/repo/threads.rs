@@ -359,27 +359,80 @@ impl Store {
     /// included by its hidden row in Snoozed, as its destination lists it
     /// (#1840). A message stored in several folders comes once (see
     /// `one_copy_each` in `repo/messages.rs`).
-    pub fn thread_messages(&self, thread: ThreadId) -> Result<Vec<MessageHeader>, StoreError> {
-        let sql = one_copy_each(
-            &format!(
-                "SELECT m.*, {{RANK}} FROM messages m JOIN folders f ON f.id = m.folder_id \
-                 WHERE m.thread_id = ?1 AND m.deleted = 0 \
-                 AND (m.hidden = 0 OR m.id IN (SELECT id FROM ({woken}))) \
-                 AND COALESCE(f.role, '') NOT IN ('trash', 'spam')",
-                woken = woken_rows(
-                    "w.dest IN (SELECT t.id FROM folders t \
-                     WHERE COALESCE(t.role, '') NOT IN ('trash', 'spam', 'junk'))",
-                    true
+    ///
+    /// Opened from a conversation row of a Trash or Spam folder (`origin`,
+    /// #2150), it is that folder's messages of the thread instead, as the row
+    /// counted them (`listed_in`): its visible rows and the woken ones waiting
+    /// to move back into it. Any other origin, or one that isn't a folder of
+    /// the thread's account (removed by a sync, say), reads as with none, so a
+    /// stale id never empties an open conversation (#785).
+    pub fn thread_messages(
+        &self,
+        thread: ThreadId,
+        origin: Option<FolderId>,
+    ) -> Result<Vec<MessageHeader>, StoreError> {
+        let origin = match origin {
+            Some(folder) => self.trash_or_spam_of_thread(folder, thread)?,
+            None => None,
+        };
+        let sql = match origin {
+            // The origin folder's rows only, so its copies are ranked among
+            // themselves: a copy in the Inbox never takes the place of the
+            // one in Trash.
+            Some(_) => one_copy_each(
+                &format!(
+                    "SELECT m.*, {{RANK}} FROM messages m JOIN folders f ON f.id = m.folder_id \
+                     WHERE m.thread_id = ?1 AND m.deleted = 0 \
+                     AND ((m.folder_id = ?2 AND m.hidden = 0) \
+                       OR m.id IN (SELECT id FROM ({woken})))",
+                    woken = woken_rows("w.dest = ?2", true),
                 ),
+                "ORDER BY m.date, m.id",
             ),
-            "ORDER BY m.date, m.id",
-        );
+            None => one_copy_each(
+                &format!(
+                    "SELECT m.*, {{RANK}} FROM messages m JOIN folders f ON f.id = m.folder_id \
+                     WHERE m.thread_id = ?1 AND m.deleted = 0 \
+                     AND (m.hidden = 0 OR m.id IN (SELECT id FROM ({woken}))) \
+                     AND COALESCE(f.role, '') NOT IN ('trash', 'spam')",
+                    // `spam` is the role a Spam folder is stored with
+                    // (`FolderRole::Spam`); `junk` was never written (#2150).
+                    woken = woken_rows(
+                        "w.dest IN (SELECT t.id FROM folders t \
+                         WHERE COALESCE(t.role, '') NOT IN ('trash', 'spam'))",
+                        true
+                    ),
+                ),
+                "ORDER BY m.date, m.id",
+            ),
+        };
         let mut stmt = self.conn.prepare(&sql)?;
-        let mut rows = stmt.query(params![thread.0])?;
+        let mut rows = match origin {
+            Some(folder) => stmt.query(params![thread.0, folder.0])?,
+            None => stmt.query(params![thread.0])?,
+        };
         let mut out = Vec::new();
         while let Some(r) = rows.next()? {
             out.push(from_row(r)?);
         }
         Ok(out)
+    }
+
+    /// `folder`, when it is a Trash or Spam folder of `thread`'s account
+    /// (#2150); otherwise none.
+    fn trash_or_spam_of_thread(
+        &self,
+        folder: FolderId,
+        thread: ThreadId,
+    ) -> Result<Option<FolderId>, StoreError> {
+        let mut stmt = self.conn.prepare_cached(
+            "SELECT f.id FROM folders f JOIN threads t ON t.account_id = f.account_id \
+             WHERE f.id = ?1 AND t.id = ?2 AND f.role IN ('trash', 'spam')",
+        )?;
+        let mut rows = stmt.query(params![folder.0, thread.0])?;
+        Ok(match rows.next()? {
+            Some(r) => Some(FolderId(r.get(0)?)),
+            None => None,
+        })
     }
 }
