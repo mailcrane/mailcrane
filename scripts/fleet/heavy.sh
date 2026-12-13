@@ -21,6 +21,8 @@ if command -v powershell.exe >/dev/null 2>&1; then
 fi
 
 lock=${XDG_RUNTIME_DIR:-/tmp}/mailcrane-heavy-job.lock
+started_s=$(date +%s)
+started_iso=$(date -u +%Y-%m-%dT%H:%M:%SZ)
 exec 9>"$lock"
 if ! flock -n 9; then
     echo "heavy: waiting for another run"
@@ -37,6 +39,7 @@ case "$1" in
         ;;
 esac
 
+held_s=$(date +%s)
 code=0
 "$@" || code=$?
 
@@ -49,4 +52,54 @@ for arg in "$@"; do
             ;;
     esac
 done
+
+# The heavy-job log (#737), as heavy.ps1 writes it: a class, never the command line; the memory columns stay
+# empty here (no sampler). Written while the flock is still held, so rows never interleave.
+heavy_class() {
+    case "$1" in
+        *gradlew*)
+            case " $* " in
+                *oborazzi*) echo gradle-roborazzi ;;
+                *onnected*|*ndroidTest*) echo gradle-connected ;;
+                *lint*|*etekt*) echo gradle-lint ;;
+                *est*) echo gradle-test ;;
+                *ssemble*|*undle*|*uild*|*ompile*) echo gradle-assemble ;;
+                *) echo other ;;
+            esac ;;
+        cargo|*/cargo)
+            shift
+            while [ "$#" -gt 0 ]; do
+                case "$1" in -*|+*) shift ;; *) break ;; esac
+            done
+            case "${1:-}" in
+                test|nextest|t) echo cargo-test ;;
+                clippy) echo cargo-clippy ;;
+                build|b|check|c|doc|bench|run|r) echo cargo-build ;;
+                xtask) echo cargo-xtask ;;
+                *) echo other ;;
+            esac ;;
+        *) echo other ;;
+    esac
+}
+{
+    log=${MAILCRANE_HEAVY_LOG_FILE:-}
+    if [ -z "$log" ]; then
+        common=$(git -C "$here" rev-parse --path-format=absolute --git-common-dir 2>/dev/null) || common=
+        if [ -n "$common" ]; then log=$(dirname "$common")/.worktrees/heavy-log.csv; fi
+    fi
+    if [ -n "$log" ]; then
+        mkdir -p "$(dirname "$log")"
+        max=${MAILCRANE_HEAVY_LOG_MAX_BYTES:-5242880}
+        if [ -f "$log" ] && [ "$(wc -c <"$log")" -ge "$max" ]; then mv -f "$log" "${log%.csv}.1.csv"; fi
+        if [ ! -f "$log" ]; then
+            echo "started_utc,seat,command_class,queue_wait_s,run_s,exit,peak_java_mb,free_mb_start,free_mb_min,outcome" >"$log"
+        fi
+        end_s=$(date +%s)
+        seat=$(printf %s "${DEV_SYNC_SEAT:-$(basename "$PWD")}" | tr -c 'A-Za-z0-9._\n-' _)
+        outcome=ok
+        if [ "$code" -ne 0 ]; then outcome=failed; fi
+        printf '%s,%s,%s,%s,%s,%s,,,,%s\n' "$started_iso" "$seat" "$(heavy_class "$@")" \
+            "$((held_s - started_s))" "$((end_s - held_s))" "$code" "$outcome" >>"$log"
+    fi
+} || echo "heavy: couldn't write the heavy log row" >&2
 exit "$code"

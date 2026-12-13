@@ -160,6 +160,8 @@ $mutexName2 = "$mutexName-2"
 $lockPaths = @($lockPath, $lockPath2)
 # Job objects and job records (#1673).
 . (Join-Path $PSScriptRoot 'heavy-jobs.ps1')
+# The heavy-job log and its sampler (#737).
+. (Join-Path $PSScriptRoot 'heavy-log.ps1')
 
 function Get-Seat {
     if ($env:DEV_SYNC_SEAT) { return $env:DEV_SYNC_SEAT }
@@ -422,6 +424,13 @@ if ($Command[0] -eq '-Cancel') {
         Stop-GradleDaemons $h
         Remove-LockIfOurs ([int]$h.pid) ([long]$h.pidStart)
         Complete-HeavyJobRecord $lockPath ([int]$h.pid) ([long]$h.pidStart) 'cancelled'
+        # The stopped run can't log itself (#737). Its job record says when it began waiting and when it got the
+        # slot; its lock record's time is the slot's.
+        $jobRec = @(Get-HeavyJobRecords $lockPath | Where-Object { [int]$_.pid -eq [int]$h.pid -and [long]$_.pidStart -eq [long]$h.pidStart }) | Select-Object -First 1
+        $cancelNow = [DateTime]::UtcNow.Ticks
+        $cancelHeld = if ($jobRec -and $jobRec.heldTicks) { [long]$jobRec.heldTicks } else { [long]$h.sinceTicks }
+        $cancelSince = if ($jobRec -and $jobRec.sinceTicks) { [long]$jobRec.sinceTicks } else { $cancelHeld }
+        Add-HeavyLogRow ([DateTime]::new($cancelSince, [DateTimeKind]::Utc)) $h.seat (Get-HeavyCommandClass @("$($h.command)" -split ' ')) (($cancelHeld - $cancelSince) / 1e7) (($cancelNow - $cancelHeld) / 1e7) $null $null $null $null 'cancelled' $mutexName
         Write-Host "heavy: cancelled $(Format-Holder $h); the mutex is free."
     }
     exit $code
@@ -531,6 +540,23 @@ if ($env:MAILCRANE_HEAVY_PARENT -ne "$myParent") {
 # The wrapped command must not inherit the marker.
 Remove-Item Env:\MAILCRANE_HEAVY_PARENT -ErrorAction SilentlyContinue
 
+# The heavy-job log (#737): one row when this run ends, whatever the way. $logHeldAt is when it got its slot.
+$logStarted = [DateTime]::UtcNow
+$logHeldAt = $null
+$logSampler = $null
+$logWritten = $false
+function Write-LogRow([string] $Outcome, $ExitCode) {
+    if ($script:logWritten) { return }
+    $script:logWritten = $true
+    $now = [DateTime]::UtcNow
+    $seen = Stop-HeavySampler $script:logSampler
+    $script:logSampler = $null
+    $held = $script:logHeldAt
+    $wait = if ($held) { ($held - $script:logStarted).TotalSeconds } else { ($now - $script:logStarted).TotalSeconds }
+    $ran = if ($held) { ($now - $held).TotalSeconds } else { 0 }
+    Add-HeavyLogRow $script:logStarted (Get-Seat) (Get-HeavyCommandClass $Command) $wait $ran $ExitCode $seen.peak $seen.freeStart $seen.freeMin $Outcome $mutexName
+}
+
 # A first -Priority (#2020) is dropped here, checked once the command is known.
 $priorityAsked = $false
 if ($Command[0] -eq '-Priority') {
@@ -596,6 +622,7 @@ if (-not $isSweep) {
     }
     if ($diskGB -ge 0 -and $diskGB -lt $minDiskGB) {
         Write-Host ("heavy: disk: {0:N1} GB free (under {1} GB), run disk-sweep: heavy.ps1 powershell -NoProfile -File scripts/fleet/disk-sweep.ps1 -Apply" -f $diskGB, $minDiskGB)
+        Write-LogRow 'refused' 3
         exit 3
     }
 }
@@ -696,6 +723,7 @@ if (-not $isSweep -and $isStress) {
     })
     if ($queued.Count -gt 0) {
         Write-Host "heavy: stress run refused: $($queued[0].seat) has a job waiting for a slot ($($queued[0].command)); try again when it has run."
+        Write-LogRow 'refused' 4
         exit 4
     }
 }
@@ -740,6 +768,7 @@ function Get-StrictFreeMB {
 function Exit-Busy([string] $Why) {
     Write-Host "heavy: busy: $Why; waited $([int]$maxWait) s, try later."
     $script:code = 3
+    Write-LogRow $(if ($Why -like 'memory*') { 'memory-gate' } else { 'timed-out-waiting' }) 3
     exit 3
 }
 
@@ -781,6 +810,7 @@ function Wait-ForMemory {
                 Write-Refusal $free
                 Write-Host ("heavy: not enough memory for a local build ({0:N1} GB available, needs {1:N1}): push and let CI compile (rule 99)." -f ($free / 1024), ($minFree / 1024))
                 $script:code = 3
+                Write-LogRow 'memory-gate' 3
                 exit 3
             }
         }
@@ -1032,7 +1062,7 @@ function Write-JobRecord($EndedTicks = $null, $ExitCode = $null) {
             target = $jobTarget; sinceTicks = $script:jobSince; endedTicks = $EndedTicks; exit = $ExitCode
             # Whether this run waits for a slot (false once it holds one, and at its end, a server's too) and
             # whether it is a stress run, from its whole command line (#2013).
-            stress = [bool]$script:isStress; waiting = ($null -eq $EndedTicks -and $script:jobWaiting)
+            heldTicks = $script:jobHeldTicks; stress = [bool]$script:isStress; waiting = ($null -eq $EndedTicks -and $script:jobWaiting)
         } | ConvertTo-Json -Compress | Set-Content -Encoding utf8 -LiteralPath $jobRecordPath -ErrorAction Stop
     } catch {}
 }
@@ -1255,6 +1285,11 @@ try {
 
     # It holds a slot now: no longer waiting ahead of anyone (#2020).
     Remove-PriorityMarker
+    # From here the run is timed and sampled for the log (#737); the job record says when it got the slot.
+    $logHeldAt = [DateTime]::UtcNow
+    $script:jobHeldTicks = $logHeldAt.Ticks
+    Write-JobRecord
+    $logSampler = Start-HeavySampler $PID
 
     # Another run may have started restarting the shared server after this run's probe and before it
     # took its slot (that run's slot check didn't see it): its compile requests would be dropped, so it
@@ -1314,6 +1349,8 @@ try {
 } finally {
     Remove-PriorityMarker
     Remove-LockIfOurs $PID $myStart
+    # Before the slot is let go, so only the holder writes while it holds it (#737).
+    Write-LogRow $(if ($code -eq 0) { 'ok' } else { 'failed' }) $code
     Release-Slots
     $mutex1.Dispose()
     $mutex2.Dispose()

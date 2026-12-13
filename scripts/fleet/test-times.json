@@ -21,6 +21,7 @@
   "fleet-sections.test.ps1": 2,
   "gh-call.test.ps1": 12,
   "heavy-jobs.test.ps1": 15,
+  "heavy-log.test.ps1": 45,
   "heavy-priority.test.ps1": 101,
   "heavy-refusals.test.ps1": 4,
   "heavy-sccache.test.ps1": 69,

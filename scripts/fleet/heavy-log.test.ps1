@@ -1,0 +1,150 @@
+<#
+.SYNOPSIS
+Tests the heavy-job log (#737): heavy.ps1 appends one row to the log when a run ends, whatever the way it ends.
+
+.DESCRIPTION
+Private mutex, lock file and log, short sleeps, never a real build. Each outcome (ok, failed, timed-out-waiting,
+memory-gate, refused, cancelled) gives one row; the row holds a class and no command line; the peak and free
+memory come from the sampler (its readings set by files); the file rotates at its limit. Exits 1 on the first
+failure.
+#>
+$ErrorActionPreference = 'Stop'
+$here = Split-Path -Parent $MyInvocation.MyCommand.Path
+$heavy = Join-Path $here 'heavy.ps1'
+. (Join-Path $here 'heavy-log.ps1')
+$failed = $false
+$tmp = [IO.Path]::GetTempPath()
+$env:MAILCRANE_HEAVY_MUTEX = "Global\mailcrane-heavy-log-test-$PID"
+$env:MAILCRANE_HEAVY_LOCK_FILE = Join-Path $tmp "heavy-log-test-$PID.lock"
+$env:MAILCRANE_HEAVY_WATCH_SECONDS = '1'
+$env:MAILCRANE_HEAVY_REFUSALS_FILE = Join-Path $tmp "heavy-log-test-refusals-$PID.csv"
+$logFile = Join-Path $tmp "heavy-log-test-$PID.csv"
+$rotated = Join-Path $tmp "heavy-log-test-$PID.1.csv"
+$env:MAILCRANE_HEAVY_LOG_FILE = $logFile
+$plenty = Join-Path $tmp "heavy-log-test-plenty-$PID.txt"
+$javaFile = Join-Path $tmp "heavy-log-test-java-$PID.txt"
+'65536' | Set-Content $plenty
+'1234.5' | Set-Content $javaFile
+$env:MAILCRANE_HEAVY_FREE_MB_FILE = $plenty
+$env:MAILCRANE_HEAVY_JAVA_MB_FILE = $javaFile
+$env:MAILCRANE_HEAVY_FREE_DISK_GB = '500'
+$env:MAILCRANE_HEAVY_POLL_SECONDS = '1'
+$env:MAILCRANE_HEAVY_MEMORY_POLL_SECONDS = '1'
+$env:MAILCRANE_HEAVY_SAMPLE_SECONDS = '0.2'
+$env:DEV_SYNC_SEAT = 'log-seat'
+function Check([bool]$ok, [string]$what, [string]$detail) {
+    if ($ok) { Write-Host "ok   $what" } else { Write-Host "FAIL $what"; if ($detail) { Write-Host $detail }; $script:failed = $true }
+}
+function Get-Rows {
+    if (-not (Test-Path $logFile)) { return @() }
+    return @(Get-Content $logFile | Select-Object -Skip 1 | Where-Object { $_ } | ForEach-Object {
+        $f = $_ -split ','
+        [pscustomobject]@{ started = $f[0]; seat = $f[1]; cls = $f[2]; wait = $f[3]; run = $f[4]; exit = $f[5]; peak = $f[6]; free0 = $f[7]; freeMin = $f[8]; outcome = $f[9]; n = $f.Count }
+    })
+}
+function Reset-Log { Remove-Item -Force $logFile, $rotated -ErrorAction SilentlyContinue }
+function Invoke-Heavy([string[]] $Wrapped) {
+    $out = (& powershell.exe -NoProfile -ExecutionPolicy Bypass -File $heavy @Wrapped) -join "`n"
+    return [pscustomobject]@{ Code = $LASTEXITCODE; Out = $out }
+}
+function Start-Heavy([string[]] $Wrapped) {
+    $p = Start-Process powershell.exe -PassThru -WindowStyle Hidden -ArgumentList (@('-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', $heavy) + $Wrapped)
+    $null = $p.Handle
+    return $p
+}
+function Wait-Holder {
+    $until = (Get-Date).AddSeconds(30)
+    while (-not (Test-Path $env:MAILCRANE_HEAVY_LOCK_FILE) -and (Get-Date) -lt $until) { Start-Sleep -Milliseconds 200 }
+}
+
+# 1. The class of a command, never its command line.
+$cases = @(
+    @{ w = @('cargo', 'test', '-p', 'core'); c = 'cargo-test' }
+    @{ w = @('cargo', '+nightly', 'clippy', '--all'); c = 'cargo-clippy' }
+    @{ w = @('cargo', 'check', '-p', 'core'); c = 'cargo-build' }
+    @{ w = @('cargo.exe', 'xtask', 'ci', '--strict'); c = 'cargo-xtask' }
+    @{ w = @('./gradlew', ':app:testDebugUnitTest'); c = 'gradle-test' }
+    @{ w = @('./gradlew', ':app:assembleDebug'); c = 'gradle-assemble' }
+    @{ w = @('./gradlew', ':app:lintDebug'); c = 'gradle-lint' }
+    @{ w = @('./gradlew', ':app:verifyRoborazziDebug'); c = 'gradle-roborazzi' }
+    @{ w = @('./gradlew', ':app:connectedDebugAndroidTest'); c = 'gradle-connected' }
+    @{ w = @('powershell', '-Command', 'exit 0'); c = 'other' }
+)
+foreach ($case in $cases) {
+    $got = Get-HeavyCommandClass $case.w
+    Check ($got -eq $case.c) "$($case.w -join ' ') is $($case.c) (got $got)"
+}
+
+# 2. A run that succeeds: one row, a header, the class, the exit, the readings the sampler took.
+Reset-Log
+$r = Invoke-Heavy @('powershell.exe', '-NoProfile', '-Command', 'Start-Sleep -Seconds 1; Write-Output SECRET-ARG-737; exit 0')
+$rows = @(Get-Rows)
+$header = if (Test-Path $logFile) { (Get-Content $logFile -TotalCount 1) } else { '' }
+Check ($r.Code -eq 0 -and $rows.Count -eq 1) "a successful run writes one row (exit $($r.Code), $($rows.Count) rows)" $r.Out
+Check ($header -eq 'started_utc,seat,command_class,queue_wait_s,run_s,exit,peak_java_mb,free_mb_start,free_mb_min,outcome') "the file starts with the header ($header)"
+if ($rows.Count -eq 1) {
+    $row = $rows[0]
+    Check ($row.outcome -eq 'ok' -and $row.exit -eq '0' -and $row.seat -eq 'log-seat' -and $row.cls -eq 'other' -and $row.n -eq 10) "the row says ok, exit 0, the seat and a class ($($rows[0] | ConvertTo-Json -Compress))"
+    Check ($row.started -match '^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\dZ$') "the time is ISO 8601 UTC ($($row.started))"
+    Check ([double]::Parse($row.run, [Globalization.CultureInfo]::InvariantCulture) -ge 1) "run_s covers the command ($($row.run))"
+    Check ($row.peak -eq '1234.5') "peak_java_mb is the highest sample ($($row.peak))"
+    Check ($row.free0 -eq '65536' -and $row.freeMin -eq '65536') "free_mb_start and free_mb_min come from the samples ($($row.free0), $($row.freeMin))"
+    Check ($row.wait -match '^\d+(\.\d)?$' -and $row.run -match '^\d+(\.\d)?$') "numbers use a dot as decimal separator ($($row.wait), $($row.run))"
+}
+Check (-not ((Get-Content -Raw $logFile) -match 'SECRET-ARG-737|Start-Sleep|-Command')) 'the log holds no command line or argument'
+
+# 3. A run that fails.
+$r = Invoke-Heavy @('powershell.exe', '-NoProfile', '-Command', 'exit 7')
+$rows = @(Get-Rows)
+Check ($r.Code -eq 7 -and $rows.Count -eq 2 -and $rows[1].outcome -eq 'failed' -and $rows[1].exit -eq '7') "a failing run adds a row: failed, exit 7 (exit $($r.Code), $($rows.Count) rows)"
+
+# 4. A run refused for memory at once.
+'100' | Set-Content $plenty
+$r = Invoke-Heavy @('powershell.exe', '-NoProfile', '-Command', 'exit 0')
+'65536' | Set-Content $plenty
+$rows = @(Get-Rows)
+Check ($r.Code -eq 3 -and $rows.Count -eq 3 -and $rows[2].outcome -eq 'memory-gate' -and $rows[2].run -eq '0') "a refusal for memory adds a memory-gate row (exit $($r.Code), $($rows.Count) rows)" $r.Out
+
+# 5. A disk refusal.
+$env:MAILCRANE_HEAVY_FREE_DISK_GB = '2'
+$r = Invoke-Heavy @('powershell.exe', '-NoProfile', '-Command', 'exit 0')
+$env:MAILCRANE_HEAVY_FREE_DISK_GB = '500'
+$rows = @(Get-Rows)
+Check ($r.Code -eq 3 -and $rows.Count -eq 4 -and $rows[3].outcome -eq 'refused') "a refusal for disk adds a refused row (exit $($r.Code), $($rows.Count) rows)" $r.Out
+
+# 6. A waiter that gives up writes its own row, and the holder's cancel writes one for the run it stops.
+$holder = Start-Heavy @('powershell.exe', '-NoProfile', '-Command', 'Start-Sleep -Seconds 60')
+Wait-Holder
+Start-Sleep -Seconds 1
+$env:MAILCRANE_HEAVY_MAX_WAIT_SECONDS = '2'
+$r = Invoke-Heavy @('powershell.exe', '-NoProfile', '-Command', 'exit 0')
+Remove-Item Env:\MAILCRANE_HEAVY_MAX_WAIT_SECONDS
+$rows = @(Get-Rows)
+Check ($r.Code -eq 3 -and $rows.Count -eq 5 -and $rows[4].outcome -eq 'timed-out-waiting' -and $rows[4].run -eq '0' -and [double]::Parse($rows[4].wait, [Globalization.CultureInfo]::InvariantCulture) -ge 2) "a waiter that times out writes a timed-out-waiting row with its wait (exit $($r.Code), $($rows.Count) rows)" $r.Out
+& powershell.exe -NoProfile -ExecutionPolicy Bypass -File $heavy -Cancel | Out-Null
+$rows = @(Get-Rows)
+Check ($rows.Count -eq 6 -and $rows[5].outcome -eq 'cancelled' -and $rows[5].seat -eq 'log-seat') "-Cancel writes a cancelled row for the run it stops ($($rows.Count) rows)"
+if ($rows.Count -eq 6) { Check ([double]::Parse($rows[5].run, [Globalization.CultureInfo]::InvariantCulture) -ge 1) "the cancelled row's run_s counts from taking the slot ($($rows[5].run))" }
+if (-not $holder.HasExited) { Stop-Process -Id $holder.Id -Force -ErrorAction SilentlyContinue }
+
+# 7. Two runs at once: whole rows, one each.
+Reset-Log
+$a = Start-Heavy @('powershell.exe', '-NoProfile', '-Command', 'Start-Sleep -Seconds 1')
+$b = Start-Heavy @('powershell.exe', '-NoProfile', '-Command', 'Start-Sleep -Seconds 1')
+$a.WaitForExit(60000) | Out-Null
+$b.WaitForExit(60000) | Out-Null
+$rows = @(Get-Rows)
+Check ($rows.Count -eq 2 -and @($rows | Where-Object { $_.n -eq 10 -and $_.outcome -eq 'ok' }).Count -eq 2) "two runs at once leave two whole rows ($($rows.Count) rows)"
+
+# 8. The file moves to heavy-log.1.csv at its limit, and a new one starts with the header.
+$env:MAILCRANE_HEAVY_LOG_MAX_BYTES = '100'
+$r = Invoke-Heavy @('powershell.exe', '-NoProfile', '-Command', 'exit 0')
+Remove-Item Env:\MAILCRANE_HEAVY_LOG_MAX_BYTES
+$rows = @(Get-Rows)
+Check ((Test-Path $rotated) -and $rows.Count -eq 1 -and (Get-Content $logFile -TotalCount 1) -match '^started_utc') 'at its limit the log is rotated and a new one starts with the header'
+
+Remove-Item Env:\MAILCRANE_HEAVY_MUTEX, Env:\MAILCRANE_HEAVY_LOCK_FILE, Env:\MAILCRANE_HEAVY_WATCH_SECONDS, Env:\MAILCRANE_HEAVY_REFUSALS_FILE, Env:\MAILCRANE_HEAVY_LOG_FILE, Env:\MAILCRANE_HEAVY_FREE_MB_FILE, Env:\MAILCRANE_HEAVY_JAVA_MB_FILE, Env:\MAILCRANE_HEAVY_FREE_DISK_GB, Env:\MAILCRANE_HEAVY_POLL_SECONDS, Env:\MAILCRANE_HEAVY_MEMORY_POLL_SECONDS, Env:\MAILCRANE_HEAVY_SAMPLE_SECONDS, Env:\DEV_SYNC_SEAT -ErrorAction SilentlyContinue
+Remove-Item -Force $logFile, $rotated, $plenty, $javaFile -ErrorAction SilentlyContinue
+if ($failed) { exit 1 }
+Write-Host 'all heavy-log tests passed'
+exit 0
