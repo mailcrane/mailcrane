@@ -99,8 +99,9 @@ pub struct Draft {
 
 /// Where a draft's unfinished uploads began (#2205): an APPEND whose OK was
 /// lost may have stored its copy, so a copy with the draft's Message-ID at or
-/// above `first_uidnext` (same folder, same UIDVALIDITY) is this install's own.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+/// above `first_uidnext` (same folder, same UIDVALIDITY) whose content hashes
+/// to one of `hashes` is this install's own.
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DraftUploadFloor {
     pub folder: FolderId,
     pub uidvalidity: u32,
@@ -109,6 +110,23 @@ pub struct DraftUploadFloor {
     /// UIDNEXT before the newest try, which sent `version`.
     pub uidnext: u32,
     pub version: i64,
+    /// SHA-256 of each message the tries sent, the newest last.
+    pub hashes: Vec<[u8; 32]>,
+}
+
+/// How many tries' hashes a floor keeps; an older try's copy becomes a
+/// conflict draft, as another client's would.
+const UPLOAD_HASHES_KEPT: usize = 16;
+
+fn hashes_blob(hashes: &[[u8; 32]]) -> Vec<u8> {
+    let skip = hashes.len().saturating_sub(UPLOAD_HASHES_KEPT);
+    hashes.iter().skip(skip).flatten().copied().collect()
+}
+
+fn hashes_from(blob: &[u8]) -> Vec<[u8; 32]> {
+    blob.chunks_exact(32)
+        .filter_map(|c| <[u8; 32]>::try_from(c).ok())
+        .collect()
 }
 
 /// The floor of a draft deleted with an upload unfinished (#2205): its copies
@@ -121,6 +139,8 @@ pub struct DraftUploadLeftover {
     pub first_uidnext: u32,
     /// Without angle brackets.
     pub message_id_header: String,
+    /// As [`DraftUploadFloor::hashes`].
+    pub hashes: Vec<[u8; 32]>,
 }
 
 /// Recipient entries one per line; CR and LF inside an entry become spaces.
@@ -906,7 +926,7 @@ impl Store {
             "UPDATE drafts SET server_folder_id = ?2, server_uid = ?3, attempts = 0, \
              dirty = CASE WHEN version = ?4 THEN 0 ELSE dirty END, \
              upload_folder_id = NULL, upload_uidvalidity = NULL, upload_first_uidnext = NULL, \
-             upload_uidnext = NULL, upload_version = NULL WHERE id = ?1",
+             upload_uidnext = NULL, upload_version = NULL, upload_hashes = NULL WHERE id = ?1",
             params![id.0, folder.0, uid, version],
         )?;
         Ok(())
@@ -919,7 +939,7 @@ impl Store {
             .conn
             .query_row(
                 "SELECT upload_folder_id, upload_uidvalidity, upload_first_uidnext, \
-                 upload_uidnext, upload_version FROM drafts WHERE id = ?1",
+                 upload_uidnext, upload_version, upload_hashes FROM drafts WHERE id = ?1",
                 params![id.0],
                 |r| {
                     Ok((
@@ -928,11 +948,13 @@ impl Store {
                         r.get::<_, Option<i64>>(2)?,
                         r.get::<_, Option<i64>>(3)?,
                         r.get::<_, Option<i64>>(4)?,
+                        r.get::<_, Option<Vec<u8>>>(5)?,
                     ))
                 },
             )
             .optional()?;
-        let Some((Some(folder), Some(validity), Some(first), Some(next), Some(version))) = row
+        let Some((Some(folder), Some(validity), Some(first), Some(next), Some(version), blob)) =
+            row
         else {
             return Ok(None);
         };
@@ -942,6 +964,7 @@ impl Store {
             first_uidnext: narrow(first, "upload_first_uidnext")?,
             uidnext: narrow(next, "upload_uidnext")?,
             version,
+            hashes: hashes_from(&blob.unwrap_or_default()),
         }))
     }
 
@@ -953,7 +976,7 @@ impl Store {
         account: AccountId,
     ) -> Result<Vec<DraftUploadLeftover>, StoreError> {
         let mut stmt = self.conn.prepare(
-            "SELECT id, folder_id, uidvalidity, first_uidnext, message_id_header \
+            "SELECT id, folder_id, uidvalidity, first_uidnext, message_id_header, hashes \
              FROM draft_upload_leftovers WHERE account_id = ?1 ORDER BY id",
         )?;
         let mut rows = stmt.query(params![account.0])?;
@@ -965,6 +988,7 @@ impl Store {
                 uidvalidity: narrow(r.get(2)?, "uidvalidity")?,
                 first_uidnext: narrow(r.get(3)?, "first_uidnext")?,
                 message_id_header: r.get(4)?,
+                hashes: hashes_from(&r.get::<_, Vec<u8>>(5)?),
             });
         }
         Ok(out)
@@ -990,14 +1014,16 @@ impl Store {
     ) -> Result<(), StoreError> {
         self.conn.execute(
             "UPDATE drafts SET upload_folder_id = ?2, upload_uidvalidity = ?3, \
-             upload_first_uidnext = ?4, upload_uidnext = ?5, upload_version = ?6 WHERE id = ?1",
+             upload_first_uidnext = ?4, upload_uidnext = ?5, upload_version = ?6, \
+             upload_hashes = ?7 WHERE id = ?1",
             params![
                 id.0,
                 floor.map(|f| f.folder.0),
                 floor.map(|f| f.uidvalidity),
                 floor.map(|f| f.first_uidnext),
                 floor.map(|f| f.uidnext),
-                floor.map(|f| f.version)
+                floor.map(|f| f.version),
+                floor.map(|f| hashes_blob(&f.hashes))
             ],
         )?;
         Ok(())

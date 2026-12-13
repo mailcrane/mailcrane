@@ -177,6 +177,7 @@ fn an_old_database_asks_and_requests_nothing() -> R {
          ALTER TABLE drafts DROP COLUMN upload_first_uidnext;
          ALTER TABLE drafts DROP COLUMN upload_uidnext;
          ALTER TABLE drafts DROP COLUMN upload_version;
+         ALTER TABLE drafts DROP COLUMN upload_hashes;
          ALTER TABLE pending_ops DROP COLUMN target_uidnext;
          ALTER TABLE pending_ops DROP COLUMN target_uidvalidity;
          ALTER TABLE autocrypt_peers DROP COLUMN previous_fingerprint;

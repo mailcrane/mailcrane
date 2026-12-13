@@ -1307,6 +1307,102 @@ async fn a_lost_append_ok_on_an_edit_leaves_one_copy_and_no_conflict() {
     }
 }
 
+/// Another device saves the same draft (same Message-ID) as its own copy.
+async fn append_theirs(imap: &FakeImap, store: &Store, id: DraftId) {
+    let draft = store.get_draft(id).expect("read").expect("kept");
+    let theirs = format!(
+        "From: alice@example.org\r\nTo: dan@example.org\r\nSubject: Plans\r\nMessage-ID: <{}>\r\n\r\nTheirs\r\n",
+        draft.message_id_header
+    );
+    imap.mailbox()
+        .append("Drafts", theirs.into_bytes(), vec!["\\Draft".into()])
+        .await
+        .expect("appended");
+}
+
+#[tokio::test]
+async fn another_devices_copy_above_the_floor_stays_a_conflict() {
+    // #2205 review: a copy above the floor that this install didn't send is
+    // neither adopted nor deleted as a leftover.
+    for quirks in [vec![], vec![Quirk::NoUidplus]] {
+        let imap = fake(&quirks, true).await;
+        let store = Store::open_in_memory().expect("store");
+        let account = setup(&imap, &store).await;
+        let id = save_draft(&store, account, None, &fields("Version one"), NOW).expect("saved");
+        assert_eq!(upload(&imap, &store, account, NOW).await.uploaded, 1);
+        save_draft(&store, account, Some(id), &fields("Version two"), NOW + 5).expect("saved");
+        upload_losing_the_append_ok(&imap, &store, account, NOW + 5).await;
+        append_theirs(&imap, &store, id).await;
+
+        let report = upload(&imap, &store, account, LATER).await;
+        assert_eq!((report.uploaded, report.conflicts), (1, 1), "{quirks:?}");
+        let live = live_drafts(&imap).await;
+        assert_eq!(live.len(), 2, "{quirks:?}: {live:?}");
+        assert!(live.iter().any(|(_, t)| t.contains("Theirs")), "{quirks:?}");
+        let mine: Vec<_> = live
+            .iter()
+            .filter(|(_, t)| t.contains("Version two"))
+            .collect();
+        assert_eq!(mine.len(), 1, "{quirks:?}: one copy of ours");
+        let draft = store.get_draft(id).expect("read").expect("kept");
+        assert_eq!(draft.server_uid, Some(mine[0].0), "{quirks:?}");
+        let drafts = store.list_drafts(account).expect("list");
+        assert_eq!(
+            drafts.iter().filter(|d| d.is_conflict).count(),
+            1,
+            "{quirks:?}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn another_devices_copy_outlives_a_deleted_drafts_leftover() {
+    let imap = fake(&[], true).await;
+    let store = Store::open_in_memory().expect("store");
+    let account = setup(&imap, &store).await;
+    let id = save_draft(&store, account, None, &fields("Mine"), NOW).expect("saved");
+    upload_losing_the_append_ok(&imap, &store, account, NOW).await;
+    append_theirs(&imap, &store, id).await;
+    store.delete_draft(id).expect("deleted");
+
+    upload(&imap, &store, account, LATER).await;
+    let live = live_drafts(&imap).await;
+    assert_eq!(live.len(), 1, "{live:?}");
+    assert!(live[0].1.contains("Theirs"), "only our leftover goes");
+}
+
+#[tokio::test]
+async fn a_leftover_flagged_deleted_is_not_taken_as_the_upload() {
+    // #2205 review: without UID EXPUNGE a copy this code flagged stays until
+    // someone expunges; adopting it would leave the draft with no copy.
+    let imap = fake(&[Quirk::NoUidplus], true).await;
+    let store = Store::open_in_memory().expect("store");
+    let account = setup(&imap, &store).await;
+    let id = save_draft(&store, account, None, &fields("Version one"), NOW).expect("saved");
+    assert_eq!(upload(&imap, &store, account, NOW).await.uploaded, 1);
+    save_draft(&store, account, Some(id), &fields("Version two"), NOW + 5).expect("saved");
+    upload_losing_the_append_ok(&imap, &store, account, NOW + 5).await;
+    let flagged = live_drafts(&imap)
+        .await
+        .into_iter()
+        .find(|(_, t)| t.contains("Version two"))
+        .map(|(uid, _)| uid)
+        .expect("the lost OK's copy");
+    imap.mailbox()
+        .store_flag("Drafts", |uid| uid == flagged, "\\Deleted", true)
+        .await;
+
+    let report = upload(&imap, &store, account, LATER).await;
+    assert_eq!((report.uploaded, report.conflicts), (1, 0));
+    let live = live_drafts(&imap).await;
+    assert_eq!(live.len(), 1, "{live:?}");
+    assert!(live[0].1.contains("Version two"));
+    assert_ne!(live[0].0, flagged, "appended again");
+    let draft = store.get_draft(id).expect("read").expect("kept");
+    assert_eq!(draft.server_uid, Some(live[0].0));
+    assert!(!draft.dirty);
+}
+
 #[tokio::test]
 async fn a_lost_append_ok_on_a_new_draft_is_adopted_not_appended_again() {
     for quirks in [vec![], vec![Quirk::NoUidplus]] {

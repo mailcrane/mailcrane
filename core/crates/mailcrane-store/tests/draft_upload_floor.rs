@@ -55,6 +55,7 @@ fn floor(folder: FolderId, version: i64) -> DraftUploadFloor {
         first_uidnext: 40,
         uidnext: u32::MAX,
         version,
+        hashes: vec![[1; 32], [2; 32]],
     }
 }
 
@@ -65,7 +66,7 @@ fn the_floor_round_trips_survives_an_edit_and_an_upload_clears_it() -> R {
     assert_eq!(store.draft_upload_floor(id)?, None, "none on a new draft");
     let written = floor(drafts, 1);
     store.set_draft_upload_floor(id, Some(&written))?;
-    assert_eq!(store.draft_upload_floor(id)?, Some(written));
+    assert_eq!(store.draft_upload_floor(id)?, Some(written.clone()));
     store.set_draft_upload_floor(id, None)?;
     assert_eq!(
         store.draft_upload_floor(id)?,
@@ -77,7 +78,7 @@ fn the_floor_round_trips_survives_an_edit_and_an_upload_clears_it() -> R {
     store.update_draft(id, &fields("Two"), NOW + 1)?;
     assert_eq!(
         store.draft_upload_floor(id)?,
-        Some(written),
+        Some(written.clone()),
         "an edit keeps it: the older version's leftover is still ours"
     );
 
@@ -105,8 +106,21 @@ fn a_draft_deleted_with_an_upload_unfinished_leaves_its_floor() -> R {
     assert_eq!(left[0].uidvalidity, u32::MAX);
     assert_eq!(left[0].first_uidnext, 40);
     assert_eq!(left[0].message_id_header, "a@example.org");
+    assert_eq!(left[0].hashes, vec![[1; 32], [2; 32]]);
     store.forget_draft_upload_leftover(left[0].id)?;
     assert!(store.draft_upload_leftovers(account)?.is_empty());
+    Ok(())
+}
+
+#[test]
+fn a_floor_keeps_only_the_newest_hashes() -> R {
+    let (store, account, drafts) = fixture()?;
+    let id = store.create_draft(account, &fields("One"), "a@example.org", NOW)?;
+    let mut many = floor(drafts, 1);
+    many.hashes = (0..20u8).map(|n| [n; 32]).collect();
+    store.set_draft_upload_floor(id, Some(&many))?;
+    let kept = store.draft_upload_floor(id)?.map(|f| f.hashes);
+    assert_eq!(kept, Some((4..20u8).map(|n| [n; 32]).collect()));
     Ok(())
 }
 
