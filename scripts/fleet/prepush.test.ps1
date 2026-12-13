@@ -40,7 +40,18 @@ try {
     $sha = (git rev-parse HEAD).Trim()
     $out = (& powershell -NoProfile -ExecutionPolicy Bypass -File $script -Base $sha) -join "`n"
     Check ($LASTEXITCODE -eq 0 -and $out -match 'prepush: no Kotlin or Rust changes against') "a base given as a SHA that exists: no changes, exit 0 (got $LASTEXITCODE):`n$out"
-} finally {
+
+    # The POSIX twin, prepush.sh, has the same gap (#1289): run with Git's own sh, skipped when there is none.
+    $sh = Join-Path (Split-Path (Split-Path (Get-Command git).Source -Parent) -Parent) 'bin\sh.exe'
+    if (Test-Path -LiteralPath $sh) {
+        $shScript = (Join-Path $PSScriptRoot 'prepush.sh') -replace '\\', '/'
+        $out = (& $sh $shScript origin/main 2>&1 | ForEach-Object { "$_" }) -join "`n"
+        Check ($LASTEXITCODE -eq 2 -and $out -match 'prepush: no merge base with origin/main; fetch it \(git fetch origin main\) and run again') "prepush.sh, no origin/main: exit 2 with the fetch message, never 0 (got $LASTEXITCODE):`n$out"
+        $out = (& $sh $shScript $sha 2>&1 | ForEach-Object { "$_" }) -join "`n"
+        Check ($LASTEXITCODE -eq 0 -and $out -match 'no Kotlin or Rust changes') "prepush.sh, a base that exists: exit 0 (got $LASTEXITCODE):`n$out"
+    } else {
+        Write-Host "skip: no sh.exe next to git ($sh), so prepush.sh isn't run"
+    }} finally {
     Pop-Location
     if ($null -eq $savedForce) { Remove-Item Env:MAILCRANE_PREPUSH_FORCE -ErrorAction SilentlyContinue } else { $env:MAILCRANE_PREPUSH_FORCE = $savedForce }
     Remove-Item -Recurse -Force -LiteralPath $dir -ErrorAction SilentlyContinue

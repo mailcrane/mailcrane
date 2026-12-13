@@ -78,8 +78,14 @@ cd "$root"
 
 # The branch's changes against the base, plus anything not committed yet:
 # changed files and new files git doesn't track yet (#596).
+# A failed diff (no merge base: a shallow clone, a stale or missing origin/main) would leave an empty list and
+# pass the push unchecked, so it stops here (#1289). It runs on its own: in the pipeline below set -e can't see it.
+since_base=$(git diff --name-only --diff-filter=ACMR "$base"...HEAD 2>/dev/null) || {
+    echo "prepush: no merge base with $base; fetch it (git fetch origin main) and run again"
+    exit 2
+}
 changed=$( {
-    git diff --name-only --diff-filter=ACMR "$base"...HEAD
+    printf '%s\n' "$since_base"
     git diff --name-only --diff-filter=ACMR HEAD
     git ls-files --others --exclude-standard
 } | sort -u)
