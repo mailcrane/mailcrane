@@ -17,10 +17,10 @@ tags: [fixtures]
 - extendedWaitUntil:
     notVisible: ".*Lunch on Friday.*"
     timeout: 10000
-# Open Trash from the folder drawer. Its row reads "Trash", or "Trash, 1 unread"
-# when the moved messages are unread.
+# Open Trash from the folder drawer. Its row reads "Trash", or "Trash, 2 unread"
+# with the name in bidi isolate marks when the moved messages are unread.
 - tapOn: "Open folders"
-- tapOn: "Trash(, .*)?"
+- tapOn: ".*Trash.*"
 - extendedWaitUntil:
     visible: ".*Lunch on Friday.*"
     timeout: 30000
