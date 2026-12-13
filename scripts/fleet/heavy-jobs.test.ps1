@@ -5,12 +5,19 @@ exited (which `taskkill /T` never found), the watchdog stops what a finished run
 run's job record names its pid and target folder and gets its end and exit code.
 
 .DESCRIPTION
-Uses short sleeps, never a real build, on a private mutex and lock file. Exits 1 if a check fails.
+Uses short sleeps, never a real build, on a private mutex and lock file. Exits 1 if a check fails. Every
+wait is on a condition with a generous deadline (a loaded machine is slow, not wrong), and every failed check
+prints the run's output (#1851).
 #>
 $ErrorActionPreference = 'Stop'
 $heavy = Join-Path $PSScriptRoot 'heavy.ps1'
 . (Join-Path $PSScriptRoot 'heavy-jobs.ps1')
 $failed = $false
+# Every MAILCRANE_HEAVY_* variable heavy.ps1 reads: cleared here so the caller's (a dev shell inside a real
+# heavy job sets some) can't change a check, and put back at the end (#1851).
+$envNames = { Get-ChildItem Env: | Where-Object { $_.Name -like 'MAILCRANE_HEAVY_*' -or $_.Name -in 'DEV_SYNC_SEAT', 'CARGO_TARGET_DIR', 'RUSTC_WRAPPER' } }
+$savedEnv = @{}
+foreach ($v in & $envNames) { $savedEnv[$v.Name] = $v.Value; Remove-Item "Env:\$($v.Name)" }
 function Check([bool] $ok, [string] $what, [string] $detail) {
     if ($ok) { Write-Host "ok   $what" } else { Write-Host "FAIL $what"; if ($detail) { Write-Host $detail }; $script:failed = $true }
 }
@@ -26,14 +33,12 @@ $env:MAILCRANE_HEAVY_FREE_MB_FILE = Join-Path $tmp 'free.txt'
 $env:MAILCRANE_HEAVY_FREE_DISK_GB = '500'
 $env:DEV_SYNC_SEAT = 'jobs-test-seat'
 $env:CARGO_TARGET_DIR = Join-Path $tmp 'target-jobs'
-Remove-Item Env:\RUSTC_WRAPPER -ErrorAction SilentlyContinue
 
-# A grandchild whose parent exits at once: the middle script starts it and returns. The grandchild writes
-# its pid, then sleeps.
-$grand = Join-Path $tmp 'grand.ps1'
-'param($PidFile) $PID | Set-Content -LiteralPath $PidFile; Start-Sleep -Seconds 120' | Set-Content $grand
+# A grandchild whose parent exits at once: the middle script starts it and returns. The middle script writes
+# the grandchild's pid as soon as Start-Process returns, not the grandchild itself once PowerShell has
+# started: on a loaded machine that takes seconds, and the 1 s watchdog could stop it first (#1851).
 $middle = Join-Path $tmp 'middle.ps1'
-"param(`$PidFile) Start-Process powershell.exe -WindowStyle Hidden -ArgumentList @('-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', '$grand', `$PidFile)" | Set-Content $middle
+"param(`$PidFile) (Start-Process powershell.exe -PassThru -WindowStyle Hidden -ArgumentList @('-NoProfile', '-Command', 'Start-Sleep -Seconds 120')).Id | Set-Content -LiteralPath `$PidFile" | Set-Content $middle
 # The run's command: the middle script, then either a long sleep (to be cancelled) or an end at once.
 $top = Join-Path $tmp 'top.ps1'
 "param(`$PidFile, [int] `$Sleep) & powershell.exe -NoProfile -ExecutionPolicy Bypass -File '$middle' `$PidFile; Start-Sleep -Seconds `$Sleep; exit 0" | Set-Content $top
@@ -41,8 +46,10 @@ $top = Join-Path $tmp 'top.ps1'
 # and left behind.
 $adb = Join-Path $tmp 'adb.exe'
 Copy-Item (Join-Path $env:SystemRoot 'System32\PING.EXE') $adb
+# It also starts an ordinary leftover (second pid file): once the watchdog has stopped that one, it has
+# acted, and the check on the daemon doesn't rest on a fixed sleep.
 $daemonTop = Join-Path $tmp 'daemon-top.ps1'
-"param(`$PidFile) (Start-Process '$adb' -PassThru -WindowStyle Hidden -ArgumentList '-n', '120', '127.0.0.1').Id | Set-Content -LiteralPath `$PidFile; exit 0" | Set-Content $daemonTop
+"param(`$PidFile, `$LeftFile) (Start-Process powershell.exe -PassThru -WindowStyle Hidden -ArgumentList @('-NoProfile', '-Command', 'Start-Sleep -Seconds 120')).Id | Set-Content -LiteralPath `$LeftFile; (Start-Process '$adb' -PassThru -WindowStyle Hidden -ArgumentList '-n', '120', '127.0.0.1').Id | Set-Content -LiteralPath `$PidFile; exit 0" | Set-Content $daemonTop
 
 function Start-Run([string] $Name, [int] $Sleep) {
     $pidFile = Join-Path $tmp "$Name.pid"
@@ -50,9 +57,10 @@ function Start-Run([string] $Name, [int] $Sleep) {
         -RedirectStandardError (Join-Path $tmp "$Name.err") -ArgumentList @('-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', $heavy,
         'powershell.exe', '-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', $top, $pidFile, "$Sleep")
     $null = $p.Handle
-    $until = (Get-Date).AddSeconds(30)
+    $until = (Get-Date).AddSeconds(120)
     while (-not (Test-Path $pidFile) -and (Get-Date) -lt $until) { Start-Sleep -Milliseconds 200 }
-    $grandPid = if (Test-Path $pidFile) { [int](Get-Content -Raw $pidFile) } else { 0 }
+    $grandPid = 0
+    if (Test-Path $pidFile) { $t = (Get-Content -Raw $pidFile).Trim(); if ($t) { $grandPid = [int]$t } }
     return [pscustomobject]@{ Process = $p; GrandPid = $grandPid; Name = $Name }
 }
 function Wait-Gone([int] $Id, [int] $Seconds) {
@@ -79,8 +87,8 @@ try {
         'a running job has its record: pid, seat, target folder, no end yet' ($record | ConvertTo-Json)
     $out = (& powershell.exe -NoProfile -ExecutionPolicy Bypass -File $heavy -Cancel) -join "`n"
     $code = $LASTEXITCODE
-    Check ($code -eq 0 -and (Wait-Gone $run.GrandPid 10)) "-Cancel stops a process whose parent had exited (exit $code)" $out
-    Check ($run.Process.WaitForExit(15000)) 'the cancelled run has ended'
+    Check ($code -eq 0 -and (Wait-Gone $run.GrandPid 90)) "-Cancel stops a process whose parent had exited (exit $code)" $out
+    Check ($run.Process.WaitForExit(90000)) 'the cancelled run has ended' (Get-Output $run)
     $records = @(Get-HeavyJobRecords $env:MAILCRANE_HEAVY_LOCK_FILE | Where-Object { [int]$_.pid -eq [int]$lock.pid })
     Check ($records.Count -eq 1 -and $null -ne $records[0].endedTicks -and $records[0].exit -eq 'cancelled') "a cancelled run's record says so" ($records | ConvertTo-Json)
 
@@ -88,8 +96,8 @@ try {
     $run = Start-Run 'leftover' 0
     $grandPids += $run.GrandPid
     Check ($run.GrandPid -gt 0) 'the leftover grandchild started' (Get-Output $run)
-    Check ($run.Process.WaitForExit(30000) -and $run.Process.ExitCode -eq 0) 'the run ends by itself with exit 0' (Get-Output $run)
-    Check (Wait-Gone $run.GrandPid 15) 'the watchdog stops what a finished run left running'
+    Check ($run.Process.WaitForExit(120000) -and $run.Process.ExitCode -eq 0) 'the run ends by itself with exit 0' (Get-Output $run)
+    Check (Wait-Gone $run.GrandPid 90) 'the watchdog stops what a finished run left running' (Get-Output $run)
     # The record is the inner run's (heavy.ps1 relaunches itself in a child): the one after the cancelled run's.
     $records = @(Get-HeavyJobRecords $env:MAILCRANE_HEAVY_LOCK_FILE | Where-Object { [int]$_.pid -ne [int]$lock.pid })
     Check ($records.Count -eq 1 -and $null -ne $records[0].endedTicks -and "$($records[0].exit)" -eq '0' -and
@@ -98,14 +106,19 @@ try {
 
     # 3. A shared daemon a run started (adb's server) is in its job but left running when the run ends.
     $pidFile = Join-Path $tmp 'daemon.pid'
-    $p = Start-Process powershell.exe -PassThru -WindowStyle Hidden -ArgumentList @('-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', $heavy,
-        'powershell.exe', '-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', $daemonTop, $pidFile)
+    $leftFile = Join-Path $tmp 'daemon-left.pid'
+    $dRun = [pscustomobject]@{ Name = 'daemon' }
+    $p = Start-Process powershell.exe -PassThru -WindowStyle Hidden -RedirectStandardOutput (Join-Path $tmp 'daemon.out') `
+        -RedirectStandardError (Join-Path $tmp 'daemon.err') -ArgumentList @('-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', $heavy,
+        'powershell.exe', '-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', $daemonTop, $pidFile, $leftFile)
     $null = $p.Handle
-    Check ($p.WaitForExit(30000) -and (Test-Path $pidFile)) 'the run that starts the daemon ends'
-    $daemonPid = if (Test-Path $pidFile) { [int](Get-Content -Raw $pidFile) } else { 0 }
-    $grandPids += $daemonPid
-    Start-Sleep -Seconds 4
-    Check ($daemonPid -gt 0 -and (Get-Process -Id $daemonPid -ErrorAction SilentlyContinue)) "the watchdog leaves a shared daemon (adb) running"
+    Check ($p.WaitForExit(120000) -and (Test-Path $pidFile) -and (Test-Path $leftFile)) 'the run that starts the daemon ends' (Get-Output $dRun)
+    $daemonPid = if (Test-Path $pidFile) { [int]((Get-Content -Raw $pidFile).Trim()) } else { 0 }
+    $leftPid = if (Test-Path $leftFile) { [int]((Get-Content -Raw $leftFile).Trim()) } else { 0 }
+    $grandPids += $daemonPid, $leftPid
+    # The watchdog has acted once it has stopped the ordinary leftover; only then does the daemon check mean anything.
+    Check ($leftPid -gt 0 -and (Wait-Gone $leftPid 90)) "the watchdog stopped the run's ordinary leftover" (Get-Output $dRun)
+    Check ($daemonPid -gt 0 -and (Get-Process -Id $daemonPid -ErrorAction SilentlyContinue)) 'the watchdog leaves a shared daemon (adb) running' (Get-Output $dRun)
 
     # 4. Stop-HeavyJob with no such job says so and stops nothing.
     Check (-not (Stop-HeavyJob $PID 1)) 'Stop-HeavyJob without a job returns false'
@@ -113,8 +126,8 @@ try {
 } finally {
     foreach ($g in $grandPids) { if ($g) { Stop-Process -Id $g -Force -ErrorAction SilentlyContinue } }
     & powershell.exe -NoProfile -ExecutionPolicy Bypass -File $heavy -Cancel *> $null
-    Remove-Item Env:\MAILCRANE_HEAVY_MUTEX, Env:\MAILCRANE_HEAVY_LOCK_FILE, Env:\MAILCRANE_HEAVY_WATCH_SECONDS, Env:\MAILCRANE_HEAVY_REFUSALS_FILE,
-        Env:\MAILCRANE_HEAVY_FREE_MB_FILE, Env:\MAILCRANE_HEAVY_FREE_DISK_GB, Env:\DEV_SYNC_SEAT, Env:\CARGO_TARGET_DIR -ErrorAction SilentlyContinue
+    foreach ($v in & $envNames) { Remove-Item "Env:\$($v.Name)" -ErrorAction SilentlyContinue }
+    foreach ($k in $savedEnv.Keys) { Set-Item "Env:\$k" $savedEnv[$k] }
     Start-Sleep -Milliseconds 500
     Remove-Item -Recurse -Force $tmp -ErrorAction SilentlyContinue
 }
