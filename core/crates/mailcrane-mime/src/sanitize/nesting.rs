@@ -50,8 +50,8 @@ type Flow = ControlFlow<()>;
 pub(super) struct Budget {
     /// The deepest nesting.
     pub(super) depth: usize,
-    /// The most [`Depth::work`] (#1530).
-    pub(super) work: usize,
+    /// The most work of each class: see [`Work`] (#1530, #2162).
+    pub(super) work: Work,
     /// The most attributes on one tag (#1533).
     pub(super) attrs_per_tag: usize,
     /// The most escape work: see [`Depth::escapes`] (#1534). A `u64`, as
@@ -59,13 +59,56 @@ pub(super) struct Budget {
     pub(super) escapes: u64,
 }
 
+/// What the sanitiser spends on a message beside its depth, in classes
+/// that run at different speeds, so each has its own cap (#2162): one
+/// cap for all of them had to let the cheapest class through for real mail
+/// and so let the dearest run 4 to 7 times past the time it was set for.
+/// Each is a sum of small numbers per tag, per text or per byte, so the
+/// scan that adds them up stays linear.
+#[derive(Clone, Copy, Default, PartialEq, Eq, Debug)]
+pub(super) struct Work {
+    /// The estimated open depth at each tag where html5ever may walk the
+    /// stack of open elements, and at each text inside an open `<a>` (the
+    /// link pass walks its frames there) (#1530, #2162). A tag the scan
+    /// can't place is charged as a walker.
+    pub(super) walk: usize,
+    /// The formatting elements html5ever opens again, [`STEPS_PER_COPY`]
+    /// a unit of [`weight`] (#1531).
+    pub(super) copies: usize,
+    /// The attribute names html5ever's tokenizer compares, a step for
+    /// [`ATTR_PAIRS_PER_STEP`] pairs (#1533).
+    pub(super) attr_pairs: usize,
+    /// The tags the scan reads as markup, or may: what any tag costs, a
+    /// stack walk or not (#2162).
+    pub(super) tags: usize,
+}
+
+impl Work {
+    /// No cap on any class.
+    pub(super) const UNLIMITED: Self = Self {
+        walk: usize::MAX,
+        copies: usize::MAX,
+        attr_pairs: usize::MAX,
+        tags: usize::MAX,
+    };
+
+    /// Whether any class is over its cap in `max`.
+    fn over(&self, max: &Self) -> bool {
+        self.walk > max.walk
+            || self.copies > max.copies
+            || self.attr_pairs > max.attr_pairs
+            || self.tags > max.tags
+    }
+}
+
 /// How many attribute pairs html5ever compares for one step of
-/// [`Depth::work`]. Its tokenizer checks each new attribute's name against
+/// [`Work::attr_pairs`]. Its tokenizer checks each new attribute's name against
 /// every earlier one on the same tag (`finish_attribute` in html5ever 0.40's
 /// `tokenizer/mod.rs`), so a tag with `n` attributes costs `n(n-1)/2` name
 /// comparisons. One comparison of two interned names takes about 0.6 ns in a
-/// release build on a desktop (100,000 attributes: 3.1 s), and a step of the
-/// work budget about 3 to 8 ns, so 8 pairs make a step. Real tags have a few
+/// release build on a desktop (100,000 attributes: 3.1 s), and a step about
+/// 6 to 7 ns (24 tags of 2,000 attributes, 6,000,000 steps: 38 to 45 ms,
+/// #2162), so 8 pairs make a step. Real tags have a few
 /// attributes and add nothing; a message of many tags each just under
 /// [`Budget::attrs_per_tag`] is charged for them, so the cap on one tag
 /// isn't a cap per byte of input that a long message multiplies (#1533).
@@ -77,14 +120,17 @@ pub(super) fn too_deep(html: &str, max: usize) -> bool {
     too_deep_or_costly(html, max, usize::MAX)
 }
 
-/// [`over_budget`] with only the depth and the work limited.
+/// [`over_budget`] with only the depth and the walk work limited.
 #[cfg(test)]
-pub(super) fn too_deep_or_costly(html: &str, max_depth: usize, max_work: usize) -> bool {
+pub(super) fn too_deep_or_costly(html: &str, max_depth: usize, max_walk: usize) -> bool {
     over_budget(
         html,
         &Budget {
             depth: max_depth,
-            work: max_work,
+            work: Work {
+                walk: max_walk,
+                ..Work::UNLIMITED
+            },
             attrs_per_tag: usize::MAX,
             escapes: u64::MAX,
         },
@@ -92,64 +138,86 @@ pub(super) fn too_deep_or_costly(html: &str, max_depth: usize, max_work: usize) 
 }
 
 /// Whether html5ever would nest `html` deeper than `budget.depth`, by the
-/// estimate, or the sanitiser would do more than `budget.work` steps on it
-/// (#1530), or more than `budget.escapes` of escape work (#1534), or a tag
-/// has more than `budget.attrs_per_tag` attributes (#1533).
+/// estimate, or the sanitiser would do more than `budget.work` of some
+/// class of [`Work`] on it (#1530, #2162), or more than `budget.escapes` of
+/// escape work (#1534), or a tag has more than `budget.attrs_per_tag`
+/// attributes (#1533).
 ///
-/// The work is the estimated open depth summed over every start and end
-/// tag the scan reads as markup: what walks over the stack at each tag
-/// (ammonia's tree builder, the link pass) costs about that much. On top
-/// of that come the formatting elements html5ever opens again at each
-/// point where it reconstructs them (#1531), and the attribute comparisons
-/// of tags with many attributes (#1533). Tags in raw text, scripts, styles
-/// and comments aren't read as tags, so they add nothing. A constant number
-/// of additions per tag or per byte, so the scan stays linear.
+/// The walk work is the estimated open depth summed over the start and end
+/// tags the scan reads as markup where html5ever may walk the stack: what
+/// walks over it at such a tag (ammonia's tree builder, the link pass)
+/// costs about that much. Beside it come the formatting elements html5ever
+/// opens again at each point where it reconstructs them (#1531), the
+/// attribute comparisons of tags with many attributes (#1533), and the
+/// tags themselves (#2162). Tags in raw text, scripts, styles and comments
+/// aren't read as tags, so they add nothing. A constant number of additions
+/// per tag or per byte, so the scan stays linear.
 pub(super) fn over_budget(html: &str, budget: &Budget) -> bool {
     // The estimate counts elements; a text leaf under the deepest one adds
     // a level.
-    let mut depth = Depth::new(budget.depth.saturating_sub(1), budget.work);
+    let mut depth = Depth::new(budget.depth.saturating_sub(1));
+    depth.max_work = budget.work;
     depth.max_attrs = budget.attrs_per_tag;
     depth.max_escapes = budget.escapes;
     // The peak too: an end tag that makes html5ever insert an element
     // records its depth without stopping the scan. The work and the escape
     // work too: charges made between tags are checked at the next tag, or
     // here at the end.
-    depth.scan(html).is_break()
-        || depth.peak > depth.max
-        || depth.work > depth.max_work
-        || depth.escapes() > depth.max_escapes
+    depth.scan(html).is_break() || depth.peak > depth.max || depth.over()
+}
+
+/// What [`over_budget`] counts on `html`, with nothing capped.
+#[cfg(test)]
+fn unlimited(html: &str) -> Depth {
+    let mut depth = Depth::new(usize::MAX);
+    let _ = depth.scan(html);
+    depth
 }
 
 /// The deepest the estimate gets on `html`.
 #[cfg(test)]
 pub(super) fn estimate(html: &str) -> usize {
-    let mut depth = Depth::new(usize::MAX, usize::MAX);
-    let _ = depth.scan(html);
-    depth.peak
+    unlimited(html).peak
 }
 
-/// The work [`over_budget`] counts on `html`.
+/// Each class of [`Work`] [`over_budget`] counts on `html`.
+#[cfg(test)]
+pub(super) fn work_classes(html: &str) -> Work {
+    unlimited(html).work
+}
+
+/// The work [`over_budget`] counts on `html` before #2162 split it into
+/// classes: the walks, the copies and the attribute pairs, summed.
 #[cfg(test)]
 pub(super) fn work(html: &str) -> usize {
-    let mut depth = Depth::new(usize::MAX, usize::MAX);
-    let _ = depth.scan(html);
-    depth.work
+    let work = work_classes(html);
+    work.walk
+        .saturating_add(work.copies)
+        .saturating_add(work.attr_pairs)
+}
+
+/// The walk work [`over_budget`] counts on `html` (#2162).
+#[cfg(test)]
+pub(super) fn walk_work(html: &str) -> usize {
+    work_classes(html).walk
+}
+
+/// The attribute-pair work [`over_budget`] counts on `html` (#2162).
+#[cfg(test)]
+pub(super) fn attr_pair_work(html: &str) -> usize {
+    work_classes(html).attr_pairs
 }
 
 /// The escape work [`over_budget`] counts on `html`.
 #[cfg(test)]
 pub(super) fn escape_work(html: &str) -> u64 {
-    let mut depth = Depth::new(usize::MAX, usize::MAX);
-    let _ = depth.scan(html);
-    depth.escapes()
+    unlimited(html).escapes()
 }
 
 /// The most attributes [`over_budget`] sees on one tag of `html`.
 #[cfg(test)]
 pub(super) fn most_attrs(html: &str) -> usize {
-    let mut depth = Depth::new(usize::MAX, usize::MAX);
-    let _ = depth.scan(html);
-    depth.most_attrs
+    unlimited(html).most_attrs
 }
 
 /// Text that html5ever keeps as one text node or one attribute value, as
@@ -249,7 +317,10 @@ const CELL: usize = 7;
 /// The table elements and `template`, which set the insertion mode.
 const CONTEXT: usize = 8;
 const HTML: usize = 9;
-const CLASSES: usize = 10;
+/// html5ever's formatting elements: while one is open, a reconstruct point
+/// walks the stack down to it (#2162).
+const FORMATTING: usize = 10;
+const CLASSES: usize = 11;
 
 /// html5ever's special elements (`special_tag`).
 fn special(name: &str) -> bool {
@@ -365,6 +436,36 @@ fn void(name: &str) -> bool {
     )
 }
 
+/// Phrasing elements html5ever handles by "any other start tag" and "any
+/// other end tag" in body: a start tag adds the element after
+/// reconstructing, an end tag walks down from the current node to it or to
+/// a special element. Only these, the void elements but `hr`, and the
+/// formatting elements but `a` and `nobr` can skip the walk charge
+/// (#2162): a name not here is charged as a walker.
+fn inline(name: &str) -> bool {
+    matches!(
+        name,
+        "abbr"
+            | "bdi"
+            | "bdo"
+            | "cite"
+            | "data"
+            | "del"
+            | "dfn"
+            | "ins"
+            | "kbd"
+            | "label"
+            | "mark"
+            | "q"
+            | "samp"
+            | "span"
+            | "sub"
+            | "sup"
+            | "time"
+            | "var"
+    )
+}
+
 fn heading(name: &str) -> bool {
     matches!(name, "h1" | "h2" | "h3" | "h4" | "h5" | "h6")
 }
@@ -459,6 +560,9 @@ fn implied_end(name: &str) -> bool {
 
 fn html_classes(name: &str) -> u16 {
     let mut mask = 1 << HTML;
+    if formatting(name) {
+        mask |= 1 << FORMATTING;
+    }
     if special(name) {
         mask |= 1 << SPECIAL;
         if !matches!(name, "address" | "div" | "p") {
@@ -720,12 +824,10 @@ enum Adoption {
 struct Depth {
     max: usize,
     peak: usize,
-    /// The most [`Depth::work`] before the scan stops.
-    max_work: usize,
-    /// The estimated depth summed over the tags read so far (#1530), with
-    /// the formatting elements opened again (#1531) and attribute pairs
-    /// (#1533).
-    work: usize,
+    /// The most of each class of [`Depth::work`] before the scan stops.
+    max_work: Work,
+    /// The work of each class so far (#1530, #1531, #1533, #2162).
+    work: Work,
     /// The most attributes on one tag before the scan stops (#1533).
     max_attrs: usize,
     /// The most attributes seen on one tag.
@@ -823,12 +925,12 @@ struct Depth {
 }
 
 impl Depth {
-    fn new(max: usize, max_work: usize) -> Self {
+    fn new(max: usize) -> Self {
         Self {
             max,
             peak: 0,
-            max_work,
-            work: 0,
+            max_work: Work::UNLIMITED,
+            work: Work::default(),
             max_attrs: usize::MAX,
             most_attrs: 0,
             max_escapes: u64::MAX,
@@ -957,7 +1059,7 @@ impl Depth {
             };
             i = tag.end;
             self.read_attrs(&tag, !closing)?;
-            self.count_work()?;
+            self.count_work(name, closing)?;
             if closing {
                 // html5ever reads `</br>` as `<br>`.
                 if name == "br" {
@@ -1061,16 +1163,66 @@ impl Depth {
         depth
     }
 
-    /// Adds the depth at a tag, before it's handled, to the work, and stops
-    /// the scan once that's over the budget (#1530).
-    /// The escape work too (#1534): what text added since the last tag cost.
-    fn count_work(&mut self) -> Flow {
-        self.work = self.work.saturating_add(self.depth());
-        if self.work > self.max_work || self.escapes() > self.max_escapes {
+    /// Charges a tag, before it's handled: one to [`Work::tags`], and the
+    /// depth to [`Work::walk`] where html5ever may walk the stack (#1530,
+    /// #2162). Stops the scan once any class is over its cap, or the escape
+    /// work is (#1534): what text added since the last tag cost.
+    fn count_work(&mut self, name: &str, closing: bool) -> Flow {
+        self.work.tags = self.work.tags.saturating_add(1);
+        if self.walks(name, closing) {
+            self.work.walk = self.work.walk.saturating_add(self.depth());
+        }
+        self.stop_if_over()
+    }
+
+    /// Whether any class of the work, or the escape work, is over its cap.
+    fn over(&self) -> bool {
+        self.work.over(&self.max_work) || self.escapes() > self.max_escapes
+    }
+
+    fn stop_if_over(&self) -> Flow {
+        if self.over() {
             ControlFlow::Break(())
         } else {
             ControlFlow::Continue(())
         }
+    }
+
+    /// Whether html5ever may walk the stack of open elements at the tag
+    /// `name` (#2162). It doesn't only for a few tags, and only while the
+    /// model is plainly html5ever's in-body state: no formatting element
+    /// open (its reconstruct points walk down to the innermost one on the
+    /// list), none pending or removed, nothing inert or foreign, no tags
+    /// counted from text. Then a `<br>`, a `<span>` or an `<img>` adds an
+    /// element where the list of active formatting elements has nothing to
+    /// open again (`reconstruct_active_formatting_elements` stops at an
+    /// empty list or a marker), and a `</b>` or `</span>` with nothing of
+    /// that name open stops at the current node when that's the element
+    /// itself or a special one ("any other end tag"). Everything else, and
+    /// every tag the scan doesn't know, is charged as a walker: the
+    /// `in_scope` checks of `</p>`, `<hr>`, `<li>`, `<table>` and the block
+    /// tags, and the adoption agency, walk down from the top.
+    fn walks(&mut self, name: &str, closing: bool) -> bool {
+        let plain = !self.desync
+            && self.inert.is_empty()
+            && self.foreign_open == 0
+            && self.pending == 0
+            && self.removed == 0
+            && self.in_text == 0
+            && !self.not_yet
+            && self.class.get(FORMATTING).is_none_or(Vec::is_empty)
+            && self.mode() == Mode::Body;
+        if !plain {
+            return true;
+        }
+        if closing && name != "br" {
+            let stops = self
+                .open
+                .last()
+                .is_none_or(|e| e.ns == Ns::Html && (e.key == name || special(&e.key)));
+            return !(stops && (formatting(name) || inline(name)));
+        }
+        !(inline(name) || void(name) && name != "hr" || formatting(name) && !matches!(name, "a" | "nobr"))
     }
 
     /// Adds the work of text the scan skips but html5ever may read as
@@ -1078,14 +1230,15 @@ impl Depth {
     /// each start or end tag in it at the depth now, which already counts
     /// its start tags. Otherwise a run of `</p>` there would walk the whole
     /// stack in html5ever each and cost nothing here (#1530 self-review).
+    /// Charged as walkers, as the scan can't tell what they are (#2162).
     fn count_text_work(&mut self, text: &str) -> Flow {
-        let cost = markup_in(text).saturating_mul(self.depth());
-        self.work = self.work.saturating_add(cost);
-        if self.work > self.max_work {
-            ControlFlow::Break(())
-        } else {
-            ControlFlow::Continue(())
-        }
+        let tags = markup_in(text);
+        self.work.tags = self.work.tags.saturating_add(tags);
+        self.work.walk = self
+            .work
+            .walk
+            .saturating_add(tags.saturating_mul(self.depth()));
+        self.stop_if_over()
     }
 
     /// Charges the attributes of the tags in text the scan skips but
@@ -1125,11 +1278,7 @@ impl Depth {
             self.read_attrs(&tag, true)?;
             i = tag.end;
         }
-        if self.work > self.max_work || self.escapes() > self.max_escapes {
-            ControlFlow::Break(())
-        } else {
-            ControlFlow::Continue(())
-        }
+        self.stop_if_over()
     }
 
     fn check(&mut self, extra: usize) -> Flow {
@@ -1195,8 +1344,9 @@ impl Depth {
                     .segments
                     .last()
                     .map_or((0, 0), |s| (s.weight, s.escapes));
-                self.work = self
+                self.work.copies = self
                     .work
+                    .copies
                     .saturating_add(weight.saturating_mul(STEPS_PER_COPY));
                 self.end_run();
                 self.escapes_done = self.escapes_done.saturating_add(escapes);
@@ -1212,7 +1362,15 @@ impl Depth {
     /// The text then goes on the text node html5ever is adding to, or on
     /// the text it fosters in front of the table, for the escape work
     /// (#1534).
+    ///
+    /// Inside an open `<a>` the link pass looks over its whole frame stack
+    /// for each text (`Visibility::look`), and with pending formatting
+    /// elements html5ever may walk the stack to open them again, so then
+    /// the text is charged the depth as a walker (#2162).
     fn text_gap(&mut self, text: &str) {
+        if self.pending > 0 || self.at.get("a").is_some_and(|at| !at.is_empty()) {
+            self.work.walk = self.work.walk.saturating_add(self.depth());
+        }
         let body = matches!(
             self.mode(),
             Mode::Body | Mode::Cell | Mode::Caption | Mode::Template
@@ -1263,7 +1421,10 @@ impl Depth {
             return ControlFlow::Break(());
         }
         let pairs = tag.attrs.saturating_mul(tag.attrs.saturating_sub(1)) / 2;
-        self.work = self.work.saturating_add(pairs / ATTR_PAIRS_PER_STEP);
+        self.work.attr_pairs = self
+            .work
+            .attr_pairs
+            .saturating_add(pairs / ATTR_PAIRS_PER_STEP);
         if start {
             self.escapes_done = self.escapes_done.saturating_add(tag.value_cost);
         }
@@ -3043,13 +3204,19 @@ mod tests {
     use std::cell::{Ref, RefCell};
 
     /// #1530: the work is the estimated depth before each tag, summed by
-    /// hand here.
+    /// hand here. Since #2162 only at the tags where html5ever may walk the
+    /// stack: a `<br>` with no formatting element open walks nothing.
     #[test]
     fn the_work_is_the_depth_summed_over_the_tags() {
-        // <div> at 0, <div> at 1, <div> at 2, <br> at 3, <br> at 3.
-        assert_eq!(work("<div><div><div><br><br>"), 9);
+        // <div> at 0, <div> at 1, <div> at 2; the two `<br>`s are 0.
+        assert_eq!(work("<div><div><div><br><br>"), 3);
         // Then </div> at 3, 2 and 1.
-        assert_eq!(work("<div><div><div><br><br></div></div></div>"), 15);
+        assert_eq!(work("<div><div><div><br><br></div></div></div>"), 9);
+        // Every tag counts once for the tags (#2162).
+        assert_eq!(
+            work_classes("<div><div><div><br><br></div></div></div>").tags,
+            8
+        );
         // Text, comments and the tags in a comment, a script or a style add
         // nothing; the `<script>` and `<style>` start tags count, at 1.
         assert_eq!(
@@ -3060,14 +3227,93 @@ mod tests {
         // each one at 2 under two `<div>`s.
         assert_eq!(work("<div><div></p></p></p>"), 1 + 3 * 2);
         // A `<b>` popped by `</div>` still counts while it's pending:
-        // <div> 0, <b> 1, </div> 2, then `<i>` at 1 (the pending `<b>`),
-        // and 64 for opening the `<b>` again under the `<i>` (#1531).
-        assert_eq!(work("<div><b></div><i>"), 4 + 64);
-        // The sum saturates instead of overflowing.
-        let mut depth = Depth::new(usize::MAX, usize::MAX);
-        depth.work = usize::MAX - 1;
+        // <div> 0, <b> walks nothing (nothing on the list yet), </div> at
+        // 2, then `<i>` at 1 (the pending `<b>`), and 64 for opening the
+        // `<b>` again under the `<i>` (#1531).
+        assert_eq!(work("<div><b></div><i>"), 3 + 64);
+        assert_eq!(work_classes("<div><b></div><i>").copies, 64);
+        // The sums saturate instead of overflowing.
+        let mut depth = Depth::new(usize::MAX);
+        depth.work.walk = usize::MAX - 1;
+        depth.work.tags = usize::MAX - 1;
         let _ = depth.scan("<div><div><div>");
-        assert_eq!(depth.work, usize::MAX);
+        assert_eq!(depth.work.walk, usize::MAX);
+        assert_eq!(depth.work.tags, usize::MAX);
+    }
+
+    /// #2162: only the tags where html5ever may walk the stack are charged
+    /// the depth. A `<br>`, an `<img>`, a `<span>` or a `<b>` with no
+    /// formatting element open walk nothing; a `</b>` or `</span>` stops at
+    /// the current node when that's special or the element itself. A tag
+    /// the scan doesn't know is a walker, and so is every tag once the
+    /// model isn't plainly in body: a formatting element open, a table, a
+    /// pending copy, SVG.
+    #[test]
+    fn only_walkers_are_charged_the_depth() {
+        let divs = "<div><div><div>";
+        // The `<div>`s at 0, 1 and 2: 3 before whatever follows.
+        for (tail, walk) in [
+            ("<br><img><wbr><span></span><b>", 0),
+            ("<BR><Span></SPAN>", 0),
+            ("</b></span></i>", 0),
+            ("<br/>", 0),
+            ("</br>", 0),
+            // Unknown, and tags that walk.
+            ("<foo>", 3),
+            ("<selectedcontent>", 3),
+            ("<hr>", 3),
+            ("<p/>", 3),
+            ("</p>", 3),
+            ("<a>", 3),
+            ("<nobr>", 3),
+            // A `</b>` over a `<span>` walks down to the `<div>`.
+            ("<span></b>", 4),
+            // With a formatting element open, a reconstruct point walks
+            // down to it: `<b>` at 3 is free, the `<br>` at 4 isn't.
+            ("<b><br>", 4),
+            // In a table, a `<br>` is fostered: html5ever looks for the
+            // table on the stack.
+            ("<table><br>", 3 + 4),
+            // A pending `<b>`: `<p>` at 3, `<b>` free, `</p>` at 5, then
+            // the text walks at 4 (3 open, 1 pending), as does the `<br>`.
+            ("<p><b></p>x<br>", 3 + 5 + 4 + 4),
+            // SVG: everything walks.
+            ("<svg><br>", 3 + 4),
+        ] {
+            let html = format!("{divs}{tail}");
+            assert_eq!(walk_work(&html), 3 + walk, "{tail}");
+        }
+    }
+
+    /// #2162 (rule 72): each place that adds work adds it to its own class.
+    /// Tags in a CDATA section go to the walk (`count_text_work`), at the
+    /// depth there, and to the tags; their attributes to the attribute
+    /// pairs (`hedge_markup`); a tag's own attributes too (`read_attrs`);
+    /// formatting opened again to the copies (`maybe_reopen_at_top`).
+    #[test]
+    fn each_charge_goes_to_its_class() {
+        let ten: String = (0..10).map(|i| format!(" a{i}")).collect();
+        // `<div>` at 0, `<svg>` at 1, then 5 end tags in the CDATA at 2.
+        let cdata = format!("<div><svg><![CDATA[{}]]>", "</p>".repeat(5));
+        assert_eq!(
+            work_classes(&cdata),
+            Work {
+                walk: 1 + 5 * 2,
+                copies: 0,
+                attr_pairs: 0,
+                tags: 2 + 5,
+            }
+        );
+        // 10 attributes in the CDATA: 45 pairs, 5 steps; the tag also
+        // counts in `in_text`, so the end tag after it is at 3.
+        let hedged = format!("<div><svg><![CDATA[<p{ten}></p>]]>");
+        let classes = work_classes(&hedged);
+        assert_eq!(classes.attr_pairs, 5);
+        assert_eq!(classes.copies, 0);
+        assert_eq!(attr_pair_work(&format!("<p{ten}>x")), 5);
+        assert_eq!(walk_work(&format!("<p{ten}>x")), 0);
+        let reopened = work_classes("<p><b x=1><i></p>x");
+        assert_eq!((reopened.copies, reopened.attr_pairs), (192, 0));
     }
 
     /// #1530: over the work budget the scan stops; under it, it doesn't,
@@ -3193,6 +3439,78 @@ mod tests {
         }
     }
 
+    /// The HTML bodies of the fixtures, and the layout fixtures repeated to
+    /// about 1 MB, as [`the_fixtures_stay_far_under_the_work_budget`] reads
+    /// them.
+    fn fixture_bodies() -> Vec<(String, String)> {
+        let root = format!("{}/../../../tests/fixtures", env!("CARGO_MANIFEST_DIR"));
+        let mut bodies = Vec::new();
+        for dir in ["html", "html/trackers", "mime"] {
+            let Ok(entries) = std::fs::read_dir(format!("{root}/{dir}")) else {
+                continue;
+            };
+            for entry in entries.flatten() {
+                let path = entry.path();
+                let name = path.display().to_string();
+                let Ok(bytes) = std::fs::read(&path) else {
+                    continue;
+                };
+                let html = if name.ends_with(".eml") {
+                    crate::parse_message(&bytes)
+                        .ok()
+                        .and_then(|m| m.text_html)
+                        .map(crate::UnsanitisedHtml::into_unsanitised_string)
+                } else if name.ends_with(".html") {
+                    String::from_utf8(bytes).ok()
+                } else {
+                    None
+                };
+                if let Some(html) = html {
+                    bodies.push((name, html));
+                }
+            }
+        }
+        let layout: String = bodies
+            .iter()
+            .filter(|(name, _)| name.contains("layout-"))
+            .map(|(_, html)| html.as_str())
+            .collect();
+        assert!(!layout.is_empty());
+        let big = layout.repeat((1 << 20) / layout.len() + 1);
+        bodies.push(("layout fixtures to 1 MB".to_owned(), big));
+        bodies
+    }
+
+    /// #2162: each class of the work on its own stays at least ten times
+    /// under its cap on every fixture that isn't deep or costly on
+    /// purpose, the layout fixtures repeated to 1 MB included.
+    #[test]
+    fn the_fixtures_stay_far_under_each_work_cap() {
+        let caps = super::super::LIMITS.budget.work;
+        let mut most = Work::default();
+        let bodies = fixture_bodies();
+        assert!(bodies.len() > 50, "only {} fixtures", bodies.len());
+        for (name, html) in &bodies {
+            if name.contains("costly-") || too_deep(html, super::super::MAX_NESTING) {
+                continue;
+            }
+            let work = work_classes(html);
+            for (class, count, cap) in [
+                ("walk", work.walk, caps.walk),
+                ("copies", work.copies, caps.copies),
+                ("attribute pairs", work.attr_pairs, caps.attr_pairs),
+                ("tags", work.tags, caps.tags),
+            ] {
+                assert!(count.saturating_mul(10) <= cap, "{name}: {class} {count}");
+            }
+            most.walk = most.walk.max(work.walk);
+            most.copies = most.copies.max(work.copies);
+            most.attr_pairs = most.attr_pairs.max(work.attr_pairs);
+            most.tags = most.tags.max(work.tags);
+        }
+        println!("the most of each class on a fixture: {most:?}");
+    }
+
     /// #1533: attributes are name tokens, quoted or not, with or without a
     /// value, duplicates too; text in values, scripts, styles and comments
     /// isn't counted.
@@ -3219,7 +3537,7 @@ mod tests {
     fn the_attribute_cap_is_inclusive() {
         let budget = |attrs_per_tag| Budget {
             depth: usize::MAX,
-            work: usize::MAX,
+            work: Work::UNLIMITED,
             attrs_per_tag,
             escapes: u64::MAX,
         };
@@ -3243,19 +3561,21 @@ mod tests {
     /// are charged, one copy for each and one for each attribute, at
     /// [`STEPS_PER_COPY`] a copy.
     ///
-    /// `<p>` at depth 0, `<b x=1>` at 1, `<i>` at 2, `</p>` at 3: 6, as
-    /// before. `</p>` pops `<i>` and `<b>`, which stay on the list, so the
-    /// text after it opens both again: `<b x=1>` is 2 copies (itself and
-    /// `x`), `<i>` 1, so 3 x 64 = 192 more, 198 in all. A second text right
-    /// after adds nothing: they're open again. A `<p>` doesn't open them,
-    /// the text in it does: 6, `<p>` at 2 (the two pending), 192, then
-    /// `</p>` at 3.
+    /// `<p>` at depth 0, `<b x=1>` walks nothing (nothing on the list yet,
+    /// #2162), `<i>` at 2, `</p>` at 3: 5. `</p>` pops `<i>` and `<b>`,
+    /// which stay on the list, so the text after it opens both again:
+    /// `<b x=1>` is 2 copies (itself and `x`), `<i>` 1, so 3 x 64 = 192
+    /// more, and the text walks at 2 (the two pending, #2162): 199 in all.
+    /// A second text right after opens nothing again, but walks at 2 too.
+    /// A `<p>` doesn't open them, the text in it does: 5, `<p>` at 2, the
+    /// text at 3, 192, then `</p>` at 3.
     #[test]
     fn reopened_formatting_elements_are_charged() {
-        assert_eq!(work("<p><b x=1><i></p>"), 6);
-        assert_eq!(work("<p><b x=1><i></p>x"), 198);
-        assert_eq!(work("<p><b x=1><i></p>x<!---->y"), 198);
-        assert_eq!(work("<p><b x=1><i></p><p>x</p>"), 6 + 2 + 192 + 3);
+        assert_eq!(work("<p><b x=1><i></p>"), 5);
+        assert_eq!(work("<p><b x=1><i></p>x"), 5 + 2 + 192);
+        assert_eq!(work_classes("<p><b x=1><i></p>x").copies, 192);
+        assert_eq!(work("<p><b x=1><i></p>x<!---->y"), 5 + 2 + 192 + 2);
+        assert_eq!(work("<p><b x=1><i></p><p>x</p>"), 5 + 2 + 3 + 192 + 3);
     }
 
     /// #1531: formatting closed out of order: `<b>` at 0, `<i>` at 1,
@@ -3319,7 +3639,7 @@ mod tests {
     fn the_escape_budget_counts_text_after_the_last_tag() {
         let budget = |escapes| Budget {
             depth: usize::MAX,
-            work: usize::MAX,
+            work: Work::UNLIMITED,
             attrs_per_tag: usize::MAX,
             escapes,
         };

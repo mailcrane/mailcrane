@@ -34,30 +34,65 @@ mod visible;
 /// Deepest tag nesting that is sanitised as HTML.
 const MAX_NESTING: usize = 1024;
 
-/// Most work that is sanitised as HTML (#1530): the estimated open depth
-/// summed over every start and end tag. ammonia and the link pass do about
-/// that much at each tag, so without this a message just under
-/// [`MAX_NESTING`] followed by millions of cheap tags (`</p>`, `<li>`,
-/// `<br>`) took seconds to tens of seconds, every time it was opened.
+/// Most copies of formatting elements that are sanitised as HTML (#1530,
+/// #2162): [`nesting::Work::copies`], each copy html5ever makes when it
+/// opens a formatting element again weighted as 64 steps. Until #2162 this
+/// was one budget for all the work, and every class was charged to it.
 ///
-/// Real mail is far below it: no fixture passes 13,000, the layout fixtures
-/// repeated to 1 MB come to about 160,000, and a newsletter of 40,000 tags
-/// at an average depth of 25 would be 1,000,000. 1,000 levels stay HTML for
-/// about 30,000 tags after them. Just under the budget (1,000 levels, then
-/// 29,000 of one tag), the sanitiser takes up to about 0.25 s in a release
-/// build on a desktop, measured with `</p>`, `<li>`, `<table>` and `<hr>`
-/// (0.1 to 0.26 s), and several times that on a phone. That is in the range
-/// of a flat 4 MB of `<br>` (0.64 s), which is no work at all here.
+/// A copy is only made off the plain path, where every tag is also charged
+/// to [`MAX_WALK_WORK`], so in every shape measured the walk cap stops the
+/// input first: 100 `<b x=N>` reopened at each `<p>` come to 12,800 at the
+/// walk cap (38 ms in a release build on a desktop), the font case 320.
+/// No fixture passes 128; an unclosed `<font>` and `<b>` opened again in
+/// each of 30,000 paragraphs stays HTML.
 const MAX_NESTING_WORK: usize = 30_000_000;
+
+/// Most walk that is sanitised as HTML (#1530, #2162): the estimated open
+/// depth summed over every tag at which html5ever, ammonia or the link pass
+/// walk the stack ([`nesting::Work::walk`]): a tag that closes or looks for
+/// an element in scope (`</p>`, `<li>`, `<table>`, `<hr>`, a tag the scan
+/// doesn't know), any tag with a formatting element open, in a table, in
+/// SVG or with a copy pending, and each text in an open link. Without it a
+/// message just under [`MAX_NESTING`] followed by millions of such tags
+/// took seconds, every time it was opened.
+///
+/// One unit is about 5 to 7 ns. At the cap, 1,000 levels then as many of
+/// one walker as it allows take 23 to 36 ms in a release build on a
+/// desktop (`</p>` 23, `<li>` 24, `<table>` 34, `<hr>` 36; text in an open
+/// link 14), about 0.25 s before #2162. Real mail is far below it: no
+/// fixture passes 13,000, the layout fixtures repeated to 1 MB come to
+/// 250,000, and 30,000 paragraphs at depth 20 stay HTML.
+const MAX_WALK_WORK: usize = 5_000_000;
+
+/// Most attribute work that is sanitised as HTML (#1533, #2162):
+/// [`nesting::Work::attr_pairs`], a tag of `n` attributes charged
+/// `n(n-1)/2` pairs, 8 to a step. 24 tags of [`MAX_ATTRS_PER_TAG`]
+/// attributes stay HTML (38 to 45 ms in a release build on a desktop,
+/// about 0.2 s for the 120 the old budget let through); the 25th falls
+/// back. No fixture passes 1,800; 30,000 tags of 20 attributes come to
+/// 712,500 and stay HTML.
+const MAX_ATTR_PAIR_WORK: usize = 6_000_000;
+
+/// Most tags that are sanitised as HTML (#2162): [`nesting::Work::tags`],
+/// every start and end tag, those in CDATA or raw text in SVG included.
+/// ammonia and the passes after it do a little at each tag however shallow
+/// it is, 0.2 to 1.3 us depending on the tag, so this bounds the time of
+/// the cheap tags the walk doesn't charge. At the cap, `<br>` takes 0.26 s
+/// in a release build on a desktop and `</b>` 0.1 s, at any depth; 400,000
+/// `<table>`s at the top level 0.52 s. That is over the 50 ms the other
+/// caps keep to, but under a flat 4 MB of `<br>` before #2162 (0.64 s),
+/// and the cap can't go lower: the layout fixtures repeated to 1 MB have
+/// 37,000 tags, and the fixtures keep ten times that in hand.
+const MAX_NESTING_TAGS: usize = 400_000;
 
 /// Most attributes on one tag that is sanitised as HTML (#1533).
 /// html5ever's tokenizer compares each new attribute's name with every
 /// earlier one on the tag, so one tag of 100,000 attributes took 3.1 s in
 /// a release build on a desktop, and the time grows with the square of the
 /// count. Real mail has a few attributes a tag, about 20 at most; no
-/// fixture has more than 8. At this cap one tag costs about 1 ms, and the
-/// work budget charges each tag for its attributes, so many tags just
-/// under it fall back too.
+/// fixture has more than 8. At this cap one tag costs about 1 ms, and
+/// [`MAX_ATTR_PAIR_WORK`] charges each tag for its attributes, so more than
+/// 24 tags at it fall back too (#2162).
 const MAX_ATTRS_PER_TAG: usize = 2_000;
 
 /// Most escape work that is sanitised as HTML (#1534): for each text node
@@ -121,7 +156,12 @@ impl Limits {
 const LIMITS: Limits = Limits {
     budget: nesting::Budget {
         depth: MAX_NESTING,
-        work: MAX_NESTING_WORK,
+        work: nesting::Work {
+            walk: MAX_WALK_WORK,
+            copies: MAX_NESTING_WORK,
+            attr_pairs: MAX_ATTR_PAIR_WORK,
+            tags: MAX_NESTING_TAGS,
+        },
         attrs_per_tag: MAX_ATTRS_PER_TAG,
         escapes: MAX_CHAR_REF_WORK,
     },
@@ -207,7 +247,7 @@ pub struct LinkText {
 
 impl std::fmt::Debug for SanitizedHtml {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        // Never print message content (AGENTS.md §4.4).
+        // Never print message content (AGENTS.md Â§4.4).
         f.debug_struct("SanitizedHtml")
             .field("html_bytes", &self.html.len())
             .field("remote_resources_blocked", &self.remote_resources_blocked)
@@ -969,7 +1009,7 @@ fn reach_px(d: &css_number::Dimension, font_px: f32, hundred_px: f32) -> Option<
 /// `min-content`/`max-content`/`fit-content` don't: they're the image's own
 /// size, 1 px for a tracker; `fit-content(<length>)` holds it open only above
 /// the limit. A `min-height` percentage doesn't: against an auto-height
-/// container it computes to 0 (CSS 2.1 §10.7), as `auto_height` treats a `%`
+/// container it computes to 0 (CSS 2.1 Â§10.7), as `auto_height` treats a `%`
 /// height (#1118 review). `auto` (0 for an image outside flex and grid),
 /// `initial`, `inherit`, `unset`, `0`, a negative length (invalid) or anything
 /// unknown doesn't hold a 1px image open either.
@@ -984,7 +1024,7 @@ fn holds_open(value: &str, axis: &str) -> bool {
     ) {
         return true;
     }
-    // The image's own size: a 1×1 tracker's is 1 px, so these don't hold it open (#1123,
+    // The image's own size: a 1Ã—1 tracker's is 1 px, so these don't hold it open (#1123,
     // correcting #1114's spec). `fit-content(<length>)` holds it open only above the limit.
     if matches!(v.as_str(), "min-content" | "max-content" | "fit-content") {
         return false;
@@ -1292,7 +1332,7 @@ fn tiny_length(value: &str) -> bool {
 }
 
 /// An HTML `width`/`height` attribute as pixels, by HTML's rules for parsing
-/// dimension values (HTML §2.3.4.4; #1100 review): leading ASCII whitespace
+/// dimension values (HTML Â§2.3.4.4; #1100 review): leading ASCII whitespace
 /// skipped, an optional `+`, digits with an optional fraction, and whatever
 /// follows ignored, so `0.5&nbsp;`, `1px` and `2pt` are 0.5, 1 and 2 pixels.
 /// A percentage isn't a size in pixels: `None`, as is no leading number. The
@@ -1301,7 +1341,7 @@ fn html_dimension_px(value: &str) -> Option<f32> {
     html_dimension(value).and_then(|(n, percent)| (!percent).then_some(n))
 }
 
-/// An HTML dimension value (HTML §2.3.4.4) as its number and whether it is a
+/// An HTML dimension value (HTML Â§2.3.4.4) as its number and whether it is a
 /// percentage: the number as [`html_dimension_px`] reads it, a percentage
 /// when a `%` follows it, or follows a `.` with no digits after (`800.%`),
 /// whatever comes after the `%` (#1123 self-review).
@@ -1644,7 +1684,7 @@ mod tests {
     const UNLIMITED: Limits = Limits {
         budget: nesting::Budget {
             depth: usize::MAX,
-            work: usize::MAX,
+            work: nesting::Work::UNLIMITED,
             attrs_per_tag: usize::MAX,
             escapes: u64::MAX,
         },
@@ -2133,6 +2173,320 @@ mod tests {
                     prop_assert!(part.chars().count() <= MAX_LINK_TEXT_CHARS);
                     prop_assert!(!part.chars().any(invisible_in_link_text));
                 }
+            }
+        }
+    }
+
+    /// #2162 step 0: times each stage of one call for the shapes of the
+    /// issue, at 0, 100, 500 and 1,000 levels, each with the most tags the
+    /// budgets let through (at most 1,000,000). Run by hand, in a release
+    /// build: `cargo test -p mailcrane-mime --release -- --ignored
+    /// profile_2162 --nocapture`. Ammonia's time is the whole call with no
+    /// budget, less the passes after it, each timed on the output.
+    /// #2162: one `sanitize_html` call, with a 10 s backstop against a
+    /// hang (a debug build; the times are measured in release in the PR).
+    fn run_timed(label: &str, html: &str) -> SanitizedHtml {
+        let start = std::time::Instant::now();
+        let out = run(html, true);
+        let took = start.elapsed();
+        assert!(took < std::time::Duration::from_secs(10), "{label}: {took:?}");
+        out
+    }
+
+    /// #2162: `html` stays HTML, as the sanitiser without budgets makes it.
+    fn stays_html(label: &str, html: &str) {
+        let out = run_timed(label, html);
+        assert!(!out.html.starts_with("<pre>"), "{label}");
+        assert!(out.html == run_unlimited(html).html, "{label}");
+    }
+
+    /// #2162: `html` is shown as plain text, with no links.
+    fn falls_back(label: &str, html: &str) {
+        let out = run_timed(label, html);
+        assert!(out.html == fallback(html), "{label}");
+        assert!(out.links.is_empty(), "{label}");
+    }
+
+    /// The walk of `levels` `<div>`s: each at the depth of those before it.
+    fn walk_of_divs(levels: usize) -> usize {
+        levels * levels.saturating_sub(1) / 2
+    }
+
+    /// #2162: 1,000 levels, then as many of a tag html5ever walks the stack
+    /// for as [`MAX_WALK_WORK`] allows, stays HTML; one more falls back.
+    /// The walk is worked out from the shape: the `<div>`s at 0 to 999,
+    /// then the first tag at 1,000 and each after it at the depth the one
+    /// before leaves (`<li>` and `<table>` stay open until the next).
+    #[test]
+    fn the_walk_cap_is_the_boundary() {
+        let levels = 1000;
+        let divs = walk_of_divs(levels);
+        for (tag, first, each) in [
+            ("</p>", levels, levels),
+            ("<li>", levels, levels + 1),
+            ("<table>", levels, levels + 1),
+            ("<hr>", levels, levels),
+        ] {
+            let walk = |n: usize| divs + first + each * (n - 1);
+            let n = (MAX_WALK_WORK - divs - first) / each + 1;
+            assert!(walk(n) <= MAX_WALK_WORK && walk(n + 1) > MAX_WALK_WORK);
+            let html = |n: usize| format!("{}{}", "<div>".repeat(levels), tag.repeat(n));
+            assert_eq!(nesting::walk_work(&html(n)), walk(n), "{tag}");
+            stays_html(tag, &html(n));
+            falls_back(tag, &html(n + 1));
+        }
+    }
+
+    /// #2162: a `<br>` or a `</b>` makes html5ever walk nothing at 1,000
+    /// levels (no formatting element open), so it adds no walk, and only
+    /// [`MAX_NESTING_TAGS`] bounds it: the `<div>`s and the tags up to the
+    /// cap stay HTML, one more falls back.
+    #[test]
+    fn the_tag_cap_is_the_boundary() {
+        let levels = 1000;
+        for tag in ["<br>", "</b>"] {
+            let n = MAX_NESTING_TAGS - levels;
+            let html = |n: usize| format!("{}{}", "<div>".repeat(levels), tag.repeat(n));
+            assert_eq!(nesting::walk_work(&html(n)), walk_of_divs(levels), "{tag}");
+            stays_html(tag, &html(n));
+            falls_back(tag, &html(n + 1));
+        }
+    }
+
+    /// #2162: tags of [`MAX_ATTRS_PER_TAG`] attributes, as many as
+    /// [`MAX_ATTR_PAIR_WORK`] allows, stay HTML; one more falls back. Each
+    /// is `n(n-1)/2` pairs, a step for 8.
+    #[test]
+    fn the_attribute_pair_cap_is_the_boundary() {
+        let attrs: String = (0..MAX_ATTRS_PER_TAG).map(|i| format!(" a{i}")).collect();
+        let per_tag = MAX_ATTRS_PER_TAG * (MAX_ATTRS_PER_TAG - 1) / 2 / 8;
+        let n = MAX_ATTR_PAIR_WORK / per_tag;
+        let html = |n: usize| format!("<p{attrs}>x</p>").repeat(n);
+        assert_eq!(nesting::attr_pair_work(&html(n)), n * per_tag);
+        stays_html("at the cap", &html(n));
+        falls_back("one tag more", &html(n + 1));
+    }
+
+    /// #2162: the link pass looks over its whole frame stack for each text
+    /// in an open `<a>`, so such a text is charged as a walker: under a
+    /// link, 1,000 levels at 1 to 1,000, then each `<span>t</span>` at
+    /// 1,001 (`<span>`), 1,002 (the text) and 1,002 (`</span>`).
+    #[test]
+    fn text_in_an_open_link_is_charged_to_the_walk() {
+        let levels = 1000;
+        let divs = walk_of_divs(levels + 1);
+        let each = (levels + 1) + 2 * (levels + 2);
+        let n = (MAX_WALK_WORK - divs) / each;
+        let html = |n: usize| {
+            format!(
+                "<a href=\"https://example.org/\">{}{}",
+                "<div>".repeat(levels),
+                "<span>t</span>".repeat(n)
+            )
+        };
+        assert_eq!(nesting::walk_work(&html(n)), divs + each * n);
+        assert!(divs + each * (n + 1) > MAX_WALK_WORK);
+        let out = run_timed("at the cap", &html(n));
+        assert!(!out.links.is_empty());
+        stays_html("at the cap", &html(n));
+        falls_back("one more", &html(n + 1));
+    }
+
+    /// #2162: `<selectedcontent>` nests, and ammonia walks every ancestor
+    /// of each one (`is_within`), but the depth limit bounds them before
+    /// the walk cap: 23 after 1,000 levels stay HTML (3 ms in a release
+    /// build), 24 are too deep.
+    #[test]
+    fn selectedcontent_is_bounded_by_the_depth() {
+        let html = |n: usize| {
+            format!(
+                "{}{}",
+                "<div>".repeat(1000),
+                "<selectedcontent>".repeat(n)
+            )
+        };
+        assert!(nesting::walk_work(&html(24)) < MAX_WALK_WORK);
+        stays_html("23", &html(23));
+        falls_back("24", &html(24));
+    }
+
+    /// #2162: real mail is shallow: the walkers at 10 levels, many of them,
+    /// stay HTML.
+    #[test]
+    fn walkers_at_ten_levels_stay_html() {
+        for tag in ["</p>", "<li>", "<table>", "<hr>", "<br>", "</b>"] {
+            stays_html(
+                tag,
+                &format!("{}x{}", "<div>".repeat(10), tag.repeat(5_000)),
+            );
+        }
+    }
+
+    /// #2162: real mail's top: 30,000 paragraphs at depth 20, and a page of
+    /// 30,000 tags of 20 attributes each, stay HTML.
+    #[test]
+    fn large_real_mail_stays_html() {
+        stays_html(
+            "30,000 paragraphs",
+            &format!("{}{}", "<div>".repeat(20), "<p>x</p>".repeat(30_000)),
+        );
+        let attrs: String = (0..20).map(|i| format!(" a{i}=\"v\"")).collect();
+        stays_html("20 attributes", &format!("<p{attrs}>x</p>").repeat(30_000));
+    }
+
+    /// #2162: the link pass's `Visibility::close` looks for the closer's
+    /// element from the top of its stack (`rposition`), which costs a
+    /// walk only when the closer isn't the top. ammonia's output is a
+    /// serialised tree, so every closer closes the element on top, however
+    /// misnested the input: checked here on misnested shapes.
+    #[test]
+    fn closers_in_the_output_close_the_top() {
+        for html in [
+            "<b><i>x</b>y</i>",
+            "<a href=\"https://example.org/\"><div>x</a>y</div>",
+            "<p><font><b>x</p><p>y</p>",
+            "<table><tr><td><b>x</table>y",
+            "<ul><li><p>x<li>y</ul></p>",
+            "<span><div><span>x</div></span></span>",
+            "</p></b><DIV><P>x</div>",
+        ] {
+            let out = run(html, true).html;
+            let mut stack: Vec<String> = Vec::new();
+            let mut pos = 0;
+            while let Some(rel) = out.get(pos..).and_then(|rest| rest.find('<')) {
+                let lt = pos + rel;
+                if let Some(tag) = parse_tag(&out, lt) {
+                    let name = tag.name.to_ascii_lowercase();
+                    let void = ["area", "br", "col", "hr", "img", "wbr"];
+                    if !void.contains(&name.as_str()) {
+                        stack.push(name);
+                    }
+                    pos = tag.end;
+                    continue;
+                }
+                let rest = out.get(lt..).unwrap_or_default();
+                if let Some(after) = rest.strip_prefix("</") {
+                    let name: String = after
+                        .chars()
+                        .take_while(char::is_ascii_alphanumeric)
+                        .collect();
+                    assert_eq!(stack.pop(), Some(name), "{html}: {out}");
+                }
+                pos = lt + 1;
+            }
+            assert!(stack.is_empty(), "{html}: {out}");
+        }
+    }
+
+    #[test]
+    #[ignore = "timing table for #2162, run by hand in a release build"]
+    fn profile_2162() {
+        use std::time::{Duration, Instant};
+        fn best(mut f: impl FnMut()) -> Duration {
+            (0..3)
+                .map(|_| {
+                    let start = Instant::now();
+                    f();
+                    start.elapsed()
+                })
+                .min()
+                .unwrap_or_default()
+        }
+        let attrs: String = (0..MAX_ATTRS_PER_TAG).map(|i| format!(" a{i}")).collect();
+        let attr_tag = format!("<p{attrs}>x</p>");
+        let shapes: Vec<(&str, String, String, usize)> = vec![
+            ("</p>", String::new(), "</p>".into(), 1_000_000),
+            ("<li>", String::new(), "<li>".into(), 1_000_000),
+            ("<table>", String::new(), "<table>".into(), 1_000_000),
+            ("<hr>", String::new(), "<hr>".into(), 1_000_000),
+            ("<br>", String::new(), "<br>".into(), 1_000_000),
+            ("</b>", String::new(), "</b>".into(), 1_000_000),
+            ("</div>", String::new(), "</div>".into(), 1_000_000),
+            ("<dd>", String::new(), "<dd>".into(), 1_000_000),
+            (
+                "<selectedcontent>",
+                String::new(),
+                "<selectedcontent>".into(),
+                1_000_000,
+            ),
+            (
+                "open link",
+                "<a href=\"https://example.org/\">".into(),
+                "<span>t</span>".into(),
+                1_000_000,
+            ),
+            ("2,000 attrs", String::new(), attr_tag, 2_000),
+            ("levels only", String::new(), String::new(), 0),
+            (
+                "copies (100 <b x=N>)",
+                format!(
+                    "<p>{}</p>",
+                    (0..100).map(|i| format!("<b x={i}>")).collect::<String>()
+                ),
+                "<p>x</p>".into(),
+                1_000_000,
+            ),
+            (
+                "copies (font)",
+                "<p><font face=\"Arial\" color=\"red\" size=\"2\"><b>x</p>".into(),
+                "<p>x</p>".into(),
+                1_000_000,
+            ),
+        ];
+        println!("| shape | levels | tags | over_budget | ammonia | drop_hidden | process_images | collect_links | sanitize_html | walk | copies | pairs | tag count |");
+        println!("|---|---|---|---|---|---|---|---|---|---|---|---|---|");
+        for (label, head, tag, most) in &shapes {
+            let all = [0, 100, 500, 1000];
+            let levels_list: &[usize] = if label.starts_with("copies") { &all[..1] } else { &all };
+            for &levels in levels_list {
+                let make = |n: usize| format!("{head}{}x{}", "<div>".repeat(levels), tag.repeat(n));
+                let over = |n: usize| nesting::over_budget(&make(n), &LIMITS.budget);
+                let (mut lo, mut hi) = (0, *most);
+                if !over(hi) {
+                    lo = hi;
+                }
+                while lo < hi {
+                    let mid = lo + (hi - lo + 1) / 2;
+                    if over(mid) {
+                        hi = mid - 1;
+                    } else {
+                        lo = mid;
+                    }
+                }
+                let html = make(lo);
+                let scan = best(|| {
+                    let _ = nesting::over_budget(&html, &LIMITS.budget);
+                });
+                let mut out = String::new();
+                let whole = best(|| out = run_unlimited(&html).html);
+                let hidden = best(|| {
+                    let _ = hidden::drop_hidden(&out, true);
+                });
+                let images = best(|| {
+                    let _ = process_images(&out, &opts(true), None, &mut Counts::default());
+                });
+                let links = best(|| {
+                    let _ = collect_links(&out);
+                });
+                let call = best(|| {
+                    let _ = run(&html, true);
+                });
+                let ms = |d: Duration| format!("{:.1}", d.as_secs_f64() * 1000.0);
+                let rest = hidden + images + links;
+                let w = nesting::work_classes(&html);
+                println!(
+                    "| {label} | {levels} | {lo} | {} | {} | {} | {} | {} | {} | {} | {} | {} | {} |",
+                    ms(scan),
+                    ms(whole.saturating_sub(rest + scan)),
+                    ms(hidden),
+                    ms(images),
+                    ms(links),
+                    ms(call),
+                    w.walk,
+                    w.copies,
+                    w.attr_pairs,
+                    w.tags
+                );
             }
         }
     }
