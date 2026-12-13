@@ -177,6 +177,37 @@ CheckRun $r ($r.Code -eq 2 -and $r.Out -match 'not inside the repository') "outs
 $r = Run 'shot x' @{} @('-Serial', '127.0.0.1:5557') @('-OutDir', 'relout') (Join-Path $dir 'run1')
 CheckRun $r ($r.Code -eq 0 -and (Test-Path (Join-Path $dir 'run1/relout/x.png'))) 'a relative -OutDir lands where the script says'
 
+# 13. tap-text, text-env and clear (#722): the dump fixture is what uiautomator writes (bounds last in the node)
+$dump = '<hierarchy><node index="0" text="Server" content-desc="" bounds="[100,400][500,480]" />' +
+    '<node index="1" text="Tom''s &amp; Co" bounds="[0,0][10,10]" /><node index="2" text="" content-desc="Add account" bounds="[200,1000][600,1100]" />' +
+    '<node index="3" text="Server" bounds="[100,1500][500,1580]" /><node index="4" text="Nobounds" /></hierarchy>'
+$r = Run "tap-text `"Add account`" 2`ntap-text `"Server`" 2`ntap-text `"Server`" 2 last`ntap-text `"Tom's & Co`" 2" @{ FAKE_DUMP = $dump }
+CheckRun $r ($r.Code -eq 0 -and $r.Out -match 'ok, 4 steps') "tap-text finds nodes by text or content-desc (exit $($r.Code))"
+$taps = @($r.Log -split "`n" | Where-Object { $_ -match 'shell input tap' } | ForEach-Object { ($_ -replace '^.*input tap ', '').Trim() })
+Check (($taps -join '|') -eq '400 1050|300 440|300 1540|5 5') "it taps the centre of the bounds, the first or the last match (got $($taps -join '|'))"
+$r = Run "tap-text `"Missing`" 1`nshot never" @{ FAKE_DUMP = $dump }
+CheckRun $r ($r.Code -eq 1 -and $r.Out -match "FAIL step 1 .*timeout after 1 s: no node with the text 'Missing' to tap") 'tap-text fails with a clear line when the text never shows'
+Check ($r.Log -notmatch 'input tap' -and -not (Test-Path (Join-Path $r.Work 'out/never.png'))) 'nothing is tapped and later steps do not run'
+$r = Run "tap-text `"Server`" 1" @{ FAKE_DUMP = '<node text="Server" /><node text="Other" bounds="[0,0][4,4]" />' }
+CheckRun $r ($r.Code -eq 1 -and $r.Out -match 'no bounds') 'a node without bounds is named, not tapped, among nodes that have them'
+$r = Run "tap-text `"Server`" 1" @{ FAKE_DUMP = '<node text="Server" /><node text="Server" bounds="[10,10][30,30]" />' }
+CheckRun $r ($r.Code -eq 0 -and $r.Log -match 'input tap 20 20') 'a first match without bounds does not hide a later one that has them'
+$r = Run "tap-text `"Server`" 1" @{ FAKE_IDLE_ERR = '1' }
+CheckRun $r ($r.Code -eq 1 -and $r.Out -match 'never went idle') 'tap-text names an idle-state error too'
+$r = Run "tap-text Server" @{}
+CheckRun $r ($r.Code -eq 2 -and $r.Out -match 'tap-text needs') 'tap-text without quotes is refused before any tap'
+$r = Run "tap-text `"Server`" 2" @{ FAKE_PHONE = '1' }
+CheckRun $r ($r.Code -eq 2 -and $r.Out -match 'not an emulator' -and $r.Log -notmatch 'uiautomator|input') 'tap-text never runs on a phone'
+$r = Run "clear`ntext-env QA_TEST_SECRET" @{ QA_TEST_SECRET = 'sEcr3t.pw' }
+CheckRun $r ($r.Code -eq 0 -and $r.Log -match 'input text sEcr3t.pw' -and $r.Log -match 'keyevent KEYCODE_MOVE_END (KEYCODE_DEL ){63}KEYCODE_DEL') 'clear presses End and 64 Delete, text-env types the variable'
+Check ($r.Out -notmatch 'sEcr3t') 'a text-env value is never printed'
+$r = Run "text-env QA_TEST_UNSET`nshot never" @{}
+CheckRun $r ($r.Code -eq 1 -and $r.Out -match 'FAIL step 1 \(text-env QA_TEST_UNSET\): environment variable QA_TEST_UNSET is unset') 'an unset text-env variable fails by name'
+$r = Run "text-env QA_TEST_SECRET" @{ QA_TEST_SECRET = 'bad;value' }
+CheckRun $r ($r.Code -eq 1 -and $r.Out -notmatch 'bad;value') 'a value text cannot type fails without printing it'
+$r = Run "text-env lower" @{}
+CheckRun $r ($r.Code -eq 2) 'a lower-case variable name is refused'
+
 Remove-Item -LiteralPath $dir -Recurse -Force
 if ($failed -gt 0) { Write-Output "$failed check(s) failed"; exit 1 }
 Write-Output 'all checks passed'
