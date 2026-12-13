@@ -582,6 +582,9 @@ Check ($null -ne (Get-MemoryRefusal)) 'a mocked reading of 2000 MB is refused'
 $env:MAILCRANE_START_FREE_MB = '8000'
 Check ($null -eq (Get-MemoryRefusal)) 'a mocked reading of 8000 MB is allowed'
 Remove-Item Env:MAILCRANE_START_FREE_MB
+# The memory is read again before each seat, not once for the whole start: the gate sits in the seat loop.
+$src = Get-Content -Raw (Join-Path $PSScriptRoot 'start-fleet.ps1')
+Check ($src -match '(?s)foreach \(\$seat in \$Seats\) \{\s*\r?\n\s*# Memory again before each seat.*?Get-MemoryRefusal.*?Start-Process powershell') 'the memory gate runs before each seat starts'
 
 Remove-Item -Recurse -Force $tmp -ErrorAction SilentlyContinue
 if ($failed -gt 0) { Write-Host "$failed check(s) failed"; exit 1 }

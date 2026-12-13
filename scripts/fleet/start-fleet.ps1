@@ -960,6 +960,9 @@ foreach ($try in 1, 2) {
 
 try {
 foreach ($seat in $Seats) {
+    # Memory again before each seat, not once for the whole start: each seat costs about 0.6 GB (#2013).
+    $seatRefusal = if ($Restart) { $null } else { Get-MemoryRefusal -1 $Force.IsPresent }
+    if ($seatRefusal) { Stop-Fleet "before mailbot.${seat}: $seatRefusal" }
     $dir = if ($seat -eq 'lead') { $root } else { Initialize-Worktree $seat }
     $target = Join-Path $root ".worktrees\target-$seat"
     # Per seat, every start (#1098 B; #984 for the synapse pre-approval): the maintainer's own settings

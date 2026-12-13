@@ -23,7 +23,7 @@
   "heavy-sccache.test.ps1": 69,
   "heavy-server.test.ps1": 39,
   "heavy-slots.test.ps1": 139,
-  "heavy-stress.test.ps1": 22,
+  "heavy-stress.test.ps1": 45,
   "heavy-threads.test.ps1": 47,
   "issue-refs.test.ps1": 1,
   "merge-check.test.ps1": 33,

@@ -117,7 +117,7 @@ In a fleet seat, a PreToolUse hook (scripts/fleet/heavy-guard.ps1) refuses heavy
 through this wrapper; it's best-effort, so the rule, not the hook, is what binds. scripts/fleet/heavy.sh
 is the Git Bash twin and shares the same mutex.
 
-Stress runs (#2013): a command with -Repeat or a repeat loop is refused with exit 4 while another job that isn't
+Stress runs (#2013): a command with -Repeat or a loop with an explicit repeat count is refused with exit 4 while another job that isn't
 a stress run waits for a slot.
 
 Exit codes: the command's own; 2 for usage; 3 when it waited too long; 4 for a refused stress run. A run stopped by its watchdog or
@@ -674,25 +674,25 @@ if ($priorityAsked) {
 }
 
 # Stress runs (#2013): a 10-run stress job held the slot for 25 minutes while merge-path work waited. A
-# command with a -Repeat argument (--repeat too) or a repeat loop (for/foreach/while (...), 1..N |) is a
-# stress run, and is refused with exit 4 while any other heavy job that isn't a stress run waits for a
-# slot (it has a live job record but holds no slot). Only a run starting while one waits is refused: one
-# already running isn't stopped. Every other job counts as merge-path work: the
-# command line can't tell a merge-path job from any other.
+# command is a stress run when it has a -Repeat or --repeat argument, or a loop with an explicit repeat
+# count: PowerShell `for (...; $i -lt N; ...)` or `1..N`, bash `$(seq N)`, `{1..N}` or `while true`, cmd
+# `for /L`. A loop over names (`for p in core store`) is one pass, not stress. It is refused with exit 4
+# while another heavy job that isn't a stress run waits for a slot (its job record says `waiting`, and
+# `stress` is false: both are written by that run itself, from its whole command line, which the record's
+# `command` cuts at 120 characters). Only a run starting while one waits is refused: one already running
+# isn't stopped. Every other job counts as merge-path work: the command line can't tell a merge-path job
+# from any other.
 function Test-StressCommand([string[]] $Words) {
-    # The loop patterns need the whole command line, the -Repeat test each word.
     $text = $Words -join ' '
     foreach ($w in @($Words | ForEach-Object { "$_" -split '\s+' })) { if ($w -match '^--?repeat([=:]|$)') { return $true } }
-    foreach ($w in @($text)) {
-        if ($w -match '\b(for|foreach|while)\s*\(' -or $w -match '\b\d+\s*\.\.\s*\d+\s*\|') { return $true }
-    }
-    return $false
+    return [bool]($text -match '\bfor\s*\([^)]*(-lt|-le|<=?)\s*\d+' -or $text -match '\b\d+\s*\.\.\s*\d+\b' -or
+        $text -match '\bseq\s+(-\S+\s+)*\d+' -or $text -match '\bfor\s+/L\b' -or $text -match '\bwhile\s+(true|:|\$true|1)\b')
 }
-if (-not $isSweep -and (Test-StressCommand $Command)) {
-    $holderPids = @(foreach ($p in $lockPaths) { $h = Read-Holder $p; if ($h) { [int]$h.pid } })
+$isStress = Test-StressCommand $Command
+if (-not $isSweep -and $isStress) {
     $queued = @(Get-HeavyJobRecords $lockPath | Where-Object {
-        [int]$_.pid -ne $PID -and $null -eq $_.endedTicks -and ([int]$_.pid -notin $holderPids) -and
-        -not (Test-StressCommand @("$($_.command)")) -and (Test-HeavyJobAlive ([int]$_.pid) ([long]$_.pidStart))
+        [int]$_.pid -ne $PID -and $null -eq $_.endedTicks -and $_.waiting -eq $true -and $_.stress -ne $true -and
+        (Test-HeavyJobAlive ([int]$_.pid) ([long]$_.pidStart))
     })
     if ($queued.Count -gt 0) {
         Write-Host "heavy: stress run refused: $($queued[0].seat) has a job waiting for a slot ($($queued[0].command)); try again when it has run."
@@ -1026,10 +1026,14 @@ function Write-JobRecord($EndedTicks = $null, $ExitCode = $null) {
         [pscustomobject]@{
             pid = $PID; pidStart = $myStart; seat = Get-Seat; dir = Get-WorkDir; command = $jobCommand
             target = $jobTarget; sinceTicks = $script:jobSince; endedTicks = $EndedTicks; exit = $ExitCode
+            # Whether this run waits for a slot (false once it holds one, and at its end, a server's too) and
+            # whether it is a stress run, from its whole command line (#2013).
+            stress = [bool]$script:isStress; waiting = ($null -eq $EndedTicks -and $script:jobWaiting)
         } | ConvertTo-Json -Compress | Set-Content -Encoding utf8 -LiteralPath $jobRecordPath -ErrorAction Stop
     } catch {}
 }
 $jobSince = [DateTime]::UtcNow.Ticks
+$jobWaiting = $true
 # Records of runs that started over 24 hours ago and have ended are of no use to anyone any more. A
 # server's (#1210) runs on all day, and keeps its target folder safe from disk-sweep while it does.
 foreach ($old in @(Get-HeavyJobRecords $lockPath)) {
@@ -1229,11 +1233,15 @@ try {
             Write-Records
         }
         $held = $true
+        $jobWaiting = $false
+        Write-JobRecord
         # Checked again while holding the slot: another job may have taken the memory meanwhile. Not for
         # disk-sweep, which never waits for memory.
         $freeNow = Get-FreeMB
         if (-not $isSweep -and ($null -eq $freeNow -or $freeNow -lt $needMB)) {
             Release-Slots
+            $jobWaiting = $true
+            Write-JobRecord
             $why = if ($null -eq $freeNow) { 'no reading of available memory' } else { "it dropped again under $needMB MB" }
             if ([DateTime]::UtcNow -ge $deadline) { Exit-Busy "memory ($why)" }
             Write-Host "heavy: memory before starting: $why; letting go and waiting again."
