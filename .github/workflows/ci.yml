@@ -959,21 +959,22 @@ jobs:
   # The fleet's scripts are Windows PowerShell; their own tests (fakes, short
   # sleeps, no real build, a test-only mutex) keep them honest (#649, #729).
   # Every scripts/fleet/*.test.ps1 and test-*.ps1 runs, so a new one needs no
-  # change here. Three shards, split by the measured seconds in
+  # change here. Four shards (#2100: three were full at 600 s each, so every new test
+  # failed the plan check; run-fleet-tests.test.ps1 checks that -Shards, the matrix and the job name agree), split by the measured seconds in
   # scripts/fleet/test-times.json (#1351, #2040): two shards dealt by name left one at
   # 771 s of its 780 s deadline, and a merge-queue run cut it off with every test
-  # passing. Each shard takes about 450 s. The 780 s deadline stays as the backstop
+  # passing. Each shard is planned at about 450 s. The 780 s deadline stays as the backstop
   # for a hang. needs.fleet.result is failure if any shard failed, so ci-ok needs
   # the job, not shard names. Not fail-fast: a cancelled shard would hide its own
   # failures (#681).
   fleet:
-    name: fleet (${{ matrix.shard }}/3)
+    name: fleet (${{ matrix.shard }}/4)
     needs: changes
     if: needs.changes.outputs.fleet == 'true'
     strategy:
       fail-fast: false
       matrix:
-        shard: [1, 2, 3]
+        shard: [1, 2, 3, 4]
     runs-on: windows-latest
     timeout-minutes: 15
     permissions:
@@ -993,7 +994,7 @@ jobs:
         shell: powershell
         env:
           SHARD: ${{ matrix.shard }}
-        run: scripts/fleet/run-fleet-tests.ps1 -TimeoutSeconds 300 -DeadlineSeconds 780 -Shard $env:SHARD -Shards 3
+        run: scripts/fleet/run-fleet-tests.ps1 -TimeoutSeconds 300 -DeadlineSeconds 780 -Shard $env:SHARD -Shards 4
 
   # Workflow files are checked before review reads them (#1201): #1193's toLower(), not an
   # expression function, would have stopped qa-gate.yml on every trigger, and a workflow run by a

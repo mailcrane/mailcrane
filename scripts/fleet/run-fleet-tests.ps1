@@ -38,7 +38,7 @@ scripts/fleet/run-fleet-tests.ps1 -Shard 2 -Shards 2
 Runs the second of two shards of the tests, split by the times in test-times.json.
 
 .EXAMPLE
-scripts/fleet/run-fleet-tests.ps1 -PlanOnly -Shards 3
+scripts/fleet/run-fleet-tests.ps1 -PlanOnly -Shards 4
 Prints each shard's planned seconds and files.
 #>
 [CmdletBinding()]
