@@ -451,7 +451,10 @@ impl FolderSyncer<'_> {
         };
 
         if let Some(modseq) = cached.modseq {
-            let uidvalidity = u32::try_from(cached.uidvalidity).ok();
+            // RFC 7162 §3.2.5: QRESYNC needs the folder's UIDVALIDITY, an
+            // `nz-number` (RFC 9051 §9). A server that sent 0 gets a plain
+            // SELECT, so the folder keeps syncing without QRESYNC (#1993).
+            let uidvalidity = u32::try_from(cached.uidvalidity).ok().filter(|v| *v != 0);
             if let Some(uidvalidity) = uidvalidity.filter(|_| self.session.supports_qresync()) {
                 if self.session.enable_qresync().await? {
                     return self.qresync(folder, &cached, uidvalidity, modseq).await;
