@@ -643,7 +643,7 @@ async fn remove_leftovers(
 
 /// Deletes `leftover`'s copies other than `kept` (only those its tries sent,
 /// so not another client's). False when the server's search had no answer,
-/// so it is tried again later.
+/// or it wouldn't send one of the copies, so it is tried again later.
 async fn remove_copies(
     session: &mut Session,
     leftover: &DraftUploadLeftover,
@@ -659,10 +659,8 @@ async fn remove_copies(
     let candidates = hits
         .into_iter()
         .filter(|uid| *uid >= leftover.first_uidnext && !kept.contains(uid));
-    let gone: Vec<u32> = sent_here(session, candidates, &leftover.hashes)
-        .await?
-        .into_iter()
-        .collect();
+    let (ours, unread) = sent_here(session, candidates, &leftover.hashes).await?;
+    let gone: Vec<u32> = ours.into_iter().collect();
     if !gone.is_empty() {
         session
             .uid_store_flag(&gone, SystemFlag::Deleted, true)
@@ -671,7 +669,9 @@ async fn remove_copies(
             session.uid_expunge(&gone).await?;
         }
     }
-    Ok(true)
+    // A copy the server wouldn't send may still be one of ours: the
+    // leftover stays for the next pass (#2205 self-review).
+    Ok(!unread)
 }
 
 /// SHA-256 of a message this install APPENDs, recorded with the floor.
@@ -684,24 +684,37 @@ fn upload_hash(message: &[u8]) -> Option<[u8; 32]> {
 /// (#2205 review): another client's copy under the same Message-ID never
 /// matches, so it isn't taken as this install's and stays a conflict copy. A
 /// server that changes the bytes it stores only loses the match, as before.
+/// True with them when the server refused to send one of the copies, which
+/// is then not among them.
 async fn sent_here(
     session: &mut Session,
     uids: impl IntoIterator<Item = u32>,
     hashes: &[[u8; 32]],
-) -> Result<BTreeSet<u32>, ChangeError> {
+) -> Result<(BTreeSet<u32>, bool), ChangeError> {
     let mut out = BTreeSet::new();
+    let mut unread = false;
     if hashes.is_empty() {
-        return Ok(out);
+        return Ok((out, unread));
     }
     for uid in uids {
-        let Some(raw) = session.uid_fetch_body(uid).await? else {
-            continue;
+        // A FETCH the server refuses for one copy (another client expunged it
+        // after the search, say) means that copy isn't ours to take or
+        // delete; it doesn't stop the others or the draft's upload. A lost
+        // connection still fails, as it fails the next command anyway.
+        let raw = match session.uid_fetch_body(uid).await {
+            Ok(Some(raw)) => raw,
+            Ok(None) => continue,
+            Err(ImapError::CommandFailed) => {
+                unread = true;
+                continue;
+            }
+            Err(error) => return Err(error.into()),
         };
         if upload_hash(&raw).is_some_and(|h| hashes.contains(&h)) {
             out.insert(uid);
         }
     }
-    Ok(out)
+    Ok((out, unread))
 }
 
 /// Puts off `draft`'s next upload after `error`. A draft is never dropped:
@@ -771,7 +784,11 @@ async fn upload_one(
     // at or above that try's UIDNEXT, is taken as this upload, and the rest go
     // with the old copy below.
     let leftovers: BTreeSet<u32> = match &floor {
-        Some(f) => sent_here(session, before.range(f.first_uidnext..).copied(), &f.hashes).await?,
+        Some(f) => {
+            sent_here(session, before.range(f.first_uidnext..).copied(), &f.hashes)
+                .await?
+                .0
+        }
         None => BTreeSet::new(),
     };
     let adopted = floor

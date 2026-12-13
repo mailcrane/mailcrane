@@ -1636,6 +1636,40 @@ async fn a_leftover_the_server_keeps_refusing_does_not_hold_back_drafts() {
     );
 }
 
+/// A leftover copy the server won't send (#2205 self-review) can't be
+/// checked: the leftover is kept for next time, and the other drafts go.
+#[tokio::test]
+async fn a_leftover_copy_the_server_wont_send_is_kept_for_later() {
+    let imap = fake(&[], true).await;
+    let store = Store::open_in_memory().expect("store");
+    let account = setup(&imap, &store).await;
+    let gone = save_draft(&store, account, None, &fields("Deleted"), NOW).expect("saved");
+    upload_losing_the_append_ok(&imap, &store, account, NOW).await;
+    delete_draft(&store, gone, NOW + 1).expect("deleted");
+    save_draft(&store, account, None, &fields("Still going"), NOW + 2).expect("saved");
+
+    let refusing = flaky(
+        &imap,
+        &[Fault::RefuseCommand {
+            folder: None,
+            text: "BODY.PEEK[]".into(),
+        }],
+    )
+    .await;
+    let report = upload(&refusing, &store, account, LATER).await;
+    assert_eq!(report.uploaded, 1, "the new draft still goes");
+    assert_eq!(
+        store.draft_upload_leftovers(account).expect("read").len(),
+        1,
+        "kept for the next try"
+    );
+    assert_eq!(
+        live_drafts(&imap).await.len(),
+        2,
+        "nothing deleted unchecked"
+    );
+}
+
 /// The APPEND went through but recording it kept failing (#2056): the next
 /// pass adopts the copy, with no second APPEND and no conflict draft.
 #[tokio::test]
