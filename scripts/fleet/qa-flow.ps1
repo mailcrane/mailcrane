@@ -10,9 +10,10 @@ The flow file has one step per line; blank lines and lines starting with # are i
   tap <x> <y>                  adb input tap
   swipe <x1> <y1> <x2> <y2> [ms]
   text <words>                 adb input text; only letters, digits, space and @ . _ - are allowed
-  key <name>                   BACK, HOME, ENTER, TAB or DEL (or a KEYCODE_ name)
+  key <name>                   BACK, HOME, ENTER, TAB or DEL (or a KEYCODE_ name, or a number such as 111, ESCAPE,
+                               which hides the keyboard)
   sleep <seconds>              at most 60
-  wait-text "<text>" [seconds] polls the screen (uiautomator dump) inside the script, once a second
+  wait-text "<text>" [seconds] polls the screen (`adb exec-out uiautomator dump /dev/tty`) inside the script, once a second
                                (QA_FLOW_POLL_MS for tests; ASCII text only), until the text is on screen; default 20 s.
                                The match is the WHOLE text or content description of one node, case-sensitive:
                                "Reply" does not match "noreply@example.com" or "reply". A timeout fails the
@@ -21,6 +22,9 @@ The flow file has one step per line; blank lines and lines starting with # are i
                                polls like wait-text, then taps the centre of the node whose text or content-desc is
                                the whole text (the first such node on screen, or the last with "last"; default wait
                                10 s). Fails with a clear message when the text never shows or its node has no bounds (#722).
+  tap-text-if "<text>" [seconds]
+                               taps like tap-text, but when the text doesn't show within the seconds (default 3) the
+                               step is done and the flow goes on: for a dialog that only some builds show (#2211).
   clear                        empties the focused text field (End, then 64 Delete presses)
   text-env <NAME>              types the value of the environment variable NAME (a secret stays out of the flow
                                file and out of every message: only the name is printed); it takes the same
@@ -39,6 +43,10 @@ On a failure: `qa-flow: FAIL step <n> (<line>): <why>` (steps after it don't run
 Exit codes: 0 ok, 1 a step failed, 2 refused (bad flow, not an emulator, device down).
 Screenshots go to -OutDir, default .worktrees/qa-artifacts/flow-<flow name>/ of the main checkout.
 
+The dump must hold at least one <node>: a dump that is empty, only the status line, or has no node is retried until
+the time is up and then reported with its byte count (#2211). Without adb on PATH, platform-tools of ANDROID_HOME
+or ANDROID_SDK_ROOT is used; with neither the run is refused naming both.
+
 For the tests: QA_FLOW_ADB swaps adb for a fake.
 #>
 [CmdletBinding()]
@@ -51,8 +59,8 @@ param(
 $ErrorActionPreference = 'Stop'
 
 function Exit-Refused([string] $Why) { [Console]::Out.WriteLine("qa-flow: refused: $Why"); exit 2 }
-$adbExe = if ($env:QA_FLOW_ADB) { $env:QA_FLOW_ADB } else { 'adb' }
 . (Join-Path $PSScriptRoot 'emu-guard.ps1')
+try { $adbExe = Find-AdbExe $env:QA_FLOW_ADB } catch { Exit-Refused $_.Exception.Message }
 $pollMs = 1000
 if ($env:QA_FLOW_POLL_MS -match '^\d+$') { $pollMs = [int]$env:QA_FLOW_POLL_MS }
 
@@ -69,7 +77,7 @@ foreach ($raw in (Get-Content -LiteralPath $Flow -Encoding UTF8)) {
     $name = ($line -split '\s+', 2)[0]
     $rest = if ($line.Length -gt $name.Length) { $line.Substring($name.Length).Trim() } else { '' }
     # Doubled spaces and tabs outside quotes are one space (so aligned columns still parse).
-    if ($name -notin 'wait-text', 'tap-text') { $rest = $rest -replace '\s+', ' ' }
+    if ($name -notin 'wait-text', 'tap-text', 'tap-text-if') { $rest = $rest -replace '\s+', ' ' }
     $arg = $null
     switch ($name) {
         'tap' { if ($rest -notmatch '^\d+ \d+$') { $bad = 'tap needs <x> <y>' } else { $arg = $rest -split ' ' } }
@@ -84,6 +92,10 @@ foreach ($raw in (Get-Content -LiteralPath $Flow -Encoding UTF8)) {
         'tap-text' {
             if ($rest -notmatch '^"([^"]+)"(?: (\d{1,3}))?(?: (first|last))?$') { $bad = 'tap-text needs "<text>" [seconds] [first|last]' }
             else { $arg = @($Matches[1], $(if ($Matches[2]) { [int]$Matches[2] } else { 10 }), $(if ($Matches[3]) { $Matches[3] } else { 'first' })) }
+        }
+        'tap-text-if' {
+            if ($rest -notmatch '^"([^"]+)"(?: (\d{1,3}))?$') { $bad = 'tap-text-if needs "<text>" [seconds]' }
+            else { $arg = @($Matches[1], $(if ($Matches[2]) { [int]$Matches[2] } else { 3 }), 'first') }
         }
         'clear' { if ($rest) { $bad = 'clear takes no argument' } else { $arg = '' } }
         'text-env' { if ($rest -cnotmatch '^[A-Z][A-Z0-9_]{0,63}$') { $bad = 'text-env needs the NAME of an environment variable (capitals, digits, _)' } else { $arg = $rest } }
@@ -133,6 +145,20 @@ function Save-Shot([string] $Name) {
     Write-Output $file
     $script:shotCount++
 }
+# The screen as XML. `exec-out` hands the bytes over raw (`shell` rewrites line ends and merges stderr, and
+# `dump /dev/tty` through it often yielded only the status line, #2211). The status line is dropped; a dump with no
+# <node> is no dump: $script:DumpError says so with its byte count, and the caller polls again.
+function Get-UiDump {
+    $script:DumpError = $null
+    $r = Invoke-Adb $Serial @('exec-out', 'uiautomator', 'dump', '/dev/tty') -KeepErr
+    $text = $r.Out -replace 'UI hierarchy dumped to: [^\s<]+', ''
+    if ($text -match 'could not get idle state') { $script:IdleError = $true }
+    if ($text -notmatch '<node\b') {
+        $script:DumpError = "uiautomator gave no screen XML ($($r.Out.Length) bytes, exit $($r.Code))"
+        return ''
+    }
+    return $text
+}
 # The bounds of the node whose text or content-desc is the whole text, as @(x1, y1, x2, y2), from a uiautomator dump:
 # the first such node, or the last. $null when there is none, or its node has no bounds="[x1,y1][x2,y2]".
 function Get-NodeBounds([string] $Dump, [string] $Text, [string] $Which) {
@@ -151,13 +177,12 @@ function Get-NodeBounds([string] $Dump, [string] $Text, [string] $Which) {
     if ($Which -eq 'last') { return $found[-1] }
     return $found[0]
 }
-function Tap-Text([string] $Text, [int] $Seconds, [string] $Which) {
+function Tap-Text([string] $Text, [int] $Seconds, [string] $Which, [switch] $Optional) {
     $deadline = [DateTime]::UtcNow.AddSeconds($Seconds)
-    $idleError = $false
+    $script:IdleError = $false
     $script:NodeWithoutBounds = $false
     do {
-        $dump = (Invoke-Adb $Serial @('shell', 'uiautomator', 'dump', '/dev/tty') -KeepErr).Out
-        if ($dump -match 'could not get idle state') { $idleError = $true }
+        $dump = Get-UiDump
         $b = Get-NodeBounds $dump $Text $Which
         if ($null -ne $b -and $b.Count -eq 4) {
             Invoke-Step @('shell', 'input', 'tap', [string][int](($b[0] + $b[2]) / 2), [string][int](($b[1] + $b[3]) / 2))
@@ -166,8 +191,9 @@ function Tap-Text([string] $Text, [int] $Seconds, [string] $Which) {
         }
         Start-Sleep -Milliseconds $pollMs
     } while ([DateTime]::UtcNow -lt $deadline)
+    if ($Optional -and -not $script:NodeWithoutBounds) { return }
     $noBounds = $script:NodeWithoutBounds
-    $why = if ($noBounds) { " (a node has that text but no bounds to tap)" } elseif ($idleError) { " (uiautomator said 'could not get idle state': the screen never went idle; wait for it to stop first)" } else { '' }
+    $why = if ($noBounds) { " (a node has that text but no bounds to tap)" } elseif ($script:IdleError) { " (uiautomator said 'could not get idle state': the screen never went idle; wait for it to stop first)" } elseif ($script:DumpError) { " ($script:DumpError)" } else { '' }
     throw "timeout after $Seconds s: no node with the text '$Text' to tap$why"
 }
 function Wait-Text([string] $Text, [int] $Seconds) {
@@ -176,14 +202,13 @@ function Wait-Text([string] $Text, [int] $Seconds) {
     $android = $Text.Replace('&', '&amp;').Replace('<', '&lt;').Replace('>', '&gt;').Replace('"', '&quot;')
     $needles = @($android, [Security.SecurityElement]::Escape($Text), $Text, ($Text -replace "'", '&apos;')) | Select-Object -Unique
     $deadline = [DateTime]::UtcNow.AddSeconds($Seconds)
-    $idleError = $false
+    $script:IdleError = $false
     do {
-        $dump = (Invoke-Adb $Serial @('shell', 'uiautomator', 'dump', '/dev/tty') -KeepErr).Out
-        if ($dump -match 'could not get idle state') { $idleError = $true }
+        $dump = Get-UiDump
         foreach ($needle in $needles) { if ($dump -cmatch ('(?:^|\s)(?:text|content-desc)="' + [regex]::Escape($needle) + '"')) { return } }
         Start-Sleep -Milliseconds $pollMs
     } while ([DateTime]::UtcNow -lt $deadline)
-    $why = if ($idleError) { " (uiautomator said 'could not get idle state': the screen never went idle, e.g. an animation or a sync spinner; wait for it to stop first)" } else { '' }
+    $why = if ($script:IdleError) { " (uiautomator said 'could not get idle state': the screen never went idle, e.g. an animation or a sync spinner; wait for it to stop first)" } elseif ($script:DumpError) { " ($script:DumpError)" } else { '' }
     throw "timeout after $Seconds s waiting for text '$Text'$why"
 }
 
@@ -197,10 +222,11 @@ try {
                 'tap' { Invoke-Step (@('shell', 'input', 'tap') + $s.Arg) }
                 'swipe' { Invoke-Step (@('shell', 'input', 'swipe') + $s.Arg) }
                 'text' { Invoke-Step @('shell', 'input', 'text', ($s.Arg -replace ' ', '%s')) }
-                'key' { $k = $s.Arg.ToUpperInvariant(); if (-not $k.StartsWith('KEYCODE_')) { $k = "KEYCODE_$k" }; Invoke-Step @('shell', 'input', 'keyevent', $k) }
+                'key' { $k = $s.Arg.ToUpperInvariant(); if ($k -notmatch '^\d+$' -and -not $k.StartsWith('KEYCODE_')) { $k = "KEYCODE_$k" }; Invoke-Step @('shell', 'input', 'keyevent', $k) }
                 'sleep' { Start-Sleep -Milliseconds ([int]($s.Arg * 1000)) }
                 'wait-text' { Wait-Text $s.Arg[0] $s.Arg[1] }
                 'tap-text' { Tap-Text $s.Arg[0] $s.Arg[1] $s.Arg[2] }
+                'tap-text-if' { Tap-Text $s.Arg[0] $s.Arg[1] $s.Arg[2] -Optional }
                 'clear' { Invoke-Step (@('shell', 'input', 'keyevent', 'KEYCODE_MOVE_END') + @(1..64 | ForEach-Object { 'KEYCODE_DEL' })) }
                 'text-env' {
                     $v = [Environment]::GetEnvironmentVariable($s.Arg)

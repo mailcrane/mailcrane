@@ -7,6 +7,21 @@ state, the config reader and its validation, and the qemu check. Dot-sourced, ne
 The caller defines $adbExe (the adb to run) and Exit-Refused (prints why and exits 1) before calling these.
 #>
 
+# The adb to run (#2211): the override when one is given (the tests' fake), else `adb` when PATH has it, else
+# platform-tools of ANDROID_HOME, then ANDROID_SDK_ROOT. Throws a message naming both variables when none has it.
+function Find-AdbExe([string] $Override) {
+    if ($Override) { return $Override }
+    if (Get-Command 'adb' -CommandType Application -ErrorAction SilentlyContinue) { return 'adb' }
+    foreach ($sdk in @($env:ANDROID_HOME, $env:ANDROID_SDK_ROOT)) {
+        if (-not $sdk) { continue }
+        foreach ($n in 'adb.exe', 'adb', 'adb.cmd') {
+            $p = Join-Path (Join-Path $sdk 'platform-tools') $n
+            if (Test-Path -LiteralPath $p -PathType Leaf) { return $p }
+        }
+    }
+    throw 'adb is not on PATH, and neither ANDROID_HOME nor ANDROID_SDK_ROOT has platform-tools\adb. Install the platform-tools or set one of them.'
+}
+
 # Native tools (adb, gh, maestro): Windows PowerShell 5.1 turns any stderr line from a native call into a
 # terminating error under 'Stop' (adb's "daemon not running", "device not found"), so they run under
 # 'Continue' and are judged by exit code and stdout (#1170 review). -KeepErr merges stderr into the text.

@@ -3,12 +3,14 @@
 Adds the dev-mail test account to the debug app on an emulator, through the real setup screens (#722).
 
 .DESCRIPTION
-    scripts/fleet/qa/account.ps1 [-Serial <adb serial>] [-Config <emulators.json>] [-Account test|test2]
+    scripts/fleet/qa/account.ps1 [-Serial <adb serial>] [-Config <emulators.json>] [-Account test|test2] [-LaunchSeconds 30]
 
 After the emulator check (refused with exit 2 on anything that isn't an emulator, before any other adb call),
 makes sure app.mailcrane.debug is in the foreground (it starts it when it isn't), then drives Welcome ->
-Add account -> Set up manually -> the IMAP, SMTP and login fields -> Sign in with qa-flow.ps1's tap-text,
-clear and text-env steps, and waits for the Inbox.
+Add account (and the debug-build dialog's "I understand", when the build shows it) -> Set up manually -> the IMAP, SMTP and login fields -> Sign in with qa-flow.ps1's tap-text,
+clear and text-env steps, and waits for the Inbox. The launch waits up to -LaunchSeconds (default 30) for the app's focus and then for its
+first screen (the splash may show meanwhile); the keyboard is hidden (keyevent 111) before each field is tapped,
+so the fields below it stay reachable.
 
 The account details are read from the table in docs/dev-mail.md (email and user name, password, the IMAP and
 SMTP host and SSL/TLS port), so the doc stays the one place that has them. `cargo xtask dev-mail` must be
@@ -18,7 +20,7 @@ and never printed. Exits 0 when the Inbox showed, 1 when a step failed (qa-flow'
 refused. Written without a device at hand: QA proves it on vm1 (the first run may need its tap order
 adjusted to the screens).
 #>
-param([string] $Serial, [string] $Config, [ValidateSet('test', 'test2')] [string] $Account = 'test')
+param([string] $Serial, [string] $Config, [ValidateSet('test', 'test2')] [string] $Account = 'test', [ValidateRange(1, 300)] [int] $LaunchSeconds = 30)
 $ErrorActionPreference = 'Stop'
 $QaName = 'qa/account'
 . (Join-Path $PSScriptRoot 'common.ps1')
@@ -48,35 +50,46 @@ if (-not (Test-Foreground $Serial)) {
     # monkey's launcher intent starts the debug app's own launcher activity; nothing else is named.
     $null = Invoke-Adb $Serial @('shell', 'monkey', '-p', $QaPackage, '-c', 'android.intent.category.LAUNCHER', '1')
     $ms = if ($env:QA_SETTLE_MS -match '^\d+$') { [int]$env:QA_SETTLE_MS } else { 2000 }
-    Start-Sleep -Milliseconds $ms
+    $deadline = [DateTime]::UtcNow.AddSeconds($LaunchSeconds)
+    do { Start-Sleep -Milliseconds $ms } while (-not (Test-Foreground $Serial) -and [DateTime]::UtcNow -lt $deadline)
     if (-not (Test-Foreground $Serial)) { Write-Output "qa/account: $QaPackage did not come to the foreground on $Serial"; exit 1 }
 }
 
 # Each field: tap its label, empty it, type. "Server" and "Port" show twice (IMAP above SMTP), so the SMTP
 # ones are the last on screen.
+# The first tap waits for the app's first screen (up to LaunchSeconds); the debug-build dialog is optional; key 111
+# (ESCAPE) hides the keyboard so the next label is on screen.
 $flow = @"
-tap-text "Add account" 20
+tap-text "Add account" $LaunchSeconds
+tap-text-if "I understand" 5
 tap-text "Set up manually" 20
 tap-text "Email address" 20
 clear
 text $email
+key 111
 tap-text "Server" 20 first
 clear
 text $imapHost
+key 111
 tap-text "Port" 20 first
 clear
 text $imapPort
+key 111
 tap-text "Server" 20 last
 clear
 text $smtpHost
+key 111
 tap-text "Port" 20 last
 clear
 text $smtpPort
+key 111
 tap-text "Username" 20
 clear
 text $email
+key 111
 tap-text "Password" 20
 text-env QA_ACCOUNT_PASSWORD
+key 111
 tap-text "Sign in" 20
 wait-text "Inbox" 60
 "@

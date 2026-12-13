@@ -9,12 +9,12 @@ QA_GH swap them for fakes in the tests), Exit-Refused, Resolve-QaDevice and Asse
 the emulator guard of qa-batch.ps1 (emu-guard.ps1). Every helper calls Resolve-QaDevice before any other adb
 call, and every adb call carries the serial it returned. The only package a helper names is $QaPackage.
 #>
-$adbExe = if ($env:QA_ADB) { $env:QA_ADB } else { 'adb' }
 $ghExe = if ($env:QA_GH) { $env:QA_GH } else { 'gh' }
 $QaPackage = 'app.mailcrane.debug'
 $QaRepo = 'mailcrane/mailcrane'
 function Exit-Refused([string] $Why) { [Console]::Out.WriteLine("${QaName}: refused: $Why"); exit 2 }
 . (Join-Path $PSScriptRoot '..\emu-guard.ps1')
+try { $adbExe = Find-AdbExe $env:QA_ADB } catch { Exit-Refused $_.Exception.Message }
 
 # The target device, or the run stops (exit 2) before anything else touches it: the given -Serial, or the
 # first enabled emulator of qa-emulators.json; it must be up, and ro.kernel.qemu or ro.boot.qemu must be 1.
