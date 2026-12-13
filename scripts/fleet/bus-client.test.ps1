@@ -229,6 +229,8 @@ try {
     # 7. Refused before connecting: no secret, a bad secret, a non-loopback host, a key with CR/LF or a space.
     $c = Invoke-Case 'honest' { param($p) Call-Keyed $p 'GET' 'tasks' $null 5000 4194304 "$fakeKey`r`nX-Evil: 1" }
     Check ($c.Error -eq 'bus key is not a token' -and $c.Log.Count -eq 0) "a key with CR/LF is refused before any connection (got '$($c.Error)', $($c.Log.Count) requests)"
+    $c = Invoke-Case 'honest' { param($p) Call-Keyed $p 'GET' 'tasks' $null 5000 4194304 "$fakeKey`n" }
+    Check ($c.Error -eq 'bus key is not a token' -and $c.Log.Count -eq 0) 'a key ending in a line feed is refused too (no trailing-newline slip)'
     $c = Invoke-Case 'honest' { param($p) Call-Keyed $p 'GET' 'tasks' $null 5000 4194304 "$fakeKey x" }
     Check ($c.Error -eq 'bus key is not a token' -and $c.Log.Count -eq 0) 'a key with a space is refused too'
     $c = Invoke-Case 'honest' { param($p) Invoke-BusKeyed $dir '10.0.0.5' $p $fakeKey 'GET' 'tasks' }

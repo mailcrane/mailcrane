@@ -21,7 +21,7 @@ function Get-BusSecret([string] $SynapseHome) {
     $file = Get-Item -LiteralPath (Join-Path $SynapseHome 'data\bus-secret') -Force -ErrorAction Stop
     if ($file.PSIsContainer -or ($file.Attributes -band [IO.FileAttributes]::ReparsePoint)) { return $null }
     $secret = (Get-Content -Raw -LiteralPath $file.FullName).Trim()
-    if ($secret -notmatch '^[0-9a-f]{64}$') { return $null }
+    if ($secret -notmatch '^[0-9a-f]{64}\z') { return $null }
     return $secret
 }
 
@@ -38,7 +38,7 @@ function New-BusNonce {
 # No key is involved here.
 function Test-BusProofAnswer($Answer, [string] $Nonce, [string] $Secret) {
     $r = $Answer
-    if (-not $r -or "$($r.proof)" -notmatch '^[0-9a-f]{64}$' -or "$($r.pid)" -notmatch '^\d{1,10}$' -or -not "$($r.instance)" -or "$($r.instance)".Length -gt 64) { return $false }
+    if (-not $r -or "$($r.proof)" -notmatch '^[0-9a-f]{64}\z' -or "$($r.pid)" -notmatch '^\d{1,10}\z' -or -not "$($r.instance)" -or "$($r.instance)".Length -gt 64) { return $false }
     $h = New-Object Security.Cryptography.HMACSHA256 (, [Text.Encoding]::UTF8.GetBytes($Secret))
     try { $want = ([BitConverter]::ToString($h.ComputeHash([Text.Encoding]::UTF8.GetBytes("synapse-bus-proof-v1`n$Nonce`n$($r.pid)`n$($r.instance)"))) -replace '-', '').ToLowerInvariant() }
     finally { $h.Dispose() }
@@ -79,8 +79,11 @@ function Read-BusHttpResponse([IO.Stream] $Stream, [Diagnostics.Stopwatch] $Cloc
         if ($headers.ContainsKey($name)) { $headers[$name] += ',' + $lines[$i].Substring($k + 1).Trim() }
         else { $headers[$name] = $lines[$i].Substring($k + 1).Trim() }
     }
+    # No body by definition (RFC 9110 6.4.1): 1xx, 204 and 304 carry none, whatever the headers say.
+    $st = [int]$m.Groups[2].Value
+    if ($st -eq 204 -or $st -eq 304 -or ($st -ge 100 -and $st -lt 200)) { return [pscustomobject]@{ Version = $m.Groups[1].Value; Status = $st; Headers = $headers; Body = '' } }
     if ($headers.ContainsKey('transfer-encoding')) { throw 'BUSIO:the answer is chunked or has no Content-Length' }
-    if (-not $headers.ContainsKey('content-length') -or $headers['content-length'] -notmatch '^\d{1,9}$') { throw 'BUSIO:the answer has no usable Content-Length' }
+    if (-not $headers.ContainsKey('content-length') -or $headers['content-length'] -notmatch '^\d{1,9}\z') { throw 'BUSIO:the answer has no usable Content-Length' }
     $len = [long]$headers['content-length']
     if ($len -gt $MaxBody) { throw 'BUSIO:the answer is over the size cap' }
     $buf = New-Object byte[] ([int]$len)
@@ -114,10 +117,10 @@ function Invoke-BusKeyed([string] $SynapseHome, [string] $HostName, [int] $Port,
     [string] $Path, [string] $Body = $null, [string] $Project = 'mailcrane', [int] $TimeoutMs = 5000, [int] $MaxBytes = 4194304) {
     if ($HostName -notin '127.0.0.1', 'localhost', '::1') { throw 'bus host is not loopback' }
     # A key with a CR/LF or any byte outside printable ASCII would split the header: refuse, never write it.
-    if (-not $Key -or $Key -notmatch '^[\x21-\x7e]+$') { throw 'bus key is not a token' }
-    if ($Method -cnotmatch '^[A-Z]{3,7}$') { throw 'bus method is not valid' }
-    if ($Path -notmatch '^[A-Za-z0-9._~!$&''()*+,;=:@/?%-]+$') { throw 'bus path is not valid' }
-    if ($Project -notmatch '^[A-Za-z0-9._-]+$') { throw 'bus project is not valid' }
+    if (-not $Key -or $Key -notmatch '^[\x21-\x7e]+\z') { throw 'bus key is not a token' }
+    if ($Method -cnotmatch '^[A-Z]{3,7}\z') { throw 'bus method is not valid' }
+    if ($Path -notmatch '^[A-Za-z0-9._~!$&''()*+,;=:@/?%-]+\z') { throw 'bus path is not valid' }
+    if ($Project -notmatch '^[A-Za-z0-9._-]+\z') { throw 'bus project is not valid' }
     if ($Port -lt 1 -or $Port -gt 65535) { throw 'bus port is not valid' }
     try { $secret = Get-BusSecret $SynapseHome } catch { $secret = $null }
     if (-not $secret) { throw 'no bus secret' }
@@ -163,6 +166,8 @@ function Invoke-BusKeyed([string] $SynapseHome, [string] $HostName, [int] $Port,
         } catch {
             $m = "$($_.Exception.Message)"
             if ($m -like 'bus *' -or $m -like 'no bus *') { throw }
+            # The peer going away or a failed write right after the proof, before one answer byte, is the proof's failure.
+            if ($phase -eq 'call' -and ($m -eq 'BUSIO:the connection was closed' -or $m -notlike 'BUSIO:*')) { throw 'bus proof failed (the connection did not stay open after the proof)' }
             $why = if ($m -like 'BUSIO:*') { $m.Substring(6) } else { 'no answer in time, or the connection failed' }
             if ($phase -eq 'proof') { throw "bus proof failed ($why)" }
             throw "bus call failed ($why)"

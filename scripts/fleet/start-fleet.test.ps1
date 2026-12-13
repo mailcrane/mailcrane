@@ -341,12 +341,15 @@ Check ($w['dev1'] -eq 'up-unchecked' -and $w['_busWhy'] -match 'not set') "an un
 $fake.T = 0
 $w = Watch-SeatProcesses @('dev1') @() 90 { $null } $tick $at -Bus { @('mailbot.dev1') }
 Check ($w['dev1'] -eq 'never') "a seat on the bus without a process is still 'never' (got $($w['dev1']))"
+$fake.T = 0; $fake.Calls = 0
+$w = Watch-SeatProcesses @('dev1') @() 90 { New-SeatProc 81 'dev1' } $tick $at -Bus { $fake.Calls++; throw 'the bus on port 1 could not be proved (no answer)' }
+Check ($fake.Calls -gt 2 -and $w['dev1'] -eq 'up-unchecked') "a proof that only timed out is asked again (got $($fake.Calls) calls)"
 # #2169: after the first failed proof the watch asks the bus no more; once every seat is listed it doesn't either.
 $fake.T = 0; $fake.Calls = 0
 $w = Watch-SeatProcesses @('dev1') @() 90 { New-SeatProc 75 'dev1' } $tick $at -Bus { $fake.Calls++; throw 'the process on port 1 failed the proof of bus' }
 Check ($fake.Calls -eq 1 -and $w['dev1'] -eq 'up-unchecked' -and $w['_busWhy'] -match 'failed the proof') "a failed proof ends the bus polling for the run, still reported as up-unchecked (got $($fake.Calls) calls, $($w['dev1']), '$($w['_busWhy'])')"
 $fake.T = 0; $fake.Calls = 0
-$w = Watch-SeatProcesses @('dev1') @() 90 { New-SeatProc 76 'dev1' } $tick $at -Bus { $fake.Calls++; if ($fake.Calls -eq 1) { @('mailbot.lead') } else { throw 'the bus on port 1 could not be proved (x)' } }
+$w = Watch-SeatProcesses @('dev1') @() 90 { New-SeatProc 76 'dev1' } $tick $at -Bus { $fake.Calls++; if ($fake.Calls -eq 1) { @('mailbot.lead') } else { throw 'the process on port 1 failed the proof of bus' } }
 Check ($fake.Calls -eq 2 -and $w['dev1'] -eq 'offbus') "a proof that fails after a good read stops the polling too, and an unlisted seat is offbus (got $($fake.Calls) calls, $($w['dev1']))"
 $fake.T = 0; $fake.Calls = 0
 $w = Watch-SeatProcesses @('dev1') @() 90 { New-SeatProc 77 'dev1' } $tick $at -Bus { $fake.Calls++; throw 'the bus on port 1 did not answer' }

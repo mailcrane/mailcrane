@@ -626,13 +626,13 @@ function Watch-SeatProcesses([string[]] $Seats, [int[]] $Before, [double] $Timeo
             try { $procs = @(& $List); break } catch { $procs = $null; if ($try -eq 1) { & $Wait 1 } }
         }
         $names = @()
-        # Asked only while it can still tell something (#2169): never again after a proof failed, and not once every
-        # seat is listed.
+        # Asked only while it can still tell something (#2169): never again after the process on the port failed the
+        # proof of bus (a timeout or a refused connection is asked again), and not once every seat is listed.
         if ($Bus -and -not $busStopped) {
             try { $names = @(& $Bus); $busRead = $true }
             catch {
                 $busWhy = "$($_.Exception.Message)"
-                if ($busWhy -match 'proof|proved') { $busStopped = $true }
+                if ($busWhy -match 'failed the proof') { $busStopped = $true }
             }
         }
 
