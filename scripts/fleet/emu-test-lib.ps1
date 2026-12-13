@@ -2,7 +2,8 @@
 # in its own process with its own fake tools and state folder). Dot-source it; it defines the fakes and
 # helpers, and runs nothing but their setup. Not a test itself: the fleet runner runs only *.test.ps1.
 $script = Join-Path $PSScriptRoot 'emu.ps1'
-$dir = Join-Path ([IO.Path]::GetTempPath()) "emu-test-$PID"
+# The folder emu.ps1 trusts for overrides (#2072): the profile's Temp, not whatever TMP says (runners give TMP as an 8.3 name).
+$dir = Join-Path (Join-Path ([Environment]::GetFolderPath('LocalApplicationData')) 'Temp') "emu-test-$PID"
 $state = Join-Path $dir 'state'
 New-Item -ItemType Directory -Force $dir, $state | Out-Null
 $failed = 0

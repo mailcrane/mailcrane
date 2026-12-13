@@ -247,6 +247,11 @@ $fakeAdb = $env:EMU_ADB
 $env:EMU_ADB = Join-Path $dir 'no-such-adb.exe'
 $r = Run @('shutdown')
 CheckRun $r ($r.Code -eq 1 -and $r.Out -match 'WARNING: adb not found' -and (Get-SshCalls $r) -contains 'stop' -and -not (Test-PortAt $tunnelPort) -and -not (Test-Path -LiteralPath $tunnelFile) -and (Get-Content -Raw $vmFile).Trim() -eq 'stopped') 'shutdown without adb: warns, tunnel closed, VM stopped, exit 1'
+# restore needs adb to do its job (#2083): refused up front, naming where it looked, before the VM or tunnel is touched.
+$env:EMU_ADB = Join-Path $dir 'no-such-adb.exe'
+Set-Content -LiteralPath $vmFile -Value 'stopped'
+$r = Run @('restore', '-NoDevMail')
+CheckRun $r ($r.Code -eq 1 -and $r.Out -match 'adb not found' -and $r.Out -match 'Looked in: EMU_ADB \(.*no-such-adb' -and -not ((Get-SshCalls $r) -contains 'start') -and -not (Test-PortAt $tunnelPort) -and (Get-Content -Raw $vmFile).Trim() -eq 'stopped') 'restore without adb: refused naming where it looked, VM and tunnel untouched'
 # Without EMU_ADB the SDK's platform-tools come before PATH.
 $sdk = Join-Path $dir 'sdk'
 New-Item -ItemType Directory -Force -Path (Join-Path $sdk 'platform-tools') | Out-Null

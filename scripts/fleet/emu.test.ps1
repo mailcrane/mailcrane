@@ -299,13 +299,35 @@ $outside = Join-Path ([IO.Path]::GetPathRoot($dir)) 'emu-outside\adb.cmd'
 $env:EMU_ADB = $outside
 $r = Run @('install', '-Apk', $apk)
 CheckRun $r ($r.Code -eq 1 -and $r.Out -match 'EMU_ADB' -and $r.Out -match 'temp folder' -and -not $r.Log) 'an EMU_ADB outside the temp folder is refused, and no fake runs'
-$tempParent = [IO.Path]::GetTempPath().TrimEnd('\', '/')
+$tempParent = (Join-Path ([Environment]::GetFolderPath('LocalApplicationData')) 'Temp').TrimEnd('\', '/')
 $env:EMU_ADB = "$tempParent-sibling\adb.cmd"
 $r = Run @('install', '-Apk', $apk)
 CheckRun $r ($r.Code -eq 1 -and $r.Out -match 'temp folder' -and -not $r.Log) 'a folder that only starts with the temp path is outside it'
 $env:EMU_ADB = Join-Path $dir '..\..\adb.cmd'
 $r = Run @('install', '-Apk', $apk)
 CheckRun $r ($r.Code -eq 1 -and $r.Out -match 'temp folder' -and -not $r.Log) 'a .. that climbs out of the temp folder is refused'
+Set-TestEnv
+# #2072: the temp folder comes from the profile, not from TMP/TEMP, and a link under it doesn't count as under it.
+$savedTmp = @{ TMP = $env:TMP; TEMP = $env:TEMP }
+$env:TMP = [IO.Path]::GetPathRoot($dir); $env:TEMP = $env:TMP
+$env:EMU_ADB = Join-Path ([IO.Path]::GetPathRoot($dir)) 'emu-any\prog.exe'
+$r = Run @('install', '-Apk', $apk)
+CheckRun $r ($r.Code -eq 1 -and $r.Out -match 'EMU_ADB' -and $r.Out -match 'temp folder' -and -not $r.Log) 'TMP and TEMP set to the drive root do not make an EMU_ADB there pass (#2072)'
+$env:TMP = $savedTmp.TMP; $env:TEMP = $savedTmp.TEMP
+Set-TestEnv
+$linkTarget = Join-Path $env:LOCALAPPDATA "emu-link-target-$PID"
+$linkDir = Join-Path $dir 'link'
+New-Item -ItemType Directory -Force -Path $linkTarget | Out-Null
+Copy-Item -LiteralPath $env:EMU_ADB -Destination (Join-Path $linkTarget 'adb.cmd')
+New-Item -ItemType Junction -Path $linkDir -Target $linkTarget | Out-Null
+try {
+    $env:EMU_ADB = Join-Path $linkDir 'adb.cmd'
+    $r = Run @('install', '-Apk', $apk)
+    CheckRun $r ($r.Code -eq 1 -and $r.Out -match 'EMU_ADB' -and $r.Out -match 'link' -and -not $r.Log) 'an EMU_ADB through a junction under the temp folder is refused (#2072)'
+} finally {
+    (Get-Item -LiteralPath $linkDir).Delete()
+    Remove-Item -Recurse -Force -LiteralPath $linkTarget -ErrorAction SilentlyContinue
+}
 Set-TestEnv
 
 # install: it disconnects the link it made, on success and on failure; an existing link is left alone.
@@ -341,6 +363,14 @@ $st = Read-StateFile
 CheckRun $r ($r.Code -eq 0 -and $st.connectedByUs -ne $true) 'an already-connected start records no connectedByUs'
 $r = Run @('dev-mail', 'stop')
 CheckRun $r ($r.Code -eq 0 -and $r.Log -notmatch 'adb disconnect') 'and stop then leaves the link alone'
+Set-TestEnv
+# #2083: stop only tidies the link up: without adb it warns, carries on and still clears the record.
+$r = Run @('dev-mail', 'start')
+$goodAdb = $env:EMU_ADB
+$env:EMU_ADB = Join-Path $dir 'no-such-adb.exe'
+$r = Run @('dev-mail', 'stop')
+CheckRun $r ($r.Code -eq 0 -and $r.Out -match 'WARNING: adb not found' -and $r.Out -match 'Looked in: EMU_ADB \(.*no-such-adb' -and $r.Out -match 'dev-mail stopped' -and -not (Read-StateFile)) 'dev-mail stop without adb warns, names where it looked, and still stops (#2083)'
+$env:EMU_ADB = $goodAdb
 Set-TestEnv
 
 # Two seats at once (#1962 review): a start that connected (`connected to`) finds a keeper another start launched

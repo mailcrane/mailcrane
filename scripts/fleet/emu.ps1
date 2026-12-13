@@ -116,7 +116,7 @@ EMU_SSH, EMU_SSH_CONFIG and EMU_FREE_MB swap ssh, its config and the memory read
 caps restore's waits and polls fast). They are
 honoured only when EMU_TEST=1 is set too, and the script then prints a warning line. The overrides that name a
 program, a file or a folder (all but EMU_PORT, EMU_WAIT_SECONDS, EMU_KEEPER_DELAY_MS, EMU_FREE_MB, EMU_POLL_MS and
-EMU_STOP_WAIT_SECONDS) must also lie under the temp folder, or the run is refused (#1962).
+EMU_STOP_WAIT_SECONDS) must also lie under the temp folder (%LOCALAPPDATA%\Temp, never TMP or TEMP) with no link on the way, or the run is refused (#1962, #2072).
 #>
 param(
     [Parameter(Mandatory, Position = 0)] [ValidateSet('install', 'dev-mail', 'keep-dev-mail', 'restore', 'shutdown')] [string] $Verb,
@@ -149,8 +149,12 @@ $overrideNames = @('EMU_ADB', 'EMU_AAPT2', 'EMU_HEAVY', 'EMU_CONFIG', 'EMU_STATE
 # longer point the script at any program. Resolved with GetFullPath and compared case-insensitively with a
 # trailing separator, so C:\Temp2 isn't under C:\Temp.
 $pathOverrideNames = @('EMU_ADB', 'EMU_AAPT2', 'EMU_HEAVY', 'EMU_CONFIG', 'EMU_STATE_DIR', 'EMU_SSH', 'EMU_SSH_CONFIG', 'EMU_CORE_DIR', 'EMU_TARGET_DIR', 'EMU_XTASK_RUN')
+# The root is the profile's own Temp folder, not GetTempPath(): TMP and TEMP sit in the same environment as EMU_ADB,
+# so a caller could move the root to C:\ along with the override (#2072). No part of an override below the root may
+# be a link (junction or symlink): GetFullPath doesn't resolve them, so one pointing elsewhere would pass.
 if ($testMode) {
-    $tempRoot = [IO.Path]::GetFullPath([IO.Path]::GetTempPath()).TrimEnd('\', '/') + '\'
+    if (-not [IO.Path]::IsPathRooted([Environment]::GetFolderPath('LocalApplicationData'))) { Exit-Refused "this account has no profile Temp folder (LocalApplicationData), so the test overrides are refused. Nothing was run." }
+    $tempRoot = [IO.Path]::GetFullPath((Join-Path ([Environment]::GetFolderPath('LocalApplicationData')) 'Temp')).TrimEnd('\', '/') + '\'
     foreach ($n in $pathOverrideNames) {
         $v = [Environment]::GetEnvironmentVariable($n)
         if (-not $v) { continue }
@@ -158,6 +162,18 @@ if ($testMode) {
         try { $full = [IO.Path]::GetFullPath($v) } catch { }
         if (-not $full -or -not $full.StartsWith($tempRoot, [StringComparison]::OrdinalIgnoreCase)) {
             Exit-Refused "$n ($v) isn't under the temp folder ($tempRoot), so the test overrides are refused. Nothing was run."
+        }
+        $walk = $tempRoot.TrimEnd('\')
+        foreach ($part in $full.Substring($tempRoot.Length).Split('\') | Where-Object { $_ }) {
+            $walk = Join-Path $walk $part
+            # Fails closed: a component that exists but can't be read is refused, only a missing one ends the walk.
+            $attr = $null
+            try { $attr = [IO.File]::GetAttributes($walk) }
+            catch [IO.FileNotFoundException], [IO.DirectoryNotFoundException] { break }
+            catch { Exit-Refused "$n ($v): can't read $walk ($($_.Exception.Message)), so the test overrides are refused. Nothing was run." }
+            if ($attr -band [IO.FileAttributes]::ReparsePoint) {
+                Exit-Refused "$n ($v) goes through a link ($walk) under the temp folder, so the test overrides are refused. Nothing was run."
+            }
         }
     }
 }
@@ -188,6 +204,24 @@ function Find-Adb {
     return 'adb'
 }
 $adbExe = Find-Adb
+# Where Find-Adb looked, for the messages when it found nothing runnable (#2083).
+function Get-AdbLooked {
+    $override = Get-Override 'EMU_ADB'
+    if ($override) { return "EMU_ADB ($override)" }
+    $sdks = @($env:ANDROID_HOME, $env:ANDROID_SDK_ROOT)
+    if ($env:LOCALAPPDATA) { $sdks += (Join-Path $env:LOCALAPPDATA 'Android\Sdk') }
+    $dirs = @($sdks | Where-Object { $_ } | ForEach-Object { Join-Path $_ 'platform-tools' })
+    return "EMU_ADB (tests only, not set), platform-tools of ANDROID_HOME, ANDROID_SDK_ROOT and %LOCALAPPDATA%\Android\Sdk ($($dirs -join '; ')), then PATH"
+}
+# Whether the adb Find-Adb picked can run: a file for a path, a PATH entry for the bare name.
+function Test-AdbRunnable {
+    if ($adbExe -match '[\\/]') { return (Test-Path -LiteralPath $adbExe -PathType Leaf) }
+    return [bool](Get-Command $adbExe -CommandType Application -ErrorAction SilentlyContinue)
+}
+# A verb that needs adb refuses without it, naming where it looked (#2083).
+function Assert-AdbRunnable {
+    if (-not (Test-AdbRunnable)) { Exit-Refused "adb not found or not runnable ($adbExe). Looked in: $(Get-AdbLooked). Set ANDROID_HOME or put platform-tools on PATH." }
+}
 $heavyScript = Get-Override 'EMU_HEAVY'
 if (-not $heavyScript) { $heavyScript = Join-Path $PSScriptRoot 'heavy.ps1' }
 $configPath = Get-Override 'EMU_CONFIG'
@@ -608,6 +642,8 @@ function Wait-PortClosed([int] $Seconds) {
 # The link start made, from the record (also when its keeper was killed without stop): adb disconnect <serial>.
 function Disconnect-Recorded($St) {
     if ($St -and $St.connectedByUs -eq $true -and "$($St.serial)" -match ':') {
+        # Only tidying up (#2083): without adb it warns and stop carries on.
+        if (-not (Test-AdbRunnable)) { Write-Output "emu: WARNING: adb not found or not runnable ($adbExe), so the link to $($St.serial) was not disconnected and is no longer tracked. Looked in: $(Get-AdbLooked). Run adb disconnect yourself."; return }
         Invoke-Native $adbExe @('disconnect', "$($St.serial)") | Out-Null
     }
 }
@@ -1114,6 +1150,7 @@ function Open-Tunnel([int] $Port) {
     Write-Output "emu: tunnel: open on 127.0.0.1:$Port (pid $id)."
 }
 function Wait-Device([string] $Serial, [int] $Seconds) {
+    Assert-AdbRunnable
     $deadline = [DateTime]::UtcNow.AddSeconds($Seconds)
     # adb keeps a dropped TCP transport as offline and answers 'already connected' to a new connect, so
     # the old one goes first (a device that already answers is left connected).
@@ -1161,6 +1198,7 @@ function Invoke-Restore {
     $entry = Resolve-VmEntry
     $serial = Get-Serial $entry
     $tport = [int]$entry.port
+    Assert-AdbRunnable
     Enter-RestoreLock
     # The 2 GB floor (#1971): under it Claude Code kills background processes again, the tunnel first.
     $mb = Get-AvailableMB
