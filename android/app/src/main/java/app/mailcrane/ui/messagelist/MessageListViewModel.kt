@@ -933,7 +933,9 @@ class MessageListViewModel
                         if (stored == 0) {
                             _state.update { it.copy(endReached = true) }
                         } else {
-                            reload()
+                            // A failed read counts as a failed load, so the list's end doesn't ask again by
+                            // itself and fetch page after page while the database can't be read (#2172 review).
+                            failed = !reload()
                         }
                     }
                 } catch (e: SyncFailure.Failed) {
@@ -982,8 +984,8 @@ class MessageListViewModel
                 )
             }
 
-        /** Re-reads the loaded range from the database. */
-        private suspend fun reload() {
+        /** Re-reads the loaded range from the database; false when the read failed (it says so itself). */
+        private suspend fun reload(): Boolean =
             reading.withLock {
                 try {
                     // The window this read asks for: a scroll can grow it while the conversations are read
@@ -999,15 +1001,16 @@ class MessageListViewModel
                             .withThreads(threads, it, full = messages.size >= size)
                     }
                     pruneSelection()
+                    true
                 } catch (e: SyncFailure.Failed) {
                     if (_state.value.messages.isEmpty()) {
                         _state.update { it.copy(isLoading = false, loadError = e.kind) }
                     } else {
                         if (e.kind != SyncErrorKind.BUSY) errors.post(e.kind)
                     }
+                    false
                 }
             }
-        }
 
         /**
          * Reads only the next page after the loaded ones, so scrolling a large folder doesn't re-read

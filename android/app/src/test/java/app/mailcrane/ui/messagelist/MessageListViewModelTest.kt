@@ -471,6 +471,21 @@ class MessageListViewModelTest {
     }
 
     @Test
+    fun aFailedReadAfterOlderMailLoadsCountsAsAFailedLoad() {
+        // #2172 review: the page arrived but couldn't be read back; the list's end doesn't ask again by itself.
+        val core = FakeMailbox(stored = 10, onServer = 100)
+        val vm = MessageListViewModel(core, FakeAppSettings(), FOLDER, TestUndoClock())
+        val gate = CompletableDeferred<Unit>()
+        core.loadOlderGate = gate
+        vm.loadMore()
+        core.listFailure = SyncErrorKind.STORAGE
+        gate.complete(Unit)
+        assertTrue(vm.state.value.olderFailed)
+        assertFalse(vm.state.value.isLoadingOlder)
+        assertEquals(10, vm.state.value.messages.size)
+    }
+
+    @Test
     fun stopsAskingOnceTheServerHasNoOlderMessages() {
         val core = FakeMailbox(stored = 10, onServer = 0)
         val vm = MessageListViewModel(core, FakeAppSettings(), FOLDER, TestUndoClock())
