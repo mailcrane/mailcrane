@@ -243,7 +243,7 @@ CheckRun $r ($r.Code -eq 0 -and $r.Out -match "isn't running") 'once the port is
 $r = Run @('dev-mail', 'start')
 $st = Read-StateFile
 if ($st) { Stop-Process -Id ([int]$st.pid) -Force -ErrorAction SilentlyContinue }
-for ($i = 0; $i -lt 40 -and (Test-Path -LiteralPath $serverPidFile) -and (Get-Process -Id ([int](Get-Content $serverPidFile)) -ErrorAction SilentlyContinue); $i++) { Start-Sleep -Milliseconds 250 }
+for ($i = 0; $i -lt 240 -and (Test-Path -LiteralPath $serverPidFile) -and (Get-Process -Id ([int](Get-Content $serverPidFile)) -ErrorAction SilentlyContinue); $i++) { Start-Sleep -Milliseconds 250 }
 $r = Run @('dev-mail', 'status')
 CheckRun $r ($r.Code -eq 1 -and $r.Out -match 'keeper: not running') 'a keeper killed by hand: status exits 1'
 $r = Run @('dev-mail', 'start')

@@ -72,7 +72,7 @@ function Get-TunnelRecord { if (Test-Path -LiteralPath $tunnelFile) { return (Ge
 function Stop-TestTunnel {
     $t = Get-TunnelRecord
     if ($t) { & taskkill.exe /T /F /PID ([int]$t.pid) 2>&1 | Out-Null }
-    for ($i = 0; $i -lt 40 -and (Test-PortAt $tunnelPort); $i++) { Start-Sleep -Milliseconds 250 }
+    for ($i = 0; $i -lt 240 -and (Test-PortAt $tunnelPort); $i++) { Start-Sleep -Milliseconds 250 }
 }
 function Test-PortAt([int] $P) {
     $c = New-Object Net.Sockets.TcpClient
@@ -191,7 +191,7 @@ CheckRun $r ($r.Out -match '-NewMailEvery 5 was not applied') 'restore says a ru
 # shutdown: dev-mail stopped, disconnect, tunnel closed, VM stopped; again: still exit 0.
 $r = Run @('shutdown')
 CheckRun $r ($r.Code -eq 0 -and $r.Out -match 'shut down' -and $r.Out -match 'dev-mail stopped' -and (Get-SshCalls $r) -contains 'stop' -and (Get-LogLines $r) -ccontains "adb disconnect 127.0.0.1:$tunnelPort") 'shutdown: exit 0, dev-mail stopped, adb disconnected, VM stopped'
-for ($i = 0; $i -lt 20 -and ((Test-PortAt $tunnelPort) -or (Test-TestPort)); $i++) { Start-Sleep -Milliseconds 250 }
+for ($i = 0; $i -lt 240 -and ((Test-PortAt $tunnelPort) -or (Test-TestPort)); $i++) { Start-Sleep -Milliseconds 250 }
 Check (-not (Test-PortAt $tunnelPort) -and -not (Test-Path -LiteralPath $tunnelFile) -and (Get-Content -Raw $vmFile).Trim() -eq 'stopped') 'after shutdown: tunnel closed, no record, VM stopped'
 Check (-not (Test-TestPort) -and @(Get-Keepers).Count -eq 0) 'after shutdown: no dev-mail keeper or server left'
 $r = Run @('shutdown')
@@ -278,7 +278,7 @@ CheckRun $r ($r.Code -eq 0 -and $r.Out -match 'started by mailbot\.dev1, not QA:
 Check ((Test-TestPort) -and @(Get-Keepers).Count -ge 1 -and -not (Test-PortAt $tunnelPort) -and (Get-Content -Raw $vmFile).Trim() -eq 'stopped') "the dev seat's dev-mail is still up; tunnel closed, VM stopped"
 $r = Run @('dev-mail', 'stop')
 CheckRun $r ($r.Code -eq 0) 'the dev seat stops its own dev-mail'
-for ($i = 0; $i -lt 20 -and (Test-TestPort); $i++) { Start-Sleep -Milliseconds 250 }
+for ($i = 0; $i -lt 240 -and (Test-TestPort); $i++) { Start-Sleep -Milliseconds 250 }
 Set-TestEnv
 foreach ($n in 'EMU_SSH', 'EMU_SSH_CONFIG', 'EMU_FREE_MB', 'DEV_SYNC_SEAT', 'FAKE_STATUS_FAILS') { Remove-Item "Env:\$n" -ErrorAction SilentlyContinue }
 

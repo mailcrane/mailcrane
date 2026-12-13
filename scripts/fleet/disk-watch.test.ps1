@@ -74,7 +74,20 @@ function Invoke-Watch([double] $Free, [string] $State, [string[]] $More = @()) {
     [pscustomobject]@{ Code = $LASTEXITCODE; Out = $out }
 }
 function Get-Count([string] $Path) { if (Test-Path -LiteralPath $Path) { @(Get-Content -LiteralPath $Path).Count } else { 0 } }
-function Wait-For([scriptblock] $Ready) { for ($i = 0; $i -lt 60 -and -not (& $Ready); $i++) { Start-Sleep -Milliseconds 250 } }
+# Waits for $Ready until a deadline (60 s: a loaded CI shard ran the fake sweep past the old 15 s, #2214), and stops as
+# soon as it holds. On a timeout it says how long it waited, for what, and what $Held showed, so a real failure is clear.
+function Wait-For([scriptblock] $Ready, [string] $What = 'the condition', [scriptblock] $Held = $null, [int] $Seconds = 60) {
+    $until = (Get-Date).AddSeconds($Seconds)
+    while ($true) {
+        if (& $Ready) { return $true }
+        if ((Get-Date) -ge $until) { break }
+        Start-Sleep -Milliseconds 250
+    }
+    $heldText = if ($Held) { try { "$(& $Held)" } catch { "(unreadable: $($_.Exception.Message))" } } else { '' }
+    Write-Host "timed out after $Seconds s waiting for $What$(if ($heldText) { "; it held: $heldText" })"
+    return $false
+}
+function Read-Raw([string] $Path) { try { Get-Content -Raw -LiteralPath $Path -ErrorAction Stop } catch { "(no file: $Path)" } }
 function Read-Json([string] $Path) { try { Get-Content -Raw -LiteralPath $Path -ErrorAction Stop | ConvertFrom-Json } catch { $null } }
 
 try {
@@ -95,17 +108,17 @@ try {
     $r = Invoke-Watch 25 $s25
     Check ($r.Code -eq 10 -and $r.Out -match 'DISK LOW: 25\.0' -and $r.Out -match 'disk-sweep -Apply was started through heavy\.ps1') "25 GB: the row, and the sweep started (exit $($r.Code)): $($r.Out)"
     Check ($r.Out -notmatch 'CRITICAL') "25 GB: not critical"
-    Wait-For { (Get-Count $log) -ge 1 }
+    Wait-For { (Get-Count $log) -ge 1 } 'the sweep to start' { "$(Get-Count $log) starts" } | Out-Null
     Check ((Get-Count $log) -eq 1) "25 GB: heavy.ps1 started once ($(Get-Count $log))"
     Check ((Get-Content -Raw -LiteralPath $log) -match 'disk-sweep\.ps1.*-Apply') "the sweep runs disk-sweep -Apply inside heavy.ps1: $(Get-Content -Raw -LiteralPath $log)"
     $r = Invoke-Watch 25 $s25
     Check ($r.Out -match 'still waiting or running') "25 GB again while the first sweep is pending: no second one: $($r.Out)"
     Start-Sleep -Milliseconds 800
     Check ((Get-Count $log) -eq 1) "25 GB again: still one start ($(Get-Count $log))"
-    Wait-For { $j = Read-Json $s25; $j -and "$($j.lastExit)" -eq '0' }
+    Wait-For { $j = Read-Json $s25; $j -and "$($j.lastExit)" -eq '0' } 'the finished sweep to be recorded' { Read-Raw $s25 } | Out-Null
     $j = Read-Json $s25
     Check ($j -and "$($j.lastExit)" -eq '0' -and $j.lastLine -match 'fake sweep applied') "the finished sweep's result is recorded: exit $($j.lastExit), '$($j.lastLine)'"
-    Wait-For { Test-Path -LiteralPath "$s25.csv" }
+    Wait-For { Test-Path -LiteralPath "$s25.csv" } 'the sweep log' { Read-Raw $s25 } | Out-Null
     $rows = @(Import-Csv -LiteralPath "$s25.csv")
     Check ($rows.Count -eq 1 -and $rows[0].trigger -eq 'auto' -and $rows[0].exit -eq '0' -and $rows[0].freeBeforeGB -eq '25.0' -and $rows[0].reclaimedGB -eq '' -and $rows[0].reason -eq 'fake sweep applied') "the started sweep logs one auto row: $(($rows | ConvertTo-Json -Compress))"
 
@@ -182,22 +195,22 @@ try {
     $before = Get-Count $log
     $r = Invoke-Watch 25 $reused
     Check ($r.Out -match 'was started') "a reused PID doesn't count as a pending sweep: $($r.Out)"
-    Wait-For { (Get-Count $log) -gt $before }
+    Wait-For { (Get-Count $log) -gt $before } 'another sweep start' { "$(Get-Count $log) starts, $before before" } | Out-Null
 
     # A sweep that didn't run (disk-sweep refuses beside a java process) is reported, and another starts.
     'refuse' | Set-Content -LiteralPath $heavyMode
     $sRef = Join-Path $dir 'refused.json'
     $r = Invoke-Watch 25 $sRef
-    Wait-For { $j = Read-Json $sRef; $j -and "$($j.lastExit)" -eq '1' }
+    Wait-For { $j = Read-Json $sRef; $j -and "$($j.lastExit)" -eq '1' } 'the refused sweep to be recorded' { Read-Raw $sRef } | Out-Null
     $r = Invoke-Watch 25 $sRef
     Check ($r.Out -match "the last automatic sweep \(ended .*\) didn't run: disk-sweep: a build may be writing: java" -and $r.Out -match 'was started') "a refused sweep is reported with its reason, and another starts: $($r.Out)"
-    Wait-For { $j = Read-Json $sRef; $j -and "$($j.lastExit)" -ne '' }
+    Wait-For { $j = Read-Json $sRef; $j -and "$($j.lastExit)" -ne '' } 'the sweep result to be recorded' { Read-Raw $sRef } | Out-Null
     Remove-Item -LiteralPath $heavyMode
 
     $before = Get-Count $log
     $r = Invoke-Watch 5 (Join-Path $dir 's5.json')
     Check ($r.Code -eq 10 -and $r.Out -match 'DISK LOW: 5\.0' -and $r.Out -match 'was started' -and $r.Out -match 'DISK CRITICAL: 5\.0 GB free.*dev_notify_human urgent') "5 GB: the row, the sweep and DISK CRITICAL (exit $($r.Code)): $($r.Out)"
-    Wait-For { (Get-Count $log) -gt $before }
+    Wait-For { (Get-Count $log) -gt $before } 'another sweep start' { "$(Get-Count $log) starts, $before before" } | Out-Null
     Check ((Get-Count $log) -eq $before + 1) "5 GB: its own sweep started"
 
     # pr-sweep prints the row; -NoDisk skips it.
