@@ -135,7 +135,7 @@ pub async fn replay(
                     // queue is intact (`run` left the folder selected): a
                     // dropped connection leaves them queued and the folder
                     // as it is, for the next replay (#541).
-                    match finish_half_done(store, session, op.folder_id, true).await {
+                    match finish_half_done(store, session, op.folder_id).await {
                         Ok(finished) => report.done = report.done.saturating_add(finished),
                         Err(ChangeError::Imap(ImapError::Store(e))) => return Err(e.into()),
                         Err(error) => {
@@ -304,12 +304,15 @@ pub async fn sync_moved_into(
 /// a local database error is returned as `ImapError::Store`. Returns how
 /// many actions were finished.
 ///
-/// `count_tries`: only the replay counts a step-0 move's destination
-/// search tries on the move (#2204 review). A sync may run beside a replay
-/// that has read the move already, and changing its attempts there would
-/// make that replay's claim fail and skip it, letting later actions
-/// overtake it; the sync leaves the move as it is, and the replay's count
-/// still ends a destination that never answers.
+/// A step-0 move's destination that fails (refused for now, an answer
+/// that can't be read, a timeout, a dropped connection) counts one try on
+/// every step-0 move of the folder to that destination, by the replay and
+/// the sync alike ([`count_destination_try`], #2204 review). Once a move
+/// has had [`COPY_SEARCH_TRIES`] attempts, such a failure no longer holds
+/// up the folder's reset: the move is taken as never copied and dropped
+/// with it, as before #2204. So neither a destination that never answers
+/// nor a replay held up by an earlier action in another folder keeps the
+/// folder from being reset for good.
 ///
 /// What an unfinished message is left as on the server, pinned by tests
 /// (#1436); nothing is expunged in any of them:
@@ -325,42 +328,37 @@ pub(crate) async fn finish_half_done(
     store: &Store,
     session: &mut Session,
     folder: FolderId,
-    count_tries: bool,
 ) -> Result<usize, ChangeError> {
     let ops = store
         .half_done_ops(folder)
         .map_err(|e| ChangeError::Imap(ImapError::Store(e)))?;
     let mut done = 0usize;
-    for mut op in ops {
+    for (at, op) in ops.iter().enumerate() {
+        let mut op = op.clone();
         // Which messages reached the destination: all of them once a step
         // was saved; for a step-0 move, those with a copy found there.
         let copied = if op.step < STEP_COPIED {
             let copied = match copies_before_renumber(store, session, &op).await {
                 Ok(copied) => copied,
                 Err(e) => {
-                    if count_tries && matches!(e, ChangeError::Refused { transient: true }) {
-                        // Counted on this op, whichever op hit the renumber:
-                        // its tries end at COPY_SEARCH_TRIES, so a
-                        // destination that never answers can't hold up the
-                        // folder's reset for good (#2204 review). Due again
-                        // at once; the op that hit the renumber is deferred.
-                        store
-                            .defer_op(op.id, op.attempts.saturating_add(1), 0, error_code(&e))
-                            .map_err(|e| ChangeError::Imap(ImapError::Store(e)))?;
+                    if !matches!(e, ChangeError::Imap(ImapError::Store(_))) {
+                        count_destination_try(store, ops.iter().skip(at), op.dest_folder_id)?;
                     }
                     return Err(e);
                 }
             };
+            if !copied.contains(&true) {
+                // Nothing was copied: dropped and reported by the reset as an
+                // action that never reached the server. Nothing is asked of
+                // the source for it, so even a connection lost in the
+                // destination step doesn't hold up the reset.
+                continue;
+            }
             // The op's folder is selected again after the destination's;
             // with none selected (its SELECT refused), the searches below
             // would find nothing and drop the other ops as unfinished.
             if session.selected_info().is_none() {
                 return Err(ChangeError::Refused { transient: true });
-            }
-            if !copied.contains(&true) {
-                // Nothing was copied: dropped and reported by the reset as an
-                // action that never reached the server.
-                continue;
             }
             // Saved only when every message has its copy: from step 1 on, a
             // later pass takes every message's original as copied and
@@ -451,9 +449,13 @@ pub(crate) async fn finish_half_done(
 /// possible duplicate is better than a lost message): no floor recorded, a
 /// destination removed here, one the server won't select, or one renumbered
 /// too (another `UIDVALIDITY`, RFC 9051 §2.3.1.1), where the floor names
-/// nothing now. A destination refused only for now, or a search refused for
-/// now or with no answer, is a transient refusal until the op has had
-/// [`COPY_SEARCH_TRIES`] attempts, so the op is kept and tried again.
+/// nothing now. Any other failure of the destination step (refused for
+/// now, a search with no answer, a timeout, a dropped connection) is
+/// returned until the op has had [`COPY_SEARCH_TRIES`] attempts, so the op
+/// is kept and tried again; from then on it is taken as no copy too (#2204
+/// review), and the error, if the source can't be selected again, is met
+/// by the next action that needs it. A local database error is always
+/// returned.
 async fn copies_before_renumber(
     store: &Store,
     session: &mut Session,
@@ -488,17 +490,42 @@ async fn copies_before_renumber(
             tracing::info!("destination can't be selected; the move is dropped");
             Ok(none)
         }
-        Err(ChangeError::Refused { transient: true })
-            if !selected && op.attempts >= COPY_SEARCH_TRIES =>
+        Err(e)
+            if op.attempts >= COPY_SEARCH_TRIES
+                && !matches!(e, ChangeError::Imap(ImapError::Store(_))) =>
         {
             tracing::info!(
                 attempts = op.attempts,
-                "destination refused for now; the move is dropped"
+                code = error_code(&e),
+                "destination failed after its tries; the move is dropped"
             );
             Ok(none)
         }
         found => found,
     }
+}
+
+/// Counts one try of the destination step on each move of `ops` still at
+/// step 0 that goes to `dest` (#2204 review), the one that just failed
+/// first: they all wait on that destination, so each failing pass brings
+/// all of them nearer [`COPY_SEARCH_TRIES`], not one at a time.
+///
+/// Counted only if the move's attempts are still as read
+/// ([`Store::claim_op`]): a replay that claimed it since (the one that hit
+/// the renumber, or one running beside a sync) counts it itself. A replay
+/// that read the move before this count finds its claim taken and goes on
+/// without it, as when another replay claimed it first (#875 review).
+fn count_destination_try<'a>(
+    store: &Store,
+    ops: impl Iterator<Item = &'a mailcrane_store::HalfDoneOp>,
+    dest: Option<FolderId>,
+) -> Result<(), ChangeError> {
+    for op in ops.filter(|op| op.step < STEP_COPIED && op.dest_folder_id == dest) {
+        store
+            .claim_op(op.id, op.attempts)
+            .map_err(|e| ChangeError::Imap(ImapError::Store(e)))?;
+    }
+    Ok(())
 }
 
 /// Whether message `uid` has `size` bytes (`RFC822.SIZE`), the size its

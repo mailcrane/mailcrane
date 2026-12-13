@@ -492,9 +492,9 @@ impl<'a> FolderSyncer<'a> {
         if changed && stored.is_some() {
             // Half-done moves and deletes first, in the selected folder; on
             // a failure the folder isn't reset, so the next sync tries
-            // again (#541). The replay alone counts a move's destination
-            // search tries (#2204 review).
-            match crate::actions::finish_half_done(self.store, self.session, folder, false).await {
+            // again (#541), until a step-0 move's destination has had its
+            // tries (#2204 review).
+            match crate::actions::finish_half_done(self.store, self.session, folder).await {
                 Ok(_) => {}
                 Err(mailcrane_imap::ChangeError::Imap(e)) => return Err(SyncError::Imap(e)),
                 Err(mailcrane_imap::ChangeError::Refused { .. }) => {
