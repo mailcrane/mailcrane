@@ -322,6 +322,75 @@ $fake.T = 0
 $fake.Fail = 1
 $w = Watch-SeatProcesses @('dev1') @() 90 { if ($fake.Fail -gt 0) { $fake.Fail--; throw 'once' }; New-SeatProc 55 'dev1' } $tick $at
 Check ($w['dev1'] -eq 'up') "one failed read is retried (got $($w['dev1']))"
+# #1164: the bus must list a running seat. A fake bus callback stands in for GET /api/status.
+$fake.T = 0
+$w = Watch-SeatProcesses @('dev1') @() 90 { New-SeatProc 70 'dev1' } $tick $at -Bus { if ($fake.T -ge 30) { @('mailbot.dev1') } else { @('mailbot.lead') } }
+Check ($w['dev1'] -eq 'up') "a seat running and online on the bus by 30 s is up (got $($w['dev1']))"
+$fake.T = 0
+$w = Watch-SeatProcesses @('dev1') @() 90 { if ($fake.T -ge 60) { New-SeatProc 74 'dev1' } } $tick $at -Bus { if ($fake.T -lt 60) { @('mailbot.dev1') } else { @('mailbot.lead') } }
+Check ($w['dev1'] -eq 'offbus') "a stale bus entry from before the new process doesn't count (got $($w['dev1']))"
+$fake.T = 0
+$w = Watch-SeatProcesses @('dev1') @() 90 { New-SeatProc 71 'dev1' } $tick $at -Bus { @('mailbot.lead', 'mailbot.review') }
+Check ($w['dev1'] -eq 'offbus') "a running seat the bus never lists is 'offbus' (got $($w['dev1']))"
+$fake.T = 0
+$w = Watch-SeatProcesses @('dev1') @() 90 { New-SeatProc 72 'dev1' } $tick $at -Bus { @('mailbot.dev10', 'dev1', 'mailbot.dev1x') }
+Check ($w['dev1'] -eq 'offbus') "mailbot.dev10 online doesn't count for dev1 (got $($w['dev1']))"
+$fake.T = 0
+$w = Watch-SeatProcesses @('dev1') @() 90 { New-SeatProc 73 'dev1' } $tick $at -Bus { throw 'SYNAPSE_KEY_MAILCRANE is not set in this shell' }
+Check ($w['dev1'] -eq 'up-unchecked' -and $w['_busWhy'] -match 'not set') "an unreadable bus gives 'up-unchecked' with the reason, never 'up' (got $($w['dev1']), '$($w['_busWhy'])')"
+$fake.T = 0
+$w = Watch-SeatProcesses @('dev1') @() 90 { $null } $tick $at -Bus { @('mailbot.dev1') }
+Check ($w['dev1'] -eq 'never') "a seat on the bus without a process is still 'never' (got $($w['dev1']))"
+
+# Get-BusOnline against a fake bus on a free local port, with a fake key. It never prints the key.
+$fakeKey = 'fake-key-' + [guid]::NewGuid().ToString('N')
+$probe = New-Object Net.Sockets.TcpListener ([Net.IPAddress]::Loopback), 0
+$probe.Start(); $busPort = $probe.LocalEndpoint.Port; $probe.Stop()
+$cfg = Join-Path $tmp 'synapse.config.json'
+[IO.File]::WriteAllText($cfg, "{ `"server`": { `"port`": $busPort } }", $utf8)
+$realKey = $env:SYNAPSE_KEY_MAILCRANE
+$env:SYNAPSE_KEY_MAILCRANE = $fakeKey
+$msgs = @()
+try { Get-BusOnline $cfg 'mailcrane' 1 | Out-Null } catch { $msgs += "$($_.Exception.Message)" }
+Check ($msgs.Count -eq 1 -and $msgs[0] -match 'did not answer') "a bus that doesn't answer throws 'did not answer' (got '$($msgs -join ' / ')')"
+$listener = New-Object Net.HttpListener
+$listener.Prefixes.Add("http://127.0.0.1:$busPort/")
+$listener.Start()
+$seenHeaders = @{}
+$job = [powershell]::Create().AddScript({
+    param($l, $seen)
+    for ($i = 0; $i -lt 2; $i++) {
+        $c = $l.GetContext()
+        $seen["path$i"] = $c.Request.Url.AbsolutePath
+        $seen["key$i"] = $c.Request.Headers['X-Dev-Key']
+        $seen["project$i"] = $c.Request.Headers['X-Dev-Project']
+        $body = if ($i -eq 0) { '{"online":["mailbot.lead","mailbot.dev1"],"developers":[]}' } else { '{"developers":[]}' }
+        $bytes = [Text.Encoding]::UTF8.GetBytes($body)
+        $c.Response.ContentType = 'application/json'
+        $c.Response.OutputStream.Write($bytes, 0, $bytes.Length)
+        $c.Response.Close()
+    }
+}).AddArgument($listener).AddArgument($seenHeaders)
+$async = $job.BeginInvoke()
+$online = @(Get-BusOnline $cfg 'mailcrane' 5)
+Check (($online -join ',') -eq 'mailbot.lead,mailbot.dev1') "Get-BusOnline returns the bus's online list (got '$($online -join ',')')"
+$msgs = @()
+try { Get-BusOnline $cfg 'mailcrane' 5 | Out-Null } catch { $msgs += "$($_.Exception.Message)" }
+Check ($msgs.Count -eq 1 -and $msgs[0] -match 'no online list') "an answer without an online list throws (got '$($msgs -join ' / ')')"
+[void]$async.AsyncWaitHandle.WaitOne(5000)
+$listener.Stop(); $job.Dispose()
+Check ($seenHeaders['path0'] -eq '/api/status' -and $seenHeaders['key0'] -eq $fakeKey -and $seenHeaders['project0'] -eq 'mailcrane') 'the key and project ride as the X-Dev-Key and X-Dev-Project headers on /api/status'
+Check (-not (($online + $msgs) -join ' ').Contains($fakeKey)) 'the key is in no result or message'
+Remove-Item Env:SYNAPSE_KEY_MAILCRANE
+$msgs = @()
+try { Get-BusOnline $cfg 'mailcrane' 1 | Out-Null } catch { $msgs += "$($_.Exception.Message)" }
+Check ($msgs.Count -eq 1 -and $msgs[0] -match 'not set') "a missing key throws 'not set' (couldn't tell) (got '$($msgs -join ' / ')')"
+if ($realKey) { $env:SYNAPSE_KEY_MAILCRANE = $realKey }
+# Behaviour: every stream of a failing call, with the fake key set, holds no key.
+$env:SYNAPSE_KEY_MAILCRANE = $fakeKey
+$all = & { try { Get-BusOnline $cfg 'mailcrane' 1 } catch { "$_" } } *>&1 | Out-String
+if ($realKey) { $env:SYNAPSE_KEY_MAILCRANE = $realKey } else { Remove-Item Env:SYNAPSE_KEY_MAILCRANE }
+Check ($all -and -not $all.Contains($fakeKey)) 'a failing bus call leaks the key in no output stream'
 # A failure after a window opened exits 4 and names it; before any, 1 (Stop-Fleet exits, so in a child).
 $sf = Join-Path $PSScriptRoot 'start-fleet.ps1'
 foreach ($case in @(@{ Started = "'dev1'"; Code = 4 }, @{ Started = ''; Code = 1 })) {
