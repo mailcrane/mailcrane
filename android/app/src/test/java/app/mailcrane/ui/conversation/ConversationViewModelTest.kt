@@ -42,6 +42,8 @@ internal const val ACCOUNT = 3L
 internal const val INBOX = 10L
 internal const val ARCHIVE = 11L
 internal const val PROJECTS = 12L
+internal const val TRASH = 20L
+internal const val SPAM = 21L
 
 /**
  * A conversation of two messages in the Inbox, as the core lists it: each message with its real account
@@ -72,9 +74,27 @@ internal class FakeThreadCore : MailboxCore {
     var firstReadGate: kotlinx.coroutines.CompletableDeferred<Unit>? = null
     private var reads = 0
 
-    override suspend fun listThreadMessages(threadId: Long): List<MessageSummary> {
+    /**
+     * What the core reads from a Trash or Spam conversation row (#2150): that folder's messages of [THREAD]. Read
+     * with no origin, or any other, it is [thread], which, as the core's, leaves Trash and Spam out.
+     */
+    var inFolder: Map<Long, List<MessageSummary>> = emptyMap()
+
+    /** The origin folder of each read. */
+    val originsAsked = mutableListOf<Long?>()
+
+    override suspend fun listThreadMessages(
+        threadId: Long,
+        originFolderId: Long?,
+    ): List<MessageSummary> {
         readFailure?.let { throw it }
-        val seen = if (threadId == THREAD) thread else emptyList()
+        originsAsked += originFolderId
+        val seen =
+            when {
+                threadId != THREAD -> emptyList()
+                originFolderId != null && originFolderId in inFolder -> inFolder.getValue(originFolderId)
+                else -> thread
+            }
         if (reads++ == 0) firstReadGate?.await()
         return seen
     }
@@ -96,6 +116,7 @@ internal class FakeThreadCore : MailboxCore {
         swiped += Triple(messageId, action, undoable)
         if (deleteRemoves && action == MessageAction.Delete) {
             thread = thread.filter { it.id != messageId }
+            inFolder = inFolder.mapValues { (_, messages) -> messages.filter { it.id != messageId } }
             events.tryEmit(CoreEvent.MessagesChanged(INBOX))
         }
     }
@@ -814,5 +835,62 @@ class ConversationViewModelTest {
             assertFalse("a rotation: still on", vm.cardOn(2))
             vm.cardOff(2)
             assertTrue("back after leaving", vm.cardOn(2))
+        }
+
+    /** #2150: a conversation held only in Trash, opened from its Trash row, shows the Trash messages. */
+    @Test
+    fun aTrashConversationShowsItsTrashMessages() =
+        runTest {
+            val inTrash = (1L..3L).map { threadMessage(it, TRASH) }
+            val core =
+                FakeThreadCore().apply {
+                    thread = emptyList()
+                    inFolder = mapOf(TRASH to inTrash)
+                }
+            val vm = ConversationViewModel(core, FakeAppSettings(), THREAD, TestUndoClock(), originFolderId = TRASH)
+            assertEquals(inTrash, vm.messages.value)
+            core.events.tryEmit(CoreEvent.MessagesChanged(TRASH))
+            assertEquals("each read asks for Trash", listOf<Long?>(TRASH, TRASH), core.originsAsked)
+        }
+
+    /** #2150: the same for Spam. */
+    @Test
+    fun aSpamConversationShowsItsSpamMessages() =
+        runTest {
+            val inSpam = (1L..3L).map { threadMessage(it, SPAM) }
+            val core =
+                FakeThreadCore().apply {
+                    thread = emptyList()
+                    inFolder = mapOf(SPAM to inSpam)
+                }
+            val vm = ConversationViewModel(core, FakeAppSettings(), THREAD, TestUndoClock(), originFolderId = SPAM)
+            assertEquals(inSpam, vm.messages.value)
+        }
+
+    /** #2150: with no origin (the Unified Inbox, search) the conversation reads as before. */
+    @Test
+    fun aConversationWithNoOriginReadsAcrossFolders() =
+        runTest {
+            val core = FakeThreadCore().apply { inFolder = mapOf(TRASH to listOf(threadMessage(9, TRASH))) }
+            val vm = ConversationViewModel(core, FakeAppSettings(), THREAD, TestUndoClock())
+            assertEquals(listOf(threadMessage(1), threadMessage(2)), vm.messages.value)
+            assertEquals(listOf<Long?>(null), core.originsAsked)
+        }
+
+    /** #2150 criterion 5: deleting the last message of a Trash conversation still empties it, and Undo is offered. */
+    @Test
+    fun deletingTheLastTrashMessageEmptiesTheConversation() =
+        runTest {
+            val core =
+                FakeThreadCore().apply {
+                    thread = emptyList()
+                    inFolder = mapOf(TRASH to listOf(threadMessage(4, TRASH)))
+                    deleteRemoves = true
+                }
+            val vm = ConversationViewModel(core, FakeAppSettings(), THREAD, TestUndoClock(), originFolderId = TRASH)
+            assertEquals(listOf(threadMessage(4, TRASH)), vm.messages.value)
+            vm.swipe(threadMessage(4, TRASH), SwipeAction.DELETE)
+            assertEquals(emptyList<MessageSummary>(), vm.messages.value)
+            assertEquals(UndoOffer(4, SwipeAction.DELETE, 0), vm.undo.value.offer)
         }
 }

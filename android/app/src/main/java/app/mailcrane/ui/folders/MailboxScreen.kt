@@ -149,9 +149,12 @@ fun MailboxScreen(
             var showSearch by rememberSaveable { mutableStateOf(false) }
             // Each tap on search is a new opening; coming back from a result isn't (#481 review).
             var searchOpenings by rememberSaveable { mutableIntStateOf(0) }
-            // An open conversation (M4-02): its thread id and title.
+            // An open conversation (M4-02): its thread id, title and the folder whose row opened it (#2150): its
+            // Trash or Spam conversation shows that folder's messages. None from the Unified Inbox.
             var openThread by
-                NavLog.logged(rememberSaveable { mutableStateOf<Pair<Long, String>?>(null) }, "thread") { it?.first }
+                NavLog.logged(rememberSaveable { mutableStateOf<Triple<Long, String, Long?>?>(null) }, "thread") {
+                    it?.first
+                }
             // Next and previous message (J/K, ↓/↑) follow the order the list shows.
             var listOrder by remember { mutableStateOf<List<Long>>(emptyList()) }
             // The open conversation's messages, oldest first, for "After deleting or moving" (M4-15).
@@ -423,6 +426,7 @@ fun MailboxScreen(
                         ConversationScreen(
                             threadId = thread.first,
                             title = thread.second,
+                            originFolderId = thread.third,
                             onBack = { openThread = null },
                             onOpenMessage = { openFrom(it, OpenedFrom.THREAD) },
                             onReply = onReply,
@@ -537,6 +541,7 @@ fun MailboxScreen(
                             ConversationScreen(
                                 threadId = thread.first,
                                 title = thread.second,
+                                originFolderId = thread.third,
                                 onBack = { openThread = null },
                                 onOpenMessage = { openFrom(it, OpenedFrom.THREAD) },
                                 onReply = onReply,
@@ -593,7 +598,9 @@ fun MailboxScreen(
                                     searchOpenings++
                                     showSearch = true
                                 },
-                                onOpenThread = { id, title -> openThread = id to title },
+                                onOpenThread = { id, title ->
+                                    openThread = Triple(id, title, selected.id.takeIf { it != UNIFIED_FOLDER_ID })
+                                },
                                 onCompose = onCompose,
                                 composeFabModifier = composeFabModifier,
                                 notice = notice,

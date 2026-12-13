@@ -1066,6 +1066,7 @@ private fun CoreEvent.isAbout(folderId: Long): Boolean =
         is CoreEvent.SyncError -> false
         is CoreEvent.ActionFailed -> false
         is CoreEvent.ColourFlagsLocalOnly -> false
+        is CoreEvent.BackgroundDownloadEnded -> false
     }
 
 /**

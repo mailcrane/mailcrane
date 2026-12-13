@@ -90,8 +90,8 @@ const MAX_NESTING_TAGS: usize = 400_000;
 /// earlier one on the tag, so one tag of 100,000 attributes took 3.1 s in
 /// a release build on a desktop, and the time grows with the square of the
 /// count. Real mail has a few attributes a tag, about 20 at most; no
-/// fixture has more than 8. At this cap one tag costs about 1 ms, and
-/// [`MAX_ATTR_PAIR_WORK`] charges each tag for its attributes, so more than
+/// fixture has more than 8. At this cap one tag costs about 1.5 ms
+/// (#2160), and [`MAX_ATTR_PAIR_WORK`] charges each tag for its attributes, so more than
 /// 24 tags at it fall back too (#2162).
 const MAX_ATTRS_PER_TAG: usize = 2_000;
 
@@ -107,12 +107,22 @@ const MAX_ATTRS_PER_TAG: usize = 2_000;
 ///
 /// One unit is about 2.6 ps on a desktop for `&amp;` (the scan counts its
 /// five input bytes, the serialiser walks one), up to about 13 ps when
-/// every input byte stays in the text, so the cap is up to about 0.26 s,
-/// as for [`MAX_NESTING_WORK`]. Real mail is far below it: short text
-/// nodes between tags, each with a few references: no fixture passes
-/// 80,000, the layout fixtures repeated to 1 MB included. One text node of
-/// 1 MB with an `&` every 100 bytes comes to 10,000,000,000 and stays HTML.
-const MAX_CHAR_REF_WORK: u64 = 20_000_000_000;
+/// every input byte stays in the text, so the worst input under the cap
+/// costs about 13 ms per call in a release build on a desktop, and about
+/// 130 ms on a phone core 5 to 10 times slower. The reader sanitises up to
+/// 3 strings of a message (the body, then its `rest` and `quote`), and the
+/// cap applies to each call on its own.
+///
+/// It was 20,000,000,000 (about 0.26 s on a desktop) until #2160: the
+/// fuzzer found a 138 KB text node of 138,000 `&` that came to 1.9e10,
+/// just under it, so it was sanitised as HTML and took about 1 to 2.5 s
+/// per call on a phone, from any sender. Real mail is far below the cap:
+/// short text nodes between tags, each with a few references: no fixture
+/// passes 80,000, the layout fixtures repeated to 1 MB included, which
+/// leaves about 12,000 times headroom. One text node of 100 KB with an `&`
+/// every 100 bytes comes to 100,000,000 and stays HTML; the same at 1 MB
+/// (10,000,000,000) is shown as plain text.
+const MAX_CHAR_REF_WORK: u64 = 1_000_000_000;
 
 /// Largest ammonia output that goes on to the passes after it (#1531): a
 /// backstop for any growth the pre-scan's budgets miss, so `drop_hidden`,
@@ -126,7 +136,8 @@ const MAX_SANITIZED_BYTES: usize = 2 * crate::limits::MAX_INPUT_BYTES;
 /// scripts go) or a little larger: `&amp;` for a bare `&` is 5 times, `rel`
 /// on a bare `<a>` 11 (3 bytes to 33), and an unclosed `<font>` opened
 /// again in short paragraphs about 8. The #1531 case grew 400 times
-/// (164 KB to 70 MB).
+/// (164 KB to 70 MB). This and [`MAX_SANITIZED_BYTES`] bound the output's
+/// size, not the time: the pre-scan's budgets bound that (#2160).
 const MAX_SANITIZED_GROWTH: usize = 16;
 
 /// Output that is always allowed, whatever the growth: small messages never
@@ -1758,12 +1769,68 @@ mod tests {
     }
 
     /// #1534: the same references in short text nodes are linear work, and
-    /// a text of 1 MB with an `&` every 100 bytes is under the budget.
+    /// a text of 100 KB with an `&` every 100 bytes is under the budget
+    /// (#2160: 1 MB is over it now).
     #[test]
     fn references_in_short_runs_stay_html() {
         assert_unchanged("short runs", &"<p>a&amp;b&nbsp;c</p>".repeat(50_000));
         let line = format!("{}&amp;", "x".repeat(95));
-        assert_unchanged("1 MB", &format!("<div>{}</div>", line.repeat(10_000)));
+        assert_unchanged("100 KB", &format!("<div>{}</div>", line.repeat(1_000)));
+    }
+
+    /// The escape work of one text node or value: its escape points times
+    /// its length, counted here and not by the code under test.
+    fn one_run_work(escapes: usize, bytes: usize) -> u64 {
+        u64::try_from(escapes * bytes).unwrap_or(u64::MAX)
+    }
+
+    /// #2160: the fuzzer's input, 138,000 `&` in one text node (1.9e10,
+    /// just under the old budget of 2e10, so 1 to 2.5 s a call on a phone),
+    /// is shown as plain text. So are the same count of literal U+00A0 and
+    /// one attribute value of 138,000 `&`.
+    #[test]
+    fn the_2160_fuzz_input_falls_back() {
+        let n = 138_000;
+        let prefix = "reference text ";
+        let text = format!("<p>{prefix}{}</p>", "&".repeat(n));
+        let work = one_run_work(n, prefix.len() + n);
+        assert!(work > MAX_CHAR_REF_WORK);
+        assert!(nesting::escape_work(&text) > MAX_CHAR_REF_WORK);
+        for (label, html) in [
+            ("text", text),
+            ("U+00A0", format!("<p>{prefix}{}</p>", "\u{a0}".repeat(n))),
+            ("value", format!("<p title=\"{}\">x</p>", "&".repeat(n))),
+        ] {
+            let out = run(&html, true);
+            assert!(out.html == fallback(&html), "{label}");
+            assert!(out.links.is_empty(), "{label}");
+        }
+    }
+
+    /// #2160: 30,000 `&` in one text node (9e8) is under the budget and
+    /// stays HTML, as without the budgets. The time bound is only a
+    /// backstop for a hang: the input of 138,000 took more than 10 s in a
+    /// debug build under the old budget, this one about 1 s at most.
+    #[test]
+    fn a_run_under_the_budget_stays_html() {
+        let n = 30_000;
+        let prefix = "reference text ";
+        let html = format!("<p>{prefix}{}</p>", "&".repeat(n));
+        let work = one_run_work(n, prefix.len() + n);
+        assert!(work <= MAX_CHAR_REF_WORK);
+        assert!(nesting::escape_work(&html) <= MAX_CHAR_REF_WORK);
+        let start = std::time::Instant::now();
+        let out = run(&html, true);
+        assert!(start.elapsed() < std::time::Duration::from_secs(10));
+        assert!(out.html.contains(&format!("{prefix}{}", "&amp;".repeat(n))));
+        assert!(out.html == run_unlimited(&html).html);
+        // The same 138,000 `&` as the fuzz input, split by a tag every
+        // 1,000: each node costs 1e6, so it is linear work.
+        let split = format!(
+            "<p>{}</p>",
+            format!("{}<b></b>", "&".repeat(1000)).repeat(138)
+        );
+        assert_unchanged("split", &split);
     }
 
     /// #1538 review: one `<b>` with a 1 MB `title`, opened again in each of
