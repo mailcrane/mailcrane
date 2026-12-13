@@ -480,6 +480,7 @@ fn adb() -> PathBuf {
 ///
 /// `state` is the state folder, where a lock per emulator keeps two runs
 /// from restarting its adbd at once.
+#[cfg(test)]
 fn prepare_emulators(adb: &mut dyn Adb, ca: &Path, ca_der: &[u8], state: &Path) {
     prepare_emulators_for(adb, ca, ca_der, state, None);
 }
