@@ -274,8 +274,10 @@ private class FakeMailbox(
 
 @OptIn(ExperimentalCoroutinesApi::class)
 class MessageListViewModelTest {
+    private val main = UnconfinedTestDispatcher()
+
     @Before
-    fun setUp() = Dispatchers.setMain(UnconfinedTestDispatcher())
+    fun setUp() = Dispatchers.setMain(main)
 
     @After
     fun tearDown() = Dispatchers.resetMain()
@@ -506,6 +508,44 @@ class MessageListViewModelTest {
         assertTrue(core.events.tryEmit(CoreEvent.MessagesChanged(FOLDER)))
         assertFalse(vm.state.value.olderBusy)
         assertEquals(60, vm.state.value.messages.size)
+    }
+
+    @Test
+    fun aBusyLoadReadsAgainByItselfWhenNoChangeComes() {
+        // #2172 review: another folder's sync held the database, so no change to this folder comes; the list reads
+        // itself again after a second, which clears the mark, and the end asks again.
+        val core = FakeMailbox(stored = 10, onServer = 100)
+        val vm = MessageListViewModel(core, FakeAppSettings(), FOLDER, TestUndoClock())
+        val gate = CompletableDeferred<Unit>()
+        core.loadOlderGate = gate
+        vm.loadMore()
+        core.listFailure = SyncErrorKind.BUSY
+        gate.complete(Unit)
+        assertTrue(vm.state.value.olderBusy)
+        core.listFailure = null
+        main.scheduler.advanceTimeBy(MessageListViewModel.BUSY_RETRY_MS[0] + 1)
+        assertFalse(vm.state.value.olderBusy)
+        assertFalse(vm.state.value.olderFailed)
+        assertEquals(60, vm.state.value.messages.size)
+    }
+
+    @Test
+    fun aDatabaseBusyForLongCountsAsAFailedLoad() {
+        // #2172 review: a few tries, then it's left as a failed load, which scrolling back to the end asks again.
+        val core = FakeMailbox(stored = 10, onServer = 100)
+        val vm = MessageListViewModel(core, FakeAppSettings(), FOLDER, TestUndoClock())
+        val gate = CompletableDeferred<Unit>()
+        core.loadOlderGate = gate
+        vm.loadMore()
+        core.listFailure = SyncErrorKind.BUSY
+        gate.complete(Unit)
+        main.scheduler.advanceTimeBy(MessageListViewModel.BUSY_RETRY_MS.sum() - 1)
+        assertTrue(vm.state.value.olderBusy)
+        main.scheduler.advanceTimeBy(2)
+        assertFalse(vm.state.value.olderBusy)
+        assertTrue(vm.state.value.olderFailed)
+        main.scheduler.advanceTimeBy(60_000)
+        assertTrue(vm.state.value.olderFailed)
     }
 
     @Test

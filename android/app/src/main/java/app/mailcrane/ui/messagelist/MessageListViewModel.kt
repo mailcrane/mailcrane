@@ -27,6 +27,7 @@ import dagger.assisted.Assisted
 import dagger.assisted.AssistedFactory
 import dagger.assisted.AssistedInject
 import dagger.hilt.android.lifecycle.HiltViewModel
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharingStarted
@@ -928,6 +929,7 @@ class MessageListViewModel
         fun loadMore() {
             val current = _state.value
             if (current.isLoading || current.isLoadingOlder || current.endReached) return
+            busyRetry?.cancel()
             _state.update { it.copy(isLoadingOlder = true, olderFailed = false, olderBusy = false) }
             viewModelScope.launch {
                 var failed = false
@@ -966,8 +968,33 @@ class MessageListViewModel
                             olderLoadsEnded = it.olderLoadsEnded + 1,
                         )
                     }
+                    if (busy) retryAfterBusy()
                 }
             }
+        }
+
+        /** The reads [retryAfterBusy] makes, cancelled by the next load. */
+        private var busyRetry: Job? = null
+
+        /**
+         * After a load met BUSY, reads the list again after [BUSY_RETRY_MS], each wait doubled, until a read works,
+         * which clears [MessageListState.olderBusy] so the list's end asks again (#2172 review). Not only a change to
+         * this folder ends BUSY: another folder's sync or a body download holds the database too, and says nothing
+         * here. After the last try, or a read failing otherwise, the load counts as failed: scrolling back asks.
+         */
+        private fun retryAfterBusy() {
+            busyRetry?.cancel()
+            busyRetry =
+                viewModelScope.launch {
+                    for (wait in BUSY_RETRY_MS) {
+                        delay(wait)
+                        if (!_state.value.olderBusy) return@launch
+                        val read = reload()
+                        if (read == null) return@launch
+                        if (read != SyncErrorKind.BUSY) break
+                    }
+                    _state.update { if (it.olderBusy) it.copy(olderBusy = false, olderFailed = true) else it }
+                }
         }
 
         /** Posts a failed refresh or "load older" of this folder, unless [shownAfterSyncFailure] keeps it quiet. */
@@ -1071,6 +1098,9 @@ class MessageListViewModel
 
             /** Messages added per scroll step, and per `load_older` call. */
             const val PAGE_SIZE = 50
+
+            /** The waits before each read again after BUSY (#2172 review): a few seconds in all, then it's left. */
+            internal val BUSY_RETRY_MS = listOf(1_000L, 2_000L, 4_000L)
 
             /** Rows per database read; at most the core's limit of 500. */
             const val READ_CHUNK = 250
