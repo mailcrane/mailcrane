@@ -73,6 +73,16 @@ pub const MAX_ARGON2_MEMORY_EXPONENT: u8 = 18;
 /// The most passes an Argon2 S2K may ask for, for the same reason.
 pub const MAX_ARGON2_PASSES: u8 = 16;
 
+/// The most passphrase-protected key parts (primary keys and subkeys) one
+/// file may hold for [`check_unlock_cost`]: each costs a key derivation, and
+/// a file of [`MAX_KEYS`] keys with many subkeys each would keep a phone busy
+/// for minutes. A user's own keys have a handful.
+pub const MAX_PROTECTED_PARTS: usize = 16;
+
+/// The most Argon2 work, in KiB times passes, one file's protected parts may
+/// ask for together: twice the most one part may.
+const MAX_ARGON2_WORK: u64 = 2 * (1 << MAX_ARGON2_MEMORY_EXPONENT) * MAX_ARGON2_PASSES as u64;
+
 /// The iteration count byte of the S2K [`export_secret_locked`] writes
 /// (RFC 9580 §3.7.1.3): 224 is 16,777,216 bytes hashed, rPGP's default.
 const EXPORT_S2K_COUNT: u8 = 224;
@@ -438,25 +448,68 @@ fn lock_error(e: pgp::errors::Error) -> KeyError {
 /// [`MAX_ARGON2_MEMORY_EXPONENT`] or [`MAX_ARGON2_PASSES`], before any key is
 /// derived: a hostile file must not get the app killed for its memory.
 fn check_s2k_cost(key: &SignedSecretKey) -> Result<(), KeyError> {
-    let parts = std::iter::once(key.primary_key.secret_params())
-        .chain(key.secret_subkeys.iter().map(|s| s.key.secret_params()));
-    for params in parts {
-        let SecretParams::Encrypted(enc) = params else {
-            continue;
-        };
-        let s2k = match enc.string_to_key_params() {
-            S2kParams::Cfb { s2k, .. }
-            | S2kParams::MalleableCfb { s2k, .. }
-            | S2kParams::Aead { s2k, .. } => s2k,
-            S2kParams::Unprotected | S2kParams::LegacyCfb { .. } => continue,
-        };
-        if let StringToKey::Argon2 { t, m_enc, .. } = s2k {
+    for s2k in protected_parts(key) {
+        if let Some(StringToKey::Argon2 { t, m_enc, .. }) = s2k {
             if *m_enc > MAX_ARGON2_MEMORY_EXPONENT || *t > MAX_ARGON2_PASSES {
-                return Err(KeyError::Unsupported {
-                    what: "an Argon2 passphrase protection this costly",
-                });
+                return Err(too_costly());
             }
         }
+    }
+    Ok(())
+}
+
+fn too_costly() -> KeyError {
+    KeyError::Unsupported {
+        what: "an Argon2 passphrase protection this costly",
+    }
+}
+
+/// The S2K of each passphrase-protected part of `key` (`None` for a legacy
+/// one without an S2K specifier).
+fn protected_parts(key: &SignedSecretKey) -> impl Iterator<Item = Option<&StringToKey>> {
+    std::iter::once(key.primary_key.secret_params())
+        .chain(key.secret_subkeys.iter().map(|s| s.key.secret_params()))
+        .filter_map(|params| {
+            let SecretParams::Encrypted(enc) = params else {
+                return None;
+            };
+            match enc.string_to_key_params() {
+                S2kParams::Cfb { s2k, .. }
+                | S2kParams::MalleableCfb { s2k, .. }
+                | S2kParams::Aead { s2k, .. } => Some(Some(s2k)),
+                S2kParams::LegacyCfb { .. } => Some(None),
+                S2kParams::Unprotected => None,
+            }
+        })
+}
+
+/// Whether unlocking every key in `keys` (one file) costs no more than a
+/// phone can give: each part within [`MAX_ARGON2_MEMORY_EXPONENT`] and
+/// [`MAX_ARGON2_PASSES`], at most [`MAX_PROTECTED_PARTS`] protected parts,
+/// and twice one part's most Argon2 work in all. `Unsupported` otherwise,
+/// checked before any key derivation, so a hostile file can't hang an import.
+pub fn check_unlock_cost(keys: &[ParsedKey]) -> Result<(), KeyError> {
+    let mut parts = 0usize;
+    let mut work = 0u64;
+    for key in keys {
+        let PublicOrSecret::Secret(secret) = &key.key else {
+            continue;
+        };
+        check_s2k_cost(secret)?;
+        for s2k in protected_parts(secret) {
+            parts += 1;
+            if let Some(StringToKey::Argon2 { t, m_enc, .. }) = s2k {
+                work = work.saturating_add((1u64 << m_enc) * u64::from(*t));
+            }
+        }
+    }
+    if parts > MAX_PROTECTED_PARTS {
+        return Err(KeyError::Unsupported {
+            what: "this many passphrase-protected keys in one file",
+        });
+    }
+    if work > MAX_ARGON2_WORK {
+        return Err(too_costly());
     }
     Ok(())
 }

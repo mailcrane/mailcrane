@@ -79,6 +79,21 @@ fn a_refreshed_public_key_keeps_its_wrapped_part_and_account() -> R {
 }
 
 #[test]
+fn a_key_keeps_its_first_account_and_an_orphan_takes_a_new_one() -> R {
+    let dir = tempfile::tempdir()?;
+    let store = Store::open(dir.path().join("m.db"))?;
+    let a = store.insert_account(&account("alice@example.org"))?;
+    let b = store.insert_account(&account("bob@example.org"))?;
+    store.upsert_pgp_public_key(&key(ALICE, Some(a)))?;
+    store.upsert_pgp_public_key(&key(ALICE, Some(b)))?;
+    assert_eq!(store.pgp_key(ALICE)?.ok_or("missing")?.account, Some(a));
+    store.upsert_pgp_public_key(&key(BOB, None))?;
+    store.upsert_pgp_public_key(&key(BOB, Some(b)))?;
+    assert_eq!(store.pgp_key(BOB)?.ok_or("missing")?.account, Some(b));
+    Ok(())
+}
+
+#[test]
 fn removing_the_account_keeps_the_key() -> R {
     let dir = tempfile::tempdir()?;
     let store = Store::open(dir.path().join("m.db"))?;

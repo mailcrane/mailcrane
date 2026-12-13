@@ -84,7 +84,9 @@ impl Store {
     /// Adds a key, or updates the public part of one already stored (a refreshed copy: new user ids
     /// or subkeys). For a key already stored, `row.public_key` must be the stored copy merged with
     /// the new one (`mailcrane_pgp::merge_public`), never the new copy alone: a stale or stripped
-    /// copy would erase a revocation or a renewed expiry (#824 review). An update keeps the stored account when `row.account` is `None`, and keeps any
+    /// copy would erase a revocation or a renewed expiry (#824 review). An update keeps the account the key
+    /// already has (its first owner, whose screen-lock setting covers it, #2030 review), takes
+    /// `row.account` only when it has none, and keeps any
     /// wrapped private part: `row.wrapped` is ignored here, set it with
     /// [`Store::set_pgp_wrapped_private`].
     pub fn upsert_pgp_public_key(&self, row: &PgpKeyRow) -> Result<(), StoreError> {
@@ -93,7 +95,7 @@ impl Store {
              added_at, account_id) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7) \
              ON CONFLICT (fingerprint) DO UPDATE SET public_key = excluded.public_key, \
              primary_user_id = excluded.primary_user_id, created_at = excluded.created_at, \
-             account_id = COALESCE(excluded.account_id, pgp_keys.account_id)",
+             account_id = COALESCE(pgp_keys.account_id, excluded.account_id)",
             params![
                 row.fingerprint,
                 row.key_version,

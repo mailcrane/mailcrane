@@ -47,6 +47,23 @@ pub fn set_screen_lock(
     } else {
         WrapPolicy::Plain
     };
+    for _ in 0..super::RACE_ATTEMPTS {
+        if try_set_screen_lock(store, kw, account, require, target)? {
+            return Ok(());
+        }
+    }
+    Err(super::raced())
+}
+
+/// One attempt of [`set_screen_lock`]: `false` when a key of the account was added or changed
+/// while it worked (an import or a generate running at the same time), with nothing written.
+fn try_set_screen_lock(
+    store: &Store,
+    kw: &dyn KeyWrap,
+    account: AccountId,
+    require: bool,
+    target: WrapPolicy,
+) -> Result<bool, PgpError> {
     let mut rows = Vec::new();
     for row in store.pgp_wrapped_keys_of(account)? {
         let Some(wrapped) = row.wrapped else {
@@ -58,17 +75,14 @@ pub fn set_screen_lock(
             rows.push((row.fingerprint, policy, wrapped));
         }
     }
-    if rows.is_empty() {
-        store.set_pgp_require_screen_lock(account, require)?;
-        return Ok(());
-    }
-    let wrapped_rows_exist = store.pgp_wrapped_under(target.code())?;
-    let mut rewrapped = Vec::with_capacity(rows.len());
+    let wrapped_rows_exist = rows.is_empty() || store.pgp_wrapped_under(target.code())?;
+    // Each re-wrapped key: the blob it replaces, and the new one.
+    let mut rewrapped = BTreeMap::new();
     for (fingerprint, policy, wrapped) in rows {
         let id = fingerprint.as_bytes();
         let old = Wrapped {
-            nonce: wrapped.nonce,
-            ciphertext: wrapped.ciphertext,
+            nonce: wrapped.nonce.clone(),
+            ciphertext: wrapped.ciphertext.clone(),
         };
         // One plaintext at a time, zeroed at the end of each iteration.
         let plain = secret_at_rest::unwrap_secret(kw, policy, SECRET_LABEL, id, &old)?;
@@ -81,23 +95,34 @@ pub fn set_screen_lock(
         if check.info().fingerprint != fingerprint {
             return Err(PgpError::Platform);
         }
-        rewrapped.push((
-            fingerprint,
-            WrappedPrivate {
-                ciphertext: new.ciphertext,
-                nonce: new.nonce,
-                policy: target.code(),
-            },
-        ));
+        let new = WrappedPrivate {
+            ciphertext: new.ciphertext,
+            nonce: new.nonce,
+            policy: target.code(),
+        };
+        rewrapped.insert(fingerprint, (wrapped, new));
     }
-    store.in_transaction(|tx| {
-        for (fingerprint, blob) in &rewrapped {
-            tx.set_pgp_wrapped_private(fingerprint, blob)?;
+    Ok(store.in_transaction(|tx| {
+        // Every key of the account now is either already under the target or one re-wrapped above
+        // from the blob still stored; otherwise one arrived or changed meanwhile: start again.
+        for row in tx.pgp_wrapped_keys_of(account)? {
+            let Some(stored) = row.wrapped else {
+                continue;
+            };
+            let current = match rewrapped.get(&row.fingerprint) {
+                Some((old, _)) => *old == stored,
+                None => stored.policy == target.code(),
+            };
+            if !current {
+                return Ok(false);
+            }
+        }
+        for (fingerprint, (_, new)) in &rewrapped {
+            tx.set_pgp_wrapped_private(fingerprint, new)?;
         }
         tx.set_pgp_require_screen_lock(account, require)?;
-        Ok(())
-    })?;
-    Ok(())
+        Ok(true)
+    })?)
 }
 
 /// The user's secret key, locked with `passphrase` and ASCII-armored, for a backup or another
@@ -216,7 +241,7 @@ fn account_address(
 fn user_id_for(display_name: &str, address: &str) -> String {
     let cleaned: String = display_name
         .chars()
-        .filter(|c| !c.is_control() && *c != '<' && *c != '>')
+        .filter(|c| !c.is_control() && !is_format(*c) && *c != '<' && *c != '>')
         .collect();
     let name: String = cleaned.trim().chars().take(MAX_KEY_NAME_CHARS).collect();
     let name = name.trim_end();
@@ -225,6 +250,23 @@ fn user_id_for(display_name: &str, address: &str) -> String {
     } else {
         format!("{name} <{address}>")
     }
+}
+
+/// Invisible characters that change how the rest is shown: zero-width ones, bidi marks, embeddings,
+/// overrides and isolates, the line and paragraph separators and the BOM. A name holding them could
+/// show another name than the one stored (a spoofing aid), so the user id drops them.
+fn is_format(c: char) -> bool {
+    matches!(
+        c,
+        '\u{00AD}'
+            | '\u{061C}'
+            | '\u{180E}'
+            | '\u{200B}'..='\u{200F}'
+            | '\u{2028}'..='\u{202E}'
+            | '\u{2060}'..='\u{2069}'
+            | '\u{FEFF}'
+            | '\u{FFF9}'..='\u{FFFB}'
+    )
 }
 
 /// The lower-case address a user id names (inside its last `<…>`, or the whole user id when it is
@@ -244,6 +286,17 @@ mod tests {
             "Ann Example <ann@example.org>"
         );
         assert_eq!(user_id_for("", "ann@example.org"), "ann@example.org");
+        assert_eq!(
+            user_id_for(
+                "An\u{202E}n\u{200B}\u{2066} Ex\u{2028}ample\u{FEFF}",
+                "ann@example.org"
+            ),
+            "Ann Example <ann@example.org>"
+        );
+        assert_eq!(
+            user_id_for("\u{200F}\u{202A}", "ann@example.org"),
+            "ann@example.org"
+        );
         assert_eq!(user_id_for("  \n\0 ", "ann@example.org"), "ann@example.org");
         assert_eq!(user_id_for("<>", "ann@example.org"), "ann@example.org");
     }

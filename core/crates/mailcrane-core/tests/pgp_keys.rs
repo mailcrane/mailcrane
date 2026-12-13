@@ -749,3 +749,143 @@ fn generating_with_the_platform_key_invalidated_under_existing_keys_is_unavailab
     let calls = kw.calls();
     assert_eq!((calls.create, calls.delete), (0, 0), "{calls:?}");
 }
+
+#[test]
+fn importing_another_accounts_key_keeps_its_owner_and_its_protection() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = Store::open(dir.path().join("m.db")).unwrap();
+    let kw = MemoryKeyWrap::new();
+    let a = new_account(&store, "ann@example.org");
+    let b = new_account(&store, "ben@example.org");
+    pgp::set_screen_lock(&store, &kw, a, true).unwrap();
+    let policy_a = pgp::policy_for(&store, a).unwrap();
+    pgp::import(
+        &store,
+        &kw,
+        &fixture("alice.sec.asc"),
+        None,
+        Some(a),
+        policy_a,
+        NOW,
+    )
+    .unwrap();
+    let policy_b = pgp::policy_for(&store, b).unwrap();
+    assert_eq!(policy_b, WrapPolicy::Plain);
+    // From b: the public copy, then the secret backup.
+    for file in ["alice.pub.asc", "alice.sec.asc"] {
+        pgp::import(&store, &kw, &fixture(file), None, Some(b), policy_b, NOW).unwrap();
+        let row = store.pgp_key(ALICE).unwrap().unwrap();
+        assert_eq!(row.account, Some(a), "{file}");
+        assert_eq!(
+            policy_of(&store, ALICE),
+            WrapPolicy::ScreenLock.code(),
+            "{file}"
+        );
+    }
+    // b's switch can't weaken it; a's still covers it.
+    pgp::set_screen_lock(&store, &kw, b, false).unwrap();
+    assert_eq!(policy_of(&store, ALICE), WrapPolicy::ScreenLock.code());
+    pgp::set_screen_lock(&store, &kw, a, false).unwrap();
+    assert_eq!(policy_of(&store, ALICE), WrapPolicy::Plain.code());
+}
+
+/// `MemoryKeyWrap` that runs `hook` once, on its first `wrap`: the other side of a race.
+#[derive(Default)]
+struct Racing {
+    memory: MemoryKeyWrap,
+    hook: Mutex<Option<Box<dyn FnOnce(&MemoryKeyWrap) + Send>>>,
+}
+
+impl KeyWrap for Racing {
+    fn key_state(&self, policy: WrapPolicy) -> Result<KeyState, WrapError> {
+        self.memory.key_state(policy)
+    }
+    fn create_key(&self, policy: WrapPolicy) -> Result<(), WrapError> {
+        self.memory.create_key(policy)
+    }
+    fn delete_key(&self, policy: WrapPolicy) -> Result<(), WrapError> {
+        self.memory.delete_key(policy)
+    }
+    fn wrap(&self, policy: WrapPolicy, aad: &[u8], plaintext: &[u8]) -> Result<Wrapped, WrapError> {
+        let hook = self.hook.lock().unwrap().take();
+        if let Some(hook) = hook {
+            hook(&self.memory);
+        }
+        self.memory.wrap(policy, aad, plaintext)
+    }
+    fn unwrap(
+        &self,
+        policy: WrapPolicy,
+        aad: &[u8],
+        nonce: &[u8],
+        ciphertext: &[u8],
+    ) -> Result<Zeroizing<Vec<u8>>, WrapError> {
+        self.memory.unwrap(policy, aad, nonce, ciphertext)
+    }
+}
+
+#[test]
+fn an_import_racing_the_switch_wraps_under_the_new_setting() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("m.db");
+    let store = Store::open(&path).unwrap();
+    let a = new_account(&store, "ann@example.org");
+    let kw = Racing::default();
+    let other = path.clone();
+    *kw.hook.lock().unwrap() = Some(Box::new(move |_: &MemoryKeyWrap| {
+        // The switch commits (no key yet) after the import read Plain.
+        let store = Store::open(&other).unwrap();
+        store.set_pgp_require_screen_lock(a, true).unwrap();
+    }));
+    let policy = pgp::policy_for(&store, a).unwrap();
+    assert_eq!(policy, WrapPolicy::Plain);
+    pgp::import(
+        &store,
+        &kw,
+        &fixture("alice.sec.asc"),
+        None,
+        Some(a),
+        policy,
+        NOW,
+    )
+    .unwrap();
+    assert_eq!(policy_of(&store, ALICE), WrapPolicy::ScreenLock.code());
+}
+
+#[test]
+fn the_switch_racing_an_import_covers_the_new_key_too() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("m.db");
+    let store = Store::open(&path).unwrap();
+    let a = new_account(&store, "ann@example.org");
+    let kw = Racing::default();
+    let mine = pgp::generate(
+        &store,
+        &kw.memory,
+        "Ann <ann@example.org>",
+        Some(a),
+        WrapPolicy::Plain,
+        NOW,
+    )
+    .unwrap();
+    let other = path.clone();
+    *kw.hook.lock().unwrap() = Some(Box::new(move |memory: &MemoryKeyWrap| {
+        // An import commits under Plain while the switch is re-wrapping.
+        let store = Store::open(&other).unwrap();
+        pgp::import(
+            &store,
+            memory,
+            &fixture("alice.sec.asc"),
+            None,
+            Some(a),
+            WrapPolicy::Plain,
+            NOW,
+        )
+        .unwrap();
+    }));
+    pgp::set_screen_lock(&store, &kw, a, true).unwrap();
+    for fp in [ALICE, mine.as_str()] {
+        assert_eq!(policy_of(&store, fp), WrapPolicy::ScreenLock.code(), "{fp}");
+        pgp::secret_key(&store, &kw, fp).unwrap();
+    }
+}

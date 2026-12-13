@@ -357,6 +357,12 @@ fn removing_unusable_keys_leaves_them_imported_and_generate_works_again() {
     assert!(listed[0].readable);
     generate_key(Some(&kw), &path, id, "ann@example.org", "Ann").unwrap();
     assert_eq!(list_keys(Some(&kw), &path).unwrap().len(), 2);
+    import_keys(Some(&kw), &path, id, &fixture("alice.sec.asc"), None).unwrap();
+    // Before the app installs its key wrap, neither says "none".
+    assert_eq!(
+        unusable_secret_key_count(None, &path),
+        Err(PgpFailure::KeyWrapNotInstalled)
+    );
     assert_eq!(
         remove_unusable_secret_keys(None, &path),
         Err(PgpFailure::KeyWrapNotInstalled)

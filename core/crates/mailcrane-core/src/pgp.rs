@@ -133,10 +133,41 @@ pub fn generate(
 ) -> Result<String, PgpError> {
     check_test_user_ids([user_id.as_bytes()])?;
     let secret = mailcrane_pgp::generate(user_id)?;
-    let mut batch = Batch::default();
-    batch.add_secret(store, kw, &secret, policy)?;
-    batch.write(store, account, now)?;
-    Ok(secret.info().fingerprint.clone())
+    for attempt in 0..RACE_ATTEMPTS {
+        let policy = current_policy(store, account, policy, attempt)?;
+        let mut batch = Batch::default();
+        batch.add_secret(store, kw, &secret, policy)?;
+        if batch.write(store, account, now)?.is_some() {
+            return Ok(secret.info().fingerprint.clone());
+        }
+    }
+    Err(raced())
+}
+
+/// How many times a write that wraps a secret key starts again when the screen-lock setting it
+/// read changed under it (the switch and an import running at once); each attempt writes nothing
+/// until it has checked the setting inside its own transaction.
+pub(crate) const RACE_ATTEMPTS: usize = 3;
+
+/// The error once every attempt lost the race: a storage failure, since nothing was written.
+pub(crate) fn raced() -> PgpError {
+    PgpError::Store(StoreError::Invalid {
+        field: "pgp_require_screen_lock",
+    })
+}
+
+/// The policy to wrap under: the caller's on the first attempt, the account's setting read again
+/// on a retry (the race was over that setting).
+fn current_policy(
+    store: &Store,
+    account: Option<AccountId>,
+    policy: WrapPolicy,
+    attempt: usize,
+) -> Result<WrapPolicy, PgpError> {
+    match account {
+        Some(account) if attempt > 0 => policy_for(store, account),
+        _ => Ok(policy),
+    }
 }
 
 /// Imports every key in `input` (armored or binary; a keyring is fine). Public keys are stored
@@ -157,8 +188,11 @@ pub fn import(
         Public(Vec<u8>),
         Secret(SecretKeyMaterial),
     }
+    let keys = mailcrane_pgp::parse_keys(input)?;
+    // Before any key derivation: a hostile file can't keep the phone busy for minutes.
+    mailcrane_pgp::check_unlock_cost(&keys)?;
     let mut ready = Vec::new();
-    for key in mailcrane_pgp::parse_keys(input)? {
+    for key in keys {
         // Every user id packet, verified or not: an unsigned one is stored too.
         check_test_user_ids(key.all_user_ids().iter().map(Vec::as_slice))?;
         ready.push(match key.secret_state() {
@@ -171,16 +205,22 @@ pub fn import(
     }
     // Merged and wrapped in memory first, so a failure here (a wrap error, a stored copy that won't
     // merge) stores nothing; then every write in one transaction (AGENTS.md §3, #857 review).
-    let mut batch = Batch::default();
-    for item in ready {
-        match item {
-            Ready::Public(bytes) => {
-                batch.add_public(store, &bytes)?;
+    for attempt in 0..RACE_ATTEMPTS {
+        let policy = current_policy(store, account, policy, attempt)?;
+        let mut batch = Batch::default();
+        for item in &ready {
+            match item {
+                Ready::Public(bytes) => {
+                    batch.add_public(store, bytes)?;
+                }
+                Ready::Secret(secret) => batch.add_secret(store, kw, secret, policy)?,
             }
-            Ready::Secret(secret) => batch.add_secret(store, kw, &secret, policy)?,
+        }
+        if let Some(fingerprints) = batch.write(store, account, now)? {
+            return Ok(fingerprints);
         }
     }
-    Ok(batch.write(store, account, now)?)
+    Err(raced())
 }
 
 /// Keys merged and wrapped in memory, written in one transaction by [`Batch::write`].
@@ -225,6 +265,12 @@ impl Batch {
         let merged = self.add_public(store, &secret.public_key_bytes()?)?;
         let secret = secret.with_public_signatures(&merged)?;
         let fingerprint = secret.info().fingerprint.clone();
+        // A key stays with the account that first had it (the store keeps it), so its secret is
+        // wrapped under that account's setting, never a weaker one from the importing account.
+        let policy = match store.pgp_key(&fingerprint)?.and_then(|row| row.account) {
+            Some(owner) => policy_for(store, owner)?,
+            None => policy,
+        };
         let wrapped = secret_at_rest::wrap_secret(
             kw,
             policy,
@@ -244,44 +290,66 @@ impl Batch {
         Ok(())
     }
 
-    /// Writes every key in one transaction: all of them or none. Returns the fingerprints.
+    /// Writes every key in one transaction: all of them or none. Returns the fingerprints, or
+    /// `None`, with nothing written, when a secret's account no longer has the setting it was
+    /// wrapped for (the screen-lock switch ran meanwhile): wrap again and retry.
     fn write(
         self,
         store: &Store,
         account: Option<AccountId>,
         now: i64,
-    ) -> Result<Vec<String>, StoreError> {
+    ) -> Result<Option<Vec<String>>, StoreError> {
         let Batch {
             order,
             public,
             secret,
         } = self;
-        store.in_transaction(|tx| {
-            for fingerprint in &order {
-                let Some((bytes, info)) = public.get(fingerprint) else {
-                    continue;
-                };
-                let primary_user_id = info
-                    .primary_user_id
-                    .and_then(|i| info.user_ids.get(i))
-                    .map(|id| String::from_utf8_lossy(id).into_owned());
-                tx.upsert_pgp_public_key(&PgpKeyRow {
-                    fingerprint: fingerprint.clone(),
-                    key_version: info.version,
-                    public_key: bytes.clone(),
-                    primary_user_id,
-                    created_at: info.created_at,
-                    added_at: now,
-                    account,
-                    wrapped: None,
-                })?;
-                if let Some(wrapped) = secret.get(fingerprint) {
-                    tx.set_pgp_wrapped_private(fingerprint, wrapped)?;
+        store
+            .in_transaction(|tx| {
+                for (fingerprint, wrapped) in &secret {
+                    // The account the key will belong to: its first, else this one (the upsert).
+                    let owner = match tx.pgp_key(fingerprint)?.and_then(|row| row.account) {
+                        Some(owner) => Some(owner),
+                        None => account,
+                    };
+                    let Some(owner) = owner else {
+                        continue;
+                    };
+                    let expected = match tx.pgp_require_screen_lock(owner)? {
+                        Some(true) => WrapPolicy::ScreenLock.code(),
+                        Some(false) => WrapPolicy::Plain.code(),
+                        // Removed meanwhile: the key will have no account, any policy will do.
+                        None => continue,
+                    };
+                    if wrapped.policy != expected {
+                        return Ok(None);
+                    }
                 }
-            }
-            Ok(())
-        })?;
-        Ok(order)
+                for fingerprint in &order {
+                    let Some((bytes, info)) = public.get(fingerprint) else {
+                        continue;
+                    };
+                    let primary_user_id = info
+                        .primary_user_id
+                        .and_then(|i| info.user_ids.get(i))
+                        .map(|id| String::from_utf8_lossy(id).into_owned());
+                    tx.upsert_pgp_public_key(&PgpKeyRow {
+                        fingerprint: fingerprint.clone(),
+                        key_version: info.version,
+                        public_key: bytes.clone(),
+                        primary_user_id,
+                        created_at: info.created_at,
+                        added_at: now,
+                        account,
+                        wrapped: None,
+                    })?;
+                    if let Some(wrapped) = secret.get(fingerprint) {
+                        tx.set_pgp_wrapped_private(fingerprint, wrapped)?;
+                    }
+                }
+                Ok(Some(()))
+            })
+            .map(|done| done.map(|()| order))
     }
 }
 

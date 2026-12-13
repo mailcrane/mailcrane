@@ -1215,6 +1215,50 @@ fn an_argon2_protection_within_the_cap_is_tried() {
     );
 }
 
+/// `n` copies of [`argon2_locked_alice`] in one file.
+fn argon2_file(n: usize, m_enc: u8, t: u8) -> Result<(), KeyError> {
+    let one = argon2_locked_alice(m_enc, t);
+    let mut file = Vec::new();
+    for _ in 0..n {
+        file.extend_from_slice(&one);
+        file.push(b'\n');
+    }
+    check_unlock_cost(&parse_keys(&file).unwrap())
+}
+
+#[test]
+fn one_file_is_capped_in_protected_parts_and_in_argon2_work() {
+    // At the per-part cap, two parts fit the file's budget and a third doesn't.
+    let max = (MAX_ARGON2_MEMORY_EXPONENT, MAX_ARGON2_PASSES);
+    assert_eq!(argon2_file(2, max.0, max.1), Ok(()));
+    assert_eq!(
+        argon2_file(3, max.0, max.1),
+        Err(KeyError::Unsupported {
+            what: "an Argon2 passphrase protection this costly"
+        })
+    );
+    // Cheap parts: the count cap.
+    assert_eq!(argon2_file(MAX_PROTECTED_PARTS, 8, 1), Ok(()));
+    assert_eq!(
+        argon2_file(MAX_PROTECTED_PARTS + 1, 8, 1),
+        Err(KeyError::Unsupported {
+            what: "this many passphrase-protected keys in one file"
+        })
+    );
+    // One part over its own cap is refused as before.
+    assert_eq!(
+        argon2_file(1, max.0 + 1, 1),
+        Err(KeyError::Unsupported {
+            what: "an Argon2 passphrase protection this costly"
+        })
+    );
+    // Unprotected keys cost nothing.
+    assert_eq!(
+        check_unlock_cost(&parse_keys(&fixture("alice.sec.asc")).unwrap()),
+        Ok(())
+    );
+}
+
 proptest::proptest! {
     // Each case derives four 16 MiB S2Ks: few cases, every length in range.
     #![proptest_config(proptest::prelude::ProptestConfig::with_cases(4))]

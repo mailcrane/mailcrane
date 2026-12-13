@@ -350,7 +350,7 @@ fn entry(key: &StoredKey, secret: PgpSecretState) -> PgpKeyEntry {
 }
 
 /// Stands in for a key wrap the app hasn't installed: fails every call and remembers it was
-/// asked, so the failure is reported as `KeyWrapNotInstalled` and a call that needs none works.
+/// asked, so the call fails with `KeyWrapNotInstalled` and a call that needs none works.
 #[derive(Default)]
 struct NotInstalled(AtomicBool);
 
@@ -403,14 +403,13 @@ fn with_key_wrap<T>(
         Some(kw) => f(kw).map_err(|e| logged(call, (&e).into())),
         None => {
             let missing = NotInstalled::default();
-            f(&missing).map_err(|e| {
-                let failure = if missing.0.load(Ordering::Relaxed) {
-                    PgpFailure::KeyWrapNotInstalled
-                } else {
-                    (&e).into()
-                };
-                logged(call, failure)
-            })
+            let result = f(&missing);
+            // Asked at all, it fails, even where the core read the failure as "usable" (the
+            // unusable-key count would otherwise say 0 before the app installs its key wrap).
+            if missing.0.load(Ordering::Relaxed) {
+                return Err(logged(call, PgpFailure::KeyWrapNotInstalled));
+            }
+            result.map_err(|e| logged(call, (&e).into()))
         }
     }
 }
