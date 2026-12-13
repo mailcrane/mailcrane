@@ -66,6 +66,13 @@ param(
     # -StuckHours. Without it the run only says what it would do (the new write is opt-in).
     [switch] $Unstick,
     [int] $StuckHours = 48,
+    # Gap B of #1064: archive Done items closed over -ArchiveDays ago. Without -Archive the run only says what it
+    # would archive (board-archive.ps1): the write is opt-in.
+    [switch] $Archive,
+    [int] $ArchiveDays = 14,
+    # Gap D of #1064: set Phase from the milestone on the app board (Priority, gap E, is dropped: no P labels) (board-fields.ps1).
+    # Without -Fields the run only says what it would set or clear: the write is opt-in.
+    [switch] $Fields,
     # Only this item (and the issues its PR closes), from -Item or BOARD_SYNC_ITEM, for a run by hand. The
     # workflow no longer passes it (#1203): its event runs share one queued concurrency group, where a newer
     # event replaces the queued run, so a run for one item would drop the replaced run's item.
@@ -76,6 +83,8 @@ param(
     [int] $First = $(if ($env:BOARD_SYNC_FIRST -match '^\d+$') { [int]$env:BOARD_SYNC_FIRST } else { 0 })
 )
 . (Join-Path $PSScriptRoot 'board-route.ps1')
+. (Join-Path $PSScriptRoot 'board-archive.ps1')
+. (Join-Path $PSScriptRoot 'board-fields.ps1')
 
 $gh = if ($env:BOARD_SYNC_GH) { $env:BOARD_SYNC_GH } else { 'gh' }
 
@@ -263,6 +272,10 @@ function Get-BoardPlan($Open, [hashtable] $Boards, [string] $Fleet, [string[]] $
         if (-not $have) {
             $plan.Add(@{ Kind = 'add'; Board = $target; Number = $n; ContentId = $c.id; Why = $(if ($from) { "moved from the $other board" } else { 'not on its board yet' }) })
         }
+        # An open item that was archived (closed, then reopened) comes back first: an archived item is hidden from the board.
+        if ($have -and $have.IsArchived -and -not $closed) {
+            $plan.Add(@{ Kind = 'unarchive'; Board = $target; Number = $n; ItemId = $have.ItemId; Why = 'open again, but archived' })
+        }
         $nowStatus = if ($have -and $have.Status) { $have.Status } elseif ($from) { $from.Status } else { $null }
         $nowSeat = if ($have) { $have.Seat } else { $null }
         $carrySeat = if ((-not $have -or -not $have.Seat) -and $from) { $from.Seat } else { $null }
@@ -332,9 +345,10 @@ query($p: ID!, $after: String) {
         pageInfo { hasNextPage endCursor }
         nodes {
           id
+          isArchived
           content {
-            ... on Issue { id number state body repository { nameWithOwner } labels(first: 30) { nodes { name } } }
-            ... on PullRequest { id number state body repository { nameWithOwner } labels(first: 30) { nodes { name } } files(first: 100) { nodes { path } } }
+            ... on Issue { id number state closedAt milestone { title } body repository { nameWithOwner } labels(first: 30) { nodes { name } } }
+            ... on PullRequest { id number state closedAt milestone { title } body repository { nameWithOwner } labels(first: 30) { nodes { name } } files(first: 100) { nodes { path } } }
           }
           fieldValues(first: 20) {
             nodes { ... on ProjectV2ItemFieldSingleSelectValue { name updatedAt field { ... on ProjectV2SingleSelectField { name } } } }
@@ -372,12 +386,13 @@ function Get-BoardItems([string] $ProjectId) {
             # Only this repository's items: a board can hold another repository's #12 too, and items are
             # matched by number.
             if ("$($it.content.repository.nameWithOwner)" -and "$($it.content.repository.nameWithOwner)" -ne $Repo) { continue }
-            $f = @{ Status = $null; Seat = $null; StatusAt = $null }
+            $f = @{ Status = $null; Seat = $null; StatusAt = $null; Phase = $null }
             foreach ($v in @($it.fieldValues.nodes)) {
                 if ($v.field.name -eq 'Status') { $f.Status = "$($v.name)"; $f.StatusAt = ConvertTo-UtcDate $v.updatedAt }
                 if ($v.field.name -eq 'Seat') { $f.Seat = "$($v.name)" }
+                if ($v.field.name -eq 'Phase') { $f.Phase = "$($v.name)" }
             }
-            $out += @{ Number = [int]$it.content.number; ItemId = $it.id; Status = $f.Status; StatusAt = $f.StatusAt; Seat = $f.Seat; Content = $it.content }
+            $out += @{ Number = [int]$it.content.number; ItemId = $it.id; Status = $f.Status; StatusAt = $f.StatusAt; Seat = $f.Seat; Content = $it.content; IsArchived = ($it.isArchived -eq $true); ClosedAt = (ConvertTo-UtcDate $it.content.closedAt); Fields = @{ Phase = $f.Phase } }
         }
         if (-not $items.pageInfo.hasNextPage) { break }
         $after = $items.pageInfo.endCursor
@@ -416,10 +431,21 @@ $seatOptions = @($seatField.options | ForEach-Object { $_.name })
 
 $addItem = 'mutation($p: ID!, $c: ID!) { addProjectV2ItemById(input: {projectId: $p, contentId: $c}) { item { id } } }'
 $deleteItem = 'mutation($p: ID!, $i: ID!) { deleteProjectV2Item(input: {projectId: $p, itemId: $i}) { deletedItemId } }'
+$archiveItem = 'mutation($p: ID!, $i: ID!) { archiveProjectV2Item(input: {projectId: $p, itemId: $i}) { item { id } } }'
+$unarchiveItem = 'mutation($p: ID!, $i: ID!) { unarchiveProjectV2Item(input: {projectId: $p, itemId: $i}) { item { id } } }'
+$clearField = 'mutation($p: ID!, $i: ID!, $f: ID!) { clearProjectV2ItemFieldValue(input: {projectId: $p, itemId: $i, fieldId: $f}) { projectV2Item { id } } }'
 $setField = 'mutation($p: ID!, $i: ID!, $f: ID!, $o: String!) { updateProjectV2ItemFieldValue(input: {projectId: $p, itemId: $i, fieldId: $f, value: {singleSelectOptionId: $o}}) { projectV2Item { id } } }'
 
 $alpha = Get-AlphaNumbers "$($data.data.repository.alphaChecklist.body)"
 $plan = Get-BoardPlan $data $boards $FleetAccount $seatOptions $alpha ([datetime]::UtcNow.AddHours(-$StuckHours))
+# Gap B (#1064): Done items long closed, last in the plan, and only those the plan leaves alone.
+$busy = @{}; foreach ($a in $plan) { $busy[[int]$a.Number] = $true }
+$extra = Get-ArchivePlan $boards ([datetime]::UtcNow.AddDays(-$ArchiveDays)) $busy   # a wrapped array: piped to unwrap, so an empty one adds nothing
+$plan = @($plan) + @($extra | ForEach-Object { $_ })
+# Gap D (#1064): Phase on the app board, for items the plan leaves alone.
+$busy = @{}; foreach ($a in $plan) { $busy[[int]$a.Number] = $true }
+$extra = Get-FieldPlan @($boards.app) $busy   # a wrapped array: piped to unwrap, so an empty one adds nothing
+$plan = @($plan) + @($extra | ForEach-Object { $_ })
 if ($Item -gt 0) {
     # A run for one item (-Item, by hand): it, and the issues it closes if it's an open PR.
     $keep = @($Item)
@@ -451,15 +477,18 @@ $writes = 0
 $gatedNumbers = @{}
 foreach ($a in $plan) { if ($a.Gated) { $gatedNumbers[[int]$a.Number] = $true } }
 $held = 0
+$heldBy = @{}   # the opt-in flags that held something back, for the dry-run line
 foreach ($a in $plan) {
     $board = $meta[$a.Board]
-    $text = switch ($a.Kind) { 'add' { "add to the $($a.Board) board" } 'delete' { "remove from the $($a.Board) board" } default { "$($a.Field) $($a.Value) on the $($a.Board) board" } }
+    $text = switch ($a.Kind) { 'add' { "add to the $($a.Board) board" } 'delete' { "remove from the $($a.Board) board" } 'archive' { "archive from the $($a.Board) board" } 'unarchive' { "unarchive on the $($a.Board) board" } 'field' { "$($a.Field) $($a.Value) on the $($a.Board) board" } 'clear' { "clear $($a.Field) (was $($a.Value)) on the $($a.Board) board" } default { "$($a.Field) $($a.Value) on the $($a.Board) board" } }
     Write-Output "board-sync: #$($a.Number) -> $text ($($a.Why))"
     if ($gatedNumbers.ContainsKey([int]$a.Number) -and -not $Unstick) {
-        $held++
+        $held++; $heldBy['-Unstick'] = $true
         if ($a.Gated) { Write-Output "board-sync: #$($a.Number) not written: un-sticking is opt-in (-Unstick, #1064)." }
         continue
     }
+    if ($a.Kind -eq 'archive' -and -not $Archive) { $held++; $heldBy['-Archive'] = $true; Write-Output "board-sync: #$($a.Number) not written: archiving is opt-in (-Archive, #1064)."; continue }
+    if ($a.Kind -in 'field', 'clear' -and -not $Fields) { $held++; $heldBy['-Fields'] = $true; Write-Output "board-sync: #$($a.Number) not written: Phase is opt-in (-Fields, #1064)."; continue }
     if ($DryRun) { continue }
     if ($writes -ge $MaxWrites) {
         Write-Output "board-sync: $MaxWrites writes this run (rule 128): the rest waits for the next run."
@@ -481,6 +510,31 @@ foreach ($a in $plan) {
             $gone = Invoke-GraphQL $deleteItem @('-f', "p=$($board.id)", '-f', "i=$($a.ItemId)")
             if (-not $gone) { Write-Output "::warning::board-sync: #$($a.Number) couldn't be removed from the $($a.Board) board ($(Get-RefusalReason)): stopping."; exit 0 }
         }
+        'archive' {
+            Wait-Write
+            $ok = Invoke-GraphQL $archiveItem @('-f', "p=$($board.id)", '-f', "i=$($a.ItemId)")
+            if (-not $ok) { Write-Output "::warning::board-sync: #$($a.Number) couldn't be archived ($(Get-RefusalReason)): stopping."; exit 0 }
+        }
+        'unarchive' {
+            Wait-Write
+            $ok = Invoke-GraphQL $unarchiveItem @('-f', "p=$($board.id)", '-f', "i=$($a.ItemId)")
+            if (-not $ok) { Write-Output "::warning::board-sync: #$($a.Number) couldn't be unarchived ($(Get-RefusalReason)): stopping."; exit 0 }
+        }
+        'field' {
+            $field = $board.fields.nodes | Where-Object { $_.name -eq $a.Field }
+            $option = $field.options | Where-Object { $_.name -eq $a.Value } | Select-Object -First 1
+            if (-not $field -or -not $option) { Write-Output "board-sync: #$($a.Number) $($a.Field) has no option '$($a.Value)' on the $($a.Board) board: skipped."; $held++; continue }
+            Wait-Write
+            $ok = Invoke-GraphQL $setField @('-f', "p=$($board.id)", '-f', "i=$($a.ItemId)", '-f', "f=$($field.id)", '-f', "o=$($option.id)")
+            if (-not $ok) { Write-Output "::warning::board-sync: #$($a.Number) couldn't set $($a.Field) ($(Get-RefusalReason)): stopping."; exit 0 }
+        }
+        'clear' {
+            $field = $board.fields.nodes | Where-Object { $_.name -eq $a.Field }
+            if (-not $field) { $held++; continue }
+            Wait-Write
+            $ok = Invoke-GraphQL $clearField @('-f', "p=$($board.id)", '-f', "i=$($a.ItemId)", '-f', "f=$($field.id)")
+            if (-not $ok) { Write-Output "::warning::board-sync: #$($a.Number) couldn't clear $($a.Field) ($(Get-RefusalReason)): stopping."; exit 0 }
+        }
         'set' {
             $itemId = $newItem["$($a.Board)/$($a.Number)"]
             if (-not $itemId) { $itemId = (@($boards[$a.Board]) | Where-Object { $_.Number -eq $a.Number } | Select-Object -First 1).ItemId }
@@ -494,7 +548,7 @@ foreach ($a in $plan) {
     }
 }
 $todo = $plan.Count - $held
-if ($DryRun) { Write-Output "board-sync: $todo change(s) planned (dry run: none written)$(if ($held) { "; $held held for -Unstick" })." }
+if ($DryRun) { Write-Output "board-sync: $todo change(s) planned (dry run: none written)$(if ($held) { "; $held held back$(if ($heldBy.Count) { " (opt-in: $(@($heldBy.Keys | Sort-Object) -join ', '))" })" })." }
 else { Write-Output "board-sync: $writes written$(if ($todo -gt $writes) { ", up to $($todo - $writes) left for the next run" })." }
 if ($errors -gt 0) { exit 1 }
 exit 0

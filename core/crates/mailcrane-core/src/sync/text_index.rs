@@ -13,11 +13,15 @@
 //! `application/pkcs7-mime`) has no text to index: its rows are marked so,
 //! and so is a message with no text part a reader shows.
 //!
+//! A JMAP account gets the same through `Email/get` with its `textBody`
+//! values (RFC 8621 §4.2, [`jmap_text`] and
+//! [`super::JmapSyncer::text_batch`]): no blob is downloaded.
+//!
 //! Each row is written in one store transaction, only while it still holds
 //! the message asked for (#503), so a cancelled run leaves no half-indexed
 //! row and the next run carries on with the rest.
 
-use super::initial::{parse_body, SyncError};
+use super::initial::{is_encrypted, parse_body, SyncError, ARMOR_MESSAGE};
 use super::prefetch::{BatchOutcome, Candidate};
 use crate::events::FolderId;
 use mailcrane_imap::{PartText, Session, TextLocation, TextPart};
@@ -138,6 +142,54 @@ pub async fn imap_text_batch(
         write(uid, "", "", TextState::NoText)?;
     }
     Ok(outcome)
+}
+
+/// The text, snippet and state to store for a JMAP email's text values
+/// (#2052, [`mailcrane_jmap::get_text_bodies`]). Every text value goes
+/// through the same parser as a downloaded body, so an HTML value gives its
+/// visible words. Under the same rules as an IMAP text part, nothing is
+/// indexed ([`TextState::NoText`]) for an encrypted email, armour in any of
+/// its text values (#526), a value the server cut at the cap (what lies past
+/// it is unknown), some text not read, or no text at all: such an email's
+/// text is found once its body is downloaded.
+pub fn jmap_text(email: &mailcrane_jmap::EmailText) -> (String, String, TextState) {
+    let none = || (String::new(), String::new(), TextState::NoText);
+    let unreadable = email.encrypted
+        || email.incomplete
+        || email
+            .parts
+            .iter()
+            .any(|p| p.truncated || p.value.contains(ARMOR_MESSAGE));
+    if unreadable {
+        return none();
+    }
+    let mut texts: Vec<String> = Vec::new();
+    let mut snippet = String::new();
+    for part in &email.parts {
+        // The server decoded the value (RFC 8621 §4.1.4): UTF-8, and one
+        // part, so no boundary in the value can end it early.
+        let mut raw = format!(
+            "MIME-Version: 1.0\r\nContent-Type: text/{}; charset=\"utf-8\"\r\n\
+             Content-Transfer-Encoding: 8bit\r\n\r\n",
+            if part.html { "html" } else { "plain" }
+        )
+        .into_bytes();
+        raw.extend_from_slice(part.value.as_bytes());
+        if is_encrypted(&raw) {
+            return none();
+        }
+        let (text, part_snippet) = parse_body(MessageId(0), &raw).into_text();
+        if snippet.is_empty() {
+            snippet = part_snippet;
+        }
+        if !text.trim().is_empty() {
+            texts.push(text);
+        }
+    }
+    if texts.is_empty() {
+        return none();
+    }
+    (texts.join("\n"), snippet, TextState::TextPart)
 }
 
 /// The readable text and snippet of a whole text part's content, decoded

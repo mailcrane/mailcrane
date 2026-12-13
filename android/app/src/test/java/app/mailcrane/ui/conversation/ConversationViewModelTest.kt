@@ -501,6 +501,51 @@ class ConversationViewModelTest {
             assertTrue(core.swiped.isEmpty())
         }
 
+    /**
+     * #2009: a card rotated drops its decrypted files and a waiting "Open this file?" (keeping the message open), as
+     * the reader does; scrolled away, it closes the message too and is off.
+     */
+    @Test
+    fun aRotatedCardDropsItsDecryptedFiles() {
+        fun left(leaving: Boolean): List<String> {
+            val calls = mutableListOf<String>()
+            cardLeft(
+                leaving = leaving,
+                hidden = { calls += "hidden(forGood=$it)" },
+                closeFiles = { calls += "closeFiles(keepOpened=$it)" },
+                cardOff = { calls += "cardOff" },
+            )
+            return calls
+        }
+        assertEquals(listOf("hidden(forGood=false)", "closeFiles(keepOpened=true)"), left(leaving = false))
+        assertEquals(
+            listOf("hidden(forGood=true)", "closeFiles(keepOpened=false)", "cardOff"),
+            left(leaving = true),
+        )
+    }
+
+    /** #2006: closed and opened again while the core is asked, the question doesn't pop up on the new open. */
+    @Test
+    fun aDeleteForGoodQuestionDoesNotReachAReopenedScreen() =
+        runTest {
+            val gate = kotlinx.coroutines.CompletableDeferred<Unit>()
+            val core =
+                FakeThreadCore().apply {
+                    deletedForGood = 1
+                    countGate = gate
+                }
+            val vm = ConversationViewModel(core, FakeAppSettings(), THREAD, TestUndoClock())
+            vm.deleteInline(threadMessage(2))
+            vm.close()
+            vm.shown()
+            gate.complete(Unit)
+            assertNull(vm.confirmForGood.value)
+            assertTrue(core.swiped.isEmpty())
+            // Nothing held: the reopened screen can swipe it again.
+            vm.deleteInline(threadMessage(2))
+            assertEquals(threadMessage(2), vm.confirmForGood.value)
+        }
+
     /** #1383 self-review (#1088): a message a sync moved out of Trash while asked is deleted with Undo. */
     @Test
     fun aConfirmAsksAgainAndOffersUndoWhenNoLongerForGood() =

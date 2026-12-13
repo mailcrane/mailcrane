@@ -683,6 +683,12 @@ impl FakeJmap {
     pub fn email_count(&self) -> usize {
         lock(&self.state).emails.len()
     }
+
+    /// Removes email `id` from the running server without recording a change, as an email
+    /// destroyed between a sync and the next call is: `Email/get` lists it as `notFound`.
+    pub fn forget_email(&self, id: &str) {
+        lock(&self.state).emails.retain(|e| e.id != id);
+    }
     /// Adds an email to the running server, as if it had just arrived. Its
     /// bytes are stored as given, not made CRLF as [`FakeJmapBuilder::email`]
     /// does (#982): a test delivering bare LF gets bare LF, as with
@@ -1132,6 +1138,58 @@ fn email_json(e: &Stored) -> Value {
         "header:Importance:asText": as_text("Importance"),
         "header:Priority:asText": as_text("Priority")
     })
+}
+
+/// Adds `textBody`, its `bodyValues` and `bodyStructure` (RFC 8621
+/// §4.1.4, §4.2) to an email's JSON, enough for the fake: the email's
+/// plain text as one `text/plain` part, else its HTML as one `text/html`
+/// part, else no part (an encrypted or attachment-only email). A value
+/// over `max` bytes is cut at a character boundary and `isTruncated`.
+fn add_text_body(json: &mut Value, e: &Stored, max: Option<usize>) {
+    let raw = String::from_utf8_lossy(&e.raw);
+    let content_type = header(&e.raw, "Content-Type");
+    let lower = content_type.to_ascii_lowercase();
+    let encrypted = lower.starts_with("multipart/encrypted") || lower.contains("pkcs7-mime");
+    let parsed = mailcrane_mime::parse_message(&e.raw).ok();
+    let has_plain = raw.to_ascii_lowercase().contains("text/plain") || content_type.is_empty();
+    let part = parsed.filter(|_| !encrypted).and_then(|p| {
+        if has_plain {
+            p.text_plain.map(|t| ("text/plain", t))
+        } else {
+            p.text_html
+                .map(|h| ("text/html", h.into_unsanitised_string()))
+        }
+    });
+    let (text_body, values) = match part {
+        Some((kind, mut value)) => {
+            let truncated = max.is_some_and(|max| value.len() > max);
+            if let Some(max) = max.filter(|_| truncated) {
+                let mut cut = max;
+                while !value.is_char_boundary(cut) {
+                    cut = cut.saturating_sub(1);
+                }
+                value.truncate(cut);
+            }
+            (
+                json!([{"partId": "1", "type": kind}]),
+                json!({"1": {"value": value, "isEncodingProblem": false, "isTruncated": truncated}}),
+            )
+        }
+        None => (json!([]), json!({})),
+    };
+    if let Some(object) = json.as_object_mut() {
+        object.insert("textBody".into(), text_body);
+        object.insert("bodyValues".into(), values);
+        // The top part alone, enough for the fake: a single part is the
+        // `textBody` part, a multipart lists no `subParts`.
+        let top = lower.split(';').next().unwrap_or_default().trim();
+        let structure = if top.is_empty() || top.starts_with("text/") {
+            json!({"partId": "1", "type": if top.is_empty() { "text/plain" } else { top }})
+        } else {
+            json!({"partId": null, "type": top})
+        };
+        object.insert("bodyStructure".into(), structure);
+    }
 }
 
 /// An email's Message-ID without angle brackets: the raw message's header when
@@ -1598,10 +1656,24 @@ fn method_responses(
                     json!(["Email/get", {"accountId": "A1", "list": [], "notFound": []}, id]),
                 ];
             }
+            // RFC 8621 §4.2: the `textBody` values, cut at `maxBodyValueBytes` (#2052).
+            let text_values =
+                args.get("fetchTextBodyValues").and_then(Value::as_bool) == Some(true);
+            let max_value = args
+                .get("maxBodyValueBytes")
+                .and_then(Value::as_u64)
+                .and_then(|n| usize::try_from(n).ok())
+                .filter(|n| *n > 0);
             let list: Vec<Value> = wanted
                 .iter()
                 .filter_map(|w| state.emails.iter().find(|e| e.id == *w))
-                .map(email_json)
+                .map(|e| {
+                    let mut json = email_json(e);
+                    if text_values {
+                        add_text_body(&mut json, e, max_value);
+                    }
+                    json
+                })
                 .collect();
             let not_found: Vec<&str> = wanted
                 .iter()

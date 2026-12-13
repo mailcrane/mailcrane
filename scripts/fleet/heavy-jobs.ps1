@@ -193,15 +193,27 @@ function Stop-HeavyJob([int] $Id, [long] $StartTicks) {
     try { return (Stop-HeavyJobProcesses $job) } finally { $job.Dispose() }
 }
 
-# Whether a recorded process is still the one recorded (ids are reused): its id is running and started
-# within 1 ms of the recorded start (WMI and Process.StartTime differ by a few ticks). A running id whose
-# start can't be read (an elevated process seen from a normal shell) counts as alive: disk-sweep keeps its
-# folder, pr-sweep doesn't flag it.
-function Test-HeavyJobAlive([int] $Id, [long] $StartTicks) {
+# Whether a start time that can't be read (a protected process seen from a normal shell) may still be a job's
+# process: only a name a job runs as. A system process that reused a dead job's pid (svchost, DSRHost) isn't one (#1887).
+function Test-HeavyJobProcessName([string] $Name) {
+    return ("$Name" -replace '(?i)\.exe$', '') -match '^(?i)(cargo|rustc|gradle\w*|java|pwsh|powershell)$'
+}
+
+# Whether a recorded process is still the one recorded (ids are reused): the record has no end
+# ($EndedTicks, its endedTicks: a record with one is never live, #1887), its id is running and started within
+# 1 ms of the recorded start (WMI and Process.StartTime differ by a few ticks), so a process that started
+# later under a reused id is another process. A running id whose start can't be read (an elevated process
+# seen from a normal shell) counts as alive only when it runs under a name a job uses
+# (Test-HeavyJobProcessName): disk-sweep keeps its folder, pr-sweep doesn't flag it. The name list must cover
+# the process a record's pid names (heavy.ps1's own host: powershell or pwsh). Known limits: an unreadable
+# process of such a name that reused a pid still reads as live; and -Cancel or -Release write a record's end
+# before they stop the job, so for that short window the job reads as not live (a failed stop takes the end back).
+function Test-HeavyJobAlive([int] $Id, [long] $StartTicks, $EndedTicks = $null) {
     if ($Id -le 0 -or $StartTicks -le 0) { return $false }
+    if ($null -ne $EndedTicks -and "$EndedTicks" -ne '') { return $false }
     $p = Get-Process -Id $Id -ErrorAction SilentlyContinue
     if (-not $p) { return $false }
-    try { $start = [long]$p.StartTime.ToUniversalTime().Ticks } catch { return $true }
+    try { $start = [long]$p.StartTime.ToUniversalTime().Ticks } catch { return (Test-HeavyJobProcessName $p.ProcessName) }
     return ([Math]::Abs($start - $StartTicks) -lt 10000)
 }
 

@@ -402,7 +402,7 @@ if (-not $HeavyLockFile) {
 $heavyTops = @{}
 foreach ($r in @(Get-HeavyJobRecords $HeavyLockFile)) {
     if ("$($r.command)" -match 'disk-sweep\.ps1') { continue }
-    if (-not (Test-HeavyJobAlive ([int]$r.pid) ([long]$r.pidStart))) { continue }
+    if (-not (Test-HeavyJobAlive ([int]$r.pid) ([long]$r.pidStart) $r.endedTicks)) { continue }
     foreach ($path in @("$($r.target)", "$($r.dir)")) {
         if (-not $path) { continue }
         # A record names the folder itself; with a separator after it, Get-NamedTops finds its top folder.
