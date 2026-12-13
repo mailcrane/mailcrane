@@ -88,6 +88,7 @@ function Start-Holder([string] $Tag, [int] $Seconds) {
     ) | Set-Content -Encoding utf8 $holder
     return Start-Proc @($heavy, 'powershell.exe', '-NoProfile', '-File', $holder, $Tag, $releaseFile, $log, "$($Seconds * 12)")
 }
+function Need([bool] $Ok, [string] $What) { if (-not $Ok) { Check $false "timed out waiting for $What" } }
 function Release-Holder { '' | Set-Content $releaseFile }
 function Wait-Until([scriptblock] $Ready, [int] $Seconds = 90) {
     $until = (Get-Date).AddSeconds($Seconds)
@@ -144,12 +145,12 @@ try {
     Remove-Item -Force $log -ErrorAction SilentlyContinue
     $a = Start-Holder 'A' 10
     # The holder has the slots once it logs its start (a fixed sleep guessed at that, #2089).
-    $null = Wait-Log '^A start' 90
+    Need (Wait-Log '^A start' 90) 'the holder to start'
     # B: a request that isn't priority, needing both slots (a plain command), queued first.
     $b = Start-Proc @($heavy, 'powershell.exe', '-NoProfile', '-Command', "Add-Content '$log' 'B ran'")
-    $null = Wait-Until { Test-Waiting $b }
+    Need (Wait-Until { Test-Waiting $b }) 'the queued requests to be waiting'
     $p1 = Start-Priority 'P1' (@($dev) + @('--new-mail-every', '5'))
-    $null = Wait-Until { (Get-Markers) -ge 1 }
+    Need (Wait-Until { (Get-Markers) -ge 1 }) 'the queued requests to be waiting'
     Release-Holder
     Wait-Exit $p1 90
     Wait-Exit $b 90
@@ -165,11 +166,11 @@ try {
     Remove-Item -Force $log -ErrorAction SilentlyContinue
     $a = Start-Holder 'A' 10
     # The holder has the slots once it logs its start (a fixed sleep guessed at that, #2089).
-    $null = Wait-Log '^A start' 90
+    Need (Wait-Log '^A start' 90) 'the holder to start'
     $q1 = Start-Priority 'Q1' (@($dev) + @('--new-mail-every', '1'))
-    $null = Wait-Until { (Get-Markers) -ge 1 }
+    Need (Wait-Until { (Get-Markers) -ge 1 }) 'the queued requests to be waiting'
     $q2 = Start-Priority 'Q2' (@($dev) + @('--new-mail-every', '2'))
-    $null = Wait-Until { (Get-Markers) -ge 2 }
+    Need (Wait-Until { (Get-Markers) -ge 2 }) 'the queued requests to be waiting'
     Release-Holder
     Wait-Exit $q1 90
     Wait-Exit $q2 90
@@ -184,10 +185,10 @@ try {
     Remove-Item -Force $log -ErrorAction SilentlyContinue
     $a = Start-Holder 'A' 8
     # The holder has the slots once it logs its start (a fixed sleep guessed at that, #2089).
-    $null = Wait-Log '^A start' 90
+    Need (Wait-Log '^A start' 90) 'the holder to start'
     $dead = Start-Priority 'D' (@($dev) + @('--new-mail-every', '3'))
     $c = Start-Proc @($heavy, 'powershell.exe', '-NoProfile', '-Command', "Add-Content '$log' 'C ran'")
-    $null = Wait-Until { (Get-Markers) -ge 1 -and (Test-Waiting $c) }
+    Need (Wait-Until { (Get-Markers) -ge 1 -and (Test-Waiting $c) }) 'the queued requests to be waiting'
     # The fake keeper's waiting heavy.ps1 and its relaunched child, then the keeper itself.
     foreach ($d in @(Get-Descendants $dead.Id)) { Stop-Process -Id $d.ProcessId -Force -ErrorAction SilentlyContinue }
     Stop-Process -Id $dead.Id -Force -ErrorAction SilentlyContinue
@@ -231,6 +232,7 @@ try {
     Check ($pp.ExitCode -eq 0 -and $x.ExitCode -eq 0 -and $iPP -ge 0 -and $iX -gt $iPP) "an exclusive run waiting for slot 2 lets a priority request go first (PP at $iPP, X at $iX)" ((Read-Log) -join "`n")
 }
 finally {
+    Release-Holder
     Get-CimInstance Win32_Process -Filter "Name = 'powershell.exe'" -ErrorAction SilentlyContinue |
         Where-Object { $_.CommandLine -match [regex]::Escape($lockDir) } |
         ForEach-Object { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }
