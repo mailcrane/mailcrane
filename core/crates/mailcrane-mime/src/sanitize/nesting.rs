@@ -925,6 +925,21 @@ struct Depth {
     seq: u64,
     /// Text that follows the element just opened.
     text: Option<Text>,
+    /// The table text html5ever holds back in `InTableText` so far, while
+    /// only a stray `<` or a `</>` came between its runs (#2202 review).
+    table_text: TableText,
+}
+
+/// The character tokens of the table text html5ever's `InTableText` holds
+/// back: it puts whitespace straight into the table, but once any of the
+/// text is non-whitespace it fosters all of it with the in-body rules,
+/// which reconstruct at each token (#2202 review).
+#[derive(Clone, Copy, Default)]
+struct TableText {
+    /// Whitespace tokens not charged yet.
+    whitespace: usize,
+    /// Whether the text holds non-whitespace: then all of it is fostered.
+    nonspace: bool,
 }
 
 impl Depth {
@@ -960,6 +975,7 @@ impl Depth {
             inert_entries: HashMap::new(),
             seq: 0,
             text: None,
+            table_text: TableText::default(),
         }
     }
 
@@ -979,6 +995,7 @@ impl Depth {
                 // A comment node ends the text node before it. ammonia
                 // drops it, but the text on either side stays two nodes.
                 self.end_run();
+                self.table_text = TableText::default();
                 // `<!-->` and `<!--->` end at once.
                 let body = lt.saturating_add(4);
                 let tail = lower.get(body..).unwrap_or_default();
@@ -1006,6 +1023,7 @@ impl Depth {
                     && self.foreign()
                 {
                     // A CDATA section, in SVG and MathML only: text.
+                    self.table_text = TableText::default();
                     let section = html.get(lt..).unwrap_or_default();
                     let end = section.find("]]>");
                     // Count its tags for good, in case html5ever reads it
@@ -1037,6 +1055,7 @@ impl Depth {
                     i = lt.saturating_add(end).saturating_add(3);
                 } else if matches!(bytes.get(after), Some(b'!' | b'?' | b'/')) {
                     // A bogus comment or a doctype, to the next `>`.
+                    self.table_text = TableText::default();
                     let Some(gt) = lower.get(after..).and_then(|r| r.find('>')) else {
                         return ControlFlow::Continue(());
                     };
@@ -1066,6 +1085,8 @@ impl Depth {
                 return ControlFlow::Continue(());
             };
             i = tag.end;
+            // A tag ends the table text html5ever holds back.
+            self.table_text = TableText::default();
             self.read_attrs(&tag, !closing)?;
             self.count_work(name, closing)?;
             if closing {
@@ -1484,13 +1505,12 @@ impl Depth {
         let fostered = table && nonspace;
         // Each character token html5ever makes of the text reconstructs
         // (#2170). Text in SVG or MathML is charged too: at an integration
-        // point html5ever reads it with the in-body rules. So is whitespace
-        // in a table, to err high: html5ever fosters it with the in-body
-        // rules where its current node is an element fostered out of the
-        // table, or where a stray `<` later in the same table text makes
-        // the whole run non-whitespace (#2202 review).
-        if body || table || self.foreign() {
+        // point html5ever reads it with the in-body rules.
+        if body || fostered || self.foreign() {
             self.charge_tokens(text, first_charged);
+        }
+        if table {
+            self.table_whitespace(text, nonspace, first_charged);
         }
         if self.not_yet {
             if !self.foreign() && (body || fostered) {
@@ -1502,6 +1522,38 @@ impl Depth {
         match self.fostered.last_mut() {
             Some(run) if fostered => run.add(text.as_bytes()),
             _ => self.run.add(text.as_bytes()),
+        }
+    }
+
+    /// Whitespace in a table that html5ever fosters with the in-body rules,
+    /// which reconstruct at each token (#2202 review): all of it where its
+    /// current node is an element fostered out of the table
+    /// (`process_chars_in_table`), and the table text it holds back once
+    /// any of it is non-whitespace, across a stray `<` or a `</>`
+    /// ([`TableText`]). The rest goes straight into the table, and costs
+    /// no walk.
+    fn table_whitespace(&mut self, text: &str, nonspace: bool, first_charged: bool) {
+        let in_table = ["table", "tbody", "thead", "tfoot", "tr"]
+            .iter()
+            .any(|name| self.top_is(name));
+        if !in_table {
+            if !nonspace {
+                self.charge_tokens(text, first_charged);
+            }
+            return;
+        }
+        if nonspace {
+            let held = std::mem::take(&mut self.table_text.whitespace);
+            self.charge_walks(held);
+            self.table_text.nonspace = true;
+        } else if self.table_text.nonspace {
+            self.charge_tokens(text, first_charged);
+        } else {
+            let mut tokens = text_tokens(text);
+            if first_charged {
+                tokens = tokens.saturating_sub(1);
+            }
+            self.table_text.whitespace = self.table_text.whitespace.saturating_add(tokens);
         }
     }
 

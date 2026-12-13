@@ -1805,6 +1805,16 @@ mod tests {
         // costs nothing there, one inside it the levels above it.
         assert_eq!(added("<b><table><tr><td>"), 0);
         assert_eq!(added("<table><tr><td><b>"), 3001 * 1001);
+        // Whitespace html5ever puts straight into a table walks nothing;
+        // after a stray `<` it's fostered with the rest, and walks (#2202
+        // self-review).
+        let in_table = |text: &str| {
+            nesting::walk_work(&format!("<b>{deep}<table>{text}<tr>"))
+                .saturating_sub(nesting::walk_work(&format!("<b>{deep}<table><tr>")))
+        };
+        assert_eq!(in_table("\r\n  \r\n  "), 0);
+        assert!(in_table("\r\n  \r\n  <") > 0);
+        assert!(in_table("\r\n  <\r\n  ") > 0);
     }
 
     /// #2170: a normal message with a formatting element left open at depth
