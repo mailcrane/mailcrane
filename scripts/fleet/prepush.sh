@@ -258,7 +258,7 @@ if [ -n "$fleet_tests" ]; then
         echo "prepush: no PowerShell on PATH, so CI's fleet job checks the fleet test plan."
     else
         shards=$(sed -n 's/.*run-fleet-tests\.ps1.* -Shards \([0-9][0-9]*\).*/\1/p' .github/workflows/ci.yml 2>/dev/null | head -n 1)
-        "$ps" -NoProfile -ExecutionPolicy Bypass -File "$(cd "$(dirname "$0")" && pwd)/run-fleet-tests.ps1" -CheckTimes -Dir "$root/scripts/fleet" -Shards "${shards:-4}" || failed=1
+        "$ps" -NoProfile -ExecutionPolicy Bypass -File "$(cd "$(dirname "$0")" && pwd)/run-fleet-tests.ps1" -CheckTimes -Dir "$root/scripts/fleet" -Shards "${shards:-5}" || failed=1
     fi
 fi
 if [ -z "$kotlin" ] && [ -z "$rust" ]; then

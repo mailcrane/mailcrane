@@ -213,6 +213,36 @@ a step 2") "a blank line in a test's output is kept:`n$($r.Out)"
         Check ($warns.Count -eq 1 -and @([regex]::Matches($one.Out, '(?m)^::warning')).Count -eq 1 -and ($all -join ',') -ceq 'a,b,c' -and $one.Code -eq 0 -and $two.Code -eq 0) "an $case test-times.d warns once and every test still runs once (1: $(& $ran $one); 2: $(& $ran $two)):`n$($one.Out)"
     }
 
+    # Drift (#2212): a test whose real time is over twice its recorded time and over the floor (default 20 s) above
+    # it warns, naming the test, both numbers and the file to update. The thresholds are parameters so the fakes
+    # stay seconds long: -DriftMinSeconds 3 stands for the 20 s floor (a recorded 2 s that runs about 9 s warns).
+    $sleep8 = "Start-Sleep -Seconds 8`nexit 0`n"
+    $d = New-Fakes 'drift' @{
+        'slow.test.ps1' = $sleep8
+        'quick.test.ps1' = "exit 0`n"
+        'floor.test.ps1' = "Start-Sleep -Seconds 5`nexit 0`n"
+        'under2x.test.ps1' = "Start-Sleep -Seconds 3`nexit 0`n"
+        'new.test.ps1' = $sleep8
+        'test-times.d/slow.test.ps1.json' = '{ "seconds": 2 }'
+        'test-times.d/quick.test.ps1.json' = '{ "seconds": 10 }'
+        'test-times.d/floor.test.ps1.json' = '{ "seconds": 1 }'
+        'test-times.d/under2x.test.ps1.json' = '{ "seconds": 4 }'
+    }
+    $r = Invoke-Runner $d 30 -Extra '-DriftMinSeconds', '3'
+    $drift = @([regex]::Matches($r.Out, '(?m)^::warning title=Fleet script tests::(\S+) took .*$') | ForEach-Object { $_.Value })
+    $driftNames = @($drift | ForEach-Object { ($_ -split '::')[2] -replace ' took .*$', '' } | Sort-Object)
+    Check (($driftNames -join ',') -ceq 'floor.test.ps1,slow.test.ps1') "only the tests over 2x and over the floor warn; not a test with no entry, one that is quick or one under 2x (got $($driftNames -join ',')):`n$($r.Out)"
+    $slowWarn = @($drift | Where-Object { $_ -match 'slow\.test\.ps1 took' })
+    Check ($slowWarn.Count -eq 1 -and $slowWarn[0] -match 'slow\.test\.ps1 took \d+ s, recorded 2 s' -and $slowWarn[0] -match 'test-times\.d/slow\.test\.ps1\.json') "the warning names the test, both numbers and the file to update:`n$($r.Out)"
+    # The real floor: a recorded 1 s test that runs 5 s is 5x but only 4 s over, so it doesn't warn at 20 s.
+    $noWarn = Invoke-Runner $d 30
+    Check ($noWarn.Out -notmatch '::warning title=Fleet script tests::\S+ took ') "a slow small test under the 20 s floor does not warn:`n$($noWarn.Out)"
+    # A shard total over -ShardErrorSeconds is an ::error (and a step summary line); under it, none. Exit stays 0.
+    $r = Invoke-Runner $d 30 -Extra '-ShardErrorSeconds', '5'
+    Check ($r.Code -eq 0 -and $r.Out -match '::error title=Fleet script tests::shard 1 of 1 took \d+ s, over 5 s') "a shard total over the limit is an error annotation, and the run still passes (exit $($r.Code)):`n$($r.Out)"
+    Check ($r.Out -notmatch 'took \d+ s, over 600 s') "the default limit is not reached by a short run"
+    Check ($noWarn.Out -notmatch '::error title=Fleet script tests::shard') "a shard total under 600 s is no error:`n$($noWarn.Out)"
+
     # The real folder with its real time files: every shard planned inside the run's deadline minus a 180 s margin
     # (780 - 180 = 600 s, the issue's bar; 780 is ci.yml's -DeadlineSeconds), and together exactly the folder's
     # test files, each once.

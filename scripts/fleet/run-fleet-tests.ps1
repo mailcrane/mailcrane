@@ -39,15 +39,22 @@ Runs every fleet test with the 5-minute limit and the 13-minute deadline.
 scripts/fleet/run-fleet-tests.ps1 -Shard 2 -Shards 2
 Runs the second of two shards of the tests, split by the times in test-times.d.
 
+Keeping the times honest (#2212): a PR that makes a test slower updates that test's file in test-times.d in the
+same PR, from the "-- <test> <n> s" line of a CI run (the larger value seen). After each test with a recorded
+time the run prints a ::warning when it took more than -DriftFactor (2) times that and more than
+-DriftMinSeconds (20) over it, naming the test, both numbers and the file. When a shard's tests took more than
+-ShardErrorSeconds (600) in all, it prints an ::error and writes it to the job's summary; the exit code is
+not changed by either, so a slow run that passes still passes.
+
 -CheckTimes (#2092) is prepush's check: it runs nothing, prints one "fleet-times:" line per shard planned over
 -LimitSeconds (600), and exits 1 on any. A test with no time file only warns (#2127): it is planned at the median.
 
 .EXAMPLE
-scripts/fleet/run-fleet-tests.ps1 -CheckTimes -Shards 3
-Fails when the 3-shard plan is over 600 s; warns for each test with no file in test-times.d.
+scripts/fleet/run-fleet-tests.ps1 -CheckTimes -Shards 5
+Fails when the 5-shard plan is over 600 s; warns for each test with no file in test-times.d.
 
 .EXAMPLE
-scripts/fleet/run-fleet-tests.ps1 -PlanOnly -Shards 4
+scripts/fleet/run-fleet-tests.ps1 -PlanOnly -Shards 5
 Prints each shard's planned seconds and files.
 #>
 [CmdletBinding()]
@@ -65,7 +72,12 @@ param(
     [switch] $PlanOnly,
     # Prepush's check (#2092): run nothing; exit 1 when a shard's planned seconds are over -LimitSeconds.
     [switch] $CheckTimes,
-    [int] $LimitSeconds = 600
+    [int] $LimitSeconds = 600,
+    # Drift (#2212): a test that ran over -DriftFactor times its recorded seconds and over -DriftMinSeconds above
+    # them gets a ::warning to update its time file; a shard whose tests took over -ShardErrorSeconds in all is an ::error.
+    [double] $DriftFactor = 2,
+    [int] $DriftMinSeconds = 20,
+    [int] $ShardErrorSeconds = 600
 )
 $ErrorActionPreference = 'Stop'
 if (-not $Dir) { $Dir = $PSScriptRoot }
@@ -342,6 +354,7 @@ function Write-NewOutput($Output, [switch] $Final) {
 }
 $clock = [Diagnostics.Stopwatch]::StartNew()
 $failed = @()
+$ranSeconds = 0.0
 foreach ($t in $tests) {
     Write-Host "== $($t.Name)"
     $watch = $null
@@ -418,10 +431,30 @@ foreach ($t in $tests) {
         Write-Host "::error title=Fleet script tests::$($t.Name) couldn't be run: $($_.Exception.Message)"
         $failed += $t.Name
     } finally {
-        if ($watch) { Write-Host "-- $($t.Name) $([math]::Round($watch.Elapsed.TotalSeconds)) s" }
+        if ($watch) {
+            $secs = $watch.Elapsed.TotalSeconds
+            $ranSeconds += $secs
+            Write-Host "-- $($t.Name) $([math]::Round($secs)) s"
+            # Drift (#2212): a test with a recorded time that now takes much longer. A test with no entry has
+            # the median warning above, not this one, and the floor keeps a busy runner's small blips quiet.
+            if ($times.ContainsKey($t.Name) -and $failed -notcontains $t.Name) {
+                $rec = $times[$t.Name]
+                if ($secs -gt $DriftFactor * $rec -and ($secs - $rec) -gt $DriftMinSeconds) {
+                    Write-Host "::warning title=Fleet script tests::$($t.Name) took $([math]::Round($secs)) s, recorded $([math]::Round($rec)) s: update scripts/fleet/test-times.d/$($t.Name).json to { `"seconds`": $([math]::Round($secs)) } so the shards stay balanced"
+                }
+            }
+        }
         if ($p) { $p.Dispose() }
         if ($output) { $output.Stream.Dispose() }
         Remove-Item -LiteralPath $out -Force -ErrorAction SilentlyContinue
+    }
+}
+if ($ranSeconds -gt $ShardErrorSeconds) {
+    # Well before the 780 s deadline (#2212): the shard is flagged in the job's summary, though the tests passed.
+    $msg = "shard $Shard of $Shards took $([math]::Round($ranSeconds)) s, over $ShardErrorSeconds s: refresh scripts/fleet/test-times.d from this run's '-- <test> <n> s' lines (or add a shard) before it reaches the $DeadlineSeconds s deadline"
+    Write-Host "::error title=Fleet script tests::$msg"
+    if ($env:GITHUB_STEP_SUMMARY) {
+        try { Add-Content -LiteralPath $env:GITHUB_STEP_SUMMARY -Value "### Fleet script tests`n`n$msg" -Encoding UTF8 } catch { }
     }
 }
 if ($failed.Count -gt 0) {
