@@ -22,17 +22,6 @@ impl EventListener for Quiet {
     fn on_event(&self, _event: CoreEvent) {}
 }
 
-macro_rules! fixture {
-    ($name:literal) => {
-        include_bytes!(concat!(
-            env!("CARGO_MANIFEST_DIR"),
-            "/tests/fixtures/text_parts/",
-            $name
-        ))
-        .to_vec()
-    };
-}
-
 async fn connect(imap: &FakeImap) -> Session {
     let mut config = ImapConfig::new("localhost", imap.addr().port(), ImapSecurity::ImplicitTls)
         .with_extra_root_cert(imap.root_cert_der().to_vec());
@@ -245,7 +234,11 @@ async fn a_big_old_message_is_found_by_its_text_without_downloading_it() {
 
 #[tokio::test]
 async fn html_only_mail_is_found_by_its_visible_words_not_its_markup() {
-    let imap = start(vec![fixture!("html_only.eml")]).await;
+    let imap = start(vec![include_bytes!(
+        "../../tests/fixtures/text_parts/html_only.eml"
+    )
+    .to_vec()])
+    .await;
     let (store, folder) = synced(&imap).await;
     index_all(&imap, &store, folder).await;
     assert_eq!(found(&store, folder, "quokka"), [1]);
@@ -257,11 +250,11 @@ async fn html_only_mail_is_found_by_its_visible_words_not_its_markup() {
 #[tokio::test]
 async fn encodings_and_charsets_give_readable_words() {
     let imap = start(vec![
-        fixture!("base64.eml"),
-        fixture!("quoted_printable.eml"),
-        fixture!("iso_8859_2.eml"),
-        fixture!("shift_jis.eml"),
-        fixture!("no_charset.eml"),
+        include_bytes!("../../tests/fixtures/text_parts/base64.eml").to_vec(),
+        include_bytes!("../../tests/fixtures/text_parts/quoted_printable.eml").to_vec(),
+        include_bytes!("../../tests/fixtures/text_parts/iso_8859_2.eml").to_vec(),
+        include_bytes!("../../tests/fixtures/text_parts/shift_jis.eml").to_vec(),
+        include_bytes!("../../tests/fixtures/text_parts/no_charset.eml").to_vec(),
     ])
     .await;
     let (store, folder) = synced(&imap).await;
@@ -287,7 +280,11 @@ async fn encodings_and_charsets_give_readable_words() {
 
 #[tokio::test]
 async fn encrypted_mail_is_marked_with_no_text_and_no_snippet() {
-    let imap = start(vec![fixture!("pgp_encrypted.eml"), fixture!("smime.eml")]).await;
+    let imap = start(vec![
+        include_bytes!("../../tests/fixtures/text_parts/pgp_encrypted.eml").to_vec(),
+        include_bytes!("../../tests/fixtures/text_parts/smime.eml").to_vec(),
+    ])
+    .await;
     let (store, folder) = synced(&imap).await;
     assert_eq!(index_all(&imap, &store, folder).await, 2);
     for uid in [1, 2] {
@@ -348,7 +345,11 @@ fn a_cut_part_decodes_only_whole_groups_and_words() {
 
 #[tokio::test]
 async fn opening_the_message_later_replaces_the_text_part() {
-    let imap = start(vec![fixture!("base64.eml")]).await;
+    let imap = start(vec![include_bytes!(
+        "../../tests/fixtures/text_parts/base64.eml"
+    )
+    .to_vec()])
+    .await;
     let (store, folder) = synced(&imap).await;
     index_all(&imap, &store, folder).await;
     assert_eq!(found(&store, folder, "wombat"), [1]);
