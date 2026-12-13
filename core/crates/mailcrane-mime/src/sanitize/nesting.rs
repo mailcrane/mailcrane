@@ -439,9 +439,10 @@ fn void(name: &str) -> bool {
 /// Phrasing elements html5ever handles by "any other start tag" and "any
 /// other end tag" in body: a start tag adds the element after
 /// reconstructing, an end tag walks down from the current node to it or to
-/// a special element. Only these, the void elements but `hr`, and the
-/// formatting elements but `a` and `nobr` can skip the walk charge
-/// (#2162): a name not here is charged as a walker.
+/// a special element. Only these, the void elements but `hr` and `input`
+/// (and `img` with a form open), and the formatting elements but `a` and
+/// `nobr` can skip the walk charge (#2162): a name not here is charged as
+/// a walker.
 fn inline(name: &str) -> bool {
     matches!(
         name,
@@ -1201,7 +1202,9 @@ impl Depth {
     /// itself or a special one ("any other end tag"). Everything else, and
     /// every tag the scan doesn't know, is charged as a walker: the
     /// `in_scope` checks of `</p>`, `<hr>`, `<li>`, `<table>` and the block
-    /// tags, and the adoption agency, walk down from the top.
+    /// tags, and the adoption agency, walk down from the top; so do an
+    /// `<input>`, and an `<img>` once a `<form>` has set html5ever's form
+    /// pointer.
     fn walks(&mut self, name: &str, closing: bool) -> bool {
         let plain = !self.desync
             && self.inert.is_empty()
@@ -1221,6 +1224,18 @@ impl Depth {
                 .last()
                 .is_none_or(|e| e.ns == Ns::Html && (e.key == name || special(&e.key)));
             return !(stops && (formatting(name) || inline(name)));
+        }
+        // html5ever 0.40.1 walks the stack for these void tags too (#2162
+        // review): `<input>` looks for a `select` in scope (`rules.rs`, the
+        // `<input>` arm), and with its form pointer set, `insert_element`
+        // looks for a `template` on the whole stack for each
+        // form-associatable element (`mod.rs`, step 12), of which `img`
+        // and `input` are the void ones (`<image>` is read as `<img>`).
+        // A `<form` in text the scan skips (CDATA) needs nothing here: the
+        // tags there count in `in_text` for good, so every tag after walks.
+        let form = self.form.is_some();
+        if name == "input" || form && matches!(name, "img" | "image") {
+            return true;
         }
         !(inline(name)
             || void(name) && name != "hr"
@@ -3281,6 +3296,14 @@ mod tests {
             ("<p><b></p>x<br>", 3 + 5 + 4 + 4),
             // SVG: everything walks.
             ("<svg><br>", 3 + 4),
+            // `<input>` looks for a `select` in scope; with the form
+            // pointer set, `<img>` and `<input>` look for a `template`.
+            ("<input>", 3),
+            ("<img><image>", 0),
+            ("<form><img><image>", 3 + 4 + 4),
+            ("<FORM><IMG>", 3 + 4),
+            // `</form>` clears the pointer.
+            ("<form></form><img>", 3 + 4),
         ] {
             let html = format!("{divs}{tail}");
             assert_eq!(walk_work(&html), 3 + walk, "{tail}");
@@ -3314,6 +3337,11 @@ mod tests {
         assert_eq!(classes.copies, 0);
         assert_eq!(attr_pair_work(&format!("<p{ten}>x")), 5);
         assert_eq!(walk_work(&format!("<p{ten}>x")), 0);
+        // A `<form` in such text may set html5ever's form pointer that the
+        // scan doesn't see; the `<img>` after it walks all the same.
+        let cdata_form = "<div><svg><![CDATA[<form>]]></svg><img>";
+        let before_img = walk_work("<div><svg><![CDATA[<form>]]></svg>");
+        assert!(walk_work(cdata_form) > before_img);
         let reopened = work_classes("<p><b x=1><i></p>x");
         assert_eq!((reopened.copies, reopened.attr_pairs), (192, 0));
     }

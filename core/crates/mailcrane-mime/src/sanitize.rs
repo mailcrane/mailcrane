@@ -2217,24 +2217,33 @@ mod tests {
 
     /// #2162: 1,000 levels, then as many of a tag html5ever walks the stack
     /// for as [`MAX_WALK_WORK`] allows, stays HTML; one more falls back.
-    /// The walk is worked out from the shape: the `<div>`s at 0 to 999,
-    /// then the first tag at 1,000 and each after it at the depth the one
-    /// before leaves (`<li>` and `<table>` stay open until the next).
+    /// The walk is worked out from the shape: the `<div>`s at 0 to 999
+    /// (1 to 1,000 under a `<form>`, itself at 0), then the first tag at
+    /// the depth there and each after it at the depth the one before
+    /// leaves (`<li>` and `<table>` stay open until the next). `<input>`
+    /// looks for a `select` in scope, and an `<img>` with html5ever's form
+    /// pointer set for a `template` (#2162 review).
     #[test]
     fn the_walk_cap_is_the_boundary() {
         let levels = 1000;
-        let divs = walk_of_divs(levels);
-        for (tag, first, each) in [
-            ("</p>", levels, levels),
-            ("<li>", levels, levels + 1),
-            ("<table>", levels, levels + 1),
-            ("<hr>", levels, levels),
+        for (head, tag, deeper) in [
+            ("", "</p>", 0),
+            ("", "<li>", 1),
+            ("", "<table>", 1),
+            ("", "<hr>", 0),
+            ("", "<input>", 0),
+            ("<form>", "<img>", 0),
+            ("<form>", "<input>", 0),
         ] {
+            let below = usize::from(!head.is_empty());
+            let divs = walk_of_divs(levels + below);
+            let first = levels + below;
+            let each = first + deeper;
             let walk = |n: usize| divs + first + each * (n - 1);
             let n = (MAX_WALK_WORK - divs - first) / each + 1;
             assert!(walk(n) <= MAX_WALK_WORK && walk(n + 1) > MAX_WALK_WORK);
-            let html = |n: usize| format!("{}{}", "<div>".repeat(levels), tag.repeat(n));
-            assert_eq!(nesting::walk_work(&html(n)), walk(n), "{tag}");
+            let html = |n: usize| format!("{head}{}{}", "<div>".repeat(levels), tag.repeat(n));
+            assert_eq!(nesting::walk_work(&html(n)), walk(n), "{head}{tag}");
             stays_html(tag, &html(n));
             falls_back(tag, &html(n + 1));
         }
@@ -2413,6 +2422,15 @@ mod tests {
                 1_000_000,
             ),
             ("2,000 attrs", String::new(), attr_tag, 2_000),
+            ("<input>", String::new(), "<input>".into(), 1_000_000),
+            ("<form> <img>", "<form>".into(), "<img>".into(), 1_000_000),
+            ("<img>", String::new(), "<img>".into(), 1_000_000),
+            (
+                "<span></span>",
+                String::new(),
+                "<span></span>".into(),
+                1_000_000,
+            ),
             ("levels only", String::new(), String::new(), 0),
             (
                 "copies (100 <b x=N>)",
