@@ -236,3 +236,17 @@ function Complete-HeavyJobRecord([string] $LockPath, [int] $Id, [long] $StartTic
         $r | ConvertTo-Json -Compress | Set-Content -Encoding utf8 -LiteralPath $path -ErrorAction Stop
     } catch {}
 }
+
+# Takes back an end that -Cancel or -Release gave a run's record before stopping it, when the stop failed: the
+# run goes on, and writes its own end and its own log row (#737 review). Only that very run's record, and only
+# while it still holds that end.
+function Undo-HeavyJobRecordEnd([string] $LockPath, [int] $Id, [long] $StartTicks, [string] $How) {
+    $path = Get-HeavyJobRecordPath $LockPath $Id
+    try {
+        $r = Get-Content -Raw -LiteralPath $path -ErrorAction Stop | ConvertFrom-Json
+        if ([long]$r.pidStart -ne $StartTicks -or "$($r.exit)" -ne $How) { return }
+        $r.endedTicks = $null
+        $r.exit = $null
+        $r | ConvertTo-Json -Compress | Set-Content -Encoding utf8 -LiteralPath $path -ErrorAction Stop
+    } catch {}
+}
