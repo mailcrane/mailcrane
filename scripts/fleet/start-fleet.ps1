@@ -12,9 +12,12 @@ new claude process must come up and still be running at the end, or it says so a
 refusal with nothing started; 4 is a failure after some windows opened (it names them). It takes about
 2 minutes, so call it with a tool timeout of at least 300 s. A seat counts as up only when the local bus
 lists it online within the watch (#1164): GET /api/status on the port in ~/.synapse/synapse.config.json,
-with the key from SYNAPSE_KEY_MAILCRANE sent only as the X-Dev-Key header, never printed, logged or put on a
-command line. The one script allowed to read the bus's secret (#952's exception). A running seat the bus
-never lists exits 3; with no key or no answer from the bus, the process check alone decides, and says why.
+with the key found where the Synapse client finds it (#2159): the variable the registry binds (default
+SYNAPSE_KEY_MAILCRANE) from the environment, else from that line of ~/.synapse/.env (or $env:SYNAPSE_HOME's
+.env), read at run time, and only after the process on the port passes the proof of bus. It is
+sent only as the X-Dev-Key header, never printed, logged, copied or put on a command line. The one script
+allowed to read the bus's secret (#952's exception). A running seat the bus never lists exits 3; with no key
+in either place, or no answer from the bus, the process check alone decides, and says why.
 
 Every seat acts on GitHub as you, through your existing `gh` and git sign-in, and labels its PRs and issues
 `fleet` (docs/fleet.md).
@@ -557,18 +560,30 @@ function Get-SeatWaitSeconds([string] $Value) {
 }
 
 # The names the local bus lists online (#1164): GET http://127.0.0.1:<port>/api/status with X-Dev-Project and
-# X-Dev-Key, the key from SYNAPSE_KEY_MAILCRANE as .mcp.json's --key-env does. The key goes only into that
-# header, in this process: never an argument, never output, and no message below holds it or the exception's
-# text (which could echo a request). Throws a reason when the key, the bus or its answer is unusable.
-function Get-BusOnline([string] $ConfigFile = (Join-Path ([Environment]::GetFolderPath('UserProfile')) '.synapse\synapse.config.json'),
+# X-Dev-Key. The key is found as the Synapse client finds it (#2159, bus-client.ps1 Get-BusKey): the variable
+# the registry binds (default SYNAPSE_KEY_MAILCRANE) from the environment, else from <home>/.env, <home> being
+# the folder that holds $ConfigFile (by default $env:SYNAPSE_HOME, else ~/.synapse, as Invoke-Bus and the
+# client use). The client fills that variable from the same file, so no shell sets it and
+# there is no other copy. The key goes only into that header, in this process: never an argument, never
+# output, and no message below holds it or the exception's text (which could echo a request). Throws a reason
+# when the key, the bus or its answer is unusable.
+. (Join-Path $PSScriptRoot 'bus-client.ps1')
+function Get-BusOnline([string] $ConfigFile = (Join-Path $(if ($env:SYNAPSE_HOME) { $env:SYNAPSE_HOME } else { Join-Path ([Environment]::GetFolderPath('UserProfile')) '.synapse' }) 'synapse.config.json'),
     [string] $Project = 'mailcrane', [double] $TimeoutSeconds = 3) {
-    $key = [Environment]::GetEnvironmentVariable('SYNAPSE_KEY_MAILCRANE')
-    if (-not $key) { throw 'SYNAPSE_KEY_MAILCRANE is not set in this shell' }
+    $key = Get-BusKey (Split-Path -Parent $ConfigFile) 'mailbot.lead'
+    if (-not $key) { throw "couldn't tell: no bus key in the environment or in $(Join-Path (Split-Path -Parent $ConfigFile) '.env')" }
     $port = 4560
     try {
         $cfgPort = (Get-Content -Raw -LiteralPath $ConfigFile -ErrorAction Stop | ConvertFrom-Json).server.port
         if ($cfgPort -and [int]$cfgPort -gt 0 -and [int]$cfgPort -lt 65536) { $port = [int]$cfgPort }
     } catch { }
+    # Now that the key is always at hand, it goes only to a process that proves it is this install's bus
+    # (bus-client.ps1 Test-BusProof: an HMAC under <home>/data/bus-secret; no key is sent for the proof).
+    # The status call follows at once; a process that takes the port between the two calls is the same
+    # remaining gap Invoke-Bus has.
+    $proved = $false
+    try { $proved = Test-BusProof "http://127.0.0.1:$port" (Split-Path -Parent $ConfigFile) } catch { throw "the bus on port $port could not be proved (no answer, or no bus secret in data\bus-secret)" }
+    if (-not $proved) { throw "the process on port $port failed the proof of bus" }
     $answer = $null
     try {
         $answer = Invoke-RestMethod -Uri "http://127.0.0.1:$port/api/status" -Method Get -UseBasicParsing -TimeoutSec ([int][Math]::Ceiling($TimeoutSeconds)) `
@@ -1123,7 +1138,8 @@ if ($isUnattended) {
 }
 
 # Each seat started is watched for $seatWait s (#1074): its new process must come up and still be running
-# at the end, and the bus must list it (#1164; without a key or an answer, the process alone decides, said
+# at the end, and the bus must list it (#1164; the key from the environment or ~/.synapse/.env, #2159;
+# without a key in either or an answer, the process alone decides, said
 # per seat). Exit 3 when a seat isn't running or isn't on the bus, apart from Stop-Fleet's 1 (nothing
 # started).
 Write-Host ''
@@ -1137,7 +1153,10 @@ $bad = 0
 foreach ($seat in $Seats) {
     switch ($watch[$seat]) {
         'up' { Write-Host "  mailbot.$seat is running and the bus lists it online after $seatWait s." }
-        'up-unchecked' { Write-Host "  mailbot.$seat is running after $seatWait s; couldn't check the bus ($($watch['_busWhy'])), so the process alone decides. Within 3 minutes, check that it checked in (dev_sync_status)." -ForegroundColor Yellow }
+        'up-unchecked' {
+            # A failed proof means something other than this install's bus holds the port: say so in red.
+            if ("$($watch['_busWhy'])" -match 'failed the proof of bus') { Write-Host "  WARNING: $($watch['_busWhy']): something other than the Synapse bus may hold its port. No key was sent to it. Check the port before trusting the bus." -ForegroundColor Red }
+            Write-Host "  mailbot.$seat is running after $seatWait s; couldn't check the bus ($($watch['_busWhy'])), so the process alone decides. Within 3 minutes, check that it checked in (dev_sync_status)." -ForegroundColor Yellow }
         'offbus' { Write-Host "  mailbot.${seat}: started and running, but not on the Synapse bus within $seatWait s. Check its window for a prompt left open, and its seat name (DEV_SYNC_SEAT). $next" -ForegroundColor Red; $bad++ }
         'never' { Write-Host "  mailbot.${seat}: no running claude process with '-n mailbot.$seat' was seen in $seatWait s (it didn't start, or started and stopped between checks). $next" -ForegroundColor Red; $bad++ }
         'exited' { Write-Host "  mailbot.$seat started and then stopped within $seatWait s. $next" -ForegroundColor Red; $bad++ }
