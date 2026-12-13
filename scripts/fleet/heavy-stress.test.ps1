@@ -69,13 +69,13 @@ try {
     # The record a run writes itself says it is waiting, and whether it is stress.
     $env:MAILCRANE_HEAVY_MUTEX = "Global\mailcrane-heavy-stress-hold-$PID"
     $hold = Start-Process powershell.exe -PassThru -WindowStyle Hidden -ArgumentList @('-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', $heavy, 'powershell.exe', '-NoProfile', '-Command', 'Start-Sleep -Seconds 12')
-    $until = (Get-Date).AddSeconds(20); $rec = $null
+    $until = (Get-Date).AddSeconds(90); $rec = $null
     while ((Get-Date) -lt $until -and -not $rec) {
         Start-Sleep -Milliseconds 300
         $rec = Get-HeavyJobRecords $env:MAILCRANE_HEAVY_LOCK_FILE | Where-Object { "$($_.command)" -match 'Start-Sleep' -and $null -eq $_.endedTicks -and $_.waiting -eq $false } | Select-Object -First 1
     }
     Check ([bool]$rec -and $rec.stress -eq $false) 'a running job'"'"'s own record says waiting false and stress false'
-    $null = $hold.WaitForExit(40000)
+    $null = $hold.WaitForExit(120000)
 } finally {
     Remove-Item -Recurse -Force $tmp -ErrorAction SilentlyContinue
 }

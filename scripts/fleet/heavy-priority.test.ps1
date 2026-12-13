@@ -73,9 +73,29 @@ exit $LASTEXITCODE
 '@
 $env:FAKE_HEAVY = $heavy
 # A command that holds both slots for a while, then logs.
+# It ends when the test releases it (a file), not after a fixed time: under load the requests that must queue
+# behind it start slowly, and a fixed hold could end before they have (#2089). $Seconds is only a backstop.
+$releaseFile = Join-Path $lockDir 'release-holder'
 function Start-Holder([string] $Tag, [int] $Seconds) {
-    return Start-Proc @($heavy, 'powershell.exe', '-NoProfile', '-Command', "Start-Sleep -Seconds $Seconds; Add-Content '$log' '$Tag done'")
+    Remove-Item -Force $releaseFile -ErrorAction SilentlyContinue
+    $holder = Join-Path $lockDir 'holder.ps1'
+    @(
+        'param($Tag, $Release, $Log, $Backstop)',
+        "Add-Content `$Log `"`$Tag start`"",
+        '$t = Get-Date',
+        'while (-not (Test-Path $Release) -and ((Get-Date) - $t).TotalSeconds -lt [int]$Backstop) { Start-Sleep -Milliseconds 200 }',
+        "Add-Content `$Log `"`$Tag done`""
+    ) | Set-Content -Encoding utf8 $holder
+    return Start-Proc @($heavy, 'powershell.exe', '-NoProfile', '-File', $holder, $Tag, $releaseFile, $log, "$($Seconds * 12)")
 }
+function Release-Holder { '' | Set-Content $releaseFile }
+function Wait-Until([scriptblock] $Ready, [int] $Seconds = 90) {
+    $until = (Get-Date).AddSeconds($Seconds)
+    while ((Get-Date) -lt $until) { if (& $Ready) { return $true }; Start-Sleep -Milliseconds 200 }
+    return $false
+}
+function Test-Waiting($Run) { (Test-Path $Run.OutFile) -and ((Get-Content $Run.OutFile -Raw) -match 'heavy: waiting') }
+function Get-Markers { @(Get-ChildItem $lockDir -Filter 'heavy.lock.priority-*' -ErrorAction SilentlyContinue).Count }
 function Start-Priority([string] $Tag, [string[]] $Cmd) {
     $env:MAILCRANE_TAG = $Tag
     $p = Start-Proc (@($fakeEmu, 'keep-dev-mail') + $Cmd)
@@ -123,11 +143,14 @@ try {
     # 2. With [A holding both slots, B waiting], a priority request runs after A and before B.
     Remove-Item -Force $log -ErrorAction SilentlyContinue
     $a = Start-Holder 'A' 10
-    Start-Sleep -Seconds 3
+    # The holder has the slots once it logs its start (a fixed sleep guessed at that, #2089).
+    $null = Wait-Log '^A start' 90
     # B: a request that isn't priority, needing both slots (a plain command), queued first.
     $b = Start-Proc @($heavy, 'powershell.exe', '-NoProfile', '-Command', "Add-Content '$log' 'B ran'")
-    Start-Sleep -Seconds 2
+    $null = Wait-Until { Test-Waiting $b }
     $p1 = Start-Priority 'P1' (@($dev) + @('--new-mail-every', '5'))
+    $null = Wait-Until { (Get-Markers) -ge 1 }
+    Release-Holder
     Wait-Exit $p1 90
     Wait-Exit $b 90
     Wait-Exit $a 30
@@ -141,10 +164,13 @@ try {
     # 3. Two priority requests: first come, first served. Both are cargo, and 3 GB keeps them from overlapping.
     Remove-Item -Force $log -ErrorAction SilentlyContinue
     $a = Start-Holder 'A' 10
-    Start-Sleep -Seconds 3
+    # The holder has the slots once it logs its start (a fixed sleep guessed at that, #2089).
+    $null = Wait-Log '^A start' 90
     $q1 = Start-Priority 'Q1' (@($dev) + @('--new-mail-every', '1'))
-    Start-Sleep -Seconds 2
+    $null = Wait-Until { (Get-Markers) -ge 1 }
     $q2 = Start-Priority 'Q2' (@($dev) + @('--new-mail-every', '2'))
+    $null = Wait-Until { (Get-Markers) -ge 2 }
+    Release-Holder
     Wait-Exit $q1 90
     Wait-Exit $q2 90
     Wait-Exit $a 30
@@ -157,13 +183,15 @@ try {
     # 4. A priority run that is killed while it waits doesn't hold the others back.
     Remove-Item -Force $log -ErrorAction SilentlyContinue
     $a = Start-Holder 'A' 8
-    Start-Sleep -Seconds 3
+    # The holder has the slots once it logs its start (a fixed sleep guessed at that, #2089).
+    $null = Wait-Log '^A start' 90
     $dead = Start-Priority 'D' (@($dev) + @('--new-mail-every', '3'))
     $c = Start-Proc @($heavy, 'powershell.exe', '-NoProfile', '-Command', "Add-Content '$log' 'C ran'")
-    Start-Sleep -Seconds 3
+    $null = Wait-Until { (Get-Markers) -ge 1 -and (Test-Waiting $c) }
     # The fake keeper's waiting heavy.ps1 and its relaunched child, then the keeper itself.
     foreach ($d in @(Get-Descendants $dead.Id)) { Stop-Process -Id $d.ProcessId -Force -ErrorAction SilentlyContinue }
     Stop-Process -Id $dead.Id -Force -ErrorAction SilentlyContinue
+    Release-Holder
     Wait-Exit $c 90
     Wait-Exit $a 30
     Check ($c.ExitCode -eq 0 -and (Get-Index '^C ran') -ge 0) 'a priority request that died while waiting no longer holds the queue' (Format-Run $c)
