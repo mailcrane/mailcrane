@@ -110,6 +110,21 @@ impl Store {
         Ok(())
     }
 
+    /// Gives a stored key to `account`. Returns false if there's no such key. Only for a key whose
+    /// secret part is being stored for that account in the same transaction (#2030 review): the
+    /// upsert otherwise keeps a key's first account.
+    pub fn set_pgp_key_account(
+        &self,
+        fingerprint: &str,
+        account: AccountId,
+    ) -> Result<bool, StoreError> {
+        let n = self.conn.execute(
+            "UPDATE pgp_keys SET account_id = ?2 WHERE fingerprint = ?1",
+            params![fingerprint, account.0],
+        )?;
+        Ok(n > 0)
+    }
+
     /// Stores the wrapped private part of a key already stored. Returns false if there's no such key.
     pub fn set_pgp_wrapped_private(
         &self,

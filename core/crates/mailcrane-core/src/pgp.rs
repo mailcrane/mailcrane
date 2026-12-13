@@ -138,7 +138,7 @@ pub fn generate(
     for attempt in 0..RACE_ATTEMPTS {
         let policy = current_policy(store, account, policy, attempt)?;
         let mut batch = Batch::default();
-        batch.add_secret(store, kw, &secret, policy)?;
+        batch.add_secret(store, kw, &secret, account, policy)?;
         if batch.write(store, account, now)?.is_some() {
             return Ok(secret.info().fingerprint.clone());
         }
@@ -177,7 +177,8 @@ fn current_policy(
 /// stored unless every key is accepted: a wrong passphrase or a GnuPG stub refuses the whole
 /// import. A key already stored is merged with the new copy, never replaced, so a stale or
 /// stripped copy can't erase a revocation (#824 review). Returns the fingerprints. A secret key
-/// belongs to its first account, else to `account`, and that account's screen-lock setting decides
+/// stays with the account that holds its secret already, else belongs to `account`
+/// (`secret_owner`), and that account's screen-lock setting decides
 /// its policy in the end, as in [`generate`]; `policy` is used as given for a key with no account.
 /// A public copy alone never gives `account` a key that has no account but still holds a secret:
 /// that secret is wrapped under its old account's setting, which may be weaker.
@@ -219,7 +220,7 @@ pub fn import(
                 Ready::Public(bytes) => {
                     batch.add_public(store, bytes)?;
                 }
-                Ready::Secret(secret) => batch.add_secret(store, kw, secret, policy)?,
+                Ready::Secret(secret) => batch.add_secret(store, kw, secret, account, policy)?,
             }
         }
         if let Some(fingerprints) = batch.write(store, account, now)? {
@@ -266,16 +267,17 @@ impl Batch {
         store: &Store,
         kw: &dyn KeyWrap,
         secret: &SecretKeyMaterial,
+        account: Option<AccountId>,
         policy: WrapPolicy,
     ) -> Result<(), PgpError> {
         let merged = self.add_public(store, &secret.public_key_bytes()?)?;
         let secret = secret.with_public_signatures(&merged)?;
         let fingerprint = secret.info().fingerprint.clone();
-        // A key stays with the account that first had it (the store keeps it), so its secret is
-        // wrapped under that account's setting, never a weaker one from the importing account.
-        let policy = match store.pgp_key(&fingerprint)?.and_then(|row| row.account) {
-            Some(owner) => policy_for(store, owner)?,
-            None => policy,
+        // The secret is wrapped under its owner's setting ([`secret_owner`]), never a weaker one
+        // from another account.
+        let policy = match secret_owner(store.pgp_key(&fingerprint)?.as_ref(), account) {
+            Some(owner) if Some(owner) != account => policy_for(store, owner)?,
+            _ => policy,
         };
         let wrapped = secret_at_rest::wrap_secret(
             kw,
@@ -312,13 +314,11 @@ impl Batch {
         } = self;
         store
             .in_transaction(|tx| {
+                // Each secret's owner, once it is known to exist.
+                let mut owners = BTreeMap::new();
                 for (fingerprint, wrapped) in &secret {
-                    // The account the key will belong to: its first, else this one (the upsert).
-                    let owner = match tx.pgp_key(fingerprint)?.and_then(|row| row.account) {
-                        Some(owner) => Some(owner),
-                        None => account,
-                    };
-                    let Some(owner) = owner else {
+                    let Some(owner) = secret_owner(tx.pgp_key(fingerprint)?.as_ref(), account)
+                    else {
                         continue;
                     };
                     let expected = match tx.pgp_require_screen_lock(owner)? {
@@ -330,6 +330,7 @@ impl Batch {
                     if wrapped.policy != expected {
                         return Ok(None);
                     }
+                    owners.insert(fingerprint, owner);
                 }
                 for fingerprint in &order {
                     let Some((bytes, info)) = public.get(fingerprint) else {
@@ -359,11 +360,28 @@ impl Batch {
                     })?;
                     if let Some(wrapped) = secret.get(fingerprint) {
                         tx.set_pgp_wrapped_private(fingerprint, wrapped)?;
+                        if let Some(owner) = owners.get(fingerprint) {
+                            tx.set_pgp_key_account(fingerprint, *owner)?;
+                        }
                     }
                 }
                 Ok(Some(()))
             })
             .map(|done| done.map(|()| order))
+    }
+}
+
+/// The account a secret key stored for `account` belongs to, given its stored row: the row's
+/// account when that account holds its secret already (or when no account imports it), else
+/// `account`. So a secret imported for an account is that account's even when another account
+/// held the key public-only, and is wrapped under its setting, never the other's weaker one
+/// (#2030 review); and a key already holding a secret stays with its owner.
+fn secret_owner(row: Option<&PgpKeyRow>, account: Option<AccountId>) -> Option<AccountId> {
+    match row {
+        Some(row) if row.account.is_some() && (row.wrapped.is_some() || account.is_none()) => {
+            row.account
+        }
+        _ => account,
     }
 }
 

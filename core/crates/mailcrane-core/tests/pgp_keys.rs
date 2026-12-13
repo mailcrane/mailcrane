@@ -957,3 +957,44 @@ fn a_public_import_adopts_a_key_with_no_account_and_no_secret() {
     pgp::import(&store, &kw, &pub_key, None, Some(b), WrapPolicy::Plain, NOW).unwrap();
     assert_eq!(store.pgp_key(ALICE).unwrap().unwrap().account, Some(b));
 }
+
+#[test]
+fn a_secret_imported_for_an_account_takes_a_key_another_holds_public_only() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = Store::open(dir.path().join("m.db")).unwrap();
+    let kw = MemoryKeyWrap::new();
+    let a = new_account(&store, "ann@example.org");
+    let b = new_account(&store, "ben@example.org");
+    // a (screen lock off) has only the public copy.
+    pgp::import(
+        &store,
+        &kw,
+        &fixture("alice.pub.asc"),
+        None,
+        Some(a),
+        WrapPolicy::Plain,
+        NOW,
+    )
+    .unwrap();
+    pgp::set_screen_lock(&store, &kw, b, true).unwrap();
+    // The secret imported from b is b's, under b's setting, not a's weaker one.
+    pgp::import(
+        &store,
+        &kw,
+        &fixture("alice.sec.asc"),
+        None,
+        Some(b),
+        WrapPolicy::ScreenLock,
+        NOW,
+    )
+    .unwrap();
+    let row = store.pgp_key(ALICE).unwrap().unwrap();
+    assert_eq!(row.account, Some(b));
+    assert_eq!(policy_of(&store, ALICE), WrapPolicy::ScreenLock.code());
+    // So b's switch covers it, and a's doesn't touch it.
+    pgp::set_screen_lock(&store, &kw, a, true).unwrap();
+    pgp::set_screen_lock(&store, &kw, a, false).unwrap();
+    assert_eq!(policy_of(&store, ALICE), WrapPolicy::ScreenLock.code());
+    pgp::set_screen_lock(&store, &kw, b, false).unwrap();
+    assert_eq!(policy_of(&store, ALICE), WrapPolicy::Plain.code());
+}
