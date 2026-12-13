@@ -1242,9 +1242,11 @@ function Invoke-Shutdown {
     }
     # A missing or failing adb only costs this step (#2081): the tunnel and the VM still go, and the exit is 1.
     $adbFailed = $false
+    $adbNote = "adb disconnected ($adbExe)"
     try {
         $d = Invoke-Native $adbExe @('disconnect', $serial)
-        if ($d.Code -ne 0) { $adbFailed = $true; Write-Output "emu: WARNING: adb disconnect ($adbExe) exited $($d.Code): $($d.Out)" }
+        # A non-zero exit is not a failure: adb says so for a link that is already gone ("no such device").
+        if ($d.Code -ne 0) { $adbNote = "adb disconnect ($adbExe) exited $($d.Code)"; Write-Output "emu: WARNING: $adbNote`: $($d.Out)" }
     } catch {
         $adbFailed = $true
         Write-Output "emu: WARNING: adb not found or not runnable ($adbExe): $($_.Exception.Message). Set ANDROID_HOME or put platform-tools on PATH. Carrying on with the tunnel and the VM."
@@ -1263,7 +1265,7 @@ function Invoke-Shutdown {
     if ($dmFailed) { Exit-Refused 'the VM is stopped and the tunnel closed, but dev-mail did not stop (above).' }
     if ($adbFailed) { Exit-Refused 'the VM is stopped and the tunnel closed, but adb disconnect failed (above): run adb disconnect yourself.' }
     $dmNote = if ($dmSkipped) { "dev-mail left running (started by $dmSkipped)" } else { 'dev-mail stopped' }
-    Write-Output "emu: shut down: $dmNote, adb disconnected, tunnel closed, VM stopped."
+    Write-Output "emu: shut down: $dmNote, $adbNote, tunnel closed, VM stopped."
     exit 0
 }
 
