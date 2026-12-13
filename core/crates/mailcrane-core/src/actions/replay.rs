@@ -828,9 +828,9 @@ pub(super) const COPY_SEARCH_TRIES: u32 = 4;
 /// and copies everything, as before #2197; so does a `to` the server won't
 /// select (copy-only rights, RFC 4314 `i` without `r`), which takes a COPY
 /// all the same. One it refuses only for now (`NO [INUSE]`, RFC 5530 §3)
-/// after an earlier attempt recorded its UIDNEXT defers the op instead, as a
-/// COPY may have run then, until the op has had [`COPY_SEARCH_TRIES`]
-/// attempts; on a first attempt, or after those, it is copied into. See
+/// defers the op instead, as a COPY may have run on an earlier attempt,
+/// until the op has had [`COPY_SEARCH_TRIES`] attempts; then it is copied
+/// into. See
 /// [`copies_since`] for a search refused or whose answer can't be read.
 async fn not_yet_copied(
     store: &Store,
@@ -907,10 +907,11 @@ async fn not_yet_copied(
             tracing::info!("destination can't be selected; copying");
             Ok(all)
         }
-        // Refused for now: wait while a COPY may have run, but not for good,
-        // or the account's later actions would wait with it.
+        // Refused for now: wait, as a COPY may have run on an earlier
+        // attempt (even one that recorded no floor, refused as now), but not
+        // for good, or the account's later actions would wait with it.
         Err(ChangeError::Refused { transient: true })
-            if !selected && (op.target.is_none() || op.attempts >= COPY_SEARCH_TRIES) =>
+            if !selected && op.attempts >= COPY_SEARCH_TRIES =>
         {
             tracing::info!(
                 attempts = op.attempts,
