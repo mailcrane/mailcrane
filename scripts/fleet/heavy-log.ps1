@@ -12,11 +12,14 @@ use '.' whatever the locale, so retro.ps1 and the coach read it as it is. At abo
 the file moves to heavy-log.1.csv, replacing the last one.
 Outcomes: ok, failed, cancelled, timed-out-waiting, memory-gate, refused (a disk or stress refusal), and for a run
 stopped from outside, stopped (the watchdog, when its caller went away), killed (it died some other way) and
-released (-Release). A field that couldn't be known (a cancelled run's peak, say) is empty.
+released (-Release). A field that couldn't be known (a cancelled run's peak, say) is empty. peak_java_mb is the run's own process tree
+only: a Gradle daemon it reused rather than started (left by a run stopped before its `--stop`, or an IDE's)
+isn't counted, so such a row reads low.
 Rows are appended under a short named mutex, so the runs that write (the holder after its run, a waiter that
 gave up, -Cancel, -Release or the watchdog for a run they ended) never interleave. Each run gets exactly one row:
-whoever writes it marks the run's job record `logged` under that mutex, and no one writes a row for a record
-already marked.
+whoever writes it leaves a marker beside the run's job record (<record>.logged, holding the run's start time)
+under that mutex, and no one writes a row for a run already marked. A file of its own, so no rewrite of the
+record (the run's, a stopper's) can wipe it.
 A failed write never changes a run: one line on stderr says the row wasn't kept.
 #>
 
@@ -127,11 +130,15 @@ function Use-HeavyLogLock([string] $LockName, [scriptblock] $Body) {
     }
 }
 
-# Marks a job record as logged: its run has its row. Called with the log's mutex held.
-function Set-HeavyJobRecordLogged([string] $RecordPath) {
-    $r = Get-Content -Raw -LiteralPath $RecordPath -ErrorAction Stop | ConvertFrom-Json
-    $r | Add-Member -NotePropertyName logged -NotePropertyValue $true -Force
-    $r | ConvertTo-Json -Compress | Set-Content -Encoding utf8 -LiteralPath $RecordPath -ErrorAction Stop
+# Marks a run as logged: it has its row. A marker beside its job record, holding the run's start time (a later
+# run with the same pid has another). Called with the log's mutex held.
+function Set-HeavyJobRecordLogged([string] $RecordPath, [long] $StartTicks) {
+    Set-Content -Encoding ascii -LiteralPath "$RecordPath.logged" -Value "$StartTicks" -ErrorAction Stop
+}
+
+# Whether that run has its row already.
+function Test-HeavyJobRecordLogged([string] $RecordPath, [long] $StartTicks) {
+    try { return ((Get-Content -Raw -LiteralPath "$RecordPath.logged" -ErrorAction Stop).Trim() -eq "$StartTicks") } catch { return $false }
 }
 
 # The row of a run that something else ended (#737 review): -Cancel, -Release or the watchdog, which stopped it
@@ -142,14 +149,16 @@ function Add-HeavyLogRowForRecord([string] $RecordPath, [string[]] $Accept, [str
     try {
         Use-HeavyLogLock $LockName {
             $r = Get-Content -Raw -LiteralPath $RecordPath -ErrorAction Stop | ConvertFrom-Json
-            if ($r.logged -or $Accept -notcontains "$($r.exit)") { return }
+            if ((Test-HeavyJobRecordLogged $RecordPath ([long]$r.pidStart)) -or $Accept -notcontains "$($r.exit)") { return }
             $end = if ($r.endedTicks) { [long]$r.endedTicks } else { [DateTime]::UtcNow.Ticks }
             $since = if ($r.sinceTicks) { [long]$r.sinceTicks } else { $end }
             $held = if ($r.heldTicks) { [long]$r.heldTicks } else { $null }
             $wait = if ($held) { ($held - $since) / 1e7 } else { ($end - $since) / 1e7 }
             $ran = if ($held) { ($end - $held) / 1e7 } else { 0 }
-            Add-HeavyLogRow ([DateTime]::new($since, [DateTimeKind]::Utc)) "$($r.seat)" (Get-HeavyCommandClass @("$($r.command)" -split ' ')) $wait $ran $null $null $null $null "$($r.exit)" $LockName
-            Set-HeavyJobRecordLogged $RecordPath
+            # The class the run gave itself; split from its (cut) command line only for a record without one.
+            $class = if ($r.class) { "$($r.class)" } else { Get-HeavyCommandClass @("$($r.command)" -split ' ') }
+            Add-HeavyLogRow ([DateTime]::new($since, [DateTimeKind]::Utc)) "$($r.seat)" $class $wait $ran $null $null $null $null "$($r.exit)" $LockName
+            Set-HeavyJobRecordLogged $RecordPath ([long]$r.pidStart)
         }
     } catch {
         [Console]::Error.WriteLine("heavy: couldn't write the heavy log row ($($_.Exception.Message))")
@@ -157,15 +166,27 @@ function Add-HeavyLogRowForRecord([string] $RecordPath, [string[]] $Accept, [str
 }
 
 # The run's Java memory (MB): the working sets of java.exe and javaw.exe in its process tree (#737 review: never
-# another seat's or an IDE's daemons). $Mine (pid -> $true, the root in it) is kept from one sample to the next: a
-# Gradle or Kotlin daemon outlives the client that started it, and once that client exits it can't be found by
-# parent any more. The sampler runs it in its own runspace, from this text.
+# another seat's or an IDE's daemons). $Mine (pid -> creation ticks, the root in it) is kept from one sample to
+# the next: a Gradle or Kotlin daemon outlives the client that started it, and once that client exits it can't
+# be found by parent any more. A pid whose process is gone, or now has another creation time, is dropped, so a
+# reused pid never brings in someone else's process; a child counts only if it started after its parent.
+# The sampler runs it in its own runspace, from this text.
 function Get-HeavyTreeJavaMB {
-    param($All, [hashtable] $Mine)
+    param($All, [hashtable] $Mine, [int] $RootPid)
+    $now = @{}
+    foreach ($p in $All) { if ($p.CreationDate) { $now[[int]$p.ProcessId] = [long]([DateTime]$p.CreationDate).ToUniversalTime().Ticks } }
+    foreach ($id in @($Mine.Keys)) {
+        if ($id -ne $RootPid -and (-not $now.ContainsKey($id) -or $now[$id] -ne $Mine[$id])) { $Mine.Remove($id) }
+    }
     do {
         $grew = $false
         foreach ($p in $All) {
-            if ($Mine.ContainsKey([int]$p.ParentProcessId) -and -not $Mine.ContainsKey([int]$p.ProcessId)) { $Mine[[int]$p.ProcessId] = $true; $grew = $true }
+            $id = [int]$p.ProcessId
+            $parent = [int]$p.ParentProcessId
+            if ($Mine.ContainsKey($id) -or -not $Mine.ContainsKey($parent) -or -not $now.ContainsKey($id)) { continue }
+            if ($parent -ne $RootPid -and $now[$id] -lt $Mine[$parent]) { continue }
+            $Mine[$id] = $now[$id]
+            $grew = $true
         }
     } while ($grew)
     $sum = 0.0
@@ -194,10 +215,10 @@ $script:HeavySamplerBody = {
         if ($env:MAILCRANE_HEAVY_JAVA_MB_FILE) {
             try { return [double](Get-Content -Raw $env:MAILCRANE_HEAVY_JAVA_MB_FILE).Trim() } catch { return 0 }
         }
-        $all = @(Get-CimInstance Win32_Process -ErrorAction SilentlyContinue | Select-Object Name, ProcessId, ParentProcessId, WorkingSetSize)
-        return (Get-HeavyTreeJavaMB $all $mine)
+        $all = @(Get-CimInstance Win32_Process -ErrorAction SilentlyContinue | Select-Object Name, ProcessId, ParentProcessId, WorkingSetSize, CreationDate)
+        return (Get-HeavyTreeJavaMB $all $mine $RootPid)
     }
-    $mine = @{ $RootPid = $true }
+    $mine = @{ $RootPid = [long]0 }
     while (-not $State.stop) {
         try {
             $java = Read-JavaMB

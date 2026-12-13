@@ -214,17 +214,40 @@ Start-Sleep -Seconds 3
 $rows = @(Get-Rows)
 Check ($rows.Count -eq 1 -and $rows[0].outcome -eq 'released' -and $rows[0].seat -eq 'log-seat') "-Release writes one released row for the holder it stops ($($rows.Count) rows: $($rows | ConvertTo-Json -Compress))" $out
 
-# 6g. The peak counts Java in the run's own tree, a daemon whose client has exited included, never another's.
-$mine = @{ 100 = $true }
+# 6g. The peak counts Java in the run's own tree, a daemon whose client has exited included, never another's,
+# nor a process that got a pid the tree used before.
+$t0 = [DateTime]::UtcNow.AddMinutes(-10)
+$mine = @{ 100 = [long]0 }
 $procs = @(
-    [pscustomobject]@{ Name = 'java.exe'; ProcessId = 101; ParentProcessId = 100; WorkingSetSize = 100MB }
-    [pscustomobject]@{ Name = 'java.exe'; ProcessId = 102; ParentProcessId = 101; WorkingSetSize = 500MB }
-    [pscustomobject]@{ Name = 'java.exe'; ProcessId = 200; ParentProcessId = 1; WorkingSetSize = 2000MB }
-    [pscustomobject]@{ Name = 'cargo.exe'; ProcessId = 103; ParentProcessId = 100; WorkingSetSize = 900MB }
+    [pscustomobject]@{ Name = 'java.exe'; ProcessId = 101; ParentProcessId = 100; WorkingSetSize = 100MB; CreationDate = $t0.AddSeconds(1) }
+    [pscustomobject]@{ Name = 'java.exe'; ProcessId = 102; ParentProcessId = 101; WorkingSetSize = 500MB; CreationDate = $t0.AddSeconds(2) }
+    [pscustomobject]@{ Name = 'java.exe'; ProcessId = 200; ParentProcessId = 1; WorkingSetSize = 2000MB; CreationDate = $t0 }
+    [pscustomobject]@{ Name = 'cargo.exe'; ProcessId = 103; ParentProcessId = 100; WorkingSetSize = 900MB; CreationDate = $t0.AddSeconds(1) }
 )
-$first = Get-HeavyTreeJavaMB $procs $mine
-$second = Get-HeavyTreeJavaMB @($procs | Where-Object { $_.ProcessId -ne 101 }) $mine
-Check ($first -eq 600 -and $second -eq 500) "the peak is the run's own Java only, its daemon kept after the client exits ($first, $second)"
+$first = Get-HeavyTreeJavaMB $procs $mine 100
+$second = Get-HeavyTreeJavaMB @($procs | Where-Object { $_.ProcessId -ne 101 }) $mine 100
+# 103 has ended and its pid went to another seat's java; 101's pid is gone and an older process's child keeps it.
+$reused = @(
+    [pscustomobject]@{ Name = 'java.exe'; ProcessId = 102; ParentProcessId = 101; WorkingSetSize = 500MB; CreationDate = $t0.AddSeconds(2) }
+    [pscustomobject]@{ Name = 'java.exe'; ProcessId = 103; ParentProcessId = 1; WorkingSetSize = 3000MB; CreationDate = $t0.AddSeconds(30) }
+    [pscustomobject]@{ Name = 'java.exe'; ProcessId = 300; ParentProcessId = 102; WorkingSetSize = 700MB; CreationDate = $t0 }
+)
+$third = Get-HeavyTreeJavaMB $reused $mine 100
+Check ($first -eq 600 -and $second -eq 500 -and $third -eq 500) "the peak is the run's own Java only, its daemon kept after the client exits, no reused pid ($first, $second, $third)"
+
+# 6h. A stopper's row takes the class the run recorded (not one split from its cut command line), and none is
+# written for a run whose marker says it has its row; a marker from an earlier run with that pid doesn't count.
+Reset-Log
+$fakePath = Get-HeavyJobRecordPath $env:MAILCRANE_HEAVY_LOCK_FILE 2147480001
+$since = [DateTime]::UtcNow.AddSeconds(-30).Ticks
+Set-Content -Encoding utf8 -LiteralPath $fakePath -Value (([pscustomobject]@{ pid = 2147480001; pidStart = 77; seat = 'log-seat'; command = 'C:\Program Files\Rust\cargo.exe test'; class = 'cargo-test'; sinceTicks = $since; heldTicks = $since; endedTicks = [DateTime]::UtcNow.Ticks; exit = 'killed' }) | ConvertTo-Json -Compress)
+Set-Content -LiteralPath "$fakePath.logged" -Value '76'
+Add-HeavyLogRowForRecord $fakePath @('killed') $env:MAILCRANE_HEAVY_MUTEX
+Add-HeavyLogRowForRecord $fakePath @('killed') $env:MAILCRANE_HEAVY_MUTEX
+$rows = @(Get-Rows)
+$marker = (Get-Content -Raw -LiteralPath "$fakePath.logged").Trim()
+Remove-Item -Force -LiteralPath $fakePath, "$fakePath.logged" -ErrorAction SilentlyContinue
+Check ($rows.Count -eq 1 -and $rows[0].cls -eq 'cargo-test' -and $rows[0].outcome -eq 'killed' -and $marker -eq '77') "a stopper's row uses the recorded class, once per run ($($rows.Count) rows, marker ${marker}: $($rows | ConvertTo-Json -Compress))"
 
 # 7. Two runs at once: whole rows, one each.
 Reset-Log

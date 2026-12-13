@@ -56,17 +56,30 @@ done
 # The heavy-job log (#737), as heavy.ps1 writes it: a class, never the command line; the memory columns stay
 # empty here (no sampler). Written while the flock is still held, so rows never interleave.
 heavy_class() {
+    # As heavy.ps1's Get-HeavyCommandClass: for Gradle, the task words after the gradlew word (flags left out,
+    # case ignored), in the same order of checks.
+    tasks= seen=
+    for w in "$@"; do
+        if [ -n "$seen" ]; then
+            case "$w" in -*) ;; *) tasks="$tasks $w" ;; esac
+        else
+            case "$w" in *gradlew*) seen=1 ;; esac
+        fi
+    done
+    if [ -n "$seen" ]; then
+        case "$(printf %s "$tasks" | tr 'A-Z' 'a-z')" in
+            *roborazzi*) echo gradle-roborazzi ;;
+            *connected*) echo gradle-connected ;;
+            *lint*|*detekt*) echo gradle-lint ;;
+            *assemble*|*bundle*) echo gradle-assemble ;;
+            *test*) echo gradle-test ;;
+            *build*|*compile*) echo gradle-assemble ;;
+            *) echo other ;;
+        esac
+        return
+    fi
     case "$1" in
-        *gradlew*)
-            case " $* " in
-                *oborazzi*) echo gradle-roborazzi ;;
-                *onnected*|*ndroidTest*) echo gradle-connected ;;
-                *lint*|*etekt*) echo gradle-lint ;;
-                *est*) echo gradle-test ;;
-                *ssemble*|*undle*|*uild*|*ompile*) echo gradle-assemble ;;
-                *) echo other ;;
-            esac ;;
-        cargo|*/cargo)
+        cargo|cargo.exe|*/cargo|*/cargo.exe)
             shift
             while [ "$#" -gt 0 ]; do
                 case "$1" in -*|+*) shift ;; *) break ;; esac

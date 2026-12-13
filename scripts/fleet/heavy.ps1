@@ -352,10 +352,14 @@ if ($Command[0] -eq '-Watch') {
             } else {
                 Stop-Remembered $children
             }
-            Stop-Tree $runPid $runStart | Out-Null
+            # Recorded first, as -Cancel does; taken back if the stop fails, so the run, still going, logs its own end.
             Complete-HeavyJobRecord $lockPath $runPid $runStart 'stopped'
-            # The run can't log itself now (#737 review).
-            Add-HeavyLogRowForRecord (Get-HeavyJobRecordPath $lockPath $runPid) @('stopped') $mutexName
+            if (Stop-Tree $runPid $runStart) {
+                # The run can't log itself now (#737 review).
+                Add-HeavyLogRowForRecord (Get-HeavyJobRecordPath $lockPath $runPid) @('stopped') $mutexName
+            } else {
+                Undo-HeavyJobRecordEnd $lockPath $runPid $runStart 'stopped'
+            }
             exit 0
         }
         # Without a job: its descendants, remembered while the run is alive (once it's gone, they can't
@@ -567,11 +571,10 @@ function Write-LogRow([string] $Outcome, $ExitCode) {
         Use-HeavyLogLock $mutexName {
             # A row written for this run already (by a stopper that thought it gone) isn't written twice. Its
             # record's 'cancelled' alone doesn't count: -Cancel writes it before a stop that can fail (#737 review).
-            $mine = $null
-            if ($script:jobRecordPath) { try { $mine = Get-Content -Raw -LiteralPath $script:jobRecordPath -ErrorAction Stop | ConvertFrom-Json } catch {} }
-            if ($mine -and $mine.logged) { return }
+            $haveRecord = $script:jobRecordPath -and $script:myStart
+            if ($haveRecord -and (Test-HeavyJobRecordLogged $script:jobRecordPath $script:myStart)) { return }
             Add-HeavyLogRow $script:logStarted (Get-Seat) (Get-HeavyCommandClass $Command) $wait $ran $ExitCode $seen.peak $seen.freeStart $seen.freeMin $Outcome $mutexName
-            if ($mine) { Set-HeavyJobRecordLogged $script:jobRecordPath }
+            if ($haveRecord) { Set-HeavyJobRecordLogged $script:jobRecordPath $script:myStart }
         }
     } catch {
         [Console]::Error.WriteLine("heavy: couldn't write the heavy log row ($($_.Exception.Message))")
@@ -1076,6 +1079,8 @@ $jobRecordPath = Get-HeavyJobRecordPath $lockPath $PID
 $jobTarget = if ($env:CARGO_TARGET_DIR) { [IO.Path]::GetFullPath($env:CARGO_TARGET_DIR).TrimEnd('\') } else { $null }
 $jobCommand = ($Command -join ' ')
 if ($jobCommand.Length -gt 120) { $jobCommand = $jobCommand.Substring(0, 120) + '...' }
+# Its log class (#737), from the whole command: a stopper's row for it uses this, not the cut line above.
+$jobClass = Get-HeavyCommandClass $Command
 function Write-JobRecord($EndedTicks = $null, $ExitCode = $null) {
     try {
         [pscustomobject]@{
@@ -1083,7 +1088,7 @@ function Write-JobRecord($EndedTicks = $null, $ExitCode = $null) {
             target = $jobTarget; sinceTicks = $script:jobSince; endedTicks = $EndedTicks; exit = $ExitCode
             # Whether this run waits for a slot (false once it holds one, and at its end, a server's too) and
             # whether it is a stress run, from its whole command line (#2013).
-            heldTicks = $script:jobHeldTicks; logged = [bool]$script:logWritten; stress = [bool]$script:isStress; waiting = ($null -eq $EndedTicks -and $script:jobWaiting)
+            heldTicks = $script:jobHeldTicks; class = $jobClass; stress = [bool]$script:isStress; waiting = ($null -eq $EndedTicks -and $script:jobWaiting)
         } | ConvertTo-Json -Compress | Set-Content -Encoding utf8 -LiteralPath $jobRecordPath -ErrorAction Stop
     } catch {}
 }
@@ -1093,7 +1098,7 @@ $jobWaiting = $true
 # server's (#1210) runs on all day, and keeps its target folder safe from disk-sweep while it does.
 foreach ($old in @(Get-HeavyJobRecords $lockPath)) {
     if ([long]$old.sinceTicks -lt [DateTime]::UtcNow.AddHours(-24).Ticks -and -not (Test-HeavyJobAlive ([int]$old.pid) ([long]$old.pidStart))) {
-        Remove-Item -Force -LiteralPath $old.Path -ErrorAction SilentlyContinue
+        Remove-Item -Force -LiteralPath $old.Path, "$($old.Path).logged" -ErrorAction SilentlyContinue
     }
 }
 Write-JobRecord
