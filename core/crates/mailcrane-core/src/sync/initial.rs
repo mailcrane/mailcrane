@@ -1017,8 +1017,8 @@ fn autocrypt_intake(store: &Store, message: MessageId, raw: &[u8]) {
             return;
         }
     };
-    // The returned `KeyChange` isn't kept yet: recording it, so the key-change mark has
-    // something to show, is the first part of the key management UI (#529).
+    // A key change is marked on the peer's row by `intake` itself (#2030), for the contacts'
+    // keys list: the returned `KeyChange` is only for a caller that wants it at once.
     if let Err(e) =
         crate::pgp::autocrypt::intake(store, folder.account_id, folder.role, raw, received)
     {

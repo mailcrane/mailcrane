@@ -1215,6 +1215,51 @@ fn an_argon2_protection_within_the_cap_is_tried() {
     );
 }
 
+/// The `pgp_key_parse` fuzz seeds this crate writes (#2030), in `tests/fixtures/pgp/`: alice's key
+/// as [`export_secret_locked`] writes it with [`EXPORT_PASSPHRASE`] (it is parsed again on
+/// re-import), and alice's key behind an Argon2 S2K asking for 2^40 KiB, far past any cap.
+const LOCKED_EXPORT_SEED: &str = "alice-export-locked.sec.asc";
+const ARGON2_SEED: &str = "alice-argon2-costly.sec.asc";
+const ARGON2_SEED_EXPONENT: u8 = 40;
+
+/// Writes the two seeds again. Run by hand only, to change them (the export's salt is random, so
+/// every run changes the file): `cargo test -p mailcrane-pgp -- --ignored write_fuzz_seeds`.
+#[test]
+#[ignore = "writes fixtures"]
+fn write_fuzz_seeds() {
+    let dir = format!("{}/../../../tests/fixtures/pgp", env!("CARGO_MANIFEST_DIR"));
+    let alice = unlock(only(&fixture("alice.sec.asc")), None).unwrap();
+    let locked = export_secret_locked(&alice, EXPORT_PASSPHRASE).unwrap();
+    std::fs::write(format!("{dir}/{LOCKED_EXPORT_SEED}"), &*locked).unwrap();
+    let costly = argon2_locked_alice(ARGON2_SEED_EXPONENT, 1);
+    std::fs::write(format!("{dir}/{ARGON2_SEED}"), costly).unwrap();
+}
+
+#[test]
+fn the_fuzz_seeds_are_what_they_claim() {
+    // The locked export parses as a locked key and unlocks to alice with its passphrase.
+    let alice = only(&fixture("alice.sec.asc")).info().fingerprint.clone();
+    let locked = only(&fixture(LOCKED_EXPORT_SEED));
+    assert_eq!(locked.secret_state(), SecretState::Locked);
+    assert_eq!(locked.info().fingerprint, alice);
+    assert_eq!(
+        unlock(locked, Some(EXPORT_PASSPHRASE))
+            .unwrap()
+            .info()
+            .fingerprint,
+        alice
+    );
+    // The Argon2 one parses, and is refused before any derivation, whatever cap #2116 settles.
+    let keys = parse_keys(&fixture(ARGON2_SEED)).unwrap();
+    assert_eq!(check_unlock_cost(&keys), Err(too_costly()));
+    let [costly] = <[ParsedKey; 1]>::try_from(keys).ok().unwrap();
+    assert_eq!(costly.secret_state(), SecretState::Locked);
+    assert_eq!(
+        unlock(costly, Some(EXPORT_PASSPHRASE)).unwrap_err(),
+        too_costly()
+    );
+}
+
 /// [`check_unlock_cost`] of `n` keys like [`argon2_locked_alice`], each parsed on its own: armored
 /// blocks put one after another in a file parse as the first block only.
 fn argon2_file(n: usize, m_enc: u8, t: u8) -> Result<(), KeyError> {

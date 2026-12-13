@@ -1,6 +1,8 @@
 //! The user's OpenPGP keys for the Encryption screen (#2030, #529, ADR 0010): preview, import,
 //! generate, export, delete and list them, the account's screen-lock setting, and removing secret
-//! keys whose platform key is gone. All of it stays behind the crypto flag (off in every build).
+//! keys whose platform key is gone; and their contacts' keys, learnt from Autocrypt headers and
+//! gossip, with the mark a key change leaves until the user has seen it. All of it stays behind
+//! the crypto flag (off in every build).
 //!
 //! Every call is a sync export: the app calls it on `Dispatchers.IO`, never the main thread or an
 //! async worker, since it may call the Keystore. Each is a thin shell over a function taking the
@@ -24,9 +26,10 @@ use std::fmt;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
+use mailcrane_core::pgp::autocrypt::{self, PeerKey};
 use mailcrane_core::pgp::{self, KeyError, KeyInfo, PgpError, SecretState, StoredKey};
 use mailcrane_core::secret_at_rest::{KeyState, KeyWrap, WrapError, WrapPolicy, Wrapped};
-use mailcrane_store::{AccountId, Store};
+use mailcrane_store::{AccountId, PeerKeySource, Store};
 use zeroize::Zeroizing;
 
 use crate::key_wrap::key_wrap;
@@ -211,9 +214,10 @@ pub enum PgpKeySource {
     Mine,
     /// A public key the user imported, or one of theirs whose secret part was removed.
     Imported,
-    /// A peer's own `Autocrypt` header (listed by the peers' call, #2030 part B).
+    /// A peer's own newest `Autocrypt` header (listed by [`pgp_list_peer_keys`] only).
     Autocrypt,
-    /// A key a third party gossiped for a peer (listed by the peers' call, #2030 part B).
+    /// The newest key a third party gossiped for a peer, when it isn't the peer's own (listed by
+    /// [`pgp_list_peer_keys`] only).
     Gossip,
 }
 
@@ -286,6 +290,82 @@ impl fmt::Debug for PgpKeyEntry {
             .field("secret", &self.secret)
             .field("protection", &self.protection)
             .finish_non_exhaustive()
+    }
+}
+
+/// One key the account holds for a correspondent (#2030). Everything in it came from mail anyone
+/// could have sent: the address and user ids are data, never trusted, shown isolated.
+#[derive(Clone, PartialEq, Eq, uniffi::Record)]
+pub struct PgpPeerKey {
+    /// The correspondent's address, lower-case.
+    pub addr: String,
+    /// `Autocrypt` (their own header) or `Gossip`.
+    pub source: PgpKeySource,
+    /// Upper-case hex; empty when `readable` is false.
+    pub fingerprint: String,
+    /// Empty when `readable` is false.
+    pub key_id: String,
+    /// Its certified user ids, in the key's order. Data from outside: show isolated.
+    pub user_ids: Vec<String>,
+    /// Unix seconds; 0 when `readable` is false.
+    pub created_at: i64,
+    pub expires_at: Option<i64>,
+    pub revoked: bool,
+    pub can_encrypt: bool,
+    /// False when the stored key no longer parses: listed anyway, with no details.
+    pub readable: bool,
+    /// The date of the message that gave the key, unix seconds.
+    pub key_timestamp: i64,
+    /// The newest date of any message from them; `None` when known only from gossip.
+    pub last_seen: Option<i64>,
+    /// Their header said `prefer-encrypt=mutual`; always false for gossip.
+    pub prefer_encrypt: bool,
+    /// When their own key last changed to one of another fingerprint, while the user hasn't
+    /// acknowledged it ([`pgp_acknowledge_peer_key_change`]); always `None` for gossip.
+    pub key_changed_at: Option<i64>,
+    /// The fingerprint of the key the user last knew, before that change; set exactly when
+    /// `key_changed_at` is.
+    pub previous_fingerprint: Option<String>,
+}
+
+impl fmt::Debug for PgpPeerKey {
+    // A correspondent's address, user ids and fingerprints identify them (AGENTS.md §4.4).
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("PgpPeerKey")
+            .field("source", &self.source)
+            .field("user_ids", &self.user_ids.len())
+            .field("readable", &self.readable)
+            .field("key_changed", &self.key_changed_at.is_some())
+            .finish_non_exhaustive()
+    }
+}
+
+impl From<&PeerKey> for PgpPeerKey {
+    fn from(key: &PeerKey) -> Self {
+        let e = &key.entry;
+        let info = key.info.as_ref();
+        Self {
+            addr: e.addr.clone(),
+            source: match e.source {
+                PeerKeySource::Autocrypt => PgpKeySource::Autocrypt,
+                PeerKeySource::Gossip => PgpKeySource::Gossip,
+            },
+            fingerprint: info.map(|i| i.fingerprint.clone()).unwrap_or_default(),
+            key_id: info.map(|i| i.key_id.clone()).unwrap_or_default(),
+            user_ids: info
+                .map(|i| i.user_ids.iter().map(|u| text(u)).collect())
+                .unwrap_or_default(),
+            created_at: info.map_or(0, |i| i.created_at),
+            expires_at: info.and_then(|i| i.expires_at),
+            revoked: info.is_some_and(|i| i.revoked),
+            can_encrypt: info.is_some_and(|i| i.can_encrypt),
+            readable: info.is_some(),
+            key_timestamp: e.key_timestamp,
+            last_seen: e.last_seen,
+            prefer_encrypt: e.prefer_encrypt,
+            key_changed_at: e.key_changed_at,
+            previous_fingerprint: e.previous_fingerprint.clone(),
+        }
     }
 }
 
@@ -706,6 +786,60 @@ fn set_screen_lock(
     // A message opened under the old setting mustn't outlive it.
     crate::opened_cache::forget_database(store.cache_scope());
     Ok(())
+}
+
+/// One page of the account's contacts' keys (#2030): each correspondent's own Autocrypt key, then
+/// the gossiped one when it's another key, ordered by address. `after_addr` and `after_gossip`
+/// are the last entry of the page before: its `addr`, and whether its `source` is `Gossip`
+/// (`after_addr` `None` for the first page; `after_gossip` is then ignored). Returns at most
+/// `limit` (1 to 200; 0 counts as 1); a page shorter than asked is the last. A contact added by
+/// sync between two pages is never listed twice nor makes another skipped. Read-only: needs no
+/// key wrap. `NotFound` for an unknown account.
+#[uniffi::export]
+pub fn pgp_list_peer_keys(
+    db_path: String,
+    account_id: i64,
+    after_addr: Option<String>,
+    after_gossip: bool,
+    limit: u32,
+) -> Result<Vec<PgpPeerKey>, PgpFailure> {
+    const CALL: &str = "pgp_list_peer_keys";
+    let store = open(CALL, &db_path)?;
+    let source = if after_gossip {
+        PeerKeySource::Gossip
+    } else {
+        PeerKeySource::Autocrypt
+    };
+    let after = after_addr.as_deref().map(|addr| (addr, source));
+    let keys = autocrypt::peer_keys(&store, AccountId(account_id), after, limit, unix_now())
+        .map_err(|e| logged(CALL, (&e).into()))?;
+    Ok(keys.iter().map(PgpPeerKey::from).collect())
+}
+
+/// Clears the key-change mark on `addr`'s key once the user has seen the change. `fingerprint` and
+/// `key_changed_at` are the [`PgpPeerKey::fingerprint`] (empty for an unreadable key) and
+/// [`PgpPeerKey::key_changed_at`] the user was shown: if the key changed again since, even back
+/// to the same key, the mark stays and this is `false`, so list again. `false` too when there was
+/// no mark (safe to repeat). Needs no key wrap. `NotFound` for an unknown account.
+#[uniffi::export]
+pub fn pgp_acknowledge_peer_key_change(
+    db_path: String,
+    account_id: i64,
+    addr: String,
+    fingerprint: String,
+    key_changed_at: i64,
+) -> Result<bool, PgpFailure> {
+    const CALL: &str = "pgp_acknowledge_peer_key_change";
+    let store = open(CALL, &db_path)?;
+    autocrypt::acknowledge_key_change(
+        &store,
+        AccountId(account_id),
+        &addr,
+        &fingerprint,
+        key_changed_at,
+        unix_now(),
+    )
+    .map_err(|e| logged(CALL, (&e).into()))
 }
 
 #[cfg(test)]

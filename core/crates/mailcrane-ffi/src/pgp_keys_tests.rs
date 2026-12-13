@@ -737,3 +737,221 @@ fn no_new_function_is_instrumented() {
     assert!(!source.contains(concat!("tracing::", "instrument")));
     assert!(!source.contains(concat!("#[", "instrument")));
 }
+
+#[test]
+fn a_peer_key_round_trips_every_field_and_debug_hides_who() {
+    use mailcrane_store::AutocryptPeerKey;
+    let entry = AutocryptPeerKey {
+        addr: "bob@example.org".into(),
+        source: PeerKeySource::Autocrypt,
+        key: vec![1, 2, 3],
+        key_timestamp: 40,
+        last_seen: Some(50),
+        prefer_encrypt: true,
+        key_changed_at: Some(45),
+        previous_fingerprint: Some("D".repeat(40)),
+    };
+    let info = KeyInfo {
+        fingerprint: "A".repeat(40),
+        key_id: "B".repeat(16),
+        version: 4,
+        user_ids: vec![b"Bob <bob@example.org>".to_vec()],
+        primary_user_id: Some(0),
+        created_at: 10,
+        expires_at: Some(20),
+        revoked: true,
+        can_encrypt: true,
+        can_sign: true,
+        decryption_ids: Vec::new(),
+    };
+    let readable = PgpPeerKey::from(&PeerKey {
+        entry: entry.clone(),
+        info: Some(info),
+    });
+    assert_eq!(
+        readable,
+        PgpPeerKey {
+            addr: "bob@example.org".into(),
+            source: PgpKeySource::Autocrypt,
+            fingerprint: "A".repeat(40),
+            key_id: "B".repeat(16),
+            user_ids: vec!["Bob <bob@example.org>".into()],
+            created_at: 10,
+            expires_at: Some(20),
+            revoked: true,
+            can_encrypt: true,
+            readable: true,
+            key_timestamp: 40,
+            last_seen: Some(50),
+            prefer_encrypt: true,
+            key_changed_at: Some(45),
+            previous_fingerprint: Some("D".repeat(40)),
+        }
+    );
+    let unreadable = PgpPeerKey::from(&PeerKey {
+        entry: AutocryptPeerKey {
+            source: PeerKeySource::Gossip,
+            last_seen: None,
+            prefer_encrypt: false,
+            key_changed_at: None,
+            previous_fingerprint: None,
+            ..entry
+        },
+        info: None,
+    });
+    assert_eq!(
+        unreadable,
+        PgpPeerKey {
+            addr: "bob@example.org".into(),
+            source: PgpKeySource::Gossip,
+            fingerprint: String::new(),
+            key_id: String::new(),
+            user_ids: Vec::new(),
+            created_at: 0,
+            expires_at: None,
+            revoked: false,
+            can_encrypt: false,
+            readable: false,
+            key_timestamp: 40,
+            last_seen: None,
+            prefer_encrypt: false,
+            key_changed_at: None,
+            previous_fingerprint: None,
+        }
+    );
+    let printed = format!("{readable:?} {unreadable:?}");
+    for needle in ["example.org", "Bob", "AAAA", "DDDD", "BBBB"] {
+        assert!(!printed.contains(needle), "{needle} in a Debug: {printed}");
+    }
+}
+
+#[test]
+fn peer_keys_list_and_a_change_is_acknowledged() {
+    let (_dir, path) = database();
+    let id = account(&path);
+    let store = Store::open(&path).unwrap();
+    let a = AccountId(id);
+    let alice = fixture("alice.pub.gpg");
+    let alice_fp = expected_fingerprint("alice");
+    store
+        .update_autocrypt_peer(
+            a,
+            "alice@example.org",
+            100,
+            Some(mailcrane_store::AutocryptSeen {
+                key: &alice,
+                prefer_encrypt: true,
+            }),
+        )
+        .unwrap();
+    store
+        .record_peer_key_change(
+            a,
+            "alice@example.org",
+            &alice,
+            &"E".repeat(40),
+            &alice_fp,
+            100,
+        )
+        .unwrap();
+    store
+        .update_autocrypt_gossip(a, "zed@example.org", 90, b"not a key")
+        .unwrap();
+
+    let log = Everything::default();
+    let listed = tracing::subscriber::with_default(log.clone(), || {
+        pgp_list_peer_keys(path.clone(), id, None, false, 0).unwrap()
+    });
+    assert_eq!(listed.len(), 1, "0 counts as 1");
+    let all = pgp_list_peer_keys(path.clone(), id, None, false, 50).unwrap();
+    assert_eq!(all.len(), 2);
+    let first = &all[0];
+    assert_eq!(first.addr, "alice@example.org");
+    assert_eq!(first.source, PgpKeySource::Autocrypt);
+    assert_eq!(first.fingerprint, alice_fp);
+    assert!(first.readable && first.prefer_encrypt);
+    assert_eq!(first.key_changed_at, Some(100));
+    assert_eq!(first.previous_fingerprint, Some("E".repeat(40)));
+    let zed = &all[1];
+    assert_eq!((zed.source, zed.readable), (PgpKeySource::Gossip, false));
+    let rest = pgp_list_peer_keys(path.clone(), id, Some(first.addr.clone()), false, 50).unwrap();
+    assert_eq!(rest, all[1..], "the page after alice's own key");
+    assert!(
+        pgp_list_peer_keys(path.clone(), id, Some(zed.addr.clone()), true, 50)
+            .unwrap()
+            .is_empty()
+    );
+
+    assert_eq!(
+        pgp_acknowledge_peer_key_change(
+            path.clone(),
+            id,
+            "alice@example.org".into(),
+            "E".repeat(40),
+            100
+        ),
+        Ok(false),
+        "not the key the user was shown"
+    );
+    assert_eq!(
+        pgp_acknowledge_peer_key_change(
+            path.clone(),
+            id,
+            "alice@example.org".into(),
+            alice_fp.clone(),
+            99
+        ),
+        Ok(false),
+        "not the change the user was shown"
+    );
+    assert_eq!(
+        pgp_acknowledge_peer_key_change(
+            path.clone(),
+            id,
+            "Alice@Example.org".into(),
+            alice_fp.clone(),
+            100
+        ),
+        Ok(true)
+    );
+    assert_eq!(
+        pgp_acknowledge_peer_key_change(
+            path.clone(),
+            id,
+            "alice@example.org".into(),
+            alice_fp.clone(),
+            100
+        ),
+        Ok(false)
+    );
+    let again = pgp_list_peer_keys(path.clone(), id, None, false, 1).unwrap();
+    assert_eq!(
+        (
+            again[0].key_changed_at,
+            again[0].previous_fingerprint.clone()
+        ),
+        (None, None)
+    );
+
+    let failures = tracing::subscriber::with_default(log.clone(), || {
+        (
+            pgp_list_peer_keys(path.clone(), id + 1000, None, false, 10),
+            pgp_acknowledge_peer_key_change(
+                path.clone(),
+                id + 1000,
+                "alice@example.org".into(),
+                alice_fp.clone(),
+                100,
+            ),
+        )
+    });
+    assert_eq!(
+        failures,
+        (Err(PgpFailure::NotFound), Err(PgpFailure::NotFound))
+    );
+    let logged = log.0.lock().unwrap().clone();
+    assert!(logged.contains("pgp_list_peer_keys"), "{logged}");
+    for needle in [alice_fp.as_str(), "example.org", "Alice"] {
+        assert!(!logged.contains(needle), "{needle} in the log: {logged}");
+    }
+}

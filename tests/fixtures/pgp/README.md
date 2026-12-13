@@ -21,6 +21,14 @@ They are shared by the `mailcrane-pgp` and `mailcrane-mime` tests and the
     that's neither encrypted nor signed, with the text it holds in
     `stored.txt` (the oracle), and `../inline-stored-only.eml`, that block as
     a whole text/plain body.
+- `alice-export-locked.sec.asc` and `alice-argon2-costly.sec.asc` (#2030): seeds
+  for the `pgp_key_parse` fuzz target, written by the ignored test
+  `write_fuzz_seeds` in `mailcrane-pgp`, not by GnuPG. The first is alice's key
+  as `export_secret_locked` writes it (locked with `example export passphrase`),
+  since an export is parsed again on re-import. The second is alice's key behind
+  an Argon2 S2K asking for 2^40 KiB; its encrypted part is junk. It must be
+  refused by the unlock-cost check before any key derivation.
+  `the_fuzz_seeds_are_what_they_claim` checks both.
 - `*.eml`: whole messages in RFC 3156 PGP/MIME or with inline armor, from
   `make-mime.sh` (GnuPG 2.4, see `gpg-version.txt`), and the layered ones
   from `make-mime-layers.sh`, which reuses `make-mime.sh`'s output;
