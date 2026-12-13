@@ -253,6 +253,7 @@ private class FakeMessageCore(
         // The real core: once #1026's refresh dropped the gone original's row, it says MESSAGE_GONE (#1120).
         if (messageId == ID && rowDropped) throw SyncFailure.Failed(SyncErrorKind.MESSAGE_GONE)
         getFailure?.let { throw SyncFailure.Failed(it) }
+        if (messageId == movedTo) copyGetFailure?.let { throw SyncFailure.Failed(it) }
         gets += messageId
         calls += "get(remote=$allowRemote)"
         val body =
@@ -301,6 +302,9 @@ private class FakeMessageCore(
 
     /** When set, reading the message fails with this, as a passing storage or network error would (#2007). */
     var getFailure: SyncErrorKind? = null
+
+    /** Fails a read of the moved copy ([movedTo]) only, after a follow found it (#2137 review). */
+    var copyGetFailure: SyncErrorKind? = null
 
     /** How often the view model asked the core to fetch with a move followed. */
     var followed = 0
@@ -1408,10 +1412,61 @@ class MessageViewModelTest {
                 assertEquals("$kind keeps the page", shown.message, ready(vm).message)
             }
 
+            // #2137 review: a failure that doesn't pass shows, with its action, over a kept page.
+            for (kind in listOf(
+                SyncErrorKind.AUTH,
+                SyncErrorKind.SIGN_IN_AGAIN,
+                SyncErrorKind.FOLDER_RESET,
+                SyncErrorKind.NOT_FOUND,
+            )) {
+                core.getFailure = null
+                vm.onShown(keepShown = true)
+                ready(vm)
+                core.getFailure = kind
+                vm.onShown(keepShown = true)
+                assertEquals("$kind shows", MessageState.Failed(kind), vm.state.value)
+            }
+
             core.getFailure = null
+            vm.onShown(keepShown = true)
+            ready(vm)
             core.rowDropped = true
             vm.onShown(keepShown = true)
             assertEquals(MessageState.Failed(SyncErrorKind.MESSAGE_GONE), vm.state.value)
+        }
+
+    /** #2137 review: followed to its moved copy, whose read then fails: the card says so, not the original's page. */
+    @Test
+    fun aCardKeptShownShowsAFailedReadOfItsMovedCopy() =
+        runTest {
+            val core = FakeMessageCore()
+            val vm = messageViewModel(core)
+            vm.onShown()
+            ready(vm)
+
+            core.downloaded = false
+            core.fetchFailure = SyncErrorKind.MESSAGE_GONE
+            core.movedTo = 77L
+            core.copyGetFailure = SyncErrorKind.STORAGE
+            vm.onShown(keepShown = true)
+            assertEquals(MessageState.Failed(SyncErrorKind.STORAGE), vm.state.value)
+        }
+
+    /** #2137 review: a page kept through a passing failure still loads the images refused while it was closed. */
+    @Test
+    fun aKeptPageLoadsAgainForImagesRefusedWhileClosed() =
+        runTest {
+            val png = InlinePart("image/png", byteArrayOf(1))
+            val core = FakeMessageCore().apply { parts[ID] = mapOf("logo@example.org" to png) }
+            val vm = messageViewModel(core)
+            vm.onShown()
+            assertEquals(0, ready(vm).pageLoad)
+
+            vm.closeDecryptedAttachments(release = {}, delete = {})
+            assertNull(vm.inlinePart("logo@example.org"))
+            core.getFailure = SyncErrorKind.BUSY
+            vm.onShown(keepShown = true)
+            assertEquals("kept, and loaded again", 1, ready(vm).pageLoad)
         }
 
     /** #2007 self-review: moved on the server, with the copy's body failing: the card says so, not the old page. */
@@ -2891,6 +2946,22 @@ class MessageViewModelTest {
             val plain = requireNotNull(vm.pendingOpen.value)
             vm.closeDecryptedAttachments { it.deleteRecursively() }
             assertEquals(plain, vm.pendingOpen.value)
+        }
+
+    @Test
+    fun aWaitingOpenOfADecryptedFileGoesWhenTheFolderIsClosed() =
+        withCache { cache ->
+            // #2137 review: an open posted while the screen was stopped waits; a rotation deletes its file, so the
+            // open goes with it. An ordinary attachment's open stays.
+            val vm = messageViewModel(core = FakeMessageCore())
+            vm.openAttachment(attachment(partId = "pgp/2"), cache)
+            assertEquals(1, openedFiles(vm).size)
+            vm.closeDecryptedAttachments(keepOpened = true, release = {}) { it.deleteRecursively() }
+            assertTrue(openedFiles(vm).isEmpty())
+
+            vm.openAttachment(attachment(), cache)
+            vm.closeDecryptedAttachments(keepOpened = true, release = {}) { it.deleteRecursively() }
+            assertEquals(1, openedFiles(vm).size)
         }
 
     @Test

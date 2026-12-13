@@ -575,6 +575,8 @@ class MessageViewModel
             dropInlineParts()
             inlineClosed = false
             if (!keepShown) _state.value = savedFailure ?: MessageState.Loading
+            // A kept page is this message's own: one that a follow switched to its copy shows the failure (#2137 review).
+            val startId = messageId
             loading =
                 viewModelScope.launch {
                     try {
@@ -599,7 +601,7 @@ class MessageViewModel
                             val kind = followed.failure
                             if (kind != null && movedTo != null) keepWhereItWent(kind, movedTo) else forgetWhereItWent()
                             if (kind != null) {
-                                if (!stillShown || !keepsPageOn(kind, keepShown)) {
+                                if (!stillShown || !keepPage(kind, keepShown)) {
                                     _state.value = MessageState.Failed(kind, movedTo)
                                 }
                                 return@launch
@@ -625,7 +627,7 @@ class MessageViewModel
                         // Any other failure replaces it, as on the follow's own path.
                         val kept = if (e.kind == SyncErrorKind.MESSAGE_GONE) savedFailure() else null
                         if (kept == null) forgetWhereItWent()
-                        if (kept != null || !keepsPageOn(e.kind, keepShown)) {
+                        if (kept != null || messageId != startId || !keepPage(e.kind, keepShown)) {
                             _state.value = kept ?: MessageState.Failed(e.kind)
                         }
                     }
@@ -634,13 +636,21 @@ class MessageViewModel
 
         /**
          * Whether a read again with the page kept shown ([keepShown], a conversation card back on screen) keeps that
-         * page after failing with [kind] (#2007): a passing failure does, so the card doesn't shrink to an error row
-         * under the finger and the list doesn't jump. A message that's gone or moved says so.
+         * page after failing with [kind] (#2007): only a passing failure ([PASSING_KINDS]) does, so the card doesn't
+         * shrink to an error row under the finger and the list doesn't jump. Any other failure (gone, moved, a
+         * sign-in, a reset folder) shows, with its action (#2137 review). A kept page reloads the images refused
+         * while it was closed: no read publishes it to do that (#2137 review).
          */
-        private fun keepsPageOn(
+        private fun keepPage(
             kind: SyncErrorKind,
             keepShown: Boolean,
-        ): Boolean = keepShown && kind !in GONE_KINDS && _state.value is MessageState.Ready
+        ): Boolean {
+            val shown = _state.value as? MessageState.Ready
+            if (!keepShown || kind !in PASSING_KINDS || shown == null) return false
+            val pageLoad = pageLoadAfterRead()
+            if (pageLoad != shown.pageLoad) _state.value = shown.copy(pageLoad = pageLoad)
+            return true
+        }
 
         /**
          * Share (#1407): the core's subject and plain text, for the share sheet. Nothing when the body isn't there
@@ -1156,6 +1166,9 @@ class MessageViewModel
             decryptedDir = null
             // A rotation also closes: a dialog waiting for a file in this folder must not outlive it (#1547 review).
             _pendingOpen.update { p -> if (p != null && p.file.startsWith(folder)) null else p }
+            // So must an open waiting for the screen to start again: it would hand a viewer a deleted file
+            // (#2137 review).
+            effects.drop { it is MessageEffect.OpenAttachment && it.file.startsWith(folder) }
             delete(folder)
         }
 
@@ -1531,3 +1544,12 @@ private class SheetGuard {
 
     fun free() = stage.set(Stage.FREE)
 }
+
+/** Failures that pass on their own: a card kept on screen keeps its page through them (#2007, #2137 review). */
+private val PASSING_KINDS =
+    setOf(
+        SyncErrorKind.NETWORK,
+        SyncErrorKind.TIMEOUT,
+        SyncErrorKind.BUSY,
+        SyncErrorKind.STORAGE,
+    )
