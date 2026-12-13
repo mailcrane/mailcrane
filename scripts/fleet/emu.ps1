@@ -712,10 +712,11 @@ function Invoke-Keeper {
         $xtaskExe = Get-FreshXtask ([ref]$why)
         $ran = $false
         if ($xtaskExe) {
-            $w.WriteLine("emu: $([DateTime]::UtcNow.ToString('u')) keeper pid ${PID}: the dev-mail binaries are current ($why); running $xtaskExe $($devArgs -join ' ') --no-build outside the heavy slot")
+            $directArgs = @('dev-mail', '--no-build') + @($devArgs | Select-Object -Skip 1)
+            $w.WriteLine("emu: $([DateTime]::UtcNow.ToString('u')) keeper pid ${PID}: the dev-mail binaries are current ($why); running $xtaskExe $($directArgs -join ' ') outside the heavy slot")
             $started = [DateTime]::UtcNow
             $script:directFallback = $null
-            $code = Invoke-KeeperRun $w $mine $st $true $xtaskExe (@('dev-mail', '--no-build') + $devArgs[1..($devArgs.Count - 1)])
+            $code = Invoke-KeeperRun $w $mine $st $true $xtaskExe $directArgs
             if ($script:directFallback) {
                 # Cargo started compiling (a change the freshness check can't see), or there was no job object: the
                 # build belongs in the slot, with its memory gate.

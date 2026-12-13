@@ -77,9 +77,13 @@ struct Launcher {
 /// The built `dev-mail` binary: `CARGO_TARGET_DIR` if set, else `<core>/target`, then `debug/`.
 /// It never asks cargo, so `--no-build` can't start one (#2035).
 fn built_binary(core: &Path, target_dir: Option<std::ffi::OsString>) -> PathBuf {
-    let target = target_dir
-        .filter(|t| !t.is_empty())
-        .map_or_else(|| core.join("target"), PathBuf::from);
+    let target = target_dir.filter(|t| !t.is_empty()).map_or_else(
+        || core.join("target"),
+        |t| {
+            // The server is spawned in `core`, cargo resolves a relative one against the cwd.
+            std::path::absolute(PathBuf::from(t)).unwrap_or_default()
+        },
+    );
     target
         .join("debug")
         .join(format!("dev-mail{}", std::env::consts::EXE_SUFFIX))
