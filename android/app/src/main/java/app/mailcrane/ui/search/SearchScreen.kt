@@ -220,25 +220,26 @@ internal fun mergeResults(
 private val NEWEST_FIRST = compareByDescending<MessageSummary> { it.date }.thenByDescending { it.id }
 
 /**
- * [shown] with [page], the next page of this device's results (#2135), each message once: a sync between two pages
- * can shift a row from one into the next. With server matches in [shown], all newest first again, as they may be
- * older than the rows before the page; without, the page follows, as the core reads it in order.
+ * This device's results [local] with [page], the next page of them (#2135), each message once: a sync between two
+ * pages can shift a row from one into the next. The page follows, as the core reads them in order.
  */
 internal fun appendPage(
-    shown: List<MessageSummary>,
+    local: List<MessageSummary>,
     page: List<MessageSummary>,
-    withServerMatches: Boolean,
 ): List<MessageSummary> {
-    val seen = shown.mapTo(HashSet()) { it.id }
-    val added = shown + page.filter { seen.add(it.id) }
-    return if (withServerMatches) added.sortedWith(NEWEST_FIRST) else added
+    val seen = local.mapTo(HashSet()) { it.id }
+    return local + page.filter { seen.add(it.id) }
 }
 
-/** This device's results read a page at a time (#2135): [read] rows from the core, [more] when the last was full. */
+/**
+ * This device's results read a page at a time (#2135): [read] rows from the core, [more] when the last was full, for
+ * a read [asked] to reach that many rows. A list that pages read further since is longer than this read.
+ */
 private class LocalRows(
     val rows: List<MessageSummary>,
     val read: Int,
     val more: Boolean,
+    val asked: Int,
 )
 
 /** This state with the query set to [query]; a changed query drops the last one's server search (#1339). */
@@ -484,13 +485,27 @@ class SearchViewModel
                     val drafts = findDrafts(query, results)
                     // The headers just stored have no text yet: they count as unsearched too.
                     val (unsearched, indexing) = unsearchedHint(query)
+                    var shorter = false
                     _state.update {
+                        shorter = false
                         when {
                             // Another folder shown while this was merged: its own search shows, not this answer
                             // for the last folder (#1390 review).
                             folder != folderId -> it
                             // Only for the query it was asked for (#808).
                             it.query.trim() != query -> it.copy(searchingServer = false)
+                            // A page was added while this read the local results (#2135): its rows stay, and the
+                            // local search reads them all again, with these server matches.
+                            localFound != null && it.resultsQuery == query && it.localRead > localFound.asked -> {
+                                shorter = true
+                                it.copy(
+                                    searchingServer = false,
+                                    serverSearched = found.asked,
+                                    serverIds = ids,
+                                    unsearched = unsearched,
+                                    indexing = indexing,
+                                )
+                            }
                             else -> {
                                 it.copy(
                                     searchingServer = false,
@@ -506,6 +521,7 @@ class SearchViewModel
                             }
                         }
                     }
+                    if (shorter) searchLocal(query)
                 }
         }
 
@@ -631,11 +647,18 @@ class SearchViewModel
             val drafts = findDrafts(query.trim(), results)
             val (unsearched, indexing) = unsearchedHint(query.trim())
             // Only if the query hasn't changed meanwhile, and no newer server search answered (it lists its own).
+            var shorter = false
             _state.update {
+                shorter = false
                 when {
                     it.query.trim() != query.trim() -> it
                     // A fresh list per answer, so identity tells a newer one even with the same ids.
                     it.serverIds !== asked && (asked.isNotEmpty() || it.serverIds.isNotEmpty()) -> it
+                    // A page was added while this read (#2135): its rows stay, and the search reads as many again.
+                    it.resultsQuery == query.trim() && it.localRead > read.asked -> {
+                        shorter = true
+                        it
+                    }
                     else ->
                         it
                             .copy(
@@ -648,6 +671,7 @@ class SearchViewModel
                             ).readLocal(read)
                 }
             }
+            if (shorter) searchLocal(query)
         }
 
         /**
@@ -722,7 +746,7 @@ class SearchViewModel
                 read += page.size
                 page.filterTo(rows) { seen.add(it.id) }
                 val more = page.size == LIMIT
-                if (!more || read >= upTo) return LocalRows(rows, read, more)
+                if (!more || read >= upTo) return LocalRows(rows, read, more, upTo)
             }
         }
 
@@ -766,6 +790,25 @@ class SearchViewModel
             nextPage(before)
         }
 
+        /**
+         * [shown] with [page] (#2135). With server matches shown, they are checked again against the local rows: one
+         * whose other copy the page holds leaves, as the local search lists one copy of each message (#1339 review),
+         * and the rest go in date order among the local rows.
+         */
+        private suspend fun withPage(
+            query: String,
+            before: SearchState,
+            shown: List<MessageSummary>,
+            page: List<MessageSummary>,
+        ): List<MessageSummary> {
+            if (before.serverIds.isEmpty()) return appendPage(shown, page)
+            val local = appendPage(shown.filter { it.id !in before.serverIds }, page)
+            val matches =
+                matchesNow(query, before.serverIds, local)
+                    ?: shown.filter { r -> r.id in before.serverIds && local.none { it.id == r.id } }
+            return mergeResults(local, matches)
+        }
+
         /** Try again after the next page of results couldn't be read (#2135). */
         fun retryMore() = nextPage(_state.value)
 
@@ -776,7 +819,7 @@ class SearchViewModel
             _state.update { it.copy(loadingMore = true, moreFailed = false) }
             viewModelScope.launch {
                 val page = pageOf(query, before.localRead)
-                val results = page?.let { appendPage(shown, it, before.serverIds.isNotEmpty()) }
+                val results = page?.let { withPage(query, before, shown, it) }
                 // A draft whose copy the page holds is listed once, as that message (#1300).
                 val drafts =
                     if (results != null && before.drafts.isNotEmpty()) findDrafts(query, results) else before.drafts

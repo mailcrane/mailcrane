@@ -192,8 +192,10 @@ pub fn can_search_server(db_path: String, folder_id: i64) -> bool {
 /// one `query`'s filters no longer keep (read with `is:unread`, say); the
 /// others show their current flags. A match that is another copy of a
 /// message in `shown_ids` (the local results) is left out too, as the local
-/// search keeps one copy of each message (#1339 review). At most 500 of
-/// each. Reads only the database.
+/// search keeps one copy of each message (#1339 review). At most 500
+/// matches; every shown id counts, up to `MAX_SHOWN_IDS`, as the app reads
+/// the local results a page at a time past 500 (#2135). Reads only the
+/// database.
 #[uniffi::export]
 pub fn search_matches_now(
     db_path: String,
@@ -206,17 +208,18 @@ pub fn search_matches_now(
     let storage = |_| failed(events::SyncErrorKind::Storage);
     let store = Store::open(&db_path).map_err(storage)?;
     let cap = usize::try_from(MAX_RESULTS).unwrap_or(usize::MAX);
-    let ids =
-        |raw: Vec<i64>| -> Vec<MessageId> { raw.into_iter().take(cap).map(MessageId).collect() };
+    let ids = |raw: Vec<i64>, cap: usize| -> Vec<MessageId> {
+        raw.into_iter().take(cap).map(MessageId).collect()
+    };
     let account = AccountId(account_id);
     let found: Vec<_> = store
-        .headers_by_ids(account, &ids(message_ids))
+        .headers_by_ids(account, &ids(message_ids, cap))
         .map_err(storage)?
         .into_iter()
         .filter(|h| server_match_keeps(&query, h))
         .collect();
     let shown = store
-        .headers_by_ids(account, &ids(shown_ids))
+        .headers_by_ids(account, &ids(shown_ids, MAX_SHOWN_IDS))
         .map_err(storage)?;
     Ok(drop_other_copies(found, &shown)
         .into_iter()
@@ -261,9 +264,10 @@ pub fn search_all_accounts(
         .collect())
 }
 
-/// Most `shown_message_ids` [`search_drafts`] reads (#1300): far more than
-/// a search lists (its local results and the server's matches), so every id
-/// shown counts, but bounded, as the app's input is.
+/// Most shown ids [`search_drafts`] and [`search_matches_now`] read (#1300,
+/// #2135): far more than a search lists (its local results, read a page at
+/// a time, and the server's matches), so every id shown counts, but
+/// bounded, as the app's input is.
 const MAX_SHOWN_IDS: usize = 10_000;
 
 /// A draft saved on this device that a search found (#1300).
@@ -455,6 +459,20 @@ mod tests {
     /// first. Dates tie in threes, so the id decides inside a date; every
     /// tenth message has a copy in a second folder, which must not change
     /// a page's size; a second account's matches mix in for every account.
+    /// Where in `shown` the other copy of `copy` is: the row with its Message-ID.
+    fn ann_first_copy_position(shown: &[i64], store: &Store, copy: i64) -> usize {
+        let key = |id: i64| {
+            store
+                .get_message_header(MessageId(id))
+                .expect("read")
+                .expect("row")
+                .details
+                .message_id_header
+        };
+        let want = key(copy);
+        shown.iter().position(|id| key(*id) == want).expect("shown")
+    }
+
     #[test]
     fn pages_of_a_search_hold_every_match_once_in_order() {
         use mailcrane_store::{Flags, NewAccount, NewFolder, NewMessageHeader, Security};
@@ -536,9 +554,10 @@ mod tests {
         }
         // Copies come after the originals, so the original (lower id) is
         // the copy each search shows.
-        for uid in (10..=1000).step_by(10) {
-            message(work, uid, &format!("a{uid}"), date(uid));
-        }
+        let copies: Vec<i64> = (10..=1000)
+            .step_by(10)
+            .map(|uid| message(work, uid, &format!("a{uid}"), date(uid)))
+            .collect();
         let mut all_rows = ann_rows.clone();
         for uid in 1..=7 {
             let d = date(uid * 150);
@@ -588,6 +607,27 @@ mod tests {
             assert!(read(200, u32::MAX).is_empty());
             assert!(read(0, 0).is_empty());
         }
+        // The server matched uid 10's other copy: its original is about the
+        // 990th row shown, past 500, and still counts (#2135).
+        let shown = page(500, 0)
+            .into_iter()
+            .chain(page(500, 500))
+            .collect::<Vec<_>>();
+        let oldest = *copies.first().expect("copies");
+        let original = ann_first_copy_position(&shown, &store, oldest);
+        assert!(original > 500, "past the first 500: {original}");
+        let matched = |shown: Vec<i64>| {
+            ids(
+                search_matches_now(path.clone(), ann.0, "paging".into(), vec![oldest], shown)
+                    .expect("matches"),
+            )
+        };
+        assert_eq!(matched(shown.clone()), Vec::<i64>::new(), "listed once");
+        assert_eq!(
+            matched(shown[..500].to_vec()),
+            vec![oldest],
+            "a copy not shown"
+        );
     }
 
     /// #2052: the count is that of the store, for the same scope as a
