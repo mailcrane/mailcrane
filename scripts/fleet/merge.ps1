@@ -320,19 +320,27 @@ $how = if ($website) { @('--squash') } else { @('--auto') }
 # With gh's own message on failure (#871): "run it by hand" hid why a run went red.
 [string[]] $mergeArgs = @('pr', 'merge', "$Pr", '--repo', $Repo) + $how + @('--match-head-commit', $head)
 $mergeOut = & $gh @mergeArgs 2>&1
+# auto-queue may have armed the PR first (#2199): "already enabled" is then no failure, provided the read below
+# finds it queued or armed on this head. Only the queue has it; --squash into website never answers so.
+$alreadyOn = $false
 if ($LASTEXITCODE -ne 0) {
     $why = (@($mergeOut | ForEach-Object { "$_".Trim() } | Where-Object { $_ }) -join ' ') -replace '\p{Cc}', ''
     if ($why.Length -gt 300) { $why = $why.Substring(0, 300) + '...' }
     if (-not $why) { $why = 'gh printed nothing.' }
-    Exit-Error "gh pr merge failed for #${Pr}: $why"
+    if (-not $website -and $why -match '(?i)auto merge is already enabled') { $alreadyOn = $true }
+    else { Exit-Error "gh pr merge failed for #${Pr}: $why" }
 }
 
 # What GitHub says now (rule 46).
-$stateQuery = 'query($o: String!, $n: String!, $p: Int!) { repository(owner: $o, name: $n) { pullRequest(number: $p) { state mergeQueueEntry { state position } autoMergeRequest { enabledAt } } } }'
+$stateQuery = 'query($o: String!, $n: String!, $p: Int!) { repository(owner: $o, name: $n) { pullRequest(number: $p) { state headRefOid mergeQueueEntry { state position } autoMergeRequest { enabledAt } } } }'
 $now = Invoke-Gh @('api', 'graphql', '-f', "query=$stateQuery", '-f', "o=$owner", '-f', "n=$name", '-F', "p=$Pr",
     '--jq', '.data.repository.pullRequest')
 if (-not $now) { Exit-Error "#$Pr's merge was requested, but its state couldn't be read; check it by hand." }
 $s = $now | ConvertFrom-Json
+# Someone else armed it, on another head: that is not this head queued (#2199).
+if ($alreadyOn -and -not "$($s.headRefOid)".Equals($head, [StringComparison]::OrdinalIgnoreCase)) {
+    Exit-Refused "the head moved: auto-merge was already on and the head is now $($s.headRefOid), not $head."
+}
 if ($s.state -eq 'MERGED') {
     Write-Output "merge: #$Pr is merged."
 } elseif ($s.mergeQueueEntry) {
