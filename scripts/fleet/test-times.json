@@ -40,7 +40,7 @@
   "owner-report.test.ps1": 2,
   "pr-body-lint.test.ps1": 7,
   "pr-mergeable.test.ps1": 5,
-  "pr-sweep.test.ps1": 60,
+  "pr-sweep.test.ps1": 68,
   "prepush.test.ps1": 4,
   "prepush-actionlint.test.ps1": 7,
   "prepush-clippy.test.ps1": 7,

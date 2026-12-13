@@ -351,7 +351,8 @@ try {
     $r = & $runReport @('-NoDisk')
     Check ($r.Code -eq 0 -and $r.Lines[-1] -eq 'disk watch skipped (-NoDisk)' -and $r.Lines[-2] -eq 'bus watch skipped (-NoBus)') "-Report -NoDisk: the last line says the disk watch was skipped (-NoDisk): $($r.Text)"
     $r = & $runReport @()
-    Check ($r.Code -eq 0 -and $r.Lines[-1] -eq 'disk watch skipped (-Json)') "-Report with a -Json fixture and no -DiskFreeGB: skipped (-Json): $($r.Text)"
+    $wantSkip = if ($env:GITHUB_ACTIONS) { 'CI' } else { '-Json' }   # the script names CI first
+    Check ($r.Code -eq 0 -and $r.Lines[-1] -eq "disk watch skipped ($wantSkip)") "-Report with a -Json fixture and no -DiskFreeGB: skipped ($wantSkip): $($r.Text)"
     $r = & $runReport @('-DiskFreeGB', '25', '-DiskStateFile', (Join-Path $dwDir 's25.json'))
     Check ($r.Text -match 'DISK LOW: 25\.0 GB free' -and $r.Text -match 'disk-sweep -Apply was started through heavy\.ps1') "-Report -DiskFreeGB 25: DISK LOW and the sweep start line: $($r.Text)"
     for ($i = 0; $i -lt 40 -and -not (Test-Path -LiteralPath $dwHeavyLog); $i++) { Start-Sleep -Milliseconds 250 }
