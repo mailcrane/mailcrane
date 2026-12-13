@@ -193,18 +193,26 @@ function Stop-HeavyJob([int] $Id, [long] $StartTicks) {
     try { return (Stop-HeavyJobProcesses $job) } finally { $job.Dispose() }
 }
 
-# Whether a recorded process is still the one recorded (ids are reused): its id is running and started
-# within 1 ms of the recorded start (WMI and Process.StartTime differ by a few ticks). A running id whose
-# start can't be read (an elevated process seen from a normal shell) counts as alive: disk-sweep keeps its
-# folder, pr-sweep doesn't flag it.
-function Test-HeavyJobAlive([int] $Id, [long] $StartTicks) {
-    if ($Id -le 0 -or $StartTicks -le 0) { return $false }
-    $p = Get-Process -Id $Id -ErrorAction SilentlyContinue
-    if (-not $p) { return $false }
-    try { $start = [long]$p.StartTime.ToUniversalTime().Ticks } catch { return $true }
-    return ([Math]::Abs($start - $StartTicks) -lt 10000)
+# Whether a start time that can't be read (a protected process seen from a normal shell) may still be a job's
+# process: only a name a job runs as. A system process that reused a dead job's pid (svchost, DSRHost) isn't one (#1887).
+function Test-HeavyJobProcessName([string] $Name) {
+    return ("$Name" -replace '(?i)\.exe$', '') -match '^(?i)(cargo|rustc|gradle\w*|java|pwsh|powershell)$'
 }
 
+# Whether a recorded process is still the one recorded (ids are reused): the record has no end
+# ($EndedTicks, its endedTicks: a record with one is never live, #1887), its id is running and started within
+# 1 ms of the recorded start (WMI and Process.StartTime differ by a few ticks), so a process that started
+# later under a reused id is another process. A running id whose start can't be read (an elevated process
+# seen from a normal shell) counts as alive only when it runs under a name a job uses
+# (Test-HeavyJobProcessName): disk-sweep keeps its folder, pr-sweep doesn't flag it.
+function Test-HeavyJobAlive([int] $Id, [long] $StartTicks, $EndedTicks = $null) {
+    if ($Id -le 0 -or $StartTicks -le 0) { return $false }
+    if ($null -ne $EndedTicks -and "$EndedTicks" -ne '') { return $false }
+    $p = Get-Process -Id $Id -ErrorAction SilentlyContinue
+    if (-not $p) { return $false }
+    try { $start = [long]$p.StartTime.ToUniversalTime().Ticks } catch { return (Test-HeavyJobProcessName $p.ProcessName) }
+    return ([Math]::Abs($start - $StartTicks) -lt 10000)
+}
 function Get-HeavyJobRecordPath([string] $LockPath, [int] $Id) { return "$LockPath.job-$Id.json" }
 
 # Every job record beside this lock file, each with its Path. Unreadable ones are skipped.
