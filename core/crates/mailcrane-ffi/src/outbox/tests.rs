@@ -1212,7 +1212,10 @@ fn jmap_recovery_holds_a_message_while_the_server_does_not_answer() {
     let left = status(&path, account).expect("status");
     assert_eq!((left.remaining, left.held), (1, 1));
     let at = left.next_attempt_at.expect("a time to look again");
-    assert!(at <= now() + outbox::HOLD_RECHECK_SECS && at >= before, "{at}");
+    assert!(
+        at <= now() + outbox::HOLD_RECHECK_SECS && at >= before,
+        "{at}"
+    );
     drop(mark);
 }
 

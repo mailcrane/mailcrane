@@ -231,10 +231,7 @@ async fn an_unanswered_query_holds_it_until_its_day_is_over() {
     j.refresh_mailboxes().await.expect("mailboxes");
     s.server.fail_email_query_with(500);
     let held = j.recover_interrupted_outbox(NOW, &nothing_in_flight).await;
-    assert!(
-        matches!(held, Err(SyncError::SearchUnanswered)),
-        "{held:?}"
-    );
+    assert!(matches!(held, Err(SyncError::SearchUnanswered)), "{held:?}");
     assert_eq!(row(&s, id).state, OutboxState::Sending);
 
     let late = NOW + GIVE_UP_AFTER_SECS;
@@ -255,7 +252,8 @@ async fn a_refused_query_queues_it_again() {
     let id = left_sending(&s, "<r1@example.org>");
     let mut j = syncer(&s).await;
     j.refresh_mailboxes().await.expect("mailboxes");
-    s.server.fail_method_with("Email/query", "unsupportedFilter");
+    s.server
+        .fail_method_with("Email/query", "unsupportedFilter");
     assert_eq!(
         j.recover_interrupted_outbox(NOW, &nothing_in_flight)
             .await
@@ -335,7 +333,12 @@ async fn an_empty_message_id_is_queued_again_without_a_query() {
 /// message is held, never sent twice.
 #[tokio::test]
 async fn a_busy_server_holds_it_rather_than_sending_it_again() {
-    for kind in ["rateLimit", "serverUnavailable", "serverFail", "serverPartialFail"] {
+    for kind in [
+        "rateLimit",
+        "serverUnavailable",
+        "serverFail",
+        "serverPartialFail",
+    ] {
         let s = setup(vec![email("e1", "mb-sent", "r1@example.org")]).await;
         let id = left_sending(&s, "<r1@example.org>");
         let mut j = syncer(&s).await;

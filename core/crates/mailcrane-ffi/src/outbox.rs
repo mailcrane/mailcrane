@@ -1076,8 +1076,14 @@ impl SyncEngine {
                 self.with_session(account, |store, session, _listener| {
                     Box::pin(async move {
                         let in_flight = |id| is_in_flight(&scope, id);
-                        outbox::recover_interrupted_except(store, session, account, now(), &in_flight)
-                            .await
+                        outbox::recover_interrupted_except(
+                            store,
+                            session,
+                            account,
+                            now(),
+                            &in_flight,
+                        )
+                        .await
                     })
                 })?
             }
