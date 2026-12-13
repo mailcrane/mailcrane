@@ -2340,11 +2340,14 @@ mod catch_up_list_tests {
 /// Asks `get` for the text of `ids`. An answer over the response cap, or a
 /// lasting failure that isn't about the account ([`is_lasting`],
 /// [`about_the_account`]), is asked for again one email at a time, for the
-/// first [`TEXT_ONE_BY_ONE`] only; an email that fails that way alone is left
-/// out, so it gets no text rather than being asked for at every run (#2139
-/// follow-up). A failure for now, or about the account, is returned. Returns
-/// the texts and how many of `ids`, from the first, were asked for: the
-/// others were not, and keep no state for a later batch.
+/// first [`TEXT_ONE_BY_ONE`] only. An email whose answer alone is over the cap
+/// is left out. One that fails alone with another lasting error is left out
+/// only when another email of the call was read, so the fault is that email's,
+/// not the server's (#2139 follow-up): otherwise that error is returned and
+/// nothing is left out. A failure for now, or about the account, is returned
+/// when nothing was asked for yet; after that the call ends with what was
+/// read. Returns the texts and how many of `ids`, from the first, were asked
+/// for: the others were not, and keep no state for a later batch.
 async fn text_bodies_with<'a, F, Fut>(
     ids: &'a [String],
     get: F,
@@ -2354,21 +2357,40 @@ where
     Fut: std::future::Future<Output = Result<Vec<mailcrane_jmap::EmailText>, JmapError>>,
 {
     let left_out = |e: &JmapError| is_lasting(e) && !about_the_account(e);
-    match get(ids).await {
-        Err(e) if left_out(&e) && ids.len() > 1 => {
-            let asked = ids.len().min(TEXT_ONE_BY_ONE);
-            let mut out = Vec::new();
-            for id in ids.get(..asked).unwrap_or_default() {
-                match get(std::slice::from_ref(id)).await {
-                    Ok(texts) => out.extend(texts),
-                    Err(e) if left_out(&e) => {}
-                    Err(e) => return Err(e),
-                }
+    let whole = match get(ids).await {
+        Ok(texts) => return Ok((texts, ids.len())),
+        Err(e) if left_out(&e) => e,
+        Err(e) => return Err(e),
+    };
+    if ids.len() == 1 {
+        // Alone, only an answer over the cap says it's this email's.
+        return match whole {
+            JmapError::TooLarge => Ok((Vec::new(), 1)),
+            other => Err(other),
+        };
+    }
+    let mut out = Vec::new();
+    let mut read_any = false;
+    let mut fault: Option<JmapError> = None;
+    let mut asked = 0;
+    for id in ids.iter().take(TEXT_ONE_BY_ONE) {
+        match get(std::slice::from_ref(id)).await {
+            Ok(texts) => {
+                out.extend(texts);
+                read_any = true;
             }
-            Ok((out, asked))
+            Err(JmapError::TooLarge) => {}
+            Err(e) if left_out(&e) => {
+                fault.get_or_insert(e);
+            }
+            Err(e) if asked == 0 => return Err(e),
+            Err(_) => break,
         }
-        Err(e) if left_out(&e) => Ok((Vec::new(), ids.len())),
-        other => other.map(|texts| (texts, ids.len())),
+        asked += 1;
+    }
+    match fault {
+        Some(e) if !read_any => Err(e),
+        _ => Ok((out, asked)),
     }
 }
 
@@ -2444,9 +2466,25 @@ mod text_tests {
             let got: Vec<&str> = texts.iter().map(|t| t.id.as_str()).collect();
             assert_eq!(got, ["e0", "e1", "e3"], "{lasting:?}");
             assert_eq!(asked, TEXT_ONE_BY_ONE);
+            // Alone, the email can't be told from the server: nothing is
+            // left out.
             let single = [String::from("e2")];
-            let (texts, asked) = text_bodies_with(&single, poisoned).await.expect("ok");
-            assert_eq!((texts.len(), asked), (0, 1));
+            assert_eq!(
+                text_bodies_with(&single, poisoned).await.err(),
+                Some(lasting.clone())
+            );
+            // A server failing every call leaves nothing out either.
+            let calls = Cell::new(0);
+            let down = |_: &[String]| {
+                calls.set(calls.get() + 1);
+                let e = lasting.clone();
+                async move { Err(e) }
+            };
+            assert_eq!(
+                text_bodies_with(&ids, down).await.err(),
+                Some(lasting.clone())
+            );
+            assert_eq!(calls.get(), 1 + TEXT_ONE_BY_ONE);
         }
         for for_now in [
             JmapError::Http(503),
@@ -2462,5 +2500,36 @@ mod text_tests {
             assert!(text_bodies_with(&ids, fails).await.is_err(), "{for_now:?}");
             assert_eq!(calls.get(), 1, "{for_now:?}");
         }
+    }
+
+    /// #2139 follow-up self-review: a failure for now among the one-by-one
+    /// calls keeps what was read before it; the rest stay unasked.
+    #[tokio::test]
+    async fn a_failure_for_now_one_by_one_keeps_what_was_read() {
+        let ids: Vec<String> = (0..6).map(|i| format!("e{i}")).collect();
+        let flaky = |ids: &[String]| {
+            let r = match ids {
+                [one] if one == "e2" => Err(JmapError::Http(503)),
+                [one] => Ok(vec![text(one)]),
+                _ => Err(JmapError::TooLarge),
+            };
+            async move { r }
+        };
+        let (texts, asked) = text_bodies_with(&ids, flaky).await.expect("ok");
+        let got: Vec<&str> = texts.iter().map(|t| t.id.as_str()).collect();
+        assert_eq!((got, asked), (vec!["e0", "e1"], 2));
+        // Failing at the first: nothing was asked, so the failure is returned.
+        let first = |ids: &[String]| {
+            let r = if ids.len() == 1 {
+                Err(JmapError::Http(503))
+            } else {
+                Err(JmapError::TooLarge)
+            };
+            async move { r }
+        };
+        assert_eq!(
+            text_bodies_with(&ids, first).await.err(),
+            Some(JmapError::Http(503))
+        );
     }
 }
