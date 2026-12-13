@@ -162,3 +162,21 @@ function Get-MemoryRow($AvailMB, [int] $HoldUnder, [int] $StopUnder, [string[]] 
     if ($actions.Count -eq 0) { $actions += 'no Gradle daemon is running: close the biggest user above or wait' }
     return "MEMORY LOW: $AvailMB MB available (under $limit); using the most: $(@($Top) -join '; '). Claude Code stops background processes when memory runs out: $($actions -join '; ') (#1971, #2066)."
 }
+
+# The open issues that may be flaky ones, by search (a plain list is newest-first and cut at its limit, and the
+# repo has more open issues than that): the reads in $Reads (extra gh arguments), merged by number. $GhCall takes the
+# gh arguments and gives stdout, or $null when gh failed. Returns { Issues; Truncated }, or $null when a read failed.
+# An empty list ("[]") is a good answer, not a failure (#1979: a nested list made [int] fail and every sweep
+# said "gh could not list the open issues").
+function Read-FlakyIssueCandidates([scriptblock] $GhCall, [string] $Repo, $Reads) {
+    $found = @{}
+    $truncated = $false
+    foreach ($q in $Reads) {
+        $raw = & $GhCall (@('issue', 'list', '--repo', $Repo, '--state', 'open', '--limit', '200', '--json', 'number,title,labels,createdAt') + @($q))
+        if ($null -eq $raw) { return $null }
+        $list = ConvertFrom-JsonList $raw
+        if ($list.Count -ge 200) { $truncated = $true }
+        foreach ($i in $list) { if ($i) { $found[[int]$i.number] = $i } }
+    }
+    return [pscustomobject]@{ Issues = @($found.Values); Truncated = $truncated }
+}
