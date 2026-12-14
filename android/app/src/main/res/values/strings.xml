@@ -436,7 +436,6 @@
     <string name="rules_edit">Edit rule</string>
     <string name="rules_save">Save</string>
     <string name="rules_cancel">Cancel</string>
-    <string name="rules_name">Name</string>
     <string name="rules_when">When a message matches</string>
     <string name="rules_match_all">All of these</string>
     <string name="rules_match_any">Any of these</string>
