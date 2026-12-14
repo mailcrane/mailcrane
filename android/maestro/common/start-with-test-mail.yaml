@@ -17,14 +17,18 @@ appId: app.mailcrane.debug
 - extendedWaitUntil:
     notVisible: "Load test mail"
     timeout: 60000
-# On Android 13+ the system's notification prompt can still cover the Inbox after
-# `notifications: deny` (#1083, seen on CI's emulator): it blocks the first tap of
-# any flow. Dismiss it when it shows; nothing happens when it doesn't.
+# On Android 13+ the system's notification prompt can still show over the Inbox after
+# `notifications: deny` (#1083). While it shows, only the prompt is on Maestro's screen
+# (CI's hierarchy has no Inbox title), so wait for the Inbox or the prompt, whichever
+# comes first, dismiss the prompt if it is the one that came, then wait for the Inbox.
 - extendedWaitUntil:
-    visible: ".*Inbox.*"
+    visible: ".*Inbox.*|Don.t allow"
     timeout: 30000
 - runFlow:
     when:
       visible: "Don.t allow"
     commands:
       - tapOn: "Don.t allow"
+- extendedWaitUntil:
+    visible: ".*Inbox.*"
+    timeout: 30000
