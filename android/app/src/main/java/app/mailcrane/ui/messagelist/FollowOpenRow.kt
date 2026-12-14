@@ -16,7 +16,10 @@ import androidx.compose.runtime.snapshotFlow
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.unit.dp
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.isActive
 
 /**
  * One item the list has laid out: its index, and where it starts and how tall it is, in pixels; [header] for a date
@@ -126,8 +129,8 @@ private val FOLLOW_STEP_MAX = 96.dp
  * shown once, and only once ([followsAgain]). Without it, the message open when the list is first composed isn't
  * followed: a conversation opens at its own start (#1383, #2324 review), and only a change of the open message
  * moves it.
- * A follow counts as done only once it has settled, so one cut short (its row left the list for a moment during a
- * reload) runs again when the row is back.
+ * A follow counts as done only once it has settled, or the user's own drag stopped it, so one cut short (its row
+ * left the list for a moment during a reload) runs again when the row is back.
  * [start] and [end] in [rowFollow] leave out the list's content padding: the space under the last row that keeps it
  * clear of the compose button (#464) is covered by the button.
  */
@@ -153,36 +156,62 @@ internal fun FollowOpenRow(
     }
     // A new open message restarts this, cancelling a scroll still running: holding J, the latest one wins.
     LaunchedEffect(openMessageIds, found) {
+        // A conversation composed before the reader had a message open (#2324 self-review): the first one it shows
+        // is where it started, not a step, so it isn't followed either.
+        if (!followAtStart && followed.isEmpty() && openMessageIds.isNotEmpty()) {
+            followed = openMessageIds.toLongArray()
+            return@LaunchedEffect
+        }
         if (!found || !followsAgain(openMessageIds, followed)) return@LaunchedEffect
         // Not laid out yet on the first frame: wait until it is.
         snapshotFlow { listState.layoutInfo.visibleItemsInfo.isNotEmpty() }.first { it }
-        run passes@{
-            repeat(FOLLOW_PASSES) {
-                val index = target ?: return@LaunchedEffect
-                val info = listState.layoutInfo
-                val follow =
-                    rowFollow(
-                        info.visibleItemsInfo.map {
-                            ListSlot(it.index, it.offset, it.size, header = it.contentType == "header")
-                        },
-                        index,
-                        info.viewportStartOffset + info.beforeContentPadding,
-                        info.viewportEndOffset - info.afterContentPadding,
-                        maxStep,
-                    )
-                when (follow) {
-                    RowFollow.Stay -> return@passes
-                    is RowFollow.By -> {
-                        val px = follow.px.toFloat()
-                        val moved = if (animate) listState.animateScrollBy(px) else listState.scrollBy(px)
-                        // At either end of the list: nothing more to scroll.
-                        if (moved == 0f) return@passes
-                    }
-                    is RowFollow.JumpTo -> listState.scrollToItem(follow.index)
-                }
-            }
+        try {
+            followPasses(listState, { target }, animate, maxStep)
+        } catch (e: CancellationException) {
+            // A drag by the user stops the scroll, not this effect (#2324 self-review): the list stays where they
+            // took it, and counts as followed. A newer open message or the row leaving the list cancels the effect
+            // itself: then it isn't done, and runs again.
+            if (!currentCoroutineContext().isActive) throw e
         }
-        // Settled: not cancelled by a newer open message or the row leaving the list.
         followed = openMessageIds.toLongArray()
     }
+}
+
+/**
+ * Scrolls until the row at [target] shows whole ([rowFollow]), the list can't scroll further, or [FOLLOW_PASSES]
+ * passes have run; then, if it still isn't laid out, goes to it (#2324 self-review), so a follow never ends with the
+ * row out of sight. Returns early, row not shown, only when [target] is gone from the list.
+ */
+private suspend fun followPasses(
+    listState: LazyListState,
+    target: () -> Int?,
+    animate: Boolean,
+    maxStep: Int,
+) {
+    repeat(FOLLOW_PASSES) {
+        val index = target() ?: return
+        val info = listState.layoutInfo
+        val follow =
+            rowFollow(
+                info.visibleItemsInfo.map {
+                    ListSlot(it.index, it.offset, it.size, header = it.contentType == "header")
+                },
+                index,
+                info.viewportStartOffset + info.beforeContentPadding,
+                info.viewportEndOffset - info.afterContentPadding,
+                maxStep,
+            )
+        when (follow) {
+            RowFollow.Stay -> return
+            is RowFollow.By -> {
+                val px = follow.px.toFloat()
+                val moved = if (animate) listState.animateScrollBy(px) else listState.scrollBy(px)
+                // At either end of the list: nothing more to scroll.
+                if (moved == 0f) return
+            }
+            is RowFollow.JumpTo -> listState.scrollToItem(follow.index)
+        }
+    }
+    val index = target() ?: return
+    if (listState.layoutInfo.visibleItemsInfo.none { it.index == index }) listState.scrollToItem(index)
 }

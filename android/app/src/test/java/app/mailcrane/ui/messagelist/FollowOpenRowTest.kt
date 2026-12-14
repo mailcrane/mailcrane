@@ -347,6 +347,30 @@ class FollowOpenRowTest {
     }
 
     @Test
+    fun aConversationComposedBeforeTheReaderOpensAMessageKeepsItsStart() {
+        // #2324 self-review: nothing open yet as the conversation composes; the reader's first message isn't a step.
+        var open by mutableStateOf(emptySet<Long>())
+        compose.setContent {
+            MailcraneTheme {
+                ConversationContent(
+                    title = "Plans",
+                    messages = messages,
+                    onBack = {},
+                    revealedFolds = setOf(2L),
+                    openMessageIds = open,
+                )
+            }
+        }
+        compose.waitForIdle()
+        compose.runOnIdle { open = setOf(30L) }
+        compose.waitForIdle()
+        row(1).assertWhole()
+        compose.runOnIdle { open = setOf(31L) }
+        compose.waitForIdle()
+        row(31).assertWhole()
+    }
+
+    @Test
     fun aMessageInsideAFoldShowsTheFold() {
         // Messages 1 to 20 shown (their headers, as no body is given) fill the screen; 21 to 40 fold into one row.
         var open by mutableStateOf(setOf(1L))
