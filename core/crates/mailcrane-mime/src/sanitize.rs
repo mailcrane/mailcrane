@@ -788,7 +788,9 @@ fn filter_attribute<'a>(
                 .then(|| Cow::Owned(format!("{mark}{filtered}")))
         }
         // A marker's number is drawn as letters in an alphabetic or Roman
-        // style, text the link check never reads (#2282): 0 to 99 spells no word.
+        // style, text the link check never reads (#2282): 0 to 99 spells at
+        // most two letters (`cu`) or `xcix`, no host name or brand. Items
+        // without a number still count up from here: no cap on list length.
         ("ol", "start") | ("li", "value") => list_number(value)
             .is_some_and(|n| (0..=99).contains(&n))
             .then_some(Cow::Borrowed(value)),
