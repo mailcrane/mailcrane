@@ -365,33 +365,45 @@ pub fn suggest_rule_values(
     .map_err(|_| RulesFailure::Storage)?;
     Ok(found
         .into_iter()
-        .map(|s| RuleValueSuggestion {
-            shown: match field {
+        .filter_map(|s| {
+            let shown = match field {
                 RuleField::Subject => shown_line(&s.value),
                 RuleField::From | RuleField::ToOrCc | RuleField::ListId => {
-                    crate::messages::display_bare(&s.value)
+                    let bare = crate::messages::display_bare(&s.value);
+                    // An address or List-Id with hidden characters would
+                    // look like the clean one but never match it: left out.
+                    if bare != s.value {
+                        return None;
+                    }
+                    bare
                 }
-            },
-            detail: shown_line(&s.name),
-            messages: s.messages,
-            value: s.value,
+            };
+            Some(RuleValueSuggestion {
+                shown,
+                detail: shown_line(&s.name),
+                messages: s.messages,
+                value: s.value,
+            })
         })
         .collect())
 }
 
 /// [`crate::messages::display_line`] without the default-ignorable
-/// characters too (zero-width and the like), for a subject or name that is
-/// shown but not compared.
+/// characters too (zero-width and the like), for text that is shown. They go
+/// before `display_line`'s length cut and the trim, so padding can't push
+/// the real text out of what's shown.
 fn shown_line(text: &str) -> String {
-    crate::messages::display_line(text)
+    let kept: String = text
         .chars()
         .filter(|&c| !crate::messages::is_default_ignorable(c))
-        .collect()
+        .collect();
+    crate::messages::display_line(&kept).trim().to_owned()
 }
 
 /// What a rule made from one message starts with (#2332). The values are
-/// as stored, for the rule to compare (the sender writes all of them); the
-/// name is only shown, so it is cleaned like any shown header.
+/// as stored, for the rule to compare (the sender writes all of them); each
+/// has a `shown_` form for the editor to show, cleaned like any shown
+/// header (#315). The name is only shown, so it is cleaned itself.
 #[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
 pub struct RulePrefill {
     pub account_id: i64,
@@ -407,6 +419,13 @@ pub struct RulePrefill {
     pub list_id: Option<String>,
     /// Without reply prefixes; `None` when nothing is left.
     pub subject: Option<String>,
+    /// `from_address` as shown: no hidden characters.
+    pub shown_from_address: Option<String>,
+    /// `list_id` as shown: no hidden characters.
+    pub shown_list_id: Option<String>,
+    /// `subject` as shown: one line, no bidi controls or zero-width
+    /// characters.
+    pub shown_subject: Option<String>,
 }
 
 /// The prefill for a rule made from message `message_id`, of whatever
@@ -419,9 +438,13 @@ pub fn rule_prefill_for_message(
     let store = open(&db_path)?;
     let found = rules::prefill_for_message(&store, mailcrane_store::MessageId(message_id))
         .map_err(|_| RulesFailure::Storage)?;
+    let bare = |v: &Option<String>| v.as_deref().map(crate::messages::display_bare);
     Ok(found.map(|p| RulePrefill {
         account_id: p.account_id.0,
         folder_id: p.folder_id.0,
+        shown_from_address: bare(&p.from_address),
+        shown_list_id: bare(&p.list_id),
+        shown_subject: p.subject.as_deref().map(shown_line),
         from_address: p.from_address,
         from_name: shown_line(&p.from_name),
         from_domain: p.from_domain,
@@ -485,15 +508,17 @@ pub fn preview_rule(
             .into_iter()
             .map(|h| {
                 let d = h.details;
-                let name = d.from_name.as_deref().map(str::trim).unwrap_or_default();
+                // Cleaned first: a name of hidden characters only falls
+                // back to the address.
+                let name = shown_line(d.from_name.as_deref().unwrap_or_default());
                 let from = if name.is_empty() {
-                    d.from_addr.as_deref().unwrap_or_default()
+                    shown_line(d.from_addr.as_deref().unwrap_or_default())
                 } else {
                     name
                 };
                 RulePreviewRow {
                     message_id: h.id.0,
-                    from: shown_line(from),
+                    from,
                     subject: shown_line(&d.subject),
                     date: d.date,
                 }
@@ -1128,17 +1153,17 @@ mod tests {
         (dir, path, a, fa, fb)
     }
 
-    struct Row {
-        name: &'static str,
-        addr: &'static str,
-        to: &'static str,
-        subject: &'static str,
+    struct Row<'a> {
+        name: &'a str,
+        addr: &'a str,
+        to: &'a str,
+        subject: &'a str,
         attach: bool,
         age_days: i64,
-        list_id: Option<&'static str>,
+        list_id: Option<&'a str>,
     }
 
-    fn store_rows(path: &str, folder: FolderId, rows: &[Row], now: i64) -> Vec<i64> {
+    fn store_rows(path: &str, folder: FolderId, rows: &[Row<'_>], now: i64) -> Vec<i64> {
         let store = Store::open(path).expect("store");
         let mut ids = Vec::new();
         for (i, r) in rows.iter().enumerate() {
@@ -1199,7 +1224,7 @@ mod tests {
         (version, counts)
     }
 
-    const ROWS: &[Row] = &[
+    const ROWS: &[Row<'static>] = &[
         Row {
             name: "Zoë",
             addr: "Zoë@Example.org",
@@ -1228,6 +1253,78 @@ mod tests {
             list_id: None,
         },
     ];
+
+    /// Review of #2339: hidden characters can't blank or fake what the
+    /// rule editor shows. Padding past the 998-character cut is dropped
+    /// first, a name of hidden characters only falls back to the address,
+    /// and an address with a hidden character is not offered as if clean.
+    #[test]
+    fn hidden_text_is_cleaned_for_showing() {
+        let (_dir, path, a, fa, _fb) = rule_db();
+        let now = now();
+        let pad = "\u{200B}".repeat(1_000);
+        let padded = format!("{pad}Invoice");
+        let rows = [
+            Row {
+                name: &pad,
+                addr: "pad@example.org",
+                to: "a@example.org",
+                subject: &padded,
+                attach: true,
+                age_days: 1,
+                list_id: None,
+            },
+            Row {
+                name: "Bob",
+                addr: "bo\u{200B}b@example.com",
+                to: "a@example.org",
+                subject: "Re: \u{202E}fdp.exe",
+                attach: false,
+                age_days: 2,
+                list_id: Some("li\u{200B}st.example.org"),
+            },
+        ];
+        let ids = store_rows(&path, fa, &rows, now);
+        let mut rule = input("");
+        rule.actions.clear();
+        rule.conditions = vec![RuleConditionInfo::HasAttachment];
+        let got = preview_rule(path.clone(), rule, fa.0, 10).expect("preview");
+        assert_eq!(got.sample[0].subject, "Invoice");
+        assert_eq!(got.sample[0].from, "pad@example.org");
+        let p = rule_prefill_for_message(path.clone(), ids[0])
+            .expect("prefill")
+            .expect("found");
+        assert_eq!(p.from_name, "");
+        assert_eq!(p.shown_subject.as_deref(), Some("Invoice"));
+        let got = suggest_rule_values(path.clone(), Some(a.0), RuleField::From, "pad".into(), 10)
+            .expect("from");
+        assert_eq!(got[0].detail, "");
+
+        let got = suggest_rule_values(path.clone(), Some(a.0), RuleField::From, "b".into(), 10)
+            .expect("from");
+        assert!(
+            got.iter()
+                .all(|s| !s.value.contains('\u{200B}') && s.shown == s.value),
+            "{got:?}"
+        );
+        let got = suggest_rule_values(
+            path.clone(),
+            Some(a.0),
+            RuleField::ListId,
+            String::new(),
+            10,
+        )
+        .expect("list");
+        assert!(got.is_empty(), "{got:?}");
+        let p = rule_prefill_for_message(path.clone(), ids[1])
+            .expect("prefill")
+            .expect("found");
+        assert_eq!(p.from_address.as_deref(), Some("bo\u{200B}b@example.com"));
+        assert_eq!(p.shown_from_address.as_deref(), Some("bob@example.com"));
+        assert_eq!(p.shown_list_id.as_deref(), Some("list.example.org"));
+        assert_eq!(p.subject.as_deref(), Some("\u{202E}fdp.exe"));
+        assert_eq!(p.shown_subject.as_deref(), Some("fdp.exe"));
+    }
 
     /// #2332: the three calls give what the fixture holds, and write
     /// nothing.
@@ -1314,6 +1411,9 @@ mod tests {
                 from_domain: Some("@example.org".into()),
                 list_id: Some("news.example.org".into()),
                 subject: Some("Weekly report".into()),
+                shown_from_address: Some("zoe@example.org".into()),
+                shown_list_id: Some("news.example.org".into()),
+                shown_subject: Some("Weekly report".into()),
             }
         );
         let bob = rule_prefill_for_message(path.clone(), ids[2])

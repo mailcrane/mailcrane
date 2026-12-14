@@ -8,7 +8,7 @@
 
 use super::domain_of;
 use crate::contacts::fold;
-use crate::threading::{normalize_subject, strip_reply_prefixes};
+use crate::threading::strip_reply_prefixes;
 use mailcrane_store::{AccountId, Store, StoreError};
 use std::collections::{HashMap, HashSet};
 
@@ -242,9 +242,11 @@ fn list_ids(
     Ok(out)
 }
 
-/// Subjects of the newest 2,000 messages, grouped as threading compares
-/// them; each shown as its newest message's subject without reply
-/// prefixes. With an empty prefix, only those seen on 2 or more messages.
+/// Subjects of the newest 2,000 messages without reply prefixes, grouped as
+/// the rule engine compares them (case and accents folded, whitespace kept),
+/// so a rule with the offered value matches every message counted; each
+/// offered as its newest message's subject. With an empty prefix, only
+/// those seen on 2 or more messages.
 fn subjects(
     store: &Store,
     account: Option<AccountId>,
@@ -255,7 +257,8 @@ fn subjects(
     let mut groups: Vec<ValueSuggestion> = Vec::new();
     // Newest first, so a group's first row is its newest.
     for (subject, date) in store.rule_recent_subjects(account, SUBJECT_SCAN)? {
-        let (key, _) = normalize_subject(&subject);
+        let stripped = strip_reply_prefixes(&subject);
+        let key = fold(stripped);
         if key.is_empty() {
             continue;
         }
@@ -265,7 +268,7 @@ fn subjects(
         }
         at.insert(key, groups.len());
         groups.push(ValueSuggestion {
-            value: strip_reply_prefixes(&subject).to_owned(),
+            value: stripped.to_owned(),
             name: String::new(),
             messages: 1,
             newest: date,
@@ -347,10 +350,21 @@ mod tests {
     }
 
     fn add(store: &Store, folder: FolderId, uid: u32, m: &Msg<'_>) {
+        add_as(
+            store,
+            folder,
+            uid,
+            m,
+            &format!("m{uid}.{}@example.net", folder.0),
+        );
+    }
+
+    /// [`add`] with the Message-ID given, for copies of one message.
+    fn add_as(store: &Store, folder: FolderId, uid: u32, m: &Msg<'_>, message_id: &str) {
         let h = NewMessageHeader {
             folder_id: folder,
             uid,
-            message_id_header: Some(format!("m{uid}.{}@example.net", folder.0)),
+            message_id_header: Some(message_id.to_owned()),
             in_reply_to: None,
             references_json: "[]".into(),
             thread_id: None,
@@ -513,10 +527,118 @@ mod tests {
         let (store, a, _) = fixture();
         // Empty prefix: only subjects seen on 2 or more messages.
         let got = suggest_values(&store, Some(a), SuggestField::Subject, "", 50).expect("ok");
-        assert_eq!(values(&got), [("Weekly report", 3)]);
+        // Whitespace counts, as the engine compares it: the two-space
+        // subject is a group of its own.
+        assert_eq!(values(&got), [("Weekly report", 2)]);
         let got =
             suggest_values(&store, Some(a), SuggestField::Subject, "invoice", 50).expect("ok");
         assert_eq!(values(&got), [("Invoice 12", 1), ("Invoice 13", 1)]);
+    }
+
+    /// Review of #2339: a subject suggestion counts what a rule with its
+    /// value matches, whatever the case, accents and spacing.
+    #[test]
+    fn a_subject_counts_what_its_rule_matches() {
+        let store = Store::open_in_memory().expect("store");
+        let a = account(&store, "me@example.org");
+        let f = folder(&store, a);
+        let rows = [
+            msg("A", "a@example.org", "Résumé  weekly", 9),
+            msg("A", "a@example.org", "Re: RESUME  weekly", 8),
+            msg("A", "a@example.org", "résumé weekly", 7),
+            msg("A", "a@example.org", "Fwd: Résumé weekly", 6),
+            msg("A", "a@example.org", "Résumé\tweekly", 5),
+        ];
+        for (i, m) in rows.iter().enumerate() {
+            add(&store, f, u32::try_from(i).expect("uid") + 1, m);
+        }
+        let got = suggest_values(&store, Some(a), SuggestField::Subject, "weekly", 50).expect("ok");
+        assert_eq!(
+            values(&got),
+            [
+                ("Résumé  weekly", 2),
+                ("résumé weekly", 2),
+                ("Résumé\tweekly", 1)
+            ]
+        );
+        for s in &got {
+            let rule = crate::rules::NewRule {
+                account_id: None,
+                name: String::new(),
+                enabled: true,
+                match_all: true,
+                stop_processing: false,
+                conditions: vec![mailcrane_store::RuleCondition::Subject(s.value.clone())],
+                actions: Vec::new(),
+            };
+            let p = crate::rules::preview(&store, &rule, f, 100, 0).expect("preview");
+            assert_eq!(p.matched, s.messages, "{:?}", s.value);
+        }
+    }
+
+    /// Review of #2339: a message stored in two folders (Gmail's label and
+    /// All Mail) counts once; another message reusing its Message-ID with
+    /// another date counts too.
+    #[test]
+    fn copies_of_one_message_count_once() {
+        let store = Store::open_in_memory().expect("store");
+        let a = account(&store, "me@example.org");
+        let inbox = folder(&store, a);
+        let all = store
+            .upsert_folder(&NewFolder {
+                account_id: a,
+                remote_name: "[Gmail]/All Mail".into(),
+                display_name: "All Mail".into(),
+                delimiter: Some("/".into()),
+                role: None,
+                uidvalidity: None,
+                uidnext: None,
+                highestmodseq: None,
+                is_subscribed: true,
+                selectable: true,
+                virtual_role: None,
+            })
+            .expect("folder");
+        let mut news = msg("N", "news@example.org", "Hello", 10);
+        news.list_id = Some("news.example.org");
+        add_as(&store, inbox, 1, &news, "one@example.net");
+        add_as(&store, all, 1, &news, "one@example.net");
+        let mut other = msg("N", "news@example.org", "Hello", 11);
+        other.list_id = Some("news.example.org");
+        add_as(&store, all, 2, &other, "one@example.net");
+        let from = suggest_values(&store, Some(a), SuggestField::From, "news", 50).expect("ok");
+        assert_eq!(
+            values(&from),
+            [("news@example.org", 2), ("@example.org", 2)]
+        );
+        let lists = suggest_values(&store, Some(a), SuggestField::ListId, "", 50).expect("ok");
+        assert_eq!(values(&lists), [("news.example.org", 2)]);
+        // Two messages, not three: still a recurring subject.
+        let subjects = suggest_values(&store, Some(a), SuggestField::Subject, "", 50).expect("ok");
+        assert_eq!(values(&subjects), [("Hello", 2)]);
+        // One message in two folders is not recurring.
+        let store = Store::open_in_memory().expect("store");
+        let a = account(&store, "me@example.org");
+        let inbox = folder(&store, a);
+        let all = store
+            .upsert_folder(&NewFolder {
+                account_id: a,
+                remote_name: "[Gmail]/All Mail".into(),
+                display_name: "All Mail".into(),
+                delimiter: Some("/".into()),
+                role: None,
+                uidvalidity: None,
+                uidnext: None,
+                highestmodseq: None,
+                is_subscribed: true,
+                selectable: true,
+                virtual_role: None,
+            })
+            .expect("folder");
+        add_as(&store, inbox, 1, &news, "one@example.net");
+        add_as(&store, all, 1, &news, "one@example.net");
+        let subjects = suggest_values(&store, Some(a), SuggestField::Subject, "", 50).expect("ok");
+        assert!(subjects.is_empty(), "{:?}", values(&subjects));
     }
 
     #[test]
@@ -533,7 +655,7 @@ mod tests {
             msg("A", "a@example.org", &long, 5),
             msg("A", "a@example.org", &long, 4),
             msg("A", "a@example.org", "Re: \u{202E}fdp.exe  ש\u{200B}לום", 3),
-            msg("A", "a@example.org", "\u{202E}fdp.exe ש\u{200B}לום", 2),
+            msg("A", "a@example.org", "\u{202E}fdp.exe  ש\u{200B}לום", 2),
         ];
         for (i, m) in rows.iter().enumerate() {
             add(&store, f, u32::try_from(i).expect("uid") + 1, m);

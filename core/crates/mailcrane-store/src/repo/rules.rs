@@ -53,6 +53,18 @@ pub struct NewRule {
     pub actions: Vec<RuleAction>,
 }
 
+/// The stored mail the rule suggestions count (#2332): not hidden, not
+/// flagged `\Deleted`, of account `?1` or every account when it is NULL,
+/// one row per message. Copies (Gmail's one row per label and All Mail, or a
+/// message copied to another folder) are rows of one account with the same
+/// Message-ID, date and size, as `messages::one_copy_each` defines them;
+/// only the row with `copy_rank = 1` counts.
+const ONE_COPY: &str = "WITH c AS (SELECT m.id, m.from_addr, m.from_name, m.list_id, \
+    m.subject, m.date, ROW_NUMBER() OVER (PARTITION BY f.account_id, m.message_id_header, \
+    CASE WHEN m.message_id_header IS NULL THEN m.id END, m.date, m.size ORDER BY m.id) \
+    AS copy_rank FROM messages m JOIN folders f ON f.id = m.folder_id \
+    WHERE m.hidden = 0 AND m.deleted = 0 AND (?1 IS NULL OR f.account_id = ?1))";
+
 /// A value stored mail holds, with how often and how recently (#2332): a
 /// sender address or a List-Id, for the rule editor's suggestions.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -61,7 +73,7 @@ pub struct RuleValueStat {
     pub value: String,
     /// The sender's display name on the newest message; `None` for a List-Id.
     pub name: Option<String>,
-    /// Messages holding it.
+    /// Messages holding it, each copy of a message counted once.
     pub messages: u32,
     /// The newest of their dates (Unix seconds).
     pub newest: i64,
@@ -453,10 +465,10 @@ impl Store {
         // SQLite: with one max() aggregate, the bare `from_name` comes from
         // the row holding the maximum (the newest message).
         self.value_stats(
-            "SELECT lower(m.from_addr) AS v, COUNT(*), max(m.date), m.from_name \
-             FROM messages m JOIN folders f ON f.id = m.folder_id \
-             WHERE m.hidden = 0 AND m.deleted = 0 AND m.from_addr IS NOT NULL \
-             AND (?1 IS NULL OR f.account_id = ?1) GROUP BY v",
+            &format!(
+                "{ONE_COPY} SELECT lower(c.from_addr) AS v, COUNT(*), max(c.date), c.from_name \
+                 FROM c WHERE c.copy_rank = 1 AND c.from_addr IS NOT NULL GROUP BY v"
+            ),
             account,
         )
     }
@@ -468,10 +480,10 @@ impl Store {
         account: Option<AccountId>,
     ) -> Result<Vec<RuleValueStat>, StoreError> {
         self.value_stats(
-            "SELECT m.list_id AS v, COUNT(*), max(m.date), NULL \
-             FROM messages m JOIN folders f ON f.id = m.folder_id \
-             WHERE m.hidden = 0 AND m.deleted = 0 AND m.list_id IS NOT NULL \
-             AND (?1 IS NULL OR f.account_id = ?1) GROUP BY v",
+            &format!(
+                "{ONE_COPY} SELECT c.list_id AS v, COUNT(*), max(c.date), NULL \
+                 FROM c WHERE c.copy_rank = 1 AND c.list_id IS NOT NULL GROUP BY v"
+            ),
             account,
         )
     }
@@ -505,11 +517,10 @@ impl Store {
         account: Option<AccountId>,
         limit: u32,
     ) -> Result<Vec<(String, i64)>, StoreError> {
-        let mut stmt = self.conn.prepare_cached(
-            "SELECT m.subject, m.date FROM messages m JOIN folders f ON f.id = m.folder_id \
-             WHERE m.hidden = 0 AND m.deleted = 0 AND (?1 IS NULL OR f.account_id = ?1) \
-             ORDER BY m.date DESC, m.id DESC LIMIT ?2",
-        )?;
+        let mut stmt = self.conn.prepare_cached(&format!(
+            "{ONE_COPY} SELECT c.subject, c.date FROM c WHERE c.copy_rank = 1 \
+             ORDER BY c.date DESC, c.id DESC LIMIT ?2"
+        ))?;
         let rows = stmt.query_map(params![account.map(|a| a.0), limit], |r| {
             Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?))
         })?;
