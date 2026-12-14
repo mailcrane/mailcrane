@@ -165,6 +165,8 @@ Check ((@(RefsProblems "Refs mailcrane/mailcrane#12") -join '|') -match 'Part of
 Check ((RefsProblems "Refs #12`r`nCloses #3`r`n").Count -eq 0) 'CRLF'
 Check ((RefsProblems "``````text`nCloses #12`n``````").Count -eq 1) 'a Closes only in a code block names no issue'
 Check ((@(RefsProblems 'Refs #12 <script>x</script>') -join '|') -notmatch 'script') 'no body text is echoed'
+Check ((@(RefsProblems "Refs #1`nRefs #2") -join '|') -match 'for each') 'two Refs: the hint covers each'
+Check (@(Get-BodyProblems -Body '' -Repo $repo -BugIssues @() -SelfReviewExempt $true -SelfReviewPattern $pattern -SelfCheckExempt $true).Count -eq 1) 'an empty exempt body gets only the no-issue problem (docs-only PRs need an issue line too)'
 # The lint and merge.ps1 agree on every body of issue-refs.test.ps1's table.
 . (Join-Path $PSScriptRoot 'issue-refs.ps1')
 foreach ($b in @('Closes #12.', 'fixes: #3', 'Part of #748, remaining: the Android half.', 'Part of #579, item 3', 'No issue: a docs note.',
