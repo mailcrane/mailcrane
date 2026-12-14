@@ -164,7 +164,10 @@ fn a_failed_catch_up_still_threads_new_mail() {
         .list_messages(inbox, 10, 0)
         .expect("list");
     assert_eq!(inbox_rows.len(), 1, "n1 stored");
-    assert!(inbox_rows.iter().all(|m| m.details.thread_id.is_some()), "threaded");
+    assert!(
+        inbox_rows.iter().all(|m| m.details.thread_id.is_some()),
+        "threaded"
+    );
     assert_eq!(subjects_listed(&path_text, inbox), ["Subject n1"]);
     let seen = listener.seen();
     assert_eq!(seen.last(), Some(&1), "announced once threaded: {seen:?}");
@@ -194,15 +197,41 @@ fn a_failed_imap_sync_still_threads_stored_headers() {
     let (_lease, engine, db, inbox) = imap_engine_with(&dir, &imap, listener.clone());
     assert_eq!(db, path);
     listener.watch(inbox);
+    // A rule on new inbox mail (#1930 self-review): it runs before the
+    // stored headers are shown, although the sync failed.
+    crate::rules::save_rule(
+        path.clone(),
+        None,
+        crate::rules::RuleInput {
+            account_id: None,
+            name: "Read 60".into(),
+            enabled: true,
+            match_all: true,
+            stop_processing: false,
+            conditions: vec![crate::rules::RuleConditionInfo::Subject {
+                text: "Message 60".into(),
+            }],
+            actions: vec![crate::rules::RuleActionInfo::MarkRead],
+        },
+    )
+    .expect("rule");
 
-    assert!(engine.sync_folder(inbox.0).is_err(), "the second batch drops");
+    assert!(
+        engine.sync_folder(inbox.0).is_err(),
+        "the second batch drops"
+    );
 
-    let stored = Store::open(&path)
+    let rows = Store::open(&path)
         .expect("store")
         .list_messages(inbox, 1000, 0)
-        .expect("list")
-        .len();
-    assert_eq!(stored, 50, "the first batch is kept");
+        .expect("list");
+    assert_eq!(rows.len(), 50, "the first batch is kept");
+    let read: Vec<_> = rows
+        .iter()
+        .filter(|m| m.details.flags.seen)
+        .map(|m| m.details.subject.as_str())
+        .collect();
+    assert_eq!(read, ["Message 60"], "the rule ran");
     assert_eq!(threaded(&path, inbox), 50, "all threaded");
     assert_eq!(subjects_listed(&path, inbox).len(), 50);
     let seen = listener.seen();

@@ -1375,18 +1375,17 @@ impl SyncEngine {
             }
             // Rules on new inbox mail (M4-09), then their actions go out in
             // this session. A failure only leaves them for the next sync.
-            if result.is_ok() {
-                let now = self.now();
-                if mailcrane_core::rules::apply_new(&store, account, now, &listener).is_ok() {
-                    let _ = mailcrane_core::actions::replay(
-                        &store,
-                        &mut session,
-                        &listener,
-                        account,
-                        now,
-                    )
-                    .await;
-                }
+            // The rules run even when the job failed (#1930 self-review):
+            // the headers it stored are threaded and shown below, so a rule
+            // moving one out of the inbox must have run first. Only the
+            // replay needs the session the failure may have broken; the
+            // actions stay queued for the next sync.
+            let now = self.now();
+            let ruled = mailcrane_core::rules::apply_new(&store, account, now, &listener).is_ok();
+            if result.is_ok() && ruled {
+                let _ =
+                    mailcrane_core::actions::replay(&store, &mut session, &listener, account, now)
+                        .await;
             }
             session.logout().await;
             // New headers join their conversations (M4-02), announced once
