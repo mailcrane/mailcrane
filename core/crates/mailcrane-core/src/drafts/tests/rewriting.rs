@@ -276,8 +276,8 @@ fn the_upload_hash_ignores_what_servers_change() {
     let same = [
         // Bare LF line ends, in the headers and the body.
         BASE.replace("\r\n", "\n"),
-        // Headers added by the server (D), and a Bcc it keeps or strips.
-        format!("Received: from a.example.net by b.example.net; Mon, 14 Dec 2026\r\n X\r\nX-Server-Seen: yes\r\nBcc: dan@example.com\r\n{BASE}"),
+        // Headers added by the server (D).
+        format!("Received: from a.example.net by b.example.net; Mon, 14 Dec 2026\r\n X\r\nX-Server-Seen: yes\r\n{BASE}"),
         // Date rewritten.
         BASE.replace("Mon, 14 Dec 2026 09:00:00 +0000", "Thu, 01 Jan 2026 00:00:00 +0000"),
         // Folded anew, with a tab.
@@ -318,6 +318,8 @@ fn the_upload_hash_follows_what_the_user_wrote() {
         BASE.replace("text/plain", "text/html"),
         BASE.replace("MIME-Version", "X-Priority: 1 (Highest)\r\nMIME-Version"),
         BASE.replace("<base2227@", "<other@"),
+        // A Bcc: the builder never writes one, so it's another client's.
+        format!("Bcc: dan@example.com\r\n{BASE}"),
     ];
     for copy in other {
         assert!(hash(&copy).is_some(), "{copy}");
@@ -342,6 +344,22 @@ fn a_malformed_copy_has_no_matching_hash() {
     assert!(hash(" folded\r\n\tagain\r\n\r\n\r\n\n\r").is_some());
     assert!(hash("\n").is_some());
     assert!(upload_hash(&[0xff, b':', 0xfe, b'\n', b'\n', 0x80]).is_some());
+}
+
+/// A floor recorded before #2227 holds the SHA-256 of the copy's bytes:
+/// that copy is still taken as ours, a rewritten one only by its new hash.
+#[test]
+fn a_hash_recorded_by_an_older_build_still_matches() {
+    let raw = BASE.as_bytes();
+    let whole = aws_lc_rs::digest::digest(&aws_lc_rs::digest::SHA256, raw);
+    let old = <[u8; 32]>::try_from(whole.as_ref()).expect("32 bytes");
+    assert!(is_ours(raw, &[old]));
+    assert!(!is_ours(
+        BASE.replace("See you.", "See you!").as_bytes(),
+        &[old]
+    ));
+    assert!(is_ours(raw, &[hash(BASE).expect("hash")]));
+    assert!(!is_ours(raw, &[]));
 }
 
 /// The fixtures: the copy as sent and as a rewriting server stores it, its

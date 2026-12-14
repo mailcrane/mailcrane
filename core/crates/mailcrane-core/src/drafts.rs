@@ -687,12 +687,14 @@ async fn remove_copies(
 
 /// The headers of a draft copy that [`upload_hash`] reads, in the order it
 /// reads them (#2227): those [`message_bytes`] writes whose value is what
-/// the user wrote. Names compare ignoring case (RFC 5322 §1.2.2).
-const HASHED_HEADERS: [&str; 13] = [
+/// the user wrote, and `Bcc`, which it never writes: a copy that has one
+/// is another client's. Names compare ignoring case (RFC 5322 §1.2.2).
+const HASHED_HEADERS: [&str; 14] = [
     "from",
     "reply-to",
     "to",
     "cc",
+    "bcc",
     "subject",
     "message-id",
     "in-reply-to",
@@ -824,8 +826,8 @@ fn without_boundary(value: &[u8]) -> Vec<u8> {
 /// (#2205 review): another client's copy under the same Message-ID with
 /// other content never matches, so it isn't taken as this install's and
 /// stays a conflict copy. One the server stored with headers added or
-/// rewritten still matches (#2227, see [`upload_hash`]). True with them when the server refused to send one of the copies, which
-/// is then not among them.
+/// rewritten still matches (#2227, see [`upload_hash`]). True with them when the
+/// server refused to send one of the copies, which is then not among them.
 async fn sent_here(
     session: &mut Session,
     uids: impl IntoIterator<Item = u32>,
@@ -850,11 +852,20 @@ async fn sent_here(
             }
             Err(error) => return Err(error.into()),
         };
-        if upload_hash(&raw).is_some_and(|h| hashes.contains(&h)) {
+        if is_ours(&raw, hashes) {
             out.insert(uid);
         }
     }
     Ok((out, unread))
+}
+
+/// Whether `raw` is a copy one of `hashes` was recorded for: its
+/// [`upload_hash`], or the SHA-256 of its bytes as a floor recorded before
+/// #2227 holds it, so a draft uploaded by an older build is still known.
+fn is_ours(raw: &[u8], hashes: &[[u8; 32]]) -> bool {
+    let whole = aws_lc_rs::digest::digest(&aws_lc_rs::digest::SHA256, raw);
+    upload_hash(raw).is_some_and(|h| hashes.contains(&h))
+        || <[u8; 32]>::try_from(whole.as_ref()).is_ok_and(|h| hashes.contains(&h))
 }
 
 /// Puts off `draft`'s next upload after `error`. A draft is never dropped:
