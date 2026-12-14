@@ -1,6 +1,10 @@
 package app.mailcrane.ui.folders
 
+import app.mailcrane.core.FolderRole
+import app.mailcrane.core.FolderSummary
 import app.mailcrane.settings.AfterMoveAction
+import app.mailcrane.ui.compose.DraftRequest
+import kotlinx.coroutines.runBlocking
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNull
 import org.junit.Test
@@ -113,5 +117,174 @@ class AfterMoveTest {
         assertEquals(30L, messageAtStep(left, shown = 99, opened = 20, delta = 1, neighbours = of20))
         // No follow: only the message itself goes.
         assertEquals(listOf(10L, 30L), withoutLeft(order, opened = 20, acted = 20))
+    }
+
+    // #1317: J/K from a message opened in a conversation. Thread order 11..15 as the conversation shows it, a
+    // folder list 1..5 that shares nothing with it; conversation 9 in folder 1.
+    private val thread = listOf(11L, 12L, 13L, 14L, 15L)
+    private val folder = listOf(1L, 2L, 3L, 4L, 5L)
+
+    private fun inThread(
+        open: Long,
+        delta: Int,
+        threadOrder: List<Long> = thread,
+        shown: Long = open,
+        openThreadId: Long? = 9,
+        neighbours: Neighbours? = neighboursIn(thread, open),
+    ): Step? =
+        stepTarget(
+            StepPosition(shown, open, OpenedFrom.THREAD, openThreadId, folderId = 1),
+            origin = Origin(1, 9, thread),
+            neighbours = neighbours,
+            listOrder = folder,
+            threadOrder = threadOrder,
+            delta = delta,
+        )
+
+    @Test
+    fun jAndKStepThroughTheConversationItWasOpenedFrom() {
+        assertEquals(Step(13, OpenedFrom.THREAD), inThread(open = 12, delta = 1))
+        assertEquals(Step(11, OpenedFrom.THREAD), inThread(open = 12, delta = -1))
+    }
+
+    @Test
+    fun atEitherEndOfTheConversationNothingOpens() {
+        assertNull(inThread(open = 15, delta = 1))
+        assertNull(inThread(open = 11, delta = -1))
+        // A one-message conversation: neither key opens anything.
+        val one = listOf(11L)
+        assertNull(inThread(open = 11, delta = 1, threadOrder = one, neighbours = neighboursIn(one, 11)))
+        assertNull(inThread(open = 11, delta = -1, threadOrder = one, neighbours = neighboursIn(one, 11)))
+    }
+
+    @Test
+    fun aStepInTheConversationKeepsItAsTheOrigin() {
+        // The next J still steps in the conversation, and Back returns to it: the step counts as from the thread.
+        val step = inThread(open = 12, delta = 1)!!
+        assertEquals(OpenedFrom.THREAD, step.from)
+        val origin =
+            originOf(step.messageId, step.from, folderId = 1, threadId = 9, listOrder = folder, threadOrder = thread)
+        assertEquals(Origin(1, 9, thread), origin)
+        assertEquals(Step(14, OpenedFrom.THREAD), inThread(open = 13, delta = 1))
+    }
+
+    @Test
+    fun aReplyArrivingWhileOpenIsReachedFromTheOldLast() {
+        assertEquals(Step(16, OpenedFrom.THREAD), inThread(open = 15, delta = 1, threadOrder = thread + 16L))
+    }
+
+    @Test
+    fun aMessageMovedOutOfTheConversationStepsToItsRememberedNeighbours() {
+        // Archived from the reader and followed to its copy 99: neither is in the conversation any more.
+        val now = listOf(11L, 13L, 14L, 15L)
+        assertEquals(Step(13, OpenedFrom.THREAD), inThread(open = 12, shown = 99, delta = 1, threadOrder = now))
+        assertEquals(Step(11, OpenedFrom.THREAD), inThread(open = 12, shown = 99, delta = -1, threadOrder = now))
+        // With the remembered neighbour gone too, nothing opens: never the conversation's first, never a folder row.
+        assertNull(inThread(open = 12, shown = 99, delta = 1, threadOrder = listOf(11L, 14L)))
+        assertNull(inThread(open = 12, shown = 99, delta = 1, threadOrder = listOf(11L, 14L), neighbours = null))
+    }
+
+    @Test
+    fun aConversationSpanningFoldersStepsThroughEveryCopyItShows() {
+        // Inbox 11, Sent 50, Inbox 13: the Sent copy is a step like any other.
+        val mixed = listOf(11L, 50L, 13L)
+        assertEquals(
+            Step(50, OpenedFrom.THREAD),
+            inThread(open = 11, delta = 1, threadOrder = mixed, neighbours = neighboursIn(mixed, 11)),
+        )
+    }
+
+    @Test
+    fun withItsConversationClosedJAndKTakeTheFolderList() {
+        // Side by side, the conversation closed and the message stayed open: the folder list, from its first.
+        assertEquals(Step(1, OpenedFrom.LIST), inThread(open = 12, delta = 1, openThreadId = null))
+        // Another conversation open now: not this one's order either.
+        assertEquals(Step(1, OpenedFrom.LIST), inThread(open = 12, delta = 1, openThreadId = 8))
+    }
+
+    @Test
+    fun fromTheFolderListJAndKAreUnchanged() {
+        val origin = Origin(1, null, folder)
+        val of3 = neighboursIn(folder, 3)
+        val position = StepPosition(3, 3, OpenedFrom.LIST, openThreadId = 9, folderId = 1)
+        assertEquals(Step(4, OpenedFrom.LIST), stepTarget(position, origin, of3, folder, thread, 1))
+        assertEquals(Step(2, OpenedFrom.LIST), stepTarget(position, origin, of3, folder, thread, -1))
+        assertNull(stepTarget(position.copy(shown = 5, opened = 5), origin, neighboursIn(folder, 5), folder, thread, 1))
+        // Nothing open: the first, as before.
+        val none = StepPosition(null, null, OpenedFrom.LIST, openThreadId = null, folderId = 1)
+        assertEquals(Step(1, OpenedFrom.LIST), stepTarget(none, null, null, folder, thread, 1))
+    }
+
+    @Test
+    fun fromSearchJAndKDoNothingUnlessTheListShowsTheHit() {
+        // The folder's first message used to open, unrelated to the search.
+        val position = StepPosition(12, 12, OpenedFrom.SEARCH, openThreadId = null, folderId = 1)
+        assertNull(stepTarget(position, null, null, folder, thread, 1))
+        assertNull(stepTarget(position, null, null, folder, thread, -1))
+        // A hit the folder list shows (search closed, the message still open beside the list): from its row.
+        val inList = StepPosition(3, 3, OpenedFrom.SEARCH, openThreadId = null, folderId = 1)
+        assertEquals(Step(4, OpenedFrom.LIST), stepTarget(inList, null, null, folder, thread, 1))
+        assertEquals(Step(2, OpenedFrom.LIST), stepTarget(inList, null, null, folder, thread, -1))
+    }
+
+    @Test
+    fun fromAConversationWithNoOriginYetJAndKStillStayInIt() {
+        // No folder selected when it opened, so no origin: the open conversation still decides, never a folder row.
+        val position = StepPosition(12, 12, OpenedFrom.THREAD, openThreadId = 9, folderId = null)
+        assertEquals(Step(13, OpenedFrom.THREAD), stepTarget(position, null, null, folder, thread, 1))
+        assertNull(stepTarget(position.copy(shown = 99, opened = 98), null, null, folder, thread, 1))
+    }
+
+    @Test
+    fun aStepOntoAConversationsDraftOpensItInComposeAndJGoesOnPastIt() {
+        // #1317 review: Inbox 11, the user's Drafts copy 12 of a reply, Inbox 13. J from 11 goes through the
+        // lookup a tap goes through, so the draft opens in compose, not only read-only on the message screen.
+        val step =
+            inThread(
+                open = 11,
+                delta = 1,
+                threadOrder = draftThread,
+                neighbours = neighboursIn(draftThread, 11),
+            )!!
+        assertEquals(Step(12, OpenedFrom.THREAD), step)
+        val (shown, edited) = landing(step)
+        assertEquals(listOf(step), shown)
+        assertEquals(listOf(DraftRequest(messageId = 12)), edited)
+        // The draft is the open message now, so the next J reaches 13 instead of the draft again.
+        val after =
+            inThread(open = 12, delta = 1, threadOrder = draftThread, neighbours = neighboursIn(draftThread, 12))
+        assertEquals(Step(13, OpenedFrom.THREAD), after)
+        // A message that isn't a draft opens to read only.
+        assertEquals(listOf(Step(13, OpenedFrom.THREAD)) to emptyList<DraftRequest>(), landing(after!!))
+    }
+
+    @Test
+    fun aStepWhoseScreenChangedDuringTheLookupOpensNothing() {
+        assertEquals(
+            emptyList<Step>() to emptyList<DraftRequest>(),
+            landing(Step(12, OpenedFrom.THREAD), applies = false),
+        )
+    }
+
+    private val draftThread = listOf(11L, 12L, 13L)
+
+    /** What a J/K step in [draftThread] shows and edits, looked up as a tap is (12 is the draft). */
+    private fun landing(
+        step: Step,
+        applies: Boolean = true,
+    ): Pair<List<Step>, List<DraftRequest>> {
+        val inbox = FolderSummary(1, "INBOX", FolderRole.INBOX, 0u, 3u)
+        val shown = mutableListOf<Step>()
+        val edited = mutableListOf<DraftRequest>()
+        runBlocking {
+            openThreadStep(
+                step,
+                lookup = { id, from -> messageOpening(id, from, inbox) { if (it == 12L) 12L else null } },
+                stillApplies = { applies },
+                show = { shown += it },
+                edit = { edited += it },
+            )
+        }
+        return shown to edited
     }
 }
