@@ -422,6 +422,12 @@ class MessageViewModel
          * [onShownEnough] on each visit, so a card that left and peeks in again holds them again ([onHidden]).
          */
         private var imagesSeen = !markWhenShown
+
+        /**
+         * [onShownEnough] came while the card loaded (#2311 review): only its header showed, so it counts as seen only
+         * once its body is published ([seenOnceLoaded]). A load that fails, or the card leaving, drops it.
+         */
+        private var seenWhileLoading = false
         private var loading: Job? = null
 
         /** A link tap waiting for the link settings to be read (#696). */
@@ -442,8 +448,10 @@ class MessageViewModel
                 return
             }
             markedRead = false
-            // A conversation's card keeps its body on screen while it reads again, so the list never jumps (#1383).
-            if (keepShown && _state.value is MessageState.Ready) {
+            // A conversation's card keeps its body on screen while it reads again, so the list never jumps (#1383);
+            // a failed one keeps its error row until its body is there, not the screen-tall loading state (#2311
+            // review).
+            if (keepShown && (_state.value is MessageState.Ready || _state.value is MessageState.Failed)) {
                 loadFrom(savedFailure(), keepShown = true)
             } else {
                 reload()
@@ -458,16 +466,31 @@ class MessageViewModel
          */
         fun onShownEnough() {
             if (_state.value is MessageState.Failed) return
+            // Still loading: seen once the body shows, not if the load fails (#2311 review).
+            if (_state.value !is MessageState.Ready) {
+                seenWhileLoading = true
+                return
+            }
             releaseRemote()
             if (seenEnough) return
             seenEnough = true
-            if (_state.value !is MessageState.Ready) return
             viewModelScope.launch {
                 if (settings.markReadMode.first() != MarkReadMode.ON_OPEN) return@launch
                 // What shows now, not when this was called: a read again may have followed a move since (#2220
                 // self-review).
                 (_state.value as? MessageState.Ready)?.let { markShownRead(it) }
             }
+        }
+
+        /**
+         * A body is about to be published: an [onShownEnough] that came while it loaded counts now (#2311 review), so
+         * it's published with its images and marked read as a body seen would be.
+         */
+        private fun seenOnceLoaded() {
+            if (!seenWhileLoading) return
+            seenWhileLoading = false
+            imagesSeen = true
+            seenEnough = true
         }
 
         /**
@@ -492,6 +515,7 @@ class MessageViewModel
         private fun holdRemote() {
             if (!markWhenShown) return
             imagesSeen = false
+            seenWhileLoading = false
             _state.update { (it as? MessageState.Ready)?.copy(remoteHeld = true) ?: it }
         }
 
@@ -681,6 +705,7 @@ class MessageViewModel
                             val kind = followed.failure
                             if (kind != null && movedTo != null) keepWhereItWent(kind, movedTo) else forgetWhereItWent()
                             if (kind != null) {
+                                seenWhileLoading = false
                                 if (!stillShown || !keepPage(kind, keepShown)) {
                                     _state.value = MessageState.Failed(kind, movedTo)
                                 }
@@ -696,6 +721,7 @@ class MessageViewModel
                             val id = messageId
                             withContext(Dispatchers.IO) { core.closeMessage(id) }
                         }
+                        seenOnceLoaded()
                         _state.value =
                             MessageState.Ready(
                                 message,
@@ -712,6 +738,7 @@ class MessageViewModel
                         // The gone original's row was dropped (#1026), so the core can say nothing new: where a
                         // follow found it still stands (#1120), as kept now (read afresh, not at the start).
                         // Any other failure replaces it, as on the follow's own path.
+                        seenWhileLoading = false
                         val kept = if (e.kind == SyncErrorKind.MESSAGE_GONE) savedFailure() else null
                         if (kept == null) forgetWhereItWent()
                         if (kept != null || messageId != startId || !keepPage(e.kind, keepShown)) {

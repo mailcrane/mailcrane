@@ -1281,7 +1281,8 @@ private fun LoadedMessageBody(
     ReadAgainWhenBack(
         key = viewModel,
         // A failed card is never seen (#2311), so its error back on screen reads again as soon as it peeks in, as a
-        // card's first read does (#2220): Try again needn't be tapped once the network is back.
+        // card's first read does (#2220): Try again needn't be tapped once the network is back. Its error row stays
+        // until the body is there, so the list doesn't jump (#2311 review).
         shown = shown || (failed && visible),
         firstShowDone = { viewModel.firstShowDone },
         cardOn = { conversation.cardOn(message.id) },
