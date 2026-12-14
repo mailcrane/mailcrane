@@ -229,9 +229,9 @@ sealed interface MessageState {
          */
         val pageLoad: Int = 0,
         /**
-         * A conversation card not yet on screen enough to count as seen (#2225): it loads once its header peeks in
-         * (#2220), but a trusted sender's remote images wait until it's seen, so a tracking pixel never says it was
-         * opened before the user saw it. The full reader never holds them.
+         * A conversation card not yet on screen enough to count as seen on this visit (#2225): it loads once its header
+         * peeks in (#2220), but a trusted sender's remote images wait until it's seen, so a tracking pixel never says
+         * it was opened before the user saw it. The full reader never holds them.
          */
         val remoteHeld: Boolean = false,
     ) : MessageState {
@@ -414,11 +414,14 @@ class MessageViewModel
         val firstShowDone: Boolean
             get() = shown
 
-        /**
-         * Whether "On open" may mark it read, and a trusted sender's remote images load: at once in the reader, once
-         * [onShownEnough] in a conversation (#2220, #2225).
-         */
+        /** Whether "On open" may mark it read: at once in the reader, once [onShownEnough] in a conversation (#2220). */
         private var seenEnough = !markWhenShown
+
+        /**
+         * Whether a trusted sender's remote images may load (#2225): always in the reader; in a conversation, once
+         * [onShownEnough] on each visit, so a card that left and peeks in again holds them again ([onHidden]).
+         */
+        private var imagesSeen = !markWhenShown
         private var loading: Job? = null
 
         /** A link tap waiting for the link settings to be read (#696). */
@@ -452,21 +455,41 @@ class MessageViewModel
          * if its load has finished, or as soon as it does. Once only; a later read again marks as [onShown] says.
          */
         fun onShownEnough() {
+            releaseRemote()
             if (seenEnough) return
             seenEnough = true
-            val ready = _state.value as? MessageState.Ready ?: return
-            // Seen now: a trusted sender's remote images held back until then load (#2225). The page loaded with them
-            // refused, so it loads again; nothing changes for one that shows no remote images either way.
-            if (ready.remoteHeld) {
-                val reload = !ready.remoteShown && ready.copy(remoteHeld = false).remoteShown
-                _state.value = ready.copy(remoteHeld = false, pageLoad = ready.pageLoad + if (reload) 1 else 0)
-            }
+            if (_state.value !is MessageState.Ready) return
             viewModelScope.launch {
                 if (settings.markReadMode.first() != MarkReadMode.ON_OPEN) return@launch
                 // What shows now, not when this was called: a read again may have followed a move since (#2220
                 // self-review).
                 (_state.value as? MessageState.Ready)?.let { markShownRead(it) }
             }
+        }
+
+        /**
+         * Seen on this visit: a trusted sender's remote images held back until then load (#2225). The page loaded
+         * with them refused, so an HTML body loads again; a plain-text one, or a message whose images load anyway
+         * ("Show images"), needs nothing.
+         */
+        private fun releaseRemote() {
+            if (imagesSeen) return
+            imagesSeen = true
+            val ready = _state.value as? MessageState.Ready ?: return
+            if (!ready.remoteHeld) return
+            val released = ready.copy(remoteHeld = false)
+            val reload = !ready.remoteShown && released.remoteShown && ready.message.body is MessageBody.Html
+            _state.value = if (reload) released.copy(pageLoad = ready.pageLoad + 1) else released
+        }
+
+        /**
+         * A conversation card left (#2225 self-review): when it comes back, its new page holds a trusted sender's
+         * remote images again until it's on screen enough, so a peek on its return fetches nothing either.
+         */
+        private fun holdRemote() {
+            if (!markWhenShown) return
+            imagesSeen = false
+            _state.update { (it as? MessageState.Ready)?.copy(remoteHeld = true) ?: it }
         }
 
         /** Asks for the snooze to be read again; conflated, so an older read never wins over a newer one. */
@@ -591,14 +614,16 @@ class MessageViewModel
                         // The tap's own flag, not the shown state's: a refresh that cancels a Show images load
                         // still loads them, and keeps the button from going dead (#555 self-review).
                         val message = core.getMessage(messageId, remoteAllowed)
+                        // From what shows now, not when the refresh began: the card may have been seen meanwhile, its
+                        // page loaded again with its images (#2225 self-review).
+                        val now = _state.value as? MessageState.Ready ?: ready
                         _state.value =
-                            ready.copy(
+                            now.copy(
                                 message = message,
                                 remoteAllowed = remoteAllowed,
                                 unsubscribe = unsubscribeOffer(),
                                 snooze = snoozeOf(),
-                                // Now, not when the refresh began: the card may have been seen meanwhile (#2225).
-                                remoteHeld = !seenEnough,
+                                remoteHeld = !imagesSeen,
                             )
                     } catch (e: SyncFailure.Failed) {
                         _state.value = MessageState.Failed(e.kind)
@@ -675,7 +700,7 @@ class MessageViewModel
                                 unsubscribe = unsubscribeOffer(),
                                 snooze = snoozeOf(),
                                 pageLoad = pageLoadAfterRead(),
-                                remoteHeld = !seenEnough,
+                                remoteHeld = !imagesSeen,
                             )
                         if (seenEnough && settings.markReadMode.first() == MarkReadMode.ON_OPEN) {
                             (_state.value as? MessageState.Ready)?.let { markShownRead(it) }
@@ -869,7 +894,7 @@ class MessageViewModel
                                 true,
                                 unsubscribe = unsubscribe,
                                 snooze = snoozeOf(),
-                                remoteHeld = !seenEnough,
+                                remoteHeld = !imagesSeen,
                             )
                     } catch (e: SyncFailure.Failed) {
                         _state.value = MessageState.Failed(e.kind)
@@ -1420,6 +1445,7 @@ class MessageViewModel
                 sharing.free()
                 printing.free()
                 cancelOpen()
+                holdRemote()
             }
             // Left with "Delete for good?" up: the question goes with the screen (#1088 review).
             _confirmForGood.value = null
