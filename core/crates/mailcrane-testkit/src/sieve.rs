@@ -115,7 +115,8 @@ impl FakeSieveBuilder {
         });
         let for_loop = shared.clone();
         let handle = tokio::spawn(async move {
-            while let Ok((stream, _)) = listener.accept().await {
+            loop {
+                let (stream, _) = listener.accept().await;
                 let shared = for_loop.clone();
                 let config = tls.config.clone();
                 tokio::spawn(async move {

@@ -19,8 +19,16 @@ pub(super) fn on_wifi() -> DeviceConditions {
 }
 
 pub(super) fn runtime_for_fakes() -> tokio::runtime::Runtime {
+    runtime_for_fakes_with(1)
+}
+
+/// A runtime for fake servers with `workers` threads. A test whose client
+/// threads keep several connections busy at once gives the fake more than
+/// one, so a starved CI runner can't hold every connection behind one
+/// worker until the client's command timeout (#2356).
+pub(super) fn runtime_for_fakes_with(workers: usize) -> tokio::runtime::Runtime {
     tokio::runtime::Builder::new_multi_thread()
-        .worker_threads(1)
+        .worker_threads(workers)
         .enable_all()
         .build()
         .expect("runtime")
