@@ -19,7 +19,7 @@ $failed = $false
 $saved = @{}
 foreach ($n in 'RUSTC_WRAPPER', 'CARGO_BUILD_RUSTC_WRAPPER', 'MAILCRANE_HEAVY_NO_SCCACHE', 'SCCACHE_DIR', 'SCCACHE_CACHE_SIZE', 'DEV_SYNC_SEAT',
     'MAILCRANE_HEAVY_MUTEX', 'MAILCRANE_HEAVY_LOCK_FILE', 'MAILCRANE_HEAVY_WATCH_SECONDS', 'MAILCRANE_HEAVY_REFUSALS_FILE',
-    'MAILCRANE_HEAVY_FREE_MB_FILE', 'MAILCRANE_HEAVY_FREE_DISK_GB') {
+    'MAILCRANE_HEAVY_FREE_MB_FILE', 'MAILCRANE_HEAVY_FREE_DISK_GB', 'SCCACHE_ERROR_LOG', 'SCCACHE_LOG') {
     $saved[$n] = [Environment]::GetEnvironmentVariable($n)
 }
 # Its own mutex and lock file, so the tests never wait behind (or block) a real build.
@@ -35,6 +35,9 @@ $plentyFile = Join-Path $dir 'free-mb.txt'
 $env:MAILCRANE_HEAVY_FREE_MB_FILE = $plentyFile
 $env:MAILCRANE_HEAVY_FREE_DISK_GB = '500'
 $env:DEV_SYNC_SEAT = 'sccache-seat'
+# The shared cache folder (the log lives in it); missing at first, as on a new machine (#1850).
+$cacheDir = Join-Path $dir 'cache dir\sccache'
+$env:SCCACHE_DIR = $cacheDir
 $savedPath = $env:PATH
 $savedPathExt = $env:PATHEXT
 function Check([bool]$ok, [string]$what, [string]$detail) {
@@ -47,11 +50,14 @@ $cargoLog = Join-Path $dir 'cargo.log'
 $env:MAILCRANE_FAKE_SCCACHE_LOG = $sccacheLog
 $env:MAILCRANE_FAKE_SCCACHE_COUNT = $probeCount
 $env:MAILCRANE_FAKE_CARGO_LOG = $cargoLog
+$envLog = Join-Path $dir 'sccache-env.log'
+$env:MAILCRANE_FAKE_SCCACHE_ENVLOG = $envLog
 @(
     '@echo off',
     'set job=no',
     'if exist "%MAILCRANE_HEAVY_LOCK_FILE%.job-*.json" set job=yes',
     '>> "%MAILCRANE_FAKE_SCCACHE_LOG%" echo %* ^| job=%job%',
+    'if "%~1"=="--start-server" >> "%MAILCRANE_FAKE_SCCACHE_ENVLOG%" echo ERRLOG=[%SCCACHE_ERROR_LOG%] LOG=[%SCCACHE_LOG%]',
     'if defined MAILCRANE_FAKE_SCCACHE_HANG_STOP if "%~1"=="--stop-server" ping -n 8 127.0.0.1 >nul',
     'if not "%~1"=="rustc" exit /b 0',
     'if defined MAILCRANE_FAKE_SCCACHE_HANG ping -n 6 127.0.0.1 >nul',
@@ -61,6 +67,7 @@ $env:MAILCRANE_FAKE_CARGO_LOG = $cargoLog
     'if not defined MAILCRANE_FAKE_SCCACHE_FAIL goto pass',
     'if %n% GTR %MAILCRANE_FAKE_SCCACHE_FAIL% goto pass',
     ':fail',
+    'if defined SCCACHE_ERROR_LOG >> "%SCCACHE_ERROR_LOG%" echo fake-sccache-server: connection reset (os error 10054)',
     'echo sccache: error: failed to execute compile 1>&2',
     'echo Failed to send data to or receive data from server 1>&2',
     'echo An existing connection was forcibly closed by the remote host. (os error 10054) 1>&2',
@@ -80,16 +87,17 @@ $fakeGradle = Join-Path $dir 'gradlew.bat'
 @(
     '@echo off',
     '>> "%MAILCRANE_FAKE_CARGO_LOG%" echo gradle %*',
+    '>> "%MAILCRANE_FAKE_CARGO_LOG%" echo RUSTC_WRAPPER=[%RUSTC_WRAPPER%] CARGO_BUILD_RUSTC_WRAPPER=[%CARGO_BUILD_RUSTC_WRAPPER%]',
     'exit /b 0'
 ) | Set-Content -Encoding ascii $fakeGradle
 
 function Read-Log([string] $Path) { if (Test-Path $Path) { @(Get-Content $Path | ForEach-Object { $_.TrimEnd() }) } else { @() } }
 # One heavy.ps1 run from a clean slate: no logs, no job records, the given environment.
 function Invoke-Case([hashtable] $EnvVars, [string[]] $Command, [switch] $KeepStamp) {
-    Remove-Item -Force $sccacheLog, $probeCount, $cargoLog -ErrorAction SilentlyContinue
+    Remove-Item -Force $sccacheLog, $probeCount, $cargoLog, $envLog -ErrorAction SilentlyContinue
     if (-not $KeepStamp) { Remove-Item -Force "$($env:MAILCRANE_HEAVY_LOCK_FILE).sccache-skip" -ErrorAction SilentlyContinue }
     Get-ChildItem -LiteralPath $dir -Filter 'heavy.lock.job-*' | Remove-Item -Force -ErrorAction SilentlyContinue
-    foreach ($n in 'RUSTC_WRAPPER', 'CARGO_BUILD_RUSTC_WRAPPER', 'MAILCRANE_HEAVY_NO_SCCACHE', 'MAILCRANE_FAKE_SCCACHE_FAIL', 'MAILCRANE_FAKE_SCCACHE_FAIL_FROM',
+    foreach ($n in 'RUSTC_WRAPPER', 'CARGO_BUILD_RUSTC_WRAPPER', 'MAILCRANE_HEAVY_NO_SCCACHE', 'SCCACHE_ERROR_LOG', 'SCCACHE_LOG', 'MAILCRANE_FAKE_SCCACHE_FAIL', 'MAILCRANE_FAKE_SCCACHE_FAIL_FROM',
         'MAILCRANE_FAKE_SCCACHE_HANG', 'MAILCRANE_FAKE_SCCACHE_HANG_STOP', 'MAILCRANE_FAKE_CARGO_EXIT', 'MAILCRANE_HEAVY_SCCACHE_PROBE_SECONDS', 'MAILCRANE_HEAVY_MAX_WAIT_SECONDS', 'MAILCRANE_HEAVY_SCCACHE_SKIP_MINUTES') {
         Remove-Item "Env:\$n" -ErrorAction SilentlyContinue
     }
@@ -106,7 +114,7 @@ function Invoke-Case([hashtable] $EnvVars, [string[]] $Command, [switch] $KeepSt
     $env:PATHEXT = $savedPathExt
     return [pscustomobject]@{
         Code = $code; Out = $out; Seconds = ((Get-Date) - $started).TotalSeconds
-        Sccache = @(Read-Log $sccacheLog); Cargo = @(Read-Log $cargoLog)
+        Sccache = @(Read-Log $sccacheLog); Cargo = @(Read-Log $cargoLog); Env = @(Read-Log $envLog)
     }
 }
 function Format-Case($R) {
@@ -155,10 +163,12 @@ try {
     $r = Invoke-Case @{ MAILCRANE_HEAVY_NO_SCCACHE = '1'; RUSTC_WRAPPER = 'C:\x\other.exe' } @($fakeCargo, 'build')
     Check ($r.Code -eq 0 -and $r.Cargo.Count -eq 1 -and $r.Cargo[0] -eq 'RUSTC_WRAPPER=[C:\x\other.exe] CARGO_BUILD_RUSTC_WRAPPER=[]' -and $r.Sccache.Count -eq 0) 'the switch keeps a wrapper that is not sccache' (Format-Case $r)
 
-    # 3. The switch on a Gradle command: no change (the server is only started, as before), no line.
+    # 3. (#1850) The switch on a Gradle command: the same as for cargo.
     $r = Invoke-Case @{ MAILCRANE_HEAVY_NO_SCCACHE = '1'; RUSTC_WRAPPER = 'sccache' } @($fakeGradle, 'assembleDebug')
     Check ($r.Code -eq 0 -and $r.Cargo.Count -ge 1 -and $r.Cargo[0] -eq 'gradle assembleDebug --max-workers=2') 'the switch on Gradle: the command runs' (Format-Case $r)
-    Check ($r.Out -notmatch 'without sccache' -and (Get-Calls $r) -join ' / ' -eq '--start-server') 'the switch on Gradle: no line, and sccache as before (only --start-server)' (Format-Case $r)
+    Check ($r.Cargo[1] -eq $noWrapper -and $r.Sccache.Count -eq 0 -and $r.Out -match [regex]::Escape('heavy: running without sccache (MAILCRANE_HEAVY_NO_SCCACHE=1).')) 'the switch on Gradle: no wrapper in its environment, sccache never called, the line printed' (Format-Case $r)
+    $r = Invoke-Case @{ MAILCRANE_HEAVY_NO_SCCACHE = '1'; RUSTC_WRAPPER = 'ccache'; CARGO_BUILD_RUSTC_WRAPPER = 'sccache' } @($fakeGradle, 'assembleDebug')
+    Check ($r.Cargo[1] -eq 'RUSTC_WRAPPER=[ccache] CARGO_BUILD_RUSTC_WRAPPER=[]' -and $r.Sccache.Count -eq 0) 'the switch on Gradle: ccache is kept, the sccache one dropped' (Format-Case $r)
 
     # 4. A healthy server: one start, one probe, no restart; cargo keeps the wrapper.
     $r = Invoke-Case @{ RUSTC_WRAPPER = 'sccache' } @($fakeCargo, 'test')
@@ -303,12 +313,80 @@ try {
     # A wrapper that names an sccache that isn't there: no probe, no line, the setting left as it is.
     $r = Invoke-Case @{ RUSTC_WRAPPER = 'C:\nowhere\sccache.exe' } @($fakeCargo, 'build')
     Check ($r.Code -eq 0 -and $r.Sccache.Count -eq 0 -and $r.Out -notmatch 'sccache' -and $r.Cargo[0] -eq 'RUSTC_WRAPPER=[C:\nowhere\sccache.exe] CARGO_BUILD_RUSTC_WRAPPER=[]') 'sccache not installed: no probe, no line' (Format-Case $r)
+
+    # 9. (#1850) Gradle: the same probe, restart and skip as cargo. Its cargoNdkBuild compiles through the
+    # inherited wrapper. (`cargo xtask ci`, which runs Gradle through cargo, is cargo: the cases above.)
+    $r = Invoke-Case @{ RUSTC_WRAPPER = 'sccache' } @($fakeGradle, 'help')
+    Check ($r.Code -eq 0 -and ((Get-Calls $r) -join ' / ') -eq '--start-server / rustc -vV' -and $r.Cargo[1] -eq $withWrapper -and $r.Out -notmatch 'sccache') 'Gradle, healthy server: start, one probe, the wrapper kept, no line' (Format-Case $r)
+    Check (Test-BeforeJob $r) 'Gradle, healthy server: every sccache call comes before the job object' (Format-Case $r)
+    $r = Invoke-Case @{ CARGO_BUILD_RUSTC_WRAPPER = 'sccache'; MAILCRANE_FAKE_SCCACHE_FAIL = '1' } @($fakeGradle, 'help')
+    Check ($r.Code -eq 0 -and ((Get-Calls $r) -join ' / ') -eq '--start-server / rustc -vV / --stop-server / --start-server / rustc -vV' -and $r.Cargo[1] -eq 'RUSTC_WRAPPER=[] CARGO_BUILD_RUSTC_WRAPPER=[sccache]') 'Gradle, fails once (CARGO_BUILD_RUSTC_WRAPPER): one restart, the job runs with the wrapper' (Format-Case $r)
+    Check ($r.Out -match [regex]::Escape("heavy: sccache didn't answer (sccache: error: failed to execute compile); sccache-seat is restarting its server once.") -and $r.Out -match 'answers after the restart') 'Gradle, fails once: the same restart line as a cargo job' (Format-Case $r)
+
+    # Fails twice: Gradle still runs (exit code its own), without the wrapper; the next Gradle and cargo
+    # runs inside the window skip the probe.
+    $r = Invoke-Case @{ RUSTC_WRAPPER = 'sccache'; MAILCRANE_FAKE_SCCACHE_FAIL = '5' } @($fakeGradle, 'help')
+    Check ($r.Code -eq 0 -and ((Get-Calls $r) -join ' / ') -eq '--start-server / rustc -vV / --stop-server / --start-server / rustc -vV' -and $r.Cargo[1] -eq $noWrapper -and $r.Out -match "sccache isn't answering" -and (Test-Path -LiteralPath $stampFile)) 'Gradle, fails twice: the run starts without the wrapper, the stamp is written' (Format-Case $r)
+    $r = Invoke-Case @{ RUSTC_WRAPPER = 'sccache' } @($fakeGradle, 'help') -KeepStamp
+    Check ($r.Code -eq 0 -and $r.Sccache.Count -eq 0 -and $r.Cargo[1] -eq $noWrapper -and $r.Out -match 'no probe, until') 'after a failed restart, the next Gradle run: no probe, uncached' (Format-Case $r)
+    $r = Invoke-Case @{ RUSTC_WRAPPER = 'sccache' } @($fakeCargo, 'build') -KeepStamp
+    Check ($r.Code -eq 0 -and $r.Sccache.Count -eq 0 -and $r.Cargo[0] -eq $noWrapper -and $r.Out -match 'no probe, until') 'after a failed Gradle restart, the next cargo run: no probe, uncached' (Format-Case $r)
+
+    # (Gradle takes both slots, so it never starts beside another job: the busy-slot rule is the cargo case above.)
+
+    # No sccache, or another wrapper: no probe, no line, the setting kept.
+    $r = Invoke-Case @{ RUSTC_WRAPPER = 'C:\nowhere\sccache.exe' } @($fakeGradle, 'help')
+    Check ($r.Code -eq 0 -and $r.Sccache.Count -eq 0 -and $r.Out -notmatch 'sccache' -and $r.Cargo[1] -eq 'RUSTC_WRAPPER=[C:\nowhere\sccache.exe] CARGO_BUILD_RUSTC_WRAPPER=[]') 'Gradle, sccache not installed: no probe, no line' (Format-Case $r)
+    $r = Invoke-Case @{ RUSTC_WRAPPER = 'ccache' } @($fakeGradle, 'help')
+    Check ($r.Code -eq 0 -and $r.Sccache.Count -eq 0 -and $r.Out -notmatch 'sccache' -and $r.Cargo[1] -eq 'RUSTC_WRAPPER=[ccache] CARGO_BUILD_RUSTC_WRAPPER=[]') 'Gradle, another wrapper: no probe, no line, kept' (Format-Case $r)
+    $r = Invoke-Case @{} @($fakeGradle, 'help')
+    Check ($r.Code -eq 0 -and $r.Sccache.Count -eq 0 -and $r.Out -notmatch 'sccache' -and $r.Cargo[1] -eq $noWrapper) 'Gradle, no wrapper at all: unchanged' (Format-Case $r)
+
+    # 10. (#1850) The server's log: set before the server starts when the seat hasn't, kept when it has.
+    $defaultLog = Join-Path $cacheDir 'sccache-server.log'
+    Remove-Item -Recurse -Force (Split-Path -Parent $cacheDir) -ErrorAction SilentlyContinue
+    $r = Invoke-Case @{ RUSTC_WRAPPER = 'sccache' } @($fakeGradle, 'help')
+    Check ($r.Code -eq 0 -and $r.Env.Count -ge 1 -and $r.Env[0] -eq "ERRLOG=[$defaultLog] LOG=[warn]" -and (Test-Path -LiteralPath (Split-Path -Parent $defaultLog))) 'Gradle: SCCACHE_ERROR_LOG (a folder with spaces, created) and SCCACHE_LOG=warn are set for --start-server' (Format-Case $r)
+    $r = Invoke-Case @{ RUSTC_WRAPPER = 'sccache' } @($fakeCargo, 'build')
+    Check ($r.Env.Count -ge 1 -and $r.Env[0] -eq "ERRLOG=[$defaultLog] LOG=[warn]") 'cargo: the same two variables' (Format-Case $r)
+    $mine = Join-Path $dir 'my own\server.log'
+    New-Item -ItemType Directory -Force (Split-Path -Parent $mine) | Out-Null
+    $r = Invoke-Case @{ RUSTC_WRAPPER = 'sccache'; SCCACHE_ERROR_LOG = $mine; SCCACHE_LOG = 'debug' } @($fakeGradle, 'help')
+    Check ($r.Env.Count -ge 1 -and $r.Env[0] -eq "ERRLOG=[$mine] LOG=[debug]") 'a log path and level the seat set are kept' (Format-Case $r)
+    $r = Invoke-Case @{ RUSTC_WRAPPER = 'ccache' } @($fakeGradle, 'help')
+    Check ($r.Env.Count -eq 0) 'no sccache wrapper: no server start, no log set up' (Format-Case $r)
+
+    # A server that dies mid-run leaves its error text in the log.
+    Remove-Item -Force -LiteralPath $defaultLog -ErrorAction SilentlyContinue
+    $r = Invoke-Case @{ RUSTC_WRAPPER = 'sccache'; MAILCRANE_FAKE_SCCACHE_FAIL = '5' } @($fakeGradle, 'help')
+    Check ((Test-Path -LiteralPath $defaultLog) -and ((Get-Content -Raw -LiteralPath $defaultLog) -match 'fake-sccache-server: connection reset \(os error 10054\)')) 'a probe that fails leaves the server''s error text in the log file' (Format-Case $r)
+
+    # The cap (4 MB): a log over it is emptied at the next start; one under it is left. Repeated runs, each
+    # after the server wrote 3 MB more, never leave more than the cap.
+    $chunk = New-Object byte[] (3MB)
+    $capOk = $true; $worst = 0
+    foreach ($i in 1..4) {
+        $fs = [IO.File]::Open($defaultLog, [IO.FileMode]::Append, [IO.FileAccess]::Write, [IO.FileShare]::ReadWrite)
+        $fs.Write($chunk, 0, $chunk.Length); $fs.Dispose()
+        $r = Invoke-Case @{ RUSTC_WRAPPER = 'sccache' } @($fakeGradle, 'help')
+        $len = (Get-Item -LiteralPath $defaultLog).Length
+        if ($len -gt 4MB) { $capOk = $false }
+        $worst = [Math]::Max($worst, $len)
+    }
+    Check ($capOk -and $r.Code -eq 0) "the log stays within its cap across runs (largest after a start: $worst bytes)" (Format-Case $r)
+    # A log that is locked (a second server starting while the first holds it): the run goes on.
+    $fs = [IO.File]::Open($defaultLog, [IO.FileMode]::Append, [IO.FileAccess]::Write, [IO.FileShare]::None)
+    try {
+        $fs.Write($chunk, 0, $chunk.Length); $fs.Write($chunk, 0, $chunk.Length); $fs.Flush()
+        $r = Invoke-Case @{ RUSTC_WRAPPER = 'sccache' } @($fakeGradle, 'help')
+    } finally { $fs.Dispose() }
+    Check ($r.Code -eq 0 -and $r.Cargo[1] -eq $withWrapper -and ((Get-Calls $r) -join ' / ') -eq '--start-server / rustc -vV') 'a locked log: the run still starts, with the wrapper' (Format-Case $r)
 } finally {
     $env:PATH = $savedPath
     $env:PATHEXT = $savedPathExt
     if ($fakeServer -and -not $fakeServer.HasExited) { $fakeServer.Kill() }
     foreach ($n in 'MAILCRANE_FAKE_SCCACHE_FAIL', 'MAILCRANE_FAKE_SCCACHE_FAIL_FROM', 'MAILCRANE_FAKE_SCCACHE_HANG', 'MAILCRANE_FAKE_SCCACHE_HANG_STOP', 'MAILCRANE_FAKE_CARGO_EXIT', 'MAILCRANE_HEAVY_SCCACHE_PROBE_SECONDS', 'MAILCRANE_HEAVY_MAX_WAIT_SECONDS', 'MAILCRANE_HEAVY_SCCACHE_SKIP_MINUTES',
-        'MAILCRANE_FAKE_SCCACHE_LOG', 'MAILCRANE_FAKE_SCCACHE_COUNT', 'MAILCRANE_FAKE_CARGO_LOG') {
+        'MAILCRANE_FAKE_SCCACHE_LOG', 'MAILCRANE_FAKE_SCCACHE_COUNT', 'MAILCRANE_FAKE_CARGO_LOG', 'MAILCRANE_FAKE_SCCACHE_ENVLOG') {
         Remove-Item "Env:\$n" -ErrorAction SilentlyContinue
     }
     foreach ($n in $saved.Keys) {
