@@ -715,6 +715,8 @@ impl Session {
             .any(|c| name.eq_ignore_ascii_case(c))
         {
             self.selected = None;
+            // The new folder's count comes with its answer (#2341 review).
+            self.conn.known_exists = None;
         }
         let cmd = command::build(self.tags.next(), name, args)?;
         let limit = self.command_timeout;
@@ -786,6 +788,12 @@ impl Session {
     /// such a session should be dropped, not used again.
     pub fn is_poisoned(&self) -> bool {
         self.conn.is_poisoned()
+    }
+
+    /// Whose FETCH lines over the line cap the last answer read past held
+    /// (#1916): the UID at the start of each, `None` where it isn't known.
+    pub(crate) fn long_lines(&self) -> &[Option<u32>] {
+        self.conn.long_lines()
     }
 
     /// The last command sent on this session as a fixed label, e.g.
@@ -1474,6 +1482,8 @@ async fn exchange_counted(
     in_step: &mut bool,
 ) -> Result<Done, ImapError> {
     let mut untagged = Vec::new();
+    // The folder's count before this answer (#2341 review).
+    let known = conn.known_exists;
     // Items kept so far, for MAX_COMMAND_ITEMS.
     let mut items_kept = 0usize;
     // When asked, every segment is wiped when this returns, however it
@@ -1543,9 +1553,18 @@ async fn exchange_counted(
         }
         conn.write(segment).await?;
     }
+    // News in a response that could not be kept (#1915).
+    let mut refused_news = 0usize;
     loop {
         let kept = match conn.read_response_unnoted().await {
-            Ok(Response::Untagged(u)) => push_untagged(&mut untagged, &mut items_kept, u, &tag),
+            Ok(Response::Untagged(u)) => {
+                let news = news_items(&u, known);
+                let kept = push_untagged(&mut untagged, &mut items_kept, u, &tag);
+                if kept.is_err() {
+                    refused_news = news;
+                }
+                kept
+            }
             Ok(Response::Tagged {
                 tag: t,
                 status,
@@ -1577,32 +1596,63 @@ async fn exchange_counted(
                 // What is dropped here, or read past below, is never
                 // handled. Before #1751 a long line always poisoned, so a
                 // dropped expunge or count came again on the next session's
-                // SELECT; keep it so. An answer over the budget keeps the
-                // session as before (#1915).
+                // SELECT; keep it so. An answer over the budget or the
+                // response count poisons for lost news too (#1915), unless
+                // the news is a flood: then the news itself may be what
+                // went over, and the next session's QRESYNC SELECT would
+                // hear it again and go over again, so the session goes on
+                // without it (`vanished_ranges_add_up_to_the_command_total`).
                 let long = matches!(e, ImapError::LineTooLong);
-                let lost_news = long
-                    && untagged.iter().any(|u| {
-                        // A count that doesn't parse is still news, as in
-                        // `idle.rs` (#1496).
-                        match u {
-                            Untagged::Exists(_)
-                            | Untagged::Expunge(_)
-                            | Untagged::Vanished { .. } => true,
-                            Untagged::Other { name } => name == "EXISTS" || name == "EXPUNGE",
-                            _ => false,
-                        }
-                    });
+                let dropped = untagged
+                    .iter()
+                    .map(|u| news_items(u, known))
+                    .fold(refused_news, usize::saturating_add);
                 drop(std::mem::take(&mut untagged));
+                // The count the caller was told is the one from before
+                // this answer: what was dropped never reached it (#2341
+                // review). `skip_to_tagged` measures news against it.
+                conn.known_exists = known;
                 // If that fails too, the connection is poisoned; the error
                 // is still this one, which callers know how to handle.
-                *in_step = conn
+                let lost = conn
                     .skip_to_tagged(&tag)
                     .await
-                    .is_ok_and(|read_past_news| !(long && read_past_news) && !lost_news);
+                    .map(|read_past| dropped.saturating_add(read_past))
+                    .ok();
+                *in_step = lost.is_some_and(|lost| lost == 0 || (!long && lost > MAX_LOST_NEWS));
+                if lost.is_some_and(|lost| lost > 0) {
+                    // A flood the session goes on without: the count is
+                    // no longer known.
+                    conn.known_exists = None;
+                }
                 return Err(e);
             }
             Err(e) => return Err(e),
         }
+    }
+}
+
+/// Most news (#1915, counted by [`news_items`]) an answer over the budget
+/// or the response count may lose and still poison the session, so the
+/// next session hears it again. More is a flood, such as a hostile
+/// `VANISHED` for every UID: it may be what went over the limit, and
+/// would go over again on the next session's QRESYNC SELECT, so the
+/// session goes on and the flood is dropped as before. A real expunge
+/// between two commands is far below it.
+const MAX_LOST_NEWS: usize = 10_000;
+
+/// How much news `u` is (#1915): 1 for an `EXISTS` or `EXPUNGE` (a count
+/// that doesn't parse too, as in `idle.rs`, #1496), 1 plus 1 a range for
+/// a `VANISHED`, as [`items`] counts it, and 0 for anything else, such as
+/// an `EXISTS` that repeats `known_exists`, the count the session already
+/// has (#2341 review).
+fn news_items(u: &Untagged, known_exists: Option<u32>) -> usize {
+    match u {
+        Untagged::Exists(n) if Some(*n) == known_exists => 0,
+        Untagged::Exists(_) | Untagged::Expunge(_) => 1,
+        Untagged::Vanished { uids, .. } => uids.len().saturating_add(1),
+        Untagged::Other { name } if name == "EXISTS" || name == "EXPUNGE" => 1,
+        _ => 0,
     }
 }
 
