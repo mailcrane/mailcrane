@@ -95,8 +95,9 @@ fun SafeWebView(
     darken: Boolean = false,
     pageLoad: Int = 0,
     /**
-     * Whether the view has its page's height yet (#2225 QA): false from a new page until it's drawn; true for a page
-     * held at the height it had, and for the notice of a dead renderer.
+     * Whether the view has its page's height yet (#2225 QA): false from a new page, or a [pageLoad] that loads it
+     * again, until it's drawn; true for a page back on screen held at the height it had, and for the notice of a dead
+     * renderer.
      */
     onLaidOut: (Boolean) -> Unit = {},
 ) {
@@ -166,10 +167,16 @@ fun SafeWebView(
         }
         // Whether the view has its page's height yet (#2225 QA), for onLaidOut: at once for a page that had one (held
         // at it while it loads again); for a new one, once its page is drawn and has had [MessageWebView.SETTLE_MS] to
-        // reach Compose, or after [MessageWebView.DRAW_MAX_MS] if it's never drawn (a stuck renderer).
-        var drawn by remember(html, width, fontScale) { mutableStateOf(false) }
-        var laidOutPage by remember(html, width, fontScale) { mutableStateOf(lastHeight.intValue > 0) }
-        LaunchedEffect(html, width, fontScale, drawn, laidOutPage) {
+        // reach Compose, or after [MessageWebView.DRAW_MAX_MS] if it's never drawn (a stuck renderer). A page the view
+        // model loads again while it's on screen (a trusted sender's images released once the card is seen, #2225
+        // review) is a new page too: it grows with its images, so it's laid out only once drawn. Only the page load
+        // this view came on screen with, back at a height it had, is laid out at once.
+        val firstPageLoad = remember(html, width, fontScale) { pageLoad }
+        var drawn by remember(html, width, fontScale, pageLoad) { mutableStateOf(false) }
+        var laidOutPage by remember(html, width, fontScale, pageLoad) {
+            mutableStateOf(pageLoad == firstPageLoad && lastHeight.intValue > 0)
+        }
+        LaunchedEffect(html, width, fontScale, pageLoad, drawn, laidOutPage) {
             if (laidOutPage) return@LaunchedEffect
             delay(if (drawn) MessageWebView.SETTLE_MS else MessageWebView.DRAW_MAX_MS)
             laidOutPage = true

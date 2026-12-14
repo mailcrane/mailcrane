@@ -43,6 +43,7 @@ import app.mailcrane.core.SyncErrorKind
 import app.mailcrane.core.ThreadSummary
 import app.mailcrane.settings.SwipeAction
 import app.mailcrane.ui.message.MessageState
+import app.mailcrane.ui.message.MessageWebView
 import app.mailcrane.ui.messagelist.SwipeHandlers
 import app.mailcrane.ui.messagelist.ThreadRow
 import app.mailcrane.ui.theme.MailcraneTheme
@@ -416,6 +417,37 @@ class ConversationContentTest {
         state = MessageState.Failed(SyncErrorKind.NETWORK)
         compose.waitForIdle()
         assertEquals("failed", true, laidOut)
+    }
+
+    /**
+     * #2225 review: a card stuck loading (a slow body download) holds the cards below it only so long, or they'd never
+     * be marked read nor load their images. Without the fix it stayed not laid out for as long as it loaded.
+     */
+    @Test
+    fun aCardLoadingTooLongCountsAsLaidOut() {
+        var state: MessageState by mutableStateOf(MessageState.Loading)
+        var laidOut: Boolean? = null
+        compose.setContent {
+            MailcraneTheme { ExpandedMessageCard(state = state, onRetry = {}, onLaidOut = { laidOut = it }) }
+        }
+        compose.waitForIdle()
+        assertEquals("loading", false, laidOut)
+        compose.mainClock.advanceTimeBy(MessageWebView.DRAW_MAX_MS - 100)
+        compose.waitForIdle()
+        assertEquals("loading, not yet too long", false, laidOut)
+        compose.mainClock.advanceTimeBy(200)
+        compose.waitForIdle()
+        assertEquals("loading too long", true, laidOut)
+
+        // Loading again (Try again) starts the wait again.
+        state = MessageState.Failed(SyncErrorKind.NETWORK)
+        compose.waitForIdle()
+        state = MessageState.Loading
+        compose.waitForIdle()
+        assertEquals("loading again", false, laidOut)
+        compose.mainClock.advanceTimeBy(MessageWebView.DRAW_MAX_MS + 100)
+        compose.waitForIdle()
+        assertEquals(true, laidOut)
     }
 
     /**

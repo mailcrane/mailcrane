@@ -108,6 +108,7 @@ import app.mailcrane.ui.message.MessageBodyContent
 import app.mailcrane.ui.message.MessageEffect
 import app.mailcrane.ui.message.MessageState
 import app.mailcrane.ui.message.MessageViewModel
+import app.mailcrane.ui.message.MessageWebView
 import app.mailcrane.ui.message.MoveDialog
 import app.mailcrane.ui.message.actionRefusalText
 import app.mailcrane.ui.message.openAttachment
@@ -1506,13 +1507,27 @@ internal fun ExpandedMessageCard(
     /** How tall a loading card is: the screen's height in a conversation, so nothing under it counts as shown. */
     loadingHeight: Dp = 0.dp,
     /**
-     * Whether the card has its own height yet (#2225 QA): not while it loads, nor while an HTML body's page isn't
-     * drawn ([MessageBodyContent] says when it is); a failed card, or a plain-text body, has it at once.
+     * Whether the card has its own height yet (#2225 QA): not while it loads (for at most
+     * [MessageWebView.DRAW_MAX_MS]), nor while an HTML body's page isn't drawn ([MessageBodyContent] says when it is);
+     * a failed card, or a plain-text body, has it at once.
      */
     onLaidOut: (Boolean) -> Unit = {},
 ) {
     val html = (state as? MessageState.Ready)?.message?.body is MessageBody.Html
-    if (!html) SideEffect { onLaidOut(state !is MessageState.Loading) }
+    // A body that's slow to download doesn't hold the cards below it for ever (#2225 review): after as long as a page
+    // may take to be drawn, a loading card counts as laid out, at the height it has.
+    val loading = state is MessageState.Loading
+    var loadingTooLong by remember(loading) { mutableStateOf(false) }
+    LaunchedEffect(loading) {
+        if (loading) {
+            delay(MessageWebView.DRAW_MAX_MS)
+            loadingTooLong = true
+        }
+    }
+    if (!html) {
+        val laidOut = !loading || loadingTooLong
+        SideEffect { onLaidOut(laidOut) }
+    }
     Column(Modifier.fillMaxWidth().testTag(EXPANDED_CARD)) {
         when (state) {
             MessageState.Loading ->
