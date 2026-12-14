@@ -154,7 +154,8 @@ impl SyncEngine {
         // An open or a server search gives up on a server silent for the
         // pool's open limit, the session fetch and the requests alike, as
         // on IMAP (#2340).
-        // Given up on, the job never finished, so it reported nothing.
+        // Given up on, the job never finished, so it reported nothing; a
+        // search may have stored headers by then, threaded as above (#1930).
         let received = Arc::new(std::sync::atomic::AtomicU64::new(0));
         let mut deadline = super::deadline::Deadline::start(self.pool.open_limit());
         runtime
@@ -162,7 +163,12 @@ impl SyncEngine {
                 &received,
                 mailcrane_jmap::counting_reads(received.clone(), work),
             ))
-            .unwrap_or_else(|_| Err(report(events::SyncErrorKind::Timeout)))
+            .unwrap_or_else(|_| {
+                if access == JmapAccess::Writer {
+                    mailcrane_core::threading::assign_new_and_announce(store, account, &listener);
+                }
+                Err(report(events::SyncErrorKind::Timeout))
+            })
     }
 
     /// The account a folder belongs to.
