@@ -1156,6 +1156,7 @@ class ComposeViewModelTest {
                 "word joiner" to "\u2060",
                 "a mix" to "\u200B\u200E",
                 "white space" to " \u00A0 ",
+                "Hangul filler" to "\u3164",
             )
         for ((what, name) in invisible) {
             val vm = viewModel(FakeCore().apply { names = true }).apply { start(1) }

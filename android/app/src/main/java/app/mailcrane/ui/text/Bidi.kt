@@ -79,7 +79,9 @@ internal fun shownName(name: String): String = withoutNameReordering(name).takeI
 /**
  * Whether [text] has a character that draws something: one that isn't white space, a control (Cc) or a format
  * character (Cf: the direction marks and controls, ZWSP, ZWNJ, ZWJ, the word joiner and invisible operators
- * U+2060-U+2064, BOM, soft hyphen, the tags from U+E0001). Read by code point, so a supplementary-plane format
+ * U+2060-U+2064, BOM, soft hyphen, the tags from U+E0001), a combining mark with nothing to combine with (Mn: the
+ * variation selectors, CGJ U+034F), or a letter that draws as blank (the Hangul fillers, the Braille blank U+2800). A
+ * combining mark after a letter is part of that letter, which is visible. Read by code point, so a supplementary-plane format
  * character counts too; a lone surrogate is kept as visible, since it draws as a replacement box. U+180E is listed on
  * its own: it was a space separator before Unicode 6.3, and an older runtime's tables may still say so (#2288).
  */
@@ -89,7 +91,16 @@ private fun isInvisible(c: Int): Boolean =
     Character.isWhitespace(c) ||
         Character.isSpaceChar(c) ||
         c == 0x180E ||
-        Character.getType(c).let { it == Character.FORMAT.toInt() || it == Character.CONTROL.toInt() }
+        c in BLANK_LOOKING ||
+        Character.getType(c).let {
+            it == Character.FORMAT.toInt() ||
+                it == Character.CONTROL.toInt() ||
+                // A combining mark draws nothing without a letter to sit on: variation selectors, CGJ and the like.
+                it == Character.NON_SPACING_MARK.toInt()
+        }
+
+/** Letters and symbols that draw as blank space: the Hangul fillers and the Braille blank (#2288 review). */
+private val BLANK_LOOKING = setOf(0x115F, 0x1160, 0x3164, 0xFFA0, 0x2800)
 
 /** Whether [text] has a letter of a script written right to left: bidi class R or AL (Hebrew, Arabic and others). */
 private fun hasRightToLeftLetter(text: String): Boolean =

@@ -212,6 +212,11 @@ class BidiTest {
                 "\uDB40\uDC01", // U+E0001 LANGUAGE TAG, a supplementary-plane format character
                 "\u200B \u200B", // invisible characters and a space
                 "\u00A0\u2007\u202F", // no-break spaces
+                "\u3164", // Hangul filler
+                "\u115F\u1160\uFFA0", // the other Hangul fillers
+                "\u2800", // Braille blank
+                "\uFE0F\u034F", // a variation selector and CGJ with no base
+                "\uDB40\uDD00", // U+E0100, a supplementary-plane variation selector
                 "\u200B".repeat(10_000),
             )
         for (name in invisible) {
@@ -223,6 +228,8 @@ class BidiTest {
         assertEquals("\u200BA\u200B", shownName("\u200BA\u200B"))
         val family = "\uD83D\uDC69\u200D\uD83D\uDC67" // woman ZWJ girl
         assertEquals(family, shownName(family))
+        // A combining mark on a letter is part of a visible name.
+        assertEquals("Ane\u0301", shownName("Ane\u0301"))
         // A lone surrogate draws as a replacement box, so it isn't hidden.
         assertEquals("\uD800", shownName("\uD800"))
         assertEquals(
