@@ -115,8 +115,9 @@ impl SyncEngine {
             });
         }
         // A JMAP account under its writer lock, as a sync: it stores up to
-        // 200 headers (#1572). `run_jmap` takes the lock itself.
-        let found = match self.run_jmap(account, |s| {
+        // 200 headers (#1572). `run_jmap_within` takes the lock itself, and
+        // gives up on a silent server as an open does (#2340).
+        let found = match self.run_jmap_within(account, |s| {
             let parsed = parsed.clone();
             Box::pin(async move { s.search_server(FolderId(folder_id), &parsed).await })
         }) {

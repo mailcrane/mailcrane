@@ -22,7 +22,7 @@
 
 use super::deadline::{Deadline, OPEN_LIMIT};
 use super::*;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::Instant;
 
 /// Whether a job may run a second time after the connection failed under
@@ -131,6 +131,9 @@ pub(crate) struct ConnectionPool {
     /// user signs in again, so its rejections are checked against this,
     /// not the sign-in of the job that reused it (#1872 review).
     login_epochs: Mutex<HashMap<i64, mailcrane_store::SignInEpoch>>,
+    /// How many bounded calls wait for each account's connection: other
+    /// calls let them go first (#2340 review).
+    bounded_waiting: Mutex<HashMap<i64, Arc<AtomicUsize>>>,
 }
 
 impl ConnectionPool {
@@ -141,6 +144,7 @@ impl ConnectionPool {
             sweeper: Mutex::new(None),
             stopped: Arc::new(AtomicBool::new(false)),
             login_epochs: Mutex::new(HashMap::new()),
+            bounded_waiting: Mutex::new(HashMap::new()),
         })
     }
 
@@ -181,6 +185,15 @@ impl ConnectionPool {
     fn slot(&self, account: AccountId) -> Arc<Mutex<Slot>> {
         let mut slots = self.slots.lock().unwrap_or_else(|p| p.into_inner());
         slots.entry(account.0).or_default().clone()
+    }
+
+    /// The count of bounded calls waiting for `account`'s connection.
+    fn bounded_waiting(&self, account: AccountId) -> Arc<AtomicUsize> {
+        let mut waiting = self
+            .bounded_waiting
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        waiting.entry(account.0).or_default().clone()
     }
 
     /// Connections opened for `account` so far (tests).
@@ -239,11 +252,24 @@ impl ConnectionPool {
         let mut deadline = bounded.then(|| Deadline::start(config.open_limit));
         self.start_sweeper();
         let slot = self.slot(account);
+        let waiting = self.bounded_waiting(account);
         let mut slot = match &deadline {
             // Another call holds the connection for the whole limit: give
             // up without having touched it.
-            Some(deadline) => deadline.lock(&slot).ok_or(PoolError::Job(TIMED_OUT))?,
-            None => slot.lock().unwrap_or_else(|p| p.into_inner()),
+            Some(deadline) => {
+                let _queued = Queued::start(&waiting);
+                deadline.lock(&slot).ok_or(PoolError::Job(TIMED_OUT))?
+            }
+            None => {
+                // A bounded call polls for the connection, so a call parked
+                // in `lock` would win every hand-over and a run of short
+                // jobs could starve it: wait until none is waiting. That
+                // wait ends, as a bounded call gives up at its limit.
+                while waiting.load(Ordering::SeqCst) > 0 {
+                    std::thread::sleep(GIVE_WAY_POLL);
+                }
+                slot.lock().unwrap_or_else(|p| p.into_inner())
+            }
         };
         // Lock order: the account's WriteLock, if needed, is taken before
         // this point, never while the connection is held (see
@@ -291,10 +317,7 @@ impl ConnectionPool {
                     // Dead or in an unknown state: never reused.
                     drop(conn);
                     let room = deadline.as_ref().is_none_or(Deadline::room_for_retry);
-                    if retry == Retry::Idempotent
-                        && attempts < 2
-                        && worth_retrying(&error)
-                        && room
+                    if retry == Retry::Idempotent && attempts < 2 && worth_retrying(&error) && room
                     {
                         continue;
                     }
@@ -423,6 +446,26 @@ thread_local! {
     /// How many pooled connections this thread holds right now (nested
     /// `run` calls would count twice; there are none).
     static HOLDING: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+}
+
+/// How often a call checks whether bounded calls still wait for the
+/// connection it wants.
+const GIVE_WAY_POLL: Duration = Duration::from_millis(5);
+
+/// Counts a bounded call as waiting for the connection while it lives.
+struct Queued<'a>(&'a AtomicUsize);
+
+impl<'a> Queued<'a> {
+    fn start(waiting: &'a AtomicUsize) -> Self {
+        waiting.fetch_add(1, Ordering::SeqCst);
+        Queued(waiting)
+    }
+}
+
+impl Drop for Queued<'_> {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::SeqCst);
+    }
 }
 
 /// Marks the current thread as holding a pooled connection while it lives.
@@ -574,12 +617,11 @@ fn open(
         }
         None => runtime.block_on(connect),
     };
-    let session = session
-        .map_err(|e| {
-            let e = CoreSyncError::from(e);
-            log_failure("connect", &e, None);
-            PoolError::Connect(e.kind())
-        })?;
+    let session = session.map_err(|e| {
+        let e = CoreSyncError::from(e);
+        log_failure("connect", &e, None);
+        PoolError::Connect(e.kind())
+    })?;
     Ok(Pooled {
         runtime,
         session,

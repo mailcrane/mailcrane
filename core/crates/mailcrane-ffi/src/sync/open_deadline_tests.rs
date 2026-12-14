@@ -361,6 +361,52 @@ fn open_gives_up_while_a_hung_pooled_job_holds_the_connection() {
 }
 
 #[test]
+fn open_gives_up_not_to_a_run_of_short_jobs() {
+    // Short pooled jobs back to back from two threads, for three times the
+    // limit: none holds the connection long, and an open among them gets
+    // its turn rather than losing every hand-over (#2340 review).
+    let runtime = runtime_for_fakes();
+    let s = synced(&runtime, 2);
+    let id = ids(&s.path, s.folder)[0];
+    let cert = s.engine.extra_root_cert();
+    let stop = std::sync::atomic::AtomicBool::new(false);
+    let ran = std::sync::atomic::AtomicUsize::new(0);
+
+    std::thread::scope(|scope| {
+        let busy = || {
+            let store = Store::open(&s.path).expect("store");
+            let login = || imap_login(&store, s.account, cert.as_deref());
+            let until = Instant::now() + LIMIT * 3;
+            while Instant::now() < until && !stop.load(std::sync::atomic::Ordering::SeqCst) {
+                let done =
+                    s.engine
+                        .pool
+                        .run(s.account, login, Retry::Idempotent, &(), |_session, ()| {
+                            Box::pin(async {
+                                tokio::time::sleep(Duration::from_millis(20)).await;
+                                Ok(())
+                            })
+                        });
+                assert!(done.is_ok());
+                ran.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            }
+        };
+        scope.spawn(busy);
+        scope.spawn(busy);
+        while ran.load(std::sync::atomic::Ordering::SeqCst) < 4 {
+            std::thread::yield_now();
+        }
+        let started = Instant::now();
+        let opened = s.engine.fetch_body(id);
+        let took = started.elapsed();
+        stop.store(true, std::sync::atomic::Ordering::SeqCst);
+        assert_eq!(opened, Ok(()));
+        assert!(took < LIMIT, "the open waited {took:?} for its turn");
+    });
+    assert_eq!(errors(&s.listener), vec![], "no error");
+}
+
+#[test]
 fn open_gives_up_not_on_a_body_that_keeps_arriving() {
     // Slow but steady: a chunk every fifth of the limit, three times the
     // limit in all. Silence is what's limited, not time.
@@ -414,7 +460,11 @@ fn open_gives_up_not_before_retrying_a_connection_the_server_closed() {
     // connection still runs within the limit.
     let runtime = runtime_for_fakes();
     let s = synced(&runtime, 2);
-    let dropping = twin(&runtime, &s.imap, Fault::DropAfterCommandOnce("UID FETCH".into()));
+    let dropping = twin(
+        &runtime,
+        &s.imap,
+        Fault::DropAfterCommandOnce("UID FETCH".into()),
+    );
     s.move_to(&dropping);
     let id = ids(&s.path, s.folder)[0];
 
@@ -441,12 +491,60 @@ fn open_gives_up_on_a_server_search_never_answered() {
 
     let started = Instant::now();
     assert_eq!(
-        s.engine.search_server(s.folder.0, "Message".into()).map(|_| ()),
+        s.engine
+            .search_server(s.folder.0, "Message".into())
+            .map(|_| ()),
         timeout()
     );
     within_bound(started.elapsed());
     assert_eq!(errors(&s.listener), vec![SyncErrorKind::Timeout], "once");
     assert!(!s.engine.pool.is_open(s.account));
+    hold.release();
+}
+
+#[test]
+fn open_gives_up_on_a_jmap_server_search_never_answered() {
+    let runtime = runtime_for_fakes();
+    let hold = Hold::new();
+    let server = runtime.block_on(async {
+        FakeJmap::builder()
+            .user("ana@example.org", "pw")
+            .email(FakeEmail {
+                id: "m1".into(),
+                mailbox_id: "mb-inbox".into(),
+                received_at: "2026-11-21T08:00:00Z".into(),
+                subject: "Hello".into(),
+                from: "bob@example.net".into(),
+                seen: false,
+                raw: "From: bob@example.net\r\nSubject: Hello\r\n\r\nBody\r\n".into(),
+            })
+            // Only the search's request names the word searched for.
+            .fault(Fault::HoldOnce {
+                text: "needle".into(),
+                hold: hold.clone(),
+            })
+            .start()
+            .await
+            .expect("fake jmap")
+    });
+    let dir = tempfile::tempdir().expect("tempdir");
+    let listener = Arc::new(Collect::default());
+    let (_lease, engine, _path, account) = jmap_engine_with(&dir, &server, listener.clone());
+    let inbox = engine
+        .refresh_folders(account.0)
+        .expect("folders")
+        .expect("an inbox");
+    assert_eq!(engine.sync_folder(inbox), Ok(1));
+    shorten(&engine);
+    listener.0.lock().expect("events").clear();
+
+    let started = Instant::now();
+    assert_eq!(
+        engine.search_server(inbox, "needle".into()).map(|_| ()),
+        timeout()
+    );
+    within_bound(started.elapsed());
+    assert_eq!(errors(&listener), vec![SyncErrorKind::Timeout], "once");
     hold.release();
 }
 

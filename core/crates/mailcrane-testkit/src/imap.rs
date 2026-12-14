@@ -1266,7 +1266,11 @@ async fn handle_imap_command(
 
 /// `Fault::TrickleOnce` for this command line, the first time only: the
 /// chunk size and the pause before each chunk.
-fn trickle_fault(shared: &Shared, faults: &[Fault], line: &str) -> Option<(usize, std::time::Duration)> {
+fn trickle_fault(
+    shared: &Shared,
+    faults: &[Fault],
+    line: &str,
+) -> Option<(usize, std::time::Duration)> {
     faults.iter().find_map(|fault| {
         let Fault::TrickleOnce { text, chunk, every } = fault else {
             return None;
