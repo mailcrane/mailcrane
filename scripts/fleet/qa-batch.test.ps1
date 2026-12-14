@@ -338,8 +338,10 @@ foreach ($flow in 'search-finds-message', 'compose-opens') {
     Check ($bad.Count -eq 0) "every selector in $flow.yaml is a string in strings.xml, a fixture subject or a testTag$(if ($bad.Count) { ': ' + ($bad -join ', ') })"
 }
 # The mail flows (#2252) and their sign-in: the same check. Beyond strings.xml they may name the text the flow
-# types itself, a wait for text that never shows (a pause, never a sleep), and the remote-image fixture.
-$mailExtra = @('Maestro undo body', 'Maestro archive body', '1993', '1465', 'maestro-never-shown-text', (Get-Content -LiteralPath (Join-Path $repoRoot 'tests/fixtures/mime/hidden-remote-image.eml') -Raw))
+# types itself, a wait for text that never shows (a pause, never a sleep), and the remote-image fixture's
+# subject and first line (tests/fixtures/mime/hidden-remote-image.eml), named here like the fixture subjects
+# above: reading the file would make ci.yml's pick step run the fleet jobs for tests/fixtures too.
+$mailExtra = @('Maestro undo body', 'Maestro archive body', '1993', '1465', 'maestro-never-shown-text', 'Synthetic: remote images hidden by layout tricks (#1003)', 'Each block below hides a remote image')
 $mailFlows = @(Get-ChildItem -LiteralPath (Join-Path $repoRoot 'android/maestro/mail') -Filter *.yaml | ForEach-Object { "android/maestro/mail/$($_.Name)" })
 Check ($mailFlows.Count -eq 4) "android/maestro/mail has the four mail flows (got $($mailFlows.Count))"
 foreach ($flow in @($mailFlows) + 'android/maestro/common/start-with-dev-mail.yaml' + 'android/maestro/common/dismiss-contacts-prompt.yaml') {
