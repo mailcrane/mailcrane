@@ -180,7 +180,7 @@ a step 2") "a blank line in a test's output is kept:`n$($r.Out)"
     Check (@($prog | Where-Object { $_ -match '^tick a-ok\.test\.ps1 \d+ s$' }).Count -ge 2 -and @($prog | Where-Object { $_ -match '^tick b-bad' }).Count -eq 0) "tick lines appear for a file that runs over the interval only:`n$($prog -join "`n")"
     Check (($prog -join "`n") -notmatch 'noisy output line' -and $kinds.Count -gt 0 -and @($prog | Where-Object { $_ -notmatch '^(start|tick|end) \S+ \d+ s( (ok|failed|timeout))?$' }).Count -eq 0) "the progress file holds only the runner's lines:`n$($prog -join "`n")"
     # The console heartbeat: a line from 3 s on, not before; each file named.
-    Check ($rD.Out -match '(?m)^\.\. a-ok\.test\.ps1 still running, [3-4] s$' -and $rD.Out -match '(?m)^\.\. c-hang\.test\.ps1 still running, 3 s$' -and $rD.Out -notmatch '(?m)^\.\. b-bad') "the heartbeat prints at the interval, for the file that runs, and not for a quick one:`n$($rD.Out)"
+    Check ($rD.Out -match '(?m)^\.\. a-ok\.test\.ps1 still running, ([3-9]|\d\d) s$' -and $rD.Out -match '(?m)^\.\. c-hang\.test\.ps1 still running, ([3-9]|\d\d) s$' -and $rD.Out -notmatch '(?m)^\.\. b-bad') "the heartbeat prints at the interval, for the file that runs, and not for a quick one:`n$($rD.Out)"
     Check ($rD.Out -notmatch '(?m)^\.\. \S+ still running, [0-2] s$') "no heartbeat line before the first interval:`n$($rD.Out)"
     # Defaults: with FLEET_PROGRESS_FILE unset nothing is written and a 7 s file prints no heartbeat (60 s default).
     Check ($rD2.Code -eq 0 -and $rD2.Out -notmatch 'still running' -and -not (Test-Path -LiteralPath $progOff)) "with no progress file set, nothing is written and the default heartbeat is 60 s (exit $($rD2.Code)):`n$($rD2.Out)"

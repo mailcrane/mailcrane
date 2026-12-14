@@ -30,7 +30,7 @@ be refreshed from any run's log. -PlanOnly prints every shard's planned size and
 
 Progress (#2248): every -HeartbeatSeconds (60) of a running test the console gets ".. <name> still running, <n> s".
 When $env:FLEET_PROGRESS_FILE is set, one line per event is appended to it and flushed: "start <name> <elapsed s>",
-"tick <name> <n> s" every -TickSeconds (30), and "end <name> <n> s <ok|failed|timeout>". ci.yml uploads it as an
+"tick <name> <n> s" every -TickSeconds (30), and "end <name> <n> s <ok|failed|timeout|deadline|error>". ci.yml uploads it as an
 artifact with if: always(), so a cancelled job still leaves it. If the runner VM itself stops, nothing here can help.
 
 Exit code: 0 when every test passed, 1 when any failed, timed out or didn't run (or none was found), with
@@ -375,6 +375,10 @@ function Write-NewOutput($Output, [switch] $Final) {
 # stopped. Only this script's own lines, never a test's output. An unwritable path warns once and is dropped: the
 # run never fails because of its own bookkeeping.
 $progressFile = $env:FLEET_PROGRESS_FILE
+if ($progressFile -and -not $PlanOnly -and -not $CheckTimes) {
+    # A fresh file per run, so a re-run on the same path doesn't mix two runs' lines.
+    try { [IO.File]::WriteAllText($progressFile, '', (New-Object Text.UTF8Encoding $false)) } catch { }
+}
 function Write-Progress-Line([string] $Line) {
     if (-not $script:progressFile) { return }
     try {
@@ -407,6 +411,8 @@ foreach ($t in $tests) {
     $out = [IO.Path]::GetTempFileName()
     $output = $null
     $timedOut = $false
+    # What the progress file's end line says: set at each outcome below; 'error' if nothing classified the test.
+    $state = 'error'
     $p = $null
     try {
         # Its own process, so a hang can be ended without ending this one. Through cmd, so stdout and stderr
@@ -456,30 +462,37 @@ foreach ($t in $tests) {
         if (-not $output) {
             Write-Host "::error title=Fleet script tests::$($t.Name)'s output couldn't be read"
             $failed += $t.Name
+            $state = 'failed'
             continue
         }
         Write-NewOutput $output -Final
         if ($output.Failed) {
             Write-Host "::error title=Fleet script tests::$($t.Name)'s output couldn't be read"
             $failed += $t.Name
+            $state = 'failed'
         } elseif ($timedOut -and $limit -lt $ownLimit) {
             # Cut short by the run's deadline, not by its own limit: not necessarily this test's fault.
             Write-Host "::error title=Fleet script tests::$($t.Name) stopped at the run's $DeadlineSeconds s deadline (after $limit s)"
             $failed += $t.Name
+            $state = 'deadline'
         } elseif ($timedOut) {
             Write-Host "::error title=Fleet script tests::$($t.Name) timed out after $limit s"
             $failed += $t.Name
+            $state = 'timeout'
         } elseif ($p.ExitCode -ne 0) {
             $failed += $t.Name
+            $state = 'failed'
+        } else {
+            $state = 'ok'
         }
     } catch {
         # Windows refused to start, wait on or stop the test: that test fails by name, and the run goes on.
         Write-Host "::error title=Fleet script tests::$($t.Name) couldn't be run: $($_.Exception.Message)"
         $failed += $t.Name
+        $state = 'error'
     } finally {
         if ($watch) {
             $secs = $watch.Elapsed.TotalSeconds
-            $state = if ($timedOut) { 'timeout' } elseif ($failed -contains $t.Name) { 'failed' } else { 'ok' }
             Write-Progress-Line "end $($t.Name) $([math]::Round($secs)) s $state"
             $ranSeconds += $secs
             Write-Host "-- $($t.Name) $([math]::Round($secs)) s"
