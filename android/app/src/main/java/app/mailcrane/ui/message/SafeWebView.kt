@@ -523,8 +523,15 @@ internal class MessageWebView(
         if (isAttachedToWindow) startSettling()
     }
 
-    /** The page loaded last shows, its first frame on screen (#2272): [onCommitted] is told. */
-    fun pageCommitted() = onCommitted()
+    /**
+     * The page loaded last shows, its first frame on screen (#2272): [onCommitted] is told, and the next layout tells
+     * [onHeight] its height even if unchanged (#2272 self-review), so a page whose height came before its frame, and
+     * stays, is told it after the frame.
+     */
+    fun pageCommitted() {
+        onCommitted()
+        reportAgain()
+    }
 
     /** The page loaded last is drawn: [onDrawn] is told, and a view waiting for it starts to settle once placed. */
     fun pageDrawn() {

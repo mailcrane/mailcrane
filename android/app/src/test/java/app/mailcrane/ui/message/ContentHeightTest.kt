@@ -479,22 +479,34 @@ class ContentHeightTest {
 
         page(DRAWN_PX)
         assertEquals("a height alone isn't the page shown", LaidOut.TIMED_OUT, laidOut.last())
+        // Its text shows, though its page still isn't drawn (a slow remote image): laid out once its height, which
+        // came before the frame and doesn't change, has settled, so the list has it first (#2272 self-review).
         committed()
-        timePasses(MessageWebView.SETTLE_MS)
-        assertEquals(
-            "a frame with no height since isn't the page shown (#2272 review)",
-            LaidOut.TIMED_OUT,
-            laidOut.last(),
-        )
-        // Its text shows, though its page still isn't drawn (a slow remote image): laid out once that height has
-        // settled, so the list has it first (#2272 self-review).
-        page(DRAWN_PX + 1)
         assertEquals("not before the list has its height", LaidOut.TIMED_OUT, laidOut.last())
         timePasses(MessageWebView.SETTLE_MS)
         assertEquals("shown", LaidOut.DONE, laidOut.last())
         drawn()
         throughToTheList()
         assertEquals("drawn at last", LaidOut.DONE, laidOut.last())
+    }
+
+    /**
+     * #2272 review: a timed-out page whose first frame is on screen with no height (the card's header alone) isn't
+     * the message shown; it is once a layout of it has a height, and that has settled.
+     */
+    @Test
+    fun aPageShownWithNoHeightIsTimedOutUntilItHasOne() {
+        val laidOut = mutableListOf<LaidOut>()
+        compose.setContent { LazyColumn { item { body(onLaidOut = { laidOut += it }) } } }
+        compose.waitForIdle()
+        timePasses(MessageWebView.DRAW_MAX_MS)
+        committed()
+        timePasses(MessageWebView.SETTLE_MS)
+        assertEquals("a frame with no height isn't the page shown", LaidOut.TIMED_OUT, laidOut.last())
+        page(DRAWN_PX)
+        assertEquals("not before the list has its height", LaidOut.TIMED_OUT, laidOut.last())
+        timePasses(MessageWebView.SETTLE_MS)
+        assertEquals("shown", LaidOut.DONE, laidOut.last())
     }
 
     /** #2272: a page not drawn in time but drawn later is laid out then, with no restart. */
