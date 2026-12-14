@@ -796,7 +796,8 @@ pub(crate) fn html_document(body: &str, allow_remote: bool) -> String {
          <meta charset=\"utf-8\">\
          <meta name=\"referrer\" content=\"no-referrer\">\
          <meta http-equiv=\"Content-Security-Policy\" content=\"default-src 'none'; \
-         img-src {CID_SCHEME}: data:{remote}; style-src 'unsafe-inline'\">\
+         img-src {CID_SCHEME}: data:{remote}; style-src 'unsafe-inline'; \
+         form-action 'none'; base-uri 'none'\">\
          <meta name=\"viewport\" content=\"width=device-width\">\
          <style>body{{margin:16px;overflow-wrap:break-word}}\
          {bidi}\
@@ -1918,8 +1919,12 @@ pub(crate) mod tests {
         // Both are complete documents with the same policy.
         for doc in [html.as_str(), quoted] {
             assert!(doc.starts_with("<!DOCTYPE html>"), "{doc}");
+            // #1965: form-action and base-uri don't fall back to default-src.
             assert!(
-                doc.contains("content=\"default-src 'none'; img-src"),
+                doc.contains(
+                    "content=\"default-src 'none'; img-src mailcrane-cid: data:; \
+                     style-src 'unsafe-inline'; form-action 'none'; base-uri 'none'\""
+                ),
                 "{doc}"
             );
             assert!(!doc.contains("data: https:"), "{doc}");
@@ -2060,7 +2065,7 @@ Content-Type: text/html
         }
         assert!(html.contains(
             "content=\"default-src 'none'; img-src mailcrane-cid: data:; \
-             style-src 'unsafe-inline'\""
+             style-src 'unsafe-inline'; form-action 'none'; base-uri 'none'\""
         ));
         assert!(!html.contains("https:"));
         assert_eq!(m.cc[0].email, "cy@example.net");
@@ -2069,7 +2074,10 @@ Content-Type: text/html
         let (html, blocked) = html_of(&m);
         assert_eq!(blocked, 0);
         assert!(html.contains("src=\"https://example.com/a.png\""));
-        assert!(html.contains("img-src mailcrane-cid: data: https:;"));
+        assert!(html.contains(
+            "content=\"default-src 'none'; img-src mailcrane-cid: data: https:; \
+             style-src 'unsafe-inline'; form-action 'none'; base-uri 'none'\""
+        ));
         assert!(!html.contains("<script"));
     }
 
