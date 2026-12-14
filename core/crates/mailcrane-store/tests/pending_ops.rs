@@ -809,6 +809,8 @@ fn a_claimed_action_is_too_late_to_undo_and_one_undone_first_is_not_sent() -> R 
     assert_eq!(f.store.claim_op(op, 0)?, Some(vec![b]), "only b is sent");
     // A second replay that read the same queue can't claim it too (#875 review).
     assert_eq!(f.store.claim_op(op, 0)?, None, "claimed once");
+    // Still queued, so that replay stops there (#2204 self-review).
+    assert!(f.store.op_queued(op)?);
     assert_eq!(
         f.store.cancel_queued(b.message_id)?,
         None,
@@ -827,6 +829,10 @@ fn a_claimed_action_is_too_late_to_undo_and_one_undone_first_is_not_sent() -> R 
         .ok_or("queued")?;
     assert_eq!(f.store.cancel_queued(c.message_id)?, Some(f.inbox));
     assert_eq!(f.store.claim_op(flag, 0)?, None);
+    assert!(
+        !f.store.op_queued(flag)?,
+        "undone: gone, the replay goes on"
+    );
 
     // An opposite action queued after the claim is a new action, not a cancel.
     let flag = f

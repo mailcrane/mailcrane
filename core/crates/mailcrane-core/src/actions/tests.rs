@@ -2186,6 +2186,73 @@ async fn a_destination_search_dropping_every_pass_lets_the_folder_reset() {
     .await;
 }
 
+/// #2204 self-review: a step-0 move whose destination step loses the
+/// connection on every pass, then a later move already copied (step 1).
+/// The copied one needs only INBOX, so it is finished first, and the
+/// folder is reset once the step-0 move has had its tries; it is never
+/// held up by a search on a connection already lost.
+#[tokio::test]
+async fn a_copied_move_is_not_held_up_by_a_lost_destination_step() {
+    let (imap, s, events) = archive_with_lost_copy_reply().await;
+    act(&s, 2, Action::Archive, &events);
+    let copied = s.store.pending_ops(s.account).expect("ops")[1].id;
+    s.store.set_op_step(copied, 1).expect("step");
+    imap.mailbox().deliver("Archive", with_id(2)).await;
+    renumber_inbox_keeping_archive(&imap, &s, &[3, 1, 2]).await;
+
+    let mut runs = 0;
+    while s.store.count_pending_ops(s.account).expect("count") > 0 && runs < 8 {
+        runs += 1;
+        replay_at_with(
+            &imap,
+            &s,
+            &events,
+            Fault::DropAfterCommandOnce("SELECT Archive".into()),
+            NOW + 10_000 * runs,
+        )
+        .await;
+    }
+    assert_eq!(s.store.count_pending_ops(s.account).expect("count"), 0);
+    assert!(runs <= 5, "reset after the tries, not {runs} runs");
+    assert_eq!(
+        copies_of(&imap, "INBOX", 2).await,
+        0,
+        "the copied move finished"
+    );
+    assert_eq!(copies_of(&imap, "Archive", 2).await, 1);
+    assert_eq!(copies_of(&imap, "INBOX", 1).await, 1, "nothing deleted");
+    assert_eq!(copies_of(&imap, "Archive", 1).await, 1);
+}
+
+/// #2204 self-review: past its tries, the destination search finds the
+/// copy but INBOX can't be selected again after it. The copy is never
+/// taken for none, which would drop the move and leave a duplicate: a
+/// later pass that can select INBOX finishes it.
+#[tokio::test]
+async fn a_copy_found_before_the_source_reselect_fails_is_kept() {
+    let (imap, s, events) = archive_with_lost_copy_reply().await;
+    renumber_inbox_keeping_archive(&imap, &s, &[3, 1, 2]).await;
+
+    for run in 1..=6 {
+        replay_at_with(
+            &imap,
+            &s,
+            &events,
+            Fault::RefuseCommand {
+                folder: Some("Archive".into()),
+                text: "SELECT INBOX".into(),
+            },
+            NOW + 10_000 * run,
+        )
+        .await;
+        assert_eq!(s.store.count_pending_ops(s.account).expect("count"), 1);
+    }
+    replay_now(&imap, &s, &events, NOW + 100_000).await;
+    assert_eq!(s.store.count_pending_ops(s.account).expect("count"), 0);
+    assert_eq!(copies_of(&imap, "INBOX", 1).await, 0, "no duplicate");
+    assert_eq!(copies_of(&imap, "Archive", 1).await, 1);
+}
+
 /// #2204 review: three step-0 moves to a destination that refuses every
 /// search for now. Each failing pass counts a try on all three, not on the
 /// first only, so the folder is reset after about COPY_SEARCH_TRIES passes,

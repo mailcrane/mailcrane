@@ -2389,6 +2389,18 @@ impl Store {
         Ok(Some(messages))
     }
 
+    /// Whether `op` is still queued: after a [`Store::claim_op`] that got
+    /// `None`, tells an action claimed or counted elsewhere (still queued)
+    /// from one undone or finished meanwhile (gone) (#2204 self-review).
+    pub fn op_queued(&self, op: OpId) -> Result<bool, StoreError> {
+        let queued = self.conn.query_row(
+            "SELECT EXISTS (SELECT 1 FROM pending_ops WHERE id = ?1)",
+            params![op.0],
+            |r| r.get(0),
+        )?;
+        Ok(queued)
+    }
+
     /// The action failed for now: records the attempt and when to try next.
     /// `error` is a short code such as `network`, never server text.
     pub fn defer_op(
