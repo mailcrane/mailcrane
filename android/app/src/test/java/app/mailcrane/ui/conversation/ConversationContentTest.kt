@@ -380,7 +380,8 @@ class ConversationContentTest {
 
     /**
      * #2225 self-review: a card already seen that loads its page again (its images released once seen, or its quote
-     * opened) stays seen, so its read doesn't restart; the cards below it are held until it's laid out again.
+     * opened) stays seen, so its read doesn't restart, and so does a card below it already seen: its "after 2 seconds"
+     * read mustn't start again either. Without the fix the second dropped out of view as the first reloaded.
      */
     @Test
     fun aSeenCardLoadingAgainStaysShown() {
@@ -393,7 +394,8 @@ class ConversationContentTest {
         firstLaidOut = false
         compose.waitForIdle()
         assertEquals("seen before its reload", true, shown[1L])
-        assertEquals("below a card being laid out again", false, shown[2L])
+        assertEquals("below a card being laid out again, but seen before", true, shown[2L])
+        assertEquals("only its header peeks in", false, shown[3L])
 
         firstLaidOut = true
         compose.waitForIdle()
