@@ -32,6 +32,8 @@ The worktree whose HEAD is recorded. Default: the current directory.
 .PARAMETER Repo
 owner/name. Default: mailcrane/mailcrane.
 
+A leading BOM in the body is dropped when the line is written back (#2365).
+
 .EXAMPLE
 scripts/fleet/reviewed-head.ps1 -Pr 2178
 #>
