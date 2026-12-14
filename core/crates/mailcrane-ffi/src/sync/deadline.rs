@@ -120,8 +120,8 @@ impl Deadline {
 
     /// Takes `lock`, waiting at most for the rest of the limit: `None` if
     /// another call still holds it then. While it waits, `holder` tells
-    /// how many bytes the call holding the lock has heard from the server
-    /// (`None` while there is no such count): if that grows, the server is
+    /// how many bytes the call holding (or last holding) the lock has heard
+    /// from the server (`None` while there is no such count): if that grows, the server is
     /// answering, so the silence starts again (#2340 review). A holder the
     /// server doesn't answer still can't keep this waiting for longer than
     /// the limit. A poisoned lock is taken anyway, as the pool does
@@ -133,14 +133,19 @@ impl Deadline {
     ) -> Option<MutexGuard<'a, T>> {
         let mut seen = holder();
         loop {
-            match lock.try_lock() {
-                Ok(guard) => return Some(guard),
-                Err(TryLockError::Poisoned(p)) => return Some(p.into_inner()),
-                Err(TryLockError::WouldBlock) => {}
-            }
+            let guard = match lock.try_lock() {
+                Ok(guard) => Some(guard),
+                Err(TryLockError::Poisoned(p)) => Some(p.into_inner()),
+                Err(TryLockError::WouldBlock) => None,
+            };
+            // Looked at once more after taking it: the holder's last answer
+            // may have come just before it let go.
             let now = holder();
             if now.is_some() && now != seen {
                 self.heard();
+            }
+            if guard.is_some() {
+                return guard;
             }
             seen = now;
             if self.expired() {

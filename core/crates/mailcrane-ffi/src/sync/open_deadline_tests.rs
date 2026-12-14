@@ -740,7 +740,11 @@ fn open_gives_up_not_while_the_open_before_it_is_still_downloading() {
     });
     assert_eq!(first, Ok(()));
     assert_eq!(second.0, Ok(()), "the second open, after {:?}", second.1);
-    assert!(second.1 > LIMIT * 2, "it waited past the limit: {:?}", second.1);
+    assert!(
+        second.1 > LIMIT * 2,
+        "it waited past the limit: {:?}",
+        second.1
+    );
     assert!(errors(&listener).is_empty());
     assert!(body_of(&path, list[1]).is_some());
 }
@@ -807,4 +811,52 @@ fn open_gives_up_on_a_jmap_search_and_still_threads_what_it_stored() {
         .expect("m2's header");
     assert!(header.details.thread_id.is_some(), "threaded");
     hold.release();
+}
+
+#[test]
+fn open_gives_up_not_when_the_call_before_it_was_answered_late() {
+    // The call holding the connection waits most of the limit for the
+    // server, which then answers: the open queued behind it counts from
+    // that answer, so it still has the whole limit for its own slow but
+    // steady body (#2340 review).
+    let runtime = runtime_for_fakes();
+    let s = synced(&runtime, 2);
+    let trickle = twin(
+        &runtime,
+        &s.imap,
+        Fault::TrickleOnce {
+            text: "UID FETCH".into(),
+            chunk: 64,
+            every: LIMIT / 5,
+        },
+    );
+    s.move_to(&trickle);
+    let id = ids(&s.path, s.folder)[0];
+    let cert = s.engine.extra_root_cert();
+    let (started_tx, started_rx) = std::sync::mpsc::channel();
+
+    let opened = std::thread::scope(|scope| {
+        let slow = scope.spawn(|| {
+            let store = Store::open(&s.path).expect("store");
+            let login = || imap_login(&store, s.account, cert.as_deref());
+            s.engine
+                .pool
+                .run(s.account, login, Retry::Idempotent, &(), |session, ()| {
+                    let _ = started_tx.send(());
+                    Box::pin(async move {
+                        tokio::time::sleep(LIMIT * 4 / 5).await;
+                        session.noop().await.map_err(CoreSyncError::from)
+                    })
+                })
+        });
+        started_rx
+            .recv_timeout(Duration::from_secs(30))
+            .expect("the slow call holds the connection");
+        let opened = s.engine.fetch_body(id);
+        assert!(slow.join().expect("slow call").is_ok());
+        opened
+    });
+    assert_eq!(opened, Ok(()));
+    assert!(errors(&s.listener).is_empty());
+    assert!(body_of(&s.path, id).is_some());
 }

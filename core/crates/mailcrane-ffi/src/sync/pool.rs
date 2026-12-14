@@ -265,8 +265,11 @@ impl ConnectionPool {
                 // A bounded call polls for the connection, so a call parked
                 // in `lock` would win every hand-over and a run of short
                 // jobs could starve it: wait until none is waiting. That
-                // wait ends, as a bounded call gives up at its limit.
-                while waiting.load(Ordering::SeqCst) > 0 {
+                // wait ends, as a bounded call gives up at its limit, and
+                // lasts one limit at most, so opens one after another can't
+                // hold back a send or a replay for longer (#2340 review).
+                let until = Instant::now() + config.open_limit;
+                while waiting.load(Ordering::SeqCst) > 0 && Instant::now() < until {
                     std::thread::sleep(GIVE_WAY_POLL);
                 }
                 slot.lock().unwrap_or_else(|p| p.into_inner())
@@ -291,7 +294,7 @@ impl ConnectionPool {
                 }
             };
             let received = conn.session.received_bytes();
-            let _held = Held::start(&queue, received.clone());
+            show_held(&queue, received.clone());
             // A reused connection may have been dropped by the network
             // while idle (a carrier NAT does that without a word): while a
             // new one may still be tried, it gets half the limit, so the
@@ -478,34 +481,25 @@ struct Queue {
     /// How many bounded calls wait for the connection: other calls let
     /// them go first (#2340 review).
     bounded_waiting: AtomicUsize,
-    /// The bytes heard on the connection by the call holding it, if any.
+    /// The bytes heard on the connection by the call holding it, or the
+    /// last to hold it.
     holder: Mutex<Option<Arc<AtomicU64>>>,
 }
 
 impl Queue {
-    /// How many bytes the call holding the connection has heard on it, or
-    /// `None` while no call holds a connection (it may be connecting).
+    /// How many bytes the call holding the connection, or the last to hold
+    /// it, has heard on it; `None` before any call has.
     fn holder_heard(&self) -> Option<u64> {
         let holder = self.holder.lock().unwrap_or_else(|p| p.into_inner());
         holder.as_ref().map(|heard| heard.load(Ordering::Relaxed))
     }
 }
 
-/// Shows the bytes heard on the connection to calls waiting for it, while
-/// it lives.
-struct Held<'a>(&'a Queue);
-
-impl<'a> Held<'a> {
-    fn start(queue: &'a Queue, received: Arc<AtomicU64>) -> Self {
-        *queue.holder.lock().unwrap_or_else(|p| p.into_inner()) = Some(received);
-        Held(queue)
-    }
-}
-
-impl Drop for Held<'_> {
-    fn drop(&mut self) {
-        *self.0.holder.lock().unwrap_or_else(|p| p.into_inner()) = None;
-    }
+/// Shows the bytes heard on the connection to calls waiting for it. Kept
+/// after the call lets go, so a waiter that takes the connection next still
+/// sees its last answer, which may have come just before (#2340 review).
+fn show_held(queue: &Queue, received: Arc<AtomicU64>) {
+    *queue.holder.lock().unwrap_or_else(|p| p.into_inner()) = Some(received);
 }
 
 /// Counts a bounded call as waiting for the connection while it lives.
