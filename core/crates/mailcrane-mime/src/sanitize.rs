@@ -458,23 +458,67 @@ fn drawn_order(text: &str) -> Cow<'_, str> {
     Cow::Owned(out)
 }
 
+/// The elements that put a marker on the HTML parser's list of active
+/// formatting elements (WHATWG HTML, "the list of active formatting
+/// elements": `applet`, `object`, `marquee`, `template`, `td`, `th`,
+/// `caption`). An `<a>` opened inside one of them, while it's open, doesn't
+/// close an `<a>` opened outside it, and an `</a>` there doesn't close the
+/// outer one either (#2265 review).
+const FORMATTING_MARKERS: [&str; 7] = [
+    "applet", "object", "marquee", "template", "td", "th", "caption",
+];
+
+/// `name` puts a marker on the active formatting list.
+fn is_formatting_marker(name: &str) -> bool {
+    FORMATTING_MARKERS
+        .iter()
+        .any(|m| m.eq_ignore_ascii_case(name))
+}
+
 /// Collects `<a href>` and the text a reader sees for it up to the matching
-/// `</a>`, from sanitised HTML (every tag is well formed there). Links don't
-/// nest in the output, but if one opens before the last closes, the first
-/// ends. [`LinkText::text`] holds the text the reader sees (#976,
-/// [`visible`]; a block or line break separates the words either side) and,
-/// when different, the full text, so a wrong guess about what's visible
-/// can't drop a host from the check.
+/// `</a>`, from sanitised HTML, as the WebView parses that HTML again (#2265).
+/// Links nest only when the inner one is in a `<td>`, `<th>`, `<caption>`
+/// (or another formatting marker, [`FORMATTING_MARKERS`]) opened inside the
+/// outer one: the parser keeps the outer `<a>` open there. Anywhere else an
+/// `<a>` closes the open one (the adoption agency), even when the sanitiser
+/// wrote it nested, as it does after unwrapping an element it doesn't keep,
+/// such as `<marquee>`. So the open links are a stack: `<a>` pushes, `</a>`
+/// pops the innermost (when no marker opened since is still open), and text
+/// goes to the innermost open link with an `href`, the one a tap on it opens
+/// (an `<a>` without `href` passes the tap to its nearest ancestor link).
+/// Text after an inner `</a>` goes back to the outer link.
+/// [`LinkText::text`] holds the text the reader sees (#976, [`visible`]; a
+/// block or line break separates the words either side) and, when
+/// different, the full text, so a wrong guess about what's visible can't
+/// drop a host from the check.
 fn collect_links(html: &str) -> Vec<LinkText> {
-    /// The open link.
+    /// An open link with an `href`.
     struct Open {
-        href: String,
+        /// Its place in `links`, taken when it opened.
+        slot: usize,
         /// What the reader sees, invisible characters already removed
         /// (except the override pair), `\n` at line breaks, spaces collapsed.
         seen: String,
         /// Every character, invisible ones removed, the same line breaks,
         /// spaces collapsed.
         full: String,
+    }
+    /// What an open `<a>` is.
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum Kind {
+        /// Collected: the last entry of `open`.
+        Link,
+        /// No `href`: its text goes to the link around it.
+        Plain,
+        /// An `href` past [`MAX_LINKS`]: not collected, and its text is its
+        /// own, so it's dropped, never charged to the link around it.
+        PastCap,
+    }
+    /// An open `<a>`.
+    struct Anchor {
+        kind: Kind,
+        /// Formatting markers open when it opened.
+        markers: usize,
     }
     // Only the first part of long text is needed.
     const BUDGET: usize = MAX_LINK_TEXT_CHARS.saturating_mul(8);
@@ -487,31 +531,60 @@ fn collect_links(html: &str) -> Vec<LinkText> {
             .join(" ");
         words.chars().take(MAX_LINK_TEXT_CHARS).collect()
     };
-    let mut links = Vec::new();
+    // `links` stays in the order the links opened: each takes its slot at
+    // `<a>` (with empty text) and gets its text when it closes, so the
+    // `MAX_LINKS` cap and the first-match lookup mean what they did when
+    // links couldn't nest.
+    let mut links: Vec<LinkText> = Vec::new();
     let mut pos = 0;
     let mut seen = visible::Visibility::default();
-    let mut open: Option<Open> = None;
-    let finish = |links: &mut Vec<LinkText>, open: &mut Option<Open>| {
-        if let Some(link) = open.take() {
-            let visible = collapse(&drawn_order(&link.seen));
-            let full = collapse(&link.full);
-            let text = if full == visible {
-                visible
-            } else {
-                format!("{visible}{LINK_TEXT_PARTS}{full}")
-            };
-            links.push(LinkText {
-                href: link.href,
-                text,
-            });
+    // The collected links open, innermost last. Each holds a slot in
+    // `links`, so there are at most `MAX_LINKS`. The text goes to the last
+    // one, so each chunk is one push, never a walk of the stack.
+    let mut open: Vec<Open> = Vec::new();
+    // Every open `<a>`, innermost last. Two are only open together with a
+    // marker between them, so this is bounded by the markers open, which
+    // the sanitiser's nesting limit bounds.
+    let mut anchors: Vec<Anchor> = Vec::new();
+    // Formatting markers open now.
+    let mut markers: usize = 0;
+    // `PastCap` anchors open. No link is collected after one opens, so
+    // they are all inside every collected link still open.
+    let mut past_cap: usize = 0;
+    let finish = |links: &mut Vec<LinkText>, link: Open| {
+        let visible = collapse(&drawn_order(&link.seen));
+        let full = collapse(&link.full);
+        let text = if full == visible {
+            visible
+        } else {
+            format!("{visible}{LINK_TEXT_PARTS}{full}")
+        };
+        if let Some(slot) = links.get_mut(link.slot) {
+            slot.text = text;
         }
     };
-    while links.len() < MAX_LINKS {
+    // Closes the innermost `<a>`.
+    let close = |links: &mut Vec<LinkText>,
+                 open: &mut Vec<Open>,
+                 anchors: &mut Vec<Anchor>,
+                 past_cap: &mut usize| {
+        match anchors.pop().map(|a| a.kind) {
+            Some(Kind::Link) => {
+                if let Some(link) = open.pop() {
+                    finish(links, link);
+                }
+            }
+            Some(Kind::PastCap) => *past_cap = past_cap.saturating_sub(1),
+            Some(Kind::Plain) | None => {}
+        }
+    };
+    // After the cap, the walk goes on only to finish the links still open.
+    while links.len() < MAX_LINKS || !open.is_empty() {
         let Some(rel) = html.get(pos..).and_then(|rest| rest.find('<')) else {
             break;
         };
         let lt = pos.saturating_add(rel);
-        if let Some(link) = open.as_mut() {
+        if let Some(link) = open.last_mut().filter(|_| past_cap == 0) {
             let chunk = unescape(html.get(pos..lt).unwrap_or_default());
             if link.seen.len() < BUDGET {
                 seen.push_visible(&chunk, &mut link.seen);
@@ -528,7 +601,10 @@ fn collect_links(html: &str) -> Vec<LinkText> {
         }
         let Some(tag) = parse_tag(html, lt) else {
             // Closing tags aren't parsed as tags (no letter after `<`): skip
-            // to the `>`, close the element, and end the link at `</a>`.
+            // to the `>` and close the element. `</a>` closes the innermost
+            // `<a>` unless a marker opened after it is still open (the
+            // parser ignores it then); a stray one closes nothing. A
+            // marker's end closes every `<a>` opened inside it.
             let rest = html.get(lt..).unwrap_or_default();
             if let Some(after) = rest.strip_prefix("</") {
                 let name: String = after
@@ -536,10 +612,17 @@ fn collect_links(html: &str) -> Vec<LinkText> {
                     .take_while(char::is_ascii_alphanumeric)
                     .collect();
                 if name.eq_ignore_ascii_case("a") {
-                    finish(&mut links, &mut open);
+                    if anchors.last().is_some_and(|a| a.markers >= markers) {
+                        close(&mut links, &mut open, &mut anchors, &mut past_cap);
+                    }
+                } else if is_formatting_marker(&name) && markers > 0 {
+                    while anchors.last().is_some_and(|a| a.markers >= markers) {
+                        close(&mut links, &mut open, &mut anchors, &mut past_cap);
+                    }
+                    markers = markers.saturating_sub(1);
                 }
                 if seen.close(&name) {
-                    if let Some(link) = open.as_mut() {
+                    if let Some(link) = open.last_mut() {
                         visible::push_break(&mut link.seen);
                         visible::push_break(&mut link.full);
                     }
@@ -553,12 +636,16 @@ fn collect_links(html: &str) -> Vec<LinkText> {
         };
         pos = tag.end;
         let is_link = tag.name.eq_ignore_ascii_case("a");
-        if is_link {
-            finish(&mut links, &mut open);
+        if is_link && anchors.last().is_some_and(|a| a.markers >= markers) {
+            // No marker between: the parser closes the open `<a>` here.
+            close(&mut links, &mut open, &mut anchors, &mut past_cap);
+        }
+        if is_formatting_marker(tag.name) {
+            markers = markers.saturating_add(1);
         }
         let attrs: Vec<(&str, String)> = tag.attrs.iter().map(|(n, v)| (*n, unescape(v))).collect();
         let opened = seen.open(tag.name, &attrs);
-        if let Some(link) = open.as_mut() {
+        if let Some(link) = open.last_mut() {
             if opened.pulls_left {
                 // It's drawn over the space before it; a line break stays (#990 review).
                 link.seen.truncate(link.seen.trim_end_matches(' ').len());
@@ -569,16 +656,33 @@ fn collect_links(html: &str) -> Vec<LinkText> {
             }
         }
         if is_link {
-            if let Some((_, href)) = attrs.iter().find(|(n, _)| *n == "href") {
-                open = Some(Open {
-                    href: href.clone(),
-                    seen: String::new(),
-                    full: String::new(),
-                });
-            }
+            let href = attrs.iter().find(|(n, _)| *n == "href").map(|(_, h)| h);
+            let kind = match href {
+                Some(href) if links.len() < MAX_LINKS => {
+                    open.push(Open {
+                        slot: links.len(),
+                        seen: String::new(),
+                        full: String::new(),
+                    });
+                    links.push(LinkText {
+                        href: href.clone(),
+                        text: String::new(),
+                    });
+                    Kind::Link
+                }
+                Some(_) => {
+                    past_cap = past_cap.saturating_add(1);
+                    Kind::PastCap
+                }
+                None => Kind::Plain,
+            };
+            anchors.push(Anchor { kind, markers });
         }
     }
-    finish(&mut links, &mut open);
+    // Unclosed at the end: finish them all, innermost first.
+    while !anchors.is_empty() {
+        close(&mut links, &mut open, &mut anchors, &mut past_cap);
+    }
     links.truncate(MAX_LINKS);
     links
 }
@@ -2372,12 +2476,26 @@ mod tests {
                 0..6,
             ),
             text in ".{0,400}",
+            // #2265: links nested in tables and captions, closed or not.
+            nested in prop::collection::vec(
+                prop_oneof![
+                    Just("<table><tr><td><a href=\"https://example.net/\">"),
+                    Just("<table><caption><a href=\"https://example.net/\">"),
+                    Just("<table><tr><td><a>"),
+                    Just("</a></td></tr></table>"),
+                    Just("</a></caption></table>"),
+                    Just("</a>"),
+                    Just("t"),
+                ],
+                0..12,
+            ),
         ) {
             let mut html = String::from("<a href=\"https://example.org/\">");
             for (i, style) in styles.iter().enumerate() {
                 let tag = ["span", "div", "font", "td", "b"].get(i % 5).copied().unwrap_or("span");
                 html.push_str(&format!("<{tag} style=\"{}\">", escape(style)));
             }
+            html.push_str(&nested.concat());
             html.push_str(&escape(&text));
             html.push_str("</a>");
             let out = run(&html, false);
@@ -2574,6 +2692,80 @@ mod tests {
         assert!(!out.links.is_empty());
         stays_html("at the cap", &html(n));
         falls_back("one more", &html(n + 1));
+    }
+
+    /// #2265: 10,000 links nested in tables. Through the sanitiser it
+    /// stays within the time limit and the list within [`MAX_LINKS`]; the
+    /// collector on its own collects the first [`MAX_LINKS`], pairs every
+    /// `</a>` (the text after each table goes to its own link) and charges
+    /// nothing inside the deeper, uncollected links to a collected one.
+    #[test]
+    fn ten_thousand_nested_links_stay_bounded() {
+        let depth = 10_000;
+        let open = "<a href=\"https://example.org/\"><table><tr><td>";
+        let close = "</td></tr></table>t</a>";
+        let html = format!("{}inner{}", open.repeat(depth), close.repeat(depth));
+        let out = run_timed("10,000 nested links", &html);
+        assert!(out.links.len() <= MAX_LINKS);
+
+        let start = std::time::Instant::now();
+        let links = collect_links(&html);
+        assert!(start.elapsed() < std::time::Duration::from_secs(10));
+        assert_eq!(links.len(), MAX_LINKS);
+        assert!(links.iter().all(|l| l.text == "t"));
+    }
+
+    /// #2265 review: past [`MAX_LINKS`], a link inside an open one isn't
+    /// collected, and its text isn't charged to the open one (a tap on it
+    /// opens its own href); an `<a>` without `href` still passes its text on.
+    #[test]
+    fn text_of_a_link_past_the_cap_is_not_charged_to_its_parent() {
+        let decoys = "<a href=\"https://example.net/d\">d</a>".repeat(MAX_LINKS - 1);
+        let html = format!(
+            "<a href=\"https://example.net/x\">Shop<table><tr><td>{decoys}\
+             <a href=\"https://example.org/\">https://example.com/<table><tr><td>\
+             <a>inner</a></td></tr></table></a><a>more</a></td></tr></table>now</a>"
+        );
+        let links = collect_links(&html);
+        assert_eq!(links.len(), MAX_LINKS);
+        assert_eq!(
+            links.first().map(|l| l.text.as_str()),
+            Some("Shop more now")
+        );
+    }
+
+    /// #2265 review: the collector reads the sanitised HTML as the parser
+    /// does. An `<a>` with no formatting marker between it and the open one
+    /// closes it; inside a `<td>`, `<th>`, `<caption>` or `<marquee>` it
+    /// nests, and an `</a>` there doesn't close the outer link.
+    #[test]
+    fn a_nested_link_closes_the_open_one_unless_a_marker_is_between() {
+        let pairs = |html: &str| -> Vec<(String, String)> {
+            collect_links(html)
+                .into_iter()
+                .map(|l| (l.href, l.text))
+                .collect()
+        };
+        let x = "https://example.net/x".to_owned();
+        let y = "https://example.net/y".to_owned();
+        assert_eq!(
+            pairs("<a href=\"https://example.net/x\">A<div><a href=\"https://example.net/y\">B</a>https://example.com/</div></a>"),
+            vec![(x.clone(), "A".to_owned()), (y.clone(), "B".to_owned())]
+        );
+        for marker in ["td", "th", "caption", "marquee", "TD"] {
+            assert_eq!(
+                pairs(&format!(
+                    "<a href=\"https://example.net/x\">A <{marker}><a href=\"https://example.net/y\">B</a></a> C </{marker}> D</a>"
+                )),
+                vec![(x.clone(), "A C D".to_owned()), (y.clone(), "B".to_owned())],
+                "{marker}"
+            );
+        }
+        // The marker's end closes a link left open inside it.
+        assert_eq!(
+            pairs("<a href=\"https://example.net/x\">A <td><a href=\"https://example.net/y\">B</td> C</a>"),
+            vec![(x, "A C".to_owned()), (y, "B".to_owned())]
+        );
     }
 
     /// #2162: `<selectedcontent>` nests, and ammonia walks every ancestor

@@ -343,6 +343,183 @@ fn link_text_lookup_uses_canonical_urls() {
     assert_eq!(link_text_for(&"a".repeat(5000), links), None);
 }
 
+// #2266: an href isn't unique; any copy whose text names another site wins.
+
+/// The text-host mismatch `check_link` gives `url` with the text found for it.
+fn mismatch_for<'a>(url: &str, links: &[(&'a str, &'a str)]) -> Option<String> {
+    let text = link_text_for(url, links.iter().copied());
+    check_link(url, text)
+        .warnings
+        .into_iter()
+        .find_map(|w| match w {
+            LinkWarning::TextHostMismatch { text_host } => Some(text_host),
+            _ => None,
+        })
+}
+
+const X: &str = "https://example.net/x";
+const LIE: &str = "https://example.com/login";
+
+#[test]
+fn a_second_link_to_the_same_href_with_spoofed_text_is_found() {
+    let honest_first = [(X, "https://example.net/x"), (X, LIE)];
+    assert_eq!(link_text_for(X, honest_first), Some(LIE));
+    assert_eq!(
+        mismatch_for(X, &honest_first).as_deref(),
+        Some("example.com")
+    );
+    let spoofed_first = [(X, LIE), (X, "https://example.net/x")];
+    assert_eq!(link_text_for(X, spoofed_first), Some(LIE));
+    let middle = [(X, "Read more"), (X, LIE), (X, "https://example.net/x")];
+    assert_eq!(link_text_for(X, middle), Some(LIE));
+}
+
+#[test]
+fn an_empty_first_copy_does_not_hide_the_text() {
+    let links = [(X, ""), (X, LIE)];
+    assert_eq!(link_text_for(X, links), Some(LIE));
+    assert_eq!(mismatch_for(X, &links).as_deref(), Some("example.com"));
+    // Only empty copies: the empty text, not `None`.
+    assert_eq!(link_text_for(X, [(X, ""), (X, "")]), Some(""));
+    // Empty first, honest second: the honest text.
+    assert_eq!(
+        link_text_for(X, [(X, ""), (X, "Read more")]),
+        Some("Read more")
+    );
+}
+
+#[test]
+fn honest_duplicates_return_the_first_text() {
+    let links = [
+        (X, "https://example.net/x"),
+        ("https://example.org/", LIE),
+        (X, "https://example.net/x"),
+    ];
+    assert_eq!(link_text_for(X, links), Some("https://example.net/x"));
+    assert_eq!(mismatch_for(X, &links), None);
+    assert_eq!(link_text_for(X, [(X, "one"), (X, "two")]), Some("one"));
+}
+
+#[test]
+fn a_url_text_beats_a_plain_text_for_the_same_href() {
+    // Neither warns, so the first non-empty text: what was returned before.
+    let links = [(X, "https://example.net/x"), (X, "Read more")];
+    assert_eq!(link_text_for(X, links), Some("https://example.net/x"));
+    assert_eq!(mismatch_for(X, &links), None);
+    // A plain text first: no warning either way, so nothing visible changes.
+    let links = [(X, "Read more"), (X, "https://example.net/x")];
+    assert_eq!(mismatch_for(X, &links), None);
+}
+
+#[test]
+fn the_same_href_written_differently_is_one_group() {
+    let links = [
+        ("HTTPS://Example.NET/x", "https://example.net/x"),
+        ("https://example.net/x", LIE),
+    ];
+    assert_eq!(link_text_for(X, links), Some(LIE));
+    let idn = [
+        ("https://пример.рф/", "https://пример.рф/"),
+        ("https://xn--e1afmkfd.xn--p1ai/", LIE),
+    ];
+    assert_eq!(
+        mismatch_for("https://xn--e1afmkfd.xn--p1ai/", &idn).as_deref(),
+        Some("example.com")
+    );
+}
+
+#[test]
+fn two_lies_either_warns() {
+    let links = [
+        (X, "https://example.com/login"),
+        (X, "https://example.org/login"),
+    ];
+    assert!(mismatch_for(X, &links).is_some());
+}
+
+#[test]
+fn a_split_text_is_probed_whole() {
+    // Nothing visible, then the full text: the probe sees both parts, as
+    // `check_link` does.
+    let split = format!("{LINK_TEXT_PARTS}{LIE}");
+    let links = [(X, "https://example.net/x"), (X, split.as_str())];
+    assert_eq!(link_text_for(X, links), Some(split.as_str()));
+    assert_eq!(mismatch_for(X, &links).as_deref(), Some("example.com"));
+}
+
+#[test]
+fn one_liar_among_many_is_found() {
+    for at in [0, 1, 250, 498, 499] {
+        let mut links = vec![(X, "https://example.net/x"); 500];
+        if let Some(slot) = links.get_mut(at) {
+            *slot = (X, LIE);
+        }
+        assert_eq!(link_text_for(X, links.iter().copied()), Some(LIE), "{at}");
+    }
+}
+
+#[test]
+fn a_long_href_still_matches_nothing() {
+    let long = format!("https://example.net/{}", "a".repeat(3000));
+    assert_eq!(
+        link_text_for(&long, [(long.as_str(), LIE), (long.as_str(), "")]),
+        None
+    );
+    assert_eq!(link_text_for(X, [(long.as_str(), LIE), (X, "")]), Some(""));
+}
+
+/// #2266 criterion 4: the app finds the text with the tapped URL and checks
+/// the cleaned one. Cleaning keeps the host, so the mismatch is the same.
+#[test]
+fn the_cleaned_link_gives_the_same_mismatch() {
+    let tapped = "https://example.net/x?utm_source=mail&id=1";
+    let target = crate::links::clean_url(tapped);
+    assert_ne!(target, tapped);
+    let links = [(tapped, "https://example.net/x"), (tapped, LIE)];
+    let text = link_text_for(tapped, links);
+    assert_eq!(text, Some(LIE));
+    assert_eq!(
+        warns(&target, text),
+        vec![LinkWarning::TextHostMismatch {
+            text_host: "example.com".into()
+        }]
+    );
+}
+
+/// #2265 and #2266 together, end to end: an honest link, then one to the
+/// same href around a table whose text after the table names another site.
+/// Without #2265 that text is lost; without #2266 the honest copy hides it.
+#[test]
+fn a_spoofed_outer_link_around_a_table_warns() {
+    let html = "<a href=\"https://example.net/x\">https://example.net/x</a>\
+                <a href=\"https://example.net/x\"><table><tr><td>\
+                <a href=\"https://example.net/x\"></a></td></tr></table>\
+                https://example.com/login</a>";
+    let raw = format!("Subject: t\r\nContent-Type: text/html; charset=utf-8\r\n\r\n{html}\r\n");
+    let parsed = mailcrane_mime::parse_message(raw.as_bytes())
+        .ok()
+        .and_then(|m| m.text_html);
+    assert!(parsed.is_some());
+    let Some(body) = parsed else { return };
+    let out = mailcrane_mime::sanitize_html(
+        &body,
+        &mailcrane_mime::SanitizeOptions {
+            allow_remote_content: false,
+            cid_url: |id| format!("mailcrane-cid://m/{id}"),
+        },
+    );
+    let links: Vec<(&str, &str)> = out
+        .links
+        .iter()
+        .map(|l| (l.href.as_str(), l.text.as_str()))
+        .collect();
+    assert_eq!(
+        mismatch_for(X, &links).as_deref(),
+        Some("example.com"),
+        "{links:?}"
+    );
+}
+
 #[test]
 fn whole_script_latin_lookalikes_show_in_punycode() {
     // All-Cyrillic or all-Greek labels made only of letters that look Latin,
@@ -456,6 +633,46 @@ proptest! {
         // A host that has an ASCII form is never shown as empty.
         prop_assert!(c.ascii_host.is_empty() || !c.display_host.is_empty());
         let _ = link_text_for(&href, [(href.as_str(), "t")]);
+    }
+
+    /// #2266: whatever the order, if any copy of the tapped href has text
+    /// that names another site, the text found for it warns.
+    #[test]
+    fn any_mismatch_wins(
+        links in proptest::collection::vec(
+            (
+                prop_oneof![
+                    Just("https://example.net/x"),
+                    Just("HTTPS://EXAMPLE.net/x"),
+                    Just("https://example.org/y"),
+                ],
+                prop_oneof![
+                    Just(""),
+                    Just("Read more"),
+                    Just("https://example.net/x"),
+                    Just("https://example.com/login"),
+                    Just("example.org"),
+                    Just("\u{2063}https://example.com/"),
+                ],
+            ),
+            0..24,
+        ),
+        tapped in prop_oneof![Just("https://example.net/x"), Just("https://example.org/y")],
+    ) {
+        let wanted = canonical_href(tapped);
+        let any_lie = links.iter().any(|(href, text)| {
+            canonical_href(href) == wanted
+                && check_link(tapped, Some(text))
+                    .warnings
+                    .iter()
+                    .any(|w| matches!(w, LinkWarning::TextHostMismatch { .. }))
+        });
+        let found = link_text_for(tapped, links.iter().copied());
+        let warned = check_link(tapped, found)
+            .warnings
+            .iter()
+            .any(|w| matches!(w, LinkWarning::TextHostMismatch { .. }));
+        prop_assert_eq!(warned, any_lie);
     }
 }
 
