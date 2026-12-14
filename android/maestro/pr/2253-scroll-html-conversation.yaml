@@ -1,0 +1,56 @@
+# #2253: scrolling back up through a conversation of HTML messages crashed the
+# app (RenderThread SIGSEGV in GLFunctorDrawable::onDraw: a message web view
+# drawn after it was destroyed). Slow drags, as QA's repro (4 of 4 crashed):
+# down past message 3 to a later message and back up to message 1, three times
+# (about 30 drags of 1.5 s each a time: more would push the CI job past its
+# 30 minutes). After each leg it waits for a message's opening line (web view
+# text reaches the accessibility tree only once settled, CI run 49208105155)
+# and checks the conversation's Back button, which the inbox doesn't have.
+# The fling variant is 2253-fling-html-conversation.yaml.
+appId: app.mailcrane.debug
+tags: [fixtures]
+---
+- runFlow: ../common/start-with-test-mail.yaml
+- scrollUntilVisible:
+    element: ".*Long thread for scrolling back.*"
+    direction: DOWN
+    timeout: 60000
+- tapOn: ".*Long thread for scrolling back.*"
+# The conversation opens at its oldest message.
+- extendedWaitUntil:
+    visible: "Message 1 of 24.*"
+    timeout: 30000
+- repeat:
+    times: 3
+    commands:
+      # Down past message 3 (a tall HTML message) to a later message.
+      - repeat:
+          while:
+            notVisible: "Message ([4-9]|1[0-9]|2[0-4]) of 24.*"
+          times: 30
+          commands:
+            - swipe:
+                start: 50%,75%
+                end: 50%,42%
+                duration: 1500
+      # A crash leaves the app. extendedWaitUntil, not assertVisible: a web
+      # view's text reaches the accessibility tree only once it has settled.
+      - extendedWaitUntil:
+          visible: "Message ([4-9]|1[0-9]|2[0-4]) of 24.*"
+          timeout: 10000
+      - assertVisible: "Back"
+      # Back up to the top: every card's web view is released and made again.
+      - repeat:
+          while:
+            notVisible: "Message 1 of 24.*"
+          times: 40
+          commands:
+            - swipe:
+                start: 50%,42%
+                end: 50%,75%
+                duration: 1500
+      - extendedWaitUntil:
+          visible: "Message 1 of 24.*"
+          timeout: 10000
+      - assertVisible: "Back"
+- takeScreenshot: 2253-scroll-html-conversation

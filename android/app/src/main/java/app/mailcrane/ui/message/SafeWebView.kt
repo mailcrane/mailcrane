@@ -343,7 +343,8 @@ fun SafeWebView(
                     view.loadDataWithBaseURL(null, html, "text/html", "utf-8", null)
                 }
             },
-            onRelease = { it.destroy() },
+            // Out of the hierarchy first, destroyed after this frame (#2253): never while a frame can draw it.
+            onRelease = { releaseWebView(it) },
         )
     }
 }
@@ -758,6 +759,9 @@ open class SafeWebViewClient(
         view: WebView,
         detail: RenderProcessGoneDetail?,
     ): Boolean {
+        noteRendererGone(view)
+        // A view already released (#2253) is waiting to be destroyed: nobody shows it, so nobody is told.
+        if (isReleased(view)) return true
         // No detail (never on a device, API 26+): taken for a crash, so a broken message isn't loaded again by itself.
         onRenderGone(view, detail?.didCrash() ?: true)
         return true
