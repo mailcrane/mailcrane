@@ -124,4 +124,6 @@
     <string name="receipt_decline">Don’t send</string>
     <!-- #264: snackbar when the answer to a read receipt request couldn't be saved; the banner stays. -->
     <string name="receipt_failed">Couldn’t save your answer to the read receipt request. Try again.</string>
+    <!-- #2270: link preview warning when the link's text couldn't be compared with where it goes (too many links, cut text, or an address too long to read). -->
+    <string name="link_warning_text_not_checked">The text of this link could not be checked against where it goes. Make sure the site above is the one you expect.</string>
 </resources>

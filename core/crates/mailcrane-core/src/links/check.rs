@@ -326,7 +326,10 @@ fn pick<'a>(url: &str, matching: &[&'a str]) -> Option<&'a str> {
 /// tapped href ends in [`LINK_TEXT_CUT`] (some of it was not kept, maybe a
 /// site it names), or when `tapped` is longer than 2,048 bytes and `links`
 /// isn't empty (its text isn't looked up; the cleaned `target` may be short
-/// enough not to warn [`LinkWarning::TooLong`]). Never panics.
+/// enough not to warn [`LinkWarning::TooLong`]), or when any href in `links`
+/// is longer than 2,048 bytes (it isn't parsed, so it can't be matched, yet
+/// it may name the tapped site: `./` segments shrink when the web view
+/// resolves it, #2283 review). Never panics.
 pub fn check_tapped_link(tapped: &str, target: &str, links: &[(&str, &str)]) -> LinkCheck {
     let matching = matching(tapped, links.iter().copied());
     let mut out = check_link(target, pick(tapped, &matching));
@@ -336,7 +339,8 @@ pub fn check_tapped_link(tapped: &str, target: &str, links: &[(&str, &str)]) -> 
     let full = links.len() >= MAX_LINKS;
     let cut = matching.iter().any(|text| text.ends_with(LINK_TEXT_CUT));
     let unlooked = tapped.len() > MAX_LINK_BYTES && !links.is_empty();
-    if full || cut || unlooked {
+    let unparsed = links.iter().any(|(href, _)| href.len() > MAX_LINK_BYTES);
+    if full || cut || unlooked || unparsed {
         out.warnings.push(LinkWarning::TextNotChecked);
     }
     out

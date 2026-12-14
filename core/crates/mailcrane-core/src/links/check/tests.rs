@@ -1042,6 +1042,35 @@ fn a_tapped_url_too_long_to_look_up_is_not_checked() {
         .is_empty());
 }
 
+/// #2283 review: a stored href over 2,048 bytes isn't parsed, but the web
+/// view resolves its `./` segments and reports a short URL. The tap can't
+/// be matched to its text, so it warns.
+#[test]
+fn a_stored_href_too_long_to_parse_is_not_checked() {
+    let long = format!("https://example.net/{}login", "./".repeat(1100));
+    assert!(long.len() > 2048);
+    let links = [(long.as_str(), SPOOF_TEXT)];
+    // The old path finds no text and gives no warning.
+    assert!(
+        check_link(SPOOF_HREF, link_text_for(SPOOF_HREF, links.iter().copied()))
+            .warnings
+            .is_empty()
+    );
+    let check = check_tapped_link(SPOOF_HREF, SPOOF_HREF, &links);
+    assert_eq!(check.warnings, vec![LinkWarning::TextNotChecked]);
+    // A long stored href next to an honest short one still warns on any tap.
+    let links = [(long.as_str(), SPOOF_TEXT), (X, "")];
+    assert_eq!(
+        check_tapped_link(X, X, &links).warnings,
+        vec![LinkWarning::TextNotChecked]
+    );
+    // Another scheme is unchanged.
+    let mail = "mailto:a@example.net";
+    assert!(!check_tapped_link(mail, mail, &links)
+        .warnings
+        .contains(&LinkWarning::TextNotChecked));
+}
+
 #[test]
 fn text_shorter_than_the_cut_is_checked_as_before() {
     // 180 characters and the site: the whole text fits, and is compared.
