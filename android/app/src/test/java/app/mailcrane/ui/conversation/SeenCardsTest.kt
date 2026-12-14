@@ -51,7 +51,7 @@ class SeenCardsTest {
 
     @Test
     fun twoTimedOutCardsNextToEachOther() {
-        val laidOut = mapOf(1L to LaidOut.TIMED_OUT, 2L to LaidOut.TIMED_OUT)
+        val laidOut = mapOf<Any, LaidOut>(1L to LaidOut.TIMED_OUT, 2L to LaidOut.TIMED_OUT)
         val third = ListSpot(3L, 300, 200)
         assertEquals(setOf(3L), seen(listOf(headerOnlyAtTop, shortBelow, third), laidOut))
     }
