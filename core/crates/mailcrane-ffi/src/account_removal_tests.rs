@@ -692,6 +692,65 @@ async fn a_send_time_refresh_after_the_row_is_gone_keeps_nothing() {
     assert_gone(&path, &secrets, id);
 }
 
+#[tokio::test]
+async fn a_cancelled_send_time_refresh_after_the_row_is_gone_keeps_nothing() {
+    // #1816 review: as above, but the send is cancelled while the refresh is out. The refresh still saves
+    // on a thread of its own, so it runs #1416's check itself.
+    let server = FakeTokenEndpoint::start().await.expect("server");
+    server.rotate_refresh_tokens();
+    let dir = tempfile::tempdir().expect("tempdir");
+    let secrets = MemorySecretStore::new();
+    let (path, id) = account(&dir, true);
+    let tokens = sign_in(&server).await;
+    secrets
+        .put(
+            &SecretKey::oauth_refresh_token(id),
+            &Secret::from_string(tokens.refresh_token.clone().expect("refresh")),
+        )
+        .expect("put");
+    let hold = server.hold_next_refresh();
+    let p = provider(&server, false);
+    let roots = [server.root_cert_der().to_vec()];
+    {
+        let refreshing =
+            crate::secrets::refresh_oauth_for(&path, &secrets, AccountId(id), &p, &roots);
+        tokio::select! {
+            () = refreshing => panic!("the refresh is held"),
+            () = hold.reached() => {}
+        }
+        // `refreshing` is dropped here, with its refresh out.
+    }
+    // The row goes some other way than `remove_account_with`: no tombstone.
+    secrets
+        .delete(&SecretKey::oauth_refresh_token(id))
+        .expect("delete");
+    Store::open(&path)
+        .expect("store")
+        .delete_account(AccountId(id))
+        .expect("removed");
+    hold.release();
+    // Waits for that refresh's flight (it runs no check of its own): once free, the refresh saved and checked.
+    let next = tokio::time::timeout(
+        HANG_GUARD,
+        token_cache().access_token(
+            &secrets,
+            &Store::scope_of(&path),
+            id,
+            &p,
+            now(),
+            &roots,
+            HANG_GUARD,
+        ),
+    )
+    .await
+    .expect("not held up");
+    assert_eq!(
+        next.err(),
+        Some(mailcrane_core::oauth::OAuthError::ReauthRequired)
+    );
+    assert_gone(&path, &secrets, id);
+}
+
 /// A secret store whose next write fails while `fail_next` is set.
 struct PutFailsOnce {
     inner: MemorySecretStore,

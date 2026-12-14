@@ -229,13 +229,24 @@ pub fn forget_if_removed(store: &Store, secrets: &dyn SecretStore, account: Acco
 }
 
 /// [`forget_if_removed`], for a refresh that saves after its caller is
-/// cancelled (#1816 review): on the refresh's thread, on the store opened
-/// again from its path. An in-memory store (tests) has none to open, and a
-/// store that doesn't open changes nothing, as a read error does.
+/// cancelled (#1816 review): see [`removed_check_at`]. An in-memory store
+/// (tests) has no path to open again, so no check.
 fn removed_check(store: &Store, account: AccountId) -> Option<crate::oauth::AfterSave> {
-    let path = store.path()?.to_owned();
+    removed_check_at(store.path()?, account)
+}
+
+/// [`forget_if_removed`] on the database at `db_path`, opened again on the
+/// refresh's thread after its save (#1816 review). The path is made
+/// absolute now, so a later change of working directory can't point it
+/// elsewhere, and only a database file that is there is opened: a missing
+/// one (moved, deleted) is never created empty, where every account would
+/// look removed. One that isn't there or doesn't open changes nothing, as a
+/// read error does.
+pub fn removed_check_at(db_path: &str, account: AccountId) -> Option<crate::oauth::AfterSave> {
+    let path = std::path::absolute(db_path).ok()?;
     Some(Box::new(move |secrets: &dyn SecretStore| {
-        Store::open(&path).is_ok_and(|store| forget_if_removed(&store, secrets, account))
+        path.is_file()
+            && Store::open(&path).is_ok_and(|store| forget_if_removed(&store, secrets, account))
     }))
 }
 
@@ -263,8 +274,10 @@ pub async fn refresh_token(
 }
 
 /// [`refresh_token`], with a check a refresh that outlives its caller runs
-/// after its save ([`crate::oauth::AfterSave`]).
-async fn refresh_token_then(
+/// after its save ([`crate::oauth::AfterSave`]), such as
+/// [`removed_check_at`]: the caller's own check after the await never runs
+/// once it is cancelled.
+pub async fn refresh_token_then(
     secrets: &dyn SecretStore,
     scope: &str,
     account: AccountId,

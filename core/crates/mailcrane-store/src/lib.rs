@@ -178,7 +178,9 @@ impl Store {
     /// thread (an OAuth refresh that outlives its caller, #1816). `None` for
     /// an in-memory store, which no other connection can open.
     pub fn path(&self) -> Option<&str> {
-        self.urgent_key.as_deref()
+        self.urgent_key
+            .as_deref()
+            .filter(|path| !is_memory_path(Path::new(path)))
     }
 
     /// Names this database for caches kept outside it, such as the
