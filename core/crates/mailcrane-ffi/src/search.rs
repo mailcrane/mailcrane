@@ -14,7 +14,7 @@ use mailcrane_core::search::{
     with_filter, Filter,
 };
 use mailcrane_core::sync::{drop_other_copies, server_match_keeps};
-use mailcrane_store::{AccountId, ColourLabel, FolderId, MessageId, Store, StoreError};
+use mailcrane_store::{AccountId, ColourLabel, FolderId, MessageId, Protocol, Store, StoreError};
 
 /// Most results returned at once: the cap on one page, not on a search
 /// (#2135), whose further pages an `offset` reaches.
@@ -182,11 +182,18 @@ pub struct ServerSearchResult {
     pub matches: Vec<MessageSummary>,
 }
 
-/// Whether `account` has a server search to ask: an IMAP or JMAP account
-/// (#1572), not a local one (#1339 review). A store error is passed on,
-/// never taken for "nothing to ask".
+/// Whether `account` has a server search to ask: an IMAP account, or a JMAP
+/// account (#1572) once a sync has kept its Email state (a search before
+/// that isn't asked, so the app offers none); not a local one (#1339
+/// review). A store error is passed on, never taken for "nothing to ask".
 fn server_searchable(store: &Store, account: AccountId) -> Result<bool, StoreError> {
-    Ok(!store.is_local_account(account)?)
+    if store.is_local_account(account)? {
+        return Ok(false);
+    }
+    match store.account_protocol(account)? {
+        Some(Protocol::Jmap { .. }) => Ok(store.jmap_state(account, "Email")?.is_some()),
+        _ => Ok(true),
+    }
 }
 
 /// Whether Search the server can ask anything for `folder_id` (#1339
@@ -1122,13 +1129,18 @@ mod tests {
                 })
                 .expect("folder")
         };
-        let jmap = store
+        let jmap_account = store
             .insert_jmap_account(&new_account("ana@example.org"), "https://jmap.example.org")
             .expect("jmap account");
         let local = store
             .insert_local_account(&new_account("ana@example.net"))
             .expect("local account");
-        let (jmap, local) = (folder(jmap), folder(local));
+        let (jmap, local) = (folder(jmap_account), folder(local));
+        // Not before its first sync kept an Email state: that search isn't asked.
+        assert!(!can_search_server(path.clone(), jmap.0));
+        store
+            .set_jmap_state(jmap_account, "Email", "s1")
+            .expect("state");
         assert!(can_search_server(path.clone(), jmap.0));
         assert!(!can_search_server(path.clone(), local.0));
         assert!(!can_search_server(path, i64::MAX), "no such folder");

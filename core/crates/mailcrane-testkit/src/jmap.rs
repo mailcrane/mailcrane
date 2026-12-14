@@ -1254,6 +1254,7 @@ fn filter_keeps(e: &Stored, filter: &Value) -> bool {
             "text" => contains(&String::from_utf8_lossy(&e.raw), wanted),
             "from" => contains(&e.from, wanted) || contains(&header(&e.raw, "From"), wanted),
             "to" => contains(&header(&e.raw, "To"), wanted),
+            "cc" => contains(&header(&e.raw, "Cc"), wanted),
             "subject" => contains(&e.subject, wanted),
             "hasKeyword" => e.keywords.contains(wanted),
             "notKeyword" => !e.keywords.contains(wanted),

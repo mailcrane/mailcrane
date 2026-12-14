@@ -408,9 +408,10 @@ pub async fn query_by_message_id(
         .collect())
 }
 
-/// Text conditions (words, `from`, `to` and `subject` values, in that order)
-/// a server search sends at most (#1572). Ones past it aren't sent, so the
-/// server may match more than the query asks for.
+/// Text conditions (`from`, `to` and `subject` values, then words, in that
+/// order) a server search sends at most (#1572). Ones past it aren't sent,
+/// so the server may match more than the query asks for; the header ones
+/// come first, as a long pasted phrase would otherwise push them out.
 pub const MAX_SEARCH_TERMS: usize = 20;
 
 /// Characters of one search value sent at most (#1572).
@@ -424,6 +425,7 @@ pub struct JmapSearch {
     /// Each one a `text` condition: anywhere in the headers or body.
     pub words: Vec<String>,
     pub from: Vec<String>,
+    /// Each one matched against To or Cc.
     pub to: Vec<String>,
     pub subject: Vec<String>,
     /// Only emails without the `$seen` keyword.
@@ -455,18 +457,25 @@ fn search_filter(mailbox_id: &str, search: &JmapSearch) -> Value {
     let cut = |v: &String| v.chars().take(MAX_SEARCH_TERM_CHARS).collect::<String>();
     let mut conditions = vec![json!({"inMailbox": mailbox_id})];
     let text = search
-        .words
+        .from
         .iter()
-        .map(|v| ("text", v))
-        .chain(search.from.iter().map(|v| ("from", v)))
+        .map(|v| ("from", v))
         .chain(search.to.iter().map(|v| ("to", v)))
         .chain(search.subject.iter().map(|v| ("subject", v)))
+        .chain(search.words.iter().map(|v| ("text", v)))
         .filter(|(_, v)| !v.is_empty())
         .take(MAX_SEARCH_TERMS);
     for (name, value) in text {
-        let mut condition = serde_json::Map::new();
-        condition.insert(name.to_owned(), Value::String(cut(value)));
-        conditions.push(Value::Object(condition));
+        let value = Value::String(cut(value));
+        conditions.push(if name == "to" {
+            // A `to:` value matches To or Cc, as the local search does; the
+            // `to` condition alone is the To header only (RFC 8621 §4.4.1).
+            json!({"operator": "OR", "conditions": [{"to": value}, {"cc": value}]})
+        } else {
+            let mut condition = serde_json::Map::new();
+            condition.insert(name.to_owned(), value);
+            Value::Object(condition)
+        });
     }
     if search.unread {
         conditions.push(json!({"notKeyword": "$seen"}));
@@ -929,11 +938,11 @@ mod tests {
             search_filter("mb-inbox", &search),
             json!({"operator": "AND", "conditions": [
                 {"inMailbox": "mb-inbox"},
+                {"from": "ana"},
+                {"operator": "OR", "conditions": [{"to": "bo"}, {"cc": "bo"}]},
+                {"subject": "März 🦀"},
                 {"text": "invoice"},
                 {"text": "say \"hi\" {x}\n\\"},
-                {"from": "ana"},
-                {"to": "bo"},
-                {"subject": "März 🦀"},
                 {"notKeyword": "$seen"},
                 {"hasKeyword": "$flagged"},
                 {"hasKeyword": "$label1"},
@@ -947,15 +956,17 @@ mod tests {
     fn a_search_filter_caps_its_terms_and_their_length() {
         let search = JmapSearch {
             words: (0..100).map(|i| format!("w{i}")).collect(),
-            from: vec!["left out".into()],
+            from: vec!["ana".into()],
             ..JmapSearch::default()
         };
         let filter = search_filter("mb", &search);
         let conditions = filter["conditions"].as_array().cloned().unwrap_or_default();
-        // The mailbox, then the first MAX_SEARCH_TERMS words; the `from` is past the cap.
+        // The mailbox, the `from` (header values first, so a long phrase
+        // can't push it out), then the first words up to the cap.
         assert_eq!(conditions.len(), 1 + MAX_SEARCH_TERMS);
-        assert_eq!(conditions[1], json!({"text": "w0"}));
-        assert_eq!(conditions[MAX_SEARCH_TERMS], json!({"text": "w19"}));
+        assert_eq!(conditions[1], json!({"from": "ana"}));
+        assert_eq!(conditions[2], json!({"text": "w0"}));
+        assert_eq!(conditions[MAX_SEARCH_TERMS], json!({"text": "w18"}));
         let long = JmapSearch {
             words: vec!["é".repeat(10_000)],
             ..JmapSearch::default()

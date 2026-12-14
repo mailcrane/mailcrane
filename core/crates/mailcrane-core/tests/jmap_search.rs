@@ -236,12 +236,12 @@ async fn query_text_arrives_as_data_and_no_ids_is_asked_with_no_matches() {
         sent[0]["filter"],
         json!({"operator": "AND", "conditions": [
             {"inMailbox": "mb-inbox"},
+            {"from": "ana\n\"}"},
+            {"subject": "März 🦀"},
             {"text": "{\"x\"}"},
             {"text": "a\\b"},
             {"text": "one"},
             {"text": "two"},
-            {"from": "ana\n\"}"},
-            {"subject": "März 🦀"},
             {"notKeyword": "$seen"},
         ]})
     );
@@ -464,4 +464,64 @@ async fn more_than_200_matches_return_the_newest_200() {
     for a in searches(&s) {
         assert!(a["limit"].as_u64().is_some_and(|l| l <= 500), "{a}");
     }
+}
+
+/// A stored match flagged elsewhere since the last sync is found by
+/// `is:flagged`: its keywords are read again first, as IMAP's search reads
+/// its flags (#1059), and the row now says flagged.
+#[tokio::test]
+async fn a_match_flagged_elsewhere_since_the_sync_is_found() {
+    let s = setup(vec![email("f1", "2026-11-25T08:00:00Z", "a needle")], &[]).await;
+    let mut j = syncer(&s, 10).await;
+    let inbox = synced_inbox(&mut j).await;
+    s.server.set_keyword("f1", "$flagged");
+    let state = email_state(&s);
+
+    let found = j
+        .search_server(inbox, &parse_query("needle is:flagged"))
+        .await
+        .expect("search");
+    assert!(found.asked);
+    assert_eq!(found.stored, 0);
+    assert_eq!(subjects(&s.store, s.account, &found), ["Subject f1"]);
+    let row = s
+        .store
+        .headers_by_ids(s.account, &found.matches)
+        .expect("headers")
+        .pop()
+        .expect("row");
+    assert!(row.details.flags.flagged, "the row's flags were read again");
+    assert_eq!(email_state(&s), state, "a search keeps no state");
+}
+
+/// `to:` and `cc:` match To or Cc, as the local search does: a message
+/// with the address only in Cc is found.
+#[tokio::test]
+async fn a_to_value_finds_an_address_only_in_cc() {
+    let mut cc = email("c1", "2026-11-25T08:00:00Z", "hello");
+    cc.raw = "From: ana@example.org\r\nTo: ana@example.org\r\nCc: bob@example.org\r\n\
+              Subject: Subject c1\r\n\r\nhello\r\n"
+        .into();
+    let s = setup(
+        vec![email("n1", "2026-11-26T08:00:00Z", "nothing"), cc],
+        &[],
+    )
+    .await;
+    let mut j = syncer(&s, 1).await;
+    let inbox = synced_inbox(&mut j).await;
+    for text in ["to:bob", "cc:bob"] {
+        let found = j
+            .search_server(inbox, &parse_query(text))
+            .await
+            .expect("search");
+        assert_eq!(
+            subjects(&s.store, s.account, &found),
+            ["Subject c1"],
+            "{text}"
+        );
+    }
+    assert_eq!(
+        searches(&s)[0]["filter"]["conditions"][1],
+        json!({"operator": "OR", "conditions": [{"to": "bob"}, {"cc": "bob"}]})
+    );
 }

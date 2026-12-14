@@ -3,12 +3,13 @@
 //! messages whose body was never downloaded, stores the headers of the ones
 //! not stored yet and returns the same [`ServerSearch`].
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 
 use mailcrane_jmap::JmapSearch;
 use mailcrane_store::{FolderId, MessageHeader, MessageId};
 
 use super::{JmapSyncer, SyncError, EMAIL};
+use crate::events::CoreEvent;
 use crate::search::SearchQuery;
 use crate::sync::search::{in_scope, MAX_NEW};
 use crate::sync::{server_match_keeps, ServerSearch};
@@ -99,7 +100,7 @@ impl JmapSyncer<'_> {
         let mut found: Vec<String> = Vec::new();
         let mut seen: HashSet<String> = HashSet::new();
         let mut missing: Vec<String> = Vec::new();
-        let mut held = 0usize;
+        let mut held: Vec<String> = Vec::new();
         let mut position = 0u64;
         for _ in 0..MAX_PAGES {
             let ids = mailcrane_jmap::query_search(
@@ -122,13 +123,13 @@ impl JmapSyncer<'_> {
                     continue;
                 }
                 if in_folder.contains(&id) {
-                    held = held.saturating_add(1);
+                    held.push(id.clone());
                 } else {
                     missing.push(id.clone());
                 }
                 found.push(id);
             }
-            if held >= MAX_NEW && missing.len() >= MAX_NEW {
+            if held.len() >= MAX_NEW && missing.len() >= MAX_NEW {
                 break;
             }
         }
@@ -142,12 +143,40 @@ impl JmapSyncer<'_> {
                 .await?
                 .stored
         };
+        if query.unread || query.flagged || !query.labels.is_empty() {
+            held.truncate(MAX_NEW);
+            self.refresh_keywords(&held).await?;
+        }
         let matches = self.search_matches(folder, &found, query)?;
         Ok(ServerSearch {
             asked: true,
             stored,
             matches,
         })
+    }
+
+    /// Reads the keywords and mailboxes of `ids`, stored emails the server
+    /// matched, and updates their rows, as IMAP's search reads the flags of
+    /// the ones it holds (#1059). Otherwise an `is:unread`, `is:flagged` or
+    /// `label:` match marked elsewhere since the last sync would be dropped
+    /// for its stale flags. A change held back for a queued action stays
+    /// held (#708), and no state is kept (#1325, #1901): the next
+    /// `Email/changes` brings the same again, which changes nothing.
+    async fn refresh_keywords(&mut self, ids: &[String]) -> Result<(), SyncError> {
+        if ids.is_empty() {
+            return Ok(());
+        }
+        let emails = self.get_in_batches(ids).await?;
+        let mut changed: BTreeSet<FolderId> = BTreeSet::new();
+        let mut held = Vec::new();
+        for e in &emails {
+            self.place(e, &mut changed, &mut held)?;
+        }
+        for folder in changed {
+            self.listener
+                .on_event(CoreEvent::MessagesChanged { folder_id: folder });
+        }
+        Ok(())
     }
 
     /// The first MAX_NEW of `found` (email ids, newest first) that have a
