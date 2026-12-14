@@ -24,6 +24,7 @@ $env:MAILCRANE_HEAVY_FREE_MB_FILE = Join-Path $tmp 'free.txt'
 $env:MAILCRANE_HEAVY_FREE_DISK_GB = '500'
 $env:MAILCRANE_HEAVY_NO_SCCACHE = '1'
 $env:DEV_SYNC_SEAT = 'target-test-seat'
+$env:MAILCRANE_HEAVY_LOG_FILE = Join-Path $tmp 'heavy-log.csv'
 
 # A fake cargo that leaves a marker file when it runs.
 $bin = Join-Path $tmp 'bin'
@@ -42,6 +43,11 @@ function Set-OtherRecord([string] $Target, [string] $Dir = $otherDir, $Ended = $
         class = $Class; stress = $false; waiting = $false } |
         ConvertTo-Json -Compress | Set-Content -Encoding utf8 -LiteralPath $recordPath
 }
+function Set-ServerRecord {
+    Set-OtherRecord $target $otherDir $null 'cargo xtask dev-mail' 'cargo-xtask'
+    $j = Get-Content -Raw $recordPath | ConvertFrom-Json; $j | Add-Member server $true -Force
+    $j | ConvertTo-Json -Compress | Set-Content -Encoding utf8 -LiteralPath $recordPath
+}
 function Invoke-Heavy([string[]] $Cmd, [string] $Target = $target, [string] $Cwd = $tmp) {
     $ErrorActionPreference = 'Continue'
     Remove-Item -Force $marker -ErrorAction SilentlyContinue
@@ -57,7 +63,7 @@ try {
     Check ($r.Code -eq 2 -and -not $r.Ran) 'same target, another folder, live: exit 2 and the command does not run' $r.Out
     Check ($r.Out -match 'other-seat' -and $r.Out -match [regex]::Escape($otherDir) -and $r.Out -match "pid $PID\b") 'the message names the seat, the folder and the pid' $r.Out
     Check ($r.Out -match 'CARGO_TARGET_DIR' -and $r.Out -match 'target-<seat-or-issue>') 'the message says what to set instead' $r.Out
-    $own = "$($env:MAILCRANE_HEAVY_LOCK_FILE).job-*.json"
+    Check ((Test-Path $env:MAILCRANE_HEAVY_LOG_FILE) -and ((Get-Content -Raw $env:MAILCRANE_HEAVY_LOG_FILE) -match 'refused')) 'the refusal leaves a row in the heavy log'
     Check (@(Get-ChildItem $tmp -Filter 'heavy.lock.job-*.json').Count -eq 1) 'the refused run removed its own job record (only the fake one is left)'
 
     $r = Invoke-Heavy @($cargo, 'build') ($target.ToUpper() + '\')
@@ -71,10 +77,20 @@ try {
     $r = Invoke-Heavy @($cargo, 'build')
     Check ($r.Code -eq 2) 'forward slashes in the record are the same folder' $r.Out
 
-    Set-OtherRecord $target (Get-Location).Path
-    $r = Invoke-Heavy @($cargo, 'build') $target (Get-Location).Path
+    $same = Join-Path $tmp 'same-folder'
+    New-Item -ItemType Directory -Force $same | Out-Null
+    Set-OtherRecord $target $same
+    $r = Invoke-Heavy @($cargo, 'build') $target $same
     Check ($r.Code -eq 0 -and $r.Ran) 'the same folder (a second job of one worktree) is allowed' $r.Out
 
+    Set-OtherRecord $target
+    $j = Get-Content -Raw $recordPath | ConvertFrom-Json; $j.sinceTicks = [DateTime]::UtcNow.AddMinutes(5).Ticks
+    $j | ConvertTo-Json -Compress | Set-Content -Encoding utf8 -LiteralPath $recordPath
+    $r = Invoke-Heavy @($cargo, 'build')
+    Check ($r.Code -eq 0 -and $r.Ran) 'a record that began later is allowed (two runs starting together are not both refused)' $r.Out
+    Set-OtherRecord $target $otherDir $null 'D:\x\cargo.exe build' ''
+    $r = Invoke-Heavy @($cargo, 'build')
+    Check ($r.Code -eq 2) 'a record with no class is told apart by its command' $r.Out
     Set-OtherRecord $target $otherDir ([DateTime]::UtcNow.Ticks)
     $r = Invoke-Heavy @($cargo, 'build')
     Check ($r.Code -eq 0 -and $r.Ran) 'a record with endedTicks is allowed' $r.Out
@@ -83,7 +99,7 @@ try {
     $r = Invoke-Heavy @($cargo, 'build')
     Check ($r.Code -eq 0 -and $r.Ran) 'a record whose pid is now another process (start time differs) is allowed' $r.Out
 
-    Set-OtherRecord $target
+    Set-OtherRecord $target $otherDir $null 'cargo build' 'cargo-build' ($startTicks)
     $dead = Start-Process cmd.exe -ArgumentList '/c', 'exit 0' -PassThru -WindowStyle Hidden
     $null = $dead.WaitForExit(10000)
     Remove-Item -Force $recordPath
@@ -104,7 +120,7 @@ try {
 
     $r = Invoke-Heavy @('cmd.exe', '/c', 'echo', 'ok')
     Check ($r.Code -eq 0) 'a non-cargo command is not refused' $r.Out
-    Set-OtherRecord $target $otherDir $null 'cargo xtask dev-mail' 'cargo-xtask'
+    Set-ServerRecord
     $r = Invoke-Heavy @($cargo, 'build')
     Check ($r.Code -eq 0 -and $r.Ran) 'a known server (dev-mail) holding the target is exempt' $r.Out
     Set-OtherRecord $target $otherDir $null 'gradlew assembleDebug' 'gradle-assemble'
