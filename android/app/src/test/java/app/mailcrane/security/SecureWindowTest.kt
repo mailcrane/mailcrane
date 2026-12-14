@@ -22,12 +22,14 @@ import app.mailcrane.ui.theme.MailcraneTheme
 import kotlinx.coroutines.flow.MutableStateFlow
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertTrue
 import org.junit.Rule
 import org.junit.Test
 import org.junit.runner.RunWith
 import org.robolectric.RobolectricTestRunner
 import org.robolectric.annotation.Config
+import org.robolectric.shadows.ShadowDialog
 
 /**
  * A password field keeps the window secure while it is shown, whatever the app lock says, and the window goes back
@@ -109,6 +111,40 @@ class SecureWindowTest {
                 onDismiss = {},
             )
         }
+
+    @Test
+    fun updatePasswordDialogsOwnWindowIsSecure() {
+        compose.setContent {
+            MailcraneTheme {
+                UpdatePasswordContent(
+                    username = "ann@example.org",
+                    server = null,
+                    checking = false,
+                    error = null,
+                    onSave = {},
+                    onDismiss = {},
+                )
+            }
+        }
+        compose.waitForIdle()
+        val dialog = ShadowDialog.getLatestDialog()
+        assertNotNull("the dialog is shown", dialog)
+        val flags = dialog.window!!.attributes.flags
+        assertTrue("the dialog's window shows the password too", flags and WindowManager.LayoutParams.FLAG_SECURE != 0)
+    }
+
+    @Test
+    fun theFlagIsSetAsTheRequestOpensNotAFrameLater() {
+        compose.runOnUiThread {
+            compose.activity.keepWindowSecure(lock, requests)
+            val close = requests.request()
+            val flags = compose.activity.window.attributes.flags
+            assertTrue("set before anything else runs", flags and WindowManager.LayoutParams.FLAG_SECURE != 0)
+            close()
+            val after = compose.activity.window.attributes.flags
+            assertFalse(after and WindowManager.LayoutParams.FLAG_SECURE != 0)
+        }
+    }
 
     @Test
     fun withTheAppLockOnTheWindowStaysSecureAfterTheFieldLeaves() {
