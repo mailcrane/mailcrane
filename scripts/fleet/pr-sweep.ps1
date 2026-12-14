@@ -1544,12 +1544,16 @@ if ($Report) {
     }
     $escapeQa = Measure-Days (Get-ForcedQaDays $escapeComments $fleetLogin $todayUtc $at)
     $escapePush = Measure-Days (Get-PrepushForceDays (Get-PrepushForceLogPath) $todayUtc $at)
+    # #2300: -AllowWorkflow's comments are on PRs into website, which carry the fleet label too (merge.ps1 needs it),
+    # so the label:fleet search above sees them; no second query.
+    $escapeWorkflow = Measure-Days (Get-ForcedWorkflowDays $escapeComments $fleetLogin $todayUtc $at)
+    $escapeStart = Measure-Days (Get-StartForceDays (Get-StartForceLogPath) $todayUtc $at)
     $figures = [pscustomobject]@{
         Merged = $mergedIn.Count; MergedList = $mergedIn; Alpha = $alpha
         Bugs = (Get-BugFigures $bugs $dataLoss $windowStart $windowEnd); Times = (Get-MergeTimes $mergedIn)
         Pipeline = (Get-PipelineFigures @($runs | Where-Object { $_ -and (& $inWindow $(if ($_.updatedAt) { $_.updatedAt } else { $_.createdAt })) }))
         Busy = $busy; Helpers = $helpers.Count; DiskGB = $diskGB; PipelineNote = $pipelineNote
-        EscapeQa = $escapeQa; EscapePrepush = $escapePush
+        EscapeQa = $escapeQa; EscapePrepush = $escapePush; EscapeWorkflow = $escapeWorkflow; EscapeStart = $escapeStart
         NeedsYou = (Get-NeedsYou $alpha.MaintainerOpen $needsHuman)
     }
     # A relative -ReportDir is resolved against PowerShell's location, not .NET's current directory (they differ after cd).

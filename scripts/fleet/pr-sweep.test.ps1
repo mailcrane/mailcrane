@@ -270,6 +270,9 @@ $env:MERGE_FLEET_ACCOUNT = 'fleet-account'
 # The real machine's force log must not leak into the report (#2291).
 $escLog = Join-Path ([IO.Path]::GetTempPath()) "pr-sweep-force-$PID.log"
 $env:MAILCRANE_PREPUSH_FORCE_LOG = $escLog
+# Nor the start-fleet force log (#2300).
+$startLog = Join-Path ([IO.Path]::GetTempPath()) "pr-sweep-start-force-$PID.log"
+$env:MAILCRANE_START_FORCE_LOG = $startLog
 try {
     Write-ReportFixture @(@{ number = 978; title = 'feat(core): remote images for trusted senders (#555 part A)'; createdAt = '2026-11-29T14:00:00Z'; mergedAt = '2026-11-29T15:10:00Z'; labels = @(@{ name = 'fleet' }) })
     $repOut = & (Get-Process -Id $PID).Path -NoProfile -ExecutionPolicy Bypass -File (Join-Path $PSScriptRoot 'pr-sweep.ps1') -Json $repFixture -Report -NoBoard -NoBus -NoDisk -Now '2026-11-29T15:40:00Z'
@@ -296,6 +299,14 @@ try {
     Write-ReportFixture $mergedOne
     $escOut = (& (Get-Process -Id $PID).Path -NoProfile -ExecutionPolicy Bypass -File (Join-Path $PSScriptRoot 'pr-sweep.ps1') -Json $repFixture -Report -NoBoard -NoBus -NoDisk -Now '2026-11-29T15:40:00Z') -join "`n"
     Check ($escOut -match '- escape hatches: 0 qa-pass -Force, 2 prepush force today') '-Report shows the line for a forced prepush alone'
+    # #2300: -AllowWorkflow records and start-fleet's force log join the same line.
+    $wfRecord = '**mailbot.lead:** merged with -AllowWorkflow, asked by mailbot.lead, ref #2300 (a change to .github/workflows/website.yml merged into website; the lead read it, #1145)'
+    [IO.File]::WriteAllText($startLog, "2026-11-29T08:00:00Z dev1 3000`n2026-11-28T08:00:00Z dev1 3000`n")
+    Write-ReportFixture $mergedOne @(@{ createdAt = '2026-11-29T10:00:00Z'; body = $wfRecord; author = @{ login = 'fleet-account' } },
+        @{ createdAt = '2026-11-29T11:00:00Z'; body = $wfRecord; author = @{ login = 'outsider' } })
+    $escOut = (& (Get-Process -Id $PID).Path -NoProfile -ExecutionPolicy Bypass -File (Join-Path $PSScriptRoot 'pr-sweep.ps1') -Json $repFixture -Report -NoBoard -NoBus -NoDisk -Now '2026-11-29T15:40:00Z') -join "`n"
+    Check ($escOut -match '- escape hatches: 0 qa-pass -Force, 2 prepush force, 1 merge -AllowWorkflow, 1 start-fleet -Force today') "-Report adds today's -AllowWorkflow record (fleet account only) and start-fleet force line (got: $(($escOut -split "`n" | Where-Object { $_ -match 'escape' }) -join ' | '))"
+    Remove-Item -Force $startLog -ErrorAction SilentlyContinue
     Remove-Item -Force $escLog
     Write-ReportFixture $mergedOne
     $sinceOut = (& (Get-Process -Id $PID).Path -NoProfile -ExecutionPolicy Bypass -File (Join-Path $PSScriptRoot 'pr-sweep.ps1') -Json $repFixture -Report -Edition daily -Since '2026-11-29T00:00:00Z' -NoBoard -NoBus -NoDisk -Now '2026-11-29T15:40:00Z') -join "`n"
@@ -388,7 +399,7 @@ try {
     $r = & $runReport @('-DiskFreeGB', '45', '-DiskStateFile', (Join-Path $dwDir 's45c.json'), '-ReportDir', (Join-Path $dwDir 'out'))
     Check ($r.Code -eq 0 -and $r.Text -match 'owner report written' -and $r.Text -match 'DISK LOW: 45\.0 GB free') "-Report -ReportDir: the disk row is printed beside the file sizes (exit $($r.Code)): $($r.Text)"
 } finally {
-    Remove-Item Env:MERGE_FLEET_ACCOUNT, Env:MAILCRANE_PREPUSH_FORCE_LOG, $escLog, Env:DISK_WATCH_SWEEP, Env:DISK_WATCH_HEAVY, $repFixture -ErrorAction SilentlyContinue
+    Remove-Item Env:MERGE_FLEET_ACCOUNT, Env:MAILCRANE_PREPUSH_FORCE_LOG, Env:MAILCRANE_START_FORCE_LOG, $escLog, $startLog, Env:DISK_WATCH_SWEEP, Env:DISK_WATCH_HEAVY, $repFixture -ErrorAction SilentlyContinue
     if ($dwDir) { Start-Sleep -Seconds 1; Remove-Item -Recurse -Force -LiteralPath $dwDir -ErrorAction SilentlyContinue }
 }
 

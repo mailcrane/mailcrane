@@ -731,6 +731,24 @@ Check ($null -ne (Get-MemoryRefusal)) 'a mocked reading of 2000 MB is refused'
 $env:MAILCRANE_START_FREE_MB = '8000'
 Check ($null -eq (Get-MemoryRefusal)) 'a mocked reading of 8000 MB is allowed'
 Remove-Item Env:MAILCRANE_START_FREE_MB
+# #2300: -Force leaves a line only when it is what lets a start through (memory known and under 4 GB).
+$forceLog = Join-Path $tmp 'start-fleet-force.log'
+Check (Add-StartForceLog @('dev1', 'review') 3000 $forceLog) '-Force under 4 GB: a line is written'
+$forceLines = @(Get-Content -LiteralPath $forceLog)
+Check ($forceLines.Count -eq 1 -and $forceLines[0] -match '^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\dZ dev1,review 3000$') "the line is '<time> <seats> <free MB>' (got '$($forceLines -join ' | ')')"
+$forceDays = Get-StartForceDays $forceLog ([datetime]::UtcNow.AddMinutes(-5)) ([datetime]::UtcNow.AddMinutes(5))
+Check ((Measure-Days $forceDays) -eq 1) 'the retro counts the line'
+Remove-Item -LiteralPath $forceLog
+Check (-not (Add-StartForceLog @('dev1') 8000 $forceLog) -and -not (Test-Path -LiteralPath $forceLog)) '-Force with enough memory logs nothing'
+Check (-not (Add-StartForceLog @('dev1') 4096 $forceLog) -and -not (Test-Path -LiteralPath $forceLog)) '-Force at exactly 4 GB logs nothing'
+$env:MAILCRANE_START_FREE_MB = '2000'
+Check ((Add-StartForceLog @('lead') -1 $forceLog) -and (Get-Content -LiteralPath $forceLog) -match ' lead 2000$') 'the free memory comes from the mocked reading too'
+Remove-Item Env:MAILCRANE_START_FREE_MB
+[IO.File]::WriteAllText((Join-Path $tmp 'afile'), 'x')
+Check (-not (Add-StartForceLog @('dev1') 3000 (Join-Path $tmp 'afile\sub\f.log'))) 'a log that cannot be written is no failure'
+$sfSrc = Get-Content -Raw -LiteralPath (Join-Path $PSScriptRoot 'start-fleet.ps1')
+Check ($sfSrc -match 'if \(\$Force -and -not \$Restart\) \{ \[void\]\(Add-StartForceLog \$Seats \$startFreeMB\) \}') '-Restart never logs: the call is under -Force and not -Restart'
+Check ($sfSrc.IndexOf('Add-StartForceLog $Seats $startFreeMB') -gt $sfSrc.IndexOf('if ($DryRun) {' + [Environment]::NewLine + '    switch ($hookState)')) 'the line is written after the dry run has exited, so -DryRun -Force logs nothing'
 # The memory is read again before each seat, not once for the whole start: the gate sits in the seat loop.
 $src = Get-Content -Raw (Join-Path $PSScriptRoot 'start-fleet.ps1')
 Check ($src -match '(?s)foreach \(\$seat in \$Seats\) \{\s*\r?\n\s*# Memory again before each seat.*?Get-MemoryRefusal.*?Start-Process powershell') 'the memory gate runs before each seat starts'

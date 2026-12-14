@@ -64,7 +64,12 @@ param(
     [switch] $DryRun,
     # Into website: the lead has read a change to .github/workflows/website.yml and lets it merge (#1145).
     # auto-queue never passes it, so a change to the site's build never merges on its own `build` check.
-    [switch] $AllowWorkflow
+    # It needs -AskedBy and -Ref (#2300), recorded in a comment on the PR.
+    [switch] $AllowWorkflow,
+    # With -AllowWorkflow (#2300): who asked for it (a seat, mailbot.lead) and where (a message or comment id).
+    # A record typed by whoever runs the script, not an authentication.
+    [string] $AskedBy,
+    [string] $Ref
 )
 
 # Not 'Stop': in Windows PowerShell that turns any stderr line from gh into a
@@ -80,6 +85,17 @@ function Exit-Refused([string] $Why) {
 # -ReviewedHead is a commit prefix: 7 to 40 hex characters. A shorter or non-hex value would match almost any head (#1289).
 if ($ReviewedHead -notmatch '^[0-9a-fA-F]{7,40}$') {
     Exit-Refused "-ReviewedHead must be 7 to 40 hex characters (the head review cleared, from its message), not '$ReviewedHead'."
+}
+
+# #2300: the hatch needs a reason and leaves a record. Strict patterns, as qa-pass.ps1's: both end up in a comment
+# that carries a seat signature, so no newline, markdown, @mention or free text gets through. Checked before
+# anything is read from or written to GitHub, and also on a dry run, so the command typed is the command run.
+if ($AllowWorkflow) {
+    if (-not "$AskedBy".Trim() -or -not "$Ref".Trim()) {
+        Exit-Refused '-AllowWorkflow needs -AskedBy <seat> and -Ref <message or comment id> (who asked, and where), e.g. -AllowWorkflow -AskedBy mailbot.lead -Ref "#123"'
+    }
+    if ($AskedBy -cnotmatch '^mailbot\.[a-z0-9][a-z0-9.-]{0,29}\z') { Exit-Refused "-AskedBy must be a seat name like mailbot.lead, not '$AskedBy'" }
+    if ($Ref -cnotmatch '^[A-Za-z0-9#:/_.-]{1,80}\z') { Exit-Refused '-Ref must be 1 to 80 characters of letters, digits and # : / _ . - (a message or comment id)' }
 }
 
 function Exit-Error([string] $Why) {
@@ -116,6 +132,8 @@ function Get-FirstFailedStep($Check) {
 . (Join-Path $PSScriptRoot 'depends-on.ps1')
 . (Join-Path $PSScriptRoot 'issue-refs.ps1')
 . (Join-Path $PSScriptRoot 'queued-rules.ps1')
+# The -AllowWorkflow record's wording and its counter (#2300).
+. (Join-Path $PSScriptRoot 'escape-hatches.ps1')
 
 $owner, $name = $Repo.Split('/', 2)
 
@@ -323,6 +341,25 @@ if ($LASTEXITCODE -ne 0) {
     else { Exit-Error "gh pr merge failed for #${Pr}: $why" }
 }
 
+# #2300: -AllowWorkflow did something only when the PR changes website.yml: then the merge leaves a signed
+# comment (the retro and daily report count them), once per ref. Posted as soon as `gh pr merge` has succeeded,
+# before the state read below can fail (a rerun is refused once the PR is merged), so a refused or failed merge
+# posts nothing. If the comment fails the merge stands and the loud line says the record is missing.
+if ($AllowWorkflow -and $website -and ($files -ccontains '.github/workflows/website.yml')) {
+    $recordBody = Format-AllowWorkflowRecord 'mailbot.lead' $AskedBy $Ref
+    $cRaw = Invoke-Gh @('pr', 'view', "$Pr", '--repo', $Repo, '--json', 'comments')
+    $known = @()
+    if ($cRaw) { try { $known = @(($cRaw | ConvertFrom-Json).comments) } catch { $known = @() } }
+    if (Test-AllowWorkflowRecorded $known $me.Trim() $AskedBy $Ref) {
+        Write-Output "merge: -AllowWorkflow is already recorded on #$Pr (ref $Ref)."
+    } else {
+        # -Once: a retry after a 5xx could post it twice (gh-call.ps1).
+        $posted = Invoke-GhCall $gh @('pr', 'comment', "$Pr", '--repo', $Repo, '--body', $recordBody) -Write -Once
+        if ($null -eq $posted) { Write-Output "merge: WARNING: #$Pr merged with -AllowWorkflow but the record comment could not be posted; post it by hand: $recordBody" }
+        else { Write-Output "merge: recorded -AllowWorkflow on #$Pr (asked by $AskedBy, ref $Ref)." }
+    }
+}
+
 # What GitHub says now (rule 46).
 $stateQuery = 'query($o: String!, $n: String!, $p: Int!) { repository(owner: $o, name: $n) { pullRequest(number: $p) { state headRefOid mergeQueueEntry { state position } autoMergeRequest { enabledAt } } } }'
 $now = Invoke-Gh @('api', 'graphql', '-f', "query=$stateQuery", '-f', "o=$owner", '-f', "n=$name", '-F', "p=$Pr",
@@ -342,4 +379,5 @@ if ($s.state -eq 'MERGED') {
 } else {
     Exit-Error "#$Pr is $($s.state.ToLowerInvariant()), not in the queue and without auto-merge: the request didn't take."
 }
+
 exit 0
