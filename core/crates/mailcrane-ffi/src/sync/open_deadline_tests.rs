@@ -1,0 +1,499 @@
+//! An open the server never answers gives up after the open limit of
+//! silence, not after minutes of per-command limits and a retry (#2340).
+//! Server search, and an open waiting behind a hung pooled job, too.
+//!
+//! The limit is shortened to [`LIMIT`] here; the spec's 20 s default is
+//! checked in `deadline.rs`. Without the limit these calls took 30 s or
+//! more (the connect timeout, or a 60 s command timeout, then the retry),
+//! so [`LIMIT`] plus [`MARGIN`] tells the two apart.
+
+use super::pool::{PoolConfig, Retry};
+use super::prefetch_tests::{imap_engine, imap_engine_with, raws, runtime_for_fakes};
+use super::push_tests::jmap_engine_with;
+use super::tests::Collect;
+use super::*;
+use crate::secrets::SecretStoreLease;
+use mailcrane_store::{NewAccount, Security};
+use mailcrane_testkit::{FakeEmail, FakeImap, FakeJmap, Fault, Hold};
+use std::time::Instant;
+
+/// The open limit in these tests.
+const LIMIT: Duration = Duration::from_secs(1);
+/// What a slow machine may add to it (the spec's "small margin"). Well
+/// under the 10 s server lookup and the 30 s connect timeout.
+const MARGIN: Duration = Duration::from_secs(4);
+
+fn timeout() -> Result<(), SyncFailure> {
+    Err(SyncFailure::Failed {
+        kind: SyncErrorKind::Timeout,
+    })
+}
+
+fn shorten(engine: &SyncEngine) {
+    engine.pool.set_config(PoolConfig {
+        open_limit: LIMIT,
+        ..PoolConfig::default()
+    });
+}
+
+fn within_bound(took: Duration) {
+    assert!(
+        took < LIMIT + MARGIN,
+        "gave up after {took:?}, not within {LIMIT:?} and {MARGIN:?}"
+    );
+    assert!(took >= LIMIT, "gave up after {took:?}, before the limit");
+}
+
+/// The `SyncError` events the app was sent.
+fn errors(listener: &Collect) -> Vec<SyncErrorKind> {
+    listener
+        .0
+        .lock()
+        .expect("events")
+        .iter()
+        .filter_map(|e| match e {
+            CoreEvent::SyncError { kind, .. } => Some(*kind),
+            _ => None,
+        })
+        .collect()
+}
+
+fn account_of(path: &str, folder: FolderId) -> AccountId {
+    Store::open(path)
+        .expect("store")
+        .get_folder(folder)
+        .expect("read")
+        .expect("folder")
+        .details
+        .account_id
+}
+
+/// The ids of `folder`'s stored messages, newest first.
+fn ids(path: &str, folder: FolderId) -> Vec<i64> {
+    Store::open(path)
+        .expect("store")
+        .list_messages(folder, 1000, 0)
+        .expect("list")
+        .iter()
+        .map(|m| m.id.0)
+        .collect()
+}
+
+fn body_of(path: &str, id: i64) -> Option<Vec<u8>> {
+    Store::open(path)
+        .expect("store")
+        .get_body(MessageId(id))
+        .expect("read")
+}
+
+/// The account as `imap_engine` stored it, on `port`.
+fn account_on(port: u16) -> NewAccount {
+    NewAccount {
+        display_name: "Alice".into(),
+        email: "alice@example.org".into(),
+        imap_host: "localhost".into(),
+        imap_port: port,
+        imap_security: Security::Tls,
+        smtp_host: "localhost".into(),
+        smtp_port: 587,
+        smtp_security: Security::Starttls,
+        username: "alice@example.org".into(),
+    }
+}
+
+/// Points the account from `from` to `to`: the same server and mail, on
+/// another port, so only the opens see `to`'s faults (the sync before
+/// them ran on `from`).
+fn move_account(path: &str, account: AccountId, from: u16, to: u16) {
+    Store::open(path)
+        .expect("store")
+        .update_account_servers(account, &account_on(from), &account_on(to), false)
+        .expect("moved")
+        .expect("the account was there");
+}
+
+fn fake(runtime: &tokio::runtime::Runtime, count: usize) -> FakeImap {
+    runtime.block_on(async {
+        FakeImap::builder()
+            .user("alice@example.org", "pw")
+            .folder("INBOX", raws(count))
+            .start()
+            .await
+            .expect("fake imap")
+    })
+}
+
+/// A second server on `imap`'s mail with `fault`.
+fn twin(runtime: &tokio::runtime::Runtime, imap: &FakeImap, fault: Fault) -> FakeImap {
+    runtime.block_on(async {
+        FakeImap::builder()
+            .user("alice@example.org", "pw")
+            .mailbox(imap.mailbox())
+            .fault(fault)
+            .start()
+            .await
+            .expect("fake imap")
+    })
+}
+
+/// An engine whose INBOX of `count` messages is synced from a fake server,
+/// with its events in the returned listener.
+struct Synced {
+    _lease: SecretStoreLease,
+    engine: Arc<SyncEngine>,
+    path: String,
+    folder: FolderId,
+    account: AccountId,
+    listener: Arc<Collect>,
+    imap: FakeImap,
+    _dir: tempfile::TempDir,
+}
+
+fn synced(runtime: &tokio::runtime::Runtime, count: usize) -> Synced {
+    let imap = fake(runtime, count);
+    let dir = tempfile::tempdir().expect("tempdir");
+    let listener = Arc::new(Collect::default());
+    let (lease, engine, path, folder) = imap_engine_with(&dir, &imap, listener.clone());
+    assert_eq!(engine.sync_folder(folder.0), Ok(count as u32));
+    shorten(&engine);
+    let account = account_of(&path, folder);
+    // Only the sync's events so far; the tests count the open's.
+    listener.0.lock().expect("events").clear();
+    Synced {
+        _lease: lease,
+        engine,
+        path,
+        folder,
+        account,
+        listener,
+        imap,
+        _dir: dir,
+    }
+}
+
+impl Synced {
+    /// Moves the account to `twin`, a server with a fault on the same mail.
+    fn move_to(&self, twin: &FakeImap) {
+        move_account(
+            &self.path,
+            self.account,
+            self.imap.addr().port(),
+            twin.addr().port(),
+        );
+        *self.engine.extra_root_cert.lock().expect("lock") = Some(twin.root_cert_der().to_vec());
+    }
+
+    /// Moves the account to a port that accepts connections (the system
+    /// does, from its backlog) and never writes a byte.
+    fn move_to_silence(&self) -> std::net::TcpListener {
+        let silent = std::net::TcpListener::bind(("localhost", 0)).expect("listener");
+        let port = silent.local_addr().expect("port").port();
+        move_account(&self.path, self.account, self.imap.addr().port(), port);
+        silent
+    }
+}
+
+#[test]
+fn open_gives_up_on_a_server_that_accepts_and_never_writes() {
+    let runtime = runtime_for_fakes();
+    let s = synced(&runtime, 2);
+    let _silent = s.move_to_silence();
+    let id = ids(&s.path, s.folder)[0];
+
+    let started = Instant::now();
+    assert_eq!(s.engine.fetch_body(id), timeout());
+    within_bound(started.elapsed());
+    assert_eq!(errors(&s.listener), vec![SyncErrorKind::Timeout], "once");
+    assert!(!s.engine.pool.is_open(s.account));
+    assert_eq!(body_of(&s.path, id), None);
+}
+
+#[test]
+fn open_gives_up_when_select_is_never_answered() {
+    let runtime = runtime_for_fakes();
+    let s = synced(&runtime, 2);
+    let hold = Hold::new();
+    let held = twin(
+        &runtime,
+        &s.imap,
+        Fault::HoldOnce {
+            text: "SELECT".into(),
+            hold: hold.clone(),
+        },
+    );
+    s.move_to(&held);
+    let id = ids(&s.path, s.folder)[0];
+
+    let started = Instant::now();
+    assert_eq!(s.engine.fetch_body(id), timeout());
+    within_bound(started.elapsed());
+    assert_eq!(errors(&s.listener), vec![SyncErrorKind::Timeout], "once");
+    // The connection given up on is gone, never reused.
+    assert!(!s.engine.pool.is_open(s.account));
+    assert_eq!(s.engine.pool.opened(s.account), 1, "no retry after it");
+    hold.release();
+
+    // The next open connects afresh and loads the message.
+    assert_eq!(s.engine.fetch_body(id), Ok(()));
+    assert_eq!(s.engine.pool.opened(s.account), 2);
+    assert!(body_of(&s.path, id).is_some());
+}
+
+#[test]
+fn open_gives_up_when_uid_fetch_is_never_answered() {
+    let runtime = runtime_for_fakes();
+    let s = synced(&runtime, 2);
+    let hold = Hold::new();
+    let held = twin(
+        &runtime,
+        &s.imap,
+        Fault::HoldOnce {
+            text: "UID FETCH".into(),
+            hold: hold.clone(),
+        },
+    );
+    s.move_to(&held);
+    let id = ids(&s.path, s.folder)[0];
+
+    let started = Instant::now();
+    assert_eq!(s.engine.fetch_body(id), timeout());
+    within_bound(started.elapsed());
+    assert_eq!(errors(&s.listener), vec![SyncErrorKind::Timeout], "once");
+    assert!(!s.engine.pool.is_open(s.account));
+    // Nothing half stored.
+    assert_eq!(body_of(&s.path, id), None);
+    hold.release();
+}
+
+#[test]
+fn open_gives_up_at_once_without_looking_on_the_server_for_a_move() {
+    // A timeout isn't "gone": the follow path's 10 s lookup never starts.
+    let runtime = runtime_for_fakes();
+    let s = synced(&runtime, 2);
+    let _silent = s.move_to_silence();
+    let id = ids(&s.path, s.folder)[0];
+
+    let started = Instant::now();
+    assert_eq!(
+        s.engine.fetch_body_following(id).map(|_| ()),
+        timeout(),
+        "the open's failure, not a follow's"
+    );
+    within_bound(started.elapsed());
+    assert_eq!(errors(&s.listener), vec![SyncErrorKind::Timeout]);
+}
+
+#[test]
+fn open_gives_up_for_each_of_two_queued_opens_from_its_own_start() {
+    // Cards of one conversation opened together (#2220) take turns on the
+    // account's connection; the second must not wait a full limit after
+    // the first.
+    let runtime = runtime_for_fakes();
+    let s = synced(&runtime, 2);
+    let _silent = s.move_to_silence();
+    let list = ids(&s.path, s.folder);
+
+    let took: Vec<(Result<(), SyncFailure>, Duration)> = std::thread::scope(|scope| {
+        let opens: Vec<_> = list
+            .iter()
+            .map(|&id| {
+                let engine = &s.engine;
+                scope.spawn(move || {
+                    let started = Instant::now();
+                    (engine.fetch_body(id), started.elapsed())
+                })
+            })
+            .collect();
+        opens
+            .into_iter()
+            .map(|open| open.join().expect("open"))
+            .collect()
+    });
+    for (result, took) in took {
+        assert_eq!(result, timeout());
+        within_bound(took);
+    }
+    assert_eq!(
+        errors(&s.listener),
+        vec![SyncErrorKind::Timeout, SyncErrorKind::Timeout],
+        "one event per open"
+    );
+}
+
+#[test]
+fn open_gives_up_while_a_hung_pooled_job_holds_the_connection() {
+    // A background download (prefetch) stuck on a silent server holds the
+    // account's connection for up to its 60 s command limit; an open
+    // arriving then gives up within its own limit, without touching it.
+    let runtime = runtime_for_fakes();
+    let s = synced(&runtime, 2);
+    let id = ids(&s.path, s.folder)[0];
+    let cert = s.engine.extra_root_cert();
+    let (started_tx, started_rx) = std::sync::mpsc::channel();
+
+    std::thread::scope(|scope| {
+        let hung = scope.spawn(|| {
+            let store = Store::open(&s.path).expect("store");
+            let login = || imap_login(&store, s.account, cert.as_deref());
+            s.engine
+                .pool
+                .run(s.account, login, Retry::Idempotent, &(), |_session, ()| {
+                    let _ = started_tx.send(());
+                    Box::pin(async {
+                        tokio::time::sleep(LIMIT * 3).await;
+                        Ok(())
+                    })
+                })
+        });
+        started_rx
+            .recv_timeout(Duration::from_secs(30))
+            .expect("the hung job holds the connection");
+        let started = Instant::now();
+        assert_eq!(s.engine.fetch_body(id), timeout());
+        within_bound(started.elapsed());
+        assert!(hung.join().expect("hung job").is_ok());
+    });
+    assert_eq!(errors(&s.listener), vec![SyncErrorKind::Timeout], "once");
+    // The waiting open never touched the connection: the hung job's is
+    // still there.
+    assert!(s.engine.pool.is_open(s.account));
+    assert_eq!(s.engine.pool.opened(s.account), 1);
+}
+
+#[test]
+fn open_gives_up_not_on_a_body_that_keeps_arriving() {
+    // Slow but steady: a chunk every fifth of the limit, three times the
+    // limit in all. Silence is what's limited, not time.
+    let runtime = runtime_for_fakes();
+    let raw = format!(
+        "Subject: Long\r\n\r\n{}\r\n",
+        "a steady line of the body\r\n".repeat(40)
+    )
+    .into_bytes();
+    let imap = runtime.block_on(async {
+        FakeImap::builder()
+            .user("alice@example.org", "pw")
+            .folder("INBOX", vec![raw.clone()])
+            .start()
+            .await
+            .expect("fake imap")
+    });
+    let dir = tempfile::tempdir().expect("tempdir");
+    let (_lease, engine, path, folder) = imap_engine(&dir, &imap);
+    assert_eq!(engine.sync_folder(folder.0), Ok(1));
+    shorten(&engine);
+    let account = account_of(&path, folder);
+    // About 1.2 kB in 15 chunks: at least 15 pauses of a fifth of the
+    // limit, three times the limit.
+    let chunk = raw.len() / 14;
+    let trickle = twin(
+        &runtime,
+        &imap,
+        Fault::TrickleOnce {
+            text: "UID FETCH".into(),
+            chunk,
+            every: LIMIT / 5,
+        },
+    );
+    move_account(&path, account, imap.addr().port(), trickle.addr().port());
+    *engine.extra_root_cert.lock().expect("lock") = Some(trickle.root_cert_der().to_vec());
+    let id = ids(&path, folder)[0];
+
+    let started = Instant::now();
+    assert_eq!(engine.fetch_body(id), Ok(()));
+    assert!(
+        started.elapsed() > LIMIT * 2,
+        "the body trickled for longer than the limit"
+    );
+    assert_eq!(body_of(&path, id).as_deref(), Some(raw.as_slice()));
+}
+
+#[test]
+fn open_gives_up_not_before_retrying_a_connection_the_server_closed() {
+    // A reused connection the server closed fails fast: the retry on a new
+    // connection still runs within the limit.
+    let runtime = runtime_for_fakes();
+    let s = synced(&runtime, 2);
+    let dropping = twin(&runtime, &s.imap, Fault::DropAfterCommandOnce("UID FETCH".into()));
+    s.move_to(&dropping);
+    let id = ids(&s.path, s.folder)[0];
+
+    assert_eq!(s.engine.fetch_body(id), Ok(()));
+    assert_eq!(s.engine.pool.opened(s.account), 2, "retried once");
+    assert!(body_of(&s.path, id).is_some());
+    assert!(errors(&s.listener).is_empty());
+}
+
+#[test]
+fn open_gives_up_on_a_server_search_never_answered() {
+    let runtime = runtime_for_fakes();
+    let s = synced(&runtime, 2);
+    let hold = Hold::new();
+    let held = twin(
+        &runtime,
+        &s.imap,
+        Fault::HoldOnce {
+            text: "SEARCH".into(),
+            hold: hold.clone(),
+        },
+    );
+    s.move_to(&held);
+
+    let started = Instant::now();
+    assert_eq!(
+        s.engine.search_server(s.folder.0, "Message".into()).map(|_| ()),
+        timeout()
+    );
+    within_bound(started.elapsed());
+    assert_eq!(errors(&s.listener), vec![SyncErrorKind::Timeout], "once");
+    assert!(!s.engine.pool.is_open(s.account));
+    hold.release();
+}
+
+#[test]
+fn open_gives_up_on_a_jmap_download_never_answered() {
+    let runtime = runtime_for_fakes();
+    let hold = Hold::new();
+    let server = runtime.block_on(async {
+        FakeJmap::builder()
+            .user("ana@example.org", "pw")
+            .email(FakeEmail {
+                id: "m1".into(),
+                mailbox_id: "mb-inbox".into(),
+                received_at: "2026-11-21T08:00:00Z".into(),
+                subject: "Hello".into(),
+                from: "bob@example.net".into(),
+                seen: false,
+                raw: "From: bob@example.net\r\nSubject: Hello\r\n\r\nBody\r\n".into(),
+            })
+            .fault(Fault::HoldOnce {
+                text: "/download/".into(),
+                hold: hold.clone(),
+            })
+            .start()
+            .await
+            .expect("fake jmap")
+    });
+    let dir = tempfile::tempdir().expect("tempdir");
+    let listener = Arc::new(Collect::default());
+    let (_lease, engine, path, account) = jmap_engine_with(&dir, &server, listener.clone());
+    let inbox = engine
+        .refresh_folders(account.0)
+        .expect("folders")
+        .expect("an inbox");
+    assert_eq!(engine.sync_folder(inbox), Ok(1));
+    shorten(&engine);
+    listener.0.lock().expect("events").clear();
+    let id = ids(&path, FolderId(inbox))[0];
+
+    let started = Instant::now();
+    assert_eq!(engine.fetch_body(id), timeout());
+    within_bound(started.elapsed());
+    assert_eq!(errors(&listener), vec![SyncErrorKind::Timeout], "once");
+    assert_eq!(body_of(&path, id), None);
+    hold.release();
+
+    // Retry: the server answers now.
+    assert_eq!(engine.fetch_body(id), Ok(()));
+    assert!(body_of(&path, id).is_some());
+}

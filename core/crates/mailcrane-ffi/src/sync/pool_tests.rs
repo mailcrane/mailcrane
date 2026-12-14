@@ -112,6 +112,7 @@ fn idle_network_change_and_a_dropped_connection_all_reconnect_cleanly() {
         check_after: Duration::from_millis(150),
         close_after: Duration::from_secs(600),
         sweep_every: Duration::from_millis(100),
+        ..PoolConfig::default()
     };
     engine.pool.set_config(checking);
 

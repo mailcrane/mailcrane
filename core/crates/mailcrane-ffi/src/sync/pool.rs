@@ -15,7 +15,12 @@
 //!   retried here, its caller already defers or undoes it.
 //! - TLS, credentials, limits and timeouts are exactly those of every other
 //!   connection: the same `ImapConfig` and `Session::connect`.
+//! - A call the user waits for ([`ConnectionPool::run_as`]: opening a
+//!   message, searching the server) also gives up after
+//!   [`PoolConfig::open_limit`] without a byte from the server, the wait
+//!   for the slot included (#2340, [`super::deadline`]).
 
+use super::deadline::{Deadline, OPEN_LIMIT};
 use super::*;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Instant;
@@ -40,6 +45,9 @@ pub(crate) struct PoolConfig {
     pub(crate) close_after: Duration,
     /// How often idle connections are looked for. Default 15 s.
     pub(crate) sweep_every: Duration,
+    /// How long a call the user waits for may go without hearing from the
+    /// server (#2340). Default [`OPEN_LIMIT`], 20 s.
+    pub(crate) open_limit: Duration,
 }
 
 impl Default for PoolConfig {
@@ -48,6 +56,7 @@ impl Default for PoolConfig {
             check_after: Duration::from_secs(60),
             close_after: Duration::from_secs(5 * 60),
             sweep_every: Duration::from_secs(15),
+            open_limit: OPEN_LIMIT,
         }
     }
 }
@@ -158,6 +167,12 @@ impl ConnectionPool {
         *self.config.lock().unwrap_or_else(|p| p.into_inner())
     }
 
+    /// How long a call the user waits for may go without hearing from the
+    /// server (#2340): [`PoolConfig::open_limit`].
+    pub(crate) fn open_limit(&self) -> Duration {
+        self.config().open_limit
+    }
+
     #[cfg(test)]
     pub(crate) fn set_config(&self, config: PoolConfig) {
         *self.config.lock().unwrap_or_else(|p| p.into_inner()) = config;
@@ -200,12 +215,36 @@ impl ConnectionPool {
         login: impl Fn() -> Result<ImapLogin, events::SyncErrorKind>,
         retry: Retry,
         ctx: &C,
+        job: impl for<'a> FnMut(&'a mut Session, &'a C) -> SyncFuture<'a, T>,
+    ) -> Result<T, PoolError> {
+        self.run_as(account, login, retry, false, ctx, job)
+    }
+
+    /// [`Self::run`], and if `bounded`, for a call the user waits for
+    /// (#2340): it fails with `Timeout` once the server has been silent for
+    /// [`PoolConfig::open_limit`], counted from the call's start, so the
+    /// wait for the slot counts too, and again from each byte the server
+    /// sends. A connection given up on is dropped, never reused. The retry
+    /// on a new connection runs only while a quarter of the limit is left.
+    pub(crate) fn run_as<C, T>(
+        self: &Arc<Self>,
+        account: AccountId,
+        login: impl Fn() -> Result<ImapLogin, events::SyncErrorKind>,
+        retry: Retry,
+        bounded: bool,
+        ctx: &C,
         mut job: impl for<'a> FnMut(&'a mut Session, &'a C) -> SyncFuture<'a, T>,
     ) -> Result<T, PoolError> {
-        self.start_sweeper();
         let config = self.config();
+        let mut deadline = bounded.then(|| Deadline::start(config.open_limit));
+        self.start_sweeper();
         let slot = self.slot(account);
-        let mut slot = slot.lock().unwrap_or_else(|p| p.into_inner());
+        let mut slot = match &deadline {
+            // Another call holds the connection for the whole limit: give
+            // up without having touched it.
+            Some(deadline) => deadline.lock(&slot).ok_or(PoolError::Job(TIMED_OUT))?,
+            None => slot.lock().unwrap_or_else(|p| p.into_inner()),
+        };
         // Lock order: the account's WriteLock, if needed, is taken before
         // this point, never while the connection is held (see
         // `check_lock_order`).
@@ -213,10 +252,10 @@ impl ConnectionPool {
         let mut attempts = 0u8;
         loop {
             attempts = attempts.saturating_add(1);
-            let mut conn = match take_healthy(&mut slot, &config) {
+            let mut conn = match take_healthy(&mut slot, &config, deadline.as_mut()) {
                 Some(conn) => conn,
                 None => {
-                    let conn = open(&login)?;
+                    let conn = open(&login, deadline.as_mut())?;
                     #[cfg(test)]
                     {
                         slot.opened = slot.opened.saturating_add(1);
@@ -224,7 +263,25 @@ impl ConnectionPool {
                     conn
                 }
             };
-            match conn.runtime.block_on(job(&mut conn.session, ctx)) {
+            let done = match deadline.as_mut() {
+                Some(deadline) => {
+                    let received = conn.session.received_bytes();
+                    conn.runtime
+                        .block_on(deadline.watch(&received, job(&mut conn.session, ctx)))
+                }
+                None => Ok(conn.runtime.block_on(job(&mut conn.session, ctx))),
+            };
+            let Ok(done) = done else {
+                tracing::debug!(
+                    command = conn.session.last_command(),
+                    "a pooled call heard nothing from the server for its whole limit"
+                );
+                // Mid-command: never reused, and never retried, as the
+                // limit is spent.
+                drop(conn);
+                return Err(PoolError::Job(TIMED_OUT));
+            };
+            match done {
                 Ok(value) => {
                     keep_unless_poisoned(&mut slot, conn);
                     return Ok(value);
@@ -233,7 +290,12 @@ impl ConnectionPool {
                     log_failure("pooled job", &error, conn.session.last_command());
                     // Dead or in an unknown state: never reused.
                     drop(conn);
-                    if retry == Retry::Idempotent && attempts < 2 && worth_retrying(&error) {
+                    let room = deadline.as_ref().is_none_or(Deadline::room_for_retry);
+                    if retry == Retry::Idempotent
+                        && attempts < 2
+                        && worth_retrying(&error)
+                        && room
+                    {
                         continue;
                     }
                     return Err(PoolError::Job(error));
@@ -409,6 +471,9 @@ pub(crate) fn check_lock_order() {
     }
 }
 
+/// What a call given up on by its limit fails with (#2340).
+const TIMED_OUT: CoreSyncError = CoreSyncError::Imap(ImapError::Timeout);
+
 /// How often the sweeper wakes to check whether it should stop or sweep.
 const SWEEP_POLL: Duration = Duration::from_millis(200);
 
@@ -450,7 +515,13 @@ fn keep_unless_poisoned(slot: &mut Slot, mut conn: Pooled) {
 /// The slot's connection if it can be used: not left in an unknown state
 /// (#614), not idle for too long, and, after a minute's idleness, answering
 /// `NOOP`. A connection that fails the check is dropped.
-fn take_healthy(slot: &mut Slot, config: &PoolConfig) -> Option<Pooled> {
+/// Under a `deadline`, a `NOOP` the server doesn't answer within it fails
+/// the check too.
+fn take_healthy(
+    slot: &mut Slot,
+    config: &PoolConfig,
+    deadline: Option<&mut Deadline>,
+) -> Option<Pooled> {
     let mut conn = slot.conn.take()?;
     if conn.session.is_poisoned() {
         return None;
@@ -461,7 +532,16 @@ fn take_healthy(slot: &mut Slot, config: &PoolConfig) -> Option<Pooled> {
         return None;
     }
     if idle > config.check_after {
-        match conn.runtime.block_on(conn.session.noop()) {
+        let answered = match deadline {
+            Some(deadline) => {
+                let received = conn.session.received_bytes();
+                conn.runtime
+                    .block_on(deadline.watch(&received, conn.session.noop()))
+                    .unwrap_or(Err(ImapError::Timeout))
+            }
+            None => conn.runtime.block_on(conn.session.noop()),
+        };
+        match answered {
             Ok(()) => conn.last_used = Instant::now(),
             Err(_) => return None,
         }
@@ -469,18 +549,32 @@ fn take_healthy(slot: &mut Slot, config: &PoolConfig) -> Option<Pooled> {
     Some(conn)
 }
 
-/// Opens a connection with its own runtime.
+/// Opens a connection with its own runtime. Under a `deadline`, connecting
+/// and logging in must finish within what is left of it (the bytes of a
+/// login aren't counted, it's short), and finishing starts the silence
+/// over.
 fn open(
     login: &impl Fn() -> Result<ImapLogin, events::SyncErrorKind>,
+    deadline: Option<&mut Deadline>,
 ) -> Result<Pooled, PoolError> {
     let login = login().map_err(PoolError::Connect)?;
     let runtime = runtime().map_err(PoolError::Connect)?;
-    let session = runtime
-        .block_on(Session::connect_auth(
-            &login.config,
-            &login.username,
-            &login.auth,
-        ))
+    let connect = Session::connect_auth(&login.config, &login.username, &login.auth);
+    let session = match deadline {
+        Some(deadline) => {
+            // The timer is made inside the runtime: it needs its clock.
+            let left = deadline.left();
+            let session = runtime
+                .block_on(async { tokio::time::timeout(left, connect).await })
+                .unwrap_or(Err(ImapError::Timeout));
+            if session.is_ok() {
+                deadline.heard();
+            }
+            session
+        }
+        None => runtime.block_on(connect),
+    };
+    let session = session
         .map_err(|e| {
             let e = CoreSyncError::from(e);
             log_failure("connect", &e, None);

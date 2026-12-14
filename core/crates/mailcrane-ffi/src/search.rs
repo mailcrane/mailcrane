@@ -146,11 +146,12 @@ impl SyncEngine {
     ) -> Result<mailcrane_core::sync::ServerSearch, SyncFailure> {
         // On the reused connection (#294). It stores up to 200 headers, so
         // it holds the writer lock like a sync does. Lock order: WriteLock,
-        // then the pooled connection.
+        // then the pooled connection. The user waits for it, so it gives up
+        // on a silent server as an open does (#2340).
         let lock = self.account_lock(account);
         let _guard = lock.lock();
         let config = self.config;
-        self.pooled(
+        self.pooled_within(
             account,
             crate::sync::Retry::Idempotent,
             |store, session, listener| {

@@ -8,9 +8,70 @@ use hyper::body::Bytes;
 use hyper::{Method, Request};
 use hyper_util::rt::TokioIo;
 use rustls::pki_types::{CertificateDer, ServerName};
+use std::future::Future;
+use std::pin::Pin;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
+use std::task::{Context, Poll};
 use std::time::Duration;
+use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tokio::net::TcpStream;
+
+tokio::task_local! {
+    /// Where the requests of [`counting_reads`]' future add the bytes they
+    /// read (#2340).
+    static RECEIVED: Arc<AtomicU64>;
+}
+
+/// Runs `fut`, adding every byte its requests read from a server (TLS
+/// handshake, headers and body) to `received`, as they arrive (#2340). A
+/// caller can watch the count to tell a server that is slow but still
+/// sending from one that went silent, and give up on silence sooner than
+/// [`ClientConfig::timeout`]. Requests outside it count nothing.
+pub async fn counting_reads<F: Future>(received: Arc<AtomicU64>, fut: F) -> F::Output {
+    RECEIVED.scope(received, fut).await
+}
+
+/// A stream that adds the bytes read through it to a shared count.
+struct Counted<S> {
+    inner: S,
+    received: Option<Arc<AtomicU64>>,
+}
+
+impl<S: AsyncRead + Unpin> AsyncRead for Counted<S> {
+    fn poll_read(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<std::io::Result<()>> {
+        let this = self.get_mut();
+        let before = buf.filled().len();
+        let polled = Pin::new(&mut this.inner).poll_read(cx, buf);
+        if let Some(received) = &this.received {
+            let read = buf.filled().len().saturating_sub(before);
+            received.fetch_add(u64::try_from(read).unwrap_or(u64::MAX), Ordering::Relaxed);
+        }
+        polled
+    }
+}
+
+impl<S: AsyncWrite + Unpin> AsyncWrite for Counted<S> {
+    fn poll_write(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &[u8],
+    ) -> Poll<std::io::Result<usize>> {
+        Pin::new(&mut self.get_mut().inner).poll_write(cx, buf)
+    }
+
+    fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+        Pin::new(&mut self.get_mut().inner).poll_flush(cx)
+    }
+
+    fn poll_shutdown(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+        Pin::new(&mut self.get_mut().inner).poll_shutdown(cx)
+    }
+}
 
 /// Largest response accepted (RFC 8620 §2 lets servers state limits; this
 /// is ours for reading).
@@ -175,9 +236,16 @@ async fn send_inner(
         .trim_end_matches(']')
         .to_owned();
     let name = ServerName::try_from(bare.clone()).map_err(|_| JmapError::InvalidUrl)?;
+    // Taken here, in the caller's task: the connection's driver below runs
+    // in a task of its own, outside `counting_reads`' scope.
+    let received = RECEIVED.try_with(Arc::clone).ok();
     let tcp = TcpStream::connect((bare.as_str(), port))
         .await
         .map_err(|_| JmapError::Network)?;
+    let tcp = Counted {
+        inner: tcp,
+        received,
+    };
     let tls = tokio_rustls::TlsConnector::from(tls_config(&config.extra_roots)?)
         .connect(name, tcp)
         .await

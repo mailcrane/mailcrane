@@ -101,7 +101,7 @@ impl SyncEngine {
         }
         let listener = ListenerAdapter(self.listener.clone());
         let runtime = runtime().map_err(report)?;
-        runtime.block_on(async {
+        let work = async {
             let mut syncer = JmapSyncer::connect(
                 store,
                 &listener,
@@ -132,7 +132,21 @@ impl SyncEngine {
                 }
                 SyncFailure::from(e)
             })
-        })
+        };
+        if access != JmapAccess::Open {
+            return runtime.block_on(work);
+        }
+        // An open gives up on a server silent for the pool's open limit,
+        // the session fetch and the download alike, as on IMAP (#2340).
+        // Given up on, the job never finished, so it reported nothing.
+        let received = Arc::new(std::sync::atomic::AtomicU64::new(0));
+        let mut deadline = super::deadline::Deadline::start(self.pool.open_limit());
+        runtime
+            .block_on(deadline.watch(
+                &received,
+                mailcrane_jmap::counting_reads(received.clone(), work),
+            ))
+            .unwrap_or_else(|_| Err(report(events::SyncErrorKind::Timeout)))
     }
 
     /// The account a folder belongs to.

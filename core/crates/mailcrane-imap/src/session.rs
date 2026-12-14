@@ -788,6 +788,15 @@ impl Session {
         self.conn.is_poisoned()
     }
 
+    /// A shared count of the bytes read from the server on this connection
+    /// so far, greeting and login included (#2340). It only grows. A caller
+    /// waiting on a command can watch it to tell a server that is slow but
+    /// still sending from one that went silent, and give up on silence
+    /// sooner than the command timeout.
+    pub fn received_bytes(&self) -> std::sync::Arc<std::sync::atomic::AtomicU64> {
+        self.conn.received()
+    }
+
     /// The last command sent on this session as a fixed label, e.g.
     /// `"SELECT"` or `"UID FETCH"`, for logging which step failed. Never
     /// holds arguments or server text.

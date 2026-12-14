@@ -1751,7 +1751,8 @@ fn method_responses(
 }
 
 /// `Fault::HoldOnce`: the first API request whose body contains its text
-/// waits until the test releases it (#655).
+/// (or session or download request whose path does) waits until the test
+/// releases it (#655).
 async fn hold_if_asked(config: &Config, body: &[u8]) {
     let body = String::from_utf8_lossy(body);
     for fault in &config.faults {
@@ -1856,6 +1857,9 @@ async fn jmap_response(
             reply(StatusCode::OK, session(&config), None)
         }
         p if p.starts_with("/download/A1/") => {
+            // `Fault::HoldOnce` with the path: a download the server never
+            // answers until released (#2340).
+            hold_if_asked(&config, path.as_bytes()).await;
             let blob = p.trim_start_matches("/download/A1/").split('/').next();
             let state = lock(&config.state);
             if state.downloads_unauthorized {
