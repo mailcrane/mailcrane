@@ -35,15 +35,17 @@ internal fun RecipientSuggestions(
             suggestions.forEach { s ->
                 // The cleaned address for display (#1696); a pick still fills the stored one.
                 val email = s.shownEmail
+                // A name holding an at sign is never the headline (#2273): a past sender chose it.
+                val name = recipientName(s.name)
                 ListItem(
                     // Without a name, the headline is the address: LTR (#1449).
                     headlineContent = {
                         Text(
-                            s.name.ifBlank { email },
-                            style = if (s.name.isBlank()) ltrDirection() else ownDirection(),
+                            name.ifBlank { email },
+                            style = if (name.isBlank()) ltrDirection() else ownDirection(),
                         )
                     },
-                    supportingContent = if (s.name.isBlank()) null else ({ Text(email, style = ltrDirection()) }),
+                    supportingContent = if (name.isBlank()) null else ({ Text(email, style = ltrDirection()) }),
                     modifier = Modifier.clickable { onPick(s) },
                 )
             }

@@ -53,6 +53,7 @@ import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.input.KeyboardType
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import app.mailcrane.R
 import app.mailcrane.ui.text.isolate
@@ -223,7 +224,7 @@ private fun RecipientChipView(
         if (invalid) {
             stringResource(R.string.compose_recipient_invalid, isolate(chip.label))
         } else {
-            chip.email.takeIf { chip.name.isNotBlank() }?.let { "${isolate(chip.name)}, ${ltrIsolate(it)}" }
+            chip.email.takeIf { chip.shownName.isNotBlank() }?.let { "${isolate(chip.shownName)}, ${ltrIsolate(it)}" }
                 ?: chip.label
         }
     val removeLabel = stringResource(R.string.compose_remove_recipient, isolate(chip.label))
@@ -232,17 +233,17 @@ private fun RecipientChipView(
         onClick = {},
         enabled = enabled,
         label = {
+            val addressShown = !invalid && chip.email.isNotBlank() && chip.shownName.isBlank()
             Text(
                 chip.label,
-                maxLines = 1,
-                style =
-                    if (chip.name.isBlank() &&
-                        chip.email.isNotBlank()
-                    ) {
-                        ltrDirection()
-                    } else {
-                        ownDirection()
-                    },
+                // An address is never cut (#2273, #1908): a chip that clipped it read "ceo%40bank.example" with
+                // "@evil.example" hidden, or just "third" at large text. It wraps onto more lines instead, so the
+                // domain that gets the mail is always on screen. A name, or an invalid entry (which can be a long
+                // paste and gets no mail), is on one line and says when it's cut; a name's address is in the
+                // description.
+                maxLines = if (addressShown) Int.MAX_VALUE else 1,
+                overflow = if (addressShown) TextOverflow.Clip else TextOverflow.Ellipsis,
+                style = if (addressShown) ltrDirection() else ownDirection(),
             )
         },
         leadingIcon =

@@ -21,14 +21,20 @@ import androidx.compose.ui.test.hasSetTextAction
 import androidx.compose.ui.test.hasTestTag
 import androidx.compose.ui.test.hasText
 import androidx.compose.ui.test.junit4.createComposeRule
+import androidx.compose.ui.test.onAllNodesWithText
 import androidx.compose.ui.test.onNodeWithTag
+import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performSemanticsAction
 import androidx.compose.ui.test.performTouchInput
+import androidx.compose.ui.text.TextLayoutResult
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.DpRect
 import androidx.compose.ui.unit.dp
+import app.mailcrane.contacts.RecipientSuggestion
+import app.mailcrane.core.RecipientProblem
 import app.mailcrane.ui.theme.MailcraneTheme
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Rule
 import org.junit.Test
@@ -130,6 +136,67 @@ class RecipientFieldLayoutTest {
     }
 
     @Test
+    @Config(fontScale = 2f, qualifiers = "en-rGB-w320dp-h914dp")
+    fun aLongAddressWrapsWholeAndALongNameSaysItIsCut() {
+        // #2273, #1908: a chip clipped a long address with no ellipsis, hiding its domain ("third" at 2.0 text).
+        val address = "a".repeat(80) + "@domain-the-mail-goes-to.example"
+        val name = "N".repeat(80)
+        show(
+            "address" to RecipientFieldState(chips = listOf(chip(address))),
+            "name" to
+                RecipientFieldState(
+                    chips = listOf(RecipientChip("$name <b@example.org>", name, "b@example.org", null)),
+                ),
+            width = 320.dp,
+        )
+        val whole = layoutOf(inRow("address", address))
+        assertTrue("the address wraps: ${whole.lineCount} lines", whole.lineCount > 1)
+        assertFalse("no part of the address is cut", whole.hasVisualOverflow)
+        assertEquals(address.length, whole.getLineEnd(whole.lineCount - 1))
+        val row = bounds(compose.onNodeWithTag("address"))
+        val text = bounds(inRow("address", address))
+        assertTrue("the address ${text.right} fits the row ${row.right}", text.right <= row.right + 1.dp)
+        val cut = layoutOf(inRow("name", name))
+        assertEquals(1, cut.lineCount)
+        assertTrue("a cut name ends in an ellipsis", cut.isLineEllipsized(0))
+    }
+
+    @Test
+    @Config(fontScale = 2f, qualifiers = "en-rGB-w320dp-h914dp")
+    fun aLongInvalidEntryStaysOnOneLine() {
+        // An invalid entry gets no mail and can be a long paste: it doesn't wrap and push the body off screen.
+        val junk = "not an address ".repeat(40).trim()
+        show(
+            "junk" to RecipientFieldState(chips = listOf(RecipientChip(junk, "", "", RecipientProblem.MISSING_AT))),
+            width = 320.dp,
+        )
+        val cut = layoutOf(inRow("junk", junk))
+        assertEquals(1, cut.lineCount)
+        assertTrue("a cut entry ends in an ellipsis", cut.isLineEllipsized(0))
+    }
+
+    @Test
+    fun aSuggestionNeverHeadsWithANameHoldingAnAtSign() {
+        // #2273: a past sender chose "ceo@bank.example" as their name; the suggestion is headed by the real address.
+        compose.setContent {
+            MailcraneTheme {
+                RecipientSuggestions(
+                    listOf(
+                        RecipientSuggestion("ceo@bank.example", "spy@evil.example"),
+                        RecipientSuggestion("ceo\uFF20bank.example", "spy2@evil.example"),
+                        RecipientSuggestion("Ann", "ann@example.org"),
+                    ),
+                ) {}
+            }
+        }
+        assertEquals(0, compose.onAllNodesWithText("bank.example", substring = true).fetchSemanticsNodes().size)
+        compose.onNodeWithText("spy@evil.example").assertExists()
+        compose.onNodeWithText("spy2@evil.example").assertExists()
+        compose.onNodeWithText("Ann").assertExists()
+        compose.onNodeWithText("ann@example.org").assertExists()
+    }
+
+    @Test
     fun aTapOnTheRowsEmptySpaceFocusesTheField() {
         // Spots the field doesn't cover, so the row's own tap handling is what focuses it: the label of one row,
         // and the top padding above the chip of another.
@@ -157,15 +224,17 @@ class RecipientFieldLayoutTest {
 
     private fun chip(address: String) = RecipientChip(address, "", address, null)
 
-    private fun show(vararg rows: Pair<String, RecipientFieldState>) =
-        compose.setContent {
-            focusManager = LocalFocusManager.current
-            MailcraneTheme {
-                Column(Modifier.width(411.dp)) {
-                    rows.forEach { (tag, state) -> RecipientRow(tag, state) }
-                }
+    private fun show(
+        vararg rows: Pair<String, RecipientFieldState>,
+        width: Dp = 411.dp,
+    ) = compose.setContent {
+        focusManager = LocalFocusManager.current
+        MailcraneTheme {
+            Column(Modifier.width(width)) {
+                rows.forEach { (tag, state) -> RecipientRow(tag, state) }
             }
         }
+    }
 
     @Composable
     private fun RecipientRow(
@@ -196,6 +265,13 @@ class RecipientFieldLayoutTest {
     ) = compose.onNode(hasTestAncestor(tag) and hasText(text), useUnmergedTree = true)
 
     private fun bounds(node: SemanticsNodeInteraction): DpRect = node.getUnclippedBoundsInRoot()
+
+    /** The text layout of a text node, as drawn. */
+    private fun layoutOf(node: SemanticsNodeInteraction): TextLayoutResult {
+        val results = mutableListOf<TextLayoutResult>()
+        node.performSemanticsAction(SemanticsActions.GetTextLayoutResult) { it(results) }
+        return results.single()
+    }
 
     private fun heightOf(tag: String): Dp = bounds(compose.onNodeWithTag(tag)).let { it.bottom - it.top }
 

@@ -55,9 +55,22 @@ data class RecipientChip(
 ) {
     val isValid: Boolean get() = problem == null
 
-    /** What the chip shows: the name, else the address, else the text as typed. */
-    val label: String get() = name.ifBlank { email }.ifBlank { text }
+    /** The name the chip may show: [recipientName]. */
+    val shownName: String get() = recipientName(name)
+
+    /** What the chip shows: the [shownName], else the address, else the text as typed. */
+    val label: String get() = shownName.ifBlank { email }.ifBlank { text }
 }
+
+/** The at sign and its full-width and small look-alikes. */
+private const val AT_SIGNS = "@\uFF20\uFE6B"
+
+/**
+ * The name a recipient chip or suggestion may show: none when it holds an at sign (#2273). Such a name reads as an
+ * address, as in "ceo@bank.example" <spy@evil.example>, whether a link, a sender's From (a reply, a suggestion) or a
+ * draft chose it; the real address is shown instead.
+ */
+internal fun recipientName(name: String): String = name.takeUnless { n -> n.any { it in AT_SIGNS } }.orEmpty()
 
 /** A To, Cc or Bcc field: finished chips and the text still being typed. */
 data class RecipientFieldState(
@@ -565,9 +578,11 @@ class ComposeViewModel
                             openedDraft = null,
                             inReplyTo = null,
                             references = emptyList(),
-                            to = chipsOf(listOf(prefill.to).filter(String::isNotBlank)),
-                            cc = chipsOf(prefill.cc),
-                            bcc = chipsOf(prefill.bcc),
+                            // A link, share or intent chose these names, not the user (#2273): its chips are the
+                            // address that gets the mail, never a name such as "ceo@bank.example <spy@evil.example>".
+                            to = chipsOf(listOf(prefill.to).filter(String::isNotBlank), addressOnly = true),
+                            cc = chipsOf(prefill.cc, addressOnly = true),
+                            bcc = chipsOf(prefill.bcc, addressOnly = true),
                             // A Cc or Bcc from a share or a link is always shown (#1341): nothing goes out unseen.
                             showCcBcc = it.showCcBcc || prefill.cc.isNotEmpty() || prefill.bcc.isNotEmpty(),
                             subject = prefill.subject,
@@ -1305,9 +1320,21 @@ class ComposeViewModel
             refreshForwarded()
         }
 
-        private fun chipsOf(entries: List<String>): RecipientFieldState =
+        /**
+         * [entries] as chips. With [addressOnly], a chip with an address is just that address (#2273): no name to
+         * show, and none sent, saved in a draft, or brought back by Backspace. One without stays as written.
+         */
+        private fun chipsOf(
+            entries: List<String>,
+            addressOnly: Boolean = false,
+        ): RecipientFieldState =
             RecipientFieldState().withChips(
-                entries.flatMap { entry -> parse(entry, whole = true)?.entries?.map { it.toChip() }.orEmpty() },
+                entries.flatMap { entry ->
+                    parse(entry, whole = true)
+                        ?.entries
+                        ?.map { it.toChip().let { chip -> if (addressOnly) chip.addressOnly() else chip } }
+                        .orEmpty()
+                },
             )
 
         /**
@@ -2129,6 +2156,9 @@ class ComposeViewModel
     }
 
 private fun RecipientEntry.toChip() = RecipientChip(text = text, name = name, email = email, problem = problem)
+
+/** The chip as its bare address (#2273), or unchanged when it has none to show. */
+private fun RecipientChip.addressOnly() = if (email.isBlank()) this else copy(text = email, name = "")
 
 internal fun SendFailure.toComposeError(): ComposeError =
     when (this) {
