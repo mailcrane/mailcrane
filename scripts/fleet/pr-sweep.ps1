@@ -1048,6 +1048,7 @@ function Get-LifecycleRows($Data, [datetime] $At, [string] $Fleet = '') {
 
 # The owner report's figures and layout (#1070), and one definition of a failed CI run (#1119).
 . (Join-Path $PSScriptRoot 'owner-report.ps1')
+. (Join-Path $PSScriptRoot 'escape-hatches.ps1')   # qa-pass -Force and forced prepush counts for -Report (#2291)
 . (Join-Path $PSScriptRoot 'ci-outcome.ps1')
 
 # A JSON list from gh as separate items: Windows PowerShell's ConvertFrom-Json passes a whole array down
@@ -1531,11 +1532,24 @@ if ($Report) {
         $idle = @($seatRows | ForEach-Object { "$($_.Seat)" }) + @($offline | ForEach-Object { "$($_.Seat)" })
         @($helpers | Where-Object { $_ -notin $idle }).Count
     }
+    # #2291: today's escape-hatch uses (UTC day of this report). The qa-pass verdicts come from the fleet PRs'
+    # newest comments (the fixture's report.escapeComments with -Json); a read that fails counts 0.
+    $todayUtc = $at.Date
+    $escapeComments = if ($Json) { @($data.report.escapeComments) } else {
+        try {
+            $escQuery = 'query($q: String!) { search(query: $q, type: ISSUE, first: 50) { nodes { ... on PullRequest { comments(last: 30) { nodes { createdAt body author { login } } } } } } }'
+            $escRaw = Invoke-Gh @('api', 'graphql', '-f', "query=$escQuery", '-f', "q=repo:$Repo is:pr label:fleet updated:>=$($todayUtc.ToString('yyyy-MM-dd'))")
+            if ($escRaw) { @(($escRaw | ConvertFrom-Json).data.search.nodes | Where-Object { $_.comments } | ForEach-Object { $_.comments.nodes }) } else { @() }
+        } catch { @() }
+    }
+    $escapeQa = Measure-Days (Get-ForcedQaDays $escapeComments $fleetLogin $todayUtc $at)
+    $escapePush = Measure-Days (Get-PrepushForceDays (Get-PrepushForceLogPath) $todayUtc $at)
     $figures = [pscustomobject]@{
         Merged = $mergedIn.Count; MergedList = $mergedIn; Alpha = $alpha
         Bugs = (Get-BugFigures $bugs $dataLoss $windowStart $windowEnd); Times = (Get-MergeTimes $mergedIn)
         Pipeline = (Get-PipelineFigures @($runs | Where-Object { $_ -and (& $inWindow $(if ($_.updatedAt) { $_.updatedAt } else { $_.createdAt })) }))
         Busy = $busy; Helpers = $helpers.Count; DiskGB = $diskGB; PipelineNote = $pipelineNote
+        EscapeQa = $escapeQa; EscapePrepush = $escapePush
         NeedsYou = (Get-NeedsYou $alpha.MaintainerOpen $needsHuman)
     }
     # A relative -ReportDir is resolved against PowerShell's location, not .NET's current directory (they differ after cd).

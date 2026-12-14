@@ -16,7 +16,7 @@
 #
 # First it refuses the push while the branch's newest CI run is still queued
 # (#1051, rule 130): a re-push cancels that run and queues a new one.
-# MAILCRANE_PREPUSH_FORCE=1 overrides, for a fix review asked for.
+# MAILCRANE_PREPUSH_FORCE=1 overrides, for a fix review asked for; each use is logged (#2291).
 #
 # Usage: scripts/fleet/prepush.sh [base]   (base defaults to origin/main)
 # The git pre-push hook gives it the pushed refs on stdin and sets MAILCRANE_PREPUSH_HOOK=1; then stdin is
@@ -100,6 +100,27 @@ else
 $refs
 EOF
     fi
+    # #2291: each forced push leaves one line, "<UTC time> <seat> <branch> <head sha>", in the shared
+    # checkout's .worktrees/prepush-force.log (gitignored; the main checkout, so every worktree's lines
+    # are in one file for retro.ps1). A tag push or a deletion has no branch: no line. Capped at 1000 lines. A failed write never blocks the push.
+    {
+        gcd=$(git rev-parse --path-format=absolute --git-common-dir 2>/dev/null) || gcd=""
+        case "$gcd" in */.git) logf="${gcd%/.git}/.worktrees/prepush-force.log" ;; *) logf="" ;; esac
+        # MAILCRANE_PREPUSH_FORCE_LOG swaps the file (tests that force a push in a throwaway repo).
+        [ -z "${MAILCRANE_PREPUSH_FORCE_LOG:-}" ] || logf=$MAILCRANE_PREPUSH_FORCE_LOG
+        seat=${DEV_SYNC_SEAT:-$(basename "$(git rev-parse --show-toplevel 2>/dev/null)" 2>/dev/null)}
+        seat=$(printf %s "${seat:-unknown}" | tr -c 'A-Za-z0-9._-' '_')
+        entries=$pushed
+        [ -n "$entries" ] || [ -n "${refs:-}" ] || entries="$(git rev-parse HEAD 2>/dev/null) $(git rev-parse --abbrev-ref HEAD 2>/dev/null)
+"
+        if [ -n "$logf" ]; then
+            mkdir -p "${logf%/*}" && printf '%s' "$entries" | while read -r esha ebranch; do
+                [ -n "${esha:-}" ] || continue
+                printf '%s %s %s %s\n' "$(date -u +%Y-%m-%dT%H:%M:%SZ)" "$seat" \
+                    "$(printf %s "${ebranch:-HEAD}" | tr -c 'A-Za-z0-9._/-' '_')" "$esha" >> "$logf"
+            done && tail -n 1000 "$logf" > "$logf.tmp" && mv -f "$logf.tmp" "$logf"
+        fi
+    } 2>/dev/null || true
 fi
 if [ -n "$pushed" ]; then
     MAILCRANE_PREPUSH_REFS=$pushed

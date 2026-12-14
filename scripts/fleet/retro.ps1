@@ -17,6 +17,8 @@ rule in #474. It reports, for fleet pull requests in the window:
   rounds on one PR.
 - /claim comments on issues that didn't have `agent-ready` at the time.
 - Merge-queue ejections.
+- The escape hatches (#2291): qa-pass.ps1 -Force verdicts and forced prepush uses (the local
+  .worktrees/prepush-force.log), counted per UTC day; each should have its reason on record.
 
 Read-only: it only reads from GitHub, through your `gh` sign-in, and never
 writes there. The only file it writes is a small local cache of what it has
@@ -162,6 +164,9 @@ function Get-MemoryKillCount([string] $LockPath, [datetime] $FromUtc, [datetime]
     }
     return $count
 }
+
+# The escape hatches (#2291): qa-pass -Force verdicts and forced prepush uses, per day.
+. (Join-Path $PSScriptRoot 'escape-hatches.ps1')
 
 if ($env:MAILCRANE_RETRO_LIB -eq '1') { return }
 
@@ -583,6 +588,14 @@ $pings = Get-NotifyPingCount $transcriptRoots $fromUtc $nowUtc
 $kills = Get-MemoryKillCount $heavyLock $fromUtc $nowUtc
 $lines.Add("- Maintainer pings: $pings dev_notify_human call(s) in the seats' transcripts (the maintainer's own bus messages need the bus secret and aren't counted).")
 $lines.Add("- Memory kills: $kills heavy job(s) ended killed (low memory, a cancel or an orphaned job: heavy.ps1 records them alike; one record per seat and worktree).")
+$lines.Add('')
+
+$lines.Add('## Escape hatches (#2291)')
+$lines.Add('')
+$forcedQa = Get-ForcedQaDays @($prs | ForEach-Object { $_.comments.nodes }) $fleetLogin $fromUtc $nowUtc
+$forcedPush = Get-PrepushForceDays (Get-PrepushForceLogPath) $fromUtc $nowUtc
+$lines.Add("- qa-pass -Force (the fleet account's verdicts saying it was recorded with -Force, per UTC day): $(Format-Days $forcedQa)")
+$lines.Add("- Forced prepush (MAILCRANE_PREPUSH_FORCE=1 or -Force, from this machine's .worktrees/prepush-force.log, per UTC day): $(Format-Days $forcedPush)")
 $lines.Add('')
 
 $lines.Add('## Merge-queue ejections')

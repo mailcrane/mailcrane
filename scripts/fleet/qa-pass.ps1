@@ -11,13 +11,17 @@ head (review-clearance.ps1's Get-QaPass), and this script:
 1. reads the PR and refuses unless it's open and its current head starts with -Sha (at least 7 hex),
    and unless review has cleared that head (the fleet account's `mailbot-review/cleared`, rule 113):
    a pass on a head review hasn't cleared is usually thrown away by the next push (#928). -Force records
-   it anyway, with a warning and a note in the verdict, for when the lead asks;
+   it anyway, with a warning and a note in the verdict, for when the lead asks, and only with -AskedBy <seat>
+   and -Ref <message or comment id> (#2291): both go in the status description and the verdict;
 2. sets `mailbot-qa/passed` to success on that full SHA, with the level (verified or light) as its
    description;
 3. reads the head again: if it moved meanwhile, it takes the QA labels off, says so and exits 2. The status
    stays on the tested commit, where it's true; the gate reads the head's own statuses, so it can't pass
    the new head;
 4. otherwise adds `qa-verified` or `qa-light` (display only) and posts the verdict.
+
+-Force when review has already cleared the head is ignored and needs nothing. retro.ps1 counts the
+verdicts that say "recorded with -Force" per day (#2291).
 
 -Revoke takes a pass back: the status on -Sha becomes failure, and the comment gives -Reason.
 
@@ -40,7 +44,7 @@ scripts/fleet/qa-pass.ps1 -Pr 679 -Sha a75f98b -Level verified
 scripts/fleet/qa-pass.ps1 -Pr 650 -Sha a3da672 -Level light -Note "no device check needed: flows only"
 scripts/fleet/qa-pass.ps1 -Pr 679 -Sha a75f98b -Revoke -Reason "tested the wrong APK"
 scripts/fleet/qa-pass.ps1 -Pr 679 -Sha a75f98b -Fail -Reason "the reader crashes on rotate"
-scripts/fleet/qa-pass.ps1 -Pr 857 -Sha d0530bc -Level light -Force -Note "the lead asked before review"
+scripts/fleet/qa-pass.ps1 -Pr 857 -Sha d0530bc -Level light -Force -AskedBy mailbot.lead -Ref "#123" -Note "the lead asked before review"
 #>
 [CmdletBinding(PositionalBinding = $false)]
 param(
@@ -57,6 +61,9 @@ param(
     [string] $Reason,
     # Record the pass although review hasn't cleared the head (rule 113): only when the lead asks.
     [switch] $Force,
+    # With -Force (#2291): who asked (mailbot.<seat>) and where (a message or comment id): both are recorded.
+    [string] $AskedBy,
+    [string] $Ref,
     [string] $Repo = 'mailcrane/mailcrane'
 )
 
@@ -201,13 +208,27 @@ if (-not (Get-ReviewClearance $Repo $head $account)) {
     if (-not $Force) {
         Exit-Refused "review hasn't cleared $short yet (no mailbot-review/cleared from $(if ($account) { $account } else { 'the fleet account' }) on it). QA checks cleared heads only (rule 113): a later push would throw this pass away. -Force records it anyway, when the lead asks."
     }
+    # #2291: the hatch needs a reason and leaves a record. Strict patterns: both end up in a comment that
+    # carries a seat signature, so no newline, markdown or free text gets through.
+    if (-not "$AskedBy".Trim() -or -not "$Ref".Trim()) {
+        Exit-Refused '-Force needs -AskedBy <seat> and -Ref <message or comment id> (who asked, and where), e.g. -Force -AskedBy mailbot.lead -Ref "#123"'
+    }
+    if ($AskedBy -cnotmatch '^mailbot\.[a-z0-9][a-z0-9.-]{0,29}\z') { Exit-Refused "-AskedBy must be a seat name like mailbot.lead, not '$AskedBy'" }
+    if ($Ref -cnotmatch '^[A-Za-z0-9#:/_.-]{1,80}\z') { Exit-Refused '-Ref must be 1 to 80 characters of letters, digits and # : / _ . - (a message or comment id)' }
     $forced = $true
     Write-Output "qa-pass: warning: #$Pr $short isn't cleared by review; recording the pass because of -Force (rule 113)."
 }
 
 # The status goes on the tested commit by its full SHA, never on whatever the head is by then.
+# A forced pass names who asked and where; GitHub cuts a description at 140 characters, so when both
+# don't fit, the status keeps the seat and the comment keeps the whole.
+$description = $Level
+if ($forced) {
+    $description = "$Level, forced by $AskedBy, ref $Ref"
+    if ($description.Length -gt 140) { $description = "$Level, forced by $AskedBy" }
+}
 if ($null -eq (Invoke-Gh @('api', "repos/$Repo/statuses/$head", '-f', 'state=success', '-f', "context=$context",
-            '-f', "description=$Level"))) {
+            '-f', "description=$description"))) {
     Exit-Error "the status couldn't be set on $short, so no pass is recorded"
 }
 
@@ -222,7 +243,7 @@ if ($null -eq (Invoke-Retried { Invoke-Gh @('pr', 'edit', "$Pr", '--repo', $Repo
     Exit-Error "the status is set on $short, but the $label label couldn't be added"
 }
 $text = "QA $Level at $short" + $(if ("$Note".Trim()) { ": $($Note.Trim())" } else { '' }) +
-    $(if ($forced) { " (recorded with -Force before review cleared this head, rule 113)" } else { '' })
+    $(if ($forced) { " (recorded with -Force before review cleared this head, asked by $AskedBy, ref $Ref, rule 113)" } else { '' })
 $verdict = "**${seat}:** #$Pr ${short}: $text"
 if ($null -eq (Invoke-Retried { Add-Comment $verdict })) {
     Exit-Error "#$Pr $short has its QA pass (status and label), but the comment couldn't be posted"

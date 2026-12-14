@@ -50,6 +50,34 @@ try {
     $r = Invoke-Queue 'fail'
     Check ($r.Code -eq 0 -and $r.Out -match "couldn't read") "a gh that can't be read doesn't block (exit $($r.Code)): $($r.Out)"
 
+    # #2291: each forced use appends one line "<time> <seat> <branch> <head>"; an unforced push appends nothing.
+    $logFile = Join-Path $dir 'logs\prepush-force.log'
+    $env:DEV_SYNC_SEAT = 'mailbot.dev1'
+    $headSha = "$(& git rev-parse HEAD)".Trim()
+    $r = Invoke-Queue 'queued' @('-Force', '-LogFile', $logFile)
+    $lines = @(if (Test-Path $logFile) { Get-Content $logFile })
+    Check ($r.Code -eq 0 -and $lines.Count -eq 1 -and $lines[0] -match "^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\dZ mailbot\.dev1 some-branch $headSha$") "-Force appends one line: time, seat, branch, head (got: $($lines -join ' | '))"
+    $r = Invoke-Queue 'queued' @('-LogFile', $logFile) '1'
+    Check ($r.Code -eq 0 -and @(Get-Content $logFile).Count -eq 2) "MAILCRANE_PREPUSH_FORCE=1 appends one more line, even in the same second (two lines)"
+    $r = Invoke-Queue 'completed' @('-LogFile', $logFile)
+    Check ($r.Code -eq 0 -and @(Get-Content $logFile).Count -eq 2) 'an unforced push appends nothing'
+    $r = Invoke-Queue 'queued' @('-LogFile', $logFile)
+    Check ($r.Code -eq 1 -and @(Get-Content $logFile).Count -eq 2) 'a refused push appends nothing'
+    $env:DEV_SYNC_SEAT = "a seat`nwith spaces"
+    $r = Invoke-Queue 'queued' @('-Force', '-LogFile', $logFile)
+    Check ($r.Code -eq 0 -and (Get-Content $logFile)[-1] -match '^\S+ a_seat_with_spaces some-branch ') "a seat from the environment with spaces or a newline is one word (got $((Get-Content $logFile)[-1]))"
+    # A failing write (the log's folder is a file) never stops the push.
+    $blocked = Join-Path $dir 'blocked'
+    Set-Content -LiteralPath $blocked -Value 'a file'
+    $r = Invoke-Queue 'queued' @('-Force', '-LogFile', (Join-Path $blocked 'prepush-force.log'))
+    Check ($r.Code -eq 0 -and $r.Out -match 'skipped') "a log that can't be written doesn't block the push (exit $($r.Code)): $($r.Out)"
+    # Capped at the last 1000 lines.
+    Set-Content -LiteralPath $logFile -Value (1..1005 | ForEach-Object { "old $_" })
+    $r = Invoke-Queue 'queued' @('-Force', '-LogFile', $logFile)
+    $lines = @(Get-Content $logFile)
+    Check ($lines.Count -eq 1000 -and $lines[0] -eq 'old 7' -and $lines[-1] -match ' some-branch ') "the log is capped at 1000 lines, newest kept (got $($lines.Count), first '$($lines[0])')"
+    Remove-Item Env:DEV_SYNC_SEAT
+
     # prepush.sh's twin check, in bash, with a fake gh that answers --jq's line.
     $gitExe = (Get-Command git -ErrorAction SilentlyContinue).Source
     $bash = $null
@@ -148,6 +176,61 @@ start=$(date +%s)
             $took = if ($out -match 'took=(\d+)') { [int]$Matches[1] } else { 999 }
             Check ($out -match 'code=1 order=before' -and $took -le 20 -and $out -match "refused \(rule 130\): some-branch's") "prepush.sh by hand$(if ($args1) { " ($args1)" }) with an open stdin pipe returns before the writer closes it, within 20 s (took $took s; the writer holds it up to 60): $out$(if ($err) { "`nstderr: $err" })"
         }
+
+        # #2291: the hook's force branch, in a real repo and a linked worktree of it. The log goes in the
+        # main checkout's .worktrees, one line per pushed branch; an unforced push, a tag push and a failing
+        # write change nothing about the push.
+        $repo = "$dir\forcerepo"
+        $wt = "$dir\forcewt"
+        $repoUnix = $repo -replace '\\', '/'
+        $wtUnix = $wt -replace '\\', '/'
+        $savedPref = $ErrorActionPreference
+        $ErrorActionPreference = 'Continue'
+        & git init -q $repo 2>&1 | Out-Null
+        & git -C $repo -c user.name=t -c user.email=t@t commit -q --allow-empty -m init 2>&1 | Out-Null
+        & git -C $repo worktree add -q --detach $wt 2>&1 | Out-Null
+        $repoHead = "$(& git -C $repo rev-parse HEAD)".Trim()
+        $logSh = "$repo\.worktrees\prepush-force.log"
+        function Invoke-ForceBlock([string] $Where, [string] $Stdin, [string] $Force = '1', [string] $Seat = '') {
+            $env:MAILCRANE_PREPUSH_FORCE = $Force
+            if ($Seat) { $env:DEV_SYNC_SEAT = $Seat } else { Remove-Item Env:DEV_SYNC_SEAT -ErrorAction SilentlyContinue }
+            [IO.File]::WriteAllText("$dir\force-refs.txt", $Stdin, (New-Object Text.UTF8Encoding $false))
+            $o = (& $bash -c "cd '$Where' && MAILCRANE_PREPUSH_HOOK=1 sh '$unix/force.sh' < '$unix/force-refs.txt'" 2>&1 | ForEach-Object { "$_" }) -join "`n"
+            [pscustomobject]@{ Code = $LASTEXITCODE; Out = $o }
+        }
+        # The block as it is, with real git (check.sh stubs git).
+        [IO.File]::WriteAllText("$dir\force.sh", $check + "echo PASSED`n", (New-Object Text.UTF8Encoding $false))
+        $env:FAKE_STATUS = 'completed'
+        $sha1 = 'b' * 40
+        $r = Invoke-ForceBlock $repoUnix "refs/heads/x $sha1 refs/heads/feature-1 $zero`n" -Seat 'mailbot.dev2'
+        $lines = @(if (Test-Path $logSh) { Get-Content $logSh })
+        Check ($r.Code -eq 0 -and $r.Out -match 'PASSED' -and $lines.Count -eq 1 -and $lines[0] -match "^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\dZ mailbot\.dev2 feature-1 $sha1$") "prepush.sh: a forced hook push appends one line: time, seat, branch, head (exit $($r.Code); got: $($lines -join ' | '))"
+        $r = Invoke-ForceBlock $wtUnix "refs/heads/x $sha1 refs/heads/feature-2 $zero`n"
+        $lines = @(Get-Content $logSh)
+        Check ($r.Code -eq 0 -and $lines.Count -eq 2 -and $lines[1] -match ' forcewt feature-2 ' -and -not (Test-Path "$wt\.worktrees")) "prepush.sh: from a linked worktree the line lands in the main checkout's log, seat = the folder name (got: $($lines -join ' | '))"
+        $r = Invoke-ForceBlock $repoUnix ''
+        $lines = @(Get-Content $logSh)
+        Check ($r.Code -eq 0 -and $lines.Count -eq 3 -and $lines[2] -match " forcerepo \S+ $repoHead$") "prepush.sh: run by hand (no refs) logs the checked-out branch and HEAD (got: $($lines[-1]))"
+        $r = Invoke-ForceBlock $repoUnix "refs/heads/x $sha1 refs/heads/two words $zero`n" -Seat "spa ce"
+        $lines = @(Get-Content $logSh)
+        Check ($r.Code -eq 0 -and $lines.Count -eq 4) "prepush.sh: a ref with spaces still logs one line (got $($lines.Count))"
+        Check ($lines[3] -notmatch ' two ' -or $lines[3] -match ' spa_ce ') "prepush.sh: a seat with a space is one word (got: $($lines[3]))"
+        $r = Invoke-ForceBlock $repoUnix "refs/tags/v1 $sha1 refs/tags/v1 $zero`n"
+        Check ($r.Code -eq 0 -and @(Get-Content $logSh).Count -eq 4) 'prepush.sh: a forced tag push logs nothing (no branch)'
+        $r = Invoke-ForceBlock $repoUnix "refs/heads/x $sha1 refs/heads/feature-1 $zero`n" -Force ''
+        Check ($r.Code -eq 0 -and @(Get-Content $logSh).Count -eq 4) 'prepush.sh: an unforced push appends nothing'
+        [IO.File]::WriteAllLines("$dir\many.txt", @(1..1005 | ForEach-Object { "old $_" }))
+        Copy-Item "$dir\many.txt" $logSh -Force
+        $r = Invoke-ForceBlock $repoUnix "refs/heads/x $sha1 refs/heads/feature-1 $zero`n"
+        $lines = @(Get-Content $logSh)
+        Check ($r.Code -eq 0 -and $lines.Count -eq 1000 -and $lines[0] -eq 'old 7') "prepush.sh: the log is capped at 1000 lines (got $($lines.Count))"
+        # The .worktrees folder can't be made (a file stands there): the push still goes.
+        Remove-Item -Recurse -Force "$repo\.worktrees"
+        Set-Content -LiteralPath "$repo\.worktrees" -Value 'a file'
+        $r = Invoke-ForceBlock $repoUnix "refs/heads/x $sha1 refs/heads/feature-1 $zero`n"
+        Check ($r.Code -eq 0 -and $r.Out -match 'PASSED') "prepush.sh: a log that can't be written doesn't block the push (exit $($r.Code)): $($r.Out)"
+        $ErrorActionPreference = $savedPref
+        Remove-Item Env:DEV_SYNC_SEAT -ErrorAction SilentlyContinue
     } elseif (-not $bash) {
         Write-Host 'prepush.sh check not run: no Git bash here.'
     }
