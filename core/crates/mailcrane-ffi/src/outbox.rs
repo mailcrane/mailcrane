@@ -773,7 +773,7 @@ fn status(db_path: &str, account: AccountId) -> Result<OutboxStatus, SyncFailure
 #[uniffi::export(async_runtime = "tokio")]
 pub async fn send_outbox(db_path: String, account_id: i64) -> Result<OutboxStatus, SyncFailure> {
     crate::worker::on_worker_thread(move || async move {
-        let secrets = secrets::secret_store().map_err(|_| failed(events::SyncErrorKind::Auth))?;
+        let secrets = secrets::secret_store_for_sync().map_err(failed)?;
         send_outbox_with(
             &db_path,
             secrets.as_ref(),
