@@ -133,6 +133,39 @@ Check ((Get-PrepushForceLogPath) -eq 'X:/some/log') 'MAILCRANE_PREPUSH_FORCE_LOG
 Remove-Item Env:MAILCRANE_PREPUSH_FORCE_LOG
 Check ((Get-PrepushForceLogPath) -match '/\.worktrees/prepush-force\.log$') "the log is the main checkout's .worktrees/prepush-force.log (got $(Get-PrepushForceLogPath))"
 
+# #2300: merge -AllowWorkflow's record, counted per UTC day. The expected days are the ones written here.
+$wfRec = '**mailbot.lead:** merged with -AllowWorkflow, asked by mailbot.lead, ref #2300 (a change to .github/workflows/website.yml merged into website; the lead read it, #1145)'
+$wfMention = '**mailbot.lead:** I did not use merged with -AllowWorkflow, asked by mailbot.lead, ref #1 here'
+$wfComments = @(
+    @{ createdAt = '2026-12-13T09:00:00Z'; body = $wfRec; author = @{ login = $f } },
+    @{ createdAt = '2026-12-14T08:00:00Z'; body = $wfRec; author = @{ login = $f } },
+    @{ createdAt = '2026-12-14T08:10:00Z'; body = $wfRec; author = @{ login = 'outsider' } },
+    @{ createdAt = '2026-12-14T08:20:00Z'; body = ('merged with -AllowWorkflow, asked by mailbot.lead, ref #5'); author = @{ login = $f } },
+    @{ createdAt = '2026-12-14T08:30:00Z'; body = $wfMention; author = @{ login = $f } },
+    @{ createdAt = '2026-12-14T08:40:00Z'; body = "a human quoting`n$wfRec"; author = @{ login = $f } },
+    @{ createdAt = '2026-12-12T09:00:00Z'; body = $wfRec; author = @{ login = $f } })
+$wd = Get-ForcedWorkflowDays $wfComments $f $ehFrom $ehTo
+Check ((Measure-Days $wd) -eq 2 -and $wd['2026-12-13'] -eq 1 -and $wd['2026-12-14'] -eq 1) "-AllowWorkflow records count per day: the fleet account's own, the phrase right after a seat's signature (got $(Format-Days $wd))"
+Check ((Measure-Days (Get-ForcedWorkflowDays @(@{ createdAt = '2026-12-14T08:00:00Z'; body = $wfRec; author = @{ login = 'outsider' } }) $f $ehFrom $ehTo)) -eq 0) 'a comment by anyone but the fleet account adds 0'
+Check ((Measure-Days (Get-ForcedWorkflowDays @(@{ createdAt = '2026-12-14T08:30:00Z'; body = $wfMention; author = @{ login = $f } }) $f $ehFrom $ehTo)) -eq 0) 'a comment that merely mentions the phrase adds 0'
+Check ((Measure-Days (Get-ForcedWorkflowDays $wfComments '' $ehFrom $ehTo)) -eq 0) 'no fleet account known: none counts'
+Check ((Format-AllowWorkflowRecord 'mailbot.lead' 'mailbot.lead' '#2300') -eq $wfRec) 'the writer produces the wording the counter reads'
+Check (Test-AllowWorkflowRecorded $wfComments $f 'mailbot.lead' '#2300') 'the same asked-by and ref are recorded'
+Check (-not (Test-AllowWorkflowRecorded $wfComments $f 'mailbot.lead' '#23')) 'a ref that only starts the same is not recorded'
+Check (-not (Test-AllowWorkflowRecorded $wfComments $f 'mailbot.dev1' '#2300')) 'another asker is not recorded'
+# start-fleet's force log: the same line shape, an absent file is 0.
+$sfLog = Join-Path ([IO.Path]::GetTempPath()) "retro-start-log-$PID.log"
+try {
+    [IO.File]::WriteAllText($sfLog, "2026-12-13T10:00:00Z dev1,review 3000`r`n2026-12-14T10:00:00Z lead 2500`r`nnot a time`r`n2026-12-10T10:00:00Z lead 100`r`n")
+    $sd2 = Get-StartForceDays $sfLog $ehFrom $ehTo
+    Check ((Measure-Days $sd2) -eq 2 -and $sd2['2026-12-13'] -eq 1 -and $sd2['2026-12-14'] -eq 1) "the start-fleet force log is counted per day (got $(Format-Days $sd2))"
+} finally { Remove-Item -Force -LiteralPath $sfLog -ErrorAction SilentlyContinue }
+Check ((Measure-Days (Get-StartForceDays (Join-Path ([IO.Path]::GetTempPath()) "no-such-start-$PID.log") $ehFrom $ehTo)) -eq 0) 'an absent start-fleet force log is 0'
+$env:MAILCRANE_START_FORCE_LOG = 'X:/some/start.log'
+Check ((Get-StartForceLogPath) -eq 'X:/some/start.log') 'MAILCRANE_START_FORCE_LOG swaps the log'
+Remove-Item Env:MAILCRANE_START_FORCE_LOG
+Check ((Get-StartForceLogPath) -match '/\.worktrees/start-fleet-force\.log$') "the log is the main checkout's .worktrees/start-fleet-force.log (got $(Get-StartForceLogPath))"
+
 if ($failed -gt 0) { Write-Output "$failed check(s) failed"; exit 1 }
 Write-Output 'all checks passed'
 exit 0

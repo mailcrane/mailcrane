@@ -17,6 +17,12 @@ $failed = 0
 $fake = Join-Path $dir 'gh.ps1'
 Set-Content -LiteralPath $fake -Encoding utf8 -Value @'
 $all = $args -join ' '
+if ($args[0] -eq 'pr' -and $args[1] -eq 'view' -and $all -match '--json comments$') { $env:FAKE_COMMENTS; exit 0 }
+if ($args[0] -eq 'pr' -and $args[1] -eq 'comment') {
+    if ($env:FAKE_COMMENT_FAIL) { exit 1 }
+    Add-Content -LiteralPath (Join-Path $env:FAKE_DIR 'comment.txt') -Value $all
+    'https://github.com/mailcrane/mailcrane/pull/7#issuecomment-1'; exit 0
+}
 if ($args[0] -eq 'pr' -and $args[1] -eq 'view') { $env:FAKE_PR; exit 0 }
 if ($args[0] -eq 'api' -and $args[1] -eq 'user') { 'fleet-account'; exit 0 }
 if ($args[0] -eq 'issue' -and $args[1] -eq 'list' -and $all -match 'release-window') { if ($env:FAKE_WINDOW -eq 'fail') { exit 1 }; if ($env:FAKE_WINDOW -eq 'noisy') { "A new release of gh is available`n0"; exit 0 }; if ($env:FAKE_WINDOW) { $env:FAKE_WINDOW } else { '0' }; exit 0 }
@@ -83,9 +89,10 @@ function Test-Merge([string] $What, [string] $Pr, [int] $Code, [string] $Expect,
     $env:FAKE_PR = $Pr
     $env:FAKE_THREADS = $Threads
     $env:FAKE_STATE = $State
-    Remove-Item -LiteralPath (Join-Path $dir 'merged.txt') -ErrorAction SilentlyContinue
+    Remove-Item -LiteralPath (Join-Path $dir 'merged.txt'), (Join-Path $dir 'comment.txt') -ErrorAction SilentlyContinue
     if ($Extra -notcontains '-ReviewedHead') { $Extra = @('-ReviewedHead', 'abcdef1') + $Extra }
     $out = (& powershell -NoProfile -File $merge -Pr 7 @Extra) -join "`n"
+    $script:lastOut = $out
     $exit = $LASTEXITCODE
     $queued = Test-Path -LiteralPath (Join-Path $dir 'merged.txt')
     if ($exit -ne $Code -or $out -notmatch $Expect -or ($Code -eq 2 -and $queued)) {
@@ -112,12 +119,61 @@ try {
     }
     # #1145: the site's own build workflow (only on the website branch) may change with the site; no other workflow.
     # Its own build check can't vouch for it, so only the lead's -AllowWorkflow lets it merge (auto-queue never does).
-    Test-Merge 'website: the site build workflow, by the lead' (New-Pr -Base 'website' -Checks 'build' -Files @('website/index.html', '.github/workflows/website.yml')) 0 'passes every check \(dry run' -Extra @('-DryRun', '-AllowWorkflow')
+    Test-Merge 'website: the site build workflow, by the lead' (New-Pr -Base 'website' -Checks 'build' -Files @('website/index.html', '.github/workflows/website.yml')) 0 'passes every check \(dry run' -Extra @('-DryRun', '-AllowWorkflow', '-AskedBy', 'mailbot.lead', '-Ref', '#1145')
     Test-Merge 'website: the site build workflow, without the lead' (New-Pr -Base 'website' -Checks 'build' -Files @('website/index.html', '.github/workflows/website.yml')) 2 'the lead reads it and merges with -AllowWorkflow'
-    Test-Merge 'website: another workflow' (New-Pr -Base 'website' -Checks 'build' -Files @('website/index.html', '.github/workflows/ci.yml')) 2 'and \.github/workflows/website\.yml \(\.github/workflows/ci\.yml\)' -Extra @('-AllowWorkflow')
-    Test-Merge 'website: a lookalike path' (New-Pr -Base 'website' -Checks 'build' -Files @('.github/workflows/website.yml.bak')) 2 'website\.yml \(\.github/workflows/website\.yml\.bak\)' -Extra @('-AllowWorkflow')
+    Test-Merge 'website: another workflow' (New-Pr -Base 'website' -Checks 'build' -Files @('website/index.html', '.github/workflows/ci.yml')) 2 'and \.github/workflows/website\.yml \(\.github/workflows/ci\.yml\)' -Extra @('-AllowWorkflow', '-AskedBy', 'mailbot.lead', '-Ref', '#1145')
+    Test-Merge 'website: a lookalike path' (New-Pr -Base 'website' -Checks 'build' -Files @('.github/workflows/website.yml.bak')) 2 'website\.yml \(\.github/workflows/website\.yml\.bak\)' -Extra @('-AllowWorkflow', '-AskedBy', 'mailbot.lead', '-Ref', '#1145')
     Test-Merge 'website: another case is outside' (New-Pr -Base 'website' -Checks 'build' -Files @('Website/index.html')) 2 '\(Website/index\.html\)'
     Test-Merge 'website: a cut-short file list' (New-Pr -Base 'website' -Checks 'build' -Files @('website/index.html') -ChangedFiles 120) 2 "more than the 1 gh listed"
+    # #2300: -AllowWorkflow needs -AskedBy and -Ref, checked before any gh call, a dry run included, and leaves a comment.
+    $wfPr = New-Pr -Base 'website' -Checks 'build' -Files @('website/index.html', '.github/workflows/website.yml')
+    $wfOk = @('-AllowWorkflow', '-AskedBy', 'mailbot.lead', '-Ref', '#2300')
+    $wfMerged = '{"state":"MERGED","mergeQueueEntry":null,"autoMergeRequest":null}'
+    Test-Merge 'allow-workflow: neither flag' $wfPr 2 '(?s)-AllowWorkflow needs -AskedBy.*-Ref' -Extra @('-AllowWorkflow')
+    Test-Merge 'allow-workflow: no -Ref' $wfPr 2 '-AllowWorkflow needs -AskedBy <seat> and -Ref' -Extra @('-AllowWorkflow', '-AskedBy', 'mailbot.lead')
+    Test-Merge 'allow-workflow: no -AskedBy' $wfPr 2 '-AllowWorkflow needs -AskedBy <seat> and -Ref' -Extra @('-AllowWorkflow', '-Ref', '#1')
+    Test-Merge 'allow-workflow: a dry run needs them too' $wfPr 2 '-AllowWorkflow needs -AskedBy' -Extra @('-DryRun', '-AllowWorkflow')
+    foreach ($bad in 'lead', 'mailbot.Lead', 'mailbot.', 'mailbot.lead extra', "mailbot.lead`nx", 'mailbot.lead`', ('mailbot.' + ('a' * 31)), '@someone') {
+        Test-Merge "allow-workflow: bad -AskedBy '$($bad -replace "`n", '\n')'" $wfPr 2 '-AskedBy must be a seat name like mailbot\.lead' -Extra @('-AllowWorkflow', '-AskedBy', $bad, '-Ref', '#1')
+    }
+    foreach ($bad in ('a' * 81), 'two words', "line`nbreak", 'tick`', '@someone', '[x](http://e.example)') {
+        Test-Merge "allow-workflow: bad -Ref '$($bad -replace "`n", '\n')'" $wfPr 2 '-Ref must be 1 to 80 characters' -Extra @('-AllowWorkflow', '-AskedBy', 'mailbot.lead', '-Ref', $bad)
+    }
+    Test-Merge 'allow-workflow: a 80-character ref is fine' $wfPr 0 'passes every check \(dry run' -Extra @('-DryRun', '-AllowWorkflow', '-AskedBy', 'mailbot.lead', '-Ref', ('a' * 80))
+    if (Test-Path -LiteralPath (Join-Path $dir 'comment.txt')) { Write-Host 'FAIL: a dry run posted a comment' -ForegroundColor Red; $failed++ }
+    $env:FAKE_COMMENTS = '{"comments":[]}'
+    Test-Merge 'allow-workflow: merged, the record is posted' $wfPr 0 'recorded -AllowWorkflow on #7 \(asked by mailbot\.lead, ref #2300\)' -Extra $wfOk -State $wfMerged
+    $posted = @(Get-Content -LiteralPath (Join-Path $dir 'comment.txt') -ErrorAction SilentlyContinue)
+    if ($posted.Count -ne 1 -or "$($posted[0])" -notmatch '^pr comment 7 --repo mailcrane/mailcrane --body \*\*mailbot\.lead:\*\* merged with -AllowWorkflow, asked by mailbot\.lead, ref #2300 ') {
+        Write-Host "FAIL: the record comment was '$($posted -join ' | ')'" -ForegroundColor Red; $failed++
+    }
+    # Once: a comment by the fleet account with the same ref is there, so nothing more is posted.
+    $env:FAKE_COMMENTS = '{"comments":[{"author":{"login":"fleet-account"},"body":"**mailbot.lead:** merged with -AllowWorkflow, asked by mailbot.lead, ref #2300 (earlier)"}]}'
+    Test-Merge 'allow-workflow: already recorded' $wfPr 0 'already recorded on #7' -Extra $wfOk -State $wfMerged
+    if (Test-Path -LiteralPath (Join-Path $dir 'comment.txt')) { Write-Host 'FAIL: a second record was posted' -ForegroundColor Red; $failed++ }
+    # The same words by someone else are no record.
+    $env:FAKE_COMMENTS = '{"comments":[{"author":{"login":"outsider"},"body":"**mailbot.lead:** merged with -AllowWorkflow, asked by mailbot.lead, ref #2300"}]}'
+    Test-Merge 'allow-workflow: a forged record is no record' $wfPr 0 'recorded -AllowWorkflow on #7' -Extra $wfOk -State $wfMerged
+    $env:FAKE_COMMENTS = '{"comments":[]}'
+    # No website.yml in the diff: the flag does nothing, so no comment.
+    Test-Merge 'allow-workflow: a PR without website.yml posts nothing' (New-Pr -Base 'website' -Checks 'build' -Files @('website/index.html')) 0 'is merged' -Extra $wfOk -State $wfMerged
+    if (Test-Path -LiteralPath (Join-Path $dir 'comment.txt')) { Write-Host 'FAIL: a PR without website.yml got a comment' -ForegroundColor Red; $failed++ }
+    # A refused merge (a red check) and a failed one post nothing.
+    Test-Merge 'allow-workflow: a refused merge posts nothing' (New-Pr -Base 'website' -Checks 'build' -Ci 'FAILURE' -Files @('website/index.html', '.github/workflows/website.yml')) 2 'build on the head is failure' -Extra $wfOk
+    if (Test-Path -LiteralPath (Join-Path $dir 'comment.txt')) { Write-Host 'FAIL: a refused merge got a comment' -ForegroundColor Red; $failed++ }
+    $env:FAKE_MERGE_FAIL = 'boom'
+    Test-Merge 'allow-workflow: a failed merge posts nothing' $wfPr 1 'gh pr merge failed' -Extra $wfOk
+    Remove-Item Env:\FAKE_MERGE_FAIL
+    if (Test-Path -LiteralPath (Join-Path $dir 'comment.txt')) { Write-Host 'FAIL: a failed merge got a comment' -ForegroundColor Red; $failed++ }
+    # A comment that can't be posted leaves the merge standing and says so.
+    $env:FAKE_COMMENT_FAIL = '1'
+    Test-Merge 'allow-workflow: the comment fails after the merge' $wfPr 0 'merged with -AllowWorkflow but the record comment could not be posted' -Extra $wfOk -State $wfMerged
+    Remove-Item Env:\FAKE_COMMENT_FAIL
+    # A main PR never takes the flag's path (auto-queue never passes it; the flag only matters into website).
+    Test-Merge 'allow-workflow: into main it posts nothing' (New-Pr) 0 'merge: #7' -Extra $wfOk -State '{"state":"OPEN","mergeQueueEntry":{"state":"QUEUED","position":1},"autoMergeRequest":null}'
+    if (Test-Path -LiteralPath (Join-Path $dir 'comment.txt')) { Write-Host 'FAIL: a main PR got a -AllowWorkflow comment' -ForegroundColor Red; $failed++ }
+    # auto-queue never passes the flag.
+    if ((Get-Content -Raw -LiteralPath (Join-Path $PSScriptRoot 'auto-queue.ps1')) -match 'AllowWorkflow') { Write-Host 'FAIL: auto-queue.ps1 mentions -AllowWorkflow' -ForegroundColor Red; $failed++ }
     # #647: every "Depends on" number must be a merged PR or a closed issue.
     # #981: no self-review line, no queue; docs-only PRs are exempt; the template's placeholder isn't a value.
     Test-Merge 'no self-review line' (New-Pr -Body "Closes #50`nOwner: mailbot.dev1") 2 "its body has no 'Self-review: done"
@@ -370,7 +426,7 @@ try {
     Test-Merge 'request not taken' (New-Pr) 1 "didn't take" -State '{"state":"OPEN","mergeQueueEntry":null,"autoMergeRequest":null}'
 } finally {
     Remove-Item -LiteralPath $dir -Recurse -Force -ErrorAction SilentlyContinue
-    Remove-Item Env:\MERGE_PS1_GH, Env:\FAKE_DIR, Env:\FAKE_PR, Env:\FAKE_THREADS, Env:\FAKE_STATE, Env:\FAKE_STATUSES -ErrorAction SilentlyContinue
+    Remove-Item Env:\FAKE_COMMENTS, Env:\FAKE_COMMENT_FAIL, Env:\MERGE_PS1_GH, Env:\FAKE_DIR, Env:\FAKE_PR, Env:\FAKE_THREADS, Env:\FAKE_STATE, Env:\FAKE_STATUSES -ErrorAction SilentlyContinue
 }
 
 if ($failed -gt 0) {

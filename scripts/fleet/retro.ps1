@@ -17,7 +17,7 @@ rule in #474. It reports, for fleet pull requests in the window:
   rounds on one PR.
 - /claim comments on issues that didn't have `agent-ready` at the time.
 - Merge-queue ejections.
-- The escape hatches (#2291): qa-pass.ps1 -Force verdicts and forced prepush uses (the local
+- The escape hatches (#2291, #2300): qa-pass.ps1 -Force verdicts, forced prepush uses, merge.ps1 -AllowWorkflow and start-fleet.ps1 -Force uses (the local
   .worktrees/prepush-force.log), counted per UTC day; each should have its reason on record.
 
 Read-only: it only reads from GitHub, through your `gh` sign-in, and never
@@ -596,6 +596,11 @@ $forcedQa = Get-ForcedQaDays @($prs | ForEach-Object { $_.comments.nodes }) $fle
 $forcedPush = Get-PrepushForceDays (Get-PrepushForceLogPath) $fromUtc $nowUtc
 $lines.Add("- qa-pass -Force (the fleet account's verdicts saying it was recorded with -Force, per UTC day): $(Format-Days $forcedQa)")
 $lines.Add("- Forced prepush (MAILCRANE_PREPUSH_FORCE=1 or -Force, from this machine's .worktrees/prepush-force.log, per UTC day): $(Format-Days $forcedPush)")
+# #2300: the fleet PRs include those into website (merge.ps1 refuses a PR without the fleet label), so the query above sees them.
+$forcedWorkflow = Get-ForcedWorkflowDays @($prs | ForEach-Object { $_.comments.nodes }) $fleetLogin $fromUtc $nowUtc
+$forcedStart = Get-StartForceDays (Get-StartForceLogPath) $fromUtc $nowUtc
+$lines.Add("- merge -AllowWorkflow (the fleet account's comments saying a PR was merged with it, per UTC day): $(Format-Days $forcedWorkflow)")
+$lines.Add("- start-fleet -Force under 4 GB of free memory (from this machine's .worktrees/start-fleet-force.log, per UTC day): $(Format-Days $forcedStart)")
 $lines.Add('')
 
 $lines.Add('## Merge-queue ejections')

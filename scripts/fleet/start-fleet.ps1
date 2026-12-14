@@ -729,17 +729,43 @@ function Get-SeatMcpConfig([string] $Seat, [string] $ProjectMcp) {
 # start may go ahead: -Force, or no reading. The free memory in MB is -FreeMB, or (tests) the number in
 # MAILCRANE_START_FREE_MB, or what the OS reports.
 $MinStartFreeMB = 4096
-function Get-MemoryRefusal([double] $FreeMB = -1, [bool] $ForceStart = $false) {
-    if ($ForceStart) { return $null }
+# The free memory in MB: -FreeMB, or MAILCRANE_START_FREE_MB, or what the OS reports. -1 when unknown (a reading
+# of 0 or none is unknown, never a refusal, #1636).
+function Get-StartFreeMB([double] $FreeMB = -1) {
     if ($FreeMB -lt 0 -and $env:MAILCRANE_START_FREE_MB) { $FreeMB = [double]$env:MAILCRANE_START_FREE_MB }
     if ($FreeMB -lt 0) {
-        # Available memory (free plus the standby cache Windows reclaims at once, as heavy.ps1 counts it, #763);
-        # a reading of 0 or none is unknown, never a refusal (#1636).
-        try { $FreeMB = [double](Get-CimInstance Win32_PerfFormattedData_PerfOS_Memory).AvailableMBytes } catch { return $null }
-        if ($FreeMB -le 0) { return $null }
+        # Available memory (free plus the standby cache Windows reclaims at once, as heavy.ps1 counts it, #763).
+        try { $FreeMB = [double](Get-CimInstance Win32_PerfFormattedData_PerfOS_Memory).AvailableMBytes } catch { return -1 }
+        if ($FreeMB -le 0) { return -1 }
     }
+    return $FreeMB
+}
+function Get-MemoryRefusal([double] $FreeMB = -1, [bool] $ForceStart = $false) {
+    if ($ForceStart) { return $null }
+    $FreeMB = Get-StartFreeMB $FreeMB
+    if ($FreeMB -lt 0) { return $null }
     if ($FreeMB -ge $MinStartFreeMB) { return $null }
     return ('only {0:n0} MB of memory free, under {1:n0} MB: a seat started now is likely to be killed. Free memory (stop idle Gradle daemons, close apps) or add -Force.' -f $FreeMB, $MinStartFreeMB)
+}
+
+# #2300: -Force leaves a trace only when it is what lets a start through: memory known and under the minimum.
+# One line, "<UTC time> <seat list> <free MB>", in the main checkout's .worktrees/start-fleet-force.log
+# ($env:MAILCRANE_START_FORCE_LOG swaps the file), which retro.ps1 and the daily report count. A failed write
+# never blocks the start. Capped at 1000 lines, as the prepush log is.
+. (Join-Path $PSScriptRoot 'escape-hatches.ps1')
+function Add-StartForceLog([string[]] $SeatList, [double] $FreeMB = -1, [string] $LogFile = '') {
+    try {
+        $free = Get-StartFreeMB $FreeMB
+        if ($free -lt 0 -or $free -ge $MinStartFreeMB) { return $false }
+        $log = if ($LogFile) { $LogFile } else { Get-StartForceLogPath }
+        if (-not $log) { return $false }
+        $names = [regex]::Replace((@($SeatList) -join ','), '[^A-Za-z0-9,._-]', '_')
+        New-Item -ItemType Directory -Force -Path (Split-Path -Parent $log) | Out-Null
+        [IO.File]::AppendAllText($log, "$([datetime]::UtcNow.ToString('yyyy-MM-ddTHH:mm:ssZ')) $names $([int][math]::Round($free))`n")
+        $all = @(Get-Content -LiteralPath $log)
+        if ($all.Count -gt 1000) { [IO.File]::WriteAllText($log, ((@($all | Select-Object -Last 1000)) -join "`n") + "`n") }
+        return $true
+    } catch { return $false }
 }
 
 if ($env:START_FLEET_LIB -eq '1') { return }
@@ -766,6 +792,7 @@ foreach ($s in $Seats) {
 # Not for -Restart: bringing a dead seat back must work when memory is short (it can't pass -Force unattended).
 $memoryRefusal = if ($Restart) { $null } else { Get-MemoryRefusal -1 $Force.IsPresent }
 if ($memoryRefusal) { Stop-Fleet $memoryRefusal }
+if ($Force -and -not $Restart) { [void](Add-StartForceLog $Seats) }
 
 $wiring = @('.mcp.json', '.synapse\config.json', '.claude\settings.local.json')
 foreach ($f in $wiring) {

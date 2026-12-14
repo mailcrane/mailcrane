@@ -242,7 +242,12 @@ function Format-OwnerReport([string] $Edition, [datetime] $Since, [datetime] $At
     # and EscapePrepush (lines in the force log). Figures without them show nothing.
     $escQa = if ($f.PSObject.Properties['EscapeQa']) { [int]$f.EscapeQa } else { 0 }
     $escPush = if ($f.PSObject.Properties['EscapePrepush']) { [int]$f.EscapePrepush } else { 0 }
-    if ($escQa + $escPush -gt 0) { $out.Add("- escape hatches: $escQa qa-pass -Force, $escPush prepush force today") }
+    # #2300: merge -AllowWorkflow (EscapeWorkflow) and start-fleet -Force (EscapeStart).
+    $escWf = if ($f.PSObject.Properties['EscapeWorkflow']) { [int]$f.EscapeWorkflow } else { 0 }
+    $escStart = if ($f.PSObject.Properties['EscapeStart']) { [int]$f.EscapeStart } else { 0 }
+    if ($escQa + $escPush + $escWf + $escStart -gt 0) {
+        $out.Add("- escape hatches: $escQa qa-pass -Force, $escPush prepush force$(if ($escWf + $escStart -gt 0) { ", $escWf merge -AllowWorkflow, $escStart start-fleet -Force" }) today")
+    }
     $out.Add('')
     $out.Add('**What changed for users**')
     $out.Add('<!-- LEAD: users (what someone using the app would notice, in their words) -->')
