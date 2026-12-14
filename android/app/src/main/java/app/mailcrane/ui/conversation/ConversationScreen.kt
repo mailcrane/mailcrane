@@ -1191,8 +1191,8 @@ private fun ExpandedMessageBody(
  * Composes [content] (so the card's view model, and its read) once any part of the card is on screen (#2220): a card
  * whose header alone shows loads too, or it would show its progress line until scrolled. Before that, a card the list
  * only prefetched below the screen shows its progress line, so nothing off screen is read (#1383 review). Saved, so a
- * rotation shows the body at once. Being read isn't being seen: [content] marks read only once [shown]. A trusted
- * sender's remote images still load on that peek; #2225 is to hold them back until [shown].
+ * rotation shows the body at once. Being read isn't being seen: [content] marks read, and loads a trusted sender's
+ * remote images, only once [shown] (#2225).
  */
 @Composable
 internal fun LoadWhenVisible(

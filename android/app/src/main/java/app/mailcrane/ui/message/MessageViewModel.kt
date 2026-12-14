@@ -228,12 +228,18 @@ sealed interface MessageState {
          * inline images while the message was still closed (#1612 QA).
          */
         val pageLoad: Int = 0,
+        /**
+         * A conversation card not yet on screen enough to count as seen (#2225): it loads once its header peeks in
+         * (#2220), but a trusted sender's remote images wait until it's seen, so a tracking pixel never says it was
+         * opened before the user saw it. The full reader never holds them.
+         */
+        val remoteHeld: Boolean = false,
     ) : MessageState {
         /**
          * Whether the web view loads remote images: the user asked for this message, or the sender is trusted (#555),
-         * which the core rendered the body for already.
+         * which the core rendered the body for already, and the card is seen ([remoteHeld], #2225).
          */
-        val remoteShown: Boolean get() = remoteAllowed || message.imagesAllowed
+        val remoteShown: Boolean get() = remoteAllowed || (message.imagesAllowed && !remoteHeld)
 
         /**
          * Whether to offer "Show images". A trusted sender's body comes with nothing blocked, so it's never offered
@@ -408,7 +414,10 @@ class MessageViewModel
         val firstShowDone: Boolean
             get() = shown
 
-        /** Whether "On open" may mark it read: at once in the reader, once [onShownEnough] in a conversation (#2220). */
+        /**
+         * Whether "On open" may mark it read, and a trusted sender's remote images load: at once in the reader, once
+         * [onShownEnough] in a conversation (#2220, #2225).
+         */
         private var seenEnough = !markWhenShown
         private var loading: Job? = null
 
@@ -445,7 +454,13 @@ class MessageViewModel
         fun onShownEnough() {
             if (seenEnough) return
             seenEnough = true
-            if (_state.value !is MessageState.Ready) return
+            val ready = _state.value as? MessageState.Ready ?: return
+            // Seen now: a trusted sender's remote images held back until then load (#2225). The page loaded with them
+            // refused, so it loads again; nothing changes for one that shows no remote images either way.
+            if (ready.remoteHeld) {
+                val reload = !ready.remoteShown && ready.copy(remoteHeld = false).remoteShown
+                _state.value = ready.copy(remoteHeld = false, pageLoad = ready.pageLoad + if (reload) 1 else 0)
+            }
             viewModelScope.launch {
                 if (settings.markReadMode.first() != MarkReadMode.ON_OPEN) return@launch
                 // What shows now, not when this was called: a read again may have followed a move since (#2220
@@ -582,6 +597,8 @@ class MessageViewModel
                                 remoteAllowed = remoteAllowed,
                                 unsubscribe = unsubscribeOffer(),
                                 snooze = snoozeOf(),
+                                // Now, not when the refresh began: the card may have been seen meanwhile (#2225).
+                                remoteHeld = !seenEnough,
                             )
                     } catch (e: SyncFailure.Failed) {
                         _state.value = MessageState.Failed(e.kind)
@@ -658,6 +675,7 @@ class MessageViewModel
                                 unsubscribe = unsubscribeOffer(),
                                 snooze = snoozeOf(),
                                 pageLoad = pageLoadAfterRead(),
+                                remoteHeld = !seenEnough,
                             )
                         if (seenEnough && settings.markReadMode.first() == MarkReadMode.ON_OPEN) {
                             (_state.value as? MessageState.Ready)?.let { markShownRead(it) }
@@ -851,6 +869,7 @@ class MessageViewModel
                                 true,
                                 unsubscribe = unsubscribe,
                                 snooze = snoozeOf(),
+                                remoteHeld = !seenEnough,
                             )
                     } catch (e: SyncFailure.Failed) {
                         _state.value = MessageState.Failed(e.kind)

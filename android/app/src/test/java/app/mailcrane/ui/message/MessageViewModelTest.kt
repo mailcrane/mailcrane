@@ -1570,6 +1570,64 @@ class MessageViewModelTest {
             }
         }
 
+    /**
+     * #2225: a trusted sender's card loads once its header peeks in (#2220), but its remote images wait until it's on
+     * screen enough, then load with the page loaded again. Without the fix they loaded on the peek.
+     */
+    @Test
+    fun aTrustedSendersCardLoadsItsImagesOnlyOnceShownEnough() {
+        val core = FakeMessageCore().apply { imagesAllowed = true }
+        val vm = messageViewModel(core, markWhenShown = true)
+        val peek = ready(vm)
+        assertFalse("no remote images on a peek", peek.remoteShown)
+        assertFalse("nor a Show images banner: the sender is trusted", peek.showRemoteBanner)
+
+        vm.onShownEnough()
+        val seen = ready(vm)
+        assertTrue("seen: its images load", seen.remoteShown)
+        assertEquals("the page loads again with them", peek.pageLoad + 1, seen.pageLoad)
+        vm.onShownEnough()
+        assertEquals("once", seen.pageLoad, ready(vm).pageLoad)
+    }
+
+    /** #2225: a trusted sender's card seen before its read ends shows its images at once, with no second page load. */
+    @Test
+    fun aTrustedSendersCardSeenWhileItLoadsShowsItsImagesAtOnce() =
+        runTest {
+            val gate = CompletableDeferred<Unit>()
+            val core = FakeMessageCore().apply {
+                imagesAllowed = true
+                holdGet = gate
+            }
+            val vm = messageViewModel(core, markWhenShown = true)
+            vm.onShownEnough()
+            gate.complete(Unit)
+            assertTrue(ready(vm).remoteShown)
+            assertEquals(0, ready(vm).pageLoad)
+        }
+
+    /** #2225: the card's hold is only on a trusted sender's images: "Show images" on a peek still loads them. */
+    @Test
+    fun showImagesOnAPeekStillLoadsThem() {
+        val vm = messageViewModel(FakeMessageCore(), markWhenShown = true)
+        assertTrue(ready(vm).showRemoteBanner)
+        vm.loadRemoteImages()
+        assertTrue(ready(vm).remoteShown)
+    }
+
+    /** #2225: a trust change read while the card only peeks keeps its images held; seen, they load. */
+    @Test
+    fun aSenderTrustedWhileTheCardPeeksWaitsUntilItIsSeen() {
+        val core = FakeMessageCore()
+        val trust = SenderTrustChanges()
+        val vm = messageViewModel(core = core, trust = trust, markWhenShown = true)
+        core.imagesAllowed = true
+        trust.changed()
+        assertFalse(ready(vm).remoteShown)
+        vm.onShownEnough()
+        assertTrue(ready(vm).remoteShown)
+    }
+
     /** #2137 self-review: a card shown again is read again, even when its page is kept through a passing failure. */
     @Test
     fun aKeptPageIsMarkedReadAgain() =
