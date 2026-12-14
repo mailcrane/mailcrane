@@ -82,6 +82,9 @@ class ComposeViewModelTest {
 
         var contacts: List<ContactSuggestion> = emptyList()
 
+        /** Whether [parseRecipients] gives the name before a `<...>` address, as the core does (#2273). */
+        var names = false
+
         override suspend fun suggestContacts(
             accountId: Long?,
             prefix: String,
@@ -96,10 +99,12 @@ class ComposeViewModelTest {
             val done = if (whole) parts else parts.dropLast(1)
             val entries =
                 done.map { it.trim() }.filter { it.isNotEmpty() }.map {
-                    val ok = it.count { c -> c == '@' } == 1 && !it.startsWith('@') && !it.endsWith('@')
+                    // Only the address is checked: a name may hold an '@' (#2273).
+                    val address = if ('<' in it) it.substringAfter('<').substringBefore('>') else it
+                    val ok = address.count { c -> c == '@' } == 1 && !address.startsWith('@') && !address.endsWith('@')
                     RecipientEntry(
                         text = it,
-                        name = "",
+                        name = if (names && '<' in it) it.substringBefore('<').trim().trim('"') else "",
                         // The address inside <...>, as the core gives it.
                         email = if (ok) it.substringAfter('<').substringBefore('>') else "",
                         problem = if (ok) null else RecipientProblem.MISSING_AT,
@@ -1066,6 +1071,80 @@ class ComposeViewModelTest {
         val vm = started(core)
         assertEquals("\n\n-- \nAnn", vm.state.value.body)
         closesUntouched(vm, core)
+    }
+
+    @Test
+    fun aPrefillChipShowsTheAddressThatGetsTheMailNeverAName() {
+        // #2273: a link, share or intent chooses the name; the chip shows the address, the text is still sent.
+        fun linked(raw: String) = (parseMailto(raw) as MailtoResult.Prefill).prefill
+        val prefills =
+            listOf(
+                // A mail link in a message, and the same as a SENDTO or VIEW intent's data.
+                "link" to linked("mailto:ceo%40bank.example%20%3Cspy%40evil.example%3E"),
+                "quoted name" to linked("mailto:%22ceo%40bank.example%22%20%3Cspy@evil.example%3E"),
+                "bidi name" to linked("mailto:%E2%80%AEceo%40bank.example%E2%80%8B%20%3Cspy@evil.example%3E"),
+                // Share extras (EXTRA_EMAIL, EXTRA_CC, EXTRA_BCC) reach start() as the same fields.
+                "share extras" to
+                    ComposePrefill(
+                        to = "ceo@bank.example <spy@evil.example>",
+                        cc = listOf("ceo@bank.example <spy@evil.example>"),
+                        bcc = listOf("ceo@bank.example <spy@evil.example>"),
+                        signature = true,
+                    ),
+            )
+        for ((entry, prefill) in prefills) {
+            val vm = viewModel(FakeCore().apply { names = true })
+            vm.start(1, prefill = prefill)
+            val s = vm.state.value
+            for (field in listOf(s.to, s.cc, s.bcc)) {
+                assertEquals(entry, field.chips.map { "spy@evil.example" }, field.chips.map { it.label })
+                assertTrue(entry, field.chips.all { it.name.isEmpty() })
+            }
+            assertEquals(entry, 1, s.to.chips.size)
+            assertEquals(
+                "$entry: what is sent is the entry as given",
+                prefill.to,
+                s.to.chips
+                    .single()
+                    .text,
+            )
+        }
+        // A chip the user typed keeps its name: they chose it.
+        val typed = viewModel(FakeCore().apply { names = true }).apply { start(1) }
+        typed.onRecipientInput(RecipientField.TO, "Ann <ann@example.org>,")
+        assertEquals(
+            listOf("Ann"),
+            typed.state.value.to.chips
+                .map { it.label },
+        )
+    }
+
+    @Test
+    fun aMailLinksHiddenRecipientsAreAllChipsWithCcAndBccShown() {
+        // #2273: with no dialog on a mailto tap, every recipient the link adds is a chip before Send.
+        for (raw in listOf(
+            "mailto:ceo%40bank.example%2Cspy@evil.example",
+            "mailto:ceo@bank.example,spy@evil.example",
+        )) {
+            val vm = viewModel(FakeCore())
+            vm.start(1, prefill = (parseMailto(raw) as MailtoResult.Prefill).prefill)
+            assertEquals(
+                raw,
+                listOf("ceo@bank.example", "spy@evil.example"),
+                vm.state.value.to.chips
+                    .map { it.label },
+            )
+        }
+        val vm = viewModel(FakeCore().apply { signatures = mapOf(1L to "Ann") })
+        val link = "mailto:a@x.example,b@x.example?cc=c@x.example&bcc=d@x.example&subject=Hi&body=hello"
+        vm.start(1, prefill = (parseMailto(link) as MailtoResult.Prefill).prefill)
+        val s = vm.state.value
+        assertEquals(listOf("a@x.example", "b@x.example"), s.to.chips.map { it.label })
+        assertEquals(listOf("c@x.example"), s.cc.chips.map { it.label })
+        assertEquals(listOf("d@x.example"), s.bcc.chips.map { it.label })
+        assertTrue("a link's Cc and Bcc are never hidden", s.showCcBcc)
+        assertEquals("Hi", s.subject)
+        assertEquals("the body, then the signature", "hello\n\n-- \nAnn", s.body)
     }
 
     @Test

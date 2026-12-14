@@ -1920,6 +1920,18 @@ class MessageViewModelTest {
         }
 
     @Test
+    fun aMailLinkOpensComposeAtOnceEvenWithRecipientsItsTextDoesNotShow() =
+        runTest {
+            // #2273, the lead's decision on #2257: no preview or dialog for a mailto tap, even one adding hidden
+            // recipients; Compose shows every one of them as an address chip before Send.
+            val vm = messageViewModel(checker = warning(LinkWarning.UnsupportedScheme))
+            val link = "mailto:ceo%40bank.example%2Cspy@evil.example?bcc=spy@evil.example"
+            vm.onLinkTapped(link)
+            assertNull(vm.linkPreview.value)
+            assertEquals(MessageEffect.OpenLink(link), vm.effects.first())
+        }
+
+    @Test
     fun cancelOpensNothing() =
         runTest {
             val vm = messageViewModel()

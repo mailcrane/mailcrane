@@ -53,6 +53,7 @@ import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.input.KeyboardType
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import app.mailcrane.R
 import app.mailcrane.ui.text.isolate
@@ -232,17 +233,16 @@ private fun RecipientChipView(
         onClick = {},
         enabled = enabled,
         label = {
+            val addressShown = chip.name.isBlank()
             Text(
                 chip.label,
-                maxLines = 1,
-                style =
-                    if (chip.name.isBlank() &&
-                        chip.email.isNotBlank()
-                    ) {
-                        ltrDirection()
-                    } else {
-                        ownDirection()
-                    },
+                // An address is never cut (#2273, #1908): a chip that clipped it read "ceo%40bank.example" with
+                // "@evil.example" hidden, or just "third" at large text. It wraps onto more lines instead, so the
+                // domain that gets the mail is always on screen. A name is on one line and says when it's cut; its
+                // address is in the description.
+                maxLines = if (addressShown) Int.MAX_VALUE else 1,
+                overflow = if (addressShown) TextOverflow.Clip else TextOverflow.Ellipsis,
+                style = if (addressShown && chip.email.isNotBlank()) ltrDirection() else ownDirection(),
             )
         },
         leadingIcon =

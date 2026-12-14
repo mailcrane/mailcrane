@@ -565,9 +565,11 @@ class ComposeViewModel
                             openedDraft = null,
                             inReplyTo = null,
                             references = emptyList(),
-                            to = chipsOf(listOf(prefill.to).filter(String::isNotBlank)),
-                            cc = chipsOf(prefill.cc),
-                            bcc = chipsOf(prefill.bcc),
+                            // A link, share or intent chose these names, not the user (#2273): its chips show the
+                            // address that gets the mail, never a name such as "ceo@bank.example <spy@evil.example>".
+                            to = chipsOf(listOf(prefill.to).filter(String::isNotBlank), addressOnly = true),
+                            cc = chipsOf(prefill.cc, addressOnly = true),
+                            bcc = chipsOf(prefill.bcc, addressOnly = true),
                             // A Cc or Bcc from a share or a link is always shown (#1341): nothing goes out unseen.
                             showCcBcc = it.showCcBcc || prefill.cc.isNotEmpty() || prefill.bcc.isNotEmpty(),
                             subject = prefill.subject,
@@ -1305,9 +1307,21 @@ class ComposeViewModel
             refreshForwarded()
         }
 
-        private fun chipsOf(entries: List<String>): RecipientFieldState =
+        /**
+         * [entries] as chips. With [addressOnly], a chip drops the name its entry gave, so its label is the address
+         * (#2273); the entry's text, name included, is still what is sent.
+         */
+        private fun chipsOf(
+            entries: List<String>,
+            addressOnly: Boolean = false,
+        ): RecipientFieldState =
             RecipientFieldState().withChips(
-                entries.flatMap { entry -> parse(entry, whole = true)?.entries?.map { it.toChip() }.orEmpty() },
+                entries.flatMap { entry ->
+                    parse(entry, whole = true)
+                        ?.entries
+                        ?.map { it.toChip().let { chip -> if (addressOnly) chip.copy(name = "") else chip } }
+                        .orEmpty()
+                },
             )
 
         /**
