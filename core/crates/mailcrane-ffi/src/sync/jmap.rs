@@ -122,8 +122,11 @@ impl SyncEngine {
             let result = job(&mut syncer).await;
             drop(syncer);
             // New rows join their conversations (M4-02), as after IMAP syncs,
-            // announced once threaded (#745).
-            if result.is_ok() && access == JmapAccess::Writer {
+            // announced once threaded (#745). Even when a later step failed,
+            // such as a listed folder's catch-up (#1930): Email/changes may
+            // already have stored new mail and moved the state on, and the
+            // conversation list shows only threaded rows. As in live.rs.
+            if access == JmapAccess::Writer {
                 mailcrane_core::threading::assign_new_and_announce(store, account, &listener);
             }
             result.map_err(|e| {

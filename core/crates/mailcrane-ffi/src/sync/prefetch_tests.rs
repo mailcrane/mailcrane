@@ -46,7 +46,7 @@ pub(super) fn imap_engine(
 pub(super) fn imap_engine_with(
     dir: &tempfile::TempDir,
     imap: &FakeImap,
-    listener: Arc<Collect>,
+    listener: Arc<dyn CoreEventListener>,
 ) -> (SecretStoreLease, Arc<SyncEngine>, String, FolderId) {
     let path = dir.path().join("p.db").to_string_lossy().into_owned();
     let store = Store::open(&path).expect("store");

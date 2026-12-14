@@ -1390,11 +1390,11 @@ impl SyncEngine {
             }
             session.logout().await;
             // New headers join their conversations (M4-02), announced once
-            // threaded (#745). A failure only leaves them unthreaded until the
-            // next sync.
-            if result.is_ok() {
-                mailcrane_core::threading::assign_new_and_announce(&store, account, &listener);
-            }
+            // threaded (#745). Even when a later step failed (#1930): the
+            // headers already stored would otherwise stay out of the
+            // conversation list until a sync succeeds, which a folder that
+            // keeps failing never lets happen. As in live.rs.
+            mailcrane_core::threading::assign_new_and_announce(&store, account, &listener);
             result.map_err(SyncFailure::from)
         })
     }
@@ -1711,6 +1711,8 @@ mod gone_tests;
 mod jmap_sign_in_tests;
 #[cfg(test)]
 mod moved_tests;
+#[cfg(test)]
+mod outage_tests;
 #[cfg(test)]
 mod poison_tests;
 #[cfg(test)]
