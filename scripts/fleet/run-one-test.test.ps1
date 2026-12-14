@@ -127,8 +127,11 @@ try {
     Check ($r.Log -match '(?m)^workflow run run-one-test\.yml --ref feat-x -f kind=android -f crate= -f filter=app\.mailcrane\.ui\.message\.ContentHeightTest --repo mailcrane/mailcrane\r?$') "pass: dispatch arguments (log: $($r.Log))"
     Check ($r.Log -match '(?m)^run view 222 ') 'pass: polls the new run'
 
-    $r = Invoke-Script 'ok' 'success' @('-Pr', '77', '-Rust', 'mailcrane-core', '-Filter', 'fixtures::tests::long')
-    Check ($r.Code -eq 0 -and $r.Log -match '--ref feat-x -f kind=rust -f crate=mailcrane-core -f filter=fixtures::tests::long') "-Pr + Rust: reads the branch, dispatches the rust inputs (got $($r.Code): $($r.Log) $($r.Err))"
+    $r = Invoke-Script 'ok' 'success' @('-Pr', '77', '-Rust', 'mailcrane-core', '-Filter', 'links::check::tests::whole_script_latin_lookalikes_show_in_punycode')
+    Check ($r.Code -eq 0 -and $r.Log -match '--ref feat-x -f kind=rust -f crate=mailcrane-core -f filter=links::check::tests::whole_script_latin_lookalikes_show_in_punycode') "-Pr + Rust: reads the branch, dispatches the rust inputs (got $($r.Code): $($r.Log) $($r.Err))"
+
+    # The help's examples are tests that run with no feature (#2271).
+    Check ((Get-Content -Raw -LiteralPath $script) -notmatch 'fixtures::tests::long') 'help text does not name the feature-gated fixtures::tests::long'
 
     # A failure: the summary is printed, exit 1.
     $r = Invoke-Script 'ok' 'failure' @('-Branch', 'feat-x', '-Android', 'A')

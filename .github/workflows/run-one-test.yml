@@ -4,7 +4,7 @@
 #
 # Run it ON THE PR'S BRANCH (the ref matters), best through scripts/fleet/run-one-test.ps1:
 #   gh workflow run run-one-test.yml --ref <pr-branch> -f kind=android -f filter=app.mailcrane.ui.message.ContentHeightTest
-#   gh workflow run run-one-test.yml --ref <pr-branch> -f kind=rust -f crate=mailcrane-core -f filter=fixtures::tests::long
+#   gh workflow run run-one-test.yml --ref <pr-branch> -f kind=rust -f crate=mailcrane-core -f filter=links::check::tests::whole_script_latin_lookalikes_show_in_punycode
 # The workflow file must exist on the branch: rebase a branch cut before this merged.
 #
 # Why on the branch, not on main (record-goldens.yml has the same rule): a run's caches belong to its ref.
@@ -35,7 +35,7 @@ on:
         type: string
         default: ''
       filter:
-        description: "android: class, class.method or a * pattern (use * for spaces). rust: a test path such as fixtures::tests::long"
+        description: "android: class, class.method or a * pattern (use * for spaces). rust: a test path such as links::check::tests::whole_script_latin_lookalikes_show_in_punycode"
         type: string
         required: true
 
