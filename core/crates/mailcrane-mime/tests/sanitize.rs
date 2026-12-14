@@ -953,6 +953,59 @@ fn link_text_after_a_table_unclosed_and_stray_anchors() {
     );
 }
 
+/// #2265 review: outside a `<td>`, `<th>` or `<caption>`, a nested `<a>`
+/// closes the open one, so the text after it is in no link: no false
+/// warning for the outer link. `<marquee>` is a marker to the parser, but
+/// the sanitiser unwraps it, so in the HTML the WebView gets the inner
+/// `<a>` closes the outer one there too.
+#[test]
+fn link_text_after_a_nested_link_outside_a_cell_is_in_no_link() {
+    for (label, html) in [
+        (
+            "div",
+            "<a href=\"https://example.net/x\">A<div><a href=\"https://example.net/y\">B</a>https://example.com/</div></a>",
+        ),
+        (
+            "marquee",
+            "<a href=\"https://example.net/x\">A<marquee><a href=\"https://example.net/y\">B</a></marquee>https://example.com/</a>",
+        ),
+    ] {
+        let out = run(html, false);
+        let x: Vec<&str> = out
+            .links
+            .iter()
+            .filter(|l| l.href == "https://example.net/x")
+            .map(|l| l.text.as_str())
+            .collect();
+        assert!(
+            x.iter().all(|t| !t.contains("example.com")),
+            "{label}: {x:?} {}",
+            out.html
+        );
+        assert_eq!(x.first().copied(), Some("A"), "{label}: {}", out.html);
+    }
+}
+
+/// #2265 review: inside a `<th>` the outer link stays open, as in a `<td>`.
+#[test]
+fn link_text_after_a_table_header_cell_goes_to_the_outer_link() {
+    let out = run(
+        "<a href=\"https://example.net/x\"><table><tr><th>\
+         <a href=\"https://example.net/y\">y</a></th></tr></table>\
+         https://example.com/login</a>",
+        false,
+    );
+    assert_eq!(
+        link_pairs(&out),
+        vec![
+            ("https://example.net/x", "https://example.com/login"),
+            ("https://example.net/y", "y"),
+        ],
+        "{}",
+        out.html
+    );
+}
+
 /// #2265 review: a link 70 tables deep is still collected, with its own text.
 #[test]
 fn link_text_after_a_table_seventy_links_deep() {
