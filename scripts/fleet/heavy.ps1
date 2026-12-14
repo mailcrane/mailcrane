@@ -369,6 +369,9 @@ if ($Command[0] -eq '-Watch') {
         if (-not $job) { $job = Open-HeavyJob $runPid $runStart }
         if (-not (Test-Alive $parentPid $parentStart -Sure) -or
             ($callerPid -gt 0 -and -not (Test-Alive $callerPid $callerStart -Sure))) {
+            # The run was killed, and its parent (which waits on it) went with it, between the loop's check
+            # and this one: that is a kill, not a caller that went away, so it's logged below as 'killed' (#2241).
+            if (-not (Test-Alive $runPid $runStart -Sure)) { break }
             $h = Get-Holders | Where-Object { [int]$_.pid -eq $runPid } | Select-Object -First 1
             Remove-LockIfOurs $runPid $runStart
             Write-Host "heavy: the process that started run $runPid is gone; stopping the run so it frees the mutex."
