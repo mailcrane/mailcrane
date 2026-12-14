@@ -921,6 +921,22 @@ struct Frame {
     /// `float:left|right`: block-level whatever its `display` (#1716 review),
     /// and beside what's around it.
     floated: bool,
+    /// It sets the direction: a `dir` attribute or a `direction`
+    /// declaration (#2303), so its text may be drawn in an order other than
+    /// the source's.
+    sets_direction: bool,
+    /// The direction it sets, when it names one: `Some(true)` for `rtl` (and
+    /// `dir="auto"`, which may resolve to it), `Some(false)` for `ltr`.
+    own_rtl: Option<bool>,
+    /// Its direction, inherited down the stack and set when the frame is
+    /// pushed: right to left, or may be.
+    rtl: bool,
+    /// The highest place in the stack, at or below this frame, of a frame
+    /// that draws what it holds out of source order (#2303): floated, setting
+    /// a direction, or an inline-block or table box among right-to-left
+    /// text. Set when the frame is pushed, so the question "has one opened
+    /// since this depth?" is O(1).
+    nearest_reorder: Option<usize>,
     /// The font size here, in px, inherited down the stack and set when the
     /// frame is pushed (#1530); not yet clamped at 0, as in the fold it
     /// replaced.
@@ -939,6 +955,16 @@ impl Frame {
                 "bgcolor" => frame.background = parse_colour(value).or(frame.background),
                 "color" if name == "font" => frame.color = parse_colour(value).or(frame.color),
                 "size" if name == "font" => frame.font = font_attr_size(value).or(frame.font),
+                // Any value counts as setting it: an invalid one is ignored by
+                // a browser, so this only ever marks more (#2303).
+                "dir" => {
+                    frame.sets_direction = true;
+                    frame.own_rtl = match value.trim().to_ascii_lowercase().as_str() {
+                        "rtl" | "auto" => Some(true),
+                        "ltr" => Some(false),
+                        _ => frame.own_rtl,
+                    };
+                }
                 _ => {}
             }
         }
@@ -1045,6 +1071,14 @@ impl Frame {
             "margin-right" => self.margin_right = parse_len(value).or(self.margin_right),
             "display" => self.display = Some(value.to_owned()),
             "float" if matches!(value, "left" | "right" | "none") => self.floated = value != "none",
+            "direction" => {
+                self.sets_direction = true;
+                match value {
+                    "rtl" => self.own_rtl = Some(true),
+                    "ltr" => self.own_rtl = Some(false),
+                    _ => {}
+                }
+            }
             _ => {}
         }
     }
@@ -1259,9 +1293,54 @@ impl Visibility {
             return Opened { breaks, pulls_left };
         }
         self.set_font_px(&mut frame);
+        self.set_order(&mut frame);
         self.stack.push(frame);
         self.drop_leading_space = false;
         Opened { breaks, pulls_left }
+    }
+
+    /// Sets `frame`'s direction and nearest reordering frame from its own
+    /// styles and the top of the stack's (#2303). A float is drawn at the
+    /// side of the line (CSS 2.1 §9.5); a direction reorders text and boxes
+    /// (Unicode Bidirectional Algorithm, UAX #9); and among right-to-left
+    /// text an inline-block or a table box is one neutral object, so two of
+    /// them are drawn right to left (CSS Writing Modes 3 §2.4, §2.5).
+    fn set_order(&self, frame: &mut Frame) {
+        let parent = self.stack.last();
+        let parent_rtl = parent.is_some_and(|p| p.rtl);
+        frame.rtl = frame.own_rtl.unwrap_or(parent_rtl);
+        let atomic = match frame.display.as_deref() {
+            Some(display) => matches!(
+                display,
+                "inline-block" | "table" | "table-row" | "table-cell" | "inline-table"
+            ),
+            None => matches!(
+                frame.name.as_str(),
+                "table" | "tr" | "td" | "th" | "thead" | "tbody" | "tfoot" | "caption"
+            ),
+        };
+        let reorders =
+            frame.floated || frame.sets_direction || (atomic && (parent_rtl || frame.rtl));
+        frame.nearest_reorder = if reorders {
+            Some(self.stack.len())
+        } else {
+            parent.and_then(|p| p.nearest_reorder)
+        };
+    }
+
+    /// How many elements are open.
+    pub(super) fn depth(&self) -> usize {
+        self.stack.len()
+    }
+
+    /// Whether an element open now, opened when `depth` elements or more
+    /// were open, draws what it holds out of source order (#2303): text read
+    /// here may be drawn elsewhere than where it is read.
+    pub(super) fn reorders_since(&self, depth: usize) -> bool {
+        self.stack
+            .last()
+            .and_then(|f| f.nearest_reorder)
+            .is_some_and(|at| at >= depth)
     }
 
     /// Sets `frame`'s font size from its own and the top of the stack's.

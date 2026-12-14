@@ -1500,7 +1500,8 @@ fn a_spelled_marker_inside_a_link_is_gone() {
 
 #[test]
 fn small_list_numbers_and_long_lists_are_unchanged() {
-    let html = "<ol start=\"5\" type=\"i\"><li>a</li><li value=\"42\">b</li></ol>";
+    // Numbers a letter style spells safely (#2295: 28 is `ab`).
+    let html = "<ol start=\"5\" type=\"a\"><li>a</li><li value=\"28\">b</li></ol>";
     let out = run(html, false);
     assert!(out.html.contains(html), "{}", out.html);
     // A long list without numbers is kept whole, in time linear in its length.
@@ -1522,6 +1523,354 @@ fn small_list_numbers_and_long_lists_are_unchanged() {
     assert!(
         took_big < took_small * 64 + std::time::Duration::from_millis(20),
         "3000: {took_small:?}, 48000: {took_big:?}"
+    );
+}
+
+// #2295: items without a number count up from the one before, so a long
+// list spells a word as its marker all the same (item 2431 of `type="a"` is
+// `com`), even with every item before it hidden. A list whose markers can
+// pass what a letter style spells safely loses that style: `ab` (28) for
+// alphabetic ones, `v` (5) for Roman ones (6 is `vi`, a top-level domain),
+// one letter (24) for Greek.
+
+/// The marker `lower-alpha` draws for `n` (CSS Counter Styles 3: bijective
+/// base 26), written apart from the sanitiser as the test oracle.
+fn alpha(n: u32) -> String {
+    let mut n = n;
+    let mut letters = Vec::new();
+    while n > 0 {
+        n -= 1;
+        letters.push(char::from(b'a' + u8::try_from(n % 26).expect("< 26")));
+        n /= 26;
+    }
+    letters.iter().rev().collect()
+}
+
+/// The `type` values on `ol` tags in the output, in order.
+fn ol_types(html: &str) -> Vec<String> {
+    tags(html)
+        .into_iter()
+        .filter(|(name, _)| name == "ol")
+        .flat_map(|(_, attrs)| attrs)
+        .filter(|(name, _)| name == "type")
+        .map(|(_, value)| value)
+        .collect()
+}
+
+fn items(n: usize) -> String {
+    "<li>x</li>".repeat(n)
+}
+
+#[test]
+fn the_oracle_spells_the_endings() {
+    assert_eq!(alpha(1), "a");
+    assert_eq!(alpha(26), "z");
+    assert_eq!(alpha(27), "aa");
+    assert_eq!(alpha(28), "ab");
+    assert_eq!(alpha(29), "ac");
+    assert_eq!(alpha(93), "co");
+    assert_eq!(alpha(99), "cu");
+    assert_eq!(alpha(703), "aaa");
+    assert_eq!(alpha(2431), "com");
+    assert_eq!(alpha(36203), "bank");
+}
+
+#[test]
+fn a_long_lettered_list_loses_its_type() {
+    let out = run(&format!("<ol type=\"a\">{}</ol>", items(2431)), false);
+    assert!(ol_types(&out.html).is_empty(), "{}", &out.html[..200]);
+    assert_eq!(out.html.matches("<li>").count(), 2431);
+    let again = run(&out.html, false);
+    assert_eq!(again.html, out.html, "not idempotent");
+}
+
+#[test]
+fn hidden_filler_items_still_count() {
+    for filler in [
+        "<li></li>",
+        "<li style=\"font-size:0\">x</li>",
+        "<li style=\"display:none\">x</li>",
+        "<li style=\"visibility:hidden\">x</li>",
+    ] {
+        let html = format!(
+            "<a href=\"https://example.net/\">paypal<ol type=\"a\" style=\"font-size:0\">{}<li style=\"font-size:16px\">/login</li></ol></a>",
+            filler.repeat(2430)
+        );
+        let out = run(&html, false);
+        assert!(ol_types(&out.html).is_empty(), "{filler}");
+    }
+}
+
+#[test]
+fn every_letter_type_spelling_is_read() {
+    for open in [
+        "<ol type=\"a\">",
+        "<ol type=\"A\">",
+        "<ol type=\"i\">",
+        "<ol type=\"I\">",
+        "<ol type=\" a\">",
+        "<ol type=a>",
+        "<ol TYPE=\"a\">",
+        "<ol type=\"a\" type=\"1\">",
+        "<ol type=\"x\">",
+    ] {
+        let out = run(&format!("{open}{}</ol>", items(100)), false);
+        assert!(
+            ol_types(&out.html).is_empty(),
+            "{open}: {}",
+            &out.html[..80]
+        );
+    }
+    // Digits spell nothing: kept however long.
+    let out = run(&format!("<ol type=\"1\">{}</ol>", items(3000)), false);
+    assert_eq!(ol_types(&out.html), ["1"]);
+}
+
+#[test]
+fn letter_types_are_kept_up_to_their_limit() {
+    for (kind, limit) in [("a", 28), ("A", 28), ("i", 5), ("I", 5)] {
+        let kept = run(&format!("<ol type=\"{kind}\">{}</ol>", items(limit)), false);
+        assert_eq!(ol_types(&kept.html), [kind], "{kind} {limit}");
+        let dropped = run(
+            &format!("<ol type=\"{kind}\">{}</ol>", items(limit + 1)),
+            false,
+        );
+        assert!(ol_types(&dropped.html).is_empty(), "{kind} {}", limit + 1);
+    }
+    // Through `start` and `value` too; the numbers themselves stay (#2282).
+    for (html, kept) in [
+        ("<ol type=\"a\" start=\"28\"><li>x</li></ol>", true),
+        ("<ol type=\"a\" start=\"29\"><li>x</li></ol>", false),
+        (
+            "<ol type=\"a\" start=\"27\"><li>x</li><li>x</li></ol>",
+            true,
+        ),
+        (
+            "<ol type=\"a\" start=\"99\"><li>x</li><li>x</li></ol>",
+            false,
+        ),
+        ("<ol type=\"a\"><li value=\"28\">x</li></ol>", true),
+        ("<ol type=\"a\"><li value=\"20\">x</li>{8}</ol>", true),
+        ("<ol type=\"a\"><li value=\"20\">x</li>{9}</ol>", false),
+        (
+            "<ol type=\"i\"><li value=\"99\">x</li><li>x</li></ol>",
+            false,
+        ),
+        ("<ol type=\"i\" start=\"6\"><li>x</li></ol>", false),
+        ("<ol type=\"i\" start=\"0\">{6}</ol>", true),
+        // Below 0 isn't kept (#2282): the list starts at 1.
+        ("<ol type=\"i\" start=\"-5\">{5}</ol>", true),
+        ("<ol type=\"i\" start=\"-5\">{6}</ol>", false),
+        // A lower `value` later doesn't lower the count: an upper bound.
+        (
+            "<ol type=\"i\"><li value=\"9\">x</li><li value=\"1\">x</li></ol>",
+            false,
+        ),
+    ] {
+        let html = html
+            .replace("{5}", &items(5))
+            .replace("{6}", &items(6))
+            .replace("{8}", &items(8))
+            .replace("{9}", &items(9));
+        let out = run(&html, false);
+        assert_eq!(
+            !ol_types(&out.html).is_empty(),
+            kept,
+            "{html}: {}",
+            out.html
+        );
+    }
+    let out = run("<ol type=\"a\" start=\"29\"><li>x</li></ol>", false);
+    assert_eq!(
+        list_attrs(&out.html),
+        [("start".to_owned(), "29".to_owned())]
+    );
+}
+
+#[test]
+fn items_the_parser_closes_count() {
+    let out = run(
+        &format!("<ol type=\"a\">{}</ol>", "<li>x".repeat(29)),
+        false,
+    );
+    assert!(ol_types(&out.html).is_empty(), "{}", out.html);
+    let out = run(
+        &format!("<ol type=\"a\">{}</ol>", "<li>x".repeat(28)),
+        false,
+    );
+    assert_eq!(ol_types(&out.html), ["a"]);
+}
+
+#[test]
+fn nested_lists_are_counted_each_alone() {
+    // The inner list is long, the outer one short.
+    let html = format!(
+        "<ol type=\"a\"><li>x<ol type=\"i\">{}</ol></li><li>y</li></ol>",
+        items(6)
+    );
+    let out = run(&html, false);
+    assert_eq!(ol_types(&out.html), ["a"], "{}", out.html);
+    // The outer list is long, the inner one short; a `ul` between counts
+    // for itself.
+    let html = format!(
+        "<ol type=\"A\"><li><ul><li><ol type=\"I\">{}</ol></li></ul></li>{}</ol>",
+        items(2),
+        items(30)
+    );
+    let out = run(&html, false);
+    assert_eq!(ol_types(&out.html), ["I"], "{}", out.html);
+    // An item in a `div` in the list still counts for the list.
+    let html = format!("<ol type=\"a\"><div>{}</div></ol>", items(29));
+    let out = run(&html, false);
+    assert!(ol_types(&out.html).is_empty(), "{}", out.html);
+}
+
+#[test]
+fn a_letter_list_style_goes_from_a_long_list() {
+    for (open, close, n, kept) in [
+        (
+            "<ul style=\"list-style-type:lower-alpha\">",
+            "</ul>",
+            28,
+            true,
+        ),
+        (
+            "<ul style=\"list-style-type:lower-alpha\">",
+            "</ul>",
+            29,
+            false,
+        ),
+        (
+            "<ol style=\"list-style-type:upper-latin !important\">",
+            "</ol>",
+            29,
+            false,
+        ),
+        (
+            "<ol style=\"list-style-type: Lower-Roman\">",
+            "</ol>",
+            5,
+            true,
+        ),
+        (
+            "<ol style=\"list-style-type: Lower-Roman\">",
+            "</ol>",
+            6,
+            false,
+        ),
+        (
+            "<ol style=\"list-style-type:lower-greek\">",
+            "</ol>",
+            24,
+            true,
+        ),
+        (
+            "<ol style=\"list-style-type:lower-greek\">",
+            "</ol>",
+            25,
+            false,
+        ),
+        (
+            "<ol style=\"list-style-type:decimal\">",
+            "</ol>",
+            3000,
+            true,
+        ),
+    ] {
+        let out = run(&format!("{open}{}{close}", items(n)), false);
+        assert_eq!(
+            out.html.contains("list-style-type"),
+            kept,
+            "{open} {n}: {}",
+            &out.html[..80.min(out.html.len())]
+        );
+    }
+    // On the items themselves, the other declarations kept.
+    let html = format!(
+        "<ol>{}<li style=\"color:red;list-style-type:upper-roman\">x</li></ol>",
+        items(5)
+    );
+    let out = run(&html, false);
+    assert!(!out.html.contains("list-style-type"), "{}", out.html);
+    assert!(out.html.contains("style=\"color:red\""), "{}", out.html);
+    // Alone, the style attribute goes.
+    let html = format!(
+        "<ol>{}<li style=\"list-style-type:upper-roman\">x</li></ol>",
+        items(5)
+    );
+    let out = run(&html, false);
+    assert!(!out.html.contains("style="), "{}", out.html);
+}
+
+#[test]
+fn list_items_outside_a_list_count_too() {
+    // Any element can be a list item, and one outside a list takes its
+    // style from the elements around it.
+    let html = format!(
+        "<div style=\"list-style-type:lower-alpha\">{}</div>",
+        "<p style=\"display:list-item\">x</p>".repeat(29)
+    );
+    let out = run(&html, false);
+    assert!(!out.html.contains("list-style-type"), "{}", out.html);
+    let html = "<div style=\"list-style-type:lower-alpha\"><li value=\"29\">x</li></div>";
+    let out = run(html, false);
+    assert!(!out.html.contains("list-style-type"), "{}", out.html);
+    // A list item itself styled.
+    let html = format!(
+        "<div>{}<div style=\"display:list-item;list-style-type:lower-roman\">x</div></div>",
+        "<li>x</li>".repeat(5)
+    );
+    let out = run(&html, false);
+    assert!(!out.html.contains("list-style-type"), "{}", out.html);
+    assert!(out.html.contains("display:list-item"), "{}", out.html);
+    // A style outside a list doesn't reach into one: its items are its own.
+    let html = format!(
+        "<div style=\"list-style-type:lower-alpha\"><ul>{}</ul>x</div>",
+        items(30)
+    );
+    let out = run(&html, false);
+    assert!(out.html.contains("list-style-type"), "{}", &out.html[..80]);
+}
+
+#[test]
+fn nothing_else_draws_a_marker_from_a_number() {
+    // `reversed` isn't kept, so no list counts down from a big count.
+    let out = run("<ol reversed type=\"a\"><li>x</li></ol>", false);
+    assert!(!out.html.contains("reversed"), "{}", out.html);
+    // No counter and no generated content.
+    let out = run(
+        "<ol style=\"counter-reset:x 2431;content:counter(x, lower-alpha);list-style:lower-alpha\"><li style=\"counter-increment:x;content:'com'\">x</li></ol>",
+        false,
+    );
+    assert!(!out.html.contains("counter"), "{}", out.html);
+    assert!(!out.html.contains("content"), "{}", out.html);
+    assert!(!out.html.contains("list-style"), "{}", out.html);
+    // A `ul` keeps no `type`.
+    let out = run(&format!("<ul type=\"a\">{}</ul>", items(30)), false);
+    assert!(!out.html.contains("type="), "{}", &out.html[..60]);
+}
+
+#[test]
+fn many_long_lists_take_linear_time() {
+    let doc = |lists: usize| format!("<ol type=\"a\">{}</ol>", items(200)).repeat(lists);
+    let out = run(&doc(1000), false);
+    assert!(ol_types(&out.html).is_empty());
+    assert_eq!(out.html.matches("<ol>").count(), 1000);
+    let time = |html: &UnsanitisedHtml| {
+        (0..2)
+            .map(|_| {
+                let start = std::time::Instant::now();
+                let _ = sanitize_html(html, &opts(false));
+                start.elapsed()
+            })
+            .min()
+            .unwrap_or_default()
+    };
+    let took_small = time(&unsanitised(&doc(62)));
+    let took_big = time(&unsanitised(&doc(1000)));
+    assert!(
+        took_big < took_small * 64 + std::time::Duration::from_millis(20),
+        "62: {took_small:?}, 1000: {took_big:?}"
     );
 }
 

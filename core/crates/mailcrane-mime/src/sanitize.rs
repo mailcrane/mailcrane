@@ -27,6 +27,7 @@
 mod colour;
 mod css_number;
 mod hidden;
+mod markers;
 mod nesting;
 mod policy;
 mod visible;
@@ -364,6 +365,9 @@ fn sanitize_within(
         return plain_fallback(html);
     }
 
+    // A long list can spell a word as a marker (#2295): its letter style
+    // goes. Before hidden items go, since they count all the same.
+    let cleaned = markers::limit_list_markers(&cleaned).unwrap_or(cleaned);
     // Hidden subtrees go before the image stage, so nothing in them loads (#1188).
     let cleaned = hidden::drop_hidden(&cleaned, !unhides.load(Ordering::Relaxed));
     let mut counts = Counts::default();
@@ -518,6 +522,14 @@ fn collect_links(html: &str) -> Vec<LinkText> {
         pieces: u8,
         /// It holds an image's alt with something to read (#2279).
         has_alt: bool,
+        /// How many elements were open in the walk once it opened, its own
+        /// `<a>` among them: a frame opened since may reorder its text
+        /// (#2303).
+        depth: usize,
+        /// It holds text or an alt with something to read that came inside
+        /// such a frame: a float, a direction, a box among right-to-left
+        /// text (#2303).
+        reordered: bool,
     }
     /// What an open `<a>` is.
     #[derive(Clone, Copy, PartialEq, Eq)]
@@ -550,12 +562,18 @@ fn collect_links(html: &str) -> Vec<LinkText> {
         chunk: &str,
         img: Option<&[(&str, String)]>,
     ) {
-        if link.pieces < 2
-            && chunk
-                .chars()
-                .any(|c| !c.is_whitespace() && !invisible_in_link_text(c))
+        if chunk
+            .chars()
+            .any(|c| !c.is_whitespace() && !invisible_in_link_text(c))
         {
-            link.pieces = link.pieces.saturating_add(1);
+            if link.pieces < 2 {
+                link.pieces = link.pieces.saturating_add(1);
+            }
+            // Drawn where it is read only when nothing opened inside the
+            // link moves it (#2303).
+            if seen.reorders_since(link.depth) {
+                link.reordered = true;
+            }
         }
         let Some(attrs) = img else {
             if link.seen.len() < BUDGET {
@@ -640,12 +658,16 @@ fn collect_links(html: &str) -> Vec<LinkText> {
         // or touching the text: so beside other text, how it joins that
         // text can't be known. Not checked (#2279 review).
         let beside_alt = link.has_alt && link.pieces > 1;
+        // Text drawn out of source order (a float, a direction, boxes among
+        // right-to-left text) beside other text: the order it's drawn in
+        // isn't the order it's read in, nor known (#2303).
+        let reordered = link.reordered && link.pieces > 1;
         let mut text = if full == visible {
             visible
         } else {
             format!("{visible}{LINK_TEXT_PARTS}{full}")
         };
-        if visible_cut || full_cut || unread || beside_alt {
+        if visible_cut || full_cut || unread || beside_alt || reordered {
             text.push(LINK_TEXT_CUT);
         }
         if let Some(slot) = links.get_mut(link.slot) {
@@ -763,6 +785,8 @@ fn collect_links(html: &str) -> Vec<LinkText> {
                         full: String::new(),
                         pieces: 0,
                         has_alt: false,
+                        depth: seen.depth(),
+                        reordered: false,
                     });
                     links.push(LinkText {
                         href: href.clone(),
@@ -888,9 +912,11 @@ fn filter_attribute<'a>(
                 .then(|| Cow::Owned(format!("{mark}{filtered}")))
         }
         // A marker's number is drawn as letters in an alphabetic or Roman
-        // style, text the link check never reads (#2282): 0 to 99 spells at
-        // most two letters (`cu`) or `xcix`, no host name or brand. Items
-        // without a number still count up from here: no cap on list length.
+        // style, text the link check never reads (#2282): 0 to 99 keeps the
+        // numbers small. Some still spell a top-level domain (`vi`, `cu`),
+        // and items without a number count up from here, so a list that can
+        // pass what its style spells safely loses that style (#2295,
+        // `markers`).
         ("ol", "start") | ("li", "value") => list_number(value)
             .is_some_and(|n| (0..=99).contains(&n))
             .then_some(Cow::Borrowed(value)),

@@ -380,3 +380,136 @@ fn an_alt_does_not_end_or_start_an_override_in_the_text() {
     let html = "<p><a href=\"https://example.net/\">https://paypal<img alt=\" .com\"></a></p>";
     assert!(tap_warnings(html).contains(&LinkWarning::TextNotChecked));
 }
+
+/// #2303: text in a floated element is drawn at the side of the line (CSS
+/// 2.1 §9.5), so beside other text in the link it isn't drawn in the order
+/// it's read: `.com<float>example</float>` reads `.comexample` and shows
+/// `example.com`. Such a link's text is marked not checked.
+fn not_checked(html: &str) -> bool {
+    let links = links(html);
+    let ends_cut = links
+        .first()
+        .is_some_and(|(_, text)| text.ends_with(mailcrane_mime::LINK_TEXT_CUT));
+    let warns = tap_warnings(html).contains(&LinkWarning::TextNotChecked);
+    assert_eq!(ends_cut, warns, "{html}: {links:?}");
+    warns
+}
+
+/// A `div` around it, so a block inside the link stays inside it.
+fn example_net(inner: &str) -> String {
+    format!("<div><a href=\"https://example.net/\">{inner}</a></div>")
+}
+
+#[test]
+fn floated_text_beside_other_text_is_not_checked() {
+    for inner in [
+        ".com<span style=\"float:left\">example</span>",
+        "example<span style=\"float:right\">.com</span>",
+        ".com<div style=\"float:left\">example</div>",
+        ".com<b style=\"float:left\">example</b>",
+        ".com<font style=\"float:left\">example</font>",
+        ".com<span style=\"float: LEFT\">example</span>",
+        // A float inside a float, and one inside a plain wrapper.
+        ".com<span style=\"float:left\"><span style=\"float:right\">example</span></span>",
+        ".com<span><span style=\"float:left\">example</span></span>",
+        // An `<a>` without `href` inside (a marker between, or the parser
+        // closes the link): its text is the link's.
+        ".com<b><a style=\"float:left\">example</a></b>",
+        // Closed before the other text: drawn first or last, not known.
+        "<span style=\"float:left\">example</span>.com",
+        // A floated image's alt beside text, and an image in a float.
+        ".com<span style=\"float:left\"><img alt=\"example\"></span>",
+        "<span style=\"float:left\"><img alt=\"example\"></span>.com",
+        // Hidden floated text marks it too: a false warning harms nothing.
+        "example.com<span style=\"float:left;font-size:0\">x</span>",
+    ] {
+        assert!(not_checked(&example_net(inner)), "{inner}");
+    }
+    // In a table cell.
+    let html = "<table><tr><td><a href=\"https://example.net/\">.com<span style=\"float:left\">example</span></a></td></tr></table>";
+    assert!(not_checked(html));
+}
+
+#[test]
+fn a_float_that_moves_nothing_in_the_link_is_checked() {
+    for inner in [
+        // The only content: one piece, one order.
+        "<span style=\"float:left\">https://example.net/</span>",
+        "example.com",
+        "example<span style=\"float:none\">.com</span>",
+        // The last declaration wins.
+        "example<span style=\"float:left;float:none\">.com</span>",
+        // Nothing to read in the float.
+        "example.com<span style=\"float:left\"> </span>",
+        "example.com<span style=\"float:left\">&#8203;</span>",
+        "example.com<span style=\"float:left\"></span>",
+    ] {
+        assert!(!not_checked(&example_net(inner)), "{inner}");
+    }
+    // A float around the link moves it whole.
+    let html = "<p><span style=\"float:left\">see <a href=\"https://example.net/\">example.com</a></span></p>";
+    assert!(!not_checked(html));
+    let html = "<p><a style=\"float:left\" href=\"https://example.net/\">example.com</a></p>";
+    assert!(!not_checked(html));
+    // The only content still gives the warning its host gave.
+    let html = "<p><a href=\"https://example.net/\"><span style=\"float:left\">https://paypal.com</span></a></p>";
+    assert_eq!(tap_warnings(html), [mismatch("paypal.com")]);
+}
+
+#[test]
+fn a_float_never_silences_the_mismatch() {
+    let html = example_net("https://paypal.com<span style=\"float:right\">/login</span>");
+    let warnings = tap_warnings(&html);
+    assert!(warnings.contains(&mismatch("paypal.com")), "{warnings:?}");
+    assert!(
+        warnings.contains(&LinkWarning::TextNotChecked),
+        "{warnings:?}"
+    );
+}
+
+#[test]
+fn nested_links_are_judged_by_their_own_floats() {
+    // The float is inside the inner link only: the outer one's text is
+    // read in order.
+    let html = "<p><a href=\"https://example.net/\">example.com<b><a href=\"https://example.org/\">.org<span style=\"float:left\">x</span></a></b></a></p>";
+    let links = links(html);
+    assert_eq!(links.len(), 2, "{links:?}");
+    let cut = mailcrane_mime::LINK_TEXT_CUT;
+    assert!(!links[0].1.ends_with(cut), "{links:?}");
+    assert!(links[1].1.ends_with(cut), "{links:?}");
+}
+
+#[test]
+fn a_float_keeps_the_other_cut_marks() {
+    // Long text and a float: still marked, once.
+    let long = "x".repeat(mailcrane_mime::MAX_LINK_TEXT_CHARS + 10);
+    let html = example_net(&format!("{long}<span style=\"float:left\">example</span>"));
+    let links = links(&html);
+    let text = &links[0].1;
+    assert!(text.ends_with(mailcrane_mime::LINK_TEXT_CUT), "{text}");
+    assert_eq!(text.matches(mailcrane_mime::LINK_TEXT_CUT).count(), 1);
+}
+
+/// #2303, same root cause: a direction reorders text and boxes (UAX #9), and
+/// among right-to-left text two inline-blocks or table cells are drawn right
+/// to left (CSS Writing Modes 3 §2.4).
+#[test]
+fn text_a_direction_reorders_is_not_checked() {
+    for inner in [
+        "example<span dir=\"rtl\">.com</span>",
+        "example<span style=\"direction:rtl\">.com</span>",
+        "<span dir=\"rtl\"><span style=\"display:inline-block\">.com</span><span style=\"display:inline-block\">example</span></span>",
+        "<table style=\"direction:rtl\"><tr><td>.com</td><td>example</td></tr></table>",
+    ] {
+        assert!(not_checked(&example_net(inner)), "{inner}");
+    }
+    // A link inside right-to-left text: its inline-blocks are drawn right
+    // to left.
+    let html = "<p dir=\"rtl\"><a href=\"https://example.net/\"><span style=\"display:inline-block\">.com</span><span style=\"display:inline-block\">example</span></a></p>";
+    assert!(not_checked(html));
+    let html = "<table dir=\"rtl\"><tr><td><a href=\"https://example.net/\"><table><tr><td>.com</td><td>example</td></tr></table></a></td></tr></table>";
+    assert!(not_checked(html));
+    // Left to right, the same boxes are drawn in order.
+    let html = example_net("<span style=\"display:inline-block\">example</span><span style=\"display:inline-block\">.com</span>");
+    assert!(!not_checked(&html));
+}
