@@ -20,7 +20,7 @@ tags: [fixtures]
 - back
 - runFlow:
     when:
-      visible: "Discard draft?"
+      visible: ".*Discard draft.*"
     commands:
       - tapOn: "Discard"
 - extendedWaitUntil:

@@ -313,10 +313,13 @@ function Test-SelectorsReal([string] $FlowPath, [string] $Root) {
             continue
         }
         $plain = $sel
+        $wrapped = $sel.StartsWith('.*') -or $sel.EndsWith('.*')
         while ($plain.StartsWith('.*')) { $plain = $plain.Substring(2) }
         while ($plain.EndsWith('.*')) { $plain = $plain.Substring(0, $plain.Length - 2) }
         if ($plain -match '[\\\[\](){}|?+^$*]') { continue }   # a regex beyond the wrappers
-        if (-not (@($texts | Where-Object { $_ -like "*$plain*" }).Count)) { $bad += $sel }
+        # Maestro full-matches: a bare text must be a whole string, only a `.*` wrapper may match part of one.
+        $hits = if ($wrapped) { @($texts | Where-Object { $_.Contains($plain) }) } else { @($texts | Where-Object { $_ -ceq $plain }) }
+        if (-not $hits.Count) { $bad += $sel }
     }
     return $bad
 }
