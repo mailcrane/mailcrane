@@ -156,7 +156,7 @@ try {
         "label delete documentation --yes --repo $repo",
         "label create blocked --color B60205 --description Waiting on something outside this item (see its comments) --repo $repo",
         "label create no-fixture --color c5def5 --description A protocol or MIME change that has no fixture on purpose (see the PR) --repo $repo",
-        "label edit security --description Touches sign-in, credentials, TLS, encryption or the sanitiser (an area, not a vulnerability report: see SECURITY.md) --repo $repo",
+        "label edit security --description Sign-in, credentials, TLS, encryption or the sanitiser. An area, not a vulnerability report. --repo $repo",
         "label edit data-loss --description A bug that can lose mail or data. Reports count open ones as serious. --repo $repo",
         "label delete m3 --yes --repo $repo",
         "label delete m5 --yes --repo $repo",
@@ -182,7 +182,7 @@ try {
     Check (@($st.labels | Where-Object { $_.name -eq "feature" }).Count -eq 1 -and @($byNum[3].labels) -contains "feature") "an issue keeps its label through the rename (now feature)"
     Check (@($byNum[4].labels) -contains "area:docs" -and -not (@($byNum[4].labels) -contains "documentation")) "the closed documentation issue moved to area:docs"
     $sec = $st.labels | Where-Object { $_.name -eq "security" }
-    Check ($sec.description -match "an area, not a vulnerability report: see SECURITY.md") "security's description changed"
+    Check ($sec.description -eq "Sign-in, credentials, TLS, encryption or the sanitiser. An area, not a vulnerability report.") "security's description changed"
     Check (@($st.labels | Where-Object { $_.name -in @("blocked", "no-fixture", "area:docs", "area:ci") }).Count -eq 4) "blocked, no-fixture and area:docs exist; area:ci untouched"
 
     # 3. Pacing: every write was paced on the injected clock, at least 1 s apart.
@@ -209,6 +209,23 @@ try {
     Set-Fixture @((L "wontfix"), (L "question"), (L "blocked"), (L "no-fixture")) @() @((Issue 9 @("wontfix") $null "closed"))
     $r = Invoke-LabelMigrate $fake $repo $true
     Check (((Get-Calls) -join "|") -eq "label delete question --yes --repo $repo" -and ($script:LmLines -join "`n") -match "kept label wontfix: 1 issue") "a label some issue still carries is kept"
+
+    # 6b. GitHub caps a label description at 100 characters (#2242): every description the script writes is
+    # within it, and a longer one is refused before any gh call, dry run or -Apply.
+    Check (@(Get-LmLongDescriptions).Count -eq 0) "every description the script writes is at most 100 characters (the limit is $LmMaxDescription)"
+    $allDesc = @($LmDescriptions.Values) + @($LmNewLabels | ForEach-Object { $_.Description }) + @($LmAreaDocsDescription)
+    Check (@($allDesc | Where-Object { $_.Length -gt 100 }).Count -eq 0) "no planned description is over 100 characters ($(($allDesc | ForEach-Object { $_.Length }) -join ','))"
+    $saved = $LmDescriptions["security"]
+    $LmDescriptions["security"] = "x" * 101
+    try {
+        Set-Fixture @((L "security"), (L "blocked"), (L "no-fixture")) @() @()
+        foreach ($apply in @($false, $true)) {
+            $msg = ""
+            try { [void](Invoke-LabelMigrate $fake $repo $apply) } catch { $msg = $_.Exception.Message }
+            Check ($msg -match "REFUSED" -and $msg -match "security \(101 characters\)") "a 101-character description is refused (apply=$apply): $msg"
+            Check ((Get-Calls).Count -eq 0) "a refused plan makes no write (apply=$apply)"
+        }
+    } finally { $LmDescriptions["security"] = $saved }
 } finally {
     Remove-Item Env:FAKE_DIR, Env:FLEET_GH_RETRY_SECONDS, Env:FLEET_GH_RATE_WAIT_SECONDS -ErrorAction SilentlyContinue
 }

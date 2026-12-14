@@ -50,7 +50,7 @@ $LmExpected = [ordered]@{
 $LmMilestoneLabels = @(0..8 | ForEach-Object { "m$_" })
 $LmUnusedLabels = @("duplicate", "invalid", "wontfix", "question")
 $LmDescriptions = [ordered]@{
-    security = "Touches sign-in, credentials, TLS, encryption or the sanitiser (an area, not a vulnerability report: see SECURITY.md)"
+    security = "Sign-in, credentials, TLS, encryption or the sanitiser. An area, not a vulnerability report."
     "data-loss" = "A bug that can lose mail or data. Reports count open ones as serious."
 }
 # Labels created when absent: name, colour, description (the colours the live labels have).
@@ -59,6 +59,9 @@ $LmNewLabels = @(
     @{ Name = "no-fixture"; Color = "c5def5"; Description = "A protocol or MIME change that has no fixture on purpose (see the PR)" }
 )
 $LmAreaDocsColor = "BFD0FF"
+$LmAreaDocsDescription = "Documentation"
+# GitHub rejects a label description over 100 characters with HTTP 422 (#2242).
+$LmMaxDescription = 100
 # One issue or PR per line, compact JSON; the same shape from gh's --jq and from the test's fake.
 $LmIssueJq = '.[] | {number, state, pull: (.pull_request != null), milestone: (.milestone.title), labels: [.labels[].name]} | tojson'
 
@@ -109,12 +112,28 @@ function Get-LmMilestones {
     return $map
 }
 
+# The descriptions this script would write that are over GitHub's limit, as "name (n characters)" lines.
+function Get-LmLongDescriptions {
+    $all = [ordered]@{}
+    foreach ($name in $LmDescriptions.Keys) { $all[$name] = $LmDescriptions[$name] }
+    foreach ($new in $LmNewLabels) { $all[$new.Name] = $new.Description }
+    $all["area:docs"] = $LmAreaDocsDescription
+    foreach ($name in $all.Keys) {
+        $len = "$($all[$name])".Length
+        if ($len -gt $LmMaxDescription) { "$name ($len characters)" }
+    }
+}
+
 # Runs the migration. Returns @{ Planned; Failed; Conflicts (label names kept) }.
 function Invoke-LabelMigrate([string] $Gh, [string] $Repo, [bool] $Apply) {
     $script:LmGh = $Gh; $script:LmRepo = $Repo; $script:LmApply = $Apply
     $script:LmPlanned = 0; $script:LmFailed = 0
     $script:LmLines = [System.Collections.Generic.List[string]]::new()
     $keep = @{}
+
+    # Refuse before any gh call, dry run included: a description over the limit would fail with HTTP 422 midway.
+    $long = @(Get-LmLongDescriptions)
+    if ($long.Count -gt 0) { throw "REFUSED: label description over GitHub's limit of $LmMaxDescription characters: $($long -join ', '). Nothing was written." }
 
     Write-LmLine "label-migrate: $(if ($Apply) { 'APPLY' } else { 'dry run (no writes; -Apply makes them)' }) on $Repo"
     $labels = Get-LmLabels
@@ -181,7 +200,7 @@ function Invoke-LabelMigrate([string] $Gh, [string] $Repo, [bool] $Apply) {
     if ($labels.ContainsKey("documentation")) {
         $docsOk = $true
         if (-not $labels.ContainsKey("area:docs")) {
-            $r = Invoke-LmWrite "label create area:docs --color $LmAreaDocsColor" @('label', 'create', 'area:docs', '--color', $LmAreaDocsColor, '--description', 'Documentation', '--repo', $Repo)
+            $r = Invoke-LmWrite "label create area:docs --color $LmAreaDocsColor" @('label', 'create', 'area:docs', '--color', $LmAreaDocsColor, '--description', $LmAreaDocsDescription, '--repo', $Repo)
             if ($null -eq $r) { $docsOk = $false }
         }
         if ($docsOk) {
