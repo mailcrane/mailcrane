@@ -1205,6 +1205,7 @@ private fun ExpandedMessageBody(
         LoadedMessageBody(
             message,
             shown,
+            visible,
             loadingHeight,
             onLaidOut,
             snackbar,
@@ -1254,6 +1255,7 @@ internal fun LoadWhenVisible(
 private fun LoadedMessageBody(
     message: MessageSummary,
     shown: Boolean,
+    visible: Boolean,
     loadingHeight: Dp,
     onLaidOut: (LaidOut) -> Unit,
     snackbar: SnackbarHostState,
@@ -1278,7 +1280,9 @@ private fun LoadedMessageBody(
     val activity = LocalActivity.current
     ReadAgainWhenBack(
         key = viewModel,
-        shown = shown,
+        // A failed card is never seen (#2311), so its error back on screen reads again as soon as it peeks in, as a
+        // card's first read does (#2220): Try again needn't be tapped once the network is back.
+        shown = shown || (failed && visible),
         firstShowDone = { viewModel.firstShowDone },
         cardOn = { conversation.cardOn(message.id) },
         onShown = { viewModel.onShown(keepShown = true) },
