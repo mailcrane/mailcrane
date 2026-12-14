@@ -28,7 +28,11 @@ concurrency:
 
 jobs:
   self-review:
-    if: github.repository == 'mailcrane/mailcrane'
+    # A push to a draft starts no run (#2290): the check says nothing about a draft, and marking it ready
+    # (ready_for_review) runs it for the current head. Every other event, and every body edit, still runs.
+    if: >-
+      github.repository == 'mailcrane/mailcrane' &&
+      (github.event.action != 'synchronize' || github.event.pull_request.draft == false)
     runs-on: ubuntu-latest
     timeout-minutes: 5
     permissions:

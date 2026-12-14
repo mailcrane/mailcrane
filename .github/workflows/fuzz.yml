@@ -23,7 +23,8 @@ permissions:
 
 concurrency:
   group: fuzz-${{ github.ref }}
-  cancel-in-progress: true
+  # Only a newer push to the same PR cancels an older run; main, a schedule and a dispatch never (#2290).
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 env:
   CARGO_TERM_COLOR: always
