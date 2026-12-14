@@ -46,6 +46,7 @@ import app.mailcrane.core.Field
 import app.mailcrane.core.JmapSettingsSource
 import app.mailcrane.core.ServerConfig
 import app.mailcrane.core.SettingsSource
+import app.mailcrane.security.SecureWindowWhileShown
 import app.mailcrane.ui.components.MailcraneTopBar
 import app.mailcrane.ui.theme.outlinedButtonBorder
 
@@ -324,6 +325,8 @@ private fun PasswordField(
     actions: ManualSetupActions,
     enabled: Boolean,
 ) {
+    // The password can be shown, so no Recents thumbnail, screenshot or recording while it's here (#2316).
+    SecureWindowWhileShown()
     FormField(
         value = state.password,
         onValueChange = actions.onPasswordChange,
