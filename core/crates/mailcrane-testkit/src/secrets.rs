@@ -1,15 +1,16 @@
 //! An in-memory [`SecretStore`] for tests.
 
 use std::collections::HashMap;
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 
 use mailcrane_core::secrets::{Secret, SecretError, SecretKey, SecretStore};
 
 /// Keeps secrets in a map, for tests. It can be told to fail, to test how the
-/// core handles secure storage that can't be used.
+/// core handles secure storage that can't be used. Its
+/// [`SecretStore::shared`] handles share its map and its failure.
 #[derive(Default)]
 pub struct MemorySecretStore {
-    inner: Mutex<Inner>,
+    inner: Arc<Mutex<Inner>>,
 }
 
 #[derive(Default)]
@@ -69,5 +70,10 @@ impl SecretStore for MemorySecretStore {
         self.with(|inner| {
             inner.values.remove(key.as_str());
         })
+    }
+    fn shared(&self) -> Option<Arc<dyn SecretStore>> {
+        Some(Arc::new(Self {
+            inner: self.inner.clone(),
+        }))
     }
 }

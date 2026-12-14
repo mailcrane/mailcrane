@@ -20,6 +20,13 @@ pub trait SecretStore: Send + Sync {
 
     /// Remove the value stored under `key`. Removing a missing key is not an error.
     fn delete(&self, key: &SecretKey) -> Result<(), SecretError>;
+
+    /// An owned handle on the same storage, for work that must finish after
+    /// its caller is gone: an OAuth refresh saves the provider's answer even
+    /// when the caller that started it is cancelled (#1816). `None` keeps
+    /// that work in the caller, where a cancellation can lose a rotated
+    /// refresh token: only for stores that can't share themselves (tests).
+    fn shared(&self) -> Option<std::sync::Arc<dyn SecretStore>>;
 }
 
 /// The name a secret is stored under.

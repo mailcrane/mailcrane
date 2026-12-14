@@ -73,6 +73,10 @@ impl SecretStore for ForeignSecretStore {
     fn delete(&self, key: &SecretKey) -> Result<(), SecretError> {
         Ok(self.0.delete(key.as_str().to_owned())?)
     }
+
+    fn shared(&self) -> Option<Arc<dyn SecretStore>> {
+        Some(Arc::new(ForeignSecretStore(self.0.clone())))
+    }
 }
 
 static SECRET_STORE: RwLock<Option<Arc<dyn SecretStore>>> = RwLock::new(None);

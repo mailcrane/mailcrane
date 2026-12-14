@@ -263,6 +263,10 @@ struct SignInAfterRead {
 }
 
 impl SecretStore for SignInAfterRead {
+    // Not shared: work runs in the caller (#1816).
+    fn shared(&self) -> Option<std::sync::Arc<dyn SecretStore>> {
+        None
+    }
     fn put(
         &self,
         key: &SecretKey,

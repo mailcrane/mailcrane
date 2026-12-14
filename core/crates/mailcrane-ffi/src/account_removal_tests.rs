@@ -432,6 +432,11 @@ where
     P: Fn(&MemorySecretStore, &SecretKey) + Send + Sync,
     D: Fn(&MemorySecretStore, &SecretKey) + Send + Sync,
 {
+    // Not shared: work runs in the caller (#1816).
+    fn shared(&self) -> Option<std::sync::Arc<dyn SecretStore>> {
+        None
+    }
+
     fn put(&self, key: &SecretKey, value: &Secret) -> Result<(), SecretError> {
         self.inner.put(key, value)?;
         (self.after_put)(&self.inner, key);
@@ -694,6 +699,10 @@ struct PutFailsOnce {
 }
 
 impl SecretStore for PutFailsOnce {
+    // Not shared: work runs in the caller (#1816).
+    fn shared(&self) -> Option<std::sync::Arc<dyn SecretStore>> {
+        None
+    }
     fn put(&self, key: &SecretKey, value: &Secret) -> Result<(), SecretError> {
         if self.fail_next.swap(false, Ordering::SeqCst) {
             return Err(SecretError::Unavailable);
