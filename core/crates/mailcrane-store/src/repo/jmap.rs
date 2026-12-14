@@ -634,6 +634,82 @@ impl Store {
         Ok(held)
     }
 
+    /// Lists `rows` as stored by a server search (#1572 review), so loading
+    /// older mail leaves them out of its position
+    /// ([`Self::count_jmap_search_rows`]).
+    pub fn mark_jmap_search_rows(&self, rows: &[MessageId]) -> Result<(), StoreError> {
+        let mut stmt = self
+            .conn
+            .prepare_cached("INSERT OR IGNORE INTO jmap_search_rows (message_id) VALUES (?1)")?;
+        for row in rows {
+            stmt.execute([row.0])?;
+        }
+        Ok(())
+    }
+
+    /// Takes `rows` off the server search's list: a sync or a load of older
+    /// mail stored them in their own turn (#1572 review).
+    pub fn unmark_jmap_search_rows(&self, rows: &[MessageId]) -> Result<(), StoreError> {
+        let mut stmt = self
+            .conn
+            .prepare_cached("DELETE FROM jmap_search_rows WHERE message_id = ?1")?;
+        for row in rows {
+            stmt.execute([row.0])?;
+        }
+        Ok(())
+    }
+
+    /// Takes `folder`'s rows of `email_ids` off the server search's list: a
+    /// sync's page reached them where they are, though it stored nothing
+    /// for them as the folder held them (#1572 self-review).
+    pub fn unmark_jmap_search_emails(
+        &self,
+        folder: FolderId,
+        email_ids: &[String],
+    ) -> Result<(), StoreError> {
+        for chunk in email_ids.chunks(500) {
+            let marks = vec!["?"; chunk.len()].join(",");
+            let args = std::iter::once(rusqlite::types::Value::Integer(folder.0)).chain(
+                chunk
+                    .iter()
+                    .map(|id| rusqlite::types::Value::Text(id.clone())),
+            );
+            self.conn.execute(
+                &format!(
+                    "DELETE FROM jmap_search_rows WHERE message_id IN \
+                     (SELECT j.message_id FROM jmap_emails j JOIN messages m ON m.id = j.message_id \
+                      WHERE m.folder_id = ?1 AND j.email_id IN ({marks}))"
+                ),
+                rusqlite::params_from_iter(args),
+            )?;
+        }
+        Ok(())
+    }
+
+    /// The oldest `internal_date` (`receivedAt`) of `folder`'s rows that
+    /// aren't on the server search's list: where the folder's own paging
+    /// has reached. `None` for a folder with no such row (#1572 self-review).
+    pub fn jmap_paged_floor(&self, folder: FolderId) -> Result<Option<i64>, StoreError> {
+        Ok(self.conn.query_row(
+            "SELECT MIN(m.internal_date) FROM messages m WHERE m.folder_id = ?1 \
+             AND NOT EXISTS (SELECT 1 FROM jmap_search_rows s WHERE s.message_id = m.id)",
+            [folder.0],
+            |r| r.get(0),
+        )?)
+    }
+
+    /// How many of `folder`'s rows a server search stored and no sync or
+    /// load of older mail has stored since (#1572 review).
+    pub fn count_jmap_search_rows(&self, folder: FolderId) -> Result<u64, StoreError> {
+        let n: i64 = self.conn.query_row(
+            "SELECT COUNT(*) FROM jmap_search_rows s JOIN messages m ON m.id = s.message_id \
+             WHERE m.folder_id = ?1",
+            [folder.0],
+            |r| r.get(0),
+        )?;
+        Ok(u64::try_from(n).unwrap_or(0))
+    }
+
     /// Counts one more first sync of the folder that failed for a reason
     /// that is the batch's fault, and returns the count (#1347).
     pub fn bump_first_sync_failures(&self, folder: FolderId) -> Result<u32, StoreError> {

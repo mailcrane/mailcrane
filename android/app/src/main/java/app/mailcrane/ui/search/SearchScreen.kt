@@ -335,6 +335,9 @@ class SearchViewModel
             viewModelScope.launch {
                 core.events.filter { it is CoreEvent.MessagesChanged }.collectLatest {
                     delay(RESULTS_REFRESH_MS)
+                    // A JMAP account has a server to ask only once its first sync kept a state (#1572 review): a
+                    // new account's folder is asked again as its mail arrives, so the button shows without reopening.
+                    if (!everyAccount && !_state.value.canSearchServer) checkServer()
                     val query = _state.value.query.trim()
                     if (query.isNotEmpty() && _state.value.results != null) searchLocal(query)
                 }

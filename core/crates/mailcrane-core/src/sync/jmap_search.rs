@@ -27,8 +27,13 @@ const LOOKUP_CHUNK: usize = 500;
 /// What `query` asks the server, as IMAP's search asks it: words and
 /// phrases word by word, as the server matches words anywhere, leaving out
 /// ones with no letter or digit (`!!!`); the `from:`, `to:` and `subject:`
-/// values; `is:unread`, `is:flagged` and the colour labels' keywords (#262).
-/// Dates, attachments, `in:` and `account:` are not the server's to ask.
+/// values; `is:unread`, `is:flagged` and the colour labels' keywords (#262);
+/// and, to narrow those, `has:attachment`, which the server reports as the
+/// row's own `hasAttachment` (#1572 review). Dates are checked here only:
+/// the server filters by `receivedAt` (RFC 8621 §4.4.1), a row is dated by
+/// `sentAt`, and imported mail has the two years apart, so a `before:` sent
+/// would leave out mail the local search finds (#2319). `in:` and
+/// `account:` are not the server's to ask.
 fn jmap_search(query: &SearchQuery) -> JmapSearch {
     JmapSearch {
         words: query
@@ -49,6 +54,7 @@ fn jmap_search(query: &SearchQuery) -> JmapSearch {
             .iter()
             .map(|l| l.keyword().to_owned())
             .collect(),
+        has_attachment: query.has_attachment,
     }
 }
 
@@ -56,9 +62,9 @@ impl JmapSyncer<'_> {
     /// Asks the server for emails in `folder`'s mailbox matching `query`
     /// (RFC 8621 §4.4), stores the headers of the ones not stored yet
     /// (newest first by `receivedAt`, at most 200) and returns those plus
-    /// the stored ones it matched, as [`ServerSearch`] says. Filters the
-    /// server isn't asked (dates, attachments) are applied to the matches
-    /// here; a query made only of them asks nothing, and so does an account
+    /// the stored ones it matched, as [`ServerSearch`] says. Dates are
+    /// checked on the matches here, and so is `has:attachment`, which the
+    /// server is asked too; a query made only of them asks nothing, and so does an account
     /// no sync has kept an Email state for yet. Never keeps one (#1325,
     /// #1901): the next sync's `Email/changes` starts where the last left off.
     pub async fn search_server(
@@ -94,9 +100,21 @@ impl JmapSyncer<'_> {
         if self.store.jmap_state(self.account, EMAIL)?.is_none() {
             return Ok(ServerSearch::default());
         }
-        // Newest first, each once. Paged until MAX_NEW matches the folder
-        // holds and MAX_NEW it doesn't are found (the results show at most
-        // MAX_NEW, all among those), the server lists no more, or the cap.
+        // Nor is a folder whose first sync hasn't run (#1572 review): rows
+        // stored now would count it as holding mail before it does.
+        let synced = self
+            .store
+            .get_folder(folder)?
+            .is_some_and(|f| f.details.uidvalidity.is_some());
+        if !synced {
+            return Ok(ServerSearch::default());
+        }
+        // Newest first, each once. Paged until MAX_NEW are found, as the
+        // results show at most the first MAX_NEW (#1572 review: one call for
+        // a common word, not one per page under the writer lock), the
+        // server lists no more, or the cap. Only a date drops many matches
+        // here: a `before:` finds what the newest MAX_NEW matches hold, and
+        // may find none of them; asking the server the dates is #2319.
         let mut found: Vec<String> = Vec::new();
         let mut seen: HashSet<String> = HashSet::new();
         let mut missing: Vec<String> = Vec::new();
@@ -129,7 +147,7 @@ impl JmapSyncer<'_> {
                 }
                 found.push(id);
             }
-            if held.len() >= MAX_NEW && missing.len() >= MAX_NEW {
+            if found.len() >= MAX_NEW {
                 break;
             }
         }
@@ -139,7 +157,7 @@ impl JmapSyncer<'_> {
         let stored = if missing.is_empty() {
             0
         } else {
-            self.store_into_with(folder, &mailbox, &missing, false, false)
+            self.store_into_with(folder, &mailbox, &missing, false, true)
                 .await?
                 .stored
         };
@@ -169,8 +187,32 @@ impl JmapSyncer<'_> {
         let emails = self.get_in_batches(ids).await?;
         let mut changed: BTreeSet<FolderId> = BTreeSet::new();
         let mut held = Vec::new();
+        // Taken before any row is added: a row added here would be its own
+        // folder's floor otherwise.
+        let mut floors: HashMap<FolderId, Option<i64>> = HashMap::new();
+        for (folder, _) in self.store.jmap_mailboxes(self.account)? {
+            floors.insert(folder, self.store.jmap_paged_floor(folder)?);
+        }
         for e in &emails {
+            let before: HashSet<MessageId> = self
+                .store
+                .jmap_rows(self.account, &e.id)?
+                .into_iter()
+                .map(|r| r.message_id)
+                .collect();
             self.place(e, &mut changed, &mut held)?;
+            // A row it adds in another folder, older than any that folder's
+            // paging stored, is listed as a search's row, as the ones stored
+            // above are (#1572 review).
+            for row in self.store.jmap_rows(self.account, &e.id)? {
+                if before.contains(&row.message_id) {
+                    continue;
+                }
+                let floor = floors.get(&row.folder_id).copied().flatten();
+                if floor.is_none_or(|f| e.received_at < f) {
+                    self.store.mark_jmap_search_rows(&[row.message_id])?;
+                }
+            }
         }
         for folder in changed {
             self.listener
@@ -237,6 +279,8 @@ mod tests {
         assert_eq!(search.from, ["ana"]);
         assert!(search.unread);
         assert!(!search.flagged);
+        assert!(!search.has_attachment);
+        assert!(jmap_search(&parse_query("invoice has:attachment")).has_attachment);
     }
 
     #[test]

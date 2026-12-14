@@ -1028,6 +1028,21 @@ class SearchViewModelTest {
     }
 
     @Test
+    fun aFolderWithNoServerYetIsAskedAgainWhenItsMailChanges() {
+        // #1572 review: a new JMAP account can search the server only once its first sync kept a state; the button
+        // shows when that sync's mail arrives, without opening search again.
+        val core = FakeSearch().apply { imap = false }
+        val vm = SearchViewModel(core, FakeAppSettings(), 1, 7)
+        scheduler.runCurrent()
+        assertFalse(vm.state.value.canSearchServer)
+        core.imap = true
+        assertTrue(core.events.tryEmit(CoreEvent.MessagesChanged(7)))
+        scheduler.advanceTimeBy(RESULTS_REFRESH_MS + 1)
+        scheduler.runCurrent()
+        assertTrue(vm.state.value.canSearchServer)
+    }
+
+    @Test
     fun chipsEditTheQueryAndSearchWithIt() {
         val core = FakeSearch().apply { local = mapOf("lunch is:unread" to listOf(summary(4))) }
         val vm = SearchViewModel(core, FakeAppSettings(), 1, 7)

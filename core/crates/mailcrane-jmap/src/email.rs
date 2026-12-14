@@ -434,10 +434,14 @@ pub struct JmapSearch {
     pub flagged: bool,
     /// Keywords each email must have, such as a colour label's.
     pub keywords: Vec<String>,
+    /// Only emails with an attachment (`hasAttachment`). It narrows what
+    /// the other conditions ask: alone it asks nothing.
+    pub has_attachment: bool,
 }
 
 impl JmapSearch {
-    /// Whether it asks for nothing: no condition but the mailbox.
+    /// Whether it asks for nothing: no condition but the mailbox and the
+    /// one that only narrows (`has_attachment`).
     pub fn is_empty(&self) -> bool {
         self.words.is_empty()
             && self.from.is_empty()
@@ -485,6 +489,9 @@ fn search_filter(mailbox_id: &str, search: &JmapSearch) -> Value {
     }
     for keyword in &search.keywords {
         conditions.push(json!({"hasKeyword": keyword}));
+    }
+    if search.has_attachment {
+        conditions.push(json!({"hasAttachment": true}));
     }
     json!({"operator": "AND", "conditions": conditions})
 }
@@ -933,6 +940,7 @@ mod tests {
             unread: true,
             flagged: true,
             keywords: vec!["$label1".into()],
+            has_attachment: true,
         };
         assert_eq!(
             search_filter("mb-inbox", &search),
@@ -946,10 +954,17 @@ mod tests {
                 {"notKeyword": "$seen"},
                 {"hasKeyword": "$flagged"},
                 {"hasKeyword": "$label1"},
+                {"hasAttachment": true},
             ]})
         );
         assert!(!search.is_empty());
         assert!(JmapSearch::default().is_empty());
+        // An attachment only narrows: alone it asks nothing.
+        let narrowing = JmapSearch {
+            has_attachment: true,
+            ..JmapSearch::default()
+        };
+        assert!(narrowing.is_empty());
     }
 
     #[test]

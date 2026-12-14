@@ -1258,6 +1258,8 @@ fn filter_keeps(e: &Stored, filter: &Value) -> bool {
             "subject" => contains(&e.subject, wanted),
             "hasKeyword" => e.keywords.contains(wanted),
             "notKeyword" => !e.keywords.contains(wanted),
+            // No email here has an attachment (`hasAttachment` is served false).
+            "hasAttachment" => value.as_bool() == Some(false),
             _ => true,
         }
     })

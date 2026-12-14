@@ -198,14 +198,23 @@ fn server_searchable(store: &Store, account: AccountId) -> Result<bool, StoreErr
 
 /// Whether Search the server can ask anything for `folder_id` (#1339
 /// review): its account is an IMAP or JMAP account (#1572). False for a
-/// local account, or a folder that doesn't exist. Reads only the database.
+/// local account, a folder that doesn't exist, or a JMAP folder whose first
+/// sync hasn't run, as its search isn't asked then (#1572 self-review).
+/// Reads only the database.
 #[uniffi::export]
 pub fn can_search_server(db_path: String, folder_id: i64) -> bool {
     let Ok(store) = Store::open(&db_path) else {
         return false;
     };
     match store.get_folder(FolderId(folder_id)) {
-        Ok(Some(folder)) => server_searchable(&store, folder.details.account_id).unwrap_or(false),
+        Ok(Some(folder)) => {
+            let jmap = matches!(
+                store.account_protocol(folder.details.account_id),
+                Ok(Some(Protocol::Jmap { .. }))
+            );
+            (!jmap || folder.details.uidvalidity.is_some())
+                && server_searchable(&store, folder.details.account_id).unwrap_or(false)
+        }
         _ => false,
     }
 }
@@ -1141,6 +1150,9 @@ mod tests {
         store
             .set_jmap_state(jmap_account, "Email", "s1")
             .expect("state");
+        // Nor a folder whose own first sync hasn't run (#1572 self-review).
+        assert!(!can_search_server(path.clone(), jmap.0));
+        store.mark_folder_synced(jmap).expect("synced");
         assert!(can_search_server(path.clone(), jmap.0));
         assert!(!can_search_server(path.clone(), local.0));
         assert!(!can_search_server(path, i64::MAX), "no such folder");

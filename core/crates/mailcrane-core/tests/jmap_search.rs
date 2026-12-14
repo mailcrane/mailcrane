@@ -464,6 +464,137 @@ async fn more_than_200_matches_return_the_newest_200() {
     for a in searches(&s) {
         assert!(a["limit"].as_u64().is_some_and(|l| l <= 500), "{a}");
     }
+    // #1572 review: the first page holds the newest 200, so it is the only
+    // call, however few of them the folder held.
+    assert_eq!(searches(&s).len(), 1, "one Email/query call");
+}
+
+/// #1572 review: loading older mail after a search skips nothing. The
+/// search stored old matches out of the folder's order; paged by the plain
+/// row count, the next page would start past mail never loaded.
+#[tokio::test]
+async fn loading_older_mail_after_a_search_skips_nothing() {
+    let emails: Vec<FakeEmail> = (0..30)
+        .map(|i| {
+            let body = if i < 5 { "an old needle" } else { "hay" };
+            email(
+                &format!("o{i:02}"),
+                &format!("2026-11-01T08:{i:02}:00Z"),
+                body,
+            )
+        })
+        .collect();
+    let s = setup(emails, &[]).await;
+    let mut j = syncer(&s, 10).await;
+    let inbox = synced_inbox(&mut j).await;
+    let found = j
+        .search_server(inbox, &parse_query("needle"))
+        .await
+        .expect("search");
+    assert_eq!(found.stored, 5);
+    assert_eq!(s.store.count_folder_messages(inbox).expect("count"), 15);
+
+    assert_eq!(j.load_older(inbox, 10).await.expect("older"), 10);
+    let held: Vec<String> = s
+        .store
+        .list_messages(inbox, 100, 0)
+        .expect("list")
+        .into_iter()
+        .map(|h| h.details.subject)
+        .collect();
+    for i in 10..20 {
+        let subject = format!("Subject o{i:02}");
+        assert!(held.contains(&subject), "{subject} was skipped: {held:?}");
+    }
+    // The last page reaches the search's own rows: stored once each.
+    assert_eq!(j.load_older(inbox, 10).await.expect("older"), 10);
+    assert_eq!(s.store.count_folder_messages(inbox).expect("count"), 30);
+}
+
+/// #1572 self-review: new mail a search stores before the sync does lies
+/// within the folder's paged range, as the mail an `Email/changes` brings
+/// does, so it counts toward loading older mail's position: listed apart, it
+/// would make each page fetch again what the last one stored.
+#[tokio::test]
+async fn new_mail_a_search_stores_first_counts_for_loading_older() {
+    let emails: Vec<FakeEmail> = (0..30)
+        .map(|i| {
+            email(
+                &format!("o{i:02}"),
+                &format!("2026-11-01T08:{i:02}:00Z"),
+                "hay",
+            )
+        })
+        .collect();
+    let s = setup(emails, &[]).await;
+    let mut j = syncer(&s, 10).await;
+    let inbox = synced_inbox(&mut j).await;
+    s.server
+        .deliver(email("n1", "2026-11-02T08:00:00Z", "a new needle"));
+    let found = j
+        .search_server(inbox, &parse_query("needle"))
+        .await
+        .expect("search");
+    assert_eq!(found.stored, 1);
+
+    assert_eq!(j.load_older(inbox, 10).await.expect("older"), 10);
+    assert_eq!(j.load_older(inbox, 10).await.expect("older"), 10);
+    assert_eq!(s.store.count_folder_messages(inbox).expect("count"), 31);
+}
+
+/// #1572 review: `has:attachment` is asked of the server too, as
+/// `hasAttachment` (RFC 8621 §4.4.1), the same property the row keeps.
+/// Dates aren't (#2319): the server compares `receivedAt`, the row's date
+/// is `sentAt`, and imported mail has them years apart.
+#[tokio::test]
+async fn an_attachment_is_asked_of_the_server_and_dates_are_not() {
+    let s = setup(vec![email("a1", "2026-11-25T08:00:00Z", "a needle")], &[]).await;
+    let mut j = syncer(&s, 10).await;
+    let inbox = synced_inbox(&mut j).await;
+
+    let found = j
+        .search_server(
+            inbox,
+            &parse_query("needle has:attachment after:2026-11-01 before:2026-12-01"),
+        )
+        .await
+        .expect("search");
+    assert!(found.asked);
+    assert!(found.matches.is_empty(), "no email here has an attachment");
+    let sent = searches(&s);
+    assert_eq!(sent.len(), 1, "{sent:?}");
+    assert_eq!(
+        sent[0]["filter"],
+        json!({"operator": "AND", "conditions": [
+            {"inMailbox": "mb-inbox"},
+            {"text": "needle"},
+            {"hasAttachment": true},
+        ]})
+    );
+}
+
+/// #1572 review: a folder whose first sync hasn't run isn't asked, even
+/// when the account has an Email state from another folder's sync.
+#[tokio::test]
+async fn a_folder_never_synced_is_not_asked() {
+    let s = setup(vec![email("u1", "2026-11-25T08:00:00Z", "a needle")], &[]).await;
+    let mut j = syncer(&s, 10).await;
+    let inbox = j
+        .refresh_mailboxes()
+        .await
+        .expect("mailboxes")
+        .expect("inbox");
+    s.store
+        .set_jmap_state(s.account, "Email", "s0")
+        .expect("state");
+
+    let found = j
+        .search_server(inbox, &parse_query("needle"))
+        .await
+        .expect("search");
+    assert_eq!(found, ServerSearch::default());
+    assert!(searches(&s).is_empty(), "nothing asked");
+    assert_eq!(s.store.count_folder_messages(inbox).expect("count"), 0);
 }
 
 /// A stored match flagged elsewhere since the last sync is found by
