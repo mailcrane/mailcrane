@@ -142,6 +142,9 @@ pub(super) const TAG_ATTRIBUTES: &[(&str, &[&str])] = &[
     ),
     ("col", &["span", "width"]),
     ("colgroup", &["span", "width"]),
+    // `start` and `value` are kept only from 0 to 99 (`filter_attribute`;
+    // #2282): a marker's number is drawn text, and a big one spells a word
+    // in an alphabetic or Roman style; two letters at most stay possible.
     ("ol", &["start", "type"]),
     ("li", &["value"]),
 ];

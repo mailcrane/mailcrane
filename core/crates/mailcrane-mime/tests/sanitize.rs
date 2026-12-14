@@ -1379,6 +1379,152 @@ fn list_type_attributes_keep_no_string() {
     assert!(out.html.contains("type=\"i\""), "{}", out.html);
 }
 
+// #2282: a list marker's number is drawn as letters in an alphabetic or Roman
+// style (191009246 is `paypal` in `lower-alpha`), text no text node holds, so
+// `ol start` and `li value` are kept only from 0 to 99.
+
+/// The `li` and `ol` attributes in the output, in order.
+fn list_attrs(html: &str) -> Vec<(String, String)> {
+    tags(html)
+        .into_iter()
+        .filter(|(name, _)| name == "li" || name == "ol")
+        .flat_map(|(_, attrs)| attrs)
+        .filter(|(name, _)| name == "value" || name == "start")
+        .collect()
+}
+
+#[test]
+fn a_big_li_value_is_dropped() {
+    let out = run("<ol type=\"a\"><li value=\"191009246\">x</li></ol>", false);
+    assert!(list_attrs(&out.html).is_empty(), "{}", out.html);
+    assert!(out.html.contains("type=\"a\""), "{}", out.html);
+}
+
+#[test]
+fn a_big_li_value_is_dropped_under_a_css_letter_style() {
+    for html in [
+        "<ol style=\"list-style-type:lower-alpha\"><li value=\"191009246\">x</li></ol>",
+        "<ul style=\"list-style-type:upper-alpha\"><li value=\"191009246\">x</li></ul>",
+    ] {
+        let out = run(html, false);
+        assert!(list_attrs(&out.html).is_empty(), "{html}: {}", out.html);
+        assert!(
+            out.html.contains("list-style-type:"),
+            "{html}: {}",
+            out.html
+        );
+    }
+}
+
+#[test]
+fn a_big_ol_start_is_dropped() {
+    let out = run("<ol start=\"191009246\" type=\"a\"><li>x</li></ol>", false);
+    assert!(list_attrs(&out.html).is_empty(), "{}", out.html);
+    assert!(out.html.contains("type=\"a\""), "{}", out.html);
+}
+
+#[test]
+fn list_numbers_are_kept_only_from_0_to_99() {
+    for kept in ["0", "1", "99", " 7 ", "+3", "5x", "-0", "1e9", "0099"] {
+        for (element, attribute) in [("li", "value"), ("ol", "start")] {
+            let html = match element {
+                "li" => format!("<ol><li value=\"{kept}\">x</li></ol>"),
+                _ => format!("<ol start=\"{kept}\"><li>x</li></ol>"),
+            };
+            let out = run(&html, false);
+            assert_eq!(
+                list_attrs(&out.html),
+                vec![(attribute.to_owned(), kept.to_owned())],
+                "{html}: {}",
+                out.html
+            );
+        }
+    }
+    for dropped in [
+        "100",
+        "-1",
+        "",
+        "abc",
+        "99999999999999999999",
+        "191009246",
+        "-191009246",
+        "+",
+    ] {
+        for html in [
+            format!("<ol><li value=\"{dropped}\">x</li></ol>"),
+            format!("<ol start=\"{dropped}\"><li>x</li></ol>"),
+        ] {
+            let out = run(&html, false);
+            assert!(list_attrs(&out.html).is_empty(), "{html}: {}", out.html);
+        }
+    }
+}
+
+#[test]
+fn a_list_number_written_with_entities_is_read_decoded() {
+    let out = run(
+        "<ol><li value=\"&#49;&#57;&#49;&#48;&#48;&#57;&#50;&#52;&#54;\">x</li></ol>",
+        false,
+    );
+    assert!(list_attrs(&out.html).is_empty(), "{}", out.html);
+    // An uppercase name and a repeated attribute: the first one counts.
+    let out = run("<ol><li VALUE=\"191009246\" value=\"1\">x</li></ol>", false);
+    assert!(list_attrs(&out.html).is_empty(), "{}", out.html);
+    // A nested list's numbers are checked on their own elements.
+    let out = run(
+        "<ol start=\"3\"><li value=\"2\"><ol start=\"191009246\"><li>x</li></ol></li></ol>",
+        false,
+    );
+    assert_eq!(
+        list_attrs(&out.html),
+        vec![
+            ("start".to_owned(), "3".to_owned()),
+            ("value".to_owned(), "2".to_owned()),
+        ],
+        "{}",
+        out.html
+    );
+}
+
+#[test]
+fn a_spelled_marker_inside_a_link_is_gone() {
+    let out = run(
+        "<a href=\"https://example.net/\"><ol type=\"a\"><li value=\"191009246\">com/login</li></ol></a>",
+        false,
+    );
+    assert!(list_attrs(&out.html).is_empty(), "{}", out.html);
+    assert!(!out.html.contains("191009246"), "{}", out.html);
+    assert_eq!(out.links.len(), 1, "{:?}", out.links);
+    assert!(out.links[0].text.contains("com/login"), "{:?}", out.links);
+}
+
+#[test]
+fn small_list_numbers_and_long_lists_are_unchanged() {
+    let html = "<ol start=\"5\" type=\"i\"><li>a</li><li value=\"42\">b</li></ol>";
+    let out = run(html, false);
+    assert!(out.html.contains(html), "{}", out.html);
+    // A long list without numbers is kept whole, in time linear in its length.
+    let list = |n: usize| format!("<ol type=\"a\">{}</ol>", "<li>x</li>".repeat(n));
+    let out = run(&list(3000), false);
+    assert_eq!(out.html.matches("<li>").count(), 3000);
+    let time = |html: &UnsanitisedHtml| {
+        (0..3)
+            .map(|_| {
+                let start = std::time::Instant::now();
+                let _ = sanitize_html(html, &opts(false));
+                start.elapsed()
+            })
+            .min()
+            .unwrap_or_default()
+    };
+    let took_small = time(&unsanitised(&list(3000)));
+    let took_big = time(&unsanitised(&list(48_000)));
+    assert!(
+        took_big < took_small * 64 + std::time::Duration::from_millis(20),
+        "3000: {took_small:?}, 48000: {took_big:?}"
+    );
+}
+
 /// The body of a single-part text/html `.eml` fixture in `tests/fixtures/mime/`.
 fn layout_fixture(name: &str) -> Result<String, Box<dyn std::error::Error>> {
     let path = format!(
