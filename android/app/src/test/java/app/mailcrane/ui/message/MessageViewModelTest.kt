@@ -419,10 +419,11 @@ private class FakeMessageCore(
 
     override fun closeMessage(messageId: Long) {
         // A card's close after its read comes from an IO thread (#2220 self-review).
-        val twice = synchronized(closed) {
-            closed += messageId
-            closed.count { it == ID } >= 2
-        }
+        val twice =
+            synchronized(closed) {
+                closed += messageId
+                closed.count { it == ID } >= 2
+            }
         if (twice) closedTwice.complete(Unit)
     }
 
@@ -1461,10 +1462,11 @@ class MessageViewModelTest {
             vm.closeDecryptedAttachments(release = { it() }, delete = {})
             assertEquals(listOf(ID), core.closed)
 
+            fun closedNow() = synchronized(core.closed) { core.closed.toList() }
+
             gate.complete(Unit)
             // The close after the read runs on an IO thread, and Ready is set there after it (#2312): wait on each
             // event in real time (runTest skips virtual delays), so a regression fails with a timeout, never hangs.
-            fun closedNow() = synchronized(core.closed) { core.closed.toList() }
             withContext(Dispatchers.Default) {
                 val closedTwice = withTimeoutOrNull(10_000) { core.closedTwice.await() }
                 assertNotNull("never closed again: ${closedNow()}", closedTwice)
