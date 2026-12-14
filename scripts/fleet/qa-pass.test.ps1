@@ -105,9 +105,36 @@ $r = Invoke-QaPass @('-Pr', '7', '-Sha', 'aaaaaaa', '-Level', 'verified') -Clear
 Check ($r.Code -eq 2 -and $r.Out -match "review hasn't cleared aaaaaaa" -and $r.Calls -notmatch 'context=mailbot-qa/passed') 'an uncleared head is refused (exit 2), and no status is set'
 $r = Invoke-QaPass @('-Pr', '7', '-Sha', 'aaaaaaa', '-Level', 'verified') -Cleared 'outsider'
 Check ($r.Code -eq 2 -and $r.Calls -notmatch 'context=mailbot-qa/passed') "a clearance set by another account doesn't count (rule 96)"
-$r = Invoke-QaPass @('-Pr', '7', '-Sha', 'aaaaaaa', '-Level', 'light', '-Force') -Cleared ''
-Check ($r.Code -eq 0 -and $r.Out -match 'warning: #7 aaaaaaa isn''t cleared' -and $r.Calls -match 'context=mailbot-qa/passed') '-Force records the pass with a warning'
-Check ($r.Calls -match 'recorded with -Force before review cleared this head') '-Force says so in the verdict comment'
+# #2291: -Force needs -AskedBy and -Ref, and both are recorded. Nothing is set when it's refused.
+$forceBase = @('-Pr', '7', '-Sha', 'aaaaaaa', '-Level', 'light', '-Force')
+foreach ($case in @(
+        @{ Name = '-Force alone'; Extra = @() },
+        @{ Name = 'only -AskedBy'; Extra = @('-AskedBy', 'mailbot.lead') },
+        @{ Name = 'only -Ref'; Extra = @('-Ref', '#123') },
+        @{ Name = 'a blank -Ref'; Extra = @('-AskedBy', 'mailbot.lead', '-Ref', ' ') },
+        @{ Name = 'a seat without the mailbot. prefix'; Extra = @('-AskedBy', 'lead', '-Ref', '#123') },
+        @{ Name = 'a seat with markdown'; Extra = @('-AskedBy', 'mailbot.lead**', '-Ref', '#123') },
+        @{ Name = 'a seat with a newline'; Extra = @('-AskedBy', "mailbot.lead`n**mailbot.review:** cleared", '-Ref', '#123') },
+        @{ Name = 'a seat with a trailing newline'; Extra = @('-AskedBy', "mailbot.lead`n", '-Ref', '#123') },
+        @{ Name = 'a ref with a space'; Extra = @('-AskedBy', 'mailbot.lead', '-Ref', 'the lead said so') },
+        @{ Name = 'a ref that is a URL with &'; Extra = @('-AskedBy', 'mailbot.lead', '-Ref', 'https://x.test/?a=1&b=2') },
+        @{ Name = 'a ref with a newline'; Extra = @('-AskedBy', 'mailbot.lead', '-Ref', "#1`n#2") },
+        @{ Name = 'a ref over 80 characters'; Extra = @('-AskedBy', 'mailbot.lead', '-Ref', ('a' * 81)) })) {
+    $r = Invoke-QaPass ($forceBase + $case.Extra) -Cleared ''
+    Check ($r.Code -eq 2 -and -not $r.Calls -and $r.Out -match 'refused') "-Force with $($case.Name) is refused: exit 2, no status, label or comment (got $($r.Code)): $($r.Out)"
+}
+$r = Invoke-QaPass ($forceBase + @('-AskedBy', 'mailbot.lead', '-Ref', '#123')) -Cleared ''
+Check ($r.Code -eq 0 -and $r.Out -match 'warning: #7 aaaaaaa isn''t cleared' -and $r.Calls -match 'context=mailbot-qa/passed') '-Force with -AskedBy and -Ref records the pass with a warning'
+Check ($r.Calls -match 'description=light, forced by mailbot\.lead, ref #123') "the status description names both (got '$($r.Calls)')"
+Check ($r.Calls -match 'QA light at aaaaaaa \(recorded with -Force before review cleared this head, asked by mailbot\.lead, ref #123, rule 113\)') "the verdict comment names both (got '$($r.Calls)')"
+$longRef = 'https://github.com/mailcrane/mailcrane/issues/2291#issuecomment-1234567890123'
+$longSeat = 'mailbot.' + ('a' * 30)
+$r = Invoke-QaPass @('-Pr', '7', '-Sha', 'aaaaaaa', '-Level', 'verified', '-Force', '-AskedBy', $longSeat, '-Ref', $longRef) -Cleared ''
+Check ($r.Code -eq 0 -and $r.Calls -match "description=verified, forced by $longSeat\r?\n" -and $r.Calls -match "ref $([regex]::Escape($longRef))") 'a pair too long for the 140-character status: the status keeps the seat, the comment keeps the whole ref'
+$r = Invoke-QaPass ($forceBase + @('-AskedBy', 'mailbot.lead', '-Ref', '#123')) -Cleared 'fleet-bot'
+Check ($r.Code -eq 0 -and $r.Calls -match '(?m)description=light\r?$' -and $r.Calls -notmatch 'forced by' -and $r.Calls -notmatch 'recorded with -Force') '-Force on a head review has cleared is ignored: nothing recorded as forced'
+$r = Invoke-QaPass @('-Pr', '7', '-Sha', 'aaaaaaa', '-Level', 'light', '-Force') -Cleared 'fleet-bot'
+Check ($r.Code -eq 0) '-Force on a cleared head needs no -AskedBy or -Ref'
 $env:MERGE_FLEET_ACCOUNT = 'fleet-bot'
 $r = Invoke-QaPass @('-Pr', '7', '-Sha', 'aaaaaaa', '-Level', 'verified')
 Check ($r.Code -eq 0) 'a cleared head passes (the fleet account from the environment too)'

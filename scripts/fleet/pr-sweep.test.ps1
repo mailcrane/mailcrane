@@ -252,7 +252,7 @@ Check ((ConvertFrom-JsonList '').Count -eq 0) 'ConvertFrom-JsonList gives an emp
 
 # #1070: pr-sweep -Report prints the owner report from a fixture (owner-report.test.ps1 covers each figure).
 $repFixture = Join-Path ([IO.Path]::GetTempPath()) "pr-sweep-report-$PID.json"
-function Write-ReportFixture($Merged) {
+function Write-ReportFixture($Merged, $EscapeComments = @()) {
     @{ data = @{ repository = @{ pullRequests = @{ nodes = @() } } }
         report = @{
             comments = @(@{ user = @{ login = 'fleet-account' }; created_at = '2026-11-29T14:41:00Z'
@@ -263,10 +263,13 @@ function Write-ReportFixture($Merged) {
             checklist = "- [ ] #975 attachments`n- [ ] **Add the release signing key** (#70)"
             issueStates = @{ '975' = @{ state = 'CLOSED'; createdAt = '2026-11-28T10:00:00Z' }; '70' = @{ state = 'OPEN'; createdAt = '2026-11-24T09:00:00Z' } }
             bugs = @(@{ number = 1; title = 'open bug'; state = 'OPEN'; createdAt = '2026-11-20T00:00:00Z'; labels = @(@{ name = 'bug' }) })
-            dataLoss = @(); needsHuman = @()
+            dataLoss = @(); needsHuman = @(); escapeComments = @($EscapeComments)
         } } | ConvertTo-Json -Depth 10 | Set-Content -LiteralPath $repFixture -Encoding utf8
 }
 $env:MERGE_FLEET_ACCOUNT = 'fleet-account'
+# The real machine's force log must not leak into the report (#2291).
+$escLog = Join-Path ([IO.Path]::GetTempPath()) "pr-sweep-force-$PID.log"
+$env:MAILCRANE_PREPUSH_FORCE_LOG = $escLog
 try {
     Write-ReportFixture @(@{ number = 978; title = 'feat(core): remote images for trusted senders (#555 part A)'; createdAt = '2026-11-29T14:00:00Z'; mergedAt = '2026-11-29T15:10:00Z'; labels = @(@{ name = 'fleet' }) })
     $repOut = & (Get-Process -Id $PID).Path -NoProfile -ExecutionPolicy Bypass -File (Join-Path $PSScriptRoot 'pr-sweep.ps1') -Json $repFixture -Report -NoBoard -NoBus -NoDisk -Now '2026-11-29T15:40:00Z'
@@ -277,6 +280,24 @@ try {
     Check ($repText -match 'fleet 1 of 1 done' -and $repText -match 'stale ticks on #917: #975' -and $repText -match 'Add the release signing key\*\* \(#70\)\. Waiting since 24 Nov') "-Report reads #917 with the closed issue and the maintainer's open item"
     Check ($repText -notmatch 'Helpers:' -and $repText -notmatch 'Computer:') "-Report with -NoBoard and no disk reading leaves helpers and disk out"
     Check ($repText -match 'Test runs passed: \*\*50%\*\*' -and $repText -match '1 cancelled of 3') "-Report counts a run by when it finished: one started before the window and finished in it counts"
+    # #2291: the escape-hatches line shows only when a hatch was used today (UTC): qa-pass -Force verdicts by the
+    # fleet account, and lines in the prepush force log.
+    Check ($repText -notmatch 'escape hatches') '-Report prints no escape-hatches line when none was used'
+    $forcedVerdict = '**mailbot.lead:** #7 aaaaaaa: QA light at aaaaaaa (recorded with -Force before review cleared this head, asked by mailbot.lead, ref #123, rule 113)'
+    $mergedOne = @(@{ number = 978; title = 'feat(core): remote images for trusted senders (#555 part A)'; createdAt = '2026-11-29T14:00:00Z'; mergedAt = '2026-11-29T15:10:00Z'; labels = @(@{ name = 'fleet' }) })
+    Write-ReportFixture $mergedOne @(@{ createdAt = '2026-11-29T10:00:00Z'; body = $forcedVerdict; author = @{ login = 'fleet-account' } },
+        @{ createdAt = '2026-11-29T11:00:00Z'; body = $forcedVerdict; author = @{ login = 'outsider' } },
+        @{ createdAt = '2026-11-28T11:00:00Z'; body = $forcedVerdict; author = @{ login = 'fleet-account' } })
+    $escOut = (& (Get-Process -Id $PID).Path -NoProfile -ExecutionPolicy Bypass -File (Join-Path $PSScriptRoot 'pr-sweep.ps1') -Json $repFixture -Report -NoBoard -NoBus -NoDisk -Now '2026-11-29T15:40:00Z') -join "`n"
+    Check ($escOut -match '- escape hatches: 1 qa-pass -Force, 0 prepush force today') "-Report counts today's qa-pass -Force verdicts of the fleet account only (got: $(($escOut -split "`n" | Where-Object { $_ -match 'escape' }) -join ' | '))"
+    [IO.File]::WriteAllText($escLog, "2026-11-29T09:00:00Z mailbot.dev1 b1 $('a' * 40)`r`n2026-11-29T10:00:00Z mailbot.dev2 b2 $('b' * 40)`r`n2026-11-28T10:00:00Z mailbot.dev1 b3 $('c' * 40)`r`n")
+    $escOut = (& (Get-Process -Id $PID).Path -NoProfile -ExecutionPolicy Bypass -File (Join-Path $PSScriptRoot 'pr-sweep.ps1') -Json $repFixture -Report -NoBoard -NoBus -NoDisk -Now '2026-11-29T15:40:00Z') -join "`n"
+    Check ($escOut -match '- escape hatches: 1 qa-pass -Force, 2 prepush force today') "-Report adds today's prepush force log lines (got: $(($escOut -split "`n" | Where-Object { $_ -match 'escape' }) -join ' | '))"
+    Write-ReportFixture $mergedOne
+    $escOut = (& (Get-Process -Id $PID).Path -NoProfile -ExecutionPolicy Bypass -File (Join-Path $PSScriptRoot 'pr-sweep.ps1') -Json $repFixture -Report -NoBoard -NoBus -NoDisk -Now '2026-11-29T15:40:00Z') -join "`n"
+    Check ($escOut -match '- escape hatches: 0 qa-pass -Force, 2 prepush force today') '-Report shows the line for a forced prepush alone'
+    Remove-Item -Force $escLog
+    Write-ReportFixture $mergedOne
     $sinceOut = (& (Get-Process -Id $PID).Path -NoProfile -ExecutionPolicy Bypass -File (Join-Path $PSScriptRoot 'pr-sweep.ps1') -Json $repFixture -Report -Edition daily -Since '2026-11-29T00:00:00Z' -NoBoard -NoBus -NoDisk -Now '2026-11-29T15:40:00Z') -join "`n"
     Check ($sinceOut -match '00:00-15:40 UTC') "-Since sets the window's start"
 
@@ -367,7 +388,7 @@ try {
     $r = & $runReport @('-DiskFreeGB', '45', '-DiskStateFile', (Join-Path $dwDir 's45c.json'), '-ReportDir', (Join-Path $dwDir 'out'))
     Check ($r.Code -eq 0 -and $r.Text -match 'owner report written' -and $r.Text -match 'DISK LOW: 45\.0 GB free') "-Report -ReportDir: the disk row is printed beside the file sizes (exit $($r.Code)): $($r.Text)"
 } finally {
-    Remove-Item Env:MERGE_FLEET_ACCOUNT, Env:DISK_WATCH_SWEEP, Env:DISK_WATCH_HEAVY, $repFixture -ErrorAction SilentlyContinue
+    Remove-Item Env:MERGE_FLEET_ACCOUNT, Env:MAILCRANE_PREPUSH_FORCE_LOG, $escLog, Env:DISK_WATCH_SWEEP, Env:DISK_WATCH_HEAVY, $repFixture -ErrorAction SilentlyContinue
     if ($dwDir) { Start-Sleep -Seconds 1; Remove-Item -Recurse -Force -LiteralPath $dwDir -ErrorAction SilentlyContinue }
 }
 

@@ -197,7 +197,7 @@ function Test-OwnerNews($Figures, $Previous) {
 }
 
 # The report, as lines. $Figures: Merged, MergedList, Alpha, Bugs, Times, Pipeline, Busy, Helpers, DiskGB,
-# NeedsYou; $Previous: the previous report's data (or $null).
+# NeedsYou, and optionally EscapeQa and EscapePrepush; $Previous: the previous report's data (or $null).
 function Format-OwnerReport([string] $Edition, [datetime] $Since, [datetime] $At, $Figures, $Previous) {
     $at = $At.ToUniversalTime()
     $p = if ($Previous) { $Previous } else { [pscustomobject]@{} }
@@ -238,6 +238,11 @@ function Format-OwnerReport([string] $Edition, [datetime] $Since, [datetime] $At
     }
     if ($null -ne $f.Busy) { $out.Add("- Helpers: **$($f.Busy) of $($f.Helpers) busy**") }
     if ($null -ne $f.DiskGB) { $out.Add("- Computer: **$([math]::Round($f.DiskGB)) GB free**$(Format-Target ($f.DiskGB -ge 20))") }
+    # #2291: the escape hatches, shown only when one was used today (UTC): EscapeQa (qa-pass -Force verdicts)
+    # and EscapePrepush (lines in the force log). Figures without them show nothing.
+    $escQa = if ($f.PSObject.Properties['EscapeQa']) { [int]$f.EscapeQa } else { 0 }
+    $escPush = if ($f.PSObject.Properties['EscapePrepush']) { [int]$f.EscapePrepush } else { 0 }
+    if ($escQa + $escPush -gt 0) { $out.Add("- escape hatches: $escQa qa-pass -Force, $escPush prepush force today") }
     $out.Add('')
     $out.Add('**What changed for users**')
     $out.Add('<!-- LEAD: users (what someone using the app would notice, in their words) -->')

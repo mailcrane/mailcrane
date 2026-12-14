@@ -98,6 +98,37 @@ try {
     Check ((Get-MemoryKillCount $lock $from $to) -eq 1) 'one job killed inside the window counts; one outside, a finished one and an unfinished record do not'
 } finally { Remove-Item -Recurse -Force -LiteralPath $rtDir -ErrorAction SilentlyContinue }
 
+# #2291: the escape hatches, per UTC day. Only the fleet account's own verdicts count as qa-pass -Force uses.
+$qaForced = '**mailbot.lead:** #7 aaaaaaa: QA light at aaaaaaa (recorded with -Force before review cleared this head, asked by mailbot.lead, ref #123, rule 113)'
+$qaPlain = '**mailbot.qa:** #7 aaaaaaa: QA light at aaaaaaa'
+$ehFrom = [datetime]::Parse('2026-12-13T00:00:00Z').ToUniversalTime(); $ehTo = [datetime]::Parse('2026-12-14T12:00:00Z').ToUniversalTime()
+$ehComments = @(
+    @{ createdAt = '2026-12-13T09:00:00Z'; body = $qaForced; author = @{ login = $f } },
+    @{ createdAt = '2026-12-14T08:00:00Z'; body = $qaForced; author = @{ login = $f } },
+    @{ createdAt = '2026-12-14T08:30:00Z'; body = $qaForced; author = @{ login = $f } },
+    @{ createdAt = '2026-12-14T09:00:00Z'; body = $qaPlain; author = @{ login = $f } },
+    @{ createdAt = '2026-12-14T09:10:00Z'; body = $qaForced; author = @{ login = 'outsider' } },
+    @{ createdAt = '2026-12-14T09:20:00Z'; body = "a human quoting: recorded with -Force before review cleared this head"; author = @{ login = $f } },
+    @{ createdAt = '2026-12-12T09:00:00Z'; body = $qaForced; author = @{ login = $f } })
+$days = Get-ForcedQaDays $ehComments $f $ehFrom $ehTo
+Check ((Measure-Days $days) -eq 3 -and $days['2026-12-13'] -eq 1 -and $days['2026-12-14'] -eq 2) "qa-pass -Force verdicts are counted per day: the fleet account's own, signed by a seat, inside the window (got $(Format-Days $days))"
+Check ((Measure-Days (Get-ForcedQaDays $ehComments '' $ehFrom $ehTo)) -eq 0) 'no fleet account known: none counts'
+Check ((Format-Days ([ordered]@{})) -eq 'none') 'no uses read as "none"'
+Check ((Format-Days $days) -eq '2026-12-13: 1, 2026-12-14: 2 (3 in all)') "the days read as a line (got $(Format-Days $days))"
+$ehLog = Join-Path ([IO.Path]::GetTempPath()) "retro-force-log-$PID.log"
+try {
+    [IO.File]::WriteAllText($ehLog, ("2026-12-13T10:00:00Z mailbot.dev1 b1 $('a' * 40)`r`n2026-12-14T10:00:00Z mailbot.dev2 b2 $('b' * 40)`r`n2026-12-14T10:00:00Z mailbot.dev3 b3 $('c' * 40)`r`n" +
+            "2026-12-10T10:00:00Z mailbot.dev1 old $('d' * 40)`r`ngarbage line`r`n"))
+    $pd = Get-PrepushForceDays $ehLog $ehFrom $ehTo
+    Check ((Measure-Days $pd) -eq 3 -and $pd['2026-12-13'] -eq 1 -and $pd['2026-12-14'] -eq 2) "the force log's lines are counted per day, CRLF and two in one second included (got $(Format-Days $pd))"
+} finally { Remove-Item -Force -LiteralPath $ehLog -ErrorAction SilentlyContinue }
+Check ((Measure-Days (Get-PrepushForceDays (Join-Path ([IO.Path]::GetTempPath()) "no-such-log-$PID.log") $ehFrom $ehTo)) -eq 0) 'an absent log is 0'
+Check ((Measure-Days (Get-PrepushForceDays '' $ehFrom $ehTo)) -eq 0) 'no log path is 0'
+$env:MAILCRANE_PREPUSH_FORCE_LOG = 'X:/some/log'
+Check ((Get-PrepushForceLogPath) -eq 'X:/some/log') 'MAILCRANE_PREPUSH_FORCE_LOG swaps the log'
+Remove-Item Env:MAILCRANE_PREPUSH_FORCE_LOG
+Check ((Get-PrepushForceLogPath) -match '/\.worktrees/prepush-force\.log$') "the log is the main checkout's .worktrees/prepush-force.log (got $(Get-PrepushForceLogPath))"
+
 if ($failed -gt 0) { Write-Output "$failed check(s) failed"; exit 1 }
 Write-Output 'all checks passed'
 exit 0
