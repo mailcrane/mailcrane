@@ -1823,6 +1823,19 @@ fn list_items_outside_a_list_count_too() {
     let out = run(&html, false);
     assert!(!out.html.contains("list-style-type"), "{}", out.html);
     assert!(out.html.contains("display:list-item"), "{}", out.html);
+    // A list that is itself an item draws its own marker, numbered in the
+    // list around it (#2295 self-review).
+    let html = format!(
+        "<a href=\"https://example.net/\">paypal.{}<ol style=\"display:list-item;list-style-type:lower-alpha\"></ol><ol type=\"a\" style=\"display:list-item\"></ol></a>",
+        "<div style=\"display:list-item;font-size:0\"></div>".repeat(2430)
+    );
+    let out = run(&html, false);
+    assert!(
+        !out.html.contains("list-style-type"),
+        "{}",
+        &out.html[out.html.len() - 200..]
+    );
+    assert!(ol_types(&out.html).is_empty());
     // A style outside a list doesn't reach into one: its items are its own.
     let html = format!(
         "<div style=\"list-style-type:lower-alpha\"><ul>{}</ul>x</div>",
@@ -1852,7 +1865,9 @@ fn nothing_else_draws_a_marker_from_a_number() {
 
 #[test]
 fn many_long_lists_take_linear_time() {
-    let doc = |lists: usize| format!("<ol type=\"a\">{}</ol>", items(200)).repeat(lists);
+    // 100 items a list keeps the 1000 lists, open and close, under the
+    // 400,000 tags the sanitiser takes.
+    let doc = |lists: usize| format!("<ol type=\"a\">{}</ol>", items(100)).repeat(lists);
     let out = run(&doc(1000), false);
     assert!(ol_types(&out.html).is_empty());
     assert_eq!(out.html.matches("<ol>").count(), 1000);

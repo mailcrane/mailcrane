@@ -933,7 +933,7 @@ struct Frame {
     rtl: bool,
     /// The highest place in the stack, at or below this frame, of a frame
     /// that draws what it holds out of source order (#2303): floated, setting
-    /// a direction, or an inline-block or table box among right-to-left
+    /// a direction, an inline-block, or a table box among right-to-left
     /// text. Set when the frame is pushed, so the question "has one opened
     /// since this depth?" is O(1).
     nearest_reorder: Option<usize>,
@@ -955,6 +955,12 @@ impl Frame {
                 "bgcolor" => frame.background = parse_colour(value).or(frame.background),
                 "color" if name == "font" => frame.color = parse_colour(value).or(frame.color),
                 "size" if name == "font" => frame.font = font_attr_size(value).or(frame.font),
+                // A table the old `align` floats (HTML §15.3.8); a style's
+                // `float` wins over it, as it's read after (#2303 self-review).
+                "align" if name == "table" => {
+                    frame.floated =
+                        matches!(value.trim().to_ascii_lowercase().as_str(), "left" | "right");
+                }
                 // Any value counts as setting it: an invalid one is ignored by
                 // a browser, so this only ever marks more (#2303).
                 "dir" => {
@@ -1301,26 +1307,35 @@ impl Visibility {
 
     /// Sets `frame`'s direction and nearest reordering frame from its own
     /// styles and the top of the stack's (#2303). A float is drawn at the
-    /// side of the line (CSS 2.1 §9.5); a direction reorders text and boxes
-    /// (Unicode Bidirectional Algorithm, UAX #9); and among right-to-left
-    /// text an inline-block or a table box is one neutral object, so two of
-    /// them are drawn right to left (CSS Writing Modes 3 §2.4, §2.5).
+    /// side of the line (CSS 2.1 §9.5); a direction other than left to right
+    /// among left-to-right text reorders text and boxes (Unicode
+    /// Bidirectional Algorithm, UAX #9); an inline-block is one neutral
+    /// object, which a right-to-left character beside it, even an invisible
+    /// mark, draws right to left (UAX #9 N1; CSS Writing Modes 3 §2.4), so it
+    /// always counts; and a table's cells are laid out right to left in a
+    /// right-to-left table (CSS 2.1 §17.5).
     fn set_order(&self, frame: &mut Frame) {
         let parent = self.stack.last();
         let parent_rtl = parent.is_some_and(|p| p.rtl);
         frame.rtl = frame.own_rtl.unwrap_or(parent_rtl);
-        let atomic = match frame.display.as_deref() {
-            Some(display) => matches!(
-                display,
-                "inline-block" | "table" | "table-row" | "table-cell" | "inline-table"
+        let (inline_box, table_box) = match frame.display.as_deref() {
+            Some(display) => (
+                matches!(display, "inline-block" | "inline-table"),
+                matches!(display, "table" | "table-row" | "table-cell"),
             ),
-            None => matches!(
-                frame.name.as_str(),
-                "table" | "tr" | "td" | "th" | "thead" | "tbody" | "tfoot" | "caption"
+            None => (
+                false,
+                matches!(
+                    frame.name.as_str(),
+                    "table" | "tr" | "td" | "th" | "thead" | "tbody" | "tfoot" | "caption"
+                ),
             ),
         };
+        // `ltr` among left-to-right text changes nothing (#2303
+        // self-review); an unknown value may be read as anything.
+        let direction = frame.sets_direction && (frame.own_rtl != Some(false) || parent_rtl);
         let reorders =
-            frame.floated || frame.sets_direction || (atomic && (parent_rtl || frame.rtl));
+            frame.floated || direction || inline_box || (table_box && (parent_rtl || frame.rtl));
         frame.nearest_reorder = if reorders {
             Some(self.stack.len())
         } else {

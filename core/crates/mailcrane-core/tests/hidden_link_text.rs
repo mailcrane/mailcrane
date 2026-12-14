@@ -412,9 +412,11 @@ fn floated_text_beside_other_text_is_not_checked() {
         // A float inside a float, and one inside a plain wrapper.
         ".com<span style=\"float:left\"><span style=\"float:right\">example</span></span>",
         ".com<span><span style=\"float:left\">example</span></span>",
-        // An `<a>` without `href` inside (a marker between, or the parser
-        // closes the link): its text is the link's.
-        ".com<b><a style=\"float:left\">example</a></b>",
+        // An `<a>` without `href` inside (in a cell, or the parser closes
+        // the link): its text is the link's.
+        ".com<table><tr><td><a style=\"float:left\">example</a></td></tr></table>",
+        // A table the old `align` floats (HTML §15.3.8).
+        ".com<table align=\"left\"><tr><td>example</td></tr></table>",
         // Closed before the other text: drawn first or last, not known.
         "<span style=\"float:left\">example</span>.com",
         // A floated image's alt beside text, and an image in a float.
@@ -471,7 +473,7 @@ fn a_float_never_silences_the_mismatch() {
 fn nested_links_are_judged_by_their_own_floats() {
     // The float is inside the inner link only: the outer one's text is
     // read in order.
-    let html = "<p><a href=\"https://example.net/\">example.com<b><a href=\"https://example.org/\">.org<span style=\"float:left\">x</span></a></b></a></p>";
+    let html = "<div><a href=\"https://example.net/\">example.com<table><tr><td><a href=\"https://example.org/\">.org<span style=\"float:left\">x</span></a></td></tr></table></a></div>";
     let links = links(html);
     assert_eq!(links.len(), 2, "{links:?}");
     let cut = mailcrane_mime::LINK_TEXT_CUT;
@@ -509,7 +511,24 @@ fn text_a_direction_reorders_is_not_checked() {
     assert!(not_checked(html));
     let html = "<table dir=\"rtl\"><tr><td><a href=\"https://example.net/\"><table><tr><td>.com</td><td>example</td></tr></table></a></td></tr></table>";
     assert!(not_checked(html));
-    // Left to right, the same boxes are drawn in order.
-    let html = example_net("<span style=\"display:inline-block\">example</span><span style=\"display:inline-block\">.com</span>");
+    // Inline-blocks are neutral to the bidi algorithm wherever they are: a
+    // right-to-left character beside them, even an invisible mark, draws
+    // them right to left (UAX #9 N1), so beside other text they are never
+    // checked.
+    for inner in [
+        "&#x200F;<span style=\"display:inline-block\">.com</span><span style=\"display:inline-block\">example</span>&#x200F;",
+        "<span style=\"display:inline-block\">example</span><span style=\"display:inline-block\">.com</span>",
+    ] {
+        assert!(not_checked(&example_net(inner)), "{inner}");
+    }
+    let html = "<p>&#x200F;<a href=\"https://example.net/\"><span style=\"display:inline-block\">.com</span><span style=\"display:inline-block\">example</span></a>&#x200F;</p>";
+    assert!(not_checked(html));
+    // One inline-block alone is one piece.
+    let html = example_net("<span style=\"display:inline-block\">example.com</span>");
+    assert!(!not_checked(&html));
+    // A float the style undoes, on a table `align` floats.
+    let html = example_net(
+        ".com<table align=\"left\" style=\"float:none\"><tr><td>example</td></tr></table>",
+    );
     assert!(!not_checked(&html));
 }

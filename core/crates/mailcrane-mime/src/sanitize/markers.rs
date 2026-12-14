@@ -164,8 +164,11 @@ pub(super) fn limit_list_markers(html: &str) -> Option<String> {
     }];
     // Open elements, and the list each one's content counts for.
     let mut stack: Vec<(&str, usize)> = Vec::new();
-    // Tags naming a letter style: where each starts, and its list.
-    let mut lettered: Vec<(usize, usize)> = Vec::new();
+    // Tags naming a letter style: where each starts, its list, and the list
+    // it is an item of, if it is one: an `ol` styled `display:list-item`
+    // draws its own marker, numbered in the list around it (#2295
+    // self-review).
+    let mut lettered: Vec<(usize, usize, Option<usize>)> = Vec::new();
     let mut broken = false;
     let mut pos = 0;
     while let Some(rel) = html.get(pos..).and_then(|rest| rest.find('<')) {
@@ -203,7 +206,8 @@ pub(super) fn limit_list_markers(html: &str) -> Option<String> {
             .iter()
             .find(|(n, _)| n.eq_ignore_ascii_case("style"))
             .map_or((false, false), |(_, v)| read_style(&unescape(v)));
-        if is("li") || styled_item {
+        let item = is("li") || styled_item;
+        if item {
             if let Some(list) = lists.get_mut(parent) {
                 list.count(number(&tag.attrs, "value"));
             }
@@ -227,7 +231,7 @@ pub(super) fn limit_list_markers(html: &str) -> Option<String> {
                 .iter()
                 .any(|(n, _)| n.eq_ignore_ascii_case("type"));
         if letters || typed {
-            lettered.push((lt, own));
+            lettered.push((lt, own, item.then_some(parent)));
         }
         if !VOID.iter().any(|v| is(v)) {
             stack.push((tag.name, own));
@@ -242,11 +246,11 @@ pub(super) fn limit_list_markers(html: &str) -> Option<String> {
     };
     let mut out = String::new();
     let mut copied = 0;
-    for (lt, list) in lettered {
+    for (lt, list, item_of) in lettered {
         let Some(tag) = parse_tag(html, lt) else {
             continue;
         };
-        let max = highest(list);
+        let max = highest(list).max(item_of.map_or(0, highest));
         let mut rebuilt = format!("<{}", tag.name);
         let mut changed = false;
         for (name, raw) in &tag.attrs {

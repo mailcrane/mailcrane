@@ -527,8 +527,8 @@ fn collect_links(html: &str) -> Vec<LinkText> {
         /// (#2303).
         depth: usize,
         /// It holds text or an alt with something to read that came inside
-        /// such a frame: a float, a direction, a box among right-to-left
-        /// text (#2303).
+        /// such a frame: a float, a direction, an inline-block, a table box
+        /// among right-to-left text (#2303).
         reordered: bool,
     }
     /// What an open `<a>` is.
@@ -658,8 +658,8 @@ fn collect_links(html: &str) -> Vec<LinkText> {
         // or touching the text: so beside other text, how it joins that
         // text can't be known. Not checked (#2279 review).
         let beside_alt = link.has_alt && link.pieces > 1;
-        // Text drawn out of source order (a float, a direction, boxes among
-        // right-to-left text) beside other text: the order it's drawn in
+        // Text drawn out of source order (a float, a direction, an
+        // inline-block, table boxes among right-to-left text) beside other text: the order it's drawn in
         // isn't the order it's read in, nor known (#2303).
         let reordered = link.reordered && link.pieces > 1;
         let mut text = if full == visible {
