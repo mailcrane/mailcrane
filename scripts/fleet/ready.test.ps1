@@ -32,6 +32,14 @@ function Next([string] $name) {
 }
 $key = "$($a[0]) $($a[1])"
 switch ($key) {
+    'api graphql' {
+        # The review-thread read (#2366): threads.<k>.json (the call number, the last file once past the end),
+        # else no threads; fail-api-graphql makes it fail. Not logged: calls.log lists writes and dispatches.
+        if (Test-Path (Join-Path $d 'fail-api-graphql')) { [Console]::Error.WriteLine('HTTP 422 nope'); exit 1 }
+        $f = Next 'threads'
+        if (Test-Path $f) { Get-Content -Raw $f } else { '{"data":{"repository":{"pullRequest":{"reviewThreads":{"pageInfo":{"hasNextPage":false},"nodes":[]}}}}}' }
+        exit 0
+    }
     'pr view' { Get-Content -Raw (Next 'pr'); exit 0 }
     'run list' {
         $after = Join-Path $d 'dispatched'
@@ -56,6 +64,15 @@ function Pr([string] $Sha, [bool] $Draft = $true, [string] $Branch = 'feat/x', [
 }
 function Run([string] $Sha, [string] $Status = 'completed', [string] $Conclusion = 'success') {
     return ('[' + (@{ databaseId = 7; event = 'pull_request'; status = $Status; conclusion = $Conclusion; headSha = $Sha } | ConvertTo-Json) + ']')
+}
+
+# The thread read's answer: nodes from @{ Resolved; Outdated; Path; Line; Url; Body }.
+function Threads([object[]] $Nodes, [bool] $More = $false) {
+    $n = @($Nodes | ForEach-Object {
+            @{ isResolved = [bool]$_.Resolved; isOutdated = [bool]$_.Outdated; path = $_.Path; line = $_.Line
+                comments = @{ nodes = @(@{ url = $_.Url; body = $_.Body }) } }
+        })
+    return (@{ data = @{ repository = @{ pullRequest = @{ reviewThreads = @{ pageInfo = @{ hasNextPage = $More }; nodes = $n } } } } } | ConvertTo-Json -Depth 12)
 }
 
 # Runs one case in a fresh state dir; $Files maps file names to contents. Returns exit code, output and the calls.
@@ -139,6 +156,59 @@ try {
     Check ($r.Code -eq 2) "gh pr ready fails: exit 2 (got $($r.Code))"
     $r = Invoke-Case @{ 'pr.1.json' = (Pr $A) } @('-WaitSeconds', '601')
     Check ($r.Code -eq 1 -and $r.Calls -eq '') "-WaitSeconds over 600 is refused (got $($r.Code))"
+
+    # #2366: review threads. An unresolved one refuses: exit 1, its place, link and words printed, no ready, no dispatch.
+    $open = @{ Path = 'scripts/x.ps1'; Line = 12; Url = 'https://example.org/r/1'; Body = "Please @alice fix`tthis`nnow" }
+    $r = Invoke-Case @{ 'pr.1.json' = (Pr $A); 'runs.1.json' = (Run $A); 'threads.1.json' = (Threads @($open)) }
+    Check ($r.Code -eq 1 -and $r.Calls -eq '' -and $r.Out -match 'has 1 unresolved review thread' -and $r.Out -match [regex]::Escape('scripts/x.ps1:12 https://example.org/r/1 "Please alice fix this now"')) "an open thread refuses (got $($r.Code), $($r.Calls), $($r.Out))"
+    Check ($r.Out -notmatch '@alice') 'the thread text carries no @'
+
+    # Refused before any run wait or dispatch, even with no run for the head.
+    $r = Invoke-Case @{ 'pr.1.json' = (Pr $A); 'runs.1.json' = '[]'; 'threads.1.json' = (Threads @($open)) }
+    Check ($r.Code -eq 1 -and $r.Calls -eq '') "an open thread: no dispatch when there is no run (got $($r.Code), $($r.Calls))"
+
+    # Outdated counts and is marked; a thread with no line is path:?, none at all (no file).
+    $r = Invoke-Case @{ 'pr.1.json' = (Pr $A); 'runs.1.json' = (Run $A); 'threads.1.json' = (Threads @(@{ Outdated = $true; Path = 'a.kt'; Line = 3; Url = 'u1'; Body = 'old' }, @{ Path = 'gone.kt'; Url = 'u2'; Body = 'b' }, @{ Url = 'u3'; Body = 'c' })) }
+    Check ($r.Code -eq 1 -and $r.Out -match 'has 3 unresolved' -and $r.Out -match 'a\.kt:3 \(outdated\) u1 "old"' -and $r.Out -match 'gone\.kt:\? u2' -and $r.Out -match '\(no file\) u3') "outdated, no line, no file (got $($r.Out))"
+
+    # A long body is cut at 60 characters.
+    $r = Invoke-Case @{ 'pr.1.json' = (Pr $A); 'runs.1.json' = (Run $A); 'threads.1.json' = (Threads @(@{ Path = 'a'; Line = 1; Url = 'u'; Body = ('x' * 10000) })) }
+    Check ($r.Code -eq 1 -and $r.Out -match ('"' + ('x' * 60) + '\.\.\."') -and $r.Out -notmatch ('x' * 61)) "a long thread body is cut (got $($r.Out.Length) chars)"
+
+    # Only resolved threads: ready as before.
+    $r = Invoke-Case @{ 'pr.1.json' = (Pr $A); 'runs.1.json' = (Run $A); 'threads.1.json' = (Threads @(@{ Resolved = $true; Path = 'a'; Line = 1; Url = 'u'; Body = 'done' })) }
+    Check ($r.Code -eq 0 -and $r.Calls -eq 'pr ready 5') "resolved threads do not stop it (got $($r.Code), $($r.Calls))"
+
+    # A failed read: exit 2, nothing marked. More than 100 threads: refused, exit 2.
+    $r = Invoke-Case @{ 'pr.1.json' = (Pr $A); 'runs.1.json' = (Run $A); 'fail-api-graphql' = '1' }
+    Check ($r.Code -eq 2 -and $r.Calls -eq '' -and $r.Out -match "couldn't be read") "an unreadable thread list refuses (got $($r.Code), $($r.Calls), $($r.Out))"
+    $r = Invoke-Case @{ 'pr.1.json' = (Pr $A); 'runs.1.json' = (Run $A); 'threads.1.json' = (Threads @() $true) }
+    Check ($r.Code -eq 2 -and $r.Calls -eq '' -and $r.Out -match 'over 100') "hasNextPage refuses (got $($r.Code), $($r.Calls), $($r.Out))"
+    $r = Invoke-Case @{ 'pr.1.json' = (Pr $A); 'runs.1.json' = (Run $A); 'threads.1.json' = '{"data":{"repository":{"pullRequest":null}}}' }
+    Check ($r.Code -eq 2 -and $r.Calls -eq '') "a null pull request refuses (got $($r.Code), $($r.Calls))"
+
+    # 100 threads exactly (all resolved) read fine.
+    $hundred = @(1..100 | ForEach-Object { @{ Resolved = $true; Path = 'a'; Line = $_; Url = 'u'; Body = 'b' } })
+    $r = Invoke-Case @{ 'pr.1.json' = (Pr $A); 'runs.1.json' = (Run $A); 'threads.1.json' = (Threads $hundred) }
+    Check ($r.Code -eq 0 -and $r.Calls -eq 'pr ready 5') "100 resolved threads read (got $($r.Code), $($r.Calls))"
+
+    # -PrintOnly names the refusal and changes nothing.
+    $r = Invoke-Case @{ 'pr.1.json' = (Pr $A); 'runs.1.json' = (Run $A); 'threads.1.json' = (Threads @($open)) } @('-PrintOnly')
+    Check ($r.Code -eq 1 -and $r.Calls -eq '' -and $r.Out -match 'unresolved review thread') "-PrintOnly names the refusal (got $($r.Code), $($r.Calls), $($r.Out))"
+
+    # An already ready PR and a fork keep their messages: the thread check comes after them.
+    $r = Invoke-Case @{ 'pr.1.json' = (Pr $A $false); 'runs.1.json' = '[]'; 'threads.1.json' = (Threads @($open)) }
+    Check ($r.Code -eq 0 -and $r.Out -match 'already ready') "already ready ignores threads (got $($r.Code), $($r.Out))"
+    $r = Invoke-Case @{ 'pr.1.json' = (Pr $A $true 'main' 'someone' $true); 'runs.1.json' = '[]'; 'fail-api-graphql' = '1' }
+    Check ($r.Code -eq 1 -and $r.Out -match 'fork') "a fork keeps its message (got $($r.Code), $($r.Out))"
+
+    # The head moves while waiting and a thread appears: refused on the restart (the first read was clean).
+    $r = Invoke-Case @{ 'pr.1.json' = (Pr $A); 'pr.2.json' = (Pr $B); 'runs.1.json' = '[]'; 'runs.2.json' = (Run $B); 'threads.1.json' = (Threads @()); 'threads.2.json' = (Threads @($open)) }
+    Check ($r.Code -eq 1 -and $r.Calls -eq '' -and $r.Out -match 'moved' -and $r.Out -match 'unresolved review thread') "head moved, then a thread: refused on the restart (got $($r.Code), $($r.Calls), $($r.Out))"
+
+    # A thread opened between the run check and the write: the check just before `pr ready` catches it.
+    $r = Invoke-Case @{ 'pr.1.json' = (Pr $A); 'runs.1.json' = (Run $A); 'threads.1.json' = (Threads @()); 'threads.2.json' = (Threads @($open)) }
+    Check ($r.Code -eq 1 -and $r.Calls -eq '') "a thread opened just before the write refuses it (got $($r.Code), $($r.Calls))"
 } finally {
     Remove-Item -Recurse -Force $dir -ErrorAction SilentlyContinue
 }
