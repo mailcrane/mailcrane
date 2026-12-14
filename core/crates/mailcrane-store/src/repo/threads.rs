@@ -70,10 +70,20 @@ impl Store {
     ) -> Result<T, StoreError> {
         crate::retry_busy(|| self.conn.execute_batch("BEGIN IMMEDIATE"))?;
         match f(self) {
-            Ok(value) => {
-                self.conn.execute_batch("COMMIT")?;
-                Ok(value)
-            }
+            Ok(value) => match self.conn.execute_batch("COMMIT") {
+                Ok(()) => Ok(value),
+                Err(e) => {
+                    // SQLite can keep the transaction open after a failed
+                    // COMMIT (a deferred foreign-key violation, a full disk,
+                    // an I/O error), holding the write lock (#2330). Roll it
+                    // back, unless SQLite already did, and return the
+                    // COMMIT's error, not the ROLLBACK's.
+                    if !self.conn.is_autocommit() {
+                        let _ = self.conn.execute_batch("ROLLBACK");
+                    }
+                    Err(e.into())
+                }
+            },
             Err(e) => {
                 let _ = self.conn.execute_batch("ROLLBACK");
                 Err(e)
@@ -434,5 +444,74 @@ impl Store {
             Some(r) => Some(FolderId(r.get(0)?)),
             None => None,
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::{Store, StoreError};
+
+    type R = Result<(), Box<dyn std::error::Error>>;
+
+    /// A failed COMMIT leaves no transaction open (#2330): SQLite keeps it
+    /// open after a deferred foreign-key violation, so `in_transaction` must
+    /// roll it back and still return the COMMIT's own error.
+    #[test]
+    fn a_failed_commit_is_rolled_back_and_later_writes_work() -> R {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("m.db");
+        let store = Store::open(&path)?;
+        store
+            .conn
+            .execute_batch("CREATE TABLE probe_2330 (v TEXT NOT NULL)")?;
+
+        let failed = store.in_transaction(|s| {
+            s.conn.execute_batch("PRAGMA defer_foreign_keys = ON")?;
+            // No message 999999: the deferred check fails at COMMIT.
+            s.conn.execute(
+                "INSERT INTO attachments (message_id, part_id, mime_type, size) \
+                 VALUES (999999, '1', 'text/plain', 1)",
+                [],
+            )?;
+            Ok(())
+        });
+        match failed {
+            Err(StoreError::Sqlite(rusqlite::Error::SqliteFailure(e, _))) => {
+                assert_eq!(e.code, rusqlite::ErrorCode::ConstraintViolation);
+            }
+            other => return Err(format!("expected the COMMIT's error, got {other:?}").into()),
+        }
+        assert!(store.conn.is_autocommit(), "the transaction is closed");
+        let orphans: i64 = store.conn.query_row(
+            "SELECT COUNT(*) FROM attachments WHERE message_id = 999999",
+            [],
+            |r| r.get(0),
+        )?;
+        assert_eq!(orphans, 0, "the failed write is rolled back");
+
+        // A write_tx-based call works.
+        store.delete_message_rows(&[])?;
+        // The next in_transaction works.
+        store.in_transaction(|_| Ok(()))?;
+        // A plain write is committed, not left in an open transaction.
+        store
+            .conn
+            .execute("INSERT INTO probe_2330 (v) VALUES ('kept')", [])?;
+
+        // Another connection can take the write lock while this one is open.
+        let other = Store::open(&path)?;
+        other.set_busy_timeout(std::time::Duration::from_millis(100))?;
+        other.delete_message_rows(&[])?;
+        drop(other);
+
+        drop(store);
+        let reopened = Store::open(&path)?;
+        let kept: Vec<String> = reopened
+            .conn
+            .prepare("SELECT v FROM probe_2330")?
+            .query_map([], |r| r.get(0))?
+            .collect::<Result<_, _>>()?;
+        assert_eq!(kept, vec!["kept".to_owned()]);
+        Ok(())
     }
 }
