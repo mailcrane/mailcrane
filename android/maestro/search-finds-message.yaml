@@ -1,0 +1,27 @@
+# QA's "search finds a message" check (#1083): a query finds the Fixtures message
+# it names, and clearing the query goes back to the empty search.
+appId: app.mailcrane.debug
+tags: [fixtures]
+---
+- runFlow: common/start-with-test-mail.yaml
+# The search icon in the list's top bar ("Search").
+- tapOn: "Search"
+- extendedWaitUntil:
+    visible: "Search mail"
+    timeout: 30000
+- tapOn: "Search mail"
+- inputText: "Lunch"
+# The search runs after a typing pause, so wait for the row rather than assert at once.
+- extendedWaitUntil:
+    visible: ".*Lunch on Friday.*"
+    timeout: 30000
+- takeScreenshot: search-finds-message
+# Clearing the query empties the results and brings the hint back.
+- eraseText: 20
+- extendedWaitUntil:
+    notVisible: ".*Lunch on Friday.*"
+    timeout: 30000
+- assertVisible: "Search mail"
+- hideKeyboard
+- back
+- assertVisible: ".*Inbox.*"

@@ -1,0 +1,10 @@
+# Leaves the debug app on the search screen (#1083): qa-batch.ps1 screenshots it in light, dark and 2.0x.
+appId: app.mailcrane.debug
+---
+- runFlow: ../common/start-with-test-mail.yaml
+- tapOn: "Search"
+# The screen is up once its field's hint is; no query is typed.
+- extendedWaitUntil:
+    visible: "Search mail"
+    timeout: 30000
+- waitForAnimationToEnd

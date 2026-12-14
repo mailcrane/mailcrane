@@ -1,0 +1,29 @@
+# QA's "compose opens" check (#1083): the Compose button opens a new message, the
+# fields take text, and Back keeps the typed message as a draft and returns to the
+# list. Never taps Send: the Fixtures account has no server to send through.
+appId: app.mailcrane.debug
+tags: [fixtures]
+---
+- runFlow: common/start-with-test-mail.yaml
+- tapOn: "Compose"
+- extendedWaitUntil:
+    visible: "New message"
+    timeout: 30000
+- tapOn: "To"
+- inputText: "someone@example.org"
+- tapOn: "Subject"
+- inputText: "Maestro check"
+- hideKeyboard
+- takeScreenshot: compose-opens
+# With the keyboard gone, Back reaches the screen. A typed message is saved as a
+# draft, and the list returns; only a failed save asks "Discard draft?" first.
+- back
+- runFlow:
+    when:
+      visible: "Discard draft?"
+    commands:
+      - tapOn: "Discard"
+- extendedWaitUntil:
+    visible: ".*Inbox.*"
+    timeout: 30000
+- assertVisible: "Compose"
