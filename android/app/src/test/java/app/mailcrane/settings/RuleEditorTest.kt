@@ -19,6 +19,7 @@ import androidx.compose.ui.test.assertIsDisplayed
 import androidx.compose.ui.test.assertIsEnabled
 import androidx.compose.ui.test.assertIsNotEnabled
 import androidx.compose.ui.test.assertIsToggleable
+import androidx.compose.ui.test.getBoundsInRoot
 import androidx.compose.ui.test.hasClickAction
 import androidx.compose.ui.test.hasSetTextAction
 import androidx.compose.ui.test.hasText
@@ -31,6 +32,8 @@ import androidx.compose.ui.test.performClick
 import androidx.compose.ui.test.performScrollTo
 import androidx.compose.ui.test.performTextInput
 import androidx.compose.ui.unit.Density
+import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.height
 import app.mailcrane.R
 import app.mailcrane.core.FolderSummary
 import app.mailcrane.core.RulePreviewRow
@@ -39,6 +42,7 @@ import app.mailcrane.ui.theme.MailcraneTheme
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertTrue
 import org.junit.Rule
 import org.junit.Test
 import org.junit.runner.RunWith
@@ -387,8 +391,10 @@ class RuleEditorTest {
         preview = RulePreviewState.Checking
         compose.onNodeWithText(checking).assertExists()
         compose.onNodeWithText("Matches 5 messages in Inbox").assertDoesNotExist()
-        rows.forEach { compose.onNodeWithText(it, substring = true).assertIsDisplayed() }
-        compose.onNodeWithTag(RULE_PREVIEW_STALE_TAG).assertExists()
+        // The rows keep their place on screen (no collapse), dimmed, and TalkBack doesn't read them as current.
+        val kept = compose.onNodeWithTag(RULE_PREVIEW_STALE_TAG).assertIsDisplayed()
+        assertTrue("the old rows keep their height", kept.getBoundsInRoot().height >= (48 * rows.size).dp)
+        rows.forEach { compose.onNodeWithText(it, substring = true).assertDoesNotExist() }
         // The line is still the live region TalkBack reads.
         compose
             .onNodeWithText(checking)

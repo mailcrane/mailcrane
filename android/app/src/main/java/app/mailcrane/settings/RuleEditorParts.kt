@@ -37,10 +37,12 @@ import androidx.compose.ui.res.pluralStringResource
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.LiveRegionMode
 import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.clearAndSetSemantics
 import androidx.compose.ui.semantics.liveRegion
 import androidx.compose.ui.semantics.role
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.semantics.stateDescription
+import androidx.compose.ui.semantics.testTag
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.input.KeyboardType
@@ -406,9 +408,13 @@ internal fun RulePreviewSection(
             val locale = LocalConfiguration.current.locales[0]
             val now = remember { ZonedDateTime.now() }
             // Stale rows are dimmed under the checking line, so the old answer isn't read as the new one; the count
-            // itself isn't shown until it's known.
+            // itself isn't shown until it's known. TalkBack skips them (self-review): dimming says nothing to it.
             val rowsModifier =
-                if (stale != null) Modifier.alpha(STALE_ALPHA).testTag(RULE_PREVIEW_STALE_TAG) else Modifier
+                if (stale != null) {
+                    Modifier.alpha(STALE_ALPHA).clearAndSetSemantics { testTag = RULE_PREVIEW_STALE_TAG }
+                } else {
+                    Modifier
+                }
             Column(rowsModifier) { PreviewRows(shown, locale, now, enabled = stale == null, onShowAll = onShowAll) }
         }
     }
