@@ -10,7 +10,7 @@ ready while Get-UnresolvedThreads lists anything. merge.ps1 keeps its own count 
 # Thread text, written by anyone who can comment, made safe to print: one line, no @ (so a log or comment
 # that quotes it mentions no one), at most $Max characters.
 function Format-ThreadQuote([string] $Text, [int] $Max = 60) {
-    $flat = ([regex]::Replace("$Text", '[\x00-\x1f\x7f  ]+', ' ') -replace '@', '' -replace '\s+', ' ').Trim()
+    $flat = ([regex]::Replace("$Text", '[\x00-\x1f\x7f\u2028\u2029]+', ' ') -replace '@', '' -replace '\s+', ' ').Trim()
     if ($flat.Length -gt $Max) { $flat = $flat.Substring(0, $Max) + '...' }
     return $flat
 }
