@@ -174,6 +174,13 @@ impl Store {
         format!("file:{}", canonical.to_string_lossy())
     }
 
+    /// The path this store was opened with, to open it again on another
+    /// thread (an OAuth refresh that outlives its caller, #1816). `None` for
+    /// an in-memory store, which no other connection can open.
+    pub fn path(&self) -> Option<&str> {
+        self.urgent_key.as_deref()
+    }
+
     /// Names this database for caches kept outside it, such as the
     /// in-memory OAuth tokens (#434). Account IDs start at 1 in every
     /// database, so such a cache keys by this as well as the account.

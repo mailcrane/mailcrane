@@ -33,14 +33,20 @@ impl std::fmt::Debug for AccessToken {
     }
 }
 
-/// Access tokens by database and account, in memory only (gone when the
-/// process ends). `scope` is the database's `Store::cache_scope`: account
-/// IDs start at 1 in every database, so two databases (tests running side
-/// by side, profiles) must never share an entry (#434).
 /// Stack size of the thread a refresh runs on (#1816), as the FFI's job
 /// threads (#462): a debug build's async frames can be large.
 const REFRESH_STACK_SIZE: usize = 8 * 1024 * 1024;
 
+/// A check a refresh that outlives its caller runs after it saved the
+/// provider's answer (#1816 review), with the store it saved to: whether the
+/// account is gone, having deleted what was saved for it (#1416's
+/// `forget_if_removed`). A caller that is cancelled never runs its own.
+pub type AfterSave = Box<dyn FnOnce(&dyn SecretStore) -> bool + Send>;
+
+/// Access tokens by database and account, in memory only (gone when the
+/// process ends). `scope` is the database's `Store::cache_scope`: account
+/// IDs start at 1 in every database, so two databases (tests running side
+/// by side, profiles) must never share an entry (#434).
 #[derive(Default)]
 pub struct TokenCache {
     /// Shared with the refresh threads a call starts ([`TokenCache::handle`]), so
@@ -377,6 +383,36 @@ impl TokenCache {
         extra_roots: &[Vec<u8>],
         timeout: Duration,
     ) -> Result<AccessToken, OAuthError> {
+        self.access_token_then(
+            secrets,
+            scope,
+            account,
+            provider,
+            now,
+            extra_roots,
+            timeout,
+            None,
+        )
+        .await
+    }
+
+    /// [`TokenCache::access_token`], and a refresh that runs on a thread of
+    /// its own runs `after_save` once it saved the provider's answer, before
+    /// the waiters see it: `true` (the account is gone) answers
+    /// `ReauthRequired`. A refresh that runs in the caller leaves the check
+    /// to it (#1816 review).
+    #[allow(clippy::too_many_arguments)]
+    pub async fn access_token_then(
+        &self,
+        secrets: &dyn SecretStore,
+        scope: &str,
+        account: i64,
+        provider: &OAuthProvider,
+        now: i64,
+        extra_roots: &[Vec<u8>],
+        timeout: Duration,
+        after_save: Option<AfterSave>,
+    ) -> Result<AccessToken, OAuthError> {
         let key = (scope.to_owned(), account);
         if let Some(token) = self.fresh(&key, now) {
             return Ok(token);
@@ -457,6 +493,19 @@ impl TokenCache {
                     &extra_roots,
                     timeout,
                 ));
+                // The caller's check after the save (#1416), which it can't
+                // run once cancelled; before the flight is released, so a
+                // waiter never takes a token of an account that is gone.
+                let result = match (result, after_save) {
+                    (Ok(token), Some(gone)) => {
+                        if gone(shared.as_ref()) {
+                            Err(OAuthError::ReauthRequired)
+                        } else {
+                            Ok(token)
+                        }
+                    }
+                    (result, _) => result,
+                };
                 // Released after the save, before the answer goes back.
                 drop(flight);
                 // The caller may be gone; its answer is saved all the same.

@@ -190,13 +190,14 @@ async fn refresh_with_provider(
     extra_roots: &[Vec<u8>],
     timeout: Duration,
 ) -> Result<(), CredentialError> {
-    let result = refresh_token(
+    let result = refresh_token_then(
         secrets,
         store.cache_scope(),
         account,
         provider,
         extra_roots,
         timeout,
+        removed_check(store, account),
     )
     .await;
     if forget_if_removed(store, secrets, account) {
@@ -227,6 +228,17 @@ pub fn forget_if_removed(store: &Store, secrets: &dyn SecretStore, account: Acco
     true
 }
 
+/// [`forget_if_removed`], for a refresh that saves after its caller is
+/// cancelled (#1816 review): on the refresh's thread, on the store opened
+/// again from its path. An in-memory store (tests) has none to open, and a
+/// store that doesn't open changes nothing, as a read error does.
+fn removed_check(store: &Store, account: AccountId) -> Option<crate::oauth::AfterSave> {
+    let path = store.path()?.to_owned();
+    Some(Box::new(move |secrets: &dyn SecretStore| {
+        Store::open(&path).is_ok_and(|store| forget_if_removed(&store, secrets, account))
+    }))
+}
+
 /// [`refresh_if_needed`] once the provider is known, without the store, so
 /// a future that must be `Send` can await it. `scope` is the store's
 /// `cache_scope` (or `Store::scope_of` its path).
@@ -238,8 +250,31 @@ pub async fn refresh_token(
     extra_roots: &[Vec<u8>],
     timeout: Duration,
 ) -> Result<(), CredentialError> {
+    refresh_token_then(
+        secrets,
+        scope,
+        account,
+        provider,
+        extra_roots,
+        timeout,
+        None,
+    )
+    .await
+}
+
+/// [`refresh_token`], with a check a refresh that outlives its caller runs
+/// after its save ([`crate::oauth::AfterSave`]).
+async fn refresh_token_then(
+    secrets: &dyn SecretStore,
+    scope: &str,
+    account: AccountId,
+    provider: &OAuthProvider,
+    extra_roots: &[Vec<u8>],
+    timeout: Duration,
+    after_save: Option<crate::oauth::AfterSave>,
+) -> Result<(), CredentialError> {
     let result = token_cache()
-        .access_token(
+        .access_token_then(
             secrets,
             scope,
             account.0,
@@ -247,6 +282,7 @@ pub async fn refresh_token(
             now(),
             extra_roots,
             timeout,
+            after_save,
         )
         .await
         .map(|_| ())
@@ -292,6 +328,21 @@ mod tests {
     /// leaves no refresh token and no cached access token, even with no tombstone (a row deleted some other way).
     #[tokio::test]
     async fn a_refresh_that_finishes_after_the_row_is_gone_keeps_nothing() {
+        row_gone_while_refreshing(false).await;
+    }
+
+    /// #1816 review: the same when the caller is cancelled while its refresh
+    /// is out: the refresh, which still saves on a thread of its own, runs
+    /// the check its caller can't.
+    #[tokio::test]
+    async fn a_cancelled_callers_refresh_keeps_nothing_once_the_row_is_gone() {
+        row_gone_while_refreshing(true).await;
+    }
+
+    /// The account's row is deleted with no tombstone while a refresh with
+    /// a rotated token is out; `cancel` drops the caller as it waits, with a
+    /// secret store that shares itself, so the refresh runs on its thread.
+    async fn row_gone_while_refreshing(cancel: bool) {
         use crate::secrets::{Secret, SecretError};
         use mailcrane_store::{NewAccount, Security};
         use mailcrane_testkit::FakeTokenEndpoint;
@@ -299,17 +350,19 @@ mod tests {
         use std::sync::Mutex;
         const T: Duration = Duration::from_secs(60);
         /// This crate's own trait: the testkit's store implements the testkit's copy of it.
+        /// Shared with its handles; `share` says whether it gives them out.
         #[derive(Default)]
-        struct MemorySecretStore(Mutex<HashMap<String, Vec<u8>>>);
+        struct MemorySecretStore(std::sync::Arc<Mutex<HashMap<String, Vec<u8>>>>, bool);
         impl MemorySecretStore {
             fn keys(&self) -> Vec<String> {
                 self.0.lock().expect("lock").keys().cloned().collect()
             }
         }
         impl SecretStore for MemorySecretStore {
-            // Not shared: work runs in the caller (#1816).
+            // Shared only when asked: otherwise work runs in the caller (#1816).
             fn shared(&self) -> Option<std::sync::Arc<dyn SecretStore>> {
-                None
+                self.1
+                    .then(|| std::sync::Arc::new(Self(self.0.clone(), true)) as _)
             }
             fn put(&self, key: &SecretKey, value: &Secret) -> Result<(), SecretError> {
                 self.0
@@ -380,7 +433,7 @@ mod tests {
         let tokens = crate::oauth::complete(&pending, &redirect, &roots, T)
             .await
             .expect("tokens");
-        let secrets = MemorySecretStore::default();
+        let secrets = MemorySecretStore(std::sync::Arc::default(), cancel);
         secrets
             .put(
                 &SecretKey::oauth_refresh_token(account.0),
@@ -389,10 +442,8 @@ mod tests {
             .expect("put");
 
         let hold = server.hold_next_refresh();
-        let refreshing = refresh_with_provider(&store, &secrets, account, &provider, &roots, T);
-        let removing = async {
-            hold.reached().await;
-            // The row goes (and the stored secret with it) while the refresh is out.
+        // The row goes (and the stored secret with it) while the refresh is out.
+        let remove = || {
             secrets
                 .delete(&SecretKey::oauth_refresh_token(account.0))
                 .expect("delete");
@@ -400,9 +451,36 @@ mod tests {
                 .expect("store")
                 .delete_account(account)
                 .expect("removed");
-            hold.release();
         };
-        let (result, ()) = tokio::join!(refreshing, removing);
+        let result = if cancel {
+            {
+                let refreshing =
+                    refresh_with_provider(&store, &secrets, account, &provider, &roots, T);
+                tokio::select! {
+                    _ = refreshing => panic!("the refresh is held"),
+                    () = hold.reached() => {}
+                }
+                // `refreshing` is dropped here, with its refresh out.
+            }
+            remove();
+            hold.release();
+            // The next caller waits for that refresh's flight: once it
+            // is free, the refresh saved and checked.
+            tokio::time::timeout(
+                T,
+                refresh_token(&secrets, store.cache_scope(), account, &provider, &roots, T),
+            )
+            .await
+            .expect("not held up")
+        } else {
+            let refreshing = refresh_with_provider(&store, &secrets, account, &provider, &roots, T);
+            let removing = async {
+                hold.reached().await;
+                remove();
+                hold.release();
+            };
+            tokio::join!(refreshing, removing).0
+        };
         assert_eq!(result, Err(CredentialError::ReauthRequired));
         assert!(secrets.keys().is_empty(), "no refresh token survives");
         assert_eq!(
