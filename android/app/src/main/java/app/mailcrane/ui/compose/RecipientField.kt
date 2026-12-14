@@ -224,7 +224,7 @@ private fun RecipientChipView(
         if (invalid) {
             stringResource(R.string.compose_recipient_invalid, isolate(chip.label))
         } else {
-            chip.email.takeIf { chip.name.isNotBlank() }?.let { "${isolate(chip.name)}, ${ltrIsolate(it)}" }
+            chip.email.takeIf { chip.shownName.isNotBlank() }?.let { "${isolate(chip.shownName)}, ${ltrIsolate(it)}" }
                 ?: chip.label
         }
     val removeLabel = stringResource(R.string.compose_remove_recipient, isolate(chip.label))
@@ -233,7 +233,7 @@ private fun RecipientChipView(
         onClick = {},
         enabled = enabled,
         label = {
-            val addressShown = chip.name.isBlank()
+            val addressShown = chip.shownName.isBlank()
             Text(
                 chip.label,
                 // An address is never cut (#2273, #1908): a chip that clipped it read "ceo%40bank.example" with

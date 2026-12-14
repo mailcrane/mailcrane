@@ -55,8 +55,20 @@ data class RecipientChip(
 ) {
     val isValid: Boolean get() = problem == null
 
-    /** What the chip shows: the name, else the address, else the text as typed. */
-    val label: String get() = name.ifBlank { email }.ifBlank { text }
+    /**
+     * The name the chip may show: none when it holds an at sign (#2273). Such a name reads as an address, as in
+     * "ceo@bank.example" <spy@evil.example>, whether a link, a sender's From (a reply, a suggestion) or a draft
+     * chose it; the real address is shown instead.
+     */
+    val shownName: String get() = name.takeUnless { n -> n.any { it in AT_SIGNS } }.orEmpty()
+
+    /** What the chip shows: the [shownName], else the address, else the text as typed. */
+    val label: String get() = shownName.ifBlank { email }.ifBlank { text }
+
+    private companion object {
+        /** The at sign and its full-width and small look-alikes. */
+        const val AT_SIGNS = "@\uFF20\uFE6B"
+    }
 }
 
 /** A To, Cc or Bcc field: finished chips and the text still being typed. */
@@ -565,7 +577,7 @@ class ComposeViewModel
                             openedDraft = null,
                             inReplyTo = null,
                             references = emptyList(),
-                            // A link, share or intent chose these names, not the user (#2273): its chips show the
+                            // A link, share or intent chose these names, not the user (#2273): its chips are the
                             // address that gets the mail, never a name such as "ceo@bank.example <spy@evil.example>".
                             to = chipsOf(listOf(prefill.to).filter(String::isNotBlank), addressOnly = true),
                             cc = chipsOf(prefill.cc, addressOnly = true),
@@ -1308,8 +1320,8 @@ class ComposeViewModel
         }
 
         /**
-         * [entries] as chips. With [addressOnly], a chip drops the name its entry gave, so its label is the address
-         * (#2273); the entry's text, name included, is still what is sent.
+         * [entries] as chips. With [addressOnly], a chip with an address is just that address (#2273): no name to
+         * show, and none sent, saved in a draft, or brought back by Backspace. One without stays as written.
          */
         private fun chipsOf(
             entries: List<String>,
@@ -1319,7 +1331,7 @@ class ComposeViewModel
                 entries.flatMap { entry ->
                     parse(entry, whole = true)
                         ?.entries
-                        ?.map { it.toChip().let { chip -> if (addressOnly) chip.copy(name = "") else chip } }
+                        ?.map { it.toChip().let { chip -> if (addressOnly) chip.addressOnly() else chip } }
                         .orEmpty()
                 },
             )
@@ -2143,6 +2155,9 @@ class ComposeViewModel
     }
 
 private fun RecipientEntry.toChip() = RecipientChip(text = text, name = name, email = email, problem = problem)
+
+/** The chip as its bare address (#2273), or unchanged when it has none to show. */
+private fun RecipientChip.addressOnly() = if (email.isBlank()) this else copy(text = email, name = "")
 
 internal fun SendFailure.toComposeError(): ComposeError =
     when (this) {

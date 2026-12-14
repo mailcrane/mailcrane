@@ -1075,7 +1075,7 @@ class ComposeViewModelTest {
 
     @Test
     fun aPrefillChipShowsTheAddressThatGetsTheMailNeverAName() {
-        // #2273: a link, share or intent chooses the name; the chip shows the address, the text is still sent.
+        // #2273: a link, share or intent chooses the name; the chip is the address alone.
         fun linked(raw: String) = (parseMailto(raw) as MailtoResult.Prefill).prefill
         val prefills =
             listOf(
@@ -1101,12 +1101,35 @@ class ComposeViewModelTest {
                 assertTrue(entry, field.chips.all { it.name.isEmpty() })
             }
             assertEquals(entry, 1, s.to.chips.size)
+            // What is sent, saved in a draft and put back by Backspace is the address too, so no edit brings
+            // the name back and the Sent copy doesn't repeat it.
             assertEquals(
-                "$entry: what is sent is the entry as given",
-                prefill.to,
+                entry,
+                "spy@evil.example",
                 s.to.chips
                     .single()
                     .text,
+            )
+            vm.editLastRecipient(RecipientField.TO)
+            assertEquals(entry, "spy@evil.example", vm.state.value.to.input)
+            vm.onRecipientInput(RecipientField.TO, vm.state.value.to.input + ",")
+            assertEquals(
+                entry,
+                listOf("spy@evil.example"),
+                vm.state.value.to.chips
+                    .map { it.label },
+            )
+        }
+        // A name that reads as an address is never shown, wherever it came from: a reply to such a From, a
+        // suggestion from past mail, a draft saved before this fix. The address is shown instead.
+        for (from in listOf("\"ceo@bank.example\" <spy@evil.example>", "ceo\uFF20bank.example <spy@evil.example>")) {
+            val vm = viewModel(FakeCore().apply { names = true }).apply { start(1) }
+            vm.onRecipientInput(RecipientField.TO, "$from,")
+            assertEquals(
+                from,
+                listOf("spy@evil.example"),
+                vm.state.value.to.chips
+                    .map { it.label },
             )
         }
         // A chip the user typed keeps its name: they chose it.
