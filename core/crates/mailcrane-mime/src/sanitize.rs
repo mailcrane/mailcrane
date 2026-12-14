@@ -248,7 +248,8 @@ pub const LINK_TEXT_PARTS: char = '\u{2063}';
 /// Ends [`LinkText::text`] when some of the link's text was not kept
 /// (#2270): a part was cut at [`MAX_LINK_TEXT_CHARS`], or the collector
 /// stopped reading the link's text at its read limit, so a site the text
-/// names may be missing from it. U+2064 INVISIBLE PLUS: an invisible
+/// names may be missing from it; or (#2279) the link holds an image's alt
+/// beside other text, so how the two join on screen isn't known. U+2064 INVISIBLE PLUS: an invisible
 /// character, removed from the text itself, so the sender can't put one in.
 pub const LINK_TEXT_CUT: char = '\u{2064}';
 
@@ -513,6 +514,10 @@ fn collect_links(html: &str) -> Vec<LinkText> {
         /// Every character, invisible ones removed, the same line breaks,
         /// spaces collapsed.
         full: String,
+        /// Chunks of text and alts with something to read, counted to 2.
+        pieces: u8,
+        /// It holds an image's alt with something to read (#2279).
+        has_alt: bool,
     }
     /// What an open `<a>` is.
     #[derive(Clone, Copy, PartialEq, Eq)]
@@ -533,6 +538,64 @@ fn collect_links(html: &str) -> Vec<LinkText> {
     }
     // Only the first part of long text is needed.
     const BUDGET: usize = MAX_LINK_TEXT_CHARS.saturating_mul(8);
+    /// Adds text the reader may see to `link`: a text chunk, or with
+    /// `img` set, the `alt` of an image with those attributes, drawn with
+    /// the image's own style (#2279). One path for both, so they can't
+    /// drift. An alt is its own word: spaces either side, its overrides
+    /// resolved inside it and dropped, so it never completes a host in the
+    /// text beside it or reorders that text (#2279 review).
+    fn add_chunk(
+        seen: &mut visible::Visibility,
+        link: &mut Open,
+        chunk: &str,
+        img: Option<&[(&str, String)]>,
+    ) {
+        if link.pieces < 2
+            && chunk
+                .chars()
+                .any(|c| !c.is_whitespace() && !invisible_in_link_text(c))
+        {
+            link.pieces = link.pieces.saturating_add(1);
+        }
+        let Some(attrs) = img else {
+            if link.seen.len() < BUDGET {
+                seen.push_visible(chunk, &mut link.seen);
+            }
+            add_full(link, chunk);
+            return;
+        };
+        if link.seen.len() < BUDGET {
+            let mut own = String::new();
+            seen.push_visible_in("img", attrs, chunk, &mut own);
+            visible::push_space(&mut link.seen);
+            for c in drawn_order(&own)
+                .chars()
+                .filter(|c| !matches!(c, '\u{202E}' | '\u{202C}'))
+            {
+                if c.is_whitespace() {
+                    visible::push_space(&mut link.seen);
+                } else {
+                    link.seen.push(c);
+                }
+            }
+            visible::push_space(&mut link.seen);
+        }
+        visible::push_space(&mut link.full);
+        add_full(link, chunk);
+        visible::push_space(&mut link.full);
+    }
+    /// Adds `chunk` to the full text, invisible characters removed.
+    fn add_full(link: &mut Open, chunk: &str) {
+        if link.full.len() < BUDGET {
+            for c in chunk.chars().filter(|c| !invisible_in_link_text(*c)) {
+                if space_in_link_text(c) {
+                    visible::push_space(&mut link.full);
+                } else {
+                    link.full.push(c);
+                }
+            }
+        }
+    }
     // The text, and whether it was cut.
     let collapse = |s: &str| -> (String, bool) {
         let kept: String = s.chars().filter(|c| !invisible_in_link_text(*c)).collect();
@@ -571,12 +634,18 @@ fn collect_links(html: &str) -> Vec<LinkText> {
         // At the read limit, a later chunk may have gone unread (#2270
         // review: override pairs fill `seen` and then vanish from the text).
         let unread = link.seen.len() >= BUDGET || link.full.len() >= BUDGET;
+        // An alt is drawn in its own box, which may not be drawn at all
+        // (the image loaded, or `width`/`height` clip it), may be on its
+        // own line, floated, set apart by `hspace`, a margin or a border,
+        // or touching the text: so beside other text, how it joins that
+        // text can't be known. Not checked (#2279 review).
+        let beside_alt = link.has_alt && link.pieces > 1;
         let mut text = if full == visible {
             visible
         } else {
             format!("{visible}{LINK_TEXT_PARTS}{full}")
         };
-        if visible_cut || full_cut || unread {
+        if visible_cut || full_cut || unread || beside_alt {
             text.push(LINK_TEXT_CUT);
         }
         if let Some(slot) = links.get_mut(link.slot) {
@@ -606,18 +675,7 @@ fn collect_links(html: &str) -> Vec<LinkText> {
         let lt = pos.saturating_add(rel);
         if let Some(link) = open.last_mut().filter(|_| past_cap == 0) {
             let chunk = unescape(html.get(pos..lt).unwrap_or_default());
-            if link.seen.len() < BUDGET {
-                seen.push_visible(&chunk, &mut link.seen);
-            }
-            if link.full.len() < BUDGET {
-                for c in chunk.chars().filter(|c| !invisible_in_link_text(*c)) {
-                    if space_in_link_text(c) {
-                        visible::push_space(&mut link.full);
-                    } else {
-                        link.full.push(c);
-                    }
-                }
-            }
+            add_chunk(&mut seen, link, &chunk, None);
         }
         let Some(tag) = parse_tag(html, lt) else {
             // Closing tags aren't parsed as tags (no letter after `<`): skip
@@ -675,6 +733,26 @@ fn collect_links(html: &str) -> Vec<LinkText> {
                 visible::push_break(&mut link.full);
             }
         }
+        // An image's `alt` is drawn in its place when it doesn't load (and
+        // remote images are blocked by default), so it is link text too
+        // (#2279). It is read even when the image may load (remote content
+        // allowed, a `data:` or `cid:` image): a superset, safe because the
+        // alt is its own word and an alt beside text marks the link not
+        // checked (`add_chunk`, `finish`). The first `alt` counts,
+        // as the HTML parser keeps the first of a repeated attribute.
+        if tag.name.eq_ignore_ascii_case("img") {
+            let alt = attrs.iter().find(|(n, _)| *n == "alt").map(|(_, v)| v);
+            if let (Some(link), Some(alt)) = (open.last_mut().filter(|_| past_cap == 0), alt) {
+                // An alt with nothing to read draws an empty box: no word.
+                if alt
+                    .chars()
+                    .any(|c| !c.is_whitespace() && !invisible_in_link_text(c))
+                {
+                    link.has_alt = true;
+                    add_chunk(&mut seen, link, alt, Some(&attrs));
+                }
+            }
+        }
         if is_link {
             let href = attrs.iter().find(|(n, _)| *n == "href").map(|(_, h)| h);
             let kind = match href {
@@ -683,6 +761,8 @@ fn collect_links(html: &str) -> Vec<LinkText> {
                         slot: links.len(),
                         seen: String::new(),
                         full: String::new(),
+                        pieces: 0,
+                        has_alt: false,
                     });
                     links.push(LinkText {
                         href: href.clone(),

@@ -2532,3 +2532,245 @@ fn a_split_off_quote_is_sanitised_on_its_own() -> R {
     }
     Ok(())
 }
+
+// #2279: an image's `alt` inside a link is drawn in the image's place when it
+// doesn't load, so it is link text, read like a text node.
+
+const ALT_SITE: &str = "https://example.com/login";
+
+/// The text of the only link in `html`, sanitised with remote images blocked.
+fn only_link_text(html: &str) -> String {
+    let out = run(html, false);
+    assert_eq!(out.links.len(), 1, "{html}");
+    out.links[0].text.clone()
+}
+
+#[test]
+fn an_image_alt_is_link_text() {
+    let html = format!(
+        "<a href=\"https://example.net/\"><img src=\"https://example.org/x.png\" alt=\"{ALT_SITE}\"></a>"
+    );
+    assert_eq!(only_link_text(&html), ALT_SITE);
+    // Remote images allowed: the same text (the alt shows if loading fails).
+    assert_eq!(run(&html, true).links[0].text, ALT_SITE);
+    assert_eq!(
+        only_link_text("<a href=\"https://acme.example/\"><img alt=\"Acme\"></a>"),
+        "Acme"
+    );
+}
+
+#[test]
+fn text_and_alt_are_read_in_drawn_order() {
+    let cut = mailcrane_mime::LINK_TEXT_CUT;
+    assert_eq!(
+        only_link_text(&format!(
+            "<a href=\"https://example.net/\">Open <img alt=\"{ALT_SITE}\"></a>"
+        )),
+        format!("Open {ALT_SITE}{cut}")
+    );
+    assert_eq!(
+        only_link_text(&format!(
+            "<a href=\"https://example.net/\"><img alt=\"{ALT_SITE}\"> now</a>"
+        )),
+        format!("{ALT_SITE} now{cut}")
+    );
+}
+
+#[test]
+fn an_image_alt_with_a_reference_is_read_unescaped() {
+    assert_eq!(
+        only_link_text(
+            "<a href=\"https://example.net/\"><img alt=\"&#104;ttps&colon;//example.com/login\"></a>"
+        ),
+        ALT_SITE
+    );
+}
+
+#[test]
+fn the_first_of_a_repeated_alt_is_read() {
+    assert_eq!(
+        only_link_text(&format!(
+            "<a href=\"https://example.net/\"><img alt=\"{ALT_SITE}\" alt=\"Acme\"></a>"
+        )),
+        ALT_SITE
+    );
+}
+
+#[test]
+fn an_image_without_alt_adds_nothing() {
+    for img in ["<img>", "<img alt=\"\">", "<img alt=\"  \">"] {
+        let html = format!("<a href=\"https://example.net/\">Go{img}</a>");
+        assert_eq!(only_link_text(&html), "Go", "{img}");
+    }
+}
+
+#[test]
+fn an_alt_hidden_by_the_image_style_is_only_in_the_full_text() {
+    let sep = mailcrane_mime::LINK_TEXT_PARTS;
+    let cut = mailcrane_mime::LINK_TEXT_CUT;
+    for style in ["font-size:0", "color:transparent"] {
+        let html = format!(
+            "<a href=\"https://example.net/\">Go<img style=\"{style}\" alt=\"{ALT_SITE}\"></a>"
+        );
+        assert_eq!(
+            only_link_text(&html),
+            format!("Go{sep}Go {ALT_SITE}{cut}"),
+            "{style}"
+        );
+    }
+    // The image's own style doesn't reach text after it.
+    let html = format!(
+        "<a href=\"https://example.net/\"><img style=\"font-size:0\" alt=\"x\">{ALT_SITE}</a>"
+    );
+    assert_eq!(
+        only_link_text(&html),
+        format!("{ALT_SITE}{sep}x {ALT_SITE}{cut}")
+    );
+    // Removed with its subtree (#1188), as hidden text is: never drawn.
+    for style in ["display:none", "visibility:hidden"] {
+        let html = format!(
+            "<a href=\"https://example.net/\">Go<img style=\"{style}\" alt=\"{ALT_SITE}\"></a>"
+        );
+        let text = only_link_text(&html);
+        let visible = text.split(sep).next().unwrap_or_default();
+        assert!(!visible.contains(ALT_SITE), "{style}: {text}");
+    }
+}
+
+#[test]
+fn an_image_outside_a_link_or_past_the_cap_adds_nothing() {
+    let out = run(
+        &format!("<img alt=\"{ALT_SITE}\"><a href=\"https://example.net/\">Go</a><img alt=\"{ALT_SITE}\">"),
+        false,
+    );
+    assert_eq!(link_pairs(&out), [("https://example.net/", "Go")]);
+    // The 500th link holds a link past the cap: the inner image's alt is
+    // the inner link's own text, so it isn't charged to the outer one.
+    let mut html: String = (1..mailcrane_mime::MAX_LINKS)
+        .map(|i| format!("<a href=\"https://example.org/{i}\">Item {i}</a> "))
+        .collect();
+    html.push_str(&format!(
+        "<a href=\"https://example.net/outer\"><table><tr><td>\
+         <a href=\"https://example.net/inner\"><img alt=\"{ALT_SITE}\"></a>\
+         </td></tr></table>Outer</a>"
+    ));
+    let out = run(&html, false);
+    assert_eq!(out.links.len(), mailcrane_mime::MAX_LINKS);
+    let last = out.links.last().expect("full list");
+    assert_eq!(last.href, "https://example.net/outer");
+    assert!(!last.text.contains(ALT_SITE), "{}", last.text);
+}
+
+#[test]
+fn an_image_alt_goes_to_the_innermost_link() {
+    let out = run(
+        &format!(
+            "<a href=\"https://example.net/x\"><table><tr><td>\
+             <a href=\"https://example.net/y\"><img alt=\"{ALT_SITE}\"></a>\
+             </td></tr></table>Tail</a>"
+        ),
+        false,
+    );
+    let pairs = link_pairs(&out);
+    assert_eq!(pairs.len(), 2, "{pairs:?}");
+    assert!(
+        pairs.contains(&("https://example.net/y", ALT_SITE)),
+        "{pairs:?}"
+    );
+    assert!(
+        pairs.contains(&("https://example.net/x", "Tail")),
+        "{pairs:?}"
+    );
+}
+
+#[test]
+fn many_long_alts_stop_at_the_read_limit() {
+    let cut = mailcrane_mime::LINK_TEXT_CUT;
+    let max = mailcrane_mime::MAX_LINK_TEXT_CHARS;
+    // One alt of 1 MB.
+    let html = format!(
+        "<a href=\"https://example.net/\"><img alt=\"{}\"></a>",
+        "a".repeat(1 << 20)
+    );
+    let text = only_link_text(&html);
+    assert!(text.ends_with(cut), "cut");
+    assert_eq!(text.trim_end_matches(cut).chars().count(), max);
+    // 10,000 images with 100-character alts.
+    let imgs = format!("<img alt=\"{} \">", "b".repeat(100)).repeat(10_000);
+    let text = only_link_text(&format!("<a href=\"https://example.net/\">{imgs}</a>"));
+    assert!(text.ends_with(cut), "cut");
+    assert!(text.trim_end_matches(cut).chars().count() <= max);
+}
+
+mod alt_props {
+    use proptest::prelude::*;
+
+    proptest! {
+        #![proptest_config(ProptestConfig::with_cases(64))]
+        /// #2279: an alt without markup, alone in its link, reads as the
+        /// same text alone would.
+        #[test]
+        fn an_alt_alone_reads_as_the_same_text(alt in "[a-zA-Z0-9 ./:\u{202E}\u{200B}-]{0,60}") {
+            let link = |inner: &str| {
+                let out = super::run(&format!("<a href=\"https://example.net/\">{inner}</a>"), false);
+                out.links.into_iter().map(|l| l.text).collect::<Vec<_>>()
+            };
+            prop_assert_eq!(link(&format!("<img alt=\"{alt}\">")), link(&alt));
+        }
+    }
+}
+
+/// #2279 review: an alt is drawn in its own box, which may not be drawn at
+/// all, may be on its own line, floated or set apart: beside other text in
+/// the link, how they join isn't known, so the text is marked not checked.
+/// Read as its own word, it never completes a host in the text beside it.
+#[test]
+fn an_alt_beside_text_is_its_own_word_and_marked_not_checked() {
+    let cut = mailcrane_mime::LINK_TEXT_CUT;
+    for img in [
+        "<img alt=\"example\">",
+        "<img align=\"left\" alt=\"example\">",
+        "<img style=\"float:left\" alt=\"example\">",
+        "<img style=\"display:block\" alt=\"example\">",
+        "<img hspace=\"8\" alt=\"example\">",
+        "<img src=\"cid:x\" width=\"5\" height=\"5\" alt=\"example\">",
+    ] {
+        let html = format!("<a href=\"https://example.net/\">.com{img}</a>");
+        assert_eq!(only_link_text(&html), format!(".com example{cut}"), "{img}");
+    }
+    // Alone in its link (whitespace aside), it is checked as text is.
+    let text = only_link_text(
+        "<a href=\"https://acme.example/\">\n <img align=\"left\" alt=\"Acme\"> \n</a>",
+    );
+    assert_eq!(text, "Acme");
+    // An alt with nothing to read is no word at all.
+    let text = only_link_text("<a href=\"https://example.net/\">a<img alt=\"&#x202C;\">b</a>");
+    assert_eq!(text, "ab");
+}
+
+/// #2279 review: an alt's overrides are resolved inside its own box; they
+/// neither end an override in the text before it nor reverse the text after.
+#[test]
+fn an_alt_overrides_only_itself() {
+    let text = only_link_text(
+        "<a href=\"https://example.net/\"><img alt=\"&#x202E;nigol/moc.elpmaxe//:sptth\"></a>",
+    );
+    assert_eq!(
+        text.split(mailcrane_mime::LINK_TEXT_PARTS).next(),
+        Some(ALT_SITE)
+    );
+    let text =
+        only_link_text("<a href=\"https://example.net/\">x<img alt=\"&#x202E;y\">moc.elpmaxe</a>");
+    assert!(text.starts_with("x y moc.elpmaxe"), "{text}");
+}
+
+/// #2279 self-review: a negative margin on the image can't pull its alt over
+/// a space, as the sanitiser drops every negative margin (#1013).
+#[test]
+fn a_negative_margin_on_an_image_is_dropped() {
+    let out = run(
+        "<a href=\"https://example.net/\">example <img style=\"margin-left:-0.4em\" alt=\".com\"></a>",
+        false,
+    );
+    assert!(!out.html.contains("-0.4em"), "{}", out.html);
+}

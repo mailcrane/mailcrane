@@ -1252,24 +1252,53 @@ impl Visibility {
         if breaks {
             self.past_first_line = self.stack.len();
         }
-        if VOID.contains(&name.as_str()) {
-            return Opened {
-                breaks,
-                pulls_left: false,
-            };
-        }
         let pulls_left = frame
             .margin_left
             .is_some_and(|m| m.px(self.font_px()) < 0.0);
+        if VOID.contains(&name.as_str()) {
+            return Opened { breaks, pulls_left };
+        }
+        self.set_font_px(&mut frame);
+        self.stack.push(frame);
+        self.drop_leading_space = false;
+        Opened { breaks, pulls_left }
+    }
+
+    /// Sets `frame`'s font size from its own and the top of the stack's.
+    fn set_font_px(&self, frame: &mut Frame) {
         let parent_px = self.stack.last().map_or(DEFAULT_FONT_PX, |f| f.font_px);
         frame.font_px = match frame.font {
             Some(FontSize::Px(p)) => p,
             Some(FontSize::Times(t)) => parent_px * t,
             None => parent_px,
         };
+    }
+
+    /// Appends the part of `text` (already unescaped) a reader can see when
+    /// it is drawn by the void element `name` just opened, with its own
+    /// style: an image's `alt` (#2279). [`Visibility::open`] keeps no frame
+    /// for a void element, so one is pushed for this text and popped after.
+    pub(super) fn push_visible_in(
+        &mut self,
+        name: &str,
+        attrs: &[(&str, String)],
+        text: &str,
+        out: &mut String,
+    ) {
+        let name = name.to_ascii_lowercase();
+        let mut frame = Frame::new(&name, attrs, self.stack.last());
+        self.set_font_px(&mut frame);
         self.stack.push(frame);
-        self.drop_leading_space = false;
-        Opened { breaks, pulls_left }
+        self.push_visible(text, out);
+        let font_px = self.font_px();
+        // Pushing a frame marks nothing, so `past_first_line` is as it was.
+        if let Some(frame) = self.stack.pop() {
+            // It ends here, as `close` ends an element: a negative right
+            // margin pulls what follows over a space.
+            if frame.margin_right.is_some_and(|m| m.px(font_px) < 0.0) {
+                self.drop_leading_space = true;
+            }
+        }
     }
 
     /// A closing tag. Returns whether it ends a line.
