@@ -73,6 +73,10 @@ impl SecretStore for ForeignSecretStore {
     fn delete(&self, key: &SecretKey) -> Result<(), SecretError> {
         Ok(self.0.delete(key.as_str().to_owned())?)
     }
+
+    fn shared(&self) -> Option<Arc<dyn SecretStore>> {
+        Some(Arc::new(ForeignSecretStore(self.0.clone())))
+    }
 }
 
 static SECRET_STORE: RwLock<Option<Arc<dyn SecretStore>>> = RwLock::new(None);
@@ -273,14 +277,19 @@ pub(crate) async fn refresh_oauth_for(
     provider: &mailcrane_core::oauth::OAuthProvider,
     extra_roots: &[Vec<u8>],
 ) {
-    use mailcrane_core::account::credentials::{forget_if_removed, refresh_token};
-    let _ = refresh_token(
+    use mailcrane_core::account::credentials::{
+        forget_if_removed, refresh_token_then, removed_check_at,
+    };
+    // The refresh runs the same check after its save, for when this call is
+    // cancelled while it is out (#1816 review).
+    let _ = refresh_token_then(
         secrets,
         &mailcrane_store::Store::scope_of(db_path),
         account,
         provider,
         extra_roots,
         std::time::Duration::from_secs(20),
+        removed_check_at(db_path, account),
     )
     .await;
     // The store is opened again after the await, so the future stays `Send`.

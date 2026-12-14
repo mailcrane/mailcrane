@@ -418,6 +418,10 @@ async fn update_password_takes_a_token_in_place_of_a_password() {
 struct UnreadableSecrets(MemorySecretStore);
 
 impl SecretStore for UnreadableSecrets {
+    // Not shared: work runs in the caller (#1816).
+    fn shared(&self) -> Option<std::sync::Arc<dyn SecretStore>> {
+        None
+    }
     fn put(
         &self,
         key: &SecretKey,

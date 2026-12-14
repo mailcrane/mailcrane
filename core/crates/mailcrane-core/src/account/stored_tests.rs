@@ -15,6 +15,10 @@ const PASSWORD: &str = "s3cret-value";
 struct Secrets(Mutex<Vec<(String, Vec<u8>)>>);
 
 impl SecretStore for Secrets {
+    // Not shared: work runs in the caller (#1816).
+    fn shared(&self) -> Option<std::sync::Arc<dyn SecretStore>> {
+        None
+    }
     fn put(&self, key: &SecretKey, value: &StoredSecret) -> Result<(), SecretError> {
         let mut all = self.0.lock().expect("lock");
         all.retain(|(k, _)| k != key.as_str());
@@ -198,6 +202,10 @@ fn no_login_without_a_password_or_for_an_unknown_account() {
 struct NoReads;
 
 impl SecretStore for NoReads {
+    // Not shared: work runs in the caller (#1816).
+    fn shared(&self) -> Option<std::sync::Arc<dyn SecretStore>> {
+        None
+    }
     fn put(&self, _: &SecretKey, _: &StoredSecret) -> Result<(), SecretError> {
         panic!("no secret may be written");
     }
@@ -364,6 +372,11 @@ struct RacingSecrets<F: Fn() + Send + Sync> {
 }
 
 impl<F: Fn() + Send + Sync> SecretStore for RacingSecrets<F> {
+    // Not shared: work runs in the caller (#1816).
+    fn shared(&self) -> Option<std::sync::Arc<dyn SecretStore>> {
+        None
+    }
+
     fn put(&self, key: &SecretKey, value: &StoredSecret) -> Result<(), SecretError> {
         *self.puts.lock().expect("lock") += 1;
         self.inner.put(key, value)?;

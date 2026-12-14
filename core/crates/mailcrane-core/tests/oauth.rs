@@ -362,7 +362,7 @@ async fn two_callers_at_once_share_one_refresh_with_rotation() {
         "one refresh, not two"
     );
     let kept = stored(&secrets, 7).expect("still signed in");
-    assert_ne!(kept, r1, "the rotated token is kept");
+    assert!(kept != r1, "the rotated token is kept");
     assert_eq!(cache.cached(DB, 7, 10_000), Some(first));
 }
 
@@ -733,6 +733,10 @@ struct ReadsFailAfter {
 }
 
 impl SecretStore for ReadsFailAfter {
+    // Not shared: work runs in the caller (#1816).
+    fn shared(&self) -> Option<std::sync::Arc<dyn SecretStore>> {
+        None
+    }
     fn put(
         &self,
         key: &SecretKey,
@@ -785,7 +789,11 @@ async fn a_refusal_with_the_store_unreadable_still_asks_to_sign_in() {
     );
 }
 
-/// #1639: a caller cancelled with its refresh out lets the next one refresh.
+/// #1639: a caller cancelled with its refresh out doesn't hold the next one
+/// up. Since #1816 that refresh goes on without it, so the next caller waits
+/// for it and takes its token rather than sending the same refresh token
+/// again (which a rotating provider would refuse). One that never answers
+/// is #1816's `a_cancelled_callers_failed_refresh_lets_the_next_caller_try`.
 #[tokio::test]
 async fn a_cancelled_refresh_lets_the_next_caller_try() {
     let server = FakeTokenEndpoint::start().await.expect("server");
@@ -805,14 +813,20 @@ async fn a_cancelled_refresh_lets_the_next_caller_try() {
         }
         // `first` is dropped here, with its refresh out.
     }
-    let next = tokio::time::timeout(
-        T,
-        cache.access_token(&secrets, DB, 7, &p, 10_000, &roots, T),
-    )
-    .await
-    .expect("not held up by the cancelled one");
+    let next = cache.access_token(&secrets, DB, 7, &p, 10_000, &roots, T);
+    let release = async {
+        let_others_run().await;
+        hold.release();
+    };
+    let (next, ()) = tokio::time::timeout(T, async { tokio::join!(next, release) })
+        .await
+        .expect("not held up by the cancelled one");
     assert!(next.is_ok());
-    hold.release();
+    assert_eq!(
+        server.grants(),
+        ["authorization_code", "refresh_token"],
+        "the next caller took the cancelled one's refresh"
+    );
 }
 
 /// #1639 with #1508: a caller waiting for another's refresh when the account
@@ -866,6 +880,10 @@ struct SignInDuringRead {
 }
 
 impl SecretStore for SignInDuringRead {
+    // Not shared: work runs in the caller (#1816).
+    fn shared(&self) -> Option<std::sync::Arc<dyn SecretStore>> {
+        None
+    }
     fn put(
         &self,
         key: &SecretKey,
@@ -951,6 +969,10 @@ struct PutFailsOnce {
 }
 
 impl SecretStore for PutFailsOnce {
+    // Not shared: work runs in the caller (#1816).
+    fn shared(&self) -> Option<std::sync::Arc<dyn SecretStore>> {
+        None
+    }
     fn put(
         &self,
         key: &SecretKey,
@@ -1107,4 +1129,233 @@ async fn a_refresh_during_a_failed_removal_keeps_the_unsaved_token() {
         .access_token(&secrets, DB, 7, &p, 30_000, &roots, T)
         .await;
     assert!(next.is_ok(), "still signed in: {next:?}");
+}
+
+/// #1816 test A: the caller is cancelled once the provider has answered a
+/// rotating refresh, before it read the answer. The answer is still saved:
+/// the store holds the rotated token, and the next caller gets a token with
+/// no second refresh (a second one would send the taken-back R1 and get
+/// `invalid_grant`, signing the account out).
+#[tokio::test]
+async fn a_caller_cancelled_after_the_provider_answered_keeps_the_rotated_token() {
+    let server = FakeTokenEndpoint::start().await.expect("server");
+    server.rotate_refresh_tokens();
+    let secrets = MemorySecretStore::new();
+    let cache = TokenCache::new();
+    let roots = [server.root_cert_der().to_vec()];
+    let tokens = sign_in(&server).await;
+    let r1 = tokens.refresh_token.clone().expect("refresh token");
+    cache.save(&secrets, DB, 7, &tokens, 0).expect("save");
+    let p = provider(&server);
+    let hold = server.hold_next_refresh();
+    {
+        let first = cache.access_token(&secrets, DB, 7, &p, 10_000, &roots, T);
+        tokio::pin!(first);
+        tokio::select! {
+            _ = &mut first => panic!("the first refresh is held"),
+            () = hold.reached() => {}
+        }
+        // The provider answers (R1 is taken back, R2 issued) while the
+        // caller isn't polled: its timeout fires before it reads the answer.
+        // (Not polled at all, so the test doesn't depend on timing.)
+        hold.release();
+        let_others_run().await;
+        // `first` is dropped here, before it returned.
+    }
+    let next = tokio::time::timeout(
+        T,
+        cache.access_token(&secrets, DB, 7, &p, 10_000, &roots, T),
+    )
+    .await
+    .expect("not held up");
+    assert!(next.is_ok(), "still signed in: {next:?}");
+    let kept = stored(&secrets, 7).expect("a refresh token is kept");
+    assert_ne!(kept, r1, "the rotated R2 is stored");
+    assert_eq!(
+        server.grants(),
+        ["authorization_code", "refresh_token"],
+        "one refresh: the next caller took the answer, no invalid_grant"
+    );
+}
+
+/// #1816 test B: a caller cancelled before its request is sent (here while
+/// it waits for another caller's refresh) leaves everything as it was, and
+/// a later caller refreshes normally.
+#[tokio::test]
+async fn a_caller_cancelled_before_its_request_changes_nothing() {
+    let server = FakeTokenEndpoint::start().await.expect("server");
+    server.rotate_refresh_tokens();
+    let secrets = MemorySecretStore::new();
+    let cache = TokenCache::new();
+    let roots = [server.root_cert_der().to_vec()];
+    cache
+        .save(&secrets, DB, 7, &sign_in(&server).await, 0)
+        .expect("save");
+    let p = provider(&server);
+    let hold = server.hold_next_refresh();
+    let first = cache.access_token(&secrets, DB, 7, &p, 10_000, &roots, T);
+    let cancel_a_waiter = async {
+        hold.reached().await;
+        {
+            let waiter = cache.access_token(&secrets, DB, 7, &p, 10_000, &roots, T);
+            tokio::pin!(waiter);
+            tokio::select! {
+                _ = &mut waiter => panic!("the waiter waits for the first"),
+                () = let_others_run() => {}
+            }
+            // Dropped here, waiting, before it sent anything.
+        }
+        hold.release();
+    };
+    let (first, ()) = tokio::join!(first, cancel_a_waiter);
+    let first = first.expect("the first caller refreshes");
+    let after_first = stored(&secrets, 7).expect("kept");
+    assert_eq!(
+        server.grants(),
+        ["authorization_code", "refresh_token"],
+        "the cancelled waiter sent nothing"
+    );
+    assert_eq!(cache.cached(DB, 7, 10_000), Some(first.clone()));
+    // Much later, past the token's expiry: a normal refresh with what's stored.
+    let later = cache
+        .access_token(&secrets, DB, 7, &p, 100_000, &roots, T)
+        .await
+        .expect("a later caller refreshes");
+    assert_ne!(later, first);
+    assert_ne!(stored(&secrets, 7), Some(after_first), "rotated again");
+    assert_eq!(
+        server.grants(),
+        ["authorization_code", "refresh_token", "refresh_token"]
+    );
+}
+
+/// #1816: a refresh whose caller was cancelled and that then fails (here it
+/// times out) frees the account: its waiters take its answer, not a hang,
+/// and a caller after it asks the provider again.
+#[tokio::test]
+async fn a_cancelled_callers_failed_refresh_lets_the_next_caller_try() {
+    let server = FakeTokenEndpoint::start().await.expect("server");
+    let secrets = MemorySecretStore::new();
+    let cache = TokenCache::new();
+    let roots = [server.root_cert_der().to_vec()];
+    cache
+        .save(&secrets, DB, 7, &sign_in(&server).await, 0)
+        .expect("save");
+    let p = provider(&server);
+    let short = Duration::from_millis(300);
+    // Never released: the provider doesn't answer this one.
+    let hold = server.hold_next_refresh();
+    {
+        let first = cache.access_token(&secrets, DB, 7, &p, 10_000, &roots, short);
+        tokio::select! {
+            _ = first => panic!("the first refresh is held"),
+            () = hold.reached() => {}
+        }
+        // `first` is dropped here, with its refresh out.
+    }
+    let waiter = tokio::time::timeout(
+        T,
+        cache.access_token(&secrets, DB, 7, &p, 10_000, &roots, short),
+    )
+    .await
+    .expect("not held for ever");
+    assert_eq!(
+        waiter,
+        Err(OAuthError::Network),
+        "the spawned refresh's answer"
+    );
+    assert!(stored(&secrets, 7).is_some(), "a timeout signs nobody out");
+    let next = tokio::time::timeout(
+        T,
+        cache.access_token(&secrets, DB, 7, &p, 10_000, &roots, T),
+    )
+    .await
+    .expect("not held up");
+    assert!(next.is_ok(), "the next caller refreshes: {next:?}");
+    hold.release();
+}
+
+/// #1816 with #1508: an account removed while a cancelled caller's refresh
+/// is out keeps nothing: the spawned refresh checks the removal as it saves.
+#[tokio::test]
+async fn a_cancelled_callers_refresh_keeps_nothing_after_removal() {
+    let server = FakeTokenEndpoint::start().await.expect("server");
+    server.rotate_refresh_tokens();
+    let secrets = MemorySecretStore::new();
+    let cache = TokenCache::new();
+    let roots = [server.root_cert_der().to_vec()];
+    cache
+        .save(&secrets, DB, 9, &sign_in(&server).await, 0)
+        .expect("save");
+    let p = provider(&server);
+    let hold = server.hold_next_refresh();
+    {
+        let first = cache.access_token(&secrets, DB, 9, &p, 10_000, &roots, T);
+        tokio::select! {
+            _ = first => panic!("the first refresh is held"),
+            () = hold.reached() => {}
+        }
+        // `first` is dropped here, with its refresh out.
+    }
+    // What removing the account does: the tombstone, then the secrets.
+    cache.remove_account(DB, 9);
+    secrets
+        .delete(&SecretKey::oauth_refresh_token(9))
+        .expect("delete");
+    hold.release();
+    let next = tokio::time::timeout(
+        T,
+        cache.access_token(&secrets, DB, 9, &p, 10_000, &roots, T),
+    )
+    .await
+    .expect("not held up");
+    assert_eq!(next, Err(OAuthError::ReauthRequired));
+    assert!(secrets.keys().is_empty(), "no refresh token survives");
+    assert_eq!(cache.cached(DB, 9, 10_000), None);
+    assert_eq!(server.grants(), ["authorization_code", "refresh_token"]);
+}
+
+/// #1816 review: the app runs each call on a runtime of its own and drops
+/// it when the call returns. A refresh whose caller was cancelled must
+/// still finish and save its rotated token after that runtime is gone.
+#[test]
+fn a_refresh_outlives_its_callers_runtime() {
+    let server_rt = tokio::runtime::Runtime::new().expect("runtime");
+    let server = server_rt
+        .block_on(FakeTokenEndpoint::start())
+        .expect("server");
+    server.rotate_refresh_tokens();
+    let secrets = MemorySecretStore::new();
+    let cache = TokenCache::new();
+    let roots = [server.root_cert_der().to_vec()];
+    let tokens = server_rt.block_on(sign_in(&server));
+    let r1 = tokens.refresh_token.clone().expect("refresh token");
+    cache.save(&secrets, DB, 7, &tokens, 0).expect("save");
+    let p = provider(&server);
+    let hold = server.hold_next_refresh();
+    let call_rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .expect("runtime");
+    call_rt.block_on(async {
+        let first = cache.access_token(&secrets, DB, 7, &p, 10_000, &roots, T);
+        tokio::select! {
+            _ = first => panic!("the first refresh is held"),
+            () = hold.reached() => {}
+        }
+        // `first` is cancelled here, with its refresh out.
+    });
+    drop(call_rt);
+    hold.release();
+    let next = server_rt.block_on(async {
+        tokio::time::timeout(
+            T,
+            cache.access_token(&secrets, DB, 7, &p, 10_000, &roots, T),
+        )
+        .await
+    });
+    assert!(matches!(next, Ok(Ok(_))), "still signed in: {next:?}");
+    let kept = stored(&secrets, 7).expect("a refresh token");
+    assert!(kept != r1, "the rotated token is kept");
+    assert_eq!(server.grants(), ["authorization_code", "refresh_token"]);
 }

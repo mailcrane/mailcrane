@@ -4,7 +4,7 @@
 use crate::error::ImapError;
 use crate::parser::{
     ends_at_line, frame_resume, literal_suffix, parse_response_with, FrameScan, Limits, ParseError,
-    Response,
+    Response, Untagged,
 };
 use std::future::Future;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -63,6 +63,17 @@ pub(crate) struct Connection {
     /// Bytes read from the server so far (#2340): a caller can tell a
     /// server that is slow but still sending from one that went silent.
     received: Arc<AtomicU64>,
+    /// Whose FETCH lines over the line cap the last
+    /// [`Connection::skip_to_tagged`] read past (#1916): the UID at the
+    /// start of each, or `None` where it isn't known. Holds at most
+    /// [`LONG_LINES_KEPT`]; past that, one `None` stands for the rest.
+    long_lines: Vec<Option<u32>>,
+    /// The selected folder's message count as the last response parsed
+    /// left it (#2341 review): set by `EXISTS`, lowered by `EXPUNGE`,
+    /// unknown after a `VANISHED` and after the session leaves the folder.
+    /// An `EXISTS` that only repeats it is no news, so losing it with an
+    /// answer over a limit costs nothing.
+    pub(crate) known_exists: Option<u32>,
     /// Bytes [`Connection::skip_to_tagged`] moved to the front of `buf`,
     /// for the test that keeps the skip linear (#1395 review).
     #[cfg(test)]
@@ -98,6 +109,8 @@ impl Connection {
             next_literal_cap: None,
             chunk: Box::new([0u8; 8192]),
             received: Arc::new(AtomicU64::new(0)),
+            long_lines: Vec::new(),
+            known_exists: None,
             #[cfg(test)]
             skip_moved: 0,
         }
@@ -214,6 +227,9 @@ impl Connection {
                     parse_response_with(self.buf.get(..end).unwrap_or_default(), &self.active)
                         .map_err(map_parse)?;
                 self.buf.drain(..used.min(self.buf.len()));
+                if let Response::Untagged(u) = &response {
+                    self.follow_count(u);
+                }
                 return Ok(response);
             }
             // Fails as soon as the response is known to need more than the
@@ -224,6 +240,24 @@ impl Connection {
                 }
             }
             self.fill().await?;
+        }
+    }
+
+    /// Keeps [`Connection::known_exists`] in step with `u` (#2341 review).
+    fn follow_count(&mut self, u: &Untagged) {
+        match u {
+            Untagged::Exists(n) => self.known_exists = Some(*n),
+            Untagged::Expunge(_) => {
+                self.known_exists = self.known_exists.map(|n| n.saturating_sub(1));
+            }
+            // How many of the UIDs were still in the folder is unknown.
+            // `(EARLIER)` reports ones gone before the count was given.
+            Untagged::Vanished { earlier: false, .. } => self.known_exists = None,
+            // A count that doesn't parse (#1496): the count is unknown.
+            Untagged::Other { name } if name == "EXISTS" || name == "EXPUNGE" => {
+                self.known_exists = None;
+            }
+            _ => {}
         }
     }
 
@@ -275,11 +309,15 @@ impl Connection {
     /// response whose first line is that long and not a FETCH, a malformed
     /// literal or a failed read poisons the connection; a long line after
     /// a literal is read past whatever its response (no news response has
-    /// one). `Ok(true)` means an `EXISTS`, `EXPUNGE` or `VANISHED` was read
-    /// past: news the caller must not lose (#1751 review). Status and tagged lines end at their LF
+    /// one). It returns how much news was read past: 1 for each `EXISTS`
+    /// or `EXPUNGE`, and for a `VANISHED` 1 plus 1 a range, as
+    /// `MAX_COMMAND_ITEMS` counts them (#1751 review, #1915). That news
+    /// is lost, so the caller decides whether the session can go on. Whose
+    /// long FETCH lines were read past is in [`Connection::long_lines`]
+    /// (#1916). Status and tagged lines end at their LF
     /// whatever they end with, as the framer reads them: RFC 9051 §7.1's
     /// `resp-text` has no literal.
-    pub(crate) async fn skip_to_tagged(&mut self, tag: &str) -> Result<bool, ImapError> {
+    pub(crate) async fn skip_to_tagged(&mut self, tag: &str) -> Result<usize, ImapError> {
         let result = self.skip_to_tagged_inner(tag).await;
         self.note(&result);
         // What an over-limit literal left allocated is given back.
@@ -287,8 +325,9 @@ impl Connection {
         result
     }
 
-    async fn skip_to_tagged_inner(&mut self, tag: &str) -> Result<bool, ImapError> {
+    async fn skip_to_tagged_inner(&mut self, tag: &str) -> Result<usize, ImapError> {
         self.scan = FrameScan::default();
+        self.long_lines.clear();
         // Where the unread bytes start in `buf`; the bytes before it are
         // read and dropped together.
         let mut pos = 0usize;
@@ -309,8 +348,9 @@ impl Connection {
         let mut long_response = false;
         // Bytes of the over-long line read so far.
         let mut long_read = 0usize;
-        // Whether a news response was read past.
-        let mut news = false;
+        // How much news was read past.
+        let mut news = 0usize;
+        let known = self.known_exists;
         loop {
             let rest = self.buf.get(pos..).unwrap_or_default();
             if literal > 0 {
@@ -387,7 +427,11 @@ impl Connection {
                     return Err(ImapError::LineTooLong);
                 }
                 // A data line: read past it from its start, its bytes
-                // counted against the budget as they go (#1751).
+                // counted against the budget as they go (#1751). One that
+                // follows a literal belongs to a response whose start was
+                // already read past: whose it is isn't known.
+                let uid = if first { fetch_line_uid(rest) } else { None };
+                self.note_long_line(uid);
                 searched = 0;
                 long_read = 0;
                 long = Some(Vec::new());
@@ -422,7 +466,9 @@ impl Connection {
                     }
                     Some(None) => return Err(ImapError::Protocol),
                     None => {
-                        news |= first && is_news_line(line);
+                        if first {
+                            news = news.saturating_add(news_items(line, known));
+                        }
                         first = true;
                         long_response = false;
                     }
@@ -436,6 +482,24 @@ impl Connection {
                 // again (#1395 review).
                 tokio::task::yield_now().await;
             }
+        }
+    }
+
+    /// Whose FETCH lines over the line cap the last
+    /// [`Connection::skip_to_tagged`] read past, in order (#1916): the UID
+    /// at the start of each line, `None` where it isn't known.
+    pub(crate) fn long_lines(&self) -> &[Option<u32>] {
+        &self.long_lines
+    }
+
+    /// Notes a long FETCH line for [`Connection::long_lines`], keeping at
+    /// most [`LONG_LINES_KEPT`]: each costs at least a line's worth of the
+    /// budget, but the list need not grow with it.
+    fn note_long_line(&mut self, uid: Option<u32>) {
+        if self.long_lines.len() < LONG_LINES_KEPT {
+            self.long_lines.push(uid);
+        } else if let Some(last) = self.long_lines.last_mut() {
+            *last = None;
         }
     }
 
@@ -503,6 +567,110 @@ fn is_fetch_line(line: &[u8]) -> bool {
             .is_some_and(|w| w.eq_ignore_ascii_case(b" FETCH "))
 }
 
+/// How many FETCH lines over the line cap [`Connection::long_lines`] keeps.
+const LONG_LINES_KEPT: usize = 16;
+
+/// How far into a long FETCH line [`fetch_line_uid`] looks for its UID.
+const UID_LOOKAHEAD: usize = 1024;
+
+/// The UID a FETCH line starts with (#1916): `* <n> FETCH (` and then
+/// items, `UID <number>` among them (RFC 9051 §7.5.2). Only the items in
+/// the first [`UID_LOOKAHEAD`] bytes are read, and only while they are
+/// atoms, numbers or lists of them: a string or a literal could hold
+/// anything, `UID 7` included, so the search stops there. `None` if the
+/// UID isn't found that way.
+fn fetch_line_uid(line: &[u8]) -> Option<u32> {
+    let head = line.get(..UID_LOOKAHEAD.min(line.len()))?;
+    let open = head.iter().position(|&b| b == b'(')?;
+    let mut i = open.saturating_add(1);
+    // Nesting inside the item list: an item's own value list is depth 1.
+    let mut depth = 0usize;
+    // Whether the last item name at depth 0 was `UID`.
+    let mut after_uid = false;
+    while let Some(&byte) = head.get(i) {
+        match byte {
+            b' ' => i = i.saturating_add(1),
+            b'(' => {
+                depth = depth.saturating_add(1);
+                after_uid = false;
+                i = i.saturating_add(1);
+            }
+            b')' => {
+                // The item list ends without a UID.
+                depth = depth.checked_sub(1)?;
+                after_uid = false;
+                i = i.saturating_add(1);
+            }
+            b'"' | b'{' | b'\r' | b'\n' => return None,
+            _ => {
+                let len = head
+                    .get(i..)
+                    .unwrap_or_default()
+                    .iter()
+                    .take_while(|&&b| {
+                        !matches!(b, b' ' | b'(' | b')' | b'"' | b'{' | b'\r' | b'\n')
+                    })
+                    .count();
+                let atom = head.get(i..i.saturating_add(len)).unwrap_or_default();
+                // An atom cut off at the end of the head may be longer.
+                if i.saturating_add(len) >= head.len() {
+                    return None;
+                }
+                if depth == 0 {
+                    if after_uid {
+                        if atom.is_empty() || !atom.iter().all(u8::is_ascii_digit) {
+                            return None;
+                        }
+                        return std::str::from_utf8(atom).ok()?.parse().ok();
+                    }
+                    after_uid = atom.eq_ignore_ascii_case(b"UID");
+                }
+                i = i.saturating_add(len);
+            }
+        }
+    }
+    None
+}
+
+/// How much news `line` is, as [`Connection::skip_to_tagged`] counts it:
+/// 0 if it isn't any, 1 for `* <number> EXISTS` or `* <number> EXPUNGE`,
+/// and for `* VANISHED ...` 1 plus 1 a range (#1915).
+fn news_items(line: &[u8], known_exists: Option<u32>) -> usize {
+    if !is_news_line(line) || repeats_count(line, known_exists) {
+        return 0;
+    }
+    let vanished = line
+        .get(2..10)
+        .is_some_and(|w| w.eq_ignore_ascii_case(b"VANISHED"));
+    if vanished {
+        let commas = line.iter().filter(|&&b| b == b',').count();
+        commas.saturating_add(2)
+    } else {
+        1
+    }
+}
+
+/// Whether `line` is `* <known> EXISTS`: the count the session already
+/// has, so no news (#2341 review).
+fn repeats_count(line: &[u8], known_exists: Option<u32>) -> bool {
+    let Some(known) = known_exists else {
+        return false;
+    };
+    let Some(rest) = line.strip_prefix(b"* ") else {
+        return false;
+    };
+    let digits = rest.iter().take_while(|b| b.is_ascii_digit()).count();
+    let (Some(number), Some(word)) = (rest.get(..digits), rest.get(digits..)) else {
+        return false;
+    };
+    let word = word.strip_suffix(b"\r").unwrap_or(word);
+    word.eq_ignore_ascii_case(b" EXISTS")
+        && std::str::from_utf8(number)
+            .ok()
+            .and_then(|n| n.parse::<u32>().ok())
+            == Some(known)
+}
+
 /// Whether `line` is `* <number> EXISTS`, `* <number> EXPUNGE` or
 /// `* VANISHED ...` (RFC 9051 §7.4.1, §7.5.1; RFC 7162 §3.2.10): news the
 /// session must not lose.
@@ -539,5 +707,58 @@ fn map_parse(error: ParseError) -> ImapError {
         ParseError::LineTooLong => ImapError::LineTooLong,
         ParseError::TooLarge => ImapError::ResponseTooLarge,
         ParseError::Incomplete | ParseError::Invalid { .. } => ImapError::Protocol,
+    }
+}
+
+#[cfg(test)]
+mod long_line_tests {
+    use super::{fetch_line_uid, news_items};
+
+    #[test]
+    fn the_uid_of_a_long_fetch_line_is_read_from_its_start() {
+        // #1916: the UID item, wherever it is among the leading atoms,
+        // numbers and lists of them.
+        let cases: [(&[u8], Option<u32>); 9] = [
+            (b"* 3 FETCH (UID 99 FLAGS (a b c", Some(99)),
+            (b"* 3 FETCH (FLAGS (\\Seen) UID 42 ENVELOPE (\"x", Some(42)),
+            (b"* 3 FETCH (X-GM-MSGID 123 uid 7 BODY", Some(7)),
+            // A string or literal could hold anything: the search stops.
+            (b"* 3 FETCH (ENVELOPE (\"UID 5\") UID 6 X", None),
+            (b"* 3 FETCH (BODY[HEADER] {12}", None),
+            // A flag named UID inside FLAGS isn't the item.
+            (b"* 3 FETCH (FLAGS (UID 8) X", None),
+            // The number may go on past what was kept.
+            (b"* 3 FETCH (UID 12", None),
+            (b"* 3 FETCH (UID x1 FLAGS ()", None),
+            (b"* 3 FETCH (FLAGS ()) UID 5", None),
+        ];
+        for (line, want) in cases {
+            assert_eq!(
+                fetch_line_uid(line),
+                want,
+                "{}",
+                String::from_utf8_lossy(line)
+            );
+        }
+    }
+
+    #[test]
+    fn news_is_counted_as_command_items_are() {
+        // #1915.
+        assert_eq!(news_items(b"* 5 EXPUNGE", None), 1);
+        assert_eq!(news_items(b"* 9 EXISTS", None), 1);
+        assert_eq!(news_items(b"* VANISHED 1:3,7,9:12", None), 4);
+        assert_eq!(news_items(b"* vanished (EARLIER) 4", None), 2);
+        assert_eq!(news_items(b"* 5 FETCH (FLAGS ())", None), 0);
+    }
+
+    #[test]
+    fn an_exists_repeating_the_known_count_is_no_news() {
+        // #2341 review.
+        assert_eq!(news_items(b"* 9 EXISTS", Some(9)), 0);
+        assert_eq!(news_items(b"* 9 exists\r", Some(9)), 0);
+        assert_eq!(news_items(b"* 10 EXISTS", Some(9)), 1);
+        assert_eq!(news_items(b"* 9 EXPUNGE", Some(9)), 1);
+        assert_eq!(news_items(b"* 99 EXISTS", Some(9)), 1);
     }
 }

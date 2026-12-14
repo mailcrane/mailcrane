@@ -33,13 +33,25 @@ impl std::fmt::Debug for AccessToken {
     }
 }
 
+/// Stack size of the thread a refresh runs on (#1816), as the FFI's job
+/// threads (#462): a debug build's async frames can be large.
+const REFRESH_STACK_SIZE: usize = 8 * 1024 * 1024;
+
+/// A check a refresh that outlives its caller runs after it saved the
+/// provider's answer (#1816 review), with the store it saved to: whether the
+/// account is gone, having deleted what was saved for it (#1416's
+/// `forget_if_removed`). A caller that is cancelled never runs its own.
+pub type AfterSave = Box<dyn FnOnce(&dyn SecretStore) -> bool + Send>;
+
 /// Access tokens by database and account, in memory only (gone when the
 /// process ends). `scope` is the database's `Store::cache_scope`: account
 /// IDs start at 1 in every database, so two databases (tests running side
 /// by side, profiles) must never share an entry (#434).
 #[derive(Default)]
 pub struct TokenCache {
-    inner: Mutex<Inner>,
+    /// Shared with the refresh threads a call starts ([`TokenCache::handle`]), so
+    /// one still saves its answer after its caller is gone (#1816).
+    inner: Arc<Mutex<Inner>>,
 }
 
 /// What the cache's one lock guards: the tokens and the accounts removed in
@@ -97,8 +109,10 @@ struct Failure {
 /// [`TokenCache::access_token`] at a time (#1639). Released when dropped,
 /// also when the call is cancelled or fails, so a waiter never waits for
 /// ever.
-struct Flight<'a> {
-    cache: &'a TokenCache,
+struct Flight {
+    /// The cache it belongs to: owned, so a refresh thread can hold it
+    /// (#1816).
+    cache: TokenCache,
     key: (String, i64),
     lock: FlightLock,
     /// This caller's number among the lock's arrivals ([`FlightEntry`]).
@@ -106,7 +120,7 @@ struct Flight<'a> {
     guard: Option<tokio::sync::OwnedMutexGuard<Option<Failure>>>,
 }
 
-impl Flight<'_> {
+impl Flight {
     /// Why the refresh this caller waited for failed, if it did and this
     /// caller was already waiting by then.
     fn earlier_failure(&self) -> Option<OAuthError> {
@@ -135,7 +149,7 @@ impl Flight<'_> {
     }
 }
 
-impl Drop for Flight<'_> {
+impl Drop for Flight {
     fn drop(&mut self) {
         // Released first, so the next caller can go on.
         self.guard.take();
@@ -353,6 +367,11 @@ impl TokenCache {
     /// refreshes with the same one would have the second refused, and the
     /// account signed out. Other accounts, and the same account ID in another
     /// database, don't wait.
+    ///
+    /// Once the refresh request is out, it finishes and its answer is saved
+    /// even if this call is cancelled (#1816), for a store that can share
+    /// itself ([`SecretStore::shared`]), on a thread of its own: the provider may
+    /// already have taken the sent token back.
     #[allow(clippy::too_many_arguments)]
     pub async fn access_token(
         &self,
@@ -363,6 +382,36 @@ impl TokenCache {
         now: i64,
         extra_roots: &[Vec<u8>],
         timeout: Duration,
+    ) -> Result<AccessToken, OAuthError> {
+        self.access_token_then(
+            secrets,
+            scope,
+            account,
+            provider,
+            now,
+            extra_roots,
+            timeout,
+            None,
+        )
+        .await
+    }
+
+    /// [`TokenCache::access_token`], and a refresh that runs on a thread of
+    /// its own runs `after_save` once it saved the provider's answer, before
+    /// the waiters see it: `true` (the account is gone) answers
+    /// `ReauthRequired`. A refresh that runs in the caller leaves the check
+    /// to it (#1816 review).
+    #[allow(clippy::too_many_arguments)]
+    pub async fn access_token_then(
+        &self,
+        secrets: &dyn SecretStore,
+        scope: &str,
+        account: i64,
+        provider: &OAuthProvider,
+        now: i64,
+        extra_roots: &[Vec<u8>],
+        timeout: Duration,
+        after_save: Option<AfterSave>,
     ) -> Result<AccessToken, OAuthError> {
         let key = (scope.to_owned(), account);
         if let Some(token) = self.fresh(&key, now) {
@@ -394,6 +443,97 @@ impl TokenCache {
         if let Some(failure) = flight.earlier_failure() {
             return Err(failure);
         }
+        // The read, refresh and save run on a thread of their own, which
+        // holds the flight (#1816): once the provider has answered, a
+        // rotating one has taken back the token sent, so its answer must be
+        // saved even if this caller is cancelled meanwhile (a timeout, a sync
+        // stopped). Not a task on the caller's runtime: the app's are made
+        // per call and dropped with it, which would drop the refresh too (or
+        // leave it parked, holding the flight, #1816 review). The waiters
+        // wait for that thread's flight, and take what it saved or why it
+        // failed. Without an owned store (test stores), it runs here.
+        let Some(shared) = secrets.shared() else {
+            return self
+                .refresh_flown(
+                    &mut flight,
+                    secrets,
+                    scope,
+                    account,
+                    provider,
+                    now,
+                    extra_roots,
+                    timeout,
+                )
+                .await;
+        };
+        let cache = self.handle();
+        let scope = scope.to_owned();
+        let provider = provider.clone();
+        let extra_roots = extra_roots.to_vec();
+        let (answer, answered) = tokio::sync::oneshot::channel();
+        let started = std::thread::Builder::new()
+            .name("mailcrane-oauth".into())
+            .stack_size(REFRESH_STACK_SIZE)
+            .spawn(move || {
+                let mut flight = flight;
+                let Ok(runtime) = tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()
+                else {
+                    // Nothing sent: the flight is released as it's dropped.
+                    return;
+                };
+                let result = runtime.block_on(cache.refresh_flown(
+                    &mut flight,
+                    shared.as_ref(),
+                    &scope,
+                    account,
+                    &provider,
+                    now,
+                    &extra_roots,
+                    timeout,
+                ));
+                // The caller's check after the save (#1416), which it can't
+                // run once cancelled; before the flight is released, so a
+                // waiter never takes a token of an account that is gone.
+                let result = match (result, after_save) {
+                    (Ok(token), Some(gone)) => {
+                        if gone(shared.as_ref()) {
+                            Err(OAuthError::ReauthRequired)
+                        } else {
+                            Ok(token)
+                        }
+                    }
+                    (result, _) => result,
+                };
+                // Released after the save, before the answer goes back.
+                drop(flight);
+                // The caller may be gone; its answer is saved all the same.
+                let _ = answer.send(result);
+            });
+        // A thread that didn't start (nothing sent, the flight released as
+        // the closure is dropped), or that ended without an answer, is a
+        // passing failure.
+        if started.is_err() {
+            return Err(OAuthError::Network);
+        }
+        answered.await.unwrap_or(Err(OAuthError::Network))
+    }
+
+    /// [`TokenCache::refresh_held`], then leaves its answer on `flight` for
+    /// the callers waiting for it.
+    #[allow(clippy::too_many_arguments)]
+    async fn refresh_flown(
+        &self,
+        flight: &mut Flight,
+        secrets: &dyn SecretStore,
+        scope: &str,
+        account: i64,
+        provider: &OAuthProvider,
+        now: i64,
+        extra_roots: &[Vec<u8>],
+        timeout: Duration,
+    ) -> Result<AccessToken, OAuthError> {
         let result = self
             .refresh_held(secrets, scope, account, provider, now, extra_roots, timeout)
             .await;
@@ -563,7 +703,7 @@ impl TokenCache {
     /// account ID in another database doesn't wait. The refresh token is
     /// keyed by account ID alone until #437, so two databases with the same
     /// account ID can still race on it.
-    async fn flight(&self, key: (String, i64)) -> Flight<'_> {
+    async fn flight(&self, key: (String, i64)) -> Flight {
         let (lock, arrival) = {
             let mut inner = self.lock();
             let entry = inner.flights.entry(key.clone()).or_default();
@@ -571,7 +711,7 @@ impl TokenCache {
             (entry.lock.clone(), entry.arrivals)
         };
         let mut flight = Flight {
-            cache: self,
+            cache: self.handle(),
             key,
             lock,
             arrival,
@@ -596,6 +736,14 @@ impl TokenCache {
     /// account was removed).
     pub fn forget(&self, scope: &str, account: i64) {
         self.lock().tokens.remove(&(scope.to_owned(), account));
+    }
+
+    /// Another handle on this cache, sharing its entries: for a refresh
+    /// run on a thread of its own, to outlive its caller (#1816).
+    fn handle(&self) -> TokenCache {
+        TokenCache {
+            inner: Arc::clone(&self.inner),
+        }
     }
 
     fn lock(&self) -> std::sync::MutexGuard<'_, Inner> {
