@@ -246,7 +246,12 @@ class FollowOpenRowTest {
         // #2324 review: the date header is itself the first visible item, scrolled partly off and drawn pinned at
         // the top, over the top of row 1.
         showList()
-        val header = compose.runOnIdle { listState.layoutInfo.visibleItemsInfo.first { it.index == 0 }.size }
+        val header =
+            compose.runOnIdle {
+                listState.layoutInfo.visibleItemsInfo
+                    .first { it.index == 0 }
+                    .size
+            }
         compose.runOnIdle { runBlocking { listState.scrollToItem(0, header / 2) } }
         compose.waitForIdle()
         assertEquals(0, position().first)
