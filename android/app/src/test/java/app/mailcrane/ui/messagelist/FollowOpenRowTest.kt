@@ -13,25 +13,30 @@ import androidx.compose.ui.test.SemanticsNodeInteraction
 import androidx.compose.ui.test.assertIsDisplayed
 import androidx.compose.ui.test.assertIsSelected
 import androidx.compose.ui.test.getUnclippedBoundsInRoot
+import androidx.compose.ui.test.junit4.StateRestorationTester
 import androidx.compose.ui.test.junit4.createAndroidComposeRule
 import androidx.compose.ui.test.onNodeWithContentDescription
+import androidx.compose.ui.test.onNodeWithTag
 import androidx.compose.ui.unit.dp
 import app.mailcrane.core.MessageSummary
 import app.mailcrane.core.Priority
 import app.mailcrane.core.ThreadSummary
 import app.mailcrane.ui.conversation.ConversationContent
+import app.mailcrane.ui.conversation.FOLD_ROW
 import app.mailcrane.ui.folders.markedMessages
 import app.mailcrane.ui.mailLayoutFor
 import app.mailcrane.ui.search.SearchContent
 import app.mailcrane.ui.search.SearchState
 import app.mailcrane.ui.theme.MailcraneTheme
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Rule
 import org.junit.Test
 import org.junit.runner.RunWith
 import org.robolectric.RobolectricTestRunner
 import org.robolectric.annotation.Config
+import kotlinx.coroutines.runBlocking
 import java.time.ZonedDateTime
 
 /**
@@ -270,6 +275,66 @@ class FollowOpenRowTest {
         row(1).assertWhole()
     }
 
+    @Test
+    fun aMessageInsideAFoldShowsTheFold() {
+        // Messages 1 to 20 shown (their headers, as no body is given) fill the screen; 21 to 40 fold into one row.
+        var open by mutableStateOf(setOf(1L))
+        compose.setContent {
+            MailcraneTheme {
+                ConversationContent(
+                    title = "Plans",
+                    messages = messages,
+                    onBack = {},
+                    expanded = (1L..20L).toSet(),
+                    openMessageIds = open,
+                )
+            }
+        }
+        compose.onNodeWithTag(FOLD_ROW).assertDoesNotExist()
+        compose.runOnIdle { open = setOf(30L) }
+        compose.waitForIdle()
+        compose.onNodeWithTag(FOLD_ROW).assertWhole()
+    }
+
+    @Test
+    fun theListFollowsOnlyAMessageItHasntFollowedYet() {
+        assertTrue(followsAgain(setOf(5L), LongArray(0)))
+        assertTrue(followsAgain(setOf(6L), longArrayOf(5)))
+        // The same set again: the list came back, or the row left the list and came back.
+        assertFalse(followsAgain(setOf(5L), longArrayOf(5)))
+        // The reader followed a move (#1025): the copy's id joins the one opened.
+        assertFalse(followsAgain(setOf(9L, 5L), longArrayOf(5)))
+        // One pane: nothing open beside the list.
+        assertFalse(followsAgain(emptySet(), LongArray(0)))
+    }
+
+    @Test
+    fun aRotationKeepsWhereTheUserScrolledTo() {
+        val restoration = StateRestorationTester(compose)
+        restoration.setContent {
+            MailcraneTheme {
+                listState = rememberLazyListState()
+                val layout = mailLayoutFor(LocalConfiguration.current.screenWidthDp.dp)
+                MessageListContent(
+                    state = MessageListState(messages = messages, isLoading = false),
+                    title = "Inbox",
+                    snackbar = SnackbarHostState(),
+                    onRefresh = {},
+                    onLoadMore = {},
+                    listState = listState,
+                    openMessageIds = markedMessages(layout, shown, shown),
+                )
+            }
+        }
+        open(3)
+        compose.runOnIdle { runBlocking { listState.scrollToItem(30) } }
+        compose.waitForIdle()
+        // The list is built again with the open message 3 far above: it stays where it was scrolled to.
+        restoration.emulateSavedInstanceStateRestore()
+        compose.waitForIdle()
+        assertEquals(30, position().first)
+    }
+
     // The decision alone, from the item positions. A 1000 px viewport, rows of 100 px; a pinned header of 40 px.
 
     private fun rows(
@@ -307,9 +372,10 @@ class FollowOpenRowTest {
         assertEquals(RowFollow.By(-30), rowFollow(slots, 3, 3, 0, 1000))
         // Row 4 starts at 110, below the header: it stays.
         assertEquals(RowFollow.Stay, rowFollow(slots, 3, 4, 0, 1000))
-        // Pushed half off by the next header, the pinned one covers less.
-        val pushed = listOf(ListSlot(0, -20, 40)) + rows(3, 10, 10)
+        // Pushed half off by the next header, the pinned one covers only its lower 20 px.
+        val pushed = listOf(ListSlot(0, -20, 40)) + rows(3, 20, 10)
         assertEquals(RowFollow.Stay, rowFollow(pushed, 3, 3, 0, 1000))
+        assertEquals(RowFollow.By(-10), rowFollow(listOf(ListSlot(0, -20, 40)) + rows(3, 10, 10), 3, 3, 0, 1000))
     }
 
     @Test

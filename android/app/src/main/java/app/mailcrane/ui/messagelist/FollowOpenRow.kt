@@ -7,8 +7,11 @@ import androidx.compose.foundation.lazy.LazyListState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberUpdatedState
+import androidx.compose.runtime.saveable.rememberSaveable
+import androidx.compose.runtime.setValue
 import androidx.compose.runtime.snapshotFlow
 import androidx.compose.ui.platform.LocalContext
 import kotlinx.coroutines.flow.first
@@ -80,6 +83,17 @@ internal fun rowFollow(
     return if (px == 0) RowFollow.JumpTo(target) else RowFollow.By(px)
 }
 
+/**
+ * Whether the list follows [open], the open message's ids, given the ids it last followed (#2324 self-review): only
+ * for a message it hasn't followed yet. The same message under another id (the copy the reader shows after a
+ * followed move, #1025, which adds its id to the set) isn't a new one; nor is the same set again once the list
+ * comes back to the screen or its row comes back to the list, so the list stays where the user scrolled it.
+ */
+internal fun followsAgain(
+    open: Set<Long>,
+    followed: LongArray,
+): Boolean = open.isNotEmpty() && followed.none { it in open }
+
 /** Passes at most: a row not laid out takes an estimate or a jump, then one to place it, so this is room to spare. */
 private const val FOLLOW_PASSES = 4
 
@@ -89,7 +103,10 @@ private const val FOLLOW_PASSES = 4
  * if it doesn't already, so a tap on a row on screen leaves the list as it is. [targetIndex] is null when the
  * message isn't in the list (a page not loaded yet, or one opened from elsewhere): then the list stays put.
  * Keyed on the message, not on its index, so rows that arrive or leave don't move the list on their own; but a
- * row that turns up once the list has loaded (a rotation to two panes with a message open) is shown once.
+ * row that turns up once the list has loaded (a rotation to two panes with a message open) is shown once, and
+ * only once ([followsAgain]).
+ * [start] and [end] in [rowFollow] leave out the list's content padding: the space under the last row that keeps it
+ * clear of the compose button (#464) is covered by the button.
  */
 @Composable
 internal fun FollowOpenRow(
@@ -105,9 +122,12 @@ internal fun FollowOpenRow(
         }
     val target by rememberUpdatedState(targetIndex)
     val found = targetIndex != null
+    // Saved, so a rotation or the list coming back doesn't take it back to the open row the user scrolled away from.
+    var followed by rememberSaveable { mutableStateOf(LongArray(0)) }
     // A new open message restarts this, cancelling a scroll still running: holding J, the latest one wins.
     LaunchedEffect(openMessageIds, found) {
-        if (openMessageIds.isEmpty() || !found) return@LaunchedEffect
+        if (!found || !followsAgain(openMessageIds, followed)) return@LaunchedEffect
+        followed = openMessageIds.toLongArray()
         // Not laid out yet on the first frame: wait until it is.
         snapshotFlow { listState.layoutInfo.visibleItemsInfo.isNotEmpty() }.first { it }
         repeat(FOLLOW_PASSES) {
@@ -118,8 +138,8 @@ internal fun FollowOpenRow(
                     info.visibleItemsInfo.map { ListSlot(it.index, it.offset, it.size) },
                     listState.firstVisibleItemIndex,
                     index,
-                    info.viewportStartOffset,
-                    info.viewportEndOffset,
+                    info.viewportStartOffset + info.beforeContentPadding,
+                    info.viewportEndOffset - info.afterContentPadding,
                 )
             when (follow) {
                 RowFollow.Stay -> return@LaunchedEffect
