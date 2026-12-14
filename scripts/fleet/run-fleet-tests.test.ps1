@@ -327,6 +327,97 @@ a step 2") "a blank line in a test's output is kept:`n$($r.Out)"
     Check ($r.Out -notmatch 'took \d+ s, over 600 s') "the default limit is not reached by a short run"
     Check ($noWarn.Out -notmatch '::error title=Fleet script tests::shard') "a shard total under 600 s is no error:`n$($noWarn.Out)"
 
+    # Over-recorded drift (#2346): a record over -DriftFactor times the measured time and over -DriftMinSeconds above
+    # it warns "recorded N s, took M s", naming the file. Real 20 s floor here: 100 against a 2 s test warns, 3 does
+    # not (gap under the floor), 1 is the under-record side (no over-recorded warning).
+    $d = New-Fakes 'overrec' @{
+        'big.test.ps1' = "Start-Sleep -Seconds 2`nexit 0`n"
+        'small.test.ps1' = "Start-Sleep -Seconds 2`nexit 0`n"
+        'low.test.ps1' = "Start-Sleep -Seconds 2`nexit 0`n"
+        'test-times.d/big.test.ps1.json' = '{ "seconds": 100 }'
+        'test-times.d/small.test.ps1.json' = '{ "seconds": 3 }'
+        'test-times.d/low.test.ps1.json' = '{ "seconds": 1 }'
+    }
+    $r = Invoke-Runner $d 30
+    $over = @([regex]::Matches($r.Out, '(?m)^::warning title=Fleet script tests::(\S+) recorded (\d+) s, took (\d+) s.*$') | ForEach-Object { $_.Value })
+    Check ($over.Count -eq 1 -and $over[0] -match 'big\.test\.ps1 recorded 100 s, took \d+ s' -and $over[0] -match 'test-times\.d/big\.test\.ps1\.json') "only the 100 s record against a 2 s test warns, naming the file (got $($over.Count)):`n$($r.Out)"
+    Check ($r.Out -notmatch '(?m)^::warning title=Fleet script tests::\S+ took ') "a record of 1 s against a 2 s test is not the over-recorded case and no under-record warning fires under the floor:`n$($r.Out)"
+
+    # -Record (#2346): each passing test's file gets its measured whole seconds (ceil, at least 1), UTF-8 without BOM.
+    $fail = "Start-Sleep -Seconds 1`nexit 1`n"
+    $d = New-Fakes 'record' @{
+        'a.test.ps1' = "Start-Sleep -Seconds 2`nexit 0`n"
+        'b.test.ps1' = "exit 0`n"
+        'c.test.ps1' = $fail
+        'e.test.ps1' = "Start-Sleep -Seconds 2`nexit 0`n"
+        'f.test.ps1' = "exit 0`n"
+        'g.test.ps1' = "exit 0`n"
+        'h.x.test.ps1' = "exit 0`n"
+        'test-times.d/a.test.ps1.json' = '{ "seconds": 90, "timeoutSeconds": 55, "note": [1, 2] }'
+        'test-times.d/c.test.ps1.json' = '{ "seconds": 7 }'
+        'test-times.d/e.test.ps1.json' = 'not json at all'
+        'test-times.d/f.test.ps1.json' = '[1, 2]'
+    }
+    $times = Join-Path $d 'test-times.d'
+    $before = @(Get-ChildItem -LiteralPath $times -File | ForEach-Object { "$($_.Name)=$([IO.File]::ReadAllText($_.FullName))" })
+    $plain = Invoke-Runner $d 60
+    $after = @(Get-ChildItem -LiteralPath $times -File | ForEach-Object { "$($_.Name)=$([IO.File]::ReadAllText($_.FullName))" })
+    Check (($before -join '|') -ceq ($after -join '|')) 'without -Record no file in the time folder changes'
+    $r = Invoke-Runner $d 60 -Extra '-Record'
+    Check ($r.Code -eq 1) "a failing test still makes the -Record run exit 1 (exit $($r.Code))"
+    function Read-Time([string] $Name) { $p = Join-Path $times "$Name.json"; if (Test-Path -LiteralPath $p) { [IO.File]::ReadAllText($p) } else { $null } }
+    $a = ConvertFrom-Json (Read-Time 'a.test.ps1')
+    Check ($a.seconds -ge 2 -and $a.seconds -le 8) "a 2 s test records 2 to 8 whole seconds (got $($a.seconds))"
+    Check ($a.timeoutSeconds -eq 55 -and (@($a.note) -join ',') -ceq '1,2') 'timeoutSeconds and unknown keys are kept'
+    $b = ConvertFrom-Json (Read-Time 'b.test.ps1')
+    Check ($b.seconds -ge 1 -and $b.seconds -le 5) "a test with no file gets one, at least 1 (got $($b.seconds))"
+    Check ((Read-Time 'c.test.ps1') -ceq '{ "seconds": 7 }') 'a failed test file is left untouched'
+    $e = ConvertFrom-Json (Read-Time 'e.test.ps1')
+    Check ($e.seconds -ge 2 -and $e.seconds -le 8 -and @($e.PSObject.Properties).Count -eq 1) 'a bad time file is overwritten with a fresh object'
+    $f = ConvertFrom-Json (Read-Time 'f.test.ps1')
+    Check ($f.seconds -ge 1 -and $f.seconds -le 5) 'a non-object time file is overwritten'
+    Check ($null -ne (Read-Time 'h.x.test.ps1') -and $null -eq (Read-Time 'h.test.ps1')) 'a name with dots is written under its exact name'
+    $bytes = [IO.File]::ReadAllBytes((Join-Path $times 'b.test.ps1.json'))
+    Check ($bytes.Count -gt 3 -and -not ($bytes[0] -eq 0xEF -and $bytes[1] -eq 0xBB)) 'the time file has no BOM'
+    Check ((Read-Time 'b.test.ps1') -match '^\{ "seconds": \d+ \}\s*$') 'a new file is { "seconds": N }'
+    Check (@(Get-ChildItem -LiteralPath $times -File | Where-Object { $_.Name -notlike '*.json' }).Count -eq 0) 'no temp file is left behind'
+    Check ($r.Out -match 'recorded' -and $r.Out -match 'this machine') "the output says the values are from this machine:`n$($r.Out)"
+    $again = Invoke-Runner $d 60 -Extra '-Record'
+    Check ((@(Get-ChildItem -LiteralPath $times -File | ForEach-Object { $_.Name }) -join ',') -ceq 'a.test.ps1.json,b.test.ps1.json,c.test.ps1.json,e.test.ps1.json,f.test.ps1.json,g.test.ps1.json,h.x.test.ps1.json') 'a second run adds no stray files'
+
+    # Sharded: only that shard's tests are written.
+    $d = New-Fakes 'recshard' @{
+        'p.test.ps1' = "exit 0`n"
+        'q.test.ps1' = "exit 0`n"
+        'test-times.d/p.test.ps1.json' = '{ "seconds": 50 }'
+        'test-times.d/q.test.ps1.json' = '{ "seconds": 40 }'
+    }
+    $r = Invoke-Runner $d 60 -Shard 1 -Shards 2 -Extra '-Record'
+    $tp = ConvertFrom-Json (Get-Content -LiteralPath (Join-Path $d 'test-times.d/p.test.ps1.json') -Raw)
+    $tq = (Get-Content -LiteralPath (Join-Path $d 'test-times.d/q.test.ps1.json') -Raw)
+    Check ($r.Code -eq 0 -and $tp.seconds -le 5 -and $tq -match '"seconds": 40') "-Record with -Shard 1 -Shards 2 writes only shard 1's test (p: $($tp.seconds); q: $tq)"
+
+    # A read-only file: a warning, the other tests are still written, the run still passes.
+    $d = New-Fakes 'recro' @{
+        'm.test.ps1' = "exit 0`n"
+        'n.test.ps1' = "exit 0`n"
+        'test-times.d/m.test.ps1.json' = '{ "seconds": 50 }'
+        'test-times.d/n.test.ps1.json' = '{ "seconds": 50 }'
+    }
+    $mf = Join-Path $d 'test-times.d/m.test.ps1.json'
+    Set-ItemProperty -LiteralPath $mf -Name IsReadOnly -Value $true
+    $r = Invoke-Runner $d 60 -Extra '-Record'
+    Set-ItemProperty -LiteralPath $mf -Name IsReadOnly -Value $false
+    $tn = ConvertFrom-Json (Get-Content -LiteralPath (Join-Path $d 'test-times.d/n.test.ps1.json') -Raw)
+    Check ($r.Code -eq 0 -and $r.Out -match '::warning[^\r\n]*m\.test\.ps1[^\r\n]*(write|record)' -and $tn.seconds -le 5 -and (Get-Content -LiteralPath $mf -Raw) -match '50') "a read-only time file warns, the rest are written and the run passes (exit $($r.Code)):`n$($r.Out)"
+    Check (@(Get-ChildItem -LiteralPath (Join-Path $d 'test-times.d') -File | Where-Object { $_.Name -notlike '*.json' }).Count -eq 0) 'a failed write leaves no temp file'
+
+    # Nothing runs under -PlanOnly or -CheckTimes: an error, exit 1, nothing written.
+    foreach ($mode in '-PlanOnly', '-CheckTimes') {
+        $r = Invoke-Runner $d 60 -Extra '-Record', $mode
+        Check ($r.Code -eq 1 -and $r.Out -match '::error title=Fleet script tests::[^\r\n]*nothing') "-Record $mode is an error saying nothing ran (exit $($r.Code)):`n$($r.Out)"
+    }
+
     # The real folder with its real time files: every shard planned inside the run's deadline minus a 180 s margin
     # (70% of the 600 s a shard may take, #2305; the run's deadline, ci.yml's -DeadlineSeconds, is 780 s), and together exactly the folder's
     # test files, each once.
