@@ -868,6 +868,8 @@ struct Responder {
     bad: std::collections::HashSet<u32>,
     /// Every request for two or more UIDs is answered over the limit.
     multi_bad: bool,
+    /// A count every answer repeats as `* n EXISTS`, SELECT's included.
+    exists: Option<u32>,
     commands: Arc<AtomicUsize>,
 }
 
@@ -877,12 +879,21 @@ impl Responder {
     }
 
     fn session_with(bad: &[u32], multi_bad: bool) -> (Session, Arc<AtomicUsize>) {
+        Self::session_counting(bad, multi_bad, None)
+    }
+
+    fn session_counting(
+        bad: &[u32],
+        multi_bad: bool,
+        exists: Option<u32>,
+    ) -> (Session, Arc<AtomicUsize>) {
         let commands = Arc::new(AtomicUsize::new(0));
         let responder = Self {
             out: VecDeque::new(),
             line: Vec::new(),
             bad: bad.iter().copied().collect(),
             multi_bad,
+            exists,
             commands: Arc::clone(&commands),
         };
         let limits = Limits {
@@ -904,6 +915,12 @@ impl Responder {
         let mut words = command.split(' ');
         let tag = words.next().unwrap_or_default().to_owned();
         let mut reply = String::new();
+        if let Some(n) = self.exists {
+            reply.push_str(&format!("* {n} EXISTS\r\n"));
+            if command.contains(" SELECT ") {
+                reply.push_str("* OK [UIDVALIDITY 1] ok\r\n* OK [UIDNEXT 51] ok\r\n");
+            }
+        }
         if let (Some("UID"), Some("FETCH"), Some(set)) = (words.next(), words.next(), words.next())
         {
             let asked: Vec<u32> = set
@@ -992,6 +1009,75 @@ async fn a_batch_with_a_few_messages_over_the_limit_fetches_the_rest() {
 }
 
 #[tokio::test]
+async fn an_exists_repeating_the_count_with_each_answer_over_the_limit_keeps_the_batch() {
+    // #2341 review: a server that repeats `* 50 EXISTS` with every answer
+    // lost nothing when an answer goes over the limit, so halving goes on
+    // and the healthy messages are still fetched, without poisoning.
+    let bad = [5, 17, 30, 44];
+    let (mut session, _) = Responder::session_counting(&bad, false, Some(50));
+    session.select("INBOX").await.expect("selected");
+    let uids: Vec<u32> = (1..=50).collect();
+    let got = session.uid_fetch_headers(&uids).await.expect("fetched");
+    let mut fetched: Vec<u32> = got.messages.iter().filter_map(|m| m.uid).collect();
+    fetched.sort_unstable();
+    let healthy: Vec<u32> = uids.iter().copied().filter(|u| !bad.contains(u)).collect();
+    assert_eq!(fetched, healthy);
+    assert!(!session.is_poisoned());
+    session.noop().await.expect("the next command runs");
+}
+
+#[tokio::test]
+async fn a_new_count_lost_with_an_answer_over_the_limit_still_poisons() {
+    // #2341 review: a count other than the known one is news.
+    let limits = Limits {
+        max_literal: 1024,
+        ..Limits::default()
+    };
+    let (mut session, _) = Script::new()
+        .text("* 9 EXISTS\r\n* OK [UIDVALIDITY 1] ok\r\n* OK [UIDNEXT 10] ok\r\n")
+        .text("A0001 OK selected\r\n")
+        .text("* 9 EXISTS\r\n")
+        .literal(1, "BODY[]", 4096)
+        .text("* 10 EXISTS\r\n")
+        .text("A0002 OK done\r\n")
+        .session_with(limits);
+    session.select("INBOX").await.expect("selected");
+    let result = session.uid_fetch_body(1).await;
+    assert!(
+        matches!(result, Err(ImapError::ResponseTooLarge)),
+        "{result:?}"
+    );
+    assert!(session.is_poisoned());
+}
+
+#[tokio::test]
+async fn a_count_that_does_not_parse_leaves_the_count_unknown() {
+    // #2341 review: after `* 0 EXPUNGE` the count is unknown, so a lost
+    // `* 9 EXISTS` may be news and still poisons.
+    let limits = Limits {
+        max_literal: 1024,
+        ..Limits::default()
+    };
+    let (mut session, _) = Script::new()
+        .text("* 9 EXISTS\r\n* OK [UIDVALIDITY 1] ok\r\n* OK [UIDNEXT 10] ok\r\n")
+        .text("A0001 OK selected\r\n")
+        .text("* 0 EXPUNGE\r\n")
+        .text("A0002 OK done\r\n")
+        .text("* 9 EXISTS\r\n")
+        .literal(1, "BODY[]", 4096)
+        .text("A0003 OK done\r\n")
+        .session_with(limits);
+    session.select("INBOX").await.expect("selected");
+    session.noop().await.expect("noop");
+    let result = session.uid_fetch_body(1).await;
+    assert!(
+        matches!(result, Err(ImapError::ResponseTooLarge)),
+        "{result:?}"
+    );
+    assert!(session.is_poisoned());
+}
+
+#[tokio::test]
 async fn a_server_that_answers_every_header_batch_over_the_limit_still_costs_a_few_commands() {
     // #1913: resetting the count on an answer that is read must not let a
     // server that never answers within the limit cost one command a UID.
@@ -1072,9 +1158,11 @@ async fn a_long_line_for_another_message_does_not_skip_the_one_asked_for() {
 }
 
 #[tokio::test]
-async fn a_long_line_for_another_message_each_time_skips_after_one_retry() {
+async fn a_long_line_for_another_message_each_time_fails_after_one_retry() {
     // #1916: the retry is once; a server that pushes the same long line on
-    // every answer still costs two commands, and UID 7 is skipped.
+    // every answer still costs two commands. UID 7 is not skipped for
+    // another message's line (#2341 review): the call fails, and the sync
+    // asks for it again later.
     let (mut session, _) = Script::new()
         .text(&long_flags_for_uid_99())
         .text("A0001 OK done\r\n")
@@ -1082,9 +1170,8 @@ async fn a_long_line_for_another_message_each_time_skips_after_one_retry() {
         .text("A0002 OK done\r\n")
         .text("A0003 OK done\r\n")
         .session();
-    let got = session.uid_fetch_headers(&[7]).await.expect("fetched");
-    assert!(got.messages.is_empty());
-    assert_eq!(got.skipped, [Some(7)]);
+    let result = session.uid_fetch_headers(&[7]).await;
+    assert!(matches!(result, Err(ImapError::LineTooLong)), "{result:?}");
     assert!(!session.is_poisoned());
     session.noop().await.expect("the next command runs");
 }

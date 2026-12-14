@@ -4,7 +4,7 @@
 use crate::error::ImapError;
 use crate::parser::{
     ends_at_line, frame_resume, literal_suffix, parse_response_with, FrameScan, Limits, ParseError,
-    Response,
+    Response, Untagged,
 };
 use std::future::Future;
 use std::time::Duration;
@@ -63,6 +63,12 @@ pub(crate) struct Connection {
     /// start of each, or `None` where it isn't known. Holds at most
     /// [`LONG_LINES_KEPT`]; past that, one `None` stands for the rest.
     long_lines: Vec<Option<u32>>,
+    /// The selected folder's message count as the last response parsed
+    /// left it (#2341 review): set by `EXISTS`, lowered by `EXPUNGE`,
+    /// unknown after a `VANISHED` and after the session leaves the folder.
+    /// An `EXISTS` that only repeats it is no news, so losing it with an
+    /// answer over a limit costs nothing.
+    pub(crate) known_exists: Option<u32>,
     /// Bytes [`Connection::skip_to_tagged`] moved to the front of `buf`,
     /// for the test that keeps the skip linear (#1395 review).
     #[cfg(test)]
@@ -98,6 +104,7 @@ impl Connection {
             next_literal_cap: None,
             chunk: Box::new([0u8; 8192]),
             long_lines: Vec::new(),
+            known_exists: None,
             #[cfg(test)]
             skip_moved: 0,
         }
@@ -209,6 +216,9 @@ impl Connection {
                     parse_response_with(self.buf.get(..end).unwrap_or_default(), &self.active)
                         .map_err(map_parse)?;
                 self.buf.drain(..used.min(self.buf.len()));
+                if let Response::Untagged(u) = &response {
+                    self.follow_count(u);
+                }
                 return Ok(response);
             }
             // Fails as soon as the response is known to need more than the
@@ -219,6 +229,24 @@ impl Connection {
                 }
             }
             self.fill().await?;
+        }
+    }
+
+    /// Keeps [`Connection::known_exists`] in step with `u` (#2341 review).
+    fn follow_count(&mut self, u: &Untagged) {
+        match u {
+            Untagged::Exists(n) => self.known_exists = Some(*n),
+            Untagged::Expunge(_) => {
+                self.known_exists = self.known_exists.map(|n| n.saturating_sub(1));
+            }
+            // How many of the UIDs were still in the folder is unknown.
+            // `(EARLIER)` reports ones gone before the count was given.
+            Untagged::Vanished { earlier: false, .. } => self.known_exists = None,
+            // A count that doesn't parse (#1496): the count is unknown.
+            Untagged::Other { name } if name == "EXISTS" || name == "EXPUNGE" => {
+                self.known_exists = None;
+            }
+            _ => {}
         }
     }
 
@@ -309,6 +337,7 @@ impl Connection {
         let mut long_read = 0usize;
         // How much news was read past.
         let mut news = 0usize;
+        let known = self.known_exists;
         loop {
             let rest = self.buf.get(pos..).unwrap_or_default();
             if literal > 0 {
@@ -425,7 +454,7 @@ impl Connection {
                     Some(None) => return Err(ImapError::Protocol),
                     None => {
                         if first {
-                            news = news.saturating_add(news_items(line));
+                            news = news.saturating_add(news_items(line, known));
                         }
                         first = true;
                         long_response = false;
@@ -593,8 +622,8 @@ fn fetch_line_uid(line: &[u8]) -> Option<u32> {
 /// How much news `line` is, as [`Connection::skip_to_tagged`] counts it:
 /// 0 if it isn't any, 1 for `* <number> EXISTS` or `* <number> EXPUNGE`,
 /// and for `* VANISHED ...` 1 plus 1 a range (#1915).
-fn news_items(line: &[u8]) -> usize {
-    if !is_news_line(line) {
+fn news_items(line: &[u8], known_exists: Option<u32>) -> usize {
+    if !is_news_line(line) || repeats_count(line, known_exists) {
         return 0;
     }
     let vanished = line
@@ -606,6 +635,27 @@ fn news_items(line: &[u8]) -> usize {
     } else {
         1
     }
+}
+
+/// Whether `line` is `* <known> EXISTS`: the count the session already
+/// has, so no news (#2341 review).
+fn repeats_count(line: &[u8], known_exists: Option<u32>) -> bool {
+    let Some(known) = known_exists else {
+        return false;
+    };
+    let Some(rest) = line.strip_prefix(b"* ") else {
+        return false;
+    };
+    let digits = rest.iter().take_while(|b| b.is_ascii_digit()).count();
+    let (Some(number), Some(word)) = (rest.get(..digits), rest.get(digits..)) else {
+        return false;
+    };
+    let word = word.strip_suffix(b"\r").unwrap_or(word);
+    word.eq_ignore_ascii_case(b" EXISTS")
+        && std::str::from_utf8(number)
+            .ok()
+            .and_then(|n| n.parse::<u32>().ok())
+            == Some(known)
 }
 
 /// Whether `line` is `* <number> EXISTS`, `* <number> EXPUNGE` or
@@ -682,10 +732,20 @@ mod long_line_tests {
     #[test]
     fn news_is_counted_as_command_items_are() {
         // #1915.
-        assert_eq!(news_items(b"* 5 EXPUNGE"), 1);
-        assert_eq!(news_items(b"* 9 EXISTS"), 1);
-        assert_eq!(news_items(b"* VANISHED 1:3,7,9:12"), 4);
-        assert_eq!(news_items(b"* vanished (EARLIER) 4"), 2);
-        assert_eq!(news_items(b"* 5 FETCH (FLAGS ())"), 0);
+        assert_eq!(news_items(b"* 5 EXPUNGE", None), 1);
+        assert_eq!(news_items(b"* 9 EXISTS", None), 1);
+        assert_eq!(news_items(b"* VANISHED 1:3,7,9:12", None), 4);
+        assert_eq!(news_items(b"* vanished (EARLIER) 4", None), 2);
+        assert_eq!(news_items(b"* 5 FETCH (FLAGS ())", None), 0);
+    }
+
+    #[test]
+    fn an_exists_repeating_the_known_count_is_no_news() {
+        // #2341 review.
+        assert_eq!(news_items(b"* 9 EXISTS", Some(9)), 0);
+        assert_eq!(news_items(b"* 9 exists\r", Some(9)), 0);
+        assert_eq!(news_items(b"* 10 EXISTS", Some(9)), 1);
+        assert_eq!(news_items(b"* 9 EXPUNGE", Some(9)), 1);
+        assert_eq!(news_items(b"* 99 EXISTS", Some(9)), 1);
     }
 }

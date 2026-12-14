@@ -295,6 +295,9 @@ impl Session {
         expect_ok(&done).map_err(|e| (e, refused_for_now(&done)))?;
         let info = select_info(&done.untagged).map_err(|e| (e, false))?;
         self.selected = Some((raw_name.to_owned(), info));
+        // The count is this folder's, from after any `[CLOSED]`: never the
+        // old folder's, sent before it (#2341 review).
+        self.conn.known_exists = info.exists_known.then_some(info.exists);
         Ok(info)
     }
 
@@ -745,7 +748,8 @@ impl Session {
     /// past messages it never read. A long FETCH line for none of the UIDs asked
     /// for, such as a flag change for another message pushed during the
     /// command, doesn't blame the batch: it is asked for once more as it is
-    /// (#1916).
+    /// (#1916), and if that answer has one too, the call fails rather than
+    /// skip healthy messages (#2341 review).
     pub async fn uid_fetch_headers(&mut self, uids: &[u32]) -> Result<FetchedHeaders, ImapError> {
         let mut out = FetchedHeaders::default();
         // Halves still to fetch, the next one last: kept in the order asked.
@@ -778,15 +782,19 @@ impl Session {
                 {
                     over_limit = over_limit.saturating_add(1);
                     over_limit_total = over_limit_total.saturating_add(1);
-                    if !retried
-                        && matches!(e, ImapError::LineTooLong)
-                        && self.long_lines_elsewhere(part)
-                    {
+                    let elsewhere =
+                        matches!(e, ImapError::LineTooLong) && self.long_lines_elsewhere(part);
+                    if elsewhere && !retried {
                         tracing::warn!(
                             batch = part.len(),
                             "a long line for another message; asking again"
                         );
                         pending.push((part, true));
+                    } else if elsewhere {
+                        // Again another message's: halving would skip
+                        // healthy messages for it (#2341 review). The call
+                        // fails, so the sync asks for the batch again later.
+                        return Err(e);
                     } else if let [only] = part {
                         tracing::warn!(
                             uid = only,
