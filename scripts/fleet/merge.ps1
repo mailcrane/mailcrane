@@ -341,6 +341,25 @@ if ($LASTEXITCODE -ne 0) {
     else { Exit-Error "gh pr merge failed for #${Pr}: $why" }
 }
 
+# #2300: -AllowWorkflow did something only when the PR changes website.yml: then the merge leaves a signed
+# comment (the retro and daily report count them), once per ref. Posted as soon as `gh pr merge` has succeeded,
+# before the state read below can fail (a rerun is refused once the PR is merged), so a refused or failed merge
+# posts nothing. If the comment fails the merge stands and the loud line says the record is missing.
+if ($AllowWorkflow -and $website -and ($files -ccontains '.github/workflows/website.yml')) {
+    $recordBody = Format-AllowWorkflowRecord 'mailbot.lead' $AskedBy $Ref
+    $cRaw = Invoke-Gh @('pr', 'view', "$Pr", '--repo', $Repo, '--json', 'comments')
+    $known = @()
+    if ($cRaw) { try { $known = @(($cRaw | ConvertFrom-Json).comments) } catch { $known = @() } }
+    if (Test-AllowWorkflowRecorded $known $me.Trim() $AskedBy $Ref) {
+        Write-Output "merge: -AllowWorkflow is already recorded on #$Pr (ref $Ref)."
+    } else {
+        # -Once: a retry after a 5xx could post it twice (gh-call.ps1).
+        $posted = Invoke-GhCall $gh @('pr', 'comment', "$Pr", '--repo', $Repo, '--body', $recordBody) -Write -Once
+        if ($null -eq $posted) { Write-Output "merge: WARNING: #$Pr merged with -AllowWorkflow but the record comment could not be posted; post it by hand: $recordBody" }
+        else { Write-Output "merge: recorded -AllowWorkflow on #$Pr (asked by $AskedBy, ref $Ref)." }
+    }
+}
+
 # What GitHub says now (rule 46).
 $stateQuery = 'query($o: String!, $n: String!, $p: Int!) { repository(owner: $o, name: $n) { pullRequest(number: $p) { state headRefOid mergeQueueEntry { state position } autoMergeRequest { enabledAt } } } }'
 $now = Invoke-Gh @('api', 'graphql', '-f', "query=$stateQuery", '-f', "o=$owner", '-f', "n=$name", '-F', "p=$Pr",
@@ -361,22 +380,4 @@ if ($s.state -eq 'MERGED') {
     Exit-Error "#$Pr is $($s.state.ToLowerInvariant()), not in the queue and without auto-merge: the request didn't take."
 }
 
-# #2300: -AllowWorkflow did something only when the PR changes website.yml: then the merge leaves a signed
-# comment (the retro and daily report count them), once per ref. Posted last, after the state above was read,
-# so a refused or failed merge posts nothing. The PR is closed by now; if the comment fails the merge stands
-# and the loud line says the record is missing. Like qa-pass's, the count reads the newest comments only.
-if ($AllowWorkflow -and $website -and ($files -ccontains '.github/workflows/website.yml')) {
-    $recordBody = Format-AllowWorkflowRecord 'mailbot.lead' $AskedBy $Ref
-    $cRaw = Invoke-Gh @('pr', 'view', "$Pr", '--repo', $Repo, '--json', 'comments')
-    $known = @()
-    if ($cRaw) { try { $known = @(($cRaw | ConvertFrom-Json).comments) } catch { $known = @() } }
-    if (Test-AllowWorkflowRecorded $known $me.Trim() $AskedBy $Ref) {
-        Write-Output "merge: -AllowWorkflow is already recorded on #$Pr (ref $Ref)."
-    } else {
-        # -Once: a retry after a 5xx could post it twice (gh-call.ps1).
-        $posted = Invoke-GhCall $gh @('pr', 'comment', "$Pr", '--repo', $Repo, '--body', $recordBody) -Write -Once
-        if ($null -eq $posted) { Write-Output "merge: WARNING: #$Pr merged with -AllowWorkflow but the record comment could not be posted; post it by hand: $recordBody" }
-        else { Write-Output "merge: recorded -AllowWorkflow on #$Pr (asked by $AskedBy, ref $Ref)." }
-    }
-}
 exit 0

@@ -747,7 +747,8 @@ Remove-Item Env:MAILCRANE_START_FREE_MB
 [IO.File]::WriteAllText((Join-Path $tmp 'afile'), 'x')
 Check (-not (Add-StartForceLog @('dev1') 3000 (Join-Path $tmp 'afile\sub\f.log'))) 'a log that cannot be written is no failure'
 $sfSrc = Get-Content -Raw -LiteralPath (Join-Path $PSScriptRoot 'start-fleet.ps1')
-Check ($sfSrc -match 'if \(\$Force -and -not \$Restart\) \{ \[void\]\(Add-StartForceLog \$Seats\) \}') '-Restart never logs: the call is under -Force and not -Restart'
+Check ($sfSrc -match 'if \(\$Force -and -not \$Restart\) \{ \[void\]\(Add-StartForceLog \$Seats \$startFreeMB\) \}') '-Restart never logs: the call is under -Force and not -Restart'
+Check ($sfSrc.IndexOf('Add-StartForceLog $Seats $startFreeMB') -gt $sfSrc.IndexOf('if ($DryRun) {' + [Environment]::NewLine + '    switch ($hookState)')) 'the line is written after the dry run has exited, so -DryRun -Force logs nothing'
 # The memory is read again before each seat, not once for the whole start: the gate sits in the seat loop.
 $src = Get-Content -Raw (Join-Path $PSScriptRoot 'start-fleet.ps1')
 Check ($src -match '(?s)foreach \(\$seat in \$Seats\) \{\s*\r?\n\s*# Memory again before each seat.*?Get-MemoryRefusal.*?Start-Process powershell') 'the memory gate runs before each seat starts'

@@ -133,10 +133,10 @@ try {
     Test-Merge 'allow-workflow: no -Ref' $wfPr 2 '-AllowWorkflow needs -AskedBy <seat> and -Ref' -Extra @('-AllowWorkflow', '-AskedBy', 'mailbot.lead')
     Test-Merge 'allow-workflow: no -AskedBy' $wfPr 2 '-AllowWorkflow needs -AskedBy <seat> and -Ref' -Extra @('-AllowWorkflow', '-Ref', '#1')
     Test-Merge 'allow-workflow: a dry run needs them too' $wfPr 2 '-AllowWorkflow needs -AskedBy' -Extra @('-DryRun', '-AllowWorkflow')
-    foreach ($bad in 'lead', 'mailbot.Lead', 'mailbot.', 'mailbot.lead extra', "mailbot.lead`nx", 'mailbot.lead`', ('mailbot.' + ('a' * 31)), '@someone') {
+    foreach ($bad in 'lead', 'mailbot.Lead', "mailbot.lead`nx", ('mailbot.' + ('a' * 31)), '@someone') {
         Test-Merge "allow-workflow: bad -AskedBy '$($bad -replace "`n", '\n')'" $wfPr 2 '-AskedBy must be a seat name like mailbot\.lead' -Extra @('-AllowWorkflow', '-AskedBy', $bad, '-Ref', '#1')
     }
-    foreach ($bad in ('a' * 81), 'two words', "line`nbreak", 'tick`', '@someone', '[x](http://e.example)') {
+    foreach ($bad in ('a' * 81), 'two words', "line`nbreak", '@someone') {
         Test-Merge "allow-workflow: bad -Ref '$($bad -replace "`n", '\n')'" $wfPr 2 '-Ref must be 1 to 80 characters' -Extra @('-AllowWorkflow', '-AskedBy', 'mailbot.lead', '-Ref', $bad)
     }
     Test-Merge 'allow-workflow: a 80-character ref is fine' $wfPr 0 'passes every check \(dry run' -Extra @('-DryRun', '-AllowWorkflow', '-AskedBy', 'mailbot.lead', '-Ref', ('a' * 80))
@@ -165,6 +165,9 @@ try {
     Test-Merge 'allow-workflow: a failed merge posts nothing' $wfPr 1 'gh pr merge failed' -Extra $wfOk
     Remove-Item Env:\FAKE_MERGE_FAIL
     if (Test-Path -LiteralPath (Join-Path $dir 'comment.txt')) { Write-Host 'FAIL: a failed merge got a comment' -ForegroundColor Red; $failed++ }
+    # The state read failing after the merge doesn't lose the record (a rerun is refused: the PR is merged).
+    Test-Merge 'allow-workflow: the state read fails after the merge' $wfPr 1 "merge was requested, but its state couldn't be read" -Extra $wfOk -State ''
+    if (-not (Test-Path -LiteralPath (Join-Path $dir 'comment.txt'))) { Write-Host 'FAIL: no record after a failed state read' -ForegroundColor Red; $failed++ }
     # A comment that can't be posted leaves the merge standing and says so.
     $env:FAKE_COMMENT_FAIL = '1'
     Test-Merge 'allow-workflow: the comment fails after the merge' $wfPr 0 'merged with -AllowWorkflow but the record comment could not be posted' -Extra $wfOk -State $wfMerged

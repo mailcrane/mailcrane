@@ -790,9 +790,10 @@ foreach ($s in $Seats) {
 }
 
 # Not for -Restart: bringing a dead seat back must work when memory is short (it can't pass -Force unattended).
-$memoryRefusal = if ($Restart) { $null } else { Get-MemoryRefusal -1 $Force.IsPresent }
+# One reading serves the gate and, further down, the -Force log line (#2300).
+$startFreeMB = if ($Restart) { -1 } else { Get-StartFreeMB }
+$memoryRefusal = if ($Restart) { $null } else { Get-MemoryRefusal $startFreeMB $Force.IsPresent }
 if ($memoryRefusal) { Stop-Fleet $memoryRefusal }
-if ($Force -and -not $Restart) { [void](Add-StartForceLog $Seats) }
 
 $wiring = @('.mcp.json', '.synapse\config.json', '.claude\settings.local.json')
 foreach ($f in $wiring) {
@@ -1105,6 +1106,8 @@ foreach ($try in 1, 2) {
     try { $beforePids = @(Get-SeatProcesses (Get-FleetProcessList '') | ForEach-Object { $_.pid }); $baselineRead = $true; break } catch { if ($try -eq 1) { Start-Sleep -Seconds 1 } }
 }
 
+# #2300: -Force that let this start through leaves its line now, once every check and the dry run are behind us.
+if ($Force -and -not $Restart) { [void](Add-StartForceLog $Seats $startFreeMB) }
 try {
 foreach ($seat in $Seats) {
     # Memory again before each seat, not once for the whole start: each seat costs about 0.6 GB (#2013).
