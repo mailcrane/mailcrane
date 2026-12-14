@@ -1463,10 +1463,14 @@ internal fun formatFullDate(
 // "@" was scanned again from each of its characters, quadratic time that froze the reader on a
 // hostile plain body (#2250). The label group is bounded because an unbounded repeat overflowed
 // the JVM regex engine's stack on a long dotted run; see [MAX_DOMAIN] for a match it cuts short.
+// Only the scheme is case-insensitive: Android's regex engine (ICU) folds case by Unicode, so a
+// case-insensitive [A-Z] there also takes the Kelvin sign and the long s, which [domainTooLong]
+// wouldn't count. The address classes spell out both cases, ASCII only, as it does (#2250).
 private val LINK =
     Regex(
-        """(?i)\b(?:https?://|www\.)[^\s<>"]+""" +
-            """|(?:\G|(?<![A-Z0-9._%+-]))[A-Z0-9._%+-]+@[A-Z0-9-]+(?:\.[A-Z0-9-]+){0,125}\.[A-Z]{2,}\b""",
+        """\b(?i:https?://|www\.)[^\s<>"]+""" +
+            """|(?:\G|(?<![A-Za-z0-9._%+-]))[A-Za-z0-9._%+-]+@[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+){0,125}""" +
+            """\.[A-Za-z]{2,}\b""",
     ).toPattern()
 
 /**

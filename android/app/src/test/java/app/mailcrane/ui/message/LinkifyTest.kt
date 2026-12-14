@@ -66,6 +66,11 @@ class LinkifyTest {
         assertTrue(links("a@$labels.example.com").isEmpty())
         // The label bound backs off to a shorter domain that ends in letters: still not a link.
         assertTrue(links("a@ab.cd" + ".1".repeat(200) + ".com").isEmpty())
+        // A Kelvin sign isn't a domain letter, so it can't hide the rest of the run from the count.
+        assertTrue(links("a@b\u212A" + ".bb".repeat(200) + ".com").isEmpty())
+        // Upper-case schemes and addresses are still links.
+        assertEquals(listOf("HTTPS://EXAMPLE.COM" to "HTTPS://EXAMPLE.COM"), links("HTTPS://EXAMPLE.COM"))
+        assertEquals(listOf("ANN@EXAMPLE.COM" to "mailto:ANN@EXAMPLE.COM"), links("ANN@EXAMPLE.COM"))
         // 253 characters is still a domain.
         val d253 = "a".repeat(63) + "." + "b".repeat(63) + "." + "c".repeat(63) + "." + "d".repeat(57) + ".com"
         assertEquals(253, d253.length)
