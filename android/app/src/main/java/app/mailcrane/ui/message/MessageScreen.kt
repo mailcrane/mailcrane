@@ -1525,9 +1525,29 @@ internal fun linkify(
                     found.contains("://") -> found
                     found.startsWith("www.", ignoreCase = true) -> "https://$found"
                     domainTooLong(text, text.indexOf('@', start)) -> continue
-                    else -> "mailto:$found"
+                    else -> "mailto:" + mailtoEscaped(found)
                 }
             addLink(LinkAnnotation.Clickable(url, styles) { onClick(url) }, start, end)
+        }
+    }
+
+/**
+ * [address] as a `mailto:` path that [parseMailto][app.mailcrane.ui.compose.parseMailto] decodes back to exactly
+ * the underlined text (#2257): `%` would otherwise start an escape, so `a%2Cb@x.example` would decode to a comma
+ * and open Compose with recipients the text doesn't show. RFC 6068 §2 percent-encodes `%`, and the delimiters
+ * `?`, `#`, `,` and `;` are escaped too, should the address class ever let them in.
+ */
+internal fun mailtoEscaped(address: String): String =
+    buildString(address.length) {
+        for (c in address) {
+            when (c) {
+                '%' -> append("%25")
+                '?' -> append("%3F")
+                '#' -> append("%23")
+                ',' -> append("%2C")
+                ';' -> append("%3B")
+                else -> append(c)
+            }
         }
     }
 
