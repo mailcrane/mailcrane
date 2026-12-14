@@ -63,7 +63,7 @@ import app.mailcrane.ui.message.drawnIcon
 import app.mailcrane.ui.message.flagIcon
 import app.mailcrane.ui.text.isolate
 import app.mailcrane.ui.text.ltrIsolate
-import app.mailcrane.ui.text.shownName
+import app.mailcrane.ui.text.visibleName
 import app.mailcrane.ui.text.withoutBidiControls
 import app.mailcrane.ui.theme.LocalMailboxDensity
 import java.time.DateTimeException
@@ -547,7 +547,7 @@ internal fun senderLabel(
     message: MessageSummary,
     resources: Resources,
 ): String =
-    shownName(message.fromName).ifEmpty { message.fromAddr }.ifBlank {
+    visibleName(message.fromName).ifEmpty { message.fromAddr }.ifBlank {
         resources.getString(R.string.message_unknown_sender)
     }
 

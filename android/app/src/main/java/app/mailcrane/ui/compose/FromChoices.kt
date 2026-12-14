@@ -4,6 +4,7 @@ import app.mailcrane.core.AccountSummary
 import app.mailcrane.core.ComposeIdentity
 import app.mailcrane.core.IdentitySummary
 import app.mailcrane.ui.text.addressLabel
+import app.mailcrane.ui.text.isSentAsName
 import app.mailcrane.ui.text.ltrIsolate
 
 /**
@@ -20,11 +21,14 @@ data class FromChoice(
     val group: String,
 )
 
-/** `Name <email>`, or the address alone when there is no name; each part isolated (#1449). */
+/**
+ * `Name <email>`, or the address alone when there is no name; each part isolated (#1449). A name counts as the core
+ * sends it ([isSentAsName]), so a name of only ZWSP shows as it goes out rather than as no name (#2288 review).
+ */
 internal fun nameAndAddress(
     name: String,
     email: String,
-): String = addressLabel(name, email)
+): String = addressLabel(name, email, ::isSentAsName)
 
 internal fun accountLabel(account: AccountSummary): String = nameAndAddress(account.displayName, account.email)
 
