@@ -4,7 +4,8 @@ Tests board-sync.ps1 (#753, #1015) against a fake `gh` serving a recorded reposi
 and recording every write.
 
 .DESCRIPTION
-Status: a draft -> In progress; ready -> In review; needs-qa -> QA; needs-qa with qa-verified -> In
+Status: a draft -> In progress; ready -> In review; needs-qa -> QA unless the head commit has a
+`mailbot-qa/passed` status in state SUCCESS (#2231: the qa-verified and qa-light labels don't count) -> In
 review; an issue labelled agent-ready -> Ready; an issue a fleet PR closes follows that PR; a Status set
 by hand on an issue is left alone; a wrong Status on a PR is repaired. Seat: a fleet PR's Owner: line ->
 that seat; the same line on an outsider's PR -> human; an unknown seat -> ignored and logged; a body
@@ -82,10 +83,12 @@ exit 1
 function Labels([string[]] $L) { @{ nodes = @($L | ForEach-Object { @{ name = $_ } }) } }
 function Files([string[]] $F) { @{ nodes = @($F | ForEach-Object { @{ path = $_ } }) } }
 function Pr([int] $N, [bool] $Draft = $false, [string[]] $L = @('fleet'), [string] $Body = '', [string] $Author = 'fleet-account', [string] $Editor = $null,
-    [string[]] $F = @('core/src/lib.rs'), [string] $State = 'OPEN') {
+    [string[]] $F = @('core/src/lib.rs'), [string] $State = 'OPEN', [object[]] $Ctx = $null) {
     @{ id = "PR$N"; number = $N; state = $State; isDraft = $Draft; body = $Body; author = @{ login = $Author }
-        editor = $(if ($Editor) { @{ login = $Editor } } else { $null }); labels = (Labels $L); files = (Files $F) }
+        editor = $(if ($Editor) { @{ login = $Editor } } else { $null }); labels = (Labels $L); files = (Files $F)
+        commits = @{ nodes = @(@{ commit = @{ status = $(if ($null -eq $Ctx) { $null } else { @{ contexts = @($Ctx) } }) } }) } }
 }
+function Ctx([string] $Name, [string] $State) { @{ context = $Name; state = $State } }
 function Issue([int] $N, [string[]] $L = @(), [string] $State = 'OPEN', [string] $Body = '') { @{ id = "I$N"; number = $N; state = $State; body = $Body; labels = (Labels $L) } }
 function Item([string] $Board, $Content, [string] $Status, [string] $Seat, [string] $At = '', [hashtable] $Extra = @{}) {
     $v = @()
@@ -151,7 +154,14 @@ $repo = @{
             (Pr 1 -Draft $true -Body "Closes #101`n`nOwner: mailbot.dev2"),          # draft, dev2; closes #101
             $pr2,                                                                     # ready, already right on the board
             $pr3,                                                                     # waiting for QA
-            (Pr 4 -L @('fleet', 'needs-qa', 'qa-verified') -Body 'Owner: mailbot.dev1'),  # QA done
+            (Pr 4 -L @('fleet', 'needs-qa', 'qa-verified') -Body 'Owner: mailbot.dev1'),  # stale label, no status on the head: QA (#2231)
+            (Pr 40 -L @('fleet', 'needs-qa') -Body 'Owner: mailbot.dev1' -Ctx @((Ctx 'mailbot-qa/passed' 'SUCCESS'))),   # QA passed this head
+            (Pr 41 -L @('fleet', 'needs-qa', 'qa-verified', 'qa-light') -Body 'Owner: mailbot.dev1' -Ctx @()),   # labels, no contexts
+            (Pr 42 -L @('fleet', 'needs-qa') -Body 'Owner: mailbot.dev1' -Ctx @((Ctx 'mailbot-qa/passed' 'FAILURE'), (Ctx 'mailbot-qa/passed' 'SUCCESS'))),  # a re-run passed
+            (Pr 43 -L @('fleet', 'needs-qa', 'qa-verified') -Body 'Owner: mailbot.dev1' -Ctx @((Ctx 'mailbot-qa/passed' 'FAILURE'))),
+            (Pr 44 -L @('fleet', 'needs-qa') -Body 'Owner: mailbot.dev1' -Ctx @((Ctx 'mailbot-qa/passed' 'PENDING'))),
+            (Pr 45 -L @('fleet', 'needs-qa') -Body 'Owner: mailbot.dev1' -Ctx @((Ctx 'mailbot-qa/passed-old' 'SUCCESS'), (Ctx 'mailbot-qa' 'SUCCESS'), (Ctx 'mailbot-review/cleared' 'SUCCESS'))),
+            (Pr 46 -L @('fleet') -Body 'Owner: mailbot.dev1'),                         # no needs-qa, no status: In review
             (Pr 5 -L @() -Body 'Owner: mailbot.dev2' -Author 'an-outsider'),               # outsider's PR (no fleet label)
             (Pr 6 -L @('fleet') -Body 'Owner: mailbot.dev2' -Author 'a-person'),      # a person's fleet-labelled PR
             (Pr 7 -Body 'Owner: mailbot.nobody'),                                     # unknown seat
@@ -227,7 +237,8 @@ $env:FAKE_DIR = $dir
 $writes = Join-Path $dir 'writes.txt'
 function Invoke-Sync([string[]] $Extra = @()) {
     Remove-Item -LiteralPath $writes -ErrorAction SilentlyContinue
-    $o = (& powershell -NoProfile -ExecutionPolicy Bypass -File $script -FleetAccount fleet-account -WritePauseMs 0 @Extra) -join "`n"
+    $cap = if ($Extra -contains '-MaxWrites') { @() } else { @('-MaxWrites', '200') }
+    $o = (& powershell -NoProfile -ExecutionPolicy Bypass -File $script -FleetAccount fleet-account -WritePauseMs 0 @cap @Extra) -join "`n"
     $script:code = $LASTEXITCODE
     $script:w = if (Test-Path $writes) { @(Get-Content $writes) } else { @() }
     return $o
@@ -244,7 +255,14 @@ try {
     Check ((Wrote 'APP' 'NEW-PR1' 'Status' 'In progress') -and (Wrote 'APP' 'NEW-PR1' 'Seat' 'dev2')) 'a draft fleet PR -> In progress, Seat from its Owner: line'
     Check (-not ($w -match 'i=APP-ITEM2 ')) 'an item already right is not written'
     Check ((Wrote 'APP' 'APP-ITEM3' 'Status' 'QA') -and (Wrote 'APP' 'APP-ITEM3' 'Seat' 'dev1')) 'needs-qa without a QA label -> QA'
-    Check ($out -match '#4 -> Status In review on the app board') 'needs-qa with qa-verified -> In review'
+    Check ($out -match '#4 -> Status QA on the app board') 'needs-qa with a qa-verified label but no passing status on the head -> QA'
+    Check ($out -match '#40 -> Status In review on the app board') 'needs-qa with mailbot-qa/passed SUCCESS on the head -> In review'
+    Check ($out -match '#41 -> Status QA on the app board') 'qa-verified and qa-light labels with an empty status -> QA'
+    Check ($out -match '#42 -> Status In review on the app board') 'several mailbot-qa/passed contexts, one SUCCESS -> In review'
+    Check ($out -match '#43 -> Status QA on the app board') 'mailbot-qa/passed FAILURE alone -> QA'
+    Check ($out -match '#44 -> Status QA on the app board') 'mailbot-qa/passed PENDING alone -> QA'
+    Check ($out -match '#45 -> Status QA on the app board') 'a similarly named context (mailbot-qa/passed-old, mailbot-qa) does not count -> QA'
+    Check ($out -match '#46 -> Status In review on the app board') 'ready without needs-qa -> In review'
     Check (-not ($out -match '#5 ')) "a PR without the fleet label isn't touched"
     Check ($out -match '#6 -> Seat human on the app board') "a person's PR -> Seat human, whatever its Owner: line"
     Check ($out -match "#7 -> Status In review on the app board \(PR: In review; seat: Owner: mailbot.nobody isn't a Seat option: ignored\)") 'an unknown seat is ignored and logged'

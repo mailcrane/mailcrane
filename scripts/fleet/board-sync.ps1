@@ -9,7 +9,8 @@ close, reopen, ready or draft: #1203). Each run reconciles the whole board, so a
 It's idempotent: a field is written only when it differs.
 
 For an open pull request:
-- Status: draft -> In progress; open with `needs-qa` and neither `qa-verified` nor `qa-light` -> QA;
+- Status: draft -> In progress; open with `needs-qa` whose head commit has no `mailbot-qa/passed`
+  status in state SUCCESS -> QA (#2231; the qa-verified and qa-light labels no longer count);
   otherwise -> In review.
 - Seat: the body's `Owner: mailbot.<seat>` line, counted only when the PR's author is the fleet
   account and nobody else edited the body (rule 96: the body is then the fleet's own field). A
@@ -146,7 +147,14 @@ function Get-PrSeat($Pr, [string] $Fleet, [string[]] $Options) {
 function Get-PrStatus($Pr) {
     if ($Pr.isDraft) { return 'In progress' }
     $labels = @($Pr.labels.nodes | ForEach-Object { $_.name })
-    if ($labels -contains 'needs-qa' -and -not ($labels -contains 'qa-verified' -or $labels -contains 'qa-light')) { return 'QA' }
+    if ($labels -contains 'needs-qa') {
+        # QA's pass is the `mailbot-qa/passed` status on the head commit (the signal merge.ps1 trusts, #2231): any
+        # SUCCESS context of exactly that name counts; a null status, FAILURE or PENDING alone, or a similar name doesn't.
+        $head = @($Pr.commits.nodes) | Select-Object -First 1
+        $contexts = @($head.commit.status.contexts)
+        $passed = @($contexts | Where-Object { $_ -and $_.context -ceq 'mailbot-qa/passed' -and "$($_.state)" -ieq 'SUCCESS' }).Count -gt 0
+        if (-not $passed) { return 'QA' }
+    }
     return 'In review'
 }
 
@@ -314,7 +322,7 @@ $query = @'
 query($o: String!, $n: String!, $p: Int!) {
   repository(owner: $o, name: $n) {
     pullRequests(states: OPEN, first: 100) {
-      nodes { id number state isDraft milestone { title } body author { login } editor { login } labels(first: 30) { nodes { name } } files(first: 100) { nodes { path } } }
+      nodes { id number state isDraft milestone { title } body author { login } editor { login } labels(first: 30) { nodes { name } } commits(last: 1) { nodes { commit { status { contexts { context state } } } } } files(first: 100) { nodes { path } } }
     }
     issues(states: OPEN, first: 100, orderBy: {field: UPDATED_AT, direction: DESC}) {
       nodes { id number state milestone { title } body labels(first: 30) { nodes { name } } }
