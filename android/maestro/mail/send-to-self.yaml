@@ -1,0 +1,43 @@
+# Send a message to the account's own address through dev-mail (#2252): Send
+# reaches the server (the message arrives in the Inbox) and the sent copy is in
+# Sent. Needs dev-mail (screens.json "needs"), run by maestro.yml's flows-mail job.
+appId: app.mailcrane.debug
+tags: [dev-mail]
+---
+- runFlow: ../common/start-with-dev-mail.yaml
+# dev-mail keeps one mailbox for the whole run, so every subject is new.
+- evalScript: ${output.subject = 'maestro-send-' + Date.now()}
+- tapOn: "Compose"
+- extendedWaitUntil:
+    visible: "New message"
+    timeout: 30000
+- tapOn: "To"
+- inputText: "test@example.org"
+- tapOn: "Subject"
+- inputText: ${output.subject}
+- runFlow: ../common/dismiss-contacts-prompt.yaml
+- tapOn: "Message"
+- inputText: "Maestro round trip"
+- hideKeyboard
+- tapOn: "Send"
+# Undo send holds it for 10 s by default, then it goes.
+- extendedWaitUntil:
+    visible: "Sending…"
+    timeout: 30000
+- extendedWaitUntil:
+    notVisible: "Sending…"
+    timeout: 60000
+- runFlow:
+    file: ../common/refresh-until-visible.yaml
+    env:
+      ROW: ".*${output.subject}.*"
+- takeScreenshot: send-to-self-inbox
+# The sent copy: Sent's drawer row reads "Sent", or "Sent, 1 unread" with the
+# name in bidi isolate marks.
+- tapOn: "Open folders"
+- tapOn: "\u2068?Sent\u2069?(, .*)?"
+- runFlow:
+    file: ../common/refresh-until-visible.yaml
+    env:
+      ROW: ".*${output.subject}.*"
+- takeScreenshot: send-to-self-sent

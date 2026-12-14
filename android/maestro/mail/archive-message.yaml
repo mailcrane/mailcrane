@@ -1,0 +1,69 @@
+# Archive (#2252): a message archived from the list's selection bar reaches the
+# account's Archive folder on the server (dev-mail's \Archive) and is not in the
+# Inbox after a refresh. The flow archives a message it sends itself, with a new
+# subject each run, so it passes again against the same dev-mail (QA's keeper
+# stays up across batches) and doesn't depend on the other mail flows' order.
+# Needs dev-mail.
+appId: app.mailcrane.debug
+tags: [dev-mail]
+---
+- runFlow: ../common/start-with-dev-mail.yaml
+- evalScript: ${output.subject = 'maestro-archive-' + Date.now()}
+- tapOn: "Compose"
+- extendedWaitUntil:
+    visible: "New message"
+    timeout: 30000
+- tapOn: "To"
+- inputText: "test@example.org"
+- tapOn: "Subject"
+- inputText: ${output.subject}
+- runFlow: ../common/dismiss-contacts-prompt.yaml
+- tapOn: "Message"
+- inputText: "Maestro archive body"
+- hideKeyboard
+- tapOn: "Send"
+- extendedWaitUntil:
+    visible: "Sending…"
+    timeout: 30000
+- extendedWaitUntil:
+    notVisible: "Sending…"
+    timeout: 60000
+- runFlow:
+    file: ../common/refresh-until-visible.yaml
+    env:
+      ROW: ".*${output.subject}.*"
+# Select it and archive it from the selection bar.
+- longPressOn: ".*${output.subject}.*"
+- tapOn: "Archive"
+- extendedWaitUntil:
+    notVisible: ".*${output.subject}.*"
+    timeout: 10000
+# The move is final once its Undo snackbar ("1 archived") has gone.
+- extendedWaitUntil:
+    notVisible: "\\d+ archived"
+    timeout: 30000
+# In Archive, after a refresh from the server. Its drawer row reads "Archive", or
+# "Archive, 2 unread" with the name in bidi isolate marks.
+- tapOn: "Open folders"
+- tapOn: "\u2068?Archive\u2069?(, .*)?"
+- runFlow:
+    file: ../common/refresh-until-visible.yaml
+    env:
+      ROW: ".*${output.subject}.*"
+- takeScreenshot: archive-message
+# Not in the Inbox after a refresh: it is the newest message, so it would be at
+# the top.
+- tapOn: "Open folders"
+- tapOn: "\u2068?Inbox\u2069?(, .*)?"
+- extendedWaitUntil:
+    visible: ".*Inbox.*"
+    timeout: 30000
+- swipe:
+    start: "50%, 30%"
+    end: "50%, 80%"
+    duration: 800
+- extendedWaitUntil:
+    visible: ".*${output.subject}.*"
+    timeout: 10000
+    optional: true
+- assertNotVisible: ".*${output.subject}.*"

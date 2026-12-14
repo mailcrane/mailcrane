@@ -2,6 +2,11 @@
 # through QA's repeat checks, so QA can spend its time on exploratory testing.
 # The flows (android/maestro/*.yaml, and a PR's own in pr/) start from the debug app's "Load test
 # mail" (synthetic fixtures, never a server or a real account).
+# The flows-mail job (#2252) runs android/maestro/mail/*.yaml against dev-mail, the testkit's
+# local server (docs/dev-mail.md), started on the runner: send, Undo send, archive and the
+# remote-image banner, which need a real account. Its own job, so a dev-mail failure never hides
+# the smoke flows' result. Still never a real server or real mail: example.org and the public
+# dev-mail password.
 #
 # Not on every pull request, given the cost: on pushes to main that change the
 # app, nightly, by hand, and on pull requests that change the flows or this
@@ -27,6 +32,8 @@ on:
     paths:
       - "android/maestro/**"
       - ".github/workflows/maestro.yml"
+      - "scripts/maestro_flows.py"
+      - "scripts/ci/maestro-mail.sh"
 
 permissions:
   contents: read
@@ -128,6 +135,86 @@ jobs:
           path: |
             maestro-report.xml
             maestro-debug/
+            *.png
+          retention-days: 7
+          if-no-files-found: ignore
+
+  # The mail flows (#2252): the same emulator steps as flows, plus dev-mail, built here and
+  # started by scripts/ci/maestro-mail.sh once the emulator is up (it installs its CA there).
+  flows-mail:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: ./.github/actions/android-setup
+        with:
+          cache-key: maestro-mail
+
+      - name: Build the debug APK
+        working-directory: android
+        env:
+          ANDROID_NDK_HOME: ${{ env.ANDROID_HOME }}/ndk/${{ env.NDK_VERSION }}
+        run: ./gradlew :app:assembleDebug
+
+      # For the host: `xtask dev-mail --no-build` starts the built binary, so the
+      # emulator step doesn't wait on cargo.
+      - name: Build dev-mail
+        run: |
+          set -euo pipefail
+          cargo build --manifest-path core/Cargo.toml -p xtask
+          cargo build --manifest-path core/Cargo.toml -p mailcrane-testkit --bin dev-mail
+
+      # Every mail flow, on every event: the set is small, and a pull request
+      # that changes the app's send or archive path is what it's for.
+      - name: Pick the flows
+        run: |
+          set -euo pipefail
+          python3 scripts/maestro_flows.py --set mail push | tee maestro-flows-mail.txt
+          [ -s maestro-flows-mail.txt ] || { echo "::error::no mail flows"; exit 1; }
+
+      - name: Install Maestro
+        run: |
+          set -euo pipefail
+          curl --fail --location --silent --show-error \
+            "https://github.com/mobile-dev-inc/maestro/releases/download/cli-${MAESTRO_VERSION}/maestro.zip" \
+            --output /tmp/maestro.zip
+          echo "${MAESTRO_SHA256}  /tmp/maestro.zip" | sha256sum --check -
+          unzip -q /tmp/maestro.zip -d "$HOME"
+          echo "$HOME/maestro/bin" >> "$GITHUB_PATH"
+
+      - name: Enable KVM
+        run: |
+          echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' | sudo tee /etc/udev/rules.d/99-kvm4all.rules
+          sudo udevadm control --reload-rules
+          sudo udevadm trigger --name-match=kvm
+
+      # google_apis, not a Play image: dev-mail installs its CA with `adb root`.
+      - name: Run the mail flows on an API 34 emulator
+        uses: ReactiveCircus/android-emulator-runner@a421e43855164a8197daf9d8d40fe71c6996bb0d # v2.38.0
+        env:
+          # docs/dev-mail.md's account (scripts/test_maestro_mail_env.py checks it).
+          MAIL_USER: test@example.org
+          MAIL_PASSWORD: password
+        with:
+          api-level: 34
+          arch: x86_64
+          target: google_apis
+          ram-size: 4096M
+          disable-animations: true
+          emulator-options: -no-window -gpu swiftshader_indirect -no-snapshot -noaudio -no-boot-anim
+          script: bash scripts/ci/maestro-mail.sh
+
+      - if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: maestro-mail-results
+          path: |
+            maestro-mail-report.xml
+            maestro-mail-debug/
+            dev-mail.log
             *.png
           retention-days: 7
           if-no-files-found: ignore

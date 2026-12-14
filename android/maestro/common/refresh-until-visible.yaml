@@ -1,0 +1,20 @@
+# Pull the open list to refresh until ROW (a Maestro text regex, passed as env)
+# shows, up to six times about 10 s apart, then assert it (#2252). Mail sent to
+# dev-mail reaches the list only after a sync, and a slow emulator can take a few.
+# The list must be scrolled to the top; a subflow, never run on its own.
+appId: app.mailcrane.debug
+---
+- repeat:
+    times: 6
+    while:
+      notVisible: ${ROW}
+    commands:
+      - swipe:
+          start: "50%, 30%"
+          end: "50%, 80%"
+          duration: 800
+      - extendedWaitUntil:
+          visible: ${ROW}
+          timeout: 10000
+          optional: true
+- assertVisible: ${ROW}
