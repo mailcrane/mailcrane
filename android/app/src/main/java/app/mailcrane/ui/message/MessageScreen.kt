@@ -190,7 +190,7 @@ fun MessageScreen(
     viewModel: MessageViewModel =
         hiltViewModel<MessageViewModel, MessageViewModel.Factory>(
             key = "message-$messageId",
-            creationCallback = { factory -> factory.create(messageId) },
+            creationCallback = { factory -> factory.create(messageId, markWhenShown = false) },
         ),
 ) {
     val state by viewModel.state.collectAsStateWithLifecycle()

@@ -275,6 +275,12 @@ class MessageViewModel
         private val snoozeWakes: SnoozeWakeSchedule,
         private val saved: SavedStateHandle,
         @Assisted private val openedId: Long,
+        /**
+         * A conversation card's (#2220): it loads once any part of it is on screen, but "Mark as read: On open"
+         * waits for [onShownEnough], so a card whose header alone peeks in is never marked read (#1383). The full
+         * reader marks on open as before.
+         */
+        @Assisted private val markWhenShown: Boolean,
     ) : ViewModel() {
         // Where a follow found the opened message (#1120): the copy it opened, or where it went. Kept in the
         // saved state, and shown at once when the screen comes back (a rotation, a theme or font change, a
@@ -343,7 +349,10 @@ class MessageViewModel
 
         @AssistedFactory
         interface Factory {
-            fun create(messageId: Long): MessageViewModel
+            fun create(
+                messageId: Long,
+                markWhenShown: Boolean,
+            ): MessageViewModel
         }
 
         /**
@@ -391,6 +400,16 @@ class MessageViewModel
         private var remoteAllowed = false
         private var markedRead = false
         private var shown = false
+
+        /**
+         * Whether [onShown] was called yet (#2220 review): a conversation card makes that first call as soon as it's
+         * on, before it can leave, so a card loaded while only its header showed still reads again when it comes back.
+         */
+        val firstShowDone: Boolean
+            get() = shown
+
+        /** Whether "On open" may mark it read: at once in the reader, once [onShownEnough] in a conversation (#2220). */
+        private var seenEnough = !markWhenShown
         private var loading: Job? = null
 
         /** A link tap waiting for the link settings to be read (#696). */
@@ -416,6 +435,22 @@ class MessageViewModel
                 loadFrom(savedFailure(), keepShown = true)
             } else {
                 reload()
+            }
+        }
+
+        /**
+         * A conversation card is on screen enough to count as seen (#2220, #1383): "Mark as read: On open" marks it now,
+         * if its load has finished, or as soon as it does. Once only; a later read again marks as [onShown] says.
+         */
+        fun onShownEnough() {
+            if (seenEnough) return
+            seenEnough = true
+            if (_state.value !is MessageState.Ready) return
+            viewModelScope.launch {
+                if (settings.markReadMode.first() != MarkReadMode.ON_OPEN) return@launch
+                // What shows now, not when this was called: a read again may have followed a move since (#2220
+                // self-review).
+                (_state.value as? MessageState.Ready)?.let { markShownRead(it) }
             }
         }
 
@@ -610,6 +645,12 @@ class MessageViewModel
                         }
                         // It opened (the copy, or the message itself after all): nothing to keep.
                         forgetWhereItWent()
+                        // The card left while this read (a conversation card reads once its header peeks in, #2220
+                        // self-review): its close came first, so the copy this read opened is closed now (#1514).
+                        if (inlineClosed) {
+                            val id = messageId
+                            withContext(Dispatchers.IO) { core.closeMessage(id) }
+                        }
                         _state.value =
                             MessageState.Ready(
                                 message,
@@ -618,7 +659,7 @@ class MessageViewModel
                                 snooze = snoozeOf(),
                                 pageLoad = pageLoadAfterRead(),
                             )
-                        if (settings.markReadMode.first() == MarkReadMode.ON_OPEN) {
+                        if (seenEnough && settings.markReadMode.first() == MarkReadMode.ON_OPEN) {
                             (_state.value as? MessageState.Ready)?.let { markShownRead(it) }
                         }
                     } catch (e: SyncFailure.Failed) {
@@ -651,7 +692,7 @@ class MessageViewModel
             if (pageLoad != shown.pageLoad) _state.value = shown.copy(pageLoad = pageLoad)
             // Shown again, so read again, as a read that worked does: the kept page's seen flag may be from before
             // the list marked it unread (#2137 self-review).
-            if (settings.markReadMode.first() == MarkReadMode.ON_OPEN) {
+            if (seenEnough && settings.markReadMode.first() == MarkReadMode.ON_OPEN) {
                 val now = _state.value as? MessageState.Ready
                 if (now != null) markShownRead(now.copy(message = now.message.copy(isSeen = false)))
             }

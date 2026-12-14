@@ -866,6 +866,7 @@ fun ConversationScreen(
             ExpandedMessageBody(
                 message = message,
                 shown = this.shown,
+                visible = this.visible,
                 snackbar = snackbar,
                 onReply = onReply,
                 onOpenMessage = onOpenMessage,
@@ -979,6 +980,16 @@ fun ConversationContent(
                     .mapTo(HashSet()) { it.key }
             }
         }
+        // The items with any part on screen (#2220): their cards load, though only [onScreen] ones count as seen.
+        // Never one only prefetched below (or above) the screen.
+        val partlyVisible by remember(listState) {
+            derivedStateOf {
+                val info = listState.layoutInfo
+                info.visibleItemsInfo
+                    .filter { partlyOnScreen(it.offset, it.size, info.viewportStartOffset, info.viewportEndOffset) }
+                    .mapTo(HashSet()) { it.key }
+            }
+        }
         // TalkBack's swipe actions go on the row's own node (#1459), passed to [content] as a modifier.
         val swipeRow = @Composable { message: MessageSummary, content: @Composable (Modifier) -> Unit ->
             SwipeableRow(
@@ -1021,7 +1032,10 @@ fun ConversationContent(
                                     current = item.message.id in openMessageIds,
                                 ) { onToggle(item.message.id) }
                             }
-                            ExpandedCardScope(item.key in onScreen).expandedBody(item.message)
+                            ExpandedCardScope(
+                                shown = item.key in onScreen,
+                                visible = item.key in partlyVisible,
+                            ).expandedBody(item.message)
                         }
                         is ConversationItem.Fold -> FoldRow(item.count) { onRevealFold(item.ids) }
                     }
@@ -1159,6 +1173,8 @@ private fun ExpandedMessageBody(
     message: MessageSummary,
     /** Whether enough of the card is on screen to count as seen (#1383 review). */
     shown: Boolean,
+    /** Whether any part of the card is on screen (#2220): it loads then, but isn't marked read before [shown]. */
+    visible: Boolean,
     snackbar: SnackbarHostState,
     onReply: (ReplyRequest) -> Unit,
     onOpenMessage: (Long) -> Unit,
@@ -1166,49 +1182,76 @@ private fun ExpandedMessageBody(
     /** The conversation's own view model store, cleared with it (#1383 review). */
     store: ViewModelStoreOwner,
 ) {
-    // Nothing is read, nor marked read "On open", before the card is first on screen enough (#1383 review): a card
-    // the list only prefetched below the screen shows its progress line. Saved, so a rotation shows the body at once.
+    LoadWhenVisible(shown = shown, visible = visible) { loadingHeight ->
+        LoadedMessageBody(message, shown, loadingHeight, snackbar, onReply, onOpenMessage, conversation, store)
+    }
+}
+
+/**
+ * Composes [content] (so the card's view model, and its read) once any part of the card is on screen (#2220): a card
+ * whose header alone shows loads too, or it would show its progress line until scrolled. Before that, a card the list
+ * only prefetched below the screen shows its progress line, so nothing off screen is read (#1383 review). Saved, so a
+ * rotation shows the body at once. Being read isn't being seen: [content] marks read only once [shown]. A trusted
+ * sender's remote images still load on that peek; #2225 is to hold them back until [shown].
+ */
+@Composable
+internal fun LoadWhenVisible(
+    shown: Boolean,
+    visible: Boolean,
+    content: @Composable (loadingHeight: Dp) -> Unit,
+) {
     var opened by rememberSaveable { mutableStateOf(false) }
-    LaunchedEffect(shown) { if (shown) opened = true }
-    // Loading takes the screen's height, so the cards below a loading one are off screen and never count as shown
-    // before it has its real size (#1383 review).
+    LaunchedEffect(shown, visible) { if (shown || visible) opened = true }
+    // Loading takes the screen's height, so the cards below a loading one are off screen and never load, nor count
+    // as shown, before it has its real size (#1383 review, #2220).
     val screenHeight = LocalWindowInfo.current.containerSize.height
     val loadingHeight = with(LocalDensity.current) { screenHeight.toDp() }
-    if (!opened && !shown) {
+    if (!opened && !shown && !visible) {
         ExpandedMessageCard(state = MessageState.Loading, onRetry = {}, loadingHeight = loadingHeight)
         return
     }
+    content(loadingHeight)
+}
+
+/** [ExpandedMessageBody] once its card is on screen: its view model, read now, marked read once [shown] (#2220). */
+@Composable
+private fun LoadedMessageBody(
+    message: MessageSummary,
+    shown: Boolean,
+    loadingHeight: Dp,
+    snackbar: SnackbarHostState,
+    onReply: (ReplyRequest) -> Unit,
+    onOpenMessage: (Long) -> Unit,
+    conversation: ConversationViewModel,
+    store: ViewModelStoreOwner,
+) {
     val viewModel =
         hiltViewModel<MessageViewModel, MessageViewModel.Factory>(
             viewModelStoreOwner = store,
             key = "message-${message.id}",
-            creationCallback = { factory -> factory.create(message.id) },
+            // "On open" waits until the card is on screen enough (#2220, #1383 review).
+            creationCallback = { factory -> factory.create(message.id, markWhenShown = true) },
         )
+    LaunchedEffect(viewModel, shown) { if (shown) viewModel.onShownEnough() }
     val state by viewModel.state.collectAsStateWithLifecycle()
     val context = LocalContext.current
     val resources = LocalResources.current
     val activity = LocalActivity.current
-    // Back after leaving (scrolled back, expanded again, back from "Open message"), and once on screen enough: read
-    // again as the reader does (#372 QA), which opens the inline images closed below again and marks read a message
-    // marked unread since (#1383 review). Never for a rotation, and the body stays shown meanwhile, so nothing jumps.
-    var back by remember { mutableStateOf(false) }
-    DisposableEffect(viewModel) {
-        back = conversation.cardOn(message.id)
-        onDispose {
+    ReadAgainWhenBack(
+        key = viewModel,
+        shown = shown,
+        firstShowDone = { viewModel.firstShowDone },
+        cardOn = { conversation.cardOn(message.id) },
+        onShown = { viewModel.onShown(keepShown = true) },
+        onLeft = {
             cardLeft(
                 leaving = activity?.isChangingConfigurations != true,
                 hidden = { viewModel.onHidden(leftForGood = it) },
                 closeFiles = { viewModel.closeDecryptedAttachments(keepOpened = it) },
                 cardOff = { conversation.cardOff(message.id) },
             )
-        }
-    }
-    LaunchedEffect(back, shown) {
-        if (back && shown) {
-            back = false
-            viewModel.onShown(keepShown = true)
-        }
-    }
+        },
+    )
     // "Mark as read: After 2 seconds" (M4-15): counts only while this message is on screen enough and the app is in
     // front, so collapsing it or scrolling it away sooner keeps it unread. The view model marks it once.
     val markReadMode by viewModel.markReadMode.collectAsStateWithLifecycle()
@@ -1313,7 +1356,46 @@ class ExpandedCardScope(
      * one taller than that. A card the list only prefetched, or whose header alone peeks in, isn't.
      */
     val shown: Boolean,
+    /**
+     * Whether any part of the card is on screen (#2220), its header alone included: it loads then. A card the list
+     * only prefetched isn't.
+     */
+    val visible: Boolean = shown,
 )
+
+/**
+ * Back after leaving (scrolled back, expanded again, back from "Open message"), and once on screen enough: read again
+ * as the reader does (#372 QA), which opens the inline images closed below again and marks read a message marked
+ * unread since (#1383 review). Never for a rotation, and the body stays shown meanwhile, so nothing jumps. [cardOn]
+ * says whether the card came on now (false after a rotation), and [onLeft] runs when it leaves the composition.
+ *
+ * The view model's first [onShown] only notes that it was shown (its `init` read the message), so it is made as soon
+ * as the card is on, shown enough or not, before it can leave (#2220 review and self-review): a card loaded while only its header showed, then left
+ * (which closes its inline images and decrypted copy), reads again when it comes back.
+ */
+@Composable
+internal fun ReadAgainWhenBack(
+    key: Any,
+    shown: Boolean,
+    firstShowDone: () -> Boolean,
+    cardOn: () -> Boolean,
+    onShown: () -> Unit,
+    onLeft: () -> Unit,
+) {
+    var back by remember { mutableStateOf(false) }
+    DisposableEffect(key) {
+        val on = cardOn()
+        // Here, not in the effect below, which runs a frame later: a card flung past could leave before it.
+        if (firstShowDone()) back = on else onShown()
+        onDispose(onLeft)
+    }
+    LaunchedEffect(back, shown) {
+        if (back && shown) {
+            back = false
+            onShown()
+        }
+    }
+}
 
 /**
  * A card left the composition. Scrolled away, collapsed or closed ([leaving]): a link or file still waiting never
@@ -1345,6 +1427,17 @@ internal fun shownEnough(
     val visible = minOf(viewportEnd, offset + size) - maxOf(viewportStart, offset)
     return visible > 0 && visible * 2 >= minOf(size, viewportEnd - viewportStart)
 }
+
+/**
+ * Whether an item at [offset] of [size] has any part between [viewportStart] and [viewportEnd] (#2220): one starting
+ * at the bottom edge, or only prefetched beyond it, hasn't.
+ */
+internal fun partlyOnScreen(
+    offset: Int,
+    size: Int,
+    viewportStart: Int,
+    viewportEnd: Int,
+): Boolean = offset < viewportEnd && offset + size > viewportStart
 
 /**
  * An expanded message under its header (#1383): a progress line while it loads, the error and Try again if it
