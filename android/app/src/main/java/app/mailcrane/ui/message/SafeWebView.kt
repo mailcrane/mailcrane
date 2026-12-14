@@ -658,7 +658,8 @@ open class SafeWebViewClient(
      * The response for [url]: null lets the web view load it. Public for tests. A [mainFrame] load is only ever the
      * page itself, `about:` or `data:` (it's loaded with `loadDataWithBaseURL(null, ...)`): anything else would
      * replace the message with another page, and Android asks [shouldOverrideUrlLoading] about no POST navigation,
-     * so it's refused here whatever [allowRemote] says (#1965).
+     * so it's refused here whatever [allowRemote] says (#1965). The refusal is an empty 403 page, not the stranger's
+     * page: the CSP's `form-action 'none'` is what keeps the message itself on screen.
      */
     fun intercept(
         url: Uri,
