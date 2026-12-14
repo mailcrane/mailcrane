@@ -726,19 +726,30 @@ const UNHASHED_HEADERS: [&str; 3] = ["date", "mime-version", "autocrypt"];
 /// §2.2.3) with runs of spaces and tabs read as one space, `Content-Type`
 /// without its `boundary` parameter, then the body after the first empty
 /// line with every line ending read as CRLF and trailing empty lines left
-/// out. A server that changes a multipart boundary in the body, or a header
-/// in that list, is not matched. None for a copy with no empty line after
-/// its headers, or a header line without a colon: never one this install
-/// wrote.
+/// out; a copy that ends in its headers has an empty body. A server that
+/// changes a multipart boundary in the body, or a header in that list, is
+/// not matched. None for an empty copy, or a header line without a colon:
+/// never one this install wrote.
 fn upload_hash(message: &[u8]) -> Option<[u8; 32]> {
     let mut fields: Vec<(usize, Vec<u8>)> = Vec::new();
     // Whether the last field read is in `fields`, for its folded lines.
     let mut open = false;
+    if message.is_empty() {
+        return None;
+    }
     let mut rest = message;
     let body = loop {
-        let end = rest.iter().position(|b| *b == b'\n')?;
-        let (line, next) = rest.split_at(end);
-        rest = next.get(1..).unwrap_or_default();
+        let line = match rest.iter().position(|b| *b == b'\n') {
+            Some(end) => {
+                let (line, next) = rest.split_at(end);
+                rest = next.get(1..).unwrap_or_default();
+                line
+            }
+            // The copy ends in its headers: a server trimmed the line ends
+            // after them, so the body is empty.
+            None if rest.is_empty() => break rest,
+            None => std::mem::take(&mut rest),
+        };
         let line = line.strip_suffix(b"\r").unwrap_or(line);
         if line.is_empty() {
             break rest;

@@ -303,6 +303,23 @@ fn the_upload_hash_ignores_what_servers_change() {
     }
 }
 
+/// A draft with no body whose copy a server stored with its trailing line
+/// ends trimmed, down to the last header (#2227 self-review), hashes as
+/// the copy sent; one with a body doesn't.
+#[test]
+fn an_empty_draft_trimmed_by_the_server_hashes_as_sent() {
+    let headers = "From: Alice <alice@example.org>\r\n\
+        Subject: Plans for Friday\r\n\
+        Content-Type: text/plain; charset=utf-8\r\n\
+        Content-Transfer-Encoding: quoted-printable";
+    let sent = hash(&format!("{headers}\r\n\r\n"));
+    assert!(sent.is_some());
+    assert_eq!(hash(&format!("{headers}\r\n")), sent);
+    assert_eq!(hash(headers), sent);
+    assert_eq!(hash(&format!("{headers}\n")), sent);
+    assert_ne!(hash(&format!("{headers}\r\n\r\nHi\r\n")), sent);
+}
+
 /// What the user wrote changes the hash, so another device's copy is never
 /// taken as ours (test C).
 #[test]
