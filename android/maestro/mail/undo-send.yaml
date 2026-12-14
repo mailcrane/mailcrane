@@ -31,7 +31,9 @@ tags: [dev-mail]
     timeout: 30000
 - assertVisible: ".*Maestro undo body.*"
 - takeScreenshot: undo-send-reopened
-- hideKeyboard
+# No hideKeyboard here: Compose reopens without the keyboard, and hideKeyboard
+# with none up presses Back, which leaves Compose (CI run 4). The top bar's
+# "More options" is on screen either way.
 - tapOn: "More options"
 - tapOn: "Discard"
 - runFlow:
