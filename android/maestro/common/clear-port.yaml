@@ -1,12 +1,13 @@
 # Empties the focused port field (#2252). The form fills the ports in (993 and
-# 465 for SSL/TLS), and one `eraseText: 10` burst left a digit behind on CI's
-# emulator (1993 became 19939): the field's text goes through the view model,
-# which drops key events sent faster than it updates. One character per command
-# gives it time; six covers a five-digit port. The caller checks the typed port
-# with assertVisible. A subflow, never run alone.
+# 465 for SSL/TLS), and tapping the "Port" label leaves the cursor inside that
+# text, so erasing backwards from there left a digit (1993 became 19939 on CI's
+# emulator, twice). Like scripts/fleet/qa-flow.ps1's `clear` (End first, #2211):
+# move the cursor to the end, then erase. Six steps cover a five-digit port. The
+# caller checks the typed port with assertVisible. A subflow, never run alone.
 appId: app.mailcrane.debug
 ---
 - repeat:
     times: 6
     commands:
-      - eraseText: 1
+      - pressKey: Remote Dpad Right
+- eraseText: 10
