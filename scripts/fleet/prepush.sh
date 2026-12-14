@@ -106,6 +106,8 @@ EOF
     {
         gcd=$(git rev-parse --path-format=absolute --git-common-dir 2>/dev/null) || gcd=""
         case "$gcd" in */.git) logf="${gcd%/.git}/.worktrees/prepush-force.log" ;; *) logf="" ;; esac
+        # MAILCRANE_PREPUSH_FORCE_LOG swaps the file (tests that force a push in a throwaway repo).
+        [ -z "${MAILCRANE_PREPUSH_FORCE_LOG:-}" ] || logf=$MAILCRANE_PREPUSH_FORCE_LOG
         seat=${DEV_SYNC_SEAT:-$(basename "$(git rev-parse --show-toplevel 2>/dev/null)" 2>/dev/null)}
         seat=$(printf %s "${seat:-unknown}" | tr -c 'A-Za-z0-9._-' '_')
         entries=$pushed

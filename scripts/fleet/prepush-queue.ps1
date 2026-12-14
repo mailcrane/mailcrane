@@ -34,10 +34,10 @@ $gh = if ($env:PREPUSH_GH) { $env:PREPUSH_GH } else { 'gh' }
 
 # #2291: each forced push leaves one line, "<UTC time> <seat> <branch> <head sha>", in the shared checkout's
 # .worktrees/prepush-force.log (the same file prepush.sh's hook appends to; gitignored; capped at 1000 lines).
-# A failed write never blocks the push. -LogFile swaps the file (prepush-queue.test.ps1).
+# A failed write never blocks the push. -LogFile or $env:MAILCRANE_PREPUSH_FORCE_LOG swaps the file (tests that force a push in a throwaway repo set it, so nothing is written into that repo).
 function Add-ForceLog {
     try {
-        $log = $LogFile
+        $log = if ($LogFile) { $LogFile } else { $env:MAILCRANE_PREPUSH_FORCE_LOG }
         if (-not $log) {
             $common = "$(& git rev-parse --path-format=absolute --git-common-dir 2>$null)".Trim() -replace '\\', '/'
             if ($common -notmatch '/\.git$') { return }

@@ -56,6 +56,9 @@ try {
     New-Item -ItemType Directory -Force $times | Out-Null
     $saved = $env:MAILCRANE_PREPUSH_FORCE
     $env:MAILCRANE_PREPUSH_FORCE = '1'
+    # #2291: a forced run logs; keep the log out of the throwaway repo (git add -A would commit it).
+    $savedLog = $env:MAILCRANE_PREPUSH_FORCE_LOG
+    $env:MAILCRANE_PREPUSH_FORCE_LOG = Join-Path $dir 'force.log'
     Push-Location $repo
     try {
         Invoke-Git init -q .
@@ -128,6 +131,7 @@ try {
         }
     } finally {
         Pop-Location
+        if ($null -eq $savedLog) { Remove-Item Env:MAILCRANE_PREPUSH_FORCE_LOG -ErrorAction SilentlyContinue } else { $env:MAILCRANE_PREPUSH_FORCE_LOG = $savedLog }
         if ($null -eq $saved) { Remove-Item Env:MAILCRANE_PREPUSH_FORCE -ErrorAction SilentlyContinue } else { $env:MAILCRANE_PREPUSH_FORCE = $saved }
     }
 } finally {
