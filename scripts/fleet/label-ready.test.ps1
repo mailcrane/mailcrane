@@ -44,7 +44,7 @@ try {
 
     $r = Invoke-Label 4
     Check ($r.Code -eq 1) "gh fails: the script exits 1, not PowerShell's own code (got $($r.Code))"
-    Check ($r.Err -match "label-ready: couldn't add agent-ready to #1289 \(gh exit 4\)") "gh fails: the script's own message is on stderr (got '$($r.Err)')"
+    Check ($r.Err -match "label-ready: couldn't add agent-ready to #1289 \(gh failed; the gh-call line above has the status\)") "gh fails: the script's own message is on stderr (got '$($r.Err)')"
     Check ($r.Err -notmatch 'Write-Error|At line:|CategoryInfo') "gh fails: no PowerShell error record is printed (got '$($r.Err)')"
 } finally {
     $env:PATH = $savedPath

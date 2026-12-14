@@ -72,9 +72,7 @@ impl FakeTokenEndpoint {
         let shared = state.clone();
         let handle = tokio::spawn(async move {
             loop {
-                let Ok((stream, _)) = listener.accept().await else {
-                    break;
-                };
+                let (stream, _) = listener.accept().await;
                 let config = tls.config.clone();
                 let state = shared.clone();
                 tokio::spawn(async move {

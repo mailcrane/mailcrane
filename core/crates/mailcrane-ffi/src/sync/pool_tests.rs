@@ -2,7 +2,9 @@
 //! FFI, against the fake IMAP server.
 
 use super::pool::{PoolConfig, PoolError, Retry};
-use super::prefetch_tests::{imap_engine, imap_engine_with, raws, runtime_for_fakes};
+use super::prefetch_tests::{
+    imap_engine, imap_engine_with, raws, runtime_for_fakes, runtime_for_fakes_with,
+};
 use super::tests::Collect;
 use super::*;
 use mailcrane_testkit::FakeImap;
@@ -268,7 +270,10 @@ fn a_search_with_no_answer_keeps_the_connection() {
 
 #[test]
 fn opens_searches_and_syncs_together_leak_no_connections() {
-    let runtime = runtime_for_fakes();
+    // Five client threads (four opening, one syncing and searching) keep up
+    // to two connections busy at once: the fake gets a worker for each
+    // thread, so a starved runner can't stall one behind the other (#2356).
+    let runtime = runtime_for_fakes_with(5);
     let imap = fake(&runtime, 40);
     let dir = tempfile::tempdir().expect("tempdir");
     let (_lease, engine, path, folder) = imap_engine(&dir, &imap);
@@ -282,17 +287,22 @@ fn opens_searches_and_syncs_together_leak_no_connections() {
             let engine = engine.clone();
             scope.spawn(move || {
                 for id in chunk {
-                    assert_eq!(engine.fetch_body(*id), Ok(()));
+                    assert_eq!(engine.fetch_body(*id), Ok(()), "opening message {id}");
                 }
             });
         }
         let engine = engine.clone();
         let syncs = &syncs;
         scope.spawn(move || {
-            for _ in 0..3 {
-                assert!(engine.sync_folder(folder.0).is_ok());
+            // On failure, say which call failed and how (#2356).
+            for round in 0..3 {
+                if let Err(error) = engine.sync_folder(folder.0) {
+                    panic!("sync {round} failed: {error:?}");
+                }
                 syncs.fetch_add(1, Ordering::SeqCst);
-                assert!(engine.search_server(folder.0, "Message".into()).is_ok());
+                if let Err(error) = engine.search_server(folder.0, "Message".into()) {
+                    panic!("search {round} failed: {error:?}");
+                }
             }
         });
     });

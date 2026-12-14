@@ -94,6 +94,15 @@ pub fn install_secret_store(store: Arc<dyn PlatformSecretStore>) {
     }
 }
 
+/// The installed store for a sync or a send, which report a
+/// `SyncErrorKind` (#2347). None installed yet (a background job started
+/// before the app's setup) is temporary, like no network, and never a
+/// refused login.
+pub(crate) fn secret_store_for_sync(
+) -> Result<Arc<dyn SecretStore>, mailcrane_core::events::SyncErrorKind> {
+    secret_store().map_err(|_| mailcrane_core::events::SyncErrorKind::Network)
+}
+
 /// Held by every test that uses the process-wide slot, for its whole body
 /// (#1927). Under `cargo test` the tests share one process, so without it
 /// one test's store can replace another's between its install and its
@@ -165,6 +174,23 @@ pub(crate) fn install_for_test(store: Arc<dyn PlatformSecretStore>) -> SecretSto
         .write()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
     install_secret_store(store);
+    SecretStoreLease {
+        _guard: TestLeaseGuard::Alone(guard),
+    }
+}
+
+/// Takes the test lease alone and empties the slot, as before the app
+/// calls [`install_secret_store`] (#2347).
+#[cfg(test)]
+pub(crate) fn uninstall_for_test() -> SecretStoreLease {
+    mark_lease_taken();
+    let guard = TEST_LEASE
+        .write()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    match SECRET_STORE.write() {
+        Ok(mut slot) => *slot = None,
+        Err(poisoned) => *poisoned.into_inner() = None,
+    }
     SecretStoreLease {
         _guard: TestLeaseGuard::Alone(guard),
     }

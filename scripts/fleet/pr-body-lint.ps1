@@ -20,7 +20,7 @@ and a closing keyword next to an issue the PR doesn't fix (merge.ps1 refused #20
   Only with -Pr, which asks GitHub to compare; a body without the line is left alone.
 CI's auto-ready job runs it before it marks a draft ready; a bad body stays a draft with one comment.
 
-Exit codes: 0 clean; 1 problems (one `pr-body-lint: <problem>` line each); 2 wrong arguments or gh failed.
+Exit codes: 0 clean; 1 problems (one `pr-body-lint: <problem>` line each); 2 wrong arguments or gh failed; 3 GitHub rate-limited a gh call (Invoke-GhCall stops the script, rule 128).
 
 .PARAMETER Pr
 The pull request number.
@@ -49,6 +49,9 @@ param(
 )
 $ErrorActionPreference = 'Stop'
 . (Join-Path $PSScriptRoot 'issue-refs.ps1')
+# gh calls go through Invoke-GhCall (#2352): gh 2.105 prints a hint on stderr, which Windows PowerShell 5.1 raises as an error under Stop. PR_BODY_LINT_GH swaps gh in tests.
+. (Join-Path $PSScriptRoot 'gh-call.ps1')
+$gh = if ($env:PR_BODY_LINT_GH) { $env:PR_BODY_LINT_GH } else { 'gh' }
 
 # The problems in a body, one string each; none when it's clean. $ByGitHub: the issues GitHub's sidebar
 # links as closed ("#n"), which close like a keyword does.
@@ -152,8 +155,8 @@ if ($BodyFile) {
     if (-not (Test-Path -LiteralPath $BodyFile)) { Stop-Lint "$BodyFile doesn't exist." }
     $body = Get-Content -Raw -Encoding UTF8 -LiteralPath $BodyFile
 } else {
-    $json = & gh pr view $Pr --repo $Repo --json body,closingIssuesReferences,files,author,headRefOid
-    if ($LASTEXITCODE -ne 0) { Stop-Lint "gh pr view $Pr failed (exit $LASTEXITCODE)." }
+    $json = Invoke-GhCall $gh @('pr', 'view', "$Pr", '--repo', $Repo, '--json', 'body,closingIssuesReferences,files,author,headRefOid')
+    if (-not $json) { Stop-Lint "gh pr view $Pr failed." }
     $info = $json | ConvertFrom-Json
     $body = "$($info.body)"
     $sidebar = @($info.closingIssuesReferences | Where-Object { $_ } | ForEach-Object {
@@ -172,8 +175,8 @@ if ($BodyFile) {
     $headSha = "$($info.headRefOid)"
     $BugIssues = @()
     foreach ($n in @((@((Get-ClosingLineIssues $body $Repo)) + @((Get-ClosedIssues $body $Repo) | ForEach-Object { "#$_" }) + @($sidebar)) | Select-Object -Unique | ForEach-Object { $m = [regex]::Match("$_", '^#(\d+)$'); if ($m.Success) { [int]$m.Groups[1].Value } })) {
-        $issueJson = & gh issue view $n --repo $Repo --json labels,title
-        if ($LASTEXITCODE -ne 0) { Stop-Lint "gh issue view $n failed (exit $LASTEXITCODE)." }
+        $issueJson = Invoke-GhCall $gh @('issue', 'view', "$n", '--repo', $Repo, '--json', 'labels,title')
+        if (-not $issueJson) { Stop-Lint "gh issue view $n failed." }
         $issue = $issueJson | ConvertFrom-Json
         $labels = @($issue.labels | ForEach-Object { $_.name })
         if ($labels -contains 'bug' -or $labels -contains 'flaky' -or "$($issue.title)" -match '(?i)\bflaky\b') { $BugIssues += $n }

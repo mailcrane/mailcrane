@@ -542,9 +542,7 @@ impl FakeJmapBuilder {
         let _quirks = self.quirks;
         let handle = tokio::spawn(async move {
             loop {
-                let Ok((stream, _)) = listener.accept().await else {
-                    break;
-                };
+                let (stream, _) = listener.accept().await;
                 let requests = requests_for_server.clone();
                 let tls_config = tls.config.clone();
                 let config = config.clone();
