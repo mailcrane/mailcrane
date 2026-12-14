@@ -100,11 +100,12 @@ data class Step(
 
 /**
  * Where J/K goes, [delta] steps from the open message (#1317). Opened from a conversation that is still open,
- * through [threadOrder] (the order the conversation shows, as it is now), staying in it: at either end, or
+ * through [threadOrder] (the order the conversation shows, as last reported), staying in it: at either end, or
  * with the message and its remembered [neighbours] gone from it, nothing opens, never a folder row. Opened
  * from the folder list, or from a conversation closed since (side by side, the message stays open after its
  * conversation closes), through [listOrder] as before; the [neighbours] stand in there only when they are
- * from that folder's list. Opened from search, nothing: the results aren't at hand to step through.
+ * from that folder's list. Opened from search, the results aren't at hand: J/K step through [listOrder] only
+ * from a hit that list shows, and otherwise do nothing (they used to open the folder's first message).
  */
 fun stepTarget(
     position: StepPosition,
@@ -114,14 +115,21 @@ fun stepTarget(
     threadOrder: List<Long>,
     delta: Int,
 ): Step? {
-    val (shown, opened, from) = position
-    if (opened != null && from == OpenedFrom.SEARCH) return null
-    val threadId = origin?.threadId
-    if (threadId != null && threadId == position.openThreadId) {
-        return messageAtStep(threadOrder, shown, opened, delta, neighbours, firstWhenLost = false)
+    val (shown, opened, from, openThreadId) = position
+    // From the live state, not only the remembered origin, which is null while no folder is selected: a message
+    // opened from a conversation never steps to a folder row while that conversation is open.
+    val sameThread = origin?.threadId.let { it == null || it == openThreadId }
+    val inOpenThread = opened != null && from == OpenedFrom.THREAD && openThreadId != null && sameThread
+    if (inOpenThread) {
+        val threadNeighbours = neighbours.takeIf { origin?.threadId == openThreadId }
+        return messageAtStep(threadOrder, shown, opened, delta, threadNeighbours, firstWhenLost = false)
             ?.let { Step(it, OpenedFrom.THREAD) }
     }
-    val listNeighbours = neighbours.takeIf { threadId == null && origin?.folderId == position.folderId }
+    if (opened != null && from == OpenedFrom.SEARCH) {
+        return messageAtStep(listOrder, shown, opened, delta, null, firstWhenLost = false)
+            ?.let { Step(it, OpenedFrom.LIST) }
+    }
+    val listNeighbours = neighbours.takeIf { origin?.threadId == null && origin?.folderId == position.folderId }
     return messageAtStep(listOrder, shown, opened, delta, listNeighbours)?.let { Step(it, OpenedFrom.LIST) }
 }
 

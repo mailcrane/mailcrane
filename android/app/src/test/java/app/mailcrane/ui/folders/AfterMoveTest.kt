@@ -212,10 +212,22 @@ class AfterMoveTest {
     }
 
     @Test
-    fun fromSearchJAndKDoNothing() {
+    fun fromSearchJAndKDoNothingUnlessTheListShowsTheHit() {
         // The folder's first message used to open, unrelated to the search.
         val position = StepPosition(12, 12, OpenedFrom.SEARCH, openThreadId = null, folderId = 1)
         assertNull(stepTarget(position, null, null, folder, thread, 1))
         assertNull(stepTarget(position, null, null, folder, thread, -1))
+        // A hit the folder list shows (search closed, the message still open beside the list): from its row.
+        val inList = StepPosition(3, 3, OpenedFrom.SEARCH, openThreadId = null, folderId = 1)
+        assertEquals(Step(4, OpenedFrom.LIST), stepTarget(inList, null, null, folder, thread, 1))
+        assertEquals(Step(2, OpenedFrom.LIST), stepTarget(inList, null, null, folder, thread, -1))
+    }
+
+    @Test
+    fun fromAConversationWithNoOriginYetJAndKStillStayInIt() {
+        // No folder selected when it opened, so no origin: the open conversation still decides, never a folder row.
+        val position = StepPosition(12, 12, OpenedFrom.THREAD, openThreadId = 9, folderId = null)
+        assertEquals(Step(13, OpenedFrom.THREAD), stepTarget(position, null, null, folder, thread, 1))
+        assertNull(stepTarget(position.copy(shown = 99, opened = 98), null, null, folder, thread, 1))
     }
 }

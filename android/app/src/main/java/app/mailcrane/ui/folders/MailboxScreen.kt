@@ -19,6 +19,7 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.rememberUpdatedState
+import androidx.compose.runtime.saveable.Saver
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.saveable.rememberSaveableStateHolder
 import androidx.compose.runtime.setValue
@@ -159,7 +160,9 @@ fun MailboxScreen(
             // Next and previous message (J/K, ↓/↑) follow the order the list shows.
             var listOrder by remember { mutableStateOf<List<Long>>(emptyList()) }
             // The open conversation's messages, oldest first, for "After deleting or moving" (M4-15) and J/K (#1317).
-            var threadOrder by remember { mutableStateOf<List<Long>>(emptyList()) }
+            // Kept across a rotation: in one pane the conversation isn't shown under an open message, so it can't
+            // report its order again, and J/K would find none (#1317 self-review).
+            var threadOrder by rememberSaveable(stateSaver = idListSaver) { mutableStateOf<List<Long>>(emptyList()) }
             // From a notification or the widget (#926): in its own folder, the inbox (both only show inbox mail),
             // so Back lands on that list and J/K steps through it, not whatever folder was open (#641 review). The
             // inbox is chosen once per request ([openRequestStep]), so the user can change folder while it is
@@ -706,3 +709,6 @@ internal fun rememberMarkedMessages(
 
 /** The key of the search results' saved state; there is one search at a time (#1312). */
 private const val SEARCH_KEY = "search"
+
+/** A list of message ids, saved as a [LongArray] (#1317). */
+private val idListSaver: Saver<List<Long>, LongArray> = Saver(save = { it.toLongArray() }, restore = { it.toList() })
