@@ -133,7 +133,11 @@ is the Git Bash twin and shares the same mutex.
 Stress runs (#2013): a command with -Repeat or a loop with an explicit repeat count is refused with exit 4 while another job that isn't
 a stress run waits for a slot.
 
-Exit codes: the command's own; 2 for usage; 3 when it waited too long; 4 for a refused stress run. A run stopped by its watchdog or
+Shared target (#2343): a cargo job whose CARGO_TARGET_DIR another live heavy job from a different folder
+records is refused with exit 2, naming its seat, folder and pid (two worktrees on one target overwrite each
+other's artifacts). The same folder, an ended or dead record, and a known server don't count.
+
+Exit codes: the command's own; 2 for usage or a target in use by another folder; 3 when it waited too long; 4 for a refused stress run. A run stopped by its watchdog or
 by -Cancel ends with a forced exit code.
 
 .EXAMPLE
@@ -1242,6 +1246,32 @@ foreach ($old in @(Get-HeavyJobRecords $lockPath)) {
     }
 }
 Write-JobRecord
+
+# One target folder for two worktrees (#2343): their cargo jobs overwrite each other's crate artifacts, and
+# the result is false compile errors. A cargo job is refused (exit 2, before it waits for a slot) while
+# another live job from a different folder records the same CARGO_TARGET_DIR. The same folder is fine (cargo's
+# own lock serialises its jobs). Not counted: a record with an end, one whose process is gone or was reused
+# (Test-HeavyJobAlive checks pidStart), a job that isn't cargo, and a known server (#1210), which runs all day.
+function Get-FullTargetPath([string] $Path) {
+    try { return [IO.Path]::GetFullPath($Path.Replace('/', '\')).TrimEnd('\') } catch { return $null }
+}
+if ($isCargo -and $jobTarget) {
+    $myDir = Get-WorkDir
+    $clash = @(Get-HeavyJobRecords $lockPath | Where-Object {
+        [int]$_.pid -ne $PID -and $_.target -and $null -eq $_.endedTicks -and
+        ("$($_.target)" -and (Get-FullTargetPath "$($_.target)") -ieq $jobTarget) -and
+        ("$($_.dir)".Replace('/', '\').TrimEnd('\') -ine $myDir) -and
+        ("$($_.class)" -like 'cargo-*' -or ("$($_.class)" -eq '' -and "$($_.command)" -match '(^|[\\/\s])cargo(\.exe|\.cmd|\.bat)?\s')) -and
+        -not (Get-ServerBuilds 'cargo' @("$($_.command)" -split '\s+' | Select-Object -Skip 1)) -and
+        (Test-HeavyJobAlive ([int]$_.pid) ([long]$_.pidStart) $_.endedTicks)
+    } | Select-Object -First 1)
+    if ($clash.Count -gt 0) {
+        $c = $clash[0]
+        Remove-Item -Force -LiteralPath $jobRecordPath -ErrorAction SilentlyContinue
+        Write-Host "heavy: CARGO_TARGET_DIR $jobTarget is in use by $($c.seat) in $($c.dir) (pid $($c.pid)); set CARGO_TARGET_DIR to a folder of your own, e.g. .worktrees\target-<seat-or-issue>"
+        exit 2
+    }
+}
 
 # The priority queue (#2020): a waiting priority run leaves <lock file>.priority-<pid>, and a run that is
 # behind it doesn't take a slot. "Behind" is every run that isn't priority, and a priority run that began
