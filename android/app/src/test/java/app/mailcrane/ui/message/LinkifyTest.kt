@@ -40,6 +40,62 @@ class LinkifyTest {
     }
 
     @Test
+    fun an_address_after_other_characters_is_found_as_before() {
+        assertEquals(
+            listOf(
+                "ann@example.net" to "mailto:ann@example.net",
+                "bo.b+x@mail.example.org" to "mailto:bo.b+x@mail.example.org",
+                "...cy@example.com" to "mailto:...cy@example.com",
+                "dee@example.io" to "mailto:dee@example.io",
+            ),
+            links("(ann@example.net) x/bo.b+x@mail.example.org ...cy@example.com <dee@example.io>"),
+        )
+        // The second address starts where the first match ended.
+        assertEquals(
+            listOf(
+                "ann@example.net" to "mailto:ann@example.net",
+                "-bob@example.org" to "mailto:-bob@example.org",
+            ),
+            links("ann@example.net-bob@example.org"),
+        )
+    }
+
+    @Test
+    fun a_domain_longer_than_any_real_one_is_not_a_link() {
+        val labels = (1..130).joinToString(".") { "x$it" }
+        assertTrue(links("a@$labels.example.com").isEmpty())
+        // The label bound backs off to a shorter domain that ends in letters: still not a link.
+        assertTrue(links("a@ab.cd" + ".1".repeat(200) + ".com").isEmpty())
+        // A Kelvin sign isn't a domain letter, so it can't hide the rest of the run from the count.
+        assertTrue(links("a@b\u212A" + ".bb".repeat(200) + ".com").isEmpty())
+        // Upper-case schemes and addresses are still links.
+        assertEquals(listOf("HTTPS://EXAMPLE.COM" to "HTTPS://EXAMPLE.COM"), links("HTTPS://EXAMPLE.COM"))
+        assertEquals(listOf("ANN@EXAMPLE.COM" to "mailto:ANN@EXAMPLE.COM"), links("ANN@EXAMPLE.COM"))
+        // 253 characters is still a domain.
+        val d253 = "a".repeat(63) + "." + "b".repeat(63) + "." + "c".repeat(63) + "." + "d".repeat(57) + ".com"
+        assertEquals(253, d253.length)
+        assertEquals(listOf("x@$d253" to "mailto:x@$d253"), links("x@$d253"))
+        val long = "a".repeat(63)
+        assertEquals(1, links("a@$long.$long.$long.example.com").size)
+    }
+
+    // A hostile plain body: long runs with no space and no "@", a long address-like run, and many
+    // "@"s, each of which took quadratic time before #2250 (200 000 characters: minutes), and long
+    // dotted domains, which overflowed the regex engine's stack.
+    @Test(timeout = 5_000)
+    fun long_runs_are_scanned_in_linear_time() {
+        val n = 200_000
+        assertTrue(links("a".repeat(n)).isEmpty())
+        assertTrue(links("a.".repeat(n / 2)).isEmpty())
+        assertTrue(links("Zm9v".repeat(n / 4) + "=").isEmpty())
+        assertTrue(links("a@" + "b".repeat(n)).isEmpty())
+        assertTrue(links("a@" + "b.".repeat(n / 2) + "c").isEmpty())
+        assertTrue(links("a@" + "bb.".repeat(n / 3)).isEmpty())
+        assertTrue(links("a@".repeat(n / 2)).isEmpty())
+        assertEquals(1, links("a".repeat(n) + "@example.org").size)
+    }
+
+    @Test
     fun the_text_is_unchanged() {
         val text = "Hello https://example.org\nBye"
         assertEquals(text, linkify(text) {}.text)

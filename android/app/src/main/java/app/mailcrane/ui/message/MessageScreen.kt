@@ -1456,9 +1456,47 @@ internal fun formatFullDate(
     }
 
 // Web links (with a scheme or starting "www.") and email addresses. Deliberately strict, so plain
-// words with dots aren't turned into links.
+// words with dots aren't turned into links. An address's local part starts only where a run of its
+// characters starts (the lookbehind) or where the previous match ended (`\G`, so
+// "ann@example.net-bob@example.org" still gives two): the run up to the "@" is the same from any
+// later start, so the match is too, and the search stays linear. Without that, a long run with no
+// "@" was scanned again from each of its characters, quadratic time that froze the reader on a
+// hostile plain body (#2250). The label group is bounded because an unbounded repeat overflowed
+// the JVM regex engine's stack on a long dotted run; see [MAX_DOMAIN] for a match it cuts short.
+// Only the scheme is case-insensitive: Android's regex engine (ICU) folds case by Unicode, so a
+// case-insensitive [A-Z] there also takes the Kelvin sign and the long s, which [domainTooLong]
+// wouldn't count. The address classes spell out both cases, ASCII only, as it does (#2250).
 private val LINK =
-    Regex("""(?i)\b(?:https?://|www\.)[^\s<>"]+|[A-Z0-9._%+-]+@[A-Z0-9-]+(?:\.[A-Z0-9-]+)*\.[A-Z]{2,}\b""")
+    Regex(
+        """\b(?i:https?://|www\.)[^\s<>"]+""" +
+            """|(?:\G|(?<![A-Za-z0-9._%+-]))[A-Za-z0-9._%+-]+@[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+){0,125}""" +
+            """\.[A-Za-z]{2,}\b""",
+    ).toPattern()
+
+/**
+ * The longest domain an address can have (RFC 1035 §2.3.4: 255 octets on the wire, 253 as text). An
+ * address whose run of domain characters in the text is longer isn't linked: it isn't an address,
+ * and [LINK]'s 127 labels may have cut it short, so the link would go to a domain other than the
+ * one shown (#2250 review).
+ */
+private const val MAX_DOMAIN = 253
+
+/**
+ * Whether the run of domain characters (letters, digits, "." and "-") after the "@" at [at] in
+ * [text] is longer than [MAX_DOMAIN]. It reads at most [MAX_DOMAIN] + 1 of them, and the run ends
+ * at the next "@", so the search stays linear.
+ */
+private fun domainTooLong(
+    text: String,
+    at: Int,
+): Boolean {
+    var end = at + 1
+    val limit = minOf(text.length, at + 2 + MAX_DOMAIN)
+    while (end < limit && (text[end].isAsciiLetterOrDigit() || text[end] == '.' || text[end] == '-')) end++
+    return end - at - 1 > MAX_DOMAIN
+}
+
+private fun Char.isAsciiLetterOrDigit(): Boolean = this in 'a'..'z' || this in 'A'..'Z' || this in '0'..'9'
 
 /** Punctuation that usually ends a sentence rather than a link. */
 private const val TRAILING = ".,;:!?)]}'\""
@@ -1474,22 +1512,22 @@ internal fun linkify(
 ): AnnotatedString =
     buildAnnotatedString {
         append(text)
-        for (match in LINK.findAll(text)) {
-            var end = match.range.last + 1
-            while (end > match.range.first && text[end - 1] in TRAILING) end--
-            if (end <= match.range.first) continue
-            val found = text.substring(match.range.first, end)
+        // One matcher for every find, so `\G` is where the previous match ended.
+        val matcher = LINK.matcher(text)
+        while (matcher.find()) {
+            val start = matcher.start()
+            var end = matcher.end()
+            while (end > start && text[end - 1] in TRAILING) end--
+            if (end <= start) continue
+            val found = text.substring(start, end)
             val url =
                 when {
                     found.contains("://") -> found
                     found.startsWith("www.", ignoreCase = true) -> "https://$found"
+                    domainTooLong(text, text.indexOf('@', start)) -> continue
                     else -> "mailto:$found"
                 }
-            addLink(
-                LinkAnnotation.Clickable(url, styles) { onClick(url) },
-                match.range.first,
-                end,
-            )
+            addLink(LinkAnnotation.Clickable(url, styles) { onClick(url) }, start, end)
         }
     }
 
