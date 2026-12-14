@@ -138,7 +138,7 @@ The agent runs on a maintainer's Claude token, so:
 | `bug` · `feature` | What kind of issue it is: something broken, or something new |
 | `data-loss` | A bug that can lose mail or data. Reports count open ones as serious. |
 | `blocked` | Waiting on something outside this item (see its comments) |
-| `security` | Touches sign-in, credentials, TLS, encryption or the sanitiser (an area, not a vulnerability report: see [SECURITY.md](SECURITY.md)) |
+| `security` | Sign-in, credentials, TLS, encryption or the sanitiser. An area, not a vulnerability report (see [SECURITY.md](SECURITY.md)) |
 | `post-1.0` | Not until after 1.0. Please don't claim yet. |
 | `area:core` · `area:android` · `area:design` · `area:docs` · `area:ci` | Which part of the project |
 
