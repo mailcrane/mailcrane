@@ -116,6 +116,7 @@ import app.mailcrane.ui.message.openAttachment
 import app.mailcrane.ui.message.openLink
 import app.mailcrane.ui.message.quoteHeader
 import app.mailcrane.ui.message.rememberAttachmentHandlers
+import app.mailcrane.ui.messagelist.FollowOpenRow
 import app.mailcrane.ui.messagelist.HandedUndo
 import app.mailcrane.ui.messagelist.MessageRow
 import app.mailcrane.ui.messagelist.RowDateStyle
@@ -1004,6 +1005,22 @@ fun ConversationContent(
                     .mapTo(HashSet()) { it.key }
             }
         }
+        // J and K in two panes step through the conversation: its list follows the open message (#2324), to the
+        // fold that holds it while folded. Not the one open as the conversation opens: it starts at its first
+        // expanded message, as above.
+        FollowOpenRow(
+            listState,
+            openMessageIds,
+            rows
+                .indexOfFirst {
+                    when (it) {
+                        is ConversationItem.Collapsed -> it.message.id in openMessageIds
+                        is ConversationItem.Expanded -> it.message.id in openMessageIds
+                        is ConversationItem.Fold -> it.ids.any { id -> id in openMessageIds }
+                    }
+                }.takeIf { it >= 0 },
+            followAtStart = false,
+        )
         // TalkBack's swipe actions go on the row's own node (#1459), passed to [content] as a modifier.
         val swipeRow = @Composable { message: MessageSummary, content: @Composable (Modifier) -> Unit ->
             SwipeableRow(

@@ -567,6 +567,17 @@ private fun Messages(
                 state.messages.associate { it.id as Any to RowTarget.Message(it.id) }
             }
         }
+    // The open message's row, by its place in the list: each entry, a date header too, is one item (#2324). In the
+    // threads view, the conversation whose newest message is open, however long (#2324 review); an older message of
+    // one has no row the list can find, as [ThreadSummary] carries only its newest message's id (#2336).
+    val openIndex =
+        when {
+            openMessageIds.isEmpty() -> -1
+            showThreads ->
+                threadEntries.indexOfFirst { it is ListEntry.Row && it.item.newestMessageId in openMessageIds }
+            else -> messageEntries.indexOfFirst { it is ListEntry.Row && it.item.id in openMessageIds }
+        }.takeIf { it >= 0 }
+    FollowOpenRow(listState, openMessageIds, openIndex)
     LazyColumn(
         state = listState,
         // A tap as the list comes to rest opens the row (#905).
