@@ -1549,7 +1549,7 @@ impl SyncEngine {
         // Same errors as before #520: a missing or local-only account is
         // `NotFound` even when the secret store can't be opened.
         stored::remote_account(store, account)?;
-        let secrets = crate::secrets::secret_store().map_err(|_| events::SyncErrorKind::Auth)?;
+        let secrets = crate::secrets::secret_store_for_sync()?;
         stored::connect(
             store,
             secrets.as_ref(),
@@ -1626,7 +1626,7 @@ fn imap_login(
     // Never for a missing or local-only account (#289), whatever path got
     // here, and before the secret store is asked.
     stored::remote_account(store, account)?;
-    let secrets = crate::secrets::secret_store().map_err(|_| events::SyncErrorKind::Auth)?;
+    let secrets = crate::secrets::secret_store_for_sync()?;
     // Outside an async runtime (the connection pool), an OAuth account's
     // token is refreshed here; inside one, the async paths did it first.
     if tokio::runtime::Handle::try_current().is_err() {
@@ -1710,6 +1710,8 @@ mod gone_tests;
 mod jmap_sign_in_tests;
 #[cfg(test)]
 mod moved_tests;
+#[cfg(test)]
+mod no_store_tests;
 #[cfg(test)]
 mod outage_tests;
 #[cfg(test)]
