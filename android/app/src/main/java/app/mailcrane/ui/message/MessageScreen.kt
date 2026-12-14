@@ -59,6 +59,7 @@ import androidx.compose.material3.rememberTooltipState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.SideEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.produceState
@@ -668,6 +669,12 @@ internal fun MessageBodyContent(
      * the full reader answers, as for an invite.
      */
     receipt: ReceiptAnswering? = null,
+    /**
+     * Whether an HTML body's page has its own height yet (#2225 QA), from [SafeWebView]'s onLaidOut; a conversation's
+     * card holds the cards below it from counting as seen until it does. While the quoted part is open, its page's
+     * height counts too.
+     */
+    onBodyLaidOut: (Boolean) -> Unit = {},
 ) {
     val message = state.message
     Headers(message, headerExpanded) { onToggleHeader(message.id) }
@@ -698,7 +705,7 @@ internal fun MessageBodyContent(
         is MessageBody.Html -> {
             val dark = LocalDarkTheme.current
             val darken = darkenMessageBody()
-            val webView = @Composable { html: String, tag: String, m: Modifier ->
+            val webView = @Composable { html: String, tag: String, m: Modifier, laidOut: (Boolean) -> Unit ->
                 SafeWebView(
                     html = html,
                     allowRemote = state.remoteShown,
@@ -707,24 +714,39 @@ internal fun MessageBodyContent(
                     modifier = m.fillMaxWidth().testTag(tag),
                     darken = darken,
                     pageLoad = state.pageLoad,
+                    onLaidOut = laidOut,
                 )
             }
-            val document = @Composable { html: String, tag: String ->
+            val document = @Composable { html: String, tag: String, laidOut: (Boolean) -> Unit ->
                 if (dark && !darken) {
                     // Most HTML mail assumes a white page: show it on a light "paper" card in dark mode.
                     Surface(
                         shape = RoundedCornerShape(12.dp),
                         color = androidx.compose.ui.graphics.Color.White,
                         modifier = Modifier.fillMaxWidth().padding(horizontal = 8.dp),
-                    ) { webView(html, tag, Modifier.padding(4.dp)) }
+                    ) { webView(html, tag, Modifier.padding(4.dp), laidOut) }
                 } else {
-                    webView(html, tag, Modifier)
+                    webView(html, tag, Modifier, laidOut)
                 }
             }
-            document(body.html, "message-html")
-            QuotedPart(body.quotedHtml, quoteShown, { onToggleQuote(message.id) }) {
-                document(it, MESSAGE_QUOTED_HTML)
+            // The card has its height only once its page has, and its quote's page too while the quote is open
+            // (#2225 review): opening it holds the cards below until it's drawn; a closed quote has none to wait for.
+            // Plain fields, not state: each page tells as it changes, and the card does when the quote opens or closes.
+            val laidOut = remember { BodyLaidOut() }
+            val quoteOpen = quoteShown && body.quotedHtml != null
+            // Before the pages' own effects, which run in the order they were composed.
+            SideEffect { laidOut.quoteOpen = quoteOpen }
+            document(body.html, "message-html") {
+                laidOut.page = it
+                onBodyLaidOut(laidOut.now)
             }
+            QuotedPart(body.quotedHtml, quoteShown, { onToggleQuote(message.id) }) {
+                document(it, MESSAGE_QUOTED_HTML) { quote ->
+                    laidOut.quote = quote
+                    onBodyLaidOut(laidOut.now)
+                }
+            }
+            SideEffect { onBodyLaidOut(laidOut.now) }
         }
         // The view model downloads the body before showing the message.
         MessageBody.NotDownloaded -> {}
@@ -1087,6 +1109,16 @@ private fun QuotedPart(
         Text(stringResource(if (shown) R.string.message_hide_quoted else R.string.message_show_quoted))
     }
     if (shown) content(quoted)
+}
+
+/** Whether an HTML body's page, and its quote's, have their own height yet (#2225 review), for [MessageBodyContent]. */
+private class BodyLaidOut {
+    var page = false
+    var quote = false
+    var quoteOpen = false
+
+    /** The card's: its page's, and its quote's while that's open. */
+    val now: Boolean get() = page && (!quoteOpen || quote)
 }
 
 /** Test tags of the quoted part (#1376). */

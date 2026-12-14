@@ -27,6 +27,8 @@ import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.SideEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableIntStateOf
@@ -59,6 +61,7 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.viewinterop.AndroidView
 import app.mailcrane.R
 import app.mailcrane.core.InlinePart
+import kotlinx.coroutines.delay
 import java.io.ByteArrayInputStream
 
 /** The scheme the core rewrites `cid:` images to (`mailcrane-cid://part/<content-id>`). */
@@ -91,9 +94,16 @@ fun SafeWebView(
     modifier: Modifier = Modifier,
     darken: Boolean = false,
     pageLoad: Int = 0,
+    /**
+     * Whether the view has its page's height yet (#2225 QA): false from a new page, or a [pageLoad] that loads it
+     * again, until it's drawn; true for a page back on screen held at the height it had, and for the notice of a dead
+     * renderer.
+     */
+    onLaidOut: (Boolean) -> Unit = {},
 ) {
     val fontScale = LocalDensity.current.fontScale
     val currentInlinePart by rememberUpdatedState(inlinePart)
+    val currentOnLaidOut by rememberUpdatedState(onLaidOut)
     val currentOpenLink by rememberUpdatedState(onOpenLink)
     // The renderer died (#1802): the dead view leaves the composition at once (generation counts up, whatever the
     // HTML), so it's destroyed and never used again, even if new HTML arrives before the next frame. After a crash a
@@ -112,6 +122,8 @@ fun SafeWebView(
         if (crashed || justReloaded) gone = true else silentReloadAt = now
     }
     if (gone) {
+        // The notice has its own height.
+        SideEffect { currentOnLaidOut(true) }
         RenderGoneNotice(
             modifier = modifier,
             onRetry = { gone = false },
@@ -144,16 +156,73 @@ fun SafeWebView(
         // again first lays its page out at the zoomed-out overview scale (33815 px, then 135261, for a 6061 px page),
         // and a row that took those heights, as the list's anchor, shrank by ~128k px and threw the list 11 rows on.
         var settling by remember(html, width, fontScale) { mutableStateOf(false) }
+        // Whether the page that set [lastHeight] loaded remote images (#2225 self-review): a card back on screen
+        // whose page now loads without them (a trusted sender's images held again) isn't at the height it had.
+        val lastHeightRemote =
+            rememberSaveable(html, width, fontScale, key = "webHeightRemote:$width:$fontScale:${html.hashCode()}") {
+                mutableStateOf(false)
+            }
+        // Whether [lastHeight] came from a drawn page (#2225 review): a new page saves its heights as it loads (text
+        // first, then images that grow it), so one scrolled away before its draw comes back at a partial height. It's
+        // held at that height, but isn't laid out at once at it: only once its page is drawn.
+        val lastHeightDrawn =
+            rememberSaveable(html, width, fontScale, key = "webHeightDrawn:$width:$fontScale:${html.hashCode()}") {
+                mutableStateOf(false)
+            }
+        // Whether the page loaded last is drawn. Read by [onHeight], so kept beside [lastHeight] rather than per load.
+        val pageDrawn = remember(html, width, fontScale) { mutableStateOf(false) }
         val onHeight by rememberUpdatedState { px: Int ->
             laidOut.intValue = px
             // A height under the placeholder is a page still loading: not saved, so a card scrolled away before its
             // page is drawn comes back at its whole height, not that partial one (#1612 self-review).
             if (px >= placeholder.intValue) {
                 lastHeight.intValue = px
+                lastHeightRemote.value = allowRemote
+                lastHeightDrawn.value = pageDrawn.value
                 placeholder.intValue = 0
             }
         }
-        val onPageShown by rememberUpdatedState { placeholder.intValue = 0 }
+        // Whether the view has its page's height yet (#2225 QA), for onLaidOut: at once for a page back on screen that
+        // had one, loading as it did then (held at it while it loads again); for a new one, once its page is drawn,
+        // the view has settled (its height then reaches the row), and [MessageWebView.SETTLE_MS] more have passed for
+        // the list to take it (#2225 self-review: the view can settle for up to [MessageWebView.SETTLE_MAX_MS] after
+        // the draw). A page the view model loads again while it's on screen (a trusted sender's images released once
+        // the card is seen, #2225 review) is a new page too: it grows with its images.
+        // If its page isn't drawn within [MessageWebView.DRAW_MAX_MS] of this load being composed, it counts as laid
+        // out then, at whatever height it has (#2225 review): a trade-off, by intent. A drawn page is only told once
+        // every subresource has loaded, so besides a stuck renderer this also catches a released page with many remote
+        // images on a slow connection. The cards below it then count as seen at places it may still push them down
+        // from, but a page never drawn doesn't hold them unseen (unread, their images held) for ever.
+        val firstPageLoad = remember(html, width, fontScale) { pageLoad }
+        var drawn by remember(html, width, fontScale, pageLoad) { mutableStateOf(false) }
+        var laidOutPage by remember(html, width, fontScale, pageLoad) {
+            mutableStateOf(
+                pageLoad == firstPageLoad &&
+                    lastHeight.intValue > 0 &&
+                    lastHeightDrawn.value &&
+                    lastHeightRemote.value == allowRemote,
+            )
+        }
+        LaunchedEffect(html, width, fontScale, pageLoad, drawn, settling, laidOutPage) {
+            if (laidOutPage || !drawn || settling) return@LaunchedEffect
+            delay(MessageWebView.SETTLE_MS)
+            laidOutPage = true
+        }
+        LaunchedEffect(html, width, fontScale, pageLoad, laidOutPage) {
+            if (laidOutPage) return@LaunchedEffect
+            delay(MessageWebView.DRAW_MAX_MS)
+            laidOutPage = true
+        }
+        // Read here, so a change composes again and is told.
+        val laidOutNow = laidOutPage
+        SideEffect { currentOnLaidOut(laidOutNow) }
+        val onPageShown by rememberUpdatedState {
+            placeholder.intValue = 0
+            drawn = true
+            pageDrawn.value = true
+            // The height saved last is now the drawn page's, unless it was a placeholder's (none saved for this load).
+            if (lastHeight.intValue > 0) lastHeightDrawn.value = true
+        }
         val onSettling by rememberUpdatedState { now: Boolean -> settling = now }
         AndroidView(
             modifier =
@@ -227,6 +296,7 @@ fun SafeWebView(
                 val document = html to pageLoad
                 if (view.tag != document) {
                     view.tag = document
+                    pageDrawn.value = false
                     // The same document, back on screen in a new view or loaded again, holds the height it had
                     // until it's drawn; a new one has none (0).
                     placeholder.intValue = lastHeight.intValue

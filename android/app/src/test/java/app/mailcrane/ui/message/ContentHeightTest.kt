@@ -15,6 +15,7 @@ import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.testTag
@@ -23,6 +24,11 @@ import androidx.compose.ui.test.hasTestTag
 import androidx.compose.ui.test.junit4.AndroidComposeTestRule
 import androidx.compose.ui.test.junit4.createAndroidComposeRule
 import androidx.compose.ui.unit.dp
+import app.mailcrane.core.MessageAddress
+import app.mailcrane.core.MessageBody
+import app.mailcrane.core.MessageDetail
+import app.mailcrane.core.Priority
+import app.mailcrane.ui.theme.MailcraneTheme
 import kotlinx.coroutines.runBlocking
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertTrue
@@ -321,18 +327,312 @@ class ContentHeightTest {
         assertEquals("its own height once the longest settle has passed", px, heightPx())
     }
 
+    /**
+     * #2225 QA: a new page says it has its height only once it's drawn and that height has had the settle time to
+     * reach the list, so a conversation doesn't count the cards below it as seen while it has none. A page that
+     * had a height, back on screen, says so at once: it's held at that height.
+     */
+    @Test
+    fun aNewPageIsLaidOutOnlyOnceDrawn() {
+        val laidOut = mutableListOf<Boolean>()
+        val list = LazyListState()
+        // As [scrolledAwayAndBack] lays a card out: a header over the page, the rows of the conversation below.
+        compose.setContent {
+            LazyColumn(state = list) {
+                item {
+                    Column {
+                        Text("Sam, 09:12")
+                        body(onLaidOut = { laidOut += it })
+                    }
+                }
+                item { Text("Next message", Modifier.testTag(NEXT)) }
+                items(40) { Text("Row $it", Modifier.height(100.dp)) }
+            }
+        }
+        compose.waitForIdle()
+        page(DRAWN_PX)
+        assertEquals("settled, but its page not drawn yet", false, laidOut.last())
+
+        drawn()
+        assertEquals("drawn, its height not yet through to the list", false, laidOut.last())
+        timePasses(MessageWebView.SETTLE_MS)
+        assertEquals("drawn and settled", true, laidOut.last())
+
+        // Scrolled away and back (#2225 QA): the list keeps its saved height, so it's held at it at once.
+        compose.runOnUiThread { runBlocking { list.scrollToItem(30) } }
+        compose.waitForIdle()
+        compose.onNode(hasTestTag(WEB)).assertDoesNotExist()
+        laidOut.clear()
+        compose.runOnUiThread { runBlocking { list.scrollToItem(0) } }
+        compose.waitForIdle()
+        assertEquals("back at the height it had", DRAWN_PX, heightPx())
+        assertEquals("back, at the height it had", listOf(true), laidOut.distinct())
+    }
+
+    /**
+     * #2225 review: a new page saves its heights as it loads, so one scrolled away before it's drawn comes back held at
+     * that partial height. It isn't laid out at once at it, only once its page is drawn. Without the fix it said it had
+     * its height at once, and the cards below counted as seen at places its page then pushed them down from.
+     */
+    @Test
+    fun aPageScrolledAwayBeforeItsDrawIsLaidOutOnlyOnceDrawn() {
+        val laidOut = mutableListOf<Boolean>()
+        val list = LazyListState()
+        compose.setContent {
+            LazyColumn(state = list) {
+                item {
+                    Column {
+                        Text("Sam, 09:12")
+                        body(onLaidOut = { laidOut += it })
+                    }
+                }
+                items(40) { Text("Row $it", Modifier.height(100.dp)) }
+            }
+        }
+        compose.waitForIdle()
+        page(DRAWN_PX / 2)
+        assertEquals("its page still loading", false, laidOut.last())
+
+        compose.runOnUiThread { runBlocking { list.scrollToItem(30) } }
+        compose.waitForIdle()
+        compose.onNode(hasTestTag(WEB)).assertDoesNotExist()
+        laidOut.clear()
+        compose.runOnUiThread { runBlocking { list.scrollToItem(0) } }
+        compose.waitForIdle()
+        assertEquals("back at a height from before its draw", listOf(false), laidOut.distinct())
+        drawn()
+        throughToTheList()
+        assertEquals("its page drawn", true, laidOut.last())
+
+        // Drawn now: scrolled away and back again, it's laid out at once at the height it had.
+        compose.runOnUiThread { runBlocking { list.scrollToItem(30) } }
+        compose.waitForIdle()
+        laidOut.clear()
+        compose.runOnUiThread { runBlocking { list.scrollToItem(0) } }
+        compose.waitForIdle()
+        assertEquals("back after its draw", listOf(true), laidOut.distinct())
+    }
+
+    /**
+     * #2225 self-review: a trusted sender's card that comes back on screen with its images held again loads a page
+     * shorter than the height it had with them, so it isn't laid out at once at that height; only once its page is
+     * drawn. Without the fix it said it had its height at once, and the cards below counted as seen at places they
+     * didn't keep.
+     */
+    @Test
+    fun aPageBackWithItsImagesHeldIsLaidOutOnlyOnceDrawn() {
+        val laidOut = mutableListOf<Boolean>()
+        var remote by mutableStateOf(true)
+        val list = LazyListState()
+        compose.setContent {
+            LazyColumn(state = list) {
+                item {
+                    Column {
+                        Text("Sam, 09:12")
+                        body(allowRemote = remote, onLaidOut = { laidOut += it })
+                    }
+                }
+                items(40) { Text("Row $it", Modifier.height(100.dp)) }
+            }
+        }
+        compose.waitForIdle()
+        page(DRAWN_PX)
+        drawn()
+        throughToTheList()
+        assertEquals("drawn with its images", true, laidOut.last())
+
+        compose.runOnUiThread { runBlocking { list.scrollToItem(30) } }
+        compose.waitForIdle()
+        compose.onNode(hasTestTag(WEB)).assertDoesNotExist()
+        remote = false
+        laidOut.clear()
+        compose.runOnUiThread { runBlocking { list.scrollToItem(0) } }
+        compose.waitForIdle()
+        assertEquals("back with its images held", listOf(false), laidOut.distinct())
+        drawn()
+        throughToTheList()
+        assertEquals("its page without them drawn", true, laidOut.last())
+    }
+
+    /** A drawn page's view settles, then its height has the settle time to reach the list. */
+    private fun throughToTheList() {
+        timePasses(MessageWebView.SETTLE_MS)
+        timePasses(MessageWebView.SETTLE_MS)
+    }
+
+    /** #2225 QA: a page never drawn (a stuck renderer) doesn't hold the cards below it for ever. */
+    @Test
+    fun aPageNeverDrawnIsLaidOutAfterTheLongestWait() {
+        var laidOut: Boolean? = null
+        compose.setContent {
+            SafeWebView(html = "<p>Lunch?</p>", allowRemote = false, inlinePart = { null }, onOpenLink = {}) {
+                laidOut = it
+            }
+        }
+        compose.waitForIdle()
+        assertEquals(false, laidOut)
+        timePasses(MessageWebView.DRAW_MAX_MS)
+        assertEquals(true, laidOut)
+    }
+
+    /**
+     * #2225 review: a trusted sender's held page, released once its card is seen, loads again with its images and
+     * grows with them. It isn't laid out until that page is drawn, so the cards below it aren't counted as seen at
+     * places they won't keep. Without the fix it stayed laid out through the reload.
+     */
+    @Test
+    fun aPageLoadedAgainIsLaidOutOnlyOnceDrawn() {
+        val laidOut = mutableListOf<Boolean>()
+        var pageLoad by mutableIntStateOf(0)
+        compose.setContent {
+            LazyColumn {
+                item {
+                    SafeWebView(
+                        html = "<p>Lunch?</p>",
+                        allowRemote = false,
+                        inlinePart = { null },
+                        onOpenLink = {},
+                        pageLoad = pageLoad,
+                        onLaidOut = { laidOut += it },
+                    )
+                }
+            }
+        }
+        compose.waitForIdle()
+        page(DRAWN_PX)
+        drawn()
+        throughToTheList()
+        assertEquals("the first page, drawn", true, laidOut.last())
+
+        pageLoad = 1
+        compose.waitForIdle()
+        assertEquals("loading again, with its images", false, laidOut.last())
+        drawn()
+        assertEquals("drawn, its new height not yet through to the list", false, laidOut.last())
+        // The view settles first (#2225 self-review: up to SETTLE_MAX_MS after the draw), and only then its height
+        // has the settle time to reach the list.
+        timePasses(MessageWebView.SETTLE_MS)
+        assertEquals("settled, its height not yet through to the list", false, laidOut.last())
+        timePasses(MessageWebView.SETTLE_MS)
+        assertEquals("drawn and settled", true, laidOut.last())
+
+        // A reload that's never drawn doesn't hold the cards below for ever.
+        pageLoad = 2
+        compose.waitForIdle()
+        assertEquals(false, laidOut.last())
+        timePasses(MessageWebView.DRAW_MAX_MS)
+        assertEquals(true, laidOut.last())
+    }
+
+    /**
+     * #2225 review: opening an HTML body's quote holds the card (and so the cards below it) as not laid out until the
+     * quote's page is drawn too; a closed quote has nothing to wait for. Without the fix the quote's page said nothing.
+     */
+    @Test
+    fun aCardWithItsQuoteOpenIsLaidOutOnlyOnceBothPagesAre() {
+        val laidOut = mutableListOf<Boolean>()
+        var quoteShown by mutableStateOf(false)
+        val body =
+            MessageBody.Html(
+                html = "<p>Thanks!</p>",
+                remoteBlocked = 0u,
+                trackersRemoved = 0u,
+                trackers = emptyList(),
+                links = emptyList(),
+                quotedHtml = "<blockquote>older</blockquote>",
+            )
+        val state = MessageState.Ready(quoting(body), remoteAllowed = false)
+        compose.setContent {
+            MailcraneTheme {
+                LazyColumn {
+                    item {
+                        MessageBodyContent(
+                            state = state,
+                            headerExpanded = false,
+                            onToggleHeader = {},
+                            quoteShown = quoteShown,
+                            onToggleQuote = {},
+                            onLoadRemoteImages = {},
+                            inlinePart = { null },
+                            onOpenLink = {},
+                            onUnsubscribe = {},
+                            unsubscribeEmail = null,
+                            unsubscribeSending = false,
+                            onUnsnooze = {},
+                            onBodyLaidOut = { laidOut += it },
+                        )
+                    }
+                }
+            }
+        }
+        compose.waitForIdle()
+        assertEquals("its page not drawn yet", false, laidOut.last())
+        val main = webView()
+        compose.runOnUiThread { main.pageDrawn() }
+        compose.waitForIdle()
+        throughToTheList()
+        assertEquals("its page drawn, the quote closed", true, laidOut.last())
+
+        quoteShown = true
+        compose.waitForIdle()
+        assertEquals("the quote opened, its page not drawn yet", false, laidOut.last())
+        val quote = webViews().single { it !== main }
+        compose.runOnUiThread { quote.pageDrawn() }
+        compose.waitForIdle()
+        throughToTheList()
+        assertEquals("both pages drawn", true, laidOut.last())
+
+        quoteShown = false
+        compose.waitForIdle()
+        quoteShown = true
+        compose.waitForIdle()
+        assertEquals("opened again: a new page for the quote", false, laidOut.last())
+        quoteShown = false
+        compose.waitForIdle()
+        assertEquals("closed before it was drawn", true, laidOut.last())
+    }
+
+    private fun quoting(body: MessageBody) =
+        MessageDetail(
+            priority = Priority.NORMAL,
+            id = 1,
+            folderId = 7,
+            from = MessageAddress("Ben", "ben@example.org"),
+            to = listOf(MessageAddress("Me", "me@example.org")),
+            cc = emptyList(),
+            date = 1_764_700_000,
+            subject = "Re: Lunch",
+            isSeen = true,
+            isFlagged = false,
+            body = body,
+            attachments = emptyList(),
+        )
+
+    /** [ms] pass, on the compose clock and the main looper alike. */
+    private fun timePasses(ms: Long) {
+        compose.mainClock.advanceTimeBy(ms + 16)
+        compose.runOnUiThread { shadowOf(Looper.getMainLooper()).idleFor(Duration.ofMillis(ms + 16)) }
+        compose.waitForIdle()
+    }
+
     @Composable
-    private fun body(pageLoad: Int = 0) =
+    private fun body(
+        pageLoad: Int = 0,
+        allowRemote: Boolean = false,
+        onLaidOut: (Boolean) -> Unit = {},
+    ) {
         // The tag on a box around it: the height the card takes, placeholder included.
         Box(Modifier.testTag(WEB)) {
             SafeWebView(
                 html = "<p>Lunch?</p>",
-                allowRemote = false,
+                allowRemote = allowRemote,
                 inlinePart = { null },
                 onOpenLink = {},
                 pageLoad = pageLoad,
+                onLaidOut = onLaidOut,
             )
         }
+    }
 
     /** A card whose page was [px] tall, scrolled off the list and back: a new view, its page loading again. */
     private fun scrolledAwayAndBack(px: Int): LazyListState {
@@ -396,6 +696,15 @@ class ContentHeightTest {
     }
 
     private fun webView(): MessageWebView = find(compose.activity.window.decorView)!!
+
+    private fun webViews(): List<MessageWebView> = findAll(compose.activity.window.decorView)
+
+    private fun findAll(view: View): List<MessageWebView> =
+        (view as? MessageWebView)?.let { listOf(it) }
+            ?: (view as? ViewGroup)?.let { group ->
+                (0 until group.childCount).flatMap { findAll(group.getChildAt(it)) }
+            }
+            ?: emptyList()
 
     private fun find(view: View): MessageWebView? =
         view as? MessageWebView
