@@ -287,3 +287,22 @@ fn a_blank_braille_pattern_splits_words() {
     let html = format!("<p><a href=\"https://example.co.uk/\">{inner}</a></p>");
     assert_eq!(warned_site(&html), None);
 }
+
+/// #2279: an image's `alt` is drawn in its place when the image doesn't load
+/// (remote images are blocked by default), so it is link text the check reads.
+#[test]
+fn an_image_alt_naming_another_site_warns() {
+    let img = "<img src=\"https://example.org/x.png\" alt=\"https://example.com/login\">";
+    let html = format!("<p><a href=\"https://example.net/\">{img}</a></p>");
+    assert_eq!(warned_site(&html).as_deref(), Some("example.com"));
+    // Same host: nothing to warn about.
+    let html = format!("<p><a href=\"https://example.com/\">{img}</a></p>");
+    assert_eq!(warned_site(&html), None);
+    // An ordinary logo link: its alt is its text, and isn't a host.
+    let html = "<p><a href=\"https://acme.example/\"><img alt=\"Acme\"></a></p>";
+    assert_eq!(
+        links(html),
+        [("https://acme.example/".into(), "Acme".into())]
+    );
+    assert_eq!(warned_site(html), None);
+}

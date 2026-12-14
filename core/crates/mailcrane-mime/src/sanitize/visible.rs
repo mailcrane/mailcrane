@@ -1261,15 +1261,40 @@ impl Visibility {
         let pulls_left = frame
             .margin_left
             .is_some_and(|m| m.px(self.font_px()) < 0.0);
+        self.set_font_px(&mut frame);
+        self.stack.push(frame);
+        self.drop_leading_space = false;
+        Opened { breaks, pulls_left }
+    }
+
+    /// Sets `frame`'s font size from its own and the top of the stack's.
+    fn set_font_px(&self, frame: &mut Frame) {
         let parent_px = self.stack.last().map_or(DEFAULT_FONT_PX, |f| f.font_px);
         frame.font_px = match frame.font {
             Some(FontSize::Px(p)) => p,
             Some(FontSize::Times(t)) => parent_px * t,
             None => parent_px,
         };
+    }
+
+    /// Appends the part of `text` (already unescaped) a reader can see when
+    /// it is drawn by the void element `name` just opened, with its own
+    /// style: an image's `alt` (#2279). [`Visibility::open`] keeps no frame
+    /// for a void element, so one is pushed for this text and popped after.
+    pub(super) fn push_visible_in(
+        &mut self,
+        name: &str,
+        attrs: &[(&str, String)],
+        text: &str,
+        out: &mut String,
+    ) {
+        let name = name.to_ascii_lowercase();
+        let mut frame = Frame::new(&name, attrs, self.stack.last());
+        self.set_font_px(&mut frame);
         self.stack.push(frame);
-        self.drop_leading_space = false;
-        Opened { breaks, pulls_left }
+        self.push_visible(text, out);
+        // Pushing a frame marks nothing, so `past_first_line` is as it was.
+        self.stack.pop();
     }
 
     /// A closing tag. Returns whether it ends a line.

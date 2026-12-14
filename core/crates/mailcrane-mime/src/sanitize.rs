@@ -533,6 +533,32 @@ fn collect_links(html: &str) -> Vec<LinkText> {
     }
     // Only the first part of long text is needed.
     const BUDGET: usize = MAX_LINK_TEXT_CHARS.saturating_mul(8);
+    /// Adds text the reader may see to `link`: a text chunk, or with
+    /// `img` set, the `alt` of an image with those attributes, drawn with
+    /// the image's own style (#2279). One path for both, so they can't
+    /// drift.
+    fn add_chunk(
+        seen: &mut visible::Visibility,
+        link: &mut Open,
+        chunk: &str,
+        img: Option<&[(&str, String)]>,
+    ) {
+        if link.seen.len() < BUDGET {
+            match img {
+                Some(attrs) => seen.push_visible_in("img", attrs, chunk, &mut link.seen),
+                None => seen.push_visible(chunk, &mut link.seen),
+            }
+        }
+        if link.full.len() < BUDGET {
+            for c in chunk.chars().filter(|c| !invisible_in_link_text(*c)) {
+                if space_in_link_text(c) {
+                    visible::push_space(&mut link.full);
+                } else {
+                    link.full.push(c);
+                }
+            }
+        }
+    }
     // The text, and whether it was cut.
     let collapse = |s: &str| -> (String, bool) {
         let kept: String = s.chars().filter(|c| !invisible_in_link_text(*c)).collect();
@@ -606,18 +632,7 @@ fn collect_links(html: &str) -> Vec<LinkText> {
         let lt = pos.saturating_add(rel);
         if let Some(link) = open.last_mut().filter(|_| past_cap == 0) {
             let chunk = unescape(html.get(pos..lt).unwrap_or_default());
-            if link.seen.len() < BUDGET {
-                seen.push_visible(&chunk, &mut link.seen);
-            }
-            if link.full.len() < BUDGET {
-                for c in chunk.chars().filter(|c| !invisible_in_link_text(*c)) {
-                    if space_in_link_text(c) {
-                        visible::push_space(&mut link.full);
-                    } else {
-                        link.full.push(c);
-                    }
-                }
-            }
+            add_chunk(&mut seen, link, &chunk, None);
         }
         let Some(tag) = parse_tag(html, lt) else {
             // Closing tags aren't parsed as tags (no letter after `<`): skip
@@ -673,6 +688,18 @@ fn collect_links(html: &str) -> Vec<LinkText> {
             if opened.breaks {
                 visible::push_break(&mut link.seen);
                 visible::push_break(&mut link.full);
+            }
+        }
+        // An image's `alt` is drawn in its place when it doesn't load (and
+        // remote images are blocked by default), so it is link text too
+        // (#2279). It is read even when the image may load (remote content
+        // allowed, a `data:` or `cid:` image): a conservative superset, as
+        // the alt is drawn if loading later fails. The first `alt` counts,
+        // as the HTML parser keeps the first of a repeated attribute.
+        if tag.name.eq_ignore_ascii_case("img") {
+            let alt = attrs.iter().find(|(n, _)| *n == "alt").map(|(_, v)| v);
+            if let (Some(link), Some(alt)) = (open.last_mut().filter(|_| past_cap == 0), alt) {
+                add_chunk(&mut seen, link, alt, Some(&attrs));
             }
         }
         if is_link {
