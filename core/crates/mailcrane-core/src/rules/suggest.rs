@@ -6,11 +6,11 @@
 //! shows it through the FFI's display filters, and it is data, never
 //! instructions.
 
-use super::{collapse_spaces, domain_of};
+use super::domain_of;
 use crate::contacts::fold;
 use crate::threading::{normalize_subject, strip_reply_prefixes};
 use mailcrane_store::{AccountId, Store, StoreError};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 /// The condition a value is suggested for.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -148,7 +148,7 @@ fn senders(
     let mut matched: Vec<ValueSuggestion> =
         all.into_iter().filter(|s| wants(&p, &s.value)).collect();
     rank(&mut matched);
-    let wanted: Vec<String> = matched.iter().filter_map(|s| domain_of(&s.value)).collect();
+    let wanted: HashSet<String> = matched.iter().filter_map(|s| domain_of(&s.value)).collect();
     let mut domains: Vec<ValueSuggestion> = domains
         .into_iter()
         .filter(|d| wanted.contains(&d.value))
@@ -265,7 +265,7 @@ fn subjects(
         }
         at.insert(key, groups.len());
         groups.push(ValueSuggestion {
-            value: collapse_spaces(strip_reply_prefixes(&subject)),
+            value: strip_reply_prefixes(&subject).to_owned(),
             name: String::new(),
             messages: 1,
             newest: date,
@@ -540,7 +540,7 @@ mod tests {
         }
         let got = suggest_values(&store, Some(a), SuggestField::Subject, "", 50).expect("ok");
         // The value keeps the text the engine compares, controls included.
-        assert_eq!(values(&got), [("\u{202E}fdp.exe ש\u{200B}לום", 2)]);
+        assert_eq!(values(&got), [("\u{202E}fdp.exe  ש\u{200B}לום", 2)]);
     }
 
     #[test]

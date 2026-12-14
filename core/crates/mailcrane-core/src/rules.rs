@@ -190,20 +190,36 @@ pub fn preview(
         actions: vec![RuleAction::MarkRead],
         ..rule.clone()
     };
+    let keep = usize::try_from(limit.min(MAX_PREVIEW_SAMPLE)).unwrap_or(0);
+    // At most twice `keep` headers held at once: past that, the newest
+    // `keep` are kept and the rest dropped.
     let mut hits: Vec<MessageHeader> = Vec::new();
-    let matched = matches_in_folder(store, &draft, folder, now, |h| hits.push(h.clone()))?;
+    let matched = matches_in_folder(store, &draft, folder, now, |h| {
+        if keep == 0 {
+            return;
+        }
+        hits.push(h.clone());
+        if hits.len() >= keep.saturating_mul(2) {
+            newest_first(&mut hits);
+            hits.truncate(keep);
+        }
+    })?;
+    newest_first(&mut hits);
+    hits.truncate(keep);
+    Ok(RulePreview {
+        matched,
+        sample: hits,
+    })
+}
+
+/// Sorts headers by date, newest first, then by id, highest first.
+fn newest_first(hits: &mut [MessageHeader]) {
     hits.sort_by(|a, b| {
         b.details
             .date
             .cmp(&a.details.date)
             .then(b.id.0.cmp(&a.id.0))
     });
-    let keep = usize::try_from(limit.min(MAX_PREVIEW_SAMPLE)).unwrap_or(0);
-    hits.truncate(keep);
-    Ok(RulePreview {
-        matched,
-        sample: hits,
-    })
 }
 
 /// What a rule made from one message starts with (#2332).
@@ -220,8 +236,8 @@ pub struct RulePrefill {
     pub from_domain: Option<String>,
     /// The stored List-Id (inside the brackets).
     pub list_id: Option<String>,
-    /// The subject without reply prefixes, inner whitespace collapsed;
-    /// `None` when nothing is left.
+    /// The subject without reply prefixes, trimmed, inner whitespace as
+    /// stored; `None` when nothing is left.
     pub subject: Option<String>,
 }
 
@@ -244,7 +260,9 @@ pub fn prefill_for_message(
         .map(|a| a.trim().to_lowercase())
         .filter(|a| !a.is_empty());
     let from_domain = from_address.as_deref().and_then(domain_of);
-    let subject = collapse_spaces(crate::threading::strip_reply_prefixes(&d.subject));
+    // Inner whitespace stays: the engine compares it as stored, so a
+    // collapsed subject would miss the message it came from.
+    let subject = crate::threading::strip_reply_prefixes(&d.subject).to_owned();
     Ok(Some(RulePrefill {
         account_id: folder.details.account_id,
         folder_id: d.folder_id,
@@ -261,11 +279,6 @@ pub(crate) fn domain_of(address: &str) -> Option<String> {
     let (_, domain) = address.rsplit_once('@')?;
     let domain = domain.trim();
     (!domain.is_empty()).then(|| format!("@{domain}"))
-}
-
-/// Runs of whitespace as one space, trimmed.
-pub(crate) fn collapse_spaces(text: &str) -> String {
-    text.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
 /// The rule, if it and `folder` exist and the rule may run there (it is for
@@ -517,9 +530,17 @@ mod tests {
                 from_name: "Ana Example".into(),
                 from_domain: Some("@shop.example.org".into()),
                 list_id: Some("deals.example.org".into()),
-                subject: Some("Weekly deals".into()),
+                subject: Some("Weekly   deals".into()),
             }
         );
+        // A rule from the prefill matches the message it came from.
+        let rule = draft(vec![
+            RuleCondition::From(p.from_address.clone().expect("address")),
+            RuleCondition::Subject(p.subject.clone().expect("subject")),
+            RuleCondition::ListId(p.list_id.clone().expect("list")),
+        ]);
+        let got = preview(&store, &rule, f, NOW, 5).expect("ok");
+        assert_eq!(got.matched, 1, "the prefill matches its message");
         let id = add(&store, f, 2, None, "Re: Fwd:", 1, None);
         let p = prefill_for_message(&store, id).expect("ok").expect("found");
         assert_eq!(
@@ -566,6 +587,13 @@ mod tests {
             preview(&store, &rule, f, NOW, 1).expect("ok").sample.len(),
             1
         );
+        // Fewer sample rows than matches: still the newest, in order.
+        let all = draft(vec![RuleCondition::Subject("hello".into())]);
+        for (limit, want) in [(1, vec![ids[3]]), (2, vec![ids[3], ids[1]])] {
+            let p = preview(&store, &all, f, NOW, limit).expect("ok");
+            assert_eq!(p.matched, 4);
+            assert_eq!(p.sample.iter().map(|h| h.id).collect::<Vec<_>>(), want);
+        }
         let none = preview(&store, &rule, f, NOW, 0).expect("ok");
         assert_eq!((none.matched, none.sample.len()), (2, 0));
         // Another account's rule, a folder that's gone: nothing.

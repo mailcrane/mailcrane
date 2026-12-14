@@ -367,27 +367,39 @@ pub fn suggest_rule_values(
         .into_iter()
         .map(|s| RuleValueSuggestion {
             shown: match field {
-                RuleField::Subject => crate::messages::display_line(&s.value),
+                RuleField::Subject => shown_line(&s.value),
                 RuleField::From | RuleField::ToOrCc | RuleField::ListId => {
                     crate::messages::display_bare(&s.value)
                 }
             },
-            detail: crate::messages::display_line(&s.name),
+            detail: shown_line(&s.name),
             messages: s.messages,
             value: s.value,
         })
         .collect())
 }
 
+/// [`crate::messages::display_line`] without the default-ignorable
+/// characters too (zero-width and the like), for a subject or name that is
+/// shown but not compared.
+fn shown_line(text: &str) -> String {
+    crate::messages::display_line(text)
+        .chars()
+        .filter(|&c| !crate::messages::is_default_ignorable(c))
+        .collect()
+}
+
 /// What a rule made from one message starts with (#2332). The values are
-/// as stored, for the rule to compare; the sender writes all of them.
+/// as stored, for the rule to compare (the sender writes all of them); the
+/// name is only shown, so it is cleaned like any shown header.
 #[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
 pub struct RulePrefill {
     pub account_id: i64,
     pub folder_id: i64,
     /// Lower-case.
     pub from_address: Option<String>,
-    /// May be empty.
+    /// For showing: one line, without bidi controls or zero-width
+    /// characters; may be empty.
     pub from_name: String,
     /// `@` and the part after the address's last `@`.
     pub from_domain: Option<String>,
@@ -411,7 +423,7 @@ pub fn rule_prefill_for_message(
         account_id: p.account_id.0,
         folder_id: p.folder_id.0,
         from_address: p.from_address,
-        from_name: p.from_name,
+        from_name: shown_line(&p.from_name),
         from_domain: p.from_domain,
         list_id: p.list_id,
         subject: p.subject,
@@ -481,8 +493,8 @@ pub fn preview_rule(
                 };
                 RulePreviewRow {
                     message_id: h.id.0,
-                    from: crate::messages::display_line(from),
-                    subject: crate::messages::display_line(&d.subject),
+                    from: shown_line(from),
+                    subject: shown_line(&d.subject),
                     date: d.date,
                 }
             })
@@ -1210,7 +1222,7 @@ mod tests {
             name: "Bob \u{202E}evil",
             addr: "bob@example.com",
             to: "team@example.net",
-            subject: "Invoice \u{202E}fdp.exe",
+            subject: "Invoice \u{202E}fdp.exe\u{200B}",
             attach: true,
             age_days: 9,
             list_id: None,
@@ -1260,7 +1272,10 @@ mod tests {
             10,
         )
         .expect("subject");
-        assert_eq!(got[0].value, "Invoice \u{202E}fdp.exe", "the compared text");
+        assert_eq!(
+            got[0].value, "Invoice \u{202E}fdp.exe\u{200B}",
+            "the compared text"
+        );
         assert_eq!(got[0].shown, "Invoice fdp.exe", "what is shown");
         let got = suggest_rule_values(
             path.clone(),
@@ -1300,6 +1315,15 @@ mod tests {
                 list_id: Some("news.example.org".into()),
                 subject: Some("Weekly report".into()),
             }
+        );
+        let bob = rule_prefill_for_message(path.clone(), ids[2])
+            .expect("prefill")
+            .expect("found");
+        assert_eq!(bob.from_name, "Bob evil", "the shown name is cleaned");
+        assert_eq!(
+            bob.subject.as_deref(),
+            Some("Invoice \u{202E}fdp.exe\u{200B}"),
+            "the compared subject is as stored"
         );
         assert_eq!(rule_prefill_for_message(path.clone(), 99_999), Ok(None));
 
