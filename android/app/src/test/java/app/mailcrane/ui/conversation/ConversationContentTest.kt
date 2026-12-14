@@ -466,7 +466,10 @@ class ConversationContentTest {
         compose.waitForIdle()
     }
 
-    /** #2225 QA: a loading card isn't laid out; a failed one, or one with a plain-text body, is at once. */
+    /**
+     * #2225 QA: a loading card isn't laid out; one with a plain-text body is at once. A failed one is timed out
+     * (#2311): the cards below it count, but it has no body to be seen. Without the fix it was laid out.
+     */
     @Test
     fun aCardSaysWhetherItIsLaidOut() {
         var state: MessageState by mutableStateOf(MessageState.Loading)
@@ -484,7 +487,7 @@ class ConversationContentTest {
         compose.waitForIdle()
         state = MessageState.Failed(SyncErrorKind.NETWORK)
         compose.waitForIdle()
-        assertEquals("failed", LaidOut.DONE, laidOut)
+        assertEquals("failed", LaidOut.TIMED_OUT, laidOut)
     }
 
     /**

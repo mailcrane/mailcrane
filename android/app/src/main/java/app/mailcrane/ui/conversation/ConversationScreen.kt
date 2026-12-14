@@ -1205,6 +1205,7 @@ private fun ExpandedMessageBody(
         LoadedMessageBody(
             message,
             shown,
+            visible,
             loadingHeight,
             onLaidOut,
             snackbar,
@@ -1254,6 +1255,7 @@ internal fun LoadWhenVisible(
 private fun LoadedMessageBody(
     message: MessageSummary,
     shown: Boolean,
+    visible: Boolean,
     loadingHeight: Dp,
     onLaidOut: (LaidOut) -> Unit,
     snackbar: SnackbarHostState,
@@ -1269,14 +1271,19 @@ private fun LoadedMessageBody(
             // "On open" waits until the card is on screen enough (#2220, #1383 review).
             creationCallback = { factory -> factory.create(message.id, markWhenShown = true) },
         )
-    LaunchedEffect(viewModel, shown) { if (shown) viewModel.onShownEnough() }
     val state by viewModel.state.collectAsStateWithLifecycle()
+    // A failed card isn't seen, though it may stay on screen enough (#2311): seen once Try again loads it.
+    val failed = state is MessageState.Failed
+    LaunchedEffect(viewModel, shown, failed) { if (shown && !failed) viewModel.onShownEnough() }
     val context = LocalContext.current
     val resources = LocalResources.current
     val activity = LocalActivity.current
     ReadAgainWhenBack(
         key = viewModel,
-        shown = shown,
+        // A failed card is never seen (#2311), so its error back on screen reads again as soon as it peeks in, as a
+        // card's first read does (#2220): Try again needn't be tapped once the network is back. Its error row stays
+        // until the body is there, so the list doesn't jump (#2311 review).
+        shown = shown || (failed && visible),
         firstShowDone = { viewModel.firstShowDone },
         cardOn = { conversation.cardOn(message.id) },
         onShown = { viewModel.onShown(keepShown = true) },
@@ -1546,7 +1553,7 @@ internal fun ExpandedMessageCard(
     /**
      * Whether the card has its own height yet (#2225 QA, #2272): pending while it loads (timed out after
      * [MessageWebView.DRAW_MAX_MS]), or while an HTML body's page isn't drawn ([MessageBodyContent] says when it is);
-     * a failed card, or a plain-text body, has it at once.
+     * a plain-text body has it at once. A failed card is timed out: it has no body to be seen (#2311).
      */
     onLaidOut: (LaidOut) -> Unit = {},
 ) {
@@ -1565,6 +1572,9 @@ internal fun ExpandedMessageCard(
     if (!html) {
         val laidOut =
             when {
+                // A failed card has its height, but only its error and Try again show: none of its body is seen,
+                // so it doesn't count as seen itself, though the cards below it do (#2311).
+                state is MessageState.Failed -> LaidOut.TIMED_OUT
                 !loading -> LaidOut.DONE
                 loadingTooLong -> LaidOut.TIMED_OUT
                 else -> LaidOut.PENDING
