@@ -1089,10 +1089,12 @@ function Get-LifecycleRows($Data, [datetime] $At, [string] $Fleet = '') {
     # #1844: sev 1 first, then the lowest milestone (none last), then the oldest. A bug no longer outranks a lower sev.
     $rows += @($ready | Sort-Object @{ Expression = 'Sev' }, @{ Expression = 'Milestone' }, @{ Expression = 'Hours'; Descending = $true } | ForEach-Object { $_.Row })
     $cut = [bool]($repo.readyIssues.pageInfo -and $repo.readyIssues.pageInfo.hasNextPage)
-    if ($heldSev.Count -gt 0 -or $cut) {
-        $lowest = if ($heldSev.Count -gt 0) { ($heldSev | Measure-Object -Minimum).Minimum } else { 0 }
-        $rows += [pscustomobject]@{ Issue = [int]$lowest; Flag = 'READY-HELD-SEV'
-            Detail = "$($heldSev.Count) more agent-ready issues are sev 4-5 and held until after alpha$(if ($cut) { '; the list of ready issues is cut off, so more may be missing' })" }
+    if ($heldSev.Count -gt 0) {
+        $rows += [pscustomobject]@{ Issue = [int]($heldSev | Measure-Object -Minimum).Minimum; Flag = 'READY-HELD-SEV'
+            Detail = "$($heldSev.Count) more agent-ready issues are sev 4-5 and held until after alpha" }
+    }
+    if ($cut) {
+        $rows += [pscustomobject]@{ Issue = 0; Flag = 'READY-TRUNCATED'; Detail = 'the list of ready issues is cut off (too many or a page unreadable), so more may be missing' }
     }
     $rows += @($unrated | Sort-Object Issue)
     $reported = @{}
@@ -1812,5 +1814,5 @@ if (-not $NoBoardSync -and -not $Json -and -not $Report -and $Out -eq 'table' -a
     elseif ($kickCode -ne 0) { Write-Output "SCHEDULE-KICK WARNING: schedule-kick.ps1 exited $kickCode; nothing more dispatched this sweep; run schedule-kick.ps1 by hand to see why."; $kickFlag = $true }
 }
 Write-Output "pr-sweep: $($rows.Count) open, $($flagged.Count) flagged; $($issues.Count) issue(s) flagged; $($offline.Count) seat(s) offline; $($staleTasks.Count) stale seat task(s); $($seatRows.Count) idle seat(s); $($decisions.Count) decision(s), $($stale.Count) stale; $($gaps.Count) board gap(s); $($clashes.Count) migration clash(es); $($alerts.Count) alert(s); $($flakyFlagged.Count) flaky test(s) to file$(if ($kickFlag) { '; a schedule needs a look' })$(if ($memoryLow) { '; memory is low' })$(if ($heavyStuck) { '; the heavy slot is stuck' })$(if ($heavyError) { '; the heavy check failed' })$(if ($stalled.Count -gt 0) { "; $($stalled.Count) stalled wait(s)" })$(if ($stalledError) { '; the stalled-wait check failed' })."
-if ($flagged.Count -gt 0 -or $issues.Count -gt 0 -or $stale.Count -gt 0 -or $busDown -or $diskLow -or $heavyStuck -or $heavyError -or $stalled.Count -gt 0 -or $stalledError -or $offline.Count -gt 0 -or $clashes.Count -gt 0 -or $alerts.Count -gt 0 -or $flakyFlagged.Count -gt 0 -or $kickFlag) { exit 1 }
+if ($flagged.Count -gt 0 -or @($issues | Where-Object { $_.Flag -ne 'READY-HELD-SEV' }).Count -gt 0 -or $stale.Count -gt 0 -or $busDown -or $diskLow -or $heavyStuck -or $heavyError -or $stalled.Count -gt 0 -or $stalledError -or $offline.Count -gt 0 -or $clashes.Count -gt 0 -or $alerts.Count -gt 0 -or $flakyFlagged.Count -gt 0 -or $kickFlag) { exit 1 }
 exit 0

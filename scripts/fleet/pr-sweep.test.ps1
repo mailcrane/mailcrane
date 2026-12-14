@@ -987,7 +987,7 @@ Check ($allHeldRows.Count -eq 1 -and $allHeldRows[0].Flag -eq 'READY-HELD-SEV' -
 # A list still cut off after the last page says so.
 $cutData = Sev-Data
 $cutData.data.repository.readyIssues | Add-Member -NotePropertyName pageInfo -NotePropertyValue ([pscustomobject]@{ hasNextPage = $true; endCursor = 'x' })
-Check (@(Get-LifecycleRows $cutData $lifeNow $fleet | Where-Object { $_.Flag -eq 'READY-HELD-SEV' })[0].Detail -match 'cut off') 'sev: a ready list that is cut off says so on the count line'
+Check (@(Get-LifecycleRows $cutData $lifeNow $fleet | Where-Object { $_.Flag -eq 'READY-TRUNCATED' })[0].Detail -match 'cut off') 'sev: a ready list that is cut off says so in its own row'
 # Get-Sev's tricky inputs.
 Check ((Get-Sev @('sev:3', 'sev:1', 'bug')) -eq 1) 'sev: two sev labels take the lowest number'
 Check ((Get-Sev @('Sev:2')) -eq 2) 'sev: the label matches case-insensitively'
