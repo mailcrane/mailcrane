@@ -1,0 +1,51 @@
+# #2253, fling variant of 2253-scroll-html-conversation.yaml (QA: 3 of 6
+# crashed): quick drags (250 ms) that fling cards past, several web views
+# created and released within a few frames. Down past message 3 and back up
+# to message 1, ten times, with the same checks after each leg.
+appId: app.mailcrane.debug
+tags: [fixtures]
+---
+- runFlow: ../common/start-with-test-mail.yaml
+- scrollUntilVisible:
+    element: ".*Long thread for scrolling back.*"
+    direction: DOWN
+    timeout: 60000
+- tapOn: ".*Long thread for scrolling back.*"
+# The conversation opens at its oldest message.
+- extendedWaitUntil:
+    visible: "Message 1 of 24.*"
+    timeout: 30000
+- repeat:
+    times: 10
+    commands:
+      # Down past message 3 (a tall HTML message) to a later message.
+      - repeat:
+          while:
+            notVisible: "Message ([4-9]|1[0-9]|2[0-4]) of 24.*"
+          times: 20
+          commands:
+            - swipe:
+                start: 50%,75%
+                end: 50%,42%
+                duration: 250
+      # A crash leaves the app. extendedWaitUntil, not assertVisible: a web
+      # view's text reaches the accessibility tree only once it has settled.
+      - extendedWaitUntil:
+          visible: "Message ([4-9]|1[0-9]|2[0-4]) of 24.*"
+          timeout: 10000
+      - assertVisible: "Back"
+      # Back up to the top: every card's web view is released and made again.
+      - repeat:
+          while:
+            notVisible: "Message 1 of 24.*"
+          times: 30
+          commands:
+            - swipe:
+                start: 50%,42%
+                end: 50%,75%
+                duration: 250
+      - extendedWaitUntil:
+          visible: "Message 1 of 24.*"
+          timeout: 10000
+      - assertVisible: "Back"
+- takeScreenshot: 2253-fling-html-conversation
