@@ -64,6 +64,12 @@ class LinkifyTest {
     fun a_domain_longer_than_any_real_one_is_not_a_link() {
         val labels = (1..130).joinToString(".") { "x$it" }
         assertTrue(links("a@$labels.example.com").isEmpty())
+        // The label bound backs off to a shorter domain that ends in letters: still not a link.
+        assertTrue(links("a@ab.cd" + ".1".repeat(200) + ".com").isEmpty())
+        // 253 characters is still a domain.
+        val d253 = "a".repeat(63) + "." + "b".repeat(63) + "." + "c".repeat(63) + "." + "d".repeat(57) + ".com"
+        assertEquals(253, d253.length)
+        assertEquals(listOf("x@$d253" to "mailto:x@$d253"), links("x@$d253"))
         val long = "a".repeat(63)
         assertEquals(1, links("a@$long.$long.$long.example.com").size)
     }

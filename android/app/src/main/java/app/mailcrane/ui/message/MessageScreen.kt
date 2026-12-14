@@ -1470,11 +1470,29 @@ private val LINK =
     ).toPattern()
 
 /**
- * The longest domain an address can have (RFC 1035 §2.3.4: 255 octets on the wire, 253 as text). A
- * longer one isn't linked: it isn't an address, and [LINK]'s 127 labels may have cut it short, so
- * the link would go to a domain other than the one shown.
+ * The longest domain an address can have (RFC 1035 §2.3.4: 255 octets on the wire, 253 as text). An
+ * address whose run of domain characters in the text is longer isn't linked: it isn't an address,
+ * and [LINK]'s 127 labels may have cut it short, so the link would go to a domain other than the
+ * one shown (#2250 review).
  */
 private const val MAX_DOMAIN = 253
+
+/**
+ * Whether the run of domain characters (letters, digits, "." and "-") after the "@" at [at] in
+ * [text] is longer than [MAX_DOMAIN]. It reads at most [MAX_DOMAIN] + 1 of them, and the run ends
+ * at the next "@", so the search stays linear.
+ */
+private fun domainTooLong(
+    text: String,
+    at: Int,
+): Boolean {
+    var end = at + 1
+    val limit = minOf(text.length, at + 2 + MAX_DOMAIN)
+    while (end < limit && (text[end].isAsciiLetterOrDigit() || text[end] == '.' || text[end] == '-')) end++
+    return end - at - 1 > MAX_DOMAIN
+}
+
+private fun Char.isAsciiLetterOrDigit(): Boolean = this in 'a'..'z' || this in 'A'..'Z' || this in '0'..'9'
 
 /** Punctuation that usually ends a sentence rather than a link. */
 private const val TRAILING = ".,;:!?)]}'\""
@@ -1502,7 +1520,7 @@ internal fun linkify(
                 when {
                     found.contains("://") -> found
                     found.startsWith("www.", ignoreCase = true) -> "https://$found"
-                    found.substringAfter('@').length > MAX_DOMAIN -> continue
+                    domainTooLong(text, text.indexOf('@', start)) -> continue
                     else -> "mailto:$found"
                 }
             addLink(LinkAnnotation.Clickable(url, styles) { onClick(url) }, start, end)
