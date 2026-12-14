@@ -787,6 +787,11 @@ fn filter_attribute<'a>(
             (!filtered.is_empty() || !mark.is_empty())
                 .then(|| Cow::Owned(format!("{mark}{filtered}")))
         }
+        // A marker's number is drawn as letters in an alphabetic or Roman
+        // style, text the link check never reads (#2282): 0 to 99 spells no word.
+        ("ol", "start") | ("li", "value") => list_number(value)
+            .is_some_and(|n| (0..=99).contains(&n))
+            .then_some(Cow::Borrowed(value)),
         // A size or spacing attribute past reach goes, like the CSS one (#1123).
         _ if attribute_out_of_reach(element, attribute, value) => None,
         _ => Some(Cow::Borrowed(value)),
@@ -1487,6 +1492,25 @@ fn html_dimension(value: &str) -> Option<(f32, bool)> {
         .ok()
         .filter(|n| n.is_finite())?;
     Some((n, percent))
+}
+
+/// An `ol start` or `li value` as a browser reads it (HTML §2.3.4.1, rules
+/// for parsing integers): ASCII whitespace skipped, an optional `+` or `-`,
+/// one or more digits, and whatever follows ignored, so `5x` is 5 and `1e9`
+/// is 1. `None` with no digits, or past 6 of them (out of any range a caller
+/// keeps, and never an overflow).
+fn list_number(value: &str) -> Option<i32> {
+    let v = value.trim_start_matches(|c: char| c.is_ascii_whitespace());
+    let (negative, v) = match v.strip_prefix('-') {
+        Some(rest) => (true, rest),
+        None => (false, v.strip_prefix('+').unwrap_or(v)),
+    };
+    let digits = v.find(|c: char| !c.is_ascii_digit()).unwrap_or(v.len());
+    if digits == 0 || digits > 6 {
+        return None;
+    }
+    let n = v.get(..digits)?.parse::<i32>().ok()?;
+    Some(if negative { -n } else { n })
 }
 
 /// Why an `<img>` is a tracker, if it is one: a known service first, then
