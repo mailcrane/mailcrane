@@ -31,6 +31,84 @@ mod suite {
             .expect("TLS handshake")
     }
 
+    /// Connects and resets at once (#2356): the connection is closed with a
+    /// RST, which can fail the server's `accept()` on Windows.
+    async fn connect_and_reset(addr: std::net::SocketAddr) {
+        let stream = TcpStream::connect(addr).await.expect("connect");
+        stream.set_zero_linger().expect("zero linger");
+        drop(stream);
+    }
+
+    /// After a client that reset at once, the fake still completes a TLS
+    /// handshake with the next one (#2356).
+    async fn serves_tls_after_a_reset(addr: std::net::SocketAddr, root_der: &[u8]) {
+        connect_and_reset(addr).await;
+        tokio::time::timeout(Duration::from_secs(10), open_tls(addr, root_der))
+            .await
+            .expect("the next client is served");
+    }
+
+    #[tokio::test]
+    async fn imap_serves_the_next_client_after_one_resets() {
+        let imap = FakeImap::builder().start().await.expect("imap starts");
+        let before = imap.connections_accepted();
+        serves_tls_after_a_reset(imap.addr(), imap.root_cert_der()).await;
+        // The reset one may or may not have been accepted; the next one was.
+        assert!(imap.connections_accepted() > before);
+    }
+
+    #[tokio::test]
+    async fn smtp_serves_the_next_client_after_one_resets() {
+        let smtp = FakeSmtp::builder().start().await.expect("smtp starts");
+        serves_tls_after_a_reset(smtp.addr(), smtp.root_cert_der()).await;
+        assert!(smtp.connections() >= 1);
+    }
+
+    #[tokio::test]
+    async fn jmap_serves_the_next_client_after_one_resets() {
+        let jmap = FakeJmap::builder().start().await.expect("jmap starts");
+        serves_tls_after_a_reset(jmap.addr(), jmap.root_cert_der()).await;
+    }
+
+    #[tokio::test]
+    async fn https_serves_the_next_client_after_one_resets() {
+        let https = crate::FakeHttps::builder()
+            .start()
+            .await
+            .expect("https starts");
+        serves_tls_after_a_reset(https.addr(), https.root_cert_der()).await;
+    }
+
+    #[tokio::test]
+    async fn the_token_endpoint_serves_the_next_client_after_one_resets() {
+        let oauth = crate::FakeTokenEndpoint::start()
+            .await
+            .expect("oauth starts");
+        let port = oauth
+            .token_url()
+            .rsplit_once(':')
+            .and_then(|(_, rest)| rest.split('/').next()?.parse::<u16>().ok())
+            .expect("port in the token URL");
+        let addr = std::net::SocketAddr::from((std::net::Ipv4Addr::LOCALHOST, port));
+        serves_tls_after_a_reset(addr, oauth.root_cert_der()).await;
+    }
+
+    #[tokio::test]
+    async fn sieve_greets_the_next_client_after_one_resets() {
+        let sieve = crate::FakeSieve::builder()
+            .start()
+            .await
+            .expect("sieve starts");
+        connect_and_reset(sieve.addr()).await;
+        let mut next = TcpStream::connect(sieve.addr()).await.expect("connect");
+        let mut greeting = [0_u8; 64];
+        let read = tokio::time::timeout(Duration::from_secs(10), next.read(&mut greeting))
+            .await
+            .expect("greeted in time")
+            .expect("read");
+        assert!(read > 0, "the next client is greeted");
+    }
+
     /// `cargo xtask dev-mail` (#403): a client that trusts only the dev CA
     /// accepts both servers under the emulator's name for the host, and the
     /// CA is what `root_cert_der()` reports.

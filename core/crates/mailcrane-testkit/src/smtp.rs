@@ -86,12 +86,9 @@ impl FakeSmtpBuilder {
         let connections_for_server = connections.clone();
         let handle = tokio::spawn(async move {
             loop {
-                let accepted = tokio::select! {
-                    accepted = tls_listener.accept() => accepted.map(|(stream, _)| (stream, true)),
-                    accepted = plain_listener.accept() => accepted.map(|(stream, _)| (stream, false)),
-                };
-                let Ok((stream, implicit_tls)) = accepted else {
-                    break;
+                let (stream, implicit_tls) = tokio::select! {
+                    (stream, _) = tls_listener.accept() => (stream, true),
+                    (stream, _) = plain_listener.accept() => (stream, false),
                 };
                 connections_for_server.fetch_add(1, Ordering::SeqCst);
                 if down_for_server.load(std::sync::atomic::Ordering::SeqCst) {

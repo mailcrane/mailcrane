@@ -92,9 +92,7 @@ impl FakeHttpsBuilder {
         let body = Bytes::from(self.body);
         let handle = tokio::spawn(async move {
             loop {
-                let Ok((stream, _)) = listener.accept().await else {
-                    break;
-                };
+                let (stream, _) = listener.accept().await;
                 let recorded = recorded.clone();
                 let config = tls.config.clone();
                 let location = location.clone();

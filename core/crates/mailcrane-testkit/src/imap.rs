@@ -280,12 +280,9 @@ impl FakeImapBuilder {
         let (loop_connections, loop_accepted) = (connections.clone(), accepted.clone());
         let handle = tokio::spawn(async move {
             loop {
-                let accepted = tokio::select! {
-                    accepted = tls_listener.accept() => accepted.map(|(stream, _)| (stream, true)),
-                    accepted = plain_listener.accept() => accepted.map(|(stream, _)| (stream, false)),
-                };
-                let Ok((stream, implicit_tls)) = accepted else {
-                    break;
+                let (stream, implicit_tls) = tokio::select! {
+                    (stream, _) = tls_listener.accept() => (stream, true),
+                    (stream, _) = plain_listener.accept() => (stream, false),
                 };
                 let tls_config = tls.config.clone();
                 let shared = shared.clone();
