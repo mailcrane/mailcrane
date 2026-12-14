@@ -55,21 +55,22 @@ data class RecipientChip(
 ) {
     val isValid: Boolean get() = problem == null
 
-    /**
-     * The name the chip may show: none when it holds an at sign (#2273). Such a name reads as an address, as in
-     * "ceo@bank.example" <spy@evil.example>, whether a link, a sender's From (a reply, a suggestion) or a draft
-     * chose it; the real address is shown instead.
-     */
-    val shownName: String get() = name.takeUnless { n -> n.any { it in AT_SIGNS } }.orEmpty()
+    /** The name the chip may show: [recipientName]. */
+    val shownName: String get() = recipientName(name)
 
     /** What the chip shows: the [shownName], else the address, else the text as typed. */
     val label: String get() = shownName.ifBlank { email }.ifBlank { text }
-
-    private companion object {
-        /** The at sign and its full-width and small look-alikes. */
-        const val AT_SIGNS = "@\uFF20\uFE6B"
-    }
 }
+
+/** The at sign and its full-width and small look-alikes. */
+private const val AT_SIGNS = "@\uFF20\uFE6B"
+
+/**
+ * The name a recipient chip or suggestion may show: none when it holds an at sign (#2273). Such a name reads as an
+ * address, as in "ceo@bank.example" <spy@evil.example>, whether a link, a sender's From (a reply, a suggestion) or a
+ * draft chose it; the real address is shown instead.
+ */
+internal fun recipientName(name: String): String = name.takeUnless { n -> n.any { it in AT_SIGNS } }.orEmpty()
 
 /** A To, Cc or Bcc field: finished chips and the text still being typed. */
 data class RecipientFieldState(

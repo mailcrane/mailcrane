@@ -21,13 +21,17 @@ import androidx.compose.ui.test.hasSetTextAction
 import androidx.compose.ui.test.hasTestTag
 import androidx.compose.ui.test.hasText
 import androidx.compose.ui.test.junit4.createComposeRule
+import androidx.compose.ui.test.onAllNodesWithText
 import androidx.compose.ui.test.onNodeWithTag
+import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performSemanticsAction
 import androidx.compose.ui.test.performTouchInput
 import androidx.compose.ui.text.TextLayoutResult
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.DpRect
 import androidx.compose.ui.unit.dp
+import app.mailcrane.contacts.RecipientSuggestion
+import app.mailcrane.core.RecipientProblem
 import app.mailcrane.ui.theme.MailcraneTheme
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -155,6 +159,41 @@ class RecipientFieldLayoutTest {
         val cut = layoutOf(inRow("name", name))
         assertEquals(1, cut.lineCount)
         assertTrue("a cut name ends in an ellipsis", cut.isLineEllipsized(0))
+    }
+
+    @Test
+    @Config(fontScale = 2f, qualifiers = "en-rGB-w320dp-h914dp")
+    fun aLongInvalidEntryStaysOnOneLine() {
+        // An invalid entry gets no mail and can be a long paste: it doesn't wrap and push the body off screen.
+        val junk = "not an address ".repeat(40).trim()
+        show(
+            "junk" to RecipientFieldState(chips = listOf(RecipientChip(junk, "", "", RecipientProblem.MISSING_AT))),
+            width = 320.dp,
+        )
+        val cut = layoutOf(inRow("junk", junk))
+        assertEquals(1, cut.lineCount)
+        assertTrue("a cut entry ends in an ellipsis", cut.isLineEllipsized(0))
+    }
+
+    @Test
+    fun aSuggestionNeverHeadsWithANameHoldingAnAtSign() {
+        // #2273: a past sender chose "ceo@bank.example" as their name; the suggestion is headed by the real address.
+        compose.setContent {
+            MailcraneTheme {
+                RecipientSuggestions(
+                    listOf(
+                        RecipientSuggestion("ceo@bank.example", "spy@evil.example"),
+                        RecipientSuggestion("ceo\uFF20bank.example", "spy2@evil.example"),
+                        RecipientSuggestion("Ann", "ann@example.org"),
+                    ),
+                ) {}
+            }
+        }
+        assertEquals(0, compose.onAllNodesWithText("bank.example", substring = true).fetchSemanticsNodes().size)
+        compose.onNodeWithText("spy@evil.example").assertExists()
+        compose.onNodeWithText("spy2@evil.example").assertExists()
+        compose.onNodeWithText("Ann").assertExists()
+        compose.onNodeWithText("ann@example.org").assertExists()
     }
 
     @Test

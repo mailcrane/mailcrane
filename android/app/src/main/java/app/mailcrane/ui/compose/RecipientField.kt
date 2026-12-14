@@ -233,16 +233,17 @@ private fun RecipientChipView(
         onClick = {},
         enabled = enabled,
         label = {
-            val addressShown = chip.shownName.isBlank()
+            val addressShown = !invalid && chip.email.isNotBlank() && chip.shownName.isBlank()
             Text(
                 chip.label,
                 // An address is never cut (#2273, #1908): a chip that clipped it read "ceo%40bank.example" with
                 // "@evil.example" hidden, or just "third" at large text. It wraps onto more lines instead, so the
-                // domain that gets the mail is always on screen. A name is on one line and says when it's cut; its
-                // address is in the description.
+                // domain that gets the mail is always on screen. A name, or an invalid entry (which can be a long
+                // paste and gets no mail), is on one line and says when it's cut; a name's address is in the
+                // description.
                 maxLines = if (addressShown) Int.MAX_VALUE else 1,
                 overflow = if (addressShown) TextOverflow.Clip else TextOverflow.Ellipsis,
-                style = if (addressShown && chip.email.isNotBlank()) ltrDirection() else ownDirection(),
+                style = if (addressShown) ltrDirection() else ownDirection(),
             )
         },
         leadingIcon =
