@@ -60,6 +60,7 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.flow.MutableSharedFlow
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.toList
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.test.UnconfinedTestDispatcher
@@ -68,9 +69,12 @@ import kotlinx.coroutines.test.resetMain
 import kotlinx.coroutines.test.runCurrent
 import kotlinx.coroutines.test.runTest
 import kotlinx.coroutines.test.setMain
+import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeoutOrNull
 import org.junit.After
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Before
@@ -410,9 +414,16 @@ private class FakeMessageCore(
     // The messages the screen closed (#1514).
     val closed = mutableListOf<Long>()
 
+    // Completes when the second close of `ID` is recorded (#2312), so a test waits on the close itself, not a poll.
+    val closedTwice = CompletableDeferred<Unit>()
+
     override fun closeMessage(messageId: Long) {
         // A card's close after its read comes from an IO thread (#2220 self-review).
-        synchronized(closed) { closed += messageId }
+        val twice = synchronized(closed) {
+            closed += messageId
+            closed.count { it == ID } >= 2
+        }
+        if (twice) closedTwice.complete(Unit)
     }
 
     val actions = mutableListOf<MessageAction>()
@@ -1451,14 +1462,16 @@ class MessageViewModelTest {
             assertEquals(listOf(ID), core.closed)
 
             gate.complete(Unit)
-            // The close after the read runs on an IO thread; a regression fails, never hangs.
-            val deadline = System.nanoTime() + 10_000_000_000
-            while (synchronized(core.closed) { core.closed.size } < 2 || vm.state.value !is MessageState.Ready) {
-                assertTrue("never closed again: ${core.closed}", System.nanoTime() < deadline)
-                Thread.sleep(1)
+            // The close after the read runs on an IO thread, and Ready is set there after it (#2312): wait on each
+            // event in real time (runTest skips virtual delays), so a regression fails with a timeout, never hangs.
+            fun closedNow() = synchronized(core.closed) { core.closed.toList() }
+            withContext(Dispatchers.Default) {
+                val closedTwice = withTimeoutOrNull(10_000) { core.closedTwice.await() }
+                assertNotNull("never closed again: ${closedNow()}", closedTwice)
+                val ready = withTimeoutOrNull(10_000) { vm.state.first { it is MessageState.Ready } }
+                assertNotNull("never Ready: ${vm.state.value}, closed ${closedNow()}", ready)
             }
-            val closedNow = synchronized(core.closed) { core.closed.toList() }
-            assertEquals("closed again once the read ended", listOf(ID, ID), closedNow)
+            assertEquals("closed again once the read ended", listOf(ID, ID), closedNow())
         }
 
     /**
