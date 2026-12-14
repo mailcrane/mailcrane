@@ -1,6 +1,6 @@
 # Scripted UI flows (#607): the app on an Android emulator, driven by Maestro
 # through QA's repeat checks, so QA can spend its time on exploratory testing.
-# The flows (android/maestro/*.yaml) start from the debug app's "Load test
+# The flows (android/maestro/*.yaml, and a PR's own in pr/) start from the debug app's "Load test
 # mail" (synthetic fixtures, never a server or a real account).
 #
 # Not on every pull request, given the cost: on pushes to main that change the
@@ -66,6 +66,29 @@ jobs:
           ANDROID_NDK_HOME: ${{ env.ANDROID_HOME }}/ndk/${{ env.NDK_VERSION }}
         run: ./gradlew :app:assembleDebug
 
+      # On a pull request, the flows are the smoke flows plus the pr/*.yaml
+      # files the PR added or changed (#736); the base sha comes through env,
+      # never interpolated into the script. Other events run the whole
+      # regression set. scripts/maestro_flows.py checks every path.
+      - name: Pick the flows
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+        run: |
+          set -euo pipefail
+          if [ "$EVENT_NAME" = "pull_request" ]; then
+            # base...HEAD needs the merge base, so deepen the shallow checkout
+            # and fetch the base commit with some history, not depth 1.
+            git fetch --no-tags --deepen=100 origin || echo "::warning::could not deepen the checkout"
+            git fetch --no-tags --depth=100 origin "$BASE_SHA" || echo "::warning::could not fetch the base commit"
+          fi
+          # The emulator step's lines run under plain sh, one at a time, so it
+          # reads this file with $(cat ...): every path in it passed the
+          # script's fixed pattern (no space or shell character).
+          python3 scripts/maestro_flows.py "$EVENT_NAME" "$BASE_SHA" | tee maestro-flows.txt
+          echo "Flows to run:"
+          cat maestro-flows.txt
+
       - name: Install Maestro
         run: |
           set -euo pipefail
@@ -94,7 +117,7 @@ jobs:
           emulator-options: -no-window -gpu swiftshader_indirect -no-snapshot -noaudio -no-boot-anim
           script: |
             adb install -r android/app/build/outputs/apk/debug/app-debug.apk
-            maestro test android/maestro --format junit --output "$GITHUB_WORKSPACE/maestro-report.xml" --debug-output "$GITHUB_WORKSPACE/maestro-debug" --flatten-debug-output
+            maestro test $(cat "$GITHUB_WORKSPACE/maestro-flows.txt") --format junit --output "$GITHUB_WORKSPACE/maestro-report.xml" --debug-output "$GITHUB_WORKSPACE/maestro-debug" --flatten-debug-output
 
       # The report, screenshots and Maestro's logs, kept for a week, pass or fail.
       - if: always()

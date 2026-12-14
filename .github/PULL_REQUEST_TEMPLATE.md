@@ -75,7 +75,9 @@ Self-check:
        needs: dev-mail test@example.org account | Load test mail | a waking snooze | none
        destroys: app data (pm clear, or a first-run recipe) | every account (an instrumented run,
          connectedDebugAndroidTest, uninstalls the debug app) | the test account | nothing
-       adb-testable: yes (all steps scriptable with adb or Maestro) | partly (the swipe isn't) | no (why) -->
+       adb-testable: yes (all steps scriptable with adb or Maestro) | partly (the swipe isn't) | no (why)
+       For each case that is adb-testable: yes, name its flow file, android/maestro/pr/<pr-number>-<slug>.yaml
+       (see android/maestro/pr/README.md); CI runs it with the smoke flows (#736). -->
 
 **needs:**
 **destroys:**
