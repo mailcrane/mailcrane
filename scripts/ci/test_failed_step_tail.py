@@ -59,6 +59,25 @@ class Tail(unittest.TestCase):
         self.assertNotIn('noise 10\n', out)
         self.assertIn('noise 99', out)
 
+    def test_cuts_at_the_failing_step_not_an_earlier_one(self):
+        log = stamped('retry output', '##[error]Process completed with exit code 1.', 'retry passed',
+                      *['build %d' % i for i in range(70)], 'real failure FAILED',
+                      '##[error]Process completed with exit code 1.', 'cleanup')
+        out = run(log)
+        self.assertIn('real failure FAILED', out)
+        self.assertNotIn('cleanup', out)
+
+    def test_extras_are_the_last_matches(self):
+        log = stamped(*['error: early %d' % i for i in range(30)], *['noise %d' % i for i in range(100)])
+        out = run(log)
+        self.assertIn('error: early 29', out)
+        self.assertIn('error: early 10', out)
+        self.assertNotIn('error: early 9\n', out)
+
+    def test_cut_inside_an_escape_leaves_no_esc(self):
+        out = run('a' * 398 + '\x1b[31;1mred\x1b[0m\n')
+        self.assertNotIn('\x1b', out)
+
     def test_commands_and_fence(self):
         log = stamped('::error::x', '##[group]y', '``````', 'plain')
         out = run(log)

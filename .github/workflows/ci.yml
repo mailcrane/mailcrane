@@ -1659,7 +1659,10 @@ jobs:
           # (checked out above) cleans it, and it goes into the summary as a fenced block, never the
           # log. Any failure here warns and leaves the summary as it is; it never fails ci-ok.
           failed_id=$(jq -r --arg failed "$failed_job" '[.[] | select(.name == $failed) | .id] | first // empty' <<< "$jobs")
-          if [ -n "$first" ] && [ -n "$failed_id" ]; then
+          if [ -n "$first" ] && [ -n "$failed_id" ] && [ ! -f base/scripts/ci/failed_step_tail.py ]; then
+            # Until main has the script, or when the sparse checkout above failed.
+            echo "::warning::main has no scripts/ci/failed_step_tail.py to read the failed job's log with."
+          elif [ -n "$first" ] && [ -n "$failed_id" ]; then
             work=$(mktemp -d)
             if timeout 60 gh api "repos/$REPO/actions/jobs/$failed_id/logs" > "$work/job.log" 2>/dev/null \
               && timeout 60 python3 -I base/scripts/ci/failed_step_tail.py --log "$work/job.log" \

@@ -2,8 +2,8 @@
 """Markdown for ci-ok's summary (#2263): the cleaned tail of a failed job's raw log.
 
 The log is written by the code under test, so it is data: this script never uses it for a decision. It strips
-the leading timestamps, cuts at the failing step's own `##[error]Process completed with exit code` line, keeps
-the last 60 lines before it plus up to 20 lines elsewhere that look like an error, drops compiler warnings,
+the leading timestamps, cuts at the failing step's own (the last) `##[error]Process completed with exit code` line, keeps
+the last 60 lines before it plus the last 20 lines before those that look like an error, drops compiler warnings,
 passes every line through one_test_summary.clean_line (ANSI stripped, `::` and `##[` neutralised) and writes
 the result inside a fence longer than any backtick run in it, capped at 20 KiB.
 
@@ -33,7 +33,8 @@ def read_lines(data: bytes) -> list:
     data = data[-MAX_LOG_BYTES:]
     lines = []
     for line in data.decode('utf-8', 'replace').lstrip('\ufeff').split('\n'):
-        line = TIMESTAMP.sub('', line.rstrip('\r'))
+        # ANSI first: a cut inside an escape sequence would leave a stray ESC that clean_line can't match.
+        line = ANSI.sub('', TIMESTAMP.sub('', line.rstrip('\r')))
         lines.append(line[:MAX_LINE])
     if lines and lines[-1] == '':
         lines.pop()
@@ -45,21 +46,19 @@ def is_warning(line: str) -> bool:
 
 
 def pick(lines: list) -> tuple:
-    """(extra lines matched elsewhere, the last lines before the failing step's end)."""
+    """(extra lines matched before it, the last lines before the failing step's end)."""
+    # The last such line: an earlier step that failed and was allowed to go on (continue-on-error, a retry)
+    # printed one too, and the job ends at the step that really failed.
     cut = len(lines)
     for i, line in enumerate(lines):
-        if ANSI.sub('', line).startswith(STEP_END):
+        if line.startswith(STEP_END):
             cut = i
-            break
     start = max(0, cut - TAIL_LINES)
     tail = [x for x in lines[start:cut] if not is_warning(x)]
-    extra = []
-    for line in lines[:start] + lines[cut + 1:]:
-        if len(extra) >= EXTRA_LINES:
-            break
-        if INTERESTING.search(line) and not is_warning(line):
-            extra.append(line)
-    return extra, tail
+    # The last matches before the tail (the nearest to the failure), in log order; what comes after the
+    # failing step's end is cleanup.
+    found = [x for x in lines[:start] if INTERESTING.search(x) and not is_warning(x)]
+    return found[-EXTRA_LINES:], tail
 
 
 def code_span(text: str) -> str:

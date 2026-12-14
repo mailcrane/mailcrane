@@ -85,7 +85,7 @@ try {
     $summary = Clean-Text "$($run.output.summary)"
     Write-Output "ci-ok $($run.conclusion) on $short$(if ($title) { ": $title" })"
     if ($summary) { Write-Output ''; Write-Output $summary }
-    if ($summary -notmatch '(?m)^Raw log of ') {
+    if ($title -match '^failed: ' -and $summary -notmatch '(?m)^(Raw log of |No log text was available)') {
         $runId = if ("$($run.details_url)" -match '/actions/runs/(\d+)') { $Matches[1] } else { '<run id>' }
         Write-Output ''
         Write-Output "No log tail in this summary (a run from before #2263, or the log could not be read). The failed job is named above; for its log run:"
