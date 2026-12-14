@@ -3,7 +3,7 @@
 
 #![allow(clippy::expect_used)] // test helpers may panic
 
-use mailcrane_core::links::{check_link, LinkWarning};
+use mailcrane_core::links::{check_link, check_tapped_link, LinkWarning};
 use mailcrane_mime::{sanitize_html, SanitizeOptions};
 
 const EVIL: &str = "https://evil.example/login";
@@ -305,4 +305,78 @@ fn an_image_alt_naming_another_site_warns() {
         [("https://acme.example/".into(), "Acme".into())]
     );
     assert_eq!(warned_site(html), None);
+}
+
+/// The warnings for a tap on the first link in `html`, as the app checks it.
+fn tap_warnings(html: &str) -> Vec<LinkWarning> {
+    let links = links(html);
+    let pairs: Vec<(&str, &str)> = links
+        .iter()
+        .map(|(h, t)| (h.as_str(), t.as_str()))
+        .collect();
+    let (href, _) = pairs.first().expect("one link");
+    check_tapped_link(href, href, &pairs).warnings
+}
+
+fn mismatch(host: &str) -> LinkWarning {
+    LinkWarning::TextHostMismatch {
+        text_host: host.into(),
+    }
+}
+
+/// #2279 review: an alt beside drawn text can't complete the href's host
+/// out of a host the reader sees, whatever happens to its box: the warning
+/// the text gave before alts were read still fires, and the link also
+/// warns that its text was not checked.
+#[test]
+fn an_alt_beside_text_never_silences_the_warning() {
+    let paypal = "https://paypal.company.net/";
+    for (name, inner) in [
+        (
+            "not drawn",
+            "https://paypal.com<img src=\"cid:x\" width=\"5\" height=\"5\" alt=\"pany.net\">",
+        ),
+        (
+            "set apart",
+            "https://paypal.com<img hspace=\"8\" alt=\"pany.net\">",
+        ),
+        (
+            "margin",
+            "https://paypal.com<img style=\"margin-left:8px\" alt=\"pany.net\">",
+        ),
+        (
+            "block",
+            "<img style=\"display:block\" alt=\"https://paypal.com\">pany.net",
+        ),
+    ] {
+        let html = format!("<p><a href=\"{paypal}\">{inner}</a></p>");
+        let warnings = tap_warnings(&html);
+        assert!(
+            warnings.contains(&mismatch("paypal.com")),
+            "{name}: {warnings:?}"
+        );
+        assert!(
+            warnings.contains(&LinkWarning::TextNotChecked),
+            "{name}: {warnings:?}"
+        );
+    }
+    // Without the alt, the same warning: the one main gave.
+    let html = format!("<p><a href=\"{paypal}\">https://paypal.com</a></p>");
+    assert_eq!(tap_warnings(&html), [mismatch("paypal.com")]);
+}
+
+/// #2279 review: bidi controls don't cross an alt's box.
+#[test]
+fn an_alt_does_not_end_or_start_an_override_in_the_text() {
+    // An empty alt's pop doesn't end the text's override: drawn as
+    // https://paypal.com, as before alts were read.
+    let html = "<p><a href=\"https://example.net/\">&#x202E;moc.lap<img alt=\"&#x202C;\">yap//:sptth</a></p>";
+    assert_eq!(tap_warnings(html), [mismatch("paypal.com")]);
+    // An alt drawn reversed on its own is read as drawn.
+    let html =
+        "<p><a href=\"https://example.net/\"><img alt=\"&#x202E;moc.lapyap//:sptth\"></a></p>";
+    assert_eq!(tap_warnings(html), [mismatch("paypal.com")]);
+    // A space at the alt's edge can't split a host unseen: not checked.
+    let html = "<p><a href=\"https://example.net/\">https://paypal<img alt=\" .com\"></a></p>";
+    assert!(tap_warnings(html).contains(&LinkWarning::TextNotChecked));
 }

@@ -1301,17 +1301,6 @@ impl Visibility {
         }
     }
 
-    /// Whether the element `name` with `attrs` floats (`float:left|right`,
-    /// or an image's `align="left|right"`): it is drawn at the side of the
-    /// line, not where it is in the source (#2279 self-review).
-    pub(super) fn floats(name: &str, attrs: &[(&str, String)]) -> bool {
-        let aligned = name.eq_ignore_ascii_case("img")
-            && attrs.iter().any(|(a, v)| {
-                *a == "align" && matches!(v.trim().to_ascii_lowercase().as_str(), "left" | "right")
-            });
-        aligned || Frame::new(&name.to_ascii_lowercase(), attrs, None).floated
-    }
-
     /// A closing tag. Returns whether it ends a line.
     pub(super) fn close(&mut self, name: &str) -> bool {
         let name = name.to_ascii_lowercase();
