@@ -1,0 +1,30 @@
+# Regression guard for #1612's scroll jump (#1949): dragging down through a tall
+# HTML message skipped from message 3's first paragraphs to messages 4-5, because
+# the row was sized from a stale height (801 px for a 6061 px page).
+# Each drag is a third of the screen, shorter than the viewport minus one paragraph,
+# so without a jump "Paragraph 30" is seen before message 4 can appear; a jump moves
+# past the whole card in one drag, message 4 shows first, and the loop's assert fails.
+appId: app.mailcrane.debug
+tags: [fixtures]
+---
+- runFlow: common/start-with-test-mail.yaml
+- scrollUntilVisible:
+    element: ".*Long thread for scrolling back.*"
+    direction: DOWN
+    timeout: 60000
+- tapOn: ".*Long thread for scrolling back.*"
+# The conversation opens at its oldest message.
+- extendedWaitUntil:
+    visible: "Message 1 of 24.*"
+    timeout: 30000
+- repeat:
+    while:
+      notVisible: "Paragraph 30 of message 3.*"
+    times: 40
+    commands:
+      - assertNotVisible: "Message 4 of 24.*"
+      - swipe:
+          start: 50%,75%
+          end: 50%,42%
+          duration: 1500
+- assertVisible: "Paragraph 30 of message 3.*"
