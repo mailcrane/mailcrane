@@ -1954,8 +1954,9 @@ class MessageViewModelTest {
             val vm = messageViewModel(settings = off, checker = warning(LinkWarning.TextNotChecked))
             assertTrue(ready(vm).message.body is MessageBody.Html)
             vm.onLinkTapped("https://example.net/login")
-            assertEquals("https://example.net/login", vm.linkPreview.value?.url)
-            assertEquals(listOf(LinkWarning.TextNotChecked), vm.linkPreview.value?.check?.warnings)
+            val preview = vm.linkPreview.value
+            assertEquals("https://example.net/login", preview?.url)
+            assertEquals(listOf(LinkWarning.TextNotChecked), preview?.check?.warnings)
             vm.dismissLinkPreview()
             vm.onLinkTapped("mailto:a@example.org")
             // The only effect is the mailto: the unchecked link never opened by itself.
