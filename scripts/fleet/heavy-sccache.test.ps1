@@ -36,6 +36,7 @@ $env:MAILCRANE_HEAVY_FREE_MB_FILE = $plentyFile
 $env:MAILCRANE_HEAVY_FREE_DISK_GB = '500'
 $env:DEV_SYNC_SEAT = 'sccache-seat'
 $savedPath = $env:PATH
+$savedPathExt = $env:PATHEXT
 function Check([bool]$ok, [string]$what, [string]$detail) {
     if ($ok) { Write-Host "ok   $what" } else { Write-Host "FAIL $what"; if ($detail) { Write-Host $detail }; $script:failed = $true }
 }
@@ -51,6 +52,7 @@ $env:MAILCRANE_FAKE_CARGO_LOG = $cargoLog
     'set job=no',
     'if exist "%MAILCRANE_HEAVY_LOCK_FILE%.job-*.json" set job=yes',
     '>> "%MAILCRANE_FAKE_SCCACHE_LOG%" echo %* ^| job=%job%',
+    'if defined MAILCRANE_FAKE_SCCACHE_HANG_STOP if "%~1"=="--stop-server" ping -n 8 127.0.0.1 >nul',
     'if not "%~1"=="rustc" exit /b 0',
     'if defined MAILCRANE_FAKE_SCCACHE_HANG ping -n 6 127.0.0.1 >nul',
     '>> "%MAILCRANE_FAKE_SCCACHE_COUNT%" echo x',
@@ -83,21 +85,25 @@ $fakeGradle = Join-Path $dir 'gradlew.bat'
 
 function Read-Log([string] $Path) { if (Test-Path $Path) { @(Get-Content $Path | ForEach-Object { $_.TrimEnd() }) } else { @() } }
 # One heavy.ps1 run from a clean slate: no logs, no job records, the given environment.
-function Invoke-Case([hashtable] $EnvVars, [string[]] $Command) {
+function Invoke-Case([hashtable] $EnvVars, [string[]] $Command, [switch] $KeepStamp) {
     Remove-Item -Force $sccacheLog, $probeCount, $cargoLog -ErrorAction SilentlyContinue
+    if (-not $KeepStamp) { Remove-Item -Force "$($env:MAILCRANE_HEAVY_LOCK_FILE).sccache-skip" -ErrorAction SilentlyContinue }
     Get-ChildItem -LiteralPath $dir -Filter 'heavy.lock.job-*' | Remove-Item -Force -ErrorAction SilentlyContinue
     foreach ($n in 'RUSTC_WRAPPER', 'CARGO_BUILD_RUSTC_WRAPPER', 'MAILCRANE_HEAVY_NO_SCCACHE', 'MAILCRANE_FAKE_SCCACHE_FAIL', 'MAILCRANE_FAKE_SCCACHE_FAIL_FROM',
-        'MAILCRANE_FAKE_SCCACHE_HANG', 'MAILCRANE_FAKE_CARGO_EXIT', 'MAILCRANE_HEAVY_SCCACHE_PROBE_SECONDS', 'MAILCRANE_HEAVY_MAX_WAIT_SECONDS') {
+        'MAILCRANE_FAKE_SCCACHE_HANG', 'MAILCRANE_FAKE_SCCACHE_HANG_STOP', 'MAILCRANE_FAKE_CARGO_EXIT', 'MAILCRANE_HEAVY_SCCACHE_PROBE_SECONDS', 'MAILCRANE_HEAVY_MAX_WAIT_SECONDS', 'MAILCRANE_HEAVY_SCCACHE_SKIP_MINUTES') {
         Remove-Item "Env:\$n" -ErrorAction SilentlyContinue
     }
     foreach ($k in $EnvVars.Keys) { Set-Item "Env:\$k" $EnvVars[$k] }
     $env:PATH = "$dir;$savedPath"
+    # The fake sccache.bat must win over the fake server's sccache.exe (same folder) when heavy.ps1 looks it up.
+    $env:PATHEXT = '.BAT;.CMD;.EXE;.COM'
     $started = Get-Date
     $ErrorActionPreference = 'Continue'
     $out = (& powershell.exe -NoProfile -ExecutionPolicy Bypass -File $heavy @Command 2>&1) -join "`n"
     $code = $LASTEXITCODE
     $ErrorActionPreference = 'Stop'
     $env:PATH = $savedPath
+    $env:PATHEXT = $savedPathExt
     return [pscustomobject]@{
         Code = $code; Out = $out; Seconds = ((Get-Date) - $started).TotalSeconds
         Sccache = @(Read-Log $sccacheLog); Cargo = @(Read-Log $cargoLog)
@@ -129,6 +135,11 @@ function Start-RestartHolder([int] $Seconds, [string] $Until = '') {
     $until = (Get-Date).AddSeconds(20)
     while (-not (Test-Path -LiteralPath $ready) -and (Get-Date) -lt $until) { Start-Sleep -Milliseconds 100 }
     return $p
+}
+$fakeServer = $null
+$stampFile = "$($env:MAILCRANE_HEAVY_LOCK_FILE).sccache-skip"
+function Write-Stamp([DateTime] $Utc) {
+    [pscustomobject]@{ utc = $Utc.ToString('o'); seat = 'other-seat' } | ConvertTo-Json -Compress | Set-Content -Encoding utf8 -LiteralPath $stampFile
 }
 $withWrapper = 'RUSTC_WRAPPER=[sccache] CARGO_BUILD_RUSTC_WRAPPER=[]'
 $noWrapper = 'RUSTC_WRAPPER=[] CARGO_BUILD_RUSTC_WRAPPER=[]'
@@ -227,6 +238,52 @@ try {
     $r = Invoke-Case @{ RUSTC_WRAPPER = 'sccache'; MAILCRANE_FAKE_SCCACHE_FAIL_FROM = '2' } @($fakeCargo, 'build')
     Check ($r.Code -eq 0 -and $r.Cargo[0] -eq $noWrapper -and ((Get-Calls $r) -join ' / ') -eq '--start-server / rustc -vV / rustc -vV' -and $r.Out -match "sccache isn't answering \(sccache: error: failed to execute compile\); running this job without it") 'a failed restart at the slot: the check after the wait fails, the job runs without the wrapper' (Format-Case $r)
 
+    # 7e. (#1858) A server that never answers, not even --stop-server: the fake server process (a copy of
+    # cmd.exe named sccache.exe, no arguments, in the fake sccache's folder) is stopped directly, the stamp is
+    # written, and the job runs uncached. Then a run inside the window skips every sccache call; a run with
+    # an expired or a future stamp probes again; a half-written stamp counts as none.
+    Copy-Item -Force (Join-Path $env:SystemRoot 'System32\cmd.exe') (Join-Path $dir 'sccache.exe')
+    $psi = New-Object System.Diagnostics.ProcessStartInfo
+    $psi.FileName = Join-Path $dir 'sccache.exe'
+    $psi.UseShellExecute = $false
+    $psi.RedirectStandardInput = $true
+    $psi.RedirectStandardOutput = $true
+    $psi.CreateNoWindow = $true
+    $fakeServer = [System.Diagnostics.Process]::Start($psi)
+    $hung = @{ RUSTC_WRAPPER = 'sccache'; MAILCRANE_FAKE_SCCACHE_HANG = '1'; MAILCRANE_FAKE_SCCACHE_HANG_STOP = '1'; MAILCRANE_HEAVY_SCCACHE_PROBE_SECONDS = '2' }
+    $r = Invoke-Case $hung @($fakeCargo, 'build')
+    Check ($fakeServer.WaitForExit(5000)) 'a hung server: --stop-server timed out, the server process is stopped directly' (Format-Case $r)
+    Check ($r.Code -eq 0 -and $r.Cargo[0] -eq $noWrapper -and $r.Out -match 'stopped 1 server process' -and ((Get-Calls $r) -join ' / ') -eq '--start-server / rustc -vV / --stop-server / --start-server / rustc -vV') 'a hung server: one restart (start again, one probe), the job runs uncached' (Format-Case $r)
+    Check (Test-Path -LiteralPath $stampFile) 'a hung server: the stamp is written' (Format-Case $r)
+    $stamp = Get-Content -Raw -LiteralPath $stampFile | ConvertFrom-Json
+    Check ($stamp.seat -eq 'sccache-seat' -and ([DateTime]::UtcNow - [DateTime]::Parse($stamp.utc).ToUniversalTime()).TotalMinutes -lt 5) 'a hung server: the stamp holds the UTC time and the seat' ($stamp | Out-String)
+
+    $r = Invoke-Case $hung @($fakeCargo, 'build') -KeepStamp
+    Check ($r.Code -eq 0 -and $r.Sccache.Count -eq 0 -and $r.Cargo[0] -eq $noWrapper -and $r.Out -match 'no probe, until \d\d:\d\d:\d\d UTC' -and $r.Seconds -lt 10) "inside the window: no sccache call at all, one line with the end of the window, runs uncached ($([int]$r.Seconds) s)" (Format-Case $r)
+    Check (Test-Path -LiteralPath $stampFile) 'inside the window: the stamp stays' (Format-Case $r)
+
+    Remove-Item -Force -LiteralPath $stampFile -ErrorAction SilentlyContinue
+    Write-Stamp ([DateTime]::UtcNow.AddMinutes(-30))
+    $r = Invoke-Case @{ RUSTC_WRAPPER = 'sccache' } @($fakeCargo, 'build') -KeepStamp
+    Check ($r.Code -eq 0 -and ((Get-Calls $r) -join ' / ') -eq '--start-server / rustc -vV' -and $r.Cargo[0] -eq $withWrapper) 'an expired stamp: ignored, the run probes as before' (Format-Case $r)
+    Check (-not (Test-Path -LiteralPath $stampFile)) 'a successful probe deletes the stamp' (Format-Case $r)
+
+    Write-Stamp ([DateTime]::UtcNow.AddMinutes(30))
+    $r = Invoke-Case @{ RUSTC_WRAPPER = 'sccache' } @($fakeCargo, 'build') -KeepStamp
+    Check ($r.Code -eq 0 -and $r.Sccache.Count -eq 2 -and $r.Cargo[0] -eq $withWrapper) 'a stamp from the future: treated as expired' (Format-Case $r)
+
+    '{"utc": "2026-' | Set-Content -LiteralPath $stampFile
+    $r = Invoke-Case @{ RUSTC_WRAPPER = 'sccache' } @($fakeCargo, 'build') -KeepStamp
+    Check ($r.Code -eq 0 -and $r.Sccache.Count -eq 2 -and $r.Cargo[0] -eq $withWrapper) 'a half-written stamp: treated as none' (Format-Case $r)
+
+    # A fresh stamp with a window of 1 minute from the variable, aged 2 minutes: expired.
+    Write-Stamp ([DateTime]::UtcNow.AddMinutes(-2))
+    $r = Invoke-Case @{ RUSTC_WRAPPER = 'sccache'; MAILCRANE_HEAVY_SCCACHE_SKIP_MINUTES = '1' } @($fakeCargo, 'build') -KeepStamp
+    Check ($r.Sccache.Count -eq 2) 'MAILCRANE_HEAVY_SCCACHE_SKIP_MINUTES=1: a 2-minute-old stamp is expired' (Format-Case $r)
+    Write-Stamp ([DateTime]::UtcNow.AddMinutes(-2))
+    $r = Invoke-Case @{ RUSTC_WRAPPER = 'sccache'; MAILCRANE_HEAVY_SCCACHE_SKIP_MINUTES = '0' } @($fakeCargo, 'build') -KeepStamp
+    Check ($r.Sccache.Count -eq 0 -and $r.Cargo[0] -eq $noWrapper) 'MAILCRANE_HEAVY_SCCACHE_SKIP_MINUTES=0 is ignored: the default 10 minutes apply' (Format-Case $r)
+
     # 7d. A probe timeout that isn't a number above 0 falls back to 30 s (0 would fail every probe).
     $r = Invoke-Case @{ RUSTC_WRAPPER = 'sccache'; MAILCRANE_HEAVY_SCCACHE_PROBE_SECONDS = '0' } @($fakeCargo, 'build')
     Check ($r.Code -eq 0 -and ((Get-Calls $r) -join ' / ') -eq '--start-server / rustc -vV' -and $r.Cargo[0] -eq $withWrapper) 'MAILCRANE_HEAVY_SCCACHE_PROBE_SECONDS=0 is ignored' (Format-Case $r)
@@ -248,7 +305,9 @@ try {
     Check ($r.Code -eq 0 -and $r.Sccache.Count -eq 0 -and $r.Out -notmatch 'sccache' -and $r.Cargo[0] -eq 'RUSTC_WRAPPER=[C:\nowhere\sccache.exe] CARGO_BUILD_RUSTC_WRAPPER=[]') 'sccache not installed: no probe, no line' (Format-Case $r)
 } finally {
     $env:PATH = $savedPath
-    foreach ($n in 'MAILCRANE_FAKE_SCCACHE_FAIL', 'MAILCRANE_FAKE_SCCACHE_FAIL_FROM', 'MAILCRANE_FAKE_SCCACHE_HANG', 'MAILCRANE_FAKE_CARGO_EXIT', 'MAILCRANE_HEAVY_SCCACHE_PROBE_SECONDS', 'MAILCRANE_HEAVY_MAX_WAIT_SECONDS',
+    $env:PATHEXT = $savedPathExt
+    if ($fakeServer -and -not $fakeServer.HasExited) { $fakeServer.Kill() }
+    foreach ($n in 'MAILCRANE_FAKE_SCCACHE_FAIL', 'MAILCRANE_FAKE_SCCACHE_FAIL_FROM', 'MAILCRANE_FAKE_SCCACHE_HANG', 'MAILCRANE_FAKE_SCCACHE_HANG_STOP', 'MAILCRANE_FAKE_CARGO_EXIT', 'MAILCRANE_HEAVY_SCCACHE_PROBE_SECONDS', 'MAILCRANE_HEAVY_MAX_WAIT_SECONDS', 'MAILCRANE_HEAVY_SCCACHE_SKIP_MINUTES',
         'MAILCRANE_FAKE_SCCACHE_LOG', 'MAILCRANE_FAKE_SCCACHE_COUNT', 'MAILCRANE_FAKE_CARGO_LOG') {
         Remove-Item "Env:\$n" -ErrorAction SilentlyContinue
     }

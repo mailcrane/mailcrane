@@ -127,7 +127,15 @@ fn an_old_database_gets_the_columns_with_their_defaults() -> R {
     let path = dir.path().join("m.db");
     let a = account(&Store::open(&path)?, "ann@example.org")?;
     Connection::open(&path)?.execute_batch(
-        "ALTER TABLE pending_ops DROP COLUMN target_uidnext;
+        "DROP TRIGGER drafts_upload_leftover;
+         DROP TABLE draft_upload_leftovers;
+         ALTER TABLE drafts DROP COLUMN upload_folder_id;
+         ALTER TABLE drafts DROP COLUMN upload_uidvalidity;
+         ALTER TABLE drafts DROP COLUMN upload_first_uidnext;
+         ALTER TABLE drafts DROP COLUMN upload_uidnext;
+         ALTER TABLE drafts DROP COLUMN upload_version;
+         ALTER TABLE drafts DROP COLUMN upload_hashes;
+         ALTER TABLE pending_ops DROP COLUMN target_uidnext;
          ALTER TABLE pending_ops DROP COLUMN target_uidvalidity;
          ALTER TABLE autocrypt_peers DROP COLUMN previous_fingerprint;
          ALTER TABLE autocrypt_peers DROP COLUMN key_changed_at;
@@ -145,7 +153,7 @@ fn an_old_database_gets_the_columns_with_their_defaults() -> R {
          PRAGMA user_version = 58;",
     )?;
     let store = Store::open(&path)?;
-    assert_eq!(store.schema_version()?, 64);
+    assert_eq!(store.schema_version()?, 65);
     assert_eq!(store.schedule_recheck(a)?, (None, 0));
     assert_eq!(store.note_schedule_recheck(a, NOW)?, Some(NOW + 300));
     Ok(())
@@ -170,7 +178,15 @@ fn an_upgrade_keeps_the_quick_look_for_a_failed_hand_over() -> R {
         (ann, bob)
     };
     Connection::open(&path)?.execute_batch(
-        "ALTER TABLE pending_ops DROP COLUMN target_uidnext;
+        "DROP TRIGGER drafts_upload_leftover;
+         DROP TABLE draft_upload_leftovers;
+         ALTER TABLE drafts DROP COLUMN upload_folder_id;
+         ALTER TABLE drafts DROP COLUMN upload_uidvalidity;
+         ALTER TABLE drafts DROP COLUMN upload_first_uidnext;
+         ALTER TABLE drafts DROP COLUMN upload_uidnext;
+         ALTER TABLE drafts DROP COLUMN upload_version;
+         ALTER TABLE drafts DROP COLUMN upload_hashes;
+         ALTER TABLE pending_ops DROP COLUMN target_uidnext;
          ALTER TABLE pending_ops DROP COLUMN target_uidvalidity;
          ALTER TABLE autocrypt_peers DROP COLUMN previous_fingerprint;
          ALTER TABLE autocrypt_peers DROP COLUMN key_changed_at;

@@ -1262,3 +1262,512 @@ fn a_draft_copy_never_carries_a_reordering_name() {
         vec![(Some("com.bank".into()), "alice@example.org".into())]
     );
 }
+
+/// Uploads through a server that carries out the first APPEND and drops the
+/// connection before its OK (#2205).
+async fn upload_losing_the_append_ok(
+    imap: &FakeImap,
+    store: &Store,
+    account: AccountId,
+    now: i64,
+) -> UploadReport {
+    let lost = flaky(imap, &[Fault::DropAfterCommandOnce("APPEND".into())]).await;
+    let report = upload(&lost, store, account, now).await;
+    assert_eq!(
+        (report.uploaded, report.remaining),
+        (0, 1),
+        "the OK was lost"
+    );
+    report
+}
+
+/// Long enough for any back-off after one failed attempt.
+const LATER: i64 = NOW + 100_000;
+
+#[tokio::test]
+async fn a_lost_append_ok_on_an_edit_leaves_one_copy_and_no_conflict() {
+    for quirks in [vec![], vec![Quirk::NoUidplus]] {
+        let imap = fake(&quirks, true).await;
+        let store = Store::open_in_memory().expect("store");
+        let account = setup(&imap, &store).await;
+        let id = save_draft(&store, account, None, &fields("Version one"), NOW).expect("saved");
+        assert_eq!(upload(&imap, &store, account, NOW).await.uploaded, 1);
+        save_draft(&store, account, Some(id), &fields("Version two"), NOW + 5).expect("saved");
+        upload_losing_the_append_ok(&imap, &store, account, NOW + 5).await;
+
+        let report = upload(&imap, &store, account, LATER).await;
+        assert_eq!((report.uploaded, report.conflicts), (1, 0), "{quirks:?}");
+        let live = live_drafts(&imap).await;
+        assert_eq!(live.len(), 1, "{quirks:?}: {live:?}");
+        assert!(live[0].1.contains("Version two"));
+        let drafts = store.list_drafts(account).expect("list");
+        assert_eq!(drafts.len(), 1, "{quirks:?}: no conflict draft");
+        assert_eq!(drafts[0].server_uid, Some(live[0].0));
+        assert!(!drafts[0].dirty);
+    }
+}
+
+/// Another device saves the same draft (same Message-ID) as its own copy.
+async fn append_theirs(imap: &FakeImap, store: &Store, id: DraftId) {
+    let draft = store.get_draft(id).expect("read").expect("kept");
+    let theirs = format!(
+        "From: alice@example.org\r\nTo: dan@example.org\r\nSubject: Plans\r\nMessage-ID: <{}>\r\n\r\nTheirs\r\n",
+        draft.message_id_header
+    );
+    imap.mailbox()
+        .append("Drafts", theirs.into_bytes(), vec!["\\Draft".into()])
+        .await
+        .expect("appended");
+}
+
+#[tokio::test]
+async fn another_devices_copy_above_the_floor_stays_a_conflict() {
+    // #2205 review: a copy above the floor that this install didn't send is
+    // neither adopted nor deleted as a leftover.
+    for quirks in [vec![], vec![Quirk::NoUidplus]] {
+        let imap = fake(&quirks, true).await;
+        let store = Store::open_in_memory().expect("store");
+        let account = setup(&imap, &store).await;
+        let id = save_draft(&store, account, None, &fields("Version one"), NOW).expect("saved");
+        assert_eq!(upload(&imap, &store, account, NOW).await.uploaded, 1);
+        save_draft(&store, account, Some(id), &fields("Version two"), NOW + 5).expect("saved");
+        upload_losing_the_append_ok(&imap, &store, account, NOW + 5).await;
+        append_theirs(&imap, &store, id).await;
+
+        let report = upload(&imap, &store, account, LATER).await;
+        assert_eq!((report.uploaded, report.conflicts), (1, 1), "{quirks:?}");
+        let live = live_drafts(&imap).await;
+        assert_eq!(live.len(), 2, "{quirks:?}: {live:?}");
+        assert!(live.iter().any(|(_, t)| t.contains("Theirs")), "{quirks:?}");
+        let mine: Vec<_> = live
+            .iter()
+            .filter(|(_, t)| t.contains("Version two"))
+            .collect();
+        assert_eq!(mine.len(), 1, "{quirks:?}: one copy of ours");
+        let draft = store.get_draft(id).expect("read").expect("kept");
+        assert_eq!(draft.server_uid, Some(mine[0].0), "{quirks:?}");
+        let drafts = store.list_drafts(account).expect("list");
+        assert_eq!(
+            drafts.iter().filter(|d| d.is_conflict).count(),
+            1,
+            "{quirks:?}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn another_devices_copy_outlives_a_deleted_drafts_leftover() {
+    let imap = fake(&[], true).await;
+    let store = Store::open_in_memory().expect("store");
+    let account = setup(&imap, &store).await;
+    let id = save_draft(&store, account, None, &fields("Mine"), NOW).expect("saved");
+    upload_losing_the_append_ok(&imap, &store, account, NOW).await;
+    append_theirs(&imap, &store, id).await;
+    store.delete_draft(id).expect("deleted");
+
+    upload(&imap, &store, account, LATER).await;
+    let live = live_drafts(&imap).await;
+    assert_eq!(live.len(), 1, "{live:?}");
+    assert!(live[0].1.contains("Theirs"), "only our leftover goes");
+}
+
+#[tokio::test]
+async fn a_leftover_flagged_deleted_is_not_taken_as_the_upload() {
+    // #2205 review: without UID EXPUNGE a copy this code flagged stays until
+    // someone expunges; adopting it would leave the draft with no copy.
+    let imap = fake(&[Quirk::NoUidplus], true).await;
+    let store = Store::open_in_memory().expect("store");
+    let account = setup(&imap, &store).await;
+    let id = save_draft(&store, account, None, &fields("Version one"), NOW).expect("saved");
+    assert_eq!(upload(&imap, &store, account, NOW).await.uploaded, 1);
+    save_draft(&store, account, Some(id), &fields("Version two"), NOW + 5).expect("saved");
+    upload_losing_the_append_ok(&imap, &store, account, NOW + 5).await;
+    let flagged = live_drafts(&imap)
+        .await
+        .into_iter()
+        .find(|(_, t)| t.contains("Version two"))
+        .map(|(uid, _)| uid)
+        .expect("the lost OK's copy");
+    imap.mailbox()
+        .store_flag("Drafts", |uid| uid == flagged, "\\Deleted", true)
+        .await;
+
+    let report = upload(&imap, &store, account, LATER).await;
+    assert_eq!((report.uploaded, report.conflicts), (1, 0));
+    let live = live_drafts(&imap).await;
+    assert_eq!(live.len(), 1, "{live:?}");
+    assert!(live[0].1.contains("Version two"));
+    assert_ne!(live[0].0, flagged, "appended again");
+    let draft = store.get_draft(id).expect("read").expect("kept");
+    assert_eq!(draft.server_uid, Some(live[0].0));
+    assert!(!draft.dirty);
+}
+
+#[tokio::test]
+async fn a_lost_append_ok_on_a_new_draft_is_adopted_not_appended_again() {
+    for quirks in [vec![], vec![Quirk::NoUidplus]] {
+        let imap = fake(&quirks, true).await;
+        let store = Store::open_in_memory().expect("store");
+        let account = setup(&imap, &store).await;
+        let id = save_draft(&store, account, None, &fields("Only version"), NOW).expect("saved");
+        upload_losing_the_append_ok(&imap, &store, account, NOW).await;
+        assert_eq!(live_drafts(&imap).await.len(), 1, "the server stored it");
+
+        let retry = fake_sharing(&imap, &quirks).await;
+        assert_eq!(upload(&retry, &store, account, LATER).await.uploaded, 1);
+        let received = retry.received_commands().await;
+        assert!(
+            !received.iter().any(|c| c == "APPEND"),
+            "{quirks:?}: {received:?}"
+        );
+        let live = live_drafts(&imap).await;
+        assert_eq!(live.len(), 1, "{quirks:?}");
+        let draft = store.get_draft(id).expect("read").expect("kept");
+        assert_eq!(draft.server_uid, Some(live[0].0));
+        assert!(!draft.dirty);
+    }
+}
+
+#[tokio::test]
+async fn an_edit_after_a_lost_append_ok_replaces_the_leftover() {
+    for uploaded_first in [false, true] {
+        let imap = fake(&[], true).await;
+        let store = Store::open_in_memory().expect("store");
+        let account = setup(&imap, &store).await;
+        let id = save_draft(&store, account, None, &fields("Version one"), NOW).expect("saved");
+        if uploaded_first {
+            assert_eq!(upload(&imap, &store, account, NOW).await.uploaded, 1);
+            save_draft(&store, account, Some(id), &fields("Version two"), NOW + 1).expect("saved");
+        }
+        upload_losing_the_append_ok(&imap, &store, account, NOW + 1).await;
+        save_draft(&store, account, Some(id), &fields("Version three"), NOW + 2).expect("saved");
+        // A second lost OK, for the new version.
+        upload_losing_the_append_ok(&imap, &store, account, LATER).await;
+
+        let report = upload(&imap, &store, account, LATER * 2).await;
+        assert_eq!(
+            (report.uploaded, report.conflicts),
+            (1, 0),
+            "{uploaded_first}"
+        );
+        let live = live_drafts(&imap).await;
+        assert_eq!(live.len(), 1, "{uploaded_first}: {live:?}");
+        assert!(live[0].1.contains("Version three"));
+        assert_eq!(store.list_drafts(account).expect("list").len(), 1);
+    }
+}
+
+#[tokio::test]
+async fn a_renumbered_drafts_folder_voids_the_floor() {
+    let imap = fake(&[], true).await;
+    let store = Store::open_in_memory().expect("store");
+    let account = setup(&imap, &store).await;
+    save_draft(&store, account, None, &fields("Only version"), NOW).expect("saved");
+    upload_losing_the_append_ok(&imap, &store, account, NOW).await;
+    imap.mailbox().set_uidvalidity(7);
+
+    let retry = fake_sharing(&imap, &[]).await;
+    assert_eq!(upload(&retry, &store, account, LATER).await.uploaded, 1);
+    let received = retry.received_commands().await;
+    assert!(
+        received.iter().any(|c| c == "APPEND"),
+        "nothing adopted: {received:?}"
+    );
+    // The leftover goes, as before the floor.
+    let live = live_drafts(&imap).await;
+    assert_eq!(live.len(), 1, "{live:?}");
+    assert_eq!(store.list_drafts(account).expect("list").len(), 1);
+}
+
+/// A second server on `imap`'s mailbox, with its own command log.
+async fn fake_sharing(imap: &FakeImap, quirks: &[Quirk]) -> FakeImap {
+    let mut builder = FakeImap::builder()
+        .mailbox(imap.mailbox().clone())
+        .user(USER, PASSWORD)
+        .special_use("Drafts", "\\Drafts");
+    for q in quirks {
+        builder = builder.quirk(*q);
+    }
+    builder.start().await.expect("starts")
+}
+
+/// Discarded or sent after a lost APPEND OK: with the draft gone, the copy
+/// that OK left still goes at the next upload, not orphaned (#2205).
+#[tokio::test]
+async fn a_draft_deleted_after_a_lost_append_ok_leaves_no_copy() {
+    for uploaded_first in [false, true] {
+        let imap = fake(&[], true).await;
+        let store = Store::open_in_memory().expect("store");
+        let account = setup(&imap, &store).await;
+        let id = save_draft(&store, account, None, &fields("Version one"), NOW).expect("saved");
+        if uploaded_first {
+            assert_eq!(upload(&imap, &store, account, NOW).await.uploaded, 1);
+            save_draft(&store, account, Some(id), &fields("Version two"), NOW + 1).expect("saved");
+        }
+        upload_losing_the_append_ok(&imap, &store, account, NOW + 1).await;
+        delete_draft(&store, id, NOW + 2).expect("deleted");
+
+        replay_and_upload(&imap, &store, account, LATER).await;
+        let live = live_drafts(&imap).await;
+        assert!(live.is_empty(), "{uploaded_first}: {live:?}");
+        assert!(store
+            .draft_upload_leftovers(account)
+            .expect("read")
+            .is_empty());
+    }
+}
+
+/// Deleted from the Drafts folder after a lost APPEND OK of an edit: the
+/// delete retires the draft with its old copy (#1476), and the leftover of
+/// the edit goes too (#2205).
+#[tokio::test]
+async fn a_draft_retired_by_its_delete_after_a_lost_append_ok_leaves_no_copy() {
+    let (imap, store, account, message, id) = opened_from_drafts(true).await;
+    let mut edited = store.get_draft(id).expect("read").expect("kept").fields;
+    edited.body = "Edited here".into();
+    save_draft(&store, account, Some(id), &edited, NOW + 1).expect("saved");
+    upload_losing_the_append_ok(&imap, &store, account, NOW + 1).await;
+    assert_eq!(copies_in(&imap, "Drafts").await.len(), 2, "old and lost");
+    act(&store, message, crate::actions::Action::Delete);
+
+    replay_and_upload(&imap, &store, account, LATER).await;
+    assert!(store.get_draft(id).expect("read").is_none(), "retired");
+    let left = copies_in(&imap, "Drafts").await;
+    assert!(left.is_empty(), "{left:?}");
+    assert_eq!(copies_in(&imap, "Trash").await.len(), 1);
+}
+
+/// Sent after a lost APPEND OK, then the send undone: the restored draft
+/// keeps the Message-ID (#1042) and takes over the leftover, which its upload
+/// replaces: one copy, no conflict draft (#2205).
+#[tokio::test]
+async fn an_undone_send_after_a_lost_append_ok_leaves_one_copy() {
+    // Uploaded before, the restored draft gets its old copy back: the lost
+    // OK's copy must still not become a conflict draft (#2205 review).
+    for uploaded_first in [false, true] {
+        let imap = fake(&[], true).await;
+        let store = Store::open_in_memory().expect("store");
+        let account = setup(&imap, &store).await;
+        let typed = DraftFields {
+            to: vec!["Bob <bob@example.net>".into()],
+            ..fields("Sent then undone")
+        };
+        let id = save_draft(&store, account, None, &typed, NOW).expect("saved");
+        let typed = if uploaded_first {
+            assert_eq!(upload(&imap, &store, account, NOW).await.uploaded, 1);
+            let edited = DraftFields {
+                subject: "Sent then undone, edited".into(),
+                ..typed
+            };
+            save_draft(&store, account, Some(id), &edited, NOW + 1).expect("saved");
+            edited
+        } else {
+            typed
+        };
+        upload_losing_the_append_ok(&imap, &store, account, NOW + 1).await;
+        let compose = compose_of_fields(account, typed);
+        let queued =
+            crate::outbox::enqueue_from_draft(&store, &compose, Some(id), NOW + 10, NOW + 2)
+                .expect("queued");
+        delete_draft(&store, id, NOW + 2).expect("deleted");
+        crate::outbox::undo_send(&store, queued, NOW + 3)
+            .expect("undo")
+            .expect("in time");
+
+        // As a sync does: the queued expunge of the old copy first (#1476).
+        let report = replay_and_upload(&imap, &store, account, LATER).await;
+        assert_eq!(
+            (report.uploaded, report.conflicts),
+            (1, 0),
+            "{uploaded_first}"
+        );
+        let live = live_drafts(&imap).await;
+        assert_eq!(live.len(), 1, "{uploaded_first}: {live:?}");
+        let drafts = store.list_drafts(account).expect("list");
+        assert_eq!(drafts.len(), 1, "{uploaded_first}");
+        assert_eq!(drafts[0].server_uid, Some(live[0].0), "{uploaded_first}");
+    }
+}
+
+#[tokio::test]
+async fn a_refused_append_leaves_no_floor() {
+    let imap = fake(&[], true).await;
+    let store = Store::open_in_memory().expect("store");
+    let account = setup(&imap, &store).await;
+    let id = save_draft(&store, account, None, &fields("Over quota"), NOW).expect("saved");
+    let refusing = flaky(
+        &imap,
+        &[Fault::RefuseCommand {
+            folder: None,
+            text: "APPEND".into(),
+        }],
+    )
+    .await;
+    let report = upload(&refusing, &store, account, NOW).await;
+    assert_eq!((report.uploaded, report.remaining), (0, 1));
+    assert_eq!(store.draft_upload_floor(id).expect("read"), None);
+    assert!(live_drafts(&imap).await.is_empty());
+}
+
+#[tokio::test]
+async fn a_leftover_the_server_keeps_refusing_does_not_hold_back_drafts() {
+    let imap = fake(&[], true).await;
+    let store = Store::open_in_memory().expect("store");
+    let account = setup(&imap, &store).await;
+    let gone = save_draft(&store, account, None, &fields("Deleted"), NOW).expect("saved");
+    upload_losing_the_append_ok(&imap, &store, account, NOW).await;
+    delete_draft(&store, gone, NOW + 1).expect("deleted");
+    save_draft(&store, account, None, &fields("Still going"), NOW + 2).expect("saved");
+
+    let refusing = flaky(
+        &imap,
+        &[Fault::RefuseCommand {
+            folder: None,
+            text: "STORE".into(),
+        }],
+    )
+    .await;
+    let report = upload(&refusing, &store, account, LATER).await;
+    assert_eq!(report.uploaded, 1, "the new draft still goes");
+    assert_eq!(
+        store.draft_upload_leftovers(account).expect("read").len(),
+        1,
+        "kept for the next try"
+    );
+}
+
+/// A leftover copy the server won't send (#2205 self-review) can't be
+/// checked: the leftover is kept for next time, and the other drafts go.
+#[tokio::test]
+async fn a_leftover_copy_the_server_wont_send_is_kept_for_later() {
+    let imap = fake(&[], true).await;
+    let store = Store::open_in_memory().expect("store");
+    let account = setup(&imap, &store).await;
+    let gone = save_draft(&store, account, None, &fields("Deleted"), NOW).expect("saved");
+    upload_losing_the_append_ok(&imap, &store, account, NOW).await;
+    delete_draft(&store, gone, NOW + 1).expect("deleted");
+    save_draft(&store, account, None, &fields("Still going"), NOW + 2).expect("saved");
+
+    let refusing = flaky(
+        &imap,
+        &[Fault::RefuseCommand {
+            folder: None,
+            text: "BODY.PEEK[]".into(),
+        }],
+    )
+    .await;
+    let report = upload(&refusing, &store, account, LATER).await;
+    assert_eq!(report.uploaded, 1, "the new draft still goes");
+    assert_eq!(
+        store.draft_upload_leftovers(account).expect("read").len(),
+        1,
+        "kept for the next try"
+    );
+    assert_eq!(
+        live_drafts(&imap).await.len(),
+        2,
+        "nothing deleted unchecked"
+    );
+}
+
+/// The APPEND went through but recording it kept failing (#2056): the next
+/// pass adopts the copy, with no second APPEND and no conflict draft.
+#[tokio::test]
+async fn an_upload_whose_record_failed_is_adopted_next_time() {
+    for quirks in [vec![], vec![Quirk::NoUidplus]] {
+        let imap = fake(&quirks, true).await;
+        let dir = tempfile::tempdir().expect("dir");
+        let path = dir.path().join("m.db");
+        let store = Store::open(&path).expect("store");
+        let account = setup(&imap, &store).await;
+        let id = save_draft(&store, account, None, &fields("Version one"), NOW).expect("saved");
+        assert_eq!(upload(&imap, &store, account, NOW).await.uploaded, 1);
+        save_draft(&store, account, Some(id), &fields("Version two"), NOW + 1).expect("saved");
+        let db = rusqlite::Connection::open(&path).expect("open");
+        db.execute_batch(
+            "CREATE TRIGGER no_record BEFORE UPDATE OF server_uid ON drafts \
+             BEGIN SELECT RAISE(ABORT, 'disk full'); END;",
+        )
+        .expect("trigger");
+        let mut session = connect(&imap).await;
+        assert!(upload_drafts(&store, &mut session, account, NOW + 2)
+            .await
+            .is_err());
+        session.logout().await;
+        assert_eq!(live_drafts(&imap).await.len(), 1, "{quirks:?}: stored");
+        db.execute_batch("DROP TRIGGER no_record;").expect("drop");
+
+        let retry = fake_sharing(&imap, &quirks).await;
+        let report = upload(&retry, &store, account, LATER).await;
+        assert_eq!((report.uploaded, report.conflicts), (1, 0), "{quirks:?}");
+        let received = retry.received_commands().await;
+        assert!(
+            !received.iter().any(|c| c == "APPEND"),
+            "{quirks:?}: {received:?}"
+        );
+        let live = live_drafts(&imap).await;
+        assert_eq!(live.len(), 1, "{quirks:?}: {live:?}");
+        assert!(live[0].1.contains("Version two"), "{quirks:?}");
+        let draft = store.get_draft(id).expect("read").expect("kept");
+        assert_eq!(draft.server_uid, Some(live[0].0), "{quirks:?}");
+        assert!(!draft.dirty, "{quirks:?}");
+    }
+}
+
+/// One leftover the server won't delete doesn't keep the later ones on the
+/// server (#2205 review).
+#[tokio::test]
+async fn a_refused_leftover_does_not_hold_back_the_next_one() {
+    let imap = fake(&[], true).await;
+    let store = Store::open_in_memory().expect("store");
+    let account = setup(&imap, &store).await;
+    let first = save_draft(&store, account, None, &fields("First"), NOW).expect("saved");
+    let first_id = store
+        .get_draft(first)
+        .expect("read")
+        .expect("kept")
+        .message_id_header;
+    upload_losing_the_append_ok(&imap, &store, account, NOW).await;
+    let refused = live_drafts(&imap).await[0].0;
+    delete_draft(&store, first, NOW + 1).expect("deleted");
+    // The first leftover's search gets no answer, so it stays; the second
+    // draft's OK is lost too.
+    let second = save_draft(&store, account, None, &fields("Second"), NOW + 2).expect("saved");
+    let lost = flaky(
+        &imap,
+        &[
+            Fault::EsearchUnreadableOnce(first_id.trim_matches(['<', '>']).into()),
+            Fault::DropAfterCommandOnce("APPEND".into()),
+        ],
+    )
+    .await;
+    let report = upload(&lost, &store, account, NOW + 3).await;
+    assert_eq!(
+        (report.uploaded, report.remaining),
+        (0, 1),
+        "the OK was lost"
+    );
+    delete_draft(&store, second, NOW + 4).expect("deleted");
+    assert_eq!(live_drafts(&imap).await.len(), 2, "two leftovers");
+    assert_eq!(
+        store.draft_upload_leftovers(account).expect("read").len(),
+        2
+    );
+
+    let refusing = flaky(
+        &imap,
+        &[Fault::RefuseCommand {
+            folder: None,
+            text: format!("STORE {refused} "),
+        }],
+    )
+    .await;
+    upload(&refusing, &store, account, LATER).await;
+    let live = live_drafts(&imap).await;
+    assert_eq!(live.len(), 1, "{live:?}");
+    assert_eq!(live[0].0, refused);
+    assert_eq!(
+        store.draft_upload_leftovers(account).expect("read").len(),
+        1
+    );
+}

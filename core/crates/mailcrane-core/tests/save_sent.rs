@@ -736,3 +736,37 @@ async fn a_remembered_copy_of_a_deleted_message_is_forgotten() {
     assert_eq!(report.saved, 0);
     assert!(memory.ids().is_empty());
 }
+
+/// #2205: the server stores a Sent copy but its APPEND OK is lost (as can
+/// happen to any sent message, one whose Undo time has passed included). The
+/// next save finds that copy by its Message-ID and appends no second one.
+#[tokio::test]
+async fn a_lost_append_ok_leaves_one_sent_copy() {
+    let s = setup(with_sent().await).await;
+    let id = send_one_message(&s).await;
+    let lost = FakeImap::builder()
+        .mailbox(s.imap.mailbox().clone())
+        .user(USER, PASSWORD)
+        .special_use("Sent", "\\Sent")
+        .fault(Fault::DropAfterCommandOnce("APPEND".into()))
+        .start()
+        .await
+        .expect("imap");
+    let report = save(&s, &lost, NOW).await;
+    assert_eq!((report.saved, report.remaining), (0, 1));
+    assert_eq!(s.imap.mailbox().messages("Sent").await.len(), 1, "stored");
+
+    let skip = s.imap.received_commands().await.len();
+    save(&s, &s.imap, NOW + 600).await;
+    let appends = s
+        .imap
+        .received_commands()
+        .await
+        .iter()
+        .skip(skip)
+        .filter(|c| *c == "APPEND")
+        .count();
+    assert_eq!(appends, 0);
+    assert_eq!(s.imap.mailbox().messages("Sent").await.len(), 1);
+    assert_eq!(copy_state(&s, id), SentCopy::Saved);
+}

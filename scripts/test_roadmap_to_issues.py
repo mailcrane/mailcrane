@@ -37,13 +37,16 @@ class HoldTest(unittest.TestCase):
     def run_main_with(self, list_issues, apply=True):
         """run_main, with `list_issues` answering each read of the issues."""
         created = []
+        self.create_args = []
+        self.milestones = getattr(self, "milestones", "m3\n")
 
         def gh(*args, capture=False):
             if args[:2] == ("issue", "create"):
                 created.append(args[args.index("--title") + 1])
+                self.create_args.append(args)
             if args[:2] == ("label", "list"):
                 return '[{"name": "%s"}]' % '"}, {"name": "'.join(roadmap_to_issues.LABELS)
-            return "m3\n" if capture else None
+            return self.milestones if capture else None
 
         def permission(login):
             return {"maintainer": "admin", "former": "read"}.get(login, "none")
@@ -65,6 +68,27 @@ class HoldTest(unittest.TestCase):
             with contextlib.redirect_stdout(out), contextlib.redirect_stderr(io.StringIO()):
                 roadmap_to_issues.main()
         return out.getvalue(), created
+
+    def test_a_task_gets_its_milestone_not_an_mn_label(self):
+        """#1079: the mN labels are gone; the milestone carries it."""
+        _, created = self.run_main([])
+        self.assertEqual(len(created), 2)
+        for args in self.create_args:
+            self.assertEqual(args[args.index("--milestone") + 1], "m3")
+            labels = [args[i + 1] for i, a in enumerate(args) if a == "--label"]
+            self.assertNotIn("m3", labels)
+        self.assertFalse([n for n in roadmap_to_issues.LABELS if n[:1] == "m" and n[1:].isdigit()])
+        tasks = roadmap_to_issues.parse_roadmap("## M8 Later\n- [ ] **M8-01** Something\n## Before launch\n- [ ] **P-01** Check\n")
+        self.assertIn("post-1.0", tasks[0]["labels"])
+        self.assertNotIn("m8", tasks[0]["labels"])
+        self.assertEqual(tasks[1]["labels"], ["pre-launch"])
+
+    def test_apply_skips_a_task_whose_milestone_is_missing(self):
+        """No mN label to fall back on: an issue without its milestone would lose its stage."""
+        self.milestones = "m4\n"
+        out, created = self.run_main([])
+        self.assertEqual(created, [])
+        self.assertIn("skip   [M3-01]: milestone m3 doesn't exist", out)
 
     def test_an_open_issue_whose_author_lost_access_holds_the_task(self):
         out, created = self.run_main([issue(40, "[M3-02] Swipe actions", "former")])
