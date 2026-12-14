@@ -1,0 +1,24 @@
+# Remote images stay blocked (#2252): a message with remote images opens with the
+# "Remote images are hidden" banner and its body, without the images. It never taps
+# "Show images": that would fetch from the internet, and CI's proof must not need
+# the network (the lead's decision on #2252). That nothing is fetched before the
+# tap is proven by the sanitiser's Rust tests. Needs dev-mail (the fixture is in
+# its Inbox).
+appId: app.mailcrane.debug
+tags: [dev-mail]
+---
+- runFlow: ../common/start-with-dev-mail.yaml
+- scrollUntilVisible:
+    element: ".*remote images hidden by layout tricks.*"
+    direction: DOWN
+    timeout: 120000
+- tapOn: ".*remote images hidden by layout tricks.*"
+- extendedWaitUntil:
+    visible: "Remote images are hidden"
+    timeout: 30000
+- assertVisible: "Show images"
+# The body is there, its images left out (the sanitiser drops their src).
+- extendedWaitUntil:
+    visible: ".*Each block below hides a remote image.*"
+    timeout: 30000
+- takeScreenshot: remote-image-blocked

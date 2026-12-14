@@ -106,11 +106,18 @@ elseif ($all -like 'pr diff 6 *') { 'android/app/src/main/java/app/mailcrane/ui/
 elseif ($all -like 'pr view 7 *') { '7' * 40 }
 elseif ($all -like 'pr diff 7 *') { 'android/app/src/main/java/app/mailcrane/ui/compose/ComposeScreen.kt' }
 elseif ($all -like 'pr view 8 *') { '8' * 40 }
+elseif ($all -like 'pr view 9 *') { '9' * 40 }
+elseif ($all -like 'pr diff 9 *') { 'android/app/src/main/java/app/mailcrane/ui/compose/ComposeScreen.kt' }
 elseif ($all -like 'pr diff 8 *') { 'android/app/src/main/java/app/mailcrane/ui/search/SearchScreen.kt'; 'android/app/src/main/java/app/mailcrane/ui/messagelist/MessageListScreen.kt'; 'android/app/src/main/java/app/mailcrane/ui/search/SearchViewModel.kt' }
 '@)
 Set-Content -LiteralPath (Join-Path $dir 'maestro.ps1') -Encoding utf8 -Value ($fakeLogHelper + @'
 Write-FakeLog ("maestro " + ($args -join ' '))
 exit 0
+'@)
+# emu.ps1: only `dev-mail status` is asked; FAKE_DEVMAIL_DOWN makes it say down (#2252).
+Set-Content -LiteralPath (Join-Path $dir 'emu.ps1') -Encoding utf8 -Value ($fakeLogHelper + @'
+Write-FakeLog ("emu " + ($args -join ' '))
+if ($env:FAKE_DEVMAIL_DOWN) { exit 1 } else { exit 0 }
 '@)
 $cfgOne = Join-Path $dir 'one.json'
 Set-Content -LiteralPath $cfgOne -Value '{"emulators":[{"name":"vm1","port":5557}]}'
@@ -120,6 +127,7 @@ Set-Content -LiteralPath $cfgTwo -Value '{"emulators":[{"name":"vm1","port":5556
 $env:QA_BATCH_ADB = Join-Path $dir 'adb.cmd'
 $env:QA_BATCH_GH = Join-Path $dir 'gh.cmd'
 $env:QA_BATCH_MAESTRO = Join-Path $dir 'maestro.cmd'
+$env:QA_BATCH_EMU = Join-Path $dir 'emu.ps1'
 $env:QA_BATCH_ROOT = Join-Path $dir 'root'
 
 # Each run logs to a fresh file, so it can never read an earlier run's log (#1634). -HoldLog keeps that
@@ -300,10 +308,11 @@ function Get-FlowSelectors([string] $Path) {
     }
     return @($out)
 }
-function Test-SelectorsReal([string] $FlowPath, [string] $Root) {
+function Test-SelectorsReal([string] $FlowPath, [string] $Root, [string[]] $Extra = @()) {
     $strings = Get-Content -LiteralPath (Join-Path $Root 'android/app/src/main/res/values/strings.xml') -Raw
     $texts = @([regex]::Matches($strings, '<string [^>]*>(.*?)</string>') | ForEach-Object { [Net.WebUtility]::HtmlDecode($_.Groups[1].Value).Replace("\'", "'").Replace('\"', '"') })
     $texts += 'Lunch on Friday', 'Release plans', 'Load test mail'
+    $texts += $Extra
     $kotlin = (& git -C $Root ls-files 'android/app/src/main') | Where-Object { $_ -like '*.kt' } | ForEach-Object { Get-Content -LiteralPath (Join-Path $Root $_) -Raw }
     $bad = @()
     foreach ($sel in Get-FlowSelectors $FlowPath) {
@@ -327,9 +336,43 @@ foreach ($flow in 'search-finds-message', 'compose-opens') {
     $bad = Test-SelectorsReal (Join-Path $repoRoot "android/maestro/$flow.yaml") $repoRoot
     Check ($bad.Count -eq 0) "every selector in $flow.yaml is a string in strings.xml, a fixture subject or a testTag$(if ($bad.Count) { ': ' + ($bad -join ', ') })"
 }
+# The mail flows (#2252) and their sign-in: the same check. Beyond strings.xml they may name the text the flow
+# types itself, a wait for text that never shows (a pause, never a sleep), and the remote-image fixture.
+$mailExtra = @('Maestro undo body', 'maestro-never-shown-text', (Get-Content -LiteralPath (Join-Path $repoRoot 'tests/fixtures/mime/hidden-remote-image.eml') -Raw))
+$mailFlows = @(Get-ChildItem -LiteralPath (Join-Path $repoRoot 'android/maestro/mail') -Filter *.yaml | ForEach-Object { "android/maestro/mail/$($_.Name)" })
+Check ($mailFlows.Count -eq 4) "android/maestro/mail has the four mail flows (got $($mailFlows.Count))"
+foreach ($flow in @($mailFlows) + 'android/maestro/common/start-with-dev-mail.yaml') {
+    $bad = Test-SelectorsReal (Join-Path $repoRoot $flow) $repoRoot $mailExtra
+    Check ($bad.Count -eq 0) "every selector in $flow is a string in strings.xml, a fixture text or a testTag$(if ($bad.Count) { ': ' + ($bad -join ', ') })"
+}
 $typo = Join-Path $dir 'typo.yaml'
 (Get-Content -LiteralPath (Join-Path $repoRoot 'android/maestro/compose-opens.yaml')) -replace 'tapOn: "Compose"', 'tapOn: "Compoze"' | Set-Content -LiteralPath $typo
 Check ((Test-SelectorsReal $typo $repoRoot) -contains 'Compoze') 'the selector check fails for a flow that taps text the app does not have'
+
+# 4e. flows that need dev-mail (#2252): run with the docs/dev-mail.md account when emu.ps1 says it is up,
+#     skipped with the reason (not failed) when it is down, and status is asked once per run
+$r = Run @('-Pr', '9', '-Config', $cfgOne, '-ApkDir', (Join-Path $dir 'apk9'), '-DryRun')
+CheckRun $r ($r.Code -eq 0 -and $r.Out -match 'maestro test android/maestro/compose-opens.yaml\s' -and $r.Out -match 'maestro test android/maestro/mail/send-to-self.yaml \(needs dev-mail' -and $r.Out -match 'mail/undo-send.yaml \(needs dev-mail' -and [string]::IsNullOrWhiteSpace($r.Log)) 'the dry run names the mail flows as needing dev-mail and asks nothing'
+Set-Content -LiteralPath (Join-Path $dir "apk/$('9' * 40).apk") -Value 'apk'
+$r = Run @('-Pr', '9', '-Config', $cfgOne, '-ApkDir', (Join-Path $dir 'apk'))
+CheckRun $r ($r.Code -eq 0 -and $r.Log -match 'maestro --device 127.0.0.1:5557 test -e MAIL_USER=test@example.org -e MAIL_PASSWORD=password \S*send-to-self.yaml' -and $r.Log -match 'MAIL_PASSWORD=password \S*undo-send.yaml') 'dev-mail up: the mail flows run with the account from docs/dev-mail.md'
+CheckRun $r ($r.Log -match 'test \S*compose-opens.yaml' -and $r.Log -notmatch 'MAIL_USER=\S+ -e MAIL_PASSWORD=\S+ \S*compose-opens') 'a flow without needs gets no account'
+CheckRun $r (@($r.Log -split "`n" | Where-Object { $_ -match '^emu dev-mail status' }).Count -eq 1) 'dev-mail status is asked once per run'
+CheckRun $r ($r.Out -match '3/3 flow\(s\) passed' -and $r.Out -notmatch 'skipped') 'all three flows count as run'
+$env:FAKE_DEVMAIL_DOWN = '1'
+$r = Run @('-Pr', '9', '-Config', $cfgOne, '-ApkDir', (Join-Path $dir 'apk'))
+Remove-Item Env:FAKE_DEVMAIL_DOWN
+CheckRun $r ($r.Code -eq 0 -and $r.Log -notmatch 'MAIL_USER' -and $r.Log -match 'test \S*compose-opens.yaml') 'dev-mail down: the mail flows are not run, the others are'
+CheckRun $r ($r.Out -match '1/1 flow\(s\) passed: ready for QA' -and $r.Out -match 'skipped, not failed: flow send-to-self \(dev-mail is not running\); flow undo-send \(dev-mail is not running\)') 'dev-mail down: the summary names each skipped flow and why'
+# an unknown need is skipped with a warning, never run
+$mapUnknown = Join-Path $dir 'screens-unknown.json'
+$m = Get-Content -LiteralPath (Join-Path $repoRoot 'android/maestro/screens.json') -Raw | ConvertFrom-Json
+$m.flows.'send-to-self'.needs = 'jmap-server'
+$m | ConvertTo-Json -Depth 10 | Set-Content -LiteralPath $mapUnknown -Encoding utf8
+$env:QA_BATCH_MAP = $mapUnknown
+$r = Run @('-Pr', '9', '-Config', $cfgOne, '-ApkDir', (Join-Path $dir 'apk'))
+Remove-Item Env:QA_BATCH_MAP
+CheckRun $r ($r.Code -eq 0 -and $r.Log -notmatch 'send-to-self' -and $r.Log -match 'MAIL_PASSWORD=password \S*undo-send.yaml' -and $r.Out -match "flow send-to-self \(unknown need 'jmap-server'\)") 'an unknown need is skipped with its name, never run'
 
 # 5. a dry run runs nothing
 $r = Run @('-Pr', '1', '-Config', $cfgOne, '-DryRun')
@@ -345,7 +388,13 @@ foreach ($rule in $realMap.paths) {
     $re = '^' + [regex]::Escape($rule.match).Replace('\*\*', '.*').Replace('\*', '[^/]*') + '$'
     Check (@($tracked | Where-Object { $_ -match $re }).Count -gt 0) "screens.json rule $($rule.match) matches a file"
     foreach ($sc in @($rule.screens | Where-Object { $_ })) { Check ($null -ne $realMap.screens.$sc) "screen $sc is defined" }
-    foreach ($fl in @($rule.flows | Where-Object { $_ })) { Check ($null -ne $realMap.flows.$fl -and (Test-Path (Join-Path $repoRoot $realMap.flows.$fl))) "flow $fl is defined and its file exists" }
+    foreach ($fl in @($rule.flows | Where-Object { $_ })) {
+        # An entry is a path, or {file, needs} for a flow that needs dev-mail (#2252).
+        $entry = $realMap.flows.$fl
+        $file = if ($entry -is [string]) { $entry } else { "$($entry.file)" }
+        Check ($null -ne $entry -and $file -and (Test-Path (Join-Path $repoRoot $file))) "flow $fl is defined and its file exists"
+        if ($entry -isnot [string]) { Check ($entry.needs -eq 'dev-mail') "flow $fl needs a word qa-batch.ps1 knows (got '$($entry.needs)')" }
+    }
 }
 
 Remove-Item -LiteralPath $dir -Recurse -Force

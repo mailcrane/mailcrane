@@ -11,20 +11,25 @@
     "delete-for-good": "android/maestro/delete-for-good.yaml",
     "long-thread-scroll": "android/maestro/long-thread-scroll.yaml",
     "search-finds-message": "android/maestro/search-finds-message.yaml",
-    "compose-opens": "android/maestro/compose-opens.yaml"
+    "compose-opens": "android/maestro/compose-opens.yaml",
+    "send-to-self": { "file": "android/maestro/mail/send-to-self.yaml", "needs": "dev-mail" },
+    "undo-send": { "file": "android/maestro/mail/undo-send.yaml", "needs": "dev-mail" },
+    "archive-message": { "file": "android/maestro/mail/archive-message.yaml", "needs": "dev-mail" },
+    "remote-image-blocked": { "file": "android/maestro/mail/remote-image-blocked.yaml", "needs": "dev-mail" }
   },
   "paths": [
-    { "match": "android/app/src/main/**/ui/message/**", "screens": ["message"], "flows": ["open-thread", "long-thread-scroll"] },
-    { "match": "android/app/src/main/**/ui/conversation/**", "screens": ["message"], "flows": ["open-thread", "long-thread-scroll"] },
+    { "match": "android/app/src/main/**/ui/message/**", "screens": ["message"], "flows": ["open-thread", "long-thread-scroll", "archive-message", "remote-image-blocked"] },
+    { "match": "android/app/src/main/**/ui/conversation/**", "screens": ["message"], "flows": ["open-thread", "long-thread-scroll", "remote-image-blocked"] },
     { "match": "android/app/src/main/**/ui/messagelist/**", "screens": ["inbox"] },
-    { "match": "android/app/src/main/**/ui/messagelist/SelectionBar.kt", "screens": ["inbox"], "flows": ["delete-for-good"] },
-    { "match": "android/app/src/main/**/ui/messagelist/SwipeActions.kt", "screens": ["inbox"], "flows": ["delete-for-good"] },
+    { "match": "android/app/src/main/**/ui/messagelist/SelectionBar.kt", "screens": ["inbox"], "flows": ["delete-for-good", "archive-message"] },
+    { "match": "android/app/src/main/**/ui/messagelist/SwipeActions.kt", "screens": ["inbox"], "flows": ["delete-for-good", "archive-message"] },
     { "match": "android/app/src/main/**/ui/messagelist/ThreadRow.kt", "screens": ["inbox"], "flows": ["delete-for-good"] },
     { "match": "android/app/src/main/**/ui/messagelist/MessageRow.kt", "screens": ["inbox"], "flows": ["delete-for-good"] },
     { "match": "android/app/src/main/**/ui/messagelist/DragSelect.kt", "screens": ["inbox"], "flows": ["delete-for-good"] },
     { "match": "android/app/src/main/**/ui/messagelist/MessageListScreen.kt", "screens": ["inbox"], "flows": ["delete-for-good"] },
     { "match": "android/app/src/main/**/ui/messagelist/MessageListViewModel.kt", "screens": ["inbox"], "flows": ["delete-for-good"] },
     { "match": "android/app/src/main/**/ui/search/**", "screens": ["search"], "flows": ["search-finds-message"] },
-    { "match": "android/app/src/main/**/ui/compose/**", "screens": ["compose"], "flows": ["compose-opens"] }
+    { "match": "android/app/src/main/**/ui/MailHome.kt", "screens": ["inbox"], "flows": ["undo-send"] },
+    { "match": "android/app/src/main/**/ui/compose/**", "screens": ["compose"], "flows": ["compose-opens", "send-to-self", "undo-send"] }
   ]
 }

@@ -1,0 +1,58 @@
+# Undo send (#2252): Undo, tapped while the "Sending…" snackbar shows, brings the
+# message back to Compose with what was typed, and it never reaches the server.
+# send-to-self.yaml is the same send without the Undo. Needs dev-mail.
+appId: app.mailcrane.debug
+tags: [dev-mail]
+---
+- runFlow: ../common/start-with-dev-mail.yaml
+# dev-mail keeps one mailbox for the whole run, so every subject is new.
+- evalScript: ${output.subject = 'maestro-undo-' + Date.now()}
+- tapOn: "Compose"
+- extendedWaitUntil:
+    visible: "New message"
+    timeout: 30000
+- tapOn: "To"
+- inputText: "test@example.org"
+- tapOn: "Subject"
+- inputText: ${output.subject}
+- tapOn: "Message"
+- inputText: "Maestro undo body"
+- hideKeyboard
+- tapOn: "Send"
+# The Undo send window is 10 s by default (DEFAULT_UNDO_SEND_SECONDS): tap at once.
+- extendedWaitUntil:
+    visible: "Undo"
+    timeout: 10000
+- tapOn: "Undo"
+# Compose opens again on the message, as a draft, with its subject and body.
+- extendedWaitUntil:
+    visible: ".*${output.subject}.*"
+    timeout: 30000
+- assertVisible: ".*Maestro undo body.*"
+- takeScreenshot: undo-send-reopened
+- hideKeyboard
+- tapOn: "More options"
+- tapOn: "Discard"
+- runFlow:
+    when:
+      visible: ".*Discard draft.*"
+    commands:
+      - tapOn: "Discard"
+- extendedWaitUntil:
+    visible: ".*Inbox.*"
+    timeout: 30000
+# Give a send that wasn't stopped time to arrive: the 10 s window and more. Maestro
+# has no sleep, so this waits for text that never shows.
+- extendedWaitUntil:
+    visible: "maestro-never-shown-text"
+    timeout: 15000
+    optional: true
+- swipe:
+    start: "50%, 30%"
+    end: "50%, 80%"
+    duration: 800
+- extendedWaitUntil:
+    visible: "maestro-never-shown-text"
+    timeout: 10000
+    optional: true
+- assertNotVisible: ".*${output.subject}.*"

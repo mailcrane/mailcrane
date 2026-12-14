@@ -1,0 +1,93 @@
+# A fresh debug app signed in to dev-mail (#2252): the throw-away local mail server
+# (`cargo xtask dev-mail`, docs/dev-mail.md), never a real account. The Maestro twin
+# of scripts/fleet/qa/account.ps1, whose tap order and labels were proven on vm1.
+# The account comes in as Maestro env: `-e MAIL_USER=... -e MAIL_PASSWORD=...`,
+# the public test values from docs/dev-mail.md; the servers below are that table's
+# SSL/TLS rows (scripts/test_maestro_mail_env.py checks both against it).
+# Needs dev-mail running, its CA on the device and `adb reverse` for its ports,
+# which `xtask dev-mail` does on a Google APIs emulator; a subflow, never run alone.
+appId: app.mailcrane.debug
+---
+# clearState also restarts the app, so it reads a CA dev-mail has just installed.
+- launchApp:
+    clearState: true
+    permissions:
+      # No notification prompt over the list.
+      notifications: deny
+# A cold start can take a while on CI's emulator.
+- extendedWaitUntil:
+    visible: "Add account"
+    timeout: 60000
+- tapOn: "Add account"
+# Only a debug build asks this first.
+- runFlow:
+    when:
+      visible: "I understand"
+    commands:
+      - tapOn: "I understand"
+- extendedWaitUntil:
+    visible: "Set up manually"
+    timeout: 30000
+- tapOn: "Set up manually"
+- extendedWaitUntil:
+    visible: "Email address"
+    timeout: 30000
+# Each field: tap its label, empty it (the form fills in defaults), type, and hide
+# the keyboard so the next label is on screen. "Server" and "Port" show twice:
+# IMAP first, then SMTP under its section title.
+- tapOn: "Email address"
+- eraseText: 60
+- inputText: ${MAIL_USER}
+- hideKeyboard
+- tapOn:
+    text: "Server"
+    index: 0
+- eraseText: 60
+- inputText: "127.0.0.1"
+- hideKeyboard
+- tapOn:
+    text: "Port"
+    index: 0
+- eraseText: 10
+- inputText: "1993"
+- hideKeyboard
+# Centred, so the SMTP fields under the title are on screen too.
+- scrollUntilVisible:
+    element: "Outgoing mail server.*"
+    direction: DOWN
+    timeout: 20000
+    centerElement: true
+- tapOn:
+    text: "Server"
+    below: "Outgoing mail server.*"
+- eraseText: 60
+- inputText: "127.0.0.1"
+- hideKeyboard
+- tapOn:
+    text: "Port"
+    below: "Outgoing mail server.*"
+- eraseText: 10
+- inputText: "1465"
+- hideKeyboard
+- scrollUntilVisible:
+    element: "Password"
+    direction: DOWN
+    timeout: 20000
+- tapOn: "Username"
+- eraseText: 60
+- inputText: ${MAIL_USER}
+- hideKeyboard
+- tapOn: "Password"
+- inputText: ${MAIL_PASSWORD}
+- hideKeyboard
+- scrollUntilVisible:
+    element: "Sign in"
+    direction: DOWN
+    timeout: 20000
+- tapOn: "Sign in"
+# The servers are checked and the first sync starts: allow for a slow emulator. A
+# refused sign-in leaves the form (and its error) on screen, which fails here.
+- extendedWaitUntil:
+    notVisible: "Sign in"
+    timeout: 120000
+- runFlow: dismiss-notification-prompt.yaml

@@ -1,3 +1,6 @@
+import contextlib
+import io
+import os
 import sys
 import tempfile
 import unittest
@@ -7,6 +10,8 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 import maestro_flows  # noqa: E402
 
 SMOKE = ["android/maestro/delete-for-good.yaml", "android/maestro/open-thread.yaml"]
+MAIL = ["android/maestro/mail/archive-message.yaml", "android/maestro/mail/send-to-self.yaml"]
+REPO = Path(__file__).resolve().parent.parent
 
 
 def tree(*files):
@@ -113,6 +118,80 @@ class MaestroFlowsTest(unittest.TestCase):
         self.assertEqual(len(out), 27)
         self.assertEqual(len(w), 1)
         self.assertIn("27 flows", w[0])
+
+
+    def test_mail_flows_never_join_the_smoke_set(self):
+        for event in ("pull_request", "push", "schedule", "workflow_dispatch"):
+            out, _ = run(event, MAIL, MAIL)
+            self.assertEqual(out, SMOKE, event)
+
+
+def main_output(*args):
+    """maestro_flows.main in the real repo: (exit code, stdout lines)."""
+    out = io.StringIO()
+    cwd = os.getcwd()
+    os.chdir(REPO)
+    try:
+        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(io.StringIO()):
+            code = maestro_flows.main(["maestro_flows.py", *args])
+    finally:
+        os.chdir(cwd)
+    return code, out.getvalue().splitlines()
+
+
+class MailSetTest(unittest.TestCase):
+    def mail(self, files):
+        warnings = []
+        root = tree(*SMOKE, *files)
+        return maestro_flows.mail_flows(root, warn=warnings.append), warnings
+
+    def test_mail_set_is_the_mail_folder_only(self):
+        out, w = self.mail(MAIL + ["android/maestro/pr/1-a.yaml", "android/maestro/common/start-with-dev-mail.yaml"])
+        self.assertEqual(out, MAIL)
+        self.assertEqual(w, [])
+
+    def test_mail_set_refuses_bad_names(self):
+        bad = [
+            "android/maestro/mail/a b.yaml",
+            "android/maestro/mail/-x.yaml",
+            "android/maestro/mail/.hidden.yaml",
+            "android/maestro/mail/a;b.yaml",
+        ]
+        out, w = self.mail(MAIL + bad)
+        self.assertEqual(out, MAIL)
+        self.assertEqual(len(w), len(bad))
+
+    def test_mail_set_ignores_subfolders_and_other_extensions(self):
+        out, _ = self.mail(MAIL + ["android/maestro/mail/sub/x.yaml", "android/maestro/mail/x.yml"])
+        self.assertEqual(out, MAIL)
+
+    def test_no_mail_folder_warns(self):
+        out, w = self.mail([])
+        self.assertEqual(out, [])
+        self.assertEqual(len(w), 1)
+
+    # Against the real repo: the default set is still today's list (the top-level flows, plus pr/ on
+    # these events), --set smoke is the same, and --set mail is exactly the four mail flows.
+    def test_real_repo_default_set_is_unchanged(self):
+        expected = sorted(p.relative_to(REPO).as_posix() for p in (REPO / "android/maestro").glob("*.yaml"))
+        expected += sorted(p.relative_to(REPO).as_posix() for p in (REPO / "android/maestro/pr").glob("*.yaml"))
+        for event in ("push", "schedule", "workflow_dispatch"):
+            self.assertEqual(main_output(event), (0, expected), event)
+            self.assertEqual(main_output(event, ""), (0, expected), event)
+            self.assertEqual(main_output("--set", "smoke", event, ""), (0, expected), event)
+        self.assertFalse([p for p in expected if "/mail/" in p or "/common/" in p])
+
+    def test_real_repo_mail_set(self):
+        self.assertEqual(main_output("--set", "mail", "push", ""), (0, [
+            "android/maestro/mail/archive-message.yaml",
+            "android/maestro/mail/remote-image-blocked.yaml",
+            "android/maestro/mail/send-to-self.yaml",
+            "android/maestro/mail/undo-send.yaml",
+        ]))
+
+    def test_bad_arguments(self):
+        for args in ((), ("--set",), ("--set", "other", "push"), ("--set", "mail"), ("push", "a", "b")):
+            self.assertEqual(main_output(*args)[0], 2, args)
 
 
 if __name__ == "__main__":

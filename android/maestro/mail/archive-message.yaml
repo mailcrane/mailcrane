@@ -1,0 +1,49 @@
+# Archive (#2252): a fixture conversation archived from the list's selection bar
+# reaches the account's Archive folder on the server (dev-mail's \Archive) and is
+# not in the Inbox after a refresh. Needs dev-mail; no other mail flow touches
+# this conversation, so the flows can run in any order. dev-mail's mailbox lives
+# until it stops, so a second run against the same dev-mail finds it archived
+# already: start dev-mail afresh for each batch.
+appId: app.mailcrane.debug
+tags: [dev-mail]
+---
+- runFlow: ../common/start-with-dev-mail.yaml
+- scrollUntilVisible:
+    element: ".*Lunch on Friday.*"
+    direction: DOWN
+    timeout: 120000
+- longPressOn: ".*Lunch on Friday.*"
+- tapOn: "Archive"
+- extendedWaitUntil:
+    notVisible: ".*Lunch on Friday.*"
+    timeout: 10000
+# The move is final once its Undo snackbar ("1 archived") has gone.
+- extendedWaitUntil:
+    notVisible: "\\d+ archived"
+    timeout: 30000
+# In Archive, after a refresh from the server. Its drawer row reads "Archive", or
+# "Archive, 2 unread" with the name in bidi isolate marks.
+- tapOn: "Open folders"
+- tapOn: "\u2068?Archive\u2069?(, .*)?"
+- runFlow:
+    file: ../common/refresh-until-visible.yaml
+    env:
+      ROW: ".*Lunch on Friday.*"
+- takeScreenshot: archive-message
+# Not in the Inbox after a refresh: the Inbox opens at the top, is refreshed, and
+# is scrolled at least as far as the conversation was found above.
+- tapOn: "Open folders"
+- tapOn: "\u2068?Inbox\u2069?(, .*)?"
+- extendedWaitUntil:
+    visible: ".*Inbox.*"
+    timeout: 30000
+- swipe:
+    start: "50%, 30%"
+    end: "50%, 80%"
+    duration: 800
+- scrollUntilVisible:
+    element: ".*Lunch on Friday.*"
+    direction: DOWN
+    timeout: 120000
+    optional: true
+- assertNotVisible: ".*Lunch on Friday.*"

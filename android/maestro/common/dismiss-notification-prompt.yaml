@@ -1,0 +1,20 @@
+# The Inbox, with the system's notification prompt out of the way. Moved here
+# unchanged from start-with-test-mail.yaml (#1083) so the dev-mail start step
+# (#2252) runs exactly the same commands; a subflow, never run on its own.
+appId: app.mailcrane.debug
+---
+# On Android 13+ the system's notification prompt can still show over the Inbox after
+# `notifications: deny` (#1083). While it shows, only the prompt is on Maestro's screen
+# (CI's hierarchy has no Inbox title), so wait for the Inbox or the prompt, whichever
+# comes first, dismiss the prompt if it is the one that came, then wait for the Inbox.
+- extendedWaitUntil:
+    visible: ".*Inbox.*|Don.t allow"
+    timeout: 30000
+- runFlow:
+    when:
+      visible: "Don.t allow"
+    commands:
+      - tapOn: "Don.t allow"
+- extendedWaitUntil:
+    visible: ".*Inbox.*"
+    timeout: 30000
