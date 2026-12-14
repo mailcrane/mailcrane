@@ -6,15 +6,11 @@ import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
-import androidx.compose.foundation.layout.ExperimentalLayoutApi
-import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
-import androidx.compose.foundation.layout.width
-import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.selection.selectable
 import androidx.compose.foundation.selection.selectableGroup
@@ -22,8 +18,6 @@ import androidx.compose.foundation.selection.toggleable
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
-import androidx.compose.material3.DropdownMenu
-import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
@@ -50,7 +44,7 @@ import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.platform.LocalResources
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.painterResource
@@ -62,11 +56,8 @@ import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.semantics.stateDescription
 import androidx.compose.ui.semantics.testTag
-import androidx.compose.ui.text.rememberTextMeasurer
 import androidx.compose.ui.text.style.TextOverflow
-import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
-import androidx.compose.ui.unit.max
 import androidx.hilt.lifecycle.viewmodel.compose.hiltViewModel
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
@@ -101,9 +92,14 @@ import dagger.hilt.android.lifecycle.HiltViewModel
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.collectLatest
+import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.conflate
+import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.filter
+import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 import java.io.Serializable
@@ -154,22 +150,17 @@ data class RuleDraft(
     val conditions: List<ConditionDraft> = listOf(ConditionDraft()),
     val actions: List<ActionDraft> = listOf(ActionDraft()),
 ) : Serializable {
-    /** What the core needs, or null if something is missing. */
-    fun toInput(accountId: Long): RuleInput? {
-        if (name.isBlank()) return null
-        val conds =
-            conditions.map { c ->
-                val t = c.text.trim()
-                if (c.kind.needsText && t.isEmpty()) return null
-                when (c.kind) {
-                    ConditionKind.FROM -> RuleConditionInfo.From(t)
-                    ConditionKind.TO_CC -> RuleConditionInfo.ToOrCc(t)
-                    ConditionKind.SUBJECT -> RuleConditionInfo.Subject(t)
-                    ConditionKind.HAS_ATTACHMENT -> RuleConditionInfo.HasAttachment
-                    ConditionKind.LIST_ID -> RuleConditionInfo.ListId(t)
-                    ConditionKind.OLDER_THAN -> RuleConditionInfo.OlderThanDays(t.toUIntOrNull() ?: return null)
-                }
-            }
+    /**
+     * What the core needs, or null if something is missing. A blank name is saved as [madeUpName] (#2333), which
+     * [madeUpRuleName] builds; with both blank, it is missing.
+     */
+    fun toInput(
+        accountId: Long,
+        madeUpName: String = "",
+    ): RuleInput? {
+        val ruleName = name.trim().ifEmpty { madeUpName.trim() }
+        if (ruleName.isEmpty()) return null
+        val conds = conditionInputs() ?: return null
         val acts =
             actions.map { a ->
                 when (a.kind) {
@@ -183,12 +174,44 @@ data class RuleDraft(
         if (conds.isEmpty() || acts.isEmpty()) return null
         return RuleInput(
             accountId = if (thisAccountOnly) accountId else null,
-            name = name.trim(),
+            name = ruleName,
             enabled = enabled,
             matchAll = matchAll,
             stopProcessing = stopProcessing,
             conditions = conds,
             actions = acts,
+        )
+    }
+
+    /** The conditions as the core compares them, or null when one is missing its text (or days). */
+    private fun conditionInputs(): List<RuleConditionInfo>? =
+        conditions.map { c ->
+            val t = c.text.trim()
+            if (c.kind.needsText && t.isEmpty()) return null
+            when (c.kind) {
+                ConditionKind.FROM -> RuleConditionInfo.From(t)
+                ConditionKind.TO_CC -> RuleConditionInfo.ToOrCc(t)
+                ConditionKind.SUBJECT -> RuleConditionInfo.Subject(t)
+                ConditionKind.HAS_ATTACHMENT -> RuleConditionInfo.HasAttachment
+                ConditionKind.LIST_ID -> RuleConditionInfo.ListId(t)
+                ConditionKind.OLDER_THAN -> RuleConditionInfo.OlderThanDays(t.toUIntOrNull() ?: return null)
+            }
+        }
+
+    /**
+     * What the preview counts (#2333): only what decides a match (the conditions, Match all or any, Only this
+     * account), so a change to the name or an action doesn't count again. Null while a condition is incomplete.
+     */
+    fun previewInput(accountId: Long): RuleInput? {
+        val conds = conditionInputs()?.takeIf { it.isNotEmpty() } ?: return null
+        return RuleInput(
+            accountId = if (thisAccountOnly) accountId else null,
+            name = "",
+            enabled = true,
+            matchAll = matchAll,
+            stopProcessing = false,
+            conditions = conds,
+            actions = emptyList(),
         )
     }
 
@@ -301,11 +324,108 @@ class RulesViewModel
         /** The screen came or went: not on a configuration change, which keeps it ([refusedDraft] waits). */
         fun screenAttached(on: Boolean) {
             attached = on
+            if (on) previewRound.update { it + 1 }
             if (!on) {
+                // A preview or suggestions still running stop, and nothing lands later (#2333).
+                editorChanged(null)
                 _refusedDraft.value = null
                 // A run asked about, or still being counted, isn't asked again on a later visit (#1369 review).
                 counting?.cancel()
                 _runConfirm.value = null
+            }
+        }
+
+        /**
+         * The editor now shows [draft] (null: it closed). The preview follows it, 400 ms after the last change to
+         * what it counts; a closed editor stops any count still running, so nothing lands later (#2333).
+         */
+        fun editorChanged(draft: RuleDraft?) {
+            if (draft == null || draft.id != editorDraft.value?.id) showAll.value = false
+            if (draft == null) suggestAsk.value = null
+            editorDraft.value = draft
+        }
+
+        /** "Show all": up to [PREVIEW_ROWS_ALL] rows. */
+        fun showAllMatches() {
+            showAll.value = true
+        }
+
+        /**
+         * The value field of condition [index], a [kind] condition, has focus and holds [prefix]: its suggestions
+         * follow, 250 ms after the last keystroke, and only the newest ask's results show (#2333).
+         */
+        fun askSuggestions(
+            index: Int,
+            kind: ConditionKind,
+            prefix: String,
+        ) {
+            val everyAccount = editorDraft.value?.thisAccountOnly == false
+            suggestAsk.value = SuggestAsk(index, kind, prefix, everyAccount)
+        }
+
+        private suspend fun previews() {
+            var counted: PreviewAsk? = null
+            combine(
+                editorDraft,
+                showAll,
+                previewRound,
+                _state.map { s -> s.folders.firstOrNull { it.role == FolderRole.INBOX }?.id }.distinctUntilChanged(),
+            ) { draft, all, round, inbox ->
+                PreviewAsk(draft != null, draft?.previewInput(accountId), inbox, all, round)
+            }.distinctUntilChanged()
+                .collectLatest { ask ->
+                    val rule = ask.rule
+                    val inbox = ask.inbox
+                    when {
+                        !ask.open || inbox == null -> _preview.value = RulePreviewState.Hidden
+                        rule == null -> _preview.value = RulePreviewState.Incomplete
+                        else -> {
+                            // Only an edit to what is counted waits for typing to stop; Show all or a rotation
+                            // counts at once.
+                            val edited = counted?.let { it.rule != rule || it.inbox != inbox } ?: true
+                            _preview.value = RulePreviewState.Checking
+                            if (edited) delay(PREVIEW_DEBOUNCE_MS)
+                            counted = ask
+                            val limit = if (ask.all) PREVIEW_ROWS_ALL else PREVIEW_ROWS
+                            _preview.value =
+                                try {
+                                    val found = core.previewRule(rule, inbox, limit)
+                                    RulePreviewState.Ready(
+                                        matched = found.matched.coerceAtMost(Int.MAX_VALUE.toUInt()).toInt(),
+                                        rows = found.sample,
+                                        all = ask.all,
+                                    )
+                                } catch (_: RulesFailure.Invalid) {
+                                    RulePreviewState.Incomplete
+                                } catch (_: RulesFailure) {
+                                    RulePreviewState.Unavailable
+                                }
+                        }
+                    }
+                }
+        }
+
+        private suspend fun suggest() {
+            suggestAsk.collectLatest { ask ->
+                val field = ask?.let { suggestField(it.kind) }
+                if (ask == null || field == null) {
+                    _suggestions.value = null
+                    return@collectLatest
+                }
+                // The first ask, on focus, shows at once; typing waits for a pause.
+                if (ask.prefix.isNotEmpty()) delay(SUGGEST_DEBOUNCE_MS)
+                val found =
+                    try {
+                        core.suggestRuleValues(
+                            if (ask.everyAccount) null else accountId,
+                            field,
+                            ask.prefix.trim(),
+                            SUGGESTION_LIMIT,
+                        )
+                    } catch (_: RulesFailure) {
+                        emptyList()
+                    }
+                _suggestions.value = RuleSuggestions(ask.index, ask.kind, ask.prefix, found)
             }
         }
 
@@ -333,8 +453,32 @@ class RulesViewModel
         /** A count for [previewRunOnInbox] is running: a second tap does nothing meanwhile. */
         private var counting: Job? = null
 
+        /** The rule the editor shows, or null with no editor open (#2333): what the preview counts. */
+        private val editorDraft = MutableStateFlow<RuleDraft?>(null)
+
+        /** "Show all" was tapped for the editor open now. */
+        private val showAll = MutableStateFlow(false)
+
+        /** Bumped when the screen comes back (a rotation, say), so the preview counts again. */
+        private val previewRound = MutableStateFlow(0)
+
+        private val _preview = MutableStateFlow<RulePreviewState>(RulePreviewState.Hidden)
+
+        /** What the editor's conditions match in this account's inbox now (#2333). */
+        val preview: StateFlow<RulePreviewState> = _preview.asStateFlow()
+
+        /** The condition field asking for suggestions, and what it holds; null when none asks. */
+        private val suggestAsk = MutableStateFlow<SuggestAsk?>(null)
+
+        private val _suggestions = MutableStateFlow<RuleSuggestions?>(null)
+
+        /** Values from stored mail for the condition field that last asked (#2333). */
+        val suggestions: StateFlow<RuleSuggestions?> = _suggestions.asStateFlow()
+
         init {
             viewModelScope.launch { reloadAll() }
+            viewModelScope.launch { previews() }
+            viewModelScope.launch { suggest() }
             viewModelScope.launch {
                 // A folder was removed or renamed (#323): rules may have been turned off, and the
                 // folder list for the editor changed. This screen outlives a trip to Manage folders.
@@ -432,10 +576,13 @@ class RulesViewModel
          * Saves [draft]; returns false (nothing saved) when something is missing. A draft the core refuses (a
          * move into a folder that can't take messages, #465, or something it finds missing) becomes
          * [refusedDraft], so the editor can open again with the user's edits. One whose rule was deleted
-         * meanwhile says so, with nothing to reopen (#502).
+         * meanwhile says so, with nothing to reopen (#502). A blank name is saved as [madeUpName] (#2333).
          */
-        fun save(draft: RuleDraft): Boolean {
-            val input = draft.toInput(accountId) ?: return false
+        fun save(
+            draft: RuleDraft,
+            madeUpName: String = "",
+        ): Boolean {
+            val input = draft.toInput(accountId, madeUpName) ?: return false
             supersede(draft.id)
             act(refused = R.string.rules_incomplete, onRefused = { if (attached) _refusedDraft.value = draft }) {
                 core.saveRule(draft.id, input)
@@ -582,6 +729,29 @@ class RulesViewModel
         }
     }
 
+/** The preview waits this long after the last edit (#2333). */
+internal const val PREVIEW_DEBOUNCE_MS = 400L
+
+/** Suggestions wait this long after the last keystroke (#2333). */
+internal const val SUGGEST_DEBOUNCE_MS = 250L
+
+/** What the preview counts: [rule]'s conditions in folder [inbox]; [round] counts again after a rotation. */
+private data class PreviewAsk(
+    val open: Boolean,
+    val rule: RuleInput?,
+    val inbox: Long?,
+    val all: Boolean,
+    val round: Int,
+)
+
+/** A condition field's ask for suggestions; [everyAccount]: the rule is for every account. */
+private data class SuggestAsk(
+    val index: Int,
+    val kind: ConditionKind,
+    val prefix: String,
+    val everyAccount: Boolean,
+)
+
 /**
  * A run of rule [ruleId] on the inbox ([folderId]) that matches [count] messages, waiting to be confirmed.
  * [counted] is the rule as it was counted, so a confirm after it changed runs nothing (#1391).
@@ -724,6 +894,10 @@ fun RulesScreen(
         // The draft as it is now, not as it was at the tap: edits made while the count ran block the run (#1391).
         RunConfirmDialog(it, onConfirm = { viewModel.confirmRun(editing) }, onCancel = viewModel::cancelRun)
     }
+    // The preview and suggestions follow the editor; a closed one stops them (#2333).
+    LaunchedEffect(editing) { viewModel.editorChanged(editing) }
+    val preview by viewModel.preview.collectAsStateWithLifecycle()
+    val suggestions by viewModel.suggestions.collectAsStateWithLifecycle()
     val draft = editing
     if (draft != null) {
         // Back in the editor goes back to the list, as Cancel does, never past it (#859 review).
@@ -732,7 +906,7 @@ fun RulesScreen(
             draft = draft,
             folders = state.folders,
             onChange = { editing = it },
-            onSave = { d -> if (viewModel.save(d)) editing = null },
+            onSave = { d -> if (viewModel.save(d, madeUpRuleName(d, state.folders, resources))) editing = null },
             snackbar = snackbar,
             onCancel = { editing = null },
             onDelete =
@@ -751,6 +925,12 @@ fun RulesScreen(
                     accountId,
                     loading = !state.rulesLoaded,
                 ),
+            suggestions = suggestions,
+            onAskSuggestions = viewModel::askSuggestions,
+            preview = preview,
+            onShowAll = viewModel::showAllMatches,
+            accountName = accountName,
+            focusFirstCondition = draft.id == null && draft.conditions.firstOrNull()?.text?.isEmpty() == true,
         )
         return
     }
@@ -979,7 +1159,7 @@ internal fun virtualTarget(
         }
     }
 
-@OptIn(ExperimentalMaterial3Api::class, ExperimentalLayoutApi::class)
+@OptIn(ExperimentalMaterial3Api::class)
 @Composable
 internal fun RuleEditor(
     draft: RuleDraft,
@@ -993,8 +1173,30 @@ internal fun RuleEditor(
     runNowBlocked: Int? = null,
     // The screen's messages, so a save the core refuses, which opens the editor again, is explained here (#482).
     snackbar: SnackbarHostState? = null,
+    // Values from stored mail for the condition field that asked last ([onAskSuggestions]: index, kind, text; #2333).
+    suggestions: RuleSuggestions? = null,
+    onAskSuggestions: (Int, ConditionKind, String) -> Unit = { _, _, _ -> },
+    // What the conditions match in the inbox now, and "Show all" (#2333).
+    preview: RulePreviewState = RulePreviewState.Hidden,
+    onShowAll: () -> Unit = {},
+    // The account whose inbox the preview counts, named in the line for a rule for every account.
+    accountName: String? = null,
+    // A new rule: the first condition's field takes focus, so its suggestions open with no extra tap (#2333).
+    focusFirstCondition: Boolean = false,
 ) {
     var tried by rememberSaveable { mutableStateOf(false) }
+    // The name Save uses while the name field is blank (#2333), shown under it.
+    val madeUpName = madeUpRuleName(draft, folders, LocalResources.current)
+    val firstField = remember { FocusRequester() }
+    // Once per editor: not again after a rotation, or after the user moved on.
+    var focused by rememberSaveable { mutableStateOf(false) }
+    val focusFirst = focusFirstCondition && draft.conditions.firstOrNull()?.kind?.let { suggestField(it) } != null
+    LaunchedEffect(focusFirst) {
+        if (focusFirst && !focused) {
+            focused = true
+            firstField.requestFocus()
+        }
+    }
     Scaffold(
         snackbarHost = { snackbar?.let { SnackbarHost(it) } },
         topBar = {
@@ -1020,15 +1222,20 @@ internal fun RuleEditor(
                 .verticalScroll(rememberScrollState(), flingBehavior = tapThroughFling()),
             verticalArrangement = Arrangement.spacedBy(8.dp),
         ) {
-            if (tried && draft.toInput(0) == null) {
+            if (tried && draft.toInput(0, madeUpName) == null) {
                 Text(stringResource(R.string.rules_incomplete), color = MaterialTheme.colorScheme.error)
             }
             OutlinedTextField(
                 value = draft.name,
                 onValueChange = { onChange(draft.copy(name = it)) },
-                label = { Text(stringResource(R.string.rules_name)) },
+                label = { Text(stringResource(R.string.rules_name_optional)) },
+                // While the name is blank, the name Save will use, so it's never a surprise in the list.
+                supportingText =
+                    madeUpName.takeIf { it.isNotEmpty() && draft.name.isBlank() }?.let { made ->
+                        { Text(stringResource(R.string.rules_name_made_up, made)) }
+                    },
                 singleLine = true,
-                modifier = Modifier.fillMaxWidth(),
+                modifier = Modifier.fillMaxWidth().testTag("rule-name"),
             )
             Text(stringResource(R.string.rules_when), style = MaterialTheme.typography.titleSmall)
             // One choice per line, as every radio list: side by side, the second got only what the first left, and
@@ -1044,48 +1251,40 @@ internal fun RuleEditor(
                 ) { onChange(draft.copy(matchAll = false)) }
             }
             draft.conditions.forEachIndexed { i, c ->
-                // As the Then row: Remove takes its own line rather than squeezing the field's label (#728).
-                FlowRow(itemVerticalAlignment = Alignment.CenterVertically) {
-                    KindMenu(
-                        stringResource(c.kind.label),
-                        ConditionKind.entries.map { it to stringResource(it.label) },
-                    ) {
-                        onChange(draft.copy(conditions = draft.conditions.replace(i, c.copy(kind = it))))
+                // The kind and Remove on one line, the value under them at full width, so neither squeezes the
+                // other's label at large text (#728, #1106).
+                Column(Modifier.fillMaxWidth()) {
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        DropdownField(
+                            label = stringResource(R.string.rules_condition_kind),
+                            value = stringResource(c.kind.label),
+                            options = ConditionKind.entries.map { it to stringResource(it.label) },
+                            onPick = {
+                                // Days don't carry over to text, nor text to days.
+                                val text = if ((it == ConditionKind.OLDER_THAN) == (c.kind == ConditionKind.OLDER_THAN)) c.text else ""
+                                onChange(draft.copy(conditions = draft.conditions.replace(i, c.copy(kind = it, text = text))))
+                            },
+                            modifier = Modifier.weight(1f),
+                        )
+                        TextButton(onClick = {
+                            onChange(draft.copy(conditions = draft.conditions.filterIndexed { j, _ -> j != i }))
+                        }) {
+                            Text(stringResource(R.string.rules_remove))
+                        }
                     }
                     if (c.kind.needsText) {
-                        val labelId =
-                            if (c.kind == ConditionKind.OLDER_THAN) R.string.rules_days else R.string.rules_contains
-                        val fieldLabel = stringResource(labelId)
-                        OutlinedTextField(
-                            value = c.text,
-                            onValueChange = {
-                                onChange(
-                                    draft.copy(conditions = draft.conditions.replace(i, c.copy(text = it))),
-                                )
-                            },
-                            singleLine = true,
-                            label = { Text(fieldLabel) },
-                            // An intrinsic width the weight then widens: Material's 280 dp default would make
-                            // FlowRow put it on its own line at normal size (#1048 review). It is at least its
-                            // label's, so at large text the field takes its own line rather than breaking the
-                            // label mid-word ("Cont/ains", #1106 QA), with text in it or not.
-                            modifier = Modifier.weight(1f).width(fieldWidthFor(fieldLabel)),
+                        ConditionValueField(
+                            condition = c,
+                            suggestions =
+                                suggestions
+                                    ?.takeIf { it.index == i && it.kind == c.kind }
+                                    ?.values
+                                    .orEmpty(),
+                            onText = { onChange(draft.copy(conditions = draft.conditions.replace(i, c.copy(text = it)))) },
+                            onAsk = { onAskSuggestions(i, c.kind, it) },
+                            focusRequester = firstField.takeIf { i == 0 },
+                            modifier = Modifier.padding(top = 4.dp),
                         )
-                    } else {
-                        Text("", Modifier.weight(1f))
-                    }
-                    TextButton(onClick = {
-                        onChange(
-                            draft.copy(
-                                conditions =
-                                    draft.conditions.filterIndexed { j, _ ->
-                                        j !=
-                                            i
-                                    },
-                            ),
-                        )
-                    }) {
-                        Text(stringResource(R.string.rules_remove))
                     }
                 }
             }
@@ -1095,41 +1294,39 @@ internal fun RuleEditor(
             ) {
                 Text(stringResource(R.string.rules_add_condition))
             }
+            RulePreviewSection(
+                preview = preview,
+                accountName = accountName?.takeIf { !draft.thisAccountOnly },
+                onShowAll = onShowAll,
+            )
             Text(stringResource(R.string.rules_then), style = MaterialTheme.typography.titleSmall)
             draft.actions.forEachIndexed { i, a ->
-                // Remove takes its own line when the row is full, rather than breaking mid-word (#728).
-                FlowRow(itemVerticalAlignment = Alignment.CenterVertically) {
-                    KindMenu(stringResource(a.kind.label), ActionKind.entries.map { it to stringResource(it.label) }) {
-                        onChange(draft.copy(actions = draft.actions.replace(i, a.copy(kind = it))))
+                Column(Modifier.fillMaxWidth()) {
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        DropdownField(
+                            label = stringResource(R.string.rules_action_kind),
+                            value = stringResource(a.kind.label),
+                            options = ActionKind.entries.map { it to stringResource(it.label) },
+                            onPick = { onChange(draft.copy(actions = draft.actions.replace(i, a.copy(kind = it)))) },
+                            modifier = Modifier.weight(1f),
+                        )
+                        TextButton(onClick = {
+                            onChange(draft.copy(actions = draft.actions.filterIndexed { j, _ -> j != i }))
+                        }) {
+                            Text(stringResource(R.string.rules_remove))
+                        }
                     }
                     if (a.kind == ActionKind.MOVE) {
                         val current =
                             folders.firstOrNull { it.id == a.folderId && it.takesMoves }?.let { folderName(it) }
-                        KindMenu(
-                            current ?: stringResource(R.string.rules_pick_folder),
-                            folders.filter { it.takesMoves }.map {
-                                it.id to
-                                    folderName(it)
-                            },
-                        ) {
-                            onChange(draft.copy(actions = draft.actions.replace(i, a.copy(folderId = it))))
-                        }
-                    }
-                    Text("", Modifier.weight(1f))
-                    TextButton(onClick = {
-                        onChange(
-                            draft.copy(
-                                actions =
-                                    draft.actions.filterIndexed {
-                                        j,
-                                        _,
-                                        ->
-                                        j != i
-                                    },
-                            ),
+                        // A long folder name wraps in full, so two that share a long prefix stay told apart (#1050).
+                        DropdownField(
+                            label = stringResource(if (current == null) R.string.rules_pick_folder else R.string.rules_folder),
+                            value = current.orEmpty(),
+                            options = folders.filter { it.takesMoves }.map { it.id to folderName(it) },
+                            onPick = { onChange(draft.copy(actions = draft.actions.replace(i, a.copy(folderId = it)))) },
+                            modifier = Modifier.fillMaxWidth().padding(top = 4.dp),
                         )
-                    }) {
-                        Text(stringResource(R.string.rules_remove))
                     }
                 }
             }
@@ -1235,50 +1432,3 @@ private fun moveLabel(
     } else {
         stringResource(if (up) R.string.rules_move_up else R.string.rules_move_down, name)
     }
-
-@Composable
-private fun <T> KindMenu(
-    label: String,
-    options: List<Pair<T, String>>,
-    onPick: (T) -> Unit,
-) {
-    var open by remember { mutableStateOf(false) }
-    Column {
-        // Grows with a long folder or action name and wraps it in full, rather than clipping it: two folders that
-        // share a long prefix stay told apart (#1050).
-        TextButton(onClick = { open = true }, modifier = Modifier.widthIn(min = 150.dp)) { Text(label) }
-        DropdownMenu(expanded = open, onDismissRequest = { open = false }) {
-            options.forEach { (value, text) ->
-                DropdownMenuItem(text = { Text(text) }, onClick = {
-                    open = false
-                    onPick(value)
-                })
-            }
-        }
-    }
-}
-
-/** Material's text field pads its label 16 dp each side; 4 dp more covers pixel rounding. */
-private val FIELD_LABEL_PADDING = 16.dp
-private val FIELD_LABEL_SLACK = 4.dp
-
-/**
- * A condition field's width: 96 dp, or its [label]'s full-size width at the current font size if wider. The same with
- * text in the field: its floating label is smaller, but a field that narrowed as text was typed would still break
- * that label at large text ("Contai/ns", #1106 QA round 2) and move the row under the user's finger.
- */
-@Composable
-private fun fieldWidthFor(label: String): Dp {
-    val measurer = rememberTextMeasurer()
-    val style = MaterialTheme.typography.bodyLarge
-    val density = LocalDensity.current
-    return remember(label, style, density, measurer) {
-        val measured =
-            measurer
-                .measure(label, style, maxLines = 1)
-                .size
-                .width
-        val width = with(density) { measured.toDp() }
-        max(96.dp, width + FIELD_LABEL_PADDING * 2 + FIELD_LABEL_SLACK)
-    }
-}

@@ -41,6 +41,27 @@ interface RulesCore {
      * filter script; it happens at the next sync. @throws RulesFailure
      */
     suspend fun useServerRules(accountId: Long) {}
+
+    /**
+     * Up to [limit] values for a [field] condition, from [accountId]'s stored mail (null: every account's), containing
+     * [prefix] (empty: the most used), for the rule editor to offer (#2333). Writes nothing. @throws RulesFailure
+     */
+    suspend fun suggestRuleValues(
+        accountId: Long?,
+        field: RuleField,
+        prefix: String,
+        limit: Int,
+    ): List<RuleValueSuggestion> = emptyList()
+
+    /**
+     * What an unsaved [rule]'s conditions match now in [folderId], with up to [limit] sample rows, newest first
+     * (#2333). Writes nothing. @throws RulesFailure (`Invalid` for a condition with no text)
+     */
+    suspend fun previewRule(
+        rule: RuleInput,
+        folderId: Long,
+        limit: Int,
+    ): RulePreview = RulePreview(0u, emptyList())
 }
 
 /** Calls the core through the generated UniFFI bindings. [dbPath] is the app's database file. */
@@ -72,4 +93,18 @@ class UniffiRulesCore(
     override suspend fun serverRulesNotices(): List<ServerRulesNotice> = withContext(io) { serverRulesNotices(dbPath) }
 
     override suspend fun useServerRules(accountId: Long) = withContext(io) { useServerRules(dbPath, accountId) }
+
+    override suspend fun suggestRuleValues(
+        accountId: Long?,
+        field: RuleField,
+        prefix: String,
+        limit: Int,
+    ): List<RuleValueSuggestion> =
+        withContext(io) { suggestRuleValues(dbPath, accountId, field, prefix, limit.coerceAtLeast(0).toUInt()) }
+
+    override suspend fun previewRule(
+        rule: RuleInput,
+        folderId: Long,
+        limit: Int,
+    ): RulePreview = withContext(io) { previewRule(dbPath, rule, folderId, limit.coerceAtLeast(0).toUInt()) }
 }
