@@ -1664,7 +1664,8 @@ jobs:
             echo "::warning::main has no scripts/ci/failed_step_tail.py to read the failed job's log with."
           elif [ -n "$first" ] && [ -n "$failed_id" ]; then
             work=$(mktemp -d)
-            if timeout 60 gh api "repos/$REPO/actions/jobs/$failed_id/logs" > "$work/job.log" 2>/dev/null \
+            # --allow-escape-sequences: gh refuses a response with ANSI colour (cargo's), which the script strips.
+            if timeout 60 gh api --allow-escape-sequences "repos/$REPO/actions/jobs/$failed_id/logs" > "$work/job.log" 2>/dev/null \
               && timeout 60 python3 -I base/scripts/ci/failed_step_tail.py --log "$work/job.log" \
                 --job "$failed_job" --step "${first#* > }" --out "$work/tail.md"; then
               tail_md=$(cat "$work/tail.md")
