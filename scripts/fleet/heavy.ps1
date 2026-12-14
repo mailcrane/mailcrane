@@ -65,7 +65,8 @@ the target folder of every live job.
 
 After a Gradle command it runs `gradlew --stop`, so no daemon keeps its memory (docs/fleet.md rule 52).
 For cargo commands it uses the fleet's shared compiler cache when sccache is installed and the seat
-doesn't already have RUSTC_WRAPPER set (#531). Before a cargo job that uses sccache it starts the server
+doesn't already have RUSTC_WRAPPER set (#531). Before a cargo or Gradle job that uses sccache (RUSTC_WRAPPER or CARGO_BUILD_RUSTC_WRAPPER names it; Gradle's
+:app:cargoNdkBuild compiles through it) it starts the server
 and checks that it answers a real compile request (`sccache rustc -vV`, at most 15 s a call,
 MAILCRANE_HEAVY_SCCACHE_PROBE_SECONDS). No answer: it restarts the server once (the line names the seat)
 and checks again; still none, the job runs without the cache, and says so. One run restarts it at a time
@@ -81,14 +82,18 @@ named sccache(.exe), in the folder of the sccache that was called, with no argum
 started without any, a client wrapper compiling has some; only while no heavy job that uses sccache holds
 a slot), then started again and probed once. If it still doesn't answer, the run writes a stamp
 (<lock file>.sccache-skip: UTC time and seat) and for the next 10 minutes
-(MAILCRANE_HEAVY_SCCACHE_SKIP_MINUTES, a number above 0, else the default) a cargo run that finds a
+(MAILCRANE_HEAVY_SCCACHE_SKIP_MINUTES, a number above 0, else the default) a cargo or Gradle run that finds a
 fresh stamp skips the probe and restart and runs uncached at once, with one line saying until when. An
 older stamp, one from the future, or an unreadable one is ignored; a successful probe deletes it.
-To run a cargo job without it, set MAILCRANE_HEAVY_NO_SCCACHE=1 (only `1`, spaces
+To run a cargo or Gradle job without it, set MAILCRANE_HEAVY_NO_SCCACHE=1 (only `1`, spaces
 trimmed; `0` or `true` don't count): RUSTC_WRAPPER and CARGO_BUILD_RUSTC_WRAPPER are dropped for this
 run when they name sccache (another wrapper is kept), and sccache isn't called. Only these two
 environment variables are handled: a `build.rustc-wrapper` set in a cargo config file still applies. It
-passes through `git push` to the pre-push hook as well. Gradle commands ignore it.
+passes through `git push` to the pre-push hook as well. A Gradle command that isn't a separate gradlew
+argument (`powershell -Command "cd android; ./gradlew ..."`) is not seen as Gradle: no probe, and the
+switch doesn't reach it (#1971). The server's log: SCCACHE_ERROR_LOG is set to sccache-server.log in the
+cache folder (SCCACHE_DIR, else <main checkout>\.worktrees\sccache) and SCCACHE_LOG=warn, each unless the
+seat set it; the log is emptied at a start when over 4 MB, and sits inside disk-sweep's sccache cap (#1850).
 
 Two other ways to call it, instead of a command:
 - heavy.ps1 -Cancel stops this seat's own running heavy job(s) (and, for Gradle, its daemons) and frees the
@@ -921,8 +926,11 @@ function Remove-SccacheWrapper {
     }
 }
 # The opt-out (#1841): a seat inherits RUSTC_WRAPPER=sccache from start-fleet, and in PowerShell an empty
-# value deletes the variable, so it takes a switch of its own. Only `1` counts.
-$noSccache = $isCargo -and ("$env:MAILCRANE_HEAVY_NO_SCCACHE".Trim() -eq '1')
+# value deletes the variable, so it takes a switch of its own. Only `1` counts. Gradle too (#1850): its
+# :app:cargoNdkBuild runs cargo with the inherited wrapper, and the daemon this run starts inherits the
+# cleaned environment (a daemon started earlier with the wrapper isn't reached; `gradlew --stop` after
+# each heavy Gradle run means none should survive).
+$noSccache = ($isCargo -or $isGradle) -and ("$env:MAILCRANE_HEAVY_NO_SCCACHE".Trim() -eq '1')
 if ($noSccache) {
     Remove-SccacheWrapper
     Write-Host 'heavy: running without sccache (MAILCRANE_HEAVY_NO_SCCACHE=1).'
@@ -940,6 +948,40 @@ if ($isCargo -and -not $noSccache -and -not $env:RUSTC_WRAPPER -and (Get-Command
         $env:SCCACHE_DIR = Join-Path (Split-Path -Parent $common) '.worktrees\sccache'
         $env:SCCACHE_CACHE_SIZE = '8G'
     }
+}
+
+# The server's own log (#1850): a server that dies (os error 10054) left nothing to read, as no log was set.
+# SCCACHE_ERROR_LOG is a file in the shared cache folder (inside disk-sweep's 8 GB cap), SCCACHE_LOG=warn
+# its level, each only when the seat hasn't set it. Set here, in this process, because the server is started
+# from it and inherits both. The file we chose is emptied at start when over 4 MB, so it can't fill the disk;
+# a locked file (another server holds it) is left, with a warning, and never stops the run.
+$sccacheLogCapBytes = 4MB
+function Initialize-SccacheLog {
+    try {
+        $own = $null
+        if (-not $env:SCCACHE_ERROR_LOG) {
+            $base = $env:SCCACHE_DIR
+            if (-not $base) {
+                $ErrorActionPreference = 'Continue'
+                $gc = (& git rev-parse --path-format=absolute --git-common-dir 2>$null)
+                $ok = $LASTEXITCODE -eq 0
+                $ErrorActionPreference = 'Stop'
+                if ($ok -and $gc) { $base = Join-Path (Split-Path -Parent $gc) '.worktrees\sccache' }
+            }
+            if ($base) {
+                $null = New-Item -ItemType Directory -Force -Path $base
+                $own = Join-Path $base 'sccache-server.log'
+                $env:SCCACHE_ERROR_LOG = $own
+            }
+        }
+        if (-not $env:SCCACHE_LOG) { $env:SCCACHE_LOG = 'warn' }
+        if ($own -and (Test-Path -LiteralPath $own) -and (Get-Item -LiteralPath $own).Length -gt $sccacheLogCapBytes) {
+            try {
+                $fs = [IO.File]::Open($own, [IO.FileMode]::Open, [IO.FileAccess]::Write, [IO.FileShare]::ReadWrite -bor [IO.FileShare]::Delete)
+                try { $fs.SetLength(0) } finally { $fs.Dispose() }
+            } catch { Write-Host "heavy: couldn't empty the sccache log $own ($($_.Exception.Message)); going on." }
+        }
+    } catch { Write-Host "heavy: couldn't set up the sccache log ($($_.Exception.Message)); going on." }
 }
 
 # The watchdog: a separate process, so it outlives a hung or killed run (#649). It exits once the run
@@ -1080,8 +1122,10 @@ function Stop-SccacheServer([string] $Exe) {
     return $stopped
 }
 $sccacheExe = $null
-if ($isCargo -and (Test-NamesSccache $env:RUSTC_WRAPPER)) {
-    $found = Get-Command $env:RUSTC_WRAPPER.Trim().Trim('"') -CommandType Application -ErrorAction SilentlyContinue | Select-Object -First 1
+# A cargo or Gradle job whose wrapper names sccache (#1850: Gradle's cargoNdkBuild uses the inherited one).
+$sccacheWrapper = @($env:RUSTC_WRAPPER, $env:CARGO_BUILD_RUSTC_WRAPPER | Where-Object { Test-NamesSccache $_ }) | Select-Object -First 1
+if (($isCargo -or $isGradle) -and $sccacheWrapper) {
+    $found = Get-Command $sccacheWrapper.Trim().Trim('"') -CommandType Application -ErrorAction SilentlyContinue | Select-Object -First 1
     if ($found) { $sccacheExe = $found.Source }
 }
 $skipEnd = if ($sccacheExe) { Get-SkipUntil } else { $null }
@@ -1089,6 +1133,7 @@ if ($skipEnd) {
     Write-Host "heavy: sccache didn't answer lately and a restart didn't help; running this job without it, no probe, until $($skipEnd.ToString('HH:mm:ss')) UTC."
     Remove-SccacheWrapper
 } elseif ($sccacheExe) {
+    Initialize-SccacheLog
     $null = Invoke-Sccache $sccacheExe @('--start-server')
     $probe = Invoke-Sccache $sccacheExe @('rustc', '-vV')
     if ($probe.Ok) { Remove-SkipStamp }
@@ -1153,8 +1198,10 @@ if ($skipEnd) {
             $restartMutex.Dispose()
         }
     }
-} elseif (-not $isCargo -and $env:RUSTC_WRAPPER -eq 'sccache' -and (Get-Command sccache -ErrorAction SilentlyContinue)) {
-    # Gradle and other commands: unchanged, the server is only started.
+} elseif (-not $isCargo -and -not $isGradle -and $env:RUSTC_WRAPPER -eq 'sccache' -and (Get-Command sccache -ErrorAction SilentlyContinue)) {
+    # Other commands (a Gradle call that isn't a separate gradlew argument too, #1971): no probe, the server
+    # is only started, with its log.
+    Initialize-SccacheLog
     $ErrorActionPreference = 'Continue'
     & sccache --start-server 2>&1 | Out-Null
     $ErrorActionPreference = 'Stop'
@@ -1417,7 +1464,7 @@ try {
     # took its slot (that run's slot check didn't see it): its compile requests would be dropped, so it
     # waits for the restart to end, at most what a restart costs. Gradle too: its cargoNdkBuild compiles
     # through the inherited wrapper. A cargo job then checks the server again, and runs without it if it
-    # still doesn't answer (that restart may have failed); Gradle isn't probed (#1841).
+    # still doesn't answer (that restart may have failed). Gradle is probed the same way (#1850).
     if ($usesSccache) {
         $restartMutex = [System.Threading.Mutex]::new($false, $sccacheMutexName)
         $idle = $false
