@@ -198,4 +198,9 @@ pub enum Quirk {
     /// IMAP: every `BODY[<part>]` fetch is answered `NIL`, as a server that
     /// can't read the part does (#2071 review).
     PartBodyNil,
+    /// IMAP: `APPEND` stores other bytes than it was sent, as servers that
+    /// add or rewrite headers do (#2227): an `X-Server-Seen: yes` header goes
+    /// first, `Date` gets a fixed value, and `Subject` is folded again before
+    /// every word (RFC 5322 §2.2.3). The body is kept as sent. Every folder.
+    RewriteOnAppend,
 }

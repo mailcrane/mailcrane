@@ -10,6 +10,8 @@ use mailcrane_testkit::{FakeImap, Fault, Quirk};
 use std::sync::Mutex;
 use std::time::Duration;
 
+mod rewriting;
+
 const USER: &str = "alice@example.org";
 const PASSWORD: &str = "s3cret-value";
 const NOW: i64 = 1_800_000_000;

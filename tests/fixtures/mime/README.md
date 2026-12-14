@@ -17,3 +17,9 @@ an editor from converting it.
 `filename=""` parameters in a folded `Content-Disposition` (#1884). The
 MIME test checks it keeps no name, as IMAP's BODYSTRUCTURE scan does for the
 same part (that side is tested in `mailcrane-imap`'s parser tests).
+
+`draft-as-appended.eml` is a draft copy as this app APPENDs it, and
+`draft-as-stored-rewritten.eml` the same draft as a server that rewrites what
+it stores keeps it (#2227): headers added, `Date` replaced, `To` in lower
+case, the encoded-word `Subject` and `Content-Type` folded anew, bare LF line
+ends and empty lines after the body. The drafts tests check both hash alike.
