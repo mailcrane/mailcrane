@@ -141,6 +141,16 @@ class MessageRowTest {
             .assertExists()
     }
 
+    // #2288: a From name of only invisible characters (ZWSP, a word joiner) is no name: the row names the address
+    // rather than showing an empty sender.
+    @Test
+    fun anInvisibleSenderNameShowsTheAddress() {
+        show(lunch.copy(fromName = "\u200B\u2060", fromAddr = "spy@example.net"))
+        compose
+            .onNodeWithContentDescription("Unread. From spy@example.net. Subject: Lunch. 10:42. Has attachment.")
+            .assertExists()
+    }
+
     // #1466: the core empties a From name that claims another organisation's address
     // ("security@yourbank.example" <x@attacker.example>), so the row names the real address.
     @Test

@@ -35,8 +35,9 @@ internal fun addressLabel(
     name: String,
     email: String,
 ): String {
-    // Checked once the controls are gone, so a value of only controls counts as blank.
-    val hasName = withoutBidiControls(name).isNotBlank()
+    // A name with nothing visible (only bidi controls, ZWSP, a word joiner and the like) counts as no name, so
+    // the address shows rather than an empty isolate (#2288). The address keeps the bidi-control check.
+    val hasName = hasVisibleCharacter(name)
     val hasEmail = withoutBidiControls(email).isNotBlank()
     return when {
         hasName && hasEmail -> isolate(name) + " " + ltrIsolate("<$email>")
@@ -68,15 +69,27 @@ internal fun withoutNameReordering(name: String): String {
 }
 
 /**
- * [name] as it shows on its own: [withoutNameReordering], and empty when nothing visible is left, only white space and
- * direction marks. The core sends such a name as no name (#1775), so it shows as "Not set" or the address rather than
- * as a blank title.
+ * [name] as it shows on its own: [withoutNameReordering], and empty when nothing visible is left ([hasVisibleCharacter]):
+ * only white space, direction marks, ZWSP, joiners and other format characters. The core sends a name of white space
+ * and marks as no name (#1775), and one of other invisible characters shows the same way (#2288), so it reads as
+ * "Not set" or the address rather than as a blank title or an empty chip.
  */
-internal fun shownName(name: String): String =
-    withoutNameReordering(name)
-        .takeUnless { shown ->
-            shown.all { it.isWhitespace() || it == '\u200E' || it == '\u200F' || it == '\u061C' }
-        }.orEmpty()
+internal fun shownName(name: String): String = withoutNameReordering(name).takeIf(::hasVisibleCharacter).orEmpty()
+
+/**
+ * Whether [text] has a character that draws something: one that isn't white space, a control (Cc) or a format
+ * character (Cf: the direction marks and controls, ZWSP, ZWNJ, ZWJ, the word joiner and invisible operators
+ * U+2060-U+2064, BOM, soft hyphen, the tags from U+E0001). Read by code point, so a supplementary-plane format
+ * character counts too; a lone surrogate is kept as visible, since it draws as a replacement box. U+180E is listed on
+ * its own: it was a space separator before Unicode 6.3, and an older runtime's tables may still say so (#2288).
+ */
+internal fun hasVisibleCharacter(text: String): Boolean = text.codePoints().anyMatch { !isInvisible(it) }
+
+private fun isInvisible(c: Int): Boolean =
+    Character.isWhitespace(c) ||
+        Character.isSpaceChar(c) ||
+        c == 0x180E ||
+        Character.getType(c).let { it == Character.FORMAT.toInt() || it == Character.CONTROL.toInt() }
 
 /** Whether [text] has a letter of a script written right to left: bidi class R or AL (Hebrew, Arabic and others). */
 private fun hasRightToLeftLetter(text: String): Boolean =

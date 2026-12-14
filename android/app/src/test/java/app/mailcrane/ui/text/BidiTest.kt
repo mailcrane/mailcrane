@@ -186,4 +186,48 @@ class BidiTest {
         assertEquals("com.bank", shownName("\u200Fcom\u200F.\u200Fbank"))
         assertEquals("\u200F\u05D3", shownName("\u200F\u05D3"))
     }
+
+    /**
+     * #2288: a name of only invisible characters (format characters, controls, white space) shows as no name, so a
+     * chip or label gives the address instead of an empty pill. A name with one visible character keeps it all.
+     */
+    @Test
+    fun aNameOfOnlyInvisibleCharactersShowsAsEmpty() {
+        val invisible =
+            listOf(
+                "\u200B", // ZWSP
+                "\u200E", // LRM
+                "\u200F", // RLM
+                "\u061C", // ALM
+                "\u2060", // word joiner
+                "\u200B\u200E", // a mix
+                "\u200C", // ZWNJ
+                "\u200D", // ZWJ alone
+                "\uFEFF", // BOM
+                "\u00AD", // soft hyphen
+                "\u180E", // Mongolian vowel separator
+                "\u2061\u2062\u2063\u2064", // invisible operators
+                "\u202A\u202E", // embedding and override alone
+                "\u2066\u2069", // isolates alone
+                "\uDB40\uDC01", // U+E0001 LANGUAGE TAG, a supplementary-plane format character
+                "\u200B \u200B", // invisible characters and a space
+                "\u00A0\u2007\u202F", // no-break spaces
+                "\u200B".repeat(10_000),
+            )
+        for (name in invisible) {
+            assertEquals(name.take(40), "", shownName(name))
+            assertEquals(name.take(40), "\u2066spy@example.net\u2069", addressLabel(name, "spy@example.net"))
+        }
+        // A visible character among invisible ones keeps the name: a real letter, or an emoji with its joiner.
+        assertEquals("\u200BAna", shownName("\u200BAna"))
+        assertEquals("\u200BA\u200B", shownName("\u200BA\u200B"))
+        val family = "\uD83D\uDC69\u200D\uD83D\uDC67" // woman ZWJ girl
+        assertEquals(family, shownName(family))
+        // A lone surrogate draws as a replacement box, so it isn't hidden.
+        assertEquals("\uD800", shownName("\uD800"))
+        assertEquals(
+            "\u2068\u200BAna\u2069 \u2066<ana@example.org>\u2069",
+            addressLabel("\u200BAna", "ana@example.org"),
+        )
+    }
 }

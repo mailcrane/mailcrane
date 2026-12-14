@@ -22,6 +22,7 @@ import androidx.compose.ui.test.hasTestTag
 import androidx.compose.ui.test.hasText
 import androidx.compose.ui.test.junit4.createComposeRule
 import androidx.compose.ui.test.onAllNodesWithText
+import androidx.compose.ui.test.onNodeWithContentDescription
 import androidx.compose.ui.test.onNodeWithTag
 import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performSemanticsAction
@@ -194,6 +195,45 @@ class RecipientFieldLayoutTest {
         compose.onNodeWithText("spy2@evil.example").assertExists()
         compose.onNodeWithText("Ann").assertExists()
         compose.onNodeWithText("ann@example.org").assertExists()
+    }
+
+    @Test
+    fun aChipOrSuggestionWithAnInvisibleNameShowsTheAddress() {
+        // #2288: a name of only ZWSP, LRM, RLM, ALM or a word joiner was an empty-looking chip that hid the address
+        // that gets the mail. Its text, its description and its remove label all name the address instead.
+        val names = listOf("\u200B", "\u200E", "\u200F", "\u061C", "\u2060", "\u200B\u200E")
+        val rows =
+            names.mapIndexed { i, name ->
+                "row$i" to
+                    RecipientFieldState(
+                        chips = listOf(RecipientChip("\"$name\" <spy$i@example.net>", name, "spy$i@example.net", null)),
+                    )
+            }
+        show(*rows.toTypedArray())
+        for (i in names.indices) {
+            val address = "spy$i@example.net"
+            inRow("row$i", address).assertExists()
+            compose.onNodeWithContentDescription(address, useUnmergedTree = true).assertExists()
+            compose.onNodeWithContentDescription("Remove \u2068$address\u2069", useUnmergedTree = true).assertExists()
+        }
+    }
+
+    @Test
+    fun aSuggestionWithAnInvisibleNameIsHeadedByTheAddress() {
+        // #2288: a past sender's name of only ZWSP and a word joiner; a visible letter among them keeps the name.
+        compose.setContent {
+            MailcraneTheme {
+                RecipientSuggestions(
+                    listOf(
+                        RecipientSuggestion("\u200B\u2060", "spy@example.net"),
+                        RecipientSuggestion("\u200BAna", "ana@example.org"),
+                    ),
+                ) {}
+            }
+        }
+        compose.onNodeWithText("spy@example.net").assertExists()
+        compose.onNodeWithText("\u200BAna").assertExists()
+        compose.onNodeWithText("ana@example.org").assertExists()
     }
 
     @Test

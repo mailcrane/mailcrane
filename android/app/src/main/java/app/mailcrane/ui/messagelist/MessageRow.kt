@@ -63,6 +63,7 @@ import app.mailcrane.ui.message.drawnIcon
 import app.mailcrane.ui.message.flagIcon
 import app.mailcrane.ui.text.isolate
 import app.mailcrane.ui.text.ltrIsolate
+import app.mailcrane.ui.text.shownName
 import app.mailcrane.ui.text.withoutBidiControls
 import app.mailcrane.ui.theme.LocalMailboxDensity
 import java.time.DateTimeException
@@ -541,12 +542,12 @@ internal fun shownAccount(
     // overrides and isolates among them; a mark it keeps is invisible, so the check drops those too.)
     accountLabel?.takeIf { showAccount && withoutBidiControls(it).isNotBlank() }?.let(::ltrIsolate)
 
-/** The sender's name, else their address, else "Unknown sender". */
+/** The sender's name, else their address, else "Unknown sender". A name with nothing visible is no name (#2288). */
 internal fun senderLabel(
     message: MessageSummary,
     resources: Resources,
 ): String =
-    message.fromName.ifBlank { message.fromAddr }.ifBlank {
+    shownName(message.fromName).ifEmpty { message.fromAddr }.ifBlank {
         resources.getString(R.string.message_unknown_sender)
     }
 
