@@ -953,6 +953,24 @@ fn link_text_after_a_table_unclosed_and_stray_anchors() {
     );
 }
 
+/// #2265 review: a link 70 tables deep is still collected, with its own text.
+#[test]
+fn link_text_after_a_table_seventy_links_deep() {
+    let depth = 70;
+    let html = format!(
+        "{}<a href=\"https://example.org/evil\">https://example.com/login</a>{}",
+        "<a href=\"https://example.net/\"><table><tr><td>".repeat(depth),
+        "</td></tr></table>t</a>".repeat(depth)
+    );
+    let out = run(&html, false);
+    assert_eq!(out.links.len(), depth + 1, "{}", out.html);
+    assert_eq!(
+        out.links.last().map(|l| (l.href.as_str(), l.text.as_str())),
+        Some(("https://example.org/evil", "https://example.com/login")),
+    );
+    assert!(out.links.iter().take(depth).all(|l| l.text == "t"));
+}
+
 #[test]
 fn link_text_after_a_table_hidden_inner_link_stays_hidden() {
     let out = run(

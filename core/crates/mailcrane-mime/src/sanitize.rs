@@ -458,11 +458,6 @@ fn drawn_order(text: &str) -> Cow<'_, str> {
     Cow::Owned(out)
 }
 
-/// Most `<a href>` the link collector keeps open at once (#2265). A deeper
-/// `<a>` is still counted, so its `</a>` pairs, but it isn't collected and
-/// its text goes to the nearest open link with an `href`.
-const MAX_OPEN_LINKS: usize = 64;
-
 /// Collects `<a href>` and the text a reader sees for it up to the matching
 /// `</a>`, from sanitised HTML (every tag is well formed there). Links nest
 /// in the output when the inner one is in a `<td>` or `<caption>` (#2265:
@@ -487,8 +482,15 @@ fn collect_links(html: &str) -> Vec<LinkText> {
         /// spaces collapsed.
         full: String,
         /// `<a>` opened inside this one and not collected (no `href`, or
-        /// past a cap), still open: each `</a>` closes one of these first.
+        /// past [`MAX_LINKS`]), still open: each `</a>` closes one of these
+        /// first.
         uncollected: usize,
+        /// While `uncollected` is at least this, an `<a href>` past
+        /// [`MAX_LINKS`] is open inside this one: the text there is that
+        /// link's (a tap on it opens its href, not this one's), so it's
+        /// dropped, never charged to this link (#2265 review). Only the
+        /// outermost such link counts: whatever opens inside it is its too.
+        uncounted_from: Option<usize>,
     }
     // Only the first part of long text is needed.
     const BUDGET: usize = MAX_LINK_TEXT_CHARS.saturating_mul(8);
@@ -508,8 +510,9 @@ fn collect_links(html: &str) -> Vec<LinkText> {
     let mut links: Vec<LinkText> = Vec::new();
     let mut pos = 0;
     let mut seen = visible::Visibility::default();
-    // Innermost last; at most `MAX_OPEN_LINKS`. The text goes to the last
-    // one, so each chunk is one push, never a walk of the stack.
+    // Innermost last. Each entry holds a slot in `links`, so there are at
+    // most `MAX_LINKS`. The text goes to the last one, so each chunk is one
+    // push, never a walk of the stack.
     let mut open: Vec<Open> = Vec::new();
     let finish = |links: &mut Vec<LinkText>, link: Open| {
         let visible = collapse(&drawn_order(&link.seen));
@@ -529,7 +532,7 @@ fn collect_links(html: &str) -> Vec<LinkText> {
             break;
         };
         let lt = pos.saturating_add(rel);
-        if let Some(link) = open.last_mut() {
+        if let Some(link) = open.last_mut().filter(|l| l.uncounted_from.is_none()) {
             let chunk = unescape(html.get(pos..lt).unwrap_or_default());
             if link.seen.len() < BUDGET {
                 seen.push_visible(&chunk, &mut link.seen);
@@ -558,6 +561,12 @@ fn collect_links(html: &str) -> Vec<LinkText> {
                     match open.last_mut() {
                         Some(link) if link.uncollected > 0 => {
                             link.uncollected = link.uncollected.saturating_sub(1);
+                            if link
+                                .uncounted_from
+                                .is_some_and(|from| link.uncollected < from)
+                            {
+                                link.uncounted_from = None;
+                            }
                         }
                         Some(_) => {
                             if let Some(link) = open.pop() {
@@ -598,12 +607,13 @@ fn collect_links(html: &str) -> Vec<LinkText> {
         if is_link {
             let href = attrs.iter().find(|(n, _)| *n == "href").map(|(_, h)| h);
             match href {
-                Some(href) if links.len() < MAX_LINKS && open.len() < MAX_OPEN_LINKS => {
+                Some(href) if links.len() < MAX_LINKS => {
                     open.push(Open {
                         slot: links.len(),
                         seen: String::new(),
                         full: String::new(),
                         uncollected: 0,
+                        uncounted_from: None,
                     });
                     links.push(LinkText {
                         href: href.clone(),
@@ -613,6 +623,9 @@ fn collect_links(html: &str) -> Vec<LinkText> {
                 _ => {
                     if let Some(link) = open.last_mut() {
                         link.uncollected = link.uncollected.saturating_add(1);
+                        if href.is_some() && link.uncounted_from.is_none() {
+                            link.uncounted_from = Some(link.uncollected);
+                        }
                     }
                 }
             }
@@ -2635,9 +2648,9 @@ mod tests {
 
     /// #2265: 10,000 links nested in tables. Through the sanitiser it
     /// stays within the time limit and the list within [`MAX_LINKS`]; the
-    /// collector on its own keeps at most [`MAX_OPEN_LINKS`] open, pairs
-    /// every `</a>` (the text after each table goes to the right link) and
-    /// gives the innermost text to the innermost link it collected.
+    /// collector on its own collects the first [`MAX_LINKS`], pairs every
+    /// `</a>` (the text after each table goes to its own link) and charges
+    /// nothing inside the deeper, uncollected links to a collected one.
     #[test]
     fn ten_thousand_nested_links_stay_bounded() {
         let depth = 10_000;
@@ -2650,15 +2663,27 @@ mod tests {
         let start = std::time::Instant::now();
         let links = collect_links(&html);
         assert!(start.elapsed() < std::time::Duration::from_secs(10));
-        assert_eq!(links.len(), MAX_OPEN_LINKS);
-        // The innermost collected link holds the text inside the deeper,
-        // uncollected ones (cut at the cap); each outer one holds the `t`
-        // after its own table.
-        let last = links.last().map(|l| l.text.as_str()).unwrap_or_default();
-        assert!(last.starts_with("inner t t"), "{last}");
-        assert_eq!(last.chars().count(), MAX_LINK_TEXT_CHARS);
-        let outer = links.get(..MAX_OPEN_LINKS - 1).unwrap_or_default();
-        assert!(outer.iter().all(|l| l.text == "t"));
+        assert_eq!(links.len(), MAX_LINKS);
+        assert!(links.iter().all(|l| l.text == "t"));
+    }
+
+    /// #2265 review: past [`MAX_LINKS`], a link inside an open one isn't
+    /// collected, and its text isn't charged to the open one (a tap on it
+    /// opens its own href); an `<a>` without `href` still passes its text on.
+    #[test]
+    fn text_of_a_link_past_the_cap_is_not_charged_to_its_parent() {
+        let decoys = "<a href=\"https://example.net/d\">d</a>".repeat(MAX_LINKS - 1);
+        let html = format!(
+            "<a href=\"https://example.net/x\">Shop<table><tr><td>{decoys}\
+             <a href=\"https://example.org/\">https://example.com/<a>inner</a></a>\
+             <a>more</a></td></tr></table>now</a>"
+        );
+        let links = collect_links(&html);
+        assert_eq!(links.len(), MAX_LINKS);
+        assert_eq!(
+            links.first().map(|l| l.text.as_str()),
+            Some("Shop more now")
+        );
     }
 
     /// #2162: `<selectedcontent>` nests, and ammonia walks every ancestor
