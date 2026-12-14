@@ -1448,6 +1448,20 @@ jobs:
           path: base
           persist-credentials: false
 
+      # The failed job's log tail (#2263) is cleaned by main's scripts/ci/failed_step_tail.py, never the
+      # PR's own copy: ci-ok holds checks: write. The base ref of a pull request (a merge group's copy,
+      # above, already holds it), sparse, no token kept. A PR that changes that script isn't tested by its
+      # own run (as with actionlint, below). Only when a job failed, and never a failure of its own.
+      - name: Check out main's scripts/ci for the failure tail
+        if: github.event_name != 'merge_group' && contains(needs.*.result, 'failure')
+        continue-on-error: true
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.event.pull_request.base.sha || github.sha }}
+          sparse-checkout: scripts/ci
+          path: base
+          persist-credentials: false
+
       # A fleet PR merges only with review's clearance, and for android/ QA's
       # pass, on the head being merged (#1111, rule 100). merge.ps1 checks
       # them when it queues, but a later head (a merge of main) keeps
@@ -1634,6 +1648,32 @@ jobs:
           fi
           if [ -n "$notes" ]; then
             summary="$summary"$'\n\n'"$notes"
+          fi
+          # A second failed job: the step names the first only (#2263).
+          others=$(jq -r --arg failed "$failed_job" '[.[] | select(.conclusion == "failure" and .name != $failed and (.name | IN("ci-ok", "ready-gate") | not))] | length' <<< "$jobs")
+          if [ -n "$first" ] && [ "$others" != 0 ]; then
+            summary="$summary"$'\n\n'"See the other failed jobs in the run."
+          fi
+          # The tail of the failed job's log (#2263): so a Gradle or cargo failure shows its cause here, not
+          # only "Process completed with exit code 1". The log is the PR code's text: main's script
+          # (checked out above) cleans it, and it goes into the summary as a fenced block, never the
+          # log. Any failure here warns and leaves the summary as it is; it never fails ci-ok.
+          failed_id=$(jq -r --arg failed "$failed_job" '[.[] | select(.name == $failed) | .id] | first // empty' <<< "$jobs")
+          if [ -n "$first" ] && [ -n "$failed_id" ]; then
+            work=$(mktemp -d)
+            if timeout 60 gh api "repos/$REPO/actions/jobs/$failed_id/logs" > "$work/job.log" 2>/dev/null \
+              && timeout 60 python3 -I base/scripts/ci/failed_step_tail.py --log "$work/job.log" \
+                --job "$failed_job" --step "${first#* > }" --out "$work/tail.md"; then
+              tail_md=$(cat "$work/tail.md")
+              # The check run's summary may hold 65,535 characters: past 60,000 the tail goes, not the step name.
+              if [ "$(( ${#summary} + ${#tail_md} + 2 ))" -le 60000 ]; then
+                summary="$summary"$'\n\n'"$tail_md"
+              else
+                echo "::warning::The failed job's log tail is too long for the check summary."
+              fi
+            else
+              echo "::warning::Couldn't read the failed job's log."
+            fi
           fi
           echo "### ci-ok: $summary" >> "$GITHUB_STEP_SUMMARY"
           # ci-ok's own check run carries the title, so `gh pr checks` and the
