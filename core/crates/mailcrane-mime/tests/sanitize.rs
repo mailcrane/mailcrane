@@ -804,16 +804,39 @@ fn sanitize_link_collection_is_capped_and_changes_nothing() {
     assert_eq!(out.links.len(), mailcrane_mime::MAX_LINKS);
     let long = format!("<a href=\"https://example.org/\">{}</a>", "y".repeat(1000));
     let out = run(&long, false);
+    // Cut, and marked as cut (#2270).
     assert_eq!(
-        out.links[0].text.chars().count(),
-        mailcrane_mime::MAX_LINK_TEXT_CHARS
+        out.links[0].text,
+        format!(
+            "{}{}",
+            "y".repeat(mailcrane_mime::MAX_LINK_TEXT_CHARS),
+            mailcrane_mime::LINK_TEXT_CUT
+        )
     );
+    let exact = format!("<a href=\"https://example.org/\">{}</a>", "y".repeat(200));
+    assert_eq!(run(&exact, false).links[0].text, "y".repeat(200));
     // Unclosed, stray and href-less anchors don't panic or leak into the list.
     let odd = run(
         "</a><a href=\"https://example.org/\">open<a>none</a></a><a href=\"mailto:a@example.org\">m",
         false,
     );
     assert_eq!(odd.links.len(), 2);
+}
+
+/// #2270: the 501st link isn't collected, so the list can't hold its text;
+/// the app's link check warns on every tap when the list is full.
+#[test]
+fn a_link_past_the_cap_is_not_in_the_list() {
+    let mut html: String = (0..mailcrane_mime::MAX_LINKS)
+        .map(|i| format!("<a href=\"https://example.org/{i}\">Item {i}</a> "))
+        .collect();
+    html.push_str("<a href=\"https://example.net/login\">https://example.com/login</a>");
+    let out = run(&html, false);
+    assert_eq!(out.links.len(), mailcrane_mime::MAX_LINKS);
+    assert!(out
+        .links
+        .iter()
+        .all(|l| l.href != "https://example.net/login"));
 }
 
 // #2265: inside a `<td>` or `<caption>` the tree builder keeps the outer

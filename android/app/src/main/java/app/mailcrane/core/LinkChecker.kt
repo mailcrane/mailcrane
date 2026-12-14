@@ -14,11 +14,14 @@ fun interface LinkChecker {
     ): LinkCheck
 }
 
-/** [LinkChecker] backed by the core's `link_text_for` and `check_link`. */
+/**
+ * [LinkChecker] backed by the core's `check_tapped_link`, which also warns when the text could not be checked
+ * (#2270).
+ */
 object CoreLinkChecker : LinkChecker {
     override fun check(
         tapped: String,
         target: String,
         links: List<LinkText>,
-    ): LinkCheck = checkLink(target, if (links.isEmpty()) null else linkTextFor(tapped, links))
+    ): LinkCheck = checkTappedLink(tapped, target, links)
 }

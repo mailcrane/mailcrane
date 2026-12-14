@@ -2064,6 +2064,23 @@ class MessageViewModelTest {
         }
 
     @Test
+    fun aLinkWhoseTextWasNotCheckedAlwaysAsks() =
+        runTest {
+            // #2270: the list was full, so the text couldn't be compared; the setting being off doesn't skip it.
+            val off = FakeAppSettings(confirmLinks = false)
+            val vm = messageViewModel(settings = off, checker = warning(LinkWarning.TextNotChecked))
+            assertTrue(ready(vm).message.body is MessageBody.Html)
+            vm.onLinkTapped("https://example.net/login")
+            val preview = vm.linkPreview.value
+            assertEquals("https://example.net/login", preview?.url)
+            assertEquals(listOf(LinkWarning.TextNotChecked), preview?.check?.warnings)
+            vm.dismissLinkPreview()
+            vm.onLinkTapped("mailto:a@example.org")
+            // The only effect is the mailto: the unchecked link never opened by itself.
+            assertEquals(MessageEffect.OpenLink("mailto:a@example.org"), vm.effects.first())
+        }
+
+    @Test
     fun theCleanedLinkIsWhatIsShownAndOpened() =
         runTest {
             val vm = messageViewModel(cleaner = MarkingCleaner)

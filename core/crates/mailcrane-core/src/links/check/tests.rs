@@ -754,3 +754,342 @@ fn another_tenant_of_a_dynamic_dns_suffix_is_another_site() {
         }]
     );
 }
+
+// #2270: a limit on what the link list holds must not read as "nothing to
+// warn about".
+
+const SPOOF_HREF: &str = "https://example.net/login";
+const SPOOF_TEXT: &str = "https://example.com/login";
+
+/// The `(href, text)` pairs `sanitize_html` collects from `html`.
+fn collected(html: &str) -> Vec<(String, String)> {
+    let raw = format!("Subject: t\r\nContent-Type: text/html; charset=utf-8\r\n\r\n{html}\r\n");
+    let parsed = mailcrane_mime::parse_message(raw.as_bytes())
+        .ok()
+        .and_then(|m| m.text_html);
+    assert!(parsed.is_some());
+    let Some(body) = parsed else {
+        return Vec::new();
+    };
+    mailcrane_mime::sanitize_html(
+        &body,
+        &mailcrane_mime::SanitizeOptions {
+            allow_remote_content: false,
+            cid_url: |id| format!("mailcrane-cid://m/{id}"),
+        },
+    )
+    .links
+    .into_iter()
+    .map(|l| (l.href, l.text))
+    .collect()
+}
+
+fn pairs(links: &[(String, String)]) -> Vec<(&str, &str)> {
+    links
+        .iter()
+        .map(|(h, t)| (h.as_str(), t.as_str()))
+        .collect()
+}
+
+/// `n` harmless links, each to its own page, then the spoof.
+fn decoys_then_spoof(n: usize) -> String {
+    let mut html: String = (0..n)
+        .map(|i| format!("<a href=\"https://example.org/{i}\">Item {i}</a> "))
+        .collect();
+    html.push_str(&format!("<a href=\"{SPOOF_HREF}\">{SPOOF_TEXT}</a>"));
+    html
+}
+
+fn not_checked(check: &LinkCheck) -> bool {
+    check.warnings.contains(&LinkWarning::TextNotChecked)
+}
+
+fn mismatched(check: &LinkCheck) -> bool {
+    check
+        .warnings
+        .iter()
+        .any(|w| matches!(w, LinkWarning::TextHostMismatch { .. }))
+}
+
+#[test]
+fn a_spoof_past_the_link_cap_is_not_checked() {
+    let links = collected(&decoys_then_spoof(mailcrane_mime::MAX_LINKS));
+    let links = pairs(&links);
+    // The cap: the spoof is nowhere in the list.
+    assert_eq!(links.len(), mailcrane_mime::MAX_LINKS);
+    assert!(links.iter().all(|(href, _)| *href != SPOOF_HREF));
+    // Before #2270 the app checked it like this, and nothing warned.
+    assert!(
+        check_link(SPOOF_HREF, link_text_for(SPOOF_HREF, links.iter().copied()))
+            .warnings
+            .is_empty()
+    );
+    let check = check_tapped_link(SPOOF_HREF, SPOOF_HREF, &links);
+    assert!(not_checked(&check), "{:?}", check.warnings);
+    assert_eq!(check.display_host, "example.net");
+}
+
+#[test]
+fn a_spoof_past_the_cap_sharing_an_honest_href_is_not_checked() {
+    // 499 decoys and an honest copy of X fill the list; the spoofed copy of
+    // X comes 501st and is cut. The lookup finds the honest one.
+    let mut html: String = (0..mailcrane_mime::MAX_LINKS - 1)
+        .map(|i| format!("<a href=\"https://example.org/{i}\">Item {i}</a> "))
+        .collect();
+    html.push_str(&format!(
+        "<a href=\"{X}\">{X}</a> <a href=\"{X}\">{SPOOF_TEXT}</a>"
+    ));
+    let links = collected(&html);
+    let links = pairs(&links);
+    assert_eq!(links.len(), mailcrane_mime::MAX_LINKS);
+    assert_eq!(link_text_for(X, links.iter().copied()), Some(X));
+    assert!(check_link(X, link_text_for(X, links.iter().copied()))
+        .warnings
+        .is_empty());
+    let check = check_tapped_link(X, X, &links);
+    assert_eq!(check.warnings, vec![LinkWarning::TextNotChecked]);
+}
+
+#[test]
+fn a_list_under_the_cap_is_checked_as_before() {
+    let links = collected(&decoys_then_spoof(mailcrane_mime::MAX_LINKS - 2));
+    let links = pairs(&links);
+    assert_eq!(links.len(), mailcrane_mime::MAX_LINKS - 1);
+    let check = check_tapped_link(SPOOF_HREF, SPOOF_HREF, &links);
+    assert_eq!(
+        check.warnings,
+        vec![LinkWarning::TextHostMismatch {
+            text_host: "example.com".into()
+        }]
+    );
+    let honest = check_tapped_link("https://example.org/3", "https://example.org/3", &links);
+    assert!(honest.warnings.is_empty(), "{:?}", honest.warnings);
+}
+
+#[test]
+fn a_full_list_warns_on_every_web_link_even_when_nothing_was_cut() {
+    // Exactly 500: nothing was cut, but a full list can't say so.
+    let links = collected(&decoys_then_spoof(mailcrane_mime::MAX_LINKS - 1));
+    let links = pairs(&links);
+    assert_eq!(links.len(), mailcrane_mime::MAX_LINKS);
+    let spoof = check_tapped_link(SPOOF_HREF, SPOOF_HREF, &links);
+    assert!(
+        mismatched(&spoof) && not_checked(&spoof),
+        "{:?}",
+        spoof.warnings
+    );
+    let honest = check_tapped_link("https://example.org/3", "https://example.org/3", &links);
+    assert_eq!(honest.warnings, vec![LinkWarning::TextNotChecked]);
+    // A link that isn't in the list at all, and one with empty text.
+    let mut empty: Vec<(&str, &str)> = vec![("https://example.org/e", ""); 499];
+    empty.push((X, "Read more"));
+    for tapped in ["https://example.org/e", "https://example.org/missing", X] {
+        let check = check_tapped_link(tapped, tapped, &empty);
+        assert_eq!(
+            check.warnings,
+            vec![LinkWarning::TextNotChecked],
+            "{tapped}"
+        );
+    }
+    // Other warnings come first, as before.
+    let http = check_tapped_link("http://example.org/e", "http://example.org/e", &empty);
+    assert_eq!(
+        http.warnings,
+        vec![LinkWarning::Http, LinkWarning::TextNotChecked]
+    );
+}
+
+#[test]
+fn ten_thousand_links_still_fill_only_the_list() {
+    let links = collected(&decoys_then_spoof(10_000));
+    let links = pairs(&links);
+    assert_eq!(links.len(), mailcrane_mime::MAX_LINKS);
+    let started = std::time::Instant::now();
+    let check = check_tapped_link(SPOOF_HREF, SPOOF_HREF, &links);
+    assert!(started.elapsed() < std::time::Duration::from_secs(2));
+    assert!(not_checked(&check));
+}
+
+#[test]
+fn a_tap_on_another_scheme_is_unchanged_by_a_full_list() {
+    let links = vec![("https://example.org/e", "e"); mailcrane_mime::MAX_LINKS];
+    for tapped in ["mailto:a@example.org", "javascript:alert(1)", "not a url"] {
+        assert_eq!(
+            check_tapped_link(tapped, tapped, &links),
+            check_link(tapped, None),
+            "{tapped}"
+        );
+    }
+}
+
+#[test]
+fn without_links_the_tap_is_checked_as_before() {
+    for tapped in [
+        X,
+        "http://192.0.2.1/",
+        "https://user@example.net/",
+        "mailto:a@example.org",
+    ] {
+        assert_eq!(
+            check_tapped_link(tapped, tapped, &[]),
+            check_link(tapped, None)
+        );
+    }
+}
+
+#[test]
+fn the_cleaned_target_is_checked_and_the_tap_is_looked_up() {
+    let links = [("https://example.net/x?utm_source=n", SPOOF_TEXT)];
+    let check = check_tapped_link(
+        "https://example.net/x?utm_source=n",
+        "https://example.net/x",
+        &links,
+    );
+    assert_eq!(
+        check.warnings,
+        vec![LinkWarning::TextHostMismatch {
+            text_host: "example.com".into()
+        }]
+    );
+}
+
+// Sibling of the cap (#2270): link text is kept to `MAX_LINK_TEXT_CHARS`
+// per part, and only `MAX_LINK_TEXT_CHARS * 8` bytes of it are read. A
+// site named past either was never compared.
+
+/// A link to X whose text names another site after `filler` characters.
+fn spoof_after(filler: usize) -> Vec<(String, String)> {
+    let words = "word ".repeat(filler / 5);
+    collected(&format!("<a href=\"{X}\">{words} {SPOOF_TEXT}</a>"))
+}
+
+#[test]
+fn a_site_named_after_the_text_cut_is_not_checked() {
+    for filler in [200, 2_000] {
+        let links = spoof_after(filler);
+        let links = pairs(&links);
+        assert_eq!(links.len(), 1);
+        // The site was cut off, so before #2270 nothing warned.
+        assert!(
+            check_link(X, link_text_for(X, links.iter().copied()))
+                .warnings
+                .is_empty(),
+            "{filler}"
+        );
+        let check = check_tapped_link(X, X, &links);
+        assert_eq!(
+            check.warnings,
+            vec![LinkWarning::TextNotChecked],
+            "{filler}"
+        );
+    }
+    // Past the read budget in small pieces: the site is never read at all.
+    let words = "<b>word</b> ".repeat(400);
+    let links = collected(&format!("<a href=\"{X}\">{words} {SPOOF_TEXT}</a>"));
+    let links = pairs(&links);
+    assert!(check_link(X, link_text_for(X, links.iter().copied()))
+        .warnings
+        .is_empty());
+    assert_eq!(
+        check_tapped_link(X, X, &links).warnings,
+        vec![LinkWarning::TextNotChecked]
+    );
+}
+
+#[test]
+fn a_cut_copy_of_the_href_is_not_hidden_by_an_honest_one() {
+    let mut links = spoof_after(400);
+    links.insert(0, (X.to_owned(), X.to_owned()));
+    let links = pairs(&links);
+    assert_eq!(link_text_for(X, links.iter().copied()), Some(X));
+    let check = check_tapped_link(X, X, &links);
+    assert_eq!(check.warnings, vec![LinkWarning::TextNotChecked]);
+}
+
+#[test]
+fn a_site_drawn_after_override_filler_past_the_read_limit_is_not_checked() {
+    // #2270 review: override pairs fill the read limit of the drawn text
+    // and vanish from it, so the drawn part ends up short and empty, and
+    // the reversed site that follows is never read into it.
+    let pairs_filler = "\u{202E}\u{202C}".repeat(540);
+    let html = format!(
+        "<a href=\"{SPOOF_HREF}\"><span hidden>{pairs_filler}</span><b></b>\u{202E}nigol/moc.elpmaxe//:sptth</a>"
+    );
+    let links = collected(&html);
+    let links = pairs(&links);
+    assert_eq!(links.len(), 1);
+    let text = links.first().map(|(_, t)| *t).unwrap_or_default();
+    assert!(text.ends_with(mailcrane_mime::LINK_TEXT_CUT), "{text:?}");
+    assert!(
+        check_link(SPOOF_HREF, link_text_for(SPOOF_HREF, links.iter().copied()))
+            .warnings
+            .is_empty()
+    );
+    let check = check_tapped_link(SPOOF_HREF, SPOOF_HREF, &links);
+    assert_eq!(check.warnings, vec![LinkWarning::TextNotChecked]);
+}
+
+#[test]
+fn a_tapped_url_too_long_to_look_up_is_not_checked() {
+    // Cleaning drops the long tracking query, so the target itself is short.
+    let tapped = format!("{SPOOF_HREF}?utm_source={}", "a".repeat(3000));
+    let links = [(tapped.as_str(), SPOOF_TEXT)];
+    let check = check_tapped_link(&tapped, SPOOF_HREF, &links);
+    assert_eq!(check.warnings, vec![LinkWarning::TextNotChecked]);
+    // Without links (not HTML) nothing changes.
+    assert!(check_tapped_link(&tapped, SPOOF_HREF, &[])
+        .warnings
+        .is_empty());
+}
+
+/// #2283 review: a stored href over 2,048 bytes isn't parsed, but the web
+/// view resolves its `./` segments and reports a short URL. The tap can't
+/// be matched to its text, so it warns.
+#[test]
+fn a_stored_href_too_long_to_parse_is_not_checked() {
+    let long = format!("https://example.net/{}login", "./".repeat(1100));
+    assert!(long.len() > 2048);
+    let links = [(long.as_str(), SPOOF_TEXT)];
+    // The old path finds no text and gives no warning.
+    assert!(
+        check_link(SPOOF_HREF, link_text_for(SPOOF_HREF, links.iter().copied()))
+            .warnings
+            .is_empty()
+    );
+    let check = check_tapped_link(SPOOF_HREF, SPOOF_HREF, &links);
+    assert_eq!(check.warnings, vec![LinkWarning::TextNotChecked]);
+    // A long stored href next to an honest short one still warns on any tap.
+    let links = [(long.as_str(), SPOOF_TEXT), (X, "")];
+    assert_eq!(
+        check_tapped_link(X, X, &links).warnings,
+        vec![LinkWarning::TextNotChecked]
+    );
+    // Another scheme is unchanged.
+    let mail = "mailto:a@example.net";
+    assert!(!check_tapped_link(mail, mail, &links)
+        .warnings
+        .contains(&LinkWarning::TextNotChecked));
+}
+
+#[test]
+fn text_shorter_than_the_cut_is_checked_as_before() {
+    // 180 characters and the site: the whole text fits, and is compared.
+    let short = format!("{}{SPOOF_TEXT}", "word ".repeat(30));
+    let links = [(X, short.as_str())];
+    assert!(short.chars().count() < mailcrane_mime::MAX_LINK_TEXT_CHARS);
+    let check = check_tapped_link(X, X, &links);
+    assert_eq!(
+        check.warnings,
+        vec![LinkWarning::TextHostMismatch {
+            text_host: "example.com".into()
+        }]
+    );
+    let words = "word ".repeat(30);
+    let honest = [(X, words.trim_end())];
+    assert!(check_tapped_link(X, X, &honest).warnings.is_empty());
+    // Exactly at the limit but not cut: no marker, no warning.
+    let at_limit = collected(&format!("<a href=\"{X}\">{}</a>", "w".repeat(200)));
+    assert!(check_tapped_link(X, X, &pairs(&at_limit))
+        .warnings
+        .is_empty());
+}

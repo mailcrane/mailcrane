@@ -94,6 +94,7 @@ private fun warningText(
         LinkWarning.UserInfo -> stringResource(R.string.link_warning_userinfo, ltrIsolate(host))
         LinkWarning.Http -> stringResource(R.string.link_warning_http)
         LinkWarning.TooLong -> stringResource(R.string.link_warning_too_long)
+        LinkWarning.TextNotChecked -> stringResource(R.string.link_warning_text_not_checked)
     }
 
 private fun copyLink(

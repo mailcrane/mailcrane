@@ -2,7 +2,9 @@
 //! user can always open the link. Nothing here touches the network.
 
 use mailcrane_mime::auth::org_domain;
-use mailcrane_mime::{blank_in_link_text, invisible_in_link_text, LINK_TEXT_PARTS};
+use mailcrane_mime::{
+    blank_in_link_text, invisible_in_link_text, LINK_TEXT_CUT, LINK_TEXT_PARTS, MAX_LINKS,
+};
 use url::{Host, Url};
 
 use crate::lookalike::latin_for;
@@ -35,6 +37,13 @@ pub enum LinkWarning {
     Http,
     /// Longer than 2,048 bytes; the text was not compared.
     TooLong,
+    /// The text of the tapped link may not have been compared with where it
+    /// goes (#2270): the message's link list is full ([`MAX_LINKS`]), so the
+    /// tapped link, or a copy of its href with other text, may be one the
+    /// list could not hold; or some of the link's text was not kept
+    /// ([`LINK_TEXT_CUT`]), so a site it names may never have been read; or
+    /// the tapped URL is too long to look its text up.
+    TextNotChecked,
 }
 
 /// What a link points at.
@@ -281,16 +290,13 @@ pub fn link_text_for<'a, I>(url: &str, links: I) -> Option<&'a str>
 where
     I: IntoIterator<Item = (&'a str, &'a str)>,
 {
-    if url.len() > MAX_LINK_BYTES {
-        return None;
-    }
-    let wanted = canonical_href(url);
-    let matching: Vec<&'a str> = links
-        .into_iter()
-        .filter(|(href, _)| href.len() <= MAX_LINK_BYTES && canonical_href(href) == wanted)
-        .map(|(_, text)| text)
-        .collect();
-    if let [only] = matching.as_slice() {
+    pick(url, &matching(url, links))
+}
+
+/// The text [`link_text_for`] picks from `matching`, the texts of the links
+/// whose href is `url`.
+fn pick<'a>(url: &str, matching: &[&'a str]) -> Option<&'a str> {
+    if let [only] = matching {
         return Some(*only);
     }
     let lies = |text: &&str| {
@@ -305,6 +311,56 @@ where
         .or_else(|| matching.iter().find(|text| !text.is_empty()))
         .or_else(|| matching.first())
         .copied()
+}
+
+/// Checks the link the reader tapped (#2270): finds its text in `links`
+/// with [`link_text_for`]`(tapped, ..)` and checks `target` (the link about
+/// to open, already cleaned) with [`check_link`]. `links` is
+/// `MessageBody::Html.links`, empty for a body that isn't HTML.
+///
+/// A limit on what was stored must not read as "nothing to warn about". So
+/// an `http` or `https` link also gets [`LinkWarning::TextNotChecked`] when
+/// `links` holds [`MAX_LINKS`] entries (the list may have been cut, and a
+/// spoof past the cap can share its href with an honest link inside it, so
+/// no lookup can tell: every tap warns), when the text of any link with the
+/// tapped href ends in [`LINK_TEXT_CUT`] (some of it was not kept, maybe a
+/// site it names), or when `tapped` is longer than 2,048 bytes and `links`
+/// isn't empty (its text isn't looked up; the cleaned `target` may be short
+/// enough not to warn [`LinkWarning::TooLong`]), or when any href in `links`
+/// is longer than 2,048 bytes (it isn't parsed, so it can't be matched, yet
+/// it may name the tapped site: `./` segments shrink when the web view
+/// resolves it, #2283 review). Never panics.
+pub fn check_tapped_link(tapped: &str, target: &str, links: &[(&str, &str)]) -> LinkCheck {
+    let matching = matching(tapped, links.iter().copied());
+    let mut out = check_link(target, pick(tapped, &matching));
+    if out.warnings.contains(&LinkWarning::UnsupportedScheme) {
+        return out;
+    }
+    let full = links.len() >= MAX_LINKS;
+    let cut = matching.iter().any(|text| text.ends_with(LINK_TEXT_CUT));
+    let unlooked = tapped.len() > MAX_LINK_BYTES && !links.is_empty();
+    let unparsed = links.iter().any(|(href, _)| href.len() > MAX_LINK_BYTES);
+    if full || cut || unlooked || unparsed {
+        out.warnings.push(LinkWarning::TextNotChecked);
+    }
+    out
+}
+
+/// The texts of the links in `links` whose href is `url` in canonical form,
+/// in order. Empty when `url` is longer than [`MAX_LINK_BYTES`].
+fn matching<'a, I>(url: &str, links: I) -> Vec<&'a str>
+where
+    I: IntoIterator<Item = (&'a str, &'a str)>,
+{
+    if url.len() > MAX_LINK_BYTES {
+        return Vec::new();
+    }
+    let wanted = canonical_href(url);
+    links
+        .into_iter()
+        .filter(|(href, _)| href.len() <= MAX_LINK_BYTES && canonical_href(href) == wanted)
+        .map(|(_, text)| text)
+        .collect()
 }
 
 /// `href` in canonical form when it parses, otherwise as it is.
