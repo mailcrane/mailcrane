@@ -94,6 +94,14 @@ try {
     $r = Invoke-Case @{ 'pr.1.json' = (Pr $A); 'runs.1.json' = '[]'; 'after-dispatch.json' = '[]' }
     Check ($r.Code -eq 2 -and $r.Calls -eq 'workflow run ci.yml --ref feat/x' -and $r.Out -match 'rule 76') "no run after the dispatch: exit 2, no ready (got $($r.Code), $($r.Calls), $($r.Out))"
 
+    # The dispatch itself fails: exit 2 at once, no ready.
+    $r = Invoke-Case @{ 'pr.1.json' = (Pr $A); 'runs.1.json' = '[]'; 'fail-workflow-run' = '1' } @('-WaitSeconds', '1', '-PollSeconds', '1')
+    Check ($r.Code -eq 2 -and $r.Calls -eq 'workflow run ci.yml --ref feat/x' -and $r.Out -match 'dispatching') "a failed dispatch: exit 2, no ready (got $($r.Code), $($r.Calls), $($r.Out))"
+
+    # Marked ready by someone else while waiting: already ready, no pr ready call.
+    $r = Invoke-Case @{ 'pr.1.json' = (Pr $A); 'pr.2.json' = (Pr $A $false); 'runs.1.json' = '[]' }
+    Check ($r.Code -eq 0 -and $r.Calls -eq '' -and $r.Out -match 'already ready') "ready meanwhile: no second pr ready (got $($r.Code), $($r.Calls), $($r.Out))"
+
     # A cancelled run alone is no run: dispatch.
     $r = Invoke-Case @{ 'pr.1.json' = (Pr $A); 'runs.1.json' = (Run $A 'completed' 'cancelled'); 'after-dispatch.json' = (Run $A 'queued' '') }
     Check ($r.Code -eq 0 -and $r.Calls -eq 'workflow run ci.yml --ref feat/x|pr ready 5') "a cancelled run alone is dispatched over (got $($r.Calls))"

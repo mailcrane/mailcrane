@@ -22,6 +22,9 @@ running it finds the first one's dispatched run and doesn't dispatch. The dispat
 retry, paced), and the run list is read again before anything is repeated. The whole script ends within
 2 * WaitSeconds plus the calls' own time.
 
+It checks that a run exists, not that it is green: ci.yml's `auto-ready` job keeps the green, `wip`, Self-review and
+body gates, and the seat still needs them satisfied before marking ready.
+
 Every gh call goes through gh-call.ps1 (rule 128). The branch name is passed as one argument, never interpolated.
 
 Exit codes: 0 ready (or already ready, or -PrintOnly); 1 refused; 2 gh failed or no run appeared; 3 rate limit.
@@ -67,7 +70,7 @@ function Stop-With([int] $Code, [string] $Why) {
 if ($Pr -le 0) { Stop-With 1 'give -Pr <number>.' }
 if ($WaitSeconds -lt 0 -or $WaitSeconds -gt 600) { Stop-With 1 '-WaitSeconds must be 0 to 600.' }
 if ($PollSeconds -lt 1) { Stop-With 1 '-PollSeconds must be at least 1.' }
-$polls = [int][Math]::Floor($WaitSeconds / $PollSeconds)
+$polls = [int][Math]::Ceiling($WaitSeconds / $PollSeconds)
 
 function Get-PrState {
     $json = Invoke-GhCall $gh @('pr', 'view', "$Pr", '--repo', $Repo, '--json', 'headRefOid,headRefName,isDraft,isCrossRepository,headRepository,headRepositoryOwner,state')
@@ -94,7 +97,9 @@ function Find-Run([string] $Sha) {
 function Wait-ForRun([string] $Sha) {
     for ($i = 1; $i -le $polls; $i++) {
         Start-Sleep -Seconds $PollSeconds
-        if ((Get-PrState).headRefOid -ne $Sha) { return 'moved' }
+        $st = Get-PrState
+        # A moved head, or a PR closed or marked ready meanwhile: the caller's top-of-loop checks decide.
+        if ($st.headRefOid -ne $Sha -or -not $st.isDraft -or "$($st.state)" -ne 'OPEN') { return 'moved' }
         if (Find-Run $Sha) { return 'found' }
     }
     return 'none'
@@ -132,7 +137,11 @@ while ($true) {
         if ($NoDispatch) { Stop-With 2 "no ci.yml run for $sha after $WaitSeconds s and -NoDispatch is set; #$Pr stays a draft." }
         Write-Output "ready: no run for $sha after $WaitSeconds s; dispatching ci.yml on $branch."
         # Once: a 5xx may hide a request that landed; the run list is read again below instead of repeating it.
-        $null = Invoke-GhCall $gh @('workflow', 'run', 'ci.yml', '--repo', $Repo, '--ref', $branch) -Write -Once
+        $dispatched = Invoke-GhCall $gh @('workflow', 'run', 'ci.yml', '--repo', $Repo, '--ref', $branch) -Write -Once
+        if ($null -eq $dispatched) {
+            if (Find-Run $sha) { Write-Output "ready: the dispatch reported a failure but a run for $sha exists."; Set-Ready }
+            Stop-With 2 "dispatching ci.yml on $branch failed; #$Pr stays a draft. Next: the lead's rule 76."
+        }
         $w = Wait-ForRun $sha
     }
     if ($w -eq 'moved') {
