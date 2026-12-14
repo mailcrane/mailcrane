@@ -1,21 +1,41 @@
-# Archive (#2252): a fixture conversation archived from the list's selection bar
-# reaches the account's Archive folder on the server (dev-mail's \Archive) and is
-# not in the Inbox after a refresh. Needs dev-mail; no other mail flow touches
-# this conversation, so the flows can run in any order. dev-mail's mailbox lives
-# until it stops, so a second run against the same dev-mail finds it archived
-# already: start dev-mail afresh for each batch.
+# Archive (#2252): a message archived from the list's selection bar reaches the
+# account's Archive folder on the server (dev-mail's \Archive) and is not in the
+# Inbox after a refresh. The flow archives a message it sends itself, with a new
+# subject each run, so it passes again against the same dev-mail (QA's keeper
+# stays up across batches) and doesn't depend on the other mail flows' order.
+# Needs dev-mail.
 appId: app.mailcrane.debug
 tags: [dev-mail]
 ---
 - runFlow: ../common/start-with-dev-mail.yaml
-- scrollUntilVisible:
-    element: ".*Lunch on Friday.*"
-    direction: DOWN
-    timeout: 120000
-- longPressOn: ".*Lunch on Friday.*"
+- evalScript: ${output.subject = 'maestro-archive-' + Date.now()}
+- tapOn: "Compose"
+- extendedWaitUntil:
+    visible: "New message"
+    timeout: 30000
+- tapOn: "To"
+- inputText: "test@example.org"
+- tapOn: "Subject"
+- inputText: ${output.subject}
+- tapOn: "Message"
+- inputText: "Maestro archive body"
+- hideKeyboard
+- tapOn: "Send"
+- extendedWaitUntil:
+    visible: "Sending…"
+    timeout: 30000
+- extendedWaitUntil:
+    notVisible: "Sending…"
+    timeout: 60000
+- runFlow:
+    file: ../common/refresh-until-visible.yaml
+    env:
+      ROW: ".*${output.subject}.*"
+# Select it and archive it from the selection bar.
+- longPressOn: ".*${output.subject}.*"
 - tapOn: "Archive"
 - extendedWaitUntil:
-    notVisible: ".*Lunch on Friday.*"
+    notVisible: ".*${output.subject}.*"
     timeout: 10000
 # The move is final once its Undo snackbar ("1 archived") has gone.
 - extendedWaitUntil:
@@ -28,10 +48,10 @@ tags: [dev-mail]
 - runFlow:
     file: ../common/refresh-until-visible.yaml
     env:
-      ROW: ".*Lunch on Friday.*"
+      ROW: ".*${output.subject}.*"
 - takeScreenshot: archive-message
-# Not in the Inbox after a refresh: the Inbox opens at the top, is refreshed, and
-# is scrolled at least as far as the conversation was found above.
+# Not in the Inbox after a refresh: it is the newest message, so it would be at
+# the top.
 - tapOn: "Open folders"
 - tapOn: "\u2068?Inbox\u2069?(, .*)?"
 - extendedWaitUntil:
@@ -41,9 +61,8 @@ tags: [dev-mail]
     start: "50%, 30%"
     end: "50%, 80%"
     duration: 800
-- scrollUntilVisible:
-    element: ".*Lunch on Friday.*"
-    direction: DOWN
-    timeout: 120000
+- extendedWaitUntil:
+    visible: ".*${output.subject}.*"
+    timeout: 10000
     optional: true
-- assertNotVisible: ".*Lunch on Friday.*"
+- assertNotVisible: ".*${output.subject}.*"

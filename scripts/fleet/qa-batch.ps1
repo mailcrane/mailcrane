@@ -33,6 +33,9 @@ Order of work:
    to dev-mail (android/maestro/mail/, #2252). Before the first of those, `emu.ps1 dev-mail status` runs
    once: when dev-mail is down they are skipped with "dev-mail is not running", not failed. When it is up
    they get the account from docs/dev-mail.md's table as `maestro test -e MAIL_USER=... -e MAIL_PASSWORD=...`.
+   dev-mail sets up only the emulators it found when it started (its CA and `adb reverse`), so each
+   emulator's `adb reverse --list` must show tcp:1993; if not, its mail flows are skipped with "dev-mail
+   ports are not reversed to <serial>" (restart dev-mail with that emulator up), not failed.
    Any other "needs" word is skipped with a warning, never run.
 6. At the end the emulators are put back to light and 1.0, also on an error. A local emulator this run
    booted is killed (`adb emu kill`); one that was already running is left up. A remote one is powered
@@ -259,6 +262,18 @@ function Test-DevMailUp {
     return $script:devMailUp
 }
 
+# Whether dev-mail set this emulator up: its IMAP port (1993, docs/dev-mail.md) is in `adb reverse --list`.
+# An emulator booted after dev-mail started has neither the reverse nor the CA, so its mail flows would
+# fail on the network, not on the app. Asked once per emulator.
+$script:devMailReversed = @{}
+function Test-DevMailReversed([string] $Serial) {
+    if (-not $script:devMailReversed.ContainsKey($Serial)) {
+        $r = Invoke-Adb $Serial @('reverse', '--list')
+        $script:devMailReversed[$Serial] = ($r.Code -eq 0 -and $r.Out -match 'tcp:1993\b')
+    }
+    return $script:devMailReversed[$Serial]
+}
+
 # The dev-mail account from docs/dev-mail.md's table, the rows qa/account.ps1 reads too: the first
 # test@ address and the password. $null when the table doesn't have them.
 function Get-DevMailAccount {
@@ -431,6 +446,7 @@ try {
                             $skipped += "flow $f (unknown need '$($entry.Needs)')"; continue
                         }
                         if (-not (Test-DevMailUp)) { $skipped += "flow $f (dev-mail is not running)"; continue }
+                        if (-not (Test-DevMailReversed $serial)) { $skipped += "flow $f (dev-mail ports are not reversed to $serial)"; continue }
                         $acct = Get-DevMailAccount
                         if (-not $acct) { $bad += "flow $f (no dev-mail account in docs/dev-mail.md)"; continue }
                         $envArgs = @('-e', "MAIL_USER=$($acct.User)", '-e', "MAIL_PASSWORD=$($acct.Password)")

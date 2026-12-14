@@ -58,6 +58,7 @@ if ($rest[0] -eq 'get-state') {
 elseif ($rest -join ' ' -like 'shell getprop ro.kernel.qemu') { if ($env:FAKE_PHONE -eq $serial) { '' } else { '1' } }
 elseif ($rest -join ' ' -like 'shell getprop ro.boot.qemu') { '' }
 elseif ($rest[0] -eq 'install') { 'Success' }
+elseif ($rest -join ' ' -eq 'reverse --list') { if ($env:FAKE_NO_REVERSE -ne $serial) { "host-19 tcp:1993 tcp:1993"; "host-19 tcp:1465 tcp:1465" } }
 elseif ($rest -join ' ' -like 'shell screencap*') { if ($env:FAKE_FAIL_SHOT -and $rest[3] -like "*$($env:FAKE_FAIL_SHOT)*") { exit 1 } }
 elseif ($rest[0] -eq 'pull') {
     if ($env:FAKE_FAIL_SHOT -and $rest[1] -like "*$($env:FAKE_FAIL_SHOT)*") { exit 1 }
@@ -338,7 +339,7 @@ foreach ($flow in 'search-finds-message', 'compose-opens') {
 }
 # The mail flows (#2252) and their sign-in: the same check. Beyond strings.xml they may name the text the flow
 # types itself, a wait for text that never shows (a pause, never a sleep), and the remote-image fixture.
-$mailExtra = @('Maestro undo body', 'maestro-never-shown-text', (Get-Content -LiteralPath (Join-Path $repoRoot 'tests/fixtures/mime/hidden-remote-image.eml') -Raw))
+$mailExtra = @('Maestro undo body', 'Maestro archive body', 'maestro-never-shown-text', (Get-Content -LiteralPath (Join-Path $repoRoot 'tests/fixtures/mime/hidden-remote-image.eml') -Raw))
 $mailFlows = @(Get-ChildItem -LiteralPath (Join-Path $repoRoot 'android/maestro/mail') -Filter *.yaml | ForEach-Object { "android/maestro/mail/$($_.Name)" })
 Check ($mailFlows.Count -eq 4) "android/maestro/mail has the four mail flows (got $($mailFlows.Count))"
 foreach ($flow in @($mailFlows) + 'android/maestro/common/start-with-dev-mail.yaml') {
@@ -364,6 +365,12 @@ $r = Run @('-Pr', '9', '-Config', $cfgOne, '-ApkDir', (Join-Path $dir 'apk'))
 Remove-Item Env:FAKE_DEVMAIL_DOWN
 CheckRun $r ($r.Code -eq 0 -and $r.Log -notmatch 'MAIL_USER' -and $r.Log -match 'test \S*compose-opens.yaml') 'dev-mail down: the mail flows are not run, the others are'
 CheckRun $r ($r.Out -match '1/1 flow\(s\) passed: ready for QA' -and $r.Out -match 'skipped, not failed: flow send-to-self \(dev-mail is not running\); flow undo-send \(dev-mail is not running\)') 'dev-mail down: the summary names each skipped flow and why'
+# an emulator dev-mail didn't set up (no adb reverse) skips its mail flows with the serial, not fails them
+$env:FAKE_NO_REVERSE = '127.0.0.1:5557'
+$r = Run @('-Pr', '9', '-Config', $cfgOne, '-ApkDir', (Join-Path $dir 'apk'))
+Remove-Item Env:FAKE_NO_REVERSE
+CheckRun $r ($r.Code -eq 0 -and $r.Log -notmatch 'MAIL_USER' -and $r.Log -match 'test \S*compose-opens.yaml' -and $r.Out -match '1/1 flow\(s\) passed: ready for QA' -and $r.Out -match 'flow send-to-self \(dev-mail ports are not reversed to 127\.0\.0\.1:5557\)') 'no adb reverse on the emulator: its mail flows are skipped with the serial'
+CheckRun $r (@($r.Log -split "`n" | Where-Object { $_ -match 'reverse --list' }).Count -eq 1) 'adb reverse --list is asked once per emulator'
 # an unknown need is skipped with a warning, never run
 $mapUnknown = Join-Path $dir 'screens-unknown.json'
 $m = Get-Content -LiteralPath (Join-Path $repoRoot 'android/maestro/screens.json') -Raw | ConvertFrom-Json
