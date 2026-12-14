@@ -42,6 +42,7 @@ import app.mailcrane.core.Priority
 import app.mailcrane.core.SyncErrorKind
 import app.mailcrane.core.ThreadSummary
 import app.mailcrane.settings.SwipeAction
+import app.mailcrane.ui.message.LaidOut
 import app.mailcrane.ui.message.MessageState
 import app.mailcrane.ui.message.MessageWebView
 import app.mailcrane.ui.messagelist.SwipeHandlers
@@ -363,7 +364,7 @@ class ConversationContentTest {
     @Test
     fun noCardAtOrBelowOneStillBeingLaidOutCountsAsShown() {
         val shown = mutableMapOf<Long, Boolean>()
-        var firstLaidOut by mutableStateOf(false)
+        var firstLaidOut by mutableStateOf(LaidOut.PENDING)
         threeCards(shown) { firstLaidOut }
         val list = compose.onNodeWithTag("conversation").fetchSemanticsNode().boundsInRoot
         val bob = compose.onNodeWithText("Bob").fetchSemanticsNode().boundsInRoot
@@ -371,7 +372,7 @@ class ConversationContentTest {
         assertEquals("the first, its page not drawn yet: only its header", false, shown[1L])
         assertEquals("the second, only seemingly on screen", false, shown[2L])
 
-        firstLaidOut = true
+        firstLaidOut = LaidOut.DONE
         compose.waitForIdle()
         assertEquals(true, shown[1L])
         assertEquals("laid out above it: seen", true, shown[2L])
@@ -386,27 +387,59 @@ class ConversationContentTest {
     @Test
     fun aSeenCardLoadingAgainStaysShown() {
         val shown = mutableMapOf<Long, Boolean>()
-        var firstLaidOut by mutableStateOf(true)
+        var firstLaidOut by mutableStateOf(LaidOut.DONE)
         threeCards(shown) { firstLaidOut }
         assertEquals(true, shown[1L])
         assertEquals(true, shown[2L])
 
-        firstLaidOut = false
+        firstLaidOut = LaidOut.PENDING
         compose.waitForIdle()
         assertEquals("seen before its reload", true, shown[1L])
         assertEquals("below a card being laid out again, but seen before", true, shown[2L])
         assertEquals("only its header peeks in", false, shown[3L])
 
-        firstLaidOut = true
+        firstLaidOut = LaidOut.DONE
         compose.waitForIdle()
         assertEquals(true, shown[1L])
+        assertEquals(true, shown[2L])
+
+        // #2272 (criterion 5): its reload then not drawn in time, it still stays seen while on screen enough.
+        firstLaidOut = LaidOut.TIMED_OUT
+        compose.waitForIdle()
+        assertEquals("seen before it timed out", true, shown[1L])
+        assertEquals(true, shown[2L])
+    }
+
+    /**
+     * #2272: a card whose page isn't drawn in time no longer holds the cards below it, which count as seen as usual,
+     * but isn't seen itself at its header's height, so a trusted sender's images stay held and it isn't marked read.
+     * Without the fix it counted as seen after the wait. Once it has its height (drawn late, or its text laid out),
+     * it's seen with no restart.
+     */
+    @Test
+    fun aCardTimedOutIsNotSeenButTheCardsBelowItAre() {
+        val shown = mutableMapOf<Long, Boolean>()
+        var firstLaidOut by mutableStateOf(LaidOut.PENDING)
+        threeCards(shown) { firstLaidOut }
+        assertEquals(false, shown[1L])
+        assertEquals(false, shown[2L])
+
+        firstLaidOut = LaidOut.TIMED_OUT
+        compose.waitForIdle()
+        assertEquals("timed out, only its header", false, shown[1L])
+        assertEquals("no longer held by the one above", true, shown[2L])
+        assertEquals("only its header peeks in", false, shown[3L])
+
+        firstLaidOut = LaidOut.DONE
+        compose.waitForIdle()
+        assertEquals("its height at last", true, shown[1L])
         assertEquals(true, shown[2L])
     }
 
     /** Three expanded cards, the first [firstLaidOut] or not, the last too tall to fit; [shown] as each was told. */
     private fun threeCards(
         shown: MutableMap<Long, Boolean>,
-        firstLaidOut: () -> Boolean,
+        firstLaidOut: () -> LaidOut,
     ) {
         compose.setContent {
             MailcraneTheme {
@@ -422,7 +455,7 @@ class ConversationContentTest {
                     expanded = setOf(1L, 2L, 3L),
                     expandedBody = { m ->
                         shown[m.id] = this.shown
-                        val laidOut = if (m.id == 1L) firstLaidOut() else true
+                        val laidOut = if (m.id == 1L) firstLaidOut() else LaidOut.DONE
                         val report = onLaidOut
                         SideEffect { report(laidOut) }
                         Box(Modifier.fillMaxWidth().height(if (m.id == 3L) 2_000.dp else 50.dp))
@@ -437,52 +470,59 @@ class ConversationContentTest {
     @Test
     fun aCardSaysWhetherItIsLaidOut() {
         var state: MessageState by mutableStateOf(MessageState.Loading)
-        var laidOut: Boolean? = null
+        var laidOut: LaidOut? = null
         compose.setContent {
             MailcraneTheme { ExpandedMessageCard(state = state, onRetry = {}, onLaidOut = { laidOut = it }) }
         }
         compose.waitForIdle()
-        assertEquals("loading", false, laidOut)
+        assertEquals("loading", LaidOut.PENDING, laidOut)
         val plain = MessageBody.Plain("Hi", quoted = null)
         state = MessageState.Ready(detail(message(1, "Ana", "Lunch?"), plain), remoteAllowed = false)
         compose.waitForIdle()
-        assertEquals("plain text", true, laidOut)
+        assertEquals("plain text", LaidOut.DONE, laidOut)
         state = MessageState.Loading
         compose.waitForIdle()
         state = MessageState.Failed(SyncErrorKind.NETWORK)
         compose.waitForIdle()
-        assertEquals("failed", true, laidOut)
+        assertEquals("failed", LaidOut.DONE, laidOut)
     }
 
     /**
      * #2225 review: a card stuck loading (a slow body download) holds the cards below it only so long, or they'd never
-     * be marked read nor load their images. Without the fix it stayed not laid out for as long as it loaded.
+     * be marked read nor load their images. Without the fix it stayed not laid out for as long as it loaded. It's
+     * timed out then, not laid out (#2272): it has no body to be seen.
      */
     @Test
-    fun aCardLoadingTooLongCountsAsLaidOut() {
+    fun aCardLoadingTooLongIsTimedOut() {
         var state: MessageState by mutableStateOf(MessageState.Loading)
-        var laidOut: Boolean? = null
+        var laidOut: LaidOut? = null
         compose.setContent {
             MailcraneTheme { ExpandedMessageCard(state = state, onRetry = {}, onLaidOut = { laidOut = it }) }
         }
         compose.waitForIdle()
-        assertEquals("loading", false, laidOut)
+        assertEquals("loading", LaidOut.PENDING, laidOut)
         compose.mainClock.advanceTimeBy(MessageWebView.DRAW_MAX_MS - 100)
         compose.waitForIdle()
-        assertEquals("loading, not yet too long", false, laidOut)
+        assertEquals("loading, not yet too long", LaidOut.PENDING, laidOut)
         compose.mainClock.advanceTimeBy(200)
         compose.waitForIdle()
-        assertEquals("loading too long", true, laidOut)
+        assertEquals("loading too long", LaidOut.TIMED_OUT, laidOut)
 
         // Loading again (Try again) starts the wait again.
         state = MessageState.Failed(SyncErrorKind.NETWORK)
         compose.waitForIdle()
         state = MessageState.Loading
         compose.waitForIdle()
-        assertEquals("loading again", false, laidOut)
+        assertEquals("loading again", LaidOut.PENDING, laidOut)
         compose.mainClock.advanceTimeBy(MessageWebView.DRAW_MAX_MS + 100)
         compose.waitForIdle()
-        assertEquals(true, laidOut)
+        assertEquals(LaidOut.TIMED_OUT, laidOut)
+
+        // Its body downloaded at last: laid out.
+        val plain = MessageBody.Plain("Hi", quoted = null)
+        state = MessageState.Ready(detail(message(1, "Ana", "Lunch?"), plain), remoteAllowed = false)
+        compose.waitForIdle()
+        assertEquals(LaidOut.DONE, laidOut)
     }
 
     /**

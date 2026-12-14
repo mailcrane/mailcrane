@@ -95,11 +95,11 @@ fun SafeWebView(
     darken: Boolean = false,
     pageLoad: Int = 0,
     /**
-     * Whether the view has its page's height yet (#2225 QA): false from a new page, or a [pageLoad] that loads it
-     * again, until it's drawn; true for a page back on screen held at the height it had, and for the notice of a dead
-     * renderer.
+     * Whether the view has its page's height yet (#2225 QA, #2272): [LaidOut.PENDING] from a new page, or a [pageLoad]
+     * that loads it again, until it's drawn; [LaidOut.DONE] for a page back on screen held at the height it had, and
+     * for the notice of a dead renderer; [LaidOut.TIMED_OUT] for a page not drawn in time that has no height yet.
      */
-    onLaidOut: (Boolean) -> Unit = {},
+    onLaidOut: (LaidOut) -> Unit = {},
 ) {
     val fontScale = LocalDensity.current.fontScale
     val currentInlinePart by rememberUpdatedState(inlinePart)
@@ -123,7 +123,7 @@ fun SafeWebView(
     }
     if (gone) {
         // The notice has its own height.
-        SideEffect { currentOnLaidOut(true) }
+        SideEffect { currentOnLaidOut(LaidOut.DONE) }
         RenderGoneNotice(
             modifier = modifier,
             onRetry = { gone = false },
@@ -171,11 +171,15 @@ fun SafeWebView(
             }
         // Whether the page loaded last is drawn. Read by [onHeight], so kept beside [lastHeight] rather than per load.
         val pageDrawn = remember(html, width, fontScale) { mutableStateOf(false) }
+        // Whether the page loaded last has a height of its own (#2272): a settled layout at least the placeholder's, so
+        // not the height held for it while it loads again. A page not drawn in time is laid out once it has one.
+        var hasHeight by remember(html, width, fontScale, pageLoad) { mutableStateOf(false) }
         val onHeight by rememberUpdatedState { px: Int ->
             laidOut.intValue = px
             // A height under the placeholder is a page still loading: not saved, so a card scrolled away before its
             // page is drawn comes back at its whole height, not that partial one (#1612 self-review).
             if (px >= placeholder.intValue) {
+                hasHeight = true
                 lastHeight.intValue = px
                 lastHeightRemote.value = allowRemote
                 lastHeightDrawn.value = pageDrawn.value
@@ -188,33 +192,41 @@ fun SafeWebView(
         // the list to take it (#2225 self-review: the view can settle for up to [MessageWebView.SETTLE_MAX_MS] after
         // the draw). A page the view model loads again while it's on screen (a trusted sender's images released once
         // the card is seen, #2225 review) is a new page too: it grows with its images.
-        // If its page isn't drawn within [MessageWebView.DRAW_MAX_MS] of this load being composed, it counts as laid
-        // out then, at whatever height it has (#2225 review): a trade-off, by intent. A drawn page is only told once
-        // every subresource has loaded, so besides a stuck renderer this also catches a released page with many remote
-        // images on a slow connection. The cards below it then count as seen at places it may still push them down
-        // from, but a page never drawn doesn't hold them unseen (unread, their images held) for ever.
+        // If its page isn't drawn within [MessageWebView.DRAW_MAX_MS] of this load being composed, it's timed out
+        // (#2225 review, #2272): the cards below it no longer wait for it, so a page never drawn doesn't hold them
+        // unseen (unread, their images held) for ever, though they then count as seen at places it may still push them
+        // down from. It doesn't count as seen itself until it has a height of its own ([hasHeight]), then laid out at
+        // it: a drawn page is only told once every subresource has loaded, so a page whose text is laid out but whose
+        // remote images load slowly has one. A page with none stays timed out: a sender controls whether its page
+        // ever draws, and the card's header alone isn't the message seen.
         val firstPageLoad = remember(html, width, fontScale) { pageLoad }
         var drawn by remember(html, width, fontScale, pageLoad) { mutableStateOf(false) }
         var laidOutPage by remember(html, width, fontScale, pageLoad) {
             mutableStateOf(
-                pageLoad == firstPageLoad &&
+                if (
+                    pageLoad == firstPageLoad &&
                     lastHeight.intValue > 0 &&
                     lastHeightDrawn.value &&
-                    lastHeightRemote.value == allowRemote,
+                    lastHeightRemote.value == allowRemote
+                ) {
+                    LaidOut.DONE
+                } else {
+                    LaidOut.PENDING
+                },
             )
         }
         LaunchedEffect(html, width, fontScale, pageLoad, drawn, settling, laidOutPage) {
-            if (laidOutPage || !drawn || settling) return@LaunchedEffect
+            if (laidOutPage == LaidOut.DONE || !drawn || settling) return@LaunchedEffect
             delay(MessageWebView.SETTLE_MS)
-            laidOutPage = true
+            laidOutPage = LaidOut.DONE
         }
         LaunchedEffect(html, width, fontScale, pageLoad, laidOutPage) {
-            if (laidOutPage) return@LaunchedEffect
+            if (laidOutPage != LaidOut.PENDING) return@LaunchedEffect
             delay(MessageWebView.DRAW_MAX_MS)
-            laidOutPage = true
+            laidOutPage = LaidOut.TIMED_OUT
         }
         // Read here, so a change composes again and is told.
-        val laidOutNow = laidOutPage
+        val laidOutNow = if (laidOutPage == LaidOut.TIMED_OUT && hasHeight) LaidOut.DONE else laidOutPage
         SideEffect { currentOnLaidOut(laidOutNow) }
         val onPageShown by rememberUpdatedState {
             placeholder.intValue = 0

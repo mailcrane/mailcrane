@@ -103,6 +103,7 @@ import app.mailcrane.ui.compose.ReplyRequest
 import app.mailcrane.ui.folders.takesMoves
 import app.mailcrane.ui.message.DeleteThisForGoodDialog
 import app.mailcrane.ui.message.GONE_KINDS
+import app.mailcrane.ui.message.LaidOut
 import app.mailcrane.ui.message.LinkPreviewDialog
 import app.mailcrane.ui.message.MessageBodyContent
 import app.mailcrane.ui.message.MessageEffect
@@ -975,32 +976,22 @@ fun ConversationContent(
             rememberSaveable(saver = LazyListState.Saver) {
                 LazyListState(rows.indexOfFirst { it is ConversationItem.Expanded }.coerceAtLeast(0))
             }
-        // The expanded cards on screen whose body doesn't have its own height yet (#2225 QA), by key: false while it
-        // loads or its page isn't drawn. A card that never says counts as laid out.
-        val laidOut = remember { mutableStateMapOf<Any, Boolean>() }
-        // The items on screen enough to count as seen (#1383 review): never one only prefetched below the screen, or
-        // whose header alone peeks in, nor one at or below a card on screen still being laid out (#2225 QA, #2225
-        // review), which may only seem on screen because that card has no height yet: before its page is drawn a card
-        // is only its header, which fits on screen. An item already seen stays seen while it's still on screen enough
-        // (#2225 self-review): a card's own reload (images released once seen, or its quote opened), or one above it,
-        // mustn't stop it being seen and restart its read. [seenBefore] is the last result, not state: the result
-        // depends only on it and the layout, so computing it again gives the same set.
+        // How far each expanded card on screen has its body's own height (#2225 QA, #2272), by key: pending while it
+        // loads or its page isn't drawn, timed out once that took too long. A card that never says counts as laid out.
+        val laidOut = remember { mutableStateMapOf<Any, LaidOut>() }
+        // The items on screen enough to count as seen ([seenCards]). [seenBefore] is the last result, not state: the
+        // result depends only on it and the layout, so computing it again gives the same set.
         val seenBefore = remember(listState) { arrayOf<Set<Any>>(emptySet()) }
         val onScreen by remember(listState) {
             derivedStateOf {
                 val info = listState.layoutInfo
-                val start = info.viewportStartOffset
-                val end = info.viewportEndOffset
-                val items = info.visibleItemsInfo
-                val unsettled =
-                    items.indexOfFirst { laidOut[it.key] == false && partlyOnScreen(it.offset, it.size, start, end) }
-                val previous = seenBefore[0]
-                items
-                    .filterIndexed { i, it ->
-                        (unsettled < 0 || i < unsettled || it.key in previous) &&
-                            shownEnough(it.offset, it.size, start, end)
-                    }.mapTo(HashSet<Any>()) { it.key }
-                    .also { seenBefore[0] = it }
+                seenCards(
+                    info.visibleItemsInfo.map { ListSpot(it.key, it.offset, it.size) },
+                    laidOut,
+                    seenBefore[0],
+                    info.viewportStartOffset,
+                    info.viewportEndOffset,
+                ).also { seenBefore[0] = it }
             }
         }
         // The items with any part on screen (#2220): their cards load, though only [onScreen] ones count as seen.
@@ -1202,7 +1193,7 @@ private fun ExpandedMessageBody(
     /** Whether any part of the card is on screen (#2220): it loads then, but isn't marked read before [shown]. */
     visible: Boolean,
     /** Whether its body has its own height yet (#2225 QA), as [ExpandedCardScope.onLaidOut]. */
-    onLaidOut: (Boolean) -> Unit,
+    onLaidOut: (LaidOut) -> Unit,
     snackbar: SnackbarHostState,
     onReply: (ReplyRequest) -> Unit,
     onOpenMessage: (Long) -> Unit,
@@ -1236,8 +1227,8 @@ private fun ExpandedMessageBody(
 internal fun LoadWhenVisible(
     shown: Boolean,
     visible: Boolean,
-    /** Told false while the progress line shows in place of [content] (#2225 QA). */
-    onLaidOut: (Boolean) -> Unit = {},
+    /** Told pending while the progress line shows in place of [content] (#2225 QA), as [ExpandedMessageCard] does. */
+    onLaidOut: (LaidOut) -> Unit = {},
     content: @Composable (loadingHeight: Dp) -> Unit,
 ) {
     var opened by rememberSaveable { mutableStateOf(false) }
@@ -1264,7 +1255,7 @@ private fun LoadedMessageBody(
     message: MessageSummary,
     shown: Boolean,
     loadingHeight: Dp,
-    onLaidOut: (Boolean) -> Unit,
+    onLaidOut: (LaidOut) -> Unit,
     snackbar: SnackbarHostState,
     onReply: (ReplyRequest) -> Unit,
     onOpenMessage: (Long) -> Unit,
@@ -1409,11 +1400,12 @@ class ExpandedCardScope(
      */
     val visible: Boolean = shown,
     /**
-     * Whether the card's body has its own height yet (#2225 QA): false while it loads or its page isn't drawn. Until
-     * it's true, no card below it counts as [shown], since they may only seem on screen because it has no height yet.
+     * Whether the card's body has its own height yet (#2225 QA, #2272): [LaidOut.PENDING] while it loads or its page
+     * isn't drawn. Until then no card below it counts as [shown], since they may only seem on screen because it has no
+     * height yet; [LaidOut.TIMED_OUT] once that took too long: the cards below count again, but it doesn't itself.
      * A body that never says counts as laid out.
      */
-    val onLaidOut: (Boolean) -> Unit = {},
+    val onLaidOut: (LaidOut) -> Unit = {},
 )
 
 /**
@@ -1481,6 +1473,43 @@ internal fun shownEnough(
     return visible > 0 && visible * 2 >= minOf(size, viewportEnd - viewportStart)
 }
 
+/** Where an item of the list is: its [key], and its [offset] and [size] along the list, in px. */
+internal data class ListSpot(
+    val key: Any,
+    val offset: Int,
+    val size: Int,
+)
+
+/**
+ * The keys of the [items] on screen (in list order) shown enough to count as seen (#1383 review), each card's [laidOut]
+ * state by key (a key with none counts as laid out). Never one only prefetched below the screen, or whose header alone
+ * peeks in ([shownEnough]), nor one at or below a card on screen still being laid out ([LaidOut.PENDING], #2225 QA,
+ * #2225 review), which may only seem on screen because that card has no height yet: before its page is drawn a card is
+ * only its header, which fits on screen. A card timed out ([LaidOut.TIMED_OUT], #2272) no longer holds the ones below
+ * it, but isn't seen itself until it has its height: a sender controls whether its page ever draws, and its header
+ * alone isn't the message seen. An item in [previous] (the last result) stays seen while it's still on screen enough
+ * (#2225 self-review): a card's own reload (images released once seen, or its quote opened), or one above it, mustn't
+ * stop it being seen and restart its read.
+ */
+internal fun seenCards(
+    items: List<ListSpot>,
+    laidOut: Map<Any, LaidOut>,
+    previous: Set<Any>,
+    viewportStart: Int,
+    viewportEnd: Int,
+): Set<Any> {
+    val unsettled =
+        items.indexOfFirst {
+            laidOut[it.key] == LaidOut.PENDING && partlyOnScreen(it.offset, it.size, viewportStart, viewportEnd)
+        }
+    return items
+        .filterIndexed { i, it ->
+            val own = laidOut[it.key] ?: LaidOut.DONE
+            (it.key in previous || ((unsettled < 0 || i < unsettled) && own == LaidOut.DONE)) &&
+                shownEnough(it.offset, it.size, viewportStart, viewportEnd)
+        }.mapTo(HashSet()) { it.key }
+}
+
 /**
  * Whether an item at [offset] of [size] has any part between [viewportStart] and [viewportEnd] (#2220): one starting
  * at the bottom edge, or only prefetched beyond it, hasn't.
@@ -1515,15 +1544,16 @@ internal fun ExpandedMessageCard(
     /** How tall a loading card is: the screen's height in a conversation, so nothing under it counts as shown. */
     loadingHeight: Dp = 0.dp,
     /**
-     * Whether the card has its own height yet (#2225 QA): not while it loads (for at most
-     * [MessageWebView.DRAW_MAX_MS]), nor while an HTML body's page isn't drawn ([MessageBodyContent] says when it is);
+     * Whether the card has its own height yet (#2225 QA, #2272): pending while it loads (timed out after
+     * [MessageWebView.DRAW_MAX_MS]), or while an HTML body's page isn't drawn ([MessageBodyContent] says when it is);
      * a failed card, or a plain-text body, has it at once.
      */
-    onLaidOut: (Boolean) -> Unit = {},
+    onLaidOut: (LaidOut) -> Unit = {},
 ) {
     val html = (state as? MessageState.Ready)?.message?.body is MessageBody.Html
     // A body that's slow to download doesn't hold the cards below it for ever (#2225 review): after as long as a page
-    // may take to be drawn, a loading card counts as laid out, at the height it has.
+    // may take to be drawn, a loading card is timed out (#2272): the cards below count again, but it has no body to
+    // be seen.
     val loading = state is MessageState.Loading
     var loadingTooLong by remember(loading) { mutableStateOf(false) }
     LaunchedEffect(loading) {
@@ -1533,7 +1563,12 @@ internal fun ExpandedMessageCard(
         }
     }
     if (!html) {
-        val laidOut = !loading || loadingTooLong
+        val laidOut =
+            when {
+                !loading -> LaidOut.DONE
+                loadingTooLong -> LaidOut.TIMED_OUT
+                else -> LaidOut.PENDING
+            }
         SideEffect { onLaidOut(laidOut) }
     }
     Column(Modifier.fillMaxWidth().testTag(EXPANDED_CARD)) {

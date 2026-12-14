@@ -670,11 +670,11 @@ internal fun MessageBodyContent(
      */
     receipt: ReceiptAnswering? = null,
     /**
-     * Whether an HTML body's page has its own height yet (#2225 QA), from [SafeWebView]'s onLaidOut; a conversation's
-     * card holds the cards below it from counting as seen until it does. While the quoted part is open, its page's
-     * height counts too.
+     * Whether an HTML body's page has its own height yet (#2225 QA, #2272), from [SafeWebView]'s onLaidOut; a
+     * conversation's card holds the cards below it from counting as seen until it does, and isn't seen itself. While
+     * the quoted part is open, its page's height counts too.
      */
-    onBodyLaidOut: (Boolean) -> Unit = {},
+    onBodyLaidOut: (LaidOut) -> Unit = {},
 ) {
     val message = state.message
     Headers(message, headerExpanded) { onToggleHeader(message.id) }
@@ -705,7 +705,7 @@ internal fun MessageBodyContent(
         is MessageBody.Html -> {
             val dark = LocalDarkTheme.current
             val darken = darkenMessageBody()
-            val webView = @Composable { html: String, tag: String, m: Modifier, laidOut: (Boolean) -> Unit ->
+            val webView = @Composable { html: String, tag: String, m: Modifier, laidOut: (LaidOut) -> Unit ->
                 SafeWebView(
                     html = html,
                     allowRemote = state.remoteShown,
@@ -717,7 +717,7 @@ internal fun MessageBodyContent(
                     onLaidOut = laidOut,
                 )
             }
-            val document = @Composable { html: String, tag: String, laidOut: (Boolean) -> Unit ->
+            val document = @Composable { html: String, tag: String, laidOut: (LaidOut) -> Unit ->
                 if (dark && !darken) {
                     // Most HTML mail assumes a white page: show it on a light "paper" card in dark mode.
                     Surface(
@@ -1111,14 +1111,17 @@ private fun QuotedPart(
     if (shown) content(quoted)
 }
 
-/** Whether an HTML body's page, and its quote's, have their own height yet (#2225 review), for [MessageBodyContent]. */
-private class BodyLaidOut {
-    var page = false
-    var quote = false
+/**
+ * Whether an HTML body's page, and its quote's, have their own height yet (#2225 review, #2272), for
+ * [MessageBodyContent].
+ */
+internal class BodyLaidOut {
+    var page = LaidOut.PENDING
+    var quote = LaidOut.PENDING
     var quoteOpen = false
 
-    /** The card's: its page's, and its quote's while that's open. */
-    val now: Boolean get() = page && (!quoteOpen || quote)
+    /** The card's: its page's, and its quote's while that's open ([LaidOut.of]). */
+    val now: LaidOut get() = if (quoteOpen) LaidOut.of(page, quote) else page
 }
 
 /** Test tags of the quoted part (#1376). */
