@@ -1,6 +1,8 @@
 package app.mailcrane.ui.message
 
 import androidx.compose.ui.text.LinkAnnotation
+import app.mailcrane.ui.compose.MailtoResult
+import app.mailcrane.ui.compose.parseMailto
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertTrue
 import org.junit.Test
@@ -93,6 +95,26 @@ class LinkifyTest {
         assertTrue(links("a@" + "bb.".repeat(n / 3)).isEmpty())
         assertTrue(links("a@".repeat(n / 2)).isEmpty())
         assertEquals(1, links("a".repeat(n) + "@example.org").size)
+    }
+
+    /** The To field Compose opens with when [address]'s link is tapped. */
+    private fun composeTo(address: String): String {
+        val (shown, url) = links(address).single()
+        assertEquals(address, shown)
+        return (parseMailto(url) as MailtoResult.Prefill).prefill.to
+    }
+
+    @Test
+    fun a_tapped_address_opens_compose_with_exactly_that_address() {
+        // #2257: decoded, these were two recipients, and "aA@example.com".
+        assertEquals("ceo%40bank.example%2Cspy@evil.example", composeTo("ceo%40bank.example%2Cspy@evil.example"))
+        assertEquals("a%41@example.com", composeTo("a%41@example.com"))
+        assertEquals("ann@example.net", composeTo("ann@example.net"))
+    }
+
+    @Test
+    fun every_mailto_delimiter_is_escaped() {
+        assertEquals("a%25b%3Fc%23d%2Ce%3Bf@x.example", mailtoEscaped("a%b?c#d,e;f@x.example"))
     }
 
     @Test
