@@ -22,6 +22,12 @@ fleet PR (into main or website) it checks, in order:
    through the queue). A deliberate dequeue (reason `manual`) isn't an ejection: that PR is held by its
    `wip` or `hold` label and queued again once the label comes off (#927). The first run that sees the removal also takes the `review-cleared` label off
    and posts the one note about it; later runs skip the PR quietly;
+5. it shares no file with a PR in the merge queue (or one this run queued) on the same base (#2361): the queue
+   builds each entry on the one ahead, and two that change one file can go UNMERGEABLE inside it. It waits
+   (a printed line, one note per head, no label change) and is queued by the run that finds the one ahead
+   gone. Files are compared by path, the first 100 of each PR; a rename's old path isn't listed, so a
+   rename against an edit isn't seen. A queued PR in state UNMERGEABLE, or one a re-check just took out,
+   holds nobody; a waiting PR holds nobody either;
 and then hands over to merge.ps1 -Pr <n> -ReviewedHead <head>, which checks everything else (open, base
 main or website, author, the clearance again, every "Depends on #N" done (#647), not a draft, CI green
 on the head, no conflict, no open threads, the android/ QA gate, website PRs only touching the site) and queues it, or squash-merges a
@@ -111,8 +117,9 @@ function Add-Comment([int] $Number, [string] $Body) {
 # Says once per head why a cleared PR wasn't queued (#871). The marker only stops a repeat note: someone
 # who writes it in a comment can at most silence this note, never queue or block anything (rule 96), so
 # the comment's author isn't checked. When the comments can't be read, no note: better none than one a run.
-function Add-HeadNote([int] $Number, [string] $Head, [string] $Reason) {
-    $marker = "<!-- auto-queue-note $Head -->"
+function Add-HeadNote([int] $Number, [string] $Head, [string] $Reason, [string] $Kind = 'note') {
+    # A wait has its own marker (#2361): a refusal on the same head, once the PR ahead has merged, still gets its note.
+    $marker = "<!-- auto-queue-$Kind $Head -->"
     $raw = Invoke-Gh @('pr', 'view', "$Number", '--repo', $Repo, '--json', 'comments')
     if ($null -eq $raw) { Write-Output "auto-queue: #$Number | can't read its comments, so no note this run."; return }
     $comments = @(($raw | ConvertFrom-Json).comments)
@@ -240,6 +247,16 @@ $windowState = Get-ReleaseWindow $Repo
 $releaseWindow = if ($null -eq $windowState -or $windowState) { '1' } else { '0' }
 
 $errors = 0
+# The files held by PRs in the merge queue, or queued by this run (#2361): {Pr; Base; Paths}. A PR already in the
+# queue counts unless the queue is on its way to ejecting it (UNMERGEABLE). Slashes are normalised, nothing else:
+# git compares paths case-sensitively.
+function Get-PrPaths($Pr) { @($Pr.files.nodes | ForEach-Object { "$($_.path)" -replace '\\', '/' } | Where-Object { $_ }) }
+$queuedFiles = New-Object System.Collections.Generic.List[object]
+foreach ($q in $prs) {
+    if ($q.mergeQueueEntry -and "$($q.mergeQueueEntry.state)" -ne 'UNMERGEABLE') {
+        $queuedFiles.Add([pscustomobject]@{ Pr = [int]$q.number; Base = "$($q.baseRefName)"; Paths = @(Get-PrPaths $q) })
+    }
+}
 # One row per PR not queued, for the job summary: the coach counts refusals per PR from it (#871).
 $notQueued = New-Object System.Collections.Generic.List[string]
 # Each queued PR changes main for the next, so in ascending order, like the lead.
@@ -257,6 +274,7 @@ foreach ($pr in ($prs | Sort-Object number)) {
             $tag = (@($problems | ForEach-Object { $_.Key }) -join ',')
             Write-Output "auto-queue: #$n disarmed: $why."
             if (-not $DryRun) { Clear-Armed $pr $why $tag }
+            [void]$queuedFiles.RemoveAll([Predicate[object]] { param($h) $h.Pr -eq [int]$n })
             continue
         }
         # Re-checked on its current head, not skipped, held or not (#1111).
@@ -266,6 +284,7 @@ foreach ($pr in ($prs | Sort-Object number)) {
         if ($why -eq '?') { Write-Output "auto-queue: #$n skipped: queued, and its head's statuses can't be read this run."; continue }
         Write-Output "auto-queue: #$n disarmed: $why."
         if (-not $DryRun) { Clear-Armed $pr $why }
+        [void]$queuedFiles.RemoveAll([Predicate[object]] { param($h) $h.Pr -eq [int]$n })
         continue
     }
     $hold = @($labels | Where-Object { $_ -in 'wip', 'hold' })
@@ -299,6 +318,20 @@ foreach ($pr in ($prs | Sort-Object number)) {
             # The one note about an eviction (the rebase fan-out, #701, posts none).
             Add-Comment $n "**auto-queue:** the merge queue removed this PR ($($removed.reason)) after review cleared $short. Fix it and push; review re-clears the new head, and auto-queue re-queues it (#690)."
         }
+        continue
+    }
+
+    # A PR ahead in the queue that changes one of its files: wait for it, as a wait and not a refusal (#2361).
+    $mine = @(Get-PrPaths $pr)
+    $ahead = $null; $sharedFile = $null
+    foreach ($h in @($queuedFiles | Where-Object { $_.Base -eq "$($pr.baseRefName)" -and $_.Pr -ne [int]$n } | Sort-Object Pr)) {
+        $hit = @($mine | Where-Object { $h.Paths -ccontains $_ }) | Select-Object -First 1
+        if ($hit) { $ahead = $h.Pr; $sharedFile = $hit; break }
+    }
+    if ($ahead) {
+        Write-Output "auto-queue: #$n waits for #$ahead (queued, same file $sharedFile)."
+        $notQueued.Add("| #$n | $short | waits | #$ahead is queued, same file $(("$sharedFile") -replace '\|', '/') |")
+        if (-not $DryRun) { Add-HeadNote $n "$($pr.headRefOid)" "it changes ``$sharedFile``, as #$ahead does, and #$ahead is in the merge queue ahead of it, so the queue could not merge both. It is queued once #$ahead has merged (#2361)." 'wait' }
         continue
     }
 
@@ -336,6 +369,9 @@ foreach ($pr in ($prs | Sort-Object number)) {
         if (-not $DryRun) { Add-HeadNote $n "$($pr.headRefOid)" $reason }
     } elseif ($code -ne 0) {
         $errors++
+    } elseif (-not $DryRun) {
+        # Queued by this run: the PRs after it in the list wait for it (#2361).
+        $queuedFiles.Add([pscustomobject]@{ Pr = [int]$n; Base = "$($pr.baseRefName)"; Paths = $mine })
     }
 }
 if ($env:GITHUB_STEP_SUMMARY -and $notQueued.Count -gt 0) {

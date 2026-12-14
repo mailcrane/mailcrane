@@ -78,7 +78,7 @@ function Write-Status([string] $Sha, [string] $State = 'success', [string] $By =
         Set-Content -Encoding utf8 (Join-Path $dir "status-$Sha.json")
 }
 function New-Node([int] $N, [string[]] $Labels = @('fleet', 'review-cleared'), [string] $Body = "$SR`nNo issue: a fixture", [string] $Base = 'main',
-    $Queue = $null, $Auto = $null, [object[]] $Removed = @(), [bool] $Draft = $false, [string[]] $Files = @('core/src/lib.rs'), [string] $Commit = '', [int[]] $Linked = @(), [string] $Author = 'fleet-account') {
+    $Queue = $null, $Auto = $null, [object[]] $Removed = @(), [bool] $Draft = $false, [string[]] $Files = @("core/src/n$N.rs"), [string] $Commit = '', [int[]] $Linked = @(), [string] $Author = 'fleet-account') {
     @{
         id = "PR_node_$N"; number = $N; baseRefName = $Base; headRefOid = (Head $N); body = $Body; isDraft = $Draft; author = @{ login = $Author }
         labels = @{ nodes = @($Labels | ForEach-Object { @{ name = $_ } }) }
@@ -157,11 +157,21 @@ $nodes = @(
     (New-Node 45 -Auto $armed -Commit $before -Labels @('fleet', 'review-cleared', 'bug')),          # a bug fix: stays in the window
     (New-Node 46 -Auto $armed -Commit $before -Base 'website'),                                      # website: no window
     (New-Node 47 -Auto $armed -Commit $before -Body "Closes #50`n`nSome text`n`nThis fixes #57"),  # two problems: one note naming both
-    (New-Node 48 -Auto $armed -Commit $before -Body "Nothing`nfixes #58" -Author 'renovate')         # Renovate: exempt (GraphQL's login has no app/ prefix)
+    (New-Node 48 -Auto $armed -Commit $before -Body "Nothing`nfixes #58" -Author 'renovate'),        # Renovate: exempt (GraphQL's login has no app/ prefix)
+    # #2361: a cleared PR that shares a file with one in the merge queue waits for it.
+    (New-Node 49 -Queue @{ state = 'QUEUED' } -Files @('ffi/src/sync.rs')),                          # queued
+    (New-Node 50 -Files @('ffi/src/sync.rs', 'x/y.rs')),                                             # same file as #49: waits
+    (New-Node 51 -Files @('other/file.rs')),                                                         # no common file: queued
+    (New-Node 52 -Queue @{ state = 'UNMERGEABLE' } -Files @('unm/a.rs')),                            # on its way out of the queue: holds nobody
+    (New-Node 53 -Files @('unm/a.rs')),                                                              # queued
+    (New-Node 54 -Files @('run/a.rs')),                                                              # queued by this run
+    (New-Node 55 -Files @('run/a.rs')),                                                              # same file as #54, queued in the same run: waits
+    (New-Node 58 -Queue @{ state = 'QUEUED' } -Files @('base/c.rs')),                                # queued on main
+    (New-Node 59 -Base 'website' -Files @('base/c.rs'))                                              # same path, other base: queued
 )
 @{ data = @{ repository = @{ pullRequests = @{ nodes = $nodes } } } } | ConvertTo-Json -Depth 10 |
     Set-Content -Encoding utf8 (Join-Path $dir 'list.json')
-foreach ($n in 1..48) { Write-Pr $n }
+foreach ($n in 1..59) { Write-Pr $n }
 # #36 already has its note (this head, this stray set); #37 has a note for another set on the same head.
 @{ comments = @(@{ body = "**auto-queue:** ...`n`n<!-- auto-queue-disarmed $(Head 36) --><!-- auto-queue-body $(Head 36) stray=#53 -->"; author = @{ login = 'github-actions' } }) } |
     ConvertTo-Json -Depth 4 | Set-Content -Encoding utf8 (Join-Path $dir 'comments-36.json')
@@ -170,9 +180,10 @@ foreach ($n in 1..48) { Write-Pr $n }
 Write-Pr 9 -Ci 'FAILURE'
 Write-Pr 10 -Author 'a-contributor'
 Write-Pr 13 -Base 'website' -Check 'build' -Files @('website/index.html')
+Write-Pr 59 -Base 'website' -Check 'build' -Files @('website/index.html')
 Write-Pr 6 -Body "Closes #50`n`nDepends on #98, #99 and #97"
 Write-Pr 7 -Body "Depends on #98 and depends on other/repo#5`nSelf-review: done (0 findings, 0 fixed)"
-foreach ($n in 1, 4, 5, 6, 7, 8, 9, 10, 11, 13, 16, 17, 19, 20, 21, 22, 23, 26, 30, 31) { Write-Status (Head $n) }
+foreach ($n in 49, 50, 51, 52, 53, 54, 55, 58, 59, 1, 4, 5, 6, 7, 8, 9, 10, 11, 13, 16, 17, 19, 20, 21, 22, 23, 26, 30, 31) { Write-Status (Head $n) }
 'x' | Set-Content (Join-Path $dir "status-fail-$(Head 28)")
 @{ comments = @(@{ body = "**auto-queue:** new head ...`n`n<!-- auto-queue-head-moved $(Head 30) -->"; author = @{ login = 'github-actions' }; createdAt = '2026-11-28T20:20:30Z' }) } |
     ConvertTo-Json -Depth 4 | Set-Content -Encoding utf8 (Join-Path $dir 'comments-30.json')
@@ -208,12 +219,12 @@ try {
     Remove-Item Env:\GITHUB_STEP_SUMMARY
     $summary = if (Test-Path (Join-Path $dir 'summary.md')) { @(Get-Content (Join-Path $dir 'summary.md')) } else { @() }
     $rows = @($summary | Where-Object { $_ -match '^\| #\d+ ' } | ForEach-Object { ($_ -split ' ')[1] })
-    Check (($rows -join ',') -eq '#6,#9,#10,#20') "the job summary names each PR not queued (got '$($rows -join ',')')"
+    Check (($rows -join ',') -eq '#6,#9,#10,#20,#50,#55') "the job summary names each PR not queued (got '$($rows -join ',')')"
     Check (@($summary -match '^\| #20 \| 0000014 \| error \| ').Count -eq 1) "the summary row says error, with the head:`n$($summary -join "`n")"
     $lines = if (Test-Path $changes) { @(Get-Content $changes) } else { @() }
     $merged = @($lines | Where-Object { $_ -match '^pr merge (\d+)' -and $_ -notmatch '--disable-auto' } | ForEach-Object { ($_ -split ' ')[2] })
     Check ($code -eq 0) "exit 0 with refusals and one PR's merge error (got $code):`n$out"
-    Check (($merged -join ',') -eq '1,7,12,13,16,21,30') "only #1, #7, #12, #13, #16, #21 and #30 are queued or merged (got '$($merged -join ',')')"
+    Check (($merged -join ',') -eq '1,7,12,13,16,21,30,51,53,54,59') "only #1, #7, #12, #13, #16, #21, #30, #51, #53, #54 and #59 are queued or merged (got '$($merged -join ',')')"
     Check (($lines -match "^pr merge 1 .*--auto --match-head-commit $(Head 1)").Count -eq 1) 'it queues on the exact head'
     Check (($lines -match "^pr merge 13 .*--squash --match-head-commit $(Head 13)").Count -eq 1) 'a website PR is squash-merged on its head'
     Check ($out -match '#2 skipped: labelled review-cleared, but no mailbot-review/cleared status clears its head') 'the label alone is not enough'
@@ -269,6 +280,15 @@ try {
     Check ($out -match '#14 skipped: labelled review-cleared, but no mailbot-review/cleared status') 'a clearance taken back (newest status failure) is not one'
     Check ($out -match '#15 skipped: labelled review-cleared, but no mailbot-review/cleared status clears its head 000000f' -and ($lines -notmatch '^pr merge 15 ').Count -eq $lines.Count) "an older commit's clearance never counts for a moved head (#743)"
 
+    # #2361: a PR waits for one in the queue, or queued by this run, that changes the same file.
+    Check ($out -match '#50 waits for #49 \(queued, same file ffi/src/sync\.rs\)' -and @($lines -match '^pr merge 50 ').Count -eq 0) "a PR sharing a file with a queued one waits:`n$out"
+    Check (@($lines -match '^pr comment 50 ').Count -eq 1 -and @($lines -match '^(pr edit 50|dequeue id=PR_node_50)').Count -eq 0) 'the waiting PR gets one note and no label change'
+    Check (@($lines -match '^pr merge 51 ').Count -eq 1 -and -not ($out -match '#51 waits')) 'a PR with no common file is queued as before'
+    Check (@($lines -match '^pr merge 53 ').Count -eq 1 -and -not ($out -match '#53 waits')) 'an UNMERGEABLE queue entry holds nobody'
+    Check ($out -match '#55 waits for #54 \(queued, same file run/a\.rs\)' -and @($lines -match '^pr merge 54 ').Count -eq 1 -and @($lines -match '^pr merge 55 ').Count -eq 0) "a PR queued by this run holds a later one:`n$out"
+    Check (@($lines -match '^pr merge 59 ').Count -eq 1) 'a PR on another base never waits'
+    Check ($out -match '#8 skipped: already queued' -and -not ($out -match '#(1|7|12|16|21|30) waits')) 'the other fixtures hold nobody'
+
     # #871: one PR's error is that PR's, not the run's.
     Check ($out -match '::warning title=auto-queue: #20 not queued::error: gh pr merge failed for #20: GraphQL: refusing to allow a GitHub App') "a merge error is a warning with gh's message:`n$out"
     $note20 = @($lines -match '^pr comment 20 ')
@@ -281,15 +301,15 @@ try {
     }
 
     # The next run: #20 and #6 already carry the note for their heads; #9's note is for an older head.
-    foreach ($pair in @(@(20, (Head 20)), @(6, (Head 6)), @(9, ('fffffff' + ('0' * 33))))) {
-        @{ comments = @(@{ body = "**auto-queue:** ...`n`n<!-- auto-queue-note $($pair[1]) -->" }) } | ConvertTo-Json -Depth 4 |
+    foreach ($pair in @(@(20, (Head 20)), @(6, (Head 6)), @(50, (Head 50)),  @(9, ('fffffff' + ('0' * 33))))) {
+        @{ comments = @(@{ body = "**auto-queue:** ...`n`n<!-- auto-queue-$(if ($pair[0] -eq 50) { 'wait' } else { 'note' }) $($pair[1]) -->" }) } | ConvertTo-Json -Depth 4 |
             Set-Content -Encoding utf8 (Join-Path $dir "comments-$($pair[0]).json")
     }
     Remove-Item -LiteralPath $changes -ErrorAction SilentlyContinue
     $out = (& powershell -NoProfile -ExecutionPolicy Bypass -File $script) -join "`n"
     $code = $LASTEXITCODE
     $lines = if (Test-Path $changes) { @(Get-Content $changes) } else { @() }
-    Check ($code -eq 0 -and @($lines -match '^pr comment (20|6) ').Count -eq 0) "no second note for the same head (exit $code):`n$($lines -join "`n")"
+    Check ($code -eq 0 -and @($lines -match '^pr comment (20|6|50) ').Count -eq 0) "no second note for the same head (exit $code):`n$($lines -join "`n")"
     Check (@($lines -match '^pr comment 9 ').Count -eq 1) 'a note for an older head is no note for this one'
 
     # #2195: with the window open, an armed feature PR is disarmed; a bug fix, the website and a failed list call are not.
@@ -330,6 +350,18 @@ try {
     $lines = if (Test-Path $changes) { @(Get-Content $changes) } else { @() }
     Check ($code -eq 0 -and $out -match "auto-queue: rate-limited::GitHub's rate limit stopped merge.ps1 on #1") "a rate-limited merge.ps1 (exit 3) is reported (exit $code):`n$out"
     Check (@($lines | Where-Object { $_ -match '^pr merge' }).Count -eq 0 -and $out -notmatch 'auto-queue: #7 ') "and no later PR is tried that run (changes: $($lines -join ' | '))"
+
+    # #2361: a dry run prints the wait and changes nothing; once #49 has merged the next run queues #50.
+    $two = @((New-Node 49 -Queue @{ state = 'QUEUED' } -Files @('ffi/src/sync.rs')), (New-Node 50 -Files @('ffi/src/sync.rs', 'x/y.rs')))
+    @{ data = @{ repository = @{ pullRequests = @{ nodes = $two } } } } | ConvertTo-Json -Depth 10 | Set-Content -Encoding utf8 (Join-Path $dir 'list.json')
+    Remove-Item -LiteralPath $changes -ErrorAction SilentlyContinue
+    $out = (& powershell -NoProfile -ExecutionPolicy Bypass -File $script -DryRun) -join "`n"
+    Check (-not (Test-Path $changes) -and $out -match '#50 waits for #49 \(queued, same file ffi/src/sync\.rs\)') "a dry run prints the wait and changes nothing:`n$out"
+    $one = @((New-Node 50 -Files @('ffi/src/sync.rs', 'x/y.rs')))
+    @{ data = @{ repository = @{ pullRequests = @{ nodes = $one } } } } | ConvertTo-Json -Depth 10 | Set-Content -Encoding utf8 (Join-Path $dir 'list.json')
+    $out = (& powershell -NoProfile -ExecutionPolicy Bypass -File $script) -join "`n"
+    $lines = if (Test-Path $changes) { @(Get-Content $changes) } else { @() }
+    Check (@($lines -match '^pr merge 50 ').Count -eq 1 -and -not ($out -match 'waits')) "with #49 gone, #50 is queued on the next run:`n$out"
 } finally {
     Remove-Item Env:\AUTO_QUEUE_GH, Env:\MERGE_PS1_GH, Env:\MERGE_FLEET_ACCOUNT, Env:\FAKE_DIR -ErrorAction SilentlyContinue
     Remove-Item -Recurse -Force -LiteralPath $dir -ErrorAction SilentlyContinue
