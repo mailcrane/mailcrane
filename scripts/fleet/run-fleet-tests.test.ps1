@@ -104,6 +104,90 @@ a step 2") "a blank line in a test's output is kept:`n$($r.Out)"
     $r = Invoke-Runner $d 300 15
     Check ($r.Code -eq 1 -and $r.Out -match "f-hang.test.ps1 stopped at the run's 15 s deadline" -and $r.Out -match "g-later.test.ps1 didn't run: the run's 15 s deadline") "the deadline cuts the limit, says so, and names what didn't run:`n$($r.Out)"
 
+    # Limits, per-file limits, progress and heartbeat (#2248). The slow cases run side by side (each is its own
+    # runner process), so together they cost the longest one, not the sum.
+    function Start-Async([string] $Name, [string] $Dir, [string[]] $Extra, [string] $Progress = '') {
+        $log = Join-Path $root "$Name.async.log"
+        $err = Join-Path $root "$Name.async.err"
+        $old = $env:FLEET_PROGRESS_FILE
+        if ($Progress) { $env:FLEET_PROGRESS_FILE = $Progress } else { Remove-Item Env:\FLEET_PROGRESS_FILE -ErrorAction SilentlyContinue }
+        try {
+            $clock = [Diagnostics.Stopwatch]::StartNew()
+            $args2 = @('-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', "`"$runner`"", '-Dir', "`"$Dir`"") + $Extra
+            $proc = Start-Process powershell -ArgumentList $args2 -RedirectStandardOutput $log -RedirectStandardError $err -WindowStyle Hidden -PassThru
+            $null = $proc.Handle
+        } finally {
+            if ($null -ne $old) { $env:FLEET_PROGRESS_FILE = $old } else { Remove-Item Env:\FLEET_PROGRESS_FILE -ErrorAction SilentlyContinue }
+        }
+        [pscustomobject]@{ Proc = $proc; Log = $log; Err = $err; Clock = $clock; Seconds = 0.0 }
+    }
+    function Wait-Async($Run) {
+        $null = $Run.Proc.WaitForExit(240000)
+        $Run.Seconds = $Run.Clock.Elapsed.TotalSeconds
+        $text = ''
+        foreach ($f in $Run.Log, $Run.Err) { if (Test-Path -LiteralPath $f) { $text += [IO.File]::ReadAllText($f) } }
+        [pscustomobject]@{ Code = $Run.Proc.ExitCode; Out = $text; Seconds = $Run.Seconds }
+    }
+    $hangFor = { param($n) "Start-Sleep -Seconds $n`nexit 0`n" }
+    # A: the per-file limit (20 s) names the hang within 20 s plus slack, and the next file still runs.
+    $dA = New-Fakes 'limit' @{ 'a-hang.test.ps1' = (& $hangFor 600); 'b-next.test.ps1' = "Write-Host 'b ran after the limit'`nexit 0`n" }
+    $dA1 = New-Fakes 'limit-only' @{ 'a-hang.test.ps1' = (& $hangFor 600) }
+    # B: a time file's timeoutSeconds 40 allows a 30 s file under a 20 s default, and ends a 60 s one at 40 s.
+    $dB1 = New-Fakes 'own-pass' @{ 'x.test.ps1' = (& $hangFor 30); 'test-times.d/x.test.ps1.json' = '{ "seconds": 30, "timeoutSeconds": 40 }' }
+    $dB2 = New-Fakes 'own-fail' @{ 'y.test.ps1' = (& $hangFor 60); 'test-times.d/y.test.ps1.json' = '{ "seconds": 30, "timeoutSeconds": 40 }' }
+    # C: an invalid timeoutSeconds means the default (5 s here), so a 12 s file is cut at 5 s.
+    $invalid = [ordered]@{ 'zero' = '0'; 'negative' = '-3'; 'string' = '"40"'; 'null' = 'null'; 'bool' = 'true' }
+    $filesC = @{}
+    foreach ($k in $invalid.Keys) {
+        $filesC["$k.test.ps1"] = (& $hangFor 12)
+        $filesC["test-times.d/$k.test.ps1.json"] = "{ `"seconds`": 12, `"timeoutSeconds`": $($invalid[$k]) }"
+    }
+    $dC = New-Fakes 'invalid' $filesC
+    # D: progress file and heartbeat, with the intervals shortened (-TickSeconds 2, -HeartbeatSeconds 3).
+    $dD = New-Fakes 'progress' @{
+        'a-ok.test.ps1' = "Write-Host 'noisy output line'`n" + (& $hangFor 7)
+        'b-bad.test.ps1' = "Write-Host 'b fails'`nexit 1`n"
+        'c-hang.test.ps1' = (& $hangFor 600)
+    }
+    $dD2 = New-Fakes 'progress-off' @{ 'a-ok.test.ps1' = (& $hangFor 7) }
+    $dD3 = New-Fakes 'progress-bad' @{ 'a-ok.test.ps1' = "exit 0`n"; 'b-ok.test.ps1' = "exit 0`n" }
+    $progD = Join-Path $root 'progress-D.log'
+    $progOff = Join-Path $root 'progress-off.log'
+    $runA = Start-Async 'A' $dA @('-TimeoutSeconds', '20')
+    $runA1 = Start-Async 'A1' $dA1 @('-TimeoutSeconds', '20')
+    $runB1 = Start-Async 'B1' $dB1 @('-TimeoutSeconds', '20')
+    $runB2 = Start-Async 'B2' $dB2 @('-TimeoutSeconds', '20')
+    $runC = Start-Async 'C' $dC @('-TimeoutSeconds', '5')
+    $runD = Start-Async 'D' $dD @('-TimeoutSeconds', '9', '-TickSeconds', '2', '-HeartbeatSeconds', '3') $progD
+    $runD2 = Start-Async 'D2' $dD2 @('-TimeoutSeconds', '30') $null
+    $runD3 = Start-Async 'D3' $dD3 @('-TimeoutSeconds', '30') (Join-Path $root 'no-such-folder\progress.log')
+    $rA = Wait-Async $runA; $rA1 = Wait-Async $runA1; $rB1 = Wait-Async $runB1; $rB2 = Wait-Async $runB2
+    $rC = Wait-Async $runC; $rD = Wait-Async $runD; $rD2 = Wait-Async $runD2; $rD3 = Wait-Async $runD3
+
+    Check ($rA.Code -eq 1 -and $rA.Out -match 'a-hang\.test\.ps1 timed out after 20 s' -and $rA.Out -match 'b ran after the limit' -and $rA.Out -match 'failed: a-hang\.test\.ps1') "a file over the limit is named, the next runs, the run exits 1 (exit $($rA.Code)):`n$($rA.Out)"
+    Check ($rA1.Out -match 'timed out after 20 s' -and $rA1.Seconds -lt 45) "the hang is named within 20 s plus slack for the runner's start (took $([math]::Round($rA1.Seconds)) s)"
+    Check ($rB1.Code -eq 0 -and $rB1.Out -notmatch 'timed out') "a file with timeoutSeconds 40 may run 30 s under a 20 s default (exit $($rB1.Code)):`n$($rB1.Out)"
+    Check ($rB2.Code -eq 1 -and $rB2.Out -match 'y\.test\.ps1 timed out after 40 s') "a file with timeoutSeconds 40 that sleeps 60 s fails at 40 s (exit $($rB2.Code)):`n$($rB2.Out)"
+    foreach ($k in $invalid.Keys) {
+        Check ($rC.Out -match "$k\.test\.ps1 timed out after 5 s") "an invalid timeoutSeconds ($k) means the default limit:`n$($rC.Out)"
+    }
+    # Progress: start and end per file in order, ticks for the file that ran past 2 s, the same words for pass, fail, timeout.
+    $prog = if (Test-Path -LiteralPath $progD) { @(Get-Content -LiteralPath $progD) } else { @() }
+    $kinds = @($prog | ForEach-Object { ($_ -split ' ')[0] })
+    $startEnd = @($prog | Where-Object { $_ -match '^(start|end) ' } | ForEach-Object { (($_ -split ' ')[0..1]) -join ' ' })
+    Check (($startEnd -join '|') -ceq 'start a-ok.test.ps1|end a-ok.test.ps1|start b-bad.test.ps1|end b-bad.test.ps1|start c-hang.test.ps1|end c-hang.test.ps1') "the progress file holds a start and an end per file, in order:`n$($prog -join "`n")"
+    Check (@($prog | Where-Object { $_ -match '^end a-ok\.test\.ps1 \d+ s ok$' }).Count -eq 1 -and @($prog | Where-Object { $_ -match '^end b-bad\.test\.ps1 \d+ s failed$' }).Count -eq 1 -and @($prog | Where-Object { $_ -match '^end c-hang\.test\.ps1 \d+ s timeout$' }).Count -eq 1) "end lines say ok, failed and timeout the same way:`n$($prog -join "`n")"
+    Check (@($prog | Where-Object { $_ -match '^tick a-ok\.test\.ps1 \d+ s$' }).Count -ge 2 -and @($prog | Where-Object { $_ -match '^tick b-bad' }).Count -eq 0) "tick lines appear for a file that runs over the interval only:`n$($prog -join "`n")"
+    Check (($prog -join "`n") -notmatch 'noisy output line' -and $kinds.Count -gt 0 -and @($prog | Where-Object { $_ -notmatch '^(start|tick|end) \S+ \d+ s( (ok|failed|timeout))?$' }).Count -eq 0) "the progress file holds only the runner's lines:`n$($prog -join "`n")"
+    # The console heartbeat: a line from 3 s on, not before; each file named.
+    Check ($rD.Out -match '(?m)^\.\. a-ok\.test\.ps1 still running, [3-4] s$' -and $rD.Out -match '(?m)^\.\. c-hang\.test\.ps1 still running, 3 s$' -and $rD.Out -notmatch '(?m)^\.\. b-bad') "the heartbeat prints at the interval, for the file that runs, and not for a quick one:`n$($rD.Out)"
+    Check ($rD.Out -notmatch '(?m)^\.\. \S+ still running, [0-2] s$') "no heartbeat line before the first interval:`n$($rD.Out)"
+    # Defaults: with FLEET_PROGRESS_FILE unset nothing is written and a 7 s file prints no heartbeat (60 s default).
+    Check ($rD2.Code -eq 0 -and $rD2.Out -notmatch 'still running' -and -not (Test-Path -LiteralPath $progOff)) "with no progress file set, nothing is written and the default heartbeat is 60 s (exit $($rD2.Code)):`n$($rD2.Out)"
+    # An unwritable progress path warns once, and the run still passes.
+    $badWarns = @([regex]::Matches($rD3.Out, "(?m)^::warning title=Fleet script tests::can't write the progress file"))
+    Check ($rD3.Code -eq 0 -and $badWarns.Count -eq 1 -and $rD3.Out -match '2 fleet test scripts passed') "an unwritable progress file warns once and never fails the run (exit $($rD3.Code), $($badWarns.Count) warnings):`n$($rD3.Out)"
+
     # A test that leaves a process holding its output open: the read doesn't throw, and the run goes on to its
     # summary (#1139 review). The leftover is stopped when the test ends and named in a warning (#1668), even
     # once its parent is gone: a leftover that holds the job's output open keeps the step from ending.

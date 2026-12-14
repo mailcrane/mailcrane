@@ -6,7 +6,7 @@ Runs the fleet script tests, each in its own process with a time limit (#1128), 
 Every `*.test.ps1` and `test-*.ps1` in -Dir runs as its own Windows PowerShell (powershell.exe) process,
 one after another, in name order. Each prints "== <name>" first, then its own output (stdout and stderr
 together, in order) as it's written (#1668), so a run cut off mid-test still shows what that test printed.
-A test still running after -TimeoutSeconds (default 300) is killed with everything it started, reported as
+A test still running after -TimeoutSeconds (default 240, or its own "timeoutSeconds" in its time file, #2248) is killed with everything it started, reported as
 "::error title=Fleet script tests::<name> timed out after <n> s", counted as failed, and the next test
 runs. Each test runs in a job object of its own (#1668): when it ends, any process it left behind is
 stopped and named in a warning, and a run stopped from outside takes its running test down with it.
@@ -27,6 +27,11 @@ time file for a test that isn't there is ignored. With no usable time file at al
 -DefaultSeconds (60), with one warning. The split is the same on every runner. A shard runs its files in name
 order. Each file's own elapsed seconds are printed after its output ("-- <name> <n> s"), so the time files can
 be refreshed from any run's log. -PlanOnly prints every shard's planned size and files, runs nothing and exits 0.
+
+Progress (#2248): every -HeartbeatSeconds (60) of a running test the console gets ".. <name> still running, <n> s".
+When $env:FLEET_PROGRESS_FILE is set, one line per event is appended to it and flushed: "start <name> <elapsed s>",
+"tick <name> <n> s" every -TickSeconds (30), and "end <name> <n> s <ok|failed|timeout>". ci.yml uploads it as an
+artifact with if: always(), so a cancelled job still leaves it. If the runner VM itself stops, nothing here can help.
 
 Exit code: 0 when every test passed, 1 when any failed, timed out or didn't run (or none was found), with
 the final "::error title=Fleet script tests::failed: <names>" line.
@@ -61,7 +66,7 @@ Prints each shard's planned seconds and files.
 param(
     # Default: this script's folder (set below: Windows PowerShell leaves $PSScriptRoot empty in a param default).
     [string] $Dir = '',
-    [int] $TimeoutSeconds = 300,
+    [int] $TimeoutSeconds = 240,
     [int] $DeadlineSeconds = 780,
     [int] $Shard = 1,
     [int] $Shards = 1,
@@ -77,7 +82,11 @@ param(
     # them gets a ::warning to update its time file; a shard whose tests took over -ShardErrorSeconds in all is an ::error.
     [double] $DriftFactor = 2,
     [int] $DriftMinSeconds = 20,
-    [int] $ShardErrorSeconds = 600
+    [int] $ShardErrorSeconds = 600,
+    # Progress (#2248): a "still running" line on the console every -HeartbeatSeconds, and, when $env:FLEET_PROGRESS_FILE
+    # is set, a flushed line per start, end and every -TickSeconds of a running test, so a hang leaves a trace.
+    [int] $HeartbeatSeconds = 60,
+    [int] $TickSeconds = 30
 )
 $ErrorActionPreference = 'Stop'
 if (-not $Dir) { $Dir = $PSScriptRoot }
@@ -107,6 +116,7 @@ if (Test-Path -LiteralPath $TimesDir -PathType Container) {
     foreach ($tf in @(Get-ChildItem -LiteralPath $TimesDir -File -Filter '*.json')) { [void]$timeFiles.Add($tf.Name) }
 }
 $times = New-Object 'Collections.Generic.Dictionary[string,double]' ([StringComparer]::Ordinal)
+$timeouts = New-Object 'Collections.Generic.Dictionary[string,double]' ([StringComparer]::Ordinal)
 foreach ($f in $all) {
     $name = "$($f.Name).json"
     if (-not $timeFiles.Contains($name)) { continue }
@@ -116,6 +126,15 @@ foreach ($f in $all) {
         if ($null -eq $text -or $text.TrimStart([char]0xFEFF, ' ', "`t", "`r", "`n") -notmatch '^\{') { continue }
         $json = ConvertFrom-Json -InputObject $text
         if ($json -isnot [Management.Automation.PSCustomObject]) { continue }
+        # A per-file limit (#2248): a positive finite "timeoutSeconds"; anything else means the -TimeoutSeconds default.
+        $tp = $json.PSObject.Properties['timeoutSeconds']
+        if ($null -ne $tp) {
+            $tv = $tp.Value
+            if (($tv -is [int] -or $tv -is [long] -or $tv -is [double] -or $tv -is [decimal]) -and $tv -gt 0 -and
+                -not [double]::IsInfinity([double]$tv) -and -not [double]::IsNaN([double]$tv)) {
+                $timeouts[$f.Name] = [double]$tv
+            }
+        }
         $prop = $json.PSObject.Properties['seconds']
         if ($null -eq $prop) { continue }
         $v = $prop.Value
@@ -352,6 +371,19 @@ function Write-NewOutput($Output, [switch] $Final) {
         $Output.Pending = ''
     }
 }
+# The progress file (#2248): one flushed line per event, so a run whose console stream is lost still shows where it
+# stopped. Only this script's own lines, never a test's output. An unwritable path warns once and is dropped: the
+# run never fails because of its own bookkeeping.
+$progressFile = $env:FLEET_PROGRESS_FILE
+function Write-Progress-Line([string] $Line) {
+    if (-not $script:progressFile) { return }
+    try {
+        [IO.File]::AppendAllText($script:progressFile, "$Line`n", (New-Object Text.UTF8Encoding $false))
+    } catch {
+        Write-Host "::warning title=Fleet script tests::can't write the progress file $($script:progressFile): $($_.Exception.Message)"
+        $script:progressFile = $null
+    }
+}
 $clock = [Diagnostics.Stopwatch]::StartNew()
 $failed = @()
 $ranSeconds = 0.0
@@ -364,7 +396,8 @@ foreach ($t in $tests) {
         $failed += $t.Name
         continue
     }
-    $limit = [math]::Min($TimeoutSeconds, $left)
+    $ownLimit = if ($timeouts.ContainsKey($t.Name)) { $timeouts[$t.Name] } else { $TimeoutSeconds }
+    $limit = [math]::Min($ownLimit, $left)
     # A % in a path would be expanded by cmd even in quotes: such a test is refused by name, never run wrongly.
     if ($t.FullName.Contains('%')) {
         Write-Host "::error title=Fleet script tests::$($t.Name) can't run: its path has a '%'"
@@ -373,6 +406,7 @@ foreach ($t in $tests) {
     }
     $out = [IO.Path]::GetTempFileName()
     $output = $null
+    $timedOut = $false
     $p = $null
     try {
         # Its own process, so a hang can be ended without ending this one. Through cmd, so stdout and stderr
@@ -384,7 +418,19 @@ foreach ($t in $tests) {
             (Get-Location -PSProvider FileSystem).ProviderPath)
         $watch = [Diagnostics.Stopwatch]::StartNew()
         $timedOut = $false
+        $nextBeat = $HeartbeatSeconds
+        $nextTick = $TickSeconds
+        Write-Progress-Line "start $($t.Name) $([math]::Round($clock.Elapsed.TotalSeconds)) s"
         while (-not $p.WaitForExit(500)) {
+            $el = $watch.Elapsed.TotalSeconds
+            if ($TickSeconds -gt 0 -and $el -ge $nextTick) {
+                Write-Progress-Line "tick $($t.Name) $([math]::Round($el)) s"
+                $nextTick += $TickSeconds
+            }
+            if ($HeartbeatSeconds -gt 0 -and $el -ge $nextBeat) {
+                Write-Host ".. $($t.Name) still running, $([math]::Round($el)) s"
+                $nextBeat += $HeartbeatSeconds
+            }
             if (-not $output) { $output = Open-Output $out }
             if ($output) { Write-NewOutput $output }
             if ($watch.Elapsed.TotalSeconds -ge $limit) {
@@ -416,7 +462,7 @@ foreach ($t in $tests) {
         if ($output.Failed) {
             Write-Host "::error title=Fleet script tests::$($t.Name)'s output couldn't be read"
             $failed += $t.Name
-        } elseif ($timedOut -and $limit -lt $TimeoutSeconds) {
+        } elseif ($timedOut -and $limit -lt $ownLimit) {
             # Cut short by the run's deadline, not by its own limit: not necessarily this test's fault.
             Write-Host "::error title=Fleet script tests::$($t.Name) stopped at the run's $DeadlineSeconds s deadline (after $limit s)"
             $failed += $t.Name
@@ -433,6 +479,8 @@ foreach ($t in $tests) {
     } finally {
         if ($watch) {
             $secs = $watch.Elapsed.TotalSeconds
+            $state = if ($timedOut) { 'timeout' } elseif ($failed -contains $t.Name) { 'failed' } else { 'ok' }
+            Write-Progress-Line "end $($t.Name) $([math]::Round($secs)) s $state"
             $ranSeconds += $secs
             Write-Host "-- $($t.Name) $([math]::Round($secs)) s"
             # Drift (#2212): a test with a recorded time that now takes much longer. A test with no entry has
