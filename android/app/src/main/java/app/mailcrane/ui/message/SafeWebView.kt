@@ -171,8 +171,13 @@ fun SafeWebView(
             }
         // Whether the page loaded last is drawn. Read by [onHeight], so kept beside [lastHeight] rather than per load.
         val pageDrawn = remember(html, width, fontScale) { mutableStateOf(false) }
+        // Whether this load's page shows: its first frame is on screen (#2272), and a layout of it since then has a
+        // height ([shownHeight], #2272 review), so a card isn't seen at its header's height alone.
+        var committed by remember(html, width, fontScale, pageLoad) { mutableStateOf(false) }
+        var shownHeight by remember(html, width, fontScale, pageLoad) { mutableStateOf(false) }
         val onHeight by rememberUpdatedState { px: Int ->
             laidOut.intValue = px
+            if (committed && px > 0) shownHeight = true
             // A height under the placeholder is a page still loading: not saved, so a card scrolled away before its
             // page is drawn comes back at its whole height, not that partial one (#1612 self-review).
             if (px >= placeholder.intValue) {
@@ -191,15 +196,15 @@ fun SafeWebView(
         // If its page isn't drawn within [MessageWebView.DRAW_MAX_MS] of this load being composed, it's timed out
         // (#2225 review, #2272): the cards below it no longer wait for it, so a page never drawn doesn't hold them
         // unseen (unread, their images held) for ever, though they then count as seen at places it may still push them
-        // down from. It doesn't count as seen itself until its page shows ([committed]: its first frame is on screen),
-        // then laid out as a drawn page is, once settled: a drawn page is only told once every subresource has loaded,
+        // down from. It doesn't count as seen itself until its page shows ([committed]: its first frame is on screen,
+        // and a layout since then has a height, [shownHeight]), then laid out [MessageWebView.SETTLE_MS] after that
+        // height, as a drawn page is once settled: a drawn page is only told once every subresource has loaded,
         // so a page whose text shows but whose remote images load slowly shows. A height alone isn't its page showing
         // (#2272 self-review): a view loading new HTML still has the old page's, and a page can lay out at a pixel and
         // never paint. A page that never shows stays timed out: a sender controls whether its page ever draws, and the
         // card's header alone isn't the message seen.
         val firstPageLoad = remember(html, width, fontScale) { pageLoad }
         var drawn by remember(html, width, fontScale, pageLoad) { mutableStateOf(false) }
-        var committed by remember(html, width, fontScale, pageLoad) { mutableStateOf(false) }
         var laidOutPage by remember(html, width, fontScale, pageLoad) {
             mutableStateOf(
                 if (
@@ -214,8 +219,8 @@ fun SafeWebView(
                 },
             )
         }
-        LaunchedEffect(html, width, fontScale, pageLoad, drawn, committed, settling, laidOutPage) {
-            val shows = drawn || (committed && laidOutPage == LaidOut.TIMED_OUT)
+        LaunchedEffect(html, width, fontScale, pageLoad, drawn, shownHeight, settling, laidOutPage) {
+            val shows = drawn || (shownHeight && laidOutPage == LaidOut.TIMED_OUT)
             if (laidOutPage == LaidOut.DONE || !shows || settling) return@LaunchedEffect
             delay(MessageWebView.SETTLE_MS)
             laidOutPage = LaidOut.DONE

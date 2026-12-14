@@ -479,9 +479,16 @@ class ContentHeightTest {
 
         page(DRAWN_PX)
         assertEquals("a height alone isn't the page shown", LaidOut.TIMED_OUT, laidOut.last())
-        // Its text shows, though its page still isn't drawn (a slow remote image): laid out once that has settled, so
-        // the list has its height first (#2272 self-review).
         committed()
+        timePasses(MessageWebView.SETTLE_MS)
+        assertEquals(
+            "a frame with no height since isn't the page shown (#2272 review)",
+            LaidOut.TIMED_OUT,
+            laidOut.last(),
+        )
+        // Its text shows, though its page still isn't drawn (a slow remote image): laid out once that height has
+        // settled, so the list has it first (#2272 self-review).
+        page(DRAWN_PX + 1)
         assertEquals("not before the list has its height", LaidOut.TIMED_OUT, laidOut.last())
         timePasses(MessageWebView.SETTLE_MS)
         assertEquals("shown", LaidOut.DONE, laidOut.last())
@@ -516,8 +523,8 @@ class ContentHeightTest {
         val laidOut = mutableListOf<LaidOut>()
         compose.setContent { LazyColumn { item { body(onLaidOut = { laidOut += it }) } } }
         compose.waitForIdle()
-        page(3_000)
         committed()
+        page(3_000)
         assertEquals("shown, but not drawn", LaidOut.PENDING, laidOut.last())
         timePasses(MessageWebView.DRAW_MAX_MS)
         timePasses(MessageWebView.SETTLE_MS)
