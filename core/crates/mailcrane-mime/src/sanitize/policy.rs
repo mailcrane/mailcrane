@@ -217,7 +217,6 @@ pub(super) const CSS_PROPERTIES: &[&str] = &[
     "max-width",
     "min-height",
     "max-height",
-    "list-style-type",
     "table-layout",
 ];
 
@@ -253,6 +252,26 @@ pub(super) const KEYWORD_CSS_PROPERTIES: &[(&str, &[&str])] = &[
         &["normal", "break-all", "keep-all", "break-word"],
     ),
     ("overflow-wrap", &["normal", "break-word", "anywhere"]),
+    // Keywords only (#2267): a string here is drawn as each item's marker,
+    // text no text node holds, so the link-text check (#976) never reads it.
+    (
+        "list-style-type",
+        &[
+            "none",
+            "disc",
+            "circle",
+            "square",
+            "decimal",
+            "decimal-leading-zero",
+            "lower-alpha",
+            "upper-alpha",
+            "lower-latin",
+            "upper-latin",
+            "lower-roman",
+            "upper-roman",
+            "lower-greek",
+        ],
+    ),
 ];
 
 /// `background` (the shorthand) is kept only when its value is a single
@@ -328,3 +347,118 @@ pub(super) const REACH_FONT_PX: f32 = 96.0;
 /// the reach cap only (#1123): `vw`, `vh` and the other viewport units are
 /// converted at this size.
 pub(super) const REACH_VIEWPORT_PX: f32 = 1280.0;
+
+#[cfg(test)]
+mod tests {
+    use super::{COLOUR_ONLY_CSS_PROPERTIES, CSS_PROPERTIES, KEYWORD_CSS_PROPERTIES};
+
+    /// Allowed properties that keep a quoted string, each with why it can't be
+    /// drawn as text (#2267).
+    const KEEPS_A_STRING: &[(&str, &str)] = &[
+        ("font-family", "a font name, never drawn"),
+        ("font", "its string is the font name, never drawn"),
+    ];
+
+    /// Allowed properties whose CSS grammar takes no string at all: a browser
+    /// drops the whole declaration, so a kept string draws nothing (#2267).
+    /// One that can draw a string (`list-style-type`, `text-overflow`,
+    /// `content`, `quotes`) takes keywords only, or isn't allowed.
+    const NO_STRING_IN_GRAMMAR: &[&str] = &[
+        "color",
+        "background-color",
+        "font-size",
+        "font-style",
+        "font-variant",
+        "font-weight",
+        "line-height",
+        "text-align",
+        "text-decoration",
+        "text-indent",
+        "text-transform",
+        "letter-spacing",
+        "word-spacing",
+        "white-space",
+        "vertical-align",
+        "direction",
+        "margin",
+        "margin-top",
+        "margin-right",
+        "margin-bottom",
+        "margin-left",
+        "padding",
+        "padding-top",
+        "padding-right",
+        "padding-bottom",
+        "padding-left",
+        "border",
+        "border-top",
+        "border-right",
+        "border-bottom",
+        "border-left",
+        "border-color",
+        "border-style",
+        "border-width",
+        "border-radius",
+        "border-collapse",
+        "border-spacing",
+        "width",
+        "height",
+        "min-width",
+        "max-width",
+        "min-height",
+        "max-height",
+        "table-layout",
+    ];
+
+    /// #2267's guard: an allowed property that keeps a quoted string must be
+    /// one that can't draw it. Allowing a new one fails this until someone
+    /// decides which it is.
+    #[test]
+    fn no_allowed_property_draws_a_string() {
+        let keyword_props = KEYWORD_CSS_PROPERTIES.iter().map(|(p, _)| *p);
+        let all: Vec<&str> = CSS_PROPERTIES
+            .iter()
+            .copied()
+            .chain(keyword_props)
+            .chain(COLOUR_ONLY_CSS_PROPERTIES.iter().copied())
+            .collect();
+        for property in &all {
+            for value in ["\"abc\"", "'abc'", "\"abc\" !important"] {
+                let kept =
+                    !super::super::filter_style(&format!("{property}:{value}"), false).is_empty();
+                let listed = KEEPS_A_STRING.iter().any(|(p, _)| p == property)
+                    || NO_STRING_IN_GRAMMAR.contains(property);
+                assert!(
+                    !kept || listed,
+                    "{property}:{value} is kept: can it draw the string? Keywords only, or list it here"
+                );
+            }
+        }
+        // No stale entries: each listed property is still allowed.
+        let listed = KEEPS_A_STRING
+            .iter()
+            .map(|(p, _)| p)
+            .chain(NO_STRING_IN_GRAMMAR.iter());
+        for property in listed {
+            assert!(all.contains(property), "{property} is no longer allowed");
+        }
+        // The ones that draw a string are dropped with it.
+        for declaration in [
+            "list-style-type:\"abc\"",
+            "list-style:\"abc\"",
+            "list-style-image:\"abc\"",
+            "content:\"abc\"",
+            "quotes:\"abc\" \"abc\"",
+            "text-overflow:\"abc\"",
+            "counter-reset:x",
+            "counter-increment:x",
+            "counter-set:x",
+        ] {
+            assert_eq!(
+                super::super::filter_style(declaration, false),
+                "",
+                "{declaration}"
+            );
+        }
+    }
+}

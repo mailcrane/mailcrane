@@ -1227,6 +1227,135 @@ fn a_tracker_hidden_or_shrunk_with_important_is_still_removed() {
     }
 }
 
+// #2267: a `list-style-type` string is drawn as each item's marker, text that
+// no text node holds, so the link-text check (#976) never reads it.
+
+#[test]
+fn list_style_type_with_a_string_is_dropped() {
+    let out = run(
+        "<ul style=\"list-style-type:'https://example.com/login'\"><li>x</li></ul>",
+        false,
+    );
+    assert!(!out.html.contains("list-style"), "{}", out.html);
+    assert!(!out.html.contains("example.com"), "{}", out.html);
+    for html in [
+        "<ul style='list-style-type:\"https://example.com/login\"'><li>x</li></ul>",
+        "<ul style=\"list-style-type:&quot;https://example.com/login&quot;\"><li>x</li></ul>",
+        "<ul style=\"list-style-type:\\22 https://example.com/login\\22\"><li>x</li></ul>",
+        "<ul style=\"list-style-type:symbols(cyclic 'https://example.com/login')\"><li>x</li></ul>",
+        "<ul style=\"list-style-type:'https://example.com/login' !important\"><li>x</li></ul>",
+        "<ul style=\"list-style-type:disc 'https://example.com/login'\"><li>x</li></ul>",
+        "<ul style=\"list-style-type:examplecom\"><li>x</li></ul>",
+        "<ul style=\"list-style-type:inherit\"><li>x</li></ul>",
+        // The shorthand and the image stay off the allow-list.
+        "<ul style=\"list-style:'https://example.com/login'\"><li>x</li></ul>",
+        "<ul style=\"list-style:disc\"><li>x</li></ul>",
+        "<ul style=\"list-style-image:'https://example.com/login'\"><li>x</li></ul>",
+    ] {
+        let out = run(html, false);
+        assert!(!out.html.contains("list-style"), "{html}: {}", out.html);
+        assert!(!out.html.contains("example"), "{html}: {}", out.html);
+    }
+}
+
+#[test]
+fn list_style_type_keeps_a_keyword_and_drops_a_later_string() {
+    let out = run(
+        "<ul style=\"list-style-type:disc;list-style-type:'https://example.com/login'\"><li>x</li></ul>",
+        false,
+    );
+    assert!(
+        out.html.contains("style=\"list-style-type:disc\""),
+        "{}",
+        out.html
+    );
+    assert!(!out.html.contains("example.com"), "{}", out.html);
+    // On a list item, or anything made one, the marker string still goes.
+    for element in ["li", "span"] {
+        let out = run(
+            &format!(
+                "<ul><{element} style=\"display:list-item;list-style-type:'https://example.com/login'\">x</{element}></ul>"
+            ),
+            false,
+        );
+        assert!(
+            out.html.contains("style=\"display:list-item\""),
+            "{element}: {}",
+            out.html
+        );
+        assert!(!out.html.contains("example.com"), "{element}: {}", out.html);
+    }
+}
+
+#[test]
+fn list_style_type_keywords_are_kept() {
+    for keyword in [
+        "none",
+        "disc",
+        "circle",
+        "square",
+        "decimal",
+        "decimal-leading-zero",
+        "lower-alpha",
+        "upper-alpha",
+        "lower-latin",
+        "upper-latin",
+        "lower-roman",
+        "upper-roman",
+        "lower-greek",
+    ] {
+        let out = style_kept(&format!("list-style-type:{keyword}"));
+        assert!(
+            out.contains(&format!("style=\"list-style-type:{keyword}\"")),
+            "{keyword}: {out}"
+        );
+        let out = style_kept(&format!("list-style-type: {keyword} !important"));
+        assert!(
+            out.contains(&format!("style=\"list-style-type:{keyword} !important\"")),
+            "{keyword} !important: {out}"
+        );
+    }
+    // Case and spaces are ignored; the name is written lowercase, the value as given.
+    let out = style_kept("LIST-STYLE-TYPE:Disc !important");
+    assert!(
+        out.contains("style=\"list-style-type:Disc !important\""),
+        "{out}"
+    );
+    let out = style_kept("list-style-type : UPPER-ROMAN ");
+    assert!(
+        out.contains("style=\"list-style-type:UPPER-ROMAN\""),
+        "{out}"
+    );
+}
+
+#[test]
+fn list_style_string_inside_a_link_is_dropped() {
+    // `<ul>` inside `<a>` is valid HTML5: the marker would read like the link's label.
+    let out = run(
+        "<a href=\"https://example.net/\"><ul style=\"list-style-type:'https://example.com/login'\">\
+         <li>Sign in</li></ul></a>",
+        false,
+    );
+    assert!(!out.html.contains("list-style"), "{}", out.html);
+    assert!(!out.html.contains("example.com"), "{}", out.html);
+    assert!(out.html.contains("https://example.net/"), "{}", out.html);
+    assert_eq!(out.links.len(), 1, "{:?}", out.links);
+}
+
+#[test]
+fn list_type_attributes_keep_no_string() {
+    // `type` is kept on `ol` only, where a browser maps just 1, a, A, i and I
+    // to a marker (HTML §15.3.8) and ignores any other value; `ul` and `li`
+    // lose it.
+    let out = run(
+        "<ul type=\"https://example.com/login\"><li type=\"https://example.com/login\">x</li></ul>",
+        false,
+    );
+    assert!(!out.html.contains("type="), "{}", out.html);
+    let out = run("<ol type=\"i\"><li>x</li></ol>", false);
+    assert!(out.html.contains("type=\"i\""), "{}", out.html);
+}
+
 /// The body of a single-part text/html `.eml` fixture in `tests/fixtures/mime/`.
 fn layout_fixture(name: &str) -> Result<String, Box<dyn std::error::Error>> {
     let path = format!(
