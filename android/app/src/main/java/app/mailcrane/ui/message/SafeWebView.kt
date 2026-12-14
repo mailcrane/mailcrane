@@ -652,14 +652,31 @@ open class SafeWebViewClient(
     override fun shouldInterceptRequest(
         view: WebView,
         request: WebResourceRequest,
-    ): WebResourceResponse? = intercept(request.url)
+    ): WebResourceResponse? = intercept(request.url, request.isForMainFrame)
 
-    /** The response for [url]: null lets the web view load it. Public for tests. */
-    fun intercept(url: Uri): WebResourceResponse? =
-        when (url.scheme?.lowercase()) {
-            CID_SCHEME -> serveCid(url)
+    /**
+     * The response for [url]: null lets the web view load it. Public for tests. A [mainFrame] load is only ever the
+     * page itself, `about:` or `data:` (it's loaded with `loadDataWithBaseURL(null, ...)`): anything else would
+     * replace the message with another page, and Android asks [shouldOverrideUrlLoading] about no POST navigation,
+     * so it's refused here whatever [allowRemote] says (#1965).
+     */
+    fun intercept(
+        url: Uri,
+        mainFrame: Boolean = false,
+    ): WebResourceResponse? =
+        when (val scheme = url.scheme?.lowercase()) {
             // The page itself and inline `data:` images; neither touches the network.
             "data", "about" -> null
+            // A cid part is never a page.
+            else -> if (mainFrame) blocked() else subResource(url, scheme)
+        }
+
+    private fun subResource(
+        url: Uri,
+        scheme: String?,
+    ): WebResourceResponse? =
+        when (scheme) {
+            CID_SCHEME -> serveCid(url)
             "https" -> if (allowRemote) null else blocked()
             else -> blocked()
         }

@@ -94,7 +94,9 @@ class SafeWebViewTest {
     /** The document shape the core produces, with [csp] as its policy. */
     private fun document(
         body: String,
-        csp: String = "default-src 'none'; img-src mailcrane-cid: data:; style-src 'unsafe-inline'",
+        csp: String =
+            "default-src 'none'; img-src mailcrane-cid: data:; style-src 'unsafe-inline'; " +
+                "form-action 'none'; base-uri 'none'",
     ) = "<!DOCTYPE html><html><head><meta charset=\"utf-8\">" +
         "<meta name=\"referrer\" content=\"no-referrer\">" +
         "<meta http-equiv=\"Content-Security-Policy\" content=\"$csp\">" +
