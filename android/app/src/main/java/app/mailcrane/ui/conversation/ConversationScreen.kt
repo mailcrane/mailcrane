@@ -1006,7 +1006,8 @@ fun ConversationContent(
             }
         }
         // J and K in two panes step through the conversation: its list follows the open message (#2324), to the
-        // fold that holds it while folded.
+        // fold that holds it while folded. Not the one open as the conversation opens: it starts at its first
+        // expanded message, as above.
         FollowOpenRow(
             listState,
             openMessageIds,
@@ -1018,6 +1019,7 @@ fun ConversationContent(
                         is ConversationItem.Fold -> it.ids.any { id -> id in openMessageIds }
                     }
                 }.takeIf { it >= 0 },
+            followAtStart = false,
         )
         // TalkBack's swipe actions go on the row's own node (#1459), passed to [content] as a modifier.
         val swipeRow = @Composable { message: MessageSummary, content: @Composable (Modifier) -> Unit ->

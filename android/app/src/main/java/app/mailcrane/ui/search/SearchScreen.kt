@@ -108,7 +108,6 @@ import app.mailcrane.ui.components.followUndoOffers
 import app.mailcrane.ui.components.tapThroughFling
 import app.mailcrane.ui.compose.DraftRow
 import app.mailcrane.ui.folders.AddressText
-import app.mailcrane.ui.messagelist.FollowOpenRow
 import app.mailcrane.ui.messagelist.HandedNotice
 import app.mailcrane.ui.messagelist.HandedUndo
 import app.mailcrane.ui.messagelist.HandedUndoOffers
@@ -1354,13 +1353,6 @@ private fun Results(
         if (nearEnd && more == MoreResults.MORE) loadMore()
     }
     val unsearchedFirst = more != MoreResults.NONE
-    // The open result's place in the list, after the items above the results (#2324).
-    val openIndex =
-        results.indexOfFirst { it.id in openMessageIds }.takeIf { it >= 0 }?.let {
-            val above = if (unsearched != null && unsearchedFirst) 1 else 0
-            it + above + if (drafts.isNotEmpty()) 1 + drafts.size else 0
-        }
-    FollowOpenRow(listState, openMessageIds, openIndex)
     LazyColumn(Modifier.fillMaxSize(), state = listState, flingBehavior = tapThroughFling()) {
         if (unsearched != null && unsearchedFirst) item(key = "unsearched") { unsearched() }
         if (drafts.isNotEmpty()) {

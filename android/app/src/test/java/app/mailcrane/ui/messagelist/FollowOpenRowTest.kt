@@ -69,30 +69,35 @@ class FollowOpenRowTest {
     /** Far more rows than fit in a 600 dp window: all from today, under one date header. */
     private val messages = (1L..40L).map(::message)
 
-    private fun thread(id: Long) =
-        ThreadSummary(
-            threadId = 1000 + id,
-            subject = "Subject $id",
-            participants = listOf("Sender $id"),
-            messageCount = 1u,
-            unreadCount = 0u,
-            lastDate = now - id,
-            hasAttachments = false,
-            isFlagged = false,
-            newestMessageId = id,
-        )
+    private fun thread(
+        id: Long,
+        count: UInt = 1u,
+    ) = ThreadSummary(
+        threadId = 1000 + id,
+        subject = "Subject $id",
+        participants = listOf("Sender $id"),
+        messageCount = count,
+        unreadCount = 0u,
+        lastDate = now - id,
+        hasAttachments = false,
+        isFlagged = false,
+        newestMessageId = id,
+    )
 
     private var shown by mutableStateOf<Long?>(1)
 
     private lateinit var listState: LazyListState
 
+    private var listContent by mutableStateOf(MessageListState(messages = messages, isLoading = false))
+
     private fun showList(state: MessageListState = MessageListState(messages = messages, isLoading = false)) {
+        listContent = state
         compose.setContent {
             MailcraneTheme {
                 val layout = mailLayoutFor(LocalConfiguration.current.screenWidthDp.dp)
                 listState = rememberLazyListState()
                 MessageListContent(
-                    state = state,
+                    state = listContent,
                     title = "Inbox",
                     snackbar = SnackbarHostState(),
                     onRefresh = {},
@@ -117,8 +122,8 @@ class FollowOpenRowTest {
     }
 
     /**
-     * The row with [key] is laid out whole, inside the viewport and below any date header pinned over the top: the
-     * oracle is the layout itself, not [rowFollow].
+     * The row with [key] is laid out whole, inside the viewport and below any date header pinned over the top (one
+     * at the top edge, the first visible item itself too): the oracle is the layout itself, not [rowFollow].
      */
     private fun assertWholeInList(key: Any) {
         compose.runOnIdle {
@@ -127,7 +132,7 @@ class FollowOpenRowTest {
             checkNotNull(item) { "row $key not on screen" }
             val pinned =
                 info.visibleItemsInfo
-                    .filter { it.contentType == "header" && it.index < listState.firstVisibleItemIndex }
+                    .filter { it.contentType == "header" && it.offset <= info.viewportStartOffset }
                     .maxOfOrNull { it.offset + it.size } ?: info.viewportStartOffset
             assertTrue("row $key under the pinned header", item.offset >= pinned)
             assertTrue("row $key cut off at the bottom", item.offset + item.size <= info.viewportEndOffset)
@@ -220,8 +225,55 @@ class FollowOpenRowTest {
     }
 
     @Test
-    fun searchResultsFollow() {
-        var open by mutableStateOf(setOf(1L))
+    fun theThreadsViewFollowsALongerConversationByItsNewestMessage() {
+        // #2324 review: each row a conversation of three, J landing on its newest message.
+        showList(
+            MessageListState(
+                messages = messages,
+                isLoading = false,
+                grouped = true,
+                threads = messages.map { thread(it.id, count = 3u) },
+            ),
+        )
+        for (id in 2L..16L) open(id)
+        assertWholeInList("t1016")
+        for (id in 15L downTo 1L) open(id)
+        assertWholeInList("t1001")
+    }
+
+    @Test
+    fun aRowUnderTheFirstVisibleHeaderScrolledPartlyOffIsShown() {
+        // #2324 review: the date header is itself the first visible item, scrolled partly off and drawn pinned at
+        // the top, over the top of row 1.
+        showList()
+        val header = compose.runOnIdle { listState.layoutInfo.visibleItemsInfo.first { it.index == 0 }.size }
+        compose.runOnIdle { runBlocking { listState.scrollToItem(0, header / 2) } }
+        compose.waitForIdle()
+        assertEquals(0, position().first)
+        open(2)
+        open(1)
+        assertWholeInList(1L)
+    }
+
+    @Test
+    fun aFollowCutShortRunsAgainWhenTheRowIsBack() {
+        // #2324 review: the open row leaves the list for a moment (a reload) while the list scrolls to it.
+        showList()
+        compose.mainClock.autoAdvance = false
+        compose.runOnIdle { shown = 12 }
+        compose.mainClock.advanceTimeByFrame()
+        compose.mainClock.advanceTimeByFrame()
+        compose.runOnIdle { listContent = MessageListState(messages = messages - message(12), isLoading = false) }
+        compose.mainClock.advanceTimeByFrame()
+        compose.runOnIdle { listContent = MessageListState(messages = messages, isLoading = false) }
+        compose.mainClock.autoAdvance = true
+        compose.waitForIdle()
+        assertWholeInList(12L)
+    }
+
+    @Test
+    fun aNewSearchStartsAtTheTopResults() {
+        // #2324 review: J and K don't step through search results (#2307), so the open message doesn't move them.
         compose.setContent {
             MailcraneTheme {
                 SearchContent(
@@ -233,19 +285,34 @@ class FollowOpenRowTest {
                     onClearRecent = {},
                     onOpenMessage = {},
                     onBack = {},
+                    openMessageIds = setOf(30L),
+                )
+            }
+        }
+        compose.waitForIdle()
+        row(1).assertWhole()
+    }
+
+    @Test
+    fun aConversationOpensAtItsOwnStartAndFollowsOnlyAChange() {
+        // #2324 review: the message open as the conversation opens doesn't override where it starts (#1383).
+        var open by mutableStateOf(setOf(30L))
+        compose.setContent {
+            MailcraneTheme {
+                ConversationContent(
+                    title = "Plans",
+                    messages = messages,
+                    onBack = {},
+                    revealedFolds = setOf(2L),
                     openMessageIds = open,
                 )
             }
         }
-        for (id in 2L..16L) {
-            compose.runOnIdle { open = setOf(id) }
-            compose.waitForIdle()
-        }
-        row(16).assertWhole()
-        row(16).assertIsSelected()
-        compose.runOnIdle { open = setOf(1L) }
         compose.waitForIdle()
         row(1).assertWhole()
+        compose.runOnIdle { open = setOf(31L) }
+        compose.waitForIdle()
+        row(31).assertWhole()
     }
 
     @Test
@@ -346,73 +413,100 @@ class FollowOpenRowTest {
     @Test
     fun aRowWhollyOnScreenStays() {
         val slots = rows(0, 0, 10)
-        assertEquals(RowFollow.Stay, rowFollow(slots, 0, 0, 0, 1000))
-        assertEquals(RowFollow.Stay, rowFollow(slots, 0, 5, 0, 1000))
-        assertEquals(RowFollow.Stay, rowFollow(slots, 0, 9, 0, 1000))
+        assertEquals(RowFollow.Stay, rowFollow(slots, 0, 0, 1000))
+        assertEquals(RowFollow.Stay, rowFollow(slots, 5, 0, 1000))
+        assertEquals(RowFollow.Stay, rowFollow(slots, 9, 0, 1000))
     }
 
     @Test
     fun aRowCutOffAtTheBottomScrollsUpJustEnough() {
         // Row 10 shows its top 50 px.
         val slots = rows(0, -50, 11)
-        assertEquals(RowFollow.By(50), rowFollow(slots, 0, 10, 0, 1000))
+        assertEquals(RowFollow.By(50), rowFollow(slots, 10, 0, 1000))
     }
 
     @Test
     fun aRowCutOffAtTheTopScrollsDownJustEnough() {
         val slots = rows(3, -30, 11)
-        assertEquals(RowFollow.By(-30), rowFollow(slots, 3, 3, 0, 1000))
+        assertEquals(RowFollow.By(-30), rowFollow(slots, 3, 0, 1000))
     }
 
     @Test
     fun aRowUnderThePinnedHeaderCountsAsHidden() {
         // The header (item 0) pinned at the top over rows 3 and on; row 3 starts at 10, under the header's 40 px.
-        val slots = listOf(ListSlot(0, 0, 40)) + rows(3, 10, 10)
-        assertEquals(RowFollow.By(-30), rowFollow(slots, 3, 3, 0, 1000))
+        val slots = listOf(ListSlot(0, 0, 40, header = true)) + rows(3, 10, 10)
+        assertEquals(RowFollow.By(-30), rowFollow(slots, 3, 0, 1000))
         // Row 4 starts at 110, below the header: it stays.
-        assertEquals(RowFollow.Stay, rowFollow(slots, 3, 4, 0, 1000))
+        assertEquals(RowFollow.Stay, rowFollow(slots, 4, 0, 1000))
         // Pushed half off by the next header, the pinned one covers only its lower 20 px.
-        val pushed = listOf(ListSlot(0, -20, 40)) + rows(3, 20, 10)
-        assertEquals(RowFollow.Stay, rowFollow(pushed, 3, 3, 0, 1000))
-        assertEquals(RowFollow.By(-10), rowFollow(listOf(ListSlot(0, -20, 40)) + rows(3, 10, 10), 3, 3, 0, 1000))
+        val pushed = listOf(ListSlot(0, -20, 40, header = true)) + rows(3, 20, 10)
+        assertEquals(RowFollow.Stay, rowFollow(pushed, 3, 0, 1000))
+        val under = listOf(ListSlot(0, -20, 40, header = true)) + rows(3, 10, 10)
+        assertEquals(RowFollow.By(-10), rowFollow(under, 3, 0, 1000))
+    }
+
+    @Test
+    fun aPinnedHeaderThatIsTheFirstVisibleItemCountsToo() {
+        // #2324 review: header 3 is the first visible item, scrolled 30 px off but drawn pinned at 0 over row 4.
+        val slots = listOf(ListSlot(3, 0, 40, header = true)) + rows(4, 10, 10)
+        assertEquals(RowFollow.By(-30), rowFollow(slots, 4, 0, 1000))
+        // A header further down the list isn't pinned: the row above it and the one under it stay.
+        val inline = rows(0, 0, 4) + ListSlot(4, 400, 40, header = true) + rows(5, 440, 5)
+        assertEquals(RowFollow.Stay, rowFollow(inline, 5, 0, 1000))
+    }
+
+    @Test
+    fun theEstimateForARowNotLaidOutIsCapped() {
+        // #2324 review: only a 3000 px expanded message is on screen, its end at the bottom; the next row isn't laid
+        // out. The estimate is an ordinary row's height, not the card's.
+        val card = listOf(ListSlot(0, -2000, 3000))
+        assertEquals(RowFollow.By(96), rowFollow(card, 1, 0, 1000, maxStep = 96))
+        assertEquals(RowFollow.By(-2096), rowFollow(listOf(ListSlot(5, -2000, 3000)), 4, 0, 1000, maxStep = 96))
+        // Ordinary rows under the cap keep their own height.
+        assertEquals(RowFollow.By(100), rowFollow(rows(0, 0, 10), 10, 0, 1000, maxStep = 150))
     }
 
     @Test
     fun theNextRowNotLaidOutYetScrollsByARow() {
         // Rows 0 to 9 fill the viewport exactly; row 10 isn't laid out.
         val slots = rows(0, 0, 10)
-        assertEquals(RowFollow.By(100), rowFollow(slots, 0, 10, 0, 1000))
-        assertEquals(RowFollow.By(300), rowFollow(slots, 0, 12, 0, 1000))
+        assertEquals(RowFollow.By(100), rowFollow(slots, 10, 0, 1000))
+        assertEquals(RowFollow.By(300), rowFollow(slots, 12, 0, 1000))
         val lower = rows(20, 0, 10)
-        assertEquals(RowFollow.By(-100), rowFollow(lower, 20, 19, 0, 1000))
+        assertEquals(RowFollow.By(-100), rowFollow(lower, 19, 0, 1000))
     }
 
     @Test
     fun aRowFarAwayIsJumpedTo() {
         val slots = rows(0, 0, 10)
-        assertEquals(RowFollow.JumpTo(35), rowFollow(slots, 0, 35, 0, 1000))
+        assertEquals(RowFollow.JumpTo(35), rowFollow(slots, 35, 0, 1000))
         val lower = rows(30, 0, 10)
-        assertEquals(RowFollow.JumpTo(2), rowFollow(lower, 30, 2, 0, 1000))
+        assertEquals(RowFollow.JumpTo(2), rowFollow(lower, 2, 0, 1000))
     }
 
     @Test
     fun aRowTallerThanTheListStaysWhileItsTopShows() {
         // At 200% font a row can be taller than the room left; and a conversation's message shown in full is.
         val tall = listOf(ListSlot(0, 0, 100), ListSlot(1, 100, 1500))
-        assertEquals(RowFollow.Stay, rowFollow(tall, 0, 1, 0, 1000))
+        assertEquals(RowFollow.Stay, rowFollow(tall, 1, 0, 1000))
+        // #2324 review: only its top 5 px peek in at the bottom: not shown, it scrolls up to the top.
+        val peeking = listOf(ListSlot(0, 0, 995), ListSlot(1, 995, 1500))
+        assertEquals(RowFollow.By(995), rowFollow(peeking, 1, 0, 1000))
+        // Half the room or more shows: it stays.
+        assertEquals(RowFollow.Stay, rowFollow(listOf(ListSlot(0, 0, 500), ListSlot(1, 500, 1500)), 1, 0, 1000))
         val above = listOf(ListSlot(1, -200, 1500))
-        assertEquals(RowFollow.By(-200), rowFollow(above, 1, 1, 0, 1000))
+        assertEquals(RowFollow.By(-200), rowFollow(above, 1, 0, 1000))
     }
 
     @Test
     fun nothingLaidOutStays() {
-        assertEquals(RowFollow.Stay, rowFollow(emptyList(), 0, 3, 0, 1000))
+        assertEquals(RowFollow.Stay, rowFollow(emptyList(), 3, 0, 1000))
     }
 
     @Test
     fun aViewportStartingBeforeZeroIsTheEdge() {
         // A list with padding before its content starts its viewport at a negative offset.
         val slots = rows(0, -16, 10)
-        assertEquals(RowFollow.Stay, rowFollow(slots, 0, 0, -16, 984))
+        assertEquals(RowFollow.Stay, rowFollow(slots, 0, -16, 984))
     }
 }

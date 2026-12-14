@@ -14,13 +14,19 @@ import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.runtime.snapshotFlow
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.unit.dp
 import kotlinx.coroutines.flow.first
 
-/** One item the list has laid out: its index, and where it starts and how tall it is, in pixels (#2324). */
+/**
+ * One item the list has laid out: its index, and where it starts and how tall it is, in pixels; [header] for a date
+ * header (#2324).
+ */
 internal data class ListSlot(
     val index: Int,
     val offset: Int,
     val size: Int,
+    val header: Boolean = false,
 )
 
 /** How the list moves so the open message's row shows whole (#2324). */
@@ -41,36 +47,46 @@ internal sealed interface RowFollow {
 
 /**
  * Whether, and how far, the list scrolls to show the item at [target] whole (#2324). [slots] are the items laid
- * out, a pinned date header among them as one with an index below [firstVisible]: the rows under it are hidden,
- * so the room starts below it. Between [start] and [end] is the list's viewport, as its layout info gives it.
- * A row taller than the room counts as shown while its top is, so a tap on a long one doesn't move the list.
+ * out. A date header at the top edge is pinned there, whatever its index (#2324 review: the first visible item
+ * itself, partly scrolled off, is drawn pinned at the top too): the rows under it are hidden, so the room starts
+ * below it. Between [start] and [end] is the list's viewport, as its layout info gives it.
+ * A row taller than the room counts as shown while its top is and it fills at least half the room, so a tap on a
+ * long one doesn't move the list, but one that only peeks in at the bottom is scrolled up.
+ * A row not laid out yet is estimated at the rows' usual height, at most [maxStep]: a conversation's expanded
+ * messages are thousands of pixels tall, and an estimate from them would scroll far past the row (#2324 review).
  */
 internal fun rowFollow(
     slots: List<ListSlot>,
-    firstVisible: Int,
     target: Int,
     start: Int,
     end: Int,
+    maxStep: Int = Int.MAX_VALUE,
 ): RowFollow {
-    val rows = slots.filter { it.index >= firstVisible }
+    val pinned = slots.filter { it.header && it.offset <= start }
+    val rows = slots - pinned.toSet()
     if (rows.isEmpty()) return RowFollow.Stay
     // Below the pinned header, if one is: it hides what is under it.
-    val top =
-        slots.filter { it.index < firstVisible }.maxOfOrNull { it.offset + it.size }?.coerceAtLeast(start) ?: start
+    val top = pinned.maxOfOrNull { it.offset + it.size }?.coerceAtLeast(start) ?: start
     val row = rows.firstOrNull { it.index == target }
     if (row != null) {
         val bottom = row.offset + row.size
+        val room = end - top
         return when {
-            row.size > end - top -> if (row.offset in top until end) RowFollow.Stay else RowFollow.By(row.offset - top)
+            row.size > room ->
+                if (row.offset in top until end && end - row.offset >= room / 2) {
+                    RowFollow.Stay
+                } else {
+                    RowFollow.By(row.offset - top)
+                }
             row.offset < top -> RowFollow.By(row.offset - top)
             bottom > end -> RowFollow.By(bottom - end)
             else -> RowFollow.Stay
         }
     }
-    val first = rows.first()
-    val last = rows.last()
+    val first = rows.minBy { it.index }
+    val last = rows.maxBy { it.index }
     // A row or two off either edge, as each J or K is, scrolls there by the rows' usual height rather than jumping.
-    val step = (rows.sumOf { it.size } / rows.size).coerceAtLeast(1)
+    val step = (rows.sumOf { it.size } / rows.size).coerceAtMost(maxStep).coerceAtLeast(1)
     val px =
         when {
             target > last.index && target - last.index <= rows.size ->
@@ -97,14 +113,21 @@ internal fun followsAgain(
 /** Passes at most: a row not laid out takes an estimate or a jump, then one to place it, so this is room to spare. */
 private const val FOLLOW_PASSES = 4
 
+/** The most a row not laid out yet is taken to be: about an ordinary row, so an estimate never runs far past it. */
+private val FOLLOW_STEP_MAX = 96.dp
+
 /**
  * With the reader beside the list, keeps the open message's row on screen as J and K step through the list
  * (#2324): each time the open message changes, the list scrolls so its row at [targetIndex] shows whole, and only
  * if it doesn't already, so a tap on a row on screen leaves the list as it is. [targetIndex] is null when the
  * message isn't in the list (a page not loaded yet, or one opened from elsewhere): then the list stays put.
- * Keyed on the message, not on its index, so rows that arrive or leave don't move the list on their own; but a
- * row that turns up once the list has loaded (a rotation to two panes with a message open) is shown once, and
- * only once ([followsAgain]).
+ * Keyed on the message, not on its index, so rows that arrive or leave don't move the list on their own; but with
+ * [followAtStart], a row that turns up once the list has loaded (a rotation to two panes with a message open) is
+ * shown once, and only once ([followsAgain]). Without it, the message open when the list is first composed isn't
+ * followed: a conversation opens at its own start (#1383, #2324 review), and only a change of the open message
+ * moves it.
+ * A follow counts as done only once it has settled, so one cut short (its row left the list for a moment during a
+ * reload) runs again when the row is back.
  * [start] and [end] in [rowFollow] leave out the list's content padding: the space under the last row that keeps it
  * clear of the compose button (#464) is covered by the button.
  */
@@ -113,6 +136,7 @@ internal fun FollowOpenRow(
     listState: LazyListState,
     openMessageIds: Set<Long>,
     targetIndex: Int?,
+    followAtStart: Boolean = true,
 ) {
     val context = LocalContext.current
     // Animations off (the animator duration scale is 0): it jumps there.
@@ -120,37 +144,45 @@ internal fun FollowOpenRow(
         remember(context) {
             Settings.Global.getFloat(context.contentResolver, Settings.Global.ANIMATOR_DURATION_SCALE, 1f) != 0f
         }
+    val maxStep = with(LocalDensity.current) { FOLLOW_STEP_MAX.roundToPx() }
     val target by rememberUpdatedState(targetIndex)
     val found = targetIndex != null
     // Saved, so a rotation or the list coming back doesn't take it back to the open row the user scrolled away from.
-    var followed by rememberSaveable { mutableStateOf(LongArray(0)) }
+    var followed by rememberSaveable {
+        mutableStateOf(if (followAtStart) LongArray(0) else openMessageIds.toLongArray())
+    }
     // A new open message restarts this, cancelling a scroll still running: holding J, the latest one wins.
     LaunchedEffect(openMessageIds, found) {
         if (!found || !followsAgain(openMessageIds, followed)) return@LaunchedEffect
-        followed = openMessageIds.toLongArray()
         // Not laid out yet on the first frame: wait until it is.
         snapshotFlow { listState.layoutInfo.visibleItemsInfo.isNotEmpty() }.first { it }
-        repeat(FOLLOW_PASSES) {
-            val index = target ?: return@LaunchedEffect
-            val info = listState.layoutInfo
-            val follow =
-                rowFollow(
-                    info.visibleItemsInfo.map { ListSlot(it.index, it.offset, it.size) },
-                    listState.firstVisibleItemIndex,
-                    index,
-                    info.viewportStartOffset + info.beforeContentPadding,
-                    info.viewportEndOffset - info.afterContentPadding,
-                )
-            when (follow) {
-                RowFollow.Stay -> return@LaunchedEffect
-                is RowFollow.By -> {
-                    val px = follow.px.toFloat()
-                    val moved = if (animate) listState.animateScrollBy(px) else listState.scrollBy(px)
-                    // At either end of the list: nothing more to scroll.
-                    if (moved == 0f) return@LaunchedEffect
+        run passes@{
+            repeat(FOLLOW_PASSES) {
+                val index = target ?: return@LaunchedEffect
+                val info = listState.layoutInfo
+                val follow =
+                    rowFollow(
+                        info.visibleItemsInfo.map {
+                            ListSlot(it.index, it.offset, it.size, header = it.contentType == "header")
+                        },
+                        index,
+                        info.viewportStartOffset + info.beforeContentPadding,
+                        info.viewportEndOffset - info.afterContentPadding,
+                        maxStep,
+                    )
+                when (follow) {
+                    RowFollow.Stay -> return@passes
+                    is RowFollow.By -> {
+                        val px = follow.px.toFloat()
+                        val moved = if (animate) listState.animateScrollBy(px) else listState.scrollBy(px)
+                        // At either end of the list: nothing more to scroll.
+                        if (moved == 0f) return@passes
+                    }
+                    is RowFollow.JumpTo -> listState.scrollToItem(follow.index)
                 }
-                is RowFollow.JumpTo -> listState.scrollToItem(follow.index)
             }
         }
+        // Settled: not cancelled by a newer open message or the row leaving the list.
+        followed = openMessageIds.toLongArray()
     }
 }
