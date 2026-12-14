@@ -1,0 +1,250 @@
+# Runs ONE named test on a PR's branch in CI (#2262), so a seat with no memory for local Gradle or cargo
+# gets the answer in a few minutes instead of paying a full CI cycle per blind re-push. Not a replacement
+# for CI: the PR still runs the full set.
+#
+# Run it ON THE PR'S BRANCH (the ref matters), best through scripts/fleet/run-one-test.ps1:
+#   gh workflow run run-one-test.yml --ref <pr-branch> -f kind=android -f filter=app.mailcrane.ui.message.ContentHeightTest
+#   gh workflow run run-one-test.yml --ref <pr-branch> -f kind=rust -f crate=mailcrane-core -f filter=fixtures::tests::long
+# The workflow file must exist on the branch: rebase a branch cut before this merged.
+#
+# Why on the branch, not on main (record-goldens.yml has the same rule): a run's caches belong to its ref.
+# A main-ref run that builds a PR's code could write the caches main restores. A branch run restores main's
+# caches and saves nothing (save-if: false, Gradle read-only): right for this job. The job ids below
+# (android-test, test) and the workflow-level env match ci.yml's, so they restore the entries cache-warm.yml
+# warms for those jobs; a different id would build cold.
+#
+# The inputs are untrusted until the `check` job has matched them against the patterns written out in its
+# own step (the same ones as scripts/ci/validate_one_test.py, kept equal by a test): that step is in this file,
+# which a PR could change only by changing the workflow it dispatches. Later jobs read them as env, quoted,
+# never as ${{ inputs.* }} in a run: block. No secrets; contents: read; no credentials kept in the checkout.
+# The test's own output is data: see scripts/ci/one_test_summary.py.
+name: Run one test
+# The filter is left out of the name: it is untrusted until validated.
+run-name: "One test: ${{ inputs.kind }} on ${{ github.ref_name }}"
+
+on:
+  workflow_dispatch:
+    inputs:
+      kind:
+        description: android (a Gradle unit test) or rust (a cargo test)
+        type: choice
+        options: [android, rust]
+        required: true
+      crate:
+        description: The crate for kind=rust, for example mailcrane-core (empty for android)
+        type: string
+        default: ''
+      filter:
+        description: "android: class, class.method or a * pattern (use * for spaces). rust: a test path such as fixtures::tests::long"
+        type: string
+        required: true
+
+permissions: {}
+
+concurrency:
+  # A newer dispatch for the same branch and kind replaces the old one.
+  group: one-test-${{ github.ref }}-${{ inputs.kind }}
+  cancel-in-progress: true
+
+env:
+  # The same as ci.yml's workflow-level env, which the cache keys include.
+  CARGO_TERM_COLOR: always
+  # Same as ndkVersion in android/app/build.gradle.kts.
+  NDK_VERSION: "30.0.16248370"
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions: {}
+    outputs:
+      kind: ${{ steps.validate.outputs.kind }}
+      crate: ${{ steps.validate.outputs.crate }}
+      filter: ${{ steps.validate.outputs.filter }}
+    steps:
+      - id: validate
+        name: Refuse main, a tag, and any input outside the patterns
+        env:
+          REF: ${{ github.ref }}
+          KIND: ${{ inputs.kind }}
+          CRATE: ${{ inputs.crate }}
+          FILTER: ${{ inputs.filter }}
+        run: |
+          set -eu
+          # ASCII ranges only: a unicode lookalike of a letter or a dot must not match.
+          export LC_ALL=C
+          # The patterns of scripts/ci/validate_one_test.py; a test keeps the two equal.
+          android_filter='^[A-Za-z0-9_$][A-Za-z0-9_.$*]{0,199}$'
+          rust_filter='^[A-Za-z0-9_][A-Za-z0-9_:]{0,199}$'
+          crate_re='^[a-z0-9][a-z0-9_-]{0,59}$'
+          refuse() { echo "::error::refused: $1"; exit 1; }
+          case "$REF" in
+            refs/heads/main) refuse "this never runs on main: dispatch it on the PR's branch with --ref" ;;
+            refs/heads/*) ;;
+            *) refuse "this runs on a branch only, not on $REF" ;;
+          esac
+          [ -n "$FILTER" ] || refuse "the filter is empty"
+          case "$KIND" in
+            android)
+              [ -z "$CRATE" ] || refuse "crate is for kind=rust only"
+              [[ "$FILTER" =~ $android_filter ]] || refuse "the filter is outside $android_filter"
+              ;;
+            rust)
+              [[ "$CRATE" =~ $crate_re ]] || refuse "the crate is outside $crate_re"
+              [[ "$FILTER" =~ $rust_filter ]] || refuse "the filter is outside $rust_filter"
+              ;;
+            *) refuse "kind must be android or rust" ;;
+          esac
+          case "$FILTER" in *..*) refuse "the filter contains .." ;; esac
+          {
+            echo "kind=$KIND"
+            echo "crate=$CRATE"
+            echo "filter=$FILTER"
+          } >> "$GITHUB_OUTPUT"
+
+  android-test:
+    needs: check
+    if: needs.check.outputs.kind == 'android'
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          # The token stays out of .git/config: build code shouldn't reach it.
+          persist-credentials: false
+
+      # Restores main's caches; the action's own github.ref rules make Gradle read-only and the
+      # Rust cache save-less on a branch.
+      - uses: ./.github/actions/android-setup
+        with:
+          cache-key: android-test
+
+      - name: Run the test
+        working-directory: android
+        shell: bash
+        env:
+          ANDROID_NDK_HOME: ${{ env.ANDROID_HOME }}/ndk/${{ env.NDK_VERSION }}
+          FILTER: ${{ needs.check.outputs.filter }}
+        run: |
+          set -o pipefail
+          # Like xtask's android_test (verifyRoborazziDebug), narrowed to the filter. Screenshot
+          # tests are not compared here: only verifyRoborazziDebug does that, as in full CI.
+          rc=0
+          ./gradlew :app:testDebugUnitTest --tests "$FILTER" --console=plain --no-daemon 2>&1 | tee "$GITHUB_WORKSPACE/one-test.log" || rc=$?
+          mkdir -p "$RUNNER_TEMP/raw/junit"
+          cp "$GITHUB_WORKSPACE/one-test.log" "$RUNNER_TEMP/raw/"
+          cp app/build/test-results/testDebugUnitTest/*.xml "$RUNNER_TEMP/raw/junit/" 2>/dev/null || true
+          if grep -q 'No tests found for given includes' "$GITHUB_WORKSPACE/one-test.log"; then
+            echo nomatch > "$RUNNER_TEMP/raw/status"
+          else
+            echo "rc=$rc" > "$RUNNER_TEMP/raw/status"
+          fi
+          exit "$rc"
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: always()
+        with:
+          name: one-test-raw
+          path: ${{ runner.temp }}/raw
+          retention-days: 3
+          if-no-files-found: ignore
+
+  test:
+    needs: check
+    if: needs.check.outputs.kind == 'rust'
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          # The token stays out of .git/config: build code shouldn't reach it.
+          persist-credentials: false
+
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+        with:
+          toolchain: "1.100.0"
+
+      # The entry ci.yml's `test` job saved on main; this run saves nothing.
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          workspaces: core
+          key: test
+          save-if: false
+
+      - name: Run the test
+        working-directory: core
+        shell: bash
+        env:
+          CRATE: ${{ needs.check.outputs.crate }}
+          FILTER: ${{ needs.check.outputs.filter }}
+        run: |
+          set -o pipefail
+          # The seed xtask pins for the test step (#1311), unless the caller set one.
+          export PROPTEST_RNG_SEED="${PROPTEST_RNG_SEED:-1311}"
+          rc=0
+          cargo test -p "$CRATE" "$FILTER" --no-fail-fast 2>&1 | tee "$GITHUB_WORKSPACE/one-test.log" || rc=$?
+          mkdir -p "$RUNNER_TEMP/raw"
+          cp "$GITHUB_WORKSPACE/one-test.log" "$RUNNER_TEMP/raw/"
+          echo "rc=$rc" > "$RUNNER_TEMP/raw/status"
+          # cargo exits 0 when the filter matches nothing; that proves nothing, so it fails here.
+          ran="$(awk '/^test result:/ { for (i = 2; i <= NF; i++) if ($i == "passed;" || $i == "failed;") n += $(i - 1) } END { print n + 0 }' "$GITHUB_WORKSPACE/one-test.log")"
+          if [ "$rc" -eq 0 ] && [ "$ran" -eq 0 ]; then
+            echo nomatch > "$RUNNER_TEMP/raw/status"
+            echo "::error::the filter matched no test"
+            exit 1
+          fi
+          exit "$rc"
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: always()
+        with:
+          name: one-test-raw
+          path: ${{ runner.temp }}/raw
+          retention-days: 3
+          if-no-files-found: ignore
+
+  summary:
+    needs: [check, android-test, test]
+    if: always()
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        continue-on-error: true
+        with:
+          name: one-test-raw
+          path: ${{ runner.temp }}/raw
+
+      - name: Write result.md
+        env:
+          KIND: ${{ needs.check.outputs.kind }}
+          CRATE: ${{ needs.check.outputs.crate }}
+          FILTER: ${{ needs.check.outputs.filter }}
+          CHECK_RESULT: ${{ needs.check.result }}
+          ANDROID_RESULT: ${{ needs.android-test.result }}
+          TEST_RESULT: ${{ needs.test.result }}
+        run: |
+          set -eu
+          mkdir -p "$RUNNER_TEMP/raw" "$RUNNER_TEMP/result"
+          python3 scripts/ci/one_test_summary.py --raw "$RUNNER_TEMP/raw" --kind "$KIND" --crate "$CRATE" \
+            --filter="$FILTER" --check "$CHECK_RESULT" --android "$ANDROID_RESULT" --test "$TEST_RESULT" \
+            --out "$RUNNER_TEMP/result/result.md"
+          # The text is already free of workflow commands, and the summary file isn't read for them.
+          cat "$RUNNER_TEMP/result/result.md" >> "$GITHUB_STEP_SUMMARY"
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: one-test-result
+          path: ${{ runner.temp }}/result/result.md
+          retention-days: 3
+          if-no-files-found: error
