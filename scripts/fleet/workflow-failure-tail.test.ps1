@@ -47,7 +47,7 @@ foreach ($name in 'maestro', 'record-goldens') {
     Check ($job -match '(?m)^          persist-credentials: false\s*$') "$at failure-tail checks out with persist-credentials: false"
     Check ($job -match '(?m)^          path: base\s*$') "$at failure-tail checks out into base"
     $ref = [regex]::Match($job, '(?m)^          ref: (.+?)\s*$')
-    Check ($ref.Success -and $ref.Groups[1].Value -notmatch 'head' -and $ref.Groups[1].Value -match 'main|base\.sha|github\.sha') "$at failure-tail checks out main's ref, not the PR head"
+    Check ($ref.Success -and $ref.Groups[1].Value -notmatch 'head' -and $ref.Groups[1].Value -match 'main|base\.sha|default_branch') "$at failure-tail checks out main's ref, not the PR head"
     Check ($job -match 'run: bash base/scripts/ci/run_failure_tail\.sh') "$at failure-tail calls base/scripts/ci/run_failure_tail.sh"
     Check ($job -notmatch 'checks: write') "$at failure-tail has no checks: write"
     Check ($job -notmatch 'secrets\.') "$at failure-tail uses no secrets."

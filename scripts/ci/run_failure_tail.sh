@@ -23,7 +23,7 @@ SUMMARY="${GITHUB_STEP_SUMMARY:-/dev/null}"
 
 warn() { echo "::warning::$1"; exit 0; }
 
-jobs=$(gh api "repos/$REPO/actions/runs/$RUN/attempts/$ATTEMPT/jobs" --paginate --jq '.jobs[]' 2>/dev/null | jq -s . 2>/dev/null) \
+jobs=$(set -o pipefail; gh api "repos/$REPO/actions/runs/$RUN/attempts/$ATTEMPT/jobs" --paginate --jq '.jobs[]' 2>/dev/null | jq -s . 2>/dev/null) \
   || warn "Couldn't list the run's jobs for the failure tail."
 [ -n "$jobs" ] || warn "Couldn't list the run's jobs for the failure tail."
 
