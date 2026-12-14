@@ -218,3 +218,33 @@ jobs:
             *.png
           retention-days: 7
           if-no-files-found: ignore
+
+  # The failed step's log tail in the run summary (#2320), as ci-ok does for ci.yml (#2263). Main's
+  # scripts/ci/run_failure_tail.sh, never the PR's own copy: only the base ref's scripts/ci is checked out, no
+  # token kept. The token reads this run's jobs and logs (actions: read) and nothing more; there is no secret.
+  # It never changes the run's verdict: the failed job stays the red one. A pull request that changes this
+  # workflow decides by its own YAML whether this job runs, as with actionlint in ci.yml: that can only hide
+  # the tail. `needs` lists every other job in this file (scripts/fleet/workflow-failure-tail.test.ps1).
+  failure-tail:
+    needs: [flows, flows-mail]
+    # Not for a pass, nor for a cancelled run.
+    if: failure() && contains(needs.*.result, 'failure')
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      actions: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.event.pull_request.base.sha || github.sha }}
+          sparse-checkout: scripts/ci
+          path: base
+          persist-credentials: false
+      - name: Name the failed step and show the end of its log
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          RUN: ${{ github.run_id }}
+          ATTEMPT: ${{ github.run_attempt }}
+          WORKFLOW: ${{ github.workflow }}
+        run: bash base/scripts/ci/run_failure_tail.sh
