@@ -82,6 +82,10 @@ Downloads main's newest debug APK and prints its path.
 For the tests: QA_BATCH_ADB, QA_BATCH_MAESTRO, QA_BATCH_GH and QA_BATCH_EMULATOR swap adb, maestro, gh
 and the emulator binary for fake scripts; QA_BATCH_EMU swaps emu.ps1 (only its `dev-mail status` is
 run); QA_BATCH_ROOT moves qa-artifacts; QA_BATCH_MAP moves screens.json.
+QA_BATCH_JAVA swaps the java binary the preflight runs.
+
+Exit codes: 0 all good, 1 a PR failed or the run was refused, 2 Maestro or Java 17+ is missing (preflight, #2321:
+nothing is touched, CI's maestro.yml result for each head is printed as context, -DryRun exits 0).
 #>
 [CmdletBinding(DefaultParameterSetName = 'Batch')]
 param(
@@ -322,6 +326,91 @@ function Get-Apk([string] $Sha) {
     if (-not $runId) { return $null }
     return Save-RunApk $runId $Sha
 }
+
+# ---- preflight (#2321): every screen's open flow and every mapped flow runs through the Maestro CLI (2.x,
+# which needs Java 17+). Where either is missing, stop before an emulator, an APK or a summary is touched.
+# The install is the maintainer's to do; this only says what is missing and what CI already shows.
+function Get-JavaExe {
+    $v = [Environment]::GetEnvironmentVariable('QA_BATCH_JAVA')
+    if ($v) { return $v }
+    if ($env:JAVA_HOME) {
+        foreach ($n in 'java.exe', 'java') {
+            $c = Join-Path $env:JAVA_HOME "bin/$n"
+            if (Test-Path -LiteralPath $c -PathType Leaf) { return $c }
+        }
+        return $null    # JAVA_HOME without bin/java: missing
+    }
+    return 'java'
+}
+# The major version of `java -version` (stderr: "17.0.9", "1.8.0_391" or "21"), or 0 when missing or unreadable.
+function Get-JavaMajor {
+    $exe = Get-JavaExe
+    if (-not $exe) { return 0 }
+    try { $r = Invoke-Native $exe @('-version') -KeepErr } catch { return 0 }
+    if ($r.Code -ne 0) { return 0 }
+    if ($r.Out -notmatch 'version "(\d+)(?:\.(\d+))?') { return 0 }
+    if ($Matches[1] -eq '1' -and $Matches[2]) { return [int]$Matches[2] }
+    return [int]$Matches[1]
+}
+function Remove-Control([string] $Text) { return ($Text -replace '[\x00-\x1f\x7f]', '') }
+# gh's JSON list as objects (Windows PowerShell hands a list over as one object: the ForEach-Object unrolls it), or $null.
+function Read-GhList([string[]] $GhArgs) {
+    $rows = Invoke-GhLines $GhArgs
+    if ($null -eq $rows) { return $null }
+    try { return ,@((($rows -join "`n") | ConvertFrom-Json) | ForEach-Object { $_ }) } catch { return $null }
+}
+# One line about the newest maestro.yml run of a commit (cancelled runs skipped), or why there is none.
+function Get-CiLine([string] $Label, [string] $Sha) {
+    $short = $Sha.Substring(0, 7)
+    $fields = 'databaseId,status,conclusion,event,url'
+    $runs = Read-GhList @('run', 'list', '--repo', $Repo, '--workflow', 'maestro.yml', '--commit', $Sha, '--limit', '5', '--json', $fields)
+    if ($null -eq $runs) { return "$Label ($short): can't read the CI runs (gh failed)" }
+    $run = @($runs | Where-Object { $_.conclusion -ne 'cancelled' }) | Select-Object -First 1
+    if (-not $run) {
+        $line = "$Label ($short): no maestro.yml run for $short (it runs on pushes to main that change android/, nightly, and on PRs that change android/maestro or the workflow)"
+        $mruns = Read-GhList @('run', 'list', '--repo', $Repo, '--workflow', 'maestro.yml', '--branch', 'main', '--limit', '5', '--json', $fields)
+        $m = @($mruns | Where-Object { $_.conclusion -ne 'cancelled' }) | Select-Object -First 1
+        if ($m) { $line += "`n    for context, main's newest maestro.yml run (main's, not this PR's): run $($m.databaseId) $(if ($m.conclusion) { $m.conclusion } else { $m.status }) $(Remove-Control "$($m.url)")" }
+        return $line
+    }
+    $state = if ($run.conclusion) { "$($run.conclusion)" } else { "$($run.status)" }
+    $jobsText = ': jobs not readable'
+    $jr = Invoke-GhLines @('run', 'view', "$($run.databaseId)", '--repo', $Repo, '--json', 'jobs')
+    if ($null -ne $jr) {
+        try {
+            $jobs = @(((($jr -join "`n") | ConvertFrom-Json).jobs) | ForEach-Object { $_ })
+            $jobsText = ': ' + ((@($jobs | ForEach-Object { "$(Remove-Control "$($_.name)") $(if ($_.conclusion) { $_.conclusion } else { $_.status })" })) -join ', ')
+        } catch { }
+    }
+    return "$Label ($short): maestro.yml run $($run.databaseId) $state$jobsText $(Remove-Control "$($run.url)")"
+}
+function Test-MaestroReady {
+    $missing = @()
+    if (-not (Get-Command $maestroExe -ErrorAction SilentlyContinue)) { $missing += "maestro: the Maestro CLI isn't found ($maestroExe)" }
+    if ((Get-JavaMajor) -lt 17) { $missing += 'Java 17 or newer: not found, or too old (java -version)' }
+    if ($missing.Count -eq 0) { return }
+    $wf = Join-Path $repoRoot '.github/workflows/maestro.yml'
+    $ver = 'unknown'
+    if (Test-Path -LiteralPath $wf) {
+        $m = Select-String -LiteralPath $wf -Pattern '^\s*MAESTRO_VERSION:\s*"?([^"\s]+)' | Select-Object -First 1
+        if ($m) { $ver = $m.Matches[0].Groups[1].Value }
+    }
+    Write-Output 'qa-batch: not ready to run flows; no APK was installed and no flow was run. Missing:'
+    foreach ($x in $missing) { Write-Output "  - $x" }
+    Write-Output "Why: every screen's open flow and every mapped flow runs through the Maestro CLI."
+    Write-Output "Get it: Maestro $ver (the version CI pins in .github/workflows/maestro.yml) from https://github.com/mobile-dev-inc/maestro/releases, and a Java 17 JDK."
+    Write-Output "Installing them is the maintainer's to do (dev_ask); an agent never installs them."
+    Write-Output 'What CI already has for each PR head (context only, from CI):'
+    foreach ($p in $plan) {
+        $info = Get-Plan $p.Pr
+        if (-not $info) { Write-Output "#$($p.Pr): head not readable"; continue }
+        Write-Output (Get-CiLine "#$($p.Pr)" $info.Sha)
+    }
+    Write-Output "The CI result is not a QA pass: the screens still need QA's own light, dark and 2.0x look, so no screenshot was made and nothing was recorded."
+    if ($DryRun) { Write-Output 'Dry run: a real run would be refused here with exit 2.' }
+    exit $(if ($DryRun) { 0 } else { 2 })
+}
+Test-MaestroReady
 
 if ($DryRun) {
     Write-Output "qa-batch dry run: $($plan.Count) PR(s), $($emus.Count) emulator(s)"

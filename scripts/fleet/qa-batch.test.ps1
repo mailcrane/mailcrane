@@ -85,6 +85,11 @@ if ($all -like 'run download *') {
     New-Item -ItemType Directory -Force $to | Out-Null
     Set-Content -LiteralPath (Join-Path $to 'app-debug.apk') -Value "apk of run $($args[2])"
 }
+elseif ($all -like "run list * --workflow maestro.yml --commit $('a' * 40) *") { '[{"databaseId":124000,"status":"completed","conclusion":"cancelled","event":"push","url":"https://example.test/cancelled"},{"databaseId":123456,"status":"completed","conclusion":"success","event":"push","url":"https://example.test/123456"}]' }
+elseif ($all -like "run list * --workflow maestro.yml --commit $('b' * 40) *") { '[]' }
+elseif ($all -like "run list * --workflow maestro.yml --commit $('6' * 40) *") { exit 1 }
+elseif ($all -like 'run list * --workflow maestro.yml --branch main *') { '[{"databaseId":999,"status":"completed","conclusion":"success","event":"push","url":"https://example.test/999"}]' }
+elseif ($all -like 'run view 123456 *') { '{"jobs":[{"name":"flows","status":"completed","conclusion":"success"},{"name":"flows-mail","status":"completed","conclusion":"success"}]}' }
 elseif ($all -like "run list * --commit $('d' * 40) *") { '502'; '501' }
 elseif ($all -like 'run list * --branch main *') {
     if ($env:FAKE_MAIN_NONE) { '[]' } else { '[{"databaseId":602,"headSha":"' + ('e' * 40) + '"},{"databaseId":601,"headSha":"' + ('f' * 40) + '"}]' }
@@ -120,6 +125,12 @@ Set-Content -LiteralPath (Join-Path $dir 'emu.ps1') -Encoding utf8 -Value ($fake
 Write-FakeLog ("emu " + ($args -join ' '))
 if ($env:FAKE_DEVMAIL_DOWN) { exit 1 } else { exit 0 }
 '@)
+# java: prints its version on stderr like the real one; FAKE_JAVA_VERSION picks it (default 17.0.9).
+Set-Content -LiteralPath (Join-Path $dir 'java.cmd') -Encoding ascii -Value @'
+@echo off
+if "%FAKE_JAVA_VERSION%"=="" (echo openjdk version "17.0.9" 2024-10-15 1>&2) else (echo %FAKE_JAVA_VERSION% 1>&2)
+exit /b 0
+'@
 $cfgOne = Join-Path $dir 'one.json'
 Set-Content -LiteralPath $cfgOne -Value '{"emulators":[{"name":"vm1","port":5557}]}'
 $cfgTwo = Join-Path $dir 'two.json'
@@ -130,6 +141,7 @@ $env:QA_BATCH_GH = Join-Path $dir 'gh.cmd'
 $env:QA_BATCH_MAESTRO = Join-Path $dir 'maestro.cmd'
 $env:QA_BATCH_EMU = Join-Path $dir 'emu.ps1'
 $env:QA_BATCH_ROOT = Join-Path $dir 'root'
+$env:QA_BATCH_JAVA = Join-Path $dir 'java.cmd'
 
 # Each run logs to a fresh file, so it can never read an earlier run's log (#1634). -HoldLog keeps that
 # file open for reading only during the run, as a scanner or indexer might: the fakes can't write it.
@@ -405,6 +417,52 @@ foreach ($rule in $realMap.paths) {
         if ($entry -isnot [string]) { Check ($entry.needs -eq 'dev-mail') "flow $fl needs a word qa-batch.ps1 knows (got '$($entry.needs)')" }
     }
 }
+
+# 7. preflight (#2321): a missing Maestro or Java stops the run before any device is touched
+$wfText = Get-Content -LiteralPath (Join-Path $repoRoot '.github/workflows/maestro.yml') -Raw
+$pinned = [regex]::Match($wfText, 'MAESTRO_VERSION:\s*"?([^"\s]+)').Groups[1].Value
+Check ($pinned -ne '') 'the test reads the pinned Maestro version from maestro.yml'
+$summaryFile = Join-Path $dir 'root/batch-summary.txt'
+Set-Content -LiteralPath $summaryFile -Value 'earlier batch' -Encoding utf8
+$before = [IO.File]::ReadAllBytes($summaryFile)
+$savedMaestro = $env:QA_BATCH_MAESTRO
+$env:QA_BATCH_MAESTRO = Join-Path $dir 'no-such-maestro'
+$r = Run @('-Pr', '1,2,6', '-Config', $cfgOne, '-ApkDir', (Join-Path $dir 'apk'))
+CheckRun $r ($r.Code -eq 2) "missing Maestro exits 2 (got $($r.Code))"
+CheckRun $r ($r.Out -match 'maestro' -and $r.Out.Contains($pinned) -and $r.Out -match 'releases' -and $r.Out -notmatch 'Java 17 or newer: not found') 'the message names maestro, the pinned version and the releases page'
+CheckRun $r ([string]::IsNullOrWhiteSpace($r.Log)) 'a refused run makes no adb connect, install or boot, and runs no maestro'
+Check ([Linq.Enumerable]::SequenceEqual([byte[]]$before, [byte[]][IO.File]::ReadAllBytes($summaryFile))) 'an earlier batch-summary.txt is unchanged after a refused run'
+CheckRun $r ($r.Out -match '#1 \(aaaaaaa\): maestro\.yml run 123456 success: flows success, flows-mail success https://example\.test/123456') 'the fallback shows the SHA, the newest non-cancelled run and each job'
+CheckRun $r ($r.Out -match 'no maestro\.yml run for bbbbbbb' -and $r.Out -match "main's, not this PR's\): run 999") 'a PR with no run says so and labels main''s run as main''s'
+CheckRun $r ($r.Out -match "#6 \(6666666\): can't read the CI runs \(gh failed\)" -and $r.Out -match '#1 \(aaaaaaa\)') 'a gh failure for one PR does not stop the others'
+CheckRun $r ($r.Out -match 'not a QA pass' -and $r.Out -notmatch 'qa-pass\.ps1') 'the output says CI is not a QA pass and suggests no qa-pass command'
+$r = Run @('-Pr', '1', '-Config', $cfgOne, '-DryRun')
+CheckRun $r ($r.Code -eq 0 -and $r.Out -match 'maestro\.yml run 123456') 'a dry run with Maestro missing exits 0 and shows the preflight'
+$r = Run @('-LatestMain', '-DryRun')
+CheckRun $r ($r.Code -eq 0 -and $r.Out -notmatch 'not ready') '-LatestMain is not preflighted'
+$env:QA_BATCH_MAESTRO = $savedMaestro
+
+foreach ($ver in 'openjdk version "11.0.2" 2019-01-15', 'java version "1.8.0_391"') {
+    $env:FAKE_JAVA_VERSION = $ver
+    $r = Run @('-Pr', '1', '-Config', $cfgOne, '-ApkDir', (Join-Path $dir 'apk'))
+    CheckRun $r ($r.Code -eq 2 -and $r.Out -match 'Java 17' -and $r.Out -notmatch 'the Maestro CLI isn''t found') "Java ($ver) is too old: exit 2 naming Java 17"
+}
+foreach ($ver in 'openjdk version "17.0.9" 2023-10-17', 'openjdk version "21" 2023-09-19') {
+    $env:FAKE_JAVA_VERSION = $ver
+    $r = Run @('-Pr', '1', '-Config', $cfgOne, '-ApkDir', (Join-Path $dir 'apk'))
+    CheckRun $r ($r.Code -eq 0) "Java ($ver) passes the check"
+}
+$env:FAKE_JAVA_VERSION = 'no version here'
+$r = Run @('-Pr', '1', '-Config', $cfgOne, '-ApkDir', (Join-Path $dir 'apk'))
+CheckRun $r ($r.Code -eq 2) 'unreadable java output counts as not ready'
+$env:QA_BATCH_MAESTRO = Join-Path $dir 'no-such-maestro'
+$env:FAKE_JAVA_VERSION = 'openjdk version "11.0.2"'
+$r = Run @('-Pr', '1', '-Config', $cfgOne, '-ApkDir', (Join-Path $dir 'apk'))
+CheckRun $r ($r.Code -eq 2 -and $r.Out -match 'maestro: the Maestro CLI' -and $r.Out -match 'Java 17 or newer') 'with both missing, both are named in one message'
+$env:QA_BATCH_MAESTRO = $savedMaestro
+Remove-Item Env:FAKE_JAVA_VERSION
+$r = Run @('-Pr', '1,2', '-Config', $cfgOne, '-ApkDir', (Join-Path $dir 'apk'))
+CheckRun $r ($r.Code -eq 0 -and $r.Log -match "install -r .*$sha1\.apk" -and $r.Log -match "install -r .*$sha2\.apk") 'with both present each PR still installs its own head''s APK'
 
 Remove-Item -LiteralPath $dir -Recurse -Force
 if ($failed -gt 0) { Write-Output "$failed check(s) failed"; exit 1 }
