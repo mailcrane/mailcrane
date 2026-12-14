@@ -328,9 +328,9 @@ a step 2") "a blank line in a test's output is kept:`n$($r.Out)"
     Check ($noWarn.Out -notmatch '::error title=Fleet script tests::shard') "a shard total under 600 s is no error:`n$($noWarn.Out)"
 
     # The real folder with its real time files: every shard planned inside the run's deadline minus a 180 s margin
-    # (780 - 180 = 600 s, the issue's bar; 780 is ci.yml's -DeadlineSeconds), and together exactly the folder's
+    # (70% of the 600 s a shard may take, #2305; the run's deadline, ci.yml's -DeadlineSeconds, is 780 s), and together exactly the folder's
     # test files, each once.
-    $ceiling = 780 - 180
+    $ceiling = 420 # 70% of 600 s (#2305): headroom for a slow runner
     # The shard count is ci.yml's (#2100): the fleet job's -Shards, which must equal its matrix, so the planner
     # here, the plan and the jobs that run it cannot drift apart.
     $ci = Get-Content -LiteralPath (Join-Path $PSScriptRoot '..\..\.github\workflows\ci.yml') -Raw

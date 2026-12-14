@@ -52,11 +52,11 @@ time the run prints a ::warning when it took more than -DriftFactor (2) times th
 not changed by either, so a slow run that passes still passes.
 
 -CheckTimes (#2092) is prepush's check: it runs nothing, prints one "fleet-times:" line per shard planned over
--LimitSeconds (600), and exits 1 on any. A test with no time file only warns (#2127): it is planned at the median.
+-LimitSeconds (420: 70% of the 600 s a shard may take, #2305), and exits 1 on any. A test with no time file only warns (#2127): it is planned at the median.
 
 .EXAMPLE
 scripts/fleet/run-fleet-tests.ps1 -CheckTimes -Shards 5
-Fails when the 5-shard plan is over 600 s; warns for each test with no file in test-times.d.
+Fails when the 5-shard plan is over 420 s; warns for each test with no file in test-times.d.
 
 .EXAMPLE
 scripts/fleet/run-fleet-tests.ps1 -PlanOnly -Shards 5
@@ -77,7 +77,9 @@ param(
     [switch] $PlanOnly,
     # Prepush's check (#2092): run nothing; exit 1 when a shard's planned seconds are over -LimitSeconds.
     [switch] $CheckTimes,
-    [int] $LimitSeconds = 600,
+    # 70% of the 600 s -ShardErrorSeconds (#2305): a runner 40% slower than the recorded times still ends inside it, and one
+    # twice as slow still ends inside the 780 s deadline. A plan at 98% of 600 s let one slow runner reach the deadline.
+    [int] $LimitSeconds = 420,
     # Drift (#2212): a test that ran over -DriftFactor times its recorded seconds and over -DriftMinSeconds above
     # them gets a ::warning to update its time file; a shard whose tests took over -ShardErrorSeconds in all is an ::error.
     [double] $DriftFactor = 2,
