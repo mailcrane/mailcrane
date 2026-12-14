@@ -14,6 +14,9 @@ The issue number.
 .PARAMETER Repo
 owner/name. Default: mailcrane/mailcrane.
 
+.NOTES
+Exit codes: 0 labelled; 1 gh failed; 3 GitHub rate-limited the call (Invoke-GhCall stops the script, rule 128).
+
 .EXAMPLE
 scripts/fleet/label-ready.ps1 1076
 #>
@@ -22,10 +25,13 @@ param(
     [string] $Repo = 'mailcrane/mailcrane'
 )
 $ErrorActionPreference = 'Stop'
-& gh issue edit $Issue --repo $Repo --add-label agent-ready | Out-Null
-if ($LASTEXITCODE -ne 0) {
+# Through Invoke-GhCall (#2352): gh 2.105 prints a hint on stderr, which Windows PowerShell 5.1 raises as an error under Stop.
+. (Join-Path $PSScriptRoot 'gh-call.ps1')
+$gh = if ($env:LABEL_READY_GH) { $env:LABEL_READY_GH } else { 'gh' }
+$edited = Invoke-GhCall $gh @('issue', 'edit', "$Issue", '--repo', $Repo, '--add-label', 'agent-ready') -Write -Once
+if ($null -eq $edited) {
     # Not Write-Error: under Stop it throws and the exit after it never runs (qa-batch.ps1 does the same).
-    [Console]::Error.WriteLine("label-ready: couldn't add agent-ready to #$Issue (gh exit $LASTEXITCODE)")
+    [Console]::Error.WriteLine("label-ready: couldn't add agent-ready to #$Issue (gh failed, see the gh-call line above)")
     exit 1
 }
 Write-Output "label-ready: #$Issue is agent-ready"
