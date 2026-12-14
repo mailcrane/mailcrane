@@ -65,7 +65,8 @@ fun neighboursIn(
  * The message J/K opens, [delta] steps along [order] from the open one (#1025): from the message shown (the
  * copy, after a followed move) or the one opened, whichever [order] holds. When it holds neither (the message
  * moved away, or its stale row went on a refresh), from the [neighbours] taken when it opened; with none of
- * those (opened from search, or nothing open), the first in [order].
+ * those (opened from search, or nothing open), the first in [order], unless [firstWhenLost] is false: then
+ * nothing (a conversation, #1317).
  */
 fun messageAtStep(
     order: List<Long>,
@@ -73,6 +74,7 @@ fun messageAtStep(
     opened: Long?,
     delta: Int,
     neighbours: Neighbours?,
+    firstWhenLost: Boolean = true,
 ): Long? {
     // After a followed move, the opened id is a stale row: step past it, or K from the copy would land on it,
     // already open, and do nothing (#1058 review).
@@ -85,9 +87,55 @@ fun messageAtStep(
         // must never open (#566, #1058 review).
         opened != null && remembered != null && remembered in order -> remembered
         // Opened from search, or nothing open, or the neighbour is gone: the first, as before.
-        else -> order.firstOrNull()
+        firstWhenLost -> order.firstOrNull()
+        else -> null
     }
 }
+
+/** A message J/K opens, and where it counts as opened from (#1317). */
+data class Step(
+    val messageId: Long,
+    val from: OpenedFrom,
+)
+
+/**
+ * Where J/K goes, [delta] steps from the open message (#1317). Opened from a conversation that is still open,
+ * through [threadOrder] (the order the conversation shows, as it is now), staying in it: at either end, or
+ * with the message and its remembered [neighbours] gone from it, nothing opens, never a folder row. Opened
+ * from the folder list, or from a conversation closed since (side by side, the message stays open after its
+ * conversation closes), through [listOrder] as before; the [neighbours] stand in there only when they are
+ * from that folder's list. Opened from search, nothing: the results aren't at hand to step through.
+ */
+fun stepTarget(
+    position: StepPosition,
+    origin: Origin?,
+    neighbours: Neighbours?,
+    listOrder: List<Long>,
+    threadOrder: List<Long>,
+    delta: Int,
+): Step? {
+    val (shown, opened, from) = position
+    if (opened != null && from == OpenedFrom.SEARCH) return null
+    val threadId = origin?.threadId
+    if (threadId != null && threadId == position.openThreadId) {
+        return messageAtStep(threadOrder, shown, opened, delta, neighbours, firstWhenLost = false)
+            ?.let { Step(it, OpenedFrom.THREAD) }
+    }
+    val listNeighbours = neighbours.takeIf { threadId == null && origin?.folderId == position.folderId }
+    return messageAtStep(listOrder, shown, opened, delta, listNeighbours)?.let { Step(it, OpenedFrom.LIST) }
+}
+
+/**
+ * The screen as J/K finds it (#1317): the message shown (the copy, after a followed move), the one opened and
+ * where from, the conversation open now and the folder shown.
+ */
+data class StepPosition(
+    val shown: Long?,
+    val opened: Long?,
+    val from: OpenedFrom,
+    val openThreadId: Long?,
+    val folderId: Long?,
+)
 
 /**
  * [order] without the message that left (#1025): the one acted on (the copy, after a followed move) and the one

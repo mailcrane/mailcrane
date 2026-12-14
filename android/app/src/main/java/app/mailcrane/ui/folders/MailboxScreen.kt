@@ -132,7 +132,8 @@ fun MailboxScreen(
             // Debug builds log each change with where it came from (#828).
             var openMessage by NavLog.logged(rememberSaveable { mutableStateOf<Long?>(null) }, "message") { it }
             // Where the open message was opened from, recorded with each opening (#372 review, #580): search
-            // isn't a list to step through; J/K steps through the folder list even beside a conversation.
+            // isn't a list to step through; J/K steps through the conversation it was opened from, and through
+            // the folder list otherwise, even beside a conversation (#1317).
             var openedFrom by rememberSaveable { mutableStateOf(OpenedFrom.LIST) }
             val saved = rememberSaveableStateHolder()
             var showSettings by rememberSaveable { mutableStateOf(false) }
@@ -157,7 +158,7 @@ fun MailboxScreen(
                 }
             // Next and previous message (J/K, ↓/↑) follow the order the list shows.
             var listOrder by remember { mutableStateOf<List<Long>>(emptyList()) }
-            // The open conversation's messages, oldest first, for "After deleting or moving" (M4-15).
+            // The open conversation's messages, oldest first, for "After deleting or moving" (M4-15) and J/K (#1317).
             var threadOrder by remember { mutableStateOf<List<Long>>(emptyList()) }
             // From a notification or the widget (#926): in its own folder, the inbox (both only show inbox mail),
             // so Back lands on that list and J/K steps through it, not whatever folder was open (#641 review). The
@@ -320,14 +321,14 @@ fun MailboxScreen(
             LaunchedEffect(messageId) { if (messageId != null) leaveJob?.cancel() }
             val afterMove: AfterMoveViewModel = hiltViewModel()
             val openMessageAt: (Int) -> Unit = { delta ->
-                // From the message shown (the copy after a followed move) or the one opened (#1025).
-                // The neighbours stand in only when they're from this list (not a conversation, not another folder).
-                val listNeighbours =
-                    neighbours.takeIf { origin?.threadId == null && origin?.folderId == state.selectedFolderId }
-                val next = messageAtStep(listOrder, shownId, messageId, delta, listNeighbours)
+                // From the message shown (the copy after a followed move) or the one opened (#1025), through the
+                // conversation it was opened from while that is still open, else the folder list (#1317). Both
+                // layouts come here.
+                val position = StepPosition(shownId, messageId, openedFrom, openThread?.first, state.selectedFolderId)
+                val next = stepTarget(position, origin, neighbours, listOrder, threadOrder, delta)
                 if (next != null) {
-                    openedFrom = OpenedFrom.LIST
-                    openMessage = next
+                    openedFrom = next.from
+                    openMessage = next.messageId
                 }
             }
             val detail: @Composable () -> Unit = {
