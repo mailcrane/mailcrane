@@ -212,16 +212,6 @@ if ($Emulator) { $emus = @($emus | Where-Object { $Emulator -contains $_.name })
 $fallbackNames = if ($Emulator) { @() } else { @($emus | Where-Object { $_.fallback -eq $true } | ForEach-Object { $_.name }) }
 if ($emus.Count -eq 0) { Exit-Refused 'no enabled emulator in the config (or none of the names given matches).' }
 Assert-EmulatorEntry $emus
-# vm1 first; vm2 (a fallback) only when it is already reachable. Never started or connected by a dry run.
-if ($fallbackNames.Count -gt 0) {
-    $emus = @($emus | Where-Object {
-        if ($fallbackNames -notcontains $_.name) { return $true }
-        $ser = Get-Serial $_
-        if ($_.local -ne $true -and -not $DryRun) { Invoke-Native $adbExe @('connect', $ser) | Out-Null }
-        return (Test-DeviceState $ser)
-    })
-    if ($emus.Count -eq 0) { Exit-Refused 'no emulator is up: the default one is not reachable.' }
-}
 if (-not (Test-Path -LiteralPath $mapPath)) { Exit-Refused "no screen map at $mapPath." }
 $map = Get-Content -LiteralPath $mapPath -Raw | ConvertFrom-Json
 if ($map.version -ne 1) { Exit-Refused "screens.json version $($map.version) isn't one this script reads (1)." }
@@ -232,10 +222,6 @@ $Pr = @($Pr | ForEach-Object { $_ -split '[,\s]+' } | Where-Object { $_ } | ForE
     if ($_ -notmatch '^\d+$') { Exit-Refused "'$_' isn't a PR number." }
     [int]$_
 })
-$plan = @()
-for ($i = 0; $i -lt $Pr.Count; $i++) {
-    $plan += [pscustomobject]@{ Pr = $Pr[$i]; Emu = $emus[$i % $emus.Count] }
-}
 $modes = @(
     @{ Name = 'light'; Night = 'no'; Scale = '1.0' },
     @{ Name = 'dark'; Night = 'yes'; Scale = '1.0' },
@@ -395,22 +381,36 @@ function Test-MaestroReady {
         $m = Select-String -LiteralPath $wf -Pattern '^\s*MAESTRO_VERSION:\s*"?([^"\s]+)' | Select-Object -First 1
         if ($m) { $ver = $m.Matches[0].Groups[1].Value }
     }
-    Write-Output 'qa-batch: not ready to run flows; no APK was installed and no flow was run. Missing:'
+    Write-Output 'qa-batch: not ready to run flows; no emulator was connected or booted, no APK installed, no flow run. Missing:'
     foreach ($x in $missing) { Write-Output "  - $x" }
     Write-Output "Why: every screen's open flow and every mapped flow runs through the Maestro CLI."
     Write-Output "Get it: Maestro $ver (the version CI pins in .github/workflows/maestro.yml) from https://github.com/mobile-dev-inc/maestro/releases, and a Java 17 JDK."
     Write-Output "Installing them is the maintainer's to do (dev_ask); an agent never installs them."
     Write-Output 'What CI already has for each PR head (context only, from CI):'
-    foreach ($p in $plan) {
-        $info = Get-Plan $p.Pr
-        if (-not $info) { Write-Output "#$($p.Pr): head not readable"; continue }
-        Write-Output (Get-CiLine "#$($p.Pr)" $info.Sha)
+    foreach ($n in $Pr) {
+        $info = Get-Plan $n
+        if (-not $info) { Write-Output "#${n}: head not readable"; continue }
+        Write-Output (Get-CiLine "#$n" $info.Sha)
     }
     Write-Output "The CI result is not a QA pass: the screens still need QA's own light, dark and 2.0x look, so no screenshot was made and nothing was recorded."
     if ($DryRun) { Write-Output 'Dry run: a real run would be refused here with exit 2.' }
     exit $(if ($DryRun) { 0 } else { 2 })
 }
 Test-MaestroReady
+# vm1 first; vm2 (a fallback) only when it is already reachable. Never started or connected by a dry run.
+if ($fallbackNames.Count -gt 0) {
+    $emus = @($emus | Where-Object {
+        if ($fallbackNames -notcontains $_.name) { return $true }
+        $ser = Get-Serial $_
+        if ($_.local -ne $true -and -not $DryRun) { Invoke-Native $adbExe @('connect', $ser) | Out-Null }
+        return (Test-DeviceState $ser)
+    })
+    if ($emus.Count -eq 0) { Exit-Refused 'no emulator is up: the default one is not reachable.' }
+}
+$plan = @()
+for ($i = 0; $i -lt $Pr.Count; $i++) {
+    $plan += [pscustomobject]@{ Pr = $Pr[$i]; Emu = $emus[$i % $emus.Count] }
+}
 
 if ($DryRun) {
     Write-Output "qa-batch dry run: $($plan.Count) PR(s), $($emus.Count) emulator(s)"

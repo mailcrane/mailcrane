@@ -427,10 +427,10 @@ Set-Content -LiteralPath $summaryFile -Value 'earlier batch' -Encoding utf8
 $before = [IO.File]::ReadAllBytes($summaryFile)
 $savedMaestro = $env:QA_BATCH_MAESTRO
 $env:QA_BATCH_MAESTRO = Join-Path $dir 'no-such-maestro'
-$r = Run @('-Pr', '1,2,6', '-Config', $cfgOne, '-ApkDir', (Join-Path $dir 'apk'))
+$r = Run @('-Pr', '1,2,6', '-Config', $cfgTwo, '-ApkDir', (Join-Path $dir 'apk'))
 CheckRun $r ($r.Code -eq 2) "missing Maestro exits 2 (got $($r.Code))"
 CheckRun $r ($r.Out -match 'maestro' -and $r.Out.Contains($pinned) -and $r.Out -match 'releases' -and $r.Out -notmatch 'Java 17 or newer: not found') 'the message names maestro, the pinned version and the releases page'
-CheckRun $r ([string]::IsNullOrWhiteSpace($r.Log)) 'a refused run makes no adb connect, install or boot, and runs no maestro'
+CheckRun $r ([string]::IsNullOrWhiteSpace($r.Log)) 'a refused run (even with a fallback emulator in the config) makes no adb connect, install or boot, and runs no maestro'
 Check ([Linq.Enumerable]::SequenceEqual([byte[]]$before, [byte[]][IO.File]::ReadAllBytes($summaryFile))) 'an earlier batch-summary.txt is unchanged after a refused run'
 CheckRun $r ($r.Out -match '#1 \(aaaaaaa\): maestro\.yml run 123456 success: flows success, flows-mail success https://example\.test/123456') 'the fallback shows the SHA, the newest non-cancelled run and each job'
 CheckRun $r ($r.Out -match 'no maestro\.yml run for bbbbbbb' -and $r.Out -match "main's, not this PR's\): run 999") 'a PR with no run says so and labels main''s run as main''s'
