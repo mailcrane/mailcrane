@@ -1,0 +1,13 @@
+# Compose's "Show suggestions from your contacts?" card (#2252): it shows once a
+# recipient is typed on an account with no answer yet, and with the keyboard up it
+# pushed the Message field off screen on CI's emulator. "No thanks" keeps the
+# contacts permission unasked. Hides the keyboard first, so the fields below are
+# on screen; a no-op when the card isn't there. A subflow, never run alone.
+appId: app.mailcrane.debug
+---
+- hideKeyboard
+- runFlow:
+    when:
+      visible: "Show suggestions from your contacts.*"
+    commands:
+      - tapOn: "No thanks"

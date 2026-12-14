@@ -15,6 +15,7 @@ tags: [dev-mail]
 - inputText: "test@example.org"
 - tapOn: "Subject"
 - inputText: ${output.subject}
+- runFlow: ../common/dismiss-contacts-prompt.yaml
 - tapOn: "Message"
 - inputText: "Maestro undo body"
 - hideKeyboard

@@ -342,7 +342,7 @@ foreach ($flow in 'search-finds-message', 'compose-opens') {
 $mailExtra = @('Maestro undo body', 'Maestro archive body', '1993', '1465', 'maestro-never-shown-text', (Get-Content -LiteralPath (Join-Path $repoRoot 'tests/fixtures/mime/hidden-remote-image.eml') -Raw))
 $mailFlows = @(Get-ChildItem -LiteralPath (Join-Path $repoRoot 'android/maestro/mail') -Filter *.yaml | ForEach-Object { "android/maestro/mail/$($_.Name)" })
 Check ($mailFlows.Count -eq 4) "android/maestro/mail has the four mail flows (got $($mailFlows.Count))"
-foreach ($flow in @($mailFlows) + 'android/maestro/common/start-with-dev-mail.yaml') {
+foreach ($flow in @($mailFlows) + 'android/maestro/common/start-with-dev-mail.yaml' + 'android/maestro/common/dismiss-contacts-prompt.yaml') {
     $bad = Test-SelectorsReal (Join-Path $repoRoot $flow) $repoRoot $mailExtra
     Check ($bad.Count -eq 0) "every selector in $flow is a string in strings.xml, a fixture text or a testTag$(if ($bad.Count) { ': ' + ($bad -join ', ') })"
 }
