@@ -31,6 +31,8 @@ import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.window.DialogProperties
+import androidx.compose.ui.window.SecureFlagPolicy
 import androidx.hilt.lifecycle.viewmodel.compose.hiltViewModel
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
@@ -50,6 +52,7 @@ import app.mailcrane.core.SyncFailure
 import app.mailcrane.oauth.OAuthResult
 import app.mailcrane.oauth.OAuthSignIn
 import app.mailcrane.oauth.PendingOAuth
+import app.mailcrane.security.SecureWindowWhileShown
 import app.mailcrane.ui.text.ltrIsolate
 import dagger.hilt.android.lifecycle.HiltViewModel
 import kotlinx.coroutines.CancellationException
@@ -462,8 +465,12 @@ internal fun UpdatePasswordContent(
     // A pasted trailing line break is dropped; one inside can't be sent (#895 review).
     val toSave = password.trimEnd('\r', '\n')
     val unusable = toSave.any { it == '\r' || it == '\n' || it == '\u0000' }
+    // A password is typed here, so no Recents thumbnail, screenshot or recording while it's shown (#2316): the
+    // Activity's window through the request, and the dialog's own window, which doesn't follow it once shown.
+    SecureWindowWhileShown()
     AlertDialog(
         onDismissRequest = { if (!checking) onDismiss() },
+        properties = DialogProperties(securePolicy = SecureFlagPolicy.SecureOn),
         title = { Text(stringResource(R.string.update_password_title)) },
         text = {
             // Scrolls at large text with the keyboard open, so the long error isn't cut off (#1001, as #594).

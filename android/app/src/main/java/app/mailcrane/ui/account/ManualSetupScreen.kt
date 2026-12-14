@@ -64,6 +64,7 @@ import app.mailcrane.core.FieldProblem
 import app.mailcrane.core.MailServer
 import app.mailcrane.oauth.OAuthResult
 import app.mailcrane.oauth.OAuthSignIn
+import app.mailcrane.security.SecureWindowWhileShown
 import app.mailcrane.ui.components.MailcraneTopBar
 import app.mailcrane.ui.text.isolate
 import app.mailcrane.ui.theme.outlinedButtonBorder
@@ -239,6 +240,8 @@ internal fun ManualFormContent(
                 enabled = enabled,
                 keyboardType = KeyboardType.Email,
             )
+            // The password can be shown, so no Recents thumbnail, screenshot or recording while it's here (#2316).
+            SecureWindowWhileShown()
             FormField(
                 value = state.password,
                 onValueChange = actions.onPasswordChange,

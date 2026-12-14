@@ -43,6 +43,7 @@ import app.mailcrane.core.AccountProtocol
 import app.mailcrane.core.ConnectionSecurity
 import app.mailcrane.core.Field
 import app.mailcrane.core.ServerConfig
+import app.mailcrane.security.SecureWindowWhileShown
 import app.mailcrane.settings.groups.LocalGroupScroll
 import app.mailcrane.ui.account.ErrorCard
 import app.mailcrane.ui.account.FormField
@@ -263,6 +264,8 @@ private fun EditForm(
             color = MaterialTheme.colorScheme.onSurfaceVariant,
             modifier = Modifier.testTag("server-password-note"),
         )
+        // The password can be shown, so no Recents thumbnail, screenshot or recording while it's here (#2316).
+        SecureWindowWhileShown()
         FormField(
             value = state.password,
             onValueChange = actions.onPasswordChange,

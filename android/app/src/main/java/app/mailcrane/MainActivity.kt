@@ -6,7 +6,6 @@ import android.content.pm.PackageManager
 import android.os.Build
 import android.os.Bundle
 import android.util.Log
-import android.view.WindowManager
 import android.widget.Toast
 import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
@@ -38,6 +37,7 @@ import app.mailcrane.core.CoreLog
 import app.mailcrane.security.AppLock
 import app.mailcrane.security.LockScreen
 import app.mailcrane.security.LockUi
+import app.mailcrane.security.keepWindowSecure
 import app.mailcrane.settings.MailboxDensity
 import app.mailcrane.settings.ThemeMode
 import app.mailcrane.settings.WelcomeTestMailButton
@@ -76,6 +76,7 @@ import dagger.hilt.android.AndroidEntryPoint
 import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import javax.inject.Inject
@@ -186,16 +187,8 @@ class MainActivity : FragmentActivity() {
                 }
         }
         // With the app lock on, no screenshots and a blank app-switcher preview (M5-03), unless the
-        // user allowed screenshots.
-        lifecycleScope.launch {
-            appLock.window.collect { w ->
-                if (w.secure) {
-                    window.addFlags(WindowManager.LayoutParams.FLAG_SECURE)
-                } else {
-                    window.clearFlags(WindowManager.LayoutParams.FLAG_SECURE)
-                }
-            }
-        }
+        // user allowed screenshots; and the same, whatever the lock says, while a password field is shown (#2316).
+        keepWindowSecure(appLock.window.map { it.secure })
         // Snoozed messages come back when the app opens and on the minute while it's shown (M4-06).
         lifecycleScope.launch {
             repeatOnLifecycle(Lifecycle.State.RESUMED) {
