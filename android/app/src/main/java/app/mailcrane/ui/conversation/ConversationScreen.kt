@@ -1,5 +1,7 @@
 package app.mailcrane.ui.conversation
 
+import android.content.Context
+import android.content.res.Resources
 import android.net.Uri
 import android.text.format.DateFormat
 import androidx.activity.compose.LocalActivity
@@ -99,6 +101,7 @@ import app.mailcrane.ui.components.UndoSnackbarHost
 import app.mailcrane.ui.components.dismissShownUndo
 import app.mailcrane.ui.components.followUndoOffers
 import app.mailcrane.ui.components.tapThroughFling
+import app.mailcrane.ui.compose.ComposePrefill
 import app.mailcrane.ui.compose.ReplyRequest
 import app.mailcrane.ui.folders.takesMoves
 import app.mailcrane.ui.message.DeleteThisForGoodDialog
@@ -112,8 +115,8 @@ import app.mailcrane.ui.message.MessageViewModel
 import app.mailcrane.ui.message.MessageWebView
 import app.mailcrane.ui.message.MoveDialog
 import app.mailcrane.ui.message.actionRefusalText
+import app.mailcrane.ui.message.followLink
 import app.mailcrane.ui.message.openAttachment
-import app.mailcrane.ui.message.openLink
 import app.mailcrane.ui.message.quoteHeader
 import app.mailcrane.ui.message.rememberAttachmentHandlers
 import app.mailcrane.ui.messagelist.FollowOpenRow
@@ -775,6 +778,8 @@ fun ConversationScreen(
     onOpenMessage: (Long) -> Unit,
     /** Reply, Reply all or Forward on an expanded message (#1383), as the reader builds it. */
     onReply: (ReplyRequest) -> Unit = {},
+    /** Opens Compose from a mail link in an expanded message (#2359), with that message's account. */
+    onComposeTo: (ComposePrefill) -> Unit = {},
     /** The message ids shown, in order, for "After deleting or moving" (M4-15). */
     onShownMessages: (List<Long>) -> Unit = {},
     /**
@@ -876,6 +881,7 @@ fun ConversationScreen(
                 onLaidOut = this.onLaidOut,
                 snackbar = snackbar,
                 onReply = onReply,
+                onComposeTo = onComposeTo,
                 onOpenMessage = onOpenMessage,
                 conversation = viewModel,
                 store = cards ?: checkNotNull(LocalViewModelStoreOwner.current),
@@ -1213,6 +1219,7 @@ private fun ExpandedMessageBody(
     onLaidOut: (LaidOut) -> Unit,
     snackbar: SnackbarHostState,
     onReply: (ReplyRequest) -> Unit,
+    onComposeTo: (ComposePrefill) -> Unit,
     onOpenMessage: (Long) -> Unit,
     conversation: ConversationViewModel,
     /** The conversation's own view model store, cleared with it (#1383 review). */
@@ -1227,6 +1234,7 @@ private fun ExpandedMessageBody(
             onLaidOut,
             snackbar,
             onReply,
+            onComposeTo,
             onOpenMessage,
             conversation,
             store,
@@ -1277,6 +1285,7 @@ private fun LoadedMessageBody(
     onLaidOut: (LaidOut) -> Unit,
     snackbar: SnackbarHostState,
     onReply: (ReplyRequest) -> Unit,
+    onComposeTo: (ComposePrefill) -> Unit,
     onOpenMessage: (Long) -> Unit,
     conversation: ConversationViewModel,
     store: ViewModelStoreOwner,
@@ -1330,28 +1339,10 @@ private fun LoadedMessageBody(
             lifecycle.repeatOnLifecycle(Lifecycle.State.RESUMED) { viewModel.markReadAfterDelay() }
         }
     }
+    val composeTo by rememberUpdatedState(onComposeTo)
     CollectPending(viewModel.effects, once = { it.onlyOnce }) { effect ->
-        when (effect) {
-            is MessageEffect.OpenLink -> openLink(context, Uri.parse(effect.url))
-            is MessageEffect.ActionRefused ->
-                snackbar.showSnackbar(resources.getString(actionRefusalText(effect.reason)))
-            is MessageEffect.Unsubscribed ->
-                snackbar.showSnackbar(
-                    resources.getString(if (effect.success) R.string.unsubscribe_done else R.string.unsubscribe_failed),
-                )
-            is MessageEffect.OpenAttachment ->
-                if (!openAttachment(context, effect.file, effect.mimeType)) {
-                    snackbar.showSnackbar(resources.getString(R.string.attachment_cant_open))
-                }
-            MessageEffect.AttachmentCantOpen ->
-                snackbar.showSnackbar(resources.getString(R.string.attachment_cant_open))
-            // Unsubscribe, snooze's wake, share, print (#1407), "Always show images" (#555) and the reader's own
-            // actions are the full reader's: nothing here sends them.
-            MessageEffect.Close, is MessageEffect.Left, is MessageEffect.ComposeUnsubscribe,
-            is MessageEffect.OpenUnsubscribePage, is MessageEffect.Share, is MessageEffect.Print,
-            MessageEffect.TrustFailed,
-            -> {}
-        }
+        // The card's own message's account (#2359): in the Unified Inbox each card may be another account's.
+        cardEffect(effect, ready?.message?.accountId ?: message.accountId, context, resources, snackbar, composeTo)
     }
     val attachments = rememberAttachmentHandlers(viewModel, snackbar)
     val linkPreview by viewModel.linkPreview.collectAsStateWithLifecycle()
@@ -1394,6 +1385,45 @@ private fun LoadedMessageBody(
                 onOpenGone = { onOpenMessage(message.id) },
             ),
     )
+}
+
+/**
+ * What a conversation card does with its message's [effect] (#1383): what the full reader does, for each effect a card
+ * can send. A mail link opens Compose from [accountId], the card's message's account (#2359).
+ */
+internal suspend fun cardEffect(
+    effect: MessageEffect,
+    accountId: Long?,
+    context: Context,
+    resources: Resources,
+    snackbar: SnackbarHostState,
+    composeTo: (ComposePrefill) -> Unit,
+) {
+    when (effect) {
+        // A mail link opens Compose from the message's account, as in the reader (#1341).
+        is MessageEffect.OpenLink ->
+            followLink(effect.url, accountId, context, composeTo) {
+                snackbar.showSnackbar(resources.getString(R.string.share_link_refused))
+            }
+        is MessageEffect.ActionRefused ->
+            snackbar.showSnackbar(resources.getString(actionRefusalText(effect.reason)))
+        is MessageEffect.Unsubscribed ->
+            snackbar.showSnackbar(
+                resources.getString(if (effect.success) R.string.unsubscribe_done else R.string.unsubscribe_failed),
+            )
+        is MessageEffect.OpenAttachment ->
+            if (!openAttachment(context, effect.file, effect.mimeType)) {
+                snackbar.showSnackbar(resources.getString(R.string.attachment_cant_open))
+            }
+        MessageEffect.AttachmentCantOpen ->
+            snackbar.showSnackbar(resources.getString(R.string.attachment_cant_open))
+        // Unsubscribe, snooze's wake, share, print (#1407), "Always show images" (#555) and the reader's own
+        // actions are the full reader's: nothing here sends them.
+        MessageEffect.Close, is MessageEffect.Left, is MessageEffect.ComposeUnsubscribe,
+        is MessageEffect.OpenUnsubscribePage, is MessageEffect.Share, is MessageEffect.Print,
+        MessageEffect.TrustFailed,
+        -> {}
+    }
 }
 
 /** This conversation message as [ready] shows it: the copy where a move was followed to (#748). */

@@ -294,14 +294,9 @@ fun MessageScreen(
                 snackbar.showSnackbar(resources.getString(R.string.attachment_cant_open))
             MessageEffect.TrustFailed ->
                 snackbar.showSnackbar(resources.getString(R.string.message_images_trust_failed))
-            // A mail link opens Mailcrane's own Compose, from the message's account (#1341): sent out, it would come
-            // back as a second Mailcrane on top of this one.
             is MessageEffect.OpenLink ->
-                when (val mail = mailtoIn(effect.url)) {
-                    null -> openLink(context, Uri.parse(effect.url))
-                    is MailtoResult.Prefill ->
-                        composeTo(mail.prefill.copy(accountId = open?.message?.accountId?.takeIf { it > 0 }))
-                    MailtoResult.Refused -> snackbar.showSnackbar(resources.getString(R.string.share_link_refused))
+                followLink(effect.url, open?.message?.accountId, context, composeTo) {
+                    snackbar.showSnackbar(resources.getString(R.string.share_link_refused))
                 }
             is MessageEffect.OpenUnsubscribePage -> openLink(context, Uri.parse(effect.url))
             is MessageEffect.Unsubscribed ->
@@ -1429,6 +1424,25 @@ internal fun darkensMessageBody(
 /** [url]'s fields when it is a `mailto:` link (#1341), read with the share's parser and limits; null otherwise. */
 internal fun mailtoIn(url: String): MailtoResult? =
     if (url.startsWith("mailto:", ignoreCase = true)) parseMailto(url) else null
+
+/**
+ * Follows a tapped link, in the reader and in a conversation card alike (#2359). A mail link opens Mailcrane's own
+ * Compose from [accountId], the message's account (#1341): sent out, it would come back as a second Mailcrane on top
+ * of this one. One past the share's limits calls [refused]. A web link opens the browser; any other does nothing.
+ */
+internal suspend fun followLink(
+    url: String,
+    accountId: Long?,
+    context: Context,
+    composeTo: (ComposePrefill) -> Unit,
+    refused: suspend () -> Unit,
+) {
+    when (val mail = mailtoIn(url)) {
+        null -> openLink(context, Uri.parse(url))
+        is MailtoResult.Prefill -> composeTo(mail.prefill.copy(accountId = accountId?.takeIf { it > 0 }))
+        MailtoResult.Refused -> refused()
+    }
+}
 
 /** Opens a tapped web link in the browser; never inside Mailcrane. A mail link is [mailtoIn]'s. */
 internal fun openLink(

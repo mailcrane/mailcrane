@@ -1,0 +1,177 @@
+package app.mailcrane.ui.conversation
+
+import android.app.Application
+import android.content.Intent
+import android.net.Uri
+import androidx.compose.material3.SnackbarHostState
+import androidx.test.core.app.ApplicationProvider
+import app.mailcrane.R
+import app.mailcrane.ui.compose.ComposePrefill
+import app.mailcrane.ui.message.MessageEffect
+import app.mailcrane.ui.message.followLink
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.test.TestScope
+import kotlinx.coroutines.test.runCurrent
+import kotlinx.coroutines.test.runTest
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertNull
+import org.junit.Assert.assertTrue
+import org.junit.Test
+import org.junit.runner.RunWith
+import org.robolectric.RobolectricTestRunner
+import org.robolectric.Shadows.shadowOf
+import org.robolectric.annotation.Config
+
+/**
+ * #2359: a mail link in a conversation card does what it does in the full reader (#1341). A valid one opens Compose,
+ * prefilled, from the card's own message's account; a refused one says so; web links still open the browser, and
+ * any other scheme does nothing. The expected values are this test's own literals.
+ */
+@RunWith(RobolectricTestRunner::class)
+@Config(sdk = [35], application = Application::class, qualifiers = "en-rGB")
+class ConversationMailLinkTest {
+    private val app = ApplicationProvider.getApplicationContext<Application>()
+
+    /** What a card did with [effect]: what Compose was asked to open, the snackbar shown, the activity started. */
+    private data class Outcome(
+        val composed: List<ComposePrefill>,
+        val snackbar: String?,
+        val started: Intent?,
+    )
+
+    private fun TestScope.cardDoes(
+        effect: MessageEffect,
+        accountId: Long? = 7,
+    ): Outcome = act { composeTo, snackbar -> cardEffect(effect, accountId, app, app.resources, snackbar, composeTo) }
+
+    private fun TestScope.readerDoes(
+        url: String,
+        accountId: Long? = 7,
+    ): Outcome =
+        act { composeTo, snackbar ->
+            followLink(url, accountId, app, composeTo) {
+                snackbar.showSnackbar(app.resources.getString(R.string.share_link_refused))
+            }
+        }
+
+    private fun TestScope.act(handle: suspend ((ComposePrefill) -> Unit, SnackbarHostState) -> Unit): Outcome {
+        val composed = mutableListOf<ComposePrefill>()
+        val snackbar = SnackbarHostState()
+        val job = launch { handle({ composed += it }, snackbar) }
+        runCurrent()
+        val shown = snackbar.currentSnackbarData
+        shown?.dismiss()
+        runCurrent()
+        assertTrue("the effect finished", job.isCompleted)
+        return Outcome(composed, shown?.visuals?.message, shadowOf(app).nextStartedActivity)
+    }
+
+    @Test
+    fun aMailLinkOpensComposePrefilledFromTheCardsAccount() =
+        runTest {
+            val outcome = cardDoes(MessageEffect.OpenLink("mailto:someone@example.com?subject=Hi"), accountId = 7)
+            val prefill = outcome.composed.single()
+            assertEquals("someone@example.com", prefill.to)
+            assertEquals("Hi", prefill.subject)
+            assertEquals(7L, prefill.accountId)
+            assertNull(outcome.snackbar)
+            assertNull("nothing leaves Mailcrane", outcome.started)
+        }
+
+    @Test
+    fun eachCardUsesItsOwnMessagesAccount() =
+        runTest {
+            val link = MessageEffect.OpenLink("mailto:someone@example.com")
+            assertEquals(3L, cardDoes(link, accountId = 3).composed.single().accountId)
+            assertEquals(9L, cardDoes(link, accountId = 9).composed.single().accountId)
+        }
+
+    @Test
+    fun anUnknownAccountLeavesComposeOnItsDefault() =
+        runTest {
+            val link = MessageEffect.OpenLink("mailto:someone@example.com")
+            assertNull(cardDoes(link, accountId = 0).composed.single().accountId)
+            assertNull(cardDoes(link, accountId = null).composed.single().accountId)
+        }
+
+    @Test
+    fun anUpperCaseMailLinkIsAMailLinkToo() =
+        runTest {
+            assertEquals(
+                "someone@example.com",
+                cardDoes(MessageEffect.OpenLink("MAILTO:someone@example.com")).composed.single().to,
+            )
+        }
+
+    @Test
+    fun aRefusedMailLinkSaysSoAndOpensNothing() =
+        runTest {
+            val tooMany = (1..101).joinToString(",") { "r$it@example.org" }
+            val outcome = cardDoes(MessageEffect.OpenLink("mailto:$tooMany"))
+            assertTrue(outcome.composed.isEmpty())
+            assertEquals(app.getString(R.string.share_link_refused), outcome.snackbar)
+            assertNull(outcome.started)
+        }
+
+    @Test
+    fun aMailLinkNeverAttachesALocalFile() =
+        runTest {
+            val outcome =
+                cardDoes(MessageEffect.OpenLink("mailto:a@example.com?attach=file:///data/x&attachment=file:///data/y"))
+            assertTrue(outcome.composed.all { it.attachments.isEmpty() })
+        }
+
+    @Test
+    fun aWebLinkStillOpensTheBrowser() =
+        runTest {
+            val outcome = cardDoes(MessageEffect.OpenLink("https://example.com/a"))
+            assertEquals(Intent.ACTION_VIEW, outcome.started?.action)
+            assertEquals(Uri.parse("https://example.com/a"), outcome.started?.data)
+            assertTrue(outcome.composed.isEmpty())
+        }
+
+    @Test
+    fun anyOtherSchemeDoesNothing() =
+        runTest {
+            for (url in listOf("javascript:alert(1)", "intent://x#Intent;end", "tel:+441234567890")) {
+                assertEquals(url, Outcome(emptyList(), null, null), cardDoes(MessageEffect.OpenLink(url)))
+            }
+        }
+
+    @Test
+    fun aCardFollowsALinkAsTheReaderDoes() =
+        runTest {
+            val tooMany = (1..101).joinToString(",") { "r$it@example.org" }
+            val urls =
+                listOf(
+                    "mailto:someone@example.com?subject=Hi&cc=c@example.org&body=line%0Aone",
+                    "mailto:?subject=x",
+                    "mailto:%C3%A9l%C3%A8ve@example.org",
+                    "mailto:$tooMany",
+                    "https://example.com",
+                    "http://example.com",
+                    "javascript:alert(1)",
+                )
+            for (url in urls) {
+                val card = cardDoes(MessageEffect.OpenLink(url))
+                val reader = readerDoes(url)
+                assertEquals(url, reader.composed, card.composed)
+                assertEquals(url, reader.snackbar, card.snackbar)
+                assertEquals(url, reader.started?.data, card.started?.data)
+            }
+        }
+
+    @Test
+    fun aCardsOtherNoticesStillShow() =
+        runTest {
+            assertEquals(
+                app.getString(R.string.attachment_cant_open),
+                cardDoes(MessageEffect.AttachmentCantOpen).snackbar,
+            )
+            assertEquals(app.getString(R.string.unsubscribe_done), cardDoes(MessageEffect.Unsubscribed(true)).snackbar)
+            assertEquals(
+                app.getString(R.string.unsubscribe_failed),
+                cardDoes(MessageEffect.Unsubscribed(false)).snackbar,
+            )
+        }
+}
