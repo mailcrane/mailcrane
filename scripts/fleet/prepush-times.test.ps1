@@ -41,12 +41,12 @@ try {
     Check ($r.Code -eq 0 -and $r.Out -match '(?m)^::warning title=Fleet script tests::new-one\.test\.ps1 has no usable time file, so it is planned at the median, 10 s\. Add scripts/fleet/test-times\.d/new-one\.test\.ps1\.json' -and $r.Out -match 'fleet-times: ok') "a test with no time file warns and passes (got $($r.Code)):`n$($r.Out)"
     Check ($r.Out -notmatch 'a\.test\.ps1 has no usable') 'a test that has its time file is not named'
 
-    # The plan: two files of 400 s on one shard are over 600 s; on two shards they fit.
+    # The plan: two files of 400 s on one shard are over 420 s; on two shards they fit.
     $d = New-Fleet 'over' @('a.test.ps1', 'b.test.ps1') @{ 'a.test.ps1' = 400; 'b.test.ps1' = 400 }
     $r = Invoke-Check $d @('-Shards', '1')
-    Check ($r.Code -eq 1 -and $r.Out -match 'shard 1 is planned at 800 s, over the 600 s limit') "a shard over the limit: exit 1 and names the shard (got $($r.Code)):`n$($r.Out)"
+    Check ($r.Code -eq 1 -and $r.Out -match 'shard 1 is planned at 800 s, over the 420 s limit') "a shard over the limit: exit 1 and names the shard (got $($r.Code)):`n$($r.Out)"
     $r = Invoke-Check $d @('-Shards', '2')
-    Check ($r.Code -eq 0) "two shards of 400 s fit 600 s (got $($r.Code)):`n$($r.Out)"
+    Check ($r.Code -eq 0) "two shards of 400 s fit 420 s (got $($r.Code)):`n$($r.Out)"
     $r = Invoke-Check $d @('-Shards', '2', '-LimitSeconds', '300')
     Check ($r.Code -eq 1 -and $r.Out -match 'shard 1 is planned at 400 s, over the 300 s limit') 'two shards of 400 s do not fit a 300 s limit'
 
@@ -75,10 +75,10 @@ try {
         $out = (& powershell -NoProfile -ExecutionPolicy Bypass -File $prepush -Base main 2>&1 | ForEach-Object { "$_" }) -join "`n"
         Check ($LASTEXITCODE -eq 0 -and $out -match 'zz-new\.test\.ps1 has no usable time file' -and $out -match 'test-times\.d/zz-new\.test\.ps1\.json' -and $out -match 'fleet-times: ok') "prepush.ps1: a new test with no time file warns, names the file to add and passes (got $LASTEXITCODE):`n$out"
 
-        # A 700 s time file puts a shard over 600 s: prepush fails.
+        # A 700 s time file puts a shard over 420 s: prepush fails.
         Set-Time $times 'zz-new.test.ps1' 700
         $out = (& powershell -NoProfile -ExecutionPolicy Bypass -File $prepush -Base main 2>&1 | ForEach-Object { "$_" }) -join "`n"
-        Check ($LASTEXITCODE -eq 1 -and $out -match 'is planned at 700 s, over the 600 s limit') "prepush.ps1: a 700 s test fails the plan (got $LASTEXITCODE):`n$out"
+        Check ($LASTEXITCODE -eq 1 -and $out -match 'is planned at 700 s, over the 420 s limit') "prepush.ps1: a 700 s test fails the plan (got $LASTEXITCODE):`n$out"
 
         Set-Time $times 'zz-new.test.ps1' 7
         $out = (& powershell -NoProfile -ExecutionPolicy Bypass -File $prepush -Base main 2>&1 | ForEach-Object { "$_" }) -join "`n"
@@ -97,7 +97,7 @@ try {
         Invoke-Git add -A
         Invoke-Git commit -q -m slow
         $out = (& powershell -NoProfile -ExecutionPolicy Bypass -File $prepush -Base main 2>&1 | ForEach-Object { "$_" }) -join "`n"
-        Check ($LASTEXITCODE -eq 1 -and $out -match 'over the 600 s limit') "prepush.ps1: a time-file-only change over the limit fails (got $LASTEXITCODE):`n$out"
+        Check ($LASTEXITCODE -eq 1 -and $out -match 'over the 420 s limit') "prepush.ps1: a time-file-only change over the limit fails (got $LASTEXITCODE):`n$out"
 
         # Two branches, each adding a different test and its time file, merge with no conflict (#2127).
         Invoke-Git checkout -q -b one main
@@ -125,7 +125,7 @@ try {
             Check ($LASTEXITCODE -eq 0 -and $out -match 'test-times\.d/zz-new\.test\.ps1\.json' -and $out -match 'fleet-times: ok') "prepush.sh: no time file warns and passes (got $LASTEXITCODE):`n$out"
             Set-Time $times 'zz-new.test.ps1' 700
             $out = (& $sh $shScript main 2>&1 | ForEach-Object { "$_" }) -join "`n"
-            Check ($LASTEXITCODE -eq 1 -and $out -match 'over the 600 s limit') "prepush.sh: a 700 s test fails the plan (got $LASTEXITCODE):`n$out"
+            Check ($LASTEXITCODE -eq 1 -and $out -match 'over the 420 s limit') "prepush.sh: a 700 s test fails the plan (got $LASTEXITCODE):`n$out"
         } else {
             Write-Host "skip: no sh.exe next to git ($sh), so prepush.sh isn't run"
         }
