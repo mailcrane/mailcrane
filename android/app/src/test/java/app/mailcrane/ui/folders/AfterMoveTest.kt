@@ -243,6 +243,40 @@ class AfterMoveTest {
     }
 
     @Test
+    fun withSearchOpenedOverAnOpenMessageJAndKDoNothing() {
+        // #2307 self-review: side by side, a message opened from the folder list or a conversation stays open when
+        // search opens over that list; the list they'd step through is no longer on screen.
+        val fromList = StepPosition(3, 3, OpenedFrom.LIST, openThreadId = null, folderId = 1, searchShown = true)
+        assertNull(stepTarget(fromList, Origin(1, null, folder), neighboursIn(folder, 3), folder, thread, 1))
+        assertNull(stepTarget(fromList, Origin(1, null, folder), neighboursIn(folder, 3), folder, thread, -1))
+        val fromThread = StepPosition(12, 12, OpenedFrom.THREAD, openThreadId = 9, folderId = 1, searchShown = true)
+        assertNull(stepTarget(fromThread, Origin(1, 9, thread), neighboursIn(thread, 12), folder, thread, 1))
+        // Search closed again: both step as before.
+        assertEquals(
+            Step(4, OpenedFrom.LIST),
+            stepTarget(
+                fromList.copy(searchShown = false),
+                Origin(1, null, folder),
+                neighboursIn(folder, 3),
+                folder,
+                thread,
+                1,
+            ),
+        )
+        assertEquals(
+            Step(13, OpenedFrom.THREAD),
+            stepTarget(
+                fromThread.copy(searchShown = false),
+                Origin(1, 9, thread),
+                neighboursIn(thread, 12),
+                folder,
+                thread,
+                1,
+            ),
+        )
+    }
+
+    @Test
     fun fromAConversationWithNoOriginYetJAndKStillStayInIt() {
         // No folder selected when it opened, so no origin: the open conversation still decides, never a folder row.
         val position = StepPosition(12, 12, OpenedFrom.THREAD, openThreadId = 9, folderId = null)
