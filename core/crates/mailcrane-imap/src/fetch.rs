@@ -105,10 +105,21 @@ fn label_index(keyword: &str) -> Option<usize> {
         .position(|l| l.eq_ignore_ascii_case(keyword))
 }
 
-/// How many answers over a limit one [`Session::uid_fetch_headers`] call
-/// reads past before it skips the rest (#1285 review): enough to single out
-/// one or two oversized messages in a batch of a few hundred by halving.
+/// How many answers over a limit in a row one [`Session::uid_fetch_headers`]
+/// call reads past before it skips the rest (#1285 review): enough to
+/// single out one or two oversized messages side by side in a batch of a
+/// few hundred by halving. An answer that is read counts them from 0 again
+/// (#1913), so a batch with a few such messages spread through it reaches
+/// each, and a server that answers every request over the limit still
+/// costs this many commands.
 const MAX_OVER_LIMIT: usize = 20;
+
+/// How many answers over a limit one [`Session::uid_fetch_headers`] call
+/// reads past in all, in a row or not (#1913 review): a few oversized
+/// messages in a batch cost about one answer per halving each, but a server
+/// that answers every request for two or more UIDs over the limit, and
+/// each single UID within it, would otherwise cost a command per message.
+const MAX_OVER_LIMIT_TOTAL: usize = 4 * MAX_OVER_LIMIT;
 
 /// The result of fetching headers for a set of UIDs.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
@@ -723,16 +734,28 @@ impl Session {
     /// `max_literal`, or a FETCH line over the line cap, #1751) is read past, and the batch is asked for again in
     /// halves (#1285 review): one message whose answer alone is over the
     /// limit is skipped, so the same batch can't stop the folder syncing.
-    /// After [`MAX_OVER_LIMIT`] such answers in one call, what is left is
+    /// After [`MAX_OVER_LIMIT`] such answers in a row, what is left is
     /// skipped too, so a server that answers every request that way costs a
-    /// few commands, not one per message.
+    /// few commands, not one per message; an answer that is read starts the
+    /// count again (#1913), up to [`MAX_OVER_LIMIT_TOTAL`] in all. An
+    /// answer over the limit that loses news (EXISTS, EXPUNGE, VANISHED)
+    /// gives the session up and fails the whole call (#1915): the next
+    /// session's SELECT tells the news again, and the batch is asked for
+    /// again then, since returning part of it as done could move a sync
+    /// past messages it never read. A long FETCH line for none of the UIDs asked
+    /// for, such as a flag change for another message pushed during the
+    /// command, doesn't blame the batch: it is asked for once more as it is
+    /// (#1916).
     pub async fn uid_fetch_headers(&mut self, uids: &[u32]) -> Result<FetchedHeaders, ImapError> {
         let mut out = FetchedHeaders::default();
         // Halves still to fetch, the next one last: kept in the order asked.
-        let mut pending: Vec<&[u32]> = vec![uids];
+        // Each says whether it was already asked for again after a long
+        // line that was another message's (#1916).
+        let mut pending: Vec<(&[u32], bool)> = vec![(uids, false)];
         let mut over_limit = 0usize;
-        while let Some(part) = pending.pop() {
-            if over_limit >= MAX_OVER_LIMIT {
+        let mut over_limit_total = 0usize;
+        while let Some((part, retried)) = pending.pop() {
+            if over_limit >= MAX_OVER_LIMIT || over_limit_total >= MAX_OVER_LIMIT_TOTAL {
                 tracing::warn!(
                     batch = part.len(),
                     "skipped messages after too many answers over the limit"
@@ -744,16 +767,27 @@ impl Session {
                 Ok(got) => {
                     out.messages.extend(got.messages);
                     out.skipped.extend(got.skipped);
+                    over_limit = 0;
                 }
                 // Not poisoned: the rest of the answer was read past. A
                 // data line over the line cap counts too (#1751): an
                 // ENVELOPE with thousands of addresses, or a BODYSTRUCTURE
                 // with thousands of parts, is one line from any sender.
-                Err(ImapError::ResponseTooLarge | ImapError::LineTooLong)
+                Err(e @ (ImapError::ResponseTooLarge | ImapError::LineTooLong))
                     if !self.is_poisoned() =>
                 {
                     over_limit = over_limit.saturating_add(1);
-                    if let [only] = part {
+                    over_limit_total = over_limit_total.saturating_add(1);
+                    if !retried
+                        && matches!(e, ImapError::LineTooLong)
+                        && self.long_lines_elsewhere(part)
+                    {
+                        tracing::warn!(
+                            batch = part.len(),
+                            "a long line for another message; asking again"
+                        );
+                        pending.push((part, true));
+                    } else if let [only] = part {
                         tracing::warn!(
                             uid = only,
                             "skipped a message whose headers are over the limit"
@@ -761,14 +795,25 @@ impl Session {
                         out.skipped.push(Some(*only));
                     } else {
                         let (first, second) = part.split_at(part.len() / 2);
-                        pending.push(second);
-                        pending.push(first);
+                        pending.push((second, false));
+                        pending.push((first, false));
                     }
                 }
                 Err(e) => return Err(e),
             }
         }
         Ok(out)
+    }
+
+    /// Whether every long FETCH line the last answer read past is known to
+    /// be for a UID not in `part` (#1916). One whose UID isn't known could
+    /// be any message's, so it blames the batch as before.
+    fn long_lines_elsewhere(&self, part: &[u32]) -> bool {
+        let lines = self.long_lines();
+        !lines.is_empty()
+            && lines
+                .iter()
+                .all(|uid| uid.is_some_and(|uid| !part.contains(&uid)))
     }
 
     /// One `UID FETCH` of [`Session::uid_fetch_headers`].
