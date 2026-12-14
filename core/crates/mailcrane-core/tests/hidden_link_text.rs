@@ -523,6 +523,39 @@ fn text_a_direction_reorders_is_not_checked() {
     }
     let html = "<p>&#x200F;<a href=\"https://example.net/\"><span style=\"display:inline-block\">.com</span><span style=\"display:inline-block\">example</span></a>&#x200F;</p>";
     assert!(not_checked(html));
+    // An isolate is one neutral too (UAX #9 BD8, N1): a `dir` attribute of
+    // any value isolates (HTML's UA stylesheet), and right-to-left marks
+    // beside two of them draw them right to left (#2303 review).
+    for inner in [
+        "&#x200F;<span dir=\"ltr\">.com</span><span dir=\"ltr\">example</span>&#x200F;",
+        // A table box in an inline box is wrapped in an anonymous
+        // `inline-table` (CSS 2.1 §17.2.1), an atomic inline.
+        "&#x200F;<span><span style=\"display:table-cell\">.com</span></span><span><span style=\"display:table-cell\">example</span></span>&#x200F;",
+        "&#x200F;<span style=\"display:table-cell\">.com</span><span style=\"display:table-cell\">example</span>&#x200F;",
+        // Isolate and embedding controls in the text itself, even in one
+        // chunk: the marks around them are dropped as invisible.
+        "&#x200F;&#x2066;.com&#x2069;&#x2066;example&#x2069;&#x200F;",
+        "&#x200F;&#x2067;.com&#x2069;&#x2068;example&#x2069;&#x200F;",
+        "&#x202B;.com&#x202C; example",
+        "&#x202A;.com&#x202C;&#x202D;example&#x202C;",
+    ] {
+        assert!(not_checked(&example_net(inner)), "{inner}");
+    }
+    let html = "<p>&#x200F;<a href=\"https://example.net/\"><span dir=\"ltr\">.com</span><span dir=\"ltr\">example</span></a>&#x200F;</p>";
+    assert!(not_checked(html));
+    // What draws in source order stays checked: a left-to-right block, a
+    // `direction:ltr` (no isolate), a table of left-to-right cells (a
+    // button table, common in mail), and an isolate around the link.
+    for inner in [
+        "example<div dir=\"ltr\">.com</div>",
+        "example<span style=\"direction:ltr\">.com</span>",
+        "<table><tr><td>example</td><td>.com</td></tr></table>",
+    ] {
+        assert!(!not_checked(&example_net(inner)), "{inner}");
+    }
+    let html =
+        "<p><span dir=\"ltr\">see <a href=\"https://example.net/\">example.com</a></span></p>";
+    assert!(!not_checked(html));
     // One inline-block alone is one piece.
     let html = example_net("<span style=\"display:inline-block\">example.com</span>");
     assert!(!not_checked(&html));

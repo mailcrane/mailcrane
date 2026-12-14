@@ -530,6 +530,8 @@ fn collect_links(html: &str) -> Vec<LinkText> {
         /// such a frame: a float, a direction, an inline-block, a table box
         /// among right-to-left text (#2303).
         reordered: bool,
+        /// Its text holds an isolate or embedding control (#2303 review).
+        bidi_controls: bool,
     }
     /// What an open `<a>` is.
     #[derive(Clone, Copy, PartialEq, Eq)]
@@ -574,6 +576,19 @@ fn collect_links(html: &str) -> Vec<LinkText> {
             if seen.reorders_since(link.depth) {
                 link.reordered = true;
             }
+        }
+        // An isolate (LRI, RLI, FSI) or an embedding (LRE, RLE, LRO) in the
+        // text reorders it as a frame would: an isolate is one neutral
+        // (UAX #9 N1), so the right-to-left marks the check drops as
+        // invisible draw two of them right to left, and `drawn_order`
+        // resolves only RLO. Not checked, even in one chunk (#2303 review).
+        if chunk.chars().any(|c| {
+            matches!(
+                c,
+                '\u{2066}' | '\u{2067}' | '\u{2068}' | '\u{202A}' | '\u{202B}' | '\u{202D}'
+            )
+        }) {
+            link.bidi_controls = true;
         }
         let Some(attrs) = img else {
             if link.seen.len() < BUDGET {
@@ -659,9 +674,11 @@ fn collect_links(html: &str) -> Vec<LinkText> {
         // text can't be known. Not checked (#2279 review).
         let beside_alt = link.has_alt && link.pieces > 1;
         // Text drawn out of source order (a float, a direction, an
-        // inline-block, table boxes among right-to-left text) beside other text: the order it's drawn in
-        // isn't the order it's read in, nor known (#2303).
-        let reordered = link.reordered && link.pieces > 1;
+        // isolate, an inline-block, table boxes among right-to-left text or
+        // in an inline box) beside other text, or holding an isolate or
+        // embedding control: the order it's drawn in isn't the order it's
+        // read in, nor known (#2303).
+        let reordered = (link.reordered && link.pieces > 1) || link.bidi_controls;
         let mut text = if full == visible {
             visible
         } else {
@@ -787,6 +804,7 @@ fn collect_links(html: &str) -> Vec<LinkText> {
                         has_alt: false,
                         depth: seen.depth(),
                         reordered: false,
+                        bidi_controls: false,
                     });
                     links.push(LinkText {
                         href: href.clone(),

@@ -928,13 +928,20 @@ struct Frame {
     /// The direction it sets, when it names one: `Some(true)` for `rtl` (and
     /// `dir="auto"`, which may resolve to it), `Some(false)` for `ltr`.
     own_rtl: Option<bool>,
+    /// It isolates what it holds from the text around it: a `dir`
+    /// attribute of any value (the HTML UA stylesheet gives `[dir]`
+    /// `unicode-bidi: isolate`, HTML §15.3.5; #2303 review). An isolate is
+    /// one neutral in the paragraph around it (UAX #9 BD8, N1), so an invisible
+    /// right-to-left mark beside it draws it right to left, even when it is
+    /// `ltr` among left-to-right text.
+    isolates: bool,
     /// Its direction, inherited down the stack and set when the frame is
     /// pushed: right to left, or may be.
     rtl: bool,
     /// The highest place in the stack, at or below this frame, of a frame
     /// that draws what it holds out of source order (#2303): floated, setting
-    /// a direction, an inline-block, or a table box among right-to-left
-    /// text. Set when the frame is pushed, so the question "has one opened
+    /// a direction, an isolate, an inline-block, or a table box among
+    /// right-to-left text or inside an inline box. Set when the frame is pushed, so the question "has one opened
     /// since this depth?" is O(1).
     nearest_reorder: Option<usize>,
     /// The font size here, in px, inherited down the stack and set when the
@@ -965,6 +972,7 @@ impl Frame {
                 // a browser, so this only ever marks more (#2303).
                 "dir" => {
                     frame.sets_direction = true;
+                    frame.isolates = true;
                     frame.own_rtl = match value.trim().to_ascii_lowercase().as_str() {
                         "rtl" | "auto" => Some(true),
                         "ltr" => Some(false),
@@ -1209,6 +1217,23 @@ impl Frame {
                 .is_some_and(|d| matches!(d, "inline" | "inline-block" | "table-cell"))
     }
 
+    /// It is an inline box, which a table box inside wraps in an anonymous
+    /// `inline-table` (CSS 2.1 §17.2.1): `display:inline`, or no `display`
+    /// on an element that isn't a [`BLOCK`] or table one, and not floated.
+    fn inline_box(&self) -> bool {
+        !self.floated
+            && self.display.as_deref().map_or_else(
+                || {
+                    !BLOCK.contains(&self.name.as_str())
+                        && !matches!(
+                            self.name.as_str(),
+                            "table" | "tr" | "td" | "th" | "thead" | "tbody" | "tfoot" | "caption"
+                        )
+                },
+                |d| d == "inline",
+            )
+    }
+
     /// Whether a top margin, padding or border moves its text down (#1123
     /// self-review): a float always (#1716 review), else by its `display`,
     /// else a [`BLOCK`] element; not on a plain inline element.
@@ -1312,8 +1337,11 @@ impl Visibility {
     /// Bidirectional Algorithm, UAX #9); an inline-block is one neutral
     /// object, which a right-to-left character beside it, even an invisible
     /// mark, draws right to left (UAX #9 N1; CSS Writing Modes 3 §2.4), so it
-    /// always counts; and a table's cells are laid out right to left in a
-    /// right-to-left table (CSS 2.1 §17.5).
+    /// always counts, as does an isolate (a `dir` attribute) that isn't a
+    /// block of its own; a table's cells are laid out right to left in a right-to-left table (CSS 2.1 §17.5); and
+    /// a table box inside an inline box gets an anonymous `inline-table`
+    /// around it (CSS 2.1 §17.2.1), an atomic inline, neutral like an
+    /// inline-block (#2303 review).
     fn set_order(&self, frame: &mut Frame) {
         let parent = self.stack.last();
         let parent_rtl = parent.is_some_and(|p| p.rtl);
@@ -1334,8 +1362,19 @@ impl Visibility {
         // `ltr` among left-to-right text changes nothing (#2303
         // self-review); an unknown value may be read as anything.
         let direction = frame.sets_direction && (frame.own_rtl != Some(false) || parent_rtl);
-        let reorders =
-            frame.floated || direction || inline_box || (table_box && (parent_rtl || frame.rtl));
+        let isolate = frame.isolates && !breaks_line(frame);
+        // A table itself is block-level and splits the inline box around it;
+        // only a row, cell or group there is wrapped (CSS 2.1 §17.2.1).
+        let table_itself = match frame.display.as_deref() {
+            Some(display) => display == "table",
+            None => frame.name == "table",
+        };
+        let in_inline = !table_itself && parent.is_some_and(Frame::inline_box);
+        let reorders = frame.floated
+            || direction
+            || isolate
+            || inline_box
+            || (table_box && (parent_rtl || frame.rtl || in_inline));
         frame.nearest_reorder = if reorders {
             Some(self.stack.len())
         } else {
