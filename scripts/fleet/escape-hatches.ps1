@@ -19,7 +19,7 @@ $ForcedQaMarker = 'recorded with -Force before review cleared this head'
 # account known: none counts.
 function Test-ForcedQaPass([string] $Body, [string] $Login, [string] $Fleet) {
     if (-not $Fleet -or $Login -ne $Fleet) { return $false }
-    return ($Body -match '^\s*\*\*mailbot\.[a-z0-9]+:\*\*' -and $Body.Contains($ForcedQaMarker))
+    return ($Body -match '^\s*\*\*mailbot\.[A-Za-z0-9._-]+:\*\*' -and $Body.Contains("($ForcedQaMarker, asked by mailbot."))
 }
 
 # Comments in the GraphQL shape (createdAt, body, author.login) -> an ordered table of UTC day -> count.

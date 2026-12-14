@@ -100,21 +100,25 @@ try {
 
 # #2291: the escape hatches, per UTC day. Only the fleet account's own verdicts count as qa-pass -Force uses.
 $qaForced = '**mailbot.lead:** #7 aaaaaaa: QA light at aaaaaaa (recorded with -Force before review cleared this head, asked by mailbot.lead, ref #123, rule 113)'
+$qaDotted = '**mailbot.qa.2:** #7 aaaaaaa: QA light at aaaaaaa (recorded with -Force before review cleared this head, asked by mailbot.lead, ref #123, rule 113)'
+$qaQuote = "**mailbot.qa:** #7 aaaaaaa: QA light at aaaaaaa, see the earlier 'recorded with -Force before review cleared this head' comment"
 $qaPlain = '**mailbot.qa:** #7 aaaaaaa: QA light at aaaaaaa'
 $ehFrom = [datetime]::Parse('2026-12-13T00:00:00Z').ToUniversalTime(); $ehTo = [datetime]::Parse('2026-12-14T12:00:00Z').ToUniversalTime()
 $ehComments = @(
     @{ createdAt = '2026-12-13T09:00:00Z'; body = $qaForced; author = @{ login = $f } },
     @{ createdAt = '2026-12-14T08:00:00Z'; body = $qaForced; author = @{ login = $f } },
     @{ createdAt = '2026-12-14T08:30:00Z'; body = $qaForced; author = @{ login = $f } },
+    @{ createdAt = '2026-12-14T09:05:00Z'; body = $qaQuote; author = @{ login = $f } },
+    @{ createdAt = '2026-12-13T10:00:00Z'; body = $qaDotted; author = @{ login = $f } },
     @{ createdAt = '2026-12-14T09:00:00Z'; body = $qaPlain; author = @{ login = $f } },
     @{ createdAt = '2026-12-14T09:10:00Z'; body = $qaForced; author = @{ login = 'outsider' } },
     @{ createdAt = '2026-12-14T09:20:00Z'; body = "a human quoting: recorded with -Force before review cleared this head"; author = @{ login = $f } },
     @{ createdAt = '2026-12-12T09:00:00Z'; body = $qaForced; author = @{ login = $f } })
 $days = Get-ForcedQaDays $ehComments $f $ehFrom $ehTo
-Check ((Measure-Days $days) -eq 3 -and $days['2026-12-13'] -eq 1 -and $days['2026-12-14'] -eq 2) "qa-pass -Force verdicts are counted per day: the fleet account's own, signed by a seat, inside the window (got $(Format-Days $days))"
+Check ((Measure-Days $days) -eq 4 -and $days['2026-12-13'] -eq 2 -and $days['2026-12-14'] -eq 2) "qa-pass -Force verdicts are counted per day: the fleet account's own, signed by a seat, inside the window (got $(Format-Days $days))"
 Check ((Measure-Days (Get-ForcedQaDays $ehComments '' $ehFrom $ehTo)) -eq 0) 'no fleet account known: none counts'
 Check ((Format-Days ([ordered]@{})) -eq 'none') 'no uses read as "none"'
-Check ((Format-Days $days) -eq '2026-12-13: 1, 2026-12-14: 2 (3 in all)') "the days read as a line (got $(Format-Days $days))"
+Check ((Format-Days $days) -eq '2026-12-13: 2, 2026-12-14: 2 (4 in all)') "the days read as a line (got $(Format-Days $days))"
 $ehLog = Join-Path ([IO.Path]::GetTempPath()) "retro-force-log-$PID.log"
 try {
     [IO.File]::WriteAllText($ehLog, ("2026-12-13T10:00:00Z mailbot.dev1 b1 $('a' * 40)`r`n2026-12-14T10:00:00Z mailbot.dev2 b2 $('b' * 40)`r`n2026-12-14T10:00:00Z mailbot.dev3 b3 $('c' * 40)`r`n" +

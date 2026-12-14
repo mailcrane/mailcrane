@@ -213,7 +213,7 @@ if (-not (Get-ReviewClearance $Repo $head $account)) {
     if (-not "$AskedBy".Trim() -or -not "$Ref".Trim()) {
         Exit-Refused '-Force needs -AskedBy <seat> and -Ref <message or comment id> (who asked, and where), e.g. -Force -AskedBy mailbot.lead -Ref "#123"'
     }
-    if ($AskedBy -cnotmatch '^mailbot\.[a-z0-9]{1,30}\z') { Exit-Refused "-AskedBy must be a seat name like mailbot.lead, not '$AskedBy'" }
+    if ($AskedBy -cnotmatch '^mailbot\.[a-z0-9][a-z0-9.-]{0,29}\z') { Exit-Refused "-AskedBy must be a seat name like mailbot.lead, not '$AskedBy'" }
     if ($Ref -cnotmatch '^[A-Za-z0-9#:/_.-]{1,80}\z') { Exit-Refused '-Ref must be 1 to 80 characters of letters, digits and # : / _ . - (a message or comment id)' }
     $forced = $true
     Write-Output "qa-pass: warning: #$Pr $short isn't cleared by review; recording the pass because of -Force (rule 113)."
