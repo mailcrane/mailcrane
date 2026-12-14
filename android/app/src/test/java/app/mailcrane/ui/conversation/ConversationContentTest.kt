@@ -5,6 +5,7 @@ import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.material3.Text
+import androidx.compose.runtime.SideEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
@@ -349,6 +350,72 @@ class ConversationContentTest {
         compose.onNodeWithTag("body-2").assertExists()
         assertTrue("the third, below the screen: $visible", visible[3L] != true)
         compose.onNodeWithTag("body-3").assertDoesNotExist()
+    }
+
+    /**
+     * #2225 QA (row 1): while the first card's page has no height yet, the second card sits wholly on screen, but it
+     * only seems to: neither it nor the first counts as seen (so a trusted sender's images stay held) until the first
+     * is laid out. Without the fix the second counted as seen at once and fetched its images at open.
+     */
+    @Test
+    fun noCardAtOrBelowOneStillBeingLaidOutCountsAsShown() {
+        val shown = mutableMapOf<Long, Boolean>()
+        var firstLaidOut by mutableStateOf(false)
+        compose.setContent {
+            MailcraneTheme {
+                ConversationContent(
+                    title = "Lunch?",
+                    messages =
+                        listOf(
+                            message(1, "Ana", "Lunch?"),
+                            message(2, "Bob", "Re: Lunch?"),
+                            message(3, "Cy", "Re: Lunch?"),
+                        ),
+                    onBack = {},
+                    expanded = setOf(1L, 2L, 3L),
+                    expandedBody = { m ->
+                        shown[m.id] = this.shown
+                        val laidOut = if (m.id == 1L) firstLaidOut else true
+                        val report = onLaidOut
+                        SideEffect { report(laidOut) }
+                        Box(Modifier.fillMaxWidth().height(if (m.id == 3L) 2_000.dp else 50.dp))
+                    },
+                )
+            }
+        }
+        compose.waitForIdle()
+        val list = compose.onNodeWithTag("conversation").fetchSemanticsNode().boundsInRoot
+        val bob = compose.onNodeWithText("Bob").fetchSemanticsNode().boundsInRoot
+        assertTrue("the second card is on screen: $bob in $list", bob.bottom < list.center.y)
+        assertEquals("the first, still being laid out", false, shown[1L])
+        assertEquals("the second, only seemingly on screen", false, shown[2L])
+
+        firstLaidOut = true
+        compose.waitForIdle()
+        assertEquals(true, shown[1L])
+        assertEquals("laid out above it: seen", true, shown[2L])
+        assertEquals("only its header peeks in", false, shown[3L])
+    }
+
+    /** #2225 QA: a loading card isn't laid out; a failed one, or one with a plain-text body, is at once. */
+    @Test
+    fun aCardSaysWhetherItIsLaidOut() {
+        var state: MessageState by mutableStateOf(MessageState.Loading)
+        var laidOut: Boolean? = null
+        compose.setContent {
+            MailcraneTheme { ExpandedMessageCard(state = state, onRetry = {}, onLaidOut = { laidOut = it }) }
+        }
+        compose.waitForIdle()
+        assertEquals("loading", false, laidOut)
+        val plain = MessageBody.Plain("Hi", quoted = null)
+        state = MessageState.Ready(detail(message(1, "Ana", "Lunch?"), plain), remoteAllowed = false)
+        compose.waitForIdle()
+        assertEquals("plain text", true, laidOut)
+        state = MessageState.Loading
+        compose.waitForIdle()
+        state = MessageState.Failed(SyncErrorKind.NETWORK)
+        compose.waitForIdle()
+        assertEquals("failed", true, laidOut)
     }
 
     /**

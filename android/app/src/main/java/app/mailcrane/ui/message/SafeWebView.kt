@@ -27,6 +27,8 @@ import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.SideEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableIntStateOf
@@ -59,6 +61,7 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.viewinterop.AndroidView
 import app.mailcrane.R
 import app.mailcrane.core.InlinePart
+import kotlinx.coroutines.delay
 import java.io.ByteArrayInputStream
 
 /** The scheme the core rewrites `cid:` images to (`mailcrane-cid://part/<content-id>`). */
@@ -91,9 +94,15 @@ fun SafeWebView(
     modifier: Modifier = Modifier,
     darken: Boolean = false,
     pageLoad: Int = 0,
+    /**
+     * Whether the view has its page's height yet (#2225 QA): false from a new page until it's drawn; true for a page
+     * held at the height it had, and for the notice of a dead renderer.
+     */
+    onLaidOut: (Boolean) -> Unit = {},
 ) {
     val fontScale = LocalDensity.current.fontScale
     val currentInlinePart by rememberUpdatedState(inlinePart)
+    val currentOnLaidOut by rememberUpdatedState(onLaidOut)
     val currentOpenLink by rememberUpdatedState(onOpenLink)
     // The renderer died (#1802): the dead view leaves the composition at once (generation counts up, whatever the
     // HTML), so it's destroyed and never used again, even if new HTML arrives before the next frame. After a crash a
@@ -112,6 +121,8 @@ fun SafeWebView(
         if (crashed || justReloaded) gone = true else silentReloadAt = now
     }
     if (gone) {
+        // The notice has its own height.
+        SideEffect { currentOnLaidOut(true) }
         RenderGoneNotice(
             modifier = modifier,
             onRetry = { gone = false },
@@ -153,7 +164,23 @@ fun SafeWebView(
                 placeholder.intValue = 0
             }
         }
-        val onPageShown by rememberUpdatedState { placeholder.intValue = 0 }
+        // Whether the view has its page's height yet (#2225 QA), for onLaidOut: at once for a page that had one (held
+        // at it while it loads again); for a new one, once its page is drawn and has had [MessageWebView.SETTLE_MS] to
+        // reach Compose, or after [MessageWebView.DRAW_MAX_MS] if it's never drawn (a stuck renderer).
+        var drawn by remember(html, width, fontScale) { mutableStateOf(false) }
+        var laidOutPage by remember(html, width, fontScale) { mutableStateOf(lastHeight.intValue > 0) }
+        LaunchedEffect(html, width, fontScale, drawn, laidOutPage) {
+            if (laidOutPage) return@LaunchedEffect
+            delay(if (drawn) MessageWebView.SETTLE_MS else MessageWebView.DRAW_MAX_MS)
+            laidOutPage = true
+        }
+        // Read here, so a change composes again and is told.
+        val laidOutNow = laidOutPage
+        SideEffect { currentOnLaidOut(laidOutNow) }
+        val onPageShown by rememberUpdatedState {
+            placeholder.intValue = 0
+            drawn = true
+        }
         val onSettling by rememberUpdatedState { now: Boolean -> settling = now }
         AndroidView(
             modifier =

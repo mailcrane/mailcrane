@@ -668,6 +668,11 @@ internal fun MessageBodyContent(
      * the full reader answers, as for an invite.
      */
     receipt: ReceiptAnswering? = null,
+    /**
+     * Whether an HTML body's page has its own height yet (#2225 QA), from [SafeWebView]'s onLaidOut; a conversation's
+     * card holds the cards below it from counting as seen until it does. The quoted part, closed at first, doesn't say.
+     */
+    onBodyLaidOut: (Boolean) -> Unit = {},
 ) {
     val message = state.message
     Headers(message, headerExpanded) { onToggleHeader(message.id) }
@@ -698,7 +703,7 @@ internal fun MessageBodyContent(
         is MessageBody.Html -> {
             val dark = LocalDarkTheme.current
             val darken = darkenMessageBody()
-            val webView = @Composable { html: String, tag: String, m: Modifier ->
+            val webView = @Composable { html: String, tag: String, m: Modifier, laidOut: (Boolean) -> Unit ->
                 SafeWebView(
                     html = html,
                     allowRemote = state.remoteShown,
@@ -707,23 +712,24 @@ internal fun MessageBodyContent(
                     modifier = m.fillMaxWidth().testTag(tag),
                     darken = darken,
                     pageLoad = state.pageLoad,
+                    onLaidOut = laidOut,
                 )
             }
-            val document = @Composable { html: String, tag: String ->
+            val document = @Composable { html: String, tag: String, laidOut: (Boolean) -> Unit ->
                 if (dark && !darken) {
                     // Most HTML mail assumes a white page: show it on a light "paper" card in dark mode.
                     Surface(
                         shape = RoundedCornerShape(12.dp),
                         color = androidx.compose.ui.graphics.Color.White,
                         modifier = Modifier.fillMaxWidth().padding(horizontal = 8.dp),
-                    ) { webView(html, tag, Modifier.padding(4.dp)) }
+                    ) { webView(html, tag, Modifier.padding(4.dp), laidOut) }
                 } else {
-                    webView(html, tag, Modifier)
+                    webView(html, tag, Modifier, laidOut)
                 }
             }
-            document(body.html, "message-html")
+            document(body.html, "message-html", onBodyLaidOut)
             QuotedPart(body.quotedHtml, quoteShown, { onToggleQuote(message.id) }) {
-                document(it, MESSAGE_QUOTED_HTML)
+                document(it, MESSAGE_QUOTED_HTML) {}
             }
         }
         // The view model downloads the body before showing the message.

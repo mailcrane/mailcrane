@@ -15,6 +15,7 @@ import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.testTag
@@ -319,6 +320,69 @@ class ContentHeightTest {
         }
 
         assertEquals("its own height once the longest settle has passed", px, heightPx())
+    }
+
+    /**
+     * #2225 QA: a new page says it has its height only once it's drawn and that height has had the settle time to
+     * reach the list, so a conversation doesn't count the cards below it as seen while it has none. A page that
+     * had a height, back on screen, says so at once: it's held at that height.
+     */
+    @Test
+    fun aNewPageIsLaidOutOnlyOnceDrawn() {
+        val laidOut = mutableListOf<Boolean>()
+        var present by mutableStateOf(true)
+        compose.setContent {
+            LazyColumn {
+                item {
+                    if (present) {
+                        SafeWebView(
+                            html = "<p>Lunch?</p>",
+                            allowRemote = false,
+                            inlinePart = { null },
+                            onOpenLink = {},
+                            onLaidOut = { laidOut += it },
+                        )
+                    }
+                }
+            }
+        }
+        compose.waitForIdle()
+        page(DRAWN_PX)
+        assertEquals("settled, but its page not drawn yet", false, laidOut.last())
+
+        drawn()
+        assertEquals("drawn, its height not yet through to the list", false, laidOut.last())
+        timePasses(MessageWebView.SETTLE_MS)
+        assertEquals("drawn and settled", true, laidOut.last())
+
+        present = false
+        compose.waitForIdle()
+        laidOut.clear()
+        present = true
+        compose.waitForIdle()
+        assertEquals("back, at the height it had", listOf(true), laidOut.distinct())
+    }
+
+    /** #2225 QA: a page never drawn (a stuck renderer) doesn't hold the cards below it for ever. */
+    @Test
+    fun aPageNeverDrawnIsLaidOutAfterTheLongestWait() {
+        var laidOut: Boolean? = null
+        compose.setContent {
+            SafeWebView(html = "<p>Lunch?</p>", allowRemote = false, inlinePart = { null }, onOpenLink = {}) {
+                laidOut = it
+            }
+        }
+        compose.waitForIdle()
+        assertEquals(false, laidOut)
+        timePasses(MessageWebView.DRAW_MAX_MS)
+        assertEquals(true, laidOut)
+    }
+
+    /** [ms] pass, on the compose clock and the main looper alike. */
+    private fun timePasses(ms: Long) {
+        compose.mainClock.advanceTimeBy(ms + 16)
+        compose.runOnUiThread { shadowOf(Looper.getMainLooper()).idleFor(Duration.ofMillis(ms + 16)) }
+        compose.waitForIdle()
     }
 
     @Composable
