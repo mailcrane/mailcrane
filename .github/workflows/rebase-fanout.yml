@@ -1,8 +1,8 @@
 # Tells a fleet PR's owner when it needs attention because of something that
 # happened elsewhere, which gives the PR itself no event (#691):
 #
-#   needs-rebase    on every push to main, each open fleet PR into main is
-#                   checked. One that now conflicts gets the label and one
+#   needs-rebase    on every push to main, and when a draft turns ready, each
+#                   open fleet PR into main is checked; a draft is not newly labelled. One that now conflicts gets the label and one
 #                   comment naming the files both sides changed since the PR
 #                   branched; the label comes off once it merges cleanly again.
 #   queue-ejected   when the merge queue drops a fleet PR, it gets the label
@@ -25,7 +25,7 @@ on:
   push:
     branches: [main]
   pull_request:
-    types: [dequeued, enqueued]
+    types: [dequeued, enqueued, ready_for_review]
   workflow_dispatch:
 
 permissions:
@@ -38,7 +38,8 @@ concurrency:
 
 jobs:
   needs-rebase:
-    if: github.event_name != 'pull_request'
+    # A push to main, a dispatch, or a draft turning ready (#2290): its conflict is caught once, not on every push.
+    if: github.event_name != 'pull_request' || github.event.action == 'ready_for_review'
     runs-on: ubuntu-latest
     timeout-minutes: 10
     permissions:
@@ -71,7 +72,7 @@ jobs:
             async function fleetPrs() {
               const query = `query($owner:String!,$repo:String!){repository(owner:$owner,name:$repo){
                 pullRequests(states:OPEN, baseRefName:"main", labels:["fleet"], first:100){
-                  nodes{ number mergeable headRefOid author{login} labels(first:50){nodes{name}} }}}}`;
+                  nodes{ number isDraft mergeable headRefOid author{login} labels(first:50){nodes{name}} }}}}`;
               let nodes = [];
               for (let attempt = 0; attempt < 8; attempt++) {
                 nodes = (await github.graphql(query, { owner, repo })).repository.pullRequests.nodes;
@@ -104,8 +105,10 @@ jobs:
 
             for (const pr of await fleetPrs()) {
               const has = pr.labels.nodes.some(l => l.name === LABEL);
-              core.info(`#${pr.number}: ${pr.mergeable}`);
-              if (pr.mergeable === 'CONFLICTING' && !has) {
+              core.info(`#${pr.number}: ${pr.mergeable}${pr.isDraft ? ' (draft)' : ''}`);
+              // A draft isn't labelled (#2290): its owner is still working on it, and it gets the label when it
+              // turns ready. A draft that already has the label still loses it once it merges cleanly.
+              if (pr.mergeable === 'CONFLICTING' && !has && !pr.isDraft) {
                 await github.rest.issues.addLabels({ owner, repo, issue_number: pr.number, labels: [LABEL] });
                 const seat = await seatOf(pr.number, pr.author?.login);
                 const files = await overlap(pr);
@@ -127,6 +130,7 @@ jobs:
   queue-ejected:
     if: >-
       github.event_name == 'pull_request' &&
+      github.event.action != 'ready_for_review' &&
       contains(github.event.pull_request.labels.*.name, 'fleet')
     runs-on: ubuntu-latest
     timeout-minutes: 5

@@ -33,7 +33,8 @@ permissions:
 
 concurrency:
   group: maestro-${{ github.event_name }}-${{ github.ref }}
-  cancel-in-progress: true
+  # Only a newer push to the same PR cancels an older run; main, a schedule and a dispatch never (#2290).
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 env:
   # Same as ndkVersion in android/app/build.gradle.kts.

@@ -10,7 +10,7 @@
 #
 # Triggers (#1045): label changes (QA's qa-pass.ps1 adds a label, which raises
 # one); opening a PR; a push to a PR that already has needs-qa (synchronize,
-# skipped at job level for any other PR, so it takes no runner); and a dispatch
+# skipped at job level for any other PR, so it takes no runner; a person marking a draft ready runs it too, #2290); and a dispatch
 # from CI's labeller when it newly adds needs-qa, which it does with the workflow
 # token: that raises no label event, but a workflow_dispatch from it does run.
 # QA's own status (#866): the `status` trigger lives in qa-gate-from-status.yml (#1199), since a
@@ -39,7 +39,7 @@ name: QA gate
 
 on:
   pull_request_target: # zizmor: ignore[dangerous-triggers] main's scripts only; nothing from the PR is checked out or run
-    types: [opened, reopened, synchronize, labeled, unlabeled]
+    types: [opened, reopened, synchronize, ready_for_review, labeled, unlabeled]
   workflow_dispatch:
     inputs:
       pr:
@@ -51,7 +51,9 @@ permissions: {}
 
 jobs:
   qa-gate:
-    # A push (synchronize) to a PR without needs-qa skips the job: no runner, nothing to do.
+    # A push (synchronize) to a PR without needs-qa skips the job: no runner, nothing to do. A push to a
+    # draft still runs it: CI's auto-ready marks a draft ready with the workflow token, which raises no
+    # ready_for_review event, so skipping drafts would leave such a head with no gate (#2290 review).
     if: >-
       github.repository == 'mailcrane/mailcrane' &&
       (github.event_name == 'workflow_dispatch' ||
