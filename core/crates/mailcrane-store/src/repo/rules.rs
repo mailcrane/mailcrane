@@ -53,6 +53,20 @@ pub struct NewRule {
     pub actions: Vec<RuleAction>,
 }
 
+/// A value stored mail holds, with how often and how recently (#2332): a
+/// sender address or a List-Id, for the rule editor's suggestions.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RuleValueStat {
+    /// The address (lower-cased as ASCII by SQLite) or the List-Id, as stored.
+    pub value: String,
+    /// The sender's display name on the newest message; `None` for a List-Id.
+    pub name: Option<String>,
+    /// Messages holding it.
+    pub messages: u32,
+    /// The newest of their dates (Unix seconds).
+    pub newest: i64,
+}
+
 /// A stored rule.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Rule {
@@ -426,6 +440,80 @@ impl Store {
             out.push((header, list_id));
         }
         Ok(out)
+    }
+
+    /// Sender addresses of stored mail (not hidden, not flagged `\Deleted`),
+    /// of `account`'s folders or every account's, with their message count,
+    /// newest date and the name on the newest message (#2332). One grouped
+    /// statement; read only. Rows without an address are left out.
+    pub fn rule_sender_stats(
+        &self,
+        account: Option<AccountId>,
+    ) -> Result<Vec<RuleValueStat>, StoreError> {
+        // SQLite: with one max() aggregate, the bare `from_name` comes from
+        // the row holding the maximum (the newest message).
+        self.value_stats(
+            "SELECT lower(m.from_addr) AS v, COUNT(*), max(m.date), m.from_name \
+             FROM messages m JOIN folders f ON f.id = m.folder_id \
+             WHERE m.hidden = 0 AND m.deleted = 0 AND m.from_addr IS NOT NULL \
+             AND (?1 IS NULL OR f.account_id = ?1) GROUP BY v",
+            account,
+        )
+    }
+
+    /// The List-Ids of stored mail (as for [`Self::rule_sender_stats`]), with
+    /// their message count and newest date (#2332). One grouped statement.
+    pub fn rule_list_id_stats(
+        &self,
+        account: Option<AccountId>,
+    ) -> Result<Vec<RuleValueStat>, StoreError> {
+        self.value_stats(
+            "SELECT m.list_id AS v, COUNT(*), max(m.date), NULL \
+             FROM messages m JOIN folders f ON f.id = m.folder_id \
+             WHERE m.hidden = 0 AND m.deleted = 0 AND m.list_id IS NOT NULL \
+             AND (?1 IS NULL OR f.account_id = ?1) GROUP BY v",
+            account,
+        )
+    }
+
+    fn value_stats(
+        &self,
+        sql: &str,
+        account: Option<AccountId>,
+    ) -> Result<Vec<RuleValueStat>, StoreError> {
+        let mut stmt = self.conn.prepare_cached(sql)?;
+        let mut rows = stmt.query(params![account.map(|a| a.0)])?;
+        let mut out = Vec::new();
+        while let Some(r) = rows.next()? {
+            let Some(value) = r.get::<_, Option<String>>(0)? else {
+                continue;
+            };
+            out.push(RuleValueStat {
+                value,
+                messages: narrow(r.get::<_, i64>(1)?, "messages")?,
+                newest: r.get::<_, Option<i64>>(2)?.unwrap_or_default(),
+                name: r.get::<_, Option<String>>(3)?,
+            });
+        }
+        Ok(out)
+    }
+
+    /// The subjects and dates of the newest `limit` stored messages (as for
+    /// [`Self::rule_sender_stats`]), newest first (#2332).
+    pub fn rule_recent_subjects(
+        &self,
+        account: Option<AccountId>,
+        limit: u32,
+    ) -> Result<Vec<(String, i64)>, StoreError> {
+        let mut stmt = self.conn.prepare_cached(
+            "SELECT m.subject, m.date FROM messages m JOIN folders f ON f.id = m.folder_id \
+             WHERE m.hidden = 0 AND m.deleted = 0 AND (?1 IS NULL OR f.account_id = ?1) \
+             ORDER BY m.date DESC, m.id DESC LIMIT ?2",
+        )?;
+        let rows = stmt.query_map(params![account.map(|a| a.0), limit], |r| {
+            Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?))
+        })?;
+        Ok(rows.collect::<Result<_, _>>()?)
     }
 }
 

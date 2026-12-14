@@ -27,7 +27,8 @@
 mod links;
 
 pub use links::{
-    normalize_subject, thread_links, ThreadLinks, MAX_REFERENCES, SUBJECT_WINDOW_SECS,
+    normalize_subject, strip_reply_prefixes, thread_links, ThreadLinks, MAX_REFERENCES,
+    SUBJECT_WINDOW_SECS,
 };
 
 use crate::events::{CoreEvent, EventListener};

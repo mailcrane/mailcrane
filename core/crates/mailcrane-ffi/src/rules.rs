@@ -10,6 +10,7 @@
 use crate::actions::now;
 use crate::sync::{ListenerAdapter, SyncEngine};
 use mailcrane_core::rules;
+use mailcrane_core::rules::suggest;
 use mailcrane_store::{
     AccountId, FolderId, NewRule, RuleAction, RuleCondition, RuleId, ServerRulesState, Store,
 };
@@ -187,17 +188,22 @@ fn to_store(input: &RuleInput) -> Result<NewRule, RulesFailure> {
             .map(RuleAction::from)
             .collect(),
     };
-    let empty_text = rule.conditions.iter().any(|c| match c {
+    if rule.name.is_empty() || !conditions_complete(&rule.conditions) || rule.actions.is_empty() {
+        return Err(RulesFailure::Invalid);
+    }
+    Ok(rule)
+}
+
+/// At least one condition, and no text condition with empty text.
+fn conditions_complete(conditions: &[RuleCondition]) -> bool {
+    let empty_text = conditions.iter().any(|c| match c {
         RuleCondition::From(t)
         | RuleCondition::ToCc(t)
         | RuleCondition::Subject(t)
         | RuleCondition::ListId(t) => t.is_empty(),
         RuleCondition::HasAttachment | RuleCondition::OlderThanDays(_) => false,
     });
-    if rule.name.is_empty() || rule.conditions.is_empty() || rule.actions.is_empty() || empty_text {
-        return Err(RulesFailure::Invalid);
-    }
-    Ok(rule)
+    !conditions.is_empty() && !empty_text
 }
 
 fn open(db_path: &str) -> Result<Store, RulesFailure> {
@@ -298,6 +304,190 @@ pub fn move_rule(db_path: String, id: i64, index: u32) -> Result<(), RulesFailur
     open(&db_path)?
         .move_rule(RuleId(id), index)
         .map_err(|_| RulesFailure::Storage)
+}
+
+/// The condition a suggested value is for (#2332).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, uniffi::Enum)]
+pub enum RuleField {
+    From,
+    ToOrCc,
+    Subject,
+    ListId,
+}
+
+impl From<RuleField> for suggest::SuggestField {
+    fn from(f: RuleField) -> Self {
+        match f {
+            RuleField::From => Self::From,
+            RuleField::ToOrCc => Self::ToOrCc,
+            RuleField::Subject => Self::Subject,
+            RuleField::ListId => Self::ListId,
+        }
+    }
+}
+
+/// A value the rule editor can offer for a text condition, from stored
+/// mail (#2332). Any sender writes it.
+#[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
+pub struct RuleValueSuggestion {
+    /// What picking it fills in: the text the rule will compare.
+    pub value: String,
+    /// `value` as shown: without controls, bidi controls or invisible
+    /// characters.
+    pub shown: String,
+    /// The sender's (or identity's) display name as one shown line, or
+    /// empty.
+    pub detail: String,
+    /// Messages it was seen on (0 for the account's own addresses).
+    pub messages: u32,
+}
+
+/// Up to `limit` (clamped to 1..=50) suggested values for `field`, from the
+/// mail of `account_id` (`None`: every account's, merged by value). An
+/// empty `prefix` gives the top values; otherwise those containing it,
+/// ignoring case and accents. Writes nothing.
+#[uniffi::export]
+pub fn suggest_rule_values(
+    db_path: String,
+    account_id: Option<i64>,
+    field: RuleField,
+    prefix: String,
+    limit: u32,
+) -> Result<Vec<RuleValueSuggestion>, RulesFailure> {
+    let store = open(&db_path)?;
+    let found = suggest::suggest_values(
+        &store,
+        account_id.map(AccountId),
+        field.into(),
+        &prefix,
+        limit,
+    )
+    .map_err(|_| RulesFailure::Storage)?;
+    Ok(found
+        .into_iter()
+        .map(|s| RuleValueSuggestion {
+            shown: match field {
+                RuleField::Subject => crate::messages::display_line(&s.value),
+                RuleField::From | RuleField::ToOrCc | RuleField::ListId => {
+                    crate::messages::display_bare(&s.value)
+                }
+            },
+            detail: crate::messages::display_line(&s.name),
+            messages: s.messages,
+            value: s.value,
+        })
+        .collect())
+}
+
+/// What a rule made from one message starts with (#2332). The values are
+/// as stored, for the rule to compare; the sender writes all of them.
+#[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
+pub struct RulePrefill {
+    pub account_id: i64,
+    pub folder_id: i64,
+    /// Lower-case.
+    pub from_address: Option<String>,
+    /// May be empty.
+    pub from_name: String,
+    /// `@` and the part after the address's last `@`.
+    pub from_domain: Option<String>,
+    /// The part inside the brackets.
+    pub list_id: Option<String>,
+    /// Without reply prefixes; `None` when nothing is left.
+    pub subject: Option<String>,
+}
+
+/// The prefill for a rule made from message `message_id`, of whatever
+/// account; `None` when the message is gone. Writes nothing.
+#[uniffi::export]
+pub fn rule_prefill_for_message(
+    db_path: String,
+    message_id: i64,
+) -> Result<Option<RulePrefill>, RulesFailure> {
+    let store = open(&db_path)?;
+    let found = rules::prefill_for_message(&store, mailcrane_store::MessageId(message_id))
+        .map_err(|_| RulesFailure::Storage)?;
+    Ok(found.map(|p| RulePrefill {
+        account_id: p.account_id.0,
+        folder_id: p.folder_id.0,
+        from_address: p.from_address,
+        from_name: p.from_name,
+        from_domain: p.from_domain,
+        list_id: p.list_id,
+        subject: p.subject,
+    }))
+}
+
+/// One message an unsaved rule matches.
+#[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
+pub struct RulePreviewRow {
+    pub message_id: i64,
+    /// The sender's name, else address, as one shown line.
+    pub from: String,
+    /// As one shown line.
+    pub subject: String,
+    /// Unix seconds.
+    pub date: i64,
+}
+
+/// What an unsaved rule matches in a folder (#2332).
+#[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
+pub struct RulePreview {
+    /// What `count_rule_matches` gives once the rule is saved.
+    pub matched: u32,
+    /// Up to the asked number of matches, newest first.
+    pub sample: Vec<RulePreviewRow>,
+}
+
+/// What `rule`'s conditions match now in `folder_id`, as `count_rule_matches`
+/// counts it once saved, with up to `limit` (clamped to 0..=50) sample rows,
+/// newest first. The name and actions aren't needed. No conditions, or a
+/// text condition with empty text, is `Invalid`. 0 for a folder that is
+/// gone or a rule tied to another account. Writes nothing.
+#[uniffi::export]
+pub fn preview_rule(
+    db_path: String,
+    rule: RuleInput,
+    folder_id: i64,
+    limit: u32,
+) -> Result<RulePreview, RulesFailure> {
+    let draft = NewRule {
+        account_id: rule.account_id.map(AccountId),
+        name: String::new(),
+        enabled: true,
+        match_all: rule.match_all,
+        stop_processing: false,
+        conditions: rule.conditions.iter().map(RuleCondition::from).collect(),
+        actions: Vec::new(),
+    };
+    if !conditions_complete(&draft.conditions) {
+        return Err(RulesFailure::Invalid);
+    }
+    let store = open(&db_path)?;
+    let found = rules::preview(&store, &draft, FolderId(folder_id), now(), limit)
+        .map_err(|_| RulesFailure::Storage)?;
+    Ok(RulePreview {
+        matched: found.matched,
+        sample: found
+            .sample
+            .into_iter()
+            .map(|h| {
+                let d = h.details;
+                let name = d.from_name.as_deref().map(str::trim).unwrap_or_default();
+                let from = if name.is_empty() {
+                    d.from_addr.as_deref().unwrap_or_default()
+                } else {
+                    name
+                };
+                RulePreviewRow {
+                    message_id: h.id.0,
+                    from: crate::messages::display_line(from),
+                    subject: crate::messages::display_line(&d.subject),
+                    date: d.date,
+                }
+            })
+            .collect(),
+    })
 }
 
 /// Where a rule runs (M4-23).
@@ -888,5 +1078,375 @@ mod tests {
         assert!(!notices[0].switch_requested);
         use_server_rules(path.clone(), b.0).expect("switch");
         assert!(server_rules_notices(path).expect("notices")[0].switch_requested);
+    }
+
+    /// A database for the #2332 calls: two accounts, an inbox each.
+    fn rule_db() -> (tempfile::TempDir, String, AccountId, FolderId, FolderId) {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("m.db").to_string_lossy().into_owned();
+        let store = Store::open(&path).expect("store");
+        let account = |email: &str| NewAccount {
+            display_name: "A".into(),
+            email: email.into(),
+            imap_host: "imap.example.org".into(),
+            imap_port: 993,
+            imap_security: Security::Tls,
+            smtp_host: "smtp.example.org".into(),
+            smtp_port: 465,
+            smtp_security: Security::Tls,
+            username: email.into(),
+        };
+        let a = store.insert_account(&account("a@example.org")).expect("a");
+        let b = store.insert_account(&account("b@example.com")).expect("b");
+        let inbox = |acc| NewFolder {
+            account_id: acc,
+            remote_name: "INBOX".into(),
+            display_name: "Inbox".into(),
+            delimiter: Some("/".into()),
+            role: None,
+            uidvalidity: None,
+            uidnext: None,
+            highestmodseq: None,
+            is_subscribed: true,
+            selectable: true,
+            virtual_role: None,
+        };
+        let fa = store.upsert_folder(&inbox(a)).expect("fa");
+        let fb = store.upsert_folder(&inbox(b)).expect("fb");
+        (dir, path, a, fa, fb)
+    }
+
+    struct Row {
+        name: &'static str,
+        addr: &'static str,
+        to: &'static str,
+        subject: &'static str,
+        attach: bool,
+        age_days: i64,
+        list_id: Option<&'static str>,
+    }
+
+    fn store_rows(path: &str, folder: FolderId, rows: &[Row], now: i64) -> Vec<i64> {
+        let store = Store::open(path).expect("store");
+        let mut ids = Vec::new();
+        for (i, r) in rows.iter().enumerate() {
+            let uid = u32::try_from(i).expect("uid") + 1;
+            // Half a day off a whole number of days: no Older than edge.
+            let date = now - r.age_days * 86_400 - 43_200;
+            let h = NewMessageHeader {
+                folder_id: folder,
+                uid,
+                message_id_header: Some(format!("p{uid}.{}@example.net", folder.0)),
+                in_reply_to: None,
+                references_json: "[]".into(),
+                thread_id: None,
+                subject: r.subject.into(),
+                from_name: Some(r.name.into()),
+                from_addr: Some(r.addr.into()),
+                to_json: format!(r#"[{{"name":null,"email":"{}"}}]"#, r.to),
+                cc_json: "[]".into(),
+                date,
+                internal_date: date,
+                size: 1,
+                flags: Flags::default(),
+                keywords_json: "[]".into(),
+                has_attachments: r.attach,
+                snippet: String::new(),
+                attachment_names: None,
+            };
+            let list: Vec<(u32, String)> =
+                r.list_id.map(|l| (uid, l.to_owned())).into_iter().collect();
+            let got = store
+                .store_header_batch(folder, &[h], &list, &[])
+                .expect("stored");
+            ids.extend(got.into_iter().map(|m| m.0));
+        }
+        ids
+    }
+
+    /// The database's write counter, as another connection sees it, and the
+    /// rows of the tables a write would touch.
+    fn written(probe: &rusqlite::Connection) -> (i64, Vec<i64>) {
+        let version = probe
+            .query_row("PRAGMA data_version", [], |r| r.get(0))
+            .expect("data_version");
+        let counts = [
+            "messages",
+            "rules",
+            "rules_seen",
+            "pending_ops",
+            "correspondents",
+        ]
+        .iter()
+        .map(|t| {
+            probe
+                .query_row(&format!("SELECT COUNT(*) FROM {t}"), [], |r| r.get(0))
+                .expect("count")
+        })
+        .collect();
+        (version, counts)
+    }
+
+    const ROWS: &[Row] = &[
+        Row {
+            name: "Zoë",
+            addr: "Zoë@Example.org",
+            to: "a@example.org",
+            subject: "Weekly report",
+            attach: false,
+            age_days: 1,
+            list_id: Some("news.example.org"),
+        },
+        Row {
+            name: "Zoë",
+            addr: "zoe@example.org",
+            to: "a@example.org",
+            subject: "Re: Weekly report",
+            attach: true,
+            age_days: 3,
+            list_id: Some("news.example.org"),
+        },
+        Row {
+            name: "Bob \u{202E}evil",
+            addr: "bob@example.com",
+            to: "team@example.net",
+            subject: "Invoice \u{202E}fdp.exe",
+            attach: true,
+            age_days: 9,
+            list_id: None,
+        },
+    ];
+
+    /// #2332: the three calls give what the fixture holds, and write
+    /// nothing.
+    #[test]
+    fn suggestions_prefill_and_preview_write_nothing() {
+        let (_dir, path, a, fa, fb) = rule_db();
+        let now = now();
+        let ids = store_rows(&path, fa, ROWS, now);
+        let probe = rusqlite::Connection::open(&path).expect("probe");
+        let before = written(&probe);
+
+        let got = suggest_rule_values(path.clone(), Some(a.0), RuleField::From, "zoe".into(), 10)
+            .expect("from");
+        assert_eq!(
+            got.iter().map(|s| s.value.as_str()).collect::<Vec<_>>(),
+            ["zoë@example.org", "zoe@example.org", "@example.org"]
+        );
+        assert_eq!(got[0].detail, "Zoë");
+        assert_eq!(got[2].messages, 2);
+        let got = suggest_rule_values(path.clone(), None, RuleField::From, "bob".into(), 10)
+            .expect("from");
+        assert_eq!(got[0].detail, "Bob evil", "bidi controls dropped");
+        let got = suggest_rule_values(
+            path.clone(),
+            Some(a.0),
+            RuleField::Subject,
+            String::new(),
+            10,
+        )
+        .expect("subject");
+        assert_eq!(
+            got.iter()
+                .map(|s| (s.value.as_str(), s.messages))
+                .collect::<Vec<_>>(),
+            [("Weekly report", 2)]
+        );
+        let got = suggest_rule_values(
+            path.clone(),
+            Some(a.0),
+            RuleField::Subject,
+            "fdp".into(),
+            10,
+        )
+        .expect("subject");
+        assert_eq!(got[0].value, "Invoice \u{202E}fdp.exe", "the compared text");
+        assert_eq!(got[0].shown, "Invoice fdp.exe", "what is shown");
+        let got = suggest_rule_values(
+            path.clone(),
+            Some(a.0),
+            RuleField::ListId,
+            "<NEWS".into(),
+            10,
+        )
+        .expect("list");
+        assert_eq!(
+            got.iter()
+                .map(|s| (s.shown.as_str(), s.messages))
+                .collect::<Vec<_>>(),
+            [("news.example.org", 2)]
+        );
+        let got = suggest_rule_values(
+            path.clone(),
+            Some(a.0),
+            RuleField::ToOrCc,
+            String::new(),
+            10,
+        )
+        .expect("to");
+        assert_eq!(got[0].value, "a@example.org", "the account's own first");
+
+        let p = rule_prefill_for_message(path.clone(), ids[1])
+            .expect("prefill")
+            .expect("found");
+        assert_eq!(
+            p,
+            RulePrefill {
+                account_id: a.0,
+                folder_id: fa.0,
+                from_address: Some("zoe@example.org".into()),
+                from_name: "Zoë".into(),
+                from_domain: Some("@example.org".into()),
+                list_id: Some("news.example.org".into()),
+                subject: Some("Weekly report".into()),
+            }
+        );
+        assert_eq!(rule_prefill_for_message(path.clone(), 99_999), Ok(None));
+
+        let mut rule = input("");
+        rule.actions.clear();
+        rule.conditions = vec![RuleConditionInfo::HasAttachment];
+        let got = preview_rule(path.clone(), rule.clone(), fa.0, 10).expect("preview");
+        assert_eq!(got.matched, 2);
+        assert_eq!(
+            got.sample.iter().map(|r| r.message_id).collect::<Vec<_>>(),
+            [ids[1], ids[2]]
+        );
+        assert_eq!(got.sample[1].subject, "Invoice fdp.exe");
+        assert_eq!(got.sample[1].from, "Bob evil");
+        assert_eq!(
+            preview_rule(path.clone(), rule.clone(), fb.0, 10).map(|p| p.matched),
+            Ok(0)
+        );
+        assert_eq!(
+            preview_rule(path.clone(), rule.clone(), 99_999, 10),
+            Ok(RulePreview {
+                matched: 0,
+                sample: Vec::new()
+            })
+        );
+
+        assert_eq!(written(&probe), before, "nothing written");
+    }
+
+    #[test]
+    fn an_incomplete_preview_is_invalid_and_a_bad_path_is_storage() {
+        let (_dir, path, a, fa, _) = rule_db();
+        let mut r = input("");
+        r.conditions.clear();
+        assert_eq!(
+            preview_rule(path.clone(), r.clone(), fa.0, 5),
+            Err(RulesFailure::Invalid)
+        );
+        // Match any with one empty condition among filled ones, as
+        // `save_rule` would refuse it.
+        r.match_all = false;
+        r.conditions = vec![
+            RuleConditionInfo::HasAttachment,
+            RuleConditionInfo::Subject { text: "  ".into() },
+        ];
+        assert_eq!(
+            preview_rule(path.clone(), r.clone(), fa.0, 5),
+            Err(RulesFailure::Invalid)
+        );
+        let bad = _dir.path().to_string_lossy().into_owned();
+        r.conditions = vec![RuleConditionInfo::HasAttachment];
+        assert_eq!(
+            preview_rule(bad.clone(), r, fa.0, 5),
+            Err(RulesFailure::Storage)
+        );
+        assert_eq!(
+            suggest_rule_values(bad.clone(), Some(a.0), RuleField::From, String::new(), 5),
+            Err(RulesFailure::Storage)
+        );
+        assert_eq!(rule_prefill_for_message(bad, 1), Err(RulesFailure::Storage));
+    }
+
+    fn condition() -> impl proptest::strategy::Strategy<Value = RuleConditionInfo> {
+        use proptest::prelude::*;
+        let text = proptest::sample::select(vec![
+            "zoe",
+            "ZOË",
+            "example.org",
+            "@example.org",
+            "bob",
+            "a@example",
+            "team",
+            "report",
+            "re:",
+            "invoice",
+            "news",
+            "<news.example.org>",
+            "nothing",
+            "é",
+        ]);
+        prop_oneof![
+            text.clone()
+                .prop_map(|t| RuleConditionInfo::From { text: t.into() }),
+            text.clone()
+                .prop_map(|t| RuleConditionInfo::ToOrCc { text: t.into() }),
+            text.clone()
+                .prop_map(|t| RuleConditionInfo::Subject { text: t.into() }),
+            text.prop_map(|t| RuleConditionInfo::ListId { id: t.into() }),
+            Just(RuleConditionInfo::HasAttachment),
+            (0u32..12).prop_map(|days| RuleConditionInfo::OlderThanDays { days }),
+        ]
+    }
+
+    const NAMES: &[&str] = &["Zoë", "Bob", "Ana"];
+    const ADDRS: &[&str] = &[
+        "zoë@example.org",
+        "bob@example.com",
+        "ana@a.example.net",
+        "x@example.org.example.net",
+    ];
+    const SUBJECTS: &[&str] = &["Weekly report", "Re: Invoice 2", "Hello", "Résumé"];
+    const TOS: &[&str] = &["a@example.org", "team@example.net"];
+    const LISTS: &[Option<&str>] = &[None, Some("news.example.org"), Some("deals.example.com")];
+
+    proptest::proptest! {
+        #![proptest_config(proptest::prelude::ProptestConfig::with_cases(32))]
+
+        /// #2332: an unsaved rule's preview counts what Run now's count
+        /// gives once the same rule is saved through `save_rule`.
+        #[test]
+        fn a_preview_counts_what_the_saved_rule_counts(
+            conditions in proptest::collection::vec(condition(), 1..4),
+            match_all in proptest::bool::ANY,
+            scope in 0usize..3,
+            messages in proptest::collection::vec(
+                (0usize..3, 0usize..4, 0usize..4, 0usize..2, proptest::bool::ANY, 0i64..12, 0usize..3),
+                0..12,
+            ),
+        ) {
+            let (_dir, path, a, fa, fb) = rule_db();
+            let now = now();
+            let rows: Vec<Row> = messages
+                .iter()
+                .map(|&(n, ad, s, t, attach, age_days, l)| Row {
+                    name: NAMES[n],
+                    addr: ADDRS[ad],
+                    to: TOS[t],
+                    subject: SUBJECTS[s],
+                    attach,
+                    age_days,
+                    list_id: LISTS[l],
+                })
+                .collect();
+            store_rows(&path, fa, &rows, now);
+            let mut rule = input("Saved");
+            rule.match_all = match_all;
+            rule.conditions = conditions;
+            rule.account_id = [None, Some(a.0), Some(a.0 + 1)][scope];
+            let _ = fb;
+            let preview = preview_rule(path.clone(), rule.clone(), fa.0, 50).expect("preview");
+            let id = save_rule(path.clone(), None, rule).expect("saved");
+            let engine = SyncEngine::new(path.clone(), std::sync::Arc::new(Quiet));
+            proptest::prop_assert_eq!(Ok(preview.matched), engine.count_rule_matches(id, fa.0));
+            proptest::prop_assert_eq!(
+                preview.sample.len(),
+                usize::try_from(preview.matched).expect("small")
+            );
+        }
     }
 }

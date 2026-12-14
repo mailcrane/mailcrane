@@ -13,13 +13,14 @@
 
 mod engine;
 pub mod server;
+pub mod suggest;
 
 pub use engine::{evaluate, MessageFacts};
 pub use mailcrane_store::{NewRule, Rule, RuleAction, RuleCondition, RuleId};
 
 use crate::actions::{apply_action, Action};
 use crate::events::EventListener;
-use mailcrane_store::{AccountId, FolderId, MessageHeader, Store, StoreError};
+use mailcrane_store::{AccountId, FolderId, MessageHeader, MessageId, Store, StoreError};
 use std::collections::HashSet;
 
 /// What running rules did.
@@ -124,17 +125,147 @@ pub fn count_matches_on_existing(
     folder: FolderId,
     now: i64,
 ) -> Result<u32, StoreError> {
-    let Some(rule) = rule_for_folder(store, rule, folder)? else {
+    let Some(rule) = store.get_rule(rule)? else {
         return Ok(0);
     };
+    matches_in_folder(store, &rule.rule, folder, now, |_| {})
+}
+
+/// The one matching loop behind [`count_matches_on_existing`] and
+/// [`preview`], so the preview and Run now's count never disagree (#2332):
+/// how many messages now in `folder` `rule` matches (as on existing mail, so
+/// Older than counts), calling `each` with every match. 0 for a folder that
+/// doesn't exist or a rule tied to another account. Writes nothing.
+fn matches_in_folder(
+    store: &Store,
+    rule: &NewRule,
+    folder: FolderId,
+    now: i64,
+    mut each: impl FnMut(&MessageHeader),
+) -> Result<u32, StoreError> {
+    let Some(f) = store.get_folder(folder)? else {
+        return Ok(0);
+    };
+    if rule.account_id.is_some_and(|a| a != f.details.account_id) {
+        return Ok(0);
+    }
     let mut count = 0u32;
     for (header, list_id) in store.folder_messages_with_list_id(folder)? {
         let facts = MessageFacts::new(&header, list_id.as_deref(), now, false);
-        if evaluate(&rule.rule, &facts) {
+        if evaluate(rule, &facts) {
             count = count.saturating_add(1);
+            each(&header);
         }
     }
     Ok(count)
+}
+
+/// What an unsaved rule matches now in a folder (#2332).
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct RulePreview {
+    /// What [`count_matches_on_existing`] gives once the rule is saved.
+    pub matched: u32,
+    /// Up to the asked number of matching messages, newest first.
+    pub sample: Vec<MessageHeader>,
+}
+
+/// Most sample rows [`preview`] returns.
+pub const MAX_PREVIEW_SAMPLE: u32 = 50;
+
+/// The messages now in `folder` that `rule`'s conditions match, as
+/// [`count_matches_on_existing`] counts them once it's saved (#2332). Only
+/// its account, conditions and Match all or any are looked at: a draft may
+/// have no name or actions yet. `limit` (clamped to 0..=50) sample rows,
+/// newest first. Writes nothing.
+pub fn preview(
+    store: &Store,
+    rule: &NewRule,
+    folder: FolderId,
+    now: i64,
+    limit: u32,
+) -> Result<RulePreview, StoreError> {
+    // A rule without actions never matches; the draft's actions don't
+    // change what its conditions match.
+    let draft = NewRule {
+        actions: vec![RuleAction::MarkRead],
+        ..rule.clone()
+    };
+    let mut hits: Vec<MessageHeader> = Vec::new();
+    let matched = matches_in_folder(store, &draft, folder, now, |h| hits.push(h.clone()))?;
+    hits.sort_by(|a, b| {
+        b.details
+            .date
+            .cmp(&a.details.date)
+            .then(b.id.0.cmp(&a.id.0))
+    });
+    let keep = usize::try_from(limit.min(MAX_PREVIEW_SAMPLE)).unwrap_or(0);
+    hits.truncate(keep);
+    Ok(RulePreview {
+        matched,
+        sample: hits,
+    })
+}
+
+/// What a rule made from one message starts with (#2332).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RulePrefill {
+    pub account_id: AccountId,
+    pub folder_id: FolderId,
+    /// The sender's address, lower-case; `None` when it has none.
+    pub from_address: Option<String>,
+    /// The sender's display name as stored; may be empty.
+    pub from_name: String,
+    /// `@` and the part after the last `@` of the address; `None` when it
+    /// has no `@` or nothing after it.
+    pub from_domain: Option<String>,
+    /// The stored List-Id (inside the brackets).
+    pub list_id: Option<String>,
+    /// The subject without reply prefixes, inner whitespace collapsed;
+    /// `None` when nothing is left.
+    pub subject: Option<String>,
+}
+
+/// The prefill for a rule made from message `id`, whatever its account;
+/// `None` when the message (or its folder) is gone. Writes nothing.
+pub fn prefill_for_message(
+    store: &Store,
+    id: MessageId,
+) -> Result<Option<RulePrefill>, StoreError> {
+    let Some(header) = store.get_message_header(id)? else {
+        return Ok(None);
+    };
+    let d = &header.details;
+    let Some(folder) = store.get_folder(d.folder_id)? else {
+        return Ok(None);
+    };
+    let from_address = d
+        .from_addr
+        .as_deref()
+        .map(|a| a.trim().to_lowercase())
+        .filter(|a| !a.is_empty());
+    let from_domain = from_address.as_deref().and_then(domain_of);
+    let subject = collapse_spaces(crate::threading::strip_reply_prefixes(&d.subject));
+    Ok(Some(RulePrefill {
+        account_id: folder.details.account_id,
+        folder_id: d.folder_id,
+        from_address,
+        from_name: d.from_name.clone().unwrap_or_default(),
+        from_domain,
+        list_id: store.message_list_id(id)?,
+        subject: Some(subject).filter(|s| !s.is_empty()),
+    }))
+}
+
+/// `@domain` for an address: the part after its last `@`, if any.
+pub(crate) fn domain_of(address: &str) -> Option<String> {
+    let (_, domain) = address.rsplit_once('@')?;
+    let domain = domain.trim();
+    (!domain.is_empty()).then(|| format!("@{domain}"))
+}
+
+/// Runs of whitespace as one space, trimmed.
+pub(crate) fn collapse_spaces(text: &str) -> String {
+    text.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
 /// The rule, if it and `folder` exist and the rule may run there (it is for
@@ -269,4 +400,212 @@ fn run_rules(
         }
     }
     Ok(applied)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use mailcrane_store::{Flags, NewAccount, NewFolder, NewMessageHeader, Security};
+
+    const NOW: i64 = 1_795_550_400;
+
+    fn account(store: &Store, email: &str) -> AccountId {
+        store
+            .insert_account(&NewAccount {
+                display_name: "Me".into(),
+                email: email.into(),
+                imap_host: "imap.example.org".into(),
+                imap_port: 993,
+                imap_security: Security::Tls,
+                smtp_host: "smtp.example.org".into(),
+                smtp_port: 465,
+                smtp_security: Security::Tls,
+                username: email.into(),
+            })
+            .expect("account")
+    }
+
+    fn folder(store: &Store, account: AccountId) -> FolderId {
+        store
+            .upsert_folder(&NewFolder {
+                account_id: account,
+                remote_name: "INBOX".into(),
+                display_name: "Inbox".into(),
+                delimiter: Some("/".into()),
+                role: None,
+                uidvalidity: None,
+                uidnext: None,
+                highestmodseq: None,
+                is_subscribed: true,
+                selectable: true,
+                virtual_role: None,
+            })
+            .expect("folder")
+    }
+
+    fn add(
+        store: &Store,
+        folder: FolderId,
+        uid: u32,
+        from: Option<&str>,
+        subject: &str,
+        date: i64,
+        list_id: Option<&str>,
+    ) -> MessageId {
+        let h = NewMessageHeader {
+            folder_id: folder,
+            uid,
+            message_id_header: Some(format!("m{uid}.{}@example.net", folder.0)),
+            in_reply_to: None,
+            references_json: "[]".into(),
+            thread_id: None,
+            subject: subject.into(),
+            from_name: Some("Ana Example".into()),
+            from_addr: from.map(Into::into),
+            to_json: "[]".into(),
+            cc_json: "[]".into(),
+            date,
+            internal_date: date,
+            size: 1,
+            flags: Flags::default(),
+            keywords_json: "[]".into(),
+            has_attachments: false,
+            snippet: String::new(),
+            attachment_names: None,
+        };
+        let list: Vec<(u32, String)> = list_id.map(|l| (uid, l.to_owned())).into_iter().collect();
+        let ids = store
+            .store_header_batch(folder, &[h], &list, &[])
+            .expect("stored");
+        *ids.first().expect("one id")
+    }
+
+    fn draft(conditions: Vec<RuleCondition>) -> NewRule {
+        NewRule {
+            account_id: None,
+            name: String::new(),
+            enabled: true,
+            match_all: true,
+            stop_processing: false,
+            conditions,
+            actions: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn a_prefill_from_one_message() {
+        let store = Store::open_in_memory().expect("store");
+        let _first = account(&store, "me@example.org");
+        let other = account(&store, "me@example.com");
+        let f = folder(&store, other);
+        let id = add(
+            &store,
+            f,
+            1,
+            Some("News@Shop.Example.org"),
+            "Re: AW:  Weekly   deals ",
+            1,
+            Some("deals.example.org"),
+        );
+        let p = prefill_for_message(&store, id).expect("ok").expect("found");
+        assert_eq!(
+            p,
+            RulePrefill {
+                account_id: other,
+                folder_id: f,
+                from_address: Some("news@shop.example.org".into()),
+                from_name: "Ana Example".into(),
+                from_domain: Some("@shop.example.org".into()),
+                list_id: Some("deals.example.org".into()),
+                subject: Some("Weekly deals".into()),
+            }
+        );
+        let id = add(&store, f, 2, None, "Re: Fwd:", 1, None);
+        let p = prefill_for_message(&store, id).expect("ok").expect("found");
+        assert_eq!(
+            (p.from_address, p.from_domain, p.list_id, p.subject),
+            (None, None, None, None)
+        );
+        for (uid, addr) in [(3, "postmaster"), (4, "broken@")] {
+            let id = add(&store, f, uid, Some(addr), "s", 1, None);
+            let p = prefill_for_message(&store, id).expect("ok").expect("found");
+            assert_eq!(p.from_address.as_deref(), Some(addr));
+            assert_eq!(p.from_domain, None, "{addr}");
+        }
+        assert_eq!(
+            prefill_for_message(&store, MessageId(9_999)).expect("ok"),
+            None
+        );
+    }
+
+    #[test]
+    fn a_preview_counts_and_samples_newest_first() {
+        let store = Store::open_in_memory().expect("store");
+        let a = account(&store, "me@example.org");
+        let b = account(&store, "me@example.com");
+        let f = folder(&store, a);
+        let mut ids = Vec::new();
+        for (uid, from, date) in [
+            (1, "x@example.org", 10),
+            (2, "x@example.org.example.net", 30),
+            (3, "x@news.example.org", 20),
+            (4, "y@example.com", 40),
+        ] {
+            ids.push(add(&store, f, uid, Some(from), "Hello", date, None));
+        }
+        let rule = draft(vec![RuleCondition::From("@example.org".into())]);
+        let p = preview(&store, &rule, f, NOW, 50).expect("ok");
+        // "Contains", as the engine matches: a longer domain that holds
+        // `@example.org` matches, a subdomain doesn't.
+        assert_eq!(p.matched, 2);
+        assert_eq!(
+            p.sample.iter().map(|h| h.id).collect::<Vec<_>>(),
+            [ids[1], ids[0]]
+        );
+        assert_eq!(
+            preview(&store, &rule, f, NOW, 1).expect("ok").sample.len(),
+            1
+        );
+        let none = preview(&store, &rule, f, NOW, 0).expect("ok");
+        assert_eq!((none.matched, none.sample.len()), (2, 0));
+        // Another account's rule, a folder that's gone: nothing.
+        let mut theirs = rule.clone();
+        theirs.account_id = Some(b);
+        assert_eq!(
+            preview(&store, &theirs, f, NOW, 50).expect("ok"),
+            RulePreview::default()
+        );
+        assert_eq!(
+            preview(&store, &rule, FolderId(9_999), NOW, 50).expect("ok"),
+            RulePreview::default()
+        );
+        // The same rule saved: Run now's count agrees.
+        let mut saved = rule.clone();
+        saved.name = "r".into();
+        saved.actions = vec![RuleAction::Flag];
+        let id = store.insert_rule(&saved).expect("saved");
+        assert_eq!(
+            count_matches_on_existing(&store, id, f, NOW).expect("ok"),
+            2
+        );
+    }
+
+    #[test]
+    fn older_than_counts_in_a_preview() {
+        let store = Store::open_in_memory().expect("store");
+        let a = account(&store, "me@example.org");
+        let f = folder(&store, a);
+        add(
+            &store,
+            f,
+            1,
+            Some("x@example.org"),
+            "s",
+            NOW - 10 * 86_400,
+            None,
+        );
+        add(&store, f, 2, Some("x@example.org"), "s", NOW - 86_400, None);
+        let rule = draft(vec![RuleCondition::OlderThanDays(7)]);
+        assert_eq!(preview(&store, &rule, f, NOW, 5).expect("ok").matched, 1);
+    }
 }
