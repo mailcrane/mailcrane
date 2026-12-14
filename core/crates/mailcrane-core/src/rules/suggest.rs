@@ -47,19 +47,25 @@ const MAX_DOMAINS: usize = 3;
 /// `account` (`None`: every account's, merged by value). With an empty
 /// `prefix` the top values; otherwise those whose folded text contains the
 /// folded prefix (case and accents ignored, as the engine matches).
+/// Values are merged as the engine compares them (folded), each offered as
+/// its newest row's text. Only values `offered` accepts are suggested (the
+/// caller leaves out text it can't show as it is compared, such as hidden
+/// characters); they are left out before the cut to `limit`, and still
+/// count toward a domain's total.
 pub fn suggest_values(
     store: &Store,
     account: Option<AccountId>,
     field: SuggestField,
     prefix: &str,
     limit: u32,
+    offered: &dyn Fn(&str) -> bool,
 ) -> Result<Vec<ValueSuggestion>, StoreError> {
     let limit = usize::try_from(limit.clamp(1, MAX_SUGGESTIONS)).unwrap_or(1);
     let mut out = match field {
-        SuggestField::From => senders(store, account, prefix, limit)?,
-        SuggestField::ToOrCc => recipients(store, account, prefix)?,
-        SuggestField::ListId => list_ids(store, account, prefix)?,
-        SuggestField::Subject => subjects(store, account, prefix)?,
+        SuggestField::From => senders(store, account, prefix, limit, offered)?,
+        SuggestField::ToOrCc => recipients(store, account, prefix, offered)?,
+        SuggestField::ListId => list_ids(store, account, prefix, offered)?,
+        SuggestField::Subject => subjects(store, account, prefix, offered)?,
     };
     out.truncate(limit);
     Ok(out)
@@ -87,17 +93,23 @@ fn rank(list: &mut [ValueSuggestion]) {
     });
 }
 
-/// Rows merged by value: counts added, the newest date kept, and the name
-/// of the newest row that has one. Unusable values are left out.
-fn merge(rows: impl IntoIterator<Item = ValueSuggestion>) -> Vec<ValueSuggestion> {
+/// Rows merged by folded value, as the engine compares them: counts
+/// added, the newest date and that row's text kept, and the name of the
+/// newest row that has one. Values that aren't usable or that `offered`
+/// refuses are left out.
+fn merge(
+    rows: impl IntoIterator<Item = ValueSuggestion>,
+    offered: &dyn Fn(&str) -> bool,
+) -> Vec<ValueSuggestion> {
     let mut at: HashMap<String, usize> = HashMap::new();
     let mut out: Vec<ValueSuggestion> = Vec::new();
     for row in rows {
-        if !usable(&row.value) {
+        if !usable(&row.value) || !offered(&row.value) {
             continue;
         }
-        let Some(&i) = at.get(&row.value) else {
-            at.insert(row.value.clone(), out.len());
+        let key = fold(&row.value);
+        let Some(&i) = at.get(&key) else {
+            at.insert(key, out.len());
             out.push(row);
             continue;
         };
@@ -108,6 +120,7 @@ fn merge(rows: impl IntoIterator<Item = ValueSuggestion>) -> Vec<ValueSuggestion
         let newer = row.newest > seen.newest;
         if newer {
             seen.newest = row.newest;
+            seen.value = row.value;
         }
         if !row.name.is_empty() && (newer || seen.name.is_empty()) {
             seen.name = row.name;
@@ -123,6 +136,7 @@ fn senders(
     account: Option<AccountId>,
     prefix: &str,
     limit: usize,
+    offered: &dyn Fn(&str) -> bool,
 ) -> Result<Vec<ValueSuggestion>, StoreError> {
     let all = merge(
         store
@@ -134,24 +148,35 @@ fn senders(
                 messages: s.messages,
                 newest: s.newest,
             }),
+        &|_| true,
     );
-    // Every domain with all the mail from it, matched sender or not.
-    let domains = merge(all.iter().filter_map(|s| {
-        Some(ValueSuggestion {
-            value: domain_of(&s.value)?,
-            name: String::new(),
-            messages: s.messages,
-            newest: s.newest,
-        })
-    }));
+    // Every domain with all the mail from it, matched or offered sender or
+    // not.
+    let domains = merge(
+        all.iter().filter_map(|s| {
+            Some(ValueSuggestion {
+                value: domain_of(&s.value)?,
+                name: String::new(),
+                messages: s.messages,
+                newest: s.newest,
+            })
+        }),
+        offered,
+    );
     let p = fold(prefix.trim());
-    let mut matched: Vec<ValueSuggestion> =
-        all.into_iter().filter(|s| wants(&p, &s.value)).collect();
+    let mut matched: Vec<ValueSuggestion> = all
+        .into_iter()
+        .filter(|s| offered(&s.value) && wants(&p, &s.value))
+        .collect();
     rank(&mut matched);
-    let wanted: HashSet<String> = matched.iter().filter_map(|s| domain_of(&s.value)).collect();
+    let wanted: HashSet<String> = matched
+        .iter()
+        .filter_map(|s| domain_of(&s.value))
+        .map(|d| fold(&d))
+        .collect();
     let mut domains: Vec<ValueSuggestion> = domains
         .into_iter()
-        .filter(|d| wanted.contains(&d.value))
+        .filter(|d| wanted.contains(&fold(&d.value)))
         .collect();
     rank(&mut domains);
     domains.truncate(MAX_DOMAINS);
@@ -172,6 +197,7 @@ fn recipients(
     store: &Store,
     account: Option<AccountId>,
     prefix: &str,
+    offered: &dyn Fn(&str) -> bool,
 ) -> Result<Vec<ValueSuggestion>, StoreError> {
     let p = fold(prefix.trim());
     let own_row = |email: &str, name: &str| ValueSuggestion {
@@ -193,20 +219,21 @@ fn recipients(
             }
         }
     }
-    let own = merge(own_rows);
-    let mut others =
-        merge(
-            store
-                .list_correspondents(account)?
-                .into_iter()
-                .map(|c| ValueSuggestion {
-                    value: c.email.trim().to_lowercase(),
-                    name: c.name,
-                    messages: c.sent_to_count.saturating_add(c.received_from_count),
-                    newest: c.last_seen_at,
-                }),
-        );
-    others.retain(|c| !own.iter().any(|o| o.value == c.value));
+    let own = merge(own_rows, offered);
+    let mut others = merge(
+        store
+            .list_correspondents(account)?
+            .into_iter()
+            .map(|c| ValueSuggestion {
+                value: c.email.trim().to_lowercase(),
+                name: c.name,
+                messages: c.sent_to_count.saturating_add(c.received_from_count),
+                newest: c.last_seen_at,
+            }),
+        offered,
+    );
+    let own_keys: HashSet<String> = own.iter().map(|o| fold(&o.value)).collect();
+    others.retain(|c| !own_keys.contains(&fold(&c.value)));
     rank(&mut others);
     let mut out: Vec<ValueSuggestion> = own.into_iter().filter(|o| wants(&p, &o.value)).collect();
     out.extend(others.into_iter().filter(|c| wants(&p, &c.value)));
@@ -218,6 +245,7 @@ fn list_ids(
     store: &Store,
     account: Option<AccountId>,
     prefix: &str,
+    offered: &dyn Fn(&str) -> bool,
 ) -> Result<Vec<ValueSuggestion>, StoreError> {
     // As the engine reads a List-Id condition: without brackets.
     let p = fold(
@@ -227,14 +255,18 @@ fn list_ids(
             .trim_end_matches('>')
             .trim(),
     );
-    let mut out: Vec<ValueSuggestion> = merge(store.rule_list_id_stats(account)?.into_iter().map(
-        |s| ValueSuggestion {
-            value: s.value.trim().to_owned(),
-            name: String::new(),
-            messages: s.messages,
-            newest: s.newest,
-        },
-    ))
+    let mut out: Vec<ValueSuggestion> = merge(
+        store
+            .rule_list_id_stats(account)?
+            .into_iter()
+            .map(|s| ValueSuggestion {
+                value: s.value.trim().to_owned(),
+                name: String::new(),
+                messages: s.messages,
+                newest: s.newest,
+            }),
+        offered,
+    )
     .into_iter()
     .filter(|s| wants(&p, &s.value))
     .collect();
@@ -251,6 +283,7 @@ fn subjects(
     store: &Store,
     account: Option<AccountId>,
     prefix: &str,
+    offered: &dyn Fn(&str) -> bool,
 ) -> Result<Vec<ValueSuggestion>, StoreError> {
     let p = fold(prefix.trim());
     let mut at: HashMap<String, usize> = HashMap::new();
@@ -276,7 +309,7 @@ fn subjects(
     }
     let mut out: Vec<ValueSuggestion> = groups
         .into_iter()
-        .filter(|g| usable(&g.value))
+        .filter(|g| usable(&g.value) && offered(&g.value))
         .filter(|g| {
             if p.is_empty() {
                 g.messages >= 2
@@ -426,7 +459,8 @@ mod tests {
     #[test]
     fn senders_with_counts_names_and_domains() {
         let (store, a, b) = fixture();
-        let got = suggest_values(&store, Some(a), SuggestField::From, "", 50).expect("ok");
+        let got =
+            suggest_values(&store, Some(a), SuggestField::From, "", 50, &|_| true).expect("ok");
         assert_eq!(
             values(&got),
             [
@@ -442,11 +476,13 @@ mod tests {
         assert_eq!(got[0].name, "Zoë", "the newest message's name");
         assert_eq!(got[0].newest, 100);
         // Account B alone.
-        let got = suggest_values(&store, Some(b), SuggestField::From, "", 50).expect("ok");
+        let got =
+            suggest_values(&store, Some(b), SuggestField::From, "", 50, &|_| true).expect("ok");
         assert_eq!(values(&got), [("bob@example.com", 1), ("@example.com", 1)]);
         assert_eq!(got[0].name, "Bob B");
         // Every account: merged once by value.
-        let got = suggest_values(&store, None, SuggestField::From, "bob", 50).expect("ok");
+        let got =
+            suggest_values(&store, None, SuggestField::From, "bob", 50, &|_| true).expect("ok");
         assert_eq!(values(&got), [("bob@example.com", 3), ("@example.com", 3)]);
         assert_eq!(got[0].name, "Bob B", "the newest across accounts");
     }
@@ -454,10 +490,19 @@ mod tests {
     #[test]
     fn a_prefix_is_folded_and_contained() {
         let (store, a, _) = fixture();
-        let got = suggest_values(&store, Some(a), SuggestField::From, "Zoe", 50).expect("ok");
+        let got =
+            suggest_values(&store, Some(a), SuggestField::From, "Zoe", 50, &|_| true).expect("ok");
         assert_eq!(values(&got), [("zoë@example.org", 2), ("@example.org", 3)]);
         // `@` lists domains first.
-        let got = suggest_values(&store, Some(a), SuggestField::From, "@EXAMPLE.", 50).expect("ok");
+        let got = suggest_values(
+            &store,
+            Some(a),
+            SuggestField::From,
+            "@EXAMPLE.",
+            50,
+            &|_| true,
+        )
+        .expect("ok");
         assert_eq!(
             values(&got),
             [
@@ -471,7 +516,7 @@ mod tests {
             ]
         );
         assert!(
-            suggest_values(&store, Some(a), SuggestField::From, "nobody", 50)
+            suggest_values(&store, Some(a), SuggestField::From, "nobody", 50, &|_| true)
                 .expect("ok")
                 .is_empty()
         );
@@ -480,9 +525,11 @@ mod tests {
     #[test]
     fn the_limit_is_clamped_and_keeps_room_for_domains() {
         let (store, a, _) = fixture();
-        let got = suggest_values(&store, Some(a), SuggestField::From, "", 0).expect("ok");
+        let got =
+            suggest_values(&store, Some(a), SuggestField::From, "", 0, &|_| true).expect("ok");
         assert_eq!(values(&got), [("zoë@example.org", 2)], "0 is 1");
-        let got = suggest_values(&store, Some(a), SuggestField::From, "", 3).expect("ok");
+        let got =
+            suggest_values(&store, Some(a), SuggestField::From, "", 3, &|_| true).expect("ok");
         assert_eq!(
             values(&got),
             [
@@ -491,8 +538,15 @@ mod tests {
                 ("@example.com", 2)
             ]
         );
-        let got =
-            suggest_values(&store, Some(a), SuggestField::Subject, "i", u32::MAX).expect("ok");
+        let got = suggest_values(
+            &store,
+            Some(a),
+            SuggestField::Subject,
+            "i",
+            u32::MAX,
+            &|_| true,
+        )
+        .expect("ok");
         assert!(got.len() <= 50);
     }
 
@@ -518,7 +572,8 @@ mod tests {
         for (i, m) in rows.iter().enumerate() {
             add(&store, f, u32::try_from(i).expect("uid") + 1, m);
         }
-        let got = suggest_values(&store, Some(a), SuggestField::From, "", 50).expect("ok");
+        let got =
+            suggest_values(&store, Some(a), SuggestField::From, "", 50, &|_| true).expect("ok");
         assert_eq!(values(&got), [("broken@", 1), ("postmaster", 1)]);
     }
 
@@ -526,12 +581,20 @@ mod tests {
     fn subjects_grouped_without_reply_prefixes() {
         let (store, a, _) = fixture();
         // Empty prefix: only subjects seen on 2 or more messages.
-        let got = suggest_values(&store, Some(a), SuggestField::Subject, "", 50).expect("ok");
+        let got =
+            suggest_values(&store, Some(a), SuggestField::Subject, "", 50, &|_| true).expect("ok");
         // Whitespace counts, as the engine compares it: the two-space
         // subject is a group of its own.
         assert_eq!(values(&got), [("Weekly report", 2)]);
-        let got =
-            suggest_values(&store, Some(a), SuggestField::Subject, "invoice", 50).expect("ok");
+        let got = suggest_values(
+            &store,
+            Some(a),
+            SuggestField::Subject,
+            "invoice",
+            50,
+            &|_| true,
+        )
+        .expect("ok");
         assert_eq!(values(&got), [("Invoice 12", 1), ("Invoice 13", 1)]);
     }
 
@@ -552,7 +615,15 @@ mod tests {
         for (i, m) in rows.iter().enumerate() {
             add(&store, f, u32::try_from(i).expect("uid") + 1, m);
         }
-        let got = suggest_values(&store, Some(a), SuggestField::Subject, "weekly", 50).expect("ok");
+        let got = suggest_values(
+            &store,
+            Some(a),
+            SuggestField::Subject,
+            "weekly",
+            50,
+            &|_| true,
+        )
+        .expect("ok");
         assert_eq!(
             values(&got),
             [
@@ -574,6 +645,34 @@ mod tests {
             let p = crate::rules::preview(&store, &rule, f, 100, 0).expect("preview");
             assert_eq!(p.matched, s.messages, "{:?}", s.value);
         }
+    }
+
+    /// Review of #2339: senders merge as the engine folds them, offered as
+    /// the newest text; values `offered` refuses go before the limit and
+    /// still count toward their domain.
+    #[test]
+    fn senders_merge_folded_and_refused_ones_go_first() {
+        let store = Store::open_in_memory().expect("store");
+        let a = account(&store, "me@example.org");
+        let f = folder(&store, a);
+        let rows = [
+            msg("Z", "zoe@example.org", "s", 9),
+            msg("Z", "ZOË@example.org", "s", 8),
+            msg("Z", "zoe@example.org", "s", 7),
+            msg("X", "zz-hidden@example.org", "s", 6),
+            msg("X", "zz-hidden@example.org", "s", 5),
+            msg("X", "zz-hidden@example.org", "s", 4),
+            msg("X", "zz-hidden@example.org", "s", 3),
+        ];
+        for (i, m) in rows.iter().enumerate() {
+            add(&store, f, u32::try_from(i).expect("uid") + 1, m);
+        }
+        let refuse = |v: &str| !v.contains("hidden");
+        let got = suggest_values(&store, Some(a), SuggestField::From, "z", 1, &refuse).expect("ok");
+        assert_eq!(values(&got), [("zoe@example.org", 3)]);
+        let got =
+            suggest_values(&store, Some(a), SuggestField::From, "z", 50, &refuse).expect("ok");
+        assert_eq!(values(&got), [("zoe@example.org", 3), ("@example.org", 7)]);
     }
 
     /// Review of #2339: a message stored in two folders (Gmail's label and
@@ -606,15 +705,18 @@ mod tests {
         let mut other = msg("N", "news@example.org", "Hello", 11);
         other.list_id = Some("news.example.org");
         add_as(&store, all, 2, &other, "one@example.net");
-        let from = suggest_values(&store, Some(a), SuggestField::From, "news", 50).expect("ok");
+        let from =
+            suggest_values(&store, Some(a), SuggestField::From, "news", 50, &|_| true).expect("ok");
         assert_eq!(
             values(&from),
             [("news@example.org", 2), ("@example.org", 2)]
         );
-        let lists = suggest_values(&store, Some(a), SuggestField::ListId, "", 50).expect("ok");
+        let lists =
+            suggest_values(&store, Some(a), SuggestField::ListId, "", 50, &|_| true).expect("ok");
         assert_eq!(values(&lists), [("news.example.org", 2)]);
         // Two messages, not three: still a recurring subject.
-        let subjects = suggest_values(&store, Some(a), SuggestField::Subject, "", 50).expect("ok");
+        let subjects =
+            suggest_values(&store, Some(a), SuggestField::Subject, "", 50, &|_| true).expect("ok");
         assert_eq!(values(&subjects), [("Hello", 2)]);
         // One message in two folders is not recurring.
         let store = Store::open_in_memory().expect("store");
@@ -637,7 +739,8 @@ mod tests {
             .expect("folder");
         add_as(&store, inbox, 1, &news, "one@example.net");
         add_as(&store, all, 1, &news, "one@example.net");
-        let subjects = suggest_values(&store, Some(a), SuggestField::Subject, "", 50).expect("ok");
+        let subjects =
+            suggest_values(&store, Some(a), SuggestField::Subject, "", 50, &|_| true).expect("ok");
         assert!(subjects.is_empty(), "{:?}", values(&subjects));
     }
 
@@ -660,7 +763,8 @@ mod tests {
         for (i, m) in rows.iter().enumerate() {
             add(&store, f, u32::try_from(i).expect("uid") + 1, m);
         }
-        let got = suggest_values(&store, Some(a), SuggestField::Subject, "", 50).expect("ok");
+        let got =
+            suggest_values(&store, Some(a), SuggestField::Subject, "", 50, &|_| true).expect("ok");
         // The value keeps the text the engine compares, controls included.
         assert_eq!(values(&got), [("\u{202E}fdp.exe  ש\u{200B}לום", 2)]);
     }
@@ -703,10 +807,18 @@ mod tests {
             })
             .collect();
         store.upsert_message_headers(&newer).expect("stored");
-        let got = suggest_values(&store, Some(a), SuggestField::Subject, "old", 50).expect("ok");
+        let got = suggest_values(&store, Some(a), SuggestField::Subject, "old", 50, &|_| true)
+            .expect("ok");
         assert!(got.is_empty(), "{got:?}");
-        let got =
-            suggest_values(&store, Some(a), SuggestField::Subject, "unique 1999", 50).expect("ok");
+        let got = suggest_values(
+            &store,
+            Some(a),
+            SuggestField::Subject,
+            "unique 1999",
+            50,
+            &|_| true,
+        )
+        .expect("ok");
         assert_eq!(values(&got), [("Unique 1999", 1)]);
     }
 
@@ -723,7 +835,8 @@ mod tests {
         add(&store, f, 2, &m);
         m.list_id = Some("deals.example.com");
         add(&store, f, 3, &m);
-        let got = suggest_values(&store, Some(a), SuggestField::ListId, "", 50).expect("ok");
+        let got =
+            suggest_values(&store, Some(a), SuggestField::ListId, "", 50, &|_| true).expect("ok");
         assert_eq!(
             values(&got),
             [("news.example.org", 2), ("deals.example.com", 1)]
@@ -734,12 +847,13 @@ mod tests {
             SuggestField::ListId,
             " <News.Example.org> ",
             50,
+            &|_| true,
         )
         .expect("ok");
         assert_eq!(values(&got), [("news.example.org", 2)]);
         // An account that stores no List-Id (JMAP, #1331): nothing, no error.
         assert!(
-            suggest_values(&store, Some(jmap), SuggestField::ListId, "", 50)
+            suggest_values(&store, Some(jmap), SuggestField::ListId, "", 50, &|_| true)
                 .expect("ok")
                 .is_empty()
         );
@@ -780,7 +894,8 @@ mod tests {
                 .expect("sent");
         }
         add(&store, fb, 1, &msg("Erin", "erin@example.com", "Hi", 40));
-        let got = suggest_values(&store, Some(a), SuggestField::ToOrCc, "", 50).expect("ok");
+        let got =
+            suggest_values(&store, Some(a), SuggestField::ToOrCc, "", 50, &|_| true).expect("ok");
         assert_eq!(
             values(&got),
             [
@@ -790,10 +905,20 @@ mod tests {
                 ("carol@example.net", 1),
             ]
         );
-        let got = suggest_values(&store, Some(a), SuggestField::ToOrCc, "SALES", 50).expect("ok");
+        let got = suggest_values(&store, Some(a), SuggestField::ToOrCc, "SALES", 50, &|_| {
+            true
+        })
+        .expect("ok");
         assert_eq!(values(&got), [("sales@example.org", 0)]);
-        let got =
-            suggest_values(&store, None, SuggestField::ToOrCc, "example.com", 50).expect("ok");
+        let got = suggest_values(
+            &store,
+            None,
+            SuggestField::ToOrCc,
+            "example.com",
+            50,
+            &|_| true,
+        )
+        .expect("ok");
         assert_eq!(
             values(&got),
             [("other@example.com", 0), ("erin@example.com", 1)]

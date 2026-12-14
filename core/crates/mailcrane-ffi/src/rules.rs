@@ -361,31 +361,32 @@ pub fn suggest_rule_values(
         field.into(),
         &prefix,
         limit,
+        &shows_as_compared,
     )
     .map_err(|_| RulesFailure::Storage)?;
     Ok(found
         .into_iter()
-        .filter_map(|s| {
-            let shown = match field {
+        .map(|s| RuleValueSuggestion {
+            shown: match field {
                 RuleField::Subject => shown_line(&s.value),
                 RuleField::From | RuleField::ToOrCc | RuleField::ListId => {
-                    let bare = crate::messages::display_bare(&s.value);
-                    // An address or List-Id with hidden characters would
-                    // look like the clean one but never match it: left out.
-                    if bare != s.value {
-                        return None;
-                    }
-                    bare
+                    crate::messages::display_bare(&s.value)
                 }
-            };
-            Some(RuleValueSuggestion {
-                shown,
-                detail: shown_line(&s.name),
-                messages: s.messages,
-                value: s.value,
-            })
+            },
+            detail: shown_line(&s.name),
+            messages: s.messages,
+            value: s.value,
         })
         .collect())
+}
+
+/// Whether `value` holds no hidden character (controls, bidi controls,
+/// zero-width and other default-ignorable or invisible characters). One
+/// that does would show like the clean text but the rule compares it as
+/// stored, so it would never match the mail the user meant (review of
+/// #2339): it is not suggested or prefilled.
+fn shows_as_compared(value: &str) -> bool {
+    !value.chars().any(crate::messages::is_hidden)
 }
 
 /// [`crate::messages::display_line`] without the default-ignorable
@@ -401,9 +402,10 @@ fn shown_line(text: &str) -> String {
 }
 
 /// What a rule made from one message starts with (#2332). The values are
-/// as stored, for the rule to compare (the sender writes all of them); each
-/// has a `shown_` form for the editor to show, cleaned like any shown
-/// header (#315). The name is only shown, so it is cleaned itself.
+/// as stored, for the rule to compare (the sender writes all of them); a
+/// value holding a hidden character is left out (`None`), so what the editor
+/// shows is what the rule compares (#315). The name is only shown, so it is
+/// cleaned itself.
 #[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
 pub struct RulePrefill {
     pub account_id: i64,
@@ -419,13 +421,6 @@ pub struct RulePrefill {
     pub list_id: Option<String>,
     /// Without reply prefixes; `None` when nothing is left.
     pub subject: Option<String>,
-    /// `from_address` as shown: no hidden characters.
-    pub shown_from_address: Option<String>,
-    /// `list_id` as shown: no hidden characters.
-    pub shown_list_id: Option<String>,
-    /// `subject` as shown: one line, no bidi controls or zero-width
-    /// characters.
-    pub shown_subject: Option<String>,
 }
 
 /// The prefill for a rule made from message `message_id`, of whatever
@@ -438,18 +433,15 @@ pub fn rule_prefill_for_message(
     let store = open(&db_path)?;
     let found = rules::prefill_for_message(&store, mailcrane_store::MessageId(message_id))
         .map_err(|_| RulesFailure::Storage)?;
-    let bare = |v: &Option<String>| v.as_deref().map(crate::messages::display_bare);
+    let clean = |v: Option<String>| v.filter(|v| shows_as_compared(v));
     Ok(found.map(|p| RulePrefill {
         account_id: p.account_id.0,
         folder_id: p.folder_id.0,
-        shown_from_address: bare(&p.from_address),
-        shown_list_id: bare(&p.list_id),
-        shown_subject: p.subject.as_deref().map(shown_line),
-        from_address: p.from_address,
+        from_address: clean(p.from_address),
         from_name: shown_line(&p.from_name),
-        from_domain: p.from_domain,
-        list_id: p.list_id,
-        subject: p.subject,
+        from_domain: clean(p.from_domain),
+        list_id: clean(p.list_id),
+        subject: clean(p.subject),
     }))
 }
 
@@ -1283,6 +1275,15 @@ mod tests {
                 age_days: 2,
                 list_id: Some("li\u{200B}st.example.org"),
             },
+            Row {
+                name: "Bob",
+                addr: "bob@example.com",
+                to: "a@example.org",
+                subject: "Lunch",
+                attach: false,
+                age_days: 3,
+                list_id: None,
+            },
         ];
         let ids = store_rows(&path, fa, &rows, now);
         let mut rule = input("");
@@ -1295,17 +1296,26 @@ mod tests {
             .expect("prefill")
             .expect("found");
         assert_eq!(p.from_name, "");
-        assert_eq!(p.shown_subject.as_deref(), Some("Invoice"));
+        assert_eq!(p.subject, None, "padding is hidden text");
         let got = suggest_rule_values(path.clone(), Some(a.0), RuleField::From, "pad".into(), 10)
             .expect("from");
         assert_eq!(got[0].detail, "");
 
+        // The hidden sender is left out before the limit, so it can't
+        // take the real one's place; the domain still counts its mail.
+        let got = suggest_rule_values(path.clone(), Some(a.0), RuleField::From, "b".into(), 1)
+            .expect("from");
+        assert_eq!(
+            got.iter().map(|s| s.value.as_str()).collect::<Vec<_>>(),
+            ["bob@example.com"]
+        );
         let got = suggest_rule_values(path.clone(), Some(a.0), RuleField::From, "b".into(), 10)
             .expect("from");
-        assert!(
+        assert_eq!(
             got.iter()
-                .all(|s| !s.value.contains('\u{200B}') && s.shown == s.value),
-            "{got:?}"
+                .map(|s| (s.value.as_str(), s.messages))
+                .collect::<Vec<_>>(),
+            [("bob@example.com", 1), ("@example.com", 2)]
         );
         let got = suggest_rule_values(
             path.clone(),
@@ -1319,11 +1329,12 @@ mod tests {
         let p = rule_prefill_for_message(path.clone(), ids[1])
             .expect("prefill")
             .expect("found");
-        assert_eq!(p.from_address.as_deref(), Some("bo\u{200B}b@example.com"));
-        assert_eq!(p.shown_from_address.as_deref(), Some("bob@example.com"));
-        assert_eq!(p.shown_list_id.as_deref(), Some("list.example.org"));
-        assert_eq!(p.subject.as_deref(), Some("\u{202E}fdp.exe"));
-        assert_eq!(p.shown_subject.as_deref(), Some("fdp.exe"));
+        assert_eq!(
+            (p.from_address, p.list_id, p.subject),
+            (None, None, None),
+            "hidden characters: not prefilled"
+        );
+        assert_eq!(p.from_domain.as_deref(), Some("@example.com"));
     }
 
     /// #2332: the three calls give what the fixture holds, and write
@@ -1340,10 +1351,11 @@ mod tests {
             .expect("from");
         assert_eq!(
             got.iter().map(|s| s.value.as_str()).collect::<Vec<_>>(),
-            ["zoë@example.org", "zoe@example.org", "@example.org"]
+            ["zoë@example.org", "@example.org"],
+            "merged as the engine compares them, offered as the newest"
         );
         assert_eq!(got[0].detail, "Zoë");
-        assert_eq!(got[2].messages, 2);
+        assert_eq!((got[0].messages, got[1].messages), (2, 2));
         let got = suggest_rule_values(path.clone(), None, RuleField::From, "bob".into(), 10)
             .expect("from");
         assert_eq!(got[0].detail, "Bob evil", "bidi controls dropped");
@@ -1369,11 +1381,7 @@ mod tests {
             10,
         )
         .expect("subject");
-        assert_eq!(
-            got[0].value, "Invoice \u{202E}fdp.exe\u{200B}",
-            "the compared text"
-        );
-        assert_eq!(got[0].shown, "Invoice fdp.exe", "what is shown");
+        assert!(got.is_empty(), "hidden characters: not offered, {got:?}");
         let got = suggest_rule_values(
             path.clone(),
             Some(a.0),
@@ -1411,20 +1419,14 @@ mod tests {
                 from_domain: Some("@example.org".into()),
                 list_id: Some("news.example.org".into()),
                 subject: Some("Weekly report".into()),
-                shown_from_address: Some("zoe@example.org".into()),
-                shown_list_id: Some("news.example.org".into()),
-                shown_subject: Some("Weekly report".into()),
             }
         );
         let bob = rule_prefill_for_message(path.clone(), ids[2])
             .expect("prefill")
             .expect("found");
         assert_eq!(bob.from_name, "Bob evil", "the shown name is cleaned");
-        assert_eq!(
-            bob.subject.as_deref(),
-            Some("Invoice \u{202E}fdp.exe\u{200B}"),
-            "the compared subject is as stored"
-        );
+        assert_eq!(bob.subject, None, "hidden characters: not prefilled");
+        assert_eq!(bob.from_address.as_deref(), Some("bob@example.com"));
         assert_eq!(rule_prefill_for_message(path.clone(), 99_999), Ok(None));
 
         let mut rule = input("");

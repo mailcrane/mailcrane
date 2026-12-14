@@ -183,7 +183,7 @@ pub(crate) fn is_default_ignorable(c: char) -> bool {
 /// the line and paragraph separators U+2028 and U+2029, anything
 /// [`mailcrane_mime::is_invisible`] and every default-ignorable code point
 /// ([`is_default_ignorable`]).
-fn is_hidden(c: char) -> bool {
+pub(crate) fn is_hidden(c: char) -> bool {
     c.is_control()
         || matches!(c, '\u{2028}' | '\u{2029}')
         || mailcrane_mime::is_invisible(c)
