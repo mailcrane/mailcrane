@@ -83,6 +83,7 @@ import app.mailcrane.ui.components.PendingEvents
 import app.mailcrane.ui.components.tapThroughFling
 import app.mailcrane.ui.folders.folderName
 import app.mailcrane.ui.folders.takesMoves
+import app.mailcrane.ui.text.hasVisibleCharacter
 import app.mailcrane.ui.text.isolate
 import app.mailcrane.ui.text.ltrIsolate
 import app.mailcrane.ui.theme.outlinedButtonBorder
@@ -159,8 +160,9 @@ data class RuleDraft(
         accountId: Long,
         madeUpName: String = "",
     ): RuleInput? {
-        val ruleName = name.trim().ifEmpty { madeUpName.trim() }
-        if (ruleName.isEmpty()) return null
+        // A name of only invisible characters (U+200B and the like) is blank: the core strips them and would refuse it.
+        val ruleName = name.trim().takeIf(::hasVisibleCharacter) ?: madeUpName.trim()
+        if (!hasVisibleCharacter(ruleName)) return null
         val conds = conditionInputs() ?: return null
         val acts =
             actions.map { a ->
@@ -1253,7 +1255,7 @@ internal fun RuleEditor(
                 label = { Text(stringResource(R.string.rules_name_optional)) },
                 // While the name is blank, the name Save will use, so it's never a surprise in the list.
                 supportingText =
-                    madeUpName.takeIf { it.isNotEmpty() && draft.name.isBlank() }?.let { made ->
+                    madeUpName.takeIf { it.isNotEmpty() && !hasVisibleCharacter(draft.name) }?.let { made ->
                         { Text(stringResource(R.string.rules_name_made_up, made)) }
                     },
                 singleLine = true,

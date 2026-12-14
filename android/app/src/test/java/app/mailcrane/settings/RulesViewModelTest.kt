@@ -509,14 +509,14 @@ class RulesViewModelTest {
     @Test
     fun aNewRuleTheCoreFindsIncompleteKeepsItsEdits() =
         runTest {
-            // #502 self-review: the core's own check (its trim is wider than Kotlin's) is a generic failure, and
-            // the edits come back; a new rule can't have been deleted.
+            // #502 self-review: the core's own check is a generic failure, and the edits come back; a new rule can't
+            // have been deleted. (A name the core strips to nothing, such as U+0085, is caught here first now: #2350.)
             val core = FakeRules().apply { saveFailure = RulesFailure.Invalid() }
             val vm = RulesViewModel(core, FakeMailbox(), 7)
             vm.screenAttached(true)
             val draft =
                 RuleDraft(
-                    name = "\u0085",
+                    name = "Sale",
                     conditions = listOf(ConditionDraft(ConditionKind.SUBJECT, "sale")),
                     actions = listOf(ActionDraft(ActionKind.MARK_READ)),
                 )
@@ -782,6 +782,20 @@ class RulesViewModelTest {
             assertEquals(listOf("Subject “sale” → Mark read", "Mine"), core.saved.map { it.name })
             // With neither, it stays in the editor.
             assertEquals(false, vm.save(subjectDraft("sale")))
+        }
+
+    @Test
+    fun aNameOfOnlyInvisibleCharactersSavesUnderTheMadeUpName() =
+        runTest {
+            // Review on #2350: the core strips U+200B and the like from a name and refuses what's left empty, so such
+            // a name is blank here too.
+            val core = FakeRules()
+            val vm = RulesViewModel(core, FakeMailbox(), 7)
+            vm.screenAttached(true)
+            val invisible = subjectDraft("sale").copy(name = " \u200B\u2060\uFEFF ")
+            assertEquals(true, vm.save(invisible, "Subject “sale” → Mark read"))
+            assertEquals(listOf("Subject “sale” → Mark read"), core.saved.map { it.name })
+            assertEquals(false, vm.save(invisible))
         }
 
     @Test

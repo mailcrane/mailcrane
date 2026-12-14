@@ -301,4 +301,26 @@ class RuleEditorTest {
         // A complete rule with no name isn't called incomplete.
         compose.onNodeWithText("Fill in every condition and pick a folder for each move.").assertDoesNotExist()
     }
+
+    @Test
+    fun aNameOfOnlyInvisibleCharactersShowsTheNameSaveWillUse() {
+        // Review on #2350: U+200B alone is no name; the core would strip it to nothing.
+        compose.setContent {
+            MailcraneTheme {
+                RuleEditor(
+                    draft =
+                        RuleDraft(
+                            name = "\u200B",
+                            conditions = listOf(ConditionDraft(ConditionKind.SUBJECT, "sale")),
+                            actions = listOf(ActionDraft(ActionKind.FLAG)),
+                        ),
+                    folders = emptyList(),
+                    onChange = {},
+                    onSave = {},
+                    onCancel = {},
+                )
+            }
+        }
+        compose.onNodeWithText("Saved as: Subject “sale” → Flag", useUnmergedTree = true).assertExists()
+    }
 }
