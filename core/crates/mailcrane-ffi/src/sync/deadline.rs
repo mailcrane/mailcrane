@@ -81,10 +81,26 @@ impl Deadline {
         received: &AtomicU64,
         fut: F,
     ) -> Result<F::Output, Expired> {
+        let whole = self.limit;
+        self.watch_within(received, whole, fut).await
+    }
+
+    /// [`Self::watch`], but it gives up sooner too, once the server has
+    /// been silent for `part` since this call started or last sent a byte:
+    /// for a step that has a cheaper way out than the whole limit, such as
+    /// a reused connection that a new one can replace (#2340 review).
+    pub(crate) async fn watch_within<F: Future>(
+        &mut self,
+        received: &AtomicU64,
+        part: Duration,
+        fut: F,
+    ) -> Result<F::Output, Expired> {
         let mut fut = std::pin::pin!(fut);
         let mut seen = received.load(Ordering::Relaxed);
+        let mut part_since = Instant::now();
         loop {
-            let wait = self.tick().min(self.left());
+            let part_left = part.saturating_sub(part_since.elapsed());
+            let wait = self.tick().min(self.left()).min(part_left);
             // `timeout` polls `fut` before its timer, so a finished job
             // always wins over the limit.
             if let Ok(out) = tokio::time::timeout(wait, fut.as_mut()).await {
@@ -94,23 +110,39 @@ impl Deadline {
             if now != seen {
                 seen = now;
                 self.heard();
+                part_since = Instant::now();
             }
-            if self.expired() {
+            if self.expired() || part_since.elapsed() >= part {
                 return Err(Expired);
             }
         }
     }
 
     /// Takes `lock`, waiting at most for the rest of the limit: `None` if
-    /// another call still holds it then. A poisoned lock is taken anyway,
-    /// as the pool does everywhere.
-    pub(crate) fn lock<'a, T>(&self, lock: &'a Mutex<T>) -> Option<MutexGuard<'a, T>> {
+    /// another call still holds it then. While it waits, `holder` tells
+    /// how many bytes the call holding the lock has heard from the server
+    /// (`None` while there is no such count): if that grows, the server is
+    /// answering, so the silence starts again (#2340 review). A holder the
+    /// server doesn't answer still can't keep this waiting for longer than
+    /// the limit. A poisoned lock is taken anyway, as the pool does
+    /// everywhere.
+    pub(crate) fn lock<'a, T>(
+        &mut self,
+        lock: &'a Mutex<T>,
+        holder: impl Fn() -> Option<u64>,
+    ) -> Option<MutexGuard<'a, T>> {
+        let mut seen = holder();
         loop {
             match lock.try_lock() {
                 Ok(guard) => return Some(guard),
                 Err(TryLockError::Poisoned(p)) => return Some(p.into_inner()),
                 Err(TryLockError::WouldBlock) => {}
             }
+            let now = holder();
+            if now.is_some() && now != seen {
+                self.heard();
+            }
+            seen = now;
             if self.expired() {
                 return None;
             }
@@ -196,14 +228,61 @@ mod tests {
     fn a_held_lock_is_given_up_on_at_the_limit() {
         let lock = Mutex::new(());
         let held = lock.lock().expect("lock");
-        let deadline = Deadline::start(Duration::from_millis(200));
+        let mut deadline = Deadline::start(Duration::from_millis(200));
         let started = Instant::now();
-        assert!(deadline.lock(&lock).is_none());
+        assert!(deadline.lock(&lock, || None).is_none());
         assert!(started.elapsed() >= Duration::from_millis(200));
         drop(held);
         assert!(Deadline::start(Duration::from_millis(200))
-            .lock(&lock)
+            .lock(&lock, || None)
             .is_some());
+    }
+
+    #[test]
+    fn a_lock_whose_holder_keeps_hearing_is_waited_for() {
+        // The holder hears a byte every 50 ms for 600 ms, three times the
+        // limit, then lets go: the wait is never silent for the limit.
+        let lock = Arc::new(Mutex::new(()));
+        let heard = Arc::new(AtomicU64::new(0));
+        let (taken_tx, taken_rx) = std::sync::mpsc::channel();
+        let holder = {
+            let lock = lock.clone();
+            let heard = heard.clone();
+            std::thread::spawn(move || {
+                let _held = lock.lock().expect("lock");
+                let _ = taken_tx.send(());
+                for _ in 0..12 {
+                    std::thread::sleep(Duration::from_millis(50));
+                    heard.fetch_add(1, Ordering::Relaxed);
+                }
+            })
+        };
+        taken_rx.recv().expect("held");
+        let mut deadline = Deadline::start(Duration::from_millis(200));
+        let started = Instant::now();
+        let got = deadline.lock(&lock, || Some(heard.load(Ordering::Relaxed)));
+        assert!(got.is_some(), "gave up after {:?}", started.elapsed());
+        assert!(started.elapsed() >= Duration::from_millis(400));
+        drop(got);
+        holder.join().expect("holder");
+    }
+
+    #[test]
+    fn a_part_of_the_limit_expires_sooner() {
+        let received = AtomicU64::new(0);
+        let mut deadline = Deadline::start(Duration::from_secs(10));
+        let started = Instant::now();
+        let out = runtime().block_on(deadline.watch_within(
+            &received,
+            Duration::from_millis(100),
+            std::future::pending::<()>(),
+        ));
+        assert_eq!(out, Err(Expired));
+        let took = started.elapsed();
+        assert!(took >= Duration::from_millis(100), "{took:?}");
+        assert!(took < Duration::from_secs(5), "{took:?}");
+        // The rest of the limit is still there for another try.
+        assert!(deadline.room_for_retry());
     }
 
     #[test]

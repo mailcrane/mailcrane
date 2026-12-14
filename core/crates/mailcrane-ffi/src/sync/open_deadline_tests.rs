@@ -595,3 +595,216 @@ fn open_gives_up_on_a_jmap_download_never_answered() {
     assert_eq!(engine.fetch_body(id), Ok(()));
     assert!(body_of(&path, id).is_some());
 }
+
+/// The pool's config for the reused-connection tests: a limit long enough
+/// for a new connection's TLS login on a slow machine in what is left of
+/// it, and the `NOOP` check on any connection idle for 50 ms.
+fn reusing(engine: &SyncEngine, limit: Duration) {
+    engine.pool.set_config(PoolConfig {
+        open_limit: limit,
+        check_after: Duration::from_millis(50),
+        ..PoolConfig::default()
+    });
+}
+
+#[test]
+fn open_gives_up_not_on_a_reused_connection_the_network_dropped() {
+    // A connection idle long enough to be checked, whose server no longer
+    // answers (a carrier NAT dropped it): the `NOOP` check gives up on it
+    // after a quarter of the limit and a new connection loads the body
+    // (#2340 review).
+    let runtime = runtime_for_fakes();
+    let s = synced(&runtime, 2);
+    let limit = LIMIT * 4;
+    reusing(&s.engine, limit);
+    let hold = Hold::new();
+    let held = twin(
+        &runtime,
+        &s.imap,
+        Fault::HoldOnce {
+            text: "NOOP".into(),
+            hold: hold.clone(),
+        },
+    );
+    s.move_to(&held);
+    let list = ids(&s.path, s.folder);
+    assert_eq!(s.engine.fetch_body(list[0]), Ok(()));
+    assert_eq!(s.engine.pool.opened(s.account), 1);
+    std::thread::sleep(Duration::from_millis(200));
+
+    let started = Instant::now();
+    assert_eq!(s.engine.fetch_body(list[1]), Ok(()));
+    let took = started.elapsed();
+    assert!(took < limit, "loaded after {took:?}, not within {limit:?}");
+    assert_eq!(s.engine.pool.opened(s.account), 2, "a new connection");
+    assert!(body_of(&s.path, list[1]).is_some());
+    assert!(errors(&s.listener).is_empty());
+    hold.release();
+}
+
+#[test]
+fn open_gives_up_not_on_a_reused_connection_silent_mid_job() {
+    // A reused connection, too recently used to be checked, that the
+    // server no longer answers: the open gives up on it after half the
+    // limit and loads the body on a new one (#2340 review).
+    let runtime = runtime_for_fakes();
+    let s = synced(&runtime, 2);
+    let limit = LIMIT * 4;
+    s.engine.pool.set_config(PoolConfig {
+        open_limit: limit,
+        ..PoolConfig::default()
+    });
+    let hold = Hold::new();
+    let held = twin(
+        &runtime,
+        &s.imap,
+        Fault::HoldOnce {
+            text: "SELECT".into(),
+            hold: hold.clone(),
+        },
+    );
+    s.move_to(&held);
+    // A connection to keep: logged in, nothing selected yet.
+    let store = Store::open(&s.path).expect("store");
+    let cert = s.engine.extra_root_cert();
+    let login = || imap_login(&store, s.account, cert.as_deref());
+    let kept = s
+        .engine
+        .pool
+        .run(s.account, login, Retry::Idempotent, &(), |_session, ()| {
+            Box::pin(async { Ok(()) })
+        });
+    assert!(kept.is_ok());
+    let id = ids(&s.path, s.folder)[0];
+
+    let started = Instant::now();
+    assert_eq!(s.engine.fetch_body(id), Ok(()));
+    let took = started.elapsed();
+    assert!(took >= limit / 2, "gave up on it after {took:?}");
+    assert!(took < limit + MARGIN, "loaded after {took:?}");
+    assert_eq!(s.engine.pool.opened(s.account), 2, "a new connection");
+    assert!(body_of(&s.path, id).is_some());
+    assert!(errors(&s.listener).is_empty());
+    hold.release();
+}
+
+#[test]
+fn open_gives_up_not_while_the_open_before_it_is_still_downloading() {
+    // Two cards of one conversation (#2220) on a slow but working server:
+    // the first body arrives a chunk every fifth of the limit, for three
+    // times the limit; the second open waits for the connection all that
+    // time and must not count it as silence (#2340 review).
+    let runtime = runtime_for_fakes();
+    let raw = |n: usize| {
+        format!(
+            "Subject: Long {n}\r\n\r\n{}\r\n",
+            "a steady line of the body\r\n".repeat(40)
+        )
+        .into_bytes()
+    };
+    let imap = runtime.block_on(async {
+        FakeImap::builder()
+            .user("alice@example.org", "pw")
+            .folder("INBOX", vec![raw(1), raw(2)])
+            .start()
+            .await
+            .expect("fake imap")
+    });
+    let dir = tempfile::tempdir().expect("tempdir");
+    let listener = Arc::new(Collect::default());
+    let (_lease, engine, path, folder) = imap_engine_with(&dir, &imap, listener.clone());
+    assert_eq!(engine.sync_folder(folder.0), Ok(2));
+    shorten(&engine);
+    listener.0.lock().expect("events").clear();
+    let account = account_of(&path, folder);
+    let trickle = twin(
+        &runtime,
+        &imap,
+        Fault::TrickleOnce {
+            text: "UID FETCH".into(),
+            chunk: raw(1).len() / 14,
+            every: LIMIT / 5,
+        },
+    );
+    move_account(&path, account, imap.addr().port(), trickle.addr().port());
+    *engine.extra_root_cert.lock().expect("lock") = Some(trickle.root_cert_der().to_vec());
+    let list = ids(&path, folder);
+
+    let (first, second) = std::thread::scope(|scope| {
+        let first = scope.spawn(|| engine.fetch_body(list[0]));
+        // The first holds the connection by now; the second queues.
+        std::thread::sleep(LIMIT / 10);
+        let started = Instant::now();
+        let second = engine.fetch_body(list[1]);
+        (first.join().expect("first"), (second, started.elapsed()))
+    });
+    assert_eq!(first, Ok(()));
+    assert_eq!(second.0, Ok(()), "the second open, after {:?}", second.1);
+    assert!(second.1 > LIMIT * 2, "it waited past the limit: {:?}", second.1);
+    assert!(errors(&listener).is_empty());
+    assert!(body_of(&path, list[1]).is_some());
+}
+
+#[test]
+fn open_gives_up_on_a_jmap_search_and_still_threads_what_it_stored() {
+    // A JMAP search that stored a new email's header and then hears
+    // nothing (the keyword refresh of a stored match is held): the header
+    // stays stored and is threaded, as after a sync that failed (#1930).
+    let runtime = runtime_for_fakes();
+    let hold = Hold::new();
+    let email = |id: &str, subject: &str, at: &str| FakeEmail {
+        id: id.into(),
+        mailbox_id: "mb-inbox".into(),
+        received_at: at.into(),
+        subject: subject.into(),
+        from: "bob@example.net".into(),
+        seen: false,
+        raw: format!("From: bob@example.net\r\nSubject: {subject}\r\n\r\nBody\r\n"),
+    };
+    let server = runtime.block_on(async {
+        FakeJmap::builder()
+            .user("ana@example.org", "pw")
+            .email(email("m1", "Hello needle", "2026-11-21T08:00:00Z"))
+            .email(email("m3", "Other", "2026-11-21T09:00:00Z"))
+            // Only the refresh of m1's keywords asks for m1 alone; the
+            // sync asks for both stored emails at once.
+            .fault(Fault::HoldOnce {
+                text: "[\"m1\"]".into(),
+                hold: hold.clone(),
+            })
+            .start()
+            .await
+            .expect("fake jmap")
+    });
+    let dir = tempfile::tempdir().expect("tempdir");
+    let listener = Arc::new(Collect::default());
+    let (_lease, engine, path, account) = jmap_engine_with(&dir, &server, listener.clone());
+    let inbox = engine
+        .refresh_folders(account.0)
+        .expect("folders")
+        .expect("an inbox");
+    assert_eq!(engine.sync_folder(inbox), Ok(2));
+    shorten(&engine);
+    // New since the sync: the search stores it.
+    server.deliver(email("m2", "Hello needle again", "2026-11-22T08:00:00Z"));
+    listener.0.lock().expect("events").clear();
+
+    let started = Instant::now();
+    assert_eq!(
+        engine
+            .search_server(inbox, "is:unread needle".into())
+            .map(|_| ()),
+        timeout()
+    );
+    within_bound(started.elapsed());
+    assert_eq!(errors(&listener), vec![SyncErrorKind::Timeout], "once");
+    let store = Store::open(&path).expect("store");
+    let rows = store.jmap_rows(account, "m2").expect("rows");
+    assert_eq!(rows.len(), 1, "the search stored m2");
+    let header = store
+        .get_message_header(rows[0].message_id)
+        .expect("read")
+        .expect("m2's header");
+    assert!(header.details.thread_id.is_some(), "threaded");
+    hold.release();
+}

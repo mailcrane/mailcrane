@@ -22,7 +22,7 @@
 
 use super::deadline::{Deadline, OPEN_LIMIT};
 use super::*;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::time::Instant;
 
 /// Whether a job may run a second time after the connection failed under
@@ -131,9 +131,9 @@ pub(crate) struct ConnectionPool {
     /// user signs in again, so its rejections are checked against this,
     /// not the sign-in of the job that reused it (#1872 review).
     login_epochs: Mutex<HashMap<i64, mailcrane_store::SignInEpoch>>,
-    /// How many bounded calls wait for each account's connection: other
-    /// calls let them go first (#2340 review).
-    bounded_waiting: Mutex<HashMap<i64, Arc<AtomicUsize>>>,
+    /// Who waits for and who holds each account's connection (#2340
+    /// review).
+    queues: Mutex<HashMap<i64, Arc<Queue>>>,
 }
 
 impl ConnectionPool {
@@ -144,7 +144,7 @@ impl ConnectionPool {
             sweeper: Mutex::new(None),
             stopped: Arc::new(AtomicBool::new(false)),
             login_epochs: Mutex::new(HashMap::new()),
-            bounded_waiting: Mutex::new(HashMap::new()),
+            queues: Mutex::new(HashMap::new()),
         })
     }
 
@@ -187,13 +187,10 @@ impl ConnectionPool {
         slots.entry(account.0).or_default().clone()
     }
 
-    /// The count of bounded calls waiting for `account`'s connection.
-    fn bounded_waiting(&self, account: AccountId) -> Arc<AtomicUsize> {
-        let mut waiting = self
-            .bounded_waiting
-            .lock()
-            .unwrap_or_else(|p| p.into_inner());
-        waiting.entry(account.0).or_default().clone()
+    /// Who waits for and who holds `account`'s connection.
+    fn queue(&self, account: AccountId) -> Arc<Queue> {
+        let mut queues = self.queues.lock().unwrap_or_else(|p| p.into_inner());
+        queues.entry(account.0).or_default().clone()
     }
 
     /// Connections opened for `account` so far (tests).
@@ -252,13 +249,17 @@ impl ConnectionPool {
         let mut deadline = bounded.then(|| Deadline::start(config.open_limit));
         self.start_sweeper();
         let slot = self.slot(account);
-        let waiting = self.bounded_waiting(account);
-        let mut slot = match &deadline {
-            // Another call holds the connection for the whole limit: give
-            // up without having touched it.
+        let queue = self.queue(account);
+        let waiting = &queue.bounded_waiting;
+        let mut slot = match &mut deadline {
+            // Another call holds the connection while the server sends it
+            // nothing for the whole limit: give up without having touched
+            // it. Bytes the holder hears count as the server answering.
             Some(deadline) => {
-                let _queued = Queued::start(&waiting);
-                deadline.lock(&slot).ok_or(PoolError::Job(TIMED_OUT))?
+                let _queued = Queued::start(waiting);
+                deadline
+                    .lock(&slot, || queue.holder_heard())
+                    .ok_or(PoolError::Job(TIMED_OUT))?
             }
             None => {
                 // A bounded call polls for the connection, so a call parked
@@ -278,33 +279,52 @@ impl ConnectionPool {
         let mut attempts = 0u8;
         loop {
             attempts = attempts.saturating_add(1);
-            let mut conn = match take_healthy(&mut slot, &config, deadline.as_mut()) {
-                Some(conn) => conn,
+            let (mut conn, reused) = match take_healthy(&mut slot, &config, deadline.as_mut()) {
+                Some(conn) => (conn, true),
                 None => {
                     let conn = open(&login, deadline.as_mut())?;
                     #[cfg(test)]
                     {
                         slot.opened = slot.opened.saturating_add(1);
                     }
-                    conn
+                    (conn, false)
                 }
             };
+            let received = conn.session.received_bytes();
+            let _held = Held::start(&queue, received.clone());
+            // A reused connection may have been dropped by the network
+            // while idle (a carrier NAT does that without a word): while a
+            // new one may still be tried, it gets half the limit, so the
+            // other half is left for the new one (#2340 review).
+            let may_retry = retry == Retry::Idempotent && attempts < 2;
             let done = match deadline.as_mut() {
                 Some(deadline) => {
-                    let received = conn.session.received_bytes();
-                    conn.runtime
-                        .block_on(deadline.watch(&received, job(&mut conn.session, ctx)))
+                    let part = if reused && may_retry {
+                        config.open_limit / 2
+                    } else {
+                        config.open_limit
+                    };
+                    conn.runtime.block_on(deadline.watch_within(
+                        &received,
+                        part,
+                        job(&mut conn.session, ctx),
+                    ))
                 }
                 None => Ok(conn.runtime.block_on(job(&mut conn.session, ctx))),
             };
             let Ok(done) = done else {
                 tracing::debug!(
                     command = conn.session.last_command(),
-                    "a pooled call heard nothing from the server for its whole limit"
+                    reused,
+                    "a pooled call heard nothing from the server for its limit"
                 );
-                // Mid-command: never reused, and never retried, as the
-                // limit is spent.
+                // Mid-command: never reused. Tried again on a new
+                // connection only if this one was reused and there is room.
                 drop(conn);
+                let room = deadline.as_ref().is_some_and(Deadline::room_for_retry);
+                if reused && may_retry && room {
+                    continue;
+                }
                 return Err(PoolError::Job(TIMED_OUT));
             };
             match done {
@@ -452,6 +472,42 @@ thread_local! {
 /// connection it wants.
 const GIVE_WAY_POLL: Duration = Duration::from_millis(5);
 
+/// Who waits for and who holds one account's connection.
+#[derive(Default)]
+struct Queue {
+    /// How many bounded calls wait for the connection: other calls let
+    /// them go first (#2340 review).
+    bounded_waiting: AtomicUsize,
+    /// The bytes heard on the connection by the call holding it, if any.
+    holder: Mutex<Option<Arc<AtomicU64>>>,
+}
+
+impl Queue {
+    /// How many bytes the call holding the connection has heard on it, or
+    /// `None` while no call holds a connection (it may be connecting).
+    fn holder_heard(&self) -> Option<u64> {
+        let holder = self.holder.lock().unwrap_or_else(|p| p.into_inner());
+        holder.as_ref().map(|heard| heard.load(Ordering::Relaxed))
+    }
+}
+
+/// Shows the bytes heard on the connection to calls waiting for it, while
+/// it lives.
+struct Held<'a>(&'a Queue);
+
+impl<'a> Held<'a> {
+    fn start(queue: &'a Queue, received: Arc<AtomicU64>) -> Self {
+        *queue.holder.lock().unwrap_or_else(|p| p.into_inner()) = Some(received);
+        Held(queue)
+    }
+}
+
+impl Drop for Held<'_> {
+    fn drop(&mut self) {
+        *self.0.holder.lock().unwrap_or_else(|p| p.into_inner()) = None;
+    }
+}
+
 /// Counts a bounded call as waiting for the connection while it lives.
 struct Queued<'a>(&'a AtomicUsize);
 
@@ -558,8 +614,8 @@ fn keep_unless_poisoned(slot: &mut Slot, mut conn: Pooled) {
 /// The slot's connection if it can be used: not left in an unknown state
 /// (#614), not idle for too long, and, after a minute's idleness, answering
 /// `NOOP`. A connection that fails the check is dropped.
-/// Under a `deadline`, a `NOOP` the server doesn't answer within it fails
-/// the check too.
+/// Under a `deadline`, a `NOOP` the server doesn't answer within a quarter
+/// of the limit fails the check too.
 fn take_healthy(
     slot: &mut Slot,
     config: &PoolConfig,
@@ -576,10 +632,17 @@ fn take_healthy(
     }
     if idle > config.check_after {
         let answered = match deadline {
+            // A quarter of the limit: a connection the network dropped
+            // while idle fails the check soon enough for a new one to be
+            // opened within the rest (#2340 review).
             Some(deadline) => {
                 let received = conn.session.received_bytes();
                 conn.runtime
-                    .block_on(deadline.watch(&received, conn.session.noop()))
+                    .block_on(deadline.watch_within(
+                        &received,
+                        config.open_limit / 4,
+                        conn.session.noop(),
+                    ))
                     .unwrap_or(Err(ImapError::Timeout))
             }
             None => conn.runtime.block_on(conn.session.noop()),
