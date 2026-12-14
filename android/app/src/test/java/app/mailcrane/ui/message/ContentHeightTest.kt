@@ -334,7 +334,7 @@ class ContentHeightTest {
      */
     @Test
     fun aNewPageIsLaidOutOnlyOnceDrawn() {
-        val laidOut = mutableListOf<Boolean>()
+        val laidOut = mutableListOf<LaidOut>()
         val list = LazyListState()
         // As [scrolledAwayAndBack] lays a card out: a header over the page, the rows of the conversation below.
         compose.setContent {
@@ -351,12 +351,12 @@ class ContentHeightTest {
         }
         compose.waitForIdle()
         page(DRAWN_PX)
-        assertEquals("settled, but its page not drawn yet", false, laidOut.last())
+        assertEquals("settled, but its page not drawn yet", LaidOut.PENDING, laidOut.last())
 
         drawn()
-        assertEquals("drawn, its height not yet through to the list", false, laidOut.last())
+        assertEquals("drawn, its height not yet through to the list", LaidOut.PENDING, laidOut.last())
         timePasses(MessageWebView.SETTLE_MS)
-        assertEquals("drawn and settled", true, laidOut.last())
+        assertEquals("drawn and settled", LaidOut.DONE, laidOut.last())
 
         // Scrolled away and back (#2225 QA): the list keeps its saved height, so it's held at it at once.
         compose.runOnUiThread { runBlocking { list.scrollToItem(30) } }
@@ -366,7 +366,7 @@ class ContentHeightTest {
         compose.runOnUiThread { runBlocking { list.scrollToItem(0) } }
         compose.waitForIdle()
         assertEquals("back at the height it had", DRAWN_PX, heightPx())
-        assertEquals("back, at the height it had", listOf(true), laidOut.distinct())
+        assertEquals("back, at the height it had", listOf(LaidOut.DONE), laidOut.distinct())
     }
 
     /**
@@ -376,7 +376,7 @@ class ContentHeightTest {
      */
     @Test
     fun aPageScrolledAwayBeforeItsDrawIsLaidOutOnlyOnceDrawn() {
-        val laidOut = mutableListOf<Boolean>()
+        val laidOut = mutableListOf<LaidOut>()
         val list = LazyListState()
         compose.setContent {
             LazyColumn(state = list) {
@@ -391,7 +391,7 @@ class ContentHeightTest {
         }
         compose.waitForIdle()
         page(DRAWN_PX / 2)
-        assertEquals("its page still loading", false, laidOut.last())
+        assertEquals("its page still loading", LaidOut.PENDING, laidOut.last())
 
         compose.runOnUiThread { runBlocking { list.scrollToItem(30) } }
         compose.waitForIdle()
@@ -399,10 +399,10 @@ class ContentHeightTest {
         laidOut.clear()
         compose.runOnUiThread { runBlocking { list.scrollToItem(0) } }
         compose.waitForIdle()
-        assertEquals("back at a height from before its draw", listOf(false), laidOut.distinct())
+        assertEquals("back at a height from before its draw", listOf(LaidOut.PENDING), laidOut.distinct())
         drawn()
         throughToTheList()
-        assertEquals("its page drawn", true, laidOut.last())
+        assertEquals("its page drawn", LaidOut.DONE, laidOut.last())
 
         // Drawn now: scrolled away and back again, it's laid out at once at the height it had.
         compose.runOnUiThread { runBlocking { list.scrollToItem(30) } }
@@ -410,7 +410,7 @@ class ContentHeightTest {
         laidOut.clear()
         compose.runOnUiThread { runBlocking { list.scrollToItem(0) } }
         compose.waitForIdle()
-        assertEquals("back after its draw", listOf(true), laidOut.distinct())
+        assertEquals("back after its draw", listOf(LaidOut.DONE), laidOut.distinct())
     }
 
     /**
@@ -421,7 +421,7 @@ class ContentHeightTest {
      */
     @Test
     fun aPageBackWithItsImagesHeldIsLaidOutOnlyOnceDrawn() {
-        val laidOut = mutableListOf<Boolean>()
+        val laidOut = mutableListOf<LaidOut>()
         var remote by mutableStateOf(true)
         val list = LazyListState()
         compose.setContent {
@@ -439,7 +439,7 @@ class ContentHeightTest {
         page(DRAWN_PX)
         drawn()
         throughToTheList()
-        assertEquals("drawn with its images", true, laidOut.last())
+        assertEquals("drawn with its images", LaidOut.DONE, laidOut.last())
 
         compose.runOnUiThread { runBlocking { list.scrollToItem(30) } }
         compose.waitForIdle()
@@ -448,10 +448,10 @@ class ContentHeightTest {
         laidOut.clear()
         compose.runOnUiThread { runBlocking { list.scrollToItem(0) } }
         compose.waitForIdle()
-        assertEquals("back with its images held", listOf(false), laidOut.distinct())
+        assertEquals("back with its images held", listOf(LaidOut.PENDING), laidOut.distinct())
         drawn()
         throughToTheList()
-        assertEquals("its page without them drawn", true, laidOut.last())
+        assertEquals("its page without them drawn", LaidOut.DONE, laidOut.last())
     }
 
     /** A drawn page's view settles, then its height has the settle time to reach the list. */
@@ -460,19 +460,87 @@ class ContentHeightTest {
         timePasses(MessageWebView.SETTLE_MS)
     }
 
-    /** #2225 QA: a page never drawn (a stuck renderer) doesn't hold the cards below it for ever. */
+    /**
+     * #2225 QA, #2272: a page never drawn (a stuck renderer, or a sender's page that never finishes) doesn't hold the
+     * cards below it for ever: it's timed out after the longest wait. It isn't laid out until its page shows (its first
+     * frame on screen), then settles: a height alone (a view loading new HTML keeps the old page's; a page can lay out
+     * at a pixel and never paint) isn't the message shown. Without the fix it was laid out after the wait, with none.
+     */
     @Test
-    fun aPageNeverDrawnIsLaidOutAfterTheLongestWait() {
-        var laidOut: Boolean? = null
+    fun aPageNeverDrawnIsTimedOutUntilItShows() {
+        val laidOut = mutableListOf<LaidOut>()
+        compose.setContent { LazyColumn { item { body(onLaidOut = { laidOut += it }) } } }
+        compose.waitForIdle()
+        assertEquals(LaidOut.PENDING, laidOut.last())
+        timePasses(MessageWebView.DRAW_MAX_MS)
+        assertEquals("not drawn in time, no height", LaidOut.TIMED_OUT, laidOut.last())
+        timePasses(MessageWebView.DRAW_MAX_MS)
+        assertEquals("never drawn, never a height: never laid out", LaidOut.TIMED_OUT, laidOut.last())
+
+        page(DRAWN_PX)
+        assertEquals("a height alone isn't the page shown", LaidOut.TIMED_OUT, laidOut.last())
+        // Its text shows, though its page still isn't drawn (a slow remote image): laid out once its height, which
+        // came before the frame and doesn't change, has settled, so the list has it first (#2272 self-review).
+        committed()
+        assertEquals("not before the list has its height", LaidOut.TIMED_OUT, laidOut.last())
+        timePasses(MessageWebView.SETTLE_MS)
+        assertEquals("shown", LaidOut.DONE, laidOut.last())
+        drawn()
+        throughToTheList()
+        assertEquals("drawn at last", LaidOut.DONE, laidOut.last())
+    }
+
+    /**
+     * #2272 review: a timed-out page whose first frame is on screen with no height (the card's header alone) isn't
+     * the message shown; it is once a layout of it has a height, and that has settled.
+     */
+    @Test
+    fun aPageShownWithNoHeightIsTimedOutUntilItHasOne() {
+        val laidOut = mutableListOf<LaidOut>()
+        compose.setContent { LazyColumn { item { body(onLaidOut = { laidOut += it }) } } }
+        compose.waitForIdle()
+        timePasses(MessageWebView.DRAW_MAX_MS)
+        committed()
+        timePasses(MessageWebView.SETTLE_MS)
+        assertEquals("a frame with no height isn't the page shown", LaidOut.TIMED_OUT, laidOut.last())
+        page(DRAWN_PX)
+        assertEquals("not before the list has its height", LaidOut.TIMED_OUT, laidOut.last())
+        timePasses(MessageWebView.SETTLE_MS)
+        assertEquals("shown", LaidOut.DONE, laidOut.last())
+    }
+
+    /** #2272: a page not drawn in time but drawn later is laid out then, with no restart. */
+    @Test
+    fun aPageDrawnAfterTheLongestWaitIsLaidOutThen() {
+        var laidOut: LaidOut? = null
         compose.setContent {
             SafeWebView(html = "<p>Lunch?</p>", allowRemote = false, inlinePart = { null }, onOpenLink = {}) {
                 laidOut = it
             }
         }
         compose.waitForIdle()
-        assertEquals(false, laidOut)
         timePasses(MessageWebView.DRAW_MAX_MS)
-        assertEquals(true, laidOut)
+        assertEquals(LaidOut.TIMED_OUT, laidOut)
+        drawn()
+        throughToTheList()
+        assertEquals(LaidOut.DONE, laidOut)
+    }
+
+    /**
+     * #2272: a page that shows before the longest wait ends (3,000 px of text, its images still loading) waits for its
+     * draw until then, as any page does, and is laid out at that height once the wait ends and it has settled.
+     */
+    @Test
+    fun aPageShownButNotDrawnIsLaidOutWhenTheWaitEnds() {
+        val laidOut = mutableListOf<LaidOut>()
+        compose.setContent { LazyColumn { item { body(onLaidOut = { laidOut += it }) } } }
+        compose.waitForIdle()
+        committed()
+        page(3_000)
+        assertEquals("shown, but not drawn", LaidOut.PENDING, laidOut.last())
+        timePasses(MessageWebView.DRAW_MAX_MS)
+        timePasses(MessageWebView.SETTLE_MS)
+        assertEquals(LaidOut.DONE, laidOut.last())
     }
 
     /**
@@ -482,7 +550,7 @@ class ContentHeightTest {
      */
     @Test
     fun aPageLoadedAgainIsLaidOutOnlyOnceDrawn() {
-        val laidOut = mutableListOf<Boolean>()
+        val laidOut = mutableListOf<LaidOut>()
         var pageLoad by mutableIntStateOf(0)
         compose.setContent {
             LazyColumn {
@@ -502,26 +570,27 @@ class ContentHeightTest {
         page(DRAWN_PX)
         drawn()
         throughToTheList()
-        assertEquals("the first page, drawn", true, laidOut.last())
+        assertEquals("the first page, drawn", LaidOut.DONE, laidOut.last())
 
         pageLoad = 1
         compose.waitForIdle()
-        assertEquals("loading again, with its images", false, laidOut.last())
+        assertEquals("loading again, with its images", LaidOut.PENDING, laidOut.last())
         drawn()
-        assertEquals("drawn, its new height not yet through to the list", false, laidOut.last())
+        assertEquals("drawn, its new height not yet through to the list", LaidOut.PENDING, laidOut.last())
         // The view settles first (#2225 self-review: up to SETTLE_MAX_MS after the draw), and only then its height
         // has the settle time to reach the list.
         timePasses(MessageWebView.SETTLE_MS)
-        assertEquals("settled, its height not yet through to the list", false, laidOut.last())
+        assertEquals("settled, its height not yet through to the list", LaidOut.PENDING, laidOut.last())
         timePasses(MessageWebView.SETTLE_MS)
-        assertEquals("drawn and settled", true, laidOut.last())
+        assertEquals("drawn and settled", LaidOut.DONE, laidOut.last())
 
-        // A reload that's never drawn doesn't hold the cards below for ever.
+        // A reload that's never drawn doesn't hold the cards below for ever (#2272): timed out, since the height it
+        // has is the one held for it, not its own.
         pageLoad = 2
         compose.waitForIdle()
-        assertEquals(false, laidOut.last())
+        assertEquals(LaidOut.PENDING, laidOut.last())
         timePasses(MessageWebView.DRAW_MAX_MS)
-        assertEquals(true, laidOut.last())
+        assertEquals(LaidOut.TIMED_OUT, laidOut.last())
     }
 
     /**
@@ -530,7 +599,7 @@ class ContentHeightTest {
      */
     @Test
     fun aCardWithItsQuoteOpenIsLaidOutOnlyOnceBothPagesAre() {
-        val laidOut = mutableListOf<Boolean>()
+        val laidOut = mutableListOf<LaidOut>()
         var quoteShown by mutableStateOf(false)
         val body =
             MessageBody.Html(
@@ -566,30 +635,30 @@ class ContentHeightTest {
             }
         }
         compose.waitForIdle()
-        assertEquals("its page not drawn yet", false, laidOut.last())
+        assertEquals("its page not drawn yet", LaidOut.PENDING, laidOut.last())
         val main = webView()
         compose.runOnUiThread { main.pageDrawn() }
         compose.waitForIdle()
         throughToTheList()
-        assertEquals("its page drawn, the quote closed", true, laidOut.last())
+        assertEquals("its page drawn, the quote closed", LaidOut.DONE, laidOut.last())
 
         quoteShown = true
         compose.waitForIdle()
-        assertEquals("the quote opened, its page not drawn yet", false, laidOut.last())
+        assertEquals("the quote opened, its page not drawn yet", LaidOut.PENDING, laidOut.last())
         val quote = webViews().single { it !== main }
         compose.runOnUiThread { quote.pageDrawn() }
         compose.waitForIdle()
         throughToTheList()
-        assertEquals("both pages drawn", true, laidOut.last())
+        assertEquals("both pages drawn", LaidOut.DONE, laidOut.last())
 
         quoteShown = false
         compose.waitForIdle()
         quoteShown = true
         compose.waitForIdle()
-        assertEquals("opened again: a new page for the quote", false, laidOut.last())
+        assertEquals("opened again: a new page for the quote", LaidOut.PENDING, laidOut.last())
         quoteShown = false
         compose.waitForIdle()
-        assertEquals("closed before it was drawn", true, laidOut.last())
+        assertEquals("closed before it was drawn", LaidOut.DONE, laidOut.last())
     }
 
     private fun quoting(body: MessageBody) =
@@ -619,7 +688,7 @@ class ContentHeightTest {
     private fun body(
         pageLoad: Int = 0,
         allowRemote: Boolean = false,
-        onLaidOut: (Boolean) -> Unit = {},
+        onLaidOut: (LaidOut) -> Unit = {},
     ) {
         // The tag on a box around it: the height the card takes, placeholder included.
         Box(Modifier.testTag(WEB)) {
@@ -658,6 +727,12 @@ class ContentHeightTest {
         compose.waitForIdle()
         assertEquals("starts at the height it had", px, heightPx())
         return list
+    }
+
+    /** The page loaded last shows, as the web view's client reports its first frame committed. */
+    private fun committed() {
+        compose.runOnUiThread { webView().pageCommitted() }
+        compose.waitForIdle()
     }
 
     /** The page loaded last is drawn, as the web view's visual state callback reports it. */
