@@ -607,6 +607,65 @@ fn half_done_actions_are_listed_with_what_finds_them_again() -> R {
 }
 
 #[test]
+fn a_move_not_yet_copied_is_listed_only_with_its_destination_recorded() -> R {
+    // #2204: a move at step 0 whose UID COPY may have run (its destination
+    // recorded) is listed with what finds its copy; one that never got that
+    // far isn't, and the reset still reports both as not started.
+    let f = fixture(Store::open_in_memory()?)?;
+    let (first, second) = (f.messages[0], f.messages[1]);
+    let recorded = f
+        .store
+        .queue_op(
+            f.account,
+            OpKind::Move,
+            f.inbox,
+            Some(f.archive),
+            &[first],
+            100,
+        )?
+        .ok_or("queued")?;
+    let target = mailcrane_store::OpTarget {
+        uidvalidity: 7,
+        uidnext: 42,
+    };
+    f.store.set_op_target(recorded, target)?;
+    f.store.defer_op(recorded, 1, 0, "network")?;
+    f.store
+        .queue_op(
+            f.account,
+            OpKind::Move,
+            f.inbox,
+            Some(f.archive),
+            &[second],
+            100,
+        )?
+        .ok_or("queued")?;
+    let half = f.store.half_done_ops(f.inbox)?;
+    assert_eq!(half.len(), 1, "only the move with its destination recorded");
+    let op = &half[0];
+    assert_eq!((op.id, op.kind, op.step), (recorded, OpKind::Move, 0));
+    assert_eq!(op.dest_folder_id, Some(f.archive));
+    assert_eq!(op.target, Some(target));
+    assert_eq!(op.attempts, 1);
+    assert_eq!(op.messages[0].message_id, first.message_id);
+    assert!(op.messages[0].size.is_some());
+    let dropped = f
+        .store
+        .reset_folder_reporting(f.inbox, 2, 1)?
+        .ok_or("the folder exists")?;
+    assert_eq!(dropped.len(), 2);
+    assert!(
+        dropped.iter().all(|op| !op.half_done()),
+        "step 0: not started"
+    );
+    assert!(
+        f.store.half_done_ops(f.inbox)?.is_empty(),
+        "gone with the reset"
+    );
+    Ok(())
+}
+
+#[test]
 fn dropping_messages_from_an_action_leaves_their_rows_alone() -> R {
     // #541: the finished messages of a half-done action come out of it
     // before the rest is dropped; their rows are left alone.
@@ -750,6 +809,8 @@ fn a_claimed_action_is_too_late_to_undo_and_one_undone_first_is_not_sent() -> R 
     assert_eq!(f.store.claim_op(op, 0)?, Some(vec![b]), "only b is sent");
     // A second replay that read the same queue can't claim it too (#875 review).
     assert_eq!(f.store.claim_op(op, 0)?, None, "claimed once");
+    // Still queued, so that replay stops there (#2204 self-review).
+    assert!(f.store.op_queued(op)?);
     assert_eq!(
         f.store.cancel_queued(b.message_id)?,
         None,
@@ -768,6 +829,10 @@ fn a_claimed_action_is_too_late_to_undo_and_one_undone_first_is_not_sent() -> R 
         .ok_or("queued")?;
     assert_eq!(f.store.cancel_queued(c.message_id)?, Some(f.inbox));
     assert_eq!(f.store.claim_op(flag, 0)?, None);
+    assert!(
+        !f.store.op_queued(flag)?,
+        "undone: gone, the replay goes on"
+    );
 
     // An opposite action queued after the claim is a new action, not a cancel.
     let flag = f
