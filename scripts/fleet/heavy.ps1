@@ -133,7 +133,11 @@ is the Git Bash twin and shares the same mutex.
 Stress runs (#2013): a command with -Repeat or a loop with an explicit repeat count is refused with exit 4 while another job that isn't
 a stress run waits for a slot.
 
-Exit codes: the command's own; 2 for usage; 3 when it waited too long; 4 for a refused stress run. A run stopped by its watchdog or
+Shared target (#2343): a cargo job whose CARGO_TARGET_DIR another live heavy job from a different folder
+records is refused with exit 2, naming its seat, folder and pid (two worktrees on one target overwrite each
+other's artifacts). The same folder, an ended or dead record, and a known server don't count.
+
+Exit codes: the command's own; 2 for usage or a target in use by another folder; 3 when it waited too long; 4 for a refused stress run. A run stopped by its watchdog or
 by -Cancel ends with a forced exit code.
 
 .EXAMPLE
@@ -1216,7 +1220,7 @@ if (-not $heavyJob) { Write-Host "heavy: couldn't put this run in a job object (
 # The job record (#1673): from now, waiting included, until the run ends. pr-sweep reads it for a seat
 # still waiting on a job that has died; disk-sweep keeps a live job's target folder.
 $jobRecordPath = Get-HeavyJobRecordPath $lockPath $PID
-$jobTarget = if ($env:CARGO_TARGET_DIR) { [IO.Path]::GetFullPath($env:CARGO_TARGET_DIR).TrimEnd('\') } else { $null }
+$jobTarget = if ($env:CARGO_TARGET_DIR) { [IO.Path]::GetFullPath($env:CARGO_TARGET_DIR.Replace('/', '\')).TrimEnd('\') } else { $null }
 $jobCommand = ($Command -join ' ')
 if ($jobCommand.Length -gt 120) { $jobCommand = $jobCommand.Substring(0, 120) + '...' }
 # Its log class (#737), from the whole command: a stopper's row for it uses this, not the cut line above.
@@ -1225,7 +1229,7 @@ function Write-JobRecord($EndedTicks = $null, $ExitCode = $null) {
     try {
         [pscustomobject]@{
             pid = $PID; pidStart = $myStart; seat = Get-Seat; dir = Get-WorkDir; command = $jobCommand
-            target = $jobTarget; sinceTicks = $script:jobSince; endedTicks = $EndedTicks; exit = $ExitCode
+            target = $jobTarget; server = [bool]$serverBuilds; sinceTicks = $script:jobSince; endedTicks = $EndedTicks; exit = $ExitCode
             # Whether this run waits for a slot (false once it holds one, and at its end, a server's too) and
             # whether it is a stress run, from its whole command line (#2013).
             heldTicks = $script:jobHeldTicks; class = $jobClass; stress = [bool]$script:isStress; waiting = ($null -eq $EndedTicks -and $script:jobWaiting)
@@ -1242,6 +1246,36 @@ foreach ($old in @(Get-HeavyJobRecords $lockPath)) {
     }
 }
 Write-JobRecord
+
+# One target folder for two worktrees (#2343): their cargo jobs overwrite each other's crate artifacts, and
+# the result is false compile errors. A cargo job is refused (exit 2, before it waits for a slot) while
+# another live job from a different folder records the same CARGO_TARGET_DIR. The same folder is fine (cargo's
+# own lock serialises its jobs). Not counted: a record with an end, one whose process is gone or was reused
+# (Test-HeavyJobAlive checks pidStart), a job that isn't cargo, a known server (#1210), which runs all day, and a run that started later (two that
+# start together are not both refused). Only the CARGO_TARGET_DIR variable is compared, not a target-dir in a cargo config.
+function Get-FullTargetPath([string] $Path) {
+    try { return [IO.Path]::GetFullPath($Path.Replace('/', '\')).TrimEnd('\') } catch { return $null }
+}
+if ($isCargo -and $jobTarget) {
+    $myDir = Get-WorkDir
+    $clash = @(Get-HeavyJobRecords $lockPath | Where-Object {
+        [int]$_.pid -ne $PID -and $_.target -and $null -eq $_.endedTicks -and
+        ("$($_.target)" -and (Get-FullTargetPath "$($_.target)") -ieq $jobTarget) -and
+        ("$($_.dir)".Replace('/', '\').TrimEnd('\') -ine $myDir) -and
+        ("$($_.class)" -like 'cargo-*' -or ("$($_.class)" -eq '' -and "$($_.command)" -match '(^|[\\/\s])cargo(\.exe|\.cmd|\.bat)?\s')) -and
+        $_.server -ne $true -and
+        # The earlier run keeps going: two that start together are not both refused.
+        ([long]$_.sinceTicks -lt [long]$jobSince -or ([long]$_.sinceTicks -eq [long]$jobSince -and [int]$_.pid -lt $PID)) -and
+        (Test-HeavyJobAlive ([int]$_.pid) ([long]$_.pidStart) $_.endedTicks)
+    } | Select-Object -First 1)
+    if ($clash.Count -gt 0) {
+        $c = $clash[0]
+        Write-Host "heavy: CARGO_TARGET_DIR $jobTarget is in use by $($c.seat) in $($c.dir) (pid $($c.pid)); set CARGO_TARGET_DIR to a folder of your own, e.g. .worktrees\target-<seat-or-issue>"
+        Write-LogRow 'refused' 2
+        Remove-Item -Force -LiteralPath $jobRecordPath, "$jobRecordPath.logged" -ErrorAction SilentlyContinue
+        exit 2
+    }
+}
 
 # The priority queue (#2020): a waiting priority run leaves <lock file>.priority-<pid>, and a run that is
 # behind it doesn't take a slot. "Behind" is every run that isn't priority, and a priority run that began
