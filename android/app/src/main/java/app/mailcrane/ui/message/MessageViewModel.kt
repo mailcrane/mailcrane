@@ -452,9 +452,12 @@ class MessageViewModel
 
         /**
          * A conversation card is on screen enough to count as seen (#2220, #1383): "Mark as read: On open" marks it now,
-         * if its load has finished, or as soon as it does. Once only; a later read again marks as [onShown] says.
+         * if its load has finished, or as soon as it does. Once only; a later read again marks as [onShown] says. A
+         * failed card shows only its error and Try again, so it isn't seen: its retried body is neither marked read
+         * nor shown with a trusted sender's images until it's on screen enough again (#2311).
          */
         fun onShownEnough() {
+            if (_state.value is MessageState.Failed) return
             releaseRemote()
             if (seenEnough) return
             seenEnough = true

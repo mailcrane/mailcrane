@@ -1642,6 +1642,34 @@ class MessageViewModelTest {
         assertEquals(peek + 1, ready(vm).pageLoad)
     }
 
+    /**
+     * #2311: a card that failed shows only its error and Try again, so being on screen enough isn't it seen: once
+     * Try again loads it, its trusted sender's images stay held and it stays unread until it's on screen enough again.
+     * Without the fix it loaded with its images and was marked read.
+     */
+    @Test
+    fun aFailedCardIsNotSeenUntilItsRetriedBodyIsShownEnough() =
+        runTest {
+            val core =
+                FakeMessageCore().apply {
+                    imagesAllowed = true
+                    getFailure = SyncErrorKind.NETWORK
+                }
+            val settings = FakeAppSettings().apply { markRead.value = MarkReadMode.ON_OPEN }
+            val vm = messageViewModel(core, settings, markWhenShown = true)
+            assertEquals(MessageState.Failed(SyncErrorKind.NETWORK), vm.state.value)
+            vm.onShownEnough()
+
+            core.getFailure = null
+            vm.load()
+            assertFalse("not marked read", "markRead" in core.calls)
+            assertFalse("its images held", ready(vm).remoteShown)
+
+            vm.onShownEnough()
+            assertEquals(1, core.calls.count { it == "markRead" })
+            assertTrue("seen: its images load", ready(vm).remoteShown)
+        }
+
     /** #2225: the full reader never holds a trusted sender's images, not even after it is left. */
     @Test
     fun theReaderNeverHoldsATrustedSendersImages() {
