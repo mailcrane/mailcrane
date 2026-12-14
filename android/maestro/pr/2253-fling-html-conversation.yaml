@@ -1,9 +1,8 @@
 # #2253, fling variant of 2253-scroll-html-conversation.yaml (QA: 3 of 6
 # crashed): quick drags (250 ms) that fling cards past, several web views
-# created and released within a few frames. A fling can overshoot "Paragraph 30
-# of message 3", so the way down is a fixed number of flings and its check is
-# any text of the thread; the way back stops at message 1. A crash leaves the
-# app, so the assert after each leg fails by name.
+# created and released within a few frames. 6 flings down and 12 back up,
+# ten times. A crash leaves the app, so the check of the app bar's title after
+# each leg fails.
 appId: app.mailcrane.debug
 tags: [fixtures]
 ---
@@ -27,16 +26,14 @@ tags: [fixtures]
                 start: 50%,75%
                 end: 50%,42%
                 duration: 250
-      # Still in the conversation: a message's or a paragraph's text is on screen.
-      - assertVisible: ".*(of 24|of message).*"
+      # Still in the conversation: its title is in the app bar.
+      - assertVisible: "Re: Long thread for scroll.*"
       - repeat:
-          while:
-            notVisible: "Message 1 of 24.*"
-          times: 40
+          times: 12
           commands:
             - swipe:
                 start: 50%,42%
                 end: 50%,75%
                 duration: 250
-      - assertVisible: "Message 1 of 24.*"
+      - assertVisible: "Re: Long thread for scroll.*"
 - takeScreenshot: 2253-fling-html-conversation

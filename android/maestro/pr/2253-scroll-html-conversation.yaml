@@ -1,9 +1,11 @@
 # #2253: scrolling back up through a conversation of HTML messages crashed the
 # app (RenderThread SIGSEGV in GLFunctorDrawable::onDraw: a message web view
 # drawn after it was destroyed). Slow drags, as QA's repro (4 of 4 crashed):
-# down to the end of message 3 (a tall HTML message) and back up to message 1,
-# ten times. A crash leaves the app, so the assert after each leg fails by name.
-# The fling variant is 2253-fling-html-conversation.yaml.
+# 15 drags down (past the end of message 3, a tall HTML message) and 20 back
+# up to the top, ten times. A crash leaves the app, so the check after each leg
+# fails. It checks the app bar's title, not message text: a message's text is
+# inside its web view, which the accessibility tree does not always show
+# (CI run 49208105155). The fling variant is 2253-fling-html-conversation.yaml.
 appId: app.mailcrane.debug
 tags: [fixtures]
 ---
@@ -20,26 +22,21 @@ tags: [fixtures]
 - repeat:
     times: 10
     commands:
-      # Down, with long-thread-scroll's drag (a third of the screen).
       - repeat:
-          while:
-            notVisible: "Paragraph 30 of message 3.*"
-          times: 40
+          times: 15
           commands:
             - swipe:
                 start: 50%,75%
                 end: 50%,42%
                 duration: 1500
-      - assertVisible: "Paragraph 30 of message 3.*"
-      # Back up over the same distance.
+      # Still in the conversation: its title is in the app bar.
+      - assertVisible: "Re: Long thread for scroll.*"
       - repeat:
-          while:
-            notVisible: "Message 1 of 24.*"
-          times: 40
+          times: 20
           commands:
             - swipe:
                 start: 50%,42%
                 end: 50%,75%
                 duration: 1500
-      - assertVisible: "Message 1 of 24.*"
+      - assertVisible: "Re: Long thread for scroll.*"
 - takeScreenshot: 2253-scroll-html-conversation
