@@ -50,6 +50,22 @@ class LinkifyTest {
             ),
             links("(ann@example.net) x/bo.b+x@mail.example.org ...cy@example.com <dee@example.io>"),
         )
+        // The second address starts where the first match ended.
+        assertEquals(
+            listOf(
+                "ann@example.net" to "mailto:ann@example.net",
+                "-bob@example.org" to "mailto:-bob@example.org",
+            ),
+            links("ann@example.net-bob@example.org"),
+        )
+    }
+
+    @Test
+    fun a_domain_longer_than_any_real_one_is_not_a_link() {
+        val labels = (1..130).joinToString(".") { "x$it" }
+        assertTrue(links("a@$labels.example.com").isEmpty())
+        val long = "a".repeat(63)
+        assertEquals(1, links("a@$long.$long.$long.example.com").size)
     }
 
     // A hostile plain body: long runs with no space and no "@", a long address-like run, and many
@@ -63,7 +79,7 @@ class LinkifyTest {
         assertTrue(links("Zm9v".repeat(n / 4) + "=").isEmpty())
         assertTrue(links("a@" + "b".repeat(n)).isEmpty())
         assertTrue(links("a@" + "b.".repeat(n / 2) + "c").isEmpty())
-        assertEquals(1, links("a@" + "bb.".repeat(n / 3)).size)
+        assertTrue(links("a@" + "bb.".repeat(n / 3)).isEmpty())
         assertTrue(links("a@".repeat(n / 2)).isEmpty())
         assertEquals(1, links("a".repeat(n) + "@example.org").size)
     }
