@@ -17,3 +17,14 @@ appId: app.mailcrane.debug
 - extendedWaitUntil:
     notVisible: "Load test mail"
     timeout: 60000
+# On Android 13+ the system's notification prompt can still cover the Inbox after
+# `notifications: deny` (#1083, seen on CI's emulator): it blocks the first tap of
+# any flow. Dismiss it when it shows; nothing happens when it doesn't.
+- extendedWaitUntil:
+    visible: ".*Inbox.*"
+    timeout: 30000
+- runFlow:
+    when:
+      visible: "Don.t allow"
+    commands:
+      - tapOn: "Don.t allow"
