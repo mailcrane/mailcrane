@@ -69,11 +69,13 @@ class Summary(unittest.TestCase):
         t = run({'one-test.log': 'No tests found for given includes: [x]\n', 'status': 'nomatch'},
                 kind='android', filter='Nope', check='success', android='failure', test='skipped')
         self.assertIn(': NO MATCH', t)
+        self.assertNotIn('Cargo feature', t)
 
     def test_rust_no_match_and_failure(self):
         t = run({'status': 'nomatch', 'one-test.log': 'test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 9 filtered out\n'},
                 kind='rust', crate='mailcrane-core', filter='nope', check='success', android='skipped', test='failure')
         self.assertIn(': NO MATCH', t)
+        self.assertIn('Cargo feature', t)
         log = ('\x1b[32mtest\x1b[0m a ... FAILED\n---- fixtures::tests::long stdout ----\nthread panicked\n::stop-commands::x\n\n'
                'failures:\n    a\ntest result: FAILED. 1 passed; 1 failed; 0 ignored; 0 measured; 0 filtered out\n')
         t = run({'status': 'rc=101', 'one-test.log': log}, kind='rust', crate='mailcrane-core', filter='fixtures::tests::long',
@@ -82,6 +84,7 @@ class Summary(unittest.TestCase):
         self.assertIn('1 test(s) passed, 1 failed', t)
         self.assertIn('### fixtures::tests::long', t)
         self.assertIn('[wf-cmd] ::stop-commands::x', t)
+        self.assertNotIn('Cargo feature', t)
         self.assertIn('cargo xtask ci --only test', t)
         self.assertNotIn('\x1b', t)
 

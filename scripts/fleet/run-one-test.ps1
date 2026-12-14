@@ -8,7 +8,7 @@ run, waits for it with a deadline, and prints the run's result.md (test counts, 
 It is not a replacement for CI: the PR still runs the full set.
 
   scripts/fleet/run-one-test.ps1 -Pr 2247 -Android ContentHeightTest
-  scripts/fleet/run-one-test.ps1 -Pr 2247 -Rust mailcrane-core -Filter fixtures::tests::long
+  scripts/fleet/run-one-test.ps1 -Pr 2247 -Rust mailcrane-core -Filter links::check::tests::whole_script_latin_lookalikes_show_in_punycode
 
 Every gh call has a timeout (a hung gh and its children are killed) and the wait has a deadline, polled every
 15 s: never one blocking call (rule 148). Don't chain a sleep or a read after it; it already waits.
@@ -34,7 +34,7 @@ An Android test filter: a class, a fully qualified name, Class.method, with * wi
 The crate for a Rust test, for example mailcrane-core. Needs -Filter.
 
 .PARAMETER Filter
-The Rust test filter, for example fixtures::tests::long.
+The Rust test filter, for example links::check::tests::whole_script_latin_lookalikes_show_in_punycode. A test behind a Cargo feature (`#[cfg(feature = ...)]`) is not built here: the run enables no features, so it ends NO MATCH.
 
 .PARAMETER CallTimeoutSeconds
 The longest any one gh call may take. Default 60.

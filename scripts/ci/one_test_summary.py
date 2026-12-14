@@ -143,6 +143,8 @@ def build(args) -> str:
         out.append('The `check` job refused the inputs or the ref; nothing was built. Its log names the reason.')
     elif word == 'NO MATCH':
         out.append('The filter matched no test, so the run fails (a filter that selects nothing proves nothing).')
+        if args.kind == 'rust':
+            out.append('A test behind a Cargo feature is not built by this run (it enables no features); check the test for `#[cfg(feature = ...)]`.')
     elif word == 'CANCELLED':
         out.append('The run was cancelled (a newer dispatch for this branch and kind, the 20 minute limit, or a person). Last log lines:')
         out.append('')
