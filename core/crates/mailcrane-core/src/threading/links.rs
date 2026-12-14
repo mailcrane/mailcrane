@@ -92,11 +92,9 @@ fn is_valid_id(id: &str) -> bool {
 }
 
 /// The subject with any number of `Re:`, `Fwd:`, `Re[2]:`, `AW:` … prefixes
-/// removed, lower-case, whitespace collapsed; and whether a prefix was
-/// removed.
-pub fn normalize_subject(subject: &str) -> (String, bool) {
+/// removed, trimmed, case and inner whitespace kept (#2332).
+pub fn strip_reply_prefixes(subject: &str) -> &str {
     let mut rest = subject.trim();
-    let mut prefixed = false;
     while let Some((head, tail)) = rest.split_once(':') {
         let head = head.trim();
         // `Re[2]` and `Re(2)` count too.
@@ -109,12 +107,21 @@ pub fn normalize_subject(subject: &str) -> (String, bool) {
             .chars()
             .all(|c| c.is_ascii_digit() || matches!(c, '[' | ']' | '(' | ')' | ' '));
         if PREFIXES.contains(&word.as_str()) && counter_ok {
-            rest = tail.trim_start();
-            prefixed = true;
+            rest = tail.trim();
         } else {
             break;
         }
     }
+    rest
+}
+
+/// The subject with any number of `Re:`, `Fwd:`, `Re[2]:`, `AW:` … prefixes
+/// removed, lower-case, whitespace collapsed; and whether a prefix was
+/// removed.
+pub fn normalize_subject(subject: &str) -> (String, bool) {
+    let rest = strip_reply_prefixes(subject);
+    // Every prefix removed takes at least its `:` with it.
+    let prefixed = rest.len() < subject.trim().len();
     let key = rest
         .split_whitespace()
         .collect::<Vec<_>>()
@@ -183,6 +190,27 @@ mod tests {
         );
         assert_eq!(normalize_subject("Re:"), (String::new(), true));
         assert_eq!(normalize_subject(""), (String::new(), false));
+    }
+
+    /// #2332: hand-written pairs; case and inner spaces are kept.
+    #[test]
+    fn reply_prefixes_are_stripped() {
+        for (subject, stripped) in [
+            ("Re: AW: Fwd: Hello", "Hello"),
+            ("Re[2]: Hi", "Hi"),
+            ("RE(3):  Weekly  Report ", "Weekly  Report"),
+            ("Meeting: notes", "Meeting: notes"),
+            ("Re: Fwd:", ""),
+            ("Re: Fwd: ", ""),
+            ("", ""),
+            ("  Hello ", "Hello"),
+            ("SV: Ärende", "Ärende"),
+            ("Re: \u{202E}fdp.exe", "\u{202E}fdp.exe"),
+        ] {
+            assert_eq!(strip_reply_prefixes(subject), stripped, "{subject:?}");
+        }
+        let long = format!("Re: {}", "x".repeat(10_000));
+        assert_eq!(strip_reply_prefixes(&long).len(), 10_000);
     }
 
     #[test]

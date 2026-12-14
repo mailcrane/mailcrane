@@ -50,7 +50,7 @@ pub use pending_ops::{
 };
 pub use pgp_keys::{PgpKeyRow, WrappedPrivate};
 pub use push::PushSubscriptionRow;
-pub use rules::{NewRule, Rule, RuleAction, RuleCondition, RuleId};
+pub use rules::{NewRule, Rule, RuleAction, RuleCondition, RuleId, RuleValueStat};
 pub use search::SearchFilter;
 pub use server_rules::{ServerRules, ServerRulesState};
 pub use settings::{
