@@ -28,6 +28,7 @@ import app.mailcrane.ui.mailLayoutFor
 import app.mailcrane.ui.search.SearchContent
 import app.mailcrane.ui.search.SearchState
 import app.mailcrane.ui.theme.MailcraneTheme
+import kotlinx.coroutines.runBlocking
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
@@ -36,7 +37,6 @@ import org.junit.Test
 import org.junit.runner.RunWith
 import org.robolectric.RobolectricTestRunner
 import org.robolectric.annotation.Config
-import kotlinx.coroutines.runBlocking
 import java.time.ZonedDateTime
 
 /**
@@ -175,8 +175,7 @@ class FollowOpenRowTest {
                 info.visibleItemsInfo
                     .filter {
                         it.contentType == "message" && it.offset > 200 && it.offset + it.size < info.viewportEndOffset
-                    }
-                    .map { it.key as Long }
+                    }.map { it.key as Long }
             }
         assertTrue(onScreen.size >= 2)
         for (id in onScreen) {
