@@ -7,6 +7,8 @@ use crate::parser::{
     Response, Untagged,
 };
 use std::future::Future;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Arc;
 use std::time::Duration;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::TcpStream;
@@ -58,6 +60,9 @@ pub(crate) struct Connection {
     next_literal_cap: Option<usize>,
     /// Where each read lands before it is appended to `buf`.
     chunk: Box<[u8; 8192]>,
+    /// Bytes read from the server so far (#2340): a caller can tell a
+    /// server that is slow but still sending from one that went silent.
+    received: Arc<AtomicU64>,
     /// Whose FETCH lines over the line cap the last
     /// [`Connection::skip_to_tagged`] read past (#1916): the UID at the
     /// start of each, or `None` where it isn't known. Holds at most
@@ -103,6 +108,7 @@ impl Connection {
             budget: None,
             next_literal_cap: None,
             chunk: Box::new([0u8; 8192]),
+            received: Arc::new(AtomicU64::new(0)),
             long_lines: Vec::new(),
             known_exists: None,
             #[cfg(test)]
@@ -178,6 +184,11 @@ impl Connection {
     }
 
     /// Whether an earlier error left the connection unusable (#614).
+    /// The count of bytes read from the server so far (#2340), shared.
+    pub(crate) fn received(&self) -> Arc<AtomicU64> {
+        self.received.clone()
+    }
+
     pub(crate) fn is_poisoned(&self) -> bool {
         self.poisoned
     }
@@ -263,6 +274,8 @@ impl Connection {
         if n == 0 {
             return Err(ImapError::ConnectionClosed);
         }
+        self.received
+            .fetch_add(u64::try_from(n).unwrap_or(u64::MAX), Ordering::Relaxed);
         self.buf
             .extend_from_slice(self.chunk.get(..n).unwrap_or_default());
         Ok(())

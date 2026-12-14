@@ -1243,11 +1243,46 @@ async fn handle_imap_command(
         stream.flush().await.map_err(|error| error.to_string())?;
         return Ok(());
     }
+    if let Some((chunk, every)) = trickle_fault(shared, faults, &line) {
+        for part in response.chunks(chunk.max(1)) {
+            tokio::time::sleep(every).await;
+            stream
+                .write_all(part)
+                .await
+                .map_err(|error| error.to_string())?;
+            stream.flush().await.map_err(|error| error.to_string())?;
+        }
+        return Ok(());
+    }
     stream
         .write_all(&response)
         .await
         .map_err(|error| error.to_string())?;
     stream.flush().await.map_err(|error| error.to_string())
+}
+
+/// `Fault::TrickleOnce` for this command line, the first time only: the
+/// chunk size and the pause before each chunk.
+fn trickle_fault(
+    shared: &Shared,
+    faults: &[Fault],
+    line: &str,
+) -> Option<(usize, std::time::Duration)> {
+    faults.iter().find_map(|fault| {
+        let Fault::TrickleOnce { text, chunk, every } = fault else {
+            return None;
+        };
+        let key = format!("trickle:{text}");
+        let first = line.contains(&text.to_ascii_uppercase())
+            && match shared.fired.lock() {
+                Ok(mut fired) if !fired.contains(&key) => {
+                    fired.push(key);
+                    true
+                }
+                _ => false,
+            };
+        first.then_some((*chunk, *every))
+    })
 }
 
 /// `IDLE` (RFC 2177): answers `+`, then reports deliveries (`EXISTS`),

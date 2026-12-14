@@ -699,9 +699,10 @@ impl SyncEngine {
         }) {
             return r;
         }
-        // On the account's reused connection.
+        // On the account's reused connection, within the open's limit
+        // (#2340).
         let config = self.config;
-        self.pooled(account, Retry::Idempotent, |store, session, listener| {
+        self.pooled_within(account, Retry::Idempotent, |store, session, listener| {
             // Tests: whether the thread starting the job (after waiting for
             // the connection, before downloading) was marked urgent; it
             // mustn't be (#473).
@@ -1435,7 +1436,21 @@ impl SyncEngine {
         job: impl for<'a> FnMut(&'a Store, &'a mut Session, &'a dyn EventListener) -> SyncFuture<'a, T>
             + Send,
     ) -> Result<T, SyncFailure> {
-        self.pooled_as(account, retry, true, job)
+        self.pooled_as(account, retry, true, false, job)
+    }
+
+    /// [`Self::pooled`] for a call the user waits for (#2340): it gives up
+    /// with `Timeout` once the server has been silent for the pool's
+    /// `open_limit` (20 s), the wait for the connection included
+    /// ([`ConnectionPool::run_as`]).
+    pub(crate) fn pooled_within<T: Send>(
+        &self,
+        account: AccountId,
+        retry: Retry,
+        job: impl for<'a> FnMut(&'a Store, &'a mut Session, &'a dyn EventListener) -> SyncFuture<'a, T>
+            + Send,
+    ) -> Result<T, SyncFailure> {
+        self.pooled_as(account, retry, true, true, job)
     }
 
     /// [`Self::pooled`] for a call whose failure the app isn't told about:
@@ -1447,7 +1462,7 @@ impl SyncEngine {
         job: impl for<'a> FnMut(&'a Store, &'a mut Session, &'a dyn EventListener) -> SyncFuture<'a, T>
             + Send,
     ) -> Result<T, SyncFailure> {
-        self.pooled_as(account, retry, false, job)
+        self.pooled_as(account, retry, false, false, job)
     }
 
     fn pooled_as<T: Send>(
@@ -1455,6 +1470,7 @@ impl SyncEngine {
         account: AccountId,
         retry: Retry,
         report: bool,
+        bounded: bool,
         mut job: impl for<'a> FnMut(&'a Store, &'a mut Session, &'a dyn EventListener) -> SyncFuture<'a, T>
             + Send,
     ) -> Result<T, SyncFailure> {
@@ -1474,9 +1490,14 @@ impl SyncEngine {
                 imap_login(&ctx.0, account, extra_root_cert.as_deref())
             };
             self.pool
-                .run(account, login, retry, &ctx, |session, (store, listener)| {
-                    job(store, session, listener)
-                })
+                .run_as(
+                    account,
+                    login,
+                    retry,
+                    bounded,
+                    &ctx,
+                    |session, (store, listener)| job(store, session, listener),
+                )
                 .map_err(|e| {
                     let mut kind = e.kind();
                     if !report {
@@ -1677,6 +1698,7 @@ fn sieve_login(
     })
 }
 
+mod deadline;
 mod folder_admin;
 mod jmap;
 mod pool;
@@ -1712,6 +1734,8 @@ mod jmap_sign_in_tests;
 mod moved_tests;
 #[cfg(test)]
 mod no_store_tests;
+#[cfg(test)]
+mod open_deadline_tests;
 #[cfg(test)]
 mod outage_tests;
 #[cfg(test)]

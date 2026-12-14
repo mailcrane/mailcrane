@@ -104,13 +104,22 @@ pub enum Fault {
     },
     /// IMAP: the first command whose line contains `text`, ignoring case;
     /// JMAP: the first API request whose body contains `text`, or the first
-    /// authorised session request whose path contains it (such as
-    /// `/.well-known/jmap`, a login). The server
+    /// authorised session or download request whose path contains it (such
+    /// as `/.well-known/jmap`, a login, or `/download/`). The server
     /// waits on `hold` (see [`Hold`]), then carries it out as usual. Only
     /// once per server.
     HoldOnce {
         text: String,
         hold: Hold,
+    },
+    /// IMAP: the reply to the first command (on any connection) whose line
+    /// contains `text`, ignoring case, is sent `chunk` bytes at a time with
+    /// a pause of `every` before each: a server slow but still sending
+    /// (#2340). Only once per server.
+    TrickleOnce {
+        text: String,
+        chunk: usize,
+        every: Duration,
     },
     /// IMAP: every command whose line contains `text`, ignoring case, is
     /// answered `NO` (a permanent refusal) and not carried out; with a
