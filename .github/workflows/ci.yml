@@ -16,7 +16,7 @@
 #                 (android-debug-apk, which QA installs); the release build too,
 #                 in the merge queue, on pushes to main and by hand (#1542)
 #   windows-lint  fmt and clippy of the core on Windows, to keep it portable
-#   windows       the core's tests on Windows, in two parallel shards (#1617)
+#   windows       the core's tests on Windows, in three parallel shards (#1617, #2360)
 #   fleet         the fleet scripts' PowerShell tests (scripts/fleet)
 #   actionlint    actionlint and shellcheck on every workflow file, when a workflow, an
 #                 action, actionlint's config or its canary changed (#1201)
@@ -936,15 +936,17 @@ jobs:
           ANDROID_NDK_HOME: ${{ env.ANDROID_HOME }}/ndk/${{ env.NDK_VERSION }}
 
 
-  # The core on Windows, in three parallel jobs (#1617): one job ran fmt, clippy, the test build
+  # The core on Windows, in four parallel jobs (#1617): one job ran fmt, clippy, the test build
   # and the tests one after another in 17 to 18 minutes, the slowest job of most runs and so the
   # merge queue's pace; the tests alone took 11. So clippy has its own job and the tests run in
-  # two shards, each one nextest hash partition of the workspace tests (MAILCRANE_TEST_PARTITION,
+  # three shards, each one nextest hash partition of the workspace tests (MAILCRANE_TEST_PARTITION,
   # read by xtask's test step; the doctests and the fixture loader tests run in the last shard
-  # only, as the slowest test hashes to shard 1), so every test still runs exactly once. A
-  # third shard would pay its own setup, cache restore and test build (about 4 minutes) for
-  # little: shard 1's slowest test alone takes 4 to 5. Each job builds for itself: one shared
-  # build (nextest's archive) would run before the shards, not beside them.
+  # only), so every test still runs exactly once. Two shards left the last one (with the extras)
+  # at 20 to 25 minutes against 13 to 15 for the first, the longest job of every run (#2360); a
+  # third pays its own setup, cache restore and test build (about 4 minutes) but ends near the
+  # next-longest job. A fourth would gain about 2 minutes for 4 more runner minutes. Each job
+  # builds for itself: one shared build (nextest's archive) would run before the shards, not
+  # beside them.
   windows-lint:
     needs: changes
     if: needs.changes.outputs.windows == 'true'
@@ -975,19 +977,19 @@ jobs:
       - run: cargo xtask ci --strict --only fmt,lint
 
 
-  # The tests, in two shards; needs.windows.result is failure if either failed. Fail fast, unlike
-  # fleet: cancel-on-windows waits for the whole matrix, so a failed shard cancels the other and
+  # The tests, in three shards; needs.windows.result is failure if any failed. Fail fast, unlike
+  # fleet: cancel-on-windows waits for the whole matrix, so a failed shard cancels the others and
   # the run is cancelled at once, not when the other shard ends. ci-ok still names the failed
   # step: the failed shard keeps "failure". The job keeps its id, so its cache (key and job id)
   # is the one main already saved.
   windows:
-    name: windows (${{ matrix.shard }}/2)
+    name: windows (${{ matrix.shard }}/3)
     needs: changes
     if: needs.changes.outputs.windows == 'true'
     strategy:
       fail-fast: true
       matrix:
-        shard: [1, 2]
+        shard: [1, 2, 3]
     runs-on: windows-latest
     timeout-minutes: 30
     permissions:
@@ -1003,14 +1005,14 @@ jobs:
           # Same version as rust-toolchain.toml.
           toolchain: "1.100.0"
 
-      # Both shards build the workspace tests, so they share the key; only shard 2 saves it, as it
-      # also builds the doctests and the fixture builds (so its cache covers both), and two shards
-      # saving one key on main would race.
+      # All shards build the workspace tests, so they share the key; only shard 3 saves it, as it
+      # also builds the doctests and the fixture builds (so its cache covers both), and several
+      # shards saving one key on main would race.
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           workspaces: core
           key: windows
-          save-if: ${{ github.ref == 'refs/heads/main' && matrix.shard == 2 }}
+          save-if: ${{ github.ref == 'refs/heads/main' && matrix.shard == 3 }}
 
       # The test step runs cargo-nextest when it's installed: a process per test, binaries side by
       # side (#1541). The ci profile is in core/.config/nextest.toml. release.yml and nightly.yml's
@@ -1031,7 +1033,7 @@ jobs:
       - run: cargo xtask ci --strict --only test
         env:
           NEXTEST_PROFILE: ci
-          MAILCRANE_TEST_PARTITION: ${{ matrix.shard }}/2
+          MAILCRANE_TEST_PARTITION: ${{ matrix.shard }}/3
 
 
   # The fleet's scripts are Windows PowerShell; their own tests (fakes, short
