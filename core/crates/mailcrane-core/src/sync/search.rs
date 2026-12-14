@@ -4,14 +4,16 @@
 //! still finds its message.
 
 use mailcrane_imap::SearchKey;
-use mailcrane_store::{colour_bit, colour_mask, FolderId, MessageHeader, MessageId};
+use mailcrane_store::{
+    colour_bit, colour_mask, AccountId, FolderId, MessageHeader, MessageId, Store,
+};
 
 use super::initial::{FolderSyncer, SyncError};
 use crate::search::{role_for_keyword, SearchQuery};
 
 /// At most this many new messages are fetched, and this many matches
 /// returned, per server search.
-const MAX_NEW: usize = 200;
+pub(super) const MAX_NEW: usize = 200;
 
 /// Stored matches looked up per round while filling the results.
 const LOOKUP_CHUNK: usize = 500;
@@ -22,7 +24,9 @@ pub struct ServerSearch {
     /// Whether the folder was asked at all (#1339 review): false when the
     /// query has nothing to ask (`has:attachment` alone), when its `in:` or
     /// `account:` leaves this folder out, or when the folder can't be
-    /// selected. Only then may an app say the server has no matches.
+    /// selected. For JMAP (#1572), also when the folder has no mailbox or
+    /// the account no Email state yet. Only when true may an app say the
+    /// server has no matches.
     pub asked: bool,
     /// How many headers it stored that weren't stored before.
     pub stored: usize,
@@ -35,7 +39,7 @@ pub struct ServerSearch {
 
 impl ServerSearch {
     /// The folder was asked and nothing matched.
-    fn asked_nothing_found() -> Self {
+    pub(super) fn asked_nothing_found() -> Self {
         Self {
             asked: true,
             ..Self::default()
@@ -204,33 +208,42 @@ impl FolderSyncer<'_> {
 }
 
 impl FolderSyncer<'_> {
-    /// Whether `folder` is one `query`'s `in:` and `account:` filters keep,
-    /// as the local search narrows by them (store `search_messages`: the
-    /// value anywhere in the name, ignoring case, or a role keyword naming
-    /// the folder's role, #1404). The server isn't told about them, so a
-    /// folder they leave out has no matches (#1339 review).
     fn in_scope(&self, folder: FolderId, query: &SearchQuery) -> Result<bool, SyncError> {
-        let has = |text: &str, part: &str| text.to_lowercase().contains(&part.to_lowercase());
-        if let Some(name) = &query.folder {
-            let role = role_for_keyword(name);
-            let named = self.store.get_folder(folder)?.is_some_and(|f| {
-                has(&f.details.display_name, name) || (role.is_some() && f.details.role == role)
-            });
-            if !named {
-                return Ok(false);
-            }
-        }
-        if let Some(name) = &query.account {
-            let named = self
-                .store
-                .get_account(self.account)?
-                .is_some_and(|a| has(&a.details.email, name) || has(&a.details.display_name, name));
-            if !named {
-                return Ok(false);
-            }
-        }
-        Ok(true)
+        in_scope(self.store, self.account, folder, query)
     }
+}
+
+/// Whether `folder` of `account` is one `query`'s `in:` and `account:`
+/// filters keep, as the local search narrows by them (store
+/// `search_messages`: the value anywhere in the name, ignoring case, or a
+/// role keyword naming the folder's role, #1404). The server isn't told
+/// about them, so a folder they leave out has no matches (#1339 review).
+/// IMAP's and JMAP's server searches both use it (#1572).
+pub(super) fn in_scope(
+    store: &Store,
+    account: AccountId,
+    folder: FolderId,
+    query: &SearchQuery,
+) -> Result<bool, SyncError> {
+    let has = |text: &str, part: &str| text.to_lowercase().contains(&part.to_lowercase());
+    if let Some(name) = &query.folder {
+        let role = role_for_keyword(name);
+        let named = store.get_folder(folder)?.is_some_and(|f| {
+            has(&f.details.display_name, name) || (role.is_some() && f.details.role == role)
+        });
+        if !named {
+            return Ok(false);
+        }
+    }
+    if let Some(name) = &query.account {
+        let named = store
+            .get_account(account)?
+            .is_some_and(|a| has(&a.details.email, name) || has(&a.details.display_name, name));
+        if !named {
+            return Ok(false);
+        }
+    }
+    Ok(true)
 }
 
 /// Whether `header` passes the filters of `query` the local search applies

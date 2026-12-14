@@ -408,6 +408,133 @@ pub async fn query_by_message_id(
         .collect())
 }
 
+/// Text conditions (`from`, `to` and `subject` values, then words, in that
+/// order) a server search sends at most (#1572). Ones past it aren't sent,
+/// so the server may match more than the query asks for; the header ones
+/// come first, as a long pasted phrase would otherwise push them out.
+pub const MAX_SEARCH_TERMS: usize = 20;
+
+/// Characters of one search value sent at most (#1572).
+pub const MAX_SEARCH_TERM_CHARS: usize = 256;
+
+/// What a server search asks for (#1572), as `Email/query` filter conditions
+/// (RFC 8621 §4.4.1). Each value is sent as a JSON string, never spliced
+/// into the request's text.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct JmapSearch {
+    /// Each one a `text` condition: anywhere in the headers or body.
+    pub words: Vec<String>,
+    pub from: Vec<String>,
+    /// Each one matched against To or Cc.
+    pub to: Vec<String>,
+    pub subject: Vec<String>,
+    /// Only emails without the `$seen` keyword.
+    pub unread: bool,
+    /// Only emails with the `$flagged` keyword.
+    pub flagged: bool,
+    /// Keywords each email must have, such as a colour label's.
+    pub keywords: Vec<String>,
+    /// Only emails with an attachment (`hasAttachment`). It narrows what
+    /// the other conditions ask: alone it asks nothing.
+    pub has_attachment: bool,
+}
+
+impl JmapSearch {
+    /// Whether it asks for nothing: no condition but the mailbox and the
+    /// one that only narrows (`has_attachment`).
+    pub fn is_empty(&self) -> bool {
+        self.words.is_empty()
+            && self.from.is_empty()
+            && self.to.is_empty()
+            && self.subject.is_empty()
+            && !self.unread
+            && !self.flagged
+            && self.keywords.is_empty()
+    }
+}
+
+/// The `Email/query` filter for `search` in `mailbox_id`: a `FilterOperator`
+/// `AND` of one `FilterCondition` per value (RFC 8621 §4.4.1; RFC 8620
+/// §5.5), at most [`MAX_SEARCH_TERMS`] text ones, each cut to
+/// [`MAX_SEARCH_TERM_CHARS`].
+fn search_filter(mailbox_id: &str, search: &JmapSearch) -> Value {
+    let cut = |v: &String| v.chars().take(MAX_SEARCH_TERM_CHARS).collect::<String>();
+    let mut conditions = vec![json!({"inMailbox": mailbox_id})];
+    let text = search
+        .from
+        .iter()
+        .map(|v| ("from", v))
+        .chain(search.to.iter().map(|v| ("to", v)))
+        .chain(search.subject.iter().map(|v| ("subject", v)))
+        .chain(search.words.iter().map(|v| ("text", v)))
+        .filter(|(_, v)| !v.is_empty())
+        .take(MAX_SEARCH_TERMS);
+    for (name, value) in text {
+        let value = Value::String(cut(value));
+        conditions.push(if name == "to" {
+            // A `to:` value matches To or Cc, as the local search does; the
+            // `to` condition alone is the To header only (RFC 8621 §4.4.1).
+            json!({"operator": "OR", "conditions": [{"to": value}, {"cc": value}]})
+        } else {
+            let mut condition = serde_json::Map::new();
+            condition.insert(name.to_owned(), value);
+            Value::Object(condition)
+        });
+    }
+    if search.unread {
+        conditions.push(json!({"notKeyword": "$seen"}));
+    }
+    if search.flagged {
+        conditions.push(json!({"hasKeyword": "$flagged"}));
+    }
+    for keyword in &search.keywords {
+        conditions.push(json!({"hasKeyword": keyword}));
+    }
+    if search.has_attachment {
+        conditions.push(json!({"hasAttachment": true}));
+    }
+    json!({"operator": "AND", "conditions": conditions})
+}
+
+/// The ids of `mailbox_id`'s emails matching `search`, newest first by
+/// `receivedAt` (RFC 8621 §4.4.1, §4.4.2), from `position`, at most `limit`
+/// (and [`MAX_PAGE`]) of them (#1572). No total is asked for.
+pub async fn query_search(
+    session: &Session,
+    auth: &Auth,
+    config: &ClientConfig,
+    mailbox_id: &str,
+    search: &JmapSearch,
+    position: u64,
+    limit: u32,
+) -> Result<Vec<String>, JmapError> {
+    let calls = [MethodCall {
+        name: "Email/query".into(),
+        args: json!({
+            "accountId": session.mail_account_id,
+            "filter": search_filter(mailbox_id, search),
+            "sort": [{"property": "receivedAt", "isAscending": false}],
+            "position": position,
+            "limit": limit.min(MAX_PAGE),
+            "calculateTotal": false,
+        }),
+        id: "q0".into(),
+    }];
+    let args = take(call(session, auth, config, &calls).await?, "q0")?;
+    let ids = args
+        .get("ids")
+        .and_then(Value::as_array)
+        .ok_or(JmapError::Malformed)?;
+    if ids.len() > MAX_PAGE as usize {
+        return Err(JmapError::TooLarge);
+    }
+    Ok(ids
+        .iter()
+        .filter_map(Value::as_str)
+        .map(str::to_owned)
+        .collect())
+}
+
 /// The account's email state now, from an `Email/get` for no ids (RFC 8620
 /// §5.1: `state` is always returned). Taken before an `Email/query`, it's a
 /// point `Email/changes` can start from that misses nothing the query
@@ -800,6 +927,69 @@ pub async fn download_blob(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// RFC 8621 §4.4.1: one condition per value under an `AND` operator,
+    /// the mailbox first; written by hand, not taken from the code (#1572).
+    #[test]
+    fn a_search_filter_has_one_condition_per_value() {
+        let search = JmapSearch {
+            words: vec!["invoice".into(), "say \"hi\" {x}\n\\".into()],
+            from: vec!["ana".into()],
+            to: vec!["bo".into()],
+            subject: vec!["März 🦀".into()],
+            unread: true,
+            flagged: true,
+            keywords: vec!["$label1".into()],
+            has_attachment: true,
+        };
+        assert_eq!(
+            search_filter("mb-inbox", &search),
+            json!({"operator": "AND", "conditions": [
+                {"inMailbox": "mb-inbox"},
+                {"from": "ana"},
+                {"operator": "OR", "conditions": [{"to": "bo"}, {"cc": "bo"}]},
+                {"subject": "März 🦀"},
+                {"text": "invoice"},
+                {"text": "say \"hi\" {x}\n\\"},
+                {"notKeyword": "$seen"},
+                {"hasKeyword": "$flagged"},
+                {"hasKeyword": "$label1"},
+                {"hasAttachment": true},
+            ]})
+        );
+        assert!(!search.is_empty());
+        assert!(JmapSearch::default().is_empty());
+        // An attachment only narrows: alone it asks nothing.
+        let narrowing = JmapSearch {
+            has_attachment: true,
+            ..JmapSearch::default()
+        };
+        assert!(narrowing.is_empty());
+    }
+
+    #[test]
+    fn a_search_filter_caps_its_terms_and_their_length() {
+        let search = JmapSearch {
+            words: (0..100).map(|i| format!("w{i}")).collect(),
+            from: vec!["ana".into()],
+            ..JmapSearch::default()
+        };
+        let filter = search_filter("mb", &search);
+        let conditions = filter["conditions"].as_array().cloned().unwrap_or_default();
+        // The mailbox, the `from` (header values first, so a long phrase
+        // can't push it out), then the first words up to the cap.
+        assert_eq!(conditions.len(), 1 + MAX_SEARCH_TERMS);
+        assert_eq!(conditions[1], json!({"from": "ana"}));
+        assert_eq!(conditions[2], json!({"text": "w0"}));
+        assert_eq!(conditions[MAX_SEARCH_TERMS], json!({"text": "w18"}));
+        let long = JmapSearch {
+            words: vec!["é".repeat(10_000)],
+            ..JmapSearch::default()
+        };
+        let filter = search_filter("mb", &long);
+        let word = filter["conditions"][1]["text"].as_str().unwrap_or_default();
+        assert_eq!(word.chars().count(), MAX_SEARCH_TERM_CHARS);
+    }
 
     #[test]
     fn dates() {

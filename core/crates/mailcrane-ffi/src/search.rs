@@ -93,7 +93,8 @@ impl SyncEngine {
     /// most 200, filtered as `search_messages` filters. A word only in a
     /// body that was never downloaded finds its message here, not in
     /// `search_messages`, so show both. Blocking. Fails like any sync with
-    /// no connection, and for a JMAP account (IMAP only).
+    /// no connection. An IMAP account asks with `SEARCH`, a JMAP account
+    /// with `Email/query` (#1572); a local account isn't asked.
     pub fn search_server(
         &self,
         folder_id: i64,
@@ -101,9 +102,9 @@ impl SyncEngine {
     ) -> Result<ServerSearchResult, SyncFailure> {
         let parsed = parse_query(&query);
         let account = self.folder_account(FolderId(folder_id))?;
-        // A JMAP or local account has no IMAP search to ask: not asked, not
-        // a failure (#1339 review), so the app neither says "no matches on
-        // the server" nor shows an error for it.
+        // A local account has no server to ask: not asked, not a failure
+        // (#1339 review), so the app neither says "no matches on the server"
+        // nor shows an error for it.
         let searchable = server_searchable(&self.open_store()?, account)
             .map_err(|_| failed(events::SyncErrorKind::Storage))?;
         if !searchable {
@@ -113,26 +114,15 @@ impl SyncEngine {
                 matches: Vec::new(),
             });
         }
-        // On the reused connection (#294). It stores up to 200 headers, so
-        // it holds the writer lock like a sync does. Lock order: WriteLock,
-        // then the pooled connection.
-        let lock = self.account_lock(account);
-        let _guard = lock.lock();
-        let config = self.config;
-        let found = self.pooled(
-            account,
-            crate::sync::Retry::Idempotent,
-            |store, session, listener| {
-                let parsed = parsed.clone();
-                Box::pin(async move {
-                    mailcrane_core::sync::FolderSyncer::new(
-                        store, session, listener, account, config,
-                    )
-                    .search_server(FolderId(folder_id), &parsed)
-                    .await
-                })
-            },
-        )?;
+        // A JMAP account under its writer lock, as a sync: it stores up to
+        // 200 headers (#1572). `run_jmap` takes the lock itself.
+        let found = match self.run_jmap(account, |s| {
+            let parsed = parsed.clone();
+            Box::pin(async move { s.search_server(FolderId(folder_id), &parsed).await })
+        }) {
+            Some(found) => found?,
+            None => self.search_imap(account, folder_id, &parsed)?,
+        };
         // Read again: a sync may have removed a match since.
         let matches = self
             .open_store()?
@@ -146,13 +136,44 @@ impl SyncEngine {
     }
 }
 
+impl SyncEngine {
+    /// [`SyncEngine::search_server`] for an IMAP account.
+    fn search_imap(
+        &self,
+        account: AccountId,
+        folder_id: i64,
+        parsed: &mailcrane_core::search::SearchQuery,
+    ) -> Result<mailcrane_core::sync::ServerSearch, SyncFailure> {
+        // On the reused connection (#294). It stores up to 200 headers, so
+        // it holds the writer lock like a sync does. Lock order: WriteLock,
+        // then the pooled connection.
+        let lock = self.account_lock(account);
+        let _guard = lock.lock();
+        let config = self.config;
+        self.pooled(
+            account,
+            crate::sync::Retry::Idempotent,
+            |store, session, listener| {
+                let parsed = parsed.clone();
+                Box::pin(async move {
+                    mailcrane_core::sync::FolderSyncer::new(
+                        store, session, listener, account, config,
+                    )
+                    .search_server(FolderId(folder_id), &parsed)
+                    .await
+                })
+            },
+        )
+    }
+}
+
 /// What `SyncEngine::search_server` found (#1339).
 #[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
 pub struct ServerSearchResult {
     /// Whether the folder was asked at all: false for a query with nothing
     /// the server can search (`has:attachment` alone), one whose `in:` or
-    /// `account:` leaves the folder out, a folder that can't be selected, or
-    /// a JMAP or local account. Say "no matches on the server" only when
+    /// `account:` leaves the folder out, a folder that can't be selected or
+    /// has no JMAP mailbox, or a local account. Say "no matches on the server" only when
     /// true (#1339 review).
     pub asked: bool,
     /// How many headers it stored that weren't stored before.
@@ -161,27 +182,39 @@ pub struct ServerSearchResult {
     pub matches: Vec<MessageSummary>,
 }
 
-/// Whether `account` has a server search to ask: IMAP only, not a JMAP or
-/// local account (#1339 review). A store error is passed on, never taken
-/// for "nothing to ask".
+/// Whether `account` has a server search to ask: an IMAP account, or a JMAP
+/// account (#1572) once a sync has kept its Email state (a search before
+/// that isn't asked, so the app offers none); not a local one (#1339
+/// review). A store error is passed on, never taken for "nothing to ask".
 fn server_searchable(store: &Store, account: AccountId) -> Result<bool, StoreError> {
-    Ok(!store.is_local_account(account)?
-        && !matches!(
-            store.account_protocol(account)?,
-            Some(Protocol::Jmap { .. })
-        ))
+    if store.is_local_account(account)? {
+        return Ok(false);
+    }
+    match store.account_protocol(account)? {
+        Some(Protocol::Jmap { .. }) => Ok(store.jmap_state(account, "Email")?.is_some()),
+        _ => Ok(true),
+    }
 }
 
 /// Whether Search the server can ask anything for `folder_id` (#1339
-/// review): its account is an IMAP account. False for a JMAP or local
-/// account, or a folder that doesn't exist. Reads only the database.
+/// review): its account is an IMAP or JMAP account (#1572). False for a
+/// local account, a folder that doesn't exist, or a JMAP folder whose first
+/// sync hasn't run, as its search isn't asked then (#1572 self-review).
+/// Reads only the database.
 #[uniffi::export]
 pub fn can_search_server(db_path: String, folder_id: i64) -> bool {
     let Ok(store) = Store::open(&db_path) else {
         return false;
     };
     match store.get_folder(FolderId(folder_id)) {
-        Ok(Some(folder)) => server_searchable(&store, folder.details.account_id).unwrap_or(false),
+        Ok(Some(folder)) => {
+            let jmap = matches!(
+                store.account_protocol(folder.details.account_id),
+                Ok(Some(Protocol::Jmap { .. }))
+            );
+            (!jmap || folder.details.uidvalidity.is_some())
+                && server_searchable(&store, folder.details.account_id).unwrap_or(false)
+        }
         _ => false,
     }
 }
@@ -1067,5 +1100,61 @@ mod tests {
         assert_eq!(f.before_day, None);
         let f = search_filters("lunch before:2026-12-01".into());
         assert!(f.unreadable_dates.is_empty());
+    }
+
+    #[test]
+    fn a_jmap_folder_can_ask_the_server_and_a_local_one_cannot() {
+        // #1572: a JMAP account's folder has a server search to ask (and so
+        // the app asks it on submit, #2060); a local account's has none.
+        use mailcrane_store::{NewAccount, NewFolder, Security};
+        let dir = tempfile::tempdir().expect("dir");
+        let path = dir.path().join("s.db").to_string_lossy().into_owned();
+        let store = Store::open(&path).expect("store");
+        let new_account = |email: &str| NewAccount {
+            display_name: "Ana".into(),
+            email: email.into(),
+            imap_host: String::new(),
+            imap_port: 0,
+            imap_security: Security::Tls,
+            smtp_host: String::new(),
+            smtp_port: 0,
+            smtp_security: Security::Tls,
+            username: email.into(),
+        };
+        let folder = |account| {
+            store
+                .upsert_folder(&NewFolder {
+                    account_id: account,
+                    remote_name: "INBOX".into(),
+                    display_name: "Inbox".into(),
+                    delimiter: None,
+                    role: None,
+                    uidvalidity: None,
+                    uidnext: None,
+                    highestmodseq: None,
+                    is_subscribed: true,
+                    selectable: true,
+                    virtual_role: None,
+                })
+                .expect("folder")
+        };
+        let jmap_account = store
+            .insert_jmap_account(&new_account("ana@example.org"), "https://jmap.example.org")
+            .expect("jmap account");
+        let local = store
+            .insert_local_account(&new_account("ana@example.net"))
+            .expect("local account");
+        let (jmap, local) = (folder(jmap_account), folder(local));
+        // Not before its first sync kept an Email state: that search isn't asked.
+        assert!(!can_search_server(path.clone(), jmap.0));
+        store
+            .set_jmap_state(jmap_account, "Email", "s1")
+            .expect("state");
+        // Nor a folder whose own first sync hasn't run (#1572 self-review).
+        assert!(!can_search_server(path.clone(), jmap.0));
+        store.mark_folder_synced(jmap).expect("synced");
+        assert!(can_search_server(path.clone(), jmap.0));
+        assert!(!can_search_server(path.clone(), local.0));
+        assert!(!can_search_server(path, i64::MAX), "no such folder");
     }
 }

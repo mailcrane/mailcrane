@@ -112,15 +112,15 @@ interface MailboxCore {
     /**
      * Asks the server for matches in the folder: stores the ones never downloaded and returns how many it stored,
      * with every match the server found that is stored now, newest first (#1339). Its `asked` is false when the
-     * folder wasn't asked: nothing in the query the server can search, a folder the query leaves out, or a JMAP or
-     * local account. Throws [SyncFailure] offline or when the server refuses.
+     * folder wasn't asked: nothing in the query the server can search, a folder the query leaves out, or a local
+     * account. Throws [SyncFailure] offline or when the server refuses.
      */
     suspend fun searchServer(
         folderId: Long,
         query: String,
     ): ServerSearchResult
 
-    /** Whether Search the server can ask anything for [folderId]: an IMAP account's folder (#1339 review). */
+    /** Whether Search the server can ask anything for [folderId]: an IMAP or JMAP account's folder (#1572). */
     suspend fun canSearchServer(folderId: Long): Boolean = false
 
     /**

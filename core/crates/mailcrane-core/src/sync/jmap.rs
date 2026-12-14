@@ -1444,6 +1444,7 @@ impl<'a> JmapSyncer<'a> {
         .await?;
         // Resume: the rows a run cut off before holds are its progress (#1347).
         let held = self.store.jmap_ids_in_folder(folder, &page.ids)?;
+        self.reached(folder, &held)?;
         let missing: Vec<String> = page
             .ids
             .iter()
@@ -1540,6 +1541,7 @@ impl<'a> JmapSyncer<'a> {
         )
         .await?;
         let held = self.store.jmap_ids_in_folder(folder, &page.ids)?;
+        self.reached(folder, &held)?;
         let missing: Vec<String> = page
             .ids
             .iter()
@@ -1552,6 +1554,13 @@ impl<'a> JmapSyncer<'a> {
         self.store_into(folder, mailbox, &missing, isolate).await
     }
 
+    /// The folder's own paging reached `held`, emails it holds already: a
+    /// server search's rows among them come off its list (#1572 self-review).
+    fn reached(&self, folder: FolderId, held: &HashSet<String>) -> Result<(), SyncError> {
+        let held: Vec<String> = held.iter().cloned().collect();
+        Ok(self.store.unmark_jmap_search_emails(folder, &held)?)
+    }
+
     /// Returns how many ids the server listed, not how many were stored:
     /// a page that left the folder between the query and the fetch stores
     /// nothing, but isn't the end of the folder (#1325 review).
@@ -1560,7 +1569,12 @@ impl<'a> JmapSyncer<'a> {
             .store
             .jmap_mailbox(folder)?
             .ok_or(SyncError::UnknownFolder)?;
-        let position = self.store.count_folder_messages(folder)?;
+        // Rows a server search stored lie outside this paging: counted, they
+        // would push the position past mail never loaded (#1572 review).
+        let position = self
+            .store
+            .count_folder_messages(folder)?
+            .saturating_sub(self.store.count_jmap_search_rows(folder)?);
         let limit = u32::try_from(count).unwrap_or(u32::MAX);
         let page = mailcrane_jmap::query_mailbox(
             &self.session,
@@ -1595,8 +1609,35 @@ impl<'a> JmapSyncer<'a> {
         ids: &[String],
         isolate: bool,
     ) -> Result<Stored, SyncError> {
+        self.store_into_with(folder, mailbox, ids, isolate, false)
+            .await
+    }
+
+    /// [`Self::store_into`]; `by_search` for a server search's matches
+    /// (#1572). A server search stores emails a sync never queried: a
+    /// batch's state is never kept then, even when the account has none, as
+    /// it would make `Email/changes` skip mail the folders never got (#1325,
+    /// #1901); and its rows older than any the folder's own paging stored
+    /// are listed apart, so loading older mail, which pages by row count,
+    /// doesn't skip what lies between them (#1572 review). A newer one is
+    /// within that paging's range already, as new mail an `Email/changes`
+    /// brings is (#1572 self-review). Stored otherwise, an email comes off
+    /// that list: it is now where the folder's own paging put it.
+    async fn store_into_with(
+        &mut self,
+        folder: FolderId,
+        mailbox: &str,
+        ids: &[String],
+        isolate: bool,
+        by_search: bool,
+    ) -> Result<Stored, SyncError> {
         let mut stored = 0usize;
         let mut left_out = 0usize;
+        let floor = if by_search {
+            self.store.jmap_paged_floor(folder)?
+        } else {
+            None
+        };
         for batch in ids.chunks(self.get_batch()) {
             let (state, emails) = if isolate {
                 let (state, emails, failed) = self.get_isolating(batch).await?;
@@ -1605,20 +1646,34 @@ impl<'a> JmapSyncer<'a> {
             } else {
                 mailcrane_jmap::get_emails(&self.session, &self.auth, &self.config, batch).await?
             };
-            if self.store.jmap_state(self.account, EMAIL)?.is_none() && !state.is_empty() {
+            if !by_search
+                && self.store.jmap_state(self.account, EMAIL)?.is_none()
+                && !state.is_empty()
+            {
                 self.keep_first_state(&state)?;
             }
+            let mut rows = Vec::new();
+            let mut unpaged = Vec::new();
             for e in emails
                 .iter()
                 .filter(|e| e.mailbox_ids.iter().any(|m| m == mailbox))
             {
-                self.store.upsert_jmap_email(
+                let row = self.store.upsert_jmap_email(
                     &jmap_header_row(folder, e),
                     &e.id,
                     &e.blob_id,
                     jmap_priority(e),
                 )?;
+                if floor.is_none_or(|f| e.received_at < f) {
+                    unpaged.push(row);
+                }
+                rows.push(row);
                 stored = stored.saturating_add(1);
+            }
+            if by_search {
+                self.store.mark_jmap_search_rows(&unpaged)?;
+            } else {
+                self.store.unmark_jmap_search_rows(&rows)?;
             }
             self.listener
                 .on_event(CoreEvent::MessagesChanged { folder_id: folder });
@@ -2270,6 +2325,9 @@ fn unescape_segment(segment: &str) -> Cow<'_, str> {
 
 #[path = "jmap_outbox.rs"]
 mod outbox;
+
+#[path = "jmap_search.rs"]
+mod search;
 
 #[cfg(test)]
 mod path_tests {
