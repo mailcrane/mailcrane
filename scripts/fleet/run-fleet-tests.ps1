@@ -54,6 +54,20 @@ not changed by either, so a slow run that passes still passes.
 -CheckTimes (#2092) is prepush's check: it runs nothing, prints one "fleet-times:" line per shard planned over
 -LimitSeconds (420: 70% of the 600 s a shard may take, #2305), and exits 1 on any. A test with no time file only warns (#2127): it is planned at the median.
 
+Over-recorded (#2346): the same check also warns when a passing test's record is more than -DriftFactor times what it took
+and more than -DriftMinSeconds above it ("recorded <n> s, took <m> s"), since a too-high record wastes shard room.
+
+-Record (#2346) runs the selected shard's tests as normal and then writes each passing test's measured seconds
+(rounded up, at least 1) to its file in the times folder as { "seconds": <n> }, keeping "timeoutSeconds" and any other
+key already there, as UTF-8 without a BOM, through a temp file and a move. A bad or non-object file is replaced. A failed,
+timed-out or errored test's file is never touched; a file that can't be written is a ::warning and the run goes on.
+The values are from this machine, which may be loaded: where CI's recent values are larger, keep the larger. It is an
+error with -PlanOnly or -CheckTimes (nothing runs). A value in test-times.d must come from a run, never a guess.
+
+.EXAMPLE
+scripts/fleet/run-fleet-tests.ps1 -Record
+Runs every test and records each passing test's measured seconds in test-times.d.
+
 .EXAMPLE
 scripts/fleet/run-fleet-tests.ps1 -CheckTimes -Shards 5
 Fails when the 5-shard plan is over 420 s; warns for each test with no file in test-times.d.
@@ -77,6 +91,8 @@ param(
     [switch] $PlanOnly,
     # Prepush's check (#2092): run nothing; exit 1 when a shard's planned seconds are over -LimitSeconds.
     [switch] $CheckTimes,
+    # #2346: after the run, write each passing test's measured seconds to its time file.
+    [switch] $Record,
     # 70% of the 600 s -ShardErrorSeconds (#2305): a runner 40% slower than the recorded times still ends inside it, and one
     # twice as slow still ends inside the 780 s deadline. A plan at 98% of 600 s let one slow runner reach the deadline.
     [int] $LimitSeconds = 420,
@@ -98,6 +114,10 @@ if (-not (Test-Path -LiteralPath $Dir -PathType Container)) {
 }
 if ($Shards -lt 1 -or $Shard -lt 1 -or $Shard -gt $Shards) {
     Write-Host "::error title=Fleet script tests::-Shard $Shard of -Shards $Shards isn't a shard"
+    exit 1
+}
+if ($Record -and ($PlanOnly -or $CheckTimes)) {
+    Write-Host "::error title=Fleet script tests::-Record with -PlanOnly or -CheckTimes: nothing ran, so there is nothing to record"
     exit 1
 }
 $all = @(Get-ChildItem -LiteralPath $Dir -File |
@@ -390,6 +410,41 @@ function Write-Progress-Line([string] $Line) {
         $script:progressFile = $null
     }
 }
+# Writes { "seconds": <n> } for one test (#2346), keeping the other keys of a readable object file (timeoutSeconds
+# included). A temp name in the same folder, then a move, so a failed write leaves the old file whole. A failure
+# warns and returns: the run never fails because of its bookkeeping.
+function Save-Time([string] $Name, [double] $Seconds) {
+    $file = Join-Path $TimesDir $Name
+    $tmp = "$file.tmp"
+    try {
+        $keep = [ordered]@{}
+        if (Test-Path -LiteralPath $file -PathType Leaf) {
+            try {
+                $text = Get-Content -LiteralPath $file -Raw -Encoding UTF8
+                if ($null -ne $text -and $text.TrimStart([char]0xFEFF, ' ', "`t", "`r", "`n") -match '^\{') {
+                    $old = ConvertFrom-Json -InputObject $text
+                    if ($old -is [Management.Automation.PSCustomObject]) {
+                        foreach ($pr in $old.PSObject.Properties) { if ($pr.Name -ine 'seconds') { $keep[$pr.Name] = $pr.Value } }
+                    }
+                }
+            } catch { $keep = [ordered]@{} }
+        }
+        $n = [int][math]::Max(1, [math]::Ceiling($Seconds))
+        $was = $script:times[$Name -replace '\.json$', '']
+        if ($was -and $was -gt 2 * $n) { Write-Host "note: $Name was $([math]::Round($was)) s and is now $n s; if CI's recent values are larger, keep the larger" }
+        $parts = @("`"seconds`": $n")
+        foreach ($k in $keep.Keys) { $parts += "$(ConvertTo-Json -InputObject ([string]$k) -Compress): $(ConvertTo-Json -InputObject $keep[$k] -Compress -Depth 10)" }
+        New-Item -ItemType Directory -Force -Path $TimesDir | Out-Null
+        # Move-Item -Force replaces a read-only file on Windows: refuse it here, so the file stays as it was.
+        if ((Test-Path -LiteralPath $file -PathType Leaf) -and (Get-Item -LiteralPath $file).IsReadOnly) { throw 'the file is read-only' }
+        [IO.File]::WriteAllText($tmp, "{ $($parts -join ', ') }`n", (New-Object Text.UTF8Encoding $false))
+        Move-Item -LiteralPath $tmp -Destination $file -Force
+        Write-Host "recorded $Name $n s"
+    } catch {
+        Write-Host "::warning title=Fleet script tests::couldn't record $Name (write failed): $($_.Exception.Message)"
+        Remove-Item -LiteralPath $tmp -Force -ErrorAction SilentlyContinue
+    }
+}
 $clock = [Diagnostics.Stopwatch]::StartNew()
 $failed = @()
 $ranSeconds = 0.0
@@ -502,11 +557,17 @@ foreach ($t in $tests) {
             # the median warning above, not this one, and the floor keeps a busy runner's small blips quiet.
             if ($times.ContainsKey($t.Name) -and $failed -notcontains $t.Name) {
                 $rec = $times[$t.Name]
+                # The other side (#2346): a record far above the measured time wastes shard room. Skipped under
+                # -Record, which is about to replace it.
+                if (-not $Record -and $rec -gt $DriftFactor * $secs -and ($rec - $secs) -gt $DriftMinSeconds) {
+                    Write-Host "::warning title=Fleet script tests::$($t.Name) recorded $([math]::Round($rec)) s, took $([math]::Round($secs)) s: update scripts/fleet/test-times.d/$($t.Name).json to { `"seconds`": $([math]::Max(1, [math]::Ceiling($secs))) } so the shards stay balanced"
+                }
                 if ($secs -gt $DriftFactor * $rec -and ($secs - $rec) -gt $DriftMinSeconds) {
                     Write-Host "::warning title=Fleet script tests::$($t.Name) took $([math]::Round($secs)) s, recorded $([math]::Round($rec)) s: update scripts/fleet/test-times.d/$($t.Name).json to { `"seconds`": $([math]::Round($secs)) } so the shards stay balanced"
                 }
             }
         }
+        if ($Record -and $state -eq 'ok' -and $watch) { Save-Time "$($t.Name).json" $secs }
         if ($p) { $p.Dispose() }
         if ($output) { $output.Stream.Dispose() }
         Remove-Item -LiteralPath $out -Force -ErrorAction SilentlyContinue
@@ -519,6 +580,9 @@ if ($ranSeconds -gt $ShardErrorSeconds) {
     if ($env:GITHUB_STEP_SUMMARY) {
         try { Add-Content -LiteralPath $env:GITHUB_STEP_SUMMARY -Value "### Fleet script tests`n`n$msg" -Encoding UTF8 } catch { }
     }
+}
+if ($Record) {
+    Write-Host "-Record wrote the seconds measured on this machine into $TimesDir; where CI's recent values for a test are larger, keep the larger (test-times.d/README.md)."
 }
 if ($failed.Count -gt 0) {
     Write-Host "::error title=Fleet script tests::failed: $($failed -join ', ')"
