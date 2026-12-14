@@ -1,0 +1,45 @@
+# #2253: scrolling back up through a conversation of HTML messages crashed the
+# app (RenderThread SIGSEGV in GLFunctorDrawable::onDraw: a message web view
+# drawn after it was destroyed). Slow drags, as QA's repro (4 of 4 crashed):
+# down to the end of message 3 (a tall HTML message) and back up to message 1,
+# ten times. A crash leaves the app, so the assert after each leg fails by name.
+# The fling variant is 2253-fling-html-conversation.yaml.
+appId: app.mailcrane.debug
+tags: [fixtures]
+---
+- runFlow: ../common/start-with-test-mail.yaml
+- scrollUntilVisible:
+    element: ".*Long thread for scrolling back.*"
+    direction: DOWN
+    timeout: 60000
+- tapOn: ".*Long thread for scrolling back.*"
+# The conversation opens at its oldest message.
+- extendedWaitUntil:
+    visible: "Message 1 of 24.*"
+    timeout: 30000
+- repeat:
+    times: 10
+    commands:
+      # Down, with long-thread-scroll's drag (a third of the screen).
+      - repeat:
+          while:
+            notVisible: "Paragraph 30 of message 3.*"
+          times: 40
+          commands:
+            - swipe:
+                start: 50%,75%
+                end: 50%,42%
+                duration: 1500
+      - assertVisible: "Paragraph 30 of message 3.*"
+      # Back up over the same distance.
+      - repeat:
+          while:
+            notVisible: "Message 1 of 24.*"
+          times: 40
+          commands:
+            - swipe:
+                start: 50%,42%
+                end: 50%,75%
+                duration: 1500
+      - assertVisible: "Message 1 of 24.*"
+- takeScreenshot: 2253-scroll-html-conversation
