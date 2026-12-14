@@ -979,8 +979,10 @@ fun ConversationContent(
         // loads or its page isn't drawn. A card that never says counts as laid out.
         val laidOut = remember { mutableStateMapOf<Any, Boolean>() }
         // The items on screen enough to count as seen (#1383 review): never one only prefetched below the screen, or
-        // whose header alone peeks in, nor one at or below a card on screen still being laid out (#2225 QA), which
-        // may only seem on screen because that card has no height yet.
+        // whose header alone peeks in, nor one below a card on screen still being laid out (#2225 QA), which may only
+        // seem on screen because that card has no height yet. That card itself counts as it shows (#2225 self-review):
+        // its top is where the cards above put it, and its own reload (its images released once seen, or its quote
+        // opened) mustn't stop it being seen and restart its read.
         val onScreen by remember(listState) {
             derivedStateOf {
                 val info = listState.layoutInfo
@@ -989,7 +991,7 @@ fun ConversationContent(
                 val items = info.visibleItemsInfo
                 val unsettled =
                     items.indexOfFirst { laidOut[it.key] == false && partlyOnScreen(it.offset, it.size, start, end) }
-                val settled = if (unsettled < 0) items else items.subList(0, unsettled)
+                val settled = if (unsettled < 0) items else items.subList(0, unsettled + 1)
                 settled
                     .filter { shownEnough(it.offset, it.size, start, end) }
                     .mapTo(HashSet()) { it.key }
@@ -1402,8 +1404,8 @@ class ExpandedCardScope(
     val visible: Boolean = shown,
     /**
      * Whether the card's body has its own height yet (#2225 QA): false while it loads or its page isn't drawn. Until
-     * it's true, neither it nor any card below it counts as [shown], since they may only seem on screen because it has
-     * no height yet. A body that never says counts as laid out.
+     * it's true, no card below it counts as [shown], since they may only seem on screen because it has no height yet.
+     * A body that never says counts as laid out.
      */
     val onLaidOut: (Boolean) -> Unit = {},
 )

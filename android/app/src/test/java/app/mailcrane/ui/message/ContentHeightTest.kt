@@ -369,6 +369,53 @@ class ContentHeightTest {
         assertEquals("back, at the height it had", listOf(true), laidOut.distinct())
     }
 
+    /**
+     * #2225 self-review: a trusted sender's card that comes back on screen with its images held again loads a page
+     * shorter than the height it had with them, so it isn't laid out at once at that height; only once its page is
+     * drawn. Without the fix it said it had its height at once, and the cards below counted as seen at places they
+     * didn't keep.
+     */
+    @Test
+    fun aPageBackWithItsImagesHeldIsLaidOutOnlyOnceDrawn() {
+        val laidOut = mutableListOf<Boolean>()
+        var remote by mutableStateOf(true)
+        val list = LazyListState()
+        compose.setContent {
+            LazyColumn(state = list) {
+                item {
+                    Column {
+                        Text("Sam, 09:12")
+                        body(allowRemote = remote, onLaidOut = { laidOut += it })
+                    }
+                }
+                items(40) { Text("Row $it", Modifier.height(100.dp)) }
+            }
+        }
+        compose.waitForIdle()
+        page(DRAWN_PX)
+        drawn()
+        throughToTheList()
+        assertEquals("drawn with its images", true, laidOut.last())
+
+        compose.runOnUiThread { runBlocking { list.scrollToItem(30) } }
+        compose.waitForIdle()
+        compose.onNode(hasTestTag(WEB)).assertDoesNotExist()
+        remote = false
+        laidOut.clear()
+        compose.runOnUiThread { runBlocking { list.scrollToItem(0) } }
+        compose.waitForIdle()
+        assertEquals("back with its images held", listOf(false), laidOut.distinct())
+        drawn()
+        throughToTheList()
+        assertEquals("its page without them drawn", true, laidOut.last())
+    }
+
+    /** A drawn page's view settles, then its height has the settle time to reach the list. */
+    private fun throughToTheList() {
+        timePasses(MessageWebView.SETTLE_MS)
+        timePasses(MessageWebView.SETTLE_MS)
+    }
+
     /** #2225 QA: a page never drawn (a stuck renderer) doesn't hold the cards below it for ever. */
     @Test
     fun aPageNeverDrawnIsLaidOutAfterTheLongestWait() {
@@ -410,7 +457,7 @@ class ContentHeightTest {
         compose.waitForIdle()
         page(DRAWN_PX)
         drawn()
-        timePasses(MessageWebView.SETTLE_MS)
+        throughToTheList()
         assertEquals("the first page, drawn", true, laidOut.last())
 
         pageLoad = 1
@@ -418,6 +465,10 @@ class ContentHeightTest {
         assertEquals("loading again, with its images", false, laidOut.last())
         drawn()
         assertEquals("drawn, its new height not yet through to the list", false, laidOut.last())
+        // The view settles first (#2225 self-review: up to SETTLE_MAX_MS after the draw), and only then its height
+        // has the settle time to reach the list.
+        timePasses(MessageWebView.SETTLE_MS)
+        assertEquals("settled, its height not yet through to the list", false, laidOut.last())
         timePasses(MessageWebView.SETTLE_MS)
         assertEquals("drawn and settled", true, laidOut.last())
 
@@ -475,7 +526,7 @@ class ContentHeightTest {
         val main = webView()
         compose.runOnUiThread { main.pageDrawn() }
         compose.waitForIdle()
-        timePasses(MessageWebView.SETTLE_MS)
+        throughToTheList()
         assertEquals("its page drawn, the quote closed", true, laidOut.last())
 
         quoteShown = true
@@ -484,7 +535,7 @@ class ContentHeightTest {
         val quote = webViews().single { it !== main }
         compose.runOnUiThread { quote.pageDrawn() }
         compose.waitForIdle()
-        timePasses(MessageWebView.SETTLE_MS)
+        throughToTheList()
         assertEquals("both pages drawn", true, laidOut.last())
 
         quoteShown = false
@@ -523,13 +574,14 @@ class ContentHeightTest {
     @Composable
     private fun body(
         pageLoad: Int = 0,
+        allowRemote: Boolean = false,
         onLaidOut: (Boolean) -> Unit = {},
     ) {
         // The tag on a box around it: the height the card takes, placeholder included.
         Box(Modifier.testTag(WEB)) {
             SafeWebView(
                 html = "<p>Lunch?</p>",
-                allowRemote = false,
+                allowRemote = allowRemote,
                 inlinePart = { null },
                 onOpenLink = {},
                 pageLoad = pageLoad,

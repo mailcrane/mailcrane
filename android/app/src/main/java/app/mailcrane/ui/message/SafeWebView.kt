@@ -156,29 +156,44 @@ fun SafeWebView(
         // again first lays its page out at the zoomed-out overview scale (33815 px, then 135261, for a 6061 px page),
         // and a row that took those heights, as the list's anchor, shrank by ~128k px and threw the list 11 rows on.
         var settling by remember(html, width, fontScale) { mutableStateOf(false) }
+        // Whether the page that set [lastHeight] loaded remote images (#2225 self-review): a card back on screen
+        // whose page now loads without them (a trusted sender's images held again) isn't at the height it had.
+        val lastHeightRemote =
+            rememberSaveable(html, width, fontScale, key = "webHeightRemote:$width:$fontScale:${html.hashCode()}") {
+                mutableStateOf(false)
+            }
         val onHeight by rememberUpdatedState { px: Int ->
             laidOut.intValue = px
             // A height under the placeholder is a page still loading: not saved, so a card scrolled away before its
             // page is drawn comes back at its whole height, not that partial one (#1612 self-review).
             if (px >= placeholder.intValue) {
                 lastHeight.intValue = px
+                lastHeightRemote.value = allowRemote
                 placeholder.intValue = 0
             }
         }
-        // Whether the view has its page's height yet (#2225 QA), for onLaidOut: at once for a page that had one (held
-        // at it while it loads again); for a new one, once its page is drawn and has had [MessageWebView.SETTLE_MS] to
-        // reach Compose, or after [MessageWebView.DRAW_MAX_MS] if it's never drawn (a stuck renderer). A page the view
-        // model loads again while it's on screen (a trusted sender's images released once the card is seen, #2225
-        // review) is a new page too: it grows with its images, so it's laid out only once drawn. Only the page load
-        // this view came on screen with, back at a height it had, is laid out at once.
+        // Whether the view has its page's height yet (#2225 QA), for onLaidOut: at once for a page back on screen that
+        // had one, loading as it did then (held at it while it loads again); for a new one, once its page is drawn,
+        // the view has settled (its height then reaches the row), and [MessageWebView.SETTLE_MS] more have passed for
+        // the list to take it (#2225 self-review: the view can settle for up to [MessageWebView.SETTLE_MAX_MS] after
+        // the draw); or [MessageWebView.DRAW_MAX_MS] after it started loading if that never happens (a stuck
+        // renderer). A page the view model loads again while it's on screen (a trusted sender's images released once
+        // the card is seen, #2225 review) is a new page too: it grows with its images.
         val firstPageLoad = remember(html, width, fontScale) { pageLoad }
         var drawn by remember(html, width, fontScale, pageLoad) { mutableStateOf(false) }
         var laidOutPage by remember(html, width, fontScale, pageLoad) {
-            mutableStateOf(pageLoad == firstPageLoad && lastHeight.intValue > 0)
+            mutableStateOf(
+                pageLoad == firstPageLoad && lastHeight.intValue > 0 && lastHeightRemote.value == allowRemote,
+            )
         }
-        LaunchedEffect(html, width, fontScale, pageLoad, drawn, laidOutPage) {
+        LaunchedEffect(html, width, fontScale, pageLoad, drawn, settling, laidOutPage) {
+            if (laidOutPage || !drawn || settling) return@LaunchedEffect
+            delay(MessageWebView.SETTLE_MS)
+            laidOutPage = true
+        }
+        LaunchedEffect(html, width, fontScale, pageLoad, laidOutPage) {
             if (laidOutPage) return@LaunchedEffect
-            delay(if (drawn) MessageWebView.SETTLE_MS else MessageWebView.DRAW_MAX_MS)
+            delay(MessageWebView.DRAW_MAX_MS)
             laidOutPage = true
         }
         // Read here, so a change composes again and is told.

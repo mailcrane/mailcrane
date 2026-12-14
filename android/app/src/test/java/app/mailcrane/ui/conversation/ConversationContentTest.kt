@@ -355,8 +355,9 @@ class ConversationContentTest {
 
     /**
      * #2225 QA (row 1): while the first card's page has no height yet, the second card sits wholly on screen, but it
-     * only seems to: neither it nor the first counts as seen (so a trusted sender's images stay held) until the first
-     * is laid out. Without the fix the second counted as seen at once and fetched its images at open.
+     * only seems to: it doesn't count as seen (so a trusted sender's images stay held) until the first is laid out.
+     * Without the fix the second counted as seen at once and fetched its images at open. The first itself is where it
+     * shows, so it counts (#2225 self-review: its own reload mustn't stop it being seen).
      */
     @Test
     fun noCardAtOrBelowOneStillBeingLaidOutCountsAsShown() {
@@ -388,7 +389,7 @@ class ConversationContentTest {
         val list = compose.onNodeWithTag("conversation").fetchSemanticsNode().boundsInRoot
         val bob = compose.onNodeWithText("Bob").fetchSemanticsNode().boundsInRoot
         assertTrue("the second card is on screen: $bob in $list", bob.bottom < list.center.y)
-        assertEquals("the first, still being laid out", false, shown[1L])
+        assertEquals("the first, still being laid out, but where it shows", true, shown[1L])
         assertEquals("the second, only seemingly on screen", false, shown[2L])
 
         firstLaidOut = true
