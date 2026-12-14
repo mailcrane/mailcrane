@@ -3,6 +3,7 @@ package app.mailcrane.ui.folders
 import androidx.lifecycle.ViewModel
 import app.mailcrane.settings.AfterMoveAction
 import app.mailcrane.settings.AppSettings
+import app.mailcrane.ui.compose.DraftRequest
 import dagger.hilt.android.lifecycle.HiltViewModel
 import kotlinx.coroutines.flow.first
 import javax.inject.Inject
@@ -134,14 +135,23 @@ fun stepTarget(
 }
 
 /**
- * Opens J/K's [step], if any, through [open]: the lookup a tap goes through (#1317 review), so a conversation's
- * draft opens in compose as a tap on it would, never read-only on the message screen. At either end, nothing.
+ * Opens J/K's [step] in a conversation once [lookup], the lookup a tap goes through, has said what it is (#1317
+ * review): the user's draft there opens in compose ([edit]), as a tap on it does, never only read-only. Either way
+ * it becomes the open message ([show]), so the next J goes on past it rather than onto the draft again, and Back
+ * from compose returns to it. Nothing opens when [stillApplies] is false once the lookup ends (the user went
+ * elsewhere, [tapStillApplies]). A folder-list step needs none of this: it opens to read at once, as before (#1043).
  */
-fun openStep(
-    step: Step?,
-    open: (Long, OpenedFrom) -> Unit,
+suspend fun openThreadStep(
+    step: Step,
+    lookup: suspend (Long, OpenedFrom) -> MessageOpening,
+    stillApplies: () -> Boolean,
+    show: (Step) -> Unit,
+    edit: (DraftRequest) -> Unit,
 ) {
-    if (step != null) open(step.messageId, step.from)
+    val opening = lookup(step.messageId, step.from)
+    if (!stillApplies()) return
+    show(step)
+    if (opening is MessageOpening.Edit) edit(opening.request)
 }
 
 /**

@@ -236,28 +236,55 @@ class AfterMoveTest {
     }
 
     @Test
-    fun aStepOntoAConversationsDraftOpensItInCompose() {
-        // #1317 review: Inbox 11, then the user's Drafts copy 12 of a reply. J from 11 goes through the lookup a
-        // tap goes through, so the draft opens in compose, not read-only on the message screen.
-        val draft = MessageOpening.Edit(DraftRequest(messageId = 12))
-        assertEquals(listOf(draft), stepsInDraftThread(open = 11, delta = 1))
-        // A message that isn't a draft still opens to read, and at the end nothing opens.
-        assertEquals(listOf(MessageOpening.Read(11)), stepsInDraftThread(open = 12, delta = -1))
-        assertEquals(emptyList<MessageOpening>(), stepsInDraftThread(open = 12, delta = 1))
+    fun aStepOntoAConversationsDraftOpensItInComposeAndJGoesOnPastIt() {
+        // #1317 review: Inbox 11, the user's Drafts copy 12 of a reply, Inbox 13. J from 11 goes through the
+        // lookup a tap goes through, so the draft opens in compose, not only read-only on the message screen.
+        val step =
+            inThread(
+                open = 11,
+                delta = 1,
+                threadOrder = draftThread,
+                neighbours = neighboursIn(draftThread, 11),
+            )!!
+        assertEquals(Step(12, OpenedFrom.THREAD), step)
+        val (shown, edited) = landing(step)
+        assertEquals(listOf(step), shown)
+        assertEquals(listOf(DraftRequest(messageId = 12)), edited)
+        // The draft is the open message now, so the next J reaches 13 instead of the draft again.
+        val after =
+            inThread(open = 12, delta = 1, threadOrder = draftThread, neighbours = neighboursIn(draftThread, 12))
+        assertEquals(Step(13, OpenedFrom.THREAD), after)
+        // A message that isn't a draft opens to read only.
+        assertEquals(listOf(Step(13, OpenedFrom.THREAD)) to emptyList<DraftRequest>(), landing(after!!))
     }
 
-    /** What J/K open in the conversation Inbox 11, Drafts 12, looked up as a tap is (12 is the draft). */
-    private fun stepsInDraftThread(
-        open: Long,
-        delta: Int,
-    ): List<MessageOpening> {
-        val withDraft = listOf(11L, 12L)
-        val inbox = FolderSummary(1, "INBOX", FolderRole.INBOX, 0u, 2u)
-        val opened = mutableListOf<MessageOpening>()
-        val step = inThread(open, delta, threadOrder = withDraft, neighbours = neighboursIn(withDraft, open))
-        openStep(step) { id, from ->
-            opened += runBlocking { messageOpening(id, from, inbox) { if (it == 12L) 12L else null } }
+    @Test
+    fun aStepWhoseScreenChangedDuringTheLookupOpensNothing() {
+        assertEquals(
+            emptyList<Step>() to emptyList<DraftRequest>(),
+            landing(Step(12, OpenedFrom.THREAD), applies = false),
+        )
+    }
+
+    private val draftThread = listOf(11L, 12L, 13L)
+
+    /** What a J/K step in [draftThread] shows and edits, looked up as a tap is (12 is the draft). */
+    private fun landing(
+        step: Step,
+        applies: Boolean = true,
+    ): Pair<List<Step>, List<DraftRequest>> {
+        val inbox = FolderSummary(1, "INBOX", FolderRole.INBOX, 0u, 3u)
+        val shown = mutableListOf<Step>()
+        val edited = mutableListOf<DraftRequest>()
+        runBlocking {
+            openThreadStep(
+                step,
+                lookup = { id, from -> messageOpening(id, from, inbox) { if (it == 12L) 12L else null } },
+                stillApplies = { applies },
+                show = { shown += it },
+                edit = { edited += it },
+            )
         }
-        return opened
+        return shown to edited
     }
 }

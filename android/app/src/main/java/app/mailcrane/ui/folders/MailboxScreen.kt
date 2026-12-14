@@ -163,6 +163,11 @@ fun MailboxScreen(
             // Kept across a rotation: in one pane the conversation isn't shown under an open message, so it can't
             // report its order again, and J/K would find none (#1317 self-review).
             var threadOrder by rememberSaveable(stateSaver = idListSaver) { mutableStateOf<List<Long>>(emptyList()) }
+            // The conversation [threadOrder] came from: another one opened since hasn't reported its order yet, and
+            // J/K must not step through the old one's (#1317 self-review).
+            var threadOrderOf by rememberSaveable { mutableStateOf<Long?>(null) }
+            // A J/K step in a conversation still being looked up (#1317 review): the next press steps on from it.
+            var pendingStep by remember { mutableStateOf<Step?>(null) }
             // From a notification or the widget (#926): in its own folder, the inbox (both only show inbox mail),
             // so Back lands on that list and J/K steps through it, not whatever folder was open (#641 review). The
             // inbox is chosen once per request ([openRequestStep]), so the user can change folder while it is
@@ -316,9 +321,17 @@ fun MailboxScreen(
             // The list it was opened from and its neighbours there, taken when it opened: by id, and from that
             // list even if another one is shown later (#372 review). Opening the same message from elsewhere
             // (search, after the list) takes them again (#514).
+            val openThreadOrder = threadOrder.takeIf { threadOrderOf == openThread?.first }.orEmpty()
             val origin =
                 remember(messageId, openedFrom) {
-                    originOf(messageId, openedFrom, state.selectedFolderId, openThread?.first, listOrder, threadOrder)
+                    originOf(
+                        messageId,
+                        openedFrom,
+                        state.selectedFolderId,
+                        openThread?.first,
+                        listOrder,
+                        openThreadOrder,
+                    )
                 }
             val neighbours = origin?.let { neighboursIn(it.order, messageId) }
             LaunchedEffect(messageId) { if (messageId != null) leaveJob?.cancel() }
@@ -327,9 +340,55 @@ fun MailboxScreen(
                 // From the message shown (the copy after a followed move) or the one opened (#1025), through the
                 // conversation it was opened from while that is still open, else the folder list (#1317). Both
                 // layouts come here.
-                val position = StepPosition(shownId, messageId, openedFrom, openThread?.first, state.selectedFolderId)
-                // Opened as a tap opens it, so a draft in the conversation opens in compose (#1317 review).
-                openStep(stepTarget(position, origin, neighbours, listOrder, threadOrder, delta), openFrom)
+                // From a step still being looked up, if any, so a quick second J goes one further (#1317 review).
+                val pending = pendingStep
+                val position =
+                    if (pending == null) {
+                        StepPosition(shownId, messageId, openedFrom, openThread?.first, state.selectedFolderId)
+                    } else {
+                        StepPosition(
+                            pending.messageId,
+                            pending.messageId,
+                            pending.from,
+                            openThread?.first,
+                            state.selectedFolderId,
+                        )
+                    }
+                val stepOrigin = origin.takeIf { pending == null }
+                val stepNeighbours = neighbours.takeIf { pending == null }
+                val next = stepTarget(position, stepOrigin, stepNeighbours, listOrder, openThreadOrder, delta)
+                when {
+                    next == null -> Unit
+                    // In a conversation, looked up as a tap is: its draft opens in compose (#1317 review).
+                    next.from == OpenedFrom.THREAD -> {
+                        leaveJob?.cancel()
+                        openJob?.cancel()
+                        pendingStep = next
+                        val steppedIn = place()
+                        openJob =
+                            opening.launch {
+                                try {
+                                    openThreadStep(
+                                        next,
+                                        lookup = { id, from -> viewModel.opening(id, from) },
+                                        stillApplies = { tapStillApplies(steppedIn, place()) },
+                                        show = {
+                                            openedFrom = it.from
+                                            openMessage = it.messageId
+                                        },
+                                        edit = onOpenDraft,
+                                    )
+                                } finally {
+                                    if (pendingStep === next) pendingStep = null
+                                }
+                            }
+                    }
+                    else -> {
+                        if (pending != null) openJob?.cancel()
+                        openedFrom = next.from
+                        openMessage = next.messageId
+                    }
+                }
             }
             val detail: @Composable () -> Unit = {
                 if (messageId != null) {
@@ -431,7 +490,10 @@ fun MailboxScreen(
                             onBack = { openThread = null },
                             onOpenMessage = { openFrom(it, OpenedFrom.THREAD) },
                             onReply = onReply,
-                            onShownMessages = { threadOrder = it },
+                            onShownMessages = {
+                                threadOrder = it
+                                threadOrderOf = thread.first
+                            },
                             closing = { openThread == null || openMessage == null },
                         )
                     }
@@ -546,7 +608,10 @@ fun MailboxScreen(
                                 onBack = { openThread = null },
                                 onOpenMessage = { openFrom(it, OpenedFrom.THREAD) },
                                 onReply = onReply,
-                                onShownMessages = { threadOrder = it },
+                                onShownMessages = {
+                                    threadOrder = it
+                                    threadOrderOf = thread.first
+                                },
                                 closing = { openThread == null || openMessage == null },
                                 openMessageIds = openMessageIds,
                             )
