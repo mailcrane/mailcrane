@@ -1703,6 +1703,37 @@ class MessageViewModelTest {
         }
 
     /**
+     * #2311 self-review: a card seen, then failed on a read again, isn't seen any more: only its error showed. Marked
+     * unread meanwhile, it peeks back in and reads again: it stays unread with its images held until it's on screen
+     * enough again. Without the fix the earlier visit's seen counted, and the peek marked it read with its images.
+     */
+    @Test
+    fun aCardSeenThenFailedIsNotSeenUntilShownEnoughAgain() =
+        runTest {
+            val core = FakeMessageCore().apply { imagesAllowed = true }
+            val settings = FakeAppSettings().apply { markRead.value = MarkReadMode.ON_OPEN }
+            val vm = messageViewModel(core, settings, markWhenShown = true)
+            vm.onShown(keepShown = true)
+            vm.onShownEnough()
+            assertEquals(1, core.calls.count { it == "markRead" })
+
+            core.getFailure = SyncErrorKind.NETWORK
+            vm.reread()
+            assertEquals(MessageState.Failed(SyncErrorKind.NETWORK), vm.state.value)
+
+            // Marked unread meanwhile, for example from the list.
+            core.seen = false
+            core.getFailure = null
+            vm.onShown(keepShown = true)
+            assertEquals("not marked read again", 1, core.calls.count { it == "markRead" })
+            assertFalse("its images held", ready(vm).remoteShown)
+
+            vm.onShownEnough()
+            assertEquals(2, core.calls.count { it == "markRead" })
+            assertTrue("seen: its images load", ready(vm).remoteShown)
+        }
+
+    /**
      * #2311 review: a failed card that peeks back in reads again with its error row kept, never the screen-tall
      * loading placeholder, so the list doesn't jump; the error goes only once the body is there. Without the fix it
      * showed the loading state.

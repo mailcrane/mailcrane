@@ -425,7 +425,8 @@ class MessageViewModel
 
         /**
          * [onShownEnough] came while the card loaded (#2311 review): only its header showed, so it counts as seen only
-         * once its body is published ([seenOnceLoaded]). A load that fails, or the card leaving, drops it.
+         * once its body is published ([seenOnceLoaded]). A load that fails ([showFailed]), or the card leaving, drops
+         * it.
          */
         private var seenWhileLoading = false
         private var loading: Job? = null
@@ -480,6 +481,19 @@ class MessageViewModel
                 // self-review).
                 (_state.value as? MessageState.Ready)?.let { markShownRead(it) }
             }
+        }
+
+        /**
+         * Shows [failed] (#2311 review): a conversation card then shows only its error and Try again, so it isn't seen,
+         * whatever was seen before it failed. Its body, once loaded again, stays unread with a trusted sender's images
+         * held until it's on screen enough again, even if only its header peeks in when it's read again.
+         */
+        private fun showFailed(failed: MessageState.Failed) {
+            _state.value = failed
+            seenWhileLoading = false
+            if (!markWhenShown) return
+            seenEnough = false
+            imagesSeen = false
         }
 
         /**
@@ -653,7 +667,7 @@ class MessageViewModel
                                 remoteHeld = !imagesSeen,
                             )
                     } catch (e: SyncFailure.Failed) {
-                        _state.value = MessageState.Failed(e.kind)
+                        showFailed(MessageState.Failed(e.kind))
                     }
                 }
         }
@@ -705,9 +719,8 @@ class MessageViewModel
                             val kind = followed.failure
                             if (kind != null && movedTo != null) keepWhereItWent(kind, movedTo) else forgetWhereItWent()
                             if (kind != null) {
-                                seenWhileLoading = false
                                 if (!stillShown || !keepPage(kind, keepShown)) {
-                                    _state.value = MessageState.Failed(kind, movedTo)
+                                    showFailed(MessageState.Failed(kind, movedTo))
                                 }
                                 return@launch
                             }
@@ -738,11 +751,10 @@ class MessageViewModel
                         // The gone original's row was dropped (#1026), so the core can say nothing new: where a
                         // follow found it still stands (#1120), as kept now (read afresh, not at the start).
                         // Any other failure replaces it, as on the follow's own path.
-                        seenWhileLoading = false
                         val kept = if (e.kind == SyncErrorKind.MESSAGE_GONE) savedFailure() else null
                         if (kept == null) forgetWhereItWent()
                         if (kept != null || messageId != startId || !keepPage(e.kind, keepShown)) {
-                            _state.value = kept ?: MessageState.Failed(e.kind)
+                            showFailed(kept ?: MessageState.Failed(e.kind))
                         }
                     }
                 }
@@ -927,7 +939,7 @@ class MessageViewModel
                                 remoteHeld = !imagesSeen,
                             )
                     } catch (e: SyncFailure.Failed) {
-                        _state.value = MessageState.Failed(e.kind)
+                        showFailed(MessageState.Failed(e.kind))
                     }
                 }
         }
