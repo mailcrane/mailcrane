@@ -1376,26 +1376,25 @@ impl SyncEngine {
             }
             // Rules on new inbox mail (M4-09), then their actions go out in
             // this session. A failure only leaves them for the next sync.
-            if result.is_ok() {
-                let now = self.now();
-                if mailcrane_core::rules::apply_new(&store, account, now, &listener).is_ok() {
-                    let _ = mailcrane_core::actions::replay(
-                        &store,
-                        &mut session,
-                        &listener,
-                        account,
-                        now,
-                    )
-                    .await;
-                }
+            // The rules run even when the job failed (#1930 self-review):
+            // the headers it stored are threaded and shown below, so a rule
+            // moving one out of the inbox must have run first. Only the
+            // replay needs the session the failure may have broken; the
+            // actions stay queued for the next sync.
+            let now = self.now();
+            let ruled = mailcrane_core::rules::apply_new(&store, account, now, &listener).is_ok();
+            if result.is_ok() && ruled {
+                let _ =
+                    mailcrane_core::actions::replay(&store, &mut session, &listener, account, now)
+                        .await;
             }
             session.logout().await;
             // New headers join their conversations (M4-02), announced once
-            // threaded (#745). A failure only leaves them unthreaded until the
-            // next sync.
-            if result.is_ok() {
-                mailcrane_core::threading::assign_new_and_announce(&store, account, &listener);
-            }
+            // threaded (#745). Even when a later step failed (#1930): the
+            // headers already stored would otherwise stay out of the
+            // conversation list until a sync succeeds, which a folder that
+            // keeps failing never lets happen. As in live.rs.
+            mailcrane_core::threading::assign_new_and_announce(&store, account, &listener);
             result.map_err(SyncFailure::from)
         })
     }
@@ -1735,6 +1734,8 @@ mod jmap_sign_in_tests;
 mod moved_tests;
 #[cfg(test)]
 mod open_deadline_tests;
+#[cfg(test)]
+mod outage_tests;
 #[cfg(test)]
 mod poison_tests;
 #[cfg(test)]
