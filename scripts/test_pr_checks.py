@@ -945,6 +945,13 @@ class SelfReviewTests(unittest.TestCase):
         self.assertIsNone(self.problem("Closes #1\nSelf-review: done (8 findings, 6 fixed)\n"))
         self.assertIsNone(self.problem("  Self-review: done (1 finding, 0 fixed)\r\nkept one: see below"))
 
+    def test_a_leading_byte_order_mark_is_no_part_of_the_body(self):
+        # #2365: PowerShell 5.1's Set-Content -Encoding utf8 starts a body with U+FEFF; merge.ps1 reads it without.
+        self.assertIsNone(self.problem("\ufeffSelf-review: done (8 findings, 6 fixed)\nCloses #1"))
+        self.assertIsNone(self.problem("\ufeff\ufeffSelf-review: done (8 findings, 6 fixed)"))
+        self.assertIsNotNone(self.problem("\ufeffCloses #1"))
+        self.assertIsNotNone(self.problem("x\ufeffSelf-review: done (8 findings, 6 fixed)"))
+
     def test_the_form_with_a_level_passes(self):
         # #1615: the line may record the /code-review level; the old form above stays valid.
         self.assertIsNone(self.problem("Closes #1\nSelf-review: done (high, 8 findings, 6 fixed)\n"))

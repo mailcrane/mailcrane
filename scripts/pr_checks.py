@@ -457,8 +457,9 @@ def _is_rust_test(path):
 
 
 def _strip_comments(body):
-    """The body without HTML comments (the template's), as auto-ready reads it."""
-    return re.sub(r"<!--.*?-->", "", body or "", flags=re.S)
+    """The body without HTML comments (the template's), as auto-ready reads it, and without a leading
+    byte order mark (#2365), as the fleet's PowerShell checks read it."""
+    return re.sub(r"<!--.*?-->", "", (body or "").lstrip("\ufeff"), flags=re.S)
 
 
 def _code_part(line):
