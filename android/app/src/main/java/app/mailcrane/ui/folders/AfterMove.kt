@@ -100,12 +100,15 @@ data class Step(
 )
 
 /**
- * Where J/K goes, [delta] steps from the open message (#1317). Opened from a conversation that is still open,
- * through [threadOrder] (the order the conversation shows, as last reported), staying in it: at either end, or
- * with the message and its remembered [neighbours] gone from it, nothing opens, never a folder row. Opened
+ * Where J/K goes, [delta] steps from the open message (#1317). While the search results are shown, nowhere,
+ * whatever the message was opened from (#2307): the list J/K would step through isn't on screen, so they could
+ * open a message the results don't show and can't mark, and in one pane Back would return to results without it.
+ * Otherwise: opened from a conversation that is still open, through [threadOrder] (the order the conversation
+ * shows, as last reported), staying in it: at either end, or with the message and its remembered [neighbours]
+ * gone from it, nothing opens, never a folder row. Opened
  * from the folder list, or from a conversation closed since (side by side, the message stays open after its
  * conversation closes), through [listOrder] as before; the [neighbours] stand in there only when they are
- * from that folder's list. Opened from search, the results aren't at hand: J/K step through [listOrder] only
+ * from that folder's list. Opened from search and with search closed since, J/K step through [listOrder] only
  * from a hit that list shows, and otherwise do nothing (they used to open the folder's first message).
  */
 fun stepTarget(
@@ -116,6 +119,7 @@ fun stepTarget(
     threadOrder: List<Long>,
     delta: Int,
 ): Step? {
+    if (position.searchShown) return null
     val (shown, opened, from, openThreadId) = position
     // From the live state, not only the remembered origin, which is null while no folder is selected: a message
     // opened from a conversation never steps to a folder row while that conversation is open.
@@ -156,7 +160,8 @@ suspend fun openThreadStep(
 
 /**
  * The screen as J/K finds it (#1317): the message shown (the copy, after a followed move), the one opened and
- * where from, the conversation open now and the folder shown.
+ * where from, the conversation open now, the folder shown, and whether the search results are (#2307: beside
+ * the message, or under it in one pane, where Back returns to them).
  */
 data class StepPosition(
     val shown: Long?,
@@ -164,6 +169,7 @@ data class StepPosition(
     val from: OpenedFrom,
     val openThreadId: Long?,
     val folderId: Long?,
+    val searchShown: Boolean = false,
 )
 
 /**
