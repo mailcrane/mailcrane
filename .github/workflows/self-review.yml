@@ -24,12 +24,14 @@ permissions: {}
 
 concurrency:
   group: self-review-${{ github.event.pull_request.number }}
-  cancel-in-progress: true
+  # A push to a draft skips the job below; it must not cancel a run already going for the PR (#2290).
+  cancel-in-progress: ${{ !(github.event.action == 'synchronize' && github.event.pull_request.draft) }}
 
 jobs:
   self-review:
-    # A push to a draft starts no run (#2290): the check says nothing about a draft, and marking it ready
-    # (ready_for_review) runs it for the current head. Every other event, and every body edit, still runs.
+    # A push to a draft starts no run (#2290): the check passes a draft anyway, nothing waits for it (merge.ps1
+    # and auto-ready read the line themselves), and a person marking it ready runs it for the current head.
+    # CI's auto-ready uses the workflow token, which raises no ready_for_review event: it lints the body itself.
     if: >-
       github.repository == 'mailcrane/mailcrane' &&
       (github.event.action != 'synchronize' || github.event.pull_request.draft == false)

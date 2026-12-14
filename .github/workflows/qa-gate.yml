@@ -10,7 +10,7 @@
 #
 # Triggers (#1045): label changes (QA's qa-pass.ps1 adds a label, which raises
 # one); opening a PR; a push to a PR that already has needs-qa (synchronize,
-# skipped at job level for any other PR and for a draft, so it takes no runner; a draft turning ready runs it, #2290); and a dispatch
+# skipped at job level for any other PR, so it takes no runner; a person marking a draft ready runs it too, #2290); and a dispatch
 # from CI's labeller when it newly adds needs-qa, which it does with the workflow
 # token: that raises no label event, but a workflow_dispatch from it does run.
 # QA's own status (#866): the `status` trigger lives in qa-gate-from-status.yml (#1199), since a
@@ -52,15 +52,14 @@ permissions: {}
 jobs:
   qa-gate:
     # A push (synchronize) to a PR without needs-qa skips the job: no runner, nothing to do. A push to a
-    # draft skips it too (#2290): marking it ready (ready_for_review) runs the gate for its current head.
-    # The dispatch arm has no draft test: QA's pass reaches a draft by dispatch (qa-gate-from-status.yml).
+    # draft still runs it: CI's auto-ready marks a draft ready with the workflow token, which raises no
+    # ready_for_review event, so skipping drafts would leave such a head with no gate (#2290 review).
     if: >-
       github.repository == 'mailcrane/mailcrane' &&
       (github.event_name == 'workflow_dispatch' ||
         (github.event_name == 'pull_request_target' &&
           (github.event.action != 'synchronize' ||
-            (github.event.pull_request.draft == false &&
-              contains(github.event.pull_request.labels.*.name, 'needs-qa')))))
+            contains(github.event.pull_request.labels.*.name, 'needs-qa'))))
     # One group per PR for label events, pushes and dispatches alike, so two can't both post (#1045).
     concurrency:
       group: qa-gate-${{ github.event.pull_request.number || inputs.pr }}
