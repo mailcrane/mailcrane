@@ -436,7 +436,6 @@
     <string name="rules_edit">Edit rule</string>
     <string name="rules_save">Save</string>
     <string name="rules_cancel">Cancel</string>
-    <string name="rules_name">Name</string>
     <string name="rules_when">When a message matches</string>
     <string name="rules_match_all">All of these</string>
     <string name="rules_match_any">Any of these</string>
@@ -458,7 +457,7 @@
     <string name="rules_move_down_position">Move rule %1$d down</string>
     <string name="rules_run_now">Run on the inbox now</string>
     <string name="rules_delete">Delete rule</string>
-    <string name="rules_incomplete">Give the rule a name, fill in every condition and pick a folder for each move.</string>
+    <string name="rules_incomplete">Fill in every condition and pick a folder for each move.</string>
     <string name="rules_failed">Couldn’t save the rules.</string>
     <string name="rules_create_from_message">Create rule from this message</string>
     <string name="rules_explain_server">Rules marked “On the server” run on your mail server, even while this phone is off. The others run on this device. All run in this order on new mail in your inbox.</string>

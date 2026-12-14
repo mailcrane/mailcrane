@@ -16,17 +16,24 @@ import androidx.compose.ui.test.assertIsEnabled
 import androidx.compose.ui.test.assertIsNotEnabled
 import androidx.compose.ui.test.assertIsToggleable
 import androidx.compose.ui.test.hasClickAction
+import androidx.compose.ui.test.hasSetTextAction
 import androidx.compose.ui.test.hasText
 import androidx.compose.ui.test.junit4.createComposeRule
+import androidx.compose.ui.test.onAllNodesWithTag
 import androidx.compose.ui.test.onAllNodesWithText
 import androidx.compose.ui.test.onNodeWithTag
 import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performClick
 import androidx.compose.ui.test.performScrollTo
+import androidx.compose.ui.test.performTextInput
 import app.mailcrane.R
+import app.mailcrane.core.FolderSummary
+import app.mailcrane.core.RulePreviewRow
+import app.mailcrane.core.RuleValueSuggestion
 import app.mailcrane.ui.theme.MailcraneTheme
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotNull
 import org.junit.Rule
 import org.junit.Test
 import org.junit.runner.RunWith
@@ -132,5 +139,188 @@ class RuleEditorTest {
             button.fetchSemanticsNode().config.contains(SemanticsProperties.StateDescription),
         )
         compose.onNodeWithTag(RUN_NOW_REASON_TAG, useUnmergedTree = true).assertDoesNotExist()
+    }
+
+    // The pickers: read-only dropdowns. (A value field with suggestions is an editable one, as Material makes it.)
+    private val isDropdown =
+        SemanticsMatcher.expectValue(SemanticsProperties.Role, Role.DropdownList) and !hasSetTextAction()
+
+    @Test
+    fun aConditionFieldOffersValuesFromMailAndPicksOne() {
+        // #2333: the menu shows exactly what the core suggests; picking one puts its value in the condition.
+        var draft by mutableStateOf(RuleDraft(conditions = listOf(ConditionDraft(ConditionKind.FROM, ""))))
+        val asks = mutableListOf<Triple<Int, ConditionKind, String>>()
+        val suggestions =
+            RuleSuggestions(
+                0,
+                ConditionKind.FROM,
+                "",
+                listOf(
+                    RuleValueSuggestion("ann@example.org", "Ann <ann@example.org>", "", 12u),
+                    RuleValueSuggestion("@example.org", "@example.org", "", 30u),
+                ),
+            )
+        compose.setContent {
+            MailcraneTheme {
+                RuleEditor(
+                    draft = draft,
+                    folders = emptyList(),
+                    onChange = { draft = it },
+                    onSave = {},
+                    onCancel = {},
+                    suggestions = suggestions,
+                    onAskSuggestions = { i, k, p -> asks += Triple(i, k, p) },
+                )
+            }
+        }
+        compose.onNodeWithTag("rule-condition-value").performClick()
+        compose.waitForIdle()
+        assertEquals(Triple(0, ConditionKind.FROM, ""), asks.first())
+        val shown = compose.onAllNodesWithTag("rule-suggestion")
+        shown.assertCountEquals(2)
+        compose.onNodeWithText("Ann <ann@example.org>", substring = true).assertExists()
+        compose.onNodeWithText("12 messages").assertExists()
+        compose.onAllNodesWithText("@example.org", substring = true).assertCountEquals(2)
+        shown[0].performClick()
+        assertEquals("ann@example.org", draft.conditions.single().text)
+        compose.onAllNodesWithTag("rule-suggestion").assertCountEquals(0)
+    }
+
+    @Test
+    fun noSuggestionsMeansNoMenu() {
+        var draft by mutableStateOf(RuleDraft(conditions = listOf(ConditionDraft(ConditionKind.SUBJECT, ""))))
+        compose.setContent {
+            MailcraneTheme {
+                RuleEditor(
+                    draft = draft,
+                    folders = emptyList(),
+                    onChange = { draft = it },
+                    onSave = {},
+                    onCancel = {},
+                    suggestions = RuleSuggestions(0, ConditionKind.SUBJECT, "", emptyList()),
+                )
+            }
+        }
+        compose.onNodeWithTag("rule-condition-value").performClick()
+        compose.onNodeWithTag("rule-condition-value").performTextInput("sale")
+        assertEquals("sale", draft.conditions.single().text)
+        compose.onAllNodesWithTag("rule-suggestion").assertCountEquals(0)
+    }
+
+    @Test
+    fun olderThanTakesDigitsAndOffersChoices() {
+        var draft by mutableStateOf(RuleDraft(conditions = listOf(ConditionDraft(ConditionKind.OLDER_THAN, ""))))
+        compose.setContent {
+            MailcraneTheme {
+                RuleEditor(draft = draft, folders = emptyList(), onChange = { draft = it }, onSave = {}, onCancel = {})
+            }
+        }
+        compose.onNodeWithTag("rule-condition-value").performTextInput("3 0d")
+        assertEquals("30", draft.conditions.single().text)
+        compose.onNodeWithText("90 days").performScrollTo().performClick()
+        assertEquals("90", draft.conditions.single().text)
+    }
+
+    @Test
+    fun thePickersAreDropdownsWithTheirValue() {
+        // #1316: the condition kind, the action and the folder look and read as dropdowns, with what they hold.
+        val folders = listOf(FolderSummary(id = 3, displayName = "Receipts", role = null, depth = 0u, unreadCount = 0u))
+        var draft by mutableStateOf(
+            RuleDraft(
+                conditions = listOf(ConditionDraft(ConditionKind.SUBJECT, "x")),
+                actions = listOf(ActionDraft(ActionKind.MOVE, null)),
+            ),
+        )
+        compose.setContent {
+            MailcraneTheme {
+                RuleEditor(draft = draft, folders = folders, onChange = { draft = it }, onSave = {}, onCancel = {})
+            }
+        }
+        compose.onAllNodes(isDropdown).assertCountEquals(3)
+        compose.onNode(isDropdown and hasText("Subject")).assertExists()
+        compose.onNode(isDropdown and hasText("Move to")).assertExists()
+        val folder = compose.onNode(isDropdown and hasText("Pick folder"))
+        folder.performScrollTo().performClick()
+        compose.onNodeWithText("Receipts").performClick()
+        assertEquals(3L, draft.actions.single().folderId)
+        compose.onNode(isDropdown and hasText("Receipts")).assertExists()
+        compose.onNode(isDropdown and hasText("Subject")).performClick()
+        compose.onNodeWithText("Mailing list (List-Id)").performClick()
+        assertEquals(ConditionDraft(ConditionKind.LIST_ID, "x"), draft.conditions.single())
+    }
+
+    @Test
+    fun thePreviewSaysWhatMatchesAndShowsAll() {
+        var all = 0
+        var preview by mutableStateOf<RulePreviewState>(RulePreviewState.Incomplete)
+        compose.setContent {
+            MailcraneTheme {
+                RuleEditor(
+                    draft = RuleDraft(conditions = listOf(ConditionDraft(ConditionKind.SUBJECT, "sale"))),
+                    folders = emptyList(),
+                    onChange = {},
+                    onSave = {},
+                    onCancel = {},
+                    preview = preview,
+                    onShowAll = { all++ },
+                )
+            }
+        }
+        compose.onNodeWithText("Fill in the conditions to see what matches").assertExists()
+        preview = RulePreviewState.Ready(12, listOf(RulePreviewRow(1, "Shop", "Big sale", 0)), all = false)
+        compose.onNodeWithText("Matches 12 messages in Inbox").assertExists()
+        compose.onNodeWithText("Big sale", substring = true).assertExists()
+        compose.onNodeWithText("Show all").performScrollTo().performClick()
+        assertEquals(1, all)
+        preview = RulePreviewState.Ready(0, emptyList(), all = false)
+        compose.onNodeWithText("No messages in Inbox match yet").assertExists()
+        compose.onNodeWithText("Show all").assertDoesNotExist()
+    }
+
+    @Test
+    fun aBlankNameShowsTheNameSaveWillUse() {
+        var saved: RuleDraft? = null
+        compose.setContent {
+            MailcraneTheme {
+                RuleEditor(
+                    draft =
+                        RuleDraft(
+                            conditions = listOf(ConditionDraft(ConditionKind.SUBJECT, "sale")),
+                            actions = listOf(ActionDraft(ActionKind.FLAG)),
+                        ),
+                    folders = emptyList(),
+                    onChange = {},
+                    onSave = { saved = it },
+                    onCancel = {},
+                )
+            }
+        }
+        compose.onNodeWithText("Saved as: Subject “sale” → Flag", useUnmergedTree = true).assertExists()
+        compose.onNodeWithText("Save").performClick()
+        assertNotNull(saved)
+        // A complete rule with no name isn't called incomplete.
+        compose.onNodeWithText("Fill in every condition and pick a folder for each move.").assertDoesNotExist()
+    }
+
+    @Test
+    fun aNameOfOnlyInvisibleCharactersShowsTheNameSaveWillUse() {
+        // Review on #2350: U+200B alone is no name; the core would strip it to nothing.
+        compose.setContent {
+            MailcraneTheme {
+                RuleEditor(
+                    draft =
+                        RuleDraft(
+                            name = "\u200B",
+                            conditions = listOf(ConditionDraft(ConditionKind.SUBJECT, "sale")),
+                            actions = listOf(ActionDraft(ActionKind.FLAG)),
+                        ),
+                    folders = emptyList(),
+                    onChange = {},
+                    onSave = {},
+                    onCancel = {},
+                )
+            }
+        }
+        compose.onNodeWithText("Saved as: Subject “sale” → Flag", useUnmergedTree = true).assertExists()
     }
 }

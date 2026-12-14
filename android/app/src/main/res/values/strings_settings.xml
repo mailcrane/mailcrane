@@ -165,4 +165,62 @@
     <string name="settings_read_receipts_never">Never</string>
     <!-- #264: words the settings search also finds "Read receipts" by, comma-separated. -->
     <string name="search_syn_read_receipts">receipt, MDN, return receipt, disposition notification</string>
+    <!-- #2333: a rule saved with a blank name is named after its first condition and its first action, for example "From @example.org → Reading". -->
+    <string name="rule_name_format">%1$s → %2$s</string>
+    <string name="rule_name_from">From %1$s</string>
+    <string name="rule_name_to_cc">To or Cc %1$s</string>
+    <string name="rule_name_subject">Subject “%1$s”</string>
+    <string name="rule_name_list">List %1$s</string>
+    <plurals name="rule_name_older">
+        <item quantity="one">Older than %d day</item>
+        <item quantity="other">Older than %d days</item>
+    </plurals>
+    <!-- #2333: %1$s is the first condition, %2$d how many more the rule has. -->
+    <plurals name="rule_name_more">
+        <item quantity="one">%1$s, and %2$d more</item>
+        <item quantity="other">%1$s, and %2$d more</item>
+    </plurals>
+    <!-- #2333: the name field may be left blank; the made-up name shows as its placeholder. -->
+    <!-- Under a blank rule name: the name Save gives the rule, such as "From @example.org → Reading" (#2333). -->
+    <string name="rules_name_made_up">Saved as: %1$s</string>
+    <string name="rules_name_optional">Name (optional)</string>
+    <!-- #1316: the labels of the rule editor's dropdowns. -->
+    <string name="rules_condition_kind">Condition</string>
+    <string name="rules_action_kind">Action</string>
+    <string name="rules_folder">Folder</string>
+    <!-- #2333: under a suggested value: who it is (a display name) and how many messages it was seen on. -->
+    <plurals name="rules_suggestion_detail">
+        <item quantity="one">%1$s, %2$d message</item>
+        <item quantity="other">%1$s, %2$d messages</item>
+    </plurals>
+    <plurals name="rules_suggestion_count">
+        <item quantity="one">%d message</item>
+        <item quantity="other">%d messages</item>
+    </plurals>
+    <!-- #2333: read by TalkBack on a condition field while its suggestions show. -->
+    <plurals name="rules_suggestions_shown">
+        <item quantity="one">%d suggestion below</item>
+        <item quantity="other">%d suggestions below</item>
+    </plurals>
+    <!-- #2333: the Older than choices, which fill the field. -->
+    <plurals name="rules_days_choice">
+        <item quantity="one">%d day</item>
+        <item quantity="other">%d days</item>
+    </plurals>
+    <!-- #2333: the preview line under a rule's conditions. Nothing runs or moves. -->
+    <plurals name="rules_preview_count">
+        <item quantity="one">Matches %d message in Inbox</item>
+        <item quantity="other">Matches %d messages in Inbox</item>
+    </plurals>
+    <!-- #2333: for a rule for every account, the preview counts only this account's inbox; %2$s is the account. -->
+    <plurals name="rules_preview_count_account">
+        <item quantity="one">Matches %1$d message in Inbox of %2$s</item>
+        <item quantity="other">Matches %1$d messages in Inbox of %2$s</item>
+    </plurals>
+    <string name="rules_preview_none">No messages in Inbox match yet</string>
+    <string name="rules_preview_none_account">No messages in Inbox of %1$s match yet</string>
+    <string name="rules_preview_incomplete">Fill in the conditions to see what matches</string>
+    <string name="rules_preview_checking">Checking…</string>
+    <string name="rules_preview_unavailable">Couldn’t check which messages match</string>
+    <string name="rules_preview_show_all">Show all</string>
 </resources>

@@ -9,10 +9,14 @@ import app.mailcrane.core.MessageAction
 import app.mailcrane.core.MessageSummary
 import app.mailcrane.core.RuleActionInfo
 import app.mailcrane.core.RuleConditionInfo
+import app.mailcrane.core.RuleField
 import app.mailcrane.core.RuleInfo
 import app.mailcrane.core.RuleInput
 import app.mailcrane.core.RuleLocation
+import app.mailcrane.core.RulePreview
+import app.mailcrane.core.RulePreviewRow
 import app.mailcrane.core.RuleRunsOn
+import app.mailcrane.core.RuleValueSuggestion
 import app.mailcrane.core.RulesCore
 import app.mailcrane.core.RulesFailure
 import app.mailcrane.core.ServerRulesNotice
@@ -22,7 +26,9 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.test.UnconfinedTestDispatcher
+import kotlinx.coroutines.test.advanceTimeBy
 import kotlinx.coroutines.test.resetMain
+import kotlinx.coroutines.test.runCurrent
 import kotlinx.coroutines.test.runTest
 import kotlinx.coroutines.test.setMain
 import org.junit.After
@@ -48,6 +54,19 @@ private fun info(id: Long) =
         ),
     )
 
+private data class SuggestCall(
+    val accountId: Long?,
+    val field: RuleField,
+    val prefix: String,
+    val limit: Int,
+)
+
+private fun subjectDraft(text: String) =
+    RuleDraft(
+        conditions = listOf(ConditionDraft(ConditionKind.SUBJECT, text)),
+        actions = listOf(ActionDraft(ActionKind.MARK_READ)),
+    )
+
 /** Rule [id] as the editor opens it, unchanged. */
 private fun opened(id: Long) = RuleDraft.of(info(id))
 
@@ -68,12 +87,44 @@ private class FakeRules : RulesCore {
     /** Thrown by [saveRule], as the core refuses a move into a folder that can't take messages (#465). */
     var saveFailure: RulesFailure? = null
 
+    val saved = mutableListOf<RuleInput>()
+
     override suspend fun saveRule(
         id: Long?,
         rule: RuleInput,
     ): Long {
         saveFailure?.let { throw it }
+        saved += rule
         return 0L
+    }
+
+    /** What [suggestRuleValues] answers for a prefix, and the asks it got (#2333). */
+    var suggest: (String) -> List<RuleValueSuggestion> = { emptyList() }
+    val suggestAsks = mutableListOf<SuggestCall>()
+
+    override suspend fun suggestRuleValues(
+        accountId: Long?,
+        field: RuleField,
+        prefix: String,
+        limit: Int,
+    ): List<RuleValueSuggestion> {
+        suggestAsks += SuggestCall(accountId, field, prefix, limit)
+        return suggest(prefix)
+    }
+
+    /** What [previewRule] answers, or throws, and the asks it got (#2333). */
+    var previewAnswer = RulePreview(3u, listOf(RulePreviewRow(1, "Ann", "Hello", 0)))
+    var previewFailure: RulesFailure? = null
+    val previewAsks = mutableListOf<Triple<RuleInput, Long, Int>>()
+
+    override suspend fun previewRule(
+        rule: RuleInput,
+        folderId: Long,
+        limit: Int,
+    ): RulePreview {
+        previewAsks += Triple(rule, folderId, limit)
+        previewFailure?.let { throw it }
+        return previewAnswer
     }
 
     override suspend fun deleteRule(id: Long) = Unit
@@ -458,14 +509,14 @@ class RulesViewModelTest {
     @Test
     fun aNewRuleTheCoreFindsIncompleteKeepsItsEdits() =
         runTest {
-            // #502 self-review: the core's own check (its trim is wider than Kotlin's) is a generic failure, and
-            // the edits come back; a new rule can't have been deleted.
+            // #502 self-review: the core's own check is a generic failure, and the edits come back; a new rule can't
+            // have been deleted. (A name the core strips to nothing, such as U+0085, is caught here first now: #2350.)
             val core = FakeRules().apply { saveFailure = RulesFailure.Invalid() }
             val vm = RulesViewModel(core, FakeMailbox(), 7)
             vm.screenAttached(true)
             val draft =
                 RuleDraft(
-                    name = "\u0085",
+                    name = "Sale",
                     conditions = listOf(ConditionDraft(ConditionKind.SUBJECT, "sale")),
                     actions = listOf(ActionDraft(ActionKind.MARK_READ)),
                 )
@@ -601,4 +652,179 @@ class RulesViewModelTest {
                 ?.switchRequested,
         )
     }
+
+    @Test
+    fun thePreviewCountsOnceTypingStops() =
+        runTest {
+            // #2333: five edits inside the 400 ms debounce make one count, of the last draft, in the inbox.
+            val core = FakeRules()
+            val vm = RulesViewModel(core, FakeMailbox(), 7)
+            vm.screenAttached(true)
+            listOf("s", "sa", "sal", "sale", "sales").forEach {
+                vm.editorChanged(subjectDraft(it))
+                advanceTimeBy(100)
+            }
+            assertEquals(RulePreviewState.Checking, vm.preview.value)
+            assertTrue(core.previewAsks.isEmpty())
+            advanceTimeBy(PREVIEW_DEBOUNCE_MS + 1)
+            runCurrent()
+            assertEquals(1, core.previewAsks.size)
+            val (rule, folder, limit) = core.previewAsks.single()
+            assertEquals(listOf(RuleConditionInfo.Subject("sales")), rule.conditions)
+            assertEquals(10L, folder)
+            assertEquals(PREVIEW_ROWS, limit)
+            assertEquals(RulePreviewState.Ready(3, core.previewAnswer.sample, all = false), vm.preview.value)
+        }
+
+    @Test
+    fun anActionOnlyEditDoesntCountAgain() =
+        runTest {
+            val core = FakeRules()
+            val vm = RulesViewModel(core, FakeMailbox(), 7)
+            vm.screenAttached(true)
+            vm.editorChanged(subjectDraft("sale"))
+            advanceTimeBy(PREVIEW_DEBOUNCE_MS + 1)
+            runCurrent()
+            vm.editorChanged(subjectDraft("sale").copy(name = "Sales", actions = listOf(ActionDraft(ActionKind.FLAG))))
+            advanceTimeBy(PREVIEW_DEBOUNCE_MS * 3)
+            runCurrent()
+            assertEquals(1, core.previewAsks.size)
+            assertTrue(vm.preview.value is RulePreviewState.Ready)
+        }
+
+    @Test
+    fun showAllCountsAtOnceWithMoreRows() =
+        runTest {
+            val core = FakeRules()
+            val vm = RulesViewModel(core, FakeMailbox(), 7)
+            vm.screenAttached(true)
+            vm.editorChanged(subjectDraft("sale"))
+            advanceTimeBy(PREVIEW_DEBOUNCE_MS + 1)
+            runCurrent()
+            vm.showAllMatches()
+            runCurrent()
+            assertEquals(listOf(PREVIEW_ROWS, PREVIEW_ROWS_ALL), core.previewAsks.map { it.third })
+            assertEquals(true, (vm.preview.value as RulePreviewState.Ready).all)
+        }
+
+    @Test
+    fun anIncompleteOrFailedPreviewSaysSo() =
+        runTest {
+            val core = FakeRules()
+            val vm = RulesViewModel(core, FakeMailbox(), 7)
+            vm.screenAttached(true)
+            vm.editorChanged(subjectDraft(" "))
+            advanceTimeBy(PREVIEW_DEBOUNCE_MS + 1)
+            assertEquals(RulePreviewState.Incomplete, vm.preview.value)
+            assertTrue(core.previewAsks.isEmpty())
+            core.previewFailure = RulesFailure.Storage()
+            vm.editorChanged(subjectDraft("sale"))
+            advanceTimeBy(PREVIEW_DEBOUNCE_MS + 1)
+            runCurrent()
+            assertEquals(RulePreviewState.Unavailable, vm.preview.value)
+            core.previewFailure = RulesFailure.Invalid()
+            vm.editorChanged(subjectDraft("sales"))
+            advanceTimeBy(PREVIEW_DEBOUNCE_MS + 1)
+            runCurrent()
+            assertEquals(RulePreviewState.Incomplete, vm.preview.value)
+            // A closed editor has no line, and nothing counts later.
+            vm.editorChanged(null)
+            assertEquals(RulePreviewState.Hidden, vm.preview.value)
+        }
+
+    @Test
+    fun suggestionsFollowTheLastAsk() =
+        runTest {
+            // #2333: focus asks at once; typing waits 250 ms and only the newest ask's values show.
+            val core = FakeRules().apply { suggest = { p -> listOf(RuleValueSuggestion("$p@x.org", p, "", 2u)) } }
+            val vm = RulesViewModel(core, FakeMailbox(), 7)
+            vm.screenAttached(true)
+            vm.editorChanged(RuleDraft(conditions = listOf(ConditionDraft(ConditionKind.FROM, ""))))
+            vm.askSuggestions(0, ConditionKind.FROM, "")
+            runCurrent()
+            assertEquals(listOf(SuggestCall(7, RuleField.FROM, "", SUGGESTION_LIMIT)), core.suggestAsks)
+            vm.askSuggestions(0, ConditionKind.FROM, "a")
+            advanceTimeBy(100)
+            vm.askSuggestions(0, ConditionKind.FROM, "al ")
+            advanceTimeBy(SUGGEST_DEBOUNCE_MS + 1)
+            runCurrent()
+            assertEquals(listOf("", "al"), core.suggestAsks.map { it.prefix })
+            val shown = vm.suggestions.value
+            assertNotNull(shown)
+            assertEquals(0, shown!!.index)
+            assertEquals("al ", shown.prefix)
+            assertEquals(listOf("al@x.org"), shown.values.map { it.value })
+            // Older than takes no suggestions.
+            vm.askSuggestions(1, ConditionKind.OLDER_THAN, "3")
+            runCurrent()
+            assertNull(vm.suggestions.value)
+        }
+
+    @Test
+    fun aRuleForEveryAccountSuggestsFromEveryAccount() =
+        runTest {
+            val core = FakeRules()
+            val vm = RulesViewModel(core, FakeMailbox(), 7)
+            vm.editorChanged(RuleDraft(thisAccountOnly = false))
+            vm.askSuggestions(0, ConditionKind.TO_CC, "")
+            runCurrent()
+            assertEquals(listOf(SuggestCall(null, RuleField.TO_OR_CC, "", SUGGESTION_LIMIT)), core.suggestAsks)
+        }
+
+    @Test
+    fun aBlankNameSavesUnderTheMadeUpName() =
+        runTest {
+            val core = FakeRules()
+            val vm = RulesViewModel(core, FakeMailbox(), 7)
+            vm.screenAttached(true)
+            assertEquals(true, vm.save(subjectDraft("sale"), "Subject “sale” → Mark read"))
+            assertEquals(true, vm.save(subjectDraft("sale").copy(name = "Mine"), "Subject “sale” → Mark read"))
+            assertEquals(listOf("Subject “sale” → Mark read", "Mine"), core.saved.map { it.name })
+            // With neither, it stays in the editor.
+            assertEquals(false, vm.save(subjectDraft("sale")))
+        }
+
+    @Test
+    fun aNameOfOnlyInvisibleCharactersSavesUnderTheMadeUpName() =
+        runTest {
+            // Review on #2350: the core strips U+200B and the like from a name and refuses what's left empty, so such
+            // a name is blank here too.
+            val core = FakeRules()
+            val vm = RulesViewModel(core, FakeMailbox(), 7)
+            vm.screenAttached(true)
+            val invisible = subjectDraft("sale").copy(name = " \u200B\u2060\uFEFF ")
+            assertEquals(true, vm.save(invisible, "Subject “sale” → Mark read"))
+            assertEquals(listOf("Subject “sale” → Mark read"), core.saved.map { it.name })
+            assertEquals(false, vm.save(invisible))
+        }
+
+    @Test
+    fun removingAConditionDropsItsSuggestions() =
+        runTest {
+            // #2333 self-review: suggestions go with their condition's place, so a removal must not leave them
+            // under the condition that moved up.
+            val core = FakeRules().apply { suggest = { p -> listOf(RuleValueSuggestion("$p@x.org", p, "", 1u)) } }
+            val vm = RulesViewModel(core, FakeMailbox(), 7)
+            val two = RuleDraft(conditions = listOf(ConditionDraft(ConditionKind.FROM, "ali"), ConditionDraft()))
+            vm.editorChanged(two)
+            vm.askSuggestions(0, ConditionKind.FROM, "ali")
+            advanceTimeBy(SUGGEST_DEBOUNCE_MS + 1)
+            runCurrent()
+            assertNotNull(vm.suggestions.value)
+            vm.editorChanged(two.copy(conditions = two.conditions.drop(1)))
+            assertNull(vm.suggestions.value)
+            // A change of kind at the asking condition drops them too; typing doesn't.
+            vm.editorChanged(two)
+            vm.askSuggestions(0, ConditionKind.FROM, "ali")
+            advanceTimeBy(SUGGEST_DEBOUNCE_MS + 1)
+            runCurrent()
+            vm.editorChanged(
+                two.copy(conditions = listOf(ConditionDraft(ConditionKind.FROM, "alic"), ConditionDraft())),
+            )
+            assertNotNull(vm.suggestions.value)
+            vm.editorChanged(
+                two.copy(conditions = listOf(ConditionDraft(ConditionKind.SUBJECT, "alic"), ConditionDraft())),
+            )
+            assertNull(vm.suggestions.value)
+        }
 }
