@@ -614,12 +614,17 @@ fn design(ctx: &Ctx) -> Result<Outcome, Error> {
     // The release tooling's and CI scripts' tests run here too: this is CI's Python step. They
     // are found by glob, so a new test file can't be left out (#2289).
     let found = python_test_files(&ctx.root);
-    if found.is_empty() {
-        return Ok(Outcome::Failed(
-            "no scripts/test_*.py or scripts/ci/test_*.py found, so no script is tested".into(),
-        ));
+    // A moved or unreadable folder must not hide its tests: each one needs at least one file.
+    for prefix_dir in ["scripts/test_", "scripts/ci/test_"] {
+        if !found.iter().any(|f| f.starts_with(prefix_dir)) {
+            return Ok(Outcome::Failed(format!(
+                "no {prefix_dir}*.py found, so those scripts are not tested"
+            )));
+        }
     }
     println!("python tests ({}): {}", found.len(), found.join(" "));
+    // File paths: unittest imports them as namespace-package modules, so neither folder may get
+    // an `__init__.py`, and a test file name must be a valid module name.
     let mut args: Vec<&str> = [prefix, &["-m", "unittest"]].concat();
     args.extend(found.iter().map(String::as_str));
     let ok = run(&ctx.root, python, &args)?;
