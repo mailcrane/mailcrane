@@ -611,29 +611,47 @@ fn design(ctx: &Ctx) -> Result<Outcome, Error> {
             "`python -m unittest design/test_gen_theme.py` failed".into(),
         ));
     }
-    // The release tooling's tests run here too: this is CI's Python step.
-    let scripts: Vec<&str> = [
-        prefix,
-        &[
-            "-m",
-            "unittest",
-            "scripts/test_release_notes.py",
-            "scripts/test_prune_test_builds.py",
-            "scripts/test_check_migrations.py",
-            "scripts/test_pr_checks.py",
-            "scripts/test_release_tag_check.py",
-            "scripts/test_sync_roadmap.py",
-            "scripts/test_roadmap_to_issues.py",
-        ],
-    ]
-    .concat();
-    let ok = run(&ctx.root, python, &scripts)?;
+    // The release tooling's and CI scripts' tests run here too: this is CI's Python step. They
+    // are found by glob, so a new test file can't be left out (#2289).
+    let found = python_test_files(&ctx.root);
+    // A moved or unreadable folder must not hide its tests: each one needs at least one file.
+    for prefix_dir in ["scripts/test_", "scripts/ci/test_"] {
+        if !found.iter().any(|f| f.starts_with(prefix_dir)) {
+            return Ok(Outcome::Failed(format!(
+                "no {prefix_dir}*.py found, so those scripts are not tested"
+            )));
+        }
+    }
+    println!("python tests ({}): {}", found.len(), found.join(" "));
+    // File paths: unittest imports them as namespace-package modules, so neither folder may get
+    // an `__init__.py`, and a test file name must be a valid module name.
+    let mut args: Vec<&str> = [prefix, &["-m", "unittest"]].concat();
+    args.extend(found.iter().map(String::as_str));
+    let ok = run(&ctx.root, python, &args)?;
     Ok(outcome(
         ok,
-        "python -m unittest scripts/test_release_notes.py scripts/test_prune_test_builds.py \
-         scripts/test_check_migrations.py scripts/test_pr_checks.py scripts/test_release_tag_check.py \
-         scripts/test_sync_roadmap.py scripts/test_roadmap_to_issues.py",
+        "python -m unittest scripts/test_*.py scripts/ci/test_*.py",
     ))
+}
+
+/// The Python test files of the two script folders, as `/`-separated paths below `root`,
+/// sorted. Only these two depths count; a symlink or a directory called `test_x.py` doesn't.
+fn python_test_files(root: &Path) -> Vec<String> {
+    let mut found = Vec::new();
+    for dir in ["scripts", "scripts/ci"] {
+        let Ok(entries) = std::fs::read_dir(root.join(dir)) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let name = entry.file_name().to_string_lossy().into_owned();
+            let is_file = entry.file_type().map(|t| t.is_file()).unwrap_or(false);
+            if is_file && name.starts_with("test_") && name.ends_with(".py") {
+                found.push(format!("{dir}/{name}"));
+            }
+        }
+    }
+    found.sort();
+    found
 }
 
 fn fmt(ctx: &Ctx) -> Result<Outcome, Error> {
@@ -1525,6 +1543,33 @@ mod tests {
              debug-fixtures = [\"mailcrane-core/fixtures\"]\n"
                 .to_string(),
         )
+    }
+
+    /// #2289: the Python tests of `scripts/` and `scripts/ci/` are found by glob.
+    #[test]
+    fn python_tests_are_found_in_the_two_script_folders() {
+        let root = std::env::temp_dir().join(format!("xtask-pytests-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let ci = root.join("scripts/ci");
+        std::fs::create_dir_all(ci.join("__pycache__")).unwrap();
+        std::fs::create_dir_all(root.join("scripts/deeper")).unwrap();
+        std::fs::create_dir_all(root.join("scripts/test_dir.py")).unwrap();
+        for f in [
+            "scripts/test_a.py",
+            "scripts/ci/test_b.py",
+            "scripts/ci/helper.py",
+            "scripts/test_notes.txt",
+            "scripts/deeper/test_c.py",
+            "scripts/ci/__pycache__/test_d.py",
+        ] {
+            std::fs::write(root.join(f), "").unwrap();
+        }
+        assert_eq!(
+            python_test_files(&root),
+            ["scripts/ci/test_b.py", "scripts/test_a.py"]
+        );
+        std::fs::remove_dir_all(&root).unwrap();
+        assert!(python_test_files(&root).is_empty(), "no folder: no files");
     }
 
     /// #1541: with cargo-nextest the same arguments go to `nextest run`; without it, to
