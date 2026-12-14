@@ -7,6 +7,7 @@ import androidx.compose.ui.platform.testTag
 import app.mailcrane.core.MessageSummary
 import app.mailcrane.core.Priority
 import app.mailcrane.core.ThreadSummary
+import app.mailcrane.ui.text.visibleName
 import java.time.ZonedDateTime
 import java.util.Locale
 
@@ -18,7 +19,13 @@ internal fun threadAsSummary(
     MessageSummary(
         priority = newest?.priority ?: Priority.NORMAL,
         id = thread.newestMessageId,
-        fromName = thread.participants.joinToString(", "),
+        // A participant with nothing visible in their name is left out, rather than showing as an empty slot between
+        // commas; with none left, the row shows the newest sender's address (#2288).
+        fromName =
+            thread.participants
+                .map(::visibleName)
+                .filter { it.isNotEmpty() }
+                .joinToString(", "),
         fromAddr = newest?.fromAddr.orEmpty(),
         subject = thread.subject,
         snippet = newest?.snippet.orEmpty(),
