@@ -228,6 +228,21 @@ class AfterMoveTest {
     }
 
     @Test
+    fun fromASearchHitJAndKDoNothingWhileTheResultsAreShown() {
+        // #2307: hit 3 is also in the folder list, but the results are on screen. J/K used to open the folder's 4 or
+        // 2, which the results may not show, and the results pane then marked nothing.
+        val hit = StepPosition(3, 3, OpenedFrom.SEARCH, openThreadId = null, folderId = 1, searchShown = true)
+        assertNull(stepTarget(hit, null, null, folder, thread, 1))
+        assertNull(stepTarget(hit, null, null, folder, thread, -1))
+        // After a followed move too: the copy shown is in the list, and still nothing opens.
+        assertNull(stepTarget(hit.copy(shown = 4), null, null, folder, thread, 1))
+        // A hit the list doesn't show: nothing, as before.
+        assertNull(stepTarget(hit.copy(shown = 12, opened = 12), null, null, folder, thread, 1))
+        // Search closed since, the hit still open beside the list: from its row, as before.
+        assertEquals(Step(4, OpenedFrom.LIST), stepTarget(hit.copy(searchShown = false), null, null, folder, thread, 1))
+    }
+
+    @Test
     fun fromAConversationWithNoOriginYetJAndKStillStayInIt() {
         // No folder selected when it opened, so no origin: the open conversation still decides, never a folder row.
         val position = StepPosition(12, 12, OpenedFrom.THREAD, openThreadId = 9, folderId = null)

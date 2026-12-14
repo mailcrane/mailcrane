@@ -105,8 +105,10 @@ data class Step(
  * with the message and its remembered [neighbours] gone from it, nothing opens, never a folder row. Opened
  * from the folder list, or from a conversation closed since (side by side, the message stays open after its
  * conversation closes), through [listOrder] as before; the [neighbours] stand in there only when they are
- * from that folder's list. Opened from search, the results aren't at hand: J/K step through [listOrder] only
- * from a hit that list shows, and otherwise do nothing (they used to open the folder's first message).
+ * from that folder's list. Opened from search, the results aren't at hand: while they are shown, J/K do
+ * nothing, as a step through [listOrder] could open a message the results don't show and that they then can't
+ * mark (#2307); once search has closed, they step through [listOrder] only from a hit that list shows, and
+ * otherwise do nothing (they used to open the folder's first message).
  */
 fun stepTarget(
     position: StepPosition,
@@ -127,6 +129,7 @@ fun stepTarget(
             ?.let { Step(it, OpenedFrom.THREAD) }
     }
     if (opened != null && from == OpenedFrom.SEARCH) {
+        if (position.searchShown) return null
         return messageAtStep(listOrder, shown, opened, delta, null, firstWhenLost = false)
             ?.let { Step(it, OpenedFrom.LIST) }
     }
@@ -156,7 +159,8 @@ suspend fun openThreadStep(
 
 /**
  * The screen as J/K finds it (#1317): the message shown (the copy, after a followed move), the one opened and
- * where from, the conversation open now and the folder shown.
+ * where from, the conversation open now, the folder shown, and whether the search results are (#2307: beside
+ * the message, or under it in one pane, where Back returns to them).
  */
 data class StepPosition(
     val shown: Long?,
@@ -164,6 +168,7 @@ data class StepPosition(
     val from: OpenedFrom,
     val openThreadId: Long?,
     val folderId: Long?,
+    val searchShown: Boolean = false,
 )
 
 /**

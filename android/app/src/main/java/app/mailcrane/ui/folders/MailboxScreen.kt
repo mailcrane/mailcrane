@@ -344,7 +344,14 @@ fun MailboxScreen(
                 val pending = pendingStep
                 val position =
                     if (pending == null) {
-                        StepPosition(shownId, messageId, openedFrom, openThread?.first, state.selectedFolderId)
+                        StepPosition(
+                            shownId,
+                            messageId,
+                            openedFrom,
+                            openThread?.first,
+                            state.selectedFolderId,
+                            searchShown = showSearch,
+                        )
                     } else {
                         StepPosition(
                             pending.messageId,
@@ -352,6 +359,7 @@ fun MailboxScreen(
                             pending.from,
                             openThread?.first,
                             state.selectedFolderId,
+                            searchShown = showSearch,
                         )
                     }
                 val stepOrigin = origin.takeIf { pending == null }
