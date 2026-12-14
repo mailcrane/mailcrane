@@ -467,8 +467,10 @@ function Item([int] $N, [string] $Seat, [string] $Status) {
     if ($Status) { $vals += @{ name = $Status; field = @{ name = 'Status' } } }
     @{ content = @{ __typename = 'Issue'; number = $N; state = 'OPEN' }; fieldValues = @{ nodes = $vals } }
 }
-function Ready([int] $N, [string[]] $Labels, [string] $Body = '', [string] $Title = "issue $N", [bool] $Assigned = $false) {
-    @{ number = $N; title = $Title; body = $Body; createdAt = '2026-11-01T00:00:00Z'
+# An issue without a sev label would be unrated (#1844, never suggested), so $Sev adds one; '' leaves it unrated.
+function Ready([int] $N, [string[]] $Labels, [string] $Body = '', [string] $Title = "issue $N", [bool] $Assigned = $false, [string] $Sev = 'sev:2', [string] $Created = '2026-11-01T00:00:00Z', $Milestone = $null) {
+    if ($Sev) { $Labels = @($Labels) + $Sev }
+    @{ number = $N; title = $Title; body = $Body; createdAt = $Created; milestone = $Milestone
         assignees = @{ nodes = @(if ($Assigned) { @{ login = 'someone' } }) }
         labels = @{ nodes = @($Labels | ForEach-Object { @{ name = $_ } }) } }
 }
@@ -509,6 +511,27 @@ function SeatRow([string] $S) { $seatRows | Where-Object { $_.Seat -eq $S } }
 Check (-not (SeatRow 'qa')) 'a seat with an item in QA is not idle'
 Check ((SeatRow 'dev1').Next -match '^#102 ') "idle dev1 gets the oldest free, unblocked issue in its lanes (got '$((SeatRow 'dev1').Next)')"
 Check ((SeatRow 'lead').Next -match '^#104 ' -and (SeatRow 'lead').Why -match "lane 'fleet scripts and docs'; skipped #103 overlaps #620 \(docs/fleet.md\)") "the lead takes the docs lane and skips the issue that overlaps an open fleet PR, naming it (got '$((SeatRow 'lead').Why)')"
+# #1844: seats pick by sev, then milestone, then age; sev 4-5 and unrated are never suggested. A sev:1 non-bug
+# outranks an older sev:3 bug in the same lane.
+$sevSeat = [pscustomobject]@{ data = [pscustomobject]@{ repository = [pscustomobject]@{
+            pullRequests = [pscustomobject]@{ nodes = @() }
+            readyIssues = [pscustomobject]@{ nodes = @(
+                    (Ready 201 @('agent-ready', 'area:android', 'bug') -Sev 'sev:3' -Created '2026-10-01T00:00:00Z'),
+                    (Ready 202 @('agent-ready', 'area:android') -Sev 'sev:5' -Created '2026-10-02T00:00:00Z'),
+                    (Ready 203 @('agent-ready', 'area:android') -Sev '' -Created '2026-10-03T00:00:00Z'),
+                    (Ready 204 @('agent-ready', 'area:android') -Sev 'sev:2' -Created '2026-11-05T00:00:00Z'),
+                    (Ready 205 @('agent-ready', 'area:android') -Sev 'sev:1' -Created '2026-11-06T00:00:00Z' -Milestone @{ number = 9 }),
+                    (Ready 206 @('agent-ready', 'area:android') -Sev 'sev:1' -Created '2026-11-07T00:00:00Z' -Milestone @{ number = 3 })) }
+            }
+        organization = [pscustomobject]@{ projectV2 = [pscustomobject]@{ items = [pscustomobject]@{ nodes = @() } } } } } |
+    ConvertTo-Json -Depth 20 | ConvertFrom-Json
+$sevSeatRows = Get-SeatRows $sevSeat
+$sevSeatRow = $sevSeatRows | Where-Object { $_.Seat -eq 'dev1' }
+Check ($sevSeatRow.Next -match '^#206 ' -and $sevSeatRow.Why -match 'sev:1') "sev: dev1's Next is the sev:1 issue with the lowest milestone, and Why names the sev (got '$($sevSeatRow.Next) / $($sevSeatRow.Why)')"
+$sevSeat.data.repository.readyIssues.nodes = @($sevSeat.data.repository.readyIssues.nodes | Where-Object { $_.number -in 202, 203 })
+$sevSeatRows = Get-SeatRows $sevSeat
+Check (($sevSeatRows | Where-Object { $_.Seat -eq 'dev1' }).Next -eq '-') 'sev: a sev 4-5 or unrated issue is never a Next'
+
 # #1234: only dev1, lead and qa are judged by default; dev2, dev3 and docs only while they run.
 $seatNames = @($seatRows | ForEach-Object { $_.Seat })
 Check (@($seatNames | Where-Object { $_ -notin 'dev1', 'lead', 'qa' }).Count -eq 0) "idle suggestions name only dev1, lead and qa (got '$($seatNames -join ',')')"
@@ -851,10 +874,12 @@ try {
 # #1076: issues and board tasks the lifecycle dropped.
 $lifeNow = [datetime]'2026-11-29T20:00:00Z'
 $fleet = 'level-98'
-function Life-Issue([int] $N, [string[]] $Labels = @(), [object[]] $Comments = @(), [string] $Created = '2026-11-29T08:00:00Z', [string] $LabelledAt = '', [string[]] $Assignees = @()) {
+function Life-Issue([int] $N, [string[]] $Labels = @(), [object[]] $Comments = @(), [string] $Created = '2026-11-29T08:00:00Z', [string] $LabelledAt = '', [string[]] $Assignees = @(), [string] $Sev = 'sev:2', $Milestone = $null) {
+    # An agent-ready issue gets a sev label unless $Sev is '' (#1844: unrated ones are reported, not listed).
+    if ($Sev -and $Labels -contains 'agent-ready') { $Labels = @($Labels) + $Sev }
     $events = @()
     if ($LabelledAt) { $events += @{ createdAt = $LabelledAt; label = @{ name = 'agent-ready' } } }
-    @{ number = $N; title = "Issue $N"; body = ''; createdAt = $Created
+    @{ number = $N; title = "Issue $N"; body = ''; createdAt = $Created; milestone = $Milestone
         labels = @{ nodes = @($Labels | ForEach-Object { @{ name = $_ } }) }
         comments = @{ nodes = $Comments }
         timelineItems = @{ nodes = $events }
@@ -905,7 +930,7 @@ function Life-Data([bool] $Board = $true) {
                         (Life-Issue 714 -Labels @('agent-ready', 'duplicate') -LabelledAt '2026-11-29T08:00:00Z'),
                         # Labelled 5 h ago (the issue is older): not yet.
                         (Life-Issue 705 -Labels @('agent-ready') -Created '2026-11-20T08:00:00Z' -LabelledAt '2026-11-29T15:00:00Z'),
-                        # A bug, ready only 7 h: still listed before the older non-bugs.
+                        # A bug, ready only 7 h, same sev: no longer ahead of the older non-bugs (#1844).
                         (Life-Issue 706 -Labels @('agent-ready', 'bug') -LabelledAt '2026-11-29T13:00:00Z'),
                         # Pipeline work: marked.
                         (Life-Issue 707 -Labels @('agent-ready', 'area:ci') -LabelledAt '2026-11-29T10:00:00Z')) }
@@ -925,10 +950,59 @@ function Life-Data([bool] $Board = $true) {
 }
 $life = @(Get-LifecycleRows (Life-Data) $lifeNow $fleet)
 $lifeFlags = ($life | ForEach-Object { "$($_.Issue):$($_.Flag)" }) -join ','
-Check ($lifeFlags -eq '801:SPECCED-UNLABELLED,802:SPECCED-UNLABELLED,706:READY-UNDISPATCHED,707:READY-UNDISPATCHED,701:READY-UNDISPATCHED,650:STALE-TASK,960:STALE-TASK') "the lifecycle rows, bugs first, then the oldest (got '$lifeFlags')"
+Check ($lifeFlags -eq '801:SPECCED-UNLABELLED,802:SPECCED-UNLABELLED,707:READY-UNDISPATCHED,701:READY-UNDISPATCHED,706:READY-UNDISPATCHED,650:STALE-TASK,960:STALE-TASK') "the lifecycle rows, same sev: the oldest first, a bug gets no priority (got '$lifeFlags')"
 Check (($life | Where-Object { $_.Issue -eq 801 }).Detail -match 'label-ready\.ps1 801') 'an unlabelled spec names the command that labels it'
 Check (($life | Where-Object { $_.Issue -eq 707 }).Detail -match 'pipeline lane') 'pipeline work is marked'
 Check (($life | Where-Object { $_.Issue -eq 960 }).Detail -match 'PR merged') 'a stale task says its PR merged'
+# #1844: sev order. #901 sev:2 no milestone, #902 sev:1 milestone 2, #903 sev:3 bug, #904 sev:5, #905 unrated,
+# #906 sev:1 milestone 1 and newer than #902. Expected, written by hand: 906, 902 (sev 1, milestone), 901 (sev 2),
+# 903 (sev 3, though a bug); #904 counted as held; #905 UNRATED.
+function Sev-Data($Extra = @()) {
+    $d = Life-Data
+    $d.data.repository.readyIssues = [pscustomobject]@{ nodes = @(
+            (Life-Issue 901 -Labels @('agent-ready') -Sev 'sev:2' -Created '2026-11-01T00:00:00Z' -LabelledAt '2026-11-01T00:00:00Z'),
+            (Life-Issue 902 -Labels @('agent-ready') -Sev 'sev:1' -Milestone @{ number = 2; title = 'v10' } -Created '2026-11-02T00:00:00Z' -LabelledAt '2026-11-02T00:00:00Z'),
+            (Life-Issue 903 -Labels @('agent-ready', 'bug') -Sev 'sev:3' -Created '2026-10-01T00:00:00Z' -LabelledAt '2026-10-01T00:00:00Z'),
+            (Life-Issue 904 -Labels @('agent-ready') -Sev 'sev:5' -Created '2026-10-02T00:00:00Z' -LabelledAt '2026-10-02T00:00:00Z'),
+            (Life-Issue 905 -Labels @('agent-ready') -Sev '' -Created '2026-10-03T00:00:00Z' -LabelledAt '2026-10-03T00:00:00Z'),
+            (Life-Issue 906 -Labels @('agent-ready') -Sev 'sev:1' -Milestone @{ number = 1; title = 'v2' } -Created '2026-11-20T00:00:00Z' -LabelledAt '2026-11-20T00:00:00Z')) + @($Extra) }
+    $d | ConvertTo-Json -Depth 20 | ConvertFrom-Json
+}
+$sevRows = @(Get-LifecycleRows (Sev-Data) $lifeNow $fleet)
+$sevOrder = ($sevRows | Where-Object { $_.Flag -eq 'READY-UNDISPATCHED' } | ForEach-Object { $_.Issue }) -join ','
+Check ($sevOrder -eq '906,902,901,903') "sev: READY-UNDISPATCHED orders by sev, then milestone number (not title), then age; sev 4-5 and unrated are left out (got '$sevOrder')"
+$heldRow = @($sevRows | Where-Object { $_.Flag -eq 'READY-HELD-SEV' })
+Check ($heldRow.Count -eq 1 -and $heldRow[0].Detail -match '^1 more agent-ready issues are sev 4-5' -and $heldRow[0].Issue -eq 904) "sev: one line counts the sev 4-5 issues held back (got '$($heldRow.Detail)')"
+$unratedRows = @($sevRows | Where-Object { $_.Flag -eq 'UNRATED' })
+Check ($unratedRows.Count -eq 1 -and $unratedRows[0].Issue -eq 905 -and $unratedRows[0].Detail -match 'the lead rates it') 'sev: an agent-ready issue with no sev label gets an UNRATED row'
+Check (-not ($sevRows | Where-Object { $_.Flag -eq 'READY-UNDISPATCHED' -and $_.Issue -in 904, 905 })) 'sev: sev 4-5 and unrated issues are never listed as ready'
+Check (-not (@(Get-LifecycleRows (Life-Data) $lifeNow $fleet) | Where-Object { $_.Flag -eq 'READY-HELD-SEV' })) 'sev: a count of 0 prints no held line'
+# All ready issues sev 4-5: an empty table plus the count line.
+$allHeld = Life-Data
+$allHeld.data.repository.readyIssues = [pscustomobject]@{ nodes = @(
+        (Life-Issue 951 -Labels @('agent-ready') -Sev 'sev:4' -LabelledAt '2026-11-01T00:00:00Z'),
+        (Life-Issue 952 -Labels @('agent-ready') -Sev 'sev:5' -LabelledAt '2026-11-01T00:00:00Z')) }
+$allHeldRows = @(Get-LifecycleRows $allHeld $lifeNow $fleet | Where-Object { $_.Flag -like 'READY-*' })
+Check ($allHeldRows.Count -eq 1 -and $allHeldRows[0].Flag -eq 'READY-HELD-SEV' -and $allHeldRows[0].Detail -match '^2 more') 'sev: all ready issues sev 4-5 gives no ready rows and a count of 2'
+# A list still cut off after the last page says so.
+$cutData = Sev-Data
+$cutData.data.repository.readyIssues | Add-Member -NotePropertyName pageInfo -NotePropertyValue ([pscustomobject]@{ hasNextPage = $true; endCursor = 'x' })
+Check (@(Get-LifecycleRows $cutData $lifeNow $fleet | Where-Object { $_.Flag -eq 'READY-TRUNCATED' })[0].Detail -match 'cut off') 'sev: a ready list that is cut off says so in its own row'
+# Get-Sev's tricky inputs.
+Check ((Get-Sev @('sev:3', 'sev:1', 'bug')) -eq 1) 'sev: two sev labels take the lowest number'
+Check ((Get-Sev @('Sev:2')) -eq 2) 'sev: the label matches case-insensitively'
+Check ($null -eq (Get-Sev @('sev:10', 'sev:6', 'severity:2', 'sev:'))) 'sev: sev:10, sev:6 and severity:2 are not sev labels'
+# A held agent-ready issue is skipped before any sev logic.
+$heldIssue = Life-Data
+$heldIssue.data.repository.readyIssues = [pscustomobject]@{ nodes = @((Life-Issue 961 -Labels @('agent-ready', 'needs-human') -Sev '' -LabelledAt '2026-11-01T00:00:00Z')) }
+Check (@(Get-LifecycleRows $heldIssue $lifeNow $fleet | Where-Object { $_.Flag -in 'UNRATED', 'READY-HELD-SEV' }).Count -eq 0) 'sev: a held issue (needs-human) is neither unrated nor counted'
+# Pages: Merge-ReadyPages follows the cursor and keeps the last page's pageInfo.
+$readyPaged = [pscustomobject]@{ data = [pscustomobject]@{ repository = [pscustomobject]@{ readyIssues = [pscustomobject]@{
+                pageInfo = [pscustomobject]@{ hasNextPage = $true; endCursor = 'c1' }; nodes = @([pscustomobject]@{ number = 1 }) } } } }
+$readyAsked = [System.Collections.Generic.List[string]]::new()
+Merge-ReadyPages $readyPaged { param($After) $readyAsked.Add($After); [pscustomobject]@{ pageInfo = [pscustomobject]@{ hasNextPage = $false; endCursor = '' }; nodes = @([pscustomobject]@{ number = 2 }) } }
+Check (($readyPaged.data.repository.readyIssues.nodes | ForEach-Object { $_.number }) -join ',' -eq '1,2' -and $readyAsked.Count -eq 1 -and $readyAsked[0] -eq 'c1' -and -not $readyPaged.data.repository.readyIssues.pageInfo.hasNextPage) 'sev: further pages of ready issues are merged by cursor'
+
 # Without the board (-NoBoard), only the spec rows: the others would be wrong.
 $lifeNoBoard = (@(Get-LifecycleRows (Life-Data $false) $lifeNow $fleet) | ForEach-Object { "$($_.Issue):$($_.Flag)" }) -join ','
 Check ($lifeNoBoard -eq '801:SPECCED-UNLABELLED,802:SPECCED-UNLABELLED') "-NoBoard reports only the spec rows (got '$lifeNoBoard')"

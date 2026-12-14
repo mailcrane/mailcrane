@@ -41,8 +41,8 @@ Two more tables (#738): IDLE SEATS, the seats with nothing on GitHub showing the
 #929): no board item In progress or In review (QA: in QA), no push to one of their PRs in the last 20
 minutes, and no open PR waiting on them. A PR's seat is its board item's Seat field. Each idle row says
 why (the last push, if any), and SEATS AT WORK prints each busy seat's evidence. Each idle seat comes
-with the oldest agent-ready issue in its lane (the $Lanes table) that's free, unblocked and
-touches no open fleet PR's files. The table judges dev1, lead and qa, the seats with lanes (#1234), plus
+with the highest-severity agent-ready issue in its lane (the $Lanes table) that's free, unblocked and
+touches no open fleet PR's files: sev:1 first, then the lowest milestone, then the oldest (#1844); sev 4-5 and unrated issues are never suggested. The table judges dev1, lead and qa, the seats with lanes (#1234), plus
 dev2, dev3 or docs only while one runs as a seat of its own; those get no suggestion. And DECISIONS, every item labelled needs-lead with its age and the
 seat that asked, flagged DECISION-STALE over 15 minutes with the alert line to post (rule 98).
 
@@ -55,7 +55,7 @@ Three more issue flags (#1076), from the lifecycle audit: SPECCED-UNLABELLED (an
 comment over 2 hours old, by the `<!-- mailcrane:spec -->` marker or a comment opening with
 `**mailbot.spec: spec`, but no agent-ready label; the row names `label-ready.ps1`), READY-UNDISPATCHED
 (agent-ready over 6 hours, by the label's event, with no open PR naming it and no board item In progress or
-In review; bugs first, pipeline items marked) and STALE-TASK (a board item not Done whose issue is closed
+In review; sev 1-3 only, ordered by sev, lowest milestone, oldest, pipeline items marked; sev 4-5 issues are counted on one READY-HELD-SEV row and unrated ones get an UNRATED row, #1844) and STALE-TASK (a board item not Done whose issue is closed
 or whose PR merged).
 
 MIGRATION CLASH (#992, rule 126): the store applies its migrations in order under PRAGMA user_version,
@@ -295,10 +295,7 @@ query($o: String!, $n: String!, $sq: String!) {
     # The store's migrations on main, for MIGRATION CLASH (#992, rule 126).
     mainMigrations: object(expression: "main:core/crates/mailcrane-store/migrations") { ... on Tree { entries { name } } }
     readyIssues: issues(states: OPEN, labels: ["agent-ready"], first: 100, orderBy: {field: CREATED_AT, direction: ASC}) {
-      nodes {
-        number title body createdAt assignees(first: 5) { nodes { login } } labels(first: 30) { nodes { name } }
-        timelineItems(last: 20, itemTypes: [LABELED_EVENT]) { nodes { ... on LabeledEvent { createdAt label { name } } } }
-      }
+__READY__
     }
     leadIssues: issues(states: OPEN, labels: ["needs-lead"], first: 50) {
       nodes { number title timelineItems(last: 20, itemTypes: [LABELED_EVENT]) { nodes { ... on LabeledEvent { createdAt label { name } } } } }
@@ -310,6 +307,18 @@ query($o: String!, $n: String!, $sq: String!) {
 __BOARD__
 }
 '@
+
+# The agent-ready issues, a page at a time (#1844): ordering is by sev, so a newer sev 1-3 issue must not
+# be cut off past the first 100. Merge-ReadyPages follows endCursor.
+$readyFields = @'
+      pageInfo { hasNextPage endCursor }
+      nodes {
+        number title body createdAt milestone { number title } assignees(first: 5) { nodes { login } } labels(first: 30) { nodes { name } }
+        timelineItems(last: 20, itemTypes: [LABELED_EVENT]) { nodes { ... on LabeledEvent { createdAt label { name } } } }
+      }
+'@
+$query = $query.Replace('__READY__', $readyFields)
+$readyPageQuery = "query(`$o: String!, `$n: String!, `$after: String!) {`n  repository(owner: `$o, name: `$n) {`n    readyIssues: issues(states: OPEN, labels: [`"agent-ready`"], first: 100, after: `$after, orderBy: {field: CREATED_AT, direction: ASC}) {`n$readyFields`n    }`n  }`n}"
 
 # The board's items, a page at a time: it holds more than 100 (181 on 29 Nov), and items past the first
 # page were reported as "not on the board" and their Seat and Status were missed. Merge-BoardPages
@@ -369,6 +378,39 @@ function Merge-BoardPages($Data, [scriptblock] $FetchPage, [int] $MaxPages = 19)
         $page = $next.pageInfo
     }
     $items.nodes = $all
+}
+
+# Appends the agent-ready issues' further pages to $Data's readyIssues, like Merge-BoardPages. $FetchPage
+# takes a cursor and returns that page's `readyIssues` object (pageInfo and nodes), or $null. The last
+# page's pageInfo stays on readyIssues, so a list still cut off ($MaxPages reached, a page unreadable) shows.
+function Merge-ReadyPages($Data, [scriptblock] $FetchPage, [int] $MaxPages = 9) {
+    $ready = $Data.data.repository.readyIssues
+    if (-not $ready) { return }
+    $all = @($ready.nodes)
+    $page = $ready.pageInfo
+    for ($i = 0; $i -lt $MaxPages -and $page -and $page.hasNextPage -and $page.endCursor; $i++) {
+        $next = & $FetchPage "$($page.endCursor)"
+        if (-not $next) { break }
+        $all += @($next.nodes)
+        $page = $next.pageInfo
+    }
+    $ready.nodes = $all
+    if ($ready.PSObject.Properties['pageInfo']) { $ready.pageInfo = $page }
+}
+
+# The severity of an issue from its labels (#1844): 1-5 from exactly `sev:1`..`sev:5` (case-insensitive;
+# `sev:6`, `sev:10` and `severity:2` don't count), the lowest when there are several, $null when unrated.
+# A label is a hint for the lead's dispatch, not authority: nothing here dispatches.
+function Get-Sev($Labels) {
+    $found = @(foreach ($l in @($Labels)) { if ("$l" -match '^(?i)sev:([1-5])$') { [int]$Matches[1] } })
+    if ($found.Count -eq 0) { return $null }
+    return ($found | Measure-Object -Minimum).Minimum
+}
+
+# The milestone's number, for sorting (a title like "v10" doesn't sort as text); an issue without one sorts last.
+function Get-MilestoneNumber($Issue) {
+    if ($Issue.milestone -and $Issue.milestone.number) { return [int]$Issue.milestone.number }
+    return [int]::MaxValue
 }
 
 # The first failed step of the run behind a check, as "job > step", or $null (#681).
@@ -744,8 +786,12 @@ function Get-SeatRows($Data, $PrRows = @(), $At = [datetime]::UtcNow, [string] $
     $candidates = @(foreach ($i in $repo.readyIssues.nodes) {
             $labels = @($i.labels.nodes | ForEach-Object { $_.name })
             [pscustomobject]@{ Number = [int]$i.number; Title = "$($i.title)"; Body = "$($i.body)"; Labels = $labels
-                Assigned = @($i.assignees.nodes).Count -gt 0 }
+                Assigned = @($i.assignees.nodes).Count -gt 0; Sev = (Get-Sev $labels); Milestone = (Get-MilestoneNumber $i)
+                Created = if ($i.createdAt) { ([datetime]$i.createdAt).ToUniversalTime() } else { [datetime]::MaxValue } }
         })
+    # Sev 1-3 only, sev first, then the lowest milestone, then the oldest (#1844): sev 4-5 and unrated are never a Next.
+    $candidates = @($candidates | Where-Object { $null -ne $_.Sev -and $_.Sev -le 3 } |
+            Sort-Object @{ Expression = 'Sev' }, @{ Expression = 'Milestone' }, @{ Expression = 'Created' }, @{ Expression = 'Number' })
     $taken = @{}
     $rows = @()
     foreach ($seat in @(@($Seats) + @($Extra | Where-Object { $_ -and $_ -notin $Seats }))) {
@@ -775,7 +821,7 @@ function Get-SeatRows($Data, $PrRows = @(), $At = [datetime]::UtcNow, [string] $
         }
         if ($next) {
             $taken[$next.Number] = $true
-            $why = "oldest free item in lane '$(($Lanes | Where-Object { & $_.Match $next } | Select-Object -First 1).Rule)'"
+            $why = "highest-severity free item (sev:$($next.Sev)) in lane '$(($Lanes | Where-Object { & $_.Match $next } | Select-Object -First 1).Rule)'"
             if ($skipped.Count -gt 0) { $why += "; skipped $($skipped -join ', ')" }
             $title = if ($next.Title.Length -gt 60) { $next.Title.Substring(0, 59) + '...' } else { $next.Title }
             $rows += [pscustomobject]@{ Seat = $seat; Next = "#$($next.Number) $title"; Why = $why; Evidence = $evidence }
@@ -975,8 +1021,10 @@ function Get-IssueRows($Data, [datetime] $At, [scriptblock] $StateOf) {
 #   label that holds it on purpose ($NotNow, wontfix, duplicate), so no seat can take it;
 # - READY-UNDISPATCHED: agent-ready for over 6 hours (by the label's own event; the issue's age when that
 #   isn't known), not held, not claimed (a claim assigns it), with no open fleet PR naming it (Closes, Fixes,
-#   Resolves or Part of, lists included) and no board item In progress or In review; bugs first, then the
-#   oldest, pipeline (area:ci) items marked;
+#   Resolves or Part of, lists included) and no board item In progress or In review; sev 1-3 only, sev
+#   first, then the lowest milestone, then the oldest (#1844), pipeline (area:ci) items marked;
+# - READY-HELD-SEV: one row counting the sev 4-5 ready issues held back; UNRATED: one row per ready issue
+#   with no sev:1-5 label (never suggested);
 # - STALE-TASK: a board item not Done whose issue is closed or whose PR merged or closed, once per number.
 # Without the board (-NoBoard), READY-UNDISPATCHED and STALE-TASK aren't reported: they'd be wrong.
 function Get-LifecycleRows($Data, [datetime] $At, [string] $Fleet = '') {
@@ -1015,6 +1063,8 @@ function Get-LifecycleRows($Data, [datetime] $At, [string] $Fleet = '') {
         if ($status -in 'In progress', 'In review' -and $it.content.state -eq 'OPEN') { $working[[int]$it.content.number] = $true }
     }
     $ready = @()
+    $heldSev = @()
+    $unrated = @()
     foreach ($issue in @($repo.readyIssues.nodes)) {
         if (-not $issue) { continue }
         $n = [int]$issue.number
@@ -1026,11 +1076,27 @@ function Get-LifecycleRows($Data, [datetime] $At, [string] $Fleet = '') {
         $since = if ($labelled.Count -gt 0) { $labelled[0] } else { ([datetime]$issue.createdAt).ToUniversalTime() }
         $hours = ($At - $since).TotalHours
         if ($hours -le 6) { continue }
-        $ready += [pscustomobject]@{ Bug = $labels -contains 'bug'; Hours = $hours; Row = [pscustomobject]@{
+        $sev = Get-Sev $labels
+        if ($null -eq $sev) {
+            $unrated += [pscustomobject]@{ Issue = $n; Flag = 'UNRATED'; Detail = 'agent-ready with no sev:1-5 label: the lead rates it' }
+            continue
+        }
+        if ($sev -ge 4) { $heldSev += $n; continue }
+        $ready += [pscustomobject]@{ Sev = $sev; Milestone = (Get-MilestoneNumber $issue); Hours = $hours; Row = [pscustomobject]@{
                 Issue = $n; Flag = 'READY-UNDISPATCHED'
-                Detail = "agent-ready $([int][math]::Floor($hours)) h, no PR, no seat$(if ($labels -contains 'area:ci') { ' (pipeline lane)' })$(if ($labels -contains 'bug') { ', a bug' })" } }
+                Detail = "agent-ready $([int][math]::Floor($hours)) h, sev:$sev, no PR, no seat$(if ($labels -contains 'area:ci') { ' (pipeline lane)' })$(if ($labels -contains 'bug') { ', a bug' })" } }
     }
-    $rows += @($ready | Sort-Object @{ Expression = 'Bug'; Descending = $true }, @{ Expression = 'Hours'; Descending = $true } | ForEach-Object { $_.Row })
+    # #1844: sev 1 first, then the lowest milestone (none last), then the oldest. A bug no longer outranks a lower sev.
+    $rows += @($ready | Sort-Object @{ Expression = 'Sev' }, @{ Expression = 'Milestone' }, @{ Expression = 'Hours'; Descending = $true } | ForEach-Object { $_.Row })
+    $cut = [bool]($repo.readyIssues.pageInfo -and $repo.readyIssues.pageInfo.hasNextPage)
+    if ($heldSev.Count -gt 0) {
+        $rows += [pscustomobject]@{ Issue = [int]($heldSev | Measure-Object -Minimum).Minimum; Flag = 'READY-HELD-SEV'
+            Detail = "$($heldSev.Count) more agent-ready issues are sev 4-5 and held until after alpha" }
+    }
+    if ($cut) {
+        $rows += [pscustomobject]@{ Issue = 0; Flag = 'READY-TRUNCATED'; Detail = 'the list of ready issues is cut off (too many or a page unreadable), so more may be missing' }
+    }
+    $rows += @($unrated | Sort-Object Issue)
     $reported = @{}
     foreach ($it in $items) {
         $status = Get-BoardField $it 'Status'
@@ -1137,6 +1203,15 @@ if ($Json) {
     }
     if (-not $raw) { Write-Output "pr-sweep: can't read $Repo's pull requests."; exit 2 }
     $data = $raw | ConvertFrom-Json
+    Merge-ReadyPages $data {
+        param($After)
+        $pageFile = [IO.Path]::GetTempFileName()
+        [IO.File]::WriteAllText($pageFile, $readyPageQuery)
+        try { $pageRaw = Invoke-Gh @('api', 'graphql', '-F', "query=@$pageFile", '-f', "o=$owner", '-f', "n=$name", '-f', "after=$After") }
+        finally { Remove-Item -Force -LiteralPath $pageFile -ErrorAction SilentlyContinue }
+        if (-not $pageRaw) { return $null }
+        ($pageRaw | ConvertFrom-Json).data.repository.readyIssues
+    }
     if (-not $NoBoard) {
         Merge-BoardPages $data {
             param($After)
@@ -1739,5 +1814,5 @@ if (-not $NoBoardSync -and -not $Json -and -not $Report -and $Out -eq 'table' -a
     elseif ($kickCode -ne 0) { Write-Output "SCHEDULE-KICK WARNING: schedule-kick.ps1 exited $kickCode; nothing more dispatched this sweep; run schedule-kick.ps1 by hand to see why."; $kickFlag = $true }
 }
 Write-Output "pr-sweep: $($rows.Count) open, $($flagged.Count) flagged; $($issues.Count) issue(s) flagged; $($offline.Count) seat(s) offline; $($staleTasks.Count) stale seat task(s); $($seatRows.Count) idle seat(s); $($decisions.Count) decision(s), $($stale.Count) stale; $($gaps.Count) board gap(s); $($clashes.Count) migration clash(es); $($alerts.Count) alert(s); $($flakyFlagged.Count) flaky test(s) to file$(if ($kickFlag) { '; a schedule needs a look' })$(if ($memoryLow) { '; memory is low' })$(if ($heavyStuck) { '; the heavy slot is stuck' })$(if ($heavyError) { '; the heavy check failed' })$(if ($stalled.Count -gt 0) { "; $($stalled.Count) stalled wait(s)" })$(if ($stalledError) { '; the stalled-wait check failed' })."
-if ($flagged.Count -gt 0 -or $issues.Count -gt 0 -or $stale.Count -gt 0 -or $busDown -or $diskLow -or $heavyStuck -or $heavyError -or $stalled.Count -gt 0 -or $stalledError -or $offline.Count -gt 0 -or $clashes.Count -gt 0 -or $alerts.Count -gt 0 -or $flakyFlagged.Count -gt 0 -or $kickFlag) { exit 1 }
+if ($flagged.Count -gt 0 -or @($issues | Where-Object { $_.Flag -ne 'READY-HELD-SEV' }).Count -gt 0 -or $stale.Count -gt 0 -or $busDown -or $diskLow -or $heavyStuck -or $heavyError -or $stalled.Count -gt 0 -or $stalledError -or $offline.Count -gt 0 -or $clashes.Count -gt 0 -or $alerts.Count -gt 0 -or $flakyFlagged.Count -gt 0 -or $kickFlag) { exit 1 }
 exit 0
