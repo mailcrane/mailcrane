@@ -15,9 +15,17 @@ CI's auto-ready step mirrors Test-IssueRefs in bash (it checks nothing out); cha
 # HTML comments (the template's) and fenced code blocks (``` or ~~~), where examples live.
 $script:BodyNoisePattern = '(?s)<!--.*?-->|(?ms)^[ \t]*(```|~~~).*?^[ \t]*\1[^\r\n]*'
 
-# $Body without its comments and code blocks.
+# $Body without a leading byte order mark (#2365): a body written with Windows PowerShell 5.1's
+# `Set-Content -Encoding utf8` starts with U+FEFF, which GitHub keeps, and which no `^` match steps over. Only the
+# very start is trimmed (all of them, for a file saved twice); a U+FEFF inside the text stays as written. Every
+# reader of a PR body goes through this, so one body gets one verdict at every stage. $null is empty.
+function Remove-BodyBom([string] $Body) {
+    return "$Body".TrimStart([char]0xFEFF)
+}
+
+# $Body without its comments and code blocks (and its leading byte order mark).
 function Remove-BodyNoise([string] $Body) {
-    return [regex]::Replace("$Body", $script:BodyNoisePattern, '')
+    return [regex]::Replace((Remove-BodyBom $Body), $script:BodyNoisePattern, '')
 }
 
 # The pattern for an issue in this repository: "#n" or "owner/name#n".
@@ -105,7 +113,7 @@ function Get-StrayClosing([string[]] $Closing, [string] $Body, [string] $Repo) {
 # and, through close-merged.ps1, every closing keyword in the body. Returns Closing (both, each once), ByKeyword,
 # ByGitHub and Stray (Closing without a closing line in the opening section), as "#n" or "owner/name#n".
 function Get-StrayClosingOf($Info, [string] $Repo) {
-    $body = "$($Info.body)"
+    $body = Remove-BodyBom "$($Info.body)"
     $byGitHub = @(@($Info.closingIssuesReferences) | Where-Object { $_ } | ForEach-Object {
             $where = "$($_.repository.owner.login)/$($_.repository.name)"
             if ($where -eq $Repo) { "#$($_.number)" } else { "$where#$($_.number)" }

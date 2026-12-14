@@ -34,6 +34,12 @@ Check ($null -ne (Get-SelfReviewProblem 'self-review: done (2 findings, 2 fixed)
 Check ($null -ne (Get-SelfReviewProblem 'Self-review: done (2 findings, 2 fixed, remarks)' $false @('core/a.rs') $true)) 'remarks inside the brackets are refused'
 Check ($null -eq (Get-SelfReviewProblem "Intro`r`n$ok`r`nmore" $false @('core/a.rs') $true)) 'Windows line endings'
 Check ($null -eq (Get-SelfReviewProblem "caf$([char]0xE9)`n$ok" $false @('core/a.rs') $true)) 'non-ASCII body text'
+# #2365: a leading BOM is no part of the body, so a line 1 Self-review still counts; a mid-body one is text.
+$bom = [string][char]0xFEFF
+Check ($null -eq (Get-SelfReviewProblem "$bom$ok`nCloses #1" $false @('core/a.rs') $true)) 'a BOM before the Self-review line on line 1'
+Check ($null -eq (Get-SelfReviewProblem "$bom$bom$ok" $false @('core/a.rs') $true)) 'two BOMs before it'
+Check ($null -ne (Get-SelfReviewProblem "$bom" $false @('core/a.rs') $true)) 'a body of only a BOM has no line, no throw'
+Check ($null -ne (Get-SelfReviewProblem "Closes #1`n${bom}x$ok" $false @('core/a.rs') $true)) 'a BOM mid-body is not stripped'
 Check ($null -eq (Get-SelfReviewProblem 'nothing' $true @('core/a.rs') $true)) "Renovate's PR is exempt"
 Check ($null -eq (Get-SelfReviewProblem 'nothing' $false @('docs/a.md', 'README.md', 'website/x.html', '.claude/agents/a.md') $true)) 'a docs-only PR is exempt'
 Check ($null -ne (Get-SelfReviewProblem 'nothing' $false @('docs/a.md', 'src/b/c.md') $true)) 'a nested .md is not top-level docs'
@@ -74,6 +80,12 @@ function New-Info([string] $Body, [string[]] $Labels = @('fleet'), [string] $Aut
 $good = "Closes #50`n$ok"
 $closed = { $false }
 Check (@(Get-QueuedProblems (New-Info $good) $repo $closed).Count -eq 0) 'a body that passes every rule has no problem'
+Check (@(Get-QueuedProblems (New-Info "$bom$good") $repo $closed).Count -eq 0) 'the same body after a BOM has no problem either (#2365)'
+Check (@(Get-QueuedProblems (New-Info "$bom$ok`nCloses #50") $repo $closed).Count -eq 0) 'a BOM, then the Self-review line on line 1 (#2365)'
+$p = @(Get-QueuedProblems (New-Info "${bom}Tidies.`n$ok") $repo $closed)
+Check ($p.Count -eq 1 -and $p[0].Key -eq 'issue-refs') 'a BOM hides no real problem (#2365)'
+$p = @(Get-QueuedProblems (New-Info "${bom}$good`nDepends on #99") $repo $closed)
+Check ($p.Count -eq 1 -and $p[0].Key -eq 'depends') 'a BOM body still sees its open dependency (#2365)'
 Check ($null -eq (Get-QueuedProblems ([pscustomobject]@{ Body = $null; Number = 7; Labels = @() }) $repo $closed)) 'no body is no verdict'
 $p = @(Get-QueuedProblems (New-Info "Closes #50`n`nSome text`n`nThis fixes #51 too.") $repo $closed)
 Check (($p.Key -join ';') -match 'self-review' -and ($p.Key -join ';') -match 'stray=#51') "a missing line and a stray keyword are both named ($($p.Key -join ';'))"

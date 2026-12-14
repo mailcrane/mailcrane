@@ -65,11 +65,11 @@ if ($PrintOnly) { Write-Output $line; exit 0 }
 
 if ($BodyFile) {
     if (-not (Test-Path -LiteralPath $BodyFile)) { Stop-Refused "$BodyFile doesn't exist." }
-    $body = [IO.File]::ReadAllText((Resolve-Path -LiteralPath $BodyFile).Path)
+    $body = Remove-BodyBom ([IO.File]::ReadAllText((Resolve-Path -LiteralPath $BodyFile).Path))
 } else {
     $json = Invoke-GhCall $gh @('pr', 'view', "$Pr", '--repo', $Repo, '--json', 'body')
     if (-not $json) { [Console]::Error.WriteLine("reviewed-head: gh pr view $Pr failed."); exit 2 }
-    $body = "$(($json | ConvertFrom-Json).body)"
+    $body = Remove-BodyBom "$(($json | ConvertFrom-Json).body)"
 }
 
 # Comments and code blocks, blanked in place (newlines kept), so a match's position is the same in the real body.

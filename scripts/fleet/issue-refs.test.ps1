@@ -59,6 +59,24 @@ Check ((Stray (Info "Closes #50`n<!-- fixes #51 -->`n``````text`nfixes #52`n````
 Check ((Stray (Info 'Bumps a crate. No keyword here.')) -eq '') 'a body with no keyword has no stray (Renovate-like)'
 Check ((Stray (Info '')) -eq '') 'an empty body has no stray'
 Check ((Get-StrayClosingOf (Info 'Closes #1') $repo).Closing -contains '#1') 'Closing lists what the merge closes'
+# #2365: a leading byte order mark (U+FEFF, as Windows PowerShell 5.1's Set-Content -Encoding utf8 writes) is no part of the body.
+$bom = [string][char]0xFEFF
+foreach ($b in @("Closes #1`n", "Closes #1`r`nmore", "Closes #1, closes #2", "- Closes #1")) {
+    $plain = (Get-ClosingLineIssues $b $repo) -join ','
+    Check ((Get-ClosingLineIssues "$bom$b" $repo) -join ',' -eq $plain -and $plain) "a BOM before '$($b -replace "`r?`n", '|')' changes nothing in Get-ClosingLineIssues (plain '$plain')"
+    Check ((Get-ClosingLineIssues "$bom$bom$b" $repo) -join ',' -eq $plain) 'two BOMs are both dropped'
+    Check ((Get-ClosedIssues "$bom$b" $repo) -join ',' -eq ((Get-ClosedIssues $b $repo) -join ',')) 'Get-ClosedIssues ignores a leading BOM'
+    Check ($null -eq (Test-IssueRefs "$bom$b" $repo)) 'Test-IssueRefs ignores a leading BOM'
+}
+Check ($null -eq (Test-IssueRefs "${bom}No issue: a note" $repo)) 'No issue: on line 1 after a BOM'
+Check (@(Get-PartRefs "${bom}Part of #5, remaining: x" $repo).Count -eq 1) 'Get-PartRefs ignores a leading BOM'
+Check ((Stray (Info "${bom}Closes #50`n`n## Notes`nfixes #51")) -eq '#51') 'Get-StrayClosingOf reads a BOM body like the plain one'
+Check ((Stray (Info "${bom}Closes #50" @(Link 50))) -eq '') 'a BOM body names its linked issue'
+Check ((Get-ClosingLineIssues "Text`n${bom}Closes #1" $repo).Count -eq 0) 'a BOM on line 2 is not a mark: that line is not a closing line'
+Check ((Get-ClosingLineIssues "Clo${bom}ses #1" $repo).Count -eq 0) 'a U+FEFF inside a word is not tolerated'
+Check ((Remove-BodyBom "a${bom}b") -eq "a${bom}b") 'a U+FEFF mid-body stays as written'
+Check ((Remove-BodyBom "$bom$bom") -eq '' -and (Remove-BodyBom '') -eq '' -and (Remove-BodyBom $null) -eq '') 'a body of only BOMs, an empty one and null do not throw'
+Check ((Get-ClosingLineIssues "$bom## Summary`nCloses #1" $repo).Count -eq 0) 'a closing line below a heading is still not a closing line'
 if ($failed -gt 0) { exit 1 }
 Write-Host 'ok'
 exit 0

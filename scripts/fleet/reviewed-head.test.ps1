@@ -104,6 +104,14 @@ exit 1
     $env:FAKE_VIEW = (@{ body = "Closes #1`nSelf-review: done (0 findings, 0 fixed)`nReviewed head: $old`n" } | ConvertTo-Json -Compress)
     $r = Invoke-Script @('-Pr', '5', '-Worktree', $repo)
     Check ($r.Code -eq 0 -and (Read-Raw (Join-Path $dir 'edited.txt')) -eq "Closes #1`nSelf-review: done (0 findings, 0 fixed)`n$line`n") "-Pr edits the PR body with --body-file (got $($r.Code), $($r.Out))"
+    # #2365: a body that starts with a BOM is written back without it, so the next run heals the PR.
+    $env:FAKE_VIEW = (@{ body = "$([char]0xFEFF)Closes #1`nSelf-review: done (0 findings, 0 fixed)`n" } | ConvertTo-Json -Compress)
+    $r = Invoke-Script @('-Pr', '5', '-Worktree', $repo)
+    $edited = Read-Raw (Join-Path $dir 'edited.txt')
+    Check ($r.Code -eq 0 -and $edited -eq "Closes #1`nSelf-review: done (0 findings, 0 fixed)`n$line`n" -and $edited[0] -ne [char]0xFEFF) "-Pr drops a leading BOM from the body it writes (got $($r.Code), $($r.Out))"
+    $env:FAKE_VIEW = (@{ body = [string][char]0xFEFF } | ConvertTo-Json -Compress)
+    $r = Invoke-Script @('-Pr', '5', '-Worktree', $repo)
+    Check ($r.Code -eq 0 -and (Read-Raw (Join-Path $dir 'edited.txt')) -eq "$line`n") "a body of only a BOM gets just the line (got $($r.Code), $($r.Out))"
     $env:FAKE_VIEW = ''
     $r = Invoke-Script @('-Pr', '5', '-Worktree', $repo)
     Check ($r.Code -eq 2) "gh pr view failing is exit 2 (got $($r.Code))"

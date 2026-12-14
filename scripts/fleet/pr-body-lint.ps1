@@ -58,6 +58,7 @@ $gh = if ($env:PR_BODY_LINT_GH) { $env:PR_BODY_LINT_GH } else { 'gh' }
 function Get-BodyProblems([string] $Body, [string] $Repo, [int[]] $BugIssues, [bool] $SelfReviewExempt, [string] $SelfReviewPattern, [string[]] $ByGitHub = @(), [bool] $SkipClosing = $false,
     [bool] $SelfCheckExempt = $false, [string] $HeadSha = '', [scriptblock] $CompareHead = $null, [bool] $SkipRefs = $false) {
     $problems = @()
+    $Body = Remove-BodyBom $Body
     $clean = Remove-BodyNoise $Body
 
     # Every issue the merge would close (top Closes lines, a keyword anywhere, the sidebar), as merge.ps1 sees them.
@@ -153,12 +154,12 @@ $renovate = $false
 $sidebar = @()
 if ($BodyFile) {
     if (-not (Test-Path -LiteralPath $BodyFile)) { Stop-Lint "$BodyFile doesn't exist." }
-    $body = Get-Content -Raw -Encoding UTF8 -LiteralPath $BodyFile
+    $body = Remove-BodyBom (Get-Content -Raw -Encoding UTF8 -LiteralPath $BodyFile)
 } else {
     $json = Invoke-GhCall $gh @('pr', 'view', "$Pr", '--repo', $Repo, '--json', 'body,closingIssuesReferences,files,author,headRefOid')
     if (-not $json) { Stop-Lint "gh pr view $Pr failed." }
     $info = $json | ConvertFrom-Json
-    $body = "$($info.body)"
+    $body = Remove-BodyBom "$($info.body)"
     $sidebar = @($info.closingIssuesReferences | Where-Object { $_ } | ForEach-Object {
             $where = "$($_.repository.owner.login)/$($_.repository.name)"
             if ($where -eq $Repo) { "#$($_.number)" } else { "$where#$($_.number)" }

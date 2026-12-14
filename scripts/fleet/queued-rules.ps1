@@ -25,6 +25,7 @@ $script:QueuedRulesDir = $PSScriptRoot
 # body (#1223). -cnotmatch: case-sensitive, as Python and grep -E read the pattern.
 function Get-SelfReviewProblem([string] $Body, [bool] $Renovate, [string[]] $Files, [bool] $ListFull) {
     if ($Renovate) { return $null }
+    $Body = Remove-BodyBom $Body
     $files = @($Files | Where-Object { $_ })
     $docsOnly = $files.Count -gt 0 -and $ListFull -and
         @($files | Where-Object { $_ -notlike 'docs/*' -and $_ -notlike 'website/*' -and $_ -notlike '.claude/agents/*' -and $_ -notmatch '^[^/]+\.md$' }).Count -eq 0
@@ -56,7 +57,7 @@ function Get-ReleaseWindowProblem([string[]] $Labels, [bool] $Website, [scriptbl
 # count as done anyway (the PRs ahead of this one in a merge group, which merge before it). With $SkipUnreadable a
 # dependency gh couldn't read (a GitHub hiccup) is no reason to act (auto-queue); without, it is open.
 function Get-DependsProblem([string] $Repo, [string] $Body, [int] $Self = 0, [string[]] $Done = @(), [switch] $SkipUnreadable) {
-    $deps = @((Get-OpenDependencies $Repo $Body) | Where-Object { $_ -and $Done -notcontains $_ })
+    $deps = @((Get-OpenDependencies $Repo (Remove-BodyBom $Body)) | Where-Object { $_ -and $Done -notcontains $_ })
     if ($SkipUnreadable) { $deps = @($deps | Where-Object { $_ -notmatch '\(unreadable\)$' }) }
     if ($deps.Count -eq 0) { return $null }
     $text = "it depends on $($deps -join ', '), not merged or closed yet."
@@ -85,7 +86,7 @@ function Resolve-PrFiles([string] $Repo, [int] $Pr, [string[]] $Files, [int] $To
 # or window then counts against the PR; auto-queue leaves such a PR as it is.
 function Get-QueuedProblems($Pr, [string] $Repo, [scriptblock] $Window, [string[]] $EarlierInGroup = @(), [switch] $FailClosed) {
     if ($null -eq $Pr.Body) { return $null }
-    $body = "$($Pr.Body)"
+    $body = Remove-BodyBom "$($Pr.Body)"
     $renovate = "$($Pr.Author)" -in 'renovate', 'app/renovate'
     $problems = New-Object System.Collections.Generic.List[object]
     function Add-Problem([string] $Key, [string] $Text, [string] $Short = '') {
