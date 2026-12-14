@@ -320,6 +320,13 @@ fn the_upload_hash_follows_what_the_user_wrote() {
         BASE.replace("<base2227@", "<other@"),
         // A Bcc: the builder never writes one, so it's another client's.
         format!("Bcc: dan@example.com\r\n{BASE}"),
+        // Nor a Priority (RFC 2156) or a root Content-Disposition: the
+        // draft's priority and attachments read them (#2227 review).
+        format!("Priority: urgent\r\n{BASE}"),
+        BASE.replace(
+            "MIME-Version",
+            "Content-Disposition: attachment; filename=\"a.txt\"\r\nMIME-Version",
+        ),
     ];
     for copy in other {
         assert!(hash(&copy).is_some(), "{copy}");

@@ -687,9 +687,12 @@ async fn remove_copies(
 
 /// The headers of a draft copy that [`upload_hash`] reads, in the order it
 /// reads them (#2227): those [`message_bytes`] writes whose value is what
-/// the user wrote, and `Bcc`, which it never writes: a copy that has one
-/// is another client's. Names compare ignoring case (RFC 5322 §1.2.2).
-const HASHED_HEADERS: [&str; 14] = [
+/// the user wrote, and those it never writes that a draft's fields still
+/// read from a server copy: `Bcc`, `Priority` (RFC 2156, beside
+/// `X-Priority` and `Importance`) and a root `Content-Disposition` (which
+/// makes the root part a file). A copy that has one is another client's
+/// (#2227 review). Names compare ignoring case (RFC 5322 §1.2.2).
+const HASHED_HEADERS: [&str; 16] = [
     "from",
     "reply-to",
     "to",
@@ -701,9 +704,11 @@ const HASHED_HEADERS: [&str; 14] = [
     "references",
     "x-priority",
     "importance",
+    "priority",
     "disposition-notification-to",
     "content-type",
     "content-transfer-encoding",
+    "content-disposition",
 ];
 
 /// The headers [`message_bytes`] can write that [`upload_hash`] leaves out:
