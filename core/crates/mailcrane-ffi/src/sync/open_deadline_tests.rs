@@ -817,17 +817,18 @@ fn open_gives_up_on_a_jmap_search_and_still_threads_what_it_stored() {
 fn open_gives_up_not_when_the_call_before_it_was_answered_late() {
     // The call holding the connection waits most of the limit for the
     // server, which then answers: the open queued behind it counts from
-    // that answer, so it still has the whole limit for its own slow but
-    // steady body (#2340 review).
+    // that answer, so it still has the whole limit for its own first
+    // reply, slow but steady, a chunk every two fifths of the limit
+    // (#2340 review).
     let runtime = runtime_for_fakes();
     let s = synced(&runtime, 2);
     let trickle = twin(
         &runtime,
         &s.imap,
         Fault::TrickleOnce {
-            text: "UID FETCH".into(),
+            text: "SELECT".into(),
             chunk: 64,
-            every: LIMIT / 5,
+            every: LIMIT * 2 / 5,
         },
     );
     s.move_to(&trickle);
