@@ -362,7 +362,7 @@ async fn two_callers_at_once_share_one_refresh_with_rotation() {
         "one refresh, not two"
     );
     let kept = stored(&secrets, 7).expect("still signed in");
-    assert_ne!(kept, r1, "the rotated token is kept");
+    assert!(kept != r1, "the rotated token is kept");
     assert_eq!(cache.cached(DB, 7, 10_000), Some(first));
 }
 
@@ -1315,15 +1315,16 @@ async fn a_cancelled_callers_refresh_keeps_nothing_after_removal() {
     assert_eq!(server.grants(), ["authorization_code", "refresh_token"]);
 }
 
-/// #1816: the runtime shuts down (the app closes) with a spawned refresh
-/// out. No panic, nothing half-saved, and the account's flight is free for
-/// the next caller.
+/// #1816 review: the app runs each call on a runtime of its own and drops
+/// it when the call returns. A refresh whose caller was cancelled must
+/// still finish and save its rotated token after that runtime is gone.
 #[test]
-fn a_runtime_shutting_down_with_a_refresh_out_saves_nothing_and_frees_the_account() {
+fn a_refresh_outlives_its_callers_runtime() {
     let server_rt = tokio::runtime::Runtime::new().expect("runtime");
     let server = server_rt
         .block_on(FakeTokenEndpoint::start())
         .expect("server");
+    server.rotate_refresh_tokens();
     let secrets = MemorySecretStore::new();
     let cache = TokenCache::new();
     let roots = [server.root_cert_der().to_vec()];
@@ -1332,22 +1333,20 @@ fn a_runtime_shutting_down_with_a_refresh_out_saves_nothing_and_frees_the_accoun
     cache.save(&secrets, DB, 7, &tokens, 0).expect("save");
     let p = provider(&server);
     let hold = server.hold_next_refresh();
-    let app_rt = tokio::runtime::Builder::new_current_thread()
+    let call_rt = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
         .expect("runtime");
-    app_rt.block_on(async {
+    call_rt.block_on(async {
         let first = cache.access_token(&secrets, DB, 7, &p, 10_000, &roots, T);
         tokio::select! {
             _ = first => panic!("the first refresh is held"),
             () = hold.reached() => {}
         }
+        // `first` is cancelled here, with its refresh out.
     });
-    // The spawned refresh is dropped with its runtime.
-    drop(app_rt);
+    drop(call_rt);
     hold.release();
-    assert_eq!(stored(&secrets, 7), Some(r1), "nothing half-saved");
-    assert_eq!(cache.cached(DB, 7, 10_000), None);
     let next = server_rt.block_on(async {
         tokio::time::timeout(
             T,
@@ -1355,8 +1354,8 @@ fn a_runtime_shutting_down_with_a_refresh_out_saves_nothing_and_frees_the_accoun
         )
         .await
     });
-    assert!(
-        matches!(next, Ok(Ok(_))),
-        "the account is free again: {next:?}"
-    );
+    assert!(matches!(next, Ok(Ok(_))), "still signed in: {next:?}");
+    let kept = stored(&secrets, 7).expect("a refresh token");
+    assert!(kept != r1, "the rotated token is kept");
+    assert_eq!(server.grants(), ["authorization_code", "refresh_token"]);
 }

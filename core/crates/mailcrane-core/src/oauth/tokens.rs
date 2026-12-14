@@ -37,9 +37,13 @@ impl std::fmt::Debug for AccessToken {
 /// process ends). `scope` is the database's `Store::cache_scope`: account
 /// IDs start at 1 in every database, so two databases (tests running side
 /// by side, profiles) must never share an entry (#434).
+/// Stack size of the thread a refresh runs on (#1816), as the FFI's job
+/// threads (#462): a debug build's async frames can be large.
+const REFRESH_STACK_SIZE: usize = 8 * 1024 * 1024;
+
 #[derive(Default)]
 pub struct TokenCache {
-    /// Shared with the refreshes a call spawns ([`TokenCache::handle`]), so
+    /// Shared with the refresh threads a call starts ([`TokenCache::handle`]), so
     /// one still saves its answer after its caller is gone (#1816).
     inner: Arc<Mutex<Inner>>,
 }
@@ -100,7 +104,7 @@ struct Failure {
 /// also when the call is cancelled or fails, so a waiter never waits for
 /// ever.
 struct Flight {
-    /// The cache it belongs to: owned, so a spawned refresh can hold it
+    /// The cache it belongs to: owned, so a refresh thread can hold it
     /// (#1816).
     cache: TokenCache,
     key: (String, i64),
@@ -360,7 +364,7 @@ impl TokenCache {
     ///
     /// Once the refresh request is out, it finishes and its answer is saved
     /// even if this call is cancelled (#1816), for a store that can share
-    /// itself ([`SecretStore::shared`]) on a tokio runtime: the provider may
+    /// itself ([`SecretStore::shared`]), on a thread of its own: the provider may
     /// already have taken the sent token back.
     #[allow(clippy::too_many_arguments)]
     pub async fn access_token(
@@ -403,16 +407,16 @@ impl TokenCache {
         if let Some(failure) = flight.earlier_failure() {
             return Err(failure);
         }
-        // The read, refresh and save run in a task of their own, which holds
-        // the flight (#1816): once the provider has answered, a rotating one
-        // has taken back the token sent, so its answer must be saved even if
-        // this caller is cancelled meanwhile (a timeout, a sync stopped). The
-        // waiters wait for that task's flight, and take what it saved or why
-        // it failed. Without an owned store or a tokio runtime, it runs here,
-        // as before.
-        let shared = secrets.shared();
-        let runtime = tokio::runtime::Handle::try_current();
-        let (Some(shared), Ok(runtime)) = (shared, runtime) else {
+        // The read, refresh and save run on a thread of their own, which
+        // holds the flight (#1816): once the provider has answered, a
+        // rotating one has taken back the token sent, so its answer must be
+        // saved even if this caller is cancelled meanwhile (a timeout, a sync
+        // stopped). Not a task on the caller's runtime: the app's are made
+        // per call and dropped with it, which would drop the refresh too (or
+        // leave it parked, holding the flight, #1816 review). The waiters
+        // wait for that thread's flight, and take what it saved or why it
+        // failed. Without an owned store (test stores), it runs here.
+        let Some(shared) = secrets.shared() else {
             return self
                 .refresh_flown(
                     &mut flight,
@@ -430,9 +434,20 @@ impl TokenCache {
         let scope = scope.to_owned();
         let provider = provider.clone();
         let extra_roots = extra_roots.to_vec();
-        let task = runtime.spawn(async move {
-            cache
-                .refresh_flown(
+        let (answer, answered) = tokio::sync::oneshot::channel();
+        let started = std::thread::Builder::new()
+            .name("mailcrane-oauth".into())
+            .stack_size(REFRESH_STACK_SIZE)
+            .spawn(move || {
+                let mut flight = flight;
+                let Ok(runtime) = tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()
+                else {
+                    // Nothing sent: the flight is released as it's dropped.
+                    return;
+                };
+                let result = runtime.block_on(cache.refresh_flown(
                     &mut flight,
                     shared.as_ref(),
                     &scope,
@@ -441,14 +456,19 @@ impl TokenCache {
                     now,
                     &extra_roots,
                     timeout,
-                )
-                .await
-            // `flight` is released here, after the save.
-        });
-        // A task that ended without an answer (the runtime shutting down as
-        // the app closes) saved nothing: a passing failure, and its flight
-        // is released as it's dropped.
-        task.await.unwrap_or(Err(OAuthError::Network))
+                ));
+                // Released after the save, before the answer goes back.
+                drop(flight);
+                // The caller may be gone; its answer is saved all the same.
+                let _ = answer.send(result);
+            });
+        // A thread that didn't start (nothing sent, the flight released as
+        // the closure is dropped), or that ended without an answer, is a
+        // passing failure.
+        if started.is_err() {
+            return Err(OAuthError::Network);
+        }
+        answered.await.unwrap_or(Err(OAuthError::Network))
     }
 
     /// [`TokenCache::refresh_held`], then leaves its answer on `flight` for
@@ -670,7 +690,7 @@ impl TokenCache {
     }
 
     /// Another handle on this cache, sharing its entries: for a refresh
-    /// spawned to outlive its caller (#1816).
+    /// run on a thread of its own, to outlive its caller (#1816).
     fn handle(&self) -> TokenCache {
         TokenCache {
             inner: Arc::clone(&self.inner),
