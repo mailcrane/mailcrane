@@ -66,7 +66,7 @@ class Summary(unittest.TestCase):
         self.assertIn('verifyRoborazziDebug', t)
 
     def test_android_no_match(self):
-        t = run({'one-test.log': 'No tests found for given includes: [x]\n', 'status': 'rc=1'},
+        t = run({'one-test.log': 'No tests found for given includes: [x]\n', 'status': 'nomatch'},
                 kind='android', filter='Nope', check='success', android='failure', test='skipped')
         self.assertIn(': NO MATCH', t)
 

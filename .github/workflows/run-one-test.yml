@@ -136,7 +136,7 @@ jobs:
           mkdir -p "$RUNNER_TEMP/raw/junit"
           cp "$GITHUB_WORKSPACE/one-test.log" "$RUNNER_TEMP/raw/"
           cp app/build/test-results/testDebugUnitTest/*.xml "$RUNNER_TEMP/raw/junit/" 2>/dev/null || true
-          if grep -q 'No tests found for given includes' "$GITHUB_WORKSPACE/one-test.log"; then
+          if [ "$rc" -ne 0 ] && tail -n 40 "$GITHUB_WORKSPACE/one-test.log" | grep -q 'No tests found for given includes'; then
             echo nomatch > "$RUNNER_TEMP/raw/status"
           else
             echo "rc=$rc" > "$RUNNER_TEMP/raw/status"
@@ -191,7 +191,7 @@ jobs:
           cp "$GITHUB_WORKSPACE/one-test.log" "$RUNNER_TEMP/raw/"
           echo "rc=$rc" > "$RUNNER_TEMP/raw/status"
           # cargo exits 0 when the filter matches nothing; that proves nothing, so it fails here.
-          ran="$(awk '/^test result:/ { for (i = 2; i <= NF; i++) if ($i == "passed;" || $i == "failed;") n += $(i - 1) } END { print n + 0 }' "$GITHUB_WORKSPACE/one-test.log")"
+          ran="$(awk '/^test result:/ { for (i = 2; i <= NF; i++) if ($i == "passed;" || $i == "failed;" || $i == "ignored;") n += $(i - 1) } END { print n + 0 }' "$GITHUB_WORKSPACE/one-test.log")"
           if [ "$rc" -eq 0 ] && [ "$ran" -eq 0 ]; then
             echo nomatch > "$RUNNER_TEMP/raw/status"
             echo "::error::the filter matched no test"

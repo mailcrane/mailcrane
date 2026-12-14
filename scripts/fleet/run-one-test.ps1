@@ -40,7 +40,7 @@ The Rust test filter, for example fixtures::tests::long.
 The longest any one gh call may take. Default 60.
 
 .PARAMETER DeadlineSeconds
-The longest to wait, from the dispatch, for the run to appear and finish. Default 1200, a bit over the job limit.
+The longest to wait, from the dispatch, for the run to appear and finish. Default 1800: the 20 minute job limit plus queueing, the check and summary jobs.
 
 .PARAMETER PollSeconds
 Seconds between polls. Default 15.
@@ -58,7 +58,7 @@ param(
     [string] $Rust,
     [string] $Filter,
     [int] $CallTimeoutSeconds = 60,
-    [int] $DeadlineSeconds = 1200,
+    [int] $DeadlineSeconds = 1800,
     [int] $PollSeconds = 15,
     [string] $Gh = 'gh',
     [string] $Repo = 'mailcrane/mailcrane'
@@ -138,7 +138,7 @@ function Invoke-GhOrStop([string[]] $GhArgs, [string] $What, [string] $MaybeDone
 }
 
 function Get-Runs([string] $Ref, [string] $MaybeDone = '') {
-    $json = Invoke-GhOrStop @('run', 'list', '--repo', $Repo, '--workflow', $Workflow, '--branch', $Ref, '--event', 'workflow_dispatch', '--limit', '20', '--json', 'databaseId,url') 'listing the runs' $MaybeDone
+    $json = Invoke-GhOrStop @('run', 'list', '--repo', $Repo, '--workflow', $Workflow, '--branch', $Ref, '--event', 'workflow_dispatch', '--limit', '20', '--json', 'databaseId,url,displayTitle') 'listing the runs' $MaybeDone
     try { return @($json | ConvertFrom-Json | ForEach-Object { $_ }) } catch { Stop-Script 1 "gh's run list isn't JSON: $json" }
 }
 
@@ -160,8 +160,8 @@ if ($testFilter.Contains('..')) { Stop-Script 1 'the filter must not contain ..'
 
 # 2. The branch.
 if ($Pr -and -not $Branch) {
-    $json = Invoke-GhOrStop @('pr', 'view', "$Pr", '--repo', $Repo, '--json', 'headRefName') "reading PR #$Pr"
-    try { $Branch = "$(($json | ConvertFrom-Json).headRefName)" } catch { Stop-Script 1 "gh's PR view isn't JSON: $json" }
+    $json = Invoke-GhOrStop @('pr', 'view', "$Pr", '--repo', $Repo, '--json', 'headRefName,isCrossRepository') "reading PR #$Pr"
+    try { $pv = $json | ConvertFrom-Json; $Branch = "$($pv.headRefName)"; if ($pv.isCrossRepository -eq $true) { Stop-Script 1 "PR #$Pr is from a fork: its branch isn't in this repository, so there is nothing to dispatch on." } } catch { Stop-Script 1 "gh's PR view isn't JSON: $json" }
     if (-not $Branch) { Stop-Script 1 "PR #$Pr has no head branch." }
 }
 if ($Branch -eq 'main') { Stop-Script 1 "$Workflow refuses to run on main." }
@@ -174,7 +174,8 @@ $deadline = [datetime]::UtcNow.AddSeconds($DeadlineSeconds)
 $maybe = "The workflow was already dispatched and may be running: do not dispatch again, look at gh run list --workflow $Workflow --branch $Branch."
 $run = $null
 while ($true) {
-    $new = @(Get-Runs $Branch $maybe | Where-Object { "$($_.databaseId)" -notin $before })
+    # Same kind only (run-name is "One test: <kind> on <branch>"): another seat's other-kind dispatch isn't ours.
+    $new = @(Get-Runs $Branch $maybe | Where-Object { "$($_.databaseId)" -notin $before -and "$($_.displayTitle)" -like "One test: $kind on *" })
     if ($new.Count -gt 0) { $run = @($new | Sort-Object { [int64] $_.databaseId } -Descending)[0]; break }
     if ([datetime]::UtcNow -ge $deadline) {
         Stop-Script 2 "no new $Workflow run appeared for $Branch within $DeadlineSeconds s. The dispatch may still have gone through: check gh run list --workflow $Workflow --branch $Branch before dispatching again."

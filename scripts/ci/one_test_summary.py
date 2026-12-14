@@ -29,6 +29,10 @@ def clean_line(line: str) -> str:
     return '[wf-cmd] ' + line if CMD.match(line) else line
 
 
+def one_line(text: str) -> str:
+    return clean_line(' '.join(text.split()))[:200]
+
+
 def fence(text: str) -> str:
     """text in a code fence longer than any backtick run in it."""
     longest = max((len(m) for m in re.findall(r'`+', text)), default=0)
@@ -55,7 +59,14 @@ def junit(raw: str) -> dict:
     total = {'tests': 0, 'failures': 0, 'skipped': 0, 'failed': []}
     for path in sorted(glob.glob(os.path.join(raw, 'junit', '*.xml'))):
         try:
-            root = ET.parse(path).getroot()
+            # The XML is the code under test's: no DOCTYPE or ENTITY (entity bombs), and a size cap.
+            if os.path.getsize(path) > 20 * 1024 * 1024:
+                continue
+            with open(path, 'rb') as fh:
+                data = fh.read()
+            if b'<!DOCTYPE' in data or b'<!ENTITY' in data:
+                continue
+            root = ET.fromstring(data)
         except (ET.ParseError, OSError):
             continue
         for case in root.iter('testcase'):
@@ -67,7 +78,7 @@ def junit(raw: str) -> dict:
                 total['failures'] += 1
                 text = (bad.get('message') or '') + '\n' + (bad.text or '')
                 lines = [clean_line(x) for x in text.strip().split('\n')]
-                total['failed'].append((case.get('classname') or '?', case.get('name') or '?', lines))
+                total['failed'].append((one_line(case.get('classname') or '?'), one_line(case.get('name') or '?'), lines))
             elif case.find('skipped') is not None:
                 total['skipped'] += 1
     return total
@@ -110,7 +121,8 @@ def verdict(args, lines: list, status: str) -> str:
     if job == 'success':
         return 'PASSED'
     if job == 'failure':
-        nomatch = status == 'nomatch' or any('No tests found for given includes' in x for x in lines)
+        # Gradle's own refusal is the last lines of the log; the test's output can't fake the status file.
+        nomatch = status == 'nomatch'
         return 'NO MATCH' if nomatch else 'FAILED'
     return 'FAILED'
 
@@ -164,10 +176,12 @@ def build(args) -> str:
     text = '\n'.join(out) + '\n'
     data = text.encode('utf-8')
     if len(data) > MAX_BYTES:
-        text = data[:MAX_BYTES].decode('utf-8', 'ignore') + '\n\n(result cut at 60 KiB; the run log has the rest)\n'
-        # A cut can leave a fence open: close it with one longer than any run of backticks.
-        longest = max((len(m) for m in re.findall(r'`+', text)), default=0)
-        text += '`' * (longest + 1) + '\n'
+        text = data[:MAX_BYTES].decode('utf-8', 'ignore')
+        # A cut can leave a fence open (an odd number of fence lines): close it before the note.
+        opens = re.findall(r'(?m)^(`{3,})', text)
+        if len(opens) % 2 == 1:
+            text += '\n' + max(opens, key=len)
+        text += '\n\n(result cut at 60 KiB; the run log has the rest)\n'
     return text
 
 

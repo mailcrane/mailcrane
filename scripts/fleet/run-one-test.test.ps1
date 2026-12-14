@@ -40,7 +40,7 @@ switch ($a) {
     'run list' {
         $after = (Test-Path -LiteralPath $flag) -and $mode -ne 'no-new'
         if ((Test-Path -LiteralPath $flag) -and $mode -eq 'hang-list') { Start-Sleep -Seconds 120 }
-        if ($after) { '[{"databaseId":222,"url":"https://example/runs/222"},{"databaseId":111,"url":"https://example/runs/111"}]' }
+        if ($after) { "[{`"databaseId`":222,`"url`":`"https://example/runs/222`",`"displayTitle`":`"One test: $($env:FAKE_GH_KIND) on feat-x`"},{`"databaseId`":111,`"url`":`"https://example/runs/111`",`"displayTitle`":`"One test: android on feat-x`"}]" }
         else { '[{"databaseId":111,"url":"https://example/runs/111"}]' }
         exit 0
     }
@@ -68,6 +68,7 @@ $env:FLEET_GH_RETRY_SECONDS = '1'
 function Invoke-Script([string] $Mode, [string] $RunMode, [string[]] $Extra) {
     $env:FAKE_GH_MODE = $Mode
     $env:FAKE_GH_RUN = $RunMode
+    $env:FAKE_GH_KIND = if ($Extra -contains '-Rust') { 'rust' } else { 'android' }
     Remove-Item -LiteralPath $env:FAKE_GH_LOG, "$($env:FAKE_GH_LOG).dispatched" -ErrorAction SilentlyContinue
     $psi = New-Object Diagnostics.ProcessStartInfo
     $psi.FileName = 'powershell.exe'
@@ -166,7 +167,7 @@ try {
     Check ($r.Code -eq 3 -and $r.Err -match 'rate-limited') "rate limit: exit 3 (got $($r.Code): $($r.Err))"
     Check (@($r.Log -split "`n" | Where-Object { $_ -like 'workflow run*' }).Count -eq 2) "rate limit: the dispatch is tried twice, then stops (log: $($r.Log))"
 } finally {
-    Remove-Item Env:FAKE_GH_LOG, Env:FAKE_GH_MODE, Env:FAKE_GH_RUN, Env:FLEET_GH_RATE_WAIT_SECONDS, Env:FLEET_GH_RETRY_SECONDS -ErrorAction SilentlyContinue
+    Remove-Item Env:FAKE_GH_LOG, Env:FAKE_GH_MODE, Env:FAKE_GH_RUN, Env:FAKE_GH_KIND, Env:FLEET_GH_RATE_WAIT_SECONDS, Env:FLEET_GH_RETRY_SECONDS -ErrorAction SilentlyContinue
     Remove-Item -Recurse -Force $dir -ErrorAction SilentlyContinue
 }
 if ($failed -gt 0) { Write-Host "$failed check(s) failed"; exit 1 }
