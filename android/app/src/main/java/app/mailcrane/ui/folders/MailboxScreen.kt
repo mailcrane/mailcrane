@@ -328,11 +328,8 @@ fun MailboxScreen(
                 // conversation it was opened from while that is still open, else the folder list (#1317). Both
                 // layouts come here.
                 val position = StepPosition(shownId, messageId, openedFrom, openThread?.first, state.selectedFolderId)
-                val next = stepTarget(position, origin, neighbours, listOrder, threadOrder, delta)
-                if (next != null) {
-                    openedFrom = next.from
-                    openMessage = next.messageId
-                }
+                // Opened as a tap opens it, so a draft in the conversation opens in compose (#1317 review).
+                openStep(stepTarget(position, origin, neighbours, listOrder, threadOrder, delta), openFrom)
             }
             val detail: @Composable () -> Unit = {
                 if (messageId != null) {

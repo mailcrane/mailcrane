@@ -1,6 +1,10 @@
 package app.mailcrane.ui.folders
 
+import app.mailcrane.core.FolderRole
+import app.mailcrane.core.FolderSummary
 import app.mailcrane.settings.AfterMoveAction
+import app.mailcrane.ui.compose.DraftRequest
+import kotlinx.coroutines.runBlocking
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNull
 import org.junit.Test
@@ -229,5 +233,31 @@ class AfterMoveTest {
         val position = StepPosition(12, 12, OpenedFrom.THREAD, openThreadId = 9, folderId = null)
         assertEquals(Step(13, OpenedFrom.THREAD), stepTarget(position, null, null, folder, thread, 1))
         assertNull(stepTarget(position.copy(shown = 99, opened = 98), null, null, folder, thread, 1))
+    }
+
+    @Test
+    fun aStepOntoAConversationsDraftOpensItInCompose() {
+        // #1317 review: Inbox 11, then the user's Drafts copy 12 of a reply. J from 11 goes through the lookup a
+        // tap goes through, so the draft opens in compose, not read-only on the message screen.
+        val draft = MessageOpening.Edit(DraftRequest(messageId = 12))
+        assertEquals(listOf(draft), stepsInDraftThread(open = 11, delta = 1))
+        // A message that isn't a draft still opens to read, and at the end nothing opens.
+        assertEquals(listOf(MessageOpening.Read(11)), stepsInDraftThread(open = 12, delta = -1))
+        assertEquals(emptyList<MessageOpening>(), stepsInDraftThread(open = 12, delta = 1))
+    }
+
+    /** What J/K open in the conversation Inbox 11, Drafts 12, looked up as a tap is (12 is the draft). */
+    private fun stepsInDraftThread(
+        open: Long,
+        delta: Int,
+    ): List<MessageOpening> {
+        val withDraft = listOf(11L, 12L)
+        val inbox = FolderSummary(1, "INBOX", FolderRole.INBOX, 0u, 2u)
+        val opened = mutableListOf<MessageOpening>()
+        val step = inThread(open, delta, threadOrder = withDraft, neighbours = neighboursIn(withDraft, open))
+        openStep(step) { id, from ->
+            opened += runBlocking { messageOpening(id, from, inbox) { if (it == 12L) 12L else null } }
+        }
+        return opened
     }
 }

@@ -23,8 +23,8 @@ sealed interface MessageOpening {
  * own list, or the draft [draftToEdit] names for it (the message itself in a Drafts folder, or the account's
  * Drafts copy of a message flagged `\Draft` elsewhere, such as Gmail's Starred or label copy). Compose edits only
  * a Drafts copy, so sending or discarding never expunges a copy from another folder (#1245 review). A row of the
- * Drafts folder's own list needs no lookup, so it still opens in compose if the lookup fails. J/K, the next
- * message after a move and a notification still open the message screen.
+ * Drafts folder's own list needs no lookup, so it still opens in compose if the lookup fails. J/K open what a tap
+ * would (#1317 review); the next message after a move and a notification still open the message screen.
  */
 suspend fun messageOpening(
     messageId: Long,

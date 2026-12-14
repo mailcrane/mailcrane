@@ -134,6 +134,17 @@ fun stepTarget(
 }
 
 /**
+ * Opens J/K's [step], if any, through [open]: the lookup a tap goes through (#1317 review), so a conversation's
+ * draft opens in compose as a tap on it would, never read-only on the message screen. At either end, nothing.
+ */
+fun openStep(
+    step: Step?,
+    open: (Long, OpenedFrom) -> Unit,
+) {
+    if (step != null) open(step.messageId, step.from)
+}
+
+/**
  * The screen as J/K finds it (#1317): the message shown (the copy, after a followed move), the one opened and
  * where from, the conversation open now and the folder shown.
  */
