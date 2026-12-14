@@ -1252,15 +1252,12 @@ impl Visibility {
         if breaks {
             self.past_first_line = self.stack.len();
         }
-        if VOID.contains(&name.as_str()) {
-            return Opened {
-                breaks,
-                pulls_left: false,
-            };
-        }
         let pulls_left = frame
             .margin_left
             .is_some_and(|m| m.px(self.font_px()) < 0.0);
+        if VOID.contains(&name.as_str()) {
+            return Opened { breaks, pulls_left };
+        }
         self.set_font_px(&mut frame);
         self.stack.push(frame);
         self.drop_leading_space = false;
@@ -1293,8 +1290,26 @@ impl Visibility {
         self.set_font_px(&mut frame);
         self.stack.push(frame);
         self.push_visible(text, out);
+        let font_px = self.font_px();
         // Pushing a frame marks nothing, so `past_first_line` is as it was.
-        self.stack.pop();
+        if let Some(frame) = self.stack.pop() {
+            // It ends here, as `close` ends an element: a negative right
+            // margin pulls what follows over a space.
+            if frame.margin_right.is_some_and(|m| m.px(font_px) < 0.0) {
+                self.drop_leading_space = true;
+            }
+        }
+    }
+
+    /// Whether the element `name` with `attrs` floats (`float:left|right`,
+    /// or an image's `align="left|right"`): it is drawn at the side of the
+    /// line, not where it is in the source (#2279 self-review).
+    pub(super) fn floats(name: &str, attrs: &[(&str, String)]) -> bool {
+        let aligned = name.eq_ignore_ascii_case("img")
+            && attrs.iter().any(|(a, v)| {
+                *a == "align" && matches!(v.trim().to_ascii_lowercase().as_str(), "left" | "right")
+            });
+        aligned || Frame::new(&name.to_ascii_lowercase(), attrs, None).floated
     }
 
     /// A closing tag. Returns whether it ends a line.

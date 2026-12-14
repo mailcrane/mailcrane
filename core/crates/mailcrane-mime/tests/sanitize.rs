@@ -2567,3 +2567,37 @@ mod alt_props {
         }
     }
 }
+
+/// #2279 self-review: a floated image's alt is drawn at the side of the line,
+/// so with other text in the link the order read may not be the one seen.
+#[test]
+fn a_floated_alt_beside_text_is_marked_not_checked() {
+    let cut = mailcrane_mime::LINK_TEXT_CUT;
+    for img in [
+        "<img align=\"left\" alt=\"example\">",
+        "<img align=\"RIGHT\" alt=\"example\">",
+        "<img style=\"float:left\" alt=\"example\">",
+    ] {
+        let html = format!("<a href=\"https://example.net/\">.com{img}</a>");
+        assert!(only_link_text(&html).ends_with(cut), "{img}");
+    }
+    // Alone in its link, or not floated, the order can't change.
+    let text =
+        only_link_text("<a href=\"https://acme.example/\"><img align=\"left\" alt=\"Acme\"></a>");
+    assert_eq!(text, "Acme");
+    let text = only_link_text(
+        "<a href=\"https://example.net/\">.com<img align=\"middle\" alt=\"example\"></a>",
+    );
+    assert_eq!(text, ".comexample");
+}
+
+/// #2279 self-review: a negative margin on the image can't pull its alt over
+/// a space, as the sanitiser drops every negative margin (#1013).
+#[test]
+fn a_negative_margin_on_an_image_is_dropped() {
+    let out = run(
+        "<a href=\"https://example.net/\">example <img style=\"margin-left:-0.4em\" alt=\".com\"></a>",
+        false,
+    );
+    assert!(!out.html.contains("-0.4em"), "{}", out.html);
+}

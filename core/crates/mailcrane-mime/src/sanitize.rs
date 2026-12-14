@@ -248,7 +248,9 @@ pub const LINK_TEXT_PARTS: char = '\u{2063}';
 /// Ends [`LinkText::text`] when some of the link's text was not kept
 /// (#2270): a part was cut at [`MAX_LINK_TEXT_CHARS`], or the collector
 /// stopped reading the link's text at its read limit, so a site the text
-/// names may be missing from it. U+2064 INVISIBLE PLUS: an invisible
+/// names may be missing from it; or (#2279) the link holds a floated
+/// image's alt beside other text, so the order read may not be the order
+/// drawn. U+2064 INVISIBLE PLUS: an invisible
 /// character, removed from the text itself, so the sender can't put one in.
 pub const LINK_TEXT_CUT: char = '\u{2064}';
 
@@ -513,6 +515,11 @@ fn collect_links(html: &str) -> Vec<LinkText> {
         /// Every character, invisible ones removed, the same line breaks,
         /// spaces collapsed.
         full: String,
+        /// Chunks of text and alts with something to read, counted to 2.
+        pieces: u8,
+        /// It holds the alt of a floated image, drawn at the side of the
+        /// line rather than where it is in the text (#2279 self-review).
+        floated: bool,
     }
     /// What an open `<a>` is.
     #[derive(Clone, Copy, PartialEq, Eq)]
@@ -543,6 +550,13 @@ fn collect_links(html: &str) -> Vec<LinkText> {
         chunk: &str,
         img: Option<&[(&str, String)]>,
     ) {
+        if link.pieces < 2
+            && chunk
+                .chars()
+                .any(|c| !c.is_whitespace() && !invisible_in_link_text(c))
+        {
+            link.pieces = link.pieces.saturating_add(1);
+        }
         if link.seen.len() < BUDGET {
             match img {
                 Some(attrs) => seen.push_visible_in("img", attrs, chunk, &mut link.seen),
@@ -597,12 +611,16 @@ fn collect_links(html: &str) -> Vec<LinkText> {
         // At the read limit, a later chunk may have gone unread (#2270
         // review: override pairs fill `seen` and then vanish from the text).
         let unread = link.seen.len() >= BUDGET || link.full.len() >= BUDGET;
+        // A floated image's alt is drawn away from its place in the text,
+        // so with other text in the link the order read may not be the
+        // order seen: not checked (#2279 self-review).
+        let reordered = link.floated && link.pieces > 1;
         let mut text = if full == visible {
             visible
         } else {
             format!("{visible}{LINK_TEXT_PARTS}{full}")
         };
-        if visible_cut || full_cut || unread {
+        if visible_cut || full_cut || unread || reordered {
             text.push(LINK_TEXT_CUT);
         }
         if let Some(slot) = links.get_mut(link.slot) {
@@ -699,6 +717,11 @@ fn collect_links(html: &str) -> Vec<LinkText> {
         if tag.name.eq_ignore_ascii_case("img") {
             let alt = attrs.iter().find(|(n, _)| *n == "alt").map(|(_, v)| v);
             if let (Some(link), Some(alt)) = (open.last_mut().filter(|_| past_cap == 0), alt) {
+                if visible::Visibility::floats(tag.name, &attrs)
+                    && alt.chars().any(|c| !c.is_whitespace())
+                {
+                    link.floated = true;
+                }
                 add_chunk(&mut seen, link, alt, Some(&attrs));
             }
         }
@@ -710,6 +733,8 @@ fn collect_links(html: &str) -> Vec<LinkText> {
                         slot: links.len(),
                         seen: String::new(),
                         full: String::new(),
+                        pieces: 0,
+                        floated: false,
                     });
                     links.push(LinkText {
                         href: href.clone(),
