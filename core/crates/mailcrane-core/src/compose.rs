@@ -1285,6 +1285,10 @@ mod tests {
     struct OnePassword;
 
     impl SecretStore for OnePassword {
+        // Not shared: work runs in the caller (#1816).
+        fn shared(&self) -> Option<std::sync::Arc<dyn SecretStore>> {
+            None
+        }
         fn put(
             &self,
             _: &SecretKey,

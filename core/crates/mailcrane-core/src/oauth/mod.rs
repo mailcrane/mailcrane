@@ -19,7 +19,7 @@ mod tokens;
 
 pub use flow::{begin, complete, refresh, revoke, AuthRequest, PendingAuth, Tokens};
 pub use provider::OAuthProvider;
-pub use tokens::{AccessToken, TokenCache};
+pub use tokens::{AccessToken, AfterSave, TokenCache};
 
 /// The process-wide access-token cache (memory only), shared by sync,
 /// sending and setup. Entries are per database ([`TokenCache`]), so one

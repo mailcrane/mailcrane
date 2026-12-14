@@ -54,6 +54,10 @@ impl Secrets {
 }
 
 impl SecretStore for Secrets {
+    // Not shared: work runs in the caller (#1816).
+    fn shared(&self) -> Option<std::sync::Arc<dyn SecretStore>> {
+        None
+    }
     fn put(&self, key: &SecretKey, value: &StoredSecret) -> Result<(), SecretError> {
         if *self.fail_puts.lock().expect("lock") {
             return Err(SecretError::Unavailable);
@@ -93,6 +97,10 @@ impl SecretStore for Secrets {
 struct NoReads;
 
 impl SecretStore for NoReads {
+    // Not shared: work runs in the caller (#1816).
+    fn shared(&self) -> Option<std::sync::Arc<dyn SecretStore>> {
+        None
+    }
     fn put(&self, _: &SecretKey, _: &StoredSecret) -> Result<(), SecretError> {
         panic!("no secret may be written");
     }
