@@ -245,6 +245,13 @@ pub const MAX_LINK_TEXT_CHARS: usize = 200;
 /// sender can't put one in.
 pub const LINK_TEXT_PARTS: char = '\u{2063}';
 
+/// Ends [`LinkText::text`] when some of the link's text was not kept
+/// (#2270): a part was cut at [`MAX_LINK_TEXT_CHARS`], or the collector
+/// stopped reading the link's text at its read limit, so a site the text
+/// names may be missing from it. U+2064 INVISIBLE PLUS: an invisible
+/// character, removed from the text itself, so the sender can't put one in.
+pub const LINK_TEXT_CUT: char = '\u{2064}';
+
 /// A link in sanitised HTML and the text the reader sees for it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LinkText {
@@ -255,7 +262,8 @@ pub struct LinkText {
     /// different, [`LINK_TEXT_PARTS`] and the full text as written (every
     /// character, logical order, as before #976). Invisible characters are
     /// removed and whitespace collapsed in both; each part is at most
-    /// [`MAX_LINK_TEXT_CHARS`] characters. May be empty.
+    /// [`MAX_LINK_TEXT_CHARS`] characters. Then [`LINK_TEXT_CUT`] when some
+    /// of the text was not kept. May be empty.
     pub text: String,
 }
 
@@ -525,14 +533,17 @@ fn collect_links(html: &str) -> Vec<LinkText> {
     }
     // Only the first part of long text is needed.
     const BUDGET: usize = MAX_LINK_TEXT_CHARS.saturating_mul(8);
-    let collapse = |s: &str| -> String {
+    // The text, and whether it was cut.
+    let collapse = |s: &str| -> (String, bool) {
         let kept: String = s.chars().filter(|c| !invisible_in_link_text(*c)).collect();
         let words = kept
             .split(space_in_link_text)
             .filter(|w| !w.is_empty())
             .collect::<Vec<_>>()
             .join(" ");
-        words.chars().take(MAX_LINK_TEXT_CHARS).collect()
+        let mut chars = words.chars();
+        let text: String = chars.by_ref().take(MAX_LINK_TEXT_CHARS).collect();
+        (text, chars.next().is_some())
     };
     // `links` stays in the order the links opened: each takes its slot at
     // `<a>` (with empty text) and gets its text when it closes, so the
@@ -555,13 +566,19 @@ fn collect_links(html: &str) -> Vec<LinkText> {
     // they are all inside every collected link still open.
     let mut past_cap: usize = 0;
     let finish = |links: &mut Vec<LinkText>, link: Open| {
-        let visible = collapse(&drawn_order(&link.seen));
-        let full = collapse(&link.full);
-        let text = if full == visible {
+        let (visible, visible_cut) = collapse(&drawn_order(&link.seen));
+        let (full, full_cut) = collapse(&link.full);
+        // At the read limit, a later chunk may have gone unread (#2270
+        // review: override pairs fill `seen` and then vanish from the text).
+        let unread = link.seen.len() >= BUDGET || link.full.len() >= BUDGET;
+        let mut text = if full == visible {
             visible
         } else {
             format!("{visible}{LINK_TEXT_PARTS}{full}")
         };
+        if visible_cut || full_cut || unread {
+            text.push(LINK_TEXT_CUT);
+        }
         if let Some(slot) = links.get_mut(link.slot) {
             slot.text = text;
         }
@@ -2503,7 +2520,9 @@ mod tests {
             html.push_str("</a>");
             let out = run(&html, false);
             for link in &out.links {
-                let parts: Vec<&str> = link.text.split(LINK_TEXT_PARTS).collect();
+                let text = link.text.strip_suffix(LINK_TEXT_CUT).unwrap_or(&link.text);
+                prop_assert!(!text.contains(LINK_TEXT_CUT));
+                let parts: Vec<&str> = text.split(LINK_TEXT_PARTS).collect();
                 prop_assert!(parts.len() <= 2);
                 for part in parts {
                     prop_assert!(part.chars().count() <= MAX_LINK_TEXT_CHARS);

@@ -1007,6 +1007,42 @@ fn a_cut_copy_of_the_href_is_not_hidden_by_an_honest_one() {
 }
 
 #[test]
+fn a_site_drawn_after_override_filler_past_the_read_limit_is_not_checked() {
+    // #2270 review: override pairs fill the read limit of the drawn text
+    // and vanish from it, so the drawn part ends up short and empty, and
+    // the reversed site that follows is never read into it.
+    let pairs_filler = "\u{202E}\u{202C}".repeat(540);
+    let html = format!(
+        "<a href=\"{SPOOF_HREF}\"><span hidden>{pairs_filler}</span><b></b>\u{202E}nigol/moc.elpmaxe//:sptth</a>"
+    );
+    let links = collected(&html);
+    let links = pairs(&links);
+    assert_eq!(links.len(), 1);
+    let text = links.first().map(|(_, t)| *t).unwrap_or_default();
+    assert!(text.ends_with(mailcrane_mime::LINK_TEXT_CUT), "{text:?}");
+    assert!(
+        check_link(SPOOF_HREF, link_text_for(SPOOF_HREF, links.iter().copied()))
+            .warnings
+            .is_empty()
+    );
+    let check = check_tapped_link(SPOOF_HREF, SPOOF_HREF, &links);
+    assert_eq!(check.warnings, vec![LinkWarning::TextNotChecked]);
+}
+
+#[test]
+fn a_tapped_url_too_long_to_look_up_is_not_checked() {
+    // Cleaning drops the long tracking query, so the target itself is short.
+    let tapped = format!("{SPOOF_HREF}?utm_source={}", "a".repeat(3000));
+    let links = [(tapped.as_str(), SPOOF_TEXT)];
+    let check = check_tapped_link(&tapped, SPOOF_HREF, &links);
+    assert_eq!(check.warnings, vec![LinkWarning::TextNotChecked]);
+    // Without links (not HTML) nothing changes.
+    assert!(check_tapped_link(&tapped, SPOOF_HREF, &[])
+        .warnings
+        .is_empty());
+}
+
+#[test]
 fn text_shorter_than_the_cut_is_checked_as_before() {
     // 180 characters and the site: the whole text fits, and is compared.
     let short = format!("{}{SPOOF_TEXT}", "word ".repeat(30));
@@ -1022,4 +1058,9 @@ fn text_shorter_than_the_cut_is_checked_as_before() {
     let words = "word ".repeat(30);
     let honest = [(X, words.trim_end())];
     assert!(check_tapped_link(X, X, &honest).warnings.is_empty());
+    // Exactly at the limit but not cut: no marker, no warning.
+    let at_limit = collected(&format!("<a href=\"{X}\">{}</a>", "w".repeat(200)));
+    assert!(check_tapped_link(X, X, &pairs(&at_limit))
+        .warnings
+        .is_empty());
 }

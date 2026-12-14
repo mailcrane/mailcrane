@@ -68,7 +68,7 @@ pub fn priority_of(
 }
 pub use sanitize::{
     blank_in_link_text, invisible_in_link_text, sanitize_html, LinkText, SanitizeOptions,
-    SanitizedHtml, LINK_TEXT_PARTS, MAX_LINKS, MAX_LINK_TEXT_CHARS,
+    SanitizedHtml, LINK_TEXT_CUT, LINK_TEXT_PARTS, MAX_LINKS, MAX_LINK_TEXT_CHARS,
 };
 pub use trackers::{TrackerHit, TrackerKind};
 

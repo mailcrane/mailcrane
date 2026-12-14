@@ -3,7 +3,7 @@
 
 use mailcrane_mime::auth::org_domain;
 use mailcrane_mime::{
-    blank_in_link_text, invisible_in_link_text, LINK_TEXT_PARTS, MAX_LINKS, MAX_LINK_TEXT_CHARS,
+    blank_in_link_text, invisible_in_link_text, LINK_TEXT_CUT, LINK_TEXT_PARTS, MAX_LINKS,
 };
 use url::{Host, Url};
 
@@ -40,8 +40,9 @@ pub enum LinkWarning {
     /// The text of the tapped link may not have been compared with where it
     /// goes (#2270): the message's link list is full ([`MAX_LINKS`]), so the
     /// tapped link, or a copy of its href with other text, may be one the
-    /// list could not hold; or the text the reader saw was cut at
-    /// [`MAX_LINK_TEXT_CHARS`], so a site named after the cut was never read.
+    /// list could not hold; or some of the link's text was not kept
+    /// ([`LINK_TEXT_CUT`]), so a site it names may never have been read; or
+    /// the tapped URL is too long to look its text up.
     TextNotChecked,
 }
 
@@ -321,9 +322,11 @@ fn pick<'a>(url: &str, matching: &[&'a str]) -> Option<&'a str> {
 /// an `http` or `https` link also gets [`LinkWarning::TextNotChecked`] when
 /// `links` holds [`MAX_LINKS`] entries (the list may have been cut, and a
 /// spoof past the cap can share its href with an honest link inside it, so
-/// no lookup can tell: every tap warns), or when a part of the text of any
-/// link with the tapped href is [`MAX_LINK_TEXT_CHARS`] characters long (it
-/// may have been cut before a site it names). Never panics.
+/// no lookup can tell: every tap warns), when the text of any link with the
+/// tapped href ends in [`LINK_TEXT_CUT`] (some of it was not kept, maybe a
+/// site it names), or when `tapped` is longer than 2,048 bytes and `links`
+/// isn't empty (its text isn't looked up; the cleaned `target` may be short
+/// enough not to warn [`LinkWarning::TooLong`]). Never panics.
 pub fn check_tapped_link(tapped: &str, target: &str, links: &[(&str, &str)]) -> LinkCheck {
     let matching = matching(tapped, links.iter().copied());
     let mut out = check_link(target, pick(tapped, &matching));
@@ -331,11 +334,9 @@ pub fn check_tapped_link(tapped: &str, target: &str, links: &[(&str, &str)]) -> 
         return out;
     }
     let full = links.len() >= MAX_LINKS;
-    let cut = matching.iter().any(|text| {
-        text.split(LINK_TEXT_PARTS)
-            .any(|part| part.chars().count() >= MAX_LINK_TEXT_CHARS)
-    });
-    if full || cut {
+    let cut = matching.iter().any(|text| text.ends_with(LINK_TEXT_CUT));
+    let unlooked = tapped.len() > MAX_LINK_BYTES && !links.is_empty();
+    if full || cut || unlooked {
         out.warnings.push(LinkWarning::TextNotChecked);
     }
     out

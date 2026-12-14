@@ -804,10 +804,17 @@ fn sanitize_link_collection_is_capped_and_changes_nothing() {
     assert_eq!(out.links.len(), mailcrane_mime::MAX_LINKS);
     let long = format!("<a href=\"https://example.org/\">{}</a>", "y".repeat(1000));
     let out = run(&long, false);
+    // Cut, and marked as cut (#2270).
     assert_eq!(
-        out.links[0].text.chars().count(),
-        mailcrane_mime::MAX_LINK_TEXT_CHARS
+        out.links[0].text,
+        format!(
+            "{}{}",
+            "y".repeat(mailcrane_mime::MAX_LINK_TEXT_CHARS),
+            mailcrane_mime::LINK_TEXT_CUT
+        )
     );
+    let exact = format!("<a href=\"https://example.org/\">{}</a>", "y".repeat(200));
+    assert_eq!(run(&exact, false).links[0].text, "y".repeat(200));
     // Unclosed, stray and href-less anchors don't panic or leak into the list.
     let odd = run(
         "</a><a href=\"https://example.org/\">open<a>none</a></a><a href=\"mailto:a@example.org\">m",
