@@ -808,12 +808,178 @@ fn sanitize_link_collection_is_capped_and_changes_nothing() {
         out.links[0].text.chars().count(),
         mailcrane_mime::MAX_LINK_TEXT_CHARS
     );
-    // Unclosed and href-less anchors don't panic or leak into the list.
+    // Unclosed, stray and href-less anchors don't panic or leak into the list.
     let odd = run(
-        "<a href=\"https://example.org/\">open<a>none</a><a href=\"mailto:a@example.org\">m",
+        "</a><a href=\"https://example.org/\">open<a>none</a></a><a href=\"mailto:a@example.org\">m",
         false,
     );
     assert_eq!(odd.links.len(), 2);
+}
+
+// #2265: inside a `<td>` or `<caption>` the tree builder keeps the outer
+// `<a>` open, so links nest in the sanitised output; the text after the
+// inner link belongs to the outer one, as a tap on it opens the outer href.
+
+/// `(href, text)` of each collected link, in order.
+fn link_pairs(out: &SanitizedHtml) -> Vec<(&str, &str)> {
+    out.links
+        .iter()
+        .map(|l| (l.href.as_str(), l.text.as_str()))
+        .collect()
+}
+
+#[test]
+fn link_text_after_a_table_inside_a_link_goes_to_the_outer_link() {
+    let out = run(
+        "<a href=\"https://example.net/x\"><table><tr><td>\
+         <a href=\"https://example.net/y\"></a></td></tr></table>\
+         https://example.com/login</a>",
+        false,
+    );
+    assert_eq!(
+        link_pairs(&out),
+        vec![
+            ("https://example.net/x", "https://example.com/login"),
+            ("https://example.net/y", ""),
+        ],
+        "{}",
+        out.html
+    );
+    // The inner link's own text stays its own; upper-case tags the same.
+    let out = run(
+        "<A HREF=\"https://example.net/x\"><TABLE><TR><TD>\
+         <A HREF=\"https://example.net/y\">y</A ></TD></TR></TABLE>\
+         https://example.com/login</A >",
+        false,
+    );
+    assert_eq!(
+        link_pairs(&out),
+        vec![
+            ("https://example.net/x", "https://example.com/login"),
+            ("https://example.net/y", "y"),
+        ],
+        "{}",
+        out.html
+    );
+}
+
+#[test]
+fn link_text_after_a_caption_inside_a_link_goes_to_the_outer_link() {
+    let out = run(
+        "<a href=\"https://example.net/x\"><table><caption>\
+         <a href=\"https://example.net/y\">y</a></caption></table>\
+         https://example.com/login</a>",
+        false,
+    );
+    assert_eq!(
+        link_pairs(&out),
+        vec![
+            ("https://example.net/x", "https://example.com/login"),
+            ("https://example.net/y", "y"),
+        ],
+        "{}",
+        out.html
+    );
+}
+
+#[test]
+fn link_text_after_a_table_inside_a_link_two_tables_deep() {
+    let out = run(
+        "<a href=\"https://x.example/\"><table><tr><td>\
+         <a href=\"https://y.example/\"><table><tr><td>\
+         <a href=\"https://z.example/\"></a></td></tr></table>T2</a>\
+         </td></tr></table>T1</a>",
+        false,
+    );
+    assert_eq!(
+        link_pairs(&out),
+        vec![
+            ("https://x.example/", "T1"),
+            ("https://y.example/", "T2"),
+            ("https://z.example/", ""),
+        ],
+        "{}",
+        out.html
+    );
+}
+
+#[test]
+fn link_text_after_a_table_href_less_inner_anchor_text_goes_to_outer() {
+    let out = run(
+        "<a href=\"https://example.net/x\"><table><tr><td>\
+         <a>https://example.com/</a></td></tr></table>login</a>",
+        false,
+    );
+    assert_eq!(
+        link_pairs(&out),
+        vec![("https://example.net/x", "https://example.com/ login")],
+        "{}",
+        out.html
+    );
+}
+
+#[test]
+fn link_text_after_a_table_unclosed_and_stray_anchors() {
+    // The inner link never closes before the outer `</a>`, and stray `</a>`
+    // close nothing: the tree builder decides the nesting, the collector
+    // follows its output.
+    let out = run(
+        "</a></a><a href=\"https://example.net/x\"><table><tr><td>\
+         <a href=\"https://example.net/y\">y</td></tr></table>\
+         https://example.com/<br>login</a></a>",
+        false,
+    );
+    assert_eq!(
+        link_pairs(&out),
+        vec![
+            ("https://example.net/x", "https://example.com/ login"),
+            ("https://example.net/y", "y"),
+        ],
+        "{}",
+        out.html
+    );
+    // Entities after the table still decode in the outer link's text.
+    let out = run(
+        "<a href=\"https://example.net/x\"><table><tr><td>\
+         <a href=\"https://example.net/y\">y</a></td></tr></table>\
+         https://example&#46;com/login&amp;x</a>",
+        false,
+    );
+    assert_eq!(
+        out.links.first().map(|l| l.text.as_str()),
+        Some("https://example.com/login&x"),
+        "{}",
+        out.html
+    );
+}
+
+#[test]
+fn link_text_after_a_table_hidden_inner_link_stays_hidden() {
+    let out = run(
+        "<a href=\"https://example.net/x\">shop<table><tr><td>\
+         <a href=\"https://example.net/y\"><span style=\"color:#fff\">https://example.com/</span></a>\
+         </td></tr></table>now</a>",
+        false,
+    );
+    let inner = out
+        .links
+        .iter()
+        .find(|l| l.href == "https://example.net/y")
+        .map(|l| l.text.as_str());
+    // White on white: nothing seen, the full text second, as before #2265.
+    let sep = mailcrane_mime::LINK_TEXT_PARTS;
+    assert_eq!(
+        inner.map(str::to_owned),
+        Some(format!("{sep}https://example.com/")),
+        "{}",
+        out.html
+    );
+    assert_eq!(
+        out.links.first().map(|l| l.text.as_str()),
+        Some("shop now"),
+        "{}",
+        out.html
+    );
 }
 
 // #958 (the lead's decision): layout properties for real email layouts, each kept only with safe values.

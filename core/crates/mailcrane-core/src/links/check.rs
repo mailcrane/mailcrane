@@ -265,6 +265,18 @@ const FILE_EXTENSIONS: &[&str] = &[
 /// reports a canonical URL (lowercase host, punycode, percent-escapes), so
 /// both sides are compared in that form: the WHATWG URL serialisation, which
 /// is what Chromium produces for `http` and `https`.
+///
+/// An href isn't unique in a message (#2266): several links can point at
+/// it, and the reader may have tapped any of them. So when more than one
+/// matches, any mismatch wins: the first text that makes
+/// [`check_link`]`(url, text)` warn [`LinkWarning::TextHostMismatch`], else
+/// the first non-empty text, else the first (empty) one. An honest copy
+/// first, or an empty one (as nested links leave, #2265), can't hide a
+/// spoofed copy. `None` when no link matches. The probe uses the tapped
+/// `url`; the app checks the cleaned link, which differs only in its query
+/// ([`super::clean_url`]), so the host compared is the same. Linear: one
+/// `canonical_href` per link, and [`check_link`] only when two or more
+/// match.
 pub fn link_text_for<'a, I>(url: &str, links: I) -> Option<&'a str>
 where
     I: IntoIterator<Item = (&'a str, &'a str)>,
@@ -273,10 +285,26 @@ where
         return None;
     }
     let wanted = canonical_href(url);
-    links
+    let matching: Vec<&'a str> = links
         .into_iter()
-        .find(|(href, _)| href.len() <= MAX_LINK_BYTES && canonical_href(href) == wanted)
+        .filter(|(href, _)| href.len() <= MAX_LINK_BYTES && canonical_href(href) == wanted)
         .map(|(_, text)| text)
+        .collect();
+    if let [only] = matching.as_slice() {
+        return Some(*only);
+    }
+    let lies = |text: &&str| {
+        check_link(url, Some(text))
+            .warnings
+            .iter()
+            .any(|w| matches!(w, LinkWarning::TextHostMismatch { .. }))
+    };
+    matching
+        .iter()
+        .find(|text| !text.is_empty() && lies(text))
+        .or_else(|| matching.iter().find(|text| !text.is_empty()))
+        .or_else(|| matching.first())
+        .copied()
 }
 
 /// `href` in canonical form when it parses, otherwise as it is.
