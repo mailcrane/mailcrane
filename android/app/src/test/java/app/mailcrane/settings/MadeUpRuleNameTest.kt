@@ -16,7 +16,8 @@ import org.robolectric.annotation.Config
 class MadeUpRuleNameTest {
     private val res = ApplicationProvider.getApplicationContext<Application>().resources
     private val reading = FolderSummary(id = 5, displayName = "Reading", role = null, depth = 0u, unreadCount = 0u)
-    private val inbox = FolderSummary(id = 6, displayName = "INBOX", role = FolderRole.INBOX, depth = 0u, unreadCount = 0u)
+    private val inbox =
+        FolderSummary(id = 6, displayName = "INBOX", role = FolderRole.INBOX, depth = 0u, unreadCount = 0u)
 
     private fun name(
         conditions: List<ConditionDraft>,

@@ -222,83 +222,104 @@ internal fun ConditionValueField(
     var open by remember { mutableStateOf(false) }
     val showing = open && suggestions.isNotEmpty() && !olderThan
     val announce =
-        if (showing) pluralStringResource(R.plurals.rules_suggestions_shown, suggestions.size, suggestions.size) else null
-    Column(modifier) {
-        ExposedDropdownMenuBox(expanded = showing, onExpandedChange = { open = it }) {
-            OutlinedTextField(
-                value = condition.text,
-                onValueChange = { typed ->
-                    // A value is one line: a pasted line break would never match.
-                    val text = if (olderThan) daysOnly(typed) else typed.replace(Regex("[\\r\\n]+"), " ")
-                    open = true
-                    onText(text)
-                    if (!olderThan) onAsk(text)
-                },
-                label = { Text(label) },
-                // A long value wraps in the field rather than scrolling out of sight.
-                maxLines = 4,
-                keyboardOptions =
-                    KeyboardOptions(
-                        keyboardType =
-                            when (condition.kind) {
-                                ConditionKind.FROM, ConditionKind.TO_CC -> KeyboardType.Email
-                                ConditionKind.OLDER_THAN -> KeyboardType.Number
-                                else -> KeyboardType.Text
-                            },
-                        imeAction = ImeAction.Done,
-                    ),
-                modifier =
-                    Modifier
-                        .fillMaxWidth()
-                        .then(focusRequester?.let { Modifier.focusRequester(it) } ?: Modifier)
-                        .onFocusChanged { focus ->
-                            if (focus.isFocused && !olderThan) {
-                                open = true
-                                onAsk(condition.text)
-                            } else if (!focus.isFocused) {
-                                open = false
-                            }
-                        }.menuAnchor(ExposedDropdownMenuAnchorType.PrimaryEditable)
-                        .semantics { announce?.let { stateDescription = it } }
-                        .testTag("rule-condition-value"),
+        if (showing) {
+            pluralStringResource(
+                R.plurals.rules_suggestions_shown,
+                suggestions.size,
+                suggestions.size,
             )
-            ExposedDropdownMenu(expanded = showing, onDismissRequest = { open = false }) {
-                suggestions.forEach { s ->
-                    val detail =
-                        when {
-                            s.detail.isNotBlank() && s.messages > 0u ->
-                                pluralStringResource(
-                                    R.plurals.rules_suggestion_detail,
-                                    s.messages.toCount(),
-                                    isolate(s.detail),
-                                    s.messages.toCount(),
-                                )
-                            s.detail.isNotBlank() -> isolate(s.detail)
-                            s.messages > 0u ->
-                                pluralStringResource(R.plurals.rules_suggestion_count, s.messages.toCount(), s.messages.toCount())
-                            else -> null
-                        }
-                    DropdownMenuItem(
-                        text = {
-                            Column(Modifier.padding(vertical = 4.dp)) {
-                                // Text from mail: isolated, so an RTL value can't reorder what's around it; one line
-                                // in the menu (the field shows it whole once picked).
-                                Text(isolate(s.shown), maxLines = 1, overflow = TextOverflow.Ellipsis)
-                                detail?.let {
-                                    Text(
-                                        it,
-                                        style = MaterialTheme.typography.bodySmall,
-                                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                                    )
-                                }
-                            }
+        } else {
+            null
+        }
+    // The field; [anchor] ties the suggestions menu to it. Older than has no menu, so it isn't announced as a
+    // dropdown list.
+    val field: @Composable (Modifier) -> Unit = { anchor ->
+        OutlinedTextField(
+            value = condition.text,
+            onValueChange = { typed ->
+                // A value is one line: a pasted line break would never match.
+                val text = if (olderThan) daysOnly(typed) else typed.replace(Regex("[\\r\\n]+"), " ")
+                open = true
+                onText(text)
+                if (!olderThan) onAsk(text)
+            },
+            label = { Text(label) },
+            // A long value wraps in the field rather than scrolling out of sight.
+            maxLines = 4,
+            keyboardOptions =
+                KeyboardOptions(
+                    keyboardType =
+                        when (condition.kind) {
+                            ConditionKind.FROM, ConditionKind.TO_CC -> KeyboardType.Email
+                            ConditionKind.OLDER_THAN -> KeyboardType.Number
+                            else -> KeyboardType.Text
                         },
-                        onClick = {
+                    imeAction = ImeAction.Done,
+                ),
+            modifier =
+                Modifier
+                    .fillMaxWidth()
+                    .then(focusRequester?.let { Modifier.focusRequester(it) } ?: Modifier)
+                    .onFocusChanged { focus ->
+                        if (focus.isFocused && !olderThan) {
+                            open = true
+                            onAsk(condition.text)
+                        } else if (!focus.isFocused) {
                             open = false
-                            onText(s.value)
-                        },
-                        modifier = Modifier.heightIn(min = 48.dp).testTag("rule-suggestion"),
-                    )
+                        }
+                    }.then(anchor)
+                    .semantics { announce?.let { stateDescription = it } }
+                    .testTag("rule-condition-value"),
+        )
+    }
+    Column(modifier) {
+        if (olderThan) {
+            field(Modifier)
+        } else {
+            ExposedDropdownMenuBox(expanded = showing, onExpandedChange = { open = it }) {
+                field(Modifier.menuAnchor(ExposedDropdownMenuAnchorType.PrimaryEditable))
+                ExposedDropdownMenu(expanded = showing, onDismissRequest = { open = false }) {
+                    suggestions.forEach { s ->
+                        val detail =
+                            when {
+                                s.detail.isNotBlank() && s.messages > 0u ->
+                                    pluralStringResource(
+                                        R.plurals.rules_suggestion_detail,
+                                        s.messages.toCount(),
+                                        isolate(s.detail),
+                                        s.messages.toCount(),
+                                    )
+                                s.detail.isNotBlank() -> isolate(s.detail)
+                                s.messages > 0u ->
+                                    pluralStringResource(
+                                        R.plurals.rules_suggestion_count,
+                                        s.messages.toCount(),
+                                        s.messages.toCount(),
+                                    )
+                                else -> null
+                            }
+                        DropdownMenuItem(
+                            text = {
+                                Column(Modifier.padding(vertical = 4.dp)) {
+                                    // Text from mail: isolated, so an RTL value can't reorder what's around it; one line
+                                    // in the menu (the field shows it whole once picked).
+                                    Text(isolate(s.shown), maxLines = 1, overflow = TextOverflow.Ellipsis)
+                                    detail?.let {
+                                        Text(
+                                            it,
+                                            style = MaterialTheme.typography.bodySmall,
+                                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                        )
+                                    }
+                                }
+                            },
+                            onClick = {
+                                open = false
+                                onText(s.value)
+                            },
+                            modifier = Modifier.heightIn(min = 48.dp).testTag("rule-suggestion"),
+                        )
+                    }
                 }
             }
         }

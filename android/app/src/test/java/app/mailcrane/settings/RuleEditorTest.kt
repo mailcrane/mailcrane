@@ -16,6 +16,7 @@ import androidx.compose.ui.test.assertIsEnabled
 import androidx.compose.ui.test.assertIsNotEnabled
 import androidx.compose.ui.test.assertIsToggleable
 import androidx.compose.ui.test.hasClickAction
+import androidx.compose.ui.test.hasSetTextAction
 import androidx.compose.ui.test.hasText
 import androidx.compose.ui.test.junit4.createComposeRule
 import androidx.compose.ui.test.onAllNodesWithTag
@@ -25,10 +26,10 @@ import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performClick
 import androidx.compose.ui.test.performScrollTo
 import androidx.compose.ui.test.performTextInput
+import app.mailcrane.R
 import app.mailcrane.core.FolderSummary
 import app.mailcrane.core.RulePreviewRow
 import app.mailcrane.core.RuleValueSuggestion
-import app.mailcrane.R
 import app.mailcrane.ui.theme.MailcraneTheme
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -140,7 +141,9 @@ class RuleEditorTest {
         compose.onNodeWithTag(RUN_NOW_REASON_TAG, useUnmergedTree = true).assertDoesNotExist()
     }
 
-    private val isDropdown = SemanticsMatcher.expectValue(SemanticsProperties.Role, Role.DropdownList)
+    // The pickers: read-only dropdowns. (A value field with suggestions is an editable one, as Material makes it.)
+    private val isDropdown =
+        SemanticsMatcher.expectValue(SemanticsProperties.Role, Role.DropdownList) and !hasSetTextAction()
 
     @Test
     fun aConditionFieldOffersValuesFromMailAndPicksOne() {
@@ -177,7 +180,7 @@ class RuleEditorTest {
         shown.assertCountEquals(2)
         compose.onNodeWithText("Ann <ann@example.org>", substring = true).assertExists()
         compose.onNodeWithText("12 messages").assertExists()
-        compose.onNodeWithText("@example.org", substring = true, useUnmergedTree = true).assertExists()
+        compose.onAllNodesWithText("@example.org", substring = true).assertCountEquals(2)
         shown[0].performClick()
         assertEquals("ann@example.org", draft.conditions.single().text)
         compose.onAllNodesWithTag("rule-suggestion").assertCountEquals(0)
@@ -214,7 +217,7 @@ class RuleEditorTest {
         }
         compose.onNodeWithTag("rule-condition-value").performTextInput("3 0d")
         assertEquals("30", draft.conditions.single().text)
-        compose.onNodeWithText("90 days").performClick()
+        compose.onNodeWithText("90 days").performScrollTo().performClick()
         assertEquals("90", draft.conditions.single().text)
     }
 

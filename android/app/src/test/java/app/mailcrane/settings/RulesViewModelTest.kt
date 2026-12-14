@@ -16,8 +16,8 @@ import app.mailcrane.core.RuleLocation
 import app.mailcrane.core.RulePreview
 import app.mailcrane.core.RulePreviewRow
 import app.mailcrane.core.RuleRunsOn
-import app.mailcrane.core.RulesCore
 import app.mailcrane.core.RuleValueSuggestion
+import app.mailcrane.core.RulesCore
 import app.mailcrane.core.RulesFailure
 import app.mailcrane.core.ServerRulesNotice
 import app.mailcrane.core.ServerSearchResult
@@ -27,8 +27,8 @@ import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.test.UnconfinedTestDispatcher
 import kotlinx.coroutines.test.advanceTimeBy
-import kotlinx.coroutines.test.runCurrent
 import kotlinx.coroutines.test.resetMain
+import kotlinx.coroutines.test.runCurrent
 import kotlinx.coroutines.test.runTest
 import kotlinx.coroutines.test.setMain
 import org.junit.After
@@ -782,5 +782,35 @@ class RulesViewModelTest {
             assertEquals(listOf("Subject “sale” → Mark read", "Mine"), core.saved.map { it.name })
             // With neither, it stays in the editor.
             assertEquals(false, vm.save(subjectDraft("sale")))
+        }
+
+    @Test
+    fun removingAConditionDropsItsSuggestions() =
+        runTest {
+            // #2333 self-review: suggestions go with their condition's place, so a removal must not leave them
+            // under the condition that moved up.
+            val core = FakeRules().apply { suggest = { p -> listOf(RuleValueSuggestion("$p@x.org", p, "", 1u)) } }
+            val vm = RulesViewModel(core, FakeMailbox(), 7)
+            val two = RuleDraft(conditions = listOf(ConditionDraft(ConditionKind.FROM, "ali"), ConditionDraft()))
+            vm.editorChanged(two)
+            vm.askSuggestions(0, ConditionKind.FROM, "ali")
+            advanceTimeBy(SUGGEST_DEBOUNCE_MS + 1)
+            runCurrent()
+            assertNotNull(vm.suggestions.value)
+            vm.editorChanged(two.copy(conditions = two.conditions.drop(1)))
+            assertNull(vm.suggestions.value)
+            // A change of kind at the asking condition drops them too; typing doesn't.
+            vm.editorChanged(two)
+            vm.askSuggestions(0, ConditionKind.FROM, "ali")
+            advanceTimeBy(SUGGEST_DEBOUNCE_MS + 1)
+            runCurrent()
+            vm.editorChanged(
+                two.copy(conditions = listOf(ConditionDraft(ConditionKind.FROM, "alic"), ConditionDraft())),
+            )
+            assertNotNull(vm.suggestions.value)
+            vm.editorChanged(
+                two.copy(conditions = listOf(ConditionDraft(ConditionKind.SUBJECT, "alic"), ConditionDraft())),
+            )
+            assertNull(vm.suggestions.value)
         }
 }

@@ -38,6 +38,7 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.saveable.rememberSaveable
@@ -90,9 +91,9 @@ import dagger.assisted.AssistedFactory
 import dagger.assisted.AssistedInject
 import dagger.hilt.android.lifecycle.HiltViewModel
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
-import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.collectLatest
 import kotlinx.coroutines.flow.combine
@@ -341,7 +342,18 @@ class RulesViewModel
          */
         fun editorChanged(draft: RuleDraft?) {
             if (draft == null || draft.id != editorDraft.value?.id) showAll.value = false
-            if (draft == null) suggestAsk.value = null
+            // Suggestions belong to a condition by its place: once one is added or removed, or the asking one changes
+            // kind, they'd show under another, so they go (#2333 self-review).
+            val ask = suggestAsk.value
+            val stale =
+                draft == null ||
+                    draft.conditions.size != editorDraft.value?.conditions?.size ||
+                    ask != null &&
+                    draft.conditions.getOrNull(ask.index)?.kind != ask.kind
+            if (stale) {
+                suggestAsk.value = null
+                _suggestions.value = null
+            }
             editorDraft.value = draft
         }
 
@@ -930,7 +942,12 @@ fun RulesScreen(
             preview = preview,
             onShowAll = viewModel::showAllMatches,
             accountName = accountName,
-            focusFirstCondition = draft.id == null && draft.conditions.firstOrNull()?.text?.isEmpty() == true,
+            focusFirstCondition =
+                draft.id == null &&
+                    draft.conditions
+                        .firstOrNull()
+                        ?.text
+                        ?.isEmpty() == true,
         )
         return
     }
@@ -1190,7 +1207,12 @@ internal fun RuleEditor(
     val firstField = remember { FocusRequester() }
     // Once per editor: not again after a rotation, or after the user moved on.
     var focused by rememberSaveable { mutableStateOf(false) }
-    val focusFirst = focusFirstCondition && draft.conditions.firstOrNull()?.kind?.let { suggestField(it) } != null
+    val focusFirst =
+        focusFirstCondition &&
+            draft.conditions
+                .firstOrNull()
+                ?.kind
+                ?.let { suggestField(it) } != null
     LaunchedEffect(focusFirst) {
         if (focusFirst && !focused) {
             focused = true
@@ -1250,41 +1272,54 @@ internal fun RuleEditor(
                     !draft.matchAll,
                 ) { onChange(draft.copy(matchAll = false)) }
             }
-            draft.conditions.forEachIndexed { i, c ->
-                // The kind and Remove on one line, the value under them at full width, so neither squeezes the
-                // other's label at large text (#728, #1106).
-                Column(Modifier.fillMaxWidth()) {
-                    Row(verticalAlignment = Alignment.CenterVertically) {
-                        DropdownField(
-                            label = stringResource(R.string.rules_condition_kind),
-                            value = stringResource(c.kind.label),
-                            options = ConditionKind.entries.map { it to stringResource(it.label) },
-                            onPick = {
-                                // Days don't carry over to text, nor text to days.
-                                val text = if ((it == ConditionKind.OLDER_THAN) == (c.kind == ConditionKind.OLDER_THAN)) c.text else ""
-                                onChange(draft.copy(conditions = draft.conditions.replace(i, c.copy(kind = it, text = text))))
-                            },
-                            modifier = Modifier.weight(1f),
-                        )
-                        TextButton(onClick = {
-                            onChange(draft.copy(conditions = draft.conditions.filterIndexed { j, _ -> j != i }))
-                        }) {
-                            Text(stringResource(R.string.rules_remove))
+            // Keyed by the count, so a removal starts every row afresh: no open menu or focus moves to the row
+            // that took the removed one's place (#2333 self-review).
+            key(draft.conditions.size) {
+                draft.conditions.forEachIndexed { i, c ->
+                    // The kind and Remove on one line, the value under them at full width, so neither squeezes the
+                    // other's label at large text (#728, #1106).
+                    Column(Modifier.fillMaxWidth()) {
+                        Row(verticalAlignment = Alignment.CenterVertically) {
+                            DropdownField(
+                                label = stringResource(R.string.rules_condition_kind),
+                                value = stringResource(c.kind.label),
+                                options = ConditionKind.entries.map { it to stringResource(it.label) },
+                                onPick = {
+                                    // Days don't carry over to text, nor text to days.
+                                    val days = it == ConditionKind.OLDER_THAN
+                                    val text = if (days == (c.kind == ConditionKind.OLDER_THAN)) c.text else ""
+                                    onChange(
+                                        draft.copy(
+                                            conditions = draft.conditions.replace(i, c.copy(kind = it, text = text)),
+                                        ),
+                                    )
+                                },
+                                modifier = Modifier.weight(1f),
+                            )
+                            TextButton(onClick = {
+                                onChange(draft.copy(conditions = draft.conditions.filterIndexed { j, _ -> j != i }))
+                            }) {
+                                Text(stringResource(R.string.rules_remove))
+                            }
                         }
-                    }
-                    if (c.kind.needsText) {
-                        ConditionValueField(
-                            condition = c,
-                            suggestions =
-                                suggestions
-                                    ?.takeIf { it.index == i && it.kind == c.kind }
-                                    ?.values
-                                    .orEmpty(),
-                            onText = { onChange(draft.copy(conditions = draft.conditions.replace(i, c.copy(text = it)))) },
-                            onAsk = { onAskSuggestions(i, c.kind, it) },
-                            focusRequester = firstField.takeIf { i == 0 },
-                            modifier = Modifier.padding(top = 4.dp),
-                        )
+                        if (c.kind.needsText) {
+                            ConditionValueField(
+                                condition = c,
+                                suggestions =
+                                    suggestions
+                                        ?.takeIf { it.index == i && it.kind == c.kind }
+                                        ?.values
+                                        .orEmpty(),
+                                onText = {
+                                    onChange(
+                                        draft.copy(conditions = draft.conditions.replace(i, c.copy(text = it))),
+                                    )
+                                },
+                                onAsk = { onAskSuggestions(i, c.kind, it) },
+                                focusRequester = firstField.takeIf { i == 0 },
+                                modifier = Modifier.padding(top = 4.dp),
+                            )
+                        }
                     }
                 }
             }
@@ -1321,10 +1356,23 @@ internal fun RuleEditor(
                             folders.firstOrNull { it.id == a.folderId && it.takesMoves }?.let { folderName(it) }
                         // A long folder name wraps in full, so two that share a long prefix stay told apart (#1050).
                         DropdownField(
-                            label = stringResource(if (current == null) R.string.rules_pick_folder else R.string.rules_folder),
+                            label =
+                                stringResource(
+                                    if (current ==
+                                        null
+                                    ) {
+                                        R.string.rules_pick_folder
+                                    } else {
+                                        R.string.rules_folder
+                                    },
+                                ),
                             value = current.orEmpty(),
                             options = folders.filter { it.takesMoves }.map { it.id to folderName(it) },
-                            onPick = { onChange(draft.copy(actions = draft.actions.replace(i, a.copy(folderId = it)))) },
+                            onPick = {
+                                onChange(
+                                    draft.copy(actions = draft.actions.replace(i, a.copy(folderId = it))),
+                                )
+                            },
                             modifier = Modifier.fillMaxWidth().padding(top = 4.dp),
                         )
                     }
