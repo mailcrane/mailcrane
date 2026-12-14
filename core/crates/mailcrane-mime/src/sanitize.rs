@@ -530,7 +530,8 @@ fn collect_links(html: &str) -> Vec<LinkText> {
         /// such a frame: a float, a direction, an inline-block, a table box
         /// among right-to-left text (#2303).
         reordered: bool,
-        /// Its text holds an isolate or embedding control (#2303 review).
+        /// Its text holds an isolate or embedding control, or a
+        /// right-to-left mark (#2303 review).
         bidi_controls: bool,
     }
     /// What an open `<a>` is.
@@ -582,10 +583,22 @@ fn collect_links(html: &str) -> Vec<LinkText> {
         // (UAX #9 N1), so the right-to-left marks the check drops as
         // invisible draw two of them right to left, and `drawn_order`
         // resolves only RLO. Not checked, even in one chunk (#2303 review).
+        // A right-to-left mark (RLM, ALM) too: in a right-to-left context,
+        // which a `dir` around the link, on it, or an embedding in the text
+        // before it may set, marks around a `.` draw `com.paypal` as
+        // `paypal.com`, and the context isn't always known here (#2303
+        // self-review). A false mark only costs the warning.
         if chunk.chars().any(|c| {
             matches!(
                 c,
-                '\u{2066}' | '\u{2067}' | '\u{2068}' | '\u{202A}' | '\u{202B}' | '\u{202D}'
+                '\u{2066}'
+                    | '\u{2067}'
+                    | '\u{2068}'
+                    | '\u{202A}'
+                    | '\u{202B}'
+                    | '\u{202D}'
+                    | '\u{200F}'
+                    | '\u{061C}'
             )
         }) {
             link.bidi_controls = true;

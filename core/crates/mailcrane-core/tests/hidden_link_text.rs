@@ -541,6 +541,17 @@ fn text_a_direction_reorders_is_not_checked() {
     ] {
         assert!(not_checked(&example_net(inner)), "{inner}");
     }
+    // Right-to-left marks in the text, in a right-to-left context set
+    // around the link, on it, or by an embedding before it: `com.paypal`
+    // is drawn `paypal.com` (#2303 self-review).
+    for html in [
+        "<p dir=\"rtl\"><a href=\"https://example.net/\">com&#x200F;.&#x200F;paypal</a></p>",
+        "<p><a dir=\"rtl\" href=\"https://example.net/\">com&#x200F;.&#x200F;paypal</a></p>",
+        "<p>&#x202B;<a href=\"https://example.net/\">com&#x200F;.&#x200F;paypal</a>&#x202C;</p>",
+        "<p dir=\"rtl\"><a href=\"https://example.net/\">com&#x61C;.&#x61C;paypal</a></p>",
+    ] {
+        assert!(not_checked(html), "{html}");
+    }
     let html = "<p>&#x200F;<a href=\"https://example.net/\"><span dir=\"ltr\">.com</span><span dir=\"ltr\">example</span></a>&#x200F;</p>";
     assert!(not_checked(html));
     // What draws in source order stays checked: a left-to-right block, a
