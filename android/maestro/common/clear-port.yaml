@@ -1,0 +1,12 @@
+# Empties the focused port field (#2252). The form fills the ports in (993 and
+# 465 for SSL/TLS), and one `eraseText: 10` burst left a digit behind on CI's
+# emulator (1993 became 19939): the field's text goes through the view model,
+# which drops key events sent faster than it updates. One character per command
+# gives it time; six covers a five-digit port. The caller checks the typed port
+# with assertVisible. A subflow, never run alone.
+appId: app.mailcrane.debug
+---
+- repeat:
+    times: 6
+    commands:
+      - eraseText: 1

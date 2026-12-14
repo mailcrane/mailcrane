@@ -339,7 +339,7 @@ foreach ($flow in 'search-finds-message', 'compose-opens') {
 }
 # The mail flows (#2252) and their sign-in: the same check. Beyond strings.xml they may name the text the flow
 # types itself, a wait for text that never shows (a pause, never a sleep), and the remote-image fixture.
-$mailExtra = @('Maestro undo body', 'Maestro archive body', 'maestro-never-shown-text', (Get-Content -LiteralPath (Join-Path $repoRoot 'tests/fixtures/mime/hidden-remote-image.eml') -Raw))
+$mailExtra = @('Maestro undo body', 'Maestro archive body', '1993', '1465', 'maestro-never-shown-text', (Get-Content -LiteralPath (Join-Path $repoRoot 'tests/fixtures/mime/hidden-remote-image.eml') -Raw))
 $mailFlows = @(Get-ChildItem -LiteralPath (Join-Path $repoRoot 'android/maestro/mail') -Filter *.yaml | ForEach-Object { "android/maestro/mail/$($_.Name)" })
 Check ($mailFlows.Count -eq 4) "android/maestro/mail has the four mail flows (got $($mailFlows.Count))"
 foreach ($flow in @($mailFlows) + 'android/maestro/common/start-with-dev-mail.yaml') {

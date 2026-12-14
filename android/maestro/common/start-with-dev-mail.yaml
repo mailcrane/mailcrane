@@ -32,9 +32,9 @@ appId: app.mailcrane.debug
 - extendedWaitUntil:
     visible: "Email address"
     timeout: 30000
-# Each field: tap its label, empty it (the form fills in defaults), type, and hide
-# the keyboard so the next label is on screen. "Server" and "Port" show twice:
-# IMAP first, then SMTP under its section title.
+# Each field: tap its label, empty it, type, and hide the keyboard so the next
+# label is on screen. The ports come filled in (993, 465): see clear-port.yaml.
+# "Server" and "Port" show twice: IMAP first, then SMTP under its section title.
 - tapOn: "Email address"
 - eraseText: 60
 - inputText: ${MAIL_USER}
@@ -48,9 +48,10 @@ appId: app.mailcrane.debug
 - tapOn:
     text: "Port"
     index: 0
-- eraseText: 10
+- runFlow: clear-port.yaml
 - inputText: "1993"
 - hideKeyboard
+- assertVisible: "1993"
 # Centred, so the SMTP fields under the title are on screen too.
 - scrollUntilVisible:
     element: "Outgoing mail server.*"
@@ -66,9 +67,10 @@ appId: app.mailcrane.debug
 - tapOn:
     text: "Port"
     below: "Outgoing mail server.*"
-- eraseText: 10
+- runFlow: clear-port.yaml
 - inputText: "1465"
 - hideKeyboard
+- assertVisible: "1465"
 - scrollUntilVisible:
     element: "Password"
     direction: DOWN
