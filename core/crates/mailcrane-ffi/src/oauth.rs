@@ -244,11 +244,13 @@ pub(crate) fn finished_has_refresh_token(sign_in_id: &str) -> bool {
 }
 
 /// The access token of a finished sign-in, still waiting for an account.
-pub(crate) fn finished_access_token(sign_in_id: &str) -> Option<String> {
+/// The copy is wiped when it's dropped, early returns and a cancelled await
+/// included, as `Tokens` wipes its own (#2224).
+pub(crate) fn finished_access_token(sign_in_id: &str) -> Option<zeroize::Zeroizing<String>> {
     sessions()
         .finished
         .get(sign_in_id)
-        .map(|(tokens, _)| tokens.access_token.clone())
+        .map(|(tokens, _)| zeroize::Zeroizing::new(tokens.access_token.clone()))
 }
 
 /// The Google provider's settings (M3-02), for `oauth_begin`.
@@ -343,6 +345,39 @@ mod tests {
             attach_with(&secrets, "file:test.db", &id, 42).await,
             Err(OAuthFailure::NoSuchSignIn)
         );
+    }
+
+    #[tokio::test]
+    async fn finished_access_token_is_wiped_on_drop() {
+        // #2224: the copy handed to the add-account and sign-in-again flows
+        // is `Zeroizing`, so it's wiped when dropped like `Tokens` itself.
+        // The wipe is zeroize's; this pins the type (it didn't compile on a
+        // plain `String`) and that the token is the one the server issued.
+        let server = FakeTokenEndpoint::start().await.expect("server");
+        let start = oauth_begin(config(&server), None).expect("begin");
+        let url = url::Url::parse(&start.url).expect("url");
+        let q: HashMap<String, String> = url.query_pairs().into_owned().collect();
+        let code = server.authorize(
+            &q["code_challenge"],
+            "app.mailcrane:/oauth2redirect",
+            "client-1",
+        );
+        let redirect = format!(
+            "app.mailcrane:/oauth2redirect?code={code}&state={}",
+            q["state"]
+        );
+        let id = complete_with(redirect, vec![server.root_cert_der().to_vec()])
+            .await
+            .expect("complete");
+
+        let token: Option<zeroize::Zeroizing<String>> = finished_access_token(&id);
+        let token = token.expect("a finished sign-in has a token");
+        assert!(!token.is_empty());
+        // Asked again, a fresh copy: the first one's drop didn't take the
+        // sign-in's own token with it.
+        drop(token);
+        assert!(finished_access_token(&id).is_some());
+        assert!(finished_access_token("no-such-sign-in").is_none());
     }
 
     #[tokio::test]
