@@ -141,6 +141,7 @@ const CANT_HIDE: &[&str] = &[
     "max-width",
     "min-height",
     "max-height",
+    // Keyword only, draws a symbol (#2267).
     "list-style-type",
     "table-layout",
     "display",
@@ -1918,6 +1919,25 @@ mod tests {
                 &["normal", "break-all", "keep-all", "break-word"],
             ),
             ("overflow-wrap", &["normal", "break-word", "anywhere"]),
+            // A bullet or a number beside the text; `none` hides only that.
+            (
+                "list-style-type",
+                &[
+                    "none",
+                    "disc",
+                    "circle",
+                    "square",
+                    "decimal",
+                    "decimal-leading-zero",
+                    "lower-alpha",
+                    "upper-alpha",
+                    "lower-latin",
+                    "upper-latin",
+                    "lower-roman",
+                    "upper-roman",
+                    "lower-greek",
+                ],
+            ),
         ];
         for (property, values) in policy::KEYWORD_CSS_PROPERTIES {
             let seen = reviewed
