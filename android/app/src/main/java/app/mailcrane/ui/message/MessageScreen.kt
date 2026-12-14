@@ -1456,9 +1456,18 @@ internal fun formatFullDate(
     }
 
 // Web links (with a scheme or starting "www.") and email addresses. Deliberately strict, so plain
-// words with dots aren't turned into links.
+// words with dots aren't turned into links. An address's local part starts only where a run of its
+// characters starts (the lookbehind): the run up to the "@" is the same from any later start, so
+// the match is too, and the search stays linear. Without it, a long run with no "@" was scanned
+// again from each of its characters, quadratic time that froze the reader on a hostile plain
+// body (#2250). The domain has at most 127 labels (RFC 1034 §3.1): each repeat of the label
+// group is a level of the regex engine's stack, so an unbounded one overflowed it on a long
+// dotted run.
 private val LINK =
-    Regex("""(?i)\b(?:https?://|www\.)[^\s<>"]+|[A-Z0-9._%+-]+@[A-Z0-9-]+(?:\.[A-Z0-9-]+)*\.[A-Z]{2,}\b""")
+    Regex(
+        """(?i)\b(?:https?://|www\.)[^\s<>"]+""" +
+            """|(?<![A-Z0-9._%+-])[A-Z0-9._%+-]+@[A-Z0-9-]+(?:\.[A-Z0-9-]+){0,125}\.[A-Z]{2,}\b""",
+    )
 
 /** Punctuation that usually ends a sentence rather than a link. */
 private const val TRAILING = ".,;:!?)]}'\""

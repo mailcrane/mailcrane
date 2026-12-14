@@ -40,6 +40,35 @@ class LinkifyTest {
     }
 
     @Test
+    fun an_address_after_other_characters_is_found_as_before() {
+        assertEquals(
+            listOf(
+                "ann@example.net" to "mailto:ann@example.net",
+                "bo.b+x@mail.example.org" to "mailto:bo.b+x@mail.example.org",
+                "...cy@example.com" to "mailto:...cy@example.com",
+                "dee@example.io" to "mailto:dee@example.io",
+            ),
+            links("(ann@example.net) x/bo.b+x@mail.example.org ...cy@example.com <dee@example.io>"),
+        )
+    }
+
+    // A hostile plain body: long runs with no space and no "@", a long address-like run, and many
+    // "@"s, each of which took quadratic time before #2250 (200 000 characters: minutes), and long
+    // dotted domains, which overflowed the regex engine's stack.
+    @Test(timeout = 5_000)
+    fun long_runs_are_scanned_in_linear_time() {
+        val n = 200_000
+        assertTrue(links("a".repeat(n)).isEmpty())
+        assertTrue(links("a.".repeat(n / 2)).isEmpty())
+        assertTrue(links("Zm9v".repeat(n / 4) + "=").isEmpty())
+        assertTrue(links("a@" + "b".repeat(n)).isEmpty())
+        assertTrue(links("a@" + "b.".repeat(n / 2) + "c").isEmpty())
+        assertEquals(1, links("a@" + "bb.".repeat(n / 3)).size)
+        assertTrue(links("a@".repeat(n / 2)).isEmpty())
+        assertEquals(1, links("a".repeat(n) + "@example.org").size)
+    }
+
+    @Test
     fun the_text_is_unchanged() {
         val text = "Hello https://example.org\nBye"
         assertEquals(text, linkify(text) {}.text)
