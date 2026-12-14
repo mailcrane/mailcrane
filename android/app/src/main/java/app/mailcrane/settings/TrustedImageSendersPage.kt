@@ -5,9 +5,11 @@ import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.consumeWindowInsets
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.lazy.LazyColumn
@@ -440,7 +442,13 @@ internal fun TrustedImageSendersContent(
     ) { padding ->
         // As wide as the other settings screens, centred on a wide screen (#1283).
         LazyColumn(
-            Modifier.fillMaxSize().padding(padding).testTag(TRUSTED_IMAGES_PAGE_TAG),
+            // Shrinks for the keyboard, so the search field stays above it (#2357).
+            Modifier
+                .fillMaxSize()
+                .padding(padding)
+                .consumeWindowInsets(padding)
+                .imePadding()
+                .testTag(TRUSTED_IMAGES_PAGE_TAG),
             horizontalAlignment = Alignment.CenterHorizontally,
         ) {
             item(key = "explain") {

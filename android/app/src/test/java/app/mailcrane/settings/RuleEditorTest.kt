@@ -1,11 +1,15 @@
 package app.mailcrane.settings
 
 import android.app.Application
+import android.view.View
 import androidx.compose.material3.SnackbarHostState
+import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
+import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.SemanticsProperties
 import androidx.compose.ui.test.SemanticsMatcher
@@ -26,6 +30,7 @@ import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performClick
 import androidx.compose.ui.test.performScrollTo
 import androidx.compose.ui.test.performTextInput
+import androidx.compose.ui.unit.Density
 import app.mailcrane.R
 import app.mailcrane.core.FolderSummary
 import app.mailcrane.core.RulePreviewRow
@@ -322,5 +327,76 @@ class RuleEditorTest {
             }
         }
         compose.onNodeWithText("Saved as: Subject “sale” → Flag", useUnmergedTree = true).assertExists()
+    }
+
+    @Test
+    @Config(qualifiers = "w320dp-h640dp")
+    fun theFocusedFieldStaysAboveTheKeyboard() {
+        // #2357: at 320 dp and 2.0 text the editor didn't shrink for the keyboard (edge to edge, so adjustResize
+        // does nothing), and the field being typed in sat under it. The keyboard here is the inset the test sends.
+        lateinit var view: View
+        compose.setContent {
+            view = LocalView.current
+            CompositionLocalProvider(LocalDensity provides Density(LocalDensity.current.density, 2f)) {
+                MailcraneTheme {
+                    RuleEditor(
+                        draft =
+                            RuleDraft(
+                                conditions =
+                                    listOf(
+                                        ConditionDraft(ConditionKind.SUBJECT, "sale"),
+                                        ConditionDraft(ConditionKind.FROM, "shop"),
+                                        ConditionDraft(ConditionKind.SUBJECT, "offer"),
+                                    ),
+                            ),
+                        folders = emptyList(),
+                        onChange = {},
+                        onSave = {},
+                        onCancel = {},
+                    )
+                }
+            }
+        }
+        val keyboardTop = compose.showKeyboard(view)
+        val fields = compose.onAllNodesWithTag("rule-condition-value")
+        compose.assertAboveKeyboard("the name", compose.onNodeWithTag("rule-name"), keyboardTop)
+        compose.assertAboveKeyboard("the first value", fields[0], keyboardTop)
+        compose.assertAboveKeyboard("the third value", fields[2], keyboardTop)
+    }
+
+    @Test
+    fun aNewCountKeepsTheLastRowsWhileChecking() {
+        // #2357: Checking swapped the rows for one line, so the page shrank and grew back and the switch below
+        // jumped off screen. The old rows stay, marked stale under the checking line, until a state with no count.
+        var preview by mutableStateOf<RulePreviewState>(RulePreviewState.Checking)
+        compose.setContent {
+            MailcraneTheme { RulePreviewSection(preview = preview, accountName = null, onShowAll = {}) }
+        }
+        val checking = "Checking…"
+        val rows = listOf("Big sale", "Last chance", "New stock")
+        // The first count, with nothing before it: only the line.
+        compose.onNodeWithText(checking).assertExists()
+        rows.forEach { compose.onNodeWithText(it, substring = true).assertDoesNotExist() }
+        preview =
+            RulePreviewState.Ready(
+                5,
+                rows.mapIndexed { i, subject -> RulePreviewRow(i.toLong(), "Shop", subject, 0) },
+                all = false,
+            )
+        compose.onNodeWithText("Matches 5 messages in Inbox").assertExists()
+        preview = RulePreviewState.Checking
+        compose.onNodeWithText(checking).assertExists()
+        compose.onNodeWithText("Matches 5 messages in Inbox").assertDoesNotExist()
+        rows.forEach { compose.onNodeWithText(it, substring = true).assertIsDisplayed() }
+        compose.onNodeWithTag(RULE_PREVIEW_STALE_TAG).assertExists()
+        // The line is still the live region TalkBack reads.
+        compose
+            .onNodeWithText(checking)
+            .assert(SemanticsMatcher.keyIsDefined(SemanticsProperties.LiveRegion))
+        // A state with no count drops the old rows, and the next check doesn't bring them back.
+        preview = RulePreviewState.Incomplete
+        rows.forEach { compose.onNodeWithText(it, substring = true).assertDoesNotExist() }
+        preview = RulePreviewState.Checking
+        rows.forEach { compose.onNodeWithText(it, substring = true).assertDoesNotExist() }
     }
 }

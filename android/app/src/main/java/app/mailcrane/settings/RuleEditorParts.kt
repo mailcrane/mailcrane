@@ -21,11 +21,13 @@ import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.SideEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.focus.onFocusChanged
@@ -54,6 +56,7 @@ import app.mailcrane.ui.folders.takesMoves
 import app.mailcrane.ui.messagelist.formatListDate
 import app.mailcrane.ui.text.isolate
 import java.time.ZonedDateTime
+import java.util.Locale
 
 /** How many suggestions a condition field offers (#2333). */
 internal const val SUGGESTION_LIMIT = 8
@@ -343,6 +346,9 @@ private fun UInt.toCount(): Int = coerceAtMost(Int.MAX_VALUE.toUInt()).toInt()
 /** The preview tag, for tests. */
 internal const val RULE_PREVIEW_TAG = "rule-preview"
 
+/** The previous count's rows while a new one is checked (#2357), for tests. */
+internal const val RULE_PREVIEW_STALE_TAG = "rule-preview-stale"
+
 /**
  * What the rule's conditions match now in the inbox (#2333): a count, the newest rows, and "Show all". Rows only
  * show; tapping one does nothing, so an unsaved draft is never left. [accountName] is set for a rule for every
@@ -354,6 +360,18 @@ internal fun RulePreviewSection(
     accountName: String?,
     onShowAll: () -> Unit,
 ) {
+    // The last count's rows, kept while the next one is checked so the section doesn't collapse to one line and the
+    // page jump under the user (#2357). Dropped by any state with no count, so they never outlive their answer.
+    val last = remember { LastPreview() }
+    val stale = if (preview == RulePreviewState.Checking) last.ready else null
+    SideEffect {
+        last.ready =
+            when (preview) {
+                is RulePreviewState.Ready -> preview
+                RulePreviewState.Checking -> last.ready
+                else -> null
+            }
+    }
     val line =
         when (preview) {
             RulePreviewState.Hidden -> return
@@ -383,27 +401,54 @@ internal fun RulePreviewSection(
             // Said by TalkBack when the count changes as the conditions are edited.
             modifier = Modifier.semantics { liveRegion = LiveRegionMode.Polite },
         )
-        if (preview is RulePreviewState.Ready) {
+        val shown = (preview as? RulePreviewState.Ready) ?: stale
+        if (shown != null) {
             val locale = LocalConfiguration.current.locales[0]
             val now = remember { ZonedDateTime.now() }
-            preview.rows.forEach { row ->
-                // Not clickable: opening a message would leave the unsaved draft.
-                Column(Modifier.fillMaxWidth().heightIn(min = 48.dp).padding(vertical = 4.dp)) {
-                    val date = formatListDate(row.date, now, locale)
-                    Text(
-                        if (date.isEmpty()) isolate(row.from) else "${isolate(row.from)} · $date",
-                        style = MaterialTheme.typography.bodyMedium,
-                    )
-                    Text(
-                        isolate(row.subject),
-                        style = MaterialTheme.typography.bodySmall,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                    )
-                }
-            }
-            if (!preview.all && preview.matched > preview.rows.size) {
-                TextButton(onClick = onShowAll) { Text(stringResource(R.string.rules_preview_show_all)) }
-            }
+            // Stale rows are dimmed under the checking line, so the old answer isn't read as the new one; the count
+            // itself isn't shown until it's known.
+            val rowsModifier =
+                if (stale != null) Modifier.alpha(STALE_ALPHA).testTag(RULE_PREVIEW_STALE_TAG) else Modifier
+            Column(rowsModifier) { PreviewRows(shown, locale, now, enabled = stale == null, onShowAll = onShowAll) }
+        }
+    }
+}
+
+/** Holds the last [RulePreviewState.Ready] across recompositions, written after each one (not snapshot state). */
+private class LastPreview {
+    var ready: RulePreviewState.Ready? = null
+}
+
+/** How dim the last count's rows are while the next is checked. */
+private const val STALE_ALPHA = 0.38f
+
+@Composable
+private fun PreviewRows(
+    preview: RulePreviewState.Ready,
+    locale: Locale,
+    now: ZonedDateTime,
+    enabled: Boolean,
+    onShowAll: () -> Unit,
+) {
+    preview.rows.forEach { row ->
+        // Not clickable: opening a message would leave the unsaved draft.
+        Column(Modifier.fillMaxWidth().heightIn(min = 48.dp).padding(vertical = 4.dp)) {
+            val date = formatListDate(row.date, now, locale)
+            Text(
+                if (date.isEmpty()) isolate(row.from) else "${isolate(row.from)} · $date",
+                style = MaterialTheme.typography.bodyMedium,
+            )
+            Text(
+                isolate(row.subject),
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+            )
+        }
+    }
+    if (!preview.all && preview.matched > preview.rows.size) {
+        // Kept while stale so the height holds, but off: it would show all of an old answer.
+        TextButton(onClick = onShowAll, enabled = enabled) {
+            Text(stringResource(R.string.rules_preview_show_all))
         }
     }
 }
