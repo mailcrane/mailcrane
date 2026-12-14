@@ -93,40 +93,49 @@ fn rank(list: &mut [ValueSuggestion]) {
     });
 }
 
-/// Rows merged by folded value, as the engine compares them: counts
-/// added, the newest date and that row's text kept, and the name of the
-/// newest row that has one. Values that aren't usable or that `offered`
-/// refuses are left out.
+/// Rows merged by folded value, as the engine compares them: counts and the
+/// newest date from every row, the name of the newest row that has one, and
+/// as the value the newest text `offered` accepts. A group with no such text
+/// is left out, so a refused row can't hide the clean ones it folds with.
+/// Values that aren't usable are left out.
 fn merge(
     rows: impl IntoIterator<Item = ValueSuggestion>,
     offered: &dyn Fn(&str) -> bool,
 ) -> Vec<ValueSuggestion> {
     let mut at: HashMap<String, usize> = HashMap::new();
-    let mut out: Vec<ValueSuggestion> = Vec::new();
+    // Each group, with the date of the offered text it holds, if any.
+    let mut out: Vec<(ValueSuggestion, Option<i64>)> = Vec::new();
     for row in rows {
-        if !usable(&row.value) || !offered(&row.value) {
+        if !usable(&row.value) {
             continue;
         }
+        let ok = offered(&row.value);
         let key = fold(&row.value);
         let Some(&i) = at.get(&key) else {
             at.insert(key, out.len());
-            out.push(row);
+            let date = ok.then_some(row.newest);
+            out.push((row, date));
             continue;
         };
-        let Some(seen) = out.get_mut(i) else {
+        let Some((seen, offered_at)) = out.get_mut(i) else {
             continue;
         };
         seen.messages = seen.messages.saturating_add(row.messages);
         let newer = row.newest > seen.newest;
         if newer {
             seen.newest = row.newest;
-            seen.value = row.value;
+        }
+        if ok && offered_at.is_none_or(|d| row.newest > d) {
+            seen.value.clone_from(&row.value);
+            *offered_at = Some(row.newest);
         }
         if !row.name.is_empty() && (newer || seen.name.is_empty()) {
             seen.name = row.name;
         }
     }
-    out
+    out.into_iter()
+        .filter_map(|(s, offered_at)| offered_at.map(|_| s))
+        .collect()
 }
 
 /// Sender addresses, then up to 3 `@domain` entries for the matched
@@ -138,18 +147,17 @@ fn senders(
     limit: usize,
     offered: &dyn Fn(&str) -> bool,
 ) -> Result<Vec<ValueSuggestion>, StoreError> {
-    let all = merge(
-        store
-            .rule_sender_stats(account)?
-            .into_iter()
-            .map(|s| ValueSuggestion {
-                value: s.value.trim().to_lowercase(),
-                name: s.name.unwrap_or_default(),
-                messages: s.messages,
-                newest: s.newest,
-            }),
-        &|_| true,
-    );
+    let rows: Vec<ValueSuggestion> = store
+        .rule_sender_stats(account)?
+        .into_iter()
+        .map(|s| ValueSuggestion {
+            value: s.value.trim().to_lowercase(),
+            name: s.name.unwrap_or_default(),
+            messages: s.messages,
+            newest: s.newest,
+        })
+        .collect();
+    let all = merge(rows.iter().cloned(), &|_| true);
     // Every domain with all the mail from it, matched or offered sender or
     // not.
     let domains = merge(
@@ -164,9 +172,9 @@ fn senders(
         offered,
     );
     let p = fold(prefix.trim());
-    let mut matched: Vec<ValueSuggestion> = all
+    let mut matched: Vec<ValueSuggestion> = merge(rows, offered)
         .into_iter()
-        .filter(|s| offered(&s.value) && wants(&p, &s.value))
+        .filter(|s| wants(&p, &s.value))
         .collect();
     rank(&mut matched);
     let wanted: HashSet<String> = matched
@@ -286,30 +294,17 @@ fn subjects(
     offered: &dyn Fn(&str) -> bool,
 ) -> Result<Vec<ValueSuggestion>, StoreError> {
     let p = fold(prefix.trim());
-    let mut at: HashMap<String, usize> = HashMap::new();
-    let mut groups: Vec<ValueSuggestion> = Vec::new();
-    // Newest first, so a group's first row is its newest.
-    for (subject, date) in store.rule_recent_subjects(account, SUBJECT_SCAN)? {
-        let stripped = strip_reply_prefixes(&subject);
-        let key = fold(stripped);
-        if key.is_empty() {
-            continue;
-        }
-        if let Some(g) = at.get(&key).and_then(|&i| groups.get_mut(i)) {
-            g.messages = g.messages.saturating_add(1);
-            continue;
-        }
-        at.insert(key, groups.len());
-        groups.push(ValueSuggestion {
-            value: stripped.to_owned(),
+    let rows = store
+        .rule_recent_subjects(account, SUBJECT_SCAN)?
+        .into_iter()
+        .map(|(subject, date)| ValueSuggestion {
+            value: strip_reply_prefixes(&subject).to_owned(),
             name: String::new(),
             messages: 1,
             newest: date,
         });
-    }
-    let mut out: Vec<ValueSuggestion> = groups
+    let mut out: Vec<ValueSuggestion> = merge(rows, offered)
         .into_iter()
-        .filter(|g| usable(&g.value) && offered(&g.value))
         .filter(|g| {
             if p.is_empty() {
                 g.messages >= 2
@@ -673,6 +668,40 @@ mod tests {
         let got =
             suggest_values(&store, Some(a), SuggestField::From, "z", 50, &refuse).expect("ok");
         assert_eq!(values(&got), [("zoe@example.org", 3), ("@example.org", 7)]);
+    }
+
+    /// Review of #2339: a newer refused row that folds with clean ones (U+034F
+    /// is folded away) can't take their place; it still adds to the count.
+    #[test]
+    fn a_refused_row_cannot_hide_the_clean_ones_it_folds_with() {
+        let store = Store::open_in_memory().expect("store");
+        let a = account(&store, "me@example.org");
+        let f = folder(&store, a);
+        let rows = [
+            msg("B", "bo\u{34F}b@example.com", "Ne\u{34F}ws", 9),
+            msg("B", "bob@example.com", "News", 5),
+            msg("B", "bob@example.com", "News", 6),
+        ];
+        for (i, m) in rows.iter().enumerate() {
+            add(&store, f, u32::try_from(i).expect("uid") + 1, m);
+        }
+        let refuse = |v: &str| !v.contains('\u{34F}');
+        let got =
+            suggest_values(&store, Some(a), SuggestField::From, "bob", 50, &refuse).expect("ok");
+        assert_eq!(values(&got), [("bob@example.com", 3), ("@example.com", 3)]);
+        let got =
+            suggest_values(&store, Some(a), SuggestField::Subject, "", 50, &refuse).expect("ok");
+        assert_eq!(values(&got), [("News", 3)]);
+        let got = suggest_values(
+            &store,
+            Some(a),
+            SuggestField::Subject,
+            "",
+            50,
+            &|v: &str| v != "News",
+        )
+        .expect("ok");
+        assert_eq!(values(&got), [("Ne\u{34F}ws", 3)]);
     }
 
     /// Review of #2339: a message stored in two folders (Gmail's label and

@@ -361,7 +361,10 @@ pub fn suggest_rule_values(
         field.into(),
         &prefix,
         limit,
-        &shows_as_compared,
+        match field {
+            RuleField::Subject => &subject_shows_as_compared,
+            RuleField::From | RuleField::ToOrCc | RuleField::ListId => &shows_as_compared,
+        },
     )
     .map_err(|_| RulesFailure::Storage)?;
     Ok(found
@@ -387,6 +390,19 @@ pub fn suggest_rule_values(
 /// #2339): it is not suggested or prefilled.
 fn shows_as_compared(value: &str) -> bool {
     !value.chars().any(crate::messages::is_hidden)
+}
+
+/// [`shows_as_compared`] for a subject, which is text people write: a tab,
+/// ZWNJ and ZWJ (Persian, Indic and emoji sequences), variation selectors
+/// and emoji tag characters are part of how it reads, so they don't keep it
+/// out (review of #2339). Bidi controls, zero-width spaces and the rest do.
+fn subject_shows_as_compared(value: &str) -> bool {
+    !value.chars().any(|c| {
+        !matches!(
+            c,
+            '\t' | '\u{200c}' | '\u{200d}' | '\u{fe00}'..='\u{fe0f}' | '\u{e0020}'..='\u{e007f}'
+        ) && crate::messages::is_hidden(c)
+    })
 }
 
 /// [`crate::messages::display_line`] without the default-ignorable
@@ -441,7 +457,7 @@ pub fn rule_prefill_for_message(
         from_name: shown_line(&p.from_name),
         from_domain: clean(p.from_domain),
         list_id: clean(p.list_id),
-        subject: clean(p.subject),
+        subject: p.subject.filter(|v| subject_shows_as_compared(v)),
     }))
 }
 
@@ -1250,6 +1266,22 @@ mod tests {
     /// rule editor shows. Padding past the 998-character cut is dropped
     /// first, a name of hidden characters only falls back to the address,
     /// and an address with a hidden character is not offered as if clean.
+    #[test]
+    fn written_subjects_with_joiners_are_still_offered() {
+        for ok in [
+            "\u{1F389}\u{FE0F} Weekly deals",
+            "\u{645}\u{6CC}\u{200C}\u{62E}\u{648}\u{627}\u{647}\u{645}",
+            "\u{1F468}\u{200D}\u{1F4BB} Dev news",
+            "Report\tQ3",
+        ] {
+            assert!(subject_shows_as_compared(ok), "{ok:?}");
+            assert!(!shows_as_compared(ok), "addresses stay strict: {ok:?}");
+        }
+        for bad in ["\u{202E}fdp.exe", "pad\u{200B}", "a\u{34F}b", "\u{2060}x"] {
+            assert!(!subject_shows_as_compared(bad), "{bad:?}");
+        }
+    }
+
     #[test]
     fn hidden_text_is_cleaned_for_showing() {
         let (_dir, path, a, fa, _fb) = rule_db();
