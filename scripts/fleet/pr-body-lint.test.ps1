@@ -83,7 +83,7 @@ Check ((Lint ($base + ($selfCheck -replace "`n", "`r`n")) -NoSelfCheck).Count -e
 Check ((Lint ($base + ($selfCheck.ToUpper().Replace('N/A', 'n/a').Replace('- ', '* '))) -NoSelfCheck).Count -eq 0) 'keys in any case and * bullets are clean'
 Check ((Lint "$base<!--`n$selfCheck-->`n" -NoSelfCheck).Count -eq 1) 'the section inside an HTML comment (as the template ships a copy) does not count'
 Check ((Lint "$base``````n$selfCheck``````n" -NoSelfCheck).Count -eq 1) 'the section inside a fenced code block does not count'
-Check ((Lint '' -NoSelfCheck -Exempt).Count -eq 0) 'an empty body, exempt'
+Check ((Lint 'Closes #1' -NoSelfCheck -Exempt).Count -eq 0) 'a body naming its issue, exempt'
 $tmpl = "Self-check:`n- On an error or failed read: <what happens>`n- On a double call or a race: <what happens>`n- On stale or newer state: <what happens>`n- Past a paging limit: <what happens>`n- Docs rules touched: <rule or file>`n"
 $p = Lint ($base + $tmpl) -NoSelfCheck
 Check ($p.Count -eq 1 -and $p[0] -match 'no answer for: On an error or failed read; On a double call or a race; On stale or newer state; Past a paging limit; Docs rules touched') "the template's own placeholders do not pass (got $($p -join ' | '))"
@@ -143,6 +143,37 @@ try {
     Check ($LASTEXITCODE -eq 2 -and "$out" -match '-Pr') "no -Pr or -BodyFile: exit 2 (got $LASTEXITCODE, $($out -join ' | '))"
 } finally {
     Remove-Item -Recurse -Force $dir -ErrorAction SilentlyContinue
+}
+
+# #2292: a body that names no issue is refused by merge.ps1 (#1075), so the lint says so, with the fix line.
+function RefsProblems([string] $Body, [bool] $Skip = $false) {
+    @(Get-BodyProblems -Body "$Body`nOwner: helper`n$review`n$selfCheck" -Repo $repo -BugIssues @() -SelfReviewExempt $false -SelfReviewPattern $pattern -SkipRefs $Skip)
+}
+$p = @(RefsProblems 'Refs #12')
+Check ($p.Count -eq 1 -and $p[0] -match 'Part of #12, remaining:' -and $p[0] -match 'Closes #12') "a Refs-only body gets the fix line (got: $($p -join ' | '))"
+Check ((RefsProblems "Refs #12`nCloses #34").Count -eq 0) 'Refs plus Closes names an issue'
+Check ((RefsProblems 'Part of #12, remaining: the Android half.').Count -eq 0) 'Part of with remaining is clean'
+Check ((@(RefsProblems 'Part of #12.') -join '|') -match "not what's left") 'Part of without remaining says what to add'
+Check ((RefsProblems 'No issue: a docs note.').Count -eq 0) 'No issue: with a reason is clean'
+Check ((RefsProblems 'No issue:').Count -eq 1) 'an empty No issue: fails'
+Check ((RefsProblems 'Refs #12' $true).Count -eq 0) 'a Renovate body (SkipRefs) never gets the problem'
+Check ((@(RefsProblems 'refs #12') -join '|') -match 'Part of #12, remaining:') 'lowercase refs'
+Check ((@(RefsProblems "<!-- Refs #12 -->`nText") -join '|') -match 'names no issue: add') 'Refs in a comment is noise: the generic message'
+Check ((@(RefsProblems "``````text`nRefs #12`n``````") -join '|') -match 'names no issue: add') 'Refs in a code block is noise: the generic message'
+Check ((@(RefsProblems 'Refs other/repo#12') -join '|') -match 'names no issue: add') 'Refs in another repository is not this one'
+Check ((@(RefsProblems "Refs mailcrane/mailcrane#12") -join '|') -match 'Part of #12, remaining:') 'Refs with this repository named'
+Check ((RefsProblems "Refs #12`r`nCloses #3`r`n").Count -eq 0) 'CRLF'
+Check ((RefsProblems "``````text`nCloses #12`n``````").Count -eq 1) 'a Closes only in a code block names no issue'
+Check ((@(RefsProblems 'Refs #12 <script>x</script>') -join '|') -notmatch 'script') 'no body text is echoed'
+# The lint and merge.ps1 agree on every body of issue-refs.test.ps1's table.
+. (Join-Path $PSScriptRoot 'issue-refs.ps1')
+foreach ($b in @('Closes #12.', 'fixes: #3', 'Part of #748, remaining: the Android half.', 'Part of #579, item 3', 'No issue: a docs note.',
+        '', 'Tidies the parser. See #12.', 'Part of #748.', "No issue:`
+`
+## What this changes", '<!-- Closes #1 -->', 'Refs #12', 'Closes other/repo#5')) {
+    $viaRule = $null -eq (Test-IssueRefs $b $repo)
+    $viaLint = @(Get-BodyProblems -Body $b -Repo $repo -BugIssues @() -SelfReviewExempt $true -SelfReviewPattern $pattern -SelfCheckExempt $true | Where-Object { $_ -match '#1075' }).Count -eq 0
+    Check ($viaRule -eq $viaLint) "lint and merge agree on '$b'"
 }
 if ($failed -gt 0) { Write-Host "$failed check(s) failed"; exit 1 }
 Write-Host 'ok'

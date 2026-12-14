@@ -53,7 +53,7 @@ $ErrorActionPreference = 'Stop'
 # The problems in a body, one string each; none when it's clean. $ByGitHub: the issues GitHub's sidebar
 # links as closed ("#n"), which close like a keyword does.
 function Get-BodyProblems([string] $Body, [string] $Repo, [int[]] $BugIssues, [bool] $SelfReviewExempt, [string] $SelfReviewPattern, [string[]] $ByGitHub = @(), [bool] $SkipClosing = $false,
-    [bool] $SelfCheckExempt = $false, [string] $HeadSha = '', [scriptblock] $CompareHead = $null) {
+    [bool] $SelfCheckExempt = $false, [string] $HeadSha = '', [scriptblock] $CompareHead = $null, [bool] $SkipRefs = $false) {
     $problems = @()
     $clean = Remove-BodyNoise $Body
 
@@ -124,6 +124,12 @@ function Get-BodyProblems([string] $Body, [string] $Repo, [int[]] $BugIssues, [b
         $viaSidebar = @($stray | Where-Object { $byKeyword -notcontains $_ }).Count -gt 0
         $problems += "the merge would also close $($stray -join ', '), which no Closes line at the top names: a closing keyword anywhere in the body (fix: #n, closes #n)$(if ($viaSidebar) { ' or a link in the Development sidebar' }) closes it. Name it on a 'Closes #n' line at the top, or reword the mention (deferred to #n)$(if ($viaSidebar) { ' or unlink it' }) (#1516)."
     }
+    # A body naming no issue: merge.ps1 refuses it (#1075), so the lint says so while the PR is a draft (#2292).
+    # Renovate's bodies are skipped there too. The same Test-IssueRefs, so the two can't drift apart.
+    if (-not $SkipRefs) {
+        $refsProblem = Test-IssueRefs $Body $Repo
+        if ($refsProblem) { $problems += $refsProblem }
+    }
     return $problems
 }
 
@@ -190,7 +196,7 @@ $compare = {
     return ($out -join '' | ConvertFrom-Json)
 }
 $problems = @(Get-BodyProblems -Body $body -Repo $Repo -BugIssues $BugIssues -SelfReviewExempt $exempt -SelfReviewPattern $pattern -ByGitHub $sidebar -SkipClosing $renovate `
-        -SelfCheckExempt $selfCheckExempt -HeadSha $headSha -CompareHead $compare)
+        -SelfCheckExempt $selfCheckExempt -HeadSha $headSha -CompareHead $compare -SkipRefs $renovate)
 if ($problems.Count -eq 0) { Write-Output 'pr-body-lint: ok'; exit 0 }
 foreach ($p in $problems) { Write-Output "pr-body-lint: $p" }
 exit 1

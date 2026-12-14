@@ -34,6 +34,12 @@ $nums = Get-ItemNumbers 'item 3 and item 5'
 Check (($nums -join ',') -eq '3,5') "item 3 and item 5 (got '$($nums -join ',')')"
 Check ($null -ne (Test-IssueRefs "~~~`nCloses #1`n~~~" $repo)) 'a Closes inside a ~~~ block names no issue'
 Check ($null -ne (Test-IssueRefs 'Part of #5, remaining:' $repo)) 'an empty remaining names nothing left'
+# #2292: a Refs-only body gets the fix line, with the digits only.
+$m = Test-IssueRefs 'Refs #12' $repo
+Check ($m -match 'Part of #12, remaining: <what is left>' -and $m -match "Closes #12") "Refs names the fix (got '$m')"
+Check ((Test-IssueRefs 'Related to #7' $repo) -match 'Part of #7, remaining:') 'Related to'
+Check ((Test-IssueRefs 'References: #8' $repo) -match 'Part of #8, remaining:') 'References:'
+Check ((Test-IssueRefs "<!-- Refs #12 -->" $repo) -match 'names no issue: add') 'a Refs in a comment gets the generic message'
 # #1650: Get-StrayClosingOf, the one rule merge.ps1, auto-queue.ps1, the queue gate and close-merged.ps1 share.
 function Link([int] $N, [string] $Owner = 'mailcrane', [string] $Name = 'mailcrane') {
     @{ number = $N; repository = @{ name = $Name; owner = @{ login = $Owner } } }

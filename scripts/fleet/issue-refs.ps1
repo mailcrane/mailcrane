@@ -131,5 +131,11 @@ function Test-IssueRefs([string] $Body, [string] $Repo) {
     if ($parts.Count -gt 0) {
         return "its body says 'Part of #n' but not what's left: write 'Part of #n, remaining: <what's left>' or 'Part of #n, item N' (#1075)."
     }
+    $mention = [regex]::Match($b, "(?im)\b(?:refs?|references?|related[ \t]+to)[ \t]*:?[ \t]+$ref")
+    if ($mention.Success) {
+        # Only the digits are echoed: the lint posts this text in a comment, so no body text goes into it (#2292).
+        $n = $mention.Groups[1].Value
+        return "its body only mentions #$n ('Refs' closes nothing and names no issue): replace it with 'Part of #$n, remaining: <what is left>' (the work is not finished) or 'Closes #$n' (it is), or add a 'No issue: <reason>' line (#1075)."
+    }
     return "its body names no issue: add 'Closes #n', 'Part of #n, remaining: <what's left>' or a 'No issue: <reason>' line (#1075)."
 }
