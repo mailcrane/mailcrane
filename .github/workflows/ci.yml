@@ -936,7 +936,7 @@ jobs:
           ANDROID_NDK_HOME: ${{ env.ANDROID_HOME }}/ndk/${{ env.NDK_VERSION }}
 
 
-  # The core on Windows, in three parallel jobs (#1617): one job ran fmt, clippy, the test build
+  # The core on Windows, in four parallel jobs (#1617): one job ran fmt, clippy, the test build
   # and the tests one after another in 17 to 18 minutes, the slowest job of most runs and so the
   # merge queue's pace; the tests alone took 11. So clippy has its own job and the tests run in
   # three shards, each one nextest hash partition of the workspace tests (MAILCRANE_TEST_PARTITION,
