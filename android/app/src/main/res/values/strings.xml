@@ -330,6 +330,7 @@
     <string name="link_warning_userinfo">Everything before the @ is not the site. The link goes to %1$s.</string>
     <string name="link_warning_http">Not secure: this link does not use encryption.</string>
     <string name="link_warning_too_long">This link is very long. Only the site is shown.</string>
+    <string name="link_warning_text_not_checked">This message has too many links, or this link\'s text is too long, so the text was not checked against where the link goes. Make sure the site above is the one you expect.</string>
 
     <!-- Message actions (M1-14) -->
     <string name="message_archive">Archive</string>

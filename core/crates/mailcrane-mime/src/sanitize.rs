@@ -228,7 +228,10 @@ pub struct SanitizedHtml {
     /// The trackers found, one per domain (M5-01), in order of appearance.
     pub trackers: Vec<TrackerHit>,
     /// Each kept `<a href>` with its visible text (M5-07), in order, at most
-    /// [`MAX_LINKS`]. Read-only: collecting it changes nothing in `html`.
+    /// [`MAX_LINKS`]. A list of exactly [`MAX_LINKS`] may have been cut: the
+    /// links after it aren't in it, so a lookup there can't tell what a
+    /// tapped link's text was (#2270). Read-only: collecting it changes
+    /// nothing in `html`.
     pub links: Vec<LinkText>,
 }
 

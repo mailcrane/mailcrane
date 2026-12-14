@@ -816,6 +816,22 @@ fn sanitize_link_collection_is_capped_and_changes_nothing() {
     assert_eq!(odd.links.len(), 2);
 }
 
+/// #2270: the 501st link isn't collected, so the list can't hold its text;
+/// the app's link check warns on every tap when the list is full.
+#[test]
+fn a_link_past_the_cap_is_not_in_the_list() {
+    let mut html: String = (0..mailcrane_mime::MAX_LINKS)
+        .map(|i| format!("<a href=\"https://example.org/{i}\">Item {i}</a> "))
+        .collect();
+    html.push_str("<a href=\"https://example.net/login\">https://example.com/login</a>");
+    let out = run(&html, false);
+    assert_eq!(out.links.len(), mailcrane_mime::MAX_LINKS);
+    assert!(out
+        .links
+        .iter()
+        .all(|l| l.href != "https://example.net/login"));
+}
+
 // #2265: inside a `<td>` or `<caption>` the tree builder keeps the outer
 // `<a>` open, so links nest in the sanitised output; the text after the
 // inner link belongs to the outer one, as a tap on it opens the outer href.

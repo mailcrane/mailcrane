@@ -471,7 +471,9 @@ pub enum MessageBody {
         /// blocked" sheet (M5-01).
         trackers: Vec<TrackerInfo>,
         /// Each link and the text shown for it, to compare in the link
-        /// preview (M5-07). At most 500.
+        /// preview (M5-07). At most 500 (`mailcrane_mime::MAX_LINKS`), and a
+        /// list of exactly 500 may have been cut: later links aren't in it,
+        /// so `check_tapped_link` warns on every tap then (#2270).
         #[uniffi(default = [])]
         links: Vec<LinkText>,
         /// The quoted tail of a reply as a second complete document, with the

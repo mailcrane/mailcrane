@@ -34,6 +34,10 @@ pub enum LinkWarning {
     Http,
     /// Longer than 2,048 bytes; the text was not compared.
     TooLong,
+    /// The link's text may not have been compared with where it goes: the
+    /// message has too many links for the list to hold, or the text was cut
+    /// (#2270).
+    TextNotChecked,
 }
 
 impl From<CoreWarning> for LinkWarning {
@@ -49,6 +53,7 @@ impl From<CoreWarning> for LinkWarning {
             CoreWarning::UserInfo => Self::UserInfo,
             CoreWarning::Http => Self::Http,
             CoreWarning::TooLong => Self::TooLong,
+            CoreWarning::TextNotChecked => Self::TextNotChecked,
         }
     }
 }
@@ -70,12 +75,38 @@ pub struct LinkCheck {
 /// known (from `MessageBody::Html.links`). Takes no network calls.
 #[uniffi::export]
 pub fn check_link(url: String, text: Option<String>) -> LinkCheck {
-    let c = mailcrane_core::links::check_link(&url, text.as_deref());
-    LinkCheck {
-        display_host: crate::messages::one_line(&c.display_host),
-        ascii_host: crate::messages::one_line(&c.ascii_host),
-        is_http: c.is_http,
-        warnings: c.warnings.into_iter().map(LinkWarning::from).collect(),
+    LinkCheck::from(mailcrane_core::links::check_link(&url, text.as_deref()))
+}
+
+/// Checks the link the reader tapped (#2270): `tapped` is the URL the web
+/// view reported, `target` the link about to open (already cleaned), and
+/// `links` is `MessageBody::Html.links` (empty for other bodies). Finds the
+/// tapped link's text as [`link_text_for`] does and checks `target` with
+/// it; when the list is full or the text was cut, also warns
+/// [`LinkWarning::TextNotChecked`]. Takes no network calls.
+#[uniffi::export]
+pub fn check_tapped_link(
+    tapped: String,
+    target: String,
+    links: Vec<crate::messages::LinkText>,
+) -> LinkCheck {
+    let pairs: Vec<(&str, &str)> = links
+        .iter()
+        .map(|l| (l.href.as_str(), l.text.as_str()))
+        .collect();
+    LinkCheck::from(mailcrane_core::links::check_tapped_link(
+        &tapped, &target, &pairs,
+    ))
+}
+
+impl From<mailcrane_core::links::LinkCheck> for LinkCheck {
+    fn from(c: mailcrane_core::links::LinkCheck) -> Self {
+        Self {
+            display_host: crate::messages::one_line(&c.display_host),
+            ascii_host: crate::messages::one_line(&c.ascii_host),
+            is_http: c.is_http,
+            warnings: c.warnings.into_iter().map(LinkWarning::from).collect(),
+        }
     }
 }
 
@@ -106,6 +137,41 @@ mod tests {
             clean_url("mailto:a@example.com".into()),
             "mailto:a@example.com"
         );
+    }
+
+    #[test]
+    fn check_tapped_link_warns_when_the_list_is_full() {
+        let link = |text: &str| crate::messages::LinkText {
+            href: "https://example.net/x".into(),
+            text: text.into(),
+        };
+        let full = vec![link("Read more"); mailcrane_mime::MAX_LINKS];
+        let c = check_tapped_link(
+            "https://example.net/x".into(),
+            "https://example.net/x".into(),
+            full,
+        );
+        assert_eq!(c.display_host, "example.net");
+        assert_eq!(c.warnings, vec![LinkWarning::TextNotChecked]);
+        // Under the cap, the text is compared as before.
+        let c = check_tapped_link(
+            "https://example.net/x".into(),
+            "https://example.net/x".into(),
+            vec![link("https://example.com/login")],
+        );
+        assert_eq!(
+            c.warnings,
+            vec![LinkWarning::TextHostMismatch {
+                text_host: "example.com".into()
+            }]
+        );
+        assert!(check_tapped_link(
+            "https://example.net/x".into(),
+            "https://example.net/x".into(),
+            Vec::new()
+        )
+        .warnings
+        .is_empty());
     }
 
     #[test]
