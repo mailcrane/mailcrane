@@ -171,15 +171,11 @@ fun SafeWebView(
             }
         // Whether the page loaded last is drawn. Read by [onHeight], so kept beside [lastHeight] rather than per load.
         val pageDrawn = remember(html, width, fontScale) { mutableStateOf(false) }
-        // Whether the page loaded last has a height of its own (#2272): a settled layout at least the placeholder's, so
-        // not the height held for it while it loads again. A page not drawn in time is laid out once it has one.
-        var hasHeight by remember(html, width, fontScale, pageLoad) { mutableStateOf(false) }
         val onHeight by rememberUpdatedState { px: Int ->
             laidOut.intValue = px
             // A height under the placeholder is a page still loading: not saved, so a card scrolled away before its
             // page is drawn comes back at its whole height, not that partial one (#1612 self-review).
             if (px >= placeholder.intValue) {
-                hasHeight = true
                 lastHeight.intValue = px
                 lastHeightRemote.value = allowRemote
                 lastHeightDrawn.value = pageDrawn.value
@@ -195,12 +191,15 @@ fun SafeWebView(
         // If its page isn't drawn within [MessageWebView.DRAW_MAX_MS] of this load being composed, it's timed out
         // (#2225 review, #2272): the cards below it no longer wait for it, so a page never drawn doesn't hold them
         // unseen (unread, their images held) for ever, though they then count as seen at places it may still push them
-        // down from. It doesn't count as seen itself until it has a height of its own ([hasHeight]), then laid out at
-        // it: a drawn page is only told once every subresource has loaded, so a page whose text is laid out but whose
-        // remote images load slowly has one. A page with none stays timed out: a sender controls whether its page
-        // ever draws, and the card's header alone isn't the message seen.
+        // down from. It doesn't count as seen itself until its page shows ([committed]: its first frame is on screen),
+        // then laid out as a drawn page is, once settled: a drawn page is only told once every subresource has loaded,
+        // so a page whose text shows but whose remote images load slowly shows. A height alone isn't its page showing
+        // (#2272 self-review): a view loading new HTML still has the old page's, and a page can lay out at a pixel and
+        // never paint. A page that never shows stays timed out: a sender controls whether its page ever draws, and the
+        // card's header alone isn't the message seen.
         val firstPageLoad = remember(html, width, fontScale) { pageLoad }
         var drawn by remember(html, width, fontScale, pageLoad) { mutableStateOf(false) }
+        var committed by remember(html, width, fontScale, pageLoad) { mutableStateOf(false) }
         var laidOutPage by remember(html, width, fontScale, pageLoad) {
             mutableStateOf(
                 if (
@@ -215,8 +214,9 @@ fun SafeWebView(
                 },
             )
         }
-        LaunchedEffect(html, width, fontScale, pageLoad, drawn, settling, laidOutPage) {
-            if (laidOutPage == LaidOut.DONE || !drawn || settling) return@LaunchedEffect
+        LaunchedEffect(html, width, fontScale, pageLoad, drawn, committed, settling, laidOutPage) {
+            val shows = drawn || (committed && laidOutPage == LaidOut.TIMED_OUT)
+            if (laidOutPage == LaidOut.DONE || !shows || settling) return@LaunchedEffect
             delay(MessageWebView.SETTLE_MS)
             laidOutPage = LaidOut.DONE
         }
@@ -226,7 +226,7 @@ fun SafeWebView(
             laidOutPage = LaidOut.TIMED_OUT
         }
         // Read here, so a change composes again and is told.
-        val laidOutNow = if (laidOutPage == LaidOut.TIMED_OUT && hasHeight) LaidOut.DONE else laidOutPage
+        val laidOutNow = laidOutPage
         SideEffect { currentOnLaidOut(laidOutNow) }
         val onPageShown by rememberUpdatedState {
             placeholder.intValue = 0
@@ -235,6 +235,7 @@ fun SafeWebView(
             // The height saved last is now the drawn page's, unless it was a placeholder's (none saved for this load).
             if (lastHeight.intValue > 0) lastHeightDrawn.value = true
         }
+        val onPageCommitted by rememberUpdatedState { committed = true }
         val onSettling by rememberUpdatedState { now: Boolean -> settling = now }
         AndroidView(
             modifier =
@@ -245,7 +246,12 @@ fun SafeWebView(
                     minHeight = { maxOf(placeholder.intValue, laidOut.intValue) },
                 ),
             factory = { context ->
-                MessageWebView(context, onSettling = { onSettling(it) }, onDrawn = { onPageShown() }) {
+                MessageWebView(
+                    context,
+                    onSettling = { onSettling(it) },
+                    onDrawn = { onPageShown() },
+                    onCommitted = { onPageCommitted() },
+                ) {
                     onHeight(it)
                 }.apply {
                     fitToWidth(this)
@@ -271,6 +277,16 @@ fun SafeWebView(
                             ) {
                                 super.onPageStarted(view, url, favicon)
                                 started = view.tag
+                            }
+
+                            // The page loaded last shows: its first frame is on screen, its subresources perhaps
+                            // still loading (#2272). Not one whose load a newer one replaced.
+                            override fun onPageCommitVisible(
+                                view: WebView,
+                                url: String?,
+                            ) {
+                                super.onPageCommitVisible(view, url)
+                                if (started == view.tag) (view as? MessageWebView)?.pageCommitted()
                             }
 
                             override fun onPageFinished(
@@ -439,6 +455,7 @@ internal class MessageWebView(
     context: Context,
     private val onSettling: (Boolean) -> Unit = {},
     private val onDrawn: () -> Unit = {},
+    private val onCommitted: () -> Unit = {},
     private val onHeight: (Int) -> Unit,
 ) : WebView(context) {
     /** The height last told to onHeight, in px. */
@@ -500,6 +517,9 @@ internal class MessageWebView(
         awaitingDraw = true
         if (isAttachedToWindow) startSettling()
     }
+
+    /** The page loaded last shows, its first frame on screen (#2272): [onCommitted] is told. */
+    fun pageCommitted() = onCommitted()
 
     /** The page loaded last is drawn: [onDrawn] is told, and a view waiting for it starts to settle once placed. */
     fun pageDrawn() {

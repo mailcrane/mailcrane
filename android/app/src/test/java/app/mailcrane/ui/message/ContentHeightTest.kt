@@ -462,11 +462,12 @@ class ContentHeightTest {
 
     /**
      * #2225 QA, #2272: a page never drawn (a stuck renderer, or a sender's page that never finishes) doesn't hold the
-     * cards below it for ever: it's timed out after the longest wait. It isn't laid out until it has a height of its
-     * own, so its card isn't seen at its header's height. Without the fix it was laid out after the wait, with none.
+     * cards below it for ever: it's timed out after the longest wait. It isn't laid out until its page shows (its first
+     * frame on screen), then settles: a height alone (a view loading new HTML keeps the old page's; a page can lay out
+     * at a pixel and never paint) isn't the message shown. Without the fix it was laid out after the wait, with none.
      */
     @Test
-    fun aPageNeverDrawnIsTimedOutUntilItHasAHeight() {
+    fun aPageNeverDrawnIsTimedOutUntilItShows() {
         val laidOut = mutableListOf<LaidOut>()
         compose.setContent { LazyColumn { item { body(onLaidOut = { laidOut += it }) } } }
         compose.waitForIdle()
@@ -476,9 +477,14 @@ class ContentHeightTest {
         timePasses(MessageWebView.DRAW_MAX_MS)
         assertEquals("never drawn, never a height: never laid out", LaidOut.TIMED_OUT, laidOut.last())
 
-        // Its text laid out, though its page still isn't drawn (a slow remote image): laid out at that height.
         page(DRAWN_PX)
-        assertEquals("a height of its own", LaidOut.DONE, laidOut.last())
+        assertEquals("a height alone isn't the page shown", LaidOut.TIMED_OUT, laidOut.last())
+        // Its text shows, though its page still isn't drawn (a slow remote image): laid out once that has settled, so
+        // the list has its height first (#2272 self-review).
+        committed()
+        assertEquals("not before the list has its height", LaidOut.TIMED_OUT, laidOut.last())
+        timePasses(MessageWebView.SETTLE_MS)
+        assertEquals("shown", LaidOut.DONE, laidOut.last())
         drawn()
         throughToTheList()
         assertEquals("drawn at last", LaidOut.DONE, laidOut.last())
@@ -502,19 +508,20 @@ class ContentHeightTest {
     }
 
     /**
-     * #2272: a page with a height of its own before the longest wait ends (3,000 px of text, its images still loading)
-     * waits for its draw until then, as any page does, and is laid out at that height once the wait ends.
+     * #2272: a page that shows before the longest wait ends (3,000 px of text, its images still loading) waits for its
+     * draw until then, as any page does, and is laid out at that height once the wait ends and it has settled.
      */
     @Test
-    fun aPagePartlyLaidOutIsLaidOutWhenTheWaitEnds() {
+    fun aPageShownButNotDrawnIsLaidOutWhenTheWaitEnds() {
         val laidOut = mutableListOf<LaidOut>()
         compose.setContent { LazyColumn { item { body(onLaidOut = { laidOut += it }) } } }
         compose.waitForIdle()
         page(3_000)
-        assertEquals("a height, but not drawn", LaidOut.PENDING, laidOut.last())
+        committed()
+        assertEquals("shown, but not drawn", LaidOut.PENDING, laidOut.last())
         timePasses(MessageWebView.DRAW_MAX_MS)
+        timePasses(MessageWebView.SETTLE_MS)
         assertEquals(LaidOut.DONE, laidOut.last())
-        assertTrue("never timed out", LaidOut.TIMED_OUT !in laidOut)
     }
 
     /**
@@ -701,6 +708,12 @@ class ContentHeightTest {
         compose.waitForIdle()
         assertEquals("starts at the height it had", px, heightPx())
         return list
+    }
+
+    /** The page loaded last shows, as the web view's client reports its first frame committed. */
+    private fun committed() {
+        compose.runOnUiThread { webView().pageCommitted() }
+        compose.waitForIdle()
     }
 
     /** The page loaded last is drawn, as the web view's visual state callback reports it. */
