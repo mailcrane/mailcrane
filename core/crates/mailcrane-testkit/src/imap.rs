@@ -1163,7 +1163,18 @@ async fn handle_imap_command(
                 .collect();
             match state.literal.take() {
                 None => format!("{tag} BAD APPEND needs a message\r\n"),
-                Some(raw) => match mailbox.append(&folder, raw, flags).await {
+                Some(raw) => match mailbox
+                    .append(
+                        &folder,
+                        if quirks.contains(&Quirk::RewriteOnAppend) {
+                            rewrite_on_append(&raw)
+                        } else {
+                            raw
+                        },
+                        flags,
+                    )
+                    .await
+                {
                     None => format!("{tag} NO [TRYCREATE] no such folder\r\n"),
                     Some(uid) if !quirks.contains(&Quirk::NoUidplus) => format!(
                         "{tag} OK [APPENDUID {} {uid}] APPEND completed\r\n",
@@ -2626,6 +2637,53 @@ fn login_refusal(tag: &str, faults: &[Fault]) -> Option<String> {
     None
 }
 
+/// What a [`Quirk::RewriteOnAppend`] server stores for `raw` (#2227): a
+/// header added on top, `Date` replaced and `Subject` folded again before
+/// every word (RFC 5322 §2.2.3, so it unfolds to the same words), the rest
+/// and the body as sent.
+pub(crate) fn rewrite_on_append(raw: &[u8]) -> Vec<u8> {
+    let end = raw
+        .windows(4)
+        .position(|w| w == b"\r\n\r\n")
+        .map_or(raw.len(), |i| i.saturating_add(2));
+    let (head, body) = raw.split_at(end);
+    let mut fields: Vec<Vec<u8>> = Vec::new();
+    for line in head.split_inclusive(|b| *b == b'\n') {
+        match fields.last_mut() {
+            Some(last) if line.starts_with(b" ") || line.starts_with(b"\t") => {
+                last.extend_from_slice(line);
+            }
+            _ => fields.push(line.to_vec()),
+        }
+    }
+    let mut out = b"X-Server-Seen: yes\r\n".to_vec();
+    for field in fields {
+        let name = |n: &[u8]| {
+            field
+                .get(..n.len())
+                .is_some_and(|f| f.eq_ignore_ascii_case(n))
+        };
+        if name(b"date:") {
+            out.extend_from_slice(b"Date: Thu, 01 Jan 2026 00:00:00 +0000\r\n");
+        } else if name(b"subject:") {
+            let value = String::from_utf8_lossy(field.get(8..).unwrap_or_default()).into_owned();
+            out.extend_from_slice(b"Subject:");
+            for (i, word) in value.split_whitespace().enumerate() {
+                if i > 0 {
+                    out.extend_from_slice(b"\r\n");
+                }
+                out.push(b' ');
+                out.extend_from_slice(word.as_bytes());
+            }
+            out.extend_from_slice(b"\r\n");
+        } else {
+            out.extend_from_slice(&field);
+        }
+    }
+    out.extend_from_slice(body);
+    out
+}
+
 #[cfg(test)]
 mod envelope_tests {
 
@@ -2994,5 +3052,32 @@ mod bare_lf_tests {
         assert!(found.starts_with("* SEARCH 1\r\n"), "{found}");
         let body = search("a2 UID SEARCH HEADER From evil@example.com").await;
         assert!(body.starts_with("* SEARCH\r\n"), "{body}");
+    }
+}
+
+#[cfg(test)]
+mod rewrite_tests {
+    //! #2227: what a server that changes stored bytes keeps of an APPEND.
+    use super::rewrite_on_append;
+
+    #[test]
+    fn rewrite_on_append_changes_headers_only() {
+        let sent = b"Date: Mon, 2 Mar 2026 10:00:00 +0000\r\n\
+            From: alice@example.org\r\n\
+            Subject: Plans for\r\n Friday\r\n\
+            Message-ID: <d1@example.org>\r\n\
+            \r\n\
+            Subject: in the body\r\nbye\r\n";
+        let stored = String::from_utf8(rewrite_on_append(sent)).expect("ascii");
+        assert_eq!(
+            stored,
+            "X-Server-Seen: yes\r\n\
+             Date: Thu, 01 Jan 2026 00:00:00 +0000\r\n\
+             From: alice@example.org\r\n\
+             Subject: Plans\r\n for\r\n Friday\r\n\
+             Message-ID: <d1@example.org>\r\n\
+             \r\n\
+             Subject: in the body\r\nbye\r\n"
+        );
     }
 }

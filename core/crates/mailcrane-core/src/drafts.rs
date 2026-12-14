@@ -656,10 +656,21 @@ async fn remove_copies(
     else {
         return Ok(false);
     };
-    let candidates = hits
+    let candidates: Vec<u32> = hits
         .into_iter()
-        .filter(|uid| *uid >= leftover.first_uidnext && !kept.contains(uid));
-    let (ours, unread) = sent_here(session, candidates, &leftover.hashes).await?;
+        .filter(|uid| *uid >= leftover.first_uidnext && !kept.contains(uid))
+        .collect();
+    let (ours, unread) = sent_here(session, candidates.iter().copied(), &leftover.hashes).await?;
+    // Another client's, or ours stored changed past what `upload_hash`
+    // reads (#2227): kept either way, and the leftover is forgotten, as a
+    // later pass would find the same. The count shows a server this misses.
+    let unmatched = candidates.len().saturating_sub(ours.len());
+    if unmatched > 0 && !unread {
+        tracing::info!(
+            unmatched,
+            "draft leftover: copies with its id not taken as ours"
+        );
+    }
     let gone: Vec<u32> = ours.into_iter().collect();
     if !gone.is_empty() {
         session
@@ -674,18 +685,165 @@ async fn remove_copies(
     Ok(!unread)
 }
 
-/// SHA-256 of a message this install APPENDs, recorded with the floor.
+/// The headers of a draft copy that [`upload_hash`] reads, in the order it
+/// reads them (#2227): those [`message_bytes`] writes whose value is what
+/// the user wrote, and those it never writes that a draft's fields still
+/// read from a server copy: `Bcc`, `Priority` (RFC 2156, beside
+/// `X-Priority` and `Importance`) and a root `Content-Disposition` (which
+/// makes the root part a file). A copy that has one is another client's
+/// (#2227 review). Names compare ignoring case (RFC 5322 §1.2.2).
+const HASHED_HEADERS: [&str; 16] = [
+    "from",
+    "reply-to",
+    "to",
+    "cc",
+    "bcc",
+    "subject",
+    "message-id",
+    "in-reply-to",
+    "references",
+    "x-priority",
+    "importance",
+    "priority",
+    "disposition-notification-to",
+    "content-type",
+    "content-transfer-encoding",
+    "content-disposition",
+];
+
+/// The headers [`message_bytes`] can write that [`upload_hash`] leaves out:
+/// they say when and how, not what (`Autocrypt` is never on a draft).
+#[cfg(test)]
+const UNHASHED_HEADERS: [&str; 3] = ["date", "mime-version", "autocrypt"];
+
+/// SHA-256 of what a draft copy holds (#2227), recorded with the floor for
+/// each copy this install APPENDs and compared with the copies the server
+/// has. Servers that add headers (`Received`, `X-...`), rewrite one (`Date`),
+/// fold them anew or store bare LFs as CRLF keep the same hash; another
+/// client's copy with another subject, recipient or body doesn't.
+///
+/// It hashes [`HASHED_HEADERS`] in that order, each unfolded (RFC 5322
+/// §2.2.3) with runs of spaces and tabs read as one space, `Content-Type`
+/// without its `boundary` parameter, then the body after the first empty
+/// line with every line ending read as CRLF and trailing empty lines left
+/// out; a copy that ends in its headers has an empty body. A server that
+/// changes a multipart boundary in the body, or a header in that list, is
+/// not matched. None for an empty copy, or a header line without a colon:
+/// never one this install wrote.
 fn upload_hash(message: &[u8]) -> Option<[u8; 32]> {
-    let digest = aws_lc_rs::digest::digest(&aws_lc_rs::digest::SHA256, message);
-    <[u8; 32]>::try_from(digest.as_ref()).ok()
+    let mut fields: Vec<(usize, Vec<u8>)> = Vec::new();
+    // Whether the last field read is in `fields`, for its folded lines.
+    let mut open = false;
+    if message.is_empty() {
+        return None;
+    }
+    let mut rest = message;
+    let body = loop {
+        let line = match rest.iter().position(|b| *b == b'\n') {
+            Some(end) => {
+                let (line, next) = rest.split_at(end);
+                rest = next.get(1..).unwrap_or_default();
+                line
+            }
+            // The copy ends in its headers: a server trimmed the line ends
+            // after them, so the body is empty.
+            None if rest.is_empty() => break rest,
+            None => std::mem::take(&mut rest),
+        };
+        let line = line.strip_suffix(b"\r").unwrap_or(line);
+        if line.is_empty() {
+            break rest;
+        }
+        if line.starts_with(b" ") || line.starts_with(b"\t") {
+            // Unfolding drops the line break and keeps the space.
+            if let (true, Some((_, value))) = (open, fields.last_mut()) {
+                value.extend_from_slice(line);
+            }
+            continue;
+        }
+        let colon = line.iter().position(|b| *b == b':')?;
+        let (name, value) = line.split_at(colon);
+        let name = name.trim_ascii_end();
+        let rank = HASHED_HEADERS
+            .iter()
+            .position(|h| name.eq_ignore_ascii_case(h.as_bytes()));
+        open = rank.is_some();
+        if let Some(rank) = rank {
+            fields.push((rank, value.get(1..).unwrap_or_default().to_vec()));
+        }
+    };
+    // Stable: the same header twice keeps its order.
+    fields.sort_by_key(|(rank, _)| *rank);
+    let mut context = aws_lc_rs::digest::Context::new(&aws_lc_rs::digest::SHA256);
+    for (rank, value) in &fields {
+        let name = HASHED_HEADERS.get(*rank).copied().unwrap_or_default();
+        let mut value = collapse_space(value);
+        if name == "content-type" {
+            value = without_boundary(&value);
+        }
+        context.update(name.as_bytes());
+        context.update(b":");
+        context.update(&value);
+        context.update(b"\r\n");
+    }
+    context.update(b"\r\n");
+    let kept = body
+        .iter()
+        .rposition(|b| *b != b'\r' && *b != b'\n')
+        .map_or(0, |i| i.saturating_add(1));
+    let body = body.get(..kept).unwrap_or_default();
+    if !body.is_empty() {
+        for line in body.split(|b| *b == b'\n') {
+            context.update(line.strip_suffix(b"\r").unwrap_or(line));
+            context.update(b"\r\n");
+        }
+    }
+    <[u8; 32]>::try_from(context.finish().as_ref()).ok()
+}
+
+/// `value` with each run of spaces and tabs read as one space, and none at
+/// either end.
+fn collapse_space(value: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(value.len());
+    for word in value
+        .split(|b| *b == b' ' || *b == b'\t')
+        .filter(|w| !w.is_empty())
+    {
+        if !out.is_empty() {
+            out.push(b' ');
+        }
+        out.extend_from_slice(word);
+    }
+    out
+}
+
+/// A `Content-Type` value without its `boundary` parameter (RFC 2046
+/// §5.1.1), the parameters joined by `"; "`.
+fn without_boundary(value: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(value.len());
+    for part in value
+        .split(|b| *b == b';')
+        .map(<[u8]>::trim_ascii)
+        .filter(|p| !p.is_empty())
+    {
+        let name = part.split(|b| *b == b'=').next().unwrap_or_default();
+        if name.trim_ascii().eq_ignore_ascii_case(b"boundary") {
+            continue;
+        }
+        if !out.is_empty() {
+            out.extend_from_slice(b"; ");
+        }
+        out.extend_from_slice(part);
+    }
+    out
 }
 
 /// The UIDs among `uids` whose content is a message one of `hashes` sent
-/// (#2205 review): another client's copy under the same Message-ID never
-/// matches, so it isn't taken as this install's and stays a conflict copy. A
-/// server that changes the bytes it stores only loses the match, as before.
-/// True with them when the server refused to send one of the copies, which
-/// is then not among them.
+/// (#2205 review): another client's copy under the same Message-ID with
+/// other content never matches, so it isn't taken as this install's and
+/// stays a conflict copy. One the server stored with headers added or
+/// rewritten still matches (#2227, see [`upload_hash`]). True with them when the
+/// server refused to send one of the copies, which is then not among them.
 async fn sent_here(
     session: &mut Session,
     uids: impl IntoIterator<Item = u32>,
@@ -710,11 +868,20 @@ async fn sent_here(
             }
             Err(error) => return Err(error.into()),
         };
-        if upload_hash(&raw).is_some_and(|h| hashes.contains(&h)) {
+        if is_ours(&raw, hashes) {
             out.insert(uid);
         }
     }
     Ok((out, unread))
+}
+
+/// Whether `raw` is a copy one of `hashes` was recorded for: its
+/// [`upload_hash`], or the SHA-256 of its bytes as a floor recorded before
+/// #2227 holds it, so a draft uploaded by an older build is still known.
+fn is_ours(raw: &[u8], hashes: &[[u8; 32]]) -> bool {
+    let whole = aws_lc_rs::digest::digest(&aws_lc_rs::digest::SHA256, raw);
+    upload_hash(raw).is_some_and(|h| hashes.contains(&h))
+        || <[u8; 32]>::try_from(whole.as_ref()).is_ok_and(|h| hashes.contains(&h))
 }
 
 /// Puts off `draft`'s next upload after `error`. A draft is never dropped:
