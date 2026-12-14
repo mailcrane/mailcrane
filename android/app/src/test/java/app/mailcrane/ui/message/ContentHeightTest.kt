@@ -15,7 +15,6 @@ import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
-import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.testTag
@@ -330,20 +329,19 @@ class ContentHeightTest {
     @Test
     fun aNewPageIsLaidOutOnlyOnceDrawn() {
         val laidOut = mutableListOf<Boolean>()
-        var present by mutableStateOf(true)
+        val list = LazyListState()
         compose.setContent {
-            LazyColumn {
+            LazyColumn(state = list) {
                 item {
-                    if (present) {
-                        SafeWebView(
-                            html = "<p>Lunch?</p>",
-                            allowRemote = false,
-                            inlinePart = { null },
-                            onOpenLink = {},
-                            onLaidOut = { laidOut += it },
-                        )
-                    }
+                    SafeWebView(
+                        html = "<p>Lunch?</p>",
+                        allowRemote = false,
+                        inlinePart = { null },
+                        onOpenLink = {},
+                        onLaidOut = { laidOut += it },
+                    )
                 }
+                items(40) { Text("Row $it", Modifier.height(100.dp)) }
             }
         }
         compose.waitForIdle()
@@ -355,10 +353,11 @@ class ContentHeightTest {
         timePasses(MessageWebView.SETTLE_MS)
         assertEquals("drawn and settled", true, laidOut.last())
 
-        present = false
+        // Scrolled away and back (#2225 QA): the list keeps its saved height, so it's held at it at once.
+        compose.runOnUiThread { runBlocking { list.scrollToItem(30) } }
         compose.waitForIdle()
         laidOut.clear()
-        present = true
+        compose.runOnUiThread { runBlocking { list.scrollToItem(0) } }
         compose.waitForIdle()
         assertEquals("back, at the height it had", listOf(true), laidOut.distinct())
     }
