@@ -253,13 +253,10 @@ fn tokens_from_reply(status: u16, json: &Value) -> Result<Tokens, OAuthError> {
             _ => OAuthError::Refused,
         });
     }
-    let access_token = json
-        .get("access_token")
-        .and_then(Value::as_str)
-        .filter(|t| !t.is_empty())
-        .ok_or(OAuthError::Malformed)?
-        .to_owned();
     // RFC 6749 §5.1: token_type is case-insensitive; we only use Bearer.
+    // Checked before the token is copied out, so no refusal drops a copy
+    // that isn't wiped (#2224 review): from here on it goes straight into
+    // `Tokens`, which wipes it.
     let bearer = json
         .get("token_type")
         .and_then(Value::as_str)
@@ -267,6 +264,12 @@ fn tokens_from_reply(status: u16, json: &Value) -> Result<Tokens, OAuthError> {
     if !bearer {
         return Err(OAuthError::Malformed);
     }
+    let access_token = json
+        .get("access_token")
+        .and_then(Value::as_str)
+        .filter(|t| !t.is_empty())
+        .ok_or(OAuthError::Malformed)?
+        .to_owned();
     Ok(Tokens {
         access_token,
         expires_in: json.get("expires_in").and_then(Value::as_u64),
@@ -288,6 +291,39 @@ fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
 
 #[cfg(test)]
 mod tests {
+    /// #2224 review: only a Bearer reply gives tokens (RFC 6749 §5.1, the
+    /// type is case-insensitive); any other type, or none, is malformed
+    /// before the access token is copied out of the reply.
+    #[test]
+    fn only_a_bearer_reply_gives_tokens() {
+        let reply = |token_type: Option<&str>| {
+            let mut json = serde_json::json!({
+                "access_token": "secret-access",
+                "expires_in": 3600,
+            });
+            if let Some(t) = token_type {
+                json["token_type"] = Value::from(t);
+            }
+            tokens_from_reply(200, &json)
+        };
+        for token_type in [Some("mac"), Some("DPoP"), Some(""), None] {
+            assert!(
+                matches!(reply(token_type), Err(OAuthError::Malformed)),
+                "{token_type:?}"
+            );
+        }
+        for token_type in ["Bearer", "bearer", "BEARER"] {
+            let tokens = reply(Some(token_type)).expect(token_type);
+            assert_eq!(tokens.access_token, "secret-access");
+        }
+        // A Bearer reply without a token is still malformed.
+        let empty = serde_json::json!({"access_token": "", "token_type": "Bearer"});
+        assert!(matches!(
+            tokens_from_reply(200, &empty),
+            Err(OAuthError::Malformed)
+        ));
+    }
+
     /// #521: dropping wipes both tokens, and a reply's strings are wiped.
     #[test]
     fn tokens_and_replies_are_wiped() {
