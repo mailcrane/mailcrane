@@ -1808,13 +1808,13 @@ jobs:
             fi
           fi
           # The body lint (#2091): scripts/fleet/pr-body-lint.ps1 on main, fetched as data with what it
-          # reads (issue-refs.ps1, self-review.pattern), so a PR can't loosen it. A bad body stays a draft
+          # reads (issue-refs.ps1, gh-call.ps1, self-review.pattern), so a PR can't loosen it. A bad body stays a draft
           # with one comment per distinct problem text (the Self-review line is checked above, so the lint skips it); if the script isn't on main yet (or can't be
           # fetched), the lint is skipped rather than stranding the PR that adds it.
           lintdir="$RUNNER_TEMP/pr-body-lint"
           mkdir -p "$lintdir"
           fetched=true
-          for name in pr-body-lint.ps1 issue-refs.ps1 self-review.pattern; do
+          for name in pr-body-lint.ps1 issue-refs.ps1 gh-call.ps1 self-review.pattern; do
             gh api "repos/$REPO/contents/scripts/fleet/$name?ref=main" -H 'Accept: application/vnd.github.raw' > "$lintdir/$name" 2> /dev/null || fetched=false
           done
           if [ "$fetched" = true ] && command -v pwsh > /dev/null; then
