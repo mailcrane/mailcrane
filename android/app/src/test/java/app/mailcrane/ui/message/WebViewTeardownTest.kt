@@ -16,6 +16,7 @@ import org.junit.runner.RunWith
 import org.robolectric.RobolectricTestRunner
 import org.robolectric.Shadows.shadowOf
 import org.robolectric.annotation.Config
+import java.time.Duration
 
 /** #2253: a released message web view leaves the hierarchy first and is destroyed later, once. */
 @RunWith(RobolectricTestRunner::class)
@@ -86,13 +87,14 @@ class WebViewTeardownTest {
     }
 
     @Test
-    fun theDefaultDestroysAfterTheMainThreadMovesOn() {
+    fun theDefaultDestroysAfterTheNextFrame() {
         val (_, view) = attached()
 
         releaseWebView(view)
 
         assertEquals(0, view.destroys)
-        shadowOf(context.mainLooper).idle()
+        // A frame or more later (Robolectric posts frame callbacks a little ahead).
+        shadowOf(context.mainLooper).idleFor(Duration.ofMillis(100))
         assertEquals(1, view.destroys)
     }
 

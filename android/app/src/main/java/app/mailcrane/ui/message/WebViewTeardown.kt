@@ -2,6 +2,7 @@ package app.mailcrane.ui.message
 
 import android.os.Handler
 import android.os.Looper
+import android.view.Choreographer
 import android.view.ViewGroup
 import android.webkit.WebView
 import java.util.Collections
@@ -30,14 +31,17 @@ internal fun isReleased(view: WebView): Boolean = view in released
  * left, or a dead renderer's view (#1802). Destroying it at once, still attached, crashed the RenderThread: a display
  * list it was in (an animated row's layer) could be drawn again after the destroy, its draw functor gone
  * (`GLFunctorDrawable::onDraw`, SIGSEGV). So, as `WebView.destroy()` asks, it's stopped and taken out of the view
- * hierarchy first, and destroyed only [later]: by default once the main thread is done with the current frame, whose
- * draw no longer holds it. Not `view.post`: a detached view runs that only when attached again, so never.
+ * hierarchy first, and destroyed only [later]: by default after the next frame, whose draw no longer holds it (its
+ * callback starts that frame; the post runs once the frame is drawn and handed to the RenderThread). A frame, not
+ * only the next message: a view released outside a frame (the activity going, a state change) would otherwise be
+ * destroyed before any draw without it (#2253 self-review). Not `view.post`: a detached view runs that only when
+ * attached again, so never.
  *
  * A second call for the same view does nothing: it's destroyed once.
  */
 internal fun releaseWebView(
     view: WebView,
-    later: (Runnable) -> Unit = { mainHandler.post(it) },
+    later: (Runnable) -> Unit = ::afterNextFrame,
 ) {
     if (!released.add(view)) return
     if (view !in rendererGone) {
@@ -46,4 +50,9 @@ internal fun releaseWebView(
     }
     (view.parent as? ViewGroup)?.removeView(view)
     later(Runnable { view.destroy() })
+}
+
+/** Runs [task] on the main thread once the next frame has been drawn. Main thread only. */
+private fun afterNextFrame(task: Runnable) {
+    Choreographer.getInstance().postFrameCallback { mainHandler.post(task) }
 }
