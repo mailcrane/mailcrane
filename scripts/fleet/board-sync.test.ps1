@@ -42,7 +42,12 @@ Check ((Get-ItemBoard @('fleet', 'area:docs') $null 'Fold the note into docs/fle
 Check ((Get-ItemBoard @('fleet', 'area:docs') $null 'The user guide for colour flags') -eq 'app') 'a user-docs issue -> app'
 Check ((Get-ItemBoard @('fleet') @('website/content/docs/faq.md')) -eq 'app') 'the website -> app'
 # The alpha path stays on the app board, even with area:ci (the lead: the app board is what ships).
-Check ((Get-ItemBoard @('area:ci', 'm6')) -eq 'app') 'a milestone label (m6) keeps area:ci on the app board'
+Check ((Get-ItemBoard @('area:ci') $null '' $false "m6") -eq 'app') 'a milestone (m6) keeps area:ci on the app board'
+Check ((Get-ItemBoard @('area:ci') $null '' $false '') -eq 'fleet') 'no milestone: area:ci stays on the fleet board'
+Check ((Get-ItemBoard @('area:ci') $null '' $false 'pre-launch') -eq 'fleet') 'a milestone that is not m0-m8 does not count'
+# The open-items query must fetch the milestone, or routing by it sees none (#1079).
+$syncSrc = Get-Content -Raw -LiteralPath (Join-Path $PSScriptRoot 'board-sync.ps1')
+Check ($syncSrc -match 'pullRequests\(states: OPEN[^}]*?\n\s*nodes \{[^\n]*milestone \{ title \}' -and $syncSrc -match 'issues\(states: OPEN[^\n]*\n\s*nodes \{[^\n]*milestone \{ title \}') 'the open PR and issue queries fetch the milestone'
 Check ((Get-ItemBoard @('area:ci') @('.github/workflows/release.yml')) -eq 'app') 'a PR touching release.yml -> app'
 Check ((Get-ItemBoard @('area:ci') $null '' $true) -eq 'app') 'on the alpha path (#917 or a release item) -> app'
 $alphaSet = Get-AlphaNumbers "- [ ] **#70 Release builds signed.**`n- [ ] #905 Drawer`n- [x] #895 done`nsee #12abc"

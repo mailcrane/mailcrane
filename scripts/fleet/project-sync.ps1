@@ -89,7 +89,7 @@ if ($target -eq 'auto') {
     # A PR closing an alpha item: by whether it's a PR, not by its file list (a PR with 100 or more files has
     # none here), as board-sync decides.
     $alphaPath = $alpha.ContainsKey($Item) -or ($issue -and $issue.pull_request -and @($closes | Where-Object { $alpha.ContainsKey($_) }).Count -gt 0)
-    $target = Get-ItemBoard $labels $files "$($issue.body)" $alphaPath
+    $target = Get-ItemBoard $labels $files "$($issue.body)" $alphaPath "$($issue.milestone.title)"
 }
 if ($target -eq 'fleet') {
     $list = & $gh project list --owner $Owner --format json --limit 50 2>$null

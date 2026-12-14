@@ -259,7 +259,7 @@ function Get-BoardPlan($Open, [hashtable] $Boards, [string] $Fleet, [string[]] $
         if ($null -ne $files -and $files.Count -ge 100) { $files = $null }
         # On the alpha path: listed (or a release item), or a PR closing one that is.
         $alphaPath = $Alpha.ContainsKey($n) -or ($null -ne $c.files -and @(Get-ClosedRefs "$($c.body)" | Where-Object { $Alpha.ContainsKey([int]$_) }).Count -gt 0)
-        $target = if ($hasFleet) { Get-ItemBoard $labels $files "$($c.body)" $alphaPath } else { 'app' }
+        $target = if ($hasFleet) { Get-ItemBoard $labels $files "$($c.body)" $alphaPath "$($c.milestone.title)" } else { 'app' }
         $other = if ($target -eq 'app') { 'fleet' } else { 'app' }
         $on = if ($where.ContainsKey($n)) { $where[$n] } else { @{} }
         $state = "$($c.state)"
@@ -314,10 +314,10 @@ $query = @'
 query($o: String!, $n: String!, $p: Int!) {
   repository(owner: $o, name: $n) {
     pullRequests(states: OPEN, first: 100) {
-      nodes { id number state isDraft body author { login } editor { login } labels(first: 30) { nodes { name } } files(first: 100) { nodes { path } } }
+      nodes { id number state isDraft milestone { title } body author { login } editor { login } labels(first: 30) { nodes { name } } files(first: 100) { nodes { path } } }
     }
     issues(states: OPEN, first: 100, orderBy: {field: UPDATED_AT, direction: DESC}) {
-      nodes { id number state body labels(first: 30) { nodes { name } } }
+      nodes { id number state milestone { title } body labels(first: 30) { nodes { name } } }
     }
     alphaChecklist: issue(number: 917) { body }
   }
