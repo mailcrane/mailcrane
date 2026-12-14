@@ -1,5 +1,5 @@
 //! Search (M4-03): instant and offline over the local FTS5 index, plus the
-//! server (IMAP `SEARCH`) for messages never downloaded.
+//! server (IMAP `SEARCH`, JMAP `Email/query`) for messages never downloaded.
 //!
 //! Queries are parsed here, never handed to SQLite: every user term goes
 //! into the FTS5 expression as a quoted string, so FTS syntax in a query

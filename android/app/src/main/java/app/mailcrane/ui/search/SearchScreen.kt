@@ -172,8 +172,8 @@ data class SearchState(
      */
     val serverIds: List<Long> = emptyList(),
     /**
-     * Search can ask a server: an IMAP account's folder; not the Unified Inbox or a JMAP or local account. False
-     * until the view model has checked.
+     * Search can ask a server: an IMAP or JMAP account's folder (#1572); not the Unified Inbox or a local account.
+     * False until the view model has checked.
      */
     val canSearchServer: Boolean = false,
     /** Search is from the Unified Inbox, which searches every account and asks no server (M4-21). */
@@ -348,7 +348,7 @@ class SearchViewModel
             }
         }
 
-        // Only an IMAP account's folder has a server search to offer (#1339 review).
+        // Only an IMAP or JMAP account's folder has a server search to offer (#1339 review, #1572).
         private fun checkServer() {
             if (everyAccount) return
             val folder = folderId
@@ -441,8 +441,8 @@ class SearchViewModel
                         check?.join()
                     } while (check !== checking)
                     val folder = folderId
-                    // The Unified Inbox is no one folder to ask the server about, nor is a JMAP or local account's
-                    // folder (#1339 review).
+                    // The Unified Inbox is no one folder to ask the server about, nor is a local account's folder
+                    // (#1339 review).
                     if (everyAccount || !_state.value.canSearchServer) return@launch
                     if (!fromButton && !asksUnasked(query, folder)) return@launch
                     _state.update {

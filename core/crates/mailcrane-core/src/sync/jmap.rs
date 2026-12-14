@@ -1595,6 +1595,22 @@ impl<'a> JmapSyncer<'a> {
         ids: &[String],
         isolate: bool,
     ) -> Result<Stored, SyncError> {
+        self.store_into_with(folder, mailbox, ids, isolate, true)
+            .await
+    }
+
+    /// [`Self::store_into`]; without `keep_state`, a batch's state is never
+    /// kept, even when the account has none: a server search stores emails a
+    /// sync never queried, so its state would make `Email/changes` skip mail
+    /// the folders never got (#1325, #1901, #1572).
+    async fn store_into_with(
+        &mut self,
+        folder: FolderId,
+        mailbox: &str,
+        ids: &[String],
+        isolate: bool,
+        keep_state: bool,
+    ) -> Result<Stored, SyncError> {
         let mut stored = 0usize;
         let mut left_out = 0usize;
         for batch in ids.chunks(self.get_batch()) {
@@ -1605,7 +1621,10 @@ impl<'a> JmapSyncer<'a> {
             } else {
                 mailcrane_jmap::get_emails(&self.session, &self.auth, &self.config, batch).await?
             };
-            if self.store.jmap_state(self.account, EMAIL)?.is_none() && !state.is_empty() {
+            if keep_state
+                && self.store.jmap_state(self.account, EMAIL)?.is_none()
+                && !state.is_empty()
+            {
                 self.keep_first_state(&state)?;
             }
             for e in emails
@@ -2270,6 +2289,9 @@ fn unescape_segment(segment: &str) -> Cow<'_, str> {
 
 #[path = "jmap_outbox.rs"]
 mod outbox;
+
+#[path = "jmap_search.rs"]
+mod search;
 
 #[cfg(test)]
 mod path_tests {

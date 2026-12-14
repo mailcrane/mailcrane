@@ -1226,6 +1226,42 @@ fn header(raw: &[u8], name: &str) -> String {
         .unwrap_or_default()
 }
 
+/// Whether an `Email/query` filter (RFC 8621 §4.4.1) keeps an email, enough for the fake (#1572): a
+/// `FilterOperator` (`AND`, `OR`, `NOT`) or a `FilterCondition` with `inMailbox`, `text`, `from`, `to`,
+/// `subject`, `hasKeyword` and `notKeyword`. Text matches case-insensitively as a substring: `text`
+/// anywhere in the raw message, `from`, `to` and `subject` in that header. Unknown properties keep it.
+fn filter_keeps(e: &Stored, filter: &Value) -> bool {
+    let Some(filter) = filter.as_object() else {
+        return true;
+    };
+    if let Some(op) = filter.get("operator").and_then(Value::as_str) {
+        let conditions: Vec<&Value> = filter
+            .get("conditions")
+            .and_then(Value::as_array)
+            .map(|c| c.iter().collect())
+            .unwrap_or_default();
+        return match op {
+            "AND" => conditions.iter().all(|c| filter_keeps(e, c)),
+            "OR" => conditions.iter().any(|c| filter_keeps(e, c)),
+            _ => !conditions.iter().any(|c| filter_keeps(e, c)),
+        };
+    }
+    let contains = |hay: &str, needle: &str| hay.to_lowercase().contains(&needle.to_lowercase());
+    filter.iter().all(|(name, value)| {
+        let wanted = value.as_str().unwrap_or_default();
+        match name.as_str() {
+            "inMailbox" => e.mailboxes.contains(wanted),
+            "text" => contains(&String::from_utf8_lossy(&e.raw), wanted),
+            "from" => contains(&e.from, wanted) || contains(&header(&e.raw, "From"), wanted),
+            "to" => contains(&header(&e.raw, "To"), wanted),
+            "subject" => contains(&e.subject, wanted),
+            "hasKeyword" => e.keywords.contains(wanted),
+            "notKeyword" => !e.keywords.contains(wanted),
+            _ => true,
+        }
+    })
+}
+
 /// Applies an `Email/set` patch (RFC 8620 §5.3) to an email.
 fn apply_patch(e: &mut Stored, patch: &Map<String, Value>) {
     let unescape = |t: &str| t.replace("~1", "/").replace("~0", "~");
@@ -1625,15 +1661,12 @@ fn method_responses(
             }, id])
         }
         "Email/query" => {
-            let mailbox = args
-                .pointer("/filter/inMailbox")
-                .and_then(Value::as_str)
-                .unwrap_or_default();
+            let filter = args.get("filter").cloned().unwrap_or(Value::Null);
             // Newest first; RFC 3339 in UTC sorts as text.
             let mut matching: Vec<&Stored> = state
                 .emails
                 .iter()
-                .filter(|e| e.mailboxes.contains(mailbox))
+                .filter(|e| filter.is_object() && filter_keeps(e, &filter))
                 .collect();
             matching.sort_by(|a, b| b.received_at.cmp(&a.received_at));
             let position = args.get("position").and_then(Value::as_u64).unwrap_or(0);
