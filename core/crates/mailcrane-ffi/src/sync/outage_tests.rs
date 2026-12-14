@@ -89,8 +89,10 @@ fn email(id: &str, mailbox: &str, at: &str) -> FakeEmail {
 fn a_failed_catch_up_still_threads_new_mail() {
     let runtime = runtime_for_fakes();
     let server = runtime.block_on(async {
+        // Mail in the Inbox, so its first sync keeps an Email state.
         FakeJmap::builder()
             .user("ana@example.org", "pw")
+            .email(email("i0", "mb-inbox", "2026-11-20T00:00:00Z"))
             .start()
             .await
             .expect("fake jmap")
@@ -141,7 +143,7 @@ fn a_failed_catch_up_still_threads_new_mail() {
         .expect("trash");
     assert_eq!(engine.sync_folder(trash.0), Ok(0));
     server.deliver(email("t1", "mb-trash", "2026-11-26T00:00:00Z"));
-    assert_eq!(engine.sync_folder(inbox.0), Ok(0));
+    assert_eq!(engine.sync_folder(inbox.0), Ok(1));
     let catch_up = Store::open(&path)
         .expect("store")
         .jmap_state(account, "mailcrane:catch-up")
@@ -163,14 +165,17 @@ fn a_failed_catch_up_still_threads_new_mail() {
         .expect("store")
         .list_messages(inbox, 10, 0)
         .expect("list");
-    assert_eq!(inbox_rows.len(), 1, "n1 stored");
+    assert_eq!(inbox_rows.len(), 2, "n1 stored");
     assert!(
         inbox_rows.iter().all(|m| m.details.thread_id.is_some()),
         "threaded"
     );
-    assert_eq!(subjects_listed(&path_text, inbox), ["Subject n1"]);
+    assert_eq!(
+        subjects_listed(&path_text, inbox),
+        ["Subject n1", "Subject i0"]
+    );
     let seen = listener.seen();
-    assert_eq!(seen.last(), Some(&1), "announced once threaded: {seen:?}");
+    assert_eq!(seen.last(), Some(&2), "announced once threaded: {seen:?}");
 }
 
 /// The IMAP case: the first of two header batches is stored, then the
