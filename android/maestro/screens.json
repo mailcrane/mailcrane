@@ -2,12 +2,16 @@
   "version": 1,
   "screens": {
     "inbox": { "open": "android/maestro/screens/inbox.yaml" },
-    "message": { "open": "android/maestro/screens/message.yaml" }
+    "message": { "open": "android/maestro/screens/message.yaml" },
+    "search": { "open": "android/maestro/screens/search.yaml" },
+    "compose": { "open": "android/maestro/screens/compose.yaml" }
   },
   "flows": {
     "open-thread": "android/maestro/open-thread.yaml",
     "delete-for-good": "android/maestro/delete-for-good.yaml",
-    "long-thread-scroll": "android/maestro/long-thread-scroll.yaml"
+    "long-thread-scroll": "android/maestro/long-thread-scroll.yaml",
+    "search-finds-message": "android/maestro/search-finds-message.yaml",
+    "compose-opens": "android/maestro/compose-opens.yaml"
   },
   "paths": [
     { "match": "android/app/src/main/**/ui/message/**", "screens": ["message"], "flows": ["open-thread", "long-thread-scroll"] },
@@ -19,6 +23,8 @@
     { "match": "android/app/src/main/**/ui/messagelist/MessageRow.kt", "screens": ["inbox"], "flows": ["delete-for-good"] },
     { "match": "android/app/src/main/**/ui/messagelist/DragSelect.kt", "screens": ["inbox"], "flows": ["delete-for-good"] },
     { "match": "android/app/src/main/**/ui/messagelist/MessageListScreen.kt", "screens": ["inbox"], "flows": ["delete-for-good"] },
-    { "match": "android/app/src/main/**/ui/messagelist/MessageListViewModel.kt", "screens": ["inbox"], "flows": ["delete-for-good"] }
+    { "match": "android/app/src/main/**/ui/messagelist/MessageListViewModel.kt", "screens": ["inbox"], "flows": ["delete-for-good"] },
+    { "match": "android/app/src/main/**/ui/search/**", "screens": ["search"], "flows": ["search-finds-message"] },
+    { "match": "android/app/src/main/**/ui/compose/**", "screens": ["compose"], "flows": ["compose-opens"] }
   ]
 }

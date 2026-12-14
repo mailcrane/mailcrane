@@ -1,0 +1,9 @@
+# Leaves the debug app on a new message (#1083): qa-batch.ps1 screenshots it in light, dark and 2.0x.
+appId: app.mailcrane.debug
+---
+- runFlow: ../common/start-with-test-mail.yaml
+- tapOn: "Compose"
+- extendedWaitUntil:
+    visible: "New message"
+    timeout: 30000
+- waitForAnimationToEnd

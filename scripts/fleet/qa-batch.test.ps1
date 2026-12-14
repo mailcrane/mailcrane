@@ -101,6 +101,12 @@ elseif ($all -like 'pr view 4 *') { 'c' * 40 }
 elseif ($all -like 'pr diff 4 *') { 'docs/readme.md' }
 elseif ($all -like 'pr view 5 *') { 'd' * 40 }
 elseif ($all -like 'pr diff 5 *') { 'docs/readme.md' }
+elseif ($all -like 'pr view 6 *') { '6' * 40 }
+elseif ($all -like 'pr diff 6 *') { 'android/app/src/main/java/app/mailcrane/ui/search/SearchScreen.kt' }
+elseif ($all -like 'pr view 7 *') { '7' * 40 }
+elseif ($all -like 'pr diff 7 *') { 'android/app/src/main/java/app/mailcrane/ui/compose/ComposeScreen.kt' }
+elseif ($all -like 'pr view 8 *') { '8' * 40 }
+elseif ($all -like 'pr diff 8 *') { 'android/app/src/main/java/app/mailcrane/ui/search/SearchScreen.kt'; 'android/app/src/main/java/app/mailcrane/ui/messagelist/MessageListScreen.kt'; 'android/app/src/main/java/app/mailcrane/ui/search/SearchViewModel.kt' }
 '@)
 Set-Content -LiteralPath (Join-Path $dir 'maestro.ps1') -Encoding utf8 -Value ($fakeLogHelper + @'
 Write-FakeLog ("maestro " + ($args -join ' '))
@@ -268,6 +274,63 @@ foreach ($f in 'MessageListScreen.kt', 'MessageListViewModel.kt', 'SelectionBar.
     $rule = @($realScreens.paths | Where-Object { $_.match -like "*/$f" })
     Check ($rule.Count -eq 1 -and @($rule[0].flows) -contains 'delete-for-good') "$f maps to the delete-for-good flow"
 }
+$repoRoot = (Resolve-Path (Join-Path $PSScriptRoot '..\..')).Path
+# 4c. search and compose paths map to their screen and flow (#1083); a PR on search and the message list gets
+#     both screens and the union of flows, each once
+$r = Run @('-Pr', '6', '-Config', $cfgOne, '-DryRun')
+CheckRun $r (([regex]::Matches($r.Out, '(?m)^  3\. search, light')).Count -eq 1 -and $r.Out -notmatch '3\. (inbox|compose|message),' -and $r.Out -match 'maestro test android/maestro/search-finds-message.yaml' -and $r.Out -notmatch 'compose-opens') 'a ui/search change maps to the search screen and the search-finds-message flow'
+$r = Run @('-Pr', '7', '-Config', $cfgOne, '-DryRun')
+CheckRun $r (([regex]::Matches($r.Out, '(?m)^  3\. compose, light')).Count -eq 1 -and $r.Out -notmatch '3\. (inbox|search|message),' -and $r.Out -match 'maestro test android/maestro/compose-opens.yaml' -and $r.Out -notmatch 'search-finds-message') 'a ui/compose change maps to the compose screen and the compose-opens flow'
+$r = Run @('-Pr', '8', '-Config', $cfgOne, '-DryRun')
+$flowLines = @($r.Out -split "`n" | Where-Object { $_ -match 'maestro test' })
+CheckRun $r (([regex]::Matches($r.Out, '(?m)^  3\. search, light')).Count -eq 1 -and ([regex]::Matches($r.Out, '(?m)^  3\. inbox, light')).Count -eq 1 -and $flowLines.Count -eq @($flowLines | Select-Object -Unique).Count -and $r.Out -match 'search-finds-message' -and $r.Out -match 'delete-for-good') 'search and message-list paths give both screens and the union of flows, once each'
+
+# 4d. every selector the new flows use is real (#1083): a tapped or asserted text is a string in strings.xml
+#     (English) or a Fixtures subject, and a tag is a testTag in the source. Reads `tapOn`, `assertVisible`,
+#     `extendedWaitUntil: visible` and `scrollUntilVisible: element` lines; strips `.*` wrappers; skips values
+#     that are regexes beyond that.
+function Get-FlowSelectors([string] $Path) {
+    $lines = @(Get-Content -LiteralPath $Path)
+    $out = New-Object Collections.Generic.List[string]
+    for ($i = 0; $i -lt $lines.Count; $i++) {
+        $l = $lines[$i]
+        if ($l -match '^\s*-?\s*(tapOn|assertVisible):\s*"(.*)"\s*$') { $out.Add($Matches[2]) }
+        elseif ($l -match '^\s*(visible|element):\s*"(.*)"\s*$') { $out.Add($Matches[2]) }
+        elseif ($l -match '^\s*-?\s*(tapOn|assertVisible):\s*\n?$' -and $i + 1 -lt $lines.Count -and $lines[$i + 1] -match '^\s*id:\s*"(.*)"') { $out.Add('id:' + $Matches[1]) }
+    }
+    return @($out)
+}
+function Test-SelectorsReal([string] $FlowPath, [string] $Root) {
+    $strings = Get-Content -LiteralPath (Join-Path $Root 'android/app/src/main/res/values/strings.xml') -Raw
+    $texts = @([regex]::Matches($strings, '<string [^>]*>(.*?)</string>') | ForEach-Object { [Net.WebUtility]::HtmlDecode($_.Groups[1].Value).Replace("\'", "'").Replace('\"', '"') })
+    $texts += 'Lunch on Friday', 'Release plans', 'Load test mail'
+    $kotlin = (& git -C $Root ls-files 'android/app/src/main') | Where-Object { $_ -like '*.kt' } | ForEach-Object { Get-Content -LiteralPath (Join-Path $Root $_) -Raw }
+    $bad = @()
+    foreach ($sel in Get-FlowSelectors $FlowPath) {
+        if ($sel.StartsWith('id:')) {
+            $tag = $sel.Substring(3)
+            if (-not (($kotlin -join "`n").Contains("testTag(`"$tag`")"))) { $bad += $sel }
+            continue
+        }
+        $plain = $sel
+        $wrapped = $sel.StartsWith('.*') -or $sel.EndsWith('.*')
+        while ($plain.StartsWith('.*')) { $plain = $plain.Substring(2) }
+        while ($plain.EndsWith('.*')) { $plain = $plain.Substring(0, $plain.Length - 2) }
+        if ($plain -match '[\\\[\](){}|?+^$*]') { continue }   # a regex beyond the wrappers
+        # Maestro full-matches: a bare text must be a whole string, only a `.*` wrapper may match part of one.
+        $hits = if ($wrapped) { @($texts | Where-Object { $_.Contains($plain) }) } else { @($texts | Where-Object { $_ -ceq $plain }) }
+        if (-not $hits.Count) { $bad += $sel }
+    }
+    return $bad
+}
+foreach ($flow in 'search-finds-message', 'compose-opens') {
+    $bad = Test-SelectorsReal (Join-Path $repoRoot "android/maestro/$flow.yaml") $repoRoot
+    Check ($bad.Count -eq 0) "every selector in $flow.yaml is a string in strings.xml, a fixture subject or a testTag$(if ($bad.Count) { ': ' + ($bad -join ', ') })"
+}
+$typo = Join-Path $dir 'typo.yaml'
+(Get-Content -LiteralPath (Join-Path $repoRoot 'android/maestro/compose-opens.yaml')) -replace 'tapOn: "Compose"', 'tapOn: "Compoze"' | Set-Content -LiteralPath $typo
+Check ((Test-SelectorsReal $typo $repoRoot) -contains 'Compoze') 'the selector check fails for a flow that taps text the app does not have'
+
 # 5. a dry run runs nothing
 $r = Run @('-Pr', '1', '-Config', $cfgOne, '-DryRun')
 CheckRun $r ($r.Code -eq 0 -and $r.Out -match "head $sha1" -and $r.Out -match 'screencap -> qa-artifacts/1/message-dark.png') 'the dry run shows the head and the screenshot set'
