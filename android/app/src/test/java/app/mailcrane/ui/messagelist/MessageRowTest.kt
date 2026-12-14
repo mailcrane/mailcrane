@@ -13,6 +13,7 @@ import androidx.test.core.app.ApplicationProvider
 import app.mailcrane.R
 import app.mailcrane.core.MessageSummary
 import app.mailcrane.core.Priority
+import app.mailcrane.core.ThreadSummary
 import app.mailcrane.ui.message.DrawnIconKey
 import app.mailcrane.ui.theme.MailcraneTheme
 import org.junit.Assert.assertEquals
@@ -139,6 +140,30 @@ class MessageRowTest {
         compose
             .onNodeWithContentDescription("Unread. From ana@example.org. Subject: Lunch. 10:42. Has attachment.")
             .assertExists()
+    }
+
+    // #2288: a From name of only invisible characters (ZWSP, a word joiner) is no name: the row names the address
+    // rather than showing an empty sender.
+    @Test
+    fun anInvisibleSenderNameShowsTheAddress() {
+        show(lunch.copy(fromName = "\u200B\u2060", fromAddr = "spy@example.net"))
+        compose
+            .onNodeWithContentDescription("Unread. From spy@example.net. Subject: Lunch. 10:42. Has attachment.")
+            .assertExists()
+    }
+
+    // #2288: in a conversation's row, a participant whose name has nothing visible is left out, not an empty slot
+    // between commas; with none left, the newest sender's address shows.
+    @Test
+    fun aThreadLeavesOutAnInvisibleParticipant() {
+        val people = listOf("\u200B", "Bob", "\u2060\u2065")
+        val thread = ThreadSummary(7, "Plans", people, 3u, 1u, 1_000, false, false, 70)
+        assertEquals("Bob", threadAsSummary(thread, lunch).fromName)
+        val hidden = thread.copy(participants = listOf("\u200B", "\u2060"))
+        val row = threadAsSummary(hidden, lunch.copy(fromAddr = "spy@example.net"))
+        assertEquals("", row.fromName)
+        val resources = ApplicationProvider.getApplicationContext<Application>().resources
+        assertEquals("spy@example.net", senderLabel(row, resources))
     }
 
     // #1466: the core empties a From name that claims another organisation's address

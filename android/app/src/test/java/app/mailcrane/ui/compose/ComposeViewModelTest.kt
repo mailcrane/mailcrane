@@ -1143,6 +1143,46 @@ class ComposeViewModelTest {
     }
 
     @Test
+    fun aChipWhoseNameShowsNothingShowsTheAddress() {
+        // #2288: a name of only invisible characters is "not blank" to Kotlin, so the chip showed an empty pill and
+        // hid the address that gets the mail. Every chip (typed, a reply, a suggestion picked, a draft reopened) is
+        // built from the core's entry by one constructor, so its label is checked on the entries as they arrive.
+        val invisible =
+            listOf(
+                "ZWSP" to "\u200B",
+                "LRM" to "\u200E",
+                "RLM" to "\u200F",
+                "ALM" to "\u061C",
+                "word joiner" to "\u2060",
+                "a mix" to "\u200B\u200E",
+                "white space" to " \u00A0 ",
+                "Hangul filler" to "\u3164",
+            )
+        for ((what, name) in invisible) {
+            val vm = viewModel(FakeCore().apply { names = true }).apply { start(1) }
+            vm.onRecipientInput(RecipientField.TO, "\"$name\" <spy@example.net>,")
+            val chip =
+                vm.state.value.to.chips
+                    .single()
+            assertEquals(what, name, chip.name)
+            assertEquals(what, "", chip.shownName)
+            assertEquals(what, "spy@example.net", chip.label)
+        }
+        // A visible letter among invisible ones is still the name.
+        val vm = viewModel(FakeCore().apply { names = true }).apply { start(1) }
+        vm.onRecipientInput(RecipientField.TO, "\"\u200BAna\" <ana@example.net>,")
+        assertEquals(
+            "\u200BAna",
+            vm.state.value.to.chips
+                .single()
+                .label,
+        )
+        // A suggestion row reads the same rule.
+        assertEquals("", recipientName("\u200B\u2060"))
+        assertEquals("Ana", recipientName("Ana"))
+    }
+
+    @Test
     fun aMailLinksHiddenRecipientsAreAllChipsWithCcAndBccShown() {
         // #2273: with no dialog on a mailto tap, every recipient the link adds is a chip before Send.
         for (raw in listOf(

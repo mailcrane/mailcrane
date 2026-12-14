@@ -13,6 +13,7 @@ import androidx.test.core.app.ApplicationProvider
 import app.mailcrane.R
 import app.mailcrane.core.MessageAddress
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Rule
 import org.junit.Test
@@ -185,5 +186,88 @@ class BidiTest {
         assertEquals("Ann\u200E", shownName("Ann\u200E"))
         assertEquals("com.bank", shownName("\u200Fcom\u200F.\u200Fbank"))
         assertEquals("\u200F\u05D3", shownName("\u200F\u05D3"))
+    }
+
+    /**
+     * #2288: a name of only invisible characters (format characters, controls, white space) shows as no name, so a
+     * chip or label gives the address instead of an empty pill. A name with one visible character keeps it all.
+     */
+    @Test
+    fun aNameOfOnlyInvisibleCharactersShowsAsEmpty() {
+        val invisible =
+            listOf(
+                "\u200B", // ZWSP
+                "\u200E", // LRM
+                "\u200F", // RLM
+                "\u061C", // ALM
+                "\u2060", // word joiner
+                "\u200B\u200E", // a mix
+                "\u200C", // ZWNJ
+                "\u200D", // ZWJ alone
+                "\uFEFF", // BOM
+                "\u00AD", // soft hyphen
+                "\u180E", // Mongolian vowel separator
+                "\u2061\u2062\u2063\u2064", // invisible operators
+                "\u202A\u202E", // embedding and override alone
+                "\u2066\u2069", // isolates alone
+                "\uDB40\uDC01", // U+E0001 LANGUAGE TAG, a supplementary-plane format character
+                "\u200B \u200B", // invisible characters and a space
+                "\u00A0\u2007\u202F", // no-break spaces
+                "\u3164", // Hangul filler
+                "\u115F\u1160\uFFA0", // the other Hangul fillers
+                "\u2800", // Braille blank
+                "\uFE0F\u034F", // a variation selector and CGJ with no base
+                "\uDB40\uDD00", // U+E0100, a supplementary-plane variation selector
+                "\u2065", // unassigned, default-ignorable
+                "\uFFF0\uFFF8", // unassigned specials, default-ignorable
+                "\uDB40\uDC02", // U+E0002, an unassigned tag
+                "\uDB43\uDFFF", // U+E0FFF, the last default-ignorable code point
+                "\u17B4\u17B5", // Khmer inherent vowels
+                "\uD82F\uDCA0", // U+1BCA0 SHORTHAND FORMAT LETTER OVERLAP
+                "\uD834\uDD73", // U+1D173 MUSICAL SYMBOL BEGIN BEAM
+                "\uD81B\uDFE4", // U+16FE4 KHITAN SMALL SCRIPT FILLER, unassigned before Unicode 13
+                "\u200B".repeat(10_000),
+            )
+        for (name in invisible) {
+            assertEquals(name.take(40), "", visibleName(name))
+            assertEquals(name.take(40), "\u2066spy@example.net\u2069", addressLabel(name, "spy@example.net"))
+        }
+        // A visible character among invisible ones keeps the name: a real letter, or an emoji with its joiner.
+        assertEquals("\u200BAna", visibleName("\u200BAna"))
+        assertEquals("\u200BA\u200B", visibleName("\u200BA\u200B"))
+        val family = "\uD83D\uDC69\u200D\uD83D\uDC67" // woman ZWJ girl
+        assertEquals(family, visibleName(family))
+        // A combining mark on a letter is part of a visible name.
+        assertEquals("Ane\u0301", visibleName("Ane\u0301"))
+        // A lone surrogate draws as a replacement box, so it isn't hidden.
+        assertEquals("\uD800", visibleName("\uD800"))
+        // The code point just past the default-ignorable ranges is unassigned but not ignorable: it draws a box.
+        assertEquals("\uDB44\uDC00", visibleName("\uDB44\uDC00"))
+        assertEquals(
+            "\u2068\u200BAna\u2069 \u2066<ana@example.org>\u2069",
+            addressLabel("\u200BAna", "ana@example.org"),
+        )
+    }
+
+    /**
+     * #2288 review: the account's own name follows the core's `name_is_blank` (white space and bidi controls only),
+     * so the account's page and the From picker show a name of ZWSP as it goes out in From, not as "Not set".
+     */
+    @Test
+    fun anAccountNameIsShownAsTheCoreSendsIt() {
+        for (name in listOf("\u200B", "\u2060", "\u2065", "\u3164")) {
+            assertEquals(name, name, shownName(name))
+            assertTrue(name, isSentAsName(name))
+            assertEquals(
+                name,
+                "\u2068$name\u2069 \u2066<me@example.org>\u2069",
+                addressLabel(name, "me@example.org", ::isSentAsName),
+            )
+        }
+        for (name in listOf("", " ", "\u200E", "\u202E\u200F")) {
+            assertEquals(name, "", shownName(name))
+            assertFalse(name, isSentAsName(name))
+            assertEquals(name, "\u2066me@example.org\u2069", addressLabel(name, "me@example.org", ::isSentAsName))
+        }
     }
 }

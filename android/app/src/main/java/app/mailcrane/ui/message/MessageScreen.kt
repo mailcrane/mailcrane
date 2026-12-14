@@ -147,6 +147,7 @@ import app.mailcrane.ui.text.StripBidiOnCopy
 import app.mailcrane.ui.text.addressLabel
 import app.mailcrane.ui.text.isolate
 import app.mailcrane.ui.text.ltrIsolate
+import app.mailcrane.ui.text.visibleName
 import app.mailcrane.ui.theme.LocalDarkMessageBodies
 import app.mailcrane.ui.theme.LocalDarkTheme
 import kotlinx.coroutines.launch
@@ -852,8 +853,9 @@ private fun SenderRow(
     onToggle: () -> Unit,
 ) {
     val email = message.from.email.trim()
+    // A name with nothing visible counts as none, so the address shows rather than an empty isolate (#2288).
     val name =
-        message.from.name
+        visibleName(message.from.name)
             .trim()
             .takeUnless { it.equals(email, ignoreCase = true) }
             .orEmpty()

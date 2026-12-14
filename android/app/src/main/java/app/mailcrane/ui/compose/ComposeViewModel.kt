@@ -29,6 +29,7 @@ import app.mailcrane.debug.NoDebugTools
 import app.mailcrane.settings.AppSettings
 import app.mailcrane.ui.components.PendingEvents
 import app.mailcrane.ui.components.UndoClock
+import app.mailcrane.ui.text.visibleName
 import dagger.hilt.android.lifecycle.HiltViewModel
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Job
@@ -66,11 +67,13 @@ data class RecipientChip(
 private const val AT_SIGNS = "@\uFF20\uFE6B"
 
 /**
- * The name a recipient chip or suggestion may show: none when it holds an at sign (#2273). Such a name reads as an
- * address, as in "ceo@bank.example" <spy@evil.example>, whether a link, a sender's From (a reply, a suggestion) or a
- * draft chose it; the real address is shown instead.
+ * The name a recipient chip or suggestion may show: none when it holds an at sign (#2273), or when nothing in it is
+ * visible ([visibleName], #2288). The first reads as an address, as in "ceo@bank.example" <spy@evil.example>; the second,
+ * as in "\u200B" <spy@evil.example>, is an empty chip that hides the address. Whether a link, a sender's From (a reply,
+ * a suggestion) or a draft chose it, the real address is shown instead.
  */
-internal fun recipientName(name: String): String = name.takeUnless { n -> n.any { it in AT_SIGNS } }.orEmpty()
+internal fun recipientName(name: String): String =
+    visibleName(name).takeUnless { n -> n.any { it in AT_SIGNS } }.orEmpty()
 
 /** A To, Cc or Bcc field: finished chips and the text still being typed. */
 data class RecipientFieldState(

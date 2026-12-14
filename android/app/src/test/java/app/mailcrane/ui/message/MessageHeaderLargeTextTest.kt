@@ -311,6 +311,15 @@ class MessageHeaderLargeTextTest {
         for (i in 0 until layout.lineCount) assertFalse("line $i is not ellipsized", layout.isLineEllipsized(i))
     }
 
+    // #2288: a From name of only invisible characters is no name, so the collapsed header shows the address.
+    @Test
+    fun senderWithAnInvisibleNameShowsTheAddress() {
+        show(reference.copy(from = MessageAddress("\u200B\u2060", "spy@example.net")))
+        compose.waitForIdle()
+        val line = compose.onNodeWithTag(SENDER_ADDRESS, useUnmergedTree = true)
+        assertEquals("From \u2066spy@example.net\u2069", text(line))
+    }
+
     @Test
     fun toggleExpandsAndSurvivesRecreation() {
         var message by mutableStateOf(reference)

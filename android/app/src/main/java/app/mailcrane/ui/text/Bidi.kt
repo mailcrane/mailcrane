@@ -29,14 +29,17 @@ internal fun ltrIsolate(text: String): String = "\u2066${withoutIsolateBreakers(
 /**
  * A name and its address on one line, each in its own isolate, so an RTL name can't move the address into it
  * (#1449): FSI `Ana` PDI, a space, then LRI `<ana@example.org>` PDI. A blank name gives the address alone, a
- * blank address the name alone, and both blank give "".
+ * blank address the name alone, and both blank give "". [hasName] says whether the name counts: by default
+ * [hasVisibleCharacter], so a name with nothing visible (only bidi controls, ZWSP, a word joiner and the like) gives
+ * the address rather than an empty isolate (#2288). The From picker passes [isSentAsName] instead, so it shows the
+ * name the core will send.
  */
 internal fun addressLabel(
     name: String,
     email: String,
+    hasName: (String) -> Boolean = ::hasVisibleCharacter,
 ): String {
-    // Checked once the controls are gone, so a value of only controls counts as blank.
-    val hasName = withoutBidiControls(name).isNotBlank()
+    val hasName = hasName(name)
     val hasEmail = withoutBidiControls(email).isNotBlank()
     return when {
         hasName && hasEmail -> isolate(name) + " " + ltrIsolate("<$email>")
@@ -68,15 +71,88 @@ internal fun withoutNameReordering(name: String): String {
 }
 
 /**
+ * Whether the core sends [name] in From as a name: it has something other than white space and bidi controls, the
+ * negation of the core's `name_is_blank` (#1775). A name of other invisible characters, such as ZWSP, is still sent,
+ * so the account's page and the From picker show it rather than "Not set" (#2288 review).
+ */
+internal fun isSentAsName(name: String): Boolean = withoutBidiControls(name).isNotBlank()
+
+/**
  * [name] as it shows on its own: [withoutNameReordering], and empty when nothing visible is left, only white space and
  * direction marks. The core sends such a name as no name (#1775), so it shows as "Not set" or the address rather than
- * as a blank title.
+ * as a blank title. The same rule as the core's, so the account's page says what From sends: a name of other
+ * invisible characters is kept here ([visibleName] drops it).
  */
 internal fun shownName(name: String): String =
     withoutNameReordering(name)
         .takeUnless { shown ->
             shown.all { it.isWhitespace() || it == '\u200E' || it == '\u200F' || it == '\u061C' }
         }.orEmpty()
+
+/**
+ * Someone else's name as a chip, a suggestion or the message list shows it: [shownName], and empty when nothing in it
+ * is visible ([hasVisibleCharacter]), so `"\u200B" <spy@evil.example>` shows its address rather than an empty chip
+ * that hides it (#2288).
+ */
+internal fun visibleName(name: String): String = shownName(name).takeIf(::hasVisibleCharacter).orEmpty()
+
+/**
+ * Whether [text] has a character that draws something: one that isn't white space, a control (Cc) or a format
+ * character (Cf: the direction marks and controls, ZWSP, ZWNJ, ZWJ, the word joiner and invisible operators
+ * U+2060-U+2064, BOM, soft hyphen, the tags from U+E0001), a combining mark with nothing to combine with (Mn: the
+ * variation selectors, CGJ U+034F), a letter that draws as blank (the Hangul fillers, the Braille blank U+2800), or a
+ * default-ignorable code point, assigned or not ([DEFAULT_IGNORABLE]). A combining mark after a letter is part of that
+ * letter, which is visible. Read by code point, so a supplementary-plane format character counts too; a lone surrogate
+ * is kept as visible, since it draws as a replacement box. U+180E is listed on its own: it was a space separator
+ * before Unicode 6.3, and an older runtime's tables may still say so (#2288).
+ */
+internal fun hasVisibleCharacter(text: String): Boolean = text.codePoints().anyMatch { !isInvisible(it) }
+
+private fun isInvisible(c: Int): Boolean =
+    Character.isWhitespace(c) ||
+        Character.isSpaceChar(c) ||
+        c == 0x180E ||
+        c in BLANK_LOOKING ||
+        DEFAULT_IGNORABLE.any { c in it } ||
+        Character.getType(c).let {
+            it == Character.FORMAT.toInt() ||
+                it == Character.CONTROL.toInt() ||
+                // A combining mark draws nothing without a letter to sit on: variation selectors, CGJ and the like.
+                it == Character.NON_SPACING_MARK.toInt()
+        }
+
+/**
+ * Letters and symbols that draw as blank space: the Hangul fillers, the Braille blank (#2288 review) and KHITAN SMALL
+ * SCRIPT FILLER U+16FE4, which an older runtime's tables (Unicode before 13) read as unassigned.
+ */
+private val BLANK_LOOKING = setOf(0x115F, 0x1160, 0x3164, 0xFFA0, 0x2800, 0x16FE4)
+
+/**
+ * The Default_Ignorable_Code_Point ranges (Unicode 15, DerivedCoreProperties.txt), the same list as the core's
+ * `is_default_ignorable` (mailcrane-ffi `messages.rs`). Android draws these as nothing, unassigned ones too (U+2065,
+ * U+FFF0-U+FFF8, most of the tag block), which [Character.getType] reads as UNASSIGNED; listing them also covers a
+ * device whose tables are older than the character (#2288 review).
+ */
+private val DEFAULT_IGNORABLE =
+    listOf(
+        0x00AD..0x00AD,
+        0x034F..0x034F,
+        0x061C..0x061C,
+        0x115F..0x1160,
+        0x17B4..0x17B5,
+        0x180B..0x180F,
+        0x200B..0x200F,
+        0x202A..0x202E,
+        0x2060..0x206F,
+        0x3164..0x3164,
+        0xFE00..0xFE0F,
+        0xFEFF..0xFEFF,
+        0xFFA0..0xFFA0,
+        0xFFF0..0xFFF8,
+        0x1BCA0..0x1BCA3,
+        0x1D173..0x1D17A,
+        0xE0000..0xE0FFF,
+    )
 
 /** Whether [text] has a letter of a script written right to left: bidi class R or AL (Hebrew, Arabic and others). */
 private fun hasRightToLeftLetter(text: String): Boolean =
