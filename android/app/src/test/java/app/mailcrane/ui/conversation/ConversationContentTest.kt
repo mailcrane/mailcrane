@@ -356,13 +356,56 @@ class ConversationContentTest {
     /**
      * #2225 QA (row 1): while the first card's page has no height yet, the second card sits wholly on screen, but it
      * only seems to: it doesn't count as seen (so a trusted sender's images stay held) until the first is laid out.
-     * Without the fix the second counted as seen at once and fetched its images at open. The first itself is where it
-     * shows, so it counts (#2225 self-review: its own reload mustn't stop it being seen).
+     * Without the fix the second counted as seen at once and fetched its images at open. Nor does the first itself
+     * (#2225 review): before its page is drawn it's only its header, which fits on screen. Without that fix it counted
+     * as seen at once, its images released and its read started while only its header showed.
      */
     @Test
     fun noCardAtOrBelowOneStillBeingLaidOutCountsAsShown() {
         val shown = mutableMapOf<Long, Boolean>()
         var firstLaidOut by mutableStateOf(false)
+        threeCards(shown) { firstLaidOut }
+        val list = compose.onNodeWithTag("conversation").fetchSemanticsNode().boundsInRoot
+        val bob = compose.onNodeWithText("Bob").fetchSemanticsNode().boundsInRoot
+        assertTrue("the second card is on screen: $bob in $list", bob.bottom < list.center.y)
+        assertEquals("the first, its page not drawn yet: only its header", false, shown[1L])
+        assertEquals("the second, only seemingly on screen", false, shown[2L])
+
+        firstLaidOut = true
+        compose.waitForIdle()
+        assertEquals(true, shown[1L])
+        assertEquals("laid out above it: seen", true, shown[2L])
+        assertEquals("only its header peeks in", false, shown[3L])
+    }
+
+    /**
+     * #2225 self-review: a card already seen that loads its page again (its images released once seen, or its quote
+     * opened) stays seen, so its read doesn't restart; the cards below it are held until it's laid out again.
+     */
+    @Test
+    fun aSeenCardLoadingAgainStaysShown() {
+        val shown = mutableMapOf<Long, Boolean>()
+        var firstLaidOut by mutableStateOf(true)
+        threeCards(shown) { firstLaidOut }
+        assertEquals(true, shown[1L])
+        assertEquals(true, shown[2L])
+
+        firstLaidOut = false
+        compose.waitForIdle()
+        assertEquals("seen before its reload", true, shown[1L])
+        assertEquals("below a card being laid out again", false, shown[2L])
+
+        firstLaidOut = true
+        compose.waitForIdle()
+        assertEquals(true, shown[1L])
+        assertEquals(true, shown[2L])
+    }
+
+    /** Three expanded cards, the first [firstLaidOut] or not, the last too tall to fit; [shown] as each was told. */
+    private fun threeCards(
+        shown: MutableMap<Long, Boolean>,
+        firstLaidOut: () -> Boolean,
+    ) {
         compose.setContent {
             MailcraneTheme {
                 ConversationContent(
@@ -377,7 +420,7 @@ class ConversationContentTest {
                     expanded = setOf(1L, 2L, 3L),
                     expandedBody = { m ->
                         shown[m.id] = this.shown
-                        val laidOut = if (m.id == 1L) firstLaidOut else true
+                        val laidOut = if (m.id == 1L) firstLaidOut() else true
                         val report = onLaidOut
                         SideEffect { report(laidOut) }
                         Box(Modifier.fillMaxWidth().height(if (m.id == 3L) 2_000.dp else 50.dp))
@@ -386,17 +429,6 @@ class ConversationContentTest {
             }
         }
         compose.waitForIdle()
-        val list = compose.onNodeWithTag("conversation").fetchSemanticsNode().boundsInRoot
-        val bob = compose.onNodeWithText("Bob").fetchSemanticsNode().boundsInRoot
-        assertTrue("the second card is on screen: $bob in $list", bob.bottom < list.center.y)
-        assertEquals("the first, still being laid out, but where it shows", true, shown[1L])
-        assertEquals("the second, only seemingly on screen", false, shown[2L])
-
-        firstLaidOut = true
-        compose.waitForIdle()
-        assertEquals(true, shown[1L])
-        assertEquals("laid out above it: seen", true, shown[2L])
-        assertEquals("only its header peeks in", false, shown[3L])
     }
 
     /** #2225 QA: a loading card isn't laid out; a failed one, or one with a plain-text body, is at once. */

@@ -978,11 +978,14 @@ fun ConversationContent(
         // The expanded cards on screen whose body doesn't have its own height yet (#2225 QA), by key: false while it
         // loads or its page isn't drawn. A card that never says counts as laid out.
         val laidOut = remember { mutableStateMapOf<Any, Boolean>() }
+        // The cards that were already seen when they stopped being laid out (#2225 review): their own reload (images
+        // released once seen, or a quote opened) mustn't stop them being seen and restart their read.
+        val seenWhileUnsettled = remember { mutableStateMapOf<Any, Unit>() }
         // The items on screen enough to count as seen (#1383 review): never one only prefetched below the screen, or
         // whose header alone peeks in, nor one below a card on screen still being laid out (#2225 QA), which may only
-        // seem on screen because that card has no height yet. That card itself counts as it shows (#2225 self-review):
-        // its top is where the cards above put it, and its own reload (its images released once seen, or its quote
-        // opened) mustn't stop it being seen and restart its read.
+        // seem on screen because that card has no height yet. That card itself counts only if it was seen before
+        // (#2225 review): one whose page isn't drawn yet is only its header, so it would fit on screen and count as
+        // seen before its page grows off it.
         val onScreen by remember(listState) {
             derivedStateOf {
                 val info = listState.layoutInfo
@@ -991,7 +994,12 @@ fun ConversationContent(
                 val items = info.visibleItemsInfo
                 val unsettled =
                     items.indexOfFirst { laidOut[it.key] == false && partlyOnScreen(it.offset, it.size, start, end) }
-                val settled = if (unsettled < 0) items else items.subList(0, unsettled + 1)
+                val settled =
+                    when {
+                        unsettled < 0 -> items
+                        items[unsettled].key in seenWhileUnsettled -> items.subList(0, unsettled + 1)
+                        else -> items.subList(0, unsettled)
+                    }
                 settled
                     .filter { shownEnough(it.offset, it.size, start, end) }
                     .mapTo(HashSet()) { it.key }
@@ -1050,11 +1058,27 @@ fun ConversationContent(
                                 ) { onToggle(item.message.id) }
                             }
                             // Collapsed or scrolled away, it no longer holds the cards below (#2225 QA).
-                            DisposableEffect(item.key) { onDispose { laidOut.remove(item.key) } }
+                            DisposableEffect(item.key) {
+                                onDispose {
+                                    laidOut.remove(item.key)
+                                    seenWhileUnsettled.remove(item.key)
+                                }
+                            }
                             ExpandedCardScope(
                                 shown = item.key in onScreen,
                                 visible = item.key in partlyVisible,
-                                onLaidOut = { if (laidOut[item.key] != it) laidOut[item.key] = it },
+                                onLaidOut = { now ->
+                                    if (laidOut[item.key] != now) {
+                                        // Read before the change: whether it was seen while it was laid out (not
+                                        // only before it first said, which may be its header alone).
+                                        if (!now && laidOut[item.key] == true && item.key in onScreen) {
+                                            seenWhileUnsettled[item.key] = Unit
+                                        } else if (now) {
+                                            seenWhileUnsettled.remove(item.key)
+                                        }
+                                        laidOut[item.key] = now
+                                    }
+                                },
                             ).expandedBody(item.message)
                         }
                         is ConversationItem.Fold -> FoldRow(item.count) { onRevealFold(item.ids) }

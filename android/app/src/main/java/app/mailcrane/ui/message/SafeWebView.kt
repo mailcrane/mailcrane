@@ -162,6 +162,15 @@ fun SafeWebView(
             rememberSaveable(html, width, fontScale, key = "webHeightRemote:$width:$fontScale:${html.hashCode()}") {
                 mutableStateOf(false)
             }
+        // Whether [lastHeight] came from a drawn page (#2225 review): a new page saves its heights as it loads (text
+        // first, then images that grow it), so one scrolled away before its draw comes back at a partial height. It's
+        // held at that height, but isn't laid out at once at it: only once its page is drawn.
+        val lastHeightDrawn =
+            rememberSaveable(html, width, fontScale, key = "webHeightDrawn:$width:$fontScale:${html.hashCode()}") {
+                mutableStateOf(false)
+            }
+        // Whether the page loaded last is drawn. Read by [onHeight], so kept beside [lastHeight] rather than per load.
+        val pageDrawn = remember(html, width, fontScale) { mutableStateOf(false) }
         val onHeight by rememberUpdatedState { px: Int ->
             laidOut.intValue = px
             // A height under the placeholder is a page still loading: not saved, so a card scrolled away before its
@@ -169,6 +178,7 @@ fun SafeWebView(
             if (px >= placeholder.intValue) {
                 lastHeight.intValue = px
                 lastHeightRemote.value = allowRemote
+                lastHeightDrawn.value = pageDrawn.value
                 placeholder.intValue = 0
             }
         }
@@ -176,14 +186,21 @@ fun SafeWebView(
         // had one, loading as it did then (held at it while it loads again); for a new one, once its page is drawn,
         // the view has settled (its height then reaches the row), and [MessageWebView.SETTLE_MS] more have passed for
         // the list to take it (#2225 self-review: the view can settle for up to [MessageWebView.SETTLE_MAX_MS] after
-        // the draw); or [MessageWebView.DRAW_MAX_MS] after it started loading if that never happens (a stuck
-        // renderer). A page the view model loads again while it's on screen (a trusted sender's images released once
+        // the draw). A page the view model loads again while it's on screen (a trusted sender's images released once
         // the card is seen, #2225 review) is a new page too: it grows with its images.
+        // If its page isn't drawn within [MessageWebView.DRAW_MAX_MS] of this load being composed, it counts as laid
+        // out then, at whatever height it has (#2225 review): a trade-off, by intent. A drawn page is only told once
+        // every subresource has loaded, so besides a stuck renderer this also catches a released page with many remote
+        // images on a slow connection. The cards below it then count as seen at places it may still push them down
+        // from, but a page never drawn doesn't hold them unseen (unread, their images held) for ever.
         val firstPageLoad = remember(html, width, fontScale) { pageLoad }
         var drawn by remember(html, width, fontScale, pageLoad) { mutableStateOf(false) }
         var laidOutPage by remember(html, width, fontScale, pageLoad) {
             mutableStateOf(
-                pageLoad == firstPageLoad && lastHeight.intValue > 0 && lastHeightRemote.value == allowRemote,
+                pageLoad == firstPageLoad &&
+                    lastHeight.intValue > 0 &&
+                    lastHeightDrawn.value &&
+                    lastHeightRemote.value == allowRemote,
             )
         }
         LaunchedEffect(html, width, fontScale, pageLoad, drawn, settling, laidOutPage) {
@@ -202,6 +219,9 @@ fun SafeWebView(
         val onPageShown by rememberUpdatedState {
             placeholder.intValue = 0
             drawn = true
+            pageDrawn.value = true
+            // The height saved last is now the drawn page's, unless it was a placeholder's (none saved for this load).
+            if (lastHeight.intValue > 0) lastHeightDrawn.value = true
         }
         val onSettling by rememberUpdatedState { now: Boolean -> settling = now }
         AndroidView(
@@ -276,6 +296,7 @@ fun SafeWebView(
                 val document = html to pageLoad
                 if (view.tag != document) {
                     view.tag = document
+                    pageDrawn.value = false
                     // The same document, back on screen in a new view or loaded again, holds the height it had
                     // until it's drawn; a new one has none (0).
                     placeholder.intValue = lastHeight.intValue

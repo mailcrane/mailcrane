@@ -370,6 +370,50 @@ class ContentHeightTest {
     }
 
     /**
+     * #2225 review: a new page saves its heights as it loads, so one scrolled away before it's drawn comes back held at
+     * that partial height. It isn't laid out at once at it, only once its page is drawn. Without the fix it said it had
+     * its height at once, and the cards below counted as seen at places its page then pushed them down from.
+     */
+    @Test
+    fun aPageScrolledAwayBeforeItsDrawIsLaidOutOnlyOnceDrawn() {
+        val laidOut = mutableListOf<Boolean>()
+        val list = LazyListState()
+        compose.setContent {
+            LazyColumn(state = list) {
+                item {
+                    Column {
+                        Text("Sam, 09:12")
+                        body(onLaidOut = { laidOut += it })
+                    }
+                }
+                items(40) { Text("Row $it", Modifier.height(100.dp)) }
+            }
+        }
+        compose.waitForIdle()
+        page(DRAWN_PX / 2)
+        assertEquals("its page still loading", false, laidOut.last())
+
+        compose.runOnUiThread { runBlocking { list.scrollToItem(30) } }
+        compose.waitForIdle()
+        compose.onNode(hasTestTag(WEB)).assertDoesNotExist()
+        laidOut.clear()
+        compose.runOnUiThread { runBlocking { list.scrollToItem(0) } }
+        compose.waitForIdle()
+        assertEquals("back at a height from before its draw", listOf(false), laidOut.distinct())
+        drawn()
+        throughToTheList()
+        assertEquals("its page drawn", true, laidOut.last())
+
+        // Drawn now: scrolled away and back again, it's laid out at once at the height it had.
+        compose.runOnUiThread { runBlocking { list.scrollToItem(30) } }
+        compose.waitForIdle()
+        laidOut.clear()
+        compose.runOnUiThread { runBlocking { list.scrollToItem(0) } }
+        compose.waitForIdle()
+        assertEquals("back after its draw", listOf(true), laidOut.distinct())
+    }
+
+    /**
      * #2225 self-review: a trusted sender's card that comes back on screen with its images held again loads a page
      * shorter than the height it had with them, so it isn't laid out at once at that height; only once its page is
      * drawn. Without the fix it said it had its height at once, and the cards below counted as seen at places they
