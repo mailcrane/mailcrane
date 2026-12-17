@@ -1554,17 +1554,6 @@ pub(crate) fn remove_account_revoking(
     let cache = mailcrane_core::oauth::token_cache();
     let scope = store.cache_scope().to_owned();
     cache.remove_account(&scope, account_id);
-    // A failed removal lifts the tombstone only while the row is still
-    // there: another removal (a double tap) may have deleted it meanwhile.
-    let failed = || {
-        // Otherwise another removal deleted the row: it takes a token a
-        // refresh left in memory, and revokes it, so this one leaves it be
-        // (#1881 review).
-        if let Ok(Some(_)) = store.get_account(id) {
-            cache.removal_failed(&scope, account_id);
-        }
-        RemoveAccountFailure::Storage
-    };
     // After the tombstone, before anything is deleted: what revoking needs
     // (#1508). A refresh that kept its token before the tombstone left it
     // where this reads it; one that finishes after it keeps nothing, but
@@ -1574,9 +1563,31 @@ pub(crate) fn remove_account_revoking(
     // read here away and keep the new one live at the provider.
     let (provider, read) =
         to_revoke(&store, secrets, id, how).map_or((None, None), |(p, t)| (Some(p), t));
+    // The row is gone, deleted by another removal (a double tap) or some
+    // other way: the last removal under way here takes what a refresh left
+    // in memory and revokes it (#1881 review). The tombstone stays.
+    let row_gone = |read: Option<Secret>| {
+        let tokens = cache.removal_found_row_gone(&scope, account_id, read);
+        if let Some(provider) = provider.clone() {
+            // Not waited for: this removal reports `NotFound` or a failure.
+            drop(revoke_later(account_id, provider, tokens, how));
+        }
+    };
+    // A failed removal lifts the tombstone only while the row is still
+    // there: another removal (a double tap) may have deleted it meanwhile.
+    let failed = |read: Option<Secret>| {
+        match store.get_account(id) {
+            Ok(Some(_)) => cache.removal_failed(&scope, account_id),
+            Ok(None) => row_gone(read),
+            // Unknown: the tombstone stays, but this removal no longer
+            // counts as under way, so another that fails lifts it.
+            Err(_) => cache.removal_unsettled(&scope, account_id),
+        }
+        RemoveAccountFailure::Storage
+    };
     if mailcrane_core::secrets::delete_account_secrets(secrets, account_id).is_err() {
         // The account stays, so it may keep tokens again.
-        return Err(failed());
+        return Err(failed(read));
     }
     let tokens = match store.delete_account(id) {
         // Its messages' opened copies go from memory (#1514): this database's, all of them,
@@ -1591,11 +1602,11 @@ pub(crate) fn remove_account_revoking(
             cache.removal_succeeded(&scope, account_id, read)
         }
         // Already gone: the tombstone stays, and nothing is kept for it.
-        // The removal that deleted the row takes a token a refresh left in
-        // memory and revokes it: taken here, it would be dropped unrevoked
-        // (#1881 review).
-        Ok(false) => return Err(RemoveAccountFailure::NotFound),
-        Err(_) => return Err(failed()),
+        Ok(false) => {
+            row_gone(read);
+            return Err(RemoveAccountFailure::NotFound);
+        }
+        Err(_) => return Err(failed(read)),
     };
     // A write that raced the first pass (a password update finishing its
     // check, #1416) is removed here. The row is gone, so a failure is only

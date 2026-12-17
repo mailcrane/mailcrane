@@ -414,8 +414,9 @@ impl TokenCache {
     /// during the removal, or a provider that rotates without retiring the
     /// old token at once (#1881 review). The tombstone stays; a refresh that
     /// finishes after this revokes its own new token. Another removal of the
-    /// account (a double tap) that finds the row gone calls nothing: what
-    /// this one takes is this one's to revoke.
+    /// account (a double tap) that finds the row gone calls
+    /// [`TokenCache::removal_found_row_gone`], which leaves what this one
+    /// takes to it.
     pub fn removal_succeeded(
         &self,
         scope: &str,
@@ -440,6 +441,51 @@ impl TokenCache {
             None => {}
         }
         revoke
+    }
+
+    /// A removal found the account's row already gone (#1881 review). While
+    /// another removal of it is under way here (a double tap), that one
+    /// deleted it, or will find it gone too: it takes and revokes what a
+    /// refresh left in memory, and this one takes nothing. The last one
+    /// under way, the row gone some other way, is
+    /// [`TokenCache::removal_succeeded`]: it takes and returns the tokens
+    /// to revoke. A removal that wasn't counted (its tombstone came after
+    /// one succeeded) takes nothing.
+    pub fn removal_found_row_gone(
+        &self,
+        scope: &str,
+        account: i64,
+        read: Option<Secret>,
+    ) -> Vec<Secret> {
+        let key = (scope.to_owned(), account);
+        let mut inner = self.lock();
+        match inner.removing.get_mut(&key) {
+            Some(pending) if *pending > 1 => {
+                *pending -= 1;
+                Vec::new()
+            }
+            Some(_) => {
+                drop(inner);
+                self.removal_succeeded(scope, account, read)
+            }
+            None => Vec::new(),
+        }
+    }
+
+    /// A removal failed and couldn't tell whether the account's row is
+    /// still there (#1881 review): it stops counting as under way, so
+    /// another that then fails lifts the tombstone. The tombstone stays and
+    /// so does a token kept in memory: for a removal that later succeeds,
+    /// or for the account if the row is there.
+    pub fn removal_unsettled(&self, scope: &str, account: i64) {
+        let key = (scope.to_owned(), account);
+        let mut inner = self.lock();
+        if let Some(pending) = inner.removing.get_mut(&key) {
+            *pending -= 1;
+            if *pending == 0 {
+                inner.removing.remove(&key);
+            }
+        }
     }
 
     /// The account's newest refresh token if it is kept in memory only

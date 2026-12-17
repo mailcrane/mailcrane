@@ -266,6 +266,29 @@ async fn a_removal_blocks_only_its_own_account_until_it_fails() {
     assert_eq!(cache.cached("file:b.db", 1, 60), Some(again));
 }
 
+/// #1881 review: a double tap whose removals both fail, one of them unable
+/// to tell whether the row is still there. That one stops counting, so the
+/// other's failure lifts the tombstone, and the account keeps its tokens.
+#[tokio::test]
+async fn a_removal_that_cant_tell_leaves_the_others_failure_to_lift_the_tombstone() {
+    let server = FakeTokenEndpoint::start().await.expect("server");
+    let secrets = MemorySecretStore::new();
+    let cache = TokenCache::new();
+    cache.remove_account(DB, 1);
+    cache.remove_account(DB, 1);
+    cache.removal_unsettled(DB, 1);
+    assert_eq!(
+        cache.save(&secrets, DB, 1, &sign_in(&server).await, 0),
+        Err(OAuthError::ReauthRequired),
+        "still tombstoned for the other removal"
+    );
+    cache.removal_failed(DB, 1);
+    let kept = cache
+        .save(&secrets, DB, 1, &sign_in(&server).await, 0)
+        .expect("kept again");
+    assert_eq!(cache.cached(DB, 1, 60), Some(kept));
+}
+
 /// #1508 review: a refresh with no new refresh token, finishing during a
 /// removal, leaves the stored one to the removal, so a removal that fails
 /// keeps a working account.

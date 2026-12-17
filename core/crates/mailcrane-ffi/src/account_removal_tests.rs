@@ -1407,3 +1407,47 @@ async fn a_failed_removal_leaves_the_tombstone_to_a_second_still_under_way() {
     none_live(&server).await;
     assert_gone(&path, &inner, id);
 }
+
+/// #1881 review: the account's row deleted some other way while its removal
+/// is under way, after a refresh rotated the token. The removal finds the
+/// row gone and, the only one under way here, revokes the new token and
+/// the one it read.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_removal_finding_the_row_deleted_otherwise_revokes_what_a_refresh_left() {
+    let server = FakeTokenEndpoint::start().await.expect("server");
+    server.rotate_refresh_tokens();
+    let dir = tempfile::tempdir().expect("tempdir");
+    let inner = Arc::new(MemorySecretStore::new());
+    let (path, id) = account(&dir, true);
+    let scope = Store::scope_of(&path);
+    token_cache()
+        .save(inner.as_ref(), &scope, id, &sign_in(&server).await, 0)
+        .expect("save");
+    let (store, removal_reached, go) = DeleteGated::over(&inner, false);
+    let p = provider(&server, true);
+    let roots = [server.root_cert_der().to_vec()];
+    let removal = removal_over(&path, &store, id, &p, &roots, None);
+    reached(removal_reached).await;
+    let refreshed = token_cache()
+        .access_token(inner.as_ref(), &scope, id, &p, now(), &roots, HANG_GUARD)
+        .await;
+    assert!(
+        refreshed.is_err(),
+        "nothing kept while the removal is under way"
+    );
+    assert!(Store::open(&path)
+        .expect("store")
+        .delete_account(AccountId(id))
+        .expect("deleted"));
+    go.send(()).expect("go");
+    assert!(matches!(
+        removal.await.expect("join"),
+        Err(RemoveAccountFailure::NotFound)
+    ));
+    none_live(&server).await;
+    assert!(
+        inner.keys().is_empty(),
+        "no secret left: {:?}",
+        inner.keys()
+    );
+}
