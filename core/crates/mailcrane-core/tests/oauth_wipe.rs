@@ -17,7 +17,11 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::Mutex;
 
 use mailcrane_core::oauth::pkce::{challenge_s256, CodeVerifier};
-use mailcrane_core::oauth::{begin, redirect_state, OAuthProvider};
+use std::future::Future;
+use std::task::{Context, Poll, Waker};
+use std::time::Duration;
+
+use mailcrane_core::oauth::{begin, complete, redirect_state, OAuthError, OAuthProvider};
 
 /// Freed blocks kept per drop, and the bytes kept of each: more than the
 /// longest verifier the RFC allows (128 characters).
@@ -198,19 +202,70 @@ fn a_sign_in_wipes_its_verifier_from_start_to_drop() {
 
 #[test]
 fn reading_a_redirect_wipes_the_decoded_code() {
-    // Google's codes hold a percent-escape (`4%2F0A…`), so each pass over
-    // the query decodes the code into a new buffer, even a pass that is
-    // looking for another parameter (#2239 review).
-    const CODE: &str = "4/secret-code-0123456789-abcdefghijkl";
-    for redirect in [
-        "app.mailcrane:/oauth2redirect?code=4%2Fsecret-code-0123456789-abcdefghijkl&state=s-1",
-        "app.mailcrane:/oauth2redirect?state=s-1&code=4%2Fsecret-code-0123456789-abcdefghijkl",
+    // Google's codes hold a percent-escape (`4%2F0A…`), Microsoft's don't
+    // (`M.C507_…`); a `+` decodes to a space. Neither the parsed URL nor
+    // the decoded code, nor any prefix of it left by a growing buffer, may
+    // be freed unwiped (#2239 review).
+    for (code, escaped) in [
+        (
+            "4/secret-code-0123456789-abcdefghijkl",
+            "4%2Fsecret-code-0123456789-abcdefghijkl",
+        ),
+        (
+            "M.C507_BAY.2.U.secret-0123456789",
+            "M.C507_BAY.2.U.secret-0123456789",
+        ),
+        ("plus secret code 0123456789", "plus+secret+code+0123456789"),
     ] {
-        let (state, freed) = freed_while(|| redirect_state(redirect));
-        assert_eq!(state.as_deref(), Some("s-1"));
+        for redirect in [
+            format!("app.mailcrane:/oauth2redirect?code={escaped}&state=s-1"),
+            format!("app.mailcrane:/oauth2redirect?state=s-1&code={escaped}"),
+        ] {
+            let (state, freed) = freed_while(|| redirect_state(&redirect));
+            assert_eq!(state.as_deref(), Some("s-1"));
+            assert_code_wiped(&freed, code, escaped, &redirect);
+        }
+    }
+}
+
+/// No freed block holds the code, as sent or decoded, or its first 12
+/// bytes (what an outgrown decoding buffer would hold).
+fn assert_code_wiped(freed: &[Vec<u8>], code: &str, escaped: &str, what: &str) {
+    for secret in [code, escaped, &code[..12], &escaped[..12]] {
         assert!(
-            !freed.iter().any(|b| holds(b, CODE.as_bytes())),
-            "a freed block still holds the decoded code: {redirect}"
+            !freed.iter().any(|b| holds(b, secret.as_bytes())),
+            "a freed block still holds {secret:?}: {what}"
         );
     }
+}
+
+#[test]
+fn completing_a_sign_in_wipes_the_code_it_read() {
+    // A redirect carrying both a code and an error ends in `Denied` before
+    // anything is sent, after the code has been read: what `complete` frees
+    // is only its own parsing.
+    let (request, pending) = begin(&provider(), None).expect("begin");
+    let state = request
+        .url
+        .query_pairs()
+        .find(|(k, _)| k == "state")
+        .map(|(_, v)| v.into_owned())
+        .expect("state");
+    let escaped = "4%2Fsecret-code-0123456789-abcdefghijkl";
+    let redirect =
+        format!("app.mailcrane:/oauth2redirect?code={escaped}&error=access_denied&state={state}");
+    let (outcome, freed) = freed_while(|| {
+        let future = std::pin::pin!(complete(&pending, &redirect, &[], Duration::from_secs(1)));
+        match future.poll(&mut Context::from_waker(Waker::noop())) {
+            Poll::Ready(outcome) => outcome.map(drop),
+            Poll::Pending => panic!("complete waited on something"),
+        }
+    });
+    assert!(matches!(outcome, Err(OAuthError::Denied)), "{outcome:?}");
+    assert_code_wiped(
+        &freed,
+        "4/secret-code-0123456789-abcdefghijkl",
+        escaped,
+        &redirect,
+    );
 }

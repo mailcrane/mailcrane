@@ -139,13 +139,15 @@ pub async fn complete(
     extra_roots: &[Vec<u8>],
     timeout: Duration,
 ) -> Result<Tokens, OAuthError> {
-    let redirect = url::Url::parse(redirect_url).map_err(|_| OAuthError::MalformedRedirect)?;
     let expected =
         url::Url::parse(&pending.provider.redirect_uri).map_err(|_| OAuthError::InvalidProvider)?;
-    if redirect.scheme() != expected.scheme() || redirect.path() != expected.path() {
-        return Err(OAuthError::MalformedRedirect);
-    }
-    let query = redirect_query(&redirect);
+    let query = with_redirect(redirect_url, |redirect| {
+        if redirect.scheme() != expected.scheme() || redirect.path() != expected.path() {
+            return Err(OAuthError::MalformedRedirect);
+        }
+        Ok(redirect_query(redirect))
+    })
+    .ok_or(OAuthError::MalformedRedirect)??;
     // The state is checked first: nothing else in a forged redirect is trusted.
     match &query.state {
         Some(s) if constant_time_eq(s.as_bytes(), pending.state.as_bytes()) => {}
@@ -154,9 +156,9 @@ pub async fn complete(
     if query.error {
         return Err(OAuthError::Denied);
     }
-    // Single-use and bound to the verifier; every decoded copy is wiped
-    // (#2239). The redirect URL itself and the request body still hold it,
-    // as the body holds the verifier: #2398.
+    // Single-use and bound to the verifier: the parsed URL and the decoded
+    // copy are wiped (#2239). The caller's `redirect_url` and the request
+    // body still hold it, as the body holds the verifier: #2398.
     let code = query
         .code
         .filter(|c| !c.is_empty())
@@ -172,13 +174,25 @@ pub async fn complete(
 }
 
 /// The `state` of the redirect a browser handed back, or `None` if it isn't
-/// a URL or has none. The FFI looks a pending sign-in up by it. Walks the
-/// query as [`complete`] does, so a percent-escaped code it passes is wiped
-/// too (#2239).
+/// a URL or has none. The FFI looks a pending sign-in up by it. Parses and
+/// walks the query as [`complete`] does, so the code it passes is wiped too
+/// (#2239).
 pub fn redirect_state(redirect_url: &str) -> Option<String> {
-    let url = url::Url::parse(redirect_url).ok()?;
     // Not secret once the redirect has come back: a plain copy.
-    redirect_query(&url).state.map(|s| String::clone(&s))
+    with_redirect(redirect_url, |url| {
+        redirect_query(url).state.map(|s| String::clone(&s))
+    })?
+}
+
+/// Parses a redirect, hands it to `read`, and wipes its serialization (the
+/// code included) before freeing it; `None` if it isn't a URL. `Url::parse`
+/// sizes that buffer to the input up front, so a URL that needs no escaping
+/// leaves no outgrown copy behind.
+fn with_redirect<R>(redirect_url: &str, read: impl FnOnce(&url::Url) -> R) -> Option<R> {
+    let url = url::Url::parse(redirect_url).ok()?;
+    let out = read(&url);
+    drop(Zeroizing::new(String::from(url)));
+    Some(out)
 }
 
 /// What [`complete`] reads from a redirect's query (the first of each).
@@ -188,25 +202,73 @@ struct RedirectQuery {
     code: Option<Zeroizing<String>>,
 }
 
-/// Walks the query once. Each value is decoded as the walk passes it, a
-/// percent-escaped code into a new buffer, so every decoded value is wiped
-/// when dropped, not only the code that is kept (#2239 review).
+/// Walks the query once, as `application/x-www-form-urlencoded` (the
+/// WHATWG URL Standard's parser, which `Url::query_pairs` follows too).
+/// It decodes each value itself, into one buffer sized up front that is
+/// wiped when dropped: `query_pairs` would grow its buffer as it decodes
+/// and free copies of the code's prefixes unwiped (#2239 review).
 fn redirect_query(url: &url::Url) -> RedirectQuery {
     let mut query = RedirectQuery {
         state: None,
         error: false,
         code: None,
     };
-    for (key, value) in url.query_pairs() {
-        let value = Zeroizing::new(value.into_owned());
-        match &*key {
-            "state" if query.state.is_none() => query.state = Some(value),
-            "error" => query.error = true,
-            "code" if query.code.is_none() => query.code = Some(value),
-            _ => {}
+    for pair in url.query().unwrap_or("").split('&') {
+        if pair.is_empty() {
+            continue;
         }
+        let (key, value) = pair.split_once('=').unwrap_or((pair, ""));
+        let key = form_decode(key);
+        let slot = match key.as_str() {
+            "state" if query.state.is_none() => &mut query.state,
+            "error" => {
+                query.error = true;
+                continue;
+            }
+            "code" if query.code.is_none() => &mut query.code,
+            _ => continue,
+        };
+        *slot = Some(form_decode(value));
     }
     query
+}
+
+/// One form-urlencoded name or value: `+` is a space and `%XX` a byte
+/// (an escape that isn't one is kept as it is). Bytes that aren't UTF-8
+/// make it empty, so neither `state` nor the code can match: the buffer is
+/// wiped either way, and never grows.
+fn form_decode(raw: &str) -> Zeroizing<String> {
+    let raw = raw.as_bytes();
+    let mut out = Zeroizing::new(Vec::with_capacity(raw.len()));
+    let mut i = 0;
+    while i < raw.len() {
+        let byte = match raw[i] {
+            b'+' => b' ',
+            b'%' => match (raw.get(i + 1).and_then(hex), raw.get(i + 2).and_then(hex)) {
+                (Some(hi), Some(lo)) => {
+                    i += 2;
+                    hi << 4 | lo
+                }
+                _ => b'%',
+            },
+            b => b,
+        };
+        out.push(byte);
+        i += 1;
+    }
+    match String::from_utf8(std::mem::take(&mut *out)) {
+        Ok(text) => Zeroizing::new(text),
+        Err(e) => {
+            drop(Zeroizing::new(e.into_bytes()));
+            Zeroizing::new(String::new())
+        }
+    }
+}
+
+fn hex(digit: &u8) -> Option<u8> {
+    (*digit as char)
+        .to_digit(16)
+        .and_then(|d| u8::try_from(d).ok())
 }
 
 /// Gets a new access token with a refresh token (RFC 6749 §6).
