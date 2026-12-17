@@ -78,7 +78,7 @@ fn parse_at(value: &str, depth: usize) -> Option<Paint> {
             _ => return None,
         };
         if let Some(rest) = relative(args) {
-            return relative_is_valid(rest, rgb, depth).then(|| Paint::Unpinned(v.clone()));
+            return relative_paint(rest, rgb, depth, &v);
         }
         let a = self::args(args)?;
         return if rgb { rgb_from(&a) } else { hsl_from(&a) }.map(Paint::Known);
@@ -105,35 +105,49 @@ fn named(v: &str) -> Option<Rgba> {
         .map(|(_, rgb)| Rgba::opaque(rgb[0], rgb[1], rgb[2]))
 }
 
-/// A system colour (CSS Color 4 §6.2, and the deprecated ones of §6.3).
-/// The page's own pair is read as the defaults the visibility check
-/// assumes: Canvas and Field (and Window and Background, which §6.3 maps
-/// to Canvas) are its white background, CanvasText and FieldText (and
-/// WindowText) its black text. In dark mode both sides swap together, so
-/// text in one on the other is hidden either way. Every other one is the
-/// WebView's palette: [`Paint::Unpinned`].
+/// A system colour (CSS Color 4 §6.2, and the deprecated ones of §6.3,
+/// each read as the §6.2 colour that section says it draws as). The
+/// page's own pair is read as the defaults the visibility check assumes:
+/// Canvas and Field are its white background, CanvasText and FieldText its
+/// black text. In dark mode both sides swap together, so text in one on the
+/// other is hidden either way. Every other one is the WebView's palette:
+/// [`Paint::Unpinned`], named by its §6.2 colour so aliases compare equal.
 fn system(v: &str) -> Option<Paint> {
     if !SYSTEM.contains(&v) {
         return None;
     }
+    let v = match v {
+        "activecaption" | "appworkspace" | "background" | "inactivecaption" | "infobackground"
+        | "menu" | "scrollbar" | "window" => "canvas",
+        "captiontext" | "infotext" | "menutext" | "windowtext" => "canvastext",
+        "activeborder" | "inactiveborder" | "threeddarkshadow" | "threedhighlight"
+        | "threedlightshadow" | "threedshadow" | "windowframe" => "buttonborder",
+        "buttonhighlight" | "buttonshadow" | "threedface" => "buttonface",
+        "inactivecaptiontext" => "graytext",
+        v => v,
+    };
     Some(match v {
-        "canvas" | "field" | "window" | "background" => Paint::Known(Rgba::WHITE),
-        "canvastext" | "fieldtext" | "windowtext" => Paint::Known(Rgba::BLACK),
+        "canvas" | "field" => Paint::Known(Rgba::WHITE),
+        "canvastext" | "fieldtext" => Paint::Known(Rgba::BLACK),
         _ => Paint::Unpinned(v.to_owned()),
     })
 }
 
 /// The colour an HTML attribute such as `bgcolor` or `<font color>` names,
 /// by the HTML Standard's "rules for parsing a legacy colour value" (#2401):
-/// `None` only when it gives no colour (empty, or `transparent`). Not CSS:
+/// `None` only when it gives no colour (the empty string, or `transparent`;
+/// only whitespace is black). Not CSS:
 /// `ffffff` is white without the `#`, and any other text is some colour
 /// (`chucknorris` is `#c00000`). Each step below is the standard's, in its
 /// order. Named colours are the CSS ones; system colours and `currentcolor`
 /// aren't recognised, so they go through the digit steps like any word.
 pub(super) fn parse_legacy_colour(value: &str) -> Option<Rgba> {
+    if value.is_empty() {
+        return None;
+    }
     // Strip leading and trailing ASCII whitespace.
     let v = value.trim_matches(|c: char| c.is_ascii_whitespace());
-    if v.is_empty() || v.eq_ignore_ascii_case("transparent") {
+    if v.eq_ignore_ascii_case("transparent") {
         return None;
     }
     if let Some(c) = named(&v.to_ascii_lowercase()) {
@@ -256,12 +270,16 @@ fn relative(args: &str) -> Option<&str> {
         .then(|| trim_css(rest))
 }
 
-/// Whether a relative colour after `from` is one a browser takes: an
-/// origin colour, then the modern layout with numbers, `none` or the
-/// channel keywords of its function (CSS Color 5 §4.1, §4.2).
-fn relative_is_valid(rest: &str, rgb: bool, depth: usize) -> bool {
+/// What a relative colour paints (CSS Color 5 §4.1, §4.2), given the rest
+/// after `from` and its whole text `whole`: `None` unless a browser takes it
+/// (an origin colour, then the modern layout with numbers, `none` or the
+/// channel keywords of its function). From a colour this computes, it is
+/// computed (#2401 self-review: `rgb(from white r g b)` is white); its own
+/// channels unchanged, it is its origin; with an alpha of its own under
+/// 0.1, it is transparent; otherwise [`Paint::Unpinned`].
+fn relative_paint(rest: &str, rgb: bool, depth: usize, whole: &str) -> Option<Paint> {
     if depth >= MAX_ORIGIN_DEPTH {
-        return false;
+        return None;
     }
     // The origin ends at the first CSS whitespace outside its parentheses.
     let mut level = 0_usize;
@@ -277,38 +295,99 @@ fn relative_is_valid(rest: &str, rgb: bool, depth: usize) -> bool {
             _ => {}
         }
     }
-    let (Some(origin), Some(channels)) = (rest.get(..end), rest.get(end..)) else {
-        return false;
-    };
-    if parse_at(origin, depth.saturating_add(1)).is_none() {
-        return false;
-    }
-    let keywords: &[&str] = if rgb {
-        &["r", "g", "b", "alpha"]
-    } else {
-        &["h", "s", "l", "alpha"]
-    };
+    let origin = parse_at(rest.get(..end)?, depth.saturating_add(1))?;
+    let channels = rest.get(end..)?;
     // Only the modern layout: no commas.
     if channels.contains(',') {
-        return false;
+        return None;
     }
-    let Some(mut a) = args(channels) else {
-        return false;
+    let mut a = args(channels)?;
+    let keywords: [&str; 4] = if rgb {
+        ["r", "g", "b", "alpha"]
+    } else {
+        ["h", "s", "l", "alpha"]
     };
-    // Each keyword stands for a number of the origin; 0 is valid in every place.
+    // An alpha left out is the origin's.
+    let own_alpha = a.len() == 4 && !matches!(a.get(3), Some(Arg::Ident(k)) if k == "alpha");
+    if a.len() == 3 {
+        a.push(Arg::Ident("alpha".into()));
+    }
+    let unchanged = a
+        .iter()
+        .zip(keywords)
+        .all(|(x, k)| matches!(x, Arg::Ident(i) if i == k));
+    // Each keyword stands for the origin's number; one this can't compute
+    // is 0 here, valid in every place, to check the rest.
+    let numbers = match &origin {
+        Paint::Known(c) if rgb => Some([c.r, c.g, c.b, c.a]),
+        Paint::Known(c) => {
+            let (h, s, l) = to_hsl(*c);
+            Some([h, s, l, c.a])
+        }
+        _ => None,
+    };
     for x in &mut a {
-        if matches!(x, Arg::Ident(k) if keywords.contains(&k.as_str())) {
+        let Arg::Ident(k) = x else { continue };
+        if let Some(i) = keywords.iter().position(|w| w == k) {
+            let value = numbers.and_then(|n| n.get(i).copied()).unwrap_or(0.0);
             *x = Arg::Num(Dimension {
-                value: 0.0,
+                value,
                 unit: String::new(),
             });
         }
     }
-    if rgb {
-        rgb_from(&a).is_some()
-    } else {
-        hsl_from(&a).is_some()
+    let computed = if rgb { rgb_from(&a) } else { hsl_from(&a) }?;
+    Some(match origin {
+        Paint::Known(_) => Paint::Known(computed),
+        _ if unchanged => origin,
+        _ if own_alpha && computed.is_transparent() => Paint::Known(Rgba {
+            a: 0.0,
+            ..Rgba::BLACK
+        }),
+        _ => Paint::Unpinned(canonical(whole)),
+    })
+}
+
+/// A colour's hue (degrees), saturation and lightness (0–100), as the
+/// `h`, `s` and `l` of a relative `hsl()` read them (CSS Color 4 §7.3).
+fn to_hsl(c: Rgba) -> (f32, f32, f32) {
+    let (r, g, b) = (c.r / 255.0, c.g / 255.0, c.b / 255.0);
+    let max = r.max(g).max(b);
+    let min = r.min(g).min(b);
+    let l = (max + min) / 2.0;
+    let d = max - min;
+    let denominator = 1.0 - (2.0 * l - 1.0).abs();
+    if d <= 0.0 || denominator <= 0.0 {
+        return (0.0, 0.0, l * 100.0);
     }
+    let h = if max == r {
+        ((g - b) / d).rem_euclid(6.0)
+    } else if max == g {
+        (b - r) / d + 2.0
+    } else {
+        (r - g) / d + 4.0
+    };
+    (h * 60.0, d / denominator * 100.0, l * 100.0)
+}
+
+/// A colour's text in one spelling, so two equal unpinned colours compare
+/// equal (#2401 self-review): each run of CSS whitespace one space, and none
+/// next to a parenthesis, comma or `/`. `v` is already trimmed.
+fn canonical(v: &str) -> String {
+    let mut out = String::with_capacity(v.len());
+    let mut space = false;
+    for c in v.chars() {
+        if super::css_number::is_css_space(c) {
+            space = true;
+            continue;
+        }
+        if space && !matches!(c, '(' | ')' | ',' | '/') && !out.ends_with(['(', ',', '/']) {
+            out.push(' ');
+        }
+        space = false;
+        out.push(c);
+    }
+    out
 }
 
 fn parse_hex(hex: &str) -> Option<Rgba> {
@@ -846,6 +925,34 @@ mod tests {
             parse_colour("buttonface"),
             Some(Paint::Unpinned("buttonface".into()))
         );
+        // §6.3 reads each deprecated one as a §6.2 colour.
+        for (old, new) in [
+            ("activeborder", "buttonborder"),
+            ("activecaption", "canvas"),
+            ("appworkspace", "canvas"),
+            ("background", "canvas"),
+            ("buttonhighlight", "buttonface"),
+            ("buttonshadow", "buttonface"),
+            ("captiontext", "canvastext"),
+            ("inactiveborder", "buttonborder"),
+            ("inactivecaption", "canvas"),
+            ("inactivecaptiontext", "graytext"),
+            ("infobackground", "canvas"),
+            ("infotext", "canvastext"),
+            ("menu", "canvas"),
+            ("menutext", "canvastext"),
+            ("scrollbar", "canvas"),
+            ("threeddarkshadow", "buttonborder"),
+            ("threedface", "buttonface"),
+            ("threedhighlight", "buttonborder"),
+            ("threedlightshadow", "buttonborder"),
+            ("threedshadow", "buttonborder"),
+            ("window", "canvas"),
+            ("windowframe", "buttonborder"),
+            ("windowtext", "canvastext"),
+        ] {
+            assert_eq!(parse_colour(old), parse_colour(new), "{old}");
+        }
         assert_eq!(
             parse_colour("\u{a0}canvas"),
             None,
@@ -895,30 +1002,83 @@ mod tests {
     }
 
     /// #2401: relative colour syntax (CSS Color 5 §4) is a valid colour in
-    /// current Chromium that this doesn't compute: unpinned, its text kept.
+    /// current Chromium. From a colour this computes it is computed (self-
+    /// review); from `currentcolor` or the WebView's palette it is that
+    /// origin when its channels are unchanged, transparent with an alpha of
+    /// its own under 0.1, and otherwise unpinned, in one spelling.
     #[test]
-    fn relative_colours_are_unpinned() {
-        for v in [
-            "rgb(from white r g b)",
-            "RGB(from white r g b)",
-            "rgba(from #fff r g b / alpha)",
-            "hsl(from #fff h s l)",
-            "hsl(from white h s 50%)",
-            "rgb(from rgb(0 0 0) r g b)",
-            "rgb(from currentcolor r g b)",
-            "rgb(from canvas none g b)",
-            "rgb(from rgb(from white r g b) r g b)",
+    fn relative_colours_are_read() {
+        let transparent = |c: Rgba| Some(Paint::Known(Rgba { a: 0.0, ..c }));
+        for (v, c) in [
+            ("rgb(from white r g b)", Some(Paint::Known(Rgba::WHITE))),
+            ("RGB(from white r g b)", Some(Paint::Known(Rgba::WHITE))),
+            (
+                "rgba(from #fff r g b / alpha)",
+                Some(Paint::Known(Rgba::WHITE)),
+            ),
+            ("hsl(from #fff h s l)", Some(Paint::Known(Rgba::WHITE))),
+            (
+                "hsl(from red h s l)",
+                Some(Paint::Known(Rgba::opaque(255, 0, 0))),
+            ),
+            (
+                "hsl(from red h 0 l)",
+                known("hsl(0 0% 50%)").map(Paint::Known),
+            ),
+            (
+                "hsl(from white h s 50%)",
+                known("hsl(0 0% 50%)").map(Paint::Known),
+            ),
+            (
+                "rgb(from rgb(0 0 0) r g b)",
+                Some(Paint::Known(Rgba::BLACK)),
+            ),
+            (
+                "rgb(from canvas none g b)",
+                Some(Paint::Known(Rgba::opaque(0, 255, 255))),
+            ),
+            (
+                "rgb(from rgb(from white r g b) r g b)",
+                Some(Paint::Known(Rgba::WHITE)),
+            ),
+            ("rgb(from #fff0 r g b)", transparent(Rgba::WHITE)),
+            (
+                "rgb(from red r g b / 0)",
+                transparent(Rgba::opaque(255, 0, 0)),
+            ),
+            (
+                "rgb(from red 255 255 255 / 50%)",
+                Some(Paint::Known(Rgba {
+                    a: 0.5,
+                    ..Rgba::WHITE
+                })),
+            ),
+            ("rgb(from currentcolor r g b)", Some(Paint::Current)),
+            ("rgb(from currentcolor r g b / alpha)", Some(Paint::Current)),
+            ("rgb(from currentcolor r g b / 0)", transparent(Rgba::BLACK)),
+            (
+                "rgb(from accentcolor r g b)",
+                Some(Paint::Unpinned("accentcolor".into())),
+            ),
+            (
+                "hsl(from threedface h s l)",
+                Some(Paint::Unpinned("buttonface".into())),
+            ),
+            (
+                "rgb(from accentcolor r g 0)",
+                Some(Paint::Unpinned("rgb(from accentcolor r g 0)".into())),
+            ),
+            (
+                " RGB(  from\taccentcolor   r g 0 ) ",
+                Some(Paint::Unpinned("rgb(from accentcolor r g 0)".into())),
+            ),
+            (
+                "rgb(from accentcolor r g b / 0.5)",
+                Some(Paint::Unpinned("rgb(from accentcolor r g b/0.5)".into())),
+            ),
         ] {
-            assert!(
-                matches!(parse_colour(v), Some(Paint::Unpinned(_))),
-                "{v}: {:?}",
-                parse_colour(v)
-            );
+            assert_eq!(parse_colour(v), c, "{v}");
         }
-        assert_eq!(
-            parse_colour(" rgb(from white r g b) "),
-            Some(Paint::Unpinned("rgb(from white r g b)".into()))
-        );
         // A browser drops these, so the earlier colour stays.
         for v in [
             "rgb(from foo r g b)",
@@ -962,8 +1122,12 @@ mod tests {
         ] {
             assert_eq!(parse_legacy_colour(v), c, "{v}");
         }
-        for v in ["", "  ", "transparent", "TRANSPARENT"] {
+        for v in ["", "transparent", "TRANSPARENT", " transparent "] {
             assert_eq!(parse_legacy_colour(v), None, "{v}");
+        }
+        // Only the empty string fails; whitespace is stripped after.
+        for v in [" ", "  ", "\t\n"] {
+            assert_eq!(parse_legacy_colour(v), opaque(0, 0, 0), "{v:?}");
         }
         // A long value: at most 128 code points read, no panic.
         assert!(parse_legacy_colour(&"f".repeat(100_000)).is_some());

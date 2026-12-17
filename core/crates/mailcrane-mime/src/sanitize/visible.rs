@@ -283,6 +283,16 @@ fn font_global(value: &str) -> Option<Option<FontSize>> {
     }
 }
 
+/// A CSS-wide keyword (CSS Cascade 4 §7.3): `Some(true)` for `initial`,
+/// `Some(false)` for the ones that inherit or roll back, `None` otherwise.
+fn css_wide(value: &str) -> Option<bool> {
+    match value {
+        "initial" => Some(true),
+        "inherit" | "unset" | "revert" | "revert-layer" => Some(false),
+        _ => None,
+    }
+}
+
 /// The size in a `font` shorthand: the first word that is a size, before an
 /// optional `/line-height`. A bare number other than 0 is a weight.
 fn font_shorthand_size(v: &str) -> Option<FontSize> {
@@ -1085,13 +1095,21 @@ impl Frame {
             // compute it (#2401); no colour at all is dropped, as a browser
             // drops the declaration. `currentcolor` on `color` is `inherit`
             // (CSS Color 4 §6.4).
-            "color" => match parse_colour(value) {
-                Some(Paint::Current) => self.color = None,
-                Some(c) => self.color = Some(c),
-                None => {}
+            // The CSS-wide keywords replace it too (#2401 self-review):
+            // `color` inherits, and its initial value is CanvasText, black
+            // here; `background-color` doesn't inherit, so each one shows
+            // what is behind (`inherit` draws the parent's own colour, which
+            // the nearest-background rule already finds).
+            "color" => match (css_wide(value), parse_colour(value)) {
+                (Some(true), _) => self.color = Some(Paint::Known(Rgba::BLACK)),
+                (Some(false), _) | (None, Some(Paint::Current)) => self.color = None,
+                (None, Some(c)) => self.color = Some(c),
+                (None, None) => {}
             },
             "background-color" | "background" => {
-                if let Some(c) = parse_colour(value) {
+                if css_wide(value).is_some() {
+                    self.background = None;
+                } else if let Some(c) = parse_colour(value) {
                     self.background = Some(c);
                 }
             }
@@ -2294,6 +2312,25 @@ mod tests {
             "color:#fff;color:rgb(none,0,0)",
             // An own colour that is transparent: hidden by that already.
             "color:transparent;background:currentcolor",
+            // Self-review: §6.3's aliases of Canvas and CanvasText.
+            "color:menu",
+            "color:AppWorkspace",
+            "color:infobackground",
+            "color:scrollbar",
+            "background-color:#000;color:infotext",
+            "color:threedface;background-color:buttonface",
+            // Self-review: a relative colour from one this computes is computed.
+            "color:rgb(from white r g b)",
+            "color:hsl(from #fff h s l)",
+            "color:rgb(from red r g b / 0)",
+            "color:rgb(from currentcolor r g b / 0)",
+            "color:#fff;background-color:rgb(from currentcolor r g b)",
+            // Self-review: two spellings of one palette colour.
+            "color:accentcolor;background-color:rgb(from accentcolor r g b)",
+            "color:rgb(from accentcolor r g 0);background-color:rgb( from  accentcolor r g 0 )",
+            // Self-review: a CSS-wide keyword replaces the earlier colour.
+            "color:#000;color:initial;background-color:#000",
+            "background-color:#fff;background-color:initial;color:#fff",
         ];
         let mut wrong = Vec::new();
         for style in hidden {
@@ -2314,10 +2351,17 @@ mod tests {
             // white on blue is shown. In dark mode a WebView would draw Canvas
             // dark, still readable on this blue.
             "color:canvas;background-color:#0057b8",
-            // A later valid colour this can't compute replaces the earlier
-            // white (CSS Color 5 §4, relative colour syntax): black, shown.
+            // A later relative colour replaces the earlier white (CSS Color 5
+            // §4): black, shown.
             "color:#fff;color:rgb(from black r g b)",
             "color:#fff;color:hsl(from black h s l)",
+            "color:#fff;color:rgb(from accentcolor r g b)",
+            "color:accentcolor;background-color:rgb(from accentcolor r g 0)",
+            // A CSS-wide keyword: the inherited black, not the earlier white.
+            "color:#fff;color:inherit",
+            "color:#fff;color:unset",
+            "color:#fff;color:revert",
+            "background-color:#000;background-color:unset",
             // `currentcolor` on `color` inherits (§6.4): black, not the white
             // declared before it.
             "color:#fff;color:currentcolor",
@@ -2328,7 +2372,7 @@ mod tests {
             }
         }
         // Its own colour, whatever the order; a child with another colour shows.
-        let nested: [(&[(&str, &str)], &str); 5] = [
+        let nested: [(&[(&str, &str)], &str); 7] = [
             (
                 &[
                     ("td", "background-color:currentcolor;color:#fff"),
@@ -2358,6 +2402,21 @@ mod tests {
                     ("b", "color:#000"),
                 ],
                 "x",
+            ),
+            // `inherit` is the parent's colour, white on white (self-review).
+            (
+                &[("div", "color:#fff"), ("b", "color:#000;color:inherit")],
+                "",
+            ),
+            (
+                &[
+                    ("div", "background-color:#000"),
+                    (
+                        "b",
+                        "background-color:#fff;background-color:inherit;color:#000",
+                    ),
+                ],
+                "",
             ),
             // A transparent own colour: the box isn't drawn, so the page shows.
             (
@@ -2411,6 +2470,10 @@ mod tests {
             ),
             (&[("font", "color", "transparent")], "x"),
             (&[("font", "color", "")], "x"),
+            // Only whitespace is black (self-review): the standard fails
+            // only on the empty string.
+            (&[("td", "bgcolor", "#000"), ("font", "color", " ")], ""),
+            (&[("td", "bgcolor", "  "), ("font", "color", "#000")], ""),
             (
                 &[("td", "bgcolor", "ffffff"), ("font", "color", "000000")],
                 "x",
