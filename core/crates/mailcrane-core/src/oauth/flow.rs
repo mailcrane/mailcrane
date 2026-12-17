@@ -187,6 +187,9 @@ pub fn redirect_state(redirect_url: &str) -> Option<String> {
 /// `Url::parse`: its serialization is freed unwiped, after growing to
 /// escape any character that needs it.
 fn split_redirect(redirect_url: &str) -> Option<(url::Url, RedirectQuery)> {
+    // As the URL Standard's parser does: C0 controls and spaces at either
+    // end are trimmed (tabs and newlines within, `form_decode` drops).
+    let redirect_url = redirect_url.trim_matches(|c: char| c <= ' ');
     let before_fragment = redirect_url.split('#').next().unwrap_or("");
     let (base, query) = before_fragment
         .split_once('?')
@@ -234,7 +237,8 @@ fn redirect_query(raw_query: &str) -> RedirectQuery {
 }
 
 /// One form-urlencoded name or value: `+` is a space and `%XX` a byte
-/// (an escape that isn't one is kept as it is). Bytes that aren't UTF-8
+/// (an escape that isn't one is kept as it is). A tab or newline is
+/// dropped, as the URL Standard's parser drops them from the whole URL. Bytes that aren't UTF-8
 /// make it empty, so neither `state` nor the code can match: the buffer is
 /// wiped either way, and never grows.
 fn form_decode(raw: &str) -> Zeroizing<String> {
@@ -243,6 +247,10 @@ fn form_decode(raw: &str) -> Zeroizing<String> {
     let mut i = 0;
     while i < raw.len() {
         let byte = match raw[i] {
+            b'\t' | b'\n' | b'\r' => {
+                i += 1;
+                continue;
+            }
             b'+' => b' ',
             b'%' => match (raw.get(i + 1).and_then(hex), raw.get(i + 2).and_then(hex)) {
                 (Some(hi), Some(lo)) => {

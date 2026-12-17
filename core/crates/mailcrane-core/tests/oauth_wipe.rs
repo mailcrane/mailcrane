@@ -292,6 +292,24 @@ fn completing_a_sign_in_wipes_the_code_it_read() {
 }
 
 #[test]
+fn a_redirect_with_whitespace_at_its_ends_or_tabs_within_still_matches() {
+    // The URL Standard's parser trims C0 controls and spaces at the ends
+    // and drops tabs and newlines anywhere; a pasted or shared redirect
+    // may carry them.
+    for redirect in [
+        "app.mailcrane:/oauth2redirect?code=abc&state=s-1\n",
+        " app.mailcrane:/oauth2redirect?code=abc&state=s-1 ",
+        "app.mailcrane:/oauth2redirect?code=abc&st\tate=s-\r\n1",
+    ] {
+        assert_eq!(
+            redirect_state(redirect).as_deref(),
+            Some("s-1"),
+            "{redirect:?}"
+        );
+    }
+}
+
+#[test]
 fn a_denial_whose_description_holds_any_character_is_still_a_denial() {
     // RFC 3986 lets `'` stand unescaped in a query; a browser may hand on
     // a space or non-ASCII as typed. None of them is a forged redirect.
