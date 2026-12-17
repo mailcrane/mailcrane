@@ -1,6 +1,8 @@
 package app.mailcrane.settings
 
 import android.view.View
+import android.view.inputmethod.EditorInfo
+import android.view.inputmethod.InputConnection
 import androidx.compose.ui.test.SemanticsNodeInteraction
 import androidx.compose.ui.test.getBoundsInRoot
 import androidx.compose.ui.test.junit4.ComposeContentTestRule
@@ -46,4 +48,15 @@ internal fun ComposeContentTestRule.assertAboveKeyboard(
     waitForIdle()
     val bottom = field.getBoundsInRoot().bottom
     assertTrue("$name ends at $bottom, under the keyboard at $keyboardTop", bottom <= keyboardTop)
+}
+
+/**
+ * Opens the keyboard's connection to the focused text field in [view], as the system keyboard does (#2400). Without
+ * one, Compose asks the window to show the cursor on every change, which a device with its keyboard up doesn't do.
+ */
+internal fun ComposeContentTestRule.keyboardConnection(view: View): InputConnection {
+    var connection: InputConnection? = null
+    runOnUiThread { connection = view.onCreateInputConnection(EditorInfo()) }
+    waitForIdle()
+    return checkNotNull(connection) { "the focused field has no keyboard connection" }
 }
