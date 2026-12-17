@@ -1559,15 +1559,17 @@ pub(crate) fn remove_account_revoking(
     let failed = || {
         match store.get_account(id) {
             Ok(Some(_)) => cache.removal_failed(&scope, account_id),
-            Ok(None) => cache.removal_succeeded(&scope, account_id),
+            // Another removal deleted the row and revokes for it.
+            Ok(None) => drop(cache.removal_succeeded(&scope, account_id)),
             Err(_) => {}
         }
         RemoveAccountFailure::Storage
     };
     // After the tombstone, before anything is deleted: what revoking needs
-    // (#1508). A refresh still out when the tombstone went up keeps nothing
-    // and revokes the rotated token it gets itself (#1881); one that kept
-    // its token before it left that token where this reads it. Read before
+    // (#1508). A refresh that kept its token before the tombstone left it
+    // where this reads it; one that finishes after it keeps nothing, but
+    // leaves its new token in memory for this removal (`late` below), or,
+    // finishing after the removal, revokes it itself (#1881). Read before
     // the tombstone, a refresh finishing in between would rotate the token
     // read here away and keep the new one live at the provider.
     let revocation = to_revoke(&store, secrets, id, how);
@@ -1575,21 +1577,24 @@ pub(crate) fn remove_account_revoking(
         // The account stays, so it may keep tokens again.
         return Err(failed());
     }
-    match store.delete_account(id) {
+    let late = match store.delete_account(id) {
         // Its messages' opened copies go from memory (#1514): this database's, all of them,
         // as the cache doesn't know which account a message was in.
         Ok(true) => {
             crate::opened_cache::forget_database(&scope);
-            // Nor is a refresh token kept in memory (#1827) needed any more.
-            cache.removal_succeeded(&scope, account_id);
+            // Nor is a refresh token kept in memory (#1827) needed any
+            // more: the newest one, if a refresh got one since the read
+            // above, is the one to revoke (#1881).
+            cache.removal_succeeded(&scope, account_id)
         }
         // Already gone: the tombstone stays, and nothing is kept for it.
+        // The removal that deleted the row revokes for it.
         Ok(false) => {
-            cache.removal_succeeded(&scope, account_id);
+            drop(cache.removal_succeeded(&scope, account_id));
             return Err(RemoveAccountFailure::NotFound);
         }
         Err(_) => return Err(failed()),
-    }
+    };
     // A write that raced the first pass (a password update finishing its
     // check, #1416) is removed here. The row is gone, so a failure is only
     // logged: reporting it would invite a retry that gets `NotFound`.
@@ -1600,7 +1605,9 @@ pub(crate) fn remove_account_revoking(
         );
     }
     // Only once the local wipe succeeded: tell the provider (#1508).
-    Ok(revocation.and_then(|(provider, token)| revoke_later(account_id, provider, token, how)))
+    Ok(revocation.and_then(|(provider, token)| {
+        revoke_later(account_id, provider, late.unwrap_or(token), how)
+    }))
 }
 
 /// The provider and refresh token to revoke for `id`: only for a provider

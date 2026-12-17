@@ -64,6 +64,11 @@ struct Inner {
     /// are AUTOINCREMENT and never reused (migration 0026), so one never
     /// blocks a later account. A few bytes per removed account.
     removed: HashSet<(String, i64)>,
+    /// Removals not yet finished (#1881): tombstoned accounts whose removal
+    /// may still fail. A refresh token a refresh gets back meanwhile is kept
+    /// in `unsaved` for the removal to revoke, or for the account to use if
+    /// the removal fails; never revoked by the refresh itself.
+    removing: HashSet<(String, i64)>,
     /// One refresh at a time per account (#1639): the lock a refresh holds
     /// from reading the refresh token to saving the answer. Only accounts
     /// with a refresh out or waiting have one: the last to finish takes it
@@ -291,15 +296,28 @@ impl TokenCache {
             // A rotated token replaced the one kept in memory, which the
             // provider may have taken back. Without one, the one kept is
             // still good, and a removal that fails needs it (#1872 review).
-            if tokens.refresh_token.is_some() {
-                inner.unsaved.remove(&key);
+            // While the removal may still fail, the new one is kept in
+            // memory in its place (#1881): the removal revokes it once it
+            // succeeds, and the account uses it if the removal fails.
+            let pending = inner.removing.contains(&key);
+            match &tokens.refresh_token {
+                Some(refresh) if pending => {
+                    inner
+                        .unsaved
+                        .insert(key.clone(), zeroize::Zeroizing::new(refresh.clone()));
+                }
+                Some(_) => {
+                    inner.unsaved.remove(&key);
+                }
+                None => {}
             }
             drop(inner);
             // Only when this save wrote a token: without one, the stored
             // token is the removal's to delete, and stays if the removal
             // fails. A rotated token was written over the stored one, so
             // a removal that then fails leaves the account to sign in
-            // again (#1623 review; Google doesn't rotate).
+            // again (#1623 review; Google doesn't rotate), unless it kept
+            // the new one in memory above (#1881).
             if tokens.refresh_token.is_some()
                 && secrets
                     .delete(&SecretKey::oauth_refresh_token(account))
@@ -307,16 +325,16 @@ impl TokenCache {
             {
                 tracing::warn!(account, "couldn't delete a removed account's token");
             }
-            // The provider holds this one live and took back the one sent,
-            // which is what the removal reads: it reads after its
-            // tombstone, which this saw. So the caller revokes this one
-            // (#1881). A removal that read just after this write revokes it
-            // too; the second is a no-op (RFC 7009 §2.2).
+            // The removal already succeeded and revoked what it had: only
+            // this refresh knows the token the provider now holds live, so
+            // its caller revokes it (#1881). A provider that answered with
+            // the token sent gets it revoked twice, a no-op (RFC 7009 §2.2).
             return Kept {
                 result: Err(OAuthError::ReauthRequired),
                 dropped: tokens
                     .refresh_token
                     .as_ref()
+                    .filter(|_| !pending)
                     .map(|refresh| zeroize::Zeroizing::new(refresh.clone())),
             };
         }
@@ -349,6 +367,7 @@ impl TokenCache {
         let key = (scope.to_owned(), account);
         let mut inner = self.lock();
         inner.tokens.remove(&key);
+        inner.removing.insert(key.clone());
         inner.removed.insert(key);
     }
 
@@ -356,13 +375,24 @@ impl TokenCache {
     /// the account is still there, so its tokens are kept again, with the
     /// refresh token kept in memory, if any.
     pub fn removal_failed(&self, scope: &str, account: i64) {
-        self.lock().removed.remove(&(scope.to_owned(), account));
+        let key = (scope.to_owned(), account);
+        let mut inner = self.lock();
+        inner.removing.remove(&key);
+        inner.removed.remove(&key);
     }
 
     /// The account's removal succeeded: a refresh token still kept in memory
-    /// for it (#1827) goes. The tombstone stays.
-    pub fn removal_succeeded(&self, scope: &str, account: i64) {
-        self.lock().unsaved.remove(&(scope.to_owned(), account));
+    /// for it (#1827) goes, and is returned: the newest the provider handed
+    /// out, the one for the removal to revoke (#1881). The tombstone stays;
+    /// a refresh that finishes after this revokes its own new token.
+    pub fn removal_succeeded(&self, scope: &str, account: i64) -> Option<Secret> {
+        let key = (scope.to_owned(), account);
+        let mut inner = self.lock();
+        inner.removing.remove(&key);
+        inner
+            .unsaved
+            .remove(&key)
+            .map(|refresh| Secret::from_string(refresh.to_string()))
     }
 
     /// The account's newest refresh token if it is kept in memory only
@@ -783,14 +813,15 @@ impl TokenCache {
 struct Kept {
     /// The access token kept, or why nothing was.
     result: Result<AccessToken, OAuthError>,
-    /// A new refresh token dropped because the account was removed while
-    /// it was asked for (#1881): still live at the provider, and nobody else
-    /// knows it.
+    /// A new refresh token dropped because the account's removal finished
+    /// while it was asked for (#1881): still live at the provider, and
+    /// nobody else knows it. While a removal is still pending, the token is
+    /// kept in memory for the removal instead.
     dropped: Option<zeroize::Zeroizing<String>>,
 }
 
-/// Revokes `token`, the rotated refresh token a refresh got for an account
-/// removed meanwhile (#1881), on a thread of its own within `timeout`
+/// Revokes `token`, the refresh token a refresh got for an account whose
+/// removal finished meanwhile (#1881), on a thread of its own within `timeout`
 /// (RFC 7009 §2.1), as the removal revokes the stored one: the caller
 /// doesn't wait, and a refresh that outlived its caller (#1816) still
 /// revokes it. Only for a provider that publishes an endpoint. Best effort:
