@@ -11,6 +11,7 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.SemanticsActions
 import androidx.compose.ui.semantics.SemanticsProperties
 import androidx.compose.ui.test.SemanticsMatcher
 import androidx.compose.ui.test.assert
@@ -22,6 +23,7 @@ import androidx.compose.ui.test.assertIsToggleable
 import androidx.compose.ui.test.getBoundsInRoot
 import androidx.compose.ui.test.getUnclippedBoundsInRoot
 import androidx.compose.ui.test.hasClickAction
+import androidx.compose.ui.test.hasScrollAction
 import androidx.compose.ui.test.hasSetTextAction
 import androidx.compose.ui.test.hasText
 import androidx.compose.ui.test.junit4.createComposeRule
@@ -32,6 +34,10 @@ import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performClick
 import androidx.compose.ui.test.performScrollTo
 import androidx.compose.ui.test.performTextInput
+import androidx.compose.ui.test.performTextInputSelection
+import androidx.compose.ui.test.requestFocus
+import androidx.compose.ui.text.TextLayoutResult
+import androidx.compose.ui.text.TextRange
 import androidx.compose.ui.unit.Density
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.height
@@ -49,6 +55,7 @@ import org.junit.Test
 import org.junit.runner.RunWith
 import org.robolectric.RobolectricTestRunner
 import org.robolectric.annotation.Config
+import org.robolectric.annotation.GraphicsMode
 
 @RunWith(RobolectricTestRunner::class)
 // A plain Application: the real one loads the native core, which these tests don't need.
@@ -410,6 +417,67 @@ class RuleEditorTest {
     }
 
     @Test
+    @Config(qualifiers = "w640dp-h360dp-land")
+    // Real text measuring, so the value wraps as on a device.
+    @GraphicsMode(GraphicsMode.Mode.NATIVE)
+    fun aLetterTypedAtTheStartOfALongValueKeepsItsLineInView() {
+        // #2375 review: at large text in landscape a 4-line value is taller than the room above the keyboard, and
+        // bringing the field's bottom edge into view on every letter scrolled the line being typed on out of sight
+        // when the cursor was back on the first line.
+        lateinit var view: View
+        var draft by mutableStateOf(
+            RuleDraft(
+                conditions = listOf(ConditionDraft(ConditionKind.SUBJECT, LONG_VALUE)),
+                actions = listOf(ActionDraft(ActionKind.FLAG)),
+            ),
+        )
+        compose.setContent {
+            view = LocalView.current
+            CompositionLocalProvider(LocalDensity provides Density(LocalDensity.current.density, 2f)) {
+                MailcraneTheme {
+                    RuleEditor(
+                        draft = draft,
+                        folders = emptyList(),
+                        onChange = { draft = it },
+                        onSave = {},
+                        onCancel = {},
+                    )
+                }
+            }
+        }
+        val keyboardTop = compose.showKeyboard(view)
+        val field = compose.onNodeWithTag("rule-condition-value")
+        field.requestFocus()
+        compose.waitForIdle()
+        // The user scrolls back up and puts the cursor at the start to fix a typo.
+        field.performScrollTo()
+        field.performTextInputSelection(TextRange(0))
+        compose.waitForIdle()
+        field.performTextInput("x")
+        compose.waitForIdle()
+        assertEquals("x$LONG_VALUE", draft.conditions[0].text)
+        val layouts = mutableListOf<TextLayoutResult>()
+        // The text field's own node, not the merged one with its label.
+        compose
+            .onNodeWithTag("rule-condition-value", useUnmergedTree = true)
+            .fetchSemanticsNode()
+            .config[SemanticsActions.GetTextLayoutResult]
+            .action
+            ?.invoke(layouts)
+        val layout = layouts.single()
+        assertEquals("the value's lines", 4, layout.lineCount)
+        val density = view.resources.displayMetrics.density
+        // The text sits on the field's bottom padding; four lines fit, so the field doesn't scroll inside.
+        val bounds = field.getUnclippedBoundsInRoot()
+        val textTop = bounds.bottom - 16.dp - (layout.size.height / density).dp
+        val lineTop = textTop + (layout.getLineTop(0) / density).dp
+        val lineBottom = textTop + (layout.getLineBottom(0) / density).dp
+        val viewportTop = compose.onNode(hasScrollAction()).getBoundsInRoot().top
+        assertTrue("the first line starts at $lineTop, above the page's top at $viewportTop", lineTop >= viewportTop)
+        assertTrue("the first line ends at $lineBottom, under the keyboard at $keyboardTop", lineBottom <= keyboardTop)
+    }
+
+    @Test
     fun aNewCountKeepsTheLastRowsWhileChecking() {
         // #2357: Checking swapped the rows for one line, so the page shrank and grew back and the switch below
         // jumped off screen. The old rows stay, marked stale under the checking line, until a state with no count.
@@ -447,3 +515,7 @@ class RuleEditorTest {
         rows.forEach { compose.onNodeWithText(it, substring = true).assertDoesNotExist() }
     }
 }
+
+/** A subject value that wraps to four lines at 2.0 text in landscape (#2375 review). */
+private const val LONG_VALUE =
+    "quarterly statement for the joint savings account and the matching card, sent by the bank each month to the old home address, with the yearly summary"

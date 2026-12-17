@@ -36,7 +36,10 @@ import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.focus.onFocusChanged
 import androidx.compose.ui.geometry.Rect
-import androidx.compose.ui.layout.onSizeChanged
+import androidx.compose.ui.layout.LayoutCoordinates
+import androidx.compose.ui.layout.boundsInRoot
+import androidx.compose.ui.layout.onPlaced
+import androidx.compose.ui.layout.positionInRoot
 import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.pluralStringResource
@@ -53,7 +56,6 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.style.TextOverflow
-import androidx.compose.ui.unit.IntSize
 import androidx.compose.ui.unit.dp
 import app.mailcrane.R
 import app.mailcrane.core.FolderSummary
@@ -167,6 +169,20 @@ internal fun madeUpRuleName(
     return res.getString(R.string.rule_name_format, conditions, then)
 }
 
+/** The [part] of a field on screen, in the field's own coordinates, and the field's [height] then (#2375). */
+private class OnScreen(
+    val part: Rect,
+    val height: Float,
+)
+
+/** What of [field] the scrolling page shows: its bounds clipped by the page, or null when none of it shows. */
+private fun onScreen(field: LayoutCoordinates): OnScreen? {
+    if (!field.isAttached) return null
+    val clipped = field.boundsInRoot()
+    if (clipped.isEmpty) return null
+    return OnScreen(clipped.translate(-field.positionInRoot()), field.size.height.toFloat())
+}
+
 /** Keeps only the digits of an Older than value: a pasted "30 days" keeps "30" (#2333). */
 internal fun daysOnly(text: String): String = text.filter { it in '0'..'9' }.take(5)
 
@@ -233,19 +249,29 @@ internal fun ConditionValueField(
     // Shut by a rotation (not saved), and while the field has nothing to offer.
     var open by remember { mutableStateOf(false) }
     // What's typed can change the page above the field: the first letter brings the "Saved as" line under the name
-    // (#2375). The page then grows over the field, and focus scrolled it above the keyboard only once. So each change
-    // brings the field's bottom edge, its border, back into view once the new layout is in. Only that edge: the whole
-    // field, taller than the room above the keyboard at large text in landscape, would align its top and hide the line
-    // being typed on.
+    // (#2375). The page then grows over the field, and focus scrolled it above the keyboard only once. So each letter
+    // notes the part of the field on screen, and once the new layout is in, brings that part back into view: the page
+    // scrolls by what grew above, and not at all when nothing did. Not the bottom edge alone: at large text in
+    // landscape a 4-line value is taller than the room above the keyboard, and aligning its bottom hid the line being
+    // typed on when that was the first (#2375 review). When the bottom edge was on screen it stays there, so a value
+    // that wraps onto a new line, or the whole field when it fits, stays above the keyboard.
     val inView = remember { BringIntoViewRequester() }
-    var focused by remember { mutableStateOf(false) }
-    var size by remember { mutableStateOf(IntSize.Zero) }
+    var place by remember { mutableStateOf<LayoutCoordinates?>(null) }
+    var seen by remember { mutableStateOf<OnScreen?>(null) }
     LaunchedEffect(condition.text) {
-        if (focused) {
-            withFrameNanos {}
-            val height = size.height.toFloat()
-            inView.bringIntoView(Rect(0f, (height - 1f).coerceAtLeast(0f), size.width.toFloat(), height))
-        }
+        val before = seen ?: return@LaunchedEffect
+        seen = null
+        withFrameNanos {}
+        val height = place?.takeIf { it.isAttached }?.size?.height?.toFloat() ?: return@LaunchedEffect
+        val part = before.part
+        inView.bringIntoView(
+            // Within a pixel: the clipped bounds are floats.
+            if (part.bottom >= before.height - 1f) {
+                Rect(part.left, (height - part.height).coerceAtLeast(0f), part.right, height)
+            } else {
+                part
+            },
+        )
     }
     val showing = open && suggestions.isNotEmpty() && !olderThan
     val announce =
@@ -266,6 +292,7 @@ internal fun ConditionValueField(
             onValueChange = { typed ->
                 // A value is one line: a pasted line break would never match.
                 val text = if (olderThan) daysOnly(typed) else typed.replace(Regex("[\\r\\n]+"), " ")
+                if (text != condition.text) seen = place?.let(::onScreen)
                 open = true
                 onText(text)
                 if (!olderThan) onAsk(text)
@@ -287,10 +314,9 @@ internal fun ConditionValueField(
                 Modifier
                     .fillMaxWidth()
                     .then(focusRequester?.let { Modifier.focusRequester(it) } ?: Modifier)
-                    .onSizeChanged { size = it }
+                    .onPlaced { place = it }
                     .bringIntoViewRequester(inView)
                     .onFocusChanged { focus ->
-                        focused = focus.isFocused
                         if (focus.isFocused && !olderThan) {
                             open = true
                             onAsk(condition.text)
