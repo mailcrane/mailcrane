@@ -3,6 +3,8 @@
 //! files, never from the code under test.
 
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
 
 use mailcrane_core::smime::{self, *};
 use mailcrane_smime::test_ops::TestKeyOps;
@@ -154,17 +156,41 @@ fn an_import_for_no_account_touches_nothing() -> R {
     Ok(())
 }
 
-/// A keystore that refuses every import, and every deletion when its flag is set.
-struct RefusingKeyStore(TestKeyOps, bool);
+/// What [`FlakyKeyStore`] does with an import.
+#[derive(Clone, Copy)]
+enum Import {
+    /// Refuses it, writing nothing.
+    Refuse,
+    /// Writes the key, then fails (as a platform keystore can while storing the chain).
+    WriteThenFail,
+}
 
-impl SmimeKeyOps for RefusingKeyStore {
+/// A keystore that fails imports as told, and deletions of the aliases containing `refuse_delete`
+/// (every alias for "").
+struct FlakyKeyStore {
+    inner: TestKeyOps,
+    import: Import,
+    refuse_delete: Option<String>,
+}
+
+impl FlakyKeyStore {
+    fn new(inner: TestKeyOps, import: Import, refuse_delete: Option<&str>) -> Self {
+        Self {
+            inner,
+            import,
+            refuse_delete: refuse_delete.map(str::to_owned),
+        }
+    }
+}
+
+impl SmimeKeyOps for FlakyKeyStore {
     fn sign(
         &self,
         alias: &str,
         algorithm: mailcrane_smime::SignatureAlgorithm,
         digest: &[u8],
     ) -> Result<Vec<u8>, KeyOpsError> {
-        self.0.sign(alias, algorithm, digest)
+        self.inner.sign(alias, algorithm, digest)
     }
     fn decrypt_key_transport(
         &self,
@@ -172,35 +198,41 @@ impl SmimeKeyOps for RefusingKeyStore {
         padding: mailcrane_smime::KeyTransport,
         wrapped: &[u8],
     ) -> Result<zeroize::Zeroizing<Vec<u8>>, KeyOpsError> {
-        self.0.decrypt_key_transport(alias, padding, wrapped)
+        self.inner.decrypt_key_transport(alias, padding, wrapped)
     }
     fn has_key(&self, alias: &str) -> bool {
-        self.0.has_key(alias)
+        self.inner.has_key(alias)
     }
 }
 
-impl SmimeKeyStore for RefusingKeyStore {
+impl SmimeKeyStore for FlakyKeyStore {
     fn import_private_key(
         &self,
-        _alias: &str,
-        _algorithm: KeyAlgorithm,
-        _pkcs8: &[u8],
-        _chain: &[Vec<u8>],
+        alias: &str,
+        algorithm: KeyAlgorithm,
+        pkcs8: &[u8],
+        chain: &[Vec<u8>],
     ) -> Result<(), KeyOpsError> {
+        if let Import::WriteThenFail = self.import {
+            self.inner
+                .import_private_key(alias, algorithm, pkcs8, chain)?;
+        }
         Err(KeyOpsError::Failed {
             reason: "test refuses",
         })
     }
     fn delete_key(&self, alias: &str) -> Result<(), KeyOpsError> {
-        if self.1 {
-            return Err(KeyOpsError::Failed {
-                reason: "test refuses",
-            });
+        if let Some(refused) = &self.refuse_delete {
+            if alias.contains(refused.as_str()) {
+                return Err(KeyOpsError::Failed {
+                    reason: "test refuses",
+                });
+            }
         }
-        self.0.delete_key(alias)
+        self.inner.delete_key(alias)
     }
     fn aliases(&self) -> Result<Vec<String>, KeyOpsError> {
-        self.0.aliases()
+        self.inner.aliases()
     }
 }
 
@@ -209,7 +241,7 @@ fn a_keystore_refusal_stores_no_certificate() -> R {
     let dir = tempfile::tempdir()?;
     let store = open(dir.path())?;
     let a = store.insert_account(&account("alice@example.org"))?;
-    let keys = RefusingKeyStore(TestKeyOps::new(), false);
+    let keys = FlakyKeyStore::new(TestKeyOps::new(), Import::Refuse, None);
     let got = smime::import_pkcs12(
         &store,
         &keys,
@@ -219,6 +251,26 @@ fn a_keystore_refusal_stores_no_certificate() -> R {
         NOW,
     );
     assert!(matches!(got, Err(SmimeError::KeyStore(_))), "{got:?}");
+    assert!(smime::certificates(&store, a)?.is_empty());
+    Ok(())
+}
+
+#[test]
+fn a_keystore_import_that_fails_after_writing_leaves_no_key() -> R {
+    let dir = tempfile::tempdir()?;
+    let store = open(dir.path())?;
+    let a = store.insert_account(&account("alice@example.org"))?;
+    let keys = FlakyKeyStore::new(TestKeyOps::new(), Import::WriteThenFail, None);
+    let got = smime::import_pkcs12(
+        &store,
+        &keys,
+        a,
+        &fixture("alice-pbes2-aes.p12")?,
+        PASSWORD,
+        NOW,
+    );
+    assert!(matches!(got, Err(SmimeError::KeyStore(_))), "{got:?}");
+    assert!(keys.aliases()?.is_empty(), "the half-written key was left");
     assert!(smime::certificates(&store, a)?.is_empty());
     Ok(())
 }
@@ -234,7 +286,7 @@ fn a_reimport_keeps_the_key_the_keystore_holds() -> R {
     let fpr = oracle_fingerprint("alice")?;
     assert!(store.delete_smime_cert(a, &fpr)?);
     // A keystore that refuses imports: the re-import must not try one, only restore the row.
-    let keys = RefusingKeyStore(keys, false);
+    let keys = FlakyKeyStore::new(keys, Import::Refuse, None);
     smime::import_pkcs12(&store, &keys, a, &p12, PASSWORD, NOW + 1)?;
     assert_eq!(keys.aliases()?, [key_alias(a, &fpr)]);
     let row = store.smime_cert(a, &fpr)?.ok_or("row not restored")?;
@@ -257,16 +309,183 @@ fn a_failed_key_deletion_leaves_no_own_row_and_a_retry_clears_the_key() -> R {
         NOW,
     )?;
     let fpr = oracle_fingerprint("alice")?;
-    let failing = RefusingKeyStore(keys, true);
+    let failing = FlakyKeyStore::new(keys, Import::Refuse, Some(""));
     let got = smime::delete_certificate(&store, &failing, a, &fpr);
     assert!(matches!(got, Err(SmimeError::KeyStore(_))), "{got:?}");
     // The own row is gone (never an own row without its key); the key is left over.
     assert!(store.smime_cert(a, &fpr)?.is_none());
-    let keys = failing.0;
+    let keys = failing.inner;
     assert!(keys.has_key(&key_alias(a, &fpr)));
     // Trying again clears it.
     assert!(!smime::delete_certificate(&store, &keys, a, &fpr)?);
     assert!(keys.aliases()?.is_empty());
+    Ok(())
+}
+
+#[test]
+fn deleting_a_peer_row_also_deletes_a_key_left_under_its_alias() -> R {
+    let dir = tempfile::tempdir()?;
+    let store = open(dir.path())?;
+    let a = store.insert_account(&account("alice@example.org"))?;
+    let keys = TestKeyOps::new();
+    let alice = fixture("alice.der")?;
+    smime::import_pkcs12(
+        &store,
+        &keys,
+        a,
+        &fixture("alice-pbes2-aes.p12")?,
+        PASSWORD,
+        NOW,
+    )?;
+    let fpr = oracle_fingerprint("alice")?;
+    // The own row's deletion leaves the key behind, then a correspondent's mail brings the same
+    // certificate back as a peer's.
+    let failing = FlakyKeyStore::new(keys, Import::Refuse, Some(""));
+    assert!(smime::delete_certificate(&store, &failing, a, &fpr).is_err());
+    let keys = failing.inner;
+    smime::add_peer_certificate(&store, a, &alice, None, NOW + 1)?;
+    assert_eq!(
+        store.smime_cert(a, &fpr)?.ok_or("missing")?.source,
+        SmimeCertSource::Peer
+    );
+    // Deleting the peer row takes the key with it.
+    assert!(smime::delete_certificate(&store, &keys, a, &fpr)?);
+    assert!(keys.aliases()?.is_empty());
+    Ok(())
+}
+
+#[test]
+fn an_account_key_that_fails_to_delete_doesnt_stop_the_others() -> R {
+    let dir = tempfile::tempdir()?;
+    let store = open(dir.path())?;
+    let a = store.insert_account(&account("alice@example.org"))?;
+    let keys = TestKeyOps::new();
+    for p12 in ["alice-pbes2-aes.p12", "carol-p256.p12"] {
+        smime::import_pkcs12(&store, &keys, a, &fixture(p12)?, PASSWORD, NOW)?;
+    }
+    let alice = oracle_fingerprint("alice")?;
+    let carol = oracle_fingerprint("carol")?;
+    // Aliases come back sorted, so Alice's (3B…) is tried before Carol's (41…): her failure must
+    // not stop Carol's deletion.
+    let failing = FlakyKeyStore::new(keys, Import::Refuse, Some(&alice));
+    let got = smime::delete_account_keys(&failing, a);
+    assert!(matches!(got, Err(SmimeError::KeyStore(_))), "{got:?}");
+    assert!(!failing.has_key(&key_alias(a, &carol)));
+    assert_eq!(failing.aliases()?, [key_alias(a, &alice)]);
+    // Once the keystore lets it go, a retry deletes the rest.
+    let keys = failing.inner;
+    assert_eq!(smime::delete_account_keys(&keys, a)?, 1);
+    assert!(keys.aliases()?.is_empty());
+    Ok(())
+}
+
+/// A keystore that, after writing the key, starts `delete_certificate` for the same certificate on
+/// another thread and gives it time to run before the import goes on to store the row.
+struct RacingKeyStore {
+    inner: Arc<TestKeyOps>,
+    db: PathBuf,
+    account: AccountId,
+    deleter: Mutex<Option<std::thread::JoinHandle<Result<bool, String>>>>,
+    finished_during_import: AtomicBool,
+}
+
+impl SmimeKeyOps for RacingKeyStore {
+    fn sign(
+        &self,
+        alias: &str,
+        algorithm: mailcrane_smime::SignatureAlgorithm,
+        digest: &[u8],
+    ) -> Result<Vec<u8>, KeyOpsError> {
+        self.inner.sign(alias, algorithm, digest)
+    }
+    fn decrypt_key_transport(
+        &self,
+        alias: &str,
+        padding: mailcrane_smime::KeyTransport,
+        wrapped: &[u8],
+    ) -> Result<zeroize::Zeroizing<Vec<u8>>, KeyOpsError> {
+        self.inner.decrypt_key_transport(alias, padding, wrapped)
+    }
+    fn has_key(&self, alias: &str) -> bool {
+        self.inner.has_key(alias)
+    }
+}
+
+impl SmimeKeyStore for RacingKeyStore {
+    fn import_private_key(
+        &self,
+        alias: &str,
+        algorithm: KeyAlgorithm,
+        pkcs8: &[u8],
+        chain: &[Vec<u8>],
+    ) -> Result<(), KeyOpsError> {
+        self.inner
+            .import_private_key(alias, algorithm, pkcs8, chain)?;
+        let fingerprint = alias
+            .strip_prefix(&key_alias_prefix(self.account))
+            .unwrap_or_default()
+            .to_owned();
+        let (inner, db, account) = (Arc::clone(&self.inner), self.db.clone(), self.account);
+        let deleter = std::thread::spawn(move || {
+            let store = Store::open(db).map_err(|e| e.to_string())?;
+            smime::delete_certificate(&store, &*inner, account, &fingerprint)
+                .map_err(|e| e.to_string())
+        });
+        let waited = std::time::Instant::now();
+        while !deleter.is_finished() && waited.elapsed() < std::time::Duration::from_millis(500) {
+            std::thread::yield_now();
+        }
+        self.finished_during_import
+            .store(deleter.is_finished(), Ordering::SeqCst);
+        if let Ok(mut slot) = self.deleter.lock() {
+            *slot = Some(deleter);
+        }
+        Ok(())
+    }
+    fn delete_key(&self, alias: &str) -> Result<(), KeyOpsError> {
+        self.inner.delete_key(alias)
+    }
+    fn aliases(&self) -> Result<Vec<String>, KeyOpsError> {
+        self.inner.aliases()
+    }
+}
+
+#[test]
+fn a_delete_during_an_import_waits_and_never_leaves_an_own_row_without_its_key() -> R {
+    let dir = tempfile::tempdir()?;
+    let store = open(dir.path())?;
+    let a = store.insert_account(&account("alice@example.org"))?;
+    let keys = RacingKeyStore {
+        inner: Arc::new(TestKeyOps::new()),
+        db: dir.path().join("m.db"),
+        account: a,
+        deleter: Mutex::new(None),
+        finished_during_import: AtomicBool::new(false),
+    };
+    smime::import_pkcs12(
+        &store,
+        &keys,
+        a,
+        &fixture("alice-pbes2-aes.p12")?,
+        PASSWORD,
+        NOW,
+    )?;
+    assert!(
+        !keys.finished_during_import.load(Ordering::SeqCst),
+        "the delete ran between the keystore write and the row"
+    );
+    let deleter = keys
+        .deleter
+        .lock()
+        .map_err(|_| "poisoned")?
+        .take()
+        .ok_or("no delete started")?;
+    let deleted = deleter.join().map_err(|_| "delete thread panicked")??;
+    // The delete ran after the import, so it found the row and took both.
+    assert!(deleted);
+    let fpr = oracle_fingerprint("alice")?;
+    assert!(store.smime_cert(a, &fpr)?.is_none());
+    assert!(keys.inner.aliases()?.is_empty());
     Ok(())
 }
 

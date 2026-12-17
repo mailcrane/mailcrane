@@ -14,6 +14,8 @@ pub use mailcrane_smime::pkcs12::Pkcs12Error;
 pub use mailcrane_smime::{CertError, CertInfo, KeyOpsError, SmimeKeyOps, SmimeKeyStore};
 pub use mailcrane_store::{SmimeCertRow, SmimeCertSource};
 
+use std::sync::{Mutex, MutexGuard, PoisonError};
+
 use mailcrane_smime::pkcs12::{self, Pkcs12Contents};
 use mailcrane_store::{AccountId, Store, StoreError, MAX_SMIME_CAPABILITIES_BYTES};
 
@@ -55,6 +57,17 @@ pub fn key_alias_prefix(account: AccountId) -> String {
 /// never reused (ADR 0013), so an alias never outlives its account into another's.
 pub fn key_alias(account: AccountId, fingerprint: &str) -> String {
     format!("{}{fingerprint}", key_alias_prefix(account))
+}
+
+/// Held while keystore keys and `own` rows change together (import, add own, delete), so a delete
+/// can't run between an import's keystore write and its row (which would leave an own row without
+/// its key) and an import can't promote a row a delete has just read. One app process changes
+/// them; these calls are rare and short, so one lock for every account is enough.
+static KEY_CHANGES: Mutex<()> = Mutex::new(());
+
+fn key_changes() -> MutexGuard<'static, ()> {
+    // The guarded data is `()`: a panic elsewhere while holding it leaves nothing inconsistent.
+    KEY_CHANGES.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
 fn row_of(
@@ -140,6 +153,7 @@ pub fn add_own_certificate(
     check_account(store, account)?;
     let info = mailcrane_smime::parse_certificate(cert)?;
     check_own(&info)?;
+    let _changes = key_changes();
     if !keys.has_key(&key_alias(account, &info.fingerprint)) {
         return Err(KeyOpsError::AliasMissing.into());
     }
@@ -155,7 +169,8 @@ pub fn add_own_certificate(
 /// The key's PKCS #8 bytes are zeroised before this returns, on errors too; `password` is the
 /// caller's to wipe. A key the keystore already holds under the alias is kept, never overwritten
 /// (re-importing only restores a lost row). If storing the certificate fails, a key this call put
-/// in the keystore is deleted again, so a failed import leaves both as they were.
+/// in the keystore is deleted again, and so is one a failed keystore import may have half-written,
+/// so a failed import leaves both as they were.
 pub fn import_pkcs12(
     store: &Store,
     keystore: &dyn SmimeKeyStore,
@@ -167,6 +182,7 @@ pub fn import_pkcs12(
     check_account(store, account)?;
     let Pkcs12Contents { leaf, chain, key } = pkcs12::parse(p12, password)?;
     check_own(&leaf)?;
+    let _changes = key_changes();
     let alias = key_alias(account, &leaf.fingerprint);
     // A key already under this alias is never replaced: it is the one this certificate was
     // imported with, and a second file's key (which pkcs12::parse may match to the leaf only by
@@ -182,7 +198,12 @@ pub fn import_pkcs12(
     };
     // The key is wiped here (PrivateKeyMaterial zeroises on drop), before anything else runs.
     drop(key);
-    imported?;
+    if let Err(e) = imported {
+        // A platform keystore can fail after writing the key entry (while storing the chain, say).
+        // Best effort: the import error is the one to report.
+        let _ = keystore.delete_key(&alias);
+        return Err(e.into());
+    }
     if let Err(e) = store.add_smime_cert(&row_of(account, &leaf, SmimeCertSource::Own, None, now)) {
         if !had_key {
             // Best effort: the store error is the one to report.
@@ -209,44 +230,50 @@ pub fn certificates_for_address(
     Ok(store.smime_certs_for_address(account, address, now)?)
 }
 
-/// Deletes one of the account's certificates. The row goes first, then, for its own, the keystore
-/// key, so an `own` row is never left without its key. If deleting the key fails, the error is
-/// returned and the key stays without a row: calling this again for the fingerprint deletes it,
-/// and [`delete_account_keys`] does with the account. Returns whether a row was deleted.
+/// Deletes one of the account's certificates and the keystore key under its alias, whatever the
+/// row's source: a key can outlive its own row (a key deletion that failed, then the same
+/// certificate added again as a peer's), and this is how it goes. The row goes first, so an `own`
+/// row is never left without its key. If deleting the key fails, the error is returned and the
+/// key stays without a row: calling this again for the fingerprint deletes it, and
+/// [`delete_account_keys`] does with the account. Returns whether a row was deleted.
 pub fn delete_certificate(
     store: &Store,
     keystore: &dyn SmimeKeyStore,
     account: AccountId,
     fingerprint: &str,
 ) -> Result<bool, SmimeError> {
+    let _changes = key_changes();
     let alias = key_alias(account, fingerprint);
-    let Some(row) = store.smime_cert(account, fingerprint)? else {
-        // No row: clear a key that a failed earlier delete left behind.
-        if keystore.has_key(&alias) {
-            keystore.delete_key(&alias)?;
-        }
-        return Ok(false);
-    };
     let deleted = store.delete_smime_cert(account, fingerprint)?;
-    if row.source == SmimeCertSource::Own {
+    if keystore.has_key(&alias) {
         keystore.delete_key(&alias)?;
     }
     Ok(deleted)
 }
 
 /// Deletes every keystore key of `account` (its rows go with the account by cascade). Call it when
-/// the account is removed. Returns how many keys were deleted.
+/// the account is removed. Every key is tried even when one fails (nothing would list a key left
+/// behind later); then the first failure is returned, otherwise how many keys were deleted.
 pub fn delete_account_keys(
     keystore: &dyn SmimeKeyStore,
     account: AccountId,
 ) -> Result<usize, SmimeError> {
+    let _changes = key_changes();
     let prefix = key_alias_prefix(account);
     let mut n = 0usize;
+    let mut first_error = None;
     for alias in keystore.aliases()? {
         if alias.starts_with(&prefix) {
-            keystore.delete_key(&alias)?;
-            n = n.saturating_add(1);
+            match keystore.delete_key(&alias) {
+                Ok(()) => n = n.saturating_add(1),
+                Err(e) => {
+                    first_error.get_or_insert(e);
+                }
+            }
         }
     }
-    Ok(n)
+    match first_error {
+        Some(e) => Err(e.into()),
+        None => Ok(n),
+    }
 }
