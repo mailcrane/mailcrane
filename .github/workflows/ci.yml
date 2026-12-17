@@ -1866,7 +1866,7 @@ jobs:
           $ErrorActionPreference = 'Stop'
           . (Join-Path $Dir 'gh-call.ps1')
           . (Join-Path $Dir 'review-threads.ps1')
-          $r = Get-UnresolvedThreads $Gh $Repo $Pr 'marked ready'
+          try { $r = Get-UnresolvedThreads $Gh $Repo $Pr 'marked ready' } catch { "unreadable: the review-thread read failed ($($_.Exception.GetType().Name))"; exit 4 }
           if ($r -is [string]) { "unreadable: $r"; exit 2 }
           foreach ($l in @($r)) { "thread: $l" }
           if (@($r).Count -gt 0) { exit 1 }
@@ -1874,8 +1874,10 @@ jobs:
           DRIVER
             thrrc=0
             throut=$(GH_TOKEN="$GH_TOKEN" pwsh -NoProfile -File "$thrdir/driver.ps1" -Gh "${AUTO_READY_GH:-gh}" -Repo "$REPO" -Pr "$PR" -Dir "$thrdir") || thrrc=$?
+            threads=$(printf '%s\n' "$throut" | sed -n 's/^thread: //p')
+            # Exit 1 with no thread line is an uncaught pwsh error, not threads: unreadable.
+            if [ "$thrrc" -eq 1 ] && [ -z "$threads" ]; then thrrc=4; fi
             if [ "$thrrc" -eq 1 ]; then
-              threads=$(printf '%s\n' "$throut" | sed -n 's/^thread: //p')
               echo "Unresolved review threads: stays a draft (#2368)."
               printf '%s\n' "$threads" | sed 's/^/  thread: /'
               marker="<!-- auto-ready:threads $(printf '%s\n' "$threads" | sha256sum | cut -c1-12) -->"

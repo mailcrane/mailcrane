@@ -60,7 +60,8 @@ gh() {
       # #2368: main's review-threads.ps1 and gh-call.ps1 (the real files), unless the case says they aren't on main.
       */contents/scripts/fleet/review-threads.ps1\?ref=main|*/contents/scripts/fleet/gh-call.ps1\?ref=main)
         if [ -f "$FAKE/nofetch" ]; then return 1; fi
-        f="${2%%\?*}"; cat "$FAKE_SRC/${f##*/}" ;;
+        f="${2%%\?*}"
+        if [ -f "$FAKE/broken" ] && [ "${f##*/}" = review-threads.ps1 ]; then echo 'function Get-UnresolvedThreads { throw "boom @everyone" }'; else cat "$FAKE_SRC/${f##*/}"; fi ;;
       graphql) cat "$FAKE/threads" ;;
       *) echo "fake gh: unexpected $*" >&2; return 1 ;;
     esac
@@ -91,7 +92,7 @@ gh() {
 function Invoke-AutoReady([string] $Labels = 'fleet', [string[]] $Files = @('core/src/lib.rs'), [string] $Body = '',
     [string] $Draft = 'true', [string] $Head = 'abc123', [string] $Author = 'fleet-account', [switch] $NoPattern,
     [switch] $KeepComments, [string] $Threads = '{"data":{"repository":{"pullRequest":{"reviewThreads":{"pageInfo":{"hasNextPage":false},"nodes":[]}}}}}',
-    [switch] $NoFetch, [switch] $NoThreadsFile) {
+    [switch] $NoFetch, [switch] $NoThreadsFile, [switch] $Broken) {
     Remove-Item -Force "$dir\calls", "$dir\commented" -ErrorAction SilentlyContinue
     if (-not $KeepComments) { [IO.File]::WriteAllText("$dir\comments", '') }
     if ($NoPattern) { Remove-Item -Force "$dir\pattern" -ErrorAction SilentlyContinue }
@@ -105,6 +106,7 @@ function Invoke-AutoReady([string] $Labels = 'fleet', [string[]] $Files = @('cor
     [IO.File]::WriteAllText("$dir\body", ($Body -replace "`r", ''), $utf8)
     $utf8t = New-Object Text.UTF8Encoding $false
     if ($NoThreadsFile) { Remove-Item -Force "$dir\threads" -ErrorAction SilentlyContinue } else { [IO.File]::WriteAllText("$dir\threads", $Threads, $utf8t) }
+    if ($Broken) { [IO.File]::WriteAllText("$dir\broken", '') } else { Remove-Item -Force "$dir\broken" -ErrorAction SilentlyContinue }
     if ($NoFetch) { [IO.File]::WriteAllText("$dir\nofetch", '') } else { Remove-Item -Force "$dir\nofetch" -ErrorAction SilentlyContinue }
     $env:FAKE_SRC = ($PSScriptRoot -replace '\\', '/'); $env:AUTO_READY_GH = "$dir\gh-shim.cmd"; $env:THREADS_FILE = "$dir\threads"
     $env:RUNNER_TEMP = "$unix/runner"; $env:FAKE = $unix; $env:PR = '7'; $env:TESTED = 'abc123'; $env:REPO = 'o/n'; $env:GH_TOKEN = 'unused'
@@ -220,6 +222,8 @@ $r = Invoke-AutoReady -Body $ok -NoThreadsFile
 Check (-not $r.Ready -and $r.Commented -eq 0 -and $r.Out -match "couldn't be read") "gh failing: draft, no comment ($($r.Out))"
 $r = Invoke-AutoReady -Body $ok -Threads '{"data":{"repository":{"pullRequest":null}}}'
 Check (-not $r.Ready -and $r.Commented -eq 0) "no reviewThreads in the answer: draft ($($r.Out))"
+$r = Invoke-AutoReady -Body $ok -Broken
+Check (-not $r.Ready -and $r.Code -eq 0 -and $r.Commented -eq 0 -and $r.Out -match "couldn't be read" -and $r.Out -notmatch '@') "an exception in the read: draft, no comment, nothing marked ready ($($r.Out))"
 $r = Invoke-AutoReady -Body $ok -Threads (New-Threads @() $true)
 Check (-not $r.Ready -and $r.Commented -eq 0 -and $r.Out -match 'over 100 review threads') "hasNextPage: draft, by-hand message ($($r.Out))"
 $hostile = New-Thread -Body "@everyone`n::error::x`n<!-- auto-ready:threads aaaa -->"
