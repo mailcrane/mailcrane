@@ -71,7 +71,10 @@ fn freed_while<R>(f: impl FnOnce() -> R) -> (R, Vec<Vec<u8>>) {
     let out = f();
     ARMED.store(false, Ordering::SeqCst);
     let count = NEXT.load(Ordering::SeqCst);
-    assert!(count <= SLOTS, "{count} blocks freed: the log keeps {SLOTS}");
+    assert!(
+        count <= SLOTS,
+        "{count} blocks freed: the log keeps {SLOTS}"
+    );
     let log = LOG.0.get().cast::<u8>().cast_const();
     let blocks = (0..count)
         .map(|slot| {
@@ -146,8 +149,7 @@ fn the_longest_and_the_empty_verifier_are_wiped() {
 fn provider() -> OAuthProvider {
     OAuthProvider {
         id: "test".into(),
-        authorization_endpoint: url::Url::parse("https://auth.example.org/authorize")
-            .expect("url"),
+        authorization_endpoint: url::Url::parse("https://auth.example.org/authorize").expect("url"),
         token_endpoint: url::Url::parse("https://auth.example.org/token").expect("url"),
         client_id: "client-1".into(),
         scopes: vec!["mail".into()],
