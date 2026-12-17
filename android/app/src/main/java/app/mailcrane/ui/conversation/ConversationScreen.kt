@@ -1344,7 +1344,7 @@ private fun LoadedMessageBody(
         // The card's own message's account (#2359): in the Unified Inbox each card may be another account's.
         cardEffect(
             effect,
-            accountId = ready?.message?.accountId ?: message.accountId,
+            accountId = cardAccount(ready?.message?.accountId, message.accountId),
             context = context,
             resources = resources,
             notify = { snackbar.showSnackbar(it) },
@@ -1393,6 +1393,13 @@ private fun LoadedMessageBody(
             ),
     )
 }
+
+/**
+ * The account a card's effects act for: the loaded message's own [detailAccount], or the card's [summaryAccount] while
+ * it isn't loaded or when the detail has none (0: its folder is gone, #2370).
+ */
+internal fun cardAccount(detailAccount: Long?, summaryAccount: Long): Long =
+    detailAccount?.takeIf { it > 0 } ?: summaryAccount
 
 /**
  * What a conversation card does with its message's [effect] (#1383): what the full reader does, for each effect a card

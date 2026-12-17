@@ -85,6 +85,15 @@ class ConversationMailLinkTest {
             assertEquals(9L, cardDoes(link, accountId = 9).composed.single().accountId)
         }
 
+    // A loaded message whose folder is gone has account 0: the card's own account stands in (#2370 review).
+    @Test
+    fun aCardFallsBackToItsSummarysAccount() {
+        assertEquals(6L, cardAccount(detailAccount = 6, summaryAccount = 4))
+        assertEquals(4L, cardAccount(detailAccount = 0, summaryAccount = 4))
+        assertEquals(4L, cardAccount(detailAccount = null, summaryAccount = 4))
+        assertEquals(4L, cardAccount(detailAccount = -1, summaryAccount = 4))
+    }
+
     @Test
     fun anUnknownAccountLeavesComposeOnItsDefault() =
         runTest {
