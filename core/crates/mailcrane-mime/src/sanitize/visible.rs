@@ -2127,6 +2127,18 @@ mod tests {
             "position:absolute",
             "clip:rect(0,0,0,0)",
             "transform:scale(0)",
+            // #2401 (same root cause, siblings 4 and 6): these can hide text
+            // too, and colour functions this doesn't read are dropped whole.
+            "-webkit-text-fill-color:#fff",
+            "-webkit-text-stroke:1px #fff",
+            "filter:opacity(0)",
+            "mix-blend-mode:screen",
+            "color:oklch(1 0 0)",
+            "color:lab(100 0 0)",
+            "color:hwb(0 100% 0%)",
+            "color:color-mix(in srgb, white, white)",
+            "color:light-dark(white, white)",
+            "color:color(srgb 1 1 1)",
         ] {
             assert_eq!(
                 super::super::filter_style(declaration, false),
@@ -2199,6 +2211,140 @@ mod tests {
         // A space too narrow to see.
         assert_eq!(visible(&[("span", "word-spacing:-1em")], " "), "");
         assert_eq!(visible(&[("span", "font-size:6px")], " x "), "x");
+    }
+
+    /// #2401: a colour this can't turn into numbers is still a colour a
+    /// browser draws. `currentcolor` as a background is the same frame's
+    /// text colour (CSS Color 4 §6.4); the system colours Canvas, Field and
+    /// the deprecated Window and Background are the page's own background,
+    /// CanvasText, FieldText and WindowText its text (§6.2, §6.3); `none` in
+    /// the modern `rgb()`/`hsl()` layout is 0 (§4.4). Every expected result is
+    /// written by hand from those sections.
+    #[test]
+    fn colour_keywords_hide_text_as_a_browser_draws_them() {
+        let hidden = [
+            "background-color:currentcolor",
+            "background:currentcolor",
+            "background-color:CurrentColor",
+            "color:#fff;background-color:currentcolor",
+            "background-color:currentcolor;color:red",
+            "color:canvas",
+            "color: CANVAS ",
+            "color:Field",
+            "color:window",
+            "color:background",
+            "background-color:canvastext;color:canvastext",
+            "color:fieldtext;background-color:windowtext",
+            "color:hsl(none 0% 100%)",
+            "color:HSL( NONE 0% 100% )",
+            "color:rgb(none none none / none);background-color:#000",
+            "color:rgb(0 none 0);background-color:#000",
+            // Alpha `none` is 0: transparent text.
+            "color:rgb(255 255 255 / none)",
+            "color:accentcolor;background-color:accentcolor",
+            "color:rgb(from white r g b);background-color:rgb(from white r g b)",
+            // Legacy commas: `none` is invalid there (§4.4), a browser drops the
+            // declaration and the earlier white stays.
+            "color:#fff;color:hsl(none,0%,100%)",
+            "color:#fff;color:rgb(none,0,0)",
+            // An own colour that is transparent: hidden by that already.
+            "color:transparent;background:currentcolor",
+        ];
+        let mut wrong = Vec::new();
+        for style in hidden {
+            if visible(&[("span", style)], "x") != "" {
+                wrong.push(format!("shown: {style}"));
+            }
+        }
+        let shown = [
+            // Red on white (§4.4: hue `none` is 0).
+            "color:hsl(none 100% 50%)",
+            // The WebView's palette: can't tell, so shown, as before.
+            "color:accentcolor",
+            "color:accentcolor;background-color:#fff",
+            "color:#000;background-color:highlight",
+            // Black text on the page's own white.
+            "background-color:Canvas",
+            // Documented choice: Canvas is read as the light page's white, so
+            // white on blue is shown. In dark mode a WebView would draw Canvas
+            // dark, still readable on this blue.
+            "color:canvas;background-color:#0057b8",
+            // A later valid colour this can't compute replaces the earlier
+            // white (CSS Color 5 §4, relative colour syntax): black, shown.
+            "color:#fff;color:rgb(from black r g b)",
+            "color:#fff;color:hsl(from black h s l)",
+            // `currentcolor` on `color` inherits (§6.4): black, not the white
+            // declared before it.
+            "color:#fff;color:currentcolor",
+        ];
+        for style in shown {
+            if visible(&[("span", style)], "x") != "x" {
+                wrong.push(format!("hidden: {style}"));
+            }
+        }
+        // Its own colour, whatever the order; a child with another colour shows.
+        let nested: [(&[(&str, &str)], &str); 5] = [
+            (
+                &[("td", "background-color:currentcolor;color:#fff"), ("b", "color:#000")],
+                "x",
+            ),
+            (
+                &[("td", "color:#fff;background-color:currentcolor"), ("b", "")],
+                "",
+            ),
+            // No own colour: the inherited white, so white on white.
+            (&[("div", "color:#fff"), ("td", "background-color:currentcolor")], ""),
+            (
+                &[("div", "color:#fff"), ("td", "background-color:currentcolor"), ("b", "color:#000")],
+                "x",
+            ),
+            // A transparent own colour: the box isn't drawn, so the page shows.
+            (
+                &[("td", "color:transparent;background-color:currentcolor"), ("b", "color:#000")],
+                "x",
+            ),
+        ];
+        for (html, expected) in nested {
+            if visible(html, "x") != expected {
+                wrong.push(format!("{html:?}: expected {expected:?}"));
+            }
+        }
+        assert!(wrong.is_empty(), "{wrong:#?}");
+    }
+
+    /// #2401 (same root cause, sibling 1): `bgcolor` and `<font color>` are
+    /// read by HTML's rules for parsing a legacy colour value (HTML Standard,
+    /// "common microsyntaxes"), not CSS: `ffffff` without `#` is white, and
+    /// any word is some colour.
+    #[test]
+    fn colour_attributes_are_read_as_legacy_colours() {
+        let seen = |html: &[(&str, &str, &str)]| {
+            let mut v = Visibility::default();
+            for (name, attr, value) in html {
+                v.open(name, &[(*attr, (*value).to_owned())]);
+            }
+            let mut out = String::new();
+            v.push_visible("x", &mut out);
+            out
+        };
+        let mut wrong = Vec::new();
+        for (html, expected) in [
+            (&[("font", "color", "ffffff")][..], ""),
+            (&[("font", "color", "FFFFFF")], ""),
+            (&[("font", "color", " #fff ")], ""),
+            (&[("td", "bgcolor", "000000"), ("font", "color", "#000")], ""),
+            // `fff` without `#` is three one-digit parts: #0f0f0f, near black.
+            (&[("td", "bgcolor", "fff"), ("font", "color", "#111")], ""),
+            (&[("td", "bgcolor", "chucknorris"), ("font", "color", "#c00000")], ""),
+            (&[("font", "color", "transparent")], "x"),
+            (&[("font", "color", "")], "x"),
+            (&[("td", "bgcolor", "ffffff"), ("font", "color", "000000")], "x"),
+        ] {
+            if seen(html) != expected {
+                wrong.push(format!("{html:?}: expected {expected:?}"));
+            }
+        }
+        assert!(wrong.is_empty(), "{wrong:#?}");
     }
 
     /// #1123: text pushed past reach right or down by anything that moves it, not only a left
