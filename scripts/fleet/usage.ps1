@@ -30,6 +30,7 @@ param(
 )
 $ErrorActionPreference = 'Stop'
 $inv = [Globalization.CultureInfo]::InvariantCulture
+$script:unparsed = 0
 
 # The pacing step for a week total, a budget (0 = none), and the day of the week (1 = the first day).
 function Get-PacingStep([double] $Total, [double] $Budget, [int] $Day, [double] $Idle = 0.90, [double] $Essential = 0.80, [double] $Slow = 0.60, [int] $SlowLast = 3) {
@@ -64,18 +65,26 @@ function Add-TranscriptUsage([string] $Path, [datetime] $From, [datetime] $To, [
             $when = [datetime]::MinValue
             if (-not [datetime]::TryParse($t.Groups[1].Value, $inv, 'AdjustToUniversal,AssumeUniversal', [ref] $when)) { continue }
             if ($when -lt $From -or $when -ge $To) { continue }
-            try { $rec = $line.TrimStart([char]0xFEFF) | ConvertFrom-Json } catch { continue }
+            try { $rec = $line.TrimStart([char]0xFEFF) | ConvertFrom-Json } catch { $script:unparsed++; continue }
             $msg = $rec.message
             if (-not $msg -or -not $msg.usage -or -not $msg.model) { continue }
-            if ($msg.id) { if ($Seen.ContainsKey("$($msg.id)")) { continue }; $Seen["$($msg.id)"] = $true }
             $model = "$($msg.model)"
             if ($model -notmatch '^[A-Za-z0-9._:\[\]-]{1,60}$') { $model = 'other' }
             $n = foreach ($f in 'input_tokens', 'output_tokens', 'cache_creation_input_tokens', 'cache_read_input_tokens') {
                 $v = $msg.usage.$f
                 if ($null -ne $v -and "$v" -match '^\d{1,12}$') { [double]$v } else { 0 }
             }
+            if (($n | Measure-Object -Sum).Sum -eq 0) { continue }
             $key = '{0}|{1}|{2}' -f $seat, $model, $when.ToString('yyyy-MM-dd', $inv)
             if (-not $Sums.ContainsKey($key)) { $Sums[$key] = [double[]]@(0, 0, 0, 0) }
+            # A message logged twice (a partial record, then the full one) counts once, at its largest figures.
+            $id = if ($msg.id) { "$($msg.id)" } else { $null }
+            if ($id -and $Seen.ContainsKey($id)) {
+                $old = $Seen[$id]
+                for ($i = 0; $i -lt 4; $i++) { if ($n[$i] -gt $old.N[$i]) { $Sums[$old.Key][$i] += $n[$i] - $old.N[$i]; $old.N[$i] = $n[$i] } }
+                continue
+            }
+            if ($id) { $Seen[$id] = [pscustomobject]@{ Key = $key; N = [double[]]@($n) } }
             for ($i = 0; $i -lt 4; $i++) { $Sums[$key][$i] += $n[$i] }
         }
     } finally { $stream.Dispose() }
@@ -87,8 +96,11 @@ $nowUtc = if ($Now) { [datetime]::Parse($Now, $inv, 'AdjustToUniversal,AssumeUni
 $from = if ($WeekStart) { [datetime]::Parse($WeekStart, $inv, 'AdjustToUniversal,AssumeUniversal') }
 else { $d = $nowUtc.Date; $d.AddDays(-(([int]$d.DayOfWeek + 6) % 7)) }
 $to = $from.AddDays(7)
-$day = [int][math]::Floor(($nowUtc - $from).TotalDays) + 1
-if ($WeeklyBudget -le 0 -and $env:MAILCRANE_WEEKLY_TOKEN_BUDGET -match '^\d+(\.\d+)?$') { $WeeklyBudget = [double]$env:MAILCRANE_WEEKLY_TOKEN_BUDGET }
+$day = [math]::Max(1, [math]::Min(7, [int][math]::Floor(($nowUtc - $from).TotalDays) + 1))
+$badBudget = $false
+if ($WeeklyBudget -le 0 -and $env:MAILCRANE_WEEKLY_TOKEN_BUDGET) {
+    if ($env:MAILCRANE_WEEKLY_TOKEN_BUDGET -match '^\d+(\.\d+)?$') { $WeeklyBudget = [double]$env:MAILCRANE_WEEKLY_TOKEN_BUDGET } else { $badBudget = $true }
+}
 
 $files = @()
 if ($SessionRoot -and (Test-Path -LiteralPath $SessionRoot)) {
@@ -107,9 +119,10 @@ foreach ($f in $files) {
 $total = 0.0
 foreach ($v in $sums.Values) { $total += $v[0] + $v[1] + $v[2] + $v[3] }
 $step = Get-PacingStep $total $WeeklyBudget $day $IdleAbove $EssentialAbove $SlowAbove $SlowLastDay
-$stepText = if ($step) { $step } else { 'no budget set: no pacing step' }
+$stepText = if ($step) { $step } elseif ($badBudget) { 'MAILCRANE_WEEKLY_TOKEN_BUDGET is not a plain number: no pacing step' } else { 'no budget set: no pacing step' }
+$skipNote = if ($script:unparsed -gt 0) { ", $($script:unparsed) records unreadable" } else { '' }
 $pct = if ($WeeklyBudget -gt 0) { ', {0:n0}% of budget' -f [math]::Round(100 * $total / $WeeklyBudget, 0) } else { '' }
-$head = 'USAGE: {0:n0} tokens this week (from {1}, day {2}){3}: {4}' -f $total, $from.ToString('yyyy-MM-dd', $inv), $day, $pct, $stepText
+$head = 'USAGE: {0:n0} tokens this week (from {1}, day {2}{5}){3}: {4}' -f $total, $from.ToString('yyyy-MM-dd', $inv), $day, $pct, $stepText, $skipNote
 if ($Summary) { Write-Output $head; exit 0 }
 
 Write-Output $head
@@ -119,5 +132,5 @@ foreach ($k in ($sums.Keys | Sort-Object)) {
     Write-Output ('{0,-9} {1,-28} {2,-10} {3,12:n0} {4,12:n0} {5,14:n0} {6,14:n0}' -f $p[0], $p[1], $p[2], $v[0], $v[1], $v[2], $v[3])
 }
 Write-Output ('week total: {0:n0} tokens' -f $total)
-if (-not $step) { Write-Output 'no budget set: no pacing step' } else { Write-Output "pacing step: $step" }
+if (-not $step) { Write-Output $stepText } else { Write-Output "pacing step: $step" }
 exit 0
