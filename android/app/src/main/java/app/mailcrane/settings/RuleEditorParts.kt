@@ -8,6 +8,8 @@ import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.relocation.BringIntoViewRequester
+import androidx.compose.foundation.relocation.bringIntoViewRequester
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.ExperimentalMaterial3Api
@@ -21,11 +23,13 @@ import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.SideEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
+import androidx.compose.runtime.withFrameNanos
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.focus.FocusRequester
@@ -225,6 +229,17 @@ internal fun ConditionValueField(
     val label = stringResource(if (olderThan) R.string.rules_days else R.string.rules_contains)
     // Shut by a rotation (not saved), and while the field has nothing to offer.
     var open by remember { mutableStateOf(false) }
+    // What's typed can change the page above the field: the first letter brings the "Saved as" line under the name
+    // (#2375). The page then grows over the field, and focus scrolled it above the keyboard only once. So each change
+    // brings the whole field, border included, back into view once the new layout is in.
+    val inView = remember { BringIntoViewRequester() }
+    var focused by remember { mutableStateOf(false) }
+    LaunchedEffect(condition.text) {
+        if (focused) {
+            withFrameNanos {}
+            inView.bringIntoView()
+        }
+    }
     val showing = open && suggestions.isNotEmpty() && !olderThan
     val announce =
         if (showing) {
@@ -265,7 +280,9 @@ internal fun ConditionValueField(
                 Modifier
                     .fillMaxWidth()
                     .then(focusRequester?.let { Modifier.focusRequester(it) } ?: Modifier)
+                    .bringIntoViewRequester(inView)
                     .onFocusChanged { focus ->
+                        focused = focus.isFocused
                         if (focus.isFocused && !olderThan) {
                             open = true
                             onAsk(condition.text)

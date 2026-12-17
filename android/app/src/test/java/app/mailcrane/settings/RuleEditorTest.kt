@@ -20,6 +20,7 @@ import androidx.compose.ui.test.assertIsEnabled
 import androidx.compose.ui.test.assertIsNotEnabled
 import androidx.compose.ui.test.assertIsToggleable
 import androidx.compose.ui.test.getBoundsInRoot
+import androidx.compose.ui.test.getUnclippedBoundsInRoot
 import androidx.compose.ui.test.hasClickAction
 import androidx.compose.ui.test.hasSetTextAction
 import androidx.compose.ui.test.hasText
@@ -366,6 +367,43 @@ class RuleEditorTest {
         compose.assertAboveKeyboard("the name", compose.onNodeWithTag("rule-name"), keyboardTop)
         compose.assertAboveKeyboard("the first value", fields[0], keyboardTop)
         compose.assertAboveKeyboard("the third value", fields[2], keyboardTop)
+    }
+
+    @Test
+    @Config(qualifiers = "w320dp-h640dp")
+    fun theFirstLetterTypedKeepsTheFieldAboveTheKeyboard() {
+        // #2375: the first letter in an empty value brings the "Saved as" line under the name, above the field, so
+        // the page grew over it and the field's bottom slid under the keyboard after it had been scrolled above it.
+        lateinit var view: View
+        var draft by mutableStateOf(
+            RuleDraft(
+                conditions = listOf(ConditionDraft(ConditionKind.SUBJECT, "")),
+                actions = listOf(ActionDraft(ActionKind.FLAG)),
+            ),
+        )
+        compose.setContent {
+            view = LocalView.current
+            CompositionLocalProvider(LocalDensity provides Density(LocalDensity.current.density, 2f)) {
+                MailcraneTheme {
+                    RuleEditor(
+                        draft = draft,
+                        folders = emptyList(),
+                        onChange = { draft = it },
+                        onSave = {},
+                        onCancel = {},
+                    )
+                }
+            }
+        }
+        val keyboardTop = compose.showKeyboard(view)
+        val field = compose.onNodeWithTag("rule-condition-value")
+        compose.assertAboveKeyboard("the empty value", field, keyboardTop)
+        field.performTextInput("s")
+        compose.waitForIdle()
+        // The line the first letter brings is there, so the layout above the field did change.
+        compose.onNodeWithText("Saved as: Subject “s” → Flag", useUnmergedTree = true).assertExists()
+        val bottom = field.getUnclippedBoundsInRoot().bottom
+        assertTrue("the value ends at $bottom after a letter, under the keyboard at $keyboardTop", bottom <= keyboardTop)
     }
 
     @Test
