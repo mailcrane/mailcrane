@@ -1342,7 +1342,14 @@ private fun LoadedMessageBody(
     val composeTo by rememberUpdatedState(onComposeTo)
     CollectPending(viewModel.effects, once = { it.onlyOnce }) { effect ->
         // The card's own message's account (#2359): in the Unified Inbox each card may be another account's.
-        cardEffect(effect, ready?.message?.accountId ?: message.accountId, context, resources, snackbar, composeTo)
+        cardEffect(
+            effect,
+            accountId = ready?.message?.accountId ?: message.accountId,
+            context = context,
+            resources = resources,
+            notify = { snackbar.showSnackbar(it) },
+            composeTo = composeTo,
+        )
     }
     val attachments = rememberAttachmentHandlers(viewModel, snackbar)
     val linkPreview by viewModel.linkPreview.collectAsStateWithLifecycle()
@@ -1389,34 +1396,35 @@ private fun LoadedMessageBody(
 
 /**
  * What a conversation card does with its message's [effect] (#1383): what the full reader does, for each effect a card
- * can send. A mail link opens Compose from [accountId], the card's message's account (#2359).
+ * can send. A mail link opens Compose from [accountId], the card's message's account (#2359). [notify] shows a
+ * notice, the card's snackbar: a plain callback, so the tests write no Compose state outside a composition (#2370).
  */
 internal suspend fun cardEffect(
     effect: MessageEffect,
     accountId: Long?,
     context: Context,
     resources: Resources,
-    snackbar: SnackbarHostState,
+    notify: suspend (String) -> Unit,
     composeTo: (ComposePrefill) -> Unit,
 ) {
     when (effect) {
         // A mail link opens Compose from the message's account, as in the reader (#1341).
         is MessageEffect.OpenLink ->
             followLink(effect.url, accountId, context, composeTo) {
-                snackbar.showSnackbar(resources.getString(R.string.share_link_refused))
+                notify(resources.getString(R.string.share_link_refused))
             }
         is MessageEffect.ActionRefused ->
-            snackbar.showSnackbar(resources.getString(actionRefusalText(effect.reason)))
+            notify(resources.getString(actionRefusalText(effect.reason)))
         is MessageEffect.Unsubscribed ->
-            snackbar.showSnackbar(
+            notify(
                 resources.getString(if (effect.success) R.string.unsubscribe_done else R.string.unsubscribe_failed),
             )
         is MessageEffect.OpenAttachment ->
             if (!openAttachment(context, effect.file, effect.mimeType)) {
-                snackbar.showSnackbar(resources.getString(R.string.attachment_cant_open))
+                notify(resources.getString(R.string.attachment_cant_open))
             }
         MessageEffect.AttachmentCantOpen ->
-            snackbar.showSnackbar(resources.getString(R.string.attachment_cant_open))
+            notify(resources.getString(R.string.attachment_cant_open))
         // Unsubscribe, snooze's wake, share, print (#1407), "Always show images" (#555) and the reader's own
         // actions are the full reader's: nothing here sends them.
         MessageEffect.Close, is MessageEffect.Left, is MessageEffect.ComposeUnsubscribe,

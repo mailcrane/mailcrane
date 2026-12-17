@@ -3,7 +3,6 @@ package app.mailcrane.ui.conversation
 import android.app.Application
 import android.content.Intent
 import android.net.Uri
-import androidx.compose.material3.SnackbarHostState
 import androidx.test.core.app.ApplicationProvider
 import app.mailcrane.R
 import app.mailcrane.ui.compose.ComposePrefill
@@ -42,28 +41,28 @@ class ConversationMailLinkTest {
     private fun TestScope.cardDoes(
         effect: MessageEffect,
         accountId: Long? = 7,
-    ): Outcome = act { composeTo, snackbar -> cardEffect(effect, accountId, app, app.resources, snackbar, composeTo) }
+    ): Outcome = act { composeTo, notify -> cardEffect(effect, accountId, app, app.resources, notify, composeTo) }
 
     private fun TestScope.readerDoes(
         url: String,
         accountId: Long? = 7,
     ): Outcome =
-        act { composeTo, snackbar ->
+        act { composeTo, notify ->
             followLink(url, accountId, app, composeTo) {
-                snackbar.showSnackbar(app.resources.getString(R.string.share_link_refused))
+                notify(app.resources.getString(R.string.share_link_refused))
             }
         }
 
-    private fun TestScope.act(handle: suspend ((ComposePrefill) -> Unit, SnackbarHostState) -> Unit): Outcome {
+    // Notices are collected through a plain callback, not a SnackbarHostState: its state written outside a
+    // composition left a later class's Compose test (SystemBarsTest) waiting for a recomposition that never came.
+    private fun TestScope.act(handle: suspend ((ComposePrefill) -> Unit, suspend (String) -> Unit) -> Unit): Outcome {
         val composed = mutableListOf<ComposePrefill>()
-        val snackbar = SnackbarHostState()
-        val job = launch { handle({ composed += it }, snackbar) }
-        runCurrent()
-        val shown = snackbar.currentSnackbarData
-        shown?.dismiss()
+        val notices = mutableListOf<String>()
+        val job = launch { handle({ composed += it }, { notices += it }) }
         runCurrent()
         assertTrue("the effect finished", job.isCompleted)
-        return Outcome(composed, shown?.visuals?.message, shadowOf(app).nextStartedActivity)
+        assertTrue("at most one notice", notices.size <= 1)
+        return Outcome(composed, notices.singleOrNull(), shadowOf(app).nextStartedActivity)
     }
 
     @Test
