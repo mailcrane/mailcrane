@@ -520,6 +520,10 @@ class RuleEditorTest {
             it(0f, (start.bottom - keyboardTop + 2.dp).value * density)
         }
         compose.waitForIdle()
+        // The field's top is then above the page's top, so the part of the field on screen before the letter fills
+        // the page: bringing that part back into view (#2394) must not undo the cursor's follow.
+        val fieldTop = field.getUnclippedBoundsInRoot().top
+        assertTrue("the field starts at $fieldTop, below the page's top at $viewportTop", fieldTop <= viewportTop)
         assertTrue("line 1 shows", lineSpan(view, 0).top >= viewportTop)
         assertTrue("line 3 shows", lineSpan(view, 2).bottom <= keyboardTop)
         assertTrue("line 4 is under the keyboard", lineSpan(view, 3).bottom > keyboardTop)
