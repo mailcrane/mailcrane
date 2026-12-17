@@ -231,6 +231,12 @@ async fn a_refresh_racing_removal_keeps_nothing(server: &FakeTokenEndpoint) {
     };
     let (result, ()) = tokio::join!(refreshing, removing);
     assert_eq!(result, Err(OAuthError::ReauthRequired));
+    // The rest of the removal (#1881): once the row is gone it takes a token
+    // a refresh left it, to revoke, and deletes the secrets once more.
+    drop(cache.removal_succeeded(DB, 9));
+    secrets
+        .delete(&SecretKey::oauth_refresh_token(9))
+        .expect("delete");
     assert!(secrets.keys().is_empty(), "no refresh token survives");
     assert_eq!(cache.cached(DB, 9, 10_000), None, "no access token cached");
     assert_eq!(server.grants(), ["authorization_code", "refresh_token"]);
@@ -861,6 +867,12 @@ async fn a_caller_waiting_through_a_removal_keeps_nothing() {
     let (first, waiter) = tokio::join!(first, waiter_and_removal);
     assert_eq!(first, Err(OAuthError::ReauthRequired));
     assert_eq!(waiter, Err(OAuthError::ReauthRequired));
+    // The rest of the removal (#1881): once the row is gone it takes a token
+    // a refresh left it, to revoke, and deletes the secrets once more.
+    drop(cache.removal_succeeded(DB, 9));
+    secrets
+        .delete(&SecretKey::oauth_refresh_token(9))
+        .expect("delete");
     assert!(secrets.keys().is_empty(), "no refresh token survives");
     assert_eq!(cache.cached(DB, 9, 10_000), None);
     assert_eq!(server.grants(), ["authorization_code", "refresh_token"]);
@@ -1310,6 +1322,12 @@ async fn a_cancelled_callers_refresh_keeps_nothing_after_removal() {
     .await
     .expect("not held up");
     assert_eq!(next, Err(OAuthError::ReauthRequired));
+    // The rest of the removal (#1881): once the row is gone it takes a token
+    // a refresh left it, to revoke, and deletes the secrets once more.
+    drop(cache.removal_succeeded(DB, 9));
+    secrets
+        .delete(&SecretKey::oauth_refresh_token(9))
+        .expect("delete");
     assert!(secrets.keys().is_empty(), "no refresh token survives");
     assert_eq!(cache.cached(DB, 9, 10_000), None);
     assert_eq!(server.grants(), ["authorization_code", "refresh_token"]);

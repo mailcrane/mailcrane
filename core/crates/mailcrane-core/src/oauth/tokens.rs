@@ -318,7 +318,12 @@ impl TokenCache {
             // a removal that then fails leaves the account to sign in
             // again (#1623 review; Google doesn't rotate), unless it kept
             // the new one in memory above (#1881).
+            // While the removal is pending the new one stays stored too: the
+            // removal deletes it in its second pass, which comes after it
+            // took the one in memory, and a removal that fails leaves the
+            // account its token across a restart (#1881).
             if tokens.refresh_token.is_some()
+                && !pending
                 && secrets
                     .delete(&SecretKey::oauth_refresh_token(account))
                     .is_err()
@@ -367,7 +372,12 @@ impl TokenCache {
         let key = (scope.to_owned(), account);
         let mut inner = self.lock();
         inner.tokens.remove(&key);
-        inner.removing.insert(key.clone());
+        // A second removal (a double tap) after one that succeeded finds
+        // the row gone: nothing is pending, so a refresh landing now revokes
+        // its own token instead of leaving it for a removal that won't.
+        if !inner.removed.contains(&key) || inner.removing.contains(&key) {
+            inner.removing.insert(key.clone());
+        }
         inner.removed.insert(key);
     }
 

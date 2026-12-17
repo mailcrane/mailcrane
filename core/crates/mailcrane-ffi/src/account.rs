@@ -1605,33 +1605,31 @@ pub(crate) fn remove_account_revoking(
         );
     }
     // Only once the local wipe succeeded: tell the provider (#1508).
-    Ok(revocation.and_then(|(provider, token)| {
-        revoke_later(account_id, provider, late.unwrap_or(token), how)
-    }))
+    Ok(revocation
+        .and_then(|(provider, token)| revoke_later(account_id, provider, late.or(token)?, how)))
 }
 
 /// The provider and refresh token to revoke for `id`: only for a provider
-/// Mailcrane knows that publishes an RFC 7009 endpoint, and only when it
-/// has a refresh token: the one kept in memory if its write failed (#1827),
-/// as the provider may already have taken back the stored one it replaced
-/// (#1872 review), otherwise the stored one. A failed read revokes nothing.
+/// Mailcrane knows that publishes an RFC 7009 endpoint. The token is the one
+/// kept in memory if its write failed (#1827), as the provider may already
+/// have taken back the stored one it replaced (#1872 review), otherwise the
+/// stored one, if any: a refresh landing meanwhile may leave a newer one for
+/// the removal to take when it succeeds (#1881), so the provider is returned
+/// without a token too. A failed provider read revokes nothing.
 fn to_revoke(
     store: &mailcrane_store::Store,
     secrets: &dyn SecretStore,
     id: mailcrane_store::AccountId,
     how: &Revocation,
-) -> Option<(mailcrane_core::oauth::OAuthProvider, Secret)> {
+) -> Option<(mailcrane_core::oauth::OAuthProvider, Option<Secret>)> {
     let stored = store.oauth_provider(id).ok().flatten()?;
     let provider = (how.provider)(&stored).filter(|p| p.revocation_endpoint.is_some())?;
     let unsaved =
         mailcrane_core::oauth::token_cache().unsaved_refresh_token(store.cache_scope(), id.0);
-    let token = match unsaved {
-        Some(token) => token,
-        None => {
-            let key = mailcrane_core::secrets::SecretKey::oauth_refresh_token(id.0);
-            secrets.get(&key).ok().flatten()?
-        }
-    };
+    let token = unsaved.or_else(|| {
+        let key = mailcrane_core::secrets::SecretKey::oauth_refresh_token(id.0);
+        secrets.get(&key).ok().flatten()
+    });
     Some((provider, token))
 }
 

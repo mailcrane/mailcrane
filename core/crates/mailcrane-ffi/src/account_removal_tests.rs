@@ -1079,6 +1079,13 @@ async fn a_refresh_landing_while_removal_is_pending(fail: bool) {
     let removed = removal.await.expect("join");
     if fail {
         assert!(matches!(removed, Err(RemoveAccountFailure::Storage)));
+        // Stored too, not only in memory: it outlives a restart.
+        let stored = secrets
+            .inner
+            .get(&SecretKey::oauth_refresh_token(id))
+            .expect("get")
+            .expect("stored");
+        assert_eq!(stored.expose(), rotated.as_bytes());
         // The account still works, with the token the refresh got.
         token_cache()
             .access_token(secrets.as_ref(), &scope, id, &p, now(), &roots, HANG_GUARD)
@@ -1106,4 +1113,61 @@ async fn a_removal_that_succeeds_revokes_the_token_a_refresh_got_meanwhile() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_removal_that_fails_leaves_the_token_a_refresh_got_meanwhile_working() {
     a_refresh_landing_while_removal_is_pending(true).await;
+}
+
+/// #1881 review: a second removal (a double tap) that got past its check
+/// before the first deleted the row puts its tombstone up after the first
+/// succeeded. A refresh landing then isn't left for that second removal,
+/// which finds the row gone and revokes nothing: it revokes its own token.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_refresh_landing_during_a_second_removal_revokes_its_token() {
+    let server = FakeTokenEndpoint::start().await.expect("server");
+    server.rotate_refresh_tokens();
+    let dir = tempfile::tempdir().expect("tempdir");
+    let secrets = MemorySecretStore::new();
+    let (path, id) = account(&dir, true);
+    let scope = Store::scope_of(&path);
+    token_cache()
+        .save(&secrets, &scope, id, &sign_in(&server).await, 0)
+        .expect("save");
+    let refresh_held = server.hold_next_refresh();
+    let p = provider(&server, true);
+    let roots = [server.root_cert_der().to_vec()];
+    let refreshing =
+        token_cache().access_token(&secrets, &scope, id, &p, now(), &roots, HANG_GUARD);
+    let removing = async {
+        refresh_held.reached().await;
+        // The first removal, whole; its revoke of the token sent is held so
+        // the refresh still gets its answer.
+        let revoke_held = server.hold_next_revoke();
+        let first = remove_account_revoking(&path, &secrets, id, &revocation(&server, true))
+            .expect("removed")
+            .expect("revoking");
+        revoke_held.reached().await;
+        // The second removal's tombstone, as `remove_account_revoking` puts it up.
+        token_cache().remove_account(&scope, id);
+        refresh_held.release();
+        (first, revoke_held)
+    };
+    let (result, (first, revoke_held)) = tokio::join!(refreshing, removing);
+    assert!(result.is_err(), "no token for a removed account");
+    // The second removal then finds the row gone.
+    assert!(token_cache().removal_succeeded(&scope, id).is_none());
+    revoke_held.release();
+    finished(first).await;
+    let deadline = Instant::now() + HANG_GUARD;
+    while !server.live_refresh_tokens().is_empty() && Instant::now() < deadline {
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    let rotated = server
+        .issued_refresh_tokens()
+        .last()
+        .expect("issued")
+        .clone();
+    assert_eq!(server.live_refresh_tokens(), Vec::<String>::new());
+    assert_eq!(
+        server.revoked().iter().filter(|t| **t == rotated).count(),
+        1
+    );
+    assert_gone(&path, &secrets, id);
 }
