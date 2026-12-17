@@ -8,6 +8,8 @@ longer name doesn't count.
 scripts/fleet/merge-feed.test.ps1
 Prints one line per check and exits 0, or 1 when any check failed.
 #>
+. (Join-Path $PSScriptRoot 'git-clean-env.ps1')
+$null = Clear-GitEnv   # a hook's GIT_DIR and friends would send this test's git calls to the real repository (#2392)
 $feed = Join-Path $PSScriptRoot 'merge-feed.ps1'
 $repo = Join-Path ([IO.Path]::GetTempPath()) "merge-feed-test-$PID"
 $issuesFile = Join-Path ([IO.Path]::GetTempPath()) "merge-feed-test-$PID.json"

@@ -7,6 +7,8 @@ replaced in place, never duplicated, CRLF kept; and it refuses on uncommitted tr
 scripts/fleet/reviewed-head.test.ps1
 Prints "ok" and exits 0, or the failed checks and exits 1.
 #>
+. (Join-Path $PSScriptRoot 'git-clean-env.ps1')
+$null = Clear-GitEnv   # a hook's GIT_DIR and friends would send this test's git calls to the real repository (#2392)
 $script = Join-Path $PSScriptRoot 'reviewed-head.ps1'
 $dir = Join-Path ([IO.Path]::GetTempPath()) "reviewed-head-test-$PID"
 New-Item -ItemType Directory -Force $dir | Out-Null

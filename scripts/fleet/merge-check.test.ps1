@@ -11,6 +11,8 @@ change, a dropped commit or onto another PR's branch it's EDITED.
 scripts/fleet/merge-check.test.ps1
 Prints one line per check and exits 0, or 1 when any check failed.
 #>
+. (Join-Path $PSScriptRoot 'git-clean-env.ps1')
+$null = Clear-GitEnv   # a hook's GIT_DIR and friends would send this test's git calls to the real repository (#2392)
 $check = Join-Path $PSScriptRoot 'merge-check.ps1'
 $repo = Join-Path ([IO.Path]::GetTempPath()) "merge-check-test-$PID"
 $failed = 0

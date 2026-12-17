@@ -439,6 +439,13 @@ a step 2") "a blank line in a test's output is kept:`n$($r.Out)"
     $listed = @([regex]::Matches($plan[0].Out, '(?m)^plan: shard \d (\S+) ') | ForEach-Object { $_.Groups[1].Value } | Sort-Object)
     Check (($listed -join '|') -ceq ($onDisk -join '|') -and @($listed | Select-Object -Unique).Count -eq $listed.Count) "the plan covers the folder's test files, each once ($($listed.Count) planned, $($onDisk.Count) on disk)"
     Check ($plan[0].Out -eq $plan[1].Out) "the plan is the same whichever shard asks"
+
+    # #2392: a test started by the runner sees none of git's per-repository variables, whatever the runner's caller had.
+    $d = New-Fakes 'gitenv' @{ 'env.test.ps1' = 'Write-Host "gitdir=[$env:GIT_DIR] index=[$env:GIT_INDEX_FILE] author=[$env:GIT_AUTHOR_DATE]"' + "`nexit 0`n" }
+    $savedEnv = @{ d = $env:GIT_DIR; i = $env:GIT_INDEX_FILE; a = $env:GIT_AUTHOR_DATE }
+    $env:GIT_DIR = 'C:\no\such\.git'; $env:GIT_INDEX_FILE = 'C:\no\such\index'; $env:GIT_AUTHOR_DATE = '2020-01-01T00:00:00Z'
+    try { $r = Invoke-Runner $d 20 } finally { $env:GIT_DIR = $savedEnv.d; $env:GIT_INDEX_FILE = $savedEnv.i; $env:GIT_AUTHOR_DATE = $savedEnv.a }
+    Check ($r.Code -eq 0 -and $r.Out -match 'gitdir=\[\] index=\[\] author=\[2020-01-01T00:00:00Z\]') "a test sees no GIT_DIR or GIT_INDEX_FILE but keeps GIT_AUTHOR_DATE (exit $($r.Code)):`n$($r.Out)"
 } finally {
     Remove-Item -Recurse -Force -LiteralPath $root -ErrorAction SilentlyContinue
 }
