@@ -7,6 +7,7 @@ use serde_json::Value;
 use super::http::{form, post_form};
 use super::pkce::{random_token, CodeVerifier};
 use super::{OAuthError, OAuthProvider};
+use zeroize::Zeroizing;
 
 /// What the app opens in the system browser.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -144,28 +145,22 @@ pub async fn complete(
     if redirect.scheme() != expected.scheme() || redirect.path() != expected.path() {
         return Err(OAuthError::MalformedRedirect);
     }
-    let param = |name: &str| {
-        redirect
-            .query_pairs()
-            .find(|(k, _)| k == name)
-            .map(|(_, v)| v.into_owned())
-    };
+    let query = redirect_query(&redirect);
     // The state is checked first: nothing else in a forged redirect is trusted.
-    match param("state") {
+    match &query.state {
         Some(s) if constant_time_eq(s.as_bytes(), pending.state.as_bytes()) => {}
         _ => return Err(OAuthError::StateMismatch),
     }
-    if param("error").is_some() {
+    if query.error {
         return Err(OAuthError::Denied);
     }
-    // Single-use and bound to the verifier; this copy is wiped (#2239). The
-    // redirect URL and the request body still hold it, as they hold the
-    // verifier: #2398.
-    let code = zeroize::Zeroizing::new(
-        param("code")
-            .filter(|c| !c.is_empty())
-            .ok_or(OAuthError::MalformedRedirect)?,
-    );
+    // Single-use and bound to the verifier; every decoded copy is wiped
+    // (#2239). The redirect URL itself and the request body still hold it,
+    // as the body holds the verifier: #2398.
+    let code = query
+        .code
+        .filter(|c| !c.is_empty())
+        .ok_or(OAuthError::MalformedRedirect)?;
     let body = form(&[
         ("grant_type", "authorization_code"),
         ("code", code.as_str()),
@@ -174,6 +169,44 @@ pub async fn complete(
         ("code_verifier", pending.verifier.as_str()),
     ]);
     token_request(&pending.provider, body, extra_roots, timeout).await
+}
+
+/// The `state` of the redirect a browser handed back, or `None` if it isn't
+/// a URL or has none. The FFI looks a pending sign-in up by it. Walks the
+/// query as [`complete`] does, so a percent-escaped code it passes is wiped
+/// too (#2239).
+pub fn redirect_state(redirect_url: &str) -> Option<String> {
+    let url = url::Url::parse(redirect_url).ok()?;
+    // Not secret once the redirect has come back: a plain copy.
+    redirect_query(&url).state.map(|s| String::clone(&s))
+}
+
+/// What [`complete`] reads from a redirect's query (the first of each).
+struct RedirectQuery {
+    state: Option<Zeroizing<String>>,
+    error: bool,
+    code: Option<Zeroizing<String>>,
+}
+
+/// Walks the query once. Each value is decoded as the walk passes it, a
+/// percent-escaped code into a new buffer, so every decoded value is wiped
+/// when dropped, not only the code that is kept (#2239 review).
+fn redirect_query(url: &url::Url) -> RedirectQuery {
+    let mut query = RedirectQuery {
+        state: None,
+        error: false,
+        code: None,
+    };
+    for (key, value) in url.query_pairs() {
+        let value = Zeroizing::new(value.into_owned());
+        match &*key {
+            "state" if query.state.is_none() => query.state = Some(value),
+            "error" => query.error = true,
+            "code" if query.code.is_none() => query.code = Some(value),
+            _ => {}
+        }
+    }
+    query
 }
 
 /// Gets a new access token with a refresh token (RFC 6749 §6).

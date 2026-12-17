@@ -17,7 +17,7 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::Mutex;
 
 use mailcrane_core::oauth::pkce::{challenge_s256, CodeVerifier};
-use mailcrane_core::oauth::{begin, OAuthProvider};
+use mailcrane_core::oauth::{begin, redirect_state, OAuthProvider};
 
 /// Freed blocks kept per drop, and the bytes kept of each: more than the
 /// longest verifier the RFC allows (128 characters).
@@ -194,4 +194,23 @@ fn a_sign_in_wipes_its_verifier_from_start_to_drop() {
         !freed.iter().any(|b| holds_verifier_for(b, &challenge)),
         "a freed block still holds the sign-in's verifier"
     );
+}
+
+#[test]
+fn reading_a_redirect_wipes_the_decoded_code() {
+    // Google's codes hold a percent-escape (`4%2F0A…`), so each pass over
+    // the query decodes the code into a new buffer, even a pass that is
+    // looking for another parameter (#2239 review).
+    const CODE: &str = "4/secret-code-0123456789-abcdefghijkl";
+    for redirect in [
+        "app.mailcrane:/oauth2redirect?code=4%2Fsecret-code-0123456789-abcdefghijkl&state=s-1",
+        "app.mailcrane:/oauth2redirect?state=s-1&code=4%2Fsecret-code-0123456789-abcdefghijkl",
+    ] {
+        let (state, freed) = freed_while(|| redirect_state(redirect));
+        assert_eq!(state.as_deref(), Some("s-1"));
+        assert!(
+            !freed.iter().any(|b| holds(b, CODE.as_bytes())),
+            "a freed block still holds the decoded code: {redirect}"
+        );
+    }
 }
