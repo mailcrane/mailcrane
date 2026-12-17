@@ -141,13 +141,10 @@ pub async fn complete(
 ) -> Result<Tokens, OAuthError> {
     let expected =
         url::Url::parse(&pending.provider.redirect_uri).map_err(|_| OAuthError::InvalidProvider)?;
-    let query = with_redirect(redirect_url, |redirect| {
-        if redirect.scheme() != expected.scheme() || redirect.path() != expected.path() {
-            return Err(OAuthError::MalformedRedirect);
-        }
-        Ok(redirect_query(redirect))
-    })
-    .ok_or(OAuthError::MalformedRedirect)??;
+    let (redirect, query) = split_redirect(redirect_url).ok_or(OAuthError::MalformedRedirect)?;
+    if redirect.scheme() != expected.scheme() || redirect.path() != expected.path() {
+        return Err(OAuthError::MalformedRedirect);
+    }
     // The state is checked first: nothing else in a forged redirect is trusted.
     match &query.state {
         Some(s) if constant_time_eq(s.as_bytes(), pending.state.as_bytes()) => {}
@@ -156,9 +153,10 @@ pub async fn complete(
     if query.error {
         return Err(OAuthError::Denied);
     }
-    // Single-use and bound to the verifier: the parsed URL and the decoded
-    // copy are wiped (#2239). The caller's `redirect_url` and the request
-    // body still hold it, as the body holds the verifier: #2398.
+    // Single-use and bound to the verifier: the decoded copy is wiped
+    // (#2239). The caller's `redirect_url` and the request body (with the
+    // buffers it outgrows while built) still hold it, as the body holds the
+    // verifier: #2398.
     let code = query
         .code
         .filter(|c| !c.is_empty())
@@ -174,37 +172,27 @@ pub async fn complete(
 }
 
 /// The `state` of the redirect a browser handed back, or `None` if it isn't
-/// a URL or has none. The FFI looks a pending sign-in up by it. Parses and
-/// walks the query as [`complete`] does, so the code it passes is wiped too
+/// a URL or has none. The FFI looks a pending sign-in up by it. Reads the
+/// redirect as [`complete`] does, so the code it passes is wiped too
 /// (#2239).
 pub fn redirect_state(redirect_url: &str) -> Option<String> {
     // Not secret once the redirect has come back: a plain copy.
-    with_redirect(redirect_url, |url| {
-        redirect_query(url).state.map(|s| String::clone(&s))
-    })?
+    let (_, query) = split_redirect(redirect_url)?;
+    query.state.map(|s| String::clone(&s))
 }
 
-/// Parses a redirect, hands it to `read`, and wipes its serialization (the
-/// code included) before freeing it; `None` if it isn't a URL. `Url::parse`
-/// sizes that buffer to the input up front, and only grows it to escape a
-/// character, freeing the outgrown copy unwiped: a redirect that would need
-/// escaping isn't one a provider sends (RFC 3986 §2), so it is refused
-/// before it is parsed.
-fn with_redirect<R>(redirect_url: &str, read: impl FnOnce(&url::Url) -> R) -> Option<R> {
-    if !redirect_url.bytes().all(needs_no_escaping) {
-        return None;
-    }
-    let url = url::Url::parse(redirect_url).ok()?;
-    let out = read(&url);
-    drop(Zeroizing::new(String::from(url)));
-    Some(out)
-}
-
-/// A byte `Url::parse` copies as it is: RFC 3986's unreserved and reserved
-/// characters, and `%` of an escape already made. `'` is left out, which
-/// the URL Standard escapes in a query under a special scheme.
-fn needs_no_escaping(byte: u8) -> bool {
-    byte.is_ascii_alphanumeric() || b"-._~:/?#[]@!$&()*+,;=%".contains(&byte)
+/// Splits a redirect at its query: the part before it, parsed (`None` if
+/// it isn't a URL), and the query, read straight from `redirect_url`. Only
+/// the part before the query, which holds no code, is handed to
+/// `Url::parse`: its serialization is freed unwiped, after growing to
+/// escape any character that needs it.
+fn split_redirect(redirect_url: &str) -> Option<(url::Url, RedirectQuery)> {
+    let before_fragment = redirect_url.split('#').next().unwrap_or("");
+    let (base, query) = before_fragment
+        .split_once('?')
+        .unwrap_or((before_fragment, ""));
+    let url = url::Url::parse(base).ok()?;
+    Some((url, redirect_query(query)))
 }
 
 /// What [`complete`] reads from a redirect's query (the first of each).
@@ -219,13 +207,13 @@ struct RedirectQuery {
 /// It decodes each value itself, into one buffer sized up front that is
 /// wiped when dropped: `query_pairs` would grow its buffer as it decodes
 /// and free copies of the code's prefixes unwiped (#2239 review).
-fn redirect_query(url: &url::Url) -> RedirectQuery {
+fn redirect_query(raw_query: &str) -> RedirectQuery {
     let mut query = RedirectQuery {
         state: None,
         error: false,
         code: None,
     };
-    for pair in url.query().unwrap_or("").split('&') {
+    for pair in raw_query.split('&') {
         if pair.is_empty() {
             continue;
         }

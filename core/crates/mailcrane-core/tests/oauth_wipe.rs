@@ -234,21 +234,18 @@ fn reading_a_redirect_wipes_the_decoded_code() {
 }
 
 #[test]
-fn a_redirect_that_would_need_escaping_is_refused_unparsed() {
-    // `Url::parse` would grow its buffer to escape the space, freeing a
-    // copy of the code unwiped; no provider sends one.
+fn a_redirect_that_needs_escaping_is_read_without_leaving_the_code() {
+    // `Url::parse` grows its buffer to escape a space or a non-ASCII
+    // character, freeing what it has copied so far unwiped: only the part
+    // before the query, which holds no code, may be handed to it.
     for redirect in [
         "app.mailcrane:/oauth2redirect?code=4/secret-code-0123456789 abcd&state=s-1",
         "app.mailcrane:/oauth2redirect?code=4/secret-code-0123456789\u{e9}&state=s-1",
+        "app.mailcrane:/oauth2redirect?code=4/secret-code-0123456789&error_description=a b&state=s-1",
     ] {
         let (state, freed) = freed_while(|| redirect_state(redirect));
-        assert_eq!(state, None, "{redirect}");
-        assert_code_wiped(
-            &freed,
-            "4/secret-code-0123456789",
-            "4/secret-code-0123456789",
-            redirect,
-        );
+        assert_eq!(state.as_deref(), Some("s-1"), "{redirect}");
+        assert_code_wiped(&freed, "4/secret-code-0123456789", "4/secret-code-0123456789", redirect);
     }
 }
 
@@ -292,4 +289,42 @@ fn completing_a_sign_in_wipes_the_code_it_read() {
         escaped,
         &redirect,
     );
+}
+
+#[test]
+fn a_denial_whose_description_holds_any_character_is_still_a_denial() {
+    // RFC 3986 lets `'` stand unescaped in a query; a browser may hand on
+    // a space or non-ASCII as typed. None of them is a forged redirect.
+    let (request, pending) = begin(&provider(), None).expect("begin");
+    let state = request
+        .url
+        .query_pairs()
+        .find(|(k, _)| k == "state")
+        .map(|(_, v)| v.into_owned())
+        .expect("state");
+    for description in [
+        "user+didn't+consent",
+        "a|b^{c}`d\\e",
+        "not now",
+        "pas d\u{e9}j\u{e0}",
+    ] {
+        let redirect = format!(
+            "app.mailcrane:/oauth2redirect?error=access_denied&error_description={description}&state={state}"
+        );
+        assert_eq!(
+            redirect_state(&redirect).as_deref(),
+            Some(state.as_str()),
+            "{redirect}"
+        );
+        let future = std::pin::pin!(complete(&pending, &redirect, &[], Duration::from_secs(1)));
+        match future.poll(&mut Context::from_waker(Waker::noop())) {
+            Poll::Ready(outcome) => {
+                assert!(
+                    matches!(outcome, Err(OAuthError::Denied)),
+                    "{redirect}: {outcome:?}"
+                );
+            }
+            Poll::Pending => panic!("complete waited on something"),
+        }
+    }
 }

@@ -52,7 +52,8 @@ pub fn challenge_s256(verifier: &str) -> String {
 
 /// 32 random bytes from the OS, base64url without padding: 43 URL-safe
 /// characters. Used for verifiers and for `state`; the random bytes and the
-/// encoding are wiped when dropped (#2239), so a verifier leaves no copy.
+/// encoding are wiped when dropped (#2239), so making a verifier leaves
+/// no copy behind. The token request that sends it does: #2398.
 pub(crate) fn random_token() -> Result<Zeroizing<String>, OAuthError> {
     let mut bytes = Zeroizing::new([0u8; 32]);
     getrandom::fill(bytes.as_mut()).map_err(|_| OAuthError::Random)?;
