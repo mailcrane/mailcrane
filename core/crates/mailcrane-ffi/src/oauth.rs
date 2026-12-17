@@ -170,8 +170,9 @@ pub(crate) async fn complete_with(
     redirect_url: String,
     extra_roots: Vec<Vec<u8>>,
 ) -> Result<String, OAuthFailure> {
-    // Holds the code: wiped when dropped (#2239). The buffer uniffi lifted
-    // it from is #2398's.
+    // Holds the code: wiped when dropped (#2239). uniffi lifts a String
+    // argument by taking over its buffer, uncopied, so this is that buffer
+    // (#2398).
     let redirect_url = zeroize::Zeroizing::new(redirect_url);
     crate::worker::on_worker_thread(move || async move {
         // Wipes the decoded code it walks past (#2239 review).

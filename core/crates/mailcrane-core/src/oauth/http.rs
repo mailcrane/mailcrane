@@ -2,10 +2,12 @@
 //! core's own TLS client with platform certificate checks, a size limit and
 //! a timeout. No cookies, no `User-Agent`.
 
+use std::pin::Pin;
+use std::task::{Context, Poll};
 use std::time::Duration;
 
-use http_body_util::{BodyExt, Full, Limited};
-use hyper::body::Bytes;
+use http_body_util::{BodyExt, Limited};
+use hyper::body::{Body, Buf, Frame, SizeHint};
 use hyper::Request;
 use hyper_util::rt::TokioIo;
 use rustls::pki_types::ServerName;
@@ -22,18 +24,94 @@ pub(crate) struct Reply {
     pub body: Vec<u8>,
 }
 
-/// Percent-encodes for `application/x-www-form-urlencoded`.
-pub(crate) fn form(fields: &[(&str, &str)]) -> String {
-    let mut out = url::form_urlencoded::Serializer::new(String::new());
-    for (k, v) in fields {
-        out.append_pair(k, v);
+/// Percent-encodes for `application/x-www-form-urlencoded`, into a buffer
+/// sized up front: the body holds a code, a verifier or a refresh token, so
+/// it is wiped when dropped, and it never grows and leaves a copy behind
+/// (#2398).
+pub(crate) fn form(fields: &[(&str, &str)]) -> zeroize::Zeroizing<Vec<u8>> {
+    let encoded = |s: &str| {
+        url::form_urlencoded::byte_serialize(s.as_bytes())
+            .map(str::len)
+            .sum::<usize>()
+    };
+    let len = fields
+        .iter()
+        .map(|(k, v)| encoded(k) + 1 + encoded(v))
+        .sum::<usize>()
+        + fields.len().saturating_sub(1);
+    let mut out = zeroize::Zeroizing::new(Vec::with_capacity(len));
+    for (i, (k, v)) in fields.iter().enumerate() {
+        if i > 0 {
+            out.push(b'&');
+        }
+        for chunk in url::form_urlencoded::byte_serialize(k.as_bytes()) {
+            out.extend_from_slice(chunk.as_bytes());
+        }
+        out.push(b'=');
+        for chunk in url::form_urlencoded::byte_serialize(v.as_bytes()) {
+            out.extend_from_slice(chunk.as_bytes());
+        }
     }
-    out.finish()
+    debug_assert_eq!(out.len(), len, "sized up front");
+    out
+}
+
+/// A request body sent as one frame from a buffer that is wiped when hyper
+/// drops it (#2398): `Full<Bytes>` would free it as it is. With vectored
+/// writes (tokio-rustls has them) hyper queues the frame and copies none of
+/// it; rustls encrypts what it is handed in a buffer of its own, in place.
+struct WipedBody(Option<WipedBuf>);
+
+impl WipedBody {
+    fn new(bytes: zeroize::Zeroizing<Vec<u8>>) -> Self {
+        // hyper wants no empty data frame.
+        Self((!bytes.is_empty()).then_some(WipedBuf { bytes, at: 0 }))
+    }
+}
+
+struct WipedBuf {
+    bytes: zeroize::Zeroizing<Vec<u8>>,
+    at: usize,
+}
+
+impl Buf for WipedBuf {
+    fn remaining(&self) -> usize {
+        self.bytes.len() - self.at
+    }
+
+    fn chunk(&self) -> &[u8] {
+        &self.bytes[self.at..]
+    }
+
+    fn advance(&mut self, n: usize) {
+        assert!(n <= self.remaining(), "advanced past the end");
+        self.at += n;
+    }
+}
+
+impl Body for WipedBody {
+    type Data = WipedBuf;
+    type Error = std::convert::Infallible;
+
+    fn poll_frame(
+        self: Pin<&mut Self>,
+        _: &mut Context<'_>,
+    ) -> Poll<Option<Result<Frame<WipedBuf>, Self::Error>>> {
+        Poll::Ready(self.get_mut().0.take().map(|b| Ok(Frame::data(b))))
+    }
+
+    fn is_end_stream(&self) -> bool {
+        self.0.is_none()
+    }
+
+    fn size_hint(&self) -> SizeHint {
+        SizeHint::with_exact(self.0.as_ref().map_or(0, |b| b.remaining() as u64))
+    }
 }
 
 pub(crate) async fn post_form(
     url: &url::Url,
-    body: String,
+    body: zeroize::Zeroizing<Vec<u8>>,
     extra_roots: &[Vec<u8>],
     timeout: Duration,
 ) -> Result<Reply, OAuthError> {
@@ -44,7 +122,7 @@ pub(crate) async fn post_form(
 
 async fn post_inner(
     url: &url::Url,
-    body: String,
+    body: zeroize::Zeroizing<Vec<u8>>,
     extra_roots: &[Vec<u8>],
 ) -> Result<Reply, OAuthError> {
     if url.scheme() != "https" {
@@ -88,7 +166,7 @@ async fn post_inner(
             "application/x-www-form-urlencoded",
         )
         .header(hyper::header::ACCEPT, "application/json")
-        .body(Full::new(Bytes::from(body)))
+        .body(WipedBody::new(body))
         .map_err(|_| OAuthError::Network)?;
     let response = sender
         .send_request(request)

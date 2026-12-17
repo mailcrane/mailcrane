@@ -5,9 +5,10 @@
 //! The oracle is a spy allocator that copies each block as it is freed:
 //! after a drop, no freed block may still hold the verifier. Safe code can't
 //! look at memory as it is freed, so the spy is this file's only `unsafe`,
-//! test-only, in its own test binary. Copying a block can read its spare
-//! capacity, which may never have been written; the copy is only searched
-//! for the verifier's bytes, never trusted for anything else.
+//! test-only, in its own test binary. Every block is zeroed when it is
+//! handed out, so copying one at its free reads its spare capacity as
+//! zeroes or as what its owner wrote there, never an earlier owner's bytes;
+//! the copy is only searched, never trusted for anything else.
 
 #![allow(clippy::expect_used)] // test helpers may panic
 
@@ -21,7 +22,9 @@ use std::future::Future;
 use std::task::{Context, Poll, Waker};
 use std::time::Duration;
 
-use mailcrane_core::oauth::{begin, complete, redirect_state, OAuthError, OAuthProvider};
+use mailcrane_core::oauth::{
+    begin, complete, redirect_state, refresh, revoke, OAuthError, OAuthProvider,
+};
 
 /// Freed blocks kept per drop, and the bytes kept of each: the longest
 /// verifier the RFC allows is 128 characters, and a redirect or a URL
@@ -52,7 +55,10 @@ static SERIAL: Mutex<()> = Mutex::new(());
 
 unsafe impl GlobalAlloc for Spy {
     unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
-        System.alloc(layout)
+        // Zeroed, so a block holds only what its owner wrote: never what an
+        // earlier block at the same address held, freed on a thread the spy
+        // doesn't watch (the fake token endpoint's copies of a request).
+        System.alloc_zeroed(layout)
     }
 
     unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
@@ -349,4 +355,155 @@ fn a_denial_whose_description_holds_any_character_is_still_a_denial() {
             Poll::Pending => panic!("complete waited on something"),
         }
     }
+}
+
+/// The fake token endpoint, on a runtime of its own: its tasks run on that
+/// runtime's threads, so what it frees (its own copies of what it was sent)
+/// is never in the log. The request is made on the test's thread, where
+/// hyper's connection task runs too.
+struct Endpoint {
+    server: mailcrane_testkit::FakeTokenEndpoint,
+    _runtime: tokio::runtime::Runtime,
+}
+
+impl Endpoint {
+    fn start() -> Self {
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(1)
+            .enable_all()
+            .build()
+            .expect("runtime");
+        let server = runtime
+            .block_on(mailcrane_testkit::FakeTokenEndpoint::start())
+            .expect("server");
+        Self {
+            server,
+            _runtime: runtime,
+        }
+    }
+
+    fn provider(&self) -> OAuthProvider {
+        OAuthProvider {
+            token_endpoint: url::Url::parse(&self.server.token_url()).expect("url"),
+            revocation_endpoint: url::Url::parse(&self.server.revoke_url()).ok(),
+            ..provider()
+        }
+    }
+
+    fn roots(&self) -> Vec<Vec<u8>> {
+        vec![self.server.root_cert_der().to_vec()]
+    }
+}
+
+/// Runs `future` to its end on the calling thread.
+fn on_this_thread<F: Future>(future: F) -> F::Output {
+    tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .expect("runtime")
+        .block_on(future)
+}
+
+const T: Duration = Duration::from_secs(10);
+
+/// Signs in at `endpoint`: the code's challenge, and the refresh token.
+fn signed_in(endpoint: &Endpoint) -> (String, zeroize::Zeroizing<String>) {
+    let (request, pending) = begin(&endpoint.provider(), None).expect("begin");
+    let challenge = request
+        .url
+        .query_pairs()
+        .find(|(k, _)| k == "code_challenge")
+        .map(|(_, v)| v.into_owned())
+        .expect("challenge");
+    let code = endpoint
+        .server
+        .authorize(&challenge, "app.mailcrane:/oauth2redirect", "client-1");
+    let redirect = format!(
+        "app.mailcrane:/oauth2redirect?code={code}&state={}",
+        request.state
+    );
+    let tokens = on_this_thread(complete(&pending, &redirect, &endpoint.roots(), T))
+        .expect("tokens");
+    let refresh = zeroize::Zeroizing::new(tokens.refresh_token.clone().expect("refresh token"));
+    (challenge, refresh)
+}
+
+fn assert_not_left(freed: &[Vec<u8>], secret: &str, what: &str) {
+    assert!(
+        !freed.iter().any(|b| holds(b, secret.as_bytes())),
+        "a freed block still holds the {what}"
+    );
+}
+
+#[test]
+fn a_refresh_wipes_the_request_body_it_sent() {
+    // #2398: the body holds the refresh token; it is wiped once it has been
+    // sent, and so is every buffer it outgrew while it was built.
+    let endpoint = Endpoint::start();
+    let (_, refresh_token) = signed_in(&endpoint);
+    let roots = endpoint.roots();
+    let provider = endpoint.provider();
+    let (tokens, freed) = freed_while(|| {
+        on_this_thread(refresh(&provider, &refresh_token, &roots, T)).map(drop)
+    });
+    tokens.expect("refreshed");
+    assert_not_left(&freed, &refresh_token, "refresh token");
+    // The spy saw the body go, on this thread: one block its exact size
+    // (it is sized up front), zeroed.
+    let body = url::form_urlencoded::Serializer::new(String::new())
+        .append_pair("grant_type", "refresh_token")
+        .append_pair("refresh_token", &refresh_token)
+        .append_pair("client_id", "client-1")
+        .finish();
+    assert!(
+        freed
+            .iter()
+            .any(|b| b.len() == body.len() && b.iter().all(|&x| x == 0)),
+        "no zeroed block of {} bytes was freed",
+        body.len()
+    );
+}
+
+#[test]
+fn a_revocation_wipes_the_request_body_it_sent() {
+    let endpoint = Endpoint::start();
+    let (_, refresh_token) = signed_in(&endpoint);
+    let roots = endpoint.roots();
+    let provider = endpoint.provider();
+    let (revoked, freed) =
+        freed_while(|| on_this_thread(revoke(&provider, &refresh_token, &roots, T)));
+    revoked.expect("revoked");
+    assert_eq!(endpoint.server.revoked(), [refresh_token.as_str()]);
+    assert_not_left(&freed, &refresh_token, "refresh token");
+}
+
+#[test]
+fn a_code_exchange_wipes_the_request_body_it_sent() {
+    // The body holds the code and the verifier.
+    let endpoint = Endpoint::start();
+    let provider = endpoint.provider();
+    let roots = endpoint.roots();
+    let (request, pending) = begin(&provider, None).expect("begin");
+    let challenge = request
+        .url
+        .query_pairs()
+        .find(|(k, _)| k == "code_challenge")
+        .map(|(_, v)| v.into_owned())
+        .expect("challenge");
+    let code = endpoint
+        .server
+        .authorize(&challenge, "app.mailcrane:/oauth2redirect", "client-1");
+    let redirect = format!(
+        "app.mailcrane:/oauth2redirect?code={code}&state={}",
+        request.state
+    );
+    let (tokens, freed) = freed_while(|| {
+        on_this_thread(complete(&pending, &redirect, &roots, T)).map(drop)
+    });
+    tokens.expect("tokens");
+    assert_not_left(&freed, &code, "code");
+    assert!(
+        !freed.iter().any(|b| holds_verifier_for(b, &challenge)),
+        "a freed block still holds the verifier"
+    );
 }
