@@ -1352,7 +1352,8 @@ if ($ProcessFile -or (-not $Json -and -not $NoBoard -and -not $env:GITHUB_ACTION
             # A child process of this same host, cut off after 90 s so a stuck read of big transcripts can't stall the sweep
             # (not Start-Job: it failed on the CI runner). Its stdout goes to a temp file, which only this row reads.
             $usageFile = Join-Path ([IO.Path]::GetTempPath()) "usage-row-$PID-$([guid]::NewGuid().ToString('N')).txt"
-            $quoted = @($usageArgs | ForEach-Object { '"' + ("$_" -replace '"', '\"') + '"' }) -join ' '
+            # Windows command-line rules (#2380): backslashes before a quote, and a trailing run before the closing quote, are doubled.
+            $quoted = @($usageArgs | ForEach-Object { '"' + (("$_" -replace '(\\*)"', '$1$1\"') -replace '(\\+)$', '$1$1') + '"' }) -join ' '
             $usageProc = Start-Process -FilePath (Get-Process -Id $PID).Path -ArgumentList $quoted -NoNewWindow -PassThru -RedirectStandardOutput $usageFile
             $null = $usageProc.Handle  # read at once: without it ExitCode comes back empty for a -NoNewWindow child
             $usageRes = $null

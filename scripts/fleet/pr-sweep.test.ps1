@@ -800,6 +800,17 @@ try {
     $u3 = & $swp @('-SessionRoot', (Join-Path $offDir 'projects'), '-WeeklyBudget', '1000000000')
     Check ([regex]::Matches($u3, '(?m)^USAGE').Count -eq 1) "the real usage.ps1 on the fixture root gives one USAGE row:`n$u3"
 
+    # #2380: a -SessionRoot ending in a backslash, or holding a space, reaches usage.ps1 unchanged.
+    $echoStub = Join-Path $offDir 'usage-echo.ps1'
+    'param($SessionRoot, [switch]$Summary, $Now, $WeeklyBudget); Write-Output "USAGE: root=[$SessionRoot]"' | Set-Content -LiteralPath $echoStub -Encoding utf8
+    $bsRoot = (Join-Path $offDir 'projects') + '\'
+    $u4 = & $swp @('-SessionRoot', $bsRoot, '-UsageScript', $echoStub)
+    Check ($u4.Contains("USAGE: root=[$bsRoot]")) "a root ending in a backslash arrives intact:`n$u4"
+    $spRoot = Join-Path $offDir 'my projects'
+    New-Item -ItemType Directory -Force $spRoot | Out-Null
+    $u5 = & $swp @('-SessionRoot', $spRoot, '-UsageScript', $echoStub)
+    Check ($u5.Contains("USAGE: root=[$spRoot]")) "a root with a space arrives intact:`n$u5"
+
     # #1234: the default expected seats are lead, dev1, review and qa; the other roles run as sub-agents.
     $sweep = { param($Procs, $Fixture = $offFixture) (& powershell -NoProfile -ExecutionPolicy Bypass -File (Join-Path $PSScriptRoot 'pr-sweep.ps1') -Json $Fixture -Now '2026-11-29T12:00:00Z' -ProcessFile $Procs -SeatStateFile $offState) -join "`n" }
     $fourProcs = Join-Path $offDir 'four.json'
