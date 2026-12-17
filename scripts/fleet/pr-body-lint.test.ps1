@@ -126,10 +126,24 @@ Check ($p.Count -eq 1 -and $p[0] -match 'Reviewed head: aaaaaaa ') 'with two lin
 Check ((Lint ($base + $rh) -Head $head).Count -eq 0) 'without a compare function (-BodyFile) the line is not checked'
 Check ((Lint ($base + $rh -replace "`n", "`r`n") -Head $head -Compare $same).Count -eq 0) 'a CRLF body is read'
 
+# #2365: a leading byte order mark changes no verdict (the same body without it is the oracle).
+$bom = [string][char]0xFEFF
+foreach ($b in @("Closes #10`nOwner: helper`n$review`n", "$review`nCloses #10`n", "Closes #11`n$review`n", "Closes #10`r`n$review`r`n", "Closes #10`nSelf-review: nope`n", "Closes #10`n`n## Notes`nfixes #20`n$review`n", '')) {
+    $plain = (Lint $b @(11)) -join ' | '
+    $marked = (Lint "$bom$b" @(11)) -join ' | '
+    Check ($marked -eq $plain) "a BOM before '$($b -replace "`r?`n", '|')' gives the same problems (plain '$plain', marked '$marked')"
+}
+Check ((Lint "${bom}Closes #10`n$review`n").Count -eq 0) 'a BOM then Closes on line 1 is clean'
+Check ((Lint "${bom}$review`nCloses #10`n").Count -eq 0) 'a BOM then the Self-review line on line 1 is clean'
+$p = Lint "${bom}Closes #11`n$review`n" @(11)
+Check ($p.Count -eq 1 -and $p[0] -match 'Fails-without-fix') 'a BOM hides no missing Fails-without-fix line'
+Check ((Lint $bom).Count -ge 1 -and (Lint "$bom$bom").Count -eq (Lint $bom).Count) 'a body of only BOMs does not throw'
+
 # The script itself: a body file, the exit code and one line per problem.
 $ErrorActionPreference = 'Continue'
 $dir = Join-Path ([IO.Path]::GetTempPath()) "pr-body-lint-test-$PID"
 New-Item -ItemType Directory -Force $dir | Out-Null
+$utf8 = New-Object Text.UTF8Encoding $false
 try {
     $bad = Join-Path $dir 'bad.md'
     [IO.File]::WriteAllText($bad, "Closes #10`nSelf-review: nope`n`n## Notes`nfixes #20`n$selfCheck", (New-Object Text.UTF8Encoding $false))
@@ -139,6 +153,13 @@ try {
     [IO.File]::WriteAllText($good, "Closes #10`n$review`n$selfCheck", (New-Object Text.UTF8Encoding $false))
     $out = @(& powershell.exe -NoProfile -ExecutionPolicy Bypass -File (Join-Path $PSScriptRoot 'pr-body-lint.ps1') -BodyFile $good 2>&1 | ForEach-Object { "$_" })
     Check ($LASTEXITCODE -eq 0 -and "$out" -match 'ok') "-BodyFile clean: exit 0 (got $LASTEXITCODE, $($out -join ' | '))"
+    $marked = Join-Path $dir 'marked.md'
+    [IO.File]::WriteAllText($marked, "Closes #10`n$review`n$selfCheck", (New-Object Text.UTF8Encoding $true))
+    $out = @(& powershell.exe -NoProfile -ExecutionPolicy Bypass -File (Join-Path $PSScriptRoot 'pr-body-lint.ps1') -BodyFile $marked 2>&1 | ForEach-Object { "$_" })
+    Check ($LASTEXITCODE -eq 0 -and "$out" -match 'ok') "-BodyFile saved with a file-level BOM: same result as without (got $LASTEXITCODE, $($out -join ' | '))"
+    [IO.File]::WriteAllText($marked, "$bom$bom" + "Closes #10`n$review`n$selfCheck", $utf8)
+    $out = @(& powershell.exe -NoProfile -ExecutionPolicy Bypass -File (Join-Path $PSScriptRoot 'pr-body-lint.ps1') -BodyFile $marked 2>&1 | ForEach-Object { "$_" })
+    Check ($LASTEXITCODE -eq 0 -and "$out" -match 'ok') "-BodyFile whose text starts with two U+FEFF characters: same result (the strip in the script) (got $LASTEXITCODE, $($out -join ' | '))"
     $out = @(& powershell.exe -NoProfile -ExecutionPolicy Bypass -File (Join-Path $PSScriptRoot 'pr-body-lint.ps1') 2>&1 | ForEach-Object { "$_" })
     Check ($LASTEXITCODE -eq 2 -and "$out" -match '-Pr') "no -Pr or -BodyFile: exit 2 (got $LASTEXITCODE, $($out -join ' | '))"
 } finally {

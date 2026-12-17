@@ -194,7 +194,7 @@ if (-not $clearedAt) {
 
 # Every "Depends on #N" in the body is done (#647): merged PRs and closed issues.
 # Shared with the re-checks after queueing (#2193).
-$depsProblem = Get-DependsProblem $Repo "$($info.body)" $Pr
+$depsProblem = Get-DependsProblem $Repo (Remove-BodyBom "$($info.body)") $Pr
 if ($depsProblem) { Exit-Refused $depsProblem }
 
 # The self-review is recorded (#981, rule 117): #962 was queued and merged while its self-review was still
@@ -204,12 +204,12 @@ if ($depsProblem) { Exit-Refused $depsProblem }
 # one in self-review.pattern, which pr_checks.py and auto-ready read too (#1200).
 # A missing or empty file refuses, as auto-ready does: an empty pattern would match any body (#1223).
 # The rule is Get-SelfReviewProblem (queued-rules.ps1), shared with the re-checks after queueing (#2192).
-$selfReviewProblem = Get-SelfReviewProblem "$($info.body)" $renovate $files ($files.Count -lt 100 -or $filesFull)
+$selfReviewProblem = Get-SelfReviewProblem (Remove-BodyBom "$($info.body)") $renovate $files ($files.Count -lt 100 -or $filesFull)
 if ($selfReviewProblem) { Exit-Refused $selfReviewProblem }
 # It names its issue (#1075): "Closes #n", "Part of #n" with what's left or an item, or "No issue: <reason>"
 # (issue-refs.ps1). Read here, when it's queued, so an edited body counts at once. Renovate's are exempt.
 if (-not $renovate) {
-    $refsProblem = Test-IssueRefs "$($info.body)" $Repo
+    $refsProblem = Test-IssueRefs (Remove-BodyBom "$($info.body)") $Repo
     if ($refsProblem) { Exit-Refused $refsProblem }
     # Every issue the merge will close is named on a Closes line of the body's opening section (#1516):
     # #1507's "it needs its own fix: #1510", in its notes, closed #1510. Closed by GitHub (its

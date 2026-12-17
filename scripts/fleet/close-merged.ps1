@@ -89,7 +89,7 @@ function Update-PartOf($Pr) {
     $fleet = "$env:CLOSE_ISSUE_FLEET_ACCOUNT"
     if (-not $fleet -or "$($Pr.user.login)" -ne $fleet) { return }
     $byIssue = [ordered]@{}
-    foreach ($ref in (Get-PartRefs "$($Pr.body)" $Repo)) {
+    foreach ($ref in (Get-PartRefs (Remove-BodyBom "$($Pr.body)") $Repo)) {
         # A string key: an [ordered] dictionary reads an int key as a position.
         $key = "$($ref.Issue)"
         if (-not $byIssue.Contains($key)) { $byIssue[$key] = @{ Left = @(); Items = @() } }
@@ -150,7 +150,7 @@ function Update-Stacked([int] $Number) {
     # Rule 96: the closing line is the PR author's text; only the fleet account's PRs count.
     $fleet = "$env:CLOSE_ISSUE_FLEET_ACCOUNT"
     if (-not $fleet -or "$($pr.user.login)" -ne $fleet) { Write-Host "$tag isn't the fleet account's PR: skipped (rule 96)."; return 0 }
-    $issues = Get-ClosedIssues "$($pr.body)" $Repo
+    $issues = Get-ClosedIssues (Remove-BodyBom "$($pr.body)") $Repo
     if ($issues.Count -eq 0) { Write-Host "$tag closes no issue."; return 0 }
     $where = "branch ``$base``"
     $owner = ($Repo -split '/')[0]
@@ -192,14 +192,14 @@ foreach ($commit in @($Sha -split '[\s,]+' | Where-Object { $_ })) {
         if (-not $pr -or -not $pr.merged_at -or $done -contains $pr.number) { continue }
         $done += $pr.number
         Update-PartOf $pr
-        $issues = Get-ClosedIssues "$($pr.body)" $Repo
+        $issues = Get-ClosedIssues (Remove-BodyBom "$($pr.body)") $Repo
         if ($issues.Count -eq 0) { Write-Output "close-merged: #$($pr.number) closes no issue."; continue }
         # Only an issue a closing line at the top names (#1650): merge.ps1 checks that when it queues, but a body
         # edited afterwards, or a PR merged by hand, can name one in its notes ("its own fix: #1510").
         # Only the fleet account's PRs, the ones merge.ps1 gates: a person's own PR keeps closing what it names.
         $fleetAcct = "$env:CLOSE_ISSUE_FLEET_ACCOUNT"
         $gated = $fleetAcct -and "$($pr.user.login)" -eq $fleetAcct
-        $named = @((Get-ClosingLineIssues "$($pr.body)" $Repo))
+        $named = @((Get-ClosingLineIssues (Remove-BodyBom "$($pr.body)") $Repo))
         foreach ($n in $issues) {
             if ($gated -and $named -notcontains "#$n") {
                 Write-Output "close-merged: #$($pr.number) | refused: #$n isn't named on a Closes line at the top (#1650)."

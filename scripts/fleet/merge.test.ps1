@@ -182,6 +182,12 @@ try {
     Test-Merge 'no self-review line' (New-Pr -Body "Closes #50`nOwner: mailbot.dev1") 2 "its body has no 'Self-review: done"
     Test-Merge 'the template placeholder' (New-Pr -Body 'Self-review: done (<n> findings, <m> fixed)') 2 "its body has no 'Self-review: done"
     Test-Merge 'self-review recorded' (New-Pr -Body "Closes #50`n  Self-review: done (1 finding, 1 fixed)") 0 'passes every check \(dry run' -Extra @('-DryRun')
+    # #2365: a body that starts with a byte order mark gets the verdict of the same body without it.
+    $bomMark = [string][char]0xFEFF
+    Test-Merge 'BOM, Closes on line 1' (New-Pr -Body "${bomMark}Closes #50`nSelf-review: done (1 finding, 1 fixed)") 0 'passes every check \(dry run' -Extra @('-DryRun')
+    Test-Merge 'BOM, Self-review on line 1' (New-Pr -Body "${bomMark}Self-review: done (1 finding, 1 fixed)`nCloses #50") 0 'passes every check \(dry run' -Extra @('-DryRun')
+    Test-Merge 'BOM and no self-review line' (New-Pr -Body "${bomMark}Closes #50`nOwner: mailbot.dev1") 2 "its body has no 'Self-review: done"
+    Test-Merge 'BOM and no issue named' (New-Pr -RawBody -Body "${bomMark}Tidies.`nSelf-review: done (1 finding, 1 fixed)") 2 'names no issue'
     Test-Merge 'a docs-only PR needs no self-review line' (New-Pr -Body 'Closes #50' -Files @('docs/fleet.md', 'website/content/docs/faq.md', '.claude/agents/mailcrane-dev.md', 'docs/changelog.d/50.internal.md')) 0 'passes every check \(dry run' -Extra @('-DryRun')
     Test-Merge 'top-level .md files count as docs' (New-Pr -Body 'Closes #50' -Files @('README.md', 'docs/changelog.d/50.internal.md')) 0 'passes every check \(dry run' -Extra @('-DryRun')
     Test-Merge 'a line inside an HTML comment' (New-Pr -Body "Closes #50`n<!--`nSelf-review: done (4 findings, 4 fixed)`n-->") 2 "its body has no 'Self-review: done"

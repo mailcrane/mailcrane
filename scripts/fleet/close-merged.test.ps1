@@ -117,6 +117,15 @@ try {
     $out = (& powershell -NoProfile -ExecutionPolicy Bypass -File $script -Sha 2222222) -join "`n"
     Check (-not ($out -match 'refused') -and (Test-Path $calls) -and ((Get-Content $calls) -match 'issues/6')) "a person's PR is not refused:`n$out"
 
+    # #2365: a body that starts with a BOM closes what its first line names, like the same body without it.
+    Write-Pulls '3333333' @(@{ number = 14; merged_at = '2026-11-29T10:00:00Z'; user = @{ login = 'fleet-account' }
+            body = "$([char]0xFEFF)Closes #8`n`n## Notes`nfixes #9" })
+    Remove-Item -LiteralPath $calls -ErrorAction SilentlyContinue
+    $out = (& powershell -NoProfile -ExecutionPolicy Bypass -File $script -Sha 3333333) -join "`n"
+    $lines = if (Test-Path $calls) { @(Get-Content $calls) } else { @() }
+    $closed = @($lines | Where-Object { $_ -match 'issues/(\d+)' } | ForEach-Object { [regex]::Match($_, 'issues/(\d+)').Groups[1].Value })
+    Check (($closed -join ',') -eq '8' -and $out -match "refused: #9 isn't named") "a BOM body closes #8 and refuses #9 like the plain one (got '$($closed -join ',')'):`n$out"
+
     Remove-Item -LiteralPath $calls -ErrorAction SilentlyContinue
     $out = (& powershell -NoProfile -ExecutionPolicy Bypass -File $script -Sha aaaaaaa -DryRun) -join "`n"
     Check (-not (Test-Path $calls) -and $out -match '#50 would close') "a dry run changes nothing:`n$out"
