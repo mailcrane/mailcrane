@@ -26,6 +26,8 @@ struct State {
     codes: HashMap<String, (String, String, String)>,
     /// Refresh tokens that still work.
     refresh_tokens: Vec<String>,
+    /// Every refresh token issued, in order (#1881).
+    issued: Vec<String>,
     /// Hand out a new refresh token on every refresh (rotation).
     rotate: bool,
     next: u32,
@@ -135,6 +137,18 @@ impl FakeTokenEndpoint {
             .iter()
             .map(|(t, _)| t.clone())
             .collect()
+    }
+
+    /// Every refresh token issued so far, in order: the last is the newest
+    /// (#1881).
+    pub fn issued_refresh_tokens(&self) -> Vec<String> {
+        lock(&self.state).issued.clone()
+    }
+
+    /// The refresh tokens that still work: issued, and neither revoked nor
+    /// replaced by rotation (#1881).
+    pub fn live_refresh_tokens(&self) -> Vec<String> {
+        lock(&self.state).refresh_tokens.clone()
     }
 
     /// The `token_type_hint` of each revocation so far, in order.
@@ -288,6 +302,7 @@ fn answer(state: &Mutex<State>, body: &[u8]) -> (StatusCode, Vec<u8>) {
             let access = s.token("access");
             let refresh = s.token("refresh");
             s.refresh_tokens.push(refresh.clone());
+            s.issued.push(refresh.clone());
             (
                 StatusCode::OK,
                 json!({"access_token": access, "token_type": "Bearer", "expires_in": 3600, "refresh_token": refresh})
@@ -310,6 +325,7 @@ fn answer(state: &Mutex<State>, body: &[u8]) -> (StatusCode, Vec<u8>) {
                 let new = s.token("refresh");
                 s.refresh_tokens.retain(|t| t != &old);
                 s.refresh_tokens.push(new.clone());
+                s.issued.push(new.clone());
                 reply["refresh_token"] = json!(new);
             }
             (StatusCode::OK, reply.to_string().into_bytes())

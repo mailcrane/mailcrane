@@ -6,7 +6,7 @@ use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use super::flow::{refresh, Tokens};
+use super::flow::{refresh, revoke, Tokens};
 use super::{OAuthError, OAuthProvider};
 use crate::secrets::{Secret, SecretError, SecretKey, SecretStore};
 
@@ -205,7 +205,10 @@ impl TokenCache {
         tokens: &Tokens,
         now: i64,
     ) -> Result<AccessToken, OAuthError> {
+        // A sign-in's refresh token dropped for a removed account isn't
+        // revoked: there is no provider here (#2393).
         self.keep(secrets, scope, account, tokens, now, false)
+            .result
     }
 
     /// [`TokenCache::save`] for a sign-in (#1826): waits for a refresh of the
@@ -249,7 +252,7 @@ impl TokenCache {
         tokens: &Tokens,
         now: i64,
         refreshed: bool,
-    ) -> Result<AccessToken, OAuthError> {
+    ) -> Kept {
         let mut unsaved = None;
         if let Some(refresh) = &tokens.refresh_token {
             let put = secrets.put(
@@ -265,7 +268,12 @@ impl TokenCache {
                     );
                     unsaved = Some(zeroize::Zeroizing::new(refresh.clone()));
                 }
-                Err(e) => return Err(storage_error(e)),
+                Err(e) => {
+                    return Kept {
+                        result: Err(storage_error(e)),
+                        dropped: None,
+                    }
+                }
             }
         }
         let lifetime = tokens.expires_in.unwrap_or(DEFAULT_LIFETIME_SECS);
@@ -299,7 +307,18 @@ impl TokenCache {
             {
                 tracing::warn!(account, "couldn't delete a removed account's token");
             }
-            return Err(OAuthError::ReauthRequired);
+            // The provider holds this one live and took back the one sent,
+            // which is what the removal reads: it reads after its
+            // tombstone, which this saw. So the caller revokes this one
+            // (#1881). A removal that read just after this write revokes it
+            // too; the second is a no-op (RFC 7009 §2.2).
+            return Kept {
+                result: Err(OAuthError::ReauthRequired),
+                dropped: tokens
+                    .refresh_token
+                    .as_ref()
+                    .map(|refresh| zeroize::Zeroizing::new(refresh.clone())),
+            };
         }
         // A new refresh token replaces one kept in memory, written or not.
         match unsaved {
@@ -312,7 +331,10 @@ impl TokenCache {
             None => {}
         }
         inner.tokens.insert(key, (token.clone(), expires_at));
-        Ok(token)
+        Kept {
+            result: Ok(token),
+            dropped: None,
+        }
     }
 
     /// The account is being removed (#1508): from now on nothing is kept for
@@ -573,7 +595,13 @@ impl TokenCache {
         // stored one, once.
         for _ in 0..2 {
             match refresh(provider, &sent, extra_roots, timeout).await {
-                Ok(tokens) => return self.keep(secrets, scope, account, &tokens, now, true),
+                Ok(tokens) => {
+                    let kept = self.keep(secrets, scope, account, &tokens, now, true);
+                    if let Some(dropped) = kept.dropped {
+                        revoke_dropped(account, provider, dropped, extra_roots, timeout);
+                    }
+                    return kept.result;
+                }
                 Err(OAuthError::ReauthRequired) => {}
                 Err(e) => return Err(e),
             }
@@ -748,6 +776,58 @@ impl TokenCache {
 
     fn lock(&self) -> std::sync::MutexGuard<'_, Inner> {
         self.inner.lock().unwrap_or_else(|p| p.into_inner())
+    }
+}
+
+/// What [`TokenCache::keep`] did with a sign-in's or refresh's tokens.
+struct Kept {
+    /// The access token kept, or why nothing was.
+    result: Result<AccessToken, OAuthError>,
+    /// A new refresh token dropped because the account was removed while
+    /// it was asked for (#1881): still live at the provider, and nobody else
+    /// knows it.
+    dropped: Option<zeroize::Zeroizing<String>>,
+}
+
+/// Revokes `token`, the rotated refresh token a refresh got for an account
+/// removed meanwhile (#1881), on a thread of its own within `timeout`
+/// (RFC 7009 §2.1), as the removal revokes the stored one: the caller
+/// doesn't wait, and a refresh that outlived its caller (#1816) still
+/// revokes it. Only for a provider that publishes an endpoint. Best effort:
+/// a failure is logged as an error code only, never the token or the
+/// provider's answer.
+fn revoke_dropped(
+    account: i64,
+    provider: &OAuthProvider,
+    token: zeroize::Zeroizing<String>,
+    extra_roots: &[Vec<u8>],
+    timeout: Duration,
+) {
+    if provider.revocation_endpoint.is_none() {
+        return;
+    }
+    let provider = provider.clone();
+    let extra_roots = extra_roots.to_vec();
+    let started = std::thread::Builder::new()
+        .name("mailcrane-revoke".into())
+        .stack_size(REFRESH_STACK_SIZE)
+        .spawn(move || {
+            let Ok(runtime) = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+            else {
+                tracing::info!(account, "rotated refresh token not revoked: no runtime");
+                return;
+            };
+            match runtime.block_on(revoke(&provider, &token, &extra_roots, timeout)) {
+                Ok(()) => tracing::info!(account, "rotated refresh token revoked"),
+                // The variant only: `OAuthError` never carries a token or
+                // server text.
+                Err(e) => tracing::info!(account, error = ?e, "rotated refresh token not revoked"),
+            }
+        });
+    if started.is_err() {
+        tracing::info!(account, "rotated refresh token not revoked: no thread");
     }
 }
 

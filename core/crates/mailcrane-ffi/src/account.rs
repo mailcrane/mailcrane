@@ -1542,8 +1542,6 @@ pub(crate) fn remove_account_revoking(
     {
         return Err(RemoveAccountFailure::NotFound);
     }
-    // Before anything is deleted: what revoking needs (#1508).
-    let revocation = to_revoke(&store, secrets, id, how);
     // While its password is still there: stop the server pushing to this
     // phone for an account it no longer has (M4-27). Best effort; a
     // subscription the server isn't told about expires there.
@@ -1566,6 +1564,13 @@ pub(crate) fn remove_account_revoking(
         }
         RemoveAccountFailure::Storage
     };
+    // After the tombstone, before anything is deleted: what revoking needs
+    // (#1508). A refresh still out when the tombstone went up keeps nothing
+    // and revokes the rotated token it gets itself (#1881); one that kept
+    // its token before it left that token where this reads it. Read before
+    // the tombstone, a refresh finishing in between would rotate the token
+    // read here away and keep the new one live at the provider.
+    let revocation = to_revoke(&store, secrets, id, how);
     if mailcrane_core::secrets::delete_account_secrets(secrets, account_id).is_err() {
         // The account stays, so it may keep tokens again.
         return Err(failed());
