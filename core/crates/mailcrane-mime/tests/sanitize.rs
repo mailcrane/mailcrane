@@ -1084,11 +1084,16 @@ fn link_text_hidden_with_a_colour_keyword_is_not_seen() {
     let sep = mailcrane_mime::LINK_TEXT_PARTS;
     let link = |style: &str| {
         let out = run(
-            &format!("<a href=\"https://example.net/x\" style=\"{style}\">https://example.com/</a>"),
+            &format!(
+                "<a href=\"https://example.net/x\" style=\"{style}\">https://example.com/</a>"
+            ),
             false,
         );
         (
-            out.links.first().map(|l| l.text.clone()).unwrap_or_default(),
+            out.links
+                .first()
+                .map(|l| l.text.clone())
+                .unwrap_or_default(),
             out.html,
         )
     };
@@ -1155,7 +1160,10 @@ fn link_text_hidden_with_a_colour_keyword_is_not_seen() {
         false,
     );
     if out.links.first().map(|l| l.text.clone()) != Some(format!("{sep}https://example.com/")) {
-        wrong.push(format!("font color=ffffff shown: {:?} in {}", out.links, out.html));
+        wrong.push(format!(
+            "font color=ffffff shown: {:?} in {}",
+            out.links, out.html
+        ));
     }
     assert!(wrong.is_empty(), "{wrong:#?}");
 }

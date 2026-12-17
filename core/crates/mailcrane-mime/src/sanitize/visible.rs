@@ -40,7 +40,7 @@
 //! `CAN_HIDE` and `CANT_HIDE` classify every allowed property, and a test
 //! fails if the allow-list gains one that's in neither list.
 
-use super::colour::{parse_colour, Rgba};
+use super::colour::{parse_colour, parse_legacy_colour, Paint, Rgba};
 use super::css_number::{components, is_css_space, saturate, trim_css, Component, Dimension};
 use super::{blank_in_link_text, invisible_in_link_text, split_important};
 
@@ -899,8 +899,12 @@ fn top_and_left_of<T: Clone>(
 struct Frame {
     name: String,
     font: Option<FontSize>,
-    color: Option<Rgba>,
-    background: Option<Rgba>,
+    /// Its own text colour, when it sets one (never [`Paint::Current`]: on
+    /// `color` that inherits, so it is `None`).
+    color: Option<Paint>,
+    /// Its own background colour; [`Paint::Current`] is its text colour,
+    /// resolved in [`Visibility::look`].
+    background: Option<Paint>,
     letter_spacing: Option<Len>,
     word_spacing: Option<Len>,
     text_indent: Option<Len>,
@@ -959,8 +963,17 @@ impl Frame {
         };
         for (attr, value) in attrs {
             match *attr {
-                "bgcolor" => frame.background = parse_colour(value).or(frame.background),
-                "color" if name == "font" => frame.color = parse_colour(value).or(frame.color),
+                // HTML attributes, not CSS (#2401): a legacy colour value.
+                "bgcolor" => {
+                    if let Some(c) = parse_legacy_colour(value) {
+                        frame.background = Some(Paint::Known(c));
+                    }
+                }
+                "color" if name == "font" => {
+                    if let Some(c) = parse_legacy_colour(value) {
+                        frame.color = Some(Paint::Known(c));
+                    }
+                }
                 "size" if name == "font" => frame.font = font_attr_size(value).or(frame.font),
                 // A table the old `align` floats (HTML §15.3.8); a style's
                 // `float` wins over it, as it's read after (#2303 self-review).
@@ -1068,9 +1081,19 @@ impl Frame {
                 self.font =
                     font_global(value).unwrap_or_else(|| font_shorthand_size(value).or(self.font));
             }
-            "color" => self.color = parse_colour(value).or(self.color),
+            // A valid colour replaces the earlier one even when this can't
+            // compute it (#2401); no colour at all is dropped, as a browser
+            // drops the declaration. `currentcolor` on `color` is `inherit`
+            // (CSS Color 4 §6.4).
+            "color" => match parse_colour(value) {
+                Some(Paint::Current) => self.color = None,
+                Some(c) => self.color = Some(c),
+                None => {}
+            },
             "background-color" | "background" => {
-                self.background = parse_colour(value).or(self.background);
+                if let Some(c) = parse_colour(value) {
+                    self.background = Some(c);
+                }
             }
             "letter-spacing" => self.letter_spacing = parse_len(value).or(self.letter_spacing),
             "word-spacing" => self.word_spacing = parse_len(value).or(self.word_spacing),
@@ -1284,6 +1307,14 @@ impl Frame {
     }
 }
 
+/// A colour as [`Visibility::look`] resolves it (#2401): numbers, or one
+/// from the WebView's palette, known only by its text.
+#[derive(Clone, Copy)]
+enum Seen<'a> {
+    Rgba(Rgba),
+    Unpinned(&'a str),
+}
+
 /// How the text at the top of the stack is drawn.
 struct Look {
     /// It can't be seen at all.
@@ -1478,19 +1509,37 @@ impl Visibility {
 
     fn look(&self) -> Look {
         let font_px = self.font_px();
-        let color = self
-            .stack
-            .iter()
-            .rev()
-            .find_map(|f| f.color)
-            .unwrap_or(Rgba::BLACK);
-        let background = self
-            .stack
-            .iter()
-            .rev()
-            .filter_map(|f| f.background)
-            .find(|b| !b.is_transparent())
-            .unwrap_or(Rgba::WHITE);
+        // From the outermost frame in: the text colour each one inherits or
+        // sets, and the nearest background drawn. `currentcolor` as a
+        // background is that same frame's text colour, whatever the order of
+        // its declarations, resolved before the transparency test (#2401).
+        let mut color = Seen::Rgba(Rgba::BLACK);
+        let mut background = Seen::Rgba(Rgba::WHITE);
+        for f in &self.stack {
+            match &f.color {
+                Some(Paint::Known(c)) => color = Seen::Rgba(*c),
+                Some(Paint::Unpinned(c)) => color = Seen::Unpinned(c),
+                Some(Paint::Current) | None => {}
+            }
+            let drawn = match &f.background {
+                Some(Paint::Known(c)) => Seen::Rgba(*c),
+                Some(Paint::Unpinned(c)) => Seen::Unpinned(c),
+                Some(Paint::Current) => color,
+                None => continue,
+            };
+            if !matches!(drawn, Seen::Rgba(c) if c.is_transparent()) {
+                background = drawn;
+            }
+        }
+        // A colour from the WebView's palette is compared only with the same
+        // one; with any other, this can't tell, so the text is seen, as
+        // before #2401.
+        let colour_hides = match (color, background) {
+            (Seen::Rgba(c), _) if c.is_transparent() => true,
+            (Seen::Rgba(c), Seen::Rgba(b)) => c.looks_like(b),
+            (Seen::Unpinned(c), Seen::Unpinned(b)) => c == b,
+            _ => false,
+        };
         let nearest = |get: fn(&Frame) -> Option<Len>| self.stack.iter().rev().find_map(get);
         let letter = nearest(|f| f.letter_spacing);
         let word = nearest(|f| f.word_spacing);
@@ -1528,12 +1577,8 @@ impl Visibility {
                 })
         });
         let collapsed = letter.is_some_and(|l| l.px(font_px) <= -3.0 || l.em(font_px) <= -0.3);
-        let hidden = font_px < TINY_FONT_PX
-            || color.is_transparent()
-            || color.looks_like(background)
-            || collapsed
-            || indent_out
-            || moved_away;
+        let hidden =
+            font_px < TINY_FONT_PX || colour_hides || collapsed || indent_out || moved_away;
         let narrow_space = font_px < NARROW_SPACE_FONT_PX
             || letter.is_some_and(|l| l.px(font_px) < 0.0)
             || word.is_some_and(|w| w.px(font_px) < 0.0)
@@ -2252,7 +2297,7 @@ mod tests {
         ];
         let mut wrong = Vec::new();
         for style in hidden {
-            if visible(&[("span", style)], "x") != "" {
+            if !visible(&[("span", style)], "x").is_empty() {
                 wrong.push(format!("shown: {style}"));
             }
         }
@@ -2285,22 +2330,41 @@ mod tests {
         // Its own colour, whatever the order; a child with another colour shows.
         let nested: [(&[(&str, &str)], &str); 5] = [
             (
-                &[("td", "background-color:currentcolor;color:#fff"), ("b", "color:#000")],
+                &[
+                    ("td", "background-color:currentcolor;color:#fff"),
+                    ("b", "color:#000"),
+                ],
                 "x",
             ),
             (
-                &[("td", "color:#fff;background-color:currentcolor"), ("b", "")],
+                &[
+                    ("td", "color:#fff;background-color:currentcolor"),
+                    ("b", ""),
+                ],
                 "",
             ),
             // No own colour: the inherited white, so white on white.
-            (&[("div", "color:#fff"), ("td", "background-color:currentcolor")], ""),
             (
-                &[("div", "color:#fff"), ("td", "background-color:currentcolor"), ("b", "color:#000")],
+                &[
+                    ("div", "color:#fff"),
+                    ("td", "background-color:currentcolor"),
+                ],
+                "",
+            ),
+            (
+                &[
+                    ("div", "color:#fff"),
+                    ("td", "background-color:currentcolor"),
+                    ("b", "color:#000"),
+                ],
                 "x",
             ),
             // A transparent own colour: the box isn't drawn, so the page shows.
             (
-                &[("td", "color:transparent;background-color:currentcolor"), ("b", "color:#000")],
+                &[
+                    ("td", "color:transparent;background-color:currentcolor"),
+                    ("b", "color:#000"),
+                ],
                 "x",
             ),
         ];
@@ -2332,13 +2396,25 @@ mod tests {
             (&[("font", "color", "ffffff")][..], ""),
             (&[("font", "color", "FFFFFF")], ""),
             (&[("font", "color", " #fff ")], ""),
-            (&[("td", "bgcolor", "000000"), ("font", "color", "#000")], ""),
+            (
+                &[("td", "bgcolor", "000000"), ("font", "color", "#000")],
+                "",
+            ),
             // `fff` without `#` is three one-digit parts: #0f0f0f, near black.
             (&[("td", "bgcolor", "fff"), ("font", "color", "#111")], ""),
-            (&[("td", "bgcolor", "chucknorris"), ("font", "color", "#c00000")], ""),
+            (
+                &[
+                    ("td", "bgcolor", "chucknorris"),
+                    ("font", "color", "#c00000"),
+                ],
+                "",
+            ),
             (&[("font", "color", "transparent")], "x"),
             (&[("font", "color", "")], "x"),
-            (&[("td", "bgcolor", "ffffff"), ("font", "color", "000000")], "x"),
+            (
+                &[("td", "bgcolor", "ffffff"), ("font", "color", "000000")],
+                "x",
+            ),
         ] {
             if seen(html) != expected {
                 wrong.push(format!("{html:?}: expected {expected:?}"));
@@ -2731,10 +2807,7 @@ mod tests {
             &[("p", "border:20000px solid#000")],
             &[("p", "border-left:20000px rgb(0,0,0)solid")],
             &[("p", "border-top:20000px solid canvastext;display:block")],
-            &[(
-                "p",
-                "border-left:20000px solid;border-left:0 solid currentcolor",
-            )],
+            &[("p", "border-left:20000px solid;border-left:0 solid#000")],
             &[(
                 "p",
                 "border-style:none;border-left:20000px currentcolor solid",
@@ -2745,6 +2818,12 @@ mod tests {
             }
         }
         for html in [
+            // `currentcolor` is read as a colour since #2401: a border a
+            // browser takes, whose 0 width replaces the earlier one.
+            &[(
+                "p",
+                "border-left:20000px solid;border-left:0 solid currentcolor",
+            )][..],
             // No style that draws, so no width.
             &[("p", "border-left:20000px currentcolor")][..],
             &[("p", "border-left:20000px none currentcolor")],

@@ -37,34 +37,278 @@ impl Rgba {
     }
 }
 
-/// The colour `value` names, or `None` when it isn't one this knows
-/// (`inherit`, `currentColor`, anything malformed).
-pub(super) fn parse_colour(value: &str) -> Option<Rgba> {
+/// What a valid CSS colour value paints (#2401).
+#[derive(Debug, Clone, PartialEq)]
+pub(super) enum Paint {
+    /// A colour this can compute.
+    Known(Rgba),
+    /// `currentcolor` (CSS Color 4 §6.4): the element's own text colour.
+    Current,
+    /// A valid colour this can't compute: a system colour from the
+    /// WebView's palette, or relative colour syntax. Its lower-cased text,
+    /// so two equal ones can still be compared.
+    Unpinned(String),
+}
+
+/// How deep relative colours may nest (`rgb(from rgb(from ...) ...)`) before
+/// this stops reading them; deeper is read as no colour.
+const MAX_ORIGIN_DEPTH: usize = 4;
+
+/// What the colour `value` paints, or `None` when it is no colour at all
+/// (`inherit`, `url(x)`, anything malformed): a browser drops that
+/// declaration, so the earlier colour stays. A valid colour this can't
+/// compute is [`Paint::Unpinned`], never `None`: it replaces the earlier one.
+pub(super) fn parse_colour(value: &str) -> Option<Paint> {
+    parse_at(value, 0)
+}
+
+fn parse_at(value: &str, depth: usize) -> Option<Paint> {
     let v: String = trim_css(value)
         .chars()
         .map(|c| c.to_ascii_lowercase())
         .collect();
     if let Some(hex) = v.strip_prefix('#') {
-        return parse_hex(hex);
+        return parse_hex(hex).map(Paint::Known);
     }
     if let Some((function, rest)) = v.split_once('(') {
         let args = rest.strip_suffix(')')?;
-        return match function {
-            "rgb" | "rgba" => parse_rgb(args),
-            "hsl" | "hsla" => parse_hsl(args),
-            _ => None,
+        let rgb = match function {
+            "rgb" | "rgba" => true,
+            "hsl" | "hsla" => false,
+            _ => return None,
         };
+        if let Some(rest) = relative(args) {
+            return relative_is_valid(rest, rgb, depth).then(|| Paint::Unpinned(v.clone()));
+        }
+        let a = self::args(args)?;
+        return if rgb { rgb_from(&a) } else { hsl_from(&a) }.map(Paint::Known);
     }
     if v == "transparent" {
-        return Some(Rgba {
+        return Some(Paint::Known(Rgba {
             a: 0.0,
             ..Rgba::BLACK
-        });
+        }));
     }
+    if v == "currentcolor" {
+        return Some(Paint::Current);
+    }
+    if let Some(c) = named(&v) {
+        return Some(Paint::Known(c));
+    }
+    system(&v)
+}
+
+fn named(v: &str) -> Option<Rgba> {
     NAMED
         .iter()
         .find(|(name, _)| *name == v)
         .map(|(_, rgb)| Rgba::opaque(rgb[0], rgb[1], rgb[2]))
+}
+
+/// A system colour (CSS Color 4 §6.2, and the deprecated ones of §6.3).
+/// The page's own pair is read as the defaults the visibility check
+/// assumes: Canvas and Field (and Window and Background, which §6.3 maps
+/// to Canvas) are its white background, CanvasText and FieldText (and
+/// WindowText) its black text. In dark mode both sides swap together, so
+/// text in one on the other is hidden either way. Every other one is the
+/// WebView's palette: [`Paint::Unpinned`].
+fn system(v: &str) -> Option<Paint> {
+    if !SYSTEM.contains(&v) {
+        return None;
+    }
+    Some(match v {
+        "canvas" | "field" | "window" | "background" => Paint::Known(Rgba::WHITE),
+        "canvastext" | "fieldtext" | "windowtext" => Paint::Known(Rgba::BLACK),
+        _ => Paint::Unpinned(v.to_owned()),
+    })
+}
+
+/// The colour an HTML attribute such as `bgcolor` or `<font color>` names,
+/// by the HTML Standard's "rules for parsing a legacy colour value" (#2401):
+/// `None` only when it gives no colour (empty, or `transparent`). Not CSS:
+/// `ffffff` is white without the `#`, and any other text is some colour
+/// (`chucknorris` is `#c00000`). Each step below is the standard's, in its
+/// order. Named colours are the CSS ones; system colours and `currentcolor`
+/// aren't recognised, so they go through the digit steps like any word.
+pub(super) fn parse_legacy_colour(value: &str) -> Option<Rgba> {
+    // Strip leading and trailing ASCII whitespace.
+    let v = value.trim_matches(|c: char| c.is_ascii_whitespace());
+    if v.is_empty() || v.eq_ignore_ascii_case("transparent") {
+        return None;
+    }
+    if let Some(c) = named(&v.to_ascii_lowercase()) {
+        return Some(c);
+    }
+    // `#` and exactly 3 hex digits: each one doubled.
+    if let Some(hex) = v.strip_prefix('#') {
+        if hex.len() == 3 && hex.chars().all(|c| c.is_ascii_hexdigit()) {
+            return parse_hex(hex);
+        }
+    }
+    // A code point above U+FFFF is "00"; then at most 128 code points; a
+    // leading `#` is dropped; anything not a hex digit is 0.
+    let mut digits: Vec<u8> = v
+        .chars()
+        .flat_map(|c| {
+            if u32::from(c) > 0xFFFF {
+                ['0', '0'].into_iter().take(2)
+            } else {
+                [c, c].into_iter().take(1)
+            }
+        })
+        .take(128)
+        .enumerate()
+        .filter(|&(i, c)| !(i == 0 && c == '#'))
+        .map(|(_, c)| {
+            c.to_digit(16)
+                .and_then(|d| u8::try_from(d).ok())
+                .unwrap_or(0)
+        })
+        .collect();
+    // Zeros until the length is a non-zero multiple of 3, then three equal parts.
+    while digits.is_empty() || !digits.len().is_multiple_of(3) {
+        digits.push(0);
+    }
+    let mut len = digits.len() / 3;
+    let mut parts: Vec<&[u8]> = digits.chunks(len).collect();
+    // Longer than 8: keep the last 8 of each.
+    if len > 8 {
+        for p in &mut parts {
+            *p = p.get(len - 8..).unwrap_or_default();
+        }
+        len = 8;
+    }
+    // Drop a leading 0 from every part while all three have one.
+    while len > 2 && parts.iter().all(|p| p.first() == Some(&0)) {
+        for p in &mut parts {
+            *p = p.get(1..).unwrap_or_default();
+        }
+        len -= 1;
+    }
+    // Still longer than 2: the first 2 of each.
+    let value = |p: &[u8]| {
+        p.iter()
+            .take(2)
+            .fold(0_u8, |n, &d| n.saturating_mul(16).saturating_add(d))
+    };
+    let (r, g, b) = (
+        value(parts.first()?),
+        value(parts.get(1)?),
+        value(parts.get(2)?),
+    );
+    Some(Rgba::opaque(r, g, b))
+}
+
+/// The system colours of CSS Color 4 §6.2 and the deprecated ones of §6.3,
+/// lower-case.
+const SYSTEM: &[&str] = &[
+    // §6.2
+    "accentcolor",
+    "accentcolortext",
+    "activetext",
+    "buttonborder",
+    "buttonface",
+    "buttontext",
+    "canvas",
+    "canvastext",
+    "field",
+    "fieldtext",
+    "graytext",
+    "highlight",
+    "highlighttext",
+    "linktext",
+    "mark",
+    "marktext",
+    "selecteditem",
+    "selecteditemtext",
+    "visitedtext",
+    // §6.3
+    "activeborder",
+    "activecaption",
+    "appworkspace",
+    "background",
+    "buttonhighlight",
+    "buttonshadow",
+    "captiontext",
+    "inactiveborder",
+    "inactivecaption",
+    "inactivecaptiontext",
+    "infobackground",
+    "infotext",
+    "menu",
+    "menutext",
+    "scrollbar",
+    "threeddarkshadow",
+    "threedface",
+    "threedhighlight",
+    "threedlightshadow",
+    "threedshadow",
+    "window",
+    "windowframe",
+    "windowtext",
+];
+
+/// The rest of a relative colour's arguments after `from` (CSS Color 5 §4:
+/// `rgb(from white r g b)`), or `None` when `args` isn't one.
+fn relative(args: &str) -> Option<&str> {
+    let rest = trim_css(args).strip_prefix("from")?;
+    rest.starts_with(super::css_number::is_css_space)
+        .then(|| trim_css(rest))
+}
+
+/// Whether a relative colour after `from` is one a browser takes: an
+/// origin colour, then the modern layout with numbers, `none` or the
+/// channel keywords of its function (CSS Color 5 §4.1, §4.2).
+fn relative_is_valid(rest: &str, rgb: bool, depth: usize) -> bool {
+    if depth >= MAX_ORIGIN_DEPTH {
+        return false;
+    }
+    // The origin ends at the first CSS whitespace outside its parentheses.
+    let mut level = 0_usize;
+    let mut end = rest.len();
+    for (i, c) in rest.char_indices() {
+        match c {
+            '(' => level = level.saturating_add(1),
+            ')' => level = level.saturating_sub(1),
+            c if level == 0 && super::css_number::is_css_space(c) => {
+                end = i;
+                break;
+            }
+            _ => {}
+        }
+    }
+    let (Some(origin), Some(channels)) = (rest.get(..end), rest.get(end..)) else {
+        return false;
+    };
+    if parse_at(origin, depth.saturating_add(1)).is_none() {
+        return false;
+    }
+    let keywords: &[&str] = if rgb {
+        &["r", "g", "b", "alpha"]
+    } else {
+        &["h", "s", "l", "alpha"]
+    };
+    // Only the modern layout: no commas.
+    if channels.contains(',') {
+        return false;
+    }
+    let Some(mut a) = args(channels) else {
+        return false;
+    };
+    // Each keyword stands for a number of the origin; 0 is valid in every place.
+    for x in &mut a {
+        if matches!(x, Arg::Ident(k) if keywords.contains(&k.as_str())) {
+            *x = Arg::Num(Dimension {
+                value: 0.0,
+                unit: String::new(),
+            });
+        }
+    }
+    if rgb {
+        rgb_from(&a).is_some()
+    } else {
+        hsl_from(&a).is_some()
+    }
 }
 
 fn parse_hex(hex: &str) -> Option<Rgba> {
@@ -99,38 +343,61 @@ fn parse_hex(hex: &str) -> Option<Rgba> {
     }
 }
 
+/// One argument of a colour function.
+#[derive(Debug, Clone, PartialEq)]
+enum Arg {
+    /// A number, percentage or dimension.
+    Num(Dimension),
+    /// An identifier (lower-case): `none`, or a relative colour's channel
+    /// keyword.
+    Ident(String),
+}
+
 /// The arguments of a colour function, read by the CSS tokenizer (#1095):
 /// commas, CSS whitespace and one `/` before alpha separate them, and so
 /// does nothing at all where a new number starts (`rgb(0-0-0)` is
 /// `rgb(0 -0 -0)`, CSS Syntax §4.3). Every argument must be a number,
-/// percentage or dimension; anything else (`255.`, an identifier such as
-/// `\u{a0}255`) and a browser drops the colour.
+/// percentage or dimension, or in the modern layout an identifier (`none`,
+/// CSS Color 4 §4.4; the caller decides which it takes); anything else
+/// (`255.`, `\u{a0}255`) and a browser drops the colour.
 ///
 /// The separators must form one of the two layouts CSS Color 4 accepts
 /// (#1100 review): the legacy one, a comma between every pair of 3 or 4
 /// arguments and no `/`; or the modern one, no commas, 3 arguments and an
 /// optional `/` before a 4th. `rgb(255,0-0)`, `rgb(0 0, 0)`, `rgb(0,,0,0)`,
 /// `rgb(/0 0 0)`, `rgb(0/0/0)` and `rgb(0 0 0 50%)` are dropped by a browser,
-/// so they're no colour here either.
-fn args(args: &str) -> Option<Vec<Dimension>> {
+/// so they're no colour here either. So is `none` in the legacy layout
+/// (`rgb(none,0,0)`, §4.4).
+fn args(args: &str) -> Option<Vec<Arg>> {
     let parts = components(args, &[',', '/'])?;
     let legacy = parts.iter().any(|c| matches!(c, Component::Delim(',')));
     let mut out = Vec::with_capacity(4);
     let mut expect_value = true;
     let mut slash = false;
     for part in parts {
-        match part {
-            Component::Dimension(d) if expect_value || !legacy => {
-                // Modern: values follow each other; a 4th only after the `/`.
-                if !legacy && !slash && out.len() == 3 {
-                    return None;
+        let value = match part {
+            Component::Dimension(d) => Some(Arg::Num(d)),
+            Component::Ident(i) if !legacy => Some(Arg::Ident(i)),
+            Component::Ident(_) => return None,
+            Component::Delim(c) => {
+                match c {
+                    ',' if legacy && !expect_value => expect_value = true,
+                    '/' if !legacy && !slash && out.len() == 3 => slash = true,
+                    _ => return None,
                 }
-                out.push(d);
-                expect_value = !legacy;
+                None
             }
-            Component::Delim(',') if legacy && !expect_value => expect_value = true,
-            Component::Delim('/') if !legacy && !slash && out.len() == 3 => slash = true,
-            _ => return None,
+        };
+        if let Some(value) = value {
+            if !(expect_value || !legacy) {
+                return None;
+            }
+            // Modern: values follow each other; a 4th only after the `/`.
+            if !legacy && !slash && out.len() == 3 {
+                return None;
+            }
+            out.push(value);
+            expect_value = !legacy;
         }
     }
     let complete = if legacy {
@@ -141,29 +408,38 @@ fn args(args: &str) -> Option<Vec<Dimension>> {
     complete.then_some(out)
 }
 
-fn channel(d: &Dimension) -> Option<f32> {
-    let n = match d.unit.as_str() {
-        "" => d.value,
-        "%" => d.value * 2.55,
-        _ => return None,
-    };
+/// The number an argument gives, with `unit` (lower-case) applied: `none`
+/// is 0 (CSS Color 4 §4.4); any other identifier is no number.
+fn number(a: &Arg, unit: impl Fn(&Dimension) -> Option<f32>) -> Option<f32> {
+    match a {
+        Arg::Num(d) => unit(d),
+        Arg::Ident(i) if i == "none" => Some(0.0),
+        Arg::Ident(_) => None,
+    }
+}
+
+fn channel(a: &Arg) -> Option<f32> {
+    let n = number(a, |d| match d.unit.as_str() {
+        "" => Some(d.value),
+        "%" => Some(d.value * 2.55),
+        _ => None,
+    })?;
     Some(n.clamp(0.0, 255.0))
 }
 
-fn alpha(d: Option<&Dimension>) -> Option<f32> {
-    let Some(d) = d else {
+fn alpha(a: Option<&Arg>) -> Option<f32> {
+    let Some(a) = a else {
         return Some(1.0);
     };
-    let n = match d.unit.as_str() {
-        "" => d.value,
-        "%" => d.value / 100.0,
-        _ => return None,
-    };
+    let n = number(a, |d| match d.unit.as_str() {
+        "" => Some(d.value),
+        "%" => Some(d.value / 100.0),
+        _ => None,
+    })?;
     Some(n.clamp(0.0, 1.0))
 }
 
-fn parse_rgb(a: &str) -> Option<Rgba> {
-    let a = args(a)?;
+fn rgb_from(a: &[Arg]) -> Option<Rgba> {
     if !(3..=4).contains(&a.len()) {
         return None;
     }
@@ -175,22 +451,23 @@ fn parse_rgb(a: &str) -> Option<Rgba> {
     })
 }
 
-fn parse_hsl(a: &str) -> Option<Rgba> {
-    let a = args(a)?;
+fn hsl_from(a: &[Arg]) -> Option<Rgba> {
     if !(3..=4).contains(&a.len()) {
         return None;
     }
-    let hue = a.first()?;
-    let degrees = match hue.unit.as_str() {
-        "" | "deg" => hue.value,
-        "grad" => hue.value * 0.9,
-        "rad" => hue.value.to_degrees(),
-        "turn" => hue.value * 360.0,
-        _ => return None,
-    };
-    let percent = |d: &Dimension| match d.unit.as_str() {
-        "" | "%" => Some((d.value / 100.0).clamp(0.0, 1.0)),
+    let degrees = number(a.first()?, |hue| match hue.unit.as_str() {
+        "" | "deg" => Some(hue.value),
+        "grad" => Some(hue.value * 0.9),
+        "rad" => Some(hue.value.to_degrees()),
+        "turn" => Some(hue.value * 360.0),
         _ => None,
+    })?;
+    let percent = |a: &Arg| {
+        number(a, |d| match d.unit.as_str() {
+            "" | "%" => Some(d.value),
+            _ => None,
+        })
+        .map(|p| (p / 100.0).clamp(0.0, 1.0))
     };
     let s = percent(a.get(1)?)?;
     let l = percent(a.get(2)?)?;
@@ -379,7 +656,7 @@ mod tests {
     /// Unicode space are not part of a number, so a browser drops those.
     #[test]
     fn colour_arguments_follow_the_tokenizer() {
-        assert_eq!(parse_colour("rgb(0-0-0)"), Some(Rgba::BLACK));
+        assert_eq!(known("rgb(0-0-0)"), Some(Rgba::BLACK));
         // A browser drops a mixed or stray separator layout (#1100 review).
         for bad in [
             "rgb(255,0-0)",
@@ -395,30 +672,30 @@ mod tests {
             assert_eq!(parse_colour(bad), None, "{bad}");
         }
         assert_eq!(
-            parse_colour("rgb(0,0,0,0.5)").map(|c| c.a),
+            known("rgb(0,0,0,0.5)").map(|c| c.a),
             Some(0.5),
             "legacy alpha"
         );
         // #1105: a number too large for f32 clamps, as in a browser: white.
-        assert_eq!(parse_colour("rgb(1e39,1e39,1e39)"), Some(Rgba::WHITE));
-        assert_eq!(parse_colour("rgb(-1e39 -1e39 -1e39)"), Some(Rgba::BLACK));
+        assert_eq!(known("rgb(1e39,1e39,1e39)"), Some(Rgba::WHITE));
+        assert_eq!(known("rgb(-1e39 -1e39 -1e39)"), Some(Rgba::BLACK));
         // #1109 review: a huge hue in any unit stays a colour: saturation 0 is grey, here white.
         for hue in ["1e39turn", "1e39rad", "1e39grad", "-1e39deg", "1e39"] {
-            let c = parse_colour(&format!("hsl({hue},0%,100%)")).expect(hue);
+            let c = known(&format!("hsl({hue},0%,100%)")).expect(hue);
             assert!(c.looks_like(Rgba::WHITE), "{hue}: {c:?}");
         }
-        assert_eq!(parse_colour("rgba(255, 255, 255, 1)"), Some(Rgba::WHITE));
-        assert_eq!(parse_colour("hsl(0 0%-0%)"), Some(Rgba::BLACK));
-        assert_eq!(parse_colour("rgb(0\t0\n0)"), Some(Rgba::BLACK));
+        assert_eq!(known("rgba(255, 255, 255, 1)"), Some(Rgba::WHITE));
+        assert_eq!(known("hsl(0 0%-0%)"), Some(Rgba::BLACK));
+        assert_eq!(known("rgb(0\t0\n0)"), Some(Rgba::BLACK));
         assert_eq!(parse_colour("rgb(255.,255.,255.)"), None);
         assert_eq!(parse_colour("rgb(1.,2,3)"), None);
         assert_eq!(parse_colour("rgb(255,\u{a0}255,255)"), None);
         assert_eq!(parse_colour("\u{a0}white"), None);
         assert_eq!(parse_colour("rgb (0,0,0)"), None, "no space before `(`");
-        assert_eq!(parse_colour("rgb(0 0 0 / 50%)").map(|c| c.a), Some(0.5));
+        assert_eq!(known("rgb(0 0 0 / 50%)").map(|c| c.a), Some(0.5));
         assert_eq!(parse_colour("rgb(0px,0,0)"), None);
         assert_eq!(
-            parse_colour("hsl(0.5turn,100%,50%)"),
+            known("hsl(0.5turn,100%,50%)"),
             Some(Rgba::opaque(0, 255, 255))
         );
     }
@@ -435,7 +712,7 @@ mod tests {
             "rgb(100% 100% 100%)",
             "hsl(0 0% 100%)",
         ] {
-            assert_eq!(parse_colour(v), white, "{v}");
+            assert_eq!(known(v), white, "{v}");
         }
         for v in [
             "transparent",
@@ -444,18 +721,262 @@ mod tests {
             "#0000",
             "rgb(0 0 0 / 0%)",
         ] {
-            assert!(parse_colour(v).is_some_and(Rgba::is_transparent), "{v}");
+            assert!(known(v).is_some_and(Rgba::is_transparent), "{v}");
         }
-        let blue = parse_colour("#0057b8");
+        let blue = known("#0057b8");
         assert!(blue.is_some_and(|b| !b.looks_like(Rgba::WHITE)));
-        assert!(parse_colour("#fffffe").is_some_and(|c| c.looks_like(Rgba::WHITE)));
-        let red = parse_colour("hsl(0.5turn 100% 50%)");
+        assert!(known("#fffffe").is_some_and(|c| c.looks_like(Rgba::WHITE)));
+        let red = known("hsl(0.5turn 100% 50%)");
         assert!(
             red.is_some_and(|c| c.looks_like(Rgba::opaque(0, 255, 255))),
             "{red:?}"
         );
-        for v in ["inherit", "currentcolor", "#ggg", "rgb(1,2)", "url(x)", ""] {
+        for v in [
+            "inherit",
+            "#ggg",
+            "rgb(1,2)",
+            "url(x)",
+            "",
+            "foo",
+            "rgb(foo 0 0)",
+        ] {
             assert_eq!(parse_colour(v), None, "{v}");
+        }
+        // #2401: `currentcolor` is the "current" paint (CSS Color 4 §6.4),
+        // in any case and with CSS whitespace around it.
+        for v in ["currentcolor", "CurrentColor", " currentColor\t"] {
+            assert_eq!(parse_colour(v), Some(Paint::Current), "{v}");
+        }
+        assert_eq!(parse_colour("\u{a0}currentcolor"), None);
+    }
+
+    /// The `Rgba` a value names, when it names one this computes.
+    fn known(v: &str) -> Option<Rgba> {
+        match parse_colour(v) {
+            Some(Paint::Known(c)) => Some(c),
+            _ => None,
+        }
+    }
+
+    /// #2401: the system colours, CSS Color 4 §6.2 (19) and the deprecated
+    /// ones of §6.3 (23), written out here by hand from the spec.
+    #[test]
+    fn system_colours_are_the_specs() {
+        let spec_6_2 = [
+            "AccentColor",
+            "AccentColorText",
+            "ActiveText",
+            "ButtonBorder",
+            "ButtonFace",
+            "ButtonText",
+            "Canvas",
+            "CanvasText",
+            "Field",
+            "FieldText",
+            "GrayText",
+            "Highlight",
+            "HighlightText",
+            "LinkText",
+            "Mark",
+            "MarkText",
+            "SelectedItem",
+            "SelectedItemText",
+            "VisitedText",
+        ];
+        let spec_6_3 = [
+            "ActiveBorder",
+            "ActiveCaption",
+            "AppWorkspace",
+            "Background",
+            "ButtonHighlight",
+            "ButtonShadow",
+            "CaptionText",
+            "InactiveBorder",
+            "InactiveCaption",
+            "InactiveCaptionText",
+            "InfoBackground",
+            "InfoText",
+            "Menu",
+            "MenuText",
+            "Scrollbar",
+            "ThreeDDarkShadow",
+            "ThreeDFace",
+            "ThreeDHighlight",
+            "ThreeDLightShadow",
+            "ThreeDShadow",
+            "Window",
+            "WindowFrame",
+            "WindowText",
+        ];
+        let mut expected: Vec<String> = spec_6_2
+            .iter()
+            .chain(&spec_6_3)
+            .map(|s| s.to_ascii_lowercase())
+            .collect();
+        let mut table: Vec<String> = SYSTEM.iter().map(|s| (*s).to_owned()).collect();
+        for name in &table {
+            assert_eq!(*name, name.to_ascii_lowercase(), "lower-case");
+        }
+        expected.sort();
+        table.sort();
+        let before = table.len();
+        table.dedup();
+        assert_eq!(table.len(), before, "no duplicates");
+        assert_eq!(table, expected);
+        // None of them is also a named colour.
+        assert!(SYSTEM.iter().all(|s| named(s).is_none()));
+        // The page's own pair is pinned; the rest are the WebView's palette.
+        for (v, c) in [
+            ("Canvas", Rgba::WHITE),
+            (" CANVAS ", Rgba::WHITE),
+            ("field", Rgba::WHITE),
+            ("window", Rgba::WHITE),
+            ("background", Rgba::WHITE),
+            ("CanvasText", Rgba::BLACK),
+            ("fieldtext", Rgba::BLACK),
+            ("WindowText", Rgba::BLACK),
+        ] {
+            assert_eq!(parse_colour(v), Some(Paint::Known(c)), "{v}");
+        }
+        assert_eq!(
+            parse_colour("AccentColor"),
+            Some(Paint::Unpinned("accentcolor".into()))
+        );
+        assert_eq!(
+            parse_colour("buttonface"),
+            Some(Paint::Unpinned("buttonface".into()))
+        );
+        assert_eq!(
+            parse_colour("\u{a0}canvas"),
+            None,
+            "U+00A0 isn't CSS whitespace"
+        );
+    }
+
+    /// #2401: `none` is 0 in the modern layout only (CSS Color 4 §4.4); the
+    /// legacy one with commas drops it.
+    #[test]
+    fn none_is_zero_in_the_modern_layout() {
+        assert_eq!(known("hsl(none 0% 100%)"), Some(Rgba::WHITE));
+        assert_eq!(known("HSL( NONE 0% 100% )"), Some(Rgba::WHITE));
+        assert_eq!(known("hsl(none 100% 50%)"), Some(Rgba::opaque(255, 0, 0)));
+        let grey = Rgba {
+            r: 127.5,
+            g: 127.5,
+            b: 127.5,
+            a: 1.0,
+        };
+        assert_eq!(known("hsl(0 none 50%)"), Some(grey));
+        assert_eq!(known("rgb(none none none)"), Some(Rgba::BLACK));
+        assert_eq!(
+            known("rgb(255 255 255 / none)"),
+            Some(Rgba {
+                a: 0.0,
+                ..Rgba::WHITE
+            })
+        );
+        assert_eq!(
+            known("rgba(none 0 0 / none)"),
+            Some(Rgba {
+                a: 0.0,
+                ..Rgba::BLACK
+            })
+        );
+        for v in [
+            "hsl(none, 0%, 100%)",
+            "rgb(none, 0, 0)",
+            "rgba(0, 0, 0, none)",
+            "rgb(none 0)",
+            "rgb(auto 0 0)",
+            "rgb(0 0 0 none)",
+        ] {
+            assert_eq!(parse_colour(v), None, "{v}");
+        }
+    }
+
+    /// #2401: relative colour syntax (CSS Color 5 §4) is a valid colour in
+    /// current Chromium that this doesn't compute: unpinned, its text kept.
+    #[test]
+    fn relative_colours_are_unpinned() {
+        for v in [
+            "rgb(from white r g b)",
+            "RGB(from white r g b)",
+            "rgba(from #fff r g b / alpha)",
+            "hsl(from #fff h s l)",
+            "hsl(from white h s 50%)",
+            "rgb(from rgb(0 0 0) r g b)",
+            "rgb(from currentcolor r g b)",
+            "rgb(from canvas none g b)",
+            "rgb(from rgb(from white r g b) r g b)",
+        ] {
+            assert!(
+                matches!(parse_colour(v), Some(Paint::Unpinned(_))),
+                "{v}: {:?}",
+                parse_colour(v)
+            );
+        }
+        assert_eq!(
+            parse_colour(" rgb(from white r g b) "),
+            Some(Paint::Unpinned("rgb(from white r g b)".into()))
+        );
+        // A browser drops these, so the earlier colour stays.
+        for v in [
+            "rgb(from foo r g b)",
+            "rgb(from white h s l)",
+            "hsl(from white r g b)",
+            "rgb(from white r, g, b)",
+            "rgb(from white r g)",
+            "rgb(from white r g b alpha)",
+            "rgb(from white 1px g b)",
+            "rgb(from)",
+            "rgb(from )",
+            "rgb(fromwhite r g b)",
+            "rgb(from rgb(from rgb(from rgb(from rgb(from white r g b) r g b) r g b) r g b) r g b)",
+        ] {
+            assert_eq!(parse_colour(v), None, "{v}");
+        }
+    }
+
+    /// #2401 (same root cause, sibling 1): HTML's rules for parsing a legacy
+    /// colour value, expected results worked by hand from the standard.
+    #[test]
+    fn legacy_colours_follow_the_html_rules() {
+        let opaque = |r, g, b| Some(Rgba::opaque(r, g, b));
+        for (v, c) in [
+            ("white", opaque(255, 255, 255)),
+            (" White ", opaque(255, 255, 255)),
+            ("#fff", opaque(255, 255, 255)),
+            ("#ffffff", opaque(255, 255, 255)),
+            ("ffffff", opaque(255, 255, 255)),
+            ("FFFFFF", opaque(255, 255, 255)),
+            // Three parts of one digit each: `f` is 15.
+            ("fff", opaque(15, 15, 15)),
+            ("chucknorris", opaque(192, 0, 0)),
+            ("#0000ff00", opaque(0, 0xff, 0)),
+            ("#123456789", opaque(0x12, 0x45, 0x78)),
+            // `canvas`: not a named colour to HTML, so digits: `ca00a0`.
+            ("canvas", opaque(0xca, 0x00, 0xa0)),
+            ("currentcolor", opaque(0xc0, 0xe0, 0x00)),
+            ("#", opaque(0, 0, 0)),
+            ("\u{1F600}", opaque(0, 0, 0)),
+        ] {
+            assert_eq!(parse_legacy_colour(v), c, "{v}");
+        }
+        for v in ["", "  ", "transparent", "TRANSPARENT"] {
+            assert_eq!(parse_legacy_colour(v), None, "{v}");
+        }
+        // A long value: at most 128 code points read, no panic.
+        assert!(parse_legacy_colour(&"f".repeat(100_000)).is_some());
+    }
+
+    proptest::proptest! {
+        /// #2401: neither reader panics on any text.
+        #[test]
+        fn colour_readers_never_panic(v in ".{0,64}", f in "(rgb|hsl)\\((from )?[a-z0-9 ,/%#().-]{0,48}\\)") {
+            let _ = parse_colour(&v);
+            let _ = parse_legacy_colour(&v);
+            let _ = parse_colour(&f);
+            let _ = parse_legacy_colour(&f);
         }
     }
 }
