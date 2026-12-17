@@ -164,7 +164,7 @@ else {
         $labels = @($p.labels | ForEach-Object { $_.name })
         if ($bare -eq 'review' -and $p.isDraft) { continue }
         if ($bare -eq 'qa' -and 'needs-qa' -notin $labels) { continue }
-        if ($mineOnly -and "$($p.body)" -notmatch "(?m)^\s*\**Owner:?\**\s*\**$([regex]::Escape($full))(?![\w.-])") { continue }
+        if ($mineOnly -and ("$($p.body)").TrimStart([char]0xFEFF) -notmatch "(?m)^\s*\**Owner:?\**\s*\**$([regex]::Escape($full))(?![\w.-])") { continue }
         $checks = @($p.statusCheckRollup | ForEach-Object {
                 $n = if ($_.name) { $_.name } else { $_.context }
                 $s = if ($_.conclusion) { $_.conclusion } elseif ($_.state) { $_.state } else { $_.status }

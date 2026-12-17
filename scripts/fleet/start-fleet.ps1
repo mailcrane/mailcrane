@@ -391,7 +391,7 @@ function Get-SeatPushEvidence($Data, [string[]] $Owners, [datetime] $Since) {
     $note = { param($at, $pr, $what) if ($at -and (-not $latest.At -or $at -gt $latest.At)) { $latest.At = $at; $latest.Pr = $pr; $latest.What = $what } }
     $byBranch = @{}
     foreach ($pr in $prs) {
-        $mine = "$($pr.body)" -match $OwnerOf -and $Matches[1] -in $Owners
+        $mine = ("$($pr.body)").TrimStart([char]0xFEFF) -match $OwnerOf -and $Matches[1] -in $Owners
         # A branch name can come back (a closed PR, another seat's): it's the seat's if any PR on it is, so
         # an older PR never hides the seat's CI run.
         if ($pr.headRefName) {
