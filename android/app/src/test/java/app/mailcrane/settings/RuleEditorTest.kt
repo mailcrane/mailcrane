@@ -484,7 +484,8 @@ class RuleEditorTest {
     @GraphicsMode(GraphicsMode.Mode.NATIVE)
     fun aLetterThatWrapsOntoAHiddenLineBringsTheCursorIntoView() {
         // #2400: with lines 1 to 3 of a 4-line value on screen and line 4 under the keyboard, a letter typed at the
-        // end of line 3 that wraps put the cursor on line 4, out of sight: the page kept the part that had shown.
+        // end of line 3 that wraps puts the cursor on line 4. The page must follow it there. Compose's text field
+        // brings the cursor into view on each edit, so this passes without code of ours: it guards that behaviour.
         lateinit var view: View
         var draft by mutableStateOf(
             RuleDraft(
@@ -537,10 +538,17 @@ class RuleEditorTest {
         val layout = textLayout()
         assertEquals("the value's lines once the word wrapped", 4, layout.lineCount)
         assertEquals("the line the cursor is on", 3, layout.getLineForOffset(end + typed))
-        assertEquals(LONG_VALUE.substring(0, end) + "x".repeat(typed) + LONG_VALUE.substring(end), draft.conditions[0].text)
+        val typedValue = LONG_VALUE.substring(0, end) + "x".repeat(typed) + LONG_VALUE.substring(end)
+        assertEquals(typedValue, draft.conditions[0].text)
         val cursor = lineSpan(view, 3)
-        assertTrue("the cursor's line ends at ${cursor.bottom}, under the keyboard at $keyboardTop", cursor.bottom <= keyboardTop)
-        assertTrue("the cursor's line starts at ${cursor.top}, above the page's top at $viewportTop", cursor.top >= viewportTop)
+        assertTrue(
+            "the cursor's line ends at ${cursor.bottom}, under the keyboard at $keyboardTop",
+            cursor.bottom <= keyboardTop,
+        )
+        assertTrue(
+            "the cursor's line starts at ${cursor.top}, above the page's top at $viewportTop",
+            cursor.top >= viewportTop,
+        )
     }
 
     @Test
@@ -611,7 +619,10 @@ class RuleEditorTest {
         val density = view.resources.displayMetrics.density
         val bounds = compose.onNodeWithTag("rule-condition-value").getUnclippedBoundsInRoot()
         val textTop = bounds.bottom - 16.dp - (layout.size.height / density).dp
-        return DpSpan(textTop + (layout.getLineTop(line) / density).dp, textTop + (layout.getLineBottom(line) / density).dp)
+        return DpSpan(
+            top = textTop + (layout.getLineTop(line) / density).dp,
+            bottom = textTop + (layout.getLineBottom(line) / density).dp,
+        )
     }
 
     @Test
