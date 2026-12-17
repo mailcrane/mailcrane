@@ -104,7 +104,8 @@ impl SyncEngine {
         };
         // An open or a server search gives up on a server silent for the
         // pool's open limit (#2340), counted from here: a search's wait for
-        // the write lock shares it (#2363).
+        // the write lock is bounded by it too, and it starts again once the
+        // lock is taken (#2363).
         let mut deadline = bounded.then(|| Deadline::start(self.pool.open_limit()));
         let runtime = runtime().map_err(report)?;
         let lock = self.account_lock(account);

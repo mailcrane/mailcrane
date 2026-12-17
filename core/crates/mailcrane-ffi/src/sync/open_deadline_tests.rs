@@ -1415,3 +1415,107 @@ fn jmap_search_gives_up_behind_a_background_download_whose_server_went_silent() 
     assert_eq!(errors(&listener), vec![SyncErrorKind::Timeout], "once");
     hold.release();
 }
+
+#[test]
+fn search_waits_behind_a_search_still_receiving_its_answer() {
+    // The first search's SEARCH answer arrives a few bytes every fifth of
+    // the limit, for about twice the limit: the second, queued behind it
+    // for the write lock, counts those bytes and waits (#2363 review).
+    let runtime = runtime_for_fakes();
+    let s = synced(&runtime, 2);
+    let trickle = twin(
+        &runtime,
+        &s.imap,
+        Fault::TrickleOnce {
+            text: "SEARCH".into(),
+            chunk: 4,
+            every: LIMIT / 5,
+        },
+    );
+    s.move_to(&trickle);
+    let gate = s.engine.account_lock(s.account);
+    let first = {
+        let engine = s.engine.clone();
+        let folder = s.folder.0;
+        std::thread::spawn(move || search_guarded(&engine, folder, "Message"))
+    };
+    let until = Instant::now() + Duration::from_secs(30);
+    while gate.is_free() {
+        assert!(
+            Instant::now() < until,
+            "the first search never took the lock"
+        );
+        std::thread::sleep(Duration::from_millis(5));
+    }
+
+    let (second, took) = search_guarded(&s.engine, s.folder.0, "Message");
+    let (first, first_took) = first.join().expect("first");
+    assert_eq!(first, Ok(()), "the first, after {first_took:?}");
+    assert!(first_took > LIMIT * 3 / 2, "it trickled: {first_took:?}");
+    assert_eq!(second, Ok(()), "the second, after {took:?}");
+    assert!(errors(&s.listener).is_empty());
+}
+
+#[test]
+fn search_gets_the_whole_limit_for_its_own_server_after_the_lock() {
+    // The lock is handed over with little of the limit left; the search's
+    // own server then takes longer than that to log it in, though well
+    // within the limit. The hand-over isn't the server's silence: the
+    // search starts its limit again and succeeds (#2363 review).
+    let runtime = runtime_for_fakes();
+    let s = synced(&runtime, 2);
+    let limit = LIMIT * 4;
+    s.engine.pool.set_config(PoolConfig {
+        open_limit: limit,
+        ..PoolConfig::default()
+    });
+    let hold = Hold::new();
+    let held = twin(
+        &runtime,
+        &s.imap,
+        // Over TLS the fake offers `AUTH=PLAIN`, so the login is this.
+        Fault::HoldOnce {
+            text: "AUTHENTICATE".into(),
+            hold: hold.clone(),
+        },
+    );
+    s.move_to(&held);
+    let gate = s.engine.account_lock(s.account);
+    let (release, holder) = hold_without_a_count(&gate);
+    // The login answers half the limit after it's sent (released anyway
+    // if it never is, so a failing search fails the asserts below).
+    let answer = {
+        let hold = hold.clone();
+        std::thread::spawn(move || {
+            let reached = runtime_for_fakes().block_on(async {
+                tokio::time::timeout(Duration::from_secs(10), hold.reached())
+                    .await
+                    .is_ok()
+            });
+            std::thread::sleep(limit / 2);
+            hold.release();
+            reached
+        })
+    };
+
+    let started = Instant::now();
+    let search = {
+        let engine = s.engine.clone();
+        let folder = s.folder.0;
+        std::thread::spawn(move || search_guarded(&engine, folder, "Message"))
+    };
+    // Handed over with about a seventh of the limit left.
+    std::thread::sleep(limit * 6 / 7);
+    drop(release);
+    holder.join().expect("holder");
+    let (searched, took) = search.join().expect("search");
+    let reached = answer.join().expect("answer");
+    assert_eq!(searched, Ok(()), "after {took:?}");
+    assert!(reached, "the search logged in on its own server");
+    assert!(
+        started.elapsed() > limit,
+        "it ran past the first limit: {:?}",
+        started.elapsed()
+    );
+    assert!(errors(&s.listener).is_empty());
+}

@@ -143,7 +143,9 @@ impl AccountGate {
     /// that changes with the count's owner. A holder that shows neither,
     /// as one still connecting, is silent. On
     /// `runtime`, which must not be the caller's own (the wait blocks).
-    /// Given up on, the lock is never taken.
+    /// Given up on, the lock is never taken. Taken, `deadline` starts again
+    /// from then: a hand-over is no silence of the caller's own server,
+    /// which gets the whole limit for its first answer (#2363 review).
     pub(crate) fn lock_within(
         &self,
         runtime: &tokio::runtime::Runtime,
@@ -162,6 +164,7 @@ impl AccountGate {
         let guard = runtime.block_on(deadline.lock_queued(self.write_lock.mutex(), holder))?;
         // A new holder: what the last one showed is no longer this one's.
         self.write_lock.show_heard(None);
+        deadline.heard();
         Some(guard)
     }
 

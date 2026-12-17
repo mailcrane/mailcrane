@@ -240,8 +240,8 @@ impl ConnectionPool {
     /// [`Self::run`], and with a `deadline`, for a call the user waits for
     /// (#2340): it fails with `Timeout` once the server has been silent for
     /// what is left of it ([`PoolConfig::open_limit`], started by the
-    /// caller at the call's start, so the wait for the slot counts too,
-    /// and the wait for the account's write lock before it, #2363), and
+    /// caller at the call's start, or once it took the account's write
+    /// lock, #2363, so the wait for the slot counts too), and
     /// again from each byte the server sends. A connection given up on is dropped, never reused. The retry
     /// on a new connection runs only while a quarter of the limit is left.
     pub(crate) fn run_as<C, T>(
