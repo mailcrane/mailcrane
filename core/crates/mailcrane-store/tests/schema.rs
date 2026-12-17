@@ -86,6 +86,9 @@ fn every_table_and_index_exists() -> R {
             "server_rules",
             "server_rules_deployed",
             "sign_in_needed",
+            // S/MIME certificates, public only (#665).
+            "smime_cert_addresses",
+            "smime_certs",
             // Snippets still holding HTML tags, to re-derive (#1246).
             "snippet_repairs",
             "snooze_notices",
@@ -110,6 +113,8 @@ fn every_table_and_index_exists() -> R {
         "idx_invite_replies_outbox",
         "idx_outbox_deleted_at",
         "idx_moved_bodies_dest",
+        "idx_smime_certs_source",
+        "idx_smime_cert_addresses_address",
     ] {
         assert!(indexes.iter().any(|i| i == want), "missing index {want}");
     }
@@ -141,7 +146,7 @@ fn reopen_runs_no_migrations_and_keeps_data() -> R {
     let dir = tempfile::tempdir()?;
     let path = dir.path().join("m.db");
     let store = Store::open(&path)?;
-    assert_eq!(store.schema_version()?, 66);
+    assert_eq!(store.schema_version()?, 67);
     drop(store);
     let conn = Connection::open(&path)?;
     conn.execute(
@@ -152,7 +157,7 @@ fn reopen_runs_no_migrations_and_keeps_data() -> R {
     )?;
     drop(conn);
     let store = Store::open(&path)?;
-    assert_eq!(store.schema_version()?, 66);
+    assert_eq!(store.schema_version()?, 67);
     assert_eq!(store.list_accounts()?.len(), 1);
     Ok(())
 }
