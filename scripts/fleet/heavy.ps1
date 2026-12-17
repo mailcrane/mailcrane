@@ -378,6 +378,7 @@ if ($Command[0] -eq '-Watch') {
     $job = $null
     $watchMarker = (Get-HeavyJobRecordPath $lockPath $runPid) + '.watching'
     $watchStarted = [DateTime]::UtcNow
+    $lastSnap = [DateTime]::MinValue
     while (Test-Alive $runPid $runStart -Sure) {
         if (-not $job) {
             $job = Open-HeavyJob $runPid $runStart
@@ -401,6 +402,7 @@ if ($Command[0] -eq '-Watch') {
             } else {
                 Stop-Remembered $children
             }
+            Remove-Item -Force -LiteralPath $watchMarker -ErrorAction SilentlyContinue
             # Recorded first, as -Cancel does; taken back if the stop fails, so the run, still going, logs its own end.
             Complete-HeavyJobRecord $lockPath $runPid $runStart 'stopped'
             if (Stop-Tree $runPid $runStart) {
@@ -413,7 +415,10 @@ if ($Command[0] -eq '-Watch') {
         }
         # Without a job: its descendants, remembered while the run is alive (once it's gone, they can't
         # be found by parent). This watchdog isn't one to stop.
-        if (-not $job) { $children = @(Get-Descendants $runPid $runStart | Where-Object { $_.Id -ne $PID }) }
+        if (-not $job -and ([DateTime]::UtcNow - $lastSnap).TotalSeconds -ge $poll) {
+            $lastSnap = [DateTime]::UtcNow
+            $children = @(Get-Descendants $runPid $runStart | Where-Object { $_.Id -ne $PID })
+        }
         # Until the job is open, a short sleep (for its first minute): the run waits for it at its end (#2383).
         $sleep = if (-not $job -and ([DateTime]::UtcNow - $watchStarted).TotalSeconds -lt 60) { [Math]::Min($poll, 0.25) } else { $poll }
         Start-Sleep -Milliseconds ([int]($sleep * 1000))
@@ -1007,6 +1012,7 @@ $parentStart = Get-StartTicks $myParent
 $caller = [int](Get-CimRetry Win32_Process "ProcessId = $myParent").ParentProcessId
 $callerStart = if ($caller -gt 0) { Get-StartTicks $caller } else { [long]0 }
 if ($callerStart -le 0) { $caller = 0 }
+Remove-Item -Force -LiteralPath "$(Get-HeavyJobRecordPath $lockPath $PID).watching" -ErrorAction SilentlyContinue
 $watchdog = Start-Process powershell.exe -WindowStyle Hidden -PassThru -ArgumentList @(
     '-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', "`"$self`"", '-Watch',
     "$PID", "$myStart", "$myParent", "$parentStart", "$caller", "$callerStart"
@@ -1591,6 +1597,9 @@ try {
         $watchMarker = "$jobRecordPath.watching"
         $until = [DateTime]::UtcNow.AddSeconds(30)
         while (-not (Test-Path -LiteralPath $watchMarker) -and -not $watchdog.HasExited -and [DateTime]::UtcNow -lt $until) { Start-Sleep -Milliseconds 100 }
+        if (-not (Test-Path -LiteralPath $watchMarker) -and -not $watchdog.HasExited) {
+            Write-Host 'heavy: the watchdog had not opened this run''s job after 30 s; what the run left running may not be stopped.'
+        }
         Remove-Item -Force -LiteralPath $watchMarker -ErrorAction SilentlyContinue
     }
 }

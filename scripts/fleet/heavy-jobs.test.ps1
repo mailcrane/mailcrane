@@ -169,13 +169,14 @@ try {
     # The watchdog waits 8 s before its first poll, so the run (a few seconds) is over by then, however fast
     # this machine is (a test hook: MAILCRANE_HEAVY_WATCH_START_DELAY).
     $env:MAILCRANE_HEAVY_WATCH_START_DELAY = '8'
+    try {
     $fastPid = Join-Path $tmp 'fast.pid'
     $fRun = [pscustomobject]@{ Name = 'fast' }
     $p = Start-Process powershell.exe -PassThru -WindowStyle Hidden -RedirectStandardOutput (Join-Path $tmp 'fast.out') `
         -RedirectStandardError (Join-Path $tmp 'fast.err') -ArgumentList @('-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', $heavy,
         'powershell.exe', '-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', $fastTop, $fastPid)
     $null = $p.Handle
-    Remove-Item Env:\MAILCRANE_HEAVY_WATCH_START_DELAY
+    } finally { Remove-Item Env:\MAILCRANE_HEAVY_WATCH_START_DELAY -ErrorAction SilentlyContinue }
     Check ($p.WaitForExit(120000) -and $p.ExitCode -eq 0 -and (Test-Path $fastPid)) 'the run that ends at once ends with exit 0' (Get-Output $fRun)
     $fastChild = if ((Test-Path $fastPid) -and (Get-Content -Raw $fastPid) -match '\d') { [int]((Get-Content -Raw $fastPid).Trim()) } else { 0 }
     $grandPids += $fastChild
