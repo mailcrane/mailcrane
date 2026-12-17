@@ -94,6 +94,19 @@ try {
     Check ($r.Code -eq 1 -and $r.Out -match 'the red test says boom' -and $r.Out -match 'failed: red.test.ps1') "a red test fails the push with its output (exit $($r.Code)):`n$($r.Out)"
     Check ($r.Out -match '== a.test.ps1') "the other selected test still ran:`n$($r.Out)"
 
+    # A pre-push hook exports GIT_DIR and friends: the tests must not see them (a throwaway-repo test committed into the
+    # seat's own repository), and this script puts them back after.
+    Write-Fixture 'gitenv.test.ps1' "if (`$env:GIT_DIR -or `$env:GIT_INDEX_FILE) { Write-Host 'saw git env'; exit 1 }`nexit 0`n"
+    Write-Fixture 'gitenv.ps1' "# fixture`n"
+    $env:GIT_DIR = 'C:\no\such\dir\.git'
+    $env:GIT_INDEX_FILE = 'C:\no\such\index'
+    try {
+        $r = Invoke-Prepush @('scripts/fleet/gitenv.ps1')
+        Check ($r.Code -eq 0 -and $r.Out -notmatch 'saw git env') "GIT_DIR and GIT_INDEX_FILE are removed for the tests (exit $($r.Code)):`n$($r.Out)"
+    } finally {
+        Remove-Item Env:GIT_DIR, Env:GIT_INDEX_FILE -ErrorAction SilentlyContinue
+    }
+
     # Budget: the shortest first while it fits; the rest listed, not a failure.
     $both = @('scripts/fleet/fast.test.ps1', 'scripts/fleet/slow.test.ps1')
     $r = Invoke-Prepush $both 250
