@@ -154,6 +154,46 @@ impl Deadline {
             std::thread::sleep(MIN_TICK.max(self.tick() / 10).min(self.left()));
         }
     }
+
+    /// Takes a tokio `lock`, waiting at most for the rest of the limit:
+    /// `None` if it is still held then (#2363). As [`Self::lock`], `holder`
+    /// tells what the call holding it has heard: which count it shows (a
+    /// key that changes with each holder) and the bytes in it; bytes added
+    /// to the same count start the silence again. A new holder's count,
+    /// whatever it reads, is not an answer, and no count at all is
+    /// silence. Polled under a runtime's timer, the same wait all along,
+    /// so it keeps its place in the lock's queue (tokio's lock is first
+    /// come, first served) and a free lock is taken even with no time
+    /// left.
+    pub(crate) async fn lock_queued<'a, T, K: PartialEq>(
+        &mut self,
+        lock: &'a tokio::sync::Mutex<T>,
+        holder: impl Fn() -> Option<(K, u64)>,
+    ) -> Option<tokio::sync::MutexGuard<'a, T>> {
+        let mut acquire = std::pin::pin!(lock.lock());
+        let mut seen = holder();
+        loop {
+            let wait = self.tick().min(self.left());
+            // `timeout` polls the wait before its timer: a lock already
+            // handed over is taken even when the limit is up.
+            let guard = tokio::time::timeout(wait, acquire.as_mut()).await.ok();
+            // Looked at once more after taking it: the holder's last answer
+            // may have come just before it let go.
+            let now = holder();
+            if let (Some((was, before)), Some((is, after))) = (&seen, &now) {
+                if was == is && after != before {
+                    self.heard();
+                }
+            }
+            if guard.is_some() {
+                return guard;
+            }
+            seen = now;
+            if self.expired() {
+                return None;
+            }
+        }
+    }
 }
 
 #[cfg(test)]
@@ -270,6 +310,74 @@ mod tests {
         assert!(started.elapsed() >= Duration::from_millis(400));
         drop(got);
         holder.join().expect("holder");
+    }
+
+    #[test]
+    fn a_free_tokio_lock_is_taken_with_no_time_left() {
+        let lock = tokio::sync::Mutex::new(());
+        let mut deadline = Deadline::start(Duration::ZERO);
+        let got = runtime().block_on(deadline.lock_queued(&lock, || None::<(u8, u64)>));
+        assert!(got.is_some());
+    }
+
+    #[test]
+    fn a_held_tokio_lock_whose_holder_shows_nothing_expires() {
+        let lock = tokio::sync::Mutex::new(());
+        let held = lock.try_lock().expect("free");
+        let mut deadline = Deadline::start(Duration::from_millis(200));
+        let started = Instant::now();
+        let got = runtime().block_on(deadline.lock_queued(&lock, || None::<(u8, u64)>));
+        assert!(got.is_none());
+        let took = started.elapsed();
+        assert!(took >= Duration::from_millis(200), "{took:?}");
+        assert!(took < Duration::from_secs(5), "{took:?}");
+        drop(held);
+        assert!(lock.try_lock().is_ok(), "not left taken");
+    }
+
+    #[test]
+    fn a_tokio_lock_whose_holder_keeps_hearing_is_waited_for() {
+        let lock = Arc::new(tokio::sync::Mutex::new(()));
+        let heard = Arc::new(AtomicU64::new(0));
+        let (taken_tx, taken_rx) = std::sync::mpsc::channel();
+        let holder = {
+            let lock = lock.clone();
+            let heard = heard.clone();
+            std::thread::spawn(move || {
+                let _held = lock.blocking_lock();
+                let _ = taken_tx.send(());
+                for _ in 0..12 {
+                    std::thread::sleep(Duration::from_millis(50));
+                    heard.fetch_add(1, Ordering::Relaxed);
+                }
+            })
+        };
+        taken_rx.recv().expect("held");
+        let mut deadline = Deadline::start(Duration::from_millis(200));
+        let started = Instant::now();
+        let got = runtime().block_on(
+            deadline.lock_queued(&lock, || Some((1u8, heard.load(Ordering::Relaxed)))),
+        );
+        assert!(got.is_some(), "gave up after {:?}", started.elapsed());
+        assert!(started.elapsed() >= Duration::from_millis(400));
+        drop(got);
+        holder.join().expect("holder");
+    }
+
+    #[test]
+    fn a_new_holder_is_not_an_answer() {
+        // The count's owner changes each look and its bytes grow: never
+        // the same count growing, so never an answer.
+        let lock = tokio::sync::Mutex::new(());
+        let held = lock.try_lock().expect("free");
+        let looks = std::sync::atomic::AtomicU8::new(0);
+        let mut deadline = Deadline::start(Duration::from_millis(200));
+        let got = runtime().block_on(deadline.lock_queued(&lock, || {
+            let n = looks.fetch_add(1, Ordering::Relaxed);
+            Some((n, u64::from(n)))
+        }));
+        assert!(got.is_none());
+        drop(held);
     }
 
     #[test]

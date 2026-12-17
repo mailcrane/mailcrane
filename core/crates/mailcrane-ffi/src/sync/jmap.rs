@@ -95,8 +95,6 @@ impl SyncEngine {
         bounded: bool,
         job: impl for<'a> FnOnce(&'a mut JmapSyncer<'_>) -> SyncFuture<'a, T>,
     ) -> Result<T, SyncFailure> {
-        let lock = self.account_lock(account);
-        let _guard = (access == JmapAccess::Writer).then(|| lock.lock());
         let report = |kind| {
             if access == JmapAccess::Lookup {
                 failed(kind)
@@ -104,6 +102,33 @@ impl SyncEngine {
                 self.report(account, kind)
             }
         };
+        // An open or a server search gives up on a server silent for the
+        // pool's open limit (#2340), counted from here: a search's wait for
+        // the write lock shares it (#2363).
+        let mut deadline = bounded.then(|| Deadline::start(self.pool.open_limit()));
+        let runtime = runtime().map_err(report)?;
+        let lock = self.account_lock(account);
+        let _guard = match (access, deadline.as_mut()) {
+            (JmapAccess::Writer, None) => Some(lock.lock()),
+            // Given up on while another call holds the lock and hears
+            // nothing: never taken, nothing run, nothing stored.
+            (JmapAccess::Writer, Some(deadline)) => {
+                match lock.lock_within(&runtime, deadline, || None) {
+                    Some(guard) => Some(guard),
+                    None => {
+                        tracing::debug!("a JMAP search heard nothing from the write lock's holder");
+                        return Err(report(events::SyncErrorKind::Timeout));
+                    }
+                }
+            }
+            (JmapAccess::Open | JmapAccess::Lookup, _) => None,
+        };
+        // The bytes this call hears, shown to a search queued behind a
+        // writer (#2363) and watched by its own limit (#2340).
+        let received = Arc::new(std::sync::atomic::AtomicU64::new(0));
+        if access == JmapAccess::Writer {
+            lock.show_heard(received.clone());
+        }
         // Before the credential is read (#1820).
         let epoch = store.sign_in_epoch(account);
         let auth = jmap_auth(store, account).map_err(report)?;
@@ -112,7 +137,6 @@ impl SyncEngine {
             config.extra_roots.push(der);
         }
         let listener = ListenerAdapter(self.listener.clone());
-        let runtime = runtime().map_err(report)?;
         let work = async {
             let mut syncer = JmapSyncer::connect(
                 store,
@@ -148,21 +172,15 @@ impl SyncEngine {
                 SyncFailure::from(e)
             })
         };
-        if !bounded {
+        let work = mailcrane_jmap::counting_reads(received.clone(), work);
+        let Some(deadline) = deadline.as_mut() else {
             return runtime.block_on(work);
-        }
-        // An open or a server search gives up on a server silent for the
-        // pool's open limit, the session fetch and the requests alike, as
-        // on IMAP (#2340).
+        };
+        // The session fetch and the requests alike, as on IMAP (#2340).
         // Given up on, the job never finished, so it reported nothing; a
         // search may have stored headers by then, threaded as above (#1930).
-        let received = Arc::new(std::sync::atomic::AtomicU64::new(0));
-        let mut deadline = super::deadline::Deadline::start(self.pool.open_limit());
         runtime
-            .block_on(deadline.watch(
-                &received,
-                mailcrane_jmap::counting_reads(received.clone(), work),
-            ))
+            .block_on(deadline.watch(&received, work))
             .unwrap_or_else(|_| {
                 if access == JmapAccess::Writer {
                     mailcrane_core::threading::assign_new_and_announce(store, account, &listener);

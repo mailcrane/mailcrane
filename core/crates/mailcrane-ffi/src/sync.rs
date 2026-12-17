@@ -8,6 +8,8 @@ use std::sync::{mpsc, Arc, Mutex};
 use std::thread::JoinHandle;
 use std::time::Duration;
 
+pub(crate) use deadline::Deadline;
+
 use mailcrane_core::account::stored;
 use mailcrane_core::events::{self, EventListener};
 use mailcrane_core::secrets::SecretKey;
@@ -768,6 +770,9 @@ impl SyncEngine {
         let listener = ListenerAdapter(self.listener.clone());
         runtime.block_on(async {
             let mut session = self.connect(&store, account).await.map_err(report)?;
+            // A search queued behind this waits while the server answers
+            // (#2363).
+            lock.show_heard(session.received_bytes());
             let refreshed = stored::refresh_folders(&store, &mut session, account, &listener).await;
             session.logout().await;
             refreshed.map_err(|e| report(e.kind()))
@@ -1325,6 +1330,9 @@ impl SyncEngine {
         let runtime = runtime().map_err(report)?;
         runtime.block_on(async {
             let mut session = self.connect(&store, account).await.map_err(report)?;
+            // A search queued behind this waits while the server answers
+            // (#2363).
+            lock.show_heard(session.received_bytes());
             if replay {
                 // Queued actions, drafts, sent copies, then snoozes, in the
                 // order the snooze tests drive (#459). What the server
@@ -1436,7 +1444,7 @@ impl SyncEngine {
         job: impl for<'a> FnMut(&'a Store, &'a mut Session, &'a dyn EventListener) -> SyncFuture<'a, T>
             + Send,
     ) -> Result<T, SyncFailure> {
-        self.pooled_as(account, retry, true, false, job)
+        self.pooled_as(account, retry, true, None, job)
     }
 
     /// [`Self::pooled`] for a call the user waits for (#2340): it gives up
@@ -1450,7 +1458,22 @@ impl SyncEngine {
         job: impl for<'a> FnMut(&'a Store, &'a mut Session, &'a dyn EventListener) -> SyncFuture<'a, T>
             + Send,
     ) -> Result<T, SyncFailure> {
-        self.pooled_as(account, retry, true, true, job)
+        let deadline = Deadline::start(self.pool.open_limit());
+        self.pooled_as(account, retry, true, Some(deadline), job)
+    }
+
+    /// [`Self::pooled_within`] under a `deadline` the caller started before
+    /// it waited for the account's write lock, so the two waits share one
+    /// limit (#2363).
+    pub(crate) fn pooled_within_from<T: Send>(
+        &self,
+        account: AccountId,
+        retry: Retry,
+        deadline: Deadline,
+        job: impl for<'a> FnMut(&'a Store, &'a mut Session, &'a dyn EventListener) -> SyncFuture<'a, T>
+            + Send,
+    ) -> Result<T, SyncFailure> {
+        self.pooled_as(account, retry, true, Some(deadline), job)
     }
 
     /// [`Self::pooled`] for a call whose failure the app isn't told about:
@@ -1462,7 +1485,7 @@ impl SyncEngine {
         job: impl for<'a> FnMut(&'a Store, &'a mut Session, &'a dyn EventListener) -> SyncFuture<'a, T>
             + Send,
     ) -> Result<T, SyncFailure> {
-        self.pooled_as(account, retry, false, false, job)
+        self.pooled_as(account, retry, false, None, job)
     }
 
     fn pooled_as<T: Send>(
@@ -1470,7 +1493,7 @@ impl SyncEngine {
         account: AccountId,
         retry: Retry,
         report: bool,
-        bounded: bool,
+        deadline: Option<Deadline>,
         mut job: impl for<'a> FnMut(&'a Store, &'a mut Session, &'a dyn EventListener) -> SyncFuture<'a, T>
             + Send,
     ) -> Result<T, SyncFailure> {
@@ -1494,7 +1517,7 @@ impl SyncEngine {
                     account,
                     login,
                     retry,
-                    bounded,
+                    deadline,
                     &ctx,
                     |session, (store, listener)| job(store, session, listener),
                 )
@@ -1526,7 +1549,7 @@ impl SyncEngine {
     }
 
     /// Sends a `SyncError` event and returns the matching failure.
-    fn report(&self, account: AccountId, kind: events::SyncErrorKind) -> SyncFailure {
+    pub(crate) fn report(&self, account: AccountId, kind: events::SyncErrorKind) -> SyncFailure {
         self.listener.on_event(
             events::CoreEvent::SyncError {
                 account_id: account,

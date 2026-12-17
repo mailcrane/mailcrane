@@ -148,13 +148,23 @@ impl SyncEngine {
         // On the reused connection (#294). It stores up to 200 headers, so
         // it holds the writer lock like a sync does. Lock order: WriteLock,
         // then the pooled connection. The user waits for it, so it gives up
-        // on a silent server as an open does (#2340).
+        // on a silent server as an open does (#2340), the wait for the lock
+        // included: one limit for both, started before the lock (#2363).
+        let mut deadline = crate::sync::Deadline::start(self.pool.open_limit());
         let lock = self.account_lock(account);
-        let _guard = lock.lock();
+        let waiter = crate::sync::runtime().map_err(|kind| self.report(account, kind))?;
+        let Some(_guard) =
+            lock.lock_within(&waiter, &mut deadline, || self.pool.holder_heard(account))
+        else {
+            tracing::debug!("a server search heard nothing from the write lock's holder");
+            return Err(self.report(account, events::SyncErrorKind::Timeout));
+        };
+        drop(waiter);
         let config = self.config;
-        self.pooled_within(
+        self.pooled_within_from(
             account,
             crate::sync::Retry::Idempotent,
+            deadline,
             |store, session, listener| {
                 let parsed = parsed.clone();
                 Box::pin(async move {

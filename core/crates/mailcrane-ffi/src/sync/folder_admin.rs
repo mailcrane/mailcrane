@@ -357,6 +357,9 @@ impl SyncEngine {
             let runtime = runtime().map_err(sync)?;
             runtime.block_on(async {
                 let mut session = self.connect(&store, account).await.map_err(sync)?;
+                // A search queued behind this waits while the server
+                // answers (#2363).
+                lock.show_heard(session.received_bytes());
                 let result = job(&mut session).await;
                 session.logout().await;
                 Ok(result?)

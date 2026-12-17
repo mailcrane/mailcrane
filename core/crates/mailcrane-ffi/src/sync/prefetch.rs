@@ -29,7 +29,8 @@ use mailcrane_core::sync::text_index;
 use mailcrane_core::sync::{JmapSyncer, WriteLock};
 use mailcrane_store::Protocol;
 use std::collections::HashSet;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use super::deadline::Deadline;
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 
 /// The "Download messages in the background" setting.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, uniffi::Enum)]
@@ -131,6 +132,40 @@ impl AccountGate {
         self.write_lock.blocking_lock()
     }
 
+    /// [`Self::lock`] for a call the user waits for that gives up on a
+    /// silent server (#2363): `None` once the holder has heard nothing for
+    /// what is left of `deadline`, which the caller started before this
+    /// and goes on with after it. The holder's bytes are the count it shows
+    /// on the lock ([`WriteLock::show_heard`]: a sync on a connection of its
+    /// own), or while it shows none, `pooled`, the bytes on the account's
+    /// pooled connection (a background download or a pooled job holding
+    /// the lock), each with a key that changes with the count's owner. On
+    /// `runtime`, which must not be the caller's own (the wait blocks).
+    /// Given up on, the lock is never taken.
+    pub(crate) fn lock_within(
+        &self,
+        runtime: &tokio::runtime::Runtime,
+        deadline: &mut Deadline,
+        pooled: impl Fn() -> Option<(u64, u64)>,
+    ) -> Option<tokio::sync::MutexGuard<'_, ()>> {
+        super::pool::check_lock_order();
+        let _waiting = self.announce();
+        let holder = || match self.write_lock.heard() {
+            Some((shown, bytes)) => Some(((true, shown), bytes)),
+            None => pooled().map(|(shown, bytes)| ((false, shown), bytes)),
+        };
+        let guard = runtime.block_on(deadline.lock_queued(self.write_lock.mutex(), holder))?;
+        // A new holder: what the last one showed is no longer this one's.
+        self.write_lock.show_heard(None);
+        Some(guard)
+    }
+
+    /// Shows the bytes the holder's own connection has heard to calls
+    /// waiting with [`Self::lock_within`] (#2363). By the holder only.
+    pub(crate) fn show_heard(&self, received: Arc<AtomicU64>) {
+        self.write_lock.show_heard(Some(received));
+    }
+
     /// Marks a call the user waits for as waiting, until the returned guard
     /// is dropped, so background downloads give way from the start of the
     /// call rather than only once it reaches the lock.
@@ -156,7 +191,7 @@ impl AccountGate {
     }
 
     /// Whether a call the user waits for wants the lock.
-    fn foreground_waiting(&self) -> bool {
+    pub(super) fn foreground_waiting(&self) -> bool {
         self.waiting.load(Ordering::SeqCst) > 0
     }
 
@@ -171,6 +206,12 @@ impl AccountGate {
     #[cfg(test)]
     pub(crate) fn is_free(&self) -> bool {
         self.write_lock.try_lock().is_ok()
+    }
+
+    /// What the holder shows (tests).
+    #[cfg(test)]
+    pub(crate) fn heard(&self) -> Option<(u64, u64)> {
+        self.write_lock.heard()
     }
 }
 

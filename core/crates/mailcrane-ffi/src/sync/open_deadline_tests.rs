@@ -861,3 +861,447 @@ fn open_gives_up_not_when_the_call_before_it_was_answered_late() {
     assert!(errors(&s.listener).is_empty());
     assert!(body_of(&s.path, id).is_some());
 }
+
+// A server search waits for the account's write lock within the same
+// limit (#2363): silence from the lock's holder counts, bytes it hears
+// don't. Each search runs on a thread of its own, so a regression that
+// waits without limit fails the test instead of hanging it.
+
+/// How long a guarded search may take before the test calls it hung.
+const HUNG: Duration = Duration::from_secs(12);
+
+/// Searches `folder` for `query` on a thread of its own: the result and
+/// how long it took. Fails the test if it takes longer than [`HUNG`].
+fn search_guarded(
+    engine: &Arc<SyncEngine>,
+    folder: i64,
+    query: &str,
+) -> (Result<(), SyncFailure>, Duration) {
+    let engine = engine.clone();
+    let query = query.to_owned();
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let started = Instant::now();
+        let searched = engine.search_server(folder, query).map(|_| ());
+        let _ = tx.send((searched, started.elapsed()));
+    });
+    rx.recv_timeout(HUNG)
+        .expect("the search waited without limit behind the write lock")
+}
+
+/// Waits until a call on a connection of its own holds `gate` and shows
+/// its bytes.
+fn until_held_by_a_connection(gate: &super::prefetch::AccountGate) {
+    let until = Instant::now() + Duration::from_secs(30);
+    while gate.is_free() || gate.heard().is_none() {
+        assert!(Instant::now() < until, "nothing took the lock");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+}
+
+/// Waits until `hold`'s server has met the held command.
+fn until_reached(runtime: &tokio::runtime::Runtime, hold: &Hold) {
+    runtime
+        .block_on(async { tokio::time::timeout(Duration::from_secs(30), hold.reached()).await })
+        .expect("the server met the held command");
+}
+
+/// Holds `gate` on a thread of its own, showing no bytes, until the
+/// returned sender is dropped or sent to.
+fn hold_without_a_count(
+    gate: &Arc<super::prefetch::AccountGate>,
+) -> (std::sync::mpsc::Sender<()>, std::thread::JoinHandle<()>) {
+    let (release, released) = std::sync::mpsc::channel::<()>();
+    let (taken_tx, taken_rx) = std::sync::mpsc::channel();
+    let holder = {
+        let gate = gate.clone();
+        std::thread::spawn(move || {
+            let _held = gate.lock();
+            let _ = taken_tx.send(());
+            let _ = released.recv();
+        })
+    };
+    taken_rx
+        .recv_timeout(Duration::from_secs(30))
+        .expect("the holder took the lock");
+    (release, holder)
+}
+
+#[test]
+fn search_gives_up_behind_a_sync_whose_server_went_silent() {
+    let runtime = runtime_for_fakes();
+    let s = synced(&runtime, 2);
+    let hold = Hold::new();
+    let held = twin(
+        &runtime,
+        &s.imap,
+        Fault::HoldOnce {
+            text: "SELECT".into(),
+            hold: hold.clone(),
+        },
+    );
+    s.move_to(&held);
+    let gate = s.engine.account_lock(s.account);
+    let sync = {
+        let engine = s.engine.clone();
+        let folder = s.folder.0;
+        std::thread::spawn(move || engine.sync_folder(folder))
+    };
+    until_reached(&runtime, &hold);
+    until_held_by_a_connection(&gate);
+
+    let (searched, took) = search_guarded(&s.engine, s.folder.0, "Message");
+    assert_eq!(searched, timeout());
+    within_bound(took);
+    assert_eq!(errors(&s.listener), vec![SyncErrorKind::Timeout], "once");
+    assert!(!gate.foreground_waiting(), "no longer counted as waiting");
+    // It never ran: no connection of the pool's, and the sync still
+    // holds the lock.
+    assert_eq!(s.engine.pool.opened(s.account), 0);
+    assert!(!gate.is_free());
+    hold.release();
+    assert!(sync.join().expect("sync").is_ok());
+    // The search didn't take the lock after it gave up.
+    assert!(gate.is_free());
+    assert_eq!(s.engine.pool.opened(s.account), 0);
+}
+
+#[test]
+fn search_waits_behind_a_sync_that_keeps_hearing_from_its_server() {
+    // A long first sync on a healthy server: its SELECT's answer arrives a
+    // few bytes every fifth of the limit, for longer than the limit; the
+    // search waits it out and then runs.
+    let runtime = runtime_for_fakes();
+    let s = synced(&runtime, 2);
+    let trickle = twin(
+        &runtime,
+        &s.imap,
+        Fault::TrickleOnce {
+            text: "SELECT".into(),
+            chunk: 16,
+            every: LIMIT / 5,
+        },
+    );
+    s.move_to(&trickle);
+    let gate = s.engine.account_lock(s.account);
+    let sync = {
+        let engine = s.engine.clone();
+        let folder = s.folder.0;
+        std::thread::spawn(move || engine.sync_folder(folder))
+    };
+    until_held_by_a_connection(&gate);
+
+    let (searched, took) = search_guarded(&s.engine, s.folder.0, "Message");
+    assert_eq!(searched, Ok(()), "after {took:?}");
+    assert!(took > LIMIT * 3 / 2, "it waited past the limit: {took:?}");
+    assert!(sync.join().expect("sync").is_ok());
+    assert!(errors(&s.listener).is_empty());
+}
+
+#[test]
+fn search_waits_behind_a_pooled_job_that_keeps_hearing_from_its_server() {
+    // A background download or a pooled job holds the lock and the
+    // account's pooled connection, whose bytes the pool shows.
+    let runtime = runtime_for_fakes();
+    let s = synced(&runtime, 2);
+    let trickle = twin(
+        &runtime,
+        &s.imap,
+        Fault::TrickleOnce {
+            text: "SELECT".into(),
+            chunk: 16,
+            every: LIMIT / 5,
+        },
+    );
+    s.move_to(&trickle);
+    let gate = s.engine.account_lock(s.account);
+    let (started_tx, started_rx) = std::sync::mpsc::channel();
+    let job = {
+        let engine = s.engine.clone();
+        let account = s.account;
+        std::thread::spawn(move || {
+            engine.with_session(account, move |_store, session, _listener| {
+                let _ = started_tx.send(());
+                Box::pin(async move {
+                    session
+                        .select("INBOX")
+                        .await
+                        .map(|_| ())
+                        .map_err(CoreSyncError::from)
+                })
+            })
+        })
+    };
+    started_rx
+        .recv_timeout(Duration::from_secs(30))
+        .expect("the pooled job holds the lock and the connection");
+    assert!(!gate.is_free());
+
+    let (searched, took) = search_guarded(&s.engine, s.folder.0, "Message");
+    assert_eq!(searched, Ok(()), "after {took:?}");
+    assert!(took > LIMIT * 3 / 2, "it waited past the limit: {took:?}");
+    assert!(job.join().expect("job").is_ok());
+    assert!(errors(&s.listener).is_empty());
+}
+
+#[test]
+fn search_gives_up_behind_a_holder_that_shows_no_count() {
+    let runtime = runtime_for_fakes();
+    let s = synced(&runtime, 2);
+    let gate = s.engine.account_lock(s.account);
+    let (release, holder) = hold_without_a_count(&gate);
+
+    let (searched, took) = search_guarded(&s.engine, s.folder.0, "Message");
+    assert_eq!(searched, timeout());
+    within_bound(took);
+    assert_eq!(errors(&s.listener), vec![SyncErrorKind::Timeout], "once");
+    assert!(!gate.foreground_waiting());
+    drop(release);
+    holder.join().expect("holder");
+    assert!(gate.is_free());
+    assert_eq!(s.engine.pool.opened(s.account), 0);
+}
+
+#[test]
+fn search_gives_up_behind_two_holders_in_a_row_that_both_hear_nothing() {
+    // Each holder's count reads 0: a new count isn't an answer, even one
+    // that reads the same as the last.
+    let runtime = runtime_for_fakes();
+    let s = synced(&runtime, 2);
+    let gate = s.engine.account_lock(s.account);
+    let hold_showing_zero = |release: std::sync::mpsc::Receiver<()>,
+                             taken: std::sync::mpsc::Sender<()>| {
+        let gate = gate.clone();
+        std::thread::spawn(move || {
+            let _held = gate.lock();
+            gate.show_heard(Arc::new(std::sync::atomic::AtomicU64::new(0)));
+            let _ = taken.send(());
+            let _ = release.recv();
+        })
+    };
+    let (release_first, first_released) = std::sync::mpsc::channel();
+    let (first_tx, first_rx) = std::sync::mpsc::channel();
+    let first = hold_showing_zero(first_released, first_tx);
+    first_rx
+        .recv_timeout(Duration::from_secs(30))
+        .expect("the first holds it");
+    // The second queues for the lock before the search does.
+    let (release_second, second_released) = std::sync::mpsc::channel();
+    let (second_tx, second_rx) = std::sync::mpsc::channel();
+    let second = hold_showing_zero(second_released, second_tx);
+    std::thread::sleep(Duration::from_millis(50));
+    let releaser = std::thread::spawn(move || {
+        std::thread::sleep(LIMIT / 2);
+        drop(release_first);
+    });
+
+    let (searched, took) = search_guarded(&s.engine, s.folder.0, "Message");
+    assert_eq!(searched, timeout());
+    within_bound(took);
+    second_rx
+        .recv_timeout(Duration::from_secs(1))
+        .expect("the second took it after the first");
+    drop(release_second);
+    releaser.join().expect("releaser");
+    first.join().expect("first");
+    second.join().expect("second");
+    assert!(gate.is_free());
+}
+
+#[test]
+fn search_gives_up_for_each_of_two_queued_searches_from_its_own_start() {
+    let runtime = runtime_for_fakes();
+    let s = synced(&runtime, 2);
+    let gate = s.engine.account_lock(s.account);
+    let (release, holder) = hold_without_a_count(&gate);
+
+    let first = {
+        let engine = s.engine.clone();
+        let folder = s.folder.0;
+        std::thread::spawn(move || search_guarded(&engine, folder, "Message"))
+    };
+    std::thread::sleep(LIMIT / 2);
+    let (second, second_took) = search_guarded(&s.engine, s.folder.0, "Message");
+    let (first, first_took) = first.join().expect("first");
+    assert_eq!(first, timeout());
+    within_bound(first_took);
+    assert_eq!(second, timeout());
+    within_bound(second_took);
+    assert_eq!(
+        errors(&s.listener),
+        vec![SyncErrorKind::Timeout, SyncErrorKind::Timeout],
+        "one event per search"
+    );
+    drop(release);
+    holder.join().expect("holder");
+    assert!(gate.is_free());
+}
+
+#[test]
+fn sync_still_waits_for_the_lock_past_the_limit() {
+    // Only the searches are bounded: a sync behind a holder that hears
+    // nothing waits as before.
+    let runtime = runtime_for_fakes();
+    let s = synced(&runtime, 2);
+    let gate = s.engine.account_lock(s.account);
+    let (release, holder) = hold_without_a_count(&gate);
+    let releaser = std::thread::spawn(move || {
+        std::thread::sleep(LIMIT * 2);
+        drop(release);
+    });
+
+    let started = Instant::now();
+    assert_eq!(s.engine.sync_folder(s.folder.0), Ok(0));
+    assert!(started.elapsed() >= LIMIT * 2, "{:?}", started.elapsed());
+    releaser.join().expect("releaser");
+    holder.join().expect("holder");
+    assert!(errors(&s.listener).is_empty());
+}
+
+#[test]
+fn bounded_wait_keeps_its_place_ahead_of_a_waiter_queued_after_it() {
+    // tokio's lock is first come, first served: a bounded wait that only
+    // polled would lose the hand-over to a waiter queued after it.
+    let gate = Arc::new(super::prefetch::AccountGate::default());
+    let (release, holder) = hold_without_a_count(&gate);
+    let order = Arc::new(Mutex::new(Vec::new()));
+    let bounded = {
+        let gate = gate.clone();
+        let order = order.clone();
+        std::thread::spawn(move || {
+            let runtime = runtime().expect("runtime");
+            let mut deadline = Deadline::start(Duration::from_secs(30));
+            let guard = gate.lock_within(&runtime, &mut deadline, || None);
+            order.lock().expect("order").push("bounded");
+            assert!(guard.is_some(), "the bounded wait gave up");
+            std::thread::sleep(Duration::from_millis(50));
+        })
+    };
+    std::thread::sleep(Duration::from_millis(100));
+    let other = {
+        let gate = gate.clone();
+        let order = order.clone();
+        std::thread::spawn(move || {
+            let _held = gate.lock();
+            order.lock().expect("order").push("other");
+        })
+    };
+    std::thread::sleep(Duration::from_millis(100));
+    drop(release);
+    holder.join().expect("holder");
+    bounded.join().expect("bounded");
+    other.join().expect("other");
+    assert_eq!(*order.lock().expect("order"), vec!["bounded", "other"]);
+}
+
+#[test]
+fn jmap_search_gives_up_behind_a_sync_whose_server_went_silent() {
+    let runtime = runtime_for_fakes();
+    let hold = Hold::new();
+    let server = runtime.block_on(async {
+        FakeJmap::builder()
+            .user("ana@example.org", "pw")
+            .email(FakeEmail {
+                id: "m1".into(),
+                mailbox_id: "mb-inbox".into(),
+                received_at: "2026-11-21T08:00:00Z".into(),
+                subject: "Hello".into(),
+                from: "bob@example.net".into(),
+                seen: false,
+                raw: "From: bob@example.net\r\nSubject: Hello\r\n\r\nBody\r\n".into(),
+            })
+            // Only a sync after the first asks for changes.
+            .fault(Fault::HoldOnce {
+                text: "Email/changes".into(),
+                hold: hold.clone(),
+            })
+            .start()
+            .await
+            .expect("fake jmap")
+    });
+    let dir = tempfile::tempdir().expect("tempdir");
+    let listener = Arc::new(Collect::default());
+    let (_lease, engine, _path, account) = jmap_engine_with(&dir, &server, listener.clone());
+    let inbox = engine
+        .refresh_folders(account.0)
+        .expect("folders")
+        .expect("an inbox");
+    assert_eq!(engine.sync_folder(inbox), Ok(1));
+    shorten(&engine);
+    listener.0.lock().expect("events").clear();
+    let gate = engine.account_lock(account);
+    let sync = {
+        let engine = engine.clone();
+        std::thread::spawn(move || engine.sync_folder(inbox))
+    };
+    until_reached(&runtime, &hold);
+    // The JMAP sync shows its count too.
+    until_held_by_a_connection(&gate);
+
+    let (searched, took) = search_guarded(&engine, inbox, "needle");
+    assert_eq!(searched, timeout());
+    within_bound(took);
+    assert_eq!(errors(&listener), vec![SyncErrorKind::Timeout], "once");
+    assert!(!gate.foreground_waiting());
+    assert!(!gate.is_free());
+    hold.release();
+    assert!(sync.join().expect("sync").is_ok());
+    assert!(gate.is_free());
+}
+
+#[test]
+fn jmap_search_waits_behind_a_holder_that_keeps_hearing_from_its_server() {
+    // The holder's count grows every tenth of the limit for three limits,
+    // as a JMAP sync's does while its answers arrive.
+    let runtime = runtime_for_fakes();
+    let server = runtime.block_on(async {
+        FakeJmap::builder()
+            .user("ana@example.org", "pw")
+            .email(FakeEmail {
+                id: "m1".into(),
+                mailbox_id: "mb-inbox".into(),
+                received_at: "2026-11-21T08:00:00Z".into(),
+                subject: "Hello needle".into(),
+                from: "bob@example.net".into(),
+                seen: false,
+                raw: "From: bob@example.net\r\nSubject: Hello needle\r\n\r\nBody\r\n".into(),
+            })
+            .start()
+            .await
+            .expect("fake jmap")
+    });
+    let dir = tempfile::tempdir().expect("tempdir");
+    let listener = Arc::new(Collect::default());
+    let (_lease, engine, _path, account) = jmap_engine_with(&dir, &server, listener.clone());
+    let inbox = engine
+        .refresh_folders(account.0)
+        .expect("folders")
+        .expect("an inbox");
+    assert_eq!(engine.sync_folder(inbox), Ok(1));
+    shorten(&engine);
+    listener.0.lock().expect("events").clear();
+    let gate = engine.account_lock(account);
+    let (taken_tx, taken_rx) = std::sync::mpsc::channel();
+    let holder = {
+        let gate = gate.clone();
+        std::thread::spawn(move || {
+            let _held = gate.lock();
+            let heard = Arc::new(std::sync::atomic::AtomicU64::new(0));
+            gate.show_heard(heard.clone());
+            let _ = taken_tx.send(());
+            for _ in 0..30 {
+                std::thread::sleep(LIMIT / 10);
+                heard.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            }
+        })
+    };
+    taken_rx
+        .recv_timeout(Duration::from_secs(30))
+        .expect("the holder took the lock");
+
+    let (searched, took) = search_guarded(&engine, inbox, "needle");
+    assert_eq!(searched, Ok(()), "after {took:?}");
+    assert!(took > LIMIT * 2, "it waited past the limit: {took:?}");
+    holder.join().expect("holder");
+    assert!(errors(&listener).is_empty());
+}
