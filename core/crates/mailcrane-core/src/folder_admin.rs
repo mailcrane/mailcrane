@@ -205,7 +205,9 @@ fn bad_in_name(c: char) -> bool {
 /// names by ([`mailcrane_mime::is_kept_joiner`], #1411): between two emoji,
 /// as in 👩‍💻, or two letters of one non-Latin script, as Indic words need;
 /// so does an emoji variation selector (U+FE0E, U+FE0F), kept right after
-/// an emoji as in ❤️ (#1498).
+/// an emoji as in ❤️ (#1498), a Mongolian free variation selector right
+/// after a Mongolian letter, and an ideographic variation selector right
+/// after a CJK ideograph, as in `葛<U+E0100>` (#1498 review).
 /// A zero-width non-joiner (U+200C) or an ideographic space (U+3000) is
 /// kept between non-ASCII letters or symbols: Persian words need the
 /// non-joiner, and an IME types U+3000 between CJK words (#1399 review).
@@ -215,8 +217,9 @@ pub fn joiner_in_word(chars: &[char], i: usize) -> bool {
     let Some(&c) = chars.get(i) else {
         return false;
     };
-    // A joiner, or a variation selector right after an emoji (#1498).
-    if mailcrane_mime::is_kept_joiner(chars, i) {
+    // A joiner, or a variation selector right after an emoji (#1498), a
+    // Mongolian letter or a CJK ideograph (#1498 review).
+    if kept_selector(chars, i) {
         return true;
     }
     // A kept emoji variation selector ends its emoji (#1498 self-review):
@@ -229,11 +232,20 @@ pub fn joiner_in_word(chars: &[char], i: usize) -> bool {
                     && !x.is_control()
                     && !mailcrane_mime::is_bidi_control(x)
                     && (!mailcrane_mime::is_invisible(x)
-                        || (x != mailcrane_mime::joiner::ZWJ
-                            && mailcrane_mime::is_kept_joiner(chars, j)))
+                        || (x != mailcrane_mime::joiner::ZWJ && kept_selector(chars, j)))
             })
     };
     matches!(c, '\u{200C}' | '\u{3000}') && letter(i.checked_sub(1)) && letter(i.checked_add(1))
+}
+
+/// Whether `chars[i]` is a joiner or variation selector kept for the
+/// character before it: [`mailcrane_mime::is_kept_joiner`] (the joiner and
+/// an emoji's VS15 or VS16), or [`mailcrane_mime::is_kept_variation_selector`]
+/// (a Mongolian free variation selector after a Mongolian letter, an
+/// ideographic variation selector after a CJK ideograph). The same selector
+/// after a Latin letter, as in `a<U+E0100>b`, isn't kept: it only hides.
+fn kept_selector(chars: &[char], i: usize) -> bool {
+    mailcrane_mime::is_kept_joiner(chars, i) || mailcrane_mime::is_kept_variation_selector(chars, i)
 }
 
 fn delimiter_of(f: &Folder) -> Option<char> {

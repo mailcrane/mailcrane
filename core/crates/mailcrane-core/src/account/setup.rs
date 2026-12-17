@@ -444,15 +444,17 @@ pub fn server_message(raw: &str) -> Option<String> {
     let no_bidi = mailcrane_mime::strip_bidi(raw);
     let mut out = String::new();
     let mut space = false;
-    for c in no_bidi.chars() {
+    let chars: Vec<char> = no_bidi.chars().collect();
+    for (i, &c) in chars.iter().enumerate() {
         if c.is_whitespace() {
             space = true;
             continue;
         }
         // Controls, and invisible characters (zero-width space and joiners,
         // soft hyphen, BOM: #939 review; variation selectors and the other
-        // default-ignorables: #1498) that could hide a link.
-        if c.is_control() || mailcrane_mime::is_invisible(c) {
+        // default-ignorables: #1498) that could hide a link. An emoji's own
+        // variation selector stays (#1498 review).
+        if c.is_control() || (mailcrane_mime::is_invisible(c) && !is_emoji_selector(&chars, i)) {
             continue;
         }
         if space && !out.is_empty() {
@@ -469,6 +471,14 @@ pub fn server_message(raw: &str) -> Option<String> {
         out = format!("{}…", cut.trim_end());
     }
     Some(out)
+}
+
+/// Whether `chars[i]` is VS15 or VS16 right after an emoji, as in ❤️
+/// ([`mailcrane_mime::is_kept_joiner`]). A zero-width joiner is not: it
+/// goes, as it always has here.
+fn is_emoji_selector(chars: &[char], i: usize) -> bool {
+    use mailcrane_mime::joiner::{VS15, VS16};
+    matches!(chars.get(i), Some(&(VS15 | VS16))) && mailcrane_mime::is_kept_joiner(chars, i)
 }
 
 fn map_imap(err: mailcrane_imap::ImapError) -> AddAccountError {

@@ -110,6 +110,17 @@ fn names_cannot_hide_or_reverse_characters() {
         "Sp\u{180B}am",
         "Dr\u{FFF0}afts",
         "\u{FE0F}\u{2764}",
+        // #1498 review: a Mongolian or ideographic variation selector, or
+        // VS16, after a Latin letter is only a look-alike.
+        "a\u{E0100}b",
+        "a\u{180B}b",
+        "paypa\u{FE0F}l",
+        "\u{E0100}\u{845B}",
+        "\u{180B}\u{182D}",
+        "\u{182D}\u{180B}\u{180B}",
+        "\u{845B}\u{E0100}\u{E0101}",
+        "\u{845B}\u{180B}",
+        "\u{182D}\u{E0100}",
     ] {
         assert_eq!(
             clean_folder_name(name, Some('/')),
@@ -137,6 +148,14 @@ fn names_cannot_hide_or_reverse_characters() {
         "1\u{FE0F}\u{20E3} First",
         "\u{2B50}\u{FE0F}\u{3000}仕事",
         "\u{2764}\u{FE0F}\u{200C}ی",
+        // #1498 review: an ideographic variation sequence (葛 with the
+        // Katsushika glyph, from the IVD) and a Mongolian free variation
+        // selector after a letter change how that character is drawn.
+        "\u{845B}\u{E0100}\u{98FE}",
+        "\u{845B}\u{E0100}\u{3000}\u{98FE}",
+        "\u{20B9F}\u{E0100}",
+        "\u{182E}\u{1823}\u{1829}\u{182D}\u{180B}\u{1823}\u{182F}",
+        "\u{1820}\u{180F} \u{1828}\u{180C}",
     ] {
         assert_eq!(
             clean_folder_name(name, Some('/')),

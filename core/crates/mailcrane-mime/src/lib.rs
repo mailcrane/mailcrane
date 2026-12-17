@@ -47,7 +47,7 @@ pub use build::{
 };
 pub use filename::safe_filename;
 pub use filename::{is_default_ignorable, is_invisible};
-pub use joiner::is_kept_joiner;
+pub use joiner::{is_kept_joiner, is_kept_variation_selector};
 pub use listed::{
     card_part, cid_url, forwarded_part_ids, is_listed, listed, listed_in_order, listed_part_ids,
     mentions_pgp, protocol_parts, shown_html, CID_URL_PREFIX, SHOWN_IMAGE_TYPES,

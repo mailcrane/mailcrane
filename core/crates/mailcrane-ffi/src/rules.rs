@@ -946,6 +946,25 @@ mod tests {
     }
 
     #[test]
+    fn a_rule_name_keeps_a_variation_selector_its_letter_uses() {
+        // #1498 review: an ideographic variation sequence and a Mongolian
+        // free variation selector stay; after a Latin letter they go.
+        for (name, want) in [
+            ("\u{845B}\u{E0100}\u{98FE}", "\u{845B}\u{E0100}\u{98FE}"),
+            (
+                "\u{182E}\u{1823}\u{1829}\u{182D}\u{180B}\u{1823}\u{182F}",
+                "\u{182E}\u{1823}\u{1829}\u{182D}\u{180B}\u{1823}\u{182F}",
+            ),
+            ("\u{2764}\u{FE0F} Love", "\u{2764}\u{FE0F} Love"),
+            ("a\u{E0100}b", "ab"),
+            ("a\u{180B}b", "ab"),
+            ("paypa\u{FE0F}l", "paypal"),
+        ] {
+            assert_eq!(rule_name(name), want, "{name:?}");
+        }
+    }
+
+    #[test]
     fn a_missing_folder_name_loses_bidi_and_control_characters() {
         // #1397: the name a deleted folder leaves on its rules is shown as
         // the folder list shows it.

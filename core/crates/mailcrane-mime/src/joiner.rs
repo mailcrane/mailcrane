@@ -70,6 +70,76 @@ fn is_kept_selector(chars: &[char], i: usize, vs: char) -> bool {
     vs == VS16 && matches!(prev, '0'..='9' | '#' | '*') && next == Some(KEYCAP)
 }
 
+/// Whether the Mongolian free variation selector or ideographic variation
+/// selector at `chars[i]` belongs to the letter before it, so a name typed
+/// with it keeps it (#1498 review). Like [`is_kept_joiner`]'s emoji
+/// selectors, these are Default_Ignorable_Code_Point (UAX #44) but pick
+/// how the character before them is drawn (Unicode §23.4, Variation
+/// Selectors):
+///
+/// - U+180B..U+180D and U+180F, MONGOLIAN FREE VARIATION SELECTOR ONE to
+///   FOUR, right after a Mongolian letter, where they pick one of the
+///   letter's written forms (the core spec's Mongolian section, "Free
+///   Variation Selectors"; `StandardizedVariants.txt` lists them only
+///   after letters);
+/// - U+E0100..U+E01EF, VARIATION SELECTOR-17 to 256, right after a
+///   Unified_Ideograph, where they pick a registered glyph such as the
+///   Katsushika form of 葛, `葛<U+E0100>` (UTS #37, Ideographic Variation
+///   Database: the base of an ideographic variation sequence is always a
+///   Unified_Ideograph, PropList.txt).
+///
+/// After any other character, a Latin letter included (`a<U+E0100>b`
+/// looks just like `ab`), at the start, or after another selector, it is
+/// only a way to hide, and `false`. `false` when `chars[i]` is neither.
+/// U+180E MONGOLIAN VOWEL SEPARATOR is not a selector and is never kept.
+pub fn is_kept_variation_selector(chars: &[char], i: usize) -> bool {
+    let Some(&c) = chars.get(i) else {
+        return false;
+    };
+    let Some(&prev) = i.checked_sub(1).and_then(|j| chars.get(j)) else {
+        return false;
+    };
+    match c {
+        '\u{180B}'..='\u{180D}' | '\u{180F}' => is_mongolian_letter(prev),
+        '\u{E0100}'..='\u{E01EF}' => is_unified_ideograph(prev),
+        _ => false,
+    }
+}
+
+/// A letter of the Mongolian block (Scripts.txt, general category Lo):
+/// U+1820..U+1878 and the Todo, Sibe, Manchu and Ali Gali letters
+/// U+1880..U+18AA. The vowel separator, the selectors, digits,
+/// punctuation and the Ali Gali marks (Mn) are not.
+fn is_mongolian_letter(c: char) -> bool {
+    matches!(c, '\u{1820}'..='\u{1878}' | '\u{1880}'..='\u{1884}' | '\u{1887}'..='\u{18A8}' | '\u{18AA}')
+}
+
+/// Unified_Ideograph (PropList.txt, Unicode 16): CJK Unified Ideographs,
+/// Extensions A to I, and the twelve unified ideographs in the
+/// compatibility block.
+fn is_unified_ideograph(c: char) -> bool {
+    matches!(
+        c,
+        '\u{3400}'..='\u{4DBF}'
+            | '\u{4E00}'..='\u{9FFF}'
+            | '\u{FA0E}'..='\u{FA0F}'
+            | '\u{FA11}'
+            | '\u{FA13}'..='\u{FA14}'
+            | '\u{FA1F}'
+            | '\u{FA21}'
+            | '\u{FA23}'..='\u{FA24}'
+            | '\u{FA27}'..='\u{FA29}'
+            | '\u{20000}'..='\u{2A6DF}'
+            | '\u{2A700}'..='\u{2B739}'
+            | '\u{2B740}'..='\u{2B81D}'
+            | '\u{2B820}'..='\u{2CEA1}'
+            | '\u{2CEB0}'..='\u{2EBE0}'
+            | '\u{2EBF0}'..='\u{2EE5D}'
+            | '\u{30000}'..='\u{3134A}'
+            | '\u{31350}'..='\u{323AF}'
+    )
+}
+
 /// [`is_kept_joiner`] for the zero-width joiner at `chars[i]`.
 fn is_kept_zwj(chars: &[char], i: usize) -> bool {
     let Some(&next) = i.checked_add(1).and_then(|j| chars.get(j)) else {
@@ -261,6 +331,49 @@ mod tests {
         assert!(!is_kept_joiner(&chars, 1));
         let chars: Vec<char> = "\u{2764}\u{E0100}".chars().collect();
         assert!(!is_kept_joiner(&chars, 1));
+    }
+
+    #[test]
+    fn mongolian_and_ideographic_selectors_are_kept_after_their_letter() {
+        // #1498 review: kept at `chars[1]`.
+        for s in [
+            "\u{182D}\u{180B}",
+            "\u{1820}\u{180C}",
+            "\u{1828}\u{180D}",
+            "\u{1828}\u{180F}",
+            "\u{18AA}\u{180B}",
+            "\u{845B}\u{E0100}",
+            "\u{3400}\u{E01EF}",
+            "\u{FA0E}\u{E0100}",
+            "\u{20B9F}\u{E0100}",
+            "\u{323AF}\u{E0100}",
+        ] {
+            let chars: Vec<char> = s.chars().collect();
+            assert!(is_kept_variation_selector(&chars, 1), "{s:?}");
+        }
+        // Not kept at `chars[1]`.
+        for s in [
+            "a\u{180B}",
+            "a\u{E0100}",
+            "\u{845B}\u{180B}",
+            "\u{182D}\u{E0100}",
+            "\u{1810}\u{180B}",
+            "\u{1885}\u{180B}",
+            "\u{182D}\u{180E}",
+            "\u{F900}\u{E0100}",
+            "\u{3000}\u{E0100}",
+            "\u{2764}\u{E0100}",
+            "\u{845B}\u{FE00}",
+            "\u{845B}\u{FE0F}",
+            "\u{180B}\u{180B}",
+            "\u{E0100}\u{E0100}",
+        ] {
+            let chars: Vec<char> = s.chars().collect();
+            assert!(!is_kept_variation_selector(&chars, 1), "{s:?}");
+        }
+        let chars: Vec<char> = "\u{180B}\u{E0100}".chars().collect();
+        assert!(!is_kept_variation_selector(&chars, 0));
+        assert!(!is_kept_variation_selector(&chars, 5));
     }
 
     #[test]

@@ -67,11 +67,20 @@ pub fn role_for_keyword(value: &str) -> Option<FolderRole> {
 /// `value` as [`SearchQuery::unreadable_dates`] lists it: without control or
 /// invisible characters (bidi controls among them, so the value can't
 /// reorder the note around it; the app isolates what is left), cut to
-/// [`MAX_UNREADABLE_DATE_CHARS`].
+/// [`MAX_UNREADABLE_DATE_CHARS`]. An emoji's own variation selector, as in
+/// ❤️, stays ([`mailcrane_mime::is_kept_joiner`], #1498 review).
 fn shown_date(value: &str) -> String {
-    value
-        .chars()
-        .filter(|&c| !c.is_control() && !mailcrane_mime::is_invisible(c))
+    use mailcrane_mime::joiner::{VS15, VS16};
+    let chars: Vec<char> = value.chars().collect();
+    chars
+        .iter()
+        .enumerate()
+        .filter(|&(i, &c)| {
+            !c.is_control()
+                && (!mailcrane_mime::is_invisible(c)
+                    || (matches!(c, VS15 | VS16) && mailcrane_mime::is_kept_joiner(&chars, i)))
+        })
+        .map(|(_, &c)| c)
         .take(MAX_UNREADABLE_DATE_CHARS)
         .collect()
 }
@@ -651,6 +660,9 @@ mod tests {
         // And variation selectors (#1498).
         let q = parse_query("before:\"a\u{FE00}b\u{E0100}c\"");
         assert_eq!(q.unreadable_dates, ["abc"]);
+        // Except an emoji's own (#1498 review).
+        let q = parse_query("before:\"\u{2764}\u{FE0F}a\u{FE0F}\"");
+        assert_eq!(q.unreadable_dates, ["\u{2764}\u{FE0F}a"]);
         // Nothing visible left: nothing to show.
         let q = parse_query("before:\u{202E}");
         assert!(q.unreadable_dates.is_empty());

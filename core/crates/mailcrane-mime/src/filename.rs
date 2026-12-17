@@ -4,6 +4,7 @@
 //! own copies, and the outgoing one let bidi controls through.
 
 use crate::bidi::is_bidi_control;
+use crate::joiner::{VS15, VS16};
 
 /// Windows device names, with or without an extension (`CON.txt` too),
 /// the superscript-digit ports and console names included (#755 review).
@@ -107,12 +108,46 @@ pub fn is_invisible(c: char) -> bool {
 /// Whether [`safe_filename`] drops `c` from a name: control characters, bidi
 /// controls, anything invisible ([`is_invisible`]) and `< > : " | ? *`. Public
 /// so a check on a name (the "open this file?" question, #1264) uses these
-/// rules and keeps no second copy of them.
+/// rules and keeps no second copy of them. The one exception needs the
+/// characters around `c`, so it isn't here: [`safe_filename`] keeps an
+/// emoji's own variation selector (VS15 or VS16 that
+/// [`crate::is_kept_joiner`] keeps, as in ❤️, #1498 review).
 pub fn is_dropped_from_name(c: char) -> bool {
     c.is_control()
         || is_bidi_control(c)
         || is_invisible(c)
         || matches!(c, '<' | '>' | ':' | '"' | '|' | '?' | '*')
+}
+
+/// Whether `chars[i]` is an emoji's own variation selector: VS15 or VS16
+/// that [`crate::is_kept_joiner`] keeps, so a name on disk or in a sent
+/// message reads as the message view shows it (#1498 review). The
+/// zero-width joiner of an emoji sequence still goes, as it always has.
+fn is_kept_emoji_selector(chars: &[char], i: usize) -> bool {
+    chars
+        .get(i)
+        .is_some_and(|&c| matches!(c, VS15 | VS16) && crate::is_kept_joiner(chars, i))
+}
+
+/// The first characters of `stem` that fit in `room` bytes, never splitting
+/// a character, and without a variation selector the cut left with
+/// nothing to belong to (a keycap's VS16 cut off from its U+20E3).
+fn cut_stem(stem: &str, room: usize) -> String {
+    let mut out = String::new();
+    for c in stem.chars() {
+        if out.len() + c.len_utf8() > room {
+            break;
+        }
+        out.push(c);
+    }
+    let chars: Vec<char> = out.chars().collect();
+    let lone = chars.len().checked_sub(1).is_some_and(|j| {
+        matches!(chars.get(j), Some(&(VS15 | VS16))) && !is_kept_emoji_selector(&chars, j)
+    });
+    if lone {
+        out.pop();
+    }
+    out
 }
 
 /// Most bytes in a file name (common file systems allow 255).
@@ -121,7 +156,8 @@ pub const MAX_NAME_BYTES: usize = 255;
 /// A safe file name made from a sender's: only its last path component; no
 /// control characters and nothing invisible ([`is_invisible`]: format
 /// characters such as the bidi controls, zero-width characters, the BOM and
-/// fillers) that could disguise the extension; every run of blanks one space,
+/// fillers) that could disguise the extension, except an emoji's own
+/// variation selector as in ❤️ (#1498 review); every run of blanks one space,
 /// so blanks can't push the real extension out of sight; none of
 /// `< > : " | ? *`; no leading dots or spaces, no trailing spaces or dots; not
 /// a Windows reserved name; at most [`MAX_NAME_BYTES`] with the extension
@@ -129,9 +165,10 @@ pub const MAX_NAME_BYTES: usize = 255;
 pub fn safe_filename(name: &str) -> String {
     // Only the last path component counts.
     let last = name.rsplit(['/', '\\']).next().unwrap_or_default();
+    let chars: Vec<char> = last.chars().collect();
     let mut cleaned = String::with_capacity(last.len());
-    for c in last.chars() {
-        if is_dropped_from_name(c) {
+    for (i, &c) in chars.iter().enumerate() {
+        if is_dropped_from_name(c) && !is_kept_emoji_selector(&chars, i) {
             continue;
         }
         // One space for any run of blanks (#755 review).
@@ -173,13 +210,7 @@ pub fn fit_filename(name: &str) -> String {
         _ => (name, ""),
     };
     let room = MAX_NAME_BYTES.saturating_sub(ext.len());
-    let mut out = String::new();
-    for c in stem.chars() {
-        if out.len() + c.len_utf8() > room {
-            break;
-        }
-        out.push(c);
-    }
+    let mut out = cut_stem(stem, room);
     out.push_str(ext);
     // A cut can leave a dot or space at the end (#755 review).
     let trimmed = out.trim_end_matches(|c: char| c == '.' || c.is_whitespace());
@@ -200,13 +231,7 @@ pub fn numbered_filename(name: &str, n: u32) -> String {
     };
     let suffix = format!(" ({n}){ext}");
     let room = MAX_NAME_BYTES.saturating_sub(suffix.len());
-    let mut out = String::new();
-    for c in stem.chars() {
-        if out.len() + c.len_utf8() > room {
-            break;
-        }
-        out.push(c);
-    }
+    let mut out = cut_stem(stem, room);
     out.push_str(&suffix);
     out
 }
@@ -341,10 +366,53 @@ mod tests {
     }
 
     #[test]
+    fn an_emoji_keeps_its_variation_selector() {
+        // #1498 review: saved and sent as the message view shows it.
+        for name in [
+            "\u{2764}\u{fe0f} notes.pdf",
+            "1\u{fe0f}\u{20e3} Intro.pdf",
+            "\u{2764}\u{fe0e}.txt",
+        ] {
+            assert_eq!(safe_filename(name), name, "{name:?}");
+        }
+        // After a letter, or with something hidden between, it goes; so
+        // does the joiner of an emoji sequence, as before.
+        assert_eq!(safe_filename("paypa\u{fe0f}l.pdf"), "paypal.pdf");
+        assert_eq!(safe_filename("invoice.pd\u{fe0f}f"), "invoice.pdf");
+        assert_eq!(
+            safe_filename("\u{2764}\u{200b}\u{fe0f}.txt"),
+            "\u{2764}.txt"
+        );
+        assert_eq!(
+            safe_filename("\u{1f469}\u{200d}\u{1f4bb}.txt"),
+            "\u{1f469}\u{1f4bb}.txt"
+        );
+    }
+
+    #[test]
     fn more_reserved_names() {
         for name in ["COM\u{b9}.txt", "lpt\u{b3}", "CONIN$", "conout$.log"] {
             assert!(safe_filename(name).starts_with('_'), "{name}");
         }
+    }
+
+    #[test]
+    fn a_cut_leaves_no_lone_variation_selector() {
+        // #1498 review: a keycap cut before its U+20E3 leaves a VS16 after
+        // a digit, which hides nothing but is no longer a keycap.
+        let name = format!("{}1\u{fe0f}\u{20e3}.pdf", "a".repeat(247));
+        assert_eq!(safe_filename(&name), format!("{}1.pdf", "a".repeat(247)));
+        let name = format!("{}1\u{fe0f}\u{20e3}.pdf", "a".repeat(243));
+        assert_eq!(
+            numbered_filename(&name, 2),
+            format!("{}1 (2).pdf", "a".repeat(243))
+        );
+        // An emoji's own selector stays when the cut falls right after it.
+        let name = format!("{}\u{2764}\u{fe0f}{}.pdf", "a".repeat(245), "b".repeat(20));
+        assert_eq!(
+            safe_filename(&name),
+            format!("{}\u{2764}\u{fe0f}.pdf", "a".repeat(245))
+        );
     }
 
     #[test]
@@ -379,7 +447,12 @@ mod tests {
             let out = safe_filename(&name);
             prop_assert!(!out.is_empty());
             prop_assert!(out.len() <= MAX_NAME_BYTES);
-            prop_assert!(!out.chars().any(|c| c.is_control() || is_bidi_control(c) || is_invisible(c)));
+            let chars: Vec<char> = out.chars().collect();
+            prop_assert!(!chars.iter().enumerate().any(|(i, &c)| c.is_control()
+                || is_bidi_control(c)
+                || (is_invisible(c)
+                    && !(matches!(c, crate::joiner::VS15 | crate::joiner::VS16)
+                        && crate::is_kept_joiner(&chars, i)))));
             prop_assert!(!out.contains("  "));
             prop_assert!(!out.contains(['/', '\\', '"']));
         }
