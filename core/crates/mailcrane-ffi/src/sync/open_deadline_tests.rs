@@ -8,7 +8,7 @@
 //! so [`LIMIT`] plus [`MARGIN`] tells the two apart.
 
 use super::pool::{PoolConfig, Retry};
-use super::prefetch_tests::{imap_engine, imap_engine_with, raws, runtime_for_fakes};
+use super::prefetch_tests::{imap_engine, imap_engine_with, on_wifi, raws, runtime_for_fakes};
 use super::push_tests::jmap_engine_with;
 use super::tests::Collect;
 use super::*;
@@ -1304,4 +1304,107 @@ fn jmap_search_waits_behind_a_holder_that_keeps_hearing_from_its_server() {
     assert!(took > LIMIT * 2, "it waited past the limit: {took:?}");
     holder.join().expect("holder");
     assert!(errors(&listener).is_empty());
+}
+
+#[test]
+fn search_gives_up_behind_a_silent_holder_while_another_call_uses_the_pooled_connection() {
+    // The pooled connection's bytes are another call's, one that holds no
+    // write lock: they don't count as the holder's (#2363 review).
+    let runtime = runtime_for_fakes();
+    let s = synced(&runtime, 2);
+    let trickle = twin(
+        &runtime,
+        &s.imap,
+        Fault::TrickleOnce {
+            text: "SELECT".into(),
+            chunk: 16,
+            every: LIMIT / 5,
+        },
+    );
+    s.move_to(&trickle);
+    let gate = s.engine.account_lock(s.account);
+    let (release, holder) = hold_without_a_count(&gate);
+    let (started_tx, started_rx) = std::sync::mpsc::channel();
+    let other = {
+        let engine = s.engine.clone();
+        let path = s.path.clone();
+        let account = s.account;
+        std::thread::spawn(move || {
+            let store = Store::open(&path).expect("store");
+            let cert = engine.extra_root_cert();
+            let login = || imap_login(&store, account, cert.as_deref());
+            engine
+                .pool
+                .run(account, login, Retry::Idempotent, &(), |session, ()| {
+                    let _ = started_tx.send(());
+                    Box::pin(async move {
+                        session
+                            .select("INBOX")
+                            .await
+                            .map(|_| ())
+                            .map_err(CoreSyncError::from)
+                    })
+                })
+                .is_ok()
+        })
+    };
+    started_rx
+        .recv_timeout(Duration::from_secs(30))
+        .expect("the other call has the pooled connection");
+
+    let (searched, took) = search_guarded(&s.engine, s.folder.0, "Message");
+    assert_eq!(searched, timeout());
+    within_bound(took);
+    drop(release);
+    holder.join().expect("holder");
+    assert!(other.join().expect("other"));
+}
+
+#[test]
+fn jmap_search_gives_up_behind_a_background_download_whose_server_went_silent() {
+    // The download shows its own requests' bytes (#2363 review): here none
+    // arrive, so the search gives up; bytes that keep arriving would keep
+    // it waiting, as for a JMAP sync.
+    let runtime = runtime_for_fakes();
+    let hold = Hold::new();
+    let server = runtime.block_on(async {
+        FakeJmap::builder()
+            .user("ana@example.org", "pw")
+            .email(FakeEmail {
+                id: "m1".into(),
+                mailbox_id: "mb-inbox".into(),
+                received_at: "2026-11-21T08:00:00Z".into(),
+                subject: "Hello needle".into(),
+                from: "bob@example.net".into(),
+                seen: false,
+                raw: "From: bob@example.net\r\nSubject: Hello needle\r\n\r\nBody\r\n".into(),
+            })
+            .fault(Fault::HoldOnce {
+                text: "/download/".into(),
+                hold: hold.clone(),
+            })
+            .start()
+            .await
+            .expect("fake jmap")
+    });
+    let dir = tempfile::tempdir().expect("tempdir");
+    let listener = Arc::new(Collect::default());
+    let (_lease, engine, _path, account) = jmap_engine_with(&dir, &server, listener.clone());
+    let inbox = engine
+        .refresh_folders(account.0)
+        .expect("folders")
+        .expect("an inbox");
+    shorten(&engine);
+    engine.set_device_conditions(on_wifi());
+    assert_eq!(engine.sync_folder(inbox), Ok(1));
+    until_reached(&runtime, &hold);
+    let gate = engine.account_lock(account);
+    until_held_by_a_connection(&gate);
+    listener.0.lock().expect("events").clear();
+
+    let (searched, took) = search_guarded(&engine, inbox, "needle");
+    assert_eq!(searched, timeout());
+    within_bound(took);
+    assert_eq!(errors(&listener), vec![SyncErrorKind::Timeout], "once");
+    hold.release();
 }

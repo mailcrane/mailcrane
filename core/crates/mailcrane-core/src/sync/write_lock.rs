@@ -28,7 +28,20 @@ struct Heard {
     /// How many times a count was shown or cleared: tells one holder's
     /// count from the next one's, even when both read the same (#2363).
     shown: u64,
-    received: Option<Arc<AtomicU64>>,
+    what: Shown,
+}
+
+/// What a holder shows.
+#[derive(Default)]
+enum Shown {
+    /// Nothing: as silence.
+    #[default]
+    Nothing,
+    /// The bytes its own connection has heard.
+    Count(Arc<AtomicU64>),
+    /// It works on the account's pooled connection, whose count the pool
+    /// shows.
+    Pooled,
 }
 
 impl WriteLock {
@@ -66,7 +79,24 @@ impl WriteLock {
     pub fn show_heard(&self, received: Option<Arc<AtomicU64>>) {
         let mut heard = self.heard.lock().unwrap_or_else(|p| p.into_inner());
         heard.shown = heard.shown.wrapping_add(1);
-        heard.received = received;
+        heard.what = received.map_or(Shown::Nothing, Shown::Count);
+    }
+
+    /// Shows that the holder works on the account's pooled connection, so
+    /// a call waiting for the lock may count the pool's bytes as the
+    /// holder's. Without it they are not: the pooled connection may be
+    /// another call's, one that holds no lock. Called by the holder only.
+    pub fn show_pooled(&self) {
+        let mut heard = self.heard.lock().unwrap_or_else(|p| p.into_inner());
+        heard.shown = heard.shown.wrapping_add(1);
+        heard.what = Shown::Pooled;
+    }
+
+    /// While the holder shows [`Self::show_pooled`], which time it was (a
+    /// number that changes with each new one); `None` otherwise.
+    pub fn shows_pooled(&self) -> Option<u64> {
+        let heard = self.heard.lock().unwrap_or_else(|p| p.into_inner());
+        matches!(heard.what, Shown::Pooled).then_some(heard.shown)
     }
 
     /// Which count the holder shows (a number that changes with each new
@@ -74,10 +104,10 @@ impl WriteLock {
     /// as for a holder with no connection of its own.
     pub fn heard(&self) -> Option<(u64, u64)> {
         let heard = self.heard.lock().unwrap_or_else(|p| p.into_inner());
-        heard
-            .received
-            .as_ref()
-            .map(|received| (heard.shown, received.load(Ordering::Relaxed)))
+        match &heard.what {
+            Shown::Count(received) => Some((heard.shown, received.load(Ordering::Relaxed))),
+            Shown::Nothing | Shown::Pooled => None,
+        }
     }
 }
 
@@ -112,5 +142,19 @@ mod tests {
         let second = lock.heard().expect("shown");
         assert_eq!(first.1, second.1);
         assert_ne!(first.0, second.0);
+    }
+
+    #[test]
+    fn a_pooled_holder_shows_no_count_of_its_own() {
+        let lock = WriteLock::default();
+        assert_eq!(lock.shows_pooled(), None);
+        let _held = lock.blocking_lock();
+        lock.show_pooled();
+        let first = lock.shows_pooled().expect("pooled");
+        assert_eq!(lock.heard(), None);
+        lock.show_pooled();
+        assert_ne!(lock.shows_pooled(), Some(first), "told apart");
+        lock.show_heard(Some(Arc::new(AtomicU64::new(0))));
+        assert_eq!(lock.shows_pooled(), None);
     }
 }

@@ -137,9 +137,11 @@ impl AccountGate {
     /// what is left of `deadline`, which the caller started before this
     /// and goes on with after it. The holder's bytes are the count it shows
     /// on the lock ([`WriteLock::show_heard`]: a sync on a connection of its
-    /// own), or while it shows none, `pooled`, the bytes on the account's
-    /// pooled connection (a background download or a pooled job holding
-    /// the lock), each with a key that changes with the count's owner. On
+    /// own), or while it shows that it works on the account's pooled
+    /// connection ([`WriteLock::show_pooled`]: a background download or a
+    /// pooled job), `pooled`, the bytes on that connection, each with a key
+    /// that changes with the count's owner. A holder that shows neither,
+    /// as one still connecting, is silent. On
     /// `runtime`, which must not be the caller's own (the wait blocks).
     /// Given up on, the lock is never taken.
     pub(crate) fn lock_within(
@@ -151,8 +153,11 @@ impl AccountGate {
         super::pool::check_lock_order();
         let _waiting = self.announce();
         let holder = || match self.write_lock.heard() {
-            Some((shown, bytes)) => Some(((true, shown), bytes)),
-            None => pooled().map(|(shown, bytes)| ((false, shown), bytes)),
+            Some((shown, bytes)) => Some(((true, shown, 0), bytes)),
+            None => {
+                let shown = self.write_lock.shows_pooled()?;
+                pooled().map(|(owner, bytes)| ((false, shown, owner), bytes))
+            }
         };
         let guard = runtime.block_on(deadline.lock_queued(self.write_lock.mutex(), holder))?;
         // A new holder: what the last one showed is no longer this one's.
@@ -164,6 +169,12 @@ impl AccountGate {
     /// waiting with [`Self::lock_within`] (#2363). By the holder only.
     pub(crate) fn show_heard(&self, received: Arc<AtomicU64>) {
         self.write_lock.show_heard(Some(received));
+    }
+
+    /// Shows that the holder works on the account's pooled connection
+    /// ([`WriteLock::show_pooled`], #2363). By the holder only.
+    pub(crate) fn show_pooled(&self) {
+        self.write_lock.show_pooled();
     }
 
     /// Marks a call the user waits for as waiting, until the returned guard
@@ -540,7 +551,8 @@ enum Link<'a> {
 
 impl Link<'_> {
     /// Downloads one batch. Blocking: IMAP runs on the pool's connection and
-    /// runtime, JMAP on `runtime`.
+    /// runtime, JMAP on `runtime`, adding the bytes it reads to `received`
+    /// (#2363).
     fn batch(
         &mut self,
         runtime: &tokio::runtime::Runtime,
@@ -548,6 +560,7 @@ impl Link<'_> {
         store: &Store,
         batch: &[Candidate],
         max_size: u32,
+        received: &Arc<AtomicU64>,
     ) -> Result<prefetch::BatchOutcome, CoreSyncError> {
         match self {
             Link::Imap {
@@ -586,7 +599,10 @@ impl Link<'_> {
                         PoolError::Connect(_) => CoreSyncError::Imap(ImapError::CannotConnect),
                     })
             }
-            Link::Jmap(syncer, _) => runtime.block_on(syncer.prefetch_batch(batch, max_size)),
+            Link::Jmap(syncer, _) => runtime.block_on(mailcrane_jmap::counting_reads(
+                received.clone(),
+                syncer.prefetch_batch(batch, max_size),
+            )),
         }
     }
 
@@ -598,13 +614,19 @@ impl Link<'_> {
         job: &PrefetchJob,
         store: &Store,
         batch: &[Candidate],
+        received: &Arc<AtomicU64>,
     ) -> Result<prefetch::BatchOutcome, CoreSyncError> {
         let (remote_name, uidvalidity) = match self {
             Link::Imap {
                 remote_name,
                 uidvalidity,
             } => (remote_name, uidvalidity),
-            Link::Jmap(syncer, _) => return runtime.block_on(syncer.text_batch(batch)),
+            Link::Jmap(syncer, _) => {
+                return runtime.block_on(mailcrane_jmap::counting_reads(
+                    received.clone(),
+                    syncer.text_batch(batch),
+                ));
+            }
         };
         let login = || imap_login(store, job.account, job.extra_root_cert.as_deref());
         let ctx = (store, remote_name.as_str(), *uidvalidity, job.folder, batch);
@@ -775,20 +797,31 @@ fn download(prefetcher: &Prefetcher, job: &PrefetchJob, cancel: &AtomicBool) {
         if batch.is_empty() {
             break;
         }
+        // What a search queued behind this counts as its bytes (#2363):
+        // over JMAP this batch's own requests, the connect's included;
+        // over IMAP the pooled connection's.
+        let received = Arc::new(AtomicU64::new(0));
+        job.gate.show_heard(received.clone());
         if link.is_none() {
-            link = runtime.block_on(connect(job, &store, &listener));
+            link = runtime.block_on(mailcrane_jmap::counting_reads(
+                received.clone(),
+                connect(job, &store, &listener),
+            ));
         }
         let Some(open) = link.as_mut() else {
             break;
         };
+        if matches!(open, Link::Imap { .. }) {
+            job.gate.show_pooled();
+        }
         let jmap = match open {
             Link::Jmap(_, epoch) => Some(*epoch),
             Link::Imap { .. } => None,
         };
         let result = if text {
-            open.text_batch(&runtime, job, &store, batch)
+            open.text_batch(&runtime, job, &store, batch, &received)
         } else {
-            open.batch(&runtime, job, &store, batch, limits.max_size)
+            open.batch(&runtime, job, &store, batch, limits.max_size, &received)
         };
         drop(guard);
         // Some bodies may be saved even when a later one failed.

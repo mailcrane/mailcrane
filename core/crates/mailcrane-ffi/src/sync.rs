@@ -1422,6 +1422,9 @@ impl SyncEngine {
         // Lock order: WriteLock, then the pooled connection (`pooled`).
         let lock = self.account_lock(account);
         let _guard = lock.lock();
+        // A search queued behind this counts the pooled connection's
+        // bytes as this job's (#2363).
+        lock.show_pooled();
         let mut job = Some(job);
         self.pooled(account, Retry::Never, move |store, session, listener| {
             match job.take() {
