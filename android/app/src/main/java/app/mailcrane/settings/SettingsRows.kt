@@ -5,8 +5,10 @@ import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.ColumnScope
 import androidx.compose.foundation.layout.PaddingValues
+import androidx.compose.foundation.layout.consumeWindowInsets
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.selection.toggleable
@@ -52,7 +54,14 @@ internal fun SettingsList(
     content: @Composable ColumnScope.() -> Unit,
 ) {
     Column(
-        Modifier.fillMaxSize().padding(padding).verticalScroll(scroll, flingBehavior = tapThroughFling()),
+        // Shrinks for the keyboard, so a field on a settings page (signature, server, authserv) is scrolled above it
+        // (#2357, as the rule editor).
+        Modifier
+            .fillMaxSize()
+            .padding(padding)
+            .consumeWindowInsets(padding)
+            .imePadding()
+            .verticalScroll(scroll, flingBehavior = tapThroughFling()),
         horizontalAlignment = Alignment.CenterHorizontally,
     ) {
         Column(modifier.widthIn(max = SETTINGS_MAX_WIDTH).fillMaxWidth(), content = content)
