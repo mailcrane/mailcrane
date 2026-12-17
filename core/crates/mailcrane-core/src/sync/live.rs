@@ -454,6 +454,9 @@ impl<'a, L: Fn() -> Result<ImapLogin, SyncErrorKind>> Source for ImapSource<'a, 
             None => {
                 // Folders were never listed for this account: do it now.
                 let _writing = self.write_lock.lock().await;
+                // A search queued behind this waits while the server answers
+                // (#2363).
+                self.write_lock.show_heard(Some(session.received_bytes()));
                 let folders = match session.list_folders().await {
                     Ok(folders) => folders,
                     Err(e) => {
@@ -548,6 +551,9 @@ impl Conn for ImapConn<'_> {
         // One writer per account: a sync the app started finishes first.
         let lock = self.write_lock.clone();
         let _writing = lock.lock().await;
+        // A search queued behind this waits while the server answers
+        // (#2363).
+        lock.show_heard(self.session.as_ref().map(Session::received_bytes));
         let result: Result<(), SyncErrorKind> = async {
             self.sync_inbox().await?;
             // What a sync from the app does next, so mail that arrives live is

@@ -14,17 +14,14 @@ pub mod prefetch;
 pub mod push;
 mod search;
 pub mod text_index;
+mod write_lock;
 pub use search::{drop_other_copies, server_match_keeps, ServerSearch};
 
 pub use incremental::{Strategy, SyncReport};
 pub use initial::{log_failure, repair_snippets, FailureLog, FolderSyncer, SyncConfig, SyncError};
 pub use jmap::{jmap_path_names, JmapSyncer};
 pub use local::push_local_changes;
-/// One per account: whoever holds it is the only one writing that
-/// account's synced mail to the database, so two syncs (live updates and a
-/// refresh, say) never fight over the write lock (issue #282). Held across
-/// a whole sync, including its network round trips; reads don't need it.
-pub type WriteLock = std::sync::Arc<tokio::sync::Mutex<()>>;
+pub use write_lock::WriteLock;
 
 pub use live::{
     live_stop, run_live_updates, ImapLogin, LiveAccount, LiveConfig, LiveStop, LiveStopSignal,

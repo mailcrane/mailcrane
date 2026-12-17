@@ -20,6 +20,7 @@
 //! downloaded. Failures are logged with the safe fields of `log_failure`
 //! and never reported to the user: the next sync carries on.
 
+use super::deadline::Deadline;
 use super::pool::PoolError;
 use super::*;
 use mailcrane_core::sync::prefetch::{
@@ -29,7 +30,7 @@ use mailcrane_core::sync::text_index;
 use mailcrane_core::sync::{JmapSyncer, WriteLock};
 use mailcrane_store::Protocol;
 use std::collections::HashSet;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 
 /// The "Download messages in the background" setting.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, uniffi::Enum)]
@@ -131,6 +132,54 @@ impl AccountGate {
         self.write_lock.blocking_lock()
     }
 
+    /// [`Self::lock`] for a call the user waits for that gives up on a
+    /// silent server (#2363): `None` once the holder has heard nothing for
+    /// what is left of `deadline`, which the caller started before this
+    /// and goes on with after it. The holder's bytes are the count it shows
+    /// on the lock ([`WriteLock::show_heard`]: a sync on a connection of its
+    /// own), or while it shows that it works on the account's pooled
+    /// connection ([`WriteLock::show_pooled`]: a background download or a
+    /// pooled job), `pooled`, the bytes on that connection, each with a key
+    /// that changes with the count's owner. A holder that shows neither,
+    /// as one still connecting, is silent. On
+    /// `runtime`, which must not be the caller's own (the wait blocks).
+    /// Given up on, the lock is never taken. Taken, `deadline` starts again
+    /// from then: a hand-over is no silence of the caller's own server,
+    /// which gets the whole limit for its first answer (#2363 review).
+    pub(crate) fn lock_within(
+        &self,
+        runtime: &tokio::runtime::Runtime,
+        deadline: &mut Deadline,
+        pooled: impl Fn() -> Option<(u64, u64)>,
+    ) -> Option<tokio::sync::MutexGuard<'_, ()>> {
+        super::pool::check_lock_order();
+        let _waiting = self.announce();
+        let holder = || match self.write_lock.heard() {
+            Some((shown, bytes)) => Some(((true, shown, 0), bytes)),
+            None => {
+                let shown = self.write_lock.shows_pooled()?;
+                pooled().map(|(owner, bytes)| ((false, shown, owner), bytes))
+            }
+        };
+        let guard = runtime.block_on(deadline.lock_queued(self.write_lock.mutex(), holder))?;
+        // A new holder: what the last one showed is no longer this one's.
+        self.write_lock.show_heard(None);
+        deadline.heard();
+        Some(guard)
+    }
+
+    /// Shows the bytes the holder's own connection has heard to calls
+    /// waiting with [`Self::lock_within`] (#2363). By the holder only.
+    pub(crate) fn show_heard(&self, received: Arc<AtomicU64>) {
+        self.write_lock.show_heard(Some(received));
+    }
+
+    /// Shows that the holder works on the account's pooled connection
+    /// ([`WriteLock::show_pooled`], #2363). By the holder only.
+    pub(crate) fn show_pooled(&self) {
+        self.write_lock.show_pooled();
+    }
+
     /// Marks a call the user waits for as waiting, until the returned guard
     /// is dropped, so background downloads give way from the start of the
     /// call rather than only once it reaches the lock.
@@ -156,7 +205,7 @@ impl AccountGate {
     }
 
     /// Whether a call the user waits for wants the lock.
-    fn foreground_waiting(&self) -> bool {
+    pub(super) fn foreground_waiting(&self) -> bool {
         self.waiting.load(Ordering::SeqCst) > 0
     }
 
@@ -171,6 +220,12 @@ impl AccountGate {
     #[cfg(test)]
     pub(crate) fn is_free(&self) -> bool {
         self.write_lock.try_lock().is_ok()
+    }
+
+    /// What the holder shows (tests).
+    #[cfg(test)]
+    pub(crate) fn heard(&self) -> Option<(u64, u64)> {
+        self.write_lock.heard()
     }
 }
 
@@ -499,7 +554,8 @@ enum Link<'a> {
 
 impl Link<'_> {
     /// Downloads one batch. Blocking: IMAP runs on the pool's connection and
-    /// runtime, JMAP on `runtime`.
+    /// runtime, JMAP on `runtime`, adding the bytes it reads to `received`
+    /// (#2363).
     fn batch(
         &mut self,
         runtime: &tokio::runtime::Runtime,
@@ -507,6 +563,7 @@ impl Link<'_> {
         store: &Store,
         batch: &[Candidate],
         max_size: u32,
+        received: &Arc<AtomicU64>,
     ) -> Result<prefetch::BatchOutcome, CoreSyncError> {
         match self {
             Link::Imap {
@@ -545,7 +602,10 @@ impl Link<'_> {
                         PoolError::Connect(_) => CoreSyncError::Imap(ImapError::CannotConnect),
                     })
             }
-            Link::Jmap(syncer, _) => runtime.block_on(syncer.prefetch_batch(batch, max_size)),
+            Link::Jmap(syncer, _) => runtime.block_on(mailcrane_jmap::counting_reads(
+                received.clone(),
+                syncer.prefetch_batch(batch, max_size),
+            )),
         }
     }
 
@@ -557,13 +617,19 @@ impl Link<'_> {
         job: &PrefetchJob,
         store: &Store,
         batch: &[Candidate],
+        received: &Arc<AtomicU64>,
     ) -> Result<prefetch::BatchOutcome, CoreSyncError> {
         let (remote_name, uidvalidity) = match self {
             Link::Imap {
                 remote_name,
                 uidvalidity,
             } => (remote_name, uidvalidity),
-            Link::Jmap(syncer, _) => return runtime.block_on(syncer.text_batch(batch)),
+            Link::Jmap(syncer, _) => {
+                return runtime.block_on(mailcrane_jmap::counting_reads(
+                    received.clone(),
+                    syncer.text_batch(batch),
+                ));
+            }
         };
         let login = || imap_login(store, job.account, job.extra_root_cert.as_deref());
         let ctx = (store, remote_name.as_str(), *uidvalidity, job.folder, batch);
@@ -734,20 +800,31 @@ fn download(prefetcher: &Prefetcher, job: &PrefetchJob, cancel: &AtomicBool) {
         if batch.is_empty() {
             break;
         }
+        // What a search queued behind this counts as its bytes (#2363):
+        // over JMAP this batch's own requests, the connect's included;
+        // over IMAP the pooled connection's.
+        let received = Arc::new(AtomicU64::new(0));
+        job.gate.show_heard(received.clone());
         if link.is_none() {
-            link = runtime.block_on(connect(job, &store, &listener));
+            link = runtime.block_on(mailcrane_jmap::counting_reads(
+                received.clone(),
+                connect(job, &store, &listener),
+            ));
         }
         let Some(open) = link.as_mut() else {
             break;
         };
+        if matches!(open, Link::Imap { .. }) {
+            job.gate.show_pooled();
+        }
         let jmap = match open {
             Link::Jmap(_, epoch) => Some(*epoch),
             Link::Imap { .. } => None,
         };
         let result = if text {
-            open.text_batch(&runtime, job, &store, batch)
+            open.text_batch(&runtime, job, &store, batch, &received)
         } else {
-            open.batch(&runtime, job, &store, batch, limits.max_size)
+            open.batch(&runtime, job, &store, batch, limits.max_size, &received)
         };
         drop(guard);
         // Some bodies may be saved even when a later one failed.

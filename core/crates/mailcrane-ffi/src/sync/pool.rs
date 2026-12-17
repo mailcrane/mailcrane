@@ -177,6 +177,13 @@ impl ConnectionPool {
         self.config().open_limit
     }
 
+    /// Which connection's bytes `account`'s pooled call, or the last one,
+    /// shows (a number that changes with each connection shown) and how
+    /// many bytes it has heard; `None` before any call has (#2363).
+    pub(crate) fn holder_heard(&self, account: AccountId) -> Option<(u64, u64)> {
+        self.queue(account).holder_shown()
+    }
+
     #[cfg(test)]
     pub(crate) fn set_config(&self, config: PoolConfig) {
         *self.config.lock().unwrap_or_else(|p| p.into_inner()) = config;
@@ -227,26 +234,26 @@ impl ConnectionPool {
         ctx: &C,
         job: impl for<'a> FnMut(&'a mut Session, &'a C) -> SyncFuture<'a, T>,
     ) -> Result<T, PoolError> {
-        self.run_as(account, login, retry, false, ctx, job)
+        self.run_as(account, login, retry, None, ctx, job)
     }
 
-    /// [`Self::run`], and if `bounded`, for a call the user waits for
+    /// [`Self::run`], and with a `deadline`, for a call the user waits for
     /// (#2340): it fails with `Timeout` once the server has been silent for
-    /// [`PoolConfig::open_limit`], counted from the call's start, so the
-    /// wait for the slot counts too, and again from each byte the server
-    /// sends. A connection given up on is dropped, never reused. The retry
+    /// what is left of it ([`PoolConfig::open_limit`], started by the
+    /// caller at the call's start, or once it took the account's write
+    /// lock, #2363, so the wait for the slot counts too), and
+    /// again from each byte the server sends. A connection given up on is dropped, never reused. The retry
     /// on a new connection runs only while a quarter of the limit is left.
     pub(crate) fn run_as<C, T>(
         self: &Arc<Self>,
         account: AccountId,
         login: impl Fn() -> Result<ImapLogin, events::SyncErrorKind>,
         retry: Retry,
-        bounded: bool,
+        mut deadline: Option<Deadline>,
         ctx: &C,
         mut job: impl for<'a> FnMut(&'a mut Session, &'a C) -> SyncFuture<'a, T>,
     ) -> Result<T, PoolError> {
         let config = self.config();
-        let mut deadline = bounded.then(|| Deadline::start(config.open_limit));
         self.start_sweeper();
         let slot = self.slot(account);
         let queue = self.queue(account);
@@ -482,8 +489,9 @@ struct Queue {
     /// them go first (#2340 review).
     bounded_waiting: AtomicUsize,
     /// The bytes heard on the connection by the call holding it, or the
-    /// last to hold it.
+    /// last to hold it, with how many were shown before it (#2363).
     holder: Mutex<Option<Arc<AtomicU64>>>,
+    shown: AtomicU64,
 }
 
 impl Queue {
@@ -493,13 +501,30 @@ impl Queue {
         let holder = self.holder.lock().unwrap_or_else(|p| p.into_inner());
         holder.as_ref().map(|heard| heard.load(Ordering::Relaxed))
     }
+
+    /// [`Self::holder_heard`] with a number that tells one connection's
+    /// count from the next one's (#2363).
+    fn holder_shown(&self) -> Option<(u64, u64)> {
+        let holder = self.holder.lock().unwrap_or_else(|p| p.into_inner());
+        let shown = self.shown.load(Ordering::Relaxed);
+        holder
+            .as_ref()
+            .map(|heard| (shown, heard.load(Ordering::Relaxed)))
+    }
 }
 
 /// Shows the bytes heard on the connection to calls waiting for it. Kept
 /// after the call lets go, so a waiter that takes the connection next still
 /// sees its last answer, which may have come just before (#2340 review).
 fn show_held(queue: &Queue, received: Arc<AtomicU64>) {
-    *queue.holder.lock().unwrap_or_else(|p| p.into_inner()) = Some(received);
+    let mut holder = queue.holder.lock().unwrap_or_else(|p| p.into_inner());
+    if !holder
+        .as_ref()
+        .is_some_and(|shown| Arc::ptr_eq(shown, &received))
+    {
+        queue.shown.fetch_add(1, Ordering::Relaxed);
+    }
+    *holder = Some(received);
 }
 
 /// Counts a bounded call as waiting for the connection while it lives.
