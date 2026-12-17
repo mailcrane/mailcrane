@@ -152,42 +152,12 @@ pub(crate) fn display_line(text: &str) -> String {
     one_line(&mailcrane_mime::strip_bidi(text))
 }
 
-/// Whether `c` is a Unicode Default_Ignorable_Code_Point (Unicode 15,
-/// DerivedCoreProperties.txt): it renders as nothing, so it can hide what an
-/// address or a type really is (#1696 review). The zero-width characters,
-/// bidi controls, variation selectors, fillers and tags among them.
-pub(crate) fn is_default_ignorable(c: char) -> bool {
-    matches!(
-        c,
-        '\u{ad}'
-            | '\u{34f}'
-            | '\u{61c}'
-            | '\u{115f}'..='\u{1160}'
-            | '\u{17b4}'..='\u{17b5}'
-            | '\u{180b}'..='\u{180f}'
-            | '\u{200b}'..='\u{200f}'
-            | '\u{202a}'..='\u{202e}'
-            | '\u{2060}'..='\u{206f}'
-            | '\u{3164}'
-            | '\u{fe00}'..='\u{fe0f}'
-            | '\u{feff}'
-            | '\u{ffa0}'
-            | '\u{fff0}'..='\u{fff8}'
-            | '\u{1bca0}'..='\u{1bca3}'
-            | '\u{1d173}'..='\u{1d17a}'
-            | '\u{e0000}'..='\u{e0fff}'
-    )
-}
-
 /// Whether [`display_bare`] drops `c`: a control character (C0 and C1),
-/// the line and paragraph separators U+2028 and U+2029, anything
-/// [`mailcrane_mime::is_invisible`] and every default-ignorable code point
-/// ([`is_default_ignorable`]).
+/// the line and paragraph separators U+2028 and U+2029, and anything
+/// [`mailcrane_mime::is_invisible`], every default-ignorable code point
+/// included.
 pub(crate) fn is_hidden(c: char) -> bool {
-    c.is_control()
-        || matches!(c, '\u{2028}' | '\u{2029}')
-        || mailcrane_mime::is_invisible(c)
-        || is_default_ignorable(c)
+    c.is_control() || matches!(c, '\u{2028}' | '\u{2029}') || mailcrane_mime::is_invisible(c)
 }
 
 /// [`display_line`] for a value that is shown but should hold no hidden
@@ -2518,7 +2488,9 @@ b@example.net"
     }
 
     #[test]
-    fn default_ignorables_are_the_unicode_list() {
+    fn every_default_ignorable_is_hidden() {
+        // The list itself is tested in mailcrane-mime (#1498); `is_hidden`
+        // drops one of each of its ranges.
         for c in [
             '\u{ad}',
             '\u{34f}',
@@ -2544,19 +2516,10 @@ b@example.net"
             '\u{e0100}',
             '\u{e0fff}',
         ] {
-            assert!(is_default_ignorable(c), "{c:?}");
+            assert!(is_hidden(c), "{c:?}");
         }
-        for c in [
-            'a',
-            '@',
-            '.',
-            ' ',
-            '\u{200a}',
-            '\u{2070}',
-            '\u{fff9}',
-            '\u{e1000}',
-        ] {
-            assert!(!is_default_ignorable(c), "{c:?}");
+        for c in ['a', '@', '.', ' ', '\u{200a}', '\u{2070}', '\u{e1000}'] {
+            assert!(!is_hidden(c), "{c:?}");
         }
     }
 
@@ -3429,6 +3392,17 @@ b@example.net"
         assert_eq!(display_filename("a\u{200D}.exe"), "a.exe");
         assert_eq!(display_filename("\u{1F469}\u{200D}.exe"), "\u{1F469}.exe");
         assert_eq!(display_filename("e\u{200D}x\u{200D}e"), "exe");
+        // #1498: a variation selector only after an emoji; the other
+        // default-ignorables never.
+        assert_eq!(
+            display_filename("\u{2764}\u{FE0F}.pdf"),
+            "\u{2764}\u{FE0F}.pdf"
+        );
+        assert_eq!(display_filename("invoice\u{FE0F}.exe"), "invoice.exe");
+        assert_eq!(
+            display_filename("in\u{FE00}vo\u{E0100}ice\u{180B}\u{FFF0}.exe"),
+            "invoice.exe"
+        );
         // A cut that ends on a kept joiner drops it.
         let long = format!("{}\u{1F469}.pdf", "\u{1F469}\u{200D}".repeat(600));
         let want = format!("{}\u{1F469}.pdf", "\u{1F469}\u{200D}".repeat(496));

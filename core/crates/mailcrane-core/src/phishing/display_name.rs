@@ -134,20 +134,12 @@ fn normalise(name: &str) -> String {
 }
 
 /// A character that renders as nothing, so it can split an address without
-/// showing: [`mailcrane_mime::is_invisible`] (format characters, bidi
-/// controls, fillers), the bidi controls, the variation selectors
-/// (U+FE00–U+FE0F, U+E0100–U+E01EF), the Mongolian free variation selectors
-/// (U+180B–U+180F) and the Khmer inherent vowels (U+17B4, U+17B5).
+/// showing: [`mailcrane_mime::is_invisible`] (every default-ignorable code
+/// point, the variation selectors, Mongolian free variation selectors and
+/// Khmer inherent vowels among them since #1498, format characters and
+/// fillers) and the bidi controls.
 fn shows_as_nothing(c: char) -> bool {
-    mailcrane_mime::is_invisible(c)
-        || mailcrane_mime::is_bidi_control(c)
-        || matches!(
-            c,
-            '\u{FE00}'..='\u{FE0F}'
-                | '\u{E0100}'..='\u{E01EF}'
-                | '\u{180B}'..='\u{180F}'
-                | '\u{17B4}'..='\u{17B5}'
-        )
+    mailcrane_mime::is_invisible(c) || mailcrane_mime::is_bidi_control(c)
 }
 
 fn is_local_char(c: char) -> bool {

@@ -412,7 +412,7 @@ fn subject_shows_as_compared(value: &str) -> bool {
 fn shown_line(text: &str) -> String {
     let kept: String = text
         .chars()
-        .filter(|&c| !crate::messages::is_default_ignorable(c))
+        .filter(|&c| !mailcrane_mime::is_default_ignorable(c))
         .collect();
     crate::messages::display_line(&kept).trim().to_owned()
 }
@@ -916,12 +916,14 @@ mod tests {
         drop(Store::open(&path).expect("store"));
         save_rule(path.clone(), None, input("\u{202E}XOBNI")).expect("saved");
         save_rule(path.clone(), None, input("Bills\u{200B}\u{2028}2026")).expect("saved");
+        // #1498: a variation selector after a letter, too.
+        save_rule(path.clone(), None, input("Bi\u{FE00}lls\u{FE0F}")).expect("saved");
         let names: Vec<String> = list_rules(path.clone())
             .expect("list")
             .into_iter()
             .map(|r| r.rule.name)
             .collect();
-        assert_eq!(names, ["XOBNI", "Bills 2026"]);
+        assert_eq!(names, ["XOBNI", "Bills 2026", "Bills"]);
         // Nothing visible left is no name; blanks left at the ends go.
         assert_eq!(
             save_rule(path.clone(), None, input("\u{202E}\u{200B}")),
@@ -938,9 +940,28 @@ mod tests {
             .expect("list")
             .into_iter()
             .map(|r| r.rule.name)
-            .skip(2)
+            .skip(3)
             .collect();
         assert_eq!(names, ["Bills", "👨\u{200D}👩\u{200D}👧 Family"]);
+    }
+
+    #[test]
+    fn a_rule_name_keeps_a_variation_selector_its_letter_uses() {
+        // #1498 review: an ideographic variation sequence and a Mongolian
+        // free variation selector stay; after a Latin letter they go.
+        for (name, want) in [
+            ("\u{845B}\u{E0100}\u{98FE}", "\u{845B}\u{E0100}\u{98FE}"),
+            (
+                "\u{182E}\u{1823}\u{1829}\u{182D}\u{180B}\u{1823}\u{182F}",
+                "\u{182E}\u{1823}\u{1829}\u{182D}\u{180B}\u{1823}\u{182F}",
+            ),
+            ("\u{2764}\u{FE0F} Love", "\u{2764}\u{FE0F} Love"),
+            ("a\u{E0100}b", "ab"),
+            ("a\u{180B}b", "ab"),
+            ("paypa\u{FE0F}l", "paypal"),
+        ] {
+            assert_eq!(rule_name(name), want, "{name:?}");
+        }
     }
 
     #[test]

@@ -279,6 +279,10 @@ fn mismatched_text_variants() {
         "Click https://example.com now",
         "(example.com)",
         "pay\u{200B}example.com",
+        // Unassigned default-ignorables draw as nothing too (#1498).
+        "exa\u{E0080}mple.com",
+        "exa\u{FFF0}mple.com",
+        "exa\u{E0FFF}mple.com",
     ] {
         assert!(has_mismatch(&warns(href, Some(text))), "{text:?}");
     }

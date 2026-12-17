@@ -138,6 +138,10 @@ fn values_are_normalised_or_refused() {
         "ana\u{7f}@example.org",
         "ana@exa\u{200d}mple.org",
         "ana\u{feff}@example.org",
+        // #1498: variation selectors and unassigned default-ignorables.
+        "ana\u{fe00}@example.org",
+        "ana@exa\u{e0100}mple.org",
+        "ana\u{fff0}@example.org",
     ] {
         assert_eq!(normalize(Address, bad), None, "{bad:?}");
     }
@@ -196,6 +200,31 @@ fn the_list_round_trips_and_ignores_repeats() {
         !untrust(&store, account, TrustKind::Domain, "example.org").expect("untrust"),
         "wasn't trusted"
     );
+}
+
+/// #1498 self-review: an entry an older check let in, and `normalize` now
+/// refuses, can still be removed from the list.
+#[test]
+fn an_entry_now_refused_can_still_be_removed() {
+    let (store, account) = store();
+    let old = "ana\u{fe00}@example.org";
+    assert_eq!(normalize(TrustKind::Address, old), None);
+    store
+        .trust_image_sender(account, TrustKind::Address, old, NOW)
+        .expect("saved before #1498");
+    assert!(untrust(&store, account, TrustKind::Address, old).expect("untrust"));
+    assert!(list(&store, account).expect("list").is_empty());
+    // A refused value that matches no entry is still Invalid, not a silent
+    // success (#1498 self-review round 2).
+    for bad in [old, "bad\nvalue", ""] {
+        assert!(
+            matches!(
+                untrust(&store, account, TrustKind::Address, bad),
+                Err(TrustError::Invalid)
+            ),
+            "{bad:?}"
+        );
+    }
 }
 
 /// #978 review: each half of the rule on its own, and DMARC only for exactly the From domain.

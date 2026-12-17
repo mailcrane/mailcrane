@@ -12,7 +12,7 @@ use crate::messages::one_line;
 use crate::sync::{SyncErrorKind, SyncFailure};
 use mailcrane_core::folder_admin;
 use mailcrane_core::lookalike::{has_latin_lookalike, latin_skeleton};
-use mailcrane_mime::joiner::ZWJ;
+use mailcrane_mime::joiner::{VS15, VS16, ZWJ};
 
 mod role_names {
     //! `ROLE_NAMES`: every name the apps show a standard folder by, in every
@@ -32,6 +32,13 @@ use role_names::ROLE_NAMES;
 /// space. A zero-width joiner stays where it joins two emoji, as in 👩‍💻, or
 /// two letters of one non-Latin script ([`mailcrane_mime::is_kept_joiner`],
 /// #1411); it can't sit next to a Latin letter, a digit or a blank there.
+/// The variation selectors and every other default-ignorable code point go
+/// too (#1498), except VS15 or VS16 right after an emoji, as in ❤️, or in a
+/// keycap, and a variation selector the letter before it uses
+/// ([`mailcrane_mime::is_kept_variation_selector`]: Mongolian after a
+/// Mongolian letter, ideographic after a CJK ideograph), so a name typed
+/// with one ([`folder_admin::joiner_in_word`]) shows as typed (#1498
+/// review).
 /// Cut to length as [`one_line`] cuts it.
 pub(crate) fn folder_name_line(name: &str) -> String {
     let chars: Vec<char> = name.chars().collect();
@@ -40,7 +47,9 @@ pub(crate) fn folder_name_line(name: &str) -> String {
         .enumerate()
         .filter(|&(i, &c)| {
             let hidden = mailcrane_mime::is_bidi_control(c) || mailcrane_mime::is_invisible(c);
-            !hidden || mailcrane_mime::is_kept_joiner(&chars, i)
+            !hidden
+                || mailcrane_mime::is_kept_joiner(&chars, i)
+                || mailcrane_mime::is_kept_variation_selector(&chars, i)
         })
         .map(|(_, &c)| {
             if c.is_control() || c.is_whitespace() {
@@ -261,11 +270,23 @@ impl Look {
         let shown = folder_name_line(&place.name);
         let shows = !shown.trim().is_empty();
         // Any character cleaning removes or turns into a space, CR, LF and
-        // NUL included (#1399 review).
-        let cleaned = shows && place.name.chars().any(cleaned_away);
+        // NUL included (#1399 review). An emoji variation selector cleaning
+        // keeps isn't one (#1498), nor is a Mongolian or ideographic one it
+        // keeps for its letter (#1498 review): each is told apart by
+        // spelling, below.
+        let chars: Vec<char> = place.name.chars().collect();
+        let kept_selector = |i: usize| {
+            (matches!(chars[i], VS15 | VS16) && mailcrane_mime::is_kept_joiner(&chars, i))
+                || mailcrane_mime::is_kept_variation_selector(&chars, i)
+        };
+        let cleaned =
+            shows && (0..chars.len()).any(|i| cleaned_away(chars[i]) && !kept_selector(i));
         // A look-alike letter counts as a change too (#1446): `QAаf9`, with
-        // a Cyrillic а, would read as a plain `QAaf9`.
-        let changed = cleaned || (shows && has_latin_lookalike(&place.name));
+        // a Cyrillic а, would read as a plain `QAaf9`. So does a kept emoji
+        // variation selector (#1498): `❤︎ Work` reads as `❤ Work`, but
+        // `⭐️ Work` next to `⭐️ WORK` is only a case variant.
+        let selected = (0..chars.len()).any(kept_selector);
+        let changed = cleaned || (shows && (has_latin_lookalike(&place.name) || selected));
         let (key, spelled) = if FolderRole::of(&folder.details) == Some(FolderRole::Inbox) {
             ("inbox".to_owned(), "inbox".to_owned())
         } else {
@@ -286,8 +307,11 @@ impl Look {
 /// or in a run look like none or one, so they go; a letter that looks like
 /// a Latin one reads as that letter ([`latin_skeleton`], #1446), before
 /// case is folded, since `В` looks like `B` but `в` doesn't look like `b`;
-/// case is folded; and a zero-width joiner [`folder_name_line`] kept is
-/// dropped, since `👨‍👩` can look like `👨👩` (#1411). Rows and role names
+/// case is folded; and a zero-width joiner or emoji variation selector
+/// [`folder_name_line`] kept is dropped, since `👨‍👩` can look like `👨👩`
+/// (#1411) and `❤︎` like `❤` (#1498); so is a Mongolian or ideographic
+/// variation selector it kept, since `葛<U+E0100>飾` can look like `葛飾`
+/// (#1498 review). Rows and role names
 /// go through this same function, so a translation's own case or blanks
 /// don't matter.
 fn look_key(shown: &str) -> String {
@@ -295,11 +319,25 @@ fn look_key(shown: &str) -> String {
         // Nothing to map; the common case, and every encoded name.
         return spelling_key(shown);
     }
-    spelling_key(&latin_skeleton(shown))
+    let shown: String = shown
+        .chars()
+        .filter(|&c| !is_variation_selector(c))
+        .collect();
+    spelling_key(&latin_skeleton(&shown))
+}
+
+/// A variation selector [`folder_name_line`] can keep: VS15 or VS16 after
+/// an emoji, or one [`mailcrane_mime::is_kept_variation_selector`] keeps.
+fn is_variation_selector(c: char) -> bool {
+    matches!(
+        c,
+        '\u{180B}'..='\u{180D}' | '\u{180F}' | '\u{FE00}'..='\u{FE0F}' | '\u{E0100}'..='\u{E01EF}'
+    )
 }
 
 /// [`look_key`] with look-alike letters left as they are: `qaаf9` (Cyrillic
-/// а) and `qaaf9` are spelled differently, `почта` and `ПОЧТА` aren't.
+/// а) and `qaaf9` are spelled differently, `почта` and `ПОЧТА` aren't. A
+/// kept emoji variation selector counts (#1498): `❤️ x` isn't `❤ x`.
 fn spelling_key(shown: &str) -> String {
     let unjoined: String = shown.chars().filter(|&c| c != ZWJ).collect();
     unjoined
@@ -310,7 +348,8 @@ fn spelling_key(shown: &str) -> String {
 }
 
 /// Whether [`folder_name_line`] removes `c` or shows it as a space. A
-/// joiner it keeps counts too: the row reads differently from its raw name.
+/// joiner it keeps counts too; an emoji variation selector it keeps is
+/// handled apart, by spelling ([`Look::of`], #1498).
 fn cleaned_away(c: char) -> bool {
     mailcrane_mime::is_bidi_control(c)
         || mailcrane_mime::is_invisible(c)
@@ -328,6 +367,11 @@ fn cleaned_away(c: char) -> bool {
 /// `ПОЧТА` is only a case variant, as `Work` next to `WORK` is. Any other
 /// row keeps its name, so a server can't make the real folder show an
 /// encoded one, and the outcome doesn't depend on the order or the row ids.
+/// The one exception is a row with a kept variation selector ([`Look::of`],
+/// #1498): `⭐️ Work`, as a phone keyboard types it, is encoded next to a
+/// plain `⭐ Work`, since the two read alike and nothing tells which one
+/// the user made. Before #1498 such a row was cleaned, so any sibling
+/// with its key had it encoded; now only one spelled differently does.
 /// Siblings share the nearest listed ancestor, or are both at the top level.
 ///
 /// The apps show standard folders by a translated name (#1408), so at the
@@ -2088,11 +2132,123 @@ mod tests {
     }
 
     #[test]
-    fn only_joiners_differ_from_the_old_cleaning() {
+    fn variation_selectors_stay_only_after_an_emoji() {
+        // #1498: a variation selector or other default-ignorable is removed,
+        // except VS15/VS16 right after an emoji or in a keycap.
+        for name in [
+            "\u{2764}\u{FE0F}",
+            "\u{2764}\u{FE0E} Love",
+            "\u{1F3F3}\u{FE0F}\u{200D}\u{1F308}",
+            "1\u{FE0F}\u{20E3} First",
+            "#\u{FE0F}\u{20E3}",
+        ] {
+            assert_eq!(folder_name_line(name), name, "{name:?}");
+        }
+        for (name, shown) in [
+            ("Tra\u{FE00}sh", "Trash"),
+            ("a\u{FE0F}", "a"),
+            ("1\u{FE0F}", "1"),
+            ("\u{FE0F}Inbox", "Inbox"),
+            ("\u{2764}\u{FE0F}\u{FE0F}", "\u{2764}\u{FE0F}"),
+            ("\u{2764}\u{FE00}", "\u{2764}"),
+            ("Tra\u{E0100}sh", "Trash"),
+            ("Sp\u{180B}am", "Spam"),
+            ("Sp\u{180F}am", "Spam"),
+            ("Ar\u{17B4}chive", "Archive"),
+            ("Ar\u{16FE4}chive", "Archive"),
+            ("Dr\u{2065}afts", "Drafts"),
+            ("Dr\u{FFF0}afts", "Drafts"),
+            ("Dr\u{E0000}afts", "Drafts"),
+            ("Dr\u{E0080}afts", "Drafts"),
+            ("Dr\u{E0FFF}afts", "Drafts"),
+            ("\u{FE00}\u{E0100}\u{180B}", ""),
+            // #1498 review: after a Latin letter they only hide.
+            ("a\u{E0100}b", "ab"),
+            ("a\u{180B}b", "ab"),
+            ("a\u{FE00}b", "ab"),
+        ] {
+            assert_eq!(folder_name_line(name), shown, "{name:?}");
+        }
+        // #1498 review: shown as typed ([`folder_admin::joiner_in_word`]),
+        // a variation selector the letter before it uses.
+        for name in [
+            "\u{845B}\u{E0100}\u{98FE}",
+            "\u{795E}\u{FE00}\u{793E}",
+            "\u{182E}\u{1823}\u{1829}\u{182D}\u{180B}\u{1823}\u{182F}",
+        ] {
+            assert_eq!(folder_name_line(name), name, "{name:?}");
+        }
+    }
+
+    #[test]
+    fn an_ideographic_variant_is_told_apart_from_its_plain_twin() {
+        // #1498 review: `葛<U+E0100>飾` keeps its selector, and next to a
+        // plain `葛飾` it is the one shown encoded.
+        let variant = "\u{845B}\u{E0100}\u{98FE}";
+        let plain = "\u{845B}\u{98FE}";
+        let variant_remote = mailcrane_imap::mutf7::encode(variant);
+        let plain_remote = mailcrane_imap::mutf7::encode(plain);
+        let (_dir, path, account, _) = setup_remote(&[
+            (variant, variant_remote.as_str(), None),
+            (plain, plain_remote.as_str(), None),
+        ]);
+        let mut names = shown_names(&path, account);
+        names.sort();
+        let mut want = [variant_remote.clone(), plain.to_owned()];
+        want.sort();
+        assert_eq!(names, want);
+        // Alone, it shows as typed.
+        let (_dir, path, account, _) = setup_remote(&[(variant, variant_remote.as_str(), None)]);
+        assert_eq!(shown_names(&path, account), [variant]);
+    }
+
+    #[test]
+    fn a_variation_selector_look_alike_of_trash_is_encoded() {
+        // #1498: `Tra&,gA-sh` is `Tra`, U+FE00, `sh`; `Tra&20DdAA-sh` holds
+        // U+E0100 as the surrogate pair DB40 DD00 (RFC 3501 §5.1.3).
+        let (_dir, path, account, _) = setup_remote(&[
+            ("Trash", "Trash", None),
+            ("Tra\u{FE00}sh", "Tra&,gA-sh", None),
+            ("Tra\u{E0100}sh", "Tra&20DdAA-sh", None),
+            ("Deleted Items", "Deleted Items", Some(StoreRole::Trash)),
+        ]);
+        let mut names = shown_names(&path, account);
+        names.sort();
+        assert_eq!(
+            names,
+            ["Deleted Items", "Tra&,gA-sh", "Tra&20DdAA-sh", "Trash"]
+        );
+    }
+
+    #[test]
+    fn an_emoji_selector_is_told_apart_by_spelling() {
+        // #1498 self-review: a kept VS16 alone doesn't make case variants
+        // encoded, but `❤︎ Work` and `❤️ Work` don't pass for the real
+        // `❤ Work`.
+        let (_dir, path, account, _) = setup_remote(&[
+            ("\u{2B50}\u{FE0F} Work", "&K1D+Dw- Work", None),
+            ("\u{2B50}\u{FE0F} WORK", "&K1D+Dw- WORK", None),
+        ]);
+        let mut names = shown_names(&path, account);
+        names.sort();
+        assert_eq!(names, ["\u{2B50}\u{FE0F} WORK", "\u{2B50}\u{FE0F} Work"]);
+
+        let (_dir, path, account, _) = setup_remote(&[
+            ("\u{2764} Work", "&J2Q- Work", None),
+            ("\u{2764}\u{FE0E} Work", "&J2T+Dg- Work", None),
+            ("\u{2764}\u{FE0F} Work", "&J2T+Dw- Work", None),
+        ]);
+        let mut names = shown_names(&path, account);
+        names.sort();
+        assert_eq!(names, ["&J2T+Dg- Work", "&J2T+Dw- Work", "\u{2764} Work"]);
+    }
+
+    #[test]
+    fn only_joiners_and_emoji_selectors_differ_from_the_old_cleaning() {
         // Every string of up to 4 chars from an alphabet of joiners, emoji,
         // modifiers, letters and other hidden characters: removing every
-        // ZWJ from the output gives what #1400's cleaning (which removed
-        // them all) gave.
+        // ZWJ and VS16 from the output gives what #1400's cleaning (which
+        // removed them all; VS16 is invisible since #1498) gave.
         let alphabet = [
             '\u{200D}',
             '\u{1F469}',
@@ -2135,7 +2291,7 @@ mod tests {
         for name in &names {
             let shown: String = folder_name_line(name)
                 .chars()
-                .filter(|&c| c != '\u{200D}')
+                .filter(|&c| c != '\u{200D}' && c != '\u{FE0F}')
                 .collect();
             assert_eq!(shown, old(name), "{name:?}");
         }

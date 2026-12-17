@@ -238,6 +238,16 @@ fn a_server_message_is_cleaned_before_it_can_be_shown() {
         server_message("exa\u{200B}mple.org\u{FEFF}/re\u{AD}set\u{2060}").as_deref(),
         Some("example.org/reset")
     );
+    // And the other default-ignorables: variation selectors, tags (#1498).
+    assert_eq!(
+        server_message("exa\u{FE00}mple.org/re\u{E0100}set\u{E0041}\u{2065}").as_deref(),
+        Some("example.org/reset")
+    );
+    // Except an emoji's own variation selector (#1498 review).
+    assert_eq!(
+        server_message("Welcome \u{2764}\u{FE0F} pay\u{FE0F}pal.com").as_deref(),
+        Some("Welcome \u{2764}\u{FE0F} paypal.com")
+    );
     let long = "a".repeat(500);
     let cut = server_message(&long).expect("kept");
     assert_eq!(cut.chars().count(), SERVER_MESSAGE_MAX_CHARS);
