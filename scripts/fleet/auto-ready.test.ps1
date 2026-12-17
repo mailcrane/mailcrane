@@ -184,6 +184,18 @@ $r = Invoke-AutoReady -Body "Part of #5, remaining:`n$line"
 Check (-not $r.Ready) "an empty remaining keeps it a draft ($($r.Out))"
 $r = Invoke-AutoReady -Body "~~~`nCloses #1`n~~~`n$line"
 Check (-not $r.Ready) "a Closes inside a ~~~ block doesn't count ($($r.Out))"
+# #2372: a body starting with U+FEFF (one or two) gets the verdict of the same body without it.
+$bom = [string][char]0xFEFF
+$r = Invoke-AutoReady -Body "${bom}Closes #1`n$line"
+Check ($r.Ready) "a BOM before the first line: ready like the plain body ($($r.Out))"
+$r = Invoke-AutoReady -Body "$bom${bom}No issue: a docs note.`n$line"
+Check ($r.Ready) "two BOMs before No issue: ready ($($r.Out))"
+$r = Invoke-AutoReady -Body "${bom}$line`nNo issue: x"
+Check ($r.Ready) "a BOM before the Self-review line: ready ($($r.Out))"
+$r = Invoke-AutoReady -Body "${bom}<!-- Closes #1 -->`n$line"
+Check (-not $r.Ready) "a BOM then an HTML comment: the comment is still dropped ($($r.Out))"
+$r = Invoke-AutoReady -Body "Tidies.`n${bom}No issue: x`n$line"
+Check (-not $r.Ready) "a mid-body U+FEFF is kept: its No issue line doesn't match ($($r.Out))"
 $r = Invoke-AutoReady -Labels 'docs' -Body $line
 Check (-not $r.Ready) "no fleet label: left alone ($($r.Out))"
 $r = Invoke-AutoReady -Head 'def456' -Body $line

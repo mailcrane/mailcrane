@@ -54,6 +54,21 @@ Check ((Get-ItemBoard @('area:ci') $null '' $true) -eq 'app') 'on the alpha path
 $alphaSet = Get-AlphaNumbers "- [ ] **#70 Release builds signed.**`n- [ ] #905 Drawer`n- [x] #895 done`nsee #12abc"
 Check ($alphaSet.ContainsKey(905) -and $alphaSet.ContainsKey(895) -and $alphaSet.ContainsKey(70) -and $alphaSet.ContainsKey(1017) -and $alphaSet.ContainsKey(1018) -and -not $alphaSet.ContainsKey(12)) 'the checklist''s numbers and the release items are the alpha path (#12abc is not a reference)'
 
+# A body that starts with U+FEFF (#2372) reads like the same body without it: Owner line, Closes #n.
+. (Join-Path $PSScriptRoot 'issue-refs.ps1')
+$ast = [System.Management.Automation.Language.Parser]::ParseFile($script, [ref]$null, [ref]$null)
+foreach ($fn in $ast.FindAll({ param($n) $n -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $n.Name -in 'Get-ClosedRefs', 'Get-PrSeat' }, $true)) {
+    . ([scriptblock]::Create($fn.Extent.Text))
+}
+$bom = [string][char]0xFEFF
+$seatOpts = @('dev1', 'dev2')
+foreach ($b in @("Owner: mailbot.dev2", "${bom}Owner: mailbot.dev2", "$bom${bom}Owner: mailbot.dev2`r`nCloses #5")) {
+    Check ((Get-PrSeat ([pscustomobject]@{ body = $b; author = [pscustomobject]@{ login = 'fleet-account' }; editor = $null }) 'fleet-account' $seatOpts).Seat -eq 'dev2') "an Owner line behind $($b.Length - 'Owner: mailbot.dev2'.Length) extra chars is read as dev2"
+}
+Check ((@(Get-ClosedRefs "${bom}Closes #12") -join ',') -eq '12') 'Closes #n behind a BOM links the issue'
+Check ((@(Get-ClosedRefs "${bom}${bom}Fixes #3`nlater ${bom}Closes #4") -join ',') -eq '3,4') 'two leading BOMs drop; the mid-body one is kept and the text still matches'
+Check (@(Get-ClosedRefs "$bom").Count -eq 0 -and @(Get-ClosedRefs $null).Count -eq 0) 'a body of only a BOM, and null, link nothing'
+
 $fake = Join-Path $dir 'gh.ps1'
 Set-Content -LiteralPath $fake -Encoding utf8 -Value @'
 $d = $env:FAKE_DIR

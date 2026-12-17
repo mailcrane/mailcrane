@@ -72,6 +72,10 @@ Check ($r.Code -eq 0 -and $r.Calls -match 'comment .*fixed by #686' -and $r.Call
 $r = Invoke-Close @('703') -Search '[{"number":704,"mergedAt":"2026-11-28T20:33:32Z","baseRefName":"website","body":"Closes #703"}]'
 Check ($r.Code -eq 0 -and $r.Calls -match 'merged into `website`') 'a merged website PR with Closes #n closes it'
 
+# 3b. #2372: a body that starts with a BOM finds its Closes line like the plain one.
+$r = Invoke-Close @('703') -Search ('[{"number":704,"mergedAt":"2026-11-28T20:33:32Z","baseRefName":"website","body":"' + [char]0xFEFF + 'Closes #703"}]')
+Check ($r.Code -eq 0 -and $r.Calls -match 'merged into `website`') 'a merged PR body with a BOM before Closes #n closes it'
+
 # 4. A merged PR that only mentions the number, without a closing keyword, doesn't.
 $r = Invoke-Close @('703') -Search '[{"number":705,"mergedAt":"2026-11-28T20:35:00Z","baseRefName":"website","body":"See #703 for the build fix"}]'
 Check ($r.Code -eq 2) 'a mere mention is not a fix'

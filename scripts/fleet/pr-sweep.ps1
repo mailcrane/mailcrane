@@ -689,7 +689,7 @@ function Get-PrSeat($Pr, [hashtable] $BoardSeat, [string] $Fleet) {
     if ($BoardSeat.ContainsKey($n)) { return $BoardSeat[$n] }
     if (-not "$Fleet".Trim() -or "$($Pr.author.login)" -ne $Fleet) { return $null }
     if ($Pr.editor -and "$($Pr.editor.login)" -and "$($Pr.editor.login)" -ne $Fleet) { return $null }
-    if ("$($Pr.body)" -match $OwnerLine) { return $Matches[1] }
+    if (("$($Pr.body)").TrimStart([char]0xFEFF) -match $OwnerLine) { return $Matches[1] }
     return $null
 }
 function Get-SeatSignals($Data, $PrRows, [datetime] $At, [string] $Fleet = '') {

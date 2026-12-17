@@ -63,6 +63,7 @@ function Exit-Error([string] $Why) {
 # gh, with its output as text; $null when it failed.
 # gh, with one retry on an HTTP 5xx and its status printed on any failure (gh-call.ps1, #960).
 . (Join-Path $PSScriptRoot 'gh-call.ps1')
+. (Join-Path $PSScriptRoot 'issue-refs.ps1')   # Remove-BodyBom (#2372)
 # -Once: no 5xx retry, for a comment, which a retry could post twice.
 function Invoke-Gh([string[]] $Arguments, [switch] $Once) { Invoke-GhCall $gh $Arguments -Once:$Once }
 
@@ -115,7 +116,7 @@ if ($Duplicate -gt 0) {
     if (-not $searchJson) { Exit-Error "merged PRs naming #$Issue couldn't be searched" }
     $keyword = "(?i)\b(close[sd]?|fix(e[sd])?|resolve[sd]?)\s*:?\s+#$Issue\b"
     foreach ($pr in @(($searchJson | ConvertFrom-Json).data.search.nodes)) {
-        if ($pr -and $pr.body -match $keyword) { $prs += $pr }
+        if ($pr -and (Remove-BodyBom "$($pr.body)") -match $keyword) { $prs += $pr }
     }
 
     # Rule 96 (#730): which issue a PR fixes comes from its body, which its author can edit after the

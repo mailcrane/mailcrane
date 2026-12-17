@@ -86,6 +86,7 @@ param(
 . (Join-Path $PSScriptRoot 'board-route.ps1')
 . (Join-Path $PSScriptRoot 'board-archive.ps1')
 . (Join-Path $PSScriptRoot 'board-fields.ps1')
+. (Join-Path $PSScriptRoot 'issue-refs.ps1')   # Remove-BodyBom (#2372)
 
 $gh = if ($env:BOARD_SYNC_GH) { $env:BOARD_SYNC_GH } else { 'gh' }
 
@@ -124,7 +125,7 @@ function Invoke-GraphQL([string] $Query, [string[]] $Variables) {
 
 # The issue numbers a PR body closes with a keyword (Closes/Fixes/Resolves #N).
 function Get-ClosedRefs([string] $Body) {
-    @([regex]::Matches($Body, '(?i)\b(?:close[sd]?|fix(?:e[sd])?|resolve[sd]?)\s*:?\s+#(\d+)') | ForEach-Object { [int]$_.Groups[1].Value }) |
+    @([regex]::Matches((Remove-BodyBom $Body), '(?i)\b(?:close[sd]?|fix(?:e[sd])?|resolve[sd]?)\s*:?\s+#(\d+)') | ForEach-Object { [int]$_.Groups[1].Value }) |
         Select-Object -Unique
 }
 
@@ -136,7 +137,7 @@ function Get-PrSeat($Pr, [string] $Fleet, [string[]] $Options) {
     if ($Pr.editor -and "$($Pr.editor.login)" -ne $Fleet) {
         return @{ Seat = $null; Note = "body last edited by $($Pr.editor.login), not the fleet account: Owner line ignored" }
     }
-    $m = [regex]::Match("$($Pr.body)", '(?im)^\s*Owner:\s*mailbot\.([a-z0-9]+)\s*$')
+    $m = [regex]::Match((Remove-BodyBom "$($Pr.body)"), '(?im)^\s*Owner:\s*mailbot\.([a-z0-9]+)\s*$')
     if (-not $m.Success) { return @{ Seat = $null; Note = 'no Owner: line' } }
     $seat = $m.Groups[1].Value
     if ($Options -notcontains $seat) { return @{ Seat = $null; Note = "Owner: mailbot.$seat isn't a Seat option: ignored" } }
@@ -167,7 +168,7 @@ function Get-Desired($Data, [string] $Fleet, [string[]] $SeatOptions, [hashtable
     # Numbers any open PR closes or names (Closes, Part of, Refs), whatever its labels: they have a PR, so aren't stuck.
     $partOf = @{}
     foreach ($pr in $repo.pullRequests.nodes) {
-        foreach ($m in [regex]::Matches("$($pr.body)", '(?im)\b(?:part of|refs?|related to)\s+#(\d+)')) { $partOf[[int]$m.Groups[1].Value] = $true }
+        foreach ($m in [regex]::Matches((Remove-BodyBom "$($pr.body)"), '(?im)\b(?:part of|refs?|related to)\s+#(\d+)')) { $partOf[[int]$m.Groups[1].Value] = $true }
         foreach ($n in (Get-ClosedRefs "$($pr.body)")) { $partOf[[int]$n] = $true }
     }
     foreach ($pr in $repo.pullRequests.nodes) {
@@ -267,7 +268,7 @@ function Get-BoardPlan($Open, [hashtable] $Boards, [string] $Fleet, [string[]] $
         if ($null -ne $files -and $files.Count -ge 100) { $files = $null }
         # On the alpha path: listed (or a release item), or a PR closing one that is.
         $alphaPath = $Alpha.ContainsKey($n) -or ($null -ne $c.files -and @(Get-ClosedRefs "$($c.body)" | Where-Object { $Alpha.ContainsKey([int]$_) }).Count -gt 0)
-        $target = if ($hasFleet) { Get-ItemBoard $labels $files "$($c.body)" $alphaPath "$($c.milestone.title)" } else { 'app' }
+        $target = if ($hasFleet) { Get-ItemBoard $labels $files (Remove-BodyBom "$($c.body)") $alphaPath "$($c.milestone.title)" } else { 'app' }
         $other = if ($target -eq 'app') { 'fleet' } else { 'app' }
         $on = if ($where.ContainsKey($n)) { $where[$n] } else { @{} }
         $state = "$($c.state)"
