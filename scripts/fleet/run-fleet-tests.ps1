@@ -54,6 +54,10 @@ not changed by either, so a slow run that passes still passes.
 -CheckTimes (#2092) is prepush's check: it runs nothing, prints one "fleet-times:" line per shard planned over
 -LimitSeconds (420: 70% of the 600 s a shard may take, #2305), and exits 1 on any. A test with no time file only warns (#2127): it is planned at the median.
 
+-Only (#1588) runs just the named tests of -Dir (test file names, as an array or one comma-separated string), for
+prepush-fleet-tests.ps1: each still gets its own process, time limit and job object. A name that isn't a test in
+-Dir is an error naming it, and nothing runs. The shard plan is made over the selected tests only.
+
 Over-recorded (#2346): the same check also warns when a passing test's record is more than -DriftFactor times what it took
 and more than -DriftMinSeconds above it ("recorded <n> s, took <m> s"), since a too-high record wastes shard room.
 
@@ -92,6 +96,8 @@ param(
     # The weight of every file when no test has a usable time file.
     [int] $DefaultSeconds = 60,
     [switch] $PlanOnly,
+    # #1588: run only these test file names (a comma-separated string is split; -File passes an array as one string).
+    [string[]] $Only = @(),
     # Prepush's check (#2092): run nothing; exit 1 when a shard's planned seconds are over -LimitSeconds.
     [switch] $CheckTimes,
     # #2346: after the run, write each passing test's measured seconds to its time file.
@@ -134,6 +140,16 @@ if ($all.Count -eq 0) {
     # A wrong folder must not pass as "0 tests passed" (#1139 self-review).
     Write-Host "::error title=Fleet script tests::no fleet test scripts found in $Dir"
     exit 1
+}
+$Only = @($Only | ForEach-Object { "$_" -split ',' } | ForEach-Object { $_.Trim() } | Where-Object { $_ })
+if ($Only.Count -gt 0) {
+    $known = @($all | ForEach-Object { $_.Name })
+    $unknown = @($Only | Where-Object { $known -cnotcontains $_ } | Select-Object -Unique)
+    if ($unknown.Count -gt 0) {
+        Write-Host "::error title=Fleet script tests::-Only names no test in ${Dir}: $($unknown -join ', ')"
+        exit 1
+    }
+    $all = @($all | Where-Object { $Only -ccontains $_.Name })
 }
 # Split by measured time (#2040, #2127). Each test's seconds come from <TimesDir>/<name>.json, { "seconds": <n> },
 # matched by exact name. A file that is missing, unreadable, not a JSON object, or whose "seconds" isn't a positive

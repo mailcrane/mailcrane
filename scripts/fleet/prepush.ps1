@@ -143,6 +143,12 @@ if ($fleetTests.Count -gt 0) {
     & (Get-Process -Id $PID).Path -NoProfile -ExecutionPolicy Bypass -File (Join-Path $PSScriptRoot 'run-fleet-tests.ps1') -CheckTimes -Dir (Join-Path $root 'scripts/fleet') -Shards $shards
     if ($LASTEXITCODE -ne 0) { $failed = $true }
 }
+# The fleet tests that belong to the changed scripts/fleet/*.ps1 or *.sh (#1588), within a time budget: a red one fails the push.
+$fleetScripts = @($changed | Where-Object { $_ -match '^scripts/fleet/[^/]+\.(ps1|sh)$' })
+if ($fleetScripts.Count -gt 0) {
+    & (Get-Process -Id $PID).Path -NoProfile -ExecutionPolicy Bypass -File (Join-Path $PSScriptRoot 'prepush-fleet-tests.ps1') -Base $Base -Files ($fleetScripts -join ',')
+    if ($LASTEXITCODE -ne 0) { $failed = $true }
+}
 if ($kotlin.Count -eq 0 -and $rust.Count -eq 0) {
     Write-Host "prepush: no Kotlin or Rust changes against $Base"
 }

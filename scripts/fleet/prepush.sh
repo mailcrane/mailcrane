@@ -282,6 +282,18 @@ if [ -n "$fleet_tests" ]; then
         "$ps" -NoProfile -ExecutionPolicy Bypass -File "$(cd "$(dirname "$0")" && pwd)/run-fleet-tests.ps1" -CheckTimes -Dir "$root/scripts/fleet" -Shards "${shards:-5}" || failed=1
     fi
 fi
+# The fleet tests that belong to the changed scripts/fleet/*.ps1 or *.sh (#1588, prepush.ps1's twin), within a time budget.
+fleet_scripts=$(printf '%s\n' "$changed" | grep -E '^scripts/fleet/[^/]+\.(ps1|sh)$' | paste -sd, - || true)
+if [ -n "$fleet_scripts" ]; then
+    ps=""
+    if command -v powershell.exe >/dev/null 2>&1; then ps=powershell.exe
+    elif command -v pwsh >/dev/null 2>&1; then ps=pwsh; fi
+    if [ -z "$ps" ]; then
+        echo "prepush: no PowerShell on PATH, so CI's fleet job runs the fleet tests of the changed scripts."
+    else
+        "$ps" -NoProfile -ExecutionPolicy Bypass -File "$(cd "$(dirname "$0")" && pwd)/prepush-fleet-tests.ps1" -Base "$base" -Files "$fleet_scripts" || failed=1
+    fi
+fi
 if [ -z "$kotlin" ] && [ -z "$rust" ]; then
     echo "prepush: no Kotlin or Rust changes against $base"
 fi
