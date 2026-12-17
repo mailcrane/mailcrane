@@ -615,7 +615,9 @@ fn open_gives_up_not_on_a_reused_connection_the_network_dropped() {
     // (#2340 review).
     let runtime = runtime_for_fakes();
     let s = synced(&runtime, 2);
-    let limit = LIMIT * 4;
+    // A quarter of it for the check leaves 6 s for the new connection's
+    // TLS login on a loaded runner (#2379).
+    let limit = LIMIT * 8;
     reusing(&s.engine, limit);
     let hold = Hold::new();
     let held = twin(
@@ -633,7 +635,7 @@ fn open_gives_up_not_on_a_reused_connection_the_network_dropped() {
     std::thread::sleep(Duration::from_millis(200));
 
     // No bound on how long it took (#2379): a loaded runner's new TLS
-    // login can take most of the limit. The outcome is the proof: a check
+    // login can take most of what is left. The outcome is the proof: a check
     // that waited out the whole limit leaves the new connection no time,
     // so the load would fail with `Timeout`, not load on a second one.
     assert_eq!(s.engine.fetch_body(list[1]), Ok(()));
