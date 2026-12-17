@@ -86,12 +86,22 @@ fn is_kept_selector(chars: &[char], i: usize, vs: char) -> bool {
 ///   Unified_Ideograph, where they pick a registered glyph such as the
 ///   Katsushika form of 葛, `葛<U+E0100>` (UTS #37, Ideographic Variation
 ///   Database: the base of an ideographic variation sequence is always a
-///   Unified_Ideograph, PropList.txt).
+///   Unified_Ideograph, PropList.txt);
+/// - U+FE00..U+FE02, VARIATION SELECTOR-1 to 3, right after a
+///   Unified_Ideograph, where they pick the glyph of a CJK compatibility
+///   ideograph (`StandardizedVariants.txt`, "CJK compatibility ideographs
+///   variation sequences", whose selectors are only these three).
+///
+/// The other standardized sequences on U+FE00..U+FE0F (math symbols,
+/// Myanmar, Phags-pa and so on) aren't kept: none is needed to spell a
+/// name.
 ///
 /// After any other character, a Latin letter included (`a<U+E0100>b`
 /// looks just like `ab`), at the start, or after another selector, it is
 /// only a way to hide, and `false`. `false` when `chars[i]` is neither.
 /// U+180E MONGOLIAN VOWEL SEPARATOR is not a selector and is never kept.
+/// Typed folder and rule names and the folder list use this; attachment
+/// and other shown names don't.
 pub fn is_kept_variation_selector(chars: &[char], i: usize) -> bool {
     let Some(&c) = chars.get(i) else {
         return false;
@@ -101,7 +111,7 @@ pub fn is_kept_variation_selector(chars: &[char], i: usize) -> bool {
     };
     match c {
         '\u{180B}'..='\u{180D}' | '\u{180F}' => is_mongolian_letter(prev),
-        '\u{E0100}'..='\u{E01EF}' => is_unified_ideograph(prev),
+        '\u{FE00}'..='\u{FE02}' | '\u{E0100}'..='\u{E01EF}' => is_unified_ideograph(prev),
         _ => false,
     }
 }
@@ -347,6 +357,8 @@ mod tests {
             "\u{FA0E}\u{E0100}",
             "\u{20B9F}\u{E0100}",
             "\u{323AF}\u{E0100}",
+            "\u{795E}\u{FE00}",
+            "\u{4E0D}\u{FE02}",
         ] {
             let chars: Vec<char> = s.chars().collect();
             assert!(is_kept_variation_selector(&chars, 1), "{s:?}");
@@ -363,8 +375,10 @@ mod tests {
             "\u{F900}\u{E0100}",
             "\u{3000}\u{E0100}",
             "\u{2764}\u{E0100}",
-            "\u{845B}\u{FE00}",
+            "\u{845B}\u{FE03}",
             "\u{845B}\u{FE0F}",
+            "a\u{FE00}",
+            "\u{2229}\u{FE00}",
             "\u{180B}\u{180B}",
             "\u{E0100}\u{E0100}",
         ] {

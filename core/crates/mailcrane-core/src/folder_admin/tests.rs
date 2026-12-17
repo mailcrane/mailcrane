@@ -154,6 +154,8 @@ fn names_cannot_hide_or_reverse_characters() {
         "\u{845B}\u{E0100}\u{98FE}",
         "\u{845B}\u{E0100}\u{3000}\u{98FE}",
         "\u{20B9F}\u{E0100}",
+        // A CJK compatibility variation sequence (StandardizedVariants.txt).
+        "\u{795E}\u{FE00}\u{793E}",
         "\u{182E}\u{1823}\u{1829}\u{182D}\u{180B}\u{1823}\u{182F}",
         "\u{1820}\u{180F} \u{1828}\u{180C}",
     ] {
