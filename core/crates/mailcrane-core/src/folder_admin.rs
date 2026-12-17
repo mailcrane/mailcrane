@@ -219,18 +219,21 @@ pub fn joiner_in_word(chars: &[char], i: usize) -> bool {
     if mailcrane_mime::is_kept_joiner(chars, i) {
         return true;
     }
-    let prev = i.checked_sub(1).and_then(|j| chars.get(j)).copied();
-    let next = i.checked_add(1).and_then(|j| chars.get(j)).copied();
-    let letter = |x: Option<char>| {
-        x.is_some_and(|x| {
-            !x.is_ascii()
-                && !x.is_whitespace()
-                && !x.is_control()
-                && !mailcrane_mime::is_bidi_control(x)
-                && !mailcrane_mime::is_invisible(x)
-        })
+    // A kept emoji variation selector ends its emoji (#1498 self-review):
+    // `⭐️<U+3000>仕事` keeps the space as `⭐<U+3000>仕事` does.
+    let letter = |j: Option<usize>| {
+        j.and_then(|j| chars.get(j).map(|&x| (j, x)))
+            .is_some_and(|(j, x)| {
+                !x.is_ascii()
+                    && !x.is_whitespace()
+                    && !x.is_control()
+                    && !mailcrane_mime::is_bidi_control(x)
+                    && (!mailcrane_mime::is_invisible(x)
+                        || (x != mailcrane_mime::joiner::ZWJ
+                            && mailcrane_mime::is_kept_joiner(chars, j)))
+            })
     };
-    matches!(c, '\u{200C}' | '\u{3000}') && letter(prev) && letter(next)
+    matches!(c, '\u{200C}' | '\u{3000}') && letter(i.checked_sub(1)) && letter(i.checked_add(1))
 }
 
 fn delimiter_of(f: &Folder) -> Option<char> {

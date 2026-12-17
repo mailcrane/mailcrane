@@ -202,6 +202,20 @@ fn the_list_round_trips_and_ignores_repeats() {
     );
 }
 
+/// #1498 self-review: an entry an older check let in, and `normalize` now
+/// refuses, can still be removed from the list.
+#[test]
+fn an_entry_now_refused_can_still_be_removed() {
+    let (store, account) = store();
+    let old = "ana\u{fe00}@example.org";
+    assert_eq!(normalize(TrustKind::Address, old), None);
+    store
+        .trust_image_sender(account, TrustKind::Address, old, NOW)
+        .expect("saved before #1498");
+    assert!(untrust(&store, account, TrustKind::Address, old).expect("untrust"));
+    assert!(list(&store, account).expect("list").is_empty());
+}
+
 /// #978 review: each half of the rule on its own, and DMARC only for exactly the From domain.
 #[test]
 fn dkim_alone_or_dmarc_alone_for_exactly_the_from_domain() {

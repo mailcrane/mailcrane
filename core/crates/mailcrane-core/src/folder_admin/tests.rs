@@ -135,6 +135,8 @@ fn names_cannot_hide_or_reverse_characters() {
         "\u{2764}\u{FE0F}\u{200D}\u{1F525}",
         "\u{2764}\u{FE0F} Love",
         "1\u{FE0F}\u{20E3} First",
+        "\u{2B50}\u{FE0F}\u{3000}仕事",
+        "\u{2764}\u{FE0F}\u{200C}ی",
     ] {
         assert_eq!(
             clean_folder_name(name, Some('/')),

@@ -391,40 +391,28 @@ fn sanitize_within(
 /// joiners, bidi controls, word joiner, BOM, tags), other invisible fillers
 /// and the very narrow spaces (six-per-em, punctuation, thin, hair, narrow
 /// no-break, medium mathematical). Removing one can only join the text either
-/// side of it, which never hides a host from the check.
+/// side of it, which never hides a host from the check. Every
+/// default-ignorable counts, unassigned ones included
+/// ([`is_default_ignorable`](crate::is_default_ignorable),
+/// #1498).
 pub fn invisible_in_link_text(c: char) -> bool {
-    matches!(
-        u32::from(c),
-        0xAD | 0x34F
-            | 0x600..=0x605
-            | 0x61C
-            | 0x6DD
-            | 0x70F
-            | 0x890..=0x891
-            | 0x8E2
-            | 0x115F
-            | 0x1160
-            | 0x17B4
-            | 0x17B5
-            | 0x180B..=0x180F
-            | 0x2006
-            | 0x2008..=0x200F
-            | 0x202A..=0x202F
-            | 0x205F..=0x206F
-            | 0x3164
-            | 0xFE00..=0xFE0F
-            | 0xFEFF
-            | 0xFFA0
-            | 0xFFF9..=0xFFFB
-            | 0x110BD
-            | 0x110CD
-            | 0x13430..=0x1343F
-            | 0x1BCA0..=0x1BCA3
-            | 0x1D173..=0x1D17A
-            | 0xE0001
-            | 0xE0020..=0xE007F
-            | 0xE0100..=0xE01EF
-    )
+    crate::is_default_ignorable(c)
+        || matches!(
+            u32::from(c),
+            0x600..=0x605
+                | 0x6DD
+                | 0x70F
+                | 0x890..=0x891
+                | 0x8E2
+                | 0x2006
+                | 0x2008..=0x200A
+                | 0x202F
+                | 0x205F
+                | 0xFFF9..=0xFFFB
+                | 0x110BD
+                | 0x110CD
+                | 0x13430..=0x1343F
+        )
 }
 
 /// Blank characters as wide as a space that Unicode doesn't class as

@@ -264,11 +264,19 @@ impl Look {
         let shown = folder_name_line(&place.name);
         let shows = !shown.trim().is_empty();
         // Any character cleaning removes or turns into a space, CR, LF and
-        // NUL included (#1399 review).
-        let cleaned = shows && place.name.chars().any(cleaned_away);
+        // NUL included (#1399 review). An emoji variation selector cleaning
+        // keeps isn't one (#1498): it's told apart by spelling, below.
+        let chars: Vec<char> = place.name.chars().collect();
+        let kept_selector =
+            |i: usize| matches!(chars[i], VS15 | VS16) && mailcrane_mime::is_kept_joiner(&chars, i);
+        let cleaned =
+            shows && (0..chars.len()).any(|i| cleaned_away(chars[i]) && !kept_selector(i));
         // A look-alike letter counts as a change too (#1446): `QAаf9`, with
-        // a Cyrillic а, would read as a plain `QAaf9`.
-        let changed = cleaned || (shows && has_latin_lookalike(&place.name));
+        // a Cyrillic а, would read as a plain `QAaf9`. So does a kept emoji
+        // variation selector (#1498): `❤︎ Work` reads as `❤ Work`, but
+        // `⭐️ Work` next to `⭐️ WORK` is only a case variant.
+        let selected = (0..chars.len()).any(kept_selector);
+        let changed = cleaned || (shows && (has_latin_lookalike(&place.name) || selected));
         let (key, spelled) = if FolderRole::of(&folder.details) == Some(FolderRole::Inbox) {
             ("inbox".to_owned(), "inbox".to_owned())
         } else {
@@ -289,8 +297,9 @@ impl Look {
 /// or in a run look like none or one, so they go; a letter that looks like
 /// a Latin one reads as that letter ([`latin_skeleton`], #1446), before
 /// case is folded, since `В` looks like `B` but `в` doesn't look like `b`;
-/// case is folded; and a zero-width joiner [`folder_name_line`] kept is
-/// dropped, since `👨‍👩` can look like `👨👩` (#1411). Rows and role names
+/// case is folded; and a zero-width joiner or emoji variation selector
+/// [`folder_name_line`] kept is dropped, since `👨‍👩` can look like `👨👩`
+/// (#1411) and `❤︎` like `❤` (#1498). Rows and role names
 /// go through this same function, so a translation's own case or blanks
 /// don't matter.
 fn look_key(shown: &str) -> String {
@@ -298,17 +307,18 @@ fn look_key(shown: &str) -> String {
         // Nothing to map; the common case, and every encoded name.
         return spelling_key(shown);
     }
-    spelling_key(&latin_skeleton(shown))
+    let shown: String = shown
+        .chars()
+        .filter(|&c| !matches!(c, VS15 | VS16))
+        .collect();
+    spelling_key(&latin_skeleton(&shown))
 }
 
 /// [`look_key`] with look-alike letters left as they are: `qaаf9` (Cyrillic
-/// а) and `qaaf9` are spelled differently, `почта` and `ПОЧТА` aren't.
+/// а) and `qaaf9` are spelled differently, `почта` and `ПОЧТА` aren't. A
+/// kept emoji variation selector counts (#1498): `❤️ x` isn't `❤ x`.
 fn spelling_key(shown: &str) -> String {
-    // A kept joiner or emoji variation selector changes no spelling (#1498).
-    let unjoined: String = shown
-        .chars()
-        .filter(|&c| !matches!(c, ZWJ | VS15 | VS16))
-        .collect();
+    let unjoined: String = shown.chars().filter(|&c| c != ZWJ).collect();
     unjoined
         .split_whitespace()
         .collect::<Vec<_>>()
@@ -317,8 +327,8 @@ fn spelling_key(shown: &str) -> String {
 }
 
 /// Whether [`folder_name_line`] removes `c` or shows it as a space. A
-/// joiner or variation selector it keeps counts too: the row reads
-/// differently from its raw name.
+/// joiner it keeps counts too; an emoji variation selector it keeps is
+/// handled apart, by spelling ([`Look::of`], #1498).
 fn cleaned_away(c: char) -> bool {
     mailcrane_mime::is_bidi_control(c)
         || mailcrane_mime::is_invisible(c)
@@ -2147,6 +2157,29 @@ mod tests {
             names,
             ["Deleted Items", "Tra&,gA-sh", "Tra&20DdAA-sh", "Trash"]
         );
+    }
+
+    #[test]
+    fn an_emoji_selector_is_told_apart_by_spelling() {
+        // #1498 self-review: a kept VS16 alone doesn't make case variants
+        // encoded, but `❤︎ Work` and `❤️ Work` don't pass for the real
+        // `❤ Work`.
+        let (_dir, path, account, _) = setup_remote(&[
+            ("\u{2B50}\u{FE0F} Work", "&K1D+Dw- Work", None),
+            ("\u{2B50}\u{FE0F} WORK", "&K1D+Dw- WORK", None),
+        ]);
+        let mut names = shown_names(&path, account);
+        names.sort();
+        assert_eq!(names, ["\u{2B50}\u{FE0F} WORK", "\u{2B50}\u{FE0F} Work"]);
+
+        let (_dir, path, account, _) = setup_remote(&[
+            ("\u{2764} Work", "&J2Q- Work", None),
+            ("\u{2764}\u{FE0E} Work", "&J2T+Dg- Work", None),
+            ("\u{2764}\u{FE0F} Work", "&J2T+Dw- Work", None),
+        ]);
+        let mut names = shown_names(&path, account);
+        names.sort();
+        assert_eq!(names, ["&J2T+Dg- Work", "&J2T+Dw- Work", "\u{2764} Work"]);
     }
 
     #[test]
