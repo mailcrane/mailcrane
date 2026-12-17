@@ -40,6 +40,8 @@
 //! `CAN_HIDE` and `CANT_HIDE` classify every allowed property, and a test
 //! fails if the allow-list gains one that's in neither list.
 
+use std::borrow::Cow;
+
 use super::colour::{parse_colour, parse_legacy_colour, Paint, Rgba};
 use super::css_number::{components, is_css_space, saturate, trim_css, Component, Dimension};
 use super::{blank_in_link_text, invisible_in_link_text, split_important};
@@ -913,7 +915,8 @@ struct Frame {
     /// `color` that inherits, so it is `None`).
     color: Option<Paint>,
     /// Its own background colour; [`Paint::Current`] is its text colour,
-    /// resolved in [`Visibility::look`].
+    /// and [`Paint::FromCurrent`] is computed from it, in
+    /// [`Visibility::look`].
     background: Option<Paint>,
     letter_spacing: Option<Len>,
     word_spacing: Option<Len>,
@@ -1097,9 +1100,11 @@ impl Frame {
             // (CSS Color 4 §6.4).
             // The CSS-wide keywords replace it too (#2401 self-review):
             // `color` inherits, and its initial value is CanvasText, black
-            // here; `background-color` doesn't inherit, so each one shows
-            // what is behind (`inherit` draws the parent's own colour, which
-            // the nearest-background rule already finds).
+            // here; `background-color` doesn't inherit, so `initial`,
+            // `unset` and `revert` show what is behind, and `inherit` takes
+            // the parent's own value as it is computed, `currentcolor` still
+            // a keyword (CSS Color 4 §6.4; review round 1), so it is this
+            // frame's own text colour.
             "color" => match (css_wide(value), parse_colour(value)) {
                 (Some(true), _) => self.color = Some(Paint::Known(Rgba::BLACK)),
                 (Some(false), _) | (None, Some(Paint::Current)) => self.color = None,
@@ -1107,7 +1112,9 @@ impl Frame {
                 (None, None) => {}
             },
             "background-color" | "background" => {
-                if css_wide(value).is_some() {
+                if value == "inherit" {
+                    self.background = parent.and_then(|p| p.background.clone());
+                } else if css_wide(value).is_some() {
                     self.background = None;
                 } else if let Some(c) = parse_colour(value) {
                     self.background = Some(c);
@@ -1325,12 +1332,31 @@ impl Frame {
     }
 }
 
-/// A colour as [`Visibility::look`] resolves it (#2401): numbers, or one
-/// from the WebView's palette, known only by its text.
-#[derive(Clone, Copy)]
+/// A colour as [`Visibility::look`] resolves it (#2401): numbers, one
+/// from the WebView's palette, known only by its text, or one nested too
+/// deep to read, which may hide the text (review round 1).
+#[derive(Clone)]
 enum Seen<'a> {
     Rgba(Rgba),
-    Unpinned(&'a str),
+    Unpinned(Cow<'a, str>),
+    Unreadable,
+}
+
+impl<'a> Seen<'a> {
+    /// What `paint` draws where the current colour is `current`.
+    fn of(paint: &'a Paint, current: &Seen<'a>) -> Self {
+        match paint {
+            Paint::Known(c) => Seen::Rgba(*c),
+            Paint::Unpinned(c) => Seen::Unpinned(Cow::Borrowed(c)),
+            Paint::Current => current.clone(),
+            Paint::FromCurrent(r) => match current {
+                Seen::Rgba(c) => r.resolve(*c).map_or(Seen::Unreadable, Seen::Rgba),
+                Seen::Unpinned(c) => Seen::Unpinned(Cow::Owned(r.text_with(c))),
+                Seen::Unreadable => Seen::Unreadable,
+            },
+            Paint::Unreadable => Seen::Unreadable,
+        }
+    }
 }
 
 /// How the text at the top of the stack is drawn.
@@ -1531,30 +1557,30 @@ impl Visibility {
         // sets, and the nearest background drawn. `currentcolor` as a
         // background is that same frame's text colour, whatever the order of
         // its declarations, resolved before the transparency test (#2401).
+        // A relative colour from `currentcolor` is computed against the
+        // inherited colour on `color` and the frame's own on a background
+        // (review round 1).
         let mut color = Seen::Rgba(Rgba::BLACK);
         let mut background = Seen::Rgba(Rgba::WHITE);
         for f in &self.stack {
-            match &f.color {
-                Some(Paint::Known(c)) => color = Seen::Rgba(*c),
-                Some(Paint::Unpinned(c)) => color = Seen::Unpinned(c),
-                Some(Paint::Current) | None => {}
+            if let Some(paint) = &f.color {
+                color = Seen::of(paint, &color);
             }
-            let drawn = match &f.background {
-                Some(Paint::Known(c)) => Seen::Rgba(*c),
-                Some(Paint::Unpinned(c)) => Seen::Unpinned(c),
-                Some(Paint::Current) => color,
-                None => continue,
+            let Some(paint) = &f.background else {
+                continue;
             };
+            let drawn = Seen::of(paint, &color);
             if !matches!(drawn, Seen::Rgba(c) if c.is_transparent()) {
                 background = drawn;
             }
         }
         // A colour from the WebView's palette is compared only with the same
         // one; with any other, this can't tell, so the text is seen, as
-        // before #2401.
-        let colour_hides = match (color, background) {
+        // before #2401. One nested too deep to read may hide it.
+        let colour_hides = match (&color, &background) {
+            (Seen::Unreadable, _) | (_, Seen::Unreadable) => true,
             (Seen::Rgba(c), _) if c.is_transparent() => true,
-            (Seen::Rgba(c), Seen::Rgba(b)) => c.looks_like(b),
+            (Seen::Rgba(c), Seen::Rgba(b)) => c.looks_like(*b),
             (Seen::Unpinned(c), Seen::Unpinned(b)) => c == b,
             _ => false,
         };
@@ -2425,6 +2451,106 @@ mod tests {
                     ("b", "color:#000"),
                 ],
                 "x",
+            ),
+        ];
+        for (html, expected) in nested {
+            if visible(html, "x") != expected {
+                wrong.push(format!("{html:?}: expected {expected:?}"));
+            }
+        }
+        assert!(wrong.is_empty(), "{wrong:#?}");
+    }
+
+    /// #2401 review round 1: relative colours whose result doesn't depend on
+    /// an origin this can't compute (CSS Color 5 §4), relative colours from
+    /// `currentcolor` resolved against the current colour, ones nested past
+    /// the depth this reads, `from` with no whitespace after it (CSS Syntax
+    /// §4.3: `from` is an ident, `#fff` a hash token), and
+    /// `background-color:inherit` of a `currentcolor` background, which
+    /// inherits the keyword (CSS Color 4 §6.4). Expected results by hand.
+    #[test]
+    fn relative_colours_and_inherited_currentcolor_as_a_browser_draws_them() {
+        let mut wrong = Vec::new();
+        let hidden = [
+            // The channels are numbers: white, whatever the origin.
+            "color:#fff;color:rgb(from accentcolor 255 255 255 / 1)",
+            "color:rgb(from accentcolor 255 255 255)",
+            "color:hsl(from accentcolor 0 0% 100% / 1)",
+            "color:rgb(from currentcolor 255 255 255)",
+            // From the frame's own white text: 90% white on white.
+            "color:#fff;background-color:rgb(from currentcolor r g b / 0.9)",
+            // Five deep: past what this reads, so read as possibly hiding.
+            "color:rgb(from rgb(from rgb(from rgb(from rgb(from white r g b) r g b) r g b) r g b) r g b)",
+            // No whitespace after `from`, or after the origin.
+            "color:rgb(from#fff r g b)",
+            "color:rgb(from rgb(255 255 255)r g b)",
+            "color:hsl(from#fff h s l)",
+        ];
+        for style in hidden {
+            if !visible(&[("span", style)], "x").is_empty() {
+                wrong.push(format!("shown: {style}"));
+            }
+        }
+        let shown = [
+            // A channel keyword as alpha on the palette's colour: can't tell.
+            "color:rgb(from accentcolor r g b / r)",
+            // Black from a palette colour's alpha: shown on white.
+            "color:#fff;color:rgb(from accentcolor 0 0 0)",
+            "color:#fff;color:rgb(from#000 r g b)",
+        ];
+        for style in shown {
+            if visible(&[("span", style)], "x") != "x" {
+                wrong.push(format!("hidden: {style}"));
+            }
+        }
+        let nested: [(&[(&str, &str)], &str); 6] = [
+            // 90% of the inherited white, on white.
+            (
+                &[
+                    ("div", "color:#fff"),
+                    ("a", "color:rgb(from currentcolor r g b / 0.9)"),
+                ],
+                "",
+            ),
+            // Alpha `r` of red is 255, clamped to 1: opaque red, shown.
+            (
+                &[
+                    ("div", "color:#f00"),
+                    ("a", "color:rgb(from currentcolor r g b / r)"),
+                ],
+                "x",
+            ),
+            // Alpha `g` of red is 0: transparent.
+            (
+                &[
+                    ("div", "color:#f00"),
+                    ("a", "color:rgb(from currentcolor r g b / g)"),
+                ],
+                "",
+            ),
+            // `inherit` copies the keyword: the child's own white, on white.
+            (
+                &[
+                    ("td", "background-color:currentcolor;color:#000"),
+                    ("b", "color:#fff;background-color:inherit"),
+                ],
+                "",
+            ),
+            // `unset` on a property that doesn't inherit is `initial`:
+            // transparent, so the cell's black shows behind the white.
+            (
+                &[
+                    ("td", "background-color:currentcolor;color:#000"),
+                    ("b", "color:#fff;background-color:unset"),
+                ],
+                "x",
+            ),
+            (
+                &[
+                    ("td", "background:currentcolor;color:#000"),
+                    ("b", "color:#fff;background:inherit"),
+                ],
+                "",
             ),
         ];
         for (html, expected) in nested {

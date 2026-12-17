@@ -1114,6 +1114,13 @@ fn link_text_hidden_with_a_colour_keyword_is_not_seen() {
         "color:accentcolor;background-color:accentcolor",
         "color:rgb(from white r g b);background-color:rgb(from white r g b)",
         "color:#fff;color:hsl(none,0%,100%)",
+        // Review round 1: relative colours a browser draws white on white.
+        "color:#fff;color:rgb(from accentcolor 255 255 255 / 1)",
+        "color:rgb(from currentcolor 255 255 255)",
+        "color:#fff;background-color:rgb(from currentcolor r g b / 0.9)",
+        "color:rgb(from rgb(from rgb(from rgb(from rgb(from white r g b) r g b) r g b) r g b) r g b)",
+        "color:rgb(from#fff r g b)",
+        "color:rgb(from rgb(255 255 255)r g b)",
     ] {
         let (text, html) = link(style);
         if text != format!("{sep}https://example.com/") {
@@ -1142,6 +1149,32 @@ fn link_text_hidden_with_a_colour_keyword_is_not_seen() {
     );
     if out.links.first().map(|l| l.text.as_str()) != Some("https://example.com/") {
         wrong.push(format!("nested hidden: {:?}", out.links));
+    }
+    // Review round 1: `inherit` copies the cell's `currentcolor`, so the
+    // link's own white is its background; and a relative colour from the
+    // inherited white is resolved against it.
+    for html in [
+        "<table><tr><td style=\"background-color:currentcolor;color:#000\">\
+         <a href=\"https://example.net/x\" style=\"color:#fff;background-color:inherit\">https://example.com/</a>\
+         </td></tr></table>",
+        "<div style=\"color:#fff\"><a href=\"https://example.net/x\" \
+         style=\"color:rgb(from currentcolor r g b / 0.9)\">https://example.com/</a></div>",
+    ] {
+        let out = run(html, false);
+        if out.links.first().map(|l| l.text.clone()) != Some(format!("{sep}https://example.com/")) {
+            wrong.push(format!("nested shown: {:?} in {}", out.links, out.html));
+        }
+    }
+    // `inherit` copies its parent's value, not the cell's: the link's
+    // background is transparent, so the bold text is white on the black cell.
+    let out = run(
+        "<table><tr><td style=\"background-color:currentcolor;color:#000\">\
+         <a href=\"https://example.net/x\" style=\"color:#fff\"><b style=\"background-color:inherit\">https://example.com/</b></a>\
+         </td></tr></table>",
+        false,
+    );
+    if out.links.first().map(|l| l.text.as_str()) != Some("https://example.com/") {
+        wrong.push(format!("inherit from the link hidden: {:?}", out.links));
     }
     // `background` keeps one plain keyword only (#958): with a second token
     // the declaration is dropped before the visibility check reads it.

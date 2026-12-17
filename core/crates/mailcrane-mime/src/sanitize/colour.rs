@@ -48,10 +48,49 @@ pub(super) enum Paint {
     /// WebView's palette, or relative colour syntax. Its lower-cased text,
     /// so two equal ones can still be compared.
     Unpinned(String),
+    /// A relative colour from `currentcolor` (CSS Color 5 §4): computed
+    /// against the current colour where it is used (#2401 review round 1).
+    FromCurrent(Box<Relative>),
+    /// Relative colours nested deeper than this reads (#2401 review round
+    /// 1): a browser draws it, so it is read as a colour that may hide the
+    /// text, never as no colour.
+    Unreadable,
+}
+
+/// A relative colour from `currentcolor`, kept with its channels to compute
+/// once the current colour is known.
+#[derive(Debug, Clone, PartialEq)]
+pub(super) struct Relative {
+    /// [`Paint::Current`], or another [`Paint::FromCurrent`].
+    origin: Paint,
+    rgb: bool,
+    /// Its 4 arguments, channel keywords still in place.
+    args: Vec<Arg>,
+    /// Its text in one spelling ([`canonical`]).
+    text: String,
+}
+
+impl Relative {
+    /// The colour it draws where the current colour is `current`.
+    pub(super) fn resolve(&self, current: Rgba) -> Option<Rgba> {
+        let origin = match &self.origin {
+            Paint::Current => current,
+            Paint::FromCurrent(r) => r.resolve(current)?,
+            Paint::Known(c) => *c,
+            Paint::Unpinned(_) | Paint::Unreadable => return None,
+        };
+        compute(self.rgb, self.args.clone(), origin_numbers(origin, self.rgb))
+    }
+
+    /// Its text with `currentcolor` replaced by `current`'s, where the
+    /// current colour is one known only by its text.
+    pub(super) fn text_with(&self, current: &str) -> String {
+        self.text.replace("currentcolor", current)
+    }
 }
 
 /// How deep relative colours may nest (`rgb(from rgb(from ...) ...)`) before
-/// this stops reading them; deeper is read as no colour.
+/// this stops reading them; deeper is [`Paint::Unreadable`].
 const MAX_ORIGIN_DEPTH: usize = 4;
 
 /// What the colour `value` paints, or `None` when it is no colour at all
@@ -264,51 +303,123 @@ const SYSTEM: &[&str] = &[
 
 /// The rest of a relative colour's arguments after `from` (CSS Color 5 §4:
 /// `rgb(from white r g b)`), or `None` when `args` isn't one.
+/// `from` is an ident token, so it ends at CSS whitespace or at a `#`, which
+/// starts a hash token (CSS Syntax §4.3.1; #2401 review round 1:
+/// `rgb(from#fff r g b)` is valid). Any other character either continues the
+/// ident (`fromwhite`) or makes no colour a browser takes.
 fn relative(args: &str) -> Option<&str> {
     let rest = trim_css(args).strip_prefix("from")?;
-    rest.starts_with(super::css_number::is_css_space)
+    (rest.starts_with(super::css_number::is_css_space) || rest.starts_with('#'))
         .then(|| trim_css(rest))
+}
+
+/// A code point that continues an ident or hash token (CSS Syntax §4.2:
+/// a name code point; `\` starts an escape, which continues it too).
+fn is_name_char(c: char) -> bool {
+    c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '\\') || !c.is_ascii()
+}
+
+/// Where the origin colour at the start of `rest` ends: one component, so a
+/// function at its balanced `)`, and a hash or ident token at the first code
+/// point that can't continue it (#2401 review round 1:
+/// `rgb(from rgb(255 255 255)r g b)` and `rgb(from #fff.5 g b)` are valid).
+fn origin_end(rest: &str) -> usize {
+    let mut level = 0_usize;
+    for (i, c) in rest.char_indices() {
+        match c {
+            '(' => level = level.saturating_add(1),
+            ')' if level == 0 => return i,
+            ')' => {
+                level = level.saturating_sub(1);
+                if level == 0 {
+                    // `)` is one byte.
+                    return i.saturating_add(1);
+                }
+            }
+            _ if level > 0 => {}
+            '#' if i == 0 => {}
+            c if !is_name_char(c) => return i,
+            _ => {}
+        }
+    }
+    rest.len()
+}
+
+/// The numbers a relative colour's channel keywords stand for, in order:
+/// `r g b alpha` or `h s l alpha`.
+fn origin_numbers(c: Rgba, rgb: bool) -> [f32; 4] {
+    if rgb {
+        [c.r, c.g, c.b, c.a]
+    } else {
+        let (h, s, l) = to_hsl(c);
+        [h, s, l, c.a]
+    }
+}
+
+/// The channel keywords of a relative `rgb()` or `hsl()`.
+fn channel_keywords(rgb: bool) -> [&'static str; 4] {
+    if rgb {
+        ["r", "g", "b", "alpha"]
+    } else {
+        ["h", "s", "l", "alpha"]
+    }
+}
+
+/// A relative colour's arguments computed with each channel keyword
+/// replaced by its number in `numbers`.
+fn compute(rgb: bool, mut a: Vec<Arg>, numbers: [f32; 4]) -> Option<Rgba> {
+    let keywords = channel_keywords(rgb);
+    for x in &mut a {
+        let Arg::Ident(k) = x else { continue };
+        if let Some(i) = keywords.iter().position(|w| w == k) {
+            *x = Arg::Num(Dimension {
+                value: numbers.get(i).copied().unwrap_or(0.0),
+                unit: String::new(),
+            });
+        }
+    }
+    if rgb {
+        rgb_from(&a)
+    } else {
+        hsl_from(&a)
+    }
 }
 
 /// What a relative colour paints (CSS Color 5 §4.1, §4.2), given the rest
 /// after `from` and its whole text `whole`: `None` unless a browser takes it
 /// (an origin colour, then the modern layout with numbers, `none` or the
 /// channel keywords of its function). From a colour this computes, it is
-/// computed (#2401 self-review: `rgb(from white r g b)` is white); its own
-/// channels unchanged, it is its origin; with an alpha of its own under
-/// 0.1, it is transparent; otherwise [`Paint::Unpinned`].
+/// computed (#2401 self-review: `rgb(from white r g b)` is white); with a
+/// literal alpha of its own under 0.1, it is transparent; its own channels
+/// unchanged, it is its origin; from `currentcolor`, it is
+/// [`Paint::FromCurrent`]; computed when it reads none of the origin's
+/// channels and gives its own alpha, or takes a system colour's, which is 1
+/// (#2401 review round 1: the WebView's system colours are opaque);
+/// otherwise [`Paint::Unpinned`].
+/// Nested past [`MAX_ORIGIN_DEPTH`], [`Paint::Unreadable`].
 fn relative_paint(rest: &str, rgb: bool, depth: usize, whole: &str) -> Option<Paint> {
     if depth >= MAX_ORIGIN_DEPTH {
-        return None;
+        return Some(Paint::Unreadable);
     }
-    // The origin ends at the first CSS whitespace outside its parentheses.
-    let mut level = 0_usize;
-    let mut end = rest.len();
-    for (i, c) in rest.char_indices() {
-        match c {
-            '(' => level = level.saturating_add(1),
-            ')' => level = level.saturating_sub(1),
-            c if level == 0 && super::css_number::is_css_space(c) => {
-                end = i;
-                break;
-            }
-            _ => {}
-        }
+    let end = origin_end(rest);
+    let origin_text = rest.get(..end)?;
+    let origin = parse_at(origin_text, depth.saturating_add(1))?;
+    if origin == Paint::Unreadable {
+        return Some(Paint::Unreadable);
     }
-    let origin = parse_at(rest.get(..end)?, depth.saturating_add(1))?;
     let channels = rest.get(end..)?;
     // Only the modern layout: no commas.
     if channels.contains(',') {
         return None;
     }
     let mut a = args(channels)?;
-    let keywords: [&str; 4] = if rgb {
-        ["r", "g", "b", "alpha"]
-    } else {
-        ["h", "s", "l", "alpha"]
-    };
+    let keywords = channel_keywords(rgb);
     // An alpha left out is the origin's.
-    let own_alpha = a.len() == 4 && !matches!(a.get(3), Some(Arg::Ident(k)) if k == "alpha");
+    let literal_alpha = a.len() == 4
+        && match a.get(3) {
+            Some(Arg::Ident(k)) => k == "none",
+            _ => true,
+        };
     if a.len() == 3 {
         a.push(Arg::Ident("alpha".into()));
     }
@@ -316,34 +427,35 @@ fn relative_paint(rest: &str, rgb: bool, depth: usize, whole: &str) -> Option<Pa
         .iter()
         .zip(keywords)
         .all(|(x, k)| matches!(x, Arg::Ident(i) if i == k));
-    // Each keyword stands for the origin's number; one this can't compute
-    // is 0 here, valid in every place, to check the rest.
+    // It reads the origin's channels (`r g b` or `h s l`), in any place;
+    // `alpha` alone is the origin's alpha.
+    let reads_channels = a
+        .iter()
+        .any(|x| matches!(x, Arg::Ident(k) if keywords.iter().take(3).any(|w| w == k)));
+    // An origin this can't compute stands in as opaque black, valid in
+    // every place, to check the rest.
     let numbers = match &origin {
-        Paint::Known(c) if rgb => Some([c.r, c.g, c.b, c.a]),
-        Paint::Known(c) => {
-            let (h, s, l) = to_hsl(*c);
-            Some([h, s, l, c.a])
-        }
-        _ => None,
+        Paint::Known(c) => origin_numbers(*c, rgb),
+        _ => [0.0, 0.0, 0.0, 1.0],
     };
-    for x in &mut a {
-        let Arg::Ident(k) = x else { continue };
-        if let Some(i) = keywords.iter().position(|w| w == k) {
-            let value = numbers.and_then(|n| n.get(i).copied()).unwrap_or(0.0);
-            *x = Arg::Num(Dimension {
-                value,
-                unit: String::new(),
-            });
-        }
-    }
-    let computed = if rgb { rgb_from(&a) } else { hsl_from(&a) }?;
+    let computed = compute(rgb, a.clone(), numbers)?;
+    let system = SYSTEM.contains(&trim_css(origin_text));
     Some(match origin {
         Paint::Known(_) => Paint::Known(computed),
-        _ if unchanged => origin,
-        _ if own_alpha && computed.is_transparent() => Paint::Known(Rgba {
+        _ if literal_alpha && computed.is_transparent() => Paint::Known(Rgba {
             a: 0.0,
             ..Rgba::BLACK
         }),
+        _ if unchanged => origin,
+        Paint::Current | Paint::FromCurrent(_) => Paint::FromCurrent(Box::new(Relative {
+            origin,
+            rgb,
+            args: a,
+            text: canonical(whole),
+        })),
+        // Its own numbers and alpha, or a system colour's alpha: the
+        // origin changes nothing.
+        _ if !reads_channels && (literal_alpha || system) => Paint::Known(computed),
         _ => Paint::Unpinned(canonical(whole)),
     })
 }
@@ -1091,10 +1203,117 @@ mod tests {
             "rgb(from)",
             "rgb(from )",
             "rgb(fromwhite r g b)",
-            "rgb(from rgb(from rgb(from rgb(from rgb(from white r g b) r g b) r g b) r g b) r g b)",
+            "rgb(from white h s l / 1)",
         ] {
             assert_eq!(parse_colour(v), None, "{v}");
         }
+    }
+
+    /// #2401 review round 1: a relative colour from the WebView's palette is
+    /// computed when its channels don't read the origin (a system colour is
+    /// opaque, so its `alpha` is 1); one from `currentcolor` keeps its
+    /// channels to resolve later; one nested past the limit is unreadable,
+    /// not dropped; `from` and the origin end where the tokenizer ends them.
+    #[test]
+    fn relative_colours_review_round_1() {
+        let white = Some(Paint::Known(Rgba::WHITE));
+        for (v, c) in [
+            ("rgb(from accentcolor 255 255 255 / 1)", white.clone()),
+            ("rgb(from accentcolor 255 255 255)", white.clone()),
+            ("rgb(from accentcolor 255 255 255 / alpha)", white.clone()),
+            ("hsl(from accentcolor 0 0% 100% / 1)", white.clone()),
+            ("hsl(from highlight 0 0% 100%)", white.clone()),
+            (
+                "rgb(from accentcolor alpha alpha alpha)",
+                Some(Paint::Known(Rgba::opaque(1, 1, 1))),
+            ),
+            ("rgb(from#fff r g b)", white.clone()),
+            ("rgb(from #fff r g b)", white.clone()),
+            (
+                "rgb(from rgb(from accentcolor r g 0) 255 255 255 / 1)",
+                white.clone(),
+            ),
+            ("hsl(from#fff h s l)", white.clone()),
+            ("rgb(from rgb(255 255 255)r g b)", white.clone()),
+            ("rgb(from rgb(from#fff r g b)r g b)", white.clone()),
+            (
+                "rgb(from #fff.5 g b)",
+                Some(Paint::Known(Rgba {
+                    r: 0.5,
+                    ..Rgba::WHITE
+                })),
+            ),
+            (
+                "rgb(from white+5 g b)",
+                Some(Paint::Known(Rgba {
+                    r: 5.0,
+                    ..Rgba::WHITE
+                })),
+            ),
+            // Unknown: alpha from a channel of the palette's colour, or the
+            // alpha of a relative colour that is itself unpinned.
+            (
+                "rgb(from accentcolor r g b / r)",
+                Some(Paint::Unpinned("rgb(from accentcolor r g b/r)".into())),
+            ),
+            (
+                "rgb(from rgb(from accentcolor r g b / r) 255 255 255)",
+                Some(Paint::Unpinned(
+                    "rgb(from rgb(from accentcolor r g b/r) 255 255 255)".into(),
+                )),
+            ),
+            (
+                "rgb(from rgb(from rgb(from rgb(from rgb(from white r g b) r g b) r g b) r g b) r g b)",
+                Some(Paint::Unreadable),
+            ),
+        ] {
+            assert_eq!(parse_colour(v), c, "{v}");
+        }
+        for v in [
+            "rgb(fromwhite r g b)",
+            "rgb(from#fffr g b)",
+            "rgb(from #fff% r g b)",
+            "rgb(from white) r g b)",
+        ] {
+            assert_eq!(parse_colour(v), None, "{v}");
+        }
+        // From `currentcolor`: resolved against the current colour.
+        let resolve = |v: &str, current: Rgba| match parse_colour(v) {
+            Some(Paint::FromCurrent(r)) => r.resolve(current),
+            other => panic!("{v}: {other:?}"),
+        };
+        let red = Rgba::opaque(255, 0, 0);
+        assert_eq!(
+            resolve("rgb(from currentcolor r g b / 0.9)", Rgba::WHITE),
+            Some(Rgba {
+                a: 0.9,
+                ..Rgba::WHITE
+            })
+        );
+        assert_eq!(
+            resolve("rgb(from currentcolor 255 255 255)", red),
+            Some(Rgba::WHITE)
+        );
+        assert_eq!(resolve("rgb(from currentcolor r g b / r)", red), Some(red));
+        assert_eq!(
+            resolve("rgb(from currentcolor r g b / g)", red),
+            Some(Rgba { a: 0.0, ..red })
+        );
+        assert_eq!(
+            resolve("hsl(from currentcolor h 0% l)", red),
+            known("hsl(0 0% 50%)")
+        );
+        assert_eq!(
+            resolve(
+                "rgb(from rgb(from currentcolor r g b / 0.5) 255 g b)",
+                Rgba::BLACK
+            ),
+            Some(Rgba {
+                r: 255.0,
+                a: 0.5,
+                ..Rgba::BLACK
+            })
+        );
     }
 
     /// #2401 (same root cause, sibling 1): HTML's rules for parsing a legacy
