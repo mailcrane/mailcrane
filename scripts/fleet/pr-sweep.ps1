@@ -1349,12 +1349,18 @@ if ($ProcessFile -or (-not $Json -and -not $NoBoard -and -not $env:GITHUB_ACTION
             $usageCmd = if ($UsageScript) { $UsageScript } else { Join-Path $PSScriptRoot 'usage.ps1' }
             $usageArgs = @('-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', $usageCmd, '-SessionRoot', $contextRoot, '-Summary', '-Now', $Now.ToUniversalTime().ToString('o'))
             if ($WeeklyBudget -gt 0) { $usageArgs += @('-WeeklyBudget', "$WeeklyBudget") }
-            # A job, so a slow or stuck read of big transcripts is cut off after 90 s instead of stalling the sweep.
-            $usageJob = Start-Job -ScriptBlock { param($a) $o = @(& powershell @a 2>$null); [pscustomobject]@{ Code = $LASTEXITCODE; Out = $o } } -ArgumentList (, $usageArgs)
-            $usageDone = Wait-Job $usageJob -Timeout 90
-            $usageRes = if ($usageDone) { Receive-Job $usageJob } else { $null }
-            Remove-Job $usageJob -Force
-            $usageOut = if ($usageRes) { @($usageRes.Out) } else { @() }
+            # A child process of this same host, cut off after 90 s so a stuck read of big transcripts can't stall the sweep
+            # (not Start-Job: it failed on the CI runner). Its stdout goes to a temp file, which only this row reads.
+            $usageFile = Join-Path ([IO.Path]::GetTempPath()) "usage-row-$PID-$([guid]::NewGuid().ToString('N')).txt"
+            $quoted = @($usageArgs | ForEach-Object { '"' + ("$_" -replace '"', '\"') + '"' }) -join ' '
+            $usageProc = Start-Process -FilePath (Get-Process -Id $PID).Path -ArgumentList $quoted -NoNewWindow -PassThru -RedirectStandardOutput $usageFile
+            $null = $usageProc.Handle  # read at once: without it ExitCode comes back empty for a -NoNewWindow child
+            $usageRes = $null
+            if ($usageProc.WaitForExit(90000)) {
+                $usageRes = [pscustomobject]@{ Code = $usageProc.ExitCode; Out = @(Get-Content -LiteralPath $usageFile -ErrorAction SilentlyContinue) }
+            } else { try { $usageProc.Kill() } catch { } }
+            Remove-Item -LiteralPath $usageFile -Force -ErrorAction SilentlyContinue
+            $usageOut = @(if ($usageRes) { $usageRes.Out })
             if (-not $usageRes -or $usageRes.Code -ne 0 -or $usageOut.Count -ne 1 -or "$($usageOut[0])" -notmatch '^USAGE: ') { 'USAGE unreadable' } else { "$($usageOut[0])" }
         } catch { 'USAGE unreadable' }
     }
