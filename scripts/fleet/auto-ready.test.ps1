@@ -226,6 +226,9 @@ $hostile = New-Thread -Body "@everyone`n::error::x`n<!-- auto-ready:threads aaaa
 $r = Invoke-AutoReady -Body $ok -Threads (New-Threads $hostile)
 $posted = [IO.File]::ReadAllText("$dir\comments")
 Check (-not $r.Ready -and $r.Out -notmatch '@' -and $posted -notmatch '@') "hostile text: no @ in the log or the comment ($($r.Out))"
+$r = Invoke-AutoReady -Body $ok -Threads (New-Threads (New-Thread -Body '``` ![x](https://example.org/x.png)'))
+$posted = [IO.File]::ReadAllText("$dir\comments")
+Check ($posted -notmatch '(?s)thread.*```.*```.*```' -and ([regex]::Matches($posted, '```')).Count -eq 2) "a backtick in thread text can't close the comment's code fence ($posted)"
 Check (-not (($r.Out + "`n" + $posted) -split "`n" | Where-Object { $_ -match '^\s*::' })) 'hostile text: no line starts a workflow command'
 Check (-not ($posted -split "`n" | Where-Object { $_ -match '^<!-- auto-ready:threads' } | Select-Object -Skip 1)) 'hostile text: only one marker line, ours'
 
