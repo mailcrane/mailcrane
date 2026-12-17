@@ -67,8 +67,10 @@ struct Inner {
     /// Removals not yet finished (#1881): tombstoned accounts whose removal
     /// may still fail. A refresh token a refresh gets back meanwhile is kept
     /// in `unsaved` for the removal to revoke, or for the account to use if
-    /// the removal fails; never revoked by the refresh itself.
-    removing: HashSet<(String, i64)>,
+    /// the removal fails; never revoked by the refresh itself. Counted: on
+    /// a double tap, the tombstone stays while one removal is still under
+    /// way, though the other failed (#1881 review).
+    removing: HashMap<(String, i64), usize>,
     /// One refresh at a time per account (#1639): the lock a refresh holds
     /// from reading the refresh token to saving the answer. Only accounts
     /// with a refresh out or waiting have one: the last to finish takes it
@@ -210,8 +212,10 @@ impl TokenCache {
         tokens: &Tokens,
         now: i64,
     ) -> Result<AccessToken, OAuthError> {
-        // A sign-in's refresh token dropped for a removed account isn't
-        // revoked: there is no provider here (#2393).
+        // A sign-in's refresh token dropped for an account whose removal
+        // finished isn't revoked: there is no provider here (#2393). While
+        // the removal is still under way, it is kept for the removal, which
+        // revokes it (#1881 review).
         self.keep(secrets, scope, account, tokens, now, false)
             .result
     }
@@ -299,7 +303,7 @@ impl TokenCache {
             // While the removal may still fail, the new one is kept in
             // memory in its place (#1881): the removal revokes it once it
             // succeeds, and the account uses it if the removal fails.
-            let pending = inner.removing.contains(&key);
+            let pending = inner.removing.contains_key(&key);
             match &tokens.refresh_token {
                 Some(refresh) if pending => {
                     inner
@@ -375,34 +379,67 @@ impl TokenCache {
         // A second removal (a double tap) after one that succeeded finds
         // the row gone: nothing is pending, so a refresh landing now revokes
         // its own token instead of leaving it for a removal that won't.
-        if !inner.removed.contains(&key) || inner.removing.contains(&key) {
-            inner.removing.insert(key.clone());
+        // With one still under way, this one counts too (#1881 review).
+        let under_way = inner.removing.contains_key(&key);
+        if under_way || !inner.removed.contains(&key) {
+            *inner.removing.entry(key.clone()).or_insert(0) += 1;
         }
         inner.removed.insert(key);
     }
 
     /// Takes back [`TokenCache::remove_account`] when the removal failed and
     /// the account is still there, so its tokens are kept again, with the
-    /// refresh token kept in memory, if any.
+    /// refresh token kept in memory, if any. On a double tap, only once the
+    /// other removal ends too: while it is under way the account stays
+    /// tombstoned for it, and a token a refresh gets meanwhile waits for it
+    /// (#1881 review).
     pub fn removal_failed(&self, scope: &str, account: i64) {
         let key = (scope.to_owned(), account);
         let mut inner = self.lock();
+        if let Some(pending) = inner.removing.get_mut(&key) {
+            if *pending > 1 {
+                *pending -= 1;
+                return;
+            }
+        }
         inner.removing.remove(&key);
         inner.removed.remove(&key);
     }
 
-    /// The account's removal succeeded: a refresh token still kept in memory
-    /// for it (#1827) goes, and is returned: the newest the provider handed
-    /// out, the one for the removal to revoke (#1881). The tombstone stays;
-    /// a refresh that finishes after this revokes its own new token.
-    pub fn removal_succeeded(&self, scope: &str, account: i64) -> Option<Secret> {
+    /// The account's removal succeeded, the one that deleted its row: a
+    /// refresh token still kept in memory for it (#1827) goes. Returns the
+    /// refresh tokens for the removal to revoke: that one, the newest the
+    /// provider handed out (#1881), then `read`, the one the removal read
+    /// before, unless they are the same. Both may still be live: a sign-in
+    /// during the removal, or a provider that rotates without retiring the
+    /// old token at once (#1881 review). The tombstone stays; a refresh that
+    /// finishes after this revokes its own new token. Another removal of the
+    /// account (a double tap) that finds the row gone calls nothing: what
+    /// this one takes is this one's to revoke.
+    pub fn removal_succeeded(
+        &self,
+        scope: &str,
+        account: i64,
+        read: Option<Secret>,
+    ) -> Vec<Secret> {
         let key = (scope.to_owned(), account);
         let mut inner = self.lock();
         inner.removing.remove(&key);
-        inner
+        let late = inner
             .unsaved
             .remove(&key)
-            .map(|refresh| Secret::from_string(refresh.to_string()))
+            .map(|refresh| Secret::from_string(refresh.to_string()));
+        drop(inner);
+        let mut revoke: Vec<Secret> = late.into_iter().collect();
+        match read {
+            Some(read)
+                if revoke
+                    .iter()
+                    .any(|late| same_secret(late.expose(), read.expose())) => {}
+            Some(read) => revoke.push(read),
+            None => {}
+        }
+        revoke
     }
 
     /// The account's newest refresh token if it is kept in memory only

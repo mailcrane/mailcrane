@@ -1557,42 +1557,44 @@ pub(crate) fn remove_account_revoking(
     // A failed removal lifts the tombstone only while the row is still
     // there: another removal (a double tap) may have deleted it meanwhile.
     let failed = || {
-        match store.get_account(id) {
-            Ok(Some(_)) => cache.removal_failed(&scope, account_id),
-            // Another removal deleted the row and revokes for it.
-            Ok(None) => drop(cache.removal_succeeded(&scope, account_id)),
-            Err(_) => {}
+        // Otherwise another removal deleted the row: it takes a token a
+        // refresh left in memory, and revokes it, so this one leaves it be
+        // (#1881 review).
+        if let Ok(Some(_)) = store.get_account(id) {
+            cache.removal_failed(&scope, account_id);
         }
         RemoveAccountFailure::Storage
     };
     // After the tombstone, before anything is deleted: what revoking needs
     // (#1508). A refresh that kept its token before the tombstone left it
     // where this reads it; one that finishes after it keeps nothing, but
-    // leaves its new token in memory for this removal (`late` below), or,
+    // leaves its new token in memory for this removal (`tokens` below), or,
     // finishing after the removal, revokes it itself (#1881). Read before
     // the tombstone, a refresh finishing in between would rotate the token
     // read here away and keep the new one live at the provider.
-    let revocation = to_revoke(&store, secrets, id, how);
+    let (provider, read) =
+        to_revoke(&store, secrets, id, how).map_or((None, None), |(p, t)| (Some(p), t));
     if mailcrane_core::secrets::delete_account_secrets(secrets, account_id).is_err() {
         // The account stays, so it may keep tokens again.
         return Err(failed());
     }
-    let late = match store.delete_account(id) {
+    let tokens = match store.delete_account(id) {
         // Its messages' opened copies go from memory (#1514): this database's, all of them,
         // as the cache doesn't know which account a message was in.
         Ok(true) => {
+            #[cfg(test)]
+            ROW_DELETED.with(|hook| hook.borrow_mut().take().map(|run| run()));
             crate::opened_cache::forget_database(&scope);
             // Nor is a refresh token kept in memory (#1827) needed any
             // more: the newest one, if a refresh got one since the read
-            // above, is the one to revoke (#1881).
-            cache.removal_succeeded(&scope, account_id)
+            // above, is revoked, and so is the one read (#1881).
+            cache.removal_succeeded(&scope, account_id, read)
         }
         // Already gone: the tombstone stays, and nothing is kept for it.
-        // The removal that deleted the row revokes for it.
-        Ok(false) => {
-            drop(cache.removal_succeeded(&scope, account_id));
-            return Err(RemoveAccountFailure::NotFound);
-        }
+        // The removal that deleted the row takes a token a refresh left in
+        // memory and revokes it: taken here, it would be dropped unrevoked
+        // (#1881 review).
+        Ok(false) => return Err(RemoveAccountFailure::NotFound),
         Err(_) => return Err(failed()),
     };
     // A write that raced the first pass (a password update finishing its
@@ -1605,8 +1607,16 @@ pub(crate) fn remove_account_revoking(
         );
     }
     // Only once the local wipe succeeded: tell the provider (#1508).
-    Ok(revocation
-        .and_then(|(provider, token)| revoke_later(account_id, provider, late.or(token)?, how)))
+    Ok(provider.and_then(|provider| revoke_later(account_id, provider, tokens, how)))
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Run once, on this thread, right after a removal deleted the row and
+    /// before it takes what a refresh left it: lets a test put another
+    /// removal's end in that window (#1881 review).
+    pub(crate) static ROW_DELETED: std::cell::RefCell<Option<Box<dyn FnOnce()>>> =
+        const { std::cell::RefCell::new(None) };
 }
 
 /// The provider and refresh token to revoke for `id`: only for a provider
@@ -1633,8 +1643,9 @@ fn to_revoke(
     Some((provider, token))
 }
 
-/// Revokes `token` on a thread of its own, once, within `how.timeout`
-/// (RFC 7009 §2.1); the removal doesn't wait. Failures are logged as an
+/// Revokes `tokens` on a thread of its own, one after the other, each once
+/// within `how.timeout` (RFC 7009 §2.1); the removal doesn't wait. Nothing
+/// to revoke starts nothing. Failures are logged as an
 /// error code only, never the token or the provider's answer. Best effort:
 /// a refresh token rotated by a refresh still out is stale, and revoking it
 /// may do nothing (RFC 7009 §2.2 answers 200 for an invalid token), though
@@ -1643,13 +1654,18 @@ fn to_revoke(
 fn revoke_later(
     account_id: i64,
     provider: mailcrane_core::oauth::OAuthProvider,
-    token: Secret,
+    tokens: Vec<Secret>,
     how: &Revocation,
 ) -> Option<std::thread::JoinHandle<()>> {
+    if tokens.is_empty() {
+        return None;
+    }
     let roots = how.extra_roots.clone();
     let timeout = how.timeout;
     let started = crate::worker::job_thread("mailcrane-revoke".into(), move || {
-        revoke_now(account_id, &provider, &token, &roots, timeout);
+        for token in &tokens {
+            revoke_now(account_id, &provider, token, &roots, timeout);
+        }
     });
     match started {
         Ok(handle) => Some(handle),

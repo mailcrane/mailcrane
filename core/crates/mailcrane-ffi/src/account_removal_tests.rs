@@ -979,10 +979,86 @@ async fn a_removal_that_fails_after_its_tombstone_revokes_nothing() {
 /// A secret store whose first delete waits for the test (the removal's
 /// first, after its tombstone), and whose deletes then fail when `fail`.
 struct DeleteGated {
-    inner: MemorySecretStore,
+    /// Shared with other stores: two removals of one account (#1881 review).
+    inner: Arc<MemorySecretStore>,
     fail: bool,
     /// Told when the first delete is reached; waited on before it goes on.
     gate: Mutex<Option<(std::sync::mpsc::Sender<()>, std::sync::mpsc::Receiver<()>)>>,
+}
+
+impl DeleteGated {
+    /// Over `inner`, with what tells the test its first delete was reached
+    /// and what lets it go on.
+    fn over(
+        inner: &Arc<MemorySecretStore>,
+        fail: bool,
+    ) -> (
+        Arc<Self>,
+        std::sync::mpsc::Receiver<()>,
+        std::sync::mpsc::Sender<()>,
+    ) {
+        let (reached_tx, reached_rx) = std::sync::mpsc::channel();
+        let (go_tx, go_rx) = std::sync::mpsc::channel();
+        let store = Arc::new(Self {
+            inner: Arc::clone(inner),
+            fail,
+            gate: Mutex::new(Some((reached_tx, go_rx))),
+        });
+        (store, reached_rx, go_tx)
+    }
+}
+
+/// Waits, off the runtime, until `reached` is told.
+async fn reached(reached: std::sync::mpsc::Receiver<()>) {
+    tokio::task::spawn_blocking(move || reached.recv_timeout(HANG_GUARD))
+        .await
+        .expect("join")
+        .expect("reached");
+}
+
+/// Removes the account on a blocking thread through `secrets`, revoking at
+/// `p`; `then` runs on that thread right after the row is deleted.
+fn removal_over(
+    path: &str,
+    secrets: &Arc<DeleteGated>,
+    id: i64,
+    p: &OAuthProvider,
+    roots: &[Vec<u8>],
+    then: Option<Box<dyn FnOnce() + Send>>,
+) -> tokio::task::JoinHandle<Result<Option<std::thread::JoinHandle<()>>, RemoveAccountFailure>> {
+    let (path, secrets, p, roots) = (
+        path.to_owned(),
+        Arc::clone(secrets),
+        p.clone(),
+        roots.to_vec(),
+    );
+    tokio::task::spawn_blocking(move || {
+        if let Some(then) = then {
+            let then: Box<dyn FnOnce()> = then;
+            super::ROW_DELETED.with(|hook| *hook.borrow_mut() = Some(then));
+        }
+        let how = Revocation {
+            provider: Box::new(move |stored| (stored == "google").then(|| p.clone())),
+            extra_roots: roots,
+            timeout: HANG_GUARD,
+        };
+        remove_account_revoking(&path, secrets.as_ref(), id, &how)
+    })
+}
+
+/// Waits for the provider to have no live refresh token left, as threads
+/// of their own revoke them.
+async fn none_live(server: &FakeTokenEndpoint) {
+    let deadline = Instant::now() + HANG_GUARD;
+    while !server.live_refresh_tokens().is_empty() && Instant::now() < deadline {
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert_eq!(
+        server.live_refresh_tokens(),
+        Vec::<String>::new(),
+        "nothing live: revoked {:?}",
+        server.revoked()
+    );
 }
 
 impl SecretStore for DeleteGated {
@@ -1012,8 +1088,9 @@ impl SecretStore for DeleteGated {
 /// #1881 review: a refresh rotating the token while the removal is still
 /// under way, after its tombstone and before it knows whether it succeeds.
 /// The refresh keeps nothing and revokes nothing itself: a removal that then
-/// succeeds revokes the new token, once; one that fails leaves the account
-/// working with it, revoked nowhere.
+/// succeeds revokes the new token, and the one it read before, each once;
+/// one that fails leaves the account working with the new one, revoked
+/// nowhere.
 async fn a_refresh_landing_while_removal_is_pending(fail: bool) {
     let server = FakeTokenEndpoint::start().await.expect("server");
     server.rotate_refresh_tokens();
@@ -1021,7 +1098,7 @@ async fn a_refresh_landing_while_removal_is_pending(fail: bool) {
     let (reached_tx, reached_rx) = std::sync::mpsc::channel();
     let (go_tx, go_rx) = std::sync::mpsc::channel();
     let secrets = Arc::new(DeleteGated {
-        inner: MemorySecretStore::new(),
+        inner: Arc::new(MemorySecretStore::new()),
         fail,
         gate: Mutex::new(Some((reached_tx, go_rx))),
     });
@@ -1099,7 +1176,11 @@ async fn a_refresh_landing_while_removal_is_pending(fail: bool) {
         );
     } else {
         finished(removed.expect("removed").expect("revoking")).await;
-        assert_eq!(server.revoked(), [rotated], "the newest token, once");
+        // The newest token first, then the one read before, dead at a
+        // provider that rotates: each once (#1881 review).
+        let revoked = server.revoked();
+        assert_eq!(revoked.len(), 2, "{revoked:?}");
+        assert_eq!(revoked[0], rotated, "the newest token first");
         assert_eq!(server.live_refresh_tokens(), Vec::<String>::new());
         assert_gone(&path, &secrets.inner, id);
     }
@@ -1151,8 +1232,7 @@ async fn a_refresh_landing_during_a_second_removal_revokes_its_token() {
     };
     let (result, (first, revoke_held)) = tokio::join!(refreshing, removing);
     assert!(result.is_err(), "no token for a removed account");
-    // The second removal then finds the row gone.
-    assert!(token_cache().removal_succeeded(&scope, id).is_none());
+    // The second removal then finds the row gone, and leaves the cache be.
     revoke_held.release();
     finished(first).await;
     let deadline = Instant::now() + HANG_GUARD;
@@ -1170,4 +1250,160 @@ async fn a_refresh_landing_during_a_second_removal_revokes_its_token() {
         1
     );
     assert_gone(&path, &secrets, id);
+}
+
+/// #1881 review: a double tap. The first removal (A) is under way when a
+/// refresh rotates the token, so the new one waits in memory for it; the
+/// second (B) got past its check too. B finds the row gone just after A
+/// deleted it, before A takes the new token: B leaves it to A, which
+/// revokes it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_second_removal_finding_the_row_gone_leaves_the_rotated_token_to_the_first() {
+    let server = FakeTokenEndpoint::start().await.expect("server");
+    server.rotate_refresh_tokens();
+    let dir = tempfile::tempdir().expect("tempdir");
+    let inner = Arc::new(MemorySecretStore::new());
+    let (path, id) = account(&dir, true);
+    let scope = Store::scope_of(&path);
+    token_cache()
+        .save(inner.as_ref(), &scope, id, &sign_in(&server).await, 0)
+        .expect("save");
+    let (a_store, a_reached, a_go) = DeleteGated::over(&inner, false);
+    let (b_store, b_reached, b_go) = DeleteGated::over(&inner, false);
+    let (b_done_tx, b_done_rx) = std::sync::mpsc::channel();
+    let p = provider(&server, true);
+    let roots = [server.root_cert_der().to_vec()];
+    // A, once the row is gone: B ends, before A goes on.
+    let b_ends: Box<dyn FnOnce() + Send> = Box::new(move || {
+        b_go.send(()).expect("go");
+        b_done_rx.recv_timeout(HANG_GUARD).expect("B done");
+    });
+    let hold = server.hold_next_refresh();
+    let refreshing =
+        token_cache().access_token(inner.as_ref(), &scope, id, &p, now(), &roots, HANG_GUARD);
+    // Yields A's task, awaited once the refresh is checked.
+    #[allow(clippy::async_yields_async)]
+    let removing = async {
+        hold.reached().await;
+        let a = removal_over(&path, &a_store, id, &p, &roots, Some(b_ends));
+        reached(a_reached).await;
+        hold.release();
+        a
+    };
+    let (result, a) = tokio::join!(refreshing, removing);
+    assert!(
+        result.is_err(),
+        "nothing kept while the removal is under way"
+    );
+    let b = removal_over(&path, &b_store, id, &p, &roots, None);
+    reached(b_reached).await;
+    // B waits in its first delete: tell it when it's done.
+    let b = tokio::spawn(async move {
+        let removed = b.await.expect("join");
+        b_done_tx.send(()).expect("done");
+        removed
+    });
+    a_go.send(()).expect("go");
+    let a = a.await.expect("join").expect("removed").expect("revoking");
+    assert!(matches!(
+        b.await.expect("join"),
+        Err(RemoveAccountFailure::NotFound)
+    ));
+    finished(a).await;
+    none_live(&server).await;
+    let rotated = server
+        .issued_refresh_tokens()
+        .last()
+        .expect("issued")
+        .clone();
+    assert_eq!(
+        server.revoked().iter().filter(|t| **t == rotated).count(),
+        1,
+        "the rotated token, once"
+    );
+    assert_gone(&path, &inner, id);
+}
+
+/// #1881 review: a sign-in finishing while the account's removal is under
+/// way. The removal revokes the token the sign-in got and the one it read
+/// before: both are live at the provider.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_removal_revokes_both_the_token_it_read_and_a_sign_ins_token() {
+    let server = FakeTokenEndpoint::start().await.expect("server");
+    let dir = tempfile::tempdir().expect("tempdir");
+    let inner = Arc::new(MemorySecretStore::new());
+    let (path, id) = account(&dir, true);
+    let scope = Store::scope_of(&path);
+    let first = sign_in(&server).await;
+    let read = first.refresh_token.clone().expect("refresh token");
+    token_cache()
+        .save(inner.as_ref(), &scope, id, &first, 0)
+        .expect("save");
+    let (store, removal_reached, go) = DeleteGated::over(&inner, false);
+    let p = provider(&server, true);
+    let roots = [server.root_cert_der().to_vec()];
+    let removal = removal_over(&path, &store, id, &p, &roots, None);
+    reached(removal_reached).await;
+    let late = sign_in(&server).await;
+    let signed_in = late.refresh_token.clone().expect("refresh token");
+    assert!(
+        token_cache()
+            .save(inner.as_ref(), &scope, id, &late, now())
+            .is_err(),
+        "nothing kept while the removal is under way"
+    );
+    go.send(()).expect("go");
+    finished(
+        removal
+            .await
+            .expect("join")
+            .expect("removed")
+            .expect("revoking"),
+    )
+    .await;
+    none_live(&server).await;
+    let mut revoked = server.revoked();
+    revoked.sort();
+    let mut both = vec![read, signed_in];
+    both.sort();
+    assert_eq!(revoked, both, "each once");
+    assert_gone(&path, &inner, id);
+}
+
+/// #1881 review: a double tap whose first removal fails while the second is
+/// still under way. The account stays tombstoned for the second: a refresh
+/// landing then keeps its new token for it, and the second, succeeding,
+/// revokes it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_failed_removal_leaves_the_tombstone_to_a_second_still_under_way() {
+    let server = FakeTokenEndpoint::start().await.expect("server");
+    server.rotate_refresh_tokens();
+    let dir = tempfile::tempdir().expect("tempdir");
+    let inner = Arc::new(MemorySecretStore::new());
+    let (path, id) = account(&dir, true);
+    let scope = Store::scope_of(&path);
+    token_cache()
+        .save(inner.as_ref(), &scope, id, &sign_in(&server).await, 0)
+        .expect("save");
+    let (a_store, a_reached, a_go) = DeleteGated::over(&inner, true);
+    let (b_store, b_reached, b_go) = DeleteGated::over(&inner, false);
+    let p = provider(&server, true);
+    let roots = [server.root_cert_der().to_vec()];
+    let a = removal_over(&path, &a_store, id, &p, &roots, None);
+    reached(a_reached).await;
+    let b = removal_over(&path, &b_store, id, &p, &roots, None);
+    reached(b_reached).await;
+    a_go.send(()).expect("go");
+    assert!(matches!(
+        a.await.expect("join"),
+        Err(RemoveAccountFailure::Storage)
+    ));
+    let refreshed = token_cache()
+        .access_token(inner.as_ref(), &scope, id, &p, now(), &roots, HANG_GUARD)
+        .await;
+    assert!(refreshed.is_err(), "still being removed");
+    b_go.send(()).expect("go");
+    finished(b.await.expect("join").expect("removed").expect("revoking")).await;
+    none_live(&server).await;
+    assert_gone(&path, &inner, id);
 }

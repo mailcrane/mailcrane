@@ -233,7 +233,7 @@ async fn a_refresh_racing_removal_keeps_nothing(server: &FakeTokenEndpoint) {
     assert_eq!(result, Err(OAuthError::ReauthRequired));
     // The rest of the removal (#1881): once the row is gone it takes a token
     // a refresh left it, to revoke, and deletes the secrets once more.
-    drop(cache.removal_succeeded(DB, 9));
+    drop(cache.removal_succeeded(DB, 9, None));
     secrets
         .delete(&SecretKey::oauth_refresh_token(9))
         .expect("delete");
@@ -869,7 +869,7 @@ async fn a_caller_waiting_through_a_removal_keeps_nothing() {
     assert_eq!(waiter, Err(OAuthError::ReauthRequired));
     // The rest of the removal (#1881): once the row is gone it takes a token
     // a refresh left it, to revoke, and deletes the secrets once more.
-    drop(cache.removal_succeeded(DB, 9));
+    drop(cache.removal_succeeded(DB, 9, None));
     secrets
         .delete(&SecretKey::oauth_refresh_token(9))
         .expect("delete");
@@ -1324,7 +1324,7 @@ async fn a_cancelled_callers_refresh_keeps_nothing_after_removal() {
     assert_eq!(next, Err(OAuthError::ReauthRequired));
     // The rest of the removal (#1881): once the row is gone it takes a token
     // a refresh left it, to revoke, and deletes the secrets once more.
-    drop(cache.removal_succeeded(DB, 9));
+    drop(cache.removal_succeeded(DB, 9, None));
     secrets
         .delete(&SecretKey::oauth_refresh_token(9))
         .expect("delete");
