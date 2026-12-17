@@ -33,12 +33,14 @@ import androidx.compose.ui.test.onNodeWithTag
 import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performClick
 import androidx.compose.ui.test.performScrollTo
+import androidx.compose.ui.test.performSemanticsAction
 import androidx.compose.ui.test.performTextInput
 import androidx.compose.ui.test.performTextInputSelection
 import androidx.compose.ui.test.requestFocus
 import androidx.compose.ui.text.TextLayoutResult
 import androidx.compose.ui.text.TextRange
 import androidx.compose.ui.unit.Density
+import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.height
 import app.mailcrane.R
@@ -478,6 +480,156 @@ class RuleEditorTest {
     }
 
     @Test
+    @Config(qualifiers = "w640dp-h360dp-land")
+    @GraphicsMode(GraphicsMode.Mode.NATIVE)
+    fun aLetterThatWrapsOntoAHiddenLineBringsTheCursorIntoView() {
+        // #2400: with lines 1 to 3 of a 4-line value on screen and line 4 under the keyboard, a letter typed at the
+        // end of line 3 that wraps puts the cursor on line 4. The page must follow it there. Compose's text field
+        // brings the cursor into view on each edit, so this passes without code of ours: it guards that behaviour.
+        lateinit var view: View
+        var draft by mutableStateOf(
+            RuleDraft(
+                conditions = listOf(ConditionDraft(ConditionKind.SUBJECT, LONG_VALUE)),
+                actions = listOf(ActionDraft(ActionKind.FLAG)),
+            ),
+        )
+        compose.setContent {
+            view = LocalView.current
+            CompositionLocalProvider(LocalDensity provides Density(LocalDensity.current.density, 2f)) {
+                MailcraneTheme {
+                    RuleEditor(
+                        draft = draft,
+                        folders = emptyList(),
+                        onChange = { draft = it },
+                        onSave = {},
+                        onCancel = {},
+                    )
+                }
+            }
+        }
+        val keyboardTop = compose.showKeyboard(view)
+        val field = compose.onNodeWithTag("rule-condition-value")
+        field.requestFocus()
+        compose.waitForIdle()
+        val density = view.resources.displayMetrics.density
+        val page = compose.onNode(hasScrollAction())
+        val viewportTop = page.getBoundsInRoot().top
+        // The page scrolled so that line 3 ends just above the keyboard: lines 1 to 3 show, line 4 is under it.
+        val start = lineSpan(view, 2)
+        page.performSemanticsAction(SemanticsActions.ScrollBy) {
+            it(0f, (start.bottom - keyboardTop + 2.dp).value * density)
+        }
+        compose.waitForIdle()
+        // The field's top is then above the page's top, so the part of the field on screen before the letter fills
+        // the page: bringing that part back into view (#2394) must not undo the cursor's follow.
+        val fieldTop = field.getUnclippedBoundsInRoot().top
+        assertTrue("the field starts at $fieldTop, below the page's top at $viewportTop", fieldTop <= viewportTop)
+        assertTrue("line 1 shows", lineSpan(view, 0).top >= viewportTop)
+        assertTrue("line 3 shows", lineSpan(view, 2).bottom <= keyboardTop)
+        assertTrue("line 4 is under the keyboard", lineSpan(view, 3).bottom > keyboardTop)
+        // The cursor at the end of line 3's last word, then letters until one wraps that word onto line 4, all
+        // through the keyboard's connection as on a device.
+        val keyboard = compose.keyboardConnection(view)
+        val end = textLayout().getLineEnd(2, visibleEnd = true)
+        compose.runOnUiThread { keyboard.setSelection(end, end) }
+        compose.waitForIdle()
+        var typed = 0
+        while (typed < 40 && textLayout().getLineForOffset(end + typed) < 3) {
+            compose.runOnUiThread { keyboard.commitText("x", 1) }
+            compose.waitForIdle()
+            typed++
+        }
+        val layout = textLayout()
+        assertEquals("the value's lines once the word wrapped", 4, layout.lineCount)
+        assertEquals("the line the cursor is on", 3, layout.getLineForOffset(end + typed))
+        val typedValue = LONG_VALUE.substring(0, end) + "x".repeat(typed) + LONG_VALUE.substring(end)
+        assertEquals(typedValue, draft.conditions[0].text)
+        val cursor = lineSpan(view, 3)
+        assertTrue(
+            "the cursor's line ends at ${cursor.bottom}, under the keyboard at $keyboardTop",
+            cursor.bottom <= keyboardTop,
+        )
+        assertTrue(
+            "the cursor's line starts at ${cursor.top}, above the page's top at $viewportTop",
+            cursor.top >= viewportTop,
+        )
+    }
+
+    @Test
+    @Config(qualifiers = "w640dp-h360dp-land")
+    @GraphicsMode(GraphicsMode.Mode.NATIVE)
+    fun aLetterTypedOnAVisibleLineDoesNotScrollThePage() {
+        // #2400: following the cursor moves the page only when the cursor's line was out of sight.
+        lateinit var view: View
+        var draft by mutableStateOf(
+            RuleDraft(
+                conditions = listOf(ConditionDraft(ConditionKind.SUBJECT, LONG_VALUE)),
+                actions = listOf(ActionDraft(ActionKind.FLAG)),
+            ),
+        )
+        compose.setContent {
+            view = LocalView.current
+            CompositionLocalProvider(LocalDensity provides Density(LocalDensity.current.density, 2f)) {
+                MailcraneTheme {
+                    RuleEditor(
+                        draft = draft,
+                        folders = emptyList(),
+                        onChange = { draft = it },
+                        onSave = {},
+                        onCancel = {},
+                    )
+                }
+            }
+        }
+        compose.showKeyboard(view)
+        val field = compose.onNodeWithTag("rule-condition-value")
+        field.requestFocus()
+        compose.waitForIdle()
+        // Line 2 on screen, then the cursor in its middle.
+        val layout = textLayout()
+        val middle = (layout.getLineStart(1) + layout.getLineEnd(1, visibleEnd = true)) / 2
+        val keyboard = compose.keyboardConnection(view)
+        compose.runOnUiThread { keyboard.setSelection(middle, middle) }
+        compose.waitForIdle()
+        val before = lineSpan(view, 1)
+        assertTrue("line 2 shows", before.top >= compose.onNode(hasScrollAction()).getBoundsInRoot().top)
+        compose.runOnUiThread { keyboard.commitText("x", 1) }
+        compose.waitForIdle()
+        assertEquals(LONG_VALUE.substring(0, middle) + "x" + LONG_VALUE.substring(middle), draft.conditions[0].text)
+        assertEquals("line 2's top after the letter", before.top, lineSpan(view, 1).top)
+    }
+
+    /** The value field's text layout, from its own node (not the merged one with its label). */
+    private fun textLayout(): TextLayoutResult {
+        val layouts = mutableListOf<TextLayoutResult>()
+        compose
+            .onNodeWithTag("rule-condition-value", useUnmergedTree = true)
+            .fetchSemanticsNode()
+            .config[SemanticsActions.GetTextLayoutResult]
+            .action
+            ?.invoke(layouts)
+        return layouts.single()
+    }
+
+    /**
+     * Where the value's [line] is in the root: the text sits on the field's 16 dp bottom padding, and four lines fit,
+     * so the field doesn't scroll inside.
+     */
+    private fun lineSpan(
+        view: View,
+        line: Int,
+    ): DpSpan {
+        val layout = textLayout()
+        val density = view.resources.displayMetrics.density
+        val bounds = compose.onNodeWithTag("rule-condition-value").getUnclippedBoundsInRoot()
+        val textTop = bounds.bottom - 16.dp - (layout.size.height / density).dp
+        return DpSpan(
+            top = textTop + (layout.getLineTop(line) / density).dp,
+            bottom = textTop + (layout.getLineBottom(line) / density).dp,
+        )
+    }
+
+    @Test
     fun aNewCountKeepsTheLastRowsWhileChecking() {
         // #2357: Checking swapped the rows for one line, so the page shrank and grew back and the switch below
         // jumped off screen. The old rows stay, marked stale under the checking line, until a state with no count.
@@ -515,6 +667,12 @@ class RuleEditorTest {
         rows.forEach { compose.onNodeWithText(it, substring = true).assertDoesNotExist() }
     }
 }
+
+/** A line's top and bottom in the root. */
+private data class DpSpan(
+    val top: Dp,
+    val bottom: Dp,
+)
 
 /** A subject value that wraps to four lines at 2.0 text in landscape (#2375 review). */
 private const val LONG_VALUE =
