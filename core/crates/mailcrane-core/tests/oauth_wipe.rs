@@ -422,8 +422,8 @@ fn signed_in(endpoint: &Endpoint) -> (String, zeroize::Zeroizing<String>) {
         "app.mailcrane:/oauth2redirect?code={code}&state={}",
         request.state
     );
-    let tokens = on_this_thread(complete(&pending, &redirect, &endpoint.roots(), T))
-        .expect("tokens");
+    let tokens =
+        on_this_thread(complete(&pending, &redirect, &endpoint.roots(), T)).expect("tokens");
     let refresh = zeroize::Zeroizing::new(tokens.refresh_token.clone().expect("refresh token"));
     (challenge, refresh)
 }
@@ -443,9 +443,8 @@ fn a_refresh_wipes_the_request_body_it_sent() {
     let (_, refresh_token) = signed_in(&endpoint);
     let roots = endpoint.roots();
     let provider = endpoint.provider();
-    let (tokens, freed) = freed_while(|| {
-        on_this_thread(refresh(&provider, &refresh_token, &roots, T)).map(drop)
-    });
+    let (tokens, freed) =
+        freed_while(|| on_this_thread(refresh(&provider, &refresh_token, &roots, T)).map(drop));
     tokens.expect("refreshed");
     assert_not_left(&freed, &refresh_token, "refresh token");
     // The spy saw the body go, on this thread: one block its exact size
@@ -497,9 +496,8 @@ fn a_code_exchange_wipes_the_request_body_it_sent() {
         "app.mailcrane:/oauth2redirect?code={code}&state={}",
         request.state
     );
-    let (tokens, freed) = freed_while(|| {
-        on_this_thread(complete(&pending, &redirect, &roots, T)).map(drop)
-    });
+    let (tokens, freed) =
+        freed_while(|| on_this_thread(complete(&pending, &redirect, &roots, T)).map(drop));
     tokens.expect("tokens");
     assert_not_left(&freed, &code, "code");
     assert!(

@@ -58,7 +58,7 @@ pub(crate) fn form(fields: &[(&str, &str)]) -> zeroize::Zeroizing<Vec<u8>> {
 
 /// A request body sent as one frame from a buffer that is wiped when hyper
 /// drops it (#2398): `Full<Bytes>` would free it as it is. With vectored
-/// writes (tokio-rustls has them) hyper queues the frame and copies none of
+/// writes (`writev(true)` below) hyper queues the frame and copies none of
 /// it; rustls encrypts what it is handed in a buffer of its own, in place.
 struct WipedBody(Option<WipedBuf>);
 
@@ -146,7 +146,11 @@ async fn post_inner(
         .connect(name, tcp)
         .await
         .map_err(|_| OAuthError::Tls)?;
-    let (mut sender, conn) = hyper::client::conn::http1::handshake(TokioIo::new(tls))
+    // Queued, never flattened into hyper's own write buffer, which is freed
+    // unwiped: the body stays in its `WipedBuf` until it is dropped (#2398).
+    let (mut sender, conn) = hyper::client::conn::http1::Builder::new()
+        .writev(true)
+        .handshake(TokioIo::new(tls))
         .await
         .map_err(|_| OAuthError::Network)?;
     let driver = tokio::spawn(conn);
