@@ -576,6 +576,62 @@ async fn a_sign_in_attached_after_removal_sends_nothing_without_an_endpoint() {
     assert!(server.revoked().is_empty(), "nothing sent");
 }
 
+/// #2393: adding an account whose removal finished while its sign-in was
+/// attached (its id tombstoned before the attach) keeps nothing, and the
+/// sign-in's refresh token is revoked.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn adding_an_account_removed_during_its_attach_revokes_its_token() {
+    use mailcrane_testkit::{FakeImap, FakeSmtp};
+    let server = FakeTokenEndpoint::start().await.expect("server");
+    let (sign_in_id, token) = finished_sign_in(&server).await;
+    let imap = FakeImap::builder()
+        .user("ann@example.org", "unused")
+        .xoauth2_token(token)
+        .start()
+        .await
+        .expect("fake imap");
+    let smtp = FakeSmtp::builder().start().await.expect("fake smtp");
+    let dir = tempfile::tempdir().expect("tempdir");
+    let path = dir.path().join("mail.db").to_string_lossy().into_owned();
+    // Created first: the scope is the file's canonical path.
+    drop(Store::open(&path).expect("store"));
+    let scope = Store::scope_of(&path);
+    let mut config =
+        mailcrane_core::oauth::providers::google::account_config("ann@example.org", "Ann");
+    config.imap.host = "localhost".into();
+    config.imap.port = u32::from(imap.addr().port());
+    config.smtp.host = "localhost".into();
+    config.smtp.port = u32::from(smtp.addr().port());
+    let options = core::SetupOptions {
+        timeout: HANG_GUARD,
+        extra_root_certs: vec![imap.root_cert_der().to_vec(), smtp.root_cert_der().to_vec()],
+    };
+    // The first account in a new database gets id 1: its removal ran to its
+    // end before the attach.
+    token_cache().remove_account(&scope, 1);
+    assert!(token_cache().removal_succeeded(&scope, 1, None).is_empty());
+    let how = revocation(&server, true);
+    let secrets = MemorySecretStore::new();
+    assert_eq!(
+        add_oauth_revoking(
+            &path,
+            &secrets,
+            &sign_in_id,
+            &config,
+            "google",
+            &options,
+            &how
+        )
+        .await,
+        Err(AddAccountError::SaveFailed)
+    );
+    let store = Store::open(&path).expect("store");
+    assert!(store.list_accounts().expect("list").is_empty(), "no row");
+    assert!(secrets.keys().is_empty(), "no secret left");
+    none_live(&server).await;
+    assert_eq!(server.revoked(), server.issued_refresh_tokens(), "once");
+}
+
 /// #2393: a sign-in attached to an account that is still there keeps its
 /// refresh token, live: nothing is revoked.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

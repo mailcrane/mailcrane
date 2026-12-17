@@ -454,6 +454,24 @@ async fn add_oauth_with(
     provider: &str,
     options: &core::SetupOptions,
 ) -> Result<i64, AddAccountError> {
+    let how = Revocation::default();
+    add_oauth_revoking(
+        db_path, secrets, sign_in_id, config, provider, options, &how,
+    )
+    .await
+}
+
+/// [`add_oauth_with`], revoking as `how` says the new refresh token of an
+/// account removed while it was attached (#2393).
+async fn add_oauth_revoking(
+    db_path: &str,
+    secrets: &dyn SecretStore,
+    sign_in_id: &str,
+    config: &core::ManualAccountConfig,
+    provider: &str,
+    options: &core::SetupOptions,
+    how: &Revocation,
+) -> Result<i64, AddAccountError> {
     // A sign-in that expired or was never finished: sign in again.
     let token =
         crate::oauth::finished_access_token(sign_in_id).ok_or(AddAccountError::AuthFailed {
@@ -480,7 +498,7 @@ async fn add_oauth_with(
         sign_in_id,
         id.0,
         provider,
-        &Revocation::default(),
+        how,
     )
     .await;
     if attached.is_err() {

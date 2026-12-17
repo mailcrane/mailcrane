@@ -233,7 +233,9 @@ impl TokenCache {
     /// [`TokenCache::access_token`] revokes a rotated one (#1881): on a
     /// thread of its own within `timeout`, after the cache lock is let go,
     /// never waited for and never changing the result. No provider, or one
-    /// without a revocation endpoint, revokes nothing.
+    /// without a revocation endpoint, revokes nothing; nor does a sign-in
+    /// without a refresh token (Google may leave it out on a repeat): its
+    /// access token, never stored, lapses within the hour.
     #[allow(clippy::too_many_arguments)]
     pub async fn save_signed_in(
         &self,
