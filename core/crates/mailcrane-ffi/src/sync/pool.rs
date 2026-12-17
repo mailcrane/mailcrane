@@ -518,7 +518,10 @@ impl Queue {
 /// sees its last answer, which may have come just before (#2340 review).
 fn show_held(queue: &Queue, received: Arc<AtomicU64>) {
     let mut holder = queue.holder.lock().unwrap_or_else(|p| p.into_inner());
-    if !holder.as_ref().is_some_and(|shown| Arc::ptr_eq(shown, &received)) {
+    if !holder
+        .as_ref()
+        .is_some_and(|shown| Arc::ptr_eq(shown, &received))
+    {
         queue.shown.fetch_add(1, Ordering::Relaxed);
     }
     *holder = Some(received);

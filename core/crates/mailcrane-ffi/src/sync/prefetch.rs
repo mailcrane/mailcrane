@@ -20,6 +20,7 @@
 //! downloaded. Failures are logged with the safe fields of `log_failure`
 //! and never reported to the user: the next sync carries on.
 
+use super::deadline::Deadline;
 use super::pool::PoolError;
 use super::*;
 use mailcrane_core::sync::prefetch::{
@@ -29,7 +30,6 @@ use mailcrane_core::sync::text_index;
 use mailcrane_core::sync::{JmapSyncer, WriteLock};
 use mailcrane_store::Protocol;
 use std::collections::HashSet;
-use super::deadline::Deadline;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 
 /// The "Download messages in the background" setting.

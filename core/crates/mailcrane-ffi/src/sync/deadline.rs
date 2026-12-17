@@ -355,9 +355,8 @@ mod tests {
         taken_rx.recv().expect("held");
         let mut deadline = Deadline::start(Duration::from_millis(200));
         let started = Instant::now();
-        let got = runtime().block_on(
-            deadline.lock_queued(&lock, || Some((1u8, heard.load(Ordering::Relaxed)))),
-        );
+        let got = runtime()
+            .block_on(deadline.lock_queued(&lock, || Some((1u8, heard.load(Ordering::Relaxed)))));
         assert!(got.is_some(), "gave up after {:?}", started.elapsed());
         assert!(started.elapsed() >= Duration::from_millis(400));
         drop(got);
