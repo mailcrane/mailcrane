@@ -403,7 +403,10 @@ class RuleEditorTest {
         // The line the first letter brings is there, so the layout above the field did change.
         compose.onNodeWithText("Saved as: Subject “s” → Flag", useUnmergedTree = true).assertExists()
         val bottom = field.getUnclippedBoundsInRoot().bottom
-        assertTrue("the value ends at $bottom after a letter, under the keyboard at $keyboardTop", bottom <= keyboardTop)
+        assertTrue(
+            "the value ends at $bottom after a letter, under the keyboard at $keyboardTop",
+            bottom <= keyboardTop,
+        )
     }
 
     @Test
