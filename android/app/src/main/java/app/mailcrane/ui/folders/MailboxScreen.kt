@@ -498,6 +498,7 @@ fun MailboxScreen(
                             onBack = { openThread = null },
                             onOpenMessage = { openFrom(it, OpenedFrom.THREAD) },
                             onReply = onReply,
+                            onComposeTo = onComposeTo,
                             onShownMessages = {
                                 threadOrder = it
                                 threadOrderOf = thread.first
@@ -616,6 +617,7 @@ fun MailboxScreen(
                                 onBack = { openThread = null },
                                 onOpenMessage = { openFrom(it, OpenedFrom.THREAD) },
                                 onReply = onReply,
+                                onComposeTo = onComposeTo,
                                 onShownMessages = {
                                     threadOrder = it
                                     threadOrderOf = thread.first
