@@ -1395,6 +1395,11 @@ fn jmap_search_gives_up_behind_a_background_download_whose_server_went_silent() 
         .expect("folders")
         .expect("an inbox");
     shorten(&engine);
+    // The fake's dates are fixed; don't let the age limit depend on today.
+    engine.prefetch.set_limits(mailcrane_core::sync::prefetch::PrefetchLimits {
+        max_age_secs: i64::MAX,
+        ..mailcrane_core::sync::prefetch::PrefetchLimits::default()
+    });
     engine.set_device_conditions(on_wifi());
     assert_eq!(engine.sync_folder(inbox), Ok(1));
     until_reached(&runtime, &hold);
