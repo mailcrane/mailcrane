@@ -9,6 +9,8 @@ Runs the step's own script, cut out of .github/workflows/ci.yml, under Git's bas
 come first on PATH) in a scratch repository whose commits play main's history, with a fake gh that
 answers the merge-queue lookup. Nothing reaches GitHub.
 #>
+. (Join-Path $PSScriptRoot 'git-clean-env.ps1')
+$null = Clear-GitEnv   # a hook's GIT_DIR and friends would send this test's git calls to the real repository (#2392)
 $ErrorActionPreference = 'Stop'
 $failed = 0
 function Check([bool] $Ok, [string] $What) {

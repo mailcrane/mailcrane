@@ -64,6 +64,9 @@ timed-out or errored test's file is never touched; a file that can't be written 
 The values are from this machine, which may be loaded: where CI's recent values are larger, keep the larger. It is an
 error with -PlanOnly or -CheckTimes (nothing runs). A value in test-times.d must come from a run, never a guess.
 
+Git's per-repository variables (GIT_DIR, GIT_INDEX_FILE and the rest of `git rev-parse --local-env-vars`, GIT_CONFIG_*)
+are removed from this process before any test starts (#2392, git-clean-env.ps1), so no test sees a hook's.
+
 .EXAMPLE
 scripts/fleet/run-fleet-tests.ps1 -Record
 Runs every test and records each passing test's measured seconds in test-times.d.
@@ -107,6 +110,10 @@ param(
     [int] $TickSeconds = 30
 )
 $ErrorActionPreference = 'Stop'
+# No test sees git's per-repository variables (#2392): a pre-push hook exports GIT_DIR and GIT_INDEX_FILE, and a test
+# that makes a throwaway repository would otherwise write to the pusher's. Each test process inherits this one's.
+. (Join-Path $PSScriptRoot 'git-clean-env.ps1')
+$null = Clear-GitEnv
 if (-not $Dir) { $Dir = $PSScriptRoot }
 if (-not (Test-Path -LiteralPath $Dir -PathType Container)) {
     Write-Host "::error title=Fleet script tests::no fleet test folder at $Dir"

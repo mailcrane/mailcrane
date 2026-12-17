@@ -8,6 +8,8 @@ the PRs, and the emulators are always put back and killed.
 scripts/fleet/qa-batch.test.ps1
 Prints one line per check and exits 0, or 1 when any check failed.
 #>
+. (Join-Path $PSScriptRoot 'git-clean-env.ps1')
+$null = Clear-GitEnv   # a hook's GIT_DIR and friends would send this test's git calls to the real repository (#2392)
 $script = Join-Path $PSScriptRoot 'qa-batch.ps1'
 $dir = Join-Path ([IO.Path]::GetTempPath()) "qa-batch-test-$PID"
 New-Item -ItemType Directory -Force $dir, (Join-Path $dir 'apk'), (Join-Path $dir 'root') | Out-Null

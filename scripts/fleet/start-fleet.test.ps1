@@ -3,6 +3,8 @@
 Tests start-fleet.ps1's unattended restart (#984): the session lookup, the claude arguments, the
 refusals, and the window's script run against a fake claude that records what it was given.
 #>
+. (Join-Path $PSScriptRoot 'git-clean-env.ps1')
+$null = Clear-GitEnv   # a hook's GIT_DIR and friends would send this test's git calls to the real repository (#2392)
 $ErrorActionPreference = 'Stop'
 $failed = 0
 function Check([bool] $Ok, [string] $What) {

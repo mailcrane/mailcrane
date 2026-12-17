@@ -8,6 +8,8 @@ text and in code blocks are both found, URLs and #123 are not paths, and -Issue 
 scripts/fleet/spec-refs.test.ps1
 Prints one line per check and exits 0, or 1 when any check failed.
 #>
+. (Join-Path $PSScriptRoot 'git-clean-env.ps1')
+$null = Clear-GitEnv   # a hook's GIT_DIR and friends would send this test's git calls to the real repository (#2392)
 $script = Join-Path $PSScriptRoot 'spec-refs.ps1'
 $dir = Join-Path ([IO.Path]::GetTempPath()) "spec-refs-test-$PID"
 New-Item -ItemType Directory -Force $dir | Out-Null

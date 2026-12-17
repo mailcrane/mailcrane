@@ -4,6 +4,8 @@ Tests prepush-queue.ps1 and prepush.sh's twin check (#1051, rule 130) with a fak
 the push, naming rule 130 and the run's URL; in_progress and completed pass; -Force and
 MAILCRANE_PREPUSH_FORCE=1 pass; a gh that can't be read passes with a note.
 #>
+. (Join-Path $PSScriptRoot 'git-clean-env.ps1')
+$null = Clear-GitEnv   # a hook's GIT_DIR and friends would send this test's git calls to the real repository (#2392)
 $failed = 0
 function Check([bool] $Ok, [string] $What) { if (-not $Ok) { Write-Host "FAIL: $What" -ForegroundColor Red; $script:failed++ } }
 

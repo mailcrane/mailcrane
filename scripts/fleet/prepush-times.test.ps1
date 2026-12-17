@@ -8,6 +8,8 @@ each add a different test and its time file merge without a conflict.
 scripts/fleet/prepush-times.test.ps1
 Prints "ok" and exits 0, or the failed checks and exits 1.
 #>
+. (Join-Path $PSScriptRoot 'git-clean-env.ps1')
+$null = Clear-GitEnv   # a hook's GIT_DIR and friends would send this test's git calls to the real repository (#2392)
 $runner = Join-Path $PSScriptRoot 'run-fleet-tests.ps1'
 $prepush = Join-Path $PSScriptRoot 'prepush.ps1'
 $dir = Join-Path ([IO.Path]::GetTempPath()) "prepush-times-test-$PID"

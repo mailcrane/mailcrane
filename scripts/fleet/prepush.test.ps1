@@ -12,6 +12,8 @@ No Kotlin or Rust change, with a base that exists: exit 0. The script can't use 
 scripts/fleet/prepush.test.ps1
 Prints "ok" and exits 0, or the failed checks and exits 1.
 #>
+. (Join-Path $PSScriptRoot 'git-clean-env.ps1')
+$null = Clear-GitEnv   # a hook's GIT_DIR and friends would send this test's git calls to the real repository (#2392)
 $script = Join-Path $PSScriptRoot 'prepush.ps1'
 $dir = Join-Path ([IO.Path]::GetTempPath()) "prepush-test-$PID"
 New-Item -ItemType Directory -Force $dir | Out-Null
