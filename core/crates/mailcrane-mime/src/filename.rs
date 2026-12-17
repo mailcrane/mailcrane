@@ -123,10 +123,19 @@ pub fn is_dropped_from_name(c: char) -> bool {
 /// that [`crate::is_kept_joiner`] keeps, so a name on disk or in a sent
 /// message reads as the message view shows it (#1498 review). The
 /// zero-width joiner of an emoji sequence still goes, as it always has.
+///
+/// It also needs its base to stay (#1498 review round 2): in
+/// `pay*<U+FE0F><U+20E3>` the keycap's `*` goes, and its VS16 would land
+/// after the `y`. A keycap's U+20E3 after it always stays.
 fn is_kept_emoji_selector(chars: &[char], i: usize) -> bool {
-    chars
-        .get(i)
-        .is_some_and(|&c| matches!(c, VS15 | VS16) && crate::is_kept_joiner(chars, i))
+    let base_stays = i
+        .checked_sub(1)
+        .and_then(|j| chars.get(j))
+        .is_some_and(|&b| !is_dropped_from_name(b));
+    base_stays
+        && chars
+            .get(i)
+            .is_some_and(|&c| matches!(c, VS15 | VS16) && crate::is_kept_joiner(chars, i))
 }
 
 /// The first characters of `stem` that fit in `room` bytes, never splitting
@@ -378,6 +387,14 @@ mod tests {
         // After a letter, or with something hidden between, it goes; so
         // does the joiner of an emoji sequence, as before.
         assert_eq!(safe_filename("paypa\u{fe0f}l.pdf"), "paypal.pdf");
+        // Round 2: a keycap whose `*` base goes loses its VS16 with it, so
+        // no VS16 lands after the `y` or at the start.
+        assert_eq!(safe_filename("pay*\u{fe0f}\u{20e3}.pdf"), "pay\u{20e3}.pdf");
+        assert_eq!(safe_filename("*\u{fe0f}\u{20e3}.txt"), "\u{20e3}.txt");
+        assert_eq!(
+            safe_filename("#\u{fe0f}\u{20e3}.txt"),
+            "#\u{fe0f}\u{20e3}.txt"
+        );
         assert_eq!(safe_filename("invoice.pd\u{fe0f}f"), "invoice.pdf");
         assert_eq!(
             safe_filename("\u{2764}\u{200b}\u{fe0f}.txt"),
