@@ -23,10 +23,12 @@ use std::time::Duration;
 
 use mailcrane_core::oauth::{begin, complete, redirect_state, OAuthError, OAuthProvider};
 
-/// Freed blocks kept per drop, and the bytes kept of each: more than the
-/// longest verifier the RFC allows (128 characters).
+/// Freed blocks kept per drop, and the bytes kept of each: the longest
+/// verifier the RFC allows is 128 characters, and a redirect or a URL
+/// holding a code or a verifier runs to a few hundred; a freed block is
+/// seen whole up to 1 KiB.
 const SLOTS: usize = 4096;
-const KEEP: usize = 160;
+const KEEP: usize = 1024;
 
 struct Spy;
 
