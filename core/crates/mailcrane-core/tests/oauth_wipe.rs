@@ -1,0 +1,195 @@
+//! #2239: a PKCE code verifier (RFC 7636 §4.1) is a secret until its code is
+//! exchanged, so its bytes are overwritten before its memory is freed: the
+//! verifier itself, each clone of it, and the `PendingAuth` that holds one.
+//!
+//! The oracle is a spy allocator that copies each block as it is freed:
+//! after a drop, no freed block may still hold the verifier. Safe code can't
+//! look at memory as it is freed, so the spy is this file's only `unsafe`,
+//! test-only, in its own test binary. Copying a block can read its spare
+//! capacity, which may never have been written; the copy is only searched
+//! for the verifier's bytes, never trusted for anything else.
+
+#![allow(clippy::expect_used)] // test helpers may panic
+
+use std::alloc::{GlobalAlloc, Layout, System};
+use std::cell::UnsafeCell;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::Mutex;
+
+use mailcrane_core::oauth::pkce::{challenge_s256, CodeVerifier};
+use mailcrane_core::oauth::{begin, OAuthProvider};
+
+/// Freed blocks kept per drop, and the bytes kept of each: more than the
+/// longest verifier the RFC allows (128 characters).
+const SLOTS: usize = 4096;
+const KEEP: usize = 160;
+
+struct Spy;
+
+struct Log(UnsafeCell<[[u8; KEEP]; SLOTS]>);
+// Each slot is written by the one `dealloc` that reserved it with `NEXT`,
+// and read only once the spy is off and the test holds `SERIAL`.
+unsafe impl Sync for Log {}
+
+static LOG: Log = Log(UnsafeCell::new([[0; KEEP]; SLOTS]));
+#[allow(clippy::declare_interior_mutable_const)]
+const NONE: AtomicUsize = AtomicUsize::new(0);
+static LENS: [AtomicUsize; SLOTS] = [NONE; SLOTS];
+static NEXT: AtomicUsize = AtomicUsize::new(0);
+static ARMED: AtomicBool = AtomicBool::new(false);
+static SERIAL: Mutex<()> = Mutex::new(());
+
+unsafe impl GlobalAlloc for Spy {
+    unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
+        System.alloc(layout)
+    }
+
+    unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
+        if ARMED.load(Ordering::SeqCst) {
+            let slot = NEXT.fetch_add(1, Ordering::SeqCst);
+            if slot < SLOTS {
+                let n = layout.size().min(KEEP);
+                let dst = LOG.0.get().cast::<u8>().add(slot * KEEP);
+                std::ptr::copy_nonoverlapping(ptr, dst, n);
+                LENS[slot].store(n, Ordering::SeqCst);
+            }
+        }
+        System.dealloc(ptr, layout)
+    }
+}
+
+#[global_allocator]
+static SPY: Spy = Spy;
+
+/// Runs `f` and returns what it returned with a copy of every block freed
+/// while it ran. (`realloc` is the default one, which frees through
+/// `dealloc`, so a buffer left behind by a growing string is seen too.)
+fn freed_while<R>(f: impl FnOnce() -> R) -> (R, Vec<Vec<u8>>) {
+    let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    NEXT.store(0, Ordering::SeqCst);
+    ARMED.store(true, Ordering::SeqCst);
+    let out = f();
+    ARMED.store(false, Ordering::SeqCst);
+    let count = NEXT.load(Ordering::SeqCst);
+    assert!(count <= SLOTS, "{count} blocks freed: the log keeps {SLOTS}");
+    let log = LOG.0.get().cast::<u8>().cast_const();
+    let blocks = (0..count)
+        .map(|slot| {
+            let n = LENS[slot].load(Ordering::SeqCst);
+            // SAFETY: the spy is off, so no `dealloc` writes the log now.
+            unsafe { std::slice::from_raw_parts(log.add(slot * KEEP), n) }.to_vec()
+        })
+        .collect();
+    (out, blocks)
+}
+
+fn holds(block: &[u8], secret: &[u8]) -> bool {
+    !secret.is_empty() && block.windows(secret.len()).any(|w| w == secret)
+}
+
+/// 43 characters, the length `CodeVerifier::random` gives.
+const VERIFIER: &str = "wipe-me-0123456789-abcdefghijklmnopqrstuvwx";
+
+fn assert_wiped(blocks: &[Vec<u8>], secret: &str) {
+    assert!(
+        !blocks.iter().any(|b| holds(b, secret.as_bytes())),
+        "a freed block still holds the verifier"
+    );
+    // The spy saw the verifier's own buffer go: one block its size, zeroed.
+    assert!(
+        blocks
+            .iter()
+            .any(|b| b.len() == secret.len() && b.iter().all(|&x| x == 0)),
+        "no zeroed block of {} bytes was freed",
+        secret.len()
+    );
+}
+
+#[test]
+fn a_dropped_verifier_is_wiped() {
+    assert_eq!(VERIFIER.len(), 43);
+    let verifier = CodeVerifier::from_string(VERIFIER.to_owned());
+    let ((), freed) = freed_while(|| drop(verifier));
+    assert_wiped(&freed, VERIFIER);
+}
+
+#[test]
+fn a_dropped_clone_is_wiped() {
+    // The clone goes first, then the original; then the other way round.
+    for clone_first in [true, false] {
+        let original = CodeVerifier::from_string(VERIFIER.to_owned());
+        let clone = original.clone();
+        let (first, second) = if clone_first {
+            (clone, original)
+        } else {
+            (original, clone)
+        };
+        let ((), freed) = freed_while(|| drop(first));
+        assert_wiped(&freed, VERIFIER);
+        let ((), freed) = freed_while(|| drop(second));
+        assert_wiped(&freed, VERIFIER);
+    }
+}
+
+#[test]
+fn the_longest_and_the_empty_verifier_are_wiped() {
+    // RFC 7636 §4.1 allows up to 128 characters.
+    let longest = "a-b_c.d~".repeat(16);
+    assert_eq!(longest.len(), 128);
+    let verifier = CodeVerifier::from_string(longest.clone());
+    let ((), freed) = freed_while(|| drop(verifier));
+    assert_wiped(&freed, &longest);
+    // Nothing to wipe, and nothing goes wrong.
+    let ((), _) = freed_while(|| drop(CodeVerifier::from_string(String::new())));
+}
+
+fn provider() -> OAuthProvider {
+    OAuthProvider {
+        id: "test".into(),
+        authorization_endpoint: url::Url::parse("https://auth.example.org/authorize")
+            .expect("url"),
+        token_endpoint: url::Url::parse("https://auth.example.org/token").expect("url"),
+        client_id: "client-1".into(),
+        scopes: vec!["mail".into()],
+        redirect_uri: "app.mailcrane:/oauth2redirect".into(),
+        extra_auth_params: vec![],
+        revocation_endpoint: None,
+    }
+}
+
+/// Whether a freed block starts with a verifier whose S256 challenge is
+/// `challenge`: the test never sees a random verifier, only its challenge.
+fn holds_verifier_for(block: &[u8], challenge: &str) -> bool {
+    block.windows(43).any(|w| {
+        std::str::from_utf8(w).is_ok_and(|s| {
+            s.chars()
+                .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
+                && challenge_s256(s) == challenge
+        })
+    })
+}
+
+#[test]
+fn a_sign_in_wipes_its_verifier_from_start_to_drop() {
+    // Every block freed from `begin` to the drop of its `PendingAuth`: the
+    // random bytes' encoding, the verifier, and the pending sign-in itself.
+    // The FFI's pending sign-ins (and those that time out of it) are
+    // dropped the same way.
+    let (challenge, freed) = freed_while(|| {
+        let (request, pending) = begin(&provider(), Some("ana@example.org")).expect("begin");
+        let challenge = request
+            .url
+            .query_pairs()
+            .find(|(k, _)| k == "code_challenge")
+            .map(|(_, v)| v.into_owned())
+            .expect("challenge");
+        drop(request);
+        drop(pending);
+        challenge
+    });
+    assert_eq!(challenge.len(), 43);
+    assert!(
+        !freed.iter().any(|b| holds_verifier_for(b, &challenge)),
+        "a freed block still holds the sign-in's verifier"
+    );
+}

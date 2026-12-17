@@ -97,7 +97,8 @@ pub fn begin(
 ) -> Result<(AuthRequest, PendingAuth), OAuthError> {
     provider.check()?;
     let verifier = CodeVerifier::random()?;
-    let state = random_token()?;
+    // `state` isn't secret once the redirect has come back: a plain copy.
+    let state = String::clone(&*random_token()?);
     let mut url = provider.authorization_endpoint.clone();
     {
         let mut q = url.query_pairs_mut();
@@ -157,12 +158,15 @@ pub async fn complete(
     if param("error").is_some() {
         return Err(OAuthError::Denied);
     }
-    let code = param("code")
-        .filter(|c| !c.is_empty())
-        .ok_or(OAuthError::MalformedRedirect)?;
+    // Single-use and bound to the verifier, but wiped all the same (#2239).
+    let code = zeroize::Zeroizing::new(
+        param("code")
+            .filter(|c| !c.is_empty())
+            .ok_or(OAuthError::MalformedRedirect)?,
+    );
     let body = form(&[
         ("grant_type", "authorization_code"),
-        ("code", &code),
+        ("code", code.as_str()),
         ("redirect_uri", &pending.provider.redirect_uri),
         ("client_id", &pending.provider.client_id),
         ("code_verifier", pending.verifier.as_str()),
