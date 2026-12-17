@@ -412,7 +412,7 @@ fn subject_shows_as_compared(value: &str) -> bool {
 fn shown_line(text: &str) -> String {
     let kept: String = text
         .chars()
-        .filter(|&c| !crate::messages::is_default_ignorable(c))
+        .filter(|&c| !mailcrane_mime::is_default_ignorable(c))
         .collect();
     crate::messages::display_line(&kept).trim().to_owned()
 }

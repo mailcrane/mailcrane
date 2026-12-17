@@ -203,7 +203,9 @@ fn bad_in_name(c: char) -> bool {
 /// Whether `chars[i]` is a joiner or space that belongs in the word around
 /// it. A zero-width joiner (U+200D) follows the rule the folder list shows
 /// names by ([`mailcrane_mime::is_kept_joiner`], #1411): between two emoji,
-/// as in 👩‍💻, or two letters of one non-Latin script, as Indic words need.
+/// as in 👩‍💻, or two letters of one non-Latin script, as Indic words need;
+/// so does an emoji variation selector (U+FE0E, U+FE0F), kept right after
+/// an emoji as in ❤️ (#1498).
 /// A zero-width non-joiner (U+200C) or an ideographic space (U+3000) is
 /// kept between non-ASCII letters or symbols: Persian words need the
 /// non-joiner, and an IME types U+3000 between CJK words (#1399 review).
@@ -213,8 +215,9 @@ pub fn joiner_in_word(chars: &[char], i: usize) -> bool {
     let Some(&c) = chars.get(i) else {
         return false;
     };
-    if c == mailcrane_mime::joiner::ZWJ {
-        return mailcrane_mime::is_kept_joiner(chars, i);
+    // A joiner, or a variation selector right after an emoji (#1498).
+    if mailcrane_mime::is_kept_joiner(chars, i) {
+        return true;
     }
     let prev = i.checked_sub(1).and_then(|j| chars.get(j)).copied();
     let next = i.checked_add(1).and_then(|j| chars.get(j)).copied();

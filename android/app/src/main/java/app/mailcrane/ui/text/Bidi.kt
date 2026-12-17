@@ -129,9 +129,9 @@ private val BLANK_LOOKING = setOf(0x115F, 0x1160, 0x3164, 0xFFA0, 0x2800, 0x16FE
 
 /**
  * The Default_Ignorable_Code_Point ranges (Unicode 15, DerivedCoreProperties.txt), the same list as the core's
- * `is_default_ignorable` (mailcrane-ffi `messages.rs`). Android draws these as nothing, unassigned ones too (U+2065,
- * U+FFF0-U+FFF8, most of the tag block), which [Character.getType] reads as UNASSIGNED; listing them also covers a
- * device whose tables are older than the character (#2288 review).
+ * `is_default_ignorable` (mailcrane-mime `filename.rs`, #1498; `DefaultIgnorableParityTest` checks it). Android draws
+ * these as nothing, unassigned ones too (U+2065, U+FFF0-U+FFF8, most of the tag block), which [Character.getType] reads
+ * as UNASSIGNED; listing them also covers a device whose tables are older than the character (#2288 review).
  */
 private val DEFAULT_IGNORABLE =
     listOf(

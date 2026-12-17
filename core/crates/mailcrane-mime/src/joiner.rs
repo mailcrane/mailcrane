@@ -16,6 +16,17 @@
 //!   (UTS #39 §5, mixed-script detection).
 //!
 //! Everywhere else, at the start or end of a name included, it's removed.
+//!
+//! The emoji variation selectors VS15 and VS16 (U+FE0E, U+FE0F) are
+//! invisible too (default-ignorable, #1498), and are kept by the same
+//! function in their one real use: right after an emoji, where they pick
+//! text or emoji presentation (UTS #51, `emoji-variation-sequences.txt`),
+//! and as the VS16 of a keycap, `1<U+FE0F><U+20E3>` (UTS #51
+//! `Emoji_Keycap_Sequence`). Extended_Pictographic stands in for the list of
+//! standardized variation sequences: a selector after a pictograph changes
+//! at most how that pictograph is drawn, never what a letter looks like.
+//! After a letter, a digit, another selector or at the start, it's removed.
+//!
 //! The folder list, typed folder names and attachment names share this one
 //! rule.
 
@@ -24,14 +35,43 @@ mod tables;
 /// U+200D ZERO WIDTH JOINER.
 pub const ZWJ: char = '\u{200D}';
 
-/// Whether the zero-width joiner at `chars[i]` is kept (see the module
-/// docs). `false` when `chars[i]` isn't one. Looks at the raw neighbours, so
-/// another invisible or bidi character next to the joiner breaks the join
-/// even though it is removed itself: `👩<U+200B><U+200D>💻` keeps neither.
+/// U+FE0E VARIATION SELECTOR-15, text presentation.
+pub const VS15: char = '\u{FE0E}';
+
+/// U+FE0F VARIATION SELECTOR-16, emoji presentation.
+pub const VS16: char = '\u{FE0F}';
+
+/// U+20E3 COMBINING ENCLOSING KEYCAP.
+const KEYCAP: char = '\u{20E3}';
+
+/// Whether the zero-width joiner or emoji variation selector at `chars[i]`
+/// is kept (see the module docs). `false` when `chars[i]` is neither. Looks
+/// at the raw neighbours, so another invisible or bidi character next to it
+/// breaks the join even though it is removed itself: `👩<U+200B><U+200D>💻`
+/// keeps neither, and `❤<U+200B><U+FE0F>` drops the selector.
 pub fn is_kept_joiner(chars: &[char], i: usize) -> bool {
-    if chars.get(i) != Some(&ZWJ) {
-        return false;
+    match chars.get(i) {
+        Some(&ZWJ) => is_kept_zwj(chars, i),
+        Some(&c) if c == VS15 || c == VS16 => is_kept_selector(chars, i, c),
+        _ => false,
     }
+}
+
+/// [`is_kept_joiner`] for VS15 or VS16 `vs` at `chars[i]`: right after an
+/// emoji, or a VS16 between a keycap base (`0`-`9`, `#`, `*`) and U+20E3.
+fn is_kept_selector(chars: &[char], i: usize, vs: char) -> bool {
+    let Some(&prev) = i.checked_sub(1).and_then(|j| chars.get(j)) else {
+        return false;
+    };
+    if is_extended_pictographic(prev) {
+        return true;
+    }
+    let next = i.checked_add(1).and_then(|j| chars.get(j)).copied();
+    vs == VS16 && matches!(prev, '0'..='9' | '#' | '*') && next == Some(KEYCAP)
+}
+
+/// [`is_kept_joiner`] for the zero-width joiner at `chars[i]`.
+fn is_kept_zwj(chars: &[char], i: usize) -> bool {
     let Some(&next) = i.checked_add(1).and_then(|j| chars.get(j)) else {
         return false;
     };
@@ -71,10 +111,7 @@ pub fn is_extended_pictographic(c: char) -> bool {
 /// U+FE0E and U+FE0F, the skin-tone modifiers U+1F3FB..=U+1F3FF and the
 /// combining enclosing keycap U+20E3.
 fn is_emoji_extend(c: char) -> bool {
-    matches!(
-        c,
-        '\u{FE0E}' | '\u{FE0F}' | '\u{1F3FB}'..='\u{1F3FF}' | '\u{20E3}'
-    )
+    matches!(c, VS15 | VS16 | '\u{1F3FB}'..='\u{1F3FF}' | KEYCAP)
 }
 
 /// The script of a letter or mark, when it isn't Latin, Common or
@@ -177,6 +214,53 @@ mod tests {
         ] {
             assert_eq!(kept(s), want, "{s:?}");
         }
+    }
+
+    /// The characters of `s` with each variation selector that isn't kept
+    /// removed.
+    fn kept_selectors(s: &str) -> String {
+        let chars: Vec<char> = s.chars().collect();
+        chars
+            .iter()
+            .enumerate()
+            .filter(|&(i, &c)| !matches!(c, VS15 | VS16) || is_kept_joiner(&chars, i))
+            .map(|(_, &c)| c)
+            .collect()
+    }
+
+    #[test]
+    fn emoji_variation_selectors_are_kept_and_others_removed() {
+        // #1498: from emoji-variation-sequences.txt and the keycaps of
+        // emoji-sequences.txt.
+        for s in [
+            "\u{2764}\u{FE0F}",
+            "\u{2764}\u{FE0E}",
+            "\u{A9}\u{FE0F}",
+            "\u{1F3F3}\u{FE0F}\u{200D}\u{1F308}",
+            "1\u{FE0F}\u{20E3}",
+            "#\u{FE0F}\u{20E3}",
+            "*\u{FE0F}\u{20E3}",
+        ] {
+            assert_eq!(kept_selectors(s), s, "{s:?}");
+        }
+        for (s, want) in [
+            ("a\u{FE0F}", "a"),
+            ("1\u{FE0F}", "1"),
+            ("1\u{FE0E}\u{20E3}", "1\u{20E3}"),
+            ("a\u{FE0F}\u{20E3}", "a\u{20E3}"),
+            ("\u{FE0F}", ""),
+            ("\u{FE0F}a", "a"),
+            ("\u{2764}\u{FE0F}\u{FE0F}", "\u{2764}\u{FE0F}"),
+            ("\u{2764}\u{200B}\u{FE0F}", "\u{2764}\u{200B}"),
+            ("Tra\u{FE0F}sh", "Trash"),
+        ] {
+            assert_eq!(kept_selectors(s), want, "{s:?}");
+        }
+        // Only VS15 and VS16: the other selectors are never kept.
+        let chars: Vec<char> = "\u{2764}\u{FE00}".chars().collect();
+        assert!(!is_kept_joiner(&chars, 1));
+        let chars: Vec<char> = "\u{2764}\u{E0100}".chars().collect();
+        assert!(!is_kept_joiner(&chars, 1));
     }
 
     #[test]

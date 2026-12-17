@@ -12,7 +12,7 @@ use crate::messages::one_line;
 use crate::sync::{SyncErrorKind, SyncFailure};
 use mailcrane_core::folder_admin;
 use mailcrane_core::lookalike::{has_latin_lookalike, latin_skeleton};
-use mailcrane_mime::joiner::ZWJ;
+use mailcrane_mime::joiner::{VS15, VS16, ZWJ};
 
 mod role_names {
     //! `ROLE_NAMES`: every name the apps show a standard folder by, in every
@@ -32,6 +32,9 @@ use role_names::ROLE_NAMES;
 /// space. A zero-width joiner stays where it joins two emoji, as in 👩‍💻, or
 /// two letters of one non-Latin script ([`mailcrane_mime::is_kept_joiner`],
 /// #1411); it can't sit next to a Latin letter, a digit or a blank there.
+/// The variation selectors and every other default-ignorable code point go
+/// too (#1498), except VS15 or VS16 right after an emoji, as in ❤️, or in a
+/// keycap.
 /// Cut to length as [`one_line`] cuts it.
 pub(crate) fn folder_name_line(name: &str) -> String {
     let chars: Vec<char> = name.chars().collect();
@@ -301,7 +304,11 @@ fn look_key(shown: &str) -> String {
 /// [`look_key`] with look-alike letters left as they are: `qaаf9` (Cyrillic
 /// а) and `qaaf9` are spelled differently, `почта` and `ПОЧТА` aren't.
 fn spelling_key(shown: &str) -> String {
-    let unjoined: String = shown.chars().filter(|&c| c != ZWJ).collect();
+    // A kept joiner or emoji variation selector changes no spelling (#1498).
+    let unjoined: String = shown
+        .chars()
+        .filter(|&c| !matches!(c, ZWJ | VS15 | VS16))
+        .collect();
     unjoined
         .split_whitespace()
         .collect::<Vec<_>>()
@@ -310,7 +317,8 @@ fn spelling_key(shown: &str) -> String {
 }
 
 /// Whether [`folder_name_line`] removes `c` or shows it as a space. A
-/// joiner it keeps counts too: the row reads differently from its raw name.
+/// joiner or variation selector it keeps counts too: the row reads
+/// differently from its raw name.
 fn cleaned_away(c: char) -> bool {
     mailcrane_mime::is_bidi_control(c)
         || mailcrane_mime::is_invisible(c)
@@ -2142,11 +2150,11 @@ mod tests {
     }
 
     #[test]
-    fn only_joiners_differ_from_the_old_cleaning() {
+    fn only_joiners_and_emoji_selectors_differ_from_the_old_cleaning() {
         // Every string of up to 4 chars from an alphabet of joiners, emoji,
         // modifiers, letters and other hidden characters: removing every
-        // ZWJ from the output gives what #1400's cleaning (which removed
-        // them all) gave.
+        // ZWJ and VS16 from the output gives what #1400's cleaning (which
+        // removed them all; VS16 is invisible since #1498) gave.
         let alphabet = [
             '\u{200D}',
             '\u{1F469}',
@@ -2189,7 +2197,7 @@ mod tests {
         for name in &names {
             let shown: String = folder_name_line(name)
                 .chars()
-                .filter(|&c| c != '\u{200D}')
+                .filter(|&c| c != '\u{200D}' && c != '\u{FE0F}')
                 .collect();
             assert_eq!(shown, old(name), "{name:?}");
         }
