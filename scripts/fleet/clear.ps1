@@ -53,6 +53,8 @@ param(
 # Exit codes are checked instead.
 
 $gh = if ($env:CLEAR_GH) { $env:CLEAR_GH } else { 'gh' }
+. (Join-Path $PSScriptRoot 'gh-call.ps1')
+. (Join-Path $PSScriptRoot 'review-threads.ps1')
 $context = 'mailbot-review/cleared'
 $seat = if ($env:DEV_SYNC_SEAT) { $env:DEV_SYNC_SEAT } else { 'mailbot.review' }
 
@@ -105,35 +107,6 @@ function Get-Head {
     return ($json | ConvertFrom-Json)
 }
 
-# Thread text, written by anyone who can comment, made safe to print: one line, no @ (so a log or comment
-# that quotes it mentions no one), at most $Max characters.
-function Format-ThreadQuote([string] $Text, [int] $Max = 60) {
-    $flat = ([regex]::Replace("$Text", '[\x00-\x1f\x7f\u2028\u2029]+', ' ') -replace '@', '' -replace '\s+', ' ').Trim()
-    if ($flat.Length -gt $Max) { $flat = $flat.Substring(0, $Max) + '...' }
-    return $flat
-}
-
-# The PR's unresolved review threads, one display line each, or a string saying why they couldn't be read
-# (the caller refuses on it: no clearance on a read it couldn't make). Outdated threads are included.
-function Get-UnresolvedThreads {
-    $parts = $Repo -split '/', 2
-    $query = 'query($o: String!, $n: String!, $p: Int!) { repository(owner: $o, name: $n) { pullRequest(number: $p) { reviewThreads(first: 100) { pageInfo { hasNextPage } nodes { isResolved isOutdated path line comments(first: 1) { nodes { url body } } } } } } }'
-    $raw = Invoke-Gh @('api', 'graphql', '-f', "query=$query", '-f', "o=$($parts[0])", '-f', "n=$($parts[1])", '-F', "p=$Pr")
-    if (-not $raw) { return "its review threads couldn't be read, so it isn't cleared; try again." }
-    try { $threads = ($raw | ConvertFrom-Json).data.repository.pullRequest.reviewThreads } catch { $threads = $null }
-    if (-not $threads -or $null -eq $threads.nodes) { return "its review threads couldn't be read, so it isn't cleared; try again." }
-    if ($threads.pageInfo -and $threads.pageInfo.hasNextPage) { return 'it has over 100 review threads, more than one read shows, so it isn''t cleared; check them by hand.' }
-    $out = @()
-    foreach ($t in @($threads.nodes)) {
-        if (-not $t -or $t.isResolved) { continue }
-        $first = @($t.comments.nodes) | Select-Object -First 1
-        $where = if ("$($t.path)") { "$($t.path):$(if ($null -ne $t.line) { $t.line } else { '?' })" } else { '(no file)' }
-        $outdated = if ($t.isOutdated) { ' (outdated)' } else { '' }
-        $out += "$(Format-ThreadQuote $where 200)$outdated $(Format-ThreadQuote "$($first.url)" 200) `"$(Format-ThreadQuote "$($first.body)")`""
-    }
-    return , $out
-}
-
 $Sha = $Sha.Trim().ToLowerInvariant()
 if ($Sha -notmatch '^[0-9a-f]{7,40}$') { Exit-Refused "-Sha must be 7 to 40 hex characters, not '$Sha'" }
 if ($Revoke -and -not "$Reason".Trim()) { Exit-Refused '-Revoke needs -Reason "why"' }
@@ -165,7 +138,7 @@ $short = $head.Substring(0, 7)
 
 # #2128: no clearance while a review thread is open. Outdated threads count (merge.ps1's own check, which
 # stays the last guard, counts every unresolved one). Fail closed on a read that failed or was cut short.
-$unresolved = Get-UnresolvedThreads
+$unresolved = Get-UnresolvedThreads $gh $Repo $Pr
 if ($unresolved -is [string]) { Exit-Refused $unresolved }
 if (@($unresolved).Count -gt 0) {
     $lines = @($unresolved | ForEach-Object { "  - $_" })

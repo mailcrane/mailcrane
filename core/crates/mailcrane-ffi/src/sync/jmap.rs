@@ -29,7 +29,17 @@ impl SyncEngine {
         account: AccountId,
         job: impl for<'a> FnOnce(&'a mut JmapSyncer<'_>) -> SyncFuture<'a, T> + Send,
     ) -> Option<Result<T, SyncFailure>> {
-        self.run_jmap_as(account, JmapAccess::Writer, job)
+        self.run_jmap_as(account, JmapAccess::Writer, false, job)
+    }
+
+    /// [`Self::run_jmap`] for a call the user waits for, server search
+    /// (#2340): it gives up on a server silent for the pool's open limit.
+    pub(crate) fn run_jmap_within<T: Send>(
+        &self,
+        account: AccountId,
+        job: impl for<'a> FnOnce(&'a mut JmapSyncer<'_>) -> SyncFuture<'a, T> + Send,
+    ) -> Option<Result<T, SyncFailure>> {
+        self.run_jmap_as(account, JmapAccess::Writer, true, job)
     }
 
     /// [`Self::run_jmap`] for opening a message (#472): no writer lock, so it
@@ -40,7 +50,7 @@ impl SyncEngine {
         account: AccountId,
         job: impl for<'a> FnOnce(&'a mut JmapSyncer<'_>) -> SyncFuture<'a, T> + Send,
     ) -> Option<Result<T, SyncFailure>> {
-        self.run_jmap_as(account, JmapAccess::Open, job)
+        self.run_jmap_as(account, JmapAccess::Open, true, job)
     }
 
     /// [`Self::run_jmap_open`] whose failures the app isn't told about.
@@ -49,13 +59,14 @@ impl SyncEngine {
         account: AccountId,
         job: impl for<'a> FnOnce(&'a mut JmapSyncer<'_>) -> SyncFuture<'a, T> + Send,
     ) -> Option<Result<T, SyncFailure>> {
-        self.run_jmap_as(account, JmapAccess::Lookup, job)
+        self.run_jmap_as(account, JmapAccess::Lookup, false, job)
     }
 
     fn run_jmap_as<T: Send>(
         &self,
         account: AccountId,
         access: JmapAccess,
+        bounded: bool,
         job: impl for<'a> FnOnce(&'a mut JmapSyncer<'_>) -> SyncFuture<'a, T> + Send,
     ) -> Option<Result<T, SyncFailure>> {
         let session_url = {
@@ -71,7 +82,7 @@ impl SyncEngine {
         };
         Some(self.account_job(account, || {
             let store = self.open_store()?;
-            self.jmap_inner(&store, account, &session_url, access, job)
+            self.jmap_inner(&store, account, &session_url, access, bounded, job)
         }))
     }
 
@@ -81,6 +92,7 @@ impl SyncEngine {
         account: AccountId,
         session_url: &str,
         access: JmapAccess,
+        bounded: bool,
         job: impl for<'a> FnOnce(&'a mut JmapSyncer<'_>) -> SyncFuture<'a, T>,
     ) -> Result<T, SyncFailure> {
         let lock = self.account_lock(account);
@@ -101,7 +113,7 @@ impl SyncEngine {
         }
         let listener = ListenerAdapter(self.listener.clone());
         let runtime = runtime().map_err(report)?;
-        runtime.block_on(async {
+        let work = async {
             let mut syncer = JmapSyncer::connect(
                 store,
                 &listener,
@@ -135,7 +147,28 @@ impl SyncEngine {
                 }
                 SyncFailure::from(e)
             })
-        })
+        };
+        if !bounded {
+            return runtime.block_on(work);
+        }
+        // An open or a server search gives up on a server silent for the
+        // pool's open limit, the session fetch and the requests alike, as
+        // on IMAP (#2340).
+        // Given up on, the job never finished, so it reported nothing; a
+        // search may have stored headers by then, threaded as above (#1930).
+        let received = Arc::new(std::sync::atomic::AtomicU64::new(0));
+        let mut deadline = super::deadline::Deadline::start(self.pool.open_limit());
+        runtime
+            .block_on(deadline.watch(
+                &received,
+                mailcrane_jmap::counting_reads(received.clone(), work),
+            ))
+            .unwrap_or_else(|_| {
+                if access == JmapAccess::Writer {
+                    mailcrane_core::threading::assign_new_and_announce(store, account, &listener);
+                }
+                Err(report(events::SyncErrorKind::Timeout))
+            })
     }
 
     /// The account a folder belongs to.

@@ -9,7 +9,10 @@ run and no `ci-ok`. This script closes that gap for the manual path (ci.yml's ow
 
 1. Reads the PR: head sha, branch, draft flag, head repository. A fork PR is refused (exit 1) and nothing is
    dispatched: ci.yml on a branch name here would run another ref. A PR that is not a draft prints "already
-   ready" and ends (exit 0): a ready PR with no run is the lead's rule 76.
+   ready" and ends (exit 0): a ready PR with no run is the lead's rule 76. For an open draft it then reads the
+   review threads (review-threads.ps1, #2366): any unresolved one, outdated included, is refused (exit 1, one
+   line each), an unreadable or over-100 list exit 2; no run is looked up or dispatched for a refused PR. The
+   read is made again just before `gh pr ready`.
 2. A ci.yml run for that exact 40-hex sha (any status; a `cancelled` run counts only when it is not the only
    kind there is) means: mark ready at once, no wait, no dispatch.
 3. Otherwise it polls every -PollSeconds for up to -WaitSeconds (the run list lags a few seconds behind a push).
@@ -61,6 +64,7 @@ param(
 $ErrorActionPreference = 'Stop'
 $gh = if ($env:READY_GH) { $env:READY_GH } else { 'gh' }
 . (Join-Path $PSScriptRoot 'gh-call.ps1')
+. (Join-Path $PSScriptRoot 'review-threads.ps1')
 
 function Stop-With([int] $Code, [string] $Why) {
     if ($Code -eq 0) { Write-Output "ready: $Why" } else { [Console]::Error.WriteLine("ready: $Why") }
@@ -105,7 +109,20 @@ function Wait-ForRun([string] $Sha) {
     return 'none'
 }
 
+# #2366: no ready while a review thread is open (clear.ps1's rule, #2128). Exit 2 on a read that failed or was
+# cut short, exit 1 with one line per open thread. merge.ps1 stays the last guard.
+function Assert-NoOpenThreads {
+    $open = Get-UnresolvedThreads $gh $Repo $Pr 'marked ready'
+    if ($open -is [string]) { Stop-With 2 "#$Pr stays a draft: $open" }
+    if (@($open).Count -gt 0) {
+        $lines = @($open | ForEach-Object { "  - $_" })
+        Stop-With 1 ("#$Pr has $(@($open).Count) unresolved review thread(s); resolve or answer them first:`n" + ($lines -join "`n"))
+    }
+}
+
 function Set-Ready {
+    # Again just before the write: a thread may have been opened while the wait ran.
+    Assert-NoOpenThreads
     $out = Invoke-GhCall $gh @('pr', 'ready', "$Pr", '--repo', $Repo) -Write
     if ($null -eq $out) { Stop-With 2 "gh pr ready $Pr failed." }
     Stop-With 0 "marked #$Pr ready."
@@ -121,6 +138,9 @@ while ($true) {
     $owner = "$($state.headRepositoryOwner.login)/$($state.headRepository.name)"
     if ($state.isCrossRepository -or $owner -ne $Repo) { Stop-With 1 "#$Pr comes from a fork ($owner): not dispatching ci.yml for it." }
     if (-not $state.isDraft) { Stop-With 0 "#$Pr is already ready." }
+
+    # Before any run lookup or dispatch: a refused PR costs no run and no polling. -PrintOnly says it would refuse.
+    Assert-NoOpenThreads
 
     $run = Find-Run $sha
     if ($run) {

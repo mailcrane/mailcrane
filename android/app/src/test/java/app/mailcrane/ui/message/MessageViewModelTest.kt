@@ -678,6 +678,22 @@ class MessageViewModelTest {
         }
 
     @Test
+    fun an_open_the_server_never_answers_fails_with_timeout_and_retry_fetches_again() =
+        runTest {
+            // #2340: the core gives up on a silent server after about 20 s with TIMEOUT; the card leaves the
+            // loading bar for the error, and Retry asks the core again.
+            val core = FakeMessageCore(downloaded = false)
+            core.fetchFailure = SyncErrorKind.TIMEOUT
+            val vm = messageViewModel(core)
+            assertEquals(MessageState.Failed(SyncErrorKind.TIMEOUT), vm.state.value)
+            assertEquals(1, core.calls.count { it == "fetch" })
+            core.fetchFailure = null
+            vm.load()
+            assertTrue(vm.state.value is MessageState.Ready)
+            assertEquals(2, core.calls.count { it == "fetch" })
+        }
+
+    @Test
     fun a_message_gone_without_a_copy_says_so_not_folder_gone() =
         runTest {
             val core = FakeMessageCore(downloaded = false)

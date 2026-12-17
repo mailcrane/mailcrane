@@ -115,8 +115,9 @@ impl SyncEngine {
             });
         }
         // A JMAP account under its writer lock, as a sync: it stores up to
-        // 200 headers (#1572). `run_jmap` takes the lock itself.
-        let found = match self.run_jmap(account, |s| {
+        // 200 headers (#1572). `run_jmap_within` takes the lock itself, and
+        // gives up on a silent server as an open does (#2340).
+        let found = match self.run_jmap_within(account, |s| {
             let parsed = parsed.clone();
             Box::pin(async move { s.search_server(FolderId(folder_id), &parsed).await })
         }) {
@@ -146,11 +147,12 @@ impl SyncEngine {
     ) -> Result<mailcrane_core::sync::ServerSearch, SyncFailure> {
         // On the reused connection (#294). It stores up to 200 headers, so
         // it holds the writer lock like a sync does. Lock order: WriteLock,
-        // then the pooled connection.
+        // then the pooled connection. The user waits for it, so it gives up
+        // on a silent server as an open does (#2340).
         let lock = self.account_lock(account);
         let _guard = lock.lock();
         let config = self.config;
-        self.pooled(
+        self.pooled_within(
             account,
             crate::sync::Retry::Idempotent,
             |store, session, listener| {

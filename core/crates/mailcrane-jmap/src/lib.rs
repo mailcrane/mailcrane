@@ -32,7 +32,7 @@ pub use email::{
     JmapSearch, TextValue, MAX_SEARCH_TERMS, MAX_SEARCH_TERM_CHARS, TEXT_VALUE_MAX_BYTES,
 };
 pub use error::JmapError;
-pub use http::{Auth, ClientConfig, ServerQuirk, MAX_RESPONSE_BYTES};
+pub use http::{counting_reads, Auth, ClientConfig, ServerQuirk, MAX_RESPONSE_BYTES};
 pub use mailbox::{
     create_mailbox, destroy_mailbox, get_mailboxes, update_mailbox, JmapMailbox, MailboxRole,
     MailboxSetError,
