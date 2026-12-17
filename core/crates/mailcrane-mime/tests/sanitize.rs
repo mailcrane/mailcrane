@@ -1076,6 +1076,131 @@ fn link_text_after_a_table_hidden_inner_link_stays_hidden() {
     );
 }
 
+/// #2401: link text hidden with a colour keyword or `none` is kept by the
+/// sanitiser on purpose and read as a browser draws it (CSS Color 4 §4.4,
+/// §6.2, §6.4): nothing seen, the full text second. Shown cases stay one part.
+#[test]
+fn link_text_hidden_with_a_colour_keyword_is_not_seen() {
+    let sep = mailcrane_mime::LINK_TEXT_PARTS;
+    let link = |style: &str| {
+        let out = run(
+            &format!(
+                "<a href=\"https://example.net/x\" style=\"{style}\">https://example.com/</a>"
+            ),
+            false,
+        );
+        (
+            out.links
+                .first()
+                .map(|l| l.text.clone())
+                .unwrap_or_default(),
+            out.html,
+        )
+    };
+    let mut wrong = Vec::new();
+    for style in [
+        "background-color:currentcolor",
+        "background:currentcolor",
+        "color:#fff;background-color:currentcolor",
+        "background-color:currentcolor;color:red",
+        "color:canvas",
+        "color:Field",
+        "color:window",
+        "background-color:canvastext;color:canvastext",
+        "color:fieldtext;background-color:windowtext",
+        "color:hsl(none 0% 100%)",
+        "color:rgb(none none none / none);background-color:#000",
+        "color:rgb(255 255 255 / none)",
+        "color:accentcolor;background-color:accentcolor",
+        "color:rgb(from white r g b);background-color:rgb(from white r g b)",
+        "color:#fff;color:hsl(none,0%,100%)",
+        // Review round 1: relative colours a browser draws white on white.
+        "color:#fff;color:rgb(from accentcolor 255 255 255 / 1)",
+        "color:rgb(from currentcolor 255 255 255)",
+        "color:#fff;background-color:rgb(from currentcolor r g b / 0.9)",
+        "color:rgb(from rgb(from rgb(from rgb(from rgb(from white r g b) r g b) r g b) r g b) r g b)",
+        "color:rgb(from#fff r g b)",
+        "color:rgb(from rgb(255 255 255)r g b)",
+    ] {
+        let (text, html) = link(style);
+        if text != format!("{sep}https://example.com/") {
+            wrong.push(format!("shown: {style}: {text:?} in {html}"));
+        }
+    }
+    for style in [
+        "color:hsl(none 100% 50%)",
+        "color:accentcolor",
+        "background-color:Canvas",
+        // Documented choice: Canvas is the light page's white, shown on blue.
+        "color:canvas;background-color:#0057b8",
+        "color:#fff;color:rgb(from black r g b)",
+    ] {
+        let (text, html) = link(style);
+        if text != "https://example.com/" {
+            wrong.push(format!("hidden: {style}: {text:?} in {html}"));
+        }
+    }
+    // Nested: the cell's box is white, the bold text black on it.
+    let out = run(
+        "<table><tr><td style=\"background-color:currentcolor;color:#fff\">\
+         <a href=\"https://example.net/x\"><b style=\"color:#000\">https://example.com/</b></a>\
+         </td></tr></table>",
+        false,
+    );
+    if out.links.first().map(|l| l.text.as_str()) != Some("https://example.com/") {
+        wrong.push(format!("nested hidden: {:?}", out.links));
+    }
+    // Review round 1: `inherit` copies the cell's `currentcolor`, so the
+    // link's own white is its background; and a relative colour from the
+    // inherited white is resolved against it.
+    for html in [
+        "<table><tr><td style=\"background-color:currentcolor;color:#000\">\
+         <a href=\"https://example.net/x\" style=\"color:#fff;background-color:inherit\">https://example.com/</a>\
+         </td></tr></table>",
+        "<div style=\"color:#fff\"><a href=\"https://example.net/x\" \
+         style=\"color:rgb(from currentcolor r g b / 0.9)\">https://example.com/</a></div>",
+    ] {
+        let out = run(html, false);
+        if out.links.first().map(|l| l.text.clone()) != Some(format!("{sep}https://example.com/")) {
+            wrong.push(format!("nested shown: {:?} in {}", out.links, out.html));
+        }
+    }
+    // `inherit` copies its parent's value, not the cell's: the link's
+    // background is transparent, so the bold text is white on the black cell.
+    let out = run(
+        "<table><tr><td style=\"background-color:currentcolor;color:#000\">\
+         <a href=\"https://example.net/x\" style=\"color:#fff\"><b style=\"background-color:inherit\">https://example.com/</b></a>\
+         </td></tr></table>",
+        false,
+    );
+    if out.links.first().map(|l| l.text.as_str()) != Some("https://example.com/") {
+        wrong.push(format!("inherit from the link hidden: {:?}", out.links));
+    }
+    // `background` keeps one plain keyword only (#958): with a second token
+    // the declaration is dropped before the visibility check reads it.
+    for style in [
+        "background: currentcolor url(x)",
+        "background:currentcolor no-repeat",
+    ] {
+        let (_, html) = link(style);
+        if html.contains("currentcolor") {
+            wrong.push(format!("kept: {style}: {html}"));
+        }
+    }
+    // HTML colour attributes are legacy colours: `ffffff` is white.
+    let out = run(
+        "<a href=\"https://example.net/x\"><font color=\"ffffff\">https://example.com/</font></a>",
+        false,
+    );
+    if out.links.first().map(|l| l.text.clone()) != Some(format!("{sep}https://example.com/")) {
+        wrong.push(format!(
+            "font color=ffffff shown: {:?} in {}",
+            out.links, out.html
+        ));
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
+}
+
 // #958 (the lead's decision): layout properties for real email layouts, each kept only with safe values.
 
 fn style_kept(style: &str) -> String {

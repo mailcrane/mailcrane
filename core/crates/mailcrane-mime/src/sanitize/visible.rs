@@ -40,7 +40,9 @@
 //! `CAN_HIDE` and `CANT_HIDE` classify every allowed property, and a test
 //! fails if the allow-list gains one that's in neither list.
 
-use super::colour::{parse_colour, Rgba};
+use std::borrow::Cow;
+
+use super::colour::{parse_colour, parse_legacy_colour, Paint, Rgba};
 use super::css_number::{components, is_css_space, saturate, trim_css, Component, Dimension};
 use super::{blank_in_link_text, invisible_in_link_text, split_important};
 
@@ -279,6 +281,16 @@ fn font_global(value: &str) -> Option<Option<FontSize>> {
     match value {
         "inherit" | "unset" | "revert" | "revert-layer" | "math" => Some(None),
         "initial" => Some(Some(FontSize::Px(DEFAULT_FONT_PX))),
+        _ => None,
+    }
+}
+
+/// A CSS-wide keyword (CSS Cascade 4 §7.3): `Some(true)` for `initial`,
+/// `Some(false)` for the ones that inherit or roll back, `None` otherwise.
+fn css_wide(value: &str) -> Option<bool> {
+    match value {
+        "initial" => Some(true),
+        "inherit" | "unset" | "revert" | "revert-layer" => Some(false),
         _ => None,
     }
 }
@@ -899,8 +911,13 @@ fn top_and_left_of<T: Clone>(
 struct Frame {
     name: String,
     font: Option<FontSize>,
-    color: Option<Rgba>,
-    background: Option<Rgba>,
+    /// Its own text colour, when it sets one (never [`Paint::Current`]: on
+    /// `color` that inherits, so it is `None`).
+    color: Option<Paint>,
+    /// Its own background colour; [`Paint::Current`] is its text colour,
+    /// and [`Paint::FromCurrent`] is computed from it, in
+    /// [`Visibility::look`].
+    background: Option<Paint>,
     letter_spacing: Option<Len>,
     word_spacing: Option<Len>,
     text_indent: Option<Len>,
@@ -959,8 +976,17 @@ impl Frame {
         };
         for (attr, value) in attrs {
             match *attr {
-                "bgcolor" => frame.background = parse_colour(value).or(frame.background),
-                "color" if name == "font" => frame.color = parse_colour(value).or(frame.color),
+                // HTML attributes, not CSS (#2401): a legacy colour value.
+                "bgcolor" => {
+                    if let Some(c) = parse_legacy_colour(value) {
+                        frame.background = Some(Paint::Known(c));
+                    }
+                }
+                "color" if name == "font" => {
+                    if let Some(c) = parse_legacy_colour(value) {
+                        frame.color = Some(Paint::Known(c));
+                    }
+                }
                 "size" if name == "font" => frame.font = font_attr_size(value).or(frame.font),
                 // A table the old `align` floats (HTML §15.3.8); a style's
                 // `float` wins over it, as it's read after (#2303 self-review).
@@ -1068,9 +1094,31 @@ impl Frame {
                 self.font =
                     font_global(value).unwrap_or_else(|| font_shorthand_size(value).or(self.font));
             }
-            "color" => self.color = parse_colour(value).or(self.color),
+            // A valid colour replaces the earlier one even when this can't
+            // compute it (#2401); no colour at all is dropped, as a browser
+            // drops the declaration. `currentcolor` on `color` is `inherit`
+            // (CSS Color 4 §6.4).
+            // The CSS-wide keywords replace it too (#2401 self-review):
+            // `color` inherits, and its initial value is CanvasText, black
+            // here; `background-color` doesn't inherit, so `initial`,
+            // `unset` and `revert` show what is behind, and `inherit` takes
+            // the parent's own value as it is computed, `currentcolor` still
+            // a keyword (CSS Color 4 §6.4; review round 1), so it is this
+            // frame's own text colour.
+            "color" => match (css_wide(value), parse_colour(value)) {
+                (Some(true), _) => self.color = Some(Paint::Known(Rgba::BLACK)),
+                (Some(false), _) | (None, Some(Paint::Current)) => self.color = None,
+                (None, Some(c)) => self.color = Some(c),
+                (None, None) => {}
+            },
             "background-color" | "background" => {
-                self.background = parse_colour(value).or(self.background);
+                if value == "inherit" {
+                    self.background = parent.and_then(|p| p.background.clone());
+                } else if css_wide(value).is_some() {
+                    self.background = None;
+                } else if let Some(c) = parse_colour(value) {
+                    self.background = Some(c);
+                }
             }
             "letter-spacing" => self.letter_spacing = parse_len(value).or(self.letter_spacing),
             "word-spacing" => self.word_spacing = parse_len(value).or(self.word_spacing),
@@ -1284,6 +1332,44 @@ impl Frame {
     }
 }
 
+/// A colour as [`Visibility::look`] resolves it (#2401): numbers, one
+/// from the WebView's palette, known only by its text, or one nested too
+/// deep to read, which may hide the text (review round 1).
+#[derive(Clone)]
+enum Seen<'a> {
+    Rgba(Rgba),
+    Unpinned(Cow<'a, str>),
+    Unreadable,
+}
+
+impl<'a> Seen<'a> {
+    /// What `paint` draws where the current colour is `current`.
+    fn of(paint: &'a Paint, current: &Seen<'a>) -> Self {
+        match paint {
+            Paint::Known(c) => Seen::Rgba(*c),
+            Paint::Unpinned(c) => Seen::Unpinned(Cow::Borrowed(c)),
+            Paint::Current => current.clone(),
+            Paint::FromCurrent(r) => match current {
+                Seen::Rgba(c) => r.resolve(*c).map_or(Seen::Unreadable, Seen::Rgba),
+                // From a palette colour: read again with it in place of
+                // `currentcolor`, so numbers that ignore it are computed
+                // (self-review: `rgb(from currentcolor 255 255 255)`).
+                Seen::Unpinned(c) => {
+                    let text = r.text_with(c);
+                    match parse_colour(&text) {
+                        Some(Paint::Known(c)) => Seen::Rgba(c),
+                        Some(Paint::Unreadable) => Seen::Unreadable,
+                        Some(Paint::Unpinned(t)) => Seen::Unpinned(Cow::Owned(t)),
+                        _ => Seen::Unpinned(Cow::Owned(text)),
+                    }
+                }
+                Seen::Unreadable => Seen::Unreadable,
+            },
+            Paint::Unreadable => Seen::Unreadable,
+        }
+    }
+}
+
 /// How the text at the top of the stack is drawn.
 struct Look {
     /// It can't be seen at all.
@@ -1478,19 +1564,37 @@ impl Visibility {
 
     fn look(&self) -> Look {
         let font_px = self.font_px();
-        let color = self
-            .stack
-            .iter()
-            .rev()
-            .find_map(|f| f.color)
-            .unwrap_or(Rgba::BLACK);
-        let background = self
-            .stack
-            .iter()
-            .rev()
-            .filter_map(|f| f.background)
-            .find(|b| !b.is_transparent())
-            .unwrap_or(Rgba::WHITE);
+        // From the outermost frame in: the text colour each one inherits or
+        // sets, and the nearest background drawn. `currentcolor` as a
+        // background is that same frame's text colour, whatever the order of
+        // its declarations, resolved before the transparency test (#2401).
+        // A relative colour from `currentcolor` is computed against the
+        // inherited colour on `color` and the frame's own on a background
+        // (review round 1).
+        let mut color = Seen::Rgba(Rgba::BLACK);
+        let mut background = Seen::Rgba(Rgba::WHITE);
+        for f in &self.stack {
+            if let Some(paint) = &f.color {
+                color = Seen::of(paint, &color);
+            }
+            let Some(paint) = &f.background else {
+                continue;
+            };
+            let drawn = Seen::of(paint, &color);
+            if !matches!(drawn, Seen::Rgba(c) if c.is_transparent()) {
+                background = drawn;
+            }
+        }
+        // A colour from the WebView's palette is compared only with the same
+        // one; with any other, this can't tell, so the text is seen, as
+        // before #2401. One nested too deep to read may hide it.
+        let colour_hides = match (&color, &background) {
+            (Seen::Unreadable, _) | (_, Seen::Unreadable) => true,
+            (Seen::Rgba(c), _) if c.is_transparent() => true,
+            (Seen::Rgba(c), Seen::Rgba(b)) => c.looks_like(*b),
+            (Seen::Unpinned(c), Seen::Unpinned(b)) => c == b,
+            _ => false,
+        };
         let nearest = |get: fn(&Frame) -> Option<Len>| self.stack.iter().rev().find_map(get);
         let letter = nearest(|f| f.letter_spacing);
         let word = nearest(|f| f.word_spacing);
@@ -1528,12 +1632,8 @@ impl Visibility {
                 })
         });
         let collapsed = letter.is_some_and(|l| l.px(font_px) <= -3.0 || l.em(font_px) <= -0.3);
-        let hidden = font_px < TINY_FONT_PX
-            || color.is_transparent()
-            || color.looks_like(background)
-            || collapsed
-            || indent_out
-            || moved_away;
+        let hidden =
+            font_px < TINY_FONT_PX || colour_hides || collapsed || indent_out || moved_away;
         let narrow_space = font_px < NARROW_SPACE_FONT_PX
             || letter.is_some_and(|l| l.px(font_px) < 0.0)
             || word.is_some_and(|w| w.px(font_px) < 0.0)
@@ -2127,6 +2227,18 @@ mod tests {
             "position:absolute",
             "clip:rect(0,0,0,0)",
             "transform:scale(0)",
+            // #2401 (same root cause, siblings 4 and 6): these can hide text
+            // too, and colour functions this doesn't read are dropped whole.
+            "-webkit-text-fill-color:#fff",
+            "-webkit-text-stroke:1px #fff",
+            "filter:opacity(0)",
+            "mix-blend-mode:screen",
+            "color:oklch(1 0 0)",
+            "color:lab(100 0 0)",
+            "color:hwb(0 100% 0%)",
+            "color:color-mix(in srgb, white, white)",
+            "color:light-dark(white, white)",
+            "color:color(srgb 1 1 1)",
         ] {
             assert_eq!(
                 super::super::filter_style(declaration, false),
@@ -2199,6 +2311,338 @@ mod tests {
         // A space too narrow to see.
         assert_eq!(visible(&[("span", "word-spacing:-1em")], " "), "");
         assert_eq!(visible(&[("span", "font-size:6px")], " x "), "x");
+    }
+
+    /// #2401: a colour this can't turn into numbers is still a colour a
+    /// browser draws. `currentcolor` as a background is the same frame's
+    /// text colour (CSS Color 4 §6.4); the system colours Canvas, Field and
+    /// the deprecated Window and Background are the page's own background,
+    /// CanvasText, FieldText and WindowText its text (§6.2, §6.3); `none` in
+    /// the modern `rgb()`/`hsl()` layout is 0 (§4.4). Every expected result is
+    /// written by hand from those sections.
+    #[test]
+    fn colour_keywords_hide_text_as_a_browser_draws_them() {
+        let hidden = [
+            "background-color:currentcolor",
+            "background:currentcolor",
+            "background-color:CurrentColor",
+            "color:#fff;background-color:currentcolor",
+            "background-color:currentcolor;color:red",
+            "color:canvas",
+            "color: CANVAS ",
+            "color:Field",
+            "color:window",
+            "color:background",
+            "background-color:canvastext;color:canvastext",
+            "color:fieldtext;background-color:windowtext",
+            "color:hsl(none 0% 100%)",
+            "color:HSL( NONE 0% 100% )",
+            "color:rgb(none none none / none);background-color:#000",
+            "color:rgb(0 none 0);background-color:#000",
+            // Alpha `none` is 0: transparent text.
+            "color:rgb(255 255 255 / none)",
+            "color:accentcolor;background-color:accentcolor",
+            "color:rgb(from white r g b);background-color:rgb(from white r g b)",
+            // Legacy commas: `none` is invalid there (§4.4), a browser drops the
+            // declaration and the earlier white stays.
+            "color:#fff;color:hsl(none,0%,100%)",
+            "color:#fff;color:rgb(none,0,0)",
+            // An own colour that is transparent: hidden by that already.
+            "color:transparent;background:currentcolor",
+            // Self-review: §6.3's aliases of Canvas and CanvasText.
+            "color:menu",
+            "color:AppWorkspace",
+            "color:infobackground",
+            "color:scrollbar",
+            "background-color:#000;color:infotext",
+            "color:threedface;background-color:buttonface",
+            // Self-review: a relative colour from one this computes is computed.
+            "color:rgb(from white r g b)",
+            "color:hsl(from #fff h s l)",
+            "color:rgb(from red r g b / 0)",
+            "color:rgb(from currentcolor r g b / 0)",
+            "color:#fff;background-color:rgb(from currentcolor r g b)",
+            // Self-review: two spellings of one palette colour.
+            "color:accentcolor;background-color:rgb(from accentcolor r g b)",
+            "color:rgb(from accentcolor r g 0);background-color:rgb( from  accentcolor r g 0 )",
+            // Self-review: a CSS-wide keyword replaces the earlier colour.
+            "color:#000;color:initial;background-color:#000",
+            "background-color:#fff;background-color:initial;color:#fff",
+        ];
+        let mut wrong = Vec::new();
+        for style in hidden {
+            if !visible(&[("span", style)], "x").is_empty() {
+                wrong.push(format!("shown: {style}"));
+            }
+        }
+        let shown = [
+            // Red on white (§4.4: hue `none` is 0).
+            "color:hsl(none 100% 50%)",
+            // The WebView's palette: can't tell, so shown, as before.
+            "color:accentcolor",
+            "color:accentcolor;background-color:#fff",
+            "color:#000;background-color:highlight",
+            // Black text on the page's own white.
+            "background-color:Canvas",
+            // Documented choice: Canvas is read as the light page's white, so
+            // white on blue is shown. In dark mode a WebView would draw Canvas
+            // dark, still readable on this blue.
+            "color:canvas;background-color:#0057b8",
+            // A later relative colour replaces the earlier white (CSS Color 5
+            // §4): black, shown.
+            "color:#fff;color:rgb(from black r g b)",
+            "color:#fff;color:hsl(from black h s l)",
+            "color:#fff;color:rgb(from accentcolor r g b)",
+            "color:accentcolor;background-color:rgb(from accentcolor r g 0)",
+            // A CSS-wide keyword: the inherited black, not the earlier white.
+            "color:#fff;color:inherit",
+            "color:#fff;color:unset",
+            "color:#fff;color:revert",
+            "background-color:#000;background-color:unset",
+            // `currentcolor` on `color` inherits (§6.4): black, not the white
+            // declared before it.
+            "color:#fff;color:currentcolor",
+        ];
+        for style in shown {
+            if visible(&[("span", style)], "x") != "x" {
+                wrong.push(format!("hidden: {style}"));
+            }
+        }
+        // Its own colour, whatever the order; a child with another colour shows.
+        let nested: [(&[(&str, &str)], &str); 7] = [
+            (
+                &[
+                    ("td", "background-color:currentcolor;color:#fff"),
+                    ("b", "color:#000"),
+                ],
+                "x",
+            ),
+            (
+                &[
+                    ("td", "color:#fff;background-color:currentcolor"),
+                    ("b", ""),
+                ],
+                "",
+            ),
+            // No own colour: the inherited white, so white on white.
+            (
+                &[
+                    ("div", "color:#fff"),
+                    ("td", "background-color:currentcolor"),
+                ],
+                "",
+            ),
+            (
+                &[
+                    ("div", "color:#fff"),
+                    ("td", "background-color:currentcolor"),
+                    ("b", "color:#000"),
+                ],
+                "x",
+            ),
+            // `inherit` is the parent's colour, white on white (self-review).
+            (
+                &[("div", "color:#fff"), ("b", "color:#000;color:inherit")],
+                "",
+            ),
+            (
+                &[
+                    ("div", "background-color:#000"),
+                    (
+                        "b",
+                        "background-color:#fff;background-color:inherit;color:#000",
+                    ),
+                ],
+                "",
+            ),
+            // A transparent own colour: the box isn't drawn, so the page shows.
+            (
+                &[
+                    ("td", "color:transparent;background-color:currentcolor"),
+                    ("b", "color:#000"),
+                ],
+                "x",
+            ),
+        ];
+        for (html, expected) in nested {
+            if visible(html, "x") != expected {
+                wrong.push(format!("{html:?}: expected {expected:?}"));
+            }
+        }
+        assert!(wrong.is_empty(), "{wrong:#?}");
+    }
+
+    /// #2401 review round 1: relative colours whose result doesn't depend on
+    /// an origin this can't compute (CSS Color 5 §4), relative colours from
+    /// `currentcolor` resolved against the current colour, ones nested past
+    /// the depth this reads, `from` with no whitespace after it (CSS Syntax
+    /// §4.3: `from` is an ident, `#fff` a hash token), and
+    /// `background-color:inherit` of a `currentcolor` background, which
+    /// inherits the keyword (CSS Color 4 §6.4). Expected results by hand.
+    #[test]
+    fn relative_colours_and_inherited_currentcolor_as_a_browser_draws_them() {
+        let mut wrong = Vec::new();
+        let hidden = [
+            // The channels are numbers: white, whatever the origin.
+            "color:#fff;color:rgb(from accentcolor 255 255 255 / 1)",
+            "color:rgb(from accentcolor 255 255 255)",
+            "color:hsl(from accentcolor 0 0% 100% / 1)",
+            "color:rgb(from currentcolor 255 255 255)",
+            // From the frame's own white text: 90% white on white.
+            "color:#fff;background-color:rgb(from currentcolor r g b / 0.9)",
+            // Five deep: past what this reads, so read as possibly hiding.
+            "color:rgb(from rgb(from rgb(from rgb(from rgb(from white r g b) r g b) r g b) r g b) r g b)",
+            // No whitespace after `from`, or after the origin.
+            "color:rgb(from#fff r g b)",
+            "color:rgb(from rgb(255 255 255)r g b)",
+            "color:hsl(from#fff h s l)",
+            // Self-review: one palette colour in two spellings.
+            "color:accentcolor;background-color:rgb(from accentcolor r g b / 1)",
+            "color:rgb(from accentcolor r g 0);background-color:rgba(from accentcolor r g 0)",
+            "color:rgb(from threedface r g 0);background-color:rgb(from buttonface r g 0)",
+            "color:hsla(from highlight h s 50%);background-color:hsl(from highlight h s 50% / 100%)",
+        ];
+        for style in hidden {
+            if !visible(&[("span", style)], "x").is_empty() {
+                wrong.push(format!("shown: {style}"));
+            }
+        }
+        let shown = [
+            // A channel keyword as alpha on the palette's colour: can't tell.
+            "color:rgb(from accentcolor r g b / r)",
+            // Black from a palette colour's alpha: shown on white.
+            "color:#fff;color:rgb(from accentcolor 0 0 0)",
+            "color:#fff;color:rgb(from#000 r g b)",
+        ];
+        for style in shown {
+            if visible(&[("span", style)], "x") != "x" {
+                wrong.push(format!("hidden: {style}"));
+            }
+        }
+        let nested: [(&[(&str, &str)], &str); 8] = [
+            // Self-review: numbers from a palette colour's `currentcolor`
+            // are white whatever it is.
+            (
+                &[
+                    ("div", "color:accentcolor"),
+                    ("a", "color:rgb(from currentcolor 255 255 255)"),
+                ],
+                "",
+            ),
+            // And a palette colour's own channels stay unpinned: shown.
+            (
+                &[
+                    ("div", "color:accentcolor"),
+                    ("a", "color:rgb(from currentcolor r g 0)"),
+                ],
+                "x",
+            ),
+            // 90% of the inherited white, on white.
+            (
+                &[
+                    ("div", "color:#fff"),
+                    ("a", "color:rgb(from currentcolor r g b / 0.9)"),
+                ],
+                "",
+            ),
+            // Alpha `r` of red is 255, clamped to 1: opaque red, shown.
+            (
+                &[
+                    ("div", "color:#f00"),
+                    ("a", "color:rgb(from currentcolor r g b / r)"),
+                ],
+                "x",
+            ),
+            // Alpha `g` of red is 0: transparent.
+            (
+                &[
+                    ("div", "color:#f00"),
+                    ("a", "color:rgb(from currentcolor r g b / g)"),
+                ],
+                "",
+            ),
+            // `inherit` copies the keyword: the child's own white, on white.
+            (
+                &[
+                    ("td", "background-color:currentcolor;color:#000"),
+                    ("b", "color:#fff;background-color:inherit"),
+                ],
+                "",
+            ),
+            // `unset` on a property that doesn't inherit is `initial`:
+            // transparent, so the cell's black shows behind the white.
+            (
+                &[
+                    ("td", "background-color:currentcolor;color:#000"),
+                    ("b", "color:#fff;background-color:unset"),
+                ],
+                "x",
+            ),
+            (
+                &[
+                    ("td", "background:currentcolor;color:#000"),
+                    ("b", "color:#fff;background:inherit"),
+                ],
+                "",
+            ),
+        ];
+        for (html, expected) in nested {
+            if visible(html, "x") != expected {
+                wrong.push(format!("{html:?}: expected {expected:?}"));
+            }
+        }
+        assert!(wrong.is_empty(), "{wrong:#?}");
+    }
+
+    /// #2401 (same root cause, sibling 1): `bgcolor` and `<font color>` are
+    /// read by HTML's rules for parsing a legacy colour value (HTML Standard,
+    /// "common microsyntaxes"), not CSS: `ffffff` without `#` is white, and
+    /// any word is some colour.
+    #[test]
+    fn colour_attributes_are_read_as_legacy_colours() {
+        let seen = |html: &[(&str, &str, &str)]| {
+            let mut v = Visibility::default();
+            for (name, attr, value) in html {
+                v.open(name, &[(*attr, (*value).to_owned())]);
+            }
+            let mut out = String::new();
+            v.push_visible("x", &mut out);
+            out
+        };
+        let mut wrong = Vec::new();
+        for (html, expected) in [
+            (&[("font", "color", "ffffff")][..], ""),
+            (&[("font", "color", "FFFFFF")], ""),
+            (&[("font", "color", " #fff ")], ""),
+            (
+                &[("td", "bgcolor", "000000"), ("font", "color", "#000")],
+                "",
+            ),
+            // `fff` without `#` is three one-digit parts: #0f0f0f, near black.
+            (&[("td", "bgcolor", "fff"), ("font", "color", "#111")], ""),
+            (
+                &[
+                    ("td", "bgcolor", "chucknorris"),
+                    ("font", "color", "#c00000"),
+                ],
+                "",
+            ),
+            (&[("font", "color", "transparent")], "x"),
+            (&[("font", "color", "")], "x"),
+            // Only whitespace is black (self-review): the standard fails
+            // only on the empty string.
+            (&[("td", "bgcolor", "#000"), ("font", "color", " ")], ""),
+            (&[("td", "bgcolor", "  "), ("font", "color", "#000")], ""),
+            (
+                &[("td", "bgcolor", "ffffff"), ("font", "color", "000000")],
+                "x",
+            ),
+        ] {
+            if seen(html) != expected {
+                wrong.push(format!("{html:?}: expected {expected:?}"));
+            }
+        }
+        assert!(wrong.is_empty(), "{wrong:#?}");
     }
 
     /// #1123: text pushed past reach right or down by anything that moves it, not only a left
@@ -2585,10 +3029,7 @@ mod tests {
             &[("p", "border:20000px solid#000")],
             &[("p", "border-left:20000px rgb(0,0,0)solid")],
             &[("p", "border-top:20000px solid canvastext;display:block")],
-            &[(
-                "p",
-                "border-left:20000px solid;border-left:0 solid currentcolor",
-            )],
+            &[("p", "border-left:20000px solid;border-left:0 solid#000")],
             &[(
                 "p",
                 "border-style:none;border-left:20000px currentcolor solid",
@@ -2599,6 +3040,12 @@ mod tests {
             }
         }
         for html in [
+            // `currentcolor` is read as a colour since #2401: a border a
+            // browser takes, whose 0 width replaces the earlier one.
+            &[(
+                "p",
+                "border-left:20000px solid;border-left:0 solid currentcolor",
+            )][..],
             // No style that draws, so no width.
             &[("p", "border-left:20000px currentcolor")][..],
             &[("p", "border-left:20000px none currentcolor")],
