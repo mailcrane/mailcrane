@@ -232,7 +232,8 @@ impl Store {
     }
 
     /// The account's certificates (own and peer) that claim `address`, compared without regard to
-    /// ASCII case: newest `not_before` first, with those expired at `now` after all the others.
+    /// ASCII case: those valid at `now` first, newest `not_before` first; then the ones expired or
+    /// not yet valid at `now`, in the same order.
     pub fn smime_certs_for_address(
         &self,
         account: AccountId,
@@ -246,7 +247,7 @@ impl Store {
                  FROM smime_cert_addresses a JOIN smime_certs c \
                    ON c.account_id = a.account_id AND c.fingerprint = a.fingerprint \
                  WHERE a.account_id = ?1 AND a.address = ?2 \
-                 ORDER BY c.not_after < ?3, c.not_before DESC, c.fingerprint",
+                 ORDER BY (c.not_after < ?3 OR c.not_before > ?3), c.not_before DESC, c.fingerprint",
         )?;
         let rows = stmt
             .query_map(params![account.0, address, now], row)?

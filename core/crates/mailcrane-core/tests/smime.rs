@@ -47,7 +47,7 @@ fn account(email: &str) -> NewAccount {
 }
 
 fn open(dir: &Path) -> Result<Store, StoreError> {
-    Store::open(&dir.join("m.db"))
+    Store::open(dir.join("m.db"))
 }
 
 #[test]
@@ -154,8 +154,8 @@ fn an_import_for_no_account_touches_nothing() -> R {
     Ok(())
 }
 
-/// A keystore that refuses every import.
-struct RefusingKeyStore(TestKeyOps);
+/// A keystore that refuses every import, and every deletion when its flag is set.
+struct RefusingKeyStore(TestKeyOps, bool);
 
 impl SmimeKeyOps for RefusingKeyStore {
     fn sign(
@@ -192,6 +192,11 @@ impl SmimeKeyStore for RefusingKeyStore {
         })
     }
     fn delete_key(&self, alias: &str) -> Result<(), KeyOpsError> {
+        if self.1 {
+            return Err(KeyOpsError::Failed {
+                reason: "test refuses",
+            });
+        }
         self.0.delete_key(alias)
     }
     fn aliases(&self) -> Result<Vec<String>, KeyOpsError> {
@@ -204,7 +209,7 @@ fn a_keystore_refusal_stores_no_certificate() -> R {
     let dir = tempfile::tempdir()?;
     let store = open(dir.path())?;
     let a = store.insert_account(&account("alice@example.org"))?;
-    let keys = RefusingKeyStore(TestKeyOps::new());
+    let keys = RefusingKeyStore(TestKeyOps::new(), false);
     let got = smime::import_pkcs12(
         &store,
         &keys,
@@ -215,6 +220,53 @@ fn a_keystore_refusal_stores_no_certificate() -> R {
     );
     assert!(matches!(got, Err(SmimeError::KeyStore(_))), "{got:?}");
     assert!(smime::certificates(&store, a)?.is_empty());
+    Ok(())
+}
+
+#[test]
+fn a_reimport_keeps_the_key_the_keystore_holds() -> R {
+    let dir = tempfile::tempdir()?;
+    let store = open(dir.path())?;
+    let a = store.insert_account(&account("alice@example.org"))?;
+    let keys = TestKeyOps::new();
+    let p12 = fixture("alice-pbes2-aes.p12")?;
+    smime::import_pkcs12(&store, &keys, a, &p12, PASSWORD, NOW)?;
+    let fpr = oracle_fingerprint("alice")?;
+    assert!(store.delete_smime_cert(a, &fpr)?);
+    // A keystore that refuses imports: the re-import must not try one, only restore the row.
+    let keys = RefusingKeyStore(keys, false);
+    smime::import_pkcs12(&store, &keys, a, &p12, PASSWORD, NOW + 1)?;
+    assert_eq!(keys.aliases()?, [key_alias(a, &fpr)]);
+    let row = store.smime_cert(a, &fpr)?.ok_or("row not restored")?;
+    assert_eq!(row.source, SmimeCertSource::Own);
+    Ok(())
+}
+
+#[test]
+fn a_failed_key_deletion_leaves_no_own_row_and_a_retry_clears_the_key() -> R {
+    let dir = tempfile::tempdir()?;
+    let store = open(dir.path())?;
+    let a = store.insert_account(&account("alice@example.org"))?;
+    let keys = TestKeyOps::new();
+    smime::import_pkcs12(
+        &store,
+        &keys,
+        a,
+        &fixture("alice-pbes2-aes.p12")?,
+        PASSWORD,
+        NOW,
+    )?;
+    let fpr = oracle_fingerprint("alice")?;
+    let failing = RefusingKeyStore(keys, true);
+    let got = smime::delete_certificate(&store, &failing, a, &fpr);
+    assert!(matches!(got, Err(SmimeError::KeyStore(_))), "{got:?}");
+    // The own row is gone (never an own row without its key); the key is left over.
+    assert!(store.smime_cert(a, &fpr)?.is_none());
+    let keys = failing.0;
+    assert!(keys.has_key(&key_alias(a, &fpr)));
+    // Trying again clears it.
+    assert!(!smime::delete_certificate(&store, &keys, a, &fpr)?);
+    assert!(keys.aliases()?.is_empty());
     Ok(())
 }
 

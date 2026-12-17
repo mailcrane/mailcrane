@@ -42,7 +42,7 @@ fn cert(account: AccountId, n: u32, source: SmimeCertSource, address: &str) -> S
 
 fn open() -> Result<(tempfile::TempDir, Store), Box<dyn std::error::Error>> {
     let dir = tempfile::tempdir()?;
-    let store = Store::open(&dir.path().join("m.db"))?;
+    let store = Store::open(dir.path().join("m.db"))?;
     Ok((dir, store))
 }
 
@@ -158,7 +158,7 @@ fn the_same_certificate_in_two_accounts_is_two_rows() -> R {
 }
 
 #[test]
-fn lookup_puts_newest_first_and_expired_last() -> R {
+fn lookup_puts_newest_first_and_expired_or_not_yet_valid_last() -> R {
     let (_dir, store) = open()?;
     let a = store.insert_account(&account("alice@example.org"))?;
     let now = 1_900_000_000;
@@ -170,9 +170,12 @@ fn lookup_puts_newest_first_and_expired_last() -> R {
     let mut expired = cert(a, 12, SmimeCertSource::Peer, "bob@example.org");
     expired.not_before = 1_800_000_000;
     expired.not_after = now - 1;
+    // Valid only from tomorrow: newer than all, but not usable yet, so after the valid ones.
+    let mut future = cert(a, 13, SmimeCertSource::Peer, "bob@example.org");
+    future.not_before = now + 86_400;
     // A stale certificate added later doesn't displace a newer one.
     old.added_at = 1_850_000_000;
-    for c in [&expired, &old, &newer] {
+    for c in [&future, &expired, &old, &newer] {
         store.add_smime_cert(c)?;
     }
     let order: Vec<String> = store
@@ -180,7 +183,7 @@ fn lookup_puts_newest_first_and_expired_last() -> R {
         .into_iter()
         .map(|c| c.fingerprint)
         .collect();
-    assert_eq!(order, [fpr(11), fpr(10), fpr(12)]);
+    assert_eq!(order, [fpr(11), fpr(10), fpr(13), fpr(12)]);
     Ok(())
 }
 

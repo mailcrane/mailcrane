@@ -153,8 +153,9 @@ pub fn add_own_certificate(
 /// go to the keystore with the key, not to the store.
 ///
 /// The key's PKCS #8 bytes are zeroised before this returns, on errors too; `password` is the
-/// caller's to wipe. If storing the certificate fails, a key this call put in the keystore is
-/// deleted again, so a failed import leaves both as they were.
+/// caller's to wipe. A key the keystore already holds under the alias is kept, never overwritten
+/// (re-importing only restores a lost row). If storing the certificate fails, a key this call put
+/// in the keystore is deleted again, so a failed import leaves both as they were.
 pub fn import_pkcs12(
     store: &Store,
     keystore: &dyn SmimeKeyStore,
@@ -167,11 +168,18 @@ pub fn import_pkcs12(
     let Pkcs12Contents { leaf, chain, key } = pkcs12::parse(p12, password)?;
     check_own(&leaf)?;
     let alias = key_alias(account, &leaf.fingerprint);
+    // A key already under this alias is never replaced: it is the one this certificate was
+    // imported with, and a second file's key (which pkcs12::parse may match to the leaf only by
+    // localKeyId) could differ. To replace it, delete the certificate first.
     let had_key = keystore.has_key(&alias);
-    let mut ders = Vec::with_capacity(chain.len().saturating_add(1));
-    ders.push(leaf.der.clone());
-    ders.extend(chain.into_iter().map(|c| c.der));
-    let imported = keystore.import_private_key(&alias, key.algorithm(), key.pkcs8_der(), &ders);
+    let imported = if had_key {
+        Ok(())
+    } else {
+        let mut ders = Vec::with_capacity(chain.len().saturating_add(1));
+        ders.push(leaf.der.clone());
+        ders.extend(chain.into_iter().map(|c| c.der));
+        keystore.import_private_key(&alias, key.algorithm(), key.pkcs8_der(), &ders)
+    };
     // The key is wiped here (PrivateKeyMaterial zeroises on drop), before anything else runs.
     drop(key);
     imported?;
@@ -191,7 +199,7 @@ pub fn certificates(store: &Store, account: AccountId) -> Result<Vec<SmimeCertRo
 }
 
 /// The account's certificates (own and peers') that claim `address`, compared without regard to
-/// case: newest `not_before` first, those expired at `now` last.
+/// case: those valid at `now` first, newest `not_before` first, then the expired or not yet valid.
 pub fn certificates_for_address(
     store: &Store,
     account: AccountId,
@@ -201,22 +209,29 @@ pub fn certificates_for_address(
     Ok(store.smime_certs_for_address(account, address, now)?)
 }
 
-/// Deletes one of the account's certificates. For its own, the keystore key goes first: if that
-/// fails, the row stays, so the user can try again and no key is left without its certificate.
-/// Returns false if there was no such certificate.
+/// Deletes one of the account's certificates. The row goes first, then, for its own, the keystore
+/// key, so an `own` row is never left without its key. If deleting the key fails, the error is
+/// returned and the key stays without a row: calling this again for the fingerprint deletes it,
+/// and [`delete_account_keys`] does with the account. Returns whether a row was deleted.
 pub fn delete_certificate(
     store: &Store,
     keystore: &dyn SmimeKeyStore,
     account: AccountId,
     fingerprint: &str,
 ) -> Result<bool, SmimeError> {
+    let alias = key_alias(account, fingerprint);
     let Some(row) = store.smime_cert(account, fingerprint)? else {
+        // No row: clear a key that a failed earlier delete left behind.
+        if keystore.has_key(&alias) {
+            keystore.delete_key(&alias)?;
+        }
         return Ok(false);
     };
+    let deleted = store.delete_smime_cert(account, fingerprint)?;
     if row.source == SmimeCertSource::Own {
-        keystore.delete_key(&key_alias(account, fingerprint))?;
+        keystore.delete_key(&alias)?;
     }
-    Ok(store.delete_smime_cert(account, fingerprint)?)
+    Ok(deleted)
 }
 
 /// Deletes every keystore key of `account` (its rows go with the account by cascade). Call it when
