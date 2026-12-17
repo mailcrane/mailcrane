@@ -117,6 +117,11 @@ table sweep on this machine (never with -NoBoard or in GitHub Actions), or with 
 .PARAMETER ProcessFile
 For the tests: a Win32_Process-shaped JSON list, as seat-memory.ps1 takes (and -SeatStateFile its state).
 
+.PARAMETER WeeklyBudget
+Tokens per week for the USAGE row (#2376): usage.ps1's week total, the percent of budget and the pacing step, one line. Without it
+usage.ps1 reads MAILCRANE_WEEKLY_TOKEN_BUDGET; with neither, the row shows totals only. A missing SessionRoot says "no transcripts";
+a usage.ps1 failure says "USAGE unreadable" and the sweep goes on.
+
 .PARAMETER SessionRoot
 The folder of the seats' Claude Code transcripts (#1090). A CONTEXT row names each running seat whose last turn read
 over -ContextTokens (300k; input plus cache-creation plus cache-read): the lead restarts it at its next merge boundary. A table sweep reads
@@ -217,6 +222,9 @@ param(
     [string] $SessionRoot,
     # The context size that gets a CONTEXT row; the same default as seat-memory.ps1's -ContextTokens.
     [double] $ContextTokens = 300000,
+    # The USAGE row (#2376): usage.ps1's weekly token budget (0 = the env var, else none) and, for the tests, a stand-in script.
+    [double] $WeeklyBudget = 0,
+    [string] $UsageScript = '',
     # For the tests: the FLAKY step's cache file (#1951); a table sweep otherwise keeps it in .worktrees.
     [string] $FlakyStateFile
 )
@@ -1305,6 +1313,7 @@ $issues = @(@($issueRows) + @($lifecycleRows) | Where-Object { $_ })
 # non-default seat is judged in the idle table only while it runs ($null when the list wasn't read).
 $offline = @()
 $bigContext = @()
+$usageRow = $null
 $runningSeats = $null
 if ($ProcessFile -or (-not $Json -and -not $NoBoard -and -not $env:GITHUB_ACTIONS)) {
     $ExpectedSeats = @($ExpectedSeats | ForEach-Object { $_ -split ',' } | ForEach-Object { $_.Trim() } | Where-Object { $_ })
@@ -1334,6 +1343,27 @@ if ($ProcessFile -or (-not $Json -and -not $NoBoard -and -not $env:GITHUB_ACTION
     $offline = @($procResult.Offline)
     $runningSeats = @($procResult.Running)
     $bigContext = @($procResult.Context)
+    # One USAGE row (#2376): the week's tokens and the pacing step from usage.ps1. Never stops the sweep.
+    $usageRow = if (-not $contextRoot) { 'USAGE: no transcripts' } else {
+        try {
+            $usageCmd = if ($UsageScript) { $UsageScript } else { Join-Path $PSScriptRoot 'usage.ps1' }
+            $usageArgs = @('-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', $usageCmd, '-SessionRoot', $contextRoot, '-Summary', '-Now', $Now.ToUniversalTime().ToString('o'))
+            if ($WeeklyBudget -gt 0) { $usageArgs += @('-WeeklyBudget', "$WeeklyBudget") }
+            # A child process of this same host, cut off after 90 s so a stuck read of big transcripts can't stall the sweep
+            # (not Start-Job: it failed on the CI runner). Its stdout goes to a temp file, which only this row reads.
+            $usageFile = Join-Path ([IO.Path]::GetTempPath()) "usage-row-$PID-$([guid]::NewGuid().ToString('N')).txt"
+            $quoted = @($usageArgs | ForEach-Object { '"' + ("$_" -replace '"', '\"') + '"' }) -join ' '
+            $usageProc = Start-Process -FilePath (Get-Process -Id $PID).Path -ArgumentList $quoted -NoNewWindow -PassThru -RedirectStandardOutput $usageFile
+            $null = $usageProc.Handle  # read at once: without it ExitCode comes back empty for a -NoNewWindow child
+            $usageRes = $null
+            if ($usageProc.WaitForExit(90000)) {
+                $usageRes = [pscustomobject]@{ Code = $usageProc.ExitCode; Out = @(Get-Content -LiteralPath $usageFile -ErrorAction SilentlyContinue) }
+            } else { try { $usageProc.Kill() } catch { } }
+            Remove-Item -LiteralPath $usageFile -Force -ErrorAction SilentlyContinue
+            $usageOut = @(if ($usageRes) { $usageRes.Out })
+            if (-not $usageRes -or $usageRes.Code -ne 0 -or $usageOut.Count -ne 1 -or "$($usageOut[0])" -notmatch '^USAGE: ') { 'USAGE unreadable' } else { "$($usageOut[0])" }
+        } catch { 'USAGE unreadable' }
+    }
 }
 $extraSeats = @(if ($null -ne $runningSeats) { $OptionalSeats | Where-Object { $_ -in $runningSeats } })
 $staleTasks = if ($NoBoard -or $null -eq $runningSeats) { @() } else { Get-StaleSeatTasks $data $ExpectedSeats $runningSeats }
@@ -1707,6 +1737,7 @@ if ($offline.Count -gt 0) {
 if ($bigContext.Count -gt 0) {
     Write-Output "CONTEXT (last turn over $([math]::Round($ContextTokens / 1000, 0))k tokens: every turn rereads it; #1090): $(@($bigContext | ForEach-Object { '{0} ({1:n0}k)' -f $_.Seat, [math]::Round($_.Tokens / 1000, 0) }) -join '; '). The lead restarts it at its next merge boundary (docs/fleet.md, Restarting a seat)."
 }
+if ($usageRow) { Write-Output $usageRow }
 if ($staleTasks.Count -gt 0) {
     # Not expected and not running, with work still on the board (#1234): fix the item, or start the seat
     # (start-fleet.ps1 -Seats <seat>), rather than treat the seat as missing.

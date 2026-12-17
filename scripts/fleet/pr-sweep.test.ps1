@@ -786,6 +786,20 @@ try {
     Check ($low -match 'CONTEXT \(last turn over 80k tokens[^)]*\): [^\r\n]*docs \(90k\)' -and $low -match 'dev1 \(412k\)') "-ContextTokens 80000 also names docs (90k), between the two limits:`n$low"
     Check ($on -notmatch 'CONTEXT') 'without -SessionRoot (and with -ProcessFile) no transcript is read, so no CONTEXT row'
 
+    # #2376: exactly one USAGE row; no root says "no transcripts"; a failing usage.ps1 says "unreadable" and the sweep goes on.
+    $swp = { param($Extra) (& powershell -NoProfile -ExecutionPolicy Bypass -File (Join-Path $PSScriptRoot 'pr-sweep.ps1') -Json $offFixture -Now '2026-11-29T12:00:00Z' -ProcessFile $allProcs -SeatStateFile $offState -ExpectedSeats 'dev1,docs,spec' @Extra) -join "`n" }
+    $okStub = Join-Path $offDir 'usage-ok.ps1'
+    'Write-Output "USAGE: 1,234 tokens this week (from 2026-11-23, day 7), 12% of budget: ok"' | Set-Content -LiteralPath $okStub -Encoding utf8
+    $badStub = Join-Path $offDir 'usage-bad.ps1'
+    'Write-Error "boom"; exit 1' | Set-Content -LiteralPath $badStub -Encoding utf8
+    $u1 = & $swp @('-SessionRoot', (Join-Path $offDir 'projects'), '-UsageScript', $okStub)
+    Check ([regex]::Matches($u1, '(?m)^USAGE').Count -eq 1 -and $u1 -match '(?m)^USAGE: 1,234 tokens this week[^\r\n]*12% of budget: ok$') "one USAGE row from usage.ps1's line:`n$u1"
+    $u2 = & $swp @('-SessionRoot', (Join-Path $offDir 'projects'), '-UsageScript', $badStub)
+    Check ($u2 -match '(?m)^USAGE unreadable$' -and $u2 -match 'seat\(s\) offline') 'a failing usage.ps1 gives "USAGE unreadable" and the sweep still finishes'
+    Check ($on -match '(?m)^USAGE: no transcripts$') 'no -SessionRoot: "USAGE: no transcripts", not an error'
+    $u3 = & $swp @('-SessionRoot', (Join-Path $offDir 'projects'), '-WeeklyBudget', '1000000000')
+    Check ([regex]::Matches($u3, '(?m)^USAGE').Count -eq 1) "the real usage.ps1 on the fixture root gives one USAGE row:`n$u3"
+
     # #1234: the default expected seats are lead, dev1, review and qa; the other roles run as sub-agents.
     $sweep = { param($Procs, $Fixture = $offFixture) (& powershell -NoProfile -ExecutionPolicy Bypass -File (Join-Path $PSScriptRoot 'pr-sweep.ps1') -Json $Fixture -Now '2026-11-29T12:00:00Z' -ProcessFile $Procs -SeatStateFile $offState) -join "`n" }
     $fourProcs = Join-Path $offDir 'four.json'
