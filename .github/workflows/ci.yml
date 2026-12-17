@@ -1843,6 +1843,64 @@ jobs:
           else
             echo "Body lint skipped: not on main yet, or pwsh missing."
           fi
+          # No unresolved review thread (#2368, after #2128 and #2366): a PR sent back to draft, fixed and pushed
+          # comes here without ready.ps1, so it is checked here too. scripts/fleet/review-threads.ps1 and
+          # gh-call.ps1 on main are fetched as data (main's copy, not the PR's), and a small driver written
+          # here runs Get-UnresolvedThreads, so the GraphQL query lives in one place. $AUTO_READY_GH names the
+          # gh program pwsh runs (default gh; the test points it at a shim, since pwsh can't see a bash
+          # function). Not on main yet, or no pwsh: skipped, like the body lint. A read that couldn't be made
+          # (driver exit 2, or pwsh failing) never falls through to gh pr ready, and posts nothing: it isn't
+          # the author's to fix. Thread text reaches the log and the comment only through Format-ThreadQuote
+          # (one line, no @), behind a fixed prefix, so it can't start a workflow command or a marker line.
+          # A thread resolved or opened between this read and gh pr ready is not guarded on purpose: merge.ps1
+          # and clear.ps1 count again, so nobody should try to make this step atomic.
+          thrdir="$RUNNER_TEMP/review-threads"
+          mkdir -p "$thrdir"
+          thrfetched=true
+          for name in review-threads.ps1 gh-call.ps1; do
+            gh api "repos/$REPO/contents/scripts/fleet/$name?ref=main" -H 'Accept: application/vnd.github.raw' > "$thrdir/$name" 2> /dev/null || thrfetched=false
+          done
+          if [ "$thrfetched" = true ] && command -v pwsh > /dev/null; then
+            cat > "$thrdir/driver.ps1" <<'DRIVER'
+          param([string] $Gh, [string] $Repo, [int] $Pr, [string] $Dir)
+          $ErrorActionPreference = 'Stop'
+          . (Join-Path $Dir 'gh-call.ps1')
+          . (Join-Path $Dir 'review-threads.ps1')
+          try { $r = Get-UnresolvedThreads $Gh $Repo $Pr 'marked ready' } catch { "unreadable: the review-thread read failed ($($_.Exception.GetType().Name))"; exit 4 }
+          if ($r -is [string]) { "unreadable: $r"; exit 2 }
+          foreach ($l in @($r)) { "thread: $l" }
+          if (@($r).Count -gt 0) { exit 1 }
+          exit 0
+          DRIVER
+            thrrc=0
+            throut=$(GH_TOKEN="$GH_TOKEN" pwsh -NoProfile -File "$thrdir/driver.ps1" -Gh "${AUTO_READY_GH:-gh}" -Repo "$REPO" -Pr "$PR" -Dir "$thrdir") || thrrc=$?
+            threads=$(printf '%s\n' "$throut" | sed -n 's/^thread: //p')
+            # Exit 1 with no thread line is an uncaught pwsh error, not threads: unreadable.
+            if [ "$thrrc" -eq 1 ] && [ -z "$threads" ]; then thrrc=4; fi
+            if [ "$thrrc" -eq 1 ]; then
+              echo "Unresolved review threads: stays a draft (#2368)."
+              printf '%s\n' "$threads" | sed 's/^/  thread: /'
+              marker="<!-- auto-ready:threads $(printf '%s\n' "$threads" | sha256sum | cut -c1-12) -->"
+              # Backticks out of the quoted text, so a thread can't close the code fence below.
+              quoted=$(printf '%s\n' "$threads" | tr '`' "'")
+              if ! gh api "repos/$REPO/issues/$PR/comments" --paginate --jq '.[].body' | grep -F -e "$marker" > /dev/null; then
+                gh pr comment "$PR" --repo "$REPO" --body "$marker
+          Every check but Windows passed, but this draft stays a draft: it has unresolved review threads (#2128, #2366, #2368). Answer each one and resolve it, then run \`scripts/fleet/ready.ps1 -Pr $PR\` (a thread resolved starts no CI run):
+
+          \`\`\`
+          $quoted
+          \`\`\`" || echo "Couldn't post the comment."
+              fi
+              exit 0
+            fi
+            if [ "$thrrc" -ne 0 ]; then
+              echo "The review threads couldn't be read (exit $thrrc): stays a draft (#2368)."
+              printf '%s\n' "$throut" | sed 's/^/  /'
+              exit 0
+            fi
+          else
+            echo "Review-thread check skipped: not on main yet, or pwsh missing."
+          fi
           gh pr ready "$PR" --repo "$REPO"
           echo "Marked #$PR ready: every check but windows passed on $TESTED; ci-ok still gates the merge."
 
