@@ -26,7 +26,7 @@ function Check([bool] $Ok, [string] $What) {
     if (-not $Ok) { Write-Host "FAIL: $What" -ForegroundColor Red; $script:failed++ }
 }
 $root = Join-Path ([IO.Path]::GetTempPath()) "git-clean-env-test-$PID"
-$touched = @('GIT_AUTHOR_DATE', 'GIT_COMMITTER_DATE', 'GIT_CEILING_DIRECTORIES', 'GIT_CONFIG_KEY_0', 'git_object_directory')
+$touched = @('GIT_AUTHOR_DATE', 'GIT_COMMITTER_DATE', 'GIT_CEILING_DIRECTORIES', 'GIT_CONFIG_KEY_0', 'GIT_CONFIG_GLOBAL', 'git_object_directory')
 $saved = @{}
 foreach ($n in $touched) { $saved[$n] = [Environment]::GetEnvironmentVariable($n) }
 try {
@@ -36,13 +36,15 @@ try {
     foreach ($n in $names) { [Environment]::SetEnvironmentVariable($n, 'poison') }
     [Environment]::SetEnvironmentVariable('git_object_directory', 'poison-lower')   # the same variable on Windows, in other case
     [Environment]::SetEnvironmentVariable('GIT_CONFIG_KEY_0', 'poison')
+    [Environment]::SetEnvironmentVariable('GIT_CONFIG_GLOBAL', 'keep-me')
     [Environment]::SetEnvironmentVariable('GIT_AUTHOR_DATE', '2020-01-01T00:00:00Z')
     [Environment]::SetEnvironmentVariable('GIT_COMMITTER_DATE', '2020-01-01T00:00:00Z')
     [Environment]::SetEnvironmentVariable('GIT_CEILING_DIRECTORIES', 'C:\')
     $removed = Clear-GitEnv
     $left = @($names | Where-Object { $null -ne [Environment]::GetEnvironmentVariable($_) })
     Check ($left.Count -eq 0) "every local-env variable git names is cleared (left: $($left -join ' '))"
-    Check ($null -eq [Environment]::GetEnvironmentVariable('GIT_CONFIG_KEY_0')) 'GIT_CONFIG_* is cleared'
+    Check ($null -eq [Environment]::GetEnvironmentVariable('GIT_CONFIG_KEY_0')) 'GIT_CONFIG_KEY_n is cleared'
+    Check ([Environment]::GetEnvironmentVariable('GIT_CONFIG_GLOBAL') -ceq 'keep-me') 'GIT_CONFIG_GLOBAL stays'
     Check ($removed.Count -ge $names.Count -and $removed.ContainsKey('GIT_DIR') -and $removed['GIT_DIR'] -ceq 'poison') "it returns what it removed (got $($removed.Count) names)"
     Check ([Environment]::GetEnvironmentVariable('GIT_AUTHOR_DATE') -and [Environment]::GetEnvironmentVariable('GIT_COMMITTER_DATE') -and [Environment]::GetEnvironmentVariable('GIT_CEILING_DIRECTORIES')) 'the dates and GIT_CEILING_DIRECTORIES stay'
     Restore-GitEnv $removed
@@ -75,7 +77,9 @@ try {
         $env:GIT_DIR = $run.GitDir
         $env:GIT_INDEX_FILE = if ($run.Dir -eq 'relative') { '.git/index' } else { Join-Path $gitDir 'index' }
         $env:GIT_WORK_TREE = if ($run.Dir -eq 'relative') { '.' } else { $scratch }
-        Push-Location $scratch
+        # The hook case: GIT_DIR wins over the folder. Absolute runs start outside any repository, so a leak can't hide
+        # behind folder discovery; the relative one must start inside the scratch repository to mean anything.
+        Push-Location $(if ($run.Dir -eq 'relative') { $scratch } else { [IO.Path]::GetTempPath() })
         try {
 
             $out = & powershell -NoProfile -ExecutionPolicy Bypass -File (Join-Path $PSScriptRoot $run.Test) 2>&1 | ForEach-Object { "$_" }
@@ -96,7 +100,7 @@ try {
     foreach ($f in Get-ChildItem -LiteralPath $PSScriptRoot -File -Filter '*.test.ps1') {
         $text = [IO.File]::ReadAllText($f.FullName)
         if ($text -notmatch $initRun) { continue }
-        Check ($exempt -contains $f.Name -or $text -match "git-clean-env\.ps1'\)\s*\r?\n\s*\`$null = Clear-GitEnv|Clear-GitEnv") "$($f.Name) runs git init, so it must dot-source git-clean-env.ps1 and call Clear-GitEnv before its first git call (#2392)"
+        Check ($exempt -contains $f.Name -or $text -match "(?m)^\. \(Join-Path \`$PSScriptRoot 'git-clean-env\.ps1'\)\s*\r?\n\`$(null|\w+) = Clear-GitEnv") "$($f.Name) runs git init, so it must dot-source git-clean-env.ps1 and call Clear-GitEnv before its first git call (#2392)"
     }
 } finally {
     foreach ($n in $touched) { [Environment]::SetEnvironmentVariable($n, $saved[$n]) }
