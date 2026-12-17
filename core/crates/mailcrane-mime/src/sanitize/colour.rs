@@ -66,7 +66,7 @@ pub(super) struct Relative {
     rgb: bool,
     /// Its 4 arguments, channel keywords still in place.
     args: Vec<Arg>,
-    /// Its text in one spelling ([`canonical`]).
+    /// Its text in one spelling ([`relative_text`]).
     text: String,
 }
 
@@ -79,7 +79,11 @@ impl Relative {
             Paint::Known(c) => *c,
             Paint::Unpinned(_) | Paint::Unreadable => return None,
         };
-        compute(self.rgb, self.args.clone(), origin_numbers(origin, self.rgb))
+        compute(
+            self.rgb,
+            self.args.clone(),
+            origin_numbers(origin, self.rgb),
+        )
     }
 
     /// Its text with `currentcolor` replaced by `current`'s, where the
@@ -117,7 +121,7 @@ fn parse_at(value: &str, depth: usize) -> Option<Paint> {
             _ => return None,
         };
         if let Some(rest) = relative(args) {
-            return relative_paint(rest, rgb, depth, &v);
+            return relative_paint(rest, rgb, depth);
         }
         let a = self::args(args)?;
         return if rgb { rgb_from(&a) } else { hsl_from(&a) }.map(Paint::Known);
@@ -386,7 +390,7 @@ fn compute(rgb: bool, mut a: Vec<Arg>, numbers: [f32; 4]) -> Option<Rgba> {
 }
 
 /// What a relative colour paints (CSS Color 5 §4.1, §4.2), given the rest
-/// after `from` and its whole text `whole`: `None` unless a browser takes it
+/// after `from`: `None` unless a browser takes it
 /// (an origin colour, then the modern layout with numbers, `none` or the
 /// channel keywords of its function). From a colour this computes, it is
 /// computed (#2401 self-review: `rgb(from white r g b)` is white); with a
@@ -397,7 +401,7 @@ fn compute(rgb: bool, mut a: Vec<Arg>, numbers: [f32; 4]) -> Option<Rgba> {
 /// (#2401 review round 1: the WebView's system colours are opaque);
 /// otherwise [`Paint::Unpinned`].
 /// Nested past [`MAX_ORIGIN_DEPTH`], [`Paint::Unreadable`].
-fn relative_paint(rest: &str, rgb: bool, depth: usize, whole: &str) -> Option<Paint> {
+fn relative_paint(rest: &str, rgb: bool, depth: usize) -> Option<Paint> {
     if depth >= MAX_ORIGIN_DEPTH {
         return Some(Paint::Unreadable);
     }
@@ -423,10 +427,7 @@ fn relative_paint(rest: &str, rgb: bool, depth: usize, whole: &str) -> Option<Pa
     if a.len() == 3 {
         a.push(Arg::Ident("alpha".into()));
     }
-    let unchanged = a
-        .iter()
-        .zip(keywords)
-        .all(|(x, k)| matches!(x, Arg::Ident(i) if i == k));
+    let system = SYSTEM.contains(&trim_css(origin_text));
     // It reads the origin's channels (`r g b` or `h s l`), in any place;
     // `alpha` alone is the origin's alpha.
     let reads_channels = a
@@ -439,7 +440,16 @@ fn relative_paint(rest: &str, rgb: bool, depth: usize, whole: &str) -> Option<Pa
         _ => [0.0, 0.0, 0.0, 1.0],
     };
     let computed = compute(rgb, a.clone(), numbers)?;
-    let system = SYSTEM.contains(&trim_css(origin_text));
+    // Its alpha is its origin's: `alpha`, or 1 on a system colour, which is
+    // opaque (self-review: `rgb(from accentcolor r g b / 1)` is AccentColor).
+    let origin_alpha = matches!(a.get(3), Some(Arg::Ident(k)) if k == "alpha")
+        || system && literal_alpha && computed.a >= 1.0;
+    let unchanged = origin_alpha
+        && a.iter()
+            .zip(keywords)
+            .take(3)
+            .all(|(x, k)| matches!(x, Arg::Ident(i) if i == k));
+    let text = relative_text(rgb, &origin, origin_text, &a, origin_alpha, computed.a);
     Some(match origin {
         Paint::Known(_) => Paint::Known(computed),
         _ if literal_alpha && computed.is_transparent() => Paint::Known(Rgba {
@@ -450,14 +460,49 @@ fn relative_paint(rest: &str, rgb: bool, depth: usize, whole: &str) -> Option<Pa
         Paint::Current | Paint::FromCurrent(_) => Paint::FromCurrent(Box::new(Relative {
             origin,
             rgb,
+            text,
             args: a,
-            text: canonical(whole),
         })),
         // Its own numbers and alpha, or a system colour's alpha: the
         // origin changes nothing.
         _ if !reads_channels && (literal_alpha || system) => Paint::Known(computed),
-        _ => Paint::Unpinned(canonical(whole)),
+        _ => Paint::Unpinned(text),
     })
+}
+
+/// A relative colour's text in one spelling, so two equal ones compare
+/// equal (#2401 self-review): `rgb` or `hsl` (never `rgba` or `hsla`), the
+/// origin as it is read (a §6.3 alias as its §6.2 colour), the arguments
+/// one space apart, and the alpha left out when it is the origin's.
+fn relative_text(
+    rgb: bool,
+    origin: &Paint,
+    origin_text: &str,
+    a: &[Arg],
+    origin_alpha: bool,
+    alpha: f32,
+) -> String {
+    let origin = match origin {
+        Paint::Unpinned(t) => t.clone(),
+        Paint::FromCurrent(r) => r.text.clone(),
+        Paint::Current => "currentcolor".to_owned(),
+        _ => trim_css(origin_text).to_owned(),
+    };
+    let arg = |x: &Arg| match x {
+        Arg::Num(d) => format!("{}{}", d.value, d.unit),
+        Arg::Ident(i) => i.clone(),
+    };
+    let channels: Vec<String> = a.iter().take(3).map(arg).collect();
+    let alpha = match a.get(3) {
+        _ if origin_alpha => String::new(),
+        Some(x @ Arg::Ident(i)) if i != "none" => format!("/{}", arg(x)),
+        _ => format!("/{alpha}"),
+    };
+    format!(
+        "{}(from {origin} {}{alpha})",
+        if rgb { "rgb" } else { "hsl" },
+        channels.join(" ")
+    )
 }
 
 /// A colour's hue (degrees), saturation and lightness (0–100), as the
@@ -480,26 +525,6 @@ fn to_hsl(c: Rgba) -> (f32, f32, f32) {
         (r - g) / d + 4.0
     };
     (h * 60.0, d / denominator * 100.0, l * 100.0)
-}
-
-/// A colour's text in one spelling, so two equal unpinned colours compare
-/// equal (#2401 self-review): each run of CSS whitespace one space, and none
-/// next to a parenthesis, comma or `/`. `v` is already trimmed.
-fn canonical(v: &str) -> String {
-    let mut out = String::with_capacity(v.len());
-    let mut space = false;
-    for c in v.chars() {
-        if super::css_number::is_css_space(c) {
-            space = true;
-            continue;
-        }
-        if space && !matches!(c, '(' | ')' | ',' | '/') && !out.ends_with(['(', ',', '/']) {
-            out.push(' ');
-        }
-        space = false;
-        out.push(c);
-    }
-    out
 }
 
 fn parse_hex(hex: &str) -> Option<Rgba> {
@@ -1265,6 +1290,23 @@ mod tests {
             (
                 "rgb(from rgb(from rgb(from rgb(from rgb(from white r g b) r g b) r g b) r g b) r g b)",
                 Some(Paint::Unreadable),
+            ),
+            // Self-review: one spelling for one palette colour.
+            (
+                "rgb(from accentcolor r g b / 1)",
+                Some(Paint::Unpinned("accentcolor".into())),
+            ),
+            (
+                "rgba(from accentcolor r g 0)",
+                Some(Paint::Unpinned("rgb(from accentcolor r g 0)".into())),
+            ),
+            (
+                "rgb(from threedface r g 0 / 100%)",
+                Some(Paint::Unpinned("rgb(from buttonface r g 0)".into())),
+            ),
+            (
+                "hsla(from highlight h s 50% / alpha)",
+                Some(Paint::Unpinned("hsl(from highlight h s 50%)".into())),
             ),
         ] {
             assert_eq!(parse_colour(v), c, "{v}");

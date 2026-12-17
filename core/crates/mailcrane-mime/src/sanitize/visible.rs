@@ -1351,7 +1351,18 @@ impl<'a> Seen<'a> {
             Paint::Current => current.clone(),
             Paint::FromCurrent(r) => match current {
                 Seen::Rgba(c) => r.resolve(*c).map_or(Seen::Unreadable, Seen::Rgba),
-                Seen::Unpinned(c) => Seen::Unpinned(Cow::Owned(r.text_with(c))),
+                // From a palette colour: read again with it in place of
+                // `currentcolor`, so numbers that ignore it are computed
+                // (self-review: `rgb(from currentcolor 255 255 255)`).
+                Seen::Unpinned(c) => {
+                    let text = r.text_with(c);
+                    match parse_colour(&text) {
+                        Some(Paint::Known(c)) => Seen::Rgba(c),
+                        Some(Paint::Unreadable) => Seen::Unreadable,
+                        Some(Paint::Unpinned(t)) => Seen::Unpinned(Cow::Owned(t)),
+                        _ => Seen::Unpinned(Cow::Owned(text)),
+                    }
+                }
                 Seen::Unreadable => Seen::Unreadable,
             },
             Paint::Unreadable => Seen::Unreadable,
@@ -2485,6 +2496,11 @@ mod tests {
             "color:rgb(from#fff r g b)",
             "color:rgb(from rgb(255 255 255)r g b)",
             "color:hsl(from#fff h s l)",
+            // Self-review: one palette colour in two spellings.
+            "color:accentcolor;background-color:rgb(from accentcolor r g b / 1)",
+            "color:rgb(from accentcolor r g 0);background-color:rgba(from accentcolor r g 0)",
+            "color:rgb(from threedface r g 0);background-color:rgb(from buttonface r g 0)",
+            "color:hsla(from highlight h s 50%);background-color:hsl(from highlight h s 50% / 100%)",
         ];
         for style in hidden {
             if !visible(&[("span", style)], "x").is_empty() {
@@ -2503,7 +2519,24 @@ mod tests {
                 wrong.push(format!("hidden: {style}"));
             }
         }
-        let nested: [(&[(&str, &str)], &str); 6] = [
+        let nested: [(&[(&str, &str)], &str); 8] = [
+            // Self-review: numbers from a palette colour's `currentcolor`
+            // are white whatever it is.
+            (
+                &[
+                    ("div", "color:accentcolor"),
+                    ("a", "color:rgb(from currentcolor 255 255 255)"),
+                ],
+                "",
+            ),
+            // And a palette colour's own channels stay unpinned: shown.
+            (
+                &[
+                    ("div", "color:accentcolor"),
+                    ("a", "color:rgb(from currentcolor r g 0)"),
+                ],
+                "x",
+            ),
             // 90% of the inherited white, on white.
             (
                 &[
