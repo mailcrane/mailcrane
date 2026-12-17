@@ -158,7 +158,9 @@ pub async fn complete(
     if param("error").is_some() {
         return Err(OAuthError::Denied);
     }
-    // Single-use and bound to the verifier, but wiped all the same (#2239).
+    // Single-use and bound to the verifier; this copy is wiped (#2239). The
+    // redirect URL and the request body still hold it, as they hold the
+    // verifier: #2398.
     let code = zeroize::Zeroizing::new(
         param("code")
             .filter(|c| !c.is_empty())
