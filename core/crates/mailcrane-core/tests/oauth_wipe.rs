@@ -300,6 +300,8 @@ fn a_redirect_with_whitespace_at_its_ends_or_tabs_within_still_matches() {
         "app.mailcrane:/oauth2redirect?code=abc&state=s-1\n",
         " app.mailcrane:/oauth2redirect?code=abc&state=s-1 ",
         "app.mailcrane:/oauth2redirect?code=abc&st\tate=s-\r\n1",
+        "app.mailcrane:/oauth2redirect?code=abc&state=s%\n2D1",
+        "app.mailcrane:/oauth2redirect?code=abc&state=s%2\tD1",
     ] {
         assert_eq!(
             redirect_state(redirect).as_deref(),

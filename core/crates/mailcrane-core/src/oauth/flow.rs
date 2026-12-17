@@ -242,27 +242,26 @@ fn redirect_query(raw_query: &str) -> RedirectQuery {
 /// make it empty, so neither `state` nor the code can match: the buffer is
 /// wiped either way, and never grows.
 fn form_decode(raw: &str) -> Zeroizing<String> {
-    let raw = raw.as_bytes();
     let mut out = Zeroizing::new(Vec::with_capacity(raw.len()));
-    let mut i = 0;
-    while i < raw.len() {
-        let byte = match raw[i] {
-            b'\t' | b'\n' | b'\r' => {
-                i += 1;
-                continue;
-            }
+    // Tabs and newlines go first, so one inside an escape (`%\n2F`) doesn't
+    // split it, as the URL parser drops them from the whole URL first.
+    let mut bytes = raw.bytes().filter(|b| !matches!(b, b'\t' | b'\n' | b'\r'));
+    while let Some(byte) = bytes.next() {
+        let byte = match byte {
             b'+' => b' ',
-            b'%' => match (raw.get(i + 1).and_then(hex), raw.get(i + 2).and_then(hex)) {
-                (Some(hi), Some(lo)) => {
-                    i += 2;
-                    hi << 4 | lo
+            b'%' => {
+                let mut ahead = bytes.clone();
+                match (ahead.next().and_then(hex), ahead.next().and_then(hex)) {
+                    (Some(hi), Some(lo)) => {
+                        bytes = ahead;
+                        hi << 4 | lo
+                    }
+                    _ => b'%',
                 }
-                _ => b'%',
-            },
+            }
             b => b,
         };
         out.push(byte);
-        i += 1;
     }
     match String::from_utf8(std::mem::take(&mut *out)) {
         Ok(text) => Zeroizing::new(text),
@@ -273,8 +272,8 @@ fn form_decode(raw: &str) -> Zeroizing<String> {
     }
 }
 
-fn hex(digit: &u8) -> Option<u8> {
-    (*digit as char)
+fn hex(digit: u8) -> Option<u8> {
+    (digit as char)
         .to_digit(16)
         .and_then(|d| u8::try_from(d).ok())
 }
