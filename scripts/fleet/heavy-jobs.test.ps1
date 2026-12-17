@@ -78,6 +78,13 @@ if ($idle -lt 2) { Write-Host 'wait-watch: the watchdog did not settle within 60
 # The run's command: the middle script, then either a long sleep (to be cancelled) or an end at once.
 $top = Join-Path $tmp 'top.ps1'
 "param(`$PidFile, [int] `$Sleep) & powershell.exe -NoProfile -ExecutionPolicy Bypass -File '$middle' `$PidFile; & '$($waitWatch.Replace("'", "''"))'; Start-Sleep -Seconds `$Sleep; exit 0" | Set-Content $top
+# The run's command for a run that ends at once and leaves a child, with no wait for the watchdog (#2383).
+$fastTop = Join-Path $tmp 'fast-top.ps1'
+# The child is a plain exe (no PowerShell start-up), so the run is over long before its watchdog, which has
+# to start PowerShell and compile the job type, has made its first poll.
+$fastChildExe = Join-Path $tmp 'fastchild.exe'
+Copy-Item (Join-Path $env:SystemRoot 'System32\PING.EXE') $fastChildExe
+"param(`$PidFile) (Start-Process '$fastChildExe' -PassThru -WindowStyle Hidden -ArgumentList '-n', '120', '127.0.0.1').Id | Set-Content -LiteralPath `$PidFile; exit 0" | Set-Content $fastTop
 # A stand-in for adb's server, a daemon shared by every seat: ping.exe under adb's name, started by a run
 # and left behind.
 $adb = Join-Path $tmp 'adb.exe'
@@ -156,6 +163,23 @@ try {
     # The watchdog has acted once it has stopped the ordinary leftover; only then does the daemon check mean anything.
     Check ($leftPid -gt 0 -and (Wait-Gone $leftPid 90)) "the watchdog stopped the run's ordinary leftover" (Get-Output $dRun)
     Check ($daemonPid -gt 0 -and (Get-Process -Id $daemonPid -ErrorAction SilentlyContinue)) 'the watchdog leaves a shared daemon (adb) running' (Get-Output $dRun)
+
+    # 3b. A run that ends at once, before its watchdog has even started (#2383): no wait for the watchdog here.
+    # The run lets go of its job only once the watchdog holds it, so the child is still stopped.
+    # The watchdog waits 8 s before its first poll, so the run (a few seconds) is over by then, however fast
+    # this machine is (a test hook: MAILCRANE_HEAVY_WATCH_START_DELAY).
+    $env:MAILCRANE_HEAVY_WATCH_START_DELAY = '8'
+    $fastPid = Join-Path $tmp 'fast.pid'
+    $fRun = [pscustomobject]@{ Name = 'fast' }
+    $p = Start-Process powershell.exe -PassThru -WindowStyle Hidden -RedirectStandardOutput (Join-Path $tmp 'fast.out') `
+        -RedirectStandardError (Join-Path $tmp 'fast.err') -ArgumentList @('-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', $heavy,
+        'powershell.exe', '-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', $fastTop, $fastPid)
+    $null = $p.Handle
+    Remove-Item Env:\MAILCRANE_HEAVY_WATCH_START_DELAY
+    Check ($p.WaitForExit(120000) -and $p.ExitCode -eq 0 -and (Test-Path $fastPid)) 'the run that ends at once ends with exit 0' (Get-Output $fRun)
+    $fastChild = if ((Test-Path $fastPid) -and (Get-Content -Raw $fastPid) -match '\d') { [int]((Get-Content -Raw $fastPid).Trim()) } else { 0 }
+    $grandPids += $fastChild
+    Check ($fastChild -gt 0 -and (Wait-Gone $fastChild 90)) 'the watchdog stops the child of a run that ended before its first poll' (Get-Output $fRun)
 
     # 4. Stop-HeavyJob with no such job says so and stops nothing.
     Check (-not (Stop-HeavyJob $PID 1)) 'Stop-HeavyJob without a job returns false'

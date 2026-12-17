@@ -371,11 +371,20 @@ if ($Command[0] -eq '-Watch') {
     $callerPid, $callerStart = [int]$Command[5], [long]$Command[6]
     $poll = if ($env:MAILCRANE_HEAVY_WATCH_SECONDS) { [double]$env:MAILCRANE_HEAVY_WATCH_SECONDS } else { 2 }
     $children = @()
+    # A test hook (#2383): the seconds to wait before the first poll, so a test can end a run before it.
+    if ($env:MAILCRANE_HEAVY_WATCH_START_DELAY) { Start-Sleep -Milliseconds ([int]([double]$env:MAILCRANE_HEAVY_WATCH_START_DELAY * 1000)) }
     # The run's job object (#1673), held open from the first poll that finds it: the run creates it just
     # after starting this watchdog, and a held handle still reaches what the run left once it has ended.
     $job = $null
+    $watchMarker = (Get-HeavyJobRecordPath $lockPath $runPid) + '.watching'
+    $watchStarted = [DateTime]::UtcNow
     while (Test-Alive $runPid $runStart -Sure) {
-        if (-not $job) { $job = Open-HeavyJob $runPid $runStart }
+        if (-not $job) {
+            $job = Open-HeavyJob $runPid $runStart
+            # Tells the run it may end: it keeps its handle on the job open until this holds one (#2383), since
+            # the job is gone by name once the run has ended, and what the run left would never be stopped.
+            if ($job) { try { Set-Content -LiteralPath $watchMarker -Value $PID -ErrorAction Stop } catch {} }
+        }
         if (-not (Test-Alive $parentPid $parentStart -Sure) -or
             ($callerPid -gt 0 -and -not (Test-Alive $callerPid $callerStart -Sure))) {
             # The run was killed, and its parent (which waits on it) went with it, between the loop's check
@@ -405,7 +414,9 @@ if ($Command[0] -eq '-Watch') {
         # Without a job: its descendants, remembered while the run is alive (once it's gone, they can't
         # be found by parent). This watchdog isn't one to stop.
         if (-not $job) { $children = @(Get-Descendants $runPid $runStart | Where-Object { $_.Id -ne $PID }) }
-        Start-Sleep -Milliseconds ([int]($poll * 1000))
+        # Until the job is open, a short sleep (for its first minute): the run waits for it at its end (#2383).
+        $sleep = if (-not $job -and ([DateTime]::UtcNow - $watchStarted).TotalSeconds -lt 60) { [Math]::Min($poll, 0.25) } else { $poll }
+        Start-Sleep -Milliseconds ([int]($sleep * 1000))
     }
     # The run has ended, killed or not: stop what it left running, which Windows doesn't stop with it.
     # Shared daemons it started (adb's server) are left running for the other seats.
@@ -415,6 +426,7 @@ if ($Command[0] -eq '-Watch') {
     } else {
         Stop-Remembered $children
     }
+    Remove-Item -Force -LiteralPath $watchMarker -ErrorAction SilentlyContinue
     Remove-LockIfOurs $runPid $runStart
     # A run that ended normally has written its own end; one killed from outside hasn't.
     Complete-HeavyJobRecord $lockPath $runPid $runStart 'killed'
@@ -995,10 +1007,10 @@ $parentStart = Get-StartTicks $myParent
 $caller = [int](Get-CimRetry Win32_Process "ProcessId = $myParent").ParentProcessId
 $callerStart = if ($caller -gt 0) { Get-StartTicks $caller } else { [long]0 }
 if ($callerStart -le 0) { $caller = 0 }
-Start-Process powershell.exe -WindowStyle Hidden -ArgumentList @(
+$watchdog = Start-Process powershell.exe -WindowStyle Hidden -PassThru -ArgumentList @(
     '-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', "`"$self`"", '-Watch',
     "$PID", "$myStart", "$myParent", "$parentStart", "$caller", "$callerStart"
-) | Out-Null
+)
 
 # sccache's server is shared by every seat: started here, before the job object, it's never in a run's
 # job, so stopping one run never stops it under another (#1673). Already running is fine.
@@ -1572,6 +1584,15 @@ try {
     Write-LogRow $(if ($code -eq 0) { 'ok' } else { 'failed' }) $code
     # A server (#1210) runs on with the record ended: its process is still alive, so it reads as live.
     Write-JobRecord ([DateTime]::UtcNow.Ticks) $code
+    # Not ending before the watchdog holds this run's job (#2383): the job is gone by name once this process has
+    # ended, and a run that ends before the watchdog's first poll would leave what it started unstopped. Bounded
+    # (30 s), and not when the watchdog is gone or there's no job; a server runs on, so the watchdog finds it.
+    if ($heavyJob -and -not $serverBuilds -and $watchdog) {
+        $watchMarker = "$jobRecordPath.watching"
+        $until = [DateTime]::UtcNow.AddSeconds(30)
+        while (-not (Test-Path -LiteralPath $watchMarker) -and -not $watchdog.HasExited -and [DateTime]::UtcNow -lt $until) { Start-Sleep -Milliseconds 100 }
+        Remove-Item -Force -LiteralPath $watchMarker -ErrorAction SilentlyContinue
+    }
 }
 if ($serverBuilds) {
     if ($code -ne 0) {
