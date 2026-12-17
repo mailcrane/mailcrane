@@ -1395,11 +1395,13 @@ private fun LoadedMessageBody(
 }
 
 /**
- * The account a card's effects act for: the loaded message's own [detailAccount], or the card's [summaryAccount] while
+ * The account a card's effects act for: the loaded message's own [detail] account, or the card's [summary] account while
  * it isn't loaded or when the detail has none (0: its folder is gone, #2370).
  */
-internal fun cardAccount(detailAccount: Long?, summaryAccount: Long): Long =
-    detailAccount?.takeIf { it > 0 } ?: summaryAccount
+internal fun cardAccount(
+    detail: Long?,
+    summary: Long,
+): Long = detail?.takeIf { it > 0 } ?: summary
 
 /**
  * What a conversation card does with its message's [effect] (#1383): what the full reader does, for each effect a card

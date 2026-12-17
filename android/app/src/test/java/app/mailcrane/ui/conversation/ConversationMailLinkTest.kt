@@ -88,10 +88,10 @@ class ConversationMailLinkTest {
     // A loaded message whose folder is gone has account 0: the card's own account stands in (#2370 review).
     @Test
     fun aCardFallsBackToItsSummarysAccount() {
-        assertEquals(6L, cardAccount(detailAccount = 6, summaryAccount = 4))
-        assertEquals(4L, cardAccount(detailAccount = 0, summaryAccount = 4))
-        assertEquals(4L, cardAccount(detailAccount = null, summaryAccount = 4))
-        assertEquals(4L, cardAccount(detailAccount = -1, summaryAccount = 4))
+        assertEquals(6L, cardAccount(detail = 6, summary = 4))
+        assertEquals(4L, cardAccount(detail = 0, summary = 4))
+        assertEquals(4L, cardAccount(detail = null, summary = 4))
+        assertEquals(4L, cardAccount(detail = -1, summary = 4))
     }
 
     @Test
