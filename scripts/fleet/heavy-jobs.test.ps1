@@ -39,9 +39,45 @@ $env:CARGO_TARGET_DIR = Join-Path $tmp 'target-jobs'
 # started: on a loaded machine that takes seconds, and the 1 s watchdog could stop it first (#1851).
 $middle = Join-Path $tmp 'middle.ps1'
 "param(`$PidFile) (Start-Process powershell.exe -PassThru -WindowStyle Hidden -ArgumentList @('-NoProfile', '-Command', 'Start-Sleep -Seconds 120')).Id | Set-Content -LiteralPath `$PidFile" | Set-Content $middle
+# A run that ends at once can end before its watchdog has opened the run's job object (a slow runner takes
+# seconds to start the watchdog's PowerShell and compile the job type); the watchdog then finds no job to stop
+# and the leftover lives on (#2381). So each run waits, before it ends, until its watchdog is running and has
+# opened the job (idling between polls): the watchdog is a process whose command line is `-Watch <the run's pid>`,
+# and the run is one of this script's ancestors. A bounded wait (60 s), never an unbounded one.
+$waitWatch = Join-Path $tmp 'wait-watch.ps1'
+@'
+$ids = @(); $id = $PID
+for ($i = 0; $i -lt 8 -and $id -gt 0; $i++) {
+    $ids += $id
+    $parent = Get-CimInstance Win32_Process -Filter "ProcessId = $id" -ErrorAction SilentlyContinue
+    $id = if ($parent) { [int]$parent.ParentProcessId } else { 0 }
+}
+$until = (Get-Date).AddSeconds(60)
+$dog = $null
+while (-not $dog -and (Get-Date) -lt $until) {
+    $dog = Get-CimInstance Win32_Process -Filter "Name = 'powershell.exe'" -ErrorAction SilentlyContinue | Where-Object {
+        $c = "$($_.CommandLine)"; $c -match 'heavy\.ps1' -and ($ids | Where-Object { $c -match "-Watch $_ " })
+    } | Select-Object -First 1
+    if (-not $dog) { Start-Sleep -Milliseconds 200 }
+}
+if (-not $dog) { Write-Host 'wait-watch: no watchdog for this run was found within 60 s'; exit 0 }
+# The watchdog opens the job in its first poll, after its start-up and the job type's compile (seconds of
+# CPU); after that it only sleeps and polls. So it has opened the job once it has used over 1 s of CPU and
+# then two samples a second apart each show under 0.3 s more: it is idling between polls.
+$idle = 0; $last = $null
+while ($idle -lt 2 -and (Get-Date) -lt $until) {
+    $proc = Get-Process -Id $dog.ProcessId -ErrorAction SilentlyContinue
+    if (-not $proc) { break }
+    $cpu = $proc.TotalProcessorTime.TotalSeconds
+    if ($null -ne $last -and $cpu -gt 1 -and ($cpu - $last) -lt 0.3) { $idle++ } else { $idle = 0 }
+    $last = $cpu
+    Start-Sleep -Milliseconds 1000
+}
+if ($idle -lt 2) { Write-Host 'wait-watch: the watchdog did not settle within 60 s' }
+'@ | Set-Content $waitWatch
 # The run's command: the middle script, then either a long sleep (to be cancelled) or an end at once.
 $top = Join-Path $tmp 'top.ps1'
-"param(`$PidFile, [int] `$Sleep) & powershell.exe -NoProfile -ExecutionPolicy Bypass -File '$middle' `$PidFile; Start-Sleep -Seconds `$Sleep; exit 0" | Set-Content $top
+"param(`$PidFile, [int] `$Sleep) & powershell.exe -NoProfile -ExecutionPolicy Bypass -File '$middle' `$PidFile; & '$($waitWatch.Replace("'", "''"))'; Start-Sleep -Seconds `$Sleep; exit 0" | Set-Content $top
 # A stand-in for adb's server, a daemon shared by every seat: ping.exe under adb's name, started by a run
 # and left behind.
 $adb = Join-Path $tmp 'adb.exe'
@@ -49,7 +85,7 @@ Copy-Item (Join-Path $env:SystemRoot 'System32\PING.EXE') $adb
 # It also starts an ordinary leftover (second pid file): once the watchdog has stopped that one, it has
 # acted, and the check on the daemon doesn't rest on a fixed sleep.
 $daemonTop = Join-Path $tmp 'daemon-top.ps1'
-"param(`$PidFile, `$LeftFile) (Start-Process powershell.exe -PassThru -WindowStyle Hidden -ArgumentList @('-NoProfile', '-Command', 'Start-Sleep -Seconds 120')).Id | Set-Content -LiteralPath `$LeftFile; (Start-Process '$adb' -PassThru -WindowStyle Hidden -ArgumentList '-n', '120', '127.0.0.1').Id | Set-Content -LiteralPath `$PidFile; exit 0" | Set-Content $daemonTop
+"param(`$PidFile, `$LeftFile) (Start-Process powershell.exe -PassThru -WindowStyle Hidden -ArgumentList @('-NoProfile', '-Command', 'Start-Sleep -Seconds 120')).Id | Set-Content -LiteralPath `$LeftFile; (Start-Process '$adb' -PassThru -WindowStyle Hidden -ArgumentList '-n', '120', '127.0.0.1').Id | Set-Content -LiteralPath `$PidFile; & '$($waitWatch.Replace("'", "''"))'; exit 0" | Set-Content $daemonTop
 
 function Start-Run([string] $Name, [int] $Sleep) {
     $pidFile = Join-Path $tmp "$Name.pid"
