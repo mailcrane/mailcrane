@@ -262,7 +262,8 @@ internal fun ConditionValueField(
         val before = seen ?: return@LaunchedEffect
         seen = null
         withFrameNanos {}
-        val height = place?.takeIf { it.isAttached }?.size?.height?.toFloat() ?: return@LaunchedEffect
+        val field = place?.takeIf { it.isAttached } ?: return@LaunchedEffect
+        val height = field.size.height.toFloat()
         val part = before.part
         inView.bringIntoView(
             // Within a pixel: the clipped bounds are floats.
