@@ -916,12 +916,14 @@ mod tests {
         drop(Store::open(&path).expect("store"));
         save_rule(path.clone(), None, input("\u{202E}XOBNI")).expect("saved");
         save_rule(path.clone(), None, input("Bills\u{200B}\u{2028}2026")).expect("saved");
+        // #1498: a variation selector after a letter, too.
+        save_rule(path.clone(), None, input("Bi\u{FE00}lls\u{FE0F}")).expect("saved");
         let names: Vec<String> = list_rules(path.clone())
             .expect("list")
             .into_iter()
             .map(|r| r.rule.name)
             .collect();
-        assert_eq!(names, ["XOBNI", "Bills 2026"]);
+        assert_eq!(names, ["XOBNI", "Bills 2026", "Bills"]);
         // Nothing visible left is no name; blanks left at the ends go.
         assert_eq!(
             save_rule(path.clone(), None, input("\u{202E}\u{200B}")),
@@ -938,7 +940,7 @@ mod tests {
             .expect("list")
             .into_iter()
             .map(|r| r.rule.name)
-            .skip(2)
+            .skip(3)
             .collect();
         assert_eq!(names, ["Bills", "👨\u{200D}👩\u{200D}👧 Family"]);
     }

@@ -648,6 +648,9 @@ mod tests {
         // Bidi and other format characters go, so the note can't be reordered by the value.
         let q = parse_query("before:\"a\u{202E}b\u{200B}c\u{2066}\"");
         assert_eq!(q.unreadable_dates, ["abc"]);
+        // And variation selectors (#1498).
+        let q = parse_query("before:\"a\u{FE00}b\u{E0100}c\"");
+        assert_eq!(q.unreadable_dates, ["abc"]);
         // Nothing visible left: nothing to show.
         let q = parse_query("before:\u{202E}");
         assert!(q.unreadable_dates.is_empty());

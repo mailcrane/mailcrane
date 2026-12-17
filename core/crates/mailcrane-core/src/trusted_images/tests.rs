@@ -138,6 +138,10 @@ fn values_are_normalised_or_refused() {
         "ana\u{7f}@example.org",
         "ana@exa\u{200d}mple.org",
         "ana\u{feff}@example.org",
+        // #1498: variation selectors and unassigned default-ignorables.
+        "ana\u{fe00}@example.org",
+        "ana@exa\u{e0100}mple.org",
+        "ana\u{fff0}@example.org",
     ] {
         assert_eq!(normalize(Address, bad), None, "{bad:?}");
     }

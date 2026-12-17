@@ -102,6 +102,14 @@ fn names_cannot_hide_or_reverse_characters() {
         "\u{1F469}\u{200D}a",
         "\u{1F469}\u{200D}\u{200D}\u{1F4BB}",
         "\u{1F469}\u{200D}",
+        // #1498: variation selectors and other default-ignorables, except
+        // VS16 after an emoji.
+        "Tra\u{FE00}sh",
+        "a\u{FE0F}",
+        "Tra\u{E0100}sh",
+        "Sp\u{180B}am",
+        "Dr\u{FFF0}afts",
+        "\u{FE0F}\u{2764}",
     ] {
         assert_eq!(
             clean_folder_name(name, Some('/')),
@@ -125,6 +133,8 @@ fn names_cannot_hide_or_reverse_characters() {
         "\u{915}\u{94D}\u{200D}\u{937}",
         "\u{1F469}\u{1F3FD}\u{200D}\u{1F4BB}",
         "\u{2764}\u{FE0F}\u{200D}\u{1F525}",
+        "\u{2764}\u{FE0F} Love",
+        "1\u{FE0F}\u{20E3} First",
     ] {
         assert_eq!(
             clean_folder_name(name, Some('/')),

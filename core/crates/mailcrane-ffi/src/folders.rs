@@ -2088,6 +2088,60 @@ mod tests {
     }
 
     #[test]
+    fn variation_selectors_stay_only_after_an_emoji() {
+        // #1498: a variation selector or other default-ignorable is removed,
+        // except VS15/VS16 right after an emoji or in a keycap.
+        for name in [
+            "\u{2764}\u{FE0F}",
+            "\u{2764}\u{FE0E} Love",
+            "\u{1F3F3}\u{FE0F}\u{200D}\u{1F308}",
+            "1\u{FE0F}\u{20E3} First",
+            "#\u{FE0F}\u{20E3}",
+        ] {
+            assert_eq!(folder_name_line(name), name, "{name:?}");
+        }
+        for (name, shown) in [
+            ("Tra\u{FE00}sh", "Trash"),
+            ("a\u{FE0F}", "a"),
+            ("1\u{FE0F}", "1"),
+            ("\u{FE0F}Inbox", "Inbox"),
+            ("\u{2764}\u{FE0F}\u{FE0F}", "\u{2764}\u{FE0F}"),
+            ("\u{2764}\u{FE00}", "\u{2764}"),
+            ("Tra\u{E0100}sh", "Trash"),
+            ("Sp\u{180B}am", "Spam"),
+            ("Sp\u{180F}am", "Spam"),
+            ("Ar\u{17B4}chive", "Archive"),
+            ("Ar\u{16FE4}chive", "Archive"),
+            ("Dr\u{2065}afts", "Drafts"),
+            ("Dr\u{FFF0}afts", "Drafts"),
+            ("Dr\u{E0000}afts", "Drafts"),
+            ("Dr\u{E0080}afts", "Drafts"),
+            ("Dr\u{E0FFF}afts", "Drafts"),
+            ("\u{FE00}\u{E0100}\u{180B}", ""),
+        ] {
+            assert_eq!(folder_name_line(name), shown, "{name:?}");
+        }
+    }
+
+    #[test]
+    fn a_variation_selector_look_alike_of_trash_is_encoded() {
+        // #1498: `Tra&,gA-sh` is `Tra`, U+FE00, `sh`; `Tra&20DdAA-sh` holds
+        // U+E0100 as the surrogate pair DB40 DD00 (RFC 3501 §5.1.3).
+        let (_dir, path, account, _) = setup_remote(&[
+            ("Trash", "Trash", None),
+            ("Tra\u{FE00}sh", "Tra&,gA-sh", None),
+            ("Tra\u{E0100}sh", "Tra&20DdAA-sh", None),
+            ("Deleted Items", "Deleted Items", Some(StoreRole::Trash)),
+        ]);
+        let mut names = shown_names(&path, account);
+        names.sort();
+        assert_eq!(
+            names,
+            ["Deleted Items", "Tra&,gA-sh", "Tra&20DdAA-sh", "Trash"]
+        );
+    }
+
+    #[test]
     fn only_joiners_differ_from_the_old_cleaning() {
         // Every string of up to 4 chars from an alphabet of joiners, emoji,
         // modifiers, letters and other hidden characters: removing every

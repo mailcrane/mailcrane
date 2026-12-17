@@ -3429,6 +3429,14 @@ b@example.net"
         assert_eq!(display_filename("a\u{200D}.exe"), "a.exe");
         assert_eq!(display_filename("\u{1F469}\u{200D}.exe"), "\u{1F469}.exe");
         assert_eq!(display_filename("e\u{200D}x\u{200D}e"), "exe");
+        // #1498: a variation selector only after an emoji; the other
+        // default-ignorables never.
+        assert_eq!(display_filename("\u{2764}\u{FE0F}.pdf"), "\u{2764}\u{FE0F}.pdf");
+        assert_eq!(display_filename("invoice\u{FE0F}.exe"), "invoice.exe");
+        assert_eq!(
+            display_filename("in\u{FE00}vo\u{E0100}ice\u{180B}\u{FFF0}.exe"),
+            "invoice.exe"
+        );
         // A cut that ends on a kept joiner drops it.
         let long = format!("{}\u{1F469}.pdf", "\u{1F469}\u{200D}".repeat(600));
         let want = format!("{}\u{1F469}.pdf", "\u{1F469}\u{200D}".repeat(496));
