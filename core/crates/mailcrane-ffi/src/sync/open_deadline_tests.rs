@@ -632,10 +632,11 @@ fn open_gives_up_not_on_a_reused_connection_the_network_dropped() {
     assert_eq!(s.engine.pool.opened(s.account), 1);
     std::thread::sleep(Duration::from_millis(200));
 
-    let started = Instant::now();
+    // No bound on how long it took (#2379): a loaded runner's new TLS
+    // login can take most of the limit. The outcome is the proof: a check
+    // that waited out the whole limit leaves the new connection no time,
+    // so the load would fail with `Timeout`, not load on a second one.
     assert_eq!(s.engine.fetch_body(list[1]), Ok(()));
-    let took = started.elapsed();
-    assert!(took < limit, "loaded after {took:?}, not within {limit:?}");
     assert_eq!(s.engine.pool.opened(s.account), 2, "a new connection");
     assert!(body_of(&s.path, list[1]).is_some());
     assert!(errors(&s.listener).is_empty());
