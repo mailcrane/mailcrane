@@ -367,6 +367,11 @@ fn cleaned_away(c: char) -> bool {
 /// `ПОЧТА` is only a case variant, as `Work` next to `WORK` is. Any other
 /// row keeps its name, so a server can't make the real folder show an
 /// encoded one, and the outcome doesn't depend on the order or the row ids.
+/// The one exception is a row with a kept variation selector ([`Look::of`],
+/// #1498): `⭐️ Work`, as a phone keyboard types it, is encoded next to a
+/// plain `⭐ Work`, since the two read alike and nothing tells which one
+/// the user made. Before #1498 such a row was cleaned, so any sibling
+/// with its key had it encoded; now only one spelled differently does.
 /// Siblings share the nearest listed ancestor, or are both at the top level.
 ///
 /// The apps show standard folders by a translated name (#1408), so at the

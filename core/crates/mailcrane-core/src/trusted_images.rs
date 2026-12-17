@@ -173,7 +173,8 @@ pub fn trust(
 
 /// Stops trusting `value` (normalised first). Returns whether it was trusted.
 /// A value [`normalize`] now refuses is removed exactly as given, so an entry
-/// saved under an older, looser check can still go (#1498 self-review).
+/// saved under an older, looser check can still go (#1498 self-review); if
+/// no such entry was there, it is [`TrustError::Invalid`], as before.
 pub fn untrust(
     store: &Store,
     account: AccountId,
@@ -182,7 +183,10 @@ pub fn untrust(
 ) -> Result<bool, TrustError> {
     match normalize(kind, value) {
         Some(value) => Ok(store.untrust_image_sender(account, kind, &value)?),
-        None => Ok(store.untrust_image_sender(account, kind, value)?),
+        None => match store.untrust_image_sender(account, kind, value)? {
+            true => Ok(true),
+            false => Err(TrustError::Invalid),
+        },
     }
 }
 

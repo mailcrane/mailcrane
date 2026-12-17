@@ -214,6 +214,17 @@ fn an_entry_now_refused_can_still_be_removed() {
         .expect("saved before #1498");
     assert!(untrust(&store, account, TrustKind::Address, old).expect("untrust"));
     assert!(list(&store, account).expect("list").is_empty());
+    // A refused value that matches no entry is still Invalid, not a silent
+    // success (#1498 self-review round 2).
+    for bad in [old, "bad\nvalue", ""] {
+        assert!(
+            matches!(
+                untrust(&store, account, TrustKind::Address, bad),
+                Err(TrustError::Invalid)
+            ),
+            "{bad:?}"
+        );
+    }
 }
 
 /// #978 review: each half of the rule on its own, and DMARC only for exactly the From domain.
