@@ -35,6 +35,8 @@ import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.focus.onFocusChanged
+import androidx.compose.ui.geometry.Rect
+import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.pluralStringResource
@@ -51,6 +53,7 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.IntSize
 import androidx.compose.ui.unit.dp
 import app.mailcrane.R
 import app.mailcrane.core.FolderSummary
@@ -231,13 +234,17 @@ internal fun ConditionValueField(
     var open by remember { mutableStateOf(false) }
     // What's typed can change the page above the field: the first letter brings the "Saved as" line under the name
     // (#2375). The page then grows over the field, and focus scrolled it above the keyboard only once. So each change
-    // brings the whole field, border included, back into view once the new layout is in.
+    // brings the field's bottom edge, its border, back into view once the new layout is in. Only that edge: the whole
+    // field, taller than the room above the keyboard at large text in landscape, would align its top and hide the line
+    // being typed on.
     val inView = remember { BringIntoViewRequester() }
     var focused by remember { mutableStateOf(false) }
+    var size by remember { mutableStateOf(IntSize.Zero) }
     LaunchedEffect(condition.text) {
         if (focused) {
             withFrameNanos {}
-            inView.bringIntoView()
+            val height = size.height.toFloat()
+            inView.bringIntoView(Rect(0f, (height - 1f).coerceAtLeast(0f), size.width.toFloat(), height))
         }
     }
     val showing = open && suggestions.isNotEmpty() && !olderThan
@@ -280,6 +287,7 @@ internal fun ConditionValueField(
                 Modifier
                     .fillMaxWidth()
                     .then(focusRequester?.let { Modifier.focusRequester(it) } ?: Modifier)
+                    .onSizeChanged { size = it }
                     .bringIntoViewRequester(inView)
                     .onFocusChanged { focus ->
                         focused = focus.isFocused
