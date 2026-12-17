@@ -186,13 +186,25 @@ pub fn redirect_state(redirect_url: &str) -> Option<String> {
 
 /// Parses a redirect, hands it to `read`, and wipes its serialization (the
 /// code included) before freeing it; `None` if it isn't a URL. `Url::parse`
-/// sizes that buffer to the input up front, so a URL that needs no escaping
-/// leaves no outgrown copy behind.
+/// sizes that buffer to the input up front, and only grows it to escape a
+/// character, freeing the outgrown copy unwiped: a redirect that would need
+/// escaping isn't one a provider sends (RFC 3986 §2), so it is refused
+/// before it is parsed.
 fn with_redirect<R>(redirect_url: &str, read: impl FnOnce(&url::Url) -> R) -> Option<R> {
+    if !redirect_url.bytes().all(needs_no_escaping) {
+        return None;
+    }
     let url = url::Url::parse(redirect_url).ok()?;
     let out = read(&url);
     drop(Zeroizing::new(String::from(url)));
     Some(out)
+}
+
+/// A byte `Url::parse` copies as it is: RFC 3986's unreserved and reserved
+/// characters, and `%` of an escape already made. `'` is left out, which
+/// the URL Standard escapes in a query under a special scheme.
+fn needs_no_escaping(byte: u8) -> bool {
+    byte.is_ascii_alphanumeric() || b"-._~:/?#[]@!$&()*+,;=%".contains(&byte)
 }
 
 /// What [`complete`] reads from a redirect's query (the first of each).

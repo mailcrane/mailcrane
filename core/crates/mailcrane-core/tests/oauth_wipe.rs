@@ -12,8 +12,8 @@
 #![allow(clippy::expect_used)] // test helpers may panic
 
 use std::alloc::{GlobalAlloc, Layout, System};
-use std::cell::UnsafeCell;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::cell::{Cell, UnsafeCell};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Mutex;
 
 use mailcrane_core::oauth::pkce::{challenge_s256, CodeVerifier};
@@ -40,7 +40,12 @@ static LOG: Log = Log(UnsafeCell::new([[0; KEEP]; SLOTS]));
 const NONE: AtomicUsize = AtomicUsize::new(0);
 static LENS: [AtomicUsize; SLOTS] = [NONE; SLOTS];
 static NEXT: AtomicUsize = AtomicUsize::new(0);
-static ARMED: AtomicBool = AtomicBool::new(false);
+thread_local! {
+    // Only the thread inside `freed_while` is watched: tests run in
+    // parallel, and another test's frees (its own copies of a code) must
+    // not land in this one's log.
+    static ARMED: Cell<bool> = const { Cell::new(false) };
+}
 static SERIAL: Mutex<()> = Mutex::new(());
 
 unsafe impl GlobalAlloc for Spy {
@@ -49,7 +54,7 @@ unsafe impl GlobalAlloc for Spy {
     }
 
     unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
-        if ARMED.load(Ordering::SeqCst) {
+        if ARMED.try_with(Cell::get).unwrap_or(false) {
             let slot = NEXT.fetch_add(1, Ordering::SeqCst);
             if slot < SLOTS {
                 let n = layout.size().min(KEEP);
@@ -71,9 +76,9 @@ static SPY: Spy = Spy;
 fn freed_while<R>(f: impl FnOnce() -> R) -> (R, Vec<Vec<u8>>) {
     let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
     NEXT.store(0, Ordering::SeqCst);
-    ARMED.store(true, Ordering::SeqCst);
+    ARMED.set(true);
     let out = f();
-    ARMED.store(false, Ordering::SeqCst);
+    ARMED.set(false);
     let count = NEXT.load(Ordering::SeqCst);
     assert!(
         count <= SLOTS,
@@ -225,6 +230,25 @@ fn reading_a_redirect_wipes_the_decoded_code() {
             assert_eq!(state.as_deref(), Some("s-1"));
             assert_code_wiped(&freed, code, escaped, &redirect);
         }
+    }
+}
+
+#[test]
+fn a_redirect_that_would_need_escaping_is_refused_unparsed() {
+    // `Url::parse` would grow its buffer to escape the space, freeing a
+    // copy of the code unwiped; no provider sends one.
+    for redirect in [
+        "app.mailcrane:/oauth2redirect?code=4/secret-code-0123456789 abcd&state=s-1",
+        "app.mailcrane:/oauth2redirect?code=4/secret-code-0123456789\u{e9}&state=s-1",
+    ] {
+        let (state, freed) = freed_while(|| redirect_state(redirect));
+        assert_eq!(state, None, "{redirect}");
+        assert_code_wiped(
+            &freed,
+            "4/secret-code-0123456789",
+            "4/secret-code-0123456789",
+            redirect,
+        );
     }
 }
 
