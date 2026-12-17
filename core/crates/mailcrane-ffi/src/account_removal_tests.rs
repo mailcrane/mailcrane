@@ -517,11 +517,95 @@ async fn a_sign_in_attached_after_removal_stores_nothing() {
     let secrets = MemorySecretStore::new();
     let (path, id) = account(&dir, true);
     remove_account_with(&path, &secrets, id).expect("removed");
+    let how = Revocation::default();
+    let scope = Store::scope_of(&path);
     assert_eq!(
-        crate::oauth::attach_with(&secrets, &Store::scope_of(&path), &sign_in_id, id).await,
+        crate::oauth::attach_with(&secrets, &scope, &sign_in_id, id, "google", &how).await,
         Err(crate::oauth::OAuthFailure::ReauthRequired)
     );
     assert_gone(&path, &secrets, id);
+}
+
+/// #2393: a sign-in attached after its account's removal finished stores
+/// nothing, and the refresh token it dropped is revoked at the provider
+/// stored for the account, once, with its hint (RFC 7009 §2.1).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_sign_in_attached_after_removal_revokes_its_refresh_token() {
+    let server = FakeTokenEndpoint::start().await.expect("server");
+    let (sign_in_id, _) = finished_sign_in(&server).await;
+    let dir = tempfile::tempdir().expect("tempdir");
+    let secrets = MemorySecretStore::new();
+    let (path, id) = account(&dir, true);
+    remove_account_with(&path, &secrets, id).expect("removed");
+    let how = revocation(&server, true);
+    let scope = Store::scope_of(&path);
+    assert_eq!(
+        crate::oauth::attach_with(&secrets, &scope, &sign_in_id, id, "google", &how).await,
+        Err(crate::oauth::OAuthFailure::ReauthRequired)
+    );
+    assert_gone(&path, &secrets, id);
+    none_live(&server).await;
+    assert_eq!(server.revoked(), server.issued_refresh_tokens(), "once");
+    assert_eq!(server.revoke_hints(), ["refresh_token"]);
+    // Used up: attached again, it finds nothing, and revokes nothing more.
+    assert_eq!(
+        crate::oauth::attach_with(&secrets, &scope, &sign_in_id, id, "google", &how).await,
+        Err(crate::oauth::OAuthFailure::NoSuchSignIn)
+    );
+    assert_eq!(server.revoked().len(), 1);
+}
+
+/// #2393: the same at a provider without a revocation endpoint, or one
+/// Mailcrane doesn't know: nothing is sent, and the result is the same.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_sign_in_attached_after_removal_sends_nothing_without_an_endpoint() {
+    let server = FakeTokenEndpoint::start().await.expect("server");
+    for how in [revocation(&server, false), Revocation::default()] {
+        let (sign_in_id, _) = finished_sign_in(&server).await;
+        let dir = tempfile::tempdir().expect("tempdir");
+        let secrets = MemorySecretStore::new();
+        let (path, id) = account(&dir, true);
+        remove_account_with(&path, &secrets, id).expect("removed");
+        let scope = Store::scope_of(&path);
+        assert_eq!(
+            crate::oauth::attach_with(&secrets, &scope, &sign_in_id, id, "google", &how).await,
+            Err(crate::oauth::OAuthFailure::ReauthRequired)
+        );
+        assert_gone(&path, &secrets, id);
+    }
+    assert!(server.revoked().is_empty(), "nothing sent");
+}
+
+/// #2393: a sign-in attached to an account that is still there keeps its
+/// refresh token, live: nothing is revoked.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_sign_in_attached_to_a_kept_account_revokes_nothing() {
+    let server = FakeTokenEndpoint::start().await.expect("server");
+    let (sign_in_id, _) = finished_sign_in(&server).await;
+    let dir = tempfile::tempdir().expect("tempdir");
+    let secrets = MemorySecretStore::new();
+    let (path, id) = account(&dir, true);
+    let how = revocation(&server, true);
+    crate::oauth::attach_with(
+        &secrets,
+        &Store::scope_of(&path),
+        &sign_in_id,
+        id,
+        "google",
+        &how,
+    )
+    .await
+    .expect("attached");
+    let stored = secrets
+        .get(&SecretKey::oauth_refresh_token(id))
+        .expect("read")
+        .map(|s| String::from_utf8(s.expose().to_vec()).expect("text"));
+    assert_eq!(
+        stored.as_deref(),
+        server.issued_refresh_tokens().last().map(String::as_str)
+    );
+    assert_eq!(server.live_refresh_tokens(), server.issued_refresh_tokens());
+    assert!(server.revoked().is_empty(), "nothing revoked");
 }
 
 /// The testkit's secret store, running `after_put` and `after_delete`
@@ -755,11 +839,15 @@ async fn signing_in_again_while_the_account_is_removed_keeps_nothing() {
         timeout: HANG_GUARD,
         extra_root_certs: vec![imap.root_cert_der().to_vec(), smtp.root_cert_der().to_vec()],
     };
+    // #2393: the token just stored is revoked too: no removal saw it.
+    let how = revocation(&tokens, true);
     assert_eq!(
-        sign_in_again_with(&path, &secrets, &sign_in_id, id.0, &options).await,
+        sign_in_again_revoking(&path, &secrets, &sign_in_id, id.0, &options, &how).await,
         Err(AddAccountError::SaveFailed)
     );
     assert_gone(&path, &secrets.inner, id.0);
+    none_live(&tokens).await;
+    assert_eq!(tokens.revoked(), tokens.issued_refresh_tokens(), "once");
 }
 
 #[tokio::test]

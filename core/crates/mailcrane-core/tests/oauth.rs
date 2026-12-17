@@ -336,6 +336,69 @@ async fn revoking_sends_the_refresh_token_with_its_hint() {
     );
 }
 
+/// #2393: a sign-in saved after its account's removal finished keeps
+/// nothing, and the refresh token it dropped is revoked at the provider,
+/// once, with its hint. One saved without a refresh token (Google may leave
+/// it out) has nothing to revoke and sends nothing.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_sign_in_saved_after_removal_revokes_its_refresh_token() {
+    let server = FakeTokenEndpoint::start().await.expect("server");
+    let roots = [server.root_cert_der().to_vec()];
+    let p = provider(&server);
+    let secrets = MemorySecretStore::new();
+    let cache = TokenCache::new();
+    // The removal ran to its end: nothing is pending for it.
+    cache.remove_account(DB, 3);
+    assert!(cache.removal_succeeded(DB, 3, None).is_empty());
+    let mut without = sign_in(&server).await;
+    without.refresh_token = None;
+    assert_eq!(
+        cache
+            .save_signed_in(&secrets, DB, 3, &without, 0, T, Some(&p), &roots)
+            .await,
+        Err(OAuthError::ReauthRequired)
+    );
+    let tokens = sign_in(&server).await;
+    assert_eq!(
+        cache
+            .save_signed_in(&secrets, DB, 3, &tokens, 0, T, Some(&p), &roots)
+            .await,
+        Err(OAuthError::ReauthRequired)
+    );
+    assert!(secrets.keys().is_empty(), "nothing stored");
+    assert_eq!(cache.cached(DB, 3, 60), None, "nothing cached");
+    // Revoked on a thread of its own: waited for through the fake's record.
+    let deadline = std::time::Instant::now() + Duration::from_secs(60);
+    while server.live_refresh_tokens().len() > 1 && std::time::Instant::now() < deadline {
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    let dropped = tokens.refresh_token.clone().expect("refresh token");
+    assert_eq!(server.revoked(), [dropped], "only the dropped one, once");
+    assert_eq!(server.revoke_hints(), ["refresh_token"]);
+    // The first sign-in's token was never handed to the cache: still live.
+    assert_eq!(server.live_refresh_tokens().len(), 1);
+}
+
+/// #2393: a sign-in saved for an account that wasn't removed keeps its
+/// refresh token, live: nothing is revoked.
+#[tokio::test]
+async fn a_sign_in_saved_for_a_kept_account_revokes_nothing() {
+    let server = FakeTokenEndpoint::start().await.expect("server");
+    let roots = [server.root_cert_der().to_vec()];
+    let p = provider(&server);
+    let secrets = MemorySecretStore::new();
+    let cache = TokenCache::new();
+    let tokens = sign_in(&server).await;
+    let saved = cache
+        .save_signed_in(&secrets, DB, 4, &tokens, 0, T, Some(&p), &roots)
+        .await
+        .expect("saved");
+    assert_eq!(cache.cached(DB, 4, 60), Some(saved));
+    assert_eq!(stored(&secrets, 4), tokens.refresh_token.clone());
+    assert_eq!(server.live_refresh_tokens(), server.issued_refresh_tokens());
+    assert!(server.revoked().is_empty(), "nothing revoked");
+}
+
 /// The account's stored refresh token, as text.
 fn stored(secrets: &MemorySecretStore, account: i64) -> Option<String> {
     secrets
@@ -978,7 +1041,7 @@ async fn a_sign_in_saved_while_a_refusal_checks_the_stored_token_keeps_the_new_o
         tokio::spawn(async move {
             reached_rx.await.expect("re-read reached");
             let saved = cache
-                .save_signed_in(&*secrets, DB, 7, &again, 10_000, T)
+                .save_signed_in(&*secrets, DB, 7, &again, 10_000, T, None, &[])
                 .await;
             let _ = saved_tx.send(());
             saved
