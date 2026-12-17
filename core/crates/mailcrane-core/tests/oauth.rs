@@ -231,6 +231,12 @@ async fn a_refresh_racing_removal_keeps_nothing(server: &FakeTokenEndpoint) {
     };
     let (result, ()) = tokio::join!(refreshing, removing);
     assert_eq!(result, Err(OAuthError::ReauthRequired));
+    // The rest of the removal (#1881): once the row is gone it takes a token
+    // a refresh left it, to revoke, and deletes the secrets once more.
+    drop(cache.removal_succeeded(DB, 9, None));
+    secrets
+        .delete(&SecretKey::oauth_refresh_token(9))
+        .expect("delete");
     assert!(secrets.keys().is_empty(), "no refresh token survives");
     assert_eq!(cache.cached(DB, 9, 10_000), None, "no access token cached");
     assert_eq!(server.grants(), ["authorization_code", "refresh_token"]);
@@ -258,6 +264,29 @@ async fn a_removal_blocks_only_its_own_account_until_it_fails() {
         .save(&secrets, "file:b.db", 1, &sign_in(&server).await, 0)
         .expect("kept again");
     assert_eq!(cache.cached("file:b.db", 1, 60), Some(again));
+}
+
+/// #1881 review: a double tap whose removals both fail, one of them unable
+/// to tell whether the row is still there. That one stops counting, so the
+/// other's failure lifts the tombstone, and the account keeps its tokens.
+#[tokio::test]
+async fn a_removal_that_cant_tell_leaves_the_others_failure_to_lift_the_tombstone() {
+    let server = FakeTokenEndpoint::start().await.expect("server");
+    let secrets = MemorySecretStore::new();
+    let cache = TokenCache::new();
+    cache.remove_account(DB, 1);
+    cache.remove_account(DB, 1);
+    cache.removal_unsettled(DB, 1);
+    assert_eq!(
+        cache.save(&secrets, DB, 1, &sign_in(&server).await, 0),
+        Err(OAuthError::ReauthRequired),
+        "still tombstoned for the other removal"
+    );
+    cache.removal_failed(DB, 1);
+    let kept = cache
+        .save(&secrets, DB, 1, &sign_in(&server).await, 0)
+        .expect("kept again");
+    assert_eq!(cache.cached(DB, 1, 60), Some(kept));
 }
 
 /// #1508 review: a refresh with no new refresh token, finishing during a
@@ -861,6 +890,12 @@ async fn a_caller_waiting_through_a_removal_keeps_nothing() {
     let (first, waiter) = tokio::join!(first, waiter_and_removal);
     assert_eq!(first, Err(OAuthError::ReauthRequired));
     assert_eq!(waiter, Err(OAuthError::ReauthRequired));
+    // The rest of the removal (#1881): once the row is gone it takes a token
+    // a refresh left it, to revoke, and deletes the secrets once more.
+    drop(cache.removal_succeeded(DB, 9, None));
+    secrets
+        .delete(&SecretKey::oauth_refresh_token(9))
+        .expect("delete");
     assert!(secrets.keys().is_empty(), "no refresh token survives");
     assert_eq!(cache.cached(DB, 9, 10_000), None);
     assert_eq!(server.grants(), ["authorization_code", "refresh_token"]);
@@ -1310,6 +1345,12 @@ async fn a_cancelled_callers_refresh_keeps_nothing_after_removal() {
     .await
     .expect("not held up");
     assert_eq!(next, Err(OAuthError::ReauthRequired));
+    // The rest of the removal (#1881): once the row is gone it takes a token
+    // a refresh left it, to revoke, and deletes the secrets once more.
+    drop(cache.removal_succeeded(DB, 9, None));
+    secrets
+        .delete(&SecretKey::oauth_refresh_token(9))
+        .expect("delete");
     assert!(secrets.keys().is_empty(), "no refresh token survives");
     assert_eq!(cache.cached(DB, 9, 10_000), None);
     assert_eq!(server.grants(), ["authorization_code", "refresh_token"]);

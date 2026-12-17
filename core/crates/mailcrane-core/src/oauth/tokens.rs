@@ -6,7 +6,7 @@ use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use super::flow::{refresh, Tokens};
+use super::flow::{refresh, revoke, Tokens};
 use super::{OAuthError, OAuthProvider};
 use crate::secrets::{Secret, SecretError, SecretKey, SecretStore};
 
@@ -64,6 +64,13 @@ struct Inner {
     /// are AUTOINCREMENT and never reused (migration 0026), so one never
     /// blocks a later account. A few bytes per removed account.
     removed: HashSet<(String, i64)>,
+    /// Removals not yet finished (#1881): tombstoned accounts whose removal
+    /// may still fail. A refresh token a refresh gets back meanwhile is kept
+    /// in `unsaved` for the removal to revoke, or for the account to use if
+    /// the removal fails; never revoked by the refresh itself. Counted: on
+    /// a double tap, the tombstone stays while one removal is still under
+    /// way, though the other failed (#1881 review).
+    removing: HashMap<(String, i64), usize>,
     /// One refresh at a time per account (#1639): the lock a refresh holds
     /// from reading the refresh token to saving the answer. Only accounts
     /// with a refresh out or waiting have one: the last to finish takes it
@@ -205,7 +212,12 @@ impl TokenCache {
         tokens: &Tokens,
         now: i64,
     ) -> Result<AccessToken, OAuthError> {
+        // A sign-in's refresh token dropped for an account whose removal
+        // finished isn't revoked: there is no provider here (#2393). While
+        // the removal is still under way, it is kept for the removal, which
+        // revokes it (#1881 review).
         self.keep(secrets, scope, account, tokens, now, false)
+            .result
     }
 
     /// [`TokenCache::save`] for a sign-in (#1826): waits for a refresh of the
@@ -249,7 +261,7 @@ impl TokenCache {
         tokens: &Tokens,
         now: i64,
         refreshed: bool,
-    ) -> Result<AccessToken, OAuthError> {
+    ) -> Kept {
         let mut unsaved = None;
         if let Some(refresh) = &tokens.refresh_token {
             let put = secrets.put(
@@ -265,7 +277,12 @@ impl TokenCache {
                     );
                     unsaved = Some(zeroize::Zeroizing::new(refresh.clone()));
                 }
-                Err(e) => return Err(storage_error(e)),
+                Err(e) => {
+                    return Kept {
+                        result: Err(storage_error(e)),
+                        dropped: None,
+                    }
+                }
             }
         }
         let lifetime = tokens.expires_in.unwrap_or(DEFAULT_LIFETIME_SECS);
@@ -283,23 +300,52 @@ impl TokenCache {
             // A rotated token replaced the one kept in memory, which the
             // provider may have taken back. Without one, the one kept is
             // still good, and a removal that fails needs it (#1872 review).
-            if tokens.refresh_token.is_some() {
-                inner.unsaved.remove(&key);
+            // While the removal may still fail, the new one is kept in
+            // memory in its place (#1881): the removal revokes it once it
+            // succeeds, and the account uses it if the removal fails.
+            let pending = inner.removing.contains_key(&key);
+            match &tokens.refresh_token {
+                Some(refresh) if pending => {
+                    inner
+                        .unsaved
+                        .insert(key.clone(), zeroize::Zeroizing::new(refresh.clone()));
+                }
+                Some(_) => {
+                    inner.unsaved.remove(&key);
+                }
+                None => {}
             }
             drop(inner);
             // Only when this save wrote a token: without one, the stored
             // token is the removal's to delete, and stays if the removal
             // fails. A rotated token was written over the stored one, so
             // a removal that then fails leaves the account to sign in
-            // again (#1623 review; Google doesn't rotate).
+            // again (#1623 review; Google doesn't rotate), unless it kept
+            // the new one in memory above (#1881).
+            // While the removal is pending the new one stays stored too: the
+            // removal deletes it in its second pass, which comes after it
+            // took the one in memory, and a removal that fails leaves the
+            // account its token across a restart (#1881).
             if tokens.refresh_token.is_some()
+                && !pending
                 && secrets
                     .delete(&SecretKey::oauth_refresh_token(account))
                     .is_err()
             {
                 tracing::warn!(account, "couldn't delete a removed account's token");
             }
-            return Err(OAuthError::ReauthRequired);
+            // The removal already succeeded and revoked what it had: only
+            // this refresh knows the token the provider now holds live, so
+            // its caller revokes it (#1881). A provider that answered with
+            // the token sent gets it revoked twice, a no-op (RFC 7009 §2.2).
+            return Kept {
+                result: Err(OAuthError::ReauthRequired),
+                dropped: tokens
+                    .refresh_token
+                    .as_ref()
+                    .filter(|_| !pending)
+                    .map(|refresh| zeroize::Zeroizing::new(refresh.clone())),
+            };
         }
         // A new refresh token replaces one kept in memory, written or not.
         match unsaved {
@@ -312,7 +358,10 @@ impl TokenCache {
             None => {}
         }
         inner.tokens.insert(key, (token.clone(), expires_at));
-        Ok(token)
+        Kept {
+            result: Ok(token),
+            dropped: None,
+        }
     }
 
     /// The account is being removed (#1508): from now on nothing is kept for
@@ -327,20 +376,116 @@ impl TokenCache {
         let key = (scope.to_owned(), account);
         let mut inner = self.lock();
         inner.tokens.remove(&key);
+        // A second removal (a double tap) after one that succeeded finds
+        // the row gone: nothing is pending, so a refresh landing now revokes
+        // its own token instead of leaving it for a removal that won't.
+        // With one still under way, this one counts too (#1881 review).
+        let under_way = inner.removing.contains_key(&key);
+        if under_way || !inner.removed.contains(&key) {
+            *inner.removing.entry(key.clone()).or_insert(0) += 1;
+        }
         inner.removed.insert(key);
     }
 
     /// Takes back [`TokenCache::remove_account`] when the removal failed and
     /// the account is still there, so its tokens are kept again, with the
-    /// refresh token kept in memory, if any.
+    /// refresh token kept in memory, if any. On a double tap, only once the
+    /// other removal ends too: while it is under way the account stays
+    /// tombstoned for it, and a token a refresh gets meanwhile waits for it
+    /// (#1881 review).
     pub fn removal_failed(&self, scope: &str, account: i64) {
-        self.lock().removed.remove(&(scope.to_owned(), account));
+        let key = (scope.to_owned(), account);
+        let mut inner = self.lock();
+        if let Some(pending) = inner.removing.get_mut(&key) {
+            if *pending > 1 {
+                *pending -= 1;
+                return;
+            }
+        }
+        inner.removing.remove(&key);
+        inner.removed.remove(&key);
     }
 
-    /// The account's removal succeeded: a refresh token still kept in memory
-    /// for it (#1827) goes. The tombstone stays.
-    pub fn removal_succeeded(&self, scope: &str, account: i64) {
-        self.lock().unsaved.remove(&(scope.to_owned(), account));
+    /// The account's removal succeeded, the one that deleted its row: a
+    /// refresh token still kept in memory for it (#1827) goes. Returns the
+    /// refresh tokens for the removal to revoke: that one, the newest the
+    /// provider handed out (#1881), then `read`, the one the removal read
+    /// before, unless they are the same. Both may still be live: a sign-in
+    /// during the removal, or a provider that rotates without retiring the
+    /// old token at once (#1881 review). The tombstone stays; a refresh that
+    /// finishes after this revokes its own new token. Another removal of the
+    /// account (a double tap) that finds the row gone calls
+    /// [`TokenCache::removal_found_row_gone`], which leaves what this one
+    /// takes to it.
+    pub fn removal_succeeded(
+        &self,
+        scope: &str,
+        account: i64,
+        read: Option<Secret>,
+    ) -> Vec<Secret> {
+        let key = (scope.to_owned(), account);
+        let mut inner = self.lock();
+        inner.removing.remove(&key);
+        let late = inner
+            .unsaved
+            .remove(&key)
+            .map(|refresh| Secret::from_string(refresh.to_string()));
+        drop(inner);
+        let mut revoke: Vec<Secret> = late.into_iter().collect();
+        match read {
+            Some(read)
+                if revoke
+                    .iter()
+                    .any(|late| same_secret(late.expose(), read.expose())) => {}
+            Some(read) => revoke.push(read),
+            None => {}
+        }
+        revoke
+    }
+
+    /// A removal found the account's row already gone (#1881 review). While
+    /// another removal of it is under way here (a double tap), that one
+    /// deleted it, or will find it gone too: it takes and revokes what a
+    /// refresh left in memory, and this one takes nothing. The last one
+    /// under way, the row gone some other way, is
+    /// [`TokenCache::removal_succeeded`]: it takes and returns the tokens
+    /// to revoke. A removal that wasn't counted (its tombstone came after
+    /// one succeeded) takes nothing.
+    pub fn removal_found_row_gone(
+        &self,
+        scope: &str,
+        account: i64,
+        read: Option<Secret>,
+    ) -> Vec<Secret> {
+        let key = (scope.to_owned(), account);
+        let mut inner = self.lock();
+        match inner.removing.get_mut(&key) {
+            Some(pending) if *pending > 1 => {
+                *pending -= 1;
+                Vec::new()
+            }
+            Some(_) => {
+                drop(inner);
+                self.removal_succeeded(scope, account, read)
+            }
+            None => Vec::new(),
+        }
+    }
+
+    /// A removal failed and couldn't tell whether the account's row is
+    /// still there (#1881 review): it stops counting as under way, so
+    /// another that then fails lifts the tombstone. The tombstone stays and
+    /// so does a token kept in memory: for a removal that later succeeds,
+    /// or for the account if the row is there.
+    pub fn removal_unsettled(&self, scope: &str, account: i64) {
+        let key = (scope.to_owned(), account);
+        let mut inner = self.lock();
+        if let Some(pending) = inner.removing.get_mut(&key) {
+            *pending -= 1;
+            if *pending == 0 {
+                inner.removing.remove(&key);
+            }
+        }
     }
 
     /// The account's newest refresh token if it is kept in memory only
@@ -573,7 +718,13 @@ impl TokenCache {
         // stored one, once.
         for _ in 0..2 {
             match refresh(provider, &sent, extra_roots, timeout).await {
-                Ok(tokens) => return self.keep(secrets, scope, account, &tokens, now, true),
+                Ok(tokens) => {
+                    let kept = self.keep(secrets, scope, account, &tokens, now, true);
+                    if let Some(dropped) = kept.dropped {
+                        revoke_dropped(account, provider, dropped, extra_roots, timeout);
+                    }
+                    return kept.result;
+                }
                 Err(OAuthError::ReauthRequired) => {}
                 Err(e) => return Err(e),
             }
@@ -748,6 +899,59 @@ impl TokenCache {
 
     fn lock(&self) -> std::sync::MutexGuard<'_, Inner> {
         self.inner.lock().unwrap_or_else(|p| p.into_inner())
+    }
+}
+
+/// What [`TokenCache::keep`] did with a sign-in's or refresh's tokens.
+struct Kept {
+    /// The access token kept, or why nothing was.
+    result: Result<AccessToken, OAuthError>,
+    /// A new refresh token dropped because the account's removal finished
+    /// while it was asked for (#1881): still live at the provider, and
+    /// nobody else knows it. While a removal is still pending, the token is
+    /// kept in memory for the removal instead.
+    dropped: Option<zeroize::Zeroizing<String>>,
+}
+
+/// Revokes `token`, the refresh token a refresh got for an account whose
+/// removal finished meanwhile (#1881), on a thread of its own within `timeout`
+/// (RFC 7009 §2.1), as the removal revokes the stored one: the caller
+/// doesn't wait, and a refresh that outlived its caller (#1816) still
+/// revokes it. Only for a provider that publishes an endpoint. Best effort:
+/// a failure is logged as an error code only, never the token or the
+/// provider's answer.
+fn revoke_dropped(
+    account: i64,
+    provider: &OAuthProvider,
+    token: zeroize::Zeroizing<String>,
+    extra_roots: &[Vec<u8>],
+    timeout: Duration,
+) {
+    if provider.revocation_endpoint.is_none() {
+        return;
+    }
+    let provider = provider.clone();
+    let extra_roots = extra_roots.to_vec();
+    let started = std::thread::Builder::new()
+        .name("mailcrane-revoke".into())
+        .stack_size(REFRESH_STACK_SIZE)
+        .spawn(move || {
+            let Ok(runtime) = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+            else {
+                tracing::info!(account, "rotated refresh token not revoked: no runtime");
+                return;
+            };
+            match runtime.block_on(revoke(&provider, &token, &extra_roots, timeout)) {
+                Ok(()) => tracing::info!(account, "rotated refresh token revoked"),
+                // The variant only: `OAuthError` never carries a token or
+                // server text.
+                Err(e) => tracing::info!(account, error = ?e, "rotated refresh token not revoked"),
+            }
+        });
+    if started.is_err() {
+        tracing::info!(account, "rotated refresh token not revoked: no thread");
     }
 }
 
