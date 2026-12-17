@@ -170,14 +170,12 @@ pub(crate) async fn complete_with(
     redirect_url: String,
     extra_roots: Vec<Vec<u8>>,
 ) -> Result<String, OAuthFailure> {
+    // Holds the code: wiped when dropped (#2239). The buffer uniffi lifted
+    // it from is #2398's.
+    let redirect_url = zeroize::Zeroizing::new(redirect_url);
     crate::worker::on_worker_thread(move || async move {
-        let state = url::Url::parse(&redirect_url)
-            .ok()
-            .and_then(|u| {
-                u.query_pairs()
-                    .find(|(k, _)| k == "state")
-                    .map(|(_, v)| v.into_owned())
-            })
+        // Wipes the decoded code it walks past (#2239 review).
+        let state = mailcrane_core::oauth::redirect_state(&redirect_url)
             .ok_or(OAuthFailure::StateMismatch)?;
         // Taken out, so a replayed redirect finds nothing.
         let pending = sessions()

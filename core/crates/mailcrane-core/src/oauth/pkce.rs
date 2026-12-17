@@ -3,14 +3,16 @@
 
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use base64::Engine;
+use zeroize::Zeroizing;
 
 use super::OAuthError;
 
 /// A code verifier (RFC 7636 §4.1): 43 characters from 32 random bytes of
 /// the operating system's generator, base64url without padding. Held in
-/// memory only; `Debug` never shows it.
+/// memory only; `Debug` never shows it. Its bytes are overwritten when it,
+/// or any clone of it, is dropped (#2239), as tokens are (#521).
 #[derive(Clone, PartialEq, Eq)]
-pub struct CodeVerifier(String);
+pub struct CodeVerifier(Zeroizing<String>);
 
 impl std::fmt::Debug for CodeVerifier {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -21,12 +23,13 @@ impl std::fmt::Debug for CodeVerifier {
 impl CodeVerifier {
     /// A fresh verifier from the OS random generator.
     pub fn random() -> Result<Self, OAuthError> {
-        Ok(Self(random_token()?))
+        random_token().map(Self)
     }
 
-    /// Wraps a known verifier (tests and the RFC's example).
+    /// Wraps a known verifier (tests and the RFC's example). Takes
+    /// ownership: a copy the caller kept elsewhere isn't wiped.
     pub fn from_string(value: String) -> Self {
-        Self(value)
+        Self(Zeroizing::new(value))
     }
 
     pub fn as_str(&self) -> &str {
@@ -48,11 +51,13 @@ pub fn challenge_s256(verifier: &str) -> String {
 }
 
 /// 32 random bytes from the OS, base64url without padding: 43 URL-safe
-/// characters. Used for verifiers and for `state`.
-pub(crate) fn random_token() -> Result<String, OAuthError> {
-    let mut bytes = [0u8; 32];
-    getrandom::fill(&mut bytes).map_err(|_| OAuthError::Random)?;
-    Ok(URL_SAFE_NO_PAD.encode(bytes))
+/// characters. Used for verifiers and for `state`; the random bytes and the
+/// encoding are wiped when dropped (#2239), so making a verifier leaves
+/// no copy behind. The token request that sends it does: #2398.
+pub(crate) fn random_token() -> Result<Zeroizing<String>, OAuthError> {
+    let mut bytes = Zeroizing::new([0u8; 32]);
+    getrandom::fill(bytes.as_mut()).map_err(|_| OAuthError::Random)?;
+    Ok(Zeroizing::new(URL_SAFE_NO_PAD.encode(bytes.as_ref())))
 }
 
 #[cfg(test)]

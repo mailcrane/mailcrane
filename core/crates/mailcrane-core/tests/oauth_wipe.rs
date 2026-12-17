@@ -1,0 +1,352 @@
+//! #2239: a PKCE code verifier (RFC 7636 §4.1) is a secret until its code is
+//! exchanged, so its bytes are overwritten before its memory is freed: the
+//! verifier itself, each clone of it, and the `PendingAuth` that holds one.
+//!
+//! The oracle is a spy allocator that copies each block as it is freed:
+//! after a drop, no freed block may still hold the verifier. Safe code can't
+//! look at memory as it is freed, so the spy is this file's only `unsafe`,
+//! test-only, in its own test binary. Copying a block can read its spare
+//! capacity, which may never have been written; the copy is only searched
+//! for the verifier's bytes, never trusted for anything else.
+
+#![allow(clippy::expect_used)] // test helpers may panic
+
+use std::alloc::{GlobalAlloc, Layout, System};
+use std::cell::{Cell, UnsafeCell};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::Mutex;
+
+use mailcrane_core::oauth::pkce::{challenge_s256, CodeVerifier};
+use std::future::Future;
+use std::task::{Context, Poll, Waker};
+use std::time::Duration;
+
+use mailcrane_core::oauth::{begin, complete, redirect_state, OAuthError, OAuthProvider};
+
+/// Freed blocks kept per drop, and the bytes kept of each: the longest
+/// verifier the RFC allows is 128 characters, and a redirect or a URL
+/// holding a code or a verifier runs to a few hundred; a freed block is
+/// seen whole up to 1 KiB.
+const SLOTS: usize = 4096;
+const KEEP: usize = 1024;
+
+struct Spy;
+
+struct Log(UnsafeCell<[[u8; KEEP]; SLOTS]>);
+// Each slot is written by the one `dealloc` that reserved it with `NEXT`,
+// and read only once the spy is off and the test holds `SERIAL`.
+unsafe impl Sync for Log {}
+
+static LOG: Log = Log(UnsafeCell::new([[0; KEEP]; SLOTS]));
+#[allow(clippy::declare_interior_mutable_const)]
+const NONE: AtomicUsize = AtomicUsize::new(0);
+static LENS: [AtomicUsize; SLOTS] = [NONE; SLOTS];
+static NEXT: AtomicUsize = AtomicUsize::new(0);
+thread_local! {
+    // Only the thread inside `freed_while` is watched: tests run in
+    // parallel, and another test's frees (its own copies of a code) must
+    // not land in this one's log.
+    static ARMED: Cell<bool> = const { Cell::new(false) };
+}
+static SERIAL: Mutex<()> = Mutex::new(());
+
+unsafe impl GlobalAlloc for Spy {
+    unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
+        System.alloc(layout)
+    }
+
+    unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
+        if ARMED.try_with(Cell::get).unwrap_or(false) {
+            let slot = NEXT.fetch_add(1, Ordering::SeqCst);
+            if slot < SLOTS {
+                let n = layout.size().min(KEEP);
+                let dst = LOG.0.get().cast::<u8>().add(slot * KEEP);
+                std::ptr::copy_nonoverlapping(ptr, dst, n);
+                LENS[slot].store(n, Ordering::SeqCst);
+            }
+        }
+        System.dealloc(ptr, layout)
+    }
+}
+
+#[global_allocator]
+static SPY: Spy = Spy;
+
+/// Runs `f` and returns what it returned with a copy of every block freed
+/// while it ran. (`realloc` is the default one, which frees through
+/// `dealloc`, so a buffer left behind by a growing string is seen too.)
+fn freed_while<R>(f: impl FnOnce() -> R) -> (R, Vec<Vec<u8>>) {
+    let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    NEXT.store(0, Ordering::SeqCst);
+    ARMED.set(true);
+    let out = f();
+    ARMED.set(false);
+    let count = NEXT.load(Ordering::SeqCst);
+    assert!(
+        count <= SLOTS,
+        "{count} blocks freed: the log keeps {SLOTS}"
+    );
+    let log = LOG.0.get().cast::<u8>().cast_const();
+    let blocks = (0..count)
+        .map(|slot| {
+            let n = LENS[slot].load(Ordering::SeqCst);
+            // SAFETY: the spy is off, so no `dealloc` writes the log now.
+            unsafe { std::slice::from_raw_parts(log.add(slot * KEEP), n) }.to_vec()
+        })
+        .collect();
+    (out, blocks)
+}
+
+fn holds(block: &[u8], secret: &[u8]) -> bool {
+    !secret.is_empty() && block.windows(secret.len()).any(|w| w == secret)
+}
+
+/// 43 characters, the length `CodeVerifier::random` gives.
+const VERIFIER: &str = "wipe-me-0123456789-abcdefghijklmnopqrstuvwx";
+
+fn assert_wiped(blocks: &[Vec<u8>], secret: &str) {
+    assert!(
+        !blocks.iter().any(|b| holds(b, secret.as_bytes())),
+        "a freed block still holds the verifier"
+    );
+    // The spy saw the verifier's own buffer go: one block its size, zeroed.
+    assert!(
+        blocks
+            .iter()
+            .any(|b| b.len() == secret.len() && b.iter().all(|&x| x == 0)),
+        "no zeroed block of {} bytes was freed",
+        secret.len()
+    );
+}
+
+#[test]
+fn a_dropped_verifier_is_wiped() {
+    assert_eq!(VERIFIER.len(), 43);
+    let verifier = CodeVerifier::from_string(VERIFIER.to_owned());
+    let ((), freed) = freed_while(|| drop(verifier));
+    assert_wiped(&freed, VERIFIER);
+}
+
+#[test]
+fn a_dropped_clone_is_wiped() {
+    // The clone goes first, then the original; then the other way round.
+    for clone_first in [true, false] {
+        let original = CodeVerifier::from_string(VERIFIER.to_owned());
+        let clone = original.clone();
+        let (first, second) = if clone_first {
+            (clone, original)
+        } else {
+            (original, clone)
+        };
+        let ((), freed) = freed_while(|| drop(first));
+        assert_wiped(&freed, VERIFIER);
+        let ((), freed) = freed_while(|| drop(second));
+        assert_wiped(&freed, VERIFIER);
+    }
+}
+
+#[test]
+fn the_longest_and_the_empty_verifier_are_wiped() {
+    // RFC 7636 §4.1 allows up to 128 characters.
+    let longest = "a-b_c.d~".repeat(16);
+    assert_eq!(longest.len(), 128);
+    let verifier = CodeVerifier::from_string(longest.clone());
+    let ((), freed) = freed_while(|| drop(verifier));
+    assert_wiped(&freed, &longest);
+    // Nothing to wipe, and nothing goes wrong.
+    let ((), _) = freed_while(|| drop(CodeVerifier::from_string(String::new())));
+}
+
+fn provider() -> OAuthProvider {
+    OAuthProvider {
+        id: "test".into(),
+        authorization_endpoint: url::Url::parse("https://auth.example.org/authorize").expect("url"),
+        token_endpoint: url::Url::parse("https://auth.example.org/token").expect("url"),
+        client_id: "client-1".into(),
+        scopes: vec!["mail".into()],
+        redirect_uri: "app.mailcrane:/oauth2redirect".into(),
+        extra_auth_params: vec![],
+        revocation_endpoint: None,
+    }
+}
+
+/// Whether a freed block starts with a verifier whose S256 challenge is
+/// `challenge`: the test never sees a random verifier, only its challenge.
+fn holds_verifier_for(block: &[u8], challenge: &str) -> bool {
+    block.windows(43).any(|w| {
+        std::str::from_utf8(w).is_ok_and(|s| {
+            s.chars()
+                .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
+                && challenge_s256(s) == challenge
+        })
+    })
+}
+
+#[test]
+fn a_sign_in_wipes_its_verifier_from_start_to_drop() {
+    // Every block freed from `begin` to the drop of its `PendingAuth`: the
+    // random bytes' encoding, the verifier, and the pending sign-in itself.
+    // The FFI's pending sign-ins (and those that time out of it) are
+    // dropped the same way.
+    let (challenge, freed) = freed_while(|| {
+        let (request, pending) = begin(&provider(), Some("ana@example.org")).expect("begin");
+        let challenge = request
+            .url
+            .query_pairs()
+            .find(|(k, _)| k == "code_challenge")
+            .map(|(_, v)| v.into_owned())
+            .expect("challenge");
+        drop(request);
+        drop(pending);
+        challenge
+    });
+    assert_eq!(challenge.len(), 43);
+    assert!(
+        !freed.iter().any(|b| holds_verifier_for(b, &challenge)),
+        "a freed block still holds the sign-in's verifier"
+    );
+}
+
+#[test]
+fn reading_a_redirect_wipes_the_decoded_code() {
+    // Google's codes hold a percent-escape (`4%2F0A…`), Microsoft's don't
+    // (`M.C507_…`); a `+` decodes to a space. Neither the parsed URL nor
+    // the decoded code, nor any prefix of it left by a growing buffer, may
+    // be freed unwiped (#2239 review).
+    for (code, escaped) in [
+        (
+            "4/secret-code-0123456789-abcdefghijkl",
+            "4%2Fsecret-code-0123456789-abcdefghijkl",
+        ),
+        (
+            "M.C507_BAY.2.U.secret-0123456789",
+            "M.C507_BAY.2.U.secret-0123456789",
+        ),
+        ("plus secret code 0123456789", "plus+secret+code+0123456789"),
+    ] {
+        for redirect in [
+            format!("app.mailcrane:/oauth2redirect?code={escaped}&state=s-1"),
+            format!("app.mailcrane:/oauth2redirect?state=s-1&code={escaped}"),
+        ] {
+            let (state, freed) = freed_while(|| redirect_state(&redirect));
+            assert_eq!(state.as_deref(), Some("s-1"));
+            assert_code_wiped(&freed, code, escaped, &redirect);
+        }
+    }
+}
+
+#[test]
+fn a_redirect_that_needs_escaping_is_read_without_leaving_the_code() {
+    // `Url::parse` grows its buffer to escape a space or a non-ASCII
+    // character, freeing what it has copied so far unwiped: only the part
+    // before the query, which holds no code, may be handed to it.
+    for redirect in [
+        "app.mailcrane:/oauth2redirect?code=4/secret-code-0123456789 abcd&state=s-1",
+        "app.mailcrane:/oauth2redirect?code=4/secret-code-0123456789\u{e9}&state=s-1",
+        "app.mailcrane:/oauth2redirect?code=4/secret-code-0123456789&error_description=a b&state=s-1",
+    ] {
+        let (state, freed) = freed_while(|| redirect_state(redirect));
+        assert_eq!(state.as_deref(), Some("s-1"), "{redirect}");
+        assert_code_wiped(&freed, "4/secret-code-0123456789", "4/secret-code-0123456789", redirect);
+    }
+}
+
+/// No freed block holds the code, as sent or decoded, or its first 12
+/// bytes (what an outgrown decoding buffer would hold).
+fn assert_code_wiped(freed: &[Vec<u8>], code: &str, escaped: &str, what: &str) {
+    for secret in [code, escaped, &code[..12], &escaped[..12]] {
+        assert!(
+            !freed.iter().any(|b| holds(b, secret.as_bytes())),
+            "a freed block still holds {secret:?}: {what}"
+        );
+    }
+}
+
+#[test]
+fn completing_a_sign_in_wipes_the_code_it_read() {
+    // A redirect carrying both a code and an error ends in `Denied` before
+    // anything is sent, after the code has been read: what `complete` frees
+    // is only its own parsing.
+    let (request, pending) = begin(&provider(), None).expect("begin");
+    let state = request
+        .url
+        .query_pairs()
+        .find(|(k, _)| k == "state")
+        .map(|(_, v)| v.into_owned())
+        .expect("state");
+    let escaped = "4%2Fsecret-code-0123456789-abcdefghijkl";
+    let redirect =
+        format!("app.mailcrane:/oauth2redirect?code={escaped}&error=access_denied&state={state}");
+    let (outcome, freed) = freed_while(|| {
+        let future = std::pin::pin!(complete(&pending, &redirect, &[], Duration::from_secs(1)));
+        match future.poll(&mut Context::from_waker(Waker::noop())) {
+            Poll::Ready(outcome) => outcome.map(drop),
+            Poll::Pending => panic!("complete waited on something"),
+        }
+    });
+    assert!(matches!(outcome, Err(OAuthError::Denied)), "{outcome:?}");
+    assert_code_wiped(
+        &freed,
+        "4/secret-code-0123456789-abcdefghijkl",
+        escaped,
+        &redirect,
+    );
+}
+
+#[test]
+fn a_redirect_with_whitespace_at_its_ends_or_tabs_within_still_matches() {
+    // The URL Standard's parser trims C0 controls and spaces at the ends
+    // and drops tabs and newlines anywhere; a pasted or shared redirect
+    // may carry them.
+    for redirect in [
+        "app.mailcrane:/oauth2redirect?code=abc&state=s-1\n",
+        " app.mailcrane:/oauth2redirect?code=abc&state=s-1 ",
+        "app.mailcrane:/oauth2redirect?code=abc&st\tate=s-\r\n1",
+        "app.mailcrane:/oauth2redirect?code=abc&state=s%\n2D1",
+        "app.mailcrane:/oauth2redirect?code=abc&state=s%2\tD1",
+    ] {
+        assert_eq!(
+            redirect_state(redirect).as_deref(),
+            Some("s-1"),
+            "{redirect:?}"
+        );
+    }
+}
+
+#[test]
+fn a_denial_whose_description_holds_any_character_is_still_a_denial() {
+    // RFC 3986 lets `'` stand unescaped in a query; a browser may hand on
+    // a space or non-ASCII as typed. None of them is a forged redirect.
+    let (request, pending) = begin(&provider(), None).expect("begin");
+    let state = request
+        .url
+        .query_pairs()
+        .find(|(k, _)| k == "state")
+        .map(|(_, v)| v.into_owned())
+        .expect("state");
+    for description in [
+        "user+didn't+consent",
+        "a|b^{c}`d\\e",
+        "not now",
+        "pas d\u{e9}j\u{e0}",
+    ] {
+        let redirect = format!(
+            "app.mailcrane:/oauth2redirect?error=access_denied&error_description={description}&state={state}"
+        );
+        assert_eq!(
+            redirect_state(&redirect).as_deref(),
+            Some(state.as_str()),
+            "{redirect}"
+        );
+        let future = std::pin::pin!(complete(&pending, &redirect, &[], Duration::from_secs(1)));
+        match future.poll(&mut Context::from_waker(Waker::noop())) {
+            Poll::Ready(outcome) => {
+                assert!(
+                    matches!(outcome, Err(OAuthError::Denied)),
+                    "{redirect}: {outcome:?}"
+                );
+            }
+            Poll::Pending => panic!("complete waited on something"),
+        }
+    }
+}
