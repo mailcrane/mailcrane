@@ -21,6 +21,8 @@ that isn't a positive integer is ignored). Tests are taken in order while their 
 (test-times.d/<name>.json; 60 s when there is none) still fit; the rest are listed in one line, "prepush: not run
 here (over the <n> s budget), CI runs them: <names>", which is a notice, not a failure. The tests run through
 run-fleet-tests.ps1 -Only, so each has the CI runner's own process, -TimeoutSeconds limit and job-object cleanup.
+The budget decides what starts, from recorded seconds; the runner's own hard deadline is twice it, so a slow
+machine running recorded 290 s as 350 s isn't failed for being slow, while a hang still ends at its limit.
 
 Exit code: 0 (nothing selected, all that ran passed), 1 when a test that ran failed or timed out (its own
 output is printed above).
@@ -29,7 +31,8 @@ Not a heavy job: nothing is built and no heavy.ps1 slot is taken. Names reach th
 names of the shape <name>.test.ps1 or test-<name>.ps1 (letters, digits, dot, underscore, hyphen) that exist in
 -Dir are run.
 
-For the tests: -Dir is the folder of scripts and tests (default this script's folder).
+For the tests: -Dir is the folder of scripts and tests (default this script's folder). Without -Files the changed
+list comes from git and names are matched as scripts/fleet/<name>, so -Dir is meant to be the repository's folder.
 
 .EXAMPLE
 scripts/fleet/prepush-fleet-tests.ps1 -Base origin/main -Files scripts/fleet/heavy.ps1
@@ -122,7 +125,7 @@ if ($run.Count -eq 0) { exit 0 }
 
 Write-Host "prepush: fleet tests for the changed scripts: $($run -join ', ')"
 $runner = Join-Path $PSScriptRoot 'run-fleet-tests.ps1'
-& (Get-Process -Id $PID).Path -NoProfile -ExecutionPolicy Bypass -File $runner -Dir $Dir -Only ($run -join ',') -TimeoutSeconds $TimeoutSeconds -DeadlineSeconds $DeadlineSeconds
+& (Get-Process -Id $PID).Path -NoProfile -ExecutionPolicy Bypass -File $runner -Dir $Dir -Only ($run -join ',') -TimeoutSeconds $TimeoutSeconds -DeadlineSeconds (2 * $DeadlineSeconds)
 if ($LASTEXITCODE -ne 0) {
     Write-Host "prepush: a fleet test failed (output above); CI's fleet job would fail the same way."
     exit 1
