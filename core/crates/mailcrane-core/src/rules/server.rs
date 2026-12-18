@@ -620,17 +620,34 @@ async fn talk(
 /// without control characters, everything the core calls invisible
 /// ([`mailcrane_mime::is_invisible`], the one shared list, #2486: zero-width
 /// characters, variation selectors, tag characters, blank letters and the
-/// bidi controls) or the line and paragraph separators U+2028/2029.
+/// bidi controls) or the line and paragraph separators U+2028/2029. A
+/// joiner or selector a word or an emoji needs stays, by the rule
+/// [`crate::folder_admin::joiner_in_word`] keeps (#2489 review), as in a
+/// Persian `می‌خواهم` or `👩‍💻`; one the 64-character cut left at the end,
+/// joining nothing, is taken off. Only the first 256 characters are read,
+/// plus one to judge the joiner at the last place.
 fn clean_name(name: &str) -> String {
-    name.chars()
-        .filter(|&c| {
+    const MAX: usize = 64;
+    const WINDOW: usize = MAX * 4;
+    let chars: Vec<char> = name.chars().take(WINDOW + 1).collect();
+    let mut out: String = chars
+        .iter()
+        .take(WINDOW)
+        .enumerate()
+        .filter(|&(i, &c)| {
             !c.is_control()
-                && !mailcrane_mime::is_invisible(c)
                 && c != '\u{2028}'
                 && c != '\u{2029}'
+                && (!mailcrane_mime::is_invisible(c)
+                    || crate::folder_admin::joiner_in_word(&chars, i))
         })
-        .take(64)
-        .collect()
+        .map(|(_, &c)| c)
+        .take(MAX)
+        .collect();
+    while out.ends_with(['\u{200C}', '\u{200D}']) {
+        out.pop();
+    }
+    out
 }
 
 fn record_failure(

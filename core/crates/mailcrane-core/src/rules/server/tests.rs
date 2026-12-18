@@ -1272,3 +1272,22 @@ fn a_script_name_drops_every_invisible_class() {
         "Urlaub Zoe\u{301} 休暇 חופשה"
     );
 }
+
+/// #2489 review: a joiner a word or an emoji needs stays in a script name,
+/// as the changelog for #2486 says; one the cut leaves at the end goes.
+#[test]
+fn a_script_name_keeps_a_needed_joiner() {
+    let persian = "\u{645}\u{6CC}\u{200C}\u{62E}\u{648}\u{627}\u{647}\u{645}";
+    assert_eq!(clean_name(persian), persian);
+    let emoji = "\u{1F469}\u{200D}\u{1F4BB} rules";
+    assert_eq!(clean_name(emoji), emoji);
+    // Between ASCII letters the same joiners only hide.
+    assert_eq!(clean_name("Vaca\u{200C}tion\u{200D}"), "Vacation");
+    // The cut at 64 characters lands right after a ZWNJ: it joins nothing
+    // that shows, so it's taken off.
+    let cut = format!("{}\u{645}\u{200C}\u{62E}", "\u{6CC}".repeat(62));
+    assert_eq!(clean_name(&cut), format!("{}\u{645}", "\u{6CC}".repeat(62)));
+    // A very long name is read only so far, and gives 64 characters.
+    let long = "x".repeat(10_000_000);
+    assert_eq!(clean_name(&long), "x".repeat(64));
+}

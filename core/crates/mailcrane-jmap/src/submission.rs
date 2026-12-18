@@ -159,14 +159,24 @@ fn clean_signature(v: Option<&Value>) -> String {
 }
 
 /// [`clean_text`] when `single_line`, else [`clean_signature`].
+///
+/// Only the first `max * 4` characters are read (#2489 review): a server
+/// string can be as long as a whole response, and copying all of it into a
+/// `Vec<char>` costs four bytes a character. That leaves room for three
+/// dropped characters to each kept one. One more is read past that window
+/// and only looked at, so a joiner at its last place is judged by the
+/// character after it, as [`needed_joiner`] needs.
 fn clean(v: Option<&Value>, max: usize, single_line: bool) -> String {
+    let window = max.saturating_mul(4);
     let chars: Vec<char> = v
         .and_then(Value::as_str)
         .unwrap_or_default()
         .chars()
+        .take(window.saturating_add(1))
         .collect();
     let mut out: String = chars
         .iter()
+        .take(window)
         .enumerate()
         .filter(|&(i, &c)| {
             let separator = c == '\u{2028}' || c == '\u{2029}';
@@ -724,6 +734,42 @@ mod tests {
                 "{bad}"
             );
         }
+    }
+
+    /// #2489 review: a server string far longer than the cap is read only
+    /// up to four times the cap, and still gives the cap's worth of its
+    /// start.
+    #[test]
+    fn a_huge_string_is_read_only_to_a_bound() {
+        let long = json!("ab\u{200B}c".repeat(MAX_SIGNATURE_CHARS * 2));
+        let out = clean_signature(Some(&long));
+        assert_eq!(out.chars().count(), MAX_SIGNATURE_CHARS);
+        assert_eq!(
+            out,
+            "abc"
+                .repeat(MAX_SIGNATURE_CHARS)
+                .chars()
+                .take(MAX_SIGNATURE_CHARS)
+                .collect::<String>()
+        );
+        // Past four times the cap nothing is read: text after that many
+        // dropped characters never shows.
+        let hidden = json!(format!("{}visible", "\u{200B}".repeat(4 * MAX_NAME_CHARS)));
+        assert_eq!(clean_text(Some(&hidden), MAX_NAME_CHARS), "");
+        let shown = json!(format!(
+            "{}visible",
+            "\u{200B}".repeat(4 * MAX_NAME_CHARS - 7)
+        ));
+        assert_eq!(clean_text(Some(&shown), MAX_NAME_CHARS), "visible");
+        // A joiner a word needs inside the bound stays.
+        let word = json!(format!(
+            "{}\u{645}\u{6CC}\u{200C}\u{62E}",
+            "\u{200B}".repeat(100)
+        ));
+        assert_eq!(
+            clean_text(Some(&word), MAX_NAME_CHARS),
+            "\u{645}\u{6CC}\u{200C}\u{62E}"
+        );
     }
 
     #[test]
