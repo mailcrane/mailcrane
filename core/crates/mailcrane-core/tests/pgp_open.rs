@@ -8,7 +8,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 
 use mailcrane_core::pgp::{
     self, open_protected, Binding, CannotDecrypt, Content, ContentKind, Coverage, CryptoStatus,
-    Encryption, Opened, PublicKey, Recipients, Secrets, Signature,
+    Encryption, Opened, PublicKey, Recipients, Scheme, Secrets, Signature,
 };
 use mailcrane_core::secret_at_rest::{KeyState, KeyWrap, WrapError, WrapPolicy, Wrapped};
 use mailcrane_mime::protected::{self, Protection};
@@ -69,10 +69,13 @@ fn valid_on_file() -> Signature {
 }
 
 fn status(encryption: Encryption, signature: Signature, coverage: Coverage) -> CryptoStatus {
+    // Every OpenPGP status says so, with no S/MIME detail (#667, path table).
     CryptoStatus {
         encryption,
         signature,
         coverage,
+        scheme: Scheme::OpenPgp,
+        smime: None,
     }
 }
 

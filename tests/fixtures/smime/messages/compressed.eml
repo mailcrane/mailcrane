@@ -1,0 +1,13 @@
+To: alice@example.org
+From: bob@example.org
+Subject: Fixture compressed
+MIME-Version: 1.0
+Content-Disposition: attachment; filename="smime.p7z"
+Content-Type: application/pkcs7-mime; smime-type=compressed-data; name="smime.p7z"
+Content-Transfer-Encoding: base64
+
+MIGZBgsqhkiG9w0BCRABCaCBiTCBhgIBADANBgsqhkiG9w0BCRADCDByBgkqhkiG
+9w0BBwGgZQRjeJwFwUsKgCAUBdC54B7eBrRpFI0iqEGj2oDENQN/6Ats950zp8iI
+rM4vYyBG4y5788SRLmdKBU8vW9VLIcUK7xPZkgKxA6GZkD10Kjcd3b7tCwXUam6Q
+fRq/BVVL8QNWDSDK
+

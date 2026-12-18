@@ -2,7 +2,8 @@
 //!
 //! [`parse_content_info`] says what kind of CMS content a message holds and exposes what #667
 //! needs to pick keys and certificates: signer and recipient identifiers, algorithm OIDs, and the
-//! certificates a signed message carries. It never verifies a signature or decrypts anything.
+//! certificates a signed message carries. It never verifies a signature or decrypts anything:
+//! `cms_signed` and `cms_enveloped` do (#667), with the field readers shared from here.
 
 use cms::content_info::ContentInfo;
 use cms::enveloped_data::{KeyAgreeRecipientIdentifier, RecipientIdentifier, RecipientInfo};
@@ -18,17 +19,20 @@ use crate::{
     oid_string, MAX_ATTRIBUTES, MAX_CERTS_PER_MESSAGE, MAX_CMS_BYTES, MAX_RECIPIENTS, MAX_SIGNERS,
 };
 
-const ID_DATA: ObjectIdentifier = ObjectIdentifier::new_unwrap("1.2.840.113549.1.7.1");
-const ID_SIGNED_DATA: ObjectIdentifier = ObjectIdentifier::new_unwrap("1.2.840.113549.1.7.2");
-const ID_ENVELOPED_DATA: ObjectIdentifier = ObjectIdentifier::new_unwrap("1.2.840.113549.1.7.3");
+pub(crate) const ID_DATA: ObjectIdentifier = ObjectIdentifier::new_unwrap("1.2.840.113549.1.7.1");
+pub(crate) const ID_SIGNED_DATA: ObjectIdentifier =
+    ObjectIdentifier::new_unwrap("1.2.840.113549.1.7.2");
+pub(crate) const ID_ENVELOPED_DATA: ObjectIdentifier =
+    ObjectIdentifier::new_unwrap("1.2.840.113549.1.7.3");
 /// id-ct-authEnvelopedData (RFC 5083 §1).
-const ID_AUTH_ENVELOPED_DATA: ObjectIdentifier =
+pub(crate) const ID_AUTH_ENVELOPED_DATA: ObjectIdentifier =
     ObjectIdentifier::new_unwrap("1.2.840.113549.1.9.16.1.23");
 /// id-ct-compressedData (RFC 3274 §1.1).
-const ID_COMPRESSED_DATA: ObjectIdentifier =
+pub(crate) const ID_COMPRESSED_DATA: ObjectIdentifier =
     ObjectIdentifier::new_unwrap("1.2.840.113549.1.9.16.1.9");
 /// smimeCapabilities (RFC 8551 §2.5.2).
-const SMIME_CAPABILITIES: ObjectIdentifier = ObjectIdentifier::new_unwrap("1.2.840.113549.1.9.15");
+pub(crate) const SMIME_CAPABILITIES: ObjectIdentifier =
+    ObjectIdentifier::new_unwrap("1.2.840.113549.1.9.15");
 
 /// Why a CMS message was refused. Never carries input bytes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Error)]
@@ -146,7 +150,7 @@ pub enum CmsContent {
     Signed(SignedSummary),
     /// enveloped-data.
     Enveloped(EnvelopedSummary),
-    /// authEnveloped-data (RFC 5083); recognised by OID only in this release.
+    /// authEnveloped-data (RFC 5083); classified by OID only ([`crate::decrypt`] reads it).
     AuthEnveloped,
     /// compressed-data (RFC 3274).
     Compressed,
@@ -177,7 +181,19 @@ pub fn parse_content_info(input: &[u8]) -> Result<CmsContent, CmsError> {
     })
 }
 
-fn identifier_from_issuer_serial(
+/// Whether `input` is a ContentInfo whose contentType is signed-data (RFC 5652 §5). Only the
+/// type is read: the signed-data itself isn't parsed or held to [`parse_content_info`]'s limits.
+pub fn is_signed_data(input: &[u8]) -> bool {
+    if input.len() > MAX_CMS_BYTES {
+        return false;
+    }
+    ber::to_der(input, &ber::Limits::new(MAX_CMS_BYTES))
+        .ok()
+        .and_then(|der| ContentInfo::from_der(&der).ok())
+        .is_some_and(|info| info.content_type == ID_SIGNED_DATA)
+}
+
+pub(crate) fn identifier_from_issuer_serial(
     issuer: &x509_cert::name::Name,
     serial: &x509_cert::serial_number::SerialNumber,
 ) -> Result<CmsIdentifier, CmsError> {
@@ -187,17 +203,17 @@ fn identifier_from_issuer_serial(
     })
 }
 
-const CONTEXT_0: Tag = Tag::ContextSpecific {
+pub(crate) const CONTEXT_0: Tag = Tag::ContextSpecific {
     constructed: true,
     number: TagNumber::N0,
 };
-const CONTEXT_1: Tag = Tag::ContextSpecific {
+pub(crate) const CONTEXT_1: Tag = Tag::ContextSpecific {
     constructed: true,
     number: TagNumber::N1,
 };
 
 /// The members of a constructed element, as they come: not sorted, duplicates kept.
-fn members(element: &Any) -> Result<Vec<Any>, CmsError> {
+pub(crate) fn members(element: &Any) -> Result<Vec<Any>, CmsError> {
     let mut reader = SliceReader::new(element.value()).map_err(|_| CmsError::Malformed)?;
     let mut out = Vec::new();
     while !reader.is_finished() {
@@ -285,7 +301,7 @@ fn signed(content: &[u8]) -> Result<SignedSummary, CmsError> {
 /// Decodes one SignerInfo, after checking on the raw element that its attribute sets
 /// (signedAttrs `[0]`, unsignedAttrs `[1]`) and each attribute's values, which `cms` sorts,
 /// stay within [`MAX_ATTRIBUTES`].
-fn signer_info(raw: &Any) -> Result<SignerInfo, CmsError> {
+pub(crate) fn signer_info(raw: &Any) -> Result<SignerInfo, CmsError> {
     for field in members(raw)? {
         if field.tag() != CONTEXT_0 && field.tag() != CONTEXT_1 {
             continue;
@@ -310,7 +326,7 @@ fn signer_info(raw: &Any) -> Result<SignerInfo, CmsError> {
 /// CertificateSet`) as the bytes the message carries, not as `x509-cert` would re-encode them:
 /// a certificate's signature covers its exact encoding. Only the `certificate` choice (a plain
 /// SEQUENCE) is kept; the other choices are context-tagged (RFC 5652 §10.2.2).
-fn certificate_bytes(set: &Any) -> Result<Vec<Vec<u8>>, CmsError> {
+pub(crate) fn certificate_bytes(set: &Any) -> Result<Vec<Vec<u8>>, CmsError> {
     let mut reader = SliceReader::new(set.value()).map_err(|_| CmsError::Malformed)?;
     let mut certificates = Vec::new();
     while !reader.is_finished() {

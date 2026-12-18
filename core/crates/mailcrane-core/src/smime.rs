@@ -14,6 +14,8 @@ pub use mailcrane_smime::pkcs12::Pkcs12Error;
 pub use mailcrane_smime::{CertError, CertInfo, KeyOpsError, SmimeKeyOps, SmimeKeyStore};
 pub use mailcrane_store::{SmimeCertRow, SmimeCertSource};
 
+pub mod open;
+
 use std::sync::{Mutex, MutexGuard, PoisonError};
 
 use mailcrane_smime::pkcs12::{self, Pkcs12Contents};

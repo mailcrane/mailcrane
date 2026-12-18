@@ -1,0 +1,21 @@
+To: alice@example.org
+From: bob@example.org
+Subject: Fixture auth-enveloped-gcm
+MIME-Version: 1.0
+Content-Disposition: attachment; filename="smime.p7m"
+Content-Type: application/pkcs7-mime; smime-type=authEnveloped-data; name="smime.p7m"
+Content-Transfer-Encoding: base64
+
+MIICGQYLKoZIhvcNAQkQARegggIIMIICBAIBADGCAVYwggFSAgEAMDowMzEUMBIG
+A1UECgwLRXhhbXBsZSBPcmcxGzAZBgNVBAMMEkV4YW1wbGUgTWVzc2FnZSBDQQID
+ChHOMA0GCSqGSIb3DQEBAQUABIIBAHtvUU+moLyBoghyiuPAiSRU3MM/dPehA+gK
+JdeqDT1UBkMMvc9nUeziyWwZqrTxEm70eQyjT/ORWenmi/zywC5KA3hplYdJAme6
+Aqz+940/L5YqlmyKHCnW16IyNFkdumTADS8Xe2U+5LSnm6HZ8qctnwVgZmZohGq9
+zLDpNkLFfLeaeLvaC+0JeFPHWQHh1VyQ8vdO3J4dAhs/WHbvUKwuZPD5DRpXTxzv
+3gAVJAbquRKLkhmJWhuk41dyk447T94Pv9XP4QV5VAnUOd0u0kCW0/qe1NZDjGRK
+FgI7gKVq+6B3sOdDvet91A297CVzmbZR+U/TMVxDva96rBlZWhQwgZIGCSqGSIb3
+DQEHATAeBglghkgBZQMEAQYwEQQMCj5JyTC/UlVKreuwAgEQgGX0DQNS8eRFdwzL
+ruWHffpmMCjZ9tccXjo9tZ+xWMZ1WEh/e7kqq7+6RpaISjWuQg2uSYWYmlczqHzE
+Yzk5DoqBMsxIFWDttLwD0UHa2nOOEn3FZhfCU0gr+9uZ17riypUmN1OvCQQQ9Nv9
+M0M+kX7Zuwlfrdw9Iw==
+

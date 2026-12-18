@@ -1,0 +1,21 @@
+To: alice@example.org
+From: bob@example.org
+Subject: Fixture enveloped-aes128
+MIME-Version: 1.0
+Content-Disposition: attachment; filename="smime.p7m"
+Content-Type: application/pkcs7-mime; smime-type=enveloped-data; name="smime.p7m"
+Content-Transfer-Encoding: base64
+
+MIICDwYJKoZIhvcNAQcDoIICADCCAfwCAQAxggFWMIIBUgIBADA6MDMxFDASBgNV
+BAoMC0V4YW1wbGUgT3JnMRswGQYDVQQDDBJFeGFtcGxlIE1lc3NhZ2UgQ0ECAwoR
+zjANBgkqhkiG9w0BAQEFAASCAQB0JzyBDxWnQLeHCATx/ff3V+ZRSIqM4hZOAR5h
+PdqakCQSSt0Ebav6JIy785vf/1KXDd/z0JBJ7/g0JH7MitT5p5nEHCV0aiv/6RKX
+NfCTBGZqg8IZBnZc8ixOGqN38g37+V1EviYLde6Zl6XDgxnLhfSP0TkxtPTcI44y
+WMuwM/5TdIWhuo+ekv3NHGGYBzSLwkX/u4izhiB8dt5hP/7CUYOf4jCzwUdsHiSD
+50cMaXwk+3MOP3vCl7HHnwSDxgCzC1YJzmfaR6tXKk5W8SyqGlloy403+Wm4kB/1
+LBe8q8gTA2Fe3jGmJrGGWbAHLRnVYf5hSqRGIekACyRT7KsCMIGcBgkqhkiG9w0B
+BwEwHQYJYIZIAWUDBAECBBB3Th31CoR0T+fWs4ZzNVgugHCHvvvJiCtyBD+x8WMw
+Dw1gc2WVBfe1MJZR4OOagLyTeV1ognqKh47Z02Xscz//FLrV6gyX45kCvarVWRH+
+gS1E4SCdgtE3u7e1CU3ZhAdQoDtIMlm/ZbHGK1Zpge+zKqocvataNMbzh7QB7ztW
+dmEe
+

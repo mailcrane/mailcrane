@@ -182,7 +182,7 @@ fn copy_identity(store: &Store, account: AccountId, raw: &[u8]) -> Option<Compos
     })
 }
 
-pub(crate) use crate::sync::is_encrypted;
+pub(crate) use crate::sync::is_pgp_encrypted;
 
 /// What an encrypted message decrypts to with the user's own keys, or
 /// `None` when it can't be decrypted (see [`DraftError::Locked`]). It stays
@@ -222,7 +222,7 @@ fn fields_from_server(
 }
 
 fn fields_from_copy(store: &Store, kw: Option<&dyn KeyWrap>, raw: &[u8]) -> Option<DraftFields> {
-    if !is_encrypted(raw) {
+    if !is_pgp_encrypted(raw) {
         return Some(fields_of(raw));
     }
     let content = decrypted(store, kw?, raw)?;
@@ -320,7 +320,7 @@ fn open_draft_with(
     // Another device's encrypted copy: the upload left it on the server, as it
     // couldn't decrypt it there (see `upload_one`). It opens as a conflict
     // copy, so its edits aren't hidden behind the local draft.
-    let foreign_copy = other_copy && raw.as_deref().is_some_and(is_encrypted);
+    let foreign_copy = other_copy && raw.as_deref().is_some_and(is_pgp_encrypted);
     if let Some(existing) = existing.filter(|_| !foreign_copy) {
         return Ok(existing.id);
     }
