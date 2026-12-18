@@ -177,3 +177,14 @@ internal fun shownChunkCount(
     }
     return count
 }
+
+/** Where each of [chunks] starts in the text they were cut from. */
+internal fun chunkStarts(chunks: List<String>): IntArray {
+    val starts = IntArray(chunks.size)
+    var at = 0
+    for ((i, chunk) in chunks.withIndex()) {
+        starts[i] = at
+        at += chunk.length
+    }
+    return starts
+}

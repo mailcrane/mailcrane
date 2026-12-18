@@ -1155,6 +1155,10 @@ private fun PlainBody(
         return
     }
     val directions = remember(chunks) { continuedDirections(chunks) }
+    // Links are found in the whole text once and each piece takes its slice, so a link a cut runs through is
+    // tappable in both pieces and opens the whole URL, not the half in one piece.
+    val annotatedText = remember(text, links, linkColor) { plainAnnotated(text, links, linkColor, onOpenLink) }
+    val starts = remember(chunks) { chunkStarts(chunks) }
     // A huge body shows PLAIN_SHOWN_CHARS at a time, so its first frame stays bounded; keyed by length so another
     // body doesn't inherit this one's count, and saved so a rotation keeps it.
     var shownChars by rememberSaveable(text.length) { mutableIntStateOf(PLAIN_SHOWN_CHARS) }
@@ -1165,10 +1169,9 @@ private fun PlainBody(
             Column(Modifier.fillMaxWidth().padding(16.dp).testTag(tag)) {
                 for (i in 0 until count) {
                     key(i) {
-                        val chunk = chunks[i]
                         val annotated =
-                            remember(chunk, links, linkColor) {
-                                plainAnnotated(chunk, links, linkColor, onOpenLink)
+                            remember(annotatedText, i) {
+                                annotatedText.subSequence(starts[i], starts[i] + chunks[i].length)
                             }
                         val direction =
                             when (directions[i]) {

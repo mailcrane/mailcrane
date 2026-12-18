@@ -8,6 +8,7 @@ import androidx.compose.ui.test.onNodeWithTag
 import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performClick
 import androidx.compose.ui.test.performScrollTo
+import androidx.compose.ui.text.LinkAnnotation
 import androidx.compose.ui.text.TextLayoutResult
 import androidx.compose.ui.text.style.ResolvedTextDirection.Ltr
 import androidx.compose.ui.text.style.ResolvedTextDirection.Rtl
@@ -174,5 +175,19 @@ class PlainBodyLongLineTest {
         val emptyLine = piece.getLineBottom(last) - piece.getLineTop(last)
         // Its height is the Text's less the empty line its trailing break adds.
         assertEquals(piece.size.height - emptyLine, drawn.toFloat(), 1f)
+    }
+
+    @Test
+    fun aLinkACutRunsThroughOpensTheWholeUrlFromEitherPiece() {
+        val url = "https://example.org/" + "segment/".repeat(400)
+        show("See $url")
+        val first = layout("message-plain-0").layoutInput.text
+        val second = layout("message-plain-1").layoutInput.text
+        assertTrue(second.text.isNotEmpty() && url.endsWith(second.text))
+        // Both halves are one link to the whole URL, not two links to its halves.
+        val firstLinks = first.getLinkAnnotations(0, first.length).map { (it.item as LinkAnnotation.Clickable).tag }
+        val secondLinks = second.getLinkAnnotations(0, second.length).map { (it.item as LinkAnnotation.Clickable).tag }
+        assertEquals(listOf(url), firstLinks)
+        assertEquals(listOf(url), secondLinks)
     }
 }
