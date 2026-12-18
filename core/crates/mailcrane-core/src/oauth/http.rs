@@ -128,10 +128,11 @@ pub(crate) async fn post_form(
 /// own isn't, and the app cannot reach it: hyper's read buffer, which holds
 /// the reply's head and body as they came; rustls' buffers, which hold each
 /// TLS record of the reply decrypted; the kernel's socket buffers; and
-/// serde_json's scratch buffer, which would hold a token string only if it
-/// had a JSON escape, which tokens don't (`flow::token_request`). hyper's and
-/// rustls' buffers are freed, unwiped, when the connection is dropped at the
-/// end of this function.
+/// serde_json's scratch buffer, which holds a token string only if it has a
+/// JSON escape other than `\/` (`flow::token_request`). hyper's and rustls'
+/// buffers are freed, unwiped, when the connection task is dropped: it is
+/// aborted when this function returns or is cancelled by `post_form`'s
+/// timeout ([`AbortOnDrop`]), and the runtime drops it soon after.
 async fn post_inner(
     url: &url::Url,
     body: zeroize::Zeroizing<Vec<u8>>,
@@ -165,7 +166,7 @@ async fn post_inner(
         .handshake(TokioIo::new(tls))
         .await
         .map_err(|_| OAuthError::Network)?;
-    let driver = tokio::spawn(conn);
+    let _driver = AbortOnDrop(tokio::spawn(conn));
     let mut target = url.path().to_owned();
     if let Some(q) = url.query() {
         target.push('?');
@@ -189,12 +190,20 @@ async fn post_inner(
         .await
         .map_err(|_| OAuthError::Network)?;
     let status = response.status().as_u16();
-    let body = read_body(response.into_body()).await;
-    driver.abort();
-    Ok(Reply {
-        status,
-        body: body?,
-    })
+    let body = read_body(response.into_body()).await?;
+    Ok(Reply { status, body })
+}
+
+/// Aborts the connection task when dropped: on every return from
+/// [`post_inner`], an error or `post_form`'s timeout included, so a stalled
+/// connection never outlives the request with a reply's bytes in its
+/// buffers (#2415 review). Dropping a bare `JoinHandle` would only detach it.
+struct AbortOnDrop<T>(tokio::task::JoinHandle<T>);
+
+impl<T> Drop for AbortOnDrop<T> {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
 }
 
 /// Reads the reply's body into one buffer that is wiped when dropped

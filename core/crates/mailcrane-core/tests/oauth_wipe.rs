@@ -716,6 +716,76 @@ fn a_reply_with_a_length_or_chunked_leaves_no_token() {
     }
 }
 
+/// Tokens with a `/`, which some encoders write as `\/` (Google's refresh
+/// tokens start with `1//`).
+const SLASH_ACCESS: &str = "ya29.raw/access/2415/0123456789abcdefghijkl";
+const SLASH_REFRESH: &str = "1//raw-refresh-2415/qrstuvwxyz9876543210";
+
+#[test]
+fn a_token_with_an_escaped_slash_is_decoded_without_leaving_it() {
+    use mailcrane_testkit::RawReply;
+    let endpoint = Endpoint::start();
+    let escape = |t: &str| t.replace('/', "\\/");
+    let body = format!(
+        r#"{{"access_token":"{}","token_type":"Bearer","refresh_token":"{}"}}"#,
+        escape(SLASH_ACCESS),
+        escape(SLASH_REFRESH)
+    );
+    let bytes = body.as_bytes();
+    let (head, tail) = bytes.split_at(bytes.len() / 2);
+    for (what, reply) in [
+        ("content-length", RawReply::with_length(200, bytes)),
+        ("two chunks", RawReply::chunked(200, &[head, tail])),
+    ] {
+        let (outcome, freed) = refreshed_by_raw(&endpoint, reply, T);
+        let (access, refresh) = outcome.unwrap_or_else(|e| panic!("{what}: {e:?}"));
+        assert_eq!(access.as_str(), SLASH_ACCESS, "{what}");
+        assert_eq!(
+            refresh.as_deref().map(String::as_str),
+            Some(SLASH_REFRESH),
+            "{what}"
+        );
+        for secret in [SLASH_ACCESS, SLASH_REFRESH] {
+            assert_none_holds(&freed, secret.as_bytes(), &format!("{secret} ({what})"));
+            assert_none_holds(
+                &freed,
+                escape(secret).as_bytes(),
+                &format!("escaped {secret} ({what})"),
+            );
+        }
+    }
+}
+
+#[test]
+fn a_whole_reply_followed_by_more_is_refused_and_wiped() {
+    use mailcrane_testkit::RawReply;
+    let endpoint = Endpoint::start();
+    let body = format!("{}<!-- cache -->", raw_tokens_body());
+    let bytes = body.as_bytes();
+    let (head, tail) = bytes.split_at(bytes.len() / 2);
+    for (what, reply) in [
+        ("content-length", RawReply::with_length(200, bytes)),
+        ("two chunks", RawReply::chunked(200, &[head, tail])),
+    ] {
+        let (outcome, freed) = refreshed_by_raw(&endpoint, reply, T);
+        assert_eq!(outcome.err(), Some(OAuthError::Malformed), "{what}");
+        assert_none_holds(
+            &freed,
+            RAW_ACCESS.as_bytes(),
+            &format!("access token ({what})"),
+        );
+        assert_none_holds(
+            &freed,
+            RAW_REFRESH.as_bytes(),
+            &format!("refresh token ({what})"),
+        );
+    }
+    // Whitespace after the value is allowed (RFC 8259 §2).
+    let body = format!("{} \r\n\t", raw_tokens_body());
+    let (outcome, _) = refreshed_by_raw(&endpoint, RawReply::with_length(200, body.as_bytes()), T);
+    assert!(outcome.is_ok(), "{outcome:?}");
+}
+
 /// 32 bytes no other block could hold by chance.
 const MARKER: &str = "marker-2415-ABCDEFGHIJKLMNOPQRS-";
 
