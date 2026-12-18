@@ -401,10 +401,9 @@ async fn a_sign_in_saved_for_a_kept_account_revokes_nothing() {
 
 /// #2393 review: a removal that failed and couldn't tell whether the row is
 /// still there leaves the tombstone with nothing pending, but didn't finish:
-/// the account may still be there. A sign-in saved then is held as while a
-/// removal is pending, never revoked: Google revokes the whole grant for any
-/// of its refresh tokens. A later removal that finds the row gone takes it
-/// to revoke.
+/// the account and its stored token may still be there. A sign-in saved
+/// then is dropped, never revoked: Google revokes the whole grant for any
+/// of its refresh tokens, which would kill the account's stored one too.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_sign_in_saved_after_an_unsettled_removal_revokes_nothing() {
     let server = FakeTokenEndpoint::start().await.expect("server");
@@ -427,22 +426,10 @@ async fn a_sign_in_saved_after_an_unsettled_removal_revokes_nothing() {
     tokio::time::sleep(Duration::from_millis(500)).await;
     assert!(server.revoked().is_empty(), "nothing revoked");
     assert_eq!(server.live_refresh_tokens(), server.issued_refresh_tokens());
-    // Held for the account if its row is there, across a restart too.
-    assert_eq!(stored(&secrets, 5), tokens.refresh_token.clone());
-    let held = tokens.refresh_token.clone().expect("refresh token");
-    assert_eq!(
-        cache.unsaved_refresh_token(DB, 5).map(|s| s.expose().to_vec()),
-        Some(held.clone().into_bytes())
-    );
-    // A removal that then finds the row gone finishes it, and takes the
-    // held one to revoke; a sign-in saved after that is revoked itself.
+    // A removal that then finds the row gone finished it: a sign-in saved
+    // after that is revoked again.
     cache.remove_account(DB, 5);
-    let taken: Vec<Vec<u8>> = cache
-        .removal_found_row_gone(DB, 5, None)
-        .iter()
-        .map(|s| s.expose().to_vec())
-        .collect();
-    assert_eq!(taken, [held.into_bytes()]);
+    assert!(cache.removal_found_row_gone(DB, 5, None).is_empty());
     let late = sign_in(&server).await;
     assert_eq!(
         cache
