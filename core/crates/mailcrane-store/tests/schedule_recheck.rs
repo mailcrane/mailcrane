@@ -151,10 +151,11 @@ fn an_old_database_gets_the_columns_with_their_defaults() -> R {
          ALTER TABLE outbox_deleted DROP COLUMN receipt;
          ALTER TABLE accounts DROP COLUMN schedule_recheck_at;
          ALTER TABLE accounts DROP COLUMN schedule_recheck_failures;
+         DROP TABLE smime_cert_addresses; DROP TABLE smime_certs;
          PRAGMA user_version = 58;",
     )?;
     let store = Store::open(&path)?;
-    assert_eq!(store.schema_version()?, 66);
+    assert_eq!(store.schema_version()?, 67);
     assert_eq!(store.schedule_recheck(a)?, (None, 0));
     assert_eq!(store.note_schedule_recheck(a, NOW)?, Some(NOW + 300));
     Ok(())
@@ -203,6 +204,7 @@ fn an_upgrade_keeps_the_quick_look_for_a_failed_hand_over() -> R {
          ALTER TABLE outbox_deleted DROP COLUMN receipt;
          ALTER TABLE accounts DROP COLUMN schedule_recheck_at;
          ALTER TABLE accounts DROP COLUMN schedule_recheck_failures;
+         DROP TABLE smime_cert_addresses; DROP TABLE smime_certs;
          PRAGMA user_version = 58;",
     )?;
     let before = wall_clock();

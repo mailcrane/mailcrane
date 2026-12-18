@@ -792,6 +792,7 @@ fn migration_0045_keeps_existing_snoozes_and_notices() -> R {
              ALTER TABLE snoozes DROP COLUMN sender;
              ALTER TABLE snooze_notices DROP COLUMN destination_folder_id;
              ALTER TABLE accounts DROP COLUMN jmap_bearer;
+             DROP TABLE smime_cert_addresses; DROP TABLE smime_certs;
              PRAGMA user_version = 44;",
         )?;
     }
@@ -1096,6 +1097,7 @@ fn at_v55(path: &std::path::Path, rows: &str) -> Result<(), rusqlite::Error> {
          ALTER TABLE accounts DROP COLUMN schedule_recheck_failures;
          ALTER TABLE drafts DROP COLUMN forward_excluded;
          {rows}
+         DROP TABLE smime_cert_addresses; DROP TABLE smime_certs;
          PRAGMA user_version = 55;"
     ))
 }
@@ -1155,7 +1157,7 @@ fn migration_0056_keeps_every_notice_and_starts_new_ids_after_1000() -> R {
     let before = notice_rows(&path)?;
     assert_eq!(before.len(), 2);
     let store = Store::open(&path)?;
-    assert_eq!(store.schema_version()?, 66);
+    assert_eq!(store.schema_version()?, 67);
     assert_eq!(notice_rows(&path)?, before, "every row kept, with its id");
     let index: i64 = rusqlite::Connection::open(&path)?.query_row(
         "SELECT count(*) FROM sqlite_master \

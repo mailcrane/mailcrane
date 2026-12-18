@@ -21,6 +21,7 @@ mod search;
 mod server_rules;
 mod settings;
 mod sign_in;
+mod smime;
 mod snooze;
 mod threads;
 mod trusted_images;
@@ -58,6 +59,10 @@ pub use settings::{
     MAX_SIGNATURE_BYTES,
 };
 pub use sign_in::{SignInEpoch, SignInMethod, SignInNeeded, SignInScope};
+pub use smime::{
+    SmimeCertRow, SmimeCertSource, MAX_SMIME_CAPABILITIES_BYTES, MAX_SMIME_CERT_ADDRESSES,
+    MAX_SMIME_CERT_DER_BYTES, MAX_SMIME_PEER_CERTS,
+};
 pub use snooze::{
     DueSnooze, KeywordedMessage, NewSnooze, Snooze, SnoozeId, SnoozeNotice, SnoozeSeen,
     SnoozeState, Snoozing, SNOOZE_RECHECK_SECS,

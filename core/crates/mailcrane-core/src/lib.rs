@@ -30,6 +30,7 @@ pub mod sasl;
 pub mod search;
 pub mod secret_at_rest;
 pub mod secrets;
+pub mod smime;
 pub mod snooze;
 pub mod sync;
 pub mod threading;
