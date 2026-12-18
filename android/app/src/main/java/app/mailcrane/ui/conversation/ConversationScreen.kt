@@ -194,6 +194,16 @@ class ConversationViewModel
          */
         val loadFailed: StateFlow<Boolean> = _loadFailed.asStateFlow()
 
+        private val _readThisVisit = MutableStateFlow(false)
+
+        /**
+         * [messages] come from a read made during this visit (#1846). The view model outlives a close, so a reopened
+         * conversation's first frame still holds the list of the visit before; only a read made since may close the
+         * screen as empty or be reported as shown. Cleared at [close], before the next visit's first frame, and set
+         * by a read started after it.
+         */
+        val readThisVisit: StateFlow<Boolean> = _readThisVisit.asStateFlow()
+
         /**
          * One-off messages from swipes and failed reads, as string resources, held until shown (#1149). Before init:
          * a failing first read sends a notice (#781).
@@ -221,7 +231,8 @@ class ConversationViewModel
         // Set when the screen really closed (#815): what completes after that goes to the list.
         private var closed = false
 
-        // Counts the closes (#2006): a delete started before one belongs to a screen that is gone, even when the
+        // Counts the closes, so each visit has its number (#2006, #1846): a delete started before one belongs to a
+        // screen that is gone, and a read started before one never counts for the visit after it, even when the
         // conversation was opened again (which resets [closed]) before the core answered.
         private var closes = 0
 
@@ -337,6 +348,7 @@ class ConversationViewModel
         fun close() {
             closed = true
             closes++
+            _readThisVisit.value = false
             // The question goes with the screen: it never pops up at a later open (#1383, as #1088 in the reader).
             cancelDeleteForGood()
             val left = _undo.value
@@ -718,6 +730,7 @@ class ConversationViewModel
          * shown stay, the failure is said, and the next change reads again.
          */
         private suspend fun load() {
+            val at = closes
             try {
                 val read = core.listThreadMessages(threadId, originFolderId)
                 // Before the messages, so the screen never shows them with nothing expanded (#1383).
@@ -733,6 +746,8 @@ class ConversationViewModel
                 // A follow matters while the original's row is listed; once a read drops it, nothing can swipe it.
                 follows.keys.retainAll(read.mapTo(HashSet()) { it.id })
                 _messages.value = read
+                // After the messages, so a frame never sees this visit's flag with the last visit's list.
+                if (at == closes && !closed) _readThisVisit.value = true
                 _loadFailed.value = false
             } catch (e: SyncFailure) {
                 // Said once per run of failures, not once per read while a sync keeps the database busy, so the
@@ -806,17 +821,19 @@ fun ConversationScreen(
     val messages by viewModel.messages.collectAsStateWithLifecycle()
     val list = messages
     val undo by viewModel.undo.collectAsStateWithLifecycle()
+    // Whether [list] was read during this visit: a reopen's first frame still holds the last visit's (#1846).
+    val current by viewModel.readThisVisit.collectAsStateWithLifecycle()
     // A conversation that became empty (all moved away) closes, once its swipes are done; an Undo still on
-    // offer goes to the list rather than being lost with the screen (#571).
-    LaunchedEffect(list, undo.inFlight) {
-        if (list != null && list.isEmpty() && undo.inFlight == 0) {
+    // offer goes to the list rather than being lost with the screen (#571). Only by a read of this visit (#1846).
+    LaunchedEffect(list, current, undo.inFlight) {
+        if (current && list != null && list.isEmpty() && undo.inFlight == 0) {
             NavLog.event("conversation $threadId closes: empty after its swipes")
             viewModel.close()
             onBack()
         }
     }
     val shown by rememberUpdatedState(onShownMessages)
-    LaunchedEffect(list) { list?.let { messages -> shown(messages.map { it.id }) } }
+    LaunchedEffect(list, current) { if (current) list?.let { messages -> shown(messages.map { it.id }) } }
     val snackbar = remember { SnackbarHostState() }
     val resources = LocalResources.current
     // Held until shown, and shown again by the next screen if a rotation cuts one short (#1149).
