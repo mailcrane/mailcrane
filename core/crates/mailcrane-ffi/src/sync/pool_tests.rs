@@ -268,13 +268,17 @@ fn a_search_with_no_answer_keeps_the_connection() {
     assert_eq!(logins(&runtime, &imap), logged_in);
 }
 
-/// Tries `call` again while it fails with `Busy` (a starved CI runner can
-/// keep the shared database file busy past the store's 5 s timeout, #2503):
-/// at most [`BUSY_TRIES`] times, with a pause. Any other failure, or the last
-/// `Busy`, is returned as it is.
+/// How often [`retry_busy`] tries a call, and the pause between tries.
 const BUSY_TRIES: u32 = 12;
 const BUSY_PAUSE: Duration = Duration::from_millis(500);
 
+/// Tries `call` again while it fails with `Busy` (a starved CI runner can
+/// keep the shared database file busy past the store's 5 s timeout, #2503):
+/// at most [`BUSY_TRIES`] times, with a pause. Any other failure, or the last
+/// `Busy`, is returned as it is. Every retry is printed (seen with
+/// `--nocapture`), so a `Busy` that turns frequent stays visible. The calls
+/// it wraps (a sync, a search, opening a message) are safe to repeat: each
+/// is a whole job that a user's retry would run again.
 fn retry_busy<T>(
     pause: Duration,
     mut call: impl FnMut() -> Result<T, SyncFailure>,
@@ -286,6 +290,7 @@ fn retry_busy<T>(
                 kind: SyncErrorKind::Busy,
             }) if tries < BUSY_TRIES => {
                 tries += 1;
+                eprintln!("busy, try {tries} of {BUSY_TRIES}");
                 std::thread::sleep(pause);
             }
             other => return other,
@@ -387,7 +392,8 @@ fn opens_searches_and_syncs_together_leak_no_connections() {
     assert_eq!(engine.pool.opened(account), 1);
     // A sync that failed `Busy` and was tried again may have connected too,
     // so its tries bound the count from above; the rounds that finished,
-    // from below. An unbalanced connection still falls outside (#2503).
+    // from below. A leak on a retried sync is not seen, only one beyond the
+    // tries (#2503).
     let accepted = imap.connections_accepted();
     let (done, tried) = (
         syncs.load(Ordering::SeqCst),
