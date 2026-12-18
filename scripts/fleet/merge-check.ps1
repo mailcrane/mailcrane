@@ -24,6 +24,11 @@ B_new..head` is printed for review (one line per commit: `=` the same, `!` chang
 added); it never decides. Needs git 2.40 or later (`--merge-base`). -Rebase is accepted and does nothing:
 the rebase rule is tried by itself.
 
+With a conflict (a merge or a rebase) git still writes a tree, with the conflict markers in the conflicted
+files: EDITED names every file that differs from that tree, conflicted or not, so a hand edit in another file
+is not hidden (#1587). A merge or rebase with a conflict is always EDITED, even when the commit holds the written
+tree as it is. A file named for it is left out of REVERTS unless main changed it too (the edit may undo main's work).
+
 Rule 36: it prints `git diff --stat <main>...<head>`, and flags REVERTS when the PR's net change touches
 a file that none of the PR's own commits (non-merge commits on the head and not on main) changed. Such a
 file can only differ through a merge resolved by hand or a stale branch, which may undo work on main.
@@ -135,6 +140,8 @@ $short = { param($s) $s.Substring(0, 7) }
 $verdict = 'UNEDITED'
 $why = @()
 $rangeDiff = @()
+$handEdited = @()   # the files named for a conflicted merge or rebase: REVERTS leaves these out unless main changed them (#1587)
+$mainTouched = @()  # the files main changed in the merges and the rebase walked: a hand edit there may undo main's work
 $onto = ''
 $kind = if ($headSha -eq $reviewed) { 'none' } elseif (Test-Ancestor $reviewed $headSha) { 'merge' } else { 'rebase' }
 
@@ -182,12 +189,20 @@ if ($kind -eq 'rebase') {
     $mtExit = $LASTEXITCODE
     if ($mtExit -ne 0 -and $mtExit -ne 1) { Exit-Error "git merge-tree failed (exit $mtExit) replaying $(& $short $reviewed) onto $(& $short $bNew)" }
     $conflict = ($mtExit -eq 1)
+    $mainTouched += @(Get-Lines (Invoke-Git @('diff', '--name-only', $bOld, $bNew)))
     $expectedTree = if ($expected.Count -gt 0) { "$($expected[0])".Trim() } else { '' }
     $actualTree = Get-First (Invoke-Git @('rev-parse', "$headSha^{tree}"))
     if ($conflict) {
         $verdict = 'EDITED'
-        $conflicted = @($expected | Select-Object -Skip 1 | Where-Object { $_ } | Sort-Object -Unique)
-        $why += "rebase: replaying $(& $short $reviewed) onto $(& $short $bNew) has conflicts, resolved by hand in: $($conflicted -join ', ')"
+        $conflicted = @($expected | Select-Object -Skip 1 | Where-Object { $_ } | Sort-Object -Unique -CaseSensitive)
+        # merge-tree writes a tree on a conflict too (markers in the conflicted files): every file that differs
+        # from it is a hand edit, conflicted or not (#1587).
+        $files = @(if ($expectedTree) { Get-Lines (Invoke-Git @('diff', '--name-only', $expectedTree, $headSha)) })
+        $named = @($files + $conflicted | Sort-Object -Unique -CaseSensitive)
+        $handEdited += $named
+        $extra = @($named | Where-Object { $conflicted -cnotcontains $_ })
+        $more = if ($extra.Count -gt 0) { " (conflicted: $($conflicted -join ', '))" } else { '' }
+        $why += "rebase: replaying $(& $short $reviewed) onto $(& $short $bNew) has conflicts, resolved by hand in: $($named -join ', ')$more"
     } elseif (-not $expectedTree -or $expectedTree -ne $actualTree) {
         $verdict = 'EDITED'
         $files = if ($expectedTree) { @(Get-Lines (Invoke-Git @('diff', '--name-only', $expectedTree, $headSha))) } else { @() }
@@ -218,20 +233,29 @@ while ($cur -ne $reviewed) {
         $why += "merge $(& $short $cur)'s first parent $(& $short $mine) doesn't lead back to $(& $short $reviewed)"
         break
     }
-    # merge-tree exits 1 on a conflict; then no unedited merge exists, so it was resolved by hand.
-    $expectedTree = Get-First (Invoke-Git @('merge-tree', '--write-tree', $mine, $theirs))
+    # merge-tree exits 1 on a conflict, but still writes a tree (markers in the conflicted files) and lists the
+    # conflicted files after it. No unedited merge exists then, so it was resolved by hand: every file that
+    # differs from the written tree is named, not only the conflicted ones (#1587).
+    $mt = if ($RepoDir) { @('-C', $RepoDir) } else { @() }
+    $mtOut = @(& git @mt merge-tree --write-tree --name-only --no-messages $mine $theirs 2>$null)
+    $mtExit = $LASTEXITCODE
+    $expectedTree = if (($mtExit -eq 0 -or $mtExit -eq 1) -and $mtOut.Count -gt 0) { "$($mtOut[0])".Trim() } else { '' }
+    $conflicted = @(if ($mtExit -eq 1) { $mtOut | Select-Object -Skip 1 | Where-Object { $_ } | Sort-Object -Unique -CaseSensitive })
     $actualTree = Get-First (Invoke-Git @('rev-parse', "$cur^{tree}"))
-    if (-not $expectedTree -or $expectedTree -ne $actualTree) {
+    # A conflict is EDITED even when the commit holds merge-tree's tree as written (markers and all): someone
+    # has to look at it (#1587).
+    if (-not $expectedTree -or $expectedTree -ne $actualTree -or $mtExit -eq 1) {
         $verdict = 'EDITED'
-        $files = if ($expectedTree) { @(Get-Lines (Invoke-Git @('diff', '--name-only', $expectedTree, $cur))) } else { @() }
-        if ($expectedTree) {
+        $mbase = Get-First (Invoke-Git @('merge-base', $mine, $theirs))
+        if ($mbase) { $mainTouched += @(Get-Lines (Invoke-Git @('diff', '--name-only', $mbase, $theirs))) }
+        $files = @(if ($expectedTree) { Get-Lines (Invoke-Git @('diff', '--name-only', $expectedTree, $cur)) })
+        if ($mtExit -ne 1) {
             $note = "hand-edited files: $($files -join ', ')"
         } else {
-            # On a conflict merge-tree exits 1 and prints the tree, then the conflicted files.
-            $mt = if ($RepoDir) { @('-C', $RepoDir) } else { @() }
-            $conflicted = @(& git @mt merge-tree --write-tree --name-only --no-messages $mine $theirs 2>$null |
-                    Select-Object -Skip 1 | Where-Object { $_ } | Sort-Object -Unique)
-            $note = "the merge had conflicts, resolved by hand in: $($conflicted -join ', ')"
+            $named = @($files + $conflicted | Sort-Object -Unique -CaseSensitive)
+            $handEdited += $named
+            $more = if (@($named | Where-Object { $conflicted -cnotcontains $_ }).Count -gt 0) { " (conflicted: $($conflicted -join ', '))" } else { '' }
+            $note = "the merge had conflicts, resolved by hand in: $($named -join ', ')$more"
         }
         $why += "merge $(& $short $cur) differs from an unedited merge of $(& $short $mine) and $(& $short $theirs); $note"
         break
@@ -245,7 +269,8 @@ if (-not $baseSha) { Exit-Error "$Main and the head share no history" }
 $stat = @(Get-Lines (Invoke-Git @('diff', '--stat', "$baseSha...$headSha")))
 $net = @(Get-Lines (Invoke-Git @('diff', '--name-only', $baseSha, $headSha)))
 $own = @(Get-Lines (Invoke-Git @('log', '--no-merges', '--format=', '--name-only', $headSha, "^$mainSha")) | Sort-Object -Unique)
-$reverts = @($net | Where-Object { $_ -and ($own -notcontains $_) })
+# Case-sensitive, like the dedupe above. A hand-edited file stays here when main changed it: the edit may undo main's work.
+$reverts = @($net | Where-Object { $_ -and ($own -cnotcontains $_) -and (($handEdited -cnotcontains $_) -or ($mainTouched -ccontains $_)) })
 
 $ok = ($verdict -eq 'UNEDITED' -and $reverts.Count -eq 0)
 if ($Json) {
