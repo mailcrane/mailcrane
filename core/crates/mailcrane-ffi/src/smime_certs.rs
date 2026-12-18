@@ -472,6 +472,45 @@ pub(crate) mod tests {
             .all(|c| !c.has_key));
     }
 
+    /// #2452: an invalidated key keeps its entry. It lists without a key (so the screen offers
+    /// Remove), a second import keeps it rather than overwriting what it can't use, and once
+    /// removed the same file imports a working key again.
+    #[test]
+    fn an_invalidated_key_lists_without_a_key_and_is_replaced_only_after_removal() {
+        let s = setup();
+        let a = s
+            .store
+            .insert_account(&new_account("alice@example.org"))
+            .unwrap();
+        let fpr = import(&s, a, "alice-pbes2-aes.p12").unwrap().fingerprint;
+        let alias = smime::key_alias(a, &fpr);
+        s.fake.invalidate(&alias);
+        let listed = list_with(&s.db, &s.keys, a.0).unwrap();
+        assert_eq!(listed.len(), 1);
+        assert!(!listed[0].has_key, "an invalidated key is listed as usable");
+        // Still present for an import: the same outcome as any repeat import, no new key.
+        assert_eq!(s.keys.key_present(&alias), Ok(true));
+        let imports = |s: &Setup| {
+            s.fake
+                .calls
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|c| **c == "import_private_key")
+                .count()
+        };
+        let before = imports(&s);
+        let again = import(&s, a, "alice-pbes2-aes.p12").unwrap();
+        assert_eq!(again.fingerprint, fpr);
+        assert!(!again.has_key);
+        assert_eq!(imports(&s), before);
+        // Removed, then imported again: a working key.
+        assert_eq!(remove_with(&s.db, &s.keys, a.0, &fpr), Ok(true));
+        assert!(s.keys.aliases().unwrap().is_empty());
+        assert!(import(&s, a, "alice-pbes2-aes.p12").unwrap().has_key);
+        assert_eq!(imports(&s), before + 1);
+    }
+
     #[test]
     fn import_failures_map_to_codes_and_create_nothing() {
         let s = setup();

@@ -29,6 +29,10 @@ The PKCS #12 password is `fixture-password`, except
   - `ivan-any-eku`: anyExtendedKeyUsage, digitalSignature only.
   - `judy-server-auth`: serverAuth only (neither signs nor encrypts mail).
   - `oscar-9999`: notAfter 9999-12-31 23:59:59Z (a GeneralizedTime).
+  - `alice-renewed` (`.der` and `.p12`, no `.expected`): not from the CA but
+    self-signed, RSA-2048 with a key of its own, `alice@example.org`, valid
+    2026-06-01 to 2036-01-01: a second, newer own certificate for alice
+    (#2452).
   - `*.expected`: `openssl x509` output for each, the oracle for subject,
     issuer, serial, validity, SHA-256 fingerprint and extensions.
 - **CMS** (`cms-*.der`, from `msg.txt`): `signed-opaque` (alice, with the CA),

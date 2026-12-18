@@ -76,6 +76,24 @@ class GuardedSmimeKeys(
      */
     override fun hasKey(alias: String): Boolean = guard(KEYSTORE) { keys.contains(alias) }
 
+    /**
+     * Whether the key under [alias] can be used now (#2452): stored, and [SmimeKeyEntries.load] gives it. A key the
+     * platform has permanently invalidated keeps its alias, so [hasKey] is true for it; this is false. A store that
+     * can't answer (`UnrecoverableKeyException` without an invalidation cause, a `KeyStoreException`) throws
+     * `Failed`, never answers false.
+     *
+     * Cost: one `KeyStore.getKey` per call, and no signature. The core asks once per own certificate when it chooses
+     * a scheme or sends, and never caches the answer: a key can be invalidated between two calls.
+     */
+    override fun keyUsable(alias: String): Boolean =
+        guard(KEYSTORE) {
+            try {
+                keys.contains(alias) && keys.load(alias) != null
+            } catch (e: KeyPermanentlyInvalidatedException) {
+                false
+            }
+        }
+
     override fun hardwareBacked(alias: String): Boolean =
         try {
             guard(KEYSTORE) { keys.hardwareBacked(alias) }

@@ -60,6 +60,9 @@ class GuardedSmimeKeysTest {
         /** Thrown from [load] while set. */
         @Volatile var loadThrows: Exception? = null
 
+        /** While set, [load] throws [KeyPermanentlyInvalidatedException]; [contains] still answers (the Keystore). */
+        @Volatile var invalidated = false
+
         /** Imports running now, and whether two ever ran at once. */
         val inImport = AtomicInteger()
 
@@ -86,6 +89,7 @@ class GuardedSmimeKeysTest {
         override fun load(alias: String): PrivateKey? {
             loads.incrementAndGet()
             loadThrows?.let { throw it }
+            if (invalidated && keys.containsKey(alias)) throw KeyPermanentlyInvalidatedException()
             return keys[alias]
         }
 
@@ -293,6 +297,28 @@ class GuardedSmimeKeysTest {
     }
 
     @Test
+    fun anInvalidatedKeyIsStoredButNotUsable() {
+        import(RSA_ALIAS, SmimeKeyAlgorithm.RSA, identity(ALICE))
+        assertTrue(keys.hasKey(RSA_ALIAS))
+        assertTrue(keys.keyUsable(RSA_ALIAS))
+        fake.invalidated = true
+        assertTrue(keys.hasKey(RSA_ALIAS))
+        assertFalse(keys.keyUsable(RSA_ALIAS))
+        assertTrue(
+            failure {
+                keys.sign(RSA_ALIAS, SmimeSignatureAlgorithm.RSA_PKCS1_SHA256, ByteArray(32))
+            } is SmimeKeysException.Invalidated,
+        )
+        // Missing: false and false.
+        assertFalse(keys.hasKey(EC_ALIAS))
+        assertFalse(keys.keyUsable(EC_ALIAS))
+        // A store that can't answer is an error, not "unusable".
+        fake.invalidated = false
+        fake.loadThrows = UnrecoverableKeyException("secret text")
+        assertEquals(GuardedSmimeKeys.KEYSTORE, reason { keys.keyUsable(RSA_ALIAS) })
+    }
+
+    @Test
     fun keyTransportRecoversTheContentKey() {
         val alice = identity(ALICE)
         import(RSA_ALIAS, SmimeKeyAlgorithm.RSA, alice)
@@ -458,6 +484,7 @@ class GuardedSmimeKeysTest {
         )
         assertTrue(pkcs8.all { it == 0.toByte() })
         assertEquals(GuardedSmimeKeys.MAIN_THREAD, reason { main.hasKey(RSA_ALIAS) })
+        assertEquals(GuardedSmimeKeys.MAIN_THREAD, reason { main.keyUsable(RSA_ALIAS) })
         assertEquals(
             SmimeChainStatus.FAILED,
             main.validateChain(listOf(der("alice.der")), IN_2030, SmimeChainUsage.SIGNING),

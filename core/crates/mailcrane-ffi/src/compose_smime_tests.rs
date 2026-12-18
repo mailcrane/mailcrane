@@ -245,9 +245,10 @@ fn no_keys_installed_is_key_unavailable_and_nothing_is_queued() {
 
 #[test]
 fn a_keystore_that_refuses_is_key_unavailable_and_nothing_is_queued() {
+    // `Invalidated` is no key, not a keystore that refused (#2452): see
+    // `an_invalidated_key_is_no_own_key_and_never_sent_unprotected`.
     for err in [
         SmimeKeysError::AuthenticationRequired,
-        SmimeKeysError::Invalidated,
         SmimeKeysError::Failed {
             reason: "keystore".into(),
         },
@@ -442,4 +443,169 @@ fn an_unreachable_keystore_keeps_openpgp_when_a_recipient_has_no_certificate() {
         assert_eq!(chosen.scheme, Some(SecurityScheme::OpenPgp));
         assert_eq!(chosen.reason, SchemeChoiceReason::NoCommonScheme);
     }
+}
+
+/// alice's only key alias (the one `world` imported).
+fn alice_alias(w: &World) -> String {
+    let aliases = w.fake.keys.aliases().unwrap();
+    assert_eq!(aliases.len(), 1);
+    aliases[0].clone()
+}
+
+fn choose(w: &World, encrypt: bool) -> SchemeChoice {
+    choose_scheme_with(
+        &w.db,
+        &w.keys,
+        w.account.0,
+        ALICE,
+        &[OSCAR.to_owned()],
+        encrypt,
+        AutocryptRecommendation::Disable,
+        NOW,
+    )
+    .unwrap()
+}
+
+/// The SHA-256 fingerprint OpenSSL gave for a fixture certificate: the oracle for who signed.
+fn oracle_fingerprint(name: &str) -> String {
+    let text = String::from_utf8(fixture(&format!("{name}.expected"))).unwrap();
+    text.lines()
+        .find_map(|l| l.strip_prefix("sha256 Fingerprint="))
+        .unwrap()
+        .replace(':', "")
+}
+
+/// #2452: a key the platform invalidated keeps its alias, but it is no key: S/MIME isn't ready,
+/// a send is `NoOwnKey` (not `KeyUnavailable` after Send), and nothing goes out unprotected.
+#[test]
+fn an_invalidated_key_is_no_own_key_and_never_sent_unprotected() {
+    let w = world();
+    let alias = alice_alias(&w);
+    w.fake.invalidate(&alias);
+    for encrypt in [false, true] {
+        let chosen = choose(&w, encrypt);
+        assert_ne!(
+            chosen.scheme,
+            Some(SecurityScheme::Smime),
+            "encrypt {encrypt}"
+        );
+        assert_eq!(
+            chosen.reason,
+            SchemeChoiceReason::NoOwnCertificate,
+            "encrypt {encrypt}"
+        );
+    }
+    for wanted in [
+        security(true, false),
+        security(true, true),
+        security(false, true),
+    ] {
+        let mut allowed = wanted;
+        allowed.allow_unencrypted = true;
+        for asked in [wanted, allowed] {
+            assert_eq!(
+                enqueue(&w, &w.keys, &draft(&w, &[OSCAR], asked)),
+                Err(SendFailure::NoOwnKey),
+                "{asked:?}"
+            );
+        }
+    }
+    assert_eq!(queued(&w), 0);
+    assert!(
+        !w.fake.calls.lock().unwrap().contains(&"sign"),
+        "an invalidated key was tried"
+    );
+}
+
+/// #2452: a keystore that can't answer `key_usable` (`Failed`) is still `KeyUnavailable`, never
+/// "no key": the two outcomes differ.
+#[test]
+fn a_keystore_that_cannot_say_is_not_the_same_as_an_invalidated_key() {
+    let w = world();
+    let alias = alice_alias(&w);
+    let d = draft(&w, &[OSCAR], security(true, true));
+    w.fake.fail_usable_with(Some(SmimeKeysError::Failed {
+        reason: "keystore".into(),
+    }));
+    assert_eq!(enqueue(&w, &w.keys, &d), Err(SendFailure::KeyUnavailable));
+    assert_eq!(
+        choose(&w, true).reason,
+        SchemeChoiceReason::KeystoreUnavailable
+    );
+    w.fake.fail_usable_with(None);
+    w.fake.invalidate(&alias);
+    assert_eq!(enqueue(&w, &w.keys, &d), Err(SendFailure::NoOwnKey));
+    assert_eq!(
+        choose(&w, true).reason,
+        SchemeChoiceReason::NoOwnCertificate
+    );
+    assert_eq!(queued(&w), 0);
+}
+
+/// #2452: two own certificates for alice, the newer one's key invalidated. The send signs and
+/// encrypts to herself with the older one, and the message verifies against it. Mail encrypted
+/// to the invalidated key reports its key unavailable; mail encrypted to the working one opens.
+#[test]
+fn an_invalidated_newer_key_falls_back_to_the_older_certificate() {
+    let w = world();
+    let older = oracle_fingerprint("alice");
+    let newer = crate::smime_certs::import_with(
+        &w.db,
+        &w.keys,
+        w.account.0,
+        &fixture("alice-renewed.p12"),
+        PASSWORD,
+        true,
+        NOW,
+    )
+    .unwrap()
+    .fingerprint;
+    assert_ne!(newer, older);
+    let open = |raw: &[u8]| {
+        mailcrane_core::smime::open::open_stored(
+            &w.store, w.account, &w.keys, &w.keys, raw, ALICE, NOW,
+        )
+        .unwrap()
+        .expect("S/MIME")
+    };
+    let both = draft(&w, &[OSCAR], security(true, true));
+    // Both usable: the newer one is used (the store's order), and its copy opens.
+    let to_newer = raw(&w, enqueue(&w, &w.keys, &both).unwrap());
+    assert_eq!(open(&to_newer).status.encryption, Encryption::Decrypted);
+
+    w.fake
+        .invalidate(&mailcrane_core::smime::key_alias(w.account, &newer));
+    assert_eq!(
+        choose(&w, true),
+        SchemeChoice {
+            scheme: Some(SecurityScheme::Smime),
+            reason: SchemeChoiceReason::SmimeReady,
+        }
+    );
+    // Signed only, then signed and encrypted: both by the older certificate.
+    let signed = raw(
+        &w,
+        enqueue(&w, &w.keys, &draft(&w, &[OSCAR], security(true, false))).unwrap(),
+    );
+    let to_older = raw(&w, enqueue(&w, &w.keys, &both).unwrap());
+    for raw in [&signed, &to_older] {
+        let opened = open(raw);
+        assert!(
+            matches!(
+                &opened.status.signature,
+                Signature::Valid { fingerprint, .. } if *fingerprint == older
+            ),
+            "{:?}",
+            opened.status.signature
+        );
+    }
+    let opened = open(&to_older);
+    assert_eq!(opened.status.encryption, Encryption::Decrypted);
+    assert!(contains(&opened.content.expect("content").bytes, CANARY));
+    // The copy encrypted to the newer key no longer opens: its key is unavailable, as a missing
+    // one would be.
+    assert_eq!(
+        open(&to_newer).status.encryption,
+        Encryption::CannotDecrypt(mailcrane_core::pgp::CannotDecrypt::KeysUnavailable)
+    );
 }

@@ -888,8 +888,10 @@ impl SmimeKeyOps for SendKeys<'_> {
         if self.unreachable.load(Ordering::Relaxed) {
             return false;
         }
-        match self.keys.key_present(alias) {
-            Ok(present) => present,
+        // Usable, not just present (#2452): an invalidated key is no key, so an older
+        // certificate whose key works is tried, or the send is `NoOwnKey`.
+        match self.keys.key_usable(alias) {
+            Ok(usable) => usable,
             Err(_) => {
                 self.unreachable.store(true, Ordering::Relaxed);
                 false

@@ -40,3 +40,10 @@ basicConstraints = CA:FALSE
 subjectAltName = email:judy@example.org
 keyUsage = critical, digitalSignature, keyEncipherment
 extendedKeyUsage = serverAuth
+
+[alice_renewed]
+basicConstraints = CA:FALSE
+subjectAltName = email:alice@example.org
+keyUsage = critical, digitalSignature, keyEncipherment
+extendedKeyUsage = emailProtection
+subjectKeyIdentifier = hash

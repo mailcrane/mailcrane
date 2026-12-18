@@ -273,6 +273,17 @@ pub trait PlatformSmimeKeys: Send + Sync {
     /// never `false`: the core imports a key only when this is `Ok(false)`.
     fn has_key(&self, alias: String) -> Result<bool, SmimeKeysError>;
 
+    /// Whether the key under `alias` can be used now: stored, and the platform loads it (#2452).
+    /// A key the platform has permanently invalidated keeps its entry, so [`Self::has_key`] is
+    /// still true for it; this is `Ok(false)` or `Err(Invalidated)`. A missing entry is
+    /// `Ok(false)` or `Err(AliasMissing)`. A store that can't answer is an error (`Failed`),
+    /// never `Ok(false)`.
+    ///
+    /// Cost: one key load (Android's `KeyStore.getKey`) per call and no signature. The core
+    /// asks it once per own certificate when it chooses a scheme or sends, and never caches the
+    /// answer: a key can be invalidated between two calls.
+    fn key_usable(&self, alias: String) -> Result<bool, SmimeKeysError>;
+
     /// Whether the key under `alias` is inside secure hardware (`KeyInfo.isInsideSecureHardware`).
     /// A missing key or a failed lookup is `false`.
     fn hardware_backed(&self, alias: String) -> bool;
@@ -352,6 +363,20 @@ impl ForeignSmimeKeys {
         self.0.is_some()
     }
 
+    /// Whether the key under `alias` can be used now (the platform's [`PlatformSmimeKeys::key_usable`]):
+    /// `Ok(false)` for a missing or permanently invalidated key, which is no key at all for
+    /// choosing a certificate; an error for a keystore that couldn't answer (not installed,
+    /// `Failed`, `AuthenticationRequired`, `Unsupported`), which a send reports as
+    /// `KeyUnavailable` rather than "no key". Loads the key on every call (no signature), and is
+    /// never cached: a key can be invalidated between two calls.
+    pub(crate) fn key_usable(&self, alias: &str) -> Result<bool, KeyOpsError> {
+        match self.platform()?.key_usable(alias.to_owned()) {
+            Ok(usable) => Ok(usable),
+            Err(SmimeKeysError::Invalidated | SmimeKeysError::AliasMissing) => Ok(false),
+            Err(e) => Err(mapped("key_usable", e)),
+        }
+    }
+
     /// Whether the key under `alias` is in secure hardware; `false` with nothing installed.
     pub fn hardware_backed(&self, alias: &str) -> bool {
         self.0
@@ -410,8 +435,11 @@ impl SmimeKeyOps for ForeignSmimeKeys {
         Ok(key)
     }
 
+    /// A usable key, as the trait promises (#2452): the platform's `key_usable`, never its
+    /// `has_key`, so a permanently invalidated key that keeps its entry counts as missing. A
+    /// keystore that can't answer is `false` too (logged by `mapped`).
     fn has_key(&self, alias: &str) -> bool {
-        self.key_present(alias).unwrap_or(false)
+        self.key_usable(alias).unwrap_or(false)
     }
 }
 
@@ -434,6 +462,9 @@ impl SmimeKeyStore for ForeignSmimeKeys {
             .map_err(|e| mapped("import_private_key", e))
     }
 
+    /// Whether an entry is stored under `alias`, usable or not (the platform's `has_key`): an
+    /// import must never replace a key it couldn't see (#666), invalidated or not. Choosing a
+    /// key asks [`SmimeKeyOps::has_key`] instead.
     fn key_present(&self, alias: &str) -> Result<bool, KeyOpsError> {
         self.platform()?
             .has_key(alias.to_owned())
@@ -628,6 +659,11 @@ pub(crate) mod tests {
         /// Fails `delete_key` for aliases containing this.
         refuse_delete: Mutex<Option<String>>,
         bad: Mutex<Bad>,
+        /// Aliases whose key the platform has permanently invalidated: the entry stays (`has_key`
+        /// is true), `key_usable`, `sign` and `decrypt_key_transport` fail with `Invalidated`.
+        invalidated: Mutex<Vec<String>>,
+        /// Fails `key_usable` alone, every other call answering.
+        fail_usable: Mutex<Option<SmimeKeysError>>,
         pub(crate) calls: Mutex<Vec<&'static str>>,
     }
 
@@ -639,6 +675,8 @@ pub(crate) mod tests {
                 fail: Mutex::new(None),
                 refuse_delete: Mutex::new(None),
                 bad: Mutex::new(Bad::None),
+                invalidated: Mutex::new(Vec::new()),
+                fail_usable: Mutex::new(None),
                 calls: Mutex::new(Vec::new()),
             })
         }
@@ -649,6 +687,21 @@ pub(crate) mod tests {
 
         pub(crate) fn refuse_delete(&self, containing: Option<&str>) {
             *self.refuse_delete.lock().unwrap() = containing.map(str::to_owned);
+        }
+
+        /// Invalidates the key under `alias` as the platform would (a keystore reset, a restored
+        /// backup without the key material): the entry stays, the key can't be used. Deleting the
+        /// alias clears it, so the same alias can be imported again.
+        pub(crate) fn invalidate(&self, alias: &str) {
+            self.invalidated.lock().unwrap().push(alias.to_owned());
+        }
+
+        pub(crate) fn fail_usable_with(&self, err: Option<SmimeKeysError>) {
+            *self.fail_usable.lock().unwrap() = err;
+        }
+
+        fn is_invalidated(&self, alias: &str) -> bool {
+            self.invalidated.lock().unwrap().iter().any(|a| a == alias)
         }
 
         fn misbehave(&self, bad: Bad) {
@@ -691,7 +744,9 @@ pub(crate) mod tests {
                     });
                 }
             }
-            self.keys.delete_key(&alias).map_err(platform_error)
+            self.keys.delete_key(&alias).map_err(platform_error)?;
+            self.invalidated.lock().unwrap().retain(|a| *a != alias);
+            Ok(())
         }
 
         fn aliases(&self) -> Result<Vec<String>, SmimeKeysError> {
@@ -709,6 +764,17 @@ pub(crate) mod tests {
             Ok(self.keys.has_key(&alias))
         }
 
+        fn key_usable(&self, alias: String) -> Result<bool, SmimeKeysError> {
+            self.enter("key_usable")?;
+            if let Some(err) = self.fail_usable.lock().unwrap().clone() {
+                return Err(err);
+            }
+            if self.is_invalidated(&alias) {
+                return Err(SmimeKeysError::Invalidated);
+            }
+            Ok(self.keys.has_key(&alias))
+        }
+
         fn hardware_backed(&self, alias: String) -> bool {
             self.calls.lock().unwrap().push("hardware_backed");
             // The fake's "hardware" is any stored key, so the record shows the platform's answer.
@@ -722,6 +788,9 @@ pub(crate) mod tests {
             digest: Vec<u8>,
         ) -> Result<Vec<u8>, SmimeKeysError> {
             self.enter("sign")?;
+            if self.is_invalidated(&alias) {
+                return Err(SmimeKeysError::Invalidated);
+            }
             let mut signature = self
                 .keys
                 .sign(&alias, core_signature(algorithm), &digest)
@@ -741,6 +810,9 @@ pub(crate) mod tests {
             wrapped: Vec<u8>,
         ) -> Result<Vec<u8>, SmimeKeysError> {
             self.enter("decrypt_key_transport")?;
+            if self.is_invalidated(&alias) {
+                return Err(SmimeKeysError::Invalidated);
+            }
             match self.bad() {
                 Bad::EmptyKey => return Ok(Vec::new()),
                 Bad::HugeKey => return Ok(vec![0x5a; 1024 * 1024]),
@@ -982,6 +1054,77 @@ pub(crate) mod tests {
                 Err(to)
             );
         }
+    }
+
+    /// #2452: `has_key` is the trait's "a usable key", from the platform's `key_usable`;
+    /// `key_present` stays "an entry, usable or not", from its `has_key`.
+    #[test]
+    fn has_key_means_usable_and_key_present_means_stored() {
+        for p12 in ["alice-pbes2-aes.p12", "carol-p256.p12"] {
+            let fake = FakePlatformSmimeKeys::new(Vec::new());
+            let keys = imported(&fake, p12);
+            assert!(keys.has_key(ALIAS));
+            assert_eq!(keys.key_usable(ALIAS), Ok(true));
+            // Invalidated (an RSA and an EC key alike): the entry stays, the key is no key.
+            fake.invalidate(ALIAS);
+            assert_eq!(keys.key_present(ALIAS), Ok(true), "{p12}");
+            assert_eq!(keys.key_usable(ALIAS), Ok(false), "{p12}");
+            assert!(!keys.has_key(ALIAS), "{p12}");
+            assert_eq!(
+                keys.sign(ALIAS, SignatureAlgorithm::EcdsaSha256, &[0; 32]),
+                Err(KeyOpsError::Invalidated),
+                "{p12}"
+            );
+            // Deleted, the alias is free and missing.
+            keys.delete_key(ALIAS).unwrap();
+            assert_eq!(keys.key_present(ALIAS), Ok(false));
+            assert_eq!(keys.key_usable(ALIAS), Ok(false));
+            assert!(!keys.has_key(ALIAS));
+        }
+
+        // What the platform's `key_usable` answers, and what core is told.
+        let fake = FakePlatformSmimeKeys::new(Vec::new());
+        let keys = imported(&fake, "alice-pbes2-aes.p12");
+        for (err, usable) in [
+            (SmimeKeysError::Invalidated, Ok(false)),
+            (SmimeKeysError::AliasMissing, Ok(false)),
+            (
+                SmimeKeysError::Failed {
+                    reason: "keystore".to_owned(),
+                },
+                Err(KeyOpsError::Failed { reason: "keystore" }),
+            ),
+            (
+                SmimeKeysError::AuthenticationRequired,
+                Err(KeyOpsError::AuthenticationRequired),
+            ),
+            (SmimeKeysError::Unsupported, Err(KeyOpsError::Unsupported)),
+        ] {
+            // `has_key` answers yes and `key_usable` fails: not usable, and no crash.
+            fake.fail_usable_with(Some(err.clone()));
+            assert_eq!(keys.key_present(ALIAS), Ok(true), "{err:?}");
+            assert_eq!(keys.key_usable(ALIAS), usable, "{err:?}");
+            assert!(!keys.has_key(ALIAS), "{err:?}");
+        }
+        fake.fail_usable_with(None);
+        assert!(keys.has_key(ALIAS));
+        // Asked every time, never cached: an invalidation between two calls is seen.
+        let asked = |fake: &FakePlatformSmimeKeys| {
+            fake.calls
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|c| **c == "key_usable")
+                .count()
+        };
+        let before = asked(&fake);
+        assert!(keys.has_key(ALIAS));
+        fake.invalidate(ALIAS);
+        assert!(!keys.has_key(ALIAS));
+        assert_eq!(asked(&fake), before + 2);
+        // Nothing installed: false, as before.
+        assert!(!not_installed().has_key(ALIAS));
+        assert_eq!(not_installed().key_usable(ALIAS), Err(NOT_INSTALLED));
     }
 
     #[test]

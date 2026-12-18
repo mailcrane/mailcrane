@@ -113,6 +113,15 @@ p12 alice-high-iterations -iter 3000000 -passout pass:$PASS
 "$OPENSSL" pkcs12 -export -inkey keys/frank-ed25519.key -in frank-ed25519.pem \
   -passout pass:$PASS -out frank-ed25519.p12
 cp alice.pem pem-renamed.p12
+# A second own certificate for alice@example.org (#2452), with a key of its own and newer
+# (notBefore 2026-06-01), so a send has two to choose from. Self-signed: nothing that uses it
+# checks its chain.
+"$OPENSSL" req -x509 -newkey rsa:2048 -nodes -keyout keys/alice-renewed.key \
+  -subj "/CN=Alice Renewed" -set_serial 0x0A11D0 -not_before 20260601000000Z -not_after $NA \
+  -config ext.cnf -extensions alice_renewed -out keys/alice-renewed.pem
+"$OPENSSL" x509 -in keys/alice-renewed.pem -outform DER -out alice-renewed.der
+"$OPENSSL" pkcs12 -export -inkey keys/alice-renewed.key -in keys/alice-renewed.pem \
+  -name alice-renewed -passout pass:$PASS -out alice-renewed.p12
 for f in alice-pbes2-aes alice-legacy-rc2-40 alice-3des alice-rc2-128 alice-pbes2-3des \
   alice-pbes2-rc2 alice-no-mac carol-p256; do
   "$OPENSSL" pkcs12 "${LEGACY[@]}" -in "$f.p12" -info -nokeys -passin pass:$PASS \
