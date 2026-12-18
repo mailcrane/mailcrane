@@ -4,7 +4,9 @@
 //! ([`parse_content_info`]) and PKCS#12 files ([`pkcs12::parse`]), and defines the two platform
 //! traits the rest of S/MIME is built on: [`SmimeKeyOps`] (private-key operations, which happen
 //! only in the platform keystore) and [`ChainValidator`] (certificate path validation, the
-//! platform's). It never verifies or decrypts a message: that is #667.
+//! platform's). It verifies signed-data ([`verify_detached`], [`verify_opaque`]) and decrypts
+//! enveloped-data and authEnveloped-data ([`decrypt`]) (#667); judging the result (trust, the
+//! sender's address, the EFAIL rules) is `mailcrane-core`'s.
 //!
 //! Every input is treated as hostile (AGENTS.md §3): sizes are checked before parsing, BER is
 //! normalised to DER under depth and element caps ([`ber::to_der`]), nothing here panics on bad
@@ -20,6 +22,10 @@ pub mod ber;
 mod cert;
 mod chain;
 mod cms;
+mod cms_enveloped;
+mod cms_signed;
+mod digest;
+mod ess;
 mod key_ops;
 pub mod pkcs12;
 #[cfg(any(test, feature = "test-key-ops"))]
@@ -34,6 +40,11 @@ pub use cms::{
     parse_content_info, CmsContent, CmsError, CmsIdentifier, EnvelopedSummary, RecipientKind,
     RecipientSummary, SignedSummary, SignerSummary,
 };
+pub use cms_enveloped::{decrypt, DecryptError, Decrypted, OwnKey};
+pub use cms_signed::{
+    verify_detached, verify_opaque, SignedVerification, SignerCheck, SignerResult, VerifyError,
+    MAX_CHECKED_SIGNERS,
+};
 pub use key_ops::{
     KeyAlgorithm, KeyOpsError, KeyTransport, SignatureAlgorithm, SmimeKeyOps, SmimeKeyStore,
 };
@@ -47,8 +58,10 @@ pub const MAX_CERT_BYTES: usize = 64 * 1024;
 /// The largest PKCS#12 file [`pkcs12::parse`] accepts, checked before parsing.
 pub const MAX_PKCS12_BYTES: usize = 1024 * 1024;
 
-/// The deepest nesting of constructed ASN.1 elements any parser here reads.
-pub const MAX_DEPTH: usize = 16;
+/// The deepest nesting of constructed ASN.1 elements any parser here reads. A CAdES signer's
+/// signingCertificateV2 issuer name sits 17 levels down in its ContentInfo (#667), so 16 was
+/// too few for real mail; 32 keeps the recursion shallow.
+pub const MAX_DEPTH: usize = 32;
 
 /// The most certificates one CMS message or PKCS#12 file may carry.
 pub const MAX_CERTS_PER_MESSAGE: usize = 16;

@@ -13,7 +13,7 @@
 
 use mailcrane_mime::protected::{
     protection, protocol_part_ids, Coverage, Inline, InlineKind, Protection, ProtectionError,
-    Signed,
+    Signed, SmimeCms,
 };
 use mailcrane_pgp::{
     decrypt, parse_keys, unlock, verify_cleartext, verify_detached_signature, MessageError,
@@ -197,8 +197,6 @@ fn every_eml_fixture_is_in_the_table() {
 fn a_message_that_isnt_pgp_has_no_protection() {
     let plain = b"From: a@example.org\r\nSubject: hi\r\n\r\nJust text.\r\n";
     assert_eq!(protection(plain).unwrap(), Protection::None);
-    let smime = b"Content-Type: multipart/signed; protocol=\"application/pkcs7-signature\"; boundary=b\r\n\r\n--b\r\n\r\nx\r\n--b\r\nContent-Type: application/pkcs7-signature\r\n\r\nsig\r\n--b--\r\n";
-    assert_eq!(protection(smime).unwrap(), Protection::None);
     let html = b"Content-Type: text/html\r\n\r\n-----BEGIN PGP MESSAGE-----\r\nx\r\n-----END PGP MESSAGE-----\r\n";
     assert_eq!(
         protection(html).unwrap(),
@@ -522,4 +520,178 @@ fn a_third_child_of_multipart_encrypted_is_not_a_protocol_part() {
         1,
     );
     assert_eq!(protocol_part_ids(changed.as_bytes()), ["1", "2"]);
+}
+
+// S/MIME structure (#667, RFC 8551). Built by hand: the fixtures that are opened with keys live in
+// `tests/fixtures/smime/messages/`, and mailcrane-core's `tests/smime_open.rs` opens them.
+
+const SMIME_SIGNED: &[u8] = b"From: a@example.org\r\nContent-Type: multipart/signed; protocol=\"application/pkcs7-signature\"; micalg=SHA-256; boundary=b\r\n\r\n--b\r\nContent-Type: text/plain\r\n\r\nx\r\n--b\r\nContent-Type: application/pkcs7-signature; name=smime.p7s\r\nContent-Transfer-Encoding: base64\r\n\r\nMA0KAQI=\r\n--b--\r\n";
+
+fn pkcs7_mime(content_type: &str) -> Vec<u8> {
+    format!(
+        "From: a@example.org\r\nContent-Type: {content_type}\r\nContent-Transfer-Encoding: base64\r\n\r\nMA0KAQI=\r\n"
+    )
+    .into_bytes()
+}
+
+#[test]
+fn an_smime_detached_signature_is_found_with_its_bytes_as_sent() {
+    let Protection::SmimeSigned(s) = protection(SMIME_SIGNED).unwrap() else {
+        panic!("not S/MIME signed");
+    };
+    assert_eq!(s.signed, b"Content-Type: text/plain\r\n\r\nx");
+    // Binary DER is kept exactly: the CR LF inside it isn't a line end.
+    assert_eq!(s.signature, [0x30, 0x0d, 0x0a, 0x01, 0x02]);
+    assert_eq!(s.micalg.as_deref(), Some("sha-256"));
+    assert_eq!(s.coverage, Coverage::Whole);
+
+    let lf = String::from_utf8_lossy(SMIME_SIGNED).replace("\r\n", "\n");
+    let Protection::SmimeSigned(s) = protection(lf.as_bytes()).unwrap() else {
+        panic!("not S/MIME signed with LF line ends");
+    };
+    assert_eq!(
+        s.signed, b"Content-Type: text/plain\r\n\r\nx",
+        "canonical CRLF"
+    );
+
+    let old = String::from_utf8_lossy(SMIME_SIGNED).replace("pkcs7-signature", "x-pkcs7-signature");
+    assert!(matches!(
+        protection(old.as_bytes()).unwrap(),
+        Protection::SmimeSigned(_)
+    ));
+}
+
+#[test]
+fn an_smime_signature_with_the_wrong_parts_has_no_protection() {
+    let wrong_part = String::from_utf8_lossy(SMIME_SIGNED).replacen(
+        "Content-Type: application/pkcs7-signature; name",
+        "Content-Type: application/octet-stream; name",
+        1,
+    );
+    assert_eq!(protection(wrong_part.as_bytes()).unwrap(), Protection::None);
+    // A PGP signature part under the S/MIME protocol, and the other way round.
+    let pgp_part = String::from_utf8_lossy(SMIME_SIGNED).replacen(
+        "Content-Type: application/pkcs7-signature; name",
+        "Content-Type: application/pgp-signature; name",
+        1,
+    );
+    assert_eq!(protection(pgp_part.as_bytes()).unwrap(), Protection::None);
+    let pgp_protocol = String::from_utf8_lossy(SMIME_SIGNED).replacen(
+        "protocol=\"application/pkcs7-signature\"",
+        "protocol=\"application/pgp-signature\"",
+        1,
+    );
+    assert_eq!(
+        protection(pgp_protocol.as_bytes()).unwrap(),
+        Protection::None
+    );
+}
+
+#[test]
+fn pkcs7_mime_is_classified_by_its_smime_type() {
+    let cms = SmimeCms {
+        cms: vec![0x30, 0x0d, 0x0a, 0x01, 0x02],
+    };
+    for content_type in [
+        "application/pkcs7-mime; smime-type=enveloped-data; name=smime.p7m",
+        "application/pkcs7-mime; smime-type=authEnveloped-data",
+        "application/x-pkcs7-mime; smime-type=enveloped-data",
+        "application/pkcs7-mime; smime-type=compressed-data",
+        "application/pkcs7-mime",
+    ] {
+        assert_eq!(
+            protection(&pkcs7_mime(content_type)).unwrap(),
+            Protection::SmimeEnveloped(cms.clone()),
+            "{content_type}"
+        );
+    }
+    assert_eq!(
+        protection(&pkcs7_mime(
+            "application/pkcs7-mime; smime-type=signed-data"
+        ))
+        .unwrap(),
+        Protection::SmimeOpaque(cms.clone())
+    );
+    assert_eq!(
+        protection(&pkcs7_mime("application/pkcs7-mime; smime-type=certs-only")).unwrap(),
+        Protection::None
+    );
+}
+
+/// The decryption-oracle rule (spec, "Only the message's own top-level structure"): a
+/// `pkcs7-mime` part beside other parts, in an attachment, or in a forwarded message isn't
+/// opened. Alone in a `multipart/mixed` it is, like a PGP/MIME `multipart/encrypted`.
+#[test]
+fn only_the_messages_own_pkcs7_mime_is_opened() {
+    let part = "Content-Type: application/pkcs7-mime; smime-type=enveloped-data\r\nContent-Transfer-Encoding: base64\r\n\r\nMA0KAQI=\r\n";
+    let beside = format!(
+        "Content-Type: multipart/mixed; boundary=m\r\n\r\n--m\r\nContent-Type: text/plain\r\n\r\nRead the attachment\r\n--m\r\n{part}--m--\r\n"
+    );
+    assert_eq!(protection(beside.as_bytes()).unwrap(), Protection::None);
+    let alone = format!("Content-Type: multipart/mixed; boundary=m\r\n\r\n--m\r\n{part}--m--\r\n");
+    assert!(matches!(
+        protection(alone.as_bytes()).unwrap(),
+        Protection::SmimeEnveloped(_)
+    ));
+    let forwarded = format!(
+        "Content-Type: multipart/mixed; boundary=m\r\n\r\n--m\r\nContent-Type: message/rfc822\r\n\r\nFrom: b@example.org\r\n{part}--m--\r\n"
+    );
+    assert_eq!(protection(forwarded.as_bytes()).unwrap(), Protection::None);
+    let nested =
+        format!("Content-Type: multipart/alternative; boundary=m\r\n\r\n--m\r\n{part}--m--\r\n");
+    assert_eq!(protection(nested.as_bytes()).unwrap(), Protection::None);
+}
+
+#[test]
+fn an_smime_signed_part_beside_a_footer_is_partial() {
+    let inner = String::from_utf8_lossy(SMIME_SIGNED).replacen("From: a@example.org\r\n", "", 1);
+    let mixed = format!(
+        "Content-Type: multipart/mixed; boundary=m\r\n\r\n--m\r\n{inner}\r\n--m\r\nContent-Type: text/plain\r\n\r\nList footer\r\n--m--\r\n"
+    );
+    let Protection::SmimeSigned(s) = protection(mixed.as_bytes()).unwrap() else {
+        panic!("not S/MIME signed");
+    };
+    assert_eq!(s.coverage, Coverage::Partial);
+}
+
+#[test]
+fn the_smime_signature_part_is_a_protocol_part() {
+    // Part 2 is the signature: the root is part 0 in mail-parser's numbering.
+    let ids = protocol_part_ids(SMIME_SIGNED);
+    assert_eq!(ids.len(), 1);
+    let parsed = mailcrane_mime::parse_message(SMIME_SIGNED).unwrap();
+    let p7s = parsed
+        .attachments
+        .iter()
+        .find(|a| a.mime_type == "application/pkcs7-signature")
+        .expect("the parser lists the p7s");
+    assert_eq!(ids, [p7s.part_id.clone()]);
+    assert_eq!(mailcrane_mime::protocol_parts(SMIME_SIGNED), ids);
+    // Until the FFI opens it, a pkcs7-mime body stays a file (see protocol_part_ids).
+    let enveloped = pkcs7_mime("application/pkcs7-mime; smime-type=enveloped-data");
+    assert!(protocol_part_ids(&enveloped).is_empty());
+}
+
+#[test]
+fn mentions_smime_finds_every_smime_content_type() {
+    use mailcrane_mime::mentions_smime;
+    assert!(mentions_smime(SMIME_SIGNED));
+    assert!(mentions_smime(b"Content-Type: Application/X-PKCS7-Mime"));
+    assert!(!mentions_smime(b"Content-Type: text/plain\r\n\r\npkcs 7"));
+}
+
+proptest! {
+    #![proptest_config(ProptestConfig::with_cases(256))]
+
+    /// Arbitrary bytes after an S/MIME header never panic the structure reader.
+    #[test]
+    fn arbitrary_smime_bodies_never_panic(body in proptest::collection::vec(any::<u8>(), 0..2048)) {
+        let mut raw = b"Content-Type: multipart/signed; protocol=\"application/pkcs7-signature\"; boundary=b\r\n\r\n".to_vec();
+        raw.extend_from_slice(&body);
+        let _ = protection(&raw);
+        let _ = protocol_part_ids(&raw);
+        let mut raw = b"Content-Type: application/pkcs7-mime; smime-type=enveloped-data\r\n\r\n".to_vec();
+        raw.extend_from_slice(&body);
+        let _ = protection(&raw);
+    }
 }

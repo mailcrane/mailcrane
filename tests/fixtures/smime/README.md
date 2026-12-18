@@ -53,3 +53,29 @@ The PKCS #12 password is `fixture-password`, except
     `carol-p256.p12`, `dave-p384.p12`, `frank-ed25519.p12` (unsupported key),
     `pem-renamed.p12` (a PEM certificate with a `.p12` name).
   - `*.p12.expected`: `openssl pkcs12 -info` of each, the algorithms it used.
+- **Messages** (`messages/`, #667): whole S/MIME mail from
+  `messages/make-messages.sh`, with a CA, keys and certificates of their own
+  (`ca.der`; `alice`, the reader, with `alice.p12`; `bob` and `carol`, who
+  write; `dave`, someone else). The spec's status table of #667 says what
+  each must open as; `*.expected` is OpenSSL's own verdict: `cms -verify`
+  output for `signed-*`, `cms -decrypt` output (the plaintext) for
+  `enveloped-*` and `auth-enveloped-*`.
+  - Signed: `signed-trusted`, `-other-address` (From not in the certificate),
+    `-self-signed`, `-expired` (2020 to 2021), `-server-auth`, `-sha1`,
+    `-md5`, `-pss`, `-ecdsa` (carol), `-opaque-stream` (BER, opaque),
+    `-cades` (ESS signingCertificateV2), `-no-attributes`, `-with-chain`,
+    `-tampered` (the body changed after signing); `signed-cades-alice.der`
+    and `alice-reissued.der` (the same key, another serial) for the ESS
+    substitution test.
+  - Encrypted to alice: `enveloped-cbc` (AES-256-CBC, HTML),
+    `-aes128`, `-ski` (recipient by subjectKeyIdentifier), `-oaep`,
+    `-oaep-sha256`, `-stream` (BER), `-two-recipients`, `-signed-inside`
+    (bob's signed HTML, then encrypted), `auth-enveloped-gcm` and
+    `auth-enveloped-gcm-signed-inside` (AES-GCM), `-des3` (unsupported),
+    `-ec` (to carol: key agreement, unsupported), `-for-dave`,
+    `compressed` (RFC 3274, unsupported), `-pgp-inside` (an OpenPGP message
+    from `../pgp/encrypted.eml`, never opened), `-nested-3` and `-nested-4`
+    (`enveloped-cbc` encrypted again until three and four layers).
+  - OpenSSL for Windows writes S/MIME in text mode (every CRLF as CR CR LF):
+    the script puts the line ends back with Perl, since sed for Windows drops
+    every CR.

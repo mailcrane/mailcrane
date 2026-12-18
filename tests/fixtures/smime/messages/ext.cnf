@@ -1,0 +1,21 @@
+# X.509 extensions for make-messages.sh. Every identity is synthetic and uses example.org only.
+[mail]
+basicConstraints = CA:FALSE
+subjectAltName = email:${ENV::FIXTURE_EMAIL}
+keyUsage = critical, digitalSignature, keyEncipherment
+extendedKeyUsage = emailProtection
+subjectKeyIdentifier = hash
+authorityKeyIdentifier = keyid
+
+[ec_mail]
+basicConstraints = CA:FALSE
+subjectAltName = email:${ENV::FIXTURE_EMAIL}
+keyUsage = critical, digitalSignature, keyAgreement
+extendedKeyUsage = emailProtection
+subjectKeyIdentifier = hash
+
+[server_auth]
+basicConstraints = CA:FALSE
+subjectAltName = email:${ENV::FIXTURE_EMAIL}
+keyUsage = critical, digitalSignature, keyEncipherment
+extendedKeyUsage = serverAuth

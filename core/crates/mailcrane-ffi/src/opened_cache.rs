@@ -321,11 +321,11 @@ mod tests {
                 bytes: zeroize::Zeroizing::new(text.to_vec()),
                 kind: pgp::ContentKind::Entity,
             }),
-            status: pgp::CryptoStatus {
+            status: pgp::CryptoStatus::openpgp(
                 encryption,
-                signature: pgp::Signature::None,
-                coverage: pgp::Coverage::Whole,
-            },
+                pgp::Signature::None,
+                pgp::Coverage::Whole,
+            ),
         }
     }
 

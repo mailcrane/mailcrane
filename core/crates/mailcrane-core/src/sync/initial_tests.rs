@@ -1210,6 +1210,42 @@ MIME-Version: 1.0\r\nContent-Type: multipart/alternative; boundary=\"b\"\r\n\r\n
     assert!(!signed.body_text.is_empty(), "and its search text");
 }
 
+fn smime_fixture(name: &str) -> Vec<u8> {
+    let path = format!(
+        "{}/../../../tests/fixtures/smime/messages/{name}",
+        env!("CARGO_MANIFEST_DIR")
+    );
+    std::fs::read(&path).unwrap_or_else(|e| panic!("{path}: {e}"))
+}
+
+/// S/MIME enveloped-data and authEnveloped-data (#667) are encrypted like OpenPGP: no snippet, no
+/// search text, and a draft or reply never reads them as plain. Signed S/MIME keeps both, as
+/// signed OpenPGP does.
+#[test]
+fn smime_encrypted_mail_gives_no_snippet_or_search_text_and_signed_mail_keeps_it() {
+    for name in [
+        "enveloped-cbc.eml",
+        "auth-enveloped-gcm.eml",
+        "enveloped-for-dave.eml",
+        "compressed.eml",
+    ] {
+        let raw = smime_fixture(name);
+        assert!(super::is_encrypted(&raw), "{name}: encrypted");
+        let parsed = super::parse_body(MessageId(1), &raw);
+        assert_eq!(parsed.snippet, "", "{name}: no snippet");
+        assert_eq!(parsed.body_text, "", "{name}: no search text");
+    }
+    for name in ["signed-trusted.eml", "signed-opaque-stream.eml"] {
+        let raw = smime_fixture(name);
+        assert!(!super::is_encrypted(&raw), "{name}: only signed");
+    }
+    let signed = super::parse_body(MessageId(1), &smime_fixture("signed-trusted.eml"));
+    assert!(
+        signed.body_text.contains("Hello from the example.org"),
+        "a detached-signed message keeps its search text"
+    );
+}
+
 /// Autocrypt Level 1 (#528): a downloaded body updates the sender's peer state, after the save
 /// and with the time of receipt (the row's internal date) as the cap on a forged future Date.
 #[test]

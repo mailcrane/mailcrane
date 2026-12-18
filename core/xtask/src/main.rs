@@ -140,7 +140,8 @@ Commands:
   fuzz <target> [--seconds N]
             run a fuzz target (default 60 s); needs nightly and cargo-fuzz.
             Not part of ci. Targets: mime_parse, imap_response, html_sanitize, address_list, sieve_response, pgp_key_parse, pgp_mime_parse,
-            ics_parse, autocrypt_header, smime_cert_parse, smime_cms_parse, smime_pkcs12_parse
+            ics_parse, autocrypt_header, smime_cert_parse, smime_cms_parse, smime_pkcs12_parse,
+            smime_mime_parse
   licences  regenerate android/app/licences/rust-licences.txt, the Rust crates' licences
             for the in-app list (#366), with cargo-about. Not part of ci.
   release-check <tag>
@@ -1312,7 +1313,7 @@ fn target_dir(ctx: &Ctx) -> PathBuf {
 
 /// Fuzz targets in `core/fuzz/fuzz_targets/`, each with the fixture folder
 /// (under `tests/fixtures/`) and file extension its seed corpus comes from.
-const FUZZ_TARGETS: [(&str, &str, &str); 12] = [
+const FUZZ_TARGETS: [(&str, &str, &str); 13] = [
     ("mime_parse", "mime", "eml"),
     ("imap_response", "imap", "imap"),
     ("html_sanitize", "html", "html"),
@@ -1325,6 +1326,7 @@ const FUZZ_TARGETS: [(&str, &str, &str); 12] = [
     ("smime_cert_parse", "smime", "der"),
     ("smime_cms_parse", "smime", "der"),
     ("smime_pkcs12_parse", "smime", "p12"),
+    ("smime_mime_parse", "smime/messages", "eml"),
 ];
 
 /// `cargo xtask fuzz <target> [--seconds N]`. Seeds `core/fuzz/corpus/<target>/`

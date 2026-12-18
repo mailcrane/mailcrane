@@ -31,8 +31,12 @@ rsa = { version = "0.9.10", default-features = false, features = ["std"] }
 p256 = { version = "0.13.2", default-features = false, features = ["ecdsa", "pkcs8", "std"] }
 p384 = { version = "0.13.1", default-features = false, features = ["ecdsa", "pkcs8", "std"] }
 ecdsa = { version = "0.16.9", default-features = false, features = ["der", "verifying"] }
-aes = "0.8.4"
-cbc = { version = "0.1", features = ["alloc"] }
+aes = { version = "0.8.4", features = ["zeroize"] }
+# AES-GCM for authEnveloped-data (RFC 5083, RFC 5084), #667. Already in the lock file (the
+# testkit's mail server uses it): no new crate. Default features bring OsRng, used only for the
+# random content key of the no-padding-oracle rule.
+aes-gcm = { version = "0.10.3", features = ["zeroize"] }
+cbc = { version = "0.1", features = ["alloc", "zeroize"] }
 des = "0.8.1"
 rc2 = "0.8.1"
 hmac = "0.12.1"

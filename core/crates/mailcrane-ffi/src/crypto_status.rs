@@ -17,11 +17,16 @@ use mailcrane_mime::protected::{self, Protection};
 use mailcrane_store::Store;
 
 /// Whether `raw` has OpenPGP protection that [`open_message`] opens: not for plain mail, nor for
-/// a message whose structure can't be read.
+/// a message whose structure can't be read. S/MIME isn't opened here yet: that waits for the key
+/// operations the app installs (#666), so it reads as it did before #667.
 pub(crate) fn is_protected(raw: &[u8]) -> bool {
     !matches!(
         protected::protection(raw),
-        Ok(Protection::None) | Err(protected::ProtectionError::Mime(_))
+        Ok(Protection::None
+            | Protection::SmimeEnveloped(_)
+            | Protection::SmimeSigned(_)
+            | Protection::SmimeOpaque(_))
+            | Err(protected::ProtectionError::Mime(_))
     )
 }
 
