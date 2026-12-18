@@ -2703,7 +2703,7 @@ impl Store {
             )
             .optional()?;
         if let Some(account) = account {
-            age_orphan_hides(&tx, account, now)?;
+            age_orphan_hides(&tx, account, now, "[]")?;
         }
         tx.commit()?;
         Ok(())
@@ -2715,27 +2715,50 @@ impl Store {
     /// a colour cleared on its old folder again (accepted, #1261 review: a mailbox never
     /// opened would otherwise keep every orphan hide for the whole age limit).
     pub fn account_synced(&self, account: AccountId) -> Result<(), StoreError> {
-        self.account_synced_at(account, unix_now())
+        self.account_synced_at(account, unix_now(), &[])
     }
 
     /// [`Store::account_synced`] as of `now` (Unix seconds): pass the time the read of the
-    /// changes started.
-    pub fn account_synced_at(&self, account: AccountId, now: i64) -> Result<(), StoreError> {
+    /// changes started. The folders in `except` are neither stamped nor have their own hides
+    /// aged: a JMAP mailbox still waiting for its catch-up (#1901) hasn't received the mail
+    /// from before the Email state yet, so the changes don't cover its copy (#1911). Each is
+    /// stamped once its catch-up is done ([`Store::folder_synced_at`]).
+    pub fn account_synced_at(
+        &self,
+        account: AccountId,
+        now: i64,
+        except: &[FolderId],
+    ) -> Result<(), StoreError> {
+        let except = except_json(except);
         let tx = self.write_tx()?;
         tx.execute(
             "UPDATE folders SET synced_at = ?2 \
-             WHERE account_id = ?1 AND selectable = 1 AND uidvalidity IS NOT NULL",
-            params![account.0, now],
+             WHERE account_id = ?1 AND selectable = 1 AND uidvalidity IS NOT NULL \
+             AND id NOT IN (SELECT value FROM json_each(?3))",
+            params![account.0, now, except],
         )?;
-        age_orphan_hides(&tx, account.0, now)?;
+        age_orphan_hides(&tx, account.0, now, &except)?;
         tx.commit()?;
         Ok(())
     }
 }
 
+/// `folders` as a JSON array of ids, for `json_each`.
+fn except_json(folders: &[FolderId]) -> String {
+    let ids: Vec<String> = folders.iter().map(|f| f.0.to_string()).collect();
+    format!("[{}]", ids.join(","))
+}
+
 /// Drops `account`'s orphan colour hides that are old enough at `now` (#1261; see
-/// [`Store::folder_synced_at`]), and settles the copy kept on this device.
-fn age_orphan_hides(tx: &Transaction<'_>, account: i64, now: i64) -> Result<(), StoreError> {
+/// [`Store::folder_synced_at`]), and settles the copy kept on this device. Hides in the
+/// folders of `except`, a JSON array of folder ids ([`except_json`], `"[]"` for none), are
+/// left as they are (#1911).
+fn age_orphan_hides(
+    tx: &Transaction<'_>,
+    account: i64,
+    now: i64,
+    except: &str,
+) -> Result<(), StoreError> {
     const HAS_ROW: &str = "EXISTS (SELECT 1 FROM messages m \
          WHERE m.folder_id = local_colour_hidden.folder_id \
          AND m.message_id_header = local_colour_hidden.message_id_header)";
@@ -2758,6 +2781,7 @@ fn age_orphan_hides(tx: &Transaction<'_>, account: i64, now: i64) -> Result<(), 
         let mut stmt = tx.prepare(
             "SELECT folder_id, message_id_header, label FROM local_colour_hidden \
              WHERE account_id = ?1 AND orphaned_at IS NOT NULL \
+             AND folder_id NOT IN (SELECT value FROM json_each(?4)) \
              AND (orphaned_at <= ?2 - ?3 OR (reset_orphan = 0 \
                AND orphaned_at < (SELECT min(coalesce(synced_at, 0)) FROM folders \
                  WHERE account_id = ?1 AND selectable = 1 AND uidvalidity IS NOT NULL))) \
@@ -2765,7 +2789,7 @@ fn age_orphan_hides(tx: &Transaction<'_>, account: i64, now: i64) -> Result<(), 
                JOIN pending_ops p ON p.id = pm.op_id \
                WHERE p.account_id = ?1 AND pm.kept_header = local_colour_hidden.message_id_header)",
         )?;
-        let rows = stmt.query_map(params![account, now, ORPHAN_HIDE_MAX_AGE], |r| {
+        let rows = stmt.query_map(params![account, now, ORPHAN_HIDE_MAX_AGE, except], |r| {
             Ok((r.get(0)?, r.get(1)?, r.get(2)?))
         })?;
         rows.collect::<Result<_, _>>()?

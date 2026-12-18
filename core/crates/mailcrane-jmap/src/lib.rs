@@ -27,10 +27,10 @@ pub mod submission;
 
 pub use actions::{apply, EmailAction, SetOutcome};
 pub use email::{
-    download_blob, email_changes, email_state, get_emails, get_text_bodies, query_by_message_id,
-    query_mailbox, query_search, EmailChanges, EmailPage, EmailText, JmapAddress, JmapEmail,
-    JmapSearch, TextValue, MAX_SEARCH_TERMS, MAX_SEARCH_TERM_CHARS, TEXT_BATCH,
-    TEXT_VALUE_MAX_BYTES,
+    download_blob, email_changes, email_state, email_state_of, get_emails, get_text_bodies,
+    query_by_message_id, query_mailbox, query_search, EmailChanges, EmailPage, EmailText,
+    JmapAddress, JmapEmail, JmapSearch, TextValue, MAX_SEARCH_TERMS, MAX_SEARCH_TERM_CHARS,
+    TEXT_BATCH, TEXT_VALUE_MAX_BYTES,
 };
 pub use error::JmapError;
 pub use http::{counting_reads, Auth, ClientConfig, ServerQuirk, MAX_RESPONSE_BYTES};

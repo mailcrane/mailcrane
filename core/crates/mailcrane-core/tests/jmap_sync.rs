@@ -4546,3 +4546,221 @@ async fn a_first_sync_batch_over_the_cap_is_split() {
     j.sync_folder(inbox).await.expect("first sync");
     assert_eq!(subjects(&s.store, inbox), ["Subject m1", "Subject m2"]);
 }
+
+/// How many `Email/get` calls the server answered that ask for one email's
+/// state: some ids, for their id alone (#1909).
+fn state_gets(s: &Setup) -> usize {
+    s.server
+        .api_bodies()
+        .iter()
+        .filter(|b| {
+            b.contains("Email/get")
+                && b.contains(r#""properties":["id"]"#)
+                && !b.contains(r#""ids":[]"#)
+        })
+        .count()
+}
+
+/// #1909: a server that refuses the `Email/get` for no ids and leaves `state`
+/// out of the first sync's batch. The first sync stores both emails with no
+/// state; the next, which holds them all and fetches nothing, gets the state
+/// from an `Email/get` of one of them (RFC 8620 §5.1). From then on
+/// `Email/changes` runs: a flag set and an email destroyed elsewhere reach the
+/// store.
+#[tokio::test]
+async fn a_folder_whose_rows_are_all_held_gets_an_email_state() {
+    let s = setup().await;
+    s.server.refuse_empty_get();
+    s.server.omit_state_from_get(true);
+    let mut j = syncer(&s).await;
+    let inbox = j
+        .refresh_mailboxes()
+        .await
+        .expect("mailboxes")
+        .expect("inbox");
+    j.sync_folder(inbox).await.expect("first sync");
+    assert_eq!(subjects(&s.store, inbox), ["Subject m1", "Subject m2"]);
+    assert_eq!(s.store.jmap_state(s.account, "Email").expect("state"), None);
+
+    s.server.omit_state_from_get(false);
+    j.sync_folder(inbox).await.expect("next sync");
+    assert!(
+        s.store
+            .jmap_state(s.account, "Email")
+            .expect("state")
+            .is_some(),
+        "a state is kept"
+    );
+
+    s.server.set_keyword("m1", "$flagged");
+    let auth = Auth::Bearer("token".into());
+    let session = mailcrane_jmap::discover(&s.server.base_url(), &auth, &s.config)
+        .await
+        .expect("session");
+    mailcrane_jmap::apply(
+        &session,
+        &auth,
+        &s.config,
+        &["m2".to_string()],
+        &mailcrane_jmap::EmailAction::Destroy,
+    )
+    .await
+    .expect("destroy");
+    j.sync_folder(inbox).await.expect("sync after the changes");
+    assert_eq!(subjects(&s.store, inbox), ["Subject m1"], "m2 is gone");
+    assert_eq!(
+        seen_flagged(&s.store, inbox, "Subject m1"),
+        (true, true),
+        "the flag arrived"
+    );
+}
+
+/// #1909: a server that leaves the state out of the `Email/get` of one held
+/// email too. Each sync asks once, fails nothing, and keeps no state.
+#[tokio::test]
+async fn a_held_emails_get_with_no_state_is_asked_once_per_sync() {
+    let s = setup().await;
+    s.server.refuse_empty_get();
+    s.server.omit_state_from_get(true);
+    let mut j = syncer(&s).await;
+    let inbox = j
+        .refresh_mailboxes()
+        .await
+        .expect("mailboxes")
+        .expect("inbox");
+    j.sync_folder(inbox).await.expect("first sync");
+    assert_eq!(state_gets(&s), 0, "nothing held before the first sync");
+    for n in 1..=2 {
+        j.sync_folder(inbox).await.expect("next sync");
+        assert_eq!(state_gets(&s), n, "one a sync");
+    }
+    assert_eq!(subjects(&s.store, inbox), ["Subject m1", "Subject m2"]);
+    assert_eq!(s.store.jmap_state(s.account, "Email").expect("state"), None);
+}
+
+/// #1909, as #1901 accepted: an empty folder holds nothing to ask the state
+/// of, so it makes no `Email/get` of one email.
+#[tokio::test]
+async fn an_empty_folder_asks_no_held_emails_state() {
+    let s = setup().await;
+    s.server.refuse_empty_get();
+    let mut j = syncer(&s).await;
+    j.refresh_mailboxes().await.expect("mailboxes");
+    let trash = folder_of(&s, "mb-trash");
+    j.sync_folder(trash).await.expect("first sync");
+    j.sync_folder(trash).await.expect("run again");
+    assert_eq!(state_gets(&s), 0);
+    assert_eq!(s.store.jmap_state(s.account, "Email").expect("state"), None);
+}
+
+/// #1909 (the same quirk on another path): an `Email/changes` with an empty
+/// `newState` is no state to keep. The changes are applied, and the state
+/// stays where it was rather than becoming empty.
+#[tokio::test]
+async fn an_empty_new_state_is_not_kept() {
+    let s = setup().await;
+    let mut j = syncer(&s).await;
+    let inbox = j
+        .refresh_mailboxes()
+        .await
+        .expect("mailboxes")
+        .expect("inbox");
+    j.sync_folder(inbox).await.expect("first sync");
+    let state = s.store.jmap_state(s.account, "Email").expect("state");
+    assert!(state.is_some());
+    s.server.blank_email_changes_state();
+    s.server
+        .deliver(email("m3", "mb-inbox", "2026-11-26T08:00:00Z", false));
+    j.sync_folder(inbox).await.expect("sync");
+    assert_eq!(
+        subjects(&s.store, inbox),
+        ["Subject m1", "Subject m2", "Subject m3"]
+    );
+    assert_eq!(
+        s.store.jmap_state(s.account, "Email").expect("state"),
+        state
+    );
+}
+
+/// #1911: a Trash synced while the account had no Email state is listed for a
+/// catch-up when the Inbox's first sync keeps one. A colour hide orphaned in
+/// it before then waits for that catch-up: `Email/changes` stamps the other
+/// folders but not Trash, so the hide isn't aged while the catch-up's query
+/// fails. Once the catch-up is done, Trash is stamped as of its start and the
+/// hide ages from there.
+#[tokio::test]
+async fn a_folder_waiting_for_its_catch_up_keeps_its_orphan_hides() {
+    let dir = tempfile::tempdir().expect("dir");
+    let path = dir.path().join("mail.db");
+    let s = setup_with(Store::open(&path).expect("store")).await;
+    s.server.refuse_empty_get();
+    let mut j = syncer(&s).await;
+    let inbox = j
+        .refresh_mailboxes()
+        .await
+        .expect("mailboxes")
+        .expect("inbox");
+    let trash = folder_of(&s, "mb-trash");
+    j.sync_folder(trash).await.expect("trash first sync");
+    let conn = rusqlite::Connection::open(&path).expect("open");
+    let stamp = |folder: FolderId| -> Option<i64> {
+        conn.query_row(
+            "SELECT synced_at FROM folders WHERE id = ?1",
+            [folder.0],
+            |r| r.get(0),
+        )
+        .expect("synced_at")
+    };
+    let hides = || -> i64 {
+        conn.query_row(
+            "SELECT count(*) FROM local_colour_hidden WHERE folder_id = ?1",
+            [trash.0],
+            |r| r.get(0),
+        )
+        .expect("hides")
+    };
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .expect("clock")
+        .as_secs();
+    let orphaned = i64::try_from(now).expect("now") - 60;
+    // Trash synced long ago; its copy of the message went a minute ago.
+    conn.execute("UPDATE folders SET synced_at = 1 WHERE id = ?1", [trash.0])
+        .expect("stamp");
+    conn.execute(
+        "INSERT INTO local_colour_hidden \
+         (account_id, folder_id, message_id_header, label, orphaned_at, reset_orphan) \
+         VALUES (?1, ?2, '<gone@example.org>', '$label2', ?3, 0)",
+        rusqlite::params![s.account.0, trash.0, orphaned],
+    )
+    .expect("hide");
+
+    j.sync_folder(inbox).await.expect("inbox first sync");
+    assert!(listed(&s, trash));
+    assert_eq!(hides(), 1, "Trash hasn't synced since");
+    conn.execute("UPDATE folders SET synced_at = 1 WHERE id = ?1", [inbox.0])
+        .expect("stamp");
+
+    s.server.fail_email_query_with(500);
+    j.sync_folder(trash)
+        .await
+        .expect("changes, catch-up failing");
+    assert!(listed(&s, trash));
+    assert_ne!(stamp(inbox), Some(1), "Email/changes stamps the Inbox");
+    assert_eq!(stamp(trash), Some(1), "but not Trash");
+    assert_eq!(hides(), 1, "kept while Trash waits for its catch-up");
+
+    s.server.accept_api();
+    let before = i64::try_from(
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .expect("clock")
+            .as_secs(),
+    )
+    .expect("now");
+    j.sync_folder(trash).await.expect("catch-up");
+    assert!(!listed(&s, trash));
+    let caught_up = stamp(trash).expect("stamped");
+    assert!(caught_up >= before, "{caught_up} >= {before}");
+    assert_eq!(hides(), 0, "aged once every folder synced after it");
+}
