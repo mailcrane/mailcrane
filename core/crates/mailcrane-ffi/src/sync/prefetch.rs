@@ -136,46 +136,49 @@ impl AccountGate {
         self.wait_in_queue()
     }
 
-    /// Tokio's `blocking_lock`, as shipped.
-    #[cfg(not(test))]
-    fn wait_in_queue(&self) -> tokio::sync::MutexGuard<'_, ()> {
-        self.write_lock.blocking_lock()
-    }
-
-    /// The same wait in tests, polled by hand so that the poll that puts
-    /// the call in the lock's queue (tokio's lock queues a waiter on a poll
-    /// that finds it held) is counted in [`Self::queued`] (#2470). Each poll
-    /// registers the waker again, so no hand-over is missed, and a wake-up
-    /// that isn't one (`park` may return at any time) only polls again.
-    /// Once taken, it does what `WriteLock::blocking_lock` does after
-    /// tokio's wait: clears what the last holder showed.
+    /// Tokio's `blocking_lock`, with the poll that puts the call in the
+    /// lock's queue (tokio's lock queues a waiter on a poll that finds it
+    /// held) counted in [`Self::queued`] in tests (#2470). One path in
+    /// every build, so tests run what ships (#2493 review).
     ///
-    /// Tokio refuses to block inside a runtime's async context and has no
-    /// public check for it (a blocking thread has a runtime handle too, and
-    /// may block), so this copy doesn't refuse: a test that took the lock
-    /// from async code would block a worker here rather than panic.
-    #[cfg(test)]
+    /// On a thread with a runtime handle, tokio's own `Handle::block_on`
+    /// drives the wait: it refuses exactly what `blocking_lock` refuses (a
+    /// runtime's async context) and allows a `spawn_blocking` thread. With
+    /// no handle there is no runtime to block, and the thread parks until
+    /// the lock's waker unparks it; each poll registers the waker again, so
+    /// no hand-over is missed, and a wake-up that isn't one (`park` may
+    /// return at any time) only polls again. Once taken, it does what
+    /// `WriteLock::blocking_lock` does after tokio's wait: clears what the
+    /// last holder showed.
     fn wait_in_queue(&self) -> tokio::sync::MutexGuard<'_, ()> {
         use std::future::Future;
         use std::task::{Context, Poll, Wake, Waker};
-        struct Unpark(std::thread::Thread);
-        impl Wake for Unpark {
-            fn wake(self: Arc<Self>) {
-                self.0.unpark();
-            }
-        }
-        let waker = Waker::from(Arc::new(Unpark(std::thread::current())));
-        let mut context = Context::from_waker(&waker);
         let mut acquire = std::pin::pin!(self.write_lock.mutex().lock());
         let mut first = true;
-        let guard = loop {
-            match acquire.as_mut().poll(&mut context) {
-                Poll::Ready(guard) => break guard,
-                Poll::Pending => {
-                    if std::mem::take(&mut first) {
-                        self.count_queued();
+        let queued = std::future::poll_fn(|cx| {
+            let polled = acquire.as_mut().poll(cx);
+            if polled.is_pending() && std::mem::take(&mut first) {
+                self.count_queued();
+            }
+            polled
+        });
+        let guard = match tokio::runtime::Handle::try_current() {
+            Ok(handle) => handle.block_on(queued),
+            Err(_) => {
+                struct Unpark(std::thread::Thread);
+                impl Wake for Unpark {
+                    fn wake(self: Arc<Self>) {
+                        self.0.unpark();
                     }
-                    std::thread::park();
+                }
+                let waker = Waker::from(Arc::new(Unpark(std::thread::current())));
+                let mut context = Context::from_waker(&waker);
+                let mut queued = std::pin::pin!(queued);
+                loop {
+                    match queued.as_mut().poll(&mut context) {
+                        Poll::Ready(guard) => break guard,
+                        Poll::Pending => std::thread::park(),
+                    }
                 }
             }
         };

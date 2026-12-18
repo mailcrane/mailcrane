@@ -953,8 +953,10 @@ fn a_bounded_wait_that_gives_up_still_counts_once() {
 #[test]
 fn the_lock_is_taken_on_a_spawn_blocking_thread() {
     // #2493 review: a runtime's blocking thread may block for the user's
-    // lock. (Background work's `lock_background` is `WriteLock::blocking_lock`,
-    // tested on such a thread in mailcrane-core.)
+    // lock, as with tokio's `blocking_lock`. `AccountGate::lock` runs the
+    // same code in tests as shipped. (Background work's `lock_background`
+    // is `WriteLock::blocking_lock`, tested on such a thread in
+    // mailcrane-core.)
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .worker_threads(1)
         .enable_all()
@@ -975,5 +977,25 @@ fn the_lock_is_taken_on_a_spawn_blocking_thread() {
         .block_on(async { tokio::time::timeout(Duration::from_secs(30), user).await })
         .expect("the user's call got the lock")
         .expect("no panic on a blocking thread");
+    assert!(gate.is_free());
+}
+
+#[test]
+fn the_lock_is_refused_inside_a_runtime_as_tokio_refuses_it() {
+    // Like tokio's `blocking_lock`, the user's call refuses to block a
+    // runtime's async context: a panic, not a worker parked behind a holder
+    // that may need it.
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .build()
+        .expect("runtime");
+    let gate = super::prefetch::AccountGate::default();
+    let held = gate.lock();
+    let refused = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        runtime.block_on(async {
+            let _guard = gate.lock();
+        })
+    }));
+    assert!(refused.is_err(), "blocking inside a runtime is refused");
+    drop(held);
     assert!(gate.is_free());
 }
