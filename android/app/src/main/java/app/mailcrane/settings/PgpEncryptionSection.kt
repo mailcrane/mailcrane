@@ -183,7 +183,7 @@ class PgpEncryptionViewModel
                 } catch (_: PgpFailure.AuthenticationRequired) {
                     if (retried) {
                         mutableState.update {
-                            it.copy(screenLockBusy = false, screenLockError = R.string.pgp_unlock_use_credential)
+                            it.copy(screenLockBusy = false, screenLockError = pgpRetryRefusedText())
                         }
                         return@launch
                     }

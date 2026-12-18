@@ -1,6 +1,7 @@
 package app.mailcrane.settings
 
 import android.net.Uri
+import android.os.Build
 import androidx.annotation.StringRes
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
@@ -689,11 +690,10 @@ class PgpKeysViewModel
                 mutableState.update { it.copy(busy = false) }
             } catch (_: PgpFailure.AuthenticationRequired) {
                 if (op.retried) {
-                    // Unlocked, yet the key still refuses (below API 30 a weak biometric passes the prompt but never
-                    // opens a screen-lock key): asking again would loop, so the call ends and points at the PIN.
+                    // Unlocked, yet the key still refuses: asking again would loop, so the call ends here.
                     op.release()
                     op.onFailure()
-                    failed(op.title, R.string.pgp_unlock_use_credential)
+                    failed(op.title, pgpRetryRefusedText())
                 } else {
                     // Kept, with its passphrase, until the unlock closes; busy stays on.
                     waiting = op
@@ -760,6 +760,19 @@ internal fun pgpFileName(
     key: PgpKeyEntry,
     secret: Boolean,
 ): String = "${key.keyId.filter(Char::isLetterOrDigit).uppercase()}-${if (secret) "secret" else "public"}.asc"
+
+/**
+ * What a call says when it still needs the unlock right after one succeeded. Below API 30 the prompt takes a weak
+ * face or fingerprint, which never opens a screen-lock key, so it points at the PIN; from API 30 the prompt offers
+ * only what opens the key, so the unlock just has to be done again.
+ */
+@StringRes
+internal fun pgpRetryRefusedText(sdk: Int = Build.VERSION.SDK_INT): Int =
+    if (sdk < Build.VERSION_CODES.R) {
+        R.string.pgp_unlock_use_credential
+    } else {
+        R.string.pgp_failure_authentication_required
+    }
 
 /**
  * The sentence, with its next step, for each of the core's OpenPGP key failure codes (#529). No `else`: a new code

@@ -372,12 +372,18 @@ class PgpKeysViewModelTest {
         assertNull(vm.state.value.auth)
         assertFalse(vm.state.value.busy)
         assertEquals(
-            PgpError(R.string.pgp_export_failed_title, R.string.pgp_unlock_use_credential),
+            PgpError(R.string.pgp_export_failed_title, R.string.pgp_failure_authentication_required),
             vm.state.value.error,
         )
         assertEquals(2, core.exportPassphrases.size)
         assertTrue(core.exportPassphrases.all { it.isZeroed() })
         assertFalse(vm.holdsSecrets)
+    }
+
+    @Test
+    fun aRefusedRetryPointsAtThePinOnlyWhereTheUnlockTakesAWeakBiometric() {
+        assertEquals(R.string.pgp_unlock_use_credential, pgpRetryRefusedText(29))
+        assertEquals(R.string.pgp_failure_authentication_required, pgpRetryRefusedText(30))
     }
 
     @Test

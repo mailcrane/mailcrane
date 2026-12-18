@@ -138,7 +138,7 @@ class PgpEncryptionViewModelTest {
         assertEquals(listOf(true, true), core.screenLockCalls)
         assertNull(vm.state.value.auth)
         assertFalse(vm.state.value.screenLockBusy)
-        assertEquals(R.string.pgp_unlock_use_credential, vm.state.value.screenLockError)
+        assertEquals(R.string.pgp_failure_authentication_required, vm.state.value.screenLockError)
         assertEquals(false, vm.state.value.screenLock)
     }
 
