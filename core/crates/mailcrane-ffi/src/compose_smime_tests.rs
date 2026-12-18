@@ -9,6 +9,7 @@
 use std::sync::Arc;
 
 use mailcrane_core::pgp::{Encryption, Signature};
+use mailcrane_smime::SmimeKeyStore;
 use mailcrane_store::{NewAccount, OutboxId, Security};
 use mailcrane_testkit::MemoryKeyWrap;
 

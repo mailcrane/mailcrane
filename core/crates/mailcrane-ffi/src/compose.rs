@@ -12,7 +12,7 @@ use mailcrane_store::{AccountId, SignInScope, Store};
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use mailcrane_core::pgp::autocrypt::Recommendation;
-use mailcrane_smime::{KeyOpsError, SmimeKeyOps, SmimeKeyStore};
+use mailcrane_smime::{KeyOpsError, SmimeKeyOps};
 
 use crate::autocrypt::AutocryptRecommendation;
 use crate::secrets;
