@@ -357,6 +357,11 @@ fn background_shorthand(value: &str) -> Option<Option<Paint>> {
         seen.push(part);
         i += 1;
     }
+    // A colour clipped to the text is painted only under the glyphs, which
+    // the text is drawn over: around them what is behind shows through.
+    if seen.contains(&Part::Clip) {
+        return Some(None);
+    }
     Some(colour)
 }
 
