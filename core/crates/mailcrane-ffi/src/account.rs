@@ -1974,8 +1974,7 @@ pub(crate) fn revoke_later(
     let timeout = how.timeout;
     // Under way until the thread ends: a new sign-in at this provider waits
     // for it (#2413 review), or this revoke could end its grant.
-    let revoking =
-        revoking.unwrap_or_else(|| mailcrane_core::oauth::Revoking::start(&provider));
+    let revoking = revoking.unwrap_or_else(|| mailcrane_core::oauth::Revoking::start(&provider));
     let started = crate::worker::job_thread("mailcrane-revoke".into(), move || {
         let _revoking = revoking;
         for token in &tokens {

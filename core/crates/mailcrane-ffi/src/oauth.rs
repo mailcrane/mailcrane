@@ -343,9 +343,7 @@ pub(crate) async fn attach_with(
     if let Err(core::OAuthError::Network) = saved {
         // The refresh it waited for never ended: the sign-in can be used
         // again, rather than done again in the browser.
-        sessions()
-            .finished
-            .insert(sign_in_id.to_owned(), finished);
+        sessions().finished.insert(sign_in_id.to_owned(), finished);
     }
     saved?;
     Ok(refresh)
@@ -392,8 +390,10 @@ fn revoke_unattached(
     stored_in_use: &dyn Fn(&str) -> bool,
 ) -> Vec<std::thread::JoinHandle<()>> {
     // server → provider, its id and the tokens to revoke there
-    let mut by_server: HashMap<String, (OAuthProvider, String, Vec<mailcrane_core::secrets::Secret>)> =
-        HashMap::new();
+    let mut by_server: HashMap<
+        String,
+        (OAuthProvider, String, Vec<mailcrane_core::secrets::Secret>),
+    > = HashMap::new();
     for mut finished in entries {
         let Unattached::Revoke(provider) = unattached(&finished, how) else {
             tracing::info!("unused sign-in's token not revoked: no endpoint");
@@ -525,10 +525,9 @@ pub(crate) fn backdate_pending(state: &str, by: Duration) {
 pub(crate) fn backdate_finished(sign_in_id: &str) {
     let mut s = sessions();
     let f = s.finished.get_mut(sign_in_id).expect("a finished sign-in");
-    f.at = f
-        .at
-        .checked_sub(FINISHED_FOR + Duration::from_secs(1))
-        .expect("an instant that old");
+    f.at =
+        f.at.checked_sub(FINISHED_FOR + Duration::from_secs(1))
+            .expect("an instant that old");
 }
 
 /// Whether a finished sign-in brought a refresh token: without one, an

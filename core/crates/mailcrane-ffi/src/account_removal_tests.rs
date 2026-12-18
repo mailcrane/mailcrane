@@ -1216,7 +1216,11 @@ async fn a_failed_add_revokes_once_another_pending_sign_in_is_old() {
                 .await
                 .expect("the old pending sign-in still finishes");
             assert!(crate::oauth::finished_access_token(&id).is_some());
-            let newest = server.issued_refresh_tokens().last().cloned().expect("issued");
+            let newest = server
+                .issued_refresh_tokens()
+                .last()
+                .cloned()
+                .expect("issued");
             assert!(server.live_refresh_tokens().contains(&newest));
         }
     }
@@ -2349,7 +2353,12 @@ fn assert_removed_beside(path: &str, secrets: &MemorySecretStore, id: i64, other
     let store = Store::open(path).expect("store");
     assert!(store.get_account(AccountId(id)).expect("read").is_none());
     assert!(store.get_account(AccountId(other)).expect("read").is_some());
-    assert_eq!(secrets.keys().len(), 1, "only the other's: {:?}", secrets.keys());
+    assert_eq!(
+        secrets.keys().len(),
+        1,
+        "only the other's: {:?}",
+        secrets.keys()
+    );
     assert!(secrets
         .get(&SecretKey::oauth_refresh_token(other))
         .expect("read")
@@ -2380,8 +2389,14 @@ async fn removing_one_of_two_accounts_at_a_provider_revokes_nothing() {
     settled(&server).await;
     assert_eq!(server.revoked(), Vec::<String>::new(), "nothing revoked");
     let live = server.live_refresh_tokens();
-    assert!(live.contains(&other_refresh), "the other account's stays live");
-    assert!(live.contains(&refresh), "left live: the grant may be shared");
+    assert!(
+        live.contains(&other_refresh),
+        "the other account's stays live"
+    );
+    assert!(
+        live.contains(&refresh),
+        "left live: the grant may be shared"
+    );
     assert_removed_beside(&path, &secrets, id, other);
     assert!(!mailcrane_core::oauth::revocations_under_way(&provider(
         &server, true
@@ -2436,7 +2451,11 @@ async fn a_sign_in_trading_its_code_during_removal_keeps_its_token_live() {
         .expect("task");
     settled(&server).await;
     assert_eq!(server.revoked(), Vec::<String>::new(), "nothing revoked");
-    let newest = server.issued_refresh_tokens().last().cloned().expect("issued");
+    let newest = server
+        .issued_refresh_tokens()
+        .last()
+        .cloned()
+        .expect("issued");
     assert!(server.live_refresh_tokens().contains(&newest));
     assert!(crate::oauth::finished_access_token(&waiting).is_some());
     assert_gone(&path, &secrets, id);
@@ -2532,7 +2551,10 @@ async fn a_token_rotated_after_a_shared_removal_is_dropped_unrevoked() {
     let (result, ()) = tokio::join!(refreshing, removing);
     assert!(result.is_err(), "no token for a removed account");
     settled(&server).await;
-    assert_eq!(server.grants().last().map(String::as_str), Some("refresh_token"));
+    assert_eq!(
+        server.grants().last().map(String::as_str),
+        Some("refresh_token")
+    );
     assert_eq!(server.revoked(), Vec::<String>::new(), "nothing revoked");
     assert!(server.live_refresh_tokens().contains(&other_refresh));
     assert_removed_beside(&path, &secrets, id, other);
@@ -2588,7 +2610,10 @@ async fn add_finished(
     config.smtp.port = u32::from(smtp.addr().port());
     let options = core::SetupOptions {
         timeout: HANG_GUARD,
-        extra_root_certs: vec![server.root_cert_der().to_vec(), smtp.root_cert_der().to_vec()],
+        extra_root_certs: vec![
+            server.root_cert_der().to_vec(),
+            smtp.root_cert_der().to_vec(),
+        ],
     };
     add_oauth_revoking(path, secrets, sign_in_id, &config, "google", &options, how).await
 }
@@ -2640,9 +2665,11 @@ async fn a_sweep_leaves_a_sign_in_in_time_to_its_add() {
     let dir = tempfile::tempdir().expect("tempdir");
     let (path, _) = new_database(&dir);
     let secrets = MemorySecretStore::new();
-    assert!(add_finished(&sign_in_id, &token, &path, &secrets, &how, Imap::Takes)
-        .await
-        .is_ok());
+    assert!(
+        add_finished(&sign_in_id, &token, &path, &secrets, &how, Imap::Takes)
+            .await
+            .is_ok()
+    );
     settled(&server).await;
     assert_eq!(server.revoked(), Vec::<String>::new());
 }
@@ -2727,9 +2754,11 @@ async fn an_add_that_cant_connect_keeps_its_sign_in_for_another_try() {
         Err(AddAccountError::CannotConnect { .. })
     ));
     assert!(crate::oauth::finished_access_token(&sign_in_id).is_some());
-    assert!(add_finished(&sign_in_id, &token, &path, &secrets, &how, Imap::Takes)
-        .await
-        .is_ok());
+    assert!(
+        add_finished(&sign_in_id, &token, &path, &secrets, &how, Imap::Takes)
+            .await
+            .is_ok()
+    );
     settled(&server).await;
     assert_eq!(server.revoked(), Vec::<String>::new());
 }
@@ -2807,7 +2836,9 @@ async fn signing_in_again_a_removed_account_revokes_its_sign_in() {
             let bob = store
                 .insert_account(&new_account("bob@example.org", 993, 465))
                 .expect("account");
-            assert!(store.set_oauth_provider(bob, Some("google")).expect("oauth"));
+            assert!(store
+                .set_oauth_provider(bob, Some("google"))
+                .expect("oauth"));
         }
         store.delete_account(AccountId(id)).expect("removed");
         let secrets = MemorySecretStore::new();
@@ -2856,7 +2887,11 @@ async fn signing_in_again_revokes_the_token_it_attached_not_the_stored_one() {
         Err(AddAccountError::SaveFailed)
     );
     none_live(&server).await;
-    assert_eq!(server.revoked(), server.issued_refresh_tokens(), "the attached one");
+    assert_eq!(
+        server.revoked(),
+        server.issued_refresh_tokens(),
+        "the attached one"
+    );
 }
 
 /// #2414 review: a sign-in refused as the duplicate of an account that
