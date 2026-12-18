@@ -160,6 +160,7 @@ public sealed class FleetJob : IDisposable {
     public int StopAllBut(string[] keep) {
         var spare = new HashSet<string>(keep, StringComparer.OrdinalIgnoreCase);
         int left = 0;
+        var detachedAt = new Dictionary<int, long>();
         for (int round = 0; round < 50; round++) {
             left = 0;
             // One look at the job per round: who is in it, by name, creation time and parent id.
@@ -187,13 +188,21 @@ public sealed class FleetJob : IDisposable {
             }
             // Only a detached daemon (its parent isn't in the job, or is a later process under a reused id)
             // shelters its descendants: a client the run's own cargo started (cargo -> sccache -> rustc) is
-            // spared by name but its children are not, so a hung compile of this run is still stopped.
+            // spared by name but its children are not, so a hung compile of this run is still stopped. The
+            // set is decided from the first look only: once cargo is stopped, its client's parent is gone,
+            // and it must not then look detached in a later round.
+            if (round == 0) {
+                foreach (int id in spared) {
+                    int up;
+                    long upTime, childTime;
+                    if (parent.TryGetValue(id, out up) && create.TryGetValue(up, out upTime) && create.TryGetValue(id, out childTime) && upTime <= childTime) continue;
+                    if (create.TryGetValue(id, out childTime)) detachedAt[id] = childTime;
+                }
+            }
             var detached = new HashSet<int>();
-            foreach (int id in spared) {
-                int up;
-                long upTime, childTime;
-                if (parent.TryGetValue(id, out up) && create.TryGetValue(up, out upTime) && create.TryGetValue(id, out childTime) && upTime <= childTime) continue;
-                detached.Add(id);
+            foreach (var d in detachedAt) {
+                long now;
+                if (create.TryGetValue(d.Key, out now) && now == d.Value) detached.Add(d.Key);
             }
             foreach (int id in ordinary) {
                 if (SparedByAncestry(id, create, parent, detached)) continue;

@@ -242,6 +242,39 @@ Start-Sleep -Seconds 120
     Check ($i2.sc -gt 0 -and (Get-Process -Id $i2.sc -ErrorAction SilentlyContinue)) '-Cancel spares the compiler of the detached sccache server' $out
     Check ($p.WaitForExit(90000)) 'the cancelled run has ended' (Get-Output $c2)
 
+    # 3a3. (#1686, review round 2) The client's compiler that appears only after cargo has been stopped (round 1
+    # of the watchdog's loop, when the client's parent is gone) is still stopped: the detached set is fixed from
+    # the first look. The client waits for its parent (the top script) to go, then starts the compiler at once.
+    $lateClient = Join-Path $tmp 'scc3-client.ps1'
+    "param(`$Out, `$ChildFile, `$Boss) trap { `$_ | Out-String | Set-Content -LiteralPath (`$Out + '.err'); break }; `$null = [Diagnostics.Process]::Start('$fastChildExe', '-n 1 127.0.0.1'); `$PID | Set-Content -LiteralPath `$Out; while (Get-Process -Id `$Boss -ErrorAction SilentlyContinue) { Start-Sleep -Milliseconds 5 }; for (`$i = 0; `$i -lt 20; `$i++) { `$c = [Diagnostics.Process]::Start('$fastChildExe', '-n 120 127.0.0.1'); Add-Content -LiteralPath `$ChildFile -Value `$c.Id; Start-Sleep -Milliseconds 100 }; Start-Sleep -Seconds 120" | Set-Content $lateClient
+    $h = @{ c = Join-Path $tmp 'scc3-c.pid'; k = Join-Path $tmp 'scc3-k.pid' }
+    $scc3Top = Join-Path $tmp 'scc3-top.ps1'
+    @"
+`$null = Start-Process '$sccExe' -WindowStyle Hidden -ArgumentList @('-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', '$lateClient', '$($h.c)', '$($h.k)', `$PID)
+Start-Sleep -Seconds 120
+"@ | Set-Content $scc3Top
+    $c3 = [pscustomobject]@{ Name = 'sccache3' }
+    $p3 = Start-Process powershell.exe -PassThru -WindowStyle Hidden -RedirectStandardOutput (Join-Path $tmp 'sccache3.out') `
+        -RedirectStandardError (Join-Path $tmp 'sccache3.err') -ArgumentList @('-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', $heavy,
+        'powershell.exe', '-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', $scc3Top)
+    $null = $p3.Handle
+    $until = (Get-Date).AddSeconds(120)
+    while ((Get-Date) -lt $until -and -not (Test-Path $h.c)) { Start-Sleep -Milliseconds 200 }
+    Start-Sleep -Seconds 1
+    $out = (& powershell.exe -NoProfile -ExecutionPolicy Bypass -File $heavy -Cancel) -join "`n"
+    $until = (Get-Date).AddSeconds(30)
+    while ((Get-Date) -lt $until -and -not (Test-Path $h.k)) { Start-Sleep -Milliseconds 100 }
+    $lateClientPid = if (Test-Path $h.c) { [int]((Get-Content -Raw $h.c).Trim()) } else { 0 }
+    Start-Sleep -Seconds 6
+    $kids = @(try { if (Test-Path $h.k) { Get-Content $h.k -ErrorAction Stop | Where-Object { $_ -match '^\d+$' } | ForEach-Object { [int]$_ } } } catch { })
+    $lateChild = if ($kids.Count -gt 0) { $kids[0] } else { 0 }
+    $grandPids += $lateClientPid
+    if (Test-Path ($h.c + '.err')) { Write-Host (Get-Content -Raw ($h.c + '.err')) }
+    $grandPids += $kids
+    Check ($lateChild -gt 0) 'the client started a compiler once its cargo was stopped' $out
+    Check ($lateChild -gt 0 -and (Wait-Gone $lateChild 30)) "-Cancel stops a compiler the client starts after its cargo is stopped" ($out + " kids=" + ($kids -join ',') + " alive=" + (@($kids | Where-Object { Get-Process -Id $_ -ErrorAction SilentlyContinue }) -join ',') + " client=$lateClientPid " + [bool](Get-Process -Id $lateClientPid -ErrorAction SilentlyContinue))
+    Check ($p3.WaitForExit(90000)) 'the cancelled run has ended' (Get-Output $c3)
+
     # 3b. A run that ends at once, before its watchdog has even started (#2383): no wait for the watchdog here.
     # The run lets go of its job only once the watchdog holds it, so the child is still stopped.
     # The watchdog waits 8 s before its first poll, so the run (a few seconds) is over by then, however fast
@@ -265,6 +298,10 @@ Start-Sleep -Seconds 120
     Check ([bool](Get-Process -Id $PID -ErrorAction SilentlyContinue)) 'and stops nothing'
 } finally {
     foreach ($g in $grandPids) { if ($g) { Stop-Process -Id $g -Force -ErrorAction SilentlyContinue } }
+    # Whatever else runs from this test's own folder (the stand-in sccache.exe and fastchild.exe copies, however
+    # many a failed case left, orphaned or not) goes too, so a failure never leaves them behind.
+    Get-Process -ErrorAction SilentlyContinue | Where-Object { try { $_.Path -and $_.Path.StartsWith($tmp, [StringComparison]::OrdinalIgnoreCase) } catch { $false } } |
+        ForEach-Object { Stop-Process -Id $_.Id -Force -ErrorAction SilentlyContinue }
     & powershell.exe -NoProfile -ExecutionPolicy Bypass -File $heavy -Cancel *> $null
     foreach ($v in & $envNames) { Remove-Item "Env:\$($v.Name)" -ErrorAction SilentlyContinue }
     foreach ($k in $savedEnv.Keys) { try { Set-Item "Env:\$k" $savedEnv[$k] } catch { Write-Host "could not restore $k" } }
