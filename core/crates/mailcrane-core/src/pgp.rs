@@ -21,10 +21,11 @@ pub use keys::{
     export_secret, generate_for_address, policy_for, policy_unusable, preview, set_screen_lock,
     unusable_secret_key_count, user_id_address, MAX_KEY_NAME_CHARS,
 };
+pub(crate) use open::wipe;
 pub use open::{
     may_be_for, open_protected, open_stored, Binding, CannotDecrypt, Content, ContentKind,
-    Coverage, CryptoStatus, Encryption, Opened, PublicKey, Recipients, Secrets, Signature,
-    MAX_LAYERS,
+    Coverage, CryptoStatus, Encryption, Integrity, Opened, PublicKey, Recipients, Scheme, Secrets,
+    Signature, SmimeDetail, MAX_LAYERS,
 };
 pub(crate) use send::protect_subject;
 pub use send::{

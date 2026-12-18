@@ -853,7 +853,8 @@ fn mime_fixture(name: &str) -> Vec<u8> {
 
 /// RFC 8551 §3.5.3: the composed signed fixture parses as the text the user
 /// wrote, with its signature as one `application/pkcs7-signature` part named
-/// smime.p7s, whose bytes are the CMS given, and nothing else.
+/// smime.p7s, whose bytes are the CMS given. That part is a protocol part
+/// (#667): never listed as the user's file, nor taken along by a forward.
 #[test]
 fn the_composed_smime_signed_fixture_parses_as_text_and_one_signature() {
     let raw = mime_fixture("composed-smime-signed.eml");
@@ -879,6 +880,10 @@ fn the_composed_smime_signed_fixture_parses_as_text_and_one_signature() {
         .map(|a| (a.mime_type.as_str(), a.filename.as_deref()))
         .collect();
     assert_eq!(files, [("application/pkcs7-signature", Some("smime.p7s"))]);
+    let signature_part = parsed.attachments[0].part_id.clone();
+    assert_eq!(crate::protocol_parts(&raw), [signature_part]);
+    assert!(crate::listed_part_ids(&raw, &parsed).is_empty());
+    assert!(crate::forwarded_part_ids(&raw, &parsed).is_empty());
     assert_eq!(
         base64_after(&raw, "Content-Type: application/pkcs7-signature"),
         base64(&smime_fixture("cms-signed-detached.der"))
@@ -887,7 +892,8 @@ fn the_composed_smime_signed_fixture_parses_as_text_and_one_signature() {
 
 /// RFC 8551 §3.3: the composed enveloped fixture shows nothing of the text:
 /// one `application/pkcs7-mime` body, smime-type enveloped-data, holding the
-/// CMS given, with the outer headers only.
+/// CMS given, with the outer headers only; it reads as S/MIME enveloped
+/// (`protected::protection`, #667), so it's opened, not shown as a file.
 #[test]
 fn the_composed_smime_enveloped_fixture_holds_only_the_cms() {
     let raw = mime_fixture("composed-smime-enveloped.eml");
@@ -900,6 +906,11 @@ fn the_composed_smime_enveloped_fixture_holds_only_the_cms() {
         "{head}"
     );
     assert!(head.contains("smime.p7m"), "{head}");
+    assert!(matches!(
+        crate::protected::protection(&raw),
+        Ok(crate::protected::Protection::SmimeEnveloped(cms))
+            if cms.cms == smime_fixture("cms-enveloped.der")
+    ));
     let body = text(&raw)
         .split_once("\r\n\r\n")
         .map(|(_, b)| b.replace("\r\n", ""))

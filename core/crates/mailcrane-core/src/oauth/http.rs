@@ -6,8 +6,8 @@ use std::pin::Pin;
 use std::task::{Context, Poll};
 use std::time::Duration;
 
-use http_body_util::{BodyExt, Limited};
-use hyper::body::{Body, Buf, Frame, SizeHint};
+use http_body_util::BodyExt;
+use hyper::body::{Body, Buf, Frame, Incoming, SizeHint};
 use hyper::Request;
 use hyper_util::rt::TokioIo;
 use rustls::pki_types::ServerName;
@@ -18,10 +18,11 @@ use super::OAuthError;
 /// Token responses are small; anything bigger is refused.
 pub(crate) const MAX_RESPONSE_BYTES: usize = 64 * 1024;
 
-/// What came back.
+/// What came back. The body holds the tokens of a token reply, so it is
+/// wiped when dropped, on every path (#2415).
 pub(crate) struct Reply {
     pub status: u16,
-    pub body: Vec<u8>,
+    pub body: zeroize::Zeroizing<Vec<u8>>,
 }
 
 /// Percent-encodes for `application/x-www-form-urlencoded`, into a buffer
@@ -120,6 +121,17 @@ pub(crate) async fn post_form(
         .map_err(|_| OAuthError::Network)?
 }
 
+/// The request and its reply, on a connection of their own.
+///
+/// What the app owns is wiped: the request body (#2398) and the reply body,
+/// read into one buffer sized once (#2415, [`read_body`]), and the strings
+/// decoded from it (`reply::TokenReply`). What it doesn't own isn't, and the
+/// app cannot reach it: hyper's read buffer, which holds the reply's head
+/// and body as they came; rustls' buffers, which hold each TLS record of
+/// the reply decrypted; and the kernel's socket buffers. hyper's and rustls'
+/// buffers are freed, unwiped, when the connection task is dropped: it is
+/// aborted when this function returns or is cancelled by `post_form`'s
+/// timeout ([`AbortOnDrop`]), and the runtime drops it soon after.
 async fn post_inner(
     url: &url::Url,
     body: zeroize::Zeroizing<Vec<u8>>,
@@ -153,7 +165,7 @@ async fn post_inner(
         .handshake(TokioIo::new(tls))
         .await
         .map_err(|_| OAuthError::Network)?;
-    let driver = tokio::spawn(conn);
+    let _driver = AbortOnDrop(tokio::spawn(conn));
     let mut target = url.path().to_owned();
     if let Some(q) = url.query() {
         target.push('?');
@@ -177,12 +189,50 @@ async fn post_inner(
         .await
         .map_err(|_| OAuthError::Network)?;
     let status = response.status().as_u16();
-    let body = Limited::new(response.into_body(), MAX_RESPONSE_BYTES)
-        .collect()
-        .await
-        .map_err(|_| OAuthError::Malformed)?
-        .to_bytes()
-        .to_vec();
-    driver.abort();
+    let body = read_body(response.into_body()).await?;
     Ok(Reply { status, body })
+}
+
+/// Aborts the connection task when dropped: on every return from
+/// [`post_inner`], an error or `post_form`'s timeout included, so a stalled
+/// connection never outlives the request with a reply's bytes in its
+/// buffers (#2415 review). Dropping a bare `JoinHandle` would only detach it.
+struct AbortOnDrop<T>(tokio::task::JoinHandle<T>);
+
+impl<T> Drop for AbortOnDrop<T> {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
+}
+
+/// Reads the reply's body into one buffer that is wiped when dropped
+/// (#2415): it holds the new tokens. The buffer is sized once, to the
+/// `Content-Length` when there is one within the limit, otherwise to the
+/// limit, so it never grows and leaves an unwiped copy behind; a body over
+/// the limit is refused before the frame that would pass it is copied, and
+/// a `Content-Length` over it before anything is read. Each frame hyper
+/// hands over is a slice of its own read buffer, dropped once copied.
+async fn read_body(mut body: Incoming) -> Result<zeroize::Zeroizing<Vec<u8>>, OAuthError> {
+    let hint = body.size_hint();
+    let limit = match hint.exact() {
+        Some(n) => usize::try_from(n)
+            .ok()
+            .filter(|&n| n <= MAX_RESPONSE_BYTES)
+            .ok_or(OAuthError::Malformed)?,
+        None if hint.lower() > MAX_RESPONSE_BYTES as u64 => return Err(OAuthError::Malformed),
+        None => MAX_RESPONSE_BYTES,
+    };
+    let mut out = zeroize::Zeroizing::new(Vec::with_capacity(limit));
+    while let Some(frame) = body.frame().await {
+        let frame = frame.map_err(|_| OAuthError::Malformed)?;
+        // Trailers carry nothing we read.
+        let Ok(data) = frame.into_data() else {
+            continue;
+        };
+        if data.len() > limit.saturating_sub(out.len()) {
+            return Err(OAuthError::Malformed);
+        }
+        out.extend_from_slice(&data);
+    }
+    Ok(out)
 }

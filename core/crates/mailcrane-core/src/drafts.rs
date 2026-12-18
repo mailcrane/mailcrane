@@ -182,54 +182,7 @@ fn copy_identity(store: &Store, account: AccountId, raw: &[u8]) -> Option<Compos
     })
 }
 
-pub(crate) use crate::sync::is_encrypted;
-
-/// Whether `raw` is an S/MIME `application/pkcs7-mime` message (RFC 8551 §3.2, §3.4): an
-/// encrypted draft copy (#668) or an opaque signed one. Until the reading side opens S/MIME
-/// (#667) such a copy can't be read here, so it's treated like an encrypted copy this device
-/// can't decrypt, never parsed as an empty plain draft. Only the top-level header block is read.
-fn is_smime_wrapped(raw: &[u8]) -> bool {
-    let end = raw
-        .windows(4)
-        .position(|w| w == b"\r\n\r\n")
-        .or_else(|| raw.windows(2).position(|w| w == b"\n\n"))
-        .unwrap_or(raw.len());
-    let head = String::from_utf8_lossy(raw.get(..end).unwrap_or(raw));
-    let mut content_type: Option<String> = None;
-    let mut in_content_type = false;
-    for line in head.lines() {
-        if line.starts_with([' ', '\t']) {
-            if in_content_type {
-                if let Some(value) = content_type.as_mut() {
-                    value.push_str(line);
-                }
-            }
-            continue;
-        }
-        in_content_type = false;
-        if let Some((name, value)) = line.split_once(':') {
-            if name.trim().eq_ignore_ascii_case("content-type") && content_type.is_none() {
-                content_type = Some(value.to_owned());
-                in_content_type = true;
-            }
-        }
-    }
-    content_type.is_some_and(|value| {
-        let mime = value
-            .split(';')
-            .next()
-            .unwrap_or_default()
-            .trim()
-            .to_ascii_lowercase();
-        mime == "application/pkcs7-mime" || mime == "application/x-pkcs7-mime"
-    })
-}
-
-/// Whether a server copy of a draft is protected: OpenPGP-encrypted ([`is_encrypted`]) or an
-/// S/MIME copy ([`is_smime_wrapped`]).
-fn is_protected_copy(raw: &[u8]) -> bool {
-    is_encrypted(raw) || is_smime_wrapped(raw)
-}
+pub(crate) use crate::sync::is_pgp_encrypted;
 
 /// What an encrypted message decrypts to with the user's own keys, or
 /// `None` when it can't be decrypted (see [`DraftError::Locked`]). It stays
@@ -269,12 +222,8 @@ fn fields_from_server(
 }
 
 fn fields_from_copy(store: &Store, kw: Option<&dyn KeyWrap>, raw: &[u8]) -> Option<DraftFields> {
-    if !is_protected_copy(raw) {
+    if !is_pgp_encrypted(raw) {
         return Some(fields_of(raw));
-    }
-    // S/MIME opens once #667 has merged: until then the copy is `Locked`, never an empty draft.
-    if is_smime_wrapped(raw) {
-        return None;
     }
     let content = decrypted(store, kw?, raw)?;
     let mut fields = fields_of(raw);
@@ -371,7 +320,7 @@ fn open_draft_with(
     // Another device's encrypted copy: the upload left it on the server, as it
     // couldn't decrypt it there (see `upload_one`). It opens as a conflict
     // copy, so its edits aren't hidden behind the local draft.
-    let foreign_copy = other_copy && raw.as_deref().is_some_and(is_protected_copy);
+    let foreign_copy = other_copy && raw.as_deref().is_some_and(is_pgp_encrypted);
     if let Some(existing) = existing.filter(|_| !foreign_copy) {
         return Ok(existing.id);
     }

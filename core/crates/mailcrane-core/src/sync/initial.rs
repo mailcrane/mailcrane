@@ -931,22 +931,42 @@ fn repair_snippet(store: &Store, id: MessageId) -> Result<(), mailcrane_store::S
 /// The armor header of an OpenPGP message (RFC 9580 §6.2).
 pub(crate) const ARMOR_MESSAGE: &str = "-----BEGIN PGP MESSAGE-----";
 
-/// Whether `raw` is an OpenPGP-encrypted message: PGP/MIME (RFC 3156 §4), an
-/// inline encrypted block, or one whose PGP/MIME structure is malformed. The
-/// one test for it: sync, drafts and replies (#527) all use it, so a broken
-/// encrypted draft is never read as a plain one and uploaded over in the
-/// clear.
+/// Whether `raw` is an encrypted message: PGP/MIME (RFC 3156 §4), an inline
+/// encrypted block, one whose PGP/MIME structure is malformed, or S/MIME
+/// enveloped-data or authEnveloped-data (RFC 8551 §3.3, #667). Sync uses it:
+/// an encrypted message gets no snippet or search text.
 pub(crate) fn is_encrypted(raw: &[u8]) -> bool {
+    encrypted(raw, true)
+}
+
+/// [`is_encrypted`] for OpenPGP only: the test drafts and replies (#527) use,
+/// so a broken encrypted draft is never read as a plain one and uploaded over
+/// in the clear. They decrypt only OpenPGP ([`crate::drafts::decrypted`]), so
+/// an S/MIME draft from another client stays what it was before #667: a draft
+/// with its `smime.p7m` attached, never one that can't be opened at all.
+pub(crate) fn is_pgp_encrypted(raw: &[u8]) -> bool {
+    encrypted(raw, false)
+}
+
+fn encrypted(raw: &[u8], smime: bool) -> bool {
     use mailcrane_mime::protected::{protection, InlineKind, Protection, ProtectionError};
-    // Every one of these says "pgp" somewhere (a content type or the armor):
-    // without it, skip parsing the message a second time.
-    if !mailcrane_mime::mentions_pgp(raw) {
+    // Every one of these says "pgp" or "pkcs7" somewhere (a content type or
+    // the armor): without either, skip parsing the message a second time.
+    let pgp = mailcrane_mime::mentions_pgp(raw);
+    if !pgp && !(smime && mailcrane_mime::mentions_smime(raw)) {
         return false;
     }
     match protection(raw) {
         Ok(Protection::Encrypted(_)) | Err(ProtectionError::Malformed) => true,
+        Ok(Protection::SmimeEnveloped(_)) => smime,
         Ok(Protection::Inline(inline)) => inline.kind == InlineKind::Encrypted,
-        Ok(Protection::None | Protection::Signed(_)) | Err(ProtectionError::Mime(_)) => false,
+        Ok(
+            Protection::None
+            | Protection::Signed(_)
+            | Protection::SmimeSigned(_)
+            | Protection::SmimeOpaque(_),
+        )
+        | Err(ProtectionError::Mime(_)) => false,
     }
 }
 

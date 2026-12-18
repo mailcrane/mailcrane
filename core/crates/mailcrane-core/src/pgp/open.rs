@@ -92,6 +92,68 @@ pub struct CryptoStatus {
     /// How much of what's shown the protection covers. With [`Coverage::Partial`] the rest is shown
     /// apart from [`Opened::content`], never in the same document (EFAIL).
     pub coverage: Coverage,
+    /// Which standard protected it (#667).
+    pub scheme: Scheme,
+    /// What only S/MIME says: `Some` exactly when `scheme` is [`Scheme::Smime`].
+    pub smime: Option<SmimeDetail>,
+}
+
+impl CryptoStatus {
+    /// An OpenPGP status: no S/MIME detail.
+    pub fn openpgp(encryption: Encryption, signature: Signature, coverage: Coverage) -> Self {
+        Self {
+            encryption,
+            signature,
+            coverage,
+            scheme: Scheme::OpenPgp,
+            smime: None,
+        }
+    }
+
+    /// Whether the content may only be shown as text (#667, EFAIL): S/MIME content decrypted from
+    /// CBC with no signature over all of it. Its HTML isn't rendered, its links aren't made
+    /// clickable, nothing remote or inline (`cid:`) is loaded, and its attachments are listed
+    /// without previews.
+    pub fn text_only(&self) -> bool {
+        self.smime
+            .as_ref()
+            .is_some_and(|d| d.integrity == Some(Integrity::Unauthenticated))
+    }
+}
+
+/// The standard a message was protected with.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Scheme {
+    /// OpenPGP (RFC 9580, PGP/MIME RFC 3156).
+    OpenPgp,
+    /// S/MIME (RFC 8551, CMS RFC 5652).
+    Smime,
+}
+
+/// The S/MIME part of a status (#667).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SmimeDetail {
+    /// What protects the decrypted content from being changed: `None` when nothing was
+    /// decrypted.
+    pub integrity: Option<Integrity>,
+    /// The platform's verdict on the signer's certificate chain, at the time it was opened:
+    /// `None` when no signer's certificate was found.
+    pub chain: Option<mailcrane_smime::ChainStatus>,
+    /// Always `false`: revocation is never checked (ADR 0015, decision 9).
+    pub revocation_checked: bool,
+}
+
+/// What protects decrypted S/MIME content from being changed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Integrity {
+    /// Nothing: AES-CBC (enveloped-data) without a valid signature over all of it. Shown as
+    /// text only ([`CryptoStatus::text_only`]): a changed ciphertext changes the plaintext
+    /// unseen (EFAIL's CBC gadgets).
+    Unauthenticated,
+    /// AES-CBC, with a signature inside that verifies over all of the decrypted content.
+    SignedInside,
+    /// AES-GCM (authEnveloped-data): the tag was checked before anything was shown.
+    Authenticated,
 }
 
 /// Whether the message was encrypted.
@@ -215,14 +277,23 @@ pub fn open_protected(
 ) -> Option<Opened> {
     let protection = match protected::protection(raw) {
         Ok(Protection::None) | Err(ProtectionError::Mime(_)) => return None,
+        // S/MIME is opened by `crate::smime::open`, with its own keys.
+        Ok(
+            p @ (Protection::SmimeEnveloped(_)
+            | Protection::SmimeSigned(_)
+            | Protection::SmimeOpaque(_)),
+        ) => {
+            wipe(p);
+            return None;
+        }
         Err(ProtectionError::Malformed) => {
             return Some(Opened {
                 content: None,
-                status: CryptoStatus {
-                    encryption: Encryption::CannotDecrypt(CannotDecrypt::Malformed),
-                    signature: Signature::None,
-                    coverage: Coverage::Whole,
-                },
+                status: CryptoStatus::openpgp(
+                    Encryption::CannotDecrypt(CannotDecrypt::Malformed),
+                    Signature::None,
+                    Coverage::Whole,
+                ),
             })
         }
         Ok(p) => p,
@@ -232,11 +303,7 @@ pub fn open_protected(
         secrets,
         loaded: Vec::new(),
         missing: None,
-        status: CryptoStatus {
-            encryption: Encryption::None,
-            signature: Signature::None,
-            coverage: Coverage::Whole,
-        },
+        status: CryptoStatus::openpgp(Encryption::None, Signature::None, Coverage::Whole),
     };
     let content = walk.open(protection, 1);
     Some(Opened {
@@ -344,6 +411,14 @@ impl Walk<'_, '_> {
     fn open(&mut self, protection: Protection, depth: usize) -> Option<Content> {
         match protection {
             Protection::None => None,
+            // Never reached: `open_protected` hands S/MIME on, and an S/MIME layer inside an
+            // OpenPGP one is shown as it is (`inside_decrypted`).
+            p @ (Protection::SmimeEnveloped(_)
+            | Protection::SmimeSigned(_)
+            | Protection::SmimeOpaque(_)) => {
+                wipe(p);
+                None
+            }
             Protection::Encrypted(e) => match self.decrypt(&e.ciphertext) {
                 Ok(bytes) => self.inside_decrypted(bytes, depth),
                 Err(e) => {
@@ -472,6 +547,14 @@ impl Walk<'_, '_> {
                     drop(Zeroizing::new(i.armored));
                     entity(bytes)
                 }
+                Ok(
+                    p @ (Protection::SmimeEnveloped(_)
+                    | Protection::SmimeSigned(_)
+                    | Protection::SmimeOpaque(_)),
+                ) => {
+                    wipe(p);
+                    entity(bytes)
+                }
                 Ok(Protection::None) | Err(ProtectionError::Mime(_)) => entity(bytes),
             };
         }
@@ -487,6 +570,15 @@ impl Walk<'_, '_> {
             Ok(inner @ Protection::Signed(_)) => self.open(inner, depth + 1),
             Ok(Protection::Inline(i)) => {
                 drop(Zeroizing::new(i.armored));
+                entity(bytes)
+            }
+            // S/MIME inside OpenPGP is never opened (#667): shown as it is, one scheme per message.
+            Ok(
+                p @ (Protection::SmimeEnveloped(_)
+                | Protection::SmimeSigned(_)
+                | Protection::SmimeOpaque(_)),
+            ) => {
+                wipe(p);
                 entity(bytes)
             }
             // A broken encrypted layer inside: not shown as decrypted, under no signature.
@@ -583,6 +675,21 @@ impl Walk<'_, '_> {
         if coverage == Coverage::Partial {
             self.status.coverage = Coverage::Partial;
         }
+    }
+}
+
+/// Drops a [`Protection`] found and not opened, wiping its copies of what may be plaintext (a
+/// signed entity, or an opaque signed-data's content).
+pub(crate) fn wipe(protection: Protection) {
+    match protection {
+        Protection::Signed(s) | Protection::SmimeSigned(s) => {
+            drop(Zeroizing::new(s.signed));
+            drop(Zeroizing::new(s.signature));
+        }
+        Protection::Inline(i) => drop(Zeroizing::new(i.armored)),
+        Protection::Encrypted(e) => drop(Zeroizing::new(e.ciphertext)),
+        Protection::SmimeEnveloped(c) | Protection::SmimeOpaque(c) => drop(Zeroizing::new(c.cms)),
+        Protection::None => {}
     }
 }
 
@@ -970,6 +1077,8 @@ mod tests {
                     binding: Binding::OnFileForSender,
                 },
                 coverage: Coverage::Whole,
+                scheme: Scheme::OpenPgp,
+                smime: None,
             },
         };
         let shown = walk.inside_decrypted(Zeroizing::new(still_encrypted.clone()), MAX_LAYERS);
@@ -1018,6 +1127,8 @@ mod tests {
                         binding: Binding::OnFileForSender,
                     },
                     coverage: Coverage::Whole,
+                    scheme: Scheme::OpenPgp,
+                    smime: None,
                 },
             };
             let shown = walk.inside_decrypted(Zeroizing::new(broken.to_vec()), depth);

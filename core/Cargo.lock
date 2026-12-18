@@ -1764,6 +1764,7 @@ dependencies = [
  "mailcrane-imap",
  "mailcrane-jmap",
  "mailcrane-mime",
+ "mailcrane-smime",
  "mailcrane-store",
  "mailcrane-testkit",
  "proptest",

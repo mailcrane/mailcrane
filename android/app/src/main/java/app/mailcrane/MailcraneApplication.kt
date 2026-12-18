@@ -5,12 +5,19 @@ import androidx.lifecycle.ProcessLifecycleOwner
 import app.mailcrane.core.CoreLog
 import app.mailcrane.core.LiveUpdatesObserver
 import app.mailcrane.core.TlsSetup
+import app.mailcrane.core.databasePath
 import app.mailcrane.core.installKeyWrap
 import app.mailcrane.core.installSecretStore
+import app.mailcrane.core.installSmimeKeys
+import app.mailcrane.core.smimeSweepOrphanKeys
 import app.mailcrane.security.AppLock
+import app.mailcrane.security.CryptoUi
 import app.mailcrane.security.GuardedKeyWrap
+import app.mailcrane.security.GuardedSmimeKeys
 import app.mailcrane.security.KeystoreSecretStore
+import app.mailcrane.security.KeystoreSmimeKeys
 import app.mailcrane.security.KeystoreWrapKeys
+import app.mailcrane.security.PlatformCertValidator
 import app.mailcrane.ui.LazyListSetup
 import app.mailcrane.work.OutboxSender
 import app.mailcrane.work.SnoozeWaker
@@ -58,6 +65,16 @@ class MailcraneApplication : Application() {
         // The wrapping keys for secrets at rest (ADR 0010, #675). Installing makes no key: one is made only when
         // a secret is first wrapped, and nothing in the app wraps one yet.
         installKeyWrap(GuardedKeyWrap(KeystoreWrapKeys()))
+        // The S/MIME private keys and the PKIX check (ADR 0015, #666). Installing touches no key; nothing calls them
+        // while the crypto flag is off.
+        installSmimeKeys(GuardedSmimeKeys(KeystoreSmimeKeys(), PlatformCertValidator()))
+        // A key left without its certificate (the app stopped between the two writes, a delete that failed) goes;
+        // off the main thread, and only with the flag on: with it off, no key is ever imported.
+        if (CryptoUi.enabled) {
+            CoroutineScope(SupervisorJob() + Dispatchers.IO).launch {
+                runCatching { smimeSweepOrphanKeys(databasePath(this@MailcraneApplication)) }
+            }
+        }
         // New mail arrives within seconds while the app is in the foreground (IMAP IDLE); live
         // updates stop when it goes to the background. Accounts added or removed meanwhile are picked up
         // too (#1422).

@@ -29,5 +29,7 @@ S/MIME builders write (#668) for the same draft as the `composed-pgp-*`
 files: `multipart/signed` with an `application/pkcs7-signature` part, and
 `application/pkcs7-mime; smime-type=enveloped-data`. The CMS inside is a real
 one from `tests/fixtures/smime/` but not over this text, so the signature
-doesn't verify. `smime_wrappers_match_golden_fixtures` rewrites them with
+doesn't verify. The parse tests check that smime.p7s is a protocol part,
+never listed, and that the enveloped one reads as S/MIME enveloped.
+`smime_wrappers_match_golden_fixtures` rewrites them with
 `MAILCRANE_BLESS=1`.

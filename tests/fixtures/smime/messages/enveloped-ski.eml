@@ -1,0 +1,20 @@
+To: alice@example.org
+From: bob@example.org
+Subject: Fixture enveloped-ski
+MIME-Version: 1.0
+Content-Disposition: attachment; filename="smime.p7m"
+Content-Type: application/pkcs7-mime; smime-type=enveloped-data; name="smime.p7m"
+Content-Transfer-Encoding: base64
+
+MIIB6QYJKoZIhvcNAQcDoIIB2jCCAdYCAQIxggEwMIIBLAIBAoAUaBapx41ng+2D
+lbFamPIVgoKueiIwDQYJKoZIhvcNAQEBBQAEggEAIYwEw4gzO+APvHKNnrI5HmUg
+QK3mtUc9UJUed4G1sTHOCA616UWOZD9Z5jQd6wCs2xGuwpdceRRh0WkvHC70Z14C
+fmo56Cy9B1f0+Lo6/pjvNk8ky+LbQAWkXVsCuyaK6TP+yHKOCGUZpQ0koxKNLCWt
+lJ2XfJQ4s4oIuwbiblcIYHOhGPuj/MyHcg6EU6bQg4RxBuAHKOmpCWeYoTX2VhER
+NS/Y65oH4oIuNgevmd7vXk2YKsFNqezdLTpNwS4a/7TLNA+6wc5D5/Dl7Iy6BOjc
+qHhwZ7W066e0aLlOT95mMpY/JoV2S0ekKux30T7Ph0YnHAfZBHvi11WFuHfSwTCB
+nAYJKoZIhvcNAQcBMB0GCWCGSAFlAwQBKgQQQy1aJxsO9AHaoy+OPhAPV4Bw46qy
+62hI/JNQS9yhYCAZg7nKk13upXcw9EhaSZvNyXBcA9zFoXAWH7K37K8xo/WTYWpQ
+/vxbeqQI2QKLDV/jQ+qt0JkCPxv6nMI6Du8f07itwFZl5vS26YBaCkYyakBhnxY+
+q82h6v9YqVx67FWAUQ==
+
