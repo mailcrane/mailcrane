@@ -4,7 +4,9 @@
 //! ([`parse_content_info`]) and PKCS#12 files ([`pkcs12::parse`]), and defines the two platform
 //! traits the rest of S/MIME is built on: [`SmimeKeyOps`] (private-key operations, which happen
 //! only in the platform keystore) and [`ChainValidator`] (certificate path validation, the
-//! platform's). It never verifies or decrypts a message: that is #667.
+//! platform's). It never verifies or decrypts a message: that is #667. It builds the CMS of an outgoing
+//! message ([`build_signed_detached`], [`build_enveloped`], #668), signing only through
+//! [`SmimeKeyOps`].
 //!
 //! Every input is treated as hostile (AGENTS.md §3): sizes are checked before parsing, BER is
 //! normalised to DER under depth and element caps ([`ber::to_der`]), nothing here panics on bad
@@ -20,6 +22,7 @@ pub mod ber;
 mod cert;
 mod chain;
 mod cms;
+mod cms_build;
 mod key_ops;
 pub mod pkcs12;
 #[cfg(any(test, feature = "test-key-ops"))]
@@ -33,6 +36,11 @@ pub use chain::{ChainStatus, ChainUsage, ChainValidator, Revocation, REVOCATION}
 pub use cms::{
     parse_content_info, CmsContent, CmsError, CmsIdentifier, EnvelopedSummary, RecipientKind,
     RecipientSummary, SignedSummary, SignerSummary,
+};
+pub use cms_build::{
+    advertises_aes256_gcm, advertises_oaep_sha256, build_enveloped, build_signed_detached,
+    CmsBuildError, ContentCipher, EnvelopeRecipient, SignedCms, MAX_BUILD_CONTENT_BYTES,
+    MAX_BUILD_RECIPIENTS,
 };
 pub use key_ops::{
     KeyAlgorithm, KeyOpsError, KeyTransport, SignatureAlgorithm, SmimeKeyOps, SmimeKeyStore,

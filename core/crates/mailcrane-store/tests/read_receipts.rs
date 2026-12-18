@@ -192,6 +192,9 @@ fn an_old_database_asks_and_requests_nothing() -> R {
          ALTER TABLE outbox DROP COLUMN receipt;
          ALTER TABLE outbox_deleted DROP COLUMN request_read_receipt;
          ALTER TABLE outbox_deleted DROP COLUMN receipt;
+         ALTER TABLE drafts DROP COLUMN security_scheme;
+         ALTER TABLE outbox DROP COLUMN security_scheme;
+         ALTER TABLE outbox_deleted DROP COLUMN security_scheme;
          DROP TABLE smime_cert_addresses; DROP TABLE smime_certs;
          PRAGMA user_version = 59;",
     )?;

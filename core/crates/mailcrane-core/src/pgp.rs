@@ -26,6 +26,7 @@ pub use open::{
     Coverage, CryptoStatus, Encryption, Opened, PublicKey, Recipients, Secrets, Signature,
     MAX_LAYERS,
 };
+pub(crate) use send::protect_subject;
 pub use send::{
     encrypt_to_self, encryption_keys, protect, BccCopy, EncryptionKeys, ProtectError, Protected,
     Security, MAX_PROTECTED_BYTES,

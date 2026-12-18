@@ -15,7 +15,7 @@ use crate::compose::{smtp_settings, ComposeDraft, SendError, SendOptions};
 use crate::secret_at_rest::KeyWrap;
 use crate::secrets::SecretStore;
 
-use super::{enqueue, enqueue_protected, error_code, is_temporary, OutboxError};
+use super::{enqueue, error_code, is_temporary, OutboxError};
 
 /// Puts the draft in the outbox to be sent at `send_at` (Unix seconds).
 /// Validated and built now, like Send.
@@ -41,7 +41,20 @@ pub fn schedule_protected(
     send_at: i64,
     now: i64,
 ) -> Result<OutboxId, SendError> {
-    let id = enqueue_protected(store, kw, draft, None, send_at, now)?;
+    schedule_protected_with(store, kw, &crate::smime::NoSmimeKeys, draft, send_at, now)
+}
+
+/// [`schedule_protected`] with the keystore's key operations for an S/MIME
+/// draft (#668), as [`super::enqueue_protected_with`].
+pub fn schedule_protected_with(
+    store: &Store,
+    kw: &dyn KeyWrap,
+    smime: &dyn crate::smime::SmimeKeyOps,
+    draft: &ComposeDraft,
+    send_at: i64,
+    now: i64,
+) -> Result<OutboxId, SendError> {
+    let id = super::enqueue_protected_with(store, kw, smime, draft, None, send_at, now)?;
     store
         .set_schedule_mode(id, ScheduleMode::Pending)
         .map_err(|_| SendError::Storage)?;

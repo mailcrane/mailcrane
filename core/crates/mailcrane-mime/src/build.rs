@@ -402,6 +402,142 @@ pub fn pgp_encrypted_message(parts: &MessageParts, armored: &str) -> Vec<u8> {
     out
 }
 
+/// The S/MIME `multipart/signed` entity (RFC 8551 §3.5.3, RFC 1847 §2.1): its Content-Type,
+/// a blank line, `parts`' entity exactly as signed, then `signature` (a DER CMS SignedData
+/// detached over [`MessageParts::entity`]) as an `application/pkcs7-signature` part named
+/// `smime.p7s`, base64. No outer headers: [`smime_signed_message`] puts them on, and a message
+/// signed then encrypted encrypts this entity as it is (RFC 8551 §3.7). `micalg` is `sha-256`
+/// or `sha-384` (§3.5.3.2).
+pub fn smime_signed_entity(parts: &MessageParts, micalg: &str, signature: &[u8]) -> Vec<u8> {
+    let boundary = format!("=_mcss_{}", parts.id);
+    let micalg: String = micalg
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric() || *c == '-')
+        .take(32)
+        .collect::<String>()
+        .to_ascii_lowercase();
+    // An empty `micalg=` is invalid; SHA-256 is what RSA and P-256 keys sign with.
+    let micalg = if micalg.is_empty() {
+        "sha-256".to_owned()
+    } else {
+        micalg
+    };
+    let mut out = Vec::with_capacity(
+        parts
+            .entity
+            .len()
+            .saturating_add(signature.len().saturating_mul(4) / 3)
+            .saturating_add(1024),
+    );
+    header(
+        &mut out,
+        "Content-Type",
+        &[
+            "multipart/signed;".to_owned(),
+            "protocol=\"application/pkcs7-signature\";".to_owned(),
+            format!("micalg={micalg};"),
+            format!("boundary=\"{boundary}\""),
+        ],
+    );
+    out.extend_from_slice(b"\r\n");
+    out.extend_from_slice(b"This is an S/MIME signed message (RFC 8551).\r\n");
+    out.extend_from_slice(format!("--{boundary}\r\n").as_bytes());
+    // The entity ends in CRLF and the CRLF before the next boundary belongs to the boundary
+    // (RFC 2046 §5.1.1), so the signed bytes are the entity's, with its last CRLF.
+    out.extend_from_slice(&parts.entity);
+    out.extend_from_slice(format!("\r\n--{boundary}\r\n").as_bytes());
+    header(
+        &mut out,
+        "Content-Type",
+        &[
+            "application/pkcs7-signature;".to_owned(),
+            "name=\"smime.p7s\"".to_owned(),
+        ],
+    );
+    header(
+        &mut out,
+        "Content-Transfer-Encoding",
+        &["base64".to_owned()],
+    );
+    header(
+        &mut out,
+        "Content-Disposition",
+        &[
+            "attachment;".to_owned(),
+            "filename=\"smime.p7s\"".to_owned(),
+        ],
+    );
+    out.extend_from_slice(b"\r\n");
+    push_base64_lines(&mut out, signature);
+    out.extend_from_slice(format!("\r\n--{boundary}--\r\n").as_bytes());
+    out
+}
+
+/// The S/MIME signed message: `parts`' outer headers, then [`smime_signed_entity`].
+pub fn smime_signed_message(parts: &MessageParts, micalg: &str, signature: &[u8]) -> Vec<u8> {
+    let entity = smime_signed_entity(parts, micalg, signature);
+    let mut out = Vec::with_capacity(parts.headers.len().saturating_add(entity.len()));
+    out.extend_from_slice(&parts.headers);
+    out.extend_from_slice(&entity);
+    out
+}
+
+/// The S/MIME encrypted message (RFC 8551 §3.3): `parts`' outer headers, then `cms` (a DER
+/// ContentInfo holding the encrypted entity) as `application/pkcs7-mime` named `smime.p7m`,
+/// base64. `smime-type` is `authEnveloped-data` when `authenticated` (an AuthEnvelopedData,
+/// RFC 8551 §3.3), else `enveloped-data`. [`MessageParts::entity`] isn't written: the caller
+/// encrypted it (or the signed entity holding it) into `cms`.
+pub fn smime_enveloped_message(parts: &MessageParts, cms: &[u8], authenticated: bool) -> Vec<u8> {
+    let smime_type = if authenticated {
+        "authEnveloped-data"
+    } else {
+        "enveloped-data"
+    };
+    let mut out = Vec::with_capacity(
+        parts
+            .headers
+            .len()
+            .saturating_add(cms.len().saturating_mul(4) / 3)
+            .saturating_add(cms.len() / 38)
+            .saturating_add(512),
+    );
+    out.extend_from_slice(&parts.headers);
+    header(
+        &mut out,
+        "Content-Type",
+        &[
+            "application/pkcs7-mime;".to_owned(),
+            format!("smime-type={smime_type};"),
+            "name=\"smime.p7m\"".to_owned(),
+        ],
+    );
+    header(
+        &mut out,
+        "Content-Transfer-Encoding",
+        &["base64".to_owned()],
+    );
+    header(
+        &mut out,
+        "Content-Disposition",
+        &[
+            "attachment;".to_owned(),
+            "filename=\"smime.p7m\"".to_owned(),
+        ],
+    );
+    out.extend_from_slice(b"\r\n");
+    push_base64_lines(&mut out, cms);
+    out
+}
+
+/// `bytes` as base64 in 76-character lines, each ending in CRLF (RFC 2045 §6.8).
+fn push_base64_lines(out: &mut Vec<u8>, bytes: &[u8]) {
+    // 57 bytes make one 76-character line: no whole-input copy of the encoding.
+    for chunk in bytes.chunks(57) {
+        out.extend_from_slice(base64(chunk).as_bytes());
+        out.extend_from_slice(b"\r\n");
+    }
+}
+
 /// Armored text, each line ending in CRLF (armor is ASCII, RFC 9580 §6).
 fn push_crlf_lines(out: &mut Vec<u8>, text: &str) {
     for line in body_lines(text.trim_end_matches(['\r', '\n'])) {

@@ -151,6 +151,9 @@ fn an_old_database_gets_the_columns_with_their_defaults() -> R {
          ALTER TABLE outbox_deleted DROP COLUMN receipt;
          ALTER TABLE accounts DROP COLUMN schedule_recheck_at;
          ALTER TABLE accounts DROP COLUMN schedule_recheck_failures;
+         ALTER TABLE drafts DROP COLUMN security_scheme;
+         ALTER TABLE outbox DROP COLUMN security_scheme;
+         ALTER TABLE outbox_deleted DROP COLUMN security_scheme;
          DROP TABLE smime_cert_addresses; DROP TABLE smime_certs;
          PRAGMA user_version = 58;",
     )?;
@@ -204,6 +207,9 @@ fn an_upgrade_keeps_the_quick_look_for_a_failed_hand_over() -> R {
          ALTER TABLE outbox_deleted DROP COLUMN receipt;
          ALTER TABLE accounts DROP COLUMN schedule_recheck_at;
          ALTER TABLE accounts DROP COLUMN schedule_recheck_failures;
+         ALTER TABLE drafts DROP COLUMN security_scheme;
+         ALTER TABLE outbox DROP COLUMN security_scheme;
+         ALTER TABLE outbox_deleted DROP COLUMN security_scheme;
          DROP TABLE smime_cert_addresses; DROP TABLE smime_certs;
          PRAGMA user_version = 58;",
     )?;

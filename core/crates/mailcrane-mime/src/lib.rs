@@ -41,9 +41,9 @@ pub use bidi::{
 };
 pub use build::{
     build_message, build_parts, format_date, is_autocrypt_field, new_message_id,
-    pgp_encrypted_message, pgp_signed_message, AddressField, BuildError, CalendarPart,
-    DispositionReport, MessageParts, OutgoingAttachment, OutgoingMessage, TransferEncoding,
-    MAX_ATTACHMENT_BYTES,
+    pgp_encrypted_message, pgp_signed_message, smime_enveloped_message, smime_signed_entity,
+    smime_signed_message, AddressField, BuildError, CalendarPart, DispositionReport, MessageParts,
+    OutgoingAttachment, OutgoingMessage, TransferEncoding, MAX_ATTACHMENT_BYTES,
 };
 pub use filename::safe_filename;
 pub use filename::{is_default_ignorable, is_invisible};

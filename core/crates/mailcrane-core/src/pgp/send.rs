@@ -474,7 +474,7 @@ const HIDDEN_SUBJECT: &[u8] = b"Subject: ...\r\n";
 /// draft's own never reaches the server in the clear. Opening the copy reads
 /// the inner one back (`drafts::fields_from_server`). A draft without a
 /// subject is left as it is.
-fn protect_subject(parts: &mut mailcrane_mime::MessageParts) {
+pub(crate) fn protect_subject(parts: &mut mailcrane_mime::MessageParts) {
     let mut outer = Vec::with_capacity(parts.headers.len());
     let mut subject = Vec::new();
     let mut in_subject = false;

@@ -307,6 +307,9 @@ fn text_state_upgrade_from_0060_backfills_downloaded_bodies() -> R {
          ALTER TABLE accounts DROP COLUMN pgp_require_screen_lock;
          DROP INDEX idx_messages_text_state;
          ALTER TABLE messages DROP COLUMN text_state;
+         ALTER TABLE drafts DROP COLUMN security_scheme;
+         ALTER TABLE outbox DROP COLUMN security_scheme;
+         ALTER TABLE outbox_deleted DROP COLUMN security_scheme;
          DROP TABLE smime_cert_addresses; DROP TABLE smime_certs;
          PRAGMA user_version = 60;",
     )?;

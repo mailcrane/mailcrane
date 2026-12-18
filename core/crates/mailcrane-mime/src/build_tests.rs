@@ -886,3 +886,121 @@ fn a_read_receipt_is_a_disposition_report() {
     assert!(!built.contains("Original-Message-ID"), "{built}");
     assert!(!built.contains("Bcc:"), "{built}");
 }
+
+/// Bytes that stand for a DER CMS: what the builders write is only base64 of them.
+const FAKE_CMS: &[u8] = &[0x30, 0x82, 0x01, 0x00, 0xff, 0x00, 0x7f, 0x80, 0x0d, 0x0a];
+
+/// The base64 body of the part after `marker` (the part's headers), lines joined.
+fn base64_after(raw: &[u8], marker: &str) -> String {
+    let t = text(raw);
+    let Some(start) = t.find(marker) else {
+        panic!("no {marker}: {t}");
+    };
+    let body = &t[start..];
+    let body = body
+        .split_once("\r\n\r\n")
+        .map(|(_, b)| b)
+        .unwrap_or_default();
+    body.lines()
+        .take_while(|l| !l.is_empty() && !l.starts_with("--"))
+        .collect()
+}
+
+#[test]
+fn the_smime_signed_message_carries_the_entity_byte_for_byte() {
+    let mut d = draft();
+    d.bcc = vec![addr(None, "hidden@example.org")];
+    let p = parts(&d);
+    let raw = smime_signed_message(&p, "sha-256", FAKE_CMS);
+    assert_wire_format(&raw);
+    let headers = header_block(&raw);
+    assert!(!headers.to_ascii_lowercase().contains("\r\nbcc"));
+    assert!(headers.contains("multipart/signed;"), "{headers}");
+    assert!(
+        headers.contains("protocol=\"application/pkcs7-signature\";"),
+        "{headers}"
+    );
+    assert!(headers.contains("micalg=sha-256;"), "{headers}");
+    let t = text(&raw);
+    let boundary = format!("--=_mcss_{}", p.id);
+    // The entity sits between the first two boundaries exactly as signed (RFC 1847 §2.1).
+    let first = t.find(&format!("{boundary}\r\n")).expect("first boundary");
+    let signed_start = first + boundary.len() + 2;
+    let second = t[signed_start..]
+        .find(&format!("\r\n{boundary}\r\n"))
+        .expect("second boundary");
+    assert_eq!(&raw[signed_start..signed_start + second], &p.entity[..]);
+    assert!(t.contains("Content-Type: application/pkcs7-signature; name=\"smime.p7s\"\r\n"));
+    assert!(t.contains("Content-Disposition: attachment; filename=\"smime.p7s\"\r\n"));
+    assert_eq!(
+        base64_after(&raw, "application/pkcs7-signature"),
+        crate::build::base64(FAKE_CMS)
+    );
+    assert!(t.ends_with(&format!("\r\n{boundary}--\r\n")));
+    let parsed = parse_message(&raw).expect("parses");
+    assert_eq!(parsed.subject.as_deref(), Some("Lunch"));
+}
+
+#[test]
+fn the_smime_signed_entity_has_no_outer_headers() {
+    let p = parts(&draft());
+    let entity = smime_signed_entity(&p, "sha-384", FAKE_CMS);
+    assert_wire_format(&entity);
+    let t = text(&entity);
+    assert!(t.starts_with("Content-Type: multipart/signed;"), "{t}");
+    assert!(t.contains("micalg=sha-384;"), "{t}");
+    assert!(!t.contains("Subject:"), "{t}");
+    let mut whole = p.headers.clone();
+    whole.extend_from_slice(&entity);
+    assert_eq!(whole, smime_signed_message(&p, "sha-384", FAKE_CMS));
+}
+
+#[test]
+fn a_hostile_smime_micalg_cant_break_the_header() {
+    let raw = smime_signed_message(&parts(&draft()), "SHA-256\r\nBcc: x\"", FAKE_CMS);
+    let headers = header_block(&raw);
+    assert!(headers.contains("micalg=sha-256bccx;"), "{headers}");
+    assert!(!headers.to_ascii_lowercase().contains("\r\nbcc"));
+    let raw = smime_signed_message(&parts(&draft()), "\"\r\n", FAKE_CMS);
+    assert!(header_block(&raw).contains("micalg=sha-256;"));
+}
+
+#[test]
+fn the_smime_enveloped_message_holds_the_cms_only() {
+    let mut d = draft();
+    d.body_text = "CANARY-668".into();
+    let p = parts(&d);
+    for (authenticated, smime_type) in [(false, "enveloped-data"), (true, "authEnveloped-data")] {
+        let raw = smime_enveloped_message(&p, FAKE_CMS, authenticated);
+        assert_wire_format(&raw);
+        let t = text(&raw);
+        assert!(!t.contains("CANARY-668"));
+        let headers = header_block(&raw);
+        assert!(headers.contains("Subject: Lunch"), "{headers}");
+        assert!(
+            headers.contains(&format!(
+                "Content-Type: application/pkcs7-mime; smime-type={smime_type};"
+            )),
+            "{headers}"
+        );
+        assert!(headers.contains("name=\"smime.p7m\""), "{headers}");
+        assert!(
+            headers.contains("Content-Transfer-Encoding: base64"),
+            "{headers}"
+        );
+        assert!(headers.contains("Content-Disposition: attachment; filename=\"smime.p7m\""));
+        let body = t.split_once("\r\n\r\n").map(|(_, b)| b).unwrap_or_default();
+        assert_eq!(body.replace("\r\n", ""), crate::build::base64(FAKE_CMS));
+    }
+}
+
+#[test]
+fn smime_base64_lines_stay_within_76_characters() {
+    let cms = vec![0xa5u8; 1000];
+    let raw = smime_enveloped_message(&parts(&draft()), &cms, false);
+    assert_wire_format(&raw);
+    let t = text(&raw);
+    let body = t.split_once("\r\n\r\n").map(|(_, b)| b).unwrap_or_default();
+    assert!(body.lines().all(|l| l.len() <= 76));
+    assert_eq!(body.replace("\r\n", ""), crate::build::base64(&cms));
+}

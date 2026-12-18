@@ -247,6 +247,8 @@ impl From<ComposeSecurity> for core::ComposeSecurity {
             sign: s.sign,
             encrypt: s.encrypt,
             allow_unencrypted: s.allow_unencrypted,
+            // OpenPGP until the S/MIME choice crosses the bridge (#668, part B).
+            scheme: core::Scheme::OpenPgp,
         }
     }
 }

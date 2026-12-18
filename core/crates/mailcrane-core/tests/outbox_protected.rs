@@ -25,6 +25,7 @@ const BOTH: ComposeSecurity = ComposeSecurity {
     sign: true,
     encrypt: true,
     allow_unencrypted: false,
+    scheme: mailcrane_core::compose::Scheme::OpenPgp,
 };
 
 fn fixture(name: &str) -> Vec<u8> {
@@ -325,7 +326,8 @@ async fn undo_and_edit_decrypt_the_message_and_need_the_key() {
         saved.fields.security,
         mailcrane_store::DraftSecurity {
             sign: true,
-            encrypt: true
+            encrypt: true,
+            scheme: mailcrane_store::SecurityScheme::OpenPgp,
         }
     );
     let again = mailcrane_core::drafts::compose_of_fields(w.account, saved.fields.clone());

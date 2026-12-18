@@ -792,6 +792,8 @@ fn migration_0045_keeps_existing_snoozes_and_notices() -> R {
              ALTER TABLE snoozes DROP COLUMN sender;
              ALTER TABLE snooze_notices DROP COLUMN destination_folder_id;
              ALTER TABLE accounts DROP COLUMN jmap_bearer;
+             ALTER TABLE drafts DROP COLUMN security_scheme;
+             ALTER TABLE outbox DROP COLUMN security_scheme;
              DROP TABLE smime_cert_addresses; DROP TABLE smime_certs;
              PRAGMA user_version = 44;",
         )?;
@@ -1097,6 +1099,9 @@ fn at_v55(path: &std::path::Path, rows: &str) -> Result<(), rusqlite::Error> {
          ALTER TABLE accounts DROP COLUMN schedule_recheck_failures;
          ALTER TABLE drafts DROP COLUMN forward_excluded;
          {rows}
+         ALTER TABLE drafts DROP COLUMN security_scheme;
+         ALTER TABLE outbox DROP COLUMN security_scheme;
+         ALTER TABLE outbox_deleted DROP COLUMN security_scheme;
          DROP TABLE smime_cert_addresses; DROP TABLE smime_certs;
          PRAGMA user_version = 55;"
     ))

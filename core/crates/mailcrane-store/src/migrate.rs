@@ -73,6 +73,7 @@ pub(crate) const MIGRATIONS: &[&str] = &[
     include_str!("../migrations/0065_draft_upload_floor.sql"),
     include_str!("../migrations/0066_jmap_search_rows.sql"),
     include_str!("../migrations/0067_smime_certs.sql"),
+    include_str!("../migrations/0068_security_scheme.sql"),
 ];
 
 /// The first line of a migration that rebuilds a table others reference
@@ -397,9 +398,14 @@ mod tests {
         // (#264, #949), 0035's (#975), 0037's (#999), 0038's (#1053), 0039's (#1129; 0038's
         // per-copy session columns are dropped again), 0040's (#1042), 0042's (#1261), 0044's
         // (#1350), 0045's (#1386), 0047's (#528), 0048's (#527), 0050's (#1347), 0059's
-        // (#1973), 0060's (#264), 0061's (#2052), 0062's (#2030).
+        // (#1973), 0060's (#264), 0061's (#2052), 0062's (#2030), 0068's (#668).
         let mut out = sql
             .replace(" AUTOINCREMENT", "")
+            .replace(
+                ", security_scheme INTEGER NOT NULL DEFAULT 0 \
+                 CHECK (security_scheme IN (0, 1))",
+                "",
+            )
             .replace(
                 ", pgp_require_screen_lock INTEGER NOT NULL DEFAULT 0 \
                  CHECK (pgp_require_screen_lock IN (0, 1))",
