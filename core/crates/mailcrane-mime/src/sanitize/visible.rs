@@ -3077,6 +3077,10 @@ mod tests {
             "none  REPEAT",
             "white none",
             "none white repeat",
+            "text",
+            "none text",
+            "text fixed",
+            "white text left top",
         ] {
             let style = format!("color:#fff;background-color:#000;background:{value}");
             if !visible(&[("span", &style)], "x").is_empty() {
@@ -3095,6 +3099,8 @@ mod tests {
             "black none black",
             "repeat round space",
             "left top center",
+            "text text",
+            "text none text",
         ] {
             let style = format!("color:#fff;background-color:#000;background:{value}");
             if visible(&[("span", &style)], "x") != "x" {
