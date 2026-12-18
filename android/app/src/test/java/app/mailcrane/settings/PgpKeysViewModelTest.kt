@@ -403,6 +403,32 @@ class PgpKeysViewModelTest {
     }
 
     @Test
+    fun aFilePickedWhileADialogIsOpenIsReadOnceItCloses() {
+        val key = pgpKey()
+        core.keys += key
+        val vm = viewModel()
+        vm.askDelete(key)
+        vm.filePicked(uri)
+        assertEquals(PgpDialog.Delete(key), vm.state.value.dialog)
+        vm.cancelDialog()
+        // The screen hands the accounts over again once nothing is in the way.
+        vm.setAccounts(listOf(alice))
+        assertTrue(vm.state.value.dialog is PgpDialog.Import)
+    }
+
+    @Test
+    fun aSaveReturningToANewViewModelRemovesTheEmptyFileAndSaysSo() {
+        // The app was closed while the "save as" was open: the export it held is gone.
+        val vm = viewModel()
+        vm.saveTo(saveUri)
+        assertEquals(listOf(saveUri), files.discarded)
+        assertTrue(files.written.isEmpty())
+        assertEquals(PgpError(R.string.pgp_save_failed_title, R.string.pgp_save_lost), vm.state.value.error)
+        vm.saveTo(null)
+        assertEquals(listOf(saveUri), files.discarded)
+    }
+
+    @Test
     fun deletesAfterConfirmation() {
         val key = pgpKey()
         core.keys += key

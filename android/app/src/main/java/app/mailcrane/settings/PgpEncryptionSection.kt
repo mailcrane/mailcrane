@@ -39,6 +39,8 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import kotlin.random.Random
 
 internal const val PGP_ENCRYPTION_TAG = "pgp-encryption"
@@ -83,26 +85,44 @@ class PgpEncryptionViewModel
         // Random start, as in PgpKeysViewModel: the composable's saved last request must not match a new one.
         private var authSeq = Random.nextLong(0L, Long.MAX_VALUE / 2)
 
+        /** Prefer-encryption writes, one at a time, so the last tap is the value the core keeps. */
+        private val preferWrites = Mutex()
+
+        /** The prefer-encryption value the core holds, as far as this view model knows. */
+        private var preferSaved: Boolean? = null
+
         init {
             viewModelScope.launch {
                 val prefer = read { core.getPreferEncrypt(accountId) }
+                preferSaved = prefer
                 val lock = read { core.getScreenLock(accountId) }
                 mutableState.update { it.copy(preferEncrypt = prefer, screenLock = lock) }
             }
         }
 
-        /** Saved at once; set back if it can't be. */
+        /**
+         * Saved at once; set back if it can't be. Quick taps queue: each write saves the switch's value when its turn
+         * comes, so the core ends with what the switch shows, whichever order the calls would have finished in.
+         */
         fun setPreferEncrypt(prefer: Boolean) {
             val before = mutableState.value.preferEncrypt ?: return
             if (prefer == before) return
             mutableState.update { it.copy(preferEncrypt = prefer) }
             viewModelScope.launch {
-                try {
-                    core.setPreferEncrypt(accountId, prefer)
-                } catch (e: CancellationException) {
-                    throw e
-                } catch (_: Exception) {
-                    mutableState.update { if (it.preferEncrypt == prefer) it.copy(preferEncrypt = before) else it }
+                preferWrites.withLock {
+                    val want = mutableState.value.preferEncrypt ?: return@withLock
+                    val saved = preferSaved
+                    if (want == saved) return@withLock
+                    try {
+                        core.setPreferEncrypt(accountId, want)
+                        preferSaved = want
+                    } catch (e: CancellationException) {
+                        throw e
+                    } catch (_: Exception) {
+                        mutableState.update {
+                            if (it.preferEncrypt == want && saved != null) it.copy(preferEncrypt = saved) else it
+                        }
+                    }
                 }
             }
         }

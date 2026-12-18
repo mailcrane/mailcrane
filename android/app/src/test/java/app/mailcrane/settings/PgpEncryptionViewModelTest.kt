@@ -3,6 +3,7 @@ package app.mailcrane.settings
 import android.app.Application
 import app.mailcrane.core.PgpFailure
 import app.mailcrane.security.AppLock
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.test.UnconfinedTestDispatcher
@@ -53,6 +54,21 @@ class PgpEncryptionViewModelTest {
         core.preferFails = true
         vm.setPreferEncrypt(false)
         assertEquals(true, vm.state.value.preferEncrypt)
+    }
+
+    @Test
+    fun quickTapsSaveTheLastValueWhicheverCallWouldFinishFirst() {
+        // Each core call waits on its own gate; the second is let go first.
+        val first = CompletableDeferred<Unit>()
+        val second = CompletableDeferred<Unit>()
+        core.preferGates += listOf(first, second)
+        val vm = viewModel()
+        vm.setPreferEncrypt(true)
+        vm.setPreferEncrypt(false)
+        second.complete(Unit)
+        first.complete(Unit)
+        assertEquals(false, vm.state.value.preferEncrypt)
+        assertEquals(false, core.prefer[1])
     }
 
     @Test

@@ -206,7 +206,10 @@ class PgpKeysViewModel
             val current = mutableState.value.accountId
             val next = current?.takeIf { it in ids } ?: ids.firstOrNull()
             if (next != current || (next != null && mutableState.value.keys == null)) selectAccount(next)
-            if (mutableState.value.accountId != null) {
+            val now = mutableState.value
+            // A file picked before the page was ready is read now: the screen calls this again whenever a dialog
+            // closes or a call ends, so one waiting on those is read then.
+            if (now.accountId != null && now.dialog == null && !now.busy) {
                 pendingUri?.let { uri ->
                     pendingUri = null
                     filePicked(uri)
@@ -326,10 +329,10 @@ class PgpKeysViewModel
         /** The picker returned [uri]: read it once, then show its keys. */
         fun filePicked(uri: Uri) {
             val now = mutableState.value
-            if (now.dialog != null || now.busy) return
             val accountId = now.accountId
-            if (accountId == null) {
-                // The page is new and its accounts not set yet: the file is read once they are.
+            if (accountId == null || now.dialog != null || now.busy) {
+                // The page is new and its accounts not set yet, or a dialog or call is in the way: the file is read
+                // once they are set, or it is over (setAccounts).
                 pendingUri = uri
                 return
             }
@@ -496,10 +499,22 @@ class PgpKeysViewModel
 
         /** The "save as" returned [uri], or null when it was cancelled: the export is written, then zeroed. */
         fun saveTo(uri: Uri?) {
-            val request = mutableState.value.save ?: return
+            val request = mutableState.value.save
             val bytes = pendingSave
+            if (request == null || bytes == null) {
+                // Nothing to write: the app was closed while the "save as" was open, and the key went with it. The
+                // empty document the picker made is removed, and the screen says the key wasn't saved.
+                if (uri != null) {
+                    mutableState.update {
+                        it.copy(save = null, error = PgpError(R.string.pgp_save_failed_title, R.string.pgp_save_lost))
+                    }
+                    viewModelScope.launch { files.discard(uri) }
+                } else if (request != null) {
+                    mutableState.update { if (it.save == request) it.copy(save = null) else it }
+                }
+                return
+            }
             mutableState.update { if (it.save == request) it.copy(save = null) else it }
-            if (bytes == null) return
             pendingSave = null
             if (uri == null) {
                 bytes.fill(0)

@@ -237,10 +237,15 @@ internal class FakePgpCore : PgpKeysCore {
         return prefer[accountId] ?: false
     }
 
+    /** Gates for the prefer-encryption writes, in call order: each call waits on its own, when there is one. */
+    val preferGates = mutableListOf<CompletableDeferred<Unit>>()
+    private var preferCalls = 0
+
     override suspend fun setPreferEncrypt(
         accountId: Long,
         mutual: Boolean,
     ) {
+        preferGates.getOrNull(preferCalls++)?.await()
         if (preferFails) throw IllegalStateException("settings")
         prefer[accountId] = mutual
     }
@@ -265,5 +270,11 @@ internal class FakePgpFiles(
     ): Boolean {
         written += uri to bytes.copyOf()
         return writeOk
+    }
+
+    val discarded = mutableListOf<Uri>()
+
+    override suspend fun discard(uri: Uri) {
+        discarded += uri
     }
 }

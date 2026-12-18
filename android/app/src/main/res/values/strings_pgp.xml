@@ -164,6 +164,7 @@
     <string name="pgp_delete_failed_title">The key wasn\'t deleted</string>
     <string name="pgp_remove_failed_title">Nothing was removed</string>
     <string name="pgp_acknowledge_failed_title">The key wasn\'t marked</string>
+    <string name="pgp_save_lost">Mailcrane was closed while you chose where to save, so the key wasn\'t saved. Export it again.</string>
     <string name="pgp_no_file_app">This phone has no app for picking or saving files.</string>
     <string name="pgp_save_failed_title">The file wasn\'t saved</string>
     <string name="pgp_save_failed">The file couldn\'t be written. Pick another place and try again.</string>
