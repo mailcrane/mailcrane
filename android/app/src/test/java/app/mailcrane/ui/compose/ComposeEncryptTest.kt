@@ -268,11 +268,13 @@ class ComposeEncryptTest {
         vm.onRecipientInput(RecipientField.TO, "bob@example.net,")
         assertEquals(AutocryptRecommendation.ENCRYPT, vm.state.value.encryptionAdvice)
         assertTrue(vm.state.value.encrypt)
-        // On by the recommendation, it is no edit of the user's.
-        assertFalse(vm.state.value.edited)
+        // On by the recommendation, it is no edit of the user's: what [edited] compares with moves with it. (The
+        // recipient typed is an edit, so [edited] itself is true here.)
+        assertTrue(vm.state.value.filled.encrypt)
         vm.onRecipientInput(RecipientField.TO, "carol@example.com,")
         assertEquals(AutocryptRecommendation.DISABLE, vm.state.value.encryptionAdvice)
         assertFalse(vm.state.value.encrypt)
+        assertFalse(vm.state.value.filled.encrypt)
         // Each chip says whether its recipient has a key.
         assertEquals(AutocryptRecommendation.ENCRYPT, vm.state.value.recipientKeys["bob@example.net"])
         assertEquals(AutocryptRecommendation.DISABLE, vm.state.value.recipientKeys["carol@example.com"])
