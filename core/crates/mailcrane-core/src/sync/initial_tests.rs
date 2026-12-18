@@ -721,6 +721,16 @@ fn a_database_failure_logs_the_sqlite_code_but_no_values() {
 
 /// A message header in `folder`, seen and flagged.
 fn stored_header(store: &Store, folder: FolderId, uid: u32) -> MessageId {
+    stored_header_clipped(store, folder, uid, false)
+}
+
+/// [`stored_header`], with header sync's guess at the paperclip (`has_attachments`).
+fn stored_header_clipped(
+    store: &Store,
+    folder: FolderId,
+    uid: u32,
+    has_attachments: bool,
+) -> MessageId {
     store
         .upsert_message_header(&mailcrane_store::NewMessageHeader {
             folder_id: folder,
@@ -743,7 +753,7 @@ fn stored_header(store: &Store, folder: FolderId, uid: u32) -> MessageId {
                 ..Default::default()
             },
             keywords_json: "[]".into(),
-            has_attachments: false,
+            has_attachments,
             snippet: String::new(),
             attachment_names: None,
         })
@@ -1515,6 +1525,45 @@ fn a_signed_or_encrypted_message_has_no_attachments_flag() {
         let header = store.get_message_header(id).expect("read").expect("row");
         assert!(!header.details.has_attachments, "{name}");
     }
+}
+
+/// A message that is one `smime.p7m` (#2443) stores no attachment row and loses the paperclip
+/// header sync guessed from its `attachment` disposition once its body arrives; a `smime.p7m`
+/// someone attached beside the text keeps both.
+#[test]
+fn an_smime_messages_own_p7m_is_no_attachment() {
+    let (store, _account, folder) = setup_synced();
+    for (uid, name) in (1..).zip([
+        "enveloped-aes128.eml",
+        "auth-enveloped-gcm.eml",
+        "signed-opaque-stream.eml",
+    ]) {
+        let id = stored_header_clipped(&store, folder, uid, true);
+        super::save_body(&store, id, None, &smime_fixture(name)).expect("saved");
+        assert!(
+            store.list_attachments(id).expect("parts").is_empty(),
+            "{name}"
+        );
+        let header = store.get_message_header(id).expect("read").expect("row");
+        assert!(!header.details.has_attachments, "{name}");
+    }
+    let attached = b"From: ana@example.net\r\nTo: bob@example.org\r\nSubject: file\r\n\
+MIME-Version: 1.0\r\nContent-Type: multipart/mixed; boundary=\"b\"\r\n\r\n\
+--b\r\nContent-Type: text/plain\r\n\r\nThe encrypted file you asked for.\r\n\
+--b\r\nContent-Type: application/pkcs7-mime; smime-type=enveloped-data; name=\"smime.p7m\"\r\n\
+Content-Disposition: attachment; filename=\"smime.p7m\"\r\n\
+Content-Transfer-Encoding: base64\r\n\r\nMA0KAQI=\r\n--b--\r\n";
+    let id = stored_header_clipped(&store, folder, 9, true);
+    super::save_body(&store, id, None, attached).expect("saved");
+    let names: Vec<_> = store
+        .list_attachments(id)
+        .expect("parts")
+        .into_iter()
+        .filter_map(|a| a.details.filename)
+        .collect();
+    assert_eq!(names, ["smime.p7m"]);
+    let header = store.get_message_header(id).expect("read").expect("row");
+    assert!(header.details.has_attachments);
 }
 
 /// An `encrypted.asc` someone attached to a plain message is a file of theirs: it stays.

@@ -667,9 +667,147 @@ fn the_smime_signature_part_is_a_protocol_part() {
         .expect("the parser lists the p7s");
     assert_eq!(ids, std::slice::from_ref(&p7s.part_id));
     assert_eq!(mailcrane_mime::protocol_parts(SMIME_SIGNED), ids);
-    // Until the FFI opens it, a pkcs7-mime body stays a file (see protocol_part_ids).
-    let enveloped = pkcs7_mime("application/pkcs7-mime; smime-type=enveloped-data");
-    assert!(protocol_part_ids(&enveloped).is_empty());
+}
+
+fn smime_fixture(name: &str) -> Vec<u8> {
+    let path = format!(
+        "{}/../../../tests/fixtures/smime/messages/{name}",
+        env!("CARGO_MANIFEST_DIR")
+    );
+    std::fs::read(&path).unwrap_or_else(|e| panic!("{path}: {e}"))
+}
+
+/// The files of `raw` the reader lists and a forward takes, by name (or type, for a part with no
+/// name), after checking that the two lists agree.
+fn listed_files(raw: &[u8]) -> Vec<String> {
+    let parsed = mailcrane_mime::parse_message(raw).unwrap();
+    let listed = mailcrane_mime::listed_part_ids(raw, &parsed);
+    assert_eq!(mailcrane_mime::forwarded_part_ids(raw, &parsed), listed);
+    listed
+        .iter()
+        .map(|id| {
+            let a = parsed
+                .attachments
+                .iter()
+                .find(|a| &a.part_id == id)
+                .unwrap();
+            a.filename.clone().unwrap_or_else(|| a.mime_type.clone())
+        })
+        .collect()
+}
+
+/// The part id of `raw`'s one parsed attachment.
+fn only_attachment(raw: &[u8]) -> String {
+    let parsed = mailcrane_mime::parse_message(raw).unwrap();
+    let [a] = parsed.attachments.as_slice() else {
+        panic!("{:?}", parsed.attachments);
+    };
+    a.part_id.clone()
+}
+
+#[test]
+fn a_whole_message_smime_p7m_is_a_protocol_part() {
+    // #2443: enveloped-data, authEnveloped-data and signed-data, as other clients send them.
+    for name in [
+        "enveloped-aes128.eml",
+        "auth-enveloped-gcm.eml",
+        "signed-opaque-stream.eml",
+    ] {
+        let raw = smime_fixture(name);
+        assert_eq!(protocol_part_ids(&raw), [only_attachment(&raw)], "{name}");
+        assert_eq!(
+            mailcrane_mime::protocol_parts(&raw),
+            [only_attachment(&raw)]
+        );
+        assert!(listed_files(&raw).is_empty(), "{name}");
+    }
+}
+
+#[test]
+fn every_form_of_a_whole_message_pkcs7_mime_is_a_protocol_part() {
+    for content_type in [
+        "application/pkcs7-mime; smime-type=enveloped-data; name=smime.p7m",
+        "application/pkcs7-mime; smime-type=authEnveloped-data",
+        "application/pkcs7-mime; smime-type=signed-data; name=smime.p7m",
+        "application/x-pkcs7-mime; smime-type=enveloped-data; name=smime.p7m",
+        "Application/PKCS7-Mime; smime-type=\" Enveloped-Data \"",
+        "application/pkcs7-mime; smime-type=compressed-data",
+        // No smime-type, as older clients send it, and no name or another one.
+        "application/pkcs7-mime",
+        "application/pkcs7-mime; name=letter.bin",
+    ] {
+        let mut raw = pkcs7_mime(content_type);
+        raw.splice(
+            ..0,
+            b"Content-Disposition: attachment; filename=smime.p7m\r\n"
+                .iter()
+                .copied(),
+        );
+        assert_eq!(
+            protocol_part_ids(&raw),
+            [only_attachment(&raw)],
+            "{content_type}"
+        );
+        assert!(listed_files(&raw).is_empty(), "{content_type}");
+        // The only child of a `multipart/mixed`, which protection opens the same way.
+        let wrapped = format!(
+            "From: a@example.org\r\nContent-Type: multipart/mixed; boundary=b\r\n\r\n--b\r\n\
+Content-Type: {content_type}\r\nContent-Disposition: attachment; filename=smime.p7m\r\n\
+Content-Transfer-Encoding: base64\r\n\r\nMA0KAQI=\r\n--b--\r\n"
+        );
+        let wrapped = wrapped.as_bytes();
+        assert_eq!(
+            protocol_part_ids(wrapped),
+            [only_attachment(wrapped)],
+            "{content_type}"
+        );
+        assert!(listed_files(wrapped).is_empty(), "{content_type}");
+    }
+    // `certs-only` carries certificates and protects nothing: they stay a file to save.
+    let certs = pkcs7_mime("application/pkcs7-mime; smime-type=certs-only; name=smime.p7c");
+    assert!(protocol_part_ids(&certs).is_empty());
+}
+
+#[test]
+fn a_smime_p7m_someone_attached_stays_a_file() {
+    // The rule is the message's own structure, not the file name (#2443), as for PGP's
+    // `encrypted.asc`: here the p7m sits beside the text.
+    let raw = b"From: a@example.org\r\nContent-Type: multipart/mixed; boundary=b\r\n\r\n\
+--b\r\nContent-Type: text/plain\r\n\r\nThe encrypted file you asked for.\r\n\
+--b\r\nContent-Type: application/pkcs7-mime; smime-type=enveloped-data; name=smime.p7m\r\n\
+Content-Disposition: attachment; filename=smime.p7m\r\nContent-Transfer-Encoding: base64\r\n\r\n\
+MA0KAQI=\r\n--b--\r\n";
+    assert!(protocol_part_ids(raw).is_empty());
+    assert_eq!(listed_files(raw), ["smime.p7m"]);
+    // A real PDF named smime.p7m on a plain message, and a p7m in another multipart.
+    let pdf = b"From: a@example.org\r\nContent-Type: multipart/mixed; boundary=b\r\n\r\n\
+--b\r\nContent-Type: text/plain\r\n\r\nhi\r\n\
+--b\r\nContent-Type: application/pdf; name=smime.p7m\r\n\
+Content-Disposition: attachment; filename=smime.p7m\r\n\r\n%PDF-1.4\r\n--b--\r\n";
+    assert!(protocol_part_ids(pdf).is_empty());
+    assert_eq!(listed_files(pdf), ["smime.p7m"]);
+    let alternative =
+        b"From: a@example.org\r\nContent-Type: multipart/alternative; boundary=b\r\n\r\n\
+--b\r\nContent-Type: application/pkcs7-mime; smime-type=enveloped-data; name=smime.p7m\r\n\
+Content-Disposition: attachment; filename=smime.p7m\r\nContent-Transfer-Encoding: base64\r\n\r\n\
+MA0KAQI=\r\n--b--\r\n";
+    assert!(protocol_part_ids(alternative).is_empty());
+}
+
+#[test]
+fn a_real_file_in_an_smime_signed_message_stays_listed() {
+    // #2443: a `multipart/signed` whose signed entity carries a PDF; only the `smime.p7s` goes.
+    let raw = b"From: a@example.org\r\n\
+Content-Type: multipart/signed; protocol=\"application/pkcs7-signature\"; micalg=sha-256; boundary=s\r\n\r\n\
+--s\r\nContent-Type: multipart/mixed; boundary=m\r\n\r\n\
+--m\r\nContent-Type: text/plain\r\n\r\nThe report.\r\n\
+--m\r\nContent-Type: application/pdf; name=report.pdf\r\n\
+Content-Disposition: attachment; filename=report.pdf\r\n\r\n%PDF-1.4\r\n--m--\r\n\
+--s\r\nContent-Type: application/pkcs7-signature; name=smime.p7s\r\n\
+Content-Disposition: attachment; filename=smime.p7s\r\nContent-Transfer-Encoding: base64\r\n\r\n\
+MA0KAQI=\r\n--s--\r\n";
+    assert_eq!(protocol_part_ids(raw).len(), 1);
+    assert_eq!(listed_files(raw), ["report.pdf"]);
 }
 
 #[test]
