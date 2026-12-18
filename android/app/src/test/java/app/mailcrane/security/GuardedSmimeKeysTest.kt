@@ -72,6 +72,10 @@ class GuardedSmimeKeysTest {
          */
         @Volatile var invalidatedAtInit = false
 
+        /** Signing operations started ([Signature.initSign] passed) and finished ([Signature.sign] returned). */
+        val started = AtomicInteger()
+        val finished = AtomicInteger()
+
         /** Imports running now, and whether two ever ran at once. */
         val inImport = AtomicInteger()
 
@@ -120,6 +124,46 @@ class GuardedSmimeKeysTest {
         override fun hardwareBacked(alias: String): Boolean = false
     }
 
+    /**
+     * A JCA [Signature] over the platform's own, counting each operation started and finished, and throwing
+     * [KeyPermanentlyInvalidatedException] from `initSign` while [FakeEntries.invalidatedAtInit] is set.
+     */
+    private class CountingSignature(
+        algorithm: String,
+        private val fake: FakeEntries,
+    ) : Signature(algorithm) {
+        private val real = Signature.getInstance(algorithm)
+
+        override fun engineInitVerify(publicKey: PublicKey) = real.initVerify(publicKey)
+
+        override fun engineInitSign(privateKey: PrivateKey) {
+            if (fake.invalidatedAtInit) throw KeyPermanentlyInvalidatedException()
+            real.initSign(privateKey)
+            fake.started.incrementAndGet()
+        }
+
+        override fun engineUpdate(b: Byte) = real.update(b)
+
+        override fun engineUpdate(
+            b: ByteArray,
+            off: Int,
+            len: Int,
+        ) = real.update(b, off, len)
+
+        override fun engineSign(): ByteArray = real.sign().also { fake.finished.incrementAndGet() }
+
+        override fun engineVerify(sigBytes: ByteArray): Boolean = real.verify(sigBytes)
+
+        @Deprecated("Unused: no parameters are set.")
+        override fun engineSetParameter(
+            param: String,
+            value: Any,
+        ) = Unit
+
+        @Deprecated("Unused: no parameters are read.")
+        override fun engineGetParameter(param: String): Any? = null
+    }
+
     private class Identity(
         val key: PrivateKey,
         val chain: List<X509Certificate>,
@@ -143,10 +187,7 @@ class GuardedSmimeKeysTest {
             fake,
             validator,
             isMainThread = { false },
-            initSign = { signer, key ->
-                if (fake.invalidatedAtInit) throw KeyPermanentlyInvalidatedException()
-                signer.initSign(key)
-            },
+            newSignature = { CountingSignature(it, fake) },
         )
 
     private fun certificate(name: String): X509Certificate =
@@ -339,6 +380,9 @@ class GuardedSmimeKeysTest {
         }
         fake.invalidatedAtInit = false
         fake.invalidatedAtLoad = false
+        // Every operation the probe and sign started was finished: none is left holding a Keystore slot.
+        assertTrue(fake.started.get() > 0)
+        assertEquals(fake.started.get(), fake.finished.get())
         // Missing: false and false.
         fake.delete(EC_ALIAS)
         assertFalse(keys.hasKey(EC_ALIAS))

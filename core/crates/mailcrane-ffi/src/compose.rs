@@ -845,8 +845,9 @@ fn prepare(
 }
 
 /// The platform keystore's key operations for one protected send or scheme
-/// choice (#668): the installed S/MIME keys, whose `has_key` also notes when
-/// the keystore couldn't answer (nothing installed, or a platform failure).
+/// choice (#668): the installed S/MIME keys, whose `has_key` means a usable
+/// key (the platform's `key_usable`, #2452) and also notes when the keystore
+/// couldn't answer (nothing installed, or a platform failure).
 /// Core reads "no key" as "no certificate of your own"; [`with_smime_keys`]
 /// and [`choose_scheme`] tell the two apart. Once the keystore has failed to
 /// answer, every later `has_key` is false too, so core never falls back to

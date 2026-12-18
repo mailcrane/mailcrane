@@ -436,11 +436,16 @@ impl SmimeKeyOps for ForeignSmimeKeys {
         Ok(key)
     }
 
-    /// A usable key, as the trait promises (#2452): the platform's `key_usable`, never its
-    /// `has_key`, so a permanently invalidated key that keeps its entry counts as missing. A
-    /// keystore that can't answer is `false` too (logged by `mapped`).
+    /// Whether a key is stored under `alias` (the platform's `has_key`), for the paths that use
+    /// a key the message already names: decrypt (whose unwrap reports `Invalidated` itself,
+    /// shown as keys unavailable) and registering a key just imported. Asking the platform's
+    /// `key_usable` here would sign once per unwrap, and a busy keystore or one that wants the
+    /// user to authenticate would read as no key instead of its real outcome (#2469 review).
+    /// Where an own key is *chosen* (scheme choice, send, the certificate list), the FFI asks
+    /// [`ForeignSmimeKeys::key_usable`] instead (#2452). A keystore that can't answer is
+    /// `false` (logged by `mapped`).
     fn has_key(&self, alias: &str) -> bool {
-        self.key_usable(alias).unwrap_or(false)
+        self.key_present(alias).unwrap_or(false)
     }
 }
 
@@ -1057,10 +1062,11 @@ pub(crate) mod tests {
         }
     }
 
-    /// #2452: `has_key` is the trait's "a usable key", from the platform's `key_usable`;
-    /// `key_present` stays "an entry, usable or not", from its `has_key`.
+    /// #2452: `key_usable` is "can sign now", from the platform's `key_usable`, for choosing an
+    /// own key; `has_key` and `key_present` stay "an entry, usable or not", from its `has_key`,
+    /// so decrypt never runs the probe (#2469 review).
     #[test]
-    fn has_key_means_usable_and_key_present_means_stored() {
+    fn key_usable_means_usable_and_has_key_means_stored() {
         for p12 in ["alice-pbes2-aes.p12", "carol-p256.p12"] {
             let fake = FakePlatformSmimeKeys::new(Vec::new());
             let keys = imported(&fake, p12);
@@ -1070,7 +1076,7 @@ pub(crate) mod tests {
             fake.invalidate(ALIAS);
             assert_eq!(keys.key_present(ALIAS), Ok(true), "{p12}");
             assert_eq!(keys.key_usable(ALIAS), Ok(false), "{p12}");
-            assert!(!keys.has_key(ALIAS), "{p12}");
+            assert!(keys.has_key(ALIAS), "{p12}");
             assert_eq!(
                 keys.sign(ALIAS, SignatureAlgorithm::EcdsaSha256, &[0; 32]),
                 Err(KeyOpsError::Invalidated),
@@ -1101,15 +1107,14 @@ pub(crate) mod tests {
             ),
             (SmimeKeysError::Unsupported, Err(KeyOpsError::Unsupported)),
         ] {
-            // `has_key` answers yes and `key_usable` fails: not usable, and no crash.
+            // The platform's `has_key` answers yes and `key_usable` fails: not usable, no
+            // crash, and the stored answer is untouched.
             fake.fail_usable_with(Some(err.clone()));
             assert_eq!(keys.key_present(ALIAS), Ok(true), "{err:?}");
             assert_eq!(keys.key_usable(ALIAS), usable, "{err:?}");
-            assert!(!keys.has_key(ALIAS), "{err:?}");
+            assert!(keys.has_key(ALIAS), "{err:?}");
         }
         fake.fail_usable_with(None);
-        assert!(keys.has_key(ALIAS));
-        // Asked every time, never cached: an invalidation between two calls is seen.
         let asked = |fake: &FakePlatformSmimeKeys| {
             fake.calls
                 .lock()
@@ -1118,10 +1123,14 @@ pub(crate) mod tests {
                 .filter(|c| **c == "key_usable")
                 .count()
         };
+        // `has_key` never runs the probe.
         let before = asked(&fake);
         assert!(keys.has_key(ALIAS));
+        assert_eq!(asked(&fake), before);
+        // Asked every time, never cached: an invalidation between two calls is seen.
+        assert_eq!(keys.key_usable(ALIAS), Ok(true));
         fake.invalidate(ALIAS);
-        assert!(!keys.has_key(ALIAS));
+        assert_eq!(keys.key_usable(ALIAS), Ok(false));
         assert_eq!(asked(&fake), before + 2);
         // Nothing installed: false, as before.
         assert!(!not_installed().has_key(ALIAS));

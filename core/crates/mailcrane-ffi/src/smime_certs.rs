@@ -152,8 +152,9 @@ pub struct SmimeCertificate {
 
 fn record(keys: &ForeignSmimeKeys, row: SmimeCertRow) -> SmimeCertificate {
     let alias = smime::key_alias(row.account, &row.fingerprint);
-    // Only an own certificate's key is ours to look up; a peer's never has one.
-    let has_key = row.source == SmimeCertSource::Own && keys.has_key(&alias);
+    // Only an own certificate's key is ours to look up; a peer's never has one. Usable, not
+    // just stored (#2452): an invalidated key is listed without a key, as the send sees it.
+    let has_key = row.source == SmimeCertSource::Own && keys.key_usable(&alias).unwrap_or(false);
     SmimeCertificate {
         hardware_backed: has_key && keys.hardware_backed(&alias),
         has_key,
