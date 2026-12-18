@@ -472,6 +472,47 @@ fn structure_names_leave_out_pgp_protocol_parts() {
     assert_eq!(plain_names(encrypted), ["third.pdf"]);
 }
 
+/// #667 review: an S/MIME `multipart/signed`'s `smime.p7s` (RFC 8551 §3.5.3,
+/// or the `x-` forms) is a protocol part, as the full parse has it: no name
+/// and no paperclip before the body is downloaded, so neither goes when it
+/// is. Without the protocol parameter it's an ordinary file.
+#[test]
+fn structure_leaves_out_the_smime_signature() {
+    let signed = |protocol: &str, subtype: &str| {
+        format!(
+            "((\"TEXT\" \"PLAIN\" NIL NIL NIL \"7BIT\" 1 1)\
+             (\"APPLICATION\" \"{subtype}\" (\"NAME\" \"smime.p7s\") NIL NIL \"BASE64\" 1 NIL (\"ATTACHMENT\" (\"FILENAME\" \"smime.p7s\")) NIL) \
+             \"SIGNED\" (\"PROTOCOL\" \"{protocol}\" \"MICALG\" \"sha-256\" \"BOUNDARY\" \"b\"))"
+        )
+    };
+    let paperclip = |structure: &str| {
+        let line = format!("* 1 FETCH (UID 7 BODYSTRUCTURE {structure})\r\n");
+        let Untagged::Fetch(d) = fetch(&line) else {
+            panic!("expected FETCH: {structure}");
+        };
+        d.has_attachment
+    };
+    for (protocol, subtype) in [
+        ("application/pkcs7-signature", "PKCS7-SIGNATURE"),
+        ("application/x-pkcs7-signature", "X-PKCS7-SIGNATURE"),
+        ("Application/PKCS7-Signature", "x-pkcs7-signature"),
+    ] {
+        let s = signed(protocol, subtype);
+        assert!(plain_names(&s).is_empty(), "{protocol} {subtype}");
+        assert_eq!(paperclip(&s), Some(false), "{protocol} {subtype}");
+    }
+    let plain = signed("x/y", "PKCS7-SIGNATURE");
+    assert_eq!(plain_names(&plain), ["smime.p7s"]);
+    assert_eq!(paperclip(&plain), Some(true));
+    // A signed message's own attached file keeps both.
+    let with_file = "(((\"TEXT\" \"PLAIN\" NIL NIL NIL \"7BIT\" 1 1)\
+         (\"APPLICATION\" \"PDF\" NIL NIL NIL \"BASE64\" 4 NIL (\"ATTACHMENT\" (\"FILENAME\" \"signed.pdf\")) NIL) \"MIXED\")\
+         (\"APPLICATION\" \"PKCS7-SIGNATURE\" (\"NAME\" \"smime.p7s\") NIL NIL \"BASE64\" 1 NIL (\"ATTACHMENT\" (\"FILENAME\" \"smime.p7s\")) NIL) \
+         \"SIGNED\" (\"PROTOCOL\" \"application/pkcs7-signature\"))";
+    assert_eq!(plain_names(with_file), ["signed.pdf"]);
+    assert_eq!(paperclip(with_file), Some(true));
+}
+
 /// #1681: the paperclip (`has_attachment`) comes from a part's disposition
 /// at its RFC 9051 §9 place. A language, location or extension list, or an
 /// attached message's envelope, that starts with `ATTACHMENT` is not it.

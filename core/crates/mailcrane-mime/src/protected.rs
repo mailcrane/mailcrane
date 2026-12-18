@@ -1,9 +1,12 @@
-//! OpenPGP structure in a message, found from its MIME alone (#526): RFC 3156
-//! PGP/MIME and inline PGP in a `text/plain` body.
+//! OpenPGP and S/MIME structure in a message, found from its MIME alone: RFC
+//! 3156 PGP/MIME and inline PGP in a `text/plain` body (#526), and RFC 8551
+//! S/MIME, `multipart/signed` with `application/pkcs7-signature` and
+//! `application/pkcs7-mime` (#667).
 //!
 //! No cryptography happens here. [`protection`] says where the ciphertext is,
 //! or which bytes are signed and by what signature; the caller decrypts and
-//! verifies them (mailcrane-core with mailcrane-pgp, ADR 0010).
+//! verifies them (mailcrane-core with mailcrane-pgp, ADR 0010, or with
+//! mailcrane-smime, ADR 0015).
 //!
 //! Only the message's **own top-level** structure counts: the root itself, or
 //! the root's parts when it's a `multipart/mixed` (#526 spec amendment, the
@@ -26,6 +29,12 @@ use crate::{parse_limited, MimeError};
 const ENCRYPTED_PROTOCOL: &str = "application/pgp-encrypted";
 /// RFC 3156 §5's protocol for `multipart/signed`.
 const SIGNED_PROTOCOL: &str = "application/pgp-signature";
+/// RFC 8551 §3.5.3's protocol for `multipart/signed`, and the `x-` form older
+/// clients still send (RFC 8551 §3.1.2 asks readers to accept it).
+const SMIME_SIGNED_PROTOCOLS: [&str; 2] = [
+    "application/pkcs7-signature",
+    "application/x-pkcs7-signature",
+];
 
 /// How much of what's shown is covered by the OpenPGP protection.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -38,11 +47,11 @@ pub enum Coverage {
     Partial,
 }
 
-/// The OpenPGP structure of a message, if it has one that's read.
+/// The OpenPGP or S/MIME structure of a message, if it has one that's read.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Protection {
-    /// None to open: a plain message, an S/MIME one, or an encrypted part
-    /// that isn't the message's own (see the module docs).
+    /// None to open: a plain message, or an encrypted part that isn't the
+    /// message's own (see the module docs).
     None,
     /// RFC 3156 §4 `multipart/encrypted`.
     Encrypted(Encrypted),
@@ -51,6 +60,26 @@ pub enum Protection {
     /// An armored block in a `text/plain` body. It's shown as plain text
     /// only, never as HTML.
     Inline(Inline),
+    /// RFC 8551 §3.3 `application/pkcs7-mime` with an `smime-type` other than
+    /// `signed-data` or `certs-only` (`enveloped-data`, `authEnveloped-data`,
+    /// `compressed-data`, or none). The CMS content type inside decides how
+    /// it's opened, not this label. Always [`Coverage::Whole`], like
+    /// [`Protection::Encrypted`].
+    SmimeEnveloped(SmimeCms),
+    /// RFC 8551 §3.5.3 `multipart/signed` with `application/pkcs7-signature`
+    /// (a detached signature). [`Signed::signature`] is the CMS SignedData,
+    /// transfer-decoded and otherwise as sent.
+    SmimeSigned(Signed),
+    /// RFC 8551 §3.5.2 `application/pkcs7-mime` with `smime-type=signed-data`:
+    /// the signed entity is inside the CMS. Always [`Coverage::Whole`].
+    SmimeOpaque(SmimeCms),
+}
+
+/// An `application/pkcs7-mime` body (RFC 8551 §3.2).
+#[derive(Clone, PartialEq, Eq)]
+pub struct SmimeCms {
+    /// The CMS ContentInfo, transfer-decoded (DER or BER).
+    pub cms: Vec<u8>,
 }
 
 /// A PGP/MIME encrypted message (RFC 3156 §4). Always [`Coverage::Whole`]:
@@ -137,6 +166,14 @@ impl fmt::Debug for Signed {
     }
 }
 
+impl fmt::Debug for SmimeCms {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("SmimeCms")
+            .field("cms", &self.cms.len())
+            .finish()
+    }
+}
+
 impl fmt::Debug for Inline {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("Inline")
@@ -162,11 +199,17 @@ pub fn protection(raw: &[u8]) -> Result<Protection, ProtectionError> {
     if top.is_content_type("multipart", "signed") {
         return Ok(signed(&top, Coverage::Whole));
     }
+    if is_pkcs7_mime(&top) {
+        return Ok(pkcs7_mime(&top));
+    }
     if top.is_content_type("multipart", "mixed") {
         let children: Vec<MessagePart<'_>> = top.children().collect();
         if let [only] = children.as_slice() {
             if only.is_content_type("multipart", "encrypted") {
                 return encrypted(only);
+            }
+            if is_pkcs7_mime(only) {
+                return Ok(pkcs7_mime(only));
             }
         }
         let mut signed_parts = children
@@ -215,36 +258,95 @@ fn encrypted(part: &MessagePart<'_>) -> Result<Protection, ProtectionError> {
     }))
 }
 
-/// RFC 3156 §5: two parts, the signed entity then `application/pgp-signature`.
-/// Anything else isn't a PGP/MIME signature, so it gets no signature status
-/// at all: never a valid one (spec tricky input 5).
+/// RFC 3156 §5: two parts, the signed entity then `application/pgp-signature`;
+/// or RFC 8551 §3.5.3: the signed entity then `application/pkcs7-signature`.
+/// Anything else isn't a signature either reads, so it gets no signature
+/// status at all: never a valid one (spec tricky input 5).
 fn signed(part: &MessagePart<'_>, coverage: Coverage) -> Protection {
-    if !has_protocol(part, SIGNED_PROTOCOL) {
+    let smime = is_smime_signed(part);
+    if !smime && !has_protocol(part, SIGNED_PROTOCOL) {
         return Protection::None;
     }
     let children: Vec<MessagePart<'_>> = part.children().collect();
     let [entity, signature] = children.as_slice() else {
         return Protection::None;
     };
+    let micalg = part
+        .content_type()
+        .and_then(|ct| ct.attribute("micalg"))
+        .map(|m| m.trim().to_ascii_lowercase());
+    if smime {
+        if !is_pkcs7_signature(signature) {
+            return Protection::None;
+        }
+        // Binary DER (or BER): kept exactly as decoded, line ends included.
+        return Protection::SmimeSigned(Signed {
+            signed: canonical_crlf(entity.raw()),
+            signature: signature.decoded().to_vec(),
+            micalg,
+            coverage,
+        });
+    }
     if !signature.is_content_type("application", "pgp-signature") {
         return Protection::None;
     }
     Protection::Signed(Signed {
         signed: canonical_crlf(entity.raw()),
         signature: armor_lf(&signature.decoded()),
-        micalg: part
-            .content_type()
-            .and_then(|ct| ct.attribute("micalg"))
-            .map(|m| m.trim().to_ascii_lowercase()),
+        micalg,
         coverage,
     })
+}
+
+/// A `multipart/signed` whose protocol is S/MIME's (RFC 8551 §3.5.3).
+fn is_smime_signed(part: &MessagePart<'_>) -> bool {
+    part.is_content_type("multipart", "signed")
+        && SMIME_SIGNED_PROTOCOLS
+            .iter()
+            .any(|protocol| has_protocol(part, protocol))
+}
+
+/// An `application/pkcs7-signature` part, or its `x-` form.
+fn is_pkcs7_signature(part: &MessagePart<'_>) -> bool {
+    part.is_content_type("application", "pkcs7-signature")
+        || part.is_content_type("application", "x-pkcs7-signature")
+}
+
+/// An `application/pkcs7-mime` part, or its `x-` form (RFC 8551 §3.2.1).
+fn is_pkcs7_mime(part: &MessagePart<'_>) -> bool {
+    part.is_content_type("application", "pkcs7-mime")
+        || part.is_content_type("application", "x-pkcs7-mime")
+}
+
+/// RFC 8551 §3.2.2: `smime-type` says what the CMS holds. `signed-data` is
+/// opaque-signed; `certs-only` carries certificates and protects nothing;
+/// anything else (`enveloped-data`, `authEnveloped-data`, `compressed-data`,
+/// or no parameter, which older clients send) is opened by its CMS content
+/// type.
+fn pkcs7_mime(part: &MessagePart<'_>) -> Protection {
+    let smime_type = part
+        .content_type()
+        .and_then(|ct| ct.attribute("smime-type"))
+        .map(|t| t.trim().to_ascii_lowercase());
+    let cms = SmimeCms {
+        cms: part.decoded().to_vec(),
+    };
+    match smime_type.as_deref() {
+        Some("signed-data") => Protection::SmimeOpaque(cms),
+        Some("certs-only") => Protection::None,
+        _ => Protection::SmimeEnveloped(cms),
+    }
 }
 
 /// The part ids ([`crate::AttachmentInfo::part_id`]) of `raw`'s PGP/MIME protocol parts, which
 /// are never the user's files (#1427): the first two children of every `multipart/encrypted`
 /// with RFC 3156 §4's protocol, well formed or not (swapped, a bad version, one child; a third
 /// one isn't §4's, so it stays a file), and the
-/// `application/pgp-signature` second child of every `multipart/signed` with §5's. Anywhere in
+/// `application/pgp-signature` second child of every `multipart/signed` with §5's, and the
+/// `application/pkcs7-signature` (`smime.p7s`) second child of every `multipart/signed` with
+/// RFC 8551 §3.5.3's protocol. An `application/pkcs7-mime` body stays listed until the reader
+/// opens it through the FFI (#667's FFI step): hidden before then, an encrypted message would
+/// show nothing at all. Anywhere in
 /// the message's own structure, not only where [`protection`] looks; never inside an attached
 /// message (`message/rfc822`), which is a file of its own. Empty if `raw` can't be parsed.
 pub fn protocol_part_ids(raw: &[u8]) -> Vec<String> {
@@ -268,6 +370,11 @@ pub fn protocol_part_ids(raw: &[u8]) -> Vec<String> {
                 .get(1)
                 .filter(|s| s.is_content_type("application", "pgp-signature"))
             {
+                ids.push(signature.id().to_string());
+            }
+        } else if is_smime_signed(&part) {
+            // RFC 8551 §3.5.3: the `smime.p7s` detached signature (#667).
+            if let Some(signature) = children.get(1).filter(|s| is_pkcs7_signature(s)) {
                 ids.push(signature.id().to_string());
             }
         }

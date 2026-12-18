@@ -120,4 +120,12 @@ pub trait SmimeKeyStore: SmimeKeyOps {
 
     /// The aliases stored.
     fn aliases(&self) -> Result<Vec<String>, KeyOpsError>;
+
+    /// Whether an entry is stored under `alias`, usable or not, with a lookup that fails as an
+    /// error rather than `false`: an import asks this before writing, so it never replaces a key
+    /// it couldn't see (#666). The default is [`SmimeKeyOps::has_key`], for stores whose lookup
+    /// can't fail.
+    fn key_present(&self, alias: &str) -> Result<bool, KeyOpsError> {
+        Ok(self.has_key(alias))
+    }
 }

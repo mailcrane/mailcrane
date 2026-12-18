@@ -187,14 +187,23 @@ pub fn mentions_pgp(raw: &[u8]) -> bool {
     raw.windows(3).any(|w| w.eq_ignore_ascii_case(b"pgp"))
 }
 
-/// The part ids of `raw`'s PGP/MIME protocol parts
+/// Whether `raw` says "pkcs7" anywhere, in any case. Every S/MIME content type
+/// does (RFC 8551 §3.2: `application/pkcs7-mime`, `application/pkcs7-signature`
+/// and their `x-` forms), so a message without it needs no second parse to look
+/// for S/MIME (#667).
+#[must_use]
+pub fn mentions_smime(raw: &[u8]) -> bool {
+    raw.windows(5).any(|w| w.eq_ignore_ascii_case(b"pkcs7"))
+}
+
+/// The part ids of `raw`'s PGP/MIME and S/MIME protocol parts
 /// ([`crate::protected::protocol_part_ids`]), which are never the user's
 /// files (#1427): no attachment rows are stored for them and the reader never
-/// lists them. Parses `raw` again only when it says "pgp" somewhere, as every
-/// PGP/MIME content type does.
+/// lists them. Parses `raw` again only when it says "pgp" or "pkcs7"
+/// somewhere, as every PGP/MIME and S/MIME content type does.
 #[must_use]
 pub fn protocol_parts(raw: &[u8]) -> Vec<String> {
-    if mentions_pgp(raw) {
+    if mentions_pgp(raw) || mentions_smime(raw) {
         crate::protected::protocol_part_ids(raw)
     } else {
         Vec::new()

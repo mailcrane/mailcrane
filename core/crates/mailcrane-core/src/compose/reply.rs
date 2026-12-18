@@ -113,7 +113,7 @@ fn prepare(
         message_id: header.details.message_id_header.clone(),
         ..ParsedMessage::default()
     });
-    let encrypted = crate::drafts::is_encrypted(&raw);
+    let encrypted = crate::drafts::is_pgp_encrypted(&raw);
     // What it decrypts to: a MIME entity, or the text of an inline message.
     let content = kw
         .filter(|_| encrypted)

@@ -21,7 +21,7 @@ pub use imap::{FakeImap, FakeImapBuilder};
 pub use jmap::{FakeEmail, FakeJmap, FakeMailbox, FakePush, FakePushSubscription, JmapSentRequest};
 pub use key_wrap::MemoryKeyWrap;
 pub use mailbox::{Mailbox, Message};
-pub use oauth::FakeTokenEndpoint;
+pub use oauth::{FakeTokenEndpoint, RawReply};
 pub use secrets::MemorySecretStore;
 pub use sieve::{FakeSieve, FakeSieveBuilder, SieveFault};
 pub use smtp::{FakeSmtp, SentMessage};
