@@ -2826,6 +2826,71 @@ mod tests {
         assert!(wrong.is_empty(), "{wrong:#?}");
     }
 
+    /// #2407: Chromium's own colour keywords, which the sanitiser keeps on
+    /// `color` and `background-color`, are read as the WebView draws them:
+    /// `-webkit-link` as LinkText, `-webkit-activelink` as ActiveText,
+    /// `-webkit-text` as CanvasText, `-webkit-focus-ring-color` as a palette
+    /// colour. Any other prefixed word is no colour, so the earlier stays.
+    #[test]
+    fn webkit_colour_keywords_hide_text_as_the_webview_draws_them() {
+        let mut wrong = Vec::new();
+        for style in [
+            "background-color:#0000ee;color:#fff;color:-webkit-link",
+            "color:-webkit-link;background-color:linktext",
+            "color:-webkit-activelink;background-color:#f00",
+            "color:-webkit-text;background-color:#000",
+            "color:-webkit-focus-ring-color;background-color:-webkit-focus-ring-color",
+            "background-color:#0000EE;COLOR:-WebKit-Link",
+            "color:-webkit-link;background-color:rgb(from -webkit-link r g b)",
+            "color:#fff;color:-webkit-foo",
+            "color:#fff;color:-moz-default-color",
+            "color:#fff;color:-internal-quirk-inherit",
+        ] {
+            if !visible(&[("span", style)], "x").is_empty() {
+                wrong.push(format!("shown: {style}"));
+            }
+        }
+        for style in [
+            "color:-webkit-link;background-color:#fff",
+            "color:-webkit-focus-ring-color",
+            "color:-moz-default-color",
+            "background-color:#000;color:#fff;color:-webkit-text-x",
+        ] {
+            if visible(&[("span", style)], "x") != "x" {
+                wrong.push(format!("hidden: {style}"));
+            }
+        }
+        assert!(wrong.is_empty(), "{wrong:#?}");
+    }
+
+    /// #2408 self-review: a link's background transparent in one link state
+    /// only shows the one behind it in that state, and is drawn in the other.
+    #[test]
+    fn a_link_background_transparent_in_one_state_shows_what_is_behind() {
+        let seen = |bg: &str, own: &str| {
+            let mut v = Visibility::default();
+            v.open("div", &[("style", format!("background-color:{bg}"))]);
+            v.open(
+                "a",
+                &[
+                    ("href", "https://example.com/".to_owned()),
+                    ("style", format!("background-color:{own}")),
+                ],
+            );
+            let mut out = String::new();
+            v.push_visible("x", &mut out);
+            out
+        };
+        // Unvisited: red 0 is alpha 0, so the blue behind shows, blue on
+        // blue. Visited: alpha 1, purple on white.
+        assert_eq!(
+            seen("#0000ee", "rgb(from currentcolor 255 255 255 / r)"),
+            ""
+        );
+        // Unvisited: transparent, blue on white. Visited: purple on blue.
+        assert_eq!(seen("#fff", "rgb(from currentcolor 0 0 238 / r)"), "x");
+    }
+
     /// #1123: text pushed past reach right or down by anything that moves it, not only a left
     /// margin, at the declaring element's own font and the largest plausible viewport.
     #[test]
@@ -3227,6 +3292,11 @@ mod tests {
                 "p",
                 "border-left:20000px solid;border-left:0 solid currentcolor",
             )][..],
+            // #2407: Chromium's colour keywords are colours too.
+            &[(
+                "p",
+                "border-left:20000px solid;border-left:0 solid -webkit-link",
+            )],
             // No style that draws, so no width.
             &[("p", "border-left:20000px currentcolor")][..],
             &[("p", "border-left:20000px none currentcolor")],

@@ -1267,6 +1267,40 @@ fn link_text_is_read_in_the_link_colour() {
     assert!(wrong.is_empty(), "{wrong:#?}");
 }
 
+/// #2407: Chromium's colour keywords, kept by the sanitiser on `color` and
+/// `background-color`, are read as the WebView draws them: `-webkit-link`
+/// is the link colour, so link text on it is hidden.
+#[test]
+fn webkit_colour_keywords_in_link_text_are_read() {
+    let sep = mailcrane_mime::LINK_TEXT_PARTS;
+    let mut wrong = Vec::new();
+    for html in [
+        "<a href=\"https://evil.example.net/\" style=\"color:#fff\">https://bank.example.com/\
+         <span style=\"color:-webkit-link;background-color:#0000ee\">.evil.example.net</span></a>",
+        "<a href=\"https://evil.example.net/\">https://bank.example.com/\
+         <span style=\"background-color:-webkit-link\">.evil.example.net</span></a>",
+        "<a href=\"https://evil.example.net/\">https://bank.example.com/\
+         <span style=\"COLOR:#000;color:-WebKit-Link;background-color:#0000ee\">.evil.example.net</span></a>",
+    ] {
+        let out = run(html, false);
+        let got = out.links.first().map(|l| l.text.clone());
+        let want = format!("https://bank.example.com/{sep}https://bank.example.com/.evil.example.net");
+        if got.as_deref() != Some(want.as_str()) {
+            wrong.push(format!("shown: {got:?} in {}", out.html));
+        }
+    }
+    // `background` keeps only a letters-only colour word (#958): the
+    // hyphen drops it before the check reads it.
+    let out = run(
+        "<a href=\"https://example.net/x\" style=\"background:-webkit-link\">https://example.com/</a>",
+        false,
+    );
+    if out.html.contains("-webkit-link") {
+        wrong.push(format!("background kept: {}", out.html));
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
+}
+
 // #958 (the lead's decision): layout properties for real email layouts, each kept only with safe values.
 
 fn style_kept(style: &str) -> String {

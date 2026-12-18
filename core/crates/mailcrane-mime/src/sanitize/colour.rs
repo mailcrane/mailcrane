@@ -1140,6 +1140,41 @@ mod tests {
         );
     }
 
+    /// #2407: Chromium's author-visible colour keywords (its
+    /// `css_value_keywords`), each read as the colour it draws.
+    #[test]
+    fn webkit_colour_keywords_are_chromiums() {
+        for name in WEBKIT.iter().map(|(name, _)| *name) {
+            assert!(name.starts_with("-webkit-"), "{name}");
+            assert_eq!(name, name.to_ascii_lowercase(), "{name}");
+            assert!(!SYSTEM.contains(&name) && named(name).is_none(), "{name}");
+        }
+        for (v, want) in [
+            ("-webkit-link", parse_colour("linktext")),
+            (" -WebKit-Link ", parse_colour("linktext")),
+            ("-webkit-activelink", parse_colour("activetext")),
+            ("-webkit-text", Some(Paint::Known(Rgba::BLACK))),
+            (
+                "-webkit-focus-ring-color",
+                Some(Paint::Unpinned("-webkit-focus-ring-color".into())),
+            ),
+            ("rgb(from -webkit-link r g b)", Some(Paint::Known(Rgba::LINK_TEXT))),
+            ("-webkit-foo", None),
+            ("-webkit-", None),
+            ("-moz-default-color", None),
+            ("-ms-link", None),
+            ("-o-link", None),
+            ("-internal-quirk-inherit", None),
+            ("\u{a0}-webkit-link", None),
+        ] {
+            assert_eq!(parse_colour(v), want, "{v:?}");
+        }
+        assert_eq!(parse_colour("-webkit-link"), Some(Paint::Known(Rgba::LINK_TEXT)));
+        // HTML attributes don't read them: a legacy colour is digits.
+        assert_ne!(parse_legacy_colour("-webkit-link"), Some(Rgba::LINK_TEXT));
+        assert_ne!(parse_legacy_colour("-webkit-text"), Some(Rgba::BLACK));
+    }
+
     /// #2401: `none` is 0 in the modern layout only (CSS Color 4 §4.4); the
     /// legacy one with commas drops it.
     #[test]
