@@ -2891,6 +2891,93 @@ mod tests {
         assert!(wrong.is_empty(), "{wrong:#?}");
     }
 
+    /// #2406: a `background` shorthand naming no colour resets the
+    /// background colour to transparent (CSS Backgrounds 3), so what is
+    /// behind shows; an invalid word is dropped and the earlier one stays.
+    #[test]
+    fn a_background_shorthand_with_no_colour_resets_it() {
+        let mut wrong = Vec::new();
+        for html in [
+            &[("span", "color:#fff;background-color:#000;background:none")][..],
+            &[("span", "color:#fff;background-color:#000;background:center")],
+            &[("span", "color:#fff;background-color:#000;background:REPEAT")],
+            &[(
+                "span",
+                "color:#fff;background-color:#000;background:none !important",
+            )],
+            &[("span", "color:#fff;background-color:#000;BACKGROUND: None ")],
+            &[(
+                "span",
+                "color:#fff;background-color:#000;background:initial",
+            )],
+            &[(
+                "span",
+                "color:#fff;background:#000 !important;background:none !important",
+            )],
+        ] {
+            if !visible(html, "x").is_empty() {
+                wrong.push(format!("shown {html:?}"));
+            }
+        }
+        for html in [
+            &[("span", "background:none;background-color:#000;color:#fff")][..],
+            // The reset shows the ancestor's background, not the page.
+            &[
+                ("td", "background-color:#000"),
+                ("span", "color:#fff;background-color:#f00;background:none"),
+            ],
+            // Invalid: dropped, the earlier colour stays.
+            &[("span", "color:#fff;background-color:#000;background:foo")],
+            &[(
+                "span",
+                "color:#fff;background-color:#000;background:\u{a0}none",
+            )],
+            // `none` is no colour for the longhand: dropped.
+            &[(
+                "span",
+                "color:#fff;background-color:#000;background-color:none",
+            )],
+            // An important colour wins over a later normal reset.
+            &[(
+                "span",
+                "color:#fff;background-color:#000 !important;background:none",
+            )],
+            &[(
+                "span",
+                "color:#fff;background-color:#000;background:inherit",
+            )],
+        ] {
+            if visible(html, "x") != "x" {
+                wrong.push(format!("hidden {html:?}"));
+            }
+        }
+        // The style wins over `bgcolor`, so the reset applies to it too.
+        let mut v = Visibility::default();
+        v.open(
+            "td",
+            &[
+                ("bgcolor", "#000".to_owned()),
+                ("style", "color:#fff;background:none".to_owned()),
+            ],
+        );
+        let mut out = String::new();
+        v.push_visible("x", &mut out);
+        if !out.is_empty() {
+            wrong.push("shown: bgcolor then background:none".to_owned());
+        }
+        assert!(wrong.is_empty(), "{wrong:#?}");
+    }
+
+    /// #2406: the words that reset it are valid `background` words that
+    /// reach this (letters only, as `is_colour` keeps) and no colour.
+    #[test]
+    fn background_words_are_letters_and_no_colour() {
+        for word in BACKGROUND_WORDS {
+            assert!(word.chars().all(|c| c.is_ascii_lowercase()), "{word}");
+            assert!(parse_colour(word).is_none(), "{word}");
+        }
+    }
+
     /// #2407: Chromium's own colour keywords, which the sanitiser keeps on
     /// `color` and `background-color`, are read as the WebView draws them:
     /// `-webkit-link` as LinkText, `-webkit-activelink` as ActiveText,
