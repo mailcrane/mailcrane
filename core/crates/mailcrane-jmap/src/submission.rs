@@ -201,16 +201,24 @@ fn clean(v: Option<&Value>, max: usize, single_line: bool) -> String {
 /// `joiner` rule keeps (between two emoji as in 👩‍💻, or two letters of one
 /// non-Latin script; an emoji selector right after an emoji as in ❤️; a
 /// Mongolian or ideographic selector after its letter), or a zero-width
-/// non-joiner between two visible characters that aren't ASCII, as a Persian
-/// word has it. Between ASCII letters, or at either end, each only hides.
+/// non-joiner between two visible characters that aren't ASCII (or a kept
+/// selector, which ends its emoji or letter), as a Persian word has it. Between ASCII letters, or at either end, each only hides.
 fn needed_joiner(chars: &[char], i: usize) -> bool {
-    if joiner::is_kept_joiner(chars, i) || joiner::is_kept_variation_selector(chars, i) {
+    let kept =
+        |j: usize| joiner::is_kept_joiner(chars, j) || joiner::is_kept_variation_selector(chars, j);
+    if kept(i) {
         return true;
     }
+    // A kept selector ends its emoji or letter, as in `joiner_in_word`
+    // (#2489 self-review): `❤️<ZWNJ>م` keeps the ZWNJ as `❤<ZWNJ>م` does.
     let letter = |j: Option<usize>| {
-        j.and_then(|j| chars.get(j)).is_some_and(|&x| {
-            !x.is_ascii() && !x.is_whitespace() && !x.is_control() && !is_invisible(x)
-        })
+        j.and_then(|j| chars.get(j).map(|&x| (j, x)))
+            .is_some_and(|(j, x)| {
+                !x.is_ascii()
+                    && !x.is_whitespace()
+                    && !x.is_control()
+                    && (!is_invisible(x) || (x != joiner::ZWJ && kept(j)))
+            })
     };
     chars.get(i) == Some(&'\u{200C}') && letter(i.checked_sub(1)) && letter(i.checked_add(1))
 }
@@ -766,6 +774,13 @@ mod tests {
             "{}\u{645}\u{6CC}\u{200C}\u{62E}",
             "\u{200B}".repeat(100)
         ));
+        assert_eq!(
+            clean_text(
+                Some(&json!("\u{2764}\u{FE0F}\u{200C}\u{645}")),
+                MAX_NAME_CHARS
+            ),
+            "\u{2764}\u{FE0F}\u{200C}\u{645}"
+        );
         assert_eq!(
             clean_text(Some(&word), MAX_NAME_CHARS),
             "\u{645}\u{6CC}\u{200C}\u{62E}"
