@@ -3119,3 +3119,88 @@ async fn a_bad_part_number_is_not_sent() {
     }
     assert!(sent(&written).is_empty());
 }
+
+// ---- #2465: a NUL in a quoted LIST name -------------------------------
+
+#[tokio::test]
+async fn a_nul_in_a_list_name_keeps_the_folder_and_the_session() {
+    let (mut session, _) = Script::new()
+        .text("* LIST () \"/\" \"Arc\0hive\"\r\n")
+        .text(&list_line("Archive"))
+        .text("* LIST () \"/\" \"\0\"\r\n")
+        .text("* LIST () \"/\" \"\"\r\n")
+        .text("* LIST () \"\0\" \"Flat\"\r\n")
+        .text(&list_line("INBOX"))
+        .text("A0001 OK done\r\n")
+        .text("A0002 OK done\r\n")
+        .session();
+    let folders = session.list_folders().await.expect("listed");
+    // The NUL goes; the same name again is the same folder; an empty name
+    // is no folder; a NUL delimiter is none.
+    let raw: Vec<&str> = folders.iter().map(|f| f.raw_name.as_str()).collect();
+    assert_eq!(raw, ["Archive", "Flat", "INBOX"]);
+    assert!(folders.iter().all(|f| !f.raw_name.contains('\0')));
+    assert!(!session.is_poisoned());
+    session.noop().await.expect("the next command runs");
+}
+
+// ---- #2466: a FETCH for the message without its body -------------------
+
+#[tokio::test]
+async fn a_body_answered_nil_is_no_body_not_gone() {
+    let (mut session, _) = Script::new()
+        .text("* 1 FETCH (UID 7 BODY[] NIL)\r\n")
+        .text("A0001 OK done\r\n")
+        .text("A0002 OK done\r\n")
+        .session();
+    let result = session.uid_fetch_body(7).await;
+    assert!(matches!(result, Err(ImapError::NoBody)), "{result:?}");
+    // The connection is fine.
+    assert!(!session.is_poisoned());
+    session.noop().await.expect("the next command runs");
+}
+
+#[tokio::test]
+async fn a_fetch_without_the_body_item_is_no_body() {
+    for answer in [
+        "* 1 FETCH (UID 7 FLAGS (\\Seen))\r\n",
+        // Unreadable, but for this UID: the message is there.
+        "* 1 FETCH (UID 7 ENVELOPE (\"only\" \"two\"))\r\n",
+    ] {
+        let (mut session, _) = Script::new()
+            .text(answer)
+            .text("A0001 OK done\r\n")
+            .session();
+        let result = session.uid_fetch_body(7).await;
+        assert!(matches!(result, Err(ImapError::NoBody)), "{answer}: {result:?}");
+    }
+}
+
+#[tokio::test]
+async fn an_empty_body_and_a_body_after_a_nil_one_are_kept() {
+    // `BODY[] ""` is a body, an empty one: not NoBody.
+    let (mut session, _) = Script::new()
+        .text("* 1 FETCH (UID 7 BODY[] \"\")\r\n")
+        .text("A0001 OK done\r\n")
+        .session();
+    assert_eq!(session.uid_fetch_body(7).await.expect("answered"), Some(Vec::new()));
+    // A NIL answer, then a full one for the same UID: the full one counts.
+    let (mut session, _) = Script::new()
+        .text("* 1 FETCH (UID 7 BODY[] NIL)\r\n")
+        .literal(7, "BODY[]", 3)
+        .text("A0001 OK done\r\n")
+        .session();
+    assert_eq!(session.uid_fetch_body(7).await.expect("answered"), Some(b"xxx".to_vec()));
+}
+
+#[tokio::test]
+async fn no_fetch_for_the_uid_is_still_none() {
+    // Another message's answer, or none at all: the message is gone.
+    for answer in ["", "* 1 FETCH (UID 8 BODY[] NIL)\r\n"] {
+        let (mut session, _) = Script::new()
+            .text(answer)
+            .text("A0001 OK done\r\n")
+            .session();
+        assert_eq!(session.uid_fetch_body(7).await.expect("answered"), None, "{answer}");
+    }
+}

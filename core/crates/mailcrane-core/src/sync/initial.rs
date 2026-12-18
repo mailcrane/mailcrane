@@ -136,6 +136,10 @@ impl SyncError {
                 ImapError::LoginDisabled => SyncErrorKind::LoginDisabled,
                 ImapError::AccountRefused => SyncErrorKind::AccountRefused,
                 ImapError::Timeout => SyncErrorKind::Timeout,
+                // A retry-later kind, as for `SearchUnanswered` (#2466):
+                // the message is there and the connection is fine, never
+                // `MessageGone`.
+                ImapError::NoBody => SyncErrorKind::Timeout,
                 ImapError::Store(_) => SyncErrorKind::Storage,
                 _ => SyncErrorKind::Protocol,
             },

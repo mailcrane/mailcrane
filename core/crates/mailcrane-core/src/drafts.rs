@@ -910,7 +910,9 @@ async fn sent_here(
         let raw = match session.uid_fetch_body(uid).await {
             Ok(Some(raw)) => raw,
             Ok(None) => continue,
-            Err(ImapError::CommandFailed) => {
+            // Refused, or answered without its body (#2466): it may still
+            // be ours, so it is neither taken nor counted as another's.
+            Err(ImapError::CommandFailed | ImapError::NoBody) => {
                 unread = true;
                 continue;
             }
@@ -1024,7 +1026,14 @@ async fn upload_one(
     };
     let mut kept = 0;
     for uid in &foreign {
-        let raw = session.uid_fetch_body(*uid).await?.unwrap_or_default();
+        // Gone meanwhile, or answered without its body (#2466): the copy
+        // stays on the server, neither imported nor deleted, and the loop
+        // goes on. Never read as an empty draft.
+        let raw = match session.uid_fetch_body(*uid).await {
+            Ok(Some(raw)) => raw,
+            Ok(None) | Err(ImapError::NoBody) => continue,
+            Err(error) => return Err(error.into()),
+        };
         // An encrypted copy, OpenPGP or S/MIME, can't be read here (a
         // background sync has no screen lock): it stays on the server, where
         // the user opens it from the Drafts folder as a conflict copy

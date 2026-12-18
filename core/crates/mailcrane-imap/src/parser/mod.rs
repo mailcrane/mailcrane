@@ -699,6 +699,13 @@ impl Cursor<'_> {
                         _ => return Err(self.err()),
                     }
                 }
+                // A NUL is no delimiter (RFC 9051 §9 `QUOTED-CHAR`): read
+                // as NIL, a flat namespace, rather than fail the line (#2465).
+                Some(0) => {
+                    self.bump();
+                    self.expect(b'"')?;
+                    return Ok(None);
+                }
                 Some(b) if (0x20..=0x7e).contains(&b) && b != b'"' => b,
                 _ => return Err(self.err()),
             };
@@ -732,28 +739,7 @@ impl Cursor<'_> {
             attributes.push(if backslash { format!("\\{atom}") } else { atom });
         }
         self.expect(b' ')?;
-        let delimiter = if self.eat(b'"') {
-            let c = match self.peek() {
-                Some(b'\\') => {
-                    self.bump();
-                    match self.peek() {
-                        Some(q @ (b'\\' | b'"')) => q,
-                        _ => return Err(self.err()),
-                    }
-                }
-                Some(b) if (0x20..=0x7e).contains(&b) && b != b'"' => b,
-                _ => return Err(self.err()),
-            };
-            self.bump();
-            self.expect(b'"')?;
-            Some(char::from(c))
-        } else {
-            let nil = self.atom()?;
-            if !nil.eq_ignore_ascii_case("NIL") {
-                return Err(self.err());
-            }
-            None
-        };
+        let delimiter = self.quoted_char_or_nil()?;
         self.expect(b' ')?;
         let name = self.astring()?;
         if self.eat(b' ') {
@@ -788,8 +774,20 @@ impl Cursor<'_> {
         }
     }
 
-    /// `quoted` with `\\` and `\"` escapes, no CR or LF.
-    fn quoted(&mut self) -> Result<Vec<u8>, ParseError> {
+    /// `quoted` as text (names, envelope fields): [`Self::quoted_raw`]
+    /// without its NUL bytes. RFC 9051 §9 leaves NUL out of `QUOTED-CHAR`;
+    /// a server that sends one anyway loses that byte, not the reply
+    /// (#2465), so a name or subject never carries a NUL into the core.
+    pub(super) fn quoted(&mut self) -> Result<Vec<u8>, ParseError> {
+        let mut out = self.quoted_raw()?;
+        out.retain(|&b| b != 0);
+        Ok(out)
+    }
+
+    /// `quoted` with `\\` and `\"` escapes, no CR or LF, every other byte
+    /// kept: for message data (a quoted `BODY[]`), whose bytes are the
+    /// message's own.
+    pub(super) fn quoted_raw(&mut self) -> Result<Vec<u8>, ParseError> {
         self.expect(b'"')?;
         let mut out = Vec::new();
         loop {

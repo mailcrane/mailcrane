@@ -11,6 +11,9 @@ pub struct Message {
     pub flags: Vec<String>,
     /// When set, the server sends an `ENVELOPE` that is not valid IMAP.
     pub corrupt_envelope: bool,
+    /// When set, the server answers `BODY[]` for this message with `NIL`,
+    /// as a server that can't read it just then does (#2466).
+    pub nil_body: bool,
     /// The message's mod-sequence (RFC 7162 §3.1): raised whenever it is
     /// delivered or its flags change.
     pub modseq: u64,
@@ -51,6 +54,7 @@ impl Folder {
                     raw,
                     flags: Vec::new(),
                     corrupt_envelope: false,
+                    nil_body: false,
                     modseq: u64::from(n),
                     internal_date: unix_now(),
                 }
@@ -170,6 +174,7 @@ impl Mailbox {
             raw,
             flags: Vec::new(),
             corrupt_envelope: false,
+            nil_body: false,
             modseq,
             internal_date: unix_now(),
         });
@@ -256,6 +261,19 @@ impl Mailbox {
             .and_then(|f| f.messages.iter_mut().find(|m| m.uid == uid))
         {
             message.corrupt_envelope = false;
+        }
+    }
+
+    /// Makes the server answer `BODY[]` for this message with `NIL`
+    /// (`nil` true), or with the message again (`nil` false; #2466).
+    pub async fn set_nil_body(&self, folder: &str, uid: u32, nil: bool) {
+        let mut inner = self.inner.lock().await;
+        if let Some(message) = inner
+            .folders
+            .get_mut(folder)
+            .and_then(|f| f.messages.iter_mut().find(|m| m.uid == uid))
+        {
+            message.nil_body = nil;
         }
     }
 
@@ -797,6 +815,7 @@ impl Mailbox {
             raw,
             flags,
             corrupt_envelope: false,
+            nil_body: false,
             modseq,
             internal_date: unix_now(),
         });

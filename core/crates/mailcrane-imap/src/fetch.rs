@@ -910,7 +910,8 @@ impl Session {
     }
 
     /// `UID FETCH <uid> BODY.PEEK[]`: the whole raw message, without
-    /// setting `\Seen`. `None` if the server returned no such message.
+    /// setting `\Seen`. `None` if the server returned no such message;
+    /// [`ImapError::NoBody`] if it answered for the message without a body.
     pub async fn uid_fetch_body(&mut self, uid: u32) -> Result<Option<Vec<u8>>, ImapError> {
         let set = uid.to_string();
         let done = self
@@ -924,10 +925,27 @@ impl Session {
             )
             .await?;
         expect_ok(&done)?;
-        Ok(done.untagged.into_iter().find_map(|u| match u {
-            Untagged::Fetch(data) if data.uid == Some(uid) => data.body,
-            _ => None,
-        }))
+        // A FETCH for the UID, even an unreadable one, says the message is
+        // there: without a body in any of them, that is [`ImapError::NoBody`],
+        // not a message that is gone (#2466).
+        let mut answered = false;
+        for response in done.untagged {
+            match response {
+                Untagged::Fetch(data) if data.uid == Some(uid) => {
+                    if let Some(body) = data.body {
+                        return Ok(Some(body));
+                    }
+                    answered = true;
+                }
+                Untagged::FetchMalformed { uid: Some(u) } if u == uid => answered = true,
+                _ => {}
+            }
+        }
+        if answered {
+            Err(ImapError::NoBody)
+        } else {
+            Ok(None)
+        }
     }
 
     /// `UID FETCH <uids> (UID RFC822.SIZE BODY.PEEK[]<0.n>)` for downloading

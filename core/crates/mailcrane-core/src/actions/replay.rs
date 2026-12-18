@@ -808,6 +808,7 @@ fn clone_kind(e: &ImapError) -> ImapError {
         ImapError::TlsFailure => ImapError::TlsFailure,
         ImapError::AuthFailed => ImapError::AuthFailed,
         ImapError::Timeout => ImapError::Timeout,
+        ImapError::NoBody => ImapError::NoBody,
         _ => ImapError::Protocol,
     }
 }

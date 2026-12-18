@@ -499,6 +499,7 @@ fn map_imap(err: mailcrane_imap::ImapError) -> AddAccountError {
         E::InvalidInput
         | E::CannotConnect
         | E::CommandFailed
+        | E::NoBody
         | E::ServerBye
         | E::ConnectionClosed
         | E::Protocol

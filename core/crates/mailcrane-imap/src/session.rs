@@ -1009,6 +1009,12 @@ impl Session {
                 skipped += 1;
                 continue;
             };
+            // No name at all (`""`, or one of only NULs the parser dropped,
+            // #2465): nothing to select, so no folder.
+            if raw_name.is_empty() {
+                skipped += 1;
+                continue;
+            }
             // The first copy of a name wins.
             if seen.contains(&raw_name) {
                 continue;
@@ -1035,7 +1041,7 @@ impl Session {
         if skipped > 0 {
             tracing::warn!(
                 skipped,
-                "skipped folders whose names are not UTF-8 or too long"
+                "skipped folders whose names are empty, not UTF-8 or too long"
             );
         }
 
