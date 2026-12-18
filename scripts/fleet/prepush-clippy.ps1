@@ -147,11 +147,15 @@ $heavy = if ($env:MAILCRANE_PREPUSH_HEAVY) { $env:MAILCRANE_PREPUSH_HEAVY } else
 $wait = if ($env:MAILCRANE_PREPUSH_CLIPPY_WAIT) { $env:MAILCRANE_PREPUSH_CLIPPY_WAIT } else { '120' }
 $before = $env:MAILCRANE_HEAVY_MAX_WAIT_SECONDS
 $env:MAILCRANE_HEAVY_MAX_WAIT_SECONDS = $wait
+$errorBefore = $ErrorActionPreference
 try {
-    # A child process, not `&` on the script: PowerShell would take the `--` for itself.
+    # A child process, not `&` on the script: PowerShell would take the `--` for itself. Under Stop (a caller's, or a
+    # dot-sourced test's) a stderr line from it, with stderr merged, would be an error: its exit code is the verdict (#1585).
+    $ErrorActionPreference = 'Continue'
     & (Get-Process -Id $PID).Path -NoProfile -ExecutionPolicy Bypass -File $heavy @cargoArgs
     $code = $LASTEXITCODE
 } finally {
+    $ErrorActionPreference = $errorBefore
     $env:MAILCRANE_HEAVY_MAX_WAIT_SECONDS = $before
     $env:CARGO_TARGET_DIR = $targetBefore
 }
