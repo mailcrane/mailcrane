@@ -1200,7 +1200,12 @@ impl Frame {
             // the parent's colour; `revert` and `revert-layer` roll back to
             // the UA rule, the link colour (CSS Cascade 4 §7.3).
             "color" => match (css_wide(value), parse_colour(value)) {
-                (Some(true), _) => self.color = Some(Paint::Known(Rgba::BLACK)),
+                (Some(true), _) => {
+                    self.color = Some(Paint::Schemed(Box::new([
+                        Paint::Known(Rgba::BLACK),
+                        Paint::Known(Rgba::WHITE),
+                    ])));
+                }
                 (Some(false), _) | (None, Some(Paint::Current)) => {
                     self.color = None;
                     self.color_from_parent = !matches!(value, "revert" | "revert-layer");
@@ -1772,10 +1777,14 @@ impl Visibility {
         // its declarations, resolved before the transparency test (#2401).
         // A relative colour from `currentcolor` is computed against the
         // inherited colour on `color` and the frame's own on a background
-        // (review round 1). The page itself is black on white in both
-        // palettes: darkened, its white is #121212, 5 from the app's
-        // surface behind the transparent WebView (#121316).
-        let mut color = Seen::Rgba(Rgba::BLACK);
+        // (review round 1). The page's text is CanvasText, black in the
+        // light palette and white in the dark one (#2419 review round 1:
+        // -webkit-text, the page's text colour, is measured white there),
+        // so a colour computed from it starts from that. Its background is
+        // white in both: darkened, #121212 or #1b1b1b, which covers the dark
+        // Canvas and is 5 from the app's surface behind the transparent
+        // WebView (#121316).
+        let mut color = Seen::Rgba(if dark { Rgba::WHITE } else { Rgba::BLACK });
         let mut background = Seen::Rgba(Rgba::WHITE);
         // A link with no colour of its own is drawn in the link colour,
         // not the inherited one (#2408): the UA rule is on the `a`.

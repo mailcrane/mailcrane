@@ -1406,6 +1406,49 @@ fn link_text_hidden_by_darkened_bodies_is_read() {
     assert!(wrong.is_empty(), "{wrong:#?}");
 }
 
+/// #2419 review round 1: in the dark palette the page's text colour is
+/// CanvasText, white (measured in #2439), and so is `color: initial`, so a
+/// colour computed from `currentcolor` that inherits the page's or follows
+/// `initial` starts from white there: `rgb(from currentcolor r 128 b)` is
+/// #ff80ff, kept as it is, on #ff80ff.
+#[test]
+fn current_colour_from_the_dark_pages_text_is_read() {
+    let sep = mailcrane_mime::LINK_TEXT_PARTS;
+    let mut wrong = Vec::new();
+    for (link_style, background, hidden) in [
+        ("color:initial", "#ff80ff", true),
+        ("color:inherit", "#ff80ff", true),
+        ("color:unset", "#ff80ff", true),
+        ("color:currentcolor", "#ff80ff", true),
+        // Light: #008000 on #80ff80; dark: #ff80ff on it. Both read.
+        ("color:initial", "#80ff80", false),
+        ("color:inherit", "#80ff80", false),
+    ] {
+        let out = run(
+            &format!(
+                "<a href=\"https://evil.example.net/\" style=\"{link_style}\">\
+                 https://bank.example.com/<span style=\"color:rgb(from currentcolor r 128 b);\
+                 background-color:{background}\">.evil.example.net</span></a>"
+            ),
+            false,
+        );
+        let got = out
+            .links
+            .first()
+            .map(|l| l.text.clone())
+            .unwrap_or_default();
+        let want =
+            format!("https://bank.example.com/{sep}https://bank.example.com/.evil.example.net");
+        if (got == want) != hidden {
+            wrong.push(format!(
+                "{link_style} on {background}: text {got:?}, want hidden {hidden}, in {}",
+                out.html
+            ));
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
+}
+
 /// #2419: darkening only adds hidden text: every pair that looks alike on
 /// the page (within 24 summed over the channels) is still hidden.
 #[test]
