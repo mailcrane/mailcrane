@@ -474,8 +474,30 @@ async fn add_oauth_revoking(
     options: &core::SetupOptions,
     how: &Revocation,
 ) -> Result<i64, AddAccountError> {
+    let using = crate::oauth::using(sign_in_id);
+    let added = add_oauth_using(db_path, secrets, &using, config, provider, options, how).await;
+    drop(using);
+    // Sign-ins no account kept in time (#2428), once this one has left
+    // `finished` (#2482 review): while it waits, it may hold their grant,
+    // so a sweep before would keep them all.
+    drop(crate::oauth::revoke_expired(how, &|p| {
+        stored_account_at(db_path, p, None)
+    }));
+    added
+}
+
+/// [`add_oauth_revoking`], counted as `using` its sign-in.
+async fn add_oauth_using(
+    db_path: &str,
+    secrets: &dyn SecretStore,
+    using: &crate::oauth::Using,
+    config: &core::ManualAccountConfig,
+    provider: &str,
+    options: &core::SetupOptions,
+    how: &Revocation,
+) -> Result<i64, AddAccountError> {
+    let sign_in_id = using.sign_in_id();
     let stored_at = |p: &str| stored_account_at(db_path, p, None);
-    drop(crate::oauth::revoke_expired(how, &stored_at));
     // A sign-in that expired or was never finished: sign in again.
     let token =
         crate::oauth::finished_access_token(sign_in_id).ok_or(AddAccountError::AuthFailed {
@@ -489,7 +511,7 @@ async fn add_oauth_revoking(
             // Refused for good: no account will keep this sign-in (#2414).
             if let Some(revoke) = refusal_drops_sign_in(&e) {
                 drop(crate::oauth::discard_finished(
-                    sign_in_id, revoke, how, &stored_at,
+                    using, revoke, how, &stored_at,
                 ));
             }
             return Err(e);
@@ -531,7 +553,7 @@ async fn add_oauth_revoking(
         let shared = in_use() || known.as_ref().is_some_and(crate::oauth::sign_in_waiting);
         let quiet = Revocation::none();
         let how = if shared { &quiet } else { how };
-        let removed = remove_account_revoking(db_path, secrets, id.0, how);
+        let removed = remove_account_hinted(db_path, secrets, id.0, how, shared);
         drop(checking);
         match removed {
             Ok(handle) => drop(handle),
@@ -583,23 +605,25 @@ async fn check_and_save_oauth(
 
 /// What a refusal before the attach does with the finished sign-in (#2414,
 /// #2428): `None` keeps it, so the user can try again without the browser
-/// (the servers couldn't be reached); `Some(revoke)` drops it, revoking its
-/// refresh token when `revoke`, unless the grant may be in use: an OAuth
+/// (the servers couldn't be reached), the user can fix what was refused (a
+/// display name or address, `Invalid`), or the database couldn't be read or
+/// written (`SaveFailed`, #2482 review); `Some(revoke)` drops it, revoking
+/// its refresh token when `revoke`, unless the grant may be in use: an OAuth
 /// account stored at the provider, such as the one a duplicate matched,
 /// keeps it unrevoked (#2425). A duplicate that signs in with a password
 /// holds no grant, so its sign-in is revoked.
 fn refusal_drops_sign_in(e: &AddAccountError) -> Option<bool> {
     use AddAccountError as E;
     match e {
-        E::Invalid { .. }
-        | E::AuthFailed { .. }
+        E::AuthFailed { .. }
         | E::AppPasswordRequired { .. }
         | E::TokenRequired { .. }
         | E::LoginDisabled { .. }
         | E::AccountRefused { .. }
-        | E::AlreadyAdded
-        | E::SaveFailed => Some(true),
-        E::CannotConnect { .. }
+        | E::AlreadyAdded => Some(true),
+        E::Invalid { .. }
+        | E::SaveFailed
+        | E::CannotConnect { .. }
         | E::TlsFailure { .. }
         | E::StartTlsNotOffered { .. }
         | E::Timeout { .. }
@@ -658,12 +682,31 @@ pub(crate) async fn sign_in_again_revoking(
     options: &core::SetupOptions,
     how: &Revocation,
 ) -> Result<(), AddAccountError> {
+    let using = crate::oauth::using(sign_in_id);
+    let signed_in = sign_in_again_using(db_path, secrets, &using, account_id, options, how).await;
+    drop(using);
+    // Once this sign-in has left `finished`, as an add does (#2482 review).
+    drop(crate::oauth::revoke_expired(how, &|p| {
+        stored_account_at(db_path, p, None)
+    }));
+    signed_in
+}
+
+/// [`sign_in_again_revoking`], counted as `using` its sign-in.
+async fn sign_in_again_using(
+    db_path: &str,
+    secrets: &dyn SecretStore,
+    using: &crate::oauth::Using,
+    account_id: i64,
+    options: &core::SetupOptions,
+    how: &Revocation,
+) -> Result<(), AddAccountError> {
+    let sign_in_id = using.sign_in_id();
     let stored_at = |p: &str| stored_account_at(db_path, p, None);
-    drop(crate::oauth::revoke_expired(how, &stored_at));
     // Refused for good: no account will keep this sign-in (#2414).
     let drop_sign_in = |revoke: bool| {
         drop(crate::oauth::discard_finished(
-            sign_in_id, revoke, how, &stored_at,
+            using, revoke, how, &stored_at,
         ));
     };
     // A sign-in that expired or was never finished: sign in again.
@@ -1788,6 +1831,20 @@ pub(crate) fn remove_account_revoking(
     account_id: i64,
     how: &Revocation,
 ) -> Result<Option<std::thread::JoinHandle<()>>, RemoveAccountFailure> {
+    remove_account_hinted(db_path, secrets, account_id, how, false)
+}
+
+/// [`remove_account_revoking`], told by `shared_hint` that the grant is
+/// shared when the caller found it so: a failed add passes a quiet `how`
+/// then, which finds no provider to check, and the access token in memory
+/// must still be removed as shared (#2482 review).
+fn remove_account_hinted(
+    db_path: &str,
+    secrets: &dyn SecretStore,
+    account_id: i64,
+    how: &Revocation,
+    shared_hint: bool,
+) -> Result<Option<std::thread::JoinHandle<()>>, RemoveAccountFailure> {
     let store = mailcrane_store::Store::open(db_path).map_err(|_| RemoveAccountFailure::Storage)?;
     let id = mailcrane_store::AccountId(account_id);
     if store
@@ -1813,12 +1870,13 @@ pub(crate) fn remove_account_revoking(
         .and_then(|p| (how.provider)(p))
         .filter(|p| p.revocation_endpoint.is_some());
     let revoking = std::cell::Cell::new(known.as_ref().map(mailcrane_core::oauth::Revoking::start));
-    let shared = known.as_ref().is_some_and(|known| {
-        provider_id
-            .as_deref()
-            .is_some_and(|p| stored_account_at(db_path, p, Some(account_id)))
-            || crate::oauth::sign_in_waiting(known)
-    });
+    let shared = shared_hint
+        || known.as_ref().is_some_and(|known| {
+            provider_id
+                .as_deref()
+                .is_some_and(|p| stored_account_at(db_path, p, Some(account_id)))
+                || crate::oauth::sign_in_waiting(known)
+        });
     let quiet = Revocation::none();
     let how = if shared {
         tracing::info!(

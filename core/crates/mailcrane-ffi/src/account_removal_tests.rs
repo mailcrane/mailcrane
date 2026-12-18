@@ -2935,3 +2935,85 @@ async fn signing_in_again_a_password_account_revokes_its_sign_in() {
     assert_eq!(server.revoked(), server.issued_refresh_tokens(), "once");
     assert!(crate::oauth::finished_access_token(&sign_in_id).is_none());
 }
+
+/// #2482 review: an expired sign-in isn't dropped by a sweep while another
+/// sign-in at its server waits (it may hold the same grant), and is revoked
+/// by the sweep at the end of that sign-in's refused add, once it has gone.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_sweep_during_an_add_at_the_same_server_revokes_after_it() {
+    let server = FakeTokenEndpoint::start().await.expect("server");
+    let (expired, _) = finished_sign_in(&server).await;
+    crate::oauth::backdate_finished(&expired);
+    let (sign_in_id, token) = finished_sign_in(&server).await;
+    let how = revocation(&server, true);
+    assert!(crate::oauth::revoke_expired(&how, &|_| false).is_empty());
+    settled(&server).await;
+    assert_eq!(
+        server.revoked(),
+        Vec::<String>::new(),
+        "kept while one waits"
+    );
+    let dir = tempfile::tempdir().expect("tempdir");
+    let (path, _) = new_database(&dir);
+    let secrets = MemorySecretStore::new();
+    assert!(matches!(
+        add_finished(&sign_in_id, &token, &path, &secrets, &how, Imap::Refuses).await,
+        Err(AddAccountError::AuthFailed { .. })
+    ));
+    none_live(&server).await;
+    let mut revoked = server.revoked();
+    let mut issued = server.issued_refresh_tokens();
+    revoked.sort();
+    issued.sort();
+    assert_eq!(revoked, issued, "both, once");
+}
+
+/// #2482 review: a double tap. The second add of a sign-in, refused as the
+/// duplicate of the account the first one just saved, leaves the sign-in
+/// to the first, whose attach needs it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_duplicate_add_leaves_a_sign_in_another_add_is_using() {
+    let server = FakeTokenEndpoint::start().await.expect("server");
+    let dir = tempfile::tempdir().expect("tempdir");
+    let (path, _) = new_database(&dir);
+    let secrets = MemorySecretStore::new();
+    let how = revocation(&server, true);
+    let (first, token) = finished_sign_in(&server).await;
+    add_finished(&first, &token, &path, &secrets, &how, Imap::Takes)
+        .await
+        .expect("first add");
+    let (second, token) = finished_sign_in(&server).await;
+    // The first tap, between its save and its attach.
+    let winner = crate::oauth::using(&second);
+    assert_eq!(
+        add_finished(&second, &token, &path, &secrets, &how, Imap::Takes).await,
+        Err(AddAccountError::AlreadyAdded)
+    );
+    assert!(
+        crate::oauth::finished_access_token(&second).is_some(),
+        "left to the first tap"
+    );
+    drop(winner);
+    settled(&server).await;
+    assert_eq!(server.revoked(), Vec::<String>::new());
+}
+
+/// #2482 review: an add whose database can't be opened keeps its sign-in
+/// for another try, unrevoked.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_add_that_cant_open_its_database_keeps_its_sign_in() {
+    let server = FakeTokenEndpoint::start().await.expect("server");
+    let (sign_in_id, token) = finished_sign_in(&server).await;
+    let dir = tempfile::tempdir().expect("tempdir");
+    // A directory: no database opens there.
+    let path = dir.path().to_string_lossy().into_owned();
+    let secrets = MemorySecretStore::new();
+    let how = revocation(&server, true);
+    assert_eq!(
+        add_finished(&sign_in_id, &token, &path, &secrets, &how, Imap::Takes).await,
+        Err(AddAccountError::SaveFailed)
+    );
+    assert!(crate::oauth::finished_access_token(&sign_in_id).is_some());
+    settled(&server).await;
+    assert_eq!(server.revoked(), Vec::<String>::new());
+}

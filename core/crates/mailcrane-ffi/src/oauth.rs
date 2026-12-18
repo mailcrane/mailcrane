@@ -143,8 +143,11 @@ struct Sessions {
     /// sign-in id → tokens waiting for an account
     finished: HashMap<String, Finished>,
     /// Finished sign-ins no account kept within [`FINISHED_FOR`], waiting
-    /// for [`revoke_expired`] (#2414).
+    /// for [`revoke_expired`] (#2414), their access token wiped. Dropped
+    /// unrevoked at twice [`FINISHED_FOR`] (#2482 review).
     expired: Vec<Finished>,
+    /// sign-in id → adds and sign-ins again using it: see [`Using`].
+    using: HashMap<String, usize>,
     /// token endpoint → sign-ins trading their code there, out of `pending`
     /// and not yet in `finished` (#2413 review): see [`Trading`].
     trading: HashMap<String, usize>,
@@ -191,17 +194,68 @@ fn sessions() -> MutexGuard<'static, Sessions> {
     let now = Instant::now();
     s.pending
         .retain(|_, (_, at)| now.duration_since(*at) < PENDING_FOR);
-    // Kept for their revoke, not dropped (#2414). Nothing is allocated
-    // while nothing expired.
+    // Kept for their revoke, not dropped (#2414), and only the refresh token
+    // is: the access token no account will use is wiped now (#2482 review).
+    // Nothing is allocated while nothing expired.
     let Sessions {
         finished, expired, ..
     } = &mut *s;
     expired.extend(
         finished
             .extract_if(|_, f| now.duration_since(f.at) >= FINISHED_FOR)
-            .map(|(_, f)| f),
+            .map(|(_, mut f)| {
+                use zeroize::Zeroize;
+                f.tokens.access_token.zeroize();
+                f
+            }),
     );
+    // Not kept for ever (#2482 review): no sweep came in time, or every one
+    // found the grant possibly in use. Dropped unrevoked; `Tokens` wipes.
+    let before = expired.len();
+    expired.retain(|f| now.duration_since(f.at) < FINISHED_FOR.saturating_mul(2));
+    if expired.len() < before {
+        tracing::info!("unused sign-in's token not revoked: no sweep could revoke it in time");
+    }
     s
+}
+
+/// An add or a sign-in again using the finished sign-in `sign_in_id`, from
+/// its start until it returns (#2482 review): while another one uses it
+/// too (a double tap), a refusal leaves the sign-in to that one, whose
+/// attach would otherwise find it gone. Dropped on every path out, which
+/// undoes the count; never while `sessions()` is held by the same thread.
+pub(crate) struct Using {
+    sign_in_id: String,
+}
+
+impl Using {
+    /// The sign-in it counts.
+    pub(crate) fn sign_in_id(&self) -> &str {
+        &self.sign_in_id
+    }
+}
+
+/// Counts an add or a sign-in again using `sign_in_id`: see [`Using`].
+pub(crate) fn using(sign_in_id: &str) -> Using {
+    let mut s = sessions();
+    let count = s.using.entry(sign_in_id.to_owned()).or_default();
+    *count = count.saturating_add(1);
+    Using {
+        sign_in_id: sign_in_id.to_owned(),
+    }
+}
+
+impl Drop for Using {
+    fn drop(&mut self) {
+        let mut s = sessions();
+        let last = s.using.get_mut(&self.sign_in_id).is_some_and(|count| {
+            *count = count.saturating_sub(1);
+            *count == 0
+        });
+        if last {
+            s.using.remove(&self.sign_in_id);
+        }
+    }
 }
 
 /// The process-wide access-token cache (memory only).
@@ -436,14 +490,26 @@ fn revoke_unattached(
 /// Drops the finished sign-in `sign_in_id`, which an add or a sign-in again
 /// refused for good (#2414): no account will keep it. When `revoke`, its
 /// refresh token is revoked as [`revoke_unattached`] does it; otherwise it is
-/// only wiped. A sign-in already used or dropped: nothing.
+/// only wiped. A sign-in already used or dropped: nothing. `using` is the
+/// caller's own count: while another add or sign-in again uses the same
+/// sign-in, it is left to that one (#2482 review), which keeps it or drops
+/// it in turn; one that both refuse at once waits for [`revoke_expired`].
 pub(crate) fn discard_finished(
-    sign_in_id: &str,
+    using: &Using,
     revoke: bool,
     how: &crate::account::Revocation,
     stored_in_use: &dyn Fn(&str) -> bool,
 ) -> Vec<std::thread::JoinHandle<()>> {
-    let Some(finished) = sessions().finished.remove(sign_in_id) else {
+    let sign_in_id = using.sign_in_id.as_str();
+    let finished = {
+        let mut s = sessions();
+        if s.using.get(sign_in_id).is_some_and(|count| *count > 1) {
+            tracing::info!("refused sign-in kept: another add is using it");
+            return Vec::new();
+        }
+        s.finished.remove(sign_in_id)
+    };
+    let Some(finished) = finished else {
         return Vec::new();
     };
     if !revoke {
@@ -457,9 +523,12 @@ pub(crate) fn discard_finished(
 /// [`FINISHED_FOR`] (#2414), as [`revoke_unattached`] does it. There is no
 /// timer: this runs at the next add, sign-in again or removal, the calls
 /// that know the database `stored_in_use` reads (#2428); `oauth_begin` and
-/// `oauth_complete` don't. If the process ends first, nothing is revoked. An
-/// entry whose provider `how` doesn't know is kept for a call that does, up
-/// to [`FINISHED_FOR`] more, then dropped unrevoked.
+/// `oauth_complete` don't. If the process ends first, nothing is revoked.
+/// An entry whose provider `how` doesn't know, or at whose server a sign-in
+/// is under way (the caller's own, as often as not: it may hold the same
+/// grant, #2482 review), is kept for a later call, up to twice
+/// [`FINISHED_FOR`] in all, then dropped unrevoked (`sessions`). Adds and
+/// sign-ins again sweep once their own sign-in has left `finished`.
 pub(crate) fn revoke_expired(
     how: &crate::account::Revocation,
     stored_in_use: &dyn Fn(&str) -> bool,
@@ -468,29 +537,26 @@ pub(crate) fn revoke_expired(
     // entry's provider never hides it from one that does. `how.provider` is
     // a lookup (`providers::by_id`): no lock of its own, no I/O.
     let now = Instant::now();
-    let taken: Vec<Finished> = {
+    let ours: Vec<Finished> = {
         let mut s = sessions();
         if s.expired.is_empty() {
             return Vec::new();
         }
+        let waiting: std::collections::HashSet<String> = s
+            .expired
+            .iter()
+            .filter(|f| waiting_in(&s, &f.server, now))
+            .map(|f| f.server.clone())
+            .collect();
+        // Nothing to send: dropped. Unknown or waiting: kept.
+        s.expired
+            .retain(|f| !matches!(unattached(f, how), Unattached::Nothing));
         s.expired
             .extract_if(.., |f| {
-                !matches!(unattached(f, how), Unattached::Unknown)
-                    || now.duration_since(f.at) >= FINISHED_FOR.saturating_mul(2)
+                matches!(unattached(f, how), Unattached::Revoke(_)) && !waiting.contains(&f.server)
             })
             .collect()
     };
-    let ours = taken
-        .into_iter()
-        .filter(|f| match unattached(f, how) {
-            Unattached::Revoke(_) => true,
-            Unattached::Nothing => false,
-            Unattached::Unknown => {
-                tracing::info!("unused sign-in's token not revoked: provider unknown");
-                false
-            }
-        })
-        .collect();
     revoke_unattached(ours, how, stored_in_use)
 }
 
@@ -505,8 +571,11 @@ pub(crate) fn sign_in_waiting(provider: &mailcrane_core::oauth::OAuthProvider) -
 /// [`sign_in_waiting`] for the token endpoint `server`. A started sign-in
 /// counts only for its first [`PENDING_SHARED_FOR`] (#2440).
 fn sign_ins_waiting_at(server: &str) -> bool {
-    let s = sessions();
-    let now = Instant::now();
+    waiting_in(&sessions(), server, Instant::now())
+}
+
+/// [`sign_ins_waiting_at`] in `s`, already locked.
+fn waiting_in(s: &Sessions, server: &str, now: Instant) -> bool {
     s.trading.contains_key(server)
         || s.finished.values().any(|f| f.server == server)
         || s.pending.values().any(|(p, at)| {
