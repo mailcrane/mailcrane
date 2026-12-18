@@ -287,6 +287,14 @@ fn font_global(value: &str) -> Option<Option<FontSize>> {
 
 /// A CSS-wide keyword (CSS Cascade 4 §7.3): `Some(true)` for `initial`,
 /// `Some(false)` for the ones that inherit or roll back, `None` otherwise.
+/// The `background` words (CSS Backgrounds 3 §2: image, repeat style,
+/// attachment, position) the sanitiser keeps, letters only, that make a
+/// valid shorthand naming no colour (#2406).
+const BACKGROUND_WORDS: &[&str] = &[
+    "none", "repeat", "space", "round", "scroll", "fixed", "local", "left", "right", "top",
+    "bottom", "center",
+];
+
 fn css_wide(value: &str) -> Option<bool> {
     match value {
         "initial" => Some(true),
@@ -1135,6 +1143,11 @@ impl Frame {
                     self.background = None;
                 } else if let Some(c) = parse_colour(value) {
                     self.background = Some(c);
+                } else if name == "background" && BACKGROUND_WORDS.contains(&value) {
+                    // A shorthand naming no colour sets it to its initial
+                    // value, transparent (#2406); any other word is invalid
+                    // and dropped.
+                    self.background = None;
                 }
             }
             "letter-spacing" => self.letter_spacing = parse_len(value).or(self.letter_spacing),
@@ -2910,6 +2923,11 @@ mod tests {
                 "span",
                 "color:#fff;background-color:#000;background:initial",
             )],
+            // No parent: the page's background, as #2404 decided.
+            &[(
+                "span",
+                "color:#fff;background-color:#000;background:inherit",
+            )],
             &[(
                 "span",
                 "color:#fff;background:#000 !important;background:none !important",
@@ -2941,10 +2959,6 @@ mod tests {
             &[(
                 "span",
                 "color:#fff;background-color:#000 !important;background:none",
-            )],
-            &[(
-                "span",
-                "color:#fff;background-color:#000;background:inherit",
             )],
         ] {
             if visible(html, "x") != "x" {
