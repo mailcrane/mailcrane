@@ -970,12 +970,11 @@ async fn upload_one(
     let info = session.select(raw_name).await?;
     // Where this draft's unfinished uploads began (#2205), void once the
     // folder is renumbered or the server names no UIDVALIDITY.
-    let floor = store
-        .draft_upload_floor(draft.id)
-        .map_err(store_error)?
-        .filter(|f| {
-            f.folder == folder && info.uidvalidity != 0 && f.uidvalidity == info.uidvalidity
-        });
+    let recorded = store.draft_upload_floor(draft.id).map_err(store_error)?;
+    let floor_kept = recorded.as_ref().is_some_and(|f| f.folder == folder);
+    let floor = recorded.filter(|f| {
+        f.folder == folder && info.uidvalidity != 0 && f.uidvalidity == info.uidvalidity
+    });
     let ours = draft
         .server_uid
         .filter(|_| draft.server_folder_id == Some(folder));
@@ -1024,9 +1023,14 @@ async fn upload_one(
     // the server can only find leftovers of its own interrupted uploads.
     // One uploaded with its copy's UID unknown (#2484) was on the server:
     // its copy is at or above the floor with one of its hashes, a leftover,
-    // and any other copy is another client's.
-    let uploaded_here = draft.server_folder_id == Some(folder);
-    let foreign: Vec<u32> = if draft.server_uid.is_some() || uploaded_here {
+    // and any other copy is another client's. A floor voided by a
+    // renumbered folder can't tell its copy from others', so none is
+    // deleted: they are kept as conflicts (spec path 7). A row with no
+    // floor at all (one from before #2484, which cleared it) is handled
+    // as before, as a draft never uploaded, so its own old copy isn't
+    // brought back as a conflict.
+    let copy_unknown = draft.server_folder_id == Some(folder) && floor_kept;
+    let foreign: Vec<u32> = if draft.server_uid.is_some() || copy_unknown {
         before
             .iter()
             .copied()
@@ -1212,24 +1216,16 @@ async fn upload_one(
     // and stays (#2484): the next upload of this version adopts it, a newer
     // one deletes it with the stale copies, and a delete or send leaves it
     // to the leftovers. It still covers the unread copies, read again next
-    // pass. With no floor (no UIDVALIDITY or UIDNEXT), nothing records the
-    // copy: the draft is recorded as never uploaded and stays due, and the
-    // next pass deletes that copy as stale and uploads again.
+    // pass. With no floor written (the server named no UIDVALIDITY or
+    // UIDNEXT), nothing can record the copy, and the upload finishes as
+    // before #2484.
     let floor_written = info.uidvalidity != 0 && info.uidnext != 0;
-    if new_uid.is_none() && !floor_written {
-        crate::outbox::retrying("an unrecorded draft copy", || {
-            store.draft_copy_unrecorded(draft.id)
-        })
-        .await
-        .map_err(store_error)?;
-        return Err(ChangeError::Refused { transient: true });
-    }
     crate::outbox::retrying("an uploaded draft", || match new_uid {
-        None => store.draft_uploaded_copy_unknown(draft.id, draft.version, folder),
+        None if floor_written => store.draft_uploaded_copy_unknown(draft.id, draft.version, folder),
         Some(uid) if !unread.is_empty() => {
             store.draft_uploaded_leaving_leftovers(draft.id, draft.version, folder, uid)
         }
-        Some(uid) => store.draft_uploaded(draft.id, draft.version, folder, Some(uid)),
+        uid => store.draft_uploaded(draft.id, draft.version, folder, uid),
     })
     .await
     .map_err(store_error)?;

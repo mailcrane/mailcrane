@@ -993,18 +993,6 @@ impl Store {
         Ok(())
     }
 
-    /// The draft's copy is unknown and no floor records it (#2484: the
-    /// server named no UIDVALIDITY or UIDNEXT): the draft is recorded as
-    /// never uploaded, so its next upload, which stays due, takes every
-    /// live copy with its Message-ID as its own, as before it had one.
-    pub fn draft_copy_unrecorded(&self, id: DraftId) -> Result<(), StoreError> {
-        self.conn.execute(
-            "UPDATE drafts SET server_folder_id = NULL, server_uid = NULL WHERE id = ?1",
-            params![id.0],
-        )?;
-        Ok(())
-    }
-
     /// [`Store::draft_uploaded`] for an upload that left copies the server
     /// wouldn't send (#2476 review): in the same transaction, the draft's
     /// floor goes to [`Store::draft_upload_leftovers`] first, as a deleted

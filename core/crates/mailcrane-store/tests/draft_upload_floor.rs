@@ -175,21 +175,6 @@ fn an_upload_with_its_copy_unknown_keeps_the_floor() -> R {
     Ok(())
 }
 
-/// #2484: with no floor to keep, the draft is recorded as never uploaded,
-/// and stays to upload.
-#[test]
-fn a_copy_unrecorded_makes_the_draft_never_uploaded() -> R {
-    let (store, account, drafts) = fixture()?;
-    let id = store.create_draft(account, &fields("One"), "a@example.org", NOW)?;
-    store.draft_uploaded(id, 1, drafts, Some(50))?;
-    store.update_draft(id, &fields("Two"), NOW + 1)?;
-    store.draft_copy_unrecorded(id)?;
-    let draft = store.get_draft(id)?.ok_or("kept")?;
-    assert_eq!((draft.server_folder_id, draft.server_uid), (None, None));
-    assert!(draft.dirty);
-    Ok(())
-}
-
 #[test]
 fn a_floor_keeps_only_the_newest_hashes() -> R {
     let (store, account, drafts) = fixture()?;
