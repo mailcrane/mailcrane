@@ -335,6 +335,12 @@ fn an_opaque_signed_message_shows_its_signed_content() {
         inline_source(&raw, Some(&opened)),
         Some(content.bytes.as_slice())
     );
+    // Its `smime.p7m` stays listed, as sync's paperclip counts it (#1405).
+    let id = alice.stored(&raw);
+    let listed = crate::messages::get_message_with(&alice.path, id.0, false, None)
+        .unwrap()
+        .attachments;
+    assert!(listed.iter().any(|a| a.name == "smime.p7m"), "{listed:?}");
 }
 
 #[test]

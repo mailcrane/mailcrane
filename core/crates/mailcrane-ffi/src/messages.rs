@@ -1210,9 +1210,13 @@ impl<'a> Protected<'a> {
         // S/MIME's CBC content is `Partial` until a signature covers it, yet nothing sits beside
         // it: S/MIME protects only the whole message.
         let smime = opened.status.scheme == pgp::Scheme::Smime;
+        // Only a decrypted copy replaces the stored parts. An opaque signed S/MIME message is
+        // shown from its signed content, but its `smime.p7m` stays listed: the signed original,
+        // which sync's paperclip counts too (#1405).
+        let decrypted = opened.status.encryption == pgp::Encryption::Decrypted;
         Self {
             opened: shown.is_some(),
-            own_parts_only: shown.is_some() && (whole || smime),
+            own_parts_only: shown.is_some() && decrypted && (whole || smime),
             text_only: opened.status.text_only(),
             body,
             entity,
