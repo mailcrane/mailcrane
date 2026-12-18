@@ -62,7 +62,12 @@ internal fun chunkPlain(
     while (pos < text.length) {
         val newline = text.indexOf('\n', pos)
         val paragraphEnd = if (newline < 0) text.length else newline + 1
-        if (paragraphEnd - pos > max) {
+        // The paragraph's text without its line ending. Its pieces are measured by it, so the last one holds up to
+        // [max] characters plus the line ending, and none is only "\n" or "\r\n", which would draw as an empty line.
+        var contentEnd = paragraphEnd
+        if (contentEnd > pos && text[contentEnd - 1] == '\n') contentEnd--
+        if (contentEnd > pos && text[contentEnd - 1] == '\r') contentEnd--
+        if (contentEnd - pos > max) {
             if (chunkStart < pos) chunks += text.substring(chunkStart, pos)
             if (paragraphEnd - pos <= proseMax && longestRun(text, pos, paragraphEnd) < max) {
                 chunks += text.substring(pos, paragraphEnd)
@@ -70,20 +75,16 @@ internal fun chunkPlain(
                 pos = paragraphEnd
                 continue
             }
-            // The paragraph's text without its line ending: a piece is never only "\n" or "\r\n", which would draw as
-            // an empty line of its own.
-            var contentEnd = paragraphEnd
-            if (contentEnd > pos && text[contentEnd - 1] == '\n') contentEnd--
-            if (contentEnd > pos && text[contentEnd - 1] == '\r') contentEnd--
             var start = pos
-            while (paragraphEnd - start > max) {
-                val cut = cutPoint(text, start, minOf(start + max, contentEnd - 1))
+            while (contentEnd - start > max) {
+                // start + max < contentEnd <= text.length, so every index cutPoint reads is in the text.
+                val cut = cutPoint(text, start, start + max)
                 chunks += text.substring(start, cut)
                 start = cut
             }
             chunks += text.substring(start, paragraphEnd)
             chunkStart = paragraphEnd
-        } else if (paragraphEnd - chunkStart > max) {
+        } else if (paragraphEnd - chunkStart > max && chunkStart < pos) {
             chunks += text.substring(chunkStart, pos)
             chunkStart = pos
         }
@@ -202,16 +203,29 @@ private fun firstStrongIsRtl(
     last: Int,
 ): Boolean? {
     // A surrogate pair is never split across pieces, so each piece can be read by code point on its own.
+    var isolates = 0
     for (k in first..last) {
         val piece = chunks[k]
         var at = 0
         while (at < piece.length) {
             val codePoint = piece.codePointAt(at)
             when (Character.getDirectionality(codePoint)) {
-                Character.DIRECTIONALITY_LEFT_TO_RIGHT -> return false
+                // Text inside an isolate doesn't count (UAX #9 P2); an embedding or override does, as in the
+                // platform's first-strong heuristic.
+                Character.DIRECTIONALITY_LEFT_TO_RIGHT_ISOLATE,
+                Character.DIRECTIONALITY_RIGHT_TO_LEFT_ISOLATE,
+                Character.DIRECTIONALITY_FIRST_STRONG_ISOLATE,
+                -> isolates++
+                Character.DIRECTIONALITY_POP_DIRECTIONAL_ISOLATE -> if (isolates > 0) isolates--
+                Character.DIRECTIONALITY_LEFT_TO_RIGHT,
+                Character.DIRECTIONALITY_LEFT_TO_RIGHT_EMBEDDING,
+                Character.DIRECTIONALITY_LEFT_TO_RIGHT_OVERRIDE,
+                -> if (isolates == 0) return false
                 Character.DIRECTIONALITY_RIGHT_TO_LEFT,
                 Character.DIRECTIONALITY_RIGHT_TO_LEFT_ARABIC,
-                -> return true
+                Character.DIRECTIONALITY_RIGHT_TO_LEFT_EMBEDDING,
+                Character.DIRECTIONALITY_RIGHT_TO_LEFT_OVERRIDE,
+                -> if (isolates == 0) return true
             }
             at += Character.charCount(codePoint)
         }

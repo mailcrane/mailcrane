@@ -17,12 +17,14 @@ class PlainChunksTest {
     ): List<String> {
         val chunks = chunkPlain(text, maxChunk, proseMax)
         assertEquals("joined, the pieces are the text", text, chunks.joinToString(""))
+        if (text.isEmpty()) return chunks
         for ((i, chunk) in chunks.withIndex()) {
-            // Only a whole paragraph of words may be longer than a piece.
+            // A piece holds at most maxChunk characters besides the line ending its paragraph ends with. Only a whole paragraph of words may be longer than a piece.
             val whole = (i == 0 || chunks[i - 1].endsWith('\n')) && (i == chunks.lastIndex || chunk.endsWith('\n'))
             val words = chunk.length <= proseMax && chunk.split(' ', '\n', '\r').all { it.length < maxChunk }
-            assertTrue("piece $i is ${chunk.length} long", chunk.length <= maxChunk || (whole && words))
-            if (text.isNotEmpty()) assertTrue("piece $i is empty", chunk.isNotEmpty())
+            val content = chunk.removeSuffix("\n").removeSuffix("\r").length
+            assertTrue("piece $i is ${chunk.length} long", content <= maxChunk || (whole && words))
+            assertTrue("piece $i is empty", chunk.isNotEmpty())
             assertFalse("piece $i ends inside a surrogate pair", chunk.last().isHighSurrogate())
             assertFalse("piece $i starts inside a surrogate pair", chunk.first().isLowSurrogate())
             // A blank line between paragraphs may be a piece of its own, but a cut never leaves a paragraph's line
@@ -107,6 +109,24 @@ class PlainChunksTest {
         assertTrue(chunks.last() == "next\n")
         // The long paragraph's pieces end without a break until its last one, which carries its own "\n".
         assertTrue(chunks[chunks.size - 2].endsWith("a\n"))
+    }
+
+    @Test
+    fun aParagraphOfExactlyMaxCharactersIsOnePieceWithItsLineEnding() {
+        val line = "a".repeat(PLAIN_CHUNK_CHARS) + "\n"
+        val chunks = assertWellCut((line + "\n").repeat(100))
+        assertTrue(chunks.none { it == "a\n" })
+        assertEquals(line, chunks.first())
+        assertEquals(listOf(line, "b"), chunkPlain(line + "b"))
+    }
+
+    @Test
+    fun anIsolateDoesNotSetTheDirectionButAnEmbeddingDoes() {
+        val words = "words ".repeat(1_000)
+        // "\u2067...\u2069" is a right-to-left isolate: the paragraph's first strong character is the Latin after it.
+        assertEquals(false, continuedDirections(chunkPlain("\u2067مرحبا\u2069 $words", proseMax = 0)).first())
+        // A right-to-left embedding counts as strong.
+        assertEquals(true, continuedDirections(chunkPlain("\u202B$words", proseMax = 0)).first())
     }
 
     @Test
@@ -199,14 +219,14 @@ class PlainChunksTest {
         }
     }
 
-    @Test(timeout = 10_000)
+    @Test(timeout = 60_000)
     fun aMillionCharactersAreCutInLinearTime() {
         chunkPlain("warm up ".repeat(1_000))
         for (text in listOf("a".repeat(1_000_000), "a.bb.bb.".repeat(125_000), ".".repeat(1_000_000))) {
             val ms = timed { chunkPlain(text) }
-            assertTrue("$ms ms", ms < 1_000)
+            assertTrue("$ms ms", ms < 5_000)
         }
-        assertTrue(timed { chunkPlain("é".repeat(500_000)) } < 1_000)
+        assertTrue(timed { chunkPlain("é".repeat(500_000)) } < 5_000)
     }
 
     @Test

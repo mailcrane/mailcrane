@@ -1161,7 +1161,7 @@ private fun PlainBody(
     val starts = remember(chunks) { chunkStarts(chunks) }
     // A huge body shows PLAIN_SHOWN_CHARS at a time, so its first frame stays bounded; keyed by length so another
     // body doesn't inherit this one's count, and saved so a rotation keeps it.
-    var shownChars by rememberSaveable(text.length) { mutableIntStateOf(PLAIN_SHOWN_CHARS) }
+    var shownChars by rememberSaveable(text) { mutableIntStateOf(PLAIN_SHOWN_CHARS) }
     val count = shownChunkCount(chunks, shownChars)
     Column(Modifier.fillMaxWidth()) {
         // One SelectionContainer around every piece, so a selection runs across them (#2250).
