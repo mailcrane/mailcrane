@@ -18,9 +18,10 @@ Stop-HeavyJob ends them. It replaces `taskkill /T`, which follows parent ids: Wi
 missed a child whose parent had exited and could stop an unrelated process that got a reused id (#1668).
 Machine-wide daemons a run may start (the adb server, an sccache server that restarted mid-run) are
 shared by every seat, so they are left running: each process is checked to be in the job before it's
-stopped, and those are skipped by name. So is what such a daemon started inside the job (an sccache
+stopped, and those are skipped by name. So is what a detached one started inside the job (an sccache
 server's rustc compilers compile for every seat, #1686): a process whose parent chain, inside the job, reaches
-a spared one. A link counts only when the parent was created no later than the child, so a reused parent id
+a spared process whose own parent isn't in the job. A client the run's own cargo started (cargo, sccache,
+rustc) is spared by name but shelters nothing, so a hung compile of this run is stopped. A link counts only when the parent was created no later than the child, so a reused parent id
 spares nothing; a parent that has exited ends the chain, so an orphan is stopped.
 
 The job type is compiled (Add-Type) only when a function needs it, never for the records alone, and a
@@ -134,7 +135,7 @@ public sealed class FleetJob : IDisposable {
         } finally { Marshal.FreeHGlobal(buffer); }
     }
 
-    // Whether a process is a descendant, inside the job, of a spared one (#1686): each link is the parent id
+    // Whether a process is a descendant, inside the job, of a process in spared (#1686): each link is the parent id
     // read from the process, and counts only when the parent is in the job (in create) and was created no
     // later than the child, so a reused parent id never spares an unrelated process (the #1668 rule). A
     // parent that is gone or unreadable ends the chain: an orphan isn't spared. At most 32 hops, against a
@@ -184,8 +185,18 @@ public sealed class FleetJob : IDisposable {
                     if (spare.Contains(image)) spared.Add(id); else ordinary.Add(id);
                 } finally { CloseHandle(p); }
             }
+            // Only a detached daemon (its parent isn't in the job, or is a later process under a reused id)
+            // shelters its descendants: a client the run's own cargo started (cargo -> sccache -> rustc) is
+            // spared by name but its children are not, so a hung compile of this run is still stopped.
+            var detached = new HashSet<int>();
+            foreach (int id in spared) {
+                int up;
+                long upTime, childTime;
+                if (parent.TryGetValue(id, out up) && create.TryGetValue(up, out upTime) && create.TryGetValue(id, out childTime) && upTime <= childTime) continue;
+                detached.Add(id);
+            }
             foreach (int id in ordinary) {
-                if (SparedByAncestry(id, create, parent, spared)) continue;
+                if (SparedByAncestry(id, create, parent, detached)) continue;
                 IntPtr p = OpenProcess(ProcessAccess, false, id);
                 if (p == IntPtr.Zero) continue;
                 try {

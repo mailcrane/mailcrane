@@ -214,6 +214,34 @@ exit 0
     $m = & $make @{ 20 = 100; 21 = 200 } @{ 20 = 21; 21 = 20 }
     Check (-not [FleetJob]::SparedByAncestry(20, $m[0], $m[1], $sp)) 'a cycle of reused ids ends, and spares nothing'
 
+    # 3a2. (#1686, review) cargo -> sccache client -> rustc is stopped on -Cancel while the run is alive; a
+    # detached server's compiler (its launcher has exited) is spared. The run waits so the cancel finds its
+    # own cargo (the top script) still running, the client's parent.
+    $launcher = Join-Path $tmp 'scc-launcher.ps1'
+    "param(`$Out, `$ChildFile) Start-Process '$sccExe' -WindowStyle Hidden -ArgumentList @('-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', '$sccDaemon', `$Out, `$ChildFile)" | Set-Content $launcher
+    $g = @{}
+    foreach ($n in 'sd', 'sc', 'cd', 'cc') { $g[$n] = Join-Path $tmp "scc2-$n.pid" }
+    $scc2Top = Join-Path $tmp 'scc2-top.ps1'
+    @"
+`$null = Start-Process powershell.exe -WindowStyle Hidden -ArgumentList @('-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', '$launcher', '$($g.sd)', '$($g.sc)')
+`$null = Start-Process '$sccExe' -WindowStyle Hidden -ArgumentList @('-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', '$sccDaemon', '$($g.cd)', '$($g.cc)')
+Start-Sleep -Seconds 120
+"@ | Set-Content $scc2Top
+    $c2 = [pscustomobject]@{ Name = 'sccache2' }
+    $p = Start-Process powershell.exe -PassThru -WindowStyle Hidden -RedirectStandardOutput (Join-Path $tmp 'sccache2.out') `
+        -RedirectStandardError (Join-Path $tmp 'sccache2.err') -ArgumentList @('-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', $heavy,
+        'powershell.exe', '-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', $scc2Top)
+    $null = $p.Handle
+    $until = (Get-Date).AddSeconds(120)
+    while ((Get-Date) -lt $until -and @($g.Values | Where-Object { -not (Test-Path $_) }).Count -gt 0) { Start-Sleep -Milliseconds 200 }
+    $i2 = @{}
+    foreach ($n in $g.Keys) { $i2[$n] = if ((Test-Path $g[$n]) -and (Get-Content -Raw $g[$n]) -match '\d') { [int]((Get-Content -Raw $g[$n]).Trim()) } else { 0 }; $grandPids += $i2[$n] }
+    Check ($i2.sd -gt 0 -and $i2.sc -gt 0 -and $i2.cd -gt 0 -and $i2.cc -gt 0) 'the detached server and the client, each with a compiler, are running' (Get-Output $c2)
+    $out = (& powershell.exe -NoProfile -ExecutionPolicy Bypass -File $heavy -Cancel) -join "`n"
+    Check ($i2.cc -gt 0 -and (Wait-Gone $i2.cc 90)) "-Cancel stops the compiler of an sccache client its own cargo started" $out
+    Check ($i2.sc -gt 0 -and (Get-Process -Id $i2.sc -ErrorAction SilentlyContinue)) '-Cancel spares the compiler of the detached sccache server' $out
+    Check ($p.WaitForExit(90000)) 'the cancelled run has ended' (Get-Output $c2)
+
     # 3b. A run that ends at once, before its watchdog has even started (#2383): no wait for the watchdog here.
     # The run lets go of its job only once the watchdog holds it, so the child is still stopped.
     # The watchdog waits 8 s before its first poll, so the run (a few seconds) is over by then, however fast
