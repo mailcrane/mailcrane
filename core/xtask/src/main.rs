@@ -133,8 +133,8 @@ Commands:
   android-lint, android-test, android-apk, android-release
             the android step in four parts, for CI's parallel jobs (#604): ktlintCheck
             then lintDebug; verifyRoborazziDebug; assembleDebug, assembleDebugAndroidTest,
-            checkFreeDependencies and the debug APK's core check; and the release build with both APKs' core checks
-            (CI runs it only in the merge queue, on main and by hand, #1542). Only with
+            checkFreeDependencies and the debug APK's core check; and the release build with
+            both APKs' core checks (CI runs it only in the merge queue, on main and by hand, #1542). Only with
             --only (or as a command); a plain ci runs android
   bindings  generate Kotlin and Swift bindings into core/target/bindings/
   fuzz <target> [--seconds N]
