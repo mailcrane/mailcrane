@@ -224,8 +224,8 @@ pub fn policy_unusable(kw: &dyn KeyWrap, policy: WrapPolicy) -> bool {
 /// Makes a key for `address`, which must be the account's own address or one its identities may
 /// send from (ignoring case; [`PgpError::UnknownAddress`] otherwise), wrapped under the account's
 /// policy. The user id is built here, never taken from the app: `Name <address>`, the name without
-/// control characters or angle brackets and cut to [`MAX_KEY_NAME_CHARS`]; the bare address when no
-/// name is left. Returns the fingerprint.
+/// control characters, invisible characters or angle brackets and cut to [`MAX_KEY_NAME_CHARS`];
+/// the bare address when no name is left. Returns the fingerprint.
 pub fn generate_for_address(
     store: &Store,
     kw: &dyn KeyWrap,
@@ -280,11 +280,25 @@ fn account_address(
     Err(PgpError::UnknownAddress)
 }
 
-/// `Name <address>`, or the bare address when the cleaned name is empty.
+/// `Name <address>`, or the bare address when the cleaned name is empty. The name drops control
+/// characters, angle brackets and everything the core calls invisible
+/// ([`mailcrane_mime::is_invisible`], the one shared list, #2387): zero-width characters, variation
+/// selectors, tag characters, blank letters and the bidi controls (U+061C, U+200E/200F,
+/// U+202A..202E, U+2066..2069, all default-ignorable). It also drops the line and paragraph
+/// separators U+2028/2029, which that list leaves out. A name holding them could show another name
+/// than the one stored (a spoofing aid). The filter runs in one pass over the original, before
+/// the trim and the cut at [`MAX_KEY_NAME_CHARS`], so the cut counts the characters kept.
 fn user_id_for(display_name: &str, address: &str) -> String {
     let cleaned: String = display_name
         .chars()
-        .filter(|c| !c.is_control() && !is_format(*c) && *c != '<' && *c != '>')
+        .filter(|&c| {
+            !c.is_control()
+                && !mailcrane_mime::is_invisible(c)
+                && c != '\u{2028}'
+                && c != '\u{2029}'
+                && c != '<'
+                && c != '>'
+        })
         .collect();
     let name: String = cleaned.trim().chars().take(MAX_KEY_NAME_CHARS).collect();
     let name = name.trim_end();
@@ -293,23 +307,6 @@ fn user_id_for(display_name: &str, address: &str) -> String {
     } else {
         format!("{name} <{address}>")
     }
-}
-
-/// Invisible characters that change how the rest is shown: zero-width ones, bidi marks, embeddings,
-/// overrides and isolates, the line and paragraph separators and the BOM. A name holding them could
-/// show another name than the one stored (a spoofing aid), so the user id drops them.
-fn is_format(c: char) -> bool {
-    matches!(
-        c,
-        '\u{00AD}'
-            | '\u{061C}'
-            | '\u{180E}'
-            | '\u{200B}'..='\u{200F}'
-            | '\u{2028}'..='\u{202E}'
-            | '\u{2060}'..='\u{2069}'
-            | '\u{FEFF}'
-            | '\u{FFF9}'..='\u{FFFB}'
-    )
 }
 
 /// The lower-case address a user id names (inside its last `<…>`, or the whole user id when it is
@@ -364,5 +361,139 @@ mod tests {
             user_id_for("Zoë Ünal", "ann@example.org"),
             "Zoë Ünal <ann@example.org>"
         );
+    }
+
+    /// One character of each invisible class (#2387): variation selectors, tags, the Hangul and
+    /// Braille blanks, U+034F, U+17B4, Mongolian selectors, unassigned default-ignorables, musical
+    /// format controls, interlinear annotation, the line and paragraph separators and the bidi
+    /// controls the old list held.
+    const INVISIBLE: &[char] = &[
+        '\u{FE0F}',
+        '\u{FE00}',
+        '\u{E0001}',
+        '\u{E0020}',
+        '\u{E0100}',
+        '\u{034F}',
+        '\u{17B4}',
+        '\u{115F}',
+        '\u{3164}',
+        '\u{FFA0}',
+        '\u{180B}',
+        '\u{180E}',
+        '\u{2065}',
+        '\u{FFF0}',
+        '\u{1D173}',
+        '\u{FFFA}',
+        '\u{2800}',
+        '\u{2028}',
+        '\u{2029}',
+        '\u{00AD}',
+        '\u{200B}',
+        '\u{200C}',
+        '\u{200D}',
+        '\u{200E}',
+        '\u{200F}',
+        '\u{202A}',
+        '\u{202B}',
+        '\u{202C}',
+        '\u{202D}',
+        '\u{202E}',
+        '\u{2066}',
+        '\u{2067}',
+        '\u{2068}',
+        '\u{2069}',
+        '\u{FEFF}',
+        '\u{061C}',
+    ];
+
+    #[test]
+    fn every_invisible_class_is_dropped_from_the_name() {
+        for &c in INVISIBLE {
+            for name in [
+                format!("{c}Ann Example"),
+                format!("An{c}n Example"),
+                format!("Ann{c} Example"),
+                format!("Ann Example{c}"),
+            ] {
+                assert_eq!(
+                    user_id_for(&name, "ann@example.org"),
+                    "Ann Example <ann@example.org>",
+                    "U+{:04X}",
+                    c as u32
+                );
+            }
+        }
+        let only: String = INVISIBLE.iter().collect();
+        assert_eq!(user_id_for(&only, "ann@example.org"), "ann@example.org");
+        assert_eq!(
+            user_id_for("Ann \u{200B}", "ann@example.org"),
+            "Ann <ann@example.org>"
+        );
+        // One pass over the original: a hidden character between brackets can't rebuild one.
+        assert_eq!(
+            user_id_for("Eve <\u{200B}evil@x\u{E0020}>", "ann@example.org"),
+            "Eve evil@x <ann@example.org>"
+        );
+    }
+
+    #[test]
+    fn visible_text_is_kept() {
+        for name in [
+            "Zoë Ünal",
+            "山田 太郎",
+            "שרה כהן",
+            "سارة أحمد",
+            "Zoe\u{0301} Example",
+        ] {
+            assert_eq!(
+                user_id_for(name, "ann@example.org"),
+                format!("{name} <ann@example.org>")
+            );
+        }
+        // The joiner inside an emoji sequence is dropped, as the old list did; an emoji's own
+        // variation selector too: a user id is compared byte for byte, not only shown.
+        assert_eq!(
+            user_id_for("Ann \u{1F469}\u{200D}\u{1F4BB}", "ann@example.org"),
+            "Ann \u{1F469}\u{1F4BB} <ann@example.org>"
+        );
+        assert_eq!(
+            user_id_for("Ann \u{2764}\u{FE0F}", "ann@example.org"),
+            "Ann \u{2764} <ann@example.org>"
+        );
+    }
+
+    #[test]
+    fn the_cut_counts_characters_left_after_the_filter() {
+        let name = format!("{}Ann", "\u{200B}".repeat(10_000));
+        assert_eq!(
+            user_id_for(&name, "ann@example.org"),
+            "Ann <ann@example.org>"
+        );
+    }
+
+    /// Guard against a second list drifting from the shared one: across every code point, the
+    /// name drops exactly what `mailcrane_mime::is_invisible` calls invisible, plus the line and
+    /// paragraph separators, control characters and angle brackets.
+    #[test]
+    fn the_user_id_drops_exactly_the_shared_invisible_set() {
+        for c in (0..=0x10FFFF_u32).filter_map(char::from_u32) {
+            let dropped = mailcrane_mime::is_invisible(c)
+                || c == '\u{2028}'
+                || c == '\u{2029}'
+                || c.is_control()
+                || c == '<'
+                || c == '>';
+            let expected = if dropped {
+                "AB <ann@example.org>".to_string()
+            } else {
+                format!("A{c}B <ann@example.org>")
+            };
+            assert_eq!(
+                user_id_for(&format!("A{c}B"), "ann@example.org"),
+                expected,
+                "U+{:04X}",
+                c as u32
+            );
+        }
     }
 }
