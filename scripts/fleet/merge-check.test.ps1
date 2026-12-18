@@ -270,7 +270,6 @@ try {
     Check ((@($j.why) -join ' ') -match 'conflicted: conflict\.txt') 'C1 says which file conflicted'
 
     # C2. The same conflict resolved by hand with no other edit: only the conflicted file is named.
-    $cTree = "$(G rev-parse "$cHead^{tree}")".Trim()
     G switch -q -c cpr2 $cReviewed | Out-Null
     & git -C $repo merge --no-commit --no-ff main 2>&1 | Out-Null
     Write-File 'conflict.txt' "resolved`
@@ -290,6 +289,7 @@ try {
     Check ($r.Code -eq 1 -and $r.Out -match 'has conflicts, resolved by hand in: conflict\.txt, other\.txt') "C3 a rebase with a conflict in A plus an edit in B names both (got: $($r.Out))"
     $j = & $json $cRebased $cReviewed
     Check (@($j.reverts) -notcontains 'other.txt') 'C3 other.txt is not under REVERTS'
+    G switch -q main | Out-Null
 
     # 9. -Json for review's routine: clearable only for UNEDITED without REVERTS.
     $j = & powershell.exe -NoProfile -ExecutionPolicy Bypass -File $check -Head $twice -ReviewedHead $reviewed -Main main -RepoDir $repo -Json 2>$null | ConvertFrom-Json

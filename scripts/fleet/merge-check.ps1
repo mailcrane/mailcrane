@@ -191,11 +191,11 @@ if ($kind -eq 'rebase') {
     $actualTree = Get-First (Invoke-Git @('rev-parse', "$headSha^{tree}"))
     if ($conflict) {
         $verdict = 'EDITED'
-        $conflicted = @($expected | Select-Object -Skip 1 | Where-Object { $_ } | Sort-Object -Unique)
+        $conflicted = @($expected | Select-Object -Skip 1 | Where-Object { $_ } | Sort-Object -Unique -CaseSensitive)
         # merge-tree writes a tree on a conflict too (markers in the conflicted files): every file that differs
         # from it is a hand edit, conflicted or not (#1587).
         $files = @(if ($expectedTree) { Get-Lines (Invoke-Git @('diff', '--name-only', $expectedTree, $headSha)) })
-        $named = @($files + $conflicted | Sort-Object -Unique)
+        $named = @($files + $conflicted | Sort-Object -Unique -CaseSensitive)
         $handEdited += $named
         $extra = @($named | Where-Object { $conflicted -notcontains $_ })
         $more = if ($extra.Count -gt 0) { " (conflicted: $($conflicted -join ', '))" } else { '' }
@@ -237,7 +237,7 @@ while ($cur -ne $reviewed) {
     $mtOut = @(& git @mt merge-tree --write-tree --name-only --no-messages $mine $theirs 2>$null)
     $mtExit = $LASTEXITCODE
     $expectedTree = if (($mtExit -eq 0 -or $mtExit -eq 1) -and $mtOut.Count -gt 0) { "$($mtOut[0])".Trim() } else { '' }
-    $conflicted = @(if ($mtExit -eq 1) { $mtOut | Select-Object -Skip 1 | Where-Object { $_ } | Sort-Object -Unique })
+    $conflicted = @(if ($mtExit -eq 1) { $mtOut | Select-Object -Skip 1 | Where-Object { $_ } | Sort-Object -Unique -CaseSensitive })
     $actualTree = Get-First (Invoke-Git @('rev-parse', "$cur^{tree}"))
     if (-not $expectedTree -or $expectedTree -ne $actualTree) {
         $verdict = 'EDITED'
@@ -245,7 +245,7 @@ while ($cur -ne $reviewed) {
         if ($mtExit -ne 1) {
             $note = "hand-edited files: $($files -join ', ')"
         } else {
-            $named = @($files + $conflicted | Sort-Object -Unique)
+            $named = @($files + $conflicted | Sort-Object -Unique -CaseSensitive)
             $handEdited += $named
             $more = if (@($named | Where-Object { $conflicted -notcontains $_ }).Count -gt 0) { " (conflicted: $($conflicted -join ', '))" } else { '' }
             $note = "the merge had conflicts, resolved by hand in: $($named -join ', ')$more"
