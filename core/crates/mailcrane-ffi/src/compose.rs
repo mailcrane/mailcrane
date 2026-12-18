@@ -9,7 +9,15 @@ use mailcrane_core::secrets::SecretStore;
 use mailcrane_mime::AddressProblem;
 use mailcrane_store::{AccountId, SignInScope, Store};
 
+use std::sync::atomic::{AtomicBool, Ordering};
+
+use mailcrane_core::pgp::autocrypt::Recommendation;
+use mailcrane_smime::{KeyOpsError, SmimeKeyOps, SmimeKeyStore};
+
+use crate::autocrypt::AutocryptRecommendation;
 use crate::secrets;
+use crate::settings::SettingsFailure;
+use crate::smime_keys::ForeignSmimeKeys;
 use crate::sync::{SyncErrorKind, SyncFailure};
 
 /// An account the user can send from.
@@ -216,8 +224,8 @@ pub struct ComposeDraft {
     /// saved draft.
     #[uniffi(default = false)]
     pub request_read_receipt: bool,
-    /// Whether to sign or encrypt it with OpenPGP (#527); `None` sends it
-    /// as it is. A protected message goes through the outbox
+    /// Whether to sign or encrypt it, with OpenPGP (#527) or S/MIME (#668);
+    /// `None` sends it as it is. A protected message goes through the outbox
     /// (`send_via_outbox`, `enqueue_with_delay`, `schedule_message`).
     #[uniffi(default = None)]
     pub security: Option<ComposeSecurity>,
@@ -228,7 +236,7 @@ pub struct ComposeDraft {
     pub identity: Option<crate::identities::ComposeIdentity>,
 }
 
-/// The OpenPGP choices for a message being sent (#527).
+/// The signing and encryption choices for a message being sent (#527, #668).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, uniffi::Record)]
 pub struct ComposeSecurity {
     /// Sign it with the sender's own key.
@@ -239,6 +247,40 @@ pub struct ComposeSecurity {
     /// a recipient's key is missing; otherwise that send fails with
     /// `SendFailure::MissingKeys`.
     pub allow_unencrypted: bool,
+    /// Which scheme signs and encrypts it (#668): the user's pick, or
+    /// [`choose_scheme`]'s. `None` is OpenPGP, what a caller written before
+    /// S/MIME sends (UniFFI can't default a record field to an enum value).
+    /// Kept on a saved draft and a queued message; the send never switches it.
+    #[uniffi(default = None)]
+    pub scheme: Option<SecurityScheme>,
+}
+
+/// The scheme that signs and encrypts a message (#668).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, uniffi::Enum)]
+pub enum SecurityScheme {
+    /// OpenPGP (#527), with the account's own key on this device.
+    OpenPgp,
+    /// S/MIME, with the account's own certificate and its key in the
+    /// platform keystore (`install_smime_keys`).
+    Smime,
+}
+
+impl From<SecurityScheme> for core::Scheme {
+    fn from(s: SecurityScheme) -> Self {
+        match s {
+            SecurityScheme::OpenPgp => Self::OpenPgp,
+            SecurityScheme::Smime => Self::Smime,
+        }
+    }
+}
+
+impl From<core::Scheme> for SecurityScheme {
+    fn from(s: core::Scheme) -> Self {
+        match s {
+            core::Scheme::OpenPgp => Self::OpenPgp,
+            core::Scheme::Smime => Self::Smime,
+        }
+    }
 }
 
 impl From<ComposeSecurity> for core::ComposeSecurity {
@@ -247,8 +289,7 @@ impl From<ComposeSecurity> for core::ComposeSecurity {
             sign: s.sign,
             encrypt: s.encrypt,
             allow_unencrypted: s.allow_unencrypted,
-            // OpenPGP until the S/MIME choice crosses the bridge (#668, part B).
-            scheme: core::Scheme::OpenPgp,
+            scheme: s.scheme.map(Into::into).unwrap_or_default(),
         }
     }
 }
@@ -259,6 +300,7 @@ impl From<core::ComposeSecurity> for ComposeSecurity {
             sign: s.sign,
             encrypt: s.encrypt,
             allow_unencrypted: s.allow_unencrypted,
+            scheme: Some(s.scheme.into()),
         }
     }
 }
@@ -683,11 +725,14 @@ pub enum SendFailure {
     /// the user confirms.
     #[error("recipient keys are missing")]
     MissingKeys { addresses: Vec<String> },
-    /// The account has no OpenPGP key of its own to sign or encrypt with.
+    /// The account has no key of its own to sign or encrypt with: no
+    /// OpenPGP key, or for S/MIME no certificate for the sender's address
+    /// whose key is in the platform keystore.
     #[error("no own key")]
     NoOwnKey,
     /// The account's own key couldn't be unlocked (the screen lock, or the
-    /// key wrap isn't installed yet).
+    /// key wrap isn't installed yet), or for S/MIME the platform keystore
+    /// refused or couldn't be reached (`install_smime_keys` not called yet).
     #[error("the key is unavailable")]
     KeyUnavailable,
     /// Signing was asked for a From that is an identity alias with no
@@ -790,6 +835,192 @@ fn prepare(
     let store = Store::open(db_path).map_err(|_| SendFailure::Storage)?;
     Ok(core::prepare_send(&store, secrets, &draft, options)?)
 }
+
+/// The platform keystore's key operations for one protected send (#668): the
+/// installed S/MIME keys, whose `has_key` also notes when the keystore couldn't
+/// answer (nothing installed, or a platform failure). Core reads "no key" as
+/// "no certificate of your own"; [`with_smime_keys`] tells the two apart.
+struct SendKeys<'a> {
+    keys: &'a ForeignSmimeKeys,
+    unreachable: AtomicBool,
+}
+
+impl SmimeKeyOps for SendKeys<'_> {
+    fn sign(
+        &self,
+        alias: &str,
+        algorithm: mailcrane_smime::SignatureAlgorithm,
+        digest: &[u8],
+    ) -> Result<Vec<u8>, KeyOpsError> {
+        self.keys.sign(alias, algorithm, digest)
+    }
+
+    fn decrypt_key_transport(
+        &self,
+        alias: &str,
+        padding: mailcrane_smime::KeyTransport,
+        wrapped: &[u8],
+    ) -> Result<zeroize::Zeroizing<Vec<u8>>, KeyOpsError> {
+        self.keys.decrypt_key_transport(alias, padding, wrapped)
+    }
+
+    fn has_key(&self, alias: &str) -> bool {
+        match self.keys.key_present(alias) {
+            Ok(present) => present,
+            Err(_) => {
+                self.unreachable.store(true, Ordering::Relaxed);
+                false
+            }
+        }
+    }
+}
+
+/// Runs `send` (an enqueue or schedule) with `keys` as the S/MIME key
+/// operations (#668). When the keystore couldn't say whether the account's key
+/// is there, a refusal for want of an own certificate is
+/// [`core::SendError::KeyUnavailable`]: the key may well be there, and the user
+/// must not be told to import one. Nothing is ever sent unprotected either way.
+pub(crate) fn with_smime_keys<T>(
+    keys: &ForeignSmimeKeys,
+    send: impl FnOnce(&dyn SmimeKeyOps) -> Result<T, core::SendError>,
+) -> Result<T, core::SendError> {
+    let ops = SendKeys {
+        keys,
+        unreachable: AtomicBool::new(false),
+    };
+    match send(&ops) {
+        Err(core::SendError::NoOwnKey | core::SendError::NoKeyForAlias)
+            if ops.unreachable.load(Ordering::Relaxed) =>
+        {
+            Err(core::SendError::KeyUnavailable)
+        }
+        other => other,
+    }
+}
+
+/// What [`choose_scheme`] picked for a message (#668).
+#[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
+pub struct SchemeChoice {
+    /// The scheme to protect it with; `None` when neither can protect it as
+    /// asked (then offer no encryption, or the user's explicit choice fails
+    /// with that scheme's error).
+    pub scheme: Option<SecurityScheme>,
+    /// Why S/MIME was or wasn't chosen.
+    pub reason: SchemeChoiceReason,
+}
+
+/// Why [`choose_scheme`] chose as it did.
+#[derive(Debug, Clone, PartialEq, Eq, uniffi::Enum)]
+pub enum SchemeChoiceReason {
+    /// S/MIME: a certificate of the sender's own and, when encrypting, one
+    /// for every recipient.
+    SmimeReady,
+    /// Not S/MIME: no usable certificate of the sender's own (or its key is
+    /// not in the keystore).
+    NoOwnCertificate,
+    /// Not S/MIME: these recipients (each once, as given) have no usable
+    /// certificate.
+    RecipientsMissing { addresses: Vec<String> },
+    /// Not S/MIME: neither the sender nor every recipient has a certificate.
+    NoCommonScheme,
+}
+
+impl From<mailcrane_core::smime::SchemeChoice> for SchemeChoice {
+    fn from(c: mailcrane_core::smime::SchemeChoice) -> Self {
+        use mailcrane_core::smime::ChoiceReason as R;
+        Self {
+            scheme: c.scheme.map(Into::into),
+            reason: match c.reason {
+                R::SmimeReady => SchemeChoiceReason::SmimeReady,
+                R::NoOwnCertificate => SchemeChoiceReason::NoOwnCertificate,
+                R::RecipientsMissing { addresses } => {
+                    SchemeChoiceReason::RecipientsMissing { addresses }
+                }
+                R::NoCommonScheme => SchemeChoiceReason::NoCommonScheme,
+            },
+        }
+    }
+}
+
+fn recommendation(r: AutocryptRecommendation) -> Recommendation {
+    match r {
+        AutocryptRecommendation::Disable => Recommendation::Disable,
+        AutocryptRecommendation::Discourage => Recommendation::Discourage,
+        AutocryptRecommendation::Available => Recommendation::Available,
+        AutocryptRecommendation::Encrypt => Recommendation::Encrypt,
+    }
+}
+
+/// Which scheme should protect a message from `from` (the address only) to
+/// `recipients` (To, Cc and Bcc addresses) that is signed and, with
+/// `encrypt`, encrypted (#668): S/MIME when the account has a usable
+/// certificate of its own for `from` with its key in the platform keystore
+/// and, when encrypting, every recipient has one; otherwise OpenPGP when
+/// `autocrypt` (from `autocrypt_recommendation` for the same recipients) isn't
+/// `Disable`; otherwise none, with the reason. A scheme the user set by hand
+/// is theirs: this only suggests one.
+///
+/// It asks the platform keystore, so call it off the main thread. `NotFound`
+/// for an unknown account.
+#[uniffi::export]
+pub fn choose_scheme(
+    db_path: String,
+    account_id: i64,
+    from: String,
+    recipients: Vec<String>,
+    encrypt: bool,
+    autocrypt: AutocryptRecommendation,
+) -> Result<SchemeChoice, SettingsFailure> {
+    choose_scheme_with(
+        &db_path,
+        &crate::smime_keys::installed(),
+        account_id,
+        &from,
+        &recipients,
+        encrypt,
+        autocrypt,
+        crate::actions::now(),
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn choose_scheme_with(
+    db_path: &str,
+    keys: &ForeignSmimeKeys,
+    account_id: i64,
+    from: &str,
+    recipients: &[String],
+    encrypt: bool,
+    autocrypt: AutocryptRecommendation,
+    now: i64,
+) -> Result<SchemeChoice, SettingsFailure> {
+    let store = Store::open(db_path).map_err(|_| SettingsFailure::Storage)?;
+    let account = AccountId(account_id);
+    if store
+        .get_account(account)
+        .map_err(|_| SettingsFailure::Storage)?
+        .is_none()
+    {
+        return Err(SettingsFailure::NotFound);
+    }
+    let recipients: Vec<&str> = recipients.iter().map(String::as_str).collect();
+    mailcrane_core::smime::choose_scheme(
+        &store,
+        keys,
+        account,
+        from,
+        &recipients,
+        encrypt,
+        recommendation(autocrypt),
+        now,
+    )
+    .map(Into::into)
+    .map_err(|_| SettingsFailure::Storage)
+}
+
+#[cfg(test)]
+#[path = "compose_smime_tests.rs"]
+mod smime_tests;
 
 #[cfg(test)]
 mod tests {

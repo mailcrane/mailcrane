@@ -206,7 +206,8 @@ fn enqueue_draft(db_path: &str, draft: ComposeDraft) -> Result<OutboxId, SendFai
 }
 
 /// Queues `draft`, signed or encrypted first when it asks for that (#527):
-/// the sender's own key is reached through the installed key wrap.
+/// the sender's own OpenPGP key is reached through the installed key wrap,
+/// an S/MIME key (#668) through the installed S/MIME keys.
 pub(crate) fn enqueue_core(
     store: &Store,
     draft: &core::ComposeDraft,
@@ -216,10 +217,43 @@ pub(crate) fn enqueue_core(
 ) -> Result<OutboxId, core::SendError> {
     if draft.security.any() {
         let kw = crate::key_wrap::key_wrap().map_err(|_| core::SendError::KeyUnavailable)?;
-        outbox::enqueue_protected(store, kw.as_ref(), draft, from, not_before, now)
+        let keys = crate::smime_keys::installed();
+        enqueue_protected_core(store, kw.as_ref(), &keys, draft, from, not_before, now)
     } else {
         outbox::enqueue_from_draft(store, draft, from, not_before, now)
     }
+}
+
+/// [`enqueue_core`] for a draft that asks for protection, with the key wrap
+/// and S/MIME keys given (tests pass their own; the globals can't be filled
+/// in a test).
+pub(crate) fn enqueue_protected_core(
+    store: &Store,
+    kw: &dyn mailcrane_core::secret_at_rest::KeyWrap,
+    keys: &crate::smime_keys::ForeignSmimeKeys,
+    draft: &core::ComposeDraft,
+    from: Option<mailcrane_store::DraftId>,
+    not_before: i64,
+    now: i64,
+) -> Result<OutboxId, core::SendError> {
+    crate::compose::with_smime_keys(keys, |smime| {
+        outbox::enqueue_protected_with(store, kw, smime, draft, from, not_before, now)
+    })
+}
+
+/// [`outbox::schedule_protected_with`] through [`crate::compose::with_smime_keys`],
+/// as [`enqueue_protected_core`].
+pub(crate) fn schedule_protected_core(
+    store: &Store,
+    kw: &dyn mailcrane_core::secret_at_rest::KeyWrap,
+    keys: &crate::smime_keys::ForeignSmimeKeys,
+    draft: &core::ComposeDraft,
+    send_at: i64,
+    now: i64,
+) -> Result<OutboxId, core::SendError> {
+    crate::compose::with_smime_keys(keys, |smime| {
+        outbox::schedule_protected_with(store, kw, smime, draft, send_at, now)
+    })
 }
 
 /// Claims and prepares a message; in its own function so the `Store` (not
@@ -524,7 +558,8 @@ pub fn schedule_message(
     let draft: core::ComposeDraft = draft.into();
     let id = if draft.security.any() {
         let kw = crate::key_wrap::key_wrap().map_err(|_| SendFailure::KeyUnavailable)?;
-        outbox::schedule_protected(&store, kw.as_ref(), &draft, send_at, now())?
+        let keys = crate::smime_keys::installed();
+        schedule_protected_core(&store, kw.as_ref(), &keys, &draft, send_at, now())?
     } else {
         outbox::schedule(&store, &draft, send_at, now())?
     };
