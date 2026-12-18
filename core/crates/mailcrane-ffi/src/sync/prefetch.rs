@@ -115,6 +115,10 @@ pub(crate) struct AccountGate {
     /// waiting (tests).
     #[cfg(test)]
     on_announce: Mutex<Option<AnnounceHook>>,
+    /// How many calls the user waits for have been put in the lock's queue
+    /// (tests, #2470): see [`AccountGate::queued`].
+    #[cfg(test)]
+    queued: AtomicUsize,
 }
 
 impl AccountGate {
@@ -129,7 +133,63 @@ impl AccountGate {
     pub(crate) fn lock(&self) -> tokio::sync::MutexGuard<'_, ()> {
         super::pool::check_lock_order();
         let _waiting = self.announce();
-        self.write_lock.blocking_lock()
+        self.wait_in_queue()
+    }
+
+    /// Tokio's `blocking_lock`, with the poll that puts the call in the
+    /// lock's queue (tokio's lock queues a waiter on a poll that finds it
+    /// held) counted in [`Self::queued`] in tests (#2470). One path in
+    /// every build, so tests run what ships (#2493 review).
+    ///
+    /// On a thread with a runtime handle, tokio's own `Handle::block_on`
+    /// drives the wait: it refuses exactly what `blocking_lock` refuses (a
+    /// runtime's async context) and allows a `spawn_blocking` thread. With
+    /// no handle there is no runtime to block, and the thread parks until
+    /// the lock's waker unparks it; each poll registers the waker again, so
+    /// no hand-over is missed, and a wake-up that isn't one (`park` may
+    /// return at any time) only polls again. Once taken, it does what
+    /// `WriteLock::blocking_lock` does after tokio's wait: clears what the
+    /// last holder showed.
+    fn wait_in_queue(&self) -> tokio::sync::MutexGuard<'_, ()> {
+        use std::future::Future;
+        use std::task::{Context, Poll, Wake, Waker};
+        let mut acquire = std::pin::pin!(self.write_lock.mutex().lock());
+        let mut first = true;
+        let queued = std::future::poll_fn(|cx| {
+            let polled = acquire.as_mut().poll(cx);
+            if polled.is_pending() && std::mem::take(&mut first) {
+                self.count_queued();
+            }
+            polled
+        });
+        let guard = match tokio::runtime::Handle::try_current() {
+            Ok(handle) => handle.block_on(queued),
+            Err(_) => {
+                struct Unpark(std::thread::Thread);
+                impl Wake for Unpark {
+                    fn wake(self: Arc<Self>) {
+                        self.0.unpark();
+                    }
+                }
+                let waker = Waker::from(Arc::new(Unpark(std::thread::current())));
+                let mut context = Context::from_waker(&waker);
+                let mut queued = std::pin::pin!(queued);
+                loop {
+                    match queued.as_mut().poll(&mut context) {
+                        Poll::Ready(guard) => break guard,
+                        Poll::Pending => std::thread::park(),
+                    }
+                }
+            }
+        };
+        self.write_lock.show_heard(None);
+        guard
+    }
+
+    /// Counts a call put in the lock's queue, in tests ([`Self::queued`]).
+    fn count_queued(&self) {
+        #[cfg(test)]
+        self.queued.fetch_add(1, Ordering::SeqCst);
     }
 
     /// [`Self::lock`] for a call the user waits for that gives up on a
@@ -161,7 +221,8 @@ impl AccountGate {
                 pooled().map(|(owner, bytes)| ((false, shown, owner), bytes))
             }
         };
-        let guard = runtime.block_on(deadline.lock_queued(self.write_lock.mutex(), holder))?;
+        let queued = deadline.lock_queued(self.write_lock.mutex(), holder, || self.count_queued());
+        let guard = runtime.block_on(queued)?;
         // A new holder: what the last one showed is no longer this one's.
         self.write_lock.show_heard(None);
         deadline.heard();
@@ -214,6 +275,17 @@ impl AccountGate {
     #[cfg(test)]
     pub(crate) fn set_on_announce(&self, hook: Option<AnnounceHook>) {
         *self.on_announce.lock().unwrap_or_else(|p| p.into_inner()) = hook;
+    }
+
+    /// How many calls the user waits for ([`Self::lock`],
+    /// [`Self::lock_within`]) have been put in the lock's queue so far: each
+    /// counts once, on the poll that found the lock held and queued it, so
+    /// a call that takes a free lock at once never counts (tests, #2470).
+    /// It counts queuings, not calls still waiting: one that gave up or got
+    /// the lock still counts, so it is no queue length.
+    #[cfg(test)]
+    pub(crate) fn queued(&self) -> usize {
+        self.queued.load(Ordering::SeqCst)
     }
 
     /// Whether the lock is free right now (tests).

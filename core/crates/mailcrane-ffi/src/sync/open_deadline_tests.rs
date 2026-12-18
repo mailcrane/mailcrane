@@ -18,7 +18,6 @@ use super::*;
 use crate::secrets::SecretStoreLease;
 use mailcrane_store::{NewAccount, Security};
 use mailcrane_testkit::{FakeEmail, FakeImap, FakeJmap, Fault, Hold};
-use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Instant;
 
 /// The open limit in these tests.
@@ -1005,29 +1004,21 @@ fn until_reached(runtime: &tokio::runtime::Runtime, hold: &Hold) {
         .expect("the server met the held command");
 }
 
-/// Counts the calls that announce themselves as waiting for `gate` from
-/// now on: a call announces just before it queues for the lock (#2467).
-fn count_announcements(gate: &super::prefetch::AccountGate) -> Arc<AtomicUsize> {
-    let count = Arc::new(AtomicUsize::new(0));
-    let counter = count.clone();
-    gate.set_on_announce(Some(Box::new(move || {
-        counter.fetch_add(1, Ordering::SeqCst);
-    })));
-    count
-}
-
-/// Waits until `count` has reached `n`, and then 100 ms more for the last
-/// call to queue. The announcement comes just before the call queues on
-/// the mutex, which shows no queue to a test, so this last step is still
-/// a sleep: only the call's own few steps (the lock order's check, no
-/// I/O) are left to it, not its thread's start, as before (#2467).
-fn until_announced(count: &AtomicUsize, n: usize) {
+/// Waits until `n` calls the user waits for have been put in `gate`'s queue
+/// ([`super::prefetch::AccountGate::queued`], #2470): once it returns, the
+/// last of them is in the queue, ahead of any call started after this.
+/// `n` counts from the gate's making, so a test takes `gate.queued()` as its
+/// base first.
+fn until_queued(gate: &super::prefetch::AccountGate, n: usize) {
     let until = Instant::now() + Duration::from_secs(60);
-    while count.load(Ordering::SeqCst) < n {
-        assert!(Instant::now() < until, "only {count:?} of {n} calls queued");
+    while gate.queued() < n {
+        assert!(
+            Instant::now() < until,
+            "only {} of {n} calls queued for the lock",
+            gate.queued()
+        );
         std::thread::sleep(Duration::from_millis(5));
     }
-    std::thread::sleep(Duration::from_millis(100));
 }
 
 /// Holds `gate` on a thread of its own, showing no bytes, until the
@@ -1208,17 +1199,17 @@ fn search_gives_up_behind_two_holders_in_a_row_that_both_hear_nothing() {
     first_rx
         .recv_timeout(Duration::from_secs(30))
         .expect("the first holds it");
-    let announced = count_announcements(&gate);
+    let base = gate.queued();
     // The second queues for the lock before the search does.
     let (release_second, second_released) = std::sync::mpsc::channel();
     let (second_tx, second_rx) = std::sync::mpsc::channel();
     let second = hold_showing_zero(second_released, second_tx);
-    until_announced(&announced, 1);
+    until_queued(&gate, base + 1);
     // The first hands over half a limit after the search queued.
     let releaser = {
-        let announced = announced.clone();
+        let gate = gate.clone();
         std::thread::spawn(move || {
-            until_announced(&announced, 2);
+            until_queued(&gate, base + 2);
             std::thread::sleep(LIMIT / 2);
             drop(release_first);
         })
@@ -1243,7 +1234,7 @@ fn search_gives_up_for_each_of_two_queued_searches_from_its_own_start() {
     let s = synced(&runtime, 2);
     let gate = s.engine.account_lock(s.account);
     let (release, holder) = hold_without_a_count(&gate);
-    let announced = count_announcements(&gate);
+    let base = gate.queued();
 
     let first = {
         let engine = s.engine.clone();
@@ -1252,7 +1243,7 @@ fn search_gives_up_for_each_of_two_queued_searches_from_its_own_start() {
     };
     // The second starts half a limit after the first queued, not after
     // its thread was spawned (#2467).
-    until_announced(&announced, 1);
+    until_queued(&gate, base + 1);
     std::thread::sleep(LIMIT / 2);
     let (second, second_took) = search_guarded(&s.engine, s.folder.0, "Message");
     let (first, first_took) = first.join().expect("first");
@@ -1299,10 +1290,8 @@ fn bounded_wait_keeps_its_place_ahead_of_a_waiter_queued_after_it() {
     // polled would lose the hand-over to a waiter queued after it.
     let gate = Arc::new(super::prefetch::AccountGate::default());
     let (release, holder) = hold_without_a_count(&gate);
-    // Each waiter starts once the one before it has announced itself, not
-    // after a fixed sleep from its spawn, which had to cover the bounded
-    // wait building its runtime (#2467); see [`until_announced`].
-    let announced = count_announcements(&gate);
+    // Each waiter starts once the one before it is in the lock's queue, not
+    // after a sleep (#2467, #2470); see [`until_queued`].
     let order = Arc::new(Mutex::new(Vec::new()));
     let bounded = {
         let gate = gate.clone();
@@ -1316,7 +1305,7 @@ fn bounded_wait_keeps_its_place_ahead_of_a_waiter_queued_after_it() {
             std::thread::sleep(Duration::from_millis(50));
         })
     };
-    until_announced(&announced, 1);
+    until_queued(&gate, 1);
     let other = {
         let gate = gate.clone();
         let order = order.clone();
@@ -1325,7 +1314,7 @@ fn bounded_wait_keeps_its_place_ahead_of_a_waiter_queued_after_it() {
             order.lock().expect("order").push("other");
         })
     };
-    until_announced(&announced, 2);
+    until_queued(&gate, 2);
     drop(release);
     holder.join().expect("holder");
     bounded.join().expect("bounded");

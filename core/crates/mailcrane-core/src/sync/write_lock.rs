@@ -116,6 +116,34 @@ mod tests {
     use super::*;
 
     #[test]
+    fn a_blocking_lock_is_taken_on_a_spawn_blocking_thread() {
+        // A blocking thread of a runtime may block: its handle is set, but
+        // it runs no async task (#2493 review). A held lock is waited for
+        // there and handed over.
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(1)
+            .enable_time()
+            .build()
+            .expect("runtime");
+        let lock = WriteLock::default();
+        let held = lock.blocking_lock();
+        let waiter = {
+            let lock = lock.clone();
+            runtime.spawn_blocking(move || {
+                let _guard = lock.blocking_lock();
+            })
+        };
+        drop(held);
+        runtime
+            .block_on(async {
+                tokio::time::timeout(std::time::Duration::from_secs(30), waiter).await
+            })
+            .expect("the waiter got the lock")
+            .expect("no panic on a blocking thread");
+        assert!(lock.try_lock().is_ok());
+    }
+
+    #[test]
     fn a_new_holder_starts_with_nothing_shown() {
         let lock = WriteLock::default();
         let received = Arc::new(AtomicU64::new(5));

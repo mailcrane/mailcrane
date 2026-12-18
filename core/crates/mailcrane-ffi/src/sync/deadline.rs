@@ -164,19 +164,36 @@ impl Deadline {
     /// silence. Polled under a runtime's timer, the same wait all along,
     /// so it keeps its place in the lock's queue (tokio's lock is first
     /// come, first served) and a free lock is taken even with no time
-    /// left.
+    /// left. `on_queued` is called once the wait is in the lock's queue,
+    /// never when the lock is free (a test waits on it, #2470).
     pub(crate) async fn lock_queued<'a, T, K: PartialEq>(
         &mut self,
         lock: &'a tokio::sync::Mutex<T>,
         holder: impl Fn() -> Option<(K, u64)>,
+        on_queued: impl FnOnce(),
     ) -> Option<tokio::sync::MutexGuard<'a, T>> {
+        use std::future::Future;
         let mut acquire = std::pin::pin!(lock.lock());
         let mut seen = holder();
+        // The first poll alone, to tell whether it queued: tokio's lock puts
+        // a waiter in its queue on a poll that finds it held, and each later
+        // poll's waker replaces this one's. A free lock is taken here.
+        let first = std::future::poll_fn(|cx| std::task::Poll::Ready(acquire.as_mut().poll(cx)));
+        let mut taken_at_once = match first.await {
+            std::task::Poll::Ready(guard) => Some(guard),
+            std::task::Poll::Pending => {
+                on_queued();
+                None
+            }
+        };
         loop {
             let wait = self.tick().min(self.left());
             // `timeout` polls the wait before its timer: a lock already
             // handed over is taken even when the limit is up.
-            let guard = tokio::time::timeout(wait, acquire.as_mut()).await.ok();
+            let guard = match taken_at_once.take() {
+                Some(guard) => Some(guard),
+                None => tokio::time::timeout(wait, acquire.as_mut()).await.ok(),
+            };
             // Looked at once more after taking it: the holder's last answer
             // may have come just before it let go.
             let now = holder();
@@ -379,7 +396,7 @@ mod tests {
     fn a_free_tokio_lock_is_taken_with_no_time_left() {
         let lock = tokio::sync::Mutex::new(());
         let mut deadline = Deadline::start(Duration::ZERO);
-        let got = runtime().block_on(deadline.lock_queued(&lock, || None::<(u8, u64)>));
+        let got = runtime().block_on(deadline.lock_queued(&lock, || None::<(u8, u64)>, || {}));
         assert!(got.is_some());
     }
 
@@ -389,7 +406,7 @@ mod tests {
         let held = lock.try_lock().expect("free");
         let mut deadline = Deadline::start(Duration::from_millis(200));
         let started = Instant::now();
-        let got = runtime().block_on(deadline.lock_queued(&lock, || None::<(u8, u64)>));
+        let got = runtime().block_on(deadline.lock_queued(&lock, || None::<(u8, u64)>, || {}));
         assert!(got.is_none());
         let took = started.elapsed();
         assert!(took >= Duration::from_millis(200), "{took:?}");
@@ -418,8 +435,11 @@ mod tests {
         taken_rx.recv().expect("held");
         let mut deadline = Deadline::start(Duration::from_millis(200));
         let started = Instant::now();
-        let got = runtime()
-            .block_on(deadline.lock_queued(&lock, || Some((1u8, heard.load(Ordering::Relaxed)))));
+        let got = runtime().block_on(deadline.lock_queued(
+            &lock,
+            || Some((1u8, heard.load(Ordering::Relaxed))),
+            || {},
+        ));
         assert!(got.is_some(), "gave up after {:?}", started.elapsed());
         assert!(started.elapsed() >= Duration::from_millis(400));
         drop(got);
@@ -434,10 +454,14 @@ mod tests {
         let held = lock.try_lock().expect("free");
         let looks = std::sync::atomic::AtomicU8::new(0);
         let mut deadline = Deadline::start(Duration::from_millis(200));
-        let got = runtime().block_on(deadline.lock_queued(&lock, || {
-            let n = looks.fetch_add(1, Ordering::Relaxed);
-            Some((n, u64::from(n)))
-        }));
+        let got = runtime().block_on(deadline.lock_queued(
+            &lock,
+            || {
+                let n = looks.fetch_add(1, Ordering::Relaxed);
+                Some((n, u64::from(n)))
+            },
+            || {},
+        ));
         assert!(got.is_none());
         drop(held);
     }
