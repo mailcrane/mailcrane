@@ -787,7 +787,13 @@ impl<'a> JmapSyncer<'a> {
                     // would give it. Only then is the op completed. A local
                     // database failure at any point leaves the email shown,
                     // never lost (lead's decision on #451).
-                    if let Some((unanswered, Fetched { emails, too_large })) = &reconcile {
+                    if let Some((
+                        unanswered,
+                        Fetched {
+                            emails, too_large, ..
+                        },
+                    )) = &reconcile
+                    {
                         let later: Vec<&String> =
                             unanswered.iter().filter(|e| later_op(e)).collect();
                         let is_applied = |email: &String| {
@@ -1647,7 +1653,19 @@ impl<'a> JmapSyncer<'a> {
                 left_out = left_out.saturating_add(failed);
                 (state, emails)
             } else {
-                mailcrane_jmap::get_emails(&self.session, &self.auth, &self.config, batch).await?
+                // Split while an answer is over the cap, so a batch of
+                // honest emails with long headers doesn't fail every run
+                // (#1519 self-review). One that is over it alone is left out
+                // and counted, as `get_isolating` does with one it fails on.
+                let fetched = self.get_splitting(batch).await?;
+                if !fetched.too_large.is_empty() {
+                    tracing::warn!(
+                        count = fetched.too_large.len(),
+                        "emails whose answer alone is over the cap are left out"
+                    );
+                    left_out = left_out.saturating_add(fetched.too_large.len());
+                }
+                (fetched.state, fetched.emails)
             };
             if !by_search
                 && self.store.jmap_state(self.account, EMAIL)?.is_none()
@@ -1749,7 +1767,13 @@ impl<'a> JmapSyncer<'a> {
         if ids.is_empty() {
             return Ok(Vec::new());
         }
-        Ok(self.get_in_batches(&ids).await?.emails)
+        let fetched = self.get_in_batches(&ids).await?;
+        // An email over the cap is on the server, so the message may be
+        // there: saying it isn't would skip the fallback (#1519 self-review).
+        if !fetched.too_large.is_empty() {
+            return Err(JmapError::TooLarge.into());
+        }
+        Ok(fetched.emails)
     }
 
     /// Looks for `gone`'s message on the server by its `Message-ID` (#979),
@@ -1874,7 +1898,9 @@ impl<'a> JmapSyncer<'a> {
             for batch in ids.chunks(self.get_batch()) {
                 // Split while over the cap, so a large honest batch can't
                 // hold the Email state back for good (#1519 review).
-                let Fetched { emails, too_large } = self.get_splitting(batch).await?;
+                let Fetched {
+                    emails, too_large, ..
+                } = self.get_splitting(batch).await?;
                 // Ids the server no longer returns are gone. One whose answer
                 // alone is over the cap is not: it is left as it is, and the
                 // state moves on.
@@ -2034,6 +2060,9 @@ impl<'a> JmapSyncer<'a> {
         let mut out = Fetched::default();
         for batch in ids.chunks(self.get_batch()) {
             let mut fetched = self.get_splitting(batch).await?;
+            if out.state.is_empty() {
+                out.state = fetched.state;
+            }
             out.emails.append(&mut fetched.emails);
             out.too_large.append(&mut fetched.too_large);
         }
@@ -2046,11 +2075,15 @@ impl<'a> JmapSyncer<'a> {
     /// every run. An email whose answer alone is over the cap is in
     /// [`Fetched::too_large`]. Any other failure is returned as it is.
     async fn get_splitting(&self, batch: &[String]) -> Result<Fetched, JmapError> {
-        let (emails, too_large) = get_splitting_with(batch, |ids| {
+        let (state, emails, too_large) = get_splitting_with(batch, |ids| {
             mailcrane_jmap::get_emails(&self.session, &self.auth, &self.config, ids)
         })
         .await?;
-        Ok(Fetched { emails, too_large })
+        Ok(Fetched {
+            state,
+            emails,
+            too_large,
+        })
     }
 
     /// Stores the email in each synced folder it's now in, and removes it
@@ -2518,6 +2551,9 @@ struct TextReply {
 /// What [`JmapSyncer::get_splitting`] fetched.
 #[derive(Debug, Default)]
 pub(super) struct Fetched {
+    /// The state the first answered call gave, empty if none was: the
+    /// oldest, so changes after it are asked for again rather than missed.
+    pub(super) state: String,
     /// The emails the server returned.
     pub(super) emails: Vec<JmapEmail>,
     /// The ids whose answer alone was over the response cap.
@@ -2527,16 +2563,18 @@ pub(super) struct Fetched {
 /// Asks `get` for `ids`, and asks again for each half of a call whose
 /// answer is over the response cap ([`JmapError::TooLarge`]), until a call
 /// is answered or asks for one email. Returns what the calls returned, in
-/// the order asked for, and the ids whose answer alone was over the cap.
-/// Any other failure is returned (#1519 review).
+/// the order asked for, the state the first answered call gave, and the ids
+/// whose answer alone was over the cap. Any other failure is returned
+/// (#1519 review).
 async fn get_splitting_with<'a, T, F, Fut>(
     ids: &'a [String],
     get: F,
-) -> Result<(Vec<T>, Vec<String>), JmapError>
+) -> Result<(String, Vec<T>, Vec<String>), JmapError>
 where
     F: Fn(&'a [String]) -> Fut,
     Fut: std::future::Future<Output = Result<(String, Vec<T>), JmapError>>,
 {
+    let mut state = String::new();
     let mut found = Vec::new();
     let mut too_large = Vec::new();
     // Still to ask for, the next on top.
@@ -2546,7 +2584,12 @@ where
             continue;
         }
         match get(batch).await {
-            Ok((_, mut items)) => found.append(&mut items),
+            Ok((s, mut items)) => {
+                if state.is_empty() {
+                    state = s;
+                }
+                found.append(&mut items);
+            }
             Err(JmapError::TooLarge) if batch.len() == 1 => {
                 too_large.extend(batch.iter().cloned());
             }
@@ -2558,7 +2601,7 @@ where
             Err(e) => return Err(e),
         }
     }
-    Ok((found, too_large))
+    Ok((state, found, too_large))
 }
 
 /// Asks `get` for the text of `ids`. An answer over the response cap, or a
@@ -2636,7 +2679,8 @@ mod text_tests {
 
     /// #1519 review: a batch whose answer is over the cap is asked for again
     /// in halves until each answer fits, every email is found in order, and
-    /// one too large alone is named, not lost or taken for gone.
+    /// one too large alone is named, not lost or taken for gone. The state
+    /// kept is the first answered call's, the oldest (#1519 self-review).
     #[tokio::test]
     async fn a_batch_over_the_cap_is_split_until_it_fits() {
         let ids: Vec<String> = (0..7).map(|i| format!("e{i}")).collect();
@@ -2647,11 +2691,12 @@ mod text_tests {
             let r = if batch.len() > 2 || batch.iter().any(|e| e == "e5") {
                 Err(JmapError::TooLarge)
             } else {
-                Ok((String::from("s1"), batch.to_vec()))
+                Ok((format!("s-{}", batch[0]), batch.to_vec()))
             };
             async move { r }
         };
-        let (found, too_large) = get_splitting_with(&ids, get).await.expect("ok");
+        let (state, found, too_large) = get_splitting_with(&ids, get).await.expect("ok");
+        assert_eq!(state, "s-e0");
         assert_eq!(found, ["e0", "e1", "e2", "e3", "e4", "e6"]);
         assert_eq!(too_large, ["e5"]);
         assert_eq!(*asked.borrow(), [7, 3, 1, 2, 4, 2, 2, 1, 1]);
@@ -2668,7 +2713,7 @@ mod text_tests {
             let r = Ok((String::new(), batch.to_vec()));
             async move { r }
         };
-        let (found, too_large) = get_splitting_with(&ids, fits).await.expect("ok");
+        let (_, found, too_large) = get_splitting_with(&ids, fits).await.expect("ok");
         assert_eq!((found.len(), too_large.len(), calls.get()), (7, 0, 1));
     }
 

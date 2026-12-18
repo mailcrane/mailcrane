@@ -4526,3 +4526,23 @@ async fn the_reconcile_fetch_is_split_when_over_the_cap() {
     assert!(seen_flagged(&s.store, inbox, "Subject m1").1);
     assert!(seen_flagged(&s.store, inbox, "Subject m2").1);
 }
+
+/// #1519 self-review: a folder's first sync splits a batch whose answer is
+/// over the call cap too, so two honest emails with long headers don't make
+/// it fail at every run.
+#[tokio::test]
+async fn a_first_sync_batch_over_the_cap_is_split() {
+    use mailcrane_jmap::MAX_CALL_RESPONSE_BYTES;
+    let s = setup().await;
+    for id in ["m1", "m2"] {
+        s.server.pad_email(id, MAX_CALL_RESPONSE_BYTES * 3 / 5);
+    }
+    let mut j = syncer(&s).await;
+    let inbox = j
+        .refresh_mailboxes()
+        .await
+        .expect("mailboxes")
+        .expect("inbox");
+    j.sync_folder(inbox).await.expect("first sync");
+    assert_eq!(subjects(&s.store, inbox), ["Subject m1", "Subject m2"]);
+}

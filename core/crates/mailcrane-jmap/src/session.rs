@@ -53,10 +53,11 @@ pub fn session_url(input: &str) -> Result<url::Url, JmapError> {
 /// Largest session document read (#1519). It lists every account the
 /// user can reach with its capabilities (RFC 8620 §2), about 1.5 to 3 KB
 /// each, so a user with a thousand shared or delegated accounts has a
-/// session of a few MiB (#1519 review). Its tree is bounded on its own
-/// ([`crate::request::MAX_TREE_BYTES`]), so the text cap can be as large as
-/// a method call's.
-pub const MAX_SESSION_BYTES: usize = 4 * 1024 * 1024;
+/// session of a few MiB (#1519 review and self-review). Its tree is
+/// bounded on its own ([`crate::request::MAX_TREE_BYTES`]), which is the
+/// tighter limit for such a session, so the text cap can be twice a method
+/// call's and stays out of its way.
+pub const MAX_SESSION_BYTES: usize = 8 * 1024 * 1024;
 
 /// Fetches and checks the session. Redirects from the well-known URL are
 /// followed (to `https:` only), with the credentials only to the entered
@@ -155,12 +156,12 @@ mod tests {
         }
     }
 
-    /// #1519 review: a session listing a thousand shared accounts, each
+    /// #1519 review: a session listing two thousand shared accounts, each
     /// with its capabilities, is under [`MAX_SESSION_BYTES`] and its tree
     /// budget, and parses; one whose tree could pass the budget is refused
     /// before it is parsed.
     #[test]
-    fn a_session_with_a_thousand_shared_accounts_parses() {
+    fn a_session_with_two_thousand_shared_accounts_parses() {
         use serde_json::json;
         let account = |i: usize| {
             json!({
@@ -185,7 +186,7 @@ mod tests {
                 },
             })
         };
-        let accounts: serde_json::Map<String, Value> = (0..1000)
+        let accounts: serde_json::Map<String, Value> = (0..2000)
             .map(|i| (format!("a{i:08}"), account(i)))
             .collect();
         let body = serde_json::to_vec(&json!({
@@ -199,7 +200,7 @@ mod tests {
             "state": "s1",
         }))
         .expect("json");
-        assert!(body.len() > 1024 * 1024, "{} bytes", body.len());
+        assert!(body.len() > 2 * 1024 * 1024, "{} bytes", body.len());
         assert!(body.len() <= MAX_SESSION_BYTES, "{} bytes", body.len());
         let cost = crate::request::tree_cost(&body);
         assert!(
