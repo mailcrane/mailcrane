@@ -213,6 +213,8 @@ function Test-HeavyJobRecordLogged([string] $RecordPath, [long] $StartTicks) {
 # this caller gave it, so a run that ended by itself, or one another stopper is logging, is left alone) and no
 # row was written for the run yet.
 function Add-HeavyLogRowForRecord([string] $RecordPath, [string[]] $Accept, [string] $LockName) {
+    # Read before the log's mutex is taken (a slow reading never holds up other writers), and only for a kill.
+    $freeEnd = if ($Accept -contains 'killed') { Read-HeavyFreeMB } else { $null }
     try {
         Use-HeavyLogLock $LockName {
             $r = Get-Content -Raw -LiteralPath $RecordPath -ErrorAction Stop | ConvertFrom-Json
@@ -227,7 +229,7 @@ function Add-HeavyLogRowForRecord([string] $RecordPath, [string[]] $Accept, [str
             Add-HeavyLogRow ([DateTime]::new($since, [DateTimeKind]::Utc)) "$($r.seat)" $class $wait $ran $null $null $null $null "$($r.exit)" $LockName
             # The watchdog's 'killed' is a kill (#1589); -Cancel and -Release are the user's own stops.
             if ("$($r.exit)" -eq 'killed') {
-                Add-HeavyKillRow ([DateTime]::new($since, [DateTimeKind]::Utc)) "$($r.seat)" $class $null $ran $r.freeMb (Read-HeavyFreeMB)
+                Add-HeavyKillRow ([DateTime]::new($since, [DateTimeKind]::Utc)) "$($r.seat)" $class $null $ran $r.freeMb $freeEnd
             }
             Set-HeavyJobRecordLogged $RecordPath ([long]$r.pidStart)
         }
