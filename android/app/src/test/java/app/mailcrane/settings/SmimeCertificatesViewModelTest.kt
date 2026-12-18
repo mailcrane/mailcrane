@@ -58,6 +58,7 @@ private class FakeSmimeCore : SmimeCertificatesCore {
     val stored = mutableMapOf<Long, MutableList<SmimeCertificate>>()
     var listFails = false
     var listFault: Exception? = null
+    var listGate: CompletableDeferred<Unit>? = null
     var importGate: CompletableDeferred<Unit>? = null
     var importFailure: SmimeFailure? = null
     var imported: SmimeCertificate = smimeCert()
@@ -71,7 +72,10 @@ private class FakeSmimeCore : SmimeCertificatesCore {
     override suspend fun list(accountId: Long): List<SmimeCertificate> {
         if (listFails) throw SmimeFailure.Storage()
         listFault?.let { throw it }
-        return stored[accountId].orEmpty().toList()
+        // Read now, returned after the gate: a slow read that finishes after a newer one.
+        val read = stored[accountId].orEmpty().toList()
+        listGate?.await()
+        return read
     }
 
     override suspend fun import(
@@ -601,5 +605,37 @@ class SmimeCertificatesViewModelTest {
         val small = readCapped(ByteArrayInputStream(byteArrayOf(1, 2, 3)), cap)
         assertEquals(listOf<Byte>(1, 2, 3), (small as SmimeFileRead.Bytes).bytes.toList())
         assertEquals(1024 * 1024, SMIME_FILE_CAP)
+    }
+
+    /** Self-review of #2446: a stream whose read(buffer) returns 0 forever still ends at the cap. */
+    @Test
+    fun aStreamThatReadsZeroBytesStillMovesOn() {
+        val zeroes =
+            object : java.io.InputStream() {
+                override fun read(): Int = 9
+
+                override fun read(
+                    b: ByteArray,
+                    off: Int,
+                    len: Int,
+                ): Int = 0
+            }
+        assertEquals(SmimeFileRead.TooBig, readCapped(zeroes, 16))
+    }
+
+    /** Self-review of #2446: an older list read that finishes last doesn't bring a removed row back. */
+    @Test
+    fun onlyTheNewestListReadIsShown() {
+        core.stored[1] = mutableListOf(smimeCert())
+        val vm = viewModel()
+        val slow = CompletableDeferred<Unit>()
+        core.listGate = slow
+        vm.retry()
+        core.listGate = null
+        core.stored[1] = mutableListOf()
+        vm.retry()
+        assertEquals(emptyList<SmimeCertificate>(), vm.state.value.certificates)
+        slow.complete(Unit)
+        assertEquals(emptyList<SmimeCertificate>(), vm.state.value.certificates)
     }
 }

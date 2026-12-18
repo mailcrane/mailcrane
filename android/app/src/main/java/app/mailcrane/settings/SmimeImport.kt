@@ -117,6 +117,14 @@ internal fun readCapped(
         while (filled < buffer.size) {
             val n = input.read(buffer, filled, buffer.size - filled)
             if (n < 0) break
+            if (n == 0) {
+                // A stream that breaks InputStream's contract (another app's provider): one byte at a time, which
+                // must block or end, so the loop always moves on or stops.
+                val b = input.read()
+                if (b < 0) break
+                buffer[filled++] = b.toByte()
+                continue
+            }
             filled += n
         }
         return if (filled > cap) SmimeFileRead.TooBig else SmimeFileRead.Bytes(buffer.copyOf(filled))

@@ -84,6 +84,9 @@ class SmimeCertificatesViewModel
         /** A file picked before any account was known (the activity was recreated under the picker). */
         private var pendingUri: Uri? = null
 
+        /** Counts list reads: only the newest one's result is shown, whatever order they finish in. */
+        private var listSeq = 0L
+
         /** Whether a picked file is held: for tests, which check none outlives the import. */
         internal val holdsFile: Boolean get() = pendingFile != null
 
@@ -121,6 +124,7 @@ class SmimeCertificatesViewModel
         }
 
         private fun reload(accountId: Long) {
+            val seq = ++listSeq
             viewModelScope.launch {
                 val listed =
                     try {
@@ -132,7 +136,7 @@ class SmimeCertificatesViewModel
                         null
                     }
                 mutableState.update {
-                    if (it.accountId != accountId) {
+                    if (it.accountId != accountId || seq != listSeq) {
                         it
                     } else {
                         it.copy(certificates = listed ?: it.certificates, loadFailed = listed == null)
