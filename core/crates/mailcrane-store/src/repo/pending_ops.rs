@@ -2719,8 +2719,8 @@ impl Store {
     }
 
     /// [`Store::account_synced`] as of `now` (Unix seconds): pass the time the read of the
-    /// changes started. The folders in `except` are neither stamped nor have their own hides
-    /// aged: a JMAP mailbox still waiting for its catch-up (#1901) hasn't received the mail
+    /// changes started. The folders in `except` are not stamped, and their own hides age only
+    /// through the age limit: a JMAP mailbox still waiting for its catch-up (#1901) hasn't received the mail
     /// from before the Email state yet, so the changes don't cover its copy (#1911). Each is
     /// stamped once its catch-up is done ([`Store::folder_synced_at`]).
     pub fn account_synced_at(
@@ -2751,8 +2751,8 @@ fn except_json(folders: &[FolderId]) -> String {
 
 /// Drops `account`'s orphan colour hides that are old enough at `now` (#1261; see
 /// [`Store::folder_synced_at`]), and settles the copy kept on this device. Hides in the
-/// folders of `except`, a JSON array of folder ids ([`except_json`], `"[]"` for none), are
-/// left as they are (#1911).
+/// folders of `except`, a JSON array of folder ids ([`except_json`], `"[]"` for none), age only
+/// through the age limit, never through the synced-after rule (#1911).
 fn age_orphan_hides(
     tx: &Transaction<'_>,
     account: i64,
@@ -2781,8 +2781,8 @@ fn age_orphan_hides(
         let mut stmt = tx.prepare(
             "SELECT folder_id, message_id_header, label FROM local_colour_hidden \
              WHERE account_id = ?1 AND orphaned_at IS NOT NULL \
-             AND folder_id NOT IN (SELECT value FROM json_each(?4)) \
              AND (orphaned_at <= ?2 - ?3 OR (reset_orphan = 0 \
+               AND folder_id NOT IN (SELECT value FROM json_each(?4)) \
                AND orphaned_at < (SELECT min(coalesce(synced_at, 0)) FROM folders \
                  WHERE account_id = ?1 AND selectable = 1 AND uidvalidity IS NOT NULL))) \
              AND NOT EXISTS (SELECT 1 FROM pending_op_messages pm \

@@ -1976,6 +1976,17 @@ impl<'a> JmapSyncer<'a> {
                 }
                 Err(e) => return Err(e.into()),
             };
+            if changes.new_state.is_empty() && changes.has_more_changes {
+                // No state to ask for the next page from: asking from `since` again would
+                // bring this page back on every sync and never the ones after it. Like
+                // `cannotCalculateChanges`, the sync starts over (#1909 self-review).
+                tracing::warn!(
+                    account = self.account.0,
+                    "Email/changes gave no newState but has more changes; starting over"
+                );
+                self.start_over()?;
+                return Ok(touched);
+            }
             let mut changed: BTreeSet<FolderId> = BTreeSet::new();
             for id in &changes.destroyed {
                 for row in self.store.jmap_rows(self.account, id)? {

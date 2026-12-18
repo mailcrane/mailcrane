@@ -179,6 +179,8 @@ struct State {
     no_state_for_get: bool,
     /// `Email/changes` answers with an empty `newState` (#1909).
     blank_email_changes_state: bool,
+    /// `Email/changes` says it has more changes (#1909 self-review).
+    more_email_changes: bool,
     /// Submissions still to refuse (`Fault::RefuseSubmissions`).
     refuse_submissions: usize,
     push_subscriptions: Vec<FakePushSubscription>,
@@ -915,6 +917,11 @@ impl FakeJmap {
     /// server that can't give one might (#1909).
     pub fn blank_email_changes_state(&self) {
         lock(&self.state).blank_email_changes_state = true;
+    }
+
+    /// From now on, `Email/changes` answers with `hasMoreChanges: true`.
+    pub fn more_email_changes(&self) {
+        lock(&self.state).more_email_changes = true;
     }
 
     /// Adds an identity (a JSON object with at least `id` and `email`), as
@@ -1779,6 +1786,9 @@ fn method_responses(
             Some(mut changes) => {
                 if state.blank_email_changes_state {
                     changes["newState"] = json!("");
+                }
+                if state.more_email_changes {
+                    changes["hasMoreChanges"] = json!(true);
                 }
                 json!(["Email/changes", changes, id])
             }

@@ -2246,8 +2246,9 @@ fn a_jmap_sync_ages_an_orphan_hide() -> R {
 }
 
 /// #1911: a JMAP mailbox still waiting for its catch-up is left out of the stamp that
-/// `Email/changes` gives the account: its own orphan hides stay, even past the age limit, and
-/// its `synced_at` is unchanged. Every other loaded folder is stamped and aged as before.
+/// `Email/changes` gives the account: its `synced_at` is unchanged and its own orphan hides
+/// don't go through the synced-after rule, only through the age limit. Every other loaded
+/// folder is stamped and aged as before.
 #[test]
 fn a_folder_left_out_of_the_account_stamp_keeps_its_hides() -> R {
     use mailcrane_store::ColourLabel::Work;
@@ -2296,13 +2297,23 @@ fn a_folder_left_out_of_the_account_stamp_keeps_its_hides() -> R {
         (1, 1),
         "both orphaned"
     );
-    let archive_stamp = stamp(f.archive)?;
-    let now = unix_now() + ORPHAN_HIDE_MAX_AGE + 1;
+    // Archive last synced after the orphaning: without the exclusion, the synced-after rule
+    // would drop its hide at the next account stamp.
+    let archive_stamp = unix_now() + 5;
+    db.execute(
+        "UPDATE folders SET synced_at = ?1 WHERE id = ?2",
+        [archive_stamp, f.archive.0],
+    )?;
+    let now = unix_now() + 10;
     f.store.account_synced_at(f.account, now, &[f.archive])?;
-    assert_eq!(hides(f.inbox)?, 0, "past the age limit");
+    assert_eq!(hides(f.inbox)?, 0, "every folder synced since");
     assert_eq!(hides(f.archive)?, 1, "left out");
     assert_eq!(stamp(f.inbox)?, Some(now));
-    assert_eq!(stamp(f.archive)?, archive_stamp);
+    assert_eq!(stamp(f.archive)?, Some(archive_stamp));
+    // The age limit still applies to a folder left out (self-review).
+    f.store
+        .account_synced_at(f.account, now + ORPHAN_HIDE_MAX_AGE + 1, &[f.archive])?;
+    assert_eq!(hides(f.archive)?, 0, "past the age limit");
     Ok(())
 }
 

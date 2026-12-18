@@ -4682,6 +4682,36 @@ async fn an_empty_new_state_is_not_kept() {
     );
 }
 
+/// #1909 self-review: an empty `newState` on a page that has more changes
+/// leaves no state to ask for the next page from, so the sync starts over
+/// rather than reading the same first page on every sync.
+#[tokio::test]
+async fn an_empty_new_state_with_more_changes_starts_over() {
+    let s = setup().await;
+    let mut j = syncer(&s).await;
+    let inbox = j
+        .refresh_mailboxes()
+        .await
+        .expect("mailboxes")
+        .expect("inbox");
+    j.sync_folder(inbox).await.expect("first sync");
+    assert!(s
+        .store
+        .jmap_state(s.account, "Email")
+        .expect("state")
+        .is_some());
+    s.server.blank_email_changes_state();
+    s.server.more_email_changes();
+    s.server
+        .deliver(email("m3", "mb-inbox", "2026-11-26T08:00:00Z", false));
+    j.sync_folder(inbox).await.expect("sync");
+    assert_eq!(s.store.jmap_state(s.account, "Email").expect("state"), None);
+    assert!(
+        subjects(&s.store, inbox).is_empty(),
+        "forgotten to fill again"
+    );
+}
+
 /// #1911: a Trash synced while the account had no Email state is listed for a
 /// catch-up when the Inbox's first sync keeps one. A colour hide orphaned in
 /// it before then waits for that catch-up: `Email/changes` stamps the other
