@@ -140,7 +140,10 @@ fn state_of(v: Option<&Value>) -> String {
 }
 
 /// Text with control characters (bidi overrides included) taken out,
-/// capped at `max` characters.
+/// capped at `max` characters. Not the whole invisible set: callers must
+/// clean an identity's names, signatures and addresses with the core's rule
+/// (`mailcrane_mime::is_invisible`) before storing or showing them; the core
+/// does it where an identity enters it (#2486).
 fn clean_text(v: Option<&Value>, max: usize) -> String {
     v.and_then(Value::as_str)
         .unwrap_or_default()
@@ -151,7 +154,8 @@ fn clean_text(v: Option<&Value>, max: usize) -> String {
 }
 
 /// A signature: line breaks kept, other control characters and bidi
-/// overrides taken out, capped at [`MAX_SIGNATURE_CHARS`].
+/// overrides taken out, capped at [`MAX_SIGNATURE_CHARS`]. Callers must
+/// still drop the other invisible characters, as for [`clean_text`] (#2486).
 fn clean_signature(v: Option<&Value>) -> String {
     v.and_then(Value::as_str)
         .unwrap_or_default()

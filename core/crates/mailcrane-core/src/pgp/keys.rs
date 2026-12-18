@@ -268,19 +268,14 @@ fn account_address(
     let identities = store.jmap_identities(account)?;
     if let Some(exact) = identities
         .iter()
-        .find(|i| i.email.eq_ignore_ascii_case(address))
+        .find(|i| i.email.eq_ignore_ascii_case(address) && crate::visible_address(&i.email))
     {
         return Ok(exact.email.clone());
     }
     // A wildcard keeps the app's spelling, so its local part must be one the person sees: no
     // invisible character, no line or paragraph separator, no second `@` and no `@` lookalike
-    // (fullwidth U+FF20, small U+FE6B) (#2487).
-    let hidden = address.chars().any(|c| {
-        mailcrane_mime::is_invisible(c)
-            || matches!(c, '\u{2028}' | '\u{2029}' | '\u{fe6b}' | '\u{ff20}')
-    });
-    if !hidden
-        && address.matches('@').count() == 1
+    // (fullwidth U+FF20, small U+FE6B) (#2487): [`crate::visible_address`].
+    if crate::visible_address(address)
         && identities
             .iter()
             .any(|i| identity_covers(&i.email, address))
