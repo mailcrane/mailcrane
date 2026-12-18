@@ -171,6 +171,7 @@ pub(super) fn split_declarations(style: &str) -> Option<Declarations<'_>> {
     let mut start = 0;
     let mut quote: Option<char> = None;
     let mut escaped = false;
+    let mut in_url = false;
     let mut chars = style.char_indices().peekable();
     while let Some((i, c)) = chars.next() {
         if escaped {
@@ -180,8 +181,19 @@ pub(super) fn split_declarations(style: &str) -> Option<Declarations<'_>> {
             }
             continue;
         }
+        if in_url {
+            // An unquoted url, good or bad, runs to its `)` or the end:
+            // a quote or `;` in it is neither a string nor a split.
+            match c {
+                '\\' => escaped = true,
+                ')' => in_url = false,
+                _ => {}
+            }
+            continue;
+        }
         match (c, quote) {
             ('\\', _) => escaped = true,
+            ('(', None) if opens_unquoted_url(style, i) => in_url = true,
             ('"' | '\'', None) => quote = Some(c),
             (q, Some(open)) if q == open => quote = None,
             (n, Some(_)) if is_css_newline(n) => {
@@ -200,9 +212,34 @@ pub(super) fn split_declarations(style: &str) -> Option<Declarations<'_>> {
     bad.push(is_bad);
     Some(Declarations {
         all,
-        open: quote.is_some(),
+        open: quote.is_some() || in_url,
         bad,
     })
+}
+
+/// Whether the `(` at `i` opens an unquoted url token (CSS Syntax 3 §4.3.4,
+/// §4.3.6): it follows the name `url` (any case, not the end of a longer
+/// name) and the first character after the CSS whitespace past it is no
+/// quote. A quote in such a url makes a bad url, never a string, so a
+/// tracker size after `url(a'b)` is still read (#2459 review). An escaped
+/// letter in the name (`\75rl(`) isn't decoded here.
+fn opens_unquoted_url(style: &str, i: usize) -> bool {
+    let Some(before) = i.checked_sub(3).and_then(|s| style.get(..s)) else {
+        return false;
+    };
+    let named_url = style
+        .get(before.len()..i)
+        .is_some_and(|name| name.eq_ignore_ascii_case("url"));
+    let is_name =
+        |c: char| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '\\') || !c.is_ascii();
+    let whole_name = !before.chars().next_back().is_some_and(is_name);
+    let first = style
+        .get(i.saturating_add(1)..)
+        .unwrap_or_default()
+        .trim_start_matches([' ', '\t', '\n', '\r', '\x0c'])
+        .chars()
+        .next();
+    named_url && whole_name && !matches!(first, Some('"' | '\''))
 }
 
 /// [`split_declarations`], or for a style it can't read (one with a comment

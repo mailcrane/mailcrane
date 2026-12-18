@@ -2079,6 +2079,41 @@ mod tests {
         );
     }
 
+    /// #2459 review: an unquoted `url(` runs to its `)`, as a browser reads
+    /// it (CSS Syntax 3 §4.3.6): a quote in it makes a bad url, not a string,
+    /// and a `;` in it doesn't split. A tracker size after it is still read.
+    #[test]
+    fn an_unquoted_url_is_no_string() {
+        let split = |style: &str| hidden::split_declarations(style).map(|s| (s.all.len(), s.open));
+        for style in [
+            "background:url(a'b);width:1px;height:1px",
+            "background:URL(a\"b;c);width:1px;height:1px",
+            "background:url( a'b );width:1px;height:1px",
+            "background:url(a\\);b);width:1px;height:1px",
+            "background:url('a;b');width:1px;height:1px",
+            "background:url(\n\"a;b\");width:1px;height:1px",
+        ] {
+            assert_eq!(split(style), Some((3, false)), "{style}");
+            assert!(
+                is_tracker_sized(&[("src", "https://example.com/p.gif"), ("style", style)]),
+                "{style}"
+            );
+        }
+        // Not the name `url`: the quote opens a string.
+        assert_eq!(split("background:xurl(a'b);width:1px"), Some((1, true)));
+        assert_eq!(split("background:-url(a'b);width:1px"), Some((1, true)));
+        // An unquoted url never closed runs to the end, like an open string.
+        assert_eq!(
+            split("width:1px;background:url(a;height:1px"),
+            Some((2, true))
+        );
+        assert_eq!(split("url("), Some((1, true)));
+        let html = "<p>a</p><img src=\"https://example.com/p.gif\" style=\"background:url(a'b);width:1px;height:1px\">";
+        let out = run(html, true);
+        assert_eq!(out.trackers_removed, 1, "{}", out.html);
+        assert!(!out.html.contains("<img"), "{}", out.html);
+    }
+
     /// #2459: a balanced string is one declaration to a browser, `;` and all.
     #[test]
     fn a_semicolon_inside_a_string_never_splits() {
