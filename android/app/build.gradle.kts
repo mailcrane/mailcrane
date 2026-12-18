@@ -37,6 +37,24 @@ val rustJniLibsRoot = layout.buildDirectory.dir("rustJniLibs")
 val uniffiDir = layout.buildDirectory.dir("generated/uniffi")
 val rustRelease = gradle.startParameter.taskNames.any { it.contains("Release", ignoreCase = true) }
 
+// The OpenPGP and S/MIME screens (#529) stay off until their end QA pass. CI also
+// builds one debug APK with them on (`-PmailcraneCryptoUi=true`, #2530), so QA can
+// check them without a local build. Only "true" or "false" are accepted, and only
+// the debug build type reads it: release always has CRYPTO_UI = false, and a run
+// that names a release task with the property on fails here, before any build.
+val cryptoUi: Boolean =
+    when (val value = providers.gradleProperty("mailcraneCryptoUi").orNull) {
+        null, "false" -> false
+        "true" -> true
+        else -> throw GradleException("mailcraneCryptoUi must be true or false, not \"$value\" (#2530).")
+    }
+if (cryptoUi && rustRelease) {
+    throw GradleException(
+        "mailcraneCryptoUi=true is for debug builds only: a release build never shows the OpenPGP and " +
+            "S/MIME screens before their QA pass (#529, #2530). Drop the property or the release task.",
+    )
+}
+
 android {
     namespace = mailcraneApplicationId
     // Pinned so release builds are reproducible (docs/fdroid.md): the NDK's
@@ -60,7 +78,7 @@ android {
         // Sign in with Google (M3-02), on only where the redirect can reach this
         // app: see the release build type and CheckOAuthRedirect below.
         buildConfigField("boolean", "GOOGLE_SIGN_IN", "false")
-        // The OpenPGP and S/MIME screens (#529): off in every build until the end QA pass.
+        // The OpenPGP and S/MIME screens (#529): off by default; see cryptoUi above.
         buildConfigField("boolean", "CRYPTO_UI", "false")
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
         // Only the ABIs the Rust core is built for (cargoNdkBuild). Without this,
@@ -94,9 +112,13 @@ android {
         debug {
             applicationIdSuffix = ".debug"
             signingConfig = signingConfigs.getByName("debug")
+            // On only with -PmailcraneCryptoUi=true (#2530): CI's android-debug-apk-crypto-ui.
+            buildConfigField("boolean", "CRYPTO_UI", cryptoUi.toString())
         }
         release {
             buildConfigField("boolean", "GOOGLE_SIGN_IN", "true")
+            // Never on in a release (#529, #2530), whatever mailcraneCryptoUi says.
+            buildConfigField("boolean", "CRYPTO_UI", "false")
             // R8 shrinks the code and the resources (#769): the dex was 13 MB in the
             // APK and 37.7 MB installed, unshrunk. Keep rules: proguard-rules.pro.
             isMinifyEnabled = true
