@@ -174,8 +174,8 @@ interface ComposeCore {
 
     /**
      * The Autocrypt recommendation (#529) for a message from [accountId] to [recipients] (their addresses), with
-     * [replyToEncrypted] when it replies to an encrypted message; null when it can't be read, so compose offers no
-     * advice rather than wrong advice.
+     * [replyToEncrypted] when it replies to an encrypted message; null with none. One that can't be read throws, so
+     * compose doesn't take it as advice (#529 review).
      */
     suspend fun encryptionRecommendation(
         accountId: Long,
@@ -199,11 +199,7 @@ class UniffiComposeCore(
         recipients: List<String>,
         replyToEncrypted: Boolean,
     ): AutocryptRecommendation? =
-        try {
-            withContext(io) { autocryptRecommendation(dbPath, accountId, recipients, replyToEncrypted) }
-        } catch (_: SettingsFailure) {
-            null
-        }
+        withContext(io) { autocryptRecommendation(dbPath, accountId, recipients, replyToEncrypted) }
 
     override suspend fun suggestContacts(
         accountId: Long?,

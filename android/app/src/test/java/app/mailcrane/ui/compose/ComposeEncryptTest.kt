@@ -231,6 +231,50 @@ class ComposeEncryptTest {
     }
 
     @Test
+    fun aFailedRecommendationSendsNothingAndSaysSoUntilItCanBeRead() {
+        val core = ComposeViewModelTest.FakeCore()
+        var failing = true
+        core.recommend = { _, _ ->
+            if (failing) throw IllegalStateException("core")
+            AutocryptRecommendation.ENCRYPT
+        }
+        val vm = viewModel(core).apply { start(1) }
+        vm.onRecipientInput(RecipientField.TO, "bob@example.net,")
+        // A read that failed is no advice (#529 review): Send doesn't go plain, and says so at once.
+        vm.send()
+        assertNull(core.sent)
+        assertEquals(ComposeError.KEYS_NOT_CHECKED, vm.state.value.error)
+        assertFalse(vm.state.value.checkingKeys)
+        // Send again reads it again: once it can be read, the message goes as advised.
+        failing = false
+        vm.dismissError()
+        vm.send()
+        assertTrue(vm.state.value.encrypt)
+        assertEquals(true, core.sent?.security?.encrypt)
+        assertEquals(1, core.sentCount)
+    }
+
+    @Test
+    fun aReopenedSignOnlyDraftStillFollowsAnEncryptRecommendation() {
+        val core = ComposeViewModelTest.FakeCore()
+        val vm = viewModel(core).apply { start(1) }
+        vm.onRecipientInput(RecipientField.TO, "bob@example.net,")
+        vm.setSign(true)
+        vm.requestClose()
+        val saved = core.drafts.entries.single()
+        assertEquals(ComposeSecurity(true, false, false, null), saved.value.security)
+        // Signed only, the draft doesn't say whether Encrypt was turned off (#529 review): it follows the advice.
+        keyed(core)
+        val again = viewModel(core)
+        again.start(1, draft = DraftRequest(draftId = saved.key))
+        assertTrue(again.state.value.sign)
+        assertTrue(again.state.value.encrypt)
+        again.send()
+        assertEquals(true, core.sent?.security?.encrypt)
+        assertEquals(true, core.sent?.security?.sign)
+    }
+
+    @Test
     fun noRecipientIsBlamedWhenNoneHasAKey() {
         // As when the account has no key of its own: every answer is Disable.
         val core = ComposeViewModelTest.FakeCore()

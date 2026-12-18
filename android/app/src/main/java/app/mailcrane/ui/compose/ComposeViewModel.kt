@@ -400,6 +400,8 @@ data class ComposeUiState(
     val recipientKeys: Map<String, AutocryptRecommendation> = emptyMap(),
     /** What [encryptionAdvice] was read for (#529); null before any read. Send waits until it is [keyQuery]. */
     val adviceFor: KeyQuery? = null,
+    /** What the advice couldn't be read for (#529 review): Send then sends nothing and says so, and reads it again. */
+    val adviceFailedFor: KeyQuery? = null,
     /** Goes up when a new message starts (#529 review): its advice is read again, even for the same recipients. */
     val adviceRound: Int = 0,
     /** Send or Schedule waits for the recipients' encryption advice (#529): neither can be tapped meanwhile. */
@@ -716,6 +718,7 @@ class ComposeViewModel
                             encryptionAdvice = null,
                             recipientKeys = emptyMap(),
                             adviceFor = null,
+                            adviceFailedFor = null,
                             adviceRound = it.adviceRound + 1,
                             checkingKeys = false,
                             // No signature in a message to a machine; a share or a mail link gets one (#1341), below.
@@ -1274,8 +1277,10 @@ class ComposeViewModel
             // such and still asks before it goes plain: the extra question is the safe side (#529 review).
             val answers = draft.inReplyTo != null || draft.references.isNotEmpty() || draft.forwardAttachmentsOf != null
             val replyToEncrypted = security?.encrypt == true && (!opened || answers)
-            // Only a draft saved with a choice keeps it; one saved before any (security null) follows the advice.
-            val chosen = opened && security != null
+            // Only a draft saved with a choice keeps it; one saved before any (security null) follows the advice. One
+            // signed but not encrypted doesn't say whether Encrypt was turned off, so it follows the advice too: a
+            // wrong Encrypt asks at Send, a wrong plain one would go without a word (#529 review).
+            val chosen = opened && security != null && (security.encrypt || !security.sign)
             return copy(
                 sign = security?.sign == true,
                 encrypt = security?.encrypt == true,
@@ -1289,6 +1294,7 @@ class ComposeViewModel
                 encryptionAdvice = null,
                 recipientKeys = emptyMap(),
                 adviceFor = null,
+                adviceFailedFor = null,
                 adviceRound = adviceRound + 1,
                 checkingKeys = false,
             )
@@ -1951,17 +1957,28 @@ class ComposeViewModel
         private suspend fun refreshAdvice(query: KeyQuery) {
             val account = query.accountId
             val openPgp = query.scheme == null || query.scheme == SecurityScheme.OPEN_PGP
-            val advice =
+            val read =
                 if (account == null || query.addresses.isEmpty() || !openPgp) {
-                    null
+                    Result.success(null)
                 } else {
                     recommendation(account, query.addresses, query.replyToEncrypted)
                 }
+            val advice = read.getOrNull()
             // The advice for them all first: it is what Send waits for, and what turns encryption on.
             _state.update {
                 // Read for recipients since changed: the newer read sets it.
                 if (it.keyQuery() != query) return@update it
-                val next = it.copy(encryptionAdvice = advice, recipientKeys = emptyMap(), adviceFor = query)
+                // A read that failed is no advice (#529 review): Send must not take it as "plain", so it isn't in.
+                if (read.isFailure) {
+                    return@update it.copy(encryptionAdvice = null, recipientKeys = emptyMap(), adviceFailedFor = query)
+                }
+                val next =
+                    it.copy(
+                        encryptionAdvice = advice,
+                        recipientKeys = emptyMap(),
+                        adviceFor = query,
+                        adviceFailedFor = null,
+                    )
                 if (it.encryptChosen || it.encrypt || advice != AutocryptRecommendation.ENCRYPT) return@update next
                 next.copy(encrypt = true, filled = next.filled.copy(encrypt = true))
             }
@@ -1970,7 +1987,7 @@ class ComposeViewModel
             val each =
                 buildMap {
                     for (address in query.addresses) {
-                        recommendation(account, listOf(address), false)?.let { put(address, it) }
+                        recommendation(account, listOf(address), false).getOrNull()?.let { put(address, it) }
                     }
                 }
             // All Disable can mean the account has no key of its own, not that the recipients have none: then no
@@ -1989,25 +2006,31 @@ class ComposeViewModel
         /**
          * Shows [committed] (its typed recipients now chips, so their advice is read) with Send and Schedule held, and
          * once that advice is in, runs [then], unless the message was closed or another one started meanwhile. Advice
-         * that doesn't come in [ADVICE_WAIT_MS] sends nothing (#529 review): the user is told and can try again.
+         * that doesn't come in [ADVICE_WAIT_MS], or couldn't be read, sends nothing (#529 review): the user is told and
+         * can try again, which reads advice that couldn't be read again.
          */
         private fun waitForAdvice(
             committed: ComposeUiState,
             then: () -> Unit,
         ) {
-            _state.value = committed.copy(checkingKeys = true)
+            val retry = committed.adviceFailedFor == committed.keyQuery()
+            val waiting =
+                committed.copy(checkingKeys = true, adviceRound = committed.adviceRound + if (retry) 1 else 0)
+            _state.value = waiting
             val opening = messageGeneration
-            val round = committed.adviceRound
+            val round = waiting.adviceRound
             viewModelScope.launch {
                 val gone = { s: ComposeUiState ->
                     opening != messageGeneration || s.adviceRound != round || s.result != null
                 }
-                val ready = withTimeoutOrNull(ADVICE_WAIT_MS) { _state.first { gone(it) || !awaitsAdvice(it) } }
+                val failed = { s: ComposeUiState -> s.adviceFailedFor == s.keyQuery() }
+                val ready =
+                    withTimeoutOrNull(ADVICE_WAIT_MS) { _state.first { gone(it) || !awaitsAdvice(it) || failed(it) } }
                 if (gone(_state.value)) {
                     _state.update { if (it.adviceRound == round) it.copy(checkingKeys = false) else it }
                     return@launch
                 }
-                if (ready == null) {
+                if (ready == null || (awaitsAdvice(_state.value) && failed(_state.value))) {
                     _state.update { it.copy(checkingKeys = false, error = ComposeError.KEYS_NOT_CHECKED) }
                     return@launch
                 }
@@ -2026,19 +2049,22 @@ class ComposeViewModel
             }
         }
 
-        /** The core's recommendation, or null when it can't be read: a failed read must not crash compose (#529 review). */
+        /**
+         * The core's recommendation (null: none), or a failure when it can't be read: a failed read must not crash
+         * compose, nor count as advice (#529 review).
+         */
         private suspend fun recommendation(
             accountId: Long,
             recipients: List<String>,
             replyToEncrypted: Boolean,
-        ): AutocryptRecommendation? =
+        ): Result<AutocryptRecommendation?> =
             try {
-                core.encryptionRecommendation(accountId, recipients, replyToEncrypted)
+                Result.success(core.encryptionRecommendation(accountId, recipients, replyToEncrypted))
             } catch (e: CancellationException) {
                 throw e
-            } catch (_: Exception) {
+            } catch (e: Exception) {
                 runCatching { Log.w(CoreLog.TAG, "compose: encryption recommendation not read for account $accountId") }
-                null
+                Result.failure(e)
             }
 
         fun dismissError() {
