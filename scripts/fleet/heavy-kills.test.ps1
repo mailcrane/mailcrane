@@ -176,7 +176,7 @@ try {
 
     # The end reading is taken as the gate takes it: 3 tries of the perf counter, then the OS's free memory (review, #1589).
     $savedFile = $env:MAILCRANE_HEAVY_FREE_MB_FILE
-    Remove-Item Env:\MAILCRANE_HEAVY_FREE_MB_FILE
+    Remove-Item Env:\MAILCRANE_HEAVY_FREE_MB_FILE -ErrorAction SilentlyContinue
     $script:perfCalls = 0
     function global:Get-CimInstance {
         [CmdletBinding()] param([Parameter(Position = 0)] [string] $ClassName)

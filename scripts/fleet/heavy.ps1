@@ -625,7 +625,7 @@ function Write-LogRow([string] $Outcome, $ExitCode) {
     $wait = if ($held) { ($held - $script:logStarted).TotalSeconds } else { ($now - $script:logStarted).TotalSeconds }
     $ran = if ($held) { ($now - $held).TotalSeconds } else { 0 }
     # Read before the log's mutex is taken: a slow reading under memory pressure never holds up other writers.
-    $freeEnd = if (Test-HeavyKillExit $ExitCode) { Read-HeavyFreeMB } else { $null }
+    $freeEnd = if ($held -and (Test-HeavyKillExit $ExitCode)) { Read-HeavyFreeMB } else { $null }
     try {
         Use-HeavyLogLock $mutexName {
             # A row written for this run already (by a stopper that thought it gone) isn't written twice. Its
@@ -634,7 +634,7 @@ function Write-LogRow([string] $Outcome, $ExitCode) {
             if ($haveRecord -and (Test-HeavyJobRecordLogged $script:jobRecordPath $script:myStart)) { return }
             Add-HeavyLogRow $script:logStarted (Get-Seat) (Get-HeavyCommandClass $Command) $wait $ran $ExitCode $seen.peak $seen.freeStart $seen.freeMin $Outcome $mutexName
             # A run killed or ended without a normal exit also gets a row in the kill log (#1589).
-            if (Test-HeavyKillExit $ExitCode) {
+            if ($held -and (Test-HeavyKillExit $ExitCode)) {
                 Add-HeavyKillRow $script:logStarted (Get-Seat) (Get-HeavyCommandClass $Command) $ExitCode $ran $seen.freeStart $freeEnd
             }
             if ($haveRecord) { Set-HeavyJobRecordLogged $script:jobRecordPath $script:myStart }
