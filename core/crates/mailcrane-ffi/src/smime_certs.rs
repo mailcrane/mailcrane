@@ -11,7 +11,7 @@ use std::sync::Arc;
 use mailcrane_core::smime::{
     self, KeyOpsError, Pkcs12Error, SmimeCertRow, SmimeCertSource, SmimeError,
 };
-use mailcrane_smime::{SmimeKeyOps, SmimeKeyStore};
+use mailcrane_smime::SmimeKeyStore;
 use mailcrane_store::{AccountId, Store};
 use zeroize::Zeroizing;
 
@@ -152,8 +152,16 @@ pub struct SmimeCertificate {
 
 fn record(keys: &ForeignSmimeKeys, row: SmimeCertRow) -> SmimeCertificate {
     let alias = smime::key_alias(row.account, &row.fingerprint);
-    // Only an own certificate's key is ours to look up; a peer's never has one.
-    let has_key = row.source == SmimeCertSource::Own && keys.has_key(&alias);
+    // Only an own certificate's key is ours to look up; a peer's never has one. Usable, not
+    // just stored (#2452): an invalidated key is listed without a key, as the send sees it.
+    // Only a definite "not usable" says so: a probe that fails (a busy StrongBox, a key that
+    // wants the user) falls back to "stored", so a working key is never shown as missing and
+    // offered for removal.
+    let has_key = row.source == SmimeCertSource::Own
+        && keys
+            .key_usable(&alias)
+            .or_else(|_| keys.key_present(&alias))
+            .unwrap_or(false);
     SmimeCertificate {
         hardware_backed: has_key && keys.hardware_backed(&alias),
         has_key,
@@ -370,6 +378,7 @@ pub(crate) mod tests {
 
     use super::*;
     use crate::smime_keys::tests::{bridge, fixture, FakePlatformSmimeKeys};
+    use crate::smime_keys::SmimeKeysError;
     use mailcrane_store::{NewAccount, Security};
 
     const PASSWORD: &[u8] = b"fixture-password";
@@ -470,6 +479,60 @@ pub(crate) mod tests {
             .unwrap()
             .iter()
             .all(|c| !c.has_key));
+    }
+
+    /// #2452: an invalidated key keeps its entry. It lists without a key (so the screen offers
+    /// Remove), a second import keeps it rather than overwriting what it can't use, and once
+    /// removed the same file imports a working key again.
+    #[test]
+    fn an_invalidated_key_lists_without_a_key_and_is_replaced_only_after_removal() {
+        let s = setup();
+        let a = s
+            .store
+            .insert_account(&new_account("alice@example.org"))
+            .unwrap();
+        let fpr = import(&s, a, "alice-pbes2-aes.p12").unwrap().fingerprint;
+        let alias = smime::key_alias(a, &fpr);
+        // A probe that can't answer is not "no key": the stored key is listed as there.
+        for err in [
+            SmimeKeysError::Failed {
+                reason: "keystore".to_owned(),
+            },
+            SmimeKeysError::AuthenticationRequired,
+        ] {
+            s.fake.fail_usable_with(Some(err.clone()));
+            let listed = list_with(&s.db, &s.keys, a.0).unwrap();
+            assert!(
+                listed[0].has_key,
+                "{err:?}: a working key is listed as missing"
+            );
+        }
+        s.fake.fail_usable_with(None);
+        s.fake.invalidate(&alias);
+        let listed = list_with(&s.db, &s.keys, a.0).unwrap();
+        assert_eq!(listed.len(), 1);
+        assert!(!listed[0].has_key, "an invalidated key is listed as usable");
+        // Still present for an import: the same outcome as any repeat import, no new key.
+        assert_eq!(s.keys.key_present(&alias), Ok(true));
+        let imports = |s: &Setup| {
+            s.fake
+                .calls
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|c| **c == "import_private_key")
+                .count()
+        };
+        let before = imports(&s);
+        let again = import(&s, a, "alice-pbes2-aes.p12").unwrap();
+        assert_eq!(again.fingerprint, fpr);
+        assert!(!again.has_key);
+        assert_eq!(imports(&s), before);
+        // Removed, then imported again: a working key.
+        assert_eq!(remove_with(&s.db, &s.keys, a.0, &fpr), Ok(true));
+        assert!(s.keys.aliases().unwrap().is_empty());
+        assert!(import(&s, a, "alice-pbes2-aes.p12").unwrap().has_key);
+        assert_eq!(imports(&s), before + 1);
     }
 
     #[test]

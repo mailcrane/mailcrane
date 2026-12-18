@@ -60,6 +60,22 @@ class GuardedSmimeKeysTest {
         /** Thrown from [load] while set. */
         @Volatile var loadThrows: Exception? = null
 
+        /**
+         * While set, [load] throws [KeyPermanentlyInvalidatedException] (the Keystore's `getKey` with an invalidation
+         * cause); [contains] still answers.
+         */
+        @Volatile var invalidatedAtLoad = false
+
+        /**
+         * While set, [load] still gives the key and starting a signature with it throws
+         * [KeyPermanentlyInvalidatedException]: what AndroidKeyStore usually does for an invalidated key.
+         */
+        @Volatile var invalidatedAtInit = false
+
+        /** Signing operations started ([Signature.initSign] passed) and finished ([Signature.sign] returned). */
+        val started = AtomicInteger()
+        val finished = AtomicInteger()
+
         /** Imports running now, and whether two ever ran at once. */
         val inImport = AtomicInteger()
 
@@ -86,6 +102,7 @@ class GuardedSmimeKeysTest {
         override fun load(alias: String): PrivateKey? {
             loads.incrementAndGet()
             loadThrows?.let { throw it }
+            if (invalidatedAtLoad && keys.containsKey(alias)) throw KeyPermanentlyInvalidatedException()
             return keys[alias]
         }
 
@@ -107,6 +124,46 @@ class GuardedSmimeKeysTest {
         override fun hardwareBacked(alias: String): Boolean = false
     }
 
+    /**
+     * A JCA [Signature] over the platform's own, counting each operation started and finished, and throwing
+     * [KeyPermanentlyInvalidatedException] from `initSign` while [FakeEntries.invalidatedAtInit] is set.
+     */
+    private class CountingSignature(
+        algorithm: String,
+        private val fake: FakeEntries,
+    ) : Signature(algorithm) {
+        private val real = Signature.getInstance(algorithm)
+
+        override fun engineInitVerify(publicKey: PublicKey) = real.initVerify(publicKey)
+
+        override fun engineInitSign(privateKey: PrivateKey) {
+            if (fake.invalidatedAtInit) throw KeyPermanentlyInvalidatedException()
+            real.initSign(privateKey)
+            fake.started.incrementAndGet()
+        }
+
+        override fun engineUpdate(b: Byte) = real.update(b)
+
+        override fun engineUpdate(
+            b: ByteArray,
+            off: Int,
+            len: Int,
+        ) = real.update(b, off, len)
+
+        override fun engineSign(): ByteArray = real.sign().also { fake.finished.incrementAndGet() }
+
+        override fun engineVerify(sigBytes: ByteArray): Boolean = real.verify(sigBytes)
+
+        @Deprecated("Unused: no parameters are set.")
+        override fun engineSetParameter(
+            param: String,
+            value: Any,
+        ) = Unit
+
+        @Deprecated("Unused: no parameters are read.")
+        override fun engineGetParameter(param: String): Any? = null
+    }
+
     private class Identity(
         val key: PrivateKey,
         val chain: List<X509Certificate>,
@@ -125,7 +182,13 @@ class GuardedSmimeKeysTest {
     private val fake = FakeEntries()
     private val ca = certificate("ca.der")
     private val validator = PlatformCertValidator({ emptySet() }, listOf(ca))
-    private val keys = GuardedSmimeKeys(fake, validator, isMainThread = { false })
+    private val keys =
+        GuardedSmimeKeys(
+            fake,
+            validator,
+            isMainThread = { false },
+            newSignature = { CountingSignature(it, fake) },
+        )
 
     private fun certificate(name: String): X509Certificate =
         java.security.cert.CertificateFactory
@@ -290,6 +353,43 @@ class GuardedSmimeKeysTest {
                 is SmimeKeysException.AliasMissing,
         )
         keys.deleteKey(RSA_ALIAS)
+    }
+
+    @Test
+    fun anInvalidatedKeyIsStoredButNotUsable() {
+        import(RSA_ALIAS, SmimeKeyAlgorithm.RSA, identity(ALICE))
+        import(EC_ALIAS, SmimeKeyAlgorithm.ECDSA_P256, identity(CAROL))
+        for (alias in listOf(RSA_ALIAS, EC_ALIAS)) {
+            assertTrue(alias, keys.hasKey(alias))
+            assertTrue(alias, keys.keyUsable(alias))
+        }
+        // Reported when a signature starts (the usual AndroidKeyStore way), then from getKey itself.
+        for (at in listOf("init", "load")) {
+            fake.invalidatedAtInit = at == "init"
+            fake.invalidatedAtLoad = at == "load"
+            for (alias in listOf(RSA_ALIAS, EC_ALIAS)) {
+                assertTrue("$at $alias", keys.hasKey(alias))
+                assertFalse("$at $alias", keys.keyUsable(alias))
+            }
+            assertTrue(
+                at,
+                failure {
+                    keys.sign(RSA_ALIAS, SmimeSignatureAlgorithm.RSA_PKCS1_SHA256, ByteArray(32))
+                } is SmimeKeysException.Invalidated,
+            )
+        }
+        fake.invalidatedAtInit = false
+        fake.invalidatedAtLoad = false
+        // Every operation the probe and sign started was finished: none is left holding a Keystore slot.
+        assertTrue(fake.started.get() > 0)
+        assertEquals(fake.started.get(), fake.finished.get())
+        // Missing: false and false.
+        fake.delete(EC_ALIAS)
+        assertFalse(keys.hasKey(EC_ALIAS))
+        assertFalse(keys.keyUsable(EC_ALIAS))
+        // A store that can't answer is an error, not "unusable".
+        fake.loadThrows = UnrecoverableKeyException("secret text")
+        assertEquals(GuardedSmimeKeys.KEYSTORE, reason { keys.keyUsable(RSA_ALIAS) })
     }
 
     @Test
@@ -458,6 +558,7 @@ class GuardedSmimeKeysTest {
         )
         assertTrue(pkcs8.all { it == 0.toByte() })
         assertEquals(GuardedSmimeKeys.MAIN_THREAD, reason { main.hasKey(RSA_ALIAS) })
+        assertEquals(GuardedSmimeKeys.MAIN_THREAD, reason { main.keyUsable(RSA_ALIAS) })
         assertEquals(
             SmimeChainStatus.FAILED,
             main.validateChain(listOf(der("alice.der")), IN_2030, SmimeChainUsage.SIGNING),

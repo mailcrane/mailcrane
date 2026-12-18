@@ -12,6 +12,7 @@ use crate::messages::{
     ProtectedBody,
 };
 use crate::smime_keys::tests::{bridge, not_installed, FakePlatformSmimeKeys};
+use crate::smime_keys::SmimeKeysError;
 use mailcrane_store::{FolderId, SmimeCertSource};
 
 const PASSWORD: &str = "fixture-password";
@@ -31,7 +32,7 @@ struct Reader {
     store: Store,
     account: AccountId,
     keys: ForeignSmimeKeys,
-    _fake: Arc<FakePlatformSmimeKeys>,
+    fake: Arc<FakePlatformSmimeKeys>,
     next_uid: std::cell::Cell<u32>,
 }
 
@@ -49,7 +50,7 @@ fn reader() -> Reader {
         store,
         account,
         keys,
-        _fake: fake,
+        fake,
         next_uid: std::cell::Cell::new(1),
     }
 }
@@ -181,6 +182,38 @@ fn cbc_without_a_signature_is_shown_as_text_only() {
     assert_eq!(inline_source(&raw, Some(&opened)), None);
     // Its parts are still served, for the list and `save_attachment` (core's text_only contract).
     assert!(served_entity(&opened).is_some());
+}
+
+/// #2469 review: decrypt asks whether the key is stored, never the "can sign now" probe, so a
+/// probe that fails (a busy StrongBox, a key that wants the user) never stops a decrypt; an
+/// invalidated key is still caught, by the unwrap itself.
+#[test]
+fn decrypt_never_runs_the_usable_probe() {
+    let alice = reader();
+    alice.fake.fail_usable_with(Some(SmimeKeysError::Failed {
+        reason: "keystore".to_owned(),
+    }));
+    let (_, opened) = alice.open("enveloped-cbc");
+    assert_eq!(opened.status.encryption, pgp::Encryption::Decrypted);
+    assert!(
+        !alice.fake.calls.lock().unwrap().contains(&"key_usable"),
+        "decrypt ran the key_usable probe"
+    );
+    alice.fake.fail_usable_with(None);
+    let own = smime::certificates(&alice.store, alice.account)
+        .unwrap()
+        .into_iter()
+        .find(|row| row.source == SmimeCertSource::Own)
+        .unwrap();
+    alice
+        .fake
+        .invalidate(&smime::key_alias(alice.account, &own.fingerprint));
+    let (_, opened) = alice.open("enveloped-cbc");
+    assert_eq!(
+        opened.status.encryption,
+        pgp::Encryption::CannotDecrypt(pgp::CannotDecrypt::KeysUnavailable)
+    );
+    assert!(opened.content.is_none());
 }
 
 #[test]
