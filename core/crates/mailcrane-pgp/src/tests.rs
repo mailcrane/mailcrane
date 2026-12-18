@@ -1246,7 +1246,11 @@ fn an_argon2_protection_within_the_cap_is_tried() {
     // At the cap exactly (2^18 KiB, 16 passes) the cost check lets it through to the passphrase
     // check. Only the gate is run: a real derivation would take 256 MiB sixteen times over, too
     // much for a test run on a laptop.
-    for (m_enc, t) in [(MAX_ARGON2_MEMORY_EXPONENT, 1), (8, MAX_ARGON2_PASSES), (18, 16)] {
+    for (m_enc, t) in [
+        (MAX_ARGON2_MEMORY_EXPONENT, 1),
+        (8, MAX_ARGON2_PASSES),
+        (18, 16),
+    ] {
         let key = only(&argon2_locked_alice(m_enc, t));
         assert_eq!(
             check_unlock_cost(std::slice::from_ref(&key)),
@@ -1340,10 +1344,7 @@ fn one_file_is_capped_in_protected_parts_and_in_argon2_work() {
     // At the per-part cap, two parts fit the file's budget and a third doesn't.
     let max = (MAX_ARGON2_MEMORY_EXPONENT, MAX_ARGON2_PASSES);
     assert_eq!(argon2_file(2, max.0, max.1), Ok(()));
-    assert_eq!(
-        argon2_file(3, max.0, max.1),
-        Err(KeyError::TooCostly)
-    );
+    assert_eq!(argon2_file(3, max.0, max.1), Err(KeyError::TooCostly));
     // Cheap parts: the count cap.
     assert_eq!(argon2_file(MAX_PROTECTED_PARTS, 8, 1), Ok(()));
     assert_eq!(
@@ -1353,10 +1354,7 @@ fn one_file_is_capped_in_protected_parts_and_in_argon2_work() {
         })
     );
     // One part over its own cap is refused as before.
-    assert_eq!(
-        argon2_file(1, max.0 + 1, 1),
-        Err(KeyError::TooCostly)
-    );
+    assert_eq!(argon2_file(1, max.0 + 1, 1), Err(KeyError::TooCostly));
     // Unprotected keys cost nothing.
     assert_eq!(
         check_unlock_cost(&parse_keys(&fixture("alice.sec.asc")).unwrap()),
