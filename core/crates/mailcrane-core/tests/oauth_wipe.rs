@@ -44,6 +44,8 @@ static LOG: Log = Log(UnsafeCell::new([[0; KEEP]; SLOTS]));
 #[allow(clippy::declare_interior_mutable_const)]
 const NONE: AtomicUsize = AtomicUsize::new(0);
 static LENS: [AtomicUsize; SLOTS] = [NONE; SLOTS];
+/// Each freed block's whole size, of which `LENS` bytes are kept.
+static SIZES: [AtomicUsize; SLOTS] = [NONE; SLOTS];
 static NEXT: AtomicUsize = AtomicUsize::new(0);
 thread_local! {
     // Only the thread inside `freed_while` is watched: tests run in
@@ -69,6 +71,7 @@ unsafe impl GlobalAlloc for Spy {
                 let dst = LOG.0.get().cast::<u8>().add(slot * KEEP);
                 std::ptr::copy_nonoverlapping(ptr, dst, n);
                 LENS[slot].store(n, Ordering::SeqCst);
+                SIZES[slot].store(layout.size(), Ordering::SeqCst);
             }
         }
         System.dealloc(ptr, layout)
@@ -82,6 +85,18 @@ static SPY: Spy = Spy;
 /// while it ran. (`realloc` is the default one, which frees through
 /// `dealloc`, so a buffer left behind by a growing string is seen too.)
 fn freed_while<R>(f: impl FnOnce() -> R) -> (R, Vec<Vec<u8>>) {
+    let (out, blocks) = freed_blocks_while(f);
+    (out, blocks.into_iter().map(|b| b.kept).collect())
+}
+
+/// A freed block: its size, and a copy of its first `KEEP` bytes.
+struct Freed {
+    size: usize,
+    kept: Vec<u8>,
+}
+
+/// [`freed_while`], with each block's size.
+fn freed_blocks_while<R>(f: impl FnOnce() -> R) -> (R, Vec<Freed>) {
     let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
     NEXT.store(0, Ordering::SeqCst);
     ARMED.set(true);
@@ -97,7 +112,11 @@ fn freed_while<R>(f: impl FnOnce() -> R) -> (R, Vec<Vec<u8>>) {
         .map(|slot| {
             let n = LENS[slot].load(Ordering::SeqCst);
             // SAFETY: the spy is off, so no `dealloc` writes the log now.
-            unsafe { std::slice::from_raw_parts(log.add(slot * KEEP), n) }.to_vec()
+            let kept = unsafe { std::slice::from_raw_parts(log.add(slot * KEEP), n) }.to_vec();
+            Freed {
+                size: SIZES[slot].load(Ordering::SeqCst),
+                kept,
+            }
         })
         .collect();
     (out, blocks)
@@ -504,4 +523,359 @@ fn a_code_exchange_wipes_the_request_body_it_sent() {
         !freed.iter().any(|b| holds_verifier_for(b, &challenge)),
         "a freed block still holds the verifier"
     );
+}
+
+// #2415: the token endpoint's reply holds the new access token, and on a
+// code exchange or a rotating refresh a new refresh token. The core reads it
+// into one buffer that is wiped when dropped, sized up front so it never
+// grows and leaves a copy behind.
+
+/// Signs in at `endpoint`, returning the new access and refresh tokens:
+/// copies made in `Zeroizing` buffers, so what the spy sees freed is only
+/// what the sign-in itself freed.
+fn signed_in_tokens(
+    endpoint: &Endpoint,
+) -> (zeroize::Zeroizing<String>, zeroize::Zeroizing<String>) {
+    let (request, pending) = begin(&endpoint.provider(), None).expect("begin");
+    let challenge = request
+        .url
+        .query_pairs()
+        .find(|(k, _)| k == "code_challenge")
+        .map(|(_, v)| v.into_owned())
+        .expect("challenge");
+    let code = endpoint
+        .server
+        .authorize(&challenge, "app.mailcrane:/oauth2redirect", "client-1");
+    let redirect = format!(
+        "app.mailcrane:/oauth2redirect?code={code}&state={}",
+        request.state
+    );
+    let tokens =
+        on_this_thread(complete(&pending, &redirect, &endpoint.roots(), T)).expect("tokens");
+    (
+        zeroize::Zeroizing::new(tokens.access_token.clone()),
+        zeroize::Zeroizing::new(tokens.refresh_token.clone().expect("refresh token")),
+    )
+}
+
+/// Whether `block` holds HTTP or TLS framing from its first byte, so is the
+/// connection's, not the core's: the core keeps only the de-framed body,
+/// which never starts with any of these. Out of reach (#2415): hyper's read
+/// buffer (8 KiB, grown to 16 KiB for a big reply) holds the reply from its
+/// status line on; rustls copies each TLS record's plaintext into a block of
+/// its own, which starts with the status line or, for a record that opens
+/// with a chunk, its size line; and rustls' incoming buffer (4 KiB and up)
+/// holds whole records from their header (`17 03 03`, application data),
+/// decrypted in place. The app owns none of them and can't wipe them: they
+/// go, unwiped, when the connection is dropped at the end of the request.
+/// Found by this file's tests on their first run, which listed each freed
+/// block holding a token with its size and first bytes: 8192 and 16384
+/// bytes from `HTTP/1.1 `; 116 to 244 bytes (a record's plaintext) from
+/// `HTTP/1.1 `, 47 to 175 bytes from a chunk-size line; 4096 bytes from
+/// `17 03 03`. The raw replies below are written so that every TLS record
+/// opens with framing: a part never passes a record's 16 KiB, except a
+/// `Content-Length` body that holds no secret past its first record.
+fn connection_buffer(block: &Freed) -> bool {
+    let chunk_size_line = {
+        let digits = block
+            .kept
+            .iter()
+            .take_while(|b| b.is_ascii_hexdigit())
+            .count();
+        digits > 0 && block.kept.get(digits..digits + 2) == Some(b"\r\n".as_slice())
+    };
+    block.kept.starts_with(b"HTTP/1.1 ")
+        || block.kept.starts_with(&[0x17, 0x03, 0x03])
+        || chunk_size_line
+}
+
+/// No freed block of the core's holds `secret`; the failure names each one
+/// that does, with its size and first bytes.
+fn assert_none_holds(freed: &[Freed], secret: &[u8], what: &str) {
+    let found: Vec<String> = freed
+        .iter()
+        .filter(|b| !connection_buffer(b) && holds(&b.kept, secret))
+        .map(|b| {
+            let head = &b.kept[..b.kept.len().min(48)];
+            format!("{} bytes: {:?}", b.size, String::from_utf8_lossy(head))
+        })
+        .collect();
+    assert!(
+        found.is_empty(),
+        "freed blocks still hold the {what}: {found:#?}"
+    );
+}
+
+#[test]
+fn a_code_exchange_wipes_the_reply_it_received() {
+    let endpoint = Endpoint::start();
+    let ((access, refresh), freed) = freed_blocks_while(|| signed_in_tokens(&endpoint));
+    assert!(access.starts_with("access-") && refresh.starts_with("refresh-"));
+    assert_none_holds(&freed, access.as_bytes(), "access token");
+    assert_none_holds(&freed, refresh.as_bytes(), "refresh token");
+}
+
+#[test]
+fn a_rotating_refresh_wipes_the_reply_it_received() {
+    let endpoint = Endpoint::start();
+    endpoint.server.rotate_refresh_tokens();
+    let (_, old) = signed_in(&endpoint);
+    let roots = endpoint.roots();
+    let provider = endpoint.provider();
+    let ((access, refresh), freed) = freed_blocks_while(|| {
+        let tokens = on_this_thread(refresh(&provider, &old, &roots, T)).expect("refreshed");
+        (
+            zeroize::Zeroizing::new(tokens.access_token.clone()),
+            zeroize::Zeroizing::new(tokens.refresh_token.clone().expect("rotated")),
+        )
+    });
+    assert_ne!(*refresh, *old);
+    assert_eq!(
+        endpoint.server.issued_refresh_tokens().last(),
+        Some(&*refresh)
+    );
+    assert_none_holds(&freed, access.as_bytes(), "access token");
+    assert_none_holds(&freed, refresh.as_bytes(), "refresh token");
+}
+
+/// Tokens no other block could hold by chance.
+const RAW_ACCESS: &str = "raw-access-token-2415-0123456789abcdefghijklmnop";
+const RAW_REFRESH: &str = "raw-refresh-token-2415-qrstuvwxyz9876543210";
+
+fn raw_tokens_body() -> String {
+    format!(
+        r#"{{"access_token":"{RAW_ACCESS}","token_type":"Bearer","expires_in":3600,"refresh_token":"{RAW_REFRESH}"}}"#
+    )
+}
+
+/// Refreshes at `endpoint`, which answers with `reply`: the outcome (the
+/// tokens, if any, copied into `Zeroizing` buffers) and the blocks freed.
+fn refreshed_by_raw(
+    endpoint: &Endpoint,
+    reply: mailcrane_testkit::RawReply,
+    timeout: Duration,
+) -> (
+    Result<
+        (
+            zeroize::Zeroizing<String>,
+            Option<zeroize::Zeroizing<String>>,
+        ),
+        OAuthError,
+    >,
+    Vec<Freed>,
+) {
+    endpoint.server.reply_raw(Some(reply));
+    let roots = endpoint.roots();
+    let provider = endpoint.provider();
+    freed_blocks_while(|| {
+        on_this_thread(refresh(&provider, "old-refresh", &roots, timeout)).map(|tokens| {
+            (
+                zeroize::Zeroizing::new(tokens.access_token.clone()),
+                tokens.refresh_token.clone().map(zeroize::Zeroizing::new),
+            )
+        })
+    })
+}
+
+#[test]
+fn a_reply_with_a_length_or_chunked_leaves_no_token() {
+    use mailcrane_testkit::RawReply;
+    let endpoint = Endpoint::start();
+    let body = raw_tokens_body();
+    let bytes = body.as_bytes();
+    let (head, tail) = bytes.split_at(bytes.len() / 2);
+    let one_byte_chunks: Vec<&[u8]> = bytes.chunks(1).collect();
+    for (what, reply) in [
+        ("content-length", RawReply::with_length(200, bytes)),
+        ("one chunk", RawReply::chunked(200, &[bytes])),
+        ("two chunks", RawReply::chunked(200, &[head, tail])),
+        ("1-byte chunks", RawReply::chunked(200, &one_byte_chunks)),
+        (
+            "more sent than its length",
+            RawReply::with_declared_length(200, bytes.len(), &[bytes, b"trailing junk"].concat()),
+        ),
+    ] {
+        let (outcome, freed) = refreshed_by_raw(&endpoint, reply, T);
+        let (access, refresh) = outcome.unwrap_or_else(|e| panic!("{what}: {e:?}"));
+        assert_eq!(access.as_str(), RAW_ACCESS, "{what}");
+        assert_eq!(
+            refresh.as_deref().map(String::as_str),
+            Some(RAW_REFRESH),
+            "{what}"
+        );
+        assert_none_holds(
+            &freed,
+            RAW_ACCESS.as_bytes(),
+            &format!("access token ({what})"),
+        );
+        assert_none_holds(
+            &freed,
+            RAW_REFRESH.as_bytes(),
+            &format!("refresh token ({what})"),
+        );
+    }
+}
+
+/// 32 bytes no other block could hold by chance.
+const MARKER: &str = "marker-2415-ABCDEFGHIJKLMNOPQRS-";
+
+#[test]
+fn a_reply_of_the_limit_is_read_and_one_byte_more_is_refused_and_wiped() {
+    use mailcrane_testkit::RawReply;
+    const LIMIT: usize = 64 * 1024;
+    let endpoint = Endpoint::start();
+    // A token reply padded to exactly the limit.
+    let start = format!(r#"{{"access_token":"{RAW_ACCESS}","token_type":"Bearer","pad":""#);
+    let end = r#""}"#;
+    let pad = "p".repeat(LIMIT - start.len() - end.len());
+    let at_limit = format!("{start}{pad}{end}");
+    assert_eq!(at_limit.len(), LIMIT);
+    let half = at_limit.len() / 2;
+    for (what, reply) in [
+        (
+            "content-length",
+            RawReply::with_length(200, at_limit.as_bytes()),
+        ),
+        (
+            "chunked",
+            RawReply::chunked(
+                200,
+                &[&at_limit.as_bytes()[..half], &at_limit.as_bytes()[half..]],
+            ),
+        ),
+    ] {
+        let (outcome, freed) = refreshed_by_raw(&endpoint, reply, T);
+        let (access, _) = outcome.unwrap_or_else(|e| panic!("{what}: {e:?}"));
+        assert_eq!(access.as_str(), RAW_ACCESS, "{what}");
+        assert_none_holds(
+            &freed,
+            RAW_ACCESS.as_bytes(),
+            &format!("access token ({what})"),
+        );
+    }
+    // One byte over: a marker repeated, never read past the limit, and what
+    // was read of it is wiped. Chunks of at most 16000 bytes, so each comes
+    // in a TLS record of its own (see `connection_buffer`).
+    let over = MARKER.repeat(LIMIT / MARKER.len() + 1);
+    let over = &over.as_bytes()[..LIMIT + 1];
+    for (what, reply) in [
+        (
+            "16000-byte chunks",
+            RawReply::chunked(200, &over.chunks(16000).collect::<Vec<_>>()),
+        ),
+        (
+            "1 KiB chunks",
+            RawReply::chunked(200, &over.chunks(1024).collect::<Vec<_>>()),
+        ),
+        // The header alone is enough to refuse it: nothing is read.
+        (
+            "a length one over",
+            RawReply::with_declared_length(200, LIMIT + 1, &over[..1024]),
+        ),
+        // The header alone is enough to refuse it.
+        (
+            "a far larger length",
+            RawReply::with_declared_length(200, usize::MAX / 2, &over[..1024]),
+        ),
+    ] {
+        let (outcome, freed) = refreshed_by_raw(&endpoint, reply, T);
+        assert!(
+            matches!(outcome, Err(OAuthError::Malformed)),
+            "{what}: {outcome:?}"
+        );
+        assert_none_holds(
+            &freed,
+            MARKER.as_bytes(),
+            &format!("oversize body ({what})"),
+        );
+    }
+}
+
+#[test]
+fn an_error_or_a_body_that_is_not_json_leaves_none_of_it() {
+    use mailcrane_testkit::RawReply;
+    let endpoint = Endpoint::start();
+    let error = format!(r#"{{"error":"invalid_grant","error_description":"{MARKER}"}}"#);
+    let page = format!("<html><body>{MARKER}</body></html>");
+    for (what, reply, expected) in [
+        (
+            "a 400",
+            RawReply::with_length(400, error.as_bytes()),
+            OAuthError::ReauthRequired,
+        ),
+        (
+            "a 503",
+            RawReply::with_length(503, page.as_bytes()),
+            OAuthError::Network,
+        ),
+        (
+            "a 200 page",
+            RawReply::with_length(200, page.as_bytes()),
+            OAuthError::Malformed,
+        ),
+        (
+            "a chunked 200 page",
+            RawReply::chunked(200, &[page.as_bytes()]),
+            OAuthError::Malformed,
+        ),
+        // Two chunks: two frames, which a collecting read would join in a
+        // copy of its own.
+        (
+            "a 400 in two chunks",
+            RawReply::chunked(400, &[&error.as_bytes()[..8], &error.as_bytes()[8..]]),
+            OAuthError::ReauthRequired,
+        ),
+        (
+            "a 200 page in two chunks",
+            RawReply::chunked(200, &[&page.as_bytes()[..6], &page.as_bytes()[6..]]),
+            OAuthError::Malformed,
+        ),
+    ] {
+        let (outcome, freed) = refreshed_by_raw(&endpoint, reply, T);
+        assert_eq!(outcome.err(), Some(expected), "{what}");
+        assert_none_holds(&freed, MARKER.as_bytes(), &format!("body ({what})"));
+    }
+}
+
+#[test]
+fn an_empty_reply_is_read_without_a_panic() {
+    use mailcrane_testkit::RawReply;
+    let endpoint = Endpoint::start();
+    for (what, reply) in [
+        ("204", RawReply::with_length(204, b"")),
+        ("content-length 0", RawReply::with_length(200, b"")),
+        (
+            "a zero-length first chunk",
+            RawReply::chunked(200, &[b"", b"{}"]),
+        ),
+    ] {
+        let (outcome, _) = refreshed_by_raw(&endpoint, reply, T);
+        assert!(
+            matches!(outcome, Err(OAuthError::Malformed)),
+            "{what}: {outcome:?}"
+        );
+    }
+}
+
+#[test]
+fn a_reply_that_stalls_mid_body_leaves_none_of_what_came() {
+    use mailcrane_testkit::RawReply;
+    let endpoint = Endpoint::start();
+    let body = raw_tokens_body();
+    // Cut inside the access token: its first half has arrived.
+    let cut = body.find(RAW_ACCESS).expect("token") + RAW_ACCESS.len() / 2;
+    let came = &RAW_ACCESS[..RAW_ACCESS.len() / 2];
+    for mut reply in [
+        RawReply::with_declared_length(200, body.len(), &body.as_bytes()[..cut]),
+        RawReply::chunked(200, &[&body.as_bytes()[..cut]]),
+    ] {
+        if reply.parts.len() > 1 {
+            // Chunked: the chunk has come, the end never does.
+            reply.parts.pop();
+        }
+        reply.stall = true;
+        let (outcome, freed) = refreshed_by_raw(&endpoint, reply, Duration::from_millis(500));
+        assert!(matches!(outcome, Err(OAuthError::Network)), "{outcome:?}");
+        assert_none_holds(&freed, came.as_bytes(), "first half of the access token");
+    }
 }

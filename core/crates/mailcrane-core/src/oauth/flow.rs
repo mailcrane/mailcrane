@@ -332,15 +332,18 @@ async fn token_request(
 ) -> Result<Tokens, OAuthError> {
     let reply = post_form(&provider.token_endpoint, body, extra_roots, timeout).await?;
     // The body and the parsed reply hold the tokens: both are wiped once the
-    // tokens are taken out (#521).
-    let raw = zeroize::Zeroizing::new(reply.body);
+    // tokens are taken out (#521). The body is wiped when `reply` is dropped
+    // (#2415). serde_json copies a string out of it as it is, unless it has
+    // a JSON escape (`\u00e9`, `\/`), which it first decodes in a scratch
+    // buffer of its own, freed unwiped: tokens are base64url or similar and
+    // have none.
     // RFC 6749 §5.2 errors come as a 4xx with a JSON body. A server error, a
     // rate limit or a body that isn't JSON (an outage or proxy page) says
     // nothing about the grant: try again later, never "refused" (#740 review).
     if reply.status >= 500 || reply.status == 429 {
         return Err(OAuthError::Network);
     }
-    let mut json: Value = match serde_json::from_slice(&raw) {
+    let mut json: Value = match serde_json::from_slice(&reply.body) {
         Ok(json) => json,
         Err(_) if (200..300).contains(&reply.status) => return Err(OAuthError::Malformed),
         Err(_) => return Err(OAuthError::Network),

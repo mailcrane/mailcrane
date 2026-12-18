@@ -2,7 +2,9 @@
 //! for the authorization_code (with PKCE, RFC 7636) and refresh_token
 //! grants. Tests stand in for the browser step with [`FakeTokenEndpoint::authorize`].
 //! It also answers RFC 7009 token revocation at `/revoke`
-//! ([`FakeTokenEndpoint::revoke_url`], #1508).
+//! ([`FakeTokenEndpoint::revoke_url`], #1508). For tests of how a client
+//! reads a reply, it can instead answer with bytes the test wrote
+//! ([`FakeTokenEndpoint::reply_raw`], #2415).
 
 use crate::fault::Hold;
 use crate::loopback::Loopback;
@@ -18,7 +20,61 @@ use std::collections::HashMap;
 use std::convert::Infallible;
 use std::net::SocketAddr;
 use std::sync::{Arc, Mutex, MutexGuard};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::task::JoinHandle;
+
+/// A reply written byte for byte (#2415): the status line, headers and body
+/// as the test wants them, framed with `Content-Length` or chunked, cut short
+/// or held open.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct RawReply {
+    /// Written in turn, each flushed on its own (its own TLS record).
+    pub parts: Vec<Vec<u8>>,
+    /// Keep the connection open after the last part, sending nothing more
+    /// (a server that stalls mid-body).
+    pub stall: bool,
+}
+
+impl RawReply {
+    /// `status` with `body`, framed by a `Content-Length` header.
+    pub fn with_length(status: u16, body: &[u8]) -> Self {
+        Self::with_declared_length(status, body.len(), body)
+    }
+
+    /// `status` with a `Content-Length` of `declared`, whatever `body` holds:
+    /// more than it (a lying header) or less (sent in full but cut short).
+    pub fn with_declared_length(status: u16, declared: usize, body: &[u8]) -> Self {
+        let mut bytes = head(status, &format!("Content-Length: {declared}"));
+        bytes.extend_from_slice(body);
+        Self {
+            parts: vec![bytes],
+            stall: false,
+        }
+    }
+
+    /// `status` with a chunked body (RFC 9112 §7.1): one chunk per entry of
+    /// `chunks`, each written on its own, then the last chunk. An empty
+    /// entry is a zero-length chunk, which ends the body there.
+    pub fn chunked(status: u16, chunks: &[&[u8]]) -> Self {
+        let mut parts = vec![head(status, "Transfer-Encoding: chunked")];
+        for chunk in chunks {
+            let mut part = format!("{:x}\r\n", chunk.len()).into_bytes();
+            part.extend_from_slice(chunk);
+            part.extend_from_slice(b"\r\n");
+            parts.push(part);
+        }
+        parts.push(b"0\r\n\r\n".to_vec());
+        Self {
+            parts,
+            stall: false,
+        }
+    }
+}
+
+fn head(status: u16, framing: &str) -> Vec<u8> {
+    format!("HTTP/1.1 {status} Reply\r\nContent-Type: application/json\r\n{framing}\r\n\r\n")
+        .into_bytes()
+}
 
 #[derive(Default)]
 struct State {
@@ -43,6 +99,8 @@ struct State {
     /// it is answered.
     hold_refresh: Option<Hold>,
     hold_revoke: Option<Hold>,
+    /// Answer every request with these bytes instead (#2415).
+    raw: Option<RawReply>,
 }
 
 impl State {
@@ -78,10 +136,16 @@ impl FakeTokenEndpoint {
                 let config = tls.config.clone();
                 let state = shared.clone();
                 tokio::spawn(async move {
-                    let Ok(stream) = tokio_rustls::TlsAcceptor::from(config).accept(stream).await
+                    let Ok(mut stream) =
+                        tokio_rustls::TlsAcceptor::from(config).accept(stream).await
                     else {
                         return;
                     };
+                    let raw = lock(&state).raw.clone();
+                    if let Some(raw) = raw {
+                        answer_raw(&mut stream, &raw).await;
+                        return;
+                    }
                     let service = service_fn(move |req: Request<hyper::body::Incoming>| {
                         let state = state.clone();
                         async move {
@@ -224,10 +288,58 @@ impl FakeTokenEndpoint {
         lock(&self.state).rotate = false;
     }
 
+    /// Answer every request with `reply`, byte for byte, instead of as a
+    /// token endpoint would; or answer normally again with `None` (#2415).
+    /// The request is read and otherwise ignored.
+    pub fn reply_raw(&self, reply: Option<RawReply>) {
+        lock(&self.state).raw = reply;
+    }
+
     /// The grant types requested so far.
     pub fn grants(&self) -> Vec<String> {
         lock(&self.state).grants.clone()
     }
+}
+
+/// Reads one request (its head, then a body of its `Content-Length`) and
+/// writes `reply`. A stalled reply keeps the connection open until the
+/// server stops.
+async fn answer_raw<S>(stream: &mut S, reply: &RawReply)
+where
+    S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
+{
+    let mut request = Vec::new();
+    let mut buf = [0u8; 4096];
+    let body_len = loop {
+        if let Some(end) = request.windows(4).position(|w| w == b"\r\n\r\n") {
+            let head = String::from_utf8_lossy(&request[..end]).to_ascii_lowercase();
+            let length = head
+                .lines()
+                .find_map(|l| l.strip_prefix("content-length:"))
+                .and_then(|v| v.trim().parse::<usize>().ok())
+                .unwrap_or(0);
+            break end + 4 + length;
+        }
+        match stream.read(&mut buf).await {
+            Ok(0) | Err(_) => return,
+            Ok(n) => request.extend_from_slice(&buf[..n]),
+        }
+    };
+    while request.len() < body_len {
+        match stream.read(&mut buf).await {
+            Ok(0) | Err(_) => return,
+            Ok(n) => request.extend_from_slice(&buf[..n]),
+        }
+    }
+    for part in &reply.parts {
+        if stream.write_all(part).await.is_err() || stream.flush().await.is_err() {
+            return;
+        }
+    }
+    if reply.stall {
+        std::future::pending::<()>().await;
+    }
+    let _ = stream.shutdown().await;
 }
 
 /// The hold this request must wait on, if the test set one: taken (only
