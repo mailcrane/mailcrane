@@ -2,7 +2,6 @@ package app.mailcrane.settings
 
 import android.content.Context
 import android.net.Uri
-import android.provider.DocumentsContract
 import dagger.Binds
 import dagger.Module
 import dagger.hilt.InstallIn
@@ -37,9 +36,6 @@ interface PgpKeyFiles {
         uri: Uri,
         bytes: ByteArray,
     ): Boolean
-
-    /** Removes the document at [uri], made by the "save as" for a key that can no longer be written. Best effort. */
-    suspend fun discard(uri: Uri)
 }
 
 /** Through the content resolver, which needs no storage permission for a picked or created document. */
@@ -85,18 +81,6 @@ class ContentPgpKeyFiles
                     false
                 }
             }
-
-        override suspend fun discard(uri: Uri) {
-            withContext(io) {
-                try {
-                    DocumentsContract.deleteDocument(context.contentResolver, uri)
-                } catch (cancelled: CancellationException) {
-                    throw cancelled
-                } catch (_: Exception) {
-                    // The provider may not allow it; an empty file is left, and the screen has said the key wasn't saved.
-                }
-            }
-        }
     }
 
 @Module

@@ -86,6 +86,9 @@
     <string name="pgp_save_public">Save public key</string>
     <string name="pgp_share_public">Share public key</string>
     <string name="pgp_share_title">Share public key</string>
+    <string name="pgp_share_failed_title">The key wasn\'t shared</string>
+    <string name="pgp_share_failed">No app on this phone could take it. Save it as a file instead.</string>
+    <string name="pgp_share_too_big">This key is too big to share as text. Save it as a file instead.</string>
     <string name="pgp_export_secret">Export secret key</string>
     <string name="pgp_delete">Delete</string>
     <!-- TalkBack: %1$s names the key (its address). -->

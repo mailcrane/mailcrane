@@ -417,15 +417,34 @@ class PgpKeysViewModelTest {
     }
 
     @Test
-    fun aSaveReturningToANewViewModelRemovesTheEmptyFileAndSaysSo() {
-        // The app was closed while the "save as" was open: the export it held is gone.
+    fun aSaveReturningToANewViewModelSaysTheKeyWasntSaved() {
+        // The app was closed while the "save as" was open: the export it held is gone, and the file is left alone.
         val vm = viewModel()
         vm.saveTo(saveUri)
-        assertEquals(listOf(saveUri), files.discarded)
         assertTrue(files.written.isEmpty())
         assertEquals(PgpError(R.string.pgp_save_failed_title, R.string.pgp_save_lost), vm.state.value.error)
+        vm.errorShown()
         vm.saveTo(null)
-        assertEquals(listOf(saveUri), files.discarded)
+        assertNull(vm.state.value.error)
+    }
+
+    @Test
+    fun aKeyTooBigToShareAsTextSaysSaveItInstead() {
+        core.publicExport = "A".repeat(PGP_SHARE_CAP + 1)
+        val vm = viewModel()
+        vm.sharePublic(pgpKey())
+        assertNull(vm.state.value.share)
+        assertEquals(PgpError(R.string.pgp_share_failed_title, R.string.pgp_share_too_big), vm.state.value.error)
+    }
+
+    @Test
+    fun aShareSheetThatWontOpenSaysSo() {
+        val vm = viewModel()
+        vm.sharePublic(pgpKey())
+        val share = requireNotNull(vm.state.value.share)
+        vm.shareFailed(share)
+        assertNull(vm.state.value.share)
+        assertEquals(PgpError(R.string.pgp_share_failed_title, R.string.pgp_share_failed), vm.state.value.error)
     }
 
     @Test

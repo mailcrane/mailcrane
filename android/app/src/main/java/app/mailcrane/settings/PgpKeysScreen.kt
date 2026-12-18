@@ -138,8 +138,13 @@ internal fun PgpKeysScreen(
             Intent(Intent.ACTION_SEND)
                 .setType("text/plain")
                 .putExtra(Intent.EXTRA_TEXT, share.armored)
-        context.startActivity(Intent.createChooser(send, shareTitle))
-        viewModel.shareShown(share)
+        try {
+            context.startActivity(Intent.createChooser(send, shareTitle))
+            viewModel.shareShown(share)
+        } catch (_: RuntimeException) {
+            // No app to share with, or the system refused the intent (TransactionTooLargeException): never a crash.
+            viewModel.shareFailed(share)
+        }
     }
     val unlockTitle = stringResource(R.string.pgp_unlock_title)
     var authSeq by rememberSaveable { mutableLongStateOf(0L) }

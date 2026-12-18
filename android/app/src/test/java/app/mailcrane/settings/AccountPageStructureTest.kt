@@ -100,6 +100,7 @@ class AccountPageStructureTest {
                             readReceipts = { Text("READ-RECEIPTS") },
                             colour = { Text("COLOUR") },
                             trustedImages = { Text("TRUSTED-IMAGES") },
+                            encryption = { Text("ENCRYPTION") },
                         )
                     }
                 }
@@ -122,6 +123,8 @@ class AccountPageStructureTest {
                 "save_sent",
                 "read_receipts",
                 "account_color",
+                PGP_PREFER_ENCRYPT_KEY,
+                PGP_SCREEN_LOCK_KEY,
                 TRUSTED_IMAGES_KEY,
                 "sign_in",
             ),
@@ -134,6 +137,9 @@ class AccountPageStructureTest {
                 "save_sent" to "SENT-COPIES",
                 "read_receipts" to "READ-RECEIPTS",
                 "account_color" to "COLOUR",
+                // #529: both OpenPGP switches are one section, shown only with the crypto flag on.
+                PGP_PREFER_ENCRYPT_KEY to "ENCRYPTION",
+                PGP_SCREEN_LOCK_KEY to "ENCRYPTION",
                 TRUSTED_IMAGES_KEY to "TRUSTED-IMAGES",
                 "sign_in" to "Signs in with a password",
             )

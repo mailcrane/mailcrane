@@ -170,8 +170,11 @@ internal class FakePgpCore : PgpKeysCore {
         return key.fingerprint
     }
 
+    /** What exportPublic returns instead of the small armored stand-in, when set. */
+    var publicExport: String? = null
+
     override suspend fun exportPublic(fingerprint: String): String =
-        "-----BEGIN PGP PUBLIC KEY BLOCK-----\n$fingerprint\n-----END PGP PUBLIC KEY BLOCK-----\n"
+        publicExport ?: "-----BEGIN PGP PUBLIC KEY BLOCK-----\n$fingerprint\n-----END PGP PUBLIC KEY BLOCK-----\n"
 
     override suspend fun exportSecret(
         fingerprint: String,
@@ -270,11 +273,5 @@ internal class FakePgpFiles(
     ): Boolean {
         written += uri to bytes.copyOf()
         return writeOk
-    }
-
-    val discarded = mutableListOf<Uri>()
-
-    override suspend fun discard(uri: Uri) {
-        discarded += uri
     }
 }

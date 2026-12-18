@@ -142,6 +142,9 @@ fun PgpKeysState.myKeys(): List<PgpKeyEntry> =
 fun PgpKeysState.importedPublicKeys(): List<PgpKeyEntry> =
     keys.orEmpty().filter { it.secret == PgpSecretState.NONE && (it.accountId == null || it.accountId == accountId) }
 
+/** The longest armored public key shared as text: well under the binder transaction limit. */
+internal const val PGP_SHARE_CAP = 100_000
+
 /**
  * Creates, imports, exports and deletes OpenPGP keys, and lists the contacts' keys (#529 part a), over #2030's core
  * calls. A picked file is held only while its dialog is open, an export only until it is written, and both are zeroed
@@ -440,13 +443,31 @@ class PgpKeysViewModel
             start(
                 Op(R.string.pgp_export_failed_title, run = {
                     val armored = core.exportPublic(key.fingerprint)
-                    mutableState.update { it.copy(share = PgpShareRequest(armored, ++seq)) }
+                    if (armored.length > PGP_SHARE_CAP) {
+                        // Too big for a share as text (the binder limit): saving it as a file still works.
+                        mutableState.update {
+                            it.copy(error = PgpError(R.string.pgp_share_failed_title, R.string.pgp_share_too_big))
+                        }
+                    } else {
+                        mutableState.update { it.copy(share = PgpShareRequest(armored, ++seq)) }
+                    }
                 }),
             )
         }
 
         fun shareShown(shown: PgpShareRequest) {
             mutableState.update { if (it.share == shown) it.copy(share = null) else it }
+        }
+
+        /** The share sheet couldn't be opened: no app for it, or the system refused the key. */
+        fun shareFailed(shown: PgpShareRequest) {
+            mutableState.update {
+                if (it.share == shown) {
+                    it.copy(share = null, error = PgpError(R.string.pgp_share_failed_title, R.string.pgp_share_failed))
+                } else {
+                    it
+                }
+            }
         }
 
         fun askExportSecret(key: PgpKeyEntry) {
@@ -503,12 +524,12 @@ class PgpKeysViewModel
             val bytes = pendingSave
             if (request == null || bytes == null) {
                 // Nothing to write: the app was closed while the "save as" was open, and the key went with it. The
-                // empty document the picker made is removed, and the screen says the key wasn't saved.
+                // screen says the key wasn't saved.
                 if (uri != null) {
+                    // The document is left as it is: it may be one the user chose to replace, not a new empty one.
                     mutableState.update {
                         it.copy(save = null, error = PgpError(R.string.pgp_save_failed_title, R.string.pgp_save_lost))
                     }
-                    viewModelScope.launch { files.discard(uri) }
                 } else if (request != null) {
                     mutableState.update { if (it.save == request) it.copy(save = null) else it }
                 }
