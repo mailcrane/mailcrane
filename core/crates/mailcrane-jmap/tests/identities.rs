@@ -69,6 +69,127 @@ fn every_field_is_read_filtered_and_capped() {
     assert!(w.reply_to.is_empty() && w.bcc.is_empty() && !w.may_delete);
 }
 
+/// One character of each invisible class (#2486): a variation selector, a tag character, U+17B4,
+/// a Hangul filler, a zero-width space and a bidi control.
+const HIDDEN: [char; 6] = [
+    '\u{fe0f}',
+    '\u{e0041}',
+    '\u{17b4}',
+    '\u{3164}',
+    '\u{200b}',
+    '\u{202e}',
+];
+
+/// The identity `parse_identity_list` reads from `identity`, if any.
+fn one(identity: serde_json::Value) -> Option<mailcrane_jmap::Identity> {
+    let args = json!({"state": "s", "list": [identity]});
+    parse_identity_list(&args)
+        .expect("list")
+        .list
+        .into_iter()
+        .next()
+}
+
+/// #2486: an identity name, and a Reply-To or Bcc name, drop every invisible character from the
+/// shared list and U+2028/2029, wherever they are; visible scripts stay.
+#[test]
+fn a_name_drops_every_invisible_class() {
+    for c in HIDDEN.into_iter().chain(['\u{2028}', '\u{2029}']) {
+        for name in [
+            format!("{c}Ann Example"),
+            format!("Ann{c} Example"),
+            format!("Ann Example{c}"),
+        ] {
+            let i = one(json!({"id": "i1", "name": name, "email": "ann@example.com",
+                "replyTo": [{"name": name, "email": "reply@example.com"}],
+                "bcc": [{"name": name, "email": "bcc@example.com"}]}))
+            .expect("kept");
+            assert_eq!(i.name, "Ann Example", "{name:?}");
+            assert_eq!(
+                i.reply_to[0].name.as_deref(),
+                Some("Ann Example"),
+                "{name:?}"
+            );
+            assert_eq!(i.bcc[0].name.as_deref(), Some("Ann Example"), "{name:?}");
+        }
+    }
+    let visible = "Zoë 山田 שרה e\u{301}";
+    let i = one(json!({"id": "i1", "name": visible, "email": "ann@example.com"})).expect("kept");
+    assert_eq!(i.name, visible);
+}
+
+/// #2486: a text or HTML signature drops every invisible character and keeps its line breaks.
+#[test]
+fn a_signature_drops_invisible_characters_and_keeps_line_breaks() {
+    for c in HIDDEN {
+        let i = one(
+            json!({"id": "i1", "name": "Ann", "email": "ann@example.com",
+            "textSignature": format!("-- \nAnn{c}\n{c}Example{c}"),
+            "htmlSignature": format!("<p>Ann{c}</p>\n<p>{c}Example</p>")}),
+        )
+        .expect("kept");
+        assert_eq!(i.text_signature, "-- \nAnn\nExample", "{c:?}");
+        assert_eq!(i.html_signature, "<p>Ann</p>\n<p>Example</p>", "{c:?}");
+    }
+}
+
+/// #2486: a joiner a word needs (ZWNJ in a Persian word) and an emoji's ZWJ and VS16 stay, in
+/// a name and a signature; between ASCII letters they go.
+#[test]
+fn a_needed_joiner_or_emoji_selector_is_kept() {
+    for text in [
+        "\u{645}\u{6cc}\u{200c}\u{62e}\u{648}\u{627}\u{647}\u{645}",
+        "\u{1F469}\u{200D}\u{1F4BB} Ann \u{2764}\u{FE0F}",
+    ] {
+        let i = one(json!({"id": "i1", "name": text, "email": "ann@example.com",
+            "textSignature": format!("-- \n{text}")}))
+        .expect("kept");
+        assert_eq!(i.name, text);
+        assert_eq!(i.text_signature, format!("-- \n{text}"));
+    }
+    let i = one(
+        json!({"id": "i1", "name": "Rec\u{200d}ei\u{200c}pts\u{fe0f}",
+        "email": "ann@example.com"}),
+    )
+    .expect("kept");
+    assert_eq!(i.name, "Receipts");
+}
+
+/// #2486: an identity whose address holds an invisible character, U+2028/2029, a second `@` or an
+/// `@` lookalike (U+FF20, U+FE6B) is left out, and a Reply-To or Bcc address like that is dropped.
+/// A wildcard identity stays.
+#[test]
+fn an_address_with_a_hidden_character_or_a_second_at_is_refused() {
+    let mut bad: Vec<String> = HIDDEN
+        .into_iter()
+        .chain(['\u{2028}', '\u{2029}'])
+        .map(|c| format!("an{c}n@example.com"))
+        .collect();
+    bad.extend([
+        "ann@x@example.com".to_owned(),
+        "ann\u{ff20}x@example.com".to_owned(),
+        "ann\u{fe6b}x@example.com".to_owned(),
+    ]);
+    for email in &bad {
+        assert_eq!(
+            one(json!({"id": "i1", "name": "Ann", "email": email})),
+            None,
+            "{email:?}"
+        );
+        let i = one(
+            json!({"id": "i1", "name": "Ann", "email": "ann@example.com",
+            "replyTo": [{"email": email}, {"email": "reply@example.com"}],
+            "bcc": [{"email": email}]}),
+        )
+        .expect("the identity's own address is fine");
+        assert_eq!(i.reply_to.len(), 1, "{email:?}");
+        assert_eq!(i.reply_to[0].email, "reply@example.com");
+        assert!(i.bcc.is_empty(), "{email:?}");
+    }
+    let w = one(json!({"id": "i1", "name": "Any", "email": "*@example.com"})).expect("kept");
+    assert_eq!(w.email, "*@example.com");
+}
+
 #[tokio::test]
 async fn the_list_comes_with_its_state() {
     let (server, cfg, auth, session) = setup().await;

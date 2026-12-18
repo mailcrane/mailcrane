@@ -316,14 +316,6 @@ impl<'a> JmapSyncer<'a> {
             return Ok(());
         }
         let since = self.store.jmap_identity_state(self.account)?;
-        // Identities stored before the core cleaned them (#2486) are cleaned in place: an
-        // `Identity/changes` with nothing new would otherwise leave them as they were.
-        if let Some(since) = since.as_deref() {
-            if let Some(change) = recleaned(self.store.jmap_identities(self.account)?) {
-                self.store
-                    .apply_jmap_identities(self.account, &change, since)?;
-            }
-        }
         let update = mailcrane_jmap::refresh_identities(
             &self.session,
             &self.auth,
@@ -339,7 +331,17 @@ impl<'a> JmapSyncer<'a> {
         if changes && since.as_deref() == Some(state.as_str()) {
             return Ok(());
         }
-        let change = identity_change(update);
+        let change = match update {
+            mailcrane_jmap::IdentityUpdate::Full(list) => mailcrane_store::IdentityChange::Full(
+                list.list.into_iter().map(stored_identity).collect(),
+            ),
+            mailcrane_jmap::IdentityUpdate::Changes {
+                changed, destroyed, ..
+            } => mailcrane_store::IdentityChange::Changes {
+                changed: changed.into_iter().map(stored_identity).collect(),
+                destroyed,
+            },
+        };
         // False for an account removed meanwhile: nothing was written.
         self.store
             .apply_jmap_identities(self.account, &change, &state)?;
@@ -2151,60 +2153,13 @@ impl<'a> JmapSyncer<'a> {
     }
 }
 
-/// The store's change for identities the server sent. An identity [`stored_identity`] refuses is
-/// left out of a whole list, and a changed one is removed, so no older stored copy of it stays
-/// usable (#2486).
-fn identity_change(update: mailcrane_jmap::IdentityUpdate) -> mailcrane_store::IdentityChange {
-    match update {
-        mailcrane_jmap::IdentityUpdate::Full(list) => mailcrane_store::IdentityChange::Full(
-            list.list.into_iter().filter_map(stored_identity).collect(),
-        ),
-        mailcrane_jmap::IdentityUpdate::Changes {
-            changed,
-            mut destroyed,
-            ..
-        } => {
-            let mut kept = Vec::with_capacity(changed.len());
-            for i in changed {
-                let id = i.id.clone();
-                match stored_identity(i) {
-                    Some(stored) => kept.push(stored),
-                    None => destroyed.push(id),
-                }
-            }
-            mailcrane_store::IdentityChange::Changes {
-                changed: kept,
-                destroyed,
-            }
-        }
-    }
-}
-
-/// The stored identities that [`clean_identity`] changes, as a change to the store: cleaned, or
-/// removed when it refuses them. `None` when every one is already clean (#2486).
-fn recleaned(
-    stored: Vec<mailcrane_store::StoredIdentity>,
-) -> Option<mailcrane_store::IdentityChange> {
-    let mut changed = Vec::new();
-    let mut destroyed = Vec::new();
-    for s in stored {
-        match clean_identity(s.clone()) {
-            Some(c) if c == s => {}
-            Some(c) => changed.push(c),
-            None => destroyed.push(s.identity_id),
-        }
-    }
-    (!changed.is_empty() || !destroyed.is_empty())
-        .then_some(mailcrane_store::IdentityChange::Changes { changed, destroyed })
-}
-
-/// An identity as the store keeps it, or `None` when [`clean_identity`] refuses it (#2486).
-fn stored_identity(i: mailcrane_jmap::Identity) -> Option<mailcrane_store::StoredIdentity> {
+/// An identity as the store keeps it.
+fn stored_identity(i: mailcrane_jmap::Identity) -> mailcrane_store::StoredIdentity {
     let address = |a: mailcrane_jmap::JmapAddress| mailcrane_store::IdentityAddress {
         name: a.name,
         email: a.email,
     };
-    clean_identity(mailcrane_store::StoredIdentity {
+    mailcrane_store::StoredIdentity {
         identity_id: i.id,
         name: i.name,
         email: i.email,
@@ -2213,57 +2168,7 @@ fn stored_identity(i: mailcrane_jmap::Identity) -> Option<mailcrane_store::Store
         text_signature: i.text_signature,
         html_signature: i.html_signature,
         may_delete: i.may_delete,
-    })
-}
-
-/// An identity cleaned by the core's rules, or `None` when its address hides what it is (#2486).
-/// A JMAP identity enters the core here, and `mailcrane-jmap` only drops control characters and
-/// the bidi controls. The name, and each Reply-To and Bcc name, drop every invisible character
-/// ([`mailcrane_mime::is_invisible`]) and U+2028/2029; the signatures drop every invisible
-/// character and keep their line breaks. Both keep a joiner or selector a word or an emoji needs
-/// ([`crate::folder_admin::joiner_in_word`]). An address with a character
-/// [`crate::hides_in_address`] or a second `@` is refused, as `pgp::keys::account_address`
-/// refuses one (#2487): the identity itself, or just that Reply-To or Bcc address.
-fn clean_identity(i: mailcrane_store::StoredIdentity) -> Option<mailcrane_store::StoredIdentity> {
-    if !crate::visible_address(&i.email) {
-        return None;
     }
-    let address = |a: mailcrane_store::IdentityAddress| {
-        crate::visible_address(&a.email).then(|| mailcrane_store::IdentityAddress {
-            name: a
-                .name
-                .map(|n| without_invisible(&n, true))
-                .filter(|n| !n.trim().is_empty()),
-            email: a.email,
-        })
-    };
-    Some(mailcrane_store::StoredIdentity {
-        name: without_invisible(&i.name, true),
-        reply_to: i.reply_to.into_iter().filter_map(address).collect(),
-        bcc: i.bcc.into_iter().filter_map(address).collect(),
-        text_signature: without_invisible(&i.text_signature, false),
-        html_signature: without_invisible(&i.html_signature, false),
-        ..i
-    })
-}
-
-/// `text` without the characters [`mailcrane_mime::is_invisible`] calls invisible, apart from a
-/// joiner or selector a word or an emoji needs ([`crate::folder_admin::joiner_in_word`]). A
-/// `single_line` text (a name) also drops control characters and U+2028/2029; a signature keeps
-/// its line breaks (#2486).
-fn without_invisible(text: &str, single_line: bool) -> String {
-    let chars: Vec<char> = text.chars().collect();
-    chars
-        .iter()
-        .enumerate()
-        .filter(|&(i, &c)| {
-            let line = c.is_control() || c == '\u{2028}' || c == '\u{2029}';
-            !(single_line && line)
-                && (!mailcrane_mime::is_invisible(c)
-                    || crate::folder_admin::joiner_in_word(&chars, i))
-        })
-        .map(|(_, &c)| c)
-        .collect()
 }
 
 /// The sender's priority from a JMAP email's header values (#264).
@@ -2822,191 +2727,5 @@ mod text_tests {
             text_bodies_with(&ids, first).await.err(),
             Some(JmapError::Http(503))
         );
-    }
-}
-
-#[cfg(test)]
-mod identity_tests {
-    use super::{identity_change, recleaned, stored_identity};
-    use mailcrane_jmap::{Identity, IdentityList, IdentityUpdate, JmapAddress};
-
-    /// One character of each invisible class (#2486): a variation selector, a tag character,
-    /// U+17B4, a Hangul filler, a zero-width space and a bidi control, plus the line and
-    /// paragraph separators.
-    const HIDDEN: [char; 8] = [
-        '\u{fe0f}',
-        '\u{e0041}',
-        '\u{17b4}',
-        '\u{3164}',
-        '\u{200b}',
-        '\u{202e}',
-        '\u{2028}',
-        '\u{2029}',
-    ];
-
-    fn identity(email: &str) -> Identity {
-        Identity {
-            id: "i1".into(),
-            name: "Ann Example".into(),
-            email: email.into(),
-            ..Identity::default()
-        }
-    }
-
-    fn address(name: &str, email: &str) -> JmapAddress {
-        JmapAddress {
-            name: Some(name.into()),
-            email: email.into(),
-        }
-    }
-
-    /// #2486: an identity name drops every invisible character and U+2028/2029, wherever it is.
-    #[test]
-    fn an_identity_name_drops_every_invisible_class() {
-        for c in HIDDEN {
-            for name in [
-                format!("{c}Ann Example"),
-                format!("Ann{c} Example"),
-                format!("Ann Example{c}"),
-            ] {
-                let mut i = identity("ann@example.com");
-                i.name = name.clone();
-                i.reply_to = vec![address(&name, "reply@example.com")];
-                let stored = stored_identity(i).expect("a visible address is kept");
-                assert_eq!(stored.name, "Ann Example", "{:?}", name);
-                assert_eq!(
-                    stored.reply_to[0].name.as_deref(),
-                    Some("Ann Example"),
-                    "{:?}",
-                    name
-                );
-            }
-        }
-        // Visible scripts and a combining accent are kept.
-        let mut i = identity("ann@example.com");
-        i.name = "Zoë 山田 שרה e\u{301}".into();
-        assert_eq!(
-            stored_identity(i).expect("kept").name,
-            "Zoë 山田 שרה e\u{301}"
-        );
-    }
-
-    /// #2486: a signature drops every invisible character but keeps its line breaks.
-    #[test]
-    fn a_signature_drops_invisible_characters_and_keeps_line_breaks() {
-        for c in HIDDEN
-            .into_iter()
-            .filter(|c| !matches!(c, '\u{2028}' | '\u{2029}'))
-        {
-            let mut i = identity("ann@example.com");
-            i.text_signature = format!("-- \nAnn{c}\nExample{c}");
-            i.html_signature = format!("<p>Ann{c}</p>\n<p>{c}Example</p>");
-            let stored = stored_identity(i).expect("kept");
-            assert_eq!(stored.text_signature, "-- \nAnn\nExample", "{c:?}");
-            assert_eq!(stored.html_signature, "<p>Ann</p>\n<p>Example</p>", "{c:?}");
-        }
-    }
-
-    /// #2486 self-review: a joiner a word or an emoji needs stays, in a name and a signature.
-    #[test]
-    fn a_needed_joiner_or_emoji_selector_is_kept() {
-        for text in [
-            "\u{645}\u{6cc}\u{200c}\u{62e}\u{648}\u{627}\u{647}\u{645}",
-            "\u{1F469}\u{200D}\u{1F4BB} Ann \u{2764}\u{FE0F}",
-        ] {
-            let mut i = identity("ann@example.com");
-            i.name = text.into();
-            i.text_signature = format!("-- \n{text}");
-            let stored = stored_identity(i).expect("kept");
-            assert_eq!(stored.name, text);
-            assert_eq!(stored.text_signature, format!("-- \n{text}"));
-        }
-    }
-
-    /// #2486 self-review: identities stored before the core cleaned them are cleaned or removed;
-    /// clean ones give no change.
-    #[test]
-    fn identities_stored_before_are_cleaned_in_place() {
-        let clean = stored_identity(identity("ann@example.com")).expect("kept");
-        assert_eq!(recleaned(vec![clean.clone()]), None);
-        let mut named = clean.clone();
-        named.name = "Ann\u{200b} Example".into();
-        let mut hidden = clean.clone();
-        hidden.identity_id = "i2".into();
-        hidden.email = "an\u{200b}n@example.com".into();
-        assert_eq!(
-            recleaned(vec![clean.clone(), named, hidden]),
-            Some(mailcrane_store::IdentityChange::Changes {
-                changed: vec![clean],
-                destroyed: vec!["i2".to_owned()],
-            })
-        );
-    }
-
-    /// #2486: an identity whose address holds an invisible character, U+2028/2029, a second `@`
-    /// or an `@` lookalike is refused, as `pgp::keys::account_address` refuses such an address
-    /// (#2487); a Reply-To or Bcc address like that is dropped. A wildcard is kept.
-    #[test]
-    fn an_address_with_a_hidden_character_or_a_second_at_is_refused() {
-        let mut bad: Vec<String> = HIDDEN
-            .iter()
-            .map(|c| format!("an{c}n@example.com"))
-            .collect();
-        bad.extend([
-            "ann@x@example.com".to_owned(),
-            "ann\u{ff20}example.com".to_owned(),
-            "ann\u{fe6b}example.com".to_owned(),
-            "ann\u{ff20}x@example.com".to_owned(),
-            "ann\u{fe6b}x@example.com".to_owned(),
-        ]);
-        for email in &bad {
-            assert_eq!(stored_identity(identity(email)), None, "{email:?}");
-            let mut i = identity("ann@example.com");
-            i.reply_to = vec![address("R", email), address("R", "reply@example.com")];
-            i.bcc = vec![address("B", email)];
-            let stored = stored_identity(i).expect("the identity's own address is fine");
-            assert_eq!(stored.reply_to.len(), 1, "{email:?}");
-            assert_eq!(stored.reply_to[0].email, "reply@example.com");
-            assert!(stored.bcc.is_empty(), "{email:?}");
-        }
-        assert_eq!(
-            stored_identity(identity("*@example.com")).map(|s| s.email),
-            Some("*@example.com".to_owned())
-        );
-    }
-
-    /// #2486: a refused identity is left out of a full list, and a changed one that is refused
-    /// is removed rather than left as it was stored.
-    #[test]
-    fn a_refused_identity_is_left_out_or_removed() {
-        let full = identity_change(IdentityUpdate::Full(IdentityList {
-            state: "s1".into(),
-            list: vec![
-                identity("ann@example.com"),
-                identity("an\u{200b}n@example.com"),
-            ],
-        }));
-        match full {
-            mailcrane_store::IdentityChange::Full(list) => {
-                assert_eq!(list.len(), 1);
-                assert_eq!(list[0].email, "ann@example.com");
-            }
-            other => panic!("{other:?}"),
-        }
-        let mut hidden = identity("an\u{200b}n@example.com");
-        hidden.id = "i2".into();
-        let changes = identity_change(IdentityUpdate::Changes {
-            changed: vec![identity("ann@example.com"), hidden],
-            destroyed: vec!["i3".into()],
-            state: "s2".into(),
-        });
-        match changes {
-            mailcrane_store::IdentityChange::Changes { changed, destroyed } => {
-                assert_eq!(changed.len(), 1);
-                assert_eq!(changed[0].identity_id, "i1");
-                assert_eq!(destroyed, vec!["i3".to_owned(), "i2".to_owned()]);
-            }
-            other => panic!("{other:?}"),
-        }
     }
 }

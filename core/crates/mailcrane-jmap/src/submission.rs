@@ -7,6 +7,7 @@
 
 use crate::email::{credential_url, percent_encode, JmapAddress};
 use crate::http::{send, Auth, ClientConfig};
+use crate::invisible::is_invisible;
 use crate::request::{call_using, MethodCall, MethodResponse};
 use crate::session::Session;
 use crate::{JmapError, CAP_CORE, CAP_MAIL};
@@ -139,36 +140,79 @@ fn state_of(v: Option<&Value>) -> String {
         .to_owned()
 }
 
-/// Text with control characters (bidi overrides included) taken out,
-/// capped at `max` characters. Not the whole invisible set: callers must
-/// clean an identity's names, signatures and addresses with the core's rule
-/// (`mailcrane_mime::is_invisible`) before storing or showing them; the core
-/// does it where an identity enters it (#2486).
+/// A single-line name: control characters, everything the shared invisible
+/// list calls invisible ([`is_invisible`]: zero-width characters, bidi
+/// controls, variation selectors, tag characters, blank letters, #2486) and
+/// the line and paragraph separators U+2028/2029 taken out, apart from a
+/// joiner or selector the text needs ([`needed_joiner`]); capped at `max`
+/// characters.
 fn clean_text(v: Option<&Value>, max: usize) -> String {
-    v.and_then(Value::as_str)
+    clean(v, max, true)
+}
+
+/// A signature: line breaks kept, other control characters and everything
+/// [`is_invisible`] lists taken out as for [`clean_text`], capped at
+/// [`MAX_SIGNATURE_CHARS`].
+fn clean_signature(v: Option<&Value>) -> String {
+    clean(v, MAX_SIGNATURE_CHARS, false)
+}
+
+/// [`clean_text`] when `single_line`, else [`clean_signature`].
+fn clean(v: Option<&Value>, max: usize, single_line: bool) -> String {
+    let chars: Vec<char> = v
+        .and_then(Value::as_str)
         .unwrap_or_default()
         .chars()
-        .filter(|c| !c.is_control() && !is_bidi_control(*c))
+        .collect();
+    chars
+        .iter()
+        .enumerate()
+        .filter(|&(i, &c)| {
+            let separator = c == '\u{2028}' || c == '\u{2029}';
+            ((!single_line && c == '\n') || !c.is_control())
+                && !(single_line && separator)
+                && (!is_invisible(c) || needed_joiner(&chars, i))
+        })
+        .map(|(_, &c)| c)
         .take(max)
         .collect()
 }
 
-/// A signature: line breaks kept, other control characters and bidi
-/// overrides taken out, capped at [`MAX_SIGNATURE_CHARS`]. Callers must
-/// still drop the other invisible characters, as for [`clean_text`] (#2486).
-fn clean_signature(v: Option<&Value>) -> String {
-    v.and_then(Value::as_str)
-        .unwrap_or_default()
-        .chars()
-        .filter(|c| (*c == '\n' || !c.is_control()) && !is_bidi_control(*c))
-        .take(MAX_SIGNATURE_CHARS)
-        .collect()
+/// Whether the invisible `chars[i]` is a joiner or selector the text needs
+/// (#2486 self-review): a zero-width non-joiner or joiner (U+200C, U+200D)
+/// between two visible characters that aren't ASCII, as a Persian or Indic
+/// word or an emoji sequence such as 👩‍💻 has it, or an emoji variation
+/// selector (U+FE0E, U+FE0F) right after a visible symbol that isn't ASCII,
+/// as in ❤️. Between ASCII letters, after a letter or at either end they
+/// only hide, so they go. A narrower copy of `mailcrane_mime::is_kept_joiner`
+/// and the core's `joiner_in_word`, which this crate can't use.
+fn needed_joiner(chars: &[char], i: usize) -> bool {
+    let at = |j: Option<usize>| j.and_then(|j| chars.get(j)).copied();
+    let visible = |x: Option<char>| {
+        x.is_some_and(|x| {
+            !x.is_ascii() && !x.is_whitespace() && !x.is_control() && !is_invisible(x)
+        })
+    };
+    let (before, after) = (at(i.checked_sub(1)), at(i.checked_add(1)));
+    match chars.get(i).copied() {
+        Some('\u{200C}' | '\u{200D}') => visible(before) && visible(after),
+        Some('\u{FE0E}' | '\u{FE0F}') => {
+            visible(before) && before.is_some_and(|b| !b.is_alphanumeric())
+        }
+        _ => false,
+    }
 }
 
-/// The Unicode bidi marks, embeddings, overrides and isolates, which can
-/// make a name read differently from what it is.
-fn is_bidi_control(c: char) -> bool {
-    matches!(c, '\u{200E}' | '\u{200F}' | '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}')
+/// An address an identity may give (#2486): fit for the envelope, and with
+/// no character that hides what it is: nothing [`is_invisible`] lists, no
+/// line or paragraph separator (U+2028/2029, already whitespace) and no `@`
+/// lookalike (fullwidth U+FF20, small U+FE6B). The core refuses such an
+/// address for a PGP key the same way (`crate::visible_address` there).
+fn identity_address(a: &str) -> bool {
+    envelope_address(a)
+        && !a
+            .chars()
+            .any(|c| is_invisible(c) || matches!(c, '\u{fe6b}' | '\u{ff20}'))
 }
 
 /// An `EmailAddress[]` (RFC 8621 §4.1.2.3) of an identity: only addresses
@@ -180,7 +224,7 @@ fn identity_addresses(v: Option<&Value>) -> Vec<JmapAddress> {
                 .take(MAX_IDENTITY_ADDRESSES)
                 .filter_map(|x| {
                     let email = x.get("email")?.as_str()?;
-                    if !envelope_address(email) {
+                    if !identity_address(email) {
                         return None;
                     }
                     let name = clean_text(x.get("name"), MAX_NAME_CHARS);
@@ -201,8 +245,8 @@ fn parse_identity(i: &Value) -> Option<Identity> {
     let email = i.get("email")?.as_str()?;
     let wildcard = email
         .strip_prefix("*@")
-        .is_some_and(|d| !d.is_empty() && envelope_address(&format!("x@{d}")));
-    if id.is_empty() || id.len() > 255 || !(wildcard || envelope_address(email)) {
+        .is_some_and(|d| !d.is_empty() && identity_address(&format!("x@{d}")));
+    if id.is_empty() || id.len() > 255 || !(wildcard || identity_address(email)) {
         return None;
     }
     Some(Identity {

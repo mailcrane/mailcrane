@@ -20,6 +20,9 @@ mod org;
 // The bundled Public Suffix List, shared the same way (#1678).
 #[path = "../../mailcrane-mime/src/psl.rs"]
 mod psl;
+// The invisible-character list, shared the same way (#2486).
+#[path = "../../mailcrane-mime/src/invisible.rs"]
+mod invisible;
 pub mod push;
 pub mod request;
 pub mod session;
