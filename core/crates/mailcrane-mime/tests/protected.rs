@@ -803,10 +803,13 @@ Content-Transfer-Encoding: base64\r\n\r\nMA0KAQI=\r\n--b--\r\n"
         );
         assert_eq!(listed_files(wrapped.as_bytes()), ["contract.pdf.p7m"]);
     }
-    // The message's own one, in any case or quoted, and one with no name at all, still go.
+    // The message's own one, in any case or quoted, one with no name at all, and ciphertext
+    // whatever its name (the reader decrypts it as the message), still go.
     for content_type in [
-        "application/pkcs7-mime; smime-type=enveloped-data; name=\"SMIME.P7M\"",
-        "application/pkcs7-mime; smime-type=enveloped-data",
+        "application/pkcs7-mime; smime-type=signed-data; name=\"SMIME.P7M\"",
+        "application/pkcs7-mime; smime-type=signed-data",
+        "application/pkcs7-mime; smime-type=enveloped-data; name=message.p7m",
+        "application/pkcs7-mime; smime-type=authEnveloped-data; name=message.p7m",
     ] {
         let raw = pkcs7_mime(content_type);
         assert_eq!(
@@ -815,6 +818,12 @@ Content-Transfer-Encoding: base64\r\n\r\nMA0KAQI=\r\n--b--\r\n"
             "{content_type}"
         );
     }
+    // A name in RFC 2231 form is decoded before it's compared.
+    let raw = b"From: a@example.org\r\n\
+Content-Type: application/pkcs7-mime; smime-type=signed-data\r\n\
+Content-Disposition: attachment; filename=\"smime.p7m\"; filename*=utf-8''smime.p7m\r\n\
+Content-Transfer-Encoding: base64\r\n\r\nMA0KAQI=\r\n";
+    assert_eq!(protocol_part_ids(raw), [only_attachment(raw)]);
 }
 
 #[test]

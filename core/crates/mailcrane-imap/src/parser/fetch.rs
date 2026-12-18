@@ -421,11 +421,13 @@ fn protocol_parts(items: &[Value], bodies: usize) -> std::ops::Range<usize> {
 /// Whether `part`, a single part's `BODYSTRUCTURE`, is an S/MIME
 /// `application/pkcs7-mime` (or its `x-` form) that is the message's own,
 /// not a file: its `smime-type` is neither `certs-only` nor
-/// `compressed-data` (which the reader can't open yet, RFC 8551 §3.6), and
-/// it has no file name or RFC 8551 §3.2.1's `smime.p7m`, so a lone
-/// `contract.pdf.p7m` the sender named stays a file. That is the CMS the
-/// full parse opens as the whole message when it is the message itself or
-/// the only part of a `multipart/mixed` message (#2443,
+/// `compressed-data` (which the reader can't open yet, RFC 8551 §3.6);
+/// ciphertext (`enveloped-data`, `authEnveloped-data`) whatever its name,
+/// and a `signed-data` one or one with no `smime-type` only when it has no
+/// file name or RFC 8551 §3.2.1's `smime.p7m`, so a lone `contract.pdf.p7m`
+/// the sender named stays a file. That is the CMS the full parse opens as
+/// the whole message when it is the message itself or the only part of a
+/// `multipart/mixed` message (#2443,
 /// `mailcrane_mime::protected::protocol_part_ids`).
 fn opens_as_smime(part: &Value) -> bool {
     let Value::List(items) = part else {
@@ -435,31 +437,89 @@ fn opens_as_smime(part: &Value) -> bool {
     if !is(0, "APPLICATION") || !(is(1, "PKCS7-MIME") || is(1, "X-PKCS7-MIME")) {
         return false;
     }
-    let not_message = matches!(items.get(2), Some(Value::List(pairs))
-    if pairs.as_chunks::<2>().0.iter().any(|kv| {
-        matches!(kv, [Value::Text(k), Value::Text(v)]
-            if k.eq_ignore_ascii_case(b"smime-type")
-                && (v.trim_ascii().eq_ignore_ascii_case(b"certs-only")
-                    || v.trim_ascii().eq_ignore_ascii_case(b"compressed-data")))
-    }));
-    !not_message && smime_p7m_or_unnamed(items, single_disposition(items))
+    let smime_type = match items.get(2) {
+        Some(Value::List(pairs)) => pairs.as_chunks::<2>().0.iter().find_map(|kv| match kv {
+            [Value::Text(k), Value::Text(v)] if k.eq_ignore_ascii_case(b"smime-type") => {
+                Some(v.trim_ascii().to_ascii_lowercase())
+            }
+            _ => None,
+        }),
+        _ => None,
+    };
+    match smime_type.as_deref() {
+        Some(b"certs-only" | b"compressed-data") => false,
+        Some(b"enveloped-data" | b"authenveloped-data") => true,
+        _ => smime_p7m_or_unnamed(items, single_disposition(items)),
+    }
 }
 
 /// Whether a part's file name, as the full parse picks it ([`has_file_name`]),
-/// is missing, empty or `smime.p7m` in any case. A name in RFC 2231 or
-/// RFC 2047 form isn't decoded here and counts as a name of its own.
+/// is missing, empty or `smime.p7m` in any case: each whole parameter
+/// (`filename`, or RFC 2231's `filename*` with its `charset'lang'` prefix
+/// and `%` escapes), and its `filename*0`, `filename*1*`, … pieces joined.
+/// An RFC 2047 encoded word isn't decoded here and counts as a name of its
+/// own.
 fn smime_p7m_or_unnamed(items: &[Value], disposition: Option<&[Value]>) -> bool {
     let limit = MAX_ATTACHMENT_NAME_PARAMS.saturating_add(1);
     let filename = named_params(disposition.and_then(|d| d.get(1)), "filename", limit);
-    let picked = if filename.is_empty() {
-        named_params(items.get(2), "name", limit)
+    let (key, picked) = if filename.is_empty() {
+        ("name", named_params(items.get(2), "name", limit))
     } else {
-        filename
+        ("filename", filename)
     };
-    match picked.as_slice() {
-        [(_, v)] => v.trim_ascii().is_empty() || v.trim_ascii().eq_ignore_ascii_case(b"smime.p7m"),
-        _ => !has_value(&picked),
+    let mut names: Vec<Vec<u8>> = Vec::new();
+    let mut pieces: Vec<u8> = Vec::new();
+    for (k, v) in &picked {
+        match k.get(key.len()..).unwrap_or_default() {
+            "" => names.push(v.clone()),
+            "*" => names.push(percent_decoded(after_language(v))),
+            "*0*" => pieces.extend(percent_decoded(after_language(v))),
+            piece if piece.ends_with('*') => pieces.extend(percent_decoded(v)),
+            _ => pieces.extend_from_slice(v),
+        }
     }
+    names.push(pieces);
+    names.iter().all(|n| {
+        let n = n.trim_ascii();
+        n.is_empty() || n.eq_ignore_ascii_case(b"smime.p7m")
+    })
+}
+
+/// An RFC 2231 §4 extended value without its `charset'language'` prefix.
+fn after_language(value: &[u8]) -> &[u8] {
+    let mut quotes = value.iter().enumerate().filter(|(_, b)| **b == b'\'');
+    match (quotes.next(), quotes.next()) {
+        (Some(_), Some((at, _))) => value.get(at.saturating_add(1)..).unwrap_or_default(),
+        _ => value,
+    }
+}
+
+/// `value` with RFC 2231 §4's `%XX` escapes decoded; a bad escape stays as sent.
+fn percent_decoded(value: &[u8]) -> Vec<u8> {
+    let hex = |b: u8| char::from(b).to_digit(16);
+    let mut out = Vec::with_capacity(value.len());
+    let mut i = 0;
+    while let Some(&b) = value.get(i) {
+        let escaped = (b == b'%')
+            .then(|| {
+                Some((
+                    hex(*value.get(i.saturating_add(1))?)?,
+                    hex(*value.get(i.saturating_add(2))?)?,
+                ))
+            })
+            .flatten();
+        match escaped {
+            Some((hi, lo)) => {
+                out.push(u8::try_from(hi.saturating_mul(16).saturating_add(lo)).unwrap_or(b'%'));
+                i = i.saturating_add(3);
+            }
+            None => {
+                out.push(b);
+                i = i.saturating_add(1);
+            }
+        }
+    }
+    out
 }
 
 /// A single part's disposition (`body-fld-dsp`, RFC 9051 §9,

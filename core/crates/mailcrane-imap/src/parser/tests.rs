@@ -580,8 +580,31 @@ fn structure_leaves_out_a_whole_message_smime_p7m() {
         assert_eq!(plain_names(&wrapped), ["contract.pdf.p7m"], "{lone}");
         assert_eq!(paperclip(&wrapped), Some(true), "{lone}");
     }
-    let upper = "(\"APPLICATION\" \"PKCS7-MIME\" (\"SMIME-TYPE\" \"enveloped-data\") NIL NIL \"BASE64\" 1 NIL (\"ATTACHMENT\" (\"FILENAME\" \"SMIME.P7M\")) NIL)";
-    assert_eq!(paperclip(upper), Some(false));
+    // The message's own one goes in any case, as RFC 2231 gives it (whole,
+    // escaped, or in pieces), and ciphertext goes whatever its name.
+    let signed = |disposition: &str| {
+        format!("(\"APPLICATION\" \"PKCS7-MIME\" (\"SMIME-TYPE\" \"signed-data\") NIL NIL \"BASE64\" 1 NIL (\"ATTACHMENT\" ({disposition})) NIL)")
+    };
+    for disposition in [
+        "\"FILENAME\" \"SMIME.P7M\"",
+        "\"FILENAME\" \"smime.p7m\" \"FILENAME*\" \"utf-8''smime.p7m\"",
+        "\"FILENAME*\" \"utf-8'en'smime%2Ep7m\"",
+        "\"FILENAME*0\" \"smime.\" \"FILENAME*1\" \"p7m\"",
+        "\"FILENAME*0*\" \"utf-8''smime\" \"FILENAME*1*\" \"%2Ep7m\"",
+    ] {
+        assert_eq!(
+            paperclip(&signed(disposition)),
+            Some(false),
+            "{disposition}"
+        );
+    }
+    assert_eq!(
+        paperclip(&signed("\"FILENAME*\" \"utf-8''contract.p7m\"")),
+        Some(true)
+    );
+    let enveloped = "(\"APPLICATION\" \"PKCS7-MIME\" (\"SMIME-TYPE\" \"authEnveloped-data\" \"NAME\" \"message.p7m\") NIL NIL \"BASE64\" 1 NIL (\"ATTACHMENT\" (\"FILENAME\" \"message.p7m\")) NIL)";
+    assert_eq!(paperclip(enveloped), Some(false));
+    assert!(plain_names(enveloped).is_empty());
 }
 
 /// #1681: the paperclip (`has_attachment`) comes from a part's disposition

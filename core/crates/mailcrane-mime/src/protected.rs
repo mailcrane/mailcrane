@@ -405,19 +405,22 @@ fn whole_message_smime(top: &MessagePart<'_>) -> Option<String> {
 }
 
 /// A `pkcs7-mime` part that is the message's own S/MIME, not a file: [`pkcs7_mime`] reads it as
-/// protection (any `smime-type` but `certs-only`), the reader can open it (not `compressed-data`,
-/// RFC 8551 §3.6, which it can't decompress yet), and it has no file name or RFC 8551 §3.2.1's
-/// `smime.p7m`. A lone p7m the sender named, such as a CAdES `contract.pdf.p7m`, is a file to
-/// save (#2443).
+/// protection (any `smime-type` but `certs-only`) and the reader can open it (not
+/// `compressed-data`, RFC 8551 §3.6, which it can't decompress yet). Ciphertext
+/// (`enveloped-data`, `authEnveloped-data`) is the message whatever its name; a `signed-data` one,
+/// or one with no `smime-type`, only when it has no file name or RFC 8551 §3.2.1's `smime.p7m`,
+/// so a lone CAdES `contract.pdf.p7m` the sender named stays a file to save (#2443).
 fn opens_as_smime(part: &MessagePart<'_>) -> bool {
-    is_pkcs7_mime(part)
-        && !matches!(
-            smime_type(part).as_deref(),
-            Some("certs-only" | "compressed-data")
-        )
-        && part.attachment_name().is_none_or(|name| {
+    if !is_pkcs7_mime(part) {
+        return false;
+    }
+    match smime_type(part).as_deref() {
+        Some("certs-only" | "compressed-data") => false,
+        Some("enveloped-data" | "authenveloped-data") => true,
+        _ => part.attachment_name().is_none_or(|name| {
             name.trim().is_empty() || name.trim().eq_ignore_ascii_case("smime.p7m")
-        })
+        }),
+    }
 }
 
 /// The `smime-type` parameter, trimmed and in lower case (RFC 8551 §3.2.2).
