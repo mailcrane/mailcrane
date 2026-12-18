@@ -1616,6 +1616,29 @@ try {
     Set-Content -LiteralPath $fNew -Encoding utf8 -Value @($book, $subUse, $subRes)
     (Get-Item $fNew).LastWriteTimeUtc = $aNow.AddMinutes(-30)
     Check ((Read-SeatLogState $slDir 'dev1').Sub.SubPending -eq '') 'Read-SeatLogState: a sub-agent call followed by its result is not pending'
+    # A busy background transcript beside a stuck one: the stuck one decides (the worst state, not the newest file).
+    Set-Content -LiteralPath $fNew -Encoding utf8 -Value @($book, $subUse)
+    (Get-Item $fNew).LastWriteTimeUtc = $aNow.AddMinutes(-30)
+    $fBusy = Join-Path $subDir 'agent-busy.jsonl'
+    Set-Content -LiteralPath $fBusy -Encoding utf8 -Value @($book, $subUse.Replace('"Bash"', '"Read"'))
+    (Get-Item $fBusy).LastWriteTimeUtc = $aNow.AddMinutes(-1)
+    $wr = (Read-SeatLogState $slDir 'dev1').Sub
+    Check ($wr.SubPending -eq 'Bash' -and [Math]::Abs(($wr.SubModified - $aNow.AddMinutes(-30)).TotalSeconds) -lt 2) "Read-SubAgentState: a busy transcript does not hide a stuck one (got $($wr | ConvertTo-Json -Compress))"
+    Set-Content -LiteralPath $fNew -Encoding utf8 -Value @($book, $subUse, $subRes)
+    (Get-Item $fNew).LastWriteTimeUtc = $aNow.AddMinutes(-30)
+    Set-Content -LiteralPath $fBusy -Encoding utf8 -Value @($book, $subUse.Replace('"Bash"', '"Agent"'))
+    (Get-Item $fBusy).LastWriteTimeUtc = $aNow.AddMinutes(-1)
+    Check ((Read-SeatLogState $slDir 'dev1').Sub.SubPending -notmatch 'Bash') 'Read-SubAgentState: finished and nested-Agent transcripts raise nothing'
+    Remove-Item -LiteralPath $fBusy -Force
+    # An Agent record with an unparsable time keeps the good time from the batch.
+    $badTs = $agentCall.Replace($ts, 'nope').Replace('"t5"', '"t6"')
+    Set-Content -LiteralPath $f1 -Encoding utf8 -Value @($title, $badTs, $agentCall)
+    (Get-Item $f1).LastWriteTimeUtc = $aNow.AddMinutes(-59)
+    Check ($null -ne (Read-SeatLogState $slDir 'dev1').AgentCallAt) 'Read-SeatLogState keeps a parsable Agent call time when a newer record in the batch has none'
+    Set-Content -LiteralPath $f1 -Encoding utf8 -Value @($title, $agentCall)
+    (Get-Item $f1).LastWriteTimeUtc = $aNow.AddMinutes(-59)
+    Set-Content -LiteralPath $fNew -Encoding utf8 -Value @($book, $subUse, '{"type":"user","isSidechain":true,"message":{"content":[')
+    (Get-Item $fNew).LastWriteTimeUtc = $aNow.AddMinutes(-30)
     Set-Content -LiteralPath $fNew -Encoding utf8 -Value @($book, $subUse, '{"type":"user","isSidechain":true,"message":{"content":[')
     (Get-Item $fNew).LastWriteTimeUtc = $aNow.AddMinutes(-30)
     Check ((Read-SeatLogState $slDir 'dev1').Sub.Unreadable) 'Read-SeatLogState: an unparsable sub-agent line is unreadable, not an older pending call'

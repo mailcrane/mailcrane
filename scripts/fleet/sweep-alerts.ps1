@@ -366,6 +366,8 @@ function Get-SeatBlockedRows($Tasks, $Logs, [datetime] $At) {
             if (-not "$($log.Pending)") { continue }
             $sub = $log.Sub
             if (-not $sub) {
+                # Assumes the <session id>/subagents/ layout (checked in Claude Code, 2026-12); a build that wrote sidechain
+                # records only into the main log would show a long healthy sub-agent here as unknown after the cap (#2521).
                 if (-not $log.PSObject.Properties['Sub']) { continue }   # a state without the field (an older caller): today's behaviour
                 $callAt = if ($log.PSObject.Properties['AgentCallAt'] -and $log.AgentCallAt) { $log.AgentCallAt } else { $log.Modified }
                 $callMins = if ($callAt) { ($At - ([datetime]$callAt).ToUniversalTime()).TotalMinutes } else { 0 }
@@ -413,19 +415,16 @@ function Get-InProgressSeatTasks($Data, [string[]] $Running) {
         })
 }
 
-# The newest sub-agent transcript of a session written at or after $Since (#2521): @{ SubModified (UTC); SubPending;
+# The sub-agent transcripts of a session written at or after $Since (#2521): @{ SubModified (UTC); SubPending;
 # Unreadable }, or $null when there is none. Transcripts live in <session id>/subagents/agent-*.jsonl next to the
 # session's <session id>.jsonl; their conversation records carry isSidechain true. Same tail read (512 KB, shared) as
-# the seat's own log. SubPending is the tool calls after the last result, else ''. The newest file decides, and an
-# unreadable one is Unreadable, never skipped for an older file.
-function Read-SubAgentState([string] $SessionDir, $Since) {
-    if (-not $SessionDir -or -not (Test-Path -LiteralPath $SessionDir)) { return $null }
-    $subs = @(Get-ChildItem -LiteralPath $SessionDir -Filter 'agent-*.jsonl' -File -ErrorAction SilentlyContinue |
-            Where-Object { -not $Since -or $_.LastWriteTimeUtc -ge $Since } | Sort-Object LastWriteTimeUtc -Descending)
-    if ($subs.Count -eq 0) { return $null }
-    $f = $subs[0]
+# the seat's own log. SubPending is the tool calls after the last result, else ''. Background agents and forked
+# skills (a code-review) write to the same folder and can't be told from the foreground one, so the WORST file
+# decides, not the newest: among the files that are unreadable or end with a pending non-Agent/Task call, the one
+# quiet longest; with none, the newest file's state. An unreadable file is never skipped for an older one.
+function Read-SubAgentFile($F) {
     try {
-        $stream = [IO.File]::Open($f.FullName, 'Open', 'Read', 'ReadWrite')
+        $stream = [IO.File]::Open($F.FullName, 'Open', 'Read', 'ReadWrite')
         try {
             $take = [int][Math]::Min($stream.Length, 512KB)
             $null = $stream.Seek(-$take, 'End')
@@ -445,7 +444,7 @@ function Read-SubAgentState([string] $SessionDir, $Since) {
         for ($i = $lines.Count - 1; $i -ge 0; $i--) {
             $line = $lines[$i].Trim()
             if (-not ($line.StartsWith('{') -and ($line -match '"type":"(assistant|user)"'))) { continue }
-            try { $rec = $parser.DeserializeObject($line) } catch { return [pscustomobject]@{ SubModified = $f.LastWriteTimeUtc; SubPending = ''; Unreadable = $true } }
+            try { $rec = $parser.DeserializeObject($line) } catch { return [pscustomobject]@{ SubModified = $F.LastWriteTimeUtc; SubPending = ''; Unreadable = $true } }
             if ($rec -isnot [System.Collections.IDictionary] -or "$($rec['type'])" -notin 'assistant', 'user') { continue }
             $found = $true
             if ("$($rec['type'])" -eq 'user') { break }
@@ -454,9 +453,22 @@ function Read-SubAgentState([string] $SessionDir, $Since) {
                 foreach ($c in @($msg['content'])) { if ($c -is [System.Collections.IDictionary] -and "$($c['type'])" -eq 'tool_use') { $tools += "$($c['name'])" } }
             }
         }
-        if (-not $found) { return [pscustomobject]@{ SubModified = $f.LastWriteTimeUtc; SubPending = ''; Unreadable = $true } }
-        return [pscustomobject]@{ SubModified = $f.LastWriteTimeUtc; SubPending = ($tools -join ','); Unreadable = $false }
+        if (-not $found) { return [pscustomobject]@{ SubModified = $F.LastWriteTimeUtc; SubPending = ''; Unreadable = $true } }
+        return [pscustomobject]@{ SubModified = $F.LastWriteTimeUtc; SubPending = ($tools -join ','); Unreadable = $false }
     } catch { return [pscustomobject]@{ SubModified = $null; SubPending = ''; Unreadable = $true } }
+}
+
+function Read-SubAgentState([string] $SessionDir, $Since) {
+    if (-not $SessionDir -or -not (Test-Path -LiteralPath $SessionDir)) { return $null }
+    $subs = @(Get-ChildItem -LiteralPath $SessionDir -Filter 'agent-*.jsonl' -File -ErrorAction SilentlyContinue |
+            Where-Object { -not $Since -or $_.LastWriteTimeUtc -ge $Since } | Sort-Object LastWriteTimeUtc -Descending)
+    if ($subs.Count -eq 0) { return $null }
+    $states = @($subs | Select-Object -First 50 | ForEach-Object { Read-SubAgentFile $_ })
+    $bad = @($states | Where-Object { $_.Unreadable -or @("$($_.SubPending)" -split ',' | Where-Object { $_ -and $_ -notin 'Agent', 'Task' }).Count -gt 0 })
+    if ($bad.Count -eq 0) { return $states[0] }
+    $nullTime = @($bad | Where-Object { -not $_.SubModified })
+    if ($nullTime.Count -gt 0) { return $nullTime[0] }
+    return @($bad | Sort-Object SubModified)[0]
 }
 
 # One seat's newest session log, read cheaply (#1464): @{ Found; Modified (UTC); Pending; Unreadable; Sub }. Sub is Read-SubAgentState's answer when only Agent/Task
@@ -513,7 +525,7 @@ function Read-SeatLogState([string] $Root, [string] $Seat) {
                     foreach ($c in @($msg['content'])) {
                         if ($c -is [System.Collections.IDictionary] -and "$($c['type'])" -eq 'tool_use') {
                             $tools += "$($c['name'])"
-                            if ("$($c['name'])" -in 'Agent', 'Task') { try { $agentSince = ([datetime]::Parse("$($rec['timestamp'])", [Globalization.CultureInfo]::InvariantCulture, 'RoundtripKind')).ToUniversalTime() } catch { $agentSince = $null } }
+                            if ("$($c['name'])" -in 'Agent', 'Task') { try { $agentSince = ([datetime]::Parse("$($rec['timestamp'])", [Globalization.CultureInfo]::InvariantCulture, 'RoundtripKind')).ToUniversalTime() } catch { } }   # an unparsable time keeps the earlier one (the walk goes backwards, so it ends as the oldest)
                         }
                     }
                 }
@@ -523,6 +535,7 @@ function Read-SeatLogState([string] $Root, [string] $Seat) {
             if ($tools.Count -gt 0 -and -not @($tools | Where-Object { $_ -notin 'Agent', 'Task' })) {
                 # The call time is the oldest pending Agent record (the walk goes backwards, so the last one set); an
                 # older sub-agent file from earlier in the session doesn't count.
+                # No parsable time at all: no filter (every transcript counts).
                 $sub = Read-SubAgentState (Join-Path (Join-Path $f.DirectoryName $f.BaseName) 'subagents') $agentSince
             }
             return [pscustomobject]@{ Found = $true; Modified = $f.LastWriteTimeUtc; Pending = ($tools -join ','); Unreadable = $false; Sub = $sub; AgentCallAt = $agentSince }
