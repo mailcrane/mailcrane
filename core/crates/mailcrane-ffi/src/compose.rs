@@ -1035,11 +1035,12 @@ fn choose_scheme_with(
     )
     .map_err(|_| SettingsFailure::Storage)?;
     let mut chosen = SchemeChoice::from(chosen);
-    // Both reasons say the sender has no certificate, which the keystore couldn't confirm.
-    if matches!(
-        chosen.reason,
-        SchemeChoiceReason::NoOwnCertificate | SchemeChoiceReason::NoCommonScheme
-    ) && ops.unreachable.load(Ordering::Relaxed)
+    // Only "no certificate of your own" rests on what the keystore couldn't
+    // confirm. `NoCommonScheme` also has a recipient without a certificate, so
+    // S/MIME couldn't encrypt it whatever the keystore says: its OpenPGP
+    // suggestion stands.
+    if chosen.reason == SchemeChoiceReason::NoOwnCertificate
+        && ops.unreachable.load(Ordering::Relaxed)
     {
         // No suggestion either: OpenPGP could stick on the draft for a sender
         // whose S/MIME key the keystore will find once it answers.

@@ -418,3 +418,28 @@ fn after_one_keystore_failure_no_other_key_is_reported_present() {
     assert!(!ops.has_key(&alias));
     assert!(SendKeys::new(&w.keys).has_key(&alias));
 }
+
+/// Review of #2451: a keystore that can't answer withholds no OpenPGP suggestion for a message
+/// S/MIME couldn't encrypt anyway (a recipient without a certificate).
+#[test]
+fn an_unreachable_keystore_keeps_openpgp_when_a_recipient_has_no_certificate() {
+    let w = world();
+    for keys in [not_installed(), bridge(&w.fake)] {
+        w.fake.fail_with(Some(SmimeKeysError::Failed {
+            reason: "keystore".into(),
+        }));
+        let chosen = choose_scheme_with(
+            &w.db,
+            &keys,
+            w.account.0,
+            ALICE,
+            &["bob@example.org".to_owned()],
+            true,
+            AutocryptRecommendation::Encrypt,
+            NOW,
+        )
+        .unwrap();
+        assert_eq!(chosen.scheme, Some(SecurityScheme::OpenPgp));
+        assert_eq!(chosen.reason, SchemeChoiceReason::NoCommonScheme);
+    }
+}
