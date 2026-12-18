@@ -74,6 +74,7 @@ import app.mailcrane.security.SecureWindowWhileShown
 import app.mailcrane.ui.components.MailcraneTopBar
 import app.mailcrane.ui.message.groupedFingerprint
 import app.mailcrane.ui.message.spokenFingerprint
+import app.mailcrane.ui.theme.outlinedButtonBorder
 import java.util.Locale
 
 internal const val PGP_SCREEN_TAG = "pgp-keys"
@@ -307,6 +308,7 @@ internal fun PgpKeysContent(
                             onClick = actions.pick,
                             enabled = idle,
                             modifier = Modifier.testTag(PGP_IMPORT_TAG),
+                            border = outlinedButtonBorder(enabled = idle),
                         ) { Text(stringResource(R.string.pgp_import)) }
                     }
                     val imported = state.importedPublicKeys()
@@ -536,7 +538,12 @@ private fun UnusableKeys(
             style = MaterialTheme.typography.bodyMedium,
             color = MaterialTheme.colorScheme.onSurfaceVariant,
         )
-        OutlinedButton(onClick = onRemove, enabled = idle, modifier = Modifier.testTag(PGP_REMOVE_UNUSABLE_TAG)) {
+        OutlinedButton(
+            onClick = onRemove,
+            enabled = idle,
+            modifier = Modifier.testTag(PGP_REMOVE_UNUSABLE_TAG),
+            border = outlinedButtonBorder(enabled = idle),
+        ) {
             Text(stringResource(R.string.pgp_unusable_remove))
         }
     }
