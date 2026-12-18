@@ -65,6 +65,7 @@ use crate::compose::{
     build_for_sending, build_protected, prepared, send_prepared_attempt, send_settings,
     BuiltMessage, ComposeDraft, PreparedSend, SendAttempt, SendError, SendOptions,
 };
+use crate::drafts::OwnKeys;
 use crate::secret_at_rest::KeyWrap;
 use crate::secrets::SecretStore;
 
@@ -1030,7 +1031,7 @@ fn refused(e: &mailcrane_imap::ImapError) -> bool {
 /// if it's too late. Both happen or neither does (#1151): on an error the message
 /// is still queued, and will be sent.
 pub fn undo_send(store: &Store, id: OutboxId, now: i64) -> Result<Option<DraftId>, OutboxError> {
-    to_draft(store, None, id, true, now)
+    to_draft(store, OwnKeys::default(), id, true, now)
 }
 
 /// [`undo_send`] that can take back an encrypted message (#527): `kw`
@@ -1042,7 +1043,20 @@ pub fn undo_send_protected(
     id: OutboxId,
     now: i64,
 ) -> Result<Option<DraftId>, OutboxError> {
-    to_draft(store, Some(kw), id, true, now)
+    to_draft(store, OwnKeys::pgp(kw), id, true, now)
+}
+
+/// [`undo_send`] that can take back an encrypted message with the sender's
+/// own keys, OpenPGP's (#527) or S/MIME's (#2433), whichever it was sent
+/// with: its text and files are decrypted from the sender's copy, and an
+/// S/MIME one comes back as a draft still encrypted with S/MIME.
+pub fn undo_send_with_keys(
+    store: &Store,
+    keys: OwnKeys<'_>,
+    id: OutboxId,
+    now: i64,
+) -> Result<Option<DraftId>, OutboxError> {
+    to_draft(store, keys, id, true, now)
 }
 
 /// Turns outbox message `id` into a draft, in one store transaction
@@ -1051,7 +1065,7 @@ pub fn undo_send_protected(
 /// if it had one and no draft holds it now (#1042).
 fn to_draft(
     store: &Store,
-    kw: Option<&dyn KeyWrap>,
+    keys: OwnKeys<'_>,
     id: OutboxId,
     only_if_queued: bool,
     now: i64,
@@ -1071,7 +1085,7 @@ fn to_draft(
                 _ => OutboxError::NotFound,
             })?;
         let fields = if message.encrypted {
-            decrypted_fields(store, kw.ok_or(OutboxError::Locked)?, message)?
+            decrypted_fields(store, keys, message, now)?
         } else {
             fields_with_attachments(message)
         };
@@ -1081,40 +1095,69 @@ fn to_draft(
 
 /// An outbox message's fields with its attachments, taken back out of the
 /// built message (#975). A forward's original attachments are among them.
+/// One signed with S/MIME (#2433) gives back the files it signed, never its
+/// `smime.p7s`.
 fn fields_with_attachments(m: &mailcrane_store::OutboxMessage) -> DraftFields {
+    use mailcrane_mime::protected::{protection, Coverage, Protection};
+    let signed = (m.fields.security.scheme == mailcrane_store::SecurityScheme::Smime)
+        .then(|| protection(&m.raw).ok())
+        .flatten()
+        .and_then(|found| match found {
+            Protection::SmimeSigned(s) if s.coverage == Coverage::Whole => Some(s.signed),
+            _ => None,
+        });
     DraftFields {
-        attachments: crate::drafts::attachments_in(&m.raw),
+        attachments: crate::drafts::attachments_in(signed.as_deref().unwrap_or(&m.raw)),
         ..m.fields.clone()
     }
 }
 
 /// An encrypted outbox message's fields (#527): its text and attachments
-/// decrypted from `raw` with the sender's own key. The rich text isn't
-/// kept, so the draft comes back as its plain text.
+/// decrypted from `raw` with the sender's own key, OpenPGP's or, for one
+/// sent with S/MIME (#2433), S/MIME's; never the other scheme's. The rich
+/// text isn't kept, so the draft comes back as its plain text.
 fn decrypted_fields(
     store: &Store,
-    kw: &dyn KeyWrap,
+    keys: OwnKeys<'_>,
     m: &mailcrane_store::OutboxMessage,
+    now: i64,
 ) -> Result<DraftFields, OutboxError> {
-    // An S/MIME message opens once the reading side has merged (#667): until then it can't be
-    // taken back to a draft, and nothing changes.
-    if m.fields.security.scheme == mailcrane_store::SecurityScheme::Smime {
-        return Err(OutboxError::Locked);
-    }
-    let opened = crate::pgp::open_stored(store, kw, &m.raw, &m.envelope_from)
-        .map_err(|_| OutboxError::Locked)?;
-    let content = opened
-        .and_then(|o| o.content)
-        .filter(|c| c.kind == crate::pgp::ContentKind::Entity)
-        .ok_or(OutboxError::Locked)?;
-    let body = mailcrane_mime::parse_message(&content.bytes)
+    let (body, attachments) = if m.fields.security.scheme == mailcrane_store::SecurityScheme::Smime
+    {
+        // The sender's copy is encrypted to the sender's own certificate too
+        // (`smime::protect`). One that doesn't open is `Locked`, as for
+        // OpenPGP: the message stays queued, unchanged.
+        let opened = crate::drafts::fields_from_smime_copy(
+            store,
+            m.account_id,
+            keys.smime,
+            &m.raw,
+            &m.envelope_from,
+            now,
+        )
         .ok()
-        .and_then(|p| p.text_plain)
-        .unwrap_or_default();
+        .flatten()
+        .filter(|f| f.security.encrypt)
+        .ok_or(OutboxError::Locked)?;
+        (opened.body, opened.attachments)
+    } else {
+        let kw = keys.pgp.ok_or(OutboxError::Locked)?;
+        let opened = crate::pgp::open_stored(store, kw, &m.raw, &m.envelope_from)
+            .map_err(|_| OutboxError::Locked)?;
+        let content = opened
+            .and_then(|o| o.content)
+            .filter(|c| c.kind == crate::pgp::ContentKind::Entity)
+            .ok_or(OutboxError::Locked)?;
+        let body = mailcrane_mime::parse_message(&content.bytes)
+            .ok()
+            .and_then(|p| p.text_plain)
+            .unwrap_or_default();
+        (body, crate::drafts::attachments_in(&content.bytes))
+    };
     Ok(DraftFields {
         body,
         rich_json: None,
-        attachments: crate::drafts::attachments_in(&content.bytes),
+        attachments,
         ..m.fields.clone()
     })
 }
@@ -1246,7 +1289,7 @@ pub fn purge_deleted(store: &Store, now: i64) -> Result<usize, StoreError> {
 /// Both happen or neither does (#1151): on an error the message stays in
 /// the outbox as it was.
 pub fn edit(store: &Store, id: OutboxId, now: i64) -> Result<DraftId, OutboxError> {
-    to_draft(store, None, id, false, now)?.ok_or(OutboxError::NotFound)
+    to_draft(store, OwnKeys::default(), id, false, now)?.ok_or(OutboxError::NotFound)
 }
 
 /// [`edit`] that can take back an encrypted message (#527), decrypting its
@@ -1257,5 +1300,16 @@ pub fn edit_protected(
     id: OutboxId,
     now: i64,
 ) -> Result<DraftId, OutboxError> {
-    to_draft(store, Some(kw), id, false, now)?.ok_or(OutboxError::NotFound)
+    to_draft(store, OwnKeys::pgp(kw), id, false, now)?.ok_or(OutboxError::NotFound)
+}
+
+/// [`edit`] that can take back an encrypted message with the sender's own
+/// keys, OpenPGP's (#527) or S/MIME's (#2433), as [`undo_send_with_keys`].
+pub fn edit_with_keys(
+    store: &Store,
+    keys: OwnKeys<'_>,
+    id: OutboxId,
+    now: i64,
+) -> Result<DraftId, OutboxError> {
+    to_draft(store, keys, id, false, now)?.ok_or(OutboxError::NotFound)
 }

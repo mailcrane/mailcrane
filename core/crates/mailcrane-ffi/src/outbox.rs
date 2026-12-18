@@ -589,13 +589,14 @@ pub fn undo_send(db_path: String, outbox_id: i64) -> Result<UndoSendOutcome, Out
     )
 }
 
-/// [`outbox::undo_send`], decrypting an encrypted message (#527) with the
-/// sender's own key when the key wrap is installed.
+/// [`outbox::undo_send`], decrypting an encrypted message with the sender's
+/// own key: OpenPGP's when the key wrap is installed (#527), S/MIME's with
+/// the installed S/MIME keys (#2433).
 fn undo_core(store: &Store, id: OutboxId) -> Result<Option<mailcrane_store::DraftId>, OutboxError> {
-    match crate::key_wrap::key_wrap() {
-        Ok(kw) => outbox::undo_send_protected(store, kw.as_ref(), id, now()),
-        Err(_) => outbox::undo_send(store, id, now()),
-    }
+    let kw = crate::key_wrap::key_wrap().ok();
+    let smime = crate::smime_keys::installed();
+    let keys = crate::smime_keys::own_keys(kw.as_deref(), &smime);
+    outbox::undo_send_with_keys(store, keys, id, now())
 }
 
 /// Scheduled send (M4-07): validates and queues the draft to go out at
@@ -1088,16 +1089,16 @@ pub fn undo_delete_outbox(db_path: String, outbox_id: i64) -> Result<bool, Outbo
 }
 
 /// Takes a message out of the outbox and makes it a draft again. Returns
-/// the draft id, for the compose screen.
+/// the draft id, for the compose screen. An encrypted one is decrypted with
+/// the sender's own key, OpenPGP's (#527) or S/MIME's (#2433).
 #[uniffi::export]
 pub fn edit_outbox(db_path: String, outbox_id: i64) -> Result<i64, OutboxFailure> {
     let store = open(&db_path)?;
     let id = OutboxId(outbox_id);
-    Ok(match crate::key_wrap::key_wrap() {
-        Ok(kw) => outbox::edit_protected(&store, kw.as_ref(), id, now()),
-        Err(_) => outbox::edit(&store, id, now()),
-    }?
-    .0)
+    let kw = crate::key_wrap::key_wrap().ok();
+    let smime = crate::smime_keys::installed();
+    let keys = crate::smime_keys::own_keys(kw.as_deref(), &smime);
+    Ok(outbox::edit_with_keys(&store, keys, id, now())?.0)
 }
 
 #[uniffi::export]

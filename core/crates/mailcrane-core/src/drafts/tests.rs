@@ -1774,23 +1774,47 @@ async fn a_refused_leftover_does_not_hold_back_the_next_one() {
     );
 }
 
-/// An S/MIME server copy of a draft (#668) is never read as a plain draft: it's `Locked` (as an
-/// OpenPGP one this device can't decrypt) until the reading side opens S/MIME (#667), and it
-/// counts as another device's protected copy. The header may be folded and in any case.
 /// An S/MIME draft copy (the composed fixture, the shape `smime::encrypt_to_self` uploads,
-/// #668) isn't decrypted here (#2433): as on main since #667, it opens as a draft that keeps its
-/// `smime.p7m` attached, never an empty draft that could replace the real one, and never `Locked`.
+/// #668) is opened with the S/MIME keys only (#2433). Without them it's `Locked`, never an empty
+/// draft that could replace the real one, and never tried as OpenPGP. With keys but no
+/// certificate of the account's own that it was encrypted to (another client's draft), it opens
+/// as it did before: a draft that keeps its `smime.p7m` attached.
 #[test]
-fn an_smime_draft_copy_opens_with_its_cms_attached_not_empty() {
+fn an_smime_draft_copy_needs_the_smime_keys_and_another_clients_keeps_its_cms_attached() {
     let store = Store::open_in_memory().expect("store");
+    let account = store
+        .insert_account(&NewAccount {
+            display_name: "Alice".into(),
+            email: "alice@example.org".into(),
+            imap_host: "localhost".into(),
+            imap_port: 993,
+            imap_security: Security::Tls,
+            smtp_host: "localhost".into(),
+            smtp_port: 465,
+            smtp_security: Security::Tls,
+            username: "alice@example.org".into(),
+        })
+        .expect("account");
     let composed = std::fs::read(format!(
         "{}/../../../tests/fixtures/mime/composed-smime-enveloped.eml",
         env!("CARGO_MANIFEST_DIR")
     ))
     .expect("fixture");
     assert!(!is_pgp_encrypted(&composed));
-    let fields = fields_from_copy(&store, None, &composed).expect("opens");
+    assert!(fields_from_copy(&store, OwnKeys::default(), account, &composed, 0).is_none());
+
+    let ops = mailcrane_smime::test_ops::TestKeyOps::new();
+    let validator = mailcrane_smime::test_ops::TestChainValidator::new(Vec::new());
+    let keys = OwnKeys {
+        pgp: None,
+        smime: Some(SmimeAccess {
+            ops: &ops,
+            validator: &validator,
+        }),
+    };
+    let fields = fields_from_copy(&store, keys, account, &composed, 0).expect("opens");
     assert!(fields.body.trim().is_empty());
+    assert!(!fields.security.encrypt);
     let files: Vec<(&str, &str)> = fields
         .attachments
         .iter()

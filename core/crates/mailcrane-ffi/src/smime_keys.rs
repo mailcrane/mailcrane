@@ -528,6 +528,22 @@ pub fn installed() -> Arc<ForeignSmimeKeys> {
     read_from(&SMIME_KEYS)
 }
 
+/// The user's own keys for opening a protected message as a draft, a reply or a forward
+/// (#2433, #2443): the OpenPGP key wrap when one is installed, and the installed S/MIME keys
+/// (`smime`, from [`installed`]) always, so an S/MIME message opens without a key wrap too.
+pub(crate) fn own_keys<'a>(
+    kw: Option<&'a dyn mailcrane_core::secret_at_rest::KeyWrap>,
+    smime: &'a ForeignSmimeKeys,
+) -> mailcrane_core::drafts::OwnKeys<'a> {
+    mailcrane_core::drafts::OwnKeys {
+        pgp: kw,
+        smime: Some(mailcrane_core::drafts::SmimeAccess {
+            ops: smime,
+            validator: smime,
+        }),
+    }
+}
+
 #[cfg(test)]
 pub(crate) mod tests {
     #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]

@@ -21,8 +21,11 @@ use mailcrane_store::{
 };
 
 mod fields;
+mod smime_copy;
 pub(crate) use fields::{attachments_in, text_fields_of_compose};
 pub use fields::{compose_of_fields, fields_of_compose};
+pub(crate) use smime_copy::{fields_from_smime_copy, from_address, open_smime, SmimeOpen};
+pub use smime_copy::{OwnKeys, SmimeAccess};
 
 use crate::actions::backoff_secs;
 use crate::compose::reply::format_entry;
@@ -184,36 +187,33 @@ fn copy_identity(store: &Store, account: AccountId, raw: &[u8]) -> Option<Compos
 
 pub(crate) use crate::sync::is_pgp_encrypted;
 
-/// What an encrypted message decrypts to with the user's own keys, or
-/// `None` when it can't be decrypted (see [`DraftError::Locked`]). It stays
-/// in memory only.
+/// What an OpenPGP-encrypted message decrypts to with the user's own keys,
+/// or `None` when it can't be decrypted (see [`DraftError::Locked`]). It
+/// stays in memory only.
 pub(crate) fn decrypted(store: &Store, kw: &dyn KeyWrap, raw: &[u8]) -> Option<Content> {
-    let from = parse_message(raw)
-        .ok()
-        .and_then(|p| p.from.into_iter().next())
-        .map(|a| a.email)
-        .unwrap_or_default();
-    crate::pgp::open_stored(store, kw, raw, &from)
+    crate::pgp::open_stored(store, kw, raw, &from_address(raw))
         .ok()
         .flatten()
         .and_then(|o| o.content)
 }
 
 /// The compose fields of a message from the server's Drafts folder. An
-/// encrypted one (#527, a draft encrypted to self) is decrypted with `kw`:
-/// its outer headers and its inner text and files, with encryption on, so
-/// it's sent encrypted too. Headers the encrypted entity carries itself
-/// (protected headers, RFC 9788 §2, whose outer Subject is a placeholder
-/// such as `...`) win over the outer ones. `None` when it's encrypted and
-/// can't be decrypted: an empty draft in its place could replace the real
-/// one. The identity is the one its From names ([`copy_identity`]).
+/// encrypted one (#527, a draft encrypted to self) is decrypted with the
+/// user's own keys, OpenPGP's or S/MIME's as the copy is (#2433): its outer
+/// headers and its inner text and files, with encryption on, so it's sent
+/// encrypted too. Headers the encrypted entity carries itself (protected
+/// headers, RFC 9788 §2, whose outer Subject is a placeholder such as
+/// `...`) win over the outer ones. `None` when it's encrypted and can't be
+/// decrypted now: an empty draft in its place could replace the real one.
+/// The identity is the one its From names ([`copy_identity`]).
 fn fields_from_server(
     store: &Store,
-    kw: Option<&dyn KeyWrap>,
+    keys: OwnKeys<'_>,
     account: AccountId,
     raw: &[u8],
+    now: i64,
 ) -> Option<DraftFields> {
-    let mut fields = fields_from_copy(store, kw, raw)?;
+    let mut fields = fields_from_copy(store, keys, account, raw, now)?;
     if let Some(identity) = copy_identity(store, account, raw) {
         fields.identity_id = Some(identity.identity_id);
         fields.identity_email = Some(identity.email);
@@ -221,12 +221,34 @@ fn fields_from_server(
     Some(fields)
 }
 
-fn fields_from_copy(store: &Store, kw: Option<&dyn KeyWrap>, raw: &[u8]) -> Option<DraftFields> {
+fn fields_from_copy(
+    store: &Store,
+    keys: OwnKeys<'_>,
+    account: AccountId,
+    raw: &[u8],
+    now: i64,
+) -> Option<DraftFields> {
+    // S/MIME first, with its own keys only (#2443): `is_pgp_encrypted` stays
+    // OpenPGP's, so neither scheme's copy is tried with the other's keys.
+    match fields_from_smime_copy(store, account, keys.smime, raw, &from_address(raw), now) {
+        Ok(Some(fields)) => return Some(fields),
+        Err(_) => return None,
+        Ok(None) => {}
+    }
     if !is_pgp_encrypted(raw) {
         return Some(fields_of(raw));
     }
-    let content = decrypted(store, kw?, raw)?;
+    let content = decrypted(store, keys.pgp?, raw)?;
     let mut fields = fields_of(raw);
+    apply_content(&mut fields, &content);
+    fields.security.encrypt = true;
+    Some(fields)
+}
+
+/// Puts what a protected copy opened to into `fields`, which hold its outer
+/// headers: for a MIME entity its text, files, and the Subject, To and Cc it
+/// carries itself; for a bare text (inline PGP) that text, with no files.
+fn apply_content(fields: &mut DraftFields, content: &Content) {
     match content.kind {
         ContentKind::Entity => {
             let inner = parse_message(&content.bytes).unwrap_or_default();
@@ -242,22 +264,19 @@ fn fields_from_copy(store: &Store, kw: Option<&dyn KeyWrap>, raw: &[u8]) -> Opti
             fields.body = inner.text_plain.unwrap_or_default();
             fields.attachments = attachments_in(&content.bytes);
         }
-        // Inline PGP: the block is the whole text.
         ContentKind::Text => {
             fields.body = String::from_utf8_lossy(&content.bytes).into_owned();
             fields.attachments = Vec::new();
         }
     }
-    fields.security.encrypt = true;
-    Some(fields)
 }
 
 /// Opens message `message` (from the Drafts folder) as a draft to edit:
 /// the draft already linked to it, or a new one imported from its body. An
 /// encrypted body (#527) gives [`DraftError::Locked`]: it needs
-/// [`open_draft_protected`].
+/// [`open_draft_with_keys`].
 pub fn open_draft(store: &Store, message: MessageId, now: i64) -> Result<DraftId, DraftError> {
-    open_draft_with(store, None, message, now)
+    open_draft_with(store, OwnKeys::default(), message, now)
 }
 
 /// [`open_draft`] that also opens an encrypted draft (#527), decrypted with
@@ -269,12 +288,27 @@ pub fn open_draft_protected(
     message: MessageId,
     now: i64,
 ) -> Result<DraftId, DraftError> {
-    open_draft_with(store, Some(kw), message, now)
+    open_draft_with(store, OwnKeys::pgp(kw), message, now)
+}
+
+/// [`open_draft`] that opens an encrypted draft with the user's own keys,
+/// OpenPGP's (#527) or S/MIME's (#2433), whichever its copy is. An S/MIME
+/// copy encrypted to a certificate this account doesn't have (another
+/// client's draft) opens as it is, with its `smime.p7m` attached; one this
+/// account's key can't open now (no keys given, the keystore lost the key,
+/// the screen lock is needed) is [`DraftError::Locked`].
+pub fn open_draft_with_keys(
+    store: &Store,
+    keys: OwnKeys<'_>,
+    message: MessageId,
+    now: i64,
+) -> Result<DraftId, DraftError> {
+    open_draft_with(store, keys, message, now)
 }
 
 fn open_draft_with(
     store: &Store,
-    kw: Option<&dyn KeyWrap>,
+    keys: OwnKeys<'_>,
     message: MessageId,
     now: i64,
 ) -> Result<DraftId, DraftError> {
@@ -320,12 +354,12 @@ fn open_draft_with(
     // Another device's encrypted copy: the upload left it on the server, as it
     // couldn't decrypt it there (see `upload_one`). It opens as a conflict
     // copy, so its edits aren't hidden behind the local draft.
-    let foreign_copy = other_copy && raw.as_deref().is_some_and(is_pgp_encrypted);
+    let foreign_copy = other_copy && raw.as_deref().is_some_and(crate::sync::is_encrypted);
     if let Some(existing) = existing.filter(|_| !foreign_copy) {
         return Ok(existing.id);
     }
     let raw = raw.ok_or(DraftError::BodyNotDownloaded)?;
-    let fields = fields_from_server(store, kw, account, &raw).ok_or(DraftError::Locked)?;
+    let fields = fields_from_server(store, keys, account, &raw, now).ok_or(DraftError::Locked)?;
     let message_id = match known_id {
         Some(id) if !foreign_copy => id,
         _ => fresh_message_id(store, account)?,
@@ -991,11 +1025,13 @@ async fn upload_one(
     let mut kept = 0;
     for uid in &foreign {
         let raw = session.uid_fetch_body(*uid).await?.unwrap_or_default();
-        // An encrypted copy can't be read here (a background sync has no
-        // screen lock): it stays on the server, where the user opens it from
-        // the Drafts folder as a conflict copy (`open_draft_protected`),
-        // rather than come in as an empty draft.
-        let Some(fields) = fields_from_server(store, None, draft.account_id, &raw) else {
+        // An encrypted copy, OpenPGP or S/MIME, can't be read here (a
+        // background sync has no screen lock): it stays on the server, where
+        // the user opens it from the Drafts folder as a conflict copy
+        // (`open_draft_with_keys`), rather than come in as an empty draft.
+        let Some(fields) =
+            fields_from_server(store, OwnKeys::default(), draft.account_id, &raw, now)
+        else {
             continue;
         };
         let id = new_message_id(

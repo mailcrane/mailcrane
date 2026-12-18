@@ -514,8 +514,9 @@ pub enum ReplyFailure {
 /// compose screen: recipients, subject with `Re:`/`Fwd:`, the quoted or
 /// forwarded text under `quote_header` (a localised line such as "On 24 Nov
 /// 2026, at 10:42, Ana wrote:"), and the thread headers. Reads only the
-/// database. An encrypted message (#527) is decrypted with the installed key
-/// wrap to quote it, and the reply is encrypted by default.
+/// database. An encrypted message is decrypted to quote it, with the
+/// installed key wrap for OpenPGP (#527) or the installed S/MIME keys
+/// (#2443), and the reply is encrypted by default with the same scheme.
 #[uniffi::export]
 pub fn prepare_reply(
     db_path: String,
@@ -530,10 +531,17 @@ pub fn prepare_reply(
         ReplyKind::Forward => core::ReplyKind::Forward,
     };
     let message = mailcrane_store::MessageId(message_id);
-    match crate::key_wrap::key_wrap() {
-        Ok(kw) => core::prepare_reply_protected(&store, kw.as_ref(), message, kind, &quote_header),
-        Err(_) => core::prepare_reply(&store, message, kind, &quote_header),
-    }
+    let kw = crate::key_wrap::key_wrap().ok();
+    let smime = crate::smime_keys::installed();
+    let keys = crate::smime_keys::own_keys(kw.as_deref(), &smime);
+    core::prepare_reply_with_keys(
+        &store,
+        keys,
+        message,
+        kind,
+        &quote_header,
+        crate::actions::now(),
+    )
     .map(ComposeDraft::from)
     .map_err(|e| match e {
         core::ReplyError::NotFound => ReplyFailure::NotFound,

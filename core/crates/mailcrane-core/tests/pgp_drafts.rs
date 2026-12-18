@@ -10,7 +10,8 @@ use std::time::Duration;
 
 use mailcrane_core::compose::{prepare_reply, prepare_reply_protected, ReplyKind};
 use mailcrane_core::drafts::{
-    open_draft, open_draft_protected, save_draft, upload_drafts, DraftError, UploadReport,
+    open_draft, open_draft_protected, open_draft_with_keys, save_draft, upload_drafts, DraftError,
+    OwnKeys, SmimeAccess, UploadReport,
 };
 use mailcrane_core::pgp::{self, open_protected, ContentKind, Secrets};
 use mailcrane_core::secret_at_rest::WrapPolicy;
@@ -19,6 +20,7 @@ use mailcrane_mime::{
     build_parts, parse_message, pgp_encrypted_message, Address, OutgoingAttachment, OutgoingMessage,
 };
 use mailcrane_pgp::SecretKeyMaterial;
+use mailcrane_smime::test_ops::{TestChainValidator, TestKeyOps};
 use mailcrane_store::{
     AccountId, DraftFields, DraftSecurity, Flags, FolderId, FolderRole, MessageId, NewAccount,
     NewMessageHeader, Security, Store,
@@ -357,11 +359,12 @@ async fn an_encrypted_draft_from_the_server_opens_decrypted() {
     assert_eq!(draft.fields.attachments[0].filename, "plan.txt");
 }
 
-/// An S/MIME-encrypted copy in the Drafts folder (another client's, #667) is not an OpenPGP one:
-/// drafts decrypt only OpenPGP, so it opens as it did before S/MIME reading, with its
-/// `smime.p7m` attached, never as `Locked` with an unlock that could never open it.
+/// An S/MIME-encrypted copy in the Drafts folder (another client's, #667) is not an OpenPGP one
+/// (#2433): it opens with the S/MIME keys only. Without them it's `Locked`, as an OpenPGP one
+/// without its key wrap is; with keys that can't decrypt it (no own certificate here), it opens as
+/// it did before S/MIME reading, with its `smime.p7m` attached and not encrypted.
 #[tokio::test]
-async fn an_smime_encrypted_draft_from_the_server_opens_with_its_p7m_attached() {
+async fn an_smime_encrypted_draft_from_the_server_needs_the_smime_keys() {
     let w = world(true).await;
     let path = format!(
         "{}/../../../tests/fixtures/smime/messages/enveloped-cbc.eml",
@@ -369,7 +372,27 @@ async fn an_smime_encrypted_draft_from_the_server_opens_with_its_p7m_attached() 
     );
     let raw = std::fs::read(&path).unwrap_or_else(|e| panic!("{path}: {e}"));
     let message = w.stored(w.folder(Some(FolderRole::Drafts)), 8, &raw);
-    let id = open_draft(&w.store, message, NOW).expect("opens");
+    assert!(matches!(
+        open_draft(&w.store, message, NOW),
+        Err(DraftError::Locked)
+    ));
+    assert!(
+        matches!(
+            open_draft_protected(&w.store, &w.kw, message, NOW),
+            Err(DraftError::Locked)
+        ),
+        "the OpenPGP key wrap never opens S/MIME"
+    );
+    let ops = TestKeyOps::new();
+    let validator = TestChainValidator::new(Vec::new());
+    let keys = OwnKeys {
+        pgp: Some(&w.kw),
+        smime: Some(SmimeAccess {
+            ops: &ops,
+            validator: &validator,
+        }),
+    };
+    let id = open_draft_with_keys(&w.store, keys, message, NOW).expect("opens");
     let draft = w.store.get_draft(id).expect("read").expect("draft");
     assert!(!draft.fields.security.encrypt);
     assert_eq!(draft.fields.attachments.len(), 1);

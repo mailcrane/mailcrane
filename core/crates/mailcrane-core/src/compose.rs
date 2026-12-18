@@ -27,7 +27,9 @@ pub(crate) mod reply;
 pub mod signature;
 
 pub use identity::{default_identity, identity_entries, identity_signature, ComposeIdentity};
-pub use reply::{prepare_reply, prepare_reply_protected, ReplyError, ReplyKind};
+pub use reply::{
+    prepare_reply, prepare_reply_protected, prepare_reply_with_keys, ReplyError, ReplyKind,
+};
 
 /// A message the user is writing. Each recipient entry is one chip or field
 /// value as typed, such as `Ann <ann@example.org>`; an entry may also hold
