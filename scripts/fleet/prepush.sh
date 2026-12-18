@@ -282,6 +282,20 @@ if [ -n "$fleet_tests" ]; then
         "$ps" -NoProfile -ExecutionPolicy Bypass -File "$(cd "$(dirname "$0")" && pwd)/run-fleet-tests.ps1" -CheckTimes -Dir "$root/scripts/fleet" -Shards "${shards:-5}" || failed=1
     fi
 fi
+# The fleet tests that belong to the changed scripts/fleet/*.ps1 or *.sh (#1588, prepush.ps1's twin), within a time budget.
+fleet_scripts=$(printf '%s\n' "$changed" | grep -E '^scripts/fleet/[^/]+\.(ps1|sh)$' | paste -sd, - || true)
+if [ -n "$fleet_scripts" ]; then
+    # run-fleet-tests.ps1 needs powershell.exe, cmd.exe and Windows job objects: with only pwsh (Linux, macOS) the tests
+    # are left to CI, which is a notice, not a refusal.
+    if ! command -v powershell.exe >/dev/null 2>&1; then
+        echo "prepush: no powershell.exe on PATH (the fleet test runner is Windows-only), so CI's fleet job runs the fleet tests of the changed scripts."
+    else
+        # The branch's own copy when it has one (the tests come from its folder too), else this script's.
+        fleet_tests="$root/scripts/fleet/prepush-fleet-tests.ps1"
+        [ -f "$fleet_tests" ] || fleet_tests="$(cd "$(dirname "$0")" && pwd)/prepush-fleet-tests.ps1"
+        powershell.exe -NoProfile -ExecutionPolicy Bypass -File "$fleet_tests" -Dir "$root/scripts/fleet" -Base "$base" -Files "$fleet_scripts" || failed=1
+    fi
+fi
 if [ -z "$kotlin" ] && [ -z "$rust" ]; then
     echo "prepush: no Kotlin or Rust changes against $base"
 fi

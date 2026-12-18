@@ -446,6 +446,27 @@ a step 2") "a blank line in a test's output is kept:`n$($r.Out)"
     $env:GIT_DIR = 'C:\no\such\.git'; $env:GIT_INDEX_FILE = 'C:\no\such\index'; $env:GIT_AUTHOR_DATE = '2020-01-01T00:00:00Z'
     try { $r = Invoke-Runner $d 20 } finally { $env:GIT_DIR = $savedEnv.d; $env:GIT_INDEX_FILE = $savedEnv.i; $env:GIT_AUTHOR_DATE = $savedEnv.a }
     Check ($r.Code -eq 0 -and $r.Out -match 'gitdir=\[\] index=\[\] author=\[2020-01-01T00:00:00Z\]') "a test sees no GIT_DIR or GIT_INDEX_FILE but keeps GIT_AUTHOR_DATE (exit $($r.Code)):`n$($r.Out)"
+
+    # The hook's MAILCRANE_PREPUSH_* variables are removed too; other variables stay.
+    $d = New-Fakes 'hookenv' @{ 'hook.test.ps1' = 'Write-Host "refs=[$env:MAILCRANE_PREPUSH_REFS] hook=[$env:MAILCRANE_PREPUSH_HOOK] force=[$env:MAILCRANE_PREPUSH_FORCE] skip=[$env:MAILCRANE_PREPUSH_SKIP_CLIPPY] other=[$env:MAILCRANE_OTHER_X]"' + "`nexit 0`n" }
+    $hookNames = 'MAILCRANE_PREPUSH_REFS', 'MAILCRANE_PREPUSH_HOOK', 'MAILCRANE_PREPUSH_FORCE', 'MAILCRANE_PREPUSH_SKIP_CLIPPY', 'MAILCRANE_OTHER_X'
+    $savedHook = @{}; foreach ($n in $hookNames) { $savedHook[$n] = [Environment]::GetEnvironmentVariable($n); [Environment]::SetEnvironmentVariable($n, 'set') }
+    try { $r = Invoke-Runner $d 20 } finally { foreach ($n in $hookNames) { [Environment]::SetEnvironmentVariable($n, $savedHook[$n]) } }
+    Check ($r.Code -eq 0 -and $r.Out -match 'refs=\[\] hook=\[\] force=\[\] skip=\[\] other=\[set\]') "a test sees no MAILCRANE_PREPUSH_* variable but keeps others (exit $($r.Code)):`n$($r.Out)"
+
+    # -Only (#1588): just the named tests run, a comma-separated string is split, an unknown name is an error naming
+    # it and nothing runs.
+    $d = New-Fakes 'only' @{
+        'one.test.ps1' = "Write-Host 'ran one'`nexit 0`n"
+        'two.test.ps1' = "Write-Host 'ran two'`nexit 0`n"
+        'three.test.ps1' = "Write-Host 'ran three'`nexit 1`n"
+    }
+    $r = Invoke-Runner $d 20 -Extra @('-Only', 'one.test.ps1,two.test.ps1')
+    Check ($r.Code -eq 0 -and $r.Out -match 'ran one' -and $r.Out -match 'ran two' -and $r.Out -notmatch 'ran three' -and $r.Out -match '2 fleet test scripts passed') "-Only runs just the named tests (exit $($r.Code)):`n$($r.Out)"
+    $r = Invoke-Runner $d 20 -Extra @('-Only', 'three.test.ps1')
+    Check ($r.Code -eq 1 -and $r.Out -match 'ran three' -and $r.Out -match 'failed: three.test.ps1') "-Only: a red selected test fails the run (exit $($r.Code)):`n$($r.Out)"
+    $r = Invoke-Runner $d 20 -Extra @('-Only', 'one.test.ps1,nope.test.ps1')
+    Check ($r.Code -eq 1 -and $r.Out -match '-Only names no test in .*nope\.test\.ps1' -and $r.Out -notmatch 'ran one') "-Only: an unknown name is an error naming it, and nothing runs (exit $($r.Code)):`n$($r.Out)"
 } finally {
     Remove-Item -Recurse -Force -LiteralPath $root -ErrorAction SilentlyContinue
 }
