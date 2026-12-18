@@ -35,6 +35,7 @@ const FIXTURE_CANARY: &str = "canary-6f1c2a9e0d4b7e35";
 const ENCRYPT: DraftSecurity = DraftSecurity {
     sign: false,
     encrypt: true,
+    scheme: mailcrane_store::SecurityScheme::OpenPgp,
 };
 
 fn fixture(name: &str) -> Vec<u8> {

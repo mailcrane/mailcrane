@@ -6,7 +6,9 @@
 //! only in the platform keystore) and [`ChainValidator`] (certificate path validation, the
 //! platform's). It verifies signed-data ([`verify_detached`], [`verify_opaque`]) and decrypts
 //! enveloped-data and authEnveloped-data ([`decrypt`]) (#667); judging the result (trust, the
-//! sender's address, the EFAIL rules) is `mailcrane-core`'s.
+//! sender's address, the EFAIL rules) is `mailcrane-core`'s. It builds the CMS of an outgoing
+//! message ([`build_signed_detached`], [`build_enveloped`], #668), signing only through
+//! [`SmimeKeyOps`].
 //!
 //! Every input is treated as hostile (AGENTS.md §3): sizes are checked before parsing, BER is
 //! normalised to DER under depth and element caps ([`ber::to_der`]), nothing here panics on bad
@@ -22,6 +24,7 @@ pub mod ber;
 mod cert;
 mod chain;
 mod cms;
+mod cms_build;
 mod cms_enveloped;
 mod cms_signed;
 mod digest;
@@ -39,6 +42,11 @@ pub use chain::{ChainStatus, ChainUsage, ChainValidator, Revocation, REVOCATION}
 pub use cms::{
     is_signed_data, parse_content_info, CmsContent, CmsError, CmsIdentifier, EnvelopedSummary,
     RecipientKind, RecipientSummary, SignedSummary, SignerSummary,
+};
+pub use cms_build::{
+    advertises_aes256_gcm, advertises_oaep_sha256, build_enveloped, build_signed_detached,
+    can_encrypt_to, CmsBuildError, ContentCipher, EnvelopeRecipient, SignedCms,
+    MAX_BUILD_CONTENT_BYTES, MAX_BUILD_RECIPIENTS,
 };
 pub use cms_enveloped::{decrypt, DecryptError, Decrypted, OwnKey};
 pub use cms_signed::{

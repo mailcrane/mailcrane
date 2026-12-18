@@ -57,7 +57,7 @@ pub struct DraftFields {
     /// The files attached, in order. In the outbox they're inside the built
     /// message (`raw`) instead, and this is empty.
     pub attachments: Vec<DraftAttachment>,
-    /// Sign or encrypt with OpenPGP when sent (#527).
+    /// Sign or encrypt when sent, with OpenPGP (#527) or S/MIME (#668).
     pub security: DraftSecurity,
     /// The JMAP identity chosen in compose (#1661): its id, or `None` for
     /// the account's own address (and always for IMAP accounts).
@@ -67,12 +67,50 @@ pub struct DraftFields {
     pub identity_email: Option<String>,
 }
 
-/// The OpenPGP choices made in compose (#527), kept with the draft and the
-/// outbox message so Undo and Edit bring them back.
+/// The protection chosen in compose (#527, #668), kept with the draft and
+/// the outbox message so Undo and Edit bring it back.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct DraftSecurity {
     pub sign: bool,
     pub encrypt: bool,
+    /// Which scheme signs and encrypts (#668). The columns `sign` and
+    /// `encrypt` are stored in are named `pgp_sign` and `pgp_encrypt` (0048)
+    /// but mean the same for either scheme.
+    pub scheme: SecurityScheme,
+}
+
+/// The scheme that protects a message (#668), stored as
+/// `security_scheme` (0068): 0 OpenPGP, 1 S/MIME.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Hash)]
+pub enum SecurityScheme {
+    /// OpenPGP (RFC 9580, PGP/MIME RFC 3156): every row before 0068.
+    #[default]
+    OpenPgp,
+    /// S/MIME 4.0 (RFC 8551).
+    Smime,
+}
+
+impl SecurityScheme {
+    /// The `security_scheme` column value.
+    pub(crate) fn to_column(self) -> i64 {
+        match self {
+            SecurityScheme::OpenPgp => 0,
+            SecurityScheme::Smime => 1,
+        }
+    }
+
+    /// The scheme a `security_scheme` value stands for. The column's CHECK
+    /// allows 0 and 1 only; anything else (an `outbox_deleted` row has no
+    /// CHECK) is an error, never read as OpenPGP.
+    pub(crate) fn from_column(value: i64) -> Result<Self, StoreError> {
+        match value {
+            0 => Ok(SecurityScheme::OpenPgp),
+            1 => Ok(SecurityScheme::Smime),
+            _ => Err(StoreError::Corrupt {
+                column: "security_scheme",
+            }),
+        }
+    }
 }
 
 /// A stored draft.
@@ -161,7 +199,8 @@ fn split_lines(text: &str) -> Vec<String> {
 const COLS: &str = "id, account_id, to_list, cc_list, bcc_list, subject, body, in_reply_to, \
     references_list, message_id_header, server_folder_id, server_uid, dirty, attempts, \
     next_attempt_at, version, updated_at, is_conflict, priority, rich_json, forward_of, \
-    pgp_sign, pgp_encrypt, identity_id, identity_email, forward_excluded, request_read_receipt";
+    pgp_sign, pgp_encrypt, identity_id, identity_email, forward_excluded, request_read_receipt, \
+    security_scheme";
 
 fn from_row(r: &Row<'_>) -> Result<Draft, StoreError> {
     let folder: Option<i64> = r.get(10)?;
@@ -192,6 +231,7 @@ fn from_row(r: &Row<'_>) -> Result<Draft, StoreError> {
             security: DraftSecurity {
                 sign: r.get(21)?,
                 encrypt: r.get(22)?,
+                scheme: SecurityScheme::from_column(r.get(27)?)?,
             },
             identity_id: r.get(23)?,
             identity_email: r.get(24)?,
@@ -412,9 +452,9 @@ pub(crate) fn insert_draft(
         "INSERT INTO drafts (account_id, to_list, cc_list, bcc_list, subject, body, \
          in_reply_to, references_list, message_id_header, next_attempt_at, updated_at, \
          priority, rich_json, forward_of, pgp_sign, pgp_encrypt, identity_id, identity_email, \
-         forward_excluded, request_read_receipt) \
+         forward_excluded, request_read_receipt, security_scheme) \
          VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, \
-         ?19)",
+         ?19, ?20)",
         params![
             account.0,
             join_lines(&fields.to),
@@ -434,7 +474,8 @@ pub(crate) fn insert_draft(
             fields.identity_id,
             fields.identity_email,
             excluded_to_column(&fields.forward_excluded),
-            fields.request_read_receipt
+            fields.request_read_receipt,
+            fields.security.scheme.to_column()
         ],
     )?;
     let id = DraftId(tx.last_insert_rowid());
@@ -571,7 +612,7 @@ impl Store {
              next_attempt_at = ?9, version = version + 1, updated_at = ?9, priority = ?10, \
              rich_json = ?11, forward_of = ?12, pgp_sign = ?13, pgp_encrypt = ?14, \
              identity_id = ?15, identity_email = ?16, forward_excluded = ?17, retired_by_op = NULL, \
-             request_read_receipt = ?18 WHERE id = ?1",
+             request_read_receipt = ?18, security_scheme = ?19 WHERE id = ?1",
             params![
                 id.0,
                 join_lines(&fields.to),
@@ -590,7 +631,8 @@ impl Store {
                 fields.identity_id,
                 fields.identity_email,
                 excluded_to_column(&fields.forward_excluded),
-                fields.request_read_receipt
+                fields.request_read_receipt,
+                fields.security.scheme.to_column()
             ],
         )?;
         // The new version's attachments replace the old ones, as many as fit.

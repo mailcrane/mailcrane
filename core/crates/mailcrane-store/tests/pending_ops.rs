@@ -1680,6 +1680,8 @@ fn migration_0039_gives_each_colour_its_copys_session() -> R {
              ALTER TABLE local_colours ADD COLUMN kept_session INTEGER;
              ALTER TABLE messages ADD COLUMN local_kept_session INTEGER;
              ALTER TABLE accounts DROP COLUMN jmap_bearer;
+             ALTER TABLE drafts DROP COLUMN security_scheme;
+             ALTER TABLE outbox DROP COLUMN security_scheme;
              DROP TABLE smime_cert_addresses; DROP TABLE smime_certs;
              PRAGMA user_version = 38;",
         )?;

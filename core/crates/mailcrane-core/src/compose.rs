@@ -70,7 +70,11 @@ pub struct ComposeDraft {
     pub identity: Option<ComposeIdentity>,
 }
 
-/// OpenPGP for a message being written (#527). The default is neither.
+/// The protection scheme of a message: OpenPGP (#527) or S/MIME (#668).
+pub use mailcrane_store::SecurityScheme as Scheme;
+
+/// Signing and encryption for a message being written (#527, #668). The default is neither,
+/// with OpenPGP.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct ComposeSecurity {
     /// Sign it with the sender's own key.
@@ -81,6 +85,9 @@ pub struct ComposeSecurity {
     /// when a recipient has no key: without this, encrypting refuses with
     /// [`SendError::MissingKeys`].
     pub allow_unencrypted: bool,
+    /// Which scheme signs and encrypts it (#668): kept with the draft, chosen by the user or
+    /// by `crate::smime::choose_scheme`.
+    pub scheme: Scheme,
 }
 
 impl ComposeSecurity {
@@ -176,23 +183,25 @@ pub enum SendError {
     /// the user removes them, imports their keys, turns encryption off, or
     /// confirms sending unencrypted ([`ComposeSecurity::allow_unencrypted`]).
     /// Nothing was queued.
-    #[error("no usable OpenPGP key for {} recipient(s)", addresses.len())]
+    #[error("no usable encryption key for {} recipient(s)", addresses.len())]
     MissingKeys {
         /// As the draft gave them, each once.
         addresses: Vec<String>,
     },
     /// Signing or encrypting needs a key of the user's own for the sender's
-    /// address, and none is usable (#527).
-    #[error("no usable OpenPGP key of your own")]
+    /// address, and none is usable (#527): an OpenPGP key or, with S/MIME,
+    /// a certificate whose key the keystore holds (#668).
+    #[error("no usable key of your own")]
     NoOwnKey,
     /// Signing was asked for a From that is an identity alias with no
     /// signing key of its own; the account's key isn't used for it (#1677
     /// decision). Send it unsigned, or from the account's address.
-    #[error("this From address has no OpenPGP signing key of its own")]
+    #[error("this From address has no signing key of its own")]
     NoKeyForAlias,
     /// The user's own key couldn't be unlocked: the screen lock is needed,
-    /// or the stored key can't be read (#527). Nothing was queued.
-    #[error("your OpenPGP key couldn't be unlocked")]
+    /// or the stored key can't be read (#527), or the keystore refused to
+    /// sign with the S/MIME key (#668). Nothing was queued.
+    #[error("your key couldn't be unlocked")]
     KeyUnavailable,
     /// The local database failed.
     #[error("storage failure")]
@@ -634,14 +643,17 @@ pub(crate) struct ProtectedBuild {
 }
 
 /// [`build_for_sending`] with the draft's [`ComposeSecurity`] applied
-/// (#527): the message signed or encrypted with the keys on file, through
-/// `kw` for the user's own secret key. A draft that asks for neither is
-/// built as usual. Encrypting without a key for every recipient refuses
-/// with [`SendError::MissingKeys`], unless the user confirmed sending it
-/// unencrypted: then it is only signed (if asked) or sent plain.
+/// (#527): the message signed or encrypted with the keys on file, in the
+/// draft's [`Scheme`] (#668): OpenPGP through `kw` for the user's own secret
+/// key, S/MIME through `smime` for the keystore's. A draft that asks for
+/// neither is built as usual. Encrypting without a key for every recipient
+/// refuses with [`SendError::MissingKeys`], unless the user confirmed sending
+/// it unencrypted: then it is only signed (if asked) or sent plain. The
+/// scheme is never switched here.
 pub(crate) fn build_protected(
     store: &Store,
     kw: &dyn crate::secret_at_rest::KeyWrap,
+    smime: &dyn crate::smime::SmimeKeyOps,
     draft: &ComposeDraft,
     now: i64,
 ) -> Result<ProtectedBuild, SendError> {
@@ -650,14 +662,22 @@ pub(crate) fn build_protected(
         sign: draft.security.sign,
         encrypt: draft.security.encrypt,
     };
-    let mut protected = crate::pgp::protect(store, kw, draft.account_id, &message, security, now);
-    if draft.security.allow_unencrypted
-        && matches!(protected, Err(crate::pgp::ProtectError::MissingKeys { .. }))
-    {
+    let protect = |security| match draft.security.scheme {
+        Scheme::OpenPgp => {
+            crate::pgp::protect(store, kw, draft.account_id, &message, security, now)
+                .map_err(protect_error)
+        }
+        Scheme::Smime => {
+            crate::smime::protect(store, smime, draft.account_id, &message, security, now)
+                .map_err(smime_protect_error)
+        }
+    };
+    let mut protected = protect(security);
+    if draft.security.allow_unencrypted && matches!(protected, Err(SendError::MissingKeys { .. })) {
         security.encrypt = false;
-        protected = crate::pgp::protect(store, kw, draft.account_id, &message, security, now);
+        protected = protect(security);
     }
-    let Some(protected) = protected.map_err(protect_error)? else {
+    let Some(protected) = protected? else {
         let raw = build_message(&message).map_err(build_error)?;
         return Ok(ProtectedBuild {
             built: BuiltMessage {
@@ -713,6 +733,25 @@ fn protect_error(e: crate::pgp::ProtectError) -> SendError {
         P::Compose(mailcrane_pgp::ComposeError::TooLarge { .. }) => SendError::TooLarge,
         P::Compose(_) => {
             tracing::warn!("OpenPGP protection failed");
+            SendError::Internal
+        }
+    }
+}
+
+fn smime_protect_error(e: crate::smime::SmimeProtectError) -> SendError {
+    use crate::smime::SmimeProtectError as P;
+    match e {
+        P::MissingCertificates { addresses } => SendError::MissingKeys { addresses },
+        P::NoOwnCertificate => SendError::NoOwnKey,
+        P::NoCertificateForAlias => SendError::NoKeyForAlias,
+        P::TooManyRecipients { .. } => SendError::TooManyRecipients,
+        P::TooLarge { .. } => SendError::TooLarge,
+        // No error text in logs: a keystore error says nothing useful and may change.
+        P::KeyOps(_) => SendError::KeyUnavailable,
+        P::Build(e) => build_error(e),
+        P::Store(_) => SendError::Storage,
+        P::Cms(_) => {
+            tracing::warn!("S/MIME protection failed");
             SendError::Internal
         }
     }

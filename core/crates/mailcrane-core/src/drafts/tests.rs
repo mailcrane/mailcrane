@@ -1773,3 +1773,29 @@ async fn a_refused_leftover_does_not_hold_back_the_next_one() {
         1
     );
 }
+
+/// An S/MIME server copy of a draft (#668) is never read as a plain draft: it's `Locked` (as an
+/// OpenPGP one this device can't decrypt) until the reading side opens S/MIME (#667), and it
+/// counts as another device's protected copy. The header may be folded and in any case.
+/// An S/MIME draft copy (the composed fixture, the shape `smime::encrypt_to_self` uploads,
+/// #668) isn't decrypted here (#2433): as on main since #667, it opens as a draft that keeps its
+/// `smime.p7m` attached, never an empty draft that could replace the real one, and never `Locked`.
+#[test]
+fn an_smime_draft_copy_opens_with_its_cms_attached_not_empty() {
+    let store = Store::open_in_memory().expect("store");
+    let composed = std::fs::read(format!(
+        "{}/../../../tests/fixtures/mime/composed-smime-enveloped.eml",
+        env!("CARGO_MANIFEST_DIR")
+    ))
+    .expect("fixture");
+    assert!(!is_pgp_encrypted(&composed));
+    let fields = fields_from_copy(&store, None, &composed).expect("opens");
+    assert!(fields.body.trim().is_empty());
+    let files: Vec<(&str, &str)> = fields
+        .attachments
+        .iter()
+        .map(|a| (a.filename.as_str(), a.mime_type.as_str()))
+        .collect();
+    assert_eq!(files, [("smime.p7m", "application/pkcs7-mime")]);
+    assert!(fields.attachments.iter().all(|a| !a.bytes.is_empty()));
+}

@@ -1,0 +1,20 @@
+Date: Tue, 24 Nov 2026 21:32:00 +0000
+From: =?UTF-8?B?Wm/DqyBFeGFtcGxl?= <zoe@example.org>
+To: bob@example.net
+Subject: =?UTF-8?B?R3LDvMOfZQ==?=
+Message-ID: <abababababababababababababababab@example.org>
+MIME-Version: 1.0
+Content-Type: application/pkcs7-mime; smime-type=enveloped-data;
+ name="smime.p7m"
+Content-Transfer-Encoding: base64
+Content-Disposition: attachment; filename="smime.p7m"
+
+MIIB6wYJKoZIhvcNAQcDoIIB3DCCAdgCAQAxggFTMIIBTwIBADA3MDAxFDASBgNVBAoMC0V4YW1w
+bGUgT3JnMRgwFgYDVQQDDA9FeGFtcGxlIFRlc3QgQ0ECAwoRzjANBgkqhkiG9w0BAQEFAASCAQBo
+w89q6e0hTbJ043gg28w+Lt9fABCKt7EjxJrgHLAgYeSPnsUdCN/vQnhb8IdnY+/t6v7XhzRMq3PO
+9j2OyDV1Ve5KJwIqcAWhSsFoIi7NeG8iWGYSCmLeMqrZnX2rWwJWuqBPhkHP6Bk0Q4FYBr3SycKP
+baVR3h0HPFdJdFxSEBFemogvXbWDrtG5UFmE7zSPnI/HG26Y1btTaFRujHaNhlnYeZ8Uri40ZEtP
+PBf8UyBOLXcdZunEf7QUGUoUN7dwL+tlnVbsMaFt5Tf/FBmvAVj/tXl4MQXItWw+vz+0ctCEp5Oo
+870Bp5ANfQ5D5v0XyMI2S913n6iFZ1qfIIgQMHwGCSqGSIb3DQEHATAdBglghkgBZQMEASoEELVQ
+EId+nA12PpWL6tmY1s6AUNLAU2If14K++kzJmae1K8p74g8t2zRlS67F4o2b8T+7PcjL9ZcoG70Y
+Url2sor0dXGpupjMG3189bIQ3md76DzIFJ7DEQMnBfqXhX42qkdi

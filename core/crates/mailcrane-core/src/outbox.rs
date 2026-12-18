@@ -52,7 +52,7 @@ pub use save_sent::{
 pub(crate) use schedule::retrying;
 pub use schedule::{
     decide_scheduled, decide_scheduled_marking, record_held, reschedule, schedule,
-    schedule_protected, RECORD_PAUSES,
+    schedule_protected, schedule_protected_with, RECORD_PAUSES,
 };
 
 use mailcrane_imap::{SearchAnswer, Session};
@@ -181,6 +181,10 @@ pub fn enqueue_from_draft(
 /// header), and Edit and Undo decrypt the message, which is encrypted to
 /// the sender too. Each Bcc recipient gets a copy of their own, encrypted to
 /// them and the sender only, sent with the message and taken back with it.
+///
+/// An S/MIME draft (#668) gets no key of its own here: it is refused with
+/// [`SendError::NoOwnKey`] when it signs or encrypts. [`enqueue_protected_with`]
+/// takes the platform keystore's key ops.
 pub fn enqueue_protected(
     store: &Store,
     kw: &dyn KeyWrap,
@@ -189,7 +193,30 @@ pub fn enqueue_protected(
     not_before: i64,
     now: i64,
 ) -> Result<OutboxId, SendError> {
-    let protected = build_protected(store, kw, draft, now)?;
+    enqueue_protected_with(
+        store,
+        kw,
+        &crate::smime::NoSmimeKeys,
+        draft,
+        from,
+        not_before,
+        now,
+    )
+}
+
+/// [`enqueue_protected`] with `smime`, the keystore's key operations, for a
+/// draft whose scheme is S/MIME (#668): it signs with the user's own key and
+/// checks that the key encrypted to as the sender is there.
+pub fn enqueue_protected_with(
+    store: &Store,
+    kw: &dyn KeyWrap,
+    smime: &dyn crate::smime::SmimeKeyOps,
+    draft: &ComposeDraft,
+    from: Option<DraftId>,
+    not_before: i64,
+    now: i64,
+) -> Result<OutboxId, SendError> {
+    let protected = build_protected(store, kw, smime, draft, now)?;
     insert(
         store,
         draft,
@@ -1069,6 +1096,11 @@ fn decrypted_fields(
     kw: &dyn KeyWrap,
     m: &mailcrane_store::OutboxMessage,
 ) -> Result<DraftFields, OutboxError> {
+    // An S/MIME message opens once the reading side has merged (#667): until then it can't be
+    // taken back to a draft, and nothing changes.
+    if m.fields.security.scheme == mailcrane_store::SecurityScheme::Smime {
+        return Err(OutboxError::Locked);
+    }
     let opened = crate::pgp::open_stored(store, kw, &m.raw, &m.envelope_from)
         .map_err(|_| OutboxError::Locked)?;
     let content = opened
