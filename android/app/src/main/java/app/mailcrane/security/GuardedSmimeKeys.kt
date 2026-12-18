@@ -69,18 +69,10 @@ class GuardedSmimeKeys(
     override fun aliases(): List<String> = guard(KEYSTORE) { keys.aliases().filter { it.startsWith(ALIAS_PREFIX) } }
 
     /**
-     * Whether an entry is stored under [alias], usable or not. A lookup that fails counts as one stored: the core
-     * imports a `.p12`'s key only when this is false, and must never replace a key it couldn't see (#666 review). On
-     * the main thread it's false without touching the Keystore; the import that follows fails there anyway.
+     * Whether an entry is stored under [alias], usable or not. A lookup that fails throws, never answers false: the
+     * core imports a `.p12`'s key only on false, and must never replace a key it couldn't see (#666 review).
      */
-    override fun hasKey(alias: String): Boolean {
-        if (isMainThread()) return false
-        return try {
-            guard(KEYSTORE) { keys.contains(alias) }
-        } catch (e: SmimeKeysException) {
-            true
-        }
-    }
+    override fun hasKey(alias: String): Boolean = guard(KEYSTORE) { keys.contains(alias) }
 
     override fun hardwareBacked(alias: String): Boolean =
         try {

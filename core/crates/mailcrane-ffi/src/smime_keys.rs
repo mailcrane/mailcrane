@@ -21,9 +21,9 @@
 //!
 //! As `key_wrap`: the content key `decrypt_key_transport` returns is moved into [`Zeroizing`] at
 //! once. The PKCS #8 bytes passed to `import_private_key` are copied once into the `Vec<u8>`
-//! UniFFI serialises; that copy is zeroed here after the call, but UniFFI's own transit buffer and
-//! the Kotlin `ByteArray` are not the core's to zero (`KeystoreSmimeKeys` zeroes its array in
-//! `finally`). The key crosses process memory only at import; sign and decrypt use it by alias.
+//! handed to UniFFI, which takes it by value and frees it, and its own transit buffer, without
+//! zeroing: neither is the core's to wipe (the caller's bytes are, and `import_pkcs12` wipes
+//! them). The Kotlin `ByteArray` is zeroed by `GuardedSmimeKeys` in `finally`. The key crosses process memory only at import; sign and decrypt use it by alias.
 
 use std::fmt;
 use std::sync::{Arc, RwLock};
@@ -32,7 +32,7 @@ use mailcrane_smime::{
     ChainStatus, ChainUsage, ChainValidator, KeyAlgorithm, KeyOpsError, KeyTransport,
     SignatureAlgorithm, SmimeKeyOps, SmimeKeyStore,
 };
-use zeroize::{Zeroize, Zeroizing};
+use zeroize::Zeroizing;
 
 /// What every S/MIME keystore alias starts with (`mailcrane_core::smime::key_alias`).
 const ALIAS_PREFIX: &str = "mailcrane-smime-";
@@ -269,8 +269,9 @@ pub trait PlatformSmimeKeys: Send + Sync {
     /// The aliases stored that start with `mailcrane-smime-`, and no other name.
     fn aliases(&self) -> Result<Vec<String>, SmimeKeysError>;
 
-    /// Whether a private key is stored under `alias`. A lookup that fails is `false`.
-    fn has_key(&self, alias: String) -> bool;
+    /// Whether an entry is stored under `alias`, usable or not. A lookup that fails is an error,
+    /// never `false`: the core imports a key only when this is `Ok(false)`.
+    fn has_key(&self, alias: String) -> Result<bool, SmimeKeysError>;
 
     /// Whether the key under `alias` is inside secure hardware (`KeyInfo.isInsideSecureHardware`).
     /// A missing key or a failed lookup is `false`.
@@ -404,7 +405,7 @@ impl SmimeKeyOps for ForeignSmimeKeys {
     }
 
     fn has_key(&self, alias: &str) -> bool {
-        self.0.as_ref().is_some_and(|p| p.has_key(alias.to_owned()))
+        self.key_present(alias).unwrap_or(false)
     }
 }
 
@@ -416,17 +417,21 @@ impl SmimeKeyStore for ForeignSmimeKeys {
         pkcs8: &[u8],
         chain: &[Vec<u8>],
     ) -> Result<(), KeyOpsError> {
-        let platform = self.platform()?;
-        let mut copy = pkcs8.to_vec();
-        let result = platform.import_private_key(
-            alias.to_owned(),
-            algorithm.into(),
-            // UniFFI lowers the vector into its own buffer; ours is zeroed below.
-            copy.clone(),
-            chain.to_vec(),
-        );
-        copy.zeroize();
-        result.map_err(|e| mapped("import_private_key", e))
+        self.platform()?
+            .import_private_key(
+                alias.to_owned(),
+                algorithm.into(),
+                // The one copy the core makes; UniFFI takes it and frees it unwiped (module doc).
+                pkcs8.to_vec(),
+                chain.to_vec(),
+            )
+            .map_err(|e| mapped("import_private_key", e))
+    }
+
+    fn key_present(&self, alias: &str) -> Result<bool, KeyOpsError> {
+        self.platform()?
+            .has_key(alias.to_owned())
+            .map_err(|e| mapped("has_key", e))
     }
 
     fn delete_key(&self, alias: &str) -> Result<(), KeyOpsError> {
@@ -677,9 +682,9 @@ pub(crate) mod tests {
             Ok(all)
         }
 
-        fn has_key(&self, alias: String) -> bool {
-            self.calls.lock().unwrap().push("has_key");
-            self.fail.lock().unwrap().is_none() && self.keys.has_key(&alias)
+        fn has_key(&self, alias: String) -> Result<bool, SmimeKeysError> {
+            self.enter("has_key")?;
+            Ok(self.keys.has_key(&alias))
         }
 
         fn hardware_backed(&self, alias: String) -> bool {
@@ -947,6 +952,9 @@ pub(crate) mod tests {
             fake.fail_with(Some(from));
             assert_eq!(keys.delete_key(ALIAS), Err(to));
             assert_eq!(keys.aliases(), Err(to));
+            // A failed lookup is an error for an import, and "no usable key" for everything else.
+            assert_eq!(keys.key_present(ALIAS), Err(to));
+            assert!(!keys.has_key(ALIAS));
             assert_eq!(
                 keys.sign(ALIAS, SignatureAlgorithm::EcdsaSha256, &[0; 32]),
                 Err(to)

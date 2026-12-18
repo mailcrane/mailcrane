@@ -349,6 +349,11 @@ impl SmimeKeyOps for BlindKeyStore {
 }
 
 impl SmimeKeyStore for BlindKeyStore {
+    fn key_present(&self, _alias: &str) -> Result<bool, KeyOpsError> {
+        Err(KeyOpsError::Failed {
+            reason: "test lookup fails",
+        })
+    }
     fn import_private_key(
         &self,
         alias: &str,
@@ -364,6 +369,43 @@ impl SmimeKeyStore for BlindKeyStore {
     fn aliases(&self) -> Result<Vec<String>, KeyOpsError> {
         self.0.aliases()
     }
+}
+
+/// #666 review: an import whose keystore lookup fails stops, and never writes over the key that
+/// may be there.
+#[test]
+fn an_import_stops_when_the_keystore_lookup_fails() -> R {
+    let dir = tempfile::tempdir()?;
+    let store = open(dir.path())?;
+    let a = store.insert_account(&account("alice@example.org"))?;
+    let blind = BlindKeyStore(TestKeyOps::new());
+    let got = smime::import_pkcs12(
+        &store,
+        &blind,
+        a,
+        &fixture("alice-pbes2-aes.p12")?,
+        PASSWORD,
+        NOW,
+    );
+    assert!(matches!(got, Err(SmimeError::KeyStore(_))), "{got:?}");
+    assert!(blind.0.aliases()?.is_empty());
+    assert!(smime::certificates(&store, a)?.is_empty());
+    Ok(())
+}
+
+/// #666 review: a peer certificate's removal succeeds even when deleting a leftover key fails;
+/// the sweep deletes that key later.
+#[test]
+fn a_peer_removal_succeeds_when_the_key_deletion_fails() -> R {
+    let dir = tempfile::tempdir()?;
+    let store = open(dir.path())?;
+    let a = store.insert_account(&account("alice@example.org"))?;
+    let fpr = oracle_fingerprint("alice")?;
+    smime::add_peer_certificate(&store, a, &fixture("alice.der")?, None, NOW)?;
+    let failing = FlakyKeyStore::new(TestKeyOps::new(), Import::Refuse, Some(""));
+    assert!(smime::delete_certificate(&store, &failing, a, &fpr)?);
+    assert!(store.smime_cert(a, &fpr)?.is_none());
+    Ok(())
 }
 
 /// #666 review: removing a certificate deletes its key even when `has_key` can't see it.

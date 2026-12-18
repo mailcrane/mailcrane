@@ -187,7 +187,8 @@ pub fn import_pkcs12(
     // A key already under this alias is never replaced: it is the one this certificate was
     // imported with, and a second file's key (which pkcs12::parse may match to the leaf only by
     // localKeyId) could differ. To replace it, delete the certificate first.
-    let had_key = keystore.has_key(&alias);
+    // `key_present`, not `has_key`: a lookup that fails stops the import, never reads as "no key".
+    let had_key = keystore.key_present(&alias)?;
     let imported = if had_key {
         Ok(())
     } else {
@@ -244,11 +245,18 @@ pub fn delete_certificate(
 ) -> Result<bool, SmimeError> {
     let _changes = key_changes();
     let alias = key_alias(account, fingerprint);
+    let own = store
+        .smime_cert(account, fingerprint)?
+        .is_some_and(|row| row.source == SmimeCertSource::Own);
     let deleted = store.delete_smime_cert(account, fingerprint)?;
     // No `has_key` check first: a platform's `has_key` can be false for a key that is there (an
     // invalidated one, a lookup that failed), and `delete_key` of a missing alias is no error.
-    keystore.delete_key(&alias)?;
-    Ok(deleted)
+    // Only an own row's key failure is reported: under a peer's (or no) row a key is a leftover,
+    // which the sweep deletes later, and the removal the caller asked for did happen.
+    match keystore.delete_key(&alias) {
+        Err(e) if own => Err(e.into()),
+        _ => Ok(deleted),
+    }
 }
 
 /// Deletes every keystore key of `account` (its rows go with the account by cascade). Call it when

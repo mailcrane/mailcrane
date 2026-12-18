@@ -135,7 +135,7 @@ class KeystoreSmimeKeysDeviceTest {
             }
         val carol = identity(CAROL)
         noStrongBox.import(EC_ALIAS, SmimeKeyAlgorithm.ECDSA_P256, carol.key.encoded, carol.chain)
-        val strongBoxFirst = Build.VERSION.SDK_INT >= Build.VERSION_CODES.P
+        val strongBoxFirst = Build.VERSION.SDK_INT >= Build.VERSION_CODES.S
         assertEquals(if (strongBoxFirst) listOf(true, false) else listOf(false), tried)
         assertTrue(keys.hasKey(EC_ALIAS))
         // RSA never tries StrongBox: it can't hold the RSA key's SHA-1, SHA-384 and SHA-512 digests.

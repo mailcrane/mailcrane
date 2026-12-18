@@ -6,6 +6,7 @@ import android.security.keystore.KeyPermanentlyInvalidatedException
 import android.security.keystore.KeyProperties
 import android.security.keystore.KeyProtection
 import android.security.keystore.StrongBoxUnavailableException
+import androidx.annotation.RequiresApi
 import app.mailcrane.core.SmimeKeyAlgorithm
 import java.security.KeyFactory
 import java.security.KeyStore
@@ -58,8 +59,8 @@ interface SmimeKeyEntries {
 /**
  * The S/MIME private keys in `AndroidKeyStore` (ADR 0015, #666), one entry per alias the core names
  * (`mailcrane-smime-<account>-<FINGERPRINT>`): the key with its certificate chain, non-extractable, in
- * secure hardware: an EC key in StrongBox when the device has one (API 28+) and the TEE otherwise, an RSA key in the
- * TEE (StrongBox can't hold its digests).
+ * secure hardware: an EC key in StrongBox when the device has one (API 31+, the first level where `KeyProtection`
+ * can ask for it) and the TEE otherwise, an RSA key in the TEE (StrongBox can't hold its digests).
  *
  * The key's bytes cross the app's memory once, at import: the core parsed the `.p12` and hands the PKCS #8 bytes
  * over, which [GuardedSmimeKeys] zeroes once this returns. The software [PrivateKey] built from them on the way in
@@ -102,8 +103,12 @@ class KeystoreSmimeKeys internal constructor(
         val entry = KeyStore.PrivateKeyEntry(key, chain.toTypedArray())
         // RSA goes straight to the TEE: StrongBox takes only the digests NONE and SHA-256, and the RSA key needs
         // SHA-1, SHA-384 and SHA-512 too (OAEP-SHA-1, and the DigestInfo digests), so StrongBox would always refuse it.
-        val tryStrongBox = algorithm != SmimeKeyAlgorithm.RSA && Build.VERSION.SDK_INT >= Build.VERSION_CODES.P
-        if (tryStrongBox && storeInStrongBox(alias, algorithm, entry)) return
+        if (algorithm != SmimeKeyAlgorithm.RSA &&
+            Build.VERSION.SDK_INT >= Build.VERSION_CODES.S &&
+            storeInStrongBox(alias, algorithm, entry)
+        ) {
+            return
+        }
         store(alias, entry, protection(algorithm, strongBox = false), false)
     }
 
@@ -111,6 +116,7 @@ class KeystoreSmimeKeys internal constructor(
      * Stores the entry in StrongBox; false when the device has none or StrongBox refuses this key (of the EC curves
      * it holds only P-256), so the caller stores it in the TEE.
      */
+    @RequiresApi(Build.VERSION_CODES.S)
     private fun storeInStrongBox(
         alias: String,
         algorithm: SmimeKeyAlgorithm,
@@ -198,7 +204,7 @@ class KeystoreSmimeKeys internal constructor(
                             .Builder(KeyProperties.PURPOSE_SIGN)
                             .setDigests(KeyProperties.DIGEST_NONE)
                 }
-            if (strongBox && Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) builder.setIsStrongBoxBacked(true)
+            if (strongBox && Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) builder.setIsStrongBoxBacked(true)
             return builder.build()
         }
 

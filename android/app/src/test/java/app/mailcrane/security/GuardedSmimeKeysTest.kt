@@ -346,8 +346,8 @@ class GuardedSmimeKeysTest {
                 keys.decryptKeyTransport(RSA_ALIAS, SmimeKeyTransport.PKCS1V15, ByteArray(256))
             },
         )
-        assertTrue("a failed lookup counts as a key, so no import replaces it", keys.hasKey(RSA_ALIAS))
-        assertTrue(keys.hasKey("$RSA_ALIAS-other"))
+        // A failed lookup is an error, never "no key": the core would import over a key it couldn't see.
+        assertEquals(GuardedSmimeKeys.KEYSTORE, reason { keys.hasKey(RSA_ALIAS) })
         assertFalse(keys.hardwareBacked(RSA_ALIAS))
     }
 
@@ -397,7 +397,7 @@ class GuardedSmimeKeysTest {
             },
         )
         assertTrue(pkcs8.all { it == 0.toByte() })
-        assertFalse(main.hasKey(RSA_ALIAS))
+        assertEquals(GuardedSmimeKeys.MAIN_THREAD, reason { main.hasKey(RSA_ALIAS) })
         assertEquals(
             SmimeChainStatus.FAILED,
             main.validateChain(listOf(der("alice.der")), IN_2030, SmimeChainUsage.SIGNING),
