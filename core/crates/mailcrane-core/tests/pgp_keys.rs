@@ -767,6 +767,9 @@ fn a_wildcard_address_with_a_hidden_character_or_a_second_at_is_refused() {
         "sales\u{2029}@example.net",
         // A second `@`.
         "sales@evil.example@example.net",
+        // An `@` lookalike: fullwidth and small commercial at.
+        "sales\u{ff20}evil.example@example.net",
+        "sales\u{fe6b}evil.example@example.net",
     ] {
         assert!(
             matches!(

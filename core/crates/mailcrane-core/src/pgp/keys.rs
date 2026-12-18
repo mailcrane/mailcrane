@@ -247,7 +247,7 @@ pub fn generate_for_address(
 
 /// The account's spelling of `address` when it is the account's own or an identity's exact
 /// address; the address as given (trimmed) when a wildcard identity covers it and it holds one
-/// `@` and no invisible character or line or paragraph separator.
+/// `@`, no `@` lookalike and no invisible character or line or paragraph separator.
 fn account_address(
     store: &Store,
     account: AccountId,
@@ -273,10 +273,12 @@ fn account_address(
         return Ok(exact.email.clone());
     }
     // A wildcard keeps the app's spelling, so its local part must be one the person sees: no
-    // invisible character, no line or paragraph separator, no second `@` (#2487).
-    let hidden = address
-        .chars()
-        .any(|c| mailcrane_mime::is_invisible(c) || c == '\u{2028}' || c == '\u{2029}');
+    // invisible character, no line or paragraph separator, no second `@` and no `@` lookalike
+    // (fullwidth U+FF20, small U+FE6B) (#2487).
+    let hidden = address.chars().any(|c| {
+        mailcrane_mime::is_invisible(c)
+            || matches!(c, '\u{2028}' | '\u{2029}' | '\u{fe6b}' | '\u{ff20}')
+    });
     if !hidden
         && address.matches('@').count() == 1
         && identities
