@@ -788,7 +788,7 @@ fn a_whole_reply_followed_by_more_is_refused_and_wiped() {
 
 /// Tokens with characters RFC 6749 allows in a token (Appendix A, VSCHAR)
 /// that common encoders write as `\u` escapes: System.Text.Json writes `+`
-/// as `+`, Gson writes `=` as `=` (#2418 review). With a quote
+/// as `\u002B`, Gson writes `=` as `\u003d` (#2418 review). With a quote
 /// and a backslash, which JSON always escapes.
 const ESCAPED_ACCESS: &str = r#"esc-access+2415+0123456789abcdef=="#;
 const ESCAPED_REFRESH: &str = r#"esc-refresh"2415\qrstuvwxyz+98765="#;
@@ -800,8 +800,8 @@ fn a_token_with_any_json_escape_is_decoded_without_leaving_it() {
     let escape = |t: &str| {
         t.replace('\\', r"\\")
             .replace('"', r#"\""#)
-            .replace('+', r"+")
-            .replace('=', r"=")
+            .replace('+', r"\u002B")
+            .replace('=', r"\u003d")
     };
     let body = format!(
         r#"{{"access_token":"{}","token_type":"Bearer","refresh_token":"{}"}}"#,
@@ -824,6 +824,11 @@ fn a_token_with_any_json_escape_is_decoded_without_leaving_it() {
         );
         for secret in [ESCAPED_ACCESS, ESCAPED_REFRESH] {
             assert_none_holds(&freed, secret.as_bytes(), &format!("{secret} ({what})"));
+            assert_none_holds(
+                &freed,
+                escape(secret).as_bytes(),
+                &format!("escaped {secret} ({what})"),
+            );
         }
     }
 }
