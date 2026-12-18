@@ -23,7 +23,8 @@ data class FromChoice(
 
 /**
  * `Name <email>`, or the address alone when there is no name; each part isolated (#1449). A name counts as the core
- * sends it ([isSentAsName]), so a name of only ZWSP shows as it goes out rather than as no name (#2288 review).
+ * sends it ([isSentAsName]), so a name of only ZWSP or a Hangul filler shows as the address alone, as it goes out
+ * (#2288 review, #2502).
  */
 internal fun nameAndAddress(
     name: String,

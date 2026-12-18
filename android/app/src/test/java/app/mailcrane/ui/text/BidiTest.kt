@@ -250,12 +250,66 @@ class BidiTest {
     }
 
     /**
-     * #2288 review: the account's own name follows the core's `name_is_blank` (white space and bidi controls only),
-     * so the account's page and the From picker show a name of ZWSP as it goes out in From, not as "Not set".
+     * #2288 review, #2502: the account's own name follows the core's `name_is_blank` (white space, bidi controls and
+     * `mailcrane_mime::is_invisible`), so the account's page and the From picker show a name of only hidden characters
+     * as From carries it: the address alone. The code points are written from Unicode's Default_Ignorable_Code_Point
+     * list and the Cf category, the same table as the core's `a_name_of_only_invisible_characters_is_blank`.
      */
     @Test
     fun anAccountNameIsShownAsTheCoreSendsIt() {
-        for (name in listOf("\u200B", "\u2060", "\u2065", "\u3164")) {
+        val hidden =
+            listOf(
+                "\u200B", // zero width space
+                "\u200C", // zero width non-joiner
+                "\u200D", // zero width joiner
+                "\u2060", // word joiner
+                "\u2064", // invisible plus
+                "\u2065", // unassigned, default-ignorable
+                "\uFEFF", // BOM
+                "\u00AD", // soft hyphen
+                "\u034F", // combining grapheme joiner
+                "\u3164", // Hangul filler
+                "\uFFA0", // halfwidth Hangul filler
+                "\u115F\u1160", // Hangul choseong and jungseong fillers
+                "\u17B4", // Khmer vowel inherent aq
+                "\u180E", // Mongolian vowel separator
+                "\uDB40\uDC41", // U+E0041 TAG LATIN CAPITAL LETTER A (supplementary plane)
+                "\uDB40\uDC7F", // U+E007F CANCEL TAG
+                "\uDB40\uDD00", // U+E0100 variation selector 17
+                "\uFE0F", // variation selector 16
+                "\u0600", // Arabic number sign (Cf, not default-ignorable)
+                "\uFFF9", // interlinear annotation anchor (Cf, not default-ignorable)
+                "\u2800", // Braille blank
+                "", // empty
+                " ", // a space
+                "\u200E", // LRM
+                "\u202E\u200F", // an override and RLM
+                " \u3164\u200E \u200B\t", // hidden characters mixed with spaces and a mark
+                "\u200B".repeat(10_000),
+            )
+        for (name in hidden) {
+            val what = name.take(40)
+            assertEquals(what, "", shownName(name))
+            assertFalse(what, isSentAsName(name))
+            assertEquals(what, "\u2066me@example.org\u2069", addressLabel(name, "me@example.org", ::isSentAsName))
+        }
+        // Any visible character keeps the name, hidden characters beside it included (out of scope for #2502): a
+        // letter, CJK, Arabic, an emoji whose joiner and selector sit between visible characters, punctuation.
+        val visible =
+            listOf(
+                "Ann",
+                "\u5B89",
+                "\u0639\u0644\u064A",
+                "\uD83D\uDC69\u200D\uD83D\uDCBB", // woman ZWJ laptop
+                "\u2764\uFE0F", // heart and VS16
+                ".",
+                "-",
+                "\u200BBob",
+                "\u3164x\u3164",
+                // A lone combining mark isn't in the core's list, so the core sends it as a name.
+                "\u0301",
+            )
+        for (name in visible) {
             assertEquals(name, name, shownName(name))
             assertTrue(name, isSentAsName(name))
             assertEquals(
@@ -263,11 +317,6 @@ class BidiTest {
                 "\u2068$name\u2069 \u2066<me@example.org>\u2069",
                 addressLabel(name, "me@example.org", ::isSentAsName),
             )
-        }
-        for (name in listOf("", " ", "\u200E", "\u202E\u200F")) {
-            assertEquals(name, "", shownName(name))
-            assertFalse(name, isSentAsName(name))
-            assertEquals(name, "\u2066me@example.org\u2069", addressLabel(name, "me@example.org", ::isSentAsName))
         }
     }
 }

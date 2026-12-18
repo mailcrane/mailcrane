@@ -71,23 +71,59 @@ internal fun withoutNameReordering(name: String): String {
 }
 
 /**
- * Whether the core sends [name] in From as a name: it has something other than white space and bidi controls, the
- * negation of the core's `name_is_blank` (#1775). A name of other invisible characters, such as ZWSP, is still sent,
- * so the account's page and the From picker show it rather than "Not set" (#2288 review).
+ * Whether the core sends [name] in From as a name: it has something other than white space, bidi controls and
+ * characters the core counts as invisible ([isBlankAsTheCoreSees]), the negation of the core's `name_is_blank`
+ * (#1775, #2502). A name of only ZWSP or a Hangul filler is sent as no name, so the account's page and the From
+ * picker show the address alone, as From carries it (#2288 review).
  */
-internal fun isSentAsName(name: String): Boolean = withoutBidiControls(name).isNotBlank()
+internal fun isSentAsName(name: String): Boolean = !isBlankAsTheCoreSees(name)
 
 /**
- * [name] as it shows on its own: [withoutNameReordering], and empty when nothing visible is left, only white space and
- * direction marks. The core sends such a name as no name (#1775), so it shows as "Not set" or the address rather than
- * as a blank title. The same rule as the core's, so the account's page says what From sends: a name of other
- * invisible characters is kept here ([visibleName] drops it).
+ * [name] as it shows on its own: [withoutNameReordering], and empty when nothing is left that the core counts as
+ * visible ([isBlankAsTheCoreSees]: only white space, direction marks and the core's invisible characters). The core
+ * sends such a name as no name (#1775, #2502), so it shows as "Not set" or the address rather than as a blank title.
+ * The same rule as the core's, so the account's page says what From sends.
  */
-internal fun shownName(name: String): String =
-    withoutNameReordering(name)
-        .takeUnless { shown ->
-            shown.all { it.isWhitespace() || it == '\u200E' || it == '\u200F' || it == '\u061C' }
-        }.orEmpty()
+internal fun shownName(name: String): String = withoutNameReordering(name).takeUnless(::isBlankAsTheCoreSees).orEmpty()
+
+/**
+ * Whether the core's `name_is_blank` (mailcrane-core `account/setup.rs`) counts [name] as no name: every code point is
+ * white space, a bidi control (all inside [DEFAULT_IGNORABLE]) or one the core's `mailcrane_mime::is_invisible` lists
+ * ([isCoreInvisible]). Read by code point, so a supplementary-plane tag character counts too (#2502).
+ */
+private fun isBlankAsTheCoreSees(name: String): Boolean =
+    name.codePoints().allMatch { Character.isWhitespace(it) || Character.isSpaceChar(it) || isCoreInvisible(it) }
+
+/**
+ * Whether [c] is in the core's `mailcrane_mime::is_invisible` (mailcrane-mime `filename.rs`; `invisible.rs` once #2489
+ * moves it), mirrored code point for code point rather than taken from [Character.getType], so the app agrees with the
+ * core on every device: every [DEFAULT_IGNORABLE] code point, plus [CORE_INVISIBLE_NOT_IGNORABLE]. Narrower than
+ * [hasVisibleCharacter], which also hides every control and lone combining mark: that one decides how someone else's
+ * name shows, this one what the core sends (#2502).
+ */
+private fun isCoreInvisible(c: Int): Boolean =
+    DEFAULT_IGNORABLE.any { c in it } || CORE_INVISIBLE_NOT_IGNORABLE.any { c in it }
+
+/**
+ * The rest of the core's `mailcrane_mime::is_invisible` list: the Cf format characters (Unicode 15) that aren't
+ * default-ignorable (the prepended concatenation marks, interlinear annotation and Egyptian hieroglyph format
+ * controls), and the two blank letters that aren't default-ignorable, the Braille blank and KHITAN SMALL SCRIPT FILLER.
+ * Change it with the core's list (#2502).
+ */
+private val CORE_INVISIBLE_NOT_IGNORABLE =
+    listOf(
+        0x0600..0x0605,
+        0x06DD..0x06DD,
+        0x070F..0x070F,
+        0x0890..0x0891,
+        0x08E2..0x08E2,
+        0xFFF9..0xFFFB,
+        0x110BD..0x110BD,
+        0x110CD..0x110CD,
+        0x13430..0x1343F,
+        0x2800..0x2800,
+        0x16FE4..0x16FE4,
+    )
 
 /**
  * Someone else's name as a chip, a suggestion or the message list shows it: [shownName], and empty when nothing in it
