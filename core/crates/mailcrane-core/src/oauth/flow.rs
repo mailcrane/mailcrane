@@ -154,9 +154,7 @@ pub async fn complete(
         return Err(OAuthError::Denied);
     }
     // Single-use and bound to the verifier: the decoded copy is wiped
-    // (#2239). The caller's `redirect_url` and the request body (with the
-    // buffers it outgrows while built) still hold it, as the body holds the
-    // verifier: #2398.
+    // (#2239), and so is the request body that carries both (#2398).
     let code = query
         .code
         .filter(|c| !c.is_empty())
@@ -328,7 +326,7 @@ pub async fn revoke(
 
 async fn token_request(
     provider: &OAuthProvider,
-    body: String,
+    body: zeroize::Zeroizing<Vec<u8>>,
     extra_roots: &[Vec<u8>],
     timeout: Duration,
 ) -> Result<Tokens, OAuthError> {
