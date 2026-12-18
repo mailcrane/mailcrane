@@ -148,7 +148,10 @@ class GuardedSmimeKeysTest {
             "mailcrane_secrets_v1" to alice.chain.map { it.encoded },
         )) {
             val pkcs8 = alice.key.encoded
-            assertEquals(GuardedSmimeKeys.IMPORT, reason { keys.importPrivateKey(alias, SmimeKeyAlgorithm.RSA, pkcs8, chain) })
+            assertEquals(
+                GuardedSmimeKeys.IMPORT,
+                reason { keys.importPrivateKey(alias, SmimeKeyAlgorithm.RSA, pkcs8, chain) },
+            )
             assertTrue(pkcs8.all { it == 0.toByte() })
         }
         assertTrue(fake.keys.isEmpty())
@@ -213,7 +216,10 @@ class GuardedSmimeKeysTest {
         val before = fake.loads.get()
         for (algorithm in SmimeSignatureAlgorithm.entries) {
             for (size in listOf(0, 20, GuardedSmimeKeys.digestLength(algorithm) + 1)) {
-                assertEquals(GuardedSmimeKeys.DIGEST_LENGTH, reason { keys.sign(RSA_ALIAS, algorithm, ByteArray(size)) })
+                assertEquals(
+                    GuardedSmimeKeys.DIGEST_LENGTH,
+                    reason { keys.sign(RSA_ALIAS, algorithm, ByteArray(size)) },
+                )
             }
         }
         assertEquals(before, fake.loads.get())
@@ -223,8 +229,16 @@ class GuardedSmimeKeysTest {
     fun aKeyOfTheOtherKindIsUnsupported() {
         import(RSA_ALIAS, SmimeKeyAlgorithm.RSA, identity(ALICE))
         import(EC_ALIAS, SmimeKeyAlgorithm.ECDSA_P256, identity(CAROL))
-        assertTrue(failure { keys.sign(RSA_ALIAS, SmimeSignatureAlgorithm.ECDSA_SHA256, ByteArray(32)) } is SmimeKeysException.Unsupported)
-        assertTrue(failure { keys.sign(EC_ALIAS, SmimeSignatureAlgorithm.RSA_PKCS1_SHA256, ByteArray(32)) } is SmimeKeysException.Unsupported)
+        assertTrue(
+            failure {
+                keys.sign(RSA_ALIAS, SmimeSignatureAlgorithm.ECDSA_SHA256, ByteArray(32))
+            } is SmimeKeysException.Unsupported,
+        )
+        assertTrue(
+            failure {
+                keys.sign(EC_ALIAS, SmimeSignatureAlgorithm.RSA_PKCS1_SHA256, ByteArray(32))
+            } is SmimeKeysException.Unsupported,
+        )
         assertTrue(
             failure { keys.decryptKeyTransport(EC_ALIAS, SmimeKeyTransport.PKCS1V15, ByteArray(256)) }
                 is SmimeKeysException.Unsupported,
@@ -233,7 +247,11 @@ class GuardedSmimeKeysTest {
 
     @Test
     fun aMissingAliasIsAliasMissing() {
-        assertTrue(failure { keys.sign(RSA_ALIAS, SmimeSignatureAlgorithm.RSA_PKCS1_SHA256, ByteArray(32)) } is SmimeKeysException.AliasMissing)
+        assertTrue(
+            failure {
+                keys.sign(RSA_ALIAS, SmimeSignatureAlgorithm.RSA_PKCS1_SHA256, ByteArray(32))
+            } is SmimeKeysException.AliasMissing,
+        )
         assertTrue(
             failure { keys.decryptKeyTransport(RSA_ALIAS, SmimeKeyTransport.PKCS1V15, ByteArray(256)) }
                 is SmimeKeysException.AliasMissing,
@@ -260,12 +278,21 @@ class GuardedSmimeKeysTest {
             val wrapped = encrypt(alice.chain.first(), padding, ByteArray(32) { 5 })
             val corrupted = wrapped.copyOf().also { it[it.size / 2] = (it[it.size / 2] + 1).toByte() }
             for (bad in listOf(corrupted, wrapped.copyOf(wrapped.size - 1), ByteArray(0), wrapped + byteArrayOf(0))) {
-                assertEquals("$padding", GuardedSmimeKeys.DECRYPT, reason { keys.decryptKeyTransport(RSA_ALIAS, padding, bad) })
+                assertEquals(
+                    "$padding",
+                    GuardedSmimeKeys.DECRYPT,
+                    reason { keys.decryptKeyTransport(RSA_ALIAS, padding, bad) },
+                )
             }
         }
         // The same wrapped key under another padding: decrypt too, not Unsupported.
         val pkcs1 = encrypt(alice.chain.first(), SmimeKeyTransport.PKCS1V15, ByteArray(32) { 5 })
-        assertEquals(GuardedSmimeKeys.DECRYPT, reason { keys.decryptKeyTransport(RSA_ALIAS, SmimeKeyTransport.OAEP_SHA1, pkcs1) })
+        assertEquals(
+            GuardedSmimeKeys.DECRYPT,
+            reason {
+                keys.decryptKeyTransport(RSA_ALIAS, SmimeKeyTransport.OAEP_SHA1, pkcs1)
+            },
+        )
     }
 
     @Test
@@ -276,7 +303,9 @@ class GuardedSmimeKeysTest {
             listOf<Pair<Exception, (SmimeKeysException) -> Boolean>>(
                 KeyPermanentlyInvalidatedException("secret text") to { it is SmimeKeysException.Invalidated },
                 UserNotAuthenticatedException("secret text") to { it is SmimeKeysException.AuthenticationRequired },
-                UnrecoverableKeyException("secret text") to { (it as? SmimeKeysException.Failed)?.reason == "keystore" },
+                UnrecoverableKeyException(
+                    "secret text",
+                ) to { (it as? SmimeKeysException.Failed)?.reason == "keystore" },
                 KeyStoreException("secret text") to { (it as? SmimeKeysException.Failed)?.reason == "keystore" },
                 IllegalStateException("secret text") to { (it as? SmimeKeysException.Failed)?.reason == "sign" },
             )
@@ -287,7 +316,12 @@ class GuardedSmimeKeysTest {
             assertFalse(e.message.orEmpty().contains("secret"))
         }
         fake.loadThrows = IllegalStateException("secret text")
-        assertEquals(GuardedSmimeKeys.DECRYPT, reason { keys.decryptKeyTransport(RSA_ALIAS, SmimeKeyTransport.PKCS1V15, ByteArray(256)) })
+        assertEquals(
+            GuardedSmimeKeys.DECRYPT,
+            reason {
+                keys.decryptKeyTransport(RSA_ALIAS, SmimeKeyTransport.PKCS1V15, ByteArray(256))
+            },
+        )
         assertFalse("a failed lookup is no key", keys.hasKey(RSA_ALIAS))
         assertFalse(keys.hardwareBacked(RSA_ALIAS))
     }
@@ -296,7 +330,12 @@ class GuardedSmimeKeysTest {
     fun onlyOurAliasesAreListed() {
         val alice = identity(ALICE)
         import(RSA_ALIAS, SmimeKeyAlgorithm.RSA, alice)
-        for (other in listOf("mailcrane_secrets_v1", "mailcrane_at_rest_v1", "mailcrane-smimex", "x-mailcrane-smime-1")) {
+        for (other in listOf(
+            "mailcrane_secrets_v1",
+            "mailcrane_at_rest_v1",
+            "mailcrane-smimex",
+            "x-mailcrane-smime-1",
+        )) {
             fake.keys[other] = alice.key
         }
         assertEquals(listOf(RSA_ALIAS), keys.aliases())
@@ -311,15 +350,33 @@ class GuardedSmimeKeysTest {
         import(RSA_ALIAS, SmimeKeyAlgorithm.RSA, identity(ALICE))
         val main = GuardedSmimeKeys(fake, validator, isMainThread = { true })
         val before = fake.loads.get()
-        assertEquals(GuardedSmimeKeys.MAIN_THREAD, reason { main.sign(RSA_ALIAS, SmimeSignatureAlgorithm.RSA_PKCS1_SHA256, ByteArray(32)) })
-        assertEquals(GuardedSmimeKeys.MAIN_THREAD, reason { main.decryptKeyTransport(RSA_ALIAS, SmimeKeyTransport.PKCS1V15, ByteArray(1)) })
+        assertEquals(
+            GuardedSmimeKeys.MAIN_THREAD,
+            reason {
+                main.sign(RSA_ALIAS, SmimeSignatureAlgorithm.RSA_PKCS1_SHA256, ByteArray(32))
+            },
+        )
+        assertEquals(
+            GuardedSmimeKeys.MAIN_THREAD,
+            reason {
+                main.decryptKeyTransport(RSA_ALIAS, SmimeKeyTransport.PKCS1V15, ByteArray(1))
+            },
+        )
         assertEquals(GuardedSmimeKeys.MAIN_THREAD, reason { main.aliases() })
         assertEquals(GuardedSmimeKeys.MAIN_THREAD, reason { main.deleteKey(RSA_ALIAS) })
         val pkcs8 = identity(ALICE).key.encoded
-        assertEquals(GuardedSmimeKeys.MAIN_THREAD, reason { main.importPrivateKey(RSA_ALIAS, SmimeKeyAlgorithm.RSA, pkcs8, emptyList()) })
+        assertEquals(
+            GuardedSmimeKeys.MAIN_THREAD,
+            reason {
+                main.importPrivateKey(RSA_ALIAS, SmimeKeyAlgorithm.RSA, pkcs8, emptyList())
+            },
+        )
         assertTrue(pkcs8.all { it == 0.toByte() })
         assertFalse(main.hasKey(RSA_ALIAS))
-        assertEquals(SmimeChainStatus.FAILED, main.validateChain(listOf(der("alice.der")), IN_2030, SmimeChainUsage.SIGNING))
+        assertEquals(
+            SmimeChainStatus.FAILED,
+            main.validateChain(listOf(der("alice.der")), IN_2030, SmimeChainUsage.SIGNING),
+        )
         assertEquals(before, fake.loads.get())
     }
 
@@ -339,9 +396,19 @@ class GuardedSmimeKeysTest {
     @Test
     fun anUnknownRootIsUntrustedAtAnyTime() {
         // The only anchor is alice herself, which issued nothing.
-        val stranger = GuardedSmimeKeys(fake, PlatformCertValidator({ setOf(TrustAnchor(certificate("alice.der"), null)) }, emptyList()), { false })
+        val stranger =
+            GuardedSmimeKeys(
+                fake,
+                PlatformCertValidator({
+                    setOf(TrustAnchor(certificate("alice.der"), null))
+                }, emptyList()),
+                { false },
+            )
         for (at in listOf(IN_2025, IN_2030, IN_2037)) {
-            assertEquals(SmimeChainStatus.UNTRUSTED, stranger.validateChain(listOf(der("carol.der"), der("ca.der")), at, SmimeChainUsage.SIGNING))
+            assertEquals(
+                SmimeChainStatus.UNTRUSTED,
+                stranger.validateChain(listOf(der("carol.der"), der("ca.der")), at, SmimeChainUsage.SIGNING),
+            )
         }
     }
 
@@ -360,7 +427,8 @@ class GuardedSmimeKeysTest {
         }
         assertEquals(SmimeChainStatus.FAILED, keys.validateChain(listOf(alice), -1, usage))
         assertEquals(SmimeChainStatus.FAILED, keys.validateChain(listOf(alice), Long.MAX_VALUE, usage))
-        val broken = GuardedSmimeKeys(fake, PlatformCertValidator({ throw KeyStoreException() }, emptyList()), { false })
+        val broken =
+            GuardedSmimeKeys(fake, PlatformCertValidator({ throw KeyStoreException() }, emptyList()), { false })
         assertEquals(SmimeChainStatus.FAILED, broken.validateChain(listOf(alice), IN_2030, usage))
     }
 
@@ -372,10 +440,17 @@ class GuardedSmimeKeysTest {
         val cipher =
             when (padding) {
                 SmimeKeyTransport.PKCS1V15 ->
-                    Cipher.getInstance("RSA/ECB/PKCS1Padding").apply { init(Cipher.ENCRYPT_MODE, certificate.publicKey) }
+                    Cipher
+                        .getInstance(
+                            "RSA/ECB/PKCS1Padding",
+                        ).apply { init(Cipher.ENCRYPT_MODE, certificate.publicKey) }
                 SmimeKeyTransport.OAEP_SHA1 ->
                     Cipher.getInstance("RSA/ECB/OAEPPadding").apply {
-                        init(Cipher.ENCRYPT_MODE, certificate.publicKey, OAEPParameterSpec("SHA-1", "MGF1", MGF1ParameterSpec.SHA1, PSource.PSpecified.DEFAULT))
+                        init(
+                            Cipher.ENCRYPT_MODE,
+                            certificate.publicKey,
+                            OAEPParameterSpec("SHA-1", "MGF1", MGF1ParameterSpec.SHA1, PSource.PSpecified.DEFAULT),
+                        )
                     }
                 SmimeKeyTransport.OAEP_SHA256 ->
                     Cipher.getInstance("RSA/ECB/OAEPPadding").apply {
@@ -396,8 +471,9 @@ class GuardedSmimeKeysTest {
         private const val ALICE = "alice-pbes2-aes.p12"
         private const val CAROL = "carol-p256.p12"
         private const val DAVE = "dave-p384.p12"
-        private const val RSA_ALIAS = "mailcrane-smime-1-3B23F02D431015F17BF83715FB993F54144FFE15AD1D7EB07F73BD9E22978F17"
-        private const val EC_ALIAS = "mailcrane-smime-1-4182DDBEB8F87DC8CDD865A4CF2B43DA0FD30AE6C3EB3E4E8E7F534A04311609"
+        private const val ALIAS_START = "mailcrane-smime-1-"
+        private const val RSA_ALIAS = ALIAS_START + "3B23F02D431015F17BF83715FB993F54144FFE15AD1D7EB07F73BD9E22978F17"
+        private const val EC_ALIAS = ALIAS_START + "4182DDBEB8F87DC8CDD865A4CF2B43DA0FD30AE6C3EB3E4E8E7F534A04311609"
         private const val IN_2025 = 1_750_000_000L
         private const val IN_2030 = 1_900_000_000L
         private const val IN_2037 = 2_130_000_000L

@@ -166,7 +166,14 @@ class KeystoreSmimeKeysDeviceTest {
         )) {
             val identity = identity(file)
             import(EC_ALIAS, keyAlgorithm, identity)
-            val algorithm = if (bits == 256) SmimeSignatureAlgorithm.ECDSA_SHA256 else SmimeSignatureAlgorithm.ECDSA_SHA384
+            val algorithm =
+                if (bits ==
+                    256
+                ) {
+                    SmimeSignatureAlgorithm.ECDSA_SHA256
+                } else {
+                    SmimeSignatureAlgorithm.ECDSA_SHA384
+                }
             val signature = keys.sign(EC_ALIAS, algorithm, MessageDigest.getInstance("SHA-$bits").digest(message))
             assertTrue(file, verify("SHA${bits}withECDSA", identity.chain.first(), signature))
             assertTrue(
@@ -185,7 +192,9 @@ class KeystoreSmimeKeysDeviceTest {
         val contentKey = ByteArray(32) { (it * 7 + 1).toByte() }
         for (padding in SmimeKeyTransport.entries) {
             val wrapped = encrypt(alice.chain.first(), padding, contentKey)
-            if (padding == SmimeKeyTransport.OAEP_SHA256 && Build.VERSION.SDK_INT < Build.VERSION_CODES.VANILLA_ICE_CREAM) {
+            if (padding == SmimeKeyTransport.OAEP_SHA256 &&
+                Build.VERSION.SDK_INT < Build.VERSION_CODES.VANILLA_ICE_CREAM
+            ) {
                 assertTrue(
                     "OAEP-SHA-256 before API 35",
                     failure { keys.decryptKeyTransport(RSA_ALIAS, padding, wrapped) } is SmimeKeysException.Unsupported,
@@ -248,12 +257,20 @@ class KeystoreSmimeKeysDeviceTest {
             when (padding) {
                 SmimeKeyTransport.PKCS1V15 -> "RSA/ECB/PKCS1Padding" to null
                 SmimeKeyTransport.OAEP_SHA1 ->
-                    "RSA/ECB/OAEPPadding" to OAEPParameterSpec("SHA-1", "MGF1", MGF1ParameterSpec.SHA1, PSource.PSpecified.DEFAULT)
+                    "RSA/ECB/OAEPPadding" to
+                        OAEPParameterSpec("SHA-1", "MGF1", MGF1ParameterSpec.SHA1, PSource.PSpecified.DEFAULT)
                 SmimeKeyTransport.OAEP_SHA256 ->
-                    "RSA/ECB/OAEPPadding" to OAEPParameterSpec("SHA-256", "MGF1", MGF1ParameterSpec.SHA256, PSource.PSpecified.DEFAULT)
+                    "RSA/ECB/OAEPPadding" to
+                        OAEPParameterSpec("SHA-256", "MGF1", MGF1ParameterSpec.SHA256, PSource.PSpecified.DEFAULT)
             }
         val cipher = Cipher.getInstance(transformation)
-        if (spec == null) cipher.init(Cipher.ENCRYPT_MODE, certificate.publicKey) else cipher.init(Cipher.ENCRYPT_MODE, certificate.publicKey, spec)
+        if (spec ==
+            null
+        ) {
+            cipher.init(Cipher.ENCRYPT_MODE, certificate.publicKey)
+        } else {
+            cipher.init(Cipher.ENCRYPT_MODE, certificate.publicKey, spec)
+        }
         return cipher.doFinal(contentKey)
     }
 

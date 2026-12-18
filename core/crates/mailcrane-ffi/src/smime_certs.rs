@@ -349,10 +349,11 @@ thread_local! {
 /// removal; [`smime_sweep_orphan_keys`] retries at the next start.
 pub(crate) fn delete_removed_account_keys(account_id: i64) {
     #[cfg(test)]
-    let test_keys = REMOVAL_KEYS.with(|k| k.borrow().clone());
+    let keys: Arc<dyn SmimeKeyStore> = REMOVAL_KEYS
+        .with(|k| k.borrow().clone())
+        .unwrap_or_else(|| installed());
     #[cfg(not(test))]
-    let test_keys: Option<Arc<dyn SmimeKeyStore>> = None;
-    let keys: Arc<dyn SmimeKeyStore> = test_keys.unwrap_or_else(|| installed());
+    let keys: Arc<dyn SmimeKeyStore> = installed();
     if let Err(e) = smime::delete_account_keys(&*keys, AccountId(account_id)) {
         let failure = SmimeFailure::from(&e);
         tracing::warn!(
