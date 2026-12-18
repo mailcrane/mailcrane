@@ -980,12 +980,16 @@ fn revoke_dropped(
         tracing::info!(account, "dropped refresh token not revoked: no endpoint");
         return;
     }
+    // Under way until the thread ends: a new sign-in at this provider waits
+    // for it (#2413 review).
+    let revoking = super::Revoking::start(provider);
     let provider = provider.clone();
     let extra_roots = extra_roots.to_vec();
     let started = std::thread::Builder::new()
         .name("mailcrane-revoke".into())
         .stack_size(REFRESH_STACK_SIZE)
         .spawn(move || {
+            let _revoking = revoking;
             let Ok(runtime) = tokio::runtime::Builder::new_current_thread()
                 .enable_all()
                 .build()
