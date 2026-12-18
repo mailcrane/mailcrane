@@ -1239,7 +1239,11 @@ fn android_apk(ctx: &Ctx) -> Result<Outcome, Error> {
     // assembleDebugAndroidTest compiles the device tests and packages their APK (#1494): a test
     // that does not compile fails the job, and QA runs the APK without a local Gradle. It shares
     // this call's daemon and the debug build's outputs.
-    let args = ["assembleDebug", "assembleDebugAndroidTest", "checkFreeDependencies"];
+    let args = [
+        "assembleDebug",
+        "assembleDebugAndroidTest",
+        "checkFreeDependencies",
+    ];
     if let Some(failed) = gradle_run(&dir, &wrapper, &args)? {
         return Ok(failed);
     }
