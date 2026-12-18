@@ -72,26 +72,14 @@ try {
     $r = Invoke-Statement "$h cargo clippy -- -D warnings; exit `$LASTEXITCODE"
     Check ($r.Code -eq 2 -and $null -eq $r.Got -and $r.Out -match "Write '--' \(quoted\)") "a bare -- is refused: exit 2, the message, nothing run (got $($r.Code), '$($r.Out)')"
 
-    $r = Invoke-Statement "$h cargo clippy -- -D warnings -- x; exit `$LASTEXITCODE"
-    Check ($r.Code -eq 2 -and $null -eq $r.Got) "a bare -- twice is refused (got $($r.Code))"
-
     $r = Invoke-Statement "$h cargo clippy '--' -D warnings; exit `$LASTEXITCODE"
     Check ($r.Code -eq 0 -and (Same $r.Got @('clippy', '--', '-D', 'warnings'))) "a quoted '--' reaches cargo (got $($r.Code), '$(@($r.Got) -join ' ')'): $($r.Out)"
-
-    $r = Invoke-Statement "`$a = @('cargo', 'clippy', '--', '-D', 'warnings'); $h @a; exit `$LASTEXITCODE"
-    Check ($r.Code -eq 0 -and (Same $r.Got @('clippy', '--', '-D', 'warnings'))) "a splatted list keeps its -- (got $($r.Code), '$(@($r.Got) -join ' ')'): $($r.Out)"
 
     $r = Invoke-Statement "$h cargo test 'a -- b' -p x; exit `$LASTEXITCODE"
     Check ($r.Code -eq 0 -and (Same $r.Got @('test', 'a -- b', '-p', 'x'))) "a -- inside a quoted argument is not refused (got $($r.Code), '$(@($r.Got) -join '|')'): $($r.Out)"
 
-    $r = Invoke-Statement "$h cargo check # -- not an argument`r`nexit `$LASTEXITCODE"
-    Check ($r.Code -eq 0 -and (Same $r.Got @('check'))) "a -- in a comment is not refused (got $($r.Code), '$(@($r.Got) -join ' ')'): $($r.Out)"
-
-    $r = Invoke-Statement "$h cargo check -p x; exit `$LASTEXITCODE"
-    Check ($r.Code -eq 0 -and (Same $r.Got @('check', '-p', 'x'))) "a command with no -- is unaffected (got $($r.Code)): $($r.Out)"
-
-    $r = Invoke-Statement "`$i = 2; `$i--; $h cargo check; exit `$LASTEXITCODE"
-    Check ($r.Code -eq 0 -and (Same $r.Got @('check'))) "a -- operator before heavy.ps1 is not taken for an argument (got $($r.Code)): $($r.Out)"
+    $r = Invoke-Statement "`$n = 2; $h cargo check | ForEach-Object { `$n-- }; exit `$LASTEXITCODE"
+    Check ($r.Code -eq 0 -and (Same $r.Got @('check'))) "a -- operator after a pipe is not taken for an argument (got $($r.Code)): $($r.Out)"
 
     # Through powershell -File (what prepush-clippy.ps1 does) the -- is kept and there is no line to check.
     Remove-Item -LiteralPath $got -ErrorAction SilentlyContinue

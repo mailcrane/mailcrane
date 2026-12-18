@@ -82,7 +82,7 @@ function Publish-ClippySkip([string] $Sha, [string] $Branch) {
     else { Write-Host "prepush: couldn't comment on #$pr."; Write-Host $byHand }
 }
 
-$root = (git rev-parse --show-toplevel).Trim()
+$root = (git rev-parse --show-toplevel 2>$null).Trim()
 # powershell -File passes a list as one comma-separated string.
 $Files = @($Files | ForEach-Object { "$_" -split ',' } | Where-Object { $_ })
 if ($Files.Count -eq 0) {
@@ -93,8 +93,8 @@ if ($Files.Count -eq 0) {
         exit 2
     }
     $Files = $sinceBase +
-        @(git -C $root diff --name-only --diff-filter=ACMR HEAD) +
-        @(git -C $root ls-files --others --exclude-standard) | Where-Object { $_ } | Sort-Object -Unique
+        @(git -C $root diff --name-only --diff-filter=ACMR HEAD 2>$null) +
+        @(git -C $root ls-files --others --exclude-standard 2>$null) | Where-Object { $_ } | Sort-Object -Unique
 }
 
 # Files in the core workspace that clippy's result depends on.

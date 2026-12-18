@@ -183,7 +183,7 @@ function Get-DroppedDashDash([string] $Line, [object[]] $Passed) {
     $quoted = 0
     for ($i = $at + 1; $i -lt $tokens.Count; $i++) {
         $t = $tokens[$i]
-        if ($t.Type -in 'NewLine', 'StatementSeparator', 'Comment') { break }
+        if ($t.Type -in 'NewLine', 'StatementSeparator', 'Comment' -or ($t.Type -eq 'Operator' -and $t.Content -in '|', '}', ')')) { break }
         if ($t.Type -eq 'Operator' -and $t.Content -eq '--') { $bare++ }
         elseif ($t.Type -eq 'String' -and $t.Content -eq '--') { $quoted++ }
     }
