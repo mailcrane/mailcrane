@@ -147,10 +147,15 @@ if ($fleetTests.Count -gt 0) {
 $fleetScripts = @($changed | Where-Object { $_ -match '^scripts/fleet/[^/]+\.(ps1|sh)$' })
 if ($fleetScripts.Count -gt 0) {
     # The branch's own copy when it has one (the tests come from its folder too), else this script's.
-    $fleetTests = Join-Path $root 'scripts/fleet/prepush-fleet-tests.ps1'
-    if (-not (Test-Path -LiteralPath $fleetTests -PathType Leaf)) { $fleetTests = Join-Path $PSScriptRoot 'prepush-fleet-tests.ps1' }
-    & (Get-Process -Id $PID).Path -NoProfile -ExecutionPolicy Bypass -File $fleetTests -Dir (Join-Path $root 'scripts/fleet') -Base $Base -Files ($fleetScripts -join ',')
-    if ($LASTEXITCODE -ne 0) { $failed = $true }
+    $fleetTestsScript = Join-Path $root 'scripts/fleet/prepush-fleet-tests.ps1'
+    if (-not (Test-Path -LiteralPath $fleetTestsScript -PathType Leaf)) { $fleetTestsScript = Join-Path $PSScriptRoot 'prepush-fleet-tests.ps1' }
+    if ($env:OS -ne 'Windows_NT') {
+        # run-fleet-tests.ps1 is Windows-only (powershell.exe, cmd.exe, job objects): a notice, as prepush.sh prints, not a refusal.
+        Write-Host "prepush: not on Windows (the fleet test runner is Windows-only), so CI's fleet job runs the fleet tests of the changed scripts."
+    } else {
+        & (Get-Process -Id $PID).Path -NoProfile -ExecutionPolicy Bypass -File $fleetTestsScript -Dir (Join-Path $root 'scripts/fleet') -Base $Base -Files ($fleetScripts -join ',')
+        if ($LASTEXITCODE -ne 0) { $failed = $true }
+    }
 }
 if ($kotlin.Count -eq 0 -and $rust.Count -eq 0) {
     Write-Host "prepush: no Kotlin or Rust changes against $Base"

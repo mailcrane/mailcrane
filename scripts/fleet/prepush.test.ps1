@@ -47,8 +47,8 @@ try {
     # Git for Windows keeps git.exe in cmd\ or mingw64\bin and sh.exe in bin\: walk up from git.exe to the folder that has bin\sh.exe.
     $gitRoot = Split-Path (Get-Command git).Source -Parent
     while ($gitRoot -and -not (Test-Path -LiteralPath (Join-Path $gitRoot 'bin\sh.exe'))) { $gitRoot = Split-Path $gitRoot -Parent }
-    $sh = Join-Path $gitRoot 'bin\sh.exe'
-    if (Test-Path -LiteralPath $sh) {
+    $sh = if ($gitRoot) { Join-Path $gitRoot 'bin\sh.exe' } else { '' }
+    if ($sh -and (Test-Path -LiteralPath $sh)) {
         $shScript = (Join-Path $PSScriptRoot 'prepush.sh') -replace '\\', '/'
         $out = (& $sh $shScript origin/main 2>&1 | ForEach-Object { "$_" }) -join "`n"
         Check ($LASTEXITCODE -eq 2 -and $out -match 'prepush: no merge base with origin/main; fetch it \(git fetch origin main\) and run again') "prepush.sh, no origin/main: exit 2 with the fetch message, never 0 (got $LASTEXITCODE):`n$out"
