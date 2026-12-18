@@ -52,6 +52,8 @@ data class SmimeCertificatesState(
     val loadFailed: Boolean = false,
     val prompt: SmimePasswordPrompt? = null,
     val confirmRemove: SmimeCertificate? = null,
+    /** The account [confirmRemove] was listed under: the one Remove acts on, whatever is selected by then. */
+    val removeAccountId: Long? = null,
     val removing: Boolean = false,
     val error: SmimeError? = null,
     val notice: SmimeNotice? = null,
@@ -76,8 +78,11 @@ class SmimeCertificatesViewModel
         private var pendingFile: ByteArray? = null
         private var noticeSeq = 0L
 
-        /** The accounts last offered: applied again when a password dialog closes, since it holds the account. */
+        /** The accounts last offered: applied again when a password or remove dialog closes, as each holds one. */
         private var accountIds: List<Long>? = null
+
+        /** A file picked before any account was known (the activity was recreated under the picker). */
+        private var pendingUri: Uri? = null
 
         /** Whether a picked file is held: for tests, which check none outlives the import. */
         internal val holdsFile: Boolean get() = pendingFile != null
@@ -85,13 +90,28 @@ class SmimeCertificatesViewModel
         /** The accounts the screen offers: keeps the chosen one while it exists, else takes the first. */
         fun setAccounts(ids: List<Long>) {
             accountIds = ids
+            // A remove not yet confirmed for an account that has gone has nothing left to remove.
+            mutableState.update {
+                if (it.confirmRemove != null && !it.removing && it.removeAccountId !in ids) {
+                    it.copy(confirmRemove = null, removeAccountId = null)
+                } else {
+                    it
+                }
+            }
             val current = mutableState.value.accountId
             val next = current?.takeIf { it in ids } ?: ids.firstOrNull()
             if (next != current || (next != null && mutableState.value.certificates == null)) selectAccount(next)
+            if (mutableState.value.accountId != null) {
+                pendingUri?.let { uri ->
+                    pendingUri = null
+                    filePicked(uri)
+                }
+            }
         }
 
+        /** Switches account, unless a password or remove dialog is open: it is for the account it opened under. */
         fun selectAccount(id: Long?) {
-            if (mutableState.value.prompt != null) return
+            if (mutableState.value.prompt != null || mutableState.value.confirmRemove != null) return
             mutableState.update { it.copy(accountId = id, certificates = null, loadFailed = false) }
             if (id != null) reload(id)
         }
@@ -123,7 +143,12 @@ class SmimeCertificatesViewModel
 
         /** The picker returned [uri]: read it once, then ask for its password. */
         fun filePicked(uri: Uri) {
-            if (mutableState.value.prompt != null || mutableState.value.accountId == null) return
+            if (mutableState.value.prompt != null) return
+            if (mutableState.value.accountId == null) {
+                // The page is new and its accounts not set yet: the file is read once they are.
+                pendingUri = uri
+                return
+            }
             viewModelScope.launch {
                 val read =
                     try {
@@ -202,18 +227,21 @@ class SmimeCertificatesViewModel
         }
 
         fun askRemove(certificate: SmimeCertificate) {
-            mutableState.update { it.copy(confirmRemove = certificate) }
+            mutableState.update {
+                if (it.accountId == null) it else it.copy(confirmRemove = certificate, removeAccountId = it.accountId)
+            }
         }
 
         fun cancelRemove() {
             if (mutableState.value.removing) return
-            mutableState.update { it.copy(confirmRemove = null) }
+            mutableState.update { it.copy(confirmRemove = null, removeAccountId = null) }
+            applyAccounts()
         }
 
         fun confirmRemove() {
             val start = mutableState.value
             val certificate = start.confirmRemove ?: return
-            val accountId = start.accountId ?: return
+            val accountId = start.removeAccountId ?: return
             if (start.removing) return
             mutableState.update { it.copy(removing = true) }
             viewModelScope.launch {
@@ -225,19 +253,30 @@ class SmimeCertificatesViewModel
                         } else {
                             { this }
                         }
-                    } catch (_: SmimeFailure.KeyStore) {
-                        // The row is gone; the key's alias goes at the next start's sweep.
-                        { copy(notice = notice(SmimeNotice.Kind.RemovedKeyLeft)) }
                     } catch (failure: SmimeFailure) {
-                        { copy(error = SmimeError(R.string.smime_remove_failed_title, smimeFailureText(failure))) }
+                        if (failure.isKeyFailure()) {
+                            // The core deletes the row first, so it is gone; the key's alias goes at the next
+                            // start's sweep.
+                            { copy(notice = notice(SmimeNotice.Kind.RemovedKeyLeft)) }
+                        } else {
+                            { copy(error = SmimeError(R.string.smime_remove_failed_title, smimeFailureText(failure))) }
+                        }
                     } catch (cancelled: CancellationException) {
                         throw cancelled
                     } catch (_: Exception) {
                         // A fault in the bindings (a panic comes as InternalException): its message is never shown.
                         { copy(error = SmimeError(R.string.smime_remove_failed_title, R.string.smime_unexpected)) }
                     }
-                mutableState.update { it.copy(confirmRemove = null, removing = false).outcome() }
-                reload(accountId)
+                mutableState.update {
+                    it
+                        .copy(
+                            confirmRemove = null,
+                            removeAccountId = null,
+                            removing = false,
+                        ).outcome()
+                }
+                if (mutableState.value.accountId == accountId) reload(accountId)
+                applyAccounts()
             }
         }
 
@@ -270,6 +309,31 @@ class SmimeCertificatesViewModel
             pendingFile?.fill(0)
             pendingFile = null
         }
+    }
+
+/** The keystore codes: from a remove, the row is already gone and only the key was left behind. */
+private fun SmimeFailure.isKeyFailure(): Boolean =
+    when (this) {
+        is SmimeFailure.KeyStore,
+        is SmimeFailure.KeyInvalidated,
+        is SmimeFailure.AuthenticationRequired,
+        is SmimeFailure.KeyUnsupported,
+        -> true
+        // No else: a new code has to say which side it is on.
+        is SmimeFailure.WrongPassword,
+        is SmimeFailure.Malformed,
+        is SmimeFailure.LegacyCipher,
+        is SmimeFailure.OverLimit,
+        is SmimeFailure.NoKey,
+        is SmimeFailure.NoMatchingCertificate,
+        is SmimeFailure.UnsupportedKey,
+        is SmimeFailure.BadCertificate,
+        is SmimeFailure.Unusable,
+        is SmimeFailure.WeakKey,
+        is SmimeFailure.NotATestKey,
+        is SmimeFailure.NoAccount,
+        is SmimeFailure.Storage,
+        -> false
     }
 
 /**

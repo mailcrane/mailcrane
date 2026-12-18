@@ -25,7 +25,9 @@ interface SmimeCertificatesCore {
 
     /**
      * Removes the certificate with [fingerprint] and, for an own one, its key. Returns whether a row was removed.
-     * @throws SmimeFailure ([SmimeFailure.KeyStore] when the row is gone but the key's deletion failed)
+     * @throws SmimeFailure (a keystore code, [SmimeFailure.KeyStore], [SmimeFailure.KeyInvalidated],
+     *   [SmimeFailure.AuthenticationRequired] or [SmimeFailure.KeyUnsupported], when the row is gone but deleting an
+     *   own certificate's key failed: the core deletes the row first)
      */
     suspend fun remove(
         accountId: Long,

@@ -62,6 +62,8 @@ private class FakeSmimeCore : SmimeCertificatesCore {
     var importFailure: SmimeFailure? = null
     var imported: SmimeCertificate = smimeCert()
     var removeResult: () -> Boolean = { true }
+    var removeGate: CompletableDeferred<Unit>? = null
+    val removedFrom = mutableListOf<Long>()
     val files = mutableListOf<ByteArray>()
     val passwords = mutableListOf<ByteArray>()
     val passwordTexts = mutableListOf<String>()
@@ -92,6 +94,8 @@ private class FakeSmimeCore : SmimeCertificatesCore {
         accountId: Long,
         fingerprint: String,
     ): Boolean {
+        removedFrom += accountId
+        removeGate?.await()
         val result = removeResult()
         stored[accountId]?.removeAll { it.fingerprint == fingerprint }
         return result
@@ -418,6 +422,81 @@ class SmimeCertificatesViewModelTest {
             "Removed. Secure storage will clean up the key next time the app starts",
             app.getString(R.string.smime_removed_key_left),
         )
+    }
+
+    /** Review of #2446: the core deletes the row before the key, so any keystore code means "removed, key left". */
+    @Test
+    fun everyKeystoreCodeFromRemoveSaysTheRowWent() {
+        val codes =
+            listOf(
+                SmimeFailure.KeyStore(),
+                SmimeFailure.KeyInvalidated(),
+                SmimeFailure.AuthenticationRequired(),
+                SmimeFailure.KeyUnsupported(),
+            )
+        for (code in codes) {
+            core.stored[1] = mutableListOf(smimeCert())
+            val vm = viewModel()
+            core.removeResult = { throw code }
+            vm.askRemove(smimeCert())
+            vm.confirmRemove()
+            assertEquals(
+                code::class.simpleName,
+                SmimeNotice.Kind.RemovedKeyLeft,
+                vm.state.value.notice
+                    ?.kind,
+            )
+            assertNull(code::class.simpleName, vm.state.value.error)
+        }
+    }
+
+    /** Review of #2446 (blocking): Remove never acts on an account the user didn't confirm it for. */
+    @Test
+    fun aRemoveForAnAccountThatWentRemovesNothingElsewhere() {
+        val shared = smimeCert()
+        core.stored[1] = mutableListOf(shared)
+        core.stored[2] = mutableListOf(shared)
+        val vm = viewModel(listOf(1, 2))
+        vm.askRemove(shared)
+        // Account 1 is removed while "Remove the certificate?" is showing.
+        vm.setAccounts(listOf(2))
+        assertNull(vm.state.value.confirmRemove)
+        assertEquals(2L, vm.state.value.accountId)
+        vm.confirmRemove()
+        assertEquals(emptyList<Long>(), core.removedFrom)
+        assertEquals(listOf(shared), core.stored[2])
+    }
+
+    @Test
+    fun aRemoveUnderWayStaysWithItsAccount() {
+        val shared = smimeCert()
+        core.stored[1] = mutableListOf(shared)
+        core.stored[2] = mutableListOf(shared)
+        val gate = CompletableDeferred<Unit>()
+        core.removeGate = gate
+        val vm = viewModel(listOf(1, 2))
+        vm.askRemove(shared)
+        vm.confirmRemove()
+        // The account list changes mid-call: the switch waits, and the call stays on account 1.
+        vm.setAccounts(listOf(2))
+        vm.selectAccount(2)
+        assertEquals(1L, vm.state.value.accountId)
+        gate.complete(Unit)
+        assertEquals(listOf(1L), core.removedFrom)
+        assertEquals(listOf(shared), core.stored[2])
+        assertEquals(2L, vm.state.value.accountId)
+        assertEquals(listOf(shared), vm.state.value.certificates)
+    }
+
+    /** Review of #2446: a file picked while the page was being recreated waits for its account. */
+    @Test
+    fun aFilePickedBeforeTheAccountsAreKnownIsReadOnceTheyAre() {
+        val vm = SmimeCertificatesViewModel(core, files)
+        vm.filePicked(uri)
+        assertNull(vm.state.value.prompt)
+        vm.setAccounts(listOf(1))
+        assertEquals(SmimePasswordPrompt(), vm.state.value.prompt)
+        assertTrue(vm.holdsFile)
     }
 
     @Test
