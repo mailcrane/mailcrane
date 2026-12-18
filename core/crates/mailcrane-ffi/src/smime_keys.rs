@@ -280,9 +280,11 @@ pub trait PlatformSmimeKeys: Send + Sync {
     /// missing entry is `Ok(false)` or `Err(AliasMissing)`. A store that can't answer is an
     /// error (`Failed`), never `Ok(false)`.
     ///
-    /// Cost: one key load and one started, never finished signature per call; nothing is
-    /// signed. The core asks it once per own certificate when it chooses a scheme or sends, and
-    /// never caches the answer: a key can be invalidated between two calls.
+    /// The probe must not leave a keystore operation open (#2469 review): Android signs an
+    /// all-zero digest to the end and drops the result. Cost: one key load and one finished
+    /// signature per call. The core asks it once per own certificate when it chooses a scheme,
+    /// sends, or lists the certificates, never to decrypt, and never caches the answer: a key
+    /// can be invalidated between two calls.
     fn key_usable(&self, alias: String) -> Result<bool, SmimeKeysError>;
 
     /// Whether the key under `alias` is inside secure hardware (`KeyInfo.isInsideSecureHardware`).
@@ -368,8 +370,8 @@ impl ForeignSmimeKeys {
     /// `Ok(false)` for a missing or permanently invalidated key, which is no key at all for
     /// choosing a certificate; an error for a keystore that couldn't answer (not installed,
     /// `Failed`, `AuthenticationRequired`, `Unsupported`), which a send reports as
-    /// `KeyUnavailable` rather than "no key". Loads the key on every call (no signature), and is
-    /// never cached: a key can be invalidated between two calls.
+    /// `KeyUnavailable` rather than "no key". The platform signs once per call to find out, and
+    /// it is never cached: a key can be invalidated between two calls.
     pub(crate) fn key_usable(&self, alias: &str) -> Result<bool, KeyOpsError> {
         match self.platform()?.key_usable(alias.to_owned()) {
             Ok(usable) => Ok(usable),
@@ -470,7 +472,7 @@ impl SmimeKeyStore for ForeignSmimeKeys {
 
     /// Whether an entry is stored under `alias`, usable or not (the platform's `has_key`): an
     /// import must never replace a key it couldn't see (#666), invalidated or not. Choosing a
-    /// key asks [`SmimeKeyOps::has_key`] instead.
+    /// key asks [`Self::key_usable`] instead.
     fn key_present(&self, alias: &str) -> Result<bool, KeyOpsError> {
         self.platform()?
             .has_key(alias.to_owned())

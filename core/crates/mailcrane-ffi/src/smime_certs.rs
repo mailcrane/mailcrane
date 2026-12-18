@@ -11,7 +11,7 @@ use std::sync::Arc;
 use mailcrane_core::smime::{
     self, KeyOpsError, Pkcs12Error, SmimeCertRow, SmimeCertSource, SmimeError,
 };
-use mailcrane_smime::{SmimeKeyOps, SmimeKeyStore};
+use mailcrane_smime::SmimeKeyStore;
 use mailcrane_store::{AccountId, Store};
 use zeroize::Zeroizing;
 
@@ -154,7 +154,14 @@ fn record(keys: &ForeignSmimeKeys, row: SmimeCertRow) -> SmimeCertificate {
     let alias = smime::key_alias(row.account, &row.fingerprint);
     // Only an own certificate's key is ours to look up; a peer's never has one. Usable, not
     // just stored (#2452): an invalidated key is listed without a key, as the send sees it.
-    let has_key = row.source == SmimeCertSource::Own && keys.key_usable(&alias).unwrap_or(false);
+    // Only a definite "not usable" says so: a probe that fails (a busy StrongBox, a key that
+    // wants the user) falls back to "stored", so a working key is never shown as missing and
+    // offered for removal.
+    let has_key = row.source == SmimeCertSource::Own
+        && keys
+            .key_usable(&alias)
+            .or_else(|_| keys.key_present(&alias))
+            .unwrap_or(false);
     SmimeCertificate {
         hardware_backed: has_key && keys.hardware_backed(&alias),
         has_key,
@@ -371,6 +378,7 @@ pub(crate) mod tests {
 
     use super::*;
     use crate::smime_keys::tests::{bridge, fixture, FakePlatformSmimeKeys};
+    use crate::smime_keys::SmimeKeysError;
     use mailcrane_store::{NewAccount, Security};
 
     const PASSWORD: &[u8] = b"fixture-password";
@@ -485,6 +493,21 @@ pub(crate) mod tests {
             .unwrap();
         let fpr = import(&s, a, "alice-pbes2-aes.p12").unwrap().fingerprint;
         let alias = smime::key_alias(a, &fpr);
+        // A probe that can't answer is not "no key": the stored key is listed as there.
+        for err in [
+            SmimeKeysError::Failed {
+                reason: "keystore".to_owned(),
+            },
+            SmimeKeysError::AuthenticationRequired,
+        ] {
+            s.fake.fail_usable_with(Some(err.clone()));
+            let listed = list_with(&s.db, &s.keys, a.0).unwrap();
+            assert!(
+                listed[0].has_key,
+                "{err:?}: a working key is listed as missing"
+            );
+        }
+        s.fake.fail_usable_with(None);
         s.fake.invalidate(&alias);
         let listed = list_with(&s.db, &s.keys, a.0).unwrap();
         assert_eq!(listed.len(), 1);

@@ -99,7 +99,10 @@ pub trait SmimeKeyOps: Send + Sync {
         wrapped: &[u8],
     ) -> Result<Zeroizing<Vec<u8>>, KeyOpsError>;
 
-    /// Whether a usable key is stored under `alias`.
+    /// Whether a key is stored under `alias`. It may still fail to work (a platform can
+    /// invalidate a key and keep its entry, #2452): decrypt finds that out at the unwrap. A
+    /// caller that chooses an own key to sign or send with asks a "usable" check instead (the
+    /// FFI's `SendKeys` wraps the platform keys for that).
     fn has_key(&self, alias: &str) -> bool;
 }
 
