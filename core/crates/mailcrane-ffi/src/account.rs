@@ -512,7 +512,21 @@ async fn add_oauth_revoking(
         // already revoked by the attach. `NotFound`: another removal deleted
         // the row and revokes what it found. Not waited for.
         drop(store);
-        drop(remove_account_revoking(db_path, secrets, id.0, how));
+        match remove_account_revoking(db_path, secrets, id.0, how) {
+            Ok(handle) => drop(handle),
+            Err(RemoveAccountFailure::NotFound) => {}
+            // Its secrets couldn't be deleted (the keychain that failed the
+            // write, still failing): the row goes anyway, as before #2413, so
+            // the user isn't left with a broken account that blocks adding
+            // it again (#346). What the keychain may still hold no account
+            // reads; its token was revoked above.
+            Err(_) => {
+                tracing::warn!(account = id.0, "failed add's removal failed; row deleted");
+                if let Ok(store) = Store::open(db_path) {
+                    let _ = store.delete_account(id);
+                }
+            }
+        }
         return Err(AddAccountError::SaveFailed);
     }
     Ok(id.0)

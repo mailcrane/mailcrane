@@ -789,6 +789,54 @@ async fn a_failed_add_whose_write_was_kept_leaves_nothing_stored() {
     none_live(&server).await;
 }
 
+/// A secret store that is locked: no write or delete works (#2413 review).
+struct Locked {
+    inner: MemorySecretStore,
+}
+
+impl SecretStore for Locked {
+    // Not shared: work runs in the caller (#1816).
+    fn shared(&self) -> Option<std::sync::Arc<dyn SecretStore>> {
+        None
+    }
+    fn put(&self, _: &SecretKey, _: &Secret) -> Result<(), SecretError> {
+        Err(SecretError::Unavailable)
+    }
+    fn get(&self, key: &SecretKey) -> Result<Option<Secret>, SecretError> {
+        self.inner.get(key)
+    }
+    fn delete(&self, _: &SecretKey) -> Result<(), SecretError> {
+        Err(SecretError::Unavailable)
+    }
+}
+
+/// #2413 review: with the keychain locked, the removal a failed add runs
+/// can't delete its secrets and fails; the row goes anyway, so the same
+/// account can be added again once the keychain works, and the token is
+/// still revoked.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_failed_add_with_a_locked_keychain_leaves_no_row() {
+    let server = FakeTokenEndpoint::start().await.expect("server");
+    let dir = tempfile::tempdir().expect("tempdir");
+    let (path, _) = new_database(&dir);
+    let how = revocation(&server, true);
+    let locked = Locked {
+        inner: MemorySecretStore::new(),
+    };
+    assert_eq!(
+        add_signed_in(&server, &path, &locked, &how).await,
+        Err(AddAccountError::SaveFailed)
+    );
+    let store = Store::open(&path).expect("store");
+    assert!(store.list_accounts().expect("list").is_empty(), "no row");
+    none_live(&server).await;
+    let secrets = MemorySecretStore::new();
+    assert!(
+        add_signed_in(&server, &path, &secrets, &how).await.is_ok(),
+        "added again"
+    );
+}
+
 /// #2413: an add whose attach runs while a removal of its new id is still
 /// under way (a tombstone with nothing finished): its row goes through the
 /// removal path, not a bare delete, so the token the attach kept for the
