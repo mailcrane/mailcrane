@@ -914,6 +914,14 @@ struct Frame {
     /// Its own text colour, when it sets one (never [`Paint::Current`]: on
     /// `color` that inherits, so it is `None`).
     color: Option<Paint>,
+    /// `<a href>`, which the WebView's UA rule `a:-webkit-any-link { color:
+    /// -webkit-link }` draws in the link colour (#2408): with no own colour,
+    /// that colour, not the inherited one.
+    link: bool,
+    /// Its last `color` declaration was `inherit`, `unset` or
+    /// `currentcolor`: the parent's colour, even on a link (#2408), where
+    /// `revert` is the UA rule's link colour.
+    color_from_parent: bool,
     /// Its own background colour; [`Paint::Current`] is its text colour,
     /// and [`Paint::FromCurrent`] is computed from it, in
     /// [`Visibility::look`].
@@ -972,6 +980,9 @@ impl Frame {
     fn new(name: &str, attrs: &[(&str, String)], parent: Option<&Frame>) -> Self {
         let mut frame = Self {
             name: name.to_owned(),
+            // `:any-link` is an `a` with an `href`, whatever its value; the
+            // sanitiser keeps only the ones it allows (#2408).
+            link: name == "a" && attrs.iter().any(|(n, _)| n.eq_ignore_ascii_case("href")),
             ..Self::default()
         };
         for (attr, value) in attrs {
@@ -1105,9 +1116,15 @@ impl Frame {
             // the parent's own value as it is computed, `currentcolor` still
             // a keyword (CSS Color 4 §6.4; review round 1), so it is this
             // frame's own text colour.
+            // On a link (#2408), `inherit`, `unset` and `currentcolor` take
+            // the parent's colour; `revert` and `revert-layer` roll back to
+            // the UA rule, the link colour (CSS Cascade 4 §7.3).
             "color" => match (css_wide(value), parse_colour(value)) {
                 (Some(true), _) => self.color = Some(Paint::Known(Rgba::BLACK)),
-                (Some(false), _) | (None, Some(Paint::Current)) => self.color = None,
+                (Some(false), _) | (None, Some(Paint::Current)) => {
+                    self.color = None;
+                    self.color_from_parent = !matches!(value, "revert" | "revert-layer");
+                }
                 (None, Some(c)) => self.color = Some(c),
                 (None, None) => {}
             },
@@ -1334,10 +1351,14 @@ impl Frame {
 
 /// A colour as [`Visibility::look`] resolves it (#2401): numbers, one
 /// from the WebView's palette, known only by its text, or one nested too
-/// deep to read, which may hide the text (review round 1).
+/// deep to read, which may hide the text (review round 1), or the link
+/// colour, one of two (#2408).
 #[derive(Clone)]
 enum Seen<'a> {
     Rgba(Rgba),
+    /// One of two colours, as a link is drawn unvisited or visited
+    /// (#2408), which the sender can't know: either may be the one drawn.
+    Either(Rgba, Rgba),
     Unpinned(Cow<'a, str>),
     Unreadable,
 }
@@ -1351,6 +1372,10 @@ impl<'a> Seen<'a> {
             Paint::Current => current.clone(),
             Paint::FromCurrent(r) => match current {
                 Seen::Rgba(c) => r.resolve(*c).map_or(Seen::Unreadable, Seen::Rgba),
+                Seen::Either(a, b) => match (r.resolve(*a), r.resolve(*b)) {
+                    (Some(a), Some(b)) => Seen::Either(a, b),
+                    _ => Seen::Unreadable,
+                },
                 // From a palette colour: read again with it in place of
                 // `currentcolor`, so numbers that ignore it are computed
                 // (self-review: `rgb(from currentcolor 255 255 255)`).
@@ -1366,6 +1391,20 @@ impl<'a> Seen<'a> {
                 Seen::Unreadable => Seen::Unreadable,
             },
             Paint::Unreadable => Seen::Unreadable,
+        }
+    }
+
+    /// The link colour (#2408): LinkText or VisitedText.
+    const LINK: Self = Seen::Either(Rgba::LINK_TEXT, Rgba::VISITED_TEXT);
+
+    /// The colours it may be drawn in, as two, one per link state (the
+    /// same twice for one colour); `None` for one known only by its text or
+    /// not read.
+    fn states(&self) -> Option<[Rgba; 2]> {
+        match self {
+            Seen::Rgba(c) => Some([*c, *c]),
+            Seen::Either(a, b) => Some([*a, *b]),
+            Seen::Unpinned(_) | Seen::Unreadable => None,
         }
     }
 }
@@ -1573,27 +1612,38 @@ impl Visibility {
         // (review round 1).
         let mut color = Seen::Rgba(Rgba::BLACK);
         let mut background = Seen::Rgba(Rgba::WHITE);
+        // A link with no colour of its own is drawn in the link colour,
+        // not the inherited one (#2408): the UA rule is on the `a`.
         for f in &self.stack {
             if let Some(paint) = &f.color {
                 color = Seen::of(paint, &color);
+            } else if f.link && !f.color_from_parent {
+                color = Seen::LINK;
             }
             let Some(paint) = &f.background else {
                 continue;
             };
             let drawn = Seen::of(paint, &color);
-            if !matches!(drawn, Seen::Rgba(c) if c.is_transparent()) {
+            if !drawn
+                .states()
+                .is_some_and(|s| s.iter().all(|c| c.is_transparent()))
+            {
                 background = drawn;
             }
         }
         // A colour from the WebView's palette is compared only with the same
         // one; with any other, this can't tell, so the text is seen, as
-        // before #2401. One nested too deep to read may hide it.
+        // before #2401. One nested too deep to read may hide it. A link
+        // colour hides the text when either state does (#2408): text and
+        // background in the same state, as one link is in one.
         let colour_hides = match (&color, &background) {
             (Seen::Unreadable, _) | (_, Seen::Unreadable) => true,
-            (Seen::Rgba(c), _) if c.is_transparent() => true,
-            (Seen::Rgba(c), Seen::Rgba(b)) => c.looks_like(*b),
             (Seen::Unpinned(c), Seen::Unpinned(b)) => c == b,
-            _ => false,
+            (c, b) => match (c.states(), b.states()) {
+                (Some(c), _) if c.iter().any(|c| c.is_transparent()) => true,
+                (Some(c), Some(b)) => c.iter().zip(b).any(|(c, b)| c.looks_like(b)),
+                _ => false,
+            },
         };
         let nearest = |get: fn(&Frame) -> Option<Len>| self.stack.iter().rev().find_map(get);
         let letter = nearest(|f| f.letter_spacing);

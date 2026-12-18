@@ -159,7 +159,11 @@ fn named(v: &str) -> Option<Rgba> {
 /// page's own pair is read as the defaults the visibility check assumes:
 /// Canvas and Field are its white background, CanvasText and FieldText its
 /// black text. In dark mode both sides swap together, so text in one on the
-/// other is hidden either way. Every other one is the WebView's palette:
+/// other is hidden either way. LinkText, VisitedText and ActiveText are
+/// Chromium's light defaults, the colours link text is drawn in (#2408): no
+/// page the app shows sets `color-scheme`, so the WebView draws them light.
+/// If it ever darkens pages, LinkText becomes #9E9EFF and these must change.
+/// Every other one is the WebView's palette:
 /// [`Paint::Unpinned`], named by its §6.2 colour so aliases compare equal.
 fn system(v: &str) -> Option<Paint> {
     if !SYSTEM.contains(&v) {
@@ -178,6 +182,11 @@ fn system(v: &str) -> Option<Paint> {
     Some(match v {
         "canvas" | "field" => Paint::Known(Rgba::WHITE),
         "canvastext" | "fieldtext" => Paint::Known(Rgba::BLACK),
+        // The link colours the check draws link text in (#2408), so a
+        // background in one compares by numbers.
+        "linktext" => Paint::Known(Rgba::LINK_TEXT),
+        "visitedtext" => Paint::Known(Rgba::VISITED_TEXT),
+        "activetext" => Paint::Known(Rgba::ACTIVE_TEXT),
         _ => Paint::Unpinned(v.to_owned()),
     })
 }
