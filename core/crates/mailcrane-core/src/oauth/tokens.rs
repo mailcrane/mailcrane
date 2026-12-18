@@ -71,6 +71,14 @@ struct Inner {
     /// a double tap, the tombstone stays while one removal is still under
     /// way, though the other failed (#1881 review).
     removing: HashMap<(String, i64), usize>,
+    /// Tombstoned accounts whose removal finished (#2393 review): one
+    /// deleted the row, or found it gone. Only for these is a refresh token
+    /// dropped after the removal revoked: a removal that couldn't tell
+    /// ([`TokenCache::removal_unsettled`]) may have left the row and its
+    /// stored token, and Google revokes the whole grant for any of its
+    /// refresh tokens, so revoking the dropped one would kill the stored
+    /// one too.
+    finished: HashSet<(String, i64)>,
     /// One refresh at a time per account (#1639): the lock a refresh holds
     /// from reading the refresh token to saving the answer. Only accounts
     /// with a refresh out or waiting have one: the last to finish takes it
@@ -326,6 +334,11 @@ impl TokenCache {
             // memory in its place (#1881): the removal revokes it once it
             // succeeds, and the account uses it if the removal fails.
             let pending = inner.removing.contains_key(&key);
+            // Revoked only once the removal finished (#2393 review): a
+            // removal that couldn't tell leaves nothing pending, but may
+            // have left the account and its stored token, which a revoke
+            // would kill too at a provider that revokes the whole grant.
+            let finished = inner.finished.contains(&key);
             match &tokens.refresh_token {
                 Some(refresh) if pending => {
                     inner
@@ -360,12 +373,13 @@ impl TokenCache {
             // this refresh knows the token the provider now holds live, so
             // its caller revokes it (#1881). A provider that answered with
             // the token sent gets it revoked twice, a no-op (RFC 7009 §2.2).
+            // After a removal that couldn't tell, it is dropped unrevoked.
             return Kept {
                 result: Err(OAuthError::ReauthRequired),
                 dropped: tokens
                     .refresh_token
                     .as_ref()
-                    .filter(|_| !pending)
+                    .filter(|_| finished && !pending)
                     .map(|refresh| zeroize::Zeroizing::new(refresh.clone())),
             };
         }
@@ -425,6 +439,7 @@ impl TokenCache {
             }
         }
         inner.removing.remove(&key);
+        inner.finished.remove(&key);
         inner.removed.remove(&key);
     }
 
@@ -448,6 +463,7 @@ impl TokenCache {
         let key = (scope.to_owned(), account);
         let mut inner = self.lock();
         inner.removing.remove(&key);
+        inner.finished.insert(key.clone());
         let late = inner
             .unsaved
             .remove(&key)
@@ -472,7 +488,8 @@ impl TokenCache {
     /// under way, the row gone some other way, is
     /// [`TokenCache::removal_succeeded`]: it takes and returns the tokens
     /// to revoke. A removal that wasn't counted (its tombstone came after
-    /// one succeeded) takes nothing.
+    /// one succeeded, or after one that couldn't tell) takes nothing, but
+    /// marks the removal finished: the row is gone (#2393 review).
     pub fn removal_found_row_gone(
         &self,
         scope: &str,
@@ -490,7 +507,10 @@ impl TokenCache {
                 drop(inner);
                 self.removal_succeeded(scope, account, read)
             }
-            None => Vec::new(),
+            None => {
+                inner.finished.insert(key);
+                Vec::new()
+            }
         }
     }
 

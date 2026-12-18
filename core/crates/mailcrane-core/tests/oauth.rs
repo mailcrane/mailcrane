@@ -399,6 +399,52 @@ async fn a_sign_in_saved_for_a_kept_account_revokes_nothing() {
     assert!(server.revoked().is_empty(), "nothing revoked");
 }
 
+/// #2393 review: a removal that failed and couldn't tell whether the row is
+/// still there leaves the tombstone with nothing pending, but didn't finish:
+/// the account and its stored token may still be there. A sign-in saved
+/// then is dropped, never revoked: Google revokes the whole grant for any
+/// of its refresh tokens, which would kill the account's stored one too.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_sign_in_saved_after_an_unsettled_removal_revokes_nothing() {
+    let server = FakeTokenEndpoint::start().await.expect("server");
+    let roots = [server.root_cert_der().to_vec()];
+    let p = provider(&server);
+    let secrets = MemorySecretStore::new();
+    let cache = TokenCache::new();
+    cache.remove_account(DB, 5);
+    cache.removal_unsettled(DB, 5);
+    let tokens = sign_in(&server).await;
+    assert_eq!(
+        cache
+            .save_signed_in(&secrets, DB, 5, &tokens, 0, T, Some(&p), &roots)
+            .await,
+        Err(OAuthError::ReauthRequired),
+        "still tombstoned"
+    );
+    assert_eq!(cache.cached(DB, 5, 60), None, "nothing cached");
+    // A revoke would run on a thread of its own: give it time to land.
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    assert!(server.revoked().is_empty(), "nothing revoked");
+    assert_eq!(server.live_refresh_tokens(), server.issued_refresh_tokens());
+    // A removal that then finds the row gone finished it: a sign-in saved
+    // after that is revoked again.
+    cache.remove_account(DB, 5);
+    assert!(cache.removal_found_row_gone(DB, 5, None).is_empty());
+    let late = sign_in(&server).await;
+    assert_eq!(
+        cache
+            .save_signed_in(&secrets, DB, 5, &late, 0, T, Some(&p), &roots)
+            .await,
+        Err(OAuthError::ReauthRequired)
+    );
+    let deadline = std::time::Instant::now() + Duration::from_secs(60);
+    while server.revoked().is_empty() && std::time::Instant::now() < deadline {
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    let dropped = late.refresh_token.clone().expect("refresh token");
+    assert_eq!(server.revoked(), [dropped], "only the late one");
+}
+
 /// The account's stored refresh token, as text.
 fn stored(secrets: &MemorySecretStore, account: i64) -> Option<String> {
     secrets
