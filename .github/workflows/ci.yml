@@ -948,23 +948,28 @@ jobs:
         env:
           ANDROID_NDK_HOME: ${{ env.ANDROID_HOME }}/ndk/${{ env.NDK_VERSION }}
         run: |
-          # The debug BuildConfig's CRYPTO_UI line: from the generated source, or from the class
-          # with javap if AGP emits BuildConfig as bytecode. The device tests' BuildConfig has no
-          # such field, so it is left out.
+          # The debug BuildConfig's CRYPTO_UI line: from the generated source, or with javap if AGP
+          # emits BuildConfig as bytecode (a jar, or a loose class). The device tests' BuildConfig
+          # has no such field, so it is left out.
           crypto_ui() {
             local f
             f=$(find app/build/generated -path '*/buildConfig/debug/*' -name BuildConfig.java | head -n 1)
-            if [ -z "$f" ]; then
-              f=$(find app/build/intermediates -path '*debug*' -not -path '*ndroidTest*' -name BuildConfig.class | head -n 1)
+            if [ -n "$f" ]; then
+              grep -h 'CRYPTO_UI' "$f"
+              return
             fi
-            if [ -z "$f" ]; then
-              echo "::error title=crypto-ui APK::no debug BuildConfig under app/build" >&2
-              return 1
+            f=$(find app/build/intermediates -path '*debug*' -not -path '*ndroidTest*' -iname '*buildconfig*.jar' | head -n 1)
+            if [ -n "$f" ]; then
+              javap -constants -cp "$f" app.mailcrane.BuildConfig | grep 'CRYPTO_UI'
+              return
             fi
-            case "$f" in
-              *.java) grep -h 'CRYPTO_UI' "$f" ;;
-              *) javap -constants "$f" | grep 'CRYPTO_UI' ;;
-            esac
+            f=$(find app/build/intermediates -path '*debug*' -not -path '*ndroidTest*' -name BuildConfig.class | head -n 1)
+            if [ -n "$f" ]; then
+              javap -constants "$f" | grep 'CRYPTO_UI'
+              return
+            fi
+            echo "::error title=crypto-ui APK::no debug BuildConfig under app/build" >&2
+            return 1
           }
           expect() {
             local line
