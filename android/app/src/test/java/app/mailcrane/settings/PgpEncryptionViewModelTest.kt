@@ -1,6 +1,7 @@
 package app.mailcrane.settings
 
 import android.app.Application
+import app.mailcrane.R
 import app.mailcrane.core.PgpFailure
 import app.mailcrane.security.AppLock
 import kotlinx.coroutines.CompletableDeferred
@@ -103,7 +104,7 @@ class PgpEncryptionViewModelTest {
         assertEquals(listOf(true), core.screenLockCalls)
         assertEquals(false, vm.state.value.screenLock)
         assertFalse(vm.state.value.screenLockBusy)
-        assertFalse(vm.state.value.screenLockFailed)
+        assertNull(vm.state.value.screenLockError)
         assertNull(core.screenLock[1])
     }
 
@@ -113,7 +114,7 @@ class PgpEncryptionViewModelTest {
         val vm = viewModel()
         vm.setScreenLock(true, deviceLockSet = true)
         assertEquals(false, vm.state.value.screenLock)
-        assertTrue(vm.state.value.screenLockFailed)
+        assertEquals(R.string.pgp_screen_lock_failed, vm.state.value.screenLockError)
     }
 
     @Test
@@ -123,7 +124,7 @@ class PgpEncryptionViewModelTest {
         vm.setScreenLock(true, deviceLockSet = true)
         vm.authUnavailable()
         assertEquals(false, vm.state.value.screenLock)
-        assertTrue(vm.state.value.screenLockFailed)
+        assertEquals(R.string.pgp_unlock_unavailable, vm.state.value.screenLockError)
         assertNull(vm.state.value.auth)
     }
 
@@ -137,7 +138,7 @@ class PgpEncryptionViewModelTest {
         assertEquals(listOf(true, true), core.screenLockCalls)
         assertNull(vm.state.value.auth)
         assertFalse(vm.state.value.screenLockBusy)
-        assertTrue(vm.state.value.screenLockFailed)
+        assertEquals(R.string.pgp_unlock_use_credential, vm.state.value.screenLockError)
         assertEquals(false, vm.state.value.screenLock)
     }
 
@@ -148,8 +149,7 @@ class PgpEncryptionViewModelTest {
         assertTrue(core.screenLockCalls.isEmpty())
         assertEquals(false, vm.state.value.screenLock)
         assertFalse(vm.state.value.screenLockBusy)
-        assertTrue(vm.state.value.screenLockNoDeviceLock)
-        assertFalse(vm.state.value.screenLockFailed)
+        assertEquals(R.string.pgp_unlock_unavailable, vm.state.value.screenLockError)
     }
 
     @Test
@@ -159,6 +159,6 @@ class PgpEncryptionViewModelTest {
         vm.setScreenLock(false, deviceLockSet = false)
         assertEquals(listOf(false), core.screenLockCalls)
         assertEquals(false, vm.state.value.screenLock)
-        assertFalse(vm.state.value.screenLockNoDeviceLock)
+        assertNull(vm.state.value.screenLockError)
     }
 }

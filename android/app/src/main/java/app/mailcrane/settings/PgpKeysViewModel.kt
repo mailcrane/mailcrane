@@ -687,13 +687,13 @@ class PgpKeysViewModel
                 op.run()
                 op.release()
                 mutableState.update { it.copy(busy = false) }
-            } catch (failure: PgpFailure.AuthenticationRequired) {
+            } catch (_: PgpFailure.AuthenticationRequired) {
                 if (op.retried) {
                     // Unlocked, yet the key still refuses (below API 30 a weak biometric passes the prompt but never
-                    // opens a screen-lock key): asking again would loop, so the call ends here.
+                    // opens a screen-lock key): asking again would loop, so the call ends and points at the PIN.
                     op.release()
                     op.onFailure()
-                    failed(op.title, pgpFailureText(failure))
+                    failed(op.title, R.string.pgp_unlock_use_credential)
                 } else {
                     // Kept, with its passphrase, until the unlock closes; busy stays on.
                     waiting = op

@@ -1,5 +1,6 @@
 package app.mailcrane.settings
 
+import androidx.annotation.StringRes
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
@@ -45,7 +46,6 @@ import kotlin.random.Random
 
 internal const val PGP_ENCRYPTION_TAG = "pgp-encryption"
 internal const val PGP_SCREEN_LOCK_FAILED_TAG = "pgp-screen-lock-failed"
-internal const val PGP_SCREEN_LOCK_NO_DEVICE_LOCK_TAG = "pgp-screen-lock-no-device-lock"
 
 /** Search keys for the account page's two switches (#529); the core stores both, so no app storage key. */
 internal const val PGP_PREFER_ENCRYPT_KEY = "pgp_prefer_encrypt"
@@ -54,15 +54,14 @@ internal const val PGP_SCREEN_LOCK_KEY = "pgp_screen_lock"
 /**
  * An account's two OpenPGP settings (#529): "Prefer encryption" (the Autocrypt prefer-encrypt=mutual it announces)
  * and "Require screen lock to decrypt". Null while unread, or when they can't be read: the row is then hidden.
- * [screenLockBusy] while the keys are re-wrapped; [screenLockNoDeviceLock] when it was turned on with no lock screen set;
- * [auth] asks the screen for the device unlock.
+ * [screenLockBusy] while the keys are re-wrapped; [screenLockError] says why the last change wasn't made; [auth] asks
+ * the screen for the device unlock.
  */
 data class PgpEncryptionState(
     val preferEncrypt: Boolean? = null,
     val screenLock: Boolean? = null,
     val screenLockBusy: Boolean = false,
-    val screenLockFailed: Boolean = false,
-    val screenLockNoDeviceLock: Boolean = false,
+    @param:StringRes val screenLockError: Int? = null,
     val auth: PgpAuthRequest? = null,
 )
 
@@ -142,12 +141,10 @@ class PgpEncryptionViewModel
             if (current.screenLock == null || current.screenLockBusy || current.screenLock == require) return
             if (require && !deviceLockSet) {
                 // With no lock screen the phone can't make a key that needs one, so Create and Import would fail.
-                mutableState.update { it.copy(screenLockFailed = false, screenLockNoDeviceLock = true) }
+                mutableState.update { it.copy(screenLockError = R.string.pgp_unlock_unavailable) }
                 return
             }
-            mutableState.update {
-                it.copy(screenLockBusy = true, screenLockFailed = false, screenLockNoDeviceLock = false)
-            }
+            mutableState.update { it.copy(screenLockBusy = true, screenLockError = null) }
             run(require, retried = false)
         }
 
@@ -167,7 +164,9 @@ class PgpEncryptionViewModel
         fun authUnavailable() {
             if (waiting == null) return
             waiting = null
-            mutableState.update { it.copy(auth = null, screenLockBusy = false, screenLockFailed = true) }
+            mutableState.update {
+                it.copy(auth = null, screenLockBusy = false, screenLockError = R.string.pgp_unlock_unavailable)
+            }
         }
 
         /** One retry after the unlock ([retried]): a key that still refuses would otherwise ask again and again. */
@@ -183,14 +182,18 @@ class PgpEncryptionViewModel
                     throw e
                 } catch (_: PgpFailure.AuthenticationRequired) {
                     if (retried) {
-                        mutableState.update { it.copy(screenLockBusy = false, screenLockFailed = true) }
+                        mutableState.update {
+                            it.copy(screenLockBusy = false, screenLockError = R.string.pgp_unlock_use_credential)
+                        }
                         return@launch
                     }
                     waiting = require
                     authSeq += 1
                     mutableState.update { it.copy(auth = PgpAuthRequest(authSeq)) }
                 } catch (_: Exception) {
-                    mutableState.update { it.copy(screenLockBusy = false, screenLockFailed = true) }
+                    mutableState.update {
+                        it.copy(screenLockBusy = false, screenLockError = R.string.pgp_screen_lock_failed)
+                    }
                 }
             }
         }
@@ -262,21 +265,9 @@ internal fun PgpEncryptionContent(
                 onScreenLock,
             )
         }
-        if (state.screenLockNoDeviceLock) {
+        state.screenLockError?.let { error ->
             Text(
-                stringResource(R.string.pgp_unlock_unavailable),
-                style = MaterialTheme.typography.bodyMedium,
-                color = MaterialTheme.colorScheme.error,
-                modifier =
-                    Modifier
-                        .padding(horizontal = 16.dp)
-                        .testTag(PGP_SCREEN_LOCK_NO_DEVICE_LOCK_TAG)
-                        .semantics { liveRegion = LiveRegionMode.Polite },
-            )
-        }
-        if (state.screenLockFailed) {
-            Text(
-                stringResource(R.string.pgp_screen_lock_failed),
+                stringResource(error),
                 style = MaterialTheme.typography.bodyMedium,
                 color = MaterialTheme.colorScheme.error,
                 modifier =

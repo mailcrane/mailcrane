@@ -372,7 +372,7 @@ class PgpKeysViewModelTest {
         assertNull(vm.state.value.auth)
         assertFalse(vm.state.value.busy)
         assertEquals(
-            PgpError(R.string.pgp_export_failed_title, R.string.pgp_failure_authentication_required),
+            PgpError(R.string.pgp_export_failed_title, R.string.pgp_unlock_use_credential),
             vm.state.value.error,
         )
         assertEquals(2, core.exportPassphrases.size)

@@ -159,6 +159,7 @@
     <!-- The device unlock, before a key that needs the screen lock is used. -->
     <string name="pgp_unlock_title">Unlock to use your key</string>
     <string name="pgp_unlock_unavailable">This phone has no screen lock set, so keys that need one can\'t be used.</string>
+    <string name="pgp_unlock_use_credential">Your key still needs your PIN, pattern or password. Try again and choose one of those instead of your face or fingerprint.</string>
 
     <!-- Failure dialogs: a title for what failed, then the sentence for the core's code. -->
     <string name="pgp_create_failed_title">The key wasn\'t created</string>
