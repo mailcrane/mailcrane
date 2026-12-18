@@ -933,7 +933,7 @@ fn the_smime_signed_message_carries_the_entity_byte_for_byte() {
     assert!(t.contains("Content-Type: application/pkcs7-signature; name=\"smime.p7s\"\r\n"));
     assert!(t.contains("Content-Disposition: attachment; filename=\"smime.p7s\"\r\n"));
     assert_eq!(
-        base64_after(&raw, "application/pkcs7-signature"),
+        base64_after(&raw, "Content-Type: application/pkcs7-signature"),
         crate::build::base64(FAKE_CMS)
     );
     assert!(t.ends_with(&format!("\r\n{boundary}--\r\n")));

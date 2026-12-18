@@ -1773,3 +1773,30 @@ async fn a_refused_leftover_does_not_hold_back_the_next_one() {
         1
     );
 }
+
+/// An S/MIME server copy of a draft (#668) is never read as a plain draft: it's `Locked` (as an
+/// OpenPGP one this device can't decrypt) until the reading side opens S/MIME (#667), and it
+/// counts as another device's protected copy. The header may be folded and in any case.
+#[test]
+fn an_smime_draft_copy_is_locked_not_an_empty_draft() {
+    let store = Store::open_in_memory().expect("store");
+    let copies: [&[u8]; 3] = [
+        b"From: alice@example.org\r\nSubject: ...\r\nMIME-Version: 1.0\r\nContent-Type: application/pkcs7-mime; smime-type=enveloped-data;\r\n name=smime.p7m\r\n\r\nMIIB\r\n",
+        b"From: alice@example.org\nContent-Type:\n APPLICATION/X-PKCS7-MIME;\n smime-type=authEnveloped-data\n\nMIIB\n",
+        b"content-type: application/pkcs7-mime\r\n\r\nMIIB\r\n",
+    ];
+    for raw in copies {
+        assert!(is_smime_wrapped(raw));
+        assert!(is_protected_copy(raw));
+        assert!(fields_from_copy(&store, None, raw).is_none());
+    }
+    // A plain draft, and one whose body only mentions the type, stay plain.
+    let plain: [&[u8]; 2] = [
+        b"From: alice@example.org\r\nContent-Type: text/plain\r\n\r\napplication/pkcs7-mime\r\n",
+        b"From: alice@example.org\r\nX-Note: Content-Type: application/pkcs7-mime\r\n\r\nhi\r\n",
+    ];
+    for raw in plain {
+        assert!(!is_smime_wrapped(raw));
+        assert!(fields_from_copy(&store, None, raw).is_some());
+    }
+}

@@ -1,15 +1,16 @@
 //! Which scheme protects a message (#668): one compose control serves OpenPGP and S/MIME.
 //!
-//! The rule: S/MIME when the account has a usable certificate of its own for the sender's address
-//! (with its key in the keystore) **and**, when encrypting, every recipient has a usable one;
-//! otherwise OpenPGP when the Autocrypt recommendation (#528) allows encrypting; otherwise none,
-//! with the reason. Signing only needs the own certificate. A scheme the user set by hand is never
+//! The rule: S/MIME when the account has a usable certificate of its own that signs for the
+//! sender's address (with its key in the keystore) **and**, when encrypting, an own RSA one to
+//! encrypt the sender's copy to (From's, else the account's) and a usable one for every
+//! recipient; otherwise OpenPGP when the Autocrypt recommendation (#528) allows encrypting;
+//! otherwise none, with the reason. Signing only needs the own signing certificate. A scheme the user set by hand is never
 //! replaced here: the send then fails with that scheme's error, never as plaintext.
 
 use mailcrane_smime::SmimeKeyOps;
 use mailcrane_store::{AccountId, Store, StoreError};
 
-use super::send::{own_recipient, own_signer, recipient_for, same_address};
+use super::send::{own_encryption, own_signer, recipient_for, same_address};
 use crate::compose::Scheme;
 use crate::pgp::autocrypt::Recommendation;
 
@@ -56,11 +57,10 @@ pub fn choose_scheme(
     autocrypt: Recommendation,
     now: i64,
 ) -> Result<SchemeChoice, StoreError> {
-    let own = if encrypt {
-        own_recipient(store, key_ops, account, from, now)?.is_some()
-    } else {
-        own_signer(store, key_ops, account, from, now)?.is_some()
-    };
+    // The message is signed either way; encrypting also needs a certificate of its own to encrypt
+    // the sender's copy to, From's or the account's, as `protect` picks it.
+    let signer = own_signer(store, key_ops, account, from, now)?.is_some();
+    let own = signer && (!encrypt || own_encryption(store, key_ops, account, from, now)?.is_some());
     if !encrypt {
         return Ok(if own {
             SchemeChoice {

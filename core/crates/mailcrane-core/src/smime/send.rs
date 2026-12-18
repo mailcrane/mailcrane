@@ -141,7 +141,7 @@ pub(super) fn own_signer(
 
 /// The own certificate that copies are encrypted to for `address`: RSA, fit to be encrypted to.
 /// The key ops must hold its key, or the Sent copy couldn't be read back.
-pub(super) fn own_recipient(
+fn own_recipient(
     store: &Store,
     key_ops: &dyn SmimeKeyOps,
     account: AccountId,
@@ -149,6 +149,24 @@ pub(super) fn own_recipient(
     now: i64,
 ) -> Result<Option<Own>, StoreError> {
     own_for(store, key_ops, account, address, now, encryptable)
+}
+
+/// The own certificate a message from `from` is also encrypted to: From's own, else the
+/// account's (an identity alias, #1661). [`protect`] and `choose_scheme` both use it.
+pub(super) fn own_encryption(
+    store: &Store,
+    key_ops: &dyn SmimeKeyOps,
+    account: AccountId,
+    from: &str,
+    now: i64,
+) -> Result<Option<Own>, StoreError> {
+    if let Some(own) = own_recipient(store, key_ops, account, from, now)? {
+        return Ok(Some(own));
+    }
+    match account_address(store, account)? {
+        Some(address) => own_recipient(store, key_ops, account, &address, now),
+        None => Ok(None),
+    }
 }
 
 /// The certificate to encrypt to for `address`, own or a correspondent's: valid at `now`, an RSA
@@ -165,7 +183,9 @@ pub(super) fn recipient_for(
         .filter(|r| valid_at(r, now) && r.can_encrypt)
         .find_map(|r| {
             let info = parse_certificate(&r.der).ok()?;
-            if !encryptable(&info) || info.key.weak {
+            // RSA of 2048 to 4096 bits, as the envelope needs: anything else counts as missing,
+            // found before the keystore is asked to sign.
+            if !encryptable(&info) {
                 return None;
             }
             let capabilities = r
@@ -182,7 +202,9 @@ pub(super) fn recipient_for(
 }
 
 fn encryptable(info: &CertInfo) -> bool {
-    info.can_encrypt && info.key.algorithm == PublicKeyAlgorithm::Rsa
+    info.can_encrypt
+        && info.key.algorithm == PublicKeyAlgorithm::Rsa
+        && mailcrane_smime::can_encrypt_to(info)
 }
 
 fn valid_at(row: &SmimeCertRow, now: i64) -> bool {
@@ -274,15 +296,8 @@ pub fn protect(
         }));
     }
 
-    // From's own certificate, else the account's (an identity alias, #1661).
-    let own = match own_recipient(store, key_ops, account, &draft.from.email, now)? {
-        Some(own) => own,
-        None => match account_own.as_deref() {
-            Some(address) => own_recipient(store, key_ops, account, address, now)?,
-            None => None,
-        }
-        .ok_or(SmimeProtectError::NoOwnCertificate)?,
-    };
+    let own = own_encryption(store, key_ops, account, &draft.from.email, now)?
+        .ok_or(SmimeProtectError::NoOwnCertificate)?;
 
     let mut visible: Vec<&str> = Vec::new();
     for a in draft.to.iter().chain(&draft.cc) {

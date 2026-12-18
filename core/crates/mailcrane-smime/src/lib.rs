@@ -39,8 +39,8 @@ pub use cms::{
 };
 pub use cms_build::{
     advertises_aes256_gcm, advertises_oaep_sha256, build_enveloped, build_signed_detached,
-    CmsBuildError, ContentCipher, EnvelopeRecipient, SignedCms, MAX_BUILD_CONTENT_BYTES,
-    MAX_BUILD_RECIPIENTS,
+    can_encrypt_to, CmsBuildError, ContentCipher, EnvelopeRecipient, SignedCms,
+    MAX_BUILD_CONTENT_BYTES, MAX_BUILD_RECIPIENTS,
 };
 pub use key_ops::{
     KeyAlgorithm, KeyOpsError, KeyTransport, SignatureAlgorithm, SmimeKeyOps, SmimeKeyStore,

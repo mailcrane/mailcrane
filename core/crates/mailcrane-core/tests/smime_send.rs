@@ -724,3 +724,55 @@ fn the_outbox_maps_smime_refusals_to_send_errors_and_never_falls_back() {
         SendError::KeyUnavailable
     );
 }
+
+/// `choose_scheme` agrees with `protect` (#668 review): a From whose own certificate signs but
+/// can't be encrypted to (carol's P-256) is S/MIME-ready when the account's own RSA certificate
+/// takes the sender's copy, as `protect` does; and a message that is signed needs a signing
+/// certificate even when the From has an encryptable one.
+#[test]
+fn choose_scheme_follows_protect_for_the_signer_and_the_senders_copy() {
+    let w = world();
+    smime::import_pkcs12(
+        &w.store,
+        &w.keys,
+        w.account,
+        &fixture("carol-p256.p12"),
+        PASSWORD,
+        NOW,
+    )
+    .unwrap();
+    let carol = "carol@example.org";
+    let to = ["oscar@example.org"];
+    let chosen = smime::choose_scheme(
+        &w.store,
+        &w.keys,
+        w.account,
+        carol,
+        &to,
+        true,
+        Recommendation::Disable,
+        NOW,
+    )
+    .unwrap();
+    assert_eq!(chosen.scheme, Some(Scheme::Smime));
+    assert_eq!(chosen.reason, ChoiceReason::SmimeReady);
+    let mut draft = message(&to, &[]);
+    draft.from = address(carol);
+    let sent = smime::protect(
+        &w.store,
+        &w.keys,
+        w.account,
+        &draft,
+        Wanted {
+            sign: true,
+            encrypt: true,
+        },
+        NOW,
+    )
+    .unwrap()
+    .unwrap();
+    let e = enveloped(&sent.main);
+    let serials: Vec<_> = e.recipients.iter().map(serial).collect();
+    assert!(serials.contains(&serial_of("alice")));
+    assert!(serials.contains(&serial_of("oscar-9999")));
+}

@@ -408,6 +408,14 @@ fn oaep_sha256_parameters(parameters: &[u8]) -> Option<bool> {
     )
 }
 
+/// Whether [`build_enveloped`] can encrypt to `certificate`: an RSA key of 2048 to 4096 bits in a
+/// certificate that allows key encipherment. A caller checks it before asking for a signature, so
+/// a recipient it refuses counts as one with no usable certificate.
+#[must_use]
+pub fn can_encrypt_to(certificate: &CertInfo) -> bool {
+    recipient_key(certificate, 0).is_ok()
+}
+
 /// The RSA public key of recipient `index`, refusing what Mailcrane doesn't encrypt to.
 fn recipient_key(certificate: &CertInfo, index: usize) -> Result<RsaPublicKey, CmsBuildError> {
     if certificate.key.algorithm != PublicKeyAlgorithm::Rsa || !certificate.can_encrypt {
@@ -479,16 +487,12 @@ fn own_capabilities() -> Vec<u8> {
 }
 
 /// SigningCertificateV2 (RFC 5035 §3) with one ESSCertIDv2 for `signer`: its SHA-256 hash (the
-/// default hashAlgorithm, so left out) and its issuer and serial number.
+/// default hashAlgorithm, so left out). The OPTIONAL issuerSerial is left out too: the hash alone
+/// binds the certificate, and its GeneralNames would nest the issuer's Name 17 levels deep, past
+/// what Mailcrane's own reader (and other bounded readers) parse (`MAX_DEPTH`).
 fn signing_certificate_v2(signer: &CertInfo) -> Vec<u8> {
     let cert_hash = Sha256::digest(&signer.der);
-    // IssuerSerial ::= SEQUENCE { issuer GeneralNames, serialNumber }; the issuer is a
-    // directoryName, [4] EXPLICIT Name.
-    let issuer_serial = sequence(&[
-        &sequence(&[&tlv(0xA4, &signer.issuer_der)]),
-        &tlv(0x02, &signer.serial),
-    ]);
-    let ess_cert_id = sequence(&[&tlv(0x04, &cert_hash), &issuer_serial]);
+    let ess_cert_id = sequence(&[&tlv(0x04, &cert_hash)]);
     sequence(&[&sequence(&[&ess_cert_id])])
 }
 

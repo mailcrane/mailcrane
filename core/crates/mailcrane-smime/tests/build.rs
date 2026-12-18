@@ -99,8 +99,11 @@ fn spki_key(der: &[u8]) -> Vec<u8> {
         .to_vec()
 }
 
+/// Each signed attribute as its type's OID content octets and its values' encoding.
+type Attributes = Vec<(Vec<u8>, Vec<u8>)>;
+
 /// The signed attributes as hashed (re-tagged SET OF), the signature, and the attributes.
-fn signer_info(der: &[u8]) -> (Vec<u8>, Vec<u8>, Vec<(Vec<u8>, Vec<u8>)>) {
+fn signer_info(der: &[u8]) -> (Vec<u8>, Vec<u8>, Attributes) {
     let (_, signed) = content_info(der);
     // version, digestAlgorithms, encapContentInfo, [0] certificates, signerInfos.
     assert_eq!(signed.len(), 5);
@@ -157,7 +160,7 @@ fn an_rsa_signature_verifies_against_the_certificate() {
         panic!("not signed-data");
     };
     assert!(summary.detached);
-    assert_eq!(summary.certificates, [alice.der.clone()]);
+    assert_eq!(summary.certificates, std::slice::from_ref(&alice.der));
     assert_eq!(summary.signers.len(), 1);
 }
 
