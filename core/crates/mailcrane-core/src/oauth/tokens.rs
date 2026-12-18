@@ -73,11 +73,11 @@ struct Inner {
     removing: HashMap<(String, i64), usize>,
     /// Tombstoned accounts whose removal finished (#2393 review): one
     /// deleted the row, or found it gone. Only for these is a refresh token
-    /// dropped after the removal revoked: a removal that couldn't tell
-    /// ([`TokenCache::removal_unsettled`]) may have left the row and its
-    /// stored token, and Google revokes the whole grant for any of its
-    /// refresh tokens, so revoking the dropped one would kill the stored
-    /// one too.
+    /// got after the removal dropped and revoked. A removal that couldn't
+    /// tell ([`TokenCache::removal_unsettled`]) may have left the row, and
+    /// Google revokes the whole grant for any of its refresh tokens: until
+    /// one finishes, a new token is held as while a removal is pending, for
+    /// the account if the row is there, or for a later removal to revoke.
     finished: HashSet<(String, i64)>,
     /// One refresh at a time per account (#1639): the lock a refresh holds
     /// from reading the refresh token to saving the answer. Only accounts
@@ -333,12 +333,12 @@ impl TokenCache {
             // While the removal may still fail, the new one is kept in
             // memory in its place (#1881): the removal revokes it once it
             // succeeds, and the account uses it if the removal fails.
-            let pending = inner.removing.contains_key(&key);
-            // Revoked only once the removal finished (#2393 review): a
-            // removal that couldn't tell leaves nothing pending, but may
-            // have left the account and its stored token, which a revoke
-            // would kill too at a provider that revokes the whole grant.
-            let finished = inner.finished.contains(&key);
+            // A removal that couldn't tell whether the row is gone counts
+            // as pending (#2393 review): the account may still be there, and
+            // a revoke would kill its grant at a provider that revokes the
+            // whole grant for any of its tokens.
+            let pending =
+                inner.removing.contains_key(&key) || !inner.finished.contains(&key);
             match &tokens.refresh_token {
                 Some(refresh) if pending => {
                     inner
@@ -373,13 +373,12 @@ impl TokenCache {
             // this refresh knows the token the provider now holds live, so
             // its caller revokes it (#1881). A provider that answered with
             // the token sent gets it revoked twice, a no-op (RFC 7009 §2.2).
-            // After a removal that couldn't tell, it is dropped unrevoked.
             return Kept {
                 result: Err(OAuthError::ReauthRequired),
                 dropped: tokens
                     .refresh_token
                     .as_ref()
-                    .filter(|_| finished && !pending)
+                    .filter(|_| !pending)
                     .map(|refresh| zeroize::Zeroizing::new(refresh.clone())),
             };
         }
@@ -487,9 +486,10 @@ impl TokenCache {
     /// refresh left in memory, and this one takes nothing. The last one
     /// under way, the row gone some other way, is
     /// [`TokenCache::removal_succeeded`]: it takes and returns the tokens
-    /// to revoke. A removal that wasn't counted (its tombstone came after
-    /// one succeeded, or after one that couldn't tell) takes nothing, but
-    /// marks the removal finished: the row is gone (#2393 review).
+    /// to revoke. A removal that wasn't counted takes nothing if its
+    /// tombstone came after one succeeded; if it came after one that
+    /// couldn't tell, it finishes that one: it takes and returns what a
+    /// refresh or sign-in left in memory since (#2393 review).
     pub fn removal_found_row_gone(
         &self,
         scope: &str,
@@ -498,6 +498,7 @@ impl TokenCache {
     ) -> Vec<Secret> {
         let key = (scope.to_owned(), account);
         let mut inner = self.lock();
+        let finished = inner.finished.contains(&key);
         match inner.removing.get_mut(&key) {
             Some(pending) if *pending > 1 => {
                 *pending -= 1;
@@ -507,9 +508,10 @@ impl TokenCache {
                 drop(inner);
                 self.removal_succeeded(scope, account, read)
             }
+            None if finished => Vec::new(),
             None => {
-                inner.finished.insert(key);
-                Vec::new()
+                drop(inner);
+                self.removal_succeeded(scope, account, read)
             }
         }
     }
