@@ -5,6 +5,7 @@ import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
+import java.lang.Character.UnicodeScript
 import kotlin.random.Random
 
 /** #2250: a plain body is cut into pieces small enough to lay out quickly, with nothing lost and words kept whole. */
@@ -21,7 +22,7 @@ class PlainChunksTest {
         for ((i, chunk) in chunks.withIndex()) {
             // A piece holds at most maxChunk characters besides the line ending its paragraph ends with. Only a whole paragraph of words may be longer than a piece.
             val whole = (i == 0 || chunks[i - 1].endsWith('\n')) && (i == chunks.lastIndex || chunk.endsWith('\n'))
-            val words = chunk.length <= proseMax && chunk.split(' ', '\n', '\r').all { it.length < maxChunk }
+            val words = chunk.length <= proseMax && longestUnbroken(chunk) < maxChunk
             val content = chunk.removeSuffix("\n").removeSuffix("\r").length
             assertTrue("piece $i is ${chunk.length} long", content <= maxChunk || (whole && words))
             assertTrue("piece $i is empty", chunk.isNotEmpty())
@@ -35,6 +36,20 @@ class PlainChunksTest {
         // Whole paragraphs are packed together, so the count is bounded by the length, not the number of lines.
         assertTrue("${chunks.size} pieces", chunks.size <= 2 * (text.length / maxChunk) + 2)
         return chunks
+    }
+
+    /** The longest run, in code points, with no space and no Chinese, Japanese or Thai character, where a line may break. */
+    private fun longestUnbroken(chunk: String): Int {
+        val spaceless = setOf(UnicodeScript.HAN, UnicodeScript.HIRAGANA, UnicodeScript.THAI)
+        var longest = 0
+        var run = 0
+        // By code point, as the chunker counts: an emoji is one character of the run, not two.
+        for (c in chunk.codePoints().toArray()) {
+            val breaks = c == ' '.code || c == '\n'.code || c == '\r'.code || UnicodeScript.of(c) in spaceless
+            run = if (breaks) 0 else run + 1
+            longest = maxOf(longest, run)
+        }
+        return longest
     }
 
     private fun timed(block: () -> Unit): Long {
@@ -175,6 +190,34 @@ class PlainChunksTest {
         assertTrue(chunkPlain("The quick brown fox jumps over the lazy dog. ".repeat(600)).size > 1)
         val run = "x".repeat(PLAIN_CHUNK_CHARS) + " words".repeat(100)
         assertTrue(chunkPlain(run).size > 1)
+    }
+
+    @Test
+    fun aChineseOrThaiParagraphUnderTheProseLimitIsOnePiece() {
+        // Scripts written without spaces wrap between characters or words, so they lay out quickly too: an unwrapped
+        // paragraph of them is not cut mid-sentence (#2250 review).
+        val chinese = "我们明天上午十点在会议室见面，请准时到达。".repeat(250)
+        val thai = "สวัสดีครับวันนี้อากาศดีมากเราจะไปเที่ยวทะเลกัน".repeat(120)
+        for (paragraph in listOf(chinese, thai)) {
+            assertTrue(paragraph.length in PLAIN_CHUNK_CHARS + 1..PLAIN_PROSE_CHARS)
+            assertEquals(listOf(paragraph), chunkPlain(paragraph))
+            val text = "a".repeat(2_500) + "\n" + paragraph + "\nend"
+            assertTrue(paragraph + "\n" in assertWellCut(text))
+        }
+    }
+
+    @Test
+    fun aLongChineseParagraphIsCutWhereALineMayBreak() {
+        // Past the prose limit it is cut, but where a line may break: never before a closing bracket or after an
+        // opening one, as a cut at the window's end would sometimes do.
+        val sentence = "他说「我们明天见」然后走了"
+        for (offset in sentence.indices) {
+            val text = "我".repeat(offset) + sentence.repeat(1_000)
+            for ((i, chunk) in assertWellCut(text).withIndex()) {
+                assertFalse("piece $i starts with a closing bracket", chunk.first() == '」')
+                assertFalse("piece $i ends with an opening bracket", chunk.last() == '「')
+            }
+        }
     }
 
     @Test

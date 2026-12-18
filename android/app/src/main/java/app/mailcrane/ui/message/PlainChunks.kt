@@ -1,5 +1,8 @@
 package app.mailcrane.ui.message
 
+import java.text.BreakIterator
+import java.util.Locale
+
 /**
  * The most characters one `Text` of a plain body holds (#2250). A single paragraph with no break opportunity is
  * measured as one unit, at a cost far above linear in its length: 200,000 characters on one line froze the reader
@@ -16,8 +19,9 @@ internal const val PLAIN_SHOWN_CHARS = 200_000
 /**
  * The longest paragraph of ordinary words kept in one `Text` although it is over [PLAIN_CHUNK_CHARS] (#2250 review).
  * Pieces are separate `Text`s, so a cut ends a line short and the next piece starts a new one: a mid-sentence break
- * in prose a client sent as one unwrapped line. Text that wraps at spaces lays out in about linear time, so such a
- * paragraph is cut only past this length; a run with no space longer than a piece is what froze, and is always cut.
+ * in prose a client sent as one unwrapped line. Text that wraps at spaces, or between the characters of a script
+ * written without them (Chinese, Japanese, Thai: see [breaksWithoutSpaces]), lays out in about linear time, so such
+ * a paragraph is cut only past this length; a run with no break longer than a piece is what froze, and is always cut.
  */
 internal const val PLAIN_PROSE_CHARS = 10_000
 
@@ -27,8 +31,11 @@ private const val SOFT_CUT_SHARE = 4
 /** At a hard cut, how many characters back it may step so as not to split a character from its marks. */
 private const val HARD_CUT_STEP_BACK = 32
 
-/** Where a cut may go when a long paragraph has no whitespace near the window's end: after one of these. */
-private const val CUT_AFTER = "/-_.,?"
+/**
+ * Where a cut may go when a long paragraph has no line break opportunity near the window's end: after one of these.
+ * The CJK full stop and commas are there too, should the line breaker find nothing.
+ */
+private const val CUT_AFTER = "/-_.,?\u3002\uFF0C\u3001\uFF0E"
 
 /**
  * [text] cut into pieces of at most [maxChunk] characters, for one `Text` each (#2250). Joined, the pieces are
@@ -38,14 +45,17 @@ private const val CUT_AFTER = "/-_.,?"
  *   [maxChunk], so a text of many short lines makes about `length / maxChunk` pieces, not one per line, and a text
  *   no longer than [maxChunk] is one piece: an ordinary message renders as before.
  * - A paragraph longer than [maxChunk] starts a piece of its own and is cut: after the last whitespace in the final
- *   quarter of the window, so a word under that length is not split; else after the last of [CUT_AFTER] there;
+ *   quarter of the window, so a word under that length is not split; else at the last line break opportunity there
+ *   (the platform's line [BreakIterator]: between Chinese or Japanese characters, between Thai words); else after
+ *   the last of [CUT_AFTER] there;
  *   else at the window's end, stepped back so as not to land between the halves of a surrogate pair or before a
  *   combining mark, joiner, modifier or variation selector. Its pieces hold that paragraph only (see
  *   [continuedDirections]).
- * - Except a paragraph of at most [proseMax] characters with no run of [maxChunk] or more non-space characters: it
- *   wraps quickly, so it stays one piece rather than show a break mid-sentence.
+ * - Except a paragraph of at most [proseMax] characters with no run of [maxChunk] or more characters without a
+ *   break (a space, or a character of a script written without spaces): it wraps quickly, so it stays one piece
+ *   rather than show a break mid-sentence.
  *
- * One pass, linear in the length, no regex.
+ * Linear in the length, no regex: the line breaker reads only each cut's window.
  */
 internal fun chunkPlain(
     text: String,
@@ -57,6 +67,7 @@ internal fun chunkPlain(
     val max = maxChunk.coerceAtLeast(4)
     if (text.length <= max) return listOf(text)
     val chunks = ArrayList<String>(text.length / max + 2)
+    val lines = BreakIterator.getLineInstance(Locale.getDefault())
     var chunkStart = 0
     var pos = 0
     while (pos < text.length) {
@@ -78,7 +89,7 @@ internal fun chunkPlain(
             var start = pos
             while (contentEnd - start > max) {
                 // start + max < contentEnd <= text.length, so every index cutPoint reads is in the text.
-                val cut = cutPoint(text, start, start + max)
+                val cut = cutPoint(text, start, start + max, lines)
                 chunks += text.substring(start, cut)
                 start = cut
             }
@@ -94,7 +105,10 @@ internal fun chunkPlain(
     return chunks
 }
 
-/** The longest run of non-whitespace characters in [text] from [start] to [end]. */
+/**
+ * The longest run in [text] from [start] to [end] with no place a line may break: no whitespace, and no character of
+ * a script written without spaces, which wraps between its characters or words (#2250 review).
+ */
 private fun longestRun(
     text: String,
     start: Int,
@@ -102,22 +116,46 @@ private fun longestRun(
 ): Int {
     var longest = 0
     var run = 0
-    for (i in start until end) {
-        run = if (text[i].isWhitespace()) 0 else run + 1
+    var i = start
+    while (i < end) {
+        val codePoint = text.codePointAt(i)
+        run = if (Character.isWhitespace(codePoint) || breaksWithoutSpaces(codePoint)) 0 else run + 1
         if (run > longest) longest = run
+        i += Character.charCount(codePoint)
     }
     return longest
 }
+
+/**
+ * Whether [codePoint] is of a script written without spaces, where a line breaks between characters (Chinese,
+ * Japanese, Yi) or between words the platform's line breaker finds (Thai, Lao, Khmer, Myanmar). UAX #14 classes
+ * ID and SA, by script.
+ */
+private fun breaksWithoutSpaces(codePoint: Int): Boolean =
+    when (Character.UnicodeScript.of(codePoint)) {
+        Character.UnicodeScript.HAN,
+        Character.UnicodeScript.HIRAGANA,
+        Character.UnicodeScript.KATAKANA,
+        Character.UnicodeScript.YI,
+        Character.UnicodeScript.THAI,
+        Character.UnicodeScript.LAO,
+        Character.UnicodeScript.KHMER,
+        Character.UnicodeScript.MYANMAR,
+        -> true
+        else -> false
+    }
 
 /** Where to end the piece of [text] that starts at [start], given that the paragraph runs past [end]. */
 private fun cutPoint(
     text: String,
     start: Int,
     end: Int,
+    lines: BreakIterator,
 ): Int {
     val floor = end - (end - start) / SOFT_CUT_SHARE
     // A soft cut is skipped where the next character belongs with this one (a space or "." can carry a mark too).
     for (i in end - 1 downTo floor) if (text[i].isWhitespace() && !joinsPrevious(text, start, i + 1)) return i + 1
+    lineBreak(text, start, floor, end, lines)?.let { return it }
     for (i in end - 1 downTo floor) if (text[i] in CUT_AFTER && !joinsPrevious(text, start, i + 1)) return i + 1
     var cut = end
     val lowest = maxOf(start + 1, end - HARD_CUT_STEP_BACK)
@@ -128,6 +166,27 @@ private fun cutPoint(
         if (text[cut].isLowSurrogate() && text[cut - 1].isHighSurrogate()) cut--
     }
     return cut
+}
+
+/**
+ * The last line break opportunity in [text] after [floor] and at most [end], by the platform's line breaker, or
+ * null. It reads the window from [start] to one past [end] (inside the text: [end] is before the paragraph's line
+ * ending), so a cut costs the window's length and the whole cut stays linear.
+ */
+private fun lineBreak(
+    text: String,
+    start: Int,
+    floor: Int,
+    end: Int,
+    lines: BreakIterator,
+): Int? {
+    lines.setText(text.substring(start, end + 1))
+    var at = lines.preceding(end - start + 1)
+    while (at != BreakIterator.DONE && start + at > floor) {
+        if (!joinsPrevious(text, start, start + at)) return start + at
+        at = lines.previous()
+    }
+    return null
 }
 
 /**

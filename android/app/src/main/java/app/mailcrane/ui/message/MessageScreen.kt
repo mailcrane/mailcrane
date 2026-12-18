@@ -1159,7 +1159,7 @@ private fun PlainBody(
     // tappable in both pieces and opens the whole URL, not the half in one piece.
     val annotatedText = remember(text, links, linkColor) { plainAnnotated(text, links, linkColor, onOpenLink) }
     val starts = remember(chunks) { chunkStarts(chunks) }
-    // A huge body shows PLAIN_SHOWN_CHARS at a time, so its first frame stays bounded; keyed by length so another
+    // A huge body shows PLAIN_SHOWN_CHARS at a time, so its first frame stays bounded; keyed by the body so another
     // body doesn't inherit this one's count, and saved so a rotation keeps it.
     var shownChars by rememberSaveable(text) { mutableIntStateOf(PLAIN_SHOWN_CHARS) }
     val count = shownChunkCount(chunks, shownChars)
