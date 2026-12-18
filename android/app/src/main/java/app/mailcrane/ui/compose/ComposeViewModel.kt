@@ -183,14 +183,20 @@ data class MissingKeysPrompt(
     val sendAt: Long? = null,
 )
 
-/** What the Autocrypt recommendation is read for (#529): a new one is read whenever this changes. */
-internal data class KeyQuery(
+/**
+ * What the Autocrypt recommendation is read for (#529): a new one is read whenever this changes. [round] goes up when
+ * a new message starts, so its advice is read again even for the same recipients.
+ */
+data class KeyQuery(
     val accountId: Long?,
     val addresses: List<String>,
     val replyToEncrypted: Boolean,
+    val scheme: SecurityScheme?,
+    val round: Int,
 )
 
-internal fun ComposeUiState.keyQuery() = KeyQuery(fromAccountId, keyAddresses, replyToEncrypted)
+internal fun ComposeUiState.keyQuery() =
+    KeyQuery(fromAccountId, keyAddresses, replyToEncrypted, securityScheme, adviceRound)
 
 /** A one-off notice for the compose screen to show (#1959). */
 enum class ComposeNotice {
@@ -389,6 +395,10 @@ data class ComposeUiState(
     val encryptionAdvice: AutocryptRecommendation? = null,
     /** Each valid recipient's own recommendation (#529), by lower-case address, for its chip. */
     val recipientKeys: Map<String, AutocryptRecommendation> = emptyMap(),
+    /** What [encryptionAdvice] was read for (#529); null before any read. Send waits until it is [keyQuery]. */
+    val adviceFor: KeyQuery? = null,
+    /** Goes up when a new message starts (#529 review): its advice is read again, even for the same recipients. */
+    val adviceRound: Int = 0,
     /** A reply to an encrypted message (#529): starts encrypted, and turning that off asks first. */
     val replyToEncrypted: Boolean = false,
     /**
@@ -478,11 +488,12 @@ data class ComposeUiState(
                 .distinct()
 
     /**
-     * The security to send or save (#529): null with the crypto flag off or nothing chosen, as before. A send the user
-     * confirmed after missing keys has [allowUnencrypted].
+     * The security to send or save (#529): null with the crypto flag off or nothing chosen, as before. Encryption the
+     * user chose is kept, off as off (#529 review), so a reopened draft doesn't take the recommendation's. A send the
+     * user confirmed after missing keys has [allowUnencrypted].
      */
     fun security(allowUnencrypted: Boolean = false): ComposeSecurity? =
-        if (CryptoUi.enabled && (sign || encrypt)) {
+        if (CryptoUi.enabled && (sign || encrypt || encryptChosen)) {
             ComposeSecurity(sign, encrypt, allowUnencrypted && encrypt, securityScheme)
         } else {
             null
@@ -688,6 +699,12 @@ class ComposeViewModel
                             // last message go (#529 review): a "Send unencrypted" left open would send this one.
                             missingKeys = null,
                             confirmingPlainReply = false,
+                            // Nor the last message's advice (#529 review): this one's is read again, same recipients
+                            // or not.
+                            encryptionAdvice = null,
+                            recipientKeys = emptyMap(),
+                            adviceFor = null,
+                            adviceRound = it.adviceRound + 1,
                             // No signature in a message to a machine; a share or a mail link gets one (#1341), below.
                             signatureAdded = !prefill.signature,
                             sharedFiles = prefill.attachments.ifEmpty { null },
@@ -1253,6 +1270,11 @@ class ComposeViewModel
                 encryptChosen = chosen || replyToEncrypted,
                 missingKeys = null,
                 confirmingPlainReply = false,
+                // Its advice is read again, for this message's recipients and scheme (#529 review).
+                encryptionAdvice = null,
+                recipientKeys = emptyMap(),
+                adviceFor = null,
+                adviceRound = adviceRound + 1,
             )
         }
 
@@ -1903,14 +1925,17 @@ class ComposeViewModel
         fun cancelMissingKeys() = _state.update { it.copy(missingKeys = null) }
 
         /**
-         * Asks the core for the recommendation for [query]'s recipients (#529), and while encryption isn't chosen, sets
-         * it by that: on for [AutocryptRecommendation.ENCRYPT], else off. Set this way, it is no edit of the user's.
+         * Asks the core for the recommendation for [query]'s recipients (#529), and while encryption isn't chosen, turns
+         * it on for [AutocryptRecommendation.ENCRYPT]. Set this way, it is no edit of the user's. It never turns it off
+         * (#529 review): once on, a recipient with no key is asked about at Send, in the missing-keys dialog. It is
+         * Autocrypt's, so OpenPGP's: an S/MIME message gets none.
          */
         private suspend fun refreshAdvice(query: KeyQuery) {
             val account = query.accountId
+            val openPgp = query.scheme == null || query.scheme == SecurityScheme.OPEN_PGP
             val advice: AutocryptRecommendation?
             val keys: Map<String, AutocryptRecommendation>
-            if (account == null || query.addresses.isEmpty()) {
+            if (account == null || query.addresses.isEmpty() || !openPgp) {
                 advice = null
                 keys = emptyMap()
             } else {
@@ -1928,11 +1953,38 @@ class ComposeViewModel
             _state.update {
                 // Read for recipients since changed: the newer read sets it.
                 if (it.keyQuery() != query) return@update it
-                val next = it.copy(encryptionAdvice = advice, recipientKeys = keys)
-                if (it.encryptChosen) return@update next
-                val encrypt = advice == AutocryptRecommendation.ENCRYPT
-                next.copy(encrypt = encrypt, filled = next.filled.copy(encrypt = encrypt))
+                val next = it.copy(encryptionAdvice = advice, recipientKeys = keys, adviceFor = query)
+                if (it.encryptChosen || it.encrypt || advice != AutocryptRecommendation.ENCRYPT) return@update next
+                next.copy(encrypt = true, filled = next.filled.copy(encrypt = true))
             }
+        }
+
+        /**
+         * Whether Send must wait for the advice of [s]'s recipients first (#529 review): while encryption is neither on
+         * nor chosen, the advice decides whether it goes encrypted, and a recipient just made a chip has none yet.
+         */
+        private fun awaitsAdvice(s: ComposeUiState) =
+            CryptoUi.enabled && !s.encrypt && !s.encryptChosen && s.adviceFor != s.keyQuery()
+
+        /** The wait for the advice before a send (#529): a second tap meanwhile starts no second one. */
+        private var adviceWait: Job? = null
+
+        /**
+         * Shows [committed] (its typed recipients now chips, so their advice is read), and once that advice is in, or
+         * after [ADVICE_WAIT_MS] without it, runs [then]: still this message's, or nothing.
+         */
+        private fun waitForAdvice(
+            committed: ComposeUiState,
+            then: () -> Unit,
+        ) {
+            _state.value = committed
+            if (adviceWait?.isActive == true) return
+            val opening = messageGeneration
+            adviceWait =
+                viewModelScope.launch {
+                    withTimeoutOrNull(ADVICE_WAIT_MS) { _state.first { !awaitsAdvice(it) } }
+                    if (opening == messageGeneration) then()
+                }
         }
 
         /** The core's recommendation, or null when it can't be read: a failed read must not crash compose (#529 review). */
@@ -1964,8 +2016,14 @@ class ComposeViewModel
 
         fun send() = send(allowUnencrypted = false)
 
-        /** Sends it; with [allowUnencrypted], the user confirmed it may go unencrypted to recipients with no key (#529). */
-        private fun send(allowUnencrypted: Boolean) {
+        /**
+         * Sends it; with [allowUnencrypted], the user confirmed it may go unencrypted to recipients with no key (#529).
+         * Unless [adviceAsked], it first waits for the recommendation of the recipients being sent to.
+         */
+        private fun send(
+            allowUnencrypted: Boolean,
+            adviceAsked: Boolean = false,
+        ) {
             val current = _state.value
             if (!current.canSend) return
             bannerHadMarks = false
@@ -1986,6 +2044,10 @@ class ComposeViewModel
                         showCcBcc =
                             committed.showCcBcc || hasCcBcc(committed),
                     )
+                return
+            }
+            if (!adviceAsked && awaitsAdvice(committed)) {
+                waitForAdvice(committed) { send(allowUnencrypted, adviceAsked = true) }
                 return
             }
             val moved = endSaves()
@@ -2060,6 +2122,7 @@ class ComposeViewModel
         private fun schedule(
             sendAt: Long,
             allowUnencrypted: Boolean,
+            adviceAsked: Boolean = false,
         ) {
             val current = _state.value
             if (!current.canSend) return
@@ -2068,6 +2131,10 @@ class ComposeViewModel
             val accountId = committed.fromAccountId ?: return
             if ((committed.to.chips + committed.cc.chips + committed.bcc.chips).any { !it.isValid }) {
                 _state.value = committed.copy(error = ComposeError.INVALID_RECIPIENTS)
+                return
+            }
+            if (!adviceAsked && awaitsAdvice(committed)) {
+                waitForAdvice(committed) { schedule(sendAt, allowUnencrypted, adviceAsked = true) }
                 return
             }
             val moved = endSaves()
@@ -2263,6 +2330,8 @@ class ComposeViewModel
                     identities = it.identities,
                     bodyRevision = it.bodyRevision + 1,
                     subjectRevision = it.subjectRevision + 1,
+                    // The next message's advice is its own (#529 review).
+                    adviceRound = it.adviceRound + 1,
                 )
             }
         }
@@ -2285,6 +2354,9 @@ class ComposeViewModel
 
             /** A draft or reply load that hasn't landed by now is given up, so the form unlocks (#435). */
             const val LOAD_TIMEOUT_MS = 30_000L
+
+            /** How long Send waits for the encryption advice of recipients just added (#529) before it goes without. */
+            const val ADVICE_WAIT_MS = 5_000L
         }
 
         private fun ComposeUiState.withFailure(

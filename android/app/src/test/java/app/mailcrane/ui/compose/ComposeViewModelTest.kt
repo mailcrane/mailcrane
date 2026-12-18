@@ -117,8 +117,12 @@ class ComposeViewModelTest {
 
         override suspend fun send(draft: ComposeDraft): SendResult {
             sent = draft
+            sentCount++
             return outcome()
         }
+
+        /** How many sends reached the core (#529): a second tap must not send twice. */
+        var sentCount = 0
 
         var replies = 0
         var replyFailure: ReplyFailure? = null
@@ -332,8 +336,8 @@ class ComposeViewModelTest {
         /** The security the core gives a reply (#529): encrypt on for a reply to an encrypted message. */
         var replySecurity: ComposeSecurity? = null
 
-        /** The Autocrypt recommendation for these recipients (#529); null: none could be read. */
-        var recommend: (List<String>, Boolean) -> AutocryptRecommendation? = { _, _ -> null }
+        /** The Autocrypt recommendation for these recipients (#529); null: none could be read. It may wait, as a slow one. */
+        var recommend: suspend (List<String>, Boolean) -> AutocryptRecommendation? = { _, _ -> null }
 
         /** Every recommendation asked for, with its recipients and whether it was for a reply to encrypted mail. */
         val recommendationsAsked = mutableListOf<Pair<List<String>, Boolean>>()

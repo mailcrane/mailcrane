@@ -23,6 +23,7 @@ import app.mailcrane.security.CryptoUi
 import app.mailcrane.settings.FakeAppSettings
 import app.mailcrane.ui.ViewModelsUnderTest
 import app.mailcrane.ui.theme.MailcraneTheme
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.test.UnconfinedTestDispatcher
@@ -261,9 +262,10 @@ class ComposeEncryptTest {
     }
 
     @Test
-    fun anEncryptRecommendationTurnsEncryptionOnUntilARecipientHasNoKey() {
+    fun anEncryptRecommendationStaysOnWhenARecipientWithoutAKeyIsAdded() {
         val core = ComposeViewModelTest.FakeCore()
         keyed(core)
+        val tries = missingCarolsKey(core)
         val vm = viewModel(core).apply { start(1) }
         vm.onRecipientInput(RecipientField.TO, "bob@example.net,")
         assertEquals(AutocryptRecommendation.ENCRYPT, vm.state.value.encryptionAdvice)
@@ -271,14 +273,105 @@ class ComposeEncryptTest {
         // On by the recommendation, it is no edit of the user's: what [edited] compares with moves with it. (The
         // recipient typed is an edit, so [edited] itself is true here.)
         assertTrue(vm.state.value.filled.encrypt)
+        // A recipient with no key never turns it off unseen (#529 review): Send asks, and Cancel is the default.
         vm.onRecipientInput(RecipientField.TO, "carol@example.com,")
         assertEquals(AutocryptRecommendation.DISABLE, vm.state.value.encryptionAdvice)
-        assertFalse(vm.state.value.encrypt)
-        assertFalse(vm.state.value.filled.encrypt)
-        // Each chip says whether its recipient has a key.
+        assertTrue(vm.state.value.encrypt)
+        vm.send()
+        assertEquals(MissingKeysPrompt(listOf("carol@example.com")), vm.state.value.missingKeys)
+        assertEquals(true, tries.single().security?.encrypt)
+        assertEquals(false, tries.single().security?.allowUnencrypted)
+        assertNull(vm.state.value.result)
+    }
+
+    @Test
+    fun recipientsWithoutAKeyAreNamedOnlyWhenSomeOthersHaveOne() {
+        val core = ComposeViewModelTest.FakeCore()
+        keyed(core)
+        val vm = viewModel(core).apply { start(1) }
+        vm.onRecipientInput(RecipientField.TO, "bob@example.net,carol@example.com,")
         assertEquals(AutocryptRecommendation.ENCRYPT, vm.state.value.recipientKeys["bob@example.net"])
         assertEquals(AutocryptRecommendation.DISABLE, vm.state.value.recipientKeys["carol@example.com"])
         assertEquals(listOf("carol@example.com"), vm.state.value.recipientsWithoutKey)
+        // A lone recipient with no key reads as every answer Disable, as an account with no key of its own does:
+        // the advice stays general, and the missing-keys dialog names them at send.
+        val alone = viewModel(core).apply { start(1) }
+        alone.onRecipientInput(RecipientField.TO, "carol@example.com,")
+        assertEquals(AutocryptRecommendation.DISABLE, alone.state.value.encryptionAdvice)
+        assertTrue(
+            alone.state.value.recipientsWithoutKey
+                .isEmpty(),
+        )
+    }
+
+    @Test
+    fun aPrefillWithTheSameRecipientsReadsTheAdviceAgain() {
+        val core = ComposeViewModelTest.FakeCore()
+        core.recommend = { _, _ -> AutocryptRecommendation.DISABLE }
+        val vm = viewModel(core).apply { start(1) }
+        vm.start(1, prefill = ComposePrefill(to = "bob@example.net", subject = "One"))
+        assertEquals(AutocryptRecommendation.DISABLE, vm.state.value.encryptionAdvice)
+        // Bob's key arrived since: the next message to him reads it, not the last message's advice.
+        keyed(core)
+        vm.start(1, prefill = ComposePrefill(to = "bob@example.net", subject = "Two"))
+        assertEquals(AutocryptRecommendation.ENCRYPT, vm.state.value.encryptionAdvice)
+        assertTrue(vm.state.value.encrypt)
+    }
+
+    @Test
+    fun aDeliberateOffIsSavedAndKeptWhenReopened() {
+        val core = ComposeViewModelTest.FakeCore()
+        keyed(core)
+        val vm = viewModel(core).apply { start(1) }
+        vm.onRecipientInput(RecipientField.TO, "bob@example.net,")
+        assertTrue(vm.state.value.encrypt)
+        vm.setEncrypt(false)
+        vm.requestClose()
+        val saved = core.drafts.entries.single()
+        // Off is saved as off, not as no choice.
+        assertEquals(ComposeSecurity(false, false, false, null), saved.value.security)
+        val again = viewModel(core)
+        again.start(1, draft = DraftRequest(draftId = saved.key))
+        assertEquals(AutocryptRecommendation.ENCRYPT, again.state.value.encryptionAdvice)
+        assertFalse(again.state.value.encrypt)
+        again.send()
+        assertEquals(false, core.sent?.security?.encrypt)
+    }
+
+    @Test
+    fun sendWaitsForTheAdviceOfARecipientStillBeingTyped() {
+        val core = ComposeViewModelTest.FakeCore()
+        val answer = CompletableDeferred<Unit>()
+        core.recommend = { _, _ ->
+            answer.await()
+            AutocryptRecommendation.ENCRYPT
+        }
+        val vm = viewModel(core).apply { start(1) }
+        // Not yet a chip: Send makes it one, and its advice isn't in.
+        vm.onRecipientInput(RecipientField.TO, "bob@example.net")
+        vm.send()
+        assertNull(core.sent)
+        vm.send()
+        answer.complete(Unit)
+        assertTrue(vm.state.value.encrypt)
+        assertEquals(true, core.sent?.security?.encrypt)
+        assertEquals(1, core.sentCount)
+    }
+
+    @Test
+    fun anSmimeReplyGetsNoOpenPgpRecommendation() {
+        val core = ComposeViewModelTest.FakeCore()
+        core.recommend = { _, _ -> AutocryptRecommendation.ENCRYPT }
+        core.replySecurity = ComposeSecurity(true, false, false, SecurityScheme.SMIME)
+        val vm = viewModel(core)
+        vm.start(1, ReplyRequest(42, ReplyKind.REPLY, "Ana wrote:"))
+        assertFalse(vm.state.value.encrypt)
+        assertNull(vm.state.value.encryptionAdvice)
+        assertTrue(
+            vm.state.value.recipientKeys
+                .isEmpty(),
+        )
+        assertTrue(core.recommendationsAsked.isEmpty())
     }
 
     @Test
@@ -292,7 +385,7 @@ class ComposeEncryptTest {
         vm.onRecipientInput(RecipientField.CC, "dan@example.net,")
         assertFalse(vm.state.value.encrypt)
         vm.send()
-        assertNull(core.sent?.security)
+        assertEquals(false, core.sent?.security?.encrypt)
     }
 
     @Test
