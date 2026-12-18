@@ -21,10 +21,12 @@ import org.robolectric.RobolectricTestRunner
 import org.robolectric.annotation.Config
 import java.io.File
 import java.security.KeyFactory
+import java.security.KeyPairGenerator
 import java.security.KeyStore
 import java.security.KeyStoreException
 import java.security.MessageDigest
 import java.security.PrivateKey
+import java.security.PublicKey
 import java.security.Signature
 import java.security.UnrecoverableKeyException
 import java.security.cert.TrustAnchor
@@ -50,6 +52,9 @@ class GuardedSmimeKeysTest {
     /** Software keys by alias, counting every lookup. */
     private class FakeEntries : SmimeKeyEntries {
         val keys = ConcurrentHashMap<String, PrivateKey>()
+
+        /** The public key stored with each key, the chain's leaf's; a test may replace or remove it. */
+        val publicKeys = ConcurrentHashMap<String, PublicKey>()
         val loads = AtomicInteger()
 
         /** Thrown from [load] while set. */
@@ -75,6 +80,7 @@ class GuardedSmimeKeysTest {
             inImport.decrementAndGet()
             val name = if (algorithm == SmimeKeyAlgorithm.RSA) "RSA" else "EC"
             keys[alias] = KeyFactory.getInstance(name).generatePrivate(PKCS8EncodedKeySpec(pkcs8))
+            publicKeys[alias] = chain.first().publicKey
         }
 
         override fun load(alias: String): PrivateKey? {
@@ -89,8 +95,11 @@ class GuardedSmimeKeysTest {
             return keys.containsKey(alias)
         }
 
+        override fun publicKey(alias: String): PublicKey? = publicKeys[alias]
+
         override fun delete(alias: String) {
             keys.remove(alias)
+            publicKeys.remove(alias)
         }
 
         override fun aliases(): List<String> = keys.keys.toList()
@@ -316,6 +325,57 @@ class GuardedSmimeKeysTest {
             reason {
                 keys.decryptKeyTransport(RSA_ALIAS, SmimeKeyTransport.OAEP_SHA1, pkcs1)
             },
+        )
+    }
+
+    /**
+     * A device that takes OAEP-SHA-256 at init but can't do MGF1-SHA-256 fails every such decrypt. The probe tells that
+     * apart from a bad ciphertext: here it is encrypted to another RSA key, so it never opens, as on such a device.
+     */
+    @Test
+    fun anOaepSha256FailureIsUnsupportedWhenTheProbeFails() {
+        val alice = identity(ALICE)
+        import(RSA_ALIAS, SmimeKeyAlgorithm.RSA, alice)
+        fake.publicKeys[RSA_ALIAS] =
+            KeyPairGenerator
+                .getInstance("RSA")
+                .apply { initialize(2048) }
+                .generateKeyPair()
+                .public
+        for (padding in SmimeKeyTransport.entries) {
+            val wrapped = encrypt(alice.chain.first(), padding, ByteArray(32) { 5 })
+            val corrupted = wrapped.copyOf().also { it[it.size / 2] = (it[it.size / 2] + 1).toByte() }
+            val e = failure { keys.decryptKeyTransport(RSA_ALIAS, padding, corrupted) }
+            if (padding == SmimeKeyTransport.OAEP_SHA256) {
+                assertTrue("$padding gave $e", e is SmimeKeysException.Unsupported)
+            } else {
+                // Only OAEP-SHA-256 is probed: the others' failures stay the one code.
+                assertEquals("$padding", GuardedSmimeKeys.DECRYPT, (e as SmimeKeysException.Failed).reason)
+            }
+        }
+    }
+
+    /** A working decrypt never runs the probe, so a broken probe doesn't touch it. */
+    @Test
+    fun aWorkingOaepSha256DecryptIsNotProbed() {
+        val alice = identity(ALICE)
+        import(RSA_ALIAS, SmimeKeyAlgorithm.RSA, alice)
+        fake.publicKeys.remove(RSA_ALIAS)
+        val contentKey = ByteArray(32) { (it * 3 + 2).toByte() }
+        val wrapped = encrypt(alice.chain.first(), SmimeKeyTransport.OAEP_SHA256, contentKey)
+        assertArrayEquals(contentKey, keys.decryptKeyTransport(RSA_ALIAS, SmimeKeyTransport.OAEP_SHA256, wrapped))
+    }
+
+    /** With no certificate to probe with, an OAEP-SHA-256 failure is the one decrypt code, not a capability claim. */
+    @Test
+    fun withNoCertificateAnOaepSha256FailureIsTheOneCode() {
+        val alice = identity(ALICE)
+        import(RSA_ALIAS, SmimeKeyAlgorithm.RSA, alice)
+        fake.publicKeys.remove(RSA_ALIAS)
+        val wrapped = encrypt(alice.chain.first(), SmimeKeyTransport.OAEP_SHA256, ByteArray(32) { 5 })
+        assertEquals(
+            GuardedSmimeKeys.DECRYPT,
+            reason { keys.decryptKeyTransport(RSA_ALIAS, SmimeKeyTransport.OAEP_SHA256, wrapped.copyOf(10)) },
         )
     }
 

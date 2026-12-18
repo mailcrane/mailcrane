@@ -12,6 +12,7 @@ import java.security.KeyFactory
 import java.security.KeyStore
 import java.security.KeyStoreException
 import java.security.PrivateKey
+import java.security.PublicKey
 import java.security.UnrecoverableKeyException
 import java.security.cert.X509Certificate
 import java.security.spec.PKCS8EncodedKeySpec
@@ -45,6 +46,12 @@ interface SmimeKeyEntries {
      * throws.
      */
     fun contains(alias: String): Boolean
+
+    /**
+     * The public key of the certificate stored with the key under [alias] (the chain's leaf), or null when there's
+     * none. [GuardedSmimeKeys] encrypts its OAEP-SHA-256 probe to it.
+     */
+    fun publicKey(alias: String): PublicKey?
 
     /** Deletes the entry under [alias]. A missing one is not an error. */
     fun delete(alias: String)
@@ -147,6 +154,8 @@ class KeystoreSmimeKeys internal constructor(
 
     override fun contains(alias: String): Boolean = keyStore().containsAlias(alias)
 
+    override fun publicKey(alias: String): PublicKey? = keyStore().getCertificate(alias)?.publicKey
+
     override fun delete(alias: String) {
         val store = keyStore()
         if (store.containsAlias(alias)) store.deleteEntry(alias)
@@ -172,8 +181,10 @@ class KeystoreSmimeKeys internal constructor(
         /**
          * The key's protection (ADR 0015 amendment, #666). Purposes SIGN and DECRYPT for RSA, SIGN only for EC.
          * Digest NONE because the core hands over a digest it computed and the DigestInfo prefix is added before
-         * signing; the named digests are for OAEP. From API 35 OAEP may use MGF1 with SHA-256, which the
-         * OAEP-SHA-256 key transport means; before it MGF1 is SHA-1 only and that transport is `Unsupported`.
+         * signing; the named digests are for OAEP. From API 35 the key also names MGF1 with SHA-256
+         * (`setMgf1Digests`), which the OAEP-SHA-256 key transport means. Below 35 the key can't name it, and
+         * whether the platform decrypts OAEP-SHA-256 anyway is measured, not assumed: it does on API 34 (#2422);
+         * where it can't, [GuardedSmimeKeys] finds out by its probe and answers `Unsupported`.
          */
         internal fun protection(
             algorithm: SmimeKeyAlgorithm,

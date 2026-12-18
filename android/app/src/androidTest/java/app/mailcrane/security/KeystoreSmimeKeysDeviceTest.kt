@@ -38,8 +38,8 @@ import javax.crypto.spec.PSource
  * fixtures (copies in `assets/smime`). The oracle is the certificate's public key: a signature verifies with it, and a
  * content key encrypted to it comes back.
  *
- * `keyTransportPerApiLevel` is the measurement ADR 0015's amendment records: OAEP with SHA-256 (and MGF1 SHA-256)
- * works from API 35 and is `Unsupported` before it.
+ * `keyTransportPerApiLevel` is the measurement ADR 0015's amendment records: whether OAEP with SHA-256 (and MGF1
+ * SHA-256) decrypts on this level. It must where a run measured it (API 34, #2422); elsewhere it may be `Unsupported`.
  */
 @RunWith(AndroidJUnit4::class)
 class KeystoreSmimeKeysDeviceTest {
@@ -198,19 +198,25 @@ class KeystoreSmimeKeysDeviceTest {
         val contentKey = ByteArray(32) { (it * 7 + 1).toByte() }
         for (padding in SmimeKeyTransport.entries) {
             val wrapped = encrypt(alice.chain.first(), padding, contentKey)
-            if (padding == SmimeKeyTransport.OAEP_SHA256 &&
-                Build.VERSION.SDK_INT < Build.VERSION_CODES.VANILLA_ICE_CREAM
-            ) {
-                assertTrue(
-                    "OAEP-SHA-256 before API 35",
-                    failure { keys.decryptKeyTransport(RSA_ALIAS, padding, wrapped) } is SmimeKeysException.Unsupported,
-                )
+            val corrupted = wrapped.copyOf().also { it[it.size / 2] = (it[it.size / 2] + 1).toByte() }
+            val bad = listOf(corrupted, wrapped.copyOf(wrapped.size - 1))
+            val outcome = runCatching { keys.decryptKeyTransport(RSA_ALIAS, padding, wrapped) }
+            val error = outcome.exceptionOrNull()
+            if (padding == SmimeKeyTransport.OAEP_SHA256 && error is SmimeKeysException.Unsupported) {
+                // Allowed only on a level not measured to work; then every OAEP-SHA-256 call says so.
+                val level = Build.VERSION.SDK_INT
+                assertFalse("OAEP-SHA-256 was measured to work on API $level", level in OAEP_SHA256_MEASURED_WORKING)
+                for (input in bad) {
+                    val e = failure { keys.decryptKeyTransport(RSA_ALIAS, padding, input) }
+                    assertTrue("$padding gave $e", e is SmimeKeysException.Unsupported)
+                }
                 continue
             }
-            assertArrayEquals("$padding", contentKey, keys.decryptKeyTransport(RSA_ALIAS, padding, wrapped))
-            val corrupted = wrapped.copyOf().also { it[it.size / 2] = (it[it.size / 2] + 1).toByte() }
-            for (bad in listOf(corrupted, wrapped.copyOf(wrapped.size - 1))) {
-                val e = failure { keys.decryptKeyTransport(RSA_ALIAS, padding, bad) }
+            // Anything but the right content key (a wrong plaintext, another error, a crash) fails here.
+            assertNull("$padding threw $error", error)
+            assertArrayEquals("$padding", contentKey, outcome.getOrThrow())
+            for (input in bad) {
+                val e = failure { keys.decryptKeyTransport(RSA_ALIAS, padding, input) }
                 assertEquals("$padding", GuardedSmimeKeys.DECRYPT, (e as SmimeKeysException.Failed).reason)
             }
         }
@@ -290,6 +296,13 @@ class KeystoreSmimeKeysDeviceTest {
         private const val TEST_PREFIX = "mailcrane-smime-999001-"
         private const val RSA_ALIAS = TEST_PREFIX + "3B23F02D431015F17BF83715FB993F54144FFE15AD1D7EB07F73BD9E22978F17"
         private const val EC_ALIAS = TEST_PREFIX + "4182DDBEB8F87DC8CDD865A4CF2B43DA0FD30AE6C3EB3E4E8E7F534A04311609"
+
+        /**
+         * API levels where a device run measured OAEP-SHA-256 decrypting (ADR 0015's table): there it must work. On
+         * any other level the test takes either the right content key or `Unsupported`, nothing else. API 34: #2422.
+         */
+        private val OAEP_SHA256_MEASURED_WORKING = setOf(34)
+
         private const val IN_2025 = 1_750_000_000L
         private const val IN_2030 = 1_900_000_000L
         private const val IN_2037 = 2_130_000_000L

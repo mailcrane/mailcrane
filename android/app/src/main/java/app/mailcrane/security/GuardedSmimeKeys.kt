@@ -13,6 +13,8 @@ import app.mailcrane.core.SmimeSignatureAlgorithm
 import java.io.ByteArrayInputStream
 import java.security.KeyStoreException
 import java.security.PrivateKey
+import java.security.PublicKey
+import java.security.SecureRandom
 import java.security.Signature
 import java.security.UnrecoverableKeyException
 import java.security.cert.CertificateFactory
@@ -118,15 +120,56 @@ class GuardedSmimeKeys(
             } catch (e: UserNotAuthenticatedException) {
                 throw e
             } catch (e: Exception) {
+                // A platform can take OAEP-SHA-256 at init and still not do MGF1-SHA-256: told apart from a bad
+                // ciphertext by the probe, which depends on the key alone, never on [wrapped].
+                if (padding == SmimeKeyTransport.OAEP_SHA256 && !oaepSha256Works(alias, key)) {
+                    throw SmimeKeysException.Unsupported()
+                }
                 // Bad padding, a wrong length, a provider error: one code for all (no padding oracle).
                 throw SmimeKeysException.Failed(DECRYPT)
             }
         }
 
     /**
-     * A cipher ready to decrypt with [key]. OAEP-SHA-256 means MGF1 with SHA-256 too, which the Keystore takes only
-     * from API 35 (`setMgf1Digests`): where the platform refuses it, it's `Unsupported`, never a key decrypted with
-     * another MGF1 digest (ADR 0015 amendment).
+     * Whether [key] decrypts OAEP-SHA-256 (MGF1-SHA-256) on this device: a random value encrypted in software to the
+     * public key stored with it must come back. Run only after an OAEP-SHA-256 decrypt failed, so a device that can do
+     * it pays nothing. Without a stored certificate there's nothing to probe with, and the answer is yes: the failure
+     * is then reported as the one decrypt code, never as a capability it may have.
+     */
+    private fun oaepSha256Works(
+        alias: String,
+        key: PrivateKey,
+    ): Boolean {
+        val certified: PublicKey = keys.publicKey(alias) ?: return true
+        val probe = ByteArray(PROBE_BYTES).also { SecureRandom().nextBytes(it) }
+        return try {
+            val spec = oaep("SHA-256", MGF1ParameterSpec.SHA256)
+            val sealed =
+                Cipher.getInstance("RSA/ECB/OAEPPadding").run {
+                    init(Cipher.ENCRYPT_MODE, certified, spec)
+                    doFinal(probe)
+                }
+            val opened = initCipher(key, SmimeKeyTransport.OAEP_SHA256).doFinal(sealed)
+            val same = opened.contentEquals(probe)
+            opened.fill(0)
+            same
+        } catch (e: KeyPermanentlyInvalidatedException) {
+            throw e
+        } catch (e: UserNotAuthenticatedException) {
+            throw e
+        } catch (e: Exception) {
+            // Unsupported from initCipher, a provider error, bad padding: the key can't do it here.
+            false
+        } finally {
+            probe.fill(0)
+        }
+    }
+
+    /**
+     * A cipher ready to decrypt with [key]. OAEP-SHA-256 means MGF1 with SHA-256 too. Whether the Keystore does it
+     * depends on the device, not on a fixed API level (measured: it does on API 34, where the key can't even name
+     * MGF1 digests): a platform that refuses it here is `Unsupported`, and one that takes it here but can't do it
+     * is caught by [oaepSha256Works]. Never a key decrypted with another MGF1 digest (ADR 0015 amendment).
      */
     private fun initCipher(
         key: PrivateKey,
@@ -204,6 +247,9 @@ class GuardedSmimeKeys(
         const val DIGEST_LENGTH = "digest length"
         const val KEYSTORE = "keystore"
         const val IMPORT = "import"
+
+        /** The size of the OAEP-SHA-256 probe: a content key's. */
+        private const val PROBE_BYTES = 32
 
         private const val RSA = "RSA"
 
