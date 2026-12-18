@@ -360,6 +360,11 @@ pub async fn refresh_identities(
     }
 }
 
+/// Largest upload answer read (#1519): it is `{accountId, blobId, type,
+/// size}` (RFC 8620 §6.1), well under 1 KiB, and is parsed whole into a
+/// `serde_json::Value`.
+pub const MAX_UPLOAD_RESPONSE_BYTES: usize = 64 * 1024;
+
 /// Uploads a blob (RFC 8620 §6.1) and returns its id. The upload URL comes
 /// from the session, so it must belong to the API's organisation.
 pub async fn upload(
@@ -382,6 +387,7 @@ pub async fn upload(
         Some(auth),
         Some((bytes, content_type)),
         config,
+        MAX_UPLOAD_RESPONSE_BYTES,
     )
     .await?;
     match r.status {

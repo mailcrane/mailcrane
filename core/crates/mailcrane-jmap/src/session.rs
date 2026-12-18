@@ -50,6 +50,14 @@ pub fn session_url(input: &str) -> Result<url::Url, JmapError> {
     url::Url::parse(&format!("https://{t}/.well-known/jmap")).map_err(|_| JmapError::InvalidUrl)
 }
 
+/// Largest session document read (#1519). It is parsed whole into a
+/// `serde_json::Value` (about 16 times its size at worst, see
+/// [`crate::request::MAX_CALL_RESPONSE_BYTES`]), and an honest one is a few
+/// KiB: the capabilities and their limits, one entry per account, and four
+/// URLs (RFC 8620 §2). 1 MiB leaves room for a server with hundreds of
+/// shared accounts.
+pub const MAX_SESSION_BYTES: usize = 1024 * 1024;
+
 /// Fetches and checks the session. Redirects from the well-known URL are
 /// followed (to `https:` only), with the credentials only to the entered
 /// host, its subdomains, or a sibling under a public suffix we positively
@@ -62,7 +70,7 @@ pub async fn discover(
     config: &ClientConfig,
 ) -> Result<Session, JmapError> {
     let url = session_url(input)?;
-    let (final_url, body) = get_following(&url, auth, config).await?;
+    let (final_url, body) = get_following(&url, auth, config, MAX_SESSION_BYTES).await?;
     parse_session(&body, &final_url, &url)
 }
 

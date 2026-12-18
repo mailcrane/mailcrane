@@ -7,6 +7,22 @@ use crate::{JmapError, CAP_CORE, CAP_MAIL};
 use hyper::Method;
 use serde_json::{json, Value};
 
+/// Largest method-call answer read (#1519). The answer is parsed whole into
+/// a `serde_json::Value` tree, and a node of it takes 32 bytes however short
+/// its text: a hostile `[0,0,0,...]` costs about 16 times its own size
+/// (two bytes of text per 32-byte node), so this cap keeps the worst case
+/// near 64 MiB, under the 150 MB the spec allows for one answer, where the
+/// old shared 32 MiB cap allowed about 512 MB. An honest answer fits with
+/// room to spare: a full [`crate::email::MAX_PAGE`] page of `Email/get` list
+/// properties is about 1 to 2 MiB (each email's addresses, subject and
+/// 256-character preview, RFC 8621 §4.1.4), and [`crate::get_text_bodies`]
+/// asks for few enough emails per call that their text values fit
+/// ([`crate::TEXT_BATCH`]).
+pub const MAX_CALL_RESPONSE_BYTES: usize = 4 * 1024 * 1024;
+
+// The worst case, 16 bytes of tree per byte of text, stays under 150 MB.
+const _: () = assert!(MAX_CALL_RESPONSE_BYTES * 16 < 150_000_000);
+
 /// One method call: `[name, arguments, callId]`.
 #[derive(Debug, Clone, PartialEq)]
 pub struct MethodCall {
@@ -45,25 +61,30 @@ impl MethodResponse {
 }
 
 /// Parses a response object's `methodResponses`. Anything that isn't the
-/// expected shape is [`JmapError::Malformed`]; nothing panics.
+/// expected shape is [`JmapError::Malformed`]; nothing panics. Nesting
+/// deeper than serde_json's recursion limit (128) is `Malformed` too. Each
+/// call's arguments are moved out of the parsed tree, never copied, so the
+/// answer is held in memory once (#1519).
 pub fn parse_response(body: &[u8]) -> Result<Vec<MethodResponse>, JmapError> {
-    let v: Value = serde_json::from_slice(body).map_err(|_| JmapError::Malformed)?;
-    let list = v
-        .get("methodResponses")
-        .and_then(Value::as_array)
-        .ok_or(JmapError::Malformed)?;
-    list.iter()
+    let mut v: Value = serde_json::from_slice(body).map_err(|_| JmapError::Malformed)?;
+    let list = match v.get_mut("methodResponses").map(Value::take) {
+        Some(Value::Array(list)) => list,
+        _ => return Err(JmapError::Malformed),
+    };
+    list.into_iter()
         .map(|item| {
-            let parts = item
-                .as_array()
-                .filter(|a| a.len() == 3)
-                .ok_or(JmapError::Malformed)?;
-            let name = parts[0].as_str().ok_or(JmapError::Malformed)?.to_owned();
-            let args = parts[1].clone();
+            let Value::Array(parts) = item else {
+                return Err(JmapError::Malformed);
+            };
+            let Ok([name, args, id]) = <[Value; 3]>::try_from(parts) else {
+                return Err(JmapError::Malformed);
+            };
+            let (Value::String(name), Value::String(id)) = (name, id) else {
+                return Err(JmapError::Malformed);
+            };
             if !args.is_object() {
                 return Err(JmapError::Malformed);
             }
-            let id = parts[2].as_str().ok_or(JmapError::Malformed)?.to_owned();
             Ok(MethodResponse { name, args, id })
         })
         .collect()
@@ -100,6 +121,7 @@ pub(crate) async fn call_using(
         Some(auth),
         Some((bytes, "application/json")),
         config,
+        MAX_CALL_RESPONSE_BYTES,
     )
     .await?;
     match r.status {
@@ -147,6 +169,37 @@ mod tests {
         ] {
             assert_eq!(parse_response(bad), Err(JmapError::Malformed));
         }
+    }
+
+    /// #1519: the hostile shapes at just under the cap. Nesting past
+    /// serde_json's recursion limit (128) is `Malformed`, not a stack
+    /// overflow; a flat `[0,0,...]` parses to `Malformed` (no
+    /// `methodResponses`), and the cap keeps its tree, about 16 bytes of
+    /// memory per byte of text, under the spec's 150 MB.
+    #[test]
+    fn hostile_shapes_under_the_cap_are_malformed() {
+        let depth = (MAX_CALL_RESPONSE_BYTES - 64) / 6;
+        let mut nested = String::with_capacity(MAX_CALL_RESPONSE_BYTES);
+        nested.push_str(r#"{"methodResponses":"#);
+        for _ in 0..depth {
+            nested.push_str(r#"{"a":"#);
+        }
+        nested.push('0');
+        for _ in 0..depth {
+            nested.push('}');
+        }
+        nested.push('}');
+        assert!(nested.len() <= MAX_CALL_RESPONSE_BYTES);
+        assert_eq!(parse_response(nested.as_bytes()), Err(JmapError::Malformed));
+
+        let mut flat = Vec::with_capacity(MAX_CALL_RESPONSE_BYTES);
+        flat.push(b'[');
+        while flat.len() + 3 < MAX_CALL_RESPONSE_BYTES {
+            flat.extend_from_slice(b"0,");
+        }
+        flat.extend_from_slice(b"0]");
+        assert!(flat.len() <= MAX_CALL_RESPONSE_BYTES);
+        assert_eq!(parse_response(&flat), Err(JmapError::Malformed));
     }
 
     proptest! {

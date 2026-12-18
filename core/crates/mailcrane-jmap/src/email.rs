@@ -620,6 +620,20 @@ pub async fn get_emails(
 /// `maxBodyValueBytes` (RFC 8621 §4.2), the same cap as an IMAP text part's.
 pub const TEXT_VALUE_MAX_BYTES: usize = 262_144;
 
+/// How many emails one `Email/get` of [`get_text_bodies`] asks for (#1519),
+/// so that a full honest answer fits [`crate::MAX_CALL_RESPONSE_BYTES`]
+/// (4 MiB). Each text value is at most [`TEXT_VALUE_MAX_BYTES`] (256 KiB) of
+/// text as asked (`maxBodyValueBytes`, RFC 8621 §4.2), and JSON escaping
+/// makes it longer on the wire. A server need escape only quotes,
+/// backslashes and control characters (RFC 8259 §7), which ordinary text
+/// has few of (a line break doubles, `\r\n` sent as 4 bytes); one that
+/// escapes every non-ASCII character as `\uXXXX` doubles 3-byte UTF-8 (CJK
+/// text). Allowing 2x: 6 x 256 KiB x 2 = 3 MiB of values, leaving 1 MiB for
+/// the ids, `textBody` lists and `bodyStructure`s. An email with several
+/// long text parts can still pass the cap: its batch is `TooLarge`, and the
+/// caller asks for those emails one at a time.
+pub const TEXT_BATCH: usize = 6;
+
 /// Most text parts read per email by [`get_text_bodies`]: an email with
 /// more is left to the body download.
 pub const MAX_TEXT_PARTS: usize = 16;
@@ -736,7 +750,9 @@ fn opens_encrypted(
 /// `fetchTextBodyValues`), at most [`TEXT_VALUE_MAX_BYTES`] of each value.
 /// `textBody` holds the HTML part when an email has no plain one (§4.1.4),
 /// so an HTML-only email gives its HTML. No blob is downloaded and no
-/// keyword changes. Emails the server doesn't return are left out.
+/// keyword changes. Emails the server doesn't return are left out. The ids
+/// are asked for [`TEXT_BATCH`] at a time, so an honest answer fits the
+/// call cap (#1519); any call that fails fails the whole.
 pub async fn get_text_bodies(
     session: &Session,
     auth: &Auth,
@@ -749,20 +765,24 @@ pub async fn get_text_bodies(
     if ids.len() > MAX_PAGE as usize {
         return Err(JmapError::TooLarge);
     }
-    let calls = [MethodCall {
-        name: "Email/get".into(),
-        args: json!({
-            "accountId": session.mail_account_id,
-            "ids": ids,
-            "properties": TEXT_PROPERTIES,
-            "bodyProperties": ["partId", "type", "subParts"],
-            "fetchTextBodyValues": true,
-            "maxBodyValueBytes": TEXT_VALUE_MAX_BYTES,
-        }),
-        id: "t0".into(),
-    }];
-    let args = take(call(session, auth, config, &calls).await?, "t0")?;
-    parse_text_bodies(&args)
+    let mut texts = Vec::with_capacity(ids.len());
+    for batch in ids.chunks(TEXT_BATCH) {
+        let calls = [MethodCall {
+            name: "Email/get".into(),
+            args: json!({
+                "accountId": session.mail_account_id,
+                "ids": batch,
+                "properties": TEXT_PROPERTIES,
+                "bodyProperties": ["partId", "type", "subParts"],
+                "fetchTextBodyValues": true,
+                "maxBodyValueBytes": TEXT_VALUE_MAX_BYTES,
+            }),
+            id: "t0".into(),
+        }];
+        let args = take(call(session, auth, config, &calls).await?, "t0")?;
+        texts.extend(parse_text_bodies(&args)?);
+    }
+    Ok(texts)
 }
 
 /// Reads [`get_text_bodies`]' answer.
@@ -937,7 +957,15 @@ pub async fn download_blob(
     blob_id: &str,
 ) -> Result<Vec<u8>, JmapError> {
     let url = download_url(session, blob_id)?;
-    let r = send(Method::GET, &url, Some(auth), None, config).await?;
+    let r = send(
+        Method::GET,
+        &url,
+        Some(auth),
+        None,
+        config,
+        crate::MAX_RESPONSE_BYTES,
+    )
+    .await?;
     match r.status {
         200..=299 => Ok(r.body),
         401 => Err(JmapError::Unauthorized),
@@ -1482,5 +1510,106 @@ mod tests {
             "",
         );
         assert_eq!(download_url(&other, "b"), Err(JmapError::InvalidUrl));
+    }
+
+    /// A method-call answer as a server sends it (RFC 8620 §3.4), for the
+    /// size checks below.
+    fn answer(args: Value) -> Vec<u8> {
+        serde_json::to_vec(&json!({
+            "methodResponses": [["Email/get", args, "c0"]],
+            "sessionState": "s1",
+        }))
+        .expect("json")
+    }
+
+    /// #1519: a full page of honest `Email/get` list properties fits the
+    /// call cap and parses. The field sizes come from RFC 8621 and RFC 5322,
+    /// generously, not from the cap: a 256-character preview of 3-byte
+    /// characters (§4.1.4), a long subject, four addresses, a 20-deep
+    /// `references` chain and three attachments with long names.
+    #[test]
+    fn a_full_page_of_list_properties_fits_the_call_cap() {
+        let address = |n: usize| json!({"name": format!("Ana Example {n}"), "email": format!("ana.example.{n}@mail.example.org")});
+        let message_id = |n: usize| format!("{n}.1234567890abcdef.thread@mail.example.org");
+        let list: Vec<Value> = (0..MAX_PAGE as usize)
+            .map(|i| {
+                json!({
+                    "id": format!("M{i:024}"),
+                    "blobId": format!("B{i:063}"),
+                    "threadId": format!("T{i:024}"),
+                    "mailboxIds": {"mb-inbox": true, "mb-projects": true},
+                    "keywords": {"$seen": true, "$flagged": true, "$answered": true},
+                    "size": 2_000_000,
+                    "receivedAt": "2026-11-25T08:00:00Z",
+                    "sentAt": "2026-11-25T09:00:00+01:00",
+                    "messageId": [message_id(i)],
+                    "inReplyTo": [message_id(i + 1)],
+                    "references": (0..20).map(message_id).collect::<Vec<_>>(),
+                    "from": [address(0)],
+                    "to": [address(1), address(2)],
+                    "cc": [address(3)],
+                    "subject": "Quarterly planning: ".repeat(10),
+                    "hasAttachment": true,
+                    "attachments": (0..3).map(|n| json!({
+                        "name": format!("{n}-{}.pdf", "annual-report-draft".repeat(4)),
+                        "disposition": "attachment",
+                        "type": "application/pdf",
+                    })).collect::<Vec<_>>(),
+                    "preview": "\u{4e2d}".repeat(256),
+                    "header:X-Priority:asText": "1 (Highest)",
+                    "header:Importance:asText": "high",
+                    "header:Priority:asText": "urgent",
+                })
+            })
+            .collect();
+        let body = answer(json!({"accountId": "A1", "state": "s1", "list": list, "notFound": []}));
+        assert!(
+            body.len() < crate::MAX_CALL_RESPONSE_BYTES / 2,
+            "{} bytes",
+            body.len()
+        );
+        let args =
+            crate::request::take(crate::parse_response(&body).expect("parse"), "c0").expect("args");
+        assert_eq!(parse_emails(&args).map(|e| e.len()), Ok(MAX_PAGE as usize));
+    }
+
+    /// #1519: the biggest honest [`get_text_bodies`] batch fits the call cap
+    /// and parses: [`TEXT_BATCH`] emails, each with one text value of
+    /// [`TEXT_VALUE_MAX_BYTES`] of CJK text that the server escapes as
+    /// `\uXXXX` (twice its UTF-8 size), with its `textBody` and a
+    /// `bodyStructure` of a dozen attachments.
+    #[test]
+    fn the_biggest_honest_text_batch_fits_the_call_cap() {
+        // 3-byte characters, as many as fit the cap of UTF-8 bytes.
+        let chars = TEXT_VALUE_MAX_BYTES / 3;
+        let escaped = "\\u4e2d".repeat(chars);
+        let list: Vec<String> = (0..TEXT_BATCH)
+            .map(|i| {
+                let attachments: Vec<String> = (0..12)
+                    .map(|n| format!(r#"{{"partId":"{}","type":"application/pdf"}}"#, n + 2))
+                    .collect();
+                format!(
+                    r#"{{"id":"M{i:024}","textBody":[{{"partId":"1","type":"text/plain"}}],"bodyValues":{{"1":{{"value":"{escaped}","isEncodingProblem":false,"isTruncated":true}}}},"bodyStructure":{{"type":"multipart/mixed","subParts":[{{"partId":"1","type":"text/plain"}},{}]}}}}"#,
+                    attachments.join(",")
+                )
+            })
+            .collect();
+        let body = format!(
+            r#"{{"methodResponses":[["Email/get",{{"accountId":"A1","state":"s1","list":[{}],"notFound":[]}},"t0"]],"sessionState":"s1"}}"#,
+            list.join(",")
+        );
+        assert!(
+            body.len() < crate::MAX_CALL_RESPONSE_BYTES,
+            "{} bytes",
+            body.len()
+        );
+        let args =
+            crate::request::take(crate::parse_response(body.as_bytes()).expect("parse"), "t0")
+                .expect("args");
+        let texts = parse_text_bodies(&args).expect("texts");
+        assert_eq!(texts.len(), TEXT_BATCH);
+        assert!(texts
+            .iter()
+            .all(|t| t.parts.len() == 1 && t.parts[0].value.chars().count() == chars));
     }
 }
