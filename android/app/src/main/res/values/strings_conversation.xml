@@ -47,4 +47,6 @@
     <!-- #1802: in place of a message body whose web view's renderer died (out of memory, or stopped by the system).
          Shown above a "Try again" button. -->
     <string name="message_render_gone">This message couldn’t be shown.</string>
+    <!-- #2250: under a very long plain-text message, shown after its first part; each tap shows the next part. -->
+    <string name="message_show_rest">Show the rest of this message</string>
 </resources>

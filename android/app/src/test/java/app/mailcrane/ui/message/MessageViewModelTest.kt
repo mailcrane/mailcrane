@@ -818,6 +818,20 @@ class MessageViewModelTest {
         }
 
     @Test
+    fun showTheRestIsSavedForTheMessage() =
+        runTest {
+            // #2250 QA row 4: a rotation reads the message again through the loading state, so the count lives here.
+            val saved = SavedStateHandle()
+            val vm = messageViewModel(saved = saved)
+            assertEquals(PlainShown(), PlainShown.from(vm.plainShown.value))
+            vm.showMorePlain(ID, quoted = false)
+            val more = PlainShown(ID, PLAIN_SHOWN_CHARS * 2, PLAIN_SHOWN_CHARS)
+            assertEquals(more, PlainShown.from(vm.plainShown.value))
+            // A new view model on the same saved state (the process was stopped) still shows it.
+            assertEquals(more, PlainShown.from(messageViewModel(saved = saved).plainShown.value))
+        }
+
+    @Test
     fun retryReplacesTheSavedLocation() =
         runTest {
             val core = foundIn(SyncErrorKind.MESSAGE_IN_TRASH, 12)

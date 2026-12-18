@@ -61,6 +61,8 @@ import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.SideEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.key
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.produceState
 import androidx.compose.runtime.remember
@@ -71,6 +73,7 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.rotate
+import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.input.key.Key
 import androidx.compose.ui.input.key.KeyEventType
 import androidx.compose.ui.input.key.isCtrlPressed
@@ -79,6 +82,7 @@ import androidx.compose.ui.input.key.isShiftPressed
 import androidx.compose.ui.input.key.key
 import androidx.compose.ui.input.key.onKeyEvent
 import androidx.compose.ui.input.key.type
+import androidx.compose.ui.layout.layout
 import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
@@ -99,6 +103,7 @@ import androidx.compose.ui.semantics.stateDescription
 import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.LinkAnnotation
 import androidx.compose.ui.text.SpanStyle
+import androidx.compose.ui.text.TextLayoutResult
 import androidx.compose.ui.text.TextLinkStyles
 import androidx.compose.ui.text.buildAnnotatedString
 import androidx.compose.ui.text.rememberTextMeasurer
@@ -157,6 +162,7 @@ import java.time.ZoneId
 import java.time.format.DateTimeFormatter
 import java.time.format.FormatStyle
 import java.util.Locale
+import kotlin.math.roundToInt
 
 /** Message [messageId], opened from the list. */
 @Composable
@@ -361,6 +367,7 @@ fun MessageScreen(
         )
     }
     val quoteShownFor by viewModel.quoteShownFor.collectAsStateWithLifecycle()
+    val plainShown by viewModel.plainShown.collectAsStateWithLifecycle()
     // A calendar invite's answer (#263): its own view model. MailHome offers its Undo; the card shows the core's
     // answer, read again once the answer is queued or undone.
     val invites: InviteViewModel = hiltViewModel()
@@ -397,6 +404,8 @@ fun MessageScreen(
         onBack = onBack,
         quoteShownFor = quoteShownFor,
         onToggleQuote = viewModel::toggleQuote,
+        plainShown = PlainShown.from(plainShown),
+        onShowMorePlain = viewModel::showMorePlain,
         onUnsnooze = viewModel::unsnooze,
         onOpenAttachment = attachments.open,
         onSaveAttachment = attachments.save,
@@ -475,6 +484,12 @@ fun MessageContent(
      */
     quoteShownFor: Long? = null,
     onToggleQuote: ((Long) -> Unit)? = null,
+    /**
+     * How much of a huge plain body is shown, and its "Show the rest" (#2250 QA). The screen passes its view model's,
+     * which outlives a rotation's re-read and the move into the two-pane layout. Without a callback, it's held here.
+     */
+    plainShown: PlainShown = PlainShown(),
+    onShowMorePlain: ((Long, Boolean) -> Unit)? = null,
     /** "Always show images" from the banner's menu (#555). */
     onTrustImages: (TrustKind) -> Unit = {},
     /** Accept, Maybe and Decline on a calendar invite's card (#263); null shows the card without them. */
@@ -491,6 +506,12 @@ fun MessageContent(
     val shownQuoteFor = if (onToggleQuote != null) quoteShownFor else localQuoteShownFor
     val toggleQuote: (Long) -> Unit =
         onToggleQuote ?: { id -> localQuoteShownFor = if (localQuoteShownFor == id) null else id }
+    // How much of a huge plain body is shown (#2250 QA), when the caller doesn't hold it: here, above the loading
+    // state a rotation goes through, for the same reason.
+    var localPlainShown by rememberSaveable(stateSaver = PlainShown.Saver) { mutableStateOf(PlainShown()) }
+    val shownPlain = if (onShowMorePlain != null) plainShown else localPlainShown
+    val showMorePlain: (Long, Boolean) -> Unit =
+        onShowMorePlain ?: { id, quoted -> localPlainShown = localPlainShown.more(id, quoted) }
     Scaffold(
         modifier =
             Modifier.messageShortcuts(
@@ -583,6 +604,8 @@ fun MessageContent(
                         onTrustImages,
                         invite,
                         receipt,
+                        plainShown = shownPlain,
+                        onShowMorePlain = showMorePlain,
                     )
             }
         }
@@ -608,6 +631,8 @@ private fun Message(
     onTrustImages: (TrustKind) -> Unit = {},
     invite: InviteAnswering? = null,
     receipt: ReceiptAnswering? = null,
+    plainShown: PlainShown? = null,
+    onShowMorePlain: (Long, Boolean) -> Unit = { _, _ -> },
 ) {
     Column(Modifier.fillMaxSize().verticalScroll(rememberScrollState()).testTag(MESSAGE_SCROLL)) {
         MessageBodyContent(
@@ -628,6 +653,8 @@ private fun Message(
             onTrustImages,
             invite,
             receipt,
+            plainShown = plainShown,
+            onShowMorePlain = onShowMorePlain,
         )
     }
 }
@@ -671,6 +698,12 @@ internal fun MessageBodyContent(
      * the quoted part is open, its page's height counts too.
      */
     onBodyLaidOut: (LaidOut) -> Unit = {},
+    /**
+     * How much of a huge plain body is shown, and its "Show the rest" (#2250 QA), held by the reader; null holds it
+     * in the body itself, as a conversation's card does.
+     */
+    plainShown: PlainShown? = null,
+    onShowMorePlain: (Long, Boolean) -> Unit = { _, _ -> },
 ) {
     val message = state.message
     Headers(message, headerExpanded) { onToggleHeader(message.id) }
@@ -695,9 +728,14 @@ internal fun MessageBodyContent(
         is MessageBody.Plain -> {
             // Text only (#667): an unauthenticated S/MIME body gets no links, so altered content can't plant one.
             val links = message.crypto?.textOnly != true
-            PlainBody(body.text, onOpenLink, links = links)
+            val shown = plainShown?.of(message.id)
+            PlainBody(body.text, onOpenLink, links = links, shownChars = shown?.body) {
+                onShowMorePlain(message.id, false)
+            }
             QuotedPart(body.quoted, quoteShown, { onToggleQuote(message.id) }) {
-                PlainBody(it, onOpenLink, MESSAGE_QUOTED_PLAIN, links)
+                PlainBody(it, onOpenLink, MESSAGE_QUOTED_PLAIN, links, shown?.quoted) {
+                    onShowMorePlain(message.id, true)
+                }
             }
         }
         is MessageBody.Html -> {
@@ -1134,29 +1172,132 @@ private fun PlainBody(
     onOpenLink: (Uri) -> Unit,
     tag: String = "message-plain",
     links: Boolean = true,
+    /** How many characters are shown, held by the reader (#2250 QA); null holds the count here. */
+    shownChars: Int? = null,
+    /** Shows another page, when [shownChars] is the reader's. */
+    onShowMore: () -> Unit = {},
 ) {
     val linkColor = MaterialTheme.colorScheme.primary
-    val annotated =
-        remember(text, linkColor, links) {
-            if (!links) {
-                AnnotatedString(text)
-            } else {
-                linkify(text, TextLinkStyles(SpanStyle(color = linkColor, textDecoration = TextDecoration.Underline))) {
-                    onOpenLink(Uri.parse(it))
+    // One Text per piece (#2250): one Text holding a long unbroken line froze the app while it was laid out.
+    val chunks = remember(text) { chunkPlain(text) }
+    if (chunks.size <= 1) {
+        // An ordinary body is one piece and renders exactly as before, one Text tagged [tag].
+        SelectionContainer {
+            val annotated = remember(text, links, linkColor) { plainAnnotated(text, links, linkColor, onOpenLink) }
+            // The full width, so a right-to-left paragraph ends at the screen's right edge, not at the longest
+            // line's (#1859 QA).
+            PlainText(annotated, TextDirection.Content, Modifier.fillMaxWidth().padding(16.dp).testTag(tag))
+        }
+        return
+    }
+    val directions = remember(chunks) { continuedDirections(chunks) }
+    // Links are found in the whole text once and each piece takes its slice, so a link a cut runs through is
+    // tappable in both pieces and opens the whole URL, not the half in one piece.
+    val annotatedText = remember(text, links, linkColor) { plainAnnotated(text, links, linkColor, onOpenLink) }
+    val starts = remember(chunks) { chunkStarts(chunks) }
+    // A huge body shows PLAIN_SHOWN_CHARS at a time, so its first frame stays bounded. The reader holds the count
+    // (a rotation re-reads the message and takes this body out); a conversation's card has it here, keyed by the
+    // body so another body doesn't inherit this one's count.
+    var localShown by rememberSaveable(text) { mutableIntStateOf(PLAIN_SHOWN_CHARS) }
+    val shown = shownChars ?: localShown
+    val count = shownChunkCount(chunks, shown)
+    Column(Modifier.fillMaxWidth()) {
+        // One SelectionContainer around every piece, so a selection runs across them (#2250).
+        SelectionContainer {
+            Column(Modifier.fillMaxWidth().padding(16.dp).testTag(tag)) {
+                for (i in 0 until count) {
+                    key(i) {
+                        val annotated =
+                            remember(annotatedText, i) {
+                                annotatedText.subSequence(starts[i], starts[i] + chunks[i].length)
+                            }
+                        val direction =
+                            when (directions[i]) {
+                                true -> TextDirection.Rtl
+                                false -> TextDirection.Ltr
+                                null -> TextDirection.Content
+                            }
+                        PlainText(
+                            annotated,
+                            direction,
+                            Modifier.testTag("$tag-$i").fillMaxWidth(),
+                            dropTrailingBreak = true,
+                        )
+                    }
                 }
             }
         }
-    SelectionContainer {
-        Text(
-            text = annotated,
-            // Each paragraph takes its direction from its own first strong character, not the device's (#1344).
-            style = MaterialTheme.typography.bodyLarge.copy(textDirection = TextDirection.Content),
-            // The full width, so a right-to-left paragraph ends at the screen's right edge, not at the longest line's
-            // (#1859 QA).
-            modifier = Modifier.fillMaxWidth().padding(16.dp).testTag(tag),
-        )
+        if (count < chunks.size) {
+            TextButton(
+                onClick = {
+                    if (shown < text.length) {
+                        if (shownChars != null) onShowMore() else localShown += PLAIN_SHOWN_CHARS
+                    }
+                },
+                modifier = Modifier.padding(horizontal = 8.dp).heightIn(min = 48.dp).testTag("$tag-more"),
+            ) {
+                Text(stringResource(R.string.message_show_rest))
+            }
+        }
     }
 }
+
+/** [text] as a plain body shows it: with its links made tappable unless [links] is false (#667). */
+private fun plainAnnotated(
+    text: String,
+    links: Boolean,
+    linkColor: Color,
+    onOpenLink: (Uri) -> Unit,
+): AnnotatedString =
+    if (!links) {
+        AnnotatedString(text)
+    } else {
+        linkify(text, TextLinkStyles(SpanStyle(color = linkColor, textDecoration = TextDecoration.Underline))) {
+            onOpenLink(Uri.parse(it))
+        }
+    }
+
+/**
+ * One Text of a plain body, with [modifier]. [direction] is [TextDirection.Content], so each paragraph takes its
+ * direction from its own first strong character, not the device's (#1344), unless the Text continues a paragraph cut
+ * in pieces (#2250). With [dropTrailingBreak], a piece that ends with its paragraph's line
+ * break keeps it, so copying a selection across pieces keeps the break, but doesn't draw the empty line a trailing
+ * break adds: the next piece starts on the next line anyway.
+ */
+@Composable
+private fun PlainText(
+    text: AnnotatedString,
+    direction: TextDirection,
+    modifier: Modifier,
+    dropTrailingBreak: Boolean = false,
+) {
+    // Read only while measuring, right after the Text has measured itself: no state, so no extra recomposition.
+    val laidOut = remember { arrayOfNulls<TextLayoutResult>(1) }
+    val trailingBreak = dropTrailingBreak && text.text.endsWith('\n')
+    Text(
+        text = text,
+        style = MaterialTheme.typography.bodyLarge.copy(textDirection = direction),
+        onTextLayout = { laidOut[0] = it },
+        // Inside [modifier], so a test tag in it reports the height drawn.
+        modifier = if (trailingBreak) modifier.withoutLastLine(laidOut) else modifier,
+    )
+}
+
+/** The measured height less the last line of the Text inside, read from [laidOut] once that Text has measured. */
+private fun Modifier.withoutLastLine(laidOut: Array<TextLayoutResult?>): Modifier =
+    layout { measurable, constraints ->
+        val placeable = measurable.measure(constraints)
+        val result = laidOut[0]
+        val drop =
+            if (result != null && result.lineCount > 1) {
+                val last = result.lineCount - 1
+                (result.getLineBottom(last) - result.getLineTop(last)).roundToInt()
+            } else {
+                0
+            }
+        val height = (placeable.height - drop).coerceIn(constraints.minHeight, constraints.maxHeight)
+        layout(placeable.width, height) { placeable.place(0, 0) }
+    }
 
 /**
  * The open message's attachments: tapping a row opens the file, its Save button saves a copy. Each Save button's
