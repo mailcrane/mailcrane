@@ -2694,6 +2694,20 @@ impl Store {
     /// while a queued action names the message: its refusal can still need the hide. The copy kept on this device is then
     /// settled: a label no row shows any more is dropped from it.
     pub fn folder_synced_at(&self, folder: FolderId, now: i64) -> Result<(), StoreError> {
+        self.folder_synced_at_except(folder, now, &[])
+    }
+
+    /// [`Store::folder_synced_at`], where the hides in the folders of `except` age only
+    /// through the age limit, as in [`Store::account_synced_at`]: a JMAP mailbox still
+    /// waiting for its catch-up hasn't received its mail from before the Email state, so
+    /// another folder's stamp doesn't cover its copy (#1911 self-review).
+    pub fn folder_synced_at_except(
+        &self,
+        folder: FolderId,
+        now: i64,
+        except: &[FolderId],
+    ) -> Result<(), StoreError> {
+        let except = except_json(except);
         let tx = self.write_tx()?;
         let account: Option<i64> = tx
             .query_row(
@@ -2703,7 +2717,7 @@ impl Store {
             )
             .optional()?;
         if let Some(account) = account {
-            age_orphan_hides(&tx, account, now, "[]")?;
+            age_orphan_hides(&tx, account, now, &except)?;
         }
         tx.commit()?;
         Ok(())

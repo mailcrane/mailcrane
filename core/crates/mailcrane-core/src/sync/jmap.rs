@@ -1366,9 +1366,23 @@ impl<'a> JmapSyncer<'a> {
                 return;
             }
         }
-        if let Err(e) = self.store.folder_synced_at(folder, started) {
+        if let Err(e) = self.folder_synced_at(folder, started) {
             tracing::warn!(folder = folder.0, error = %e, "orphan colour hides not aged yet");
         }
+    }
+
+    /// Stamps `folder` synced as of `now` and ages the account's orphan colour
+    /// hides ([`Store::folder_synced_at`]), except the hides in the other folders
+    /// still waiting for their catch-up: their mail from before the Email state
+    /// hasn't arrived, so this stamp doesn't cover their copies, as
+    /// `Email/changes` doesn't (#1911 self-review).
+    fn folder_synced_at(&self, folder: FolderId, now: i64) -> Result<(), SyncError> {
+        let waiting: Vec<FolderId> = self
+            .catch_up_list()?
+            .into_keys()
+            .filter(|f| *f != folder)
+            .collect();
+        Ok(self.store.folder_synced_at_except(folder, now, &waiting)?)
     }
 
     /// The catch-up list and count updates of [`Self::settle_catch_up`], best
@@ -1421,8 +1435,7 @@ impl<'a> JmapSyncer<'a> {
                 return Ok(());
             }
             self.store.mark_folder_synced(folder)?;
-            self.store
-                .folder_synced_at(folder, super::incremental::unix_now())?;
+            self.folder_synced_at(folder, super::incremental::unix_now())?;
             tracing::warn!(
                 folder = folder.0,
                 kind = ?error.kind(),
@@ -1540,7 +1553,7 @@ impl<'a> JmapSyncer<'a> {
         self.store.mark_folder_synced(folder)?;
         // Loaded now, so its orphan colour hides wait for its syncs (#1261). Best effort.
         if !was_synced {
-            if let Err(e) = self.store.folder_synced_at(folder, started) {
+            if let Err(e) = self.folder_synced_at(folder, started) {
                 tracing::warn!(folder = folder.0, error = %e, "orphan colour hides not aged yet");
             }
         }
