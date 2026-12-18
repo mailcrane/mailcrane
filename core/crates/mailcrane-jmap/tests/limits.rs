@@ -36,6 +36,9 @@ enum Reply {
     /// 200 with a `Content-Length` of this many bytes, then nothing: the
     /// connection stays open until the client closes it.
     Declared(usize),
+    /// This status, then like [`Reply::Declared`]: a large error page
+    /// that never comes.
+    Failed(u16, usize),
     /// 200, chunked (RFC 9112 §7.1), [`PIECE`]-byte chunks until the
     /// client goes away.
     Endless,
@@ -169,11 +172,12 @@ where
         let _ = stream.shutdown().await;
         return;
     };
-    let head = |framing: String| {
+    let head_with = |status: &str, framing: String| {
         format!(
-            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nConnection: close\r\n{framing}\r\n\r\n"
+            "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nConnection: close\r\n{framing}\r\n\r\n"
         )
     };
+    let head = |framing: String| head_with("200 OK", framing);
     match reply {
         Reply::Body(body) => {
             if stream
@@ -192,10 +196,15 @@ where
             let _ = stream.flush().await;
             let _ = stream.shutdown().await;
         }
-        Reply::Declared(n) => {
-            let _ = stream
-                .write_all(head(format!("Content-Length: {n}")).as_bytes())
-                .await;
+        Reply::Declared(_) | Reply::Failed(..) => {
+            let head = if let Reply::Failed(code, n) = reply {
+                head_with(&format!("{code} Error"), format!("Content-Length: {n}"))
+            } else if let Reply::Declared(n) = reply {
+                head(format!("Content-Length: {n}"))
+            } else {
+                return;
+            };
+            let _ = stream.write_all(head.as_bytes()).await;
             let _ = stream.flush().await;
             // Nothing more is sent: the next read ends only when the client
             // closes the connection.
@@ -351,6 +360,38 @@ async fn an_upload_answer_over_its_cap_is_too_large_and_never_parsed() {
         .await;
         assert_eq!(got, Err(want), "{len}");
     }
+}
+
+/// An error status is reported as itself, its body unread, however large
+/// the error page it declares: a 500 isn't taken for an answer over the
+/// cap, which for an upload would read as a message too large to send
+/// (#1519 self-review).
+#[tokio::test]
+async fn an_error_status_is_reported_without_reading_its_page() {
+    let page = 10 * 1024 * 1024;
+    let server = RawJmap::start(vec![
+        ("/.well-known/jmap", Reply::Body(SESSION.into())),
+        ("/api", Reply::Failed(500, page)),
+        ("/upload/", Reply::Failed(502, page)),
+    ])
+    .await;
+    let timeout = Duration::from_secs(30);
+    let started = Instant::now();
+    assert_eq!(
+        mailbox_get(&server, timeout).await,
+        Err(JmapError::Http(500))
+    );
+    let session = server.session().await;
+    let got = upload(
+        &session,
+        &alice(),
+        &server.config(timeout),
+        b"Subject: hi\r\n\r\nhi\r\n".to_vec(),
+        "message/rfc822",
+    )
+    .await;
+    assert_eq!(got, Err(JmapError::Http(502)));
+    assert!(started.elapsed() < timeout);
 }
 
 /// A blob is never parsed, and keeps the 32 MiB cap: a 20 MiB message

@@ -4,8 +4,8 @@
 #![cfg(test)]
 
 use mailcrane_jmap::{
-    discover, download_blob, email_changes, get_emails, get_text_bodies, query_mailbox, Auth,
-    ClientConfig, JmapError, Session, TEXT_BATCH,
+    discover, download_blob, email_changes, get_emails, query_mailbox, Auth, ClientConfig,
+    JmapError, Session,
 };
 use mailcrane_testkit::{FakeEmail, FakeJmap};
 use std::time::Duration;
@@ -123,45 +123,4 @@ async fn a_refused_blob_is_that_blob_not_the_account() {
     get_emails(&session, &auth, &cfg, &["m1".to_owned()])
         .await
         .expect("the account still works");
-}
-
-/// #1519: `get_text_bodies` asks for at most [`TEXT_BATCH`] emails per
-/// call, so a full honest answer fits the call cap, and returns them all.
-#[tokio::test]
-async fn text_bodies_are_asked_for_a_few_at_a_time() {
-    let count = 2 * TEXT_BATCH + 1;
-    let mut builder = FakeJmap::builder();
-    for i in 0..count {
-        builder = builder.email(email(
-            &format!("t{i:02}"),
-            "mb-inbox",
-            "2026-11-20T08:00:00Z",
-            false,
-        ));
-    }
-    let server = builder.start().await.expect("server");
-    let cfg = ClientConfig {
-        timeout: HANG_GUARD,
-        extra_roots: vec![server.root_cert_der().to_vec()],
-    };
-    let auth = Auth::Bearer("token".into());
-    let session = discover(&server.base_url(), &auth, &cfg)
-        .await
-        .expect("session");
-    let ids: Vec<String> = (0..count).map(|i| format!("t{i:02}")).collect();
-    let before = server.api_bodies().len();
-    let texts = get_text_bodies(&session, &auth, &cfg, &ids)
-        .await
-        .expect("texts");
-    let mut got: Vec<String> = texts.into_iter().map(|t| t.id).collect();
-    got.sort();
-    assert_eq!(got, ids);
-    let asked: Vec<usize> = server.api_bodies()[before..]
-        .iter()
-        .map(|body| {
-            let v: serde_json::Value = serde_json::from_str(body).expect("json");
-            v["methodCalls"][0][1]["ids"].as_array().map_or(0, Vec::len)
-        })
-        .collect();
-    assert_eq!(asked, [TEXT_BATCH, TEXT_BATCH, 1]);
 }

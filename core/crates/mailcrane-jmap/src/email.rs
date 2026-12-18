@@ -620,19 +620,22 @@ pub async fn get_emails(
 /// `maxBodyValueBytes` (RFC 8621 §4.2), the same cap as an IMAP text part's.
 pub const TEXT_VALUE_MAX_BYTES: usize = 262_144;
 
-/// How many emails one `Email/get` of [`get_text_bodies`] asks for (#1519),
-/// so that a full honest answer fits [`crate::MAX_CALL_RESPONSE_BYTES`]
-/// (4 MiB). Each text value is at most [`TEXT_VALUE_MAX_BYTES`] (256 KiB) of
-/// text as asked (`maxBodyValueBytes`, RFC 8621 §4.2), and JSON escaping
-/// makes it longer on the wire. A server need escape only quotes,
-/// backslashes and control characters (RFC 8259 §7), which ordinary text
-/// has few of (a line break doubles, `\r\n` sent as 4 bytes); one that
-/// escapes every non-ASCII character as `\uXXXX` doubles 3-byte UTF-8 (CJK
-/// text). Allowing 2x: 6 x 256 KiB x 2 = 3 MiB of values, leaving 1 MiB for
-/// the ids, `textBody` lists and `bodyStructure`s. An email with several
-/// long text parts can still pass the cap: its batch is `TooLarge`, and the
-/// caller asks for those emails one at a time.
-pub const TEXT_BATCH: usize = 6;
+/// Most emails one `Email/get` of [`get_text_bodies`] should ask for
+/// (#1519), so that a full honest answer fits
+/// [`crate::MAX_CALL_RESPONSE_BYTES`] (4 MiB). Each text value is at most
+/// [`TEXT_VALUE_MAX_BYTES`] (256 KiB) of text as asked (`maxBodyValueBytes`,
+/// RFC 8621 §4.2), and JSON escaping makes it longer on the wire. A server
+/// need escape only quotes, backslashes and control characters (RFC 8259
+/// §7), which ordinary text has few of (a line break doubles, `\r\n` sent as
+/// 4 bytes); one that escapes every non-ASCII character as `\uXXXX` doubles
+/// 3-byte UTF-8 (CJK text) and triples 4-byte UTF-8 (a surrogate pair, 12
+/// bytes), and one that escapes `<`, `>` and `&` too (as Go's encoder does)
+/// makes markup longer still. Allowing 3x: 4 x 256 KiB x 3 = 3 MiB of
+/// values, leaving 1 MiB for the ids, `textBody` lists and
+/// `bodyStructure`s. An email with several long text parts can still pass
+/// the cap: its call is `TooLarge`, and the caller asks for those emails one
+/// at a time.
+pub const TEXT_BATCH: usize = 4;
 
 /// Most text parts read per email by [`get_text_bodies`]: an email with
 /// more is left to the body download.
@@ -750,9 +753,9 @@ fn opens_encrypted(
 /// `fetchTextBodyValues`), at most [`TEXT_VALUE_MAX_BYTES`] of each value.
 /// `textBody` holds the HTML part when an email has no plain one (§4.1.4),
 /// so an HTML-only email gives its HTML. No blob is downloaded and no
-/// keyword changes. Emails the server doesn't return are left out. The ids
-/// are asked for [`TEXT_BATCH`] at a time, so an honest answer fits the
-/// call cap (#1519); any call that fails fails the whole.
+/// keyword changes. Emails the server doesn't return are left out. One
+/// call asks for all of `ids`: with more than [`TEXT_BATCH`] an honest
+/// answer may pass the call cap and be `TooLarge` (#1519).
 pub async fn get_text_bodies(
     session: &Session,
     auth: &Auth,
@@ -765,24 +768,20 @@ pub async fn get_text_bodies(
     if ids.len() > MAX_PAGE as usize {
         return Err(JmapError::TooLarge);
     }
-    let mut texts = Vec::with_capacity(ids.len());
-    for batch in ids.chunks(TEXT_BATCH) {
-        let calls = [MethodCall {
-            name: "Email/get".into(),
-            args: json!({
-                "accountId": session.mail_account_id,
-                "ids": batch,
-                "properties": TEXT_PROPERTIES,
-                "bodyProperties": ["partId", "type", "subParts"],
-                "fetchTextBodyValues": true,
-                "maxBodyValueBytes": TEXT_VALUE_MAX_BYTES,
-            }),
-            id: "t0".into(),
-        }];
-        let args = take(call(session, auth, config, &calls).await?, "t0")?;
-        texts.extend(parse_text_bodies(&args)?);
-    }
-    Ok(texts)
+    let calls = [MethodCall {
+        name: "Email/get".into(),
+        args: json!({
+            "accountId": session.mail_account_id,
+            "ids": ids,
+            "properties": TEXT_PROPERTIES,
+            "bodyProperties": ["partId", "type", "subParts"],
+            "fetchTextBodyValues": true,
+            "maxBodyValueBytes": TEXT_VALUE_MAX_BYTES,
+        }),
+        id: "t0".into(),
+    }];
+    let args = take(call(session, auth, config, &calls).await?, "t0")?;
+    parse_text_bodies(&args)
 }
 
 /// Reads [`get_text_bodies`]' answer.
@@ -1575,14 +1574,14 @@ mod tests {
 
     /// #1519: the biggest honest [`get_text_bodies`] batch fits the call cap
     /// and parses: [`TEXT_BATCH`] emails, each with one text value of
-    /// [`TEXT_VALUE_MAX_BYTES`] of CJK text that the server escapes as
-    /// `\uXXXX` (twice its UTF-8 size), with its `textBody` and a
-    /// `bodyStructure` of a dozen attachments.
+    /// [`TEXT_VALUE_MAX_BYTES`] of emoji that the server escapes as
+    /// surrogate pairs, `\uXXXX\uXXXX` (three times their UTF-8 size), with
+    /// its `textBody` and a `bodyStructure` of a dozen attachments.
     #[test]
     fn the_biggest_honest_text_batch_fits_the_call_cap() {
-        // 3-byte characters, as many as fit the cap of UTF-8 bytes.
-        let chars = TEXT_VALUE_MAX_BYTES / 3;
-        let escaped = "\\u4e2d".repeat(chars);
+        // 4-byte characters, as many as fit the cap of UTF-8 bytes.
+        let chars = TEXT_VALUE_MAX_BYTES / 4;
+        let escaped = "\\ud83d\\ude00".repeat(chars);
         let list: Vec<String> = (0..TEXT_BATCH)
             .map(|i| {
                 let attachments: Vec<String> = (0..12)

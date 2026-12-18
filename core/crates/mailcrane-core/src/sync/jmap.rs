@@ -448,7 +448,7 @@ impl<'a> JmapSyncer<'a> {
     /// Indexes one batch's text without downloading the emails (#2052; see
     /// [`super::text_index`]): `Email/get` with the `textBody` values, at
     /// most [`mailcrane_jmap::TEXT_VALUE_MAX_BYTES`] of each, in calls of at
-    /// most the server's `maxObjectsInGet`. Each row is written only while
+    /// most the server's `maxObjectsInGet` and [`mailcrane_jmap::TEXT_BATCH`]. Each row is written only while
     /// it still holds that email (#503) and has no downloaded body. Every
     /// row asked for gets a state, so none is asked for again: one the
     /// server doesn't return, or whose answer alone is over the response
@@ -483,7 +483,7 @@ impl<'a> JmapSyncer<'a> {
         let mut theirs: Vec<(MessageId, String)> = Vec::new();
         let mut in_a_row: Vec<(MessageId, String)> = Vec::new();
         let mut fault: Option<JmapError> = None;
-        for chunk in rows.chunks(self.get_batch()) {
+        for chunk in rows.chunks(self.text_get_batch()) {
             let ids: Vec<String> = chunk.iter().map(|(_, e)| e.clone()).collect();
             let reply = self.text_bodies(&ids).await?;
             if let Some(e) = reply.fault {
@@ -2003,6 +2003,15 @@ impl<'a> JmapSyncer<'a> {
             .max_objects_in_get
             .map_or(GET_BATCH, |n| n.min(GET_BATCH))
             .max(1)
+    }
+
+    /// How many ids one text `Email/get` asks for: [`Self::get_batch`], and
+    /// never more than [`mailcrane_jmap::TEXT_BATCH`], so an honest answer
+    /// fits the call cap (#1519). Each call's answer is written before the
+    /// next is asked for, so a later call over the cap or failing loses none
+    /// of the earlier ones' text.
+    fn text_get_batch(&self) -> usize {
+        self.get_batch().min(mailcrane_jmap::TEXT_BATCH)
     }
 
     /// `Email/get` of `ids`, in batches of at most the server's

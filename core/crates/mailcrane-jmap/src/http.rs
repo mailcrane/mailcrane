@@ -320,6 +320,19 @@ async fn send_inner(
             .iter()
             .filter_map(|v| v.to_str().ok()),
     );
+    // Only a success's body is ever read by a caller: any other answer is
+    // returned by its status alone, its body unread, so a large error page
+    // is reported as what it is and not as an answer over the cap (#1519
+    // self-review).
+    if !(200..=299).contains(&status) {
+        driver.abort();
+        return Ok(Response {
+            status,
+            location,
+            wants_token,
+            body: Vec::new(),
+        });
+    }
     // A `Content-Length` (RFC 9112 §6.3) over the cap: refused before any
     // of the body is read (#1519).
     if hyper::body::Body::size_hint(response.body()).lower() > limit as u64 {
