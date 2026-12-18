@@ -516,8 +516,8 @@ fn structure_leaves_out_the_smime_signature() {
 /// #2443: a message that is one `smime.p7m` (enveloped, authEnveloped or
 /// signed data, or no `smime-type`), at the top or as the only part of a
 /// `multipart/mixed`, is a protocol part as the full parse has it: no name
-/// and no paperclip. One beside the text, a `certs-only` one, or one deeper
-/// in, is a file.
+/// and no paperclip. One beside the text, a `certs-only` or `compressed-data`
+/// one, one with a name of its own, or one deeper in, is a file.
 #[test]
 fn structure_leaves_out_a_whole_message_smime_p7m() {
     let p7m = |subtype: &str, smime_type: &str| {
@@ -564,6 +564,24 @@ fn structure_leaves_out_a_whole_message_smime_p7m() {
     );
     assert_eq!(plain_names(&deeper), ["smime.p7m"]);
     assert_eq!(paperclip(&deeper), Some(true));
+    // A `compressed-data` one, which the reader can't open, is a file to save.
+    let compressed = p7m("PKCS7-MIME", "compressed-data");
+    assert_eq!(plain_names(&compressed), ["smime.p7m"]);
+    assert_eq!(paperclip(&compressed), Some(true));
+    // So is a lone p7m the sender named, such as a CAdES `contract.pdf.p7m`
+    // (#2443 review), named by its disposition or only by its type's `name`;
+    // the message's own one in any case still goes.
+    let contract = "(\"APPLICATION\" \"PKCS7-MIME\" (\"SMIME-TYPE\" \"signed-data\" \"NAME\" \"contract.pdf.p7m\") NIL NIL \"BASE64\" 1 NIL (\"ATTACHMENT\" (\"FILENAME\" \"contract.pdf.p7m\")) NIL)";
+    let by_type = "(\"APPLICATION\" \"PKCS7-MIME\" (\"NAME\" \"contract.pdf.p7m\") NIL NIL \"BASE64\" 1 NIL (\"ATTACHMENT\" NIL) NIL)";
+    for lone in [contract, by_type] {
+        assert_eq!(plain_names(lone), ["contract.pdf.p7m"], "{lone}");
+        assert_eq!(paperclip(lone), Some(true), "{lone}");
+        let wrapped = format!("({lone} \"MIXED\" (\"BOUNDARY\" \"b\"))");
+        assert_eq!(plain_names(&wrapped), ["contract.pdf.p7m"], "{lone}");
+        assert_eq!(paperclip(&wrapped), Some(true), "{lone}");
+    }
+    let upper = "(\"APPLICATION\" \"PKCS7-MIME\" (\"SMIME-TYPE\" \"enveloped-data\") NIL NIL \"BASE64\" 1 NIL (\"ATTACHMENT\" (\"FILENAME\" \"SMIME.P7M\")) NIL)";
+    assert_eq!(paperclip(upper), Some(false));
 }
 
 /// #1681: the paperclip (`has_attachment`) comes from a part's disposition

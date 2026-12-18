@@ -346,9 +346,11 @@ fn pkcs7_mime(part: &MessagePart<'_>) -> Protection {
 ///
 /// And the `application/pkcs7-mime` (`smime.p7m`, RFC 8551 §3.2) that is the whole message
 /// (#2443): the part [`protection`] opens as [`Protection::SmimeEnveloped`] or
-/// [`Protection::SmimeOpaque`], the root or the only child of a `multipart/mixed`, whatever its
-/// file name. Only there: a `smime.p7m` beside other parts is a file someone attached, as
-/// PGP's `encrypted.asc` is, and a `certs-only` one protects nothing, so both stay listed.
+/// [`Protection::SmimeOpaque`], the root or the only child of a `multipart/mixed`, when it has
+/// no file name or is named `smime.p7m`. Only there: a `smime.p7m` beside other parts is a file
+/// someone attached, as PGP's `encrypted.asc` is, a `certs-only` one protects nothing, a
+/// `compressed-data` one can't be opened yet, and a lone p7m with a name of its own is the
+/// sender's file, so all of those stay listed.
 ///
 /// Empty if `raw` can't be parsed.
 pub fn protocol_part_ids(raw: &[u8]) -> Vec<String> {
@@ -402,9 +404,20 @@ fn whole_message_smime(top: &MessagePart<'_>) -> Option<String> {
     }
 }
 
-/// A `pkcs7-mime` part [`pkcs7_mime`] reads as protection: any but `certs-only`.
+/// A `pkcs7-mime` part that is the message's own S/MIME, not a file: [`pkcs7_mime`] reads it as
+/// protection (any `smime-type` but `certs-only`), the reader can open it (not `compressed-data`,
+/// RFC 8551 §3.6, which it can't decompress yet), and it has no file name or RFC 8551 §3.2.1's
+/// `smime.p7m`. A lone p7m the sender named, such as a CAdES `contract.pdf.p7m`, is a file to
+/// save (#2443).
 fn opens_as_smime(part: &MessagePart<'_>) -> bool {
-    is_pkcs7_mime(part) && smime_type(part).as_deref() != Some("certs-only")
+    is_pkcs7_mime(part)
+        && !matches!(
+            smime_type(part).as_deref(),
+            Some("certs-only" | "compressed-data")
+        )
+        && part.attachment_name().is_none_or(|name| {
+            name.trim().is_empty() || name.trim().eq_ignore_ascii_case("smime.p7m")
+        })
 }
 
 /// The `smime-type` parameter, trimmed and in lower case (RFC 8551 §3.2.2).

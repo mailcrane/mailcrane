@@ -731,7 +731,6 @@ fn every_form_of_a_whole_message_pkcs7_mime_is_a_protocol_part() {
         "application/pkcs7-mime; smime-type=signed-data; name=smime.p7m",
         "application/x-pkcs7-mime; smime-type=enveloped-data; name=smime.p7m",
         "Application/PKCS7-Mime; smime-type=\" Enveloped-Data \"",
-        "application/pkcs7-mime; smime-type=compressed-data",
         // No smime-type, as older clients send it, and no name or another one.
         "application/pkcs7-mime",
         "application/pkcs7-mime; name=letter.bin",
@@ -766,6 +765,67 @@ Content-Transfer-Encoding: base64\r\n\r\nMA0KAQI=\r\n--b--\r\n"
     // `certs-only` carries certificates and protects nothing: they stay a file to save.
     let certs = pkcs7_mime("application/pkcs7-mime; smime-type=certs-only; name=smime.p7c");
     assert!(protocol_part_ids(&certs).is_empty());
+}
+
+#[test]
+fn a_lone_p7m_the_sender_named_stays_a_file() {
+    // #2443 review: a CAdES `contract.pdf.p7m` sent alone is a file to save, not the message's
+    // own `smime.p7m` (RFC 8551 §3.2.1 names that one `smime.p7m`), at the top or as the only
+    // part of a `multipart/mixed`, named by its disposition or only by its type's `name`.
+    for (content_type, disposition) in [
+        (
+            "application/pkcs7-mime; smime-type=signed-data; name=contract.pdf.p7m",
+            "Content-Disposition: attachment; filename=contract.pdf.p7m\r\n",
+        ),
+        (
+            "application/pkcs7-mime; smime-type=signed-data; name=contract.pdf.p7m",
+            "",
+        ),
+        ("application/pkcs7-mime; name=contract.pdf.p7m", ""),
+    ] {
+        let root = format!(
+            "From: a@example.org\r\nContent-Type: {content_type}\r\n{disposition}\
+Content-Transfer-Encoding: base64\r\n\r\nMA0KAQI=\r\n"
+        );
+        assert!(
+            protocol_part_ids(root.as_bytes()).is_empty(),
+            "{content_type}"
+        );
+        assert_eq!(listed_files(root.as_bytes()), ["contract.pdf.p7m"]);
+        let wrapped = format!(
+            "From: a@example.org\r\nContent-Type: multipart/mixed; boundary=b\r\n\r\n--b\r\n\
+Content-Type: {content_type}\r\n{disposition}\
+Content-Transfer-Encoding: base64\r\n\r\nMA0KAQI=\r\n--b--\r\n"
+        );
+        assert!(
+            protocol_part_ids(wrapped.as_bytes()).is_empty(),
+            "{content_type}"
+        );
+        assert_eq!(listed_files(wrapped.as_bytes()), ["contract.pdf.p7m"]);
+    }
+    // The message's own one, in any case or quoted, and one with no name at all, still go.
+    for content_type in [
+        "application/pkcs7-mime; smime-type=enveloped-data; name=\"SMIME.P7M\"",
+        "application/pkcs7-mime; smime-type=enveloped-data",
+    ] {
+        let raw = pkcs7_mime(content_type);
+        assert_eq!(
+            protocol_part_ids(&raw),
+            [only_attachment(&raw)],
+            "{content_type}"
+        );
+    }
+}
+
+#[test]
+fn a_compressed_smime_message_stays_a_file() {
+    // #2443 review: the reader can't decompress `compressed-data` (RFC 8551 §3.6), so the
+    // `smime.p7z` stays a file to save rather than a part nothing opens.
+    let raw = smime_fixture("compressed.eml");
+    assert!(protocol_part_ids(&raw).is_empty());
+    assert_eq!(listed_files(&raw), ["smime.p7z"]);
+    let raw = pkcs7_mime("application/pkcs7-mime; smime-type=compressed-data");
+    assert!(protocol_part_ids(&raw).is_empty());
 }
 
 #[test]

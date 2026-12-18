@@ -419,10 +419,14 @@ fn protocol_parts(items: &[Value], bodies: usize) -> std::ops::Range<usize> {
 }
 
 /// Whether `part`, a single part's `BODYSTRUCTURE`, is an S/MIME
-/// `application/pkcs7-mime` (or its `x-` form) whose `smime-type` isn't
-/// `certs-only`: the CMS the full parse opens as the whole message when it
-/// is the message itself or the only part of a `multipart/mixed` message
-/// (#2443, `mailcrane_mime::protected::protocol_part_ids`).
+/// `application/pkcs7-mime` (or its `x-` form) that is the message's own,
+/// not a file: its `smime-type` is neither `certs-only` nor
+/// `compressed-data` (which the reader can't open yet, RFC 8551 §3.6), and
+/// it has no file name or RFC 8551 §3.2.1's `smime.p7m`, so a lone
+/// `contract.pdf.p7m` the sender named stays a file. That is the CMS the
+/// full parse opens as the whole message when it is the message itself or
+/// the only part of a `multipart/mixed` message (#2443,
+/// `mailcrane_mime::protected::protocol_part_ids`).
 fn opens_as_smime(part: &Value) -> bool {
     let Value::List(items) = part else {
         return false;
@@ -431,14 +435,60 @@ fn opens_as_smime(part: &Value) -> bool {
     if !is(0, "APPLICATION") || !(is(1, "PKCS7-MIME") || is(1, "X-PKCS7-MIME")) {
         return false;
     }
-    let Some(Value::List(pairs)) = items.get(2) else {
-        return true;
-    };
-    !pairs.as_chunks::<2>().0.iter().any(|kv| {
+    let not_message = matches!(items.get(2), Some(Value::List(pairs))
+    if pairs.as_chunks::<2>().0.iter().any(|kv| {
         matches!(kv, [Value::Text(k), Value::Text(v)]
             if k.eq_ignore_ascii_case(b"smime-type")
-                && v.trim_ascii().eq_ignore_ascii_case(b"certs-only"))
-    })
+                && (v.trim_ascii().eq_ignore_ascii_case(b"certs-only")
+                    || v.trim_ascii().eq_ignore_ascii_case(b"compressed-data")))
+    }));
+    !not_message && smime_p7m_or_unnamed(items, single_disposition(items))
+}
+
+/// Whether a part's file name, as the full parse picks it ([`has_file_name`]),
+/// is missing, empty or `smime.p7m` in any case. A name in RFC 2231 or
+/// RFC 2047 form isn't decoded here and counts as a name of its own.
+fn smime_p7m_or_unnamed(items: &[Value], disposition: Option<&[Value]>) -> bool {
+    let limit = MAX_ATTACHMENT_NAME_PARAMS.saturating_add(1);
+    let filename = named_params(disposition.and_then(|d| d.get(1)), "filename", limit);
+    let picked = if filename.is_empty() {
+        named_params(items.get(2), "name", limit)
+    } else {
+        filename
+    };
+    match picked.as_slice() {
+        [(_, v)] => v.trim_ascii().is_empty() || v.trim_ascii().eq_ignore_ascii_case(b"smime.p7m"),
+        _ => !has_value(&picked),
+    }
+}
+
+/// A single part's disposition (`body-fld-dsp`, RFC 9051 §9,
+/// `body-ext-1part`) at its place: after the seven basic fields, the type's
+/// own ones (TEXT's lines; MESSAGE/RFC822's envelope, body and lines) and
+/// the MD5. A list further on is a `body-extension`, never the disposition,
+/// whatever it looks like.
+fn single_disposition(items: &[Value]) -> Option<&[Value]> {
+    let is = |i: usize, k: &str| items.get(i).is_some_and(|v| v.text_is(k));
+    let at = if is(0, "TEXT") {
+        9
+    } else if is(0, "MESSAGE")
+        && (is(1, "RFC822") || is(1, "GLOBAL"))
+        && matches!(items.get(7..9), Some([Value::List(_), Value::List(_)]))
+    {
+        // The envelope and body are there: an IMAP4rev1 server
+        // (RFC 3501) sends MESSAGE/GLOBAL as a basic type, without them.
+        11
+    } else {
+        8
+    };
+    match items.get(at) {
+        Some(Value::List(d))
+            if matches!(d.as_slice(), [Value::Text(_), Value::List(_) | Value::Nil]) =>
+        {
+            Some(d.as_slice())
+        }
+        _ => None,
+    }
 }
 
 /// A part's `Content-Disposition` type.
@@ -706,32 +756,7 @@ fn structure(
         if !matches!(items.get(1), Some(Value::Text(_))) {
             return Err(());
         }
-        // The disposition (`body-fld-dsp`, RFC 9051 §9, `body-ext-1part`)
-        // at its place: after the seven basic fields, the type's own ones
-        // (TEXT's lines; MESSAGE/RFC822's envelope, body and lines) and the
-        // MD5. A list further on is a `body-extension`, never the
-        // disposition, whatever it looks like.
-        let is = |i: usize, k: &str| items.get(i).is_some_and(|v| v.text_is(k));
-        let at = if is(0, "TEXT") {
-            9
-        } else if is(0, "MESSAGE")
-            && (is(1, "RFC822") || is(1, "GLOBAL"))
-            && matches!(items.get(7..9), Some([Value::List(_), Value::List(_)]))
-        {
-            // The envelope and body are there: an IMAP4rev1 server
-            // (RFC 3501) sends MESSAGE/GLOBAL as a basic type, without them.
-            11
-        } else {
-            8
-        };
-        let disposition = match items.get(at) {
-            Some(Value::List(d))
-                if matches!(d.as_slice(), [Value::Text(_), Value::List(_) | Value::Nil]) =>
-            {
-                Some(d.as_slice())
-            }
-            _ => None,
-        };
+        let disposition = single_disposition(items);
         // The paperclip: a part marked `ATTACHMENT` there (#1681), whatever
         // the full parse files, apart from a protocol part, which the reader
         // never lists: the flag would go once the body is downloaded (#667).
