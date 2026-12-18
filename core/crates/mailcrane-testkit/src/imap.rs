@@ -41,6 +41,8 @@ struct Shared {
     /// `FloodBeforeTaggedOnce`, `SearchWithoutAnswerOnce` and `EsearchUnreadableOnce` faults
     /// that have fired.
     fired: std::sync::Mutex<Vec<String>>,
+    /// The APPENDs that armed a [`Fault::SearchWithoutAnswerAfterAppend`].
+    appends_armed: AtomicUsize,
 }
 use tokio::task::JoinHandle;
 
@@ -66,6 +68,10 @@ struct ConnState {
     /// anything newer at the next chance (RFC 9051 §5.2), so mail delivered
     /// between a sync and `IDLE` is announced when `IDLE` starts.
     view: Option<Vec<(u32, u64)>>,
+    /// An APPEND on this connection armed
+    /// [`Fault::SearchWithoutAnswerAfterAppend`]: its next matching search
+    /// gets no answer.
+    search_unanswered: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -274,6 +280,7 @@ impl FakeImapBuilder {
             fetch_items: fetch_items.clone(),
             selected: selected.clone(),
             fired: std::sync::Mutex::new(Vec::new()),
+            appends_armed: AtomicUsize::new(0),
         });
         let connections = Arc::new(std::sync::Mutex::new(Vec::<AbortHandle>::new()));
         let accepted = Arc::new(AtomicUsize::new(0));
@@ -775,6 +782,21 @@ async fn handle_imap_command(
             return Ok(());
         }
     }
+    let after_append = state.search_unanswered
+        && line.starts_with("UID SEARCH")
+        && faults.iter().any(|fault| {
+            matches!(fault, Fault::SearchWithoutAnswerAfterAppend { text, .. }
+                if line.contains(&text.to_ascii_uppercase()))
+        });
+    if after_append {
+        state.search_unanswered = false;
+        stream
+            .write_all(format!("{tag} OK UID SEARCH completed\r\n").as_bytes())
+            .await
+            .map_err(|error| error.to_string())?;
+        stream.flush().await.map_err(|error| error.to_string())?;
+        return Ok(());
+    }
     for fault in faults {
         if let Fault::Delay(duration) = fault {
             tokio::time::sleep(*duration).await;
@@ -1171,6 +1193,7 @@ async fn handle_imap_command(
                         flags,
                     )
                     .await
+                    .inspect(|_| arm_search_after_append(shared, faults, state))
                 {
                     None => format!("{tag} NO [TRYCREATE] no such folder\r\n"),
                     Some(uid) if !quirks.contains(&Quirk::NoUidplus) => format!(
@@ -1445,6 +1468,22 @@ fn flood_fault(shared: &Shared, faults: &[Fault], line: &str, response: &[u8]) -
             .count();
         Some(one.repeat(count.saturating_sub(usual)))
     })
+}
+
+/// An APPEND stored a message on this connection: while the server's
+/// [`Fault::SearchWithoutAnswerAfterAppend`] has arms left, the
+/// connection's next matching search goes unanswered.
+fn arm_search_after_append(shared: &Shared, faults: &[Fault], state: &mut ConnState) {
+    let Some(times) = faults.iter().find_map(|fault| match fault {
+        Fault::SearchWithoutAnswerAfterAppend { times, .. } => Some(*times),
+        _ => None,
+    }) else {
+        return;
+    };
+    let armed = shared.appends_armed.fetch_add(1, Ordering::SeqCst) < times;
+    if armed {
+        state.search_unanswered = true;
+    }
 }
 
 /// Applies [`Fault::SelectExistsOnce`] to a successful SELECT's `reply`,

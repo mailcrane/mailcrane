@@ -774,6 +774,63 @@ mod suite {
         }
     }
 
+    /// #2484: `SearchWithoutAnswerAfterAppend` leaves unanswered only the
+    /// first matching search on the connection after each of the first
+    /// `times` APPENDs: not one before it, not another connection's, not a
+    /// second one, and none after the arms run out.
+    #[tokio::test]
+    async fn a_search_after_an_append_goes_unanswered() {
+        let server = FakeImap::builder()
+            .user("a@example.org", "p")
+            .folder("INBOX", Vec::new())
+            .fault(Fault::SearchWithoutAnswerAfterAppend {
+                text: "ALL".into(),
+                times: 1,
+            })
+            .start()
+            .await
+            .expect("server starts");
+        let (mut a, reply) = imap_login(&server, "a@example.org", "p").await;
+        assert!(reply.starts_with("l1 OK"), "{reply}");
+        let (mut b, reply) = imap_login(&server, "a@example.org", "p").await;
+        assert!(reply.starts_with("l1 OK"), "{reply}");
+        for stream in [&mut a, &mut b] {
+            let selected = imap_exchange(stream, "s1", b"s1 SELECT INBOX\r\n").await;
+            assert!(selected.contains("s1 OK"), "{selected}");
+        }
+        let answered = |reply: &str| reply.contains("* SEARCH");
+        let before = imap_exchange(&mut a, "q1", b"q1 UID SEARCH ALL\r\n").await;
+        assert!(answered(&before), "before the APPEND: {before}");
+
+        async fn append(
+            stream: &mut tokio_rustls::client::TlsStream<TcpStream>,
+            tag: &str,
+        ) -> String {
+            let raw = b"From: y@example.com\r\nSubject: B\r\n\r\nB";
+            stream
+                .write_all(format!("{tag} APPEND INBOX {{{}}}\r\n", raw.len()).as_bytes())
+                .await
+                .expect("append");
+            assert!(imap_read_line(stream).await.starts_with('+'));
+            imap_exchange(stream, tag, &[&raw[..], b"\r\n"].concat()).await
+        }
+        let appended = append(&mut a, "p1").await;
+        assert!(appended.contains("p1 OK"), "{appended}");
+
+        let other = imap_exchange(&mut b, "q2", b"q2 UID SEARCH ALL\r\n").await;
+        assert!(answered(&other), "another connection: {other}");
+        let after = imap_exchange(&mut a, "q3", b"q3 UID SEARCH ALL\r\n").await;
+        assert!(!answered(&after) && after.contains("q3 OK"), "{after}");
+        let again = imap_exchange(&mut a, "q4", b"q4 UID SEARCH ALL\r\n").await;
+        assert!(answered(&again), "only once: {again}");
+
+        let appended = append(&mut a, "p2").await;
+        assert!(appended.contains("p2 OK"), "{appended}");
+        let spent = imap_exchange(&mut a, "q5", b"q5 UID SEARCH ALL\r\n").await;
+        assert!(answered(&spent), "its one arm is used: {spent}");
+        assert_eq!(server.mailbox().messages("INBOX").await.len(), 2);
+    }
+
     #[test]
     fn faults_and_quirks_are_constructible() {
         let _ = [
