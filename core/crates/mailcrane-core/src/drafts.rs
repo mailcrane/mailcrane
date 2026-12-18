@@ -709,6 +709,7 @@ async fn remove_copies(
         .filter(|uid| *uid >= leftover.first_uidnext && !kept.contains(uid))
         .collect();
     let (ours, unread) = sent_here(session, candidates.iter().copied(), &leftover.hashes).await?;
+    let unread = !unread.is_empty();
     // Another client's, or ours stored changed past what `upload_hash`
     // reads (#2227): kept either way, and the leftover is forgotten, as a
     // later pass would find the same. The count shows a server this misses.
@@ -890,15 +891,17 @@ fn without_boundary(value: &[u8]) -> Vec<u8> {
 /// (#2205 review): another client's copy under the same Message-ID with
 /// other content never matches, so it isn't taken as this install's and
 /// stays a conflict copy. One the server stored with headers added or
-/// rewritten still matches (#2227, see [`upload_hash`]). True with them when the
-/// server refused to send one of the copies, which is then not among them.
+/// rewritten still matches (#2227, see [`upload_hash`]). With them, the
+/// UIDs the server wouldn't send (refused, or answered without a body,
+/// #2466): they may be ours, so they are neither among the first nor
+/// another client's.
 async fn sent_here(
     session: &mut Session,
     uids: impl IntoIterator<Item = u32>,
     hashes: &[[u8; 32]],
-) -> Result<(BTreeSet<u32>, bool), ChangeError> {
+) -> Result<(BTreeSet<u32>, BTreeSet<u32>), ChangeError> {
     let mut out = BTreeSet::new();
-    let mut unread = false;
+    let mut unread = BTreeSet::new();
     if hashes.is_empty() {
         return Ok((out, unread));
     }
@@ -913,7 +916,7 @@ async fn sent_here(
             // Refused, or answered without its body (#2466): it may still
             // be ours, so it is neither taken nor counted as another's.
             Err(ImapError::CommandFailed | ImapError::NoBody) => {
-                unread = true;
+                unread.insert(uid);
                 continue;
             }
             Err(error) => return Err(error.into()),
@@ -999,14 +1002,13 @@ async fn upload_one(
     // was lost may still have stored its copy. They are at or above the floor
     // and hold what one of those tries sent; one from the version sent now,
     // at or above that try's UIDNEXT, is taken as this upload, and the rest go
-    // with the old copy below.
-    let leftovers: BTreeSet<u32> = match &floor {
-        Some(f) => {
-            sent_here(session, before.range(f.first_uidnext..).copied(), &f.hashes)
-                .await?
-                .0
-        }
-        None => BTreeSet::new(),
+    // with the old copy below. One the server won't send (refused, or
+    // answered without its body, #2466) may be ours too: it is neither
+    // taken as another client's nor deleted unchecked, and the floor stays
+    // so the next upload reads it again (#2476 review).
+    let (leftovers, unread): (BTreeSet<u32>, BTreeSet<u32>) = match &floor {
+        Some(f) => sent_here(session, before.range(f.first_uidnext..).copied(), &f.hashes).await?,
+        None => (BTreeSet::new(), BTreeSet::new()),
     };
     let adopted = floor
         .as_ref()
@@ -1019,7 +1021,7 @@ async fn upload_one(
         before
             .iter()
             .copied()
-            .filter(|uid| Some(*uid) != ours && !leftovers.contains(uid))
+            .filter(|uid| Some(*uid) != ours && !leftovers.contains(uid) && !unread.contains(uid))
             .collect()
     } else {
         Vec::new()
@@ -1154,7 +1156,7 @@ async fn upload_one(
         // With the new copy known and gone, no try is left unfinished: an
         // undo then uploads afresh (#2205 review). Unknown, the floor stays,
         // so the next upload still finds that copy as a leftover.
-        if new_uid.is_some() {
+        if new_uid.is_some() && unread.is_empty() {
             store
                 .set_draft_upload_floor(draft.id, None)
                 .map_err(store_error)?;
@@ -1166,7 +1168,12 @@ async fn upload_one(
         .iter()
         .copied()
         .chain(ours)
-        .filter(|uid| Some(*uid) != new_uid && !foreign.contains(uid) && !others.contains(uid))
+        .filter(|uid| {
+            Some(*uid) != new_uid
+                && !foreign.contains(uid)
+                && !others.contains(uid)
+                && !unread.contains(uid)
+        })
         .collect::<BTreeSet<u32>>()
         .into_iter()
         .collect();
@@ -1182,11 +1189,33 @@ async fn upload_one(
     // moment (#2056, as #1996 does after a send). If it still fails, the
     // floor written before the APPEND stays, and the next try adopts the
     // copy rather than append again or keep it as a conflict (#2205).
+    // A leftover the server wouldn't send keeps the floor (#2476 review):
+    // read before `draft_uploaded` clears it, and put back after, with no
+    // version or UIDNEXT a later upload could adopt from, so the next
+    // upload still knows that copy as ours rather than import it as a
+    // conflict.
+    let kept_floor = if unread.is_empty() {
+        None
+    } else {
+        store
+            .draft_upload_floor(draft.id)
+            .map_err(store_error)?
+            .map(|f| DraftUploadFloor {
+                uidnext: u32::MAX,
+                version: i64::MIN,
+                ..f
+            })
+    };
     crate::outbox::retrying("an uploaded draft", || {
         store.draft_uploaded(draft.id, draft.version, folder, new_uid)
     })
     .await
     .map_err(store_error)?;
+    if let Some(f) = &kept_floor {
+        store
+            .set_draft_upload_floor(draft.id, Some(f))
+            .map_err(store_error)?;
+    }
     Ok(kept)
 }
 
