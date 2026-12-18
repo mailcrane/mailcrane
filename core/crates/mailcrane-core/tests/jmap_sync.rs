@@ -4684,7 +4684,10 @@ async fn an_empty_new_state_is_not_kept() {
 
 /// #1909 self-review: an empty `newState` on a page that has more changes
 /// leaves no state to ask for the next page from, so the sync starts over
-/// rather than reading the same first page on every sync.
+/// rather than reading the same first page on every sync. As after
+/// `cannotCalculateChanges`, the folder is forgotten and the same sync fills
+/// it again from the start, keeping the state that first sync reads, not the
+/// one held before (which applying the page would have kept).
 #[tokio::test]
 async fn an_empty_new_state_with_more_changes_starts_over() {
     let s = setup().await;
@@ -4695,21 +4698,32 @@ async fn an_empty_new_state_with_more_changes_starts_over() {
         .expect("mailboxes")
         .expect("inbox");
     j.sync_folder(inbox).await.expect("first sync");
-    assert!(s
+    let state = s.store.jmap_state(s.account, "Email").expect("state");
+    assert!(state.is_some());
+    let before: Vec<mailcrane_store::MessageId> = s
         .store
-        .jmap_state(s.account, "Email")
-        .expect("state")
-        .is_some());
+        .list_messages(inbox, 100, 0)
+        .expect("list")
+        .into_iter()
+        .map(|m| m.id)
+        .collect();
     s.server.blank_email_changes_state();
     s.server.more_email_changes();
     s.server
         .deliver(email("m3", "mb-inbox", "2026-11-26T08:00:00Z", false));
     j.sync_folder(inbox).await.expect("sync");
-    assert_eq!(s.store.jmap_state(s.account, "Email").expect("state"), None);
+    let after = s.store.list_messages(inbox, 100, 0).expect("list");
     assert!(
-        subjects(&s.store, inbox).is_empty(),
-        "forgotten to fill again"
+        after.iter().all(|m| !before.contains(&m.id)),
+        "the folder was forgotten and filled again"
     );
+    assert_eq!(
+        subjects(&s.store, inbox),
+        ["Subject m1", "Subject m2", "Subject m3"]
+    );
+    let now = s.store.jmap_state(s.account, "Email").expect("state");
+    assert!(now.is_some(), "the first sync keeps a state again");
+    assert_ne!(now, state, "not the state held before the empty newState");
 }
 
 /// #1911: a Trash synced while the account had no Email state is listed for a
