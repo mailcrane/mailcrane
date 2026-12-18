@@ -418,6 +418,139 @@ fn protocol_parts(items: &[Value], bodies: usize) -> std::ops::Range<usize> {
     }
 }
 
+/// Whether `part`, a single part's `BODYSTRUCTURE`, is an S/MIME
+/// `application/pkcs7-mime` (or its `x-` form) that is the message's own,
+/// not a file: its `smime-type` is neither `certs-only` nor
+/// `compressed-data` (which the reader can't open yet, RFC 8551 §3.6);
+/// ciphertext (`enveloped-data`, `authEnveloped-data`) whatever its name,
+/// and a `signed-data` one or one with no `smime-type` only when it has no
+/// file name or RFC 8551 §3.2.1's `smime.p7m`, so a lone `contract.pdf.p7m`
+/// the sender named stays a file. That is the CMS the full parse opens as
+/// the whole message when it is the message itself or the only part of a
+/// `multipart/mixed` message (#2443,
+/// `mailcrane_mime::protected::protocol_part_ids`).
+fn opens_as_smime(part: &Value) -> bool {
+    let Value::List(items) = part else {
+        return false;
+    };
+    let is = |i: usize, k: &str| items.get(i).is_some_and(|v| v.text_is(k));
+    if !is(0, "APPLICATION") || !(is(1, "PKCS7-MIME") || is(1, "X-PKCS7-MIME")) {
+        return false;
+    }
+    let smime_type = match items.get(2) {
+        Some(Value::List(pairs)) => pairs.as_chunks::<2>().0.iter().find_map(|kv| match kv {
+            [Value::Text(k), Value::Text(v)] if k.eq_ignore_ascii_case(b"smime-type") => {
+                Some(v.trim_ascii().to_ascii_lowercase())
+            }
+            _ => None,
+        }),
+        _ => None,
+    };
+    match smime_type.as_deref() {
+        Some(b"certs-only" | b"compressed-data") => false,
+        Some(b"enveloped-data" | b"authenveloped-data") => true,
+        _ => smime_p7m_or_unnamed(items, single_disposition(items)),
+    }
+}
+
+/// Whether a part's file name, as the full parse picks it ([`has_file_name`]),
+/// is missing, empty or `smime.p7m` in any case: each whole parameter
+/// (`filename`, or RFC 2231's `filename*` with its `charset'lang'` prefix
+/// and `%` escapes), and its `filename*0`, `filename*1*`, … pieces joined.
+/// An RFC 2047 encoded word isn't decoded here and counts as a name of its
+/// own.
+fn smime_p7m_or_unnamed(items: &[Value], disposition: Option<&[Value]>) -> bool {
+    let limit = MAX_ATTACHMENT_NAME_PARAMS.saturating_add(1);
+    let filename = named_params(disposition.and_then(|d| d.get(1)), "filename", limit);
+    let (key, picked) = if filename.is_empty() {
+        ("name", named_params(items.get(2), "name", limit))
+    } else {
+        ("filename", filename)
+    };
+    let mut names: Vec<Vec<u8>> = Vec::new();
+    let mut pieces: Vec<u8> = Vec::new();
+    for (k, v) in &picked {
+        match k.get(key.len()..).unwrap_or_default() {
+            "" => names.push(v.clone()),
+            "*" => names.push(percent_decoded(after_language(v))),
+            "*0*" => pieces.extend(percent_decoded(after_language(v))),
+            piece if piece.ends_with('*') => pieces.extend(percent_decoded(v)),
+            _ => pieces.extend_from_slice(v),
+        }
+    }
+    names.push(pieces);
+    names.iter().all(|n| {
+        let n = n.trim_ascii();
+        n.is_empty() || n.eq_ignore_ascii_case(b"smime.p7m")
+    })
+}
+
+/// An RFC 2231 §4 extended value without its `charset'language'` prefix.
+fn after_language(value: &[u8]) -> &[u8] {
+    let mut quotes = value.iter().enumerate().filter(|(_, b)| **b == b'\'');
+    match (quotes.next(), quotes.next()) {
+        (Some(_), Some((at, _))) => value.get(at.saturating_add(1)..).unwrap_or_default(),
+        _ => value,
+    }
+}
+
+/// `value` with RFC 2231 §4's `%XX` escapes decoded; a bad escape stays as sent.
+fn percent_decoded(value: &[u8]) -> Vec<u8> {
+    let hex = |b: u8| char::from(b).to_digit(16);
+    let mut out = Vec::with_capacity(value.len());
+    let mut i = 0;
+    while let Some(&b) = value.get(i) {
+        let escaped = (b == b'%')
+            .then(|| {
+                Some((
+                    hex(*value.get(i.saturating_add(1))?)?,
+                    hex(*value.get(i.saturating_add(2))?)?,
+                ))
+            })
+            .flatten();
+        match escaped {
+            Some((hi, lo)) => {
+                out.push(u8::try_from(hi.saturating_mul(16).saturating_add(lo)).unwrap_or(b'%'));
+                i = i.saturating_add(3);
+            }
+            None => {
+                out.push(b);
+                i = i.saturating_add(1);
+            }
+        }
+    }
+    out
+}
+
+/// A single part's disposition (`body-fld-dsp`, RFC 9051 §9,
+/// `body-ext-1part`) at its place: after the seven basic fields, the type's
+/// own ones (TEXT's lines; MESSAGE/RFC822's envelope, body and lines) and
+/// the MD5. A list further on is a `body-extension`, never the disposition,
+/// whatever it looks like.
+fn single_disposition(items: &[Value]) -> Option<&[Value]> {
+    let is = |i: usize, k: &str| items.get(i).is_some_and(|v| v.text_is(k));
+    let at = if is(0, "TEXT") {
+        9
+    } else if is(0, "MESSAGE")
+        && (is(1, "RFC822") || is(1, "GLOBAL"))
+        && matches!(items.get(7..9), Some([Value::List(_), Value::List(_)]))
+    {
+        // The envelope and body are there: an IMAP4rev1 server
+        // (RFC 3501) sends MESSAGE/GLOBAL as a basic type, without them.
+        11
+    } else {
+        8
+    };
+    match items.get(at) {
+        Some(Value::List(d))
+            if matches!(d.as_slice(), [Value::Text(_), Value::List(_) | Value::Nil]) =>
+        {
+            Some(d.as_slice())
+        }
+        _ => None,
+    }
+}
+
 /// A part's `Content-Disposition` type.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Disposition {
@@ -649,7 +782,16 @@ fn structure(
         if parent == Parent::Alternative && found.alternatives.len() < MAX_ALTERNATIVES {
             found.alternatives.push(section.to_owned());
         }
-        let protocol = protocol_parts(items, bodies);
+        // The message's own `smime.p7m` as the only part of a mixed one (#2443).
+        let protocol = if section.is_empty()
+            && subtype.text_is("MIXED")
+            && bodies == 1
+            && items.first().is_some_and(opens_as_smime)
+        {
+            0..1
+        } else {
+            protocol_parts(items, bodies)
+        };
         for (i, item) in items.iter().take(bodies).enumerate() {
             let place = Place {
                 parent,
@@ -674,32 +816,7 @@ fn structure(
         if !matches!(items.get(1), Some(Value::Text(_))) {
             return Err(());
         }
-        // The disposition (`body-fld-dsp`, RFC 9051 §9, `body-ext-1part`)
-        // at its place: after the seven basic fields, the type's own ones
-        // (TEXT's lines; MESSAGE/RFC822's envelope, body and lines) and the
-        // MD5. A list further on is a `body-extension`, never the
-        // disposition, whatever it looks like.
-        let is = |i: usize, k: &str| items.get(i).is_some_and(|v| v.text_is(k));
-        let at = if is(0, "TEXT") {
-            9
-        } else if is(0, "MESSAGE")
-            && (is(1, "RFC822") || is(1, "GLOBAL"))
-            && matches!(items.get(7..9), Some([Value::List(_), Value::List(_)]))
-        {
-            // The envelope and body are there: an IMAP4rev1 server
-            // (RFC 3501) sends MESSAGE/GLOBAL as a basic type, without them.
-            11
-        } else {
-            8
-        };
-        let disposition = match items.get(at) {
-            Some(Value::List(d))
-                if matches!(d.as_slice(), [Value::Text(_), Value::List(_) | Value::Nil]) =>
-            {
-                Some(d.as_slice())
-            }
-            _ => None,
-        };
+        let disposition = single_disposition(items);
         // The paperclip: a part marked `ATTACHMENT` there (#1681), whatever
         // the full parse files, apart from a protocol part, which the reader
         // never lists: the flag would go once the body is downloaded (#667).
@@ -863,7 +980,8 @@ impl Cursor<'_> {
                     let root = Place {
                         parent: Parent::Other,
                         first: true,
-                        protocol: false,
+                        // A message that is one `smime.p7m` (#2443).
+                        protocol: opens_as_smime(&value),
                     };
                     structure(&value, 0, root, "", &mut found).map_err(|()| self.err())?;
                     data.has_attachment = Some(found.attached);

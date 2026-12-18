@@ -324,39 +324,44 @@ fn is_pkcs7_mime(part: &MessagePart<'_>) -> bool {
 /// or no parameter, which older clients send) is opened by its CMS content
 /// type.
 fn pkcs7_mime(part: &MessagePart<'_>) -> Protection {
-    let smime_type = part
-        .content_type()
-        .and_then(|ct| ct.attribute("smime-type"))
-        .map(|t| t.trim().to_ascii_lowercase());
     let cms = SmimeCms {
         cms: part.decoded().to_vec(),
     };
-    match smime_type.as_deref() {
+    match smime_type(part).as_deref() {
         Some("signed-data") => Protection::SmimeOpaque(cms),
         Some("certs-only") => Protection::None,
         _ => Protection::SmimeEnveloped(cms),
     }
 }
 
-/// The part ids ([`crate::AttachmentInfo::part_id`]) of `raw`'s PGP/MIME protocol parts, which
-/// are never the user's files (#1427): the first two children of every `multipart/encrypted`
-/// with RFC 3156 §4's protocol, well formed or not (swapped, a bad version, one child; a third
-/// one isn't §4's, so it stays a file), and the
+/// The part ids ([`crate::AttachmentInfo::part_id`]) of `raw`'s PGP/MIME and S/MIME protocol
+/// parts, which are never the user's files (#1427): the first two children of every
+/// `multipart/encrypted` with RFC 3156 §4's protocol, well formed or not (swapped, a bad
+/// version, one child; a third one isn't §4's, so it stays a file), and the
 /// `application/pgp-signature` second child of every `multipart/signed` with §5's, and the
 /// `application/pkcs7-signature` (`smime.p7s`) second child of every `multipart/signed` with
-/// RFC 8551 §3.5.3's protocol. An `application/pkcs7-mime` body stays listed until the reader
-/// opens it through the FFI (#667's FFI step): hidden before then, an encrypted message would
-/// show nothing at all. Anywhere in
-/// the message's own structure, not only where [`protection`] looks; never inside an attached
-/// message (`message/rfc822`), which is a file of its own. Empty if `raw` can't be parsed.
+/// RFC 8551 §3.5.3's protocol, anywhere in the message's own structure, not only where
+/// [`protection`] looks; never inside an attached message (`message/rfc822`), which is a file
+/// of its own.
+///
+/// And the `application/pkcs7-mime` (`smime.p7m`, RFC 8551 §3.2) that is the whole message
+/// (#2443): the part [`protection`] opens as [`Protection::SmimeEnveloped`] or
+/// [`Protection::SmimeOpaque`], the root or the only child of a `multipart/mixed`, when it has
+/// no file name or is named `smime.p7m`. Only there: a `smime.p7m` beside other parts is a file
+/// someone attached, as PGP's `encrypted.asc` is, a `certs-only` one protects nothing, a
+/// `compressed-data` one can't be opened yet, and a lone p7m with a name of its own is the
+/// sender's file, so all of those stay listed.
+///
+/// Empty if `raw` can't be parsed.
 pub fn protocol_part_ids(raw: &[u8]) -> Vec<String> {
     let Ok(message) = parse_limited(raw) else {
         return Vec::new();
     };
     let root = message.root();
-    let mut ids = Vec::new();
+    let top = root.root_part();
+    let mut ids: Vec<String> = whole_message_smime(&top).into_iter().collect();
     // `parse_limited` caps the depth; a stack keeps the walk off the call stack anyway.
-    let mut parts = vec![root.root_part()];
+    let mut parts = vec![top];
     while let Some(part) = parts.pop() {
         // Only a multipart has children: an attached message's parts are never reached.
         let children: Vec<MessagePart<'_>> = part.children().collect();
@@ -381,6 +386,48 @@ pub fn protocol_part_ids(raw: &[u8]) -> Vec<String> {
         parts.extend(children);
     }
     ids
+}
+
+/// The id of the `application/pkcs7-mime` part that [`protection`] opens as the whole message:
+/// `top` itself, or the only child of a `multipart/mixed` `top`, by the same rule.
+fn whole_message_smime(top: &MessagePart<'_>) -> Option<String> {
+    if opens_as_smime(top) {
+        return Some(top.id().to_string());
+    }
+    if !top.is_content_type("multipart", "mixed") {
+        return None;
+    }
+    let mut children = top.children();
+    match (children.next(), children.next()) {
+        (Some(only), None) if opens_as_smime(&only) => Some(only.id().to_string()),
+        _ => None,
+    }
+}
+
+/// A `pkcs7-mime` part that is the message's own S/MIME, not a file: [`pkcs7_mime`] reads it as
+/// protection (any `smime-type` but `certs-only`) and the reader can open it (not
+/// `compressed-data`, RFC 8551 §3.6, which it can't decompress yet). Ciphertext
+/// (`enveloped-data`, `authEnveloped-data`) is the message whatever its name; a `signed-data` one,
+/// or one with no `smime-type`, only when it has no file name or RFC 8551 §3.2.1's `smime.p7m`,
+/// so a lone CAdES `contract.pdf.p7m` the sender named stays a file to save (#2443).
+fn opens_as_smime(part: &MessagePart<'_>) -> bool {
+    if !is_pkcs7_mime(part) {
+        return false;
+    }
+    match smime_type(part).as_deref() {
+        Some("certs-only" | "compressed-data") => false,
+        Some("enveloped-data" | "authenveloped-data") => true,
+        _ => part.attachment_name().is_none_or(|name| {
+            name.trim().is_empty() || name.trim().eq_ignore_ascii_case("smime.p7m")
+        }),
+    }
+}
+
+/// The `smime-type` parameter, trimmed and in lower case (RFC 8551 §3.2.2).
+fn smime_type(part: &MessagePart<'_>) -> Option<String> {
+    part.content_type()
+        .and_then(|ct| ct.attribute("smime-type"))
+        .map(|t| t.trim().to_ascii_lowercase())
 }
 
 fn has_protocol(part: &MessagePart<'_>, protocol: &str) -> bool {

@@ -335,12 +335,22 @@ fn an_opaque_signed_message_shows_its_signed_content() {
         inline_source(&raw, Some(&opened)),
         Some(content.bytes.as_slice())
     );
-    // Its `smime.p7m` stays listed, as sync's paperclip counts it (#1405).
+    // Its `smime.p7m` is the message's own S/MIME, not a file (RFC 8551 §3.2.1, #2443): the
+    // reader leaves it out, and the paperclip, which counts what the reader lists (#1405), is
+    // off.
     let id = alice.stored(&raw);
     let listed = crate::messages::get_message_with(&alice.path, id.0, false, None)
         .unwrap()
         .attachments;
-    assert!(listed.iter().any(|a| a.name == "smime.p7m"), "{listed:?}");
+    assert!(listed.is_empty(), "{listed:?}");
+    let paperclip = Store::open(&alice.path)
+        .unwrap()
+        .get_message_header(id)
+        .unwrap()
+        .unwrap()
+        .details
+        .has_attachments;
+    assert!(!paperclip);
 }
 
 #[test]
