@@ -939,11 +939,11 @@ pub(crate) fn is_encrypted(raw: &[u8]) -> bool {
     encrypted(raw, true)
 }
 
-/// [`is_encrypted`] for OpenPGP only: the test drafts and replies (#527) use,
-/// so a broken encrypted draft is never read as a plain one and uploaded over
-/// in the clear. They decrypt only OpenPGP ([`crate::drafts::decrypted`]), so
-/// an S/MIME draft from another client stays what it was before #667: a draft
-/// with its `smime.p7m` attached, never one that can't be opened at all.
+/// [`is_encrypted`] for OpenPGP only: the test drafts and replies (#527) use
+/// for the OpenPGP keys, so a broken encrypted draft is never read as a plain
+/// one and uploaded over in the clear. An S/MIME message is opened apart, with
+/// the S/MIME keys only ([`crate::drafts::open_smime`], #2443), so neither
+/// scheme's message is tried with the other one's keys.
 pub(crate) fn is_pgp_encrypted(raw: &[u8]) -> bool {
     encrypted(raw, false)
 }

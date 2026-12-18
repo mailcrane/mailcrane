@@ -97,15 +97,16 @@ pub fn get_draft(db_path: String, draft_id: i64) -> Result<ComposeDraft, DraftFa
 
 /// Opens a message from the Drafts folder for editing. Returns the draft's
 /// id: the one already linked to the message, or a new one made from it.
-/// An encrypted one (#527) is decrypted with the installed key wrap.
+/// An encrypted one is decrypted with the installed key wrap (OpenPGP, #527)
+/// or the installed S/MIME keys (#2433).
 #[uniffi::export]
 pub fn open_draft(db_path: String, message_id: i64) -> Result<i64, DraftFailure> {
     let store = open(&db_path)?;
     let message = MessageId(message_id);
-    let id = match crate::key_wrap::key_wrap() {
-        Ok(kw) => drafts::open_draft_protected(&store, kw.as_ref(), message, now())?,
-        Err(_) => drafts::open_draft(&store, message, now())?,
-    };
+    let kw = crate::key_wrap::key_wrap().ok();
+    let smime = crate::smime_keys::installed();
+    let keys = crate::smime_keys::own_keys(kw.as_deref(), &smime);
+    let id = drafts::open_draft_with_keys(&store, keys, message, now())?;
     Ok(id.0)
 }
 

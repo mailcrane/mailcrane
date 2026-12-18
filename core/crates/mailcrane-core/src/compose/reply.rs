@@ -10,8 +10,9 @@ use std::collections::HashSet;
 use mailcrane_mime::{format_date, parse_message, Address, ParsedMessage};
 use mailcrane_store::{MessageId, Store};
 
-use super::ComposeDraft;
-use crate::pgp::ContentKind;
+use super::{ComposeDraft, Scheme};
+use crate::drafts::{OwnKeys, SmimeOpen};
+use crate::pgp::{Content, ContentKind};
 use crate::secret_at_rest::KeyWrap;
 
 /// What kind of draft to prepare.
@@ -54,7 +55,7 @@ pub fn prepare_reply(
     kind: ReplyKind,
     quote_header: &str,
 ) -> Result<ComposeDraft, ReplyError> {
-    prepare(store, None, message, kind, quote_header)
+    prepare(store, OwnKeys::default(), message, kind, quote_header, 0)
 }
 
 /// [`prepare_reply`] that decrypts an encrypted message (#527) with the
@@ -70,15 +71,36 @@ pub fn prepare_reply_protected(
     kind: ReplyKind,
     quote_header: &str,
 ) -> Result<ComposeDraft, ReplyError> {
-    prepare(store, Some(kw), message, kind, quote_header)
+    prepare(store, OwnKeys::pgp(kw), message, kind, quote_header, 0)
+}
+
+/// [`prepare_reply_protected`] with the user's own keys of both schemes:
+/// an S/MIME message (#2443) is opened with the S/MIME keys only, an OpenPGP
+/// one with the OpenPGP key wrap only, chosen by the message's structure.
+/// An S/MIME-encrypted one quotes its decrypted text (as text, never HTML),
+/// takes its decrypted Subject over the outer placeholder, and the draft is
+/// encrypted with S/MIME by default; a forward carries its decrypted files,
+/// never the `smime.p7m`. One that can't be decrypted quotes nothing. A
+/// signed-only one quotes what was signed and isn't encrypted. `now` (unix
+/// seconds) is when a signature inside is checked.
+pub fn prepare_reply_with_keys(
+    store: &Store,
+    keys: OwnKeys<'_>,
+    message: MessageId,
+    kind: ReplyKind,
+    quote_header: &str,
+    now: i64,
+) -> Result<ComposeDraft, ReplyError> {
+    prepare(store, keys, message, kind, quote_header, now)
 }
 
 fn prepare(
     store: &Store,
-    kw: Option<&dyn KeyWrap>,
+    keys: OwnKeys<'_>,
     message: MessageId,
     kind: ReplyKind,
     quote_header: &str,
+    now: i64,
 ) -> Result<ComposeDraft, ReplyError> {
     let header = store
         .get_message_header(message)
@@ -113,16 +135,49 @@ fn prepare(
         message_id: header.details.message_id_header.clone(),
         ..ParsedMessage::default()
     });
-    let encrypted = crate::drafts::is_pgp_encrypted(&raw);
-    // What it decrypts to: a MIME entity, or the text of an inline message.
-    let content = kw
-        .filter(|_| encrypted)
-        .and_then(|kw| crate::drafts::decrypted(store, kw, &raw));
+    // S/MIME or OpenPGP, by the message's structure, each with its own keys
+    // only (#2443).
+    let from = parsed
+        .from
+        .first()
+        .map(|a| a.email.clone())
+        .unwrap_or_default();
+    let (encrypted, content, scheme, detached): (bool, Option<Content>, Scheme, bool) =
+        match crate::drafts::open_smime(
+            store,
+            folder.details.account_id,
+            keys.smime,
+            &raw,
+            &from,
+            now,
+        ) {
+            SmimeOpen::Opened {
+                content,
+                encrypted,
+                detached,
+            } => (encrypted, content, Scheme::Smime, detached),
+            SmimeOpen::Closed { encrypted, .. } => (encrypted, None, Scheme::Smime, false),
+            SmimeOpen::NotSmime => {
+                let encrypted = crate::drafts::is_pgp_encrypted(&raw);
+                // What it decrypts to: a MIME entity, or the text of an inline message.
+                let content = keys
+                    .pgp
+                    .filter(|_| encrypted)
+                    .and_then(|kw| crate::drafts::decrypted(store, kw, &raw));
+                (encrypted, content, Scheme::OpenPgp, false)
+            }
+        };
     let inner = content
         .as_ref()
         .filter(|c| c.kind == ContentKind::Entity)
         .map(|c| c.bytes.as_slice());
-    if encrypted {
+    // An S/MIME message that opened with no text outside the CMS (an opaque
+    // signed one too) is read from what it opened to. A clear-signed one
+    // (`multipart/signed`) is read as it is stored, as before (#2443 review):
+    // its files are forwarded from the stored body, parts beside the signed
+    // entity included.
+    let opened_smime = scheme == Scheme::Smime && content.is_some() && !detached;
+    if encrypted || opened_smime {
         // Never the ciphertext parts: the decrypted text, or nothing.
         parsed.text_plain = match &content {
             Some(c) if c.kind == ContentKind::Entity => {
@@ -214,10 +269,16 @@ fn prepare(
         }
     }
     if encrypted {
-        // A reply to an encrypted message is encrypted by default (#527).
+        // A reply to an encrypted message is encrypted by default (#527),
+        // with the scheme it came in (#2443): the compose control says why
+        // when it can't be, never sending it in the clear by itself.
         draft.security.encrypt = true;
-        // Its files are only readable decrypted: a forward carries them in
-        // the draft, never read from the stored ciphertext when it's sent.
+        draft.security.scheme = scheme;
+    }
+    if encrypted || opened_smime {
+        // Its files are only readable decrypted (or, for an opaque signed
+        // S/MIME one, inside its CMS): a forward carries them in the draft,
+        // never read from the stored ciphertext when it's sent.
         if let (ReplyKind::Forward, Some(inner)) = (kind, inner) {
             draft.attachments = mailcrane_mime::forwarded_attachments_of(inner)
                 .unwrap_or_default()

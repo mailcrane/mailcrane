@@ -115,10 +115,20 @@ pub(crate) fn identity_of_fields(fields: &DraftFields) -> Option<ComposeIdentity
     }
 }
 
-/// The attachments inside a built message (an outbox row's `raw`, or a server copy), as a draft
-/// keeps them.
+/// The attachments inside a built message (an outbox row's `raw`, a server copy, or what an
+/// encrypted one decrypted to), as a draft keeps them. One signed with S/MIME as a whole (a
+/// signed-only message, or what a sign-then-encrypt one decrypts to under AES-GCM) gives the
+/// files it signed, never its `smime.p7s` (#2433 review).
 pub(crate) fn attachments_in(raw: &[u8]) -> Vec<DraftAttachment> {
-    mailcrane_mime::attachments_of(raw)
+    use mailcrane_mime::protected::{protection, Coverage, Protection};
+    let signed = mailcrane_mime::mentions_smime(raw)
+        .then(|| protection(raw).ok())
+        .flatten()
+        .and_then(|found| match found {
+            Protection::SmimeSigned(s) if s.coverage == Coverage::Whole => Some(s.signed),
+            _ => None,
+        });
+    mailcrane_mime::attachments_of(signed.as_deref().unwrap_or(raw))
         .unwrap_or_default()
         .into_iter()
         .map(|a| DraftAttachment {
