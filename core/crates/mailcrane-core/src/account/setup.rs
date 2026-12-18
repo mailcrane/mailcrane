@@ -255,17 +255,22 @@ pub(crate) fn name_has_invalid_characters(name: &str) -> bool {
     has_control(name) || mailcrane_mime::name_reorders(name)
 }
 
-/// Whether `name` has nothing to show: only white space and bidi marks.
-/// Such a name would make From show a blank display name, so it counts as
-/// no name (#1775 review).
+/// Whether `name` has nothing to show: only white space, bidi marks and
+/// characters that draw as nothing ([`mailcrane_mime::is_invisible`]: zero
+/// width, Hangul fillers, tag characters, variation selectors, format
+/// characters). Such a name would make From show a blank display name, so
+/// it counts as no name (#1775 review, #2502). A name with any visible
+/// character isn't blank, hidden characters around it included.
 pub(crate) fn name_is_blank(name: &str) -> bool {
-    name.chars()
-        .all(|c| c.is_whitespace() || mailcrane_mime::is_bidi_control(c))
+    name.chars().all(|c| {
+        c.is_whitespace() || mailcrane_mime::is_bidi_control(c) || mailcrane_mime::is_invisible(c)
+    })
 }
 
 /// The display name a save stores for `name`, trimmed, and empty when
-/// [`name_is_blank`], so a name of only direction marks is stored as no
-/// name (#1775 review). Refuses a name [`name_has_invalid_characters`]
+/// [`name_is_blank`], so a name with nothing visible (only white space,
+/// direction marks or invisible characters) is stored as no name (#1775
+/// review, #2502). Refuses a name [`name_has_invalid_characters`]
 /// refuses: the OAuth and JMAP saves check it again, as `save_account`
 /// runs [`validate`] again, so a caller that skipped the check can't store
 /// a name that reads reordered.
@@ -752,7 +757,8 @@ pub fn save_account(
     validate(config).map_err(AddAccountError::Invalid)?;
     let (imap_port, smtp_port) = ports(config)?;
     let account = NewAccount {
-        // A name of only direction marks is stored as no name (#1775 review).
+        // A name with nothing visible is stored as no name (#1775 review,
+        // #2502).
         display_name: if name_is_blank(&config.display_name) {
             String::new()
         } else {

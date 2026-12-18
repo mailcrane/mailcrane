@@ -256,3 +256,83 @@ fn a_server_message_is_cleaned_before_it_can_be_shown() {
     let wide = server_message(&"é".repeat(300)).expect("kept");
     assert_eq!(wide.chars().count(), SERVER_MESSAGE_MAX_CHARS);
 }
+
+/// One hidden character of each class (#2502), written from Unicode's
+/// Default_Ignorable_Code_Point list and the Cf category rather than from
+/// `is_invisible`: alone, or mixed with spaces and bidi marks, the name has
+/// nothing to show.
+#[test]
+fn a_name_of_only_invisible_characters_is_blank() {
+    let hidden = [
+        '\u{200B}',  // zero width space
+        '\u{200C}',  // zero width non-joiner
+        '\u{200D}',  // zero width joiner
+        '\u{2060}',  // word joiner
+        '\u{2064}',  // invisible plus
+        '\u{FEFF}',  // BOM
+        '\u{00AD}',  // soft hyphen
+        '\u{034F}',  // combining grapheme joiner
+        '\u{3164}',  // Hangul filler
+        '\u{FFA0}',  // halfwidth Hangul filler
+        '\u{115F}',  // Hangul choseong filler
+        '\u{1160}',  // Hangul jungseong filler
+        '\u{17B4}',  // Khmer vowel inherent aq
+        '\u{180E}',  // Mongolian vowel separator
+        '\u{E0041}', // tag latin capital A (supplementary plane)
+        '\u{E007F}', // cancel tag
+        '\u{E0100}', // variation selector 17
+        '\u{FE0F}',  // variation selector 16
+        '\u{0600}',  // Arabic number sign (Cf)
+        '\u{FFF9}',  // interlinear annotation anchor (Cf)
+    ];
+    for c in hidden {
+        assert!(name_is_blank(&c.to_string()), "{c:?}");
+        assert!(name_is_blank(&format!(" {c}\u{200E} {c}\t")), "{c:?} mixed");
+    }
+    assert!(name_is_blank(&hidden.iter().collect::<String>()));
+    assert!(name_is_blank(""), "empty stays blank");
+    assert!(name_is_blank("   "));
+    assert!(name_is_blank("\u{2028}\u{2029}"));
+    // 10 000 hidden characters: still blank, and quick.
+    assert!(name_is_blank(&"\u{200B}".repeat(10_000)));
+}
+
+/// Any visible character keeps a name, right-to-left names and an emoji
+/// whose joiner and selector sit between visible characters included
+/// (#2502). A hidden character next to visible text is kept as given.
+#[test]
+fn a_name_with_a_visible_character_is_not_blank() {
+    for name in [
+        "Ann",
+        "\u{5B89}",
+        "\u{0639}\u{0644}\u{064A}",
+        "\u{1F469}\u{200D}\u{1F4BB}",
+        "\u{2764}\u{FE0F}",
+        ".",
+        "-",
+        "\u{200B}Bob",
+        "\u{3164}x\u{3164}",
+    ] {
+        assert!(!name_is_blank(name), "{name:?}");
+    }
+    assert_eq!(name_to_store("\u{200B}Bob"), Ok("\u{200B}Bob".into()));
+}
+
+#[test]
+fn a_name_of_only_invisible_characters_is_stored_empty() {
+    assert_eq!(name_to_store("\u{3164}"), Ok(String::new()));
+    assert_eq!(name_to_store(" \u{200B}\u{E0041} "), Ok(String::new()));
+    assert_eq!(name_to_store(" Ann "), Ok("Ann".into()));
+}
+
+/// Every single character is blank exactly when it is white space, a bidi
+/// control or invisible (#2502).
+#[test]
+fn name_is_blank_sweep_over_every_char() {
+    for c in '\0'..=char::MAX {
+        let expected = c.is_whitespace()
+            || mailcrane_mime::is_bidi_control(c)
+            || mailcrane_mime::is_invisible(c);
+        assert_eq!(name_is_blank(&c.to_string()), expected, "{c:?}");
+    }
+}
