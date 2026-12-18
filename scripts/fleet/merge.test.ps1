@@ -367,7 +367,12 @@ try {
     $env:FAKE_CHECKRUNS = New-HeadRun '' 'in_progress' ''
     Test-Merge 'dispatched ci-ok still running' (New-Pr -CiRuns $noCi) 2 'ci-ok on the head is running, not success'
     $env:FAKE_CHECKRUNS = New-HeadRun 'success'
-    Test-Merge 'rollup cancelled, newer dispatched green' (New-Pr -CiRuns @($rollupCancelled)) 0 'passes every check \(dry run' -Extra @('-DryRun')
+    # The rollup's ci-ok decides alone (review of #2445): a dispatched run skips ci.yml's pull_request-only gates, so it
+    # never overrides a red or cancelled pull_request run, and isn't even read.
+    Test-Merge 'rollup cancelled, newer dispatched green: still refused' (New-Pr -CiRuns @($rollupCancelled)) 2 'ci-ok on the head is cancelled, not success'
+    if (Test-Path -LiteralPath (Join-Path $dir 'checkruns.txt')) { Write-Host 'FAIL: a rollup with a ci-ok still read the head runs' -ForegroundColor Red; $failed++ }
+    $rollupRed = @{ name = 'ci-ok'; status = 'COMPLETED'; conclusion = 'FAILURE'; startedAt = '2026-12-18T04:50:00Z'; completedAt = '2026-12-18T04:56:00Z'; detailsUrl = 'https://github.com/mailcrane/mailcrane/actions/runs/4100/job/1' }
+    Test-Merge 'rollup red, newer dispatched green: still refused' (New-Pr -CiRuns @($rollupRed)) 2 'ci-ok on the head is failure, not success'
     $env:FAKE_CHECKRUNS = New-HeadRun 'success' 'completed' '2026-12-18T04:00:00Z' $headSha 'github-actions' '2026-12-18T03:40:00Z'
     Test-Merge 'older dispatched green, newer rollup red' (New-Pr -CiRuns @($rollupCancelled)) 2 'ci-ok on the head is cancelled, not success'
     $env:FAKE_CHECKRUNS = ''
@@ -376,17 +381,18 @@ try {
     Test-Merge 'check runs that are not JSON' (New-Pr -CiRuns $noCi) 1 "ci-ok's check runs on the head couldn't be read"
     $env:FAKE_CHECKRUNS = ''
     $env:FAKE_CHECKRUNS_FAIL = '1'
-    Test-Merge 'the check-runs read fails' (New-Pr) 1 "ci-ok's check runs on the head couldn't be read"
+    Test-Merge 'the check-runs read fails' (New-Pr -CiRuns $noCi) 1 "ci-ok's check runs on the head couldn't be read"
     $env:FAKE_CHECKRUNS_FAIL = ''
     # Another commit's run, or another app's, is ignored.
     $env:FAKE_CHECKRUNS = New-HeadRun 'success' 'completed' '2026-12-18T05:26:56Z' ('f' * 40)
     Test-Merge 'dispatched green on another head_sha' (New-Pr -CiRuns $noCi) 2 'ci-ok on the head is missing'
     $env:FAKE_CHECKRUNS = New-HeadRun 'success' 'completed' '2026-12-18T05:26:56Z' $headSha 'some-app'
     Test-Merge 'dispatched green from another app' (New-Pr -CiRuns $noCi) 2 'ci-ok on the head is missing'
-    # A rollup ci-ok already green, and the same run listed again: unchanged (one extra read).
-    $env:FAKE_CHECKRUNS = New-HeadRun 'success' 'completed' '2026-12-18T05:26:56Z'
-    Test-Merge 'rollup green, check run also listed' (New-Pr) 0 'passes every check \(dry run' -Extra @('-DryRun')
-    # The same run in both lists counts once: a rollup's failure with the same detailsUrl is not outvoted by a copy.
+    # A rollup ci-ok already green: no read at all, even when the read would fail.
+    $env:FAKE_CHECKRUNS_FAIL = '1'
+    Test-Merge 'rollup green: no check-runs read' (New-Pr) 0 'passes every check \(dry run' -Extra @('-DryRun')
+    if (Test-Path -LiteralPath (Join-Path $dir 'checkruns.txt')) { Write-Host 'FAIL: a green rollup read the head runs' -ForegroundColor Red; $failed++ }
+    $env:FAKE_CHECKRUNS_FAIL = ''
     # The site's build check: no check-runs call, even with the read set to fail.
     $env:FAKE_CHECKRUNS_FAIL = '1'
     Test-Merge 'website: no check-runs read' (New-Pr -Base 'website' -Checks 'build' -Files @('website/index.html')) 0 'passes every check \(dry run' -Extra @('-DryRun')

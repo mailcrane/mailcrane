@@ -1814,10 +1814,11 @@ $redRows = Get-SweepRows (Big-Data @((New-Pr 2604 -Checks @(@{ name = 'lint'; st
 Check ($redRows[0].CI -eq 'red') "a dispatched red ci-ok shows CI red (got '$($redRows[0].CI)')"
 $failRows = Get-SweepRows (Big-Data @((New-Pr 2605 -Checks @(@{ name = 'lint'; status = 'COMPLETED'; conclusion = 'SUCCESS'; detailsUrl = 'https://github.com/o/n/actions/runs/903/job/1' })))) $now { param($pr) $false } { param($pr) $false } $null $null { param($sha) $null }
 Check ($failRows[0].CI -eq 'running') "a failed read of the head's runs leaves the rollup's view (got '$($failRows[0].CI)')"
-# A red rollup ci-ok older than a green dispatched run: green, as merge.ps1 decides (review of #2441).
+# A red rollup ci-ok stays red even with a newer green dispatched run, and the head runs aren't read (review of #2445).
 $oldRed = @(@{ name = 'ci-ok'; status = 'COMPLETED'; conclusion = 'FAILURE'; startedAt = '2026-11-28T18:00:00Z'; completedAt = '2026-11-28T18:10:00Z'; detailsUrl = 'https://github.com/o/n/actions/runs/910/job/1' })
-$newerRows = Get-SweepRows (Big-Data @((New-Pr 2606 -Checks $oldRed))) $now { param($pr) $false } { param($pr) $false } $null $null { param($sha) $dispGreen }
-Check ($newerRows[0].CI -eq 'green') "a newer dispatched green run beats an older red rollup run (got '$($newerRows[0].CI)')"
+$redCalls = 0
+$newerRows = Get-SweepRows (Big-Data @((New-Pr 2606 -Checks $oldRed))) $now { param($pr) $false } { param($pr) $false } $null $null { param($sha) $script:redCalls++; $dispGreen }
+Check ($newerRows[0].CI -eq 'red' -and $redCalls -eq 0) "a rollup ci-ok decides alone: red stays red, no head-run read (got '$($newerRows[0].CI)', $redCalls calls)"
 if ($failed -gt 0) { exit 1 }
 Write-Host 'ok'
 exit 0

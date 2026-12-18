@@ -240,12 +240,14 @@ if ($info.isDraft) { Exit-Refused 'it is a draft.' }
 $ciName = if ($website) { 'build' } else { 'ci-ok' }
 $ciOk = @($info.statusCheckRollup | Where-Object { $_.name -eq $ciName })
 # A run started by `gh workflow run ci.yml --ref <branch>` (rule 76) is a check run on the commit but not in the
-# PR's rollup (#2441): read the head's ci-ok check runs too, and let the newest of both decide. A failed read
+# PR's rollup (#2441). Only when the rollup has no ci-ok at all is the head's ci-ok check runs read: a rollup ci-ok
+# decides alone, so a red or cancelled pull_request run is never overridden by a newer dispatched one (a dispatched
+# run skips ci.yml's pull_request-only gates: changelog fragment, rule 123, fixture, migration clash). A failed read
 # refuses (exit 1), never passes. The site's build runs on push and is in the rollup: no extra call for it.
-if (-not $website) {
+if (-not $website -and $ciOk.Count -eq 0) {
     $headRuns = Read-HeadCiRuns $Repo $head $ciName
     if ($null -eq $headRuns) { Exit-Error "$ciName's check runs on the head couldn't be read." }
-    $ciOk = @(Merge-CiRuns $ciOk $headRuns)
+    $ciOk = @($headRuns)
 }
 if ($ciOk.Count -eq 0) { Exit-Refused "$ciName on the head is missing, not success." }
 # Only the newest run decides (#968): #943's head had a cancelled run's failure from 14:07 and the

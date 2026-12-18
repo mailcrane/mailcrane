@@ -497,11 +497,10 @@ function Get-SweepRows($Data, [datetime] $At, [scriptblock] $ClearedOf, [scriptb
         if ($commit -and $commit.statusCheckRollup) {
             $checks = @($commit.statusCheckRollup.contexts.nodes | Where-Object { $_.name })
         }
-        # A dispatched run (workflow_dispatch, #2441) is not in the rollup. For a ready PR whose newest rollup ci-ok is not
-        # green (or has none), the head's own check runs are read ($HeadRunsOf) and merged in, as merge.ps1 does, so a newer
-        # dispatched run decides. A failed read leaves the rollup's view.
-        $rollupCi = Select-NewestRun @($checks | Where-Object { $_.name -eq 'ci-ok' })
-        if ($HeadRunsOf -and -not $pr.isDraft -and $pr.headRefOid -and (-not $rollupCi -or (Test-RunUnfinished $rollupCi) -or "$($rollupCi.conclusion)" -ne 'SUCCESS')) {
+        # A dispatched run (workflow_dispatch, #2441) is not in the rollup. Only for a ready PR whose rollup has no ci-ok at
+        # all are the head's own check runs read ($HeadRunsOf), exactly when merge.ps1 reads them: a rollup ci-ok decides
+        # alone, so both agree. A failed read leaves the rollup's view.
+        if ($HeadRunsOf -and -not $pr.isDraft -and $pr.headRefOid -and -not ($checks | Where-Object { $_.name -eq 'ci-ok' })) {
             $headRuns = & $HeadRunsOf "$($pr.headRefOid)"
             if ($null -ne $headRuns) { $checks = @(Merge-CiRuns $checks @($headRuns)) }
         }
