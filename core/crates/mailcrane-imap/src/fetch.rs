@@ -1734,6 +1734,25 @@ mod tests {
         assert_eq!(uids, [(1, 10), (4, 3)]);
     }
 
+    /// #2278: a body from origin 500 whose length matches `RFC822.SIZE`
+    /// is a fragment, never stored as the message.
+    #[test]
+    fn a_body_from_a_non_zero_origin_is_not_kept() {
+        let parsed = |line: &[u8]| match crate::parser::parse_response(line) {
+            Ok((crate::parser::Response::Untagged(u), _)) => u,
+            other => panic!("not untagged: {other:?}"),
+        };
+        let got = complete_bodies(
+            vec![
+                parsed(b"* 1 FETCH (UID 7 RFC822.SIZE 3 BODY[]<500> {3}\r\nabc)\r\n"),
+                parsed(b"* 2 FETCH (UID 8 RFC822.SIZE 3 BODY[]<0> {3}\r\nabc)\r\n"),
+            ],
+            &[7, 8],
+            10,
+        );
+        assert_eq!(got, [(8, b"abc".to_vec())]);
+    }
+
     /// #1285: many bodies and repeats are picked out in linear time. The
     /// old scans took about 5×10⁹ comparisons here, minutes in debug.
     #[test]
