@@ -341,8 +341,17 @@ async fn the_log_never_holds_the_refresh_token() {
     let p = provider(&server, true);
     let roots = vec![server.root_cert_der().to_vec()];
     let token = Secret::from_string(refresh.clone());
+    // #2413: a sign-in whose refresh token can't be written drops it, at a
+    // provider without an endpoint here, so it's logged on this thread.
+    let signed_in = sign_in(&server).await;
+    let failing = PutFailsOnce {
+        inner: MemorySecretStore::new(),
+        fail_next: AtomicBool::new(true),
+    };
+    let scope = Store::scope_of(&path);
+    let no_endpoint = provider(&server, false);
     let subscriber = Everything(captured.clone());
-    let removed = tokio::task::block_in_place(|| {
+    let (removed, saved) = tokio::task::block_in_place(|| {
         tracing::subscriber::with_default(subscriber, || {
             tracing::callsite::rebuild_interest_cache();
             let removed = remove_account_revoking(&path, &secrets, id, &how);
@@ -350,15 +359,32 @@ async fn the_log_never_holds_the_refresh_token() {
             revoke_now(id, &p, &token, &roots, HANG_GUARD);
             server.outage(true);
             revoke_now(id, &p, &token, &roots, HANG_GUARD);
-            removed
+            let saved = tokio::runtime::Handle::current().block_on(token_cache().save_signed_in(
+                &failing,
+                &scope,
+                id + 1,
+                &signed_in,
+                now(),
+                HANG_GUARD,
+                Some(&no_endpoint),
+                &roots,
+            ));
+            (removed, saved)
         })
     });
     assert!(matches!(removed, Ok(None)));
+    assert!(saved.is_err());
     assert_eq!(server.revoked(), std::slice::from_ref(&refresh));
     let log = captured.0.lock().expect("lock").clone();
     assert!(log.contains("refresh token revoked"), "{log}");
     assert!(log.contains("refresh token not revoked"), "{log}");
+    assert!(
+        log.contains("dropped refresh token not revoked: no endpoint"),
+        "{log}"
+    );
     assert!(!log.contains(&refresh), "the log holds the refresh token");
+    let dropped = signed_in.refresh_token.as_deref().expect("refresh token");
+    assert!(!log.contains(dropped), "the log holds the dropped token");
     assert!(!log.contains("refresh-"), "{log}");
 }
 
@@ -628,6 +654,233 @@ async fn adding_an_account_removed_during_its_attach_revokes_its_token() {
     let store = Store::open(&path).expect("store");
     assert!(store.list_accounts().expect("list").is_empty(), "no row");
     assert!(secrets.keys().is_empty(), "no secret left");
+    none_live(&server).await;
+    assert_eq!(server.revoked(), server.issued_refresh_tokens(), "once");
+}
+
+/// A sign-in at `server` added as a new account in the database at `path`
+/// through `secrets`, revoking as `how` says: fake IMAP and SMTP servers
+/// take its access token.
+async fn add_signed_in(
+    server: &FakeTokenEndpoint,
+    path: &str,
+    secrets: &dyn SecretStore,
+    how: &Revocation,
+) -> Result<i64, AddAccountError> {
+    use mailcrane_testkit::{FakeImap, FakeSmtp};
+    let (sign_in_id, token) = finished_sign_in(server).await;
+    let imap = FakeImap::builder()
+        .user("ann@example.org", "unused")
+        .xoauth2_token(token)
+        .start()
+        .await
+        .expect("fake imap");
+    let smtp = FakeSmtp::builder().start().await.expect("fake smtp");
+    let mut config =
+        mailcrane_core::oauth::providers::google::account_config("ann@example.org", "Ann");
+    config.imap.host = "localhost".into();
+    config.imap.port = u32::from(imap.addr().port());
+    config.smtp.host = "localhost".into();
+    config.smtp.port = u32::from(smtp.addr().port());
+    let options = core::SetupOptions {
+        timeout: HANG_GUARD,
+        extra_root_certs: vec![imap.root_cert_der().to_vec(), smtp.root_cert_der().to_vec()],
+    };
+    add_oauth_revoking(path, secrets, &sign_in_id, &config, "google", &options, how).await
+}
+
+/// A new database in `dir`, created so its scope is the file's canonical
+/// path: the path and the scope.
+fn new_database(dir: &tempfile::TempDir) -> (String, String) {
+    let path = dir.path().join("mail.db").to_string_lossy().into_owned();
+    drop(Store::open(&path).expect("store"));
+    let scope = Store::scope_of(&path);
+    (path, scope)
+}
+
+/// A secret store whose next write stores the value and then reports a
+/// failure, as a keychain may (#2413).
+struct PutWritesThenFails {
+    inner: MemorySecretStore,
+    fail_next: AtomicBool,
+}
+
+impl SecretStore for PutWritesThenFails {
+    // Not shared: work runs in the caller (#1816).
+    fn shared(&self) -> Option<std::sync::Arc<dyn SecretStore>> {
+        None
+    }
+    fn put(&self, key: &SecretKey, value: &Secret) -> Result<(), SecretError> {
+        self.inner.put(key, value)?;
+        if self.fail_next.swap(false, Ordering::SeqCst) {
+            return Err(SecretError::Unavailable);
+        }
+        Ok(())
+    }
+    fn get(&self, key: &SecretKey) -> Result<Option<Secret>, SecretError> {
+        self.inner.get(key)
+    }
+    fn delete(&self, key: &SecretKey) -> Result<(), SecretError> {
+        self.inner.delete(key)
+    }
+}
+
+/// #2413: adding an account whose refresh token can't be written fails and
+/// leaves nothing: no row, no secret, and the provider's grant revoked once
+/// (RFC 7009 §2.1). A second add then succeeds, under a new id, and keeps
+/// its token live.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_failed_add_revokes_its_refresh_token_and_the_next_add_succeeds() {
+    let server = FakeTokenEndpoint::start().await.expect("server");
+    let dir = tempfile::tempdir().expect("tempdir");
+    let (path, _) = new_database(&dir);
+    let how = revocation(&server, true);
+    let secrets = PutFailsOnce {
+        inner: MemorySecretStore::new(),
+        fail_next: AtomicBool::new(true),
+    };
+    assert_eq!(
+        add_signed_in(&server, &path, &secrets, &how).await,
+        Err(AddAccountError::SaveFailed)
+    );
+    let store = Store::open(&path).expect("store");
+    assert!(store.list_accounts().expect("list").is_empty(), "no row");
+    assert!(secrets.inner.keys().is_empty(), "no secret left");
+    none_live(&server).await;
+    assert_eq!(server.revoked(), server.issued_refresh_tokens(), "once");
+    assert_eq!(server.revoke_hints(), ["refresh_token"]);
+
+    // The failed add's id stays tombstoned: ids are never reused, so the
+    // next add isn't refused for it.
+    let id = add_signed_in(&server, &path, &secrets, &how)
+        .await
+        .expect("added");
+    assert_ne!(id, 1, "a new id");
+    let stored = secrets
+        .inner
+        .get(&SecretKey::oauth_refresh_token(id))
+        .expect("read")
+        .map(|s| String::from_utf8(s.expose().to_vec()).expect("text"));
+    let issued = server.issued_refresh_tokens();
+    assert_eq!(stored.as_deref(), issued.last().map(String::as_str));
+    assert_eq!(server.live_refresh_tokens(), issued.get(1..).expect("two"));
+    assert_eq!(server.revoked().len(), 1, "the kept one isn't revoked");
+}
+
+/// #2413: a keychain that stored the token but reported a failure: the add
+/// fails, and the removal it then runs deletes what was stored. Nothing is
+/// left stored or live.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_failed_add_whose_write_was_kept_leaves_nothing_stored() {
+    let server = FakeTokenEndpoint::start().await.expect("server");
+    let dir = tempfile::tempdir().expect("tempdir");
+    let (path, _) = new_database(&dir);
+    let secrets = PutWritesThenFails {
+        inner: MemorySecretStore::new(),
+        fail_next: AtomicBool::new(true),
+    };
+    assert_eq!(
+        add_signed_in(&server, &path, &secrets, &revocation(&server, true)).await,
+        Err(AddAccountError::SaveFailed)
+    );
+    let store = Store::open(&path).expect("store");
+    assert!(store.list_accounts().expect("list").is_empty(), "no row");
+    assert!(secrets.inner.keys().is_empty(), "no secret left");
+    none_live(&server).await;
+}
+
+/// #2413: an add whose attach runs while a removal of its new id is still
+/// under way (a tombstone with nothing finished): its row goes through the
+/// removal path, not a bare delete, so the token the attach kept for the
+/// removal is deleted and revoked; one whose write failed is revoked too.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_failed_add_during_a_pending_removal_leaves_nothing() {
+    for fail in [false, true] {
+        let server = FakeTokenEndpoint::start().await.expect("server");
+        let dir = tempfile::tempdir().expect("tempdir");
+        let (path, scope) = new_database(&dir);
+        // The first account in a new database gets id 1: a removal of it is
+        // under way when it's attached.
+        token_cache().remove_account(&scope, 1);
+        let secrets = PutFailsOnce {
+            inner: MemorySecretStore::new(),
+            fail_next: AtomicBool::new(fail),
+        };
+        assert_eq!(
+            add_signed_in(&server, &path, &secrets, &revocation(&server, true)).await,
+            Err(AddAccountError::SaveFailed),
+            "fail: {fail}"
+        );
+        let store = Store::open(&path).expect("store");
+        assert!(store.list_accounts().expect("list").is_empty(), "no row");
+        assert!(
+            secrets.inner.keys().is_empty(),
+            "no secret left (fail: {fail}): {:?}",
+            secrets.inner.keys()
+        );
+        none_live(&server).await;
+        assert_eq!(server.revoked(), server.issued_refresh_tokens(), "once");
+    }
+}
+
+/// #2413, sibling: signing an account in again when the new refresh token
+/// can't be written fails, keeps the account and its old token, and revokes
+/// the new one, which nobody keeps.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn signing_in_again_whose_write_fails_revokes_only_the_new_token() {
+    use mailcrane_testkit::{FakeImap, FakeSmtp};
+    let server = FakeTokenEndpoint::start().await.expect("server");
+    let (sign_in_id, token) = finished_sign_in(&server).await;
+    let imap = FakeImap::builder()
+        .user("ann@example.org", "unused")
+        .xoauth2_token(token)
+        .start()
+        .await
+        .expect("fake imap");
+    let smtp = FakeSmtp::builder().start().await.expect("fake smtp");
+    let dir = tempfile::tempdir().expect("tempdir");
+    let path = dir.path().join("mail.db").to_string_lossy().into_owned();
+    let id = {
+        let store = Store::open(&path).expect("store");
+        let id = store
+            .insert_account(&new_account(
+                "ann@example.org",
+                imap.addr().port(),
+                smtp.addr().port(),
+            ))
+            .expect("account");
+        assert!(store.set_oauth_provider(id, Some("google")).expect("oauth"));
+        id.0
+    };
+    let secrets = PutFailsOnce {
+        inner: MemorySecretStore::new(),
+        fail_next: AtomicBool::new(false),
+    };
+    let old = Secret::from_string("old-token".into());
+    secrets
+        .put(&SecretKey::oauth_refresh_token(id), &old)
+        .expect("put");
+    secrets.fail_next.store(true, Ordering::SeqCst);
+    let options = core::SetupOptions {
+        timeout: HANG_GUARD,
+        extra_root_certs: vec![imap.root_cert_der().to_vec(), smtp.root_cert_der().to_vec()],
+    };
+    let how = revocation(&server, true);
+    assert_eq!(
+        sign_in_again_revoking(&path, &secrets, &sign_in_id, id, &options, &how).await,
+        Err(AddAccountError::SaveFailed)
+    );
+    let stored = secrets
+        .inner
+        .get(&SecretKey::oauth_refresh_token(id))
+        .expect("read")
+        .map(|s| s.expose().to_vec());
+    assert_eq!(stored.as_deref(), Some(old.expose()), "the old one stays");
+    assert!(Store::open(&path)
+        .expect("store")
+        .get_account(AccountId(id))
+        .expect("read")
+        .is_some());
     none_live(&server).await;
     assert_eq!(server.revoked(), server.issued_refresh_tokens(), "once");
 }

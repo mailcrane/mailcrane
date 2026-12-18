@@ -1140,6 +1140,157 @@ impl SecretStore for PutFailsOnce {
     }
 }
 
+/// #2413: a sign-in whose refresh token can't be written fails, and the
+/// token, which nobody keeps, is revoked at the provider once, with its hint
+/// (RFC 7009 §2.1): the grant doesn't stay live for an account that has none.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_sign_in_whose_write_fails_revokes_its_refresh_token() {
+    let server = FakeTokenEndpoint::start().await.expect("server");
+    let roots = [server.root_cert_der().to_vec()];
+    let p = provider(&server);
+    let secrets = PutFailsOnce {
+        inner: MemorySecretStore::new(),
+        fail_next: std::sync::atomic::AtomicBool::new(true),
+    };
+    let cache = TokenCache::new();
+    let tokens = sign_in(&server).await;
+    let refresh = tokens.refresh_token.clone().expect("refresh token");
+    assert_eq!(
+        cache
+            .save_signed_in(&secrets, DB, 8, &tokens, 0, T, Some(&p), &roots)
+            .await,
+        Err(OAuthError::StorageLocked)
+    );
+    assert!(secrets.inner.keys().is_empty(), "nothing stored");
+    assert_eq!(cache.cached(DB, 8, 60), None, "nothing cached");
+    // Revoked on a thread of its own: waited for through the fake's record.
+    let deadline = std::time::Instant::now() + Duration::from_secs(60);
+    while !server.live_refresh_tokens().is_empty() && std::time::Instant::now() < deadline {
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert_eq!(server.live_refresh_tokens(), Vec::<String>::new());
+    assert_eq!(server.revoked(), [refresh], "once");
+    assert_eq!(server.revoke_hints(), ["refresh_token"]);
+}
+
+/// Every event's fields, from the thread it's the default on.
+#[derive(Default)]
+struct Captured(std::sync::Mutex<String>);
+
+struct Everything(std::sync::Arc<Captured>);
+
+impl Everything {
+    fn push(&self, text: &str) {
+        if let Ok(mut all) = self.0 .0.lock() {
+            all.push_str(text);
+        }
+    }
+}
+
+impl tracing::Subscriber for Everything {
+    fn enabled(&self, _: &tracing::Metadata<'_>) -> bool {
+        true
+    }
+    fn new_span(&self, span: &tracing::span::Attributes<'_>) -> tracing::span::Id {
+        let mut text = String::new();
+        span.record(&mut Fields(&mut text));
+        self.push(&text);
+        tracing::span::Id::from_u64(1)
+    }
+    fn record(&self, _: &tracing::span::Id, values: &tracing::span::Record<'_>) {
+        let mut text = String::new();
+        values.record(&mut Fields(&mut text));
+        self.push(&text);
+    }
+    fn record_follows_from(&self, _: &tracing::span::Id, _: &tracing::span::Id) {}
+    fn event(&self, event: &tracing::Event<'_>) {
+        let mut text = String::new();
+        event.record(&mut Fields(&mut text));
+        text.push('\n');
+        self.push(&text);
+    }
+    fn enter(&self, _: &tracing::span::Id) {}
+    fn exit(&self, _: &tracing::span::Id) {}
+}
+
+struct Fields<'a>(&'a mut String);
+
+impl tracing::field::Visit for Fields<'_> {
+    fn record_debug(&mut self, field: &tracing::field::Field, value: &dyn std::fmt::Debug) {
+        self.0.push_str(&format!(" {}={value:?}", field.name()));
+    }
+}
+
+/// #2413: the same with no provider, or one without a revocation endpoint:
+/// nothing is sent, and each says so once in the log, never with the token.
+/// A refresh whose new token can't be written keeps it in memory (#1827) and
+/// revokes nothing.
+#[tokio::test]
+async fn a_sign_in_whose_write_fails_sends_nothing_without_an_endpoint() {
+    let server = FakeTokenEndpoint::start().await.expect("server");
+    let roots = [server.root_cert_der().to_vec()];
+    let mut no_endpoint = provider(&server);
+    no_endpoint.revocation_endpoint = None;
+    let secrets = PutFailsOnce {
+        inner: MemorySecretStore::new(),
+        fail_next: std::sync::atomic::AtomicBool::new(false),
+    };
+    let cache = TokenCache::new();
+    let first = sign_in(&server).await;
+    let second = sign_in(&server).await;
+    let kept = sign_in(&server).await;
+    cache.save(&secrets, DB, 11, &kept, 0).expect("save");
+    server.rotate_refresh_tokens();
+    let captured = std::sync::Arc::new(Captured::default());
+    // This thread's only: the test runs on one thread, and nothing here
+    // starts a revoking thread.
+    let logging = tracing::subscriber::set_default(Everything(captured.clone()));
+    tracing::callsite::rebuild_interest_cache();
+    for (account, tokens, p) in [(9, &first, None), (10, &second, Some(&no_endpoint))] {
+        secrets
+            .fail_next
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        assert_eq!(
+            cache
+                .save_signed_in(&secrets, DB, account, tokens, 0, T, p, &roots)
+                .await,
+            Err(OAuthError::StorageLocked)
+        );
+        assert_eq!(cache.cached(DB, account, 60), None, "nothing cached");
+    }
+    secrets
+        .fail_next
+        .store(true, std::sync::atomic::Ordering::SeqCst);
+    cache
+        .access_token(&secrets, DB, 11, &provider(&server), 10_000, &roots, T)
+        .await
+        .expect("refreshed, its new token kept in memory");
+    drop(logging);
+    assert_eq!(
+        stored(&secrets.inner, 11),
+        kept.refresh_token.clone(),
+        "the new one wasn't written"
+    );
+    assert!(server.revoked().is_empty(), "nothing sent");
+    let log = captured.0.lock().expect("lock").clone();
+    assert_eq!(
+        log.matches("dropped refresh token not revoked: no provider")
+            .count(),
+        1,
+        "{log}"
+    );
+    assert_eq!(
+        log.matches("dropped refresh token not revoked: no endpoint")
+            .count(),
+        1,
+        "{log}"
+    );
+    for tokens in [&first, &second, &kept] {
+        let refresh = tokens.refresh_token.as_deref().expect("refresh token");
+        assert!(!log.contains(refresh), "the log holds a refresh token");
+    }
+}
+
 /// #1827: the provider rotates R1 to R2 (and takes R1 back), but writing R2
 /// fails once. The access token is still kept, and the next refresh sends
 /// R2, not the dead R1, so the account isn't signed out; R2 (or what it
