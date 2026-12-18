@@ -11,7 +11,10 @@
 use mailcrane_core::compose::{
     prepare_reply_with_keys, ComposeDraft, ComposeSecurity, ReplyKind, Scheme,
 };
-use mailcrane_core::drafts::{open_draft, open_draft_with_keys, DraftError, OwnKeys, SmimeAccess};
+use mailcrane_core::drafts::{
+    compose_of_fields, fields_of_compose, open_draft, open_draft_with_keys, save_draft, DraftError,
+    OwnKeys, SmimeAccess,
+};
 use mailcrane_core::outbox::{
     edit_with_keys, enqueue_protected_with, undo_send, undo_send_with_keys, OutboxError,
 };
@@ -435,6 +438,61 @@ fn a_reply_to_an_smime_message_quotes_its_decrypted_text_and_stays_smime() {
     assert_eq!(reply.security.scheme, Scheme::Smime);
     assert!(reply.attachments.is_empty());
     assert_eq!(reply.forward_attachments_of, None);
+}
+
+/// #2443, rule 123: a reply draft made from an S/MIME message keeps `SecurityScheme::Smime`
+/// through save, get, enqueue, Undo send and outbox Edit.
+#[test]
+fn a_reply_draft_from_an_smime_message_stays_smime_through_save_undo_and_edit() {
+    let w = world();
+    let raw = w.sent(SMIME_BOTH);
+    let message = w.stored(FolderRole::Inbox, 1, &raw);
+    let mut reply =
+        prepare_reply_with_keys(&w.store, w.own_keys(), message, ReplyKind::Reply, "x", NOW)
+            .unwrap();
+    reply.to = vec![OSCAR.into()];
+    let saved = save_draft(&w.store, w.account, None, &fields_of_compose(reply), NOW).unwrap();
+    let fields = w.fields(saved);
+    assert_eq!(fields.security.scheme, SecurityScheme::Smime);
+    assert!(fields.security.encrypt);
+    let id = enqueue_protected_with(
+        &w.store,
+        &w.kw,
+        &w.keys,
+        &compose_of_fields(w.account, fields),
+        Some(saved),
+        NOW + 600,
+        NOW,
+    )
+    .unwrap();
+    let undone = undo_send_with_keys(&w.store, w.own_keys(), id, NOW)
+        .unwrap()
+        .expect("undone");
+    let fields = w.fields(undone);
+    assert_eq!(fields.security.scheme, SecurityScheme::Smime);
+    assert!(
+        fields.body.contains(&format!("> {CANARY}")),
+        "{}",
+        fields.body
+    );
+    let id = enqueue_protected_with(
+        &w.store,
+        &w.kw,
+        &w.keys,
+        &compose_of_fields(w.account, fields),
+        Some(undone),
+        NOW + 600,
+        NOW,
+    )
+    .unwrap();
+    let edited = w.fields(edit_with_keys(&w.store, w.own_keys(), id, NOW).unwrap());
+    assert_eq!(edited.security.scheme, SecurityScheme::Smime);
+    assert!(edited.security.encrypt);
+    assert!(
+        edited.body.contains(&format!("> {CANARY}")),
+        "{}",
+        edited.body
+    );
 }
 
 /// #2443, forward: it carries the decrypted file, never `smime.p7m`, and nothing is read back
