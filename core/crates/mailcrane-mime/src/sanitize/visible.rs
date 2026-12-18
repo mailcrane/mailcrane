@@ -3085,6 +3085,8 @@ mod tests {
             "none text",
             "text fixed",
             "white text left top",
+            "black text",
+            "text black fixed",
         ] {
             let style = format!("color:#fff;background-color:#000;background:{value}");
             if !visible(&[("span", &style)], "x").is_empty() {
