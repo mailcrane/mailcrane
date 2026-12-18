@@ -854,17 +854,31 @@ fn cid_prefix(opts: &SanitizeOptions) -> Option<String> {
 /// The lowercase scheme of a URL, or `None` for a relative URL. Whitespace and
 /// control characters are ignored, as browsers do (`java\tscript:`).
 fn scheme_of(url: &str) -> Option<String> {
+    split_scheme(url).map(|(scheme, _)| scheme)
+}
+
+/// What follows a URL's scheme and its colon, read as [`scheme_of`] reads
+/// the scheme (#2460): `c\tid:foo` gives `foo`. `None` for a relative URL.
+fn after_scheme(url: &str) -> Option<&str> {
+    split_scheme(url).map(|(_, rest)| rest)
+}
+
+/// A URL's lowercase scheme and the rest after its colon, the one reading
+/// of "the characters before the colon" (#2460): ASCII whitespace and
+/// control characters there are skipped, as browsers skip them.
+fn split_scheme(url: &str) -> Option<(String, &str)> {
     let mut scheme = String::new();
-    for c in url
-        .chars()
-        .filter(|c| !c.is_ascii_whitespace() && !c.is_control())
-    {
+    for (i, c) in url.char_indices() {
+        if c.is_ascii_whitespace() || c.is_control() {
+            continue;
+        }
         match c {
             ':' => {
                 return if scheme.is_empty() {
                     None
                 } else {
-                    Some(scheme)
+                    // `:` is one byte, so the rest starts on a char boundary.
+                    Some((scheme, url.get(i.saturating_add(1)..)?))
                 };
             }
             c if c.is_ascii_alphanumeric() || matches!(c, '+' | '-' | '.') => {
@@ -948,10 +962,18 @@ fn filter_attribute<'a>(
 /// Keeps only allow-listed, harmless declarations. On an `img`, the
 /// declarations that hide it are also kept so the second stage can see them
 /// (the image is then removed).
+///
+/// Split where a browser splits (#2459): never inside a quoted string, and a
+/// string left open runs to the end of the style, so its declaration goes and
+/// nothing after its quote is read as a declaration. A style with a comment or
+/// a block goes whole (fail safe).
 fn filter_style(style: &str, is_img: bool) -> String {
+    let Some(split) = hidden::split_declarations(style) else {
+        return String::new();
+    };
     let mut out: Vec<String> = Vec::new();
     let font_px = own_font_bound(style);
-    for declaration in style.split(';') {
+    for declaration in split.closed() {
         let Some((name, value)) = declaration.split_once(':') else {
             continue;
         };
@@ -1050,10 +1072,13 @@ fn attribute_out_of_reach(element: &str, attribute: &str, value: &str) -> bool {
 /// (#1123): [`policy::REACH_FONT_PX`], or a larger size its `font-size` or
 /// `font` sets (an `em` or `%` there at a parent of
 /// [`policy::REACH_FONT_PX`]), so `font-size:9000px;padding-left:2em` reads
-/// as 18,000 px. Every declaration counts, overridden ones too.
+/// as 18,000 px. Every declaration counts, overridden ones and one left open
+/// too, split as a browser splits (#2459).
 fn own_font_bound(style: &str) -> f32 {
-    style
-        .split(';')
+    hidden::split_declarations(style)
+        .map(|split| split.all)
+        .unwrap_or_default()
+        .into_iter()
         .filter_map(|d| d.split_once(':'))
         .map(|(name, value)| (name.trim().to_ascii_lowercase(), value))
         .filter(|(name, _)| name == "font-size" || name == "font")
@@ -1695,12 +1720,18 @@ fn size_or_visibility(attrs: &[(&str, &str)]) -> Option<TrackerKind> {
             // rules, not CSS's (#1100 review: `0.5&nbsp;` is 0.5px to a browser).
             "width" | "height" if tiny(&value) => return Some(TrackerKind::Tiny),
             "style" => {
+                // Split as a browser splits (#2459): a `;` inside a quoted string
+                // doesn't end a declaration, and one left open is dropped, as the
+                // CSS filter drops it. A style this can't read sets no size.
+                let declarations = hidden::split_declarations(&value)
+                    .map(|split| split.closed().to_vec())
+                    .unwrap_or_default();
                 // A `min-` holds it open only when it can really be larger than a tracker
                 // (#1114: `min-width:auto` doesn't, nor a negative one, #1109 review). Read once
                 // per style, not once per declaration: a long style stays linear (#1267).
                 let held = |axis: &str| {
                     let min = format!("min-{axis}");
-                    value.split(';').any(|d| {
+                    declarations.iter().any(|d| {
                         d.split_once(':').is_some_and(|(p, v)| {
                             p.trim().eq_ignore_ascii_case(&min)
                                 && holds_open(split_important(v.trim()).0, axis)
@@ -1708,7 +1739,7 @@ fn size_or_visibility(attrs: &[(&str, &str)]) -> Option<TrackerKind> {
                     })
                 };
                 let (held_width, held_height) = (held("width"), held("height"));
-                for declaration in value.split(';') {
+                for declaration in &declarations {
                     let Some((prop, val)) = declaration.split_once(':') else {
                         continue;
                     };
@@ -1808,10 +1839,10 @@ fn process_images(
     out
 }
 
-/// The content id inside a `cid:` URL, without `cid:` or angle brackets.
+/// The content id inside a `cid:` URL, without `cid:` or angle brackets. The
+/// scheme goes as [`scheme_of`] found it (#2460): `c\tid:foo` is `foo`.
 fn squash_cid(src: &str) -> String {
-    let trimmed = src.trim();
-    let rest = trimmed.get(4..).unwrap_or_default();
+    let rest = after_scheme(src).unwrap_or_default();
     let decoded = percent_decode(rest);
     decoded
         .trim()
@@ -1916,6 +1947,370 @@ mod tests {
 
     fn run(html: &str, allow: bool) -> SanitizedHtml {
         sanitize_html(&UnsanitisedHtml::new(html.to_owned()), &opts(allow))
+    }
+
+    /// The kept `style` of the first `<img>` in sanitised output, unescaped.
+    fn img_style(html: &str) -> Option<String> {
+        let at = html.find("<img")?;
+        let rest = html.get(at..)?;
+        let start = rest.find("style=\"")?.saturating_add(7);
+        let value = rest.get(start..)?;
+        let end = value.find('"')?;
+        Some(unescape(value.get(..end)?))
+    }
+
+    /// #2459: the issue's input. A browser reads the open `'` to the end of
+    /// the style, so only `width:1px;height:1px` apply: a 1×1 tracker. The
+    /// `min-` sizes after the quote are inside the string and hold nothing open.
+    #[test]
+    fn an_open_string_does_not_hide_a_tracker_size() {
+        for (label, style) in [
+            (
+                "'",
+                "width:1px;height:1px;font-family:'x;min-width:50px;min-height:50px",
+            ),
+            (
+                "&quot;",
+                "width:1px;height:1px;font-family:&quot;x;min-width:50px;min-height:50px",
+            ),
+            (
+                "&#39;",
+                "width:1px;height:1px;font-family:&#39;x;min-width:50px;min-height:50px",
+            ),
+            (
+                "upper case",
+                "WIDTH:1px;HEIGHT:1px;FONT-FAMILY:'x;MIN-WIDTH:50px;MIN-HEIGHT:50px",
+            ),
+            (
+                "after !important",
+                "width:1px;height:1px;color:red !important';min-width:50px;min-height:50px",
+            ),
+        ] {
+            let html = format!("<p>a</p><img src=\"https://example.com/p.gif\" style=\"{style}\">");
+            let out = run(&html, true);
+            assert_eq!(out.trackers_removed, 1, "{label}: {}", out.html);
+            assert!(!out.html.contains("<img"), "{label}: {}", out.html);
+            assert_eq!(
+                out.trackers.first().map(|h| h.kind.clone()),
+                Some(TrackerKind::Tiny),
+                "{label}"
+            );
+        }
+        // The kept style the second stage reads is the browser's view.
+        let kept = filter_style(
+            "width:1px;height:1px;font-family:'x;min-width:50px;min-height:50px",
+            true,
+        );
+        assert_eq!(kept, "width:1px;height:1px");
+        assert_eq!(
+            size_or_visibility(&[("style", kept.as_str())]),
+            Some(TrackerKind::Tiny)
+        );
+    }
+
+    /// #2459: an open string in the first declaration takes every one after
+    /// it: no size is left, so the image is judged by its other attributes.
+    #[test]
+    fn an_open_string_first_takes_every_declaration_after_it() {
+        assert_eq!(
+            filter_style("font-family:'x;width:1px;height:1px", true),
+            ""
+        );
+        assert_eq!(
+            filter_style("font-family:\"x;width:1px;height:1px", true),
+            ""
+        );
+        // In the middle, with `'` inside a `"` string that never closes.
+        assert_eq!(
+            filter_style("width:1px;font-family:\"a'b;height:1px", true),
+            "width:1px"
+        );
+        // A newline doesn't end it here: to the end, fewer declarations.
+        assert_eq!(
+            filter_style("color:red;font-family:'x\nheight:1px", true),
+            "color:red"
+        );
+        let out = run(
+            "<p>a</p><img src=\"https://example.com/p.gif\" style=\"font-family:'x;width:1px;height:1px\" width=\"600\" height=\"300\">",
+            true,
+        );
+        assert_eq!(out.trackers_removed, 0, "{}", out.html);
+        assert!(
+            out.html.contains("src=\"https://example.com/p.gif\""),
+            "{}",
+            out.html
+        );
+        assert_eq!(img_style(&out.html), None, "{}", out.html);
+    }
+
+    /// #2459: a balanced string is one declaration to a browser, `;` and all.
+    #[test]
+    fn a_semicolon_inside_a_string_never_splits() {
+        assert_eq!(
+            filter_style("font-family:\"a;b\";color:red", false),
+            "font-family:\"a;b\";color:red"
+        );
+        assert_eq!(
+            filter_style("font-family:'a;b';color:red", false),
+            "font-family:'a;b';color:red"
+        );
+        // The `min-width` inside the string holds nothing open.
+        for style in [
+            "font-family:'a;min-width:50px;min-height:50px';width:1px;height:1px",
+            "width:1px;height:1px;font-family:\"a;min-width:50px;min-height:50px\"",
+        ] {
+            let html = format!("<p>a</p><img src=\"https://example.com/p.gif\" style=\"{style}\">");
+            let out = run(&html, true);
+            assert_eq!(out.trackers_removed, 1, "{style}: {}", out.html);
+            assert!(!out.html.contains("<img"), "{style}: {}", out.html);
+            assert_eq!(
+                size_or_visibility(&[("style", style)]),
+                Some(TrackerKind::Tiny),
+                "{style}"
+            );
+        }
+        // A real `min-` beside the string still holds the image open.
+        let style = "font-family:'a;b';width:1px;height:1px;min-width:50px;min-height:50px";
+        assert_eq!(size_or_visibility(&[("style", style)]), None);
+    }
+
+    /// #2459: an escaped quote doesn't end a string in the splitter, and the
+    /// value's `\` is rejected anyway, so that declaration goes.
+    #[test]
+    fn an_escaped_quote_does_not_end_a_string() {
+        let split = hidden::split_declarations("font-family:'a\\';b';color:red");
+        let split = split.as_ref().map(|s| (s.all.clone(), s.open));
+        assert_eq!(
+            split,
+            Some((vec!["font-family:'a\\';b'", "color:red"], false))
+        );
+        assert_eq!(
+            filter_style("font-family:'a\\';b';color:red", false),
+            "color:red"
+        );
+    }
+
+    /// #2459: a comment or block can't be split safely, so the whole style
+    /// goes: an image with a tracker size there is kept without its style,
+    /// never with its size hidden.
+    #[test]
+    fn a_style_with_a_comment_or_block_goes_whole() {
+        for style in [
+            "width:1px;height:1px;color:red/*x*/",
+            "width:1px;height:1px;a{b}",
+        ] {
+            assert_eq!(filter_style(style, true), "", "{style}");
+            let html = format!("<p>a</p><img src=\"https://example.com/p.gif\" style=\"{style}\">");
+            let out = run(&html, true);
+            assert_eq!(img_style(&out.html), None, "{style}: {}", out.html);
+        }
+    }
+
+    /// #2459: hidden link text is judged by the browser's view. With the open
+    /// string the `color` isn't applied, and either way the host is in the
+    /// text the link check reads.
+    #[test]
+    fn link_text_after_an_open_string_is_read_as_shown() {
+        let out = run(
+            "<a href=\"https://evil.example.net/\"><span style=\"font-family:'x;color:#fff\">bank.example.com</span></a>",
+            true,
+        );
+        let link = out
+            .links
+            .first()
+            .map(|l| l.text.clone())
+            .unwrap_or_default();
+        assert_eq!(link, "bank.example.com", "{}", out.html);
+        // The balanced shape: white text stays white, so it's hidden text,
+        // and the full text still carries the host.
+        let out = run(
+            "<a href=\"https://evil.example.net/\"><span style=\"color:#fff;font-family:'a;color:#000;b'\">bank.example.com</span></a>",
+            true,
+        );
+        let link = out
+            .links
+            .first()
+            .map(|l| l.text.clone())
+            .unwrap_or_default();
+        assert_ne!(link, "bank.example.com", "{}", out.html);
+        assert!(link.contains("bank.example.com"), "{link}");
+    }
+
+    /// #2459: one pass per style, however many quotes or `;` it holds.
+    #[test]
+    fn a_long_style_is_split_once() {
+        let quotes = "'".repeat(100_000);
+        let split = hidden::split_declarations(&quotes);
+        assert_eq!(
+            split.as_ref().map(|s| (s.all.len(), s.open)),
+            Some((1, false))
+        );
+        let semis = ";".repeat(100_000);
+        let split = hidden::split_declarations(&semis);
+        assert_eq!(
+            split.as_ref().map(|s| (s.all.len(), s.open)),
+            Some((100_001, false))
+        );
+        let open = format!("width:1px;font-family:'{semis}");
+        let split = hidden::split_declarations(&open);
+        assert_eq!(
+            split.as_ref().map(|s| (s.all.len(), s.open)),
+            Some((2, true))
+        );
+        assert_eq!(filter_style(&open, true), "width:1px");
+        let html = format!(
+            "<p>a</p>{}",
+            format!("<img src=\"https://example.com/p.gif\" style=\"height:1px;{open}\">")
+                .repeat(50)
+        );
+        assert_eq!(run(&html, true).trackers_removed, 50);
+    }
+
+    proptest! {
+        /// #2459: the shared splitter agrees with a small independent CSS
+        /// tokeniser over quotes, `;`, `:`, `\` and letters.
+        #[test]
+        fn the_splitter_matches_a_css_tokeniser(style in "[\"';:\\\\ab]{0,40}") {
+            let mut want: Vec<String> = Vec::new();
+            let mut last = String::new();
+            let mut chars = style.chars();
+            let mut open = false;
+            while let Some(c) = chars.next() {
+                match c {
+                    ';' => want.push(std::mem::take(&mut last)),
+                    '\\' => {
+                        last.push(c);
+                        if let Some(n) = chars.next() {
+                            last.push(n);
+                        }
+                    }
+                    '\'' | '"' => {
+                        // A string token, to its matching quote or the end.
+                        last.push(c);
+                        open = true;
+                        while let Some(n) = chars.next() {
+                            last.push(n);
+                            if n == '\\' {
+                                if let Some(e) = chars.next() {
+                                    last.push(e);
+                                }
+                            } else if n == c {
+                                open = false;
+                                break;
+                            }
+                        }
+                        if open {
+                            break;
+                        }
+                    }
+                    _ => last.push(c),
+                }
+            }
+            want.push(last);
+            let got = hidden::split_declarations(&style).map(|s| {
+                (s.all.iter().map(|d| (*d).to_owned()).collect::<Vec<_>>(), s.open)
+            });
+            prop_assert_eq!(got, Some((want, open)));
+        }
+    }
+
+    /// #2460: the scheme goes as `scheme_of` found it, whatever whitespace or
+    /// control characters stand before the colon.
+    #[test]
+    fn a_cid_scheme_with_whitespace_maps_to_its_part() {
+        for src in [
+            "c&#9;id:foo",
+            "c&#10;id:foo",
+            "c&#13;id:foo",
+            "&#9;cid:foo",
+            " cid:foo",
+            "cid&#9;:foo",
+            "C&#9;ID:foo",
+        ] {
+            let out = run(&format!("<img src=\"{src}\">"), false);
+            assert!(
+                out.html.contains("src=\"mailcrane-cid://msg-1/foo\""),
+                "{src}: {}",
+                out.html
+            );
+        }
+        // Every character `scheme_of` skips, through the id reader directly
+        // (the HTML parser and ammonia's own URL check see some first).
+        for src in [
+            "c\tid:foo",
+            "c\nid:foo",
+            "c\rid:foo",
+            "c\x0cid:foo",
+            "c\x0bid:foo",
+            "ci\u{1}d:foo",
+            "ci\u{7f}d:foo",
+            "\tcid:foo",
+            " cid:foo",
+            "cid\t:foo",
+        ] {
+            assert_eq!(scheme_of(src).as_deref(), Some("cid"), "{src:?}");
+            assert_eq!(squash_cid(src), "foo", "{src:?}");
+        }
+    }
+
+    /// #2460: ids as before, and nothing mapped where there is no id or no
+    /// `cid` scheme.
+    #[test]
+    fn cid_ids_are_read_as_before() {
+        for (src, id) in [
+            ("cid:foo", "foo"),
+            ("CID:foo", "foo"),
+            ("cid:<foo@example.com>", "foo@example.com"),
+            ("cid:foo%40example.com", "foo@example.com"),
+            ("cid:fo\to", "foo"),
+            ("cid:\u{e9}", "\u{e9}"),
+            ("cid", ""),
+            ("cid:", ""),
+            ("cid:<>", ""),
+        ] {
+            assert_eq!(squash_cid(src), id, "{src:?}");
+        }
+        assert_eq!(scheme_of("c\u{3000}id:foo"), None);
+        assert_eq!(scheme_of("c\u{a0}id:foo"), None);
+        for src in [
+            "c\u{3000}id:foo",
+            "c\u{a0}id:foo",
+            "cid",
+            "cid:",
+            "cid:&lt;&gt;",
+        ] {
+            let out = run(&format!("<img src=\"{src}\" alt=\"a\">"), false);
+            assert!(!out.html.contains("src="), "{src:?}: {}", out.html);
+        }
+        let out = run("<img src=\"cid:fo&#9;o\">", false);
+        assert!(
+            out.html.contains("src=\"mailcrane-cid://msg-1/foo\""),
+            "{}",
+            out.html
+        );
+        let out = run("<img src=\"cid:&#233;\">", false);
+        assert!(
+            out.html.contains("src=\"mailcrane-cid://msg-1/"),
+            "{}",
+            out.html
+        );
+    }
+
+    /// #2460: a long run of tabs before the scheme is one pass.
+    #[test]
+    fn a_long_run_of_tabs_before_cid_is_one_pass() {
+        let src = format!("{}cid:foo", "\t".repeat(100_000));
+        assert_eq!(squash_cid(&src), "foo");
+        assert_eq!(after_scheme(&src), Some("foo"));
+        // Through the whole call, under the work budget (100,000 entities
+        // are over it and fall back to text, #1530).
+        let src = format!("c{}id:foo", "&#9;".repeat(1_000));
+        let out = run(&format!("<img src=\"{src}\">"), false);
+        assert!(
+            out.html.contains("src=\"mailcrane-cid://msg-1/foo\""),
+            "{}",
+            out.html
+        );
     }
 
     #[test]

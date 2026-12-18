@@ -118,13 +118,36 @@ fn css_trim(s: &str) -> &str {
     s.trim_matches(|c| matches!(c, ' ' | '\t' | '\n' | '\r' | '\x0c'))
 }
 
-/// The declarations of a style split on `;` outside quoted strings. `None`
-/// when it holds a comment or a block, which this doesn't read (fail safe).
-fn split_declarations(style: &str) -> Option<Vec<&str>> {
+/// A style's declarations, split where a browser splits them.
+pub(super) struct Declarations<'a> {
+    /// Every declaration, the one left open included.
+    pub(super) all: Vec<&'a str>,
+    /// Whether the last one ends inside a string that never closes: a
+    /// browser reads that string to the end of the style (CSS Syntax 3
+    /// §4.3.5), so every `;` after its quote is part of it (#2459). A newline
+    /// doesn't end it here: CSS makes that a bad string, and reading on to the
+    /// end gives fewer declarations, never more.
+    pub(super) open: bool,
+}
+
+impl<'a> Declarations<'a> {
+    /// The declarations without the one left open, which the CSS filter drops
+    /// (#2459).
+    pub(super) fn closed(&self) -> &[&'a str] {
+        let n = self.all.len().saturating_sub(usize::from(self.open));
+        self.all.get(..n).unwrap_or_default()
+    }
+}
+
+/// The declarations of a style split on `;` outside quoted strings, in one
+/// pass (the one splitter for every style reader, #2459). A backslash escapes
+/// the next character, in a string or out of one. `None` when it holds a
+/// comment or a block, which this doesn't read (fail safe).
+pub(super) fn split_declarations(style: &str) -> Option<Declarations<'_>> {
     if style.contains("/*") || style.contains('{') {
         return None;
     }
-    let mut out = Vec::new();
+    let mut all = Vec::new();
     let mut start = 0;
     let mut quote: Option<char> = None;
     let mut escaped = false;
@@ -138,14 +161,17 @@ fn split_declarations(style: &str) -> Option<Vec<&str>> {
             ('"' | '\'', None) => quote = Some(c),
             (q, Some(open)) if q == open => quote = None,
             (';', None) => {
-                out.push(style.get(start..i)?);
+                all.push(style.get(start..i)?);
                 start = i.saturating_add(1);
             }
             _ => {}
         }
     }
-    out.push(style.get(start..)?);
-    Some(out)
+    all.push(style.get(start..)?);
+    Some(Declarations {
+        all,
+        open: quote.is_some(),
+    })
 }
 
 /// The declarations of one inline style, the winning value per property:
@@ -154,7 +180,7 @@ fn split_declarations(style: &str) -> Option<Vec<&str>> {
 /// the style can't be read (fail safe).
 fn declarations(style: &str) -> Option<HashMap<String, (String, bool)>> {
     let mut out: HashMap<String, (String, bool)> = HashMap::new();
-    for declaration in split_declarations(style)? {
+    for declaration in split_declarations(style)?.all {
         let Some((name, value)) = declaration.split_once(':') else {
             continue;
         };
