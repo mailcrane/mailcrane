@@ -126,4 +126,6 @@
     <string name="receipt_failed">Couldn’t save your answer to the read receipt request. Try again.</string>
     <!-- #2270: link preview warning when the link's text couldn't be compared with where it goes (too many links, cut text, or an address too long to read). -->
     <string name="link_warning_text_not_checked">The text of this link could not be checked against where it goes. Make sure the site above is the one you expect.</string>
+    <!-- Opening a message the server answered without its content (#2478), as one with a damaged mail file does. -->
+    <string name="sync_error_no_body">The mail server didn’t send this message.</string>
 </resources>

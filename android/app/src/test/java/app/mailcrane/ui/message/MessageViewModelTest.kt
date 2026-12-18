@@ -704,6 +704,18 @@ class MessageViewModelTest {
         }
 
     @Test
+    fun a_message_the_server_sent_without_its_body_says_so_not_a_timeout() =
+        runTest {
+            // #2478: the server answered without the body; its own words, not the timeout's.
+            val core = FakeMessageCore(downloaded = false)
+            core.fetchFailure = SyncErrorKind.NO_BODY
+            val vm = messageViewModel(core)
+            assertEquals(MessageState.Failed(SyncErrorKind.NO_BODY), vm.state.value)
+            assertEquals(R.string.sync_error_no_body, errorText(SyncErrorKind.NO_BODY))
+            assertEquals(R.string.sync_error_timeout, errorText(SyncErrorKind.TIMEOUT))
+        }
+
+    @Test
     fun a_gone_message_asks_for_its_folder_to_be_refreshed_in_the_background() =
         runTest {
             // #1026: no sync on the open path; one background refresh of the folder (7) instead.

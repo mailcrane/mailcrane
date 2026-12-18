@@ -45,6 +45,11 @@ pub enum SyncErrorKind {
     /// The server refused to hand over this message's content (a JMAP `403`
     /// on its blob, RFC 8620 §6.2, #814).
     DownloadRefused,
+    /// The server answered for this message without its content (an IMAP
+    /// `BODY[] NIL`, or only part of it), as a server with a damaged mail
+    /// file does every time (#2478). Not a timeout: trying again gets the
+    /// same answer until the server is fixed.
+    NoBody,
     /// The folder's `UIDVALIDITY` changed; sync the folder again. For
     /// [`CoreEvent::ActionFailed`]: the folder was refreshed from the server
     /// (renumbered, or a JMAP server couldn't say what changed), so a change

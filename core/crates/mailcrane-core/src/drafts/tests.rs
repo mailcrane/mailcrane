@@ -2012,3 +2012,213 @@ fn an_smime_draft_copy_needs_the_smime_keys_and_another_clients_keeps_its_cms_at
     assert_eq!(files, [("smime.p7m", "application/pkcs7-mime")]);
     assert!(fields.attachments.iter().all(|a| !a.bytes.is_empty()));
 }
+
+/// A deleted draft whose lost APPEND left one copy on the server: its
+/// leftover is in the store, its copy's UID returned (#2478).
+async fn leftover_of_a_deleted_draft(imap: &FakeImap, store: &Store, account: AccountId) -> u32 {
+    let gone = save_draft(store, account, None, &fields("Deleted"), NOW).expect("saved");
+    upload_losing_the_append_ok(imap, store, account, NOW).await;
+    delete_draft(store, gone, NOW + 1).expect("deleted");
+    let copies = live_drafts(imap).await;
+    assert_eq!(copies.len(), 1, "the lost APPEND's copy");
+    assert_eq!(
+        store.draft_upload_leftovers(account).expect("read").len(),
+        1
+    );
+    copies[0].0
+}
+
+fn unread_passes(store: &Store, account: AccountId) -> Vec<u32> {
+    store
+        .draft_upload_leftovers(account)
+        .expect("read")
+        .iter()
+        .map(|l| l.unread_passes)
+        .collect()
+}
+
+fn deletes(commands: &[String]) -> Vec<&String> {
+    commands
+        .iter()
+        .filter(|c| c.as_str() == "UID STORE" || c.ends_with("EXPUNGE"))
+        .collect()
+}
+
+/// A leftover whose copy comes back unread on every pass (#2478): `BODY[]
+/// NIL`, or the FETCH refused. Passes 1 to 4 keep it and count; pass 5
+/// forgets it. The copy stays on the server, never flagged or expunged.
+/// The count is in the store: each pass opens it again, as a restarted
+/// app does.
+#[tokio::test]
+async fn a_leftover_unread_on_every_pass_is_forgotten_after_five() {
+    for refused in [false, true] {
+        let case = if refused {
+            "FETCH refused"
+        } else {
+            "BODY[] NIL"
+        };
+        let imap = fake(&[], true).await;
+        let dir = tempfile::tempdir().expect("dir");
+        let path = dir.path().join("m.db");
+        let store = Store::open(&path).expect("store");
+        let account = setup(&imap, &store).await;
+        let copy = leftover_of_a_deleted_draft(&imap, &store, account).await;
+        assert_eq!(
+            unread_passes(&store, account),
+            vec![0],
+            "{case}: starts at 0"
+        );
+        drop(store);
+        let server = if refused {
+            flaky(
+                &imap,
+                &[Fault::RefuseCommand {
+                    folder: None,
+                    text: "BODY.PEEK[]".into(),
+                }],
+            )
+            .await
+        } else {
+            imap.mailbox().set_nil_body("Drafts", copy, true).await;
+            fake_sharing(&imap, &[]).await
+        };
+
+        for pass in 1..=UNREAD_PASSES_MAX {
+            let store = Store::open(&path).expect("reopened");
+            let before = server.received_commands().await.len();
+            upload(&server, &store, account, LATER + i64::from(pass)).await;
+            let received = server.received_commands().await;
+            let this_pass = &received[before..];
+            assert_eq!(
+                this_pass
+                    .iter()
+                    .filter(|c| c.as_str() == "UID FETCH")
+                    .count(),
+                1,
+                "{case}, pass {pass}: one FETCH per candidate: {this_pass:?}"
+            );
+            if pass < UNREAD_PASSES_MAX {
+                assert_eq!(
+                    unread_passes(&store, account),
+                    vec![pass],
+                    "{case}, pass {pass}"
+                );
+            } else {
+                assert!(
+                    unread_passes(&store, account).is_empty(),
+                    "{case}: forgotten"
+                );
+            }
+        }
+        let received = server.received_commands().await;
+        assert!(deletes(&received).is_empty(), "{case}: {received:?}");
+        let live = live_drafts(&imap).await;
+        assert_eq!(live.len(), 1, "{case}: left on the server");
+        assert_eq!(live[0].0, copy, "{case}");
+
+        // Forgotten: the next pass doesn't look for it again.
+        let store = Store::open(&path).expect("reopened");
+        let before = server.received_commands().await.len();
+        upload(&server, &store, account, LATER * 2).await;
+        let received = server.received_commands().await;
+        assert!(
+            !received[before..]
+                .iter()
+                .any(|c| c == "UID FETCH" || c == "UID SEARCH"),
+            "{case}: {:?}",
+            &received[before..]
+        );
+    }
+}
+
+/// The server recovers on pass 3 (#2478): the copy is read, found ours and
+/// deleted, and the leftover goes; the count it had doesn't matter.
+#[tokio::test]
+async fn a_leftover_read_again_on_pass_three_is_deleted() {
+    let imap = fake(&[], true).await;
+    let store = Store::open_in_memory().expect("store");
+    let account = setup(&imap, &store).await;
+    let copy = leftover_of_a_deleted_draft(&imap, &store, account).await;
+    imap.mailbox().set_nil_body("Drafts", copy, true).await;
+    upload(&imap, &store, account, LATER).await;
+    upload(&imap, &store, account, LATER + 1).await;
+    assert_eq!(unread_passes(&store, account), vec![2]);
+
+    imap.mailbox().set_nil_body("Drafts", copy, false).await;
+    upload(&imap, &store, account, LATER + 2).await;
+    assert!(unread_passes(&store, account).is_empty());
+    assert!(live_drafts(&imap).await.is_empty(), "deleted: it was ours");
+}
+
+/// A search with no answer (#1924) is not an unread copy: it doesn't count
+/// toward the limit, and the leftover stays for as long as that lasts.
+#[tokio::test]
+async fn an_unanswered_search_does_not_count_toward_the_limit() {
+    let imap = fake(&[], true).await;
+    let store = Store::open_in_memory().expect("store");
+    let account = setup(&imap, &store).await;
+    let copy = leftover_of_a_deleted_draft(&imap, &store, account).await;
+    imap.mailbox().set_nil_body("Drafts", copy, true).await;
+    upload(&imap, &store, account, LATER).await;
+    assert_eq!(unread_passes(&store, account), vec![1]);
+
+    // An IMAP4rev2-only server must answer every SEARCH: none is no answer.
+    let silent = fake_sharing(&imap, &[Quirk::SearchWithoutAnswer, Quirk::Imap4Rev2Only]).await;
+    for pass in 0..(UNREAD_PASSES_MAX + 2) {
+        upload(&silent, &store, account, LATER + 1 + i64::from(pass)).await;
+    }
+    assert_eq!(unread_passes(&store, account), vec![1], "unchanged");
+    assert_eq!(live_drafts(&imap).await.len(), 1);
+}
+
+/// Two leftovers, one stuck and one fine (#2478): the fine one's copy is
+/// deleted and it goes on the first pass; the stuck one counts on its own.
+#[tokio::test]
+async fn a_stuck_leftover_does_not_hold_back_another() {
+    let imap = fake(&[], true).await;
+    let store = Store::open_in_memory().expect("store");
+    let account = setup(&imap, &store).await;
+    let stuck = leftover_of_a_deleted_draft(&imap, &store, account).await;
+    // Unread from now on, so the next pass, which leaves the second
+    // leftover, counts it once.
+    imap.mailbox().set_nil_body("Drafts", stuck, true).await;
+    let fine = save_draft(&store, account, None, &fields("Also deleted"), NOW + 2).expect("saved");
+    upload_losing_the_append_ok(&imap, &store, account, NOW + 2).await;
+    delete_draft(&store, fine, NOW + 3).expect("deleted");
+    assert_eq!(live_drafts(&imap).await.len(), 2);
+    assert_eq!(unread_passes(&store, account), vec![1, 0]);
+
+    upload(&imap, &store, account, LATER).await;
+    assert_eq!(unread_passes(&store, account), vec![2]);
+    let live = live_drafts(&imap).await;
+    assert_eq!(live.len(), 1, "{live:?}");
+    assert_eq!(live[0].0, stuck);
+}
+
+/// A leftover with two copies of ours, one the server answers without its
+/// body (#2478): the readable one is deleted on that pass, the other kept
+/// and counted.
+#[tokio::test]
+async fn copies_read_as_ours_are_deleted_before_the_count() {
+    let imap = fake(&[], true).await;
+    let store = Store::open_in_memory().expect("store");
+    let account = setup(&imap, &store).await;
+    let gone = save_draft(&store, account, None, &fields("Version one"), NOW).expect("saved");
+    upload_losing_the_append_ok(&imap, &store, account, NOW).await;
+    let first = live_drafts(&imap).await;
+    assert_eq!(first.len(), 1, "the first lost APPEND's copy");
+    let unread = first[0].0;
+    // Unread, it stays through the next try, whose APPEND's OK is lost too.
+    imap.mailbox().set_nil_body("Drafts", unread, true).await;
+    save_draft(&store, account, Some(gone), &fields("Version two"), NOW + 1).expect("saved");
+    upload_losing_the_append_ok(&imap, &store, account, LATER).await;
+    delete_draft(&store, gone, LATER + 1).expect("deleted");
+    let copies = live_drafts(&imap).await;
+    assert_eq!(copies.len(), 2, "both lost APPENDs' copies: {copies:?}");
+
+    upload(&imap, &store, account, LATER * 2).await;
+    assert_eq!(unread_passes(&store, account), vec![1]);
+    let live = live_drafts(&imap).await;
+    assert_eq!(live.len(), 1, "{live:?}");
+    assert_eq!(live[0].0, unread, "the unread one stays");
+}

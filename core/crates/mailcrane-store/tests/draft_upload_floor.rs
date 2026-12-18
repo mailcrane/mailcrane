@@ -12,7 +12,10 @@ type R = Result<(), Box<dyn std::error::Error>>;
 const NOW: i64 = 1_800_000_000;
 
 fn fixture() -> Result<(Store, AccountId, FolderId), Box<dyn std::error::Error>> {
-    let store = Store::open_in_memory()?;
+    fixture_in(Store::open_in_memory()?)
+}
+
+fn fixture_in(store: Store) -> Result<(Store, AccountId, FolderId), Box<dyn std::error::Error>> {
     let account = store.insert_account(&NewAccount {
         display_name: "Ann".into(),
         email: "ann@example.org".into(),
@@ -167,5 +170,43 @@ fn removing_the_account_leaves_nothing_behind() -> R {
 
     assert!(store.delete_account(account)?);
     assert!(store.draft_upload_leftovers(account)?.is_empty());
+    Ok(())
+}
+
+/// #2478: a leftover's unread passes start at 0, from the trigger and from
+/// `leave_draft_upload_leftovers` alike, count up one a call, and stay
+/// across a reopen of the file. A leftover already gone counts nothing.
+#[test]
+fn a_leftovers_unread_passes_count_up_and_are_kept() -> R {
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("m.db");
+    let (store, account, drafts) = fixture_in(Store::open(&path)?)?;
+    let deleted = store.create_draft(account, &fields("One"), "a@example.org", NOW)?;
+    store.set_draft_upload_floor(deleted, Some(&floor(drafts, 1)))?;
+    store.delete_draft(deleted)?;
+    let live = store.create_draft(account, &fields("Two"), "b@example.org", NOW)?;
+    store.set_draft_upload_floor(live, Some(&floor(drafts, 1)))?;
+    store.leave_draft_upload_leftovers(live)?;
+    let left = store.draft_upload_leftovers(account)?;
+    assert_eq!(
+        left.iter().map(|l| l.unread_passes).collect::<Vec<_>>(),
+        vec![0, 0]
+    );
+
+    assert_eq!(store.note_draft_upload_leftover_unread(left[0].id)?, 1);
+    assert_eq!(store.note_draft_upload_leftover_unread(left[0].id)?, 2);
+    drop(store);
+    let store = Store::open(&path)?;
+    let again = store.draft_upload_leftovers(account)?;
+    assert_eq!(
+        again.iter().map(|l| l.unread_passes).collect::<Vec<_>>(),
+        vec![2, 0],
+        "kept, and only that one's"
+    );
+    assert_eq!(store.note_draft_upload_leftover_unread(left[0].id)?, 3);
+
+    store.forget_draft_upload_leftover(left[0].id)?;
+    assert_eq!(store.note_draft_upload_leftover_unread(left[0].id)?, 0);
+    assert_eq!(store.draft_upload_leftovers(account)?.len(), 1);
     Ok(())
 }
