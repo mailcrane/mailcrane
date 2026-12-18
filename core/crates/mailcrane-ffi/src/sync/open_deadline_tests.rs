@@ -18,6 +18,7 @@ use super::*;
 use crate::secrets::SecretStoreLease;
 use mailcrane_store::{NewAccount, Security};
 use mailcrane_testkit::{FakeEmail, FakeImap, FakeJmap, Fault, Hold};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Instant;
 
 /// The open limit in these tests.
@@ -26,6 +27,13 @@ const LIMIT: Duration = Duration::from_secs(1);
 /// than the limit (#2449): forty times a 200 ms pause, so only a stall of
 /// the runner longer than 7.8 s, not 0.8 s, can pass for silence.
 const SLOW_LIMIT: Duration = Duration::from_secs(8);
+/// The pause before each chunk of an answer trickled under [`SLOW_LIMIT`]:
+/// a fortieth of it.
+const TRICKLE_EVERY: Duration = Duration::from_millis(200);
+/// How many bytes the fake server's answer to the `SELECT` of a synced
+/// two-message INBOX has (#2467): the `EXISTS`, `UIDVALIDITY`, `UIDNEXT`,
+/// `PERMANENTFLAGS` and `HIGHESTMODSEQ` lines and the tagged `OK`.
+const SELECT_ANSWER: usize = 172;
 /// The longest a call that honours the limit may take, however slow the
 /// runner: below the 30 s connect timeout and the 60 s command timeout an
 /// unbounded call runs into, above any slow-runner delay seen (14 s).
@@ -42,6 +50,27 @@ fn shorten(engine: &SyncEngine) {
         open_limit: LIMIT,
         ..PoolConfig::default()
     });
+}
+
+/// Gives `engine` the [`SLOW_LIMIT`], for a test whose server keeps
+/// talking with [`TRICKLE_EVERY`] pauses (#2449, #2467).
+fn lengthen(engine: &SyncEngine) {
+    engine.pool.set_config(PoolConfig {
+        open_limit: SLOW_LIMIT,
+        ..PoolConfig::default()
+    });
+}
+
+/// The first `SELECT`'s answer, [`SELECT_ANSWER`] bytes, in about 60
+/// chunks [`TRICKLE_EVERY`] apart: some 12 s, longer than [`SLOW_LIMIT`],
+/// never silent for more than a fortieth of it (#2467). The pauses are
+/// the fake server's, so a fast runner can't shorten them.
+fn select_trickling() -> Fault {
+    Fault::TrickleOnce {
+        text: "SELECT".into(),
+        chunk: SELECT_ANSWER.div_ceil(60),
+        every: TRICKLE_EVERY,
+    }
 }
 
 fn within_bound(took: Duration) {
@@ -423,8 +452,10 @@ fn open_gives_up_not_to_a_run_of_short_jobs() {
 
 #[test]
 fn open_gives_up_not_on_a_body_that_keeps_arriving() {
-    // Slow but steady: a chunk every fifth of the limit, three times the
-    // limit in all. Silence is what's limited, not time.
+    // Slow but steady: a chunk every fortieth of the limit, longer than the
+    // limit in all. Silence is what's limited, not time. The limit is
+    // [`SLOW_LIMIT`], so only a runner stall of 7.8 s, not 0.8 s, passes
+    // for silence (#2467).
     let runtime = runtime_for_fakes();
     let raw = format!(
         "Subject: Long\r\n\r\n{}\r\n",
@@ -442,18 +473,17 @@ fn open_gives_up_not_on_a_body_that_keeps_arriving() {
     let dir = tempfile::tempdir().expect("tempdir");
     let (_lease, engine, path, folder) = imap_engine(&dir, &imap);
     assert_eq!(engine.sync_folder(folder.0), Ok(1));
-    shorten(&engine);
+    lengthen(&engine);
     let account = account_of(&path, folder);
-    // About 1.2 kB in 15 chunks: at least 15 pauses of a fifth of the
-    // limit, three times the limit.
-    let chunk = raw.len() / 14;
+    // About 1.1 kB of body in chunks of a fiftieth of it, so more than 50
+    // pauses of [`TRICKLE_EVERY`] for the whole answer: over 10 s.
     let trickle = twin(
         &runtime,
         &imap,
         Fault::TrickleOnce {
             text: "UID FETCH".into(),
-            chunk,
-            every: LIMIT / 5,
+            chunk: raw.len() / 50,
+            every: TRICKLE_EVERY,
         },
     );
     move_account(&path, account, imap.addr().port(), trickle.addr().port());
@@ -463,8 +493,9 @@ fn open_gives_up_not_on_a_body_that_keeps_arriving() {
     let started = Instant::now();
     assert_eq!(engine.fetch_body(id), Ok(()));
     assert!(
-        started.elapsed() > LIMIT * 2,
-        "the body trickled for longer than the limit"
+        started.elapsed() > SLOW_LIMIT,
+        "the body trickled for longer than the limit: {:?}",
+        started.elapsed()
     );
     assert_eq!(body_of(&path, id).as_deref(), Some(raw.as_slice()));
 }
@@ -759,14 +790,19 @@ fn open_gives_up_not_while_the_open_before_it_is_still_downloading() {
     let list = ids(&path, folder);
     let before = engine.pool.holder_heard(account);
 
+    // Timed from before the first open starts, so the whole trickle falls
+    // inside and no stall of the runner before the second starts shortens
+    // it; read as soon as the second returns, before the first is joined,
+    // so a second that skipped the queue still fails it (#2471 review).
+    let started = Instant::now();
     let (first, second) = std::thread::scope(|scope| {
         let first = scope.spawn(|| engine.fetch_body(list[0]));
         // The first holds the connection and hears its server; the second
         // queues behind it.
         until_heard_by_the_pool(&engine, account, before);
-        let started = Instant::now();
         let second = engine.fetch_body(list[1]);
-        (first.join().expect("first"), (second, started.elapsed()))
+        let took = started.elapsed();
+        (first.join().expect("first"), (second, took))
     });
     assert_eq!(first, Ok(()));
     assert_eq!(second.0, Ok(()), "the second open, after {:?}", second.1);
@@ -855,16 +891,18 @@ fn open_gives_up_not_when_the_call_before_it_was_answered_late() {
     // server, which then answers: the open queued behind it counts from
     // that answer, so it still has the whole limit for its own first
     // reply, slow but steady, a chunk every two fifths of the limit
-    // (#2340 review).
+    // (#2340 review). The limit is [`SLOW_LIMIT`], so the margins under it
+    // are 1.6 s and 4.8 s, not 0.2 s and 0.6 s (#2467).
     let runtime = runtime_for_fakes();
     let s = synced(&runtime, 2);
+    lengthen(&s.engine);
     let trickle = twin(
         &runtime,
         &s.imap,
         Fault::TrickleOnce {
             text: "SELECT".into(),
             chunk: 64,
-            every: LIMIT * 2 / 5,
+            every: SLOW_LIMIT * 2 / 5,
         },
     );
     s.move_to(&trickle);
@@ -881,7 +919,7 @@ fn open_gives_up_not_when_the_call_before_it_was_answered_late() {
                 .run(s.account, login, Retry::Idempotent, &(), |session, ()| {
                     let _ = started_tx.send(());
                     Box::pin(async move {
-                        tokio::time::sleep(LIMIT * 4 / 5).await;
+                        tokio::time::sleep(SLOW_LIMIT * 4 / 5).await;
                         session.noop().await.map_err(CoreSyncError::from)
                     })
                 })
@@ -950,11 +988,46 @@ fn until_heard_by_the_pool(engine: &SyncEngine, account: AccountId, before: Opti
     }
 }
 
+/// Asserts that more than [`SLOW_LIMIT`] has passed since `started`, taken
+/// before the holder whose answer trickles was started: the holder can't
+/// let go before its trickle ends, so a runner stall at any point can't
+/// make this fail, only lengthen it (#2471 review). Call it as soon as the
+/// waiter returns, before joining the holder, or it proves nothing.
+fn waited_past_the_limit(started: Instant) {
+    let took = started.elapsed();
+    assert!(took > SLOW_LIMIT, "it waited past the limit: {took:?}");
+}
+
 /// Waits until `hold`'s server has met the held command.
 fn until_reached(runtime: &tokio::runtime::Runtime, hold: &Hold) {
     runtime
         .block_on(async { tokio::time::timeout(Duration::from_secs(30), hold.reached()).await })
         .expect("the server met the held command");
+}
+
+/// Counts the calls that announce themselves as waiting for `gate` from
+/// now on: a call announces just before it queues for the lock (#2467).
+fn count_announcements(gate: &super::prefetch::AccountGate) -> Arc<AtomicUsize> {
+    let count = Arc::new(AtomicUsize::new(0));
+    let counter = count.clone();
+    gate.set_on_announce(Some(Box::new(move || {
+        counter.fetch_add(1, Ordering::SeqCst);
+    })));
+    count
+}
+
+/// Waits until `count` has reached `n`, and then 100 ms more for the last
+/// call to queue. The announcement comes just before the call queues on
+/// the mutex, which shows no queue to a test, so this last step is still
+/// a sleep: only the call's own few steps (the lock order's check, no
+/// I/O) are left to it, not its thread's start, as before (#2467).
+fn until_announced(count: &AtomicUsize, n: usize) {
+    let until = Instant::now() + Duration::from_secs(60);
+    while count.load(Ordering::SeqCst) < n {
+        assert!(Instant::now() < until, "only {count:?} of {n} calls queued");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    std::thread::sleep(Duration::from_millis(100));
 }
 
 /// Holds `gate` on a thread of its own, showing no bytes, until the
@@ -1020,21 +1093,19 @@ fn search_gives_up_behind_a_sync_whose_server_went_silent() {
 #[test]
 fn search_waits_behind_a_sync_that_keeps_hearing_from_its_server() {
     // A long first sync on a healthy server: its SELECT's answer arrives a
-    // few bytes every fifth of the limit, for longer than the limit; the
-    // search waits it out and then runs.
+    // few bytes every fortieth of the limit, for longer than the limit; the
+    // search waits it out and then runs. The limit is [`SLOW_LIMIT`] and the
+    // search starts once the sync shows bytes, so a slow runner can't
+    // decide it (#2467).
     let runtime = runtime_for_fakes();
     let s = synced(&runtime, 2);
-    let trickle = twin(
-        &runtime,
-        &s.imap,
-        Fault::TrickleOnce {
-            text: "SELECT".into(),
-            chunk: 16,
-            every: LIMIT / 5,
-        },
-    );
+    lengthen(&s.engine);
+    let trickle = twin(&runtime, &s.imap, select_trickling());
     s.move_to(&trickle);
     let gate = s.engine.account_lock(s.account);
+    // Timed from before the sync starts, so the whole trickle falls inside
+    // and no stall of the runner before the search starts shortens it.
+    let started = Instant::now();
     let sync = {
         let engine = s.engine.clone();
         let folder = s.folder.0;
@@ -1044,7 +1115,8 @@ fn search_waits_behind_a_sync_that_keeps_hearing_from_its_server() {
 
     let (searched, took) = search_guarded(&s.engine, s.folder.0, "Message");
     assert_eq!(searched, Ok(()), "after {took:?}");
-    assert!(took > LIMIT * 3 / 2, "it waited past the limit: {took:?}");
+    // The only bound on time, a lower one: the scenario outlasted the limit.
+    waited_past_the_limit(started);
     assert!(sync.join().expect("sync").is_ok());
     assert!(errors(&s.listener).is_empty());
 }
@@ -1052,20 +1124,18 @@ fn search_waits_behind_a_sync_that_keeps_hearing_from_its_server() {
 #[test]
 fn search_waits_behind_a_pooled_job_that_keeps_hearing_from_its_server() {
     // A background download or a pooled job holds the lock and the
-    // account's pooled connection, whose bytes the pool shows.
+    // account's pooled connection, whose bytes the pool shows. As above:
+    // [`SLOW_LIMIT`], and the search starts once the pool shows the job
+    // hearing its server (#2467).
     let runtime = runtime_for_fakes();
     let s = synced(&runtime, 2);
-    let trickle = twin(
-        &runtime,
-        &s.imap,
-        Fault::TrickleOnce {
-            text: "SELECT".into(),
-            chunk: 16,
-            every: LIMIT / 5,
-        },
-    );
+    lengthen(&s.engine);
+    let trickle = twin(&runtime, &s.imap, select_trickling());
     s.move_to(&trickle);
     let gate = s.engine.account_lock(s.account);
+    let before = s.engine.pool.holder_heard(s.account);
+    // Timed from before the job starts, as above.
+    let started = Instant::now();
     let (started_tx, started_rx) = std::sync::mpsc::channel();
     let job = {
         let engine = s.engine.clone();
@@ -1087,10 +1157,12 @@ fn search_waits_behind_a_pooled_job_that_keeps_hearing_from_its_server() {
         .recv_timeout(Duration::from_secs(30))
         .expect("the pooled job holds the lock and the connection");
     assert!(!gate.is_free());
+    until_heard_by_the_pool(&s.engine, s.account, before);
 
     let (searched, took) = search_guarded(&s.engine, s.folder.0, "Message");
     assert_eq!(searched, Ok(()), "after {took:?}");
-    assert!(took > LIMIT * 3 / 2, "it waited past the limit: {took:?}");
+    // The only bound on time, a lower one: the scenario outlasted the limit.
+    waited_past_the_limit(started);
     assert!(job.join().expect("job").is_ok());
     assert!(errors(&s.listener).is_empty());
 }
@@ -1136,15 +1208,21 @@ fn search_gives_up_behind_two_holders_in_a_row_that_both_hear_nothing() {
     first_rx
         .recv_timeout(Duration::from_secs(30))
         .expect("the first holds it");
+    let announced = count_announcements(&gate);
     // The second queues for the lock before the search does.
     let (release_second, second_released) = std::sync::mpsc::channel();
     let (second_tx, second_rx) = std::sync::mpsc::channel();
     let second = hold_showing_zero(second_released, second_tx);
-    std::thread::sleep(Duration::from_millis(50));
-    let releaser = std::thread::spawn(move || {
-        std::thread::sleep(LIMIT / 2);
-        drop(release_first);
-    });
+    until_announced(&announced, 1);
+    // The first hands over half a limit after the search queued.
+    let releaser = {
+        let announced = announced.clone();
+        std::thread::spawn(move || {
+            until_announced(&announced, 2);
+            std::thread::sleep(LIMIT / 2);
+            drop(release_first);
+        })
+    };
 
     let (searched, took) = search_guarded(&s.engine, s.folder.0, "Message");
     assert_eq!(searched, timeout());
@@ -1165,12 +1243,16 @@ fn search_gives_up_for_each_of_two_queued_searches_from_its_own_start() {
     let s = synced(&runtime, 2);
     let gate = s.engine.account_lock(s.account);
     let (release, holder) = hold_without_a_count(&gate);
+    let announced = count_announcements(&gate);
 
     let first = {
         let engine = s.engine.clone();
         let folder = s.folder.0;
         std::thread::spawn(move || search_guarded(&engine, folder, "Message"))
     };
+    // The second starts half a limit after the first queued, not after
+    // its thread was spawned (#2467).
+    until_announced(&announced, 1);
     std::thread::sleep(LIMIT / 2);
     let (second, second_took) = search_guarded(&s.engine, s.folder.0, "Message");
     let (first, first_took) = first.join().expect("first");
@@ -1196,12 +1278,14 @@ fn sync_still_waits_for_the_lock_past_the_limit() {
     let s = synced(&runtime, 2);
     let gate = s.engine.account_lock(s.account);
     let (release, holder) = hold_without_a_count(&gate);
+    // Started before the releaser's sleep can be, so the sync's wait can't
+    // come out shorter than that sleep (#2467).
+    let started = Instant::now();
     let releaser = std::thread::spawn(move || {
         std::thread::sleep(LIMIT * 2);
         drop(release);
     });
 
-    let started = Instant::now();
     assert_eq!(s.engine.sync_folder(s.folder.0), Ok(0));
     assert!(started.elapsed() >= LIMIT * 2, "{:?}", started.elapsed());
     releaser.join().expect("releaser");
@@ -1215,6 +1299,10 @@ fn bounded_wait_keeps_its_place_ahead_of_a_waiter_queued_after_it() {
     // polled would lose the hand-over to a waiter queued after it.
     let gate = Arc::new(super::prefetch::AccountGate::default());
     let (release, holder) = hold_without_a_count(&gate);
+    // Each waiter starts once the one before it has announced itself, not
+    // after a fixed sleep from its spawn, which had to cover the bounded
+    // wait building its runtime (#2467); see [`until_announced`].
+    let announced = count_announcements(&gate);
     let order = Arc::new(Mutex::new(Vec::new()));
     let bounded = {
         let gate = gate.clone();
@@ -1228,7 +1316,7 @@ fn bounded_wait_keeps_its_place_ahead_of_a_waiter_queued_after_it() {
             std::thread::sleep(Duration::from_millis(50));
         })
     };
-    std::thread::sleep(Duration::from_millis(100));
+    until_announced(&announced, 1);
     let other = {
         let gate = gate.clone();
         let order = order.clone();
@@ -1237,7 +1325,7 @@ fn bounded_wait_keeps_its_place_ahead_of_a_waiter_queued_after_it() {
             order.lock().expect("order").push("other");
         })
     };
-    std::thread::sleep(Duration::from_millis(100));
+    until_announced(&announced, 2);
     drop(release);
     holder.join().expect("holder");
     bounded.join().expect("bounded");
@@ -1302,8 +1390,11 @@ fn jmap_search_gives_up_behind_a_sync_whose_server_went_silent() {
 
 #[test]
 fn jmap_search_waits_behind_a_holder_that_keeps_hearing_from_its_server() {
-    // The holder's count grows every tenth of the limit for three limits,
-    // as a JMAP sync's does while its answers arrive.
+    // The holder's count grows every fortieth of the limit for one and a
+    // half limits, as a JMAP sync's does while its answers arrive. The
+    // limit is [`SLOW_LIMIT`]: holder and search stall together with the
+    // test process, and only a stall of 7.8 s, not 0.9 s, passes for
+    // silence (#2467).
     let runtime = runtime_for_fakes();
     let server = runtime.block_on(async {
         FakeJmap::builder()
@@ -1329,9 +1420,11 @@ fn jmap_search_waits_behind_a_holder_that_keeps_hearing_from_its_server() {
         .expect("folders")
         .expect("an inbox");
     assert_eq!(engine.sync_folder(inbox), Ok(1));
-    shorten(&engine);
+    lengthen(&engine);
     listener.0.lock().expect("events").clear();
     let gate = engine.account_lock(account);
+    // Timed from before the holder starts, so all its 60 pauses fall inside.
+    let started = Instant::now();
     let (taken_tx, taken_rx) = std::sync::mpsc::channel();
     let holder = {
         let gate = gate.clone();
@@ -1340,8 +1433,8 @@ fn jmap_search_waits_behind_a_holder_that_keeps_hearing_from_its_server() {
             let heard = Arc::new(std::sync::atomic::AtomicU64::new(0));
             gate.show_heard(heard.clone());
             let _ = taken_tx.send(());
-            for _ in 0..30 {
-                std::thread::sleep(LIMIT / 10);
+            for _ in 0..60 {
+                std::thread::sleep(TRICKLE_EVERY);
                 heard.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             }
         })
@@ -1352,7 +1445,7 @@ fn jmap_search_waits_behind_a_holder_that_keeps_hearing_from_its_server() {
 
     let (searched, took) = search_guarded(&engine, inbox, "needle");
     assert_eq!(searched, Ok(()), "after {took:?}");
-    assert!(took > LIMIT * 2, "it waited past the limit: {took:?}");
+    waited_past_the_limit(started);
     holder.join().expect("holder");
     assert!(errors(&listener).is_empty());
 }
@@ -1375,6 +1468,7 @@ fn search_gives_up_behind_a_silent_holder_while_another_call_uses_the_pooled_con
     s.move_to(&trickle);
     let gate = s.engine.account_lock(s.account);
     let (release, holder) = hold_without_a_count(&gate);
+    let before = s.engine.pool.holder_heard(s.account);
     let (started_tx, started_rx) = std::sync::mpsc::channel();
     let other = {
         let engine = s.engine.clone();
@@ -1402,6 +1496,10 @@ fn search_gives_up_behind_a_silent_holder_while_another_call_uses_the_pooled_con
     started_rx
         .recv_timeout(Duration::from_secs(30))
         .expect("the other call has the pooled connection");
+    // The search starts while the other call hears its server, not after a
+    // stall of the runner let its trickle end. A stall only delays the
+    // give-up, so the limit stays [`LIMIT`] (#2467).
+    until_heard_by_the_pool(&s.engine, s.account, before);
 
     let (searched, took) = search_guarded(&s.engine, s.folder.0, "Message");
     assert_eq!(searched, timeout());
@@ -1469,22 +1567,27 @@ fn jmap_search_gives_up_behind_a_background_download_whose_server_went_silent() 
 
 #[test]
 fn search_waits_behind_a_search_still_receiving_its_answer() {
-    // The first search's SEARCH answer arrives a few bytes every fifth of
-    // the limit, for about twice the limit: the second, queued behind it
-    // for the write lock, counts those bytes and waits (#2363 review).
+    // The first search's SEARCH answer arrives a byte at a time, every
+    // twenty-fifth of the limit, for longer than the limit: the second,
+    // queued behind it for the write lock, counts those bytes and waits
+    // (#2363 review). The limit is [`SLOW_LIMIT`] and the second starts
+    // once the pool shows the first hearing its server (#2467).
     let runtime = runtime_for_fakes();
     let s = synced(&runtime, 2);
+    lengthen(&s.engine);
+    // `* SEARCH 1 2` and the tagged `OK`, over 40 bytes: some 13 s.
     let trickle = twin(
         &runtime,
         &s.imap,
         Fault::TrickleOnce {
             text: "SEARCH".into(),
-            chunk: 4,
-            every: LIMIT / 5,
+            chunk: 1,
+            every: SLOW_LIMIT / 25,
         },
     );
     s.move_to(&trickle);
     let gate = s.engine.account_lock(s.account);
+    let before = s.engine.pool.holder_heard(s.account);
     let first = {
         let engine = s.engine.clone();
         let folder = s.folder.0;
@@ -1498,11 +1601,12 @@ fn search_waits_behind_a_search_still_receiving_its_answer() {
         );
         std::thread::sleep(Duration::from_millis(5));
     }
+    until_heard_by_the_pool(&s.engine, s.account, before);
 
     let (second, took) = search_guarded(&s.engine, s.folder.0, "Message");
     let (first, first_took) = first.join().expect("first");
     assert_eq!(first, Ok(()), "the first, after {first_took:?}");
-    assert!(first_took > LIMIT * 3 / 2, "it trickled: {first_took:?}");
+    assert!(first_took > SLOW_LIMIT, "it trickled: {first_took:?}");
     assert_eq!(second, Ok(()), "the second, after {took:?}");
     assert!(errors(&s.listener).is_empty());
 }
@@ -1512,14 +1616,13 @@ fn search_gets_the_whole_limit_for_its_own_server_after_the_lock() {
     // The lock is handed over with little of the limit left; the search's
     // own server then takes longer than that to log it in, though well
     // within the limit. The hand-over isn't the server's silence: the
-    // search starts its limit again and succeeds (#2363 review).
+    // search starts its limit again and succeeds (#2363 review). The hand-
+    // over and the login's answer are timed from signals, with seconds of
+    // margin under [`SLOW_LIMIT`], not 0.57 s (#2467).
     let runtime = runtime_for_fakes();
     let s = synced(&runtime, 2);
-    let limit = LIMIT * 4;
-    s.engine.pool.set_config(PoolConfig {
-        open_limit: limit,
-        ..PoolConfig::default()
-    });
+    let limit = SLOW_LIMIT;
+    lengthen(&s.engine);
     let hold = Hold::new();
     let held = twin(
         &runtime,
@@ -1533,17 +1636,19 @@ fn search_gets_the_whole_limit_for_its_own_server_after_the_lock() {
     s.move_to(&held);
     let gate = s.engine.account_lock(s.account);
     let (release, holder) = hold_without_a_count(&gate);
-    // The login answers half the limit after it's sent (released anyway
-    // if it never is, so a failing search fails the asserts below).
+    // The login answers five eighths of the limit after it's sent: longer
+    // than what is left at the hand-over, 3 s within a whole limit
+    // (released anyway if it never is, so a failing search fails the
+    // asserts below).
     let answer = {
         let hold = hold.clone();
         std::thread::spawn(move || {
             let reached = runtime_for_fakes().block_on(async {
-                tokio::time::timeout(Duration::from_secs(10), hold.reached())
+                tokio::time::timeout(Duration::from_secs(30), hold.reached())
                     .await
                     .is_ok()
             });
-            std::thread::sleep(limit / 2);
+            std::thread::sleep(limit * 5 / 8);
             hold.release();
             reached
         })
@@ -1555,8 +1660,15 @@ fn search_gets_the_whole_limit_for_its_own_server_after_the_lock() {
         let folder = s.folder.0;
         std::thread::spawn(move || search_guarded(&engine, folder, "Message"))
     };
-    // Handed over with about a seventh of the limit left.
-    std::thread::sleep(limit * 6 / 7);
+    // Handed over half the limit after the search started waiting for the
+    // lock, so with at most half of it left: a stall of 4 s, not 0.57 s,
+    // would make it give up before.
+    let until = Instant::now() + Duration::from_secs(60);
+    while !gate.foreground_waiting() {
+        assert!(Instant::now() < until, "the search never queued");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    std::thread::sleep(limit / 2);
     drop(release);
     holder.join().expect("holder");
     let (searched, took) = search.join().expect("search");
