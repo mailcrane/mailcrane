@@ -9,7 +9,8 @@ import app.mailcrane.settings.OpeningRow
 import app.mailcrane.settings.SettingsScreenId
 
 /**
- * Advanced (#774): background download, the row that opens Push wake-ups (#1282), and Debug tools in debug builds
+ * Advanced (#774): background download, the row that opens Push wake-ups (#1282), the one that opens the S/MIME
+ * certificates behind the crypto flag (#669), and Debug tools in debug builds
  * only (the section hides itself in release). No Storage row yet: nothing reports the store's size cheaply.
  */
 @Composable
@@ -26,6 +27,16 @@ internal fun AdvancedScreen(
             onClick = { onOpen(SettingsScreenId.PushWakeUps) },
             modifier = Modifier.testTag("group-${SettingsScreenId.PushWakeUps.name}"),
         )
+        if (sections.smimeCertificates != null) {
+            Highlightable(listOf("smime_certificates")) {
+                OpeningRow(
+                    title = stringResource(SettingsScreenId.SmimeCertificates.title),
+                    summary = stringResource(R.string.smime_certificates_row_summary),
+                    onClick = { onOpen(SettingsScreenId.SmimeCertificates) },
+                    modifier = Modifier.testTag("group-${SettingsScreenId.SmimeCertificates.name}"),
+                )
+            }
+        }
         sections.debugTools()
     }
 }

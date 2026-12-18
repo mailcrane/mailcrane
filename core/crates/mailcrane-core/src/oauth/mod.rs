@@ -16,12 +16,14 @@ pub mod pkce;
 mod provider;
 pub mod providers;
 mod reply;
+mod revoking;
 mod tokens;
 
 pub use flow::{
     begin, complete, redirect_state, refresh, revoke, AuthRequest, PendingAuth, Tokens,
 };
 pub use provider::OAuthProvider;
+pub use revoking::{revocations_settled, revocations_under_way, Revoking};
 pub use tokens::{AccessToken, AfterSave, TokenCache};
 
 /// The process-wide access-token cache (memory only), shared by sync,

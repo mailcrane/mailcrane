@@ -239,6 +239,16 @@ if ($info.isDraft) { Exit-Refused 'it is a draft.' }
 # ci-ok into main, the site's build into website.
 $ciName = if ($website) { 'build' } else { 'ci-ok' }
 $ciOk = @($info.statusCheckRollup | Where-Object { $_.name -eq $ciName })
+# A run started by `gh workflow run ci.yml --ref <branch>` (rule 76) is a check run on the commit but not in the
+# PR's rollup (#2441). Only when the rollup has no ci-ok at all is the head's ci-ok check runs read: a rollup ci-ok
+# decides alone, so a red or cancelled pull_request run is never overridden by a newer dispatched one (a dispatched
+# run skips ci.yml's pull_request-only gates: changelog fragment, rule 123, fixture, migration clash). A failed read
+# refuses (exit 1), never passes. The site's build runs on push and is in the rollup: no extra call for it.
+if (-not $website -and $ciOk.Count -eq 0) {
+    $headRuns = Read-HeadCiRuns $Repo $head $ciName
+    if ($null -eq $headRuns) { Exit-Error "$ciName's check runs on the head couldn't be read." }
+    $ciOk = @($headRuns)
+}
 if ($ciOk.Count -eq 0) { Exit-Refused "$ciName on the head is missing, not success." }
 # Only the newest run decides (#968): #943's head had a cancelled run's failure from 14:07 and the
 # finished run's success from 14:23. Any run still going is pending, never a finished run's result.
@@ -253,6 +263,8 @@ if ($ciState -ne 'SUCCESS') {
     }
     Exit-Refused $why
 }
+# (A dispatched run's other jobs aren't in the rollup, but ci-ok needs every job and fails on any failure, so they
+# aren't checked twice, #2441.)
 # No other check failed on the head either (#890): a green ci-ok once let #850 through with zizmor and
 # fast-fail red. Per check (workflow and name), only its newest run counts, so a job re-run green clears
 # its earlier failure. Not counted: qa-gate (pending until QA, #823), Auto-queue's queue job (#871) and

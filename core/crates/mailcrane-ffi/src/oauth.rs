@@ -21,6 +21,10 @@ const PENDING_FOR: Duration = Duration::from_secs(10 * 60);
 /// A finished sign-in not attached to an account is forgotten after this long.
 const FINISHED_FOR: Duration = Duration::from_secs(10 * 60);
 const TIMEOUT: Duration = Duration::from_secs(30);
+/// How long a sign-in waits for revocations at its provider still under way
+/// before it trades its code (#2413 review): longer than one takes
+/// (`OAUTH_TIMEOUT` for a dropped token, `REVOKE_LIMIT` for a removal's).
+const REVOKES_SETTLE_FOR: Duration = Duration::from_secs(30);
 
 /// A provider's OAuth settings, as the apps get them from the core's
 /// provider list (M3-02, M3-03).
@@ -116,9 +120,44 @@ impl TryFrom<OAuthProviderConfig> for OAuthProvider {
 struct Sessions {
     /// state → started sign-in
     pending: HashMap<String, (PendingAuth, Instant)>,
-    /// sign-in id → tokens waiting for an account
-    finished: HashMap<String, (Tokens, Instant)>,
+    /// sign-in id → tokens waiting for an account, and the token endpoint
+    /// that issued them (#2413 review)
+    finished: HashMap<String, (Tokens, Instant, String)>,
+    /// token endpoint → sign-ins trading their code there, out of `pending`
+    /// and not yet in `finished` (#2413 review): see [`Trading`].
+    trading: HashMap<String, usize>,
     next: u64,
+}
+
+/// A sign-in counted as trading its code at a token endpoint, from before
+/// it waits for revocations there until its tokens are in `finished` or it
+/// has failed (#2413 review): a failed add's revoke in that window would
+/// end the grant it is getting. Dropped on every path out, which undoes
+/// the count; never while `sessions()` is held by the same thread.
+struct Trading {
+    server: String,
+}
+
+impl Trading {
+    /// Counts a sign-in at `server`, in `s` (already locked).
+    fn start(s: &mut Sessions, server: String) -> Self {
+        let count = s.trading.entry(server.clone()).or_default();
+        *count = count.saturating_add(1);
+        Self { server }
+    }
+}
+
+impl Drop for Trading {
+    fn drop(&mut self) {
+        let mut s = sessions();
+        let last = s.trading.get_mut(&self.server).is_some_and(|count| {
+            *count = count.saturating_sub(1);
+            *count == 0
+        });
+        if last {
+            s.trading.remove(&self.server);
+        }
+    }
 }
 
 fn sessions() -> MutexGuard<'static, Sessions> {
@@ -131,7 +170,7 @@ fn sessions() -> MutexGuard<'static, Sessions> {
     s.pending
         .retain(|_, (_, at)| now.duration_since(*at) < PENDING_FOR);
     s.finished
-        .retain(|_, (_, at)| now.duration_since(*at) < FINISHED_FOR);
+        .retain(|_, (_, at, _)| now.duration_since(*at) < FINISHED_FOR);
     s
 }
 
@@ -178,17 +217,37 @@ pub(crate) async fn complete_with(
         // Wipes the decoded code it walks past (#2239 review).
         let state = mailcrane_core::oauth::redirect_state(&redirect_url)
             .ok_or(OAuthFailure::StateMismatch)?;
-        // Taken out, so a replayed redirect finds nothing.
-        let pending = sessions()
-            .pending
-            .remove(&state)
-            .map(|(p, _)| p)
-            .ok_or(OAuthFailure::NoSuchSignIn)?;
+        // Taken out, so a replayed redirect finds nothing, and counted as
+        // trading its code under the same lock, so the shared-grant guard
+        // sees it at every moment until it is in `finished`.
+        let (pending, _trading) = {
+            let mut s = sessions();
+            let pending = s
+                .pending
+                .remove(&state)
+                .map(|(p, _)| p)
+                .ok_or(OAuthFailure::NoSuchSignIn)?;
+            let server = pending.provider.token_endpoint.as_str().to_owned();
+            let trading = Trading::start(&mut s, server);
+            (pending, trading)
+        };
+        // Google ends the whole grant when any of its refresh tokens is
+        // revoked (#2413 review): a revoke at this provider still under
+        // way (a failed add's, a removal's) would end the token this
+        // trade gets if it landed after it. So the code is traded once
+        // they have landed or given up.
+        if !core::revocations_settled(&pending.provider, REVOKES_SETTLE_FOR).await {
+            tracing::info!("a revocation is still under way; signing in all the same");
+        }
         let tokens = core::complete(&pending, &redirect_url, &extra_roots, TIMEOUT).await?;
+        let server = pending.provider.token_endpoint.as_str().to_owned();
         let mut s = sessions();
         s.next = s.next.wrapping_add(1);
         let id = format!("signin-{}", s.next);
-        s.finished.insert(id.clone(), (tokens, Instant::now()));
+        s.finished
+            .insert(id.clone(), (tokens, Instant::now(), server));
+        // Let go before `_trading` drops, which takes the lock again.
+        drop(s);
         Ok(id)
     })
     .await
@@ -204,7 +263,10 @@ pub(crate) async fn complete_with(
 /// one (#1826). For an account whose removal finished meanwhile, the new
 /// refresh token is revoked at the provider stored for it, `provider_id`,
 /// as `how` finds it (#2393): never the app's provider settings, which have
-/// no revocation endpoint (#1508). Not waited for.
+/// no revocation endpoint (#1508). Not waited for. Nothing is revoked while
+/// `stored_in_use` says another stored account may use the grant, or while
+/// another sign-in at the same provider is under way ([`sign_in_waiting`], #2413
+/// review, #2425): see [`TokenCache::save_signed_in`].
 pub(crate) async fn attach_with(
     secrets: &dyn mailcrane_core::secrets::SecretStore,
     scope: &str,
@@ -212,12 +274,14 @@ pub(crate) async fn attach_with(
     account_id: i64,
     provider_id: &str,
     how: &crate::account::Revocation,
+    stored_in_use: &(dyn Fn() -> bool + Sync),
 ) -> Result<(), OAuthFailure> {
-    let (tokens, finished) = sessions()
+    let (tokens, finished, server) = sessions()
         .finished
         .remove(sign_in_id)
         .ok_or(OAuthFailure::NoSuchSignIn)?;
     let provider = (how.provider)(provider_id);
+    let in_use = || sign_ins_waiting_at(&server) || stored_in_use();
     let saved = token_cache()
         .save_signed_in(
             secrets,
@@ -228,6 +292,7 @@ pub(crate) async fn attach_with(
             mailcrane_core::account::stored::OAUTH_TIMEOUT,
             provider.as_ref(),
             &how.extra_roots,
+            &in_use,
         )
         .await;
     if let Err(core::OAuthError::Network) = saved {
@@ -235,10 +300,28 @@ pub(crate) async fn attach_with(
         // again, rather than done again in the browser.
         sessions()
             .finished
-            .insert(sign_in_id.to_owned(), (tokens, finished));
+            .insert(sign_in_id.to_owned(), (tokens, finished, server));
     }
     saved?;
     Ok(())
+}
+
+/// Whether a sign-in at `provider` is under way (#2413 review): started and
+/// not yet back from the browser (the user may already have approved it),
+/// trading its code, or finished and waiting for its account. It may be the
+/// same user's, holding the same grant.
+pub(crate) fn sign_in_waiting(provider: &mailcrane_core::oauth::OAuthProvider) -> bool {
+    sign_ins_waiting_at(provider.token_endpoint.as_str())
+}
+
+/// [`sign_in_waiting`] for the token endpoint `server`.
+fn sign_ins_waiting_at(server: &str) -> bool {
+    let s = sessions();
+    s.trading.contains_key(server)
+        || s.finished.values().any(|(_, _, from)| from == server)
+        || s.pending
+            .values()
+            .any(|(p, _)| p.provider.token_endpoint.as_str() == server)
 }
 
 /// Whether a finished sign-in brought a refresh token: without one, an
@@ -247,7 +330,7 @@ pub(crate) fn finished_has_refresh_token(sign_in_id: &str) -> bool {
     sessions()
         .finished
         .get(sign_in_id)
-        .is_some_and(|(tokens, _)| tokens.refresh_token.is_some())
+        .is_some_and(|(tokens, _, _)| tokens.refresh_token.is_some())
 }
 
 /// The access token of a finished sign-in, still waiting for an account.
@@ -257,7 +340,7 @@ pub(crate) fn finished_access_token(sign_in_id: &str) -> Option<zeroize::Zeroizi
     sessions()
         .finished
         .get(sign_in_id)
-        .map(|(tokens, _)| zeroize::Zeroizing::new(tokens.access_token.clone()))
+        .map(|(tokens, _, _)| zeroize::Zeroizing::new(tokens.access_token.clone()))
 }
 
 /// The Google provider's settings (M3-02), for `oauth_begin`.
@@ -342,7 +425,7 @@ mod tests {
 
         let secrets = MemorySecretStore::new();
         let how = crate::account::Revocation::default();
-        attach_with(&secrets, "file:test.db", &id, 42, "google", &how)
+        attach_with(&secrets, "file:test.db", &id, 42, "google", &how, &|| false)
             .await
             .expect("attach");
         assert_eq!(
@@ -350,7 +433,7 @@ mod tests {
             vec![SecretKey::oauth_refresh_token(42).as_str().to_owned()]
         );
         assert_eq!(
-            attach_with(&secrets, "file:test.db", &id, 42, "google", &how).await,
+            attach_with(&secrets, "file:test.db", &id, 42, "google", &how, &|| false).await,
             Err(OAuthFailure::NoSuchSignIn)
         );
     }

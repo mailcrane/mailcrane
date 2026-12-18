@@ -455,6 +455,20 @@ fn message_bytes(store: &Store, draft: &Draft, now: i64) -> Result<Vec<u8>, Chan
         request_read_receipt: f.request_read_receipt,
         report: None,
     };
+    if f.security.encrypt && f.security.scheme == mailcrane_store::SecurityScheme::Smime {
+        return crate::smime::encrypt_to_self(store, draft.account_id, &message, now).map_err(
+            |e| {
+                use crate::smime::SmimeProtectError as S;
+                match e {
+                    S::Store(e) => store_error(e),
+                    // Tried again with the backoff, so a certificate added later uploads it.
+                    S::NoOwnCertificate => ChangeError::Refused { transient: true },
+                    // Too large or unbuildable: it waits for a change.
+                    _ => ChangeError::Refused { transient: false },
+                }
+            },
+        );
+    }
     if f.security.encrypt {
         return crate::pgp::encrypt_to_self(store, draft.account_id, &message, now).map_err(|e| {
             match e {

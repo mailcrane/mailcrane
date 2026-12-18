@@ -236,14 +236,20 @@ impl TokenCache {
     /// and then delete the one this sign-in saved. `timeout` is the
     /// refresh's: it makes at most two requests of that long.
     ///
-    /// For an account whose removal finished meanwhile, the new refresh
-    /// token is dropped and revoked at `provider` (#2393), as
+    /// For an account whose removal finished meanwhile, or when the new
+    /// refresh token can't be written (#2413), it is dropped and revoked at
+    /// `provider` (#2393), as
     /// [`TokenCache::access_token`] revokes a rotated one (#1881): on a
     /// thread of its own within `timeout`, after the cache lock is let go,
     /// never waited for and never changing the result. No provider, or one
     /// without a revocation endpoint, revokes nothing; nor does a sign-in
     /// without a refresh token (Google may leave it out on a repeat): its
-    /// access token, never stored, lapses within the hour.
+    /// access token, never stored, lapses within the hour. Nor is it revoked
+    /// while `in_use` says another account or sign-in may use the same grant
+    /// (#2413 review, #2425): Google ends the whole grant for any of its
+    /// refresh tokens, so the revoke would sign that one out too. It is then
+    /// dropped live. `in_use` is asked only for a token to revoke, after
+    /// the cache lock is let go.
     #[allow(clippy::too_many_arguments)]
     pub async fn save_signed_in(
         &self,
@@ -255,6 +261,7 @@ impl TokenCache {
         timeout: Duration,
         provider: Option<&OAuthProvider>,
         extra_roots: &[Vec<u8>],
+        in_use: &(dyn Fn() -> bool + Sync),
     ) -> Result<AccessToken, OAuthError> {
         let key = (scope.to_owned(), account);
         let waited = timeout.saturating_mul(3);
@@ -265,7 +272,20 @@ impl TokenCache {
         if let Some(dropped) = kept.dropped {
             match provider {
                 Some(provider) => {
-                    revoke_dropped(account, provider, dropped, extra_roots, timeout);
+                    // Counted as under way before `in_use` is asked, and
+                    // until `revoke_dropped` has counted its own (#2413
+                    // review): a sign-in that starts after the check waits
+                    // for the revoke instead of trading its code meanwhile.
+                    let checking = super::Revoking::start(provider);
+                    if in_use() {
+                        tracing::info!(
+                            account,
+                            "dropped refresh token not revoked: grant may be in use"
+                        );
+                    } else {
+                        revoke_dropped(account, provider, dropped, extra_roots, timeout);
+                    }
+                    drop(checking);
                 }
                 None => tracing::info!(account, "dropped refresh token not revoked: no provider"),
             }
@@ -282,7 +302,8 @@ impl TokenCache {
     /// so a new refresh token that can't be written is kept in memory
     /// instead (#1827), with the access token: the provider may already
     /// have taken back the one it replaced. A sign-in's fails instead, and
-    /// the user can sign in again.
+    /// the user can sign in again; its token is dropped for the caller to
+    /// revoke (#2413).
     fn keep(
         &self,
         secrets: &dyn SecretStore,
@@ -307,10 +328,13 @@ impl TokenCache {
                     );
                     unsaved = Some(zeroize::Zeroizing::new(refresh.clone()));
                 }
+                // A sign-in's: nobody keeps it, so it is dropped for the
+                // caller to revoke (#2413), or the provider's grant stays
+                // live with no account to use it.
                 Err(e) => {
                     return Kept {
                         result: Err(storage_error(e)),
-                        dropped: None,
+                        dropped: Some(zeroize::Zeroizing::new(refresh.clone())),
                     }
                 }
             }
@@ -949,14 +973,16 @@ struct Kept {
     /// The access token kept, or why nothing was.
     result: Result<AccessToken, OAuthError>,
     /// A new refresh token dropped because the account's removal finished
-    /// while it was asked for (#1881, #2393): still live at the provider, and
-    /// nobody else knows it. While a removal is still pending, the token is
+    /// while it was asked for (#1881, #2393), or a sign-in's that couldn't be
+    /// written (#2413): still live at the provider, and nobody else knows
+    /// it. While a removal is still pending, a token that was written is
     /// kept in memory for the removal instead.
     dropped: Option<zeroize::Zeroizing<String>>,
 }
 
 /// Revokes `token`, the refresh token a refresh (#1881) or a sign-in (#2393)
-/// got for an account whose removal finished meanwhile, on a thread of its own within `timeout`
+/// got for an account whose removal finished meanwhile, or a sign-in's that
+/// couldn't be written (#2413), on a thread of its own within `timeout`
 /// (RFC 7009 §2.1), as the removal revokes the stored one: the caller
 /// doesn't wait, and a refresh that outlived its caller (#1816) still
 /// revokes it. Only for a provider that publishes an endpoint. Best effort:
@@ -973,12 +999,16 @@ fn revoke_dropped(
         tracing::info!(account, "dropped refresh token not revoked: no endpoint");
         return;
     }
+    // Under way until the thread ends: a new sign-in at this provider waits
+    // for it (#2413 review).
+    let revoking = super::Revoking::start(provider);
     let provider = provider.clone();
     let extra_roots = extra_roots.to_vec();
     let started = std::thread::Builder::new()
         .name("mailcrane-revoke".into())
         .stack_size(REFRESH_STACK_SIZE)
         .spawn(move || {
+            let _revoking = revoking;
             let Ok(runtime) = tokio::runtime::Builder::new_current_thread()
                 .enable_all()
                 .build()

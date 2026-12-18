@@ -39,6 +39,11 @@ if ($args[0] -eq 'api' -and "$($args[1])" -match '/commits/[0-9a-f]+/statuses') 
     '[' + ($list -join ',') + ']'
     exit 0
 }
+# The REST file list (#2436), as the jq prints it: FAKE_PR_FILES lines, or a failed read.
+if ($args[0] -eq 'api' -and $args[1] -eq '--paginate' -and "$($args[2])" -match '/pulls/\d+/files') {
+    if ($env:FAKE_PR_FILES_FAIL) { exit 1 }
+    $env:FAKE_PR_FILES; exit 0
+}
 $count = Join-Path $env:FAKE_DIR 'views.txt'
 if ($args[0] -eq 'pr' -and $args[1] -eq 'view') {
     $n = if (Test-Path $count) { [int](Get-Content $count) } else { 0 }
@@ -48,6 +53,7 @@ if ($args[0] -eq 'pr' -and $args[1] -eq 'view') {
     $labels = if ($env:FAKE_LABELS) { $env:FAKE_LABELS } else { '[]' }
     # The PR's files (asked only by -Fail): FAKE_FILES, an android/ file by default; FAKE_NO_FILES leaves them out.
     $files = if ($env:FAKE_NO_FILES) { '' } elseif ($env:FAKE_FILES) { ',"files":' + $env:FAKE_FILES } else { ',"files":[{"path":"android/app/src/main/Reader.kt"}]' }
+    if ($env:FAKE_CHANGED) { $files += ',"changedFiles":' + $env:FAKE_CHANGED }
     if ($env:FAKE_NO_LABELS) { '{"state":"' + $env:FAKE_STATE + '","headRefOid":"' + $h + '"' + $files + '}' }
     else { '{"state":"' + $env:FAKE_STATE + '","headRefOid":"' + $h + '","labels":' + $labels + $files + '}' }
     exit 0
@@ -68,7 +74,11 @@ exit 0
 
 function Invoke-QaPass([string[]] $Arguments, [string] $Head = $old, [string] $Head2 = '', [string] $State = 'OPEN',
         [string] $Cleared = 'fleet-bot', [string] $Labels = '', [switch] $NoLabels, [string] $QaPassed = '',
-        [string] $User = 'fleet-bot', [string] $Files = '', [switch] $NoFiles, [string] $MergeAccount = '') {
+        [string] $User = 'fleet-bot', [string] $Files = '', [switch] $NoFiles, [string] $MergeAccount = '',
+        [string] $Changed = '', [string] $PrFiles = '', [switch] $PrFilesFail) {
+    $env:FAKE_CHANGED = $Changed
+    $env:FAKE_PR_FILES = $PrFiles
+    $env:FAKE_PR_FILES_FAIL = $(if ($PrFilesFail) { '1' } else { '' })
     $env:FAKE_QA_PASSED = $QaPassed
     $env:FAKE_FILES = $Files
     $env:FAKE_NO_FILES = $(if ($NoFiles) { '1' } else { '' })
@@ -226,6 +236,22 @@ $r = Invoke-QaPass @('-Pr', '7', '-Sha', 'aaaaaaa', '-Fail', '-Reason', 'x') -No
 Check ($r.Code -eq 2 -and -not $r.Calls) "-Fail refuses when the PR's files couldn't be read (exit $($r.Code)): $($r.Out)"
 $r = Invoke-QaPass @('-Pr', '7', '-Sha', 'aaaaaaa', '-Level', 'verified') -Files '[{"path":"scripts/fleet/x.ps1"}]'
 Check ($r.Code -eq 0) "a pass doesn't need android/ files (exit $($r.Code)): $($r.Out)"
+
+# #2436: gh lists at most 100 files, so a long PR's full list is read from the REST API before -Fail judges android/.
+$first100 = '[' + ((1..100 | ForEach-Object { '{"path":"core/f' + $_ + '.rs"}' }) -join ',') + ']'
+$full120 = (@(1..109 | ForEach-Object { "core/f$_.rs`tmodified" }) + @("android/app/src/main/x.kt`tadded") + @(111..120 | ForEach-Object { "core/f$_.rs`tmodified" })) -join "`n"
+$none120 = (1..120 | ForEach-Object { "core/f$_.rs`tmodified" }) -join "`n"
+$r = Invoke-QaPass @('-Pr', '7', '-Sha', 'aaaaaaa', '-Fail', '-Reason', 'x') -Files $first100 -Changed 120 -PrFiles $full120
+Check ($r.Code -eq 0 -and $r.Calls -match 'mailbot-qa/findings') "-Fail accepts a 120-file PR whose android/ file is at position 110 (exit $($r.Code)): $($r.Out)"
+$r = Invoke-QaPass @('-Pr', '7', '-Sha', 'aaaaaaa', '-Fail', '-Reason', 'x') -Files $first100 -Changed 120 -PrFiles $none120
+Check ($r.Code -eq 2 -and -not $r.Calls -and $r.Out -match 'touches no android/') "-Fail still refuses a 120-file PR with no android/ file once the full list is read (exit $($r.Code)): $($r.Out)"
+$r = Invoke-QaPass @('-Pr', '7', '-Sha', 'aaaaaaa', '-Fail', '-Reason', 'x') -Files $first100 -Changed 120 -PrFilesFail
+Check ($r.Code -eq 0 -and $r.Calls -match 'mailbot-qa/findings' -and $r.Out -match 'cut short') "-Fail accepts, with a note, when the full list can't be read (exit $($r.Code)): $($r.Out)"
+$renamed = ((1..119 | ForEach-Object { "core/f$_.rs`tmodified" }) + @("core/x.kt`trenamed`tandroid/app/src/main/x.kt")) -join "`n"
+$r = Invoke-QaPass @('-Pr', '7', '-Sha', 'aaaaaaa', '-Fail', '-Reason', 'x') -Files $first100 -Changed 120 -PrFiles $renamed
+Check ($r.Code -eq 0 -and $r.Calls -match 'mailbot-qa/findings') "a file renamed out of android/ counts as touching it (exit $($r.Code)): $($r.Out)"
+$r = Invoke-QaPass @('-Pr', '7', '-Sha', 'aaaaaaa', '-Fail', '-Reason', 'x') -Files '[{"path":"scripts/fleet/x.ps1"}]' -Changed 1 -PrFilesFail
+Check ($r.Code -eq 2 -and -not $r.Calls) "a PR of 100 files or fewer makes no REST read and is refused as before (exit $($r.Code)): $($r.Out)"
 
 Remove-Item -Recurse -Force $dir -ErrorAction SilentlyContinue
 if ($savedFleetAccount) { $env:MERGE_FLEET_ACCOUNT = $savedFleetAccount } else { Remove-Item Env:MERGE_FLEET_ACCOUNT -ErrorAction SilentlyContinue }

@@ -693,9 +693,11 @@ internal fun MessageBodyContent(
     }
     when (val body = message.body) {
         is MessageBody.Plain -> {
-            PlainBody(body.text, onOpenLink)
+            // Text only (#667): an unauthenticated S/MIME body gets no links, so altered content can't plant one.
+            val links = message.crypto?.textOnly != true
+            PlainBody(body.text, onOpenLink, links = links)
             QuotedPart(body.quoted, quoteShown, { onToggleQuote(message.id) }) {
-                PlainBody(it, onOpenLink, MESSAGE_QUOTED_PLAIN)
+                PlainBody(it, onOpenLink, MESSAGE_QUOTED_PLAIN, links)
             }
         }
         is MessageBody.Html -> {
@@ -1131,12 +1133,17 @@ private fun PlainBody(
     text: String,
     onOpenLink: (Uri) -> Unit,
     tag: String = "message-plain",
+    links: Boolean = true,
 ) {
     val linkColor = MaterialTheme.colorScheme.primary
     val annotated =
-        remember(text, linkColor) {
-            linkify(text, TextLinkStyles(SpanStyle(color = linkColor, textDecoration = TextDecoration.Underline))) {
-                onOpenLink(Uri.parse(it))
+        remember(text, linkColor, links) {
+            if (!links) {
+                AnnotatedString(text)
+            } else {
+                linkify(text, TextLinkStyles(SpanStyle(color = linkColor, textDecoration = TextDecoration.Underline))) {
+                    onOpenLink(Uri.parse(it))
+                }
             }
         }
     SelectionContainer {

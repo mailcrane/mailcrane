@@ -27,6 +27,11 @@ if ($args[0] -eq 'pr' -and $args[1] -eq 'view') { $env:FAKE_PR; exit 0 }
 if ($args[0] -eq 'api' -and $args[1] -eq 'user') { 'fleet-account'; exit 0 }
 if ($args[0] -eq 'issue' -and $args[1] -eq 'list' -and $all -match 'release-window') { if ($env:FAKE_WINDOW -eq 'fail') { exit 1 }; if ($env:FAKE_WINDOW -eq 'noisy') { "A new release of gh is available`n0"; exit 0 }; if ($env:FAKE_WINDOW) { $env:FAKE_WINDOW } else { '0' }; exit 0 }
 if ($args[0] -eq 'api' -and $args[1] -match '^repos/.+/actions/runs/4242/jobs') { $env:FAKE_JOBS; exit 0 }
+if ($args[0] -eq 'api' -and $args[1] -eq '--paginate' -and $args[2] -match '^repos/.+/commits/.+/check-runs\?check_name=') {
+    Add-Content -LiteralPath (Join-Path $env:FAKE_DIR 'checkruns.txt') -Value $args[2]
+    if ($env:FAKE_CHECKRUNS_FAIL) { exit 1 }
+    $env:FAKE_CHECKRUNS; exit 0
+}
 if ($args[0] -eq 'api' -and $args[1] -match '^repos/.+/commits/.+/statuses') { $env:FAKE_STATUSES; exit 0 }
 if ($args[0] -eq 'api' -and $args[1] -match '^repos/.+/issues/(\d+)$') {
     if ($Matches[1] -eq '99') { '{"state":"open"}' } elseif ($Matches[1] -eq '97') { '{"state":"closed","pull_request":{"merged_at":null}}' } else { '{"state":"closed"}' }
@@ -89,7 +94,7 @@ function Test-Merge([string] $What, [string] $Pr, [int] $Code, [string] $Expect,
     $env:FAKE_PR = $Pr
     $env:FAKE_THREADS = $Threads
     $env:FAKE_STATE = $State
-    Remove-Item -LiteralPath (Join-Path $dir 'merged.txt'), (Join-Path $dir 'comment.txt') -ErrorAction SilentlyContinue
+    Remove-Item -LiteralPath (Join-Path $dir 'merged.txt'), (Join-Path $dir 'comment.txt'), (Join-Path $dir 'checkruns.txt') -ErrorAction SilentlyContinue
     if ($Extra -notcontains '-ReviewedHead') { $Extra = @('-ReviewedHead', 'abcdef1') + $Extra }
     $out = (& powershell -NoProfile -File $merge -Pr 7 @Extra) -join "`n"
     $script:lastOut = $out
@@ -298,7 +303,7 @@ try {
     # #2435: a 116-file PR with no android/ file passes without QA once the full list is read; a file moved out of android/ doesn't.
     $env:FAKE_PR_FILES = (@(1..116 | ForEach-Object { "core/f$_.rs" })) -join "`n"
     Test-Merge '116 files, none under android/, full read' (New-Pr -Files $first100 -ChangedFiles 116) 0 'passes every check \(dry run' -Extra @('-DryRun')
-    $env:FAKE_PR_FILES = (@(1..115 | ForEach-Object { "core/f$_.rs" }) + @("core/x.kt`tandroid/app/src/main/x.kt")) -join "`n"
+    $env:FAKE_PR_FILES = (@(1..115 | ForEach-Object { "core/f$_.rs" }) + @("core/x.kt`trenamed`tandroid/app/src/main/x.kt")) -join "`n"
     Test-Merge '116 files, one moved out of android/' (New-Pr -Files $first100 -ChangedFiles 116) 2 'it changes 1 file\(s\) under android/ and QA hasn''t passed'
     Remove-Item Env:FAKE_PR_FILES
     # #1866: a negated sentence is no dependency.
@@ -342,6 +347,58 @@ try {
     Test-Merge 'ci-ok running, and an older success finishing later' (New-Pr -CiRuns @(
             @{ name = 'ci-ok'; status = 'IN_PROGRESS'; conclusion = ''; startedAt = '2026-11-29T14:10:00Z'; completedAt = '0001-01-01T00:00:00Z' },
             @{ name = 'ci-ok'; status = 'COMPLETED'; conclusion = 'SUCCESS'; startedAt = '2026-11-29T13:50:00Z'; completedAt = '2026-11-29T14:30:00Z' })) 2 'ci-ok on the head is running, not success'
+    # #2441: a run dispatched with `gh workflow run ci.yml --ref <branch>` (rule 76) is a check run on the commit but
+    # not in the PR's rollup; merge.ps1 reads the head's check runs too and the newest of both decides. The fake
+    # answers the check-runs call with one JSON line per run, as the jq filter prints them.
+    $headSha = 'abcdef1234567890abcdef1234567890abcdef12'
+    function New-HeadRun([string] $Conclusion, [string] $Status = 'completed', [string] $Done = '2026-12-18T05:26:56Z', [string] $Sha = $headSha, [string] $Slug = 'github-actions', [string] $Started = '2026-12-18T05:10:00Z') {
+        (@{ name = 'ci-ok'; status = $Status; conclusion = $(if ($Conclusion) { $Conclusion } else { $null }); started_at = $Started; completed_at = $(if ($Done) { $Done } else { $null })
+            details_url = 'https://github.com/mailcrane/mailcrane/actions/runs/4242/job/9'; head_sha = $Sha; slug = $Slug } | ConvertTo-Json -Compress)
+    }
+    $noCi = @(@{ name = 'lint'; conclusion = 'SUCCESS' })
+    $rollupCancelled = @{ name = 'ci-ok'; status = 'COMPLETED'; conclusion = 'CANCELLED'; startedAt = '2026-12-18T04:50:00Z'; completedAt = '2026-12-18T04:56:00Z'; detailsUrl = 'https://github.com/mailcrane/mailcrane/actions/runs/4100/job/1' }
+    $env:FAKE_CHECKRUNS = New-HeadRun 'success'
+    Test-Merge 'dispatched green ci-ok, none in the rollup' (New-Pr -CiRuns $noCi) 0 'passes every check \(dry run' -Extra @('-DryRun')
+    if (-not (Test-Path -LiteralPath (Join-Path $dir 'checkruns.txt'))) { Write-Host 'FAIL: no check-runs read was made' -ForegroundColor Red; $failed++ }
+    $env:FAKE_CHECKRUNS = New-HeadRun 'failure'
+    $env:FAKE_JOBS = '{"jobs":[{"name":"test","steps":[{"name":"Run the core tests","conclusion":"failure"}]}]}'
+    Test-Merge 'dispatched red ci-ok' (New-Pr -CiRuns $noCi) 2 'ci-ok on the head is failure, not success\. First failed step: test > Run the core tests\.'
+    $env:FAKE_JOBS = ''
+    $env:FAKE_CHECKRUNS = New-HeadRun '' 'in_progress' ''
+    Test-Merge 'dispatched ci-ok still running' (New-Pr -CiRuns $noCi) 2 'ci-ok on the head is running, not success'
+    $env:FAKE_CHECKRUNS = New-HeadRun 'success'
+    # The rollup's ci-ok decides alone (review of #2445): a dispatched run skips ci.yml's pull_request-only gates, so it
+    # never overrides a red or cancelled pull_request run, and isn't even read.
+    Test-Merge 'rollup cancelled, newer dispatched green: still refused' (New-Pr -CiRuns @($rollupCancelled)) 2 'ci-ok on the head is cancelled, not success'
+    if (Test-Path -LiteralPath (Join-Path $dir 'checkruns.txt')) { Write-Host 'FAIL: a rollup with a ci-ok still read the head runs' -ForegroundColor Red; $failed++ }
+    $rollupRed = @{ name = 'ci-ok'; status = 'COMPLETED'; conclusion = 'FAILURE'; startedAt = '2026-12-18T04:50:00Z'; completedAt = '2026-12-18T04:56:00Z'; detailsUrl = 'https://github.com/mailcrane/mailcrane/actions/runs/4100/job/1' }
+    Test-Merge 'rollup red, newer dispatched green: still refused' (New-Pr -CiRuns @($rollupRed)) 2 'ci-ok on the head is failure, not success'
+    $env:FAKE_CHECKRUNS = New-HeadRun 'success' 'completed' '2026-12-18T04:00:00Z' $headSha 'github-actions' '2026-12-18T03:40:00Z'
+    Test-Merge 'older dispatched green, newer rollup red' (New-Pr -CiRuns @($rollupCancelled)) 2 'ci-ok on the head is cancelled, not success'
+    $env:FAKE_CHECKRUNS = ''
+    Test-Merge 'no ci-ok in either source' (New-Pr -CiRuns $noCi) 2 'ci-ok on the head is missing, not success'
+    $env:FAKE_CHECKRUNS = 'not json at all'
+    Test-Merge 'check runs that are not JSON' (New-Pr -CiRuns $noCi) 1 "ci-ok's check runs on the head couldn't be read"
+    $env:FAKE_CHECKRUNS = ''
+    $env:FAKE_CHECKRUNS_FAIL = '1'
+    Test-Merge 'the check-runs read fails' (New-Pr -CiRuns $noCi) 1 "ci-ok's check runs on the head couldn't be read"
+    $env:FAKE_CHECKRUNS_FAIL = ''
+    # Another commit's run, or another app's, is ignored.
+    $env:FAKE_CHECKRUNS = New-HeadRun 'success' 'completed' '2026-12-18T05:26:56Z' ('f' * 40)
+    Test-Merge 'dispatched green on another head_sha' (New-Pr -CiRuns $noCi) 2 'ci-ok on the head is missing'
+    $env:FAKE_CHECKRUNS = New-HeadRun 'success' 'completed' '2026-12-18T05:26:56Z' $headSha 'some-app'
+    Test-Merge 'dispatched green from another app' (New-Pr -CiRuns $noCi) 2 'ci-ok on the head is missing'
+    # A rollup ci-ok already green: no read at all, even when the read would fail.
+    $env:FAKE_CHECKRUNS_FAIL = '1'
+    Test-Merge 'rollup green: no check-runs read' (New-Pr) 0 'passes every check \(dry run' -Extra @('-DryRun')
+    if (Test-Path -LiteralPath (Join-Path $dir 'checkruns.txt')) { Write-Host 'FAIL: a green rollup read the head runs' -ForegroundColor Red; $failed++ }
+    $env:FAKE_CHECKRUNS_FAIL = ''
+    # The site's build check: no check-runs call, even with the read set to fail.
+    $env:FAKE_CHECKRUNS_FAIL = '1'
+    Test-Merge 'website: no check-runs read' (New-Pr -Base 'website' -Checks 'build' -Files @('website/index.html')) 0 'passes every check \(dry run' -Extra @('-DryRun')
+    if (Test-Path -LiteralPath (Join-Path $dir 'checkruns.txt')) { Write-Host 'FAIL: a website PR read check runs' -ForegroundColor Red; $failed++ }
+    $env:FAKE_CHECKRUNS_FAIL = ''
+    $env:FAKE_CHECKRUNS = ''
     # #890: any other failed check refuses, even with ci-ok green (#850: zizmor red, ci-ok green).
     $zizmorRed = @{ name = 'zizmor'; workflowName = 'Security'; conclusion = 'FAILURE'; startedAt = '2026-11-29T09:00:00Z'
         detailsUrl = 'https://github.com/mailcrane/mailcrane/actions/runs/4242/job/2' }

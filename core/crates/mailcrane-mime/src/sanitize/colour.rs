@@ -30,6 +30,19 @@ impl Rgba {
     pub(super) const VISITED_TEXT: Self = Self::opaque(0x55, 0x1a, 0x8b);
     /// ActiveText, Chromium's light default (#2408): a link being pressed.
     pub(super) const ACTIVE_TEXT: Self = Self::opaque(0xff, 0, 0);
+    /// The dark palette the WebView resolves colours from before it darkens
+    /// the page (#2419, measured in #2439 on WebView 113.0.5672.136): Canvas,
+    /// and what a white background is drawn in once darkened.
+    pub(super) const DARK_CANVAS: Self = Self::opaque(0x12, 0x12, 0x12);
+    /// Field in the dark palette.
+    const DARK_FIELD: Self = Self::opaque(0x3b, 0x3b, 0x3b);
+    /// The link colour in the dark palette: `-webkit-link` and a plain
+    /// link, unvisited (measured).
+    pub(super) const DARK_LINK_TEXT: Self = Self::opaque(0x9e, 0x9e, 0xff);
+    /// Visited, Chromium's dark default (a probe can't visit a link).
+    pub(super) const DARK_VISITED_TEXT: Self = Self::opaque(0xd0, 0xad, 0xf0);
+    /// `-webkit-activelink` in the dark palette (measured).
+    const DARK_ACTIVE_TEXT: Self = Self::opaque(0xff, 0x9e, 0x9e);
 
     /// Practically not drawn.
     pub(super) fn is_transparent(self) -> bool {
@@ -41,6 +54,106 @@ impl Rgba {
     pub(super) fn looks_like(self, other: Self) -> bool {
         (self.r - other.r).abs() + (self.g - other.g).abs() + (self.b - other.b).abs() <= 24.0
     }
+
+    /// What the WebView may draw it as with "Dark message bodies" on
+    /// (#2419): two candidates, the same twice when the measurement is sure.
+    /// Algorithmic darkening inverts the lightness of dark text and of light
+    /// backgrounds, each by its own rule, and keeps the rest. Measured in
+    /// #2439 (API 34, WebView 113.0.5672.136): text up to brightness 128 is
+    /// inverted and from 160 kept; a background up to 200 is kept and from
+    /// 224 inverted. Between them either may be drawn. The inversion is
+    /// CIELAB lightness `110 - L`, hue kept, within 24 of every measured
+    /// colour; a near-white background is also measured at #121212 (white:
+    /// the formula gives #1b1b1b), so that is the other candidate there.
+    pub(super) fn darkened(self, role: Role) -> [Self; 2] {
+        let brightness = (299.0 * self.r + 587.0 * self.g + 114.0 * self.b) / 1000.0;
+        let (lightness, inverted) = self.inverted();
+        let inverted = match role {
+            Role::Background if lightness > 97.5 => [inverted, Self::DARK_CANVAS],
+            _ => [inverted, inverted],
+        }
+        .map(|c| Self { a: self.a, ..c });
+        let (inverted_to, kept_from) = match role {
+            Role::Text => (128.0, 160.0),
+            Role::Background => (224.0, 200.0),
+        };
+        let invert = match role {
+            Role::Text => brightness <= inverted_to,
+            Role::Background => brightness >= inverted_to,
+        };
+        let keep = match role {
+            Role::Text => brightness >= kept_from,
+            Role::Background => brightness <= kept_from,
+        };
+        match (invert, keep) {
+            (true, _) => inverted,
+            (_, true) => [self, self],
+            _ => [self, inverted[0]],
+        }
+    }
+
+    /// Its CIELAB lightness, and the colour with that lightness inverted
+    /// (`110 - L`, within 0–100) and its hue kept, sRGB and D65.
+    fn inverted(self) -> (f32, Self) {
+        const WHITE: [f32; 3] = [0.950_47, 1.0, 1.088_83];
+        let lin = |c: f32| {
+            let c = c / 255.0;
+            if c <= 0.040_45 {
+                c / 12.92
+            } else {
+                ((c + 0.055) / 1.055).powf(2.4)
+            }
+        };
+        let f = |t: f32| {
+            if t > 216.0 / 24389.0 {
+                t.cbrt()
+            } else {
+                (24389.0 / 27.0 * t + 16.0) / 116.0
+            }
+        };
+        let f_inv = |t: f32| {
+            if t * t * t > 216.0 / 24389.0 {
+                t * t * t
+            } else {
+                (116.0 * t - 16.0) / (24389.0 / 27.0)
+            }
+        };
+        let gamma = |c: f32| {
+            let c = c.clamp(0.0, 1.0);
+            let c = if c <= 0.003_130_8 {
+                12.92 * c
+            } else {
+                1.055 * c.powf(1.0 / 2.4) - 0.055
+            };
+            (c * 255.0).round().clamp(0.0, 255.0)
+        };
+        let [r, g, b] = [self.r, self.g, self.b].map(lin);
+        let x = f((0.4124 * r + 0.3576 * g + 0.1805 * b) / WHITE[0]);
+        let y = f(0.2126 * r + 0.7152 * g + 0.0722 * b);
+        let z = f((0.0193 * r + 0.1192 * g + 0.9505 * b) / WHITE[2]);
+        let lightness = 116.0 * y - 16.0;
+        let (a, bb) = (500.0 * (x - y), 200.0 * (y - z));
+        let y = ((110.0 - lightness).clamp(0.0, 100.0) + 16.0) / 116.0;
+        let [x, y, z] = [
+            f_inv(y + a / 500.0) * WHITE[0],
+            f_inv(y),
+            f_inv(y - bb / 200.0) * WHITE[2],
+        ];
+        let inverted = Self {
+            r: gamma(3.2406 * x - 1.5372 * y - 0.4986 * z),
+            g: gamma(-0.9689 * x + 1.8758 * y + 0.0415 * z),
+            b: gamma(0.0557 * x - 0.2040 * y + 1.0570 * z),
+            a: self.a,
+        };
+        (lightness, inverted)
+    }
+}
+
+/// What a colour is drawn as, which darkening treats differently (#2419).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum Role {
+    Text,
+    Background,
 }
 
 /// What a valid CSS colour value paints (#2401).
@@ -65,6 +178,21 @@ pub(super) enum Paint {
     /// 1): a browser draws it, so it is read as a colour that may hide the
     /// text, never as no colour.
     Unreadable,
+    /// A system or Chromium colour keyword, or a colour relative to one,
+    /// whose value the WebView takes from its dark palette with "Dark
+    /// message bodies" on (#2419): what it paints in the light palette, then
+    /// in the dark one, neither of them `Schemed`.
+    Schemed(Box<[Paint; 2]>),
+}
+
+impl Paint {
+    /// What it paints in the light palette, or the dark one.
+    pub(super) fn in_scheme(&self, dark: bool) -> &Self {
+        match self {
+            Paint::Schemed(both) => &both[usize::from(dark)],
+            paint => paint,
+        }
+    }
 }
 
 /// A relative colour from `currentcolor`, kept with its channels to compute
@@ -87,7 +215,9 @@ impl Relative {
             Paint::Current => current,
             Paint::FromCurrent(r) => r.resolve(current)?,
             Paint::Known(c) => *c,
-            Paint::Either(..) | Paint::Unpinned(_) | Paint::Unreadable => return None,
+            Paint::Either(..) | Paint::Unpinned(_) | Paint::Unreadable | Paint::Schemed(_) => {
+                return None
+            }
         };
         compute(
             self.rgb,
@@ -111,11 +241,19 @@ const MAX_ORIGIN_DEPTH: usize = 4;
 /// (`inherit`, `url(x)`, anything malformed): a browser drops that
 /// declaration, so the earlier colour stays. A valid colour this can't
 /// compute is [`Paint::Unpinned`], never `None`: it replaces the earlier one.
+/// One that differs in the WebView's dark palette is [`Paint::Schemed`].
 pub(super) fn parse_colour(value: &str) -> Option<Paint> {
-    parse_at(value, 0)
+    let light = parse_at(value, 0, false)?;
+    let dark = parse_at(value, 0, true)?;
+    Some(if light == dark {
+        light
+    } else {
+        Paint::Schemed(Box::new([light, dark]))
+    })
 }
 
-fn parse_at(value: &str, depth: usize) -> Option<Paint> {
+/// What `value` paints in the light palette, or the dark one.
+fn parse_at(value: &str, depth: usize, dark: bool) -> Option<Paint> {
     let v: String = trim_css(value)
         .chars()
         .map(|c| c.to_ascii_lowercase())
@@ -131,7 +269,7 @@ fn parse_at(value: &str, depth: usize) -> Option<Paint> {
             _ => return None,
         };
         if let Some(rest) = relative(args) {
-            return relative_paint(rest, rgb, depth);
+            return relative_paint(rest, rgb, depth, dark);
         }
         let a = self::args(args)?;
         return if rgb { rgb_from(&a) } else { hsl_from(&a) }.map(Paint::Known);
@@ -148,7 +286,7 @@ fn parse_at(value: &str, depth: usize) -> Option<Paint> {
     if let Some(c) = named(&v) {
         return Some(Paint::Known(c));
     }
-    system(&v).or_else(|| webkit(&v))
+    system(&v, dark).or_else(|| webkit(&v, dark))
 }
 
 /// One of Chromium's own colour keywords (#2407), which the sanitiser
@@ -158,12 +296,18 @@ fn parse_at(value: &str, depth: usize) -> Option<Paint> {
 /// colour of the text's link state, `-webkit-activelink` ActiveText,
 /// `-webkit-text` the page's text colour (CanvasText) and
 /// `-webkit-focus-ring-color` the platform's, so a palette colour. Any other
-/// prefixed word is no colour.
-fn webkit(v: &str) -> Option<Paint> {
+/// prefixed word is no colour. In the dark palette (#2419, measured in
+/// #2439) `-webkit-link` and `-webkit-activelink` are Chromium's dark link
+/// colours, though LinkText and ActiveText stay light.
+fn webkit(v: &str, dark: bool) -> Option<Paint> {
     let (_, alias) = WEBKIT.iter().find(|(name, _)| *name == v)?;
     match alias {
+        Some("linktext") if dark => {
+            Some(Paint::Either(Rgba::DARK_LINK_TEXT, Rgba::DARK_VISITED_TEXT))
+        }
         Some("linktext") => Some(Paint::Either(Rgba::LINK_TEXT, Rgba::VISITED_TEXT)),
-        Some(alias) => system(alias),
+        Some("activetext") if dark => Some(Paint::Known(Rgba::DARK_ACTIVE_TEXT)),
+        Some(alias) => system(alias, dark),
         None => Some(Paint::Unpinned(v.to_owned())),
     }
 }
@@ -189,20 +333,32 @@ fn named(v: &str) -> Option<Rgba> {
 /// each read as the §6.2 colour that section says it draws as). The
 /// page's own pair is read as the defaults the visibility check assumes:
 /// Canvas and Field are its white background, CanvasText and FieldText its
-/// black text. In dark mode both sides swap together, so text in one on the
-/// other is hidden either way. LinkText, VisitedText and ActiveText are
-/// Chromium's light defaults, the colours link text is drawn in (#2408): no
-/// page the app shows sets `color-scheme`, so the WebView draws them light.
-/// If it ever darkens pages, LinkText becomes #9E9EFF and these must change.
-/// Every other one is the WebView's palette:
+/// black text. LinkText, VisitedText and ActiveText are Chromium's light
+/// defaults (#2408). With "Dark message bodies" on, the app lets the WebView
+/// darken the page (`isAlgorithmicDarkeningAllowed`): it takes these from
+/// its dark palette (`dark`), then darkens what it draws
+/// ([`Rgba::darkened`]). Measured in #2439 (#2412, #2419; API 34, WebView
+/// 113.0.5672.136): Canvas is #121212, CanvasText and FieldText white, Field
+/// #3B3B3B, and the link colours stay light. These are palette values,
+/// before darkening: drawn, Field is #3B3B3B as a background and #D5D5D5 as
+/// text, Canvas #121212 and #FFFFFF, as darkening them gives. Each §6.3 colour draws as the
+/// one that section names but ActiveCaption, which is black (in the dark
+/// palette, Canvas). Every other one is the WebView's palette:
 /// [`Paint::Unpinned`], named by its §6.2 colour so aliases compare equal.
-fn system(v: &str) -> Option<Paint> {
+fn system(v: &str, dark: bool) -> Option<Paint> {
     if !SYSTEM.contains(&v) {
         return None;
     }
+    if v == "activecaption" {
+        return Some(Paint::Known(if dark {
+            Rgba::DARK_CANVAS
+        } else {
+            Rgba::BLACK
+        }));
+    }
     let v = match v {
-        "activecaption" | "appworkspace" | "background" | "inactivecaption" | "infobackground"
-        | "menu" | "scrollbar" | "window" => "canvas",
+        "appworkspace" | "background" | "inactivecaption" | "infobackground" | "menu"
+        | "scrollbar" | "window" => "canvas",
         "captiontext" | "infotext" | "menutext" | "windowtext" => "canvastext",
         "activeborder" | "inactiveborder" | "threeddarkshadow" | "threedhighlight"
         | "threedlightshadow" | "threedshadow" | "windowframe" => "buttonborder",
@@ -211,6 +367,9 @@ fn system(v: &str) -> Option<Paint> {
         v => v,
     };
     Some(match v {
+        "canvas" if dark => Paint::Known(Rgba::DARK_CANVAS),
+        "field" if dark => Paint::Known(Rgba::DARK_FIELD),
+        "canvastext" | "fieldtext" if dark => Paint::Known(Rgba::WHITE),
         "canvas" | "field" => Paint::Known(Rgba::WHITE),
         "canvastext" | "fieldtext" => Paint::Known(Rgba::BLACK),
         // The link colours the check draws link text in (#2408), so a
@@ -447,13 +606,13 @@ fn compute(rgb: bool, mut a: Vec<Arg>, numbers: [f32; 4]) -> Option<Rgba> {
 /// (#2401 review round 1: the WebView's system colours are opaque);
 /// otherwise [`Paint::Unpinned`].
 /// Nested past [`MAX_ORIGIN_DEPTH`], [`Paint::Unreadable`].
-fn relative_paint(rest: &str, rgb: bool, depth: usize) -> Option<Paint> {
+fn relative_paint(rest: &str, rgb: bool, depth: usize, dark: bool) -> Option<Paint> {
     if depth >= MAX_ORIGIN_DEPTH {
         return Some(Paint::Unreadable);
     }
     let end = origin_end(rest);
     let origin_text = rest.get(..end)?;
-    let origin = parse_at(origin_text, depth.saturating_add(1))?;
+    let origin = parse_at(origin_text, depth.saturating_add(1), dark)?;
     if origin == Paint::Unreadable {
         return Some(Paint::Unreadable);
     }
@@ -927,6 +1086,16 @@ const NAMED: &[(&str, [u8; 3])] = &[
 mod tests {
     use super::*;
 
+    /// What `v` paints in the light palette.
+    fn light(v: &str) -> Option<Paint> {
+        parse_colour(v).map(|p| p.in_scheme(false).clone())
+    }
+
+    /// What `v` paints in the dark palette.
+    fn dark(v: &str) -> Option<Paint> {
+        parse_colour(v).map(|p| p.in_scheme(true).clone())
+    }
+
     /// #1095/#1096: arguments as the tokenizer reads them. A missing
     /// separator before a signed number is still a separator; `255.` and a
     /// Unicode space are not part of a number, so a browser drops those.
@@ -1111,8 +1280,10 @@ mod tests {
             ("CanvasText", Rgba::BLACK),
             ("fieldtext", Rgba::BLACK),
             ("WindowText", Rgba::BLACK),
+            // #2412: measured black in #2439, not Canvas.
+            ("ActiveCaption", Rgba::BLACK),
         ] {
-            assert_eq!(parse_colour(v), Some(Paint::Known(c)), "{v}");
+            assert_eq!(light(v), Some(Paint::Known(c)), "{v}");
         }
         assert_eq!(
             parse_colour("AccentColor"),
@@ -1125,7 +1296,6 @@ mod tests {
         // §6.3 reads each deprecated one as a §6.2 colour.
         for (old, new) in [
             ("activeborder", "buttonborder"),
-            ("activecaption", "canvas"),
             ("appworkspace", "canvas"),
             ("background", "canvas"),
             ("buttonhighlight", "buttonface"),
@@ -1149,12 +1319,109 @@ mod tests {
             ("windowtext", "canvastext"),
         ] {
             assert_eq!(parse_colour(old), parse_colour(new), "{old}");
+            assert!(SYSTEM.contains(&old) && SYSTEM.contains(&new), "{old}");
         }
         assert_eq!(
             parse_colour("\u{a0}canvas"),
             None,
             "U+00A0 isn't CSS whitespace"
         );
+    }
+
+    /// #2419: with "Dark message bodies" on, the WebView takes these from
+    /// its dark palette, measured in #2439 (API 34, WebView 113.0.5672.136);
+    /// the rest are the same in both.
+    #[test]
+    fn dark_palette_is_the_webviews() {
+        let known = |c| Some(Paint::Known(c));
+        for (v, want) in [
+            ("canvas", known(Rgba::DARK_CANVAS)),
+            ("Window", known(Rgba::DARK_CANVAS)),
+            ("activecaption", known(Rgba::DARK_CANVAS)),
+            ("field", known(Rgba::opaque(0x3b, 0x3b, 0x3b))),
+            ("canvastext", known(Rgba::WHITE)),
+            ("FieldText", known(Rgba::WHITE)),
+            ("windowtext", known(Rgba::WHITE)),
+            ("-webkit-text", known(Rgba::WHITE)),
+            (
+                "-webkit-link",
+                Some(Paint::Either(Rgba::DARK_LINK_TEXT, Rgba::DARK_VISITED_TEXT)),
+            ),
+            ("-webkit-activelink", known(Rgba::opaque(0xff, 0x9e, 0x9e))),
+            ("rgb(from -webkit-link r g b)", dark("-webkit-link")),
+            (
+                "rgb(from canvastext r g 0)",
+                known(Rgba::opaque(255, 255, 0)),
+            ),
+            // Measured light in the dark palette too.
+            ("linktext", known(Rgba::LINK_TEXT)),
+            ("visitedtext", known(Rgba::VISITED_TEXT)),
+            ("activetext", known(Rgba::ACTIVE_TEXT)),
+            ("buttonface", Some(Paint::Unpinned("buttonface".into()))),
+            ("#123456", known(Rgba::opaque(0x12, 0x34, 0x56))),
+        ] {
+            assert_eq!(dark(v), want, "{v}");
+        }
+        // One the same in both palettes is never `Schemed`.
+        for v in [
+            "linktext",
+            "buttonface",
+            "#fff",
+            "currentcolor",
+            "rgb(from linktext r g b)",
+        ] {
+            assert!(!matches!(parse_colour(v), Some(Paint::Schemed(_))), "{v}");
+        }
+        assert!(matches!(parse_colour("canvas"), Some(Paint::Schemed(_))));
+    }
+
+    /// #2419: darkening as measured in #2439, within 24 of each measured
+    /// colour (summed over the channels), with both candidates where the
+    /// measurement can't tell.
+    #[test]
+    fn darkening_is_the_webviews() {
+        let hex = |v: u32| Rgba::opaque((v >> 16) as u8, (v >> 8) as u8, v as u8);
+        let near = |got: Rgba, want: Rgba| {
+            (got.r - want.r).abs() + (got.g - want.g).abs() + (got.b - want.b).abs() <= 24.0
+        };
+        // Measured: (colour, drawn as text, drawn as a background).
+        for (c, text, background) in [
+            (0x000000, 0xffffff, 0x000000),
+            (0x202020, 0xf8f8f8, 0x202020),
+            (0x404040, 0xcecece, 0x404040),
+            (0x606060, 0xa9a9a9, 0x606060),
+            (0x808080, 0x878787, 0x808080),
+            (0xa0a0a0, 0xa0a0a0, 0xa0a0a0),
+            (0xc0c0c0, 0xc0c0c0, 0xc0c0c0),
+            (0xc8c8c8, 0xc8c8c8, 0xc8c8c8),
+            (0xe0e0e0, 0xe0e0e0, 0x323232),
+            (0xffffff, 0xffffff, 0x121212),
+            (0x0000ee, 0xe5a1ff, 0x0000ee),
+            (0x551a8b, 0xffb8ff, 0x551a8b),
+            (0xff0000, 0xff1203, 0xff0000),
+        ] {
+            let (c, text, background) = (hex(c), hex(text), hex(background));
+            for (role, want) in [(Role::Text, text), (Role::Background, background)] {
+                let got = c.darkened(role);
+                assert!(
+                    got.iter().any(|g| near(*g, want)),
+                    "{c:?} as {role:?}: {got:?}"
+                );
+            }
+        }
+        // Between the measured thresholds, kept or inverted.
+        let [kept, inverted] = hex(0x8c8c8c).darkened(Role::Text);
+        assert_eq!(kept, hex(0x8c8c8c));
+        assert!(inverted.r < kept.r, "{inverted:?}");
+        let [kept, inverted] = hex(0xd0d0d0).darkened(Role::Background);
+        assert_eq!(kept, hex(0xd0d0d0));
+        assert!(inverted.r < 0x50 as f32, "{inverted:?}");
+        // Alpha is kept.
+        let half = Rgba {
+            a: 0.5,
+            ..Rgba::BLACK
+        };
+        assert!(half.darkened(Role::Text).iter().all(|c| c.a == 0.5));
     }
 
     /// #2408: the link colours are Chromium's light defaults, which the
@@ -1239,7 +1506,7 @@ mod tests {
             ("-internal-quirk-inherit", None),
             ("\u{a0}-webkit-link", None),
         ] {
-            assert_eq!(parse_colour(v), want, "{v:?}");
+            assert_eq!(light(v), want, "{v:?}");
         }
         // HTML attributes don't read them: a legacy colour is digits.
         assert_ne!(parse_legacy_colour("-webkit-link"), Some(Rgba::LINK_TEXT));
@@ -1363,7 +1630,7 @@ mod tests {
                 Some(Paint::Unpinned("rgb(from accentcolor r g b/0.5)".into())),
             ),
         ] {
-            assert_eq!(parse_colour(v), c, "{v}");
+            assert_eq!(light(v), c, "{v}");
         }
         // A browser drops these, so the earlier colour stays.
         for v in [
@@ -1458,7 +1725,7 @@ mod tests {
                 Some(Paint::Unpinned("hsl(from highlight h s 50%)".into())),
             ),
         ] {
-            assert_eq!(parse_colour(v), c, "{v}");
+            assert_eq!(light(v), c, "{v}");
         }
         for v in [
             "rgb(fromwhite r g b)",

@@ -254,7 +254,7 @@ query($o: String!, $n: String!, $sq: String!) {
         # auto-queue's note on the head, for QUEUE BLOCKED (#2128): the reason a cleared head wasn't queued.
         comments(last: 30) { nodes { createdAt body author { __typename login } } }
         labels(first: 30) { nodes { name } }
-        files(first: 100) { nodes { path changeType } }
+        files(first: 100) { totalCount nodes { path changeType } }
         mergeQueueEntry { state position }
         # Unresolved threads' newest comment, for FINDINGS-STALE (#2012).
         reviewThreads(first: 50) { nodes { isResolved comments(last: 10) { nodes { createdAt body } } } }
@@ -482,7 +482,7 @@ $UnqueuedMinutes = 10
 # review's, #2129). Each is asked only for a PR it decides: ready, green and not cleared
 # (review's), or cleared without a QA pass (QA's), so a draft, red, queued or cleared PR costs no call.
 function Get-SweepRows($Data, [datetime] $At, [scriptblock] $ClearedOf, [scriptblock] $QaOf = $null,
-        [scriptblock] $FindingsOf = $null, [scriptblock] $QaFindingsOf = $null) {
+        [scriptblock] $FindingsOf = $null, [scriptblock] $QaFindingsOf = $null, [scriptblock] $HeadRunsOf = $null) {
     $rows = @()
     foreach ($pr in $Data.data.repository.pullRequests.nodes) {
         $labels = @($pr.labels.nodes | ForEach-Object { $_.name })
@@ -496,6 +496,13 @@ function Get-SweepRows($Data, [datetime] $At, [scriptblock] $ClearedOf, [scriptb
         $checks = @()
         if ($commit -and $commit.statusCheckRollup) {
             $checks = @($commit.statusCheckRollup.contexts.nodes | Where-Object { $_.name })
+        }
+        # A dispatched run (workflow_dispatch, #2441) is not in the rollup. Only for a ready PR whose rollup has no ci-ok at
+        # all are the head's own check runs read ($HeadRunsOf), exactly when merge.ps1 reads them: a rollup ci-ok decides
+        # alone, so both agree. A failed read leaves the rollup's view.
+        if ($HeadRunsOf -and -not $pr.isDraft -and $pr.headRefOid -and -not ($checks | Where-Object { $_.name -eq 'ci-ok' })) {
+            $headRuns = & $HeadRunsOf "$($pr.headRefOid)"
+            if ($null -ne $headRuns) { $checks = @(Merge-CiRuns $checks @($headRuns)) }
         }
         # The newest ci-ok run (#968), not whichever the API lists last.
         $ciOk = Select-NewestRun @($checks | Where-Object { $_.name -eq 'ci-ok' })
@@ -551,7 +558,9 @@ function Get-SweepRows($Data, [datetime] $At, [scriptblock] $ClearedOf, [scriptb
         $clearance = & $ClearedOf $pr
         $cleared = [bool]$clearance
         $clearedAt = if ($clearance -is [datetime]) { $clearance.ToUniversalTime() } else { $null }
-        $android = [bool]($pr.files.nodes | Where-Object { $_.path -like 'android/*' })
+        # A file list cut short that couldn't be read in full (Expand-PrFiles, #2436) counts as touching android/: a QA wait
+        # shows, the safe direction.
+        $android = [bool]($pr.files.nodes | Where-Object { $_.path -like 'android/*' }) -or [bool]$pr.filesCut
         # QA's pass is its status on this head (#762); a label alone doesn't count.
         # $QaOf may answer with the pass's time (Get-QaPass's At, or a fixture's), which UNQUEUED counts from.
         $qa = if ($QaOf) { & $QaOf $pr } else { $null }
@@ -1133,6 +1142,35 @@ function ConvertFrom-JsonList($Raw) {
 }
 
 
+# A PR's files past the first 100 (#2436): the query lists 100 and its totalCount, so for a PR with more the full list is
+# read once per sweep ($FilesOf, called with the PR's node, answers Resolve-PrFiles' result or $null) and replaces the
+# nodes, so the android/ check, the clash map and the migration check all see every file. The REST list has `status`:
+# added, renamed and copied map to the ADDED, RENAMED and COPIED the migration check compares; a renamed file's old path
+# is a node too (changeType RENAMED_FROM), so a move out of android/ still counts as touching it. When the read fails
+# or comes back short the PR keeps its first 100 and gets filesCut: android/ is assumed, and the report says the clash
+# check is incomplete. A PR of 100 files or fewer, or a missing totalCount (an older fixture), makes no call.
+function Expand-PrFiles($Data, [scriptblock] $FilesOf) {
+    foreach ($pr in @($Data.data.repository.pullRequests.nodes)) {
+        $nodes = @($pr.files.nodes)
+        $total = if ($null -ne $pr.files -and $null -ne $pr.files.PSObject.Properties['totalCount']) { [int]$pr.files.totalCount } else { $nodes.Count }
+        if ($total -le $nodes.Count) { continue }
+        $resolved = & $FilesOf $pr
+        if ($resolved -and $resolved.Full) {
+            $full = New-Object System.Collections.Generic.List[object]
+            for ($i = 0; $i -lt @($resolved.Files).Count; $i++) {
+                $status = if ($i -lt @($resolved.Statuses).Count) { "$(@($resolved.Statuses)[$i])".ToUpperInvariant() } else { '' }
+                # GraphQL calls a deleted file DELETED, REST `removed`.
+                if ($status -eq 'REMOVED') { $status = 'DELETED' }
+                $full.Add([pscustomobject]@{ path = "$(@($resolved.Files)[$i])"; changeType = $status })
+            }
+            foreach ($old in @($resolved.Previous)) { $full.Add([pscustomobject]@{ path = "$old"; changeType = 'RENAMED_FROM' }) }
+            $pr.files.nodes = $full.ToArray()
+        } else {
+            Add-Member -InputObject $pr -NotePropertyName filesCut -NotePropertyValue $true -Force
+        }
+    }
+}
+
 # MIGRATION CLASH (#992, rule 126): open PRs' new store migrations against main's and each other's, as
 # one plan, so following one row can't cause another clash. The unbroken run of numbers after main's
 # highest stays as it is (for a number added more than once, the oldest PR's first file keeps it); every
@@ -1189,6 +1227,7 @@ function Get-MigrationClashes($Data) {
 }
 
 . (Join-Path $PSScriptRoot 'review-clearance.ps1')
+. (Join-Path $PSScriptRoot 'queued-rules.ps1')   # Resolve-PrFiles (#2436)
 . (Join-Path $PSScriptRoot 'board-route.ps1')
 . (Join-Path $PSScriptRoot 'sweep-flaky.ps1')
 . (Join-Path $PSScriptRoot 'sweep-alerts.ps1')   # NIGHTLY-FAILED, FLAKY-UNSPECCED, FINDINGS-STALE, TUNNEL-DOWN (#2012), QUEUE BLOCKED (#2128), STAGE-WAIT (#2129)
@@ -1243,6 +1282,8 @@ if ($Json) {
         }
     }
 }
+# Files past the first 100 (#2436): read in full once per sweep, for the PRs that have more. A fixture has no REST.
+Expand-PrFiles $data $(if ($Json) { { param($pr) $null } } else { { param($pr) Resolve-PrFiles $Repo ([int]$pr.number) @($pr.files.nodes | ForEach-Object { "$($_.path)" }) ([int]$pr.files.totalCount) } })
 $clearedOf = if ($Json) {
     # A fixture's clearance: its time when given (clearedAt), otherwise clearedAtHead's true or false.
     { param($pr) if ($pr.clearedAt) { [datetime]$pr.clearedAt } else { [bool]$pr.clearedAtHead } }
@@ -1287,7 +1328,10 @@ $qaFindingsOf = if ($Json) {
 } else {
     { param($pr) $list = & $statusesOf $pr.headRefOid; Get-QaFindingsState $Repo $pr.headRefOid $account -Statuses $list }.GetNewClosure()
 }
-$rows = Get-SweepRows $data $Now.ToUniversalTime() $clearedOf $qaOf $findingsOf $qaFindingsOf
+# A dispatched run's ci-ok (#2441): a fixture has none; a live sweep asks once per head.
+$headRunsCache = @{}
+$headRunsOf = if ($Json) { { param($sha) @() } } else { { param($sha) if (-not $headRunsCache.ContainsKey($sha)) { $headRunsCache[$sha] = Read-HeadCiRuns $Repo $sha 'ci-ok' }; $headRunsCache[$sha] }.GetNewClosure() }
+$rows = Get-SweepRows $data $Now.ToUniversalTime() $clearedOf $qaOf $findingsOf $qaFindingsOf $headRunsOf
 $flagged = @($rows | Where-Object { $_.Flags })
 $stateOf = if ($Json) {
     { param($n) $v = $data.issueStates."$n"; if ($v) { "$v" } else { $null } }
@@ -1726,6 +1770,10 @@ foreach ($n in $flakyNotes) { Write-Output "pr-sweep: $n" }
 if ($alerts.Count -gt 0) {
     Write-Output 'ALERTS (#2012; each row says what to do):'
     $alerts | Format-Table -AutoSize -Wrap Flag, Ref, Detail | Out-String -Width 240 | Write-Output
+}
+$cutPrs = @(@($data.data.repository.pullRequests.nodes) | Where-Object { $_.filesCut } | ForEach-Object { "#$($_.number)" })
+if ($cutPrs.Count -gt 0) {
+    Write-Output "FILES CUT SHORT (#2436): clash check incomplete for $($cutPrs -join ', '): their full file lists couldn't be read, so only the first 100 files were checked, and each is shown as touching android/."
 }
 if ($clashes.Count -gt 0) {
     Write-Output 'MIGRATION CLASH (store migrations apply in order; rule 126):'

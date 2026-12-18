@@ -7,6 +7,9 @@
 //! before this returns. The keystore alias is [`key_alias`] of the account and the certificate's
 //! fingerprint, so nothing about the key is stored either.
 //!
+//! Sending (#668): [`protect`] signs and encrypts a message, [`encrypt_to_self`] makes a draft's
+//! server copy, and [`choose_scheme`] picks S/MIME or OpenPGP.
+//!
 //! Nothing here reaches the app yet: the FFI exports are #666's, and it all stays behind the
 //! crypto flag (#669).
 
@@ -14,7 +17,13 @@ pub use mailcrane_smime::pkcs12::Pkcs12Error;
 pub use mailcrane_smime::{CertError, CertInfo, KeyOpsError, SmimeKeyOps, SmimeKeyStore};
 pub use mailcrane_store::{SmimeCertRow, SmimeCertSource};
 
+mod choose;
 pub mod open;
+mod send;
+
+pub use choose::{choose_scheme, ChoiceReason, SchemeChoice};
+pub(crate) use send::NoSmimeKeys;
+pub use send::{encrypt_to_self, protect, SmimeProtectError, MAX_SEND_RECIPIENTS};
 
 use std::sync::{Mutex, MutexGuard, PoisonError};
 

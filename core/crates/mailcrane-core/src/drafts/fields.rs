@@ -65,6 +65,7 @@ pub(crate) fn security_of_compose(s: crate::compose::ComposeSecurity) -> DraftSe
     DraftSecurity {
         sign: s.sign,
         encrypt: s.encrypt,
+        scheme: s.scheme,
     }
 }
 
@@ -75,6 +76,7 @@ pub fn compose_of_fields(account: AccountId, fields: DraftFields) -> ComposeDraf
             sign: fields.security.sign,
             encrypt: fields.security.encrypt,
             allow_unencrypted: false,
+            scheme: fields.security.scheme,
         },
         account_id: account,
         identity: identity_of_fields(&fields),

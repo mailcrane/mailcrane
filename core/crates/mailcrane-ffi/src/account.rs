@@ -462,7 +462,9 @@ async fn add_oauth_with(
 }
 
 /// [`add_oauth_with`], revoking as `how` says the new refresh token of an
-/// account removed while it was attached (#2393).
+/// account removed while it was attached (#2393), or of one whose attach
+/// failed (#2413): that account is removed as [`remove_account_revoking`]
+/// does it, so nothing of it stays stored or live.
 async fn add_oauth_revoking(
     db_path: &str,
     secrets: &dyn SecretStore,
@@ -491,7 +493,13 @@ async fn add_oauth_revoking(
     core::check_oauth_account(config, &token, options).await?;
     let store = Store::open(db_path).map_err(|_| AddAccountError::SaveFailed)?;
     let id = core::save_oauth_account(&store, config, provider)?;
-    // Removed while the token was written (#2393): `attach_with` revokes it.
+    // Another account at this provider may be the same user's, under an
+    // address `ensure_not_added` can't match (a dot or googlemail.com
+    // variant): revoking this sign-in's token would end its grant too
+    // (#2413 review).
+    let in_use = || stored_account_at(db_path, provider, Some(id.0));
+    // Removed while the token was written (#2393), or the write failed
+    // (#2413): `attach_with` revokes it, unless the grant may be in use.
     let attached = crate::oauth::attach_with(
         secrets,
         &Store::scope_of(db_path),
@@ -499,10 +507,47 @@ async fn add_oauth_revoking(
         id.0,
         provider,
         how,
+        &in_use,
     )
     .await;
     if attached.is_err() {
-        let _ = store.delete_account(id);
+        // Through the removal path, not a bare row delete (#2413): it
+        // tombstones the id, deletes what the attach may have stored (a
+        // keychain that wrote and then failed, or a token kept for a removal
+        // under way) and revokes it, unless the grant may be in use (#2413
+        // review): then it is deleted here and left live. The token a
+        // failed write dropped was already handled by the attach.
+        // `NotFound`: another removal deleted the row and revokes what it
+        // found. Not waited for.
+        drop(store);
+        // Counted as under way before the shared check, and until the
+        // removal has counted its own revoke (#2413 review): a sign-in that
+        // starts after the check waits for it instead of trading its code
+        // meanwhile.
+        let known = (how.provider)(provider);
+        let checking = known.as_ref().map(mailcrane_core::oauth::Revoking::start);
+        let shared = in_use() || known.as_ref().is_some_and(crate::oauth::sign_in_waiting);
+        let quiet = Revocation::none();
+        let how = if shared { &quiet } else { how };
+        let removed = remove_account_revoking(db_path, secrets, id.0, how);
+        drop(checking);
+        match removed {
+            Ok(handle) => drop(handle),
+            Err(RemoveAccountFailure::NotFound) => {}
+            // Its secrets couldn't be deleted (the keychain that failed the
+            // write, still failing): the row goes anyway, as before #2413, so
+            // the user isn't left with a broken account that blocks adding
+            // it again (#346). What the keychain may still hold no account
+            // reads. The attach already revoked that token unless the grant
+            // may be in use (or no provider is known): then it stays live,
+            // and stored under this dead id (#2437).
+            Err(_) => {
+                tracing::warn!(account = id.0, "failed add's removal failed; row deleted");
+                if let Ok(store) = Store::open(db_path) {
+                    let _ = store.delete_account(id);
+                }
+            }
+        }
         return Err(AddAccountError::SaveFailed);
     }
     Ok(id.0)
@@ -618,9 +663,22 @@ pub(crate) async fn sign_in_again_revoking(
             .ok_or(AddAccountError::SaveFailed)?
     };
     let scope = Store::scope_of(db_path);
-    crate::oauth::attach_with(secrets, &scope, sign_in_id, account_id, &provider_id, how)
-        .await
-        .map_err(|_| AddAccountError::SaveFailed)?;
+    // While the account is still stored, its own stored token holds the same
+    // grant: a new token dropped by a failed write isn't revoked (#2425),
+    // or Google would end that one too. Only one whose account went (its
+    // removal finished meanwhile, #2393) is, when no other account may use it.
+    let in_use = || stored_account_at(db_path, &provider_id, None);
+    crate::oauth::attach_with(
+        secrets,
+        &scope,
+        sign_in_id,
+        account_id,
+        &provider_id,
+        how,
+        &in_use,
+    )
+    .await
+    .map_err(|_| AddAccountError::SaveFailed)?;
     // Removed between that check and the attach (#1416): the refresh token
     // just stored goes again, and is revoked (#2393): no removal saw it if
     // the row went some other way, and one that did revokes it twice, a
@@ -1569,6 +1627,38 @@ impl Default for Revocation {
     }
 }
 
+impl Revocation {
+    /// Revokes nothing: no provider is known.
+    fn none() -> Self {
+        Self {
+            provider: Box::new(|_| None),
+            extra_roots: Vec::new(),
+            timeout: REVOKE_LIMIT,
+        }
+    }
+}
+
+/// Whether the database at `db_path` stores an account signing in at
+/// `provider_id`, other than `except` (#2413 review, #2425): at Google it
+/// may be the same user's, whose grant a revoke would end. Yes when it
+/// can't tell, so that nothing is revoked.
+fn stored_account_at(db_path: &str, provider_id: &str, except: Option<i64>) -> bool {
+    let Ok(store) = Store::open(db_path) else {
+        return true;
+    };
+    let Ok(accounts) = store.list_accounts() else {
+        return true;
+    };
+    accounts
+        .iter()
+        .filter(|account| Some(account.id.0) != except)
+        .any(|account| {
+            store
+                .oauth_provider(account.id)
+                .map_or(true, |stored| stored.as_deref() == Some(provider_id))
+        })
+}
+
 /// How long the revocation of a removed account's refresh token may take.
 /// Removal never waits for it.
 const REVOKE_LIMIT: std::time::Duration = std::time::Duration::from_secs(5);
@@ -1724,7 +1814,11 @@ fn revoke_later(
     }
     let roots = how.extra_roots.clone();
     let timeout = how.timeout;
+    // Under way until the thread ends: a new sign-in at this provider waits
+    // for it (#2413 review), or this revoke could end its grant.
+    let revoking = mailcrane_core::oauth::Revoking::start(&provider);
     let started = crate::worker::job_thread("mailcrane-revoke".into(), move || {
+        let _revoking = revoking;
         for token in &tokens {
             revoke_now(account_id, &provider, token, &roots, timeout);
         }

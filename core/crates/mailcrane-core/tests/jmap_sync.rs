@@ -2977,6 +2977,7 @@ async fn an_encrypted_message_to_bcc_only_still_has_a_sent_copy() {
             sign: false,
             encrypt: true,
             allow_unencrypted: false,
+            scheme: Default::default(),
         },
         ..s.draft("Bcc only")
     };

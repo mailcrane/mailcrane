@@ -799,6 +799,125 @@ fn pgp_wrappers_match_golden_fixtures() {
     }
 }
 
+/// The S/MIME wrappers' output (#668) for the same fixed draft as the OpenPGP
+/// ones, kept as fixtures so changes to the wire format show up in review
+/// (`MAILCRANE_BLESS=1` rewrites them). The CMS inside is a real one from
+/// `tests/fixtures/smime/` (not over this text: the reading side's own
+/// fixtures check signatures), so the fixtures parse like a sent message.
+#[test]
+fn smime_wrappers_match_golden_fixtures() {
+    let mut d = draft();
+    d.from = addr(Some("Zoë Example"), "zoe@example.org");
+    d.subject = "Grüße".into();
+    d.body_text = "Hi,\n\nFrom now on: café = 3 €.  \n.\nBye\n".into();
+    let p = parts(&d);
+    let signature = smime_fixture("cms-signed-detached.der");
+    let enveloped = smime_fixture("cms-enveloped.der");
+    for (name, built) in [
+        (
+            "composed-smime-signed.eml",
+            smime_signed_message(&p, "sha-256", &signature),
+        ),
+        (
+            "composed-smime-enveloped.eml",
+            smime_enveloped_message(&p, &enveloped, false),
+        ),
+    ] {
+        let path = format!(
+            "{}/../../../tests/fixtures/mime/{name}",
+            env!("CARGO_MANIFEST_DIR")
+        );
+        if std::env::var_os("MAILCRANE_BLESS").is_some() {
+            std::fs::write(&path, &built).expect("write fixture");
+        }
+        let want = std::fs::read(&path).expect("fixture exists");
+        assert_eq!(text(&built), text(&want), "{name}");
+    }
+}
+
+fn smime_fixture(name: &str) -> Vec<u8> {
+    let path = format!(
+        "{}/../../../tests/fixtures/smime/{name}",
+        env!("CARGO_MANIFEST_DIR")
+    );
+    std::fs::read(&path).expect("smime fixture exists")
+}
+
+fn mime_fixture(name: &str) -> Vec<u8> {
+    let path = format!(
+        "{}/../../../tests/fixtures/mime/{name}",
+        env!("CARGO_MANIFEST_DIR")
+    );
+    std::fs::read(&path).expect("mime fixture exists")
+}
+
+/// RFC 8551 §3.5.3: the composed signed fixture parses as the text the user
+/// wrote, with its signature as one `application/pkcs7-signature` part named
+/// smime.p7s, whose bytes are the CMS given. That part is a protocol part
+/// (#667): never listed as the user's file, nor taken along by a forward.
+#[test]
+fn the_composed_smime_signed_fixture_parses_as_text_and_one_signature() {
+    let raw = mime_fixture("composed-smime-signed.eml");
+    let parsed = parse_message(&raw).expect("parse");
+    assert_eq!(parsed.subject.as_deref(), Some("Grüße"));
+    assert_eq!(
+        parsed
+            .text_plain
+            .as_deref()
+            .map(|t| t.replace("\r\n", "\n")),
+        Some("Hi,\n\nFrom now on: café = 3 €.  \n.\nBye\n".into())
+    );
+    let head = header_block(&raw);
+    assert!(head.contains("multipart/signed"), "{head}");
+    assert!(
+        head.contains("protocol=\"application/pkcs7-signature\""),
+        "{head}"
+    );
+    assert!(head.contains("micalg=sha-256"), "{head}");
+    let files: Vec<(&str, Option<&str>)> = parsed
+        .attachments
+        .iter()
+        .map(|a| (a.mime_type.as_str(), a.filename.as_deref()))
+        .collect();
+    assert_eq!(files, [("application/pkcs7-signature", Some("smime.p7s"))]);
+    let signature_part = parsed.attachments[0].part_id.clone();
+    assert_eq!(crate::protocol_parts(&raw), [signature_part]);
+    assert!(crate::listed_part_ids(&raw, &parsed).is_empty());
+    assert!(crate::forwarded_part_ids(&raw, &parsed).is_empty());
+    assert_eq!(
+        base64_after(&raw, "Content-Type: application/pkcs7-signature"),
+        base64(&smime_fixture("cms-signed-detached.der"))
+    );
+}
+
+/// RFC 8551 §3.3: the composed enveloped fixture shows nothing of the text:
+/// one `application/pkcs7-mime` body, smime-type enveloped-data, holding the
+/// CMS given, with the outer headers only; it reads as S/MIME enveloped
+/// (`protected::protection`, #667), so it's opened, not shown as a file.
+#[test]
+fn the_composed_smime_enveloped_fixture_holds_only_the_cms() {
+    let raw = mime_fixture("composed-smime-enveloped.eml");
+    let parsed = parse_message(&raw).expect("parse");
+    assert!(!text(&raw).contains("café"));
+    assert!(parsed.text_plain.as_deref().is_none_or(str::is_empty));
+    let head = header_block(&raw);
+    assert!(
+        head.contains("Content-Type: application/pkcs7-mime; smime-type=enveloped-data;"),
+        "{head}"
+    );
+    assert!(head.contains("smime.p7m"), "{head}");
+    assert!(matches!(
+        crate::protected::protection(&raw),
+        Ok(crate::protected::Protection::SmimeEnveloped(cms))
+            if cms.cms == smime_fixture("cms-enveloped.der")
+    ));
+    let body = text(&raw)
+        .split_once("\r\n\r\n")
+        .map(|(_, b)| b.replace("\r\n", ""))
+        .expect("body");
+    assert_eq!(body.trim(), base64(&smime_fixture("cms-enveloped.der")));
+}
+
 /// RFC 5322 §3.6.2: an identity's Reply-To (#1661) is written; an address
 /// that isn't an addr-spec is left out, and none writes nothing.
 #[test]
@@ -885,4 +1004,122 @@ fn a_read_receipt_is_a_disposition_report() {
     let built = text(&build(&d));
     assert!(!built.contains("Original-Message-ID"), "{built}");
     assert!(!built.contains("Bcc:"), "{built}");
+}
+
+/// Bytes that stand for a DER CMS: what the builders write is only base64 of them.
+const FAKE_CMS: &[u8] = &[0x30, 0x82, 0x01, 0x00, 0xff, 0x00, 0x7f, 0x80, 0x0d, 0x0a];
+
+/// The base64 body of the part after `marker` (the part's headers), lines joined.
+fn base64_after(raw: &[u8], marker: &str) -> String {
+    let t = text(raw);
+    let Some(start) = t.find(marker) else {
+        panic!("no {marker}: {t}");
+    };
+    let body = &t[start..];
+    let body = body
+        .split_once("\r\n\r\n")
+        .map(|(_, b)| b)
+        .unwrap_or_default();
+    body.lines()
+        .take_while(|l| !l.is_empty() && !l.starts_with("--"))
+        .collect()
+}
+
+#[test]
+fn the_smime_signed_message_carries_the_entity_byte_for_byte() {
+    let mut d = draft();
+    d.bcc = vec![addr(None, "hidden@example.org")];
+    let p = parts(&d);
+    let raw = smime_signed_message(&p, "sha-256", FAKE_CMS);
+    assert_wire_format(&raw);
+    let headers = header_block(&raw);
+    assert!(!headers.to_ascii_lowercase().contains("\r\nbcc"));
+    assert!(headers.contains("multipart/signed;"), "{headers}");
+    assert!(
+        headers.contains("protocol=\"application/pkcs7-signature\";"),
+        "{headers}"
+    );
+    assert!(headers.contains("micalg=sha-256;"), "{headers}");
+    let t = text(&raw);
+    let boundary = format!("--=_mcss_{}", p.id);
+    // The entity sits between the first two boundaries exactly as signed (RFC 1847 §2.1).
+    let first = t.find(&format!("{boundary}\r\n")).expect("first boundary");
+    let signed_start = first + boundary.len() + 2;
+    let second = t[signed_start..]
+        .find(&format!("\r\n{boundary}\r\n"))
+        .expect("second boundary");
+    assert_eq!(&raw[signed_start..signed_start + second], &p.entity[..]);
+    assert!(t.contains("Content-Type: application/pkcs7-signature; name=\"smime.p7s\"\r\n"));
+    assert!(t.contains("Content-Disposition: attachment; filename=\"smime.p7s\"\r\n"));
+    assert_eq!(
+        base64_after(&raw, "Content-Type: application/pkcs7-signature"),
+        crate::build::base64(FAKE_CMS)
+    );
+    assert!(t.ends_with(&format!("\r\n{boundary}--\r\n")));
+    let parsed = parse_message(&raw).expect("parses");
+    assert_eq!(parsed.subject.as_deref(), Some("Lunch"));
+}
+
+#[test]
+fn the_smime_signed_entity_has_no_outer_headers() {
+    let p = parts(&draft());
+    let entity = smime_signed_entity(&p, "sha-384", FAKE_CMS);
+    assert_wire_format(&entity);
+    let t = text(&entity);
+    assert!(t.starts_with("Content-Type: multipart/signed;"), "{t}");
+    assert!(t.contains("micalg=sha-384;"), "{t}");
+    assert!(!t.contains("Subject:"), "{t}");
+    let mut whole = p.headers.clone();
+    whole.extend_from_slice(&entity);
+    assert_eq!(whole, smime_signed_message(&p, "sha-384", FAKE_CMS));
+}
+
+#[test]
+fn a_hostile_smime_micalg_cant_break_the_header() {
+    let raw = smime_signed_message(&parts(&draft()), "SHA-256\r\nBcc: x\"", FAKE_CMS);
+    let headers = header_block(&raw);
+    assert!(headers.contains("micalg=sha-256bccx;"), "{headers}");
+    assert!(!headers.to_ascii_lowercase().contains("\r\nbcc"));
+    let raw = smime_signed_message(&parts(&draft()), "\"\r\n", FAKE_CMS);
+    assert!(header_block(&raw).contains("micalg=sha-256;"));
+}
+
+#[test]
+fn the_smime_enveloped_message_holds_the_cms_only() {
+    let mut d = draft();
+    d.body_text = "CANARY-668".into();
+    let p = parts(&d);
+    for (authenticated, smime_type) in [(false, "enveloped-data"), (true, "authEnveloped-data")] {
+        let raw = smime_enveloped_message(&p, FAKE_CMS, authenticated);
+        assert_wire_format(&raw);
+        let t = text(&raw);
+        assert!(!t.contains("CANARY-668"));
+        let headers = header_block(&raw);
+        assert!(headers.contains("Subject: Lunch"), "{headers}");
+        assert!(
+            headers.contains(&format!(
+                "Content-Type: application/pkcs7-mime; smime-type={smime_type};"
+            )),
+            "{headers}"
+        );
+        assert!(headers.contains("name=\"smime.p7m\""), "{headers}");
+        assert!(
+            headers.contains("Content-Transfer-Encoding: base64"),
+            "{headers}"
+        );
+        assert!(headers.contains("Content-Disposition: attachment; filename=\"smime.p7m\""));
+        let body = t.split_once("\r\n\r\n").map(|(_, b)| b).unwrap_or_default();
+        assert_eq!(body.replace("\r\n", ""), crate::build::base64(FAKE_CMS));
+    }
+}
+
+#[test]
+fn smime_base64_lines_stay_within_76_characters() {
+    let cms = vec![0xa5u8; 1000];
+    let raw = smime_enveloped_message(&parts(&draft()), &cms, false);
+    assert_wire_format(&raw);
+    let t = text(&raw);
+    let body = t.split_once("\r\n\r\n").map(|(_, b)| b).unwrap_or_default();
+    assert!(body.lines().all(|l| l.len() <= 76));
+    assert_eq!(body.replace("\r\n", ""), crate::build::base64(&cms));
 }

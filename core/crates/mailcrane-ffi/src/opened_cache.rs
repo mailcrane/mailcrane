@@ -1,4 +1,4 @@
-//! Opened OpenPGP messages, kept in memory for one message view (#1514).
+//! Opened OpenPGP and S/MIME messages, kept in memory for one message view (#1514, #667).
 //!
 //! A view reads its message several times: the body two to four times, each `cid:` image (in
 //! parallel), each attachment it saves. Opening an encrypted message costs a secret-key unwrap,
@@ -7,7 +7,7 @@
 //!
 //! An entry is keyed by the database ([`Store::cache_scope`], #434) and the message, and is used
 //! only while what it was opened from is unchanged: the body (its length and a keyed hash) and
-//! every stored OpenPGP key. Backstops for a close that never comes: at most [`PER_DATABASE`]
+//! every stored OpenPGP key, or for S/MIME the account's own certificates. Backstops for a close that never comes: at most [`PER_DATABASE`]
 //! entries per database, the least recently used dropped first (never one still being opened),
 //! and none unused for [`TTL`]. The TTL is checked whenever the cache is read or a view closes,
 //! not on a timer.
@@ -23,7 +23,10 @@ use std::time::{Duration, Instant};
 
 use mailcrane_core::pgp;
 use mailcrane_core::secret_at_rest::KeyWrap;
-use mailcrane_store::{MessageId, PgpKeyRow, Store};
+use mailcrane_core::smime;
+use mailcrane_store::{MessageId, PgpKeyRow, SmimeCertSource, Store};
+
+use crate::crypto_status::Kind;
 
 /// Opened messages kept per database. A view shows one message; a few more cover a tablet's two
 /// panes and a view whose close was lost.
@@ -42,9 +45,10 @@ pub fn close_message(db_path: String, message_id: i64) {
     cache().close(&Store::scope_of(&db_path), message_id, Instant::now());
 }
 
-/// `raw`, the stored message `id` from `from`, opened if it's OpenPGP-protected: from this
-/// cache, or opened now and kept. Without a key wrap (one not installed yet, at app start-up)
-/// it's opened without secrets and not kept, so a later read can decrypt it.
+/// `raw`, the stored message `id` from `from`, opened if it's OpenPGP- or S/MIME-protected: from
+/// this cache, or opened now and kept. Without its keys (a key wrap, or S/MIME keys, not
+/// installed yet at app start-up) it's opened without them and not kept, so a later read can
+/// decrypt it.
 pub(crate) fn open(
     store: &Store,
     kw: Option<&Arc<dyn KeyWrap>>,
@@ -54,16 +58,28 @@ pub(crate) fn open(
 ) -> Option<Arc<pgp::Opened>> {
     // Before anything is read, so a close from here on is one this read started before.
     let started = cache().closes_so_far();
-    if !crate::crypto_status::is_protected(raw) {
-        return None;
-    }
-    let open_now = || crate::crypto_status::open_protected(store, kw, raw, from);
-    if kw.is_none() {
-        return open_now().map(Arc::new);
-    }
-    // Without the keys there's nothing to check an entry against: open it now.
-    let Ok(keys) = store.pgp_keys() else {
-        return open_now().map(Arc::new);
+    let kind = crate::crypto_status::protection_kind(raw)?;
+    let open_now = || crate::crypto_status::open_protected(store, kw, id, kind, raw, from);
+    let keys = match kind {
+        Kind::OpenPgp => {
+            if kw.is_none() {
+                return open_now().map(Arc::new);
+            }
+            // Without the keys there's nothing to check an entry against: open it now.
+            let Ok(keys) = store.pgp_keys() else {
+                return open_now().map(Arc::new);
+            };
+            Keys::OpenPgp(keys)
+        }
+        Kind::Smime { .. } => {
+            if !crate::smime_keys::installed().is_installed() {
+                return open_now().map(Arc::new);
+            }
+            let Some(own) = own_certificates(store, id) else {
+                return open_now().map(Arc::new);
+            };
+            Keys::Smime(own)
+        }
     };
     let source = Source {
         len: raw.len(),
@@ -72,6 +88,20 @@ pub(crate) fn open(
     };
     let key = (store.cache_scope().to_owned(), id.0);
     cache().get_or_open(key, source, Instant::now(), started, open_now)
+}
+
+/// The fingerprints of the own certificates of the account message `id` belongs to: the
+/// certificates an S/MIME message is decrypted with. Correspondents' aren't: opening a signed
+/// message may store or refresh one, which mustn't open it again on every read.
+fn own_certificates(store: &Store, id: MessageId) -> Option<Vec<String>> {
+    let account = crate::crypto_status::account_of(store, id)?;
+    let rows = smime::certificates(store, account).ok()?;
+    Some(
+        rows.into_iter()
+            .filter(|row| row.source == SmimeCertSource::Own)
+            .map(|row| row.fingerprint)
+            .collect(),
+    )
 }
 
 /// Drops every opened message of the database `scope` (its account was removed).
@@ -101,8 +131,18 @@ struct Source {
     /// Of the body and the From address, keyed per process, so a sender can't make two bodies
     /// that collide.
     hash: u64,
-    /// Every stored key, as read: one imported, deleted, rewrapped or reassigned is a change.
-    keys: Vec<PgpKeyRow>,
+    /// The keys it was opened with.
+    keys: Keys,
+}
+
+/// What an entry was opened with ([`Source::keys`]).
+#[derive(PartialEq, Eq)]
+enum Keys {
+    /// Every stored OpenPGP key, as read: one imported, deleted, rewrapped or reassigned is a
+    /// change.
+    OpenPgp(Vec<PgpKeyRow>),
+    /// The account's own S/MIME certificates' fingerprints: one imported or deleted is a change.
+    Smime(Vec<String>),
 }
 
 /// One opening: filled by the first reader, who holds its lock while opening, so readers that
@@ -333,7 +373,7 @@ mod tests {
         Source {
             len: 10,
             hash,
-            keys: Vec::new(),
+            keys: Keys::OpenPgp(Vec::new()),
         }
     }
 

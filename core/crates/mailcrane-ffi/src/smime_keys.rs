@@ -346,6 +346,12 @@ impl ForeignSmimeKeys {
         self.0.as_ref().ok_or(NOT_INSTALLED)
     }
 
+    /// Whether the app has installed its keys ([`install_smime_keys`]): before that, every call
+    /// fails, and a failure says nothing about the keys themselves.
+    pub fn is_installed(&self) -> bool {
+        self.0.is_some()
+    }
+
     /// Whether the key under `alias` is in secure hardware; `false` with nothing installed.
     pub fn hardware_backed(&self, alias: &str) -> bool {
         self.0
