@@ -1097,6 +1097,111 @@ async fn a_failed_add_never_revokes_while_another_sign_in_trades_its_code() {
     assert_eq!(server.revoked(), Vec::<String>::new(), "still nothing revoked");
 }
 
+/// #2413 review: a failed add revokes nothing while another sign-in at the
+/// same provider has started and not yet come back from the browser: the
+/// user may already have approved it, and the revoke would end that grant.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_failed_add_never_revokes_while_another_sign_in_is_pending() {
+    let server = FakeTokenEndpoint::start().await.expect("server");
+    let dir = tempfile::tempdir().expect("tempdir");
+    let (path, _) = new_database(&dir);
+    let config = crate::oauth::OAuthProviderConfig {
+        id: "google".into(),
+        authorization_endpoint: "https://auth.example.org/authorize".into(),
+        token_endpoint: server.token_url(),
+        client_id: "client-1".into(),
+        scopes: vec!["mail".into()],
+        redirect_uri: REDIRECT.into(),
+        extra_auth_params: vec![],
+    };
+    let start = crate::oauth::oauth_begin(config, None).expect("begin");
+    let url = url::Url::parse(&start.url).expect("url");
+    let q: std::collections::HashMap<String, String> = url.query_pairs().into_owned().collect();
+    let code = server.authorize(&q["code_challenge"], REDIRECT, "client-1");
+    let secrets = PutFailsOnce {
+        inner: MemorySecretStore::new(),
+        fail_next: AtomicBool::new(true),
+    };
+    assert_eq!(
+        add_signed_in(&server, &path, &secrets, &revocation(&server, true)).await,
+        Err(AddAccountError::SaveFailed)
+    );
+    settled(&server).await;
+    assert_eq!(server.revoked(), Vec::<String>::new(), "nothing revoked");
+    let redirect = format!("{REDIRECT}?code={code}&state={}", q["state"]);
+    let id = crate::oauth::complete_with(redirect, vec![server.root_cert_der().to_vec()])
+        .await
+        .expect("the pending sign-in still finishes");
+    assert!(crate::oauth::finished_access_token(&id).is_some());
+}
+
+/// A keychain that writes and then fails its first put once `fail_next` is
+/// set, and runs `watch` on its first delete: the moment a failed add's
+/// removal deletes the account's secrets, after it decided whether the
+/// grant is shared and before its revoke is under way.
+struct WatchesDelete<'a> {
+    inner: PutWritesThenFails,
+    watched: AtomicBool,
+    watch: Box<dyn Fn() + Send + Sync + 'a>,
+}
+
+impl SecretStore for WatchesDelete<'_> {
+    // Not shared: work runs in the caller (#1816).
+    fn shared(&self) -> Option<std::sync::Arc<dyn SecretStore>> {
+        None
+    }
+    fn put(&self, key: &SecretKey, value: &Secret) -> Result<(), SecretError> {
+        self.inner.put(key, value)
+    }
+    fn get(&self, key: &SecretKey) -> Result<Option<Secret>, SecretError> {
+        self.inner.get(key)
+    }
+    fn delete(&self, key: &SecretKey) -> Result<(), SecretError> {
+        if !self.watched.swap(true, Ordering::SeqCst) {
+            (self.watch)();
+        }
+        self.inner.delete(key)
+    }
+}
+
+/// #2413 review: a failed add counts its removal's revoke as under way
+/// from before it asks whether the grant is shared, so a sign-in that
+/// starts in between waits for that revoke instead of trading its code
+/// while it goes out.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_failed_add_counts_as_revoking_before_it_asks_whether_the_grant_is_shared() {
+    let server = FakeTokenEndpoint::start().await.expect("server");
+    let dir = tempfile::tempdir().expect("tempdir");
+    let (path, _) = new_database(&dir);
+    let p = provider(&server, true);
+    let seen = Mutex::new(Vec::new());
+    let secrets = WatchesDelete {
+        inner: PutWritesThenFails {
+            inner: MemorySecretStore::new(),
+            fail_next: AtomicBool::new(true),
+        },
+        watched: AtomicBool::new(false),
+        watch: Box::new(|| {
+            // The attach's own revoke of the dropped token lands first;
+            // only what the removal holds may still count.
+            let deadline = Instant::now() + HANG_GUARD;
+            while server.revoked().is_empty() && Instant::now() < deadline {
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            std::thread::sleep(Duration::from_millis(300));
+            seen.lock()
+                .expect("lock")
+                .push(mailcrane_core::oauth::revocations_under_way(&p));
+        }),
+    };
+    assert_eq!(
+        add_signed_in(&server, &path, &secrets, &revocation(&server, true)).await,
+        Err(AddAccountError::SaveFailed)
+    );
+    assert_eq!(*seen.lock().expect("lock"), [true], "under way at the delete");
+    settled(&server).await;
+}
+
 /// #2413 review: Google ends the whole grant when any of its refresh tokens
 /// is revoked, so a sign-in that trades its code while a revoke at the same
 /// provider is still under way (a failed add's, or a removal's) could get

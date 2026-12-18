@@ -1173,6 +1173,45 @@ async fn a_sign_in_whose_write_fails_revokes_its_refresh_token() {
     assert_eq!(server.revoke_hints(), ["refresh_token"]);
 }
 
+/// #2413 review: a sign-in's dropped refresh token is counted as being
+/// revoked before `in_use` is asked whether the grant is shared, so a new
+/// sign-in that starts after the check waits for the revoke rather than
+/// trading its code while it goes out. Whatever `in_use` says.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_dropped_token_counts_as_revoking_before_in_use_is_asked() {
+    for shared in [true, false] {
+        let server = FakeTokenEndpoint::start().await.expect("server");
+        let roots = [server.root_cert_der().to_vec()];
+        let p = provider(&server);
+        let secrets = PutFailsOnce {
+            inner: MemorySecretStore::new(),
+            fail_next: std::sync::atomic::AtomicBool::new(true),
+        };
+        let cache = TokenCache::new();
+        let tokens = sign_in(&server).await;
+        let asked = std::sync::Mutex::new(Vec::new());
+        let in_use = || {
+            asked
+                .lock()
+                .expect("lock")
+                .push(mailcrane_core::oauth::revocations_under_way(&p));
+            shared
+        };
+        assert_eq!(
+            cache
+                .save_signed_in(&secrets, DB, 8, &tokens, 0, T, Some(&p), &roots, &in_use)
+                .await,
+            Err(OAuthError::StorageLocked)
+        );
+        assert_eq!(*asked.lock().expect("lock"), [true], "shared: {shared}");
+        assert!(
+            mailcrane_core::oauth::revocations_settled(&p, Duration::from_secs(60)).await,
+            "settled (shared: {shared})"
+        );
+        assert_eq!(server.revoked().len(), usize::from(!shared), "shared: {shared}");
+    }
+}
+
 /// Every event's fields, from the thread it's the default on.
 #[derive(Default)]
 struct Captured(std::sync::Mutex<String>);

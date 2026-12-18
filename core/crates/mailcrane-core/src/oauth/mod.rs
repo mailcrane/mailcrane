@@ -22,7 +22,7 @@ pub use flow::{
     begin, complete, redirect_state, refresh, revoke, AuthRequest, PendingAuth, Tokens,
 };
 pub use provider::OAuthProvider;
-pub use revoking::{revocations_settled, Revoking};
+pub use revoking::{revocations_settled, revocations_under_way, Revoking};
 pub use tokens::{AccessToken, AfterSave, TokenCache};
 
 /// The process-wide access-token cache (memory only), shared by sync,

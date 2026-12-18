@@ -63,3 +63,11 @@ pub async fn revocations_settled(provider: &OAuthProvider, limit: Duration) -> b
         .is_ok_and(|seen| seen.is_ok());
     settled
 }
+
+/// Whether a revocation at `provider`'s server is under way right now
+/// (#2413 review): [`revocations_settled`] without the wait.
+pub fn revocations_under_way(provider: &OAuthProvider) -> bool {
+    under_way()
+        .borrow()
+        .contains_key(provider.token_endpoint.as_str())
+}
