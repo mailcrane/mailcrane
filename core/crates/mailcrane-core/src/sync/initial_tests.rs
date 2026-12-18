@@ -680,9 +680,14 @@ async fn a_stored_folder_whose_name_holds_a_nul_is_passed_over_not_failed() {
     let mut session = connect(&imap).await;
     let listed = session.list_folders().await.expect("list");
     assert!(listed.skipped.contains("Arc\0hive"), "{listed:?}");
-    mailcrane_imap::save_folders(&store, account, &listed).expect("save");
+    crate::account::stored::save_listed_folders(&store, account, &listed, &events).expect("save");
     let row = store.get_folder(nul).expect("get").expect("kept");
     assert!(!row.details.selectable);
+    // The app is told the folder changed (#2480 review).
+    assert!(events
+        .all()
+        .iter()
+        .any(|e| matches!(e, CoreEvent::FolderChanged { folder_id } if *folder_id == nul)));
 
     let mut syncer = FolderSyncer::new(
         &store,

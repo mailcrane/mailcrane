@@ -517,6 +517,15 @@ fn a_stored_folder_whose_name_holds_a_nul_is_kept_but_not_selectable() {
         assert!(saved.removed.is_empty(), "pass {pass}: nothing removed");
         // Only the listed folders, in order: callers zip them with the list.
         assert_eq!(saved.ids, first.ids, "pass {pass}");
+        // Reported as changed once, when marked; not again.
+        let mut reported = saved.marked.clone();
+        reported.sort_by_key(|id| id.0);
+        let mut expected: Vec<FolderId> = marked.iter().map(|(id, _)| *id).collect();
+        expected.sort_by_key(|id| id.0);
+        if pass > 0 {
+            expected.clear();
+        }
+        assert_eq!(reported, expected, "pass {pass}");
         for (id, before) in &marked {
             let after = details(&store, *id);
             assert!(!after.selectable, "pass {pass}: {:?}", before.remote_name);

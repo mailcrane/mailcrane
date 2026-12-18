@@ -1122,6 +1122,9 @@ pub struct SavedFolders {
     /// Moves queued into the removed folders, undone and dropped (#1430),
     /// for the caller to report.
     pub dropped: Vec<DroppedOp>,
+    /// Kept folders just marked not selectable because their name holds a
+    /// NUL (#2480), for the caller to report as changed. Empty once marked.
+    pub marked: Vec<FolderId>,
 }
 
 /// Saves listed folders to the store in one transaction, keyed by their
@@ -1303,6 +1306,7 @@ pub fn save_folder_list(
         ids,
         removed,
         dropped,
+        marked: unselectable,
     })
 }
 
