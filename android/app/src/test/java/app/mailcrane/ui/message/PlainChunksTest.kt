@@ -13,11 +13,15 @@ class PlainChunksTest {
     private fun assertWellCut(
         text: String,
         maxChunk: Int = PLAIN_CHUNK_CHARS,
+        proseMax: Int = PLAIN_PROSE_CHARS,
     ): List<String> {
-        val chunks = chunkPlain(text, maxChunk)
+        val chunks = chunkPlain(text, maxChunk, proseMax)
         assertEquals("joined, the pieces are the text", text, chunks.joinToString(""))
         for ((i, chunk) in chunks.withIndex()) {
-            assertTrue("piece $i is ${chunk.length} long", chunk.length <= maxChunk)
+            // Only a whole paragraph of words may be longer than a piece.
+            val whole = (i == 0 || chunks[i - 1].endsWith('\n')) && (i == chunks.lastIndex || chunk.endsWith('\n'))
+            val words = chunk.length <= proseMax && chunk.split(' ', '\n', '\r').all { it.length < maxChunk }
+            assertTrue("piece $i is ${chunk.length} long", chunk.length <= maxChunk || (whole && words))
             if (text.isNotEmpty()) assertTrue("piece $i is empty", chunk.isNotEmpty())
             assertFalse("piece $i ends inside a surrogate pair", chunk.last().isHighSurrogate())
             assertFalse("piece $i starts inside a surrogate pair", chunk.first().isLowSurrogate())
@@ -142,13 +146,56 @@ class PlainChunksTest {
     }
 
     @Test
+    fun aParagraphOfWordsUnderTheProseLimitIsOnePiece() {
+        // A paragraph a client sent as one unwrapped line: cut, it would break mid-sentence (#2250 review).
+        val paragraph = "The quick brown fox jumps over the lazy dog. ".repeat(200) + "\n"
+        val chunks = assertWellCut("a".repeat(2_500) + "\n" + paragraph + "end")
+        assertTrue(paragraph in chunks)
+        // Past the prose limit, or with a run of no spaces as long as a piece, it is cut as before.
+        assertTrue(chunkPlain("The quick brown fox jumps over the lazy dog. ".repeat(600)).size > 1)
+        val run = "x".repeat(PLAIN_CHUNK_CHARS) + " words".repeat(100)
+        assertTrue(chunkPlain(run).size > 1)
+    }
+
+    @Test
+    fun anEmojiModifierOrFlagIsNotCutFromItsBase() {
+        // A thumbs up with a skin tone: two surrogate pairs that are one picture.
+        for (offset in 0..3) {
+            val toned = "a".repeat(offset) + "👍🏽".repeat(2_000)
+            for (chunk in assertWellCut(toned)) assertFalse(chunk.codePointAt(0) in 0x1F3FB..0x1F3FF)
+        }
+        // Flags are pairs of regional indicators: a piece always starts on the first of a pair.
+        for (offset in 0..3) {
+            val flags = "a".repeat(offset) + "🇬🇧".repeat(2_000)
+            var at = 0
+            for (chunk in assertWellCut(flags)) {
+                val indicators = flags.substring(0, at).count { it == '\uD83C' }
+                assertEquals("piece at $at starts mid-flag", 0, indicators % 2)
+                at += chunk.length
+            }
+        }
+    }
+
+    @Test
+    fun aSoftCutDoesNotLeaveAMarkAtTheStartOfAPiece() {
+        // After a "." or a space, a combining mark belongs to it: the cut goes elsewhere.
+        val dotted = "abc.\u0301".repeat(1_000)
+        for (chunk in assertWellCut(dotted)) assertFalse(chunk.first() == '\u0301')
+        val spaced = "abc \u0301".repeat(1_000)
+        for (chunk in assertWellCut(spaced, proseMax = 0)) assertFalse(chunk.first() == '\u0301')
+        // A supplementary combining mark (two UTF-16 units) is read as one.
+        val supplementary = "a\uD804\uDCB9".repeat(2_000)
+        for (chunk in assertWellCut(supplementary)) assertFalse(chunk.codePointAt(0) == 0x110B9)
+    }
+
+    @Test
     fun randomTextKeepsEveryProperty() {
         val random = Random(42)
         val pieces = listOf("a", "b ", ".", "/", "\n", "\r\n", "😀", "é", "م", " ", "x".repeat(50))
         repeat(200) {
             val max = random.nextInt(4, 120)
             val text = buildString { repeat(random.nextInt(0, 2_000)) { append(pieces[random.nextInt(pieces.size)]) } }
-            assertWellCut(text, max)
+            assertWellCut(text, max, proseMax = 3 * max)
         }
     }
 
@@ -166,8 +213,8 @@ class PlainChunksTest {
     fun aPieceOfACutParagraphTakesTheParagraphsDirection() {
         val arabic = "مرحبا "
         // A right-to-left paragraph cut where a piece starts with Latin and digits: every piece is right-to-left.
-        val rtl = arabic.repeat(300) + "Latin 123 ".repeat(300) + arabic.repeat(300) + "\n"
-        val ltr = "English 42 ".repeat(400) + "\n"
+        val rtl = arabic.repeat(1_000) + "Latin 123 ".repeat(1_000) + arabic.repeat(1_000) + "\n"
+        val ltr = "English 42 ".repeat(1_000) + "\n"
         val short = "م\n"
         val chunks = assertWellCut(rtl + ltr + short)
         val directions = continuedDirections(chunks)
@@ -182,7 +229,7 @@ class PlainChunksTest {
 
     @Test
     fun aCutParagraphWithNoStrongCharacterIsLeftToTheDefault() {
-        val directions = continuedDirections(chunkPlain("1234 ".repeat(1_000)))
+        val directions = continuedDirections(chunkPlain("1234 ".repeat(3_000)))
         assertTrue(directions.size > 1)
         assertTrue(directions.all { it == null })
     }

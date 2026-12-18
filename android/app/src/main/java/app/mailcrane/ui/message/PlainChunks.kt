@@ -13,6 +13,14 @@ internal const val PLAIN_CHUNK_CHARS = 2_000
  */
 internal const val PLAIN_SHOWN_CHARS = 200_000
 
+/**
+ * The longest paragraph of ordinary words kept in one `Text` although it is over [PLAIN_CHUNK_CHARS] (#2250 review).
+ * Pieces are separate `Text`s, so a cut ends a line short and the next piece starts a new one: a mid-sentence break
+ * in prose a client sent as one unwrapped line. Text that wraps at spaces lays out in about linear time, so such a
+ * paragraph is cut only past this length; a run with no space longer than a piece is what froze, and is always cut.
+ */
+internal const val PLAIN_PROSE_CHARS = 10_000
+
 /** How far back from the window's end a cut looks for a better place: the final quarter of the window. */
 private const val SOFT_CUT_SHARE = 4
 
@@ -32,13 +40,17 @@ private const val CUT_AFTER = "/-_.,?"
  * - A paragraph longer than [maxChunk] starts a piece of its own and is cut: after the last whitespace in the final
  *   quarter of the window, so a word under that length is not split; else after the last of [CUT_AFTER] there;
  *   else at the window's end, stepped back so as not to land between the halves of a surrogate pair or before a
- *   combining mark, joiner or variation selector. Its pieces hold that paragraph only (see [continuedDirections]).
+ *   combining mark, joiner, modifier or variation selector. Its pieces hold that paragraph only (see
+ *   [continuedDirections]).
+ * - Except a paragraph of at most [proseMax] characters with no run of [maxChunk] or more non-space characters: it
+ *   wraps quickly, so it stays one piece rather than show a break mid-sentence.
  *
  * One pass, linear in the length, no regex.
  */
 internal fun chunkPlain(
     text: String,
     maxChunk: Int = PLAIN_CHUNK_CHARS,
+    proseMax: Int = PLAIN_PROSE_CHARS,
 ): List<String> {
     // Four at least, so a hard cut can step back over a surrogate pair, and leave a character before a line ending,
     // and still move forward.
@@ -52,6 +64,12 @@ internal fun chunkPlain(
         val paragraphEnd = if (newline < 0) text.length else newline + 1
         if (paragraphEnd - pos > max) {
             if (chunkStart < pos) chunks += text.substring(chunkStart, pos)
+            if (paragraphEnd - pos <= proseMax && longestRun(text, pos, paragraphEnd) < max) {
+                chunks += text.substring(pos, paragraphEnd)
+                chunkStart = paragraphEnd
+                pos = paragraphEnd
+                continue
+            }
             // The paragraph's text without its line ending: a piece is never only "\n" or "\r\n", which would draw as
             // an empty line of its own.
             var contentEnd = paragraphEnd
@@ -75,6 +93,21 @@ internal fun chunkPlain(
     return chunks
 }
 
+/** The longest run of non-whitespace characters in [text] from [start] to [end]. */
+private fun longestRun(
+    text: String,
+    start: Int,
+    end: Int,
+): Int {
+    var longest = 0
+    var run = 0
+    for (i in start until end) {
+        run = if (text[i].isWhitespace()) 0 else run + 1
+        if (run > longest) longest = run
+    }
+    return longest
+}
+
 /** Where to end the piece of [text] that starts at [start], given that the paragraph runs past [end]. */
 private fun cutPoint(
     text: String,
@@ -82,12 +115,13 @@ private fun cutPoint(
     end: Int,
 ): Int {
     val floor = end - (end - start) / SOFT_CUT_SHARE
-    for (i in end - 1 downTo floor) if (text[i].isWhitespace()) return i + 1
-    for (i in end - 1 downTo floor) if (text[i] in CUT_AFTER) return i + 1
+    // A soft cut is skipped where the next character belongs with this one (a space or "." can carry a mark too).
+    for (i in end - 1 downTo floor) if (text[i].isWhitespace() && !joinsPrevious(text, start, i + 1)) return i + 1
+    for (i in end - 1 downTo floor) if (text[i] in CUT_AFTER && !joinsPrevious(text, start, i + 1)) return i + 1
     var cut = end
     val lowest = maxOf(start + 1, end - HARD_CUT_STEP_BACK)
-    while (cut > lowest && joinsPrevious(text, cut)) cut--
-    if (cut == lowest && joinsPrevious(text, cut)) {
+    while (cut > lowest && joinsPrevious(text, start, cut)) cut--
+    if (cut == lowest && joinsPrevious(text, start, cut)) {
         // A run of marks longer than the step back: only keep a surrogate pair whole.
         cut = end
         if (text[cut].isLowSurrogate() && text[cut - 1].isHighSurrogate()) cut--
@@ -95,23 +129,48 @@ private fun cutPoint(
     return cut
 }
 
-/** Whether the character at [at] in [text] belongs with the one before it, so a cut must not go between them. */
+/**
+ * Whether the character at [at] in [text] belongs with the one before it, so a cut must not go between them: the
+ * halves of a surrogate pair, a joiner on either side, a variation selector, an emoji skin-tone modifier or tag, a
+ * combining mark (supplementary ones too, read by code point), or the second regional indicator of a flag. [start]
+ * is where the current piece starts, a place where no flag is open, for counting regional indicators.
+ */
 private fun joinsPrevious(
     text: String,
+    start: Int,
     at: Int,
 ): Boolean {
-    val c = text[at]
-    val before = text[at - 1]
-    if (c.isLowSurrogate() && before.isHighSurrogate()) return true
+    if (text[at].isLowSurrogate() && text[at - 1].isHighSurrogate()) return true
+    val c = text.codePointAt(at)
+    val before = text.codePointBefore(at)
     if (c == ZERO_WIDTH_JOINER || before == ZERO_WIDTH_JOINER) return true
-    if (c in '︀'..'️') return true
+    if (c in 0xFE00..0xFE0F || c in 0xE0100..0xE01EF) return true
+    if (c in 0x1F3FB..0x1F3FF || c in 0xE0020..0xE007F) return true
+    if (isRegionalIndicator(c) && isRegionalIndicator(before)) return regionalIndicatorsBefore(text, start, at) % 2 == 1
     val type = Character.getType(c).toByte()
     return type == Character.NON_SPACING_MARK ||
         type == Character.ENCLOSING_MARK ||
         type == Character.COMBINING_SPACING_MARK
 }
 
-private const val ZERO_WIDTH_JOINER = '‍'
+private fun isRegionalIndicator(codePoint: Int) = codePoint in 0x1F1E6..0x1F1FF
+
+/** How many regional indicators run back from [at] to [start]: an odd count means [at] ends a flag's pair. */
+private fun regionalIndicatorsBefore(
+    text: String,
+    start: Int,
+    at: Int,
+): Int {
+    var count = 0
+    var i = at
+    while (i > start && isRegionalIndicator(text.codePointBefore(i))) {
+        count++
+        i -= Character.charCount(text.codePointBefore(i))
+    }
+    return count
+}
+
+private const val ZERO_WIDTH_JOINER = 0x200D
 
 /**
  * For each of [chunks] (from [chunkPlain]), the direction its `Text` must take, or null to take its own: true for

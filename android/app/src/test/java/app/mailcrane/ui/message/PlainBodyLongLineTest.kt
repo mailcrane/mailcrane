@@ -146,7 +146,9 @@ class PlainBodyLongLineTest {
     fun aPieceContinuingARightToLeftParagraphStaysRightToLeft() {
         val arabic = "مرحبا "
         // The second piece starts with Latin words: on its own it would be left to right.
-        show(arabic.repeat(330) + "Latin words and 123 ".repeat(200) + "\nEnglish after.")
+        // Over the prose limit, so the paragraph is cut although it has spaces.
+        val body = arabic.repeat(330) + "Latin words and 123 ".repeat(600) + "\nEnglish after."
+        show(body)
         val second = layout("message-plain-1")
         assertTrue(
             second.layoutInput.text.text
@@ -154,7 +156,7 @@ class PlainBodyLongLineTest {
         )
         assertEquals(Rtl, second.getParagraphDirection(0))
         // The next paragraph, in a piece of its own, takes its own direction again (#1344).
-        val last = layout("message-plain-3")
+        val last = layout("message-plain-${chunkPlain(body).lastIndex}")
         assertEquals(Ltr, last.getParagraphDirection(last.layoutInput.text.length - 1))
     }
 
