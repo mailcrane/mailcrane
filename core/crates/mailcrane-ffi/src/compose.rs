@@ -937,7 +937,8 @@ pub enum SchemeChoiceReason {
     NoCommonScheme,
     /// Not S/MIME: the platform keystore couldn't say whether the sender's
     /// key is there (`install_smime_keys` not called yet, or it failed), so
-    /// the sender may well have a certificate. Never ask them to import one.
+    /// the sender may well have a certificate. Never ask them to import one;
+    /// `scheme` is `None`, so nothing is suggested until it answers.
     KeystoreUnavailable,
 }
 
@@ -1040,6 +1041,9 @@ fn choose_scheme_with(
         SchemeChoiceReason::NoOwnCertificate | SchemeChoiceReason::NoCommonScheme
     ) && ops.unreachable.load(Ordering::Relaxed)
     {
+        // No suggestion either: OpenPGP could stick on the draft for a sender
+        // whose S/MIME key the keystore will find once it answers.
+        chosen.scheme = None;
         chosen.reason = SchemeChoiceReason::KeystoreUnavailable;
     }
     Ok(chosen)

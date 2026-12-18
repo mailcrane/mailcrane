@@ -331,6 +331,28 @@ fn choose_scheme_is_exported_with_its_reasons() {
         .fail_with(Some(SmimeKeysError::AuthenticationRequired));
     let refused = choose(&w.keys, w.account.0, &[OSCAR], true).unwrap();
     assert_eq!(refused.reason, SchemeChoiceReason::KeystoreUnavailable);
+    // Not OpenPGP in its place either, even where Autocrypt could sign or encrypt.
+    for encrypt in [false, true] {
+        let refused = choose_scheme_with(
+            &w.db,
+            &w.keys,
+            w.account.0,
+            ALICE,
+            &[OSCAR.to_owned()],
+            encrypt,
+            AutocryptRecommendation::Encrypt,
+            NOW,
+        )
+        .unwrap();
+        assert_eq!(
+            refused,
+            SchemeChoice {
+                scheme: None,
+                reason: SchemeChoiceReason::KeystoreUnavailable,
+            },
+            "encrypt {encrypt}"
+        );
+    }
     w.fake.fail_with(None);
     // An account with no certificates at all is still told so.
     let other = w.store.insert_account(&account("bob@example.org")).unwrap();
@@ -347,11 +369,11 @@ fn choose_scheme_is_exported_with_its_reasons() {
     .unwrap();
     let own = choose(&w.keys, other.0, &[OSCAR], true).unwrap();
     assert_eq!(own.reason, SchemeChoiceReason::NoOwnCertificate);
-    // OpenPGP when Autocrypt can encrypt and S/MIME can't.
+    // OpenPGP when Autocrypt can encrypt and S/MIME can't (bob's account has no certificate).
     let pgp = choose_scheme_with(
         &w.db,
-        &not_installed(),
-        w.account.0,
+        &w.keys,
+        other.0,
         ALICE,
         &[OSCAR.to_owned()],
         true,
