@@ -790,23 +790,23 @@ fn open_gives_up_not_while_the_open_before_it_is_still_downloading() {
     let list = ids(&path, folder);
     let before = engine.pool.holder_heard(account);
 
+    // Timed from before the first open starts, so the whole trickle falls
+    // inside and no stall of the runner before the second starts shortens
+    // it (#2471 review).
+    let started = Instant::now();
     let (first, second) = std::thread::scope(|scope| {
         let first = scope.spawn(|| engine.fetch_body(list[0]));
         // The first holds the connection and hears its server; the second
         // queues behind it.
         until_heard_by_the_pool(&engine, account, before);
-        let started = Instant::now();
+        let queued = Instant::now();
         let second = engine.fetch_body(list[1]);
-        (first.join().expect("first"), (second, started.elapsed()))
+        (first.join().expect("first"), (second, queued.elapsed()))
     });
     assert_eq!(first, Ok(()));
     assert_eq!(second.0, Ok(()), "the second open, after {:?}", second.1);
-    // The only bound on time, a lower one: the wait outlasted the limit.
-    assert!(
-        second.1 > SLOW_LIMIT,
-        "it waited past the limit: {:?}",
-        second.1
-    );
+    // The only bound on time, a lower one: the scenario outlasted the limit.
+    waited_past_the_limit(started);
     assert!(errors(&listener).is_empty());
     assert!(body_of(&path, list[1]).is_some());
 }
@@ -983,6 +983,15 @@ fn until_heard_by_the_pool(engine: &SyncEngine, account: AccountId, before: Opti
     }
 }
 
+/// Asserts that more than [`SLOW_LIMIT`] has passed since `started`, taken
+/// before the holder whose answer trickles was started: the holder can't
+/// let go before its trickle ends, so a runner stall at any point can't
+/// make this fail, only lengthen it (#2471 review).
+fn waited_past_the_limit(started: Instant) {
+    let took = started.elapsed();
+    assert!(took > SLOW_LIMIT, "it waited past the limit: {took:?}");
+}
+
 /// Waits until `hold`'s server has met the held command.
 fn until_reached(runtime: &tokio::runtime::Runtime, hold: &Hold) {
     runtime
@@ -1088,6 +1097,9 @@ fn search_waits_behind_a_sync_that_keeps_hearing_from_its_server() {
     let trickle = twin(&runtime, &s.imap, select_trickling());
     s.move_to(&trickle);
     let gate = s.engine.account_lock(s.account);
+    // Timed from before the sync starts, so the whole trickle falls inside
+    // and no stall of the runner before the search starts shortens it.
+    let started = Instant::now();
     let sync = {
         let engine = s.engine.clone();
         let folder = s.folder.0;
@@ -1097,8 +1109,8 @@ fn search_waits_behind_a_sync_that_keeps_hearing_from_its_server() {
 
     let (searched, took) = search_guarded(&s.engine, s.folder.0, "Message");
     assert_eq!(searched, Ok(()), "after {took:?}");
-    // The only bound on time, a lower one: the wait outlasted the limit.
-    assert!(took > SLOW_LIMIT, "it waited past the limit: {took:?}");
+    // The only bound on time, a lower one: the scenario outlasted the limit.
+    waited_past_the_limit(started);
     assert!(sync.join().expect("sync").is_ok());
     assert!(errors(&s.listener).is_empty());
 }
@@ -1116,6 +1128,8 @@ fn search_waits_behind_a_pooled_job_that_keeps_hearing_from_its_server() {
     s.move_to(&trickle);
     let gate = s.engine.account_lock(s.account);
     let before = s.engine.pool.holder_heard(s.account);
+    // Timed from before the job starts, as above.
+    let started = Instant::now();
     let (started_tx, started_rx) = std::sync::mpsc::channel();
     let job = {
         let engine = s.engine.clone();
@@ -1141,8 +1155,8 @@ fn search_waits_behind_a_pooled_job_that_keeps_hearing_from_its_server() {
 
     let (searched, took) = search_guarded(&s.engine, s.folder.0, "Message");
     assert_eq!(searched, Ok(()), "after {took:?}");
-    // The only bound on time, a lower one: the wait outlasted the limit.
-    assert!(took > SLOW_LIMIT, "it waited past the limit: {took:?}");
+    // The only bound on time, a lower one: the scenario outlasted the limit.
+    waited_past_the_limit(started);
     assert!(job.join().expect("job").is_ok());
     assert!(errors(&s.listener).is_empty());
 }
@@ -1403,6 +1417,8 @@ fn jmap_search_waits_behind_a_holder_that_keeps_hearing_from_its_server() {
     lengthen(&engine);
     listener.0.lock().expect("events").clear();
     let gate = engine.account_lock(account);
+    // Timed from before the holder starts, so all its 60 pauses fall inside.
+    let started = Instant::now();
     let (taken_tx, taken_rx) = std::sync::mpsc::channel();
     let holder = {
         let gate = gate.clone();
@@ -1423,7 +1439,7 @@ fn jmap_search_waits_behind_a_holder_that_keeps_hearing_from_its_server() {
 
     let (searched, took) = search_guarded(&engine, inbox, "needle");
     assert_eq!(searched, Ok(()), "after {took:?}");
-    assert!(took > SLOW_LIMIT, "it waited past the limit: {took:?}");
+    waited_past_the_limit(started);
     holder.join().expect("holder");
     assert!(errors(&listener).is_empty());
 }
