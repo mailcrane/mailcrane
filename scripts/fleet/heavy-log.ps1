@@ -115,6 +115,83 @@ function Add-HeavyLogRow([DateTime] $Started, [string] $Seat, [string] $Class, $
     }
 }
 
+# The kill log (#1589): one row per run that was killed or died without a normal exit, for the coach to count
+# the runs lost to low memory. Columns:
+#   time_utc,seat,command_class,exit,run_s,free_mb_start,free_mb_end
+# At %LOCALAPPDATA%\mailcrane\heavy-kills.csv (MAILCRANE_HEAVY_KILLS_FILE overrides; with MAILCRANE_HEAVY_MUTEX set
+# and no override nothing is written, as for the log). At 1 MB (MAILCRANE_HEAVY_KILLS_MAX_BYTES; a value that isn't a
+# number is 1 MB) it moves to heavy-kills.1.csv. A free-memory field that couldn't be read is empty, never 0.
+$script:HeavyKillsHeader = 'time_utc,seat,command_class,exit,run_s,free_mb_start,free_mb_end'
+
+function Get-HeavyKillsPath {
+    if ($env:MAILCRANE_HEAVY_KILLS_FILE) { return $env:MAILCRANE_HEAVY_KILLS_FILE }
+    if ($env:MAILCRANE_HEAVY_MUTEX) { return $null }
+    return (Join-Path (Join-Path $env:LOCALAPPDATA 'mailcrane') 'heavy-kills.csv')
+}
+
+# Whether an exit is a kill: none at all, a negative code (Windows NTSTATUS, Ctrl-C -1073741510, -1073740791), or
+# the signal codes 137 and 143. Exit 0 and ordinary failures (1, 2, ...) are not.
+function Test-HeavyKillExit($ExitCode) {
+    if ($null -eq $ExitCode -or "$ExitCode" -eq '') { return $true }
+    $n = 0L
+    if (-not [long]::TryParse("$ExitCode", [ref] $n)) { return $true }
+    return ($n -lt 0 -or $n -eq 137 -or $n -eq 143)
+}
+
+# Available memory in MB now, or $null when unknown (a 0 is unknown too, #1636). Read as the gate's Get-FreeMB does:
+# the perf counter, 3 tries 500 ms apart (a 0 is retried), then the OS's free memory when no try gave a reading, so
+# under memory pressure, when WMI is slow, the end reading is still there (review, #1589).
+function Read-HeavyFreeMB {
+    if ($env:MAILCRANE_HEAVY_FREE_MB_FILE) {
+        $mb = 0
+        try { $mb = [int](Get-Content -Raw $env:MAILCRANE_HEAVY_FREE_MB_FILE).Trim() } catch {}
+        if ($mb -gt 0) { return $mb }
+        return $null
+    }
+    for ($try = 1; $try -le 3; $try++) {
+        try {
+            $perf = Get-CimInstance Win32_PerfFormattedData_PerfOS_Memory -ErrorAction Stop
+            if ($perf -and [int]$perf.AvailableMBytes -gt 0) { return [int]$perf.AvailableMBytes }
+        } catch {}
+        if ($try -lt 3) { Start-Sleep -Milliseconds 500 }
+    }
+    try {
+        $os = Get-CimInstance Win32_OperatingSystem -ErrorAction Stop
+        if ($os -and [int]($os.FreePhysicalMemory / 1024) -gt 0) { return [int]($os.FreePhysicalMemory / 1024) }
+    } catch {}
+    return $null
+}
+
+# Appends one kill row. Called with the log's mutex held, after the run's heavy-log row (so once per run, by the
+# run's .logged marker). A failed write is one line on stderr and never changes the run.
+function Add-HeavyKillRow([DateTime] $Started, [string] $Seat, [string] $Class, $ExitCode, $RunSeconds, $FreeStart, $FreeEnd) {
+    $path = $null
+    try {
+        $path = Get-HeavyKillsPath
+        if (-not $path) { return }
+        $dir = Split-Path -Parent $path
+        if ($dir) { New-Item -ItemType Directory -Force $dir | Out-Null }
+        $safeSeat = ($Seat -replace '[^A-Za-z0-9._-]', '_')
+        $safeClass = ($Class -replace '[^A-Za-z0-9._-]', '_')
+        $fields = @(
+            $Started.ToUniversalTime().ToString('yyyy-MM-ddTHH:mm:ssZ', [Globalization.CultureInfo]::InvariantCulture), $safeSeat, $safeClass,
+            (Format-HeavyLogNumber $ExitCode), (Format-HeavyLogNumber $RunSeconds), (Format-HeavyLogNumber $FreeStart), (Format-HeavyLogNumber $FreeEnd)
+        )
+        $max = 1MB
+        $parsed = 0L
+        if ($env:MAILCRANE_HEAVY_KILLS_MAX_BYTES -and [long]::TryParse($env:MAILCRANE_HEAVY_KILLS_MAX_BYTES, [ref] $parsed) -and $parsed -gt 0) { $max = $parsed }
+        if ((Test-Path -LiteralPath $path) -and (Get-Item -LiteralPath $path).Length -ge $max) {
+            Move-Item -Force -LiteralPath $path -Destination ([IO.Path]::ChangeExtension($path, '1.csv'))
+        }
+        $text = ''
+        if (-not (Test-Path -LiteralPath $path)) { $text = "$script:HeavyKillsHeader`r`n" }
+        $text += ($fields -join ',') + "`r`n"
+        [IO.File]::AppendAllText($path, $text, (New-Object Text.UTF8Encoding $false))
+    } catch {
+        [Console]::Error.WriteLine("heavy: couldn't record the kill in $path ($($_.Exception.Message))")
+    }
+}
+
 # Runs $Body with the log's mutex held (same thread, so an Add-HeavyLogRow inside it takes it again at once).
 # Throws when the mutex can't be had within 5 s.
 function Use-HeavyLogLock([string] $LockName, [scriptblock] $Body) {
@@ -146,6 +223,10 @@ function Test-HeavyJobRecordLogged([string] $RecordPath, [long] $StartTicks) {
 # this caller gave it, so a run that ended by itself, or one another stopper is logging, is left alone) and no
 # row was written for the run yet.
 function Add-HeavyLogRowForRecord([string] $RecordPath, [string[]] $Accept, [string] $LockName) {
+    # Read before the log's mutex is taken (a slow reading never holds up other writers), and only for a kill.
+    # Only on the watchdog's own path: -Release can log a killed run hours after it died, and that reading would be
+    # the memory at that later moment, not the run's end.
+    $freeEnd = if ($Accept.Count -eq 1 -and $Accept[0] -eq 'killed') { Read-HeavyFreeMB } else { $null }
     try {
         Use-HeavyLogLock $LockName {
             $r = Get-Content -Raw -LiteralPath $RecordPath -ErrorAction Stop | ConvertFrom-Json
@@ -158,6 +239,12 @@ function Add-HeavyLogRowForRecord([string] $RecordPath, [string[]] $Accept, [str
             # The class the run gave itself; split from its (cut) command line only for a record without one.
             $class = if ($r.class) { "$($r.class)" } else { Get-HeavyCommandClass @("$($r.command)" -split ' ') }
             Add-HeavyLogRow ([DateTime]::new($since, [DateTimeKind]::Utc)) "$($r.seat)" $class $wait $ran $null $null $null $null "$($r.exit)" $LockName
+            # The watchdog's 'killed' is a kill (#1589); -Cancel and -Release are the user's own stops.
+            # Only a run that held a slot: the watchdog starts before the slot, and a run killed while it waited
+            # (a fleet restart) never ran, so it is not a run lost to low memory.
+            if ("$($r.exit)" -eq 'killed' -and $r.heldTicks) {
+                Add-HeavyKillRow ([DateTime]::new($since, [DateTimeKind]::Utc)) "$($r.seat)" $class $null $ran $r.freeMb $freeEnd
+            }
             Set-HeavyJobRecordLogged $RecordPath ([long]$r.pidStart)
         }
     } catch {

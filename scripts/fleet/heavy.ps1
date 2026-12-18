@@ -624,6 +624,8 @@ function Write-LogRow([string] $Outcome, $ExitCode) {
     $held = $script:logHeldAt
     $wait = if ($held) { ($held - $script:logStarted).TotalSeconds } else { ($now - $script:logStarted).TotalSeconds }
     $ran = if ($held) { ($now - $held).TotalSeconds } else { 0 }
+    # Read before the log's mutex is taken: a slow reading under memory pressure never holds up other writers.
+    $freeEnd = if ($held -and (Test-HeavyKillExit $ExitCode)) { Read-HeavyFreeMB } else { $null }
     try {
         Use-HeavyLogLock $mutexName {
             # A row written for this run already (by a stopper that thought it gone) isn't written twice. Its
@@ -631,6 +633,10 @@ function Write-LogRow([string] $Outcome, $ExitCode) {
             $haveRecord = $script:jobRecordPath -and $script:myStart
             if ($haveRecord -and (Test-HeavyJobRecordLogged $script:jobRecordPath $script:myStart)) { return }
             Add-HeavyLogRow $script:logStarted (Get-Seat) (Get-HeavyCommandClass $Command) $wait $ran $ExitCode $seen.peak $seen.freeStart $seen.freeMin $Outcome $mutexName
+            # A run killed or ended without a normal exit also gets a row in the kill log (#1589).
+            if ($held -and (Test-HeavyKillExit $ExitCode)) {
+                Add-HeavyKillRow $script:logStarted (Get-Seat) (Get-HeavyCommandClass $Command) $ExitCode $ran $seen.freeStart $freeEnd
+            }
             if ($haveRecord) { Set-HeavyJobRecordLogged $script:jobRecordPath $script:myStart }
         }
     } catch {
@@ -1250,7 +1256,7 @@ function Write-JobRecord($EndedTicks = $null, $ExitCode = $null) {
             target = $jobTarget; server = [bool]$serverBuilds; sinceTicks = $script:jobSince; endedTicks = $EndedTicks; exit = $ExitCode
             # Whether this run waits for a slot (false once it holds one, and at its end, a server's too) and
             # whether it is a stress run, from its whole command line (#2013).
-            heldTicks = $script:jobHeldTicks; class = $jobClass; stress = [bool]$script:isStress; waiting = ($null -eq $EndedTicks -and $script:jobWaiting)
+            freeMb = $script:jobFreeMb; heldTicks = $script:jobHeldTicks; class = $jobClass; stress = [bool]$script:isStress; waiting = ($null -eq $EndedTicks -and $script:jobWaiting)
         } | ConvertTo-Json -Compress | Set-Content -Encoding utf8 -LiteralPath $jobRecordPath -ErrorAction Stop
     } catch {}
 }
@@ -1493,6 +1499,7 @@ try {
         # Checked again while holding the slot: another job may have taken the memory meanwhile. Not for
         # disk-sweep, which never waits for memory.
         $freeNow = Get-FreeMB
+        $script:jobFreeMb = if ($freeNow -gt 0) { $freeNow } else { $null }
         if (-not $isSweep -and ($null -eq $freeNow -or $freeNow -lt $needMB)) {
             Release-Slots
             $jobWaiting = $true
