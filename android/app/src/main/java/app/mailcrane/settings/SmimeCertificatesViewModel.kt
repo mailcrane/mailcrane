@@ -138,7 +138,11 @@ class SmimeCertificatesViewModel
             val prompt = start.prompt ?: return
             if (prompt.importing) return
             mutableState.update { it.copy(prompt = prompt.copy(importing = true)) }
-            val known = start.certificates.orEmpty().map { it.fingerprint }.toSet()
+            val known =
+                start.certificates
+                    .orEmpty()
+                    .map { it.fingerprint }
+                    .toSet()
             viewModelScope.launch {
                 val secret = password.encodeToByteArray()
                 try {

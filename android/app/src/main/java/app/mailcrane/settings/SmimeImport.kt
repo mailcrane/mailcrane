@@ -174,7 +174,11 @@ internal fun SmimePasswordDialog(
                     keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Password, autoCorrectEnabled = false),
                     trailingIcon = {
                         TextButton(onClick = { shown = !shown }, enabled = !busy && !noPassword) {
-                            Text(stringResource(if (shown) R.string.smime_password_hide else R.string.smime_password_show))
+                            Text(
+                                stringResource(
+                                    if (shown) R.string.smime_password_hide else R.string.smime_password_show,
+                                ),
+                            )
                         }
                     },
                     modifier = Modifier.fillMaxWidth().testTag(SMIME_PASSWORD_FIELD_TAG),

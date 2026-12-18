@@ -5,6 +5,9 @@ import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
+import androidx.compose.ui.semantics.SemanticsProperties
+import androidx.compose.ui.test.SemanticsMatcher
+import androidx.compose.ui.test.assert
 import androidx.compose.ui.test.assertCountEquals
 import androidx.compose.ui.test.assertIsDisplayed
 import androidx.compose.ui.test.assertIsEnabled
@@ -12,9 +15,9 @@ import androidx.compose.ui.test.assertIsNotEnabled
 import androidx.compose.ui.test.assertTextContains
 import androidx.compose.ui.test.hasAnyAncestor
 import androidx.compose.ui.test.hasContentDescription
+import androidx.compose.ui.test.hasTestTag
 import androidx.compose.ui.test.hasText
 import androidx.compose.ui.test.isDialog
-import androidx.compose.ui.test.hasTestTag
 import androidx.compose.ui.test.junit4.StateRestorationTester
 import androidx.compose.ui.test.junit4.createComposeRule
 import androidx.compose.ui.test.onAllNodesWithTag
@@ -68,7 +71,10 @@ class SmimeCertificatesScreenTest {
     @Test
     fun theEmptyStateExplainsAndHasOneButton() {
         var picked = 0
-        show(SmimeCertificatesState(accountId = 1, certificates = emptyList()), actions = SmimeActions(pick = { picked++ }))
+        show(
+            SmimeCertificatesState(accountId = 1, certificates = emptyList()),
+            actions = SmimeActions(pick = { picked++ }),
+        )
         compose
             .onNodeWithText("Import a certificate file (.p12 or .pfx)", substring = true)
             .assertTextContains("can't be exported again.", substring = true)
@@ -116,15 +122,22 @@ class SmimeCertificatesScreenTest {
                 hasKey = false,
             )
         show(SmimeCertificatesState(accountId = 1, certificates = listOf(expired)))
-        compose.onNodeWithText("Expired on 1 Mar 2025").assertIsDisplayed()
-        compose.onNodeWithText("The key isn't on this phone: it can't sign or decrypt").assertIsDisplayed()
+        // The row speaks as one node, so its words are in its description.
+        compose
+            .onNode(hasContentDescription("Expired on 1 Mar 2025", substring = true))
+            .assertIsDisplayed()
+            .assert(
+                hasContentDescription("The key isn't on this phone: it can't sign or decrypt", substring = true),
+            )
         compose.onAllNodesWithText("Import a certificate file", substring = true).assertCountEquals(0)
     }
 
     @Test
     fun theSoftwareKeyIsNamed() {
         show(SmimeCertificatesState(accountId = 1, certificates = listOf(smimeCert())))
-        compose.onNodeWithText("Key in the phone's software storage").assertIsDisplayed()
+        compose
+            .onNode(hasContentDescription("Key in the phone's software storage", substring = true))
+            .assertIsDisplayed()
     }
 
     @Test
@@ -178,9 +191,9 @@ class SmimeCertificatesScreenTest {
         compose.onNodeWithTag(SMIME_IMPORT_BUTTON_TAG).assertIsEnabled().performClick()
         assertEquals(listOf("", "s3cret"), sent)
         // Masked until Show.
-        compose.onAllNodesWithText("s3cret").assertCountEquals(0)
+        compose.onNodeWithTag(SMIME_PASSWORD_FIELD_TAG).assert(shows("••••••"))
         compose.onNodeWithText("Show").performClick()
-        compose.onNodeWithText("s3cret").assertIsDisplayed()
+        compose.onNodeWithTag(SMIME_PASSWORD_FIELD_TAG).assert(shows("s3cret"))
     }
 
     @Test
@@ -205,7 +218,13 @@ class SmimeCertificatesScreenTest {
         compose.setContent {
             MailcraneTheme {
                 CompositionLocalProvider(LocalSecureWindowRequests provides requests) {
-                    SmimeCertificatesContent(state, listOf(ann), onBack = {}, actions = SmimeActions(), nowSeconds = now)
+                    SmimeCertificatesContent(
+                        state,
+                        listOf(ann),
+                        onBack = {},
+                        actions = SmimeActions(),
+                        nowSeconds = now,
+                    )
                 }
             }
         }
@@ -223,7 +242,11 @@ class SmimeCertificatesScreenTest {
             MailcraneTheme {
                 CompositionLocalProvider(LocalSecureWindowRequests provides requests) {
                     SmimeCertificatesContent(
-                        SmimeCertificatesState(accountId = 1, certificates = emptyList(), prompt = SmimePasswordPrompt()),
+                        SmimeCertificatesState(
+                            accountId = 1,
+                            certificates = emptyList(),
+                            prompt = SmimePasswordPrompt(),
+                        ),
                         listOf(ann),
                         onBack = {},
                         actions = SmimeActions(),
@@ -263,4 +286,10 @@ class SmimeCertificatesScreenTest {
         assertEquals("a@example.org +1", smimeTitle(smimeCert(addresses = listOf("a@example.org", "b@example.org"))))
         assertEquals("CN=Alice,O=Example", smimeTitle(smimeCert(addresses = emptyList())))
     }
+
+    /** What the field draws on screen (the visual text, not the typed input). */
+    private fun shows(visible: String) =
+        SemanticsMatcher("draws \"$visible\"") {
+            it.config.getOrNull(SemanticsProperties.EditableText)?.text == visible
+        }
 }

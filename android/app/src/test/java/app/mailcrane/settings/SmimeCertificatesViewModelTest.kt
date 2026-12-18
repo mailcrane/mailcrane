@@ -136,9 +136,17 @@ class SmimeCertificatesViewModelTest {
         core.stored[2] = mutableListOf(smimeCert("CC".repeat(32)))
         val vm = viewModel(listOf(1, 2))
         assertEquals(1L, vm.state.value.accountId)
-        assertEquals(listOf("AA".repeat(32)), vm.state.value.certificates?.map { it.fingerprint })
+        assertEquals(
+            listOf("AA".repeat(32)),
+            vm.state.value.certificates
+                ?.map { it.fingerprint },
+        )
         vm.selectAccount(2)
-        assertEquals(listOf("CC".repeat(32)), vm.state.value.certificates?.map { it.fingerprint })
+        assertEquals(
+            listOf("CC".repeat(32)),
+            vm.state.value.certificates
+                ?.map { it.fingerprint },
+        )
         // The chosen account stays while it exists; when it goes, the first takes its place.
         vm.setAccounts(listOf(1, 2))
         assertEquals(2L, vm.state.value.accountId)
@@ -174,7 +182,11 @@ class SmimeCertificatesViewModelTest {
         assertTrue(vm.holdsFile)
         vm.import(secret)
         assertNull(vm.state.value.prompt)
-        assertEquals(SmimeNotice.Kind.Imported, vm.state.value.notice?.kind)
+        assertEquals(
+            SmimeNotice.Kind.Imported,
+            vm.state.value.notice
+                ?.kind,
+        )
         assertEquals(listOf(core.imported), vm.state.value.certificates)
         assertEquals(listOf(secret), core.passwordTexts)
     }
@@ -185,7 +197,11 @@ class SmimeCertificatesViewModelTest {
         vm.filePicked(uri)
         vm.import("")
         assertEquals(listOf(""), core.passwordTexts)
-        assertEquals(SmimeNotice.Kind.Imported, vm.state.value.notice?.kind)
+        assertEquals(
+            SmimeNotice.Kind.Imported,
+            vm.state.value.notice
+                ?.kind,
+        )
     }
 
     /** #669: the same file twice keeps one row and says it was updated. */
@@ -197,8 +213,16 @@ class SmimeCertificatesViewModelTest {
         vm.noticeShown(requireNotNull(vm.state.value.notice))
         vm.filePicked(uri)
         vm.import(secret)
-        assertEquals(SmimeNotice.Kind.Updated, vm.state.value.notice?.kind)
-        assertEquals(1, vm.state.value.certificates?.size)
+        assertEquals(
+            SmimeNotice.Kind.Updated,
+            vm.state.value.notice
+                ?.kind,
+        )
+        assertEquals(
+            1,
+            vm.state.value.certificates
+                ?.size,
+        )
     }
 
     @Test
@@ -259,11 +283,18 @@ class SmimeCertificatesViewModelTest {
         vm.filePicked(uri)
         assertNull(vm.state.value.prompt)
         assertEquals(SmimeError(R.string.smime_import_failed_title, R.string.smime_file_too_big), vm.state.value.error)
-        assertEquals("That file is too big to be a certificate", app.getString(R.string.smime_file_too_big).substringBefore("."))
+        assertEquals(
+            "That file is too big to be a certificate",
+            app.getString(R.string.smime_file_too_big).substringBefore("."),
+        )
         vm.errorShown()
         files.read = SmimeFileRead.Unreadable
         vm.filePicked(uri)
-        assertEquals(R.string.smime_file_unreadable, vm.state.value.error?.text)
+        assertEquals(
+            R.string.smime_file_unreadable,
+            vm.state.value.error
+                ?.text,
+        )
         assertFalse(vm.holdsFile)
     }
 
@@ -274,7 +305,11 @@ class SmimeCertificatesViewModelTest {
         val vm = viewModel()
         vm.filePicked(uri)
         vm.import(secret)
-        assertEquals(true, vm.state.value.prompt?.importing)
+        assertEquals(
+            true,
+            vm.state.value.prompt
+                ?.importing,
+        )
         vm.import(secret)
         vm.cancelImport()
         assertNotNull("cancel waits for the import", vm.state.value.prompt)
@@ -310,13 +345,21 @@ class SmimeCertificatesViewModelTest {
         vm.filePicked(uri)
         core.importFailure = SmimeFailure.WrongPassword()
         vm.import(secret)
-        assertFalse(vm.state.value.toString().contains(secret))
+        assertFalse(
+            vm.state.value
+                .toString()
+                .contains(secret),
+        )
         core.importFailure = SmimeFailure.Malformed()
         vm.import(secret)
         core.importFailure = null
         vm.filePicked(uri)
         vm.import(secret)
-        assertFalse(vm.state.value.toString().contains(secret))
+        assertFalse(
+            vm.state.value
+                .toString()
+                .contains(secret),
+        )
         val logged = ShadowLog.getLogs().joinToString("\n") { "${it.tag} ${it.msg} ${it.throwable}" }
         assertFalse(logged.contains(secret))
         // Nor does an error's message carry it: the core's failures have none.
@@ -332,8 +375,16 @@ class SmimeCertificatesViewModelTest {
         assertEquals(first, vm.state.value.confirmRemove)
         vm.confirmRemove()
         assertNull(vm.state.value.confirmRemove)
-        assertEquals(SmimeNotice.Kind.Removed, vm.state.value.notice?.kind)
-        assertEquals(listOf("BB".repeat(32)), vm.state.value.certificates?.map { it.fingerprint })
+        assertEquals(
+            SmimeNotice.Kind.Removed,
+            vm.state.value.notice
+                ?.kind,
+        )
+        assertEquals(
+            listOf("BB".repeat(32)),
+            vm.state.value.certificates
+                ?.map { it.fingerprint },
+        )
     }
 
     @Test
@@ -355,7 +406,11 @@ class SmimeCertificatesViewModelTest {
         core.removeResult = { throw SmimeFailure.KeyStore() }
         vm.askRemove(smimeCert())
         vm.confirmRemove()
-        assertEquals(SmimeNotice.Kind.RemovedKeyLeft, vm.state.value.notice?.kind)
+        assertEquals(
+            SmimeNotice.Kind.RemovedKeyLeft,
+            vm.state.value.notice
+                ?.kind,
+        )
         assertEquals(
             "Removed. Secure storage will clean up the key next time the app starts",
             app.getString(R.string.smime_removed_key_left),
