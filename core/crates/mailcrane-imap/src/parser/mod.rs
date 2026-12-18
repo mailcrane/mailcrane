@@ -777,7 +777,8 @@ impl Cursor<'_> {
     /// `quoted` as text (names, envelope fields): [`Self::quoted_raw`]
     /// without its NUL bytes. RFC 9051 §9 leaves NUL out of `QUOTED-CHAR`;
     /// a server that sends one anyway loses that byte, not the reply
-    /// (#2465), so a name or subject never carries a NUL into the core.
+    /// (#2465), so a quoted name or subject carries no NUL into the core.
+    /// A literal (`{n}`) is read as sent.
     pub(super) fn quoted(&mut self) -> Result<Vec<u8>, ParseError> {
         let mut out = self.quoted_raw()?;
         out.retain(|&b| b != 0);

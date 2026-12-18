@@ -63,8 +63,9 @@ pub enum ImapError {
     #[error("response too large")]
     ResponseTooLarge,
     /// The server answered a `FETCH` for the message without its body
-    /// (`BODY[] NIL`, no `BODY[]` item, or only a partial it wasn't asked
-    /// for): the message is there, its body wasn't sent. Worth asking again
+    /// (`BODY[] NIL`, or no `BODY[]` item; once #2464 reads past a partial
+    /// `BODY[]<n>` it wasn't asked for, that too): the message is there,
+    /// its body wasn't sent. Worth asking again
     /// later; the connection is fine (#2466).
     #[error("the server sent no body for the message")]
     NoBody,

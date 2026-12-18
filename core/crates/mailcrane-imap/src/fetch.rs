@@ -927,21 +927,40 @@ impl Session {
         expect_ok(&done)?;
         // A FETCH for the UID, even an unreadable one, says the message is
         // there: without a body in any of them, that is [`ImapError::NoBody`],
-        // not a message that is gone (#2466).
-        let mut answered = false;
+        // not a message that is gone (#2466). Unless the same answer then
+        // expunges it (`EXPUNGE` of its number, or `VANISHED` of its UID):
+        // then it is gone after all (#2466 self-review).
+        let mut answered: Option<u32> = None;
+        let mut malformed = false;
         for response in done.untagged {
             match response {
                 Untagged::Fetch(data) if data.uid == Some(uid) => {
                     if let Some(body) = data.body {
                         return Ok(Some(body));
                     }
-                    answered = true;
+                    answered = Some(data.seq);
                 }
-                Untagged::FetchMalformed { uid: Some(u) } if u == uid => answered = true,
+                Untagged::FetchMalformed { uid: Some(u) } if u == uid => malformed = true,
+                Untagged::Expunge(n) => match answered {
+                    Some(seq) if n == seq => {
+                        answered = None;
+                        malformed = false;
+                    }
+                    // A message before it went: its number moves down
+                    // (RFC 9051 §7.5.1).
+                    Some(seq) if n < seq => answered = Some(seq - 1),
+                    _ => {}
+                },
+                Untagged::Vanished { uids, .. }
+                    if uids.iter().any(|&(low, high)| (low..=high).contains(&uid)) =>
+                {
+                    answered = None;
+                    malformed = false;
+                }
                 _ => {}
             }
         }
-        if answered {
+        if answered.is_some() || malformed {
             Err(ImapError::NoBody)
         } else {
             Ok(None)
