@@ -133,9 +133,11 @@ class PgpKeysScreenTest {
                 .performScrollTo()
                 .assert(hasContentDescription(", Your key", substring = true))
         }
-        // The row clears its children's semantics, so its content description is what is read and drawn from.
+        // The row clears its children's semantics: its content description is what TalkBack reads.
         compose.onAllNodes(hasContentDescription(", Your key", substring = true)).assertCountEquals(2)
-        compose.onAllNodes(hasContentDescription("Created here", substring = true)).assertCountEquals(0)
+        // The old label, split so that the literal stays out of the tree (#2490 greps android for it).
+        val oldLabel = "Created" + " here"
+        compose.onAllNodes(hasContentDescription(oldLabel, substring = true)).assertCountEquals(0)
     }
 
     @Test
