@@ -1247,3 +1247,28 @@ fn a_rule_after_a_moving_list_id_rule_is_fingerprinted_anew() {
         "a rule after a List-Id rule that moves mail"
     );
 }
+
+/// A script name drops every invisible character from the shared list
+/// (`mailcrane_mime::is_invisible`) and the line and paragraph separators,
+/// not only the bidi controls (#2486).
+#[test]
+fn a_script_name_drops_every_invisible_class() {
+    for hidden in [
+        '\u{fe0f}',  // variation selector
+        '\u{e0041}', // tag character
+        '\u{17b4}',  // blank Khmer vowel
+        '\u{3164}',  // Hangul filler
+        '\u{200b}',  // zero-width space
+        '\u{202e}',  // bidi control
+        '\u{2028}',  // line separator
+        '\u{2029}',  // paragraph separator
+    ] {
+        let name = format!("{hidden}Vaca{hidden}tion reply{hidden}");
+        assert_eq!(clean_name(&name), "Vacation reply", "{:04X}", hidden as u32);
+    }
+    // Visible text, other scripts and a combining accent stay.
+    assert_eq!(
+        clean_name("Urlaub Zoe\u{301} 休暇 חופשה"),
+        "Urlaub Zoe\u{301} 休暇 חופשה"
+    );
+}

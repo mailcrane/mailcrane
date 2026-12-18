@@ -616,10 +616,19 @@ async fn talk(
     })
 }
 
-/// A server-supplied script name, safe to show as one line of plain text.
+/// A server-supplied script name, safe to show as one line of plain text:
+/// without control characters, everything the core calls invisible
+/// ([`mailcrane_mime::is_invisible`], the one shared list, #2486: zero-width
+/// characters, variation selectors, tag characters, blank letters and the
+/// bidi controls) or the line and paragraph separators U+2028/2029.
 fn clean_name(name: &str) -> String {
     name.chars()
-        .filter(|c| !c.is_control() && !matches!(c, '\u{200e}' | '\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}'))
+        .filter(|&c| {
+            !c.is_control()
+                && !mailcrane_mime::is_invisible(c)
+                && c != '\u{2028}'
+                && c != '\u{2029}'
+        })
         .take(64)
         .collect()
 }
