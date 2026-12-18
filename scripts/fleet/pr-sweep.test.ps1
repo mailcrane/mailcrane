@@ -1749,6 +1749,71 @@ try {
     Remove-Item -Recurse -Force -LiteralPath $outDir -ErrorAction SilentlyContinue
 }
 Check ((Get-GitCommonDir) -match '[\\/]') 'Get-GitCommonDir gives the common dir inside a repository'
+
+# #2436: a PR's files past the first 100 are read in full (Expand-PrFiles) for the android/ check (a QA wait), the clash
+# map and the migration check. Fixtures: 100 listed core files, totalCount above that.
+function Big-Pr([int] $N, [int] $Total) {
+    $p = New-Pr $N -Cleared $true -Files @(1..100 | ForEach-Object { "core/f$_.rs" })
+    $p.files.totalCount = $Total
+    $p
+}
+function Big-Data([object[]] $Prs) { @{ data = @{ repository = @{ pullRequests = @{ nodes = $Prs } } } } | ConvertTo-Json -Depth 20 | ConvertFrom-Json }
+function Full-List([string[]] $Extra, [string[]] $Status = @(), [string[]] $Previous = @()) {
+    $files = @(1..109 | ForEach-Object { "core/f$_.rs" }) + $Extra
+    [pscustomobject]@{ Files = $files; Previous = $Previous; Statuses = @($files | ForEach-Object { 'modified' }); Full = $true }
+}
+$expandCalls = [System.Collections.Generic.List[int]]::new()
+$bigData = Big-Data @((Big-Pr 2501 110), (Big-Pr 2502 110), (Big-Pr 2503 100), (New-Pr 2504 -Files @('core/a.rs')))
+Expand-PrFiles $bigData { param($pr) $expandCalls.Add([int]$pr.number); if ($pr.number -eq 2501) { Full-List @('android/app/src/main/x.kt') } else { Full-List @('core/y.rs') } }
+Check (($expandCalls -join ',') -eq '2501,2502') "only a PR with a totalCount above its listed files is read (a test counts the calls; got '$($expandCalls -join ',')')"
+$bigRows = Get-SweepRows $bigData $now { param($pr) [bool]$pr.clearedAtHead } { param($pr) [bool]$pr.qaPassedAtHead }
+Check ((@($bigRows | Where-Object { $_.PR -eq 2501 })[0].Waiting) -match 'QA') "an android/ file at position 110 shows the QA wait (got '$((@($bigRows | Where-Object { $_.PR -eq 2501 })[0].Waiting))')"
+Check ((@($bigRows | Where-Object { $_.PR -eq 2502 })[0].Waiting) -notmatch 'QA') "no android/ file in the full 110: no QA wait (got '$((@($bigRows | Where-Object { $_.PR -eq 2502 })[0].Waiting))')"
+Check (-not $bigData.data.repository.pullRequests.nodes[0].filesCut) 'a read in full is not marked cut short'
+# A failed read: counted as android/ (the QA wait shows), marked, and the sweep goes on.
+$cutData = Big-Data @((Big-Pr 2505 110))
+Expand-PrFiles $cutData { param($pr) $null }
+$cutRows = Get-SweepRows $cutData $now { param($pr) [bool]$pr.clearedAtHead } { param($pr) [bool]$pr.qaPassedAtHead }
+Check ($cutData.data.repository.pullRequests.nodes[0].filesCut -and $cutRows[0].Waiting -match 'QA') "a failed read counts the PR as android/ (QA wait shown; got '$($cutRows[0].Waiting)')"
+$shortData = Big-Data @((Big-Pr 2506 110))
+Expand-PrFiles $shortData { param($pr) [pscustomobject]@{ Files = @('core/f1.rs'); Previous = @(); Statuses = @(); Full = $false } }
+Check ($shortData.data.repository.pullRequests.nodes[0].filesCut -eq $true) 'a short read is marked cut short'
+# A missing totalCount (an older fixture) is the nodes' count: no call.
+$noTotal = Big-Data @((New-Pr 2507 -Files @(1..100 | ForEach-Object { "core/f$_.rs" })))
+$noTotalCalls = 0
+Expand-PrFiles $noTotal { param($pr) $script:noTotalCalls++; $null }
+Check ($noTotalCalls -eq 0) 'a PR with no totalCount makes no call'
+# A rename out of android/ counts as touching it.
+$renData = Big-Data @((Big-Pr 2508 110))
+Expand-PrFiles $renData { param($pr) Full-List @('core/x.kt') -Previous @('android/app/src/main/x.kt') }
+$renRows = Get-SweepRows $renData $now { param($pr) [bool]$pr.clearedAtHead } { param($pr) [bool]$pr.qaPassedAtHead }
+Check ($renRows[0].Waiting -match 'QA') "a file renamed out of android/ shows the QA wait (got '$($renRows[0].Waiting)')"
+# Migration clash: 0099 added at position 110 against another PR's 0099.
+$migBig = Big-Data @((Big-Pr 2509 110), (Big-Pr 2510 100))
+$migBig.data.repository | Add-Member -NotePropertyName mainMigrations -NotePropertyValue ([pscustomobject]@{ entries = @([pscustomobject]@{ name = '0098_a.sql' }) })
+$migBig.data.repository.pullRequests.nodes[1].files.nodes = @([pscustomobject]@{ path = "${mig}0099_y.sql"; changeType = 'ADDED' })
+Expand-PrFiles $migBig { param($pr) $l = Full-List @("${mig}0099_x.sql"); $l.Statuses[-1] = 'added'; $l }
+$migClash = Get-MigrationClashes $migBig
+Check ($migClash.Count -eq 1 -and $migClash[0].Number -eq '0099' -and $migClash[0].PRs -match '#2509') "a migration added at position 110 clashes with another PR's (got $(@($migClash | ForEach-Object { "$($_.Number) $($_.PRs)" }) -join '; '))"
+$migMod = Big-Data @((Big-Pr 2511 110), (Big-Pr 2512 100))
+$migMod.data.repository | Add-Member -NotePropertyName mainMigrations -NotePropertyValue ([pscustomobject]@{ entries = @([pscustomobject]@{ name = '0098_a.sql' }) })
+$migMod.data.repository.pullRequests.nodes[1].files.nodes = @([pscustomobject]@{ path = "${mig}0099_y.sql"; changeType = 'ADDED' })
+Expand-PrFiles $migMod { param($pr) Full-List @("${mig}0098_a.sql") }
+Check ((Get-MigrationClashes $migMod).Count -eq 0) 'a modified migration at position 110 is not a new one (status maps to MODIFIED)'
+
+# #2441: a dispatched run's ci-ok is not in the rollup; for a ready PR with none there, the head's own check runs are read.
+$dispGreen = @(@{ name = 'ci-ok'; status = 'COMPLETED'; conclusion = 'SUCCESS'; startedAt = '2026-11-28T19:00:00Z'; completedAt = '2026-11-28T19:10:00Z'; detailsUrl = 'https://github.com/o/n/actions/runs/900/job/1'; workflowName = '' })
+$headCalls = [System.Collections.Generic.List[string]]::new()
+$dispData = Big-Data @((New-Pr 2601 -Checks @(@{ name = 'lint'; status = 'COMPLETED'; conclusion = 'SUCCESS'; detailsUrl = 'https://github.com/o/n/actions/runs/901/job/1' })), (New-Pr 2602 -Draft $true -Checks @(@{ name = 'lint'; status = 'COMPLETED'; conclusion = 'SUCCESS'; detailsUrl = 'https://github.com/o/n/actions/runs/901/job/1' })), (New-Pr 2603))
+$dispRows = Get-SweepRows $dispData $now { param($pr) [bool]$pr.clearedAtHead } { param($pr) [bool]$pr.qaPassedAtHead } $null $null { param($sha) $headCalls.Add($sha); $dispGreen }
+Check ((@($dispRows | Where-Object { $_.PR -eq 2601 })[0].CI) -eq 'green') "a dispatched green ci-ok shows CI green, not none (got '$((@($dispRows | Where-Object { $_.PR -eq 2601 })[0].CI))')"
+Check ((@($dispRows | Where-Object { $_.PR -eq 2602 })[0].CI) -ne 'green') 'a draft PR is not asked for a dispatched run'
+Check ($headCalls.Count -eq 1) "only a ready PR with no ci-ok in the rollup is asked (got $($headCalls.Count) calls)"
+$dispRed = @(@{ name = 'ci-ok'; status = 'COMPLETED'; conclusion = 'FAILURE'; startedAt = '2026-11-28T19:00:00Z'; completedAt = '2026-11-28T19:10:00Z'; detailsUrl = 'https://github.com/o/n/actions/runs/902/job/1'; workflowName = '' })
+$redRows = Get-SweepRows (Big-Data @((New-Pr 2604 -Checks @(@{ name = 'lint'; status = 'COMPLETED'; conclusion = 'SUCCESS'; detailsUrl = 'https://github.com/o/n/actions/runs/903/job/1' })))) $now { param($pr) $false } { param($pr) $false } $null $null { param($sha) $dispRed }
+Check ($redRows[0].CI -eq 'red') "a dispatched red ci-ok shows CI red (got '$($redRows[0].CI)')"
+$failRows = Get-SweepRows (Big-Data @((New-Pr 2605 -Checks @(@{ name = 'lint'; status = 'COMPLETED'; conclusion = 'SUCCESS'; detailsUrl = 'https://github.com/o/n/actions/runs/903/job/1' })))) $now { param($pr) $false } { param($pr) $false } $null $null { param($sha) $null }
+Check ($failRows[0].CI -eq 'running') "a failed read of the head's runs leaves the rollup's view (got '$($failRows[0].CI)')"
 if ($failed -gt 0) { exit 1 }
 Write-Host 'ok'
 exit 0
