@@ -285,16 +285,79 @@ fn font_global(value: &str) -> Option<Option<FontSize>> {
     }
 }
 
-/// A CSS-wide keyword (CSS Cascade 4 §7.3): `Some(true)` for `initial`,
-/// `Some(false)` for the ones that inherit or roll back, `None` otherwise.
 /// The `background` words (CSS Backgrounds 3 §2: image, repeat style,
 /// attachment, position) the sanitiser keeps, letters only, that make a
-/// valid shorthand naming no colour (#2406).
+/// valid shorthand naming no colour (#2406). [`background_shorthand`] reads
+/// them; the tests check each one alone.
+#[cfg(test)]
 const BACKGROUND_WORDS: &[&str] = &[
     "none", "repeat", "space", "round", "scroll", "fixed", "local", "left", "right", "top",
     "bottom", "center",
 ];
 
+/// The colour a `background` shorthand sets (CSS Backgrounds 3 §3.10):
+/// `Some(None)` for a valid one naming no colour (transparent), `None` for
+/// an invalid one, which a browser drops whole (#2406). The sanitiser keeps
+/// only letter words here, so each part is one of [`BACKGROUND_WORDS`] or a
+/// colour keyword: at most one image (`none`), colour and attachment, one
+/// repeat style of one or two adjacent words, and one position of one or
+/// two adjacent words, not both horizontal nor both vertical.
+fn background_shorthand(value: &str) -> Option<Option<Paint>> {
+    #[derive(PartialEq)]
+    enum Part {
+        Image,
+        Repeat,
+        Attachment,
+        Position,
+        Colour,
+    }
+    let words: Vec<&str> = value
+        .split(is_css_space)
+        .filter(|w| !w.is_empty())
+        .collect();
+    let mut colour = None;
+    let mut seen: Vec<Part> = Vec::new();
+    let mut i = 0;
+    while i < words.len() {
+        let word = words[i];
+        let part = match word {
+            "none" => Part::Image,
+            "repeat" | "space" | "round" => Part::Repeat,
+            "scroll" | "fixed" | "local" => Part::Attachment,
+            "left" | "right" | "top" | "bottom" | "center" => Part::Position,
+            _ => {
+                colour = Some(parse_colour(word)?);
+                Part::Colour
+            }
+        };
+        if seen.contains(&part) {
+            return None;
+        }
+        // A repeat style or a position takes the next word of its kind too.
+        let next = words.get(i + 1).copied();
+        match (&part, next) {
+            (Part::Repeat, Some("repeat" | "space" | "round")) => i += 1,
+            (Part::Position, Some(second @ ("left" | "right" | "top" | "bottom" | "center"))) => {
+                let side = |w: &str| match w {
+                    "left" | "right" => 1,
+                    "top" | "bottom" => 2,
+                    _ => 0,
+                };
+                if side(word) != 0 && side(word) == side(second) {
+                    return None;
+                }
+                i += 1;
+            }
+            _ => {}
+        }
+        seen.push(part);
+        i += 1;
+    }
+    Some(colour)
+}
+
+/// A CSS-wide keyword (CSS Cascade 4 §7.3): `Some(true)` for `initial`,
+/// `Some(false)` for the ones that inherit or roll back, `None` otherwise.
 fn css_wide(value: &str) -> Option<bool> {
     match value {
         "initial" => Some(true),
@@ -1143,11 +1206,12 @@ impl Frame {
                     self.background = None;
                 } else if let Some(c) = parse_colour(value) {
                     self.background = Some(c);
-                } else if name == "background" && BACKGROUND_WORDS.contains(&value) {
+                } else if name == "background" {
                     // A shorthand naming no colour sets it to its initial
-                    // value, transparent (#2406); any other word is invalid
-                    // and dropped.
-                    self.background = None;
+                    // value, transparent (#2406); an invalid one is dropped.
+                    if let Some(colour) = background_shorthand(value) {
+                        self.background = colour;
+                    }
                 }
             }
             "letter-spacing" => self.letter_spacing = parse_len(value).or(self.letter_spacing),
