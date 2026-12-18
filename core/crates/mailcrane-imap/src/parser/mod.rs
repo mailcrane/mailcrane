@@ -741,7 +741,13 @@ impl Cursor<'_> {
         self.expect(b' ')?;
         let delimiter = self.quoted_char_or_nil()?;
         self.expect(b' ')?;
-        let name = self.astring()?;
+        // As sent, a NUL too: a name with one is no folder, and dropping
+        // the byte could turn `"IN\0BOX"` into the real `INBOX` (#2476
+        // review). `list_folders` skips it, as a name that isn't UTF-8.
+        let name = match self.peek() {
+            Some(b'"') => self.quoted_raw()?,
+            _ => self.astring()?,
+        };
         if self.eat(b' ') {
             // mbox-list-extended (RFC 5258 §6), not needed yet.
             self.skip_to_end();
@@ -774,11 +780,12 @@ impl Cursor<'_> {
         }
     }
 
-    /// `quoted` as text (names, envelope fields): [`Self::quoted_raw`]
-    /// without its NUL bytes. RFC 9051 §9 leaves NUL out of `QUOTED-CHAR`;
-    /// a server that sends one anyway loses that byte, not the reply
-    /// (#2465), so a quoted name or subject carries no NUL into the core.
-    /// A literal (`{n}`) is read as sent.
+    /// `quoted` as text (NAMESPACE prefixes, envelope fields):
+    /// [`Self::quoted_raw`] without its NUL bytes. RFC 9051 §9 leaves NUL
+    /// out of `QUOTED-CHAR`; a server that sends one anyway loses that
+    /// byte, not the reply (#2465), so a quoted prefix or subject carries
+    /// no NUL into the core. A literal (`{n}`) is read as sent, and a LIST
+    /// name is read raw so the entry can be skipped (#2476 review).
     pub(super) fn quoted(&mut self) -> Result<Vec<u8>, ParseError> {
         let mut out = self.quoted_raw()?;
         out.retain(|&b| b != 0);

@@ -998,6 +998,13 @@ impl Session {
             {
                 continue;
             }
+            // A NUL is never in a mailbox name (RFC 9051 §9): the entry is
+            // skipped, as one that isn't UTF-8, rather than renamed into
+            // another folder's name (#2476 review).
+            if item.name.contains(&0) {
+                skipped += 1;
+                continue;
+            }
             if item.name.len() > MAX_FOLDER_NAME_BYTES {
                 skipped += 1;
                 if let Ok(name) = String::from_utf8(item.name) {
@@ -1009,8 +1016,7 @@ impl Session {
                 skipped += 1;
                 continue;
             };
-            // No name at all (`""`, or one of only NULs the parser dropped,
-            // #2465): nothing to select, so no folder.
+            // No name at all (`""`): nothing to select, so no folder.
             if raw_name.is_empty() {
                 skipped += 1;
                 continue;
@@ -1041,7 +1047,7 @@ impl Session {
         if skipped > 0 {
             tracing::warn!(
                 skipped,
-                "skipped folders whose names are empty, not UTF-8 or too long"
+                "skipped folders whose names are empty, hold a NUL, are not UTF-8 or are too long"
             );
         }
 

@@ -3123,9 +3123,12 @@ async fn a_bad_part_number_is_not_sent() {
 // ---- #2465: a NUL in a quoted LIST name -------------------------------
 
 #[tokio::test]
-async fn a_nul_in_a_list_name_keeps_the_folder_and_the_session() {
+async fn a_list_entry_with_a_nul_is_skipped_and_the_session_kept() {
     let (mut session, _) = Script::new()
-        .text("* LIST () \"/\" \"Arc\0hive\"\r\n")
+        // Before the real folders, with attributes that must not reach them.
+        .text("* LIST (\\Trash) \"/\" \"Arc\0hive\"\r\n")
+        .text("* LIST (\\Noselect) \"/\" \"IN\0BOX\"\r\n")
+        .text("* LIST () \"/\" {7}\r\nSen\0t\0x\r\n")
         .text(&list_line("Archive"))
         .text("* LIST () \"/\" \"\0\"\r\n")
         .text("* LIST () \"/\" \"\"\r\n")
@@ -3135,10 +3138,20 @@ async fn a_nul_in_a_list_name_keeps_the_folder_and_the_session() {
         .text("A0002 OK done\r\n")
         .session();
     let folders = session.list_folders().await.expect("listed");
-    // The NUL goes; the same name again is the same folder; an empty name
-    // is no folder; a NUL delimiter is none.
+    // An entry whose name holds a NUL, quoted or literal, is skipped, not
+    // renamed into another folder; an empty name is no folder; a NUL
+    // delimiter is none.
     let raw: Vec<&str> = folders.iter().map(|f| f.raw_name.as_str()).collect();
     assert_eq!(raw, ["Archive", "Flat", "INBOX"]);
+    // `\Trash` and `\Noselect` from the skipped entries reach no folder.
+    for folder in &folders {
+        assert!(folder.attributes.is_empty(), "{folder:?}");
+        assert_ne!(
+            folder.role,
+            Some(mailcrane_store::FolderRole::Trash),
+            "{folder:?}"
+        );
+    }
     assert!(folders.iter().all(|f| !f.raw_name.contains('\0')));
     assert!(!session.is_poisoned());
     session.noop().await.expect("the next command runs");

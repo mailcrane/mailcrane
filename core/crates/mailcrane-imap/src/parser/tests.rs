@@ -1974,19 +1974,21 @@ fn list_name(line: &[u8]) -> Result<(Option<char>, Vec<u8>), String> {
 }
 
 #[test]
-fn a_nul_in_a_quoted_list_name_is_dropped() {
-    // RFC 9051 §9 leaves NUL out of QUOTED-CHAR; the byte goes, the line stays.
+fn a_nul_in_a_quoted_list_name_is_kept_for_the_session_to_skip() {
+    // RFC 9051 §9 leaves NUL out of QUOTED-CHAR. The line still parses, but
+    // the name keeps its NUL so `list_folders` skips the entry rather than
+    // read `"IN\0BOX"` as `INBOX` (#2476 review).
     assert_eq!(
         list_name(b"* LIST () \"/\" \"a\0b\"\r\n"),
-        Ok((Some('/'), b"ab".to_vec()))
+        Ok((Some('/'), b"a\0b".to_vec()))
     );
     for (quoted, name) in [
-        (&b"\"\0ab\""[..], &b"ab"[..]),
-        (b"\"ab\0\"", b"ab"),
-        (b"\"\0\"", b""),
-        (b"\"\0\0\"", b""),
-        (b"\"a\\\\\0b\"", b"a\\b"),
-        (b"\"a\0\\\"b\"", b"a\"b"),
+        (&b"\"\0ab\""[..], &b"\0ab"[..]),
+        (b"\"ab\0\"", b"ab\0"),
+        (b"\"\0\"", b"\0"),
+        (b"\"IN\0BOX\"", b"IN\0BOX"),
+        (b"\"a\\\\\0b\"", b"a\\\0b"),
+        (b"\"a\0\\\"b\"", b"a\0\"b"),
     ] {
         let mut line = b"* LIST () \"/\" ".to_vec();
         line.extend_from_slice(quoted);
@@ -2082,7 +2084,7 @@ fn a_nul_in_quoted_message_data_is_kept() {
 
 proptest! {
     #[test]
-    fn a_quoted_list_name_never_keeps_a_nul(name in proptest::collection::vec(
+    fn a_quoted_list_name_is_read_as_sent(name in proptest::collection::vec(
         prop_oneof![Just(0u8), 0x20u8..0x7f], 0..40)
     ) {
         let mut line = b"* LIST () \"/\" \"".to_vec();
@@ -2093,7 +2095,6 @@ proptest! {
             line.push(*b);
         }
         line.extend_from_slice(b"\"\r\n");
-        let want: Vec<u8> = name.iter().copied().filter(|&b| b != 0).collect();
-        prop_assert_eq!(list_name(&line), Ok((Some('/'), want)));
+        prop_assert_eq!(list_name(&line), Ok((Some('/'), name)));
     }
 }
