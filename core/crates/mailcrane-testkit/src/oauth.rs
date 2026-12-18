@@ -95,9 +95,10 @@ struct State {
     outage: bool,
     /// Every revocation request (RFC 7009 §2.1): `(token, token_type_hint)`.
     revoked: Vec<(String, String)>,
-    /// Pause the next refresh_token grant, or the next revocation, before
-    /// it is answered.
+    /// Pause the next refresh_token grant, authorization_code grant, or
+    /// revocation, before it is answered.
     hold_refresh: Option<Hold>,
+    hold_code: Option<Hold>,
     hold_revoke: Option<Hold>,
     /// Answer every request with these bytes instead (#2415).
     raw: Option<RawReply>,
@@ -232,6 +233,15 @@ impl FakeTokenEndpoint {
         hold
     }
 
+    /// Pauses the next authorization_code grant (a sign-in trading its
+    /// code) after it arrives and before it is answered, until the test
+    /// releases the returned hold.
+    pub fn hold_next_code(&self) -> Hold {
+        let hold = Hold::new();
+        lock(&self.state).hold_code = Some(hold.clone());
+        hold
+    }
+
     /// Pauses the next revocation after it arrives and before it is
     /// answered (a provider that doesn't answer).
     pub fn hold_next_revoke(&self) -> Hold {
@@ -349,12 +359,13 @@ fn held(state: &Mutex<State>, revoking: bool, body: &[u8]) -> Option<Hold> {
     if revoking {
         return s.hold_revoke.take();
     }
-    let refreshing =
-        url::form_urlencoded::parse(body).any(|(k, v)| k == "grant_type" && v == "refresh_token");
-    if refreshing {
-        s.hold_refresh.take()
-    } else {
-        None
+    let grant = url::form_urlencoded::parse(body)
+        .find(|(k, _)| k == "grant_type")
+        .map(|(_, v)| v.into_owned());
+    match grant.as_deref() {
+        Some("refresh_token") => s.hold_refresh.take(),
+        Some("authorization_code") => s.hold_code.take(),
+        _ => None,
     }
 }
 
