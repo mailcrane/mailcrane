@@ -124,53 +124,84 @@ pub(super) struct Declarations<'a> {
     pub(super) all: Vec<&'a str>,
     /// Whether the last one ends inside a string that never closes: a
     /// browser reads that string to the end of the style (CSS Syntax 3
-    /// §4.3.5), so every `;` after its quote is part of it (#2459). A newline
-    /// doesn't end it here: CSS makes that a bad string, and reading on to the
-    /// end gives fewer declarations, never more.
+    /// §4.3.5), so every `;` after its quote is part of it (#2459).
     pub(super) open: bool,
+    /// Per declaration, whether it holds a string a newline ended (LF, CR or
+    /// FF not escaped): CSS makes that a bad string, which no property
+    /// accepts, so the browser drops that declaration, and the `;` after the
+    /// newline splits again (CSS Syntax 3 §4.3.5, #2459 review).
+    pub(super) bad: Vec<bool>,
 }
 
 impl<'a> Declarations<'a> {
-    /// The declarations without the one left open, which the CSS filter drops
+    /// The declarations a browser can apply: without the one left open and
+    /// without those holding a bad string, which the CSS filter drops too
     /// (#2459).
-    pub(super) fn closed(&self) -> &[&'a str] {
+    pub(super) fn closed(&self) -> Vec<&'a str> {
         let n = self.all.len().saturating_sub(usize::from(self.open));
-        self.all.get(..n).unwrap_or_default()
+        self.all
+            .iter()
+            .zip(&self.bad)
+            .take(n)
+            .filter(|(_, bad)| !**bad)
+            .map(|(declaration, _)| *declaration)
+            .collect()
     }
+}
+
+/// Whether `c` is a newline to the CSS tokeniser, after its preprocessing
+/// (CSS Syntax 3 §3.3: CR, FF and CR LF become LF).
+fn is_css_newline(c: char) -> bool {
+    matches!(c, '\n' | '\r' | '\x0c')
 }
 
 /// The declarations of a style split on `;` outside quoted strings, in one
 /// pass (the one splitter for every style reader, #2459). A backslash escapes
-/// the next character, in a string or out of one. `None` when it holds a
-/// comment or a block, which this doesn't read (fail safe).
+/// the next character, in a string or out of one (CR LF counts as one, so an
+/// escaped CR LF continues a string). A newline not escaped ends a string as
+/// a bad one. `None` when it holds a comment or a block, which this doesn't
+/// read (fail safe).
 pub(super) fn split_declarations(style: &str) -> Option<Declarations<'_>> {
     if style.contains("/*") || style.contains('{') {
         return None;
     }
     let mut all = Vec::new();
+    let mut bad = Vec::new();
+    let mut is_bad = false;
     let mut start = 0;
     let mut quote: Option<char> = None;
     let mut escaped = false;
-    for (i, c) in style.char_indices() {
+    let mut chars = style.char_indices().peekable();
+    while let Some((i, c)) = chars.next() {
         if escaped {
             escaped = false;
+            if c == '\r' && chars.peek().is_some_and(|&(_, n)| n == '\n') {
+                chars.next();
+            }
             continue;
         }
         match (c, quote) {
             ('\\', _) => escaped = true,
             ('"' | '\'', None) => quote = Some(c),
             (q, Some(open)) if q == open => quote = None,
+            (n, Some(_)) if is_css_newline(n) => {
+                quote = None;
+                is_bad = true;
+            }
             (';', None) => {
                 all.push(style.get(start..i)?);
+                bad.push(std::mem::take(&mut is_bad));
                 start = i.saturating_add(1);
             }
             _ => {}
         }
     }
     all.push(style.get(start..)?);
+    bad.push(is_bad);
     Some(Declarations {
         all,
         open: quote.is_some(),
+        bad,
     })
 }
 
@@ -181,9 +212,14 @@ pub(super) fn split_declarations(style: &str) -> Option<Declarations<'_>> {
 /// review): each piece is still checked on its own, and the CSS filter
 /// rejects a comment or a brace in a value.
 pub(super) fn split_or_plain(style: &str) -> Declarations<'_> {
-    split_declarations(style).unwrap_or_else(|| Declarations {
-        all: style.split(';').collect(),
-        open: false,
+    split_declarations(style).unwrap_or_else(|| {
+        let all: Vec<&str> = style.split(';').collect();
+        let bad = vec![false; all.len()];
+        Declarations {
+            all,
+            open: false,
+            bad,
+        }
     })
 }
 

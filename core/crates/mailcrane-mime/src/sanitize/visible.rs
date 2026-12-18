@@ -1116,7 +1116,7 @@ impl Frame {
         let split = hidden::split_or_plain(style);
         let declarations: Vec<(String, String, bool)> = split
             .closed()
-            .iter()
+            .into_iter()
             .filter_map(|d| d.split_once(':'))
             .map(|(name, value)| {
                 let (value, important) = split_important(trim_css(value));

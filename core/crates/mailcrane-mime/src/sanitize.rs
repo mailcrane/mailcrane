@@ -1721,7 +1721,7 @@ fn size_or_visibility(attrs: &[(&str, &str)]) -> Option<TrackerKind> {
                 // doesn't end a declaration, and one left open is dropped, as the
                 // CSS filter drops it. A style with a comment or a block is
                 // split on every `;`, as before (#2459 review).
-                let declarations = hidden::split_or_plain(&value).closed().to_vec();
+                let declarations = hidden::split_or_plain(&value).closed();
                 // A `min-` holds it open only when it can really be larger than a tracker
                 // (#1114: `min-width:auto` doesn't, nor a negative one, #1109 review). Read once
                 // per style, not once per declaration: a long style stays linear (#1267).
@@ -2021,7 +2021,8 @@ mod tests {
             filter_style("width:1px;font-family:\"a'b;height:1px", true),
             "width:1px"
         );
-        // A newline doesn't end it here: to the end, fewer declarations.
+        // A newline ends it as a bad string: its declaration goes, and the
+        // text up to the next `;` with it.
         assert_eq!(
             filter_style("color:red;font-family:'x\nheight:1px", true),
             "color:red"
@@ -2037,6 +2038,45 @@ mod tests {
             out.html
         );
         assert_eq!(img_style(&out.html), None, "{}", out.html);
+    }
+
+    /// #2459 review: a newline ends a string as a bad string (CSS Syntax 3
+    /// §4.3.5): only its declaration goes, and a tracker size after it is
+    /// still read, as main read it. An escaped newline continues the string.
+    #[test]
+    fn a_newline_ends_a_string() {
+        for (label, nl) in [
+            ("LF", "&#10;"),
+            ("CR", "&#13;"),
+            ("FF", "&#12;"),
+            ("CR LF", "&#13;&#10;"),
+        ] {
+            let style = format!("font-family:'x{nl};width:1px;height:1px");
+            let html = format!("<p>a</p><img src=\"https://example.com/p.gif\" style=\"{style}\">");
+            let out = run(&html, true);
+            assert_eq!(out.trackers_removed, 1, "{label}: {}", out.html);
+            assert!(!out.html.contains("<img"), "{label}: {}", out.html);
+        }
+        for nl in ["\n", "\r", "\x0c", "\r\n"] {
+            let style = format!("font-family:'x{nl};width:1px;height:1px");
+            assert_eq!(filter_style(&style, true), "width:1px;height:1px", "{nl:?}");
+            assert!(
+                is_tracker_sized(&[
+                    ("src", "https://example.com/p.gif"),
+                    ("style", style.as_str())
+                ]),
+                "{nl:?}"
+            );
+            // Escaped, the newline is part of the string, which stays open.
+            let style = format!("font-family:'x\\{nl};width:1px;height:1px");
+            assert_eq!(filter_style(&style, true), "", "{nl:?}");
+        }
+        // The bad string's declaration never reaches the output, where the
+        // newline that ended it would be gone.
+        assert_eq!(
+            filter_style("width:1px;font-family:\"a\n;height:1px", true),
+            "width:1px;height:1px"
+        );
     }
 
     /// #2459: a balanced string is one declaration to a browser, `;` and all.
@@ -2201,32 +2241,48 @@ mod tests {
         /// #2459: the shared splitter agrees with a small independent CSS
         /// tokeniser over quotes, `;`, `:`, `\` and letters.
         #[test]
-        fn the_splitter_matches_a_css_tokeniser(style in "[\"';:\\\\ab]{0,40}") {
+        fn the_splitter_matches_a_css_tokeniser(style in "[\"';:\\\\ab\n\r\x0c]{0,40}") {
             let mut want: Vec<String> = Vec::new();
+            let mut want_bad: Vec<bool> = Vec::new();
             let mut last = String::new();
-            let mut chars = style.chars();
+            let mut is_bad = false;
+            let mut chars = style.chars().peekable();
             let mut open = false;
+            // An escape takes the next character, and CR LF as one.
+            let escape = |chars: &mut std::iter::Peekable<std::str::Chars<'_>>, last: &mut String| {
+                if let Some(e) = chars.next() {
+                    last.push(e);
+                    if e == '\r' && chars.peek() == Some(&'\n') {
+                        chars.next();
+                        last.push('\n');
+                    }
+                }
+            };
             while let Some(c) = chars.next() {
                 match c {
-                    ';' => want.push(std::mem::take(&mut last)),
+                    ';' => {
+                        want.push(std::mem::take(&mut last));
+                        want_bad.push(std::mem::take(&mut is_bad));
+                    }
                     '\\' => {
                         last.push(c);
-                        if let Some(n) = chars.next() {
-                            last.push(n);
-                        }
+                        escape(&mut chars, &mut last);
                     }
                     '\'' | '"' => {
-                        // A string token, to its matching quote or the end.
+                        // A string token, to its matching quote, a newline
+                        // (a bad string) or the end.
                         last.push(c);
                         open = true;
                         while let Some(n) = chars.next() {
                             last.push(n);
                             if n == '\\' {
-                                if let Some(e) = chars.next() {
-                                    last.push(e);
-                                }
+                                escape(&mut chars, &mut last);
                             } else if n == c {
                                 open = false;
+                                break;
+                            } else if matches!(n, '\n' | '\r' | '\x0c') {
+                                open = false;
+                                is_bad = true;
                                 break;
                             }
                         }
@@ -2238,10 +2294,11 @@ mod tests {
                 }
             }
             want.push(last);
+            want_bad.push(is_bad);
             let got = hidden::split_declarations(&style).map(|s| {
-                (s.all.iter().map(|d| (*d).to_owned()).collect::<Vec<_>>(), s.open)
+                (s.all.iter().map(|d| (*d).to_owned()).collect::<Vec<_>>(), s.open, s.bad)
             });
-            prop_assert_eq!(got, Some((want, open)));
+            prop_assert_eq!(got, Some((want, open, want_bad)));
         }
     }
 
