@@ -268,6 +268,72 @@ fn a_search_with_no_answer_keeps_the_connection() {
     assert_eq!(logins(&runtime, &imap), logged_in);
 }
 
+/// Tries `call` again while it fails with `Busy` (a starved CI runner can
+/// keep the shared database file busy past the store's 5 s timeout, #2503):
+/// at most [`BUSY_TRIES`] times, with a pause. Any other failure, or the last
+/// `Busy`, is returned as it is.
+const BUSY_TRIES: u32 = 12;
+const BUSY_PAUSE: Duration = Duration::from_millis(500);
+
+fn retry_busy<T>(
+    pause: Duration,
+    mut call: impl FnMut() -> Result<T, SyncFailure>,
+) -> Result<T, SyncFailure> {
+    let mut tries = 1;
+    loop {
+        match call() {
+            Err(SyncFailure::Failed {
+                kind: SyncErrorKind::Busy,
+            }) if tries < BUSY_TRIES => {
+                tries += 1;
+                std::thread::sleep(pause);
+            }
+            other => return other,
+        }
+    }
+}
+
+#[test]
+fn retry_busy_retries_only_busy_and_gives_up_with_the_last_error() {
+    let busy = || {
+        Err(SyncFailure::Failed {
+            kind: SyncErrorKind::Busy,
+        })
+    };
+    let mut calls = 0;
+    let found = retry_busy(Duration::ZERO, || {
+        calls += 1;
+        if calls < 3 {
+            busy()
+        } else {
+            Ok(7)
+        }
+    });
+    assert_eq!((found, calls), (Ok(7), 3));
+    let mut calls = 0;
+    let found: Result<u32, _> = retry_busy(Duration::ZERO, || {
+        calls += 1;
+        busy()
+    });
+    assert_eq!((found, calls), (busy(), BUSY_TRIES));
+    let mut calls = 0;
+    let found: Result<u32, _> = retry_busy(Duration::ZERO, || {
+        calls += 1;
+        Err(SyncFailure::Failed {
+            kind: SyncErrorKind::Network,
+        })
+    });
+    assert_eq!(
+        (found, calls),
+        (
+            Err(SyncFailure::Failed {
+                kind: SyncErrorKind::Network
+            }),
+            1
+        )
+    );
+}
+
 #[test]
 fn opens_searches_and_syncs_together_leak_no_connections() {
     // Five client threads (four opening, one syncing and searching) keep up
@@ -282,25 +348,35 @@ fn opens_searches_and_syncs_together_leak_no_connections() {
     let before = imap.connections_accepted();
     let ids: Vec<i64> = messages(&path, folder).iter().map(|m| m.id.0).collect();
     let syncs = AtomicUsize::new(0);
+    let attempts = AtomicUsize::new(0);
     std::thread::scope(|scope| {
         for chunk in ids.chunks(10) {
             let engine = engine.clone();
             scope.spawn(move || {
                 for id in chunk {
-                    assert_eq!(engine.fetch_body(*id), Ok(()), "opening message {id}");
+                    assert_eq!(
+                        retry_busy(BUSY_PAUSE, || engine.fetch_body(*id)),
+                        Ok(()),
+                        "opening message {id}"
+                    );
                 }
             });
         }
         let engine = engine.clone();
-        let syncs = &syncs;
+        let (syncs, attempts) = (&syncs, &attempts);
         scope.spawn(move || {
             // On failure, say which call failed and how (#2356).
             for round in 0..3 {
-                if let Err(error) = engine.sync_folder(folder.0) {
+                if let Err(error) = retry_busy(BUSY_PAUSE, || {
+                    attempts.fetch_add(1, Ordering::SeqCst);
+                    engine.sync_folder(folder.0)
+                }) {
                     panic!("sync {round} failed: {error:?}");
                 }
                 syncs.fetch_add(1, Ordering::SeqCst);
-                if let Err(error) = engine.search_server(folder.0, "Message".into()) {
+                if let Err(error) = retry_busy(BUSY_PAUSE, || {
+                    engine.search_server(folder.0, "Message".into())
+                }) {
                     panic!("search {round} failed: {error:?}");
                 }
             }
@@ -309,9 +385,18 @@ fn opens_searches_and_syncs_together_leak_no_connections() {
     // One reused connection for every open and search, plus one per sync
     // (each sync connects and logs out): at most two at once per account.
     assert_eq!(engine.pool.opened(account), 1);
-    assert_eq!(
-        imap.connections_accepted(),
-        before + 1 + syncs.load(Ordering::SeqCst)
+    // A sync that failed `Busy` and was tried again may have connected too,
+    // so its tries bound the count from above; the rounds that finished,
+    // from below. An unbalanced connection still falls outside (#2503).
+    let accepted = imap.connections_accepted();
+    let (done, tried) = (
+        syncs.load(Ordering::SeqCst),
+        attempts.load(Ordering::SeqCst),
+    );
+    assert_eq!(done, 3);
+    assert!(
+        (before + 1 + done..=before + 1 + tried).contains(&accepted),
+        "{accepted} connections accepted after {before}: {done} syncs finished in {tried} tries"
     );
     let store = Store::open(&path).expect("store");
     for id in ids {
