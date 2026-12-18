@@ -2368,7 +2368,8 @@ fn a_folder_left_out_of_a_folder_stamp_keeps_its_hides() -> R {
         [unix_now() + 5, f.account.0],
     )?;
     let now = unix_now() + 10;
-    f.store.folder_synced_at_except(f.inbox, now, &[f.archive])?;
+    f.store
+        .folder_synced_at_except(f.inbox, now, &[f.archive])?;
     assert_eq!(hides(f.inbox)?, 0, "every folder synced since");
     assert_eq!(hides(f.archive)?, 1, "left out");
     // Once it's no longer left out, the same rule drops it.
