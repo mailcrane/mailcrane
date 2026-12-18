@@ -2995,6 +2995,51 @@ mod tests {
         assert!(wrong.is_empty(), "{wrong:#?}");
     }
 
+    /// #2406 self-review: the sanitiser keeps a `background` of several
+    /// letter words (`is_colour` reads it without spaces). A valid one
+    /// sets the colour it names, or transparent; an invalid one is dropped
+    /// whole, as a browser does, so the earlier colour stays.
+    #[test]
+    fn a_background_shorthand_of_several_words_is_read_whole() {
+        let mut wrong = Vec::new();
+        for value in [
+            "none repeat",
+            "left top",
+            "top left",
+            "center center",
+            "left center",
+            "repeat space fixed none center",
+            "round round",
+            "none  REPEAT",
+            "white none",
+            "none white repeat",
+        ] {
+            let style = format!("color:#fff;background-color:#000;background:{value}");
+            if !visible(&[("span", &style)], "x").is_empty() {
+                wrong.push(format!("shown: {style}"));
+            }
+        }
+        for value in [
+            "none none",
+            "left right",
+            "top bottom",
+            "left none top",
+            "repeat none repeat",
+            "fixed scroll",
+            "black white",
+            "none foo",
+            "black none black",
+            "repeat round space",
+            "left top center",
+        ] {
+            let style = format!("color:#fff;background-color:#000;background:{value}");
+            if visible(&[("span", &style)], "x") != "x" {
+                wrong.push(format!("hidden: {style}"));
+            }
+        }
+        assert!(wrong.is_empty(), "{wrong:#?}");
+    }
+
     /// #2406: the words that reset it are valid `background` words that
     /// reach this (letters only, as `is_colour` keeps) and no colour.
     #[test]
