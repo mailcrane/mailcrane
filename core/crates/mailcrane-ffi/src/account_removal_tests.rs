@@ -1064,6 +1064,39 @@ async fn a_failed_add_never_revokes_while_another_sign_in_waits() {
     assert!(crate::oauth::finished_access_token(&waiting).is_some());
 }
 
+/// #2413 review: a failed add revokes nothing while another sign-in at the
+/// same provider is still trading its code: out of `pending` and not yet in
+/// `finished`, its new grant would be ended by the revoke all the same.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_failed_add_never_revokes_while_another_sign_in_trades_its_code() {
+    let server = FakeTokenEndpoint::start().await.expect("server");
+    let dir = tempfile::tempdir().expect("tempdir");
+    let (path, _) = new_database(&dir);
+    let held = server.hold_next_code();
+    let again = server.clone();
+    let trading = tokio::spawn(async move { finished_sign_in(&again).await });
+    tokio::time::timeout(HANG_GUARD, held.reached())
+        .await
+        .expect("the code exchange arrived");
+    let secrets = PutFailsOnce {
+        inner: MemorySecretStore::new(),
+        fail_next: AtomicBool::new(true),
+    };
+    assert_eq!(
+        add_signed_in(&server, &path, &secrets, &revocation(&server, true)).await,
+        Err(AddAccountError::SaveFailed)
+    );
+    settled(&server).await;
+    assert_eq!(server.revoked(), Vec::<String>::new(), "nothing revoked");
+    held.release();
+    let (waiting, _) = tokio::time::timeout(HANG_GUARD, trading)
+        .await
+        .expect("signed in")
+        .expect("task");
+    assert!(crate::oauth::finished_access_token(&waiting).is_some());
+    assert_eq!(server.revoked(), Vec::<String>::new(), "still nothing revoked");
+}
+
 /// #2413 review: Google ends the whole grant when any of its refresh tokens
 /// is revoked, so a sign-in that trades its code while a revoke at the same
 /// provider is still under way (a failed add's, or a removal's) could get
