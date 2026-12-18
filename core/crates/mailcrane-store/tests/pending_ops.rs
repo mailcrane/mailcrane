@@ -2240,8 +2240,141 @@ fn a_jmap_sync_ages_an_orphan_hide() -> R {
     let clear = clear_work(&f, f.inbox, inbox_copy, 100)?;
     f.store.complete_op(clear, false)?;
     f.store.delete_message_rows(&[inbox_copy.message_id])?;
-    f.store.account_synced_at(f.account, unix_now() + 1)?;
+    f.store.account_synced_at(f.account, unix_now() + 1, &[])?;
     assert!(shows(&f.store, copy_arrives(&f, work, 7)?, Work)?);
+    Ok(())
+}
+
+/// #1911: a JMAP mailbox still waiting for its catch-up is left out of the stamp that
+/// `Email/changes` gives the account: its `synced_at` is unchanged and its own orphan hides
+/// don't go through the synced-after rule, only through the age limit. Every other loaded
+/// folder is stamped and aged as before.
+#[test]
+fn a_folder_left_out_of_the_account_stamp_keeps_its_hides() -> R {
+    use mailcrane_store::ColourLabel::Work;
+    let (dir, f) = reuse_fixture()?;
+    let inbox_copy = f.messages[0];
+    let archive_copy = OpMessage {
+        message_id: f.store.upsert_message_header(&header(f.archive, 1))?,
+        uid: 1,
+    };
+    // A third copy that keeps the colour, so clearing the other two hides it on them.
+    let projects = f.store.upsert_folder(&folder(f.account, "Projects"))?;
+    let projects_copy = OpMessage {
+        message_id: f.store.upsert_message_header(&header(projects, 1))?,
+        uid: 1,
+    };
+    for (folder, copy) in [
+        (f.inbox, inbox_copy),
+        (f.archive, archive_copy),
+        (projects, projects_copy),
+    ] {
+        f.store.set_local_colour(folder, &[copy], Work, true)?;
+    }
+    for (folder, copy) in [(f.inbox, inbox_copy), (f.archive, archive_copy)] {
+        let clear = clear_work(&f, folder, copy, 100)?;
+        f.store.complete_op(clear, false)?;
+        f.store.apply_remote_changes(folder, &[copy.uid], &[])?;
+    }
+    let db = rusqlite::Connection::open(dir.path().join("m.db"))?;
+    let hides = |folder: FolderId| -> Result<i64, rusqlite::Error> {
+        db.query_row(
+            "SELECT count(*) FROM local_colour_hidden \
+             WHERE folder_id = ?1 AND orphaned_at IS NOT NULL",
+            [folder.0],
+            |r| r.get(0),
+        )
+    };
+    let stamp = |folder: FolderId| -> Result<Option<i64>, rusqlite::Error> {
+        db.query_row(
+            "SELECT synced_at FROM folders WHERE id = ?1",
+            [folder.0],
+            |r| r.get(0),
+        )
+    };
+    assert_eq!(
+        (hides(f.inbox)?, hides(f.archive)?),
+        (1, 1),
+        "both orphaned"
+    );
+    // Archive last synced after the orphaning: without the exclusion, the synced-after rule
+    // would drop its hide at the next account stamp.
+    let archive_stamp = unix_now() + 5;
+    db.execute(
+        "UPDATE folders SET synced_at = ?1 WHERE id = ?2",
+        [archive_stamp, f.archive.0],
+    )?;
+    let now = unix_now() + 10;
+    f.store.account_synced_at(f.account, now, &[f.archive])?;
+    assert_eq!(hides(f.inbox)?, 0, "every folder synced since");
+    assert_eq!(hides(f.archive)?, 1, "left out");
+    assert_eq!(stamp(f.inbox)?, Some(now));
+    assert_eq!(stamp(f.archive)?, Some(archive_stamp));
+    // The age limit still applies to a folder left out (self-review).
+    f.store
+        .account_synced_at(f.account, now + ORPHAN_HIDE_MAX_AGE + 1, &[f.archive])?;
+    assert_eq!(hides(f.archive)?, 0, "past the age limit");
+    Ok(())
+}
+
+/// #1911 self-review: one folder's stamp ages the account's orphan hides too, and a folder
+/// still waiting for its catch-up is left out of that as well: its hides wait for the age
+/// limit, while the others' age as before.
+#[test]
+fn a_folder_left_out_of_a_folder_stamp_keeps_its_hides() -> R {
+    use mailcrane_store::ColourLabel::Work;
+    let (dir, f) = reuse_fixture()?;
+    let inbox_copy = f.messages[0];
+    let archive_copy = OpMessage {
+        message_id: f.store.upsert_message_header(&header(f.archive, 1))?,
+        uid: 1,
+    };
+    // A third copy that keeps the colour, so clearing the other two hides it on them.
+    let projects = f.store.upsert_folder(&folder(f.account, "Projects"))?;
+    let projects_copy = OpMessage {
+        message_id: f.store.upsert_message_header(&header(projects, 1))?,
+        uid: 1,
+    };
+    for (folder, copy) in [
+        (f.inbox, inbox_copy),
+        (f.archive, archive_copy),
+        (projects, projects_copy),
+    ] {
+        f.store.set_local_colour(folder, &[copy], Work, true)?;
+    }
+    for (folder, copy) in [(f.inbox, inbox_copy), (f.archive, archive_copy)] {
+        let clear = clear_work(&f, folder, copy, 100)?;
+        f.store.complete_op(clear, false)?;
+        f.store.apply_remote_changes(folder, &[copy.uid], &[])?;
+    }
+    let db = rusqlite::Connection::open(dir.path().join("m.db"))?;
+    let hides = |folder: FolderId| -> Result<i64, rusqlite::Error> {
+        db.query_row(
+            "SELECT count(*) FROM local_colour_hidden \
+             WHERE folder_id = ?1 AND orphaned_at IS NOT NULL",
+            [folder.0],
+            |r| r.get(0),
+        )
+    };
+    assert_eq!(
+        (hides(f.inbox)?, hides(f.archive)?),
+        (1, 1),
+        "both orphaned"
+    );
+    // Every folder last synced after the orphaning: without the exclusion, the next stamp's
+    // synced-after rule would drop both hides.
+    db.execute(
+        "UPDATE folders SET synced_at = ?1 WHERE account_id = ?2",
+        [unix_now() + 5, f.account.0],
+    )?;
+    let now = unix_now() + 10;
+    f.store
+        .folder_synced_at_except(f.inbox, now, &[f.archive])?;
+    assert_eq!(hides(f.inbox)?, 0, "every folder synced since");
+    assert_eq!(hides(f.archive)?, 1, "left out");
+    // Once it's no longer left out, the same rule drops it.
+    f.store.folder_synced_at(f.inbox, now + 1)?;
+    assert_eq!(hides(f.archive)?, 0, "no longer left out");
     Ok(())
 }
 
@@ -2257,7 +2390,7 @@ fn a_jmap_mailbox_not_loaded_yet_keeps_an_orphan_hide() -> R {
     let projects = f.store.upsert_folder(&unloaded)?;
     clear_work(&f, f.inbox, inbox_copy, 100)?;
     f.store.delete_message_rows(&[inbox_copy.message_id])?;
-    f.store.account_synced_at(f.account, unix_now() + 1)?;
+    f.store.account_synced_at(f.account, unix_now() + 1, &[])?;
     let moved = copy_arrives(&f, projects, 7)?;
     assert!(!shows(&f.store, moved, Work)?, "the move keeps the clear");
     Ok(())
@@ -2273,7 +2406,7 @@ fn a_jmap_refresh_keeps_the_hides_of_unloaded_messages() -> R {
     let projects = f.store.upsert_folder(&folder(f.account, "Projects"))?;
     clear_work(&f, f.inbox, inbox_copy, 100)?;
     f.store.forget_folder(f.inbox)?;
-    f.store.account_synced_at(f.account, unix_now() + 1)?;
+    f.store.account_synced_at(f.account, unix_now() + 1, &[])?;
     let elsewhere = copy_arrives(&f, projects, 5)?;
     assert!(shows(&f.store, elsewhere, Work)?, "never cleared there");
     let back = copy_arrives(&f, f.inbox, 9)?;
@@ -2311,7 +2444,7 @@ fn a_reset_folders_hide_goes_at_the_max_age() -> R {
     clear_work(&f, f.inbox, inbox_copy, 100)?;
     f.store.forget_folder(f.inbox)?;
     f.store
-        .account_synced_at(f.account, unix_now() + ORPHAN_HIDE_MAX_AGE + 1)?;
+        .account_synced_at(f.account, unix_now() + ORPHAN_HIDE_MAX_AGE + 1, &[])?;
     let back = copy_arrives(&f, f.inbox, 9)?;
     assert!(
         shows(&f.store, back, Work)?,
