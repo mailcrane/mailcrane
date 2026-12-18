@@ -245,9 +245,9 @@ pub fn delete_certificate(
     let _changes = key_changes();
     let alias = key_alias(account, fingerprint);
     let deleted = store.delete_smime_cert(account, fingerprint)?;
-    if keystore.has_key(&alias) {
-        keystore.delete_key(&alias)?;
-    }
+    // No `has_key` check first: a platform's `has_key` can be false for a key that is there (an
+    // invalidated one, a lookup that failed), and `delete_key` of a missing alias is no error.
+    keystore.delete_key(&alias)?;
     Ok(deleted)
 }
 

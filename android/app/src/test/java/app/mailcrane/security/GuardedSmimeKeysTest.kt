@@ -55,6 +55,11 @@ class GuardedSmimeKeysTest {
         /** Thrown from [load] while set. */
         @Volatile var loadThrows: Exception? = null
 
+        /** Imports running now, and whether two ever ran at once. */
+        val inImport = AtomicInteger()
+
+        @Volatile var overlap = false
+
         /** What [import] was handed, copied before the caller zeroes it. */
         var imported: ByteArray? = null
 
@@ -65,6 +70,9 @@ class GuardedSmimeKeysTest {
             chain: List<X509Certificate>,
         ) {
             imported = pkcs8.copyOf()
+            overlap = overlap || inImport.getAndIncrement() > 0
+            Thread.sleep(IMPORT_PAUSE_MS)
+            inImport.decrementAndGet()
             val name = if (algorithm == SmimeKeyAlgorithm.RSA) "RSA" else "EC"
             keys[alias] = KeyFactory.getInstance(name).generatePrivate(PKCS8EncodedKeySpec(pkcs8))
         }
@@ -73,6 +81,12 @@ class GuardedSmimeKeysTest {
             loads.incrementAndGet()
             loadThrows?.let { throw it }
             return keys[alias]
+        }
+
+        override fun contains(alias: String): Boolean {
+            loads.incrementAndGet()
+            loadThrows?.let { throw it }
+            return keys.containsKey(alias)
         }
 
         override fun delete(alias: String) {
@@ -137,6 +151,16 @@ class GuardedSmimeKeysTest {
         assertArrayEquals(alice.key.encoded, fake.imported)
         assertTrue(keys.hasKey(RSA_ALIAS))
         assertFalse(keys.hasKey("$RSA_ALIAS-other"))
+    }
+
+    @Test
+    fun twoThreadsImportingOneAliasMakeOneEntry() {
+        val alice = identity(ALICE)
+        val threads = List(2) { Thread { import(RSA_ALIAS, SmimeKeyAlgorithm.RSA, alice) } }
+        threads.forEach { it.start() }
+        threads.forEach { it.join() }
+        assertFalse("imports never overlap (the creation lock)", fake.overlap)
+        assertEquals(listOf(RSA_ALIAS), keys.aliases())
     }
 
     @Test
@@ -322,7 +346,8 @@ class GuardedSmimeKeysTest {
                 keys.decryptKeyTransport(RSA_ALIAS, SmimeKeyTransport.PKCS1V15, ByteArray(256))
             },
         )
-        assertFalse("a failed lookup is no key", keys.hasKey(RSA_ALIAS))
+        assertTrue("a failed lookup counts as a key, so no import replaces it", keys.hasKey(RSA_ALIAS))
+        assertTrue(keys.hasKey("$RSA_ALIAS-other"))
         assertFalse(keys.hardwareBacked(RSA_ALIAS))
     }
 
@@ -471,6 +496,7 @@ class GuardedSmimeKeysTest {
         private const val ALICE = "alice-pbes2-aes.p12"
         private const val CAROL = "carol-p256.p12"
         private const val DAVE = "dave-p384.p12"
+        private const val IMPORT_PAUSE_MS = 50L
         private const val ALIAS_START = "mailcrane-smime-1-"
         private const val RSA_ALIAS = ALIAS_START + "3B23F02D431015F17BF83715FB993F54144FFE15AD1D7EB07F73BD9E22978F17"
         private const val EC_ALIAS = ALIAS_START + "4182DDBEB8F87DC8CDD865A4CF2B43DA0FD30AE6C3EB3E4E8E7F534A04311609"

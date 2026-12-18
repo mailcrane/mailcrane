@@ -322,6 +322,72 @@ fn a_failed_key_deletion_leaves_no_own_row_and_a_retry_clears_the_key() -> R {
     Ok(())
 }
 
+/// A keystore whose `has_key` is always false, as a platform's is for an invalidated key or a
+/// lookup that failed; everything else goes to `inner`.
+struct BlindKeyStore(TestKeyOps);
+
+impl SmimeKeyOps for BlindKeyStore {
+    fn sign(
+        &self,
+        alias: &str,
+        algorithm: mailcrane_smime::SignatureAlgorithm,
+        digest: &[u8],
+    ) -> Result<Vec<u8>, KeyOpsError> {
+        self.0.sign(alias, algorithm, digest)
+    }
+    fn decrypt_key_transport(
+        &self,
+        alias: &str,
+        padding: mailcrane_smime::KeyTransport,
+        wrapped: &[u8],
+    ) -> Result<zeroize::Zeroizing<Vec<u8>>, KeyOpsError> {
+        self.0.decrypt_key_transport(alias, padding, wrapped)
+    }
+    fn has_key(&self, _alias: &str) -> bool {
+        false
+    }
+}
+
+impl SmimeKeyStore for BlindKeyStore {
+    fn import_private_key(
+        &self,
+        alias: &str,
+        algorithm: KeyAlgorithm,
+        pkcs8: &[u8],
+        chain: &[Vec<u8>],
+    ) -> Result<(), KeyOpsError> {
+        self.0.import_private_key(alias, algorithm, pkcs8, chain)
+    }
+    fn delete_key(&self, alias: &str) -> Result<(), KeyOpsError> {
+        self.0.delete_key(alias)
+    }
+    fn aliases(&self) -> Result<Vec<String>, KeyOpsError> {
+        self.0.aliases()
+    }
+}
+
+/// #666 review: removing a certificate deletes its key even when `has_key` can't see it.
+#[test]
+fn deleting_a_certificate_deletes_a_key_has_key_cant_see() -> R {
+    let dir = tempfile::tempdir()?;
+    let store = open(dir.path())?;
+    let a = store.insert_account(&account("alice@example.org"))?;
+    let keys = TestKeyOps::new();
+    smime::import_pkcs12(
+        &store,
+        &keys,
+        a,
+        &fixture("alice-pbes2-aes.p12")?,
+        PASSWORD,
+        NOW,
+    )?;
+    let fpr = oracle_fingerprint("alice")?;
+    let blind = BlindKeyStore(keys);
+    assert!(smime::delete_certificate(&store, &blind, a, &fpr)?);
+    assert!(blind.0.aliases()?.is_empty());
+    Ok(())
+}
+
 #[test]
 fn deleting_a_peer_row_also_deletes_a_key_left_under_its_alias() -> R {
     let dir = tempfile::tempdir()?;

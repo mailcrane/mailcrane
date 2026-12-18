@@ -128,15 +128,21 @@ class KeystoreSmimeKeysDeviceTest {
     fun withoutStrongBoxTheKeyGoesToTheTee() {
         val tried = mutableListOf<Boolean>()
         val noStrongBox =
-            KeystoreSmimeKeys { alias, entry, protection ->
-                val strongBox = Build.VERSION.SDK_INT >= Build.VERSION_CODES.S && protection.isStrongBoxBacked
+            KeystoreSmimeKeys { alias, entry, protection, strongBox ->
                 tried += strongBox
                 if (strongBox) throw StrongBoxUnavailableException()
                 androidKeyStore().setEntry(alias, entry, protection)
             }
+        val carol = identity(CAROL)
+        noStrongBox.import(EC_ALIAS, SmimeKeyAlgorithm.ECDSA_P256, carol.key.encoded, carol.chain)
+        val strongBoxFirst = Build.VERSION.SDK_INT >= Build.VERSION_CODES.P
+        assertEquals(if (strongBoxFirst) listOf(true, false) else listOf(false), tried)
+        assertTrue(keys.hasKey(EC_ALIAS))
+        // RSA never tries StrongBox: it can't hold the RSA key's SHA-1, SHA-384 and SHA-512 digests.
+        tried.clear()
         val alice = identity(ALICE)
         noStrongBox.import(RSA_ALIAS, SmimeKeyAlgorithm.RSA, alice.key.encoded, alice.chain)
-        assertEquals(if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) listOf(true, false) else listOf(false), tried)
+        assertEquals(listOf(false), tried)
         assertTrue(keys.hasKey(RSA_ALIAS))
     }
 

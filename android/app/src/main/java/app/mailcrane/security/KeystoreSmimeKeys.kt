@@ -39,6 +39,12 @@ interface SmimeKeyEntries {
      */
     fun load(alias: String): PrivateKey?
 
+    /**
+     * Whether any entry is stored under [alias], usable or not (an invalidated key counts). A lookup that fails
+     * throws.
+     */
+    fun contains(alias: String): Boolean
+
     /** Deletes the entry under [alias]. A missing one is not an error. */
     fun delete(alias: String)
 
@@ -51,8 +57,9 @@ interface SmimeKeyEntries {
 
 /**
  * The S/MIME private keys in `AndroidKeyStore` (ADR 0015, #666), one entry per alias the core names
- * (`mailcrane-smime-<account>-<FINGERPRINT>`): the key with its certificate chain, non-extractable, made in
- * StrongBox when the device has it and in the TEE otherwise.
+ * (`mailcrane-smime-<account>-<FINGERPRINT>`): the key with its certificate chain, non-extractable, in
+ * secure hardware: an EC key in StrongBox when the device has one (API 28+) and the TEE otherwise, an RSA key in the
+ * TEE (StrongBox can't hold its digests).
  *
  * The key's bytes cross the app's memory once, at import: the core parsed the `.p12` and hands the PKCS #8 bytes
  * over, which [GuardedSmimeKeys] zeroes once this returns. The software [PrivateKey] built from them on the way in
@@ -65,8 +72,16 @@ interface SmimeKeyEntries {
  * Never touches another alias: not [KeystoreWrapKeys]' nor [KeystoreSecretStore.KEY_ALIAS]. Nothing here logs.
  */
 class KeystoreSmimeKeys internal constructor(
-    /** Stores an entry; tests swap it to check the protection and the StrongBox fallback. */
-    private val store: (alias: String, entry: KeyStore.PrivateKeyEntry, protection: KeyProtection) -> Unit,
+    /**
+     * Stores an entry, [strongBox] saying whether [protection] asks for StrongBox (`KeyProtection` has no public
+     * getter for it); tests swap it to check the StrongBox fallback.
+     */
+    private val store: (
+        alias: String,
+        entry: KeyStore.PrivateKeyEntry,
+        protection: KeyProtection,
+        strongBox: Boolean,
+    ) -> Unit,
 ) : SmimeKeyEntries {
     constructor() : this(::storeInKeystore)
 
@@ -85,13 +100,16 @@ class KeystoreSmimeKeys internal constructor(
             }
         val key = KeyFactory.getInstance(keyAlgorithm).generatePrivate(PKCS8EncodedKeySpec(pkcs8))
         val entry = KeyStore.PrivateKeyEntry(key, chain.toTypedArray())
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S && storeInStrongBox(alias, algorithm, entry)) return
-        store(alias, entry, protection(algorithm, strongBox = false))
+        // RSA goes straight to the TEE: StrongBox takes only the digests NONE and SHA-256, and the RSA key needs
+        // SHA-1, SHA-384 and SHA-512 too (OAEP-SHA-1, and the DigestInfo digests), so StrongBox would always refuse it.
+        val tryStrongBox = algorithm != SmimeKeyAlgorithm.RSA && Build.VERSION.SDK_INT >= Build.VERSION_CODES.P
+        if (tryStrongBox && storeInStrongBox(alias, algorithm, entry)) return
+        store(alias, entry, protection(algorithm, strongBox = false), false)
     }
 
     /**
-     * Stores the entry in StrongBox; false when the device has none or StrongBox refuses this key (it holds only
-     * RSA-2048 and P-256), so the caller stores it in the TEE.
+     * Stores the entry in StrongBox; false when the device has none or StrongBox refuses this key (of the EC curves
+     * it holds only P-256), so the caller stores it in the TEE.
      */
     private fun storeInStrongBox(
         alias: String,
@@ -99,12 +117,12 @@ class KeystoreSmimeKeys internal constructor(
         entry: KeyStore.PrivateKeyEntry,
     ): Boolean =
         try {
-            store(alias, entry, protection(algorithm, strongBox = true))
+            store(alias, entry, protection(algorithm, strongBox = true), true)
             true
         } catch (e: StrongBoxUnavailableException) {
             false
         } catch (e: KeyStoreException) {
-            // StrongBox can't take this key size or curve; the TEE can.
+            // StrongBox can't take this curve; the TEE can.
             false
         }
 
@@ -120,6 +138,8 @@ class KeystoreSmimeKeys internal constructor(
         // Something else under our alias is a broken store, not a missing key.
         return key as? PrivateKey ?: throw KeyStoreException()
     }
+
+    override fun contains(alias: String): Boolean = keyStore().containsAlias(alias)
 
     override fun delete(alias: String) {
         val store = keyStore()
@@ -178,7 +198,7 @@ class KeystoreSmimeKeys internal constructor(
                             .Builder(KeyProperties.PURPOSE_SIGN)
                             .setDigests(KeyProperties.DIGEST_NONE)
                 }
-            if (strongBox && Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) builder.setIsStrongBoxBacked(true)
+            if (strongBox && Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) builder.setIsStrongBoxBacked(true)
             return builder.build()
         }
 
@@ -186,6 +206,7 @@ class KeystoreSmimeKeys internal constructor(
             alias: String,
             entry: KeyStore.PrivateKeyEntry,
             protection: KeyProtection,
+            @Suppress("UNUSED_PARAMETER") strongBox: Boolean,
         ) {
             KeyStore.getInstance(ANDROID_KEY_STORE).apply { load(null) }.setEntry(alias, entry, protection)
         }
