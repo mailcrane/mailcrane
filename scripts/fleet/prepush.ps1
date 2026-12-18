@@ -146,7 +146,10 @@ if ($fleetTests.Count -gt 0) {
 # The fleet tests that belong to the changed scripts/fleet/*.ps1 or *.sh (#1588), within a time budget: a red one fails the push.
 $fleetScripts = @($changed | Where-Object { $_ -match '^scripts/fleet/[^/]+\.(ps1|sh)$' })
 if ($fleetScripts.Count -gt 0) {
-    & (Get-Process -Id $PID).Path -NoProfile -ExecutionPolicy Bypass -File (Join-Path $PSScriptRoot 'prepush-fleet-tests.ps1') -Base $Base -Files ($fleetScripts -join ',')
+    # The branch's own copy when it has one (the tests come from its folder too), else this script's.
+    $fleetTests = Join-Path $root 'scripts/fleet/prepush-fleet-tests.ps1'
+    if (-not (Test-Path -LiteralPath $fleetTests -PathType Leaf)) { $fleetTests = Join-Path $PSScriptRoot 'prepush-fleet-tests.ps1' }
+    & (Get-Process -Id $PID).Path -NoProfile -ExecutionPolicy Bypass -File $fleetTests -Dir (Join-Path $root 'scripts/fleet') -Base $Base -Files ($fleetScripts -join ',')
     if ($LASTEXITCODE -ne 0) { $failed = $true }
 }
 if ($kotlin.Count -eq 0 -and $rust.Count -eq 0) {

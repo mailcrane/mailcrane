@@ -120,6 +120,11 @@ $ErrorActionPreference = 'Stop'
 # that makes a throwaway repository would otherwise write to the pusher's. Each test process inherits this one's.
 . (Join-Path $PSScriptRoot 'git-clean-env.ps1')
 $null = Clear-GitEnv
+# The hook's own MAILCRANE_PREPUSH_* variables (REFS, HOOK, FORCE, SKIP_CLIPPY, ...) are not set in CI either: a test
+# that reads them (prepush-clippy.test.ps1) must start without them, whatever the pusher's shell holds.
+foreach ($name in @([Environment]::GetEnvironmentVariables().Keys | Where-Object { $_ -match '^MAILCRANE_PREPUSH_' })) {
+    [Environment]::SetEnvironmentVariable($name, $null)
+}
 if (-not $Dir) { $Dir = $PSScriptRoot }
 if (-not (Test-Path -LiteralPath $Dir -PathType Container)) {
     Write-Host "::error title=Fleet script tests::no fleet test folder at $Dir"

@@ -44,13 +44,38 @@ try {
     Check ($LASTEXITCODE -eq 0 -and $out -match 'prepush: no Kotlin or Rust changes against') "a base given as a SHA that exists: no changes, exit 0 (got $LASTEXITCODE):`n$out"
 
     # The POSIX twin, prepush.sh, has the same gap (#1289): run with Git's own sh, skipped when there is none.
-    $sh = Join-Path (Split-Path (Split-Path (Get-Command git).Source -Parent) -Parent) 'bin\sh.exe'
+    # Git for Windows keeps git.exe in cmd\ or mingw64\bin and sh.exe in bin\: walk up from git.exe to the folder that has bin\sh.exe.
+    $gitRoot = Split-Path (Get-Command git).Source -Parent
+    while ($gitRoot -and -not (Test-Path -LiteralPath (Join-Path $gitRoot 'bin\sh.exe'))) { $gitRoot = Split-Path $gitRoot -Parent }
+    $sh = Join-Path $gitRoot 'bin\sh.exe'
     if (Test-Path -LiteralPath $sh) {
         $shScript = (Join-Path $PSScriptRoot 'prepush.sh') -replace '\\', '/'
         $out = (& $sh $shScript origin/main 2>&1 | ForEach-Object { "$_" }) -join "`n"
         Check ($LASTEXITCODE -eq 2 -and $out -match 'prepush: no merge base with origin/main; fetch it \(git fetch origin main\) and run again') "prepush.sh, no origin/main: exit 2 with the fetch message, never 0 (got $LASTEXITCODE):`n$out"
         $out = (& $sh $shScript $sha 2>&1 | ForEach-Object { "$_" }) -join "`n"
         Check ($LASTEXITCODE -eq 0 -and $out -match 'no Kotlin or Rust changes') "prepush.sh, a base that exists: exit 0 (got $LASTEXITCODE):`n$out"
+        # Review of #2474: with no powershell.exe (only pwsh, or none) a changed fleet script is a notice, never a refusal.
+        $repo2 = Join-Path $dir 'repo2'
+        New-Item -ItemType Directory -Force (Join-Path $repo2 'scripts/fleet') | Out-Null
+        Push-Location $repo2
+        try {
+            git init -q . 2>&1 | Out-Null
+            Set-Content -LiteralPath (Join-Path $repo2 'README.md') -Value 'x' -Encoding ascii
+            git add README.md 2>&1 | Out-Null
+            git -c user.name=t -c user.email=t@example.invalid commit -q -m init 2>&1 | Out-Null
+            $base2 = (git rev-parse HEAD).Trim()
+            Set-Content -LiteralPath (Join-Path $repo2 'scripts/fleet/foo.ps1') -Value '# x' -Encoding ascii
+            git add scripts/fleet/foo.ps1 2>&1 | Out-Null
+            git -c user.name=t -c user.email=t@example.invalid commit -q -m foo 2>&1 | Out-Null
+            # A pwsh that fails stands for the Linux or macOS runner, which can't run run-fleet-tests.ps1.
+            $fakeBin = Join-Path $dir 'fakebin'
+            New-Item -ItemType Directory -Force $fakeBin | Out-Null
+            [IO.File]::WriteAllText((Join-Path $fakeBin 'pwsh'), "#!/bin/sh`necho 'fake pwsh: Windows only' >&2`nexit 1`n", (New-Object Text.UTF8Encoding $false))
+            $savedPath = $env:PATH
+            $env:PATH = (@($fakeBin) + @(@('usr\bin', 'bin', 'mingw64\bin', 'cmd') | ForEach-Object { Join-Path $gitRoot $_ })) -join ';'
+            try { $out = (& $sh $shScript $base2 2>&1 | ForEach-Object { "$_" }) -join "`n"; $code = $LASTEXITCODE } finally { $env:PATH = $savedPath }
+            Check ($code -eq 0 -and $out -match 'no powershell\.exe on PATH' -and $out -notmatch 'a fleet test failed') "prepush.sh, a changed fleet script and no powershell.exe: a notice and exit 0, not a refusal (got $code):`n$out"
+        } finally { Pop-Location }
     } else {
         Write-Host "skip: no sh.exe next to git ($sh), so prepush.sh isn't run"
     }

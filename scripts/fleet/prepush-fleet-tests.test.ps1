@@ -40,6 +40,8 @@ function Get-Selected($R) {
     return $m.Groups[1].Value.Trim()
 }
 $fix = Join-Path $root 'fleet'
+$seatSeconds = $env:MAILCRANE_PREPUSH_FLEET_SECONDS   # a seat may set it; the budget cases below must not read it
+Remove-Item Env:MAILCRANE_PREPUSH_FLEET_SECONDS -ErrorAction SilentlyContinue
 try {
     $ok = "Write-Host 'ran'`nexit 0`n"
     foreach ($n in 'a.test.ps1', 'b.test.ps1', 'heavy-x.test.ps1', 'heavy-y.test.ps1', 'test-c.ps1', 'prepush-q.test.ps1', 'prepush-r.test.ps1') { Write-Fixture $n $ok }
@@ -127,6 +129,7 @@ try {
         $env:MAILCRANE_PREPUSH_FLEET_SECONDS = $saved
     }
 } finally {
+    $env:MAILCRANE_PREPUSH_FLEET_SECONDS = $seatSeconds
     Remove-Item -Recurse -Force -LiteralPath $root -ErrorAction SilentlyContinue
 }
 if ($failed -gt 0) { Write-Host "$failed check(s) failed" -ForegroundColor Red; exit 1 }
