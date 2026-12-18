@@ -1094,7 +1094,11 @@ async fn a_failed_add_never_revokes_while_another_sign_in_trades_its_code() {
         .expect("signed in")
         .expect("task");
     assert!(crate::oauth::finished_access_token(&waiting).is_some());
-    assert_eq!(server.revoked(), Vec::<String>::new(), "still nothing revoked");
+    assert_eq!(
+        server.revoked(),
+        Vec::<String>::new(),
+        "still nothing revoked"
+    );
 }
 
 /// #2413 review: a failed add revokes nothing while another sign-in at the
@@ -1198,7 +1202,11 @@ async fn a_failed_add_counts_as_revoking_before_it_asks_whether_the_grant_is_sha
         add_signed_in(&server, &path, &secrets, &revocation(&server, true)).await,
         Err(AddAccountError::SaveFailed)
     );
-    assert_eq!(*seen.lock().expect("lock"), [true], "under way at the delete");
+    assert_eq!(
+        *seen.lock().expect("lock"),
+        [true],
+        "under way at the delete"
+    );
     settled(&server).await;
 }
 

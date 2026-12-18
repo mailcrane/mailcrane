@@ -1208,7 +1208,11 @@ async fn a_dropped_token_counts_as_revoking_before_in_use_is_asked() {
             mailcrane_core::oauth::revocations_settled(&p, Duration::from_secs(60)).await,
             "settled (shared: {shared})"
         );
-        assert_eq!(server.revoked().len(), usize::from(!shared), "shared: {shared}");
+        assert_eq!(
+            server.revoked().len(),
+            usize::from(!shared),
+            "shared: {shared}"
+        );
     }
 }
 

@@ -319,8 +319,7 @@ fn sign_ins_waiting_at(server: &str) -> bool {
     let s = sessions();
     s.trading.contains_key(server)
         || s.finished.values().any(|(_, _, from)| from == server)
-        || s
-            .pending
+        || s.pending
             .values()
             .any(|(p, _)| p.provider.token_endpoint.as_str() == server)
 }
