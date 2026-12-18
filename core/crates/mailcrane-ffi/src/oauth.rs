@@ -353,7 +353,7 @@ pub(crate) async fn attach_with(
 /// provider is found.
 enum Unattached {
     /// At a provider `how` knows that issued it and has a revocation endpoint.
-    Revoke(OAuthProvider),
+    Revoke(Box<OAuthProvider>),
     /// Its provider has no revocation endpoint, or it has no refresh token:
     /// nothing to send.
     Nothing,
@@ -370,7 +370,7 @@ fn unattached(finished: &Finished, how: &crate::account::Revocation) -> Unattach
     match (how.provider)(&finished.provider)
         .filter(|p| p.token_endpoint.as_str() == finished.server)
     {
-        Some(p) if p.revocation_endpoint.is_some() => Unattached::Revoke(p),
+        Some(p) if p.revocation_endpoint.is_some() => Unattached::Revoke(Box::new(p)),
         Some(_) => Unattached::Nothing,
         None => Unattached::Unknown,
     }
@@ -405,7 +405,13 @@ fn revoke_unattached(
         };
         by_server
             .entry(std::mem::take(&mut finished.server))
-            .or_insert_with(|| (provider, std::mem::take(&mut finished.provider), Vec::new()))
+            .or_insert_with(|| {
+                (
+                    *provider,
+                    std::mem::take(&mut finished.provider),
+                    Vec::new(),
+                )
+            })
             .2
             .push(mailcrane_core::secrets::Secret::from_string(refresh));
     }
