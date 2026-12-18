@@ -45,6 +45,7 @@ import kotlin.random.Random
 
 internal const val PGP_ENCRYPTION_TAG = "pgp-encryption"
 internal const val PGP_SCREEN_LOCK_FAILED_TAG = "pgp-screen-lock-failed"
+internal const val PGP_SCREEN_LOCK_NO_DEVICE_LOCK_TAG = "pgp-screen-lock-no-device-lock"
 
 /** Search keys for the account page's two switches (#529); the core stores both, so no app storage key. */
 internal const val PGP_PREFER_ENCRYPT_KEY = "pgp_prefer_encrypt"
@@ -53,13 +54,15 @@ internal const val PGP_SCREEN_LOCK_KEY = "pgp_screen_lock"
 /**
  * An account's two OpenPGP settings (#529): "Prefer encryption" (the Autocrypt prefer-encrypt=mutual it announces)
  * and "Require screen lock to decrypt". Null while unread, or when they can't be read: the row is then hidden.
- * [screenLockBusy] while the keys are re-wrapped; [auth] asks the screen for the device unlock.
+ * [screenLockBusy] while the keys are re-wrapped; [screenLockNoDeviceLock] when it was turned on with no lock screen set;
+ * [auth] asks the screen for the device unlock.
  */
 data class PgpEncryptionState(
     val preferEncrypt: Boolean? = null,
     val screenLock: Boolean? = null,
     val screenLockBusy: Boolean = false,
     val screenLockFailed: Boolean = false,
+    val screenLockNoDeviceLock: Boolean = false,
     val auth: PgpAuthRequest? = null,
 )
 
@@ -129,13 +132,23 @@ class PgpEncryptionViewModel
 
         /**
          * Re-wraps the account's keys for [require]. The switch moves only once that is done: a cancelled unlock, or a
-         * failure, leaves the setting as it was (#529).
+         * failure, leaves the setting as it was (#529). Turning it on needs a lock screen ([deviceLockSet]).
          */
-        fun setScreenLock(require: Boolean) {
+        fun setScreenLock(
+            require: Boolean,
+            deviceLockSet: Boolean,
+        ) {
             val current = mutableState.value
             if (current.screenLock == null || current.screenLockBusy || current.screenLock == require) return
-            mutableState.update { it.copy(screenLockBusy = true, screenLockFailed = false) }
-            run(require)
+            if (require && !deviceLockSet) {
+                // With no lock screen the phone can't make a key that needs one, so Create and Import would fail.
+                mutableState.update { it.copy(screenLockFailed = false, screenLockNoDeviceLock = true) }
+                return
+            }
+            mutableState.update {
+                it.copy(screenLockBusy = true, screenLockFailed = false, screenLockNoDeviceLock = false)
+            }
+            run(require, retried = false)
         }
 
         /** The device unlock finished: on success the waiting change is tried again; on cancel nothing changes. */
@@ -144,7 +157,7 @@ class PgpEncryptionViewModel
             waiting = null
             mutableState.update { it.copy(auth = null) }
             if (ok) {
-                run(require)
+                run(require, retried = true)
             } else {
                 mutableState.update { it.copy(screenLockBusy = false) }
             }
@@ -157,7 +170,11 @@ class PgpEncryptionViewModel
             mutableState.update { it.copy(auth = null, screenLockBusy = false, screenLockFailed = true) }
         }
 
-        private fun run(require: Boolean) {
+        /** One retry after the unlock ([retried]): a key that still refuses would otherwise ask again and again. */
+        private fun run(
+            require: Boolean,
+            retried: Boolean,
+        ) {
             viewModelScope.launch {
                 try {
                     core.setScreenLock(accountId, require)
@@ -165,6 +182,10 @@ class PgpEncryptionViewModel
                 } catch (e: CancellationException) {
                     throw e
                 } catch (_: PgpFailure.AuthenticationRequired) {
+                    if (retried) {
+                        mutableState.update { it.copy(screenLockBusy = false, screenLockFailed = true) }
+                        return@launch
+                    }
                     waiting = require
                     authSeq += 1
                     mutableState.update { it.copy(auth = PgpAuthRequest(authSeq)) }
@@ -214,7 +235,9 @@ fun PgpEncryptionSection(
             viewModel.authDone(ok)
         }
     }
-    PgpEncryptionContent(state, viewModel::setPreferEncrypt, viewModel::setScreenLock)
+    PgpEncryptionContent(state, viewModel::setPreferEncrypt) { require ->
+        viewModel.setScreenLock(require, deviceLockSet = DeviceAuth.available(context))
+    }
 }
 
 /** The section's rows; nothing when neither setting could be read. */
@@ -237,6 +260,18 @@ internal fun PgpEncryptionContent(
                 R.string.pgp_screen_lock_summary,
                 lock.takeUnless { state.screenLockBusy },
                 onScreenLock,
+            )
+        }
+        if (state.screenLockNoDeviceLock) {
+            Text(
+                stringResource(R.string.pgp_unlock_unavailable),
+                style = MaterialTheme.typography.bodyMedium,
+                color = MaterialTheme.colorScheme.error,
+                modifier =
+                    Modifier
+                        .padding(horizontal = 16.dp)
+                        .testTag(PGP_SCREEN_LOCK_NO_DEVICE_LOCK_TAG)
+                        .semantics { liveRegion = LiveRegionMode.Polite },
             )
         }
         if (state.screenLockFailed) {

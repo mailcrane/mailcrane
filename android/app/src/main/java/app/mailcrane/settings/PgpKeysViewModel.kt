@@ -187,13 +187,18 @@ class PgpKeysViewModel
         /** Whether a picked file or an export is held: for tests, which check none outlives its dialog. */
         internal val holdsSecrets: Boolean get() = pendingImport != null || pendingSave != null || waiting != null
 
-        /** One core call that may need the device unlock: [run] again after it, [release] once it is over. */
+        /**
+         * One core call that may need the device unlock: [run] again after it, once only ([retried]), [release] once it
+         * is over.
+         */
         private class Op(
             @param:StringRes val title: Int,
             val run: suspend () -> Unit,
             val release: () -> Unit = {},
             val onFailure: () -> Unit = {},
-        )
+        ) {
+            var retried = false
+        }
 
         private fun readTestKeysOnly(): Boolean =
             try {
@@ -625,6 +630,7 @@ class PgpKeysViewModel
             waiting = null
             mutableState.update { it.copy(auth = null) }
             if (ok) {
+                op.retried = true
                 viewModelScope.launch { execute(op) }
             } else {
                 // The dialog stays, so the user can try again or cancel; the passphrase bytes go now.
@@ -681,10 +687,18 @@ class PgpKeysViewModel
                 op.run()
                 op.release()
                 mutableState.update { it.copy(busy = false) }
-            } catch (_: PgpFailure.AuthenticationRequired) {
-                // Kept, with its passphrase, until the unlock closes; busy stays on.
-                waiting = op
-                mutableState.update { it.copy(auth = PgpAuthRequest(++seq)) }
+            } catch (failure: PgpFailure.AuthenticationRequired) {
+                if (op.retried) {
+                    // Unlocked, yet the key still refuses (below API 30 a weak biometric passes the prompt but never
+                    // opens a screen-lock key): asking again would loop, so the call ends here.
+                    op.release()
+                    op.onFailure()
+                    failed(op.title, pgpFailureText(failure))
+                } else {
+                    // Kept, with its passphrase, until the unlock closes; busy stays on.
+                    waiting = op
+                    mutableState.update { it.copy(auth = PgpAuthRequest(++seq)) }
+                }
             } catch (failure: PgpFailure) {
                 op.release()
                 op.onFailure()

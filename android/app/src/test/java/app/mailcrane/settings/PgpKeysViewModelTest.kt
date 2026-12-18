@@ -362,6 +362,25 @@ class PgpKeysViewModelTest {
     }
 
     @Test
+    fun aRetryThatStillNeedsTheUnlockEndsTheCallInsteadOfAskingAgain() {
+        // Below API 30 a weak biometric passes the prompt but never opens the screen-lock key (#2473 review).
+        core.authFirst += listOf("export", "export")
+        val vm = viewModel()
+        vm.askExportSecret(pgpKey())
+        vm.exportSecret("correct horse battery staple", "correct horse battery staple")
+        vm.authDone(true)
+        assertNull(vm.state.value.auth)
+        assertFalse(vm.state.value.busy)
+        assertEquals(
+            PgpError(R.string.pgp_export_failed_title, R.string.pgp_failure_authentication_required),
+            vm.state.value.error,
+        )
+        assertEquals(2, core.exportPassphrases.size)
+        assertTrue(core.exportPassphrases.all { it.isZeroed() })
+        assertFalse(vm.holdsSecrets)
+    }
+
+    @Test
     fun aCancelledUnlockZeroesThePassphraseAndKeepsTheDialog() {
         core.authFirst += "export"
         val key = pgpKey()

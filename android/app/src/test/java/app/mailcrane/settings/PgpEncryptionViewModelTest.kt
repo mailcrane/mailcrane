@@ -83,7 +83,7 @@ class PgpEncryptionViewModelTest {
     fun theScreenLockChangesOnlyAfterTheUnlock() {
         core.authFirst += "screenLock"
         val vm = viewModel()
-        vm.setScreenLock(true)
+        vm.setScreenLock(true, deviceLockSet = true)
         assertNotNull(vm.state.value.auth)
         assertEquals(false, vm.state.value.screenLock)
         assertTrue(vm.state.value.screenLockBusy)
@@ -98,7 +98,7 @@ class PgpEncryptionViewModelTest {
     fun aCancelledUnlockLeavesTheSettingUnchanged() {
         core.authFirst += "screenLock"
         val vm = viewModel()
-        vm.setScreenLock(true)
+        vm.setScreenLock(true, deviceLockSet = true)
         vm.authDone(false)
         assertEquals(listOf(true), core.screenLockCalls)
         assertEquals(false, vm.state.value.screenLock)
@@ -111,7 +111,7 @@ class PgpEncryptionViewModelTest {
     fun aFailedChangeSaysSoAndLeavesTheSetting() {
         core.screenLockFailure = PgpFailure.Platform()
         val vm = viewModel()
-        vm.setScreenLock(true)
+        vm.setScreenLock(true, deviceLockSet = true)
         assertEquals(false, vm.state.value.screenLock)
         assertTrue(vm.state.value.screenLockFailed)
     }
@@ -120,10 +120,45 @@ class PgpEncryptionViewModelTest {
     fun noUnlockToAskForSaysSo() {
         core.authFirst += "screenLock"
         val vm = viewModel()
-        vm.setScreenLock(true)
+        vm.setScreenLock(true, deviceLockSet = true)
         vm.authUnavailable()
         assertEquals(false, vm.state.value.screenLock)
         assertTrue(vm.state.value.screenLockFailed)
         assertNull(vm.state.value.auth)
+    }
+
+    @Test
+    fun aRetryThatStillNeedsTheUnlockFailsInsteadOfAskingAgain() {
+        // Below API 30 a weak biometric passes the prompt but never opens the screen-lock key (#2473 review).
+        core.authFirst += listOf("screenLock", "screenLock")
+        val vm = viewModel()
+        vm.setScreenLock(true, deviceLockSet = true)
+        vm.authDone(true)
+        assertEquals(listOf(true, true), core.screenLockCalls)
+        assertNull(vm.state.value.auth)
+        assertFalse(vm.state.value.screenLockBusy)
+        assertTrue(vm.state.value.screenLockFailed)
+        assertEquals(false, vm.state.value.screenLock)
+    }
+
+    @Test
+    fun withNoDeviceLockTheSwitchCantBeTurnedOn() {
+        val vm = viewModel()
+        vm.setScreenLock(true, deviceLockSet = false)
+        assertTrue(core.screenLockCalls.isEmpty())
+        assertEquals(false, vm.state.value.screenLock)
+        assertFalse(vm.state.value.screenLockBusy)
+        assertTrue(vm.state.value.screenLockNoDeviceLock)
+        assertFalse(vm.state.value.screenLockFailed)
+    }
+
+    @Test
+    fun withNoDeviceLockTheSwitchCanStillBeTurnedOff() {
+        core.screenLock[1] = true
+        val vm = viewModel()
+        vm.setScreenLock(false, deviceLockSet = false)
+        assertEquals(listOf(false), core.screenLockCalls)
+        assertEquals(false, vm.state.value.screenLock)
+        assertFalse(vm.state.value.screenLockNoDeviceLock)
     }
 }
