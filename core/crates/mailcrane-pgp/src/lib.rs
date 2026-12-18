@@ -137,7 +137,7 @@ pub enum KeyError {
     /// than [`MAX_ARGON2_MEMORY_EXPONENT`] and [`MAX_ARGON2_PASSES`] allow, or
     /// one file's protected parts for more work in all: it can't be unlocked
     /// on a phone, whatever the passphrase (#2116).
-    #[error("the passphrase protection needs more memory than a phone has")]
+    #[error("the passphrase protection needs more memory or time than a phone has")]
     TooCostly,
     /// Something this version doesn't support.
     #[error("not supported: {what}")]

@@ -79,8 +79,9 @@ pub enum PgpFailure {
     /// A kind of key or protection this app can't use.
     #[error("unsupported")]
     Unsupported,
-    /// The key's passphrase protection needs more memory than a phone has: it must be exported
-    /// again with less. Retyping the passphrase can't help.
+    /// The key's passphrase protection (Argon2 memory or passes, or the file's keys together) needs
+    /// more than a phone has: it must be exported again with lower settings. Retyping the passphrase
+    /// can't help.
     #[error("too costly")]
     TooCostly,
     /// The user id can't be used.
