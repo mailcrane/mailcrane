@@ -418,6 +418,29 @@ fn protocol_parts(items: &[Value], bodies: usize) -> std::ops::Range<usize> {
     }
 }
 
+/// Whether `part`, a single part's `BODYSTRUCTURE`, is an S/MIME
+/// `application/pkcs7-mime` (or its `x-` form) whose `smime-type` isn't
+/// `certs-only`: the CMS the full parse opens as the whole message when it
+/// is the message itself or the only part of a `multipart/mixed` message
+/// (#2443, `mailcrane_mime::protected::protocol_part_ids`).
+fn opens_as_smime(part: &Value) -> bool {
+    let Value::List(items) = part else {
+        return false;
+    };
+    let is = |i: usize, k: &str| items.get(i).is_some_and(|v| v.text_is(k));
+    if !is(0, "APPLICATION") || !(is(1, "PKCS7-MIME") || is(1, "X-PKCS7-MIME")) {
+        return false;
+    }
+    let Some(Value::List(pairs)) = items.get(2) else {
+        return true;
+    };
+    !pairs.as_chunks::<2>().0.iter().any(|kv| {
+        matches!(kv, [Value::Text(k), Value::Text(v)]
+            if k.eq_ignore_ascii_case(b"smime-type")
+                && v.trim_ascii().eq_ignore_ascii_case(b"certs-only"))
+    })
+}
+
 /// A part's `Content-Disposition` type.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Disposition {
@@ -649,7 +672,16 @@ fn structure(
         if parent == Parent::Alternative && found.alternatives.len() < MAX_ALTERNATIVES {
             found.alternatives.push(section.to_owned());
         }
-        let protocol = protocol_parts(items, bodies);
+        // The message's own `smime.p7m` as the only part of a mixed one (#2443).
+        let protocol = if section.is_empty()
+            && subtype.text_is("MIXED")
+            && bodies == 1
+            && items.first().is_some_and(opens_as_smime)
+        {
+            0..1
+        } else {
+            protocol_parts(items, bodies)
+        };
         for (i, item) in items.iter().take(bodies).enumerate() {
             let place = Place {
                 parent,
@@ -863,7 +895,8 @@ impl Cursor<'_> {
                     let root = Place {
                         parent: Parent::Other,
                         first: true,
-                        protocol: false,
+                        // A message that is one `smime.p7m` (#2443).
+                        protocol: opens_as_smime(&value),
                     };
                     structure(&value, 0, root, "", &mut found).map_err(|()| self.err())?;
                     data.has_attachment = Some(found.attached);

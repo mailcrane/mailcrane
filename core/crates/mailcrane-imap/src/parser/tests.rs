@@ -513,6 +513,59 @@ fn structure_leaves_out_the_smime_signature() {
     assert_eq!(paperclip(with_file), Some(true));
 }
 
+/// #2443: a message that is one `smime.p7m` (enveloped, authEnveloped or
+/// signed data, or no `smime-type`), at the top or as the only part of a
+/// `multipart/mixed`, is a protocol part as the full parse has it: no name
+/// and no paperclip. One beside the text, a `certs-only` one, or one deeper
+/// in, is a file.
+#[test]
+fn structure_leaves_out_a_whole_message_smime_p7m() {
+    let p7m = |subtype: &str, smime_type: &str| {
+        format!(
+            "(\"APPLICATION\" \"{subtype}\" (\"SMIME-TYPE\" \"{smime_type}\" \"NAME\" \"smime.p7m\") NIL NIL \"BASE64\" 1 NIL (\"ATTACHMENT\" (\"FILENAME\" \"smime.p7m\")) NIL)"
+        )
+    };
+    let paperclip = |structure: &str| {
+        let line = format!("* 1 FETCH (UID 7 BODYSTRUCTURE {structure})\r\n");
+        let Untagged::Fetch(d) = fetch(&line) else {
+            panic!("expected FETCH: {structure}");
+        };
+        d.has_attachment
+    };
+    for (subtype, smime_type) in [
+        ("PKCS7-MIME", "enveloped-data"),
+        ("PKCS7-MIME", "authEnveloped-data"),
+        ("PKCS7-MIME", "signed-data"),
+        ("x-pkcs7-mime", " Enveloped-Data "),
+        ("PKCS7-MIME", ""),
+    ] {
+        let root = p7m(subtype, smime_type);
+        assert!(plain_names(&root).is_empty(), "{subtype} {smime_type}");
+        assert_eq!(paperclip(&root), Some(false), "{subtype} {smime_type}");
+        let wrapped = format!("({root} \"MIXED\" (\"BOUNDARY\" \"b\"))");
+        assert!(plain_names(&wrapped).is_empty(), "{subtype} {smime_type}");
+        assert_eq!(paperclip(&wrapped), Some(false), "{subtype} {smime_type}");
+    }
+    let untyped =
+        "(\"APPLICATION\" \"PKCS7-MIME\" NIL NIL NIL \"BASE64\" 1 NIL (\"ATTACHMENT\" NIL) NIL)";
+    assert_eq!(paperclip(untyped), Some(false));
+    let certs = p7m("PKCS7-MIME", "certs-only");
+    assert_eq!(plain_names(&certs), ["smime.p7m"]);
+    assert_eq!(paperclip(&certs), Some(true));
+    let beside = format!(
+        "((\"TEXT\" \"PLAIN\" NIL NIL NIL \"7BIT\" 1 1){} \"MIXED\")",
+        p7m("PKCS7-MIME", "enveloped-data")
+    );
+    assert_eq!(plain_names(&beside), ["smime.p7m"]);
+    assert_eq!(paperclip(&beside), Some(true));
+    let deeper = format!(
+        "(({} \"MIXED\") \"MIXED\")",
+        p7m("PKCS7-MIME", "enveloped-data")
+    );
+    assert_eq!(plain_names(&deeper), ["smime.p7m"]);
+    assert_eq!(paperclip(&deeper), Some(true));
+}
+
 /// #1681: the paperclip (`has_attachment`) comes from a part's disposition
 /// at its RFC 9051 §9 place. A language, location or extension list, or an
 /// attached message's envelope, that starts with `ATTACHMENT` is not it.
