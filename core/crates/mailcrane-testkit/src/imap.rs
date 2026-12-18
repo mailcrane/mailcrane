@@ -2351,8 +2351,7 @@ async fn handle_uid_text(
                     );
                     out.extend_from_slice(&fields);
                 }
-                if (items.contains("BODY[]") || items.contains("BODY.PEEK[]")) && message.nil_body
-                {
+                if (items.contains("BODY[]") || items.contains("BODY.PEEK[]")) && message.nil_body {
                     // A server that can't read the message just then (#2466).
                     out.extend_from_slice(b" BODY[] NIL");
                 } else if items.contains("BODY[]") || items.contains("BODY.PEEK[]") {

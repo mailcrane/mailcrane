@@ -3172,7 +3172,10 @@ async fn a_fetch_without_the_body_item_is_no_body() {
             .text("A0001 OK done\r\n")
             .session();
         let result = session.uid_fetch_body(7).await;
-        assert!(matches!(result, Err(ImapError::NoBody)), "{answer}: {result:?}");
+        assert!(
+            matches!(result, Err(ImapError::NoBody)),
+            "{answer}: {result:?}"
+        );
     }
 }
 
@@ -3183,14 +3186,20 @@ async fn an_empty_body_and_a_body_after_a_nil_one_are_kept() {
         .text("* 1 FETCH (UID 7 BODY[] \"\")\r\n")
         .text("A0001 OK done\r\n")
         .session();
-    assert_eq!(session.uid_fetch_body(7).await.expect("answered"), Some(Vec::new()));
+    assert_eq!(
+        session.uid_fetch_body(7).await.expect("answered"),
+        Some(Vec::new())
+    );
     // A NIL answer, then a full one for the same UID: the full one counts.
     let (mut session, _) = Script::new()
         .text("* 1 FETCH (UID 7 BODY[] NIL)\r\n")
         .literal(7, "BODY[]", 3)
         .text("A0001 OK done\r\n")
         .session();
-    assert_eq!(session.uid_fetch_body(7).await.expect("answered"), Some(b"xxx".to_vec()));
+    assert_eq!(
+        session.uid_fetch_body(7).await.expect("answered"),
+        Some(b"xxx".to_vec())
+    );
 }
 
 #[tokio::test]
@@ -3201,7 +3210,11 @@ async fn no_fetch_for_the_uid_is_still_none() {
             .text(answer)
             .text("A0001 OK done\r\n")
             .session();
-        assert_eq!(session.uid_fetch_body(7).await.expect("answered"), None, "{answer}");
+        assert_eq!(
+            session.uid_fetch_body(7).await.expect("answered"),
+            None,
+            "{answer}"
+        );
     }
 }
 
@@ -3209,13 +3222,25 @@ async fn no_fetch_for_the_uid_is_still_none() {
 async fn a_message_expunged_in_the_same_answer_is_gone_not_no_body() {
     // #2466 self-review: a flags update, then the message's expunge.
     for (answer, gone) in [
-        ("* 3 FETCH (UID 7 FLAGS (\\Deleted))\r\n* 3 EXPUNGE\r\n", true),
-        ("* 3 FETCH (UID 7 FLAGS (\\Deleted))\r\n* VANISHED 5:8\r\n", true),
+        (
+            "* 3 FETCH (UID 7 FLAGS (\\Deleted))\r\n* 3 EXPUNGE\r\n",
+            true,
+        ),
+        (
+            "* 3 FETCH (UID 7 FLAGS (\\Deleted))\r\n* VANISHED 5:8\r\n",
+            true,
+        ),
         // An earlier message goes: 7 is now number 2, and 2 goes too.
-        ("* 3 FETCH (UID 7 FLAGS (\\Deleted))\r\n* 1 EXPUNGE\r\n* 2 EXPUNGE\r\n", true),
+        (
+            "* 3 FETCH (UID 7 FLAGS (\\Deleted))\r\n* 1 EXPUNGE\r\n* 2 EXPUNGE\r\n",
+            true,
+        ),
         // Another message goes: 7 is still there.
         ("* 3 FETCH (UID 7 FLAGS (\\Seen))\r\n* 4 EXPUNGE\r\n", false),
-        ("* 3 FETCH (UID 7 FLAGS (\\Seen))\r\n* VANISHED 8\r\n", false),
+        (
+            "* 3 FETCH (UID 7 FLAGS (\\Seen))\r\n* VANISHED 8\r\n",
+            false,
+        ),
     ] {
         let (mut session, _) = Script::new()
             .text(answer)
@@ -3225,7 +3250,10 @@ async fn a_message_expunged_in_the_same_answer_is_gone_not_no_body() {
         if gone {
             assert!(matches!(result, Ok(None)), "{answer}: {result:?}");
         } else {
-            assert!(matches!(result, Err(ImapError::NoBody)), "{answer}: {result:?}");
+            assert!(
+                matches!(result, Err(ImapError::NoBody)),
+                "{answer}: {result:?}"
+            );
         }
     }
 }

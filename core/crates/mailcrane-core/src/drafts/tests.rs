@@ -513,7 +513,9 @@ async fn another_version_answered_without_its_body_is_left_for_later() {
     assert_eq!(drafts.len(), 1, "no empty draft came in: {drafts:?}");
 
     // Readable again: the next upload brings it in as a conflict draft.
-    imap.mailbox().set_nil_body("Drafts", their_uid, false).await;
+    imap.mailbox()
+        .set_nil_body("Drafts", their_uid, false)
+        .await;
     save_draft(&store, account, Some(id), &fields("Mine, again"), NOW + 20).expect("saved");
     let report = upload(&imap, &store, account, NOW + 20).await;
     assert_eq!((report.uploaded, report.conflicts), (1, 1));
@@ -1731,7 +1733,9 @@ async fn a_leftover_copy_answered_without_its_body_is_kept_for_later() {
     save_draft(&store, account, None, &fields("Still going"), NOW + 2).expect("saved");
     let copies = live_drafts(&imap).await;
     assert_eq!(copies.len(), 1, "the lost APPEND's copy");
-    imap.mailbox().set_nil_body("Drafts", copies[0].0, true).await;
+    imap.mailbox()
+        .set_nil_body("Drafts", copies[0].0, true)
+        .await;
 
     let report = upload(&imap, &store, account, LATER).await;
     assert_eq!(report.uploaded, 1, "the new draft still goes");
@@ -1747,9 +1751,14 @@ async fn a_leftover_copy_answered_without_its_body_is_kept_for_later() {
     );
 
     // Readable again: the next pass finds it ours and deletes it.
-    imap.mailbox().set_nil_body("Drafts", copies[0].0, false).await;
+    imap.mailbox()
+        .set_nil_body("Drafts", copies[0].0, false)
+        .await;
     upload(&imap, &store, account, LATER + 1).await;
-    assert!(store.draft_upload_leftovers(account).expect("read").is_empty());
+    assert!(store
+        .draft_upload_leftovers(account)
+        .expect("read")
+        .is_empty());
     assert_eq!(live_drafts(&imap).await.len(), 1);
 }
 

@@ -1991,7 +1991,11 @@ fn a_nul_in_a_quoted_list_name_is_dropped() {
         let mut line = b"* LIST () \"/\" ".to_vec();
         line.extend_from_slice(quoted);
         line.extend_from_slice(b"\r\n");
-        assert_eq!(list_name(&line), Ok((Some('/'), name.to_vec())), "{quoted:?}");
+        assert_eq!(
+            list_name(&line),
+            Ok((Some('/'), name.to_vec())),
+            "{quoted:?}"
+        );
     }
     // A literal is not `quoted`: its bytes are the server's, a NUL too.
     assert_eq!(
