@@ -700,12 +700,26 @@ pub(crate) async fn sign_in_again_revoking(
         mailcrane_core::oauth::token_cache().forget(&scope, account_id);
         let provider = (how.provider)(&provider_id).filter(|p| p.revocation_endpoint.is_some());
         if let Some(provider) = provider {
-            drop(revoke_later(
-                account_id,
-                provider,
-                stored.into_iter().collect(),
-                how,
-            ));
+            // As a removal does (#2437): counted as under way before the
+            // check, and nothing revoked while another account or sign-in at
+            // this provider may hold the grant.
+            let revoking = mailcrane_core::oauth::Revoking::start(&provider);
+            if stored_account_at(db_path, &provider_id, Some(account_id))
+                || crate::oauth::sign_in_waiting(&provider)
+            {
+                tracing::info!(
+                    account = account_id,
+                    "removed account's token not revoked: grant may be in use"
+                );
+            } else {
+                drop(revoke_later(
+                    account_id,
+                    provider,
+                    stored.into_iter().collect(),
+                    how,
+                    Some(revoking),
+                ));
+            }
         }
         return Err(AddAccountError::SaveFailed);
     }
@@ -1684,6 +1698,34 @@ pub(crate) fn remove_account_revoking(
     // phone for an account it no longer has (M4-27). Best effort; a
     // subscription the server isn't told about expires there.
     destroy_push_subscription(&store, id, None, PUSH_TEARDOWN_LIMIT);
+    // Another account at this provider, or a sign-in at it, may be the same
+    // user's, holding the same grant: Google ends the whole grant when any
+    // of its refresh tokens is revoked, so then nothing is revoked and the
+    // grant stays live (#2437). Counted as under way from before the check
+    // and the token read until the revoke ends, so a sign-in that starts
+    // meanwhile waits for it instead of getting a token it would end.
+    let provider_id = store.oauth_provider(id).ok().flatten();
+    let known = provider_id
+        .as_deref()
+        .and_then(|p| (how.provider)(p))
+        .filter(|p| p.revocation_endpoint.is_some());
+    let revoking = std::cell::Cell::new(known.as_ref().map(mailcrane_core::oauth::Revoking::start));
+    let shared = known.as_ref().is_some_and(|known| {
+        provider_id
+            .as_deref()
+            .is_some_and(|p| stored_account_at(db_path, p, Some(account_id)))
+            || crate::oauth::sign_in_waiting(known)
+    });
+    let quiet = Revocation::none();
+    let how = if shared {
+        tracing::info!(
+            account = account_id,
+            "removed account's token not revoked: grant may be in use"
+        );
+        &quiet
+    } else {
+        how
+    };
     // From here a refresh or sign-in that finishes keeps nothing for this
     // account (#1508), and its access token (M3-02) goes from memory: this
     // database's only, never another's account with the same ID (#434).
@@ -1691,7 +1733,7 @@ pub(crate) fn remove_account_revoking(
     // deleted below or dropped by `TokenCache::save`.
     let cache = mailcrane_core::oauth::token_cache();
     let scope = store.cache_scope().to_owned();
-    cache.remove_account(&scope, account_id);
+    cache.remove_account_sharing(&scope, account_id, shared);
     // After the tombstone, before anything is deleted: what revoking needs
     // (#1508). A refresh that kept its token before the tombstone left it
     // where this reads it; one that finishes after it keeps nothing, but
@@ -1708,7 +1750,7 @@ pub(crate) fn remove_account_revoking(
         let tokens = cache.removal_found_row_gone(&scope, account_id, read);
         if let Some(provider) = provider.clone() {
             // Not waited for: this removal reports `NotFound` or a failure.
-            drop(revoke_later(account_id, provider, tokens, how));
+            drop(revoke_later(account_id, provider, tokens, how, revoking.take()));
         }
     };
     // A failed removal lifts the tombstone only while the row is still
@@ -1759,7 +1801,9 @@ pub(crate) fn remove_account_revoking(
     // a failure of the removal, and the start-up sweep retries what's left.
     crate::smime_certs::delete_removed_account_keys(account_id);
     // Only once the local wipe succeeded: tell the provider (#1508).
-    Ok(provider.and_then(|provider| revoke_later(account_id, provider, tokens, how)))
+    Ok(provider.and_then(|provider| {
+        revoke_later(account_id, provider, tokens, how, revoking.take())
+    }))
 }
 
 #[cfg(test)]
@@ -1803,11 +1847,14 @@ fn to_revoke(
 /// may do nothing (RFC 7009 §2.2 answers 200 for an invalid token), though
 /// Google revokes the whole grant for any of its refresh tokens. If the
 /// process ends first, nothing is revoked: there is no retry queue.
+/// `revoking`: the count the caller started before it checked whether the
+/// grant is shared (#2437), held until the thread ends; `None` starts one.
 fn revoke_later(
     account_id: i64,
     provider: mailcrane_core::oauth::OAuthProvider,
     tokens: Vec<Secret>,
     how: &Revocation,
+    revoking: Option<mailcrane_core::oauth::Revoking>,
 ) -> Option<std::thread::JoinHandle<()>> {
     if tokens.is_empty() {
         return None;
@@ -1816,7 +1863,8 @@ fn revoke_later(
     let timeout = how.timeout;
     // Under way until the thread ends: a new sign-in at this provider waits
     // for it (#2413 review), or this revoke could end its grant.
-    let revoking = mailcrane_core::oauth::Revoking::start(&provider);
+    let revoking =
+        revoking.unwrap_or_else(|| mailcrane_core::oauth::Revoking::start(&provider));
     let started = crate::worker::job_thread("mailcrane-revoke".into(), move || {
         let _revoking = revoking;
         for token in &tokens {

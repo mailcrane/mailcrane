@@ -18,6 +18,14 @@ use mailcrane_core::oauth::{self as core, OAuthProvider, PendingAuth, TokenCache
 
 /// A started sign-in is forgotten after this long.
 const PENDING_FOR: Duration = Duration::from_secs(10 * 60);
+/// How long a started sign-in counts as possibly holding its provider's grant
+/// (#2440): while it does, a failed add or a removal at that provider
+/// revokes nothing. A sign-in the user left open in the browser would
+/// otherwise keep a failed add's token live for all of `PENDING_FOR`. Two
+/// minutes covers approving a consent screen; a user who takes longer and
+/// whose add fails in that window may find this sign-in ended by the revoke,
+/// and signs in again. Trading and finished sign-ins count however old.
+pub(crate) const PENDING_SHARED_FOR: Duration = Duration::from_secs(2 * 60);
 /// A finished sign-in not attached to an account is forgotten after this long.
 const FINISHED_FOR: Duration = Duration::from_secs(10 * 60);
 const TIMEOUT: Duration = Duration::from_secs(30);
@@ -314,14 +322,27 @@ pub(crate) fn sign_in_waiting(provider: &mailcrane_core::oauth::OAuthProvider) -
     sign_ins_waiting_at(provider.token_endpoint.as_str())
 }
 
-/// [`sign_in_waiting`] for the token endpoint `server`.
+/// [`sign_in_waiting`] for the token endpoint `server`. A started sign-in
+/// counts only for its first [`PENDING_SHARED_FOR`] (#2440).
 fn sign_ins_waiting_at(server: &str) -> bool {
     let s = sessions();
+    let now = Instant::now();
     s.trading.contains_key(server)
         || s.finished.values().any(|(_, _, from)| from == server)
-        || s.pending
-            .values()
-            .any(|(p, _)| p.provider.token_endpoint.as_str() == server)
+        || s.pending.values().any(|(p, at)| {
+            p.provider.token_endpoint.as_str() == server
+                && now.duration_since(*at) < PENDING_SHARED_FOR
+        })
+}
+
+/// Makes the started sign-in with `state` `by` older, as if it had been
+/// started that long ago (#2440): tests don't sleep. Only that one: other
+/// tests' sign-ins share the map.
+#[cfg(test)]
+pub(crate) fn backdate_pending(state: &str, by: Duration) {
+    let mut s = sessions();
+    let (_, at) = s.pending.get_mut(state).expect("a started sign-in");
+    *at = at.checked_sub(by).expect("an instant that old");
 }
 
 /// Whether a finished sign-in brought a refresh token: without one, an

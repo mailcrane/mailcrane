@@ -1101,14 +1101,10 @@ async fn a_failed_add_never_revokes_while_another_sign_in_trades_its_code() {
     );
 }
 
-/// #2413 review: a failed add revokes nothing while another sign-in at the
-/// same provider has started and not yet come back from the browser: the
-/// user may already have approved it, and the revoke would end that grant.
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_failed_add_never_revokes_while_another_sign_in_is_pending() {
-    let server = FakeTokenEndpoint::start().await.expect("server");
-    let dir = tempfile::tempdir().expect("tempdir");
-    let (path, _) = new_database(&dir);
+/// A sign-in at `server` started through the FFI (`oauth_begin`) and
+/// approved in the browser, not yet back: its state and the redirect that
+/// finishes it.
+fn started_sign_in(server: &FakeTokenEndpoint) -> (String, String) {
     let config = crate::oauth::OAuthProviderConfig {
         id: "google".into(),
         authorization_endpoint: "https://auth.example.org/authorize".into(),
@@ -1122,21 +1118,108 @@ async fn a_failed_add_never_revokes_while_another_sign_in_is_pending() {
     let url = url::Url::parse(&start.url).expect("url");
     let q: std::collections::HashMap<String, String> = url.query_pairs().into_owned().collect();
     let code = server.authorize(&q["code_challenge"], REDIRECT, "client-1");
-    let secrets = PutFailsOnce {
-        inner: MemorySecretStore::new(),
-        fail_next: AtomicBool::new(true),
-    };
-    assert_eq!(
-        add_signed_in(&server, &path, &secrets, &revocation(&server, true)).await,
-        Err(AddAccountError::SaveFailed)
-    );
-    settled(&server).await;
-    assert_eq!(server.revoked(), Vec::<String>::new(), "nothing revoked");
     let redirect = format!("{REDIRECT}?code={code}&state={}", q["state"]);
-    let id = crate::oauth::complete_with(redirect, vec![server.root_cert_der().to_vec()])
-        .await
-        .expect("the pending sign-in still finishes");
-    assert!(crate::oauth::finished_access_token(&id).is_some());
+    (q["state"].clone(), redirect)
+}
+
+/// #2413 review: a failed add revokes nothing while another sign-in at the
+/// same provider has started and not yet come back from the browser: the
+/// user may already have approved it, and the revoke would end that grant.
+/// #2440: up to the last moment before it is `PENDING_SHARED_FOR` old.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_failed_add_never_revokes_while_another_sign_in_is_pending() {
+    let young = [
+        Duration::ZERO,
+        crate::oauth::PENDING_SHARED_FOR - Duration::from_secs(1),
+    ];
+    for age in young {
+        let server = FakeTokenEndpoint::start().await.expect("server");
+        let dir = tempfile::tempdir().expect("tempdir");
+        let (path, _) = new_database(&dir);
+        let (state, redirect) = started_sign_in(&server);
+        crate::oauth::backdate_pending(&state, age);
+        let secrets = PutFailsOnce {
+            inner: MemorySecretStore::new(),
+            fail_next: AtomicBool::new(true),
+        };
+        assert_eq!(
+            add_signed_in(&server, &path, &secrets, &revocation(&server, true)).await,
+            Err(AddAccountError::SaveFailed)
+        );
+        settled(&server).await;
+        assert_eq!(
+            server.revoked(),
+            Vec::<String>::new(),
+            "nothing revoked (age {age:?})"
+        );
+        let id = crate::oauth::complete_with(redirect, vec![server.root_cert_der().to_vec()])
+            .await
+            .expect("the pending sign-in still finishes");
+        assert!(crate::oauth::finished_access_token(&id).is_some());
+    }
+}
+
+/// #2440: a sign-in started `PENDING_SHARED_FOR` ago or longer and never
+/// back from the browser no longer keeps a failed add's token live: the
+/// add (through `add_oauth_revoking`, or `attach_with` alone) revokes it
+/// once. The old sign-in still finishes afterwards: it is forgotten only
+/// after `PENDING_FOR`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_failed_add_revokes_once_another_pending_sign_in_is_old() {
+    let old = [
+        crate::oauth::PENDING_SHARED_FOR,
+        Duration::from_secs(5 * 60),
+    ];
+    for attach_only in [false, true] {
+        for age in old {
+            let server = FakeTokenEndpoint::start().await.expect("server");
+            let dir = tempfile::tempdir().expect("tempdir");
+            let (path, _) = new_database(&dir);
+            let (state, redirect) = started_sign_in(&server);
+            crate::oauth::backdate_pending(&state, age);
+            let secrets = PutFailsOnce {
+                inner: MemorySecretStore::new(),
+                fail_next: AtomicBool::new(true),
+            };
+            let how = revocation(&server, true);
+            if attach_only {
+                let (sign_in_id, _) = finished_sign_in(&server).await;
+                let (_, id) = account(&dir, true);
+                assert_eq!(
+                    crate::oauth::attach_with(
+                        &secrets,
+                        &Store::scope_of(&path),
+                        &sign_in_id,
+                        id,
+                        "google",
+                        &how,
+                        &|| false,
+                    )
+                    .await,
+                    Err(crate::oauth::OAuthFailure::Storage),
+                    "age {age:?}"
+                );
+            } else {
+                assert_eq!(
+                    add_signed_in(&server, &path, &secrets, &how).await,
+                    Err(AddAccountError::SaveFailed),
+                    "age {age:?}"
+                );
+            }
+            settled(&server).await;
+            assert_eq!(
+                server.revoked(),
+                server.issued_refresh_tokens(),
+                "the add's token revoked once (age {age:?}, attach only: {attach_only})"
+            );
+            let id = crate::oauth::complete_with(redirect, vec![server.root_cert_der().to_vec()])
+                .await
+                .expect("the old pending sign-in still finishes");
+            assert!(crate::oauth::finished_access_token(&id).is_some());
+            let newest = server.issued_refresh_tokens().last().cloned().expect("issued");
+            assert!(server.live_refresh_tokens().contains(&newest));
+        }
+    }
 }
 
 /// A keychain that writes and then fails its first put once `fail_next` is
@@ -2237,4 +2320,220 @@ async fn a_removal_finding_the_row_deleted_otherwise_revokes_what_a_refresh_left
         "no secret left: {:?}",
         inner.keys()
     );
+}
+
+/// #2437: a second account at the same provider in the database at `path`,
+/// signed in at `server` with its own refresh token stored in `secrets`:
+/// its id and that token. At Google it may be the same user's, holding the
+/// same grant.
+async fn twin(server: &FakeTokenEndpoint, path: &str, secrets: &dyn SecretStore) -> (i64, String) {
+    let id = {
+        let store = Store::open(path).expect("store");
+        let id = store
+            .insert_account(&new_account("first.last@example.org", 993, 465))
+            .expect("account");
+        assert!(store.set_oauth_provider(id, Some("google")).expect("oauth"));
+        id.0
+    };
+    let tokens = sign_in(server).await;
+    let refresh = tokens.refresh_token.clone().expect("refresh token");
+    token_cache()
+        .save(secrets, &Store::scope_of(path), id, &tokens, now())
+        .expect("save");
+    (id, refresh)
+}
+
+/// What removing `id` must leave when its grant was shared (#2437): no row,
+/// none of its secrets, no cached token; `other`'s secret stays.
+fn assert_removed_beside(path: &str, secrets: &MemorySecretStore, id: i64, other: i64) {
+    let store = Store::open(path).expect("store");
+    assert!(store.get_account(AccountId(id)).expect("read").is_none());
+    assert!(store.get_account(AccountId(other)).expect("read").is_some());
+    assert_eq!(secrets.keys().len(), 1, "only the other's: {:?}", secrets.keys());
+    assert!(secrets
+        .get(&SecretKey::oauth_refresh_token(other))
+        .expect("read")
+        .is_some());
+    assert_eq!(token_cache().cached(store.cache_scope(), id, now()), None);
+}
+
+/// #2437: removing one of two accounts at the same provider deletes it
+/// locally and revokes nothing: the other may be the same user's, and
+/// Google would end its grant too. The log says so, by account id only.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn removing_one_of_two_accounts_at_a_provider_revokes_nothing() {
+    let server = FakeTokenEndpoint::start().await.expect("server");
+    let dir = tempfile::tempdir().expect("tempdir");
+    let secrets = MemorySecretStore::new();
+    let (path, id, refresh) = signed_in_account(&server, &dir, &secrets).await;
+    let (other, other_refresh) = twin(&server, &path, &secrets).await;
+    let captured = Arc::new(Captured::default());
+    let subscriber = Everything(captured.clone());
+    let how = revocation(&server, true);
+    let removed = tokio::task::block_in_place(|| {
+        tracing::subscriber::with_default(subscriber, || {
+            tracing::callsite::rebuild_interest_cache();
+            remove_account_revoking(&path, &secrets, id, &how)
+        })
+    });
+    assert!(matches!(removed, Ok(None)), "nothing to revoke");
+    settled(&server).await;
+    assert_eq!(server.revoked(), Vec::<String>::new(), "nothing revoked");
+    let live = server.live_refresh_tokens();
+    assert!(live.contains(&other_refresh), "the other account's stays live");
+    assert!(live.contains(&refresh), "left live: the grant may be shared");
+    assert_removed_beside(&path, &secrets, id, other);
+    assert!(!mailcrane_core::oauth::revocations_under_way(&provider(
+        &server, true
+    )));
+    let log = captured.0.lock().expect("lock").clone();
+    assert!(log.contains("not revoked: grant may be in use"), "{log}");
+    for secret in [&refresh, &other_refresh, "ann@example.org", "first.last"] {
+        assert!(!log.contains(secret), "the log holds {secret}: {log}");
+    }
+}
+
+/// #2437: removing an account while a sign-in at its provider waits for
+/// its account revokes nothing: it may be the same user's, and the revoke
+/// would end its grant. The account goes locally all the same.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn removal_revokes_nothing_while_a_sign_in_at_the_provider_waits() {
+    let server = FakeTokenEndpoint::start().await.expect("server");
+    let dir = tempfile::tempdir().expect("tempdir");
+    let secrets = MemorySecretStore::new();
+    let (path, id, _) = signed_in_account(&server, &dir, &secrets).await;
+    let (waiting, _) = finished_sign_in(&server).await;
+    let removed = remove_account_revoking(&path, &secrets, id, &revocation(&server, true));
+    assert!(matches!(removed, Ok(None)), "nothing to revoke");
+    settled(&server).await;
+    assert_eq!(server.revoked(), Vec::<String>::new(), "nothing revoked");
+    assert!(crate::oauth::finished_access_token(&waiting).is_some());
+    assert_gone(&path, &secrets, id);
+}
+
+/// #2437 review: a sign-in trading its code while the account is removed
+/// (out of `pending`, not yet in `finished`) holds a grant the removal's
+/// revoke would end: the removal sees it and revokes nothing, and the
+/// sign-in's new token stays live.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_sign_in_trading_its_code_during_removal_keeps_its_token_live() {
+    let server = FakeTokenEndpoint::start().await.expect("server");
+    let dir = tempfile::tempdir().expect("tempdir");
+    let secrets = MemorySecretStore::new();
+    let (path, id, _) = signed_in_account(&server, &dir, &secrets).await;
+    let held = server.hold_next_code();
+    let again = server.clone();
+    let trading = tokio::spawn(async move { finished_sign_in(&again).await });
+    tokio::time::timeout(HANG_GUARD, held.reached())
+        .await
+        .expect("the code exchange arrived");
+    let removed = remove_account_revoking(&path, &secrets, id, &revocation(&server, true));
+    assert!(matches!(removed, Ok(None)), "nothing to revoke");
+    held.release();
+    let (waiting, _) = tokio::time::timeout(HANG_GUARD, trading)
+        .await
+        .expect("signed in")
+        .expect("task");
+    settled(&server).await;
+    assert_eq!(server.revoked(), Vec::<String>::new(), "nothing revoked");
+    let newest = server.issued_refresh_tokens().last().cloned().expect("issued");
+    assert!(server.live_refresh_tokens().contains(&newest));
+    assert!(crate::oauth::finished_access_token(&waiting).is_some());
+    assert_gone(&path, &secrets, id);
+}
+
+/// #2437, #1416: signing an account in again while it is removed deletes
+/// the new token, and revokes nothing while another account at the provider
+/// may hold the grant. Without one it is revoked once
+/// (`signing_in_again_while_the_account_is_removed_keeps_nothing`).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn signing_in_again_while_removed_beside_another_account_revokes_nothing() {
+    use mailcrane_testkit::{FakeImap, FakeSmtp};
+    let tokens = FakeTokenEndpoint::start().await.expect("token endpoint");
+    let (sign_in_id, token) = finished_sign_in(&tokens).await;
+    let imap = FakeImap::builder()
+        .user("ann@example.org", "unused")
+        .xoauth2_token(token)
+        .start()
+        .await
+        .expect("fake imap");
+    let smtp = FakeSmtp::builder().start().await.expect("fake smtp");
+    let dir = tempfile::tempdir().expect("tempdir");
+    let path = dir.path().join("mail.db").to_string_lossy().into_owned();
+    let id = {
+        let store = Store::open(&path).expect("store");
+        let id = store
+            .insert_account(&new_account(
+                "ann@example.org",
+                imap.addr().port(),
+                smtp.addr().port(),
+            ))
+            .expect("account");
+        assert!(store.set_oauth_provider(id, Some("google")).expect("oauth"));
+        id
+    };
+    let inner = MemorySecretStore::new();
+    let (other, other_refresh) = twin(&tokens, &path, &inner).await;
+    let remover = path.clone();
+    let secrets = Hooked {
+        inner,
+        after_put: move |_: &MemorySecretStore, key: &SecretKey| {
+            if key == &SecretKey::oauth_refresh_token(id.0) {
+                Store::open(&remover)
+                    .expect("store")
+                    .delete_account(id)
+                    .expect("removed");
+            }
+        },
+        after_delete: |_: &MemorySecretStore, _: &SecretKey| {},
+    };
+    let options = core::SetupOptions {
+        timeout: HANG_GUARD,
+        extra_root_certs: vec![imap.root_cert_der().to_vec(), smtp.root_cert_der().to_vec()],
+    };
+    let how = revocation(&tokens, true);
+    assert_eq!(
+        sign_in_again_revoking(&path, &secrets, &sign_in_id, id.0, &options, &how).await,
+        Err(AddAccountError::SaveFailed)
+    );
+    settled(&tokens).await;
+    assert_eq!(tokens.revoked(), Vec::<String>::new(), "nothing revoked");
+    assert!(tokens.live_refresh_tokens().contains(&other_refresh));
+    assert_removed_beside(&path, &secrets.inner, id.0, other);
+}
+
+/// #2437: a refresh that finishes with a rotated token after its account's
+/// removal, which left the grant live as another account at the provider
+/// may hold it, drops that token unrevoked and stores nothing.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_token_rotated_after_a_shared_removal_is_dropped_unrevoked() {
+    let server = FakeTokenEndpoint::start().await.expect("server");
+    server.rotate_refresh_tokens();
+    let dir = tempfile::tempdir().expect("tempdir");
+    let secrets = MemorySecretStore::new();
+    let (path, id) = account(&dir, true);
+    let scope = Store::scope_of(&path);
+    // Signed in long ago: the access token has expired, so the next one needs a refresh.
+    token_cache()
+        .save(&secrets, &scope, id, &sign_in(&server).await, 0)
+        .expect("save");
+    let (other, other_refresh) = twin(&server, &path, &secrets).await;
+    let hold = server.hold_next_refresh();
+    let p = provider(&server, true);
+    let roots = [server.root_cert_der().to_vec()];
+    let refreshing =
+        token_cache().access_token(&secrets, &scope, id, &p, now(), &roots, HANG_GUARD);
+    let removing = async {
+        hold.reached().await;
+        let removed = remove_account_revoking(&path, &secrets, id, &revocation(&server, true));
+        assert!(matches!(removed, Ok(None)), "nothing to revoke");
+        hold.release();
+    };
+    let (result, ()) = tokio::join!(refreshing, removing);
+    assert!(result.is_err(), "no token for a removed account");
+    settled(&server).await;
+    assert_eq!(server.grants().last().map(String::as_str), Some("refresh_token"));
+    assert_eq!(server.revoked(), Vec::<String>::new(), "nothing revoked");
+    assert!(server.live_refresh_tokens().contains(&other_refresh));
+    assert_removed_beside(&path, &secrets, id, other);
 }
