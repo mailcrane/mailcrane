@@ -76,7 +76,8 @@
         <item quantity="one">%1$s and %2$d more</item>
         <item quantity="other">%1$s and %2$d more</item>
     </plurals>
-    <string name="pgp_source_mine">Created here</string>
+    <!-- An own key: its secret part is stored, whether it was made here or imported (#2490). -->
+    <string name="pgp_source_mine">Your key</string>
     <string name="pgp_source_imported">Imported</string>
     <string name="pgp_source_autocrypt">From their mail (Autocrypt)</string>
     <string name="pgp_source_gossip">Passed on in someone else\'s mail</string>
