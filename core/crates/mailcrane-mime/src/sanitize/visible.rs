@@ -286,20 +286,22 @@ fn font_global(value: &str) -> Option<Option<FontSize>> {
 }
 
 /// The `background` words (CSS Backgrounds 3 §2: image, repeat style,
-/// attachment, position) the sanitiser keeps, letters only, that make a
+/// attachment, position; Backgrounds 4 §2.1: the `text` clip, which
+/// Chromium reads in the shorthand) the sanitiser keeps, letters only, that make a
 /// valid shorthand naming no colour (#2406). [`background_shorthand`] reads
 /// them; the tests check each one alone.
 #[cfg(test)]
 const BACKGROUND_WORDS: &[&str] = &[
     "none", "repeat", "space", "round", "scroll", "fixed", "local", "left", "right", "top",
-    "bottom", "center",
+    "bottom", "center", "text",
 ];
 
 /// The colour a `background` shorthand sets (CSS Backgrounds 3 §3.10):
 /// `Some(None)` for a valid one naming no colour (transparent), `None` for
 /// an invalid one, which a browser drops whole (#2406). The sanitiser keeps
 /// only letter words here, so each part is one of [`BACKGROUND_WORDS`] or a
-/// colour keyword: at most one image (`none`), colour and attachment, one
+/// colour keyword: at most one image (`none`), colour, attachment and clip
+/// (`text`; the box words that also set it have a hyphen), one
 /// repeat style of one or two adjacent words, and one position of one or
 /// two adjacent words, not both horizontal nor both vertical.
 fn background_shorthand(value: &str) -> Option<Option<Paint>> {
@@ -308,6 +310,7 @@ fn background_shorthand(value: &str) -> Option<Option<Paint>> {
         Image,
         Repeat,
         Attachment,
+        Clip,
         Position,
         Colour,
     }
@@ -324,6 +327,7 @@ fn background_shorthand(value: &str) -> Option<Option<Paint>> {
             "none" => Part::Image,
             "repeat" | "space" | "round" => Part::Repeat,
             "scroll" | "fixed" | "local" => Part::Attachment,
+            "text" => Part::Clip,
             "left" | "right" | "top" | "bottom" | "center" => Part::Position,
             _ => {
                 colour = Some(parse_colour(word)?);
