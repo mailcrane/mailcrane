@@ -76,6 +76,7 @@ import app.mailcrane.contacts.RecipientSuggestion
 import app.mailcrane.core.Priority
 import app.mailcrane.core.RecipientField
 import app.mailcrane.core.ReplyKind
+import app.mailcrane.security.CryptoUi
 import app.mailcrane.settings.ChoiceDialog
 import app.mailcrane.settings.ChoiceOption
 import app.mailcrane.ui.components.CollectPending
@@ -202,6 +203,12 @@ fun ComposeScreen(
                 onRemoveForwarded = viewModel::removeForwarded,
                 onPriority = viewModel::setPriority,
                 onRequestReadReceipt = viewModel::setRequestReadReceipt,
+                onEncrypt = viewModel::setEncrypt,
+                onSign = viewModel::setSign,
+                onSendUnencrypted = viewModel::sendUnencrypted,
+                onCancelMissingKeys = viewModel::cancelMissingKeys,
+                onConfirmPlainReply = viewModel::confirmPlainReply,
+                onKeepEncrypted = viewModel::keepEncrypted,
             ),
         modifier = modifier,
     )
@@ -242,6 +249,18 @@ data class ComposeActions(
     val onPriority: (Priority) -> Unit = {},
     /** "Request read receipt" turned on or off in More options (#264). */
     val onRequestReadReceipt: (Boolean) -> Unit = {},
+    /** Encrypt turned on or off (#529, behind the crypto flag). */
+    val onEncrypt: (Boolean) -> Unit = {},
+    /** Sign turned on or off (#529, behind the crypto flag). */
+    val onSign: (Boolean) -> Unit = {},
+    /** "Send unencrypted" after recipients with no key (#529). */
+    val onSendUnencrypted: () -> Unit = {},
+    /** Cancel, or the dialog dismissed, after recipients with no key (#529): nothing is sent. */
+    val onCancelMissingKeys: () -> Unit = {},
+    /** Encryption turned off on a reply to encrypted mail, as confirmed (#529). */
+    val onConfirmPlainReply: () -> Unit = {},
+    /** A reply to encrypted mail kept encrypted (#529). */
+    val onKeepEncrypted: () -> Unit = {},
 )
 
 /**
@@ -365,6 +384,12 @@ fun ComposeContent(
                     Recipient(RecipientField.BCC, R.string.compose_bcc, state, actions, editable)
                     HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
                 }
+                // Behind the crypto flag (#529): nothing of it shows in a build without it.
+                val crypto = CryptoUi.enabled
+                if (crypto) {
+                    ComposeSecurityRow(state, editable, actions.onEncrypt, actions.onSign)
+                    HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
+                }
                 SubjectField(
                     state = state,
                     onSubjectChange = actions.onSubjectChange,
@@ -372,6 +397,7 @@ fun ComposeContent(
                     colors = plainFieldColors(),
                     currentState = actions.currentState,
                 )
+                if (crypto && state.encrypt) SubjectNotEncryptedNote()
                 HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
                 ComposeAttachments(
                     state,
@@ -417,6 +443,10 @@ fun ComposeContent(
                 TextButton(onClick = actions.onKeepEditing) { Text(stringResource(R.string.compose_discard_keep)) }
             },
         )
+    }
+    if (CryptoUi.enabled) {
+        state.missingKeys?.let { MissingKeysDialog(it, actions.onSendUnencrypted, actions.onCancelMissingKeys) }
+        if (state.confirmingPlainReply) PlainReplyDialog(actions.onConfirmPlainReply, actions.onKeepEncrypted)
     }
 }
 
@@ -589,6 +619,8 @@ private fun Recipient(
         modifier = Modifier.testTag("compose-recipient-${which.name.lowercase()}"),
         enabled = enabled,
         trailing = trailing,
+        // Whether each recipient has a key (#529), only behind the crypto flag.
+        keyOf = { chip -> state.recipientKeys[chip.email.lowercase()].takeIf { CryptoUi.enabled } },
     )
     if (state.suggestionsFor == which) {
         RecipientSuggestions(state.suggestions) { actions.onPickSuggestion(which, it) }
@@ -713,6 +745,8 @@ internal fun errorText(error: ComposeError): Int =
         ComposeError.INVALID_SENDER -> R.string.compose_error_invalid_sender
         ComposeError.SENDER_NOT_IDENTITY -> R.string.compose_error_sender_not_identity
         ComposeError.NO_KEY_FOR_ALIAS -> R.string.compose_error_no_key_for_alias
+        ComposeError.NO_OWN_KEY -> R.string.compose_error_no_own_key
+        ComposeError.KEY_UNAVAILABLE -> R.string.compose_error_key_unavailable
         ComposeError.MISSING_CREDENTIALS -> R.string.compose_error_missing_credentials
         ComposeError.NO_SERVER -> R.string.compose_error_no_server
         ComposeError.SIGN_IN_AGAIN -> R.string.compose_error_sign_in_again

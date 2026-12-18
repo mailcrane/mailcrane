@@ -5,10 +5,12 @@ import app.mailcrane.R
 import app.mailcrane.contacts.DeviceContacts
 import app.mailcrane.contacts.RecipientSuggestion
 import app.mailcrane.core.AccountSummary
+import app.mailcrane.core.AutocryptRecommendation
 import app.mailcrane.core.ComposeAttachment
 import app.mailcrane.core.ComposeCore
 import app.mailcrane.core.ComposeDraft
 import app.mailcrane.core.ComposeIdentity
+import app.mailcrane.core.ComposeSecurity
 import app.mailcrane.core.ContactSuggestion
 import app.mailcrane.core.DraftFailure
 import app.mailcrane.core.DraftKind
@@ -218,6 +220,7 @@ class ComposeViewModelTest {
             draft: ComposeDraft,
             sendAt: Long,
         ): Long {
+            onSchedule(draft)
             scheduled += draft to sendAt
             return 88
         }
@@ -228,6 +231,9 @@ class ComposeViewModelTest {
         ) = Unit
 
         val scheduled = mutableListOf<Pair<ComposeDraft, Long>>()
+
+        /** Runs before a message is scheduled; it may throw, as the core does for a missing key (#529). */
+        var onSchedule: (ComposeDraft) -> Unit = {}
 
         override suspend fun undoSend(outboxId: Long): UndoSendOutcome = UndoSendOutcome.TooLate
 
@@ -319,7 +325,26 @@ class ComposeViewModelTest {
                 references = listOf("m1@example.net", "m2@example.net"),
                 forwardAttachmentsOf = forwardOf.takeIf { kind == ReplyKind.FORWARD },
                 identity = replyIdentity,
+                security = replySecurity,
             )
+        }
+
+        /** The security the core gives a reply (#529): encrypt on for a reply to an encrypted message. */
+        var replySecurity: ComposeSecurity? = null
+
+        /** The Autocrypt recommendation for these recipients (#529); null: none could be read. */
+        var recommend: (List<String>, Boolean) -> AutocryptRecommendation? = { _, _ -> null }
+
+        /** Every recommendation asked for, with its recipients and whether it was for a reply to encrypted mail. */
+        val recommendationsAsked = mutableListOf<Pair<List<String>, Boolean>>()
+
+        override suspend fun encryptionRecommendation(
+            accountId: Long,
+            recipients: List<String>,
+            replyToEncrypted: Boolean,
+        ): AutocryptRecommendation? {
+            recommendationsAsked += recipients to replyToEncrypted
+            return recommend(recipients, replyToEncrypted)
         }
 
         /** A forward's original (#1349); null forwards no files. */

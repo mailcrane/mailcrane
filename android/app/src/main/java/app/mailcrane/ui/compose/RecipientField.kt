@@ -46,6 +46,7 @@ import androidx.compose.ui.layout.positionInParent
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.platform.LocalSoftwareKeyboardController
+import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.Role
@@ -56,6 +57,7 @@ import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import app.mailcrane.R
+import app.mailcrane.core.AutocryptRecommendation
 import app.mailcrane.ui.text.isolate
 import app.mailcrane.ui.text.ltrDirection
 import app.mailcrane.ui.text.ltrIsolate
@@ -81,6 +83,8 @@ fun RecipientField(
     modifier: Modifier = Modifier,
     enabled: Boolean = true,
     trailing: (@Composable () -> Unit)? = null,
+    /** Each chip's Autocrypt recommendation (#529), for a key mark; null shows none (the crypto flag off). */
+    keyOf: (RecipientChip) -> AutocryptRecommendation? = { null },
 ) {
     val focusManager = LocalFocusManager.current
     var focused by remember { mutableStateOf(false) }
@@ -130,7 +134,7 @@ fun RecipientField(
         ) {
             state.chips.forEachIndexed { index, chip ->
                 Box(Modifier.onPlaced { placed[index] = ItemSpan.of(it) }) {
-                    RecipientChipView(chip = chip, enabled = enabled, onRemove = { onRemove(index) })
+                    RecipientChipView(chip = chip, enabled = enabled, onRemove = { onRemove(index) }, key = keyOf(chip))
                 }
             }
             BasicTextField(
@@ -218,14 +222,23 @@ private fun RecipientChipView(
     chip: RecipientChip,
     enabled: Boolean,
     onRemove: () -> Unit,
+    key: AutocryptRecommendation? = null,
 ) {
     val invalid = !chip.isValid
-    val description =
+    // A valid chip with a recommendation (#529): marked with the shield when its recipient has a key.
+    val hasKey = !invalid && key != null && key != AutocryptRecommendation.DISABLE
+    val described =
         if (invalid) {
             stringResource(R.string.compose_recipient_invalid, isolate(chip.label))
         } else {
             chip.email.takeIf { chip.shownName.isNotBlank() }?.let { "${isolate(chip.shownName)}, ${ltrIsolate(it)}" }
                 ?: chip.label
+        }
+    val description =
+        when {
+            invalid || key == null -> described
+            hasKey -> stringResource(R.string.pgp_compose_chip_has_key, described)
+            else -> stringResource(R.string.pgp_compose_chip_no_key, described)
         }
     val removeLabel = stringResource(R.string.compose_remove_recipient, isolate(chip.label))
     InputChip(
@@ -255,6 +268,14 @@ private fun RecipientChipView(
                         // onErrorContainer keeps contrast on the chip in light and dark themes.
                         tint = MaterialTheme.colorScheme.onErrorContainer,
                         modifier = Modifier.size(InputChipDefaults.IconSize),
+                    )
+                }
+            } else if (hasKey) {
+                {
+                    Icon(
+                        painter = painterResource(R.drawable.ic_mc_shield),
+                        contentDescription = null,
+                        modifier = Modifier.size(InputChipDefaults.IconSize).testTag("compose-chip-key"),
                     )
                 }
             } else {
