@@ -531,7 +531,9 @@ async fn add_oauth_revoking(
             // write, still failing): the row goes anyway, as before #2413, so
             // the user isn't left with a broken account that blocks adding
             // it again (#346). What the keychain may still hold no account
-            // reads; its token was revoked above.
+            // reads. The attach already revoked that token unless the grant
+            // may be in use (or no provider is known): then it stays live,
+            // and stored under this dead id (#2437).
             Err(_) => {
                 tracing::warn!(account = id.0, "failed add's removal failed; row deleted");
                 if let Ok(store) = Store::open(db_path) {

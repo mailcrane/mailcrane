@@ -123,7 +123,41 @@ struct Sessions {
     /// sign-in id → tokens waiting for an account, and the token endpoint
     /// that issued them (#2413 review)
     finished: HashMap<String, (Tokens, Instant, String)>,
+    /// token endpoint → sign-ins trading their code there, out of `pending`
+    /// and not yet in `finished` (#2413 review): see [`Trading`].
+    trading: HashMap<String, usize>,
     next: u64,
+}
+
+/// A sign-in counted as trading its code at a token endpoint, from before
+/// it waits for revocations there until its tokens are in `finished` or it
+/// has failed (#2413 review): a failed add's revoke in that window would
+/// end the grant it is getting. Dropped on every path out, which undoes
+/// the count; never while `sessions()` is held by the same thread.
+struct Trading {
+    server: String,
+}
+
+impl Trading {
+    /// Counts a sign-in at `server`, in `s` (already locked).
+    fn start(s: &mut Sessions, server: String) -> Self {
+        let count = s.trading.entry(server.clone()).or_default();
+        *count = count.saturating_add(1);
+        Self { server }
+    }
+}
+
+impl Drop for Trading {
+    fn drop(&mut self) {
+        let mut s = sessions();
+        let last = s.trading.get_mut(&self.server).is_some_and(|count| {
+            *count = count.saturating_sub(1);
+            *count == 0
+        });
+        if last {
+            s.trading.remove(&self.server);
+        }
+    }
 }
 
 fn sessions() -> MutexGuard<'static, Sessions> {
@@ -183,12 +217,20 @@ pub(crate) async fn complete_with(
         // Wipes the decoded code it walks past (#2239 review).
         let state = mailcrane_core::oauth::redirect_state(&redirect_url)
             .ok_or(OAuthFailure::StateMismatch)?;
-        // Taken out, so a replayed redirect finds nothing.
-        let pending = sessions()
-            .pending
-            .remove(&state)
-            .map(|(p, _)| p)
-            .ok_or(OAuthFailure::NoSuchSignIn)?;
+        // Taken out, so a replayed redirect finds nothing, and counted as
+        // trading its code under the same lock, so the shared-grant guard
+        // sees it at every moment until it is in `finished`.
+        let (pending, _trading) = {
+            let mut s = sessions();
+            let pending = s
+                .pending
+                .remove(&state)
+                .map(|(p, _)| p)
+                .ok_or(OAuthFailure::NoSuchSignIn)?;
+            let server = pending.provider.token_endpoint.as_str().to_owned();
+            let trading = Trading::start(&mut s, server);
+            (pending, trading)
+        };
         // Google ends the whole grant when any of its refresh tokens is
         // revoked (#2413 review): a revoke at this provider still under
         // way (a failed add's, a removal's) would end the token this
@@ -204,6 +246,8 @@ pub(crate) async fn complete_with(
         let id = format!("signin-{}", s.next);
         s.finished
             .insert(id.clone(), (tokens, Instant::now(), server));
+        // Let go before `_trading` drops, which takes the lock again.
+        drop(s);
         Ok(id)
     })
     .await
@@ -262,18 +306,17 @@ pub(crate) async fn attach_with(
     Ok(())
 }
 
-/// Whether a finished sign-in from `provider` still waits for its account
-/// (#2413 review): it may be the same user's, holding the same grant.
+/// Whether a sign-in at `provider` is trading its code or, finished, still
+/// waits for its account (#2413 review): it may be the same user's,
+/// holding the same grant.
 pub(crate) fn sign_in_waiting(provider: &mailcrane_core::oauth::OAuthProvider) -> bool {
     sign_ins_waiting_at(provider.token_endpoint.as_str())
 }
 
 /// [`sign_in_waiting`] for the token endpoint `server`.
 fn sign_ins_waiting_at(server: &str) -> bool {
-    sessions()
-        .finished
-        .values()
-        .any(|(_, _, from)| from == server)
+    let s = sessions();
+    s.trading.contains_key(server) || s.finished.values().any(|(_, _, from)| from == server)
 }
 
 /// Whether a finished sign-in brought a refresh token: without one, an
