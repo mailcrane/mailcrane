@@ -1,8 +1,12 @@
 package app.mailcrane.ui.message
 
 import android.app.Application
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.semantics.SemanticsActions
 import androidx.compose.ui.test.assertHeightIsAtLeast
+import androidx.compose.ui.test.junit4.StateRestorationTester
 import androidx.compose.ui.test.junit4.createComposeRule
 import androidx.compose.ui.test.onNodeWithTag
 import androidx.compose.ui.test.onNodeWithText
@@ -39,6 +43,29 @@ class PlainBodyLongLineTest {
     @get:Rule
     val compose = createComposeRule()
 
+    /** Message [id] with a plain [text] body, as the reader shows it. */
+    private fun ready(
+        text: String,
+        quoted: String? = null,
+        id: Long = 1,
+    ) = MessageState.Ready(
+        MessageDetail(
+            priority = Priority.NORMAL,
+            id = id,
+            folderId = 7,
+            from = MessageAddress("Ben", "ben@example.org"),
+            to = listOf(MessageAddress("Me", "me@example.org")),
+            cc = emptyList(),
+            date = 1_764_700_000,
+            subject = "Long line",
+            isSeen = true,
+            isFlagged = false,
+            body = MessageBody.Plain(text, quoted = quoted),
+            attachments = emptyList(),
+        ),
+        remoteAllowed = false,
+    )
+
     private fun show(
         text: String,
         quoted: String? = null,
@@ -46,24 +73,7 @@ class PlainBodyLongLineTest {
         compose.setContent {
             MailcraneTheme {
                 MessageContent(
-                    state =
-                        MessageState.Ready(
-                            MessageDetail(
-                                priority = Priority.NORMAL,
-                                id = 1,
-                                folderId = 7,
-                                from = MessageAddress("Ben", "ben@example.org"),
-                                to = listOf(MessageAddress("Me", "me@example.org")),
-                                cc = emptyList(),
-                                date = 1_764_700_000,
-                                subject = "Long line",
-                                isSeen = true,
-                                isFlagged = false,
-                                body = MessageBody.Plain(text, quoted = quoted),
-                                attachments = emptyList(),
-                            ),
-                            remoteAllowed = false,
-                        ),
+                    state = ready(text, quoted),
                     onBack = {},
                     onRetry = {},
                     onLoadRemoteImages = {},
@@ -72,6 +82,45 @@ class PlainBodyLongLineTest {
                 )
             }
         }
+        compose.waitForIdle()
+    }
+
+    /**
+     * Shows [body] on a [StateRestorationTester], taps "Show the rest", then emulates a rotation: the activity's
+     * state is saved and restored, and the reader reads the message again through the loading state, which takes
+     * the body out of the composition (#2250 QA row 4). [viewModel] stands in for the reader's view model, which
+     * outlives the rotation; without it, [MessageContent] holds the count.
+     */
+    private fun tapThenRotate(
+        body: String,
+        viewModel: Boolean,
+    ) {
+        val restoration = StateRestorationTester(compose)
+        // The view model's state and saved handle: kept across the rotation, as a ViewModel is.
+        var state: MessageState by mutableStateOf(ready(body))
+        var held by mutableStateOf(PlainShown())
+        restoration.setContent {
+            MailcraneTheme {
+                MessageContent(
+                    state = state,
+                    onBack = {},
+                    onRetry = {},
+                    onLoadRemoteImages = {},
+                    inlinePart = { null },
+                    onOpenLink = {},
+                    plainShown = held,
+                    onShowMorePlain = if (viewModel) ({ id, quoted -> held = held.more(id, quoted) }) else null,
+                )
+            }
+        }
+        compose.waitForIdle()
+        compose.onNodeWithTag("message-plain-more").performScrollTo().performClick()
+        compose.waitForIdle()
+        compose.onNodeWithTag("message-plain-more").assertDoesNotExist()
+        restoration.emulateSavedInstanceStateRestore()
+        state = MessageState.Loading
+        compose.waitForIdle()
+        state = ready(body)
         compose.waitForIdle()
     }
 
@@ -117,6 +166,32 @@ class PlainBodyLongLineTest {
                 .layoutInput.text.text
                 .endsWith("https://example.org/end"),
         )
+    }
+
+    @Test
+    fun theRestStaysShownAcrossARotation() {
+        tapThenRotate("a".repeat(250_000) + " https://example.org/end", viewModel = true)
+        compose.onNodeWithTag("message-plain-125", useUnmergedTree = true).assertExists()
+        compose.onNodeWithTag("message-plain-more").assertDoesNotExist()
+    }
+
+    @Test
+    fun theRestStaysShownAcrossARotationWithoutAViewModel() {
+        tapThenRotate("a".repeat(250_000) + " https://example.org/end", viewModel = false)
+        compose.onNodeWithTag("message-plain-125", useUnmergedTree = true).assertExists()
+        compose.onNodeWithTag("message-plain-more").assertDoesNotExist()
+    }
+
+    @Test
+    fun anotherMessageOpensAtTheFirstPage() {
+        // The count is the message's: one shown in full doesn't make the next one, as long, open in full.
+        var held = PlainShown().more(1, quoted = false)
+        assertEquals(PLAIN_SHOWN_CHARS * 2, held.of(1).body)
+        assertEquals(PLAIN_SHOWN_CHARS, held.of(2).body)
+        held = held.more(2, quoted = true)
+        assertEquals(PlainShown(2, PLAIN_SHOWN_CHARS, PLAIN_SHOWN_CHARS * 2), held)
+        assertEquals(held, PlainShown.from(held.toLongArray()))
+        assertEquals(PlainShown(), PlainShown.from(null))
     }
 
     @Test

@@ -1,6 +1,8 @@
 package app.mailcrane.ui.message
 
 import android.icu.text.BreakIterator
+import androidx.compose.runtime.Immutable
+import androidx.compose.runtime.saveable.Saver
 import java.text.StringCharacterIterator
 import java.util.Locale
 
@@ -43,6 +45,50 @@ private const val HARD_CUT_STEP_BACK = 32
  * The CJK full stop and commas are there too, should the line breaker find nothing.
  */
 private const val CUT_AFTER = "/-_.,?\u3002\uFF0C\u3001\uFF0E"
+
+/**
+ * How many characters of message [messageId]'s plain body, and of its quoted part, are shown (#2250 QA). Held above
+ * the body, in the reader's view model: a rotation or a font scale change reads the message again through the loading
+ * state, which takes the body out of the composition, and anything it remembered with it. Keyed by the message, so
+ * another message opens at [PLAIN_SHOWN_CHARS].
+ */
+@Immutable
+data class PlainShown(
+    val messageId: Long = 0,
+    val body: Int = PLAIN_SHOWN_CHARS,
+    val quoted: Int = PLAIN_SHOWN_CHARS,
+) {
+    /** These counts if they are message [id]'s, else that message's first page. */
+    fun of(id: Long): PlainShown = if (id == messageId) this else PlainShown(id)
+
+    /** One more page of message [id]'s body, or of its quoted part. */
+    fun more(
+        id: Long,
+        quoted: Boolean,
+    ): PlainShown {
+        val now = of(id)
+        return if (quoted) {
+            now.copy(quoted = now.quoted + PLAIN_SHOWN_CHARS)
+        } else {
+            now.copy(body = now.body + PLAIN_SHOWN_CHARS)
+        }
+    }
+
+    /** As saved state: a SavedStateHandle and a Bundle both hold a LongArray. */
+    fun toLongArray(): LongArray = longArrayOf(messageId, body.toLong(), quoted.toLong())
+
+    companion object {
+        /** Read back from [toLongArray]; the first page for anything else. */
+        fun from(saved: LongArray?): PlainShown =
+            if (saved == null || saved.size != 3) {
+                PlainShown()
+            } else {
+                PlainShown(saved[0], saved[1].toInt(), saved[2].toInt())
+            }
+
+        val Saver: Saver<PlainShown, LongArray> = Saver({ it.toLongArray() }, { from(it) })
+    }
+}
 
 /**
  * [text] cut into pieces of at most [maxChunk] characters, for one `Text` each (#2250). Joined, the pieces are

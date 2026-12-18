@@ -367,6 +367,7 @@ fun MessageScreen(
         )
     }
     val quoteShownFor by viewModel.quoteShownFor.collectAsStateWithLifecycle()
+    val plainShown by viewModel.plainShown.collectAsStateWithLifecycle()
     // A calendar invite's answer (#263): its own view model. MailHome offers its Undo; the card shows the core's
     // answer, read again once the answer is queued or undone.
     val invites: InviteViewModel = hiltViewModel()
@@ -403,6 +404,8 @@ fun MessageScreen(
         onBack = onBack,
         quoteShownFor = quoteShownFor,
         onToggleQuote = viewModel::toggleQuote,
+        plainShown = PlainShown.from(plainShown),
+        onShowMorePlain = viewModel::showMorePlain,
         onUnsnooze = viewModel::unsnooze,
         onOpenAttachment = attachments.open,
         onSaveAttachment = attachments.save,
@@ -481,6 +484,12 @@ fun MessageContent(
      */
     quoteShownFor: Long? = null,
     onToggleQuote: ((Long) -> Unit)? = null,
+    /**
+     * How much of a huge plain body is shown, and its "Show the rest" (#2250 QA). The screen passes its view model's,
+     * which outlives a rotation's re-read and the move into the two-pane layout. Without a callback, it's held here.
+     */
+    plainShown: PlainShown = PlainShown(),
+    onShowMorePlain: ((Long, Boolean) -> Unit)? = null,
     /** "Always show images" from the banner's menu (#555). */
     onTrustImages: (TrustKind) -> Unit = {},
     /** Accept, Maybe and Decline on a calendar invite's card (#263); null shows the card without them. */
@@ -497,6 +506,12 @@ fun MessageContent(
     val shownQuoteFor = if (onToggleQuote != null) quoteShownFor else localQuoteShownFor
     val toggleQuote: (Long) -> Unit =
         onToggleQuote ?: { id -> localQuoteShownFor = if (localQuoteShownFor == id) null else id }
+    // How much of a huge plain body is shown (#2250 QA), when the caller doesn't hold it: here, above the loading
+    // state a rotation goes through, for the same reason.
+    var localPlainShown by rememberSaveable(stateSaver = PlainShown.Saver) { mutableStateOf(PlainShown()) }
+    val shownPlain = if (onShowMorePlain != null) plainShown else localPlainShown
+    val showMorePlain: (Long, Boolean) -> Unit =
+        onShowMorePlain ?: { id, quoted -> localPlainShown = localPlainShown.more(id, quoted) }
     Scaffold(
         modifier =
             Modifier.messageShortcuts(
@@ -589,6 +604,8 @@ fun MessageContent(
                         onTrustImages,
                         invite,
                         receipt,
+                        plainShown = shownPlain,
+                        onShowMorePlain = showMorePlain,
                     )
             }
         }
@@ -614,6 +631,8 @@ private fun Message(
     onTrustImages: (TrustKind) -> Unit = {},
     invite: InviteAnswering? = null,
     receipt: ReceiptAnswering? = null,
+    plainShown: PlainShown? = null,
+    onShowMorePlain: (Long, Boolean) -> Unit = { _, _ -> },
 ) {
     Column(Modifier.fillMaxSize().verticalScroll(rememberScrollState()).testTag(MESSAGE_SCROLL)) {
         MessageBodyContent(
@@ -634,6 +653,8 @@ private fun Message(
             onTrustImages,
             invite,
             receipt,
+            plainShown = plainShown,
+            onShowMorePlain = onShowMorePlain,
         )
     }
 }
@@ -677,6 +698,12 @@ internal fun MessageBodyContent(
      * the quoted part is open, its page's height counts too.
      */
     onBodyLaidOut: (LaidOut) -> Unit = {},
+    /**
+     * How much of a huge plain body is shown, and its "Show the rest" (#2250 QA), held by the reader; null holds it
+     * in the body itself, as a conversation's card does.
+     */
+    plainShown: PlainShown? = null,
+    onShowMorePlain: (Long, Boolean) -> Unit = { _, _ -> },
 ) {
     val message = state.message
     Headers(message, headerExpanded) { onToggleHeader(message.id) }
@@ -701,9 +728,14 @@ internal fun MessageBodyContent(
         is MessageBody.Plain -> {
             // Text only (#667): an unauthenticated S/MIME body gets no links, so altered content can't plant one.
             val links = message.crypto?.textOnly != true
-            PlainBody(body.text, onOpenLink, links = links)
+            val shown = plainShown?.of(message.id)
+            PlainBody(body.text, onOpenLink, links = links, shownChars = shown?.body) {
+                onShowMorePlain(message.id, false)
+            }
             QuotedPart(body.quoted, quoteShown, { onToggleQuote(message.id) }) {
-                PlainBody(it, onOpenLink, MESSAGE_QUOTED_PLAIN, links)
+                PlainBody(it, onOpenLink, MESSAGE_QUOTED_PLAIN, links, shown?.quoted) {
+                    onShowMorePlain(message.id, true)
+                }
             }
         }
         is MessageBody.Html -> {
@@ -1140,6 +1172,10 @@ private fun PlainBody(
     onOpenLink: (Uri) -> Unit,
     tag: String = "message-plain",
     links: Boolean = true,
+    /** How many characters are shown, held by the reader (#2250 QA); null holds the count here. */
+    shownChars: Int? = null,
+    /** Shows another page, when [shownChars] is the reader's. */
+    onShowMore: () -> Unit = {},
 ) {
     val linkColor = MaterialTheme.colorScheme.primary
     // One Text per piece (#2250): one Text holding a long unbroken line froze the app while it was laid out.
@@ -1159,10 +1195,12 @@ private fun PlainBody(
     // tappable in both pieces and opens the whole URL, not the half in one piece.
     val annotatedText = remember(text, links, linkColor) { plainAnnotated(text, links, linkColor, onOpenLink) }
     val starts = remember(chunks) { chunkStarts(chunks) }
-    // A huge body shows PLAIN_SHOWN_CHARS at a time, so its first frame stays bounded; keyed by the body so another
-    // body doesn't inherit this one's count, and saved so a rotation keeps it.
-    var shownChars by rememberSaveable(text) { mutableIntStateOf(PLAIN_SHOWN_CHARS) }
-    val count = shownChunkCount(chunks, shownChars)
+    // A huge body shows PLAIN_SHOWN_CHARS at a time, so its first frame stays bounded. The reader holds the count
+    // (a rotation re-reads the message and takes this body out); a conversation's card has it here, keyed by the
+    // body so another body doesn't inherit this one's count.
+    var localShown by rememberSaveable(text) { mutableIntStateOf(PLAIN_SHOWN_CHARS) }
+    val shown = shownChars ?: localShown
+    val count = shownChunkCount(chunks, shown)
     Column(Modifier.fillMaxWidth()) {
         // One SelectionContainer around every piece, so a selection runs across them (#2250).
         SelectionContainer {
@@ -1191,7 +1229,11 @@ private fun PlainBody(
         }
         if (count < chunks.size) {
             TextButton(
-                onClick = { if (shownChars < text.length) shownChars += PLAIN_SHOWN_CHARS },
+                onClick = {
+                    if (shown < text.length) {
+                        if (shownChars != null) onShowMore() else localShown += PLAIN_SHOWN_CHARS
+                    }
+                },
                 modifier = Modifier.padding(horizontal = 8.dp).heightIn(min = 48.dp).testTag("$tag-more"),
             ) {
                 Text(stringResource(R.string.message_show_rest))

@@ -299,6 +299,7 @@ class MessageViewModel
         private val movedToKey = "follow-$openedId-movedTo"
         private val atKey = "follow-$openedId-at"
         private val quoteKey = "quote-shown-$openedId"
+        private val plainShownKey = "plain-shown-$openedId"
 
         /** Forgets where it went: the message opened, or a follow said something new. */
         private fun forgetWhereItWent() {
@@ -371,6 +372,20 @@ class MessageViewModel
         /** Shows the quoted text of message [id], or folds it again if shown. */
         fun toggleQuote(id: Long) {
             saved[quoteKey] = if (saved.get<Long>(quoteKey) == id) null else id
+        }
+
+        /**
+         * How much of a huge plain body is shown (#2250 QA): held here, as [quoteShownFor] is, so "Show the rest"
+         * outlives a rotation, which reads the message again through the loading state. Saved as a LongArray.
+         */
+        val plainShown: StateFlow<LongArray?> = saved.getStateFlow<LongArray?>(plainShownKey, null)
+
+        /** Shows another page of message [id]'s plain body, or of its [quoted] part. */
+        fun showMorePlain(
+            id: Long,
+            quoted: Boolean,
+        ) {
+            saved[plainShownKey] = PlainShown.from(saved.get<LongArray>(plainShownKey)).more(id, quoted).toLongArray()
         }
 
         private val _state = MutableStateFlow<MessageState>(MessageState.Loading)
