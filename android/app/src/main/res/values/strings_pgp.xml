@@ -29,6 +29,7 @@
     <!-- Send errors. -->
     <string name="compose_error_no_own_key">This account has no key of its own on this device to sign or encrypt with.</string>
     <string name="compose_error_key_unavailable">Your key couldn\'t be unlocked to sign or encrypt. Try again.</string>
+    <string name="compose_error_keys_not_checked">The recipients\' keys couldn\'t be checked, so nothing was sent. Try again.</string>
     <string name="pgp_banner_encrypted_signed">Encrypted · Signed by %1$s</string>
     <string name="pgp_banner_signed">Signed by %1$s</string>
     <string name="pgp_banner_encrypted_unsigned">Encrypted, not signed</string>

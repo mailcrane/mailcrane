@@ -56,10 +56,11 @@ class ComposeEncryptTest {
 
     private val views = ViewModelsUnderTest()
     private val flagWas = CryptoUi.enabled
+    private val main = UnconfinedTestDispatcher()
 
     @Before
     fun setUp() {
-        Dispatchers.setMain(UnconfinedTestDispatcher())
+        Dispatchers.setMain(main)
         CryptoUi.enabled = true
     }
 
@@ -351,11 +352,64 @@ class ComposeEncryptTest {
         vm.onRecipientInput(RecipientField.TO, "bob@example.net")
         vm.send()
         assertNull(core.sent)
-        vm.send()
+        // Neither Send nor Schedule goes while it waits.
+        assertTrue(vm.state.value.checkingKeys)
+        assertFalse(vm.state.value.canSend)
+        vm.schedule(1_900_000_000)
+        assertTrue(core.scheduled.isEmpty())
         answer.complete(Unit)
+        assertFalse(vm.state.value.checkingKeys)
         assertTrue(vm.state.value.encrypt)
         assertEquals(true, core.sent?.security?.encrypt)
         assertEquals(1, core.sentCount)
+    }
+
+    @Test
+    fun closingWhileSendWaitsForTheAdviceSendsNothing() {
+        val core = ComposeViewModelTest.FakeCore()
+        val answer = CompletableDeferred<Unit>()
+        core.recommend = { _, _ ->
+            answer.await()
+            AutocryptRecommendation.ENCRYPT
+        }
+        val vm = viewModel(core).apply { start(1) }
+        vm.onRecipientInput(RecipientField.TO, "bob@example.net")
+        vm.send()
+        vm.requestClose()
+        answer.complete(Unit)
+        assertNull(core.sent)
+        assertEquals(0, core.sentCount)
+    }
+
+    @Test
+    fun adviceThatNeverComesSendsNothingAndSaysSo() {
+        val core = ComposeViewModelTest.FakeCore()
+        core.recommend = { _, _ -> CompletableDeferred<AutocryptRecommendation?>().await() }
+        val vm = viewModel(core).apply { start(1) }
+        vm.onRecipientInput(RecipientField.TO, "bob@example.net")
+        vm.send()
+        main.scheduler.advanceTimeBy(ComposeViewModel.ADVICE_WAIT_MS + 1)
+        main.scheduler.runCurrent()
+        assertNull(core.sent)
+        assertEquals(ComposeError.KEYS_NOT_CHECKED, vm.state.value.error)
+        assertFalse(vm.state.value.checkingKeys)
+    }
+
+    @Test
+    fun aReopenedEncryptedForwardDraftStillAsksBeforeGoingPlain() {
+        val core = ComposeViewModelTest.FakeCore()
+        val vm = viewModel(core).apply { start(1) }
+        vm.onRecipientInput(RecipientField.TO, "ana@example.net,")
+        vm.setEncrypt(true)
+        vm.requestClose()
+        val saved = core.drafts.entries.single()
+        // A forward has no In-Reply-To, but it carries the original's References.
+        core.drafts[saved.key] = saved.value.copy(inReplyTo = null, references = listOf("m2@example.net"))
+        val again = viewModel(core)
+        again.start(1, draft = DraftRequest(draftId = saved.key))
+        again.setEncrypt(false)
+        assertTrue(again.state.value.confirmingPlainReply)
+        assertTrue(again.state.value.encrypt)
     }
 
     @Test

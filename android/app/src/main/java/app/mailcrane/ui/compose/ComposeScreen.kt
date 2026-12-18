@@ -747,6 +747,7 @@ internal fun errorText(error: ComposeError): Int =
         ComposeError.NO_KEY_FOR_ALIAS -> R.string.compose_error_no_key_for_alias
         ComposeError.NO_OWN_KEY -> R.string.compose_error_no_own_key
         ComposeError.KEY_UNAVAILABLE -> R.string.compose_error_key_unavailable
+        ComposeError.KEYS_NOT_CHECKED -> R.string.compose_error_keys_not_checked
         ComposeError.MISSING_CREDENTIALS -> R.string.compose_error_missing_credentials
         ComposeError.NO_SERVER -> R.string.compose_error_no_server
         ComposeError.SIGN_IN_AGAIN -> R.string.compose_error_sign_in_again
