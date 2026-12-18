@@ -540,10 +540,11 @@ fn saving_an_oauth_account_refuses_an_override_name() {
     assert!(store.list_accounts().expect("list").is_empty());
 }
 
-/// A name of only LRMs and spaces passes setup (RLM or ALM without a
-/// right-to-left letter is refused before any save), but
-/// every way of adding an account stores it as no name, so the account's
-/// title and From never show a blank name (#1775 review).
+/// A name of only LRMs and spaces, or of characters that draw as nothing
+/// (#2502), passes setup (RLM or ALM without a right-to-left letter is
+/// refused before any save), but every way of adding an account stores it
+/// as no name, so the account's title and From never show a blank name
+/// (#1775 review).
 #[test]
 fn every_setup_stores_a_name_of_only_marks_as_no_name() {
     use mailcrane_core::account::jmap::{save_jmap_account, JmapAccountConfig};
@@ -551,7 +552,15 @@ fn every_setup_stores_a_name_of_only_marks_as_no_name() {
     use mailcrane_core::secrets::Secret;
     use mailcrane_testkit::MemorySecretStore;
     let password = Secret::new(b"s3cret-value".to_vec());
-    for marks in ["\u{200E}", " \u{200E} ", "\u{200E}\u{200E}"] {
+    for marks in [
+        "\u{200E}",
+        " \u{200E} ",
+        "\u{200E}\u{200E}",
+        // Hangul filler, zero width space, a tag character (#2502).
+        "\u{3164}",
+        "\u{200B}",
+        " \u{E0041}\u{200E} ",
+    ] {
         assert_eq!(validate(&manual_config(marks)), Ok(()), "{marks:?}");
         let secrets = MemorySecretStore::new();
 
@@ -599,5 +608,45 @@ fn every_setup_stores_a_name_of_only_marks_as_no_name() {
     assert_eq!(
         store.list_accounts().expect("list")[0].details.display_name,
         "Ann\u{200E}"
+    );
+}
+
+/// A name with nothing visible, only characters that draw as nothing
+/// (zero width, Hangul fillers, tag characters, format characters), counts
+/// as no name like one of only spaces: Your name stores it empty, and one
+/// stored by an older build sends the address alone (#2502).
+#[test]
+fn a_name_of_only_invisible_characters_counts_as_no_name() {
+    use mailcrane_core::account::display_name::clean_display_name;
+    let (store, account) = setup();
+    assert_eq!(clean_display_name("\u{200B}"), Ok(""));
+    assert_eq!(
+        set_display_name(&store, account, " \u{3164}\u{FEFF} "),
+        Ok(String::new())
+    );
+    assert_eq!(
+        from_of_new_mail(&store, account),
+        vec![(None, "ann@example.org".into())]
+    );
+    for stored in [
+        "\u{3164}",
+        "\u{200B}\u{200D}",
+        " \u{E0041}\u{E007F} ",
+        "\u{0600}",
+        "\u{FE0F}\u{2060}",
+    ] {
+        store
+            .set_account_display_name(account, stored)
+            .expect("stored");
+        assert_eq!(
+            from_of_new_mail(&store, account),
+            vec![(None, "ann@example.org".into())],
+            "{stored:?}"
+        );
+    }
+    // An emoji's joiner and selector sit between visible characters: kept.
+    assert_eq!(
+        set_display_name(&store, account, "Ann \u{1F469}\u{200D}\u{1F4BB}"),
+        Ok("Ann \u{1F469}\u{200D}\u{1F4BB}".into())
     );
 }

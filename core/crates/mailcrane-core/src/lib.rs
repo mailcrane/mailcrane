@@ -26,7 +26,6 @@ pub mod outbox;
 pub mod pgp;
 pub mod phishing;
 pub mod rules;
-pub mod sasl;
 pub mod search;
 pub mod secret_at_rest;
 pub mod secrets;
@@ -52,6 +51,21 @@ pub(crate) fn mime_priority(p: mailcrane_store::Priority) -> mailcrane_mime::Pri
         mailcrane_store::Priority::Normal => mailcrane_mime::Priority::Normal,
         mailcrane_store::Priority::Low => mailcrane_mime::Priority::Low,
     }
+}
+
+/// Whether `c` hides what an address really is, so an address holding it is refused: anything
+/// [`mailcrane_mime::is_invisible`] calls invisible, the line and paragraph separators U+2028/2029
+/// (which that list leaves out) and the `@` lookalikes (fullwidth U+FF20, small U+FE6B) (#2487,
+/// #2486). An address must also have exactly one `@`.
+pub(crate) fn hides_in_address(c: char) -> bool {
+    mailcrane_mime::is_invisible(c)
+        || matches!(c, '\u{2028}' | '\u{2029}' | '\u{fe6b}' | '\u{ff20}')
+}
+
+/// Whether `address` is one the person sees as it is: exactly one `@` and no character
+/// [`hides_in_address`] (#2487, #2486).
+pub(crate) fn visible_address(address: &str) -> bool {
+    address.matches('@').count() == 1 && !address.chars().any(hides_in_address)
 }
 
 /// The store's form of a priority mailcrane-mime parsed (#264).

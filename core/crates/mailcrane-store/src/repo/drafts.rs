@@ -975,17 +975,57 @@ impl Store {
         Ok(())
     }
 
+    /// Records an upload of `version` to `folder` whose copy's UID is
+    /// unknown (#2484: no UIDPLUS, and the search after the APPEND found no
+    /// new copy or gave no answer). As [`Store::draft_uploaded`] with no
+    /// UID, but the floor stays: it is the only record of that copy, so the
+    /// next upload of this version adopts it, a newer version's upload
+    /// deletes it, and a delete or send of the draft leaves it to
+    /// [`Store::draft_upload_leftovers`].
+    pub fn draft_uploaded_copy_unknown(
+        &self,
+        id: DraftId,
+        version: i64,
+        folder: FolderId,
+    ) -> Result<(), StoreError> {
+        self.conn.execute(
+            "UPDATE drafts SET server_folder_id = ?2, server_uid = NULL, attempts = 0, \
+             dirty = CASE WHEN version = ?3 THEN 0 ELSE dirty END WHERE id = ?1",
+            params![id.0, folder.0, version],
+        )?;
+        Ok(())
+    }
+
+    /// Records where a draft whose copy's UID is unknown has that copy
+    /// (#2484, #2514 review): `Some(folder)` when a floor is its record,
+    /// `None` when nothing records it, so the draft counts as never
+    /// uploaded. A draft whose copy's UID is known is left as it is.
+    pub fn draft_copy_uid_unknown(
+        &self,
+        id: DraftId,
+        folder: Option<FolderId>,
+    ) -> Result<(), StoreError> {
+        self.conn.execute(
+            "UPDATE drafts SET server_folder_id = ?2 WHERE id = ?1 AND server_uid IS NULL",
+            params![id.0, folder.map(|f| f.0)],
+        )?;
+        Ok(())
+    }
+
     /// [`Store::draft_uploaded`] for an upload that left copies the server
     /// wouldn't send (#2476 review): in the same transaction, the draft's
     /// floor goes to [`Store::draft_upload_leftovers`] first, as a deleted
     /// draft's does, so the next upload pass still deletes those copies once
     /// it can read them, rather than meet them later as another client's.
+    /// Only with the new copy's UID known: with it unknown, the floor stays
+    /// ([`Store::draft_uploaded_copy_unknown`], #2484), as a leftover could
+    /// match that copy and delete it.
     pub fn draft_uploaded_leaving_leftovers(
         &self,
         id: DraftId,
         version: i64,
         folder: FolderId,
-        uid: Option<u32>,
+        uid: u32,
     ) -> Result<(), StoreError> {
         let tx = self.conn.unchecked_transaction()?;
         Self::leave_upload_leftovers(&tx, id)?;

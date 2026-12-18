@@ -27,12 +27,21 @@ Each function returns rows of { Flag, Ref, Detail }. Detail ends with what to do
 - TUNNEL-DOWN: a cleared android/ PR is waiting on QA (the sweep row's Waiting is 'QA') while QA's emulator
   tunnel has been down for over 10 minutes. $Status is $null when emu.ps1 has no status command (skipped,
   quietly), else @{ Down = <bool>; Since = <datetime or $null> }.
+- SEAT-BLOCKED (#1464): a running seat with a board item In progress (QA: In progress or QA) whose newest session
+  log ends with a tool call that has no result and was last written over 20 minutes ago: it is waiting on a prompt
+  or hung. The log is the newest transcript naming the seat (`"customTitle":"mailbot.<seat>"`); only its age and
+  the last 512 KB are read. A pending Agent/Task call is left out (a sub-agent works while the main file is quiet).
+  A log that can't be found or read gives an `unknown` row, never a guess.
+- MAIN PUSH FAILED (#1464): the newest completed `ci.yml` push run on main did not succeed (failure, timed_out,
+  startup_failure or cancelled); the row has its sha, link and failing job. $null runs: an `unknown` row.
 #>
 
 $AlertFlakyMinutes = 30
 $AlertFindingsMinutes = 45
 $AlertFindingsRedispatchMinutes = 90
 $AlertTunnelMinutes = 10
+# SEAT-BLOCKED (#1464): how long a tool call may sit with no result before the seat is flagged.
+$SeatBlockedMinutes = 20
 # QUEUE BLOCKED (#2128): how long after auto-queue's note a head still not queued gets a row (as UNQUEUED).
 $QueueBlockedMinutes = 10
 # STAGE-WAIT thresholds (#2129), the lead's: a row at the threshold, none a minute under it.
@@ -314,4 +323,121 @@ function Read-FlakyIssueCandidates([scriptblock] $GhCall, [string] $Repo, $Reads
         foreach ($i in $list) { if ($i) { $found[[int]$i.number] = $i } }
     }
     return [pscustomobject]@{ Issues = @($found.Values); Truncated = $truncated }
+}
+
+# MAIN PUSH FAILED (#1464). $Runs: ci.yml's push runs on main (databaseId, status, conclusion, url, createdAt,
+# headSha), or $null when the read failed. $FailedJobs: the newest completed run's failing job names, or $null.
+function Get-MainPushRows($Runs, $FailedJobs) {
+    if ($null -eq $Runs) {
+        return @(New-AlertRow 'MAIN PUSH FAILED' 'main' 'unknown: gh could not list the ci.yml push runs on main (failed or rate-limited); run `gh run list --workflow ci.yml --branch main --event push` by hand.')
+    }
+    $done = @(@($Runs) | Where-Object { $_ -and "$($_.status)" -eq 'completed' } | Sort-Object { [datetime]$_.createdAt } -Descending)
+    if ($done.Count -eq 0 -or "$($done[0].conclusion)" -notin 'failure', 'timed_out', 'startup_failure', 'cancelled') { return @() }
+    $run = $done[0]
+    $sha = "$($run.headSha)"; $short = $sha.Substring(0, [Math]::Min(7, $sha.Length))
+    $jobs = if ($null -eq $FailedJobs) { 'failing job unknown (could not read the run)' } elseif (@($FailedJobs).Count -eq 0) { 'no failing job named' } else { "failing job: $(Format-AlertText (@($FailedJobs) -join ', '))" }
+    return @(New-AlertRow 'MAIN PUSH FAILED' 'main' "the newest ci.yml push run on main ($short, $($run.url)) ended $($run.conclusion); $jobs. Main has no APK or green build for that commit: re-run it or push a fix before QA or the maintainer needs it.")
+}
+
+# SEAT-BLOCKED (#1464). $Tasks: @{ Seat; Item } per running seat with a board item in progress. $Logs: seat ->
+# Read-SeatLogState's answer ($null or a missing seat: unknown). One row per seat.
+function Get-SeatBlockedRows($Tasks, $Logs, [datetime] $At) {
+    $rows = @()
+    foreach ($t in @($Tasks)) {
+        if (-not $t -or -not $t.Seat) { continue }
+        $seat = "$($t.Seat)"
+        $log = if ($Logs -is [hashtable] -and $Logs.ContainsKey($seat)) { $Logs[$seat] } else { $null }
+        if (-not $log -or -not $log.Found) {
+            $rows += New-AlertRow 'SEAT-BLOCKED' "mailbot.$seat" "unknown: no readable session log for $seat (it has $($t.Item) in progress), so a pending prompt can't be seen; look at its window by hand."
+            continue
+        }
+        if ($log.Unreadable) {
+            $rows += New-AlertRow 'SEAT-BLOCKED' "mailbot.$seat" "unknown: the end of $seat's session log couldn't be read (it has $($t.Item) in progress); look at its window by hand."
+            continue
+        }
+        # Pending: the tool calls with no result, comma-separated (a parallel batch has several); Agent and Task
+        # calls alone are left out, but a sibling call in the same batch still counts.
+        $tool = (@("$($log.Pending)" -split ',' | Where-Object { $_ -and $_ -notin 'Agent', 'Task' }) -join ', ')
+        if (-not $tool) { continue }
+        $mins = ($At - ([datetime]$log.Modified).ToUniversalTime()).TotalMinutes
+        if ($mins -le $SeatBlockedMinutes) { continue }
+        $rows += New-AlertRow 'SEAT-BLOCKED' "mailbot.$seat" "its newest session log ends with a $(Format-AlertText $tool 40) call with no result for $([int][Math]::Floor($mins)) min while $($t.Item) is in progress: it is probably waiting on a prompt or hung. Look at its window and answer it, or dev_wake it; restart per docs/fleet.md if it is stuck."
+    }
+    return $rows
+}
+
+# The seats that have a board item In progress (qa: also QA) among $Running, from the board (project write,
+# never comment text): @{ Seat; Item }, one per seat (the lowest item number, with the others counted).
+function Get-InProgressSeatTasks($Data, [string[]] $Running) {
+    $by = @{}
+    foreach ($it in @($Data.data.organization.projectV2.items.nodes | Where-Object { $_ -and $_.content.state -eq 'OPEN' })) {
+        $seat = Get-BoardField $it 'Seat'
+        $status = Get-BoardField $it 'Status'
+        if (-not $seat -or $seat -notin $Running) { continue }
+        $working = if ($seat -eq 'qa') { $status -in 'In progress', 'QA' } else { $status -eq 'In progress' }
+        if ($working) { if (-not $by.ContainsKey($seat)) { $by[$seat] = @() }; $by[$seat] += [int]$it.content.number }
+    }
+    return @($by.Keys | Sort-Object | ForEach-Object {
+            $n = @($by[$_] | Sort-Object)
+            [pscustomobject]@{ Seat = $_; Item = "#$($n[0])$(if ($n.Count -gt 1) { " (+$($n.Count - 1) more)" })" }
+        })
+}
+
+# One seat's newest session log, read cheaply (#1464): @{ Found; Modified (UTC); Pending; Unreadable }. Pending is the
+# names of the tool calls with no result, comma-separated (a parallel batch has several), else ''. $Root holds the
+# project folders (~/.claude/projects). The log is the newest *.jsonl, in a folder named like mailcrane, whose first
+# 40 lines hold `"customTitle":"mailbot.<seat>"` (as seat-memory.ps1 finds it). Only the last 512 KB is read; the
+# file's end is bookkeeping lines (last-prompt, titles), so the last conversation line is the newest `assistant` or
+# `user` record that isn't a sub-agent's (isSidechain). A log that can't be opened or parsed is Unreadable and is
+# never skipped for an older one. Opened shared: the seat's own process holds it.
+function Read-SeatLogState([string] $Root, [string] $Seat) {
+    $none = [pscustomobject]@{ Found = $false; Modified = $null; Pending = ''; Unreadable = $false }
+    if (-not $Root -or -not (Test-Path -LiteralPath $Root)) { return $none }
+    $needle = '"customTitle":"mailbot.' + $Seat + '"'
+    $files = @(Get-ChildItem -LiteralPath $Root -Directory -Filter '*mailcrane*' -ErrorAction SilentlyContinue | ForEach-Object {
+            Get-ChildItem -LiteralPath $_.FullName -Filter '*.jsonl' -File -ErrorAction SilentlyContinue } | Sort-Object LastWriteTimeUtc -Descending)
+    foreach ($f in $files) {
+        try {
+            $stream = [IO.File]::Open($f.FullName, 'Open', 'Read', 'ReadWrite')
+            try {
+                $named = $false
+                $reader = New-Object IO.StreamReader($stream, [Text.Encoding]::UTF8, $false, 4096, $true)
+                for ($i = 0; $i -lt 40 -and -not $reader.EndOfStream; $i++) { if ($reader.ReadLine().Contains($needle)) { $named = $true; break } }
+                if (-not $named) { continue }
+                $take = [int][Math]::Min($stream.Length, 512KB)
+                $null = $stream.Seek(-$take, 'End')
+                $buf = New-Object byte[] $take
+                $got = $stream.Read($buf, 0, $take)
+                $text = [Text.Encoding]::UTF8.GetString($buf, 0, $got)
+                $cut = $take -lt $stream.Length
+            } finally { $stream.Dispose() }
+            $lines = @($text.Split("`n"))
+            if ($cut -and $lines.Count -gt 0) { $lines = @($lines | Select-Object -Skip 1) }   # the first line is cut off
+            # A case-sensitive parser (ConvertFrom-Json in 5.1 throws on keys that differ only in case); the top-level
+            # type is read from the parsed record, since nested "type" keys (progress records) match a text search.
+            Add-Type -AssemblyName System.Web.Extensions
+            $parser = New-Object System.Web.Script.Serialization.JavaScriptSerializer
+            $parser.MaxJsonLength = [int]::MaxValue
+            $parser.RecursionLimit = 1000
+            # Walk back from the end: the newest conversation record decides. A parallel batch is one assistant record per
+            # call, with the results after the last call, so collect every tool call back to the newest user record.
+            $tools = @()
+            $found = $false
+            for ($i = $lines.Count - 1; $i -ge 0; $i--) {
+                $line = $lines[$i].Trim()
+                if (-not ($line.StartsWith('{') -and ($line -match '"type":"(assistant|user)"'))) { continue }
+                try { $rec = $parser.DeserializeObject($line) } catch { return [pscustomobject]@{ Found = $true; Modified = $f.LastWriteTimeUtc; Pending = ''; Unreadable = $true } }   # never fall back to an older line
+                if ($rec -isnot [System.Collections.IDictionary] -or "$($rec['type'])" -notin 'assistant', 'user' -or $rec['isSidechain'] -eq $true) { continue }
+                $found = $true
+                if ("$($rec['type'])" -eq 'user') { break }
+                $msg = $rec['message']
+                if ($msg -is [System.Collections.IDictionary] -and $msg['content'] -is [System.Collections.IEnumerable] -and $msg['content'] -isnot [string]) {
+                    foreach ($c in @($msg['content'])) { if ($c -is [System.Collections.IDictionary] -and "$($c['type'])" -eq 'tool_use') { $tools += "$($c['name'])" } }
+                }
+            }
+            if (-not $found) { return [pscustomobject]@{ Found = $true; Modified = $f.LastWriteTimeUtc; Pending = ''; Unreadable = $true } }
+            return [pscustomobject]@{ Found = $true; Modified = $f.LastWriteTimeUtc; Pending = ($tools -join ','); Unreadable = $false }
+        } catch { return [pscustomobject]@{ Found = $true; Modified = $null; Pending = ''; Unreadable = $true } }   # unreadable: never fall back to an older log
+    }
+    return $none
 }

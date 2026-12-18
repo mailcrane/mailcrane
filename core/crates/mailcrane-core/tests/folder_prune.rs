@@ -366,6 +366,9 @@ fn a_folder_whose_name_is_too_long_to_list_is_kept() {
     .expect("save");
     assert!(saved.removed.is_empty(), "nothing removed");
     assert_eq!(id_of(&store, account, &long), Some(kept));
+    // #2480: a long name can still be sent, so it isn't marked like one
+    // holding a NUL.
+    assert!(details(&store, kept).selectable, "still selectable");
 }
 
 #[test]
@@ -429,4 +432,151 @@ fn ten_thousand_gone_folders_sharing_a_role_are_matched_quickly() {
         .iter()
         .all(|n| n == "INBOX" || n.starts_with("New")));
     assert!(took < Duration::from_secs(20), "{took:?}");
+}
+
+fn details(store: &Store, id: FolderId) -> mailcrane_store::NewFolder {
+    store.get_folder(id).expect("get").expect("kept").details
+}
+
+/// A folder stored under `name` as a sync before #2476 did, with sync
+/// state, a role, no subscription and one message, so a test can check
+/// that marking it changes nothing else.
+fn stored_before_2476(store: &Store, account: AccountId, name: &str) -> FolderId {
+    let id = store
+        .upsert_folder(&mailcrane_store::NewFolder {
+            account_id: account,
+            remote_name: name.to_owned(),
+            display_name: format!("shown {}", name.replace('\0', "?")),
+            delimiter: Some("/".into()),
+            role: Some(mailcrane_store::FolderRole::Archive),
+            uidvalidity: Some(7),
+            uidnext: Some(9),
+            highestmodseq: Some(42),
+            is_subscribed: false,
+            selectable: true,
+            virtual_role: None,
+        })
+        .expect("folder");
+    store
+        .upsert_message_header(&mailcrane_store::NewMessageHeader {
+            folder_id: id,
+            uid: 3,
+            message_id_header: Some("<3@example.net>".into()),
+            in_reply_to: None,
+            references_json: "[]".into(),
+            thread_id: None,
+            subject: "Kept".into(),
+            from_name: None,
+            from_addr: Some("a@example.net".into()),
+            to_json: "[]".into(),
+            cc_json: "[]".into(),
+            date: 1_790_000_000,
+            internal_date: 1_790_000_000,
+            size: 40,
+            flags: mailcrane_store::Flags::default(),
+            keywords_json: "[]".into(),
+            has_attachments: false,
+            snippet: String::new(),
+            attachment_names: None,
+        })
+        .expect("header");
+    id
+}
+
+/// Names holding a NUL, as a server could list them before #2476: in the
+/// middle, alone, at either end, after a delimiter, and under a NUL parent.
+const NUL_NAMES: [&str; 7] = ["a\0b", "a\0c", "\0", "\0x", "x\0", "INBOX/\0x", "a\0b/kid"];
+
+#[test]
+fn a_stored_folder_whose_name_holds_a_nul_is_kept_but_not_selectable() {
+    // #2480: `list_folders` skips a name holding a NUL (#2476), which can
+    // never be sent, so a folder stored under one before is kept with its
+    // messages but can't be selected: a sync passes over it as over a
+    // `\Noselect` folder instead of failing on every pass.
+    let store = Store::open_in_memory().expect("store");
+    let account = account(&store);
+    let first = save_folder_list(
+        &store,
+        account,
+        &list(vec![listed("INBOX", None), listed("Notes", None)], &[]),
+    )
+    .expect("save");
+    let marked: Vec<(FolderId, mailcrane_store::NewFolder)> = NUL_NAMES
+        .iter()
+        .map(|name| {
+            let id = stored_before_2476(&store, account, name);
+            (id, details(&store, id))
+        })
+        .collect();
+    let answer = list(
+        vec![listed("INBOX", None), listed("Notes", None)],
+        &NUL_NAMES,
+    );
+    for pass in 0..2 {
+        let saved = save_folder_list(&store, account, &answer).expect("save");
+        assert!(saved.removed.is_empty(), "pass {pass}: nothing removed");
+        // Only the listed folders, in order: callers zip them with the list.
+        assert_eq!(saved.ids, first.ids, "pass {pass}");
+        // Reported as changed once, when marked; not again.
+        let mut reported = saved.marked.clone();
+        reported.sort_by_key(|id| id.0);
+        let mut expected: Vec<FolderId> = marked.iter().map(|(id, _)| *id).collect();
+        expected.sort_by_key(|id| id.0);
+        if pass > 0 {
+            expected.clear();
+        }
+        assert_eq!(reported, expected, "pass {pass}");
+        for (id, before) in &marked {
+            let after = details(&store, *id);
+            assert!(!after.selectable, "pass {pass}: {:?}", before.remote_name);
+            assert_eq!(
+                mailcrane_store::NewFolder {
+                    selectable: true,
+                    ..after
+                },
+                *before,
+                "pass {pass}: nothing else changed"
+            );
+            assert_eq!(store.list_uids(*id).expect("uids"), [3], "pass {pass}");
+        }
+        for name in ["INBOX", "Notes"] {
+            let id = id_of(&store, account, name).expect("listed");
+            assert!(details(&store, id).selectable, "pass {pass}: {name}");
+        }
+    }
+}
+
+#[test]
+fn a_nul_named_folder_the_server_no_longer_lists_is_removed() {
+    // #2480: the mark is for a folder the server still lists. One it no
+    // longer lists at all, not even as a skipped name, is gone like any
+    // other, not kept forever.
+    let store = Store::open_in_memory().expect("store");
+    let account = account(&store);
+    save_folder_list(&store, account, &list(vec![listed("INBOX", None)], &[])).expect("save");
+    let gone = stored_before_2476(&store, account, "a\0b");
+    let kept = stored_before_2476(&store, account, "a\0c");
+    let saved = save_folder_list(
+        &store,
+        account,
+        &list(vec![listed("INBOX", None)], &["a\0c"]),
+    )
+    .expect("save");
+    assert_eq!(saved.removed, vec![gone]);
+    assert_eq!(id_of(&store, account, "a\0b"), None);
+    assert!(!details(&store, kept).selectable);
+}
+
+#[test]
+fn an_empty_list_marks_no_nul_named_folder() {
+    // #2480: an empty answer proves nothing (#323), so it neither removes
+    // nor marks, whatever it says it skipped.
+    let store = Store::open_in_memory().expect("store");
+    let account = account(&store);
+    save_folder_list(&store, account, &list(vec![listed("INBOX", None)], &[])).expect("save");
+    let id = stored_before_2476(&store, account, "a\0b");
+    let saved = save_folder_list(&store, account, &list(Vec::new(), &["a\0b"])).expect("save");
+    assert!(saved.removed.is_empty());
+    assert!(saved.ids.is_empty());
+    assert!(details(&store, id).selectable);
 }

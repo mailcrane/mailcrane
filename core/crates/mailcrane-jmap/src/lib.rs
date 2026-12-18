@@ -20,6 +20,14 @@ mod org;
 // The bundled Public Suffix List, shared the same way (#1678).
 #[path = "../../mailcrane-mime/src/psl.rs"]
 mod psl;
+// The invisible-character list, shared the same way (#2486).
+#[path = "../../mailcrane-mime/src/invisible.rs"]
+mod invisible;
+// The rule for which joiners and selectors a word or an emoji needs, shared
+// the same way (#2486 self-review); only part of it is used here.
+#[allow(dead_code)]
+#[path = "../../mailcrane-mime/src/joiner.rs"]
+mod joiner;
 pub mod push;
 pub mod request;
 pub mod session;

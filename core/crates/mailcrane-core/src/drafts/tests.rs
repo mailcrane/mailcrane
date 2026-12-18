@@ -2013,6 +2013,479 @@ fn an_smime_draft_copy_needs_the_smime_keys_and_another_clients_keeps_its_cms_at
     assert!(fields.attachments.iter().all(|a| !a.bytes.is_empty()));
 }
 
+/// A server without UIDPLUS on `imap`'s mailbox whose search for the copy
+/// just appended gets no answer (#2484), after every APPEND.
+async fn losing_the_new_uid(imap: &FakeImap) -> FakeImap {
+    FakeImap::builder()
+        .mailbox(imap.mailbox().clone())
+        .user(USER, PASSWORD)
+        .special_use("Drafts", "\\Drafts")
+        .quirk(Quirk::NoUidplus)
+        .fault(Fault::SearchWithoutAnswerAfterAppend {
+            text: "Message-ID".into(),
+            times: usize::MAX,
+        })
+        .start()
+        .await
+        .expect("starts")
+}
+
+/// Uploads through [`losing_the_new_uid`]: the copy is stored, its UID
+/// unknown. The draft is recorded as uploaded with the floor kept (#2484).
+async fn upload_losing_the_new_uid(
+    imap: &FakeImap,
+    store: &Store,
+    account: AccountId,
+    id: DraftId,
+    now: i64,
+) {
+    let lost = losing_the_new_uid(imap).await;
+    let report = upload(&lost, store, account, now).await;
+    assert_eq!((report.uploaded, report.remaining), (1, 0), "stored");
+    let draft = store.get_draft(id).expect("read").expect("kept");
+    assert_eq!(draft.server_uid, None, "its UID unknown");
+    assert!(draft.server_folder_id.is_some());
+    assert!(!draft.dirty);
+    assert!(
+        store.draft_upload_floor(id).expect("read").is_some(),
+        "the floor is the copy's record"
+    );
+}
+
+/// Same version uploaded again (path 1): the copy whose UID was unknown is
+/// adopted, not appended again; a Drafts sync meanwhile doesn't take it as
+/// another client's draft (path 8).
+#[tokio::test]
+async fn a_copy_whose_uid_was_unknown_is_adopted_by_the_next_upload() {
+    let imap = fake(&[Quirk::NoUidplus], true).await;
+    let dir = tempfile::tempdir().expect("dir");
+    let path = dir.path().join("u.db");
+    let store = Store::open(&path).expect("store");
+    let account = setup(&imap, &store).await;
+    let id = save_draft(&store, account, None, &fields("Only version"), NOW).expect("saved");
+    upload_losing_the_new_uid(&imap, &store, account, id, NOW).await;
+    assert_eq!(live_drafts(&imap).await.len(), 1);
+
+    let drafts_id = drafts_folder(&store, account)
+        .expect("read")
+        .expect("has drafts");
+    let mut session = connect(&imap).await;
+    {
+        let listener = Events::default();
+        let mut syncer = FolderSyncer::new(
+            &store,
+            &mut session,
+            &listener,
+            account,
+            SyncConfig::default(),
+        );
+        syncer.sync_folder(drafts_id).await.expect("sync");
+    }
+    session.logout().await;
+    assert_eq!(store.list_drafts(account).expect("list").len(), 1);
+
+    // Retried with the version unchanged, as after a failed record.
+    rusqlite::Connection::open(&path)
+        .expect("open")
+        .execute_batch("UPDATE drafts SET dirty = 1, next_attempt_at = 0;")
+        .expect("dirty again");
+    let retry = fake_sharing(&imap, &[Quirk::NoUidplus]).await;
+    let report = upload(&retry, &store, account, LATER).await;
+    assert_eq!((report.uploaded, report.conflicts), (1, 0));
+    let received = retry.received_commands().await;
+    assert!(!received.iter().any(|c| c == "APPEND"), "{received:?}");
+    let live = live_drafts(&imap).await;
+    assert_eq!(live.len(), 1, "{live:?}");
+    let draft = store.get_draft(id).expect("read").expect("kept");
+    assert_eq!(draft.server_uid, Some(live[0].0));
+    assert_eq!(store.draft_upload_floor(id).expect("read"), None);
+    assert_eq!(store.list_drafts(account).expect("list").len(), 1);
+}
+
+/// An edit after an upload whose UID was unknown (path 2): the old copy goes,
+/// the new one is the draft's.
+#[tokio::test]
+async fn an_edit_replaces_a_copy_whose_uid_was_unknown() {
+    let imap = fake(&[Quirk::NoUidplus], true).await;
+    let store = Store::open_in_memory().expect("store");
+    let account = setup(&imap, &store).await;
+    let id = save_draft(&store, account, None, &fields("Version one"), NOW).expect("saved");
+    upload_losing_the_new_uid(&imap, &store, account, id, NOW).await;
+    save_draft(&store, account, Some(id), &fields("Version two"), NOW + 1).expect("saved");
+
+    let report = upload(&imap, &store, account, LATER).await;
+    assert_eq!((report.uploaded, report.conflicts), (1, 0));
+    let live = live_drafts(&imap).await;
+    assert_eq!(live.len(), 1, "{live:?}");
+    assert!(live[0].1.contains("Version two"));
+    let draft = store.get_draft(id).expect("read").expect("kept");
+    assert_eq!(draft.server_uid, Some(live[0].0));
+    assert_eq!(store.draft_upload_floor(id).expect("read"), None);
+}
+
+/// Deleted, or moved to another account, after an upload whose UID was
+/// unknown (paths 3 and 5): the floor goes to the leftovers and the copy
+/// goes at the next pass, not orphaned.
+#[tokio::test]
+async fn a_draft_gone_after_its_uid_was_unknown_leaves_no_copy() {
+    for moved in [false, true] {
+        let imap = fake(&[Quirk::NoUidplus], true).await;
+        let store = Store::open_in_memory().expect("store");
+        let account = setup(&imap, &store).await;
+        let id = save_draft(&store, account, None, &fields("Version one"), NOW).expect("saved");
+        upload_losing_the_new_uid(&imap, &store, account, id, NOW).await;
+        if moved {
+            let other = store
+                .insert_account(&NewAccount {
+                    display_name: "Carol".into(),
+                    email: "carol@example.org".into(),
+                    imap_host: "localhost".into(),
+                    imap_port: 993,
+                    imap_security: Security::Tls,
+                    smtp_host: "localhost".into(),
+                    smtp_port: 587,
+                    smtp_security: Security::Starttls,
+                    username: "carol@example.org".into(),
+                })
+                .expect("second account");
+            save_draft(&store, other, Some(id), &fields("Moved"), NOW + 1).expect("moved");
+        } else {
+            delete_draft(&store, id, NOW + 1).expect("deleted");
+        }
+        assert_eq!(
+            store.draft_upload_leftovers(account).expect("read").len(),
+            1,
+            "moved {moved}"
+        );
+
+        replay_and_upload(&imap, &store, account, LATER).await;
+        let live = live_drafts(&imap).await;
+        assert!(live.is_empty(), "moved {moved}: {live:?}");
+        assert!(store
+            .draft_upload_leftovers(account)
+            .expect("read")
+            .is_empty());
+    }
+}
+
+/// Sent after an upload whose UID was unknown, with the send undone or not
+/// (path 4): sent, the copy goes; undone, the draft ends with one copy.
+#[tokio::test]
+async fn a_send_after_an_unknown_uid_leaves_no_stray_copy() {
+    for undone in [false, true] {
+        let imap = fake(&[Quirk::NoUidplus], true).await;
+        let store = Store::open_in_memory().expect("store");
+        let account = setup(&imap, &store).await;
+        let typed = DraftFields {
+            to: vec!["Bob <bob@example.net>".into()],
+            ..fields("Sent")
+        };
+        let id = save_draft(&store, account, None, &typed, NOW).expect("saved");
+        upload_losing_the_new_uid(&imap, &store, account, id, NOW).await;
+        let compose = compose_of_fields(account, typed);
+        let queued =
+            crate::outbox::enqueue_from_draft(&store, &compose, Some(id), NOW + 10, NOW + 2)
+                .expect("queued");
+        delete_draft(&store, id, NOW + 2).expect("deleted");
+        if undone {
+            crate::outbox::undo_send(&store, queued, NOW + 3)
+                .expect("undo")
+                .expect("in time");
+        }
+
+        let retry = fake_sharing(&imap, &[Quirk::NoUidplus]).await;
+        let report = replay_and_upload(&retry, &store, account, LATER).await;
+        assert_eq!(report.conflicts, 0, "undone {undone}");
+        let live = live_drafts(&imap).await;
+        let drafts = store.list_drafts(account).expect("list");
+        if undone {
+            assert_eq!(live.len(), 1, "{live:?}");
+            assert_eq!(drafts.len(), 1);
+            assert_eq!(drafts[0].server_uid, Some(live[0].0));
+        } else {
+            assert!(live.is_empty(), "{live:?}");
+            assert!(drafts.is_empty());
+        }
+    }
+}
+
+/// Another client's copy with the draft's Message-ID, beside our copy whose
+/// UID was unknown (path 6): kept and imported as a conflict, never
+/// flagged; ours goes with the edit.
+#[tokio::test]
+async fn another_clients_copy_beside_an_unknown_uid_stays_a_conflict() {
+    let imap = fake(&[Quirk::NoUidplus], true).await;
+    let store = Store::open_in_memory().expect("store");
+    let account = setup(&imap, &store).await;
+    let id = save_draft(&store, account, None, &fields("Version one"), NOW).expect("saved");
+    upload_losing_the_new_uid(&imap, &store, account, id, NOW).await;
+    append_theirs(&imap, &store, id).await;
+    save_draft(&store, account, Some(id), &fields("Version two"), NOW + 1).expect("saved");
+
+    let report = upload(&imap, &store, account, LATER).await;
+    assert_eq!((report.uploaded, report.conflicts), (1, 1));
+    let all = imap.mailbox().messages("Drafts").await;
+    let theirs: Vec<_> = all
+        .iter()
+        .filter(|m| String::from_utf8_lossy(&m.raw).contains("Theirs"))
+        .collect();
+    assert_eq!(theirs.len(), 1, "not expunged");
+    assert!(
+        !theirs[0].flags.iter().any(|f| f == "\\Deleted"),
+        "not flagged"
+    );
+    let live = live_drafts(&imap).await;
+    assert_eq!(live.len(), 2, "{live:?}");
+    assert!(
+        !live.iter().any(|(_, t)| t.contains("Version one")),
+        "ours went"
+    );
+    let drafts = store.list_drafts(account).expect("list");
+    assert_eq!(drafts.iter().filter(|d| d.is_conflict).count(), 1);
+}
+
+/// The folder renumbered after an upload whose UID was unknown (path 7):
+/// the floor is void, so no copy can be told to be ours and none is
+/// deleted; the old copy is kept as a conflict draft, as the spec says.
+#[tokio::test]
+async fn a_renumbered_folder_deletes_no_copy_whose_uid_was_unknown() {
+    let imap = fake(&[Quirk::NoUidplus], true).await;
+    let store = Store::open_in_memory().expect("store");
+    let account = setup(&imap, &store).await;
+    let id = save_draft(&store, account, None, &fields("Version one"), NOW).expect("saved");
+    upload_losing_the_new_uid(&imap, &store, account, id, NOW).await;
+    imap.mailbox().set_uidvalidity(7);
+    save_draft(&store, account, Some(id), &fields("Version two"), NOW + 1).expect("saved");
+
+    let report = upload(&imap, &store, account, LATER).await;
+    assert_eq!((report.uploaded, report.conflicts), (1, 1));
+    let live = live_drafts(&imap).await;
+    assert_eq!(live.len(), 2, "nothing deleted: {live:?}");
+    assert_eq!(store.list_drafts(account).expect("list").len(), 2);
+}
+
+/// A row from before #2484 (copy's UID unknown, no floor at all) is
+/// handled as before: its old copy is replaced, not made a conflict.
+#[tokio::test]
+async fn an_unknown_uid_from_an_older_build_is_replaced() {
+    let imap = fake(&[Quirk::NoUidplus], true).await;
+    let store = Store::open_in_memory().expect("store");
+    let account = setup(&imap, &store).await;
+    let id = save_draft(&store, account, None, &fields("Version one"), NOW).expect("saved");
+    upload_losing_the_new_uid(&imap, &store, account, id, NOW).await;
+    let folder = store
+        .get_draft(id)
+        .expect("read")
+        .expect("kept")
+        .server_folder_id;
+    let folder = folder.expect("uploaded");
+    store
+        .draft_uploaded(id, 1, folder, None)
+        .expect("as an older build wrote it");
+    assert_eq!(store.draft_upload_floor(id).expect("read"), None);
+    save_draft(&store, account, Some(id), &fields("Version two"), NOW + 1).expect("saved");
+
+    let report = upload(&imap, &store, account, LATER).await;
+    assert_eq!((report.uploaded, report.conflicts), (1, 0));
+    let live = live_drafts(&imap).await;
+    assert_eq!(live.len(), 1, "{live:?}");
+    assert!(live[0].1.contains("Version two"));
+}
+
+/// A row from before #2484 whose next upload is interrupted (#2514 review):
+/// the APPEND's lost OK leaves a floor, which is not the old copy's record,
+/// so that copy still goes as before rather than come back as a conflict.
+#[tokio::test]
+async fn an_older_build_row_with_an_interrupted_append_still_replaces_its_copy() {
+    let imap = fake(&[Quirk::NoUidplus], true).await;
+    let store = Store::open_in_memory().expect("store");
+    let account = setup(&imap, &store).await;
+    let id = save_draft(&store, account, None, &fields("Version one"), NOW).expect("saved");
+    upload_losing_the_new_uid(&imap, &store, account, id, NOW).await;
+    let folder = store
+        .get_draft(id)
+        .expect("read")
+        .expect("kept")
+        .server_folder_id
+        .expect("uploaded");
+    store
+        .draft_uploaded(id, 1, folder, None)
+        .expect("as an older build wrote it");
+    save_draft(&store, account, Some(id), &fields("Version two"), NOW + 1).expect("saved");
+    upload_losing_the_append_ok(&imap, &store, account, NOW + 1).await;
+    assert_eq!(live_drafts(&imap).await.len(), 2, "both versions stored");
+
+    let retry = fake_sharing(&imap, &[Quirk::NoUidplus]).await;
+    let report = upload(&retry, &store, account, LATER).await;
+    assert_eq!((report.uploaded, report.conflicts), (1, 0));
+    let live = live_drafts(&imap).await;
+    assert_eq!(live.len(), 1, "{live:?}");
+    assert!(live[0].1.contains("Version two"));
+    assert_eq!(store.list_drafts(account).expect("list").len(), 1);
+}
+
+/// A send undone after an upload whose UID was unknown, with another
+/// client's copy of the draft saved meanwhile (#2514 review): that copy is
+/// kept as a conflict, never expunged; ours is replaced.
+#[tokio::test]
+async fn an_undone_send_keeps_another_clients_copy_as_a_conflict() {
+    let imap = fake(&[Quirk::NoUidplus], true).await;
+    let store = Store::open_in_memory().expect("store");
+    let account = setup(&imap, &store).await;
+    let typed = DraftFields {
+        to: vec!["Bob <bob@example.net>".into()],
+        ..fields("Sent")
+    };
+    let id = save_draft(&store, account, None, &typed, NOW).expect("saved");
+    upload_losing_the_new_uid(&imap, &store, account, id, NOW).await;
+    append_theirs(&imap, &store, id).await;
+    let compose = compose_of_fields(account, typed);
+    let queued = crate::outbox::enqueue_from_draft(&store, &compose, Some(id), NOW + 10, NOW + 2)
+        .expect("queued");
+    delete_draft(&store, id, NOW + 2).expect("deleted");
+    crate::outbox::undo_send(&store, queued, NOW + 3)
+        .expect("undo")
+        .expect("in time");
+
+    let retry = fake_sharing(&imap, &[Quirk::NoUidplus]).await;
+    let report = replay_and_upload(&retry, &store, account, LATER).await;
+    assert_eq!(report.conflicts, 1);
+    let live = live_drafts(&imap).await;
+    assert_eq!(live.len(), 2, "{live:?}");
+    assert_eq!(
+        live.iter().filter(|(_, t)| t.contains("Theirs")).count(),
+        1,
+        "not expunged"
+    );
+    let drafts = store.list_drafts(account).expect("list");
+    assert_eq!(drafts.len(), 2);
+    assert_eq!(drafts.iter().filter(|d| d.is_conflict).count(), 1);
+}
+
+/// A SELECT with no UIDVALIDITY after an upload whose UID was unknown
+/// (#2514 review): not a renumbered folder, so the upload waits with the
+/// copy's record kept, and goes once UIDVALIDITY is back, replacing it.
+#[tokio::test]
+async fn no_uidvalidity_after_an_unknown_uid_waits() {
+    let imap = fake(&[Quirk::NoUidplus], true).await;
+    let store = Store::open_in_memory().expect("store");
+    let account = setup(&imap, &store).await;
+    let id = save_draft(&store, account, None, &fields("Version one"), NOW).expect("saved");
+    upload_losing_the_new_uid(&imap, &store, account, id, NOW).await;
+    let valid = imap.mailbox().uidvalidity();
+    imap.mailbox().set_uidvalidity(0);
+    save_draft(&store, account, Some(id), &fields("Version two"), NOW + 1).expect("saved");
+
+    let report = upload(&imap, &store, account, LATER).await;
+    assert_eq!(
+        (report.uploaded, report.conflicts, report.remaining),
+        (0, 0, 1)
+    );
+    assert_eq!(live_drafts(&imap).await.len(), 1, "nothing appended");
+    assert!(
+        store.draft_upload_floor(id).expect("read").is_some(),
+        "kept"
+    );
+    assert_eq!(store.list_drafts(account).expect("list").len(), 1);
+
+    imap.mailbox().set_uidvalidity(valid);
+    let report = upload(&imap, &store, account, LATER * 2).await;
+    assert_eq!((report.uploaded, report.conflicts), (1, 0));
+    let live = live_drafts(&imap).await;
+    assert_eq!(live.len(), 1, "{live:?}");
+    assert!(live[0].1.contains("Version two"));
+}
+
+/// No UIDVALIDITY, so no floor can be written: the upload finishes as
+/// before #2484 (clean, its copy's UID unknown), and the next edit
+/// replaces that copy.
+#[tokio::test]
+async fn an_unknown_uid_with_no_floor_finishes_as_before() {
+    let imap = fake(&[Quirk::NoUidplus], true).await;
+    imap.mailbox().set_uidvalidity(0);
+    let store = Store::open_in_memory().expect("store");
+    let account = setup(&imap, &store).await;
+    let id = save_draft(&store, account, None, &fields("Version one"), NOW).expect("saved");
+    let lost = losing_the_new_uid(&imap).await;
+    let report = upload(&lost, &store, account, NOW).await;
+    assert_eq!((report.uploaded, report.remaining), (1, 0));
+    assert_eq!(live_drafts(&imap).await.len(), 1, "stored");
+    let draft = store.get_draft(id).expect("read").expect("kept");
+    assert!(!draft.dirty, "not appended again on every pass");
+    assert_eq!(draft.server_uid, None);
+    assert_eq!(store.draft_upload_floor(id).expect("read"), None);
+
+    save_draft(&store, account, Some(id), &fields("Version two"), NOW + 1).expect("saved");
+    let report = upload(&imap, &store, account, LATER).await;
+    assert_eq!((report.uploaded, report.conflicts), (1, 0));
+    let live = live_drafts(&imap).await;
+    assert_eq!(live.len(), 1, "{live:?}");
+    assert!(live[0].1.contains("Version two"));
+    let draft = store.get_draft(id).expect("read").expect("kept");
+    assert_eq!(draft.server_uid, Some(live[0].0));
+}
+
+/// An upload with a leftover the server wouldn't send and its new copy's
+/// UID unknown: the kept floor covers both, so a delete still takes both.
+#[tokio::test]
+async fn an_unread_leftover_and_an_unknown_uid_both_go_with_the_draft() {
+    let imap = fake(&[Quirk::NoUidplus], true).await;
+    let store = Store::open_in_memory().expect("store");
+    let account = setup(&imap, &store).await;
+    let id = save_draft(&store, account, None, &fields("Only version"), NOW).expect("saved");
+    upload_losing_the_append_ok(&imap, &store, account, NOW).await;
+    let leftover = live_drafts(&imap)
+        .await
+        .iter()
+        .map(|(uid, _)| *uid)
+        .max()
+        .expect("the lost APPEND's copy");
+    imap.mailbox().set_nil_body("Drafts", leftover, true).await;
+
+    upload_losing_the_new_uid(&imap, &store, account, id, LATER).await;
+    let live = live_drafts(&imap).await;
+    assert_eq!(live.len(), 2, "the unread one is not deleted: {live:?}");
+
+    imap.mailbox().set_nil_body("Drafts", leftover, false).await;
+    delete_draft(&store, id, LATER + 1).expect("deleted");
+    replay_and_upload(&imap, &store, account, LATER * 2).await;
+    let live = live_drafts(&imap).await;
+    assert!(live.is_empty(), "{live:?}");
+}
+
+/// Twenty edits, each upload's new UID unknown (path 11): the floor keeps at
+/// most 16 hashes and the server at most one live copy each round.
+#[tokio::test]
+async fn many_unknown_uids_keep_the_floor_bounded_and_one_copy() {
+    let imap = fake(&[Quirk::NoUidplus], true).await;
+    let store = Store::open_in_memory().expect("store");
+    let account = setup(&imap, &store).await;
+    let id = save_draft(&store, account, None, &fields("Start"), NOW).expect("saved");
+    for round in 0..20i64 {
+        let now = NOW + round * 1000;
+        let body = format!("Version {round}.");
+        save_draft(&store, account, Some(id), &fields(&body), now).expect("saved");
+        upload_losing_the_new_uid(&imap, &store, account, id, now).await;
+        let floor = store.draft_upload_floor(id).expect("read").expect("kept");
+        assert!(
+            floor.hashes.len() <= 16,
+            "round {round}: {}",
+            floor.hashes.len()
+        );
+        let live = live_drafts(&imap).await;
+        assert_eq!(live.len(), 1, "round {round}: {live:?}");
+        assert!(live[0].1.contains(&body), "round {round}");
+    }
+    save_draft(&store, account, Some(id), &fields("Final"), LATER).expect("saved");
+    let report = upload(&imap, &store, account, LATER).await;
+    assert_eq!((report.uploaded, report.conflicts), (1, 0));
+    let live = live_drafts(&imap).await;
+    assert_eq!(live.len(), 1, "{live:?}");
+    let draft = store.get_draft(id).expect("read").expect("kept");
+    assert_eq!(draft.server_uid, Some(live[0].0));
+    assert_eq!(store.draft_upload_floor(id).expect("read"), None);
+}
+
 /// A deleted draft whose lost APPEND left one copy on the server: its
 /// leftover is in the store, its copy's UID returned (#2478).
 async fn leftover_of_a_deleted_draft(imap: &FakeImap, store: &Store, account: AccountId) -> u32 {

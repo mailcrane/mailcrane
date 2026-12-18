@@ -11,7 +11,10 @@ import androidx.compose.ui.platform.LocalClipboard
 import androidx.compose.ui.test.junit4.createComposeRule
 import androidx.test.core.app.ApplicationProvider
 import app.mailcrane.R
+import app.mailcrane.core.AccountSummary
+import app.mailcrane.core.IdentitySummary
 import app.mailcrane.core.MessageAddress
+import app.mailcrane.ui.compose.fromChoicesOf
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
@@ -250,12 +253,70 @@ class BidiTest {
     }
 
     /**
-     * #2288 review: the account's own name follows the core's `name_is_blank` (white space and bidi controls only),
-     * so the account's page and the From picker show a name of ZWSP as it goes out in From, not as "Not set".
+     * #2288 review, #2502: the account's own name follows the core's `name_is_blank` (white space, bidi controls and
+     * `mailcrane_mime::is_invisible`), so the account's page and the From picker show a name of only hidden characters
+     * as From carries it: the address alone. The code points are written from Unicode's Default_Ignorable_Code_Point
+     * list and the Cf category, the same table as the core's `a_name_of_only_invisible_characters_is_blank`.
      */
     @Test
     fun anAccountNameIsShownAsTheCoreSendsIt() {
-        for (name in listOf("\u200B", "\u2060", "\u2065", "\u3164")) {
+        val hidden =
+            listOf(
+                "\u200B", // zero width space
+                "\u200C", // zero width non-joiner
+                "\u200D", // zero width joiner
+                "\u2060", // word joiner
+                "\u2064", // invisible plus
+                "\u2065", // unassigned, default-ignorable
+                "\uFEFF", // BOM
+                "\u00AD", // soft hyphen
+                "\u034F", // combining grapheme joiner
+                "\u3164", // Hangul filler
+                "\uFFA0", // halfwidth Hangul filler
+                "\u115F\u1160", // Hangul choseong and jungseong fillers
+                "\u17B4", // Khmer vowel inherent aq
+                "\u180E", // Mongolian vowel separator
+                "\uDB40\uDC41", // U+E0041 TAG LATIN CAPITAL LETTER A (supplementary plane)
+                "\uDB40\uDC7F", // U+E007F CANCEL TAG
+                "\uDB40\uDD00", // U+E0100 variation selector 17
+                "\uFE0F", // variation selector 16
+                "\u0600", // Arabic number sign (Cf, not default-ignorable)
+                "\uFFF9", // interlinear annotation anchor (Cf, not default-ignorable)
+                "\u2800", // Braille blank
+                "", // empty
+                " ", // a space
+                "\u200E", // LRM
+                "\u202E\u200F", // an override and RLM
+                " \u3164\u200E \u200B\t", // hidden characters mixed with spaces and a mark
+                "\u0085", // NEL: white space to Rust's char::is_whitespace, not to Java's Character.isWhitespace
+                "\u00A0\u2007\u202F\u3000", // no-break and ideographic spaces
+                "\u200B".repeat(10_000),
+            )
+        for (name in hidden) {
+            val what = name.take(40)
+            assertEquals(what, "", shownName(name))
+            assertFalse(what, isSentAsName(name))
+            assertEquals(what, "\u2066me@example.org\u2069", addressLabel(name, "me@example.org", ::isSentAsName))
+        }
+        // Any visible character keeps the name, hidden characters beside it included (out of scope for #2502): a
+        // letter, CJK, Arabic, an emoji whose joiner and selector sit between visible characters, punctuation.
+        val visible =
+            listOf(
+                "Ann",
+                "\u5B89",
+                "\u0639\u0644\u064A",
+                "\uD83D\uDC69\u200D\uD83D\uDCBB", // woman ZWJ laptop
+                "\u2764\uFE0F", // heart and VS16
+                ".",
+                "-",
+                "\u200BBob",
+                "\u3164x\u3164",
+                // A lone combining mark isn't in the core's list, so the core sends it as a name.
+                "\u0301",
+                // U+001F is white space to Java but not to Rust's char::is_whitespace (#2502 review).
+                "\u001F",
+            )
+        for (name in visible) {
             assertEquals(name, name, shownName(name))
             assertTrue(name, isSentAsName(name))
             assertEquals(
@@ -264,10 +325,52 @@ class BidiTest {
                 addressLabel(name, "me@example.org", ::isSentAsName),
             )
         }
-        for (name in listOf("", " ", "\u200E", "\u202E\u200F")) {
-            assertEquals(name, "", shownName(name))
-            assertFalse(name, isSentAsName(name))
-            assertEquals(name, "\u2066me@example.org\u2069", addressLabel(name, "me@example.org", ::isSentAsName))
-        }
+    }
+
+    /**
+     * #2502 review: an identity whose name the core sends as no name goes out with the account's name (the core's
+     * `sender`: `from_name(..).or(account_name)`), so the From picker labels it that way, not as the address alone.
+     */
+    @Test
+    fun anIdentityWithAnInvisibleNameIsListedWithTheAccountsName() {
+        fun identity(
+            id: String,
+            name: String,
+            email: String,
+        ) = IdentitySummary(
+            identityId = id,
+            name = name,
+            email = email,
+            isWildcard = false,
+            bcc = emptyList(),
+            replyTo = emptyList(),
+            signature = "",
+        )
+        val ann = AccountSummary(1, "ann@example.org", "Ann")
+        val identities =
+            listOf(
+                identity("i-1", "\u3164", "sales@example.org"),
+                identity("i-2", "\u200B\uDB40\uDC41", "help@example.org"),
+                identity("i-3", "Desk", "desk@example.org"),
+            )
+        assertEquals(
+            listOf(
+                "\u2068Ann\u2069 \u2066<sales@example.org>\u2069",
+                "\u2068Ann\u2069 \u2066<help@example.org>\u2069",
+                "\u2068Desk\u2069 \u2066<desk@example.org>\u2069",
+            ),
+            fromChoicesOf(listOf(ann), mapOf(1L to identities), null, null).map { it.label },
+        )
+        // An account with no name of its own: the address alone, as From carries it.
+        val unnamed = ann.copy(displayName = "\u3164")
+        assertEquals(
+            "\u2066sales@example.org\u2069",
+            fromChoicesOf(listOf(unnamed), mapOf(1L to identities.take(1)), null, null).single().label,
+        )
+        // The account's own line: the address alone for a name of only U+3164.
+        assertEquals(
+            "\u2066ann@example.org\u2069",
+            fromChoicesOf(listOf(unnamed), emptyMap(), null, null).single().label,
+        )
     }
 }

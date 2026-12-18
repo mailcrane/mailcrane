@@ -163,7 +163,7 @@ fn a_folder_gone_from_the_list_undoes_the_moves_into_it() -> R {
     let f = fixture()?;
     f.move_to(f.x, &[f.m[0]])?;
     let rows = [folder(f.account, "INBOX"), folder(f.account, "Y")];
-    let (ids, dropped) = f.store.apply_folder_list(&[], &rows, &[f.x])?;
+    let (ids, dropped) = f.store.apply_folder_list(&[], &rows, &[f.x], &[])?;
     assert_eq!(ids, [f.inbox, f.y]);
     assert_eq!(
         dropped,
@@ -198,7 +198,7 @@ fn several_removed_folders_in_one_list_drop_each_move_once() -> R {
         100,
     )?;
     let rows = [folder(f.account, "INBOX")];
-    let (_, dropped) = f.store.apply_folder_list(&[], &rows, &[f.x, f.y])?;
+    let (_, dropped) = f.store.apply_folder_list(&[], &rows, &[f.x, f.y], &[])?;
     // X's own message went with X: its move into Y is not reported.
     let ids: Vec<_> = dropped.iter().map(|d| d.message_ids.clone()).collect();
     assert_eq!(ids, [vec![f.m[0].message_id], vec![f.m[1].message_id]]);
@@ -224,7 +224,7 @@ fn a_move_out_of_a_folder_removed_after_its_destination_is_not_reported() -> R {
         100,
     )?;
     let rows = [folder(f.account, "INBOX")];
-    let (_, dropped) = f.store.apply_folder_list(&[], &rows, &[f.y, f.x])?;
+    let (_, dropped) = f.store.apply_folder_list(&[], &rows, &[f.y, f.x], &[])?;
     assert_eq!(dropped, []);
     assert_eq!(f.store.count_pending_ops(f.account)?, 0);
     Ok(())
@@ -310,7 +310,7 @@ fn the_undelete_goes_with_its_folder_when_that_is_removed_too() -> R {
     let f = fixture()?;
     let op = f.move_to(f.x, &[f.m[0]])?;
     f.store.set_op_step(op, 2)?;
-    let (_, dropped) = f.store.apply_folder_list(&[], &[], &[f.x, f.inbox])?;
+    let (_, dropped) = f.store.apply_folder_list(&[], &[], &[f.x, f.inbox], &[])?;
     // Its own folder went too: nothing left to show, so nothing reported.
     assert_eq!(dropped, []);
     assert_eq!(f.store.count_pending_ops(f.account)?, 0);

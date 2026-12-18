@@ -164,6 +164,117 @@ try {
     Check ($leftPid -gt 0 -and (Wait-Gone $leftPid 90)) "the watchdog stopped the run's ordinary leftover" (Get-Output $dRun)
     Check ($daemonPid -gt 0 -and (Get-Process -Id $daemonPid -ErrorAction SilentlyContinue)) 'the watchdog leaves a shared daemon (adb) running' (Get-Output $dRun)
 
+    # 3a. (#1686) What a spared daemon started inside the run is spared with it, and an ordinary process's
+    # child is not. The stand-in sccache server is a copy of powershell.exe named sccache.exe; it starts a ping
+    # (its "rustc") and sleeps. An ordinary leftover starts a ping of its own, the negative case. The watchdog,
+    # -Cancel and -Release all stop through Stop-HeavyJobProcesses, so this covers the rule for each.
+    $sccExe = Join-Path $tmp 'sccache.exe'
+    Copy-Item (Join-Path $env:SystemRoot 'System32\WindowsPowerShell\v1.0\powershell.exe') $sccExe
+    $sccDaemon = Join-Path $tmp 'scc-daemon.ps1'
+    "param(`$Out, `$ChildFile) `$c = Start-Process '$fastChildExe' -PassThru -WindowStyle Hidden -ArgumentList '-n', '120', '127.0.0.1'; `$c.Id | Set-Content -LiteralPath `$ChildFile; `$PID | Set-Content -LiteralPath `$Out; Start-Sleep -Seconds 120" | Set-Content $sccDaemon
+    $ordLeft = Join-Path $tmp 'scc-ordinary.ps1'
+    "param(`$Out, `$ChildFile) `$c = Start-Process '$fastChildExe' -PassThru -WindowStyle Hidden -ArgumentList '-n', '120', '127.0.0.1'; `$c.Id | Set-Content -LiteralPath `$ChildFile; `$PID | Set-Content -LiteralPath `$Out; Start-Sleep -Seconds 120" | Set-Content $ordLeft
+    $sccTop = Join-Path $tmp 'scc-top.ps1'
+    $f = @{}
+    foreach ($n in 'sd', 'sc', 'od', 'oc') { $f[$n] = Join-Path $tmp "scc-$n.pid" }
+    @"
+`$null = Start-Process powershell.exe -WindowStyle Hidden -ArgumentList @('-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', '$ordLeft', '$($f.od)', '$($f.oc)')
+`$null = Start-Process '$sccExe' -WindowStyle Hidden -ArgumentList @('-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', '$sccDaemon', '$($f.sd)', '$($f.sc)')
+`$until = (Get-Date).AddSeconds(90)
+while ((Get-Date) -lt `$until -and -not ((Test-Path '$($f.od)') -and (Test-Path '$($f.oc)') -and (Test-Path '$($f.sd)') -and (Test-Path '$($f.sc)'))) { Start-Sleep -Milliseconds 200 }
+& '$($waitWatch.Replace("'", "''"))'
+exit 0
+"@ | Set-Content $sccTop
+    $sRun = [pscustomobject]@{ Name = 'sccache' }
+    $p = Start-Process powershell.exe -PassThru -WindowStyle Hidden -RedirectStandardOutput (Join-Path $tmp 'sccache.out') `
+        -RedirectStandardError (Join-Path $tmp 'sccache.err') -ArgumentList @('-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', $heavy,
+        'powershell.exe', '-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', $sccTop)
+    $null = $p.Handle
+    Check ($p.WaitForExit(180000)) 'the run that starts the sccache stand-in ends' (Get-Output $sRun)
+    $ids = @{}
+    foreach ($n in $f.Keys) { $ids[$n] = if ((Test-Path $f[$n]) -and (Get-Content -Raw $f[$n]) -match '\d') { [int]((Get-Content -Raw $f[$n]).Trim()) } else { 0 }; $grandPids += $ids[$n] }
+    # Gone leftover = the watchdog has acted.
+    Check ($ids.od -gt 0 -and (Wait-Gone $ids.od 90)) "the watchdog stopped the run's ordinary leftover" (Get-Output $sRun)
+    Check ($ids.oc -gt 0 -and (Wait-Gone $ids.oc 30)) "an ordinary process's child is stopped too: the rule isn't 'spare everything'" (Get-Output $sRun)
+    Check ($ids.sd -gt 0 -and (Get-Process -Id $ids.sd -ErrorAction SilentlyContinue)) 'the watchdog leaves a shared daemon (sccache) running' (Get-Output $sRun)
+    Check ($ids.sc -gt 0 -and (Get-Process -Id $ids.sc -ErrorAction SilentlyContinue)) 'and the compiler the daemon started inside the run' (Get-Output $sRun)
+    # The creation-time rule, with ids the test makes up: a parent created after its child never spares it.
+    Check (Initialize-FleetJob) 'the job type compiles'
+    $make = { param([hashtable] $Create, [hashtable] $Parent)
+        $c = New-Object 'System.Collections.Generic.Dictionary[int,long]'; foreach ($k in $Create.Keys) { $c[[int]$k] = [long]$Create[$k] }
+        $pa = New-Object 'System.Collections.Generic.Dictionary[int,int]'; foreach ($k in $Parent.Keys) { $pa[[int]$k] = [int]$Parent[$k] }
+        , @($c, $pa) }
+    $sp = New-Object 'System.Collections.Generic.HashSet[int]'; $null = $sp.Add(10)
+    $m = & $make @{ 10 = 100; 11 = 200; 12 = 300 } @{ 11 = 10; 12 = 11 }
+    Check ([FleetJob]::SparedByAncestry(12, $m[0], $m[1], $sp)) 'a deep chain to a spared daemon is spared (rustc under the server, then a linker)'
+    $m = & $make @{ 10 = 500; 11 = 200 } @{ 11 = 10 }
+    Check (-not [FleetJob]::SparedByAncestry(11, $m[0], $m[1], $sp)) 'a process whose parent id was reused by a later process is not spared (created before it)'
+    $m = & $make @{ 11 = 200 } @{ 11 = 10 }
+    Check (-not [FleetJob]::SparedByAncestry(11, $m[0], $m[1], $sp)) 'an orphan whose spared parent is gone is not spared'
+    $m = & $make @{ 20 = 100; 21 = 200 } @{ 20 = 21; 21 = 20 }
+    Check (-not [FleetJob]::SparedByAncestry(20, $m[0], $m[1], $sp)) 'a cycle of reused ids ends, and spares nothing'
+
+    # 3a2. (#1686, review) cargo -> sccache client -> rustc is stopped on -Cancel while the run is alive; a
+    # detached server's compiler (its launcher has exited) is spared. The run waits so the cancel finds its
+    # own cargo (the top script) still running, the client's parent.
+    $launcher = Join-Path $tmp 'scc-launcher.ps1'
+    "param(`$Out, `$ChildFile) Start-Process '$sccExe' -WindowStyle Hidden -ArgumentList @('-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', '$sccDaemon', `$Out, `$ChildFile)" | Set-Content $launcher
+    $g = @{}
+    foreach ($n in 'sd', 'sc', 'cd', 'cc') { $g[$n] = Join-Path $tmp "scc2-$n.pid" }
+    $scc2Top = Join-Path $tmp 'scc2-top.ps1'
+    @"
+`$null = Start-Process powershell.exe -WindowStyle Hidden -ArgumentList @('-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', '$launcher', '$($g.sd)', '$($g.sc)')
+`$null = Start-Process '$sccExe' -WindowStyle Hidden -ArgumentList @('-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', '$sccDaemon', '$($g.cd)', '$($g.cc)')
+Start-Sleep -Seconds 120
+"@ | Set-Content $scc2Top
+    $c2 = [pscustomobject]@{ Name = 'sccache2' }
+    $p = Start-Process powershell.exe -PassThru -WindowStyle Hidden -RedirectStandardOutput (Join-Path $tmp 'sccache2.out') `
+        -RedirectStandardError (Join-Path $tmp 'sccache2.err') -ArgumentList @('-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', $heavy,
+        'powershell.exe', '-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', $scc2Top)
+    $null = $p.Handle
+    $until = (Get-Date).AddSeconds(120)
+    while ((Get-Date) -lt $until -and @($g.Values | Where-Object { -not (Test-Path $_) }).Count -gt 0) { Start-Sleep -Milliseconds 200 }
+    $i2 = @{}
+    foreach ($n in $g.Keys) { $i2[$n] = if ((Test-Path $g[$n]) -and (Get-Content -Raw $g[$n]) -match '\d') { [int]((Get-Content -Raw $g[$n]).Trim()) } else { 0 }; $grandPids += $i2[$n] }
+    Check ($i2.sd -gt 0 -and $i2.sc -gt 0 -and $i2.cd -gt 0 -and $i2.cc -gt 0) 'the detached server and the client, each with a compiler, are running' (Get-Output $c2)
+    $out = (& powershell.exe -NoProfile -ExecutionPolicy Bypass -File $heavy -Cancel) -join "`n"
+    Check ($i2.cc -gt 0 -and (Wait-Gone $i2.cc 90)) "-Cancel stops the compiler of an sccache client its own cargo started" $out
+    Check ($i2.sc -gt 0 -and (Get-Process -Id $i2.sc -ErrorAction SilentlyContinue)) '-Cancel spares the compiler of the detached sccache server' $out
+    Check ($p.WaitForExit(90000)) 'the cancelled run has ended' (Get-Output $c2)
+
+    # 3a3. (#1686, review round 2) The client's compiler that appears only after cargo has been stopped (round 1
+    # of the watchdog's loop, when the client's parent is gone) is still stopped: the detached set is fixed from
+    # the first look. The client waits for its parent (the top script) to go, then starts the compiler at once.
+    $lateClient = Join-Path $tmp 'scc3-client.ps1'
+    "param(`$Out, `$ChildFile, `$Boss) trap { `$_ | Out-String | Set-Content -LiteralPath (`$Out + '.err'); break }; `$null = [Diagnostics.Process]::Start('$fastChildExe', '-n 1 127.0.0.1'); `$PID | Set-Content -LiteralPath `$Out; while (Get-Process -Id `$Boss -ErrorAction SilentlyContinue) { Start-Sleep -Milliseconds 5 }; for (`$i = 0; `$i -lt 20; `$i++) { `$c = [Diagnostics.Process]::Start('$fastChildExe', '-n 120 127.0.0.1'); Add-Content -LiteralPath `$ChildFile -Value `$c.Id; Start-Sleep -Milliseconds 100 }; Start-Sleep -Seconds 120" | Set-Content $lateClient
+    $h = @{ c = Join-Path $tmp 'scc3-c.pid'; k = Join-Path $tmp 'scc3-k.pid' }
+    $scc3Top = Join-Path $tmp 'scc3-top.ps1'
+    @"
+`$null = Start-Process '$sccExe' -WindowStyle Hidden -ArgumentList @('-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', '$lateClient', '$($h.c)', '$($h.k)', `$PID)
+Start-Sleep -Seconds 120
+"@ | Set-Content $scc3Top
+    $c3 = [pscustomobject]@{ Name = 'sccache3' }
+    $p3 = Start-Process powershell.exe -PassThru -WindowStyle Hidden -RedirectStandardOutput (Join-Path $tmp 'sccache3.out') `
+        -RedirectStandardError (Join-Path $tmp 'sccache3.err') -ArgumentList @('-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', $heavy,
+        'powershell.exe', '-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', $scc3Top)
+    $null = $p3.Handle
+    $until = (Get-Date).AddSeconds(120)
+    while ((Get-Date) -lt $until -and -not (Test-Path $h.c)) { Start-Sleep -Milliseconds 200 }
+    Start-Sleep -Seconds 1
+    $out = (& powershell.exe -NoProfile -ExecutionPolicy Bypass -File $heavy -Cancel) -join "`n"
+    $until = (Get-Date).AddSeconds(30)
+    while ((Get-Date) -lt $until -and -not (Test-Path $h.k)) { Start-Sleep -Milliseconds 100 }
+    $lateClientPid = if (Test-Path $h.c) { [int]((Get-Content -Raw $h.c).Trim()) } else { 0 }
+    Start-Sleep -Seconds 6
+    $kids = @(try { if (Test-Path $h.k) { Get-Content $h.k -ErrorAction Stop | Where-Object { $_ -match '^\d+$' } | ForEach-Object { [int]$_ } } } catch { })
+    $lateChild = if ($kids.Count -gt 0) { $kids[0] } else { 0 }
+    $grandPids += $lateClientPid
+    if (Test-Path ($h.c + '.err')) { Write-Host (Get-Content -Raw ($h.c + '.err')) }
+    $grandPids += $kids
+    Check ($lateChild -gt 0) 'the client started a compiler once its cargo was stopped' $out
+    Check ($lateChild -gt 0 -and (Wait-Gone $lateChild 30)) "-Cancel stops a compiler the client starts after its cargo is stopped" ($out + " kids=" + ($kids -join ',') + " alive=" + (@($kids | Where-Object { Get-Process -Id $_ -ErrorAction SilentlyContinue }) -join ',') + " client=$lateClientPid " + [bool](Get-Process -Id $lateClientPid -ErrorAction SilentlyContinue))
+    Check ($p3.WaitForExit(90000)) 'the cancelled run has ended' (Get-Output $c3)
+
     # 3b. A run that ends at once, before its watchdog has even started (#2383): no wait for the watchdog here.
     # The run lets go of its job only once the watchdog holds it, so the child is still stopped.
     # The watchdog waits 8 s before its first poll, so the run (a few seconds) is over by then, however fast
@@ -187,6 +298,10 @@ try {
     Check ([bool](Get-Process -Id $PID -ErrorAction SilentlyContinue)) 'and stops nothing'
 } finally {
     foreach ($g in $grandPids) { if ($g) { Stop-Process -Id $g -Force -ErrorAction SilentlyContinue } }
+    # Whatever else runs from this test's own folder (the stand-in sccache.exe and fastchild.exe copies, however
+    # many a failed case left, orphaned or not) goes too, so a failure never leaves them behind.
+    Get-Process -ErrorAction SilentlyContinue | Where-Object { try { $_.Path -and $_.Path.StartsWith($tmp, [StringComparison]::OrdinalIgnoreCase) } catch { $false } } |
+        ForEach-Object { Stop-Process -Id $_.Id -Force -ErrorAction SilentlyContinue }
     & powershell.exe -NoProfile -ExecutionPolicy Bypass -File $heavy -Cancel *> $null
     foreach ($v in & $envNames) { Remove-Item "Env:\$($v.Name)" -ErrorAction SilentlyContinue }
     foreach ($k in $savedEnv.Keys) { try { Set-Item "Env:\$k" $savedEnv[$k] } catch { Write-Host "could not restore $k" } }

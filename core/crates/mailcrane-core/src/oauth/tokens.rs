@@ -79,6 +79,10 @@ struct Inner {
     /// refresh tokens, so revoking the dropped one would kill the stored
     /// one too.
     finished: HashSet<(String, i64)>,
+    /// Tombstoned accounts whose grant another account or sign-in may hold
+    /// (#2437): their removal revokes nothing, and nor does a refresh that
+    /// finishes after it with a rotated token, which is dropped unrevoked.
+    shared: HashSet<(String, i64)>,
     /// One refresh at a time per account (#1639): the lock a refresh holds
     /// from reading the refresh token to saving the answer. Only accounts
     /// with a refresh out or waiting have one: the last to finish takes it
@@ -433,8 +437,24 @@ impl TokenCache {
     /// tombstone already stops it being sent or written, and a removal that
     /// fails needs it, the stored one being dead (#1872 review).
     pub fn remove_account(&self, scope: &str, account: i64) {
+        self.remove_account_sharing(scope, account, false);
+    }
+
+    /// [`TokenCache::remove_account`] for a removal that revokes nothing
+    /// when `grant_shared`, as another account or sign-in at the provider
+    /// may hold the same grant (#2437): a refresh that finishes after the
+    /// removal then drops its rotated token without revoking it. The latest
+    /// removal's answer holds: one that finds the grant no longer shared
+    /// clears what an earlier one left (an unsettled removal, #2482
+    /// self-review), so a later refresh revokes its token.
+    pub fn remove_account_sharing(&self, scope: &str, account: i64, grant_shared: bool) {
         let key = (scope.to_owned(), account);
         let mut inner = self.lock();
+        if grant_shared {
+            inner.shared.insert(key.clone());
+        } else {
+            inner.shared.remove(&key);
+        }
         inner.tokens.remove(&key);
         // A second removal (a double tap) after one that succeeded finds
         // the row gone: nothing is pending, so a refresh landing now revokes
@@ -464,6 +484,7 @@ impl TokenCache {
         }
         inner.removing.remove(&key);
         inner.finished.remove(&key);
+        inner.shared.remove(&key);
         inner.removed.remove(&key);
     }
 
@@ -787,7 +808,16 @@ impl TokenCache {
                 Ok(tokens) => {
                     let kept = self.keep(secrets, scope, account, &tokens, now, true);
                     if let Some(dropped) = kept.dropped {
-                        revoke_dropped(account, provider, dropped, extra_roots, timeout);
+                        if self.lock().shared.contains(&key) {
+                            // The removal left the grant live (#2437): so
+                            // does its rotated token, dropped unrevoked.
+                            tracing::info!(
+                                account,
+                                "dropped refresh token not revoked: grant may be in use"
+                            );
+                        } else {
+                            revoke_dropped(account, provider, dropped, extra_roots, timeout);
+                        }
                     }
                     return kept.result;
                 }
@@ -1065,5 +1095,22 @@ mod tests {
         assert!(!same_secret(b"refresh-2", b"Refresh-2"));
         assert!(!same_secret(b"refresh-2", b"refresh-22"));
         assert!(!same_secret(b"refresh-2", b""));
+    }
+
+    /// #2482 self-review: a removal that finds the grant no longer shared
+    /// clears the mark an unsettled shared one left, so a refresh landing
+    /// after it revokes its rotated token instead of dropping it.
+    #[test]
+    fn a_later_unshared_removal_clears_the_shared_mark() {
+        let cache = super::TokenCache::new();
+        let key = ("scope".to_owned(), 7);
+        cache.remove_account_sharing("scope", 7, true);
+        cache.removal_unsettled("scope", 7);
+        assert!(
+            cache.lock().shared.contains(&key),
+            "left by the unsettled one"
+        );
+        cache.remove_account_sharing("scope", 7, false);
+        assert!(!cache.lock().shared.contains(&key));
     }
 }

@@ -59,6 +59,16 @@ pub enum Fault {
     /// this text, ignoring case, gets only its tagged `OK`: no `* SEARCH`
     /// and no `* ESEARCH` (#1923). Only once per server, so a retry works.
     SearchWithoutAnswerOnce(String),
+    /// IMAP: after each of the server's first `times` APPENDs that store a
+    /// message, the next `UID SEARCH` on that same connection whose line
+    /// contains `text`, ignoring case, gets only its tagged `OK`, as
+    /// [`Fault::SearchWithoutAnswerOnce`] (#2484). It is the search a client
+    /// without UIDPLUS sends to find the copy it just stored: a search
+    /// before the APPEND, or on another connection, is answered.
+    SearchWithoutAnswerAfterAppend {
+        text: String,
+        times: usize,
+    },
     /// IMAP: the first `UID SEARCH` (on any connection) whose line contains
     /// this text, ignoring case, gets an `* ESEARCH` for its tag that can't
     /// be read (`UID ALL 3:`), then its tagged `OK` (#1923). Only once per

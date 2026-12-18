@@ -381,6 +381,23 @@ try {
         $r = Invoke-Case @{ RUSTC_WRAPPER = 'sccache' } @($fakeGradle, 'help')
     } finally { $fs.Dispose() }
     Check ($r.Code -eq 0 -and $r.Cargo[1] -eq $withWrapper -and ((Get-Calls $r) -join ' / ') -eq '--start-server / rustc -vV') 'a locked log: the run still starts, with the wrapper' (Format-Case $r)
+
+    # 8. (#1686) A command that is neither cargo nor Gradle, with a wrapper that is a path whose file name is
+    # sccache.exe: the server is started (by that path) before the job record exists. A real sccache.exe
+    # stand-in (compiled here) logs its call and whether a job record exists yet.
+    $toolDir = Join-Path $dir 'tools'
+    New-Item -ItemType Directory -Force $toolDir | Out-Null
+    $fakeExe = Join-Path $toolDir 'sccache.exe'
+    $cp = New-Object System.CodeDom.Compiler.CompilerParameters
+    $cp.GenerateExecutable = $true
+    $cp.OutputAssembly = $fakeExe
+    $src = 'using System;using System.IO;public static class P{public static void Main(string[] a){string lf=Environment.GetEnvironmentVariable("MAILCRANE_HEAVY_LOCK_FILE");string d=Path.GetDirectoryName(lf);bool job=Directory.GetFiles(d,Path.GetFileName(lf)+".job-*.json").Length>0;File.AppendAllText(Environment.GetEnvironmentVariable("MAILCRANE_FAKE_SCCACHE_LOG"),string.Join(" ",a)+" | job="+(job?"yes":"no")+"\r\n");}}'
+    $res = (New-Object Microsoft.CSharp.CSharpCodeProvider).CompileAssemblyFromSource($cp, $src)
+    Check (-not $res.Errors.HasErrors) 'the sccache.exe stand-in compiles' ($res.Errors | Out-String)
+    $r = Invoke-Case @{ RUSTC_WRAPPER = $fakeExe } @('cmd.exe', '/c', 'exit 0')
+    Check ($r.Code -eq 0 -and ((Get-Calls $r) -join ' / ') -eq '--start-server' -and (Test-BeforeJob $r)) 'a non-cargo command, wrapper = a path named sccache.exe: --start-server, before the job record' (Format-Case $r)
+    $r = Invoke-Case @{ RUSTC_WRAPPER = (Join-Path $toolDir 'other.exe') } @('cmd.exe', '/c', 'exit 0')
+    Check ($r.Code -eq 0 -and $r.Sccache.Count -eq 0) 'a non-cargo command, wrapper not named sccache: no server start' (Format-Case $r)
 } finally {
     $env:PATH = $savedPath
     $env:PATHEXT = $savedPathExt

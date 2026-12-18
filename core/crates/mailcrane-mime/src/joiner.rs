@@ -30,6 +30,9 @@
 //! The folder list, typed folder names and attachment names share this one
 //! rule.
 
+// A path from this file's folder, so mailcrane-jmap, which includes this file
+// with `#[path]` (#2486), finds the tables too.
+#[path = "joiner/tables.rs"]
 mod tables;
 
 /// U+200D ZERO WIDTH JOINER.

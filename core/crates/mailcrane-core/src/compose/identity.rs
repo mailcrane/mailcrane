@@ -113,7 +113,11 @@ pub(crate) struct Sender {
 /// The identity's signature for the compose body (#1661): its text
 /// signature, else its HTML one as safe text
 /// ([`mailcrane_mime::html_signature_text`]), else empty, when the
-/// account's own signature is used.
+/// account's own signature is used. The HTML one's text drops every invisible
+/// character its entities spelled (`&#x200B;`, `&zwnj;`, `&#x202E;`), which the
+/// JMAP cleaning can't see before they are decoded, apart from a joiner a word
+/// or an emoji needs ([`crate::folder_admin::joiner_in_word`], #2486
+/// self-review).
 #[must_use]
 pub fn identity_signature(identity: &StoredIdentity) -> String {
     if !identity.text_signature.trim().is_empty() {
@@ -122,7 +126,17 @@ pub fn identity_signature(identity: &StoredIdentity) -> String {
     if identity.html_signature.trim().is_empty() {
         return String::new();
     }
-    mailcrane_mime::html_signature_text(&identity.html_signature)
+    let chars: Vec<char> = mailcrane_mime::html_signature_text(&identity.html_signature)
+        .chars()
+        .collect();
+    chars
+        .iter()
+        .enumerate()
+        .filter(|&(i, &c)| {
+            !mailcrane_mime::is_invisible(c) || crate::folder_admin::joiner_in_word(&chars, i)
+        })
+        .map(|(_, &c)| c)
+        .collect()
 }
 
 /// `list` as recipient entries for a compose field (`Name <email>`), as a
@@ -342,6 +356,15 @@ mod tests {
         assert_eq!(identity_signature(&i), "");
         i.html_signature = "<p>Alice</p><script>x()</script>".into();
         assert_eq!(identity_signature(&i), "Alice");
+        // #2486 self-review: invisible characters spelled as entities are
+        // dropped once decoded; an emoji's joiner stays.
+        i.html_signature =
+            "<p>Pay&#x202E;lapyap Rec&#x200B;ei&zwnj;pts &#xE0041;Ann &#x1F469;&zwj;&#x1F4BB;</p>"
+                .into();
+        assert_eq!(
+            identity_signature(&i),
+            "Paylapyap Receipts Ann \u{1F469}\u{200D}\u{1F4BB}"
+        );
         i.text_signature = "-- \nAlice A.".into();
         assert_eq!(identity_signature(&i), "-- \nAlice A.");
         let bcc = [mailcrane_store::IdentityAddress {

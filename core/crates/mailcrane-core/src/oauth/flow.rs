@@ -129,7 +129,7 @@ pub async fn complete(
     let expected =
         url::Url::parse(&pending.provider.redirect_uri).map_err(|_| OAuthError::InvalidProvider)?;
     let (redirect, query) = split_redirect(redirect_url).ok_or(OAuthError::MalformedRedirect)?;
-    if redirect.scheme() != expected.scheme() || redirect.path() != expected.path() {
+    if !same_redirect(&redirect, &expected) {
         return Err(OAuthError::MalformedRedirect);
     }
     // The state is checked first: nothing else in a forged redirect is trusted.
@@ -156,10 +156,38 @@ pub async fn complete(
     token_request(&pending.provider, body, extra_roots, timeout).await
 }
 
+/// Whether a redirect is for our redirect URI (RFC 6749 §10.12, RFC 8252
+/// §8.10): the same scheme, host, port (a scheme's default port filled
+/// in), path and userinfo, all as parsed, so `https://other.example.org`
+/// with our path, another port or a `user@` part is refused (#2497). A
+/// private-use scheme (`app.mailcrane:/oauth2redirect`) has no host or
+/// port, so `app.mailcrane://evil/...` is refused too; an empty authority
+/// (`app.mailcrane:///oauth2redirect`, which `url` reads as the host `""`)
+/// names no host and counts as none.
+///
+/// Strict on purpose: no provider uses a loopback redirect. RFC 8252 §7.3
+/// has the client pick a loopback port at run time; supporting that means
+/// ignoring the port here, for an IP literal loopback host only.
+fn same_redirect(got: &url::Url, expected: &url::Url) -> bool {
+    got.scheme() == expected.scheme()
+        && host(got) == host(expected)
+        && got.port_or_known_default() == expected.port_or_known_default()
+        && got.path() == expected.path()
+        && got.username() == expected.username()
+        && got.password().unwrap_or("") == expected.password().unwrap_or("")
+}
+
+/// A URL's host, with an empty one (only a non-special scheme has that)
+/// read as none.
+fn host(url: &url::Url) -> Option<&str> {
+    url.host_str().filter(|h| !h.is_empty())
+}
+
 /// The `state` of the redirect a browser handed back, or `None` if it isn't
 /// a URL or has none. The FFI looks a pending sign-in up by it. Reads the
 /// redirect as [`complete`] does, so the code it passes is wiped too
-/// (#2239).
+/// (#2239). It checks nothing else: [`complete`] is the one check that the
+/// redirect is ours.
 pub fn redirect_state(redirect_url: &str) -> Option<String> {
     // Not secret once the redirect has come back: a plain copy.
     let (_, query) = split_redirect(redirect_url)?;
@@ -556,6 +584,91 @@ mod tests {
             complete(&pending, &denied, &[], Duration::from_secs(1)).await,
             Err(OAuthError::Denied)
         );
+    }
+
+    /// #2497: a redirect for another host, port, userinfo or (for a
+    /// private-use scheme) authority is refused before the state check, so
+    /// before any request: the token endpoint here can't be reached.
+    #[tokio::test]
+    async fn a_redirect_for_another_authority_is_refused_before_any_request() {
+        let cases: [(&str, &[&str]); 3] = [
+            (
+                "https://app.example.org/cb",
+                &[
+                    "https://other.example.org/cb",
+                    "https://app.example.org:8443/cb",
+                    "https://x@app.example.org/cb",
+                    "https://x:y@app.example.org/cb",
+                    "https://app.example.org@evil.example/cb",
+                    "https://app.example.org./cb",
+                    "https://app.example.org:0/cb",
+                    "http://app.example.org/cb",
+                    "https://app.example.org/cb/",
+                ],
+            ),
+            // RFC 8252 §7.3's run-time port isn't supported yet.
+            (
+                "http://127.0.0.1/cb",
+                &["http://127.0.0.1:51234/cb", "http://127.0.0.2/cb"],
+            ),
+            (
+                "app.mailcrane:/oauth2redirect",
+                &[
+                    "app.mailcrane://evil/oauth2redirect",
+                    "app.mailcrane://x@/oauth2redirect",
+                ],
+            ),
+        ];
+        for (ours, forged) in cases {
+            let mut p = provider("https://127.0.0.1:9/token");
+            p.redirect_uri = ours.into();
+            let (_, pending) = begin(&p, None).expect("begin");
+            for redirect in forged {
+                let url = format!("{redirect}?code=c&state={}", pending.state());
+                assert_eq!(
+                    complete(&pending, &url, &[], Duration::from_secs(1)).await,
+                    Err(OAuthError::MalformedRedirect),
+                    "{ours}: {url}"
+                );
+            }
+        }
+    }
+
+    /// #2497: the same redirect written another way passes the check (and
+    /// then meets the state check, here a forged state).
+    #[tokio::test]
+    async fn the_same_redirect_written_another_way_passes_the_check() {
+        let cases: [(&str, &[&str]); 3] = [
+            (
+                "https://app.example.org/cb",
+                &[
+                    "https://app.example.org/cb",
+                    "https://app.example.org:443/cb",
+                    "HTTPS://App.Example.ORG/cb",
+                ],
+            ),
+            ("http://127.0.0.1/cb", &["http://127.0.0.1:80/cb"]),
+            (
+                "app.mailcrane:/oauth2redirect",
+                &[
+                    "app.mailcrane:/oauth2redirect",
+                    "app.mailcrane:///oauth2redirect",
+                ],
+            ),
+        ];
+        for (ours, same) in cases {
+            let mut p = provider("https://127.0.0.1:9/token");
+            p.redirect_uri = ours.into();
+            let (_, pending) = begin(&p, None).expect("begin");
+            for redirect in same {
+                let url = format!("{redirect}?code=c&state=forged");
+                assert_eq!(
+                    complete(&pending, &url, &[], Duration::from_secs(1)).await,
+                    Err(OAuthError::StateMismatch),
+                    "{ours}: {url}"
+                );
+            }
+        }
     }
 
     #[test]
