@@ -3180,6 +3180,31 @@ async fn a_fetch_without_the_body_item_is_no_body() {
 }
 
 #[tokio::test]
+async fn a_body_from_a_non_zero_origin_only_is_no_body() {
+    // #2278 reads past `BODY[]<500>`: the client asked for origin 0, so the
+    // fragment is not the body. The message is there; ask again later.
+    let (mut session, _) = Script::new()
+        .text("* 1 FETCH (UID 7 BODY[]<500> {3}\r\nabc)\r\n")
+        .text("A0001 OK done\r\n")
+        .text("A0002 OK done\r\n")
+        .session();
+    let result = session.uid_fetch_body(7).await;
+    assert!(matches!(result, Err(ImapError::NoBody)), "{result:?}");
+    assert!(!session.is_poisoned());
+    session.noop().await.expect("the next command runs");
+    // A whole body after the fragment, in the same answer, is still taken.
+    let (mut session, _) = Script::new()
+        .text("* 1 FETCH (UID 7 BODY[]<500> {3}\r\nabc)\r\n")
+        .text("* 1 FETCH (UID 7 BODY[] {5}\r\nwhole)\r\n")
+        .text("A0001 OK done\r\n")
+        .session();
+    assert_eq!(
+        session.uid_fetch_body(7).await.expect("answered"),
+        Some(b"whole".to_vec())
+    );
+}
+
+#[tokio::test]
 async fn an_empty_body_and_a_body_after_a_nil_one_are_kept() {
     // `BODY[] ""` is a body, an empty one: not NoBody.
     let (mut session, _) = Script::new()
