@@ -201,17 +201,23 @@ pub(crate) async fn complete_with(
 /// (#1453): only `add_account_google` and `sign_in_again` call it, after
 /// they check the token logs in to the account. Waits for a refresh of the
 /// account that is out, so a refusal of the old token can't delete the new
-/// one (#1826).
+/// one (#1826). For an account whose removal finished meanwhile, the new
+/// refresh token is revoked at the provider stored for it, `provider_id`,
+/// as `how` finds it (#2393): never the app's provider settings, which have
+/// no revocation endpoint (#1508). Not waited for.
 pub(crate) async fn attach_with(
     secrets: &dyn mailcrane_core::secrets::SecretStore,
     scope: &str,
     sign_in_id: &str,
     account_id: i64,
+    provider_id: &str,
+    how: &crate::account::Revocation,
 ) -> Result<(), OAuthFailure> {
     let (tokens, finished) = sessions()
         .finished
         .remove(sign_in_id)
         .ok_or(OAuthFailure::NoSuchSignIn)?;
+    let provider = (how.provider)(provider_id);
     let saved = token_cache()
         .save_signed_in(
             secrets,
@@ -220,6 +226,8 @@ pub(crate) async fn attach_with(
             &tokens,
             now(),
             mailcrane_core::account::stored::OAUTH_TIMEOUT,
+            provider.as_ref(),
+            &how.extra_roots,
         )
         .await;
     if let Err(core::OAuthError::Network) = saved {
@@ -333,7 +341,8 @@ mod tests {
         );
 
         let secrets = MemorySecretStore::new();
-        attach_with(&secrets, "file:test.db", &id, 42)
+        let how = crate::account::Revocation::default();
+        attach_with(&secrets, "file:test.db", &id, 42, "google", &how)
             .await
             .expect("attach");
         assert_eq!(
@@ -341,7 +350,7 @@ mod tests {
             vec![SecretKey::oauth_refresh_token(42).as_str().to_owned()]
         );
         assert_eq!(
-            attach_with(&secrets, "file:test.db", &id, 42).await,
+            attach_with(&secrets, "file:test.db", &id, 42, "google", &how).await,
             Err(OAuthFailure::NoSuchSignIn)
         );
     }
