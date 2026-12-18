@@ -134,11 +134,16 @@ pub enum KeyError {
     #[error("part of the secret key is missing (a GnuPG stub)")]
     StubbedSecret,
     /// The key's Argon2 passphrase protection asks for more memory or passes
-    /// than [`MAX_ARGON2_MEMORY_EXPONENT`] and [`MAX_ARGON2_PASSES`] allow, or
-    /// one file's protected parts for more work in all: it can't be unlocked
-    /// on a phone, whatever the passphrase (#2116).
+    /// than [`MAX_ARGON2_MEMORY_EXPONENT`] and [`MAX_ARGON2_PASSES`] allow: it
+    /// can't be unlocked on a phone, whatever the passphrase (#2116).
     #[error("the passphrase protection needs more memory or time than a phone has")]
     TooCostly,
+    /// Every protected part of one file is within [`MAX_ARGON2_MEMORY_EXPONENT`]
+    /// and [`MAX_ARGON2_PASSES`], but together they ask for more Argon2 work
+    /// than twice one part's most: fewer passes on each part, or fewer
+    /// protected parts, would fit (#2116).
+    #[error("the file's keys together need more passphrase work than a phone has")]
+    TooCostlyTogether,
     /// Something this version doesn't support.
     #[error("not supported: {what}")]
     Unsupported {
@@ -486,9 +491,10 @@ fn protected_parts(key: &SignedSecretKey) -> impl Iterator<Item = Option<&String
 /// Whether unlocking every key in `keys` (one file) costs no more than a
 /// phone can give: each part within [`MAX_ARGON2_MEMORY_EXPONENT`] and
 /// [`MAX_ARGON2_PASSES`], at most [`MAX_PROTECTED_PARTS`] protected parts,
-/// and twice one part's most Argon2 work in all. `TooCostly` for the memory,
-/// passes or work, `Unsupported` for the count; both are checked before any
-/// key derivation, so a hostile file can't hang an import.
+/// and twice one part's most Argon2 work in all. `TooCostly` for one part's
+/// memory or passes, `TooCostlyTogether` for the work in all, `Unsupported`
+/// for the count; all are checked before any key derivation, so a hostile
+/// file can't hang an import.
 pub fn check_unlock_cost(keys: &[ParsedKey]) -> Result<(), KeyError> {
     let mut parts = 0usize;
     let mut work = 0u64;
@@ -510,7 +516,7 @@ pub fn check_unlock_cost(keys: &[ParsedKey]) -> Result<(), KeyError> {
         });
     }
     if work > MAX_ARGON2_WORK {
-        return Err(KeyError::TooCostly);
+        return Err(KeyError::TooCostlyTogether);
     }
     Ok(())
 }

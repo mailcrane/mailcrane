@@ -1341,10 +1341,14 @@ fn argon2_file(n: usize, m_enc: u8, t: u8) -> Result<(), KeyError> {
 
 #[test]
 fn one_file_is_capped_in_protected_parts_and_in_argon2_work() {
-    // At the per-part cap, two parts fit the file's budget and a third doesn't.
+    // At the per-part cap, two parts fit the file's budget and a third doesn't: each part is within
+    // its own cap, so it's the file's work in all, not `TooCostly`.
     let max = (MAX_ARGON2_MEMORY_EXPONENT, MAX_ARGON2_PASSES);
     assert_eq!(argon2_file(2, max.0, max.1), Ok(()));
-    assert_eq!(argon2_file(3, max.0, max.1), Err(KeyError::TooCostly));
+    assert_eq!(
+        argon2_file(3, max.0, max.1),
+        Err(KeyError::TooCostlyTogether)
+    );
     // Cheap parts: the count cap.
     assert_eq!(argon2_file(MAX_PROTECTED_PARTS, 8, 1), Ok(()));
     assert_eq!(
@@ -1360,6 +1364,34 @@ fn one_file_is_capped_in_protected_parts_and_in_argon2_work() {
         check_unlock_cost(&parse_keys(&fixture("alice.sec.asc")).unwrap()),
         Ok(())
     );
+}
+
+#[test]
+fn parts_each_within_the_cap_but_over_it_together_are_too_costly_together() {
+    // Review's case on #2526: three parts at 256 MiB and 11 passes each, 33 * 2^18 KiB of work in
+    // all, over the file's 32 * 2^18. Every part meets the "256 MiB or less, 16 passes or fewer"
+    // that `TooCostly` tells the user to re-export at, so the file gets its own refusal.
+    let (m_enc, t) = (MAX_ARGON2_MEMORY_EXPONENT, 11);
+    assert_eq!(argon2_file(1, m_enc, t), Ok(()));
+    assert_eq!(argon2_file(2, m_enc, t), Ok(()));
+    assert_eq!(argon2_file(3, m_enc, t), Err(KeyError::TooCostlyTogether));
+    // A primary key and its subkey protected in one key, and a second key: the same three parts.
+    let (mut both, _) =
+        SignedSecretKey::from_armor_single(Cursor::new(argon2_locked_alice(m_enc, t))).unwrap();
+    let sub = both.secret_subkeys.first_mut().unwrap();
+    sub.key = pgp::packet::SecretSubkey::new(sub.key.public_key().clone(), argon2_params(m_enc, t))
+        .unwrap();
+    let both = only(&both.to_armored_bytes(ArmorOptions::default()).unwrap());
+    assert_eq!(check_unlock_cost(std::slice::from_ref(&both)), Ok(()));
+    let keys = [both, only(&argon2_locked_alice(m_enc, t))];
+    assert_eq!(check_unlock_cost(&keys), Err(KeyError::TooCostlyTogether));
+    // One part over its own cap is still `TooCostly`, even in a file over the work cap too.
+    let keys = [
+        only(&argon2_locked_alice(m_enc, t)),
+        only(&argon2_locked_alice(m_enc, t)),
+        only(&argon2_locked_alice(m_enc + 1, t)),
+    ];
+    assert_eq!(check_unlock_cost(&keys), Err(KeyError::TooCostly));
 }
 
 proptest::proptest! {

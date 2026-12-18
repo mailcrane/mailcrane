@@ -796,6 +796,7 @@ fun pgpFailureText(failure: PgpFailure): Int =
         is PgpFailure.StubbedSecret -> R.string.pgp_failure_stubbed_secret
         is PgpFailure.Unsupported -> R.string.pgp_failure_unsupported
         is PgpFailure.TooCostly -> R.string.pgp_failure_too_costly
+        is PgpFailure.TooCostlyTogether -> R.string.pgp_failure_too_costly_together
         is PgpFailure.BadUserId -> R.string.pgp_failure_bad_user_id
         is PgpFailure.NotATestKey -> R.string.pgp_test_keys_only
         is PgpFailure.KeysUnavailable -> R.string.pgp_failure_keys_unavailable

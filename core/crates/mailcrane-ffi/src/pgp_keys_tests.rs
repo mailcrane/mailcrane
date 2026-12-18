@@ -560,6 +560,10 @@ fn every_core_error_maps_to_its_own_code() {
             PgpFailure::Unsupported,
         ),
         (KeyError::TooCostly.into(), PgpFailure::TooCostly),
+        (
+            KeyError::TooCostlyTogether.into(),
+            PgpFailure::TooCostlyTogether,
+        ),
         (KeyError::DifferentKey.into(), PgpFailure::Internal),
         (KeyError::BadUserId.into(), PgpFailure::BadUserId),
         (KeyError::Generate.into(), PgpFailure::Internal),
