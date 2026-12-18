@@ -31,7 +31,10 @@ activity, while waiting on someone), READY-TO-QUEUE, and UNQUEUED (ready to queu
 not in the merge queue: a stuck auto-queue or a lapsed app token; #951, rule 120)
 (cleared at the head, green, QA done or not needed, not queued).
 
-In the ALERTS table (sweep-alerts.ps1), each failing the sweep and in `-Out json`'s `alerts`: QUEUE BLOCKED
+In the ALERTS table (sweep-alerts.ps1), each failing the sweep and in `-Out json`'s `alerts`: SEAT-BLOCKED (#1464: a
+running seat with a board item In progress whose newest session log ends with a tool call with no result for over
+20 min), MAIN PUSH FAILED (#1464: the newest completed ci.yml push run on main didn't succeed; its sha and failing
+job), QUEUE BLOCKED
 (#2128: a cleared head auto-queue refused, with the reason from its note on that head, the owner and the
 note's age) and STAGE-WAIT (#2129: a fleet PR waiting too long for the seat that owns its next step: review
 90 min, queue 60 min, push after findings 120 min; one row per PR, none where UNQUEUED, QUEUE BLOCKED or
@@ -1230,7 +1233,7 @@ function Get-MigrationClashes($Data) {
 . (Join-Path $PSScriptRoot 'queued-rules.ps1')   # Resolve-PrFiles (#2436)
 . (Join-Path $PSScriptRoot 'board-route.ps1')
 . (Join-Path $PSScriptRoot 'sweep-flaky.ps1')
-. (Join-Path $PSScriptRoot 'sweep-alerts.ps1')   # NIGHTLY-FAILED, FLAKY-UNSPECCED, FINDINGS-STALE, TUNNEL-DOWN (#2012), QUEUE BLOCKED (#2128), STAGE-WAIT (#2129)
+. (Join-Path $PSScriptRoot 'sweep-alerts.ps1')   # NIGHTLY-FAILED, FLAKY-UNSPECCED, FINDINGS-STALE, TUNNEL-DOWN (#2012), QUEUE BLOCKED (#2128), STAGE-WAIT (#2129), SEAT-BLOCKED and MAIN PUSH FAILED (#1464)
 
 if ($env:PR_SWEEP_LIB) { return }
 
@@ -1429,10 +1432,20 @@ $alertNow = $Now.ToUniversalTime()
 $alertIn = if ($Json) { $data.alertInputs } else { $null }
 if ($alertIn -or (-not $NoAlerts -and -not $Report -and -not $Json -and -not $env:PR_SWEEP_GH -and $Out -eq 'table' -and -not $env:GITHUB_ACTIONS)) {
     $nightlyRuns = $null; $nightlyJobs = $null; $openIssues = $null; $tunnel = $null; $flakyTruncated = $false
+    $mainRuns = $null; $mainJobs = $null; $blockedTasks = @(); $blockedLogs = @{}
     if ($alertIn) {
+        $mainRuns = @()   # a fixture without mainPushRuns has no failed push run to show
         if ($alertIn.PSObject.Properties['nightlyRuns']) { $nightlyRuns = @($alertIn.nightlyRuns) }
         if ($alertIn.PSObject.Properties['nightlyFailedJobs']) { $nightlyJobs = @($alertIn.nightlyFailedJobs) }
         if ($alertIn.PSObject.Properties['openIssues']) { $openIssues = @($alertIn.openIssues) }
+        if ($alertIn.PSObject.Properties['mainPushRuns']) { $mainRuns = @($alertIn.mainPushRuns) }
+        if ($alertIn.PSObject.Properties['mainPushFailedJobs']) { $mainJobs = @($alertIn.mainPushFailedJobs) }
+        if ($alertIn.PSObject.Properties['seatTasks']) { $blockedTasks = @(@($alertIn.seatTasks) | ForEach-Object { [pscustomobject]@{ Seat = "$($_.seat)"; Item = "$($_.item)" } }) }
+        if ($alertIn.PSObject.Properties['seatLogs']) {
+            foreach ($l in @($alertIn.seatLogs)) {
+                $blockedLogs["$($l.seat)"] = [pscustomobject]@{ Found = [bool]$l.found; Modified = $(if ($l.modified) { [datetime]$l.modified } else { $null }); Pending = "$($l.pendingTool)"; Unreadable = [bool]$l.unreadable }
+            }
+        }
         if ($alertIn.tunnel) { $tunnel = @{ Down = [bool]$alertIn.tunnel.down; Since = $(if ($alertIn.tunnel.since) { [datetime]$alertIn.tunnel.since } else { $null }) } }
     } else {
         # Each read has its own try: one failing never wipes another's result. gh reads go through Invoke-Gh
@@ -1448,6 +1461,32 @@ if ($alertIn -or (-not $NoAlerts -and -not $Report -and -not $Json -and -not $en
                 } catch { $nightlyJobs = $null }
             }
         } catch { Write-Warning "pr-sweep: nightly read failed: $($_.Exception.Message)"; $nightlyRuns = $null }
+        # MAIN PUSH FAILED (#1464): the newest ci.yml push runs on main, and the newest completed one's failing jobs.
+        try {
+            $mr = Invoke-Gh @('run', 'list', '--repo', $Repo, '--workflow', 'ci.yml', '--branch', 'main', '--event', 'push', '--limit', '5', '--json', 'databaseId,status,conclusion,url,createdAt,headSha')
+            if ($null -ne $mr) { $mainRuns = ConvertFrom-JsonList $mr }
+            $mainLatest = @($mainRuns | Where-Object { $_ -and "$($_.status)" -eq 'completed' } | Sort-Object { [datetime]$_.createdAt } -Descending | Select-Object -First 1)
+            if ($mainLatest.Count -gt 0 -and "$($mainLatest[0].conclusion)" -in 'failure', 'timed_out', 'startup_failure', 'cancelled') {
+                try {
+                    $mj = Invoke-Gh @('run', 'view', "$($mainLatest[0].databaseId)", '--repo', $Repo, '--json', 'jobs')
+                    if ($mj) {
+                        $mjobs = @(($mj | ConvertFrom-Json).jobs)
+                        $mainJobs = @($mjobs | Where-Object { "$($_.conclusion)" -in 'failure', 'timed_out' } | ForEach-Object { "$($_.name)" })
+                        # A run cut off by a timeout shows its jobs as cancelled: name them, marked.
+                        if ($mainJobs.Count -eq 0) { $mainJobs = @($mjobs | Where-Object { "$($_.conclusion)" -eq 'cancelled' } | ForEach-Object { "$($_.name) (cancelled)" }) }
+                    }
+                } catch { $mainJobs = $null }
+            }
+        } catch { Write-Warning "pr-sweep: main push read failed: $($_.Exception.Message)"; $mainRuns = $null }
+        # SEAT-BLOCKED (#1464): each running seat with a board item In progress, and the end of its newest session log.
+        try {
+            if ($null -ne $runningSeats -and $data.data.organization) {
+                $blockedTasks = @(Get-InProgressSeatTasks $data $runningSeats)
+                $blockedRoot = if ($SessionRoot) { $SessionRoot } elseif (-not $ProcessFile) { Join-Path $HOME '.claude\projects' } else { $null }
+                if (-not $blockedRoot) { $blockedTasks = @() }   # no transcripts to read (-ProcessFile): nothing to judge
+                foreach ($bt in $blockedTasks) { $blockedLogs["$($bt.Seat)"] = Read-SeatLogState $blockedRoot "$($bt.Seat)" }
+            }
+        } catch { Write-Warning "pr-sweep: seat log read failed: $($_.Exception.Message)"; $blockedTasks = @() }
         # Flaky candidates by search (a plain list is newest-first and cut at its limit, and the repo has more
         # open issues than that): two title searches and the label, merged. A search at its limit is flagged.
         try {
@@ -1475,6 +1514,8 @@ if ($alertIn -or (-not $NoAlerts -and -not $Report -and -not $Json -and -not $en
     $alerts += @(Get-NightlyRows $nightlyRuns $nightlyJobs)
     $alerts += @(Get-FlakyRows $openIssues $alertNow $NotNow $flakyTruncated)
     $alerts += @(Get-TunnelRows $rows $tunnel $alertNow)
+    $alerts += @(Get-SeatBlockedRows $blockedTasks $blockedLogs $alertNow)
+    $alerts += @(Get-MainPushRows $mainRuns $mainJobs)
 }
 $alerts += @(Get-FindingsStaleRows $data $alertNow $NotNow)
 # QUEUE BLOCKED (#2128) and STAGE-WAIT (#2129), from data already read: no further call per PR (rule 128).
