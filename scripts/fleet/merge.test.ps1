@@ -388,12 +388,12 @@ try {
     $env:FAKE_CHECKRUNS = New-HeadRun 'success' 'completed' '2026-12-18T05:26:56Z' ('f' * 40)
     Test-Merge 'dispatched green on another head_sha' (New-Pr -CiRuns $noCi) 2 'ci-ok on the head is missing'
     $env:FAKE_CHECKRUNS = New-HeadRun 'success' 'completed' '2026-12-18T05:26:56Z' $headSha 'some-app'
+    Test-Merge 'dispatched green from another app' (New-Pr -CiRuns $noCi) 2 'ci-ok on the head is missing'
     # #2447: a green job named ci-ok from another workflow file is not ci.yml's.
     $env:FAKE_CHECKRUNS = New-HeadRun 'success'
     $env:FAKE_RUN_PATH = '.github/workflows/other.yml'
     Test-Merge 'dispatched green ci-ok from another workflow' (New-Pr -CiRuns $noCi) 2 'ci-ok on the head is missing'
     $env:FAKE_RUN_PATH = ''
-    Test-Merge 'dispatched green from another app' (New-Pr -CiRuns $noCi) 2 'ci-ok on the head is missing'
     # A rollup ci-ok already green: no read at all, even when the read would fail.
     $env:FAKE_CHECKRUNS_FAIL = '1'
     Test-Merge 'rollup green: no check-runs read' (New-Pr) 0 'passes every check \(dry run' -Extra @('-DryRun')

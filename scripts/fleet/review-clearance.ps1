@@ -93,6 +93,7 @@ function Read-HeadCiRuns([string] $Repo, [string] $Head, [string] $Name, [string
     $raw = Invoke-Gh @('api', '--paginate', "repos/$Repo/commits/$Head/check-runs?check_name=$Name&per_page=100", '--jq', $filter)
     if ($null -eq $raw) { return $null }
     $runs = New-Object System.Collections.Generic.List[object]
+    $paths = @{}
     foreach ($line in @("$raw" -split "\r?\n" | Where-Object { $_.Trim() })) {
         try { $r = $line | ConvertFrom-Json -ErrorAction Stop } catch { return $null }
         if ($null -eq $r -or $r -isnot [pscustomobject]) { return $null }
@@ -100,7 +101,9 @@ function Read-HeadCiRuns([string] $Repo, [string] $Head, [string] $Name, [string
         # Only a run of ci.yml (#2447): another workflow's job named like it must not pass the gate. The run's
         # workflow path comes from /actions/runs/<id>, the id from details_url; a lookup that fails fails the read.
         if ("$($r.details_url)" -notmatch '/actions/runs/(\d+)') { return $null }
-        $path = Invoke-Gh @('api', "repos/$Repo/actions/runs/$($Matches[1])", '--jq', '.path')
+        $runId = $Matches[1]
+        if (-not $paths.ContainsKey($runId)) { $paths[$runId] = Invoke-Gh @('api', "repos/$Repo/actions/runs/$runId", '--jq', '.path') }
+        $path = $paths[$runId]
         if ($null -eq $path -or -not "$path".Trim()) { return $null }
         if ("$path".Trim() -ne $Workflow) { continue }
         $runs.Add([pscustomobject]@{

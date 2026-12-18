@@ -151,7 +151,12 @@ $script:runPaths = @{ '7' = '.github/workflows/ci.yml.bak' }
 $script:statuses = Run-Line
 $r = Read-HeadCiRuns 'o/r' $h 'ci-ok'
 Check ($null -ne $r -and @($r).Count -eq 0) 'a path that only starts with ci.yml is not ci.yml'
+$script:runPaths = @{ '7' = '.github/workflows/ci.yml' }
+$script:statuses = (Run-Line -Url 'https://github.com/o/r/actions/runs/7/job/1') + "`n" + (Run-Line -Url 'https://github.com/o/r/actions/runs/7/job/2')
+$r = Read-HeadCiRuns 'o/r' $h 'ci-ok'
+Check (@($r).Count -eq 2) 'two ci-ok jobs of one ci.yml run are both kept'
 $script:runPaths = @{}
+$script:statuses = Run-Line
 Check ($null -eq (Read-HeadCiRuns 'o/r' $h 'ci-ok')) 'a failed run lookup is a failed read'
 $script:statuses = Run-Line -Url 'https://example.com/nothing'
 Check ($null -eq (Read-HeadCiRuns 'o/r' $h 'ci-ok')) 'a details_url with no run id is a failed read'
