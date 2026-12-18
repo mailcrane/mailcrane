@@ -160,6 +160,11 @@ data class GroupSections(
     val debugTools: @Composable () -> Unit = {},
     /** The trusted picture senders' page for every account (#2024), with its Back. */
     val trustedImages: @Composable (onBack: () -> Unit) -> Unit = {},
+    /**
+     * The own S/MIME certificates' screen (#669), with its Back: null while the crypto flag is off, so Advanced shows
+     * no row and the screen can't be reached.
+     */
+    val smimeCertificates: (@Composable (onBack: () -> Unit) -> Unit)? = null,
 )
 
 /**
@@ -191,6 +196,9 @@ fun SettingsGroupScreen(
         SettingsScreenId.Advanced -> AdvancedScreen(sections, onOpen, onBack)
         SettingsScreenId.PushWakeUps -> PushWakeUpsScreen(sections, onBack)
         SettingsScreenId.TrustedImages -> sections.trustedImages(onBack)
+        // With the flag off (a screen restored after it was turned off) there is no S/MIME screen: Advanced instead.
+        SettingsScreenId.SmimeCertificates ->
+            sections.smimeCertificates?.invoke(onBack) ?: AdvancedScreen(sections, onOpen, onBack)
         SettingsScreenId.Encryption,
         SettingsScreenId.Top,
         SettingsScreenId.About,

@@ -1,0 +1,82 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- S/MIME (#669): shown only behind the crypto flag. -->
+<resources>
+    <!-- The Advanced row and the screen it opens. -->
+    <string name="smime_certificates_title">S/MIME certificates</string>
+    <!-- Glosses "S/MIME" once (P2). -->
+    <string name="smime_certificates_row_summary">A standard for signed and encrypted mail used by many employers</string>
+    <!-- Words search finds the row by. -->
+    <string name="smime_search_syn_certificate">S/MIME, certificate, .p12, .pfx, encryption keys, signing</string>
+    <string name="smime_empty">Import a certificate file (.p12 or .pfx) from your email provider or employer, and Mailcrane can sign and decrypt with it. Its private key stays in this phone\'s secure storage and can\'t be exported again.</string>
+    <string name="smime_import">Import a certificate</string>
+    <string name="smime_account">Account</string>
+    <string name="smime_no_account">Add an email account first: a certificate belongs to an account.</string>
+    <string name="smime_loading">Reading your certificates…</string>
+    <string name="smime_list_failed">Your certificates couldn\'t be read.</string>
+    <string name="smime_retry">Try again</string>
+    <string name="smime_ok">OK</string>
+    <string name="smime_cancel">Cancel</string>
+
+    <!-- A certificate row. %1$s is its first address, %2$d how many more it has. -->
+    <string name="smime_more_addresses">%1$s +%2$d</string>
+    <!-- %1$s is a date, such as 12 Dec 2027. -->
+    <string name="smime_valid_until">Valid until %1$s</string>
+    <string name="smime_expired_on">Expired on %1$s</string>
+    <string name="smime_not_valid_until">Not valid until %1$s</string>
+    <string name="smime_key_hardware">Key in secure hardware</string>
+    <string name="smime_key_software">Key in the phone\'s software storage</string>
+    <string name="smime_key_missing">The key isn\'t on this phone: it can\'t sign or decrypt</string>
+    <string name="smime_cant_sign">Can\'t sign</string>
+    <string name="smime_cant_encrypt">Can\'t encrypt</string>
+    <string name="smime_fingerprint">SHA-256 fingerprint</string>
+    <string name="smime_all_addresses">Addresses</string>
+    <string name="smime_subject">Issued to</string>
+    <!-- TalkBack's action names for a row's tap. -->
+    <string name="smime_show_details">Show details</string>
+    <string name="smime_hide_details">Hide details</string>
+
+    <!-- Removing a certificate (P7). %1$s is its address. -->
+    <string name="smime_remove">Remove</string>
+    <!-- What TalkBack reads for a row's Remove button. %1$s is the certificate's address. -->
+    <string name="smime_remove_spoken">Remove the certificate for %1$s</string>
+    <string name="smime_remove_title">Remove the certificate for %1$s?</string>
+    <string name="smime_remove_text">Mailcrane will delete its private key from this phone. Mail already received stays encrypted, and you can\'t read it again unless you import the file again.</string>
+    <string name="smime_removed">Certificate removed</string>
+    <string name="smime_removed_key_left">Removed. Secure storage will clean up the key next time the app starts</string>
+    <string name="smime_remove_failed_title">Couldn\'t remove the certificate</string>
+
+    <!-- Importing. -->
+    <string name="smime_password_title">Enter the file\'s password</string>
+    <string name="smime_password_explain">The password you were given with the certificate file.</string>
+    <string name="smime_password">Password</string>
+    <string name="smime_password_show">Show</string>
+    <string name="smime_password_hide">Hide</string>
+    <string name="smime_no_password">No password</string>
+    <string name="smime_import_button">Import</string>
+    <string name="smime_importing">Importing…</string>
+    <string name="smime_imported">Certificate imported</string>
+    <string name="smime_updated">Certificate updated</string>
+    <string name="smime_import_failed_title">Couldn\'t import the certificate</string>
+    <string name="smime_file_too_big">That file is too big to be a certificate. Pick the .p12 or .pfx file you were given.</string>
+    <string name="smime_file_unreadable">That file couldn\'t be read. Pick it again.</string>
+    <string name="smime_unexpected">Something went wrong. Try again.</string>
+
+    <!-- One sentence and a next step for each code of the core's SmimeFailure (P1). -->
+    <string name="smime_failure_wrong_password">That password doesn\'t open the file. Check it and try again.</string>
+    <string name="smime_failure_malformed">That isn\'t a certificate file Mailcrane can read. Pick the .p12 or .pfx file you were given.</string>
+    <string name="smime_failure_legacy_cipher">This file uses old, insecure encryption: ask whoever issued it for a new file.</string>
+    <string name="smime_failure_over_limit">This file is larger or more complex than a certificate file should be. Ask whoever issued it for a new file.</string>
+    <string name="smime_failure_no_key">This file has no private key. Export it again with its private key included.</string>
+    <string name="smime_failure_no_matching_certificate">The private key in this file has no certificate with it. Ask whoever issued it for a complete file.</string>
+    <string name="smime_failure_unsupported_key">This kind of key isn\'t supported: Mailcrane takes RSA, or P-256/P-384 only. Ask whoever issued it for a new certificate.</string>
+    <string name="smime_failure_bad_certificate">The certificate in this file is damaged. Ask whoever issued it for a new file.</string>
+    <string name="smime_failure_unusable">This certificate can neither sign nor encrypt mail. Ask whoever issued it for an email certificate.</string>
+    <string name="smime_failure_weak_key">This key is too weak (RSA under 2048 bits). Ask whoever issued it for a new certificate.</string>
+    <string name="smime_failure_not_a_test_key">Debug builds accept only example addresses. Use a test certificate for example.org, example.com or example.net.</string>
+    <string name="smime_failure_no_account">That account is gone. Go back and pick another account.</string>
+    <string name="smime_failure_key_invalidated">The phone\'s secure storage lost this key: import the file again.</string>
+    <string name="smime_failure_authentication_required">Secure storage needs a screen lock: set a screen lock, then try again.</string>
+    <string name="smime_failure_key_unsupported">This phone\'s secure storage can\'t hold this kind of key. Ask whoever issued it for an RSA certificate.</string>
+    <string name="smime_failure_key_store">The phone\'s secure storage didn\'t respond. Try again, and restart the phone if it keeps happening.</string>
+    <string name="smime_failure_storage">Mailcrane couldn\'t read or save its data. Free some space on the phone, then try again.</string>
+</resources>

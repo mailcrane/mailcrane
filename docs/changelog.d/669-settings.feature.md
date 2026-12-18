@@ -1,0 +1,1 @@
+S/MIME certificates can be imported in Settings › Advanced › S/MIME certificates, behind the crypto flag (off in every build for now): pick a .p12 or .pfx file, enter its password, and its private key goes into the phone's secure storage. The list shows each certificate's address, how long it is valid and where its key is, and Remove deletes the key from the phone.

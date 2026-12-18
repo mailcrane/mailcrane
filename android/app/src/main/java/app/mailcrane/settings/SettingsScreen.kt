@@ -37,6 +37,7 @@ import androidx.lifecycle.compose.LifecycleResumeEffect
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.viewModelScope
 import app.mailcrane.R
+import app.mailcrane.security.CryptoUi
 import app.mailcrane.settings.groups.AllAccountsScreen
 import app.mailcrane.settings.groups.DENSITY_CHOICES
 import app.mailcrane.settings.groups.GroupSections
@@ -302,6 +303,13 @@ fun SettingsScreen(
                         TrustedImageSendersPage(accounts, onBack = back, key = TRUSTED_IMAGES_ALL)
                     }
                 },
+                // Only with the crypto flag on (#669): off, Advanced has no row and nothing opens the screen.
+                smimeCertificates =
+                    if (CryptoUi.enabled) {
+                        { back -> PageViewModels(SMIME_CERTIFICATES_PAGE) { SmimeCertificatesScreen(accounts, back) } }
+                    } else {
+                        null
+                    },
             )
         CompositionLocalProvider(LocalSettingsHighlight provides highlight) {
             // Advanced opens Push wake-ups, whose Back returns to Advanced (#1282).
@@ -503,6 +511,7 @@ internal fun groupStatus(
         SettingsScreenId.Encryption,
         SettingsScreenId.PushWakeUps,
         SettingsScreenId.TrustedImages,
+        SettingsScreenId.SmimeCertificates,
         SettingsScreenId.Top,
         SettingsScreenId.About,
         SettingsScreenId.Account,

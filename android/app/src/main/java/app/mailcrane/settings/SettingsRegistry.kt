@@ -3,6 +3,7 @@ package app.mailcrane.settings
 import androidx.annotation.StringRes
 import androidx.compose.runtime.saveable.Saver
 import app.mailcrane.R
+import app.mailcrane.security.CryptoUi
 import java.text.Normalizer
 
 /**
@@ -27,6 +28,9 @@ enum class SettingsScreenId(
 
     /** Every account's trusted picture senders, opened from Privacy & security (#2024). */
     TrustedImages(R.string.settings_trusted_images_title),
+
+    /** Own S/MIME certificates, opened from Advanced behind the crypto flag (#669) until an Encryption keys screen. */
+    SmimeCertificates(R.string.smime_certificates_title),
     About(R.string.about_title),
 
     /** One account's page; a breadcrumb names the account instead. */
@@ -43,6 +47,7 @@ enum class SettingsScreenId(
             when (this) {
                 Top -> null
                 PushWakeUps -> Advanced
+                SmimeCertificates -> Advanced
                 TrustedImages -> PrivacyAndSecurity
                 else -> Top
             }
@@ -84,6 +89,8 @@ data class SettingsShown(
     val appLockOn: Boolean = true,
     val notificationsOn: Boolean = true,
     val accountCount: Int = 1,
+    /** Whether the crypto screens are on ([CryptoUi.enabled], #669): off, S/MIME's row is neither shown nor found. */
+    val cryptoUi: Boolean = CryptoUi.enabled,
 )
 
 /** One setting, as search finds it (#772 part 1). */
@@ -271,6 +278,14 @@ val settingsRegistry: List<SettingEntry> =
             R.string.settings_background_download_summary,
             listOf(R.string.search_syn_wifi, R.string.search_syn_data),
             SettingsScreenId.Advanced,
+        ),
+        SettingEntry(
+            "smime_certificates",
+            R.string.smime_certificates_title,
+            R.string.smime_certificates_row_summary,
+            listOf(R.string.smime_search_syn_certificate),
+            SettingsScreenId.Advanced,
+            available = { it.cryptoUi },
         ),
         // About.
         SettingEntry(
