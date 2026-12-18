@@ -124,12 +124,11 @@ pub(crate) async fn post_form(
 /// The request and its reply, on a connection of their own.
 ///
 /// What the app owns is wiped: the request body (#2398) and the reply body,
-/// read into one buffer sized once (#2415, [`read_body`]). What it doesn't
-/// own isn't, and the app cannot reach it: hyper's read buffer, which holds
-/// the reply's head and body as they came; rustls' buffers, which hold each
-/// TLS record of the reply decrypted; the kernel's socket buffers; and
-/// serde_json's scratch buffer, which holds a token string only if it has a
-/// JSON escape other than `\/` (`flow::token_request`). hyper's and rustls'
+/// read into one buffer sized once (#2415, [`read_body`]), and the strings
+/// decoded from it (`reply::TokenReply`). What it doesn't own isn't, and the
+/// app cannot reach it: hyper's read buffer, which holds the reply's head
+/// and body as they came; rustls' buffers, which hold each TLS record of
+/// the reply decrypted; and the kernel's socket buffers. hyper's and rustls'
 /// buffers are freed, unwiped, when the connection task is dropped: it is
 /// aborted when this function returns or is cancelled by `post_form`'s
 /// timeout ([`AbortOnDrop`]), and the runtime drops it soon after.

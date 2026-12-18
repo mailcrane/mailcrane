@@ -2,10 +2,9 @@
 
 use std::time::Duration;
 
-use serde_json::Value;
-
 use super::http::{form, post_form};
 use super::pkce::{random_token, CodeVerifier};
+use super::reply::TokenReply;
 use super::{OAuthError, OAuthProvider};
 use zeroize::Zeroizing;
 
@@ -65,18 +64,6 @@ impl Tokens {
         if let Some(refresh) = &mut self.refresh_token {
             refresh.zeroize();
         }
-    }
-}
-
-/// Wipes every string in `value`, such as a token endpoint's reply once the
-/// tokens are taken out (#521). Keys aren't secret and stay.
-fn wipe_json(value: &mut Value) {
-    use zeroize::Zeroize;
-    match value {
-        Value::String(s) => s.zeroize(),
-        Value::Array(items) => items.iter_mut().for_each(wipe_json),
-        Value::Object(map) => map.values_mut().for_each(wipe_json),
-        _ => {}
     }
 }
 
@@ -331,13 +318,12 @@ async fn token_request(
     timeout: Duration,
 ) -> Result<Tokens, OAuthError> {
     let reply = post_form(&provider.token_endpoint, body, extra_roots, timeout).await?;
-    // The body and the parsed reply hold the tokens: both are wiped once the
-    // tokens are taken out (#521). The body is wiped when `reply` is dropped
-    // (#2415). serde_json copies a string out of it as it is, unless it has
-    // a JSON escape, which it first decodes in a scratch buffer of its own,
-    // freed unwiped. So `\/`, which some encoders write for every `/` (as in
-    // Google's `1//` refresh tokens), is decoded first in a wiped copy
-    // ([`unescape_solidus`]); tokens have no other escape (`\u00e9`).
+    // The body holds the tokens: it is wiped when `reply` is dropped
+    // (#2415). It is read in place by [`TokenReply::parse`], which keeps
+    // each string it decodes in a buffer that is wiped when dropped, on
+    // every path: a token with an escape, a reply that breaks after a
+    // token, a repeated key (#2418 review, #2417). The tokens are moved out
+    // of it into `Tokens`, which wipes them (#521).
     // RFC 6749 §5.2 errors come as a 4xx with a JSON body. A server error, a
     // rate limit or a body that isn't JSON (an outage or proxy page) says
     // nothing about the grant: try again later, never "refused" (#740 review).
@@ -345,105 +331,51 @@ async fn token_request(
     if status >= 500 || status == 429 {
         return Err(OAuthError::Network);
     }
-    let body = unescape_solidus(&reply.body);
+    let parsed = TokenReply::parse(&reply.body);
     drop(reply);
-    // Parsed and checked for trailing bytes in two steps, so a reply whose
-    // JSON is whole but followed by more (a proxy's banner) is wiped before
-    // it is refused (#2415 review).
-    let mut values = serde_json::Deserializer::from_slice(&body).into_iter::<Value>();
-    let parsed = match values.next() {
-        Some(Ok(mut json)) => {
-            let rest = &body[values.byte_offset()..];
-            // RFC 8259 §2: the only bytes allowed after the value.
-            if rest
-                .iter()
-                .all(|b| matches!(b, b' ' | b'\t' | b'\n' | b'\r'))
-            {
-                Some(json)
-            } else {
-                wipe_json(&mut json);
-                None
-            }
-        }
-        _ => None,
-    };
-    let Some(mut json) = parsed else {
+    let Some(parsed) = parsed else {
         return Err(if (200..300).contains(&status) {
             OAuthError::Malformed
         } else {
             OAuthError::Network
         });
     };
-    let tokens = tokens_from_reply(status, &json);
-    wipe_json(&mut json);
-    tokens
-}
-
-/// `body` with every `\/` in a JSON string decoded to `/`, in a copy that is
-/// wiped when dropped, so serde_json never decodes it in its own scratch
-/// buffer, which it frees unwiped (#2415 review). RFC 8259 §7: `\/` is `/`.
-/// Every other escape, `\\` included, is copied as it is.
-fn unescape_solidus(body: &[u8]) -> Zeroizing<Vec<u8>> {
-    let mut out = Zeroizing::new(Vec::with_capacity(body.len()));
-    let mut in_string = false;
-    let mut bytes = body.iter().copied();
-    while let Some(b) = bytes.next() {
-        match b {
-            b'"' => in_string = !in_string,
-            b'\\' if in_string => match bytes.next() {
-                Some(b'/') => {
-                    out.push(b'/');
-                    continue;
-                }
-                Some(next) => {
-                    out.push(b);
-                    out.push(next);
-                    continue;
-                }
-                None => {}
-            },
-            _ => {}
-        }
-        out.push(b);
-    }
-    out
+    tokens_from_reply(status, parsed)
 }
 
 /// The tokens in a token endpoint's reply with `status`, or why there are none.
-fn tokens_from_reply(status: u16, json: &Value) -> Result<Tokens, OAuthError> {
+fn tokens_from_reply(status: u16, mut reply: TokenReply) -> Result<Tokens, OAuthError> {
     if !(200..300).contains(&status) {
         // RFC 6749 §5.2: the error code, never shown or logged as text.
-        return Err(match json.get("error").and_then(Value::as_str) {
+        return Err(match reply.error.as_deref().map(String::as_str) {
             Some("invalid_grant") => OAuthError::ReauthRequired,
             _ => OAuthError::Refused,
         });
     }
     // RFC 6749 §5.1: token_type is case-insensitive; we only use Bearer.
-    // Checked before the token is copied out, so no refusal drops a copy
-    // that isn't wiped (#2224 review): from here on it goes straight into
-    // `Tokens`, which wipes it.
-    let bearer = json
-        .get("token_type")
-        .and_then(Value::as_str)
+    let bearer = reply
+        .token_type
+        .as_deref()
         .is_some_and(|t| t.eq_ignore_ascii_case("bearer"));
     if !bearer {
         return Err(OAuthError::Malformed);
     }
-    let access_token = json
-        .get("access_token")
-        .and_then(Value::as_str)
-        .filter(|t| !t.is_empty())
-        .ok_or(OAuthError::Malformed)?
-        .to_owned();
+    // Each token's buffer is moved into `Tokens`, which wipes it, never
+    // copied (#2224 review); what is left of the reply is wiped as it drops.
+    let access_token = take_nonempty(&mut reply.access_token).ok_or(OAuthError::Malformed)?;
     Ok(Tokens {
         access_token,
-        expires_in: json.get("expires_in").and_then(Value::as_u64),
-        refresh_token: json
-            .get("refresh_token")
-            .and_then(Value::as_str)
-            .filter(|t| !t.is_empty())
-            .map(str::to_owned),
+        expires_in: reply.expires_in,
+        refresh_token: take_nonempty(&mut reply.refresh_token),
     })
+}
+
+/// The string in `slot`, moved out without a copy, unless there is none or
+/// it is empty.
+fn take_nonempty(slot: &mut Option<Zeroizing<String>>) -> Option<String> {
+    slot.as_mut()
+        .filter(|s| !s.is_empty())
+        .map(|s| std::mem::take(&mut **s))
 }
 
 /// Compares without stopping at the first difference.
@@ -458,18 +390,17 @@ fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
 mod tests {
     /// #2224 review: only a Bearer reply gives tokens (RFC 6749 §5.1, the
     /// type is case-insensitive); any other type, or none, is malformed
-    /// before the access token is copied out of the reply.
+    /// before the access token is moved out of the reply.
     #[test]
     fn only_a_bearer_reply_gives_tokens() {
         let reply = |token_type: Option<&str>| {
-            let mut json = serde_json::json!({
-                "access_token": "secret-access",
-                "expires_in": 3600,
-            });
-            if let Some(t) = token_type {
-                json["token_type"] = Value::from(t);
-            }
-            tokens_from_reply(200, &json)
+            let body = match token_type {
+                Some(t) => format!(
+                    r#"{{"access_token":"secret-access","expires_in":3600,"token_type":"{t}"}}"#
+                ),
+                None => r#"{"access_token":"secret-access","expires_in":3600}"#.to_owned(),
+            };
+            tokens_from_reply(200, TokenReply::parse(body.as_bytes()).expect("json"))
         };
         for token_type in [Some("mac"), Some("DPoP"), Some(""), None] {
             assert!(
@@ -480,38 +411,37 @@ mod tests {
         for token_type in ["Bearer", "bearer", "BEARER"] {
             let tokens = reply(Some(token_type)).expect(token_type);
             assert_eq!(tokens.access_token, "secret-access");
+            assert_eq!(tokens.expires_in, Some(3600));
         }
         // A Bearer reply without a token is still malformed.
-        let empty = serde_json::json!({"access_token": "", "token_type": "Bearer"});
+        let empty = TokenReply::parse(br#"{"access_token":"","token_type":"Bearer"}"#);
         assert!(matches!(
-            tokens_from_reply(200, &empty),
+            tokens_from_reply(200, empty.expect("json")),
             Err(OAuthError::Malformed)
         ));
     }
 
-    /// #521: dropping wipes both tokens, and a reply's strings are wiped.
+    /// RFC 6749 §5.2: an error reply's code, read the same way.
     #[test]
-    fn only_an_escaped_slash_in_a_string_is_decoded() {
+    fn an_error_reply_says_whether_the_grant_is_gone() {
         for (body, expected) in [
-            (r#"{"t":"1\/\/a"}"#, r#"{"t":"1//a"}"#),
-            // An escaped backslash, then a plain slash: both stay.
-            (r#"{"t":"a\\/b"}"#, r#"{"t":"a\\/b"}"#),
-            // An escaped quote doesn't end the string.
-            (r#"{"t":"a\"\/b"}"#, r#"{"t":"a\"/b"}"#),
-            (r#"{"t":"\u00e9\n"}"#, r#"{"t":"\u00e9\n"}"#),
-            // Outside a string, nothing is decoded; a cut-off escape stays.
-            (r#"\/{"t":"a\"#, r#"\/{"t":"a\"#),
+            (r#"{"error":"invalid_grant"}"#, OAuthError::ReauthRequired),
+            (r#"{"error":"invalid_client"}"#, OAuthError::Refused),
+            (r#"{"error":7}"#, OAuthError::Refused),
+            ("[]", OAuthError::Refused),
         ] {
+            let reply = TokenReply::parse(body.as_bytes()).expect(body);
             assert_eq!(
-                std::str::from_utf8(&unescape_solidus(body.as_bytes())).unwrap(),
-                expected,
+                tokens_from_reply(400, reply).err(),
+                Some(expected),
                 "{body}"
             );
         }
     }
 
+    /// #521: dropping wipes both tokens.
     #[test]
-    fn tokens_and_replies_are_wiped() {
+    fn tokens_are_wiped() {
         let mut t = Tokens {
             access_token: "secret-access".into(),
             expires_in: Some(3600),
@@ -520,13 +450,6 @@ mod tests {
         t.wipe();
         assert!(t.access_token.is_empty());
         assert_eq!(t.refresh_token.as_deref(), Some(""));
-        let mut reply =
-            serde_json::json!({"access_token": "a", "nested": [{"refresh_token": "r"}], "n": 3});
-        wipe_json(&mut reply);
-        assert_eq!(
-            reply,
-            serde_json::json!({"access_token": "", "nested": [{"refresh_token": ""}], "n": 3})
-        );
     }
 
     use super::*;
