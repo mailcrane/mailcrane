@@ -3143,6 +3143,12 @@ async fn a_list_entry_with_a_nul_is_skipped_and_the_session_kept() {
     // delimiter is none.
     let raw: Vec<&str> = folders.iter().map(|f| f.raw_name.as_str()).collect();
     assert_eq!(raw, ["Archive", "Flat", "INBOX"]);
+    // A literal name with a NUL, stored before, is kept, not removed.
+    assert!(
+        folders.skipped.contains("Sen\0t\0x"),
+        "{:?}",
+        folders.skipped
+    );
     // `\Trash` and `\Noselect` from the skipped entries reach no folder.
     for folder in &folders {
         assert!(folder.attributes.is_empty(), "{folder:?}");
