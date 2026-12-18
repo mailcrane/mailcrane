@@ -3017,3 +3017,20 @@ async fn an_add_that_cant_open_its_database_keeps_its_sign_in() {
     settled(&server).await;
     assert_eq!(server.revoked(), Vec::<String>::new());
 }
+
+/// #2482 self-review: an expired sign-in a sweep finds possibly in use (a
+/// stored account at the provider, or a database that can't be read) is
+/// kept for a later sweep, which revokes it once the grant is free.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_expired_sign_in_in_use_at_one_sweep_is_revoked_at_a_later_one() {
+    let server = FakeTokenEndpoint::start().await.expect("server");
+    let (sign_in_id, _) = finished_sign_in(&server).await;
+    crate::oauth::backdate_finished(&sign_in_id);
+    let how = revocation(&server, true);
+    assert!(crate::oauth::revoke_expired(&how, &|_| true).is_empty());
+    settled(&server).await;
+    assert_eq!(server.revoked(), Vec::<String>::new(), "kept, not revoked");
+    all_finished(crate::oauth::revoke_expired(&how, &|_| false)).await;
+    none_live(&server).await;
+    assert_eq!(server.revoked(), server.issued_refresh_tokens(), "once");
+}

@@ -443,12 +443,17 @@ impl TokenCache {
     /// [`TokenCache::remove_account`] for a removal that revokes nothing
     /// when `grant_shared`, as another account or sign-in at the provider
     /// may hold the same grant (#2437): a refresh that finishes after the
-    /// removal then drops its rotated token without revoking it.
+    /// removal then drops its rotated token without revoking it. The latest
+    /// removal's answer holds: one that finds the grant no longer shared
+    /// clears what an earlier one left (an unsettled removal, #2482
+    /// self-review), so a later refresh revokes its token.
     pub fn remove_account_sharing(&self, scope: &str, account: i64, grant_shared: bool) {
         let key = (scope.to_owned(), account);
         let mut inner = self.lock();
         if grant_shared {
             inner.shared.insert(key.clone());
+        } else {
+            inner.shared.remove(&key);
         }
         inner.tokens.remove(&key);
         // A second removal (a double tap) after one that succeeded finds
@@ -1090,5 +1095,22 @@ mod tests {
         assert!(!same_secret(b"refresh-2", b"Refresh-2"));
         assert!(!same_secret(b"refresh-2", b"refresh-22"));
         assert!(!same_secret(b"refresh-2", b""));
+    }
+
+    /// #2482 self-review: a removal that finds the grant no longer shared
+    /// clears the mark an unsettled shared one left, so a refresh landing
+    /// after it revokes its rotated token instead of dropping it.
+    #[test]
+    fn a_later_unshared_removal_clears_the_shared_mark() {
+        let cache = super::TokenCache::new();
+        let key = ("scope".to_owned(), 7);
+        cache.remove_account_sharing("scope", 7, true);
+        cache.removal_unsettled("scope", 7);
+        assert!(
+            cache.lock().shared.contains(&key),
+            "left by the unsettled one"
+        );
+        cache.remove_account_sharing("scope", 7, false);
+        assert!(!cache.lock().shared.contains(&key));
     }
 }

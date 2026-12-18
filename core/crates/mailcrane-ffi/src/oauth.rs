@@ -434,48 +434,49 @@ fn unattached(finished: &Finished, how: &crate::account::Revocation) -> Unattach
 /// (#2414), one thread per provider, each token in turn (RFC 7009, best
 /// effort, as `revoke_later` does). Nothing is revoked at a provider while
 /// the grant may be in use (#2425, #2428): `stored_in_use` says a stored
-/// account signs in at that provider id, or a sign-in there is under way
-/// ([`sign_in_waiting`]). Counted as under way from before that check. The
-/// sessions are never locked across a revoke. Returns the revoking threads:
-/// only tests wait for them.
+/// account signs in at that provider id (each id checked on its own, even
+/// at a shared token endpoint, #2482 self-review), or a sign-in there is
+/// under way ([`sign_in_waiting`]). Counted as under way from before that
+/// check. What is skipped is put back with the expired sign-ins when
+/// `keep_skipped`, for a later sweep once the grant is free (or the
+/// database reads again), within the cap `sessions` keeps; otherwise it is
+/// dropped unrevoked. The sessions are never locked across a revoke.
+/// Returns the revoking threads: only tests wait for them.
 fn revoke_unattached(
     entries: Vec<Finished>,
     how: &crate::account::Revocation,
     stored_in_use: &dyn Fn(&str) -> bool,
+    keep_skipped: bool,
 ) -> Vec<std::thread::JoinHandle<()>> {
-    // server → provider, its id and the tokens to revoke there
-    let mut by_server: HashMap<
-        String,
-        (OAuthProvider, String, Vec<mailcrane_core::secrets::Secret>),
-    > = HashMap::new();
-    for mut finished in entries {
+    // (server, provider id) → its provider and the sign-ins to revoke there
+    let mut by_provider: HashMap<(String, String), (OAuthProvider, Vec<Finished>)> = HashMap::new();
+    for finished in entries {
         let Unattached::Revoke(provider) = unattached(&finished, how) else {
             tracing::info!("unused sign-in's token not revoked: no endpoint");
             continue;
         };
-        // Moved out, not copied: `Tokens` wipes what is left.
-        let Some(refresh) = finished.tokens.refresh_token.take() else {
-            continue;
-        };
-        by_server
-            .entry(std::mem::take(&mut finished.server))
-            .or_insert_with(|| {
-                (
-                    *provider,
-                    std::mem::take(&mut finished.provider),
-                    Vec::new(),
-                )
-            })
-            .2
-            .push(mailcrane_core::secrets::Secret::from_string(refresh));
+        by_provider
+            .entry((finished.server.clone(), finished.provider.clone()))
+            .or_insert_with(|| (*provider, Vec::new()))
+            .1
+            .push(finished);
     }
     let mut threads = Vec::new();
-    for (server, (provider, provider_id, tokens)) in by_server {
+    for ((server, provider_id), (provider, group)) in by_provider {
         let revoking = core::Revoking::start(&provider);
         if stored_in_use(&provider_id) || sign_ins_waiting_at(&server) {
             tracing::info!("unused sign-in's token not revoked: grant may be in use");
+            if keep_skipped {
+                sessions().expired.extend(group);
+            }
             continue;
         }
+        // Moved out, not copied: `Tokens` wipes what is left.
+        let tokens = group
+            .into_iter()
+            .filter_map(|mut f| f.tokens.refresh_token.take())
+            .map(mailcrane_core::secrets::Secret::from_string)
+            .collect();
         threads.extend(crate::account::revoke_later(
             None,
             provider,
@@ -516,7 +517,7 @@ pub(crate) fn discard_finished(
         tracing::info!("refused sign-in's token not revoked: grant may be in use");
         return Vec::new();
     }
-    revoke_unattached(vec![finished], how, stored_in_use)
+    revoke_unattached(vec![finished], how, stored_in_use, false)
 }
 
 /// Revokes the refresh tokens of finished sign-ins no account kept within
@@ -557,7 +558,7 @@ pub(crate) fn revoke_expired(
             })
             .collect()
     };
-    revoke_unattached(ours, how, stored_in_use)
+    revoke_unattached(ours, how, stored_in_use, true)
 }
 
 /// Whether a sign-in at `provider` is under way (#2413 review): started and
