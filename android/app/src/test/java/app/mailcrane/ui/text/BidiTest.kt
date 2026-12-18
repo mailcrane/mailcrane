@@ -11,7 +11,10 @@ import androidx.compose.ui.platform.LocalClipboard
 import androidx.compose.ui.test.junit4.createComposeRule
 import androidx.test.core.app.ApplicationProvider
 import app.mailcrane.R
+import app.mailcrane.core.AccountSummary
+import app.mailcrane.core.IdentitySummary
 import app.mailcrane.core.MessageAddress
+import app.mailcrane.ui.compose.fromChoicesOf
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
@@ -285,6 +288,8 @@ class BidiTest {
                 "\u200E", // LRM
                 "\u202E\u200F", // an override and RLM
                 " \u3164\u200E \u200B\t", // hidden characters mixed with spaces and a mark
+                "\u0085", // NEL: white space to Rust's char::is_whitespace, not to Java's Character.isWhitespace
+                "\u00A0\u2007\u202F\u3000", // no-break and ideographic spaces
                 "\u200B".repeat(10_000),
             )
         for (name in hidden) {
@@ -308,6 +313,8 @@ class BidiTest {
                 "\u3164x\u3164",
                 // A lone combining mark isn't in the core's list, so the core sends it as a name.
                 "\u0301",
+                // U+001F is white space to Java but not to Rust's char::is_whitespace (#2502 review).
+                "\u001F",
             )
         for (name in visible) {
             assertEquals(name, name, shownName(name))
@@ -318,5 +325,52 @@ class BidiTest {
                 addressLabel(name, "me@example.org", ::isSentAsName),
             )
         }
+    }
+
+    /**
+     * #2502 review: an identity whose name the core sends as no name goes out with the account's name (the core's
+     * `sender`: `from_name(..).or(account_name)`), so the From picker labels it that way, not as the address alone.
+     */
+    @Test
+    fun anIdentityWithAnInvisibleNameIsListedWithTheAccountsName() {
+        fun identity(
+            id: String,
+            name: String,
+            email: String,
+        ) = IdentitySummary(
+            identityId = id,
+            name = name,
+            email = email,
+            isWildcard = false,
+            bcc = emptyList(),
+            replyTo = emptyList(),
+            signature = "",
+        )
+        val ann = AccountSummary(1, "ann@example.org", "Ann")
+        val identities =
+            listOf(
+                identity("i-1", "\u3164", "sales@example.org"),
+                identity("i-2", "\u200B\uDB40\uDC41", "help@example.org"),
+                identity("i-3", "Desk", "desk@example.org"),
+            )
+        assertEquals(
+            listOf(
+                "\u2068Ann\u2069 \u2066<sales@example.org>\u2069",
+                "\u2068Ann\u2069 \u2066<help@example.org>\u2069",
+                "\u2068Desk\u2069 \u2066<desk@example.org>\u2069",
+            ),
+            fromChoicesOf(listOf(ann), mapOf(1L to identities), null, null).map { it.label },
+        )
+        // An account with no name of its own: the address alone, as From carries it.
+        val unnamed = ann.copy(displayName = "\u3164")
+        assertEquals(
+            "\u2066sales@example.org\u2069",
+            fromChoicesOf(listOf(unnamed), mapOf(1L to identities.take(1)), null, null).single().label,
+        )
+        // The account's own line: the address alone for a name of only U+3164.
+        assertEquals(
+            "\u2066ann@example.org\u2069",
+            fromChoicesOf(listOf(unnamed), emptyMap(), null, null).single().label,
+        )
     }
 }

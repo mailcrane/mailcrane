@@ -33,6 +33,16 @@ internal fun nameAndAddress(
 
 internal fun accountLabel(account: AccountSummary): String = nameAndAddress(account.displayName, account.email)
 
+/**
+ * The name From carries for an identity named [identityName] of [account]: its own, or the account's when the core
+ * sends the identity's as no name ([isSentAsName]), as the core's `sender` does with `from_name(..).or(account_name)`
+ * (#2502 review).
+ */
+private fun sentName(
+    identityName: String,
+    account: AccountSummary,
+): String = identityName.takeIf(::isSentAsName) ?: account.displayName
+
 /** An identity is listed by its address; `*@domain` is a pattern, never an address to pick. */
 private fun IdentitySummary.pickable(): Boolean = !isWildcard && !email.startsWith("*")
 
@@ -60,7 +70,7 @@ internal fun fromChoicesOf(
                 FromChoice(
                     account.id,
                     ComposeIdentity(it.identityId, it.email),
-                    nameAndAddress(it.name, it.email),
+                    nameAndAddress(sentName(it.name, account), it.email),
                     group,
                 )
             }

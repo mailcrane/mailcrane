@@ -88,11 +88,31 @@ internal fun shownName(name: String): String = withoutNameReordering(name).takeU
 
 /**
  * Whether the core's `name_is_blank` (mailcrane-core `account/setup.rs`) counts [name] as no name: every code point is
- * white space, a bidi control (all inside [DEFAULT_IGNORABLE]) or one the core's `mailcrane_mime::is_invisible` lists
- * ([isCoreInvisible]). Read by code point, so a supplementary-plane tag character counts too (#2502).
+ * white space as Rust's `char::is_whitespace` reads it ([WHITE_SPACE]), a bidi control (all inside [DEFAULT_IGNORABLE])
+ * or one the core's `mailcrane_mime::is_invisible` lists ([isCoreInvisible]). Read by code point, so a
+ * supplementary-plane tag character counts too (#2502).
  */
 private fun isBlankAsTheCoreSees(name: String): Boolean =
-    name.codePoints().allMatch { Character.isWhitespace(it) || Character.isSpaceChar(it) || isCoreInvisible(it) }
+    name.codePoints().allMatch { c -> WHITE_SPACE.any { c in it } || isCoreInvisible(c) }
+
+/**
+ * Unicode's White_Space property, which Rust's `char::is_whitespace` follows. Not Java's [Character.isWhitespace] or
+ * [Character.isSpaceChar]: those count U+001C-U+001F and leave out U+0085 (NEL), so the app would disagree with the
+ * core on those names (#2502 review).
+ */
+private val WHITE_SPACE =
+    listOf(
+        0x0009..0x000D,
+        0x0020..0x0020,
+        0x0085..0x0085,
+        0x00A0..0x00A0,
+        0x1680..0x1680,
+        0x2000..0x200A,
+        0x2028..0x2029,
+        0x202F..0x202F,
+        0x205F..0x205F,
+        0x3000..0x3000,
+    )
 
 /**
  * Whether [c] is in the core's `mailcrane_mime::is_invisible` (mailcrane-mime `filename.rs`; `invisible.rs` once #2489
