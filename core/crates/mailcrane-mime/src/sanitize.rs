@@ -2292,8 +2292,8 @@ mod tests {
         assert_eq!(split_shape("a:'x\\g\n;b';c:d"), Some((2, true)));
     }
 
-    /// #2463: a style that nests too deep is read as open from there on,
-    /// in linear time.
+    /// #2463: a style that nests deep and never closes is open from there
+    /// on, in linear time.
     #[test]
     fn a_deep_style_is_open_and_fast() {
         for style in [
@@ -2307,6 +2307,22 @@ mod tests {
             assert_eq!(split.closed(), vec!["width:1px", "height:1px"]);
             assert_eq!(filter_style(&style, true), "width:1px;height:1px");
             assert!(started.elapsed() < std::time::Duration::from_secs(1));
+        }
+    }
+
+    /// #2463 self-review: deep nesting that a browser closes again is closed
+    /// here too, however deep, so a tracker's size after it still counts.
+    #[test]
+    fn deep_balanced_nesting_still_splits() {
+        for depth in [300, 100_000] {
+            let style = format!(
+                "a:{}{};width:1px;height:1px",
+                "([".repeat(depth),
+                "])".repeat(depth)
+            );
+            assert_eq!(split_shape(&style), Some((3, false)), "{depth}");
+            let html = format!("<p>a</p><img src=\"https://example.com/p.gif\" style=\"{style}\">");
+            assert_eq!(run(&html, true).trackers_removed, 1, "{depth}");
         }
     }
 

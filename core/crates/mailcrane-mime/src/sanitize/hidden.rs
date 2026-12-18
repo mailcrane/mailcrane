@@ -157,11 +157,6 @@ fn is_css_newline(c: char) -> bool {
     matches!(c, '\n' | '\r' | '\x0c')
 }
 
-/// How deep `(`, `[` and `{` blocks may nest before the rest of a style is
-/// read as one open declaration (fail safe), so a style of 100,000 `(` stays
-/// linear in time and memory (#2463).
-const MAX_BLOCK_DEPTH: usize = 256;
-
 /// Whether `c` is a CSS name code point (CSS Syntax 3 §4.2).
 fn is_name_code_point(c: char) -> bool {
     c.is_ascii_alphanumeric() || matches!(c, '-' | '_') || !c.is_ascii()
@@ -250,8 +245,12 @@ pub(super) fn split_declarations(style: &str) -> Option<Declarations<'_>> {
     let mut quote: Option<char> = None;
     let mut in_url = false;
     let mut in_comment = false;
-    let mut closers: Vec<char> = Vec::new();
-    let mut too_deep = false;
+    // The closers of the open blocks, innermost last: one byte each, so at
+    // most the style's own length, and each pushed and popped once, so a
+    // style of 100,000 `(` stays linear. No cap: a capped stack would read
+    // deep but balanced nesting as open, and lose the size after it (#2463
+    // self-review).
+    let mut closers: Vec<u8> = Vec::new();
     let mut name = NameRun::default();
     // The code point before this one, outside strings, urls and comments.
     let mut before: Option<char> = None;
@@ -310,9 +309,9 @@ pub(super) fn split_declarations(style: &str) -> Option<Declarations<'_>> {
             continue;
         }
         let closer = match c {
-            '(' => Some(')'),
-            '[' => Some(']'),
-            '{' => Some('}'),
+            '(' => Some(b')'),
+            '[' => Some(b']'),
+            '{' => Some(b'}'),
             _ => None,
         };
         match (c, closer) {
@@ -330,15 +329,11 @@ pub(super) fn split_declarations(style: &str) -> Option<Declarations<'_>> {
                 name.reset();
             }
             (_, Some(closer)) => {
-                if closers.len() >= MAX_BLOCK_DEPTH {
-                    too_deep = true;
-                    break;
-                }
                 closers.push(closer);
                 name.reset();
             }
             (')' | ']' | '}', _) => {
-                if closers.last() == Some(&c) {
+                if closers.last().is_some_and(|&top| char::from(top) == c) {
                     closers.pop();
                 }
                 name.reset();
@@ -358,7 +353,7 @@ pub(super) fn split_declarations(style: &str) -> Option<Declarations<'_>> {
     bad.push(is_bad);
     Some(Declarations {
         all,
-        open: quote.is_some() || in_url || !closers.is_empty() || too_deep,
+        open: quote.is_some() || in_url || !closers.is_empty(),
         bad,
     })
 }
