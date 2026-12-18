@@ -115,6 +115,10 @@ pub(crate) struct AccountGate {
     /// waiting (tests).
     #[cfg(test)]
     on_announce: Mutex<Option<AnnounceHook>>,
+    /// How many calls the user waits for have been put in the lock's queue
+    /// (tests, #2470): see [`AccountGate::queued`].
+    #[cfg(test)]
+    queued: AtomicUsize,
 }
 
 impl AccountGate {
@@ -129,7 +133,53 @@ impl AccountGate {
     pub(crate) fn lock(&self) -> tokio::sync::MutexGuard<'_, ()> {
         super::pool::check_lock_order();
         let _waiting = self.announce();
+        self.wait_in_queue()
+    }
+
+    /// `blocking_lock`, outside tests.
+    #[cfg(not(test))]
+    fn wait_in_queue(&self) -> tokio::sync::MutexGuard<'_, ()> {
         self.write_lock.blocking_lock()
+    }
+
+    /// `blocking_lock` as a test sees it (#2470): the same wait on the same
+    /// lock, polled by hand so that the poll that puts the call in the
+    /// lock's queue (tokio's lock queues a waiter on a poll that finds it
+    /// held) counts in [`Self::queued`]. Each later poll re-registers the
+    /// waker, so no hand-over is missed; a spurious wake-up only polls again.
+    #[cfg(test)]
+    fn wait_in_queue(&self) -> tokio::sync::MutexGuard<'_, ()> {
+        use std::future::Future;
+        use std::task::{Context, Poll, Wake, Waker};
+        struct Unpark(std::thread::Thread);
+        impl Wake for Unpark {
+            fn wake(self: Arc<Self>) {
+                self.0.unpark();
+            }
+        }
+        // As `blocking_lock` does.
+        assert!(
+            tokio::runtime::Handle::try_current().is_err(),
+            "Cannot block the current thread from within a runtime."
+        );
+        let waker = Waker::from(Arc::new(Unpark(std::thread::current())));
+        let mut context = Context::from_waker(&waker);
+        let mut acquire = std::pin::pin!(self.write_lock.mutex().lock());
+        let mut first = true;
+        let guard = loop {
+            match acquire.as_mut().poll(&mut context) {
+                Poll::Ready(guard) => break guard,
+                Poll::Pending => {
+                    if std::mem::take(&mut first) {
+                        self.queued.fetch_add(1, Ordering::SeqCst);
+                    }
+                    std::thread::park();
+                }
+            }
+        };
+        // What `WriteLock::blocking_lock` does once it has the lock.
+        self.write_lock.show_heard(None);
+        guard
     }
 
     /// [`Self::lock`] for a call the user waits for that gives up on a
@@ -161,7 +211,11 @@ impl AccountGate {
                 pooled().map(|(owner, bytes)| ((false, shown, owner), bytes))
             }
         };
-        let guard = runtime.block_on(deadline.lock_queued(self.write_lock.mutex(), holder))?;
+        #[cfg(not(test))]
+        let queued = deadline.lock_queued(self.write_lock.mutex(), holder);
+        #[cfg(test)]
+        let queued = deadline.lock_queued(self.write_lock.mutex(), holder, Some(&self.queued));
+        let guard = runtime.block_on(queued)?;
         // A new holder: what the last one showed is no longer this one's.
         self.write_lock.show_heard(None);
         deadline.heard();
@@ -214,6 +268,17 @@ impl AccountGate {
     #[cfg(test)]
     pub(crate) fn set_on_announce(&self, hook: Option<AnnounceHook>) {
         *self.on_announce.lock().unwrap_or_else(|p| p.into_inner()) = hook;
+    }
+
+    /// How many calls the user waits for ([`Self::lock`],
+    /// [`Self::lock_within`]) have been put in the lock's queue so far: each
+    /// counts once, on the poll that found the lock held and queued it, so
+    /// a call that takes a free lock at once never counts (tests, #2470).
+    /// It counts queuings, not calls still waiting: one that gave up or got
+    /// the lock still counts, so it is no queue length.
+    #[cfg(test)]
+    pub(crate) fn queued(&self) -> usize {
+        self.queued.load(Ordering::SeqCst)
     }
 
     /// Whether the lock is free right now (tests).

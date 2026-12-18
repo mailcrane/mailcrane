@@ -164,19 +164,44 @@ impl Deadline {
     /// silence. Polled under a runtime's timer, the same wait all along,
     /// so it keeps its place in the lock's queue (tokio's lock is first
     /// come, first served) and a free lock is taken even with no time
-    /// left.
+    /// left. In tests, `queued` counts the wait once it is in the lock's
+    /// queue (#2470).
     pub(crate) async fn lock_queued<'a, T, K: PartialEq>(
         &mut self,
         lock: &'a tokio::sync::Mutex<T>,
         holder: impl Fn() -> Option<(K, u64)>,
+        #[cfg(test)] queued: Option<&std::sync::atomic::AtomicUsize>,
     ) -> Option<tokio::sync::MutexGuard<'a, T>> {
         let mut acquire = std::pin::pin!(lock.lock());
         let mut seen = holder();
+        // The first poll alone, to see whether it queued: tokio's lock puts
+        // a waiter in its queue on a poll that finds it held, and the waker
+        // of each later poll replaces this one's.
+        #[cfg(test)]
+        let mut taken_at_once = None;
+        #[cfg(test)]
+        if let Some(queued) = queued {
+            use std::future::Future;
+            let first =
+                std::future::poll_fn(|cx| std::task::Poll::Ready(acquire.as_mut().poll(cx)));
+            match first.await {
+                std::task::Poll::Ready(guard) => taken_at_once = Some(guard),
+                std::task::Poll::Pending => {
+                    queued.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                }
+            }
+        }
         loop {
             let wait = self.tick().min(self.left());
             // `timeout` polls the wait before its timer: a lock already
             // handed over is taken even when the limit is up.
+            #[cfg(not(test))]
             let guard = tokio::time::timeout(wait, acquire.as_mut()).await.ok();
+            #[cfg(test)]
+            let guard = match taken_at_once.take() {
+                Some(guard) => Some(guard),
+                None => tokio::time::timeout(wait, acquire.as_mut()).await.ok(),
+            };
             // Looked at once more after taking it: the holder's last answer
             // may have come just before it let go.
             let now = holder();
@@ -379,7 +404,7 @@ mod tests {
     fn a_free_tokio_lock_is_taken_with_no_time_left() {
         let lock = tokio::sync::Mutex::new(());
         let mut deadline = Deadline::start(Duration::ZERO);
-        let got = runtime().block_on(deadline.lock_queued(&lock, || None::<(u8, u64)>));
+        let got = runtime().block_on(deadline.lock_queued(&lock, || None::<(u8, u64)>, None));
         assert!(got.is_some());
     }
 
@@ -389,7 +414,7 @@ mod tests {
         let held = lock.try_lock().expect("free");
         let mut deadline = Deadline::start(Duration::from_millis(200));
         let started = Instant::now();
-        let got = runtime().block_on(deadline.lock_queued(&lock, || None::<(u8, u64)>));
+        let got = runtime().block_on(deadline.lock_queued(&lock, || None::<(u8, u64)>, None));
         assert!(got.is_none());
         let took = started.elapsed();
         assert!(took >= Duration::from_millis(200), "{took:?}");
@@ -418,8 +443,11 @@ mod tests {
         taken_rx.recv().expect("held");
         let mut deadline = Deadline::start(Duration::from_millis(200));
         let started = Instant::now();
-        let got = runtime()
-            .block_on(deadline.lock_queued(&lock, || Some((1u8, heard.load(Ordering::Relaxed)))));
+        let got = runtime().block_on(deadline.lock_queued(
+            &lock,
+            || Some((1u8, heard.load(Ordering::Relaxed))),
+            None,
+        ));
         assert!(got.is_some(), "gave up after {:?}", started.elapsed());
         assert!(started.elapsed() >= Duration::from_millis(400));
         drop(got);
@@ -434,10 +462,14 @@ mod tests {
         let held = lock.try_lock().expect("free");
         let looks = std::sync::atomic::AtomicU8::new(0);
         let mut deadline = Deadline::start(Duration::from_millis(200));
-        let got = runtime().block_on(deadline.lock_queued(&lock, || {
-            let n = looks.fetch_add(1, Ordering::Relaxed);
-            Some((n, u64::from(n)))
-        }));
+        let got = runtime().block_on(deadline.lock_queued(
+            &lock,
+            || {
+                let n = looks.fetch_add(1, Ordering::Relaxed);
+                Some((n, u64::from(n)))
+            },
+            None,
+        ));
         assert!(got.is_none());
         drop(held);
     }

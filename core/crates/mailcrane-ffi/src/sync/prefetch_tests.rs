@@ -853,3 +853,99 @@ fn a_jmap_email_too_big_to_download_is_text_indexed_too() {
     idle(&engine);
     assert_eq!(text_calls(), asked);
 }
+
+/// Waits until `gate` has queued `n` calls (#2470), failing after 60 s.
+fn until_gate_queued(gate: &super::prefetch::AccountGate, n: usize) {
+    let until = Instant::now() + Duration::from_secs(60);
+    while gate.queued() < n {
+        assert!(
+            Instant::now() < until,
+            "only {} of {n} queued",
+            gate.queued()
+        );
+        std::thread::sleep(Duration::from_millis(5));
+    }
+}
+
+/// A current-thread runtime for `AccountGate::lock_within`, which needs
+/// one that isn't the caller's own.
+fn waiter_runtime() -> tokio::runtime::Runtime {
+    tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .expect("runtime")
+}
+
+#[test]
+fn a_call_counts_as_queued_once_it_waits_in_the_lock_queue() {
+    // #2470: `lock` counts on the poll that queued it, and the wake-up
+    // that hands it the lock still comes after that poll.
+    let gate = Arc::new(super::prefetch::AccountGate::default());
+    let held = gate.lock();
+    assert_eq!(gate.queued(), 0, "a free lock taken at once never counts");
+    let (got_tx, got_rx) = std::sync::mpsc::channel();
+    let waiter = {
+        let gate = gate.clone();
+        std::thread::spawn(move || {
+            let _guard = gate.lock();
+            let _ = got_tx.send(());
+        })
+    };
+    until_gate_queued(&gate, 1);
+    assert!(got_rx.try_recv().is_err(), "it took a held lock");
+    drop(held);
+    got_rx
+        .recv_timeout(Duration::from_secs(30))
+        .expect("the queued call got the lock once it was let go");
+    waiter.join().expect("waiter");
+    assert_eq!(gate.queued(), 1, "each call counts once");
+    assert!(gate.is_free());
+}
+
+#[test]
+fn a_bounded_wait_counts_as_queued_once_it_waits_in_the_lock_queue() {
+    // #2470: the same for `lock_within`, through `Deadline::lock_queued`.
+    let gate = Arc::new(super::prefetch::AccountGate::default());
+    {
+        let runtime = waiter_runtime();
+        let mut deadline = super::deadline::Deadline::start(Duration::from_secs(30));
+        let guard = gate.lock_within(&runtime, &mut deadline, || None);
+        assert!(guard.is_some());
+    }
+    assert_eq!(gate.queued(), 0, "a free lock taken at once never counts");
+    let held = gate.lock();
+    let (got_tx, got_rx) = std::sync::mpsc::channel();
+    let waiter = {
+        let gate = gate.clone();
+        std::thread::spawn(move || {
+            let runtime = waiter_runtime();
+            let mut deadline = super::deadline::Deadline::start(Duration::from_secs(30));
+            let guard = gate.lock_within(&runtime, &mut deadline, || None);
+            let _ = got_tx.send(guard.is_some());
+        })
+    };
+    until_gate_queued(&gate, 1);
+    assert!(got_rx.try_recv().is_err(), "it took a held lock");
+    drop(held);
+    assert_eq!(
+        got_rx.recv_timeout(Duration::from_secs(30)),
+        Ok(true),
+        "the queued wait got the lock once it was let go"
+    );
+    waiter.join().expect("waiter");
+    assert_eq!(gate.queued(), 1, "each call counts once");
+    assert!(gate.is_free());
+}
+
+#[test]
+fn a_bounded_wait_that_gives_up_still_counts_once() {
+    // #2470: `queued` counts queuings, not calls still waiting.
+    let gate = Arc::new(super::prefetch::AccountGate::default());
+    let held = gate.lock();
+    let runtime = waiter_runtime();
+    let mut deadline = super::deadline::Deadline::start(Duration::from_millis(100));
+    assert!(gate.lock_within(&runtime, &mut deadline, || None).is_none());
+    assert_eq!(gate.queued(), 1);
+    drop(held);
+    assert!(gate.is_free());
+}
