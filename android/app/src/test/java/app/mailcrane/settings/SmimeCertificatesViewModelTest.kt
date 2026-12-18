@@ -57,6 +57,7 @@ internal fun smimeCert(
 private class FakeSmimeCore : SmimeCertificatesCore {
     val stored = mutableMapOf<Long, MutableList<SmimeCertificate>>()
     var listFails = false
+    var listFault: Exception? = null
     var importGate: CompletableDeferred<Unit>? = null
     var importFailure: SmimeFailure? = null
     var imported: SmimeCertificate = smimeCert()
@@ -67,6 +68,7 @@ private class FakeSmimeCore : SmimeCertificatesCore {
 
     override suspend fun list(accountId: Long): List<SmimeCertificate> {
         if (listFails) throw SmimeFailure.Storage()
+        listFault?.let { throw it }
         return stored[accountId].orEmpty().toList()
     }
 
@@ -98,9 +100,10 @@ private class FakeSmimeCore : SmimeCertificatesCore {
 
 private class FakeFiles(
     var read: SmimeFileRead = SmimeFileRead.Bytes(byteArrayOf(1, 2, 3, 4)),
+    var fault: Exception? = null,
 ) : SmimeFileSource {
     override suspend fun read(uri: Uri): SmimeFileRead =
-        when (val r = read) {
+        fault?.let { throw it } ?: when (val r = read) {
             is SmimeFileRead.Bytes -> SmimeFileRead.Bytes(r.bytes.copyOf())
             else -> r
         }
@@ -428,6 +431,51 @@ class SmimeCertificatesViewModelTest {
             SmimeError(R.string.smime_remove_failed_title, R.string.smime_failure_storage),
             vm.state.value.error,
         )
+    }
+
+    @Test
+    fun aFaultInTheBindingsWhileListingOrRemovingNeverCrashes() {
+        core.listFault = IllegalStateException("panic")
+        val vm = viewModel()
+        assertTrue(vm.state.value.loadFailed)
+        core.listFault = null
+        vm.retry()
+        assertFalse(vm.state.value.loadFailed)
+        core.removeResult = { throw IllegalStateException("panic") }
+        vm.askRemove(smimeCert())
+        vm.confirmRemove()
+        assertEquals(
+            SmimeError(R.string.smime_remove_failed_title, R.string.smime_unexpected),
+            vm.state.value.error,
+        )
+        assertFalse(vm.state.value.removing)
+        assertNull(vm.state.value.confirmRemove)
+    }
+
+    @Test
+    fun aProviderFaultIsAnUnreadableFile() {
+        files.fault = IllegalArgumentException("bad uri")
+        val vm = viewModel()
+        vm.filePicked(uri)
+        assertNull(vm.state.value.prompt)
+        assertFalse(vm.holdsFile)
+        assertEquals(
+            SmimeError(R.string.smime_import_failed_title, R.string.smime_file_unreadable),
+            vm.state.value.error,
+        )
+    }
+
+    @Test
+    fun anAccountChangeWhileTheDialogIsOpenIsTakenWhenItCloses() {
+        core.stored[2] = mutableListOf(smimeCert(fingerprint = "CD".repeat(32)))
+        val vm = viewModel(listOf(1, 2))
+        vm.filePicked(uri)
+        // Account 1 goes while its dialog is open: the dialog keeps it until it closes.
+        vm.setAccounts(listOf(2))
+        assertEquals(1L, vm.state.value.accountId)
+        vm.cancelImport()
+        assertEquals(2L, vm.state.value.accountId)
+        assertEquals(core.stored[2], vm.state.value.certificates)
     }
 
     /** #669: every code has a sentence of its own with a next step; the spec's words where it gives them. */

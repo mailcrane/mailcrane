@@ -43,6 +43,7 @@ import dagger.Module
 import dagger.hilt.InstallIn
 import dagger.hilt.android.qualifiers.ApplicationContext
 import dagger.hilt.components.SingletonComponent
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
@@ -91,6 +92,12 @@ class ContentSmimeFileSource
                     SmimeFileRead.Unreadable
                 } catch (_: SecurityException) {
                     // The grant was revoked, or the provider refuses.
+                    SmimeFileRead.Unreadable
+                } catch (cancelled: CancellationException) {
+                    throw cancelled
+                } catch (_: Exception) {
+                    // A provider's own fault (IllegalArgumentException, UnsupportedOperationException...): the file
+                    // comes from outside the app, so it never crashes it.
                     SmimeFileRead.Unreadable
                 }
             }

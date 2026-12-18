@@ -76,11 +76,15 @@ class SmimeCertificatesViewModel
         private var pendingFile: ByteArray? = null
         private var noticeSeq = 0L
 
+        /** The accounts last offered: applied again when a password dialog closes, since it holds the account. */
+        private var accountIds: List<Long>? = null
+
         /** Whether a picked file is held: for tests, which check none outlives the import. */
         internal val holdsFile: Boolean get() = pendingFile != null
 
         /** The accounts the screen offers: keeps the chosen one while it exists, else takes the first. */
         fun setAccounts(ids: List<Long>) {
+            accountIds = ids
             val current = mutableState.value.accountId
             val next = current?.takeIf { it in ids } ?: ids.firstOrNull()
             if (next != current || (next != null && mutableState.value.certificates == null)) selectAccount(next)
@@ -101,7 +105,10 @@ class SmimeCertificatesViewModel
                 val listed =
                     try {
                         core.list(accountId).filter { it.source == SmimeCertificateSource.OWN }
-                    } catch (_: SmimeFailure) {
+                    } catch (cancelled: CancellationException) {
+                        throw cancelled
+                    } catch (_: Exception) {
+                        // A failure code, or a fault in the bindings: either way the list can't be read now.
                         null
                     }
                 mutableState.update {
@@ -118,7 +125,15 @@ class SmimeCertificatesViewModel
         fun filePicked(uri: Uri) {
             if (mutableState.value.prompt != null || mutableState.value.accountId == null) return
             viewModelScope.launch {
-                when (val read = files.read(uri)) {
+                val read =
+                    try {
+                        files.read(uri)
+                    } catch (cancelled: CancellationException) {
+                        throw cancelled
+                    } catch (_: Exception) {
+                        SmimeFileRead.Unreadable
+                    }
+                when (read) {
                     is SmimeFileRead.Bytes -> {
                         dropFile()
                         pendingFile = read.bytes
@@ -152,6 +167,7 @@ class SmimeCertificatesViewModel
                         if (imported.fingerprint in known) SmimeNotice.Kind.Updated else SmimeNotice.Kind.Imported
                     mutableState.update { it.copy(prompt = null, notice = notice(kind)) }
                     reload(accountId)
+                    applyAccounts()
                 } catch (_: SmimeFailure.WrongPassword) {
                     // The dialog stays, with the file, and its field empties.
                     mutableState.update {
@@ -161,6 +177,7 @@ class SmimeCertificatesViewModel
                     dropFile()
                     mutableState.update { it.copy(prompt = null) }
                     importFailed(smimeFailureText(failure))
+                    applyAccounts()
                 } catch (cancelled: CancellationException) {
                     dropFile()
                     throw cancelled
@@ -169,6 +186,7 @@ class SmimeCertificatesViewModel
                     dropFile()
                     mutableState.update { it.copy(prompt = null) }
                     importFailed(R.string.smime_unexpected)
+                    applyAccounts()
                 } finally {
                     secret.fill(0)
                 }
@@ -180,6 +198,7 @@ class SmimeCertificatesViewModel
             if (mutableState.value.prompt?.importing == true) return
             dropFile()
             mutableState.update { it.copy(prompt = null) }
+            applyAccounts()
         }
 
         fun askRemove(certificate: SmimeCertificate) {
@@ -211,6 +230,11 @@ class SmimeCertificatesViewModel
                         { copy(notice = notice(SmimeNotice.Kind.RemovedKeyLeft)) }
                     } catch (failure: SmimeFailure) {
                         { copy(error = SmimeError(R.string.smime_remove_failed_title, smimeFailureText(failure))) }
+                    } catch (cancelled: CancellationException) {
+                        throw cancelled
+                    } catch (_: Exception) {
+                        // A fault in the bindings (a panic comes as InternalException): its message is never shown.
+                        { copy(error = SmimeError(R.string.smime_remove_failed_title, R.string.smime_unexpected)) }
                     }
                 mutableState.update { it.copy(confirmRemove = null, removing = false).outcome() }
                 reload(accountId)
@@ -233,6 +257,11 @@ class SmimeCertificatesViewModel
             @StringRes text: Int,
         ) {
             mutableState.update { it.copy(error = SmimeError(R.string.smime_import_failed_title, text)) }
+        }
+
+        /** An account change that came while the dialog was open, taken now that it has closed. */
+        private fun applyAccounts() {
+            accountIds?.let(::setAccounts)
         }
 
         private fun notice(kind: SmimeNotice.Kind) = SmimeNotice(kind, ++noticeSeq)

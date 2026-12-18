@@ -290,6 +290,6 @@ class SmimeCertificatesScreenTest {
     /** What the field draws on screen (the visual text, not the typed input). */
     private fun shows(visible: String) =
         SemanticsMatcher("draws \"$visible\"") {
-            it.config.getOrNull(SemanticsProperties.EditableText)?.text == visible
+            it.config.getOrElseNullable(SemanticsProperties.EditableText) { null }?.text == visible
         }
 }
