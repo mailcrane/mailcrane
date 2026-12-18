@@ -84,10 +84,11 @@ function Select-NewestRun($Runs) {
 # `gh workflow run ci.yml --ref <branch>` (rule 76, ready.ps1's fallback) although it is a check run on the
 # commit, so merge.ps1 and pr-sweep.ps1 read both. Kept: runs on exactly $Head from the github-actions app. Not
 # trusted: the run's event or branch (anyone who can push a branch controls its own ci.yml; review and the merge
-# queue's run on merge_group close that, as they do for a pull_request run). --paginate reads every page, so
+# queue's run on merge_group close that, as they do for a pull_request run). Also kept only when the run's
+# workflow file is $Workflow (#2447), so a job named ci-ok in another workflow can't stand in for it. --paginate reads every page, so
 # 100+ runs of one name are never cut at the first page. The jq filter holds no double quotes (Windows
 # PowerShell 5.1 drops them from a native argument): each run is one JSON line, made by @json.
-function Read-HeadCiRuns([string] $Repo, [string] $Head, [string] $Name) {
+function Read-HeadCiRuns([string] $Repo, [string] $Head, [string] $Name, [string] $Workflow = '.github/workflows/ci.yml') {
     $filter = '.check_runs[] | {name: .name, status: .status, conclusion: .conclusion, started_at: .started_at, completed_at: .completed_at, details_url: .details_url, head_sha: .head_sha, slug: .app.slug} | @json'
     $raw = Invoke-Gh @('api', '--paginate', "repos/$Repo/commits/$Head/check-runs?check_name=$Name&per_page=100", '--jq', $filter)
     if ($null -eq $raw) { return $null }
@@ -96,6 +97,12 @@ function Read-HeadCiRuns([string] $Repo, [string] $Head, [string] $Name) {
         try { $r = $line | ConvertFrom-Json -ErrorAction Stop } catch { return $null }
         if ($null -eq $r -or $r -isnot [pscustomobject]) { return $null }
         if ("$($r.head_sha)" -ne $Head -or "$($r.slug)" -ne 'github-actions' -or "$($r.name)" -ne $Name) { continue }
+        # Only a run of ci.yml (#2447): another workflow's job named like it must not pass the gate. The run's
+        # workflow path comes from /actions/runs/<id>, the id from details_url; a lookup that fails fails the read.
+        if ("$($r.details_url)" -notmatch '/actions/runs/(\d+)') { return $null }
+        $path = Invoke-Gh @('api', "repos/$Repo/actions/runs/$($Matches[1])", '--jq', '.path')
+        if ($null -eq $path -or -not "$path".Trim()) { return $null }
+        if ("$path".Trim() -ne $Workflow) { continue }
         $runs.Add([pscustomobject]@{
                 name = "$($r.name)"; status = "$($r.status)".ToUpperInvariant(); conclusion = "$($r.conclusion)".ToUpperInvariant()
                 startedAt = "$($r.started_at)"; completedAt = "$($r.completed_at)"; detailsUrl = "$($r.details_url)"; workflowName = ''
