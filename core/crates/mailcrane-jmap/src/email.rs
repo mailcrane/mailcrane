@@ -158,23 +158,12 @@ fn has_type(part: &Value, want: &str) -> bool {
 /// The names of an email's `attachments` (RFC 8621 §4.1.4) that have one,
 /// aren't [shown in place](shown_in_place) and aren't over
 /// [`MAX_ATTACHMENT_NAME_CHARS`], in the server's order: the parts the
-/// full parse files as named attachments (#1441). PGP/MIME protocol parts
-/// are left out, as the full parse leaves them out (#1427): an
-/// `application/pgp-signature` part, and an `application/pgp-encrypted`
-/// control part with the encrypted part after it (RFC 3156 §4 and §5).
-/// `attachments` doesn't say which multipart a part sits in, so this goes
-/// by type and order, not by the `multipart/signed` or `encrypted` parent.
+/// full parse files as named attachments (#1441), less the
+/// [protocol parts](without_protocol_parts).
 fn attachment_names(v: Option<&Value>) -> Vec<String> {
     v.and_then(Value::as_array)
         .map(|parts| {
-            let mut after_control = false;
-            parts
-                .iter()
-                .filter(|p| {
-                    let control = has_type(p, "application/pgp-encrypted");
-                    let encrypted = std::mem::replace(&mut after_control, control);
-                    !(control || encrypted || has_type(p, "application/pgp-signature"))
-                })
+            without_protocol_parts(parts)
                 .filter(|p| !shown_in_place(p))
                 .filter_map(|p| p.get("name").and_then(Value::as_str))
                 .filter(|n| n.chars().nth(MAX_ATTACHMENT_NAME_CHARS).is_none())
@@ -184,6 +173,43 @@ fn attachment_names(v: Option<&Value>) -> Vec<String> {
                 .collect()
         })
         .unwrap_or_default()
+}
+
+/// The signature part types the full parse leaves out (#1427, #667): PGP/MIME's
+/// (RFC 3156 §5) and S/MIME's `smime.p7s` (RFC 8551 §3.5.3, and the `x-` form).
+const SIGNATURE_TYPES: [&str; 3] = [
+    "application/pgp-signature",
+    "application/pkcs7-signature",
+    "application/x-pkcs7-signature",
+];
+
+/// `attachments` less the protocol parts the full parse leaves out (#1427):
+/// a signature part ([`SIGNATURE_TYPES`]), and an
+/// `application/pgp-encrypted` control part with the encrypted part after
+/// it (RFC 3156 §4). `attachments` doesn't say which multipart a part sits
+/// in, so this goes by type and order, not by the `multipart/signed` or
+/// `encrypted` parent.
+fn without_protocol_parts(parts: &[Value]) -> impl Iterator<Item = &Value> {
+    let mut after_control = false;
+    parts.iter().filter(move |p| {
+        let control = has_type(p, "application/pgp-encrypted");
+        let encrypted = std::mem::replace(&mut after_control, control);
+        !(control || encrypted || SIGNATURE_TYPES.iter().any(|t| has_type(p, t)))
+    })
+}
+
+/// The server's `hasAttachment`, unless `attachments` holds only protocol
+/// parts: the reader never lists those, so the paperclip would go once the
+/// body is downloaded (#667 review).
+fn has_attachment(email: &Value) -> bool {
+    let flag = email
+        .get("hasAttachment")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    match email.get("attachments").and_then(Value::as_array) {
+        Some(parts) if !parts.is_empty() => flag && without_protocol_parts(parts).next().is_some(),
+        _ => flag,
+    }
 }
 
 fn clean(text: &str, max: usize) -> String {
@@ -309,10 +335,7 @@ pub fn parse_emails(args: &Value) -> Result<Vec<JmapEmail>, JmapError> {
                 to: addresses(e.get("to")),
                 cc: addresses(e.get("cc")),
                 subject: clean(text("subject").unwrap_or_default(), 998),
-                has_attachment: e
-                    .get("hasAttachment")
-                    .and_then(Value::as_bool)
-                    .unwrap_or(false),
+                has_attachment: has_attachment(e),
                 attachment_names: attachment_names(e.get("attachments")),
                 preview: clean(text("preview").unwrap_or_default(), 256),
                 priority_headers: [
@@ -1241,6 +1264,42 @@ mod tests {
         assert_eq!(
             list[0].attachment_names,
             ["keep.pdf", "msg.asc", "after.pdf"]
+        );
+    }
+
+    /// #667 review: an S/MIME signature (`smime.p7s`, either type) is a
+    /// protocol part, as the full parse has it: not indexed, and no
+    /// paperclip when it's the only attachment, so neither goes once the
+    /// body is downloaded. A file beside it keeps both.
+    #[test]
+    fn smime_signatures_are_protocol_parts() {
+        let p7s = |t: &str| json!({"name": "smime.p7s", "disposition": "attachment", "type": t});
+        let args = json!({"list": [
+            {"id": "M1", "hasAttachment": true, "attachments": [p7s("application/pkcs7-signature")]},
+            {"id": "M2", "hasAttachment": true, "attachments": [p7s("Application/X-PKCS7-Signature")]},
+            {"id": "M3", "hasAttachment": true, "attachments": [
+                {"name": "keep.pdf", "disposition": "attachment", "type": "application/pdf"},
+                p7s("application/pkcs7-signature")
+            ]},
+            {"id": "M4", "hasAttachment": true},
+            {"id": "M5", "hasAttachment": false, "attachments": [
+                {"name": "keep.pdf", "disposition": "attachment", "type": "application/pdf"}
+            ]}
+        ]});
+        let list = parse_emails(&args).expect("parse");
+        let got: Vec<(bool, Vec<String>)> = list
+            .iter()
+            .map(|e| (e.has_attachment, e.attachment_names.clone()))
+            .collect();
+        assert_eq!(
+            got,
+            [
+                (false, vec![]),
+                (false, vec![]),
+                (true, vec!["keep.pdf".to_string()]),
+                (true, vec![]),
+                (false, vec!["keep.pdf".to_string()]),
+            ]
         );
     }
 

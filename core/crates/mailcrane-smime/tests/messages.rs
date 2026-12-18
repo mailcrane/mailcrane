@@ -185,6 +185,48 @@ fn only_the_first_signers_are_checked_and_a_flood_is_over_limit() {
     );
 }
 
+/// The signed-data with `junk` put before its signerInfos.
+fn with_junk_signer_first(cms: &[u8], junk: &[u8]) -> Vec<u8> {
+    let fields = signed_fields(cms);
+    let last = fields.len() - 1;
+    let mut out = Vec::new();
+    for (i, field) in fields.iter().enumerate() {
+        // signerInfos is signed-data's last field.
+        if i == last {
+            assert_eq!(field.tag(), Tag::Set);
+            out.push(tlv(0x31, &[junk, field.value()].concat()));
+        } else {
+            out.push(field.to_der().unwrap());
+        }
+    }
+    rebuild(&out)
+}
+
+#[test]
+fn an_unreadable_signer_never_hides_the_others() {
+    let (content, signature) = detached(&message("signed-trusted.eml"));
+    // A SEQUENCE that is no SignerInfo, first in the SET.
+    let junked = with_junk_signer_first(&signature, &tlv(0x30, &[0x02, 0x01, 0x01]));
+    let checks = |content: &[u8]| -> Vec<SignerCheck> {
+        verify_detached(&junked, content)
+            .unwrap()
+            .signers
+            .iter()
+            .map(|s| s.check)
+            .collect()
+    };
+    assert_eq!(
+        checks(&content),
+        [SignerCheck::Unreadable, SignerCheck::Valid]
+    );
+    let mut changed = content.clone();
+    changed.extend_from_slice(b" ");
+    assert_eq!(
+        checks(&changed),
+        [SignerCheck::Unreadable, SignerCheck::Bad]
+    );
+}
+
 #[test]
 fn a_signer_whose_certificate_is_absent_is_unknown() {
     let (content, signature) = detached(&message("signed-trusted.eml"));

@@ -381,7 +381,9 @@ struct Place {
 /// `mailcrane_mime::protected::protocol_part_ids`). They are the first two
 /// parts of a `multipart/encrypted` with RFC 3156 §4's protocol, and the
 /// second part of a `multipart/signed` with §5's when that part is
-/// `application/pgp-signature`.
+/// `application/pgp-signature`, or with S/MIME's (RFC 8551 §3.5.3, and the
+/// `x-` form older clients send) when that part is
+/// `application/pkcs7-signature` or its `x-` form: the `smime.p7s` (#667).
 fn protocol_parts(items: &[Value], bodies: usize) -> std::ops::Range<usize> {
     let subtype = items.get(bodies);
     // Scanned in place, not copied: a list of thousands of empty
@@ -397,17 +399,19 @@ fn protocol_parts(items: &[Value], bodies: usize) -> std::ops::Range<usize> {
                     && v.trim_ascii().eq_ignore_ascii_case(want.as_bytes()))
         })
     };
-    let is_signature = |i: usize| {
+    let is_type = |i: usize, subtypes: &[&str]| {
         matches!(items.get(i), Some(Value::List(c))
             if c.first().is_some_and(|v| v.text_is("APPLICATION"))
-                && c.get(1).is_some_and(|v| v.text_is("PGP-SIGNATURE")))
+                && c.get(1).is_some_and(|v| subtypes.iter().any(|s| v.text_is(s))))
     };
+    let is_signature = |i: usize| is_type(i, &["PGP-SIGNATURE"]);
+    let signed = subtype.is_some_and(|s| s.text_is("SIGNED"));
+    let smime_signed = signed
+        && (says("application/pkcs7-signature") || says("application/x-pkcs7-signature"))
+        && is_type(1, &["PKCS7-SIGNATURE", "X-PKCS7-SIGNATURE"]);
     if subtype.is_some_and(|s| s.text_is("ENCRYPTED")) && says("application/pgp-encrypted") {
         0..2
-    } else if subtype.is_some_and(|s| s.text_is("SIGNED"))
-        && says("application/pgp-signature")
-        && is_signature(1)
-    {
+    } else if signed && says("application/pgp-signature") && is_signature(1) || smime_signed {
         1..2
     } else {
         0..0
@@ -697,8 +701,10 @@ fn structure(
             _ => None,
         };
         // The paperclip: a part marked `ATTACHMENT` there (#1681), whatever
-        // the full parse files.
-        found.attached |= Disposition::of(disposition) == Disposition::Attachment;
+        // the full parse files, apart from a protocol part, which the reader
+        // never lists: the flag would go once the body is downloaded (#667).
+        found.attached |=
+            !place.protocol && Disposition::of(disposition) == Disposition::Attachment;
         found.keep_name(items, disposition, place);
         // A message of one part has only part 1 (RFC 9051 §6.4.5).
         found.note_text(

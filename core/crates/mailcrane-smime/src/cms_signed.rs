@@ -70,7 +70,8 @@ pub enum SignerCheck {
     WeakHash,
     /// The signature, a signed attribute or the ESS certificate hash doesn't match.
     Bad,
-    /// An algorithm this crate doesn't verify (MD5, an unknown OID, a key type it can't use).
+    /// An algorithm this crate doesn't verify (MD5, an unknown OID, a key type it can't use),
+    /// or a SignerInfo that can't be read at all.
     Unreadable,
     /// The message doesn't carry the certificate the signer names.
     UnknownSigner,
@@ -207,7 +208,15 @@ fn verify(cms: &[u8], detached: Option<&[u8]>) -> Result<SignedVerification, Ver
         .collect();
     let mut signers = Vec::new();
     for raw in infos.iter().take(MAX_CHECKED_SIGNERS) {
-        signers.push(check_signer(raw, &encap.econtent_type, content, &parsed)?);
+        // A SignerInfo that can't be read is that signer's verdict only: it never hides what
+        // the others say (a junk one put first must not turn a Bad signature into Unreadable).
+        signers.push(
+            check_signer(raw, &encap.econtent_type, content, &parsed).unwrap_or(SignerResult {
+                check: SignerCheck::Unreadable,
+                certificate: None,
+                capabilities: None,
+            }),
+        );
     }
     Ok(SignedVerification {
         signers,
