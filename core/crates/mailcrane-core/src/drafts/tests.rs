@@ -480,6 +480,54 @@ async fn a_version_changed_elsewhere_is_kept_as_a_second_draft() {
 }
 
 #[tokio::test]
+async fn another_version_answered_without_its_body_is_left_for_later() {
+    // #2466: a copy the server answers `BODY[] NIL` for is not an empty
+    // draft: it stays on the server, untouched, and comes in once readable.
+    let imap = fake(&[], true).await;
+    let store = Store::open_in_memory().expect("store");
+    let account = setup(&imap, &store).await;
+    let id = save_draft(&store, account, None, &fields("Mine"), NOW).expect("saved");
+    upload(&imap, &store, account, NOW).await;
+    let draft = store.get_draft(id).expect("read").expect("kept");
+    let theirs = format!(
+        "From: alice@example.org\r\nTo: dan@example.org\r\nSubject: Plans\r\nMessage-ID: <{}>\r\n\r\nTheirs\r\n",
+        draft.message_id_header
+    );
+    let their_uid = imap
+        .mailbox()
+        .append("Drafts", theirs.into_bytes(), vec!["\\Draft".into()])
+        .await
+        .expect("appended");
+    imap.mailbox().set_nil_body("Drafts", their_uid, true).await;
+
+    save_draft(&store, account, Some(id), &fields("Mine, edited"), NOW + 10).expect("saved");
+    let report = upload(&imap, &store, account, NOW + 10).await;
+    assert_eq!((report.uploaded, report.conflicts), (1, 0));
+    let live = live_drafts(&imap).await;
+    assert!(
+        live.iter().any(|(uid, _)| *uid == their_uid),
+        "their copy is not deleted"
+    );
+    assert!(live.iter().any(|(_, t)| t.contains("Mine, edited")));
+    let drafts = store.list_drafts(account).expect("list");
+    assert_eq!(drafts.len(), 1, "no empty draft came in: {drafts:?}");
+
+    // Readable again: the next upload brings it in as a conflict draft.
+    imap.mailbox()
+        .set_nil_body("Drafts", their_uid, false)
+        .await;
+    save_draft(&store, account, Some(id), &fields("Mine, again"), NOW + 20).expect("saved");
+    let report = upload(&imap, &store, account, NOW + 20).await;
+    assert_eq!((report.uploaded, report.conflicts), (1, 1));
+    let drafts = store.list_drafts(account).expect("list");
+    let conflict = drafts
+        .iter()
+        .find(|d| d.is_conflict)
+        .expect("conflict draft");
+    assert_eq!(conflict.fields.body.replace("\r\n", "\n").trim(), "Theirs");
+}
+
+#[tokio::test]
 async fn a_draft_opened_from_the_drafts_folder_replaces_its_own_copy() {
     let imap = fake(&[], true).await;
     imap.mailbox()
@@ -1670,6 +1718,147 @@ async fn a_leftover_copy_the_server_wont_send_is_kept_for_later() {
         2,
         "nothing deleted unchecked"
     );
+}
+
+/// A live draft's own leftover the server answers `BODY[] NIL` for (#2476
+/// review) stays ours: not deleted unchecked, not taken as another client's.
+/// It goes to the leftovers with the floor, and a later pass, edited or
+/// not, deletes it once it can read it, never importing it as a conflict.
+#[tokio::test]
+async fn a_live_drafts_leftover_answered_without_its_body_stays_ours() {
+    for (uploaded_first, edit_after) in [(true, false), (true, true), (false, false), (false, true)]
+    {
+        let case = format!("uploaded_first {uploaded_first}, edit_after {edit_after}");
+        let imap = fake(&[], true).await;
+        let store = Store::open_in_memory().expect("store");
+        let account = setup(&imap, &store).await;
+        let id = save_draft(&store, account, None, &fields("Version one"), NOW).expect("saved");
+        if uploaded_first {
+            assert_eq!(upload(&imap, &store, account, NOW).await.uploaded, 1);
+            save_draft(&store, account, Some(id), &fields("Version two"), NOW + 1).expect("saved");
+        }
+        upload_losing_the_append_ok(&imap, &store, account, NOW + 1).await;
+        let leftover = live_drafts(&imap)
+            .await
+            .iter()
+            .map(|(uid, _)| *uid)
+            .max()
+            .expect("the lost APPEND's copy");
+        imap.mailbox().set_nil_body("Drafts", leftover, true).await;
+
+        let report = upload(&imap, &store, account, LATER).await;
+        assert_eq!((report.uploaded, report.conflicts), (1, 0), "{case}");
+        let live = live_drafts(&imap).await;
+        assert!(
+            live.iter().any(|(uid, _)| *uid == leftover),
+            "{case}: not deleted unchecked: {live:?}"
+        );
+        assert_eq!(live.len(), 2, "{case}: {live:?}");
+        assert_eq!(
+            store.draft_upload_leftovers(account).expect("read").len(),
+            1,
+            "{case}: kept for the next pass"
+        );
+        assert!(
+            store.draft_upload_floor(id).expect("read").is_none(),
+            "{case}"
+        );
+        let draft = store.get_draft(id).expect("read").expect("kept");
+        assert!(!draft.dirty, "{case}");
+        let own = draft.server_uid.expect("its copy");
+
+        if edit_after {
+            // The draft's own copy unreadable too: as the old copy, it still
+            // goes; the leftover, still unread, stays a leftover.
+            imap.mailbox().set_nil_body("Drafts", own, true).await;
+            save_draft(
+                &store,
+                account,
+                Some(id),
+                &fields("Version three"),
+                LATER + 1,
+            )
+            .expect("saved");
+            let report = upload(&imap, &store, account, LATER * 2).await;
+            assert_eq!((report.uploaded, report.conflicts), (1, 0), "{case}");
+            let live = live_drafts(&imap).await;
+            assert!(!live.iter().any(|(uid, _)| *uid == own), "{case}: {live:?}");
+            assert_eq!(live.len(), 2, "{case}: {live:?}");
+            assert_eq!(
+                store.draft_upload_leftovers(account).expect("read").len(),
+                1,
+                "{case}"
+            );
+        }
+
+        // Readable again: the next pass, with nothing else to upload, knows
+        // it as ours and deletes it.
+        imap.mailbox().set_nil_body("Drafts", leftover, false).await;
+        let report = upload(&imap, &store, account, LATER * 3).await;
+        assert_eq!(report.conflicts, 0, "{case}");
+        let live = live_drafts(&imap).await;
+        assert_eq!(live.len(), 1, "{case}: {live:?}");
+        let want = if edit_after {
+            "Version three"
+        } else if uploaded_first {
+            "Version two"
+        } else {
+            "Version one"
+        };
+        assert!(live[0].1.contains(want), "{case}: {live:?}");
+        assert!(
+            store
+                .draft_upload_leftovers(account)
+                .expect("read")
+                .is_empty(),
+            "{case}"
+        );
+        let drafts = store.list_drafts(account).expect("list");
+        assert_eq!(drafts.len(), 1, "{case}: {drafts:?}");
+        assert_eq!(drafts[0].server_uid, Some(live[0].0), "{case}");
+    }
+}
+
+/// A leftover copy the server answers `BODY[] NIL` for (#2466) is kept
+/// for later, as one it refuses is: not forgotten, nothing deleted.
+#[tokio::test]
+async fn a_leftover_copy_answered_without_its_body_is_kept_for_later() {
+    let imap = fake(&[], true).await;
+    let store = Store::open_in_memory().expect("store");
+    let account = setup(&imap, &store).await;
+    let gone = save_draft(&store, account, None, &fields("Deleted"), NOW).expect("saved");
+    upload_losing_the_append_ok(&imap, &store, account, NOW).await;
+    delete_draft(&store, gone, NOW + 1).expect("deleted");
+    save_draft(&store, account, None, &fields("Still going"), NOW + 2).expect("saved");
+    let copies = live_drafts(&imap).await;
+    assert_eq!(copies.len(), 1, "the lost APPEND's copy");
+    imap.mailbox()
+        .set_nil_body("Drafts", copies[0].0, true)
+        .await;
+
+    let report = upload(&imap, &store, account, LATER).await;
+    assert_eq!(report.uploaded, 1, "the new draft still goes");
+    assert_eq!(
+        store.draft_upload_leftovers(account).expect("read").len(),
+        1,
+        "kept for the next try"
+    );
+    assert_eq!(
+        live_drafts(&imap).await.len(),
+        2,
+        "nothing deleted unchecked"
+    );
+
+    // Readable again: the next pass finds it ours and deletes it.
+    imap.mailbox()
+        .set_nil_body("Drafts", copies[0].0, false)
+        .await;
+    upload(&imap, &store, account, LATER + 1).await;
+    assert!(store
+        .draft_upload_leftovers(account)
+        .expect("read")
+        .is_empty());
+    assert_eq!(live_drafts(&imap).await.len(), 1);
 }
 
 /// The APPEND went through but recording it kept failing (#2056): the next

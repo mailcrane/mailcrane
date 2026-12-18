@@ -62,6 +62,13 @@ pub enum ImapError {
     /// A literal or a whole response is larger than the limit.
     #[error("response too large")]
     ResponseTooLarge,
+    /// The server answered a `FETCH` for the message without its body
+    /// (`BODY[] NIL`, no `BODY[]` item, or only a partial `BODY[]<n>` from
+    /// a non-zero origin, which the parser reads past, #2278): the message
+    /// is there, its body wasn't sent. Worth asking again later; the
+    /// connection is fine (#2466).
+    #[error("the server sent no body for the message")]
+    NoBody,
     /// A step took longer than its time limit.
     #[error("timed out")]
     Timeout,
@@ -90,6 +97,7 @@ impl ImapError {
             ImapError::Protocol => "Protocol",
             ImapError::LineTooLong => "LineTooLong",
             ImapError::ResponseTooLarge => "ResponseTooLarge",
+            ImapError::NoBody => "NoBody",
             ImapError::Timeout => "Timeout",
             ImapError::Store(_) => "Store",
         }

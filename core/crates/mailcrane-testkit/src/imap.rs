@@ -2351,7 +2351,10 @@ async fn handle_uid_text(
                     );
                     out.extend_from_slice(&fields);
                 }
-                if items.contains("BODY[]") || items.contains("BODY.PEEK[]") {
+                if (items.contains("BODY[]") || items.contains("BODY.PEEK[]")) && message.nil_body {
+                    // A server that can't read the message just then (#2466).
+                    out.extend_from_slice(b" BODY[] NIL");
+                } else if items.contains("BODY[]") || items.contains("BODY.PEEK[]") {
                     // A partial fetch, `BODY.PEEK[]<start.length>` (RFC 9051
                     // §6.4.5), answers with that range as `BODY[]<start>`.
                     match partial_range(&items) {

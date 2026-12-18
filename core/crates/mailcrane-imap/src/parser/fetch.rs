@@ -890,7 +890,8 @@ impl Cursor<'_> {
 
     fn nstring_value(&mut self) -> Result<Option<Vec<u8>>, ParseError> {
         match self.peek() {
-            Some(b'"') => Ok(Some(self.quoted()?)),
+            // Message data keeps every byte, a NUL too (#2465).
+            Some(b'"') => Ok(Some(self.quoted_raw()?)),
             Some(b'{') => Ok(Some(self.literal()?)),
             _ => {
                 let atom = self.atom()?;
@@ -987,7 +988,9 @@ impl Cursor<'_> {
                     data.flags = Some(flags);
                 }
                 "INTERNALDATE" => {
-                    let date = self.nstring_value()?.ok_or_else(|| self.err())?;
+                    let mut date = self.nstring_value()?.ok_or_else(|| self.err())?;
+                    // A date is text, not message data: no NUL (#2465).
+                    date.retain(|&b| b != 0);
                     data.internal_date = Some(String::from_utf8_lossy(&date).into_owned());
                 }
                 "ENVELOPE" => {

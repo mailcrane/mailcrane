@@ -709,6 +709,7 @@ async fn remove_copies(
         .filter(|uid| *uid >= leftover.first_uidnext && !kept.contains(uid))
         .collect();
     let (ours, unread) = sent_here(session, candidates.iter().copied(), &leftover.hashes).await?;
+    let unread = !unread.is_empty();
     // Another client's, or ours stored changed past what `upload_hash`
     // reads (#2227): kept either way, and the leftover is forgotten, as a
     // later pass would find the same. The count shows a server this misses.
@@ -890,15 +891,17 @@ fn without_boundary(value: &[u8]) -> Vec<u8> {
 /// (#2205 review): another client's copy under the same Message-ID with
 /// other content never matches, so it isn't taken as this install's and
 /// stays a conflict copy. One the server stored with headers added or
-/// rewritten still matches (#2227, see [`upload_hash`]). True with them when the
-/// server refused to send one of the copies, which is then not among them.
+/// rewritten still matches (#2227, see [`upload_hash`]). With them, the
+/// UIDs the server wouldn't send (refused, or answered without a body,
+/// #2466): they may be ours, so they are neither among the first nor
+/// another client's.
 async fn sent_here(
     session: &mut Session,
     uids: impl IntoIterator<Item = u32>,
     hashes: &[[u8; 32]],
-) -> Result<(BTreeSet<u32>, bool), ChangeError> {
+) -> Result<(BTreeSet<u32>, BTreeSet<u32>), ChangeError> {
     let mut out = BTreeSet::new();
-    let mut unread = false;
+    let mut unread = BTreeSet::new();
     if hashes.is_empty() {
         return Ok((out, unread));
     }
@@ -910,8 +913,10 @@ async fn sent_here(
         let raw = match session.uid_fetch_body(uid).await {
             Ok(Some(raw)) => raw,
             Ok(None) => continue,
-            Err(ImapError::CommandFailed) => {
-                unread = true;
+            // Refused, or answered without its body (#2466): it may still
+            // be ours, so it is neither taken nor counted as another's.
+            Err(ImapError::CommandFailed | ImapError::NoBody) => {
+                unread.insert(uid);
                 continue;
             }
             Err(error) => return Err(error.into()),
@@ -997,15 +1002,19 @@ async fn upload_one(
     // was lost may still have stored its copy. They are at or above the floor
     // and hold what one of those tries sent; one from the version sent now,
     // at or above that try's UIDNEXT, is taken as this upload, and the rest go
-    // with the old copy below.
-    let leftovers: BTreeSet<u32> = match &floor {
-        Some(f) => {
-            sent_here(session, before.range(f.first_uidnext..).copied(), &f.hashes)
-                .await?
-                .0
-        }
-        None => BTreeSet::new(),
+    // with the old copy below. One the server won't send (refused, or
+    // answered without its body, #2466) may be ours too: it is neither
+    // taken as another client's nor deleted unchecked, and goes to the
+    // leftovers, which the next pass reads again (#2476 review). The
+    // draft's own known copy is never among them: it goes as before.
+    let (leftovers, unread): (BTreeSet<u32>, BTreeSet<u32>) = match &floor {
+        Some(f) => sent_here(session, before.range(f.first_uidnext..).copied(), &f.hashes).await?,
+        None => (BTreeSet::new(), BTreeSet::new()),
     };
+    let unread: BTreeSet<u32> = unread
+        .into_iter()
+        .filter(|uid| Some(*uid) != ours)
+        .collect();
     let adopted = floor
         .as_ref()
         .filter(|f| f.version == draft.version)
@@ -1017,14 +1026,21 @@ async fn upload_one(
         before
             .iter()
             .copied()
-            .filter(|uid| Some(*uid) != ours && !leftovers.contains(uid))
+            .filter(|uid| Some(*uid) != ours && !leftovers.contains(uid) && !unread.contains(uid))
             .collect()
     } else {
         Vec::new()
     };
     let mut kept = 0;
     for uid in &foreign {
-        let raw = session.uid_fetch_body(*uid).await?.unwrap_or_default();
+        // Gone meanwhile, or answered without its body (#2466): the copy
+        // stays on the server, neither imported nor deleted, and the loop
+        // goes on. Never read as an empty draft.
+        let raw = match session.uid_fetch_body(*uid).await {
+            Ok(Some(raw)) => raw,
+            Ok(None) | Err(ImapError::NoBody) => continue,
+            Err(error) => return Err(error.into()),
+        };
         // An encrypted copy, OpenPGP or S/MIME, can't be read here (a
         // background sync has no screen lock): it stays on the server, where
         // the user opens it from the Drafts folder as a conflict copy
@@ -1145,10 +1161,15 @@ async fn upload_one(
         // With the new copy known and gone, no try is left unfinished: an
         // undo then uploads afresh (#2205 review). Unknown, the floor stays,
         // so the next upload still finds that copy as a leftover.
+        // Copies the server wouldn't send go to the leftovers with the
+        // floor (#2476 review), for the next pass to read again.
         if new_uid.is_some() {
-            store
-                .set_draft_upload_floor(draft.id, None)
-                .map_err(store_error)?;
+            if unread.is_empty() {
+                store.set_draft_upload_floor(draft.id, None)
+            } else {
+                store.leave_draft_upload_leftovers(draft.id)
+            }
+            .map_err(store_error)?;
         }
         return Ok(kept);
     }
@@ -1157,7 +1178,12 @@ async fn upload_one(
         .iter()
         .copied()
         .chain(ours)
-        .filter(|uid| Some(*uid) != new_uid && !foreign.contains(uid) && !others.contains(uid))
+        .filter(|uid| {
+            Some(*uid) != new_uid
+                && !foreign.contains(uid)
+                && !others.contains(uid)
+                && !unread.contains(uid)
+        })
         .collect::<BTreeSet<u32>>()
         .into_iter()
         .collect();
@@ -1173,8 +1199,19 @@ async fn upload_one(
     // moment (#2056, as #1996 does after a send). If it still fails, the
     // floor written before the APPEND stays, and the next try adopts the
     // copy rather than append again or keep it as a conflict (#2205).
+    // Copies the server wouldn't send go to the leftovers with the floor,
+    // in the same write (#2476 review): every pass reads them again and
+    // deletes them once they match, and the draft's own copy, known to
+    // the store, is never among those deleted. With the new copy's UID
+    // unknown (no UIDPLUS, and the search found no copy or gave no answer),
+    // a leftover could match that copy and delete it, so the upload
+    // finishes as without them (#2484).
     crate::outbox::retrying("an uploaded draft", || {
-        store.draft_uploaded(draft.id, draft.version, folder, new_uid)
+        if unread.is_empty() || new_uid.is_none() {
+            store.draft_uploaded(draft.id, draft.version, folder, new_uid)
+        } else {
+            store.draft_uploaded_leaving_leftovers(draft.id, draft.version, folder, new_uid)
+        }
     })
     .await
     .map_err(store_error)?;

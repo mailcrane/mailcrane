@@ -985,7 +985,7 @@ impl Session {
         // A set, not a scan: a server may list 100,000 names (#1285).
         let mut seen: HashSet<String> = HashSet::new();
         let mut skipped = 0usize;
-        let mut long: HashSet<String> = HashSet::new();
+        let mut skipped_names: HashSet<String> = HashSet::new();
         for untagged in done.untagged {
             let Untagged::List(item) = untagged else {
                 continue;
@@ -998,10 +998,22 @@ impl Session {
             {
                 continue;
             }
+            // A NUL is never in a mailbox name (RFC 9051 §9): the entry is
+            // skipped, as one that isn't UTF-8, rather than renamed into
+            // another folder's name (#2476 review). One stored before (a
+            // literal name was read as sent) is kept, as a long one is, not
+            // removed with its messages.
+            if item.name.contains(&0) {
+                skipped += 1;
+                if let Ok(name) = String::from_utf8(item.name) {
+                    skipped_names.insert(name);
+                }
+                continue;
+            }
             if item.name.len() > MAX_FOLDER_NAME_BYTES {
                 skipped += 1;
                 if let Ok(name) = String::from_utf8(item.name) {
-                    long.insert(name);
+                    skipped_names.insert(name);
                 }
                 continue;
             }
@@ -1009,6 +1021,11 @@ impl Session {
                 skipped += 1;
                 continue;
             };
+            // No name at all (`""`): nothing to select, so no folder.
+            if raw_name.is_empty() {
+                skipped += 1;
+                continue;
+            }
             // The first copy of a name wins.
             if seen.contains(&raw_name) {
                 continue;
@@ -1035,7 +1052,7 @@ impl Session {
         if skipped > 0 {
             tracing::warn!(
                 skipped,
-                "skipped folders whose names are not UTF-8 or too long"
+                "skipped folders whose names are empty, hold a NUL, are not UTF-8 or are too long"
             );
         }
 
@@ -1064,7 +1081,7 @@ impl Session {
         tracing::debug!(host = %self.host, count = folders.len(), "IMAP folders listed");
         Ok(FolderList {
             folders,
-            skipped: long,
+            skipped: skipped_names,
         })
     }
 

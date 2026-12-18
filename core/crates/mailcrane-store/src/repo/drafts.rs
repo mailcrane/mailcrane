@@ -972,6 +972,64 @@ impl Store {
         Ok(())
     }
 
+    /// [`Store::draft_uploaded`] for an upload that left copies the server
+    /// wouldn't send (#2476 review): in the same transaction, the draft's
+    /// floor goes to [`Store::draft_upload_leftovers`] first, as a deleted
+    /// draft's does, so the next upload pass still deletes those copies once
+    /// it can read them, rather than meet them later as another client's.
+    pub fn draft_uploaded_leaving_leftovers(
+        &self,
+        id: DraftId,
+        version: i64,
+        folder: FolderId,
+        uid: Option<u32>,
+    ) -> Result<(), StoreError> {
+        let tx = self.conn.unchecked_transaction()?;
+        Self::leave_upload_leftovers(&tx, id)?;
+        tx.execute(
+            "UPDATE drafts SET server_folder_id = ?2, server_uid = ?3, attempts = 0, \
+             dirty = CASE WHEN version = ?4 THEN 0 ELSE dirty END, \
+             upload_folder_id = NULL, upload_uidvalidity = NULL, upload_first_uidnext = NULL, \
+             upload_uidnext = NULL, upload_version = NULL, upload_hashes = NULL WHERE id = ?1",
+            params![id.0, folder.0, uid, version],
+        )?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// Moves the draft's floor to [`Store::draft_upload_leftovers`] and
+    /// clears it, in one transaction (#2476 review).
+    pub fn leave_draft_upload_leftovers(&self, id: DraftId) -> Result<(), StoreError> {
+        let tx = self.conn.unchecked_transaction()?;
+        Self::leave_upload_leftovers(&tx, id)?;
+        tx.execute(
+            "UPDATE drafts SET upload_folder_id = NULL, upload_uidvalidity = NULL, \
+             upload_first_uidnext = NULL, upload_uidnext = NULL, upload_version = NULL, \
+             upload_hashes = NULL WHERE id = ?1",
+            params![id.0],
+        )?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// The row the `drafts_upload_leftover` trigger (migration 0065) writes
+    /// for a deleted draft, written for a live one.
+    fn leave_upload_leftovers(
+        tx: &rusqlite::Transaction<'_>,
+        id: DraftId,
+    ) -> Result<(), StoreError> {
+        tx.execute(
+            "INSERT INTO draft_upload_leftovers \
+             (account_id, folder_id, uidvalidity, first_uidnext, message_id_header, hashes) \
+             SELECT account_id, upload_folder_id, upload_uidvalidity, upload_first_uidnext, \
+             message_id_header, coalesce(upload_hashes, x'') FROM drafts \
+             WHERE id = ?1 AND upload_folder_id IS NOT NULL \
+             AND upload_uidvalidity IS NOT NULL AND upload_first_uidnext IS NOT NULL",
+            params![id.0],
+        )?;
+        Ok(())
+    }
+
     /// Where the draft's unfinished uploads began, or `None` when none is
     /// unfinished (#2205).
     pub fn draft_upload_floor(&self, id: DraftId) -> Result<Option<DraftUploadFloor>, StoreError> {

@@ -1961,3 +1961,140 @@ fn a_nul_in_a_literal_is_still_read() {
     };
     assert_eq!(d.body, Some(b"a\0b".to_vec()));
 }
+
+// ---- #2465: a NUL in a quoted string -----------------------------------
+
+fn list_name(line: &[u8]) -> Result<(Option<char>, Vec<u8>), String> {
+    match parse_response(line) {
+        Ok((Response::Untagged(Untagged::List(item)), used)) if used == line.len() => {
+            Ok((item.delimiter, item.name))
+        }
+        other => Err(format!("{other:?}")),
+    }
+}
+
+#[test]
+fn a_nul_in_a_quoted_list_name_is_kept_for_the_session_to_skip() {
+    // RFC 9051 §9 leaves NUL out of QUOTED-CHAR. The line still parses, but
+    // the name keeps its NUL so `list_folders` skips the entry rather than
+    // read `"IN\0BOX"` as `INBOX` (#2476 review).
+    assert_eq!(
+        list_name(b"* LIST () \"/\" \"a\0b\"\r\n"),
+        Ok((Some('/'), b"a\0b".to_vec()))
+    );
+    for (quoted, name) in [
+        (&b"\"\0ab\""[..], &b"\0ab"[..]),
+        (b"\"ab\0\"", b"ab\0"),
+        (b"\"\0\"", b"\0"),
+        (b"\"IN\0BOX\"", b"IN\0BOX"),
+        (b"\"a\\\\\0b\"", b"a\\\0b"),
+        (b"\"a\0\\\"b\"", b"a\0\"b"),
+    ] {
+        let mut line = b"* LIST () \"/\" ".to_vec();
+        line.extend_from_slice(quoted);
+        line.extend_from_slice(b"\r\n");
+        assert_eq!(
+            list_name(&line),
+            Ok((Some('/'), name.to_vec())),
+            "{quoted:?}"
+        );
+    }
+    // A literal is not `quoted`: its bytes are the server's, a NUL too.
+    assert_eq!(
+        list_name(b"* LIST () \"/\" {3}\r\na\0b\r\n"),
+        Ok((Some('/'), b"a\0b".to_vec()))
+    );
+    // `\` before a NUL is no escape (only `\\` and `\"` are): still an error.
+    assert!(parse_response(b"* LIST () \"/\" \"a\\\0b\"\r\n").is_err());
+    // CR and LF are still refused.
+    assert!(parse_response(b"* LIST () \"/\" \"a\rb\"\r\n").is_err());
+}
+
+#[test]
+fn a_nul_delimiter_is_read_as_nil() {
+    assert_eq!(
+        list_name(b"* LIST () \"\0\" INBOX\r\n"),
+        Ok((None, b"INBOX".to_vec()))
+    );
+    let ns = match parse_response(b"* NAMESPACE ((\"\" \"\0\")) NIL NIL\r\n") {
+        Ok((Response::Untagged(Untagged::Namespace { personal }), _)) => personal,
+        other => panic!("{other:?}"),
+    };
+    assert_eq!(ns, Some((Vec::new(), None)));
+}
+
+#[test]
+fn a_nul_in_a_namespace_prefix_is_dropped() {
+    let ns = match parse_response(b"* NAMESPACE ((\"IN\0BOX.\" \".\")) NIL NIL\r\n") {
+        Ok((Response::Untagged(Untagged::Namespace { personal }), _)) => personal,
+        other => panic!("{other:?}"),
+    };
+    assert_eq!(ns, Some((b"INBOX.".to_vec(), Some('.'))));
+}
+
+#[test]
+fn a_nul_in_an_envelope_is_dropped_and_the_message_kept() {
+    let env = "ENVELOPE (\"Wed, 24 Nov 2026 10:46:51 +0000\" \"H\0i\" ((\"A\0n\" NIL \"a\" \"example.org\")) NIL NIL ((NIL NIL \"b\" \"example.net\")) NIL NIL NIL \"<1\0@example.org>\")";
+    let line = format!(
+        "* 3 FETCH (UID 7 {env} BODYSTRUCTURE (\"APPLICATION\" \"PDF\" (\"NAME\" \"a\0.pdf\") NIL NIL \"BASE64\" 4 NIL (\"ATTACHMENT\" (\"FILENAME\" \"b\0.pdf\")) NIL))\r\n"
+    );
+    let Untagged::Fetch(d) = fetch(&line) else {
+        panic!("expected FETCH, not FetchMalformed");
+    };
+    let env = d.envelope.expect("envelope");
+    assert_eq!(env.subject.as_deref(), Some(&b"Hi"[..]));
+    assert_eq!(
+        env.from.first().and_then(|a| a.name.clone()),
+        Some(b"An".to_vec())
+    );
+    assert_eq!(env.message_id.as_deref(), Some(&b"<1@example.org>"[..]));
+    let names = d.attachment_names.expect("names");
+    assert_eq!(names.len(), 1);
+    assert_eq!(
+        names[0].filename,
+        [("filename".to_string(), b"b.pdf".to_vec())]
+    );
+    assert_eq!(names[0].name, [("name".to_string(), b"a.pdf".to_vec())]);
+}
+
+#[test]
+fn a_nul_in_quoted_message_data_is_kept() {
+    // BODY[] and HEADER.FIELDS are the message's own bytes: kept as sent.
+    let Untagged::Fetch(d) = fetch("* 1 FETCH (UID 7 BODY[] \"a\0b\")\r\n") else {
+        panic!("expected FETCH");
+    };
+    assert_eq!(d.body.as_deref(), Some(&b"a\0b"[..]));
+    let Untagged::Fetch(d) =
+        fetch("* 1 FETCH (UID 7 BODY[HEADER.FIELDS (REFERENCES)] \"X: a\0b\")\r\n")
+    else {
+        panic!("expected FETCH");
+    };
+    assert_eq!(d.header_fields.as_deref(), Some(&b"X: a\0b"[..]));
+    // INTERNALDATE is text: its NUL goes.
+    let Untagged::Fetch(d) =
+        fetch("* 1 FETCH (UID 7 INTERNALDATE \"24-Nov-2026 10:46:51 +0000\0\")\r\n")
+    else {
+        panic!("expected FETCH");
+    };
+    assert_eq!(
+        d.internal_date.as_deref(),
+        Some("24-Nov-2026 10:46:51 +0000")
+    );
+}
+
+proptest! {
+    #[test]
+    fn a_quoted_list_name_is_read_as_sent(name in proptest::collection::vec(
+        prop_oneof![Just(0u8), 0x20u8..0x7f], 0..40)
+    ) {
+        let mut line = b"* LIST () \"/\" \"".to_vec();
+        for b in &name {
+            if *b == b'"' || *b == b'\\' {
+                line.push(b'\\');
+            }
+            line.push(*b);
+        }
+        line.extend_from_slice(b"\"\r\n");
+        prop_assert_eq!(list_name(&line), Ok((Some('/'), name)));
+    }
+}

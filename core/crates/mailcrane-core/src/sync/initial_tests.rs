@@ -357,6 +357,48 @@ async fn fetch_body_stores_raw_snippet_and_attachments_without_setting_seen() {
 }
 
 #[tokio::test]
+async fn a_body_answered_nil_is_retried_later_not_gone() {
+    // #2466: `BODY[] NIL` is no body, not a message that is gone.
+    let imap = fake(raws(2), &[]).await;
+    let (store, account, folder) = setup();
+    let events = Events::default();
+    let mut session = connect(&imap).await;
+    let mut syncer = FolderSyncer::new(
+        &store,
+        &mut session,
+        &events,
+        account,
+        SyncConfig::default(),
+    );
+    syncer.sync_folder(folder).await.expect("syncs");
+    let header = store
+        .list_messages(folder, 10, 0)
+        .expect("page")
+        .into_iter()
+        .find(|m| m.details.uid == 2)
+        .expect("message 2");
+    let changed = events.messages_changed();
+    imap.mailbox().set_nil_body("INBOX", 2, true).await;
+
+    let err = syncer.fetch_body(header.id).await.expect_err("no body");
+    assert_eq!(err.kind(), SyncErrorKind::Timeout, "{err:?}");
+    let stored = store
+        .get_message_header(header.id)
+        .expect("get")
+        .expect("the row stays");
+    assert_ne!(stored.body_state, BodyState::Fetched);
+    assert_eq!(events.messages_changed(), changed);
+
+    // The server answers with the body again: the next open stores it.
+    imap.mailbox().set_nil_body("INBOX", 2, false).await;
+    syncer.fetch_body(header.id).await.expect("fetches");
+    assert_eq!(
+        store.get_body(header.id).expect("body"),
+        raws(2).get(1).cloned()
+    );
+}
+
+#[tokio::test]
 async fn unknown_folder_and_message_are_errors_not_panics() {
     let imap = fake(raws(1), &[]).await;
     let (store, account, _) = setup();
