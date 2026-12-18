@@ -27,6 +27,7 @@ import org.junit.Test
 import org.junit.runner.RunWith
 import org.robolectric.RobolectricTestRunner
 import org.robolectric.annotation.Config
+import java.lang.reflect.Modifier
 
 /**
  * #529: a typed passphrase is never written to the activity's saved state, the Bundle the system keeps (and may write
@@ -139,22 +140,42 @@ class PgpPassphraseBundleTest {
         }
 
     /** Whether [text] is anywhere in this value: a Bundle's values, a list's or array's items, or a string. */
-    private fun Any?.holds(text: String): Boolean =
-        when (this) {
-            null -> false
-            is Bundle ->
+    private fun Any?.holds(
+        text: String,
+        depth: Int = 0,
+    ): Boolean =
+        when {
+            this == null || depth > 12 -> false
+            this is Bundle ->
                 keySet().any { key ->
-                    key.contains(text) ||
-                        @Suppress("DEPRECATION")
-                        get(key).holds(text)
+                    @Suppress("DEPRECATION")
+                    val value = get(key)
+                    key.contains(text) || value.holds(text, depth + 1)
                 }
-            is Map<*, *> -> entries.any { it.key.holds(text) || it.value.holds(text) }
-            is Iterable<*> -> any { it.holds(text) }
-            is Array<*> -> any { it.holds(text) }
-            is SparseArray<*> -> (0 until size()).any { valueAt(it).holds(text) }
-            is CharSequence -> toString().contains(text)
-            is CharArray -> String(this).contains(text)
-            is ByteArray -> decodeToString().contains(text)
+            this is Map<*, *> -> entries.any { it.key.holds(text, depth + 1) || it.value.holds(text, depth + 1) }
+            this is Iterable<*> -> any { it.holds(text, depth + 1) }
+            this is Array<*> -> any { it.holds(text, depth + 1) }
+            this is SparseArray<*> -> (0 until size()).any { valueAt(it).holds(text, depth + 1) }
+            this is CharSequence -> toString().contains(text)
+            this is CharArray -> String(this).contains(text)
+            this is ByteArray -> decodeToString().contains(text)
+            // Compose wraps its saved map in a Parcelable (ParcelableMapHolder) and a saved state in its own
+            // class: their fields are walked too, so nothing Compose keeps is skipped.
+            this::class.java.name.startsWith("androidx.") -> fieldsOf(this).any { it.holds(text, depth + 1) }
             else -> toString().contains(text)
         }
+
+    private fun fieldsOf(value: Any): List<Any?> =
+        generateSequence<Class<*>>(value::class.java) { it.superclass }
+            .takeWhile { it != Any::class.java }
+            .flatMap { it.declaredFields.asSequence() }
+            .filter { !Modifier.isStatic(it.modifiers) }
+            .mapNotNull { field ->
+                try {
+                    field.isAccessible = true
+                    field.get(value)
+                } catch (_: Exception) {
+                    null
+                }
+            }.toList()
 }
