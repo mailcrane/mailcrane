@@ -13,7 +13,7 @@ use mailcrane_store::{NewAccount, OutboxId, Security};
 use mailcrane_testkit::MemoryKeyWrap;
 
 use super::*;
-use crate::outbox::{enqueue_protected_core, schedule_protected_core};
+use crate::outbox::{enqueue_protected_core, schedule_protected_core, send_key_wrap, NoKeyWrap};
 use crate::smime_keys::tests::{bridge, fixture, not_installed, FakePlatformSmimeKeys};
 use crate::smime_keys::SmimeKeysError;
 
@@ -22,6 +22,20 @@ const NOW: i64 = 1_800_000_000;
 const ALICE: &str = "alice@example.org";
 const OSCAR: &str = "oscar@example.org";
 const CANARY: &str = "CANARY-668b-ffi-plaintext";
+
+fn account(email: &str) -> NewAccount {
+    NewAccount {
+        display_name: "Example".into(),
+        email: email.into(),
+        imap_host: "imap.example.org".into(),
+        imap_port: 993,
+        imap_security: Security::Tls,
+        smtp_host: "smtp.example.org".into(),
+        smtp_port: 465,
+        smtp_security: Security::Tls,
+        username: email.into(),
+    }
+}
 
 struct World {
     _dir: tempfile::TempDir,
@@ -38,19 +52,7 @@ fn world() -> World {
     let dir = tempfile::tempdir().unwrap();
     let db = dir.path().join("m.db").to_string_lossy().into_owned();
     let store = Store::open(&db).unwrap();
-    let account = store
-        .insert_account(&NewAccount {
-            display_name: "Alice Example".into(),
-            email: ALICE.into(),
-            imap_host: "imap.example.org".into(),
-            imap_port: 993,
-            imap_security: Security::Tls,
-            smtp_host: "smtp.example.org".into(),
-            smtp_port: 465,
-            smtp_security: Security::Tls,
-            username: ALICE.into(),
-        })
-        .unwrap();
+    let account = store.insert_account(&account(ALICE)).unwrap();
     let fake = FakePlatformSmimeKeys::new(vec![fixture("ca.der")]);
     let keys = bridge(&fake);
     crate::smime_certs::import_with(
@@ -266,20 +268,7 @@ fn a_keystore_that_refuses_is_key_unavailable_and_nothing_is_queued() {
 #[test]
 fn an_account_without_a_certificate_is_no_own_key() {
     let w = world();
-    let other = w
-        .store
-        .insert_account(&NewAccount {
-            display_name: "Bob".into(),
-            email: "bob@example.org".into(),
-            imap_host: "imap.example.org".into(),
-            imap_port: 993,
-            imap_security: Security::Tls,
-            smtp_host: "smtp.example.org".into(),
-            smtp_port: 465,
-            smtp_security: Security::Tls,
-            username: "bob@example.org".into(),
-        })
-        .unwrap();
+    let other = w.store.insert_account(&account("bob@example.org")).unwrap();
     let mut d = draft(&w, &[OSCAR], security(true, false));
     d.account_id = other;
     assert_eq!(enqueue(&w, &w.keys, &d), Err(SendFailure::NoOwnKey));
@@ -334,10 +323,30 @@ fn choose_scheme_is_exported_with_its_reasons() {
             addresses: vec!["bob@example.org".into()]
         }
     );
-    // Nothing installed: the keystore can't sign, so not S/MIME.
+    // Nothing installed: not S/MIME, and the keystore is what's missing, not a certificate.
     let none = choose(&not_installed(), w.account.0, &[OSCAR], true).unwrap();
     assert_eq!(none.scheme, None);
-    assert_eq!(none.reason, SchemeChoiceReason::NoOwnCertificate);
+    assert_eq!(none.reason, SchemeChoiceReason::KeystoreUnavailable);
+    w.fake
+        .fail_with(Some(SmimeKeysError::AuthenticationRequired));
+    let refused = choose(&w.keys, w.account.0, &[OSCAR], true).unwrap();
+    assert_eq!(refused.reason, SchemeChoiceReason::KeystoreUnavailable);
+    w.fake.fail_with(None);
+    // An account with no certificates at all is still told so.
+    let other = w.store.insert_account(&account("bob@example.org")).unwrap();
+    let bare = choose(&w.keys, other.0, &[OSCAR], true).unwrap();
+    assert_eq!(bare.reason, SchemeChoiceReason::NoCommonScheme);
+    // With oscar's certificate on that account too, only its own is missing.
+    mailcrane_core::smime::add_peer_certificate(
+        &w.store,
+        other,
+        &fixture("oscar-9999.der"),
+        None,
+        NOW,
+    )
+    .unwrap();
+    let own = choose(&w.keys, other.0, &[OSCAR], true).unwrap();
+    assert_eq!(own.reason, SchemeChoiceReason::NoOwnCertificate);
     // OpenPGP when Autocrypt can encrypt and S/MIME can't.
     let pgp = choose_scheme_with(
         &w.db,
@@ -355,4 +364,35 @@ fn choose_scheme_is_exported_with_its_reasons() {
         choose(&w.keys, 9_999, &[OSCAR], true),
         Err(SettingsFailure::NotFound)
     );
+}
+
+#[test]
+fn an_smime_send_needs_no_key_wrap_but_an_openpgp_one_does() {
+    // The global key wrap is never installed in a test.
+    assert!(send_key_wrap(core::Scheme::Smime).is_ok());
+    assert_eq!(
+        send_key_wrap(core::Scheme::OpenPgp).err(),
+        Some(core::SendError::KeyUnavailable)
+    );
+    let w = world();
+    let d = draft(&w, &[OSCAR], security(true, true));
+    let id = enqueue_protected_core(&w.store, &NoKeyWrap, &w.keys, &d, None, NOW, NOW).unwrap();
+    assert!(contains(&raw(&w, id), "application/pkcs7-mime"));
+}
+
+#[test]
+fn after_one_keystore_failure_no_other_key_is_reported_present() {
+    let w = world();
+    let alias = w.fake.keys.aliases().unwrap().pop().expect("alice's alias");
+    let ops = SendKeys::new(&w.keys);
+    assert!(ops.has_key(&alias));
+    w.fake.fail_with(Some(SmimeKeysError::Failed {
+        reason: "keystore".into(),
+    }));
+    assert!(!ops.has_key(&alias));
+    // The keystore answers again, but this send already failed to reach it: core must not
+    // fall back to another certificate (the account's, for an alias From) in its place.
+    w.fake.fail_with(None);
+    assert!(!ops.has_key(&alias));
+    assert!(SendKeys::new(&w.keys).has_key(&alias));
 }

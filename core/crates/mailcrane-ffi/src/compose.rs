@@ -836,13 +836,25 @@ fn prepare(
     Ok(core::prepare_send(&store, secrets, &draft, options)?)
 }
 
-/// The platform keystore's key operations for one protected send (#668): the
-/// installed S/MIME keys, whose `has_key` also notes when the keystore couldn't
-/// answer (nothing installed, or a platform failure). Core reads "no key" as
-/// "no certificate of your own"; [`with_smime_keys`] tells the two apart.
+/// The platform keystore's key operations for one protected send or scheme
+/// choice (#668): the installed S/MIME keys, whose `has_key` also notes when
+/// the keystore couldn't answer (nothing installed, or a platform failure).
+/// Core reads "no key" as "no certificate of your own"; [`with_smime_keys`]
+/// and [`choose_scheme`] tell the two apart. Once the keystore has failed to
+/// answer, every later `has_key` is false too, so core never falls back to
+/// another certificate (the account's, for an alias From) in its place.
 struct SendKeys<'a> {
     keys: &'a ForeignSmimeKeys,
     unreachable: AtomicBool,
+}
+
+impl<'a> SendKeys<'a> {
+    fn new(keys: &'a ForeignSmimeKeys) -> Self {
+        Self {
+            keys,
+            unreachable: AtomicBool::new(false),
+        }
+    }
 }
 
 impl SmimeKeyOps for SendKeys<'_> {
@@ -865,6 +877,9 @@ impl SmimeKeyOps for SendKeys<'_> {
     }
 
     fn has_key(&self, alias: &str) -> bool {
+        if self.unreachable.load(Ordering::Relaxed) {
+            return false;
+        }
         match self.keys.key_present(alias) {
             Ok(present) => present,
             Err(_) => {
@@ -884,10 +899,7 @@ pub(crate) fn with_smime_keys<T>(
     keys: &ForeignSmimeKeys,
     send: impl FnOnce(&dyn SmimeKeyOps) -> Result<T, core::SendError>,
 ) -> Result<T, core::SendError> {
-    let ops = SendKeys {
-        keys,
-        unreachable: AtomicBool::new(false),
-    };
+    let ops = SendKeys::new(keys);
     match send(&ops) {
         Err(core::SendError::NoOwnKey | core::SendError::NoKeyForAlias)
             if ops.unreachable.load(Ordering::Relaxed) =>
@@ -923,6 +935,10 @@ pub enum SchemeChoiceReason {
     RecipientsMissing { addresses: Vec<String> },
     /// Not S/MIME: neither the sender nor every recipient has a certificate.
     NoCommonScheme,
+    /// Not S/MIME: the platform keystore couldn't say whether the sender's
+    /// key is there (`install_smime_keys` not called yet, or it failed), so
+    /// the sender may well have a certificate. Never ask them to import one.
+    KeystoreUnavailable,
 }
 
 impl From<mailcrane_core::smime::SchemeChoice> for SchemeChoice {
@@ -957,7 +973,8 @@ fn recommendation(r: AutocryptRecommendation) -> Recommendation {
 /// certificate of its own for `from` with its key in the platform keystore
 /// and, when encrypting, every recipient has one; otherwise OpenPGP when
 /// `autocrypt` (from `autocrypt_recommendation` for the same recipients) isn't
-/// `Disable`; otherwise none, with the reason. A scheme the user set by hand
+/// `Disable`; otherwise none, with the reason (`KeystoreUnavailable` when the
+/// keystore couldn't answer, not `NoOwnCertificate`). A scheme the user set by hand
 /// is theirs: this only suggests one.
 ///
 /// It asks the platform keystore, so call it off the main thread. `NotFound`
@@ -1004,9 +1021,10 @@ fn choose_scheme_with(
         return Err(SettingsFailure::NotFound);
     }
     let recipients: Vec<&str> = recipients.iter().map(String::as_str).collect();
-    mailcrane_core::smime::choose_scheme(
+    let ops = SendKeys::new(keys);
+    let chosen = mailcrane_core::smime::choose_scheme(
         &store,
-        keys,
+        &ops,
         account,
         from,
         &recipients,
@@ -1014,8 +1032,17 @@ fn choose_scheme_with(
         recommendation(autocrypt),
         now,
     )
-    .map(Into::into)
-    .map_err(|_| SettingsFailure::Storage)
+    .map_err(|_| SettingsFailure::Storage)?;
+    let mut chosen = SchemeChoice::from(chosen);
+    // Both reasons say the sender has no certificate, which the keystore couldn't confirm.
+    if matches!(
+        chosen.reason,
+        SchemeChoiceReason::NoOwnCertificate | SchemeChoiceReason::NoCommonScheme
+    ) && ops.unreachable.load(Ordering::Relaxed)
+    {
+        chosen.reason = SchemeChoiceReason::KeystoreUnavailable;
+    }
+    Ok(chosen)
 }
 
 #[cfg(test)]
