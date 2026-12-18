@@ -48,6 +48,7 @@ class SettingsGroupsTest {
             advanced = { Text("advanced") },
             debugTools = { Text("debug tools") },
             trustedImages = { Text("trusted images page") },
+            smimeCertificates = { Text("smime page") },
         )
 
     /** The groups and the screens they open, by hand (#1282): every app-wide setting lives on one of them. */
@@ -82,6 +83,7 @@ class SettingsGroupsTest {
             "app_lock_timeout_seconds" to SettingsScreenId.PrivacyAndSecurity,
             "app_lock_allow_screenshots" to SettingsScreenId.PrivacyAndSecurity,
             "background_download" to SettingsScreenId.Advanced,
+            "smime_certificates" to SettingsScreenId.Advanced,
         )
 
     private val heading = SemanticsMatcher.keyIsDefined(SemanticsProperties.Heading)
@@ -148,6 +150,42 @@ class SettingsGroupsTest {
         compose.onAllNodesWithText("debug tools").assertCountEquals(1)
         compose.onNodeWithTag("group-PushWakeUps").assert(hasText("Push wake-ups")).performClick()
         assertEquals(listOf(SettingsScreenId.PushWakeUps), opened)
+    }
+
+    /** #669: with the crypto flag on, Advanced opens the S/MIME certificates; the screen is the section's page. */
+    @Test
+    fun advancedOpensTheSmimeCertificatesWithTheFlagOn() {
+        val opened = mutableListOf<SettingsScreenId>()
+        show(SettingsScreenId.Advanced, onOpen = { opened += it })
+        compose
+            .onNodeWithTag("group-SmimeCertificates")
+            .assert(hasText("S/MIME certificates"))
+            .assert(hasText("A standard for signed and encrypted mail used by many employers"))
+            .performClick()
+        assertEquals(listOf(SettingsScreenId.SmimeCertificates), opened)
+    }
+
+    @Test
+    fun theSmimeScreenIsThePage() {
+        show(SettingsScreenId.SmimeCertificates)
+        compose.onAllNodesWithText("smime page").assertCountEquals(1)
+    }
+
+    /** #669: with the flag off there is no section: no row under Advanced, and the screen can't be reached. */
+    @Test
+    fun theFlagOffLeavesNoSmimeRowAndNoRoute() {
+        val off = sections.copy(smimeCertificates = null)
+        var screen by mutableStateOf(SettingsScreenId.Advanced)
+        compose.setContent {
+            MailcraneTheme { SettingsGroupScreen(screen, GroupSettings(), off, onBack = {}) }
+        }
+        compose.onAllNodesWithTag("group-SmimeCertificates").assertCountEquals(0)
+        compose.onAllNodesWithText("S/MIME certificates").assertCountEquals(0)
+        // A screen restored after the flag went off shows Advanced, not an empty page.
+        screen = SettingsScreenId.SmimeCertificates
+        compose.waitForIdle()
+        compose.onAllNodesWithText("advanced").assertCountEquals(1)
+        compose.onAllNodesWithText("smime page").assertCountEquals(0)
     }
 
     /** #2024: Privacy & security opens every account's trusted picture senders, a page with no registry key. */

@@ -14,6 +14,7 @@ import androidx.compose.ui.test.onNodeWithText
 import androidx.datastore.preferences.core.Preferences
 import androidx.test.core.app.ApplicationProvider
 import app.mailcrane.push.UnifiedPushState
+import app.mailcrane.security.CryptoUi
 import app.mailcrane.ui.theme.MailcraneTheme
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertTrue
@@ -159,6 +160,8 @@ class SettingsRegistryTest {
         assertEquals(SettingsScreenId.PrivacyAndSecurity, settingsBack(SettingsScreenId.TrustedImages))
         assertEquals(SettingsScreenId.Top, SettingsScreenId.Advanced.parent)
         assertEquals(null, SettingsScreenId.Top.parent)
+        // #669: the S/MIME certificates' Back returns to Advanced, where they opened.
+        assertEquals(SettingsScreenId.Advanced, settingsBack(SettingsScreenId.SmimeCertificates))
     }
 
     @Test
@@ -184,6 +187,34 @@ class SettingsRegistryTest {
             compose.runOnIdle { screen?.value = target }
             restorer.emulateSavedInstanceStateRestore()
             compose.runOnIdle { assertEquals(target, screen?.value) }
+        }
+    }
+
+    /** #669: search finds S/MIME only with the crypto flag on, and then on Advanced. */
+    @Test
+    fun smimeIsFoundOnlyWithTheCryptoFlagOn() {
+        fun keys(
+            q: String,
+            on: Boolean,
+        ) = searchSettings(q, accounts, app::getString, SettingsShown(cryptoUi = on)).map { it.entry.key }
+        for (query in listOf("S/MIME", "certificate", "p12", "pfx")) {
+            assertTrue(query, "smime_certificates" !in keys(query, on = false))
+            assertTrue(query, "smime_certificates" in keys(query, on = true))
+        }
+        val hit = searchSettings("S/MIME", accounts, app::getString, SettingsShown(cryptoUi = true))
+        assertEquals(SettingsScreenId.Advanced, hit.single { it.entry.key == "smime_certificates" }.entry.screen)
+    }
+
+    @Test
+    fun theCryptoFlagDecidesTheDefault() {
+        val was = CryptoUi.enabled
+        try {
+            CryptoUi.enabled = false
+            assertEquals(false, SettingsShown().cryptoUi)
+            CryptoUi.enabled = true
+            assertEquals(true, SettingsShown().cryptoUi)
+        } finally {
+            CryptoUi.enabled = was
         }
     }
 

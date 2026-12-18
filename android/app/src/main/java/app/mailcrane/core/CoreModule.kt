@@ -163,6 +163,13 @@ object CoreModule {
         @ApplicationContext context: Context,
     ): RulesCore = UniffiRulesCore(dbPath = dbPath(context))
 
+    // S/MIME certificates (#669): reached only from the screen behind the crypto flag.
+    @Provides
+    @Singleton
+    fun provideSmimeCertificatesCore(
+        @ApplicationContext context: Context,
+    ): SmimeCertificatesCore = UniffiSmimeCertificatesCore(dbPath = dbPath(context))
+
     private fun dbPath(context: Context): String = databasePath(context)
 }
 
