@@ -1617,6 +1617,9 @@ pub(crate) fn remove_account_revoking(
             "couldn't delete a removed account's secrets"
         );
     }
+    // Its S/MIME keystore keys, found by alias prefix (#666). Best effort: logged by code, never
+    // a failure of the removal, and the start-up sweep retries what's left.
+    crate::smime_certs::delete_removed_account_keys(account_id);
     // Only once the local wipe succeeded: tell the provider (#1508).
     Ok(provider.and_then(|provider| revoke_later(account_id, provider, tokens, how)))
 }

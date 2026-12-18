@@ -76,3 +76,20 @@ Limits we work within:
 - Revocation shows as "not checked" until a later decision; a revoked certificate looks valid if its chain is.
 - Keys other than RSA and P-256/P-384 (Ed25519 S/MIME, RSA-PSS keys) can't be imported, with a clear error.
 - **Remaining from #665** (a follow-up PR): the `smime_certs` migration, the store module and the `mailcrane-core` glue that saves certificates and calls the keystore on import.
+
+## Amendment: the Android keystore and trust bridge (#666)
+
+- **Import.** The core parses the `.p12` and hands the PKCS #8 key and its chain to `PlatformSmimeKeys.import_private_key` once; Kotlin stores them with `KeyStore.setEntry` and a `KeyProtection` (StrongBox first, the TEE when the device has none or StrongBox refuses the key), and zeroes its copy of the bytes. The software key object built on the way can't be wiped and is dropped at once. No user authentication is required, so nothing in the background prompts. The alias is `mailcrane-smime-<account>-<FINGERPRINT>`; one certificate imported for two accounts is two keys.
+- **Protection.** RSA: SIGN and DECRYPT, PKCS #1 v1.5 signatures, PKCS #1 v1.5 and OAEP encryption, digests NONE, SHA-1, SHA-256, SHA-384 and SHA-512, and from API 35 MGF1 with SHA-1 or SHA-256. EC (P-256, P-384): SIGN only, digest NONE.
+- **Signing takes a digest.** The core computes the hash; Kotlin signs with `NONEwithRSA` after prepending the hash's DigestInfo prefix (RFC 8017, 9.2), or with `NONEwithECDSA`. A digest of the wrong length is refused before the key is used.
+- **Key transport, measured per API level.** One error code, `Failed("decrypt")`, for every decryption failure. OAEP-SHA-256 means MGF1 with SHA-256 too, which the Keystore accepts only from API 35 (`setMgf1Digests`); before it the call is `Unsupported`, never a key decrypted with another MGF1 digest, and the core never unpads in Rust.
+
+  | API level | PKCS #1 v1.5 | OAEP-SHA-1 | OAEP-SHA-256 |
+  | --- | --- | --- | --- |
+  | 26 to 34 | yes | yes | `Unsupported` (expected; not yet measured on a device) |
+  | 35 and later | yes | yes | yes (expected; not yet measured on a device) |
+
+  `KeystoreSmimeKeysDeviceTest.keyTransportPerApiLevel` asserts this table; the rows say "measured" once it has passed at API 26, 30 and the current level.
+- **Trust.** `CertPathBuilder("PKIX")` over the supplied certificates (unordered, extras allowed) to the anchors in `AndroidCAStore`, **which includes the CAs the user installed**. Revocation is off, nothing is fetched (no CRL, OCSP or AIA). Key usage and `emailProtection` are checked in Rust, not by the platform.
+- **Validity is checked at the verification time (now), not the message's date**, in this release: a good signature on an old message whose certificate has since expired reads as expired.
+- **Debug builds** import a `.p12` only when every address of its certificate is on a test domain (`example.org`, `example.com`, `example.net` or an RFC 2606 TLD), as ADR 0010 does for OpenPGP, since a debug build is signed with a public key.

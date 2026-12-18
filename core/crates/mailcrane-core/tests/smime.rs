@@ -707,3 +707,84 @@ fn deleting_certificates_and_accounts_deletes_their_keys() -> R {
     assert_eq!(keys.aliases()?, [key_alias(twelfth, &alice)]);
     Ok(())
 }
+
+#[test]
+fn the_sweep_deletes_only_keys_with_no_own_row() -> R {
+    let dir = tempfile::tempdir()?;
+    let store = open(dir.path())?;
+    let keys = TestKeyOps::new();
+    let a = store.insert_account(&account("alice@example.org"))?;
+    let b = store.insert_account(&account("bob@example.org"))?;
+    let alice = oracle_fingerprint("alice")?;
+    let carol = oracle_fingerprint("carol")?;
+    // a's own alice: kept.
+    smime::import_pkcs12(
+        &store,
+        &keys,
+        a,
+        &fixture("alice-pbes2-aes.p12")?,
+        PASSWORD,
+        NOW,
+    )?;
+    // b holds carol only as a peer, yet a key sits at its alias (a row that lost its key's
+    // ownership): deleted.
+    smime::add_peer_certificate(&store, b, &fixture("carol.der")?, None, NOW)?;
+    let p256 = mailcrane_smime::pkcs12::parse(&fixture("carol-p256.p12")?, PASSWORD)?;
+    keys.import_private_key(
+        &key_alias(b, &carol),
+        p256.key.algorithm(),
+        p256.key.pkcs8_der(),
+        &[],
+    )?;
+    // A removed account's key: deleted.
+    keys.import_private_key(
+        &key_alias(AccountId(999), &alice),
+        p256.key.algorithm(),
+        p256.key.pkcs8_der(),
+        &[],
+    )?;
+    // Names the sweep doesn't own, even under its prefix: kept.
+    let foreign = [
+        "mailcrane_secrets_v1".to_owned(),
+        format!("mailcrane-smime-999-{}", alice.to_ascii_lowercase()),
+        format!("mailcrane-smime-0999-{alice}"),
+    ];
+    for alias in &foreign {
+        keys.import_private_key(alias, p256.key.algorithm(), p256.key.pkcs8_der(), &[])?;
+    }
+    assert_eq!(smime::sweep_orphan_keys(&store, &keys)?, 2);
+    let mut left = keys.aliases()?;
+    left.sort();
+    let mut want = vec![key_alias(a, &alice)];
+    want.extend(foreign.iter().cloned());
+    want.sort();
+    assert_eq!(left, want);
+    // Nothing more to do the second time.
+    assert_eq!(smime::sweep_orphan_keys(&store, &keys)?, 0);
+    Ok(())
+}
+
+#[test]
+fn a_refused_deletion_doesnt_stop_the_sweep() -> R {
+    let dir = tempfile::tempdir()?;
+    let store = open(dir.path())?;
+    let inner = TestKeyOps::new();
+    let alice = oracle_fingerprint("alice")?;
+    let p256 = mailcrane_smime::pkcs12::parse(&fixture("carol-p256.p12")?, PASSWORD)?;
+    for id in [7, 8, 9] {
+        inner.import_private_key(
+            &key_alias(AccountId(id), &alice),
+            p256.key.algorithm(),
+            p256.key.pkcs8_der(),
+            &[],
+        )?;
+    }
+    let keys = FlakyKeyStore::new(inner, Import::Refuse, Some("-8-"));
+    let got = smime::sweep_orphan_keys(&store, &keys);
+    assert!(
+        matches!(got, Err(SmimeError::KeyStore(KeyOpsError::Failed { .. }))),
+        "{got:?}"
+    );
+    assert_eq!(keys.inner.aliases()?, [key_alias(AccountId(8), &alice)]);
+    Ok(())
+}

@@ -41,6 +41,8 @@ pub mod secrets;
 mod sender;
 pub mod settings;
 pub mod share_print;
+pub mod smime_certs;
+pub mod smime_keys;
 pub mod snooze;
 pub mod store_check;
 // `build.rs` reads the role names with this; compiled here for its tests.

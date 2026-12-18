@@ -1,0 +1,1032 @@
+//! The platform's S/MIME private keys and certificate path validator (ADR 0015, decisions 6 and
+//! 8), implemented by the app and handed to the core at start-up: the bridge from the Android
+//! Keystore and the platform PKIX validator to `mailcrane-smime`'s [`SmimeKeyStore`] and
+//! [`ChainValidator`] (#666).
+//!
+//! The app implements [`PlatformSmimeKeys`] (`GuardedSmimeKeys` over `KeystoreSmimeKeys` and
+//! `PlatformCertValidator`) and calls [`install_smime_keys`]. The rest of the FFI reaches it only
+//! through [`installed`], which adapts it ([`ForeignSmimeKeys`]) and checks what it returns, so a
+//! buggy implementation gives an error, never an empty signature or an over-long content key.
+//! Before anything is installed every call fails with `Failed`, [`SmimeKeyOps::has_key`] is false
+//! and [`ChainValidator::validate`] is [`ChainStatus::Failed`]: never `AliasMissing` or
+//! `Untrusted`, which would read as a definitive answer.
+//!
+//! Errors never carry a secret: [`SmimeKeysError`] holds a variant and, for `Failed`, a short
+//! code. Core's [`KeyOpsError::Failed`] takes a `&'static str`, so a code the adapter doesn't know
+//! becomes `"platform"`; an exception the app didn't map becomes `"unexpected callback error"`
+//! and its text is dropped. A key-transport failure is always `Failed { reason: "decrypt" }`, one
+//! code whatever went wrong, so the caller learns nothing about the padding (decision 7).
+//!
+//! # Memory, honestly
+//!
+//! As `key_wrap`: the content key `decrypt_key_transport` returns is moved into [`Zeroizing`] at
+//! once. The PKCS #8 bytes passed to `import_private_key` are copied once into the `Vec<u8>`
+//! UniFFI serialises; that copy is zeroed here after the call, but UniFFI's own transit buffer and
+//! the Kotlin `ByteArray` are not the core's to zero (`KeystoreSmimeKeys` zeroes its array in
+//! `finally`). The key crosses process memory only at import; sign and decrypt use it by alias.
+
+use std::fmt;
+use std::sync::{Arc, RwLock};
+
+use mailcrane_smime::{
+    ChainStatus, ChainUsage, ChainValidator, KeyAlgorithm, KeyOpsError, KeyTransport,
+    SignatureAlgorithm, SmimeKeyOps, SmimeKeyStore,
+};
+use zeroize::{Zeroize, Zeroizing};
+
+/// What every S/MIME keystore alias starts with (`mailcrane_core::smime::key_alias`).
+const ALIAS_PREFIX: &str = "mailcrane-smime-";
+
+/// The longest alias the adapter accepts back from `aliases`: the prefix, a 20-digit account id,
+/// a dash and a 64-character fingerprint fit with room to spare.
+const MAX_ALIAS_LEN: usize = 128;
+
+/// The longest signature accepted: RSA 8192. An ECDSA P-384 DER signature is at most 104 bytes.
+const MAX_SIGNATURE_BYTES: usize = 1024;
+
+/// The longest content key accepted from a key-transport decryption. CMS content keys are 16 to
+/// 32 bytes (AES), 24 for 3DES.
+const MAX_CONTENT_KEY_BYTES: usize = 64;
+
+/// The codes a `Failed` from the platform may carry through to core, which takes a
+/// `&'static str`. Anything else becomes `"platform"`.
+const KNOWN_REASONS: &[&str] = &[
+    "decrypt",
+    "sign",
+    "digest length",
+    "keystore",
+    "import",
+    "MainThread",
+    "unexpected callback error",
+];
+
+/// The private key's algorithm, as `mailcrane-smime`'s [`KeyAlgorithm`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, uniffi::Enum)]
+pub enum SmimeKeyAlgorithm {
+    /// RSA, any size the keystore accepts.
+    Rsa,
+    /// ECDSA on P-256 (sign only).
+    EcdsaP256,
+    /// ECDSA on P-384 (sign only).
+    EcdsaP384,
+}
+
+impl From<KeyAlgorithm> for SmimeKeyAlgorithm {
+    fn from(algorithm: KeyAlgorithm) -> Self {
+        match algorithm {
+            KeyAlgorithm::Rsa => Self::Rsa,
+            KeyAlgorithm::EcdsaP256 => Self::EcdsaP256,
+            KeyAlgorithm::EcdsaP384 => Self::EcdsaP384,
+        }
+    }
+}
+
+/// A signature over a digest the core computed, as `mailcrane-smime`'s [`SignatureAlgorithm`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, uniffi::Enum)]
+pub enum SmimeSignatureAlgorithm {
+    /// RSASSA-PKCS1-v1_5 with SHA-256 (RFC 8017 §8.2): the platform prepends the DigestInfo.
+    RsaPkcs1Sha256,
+    /// RSASSA-PKCS1-v1_5 with SHA-384.
+    RsaPkcs1Sha384,
+    /// RSASSA-PKCS1-v1_5 with SHA-512.
+    RsaPkcs1Sha512,
+    /// ECDSA with SHA-256, DER `Ecdsa-Sig-Value`.
+    EcdsaSha256,
+    /// ECDSA with SHA-384, DER `Ecdsa-Sig-Value`.
+    EcdsaSha384,
+}
+
+impl From<SignatureAlgorithm> for SmimeSignatureAlgorithm {
+    fn from(algorithm: SignatureAlgorithm) -> Self {
+        match algorithm {
+            SignatureAlgorithm::RsaPkcs1Sha256 => Self::RsaPkcs1Sha256,
+            SignatureAlgorithm::RsaPkcs1Sha384 => Self::RsaPkcs1Sha384,
+            SignatureAlgorithm::RsaPkcs1Sha512 => Self::RsaPkcs1Sha512,
+            SignatureAlgorithm::EcdsaSha256 => Self::EcdsaSha256,
+            SignatureAlgorithm::EcdsaSha384 => Self::EcdsaSha384,
+        }
+    }
+}
+
+/// An RSA key-transport padding, as `mailcrane-smime`'s [`KeyTransport`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, uniffi::Enum)]
+pub enum SmimeKeyTransport {
+    /// RSAES-PKCS1-v1_5.
+    Pkcs1v15,
+    /// RSAES-OAEP with SHA-1 and MGF1-SHA-1.
+    OaepSha1,
+    /// RSAES-OAEP with SHA-256 and MGF1-SHA-256. `Unsupported` where the platform can't do
+    /// MGF1-SHA-256 (ADR 0015, amendment of #666).
+    OaepSha256,
+}
+
+impl From<KeyTransport> for SmimeKeyTransport {
+    fn from(padding: KeyTransport) -> Self {
+        match padding {
+            KeyTransport::Pkcs1v15 => Self::Pkcs1v15,
+            KeyTransport::OaepSha1 => Self::OaepSha1,
+            KeyTransport::OaepSha256 => Self::OaepSha256,
+        }
+    }
+}
+
+/// What a chain is validated for, as `mailcrane-smime`'s [`ChainUsage`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, uniffi::Enum)]
+pub enum SmimeChainUsage {
+    /// Verifying a signature made with the leaf.
+    Signing,
+    /// Encrypting to the leaf.
+    Encryption,
+}
+
+impl From<ChainUsage> for SmimeChainUsage {
+    fn from(usage: ChainUsage) -> Self {
+        match usage {
+            ChainUsage::Signing => Self::Signing,
+            ChainUsage::Encryption => Self::Encryption,
+        }
+    }
+}
+
+/// The platform validator's verdict, as `mailcrane-smime`'s [`ChainStatus`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, uniffi::Enum)]
+pub enum SmimeChainStatus {
+    /// A path to a trusted root, every certificate valid at the time asked.
+    Trusted,
+    /// No path to a trusted root.
+    Untrusted,
+    /// A certificate on the path had expired at the time asked.
+    Expired,
+    /// A certificate on the path wasn't valid yet at the time asked.
+    NotYetValid,
+    /// The validator couldn't run (unparsable input, a platform error).
+    Failed,
+}
+
+impl From<SmimeChainStatus> for ChainStatus {
+    fn from(status: SmimeChainStatus) -> Self {
+        match status {
+            SmimeChainStatus::Trusted => Self::Trusted,
+            SmimeChainStatus::Untrusted => Self::Untrusted,
+            SmimeChainStatus::Expired => Self::Expired,
+            SmimeChainStatus::NotYetValid => Self::NotYetValid,
+            SmimeChainStatus::Failed => Self::Failed,
+        }
+    }
+}
+
+/// Why the platform's S/MIME key operation failed, as `mailcrane-smime`'s [`KeyOpsError`]. No
+/// variant carries key material, a digest or the input.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error, uniffi::Error)]
+pub enum SmimeKeysError {
+    /// No key under that alias.
+    #[error("no key under that alias")]
+    AliasMissing,
+    /// The key exists but the platform invalidated it.
+    #[error("the key was invalidated")]
+    Invalidated,
+    /// The key needs the user to authenticate first. Never shown by the callback.
+    #[error("user authentication required")]
+    AuthenticationRequired,
+    /// The key can't do that operation or algorithm (an EC key asked to decrypt, an OAEP digest
+    /// the platform lacks).
+    #[error("operation not supported by this key")]
+    Unsupported,
+    /// Anything else. `reason` is a short code, never an exception's message: `"decrypt"` for
+    /// every key-transport failure.
+    #[error("key operation failed: {reason}")]
+    Failed {
+        /// What went wrong, without any secret.
+        reason: String,
+    },
+}
+
+impl SmimeKeysError {
+    /// The variant's name, the only part of an error the adapter may log.
+    fn variant(&self) -> &'static str {
+        match self {
+            Self::AliasMissing => "AliasMissing",
+            Self::Invalidated => "Invalidated",
+            Self::AuthenticationRequired => "AuthenticationRequired",
+            Self::Unsupported => "Unsupported",
+            Self::Failed { .. } => "Failed",
+        }
+    }
+}
+
+impl From<uniffi::UnexpectedUniFFICallbackError> for SmimeKeysError {
+    /// The error's text is the app exception's own message, which may hold anything, so it's
+    /// dropped.
+    fn from(_: uniffi::UnexpectedUniFFICallbackError) -> Self {
+        Self::Failed {
+            reason: "unexpected callback error".to_owned(),
+        }
+    }
+}
+
+impl From<SmimeKeysError> for KeyOpsError {
+    fn from(err: SmimeKeysError) -> Self {
+        match err {
+            SmimeKeysError::AliasMissing => Self::AliasMissing,
+            SmimeKeysError::Invalidated => Self::Invalidated,
+            SmimeKeysError::AuthenticationRequired => Self::AuthenticationRequired,
+            SmimeKeysError::Unsupported => Self::Unsupported,
+            SmimeKeysError::Failed { reason } => Self::Failed {
+                reason: KNOWN_REASONS
+                    .iter()
+                    .find(|known| **known == reason)
+                    .copied()
+                    .unwrap_or("platform"),
+            },
+        }
+    }
+}
+
+/// The platform's S/MIME keys and path validator, implemented in Kotlin over AndroidKeyStore and
+/// `CertPathBuilder("PKIX")` (#666). Mirrors `mailcrane-smime`'s [`SmimeKeyStore`] and
+/// [`ChainValidator`].
+///
+/// Every method is called off the main thread; it may block; it must be thread-safe; it never
+/// logs a key, a digest, a wrapped or unwrapped key, or a certificate; it never shows UI. An FFI
+/// entry point that calls it is a sync export that Kotlin calls on `Dispatchers.IO`, or runs it in
+/// `tokio::task::spawn_blocking`.
+#[uniffi::export(with_foreign)]
+pub trait PlatformSmimeKeys: Send + Sync {
+    /// Stores the PKCS #8 private key with its certificate chain (leaf first, DER) under `alias`,
+    /// non-extractable, StrongBox first. An existing entry under `alias` is replaced (core never
+    /// asks for that: it keeps an existing key). The app zeroes `pkcs8` once stored.
+    fn import_private_key(
+        &self,
+        alias: String,
+        algorithm: SmimeKeyAlgorithm,
+        pkcs8: Vec<u8>,
+        chain: Vec<Vec<u8>>,
+    ) -> Result<(), SmimeKeysError>;
+
+    /// Deletes the entry under `alias`; a missing one is `Ok`.
+    fn delete_key(&self, alias: String) -> Result<(), SmimeKeysError>;
+
+    /// The aliases stored that start with `mailcrane-smime-`, and no other name.
+    fn aliases(&self) -> Result<Vec<String>, SmimeKeysError>;
+
+    /// Whether a private key is stored under `alias`. A lookup that fails is `false`.
+    fn has_key(&self, alias: String) -> bool;
+
+    /// Whether the key under `alias` is inside secure hardware (`KeyInfo.isInsideSecureHardware`).
+    /// A missing key or a failed lookup is `false`.
+    fn hardware_backed(&self, alias: String) -> bool;
+
+    /// Signs `digest`, which the core computed with the algorithm's hash: RSA PKCS #1 v1.5 with
+    /// the DigestInfo prefix prepended by the platform, or ECDSA giving a DER `Ecdsa-Sig-Value`.
+    fn sign(
+        &self,
+        alias: String,
+        algorithm: SmimeSignatureAlgorithm,
+        digest: Vec<u8>,
+    ) -> Result<Vec<u8>, SmimeKeysError>;
+
+    /// Unwraps an RSA key-transport `encryptedKey`. Every failure to decrypt (bad padding, a wrong
+    /// length, a provider error that isn't a typed key error) is `Failed { reason: "decrypt" }`.
+    fn decrypt_key_transport(
+        &self,
+        alias: String,
+        padding: SmimeKeyTransport,
+        wrapped: Vec<u8>,
+    ) -> Result<Vec<u8>, SmimeKeysError>;
+
+    /// Validates `chain` (leaf first, DER, unordered extras allowed) against the platform trust
+    /// store at `at` (unix seconds), with revocation off and no network. Never throws: anything it
+    /// can't run is `Failed`.
+    fn validate_chain(
+        &self,
+        chain: Vec<Vec<u8>>,
+        at: i64,
+        usage: SmimeChainUsage,
+    ) -> SmimeChainStatus;
+}
+
+/// The app's [`PlatformSmimeKeys`] adapted to `mailcrane-smime`'s [`SmimeKeyStore`] and
+/// [`ChainValidator`], checking what it returns. With nothing installed (`None`), every call
+/// fails as the module doc says.
+pub struct ForeignSmimeKeys(Option<Arc<dyn PlatformSmimeKeys>>);
+
+impl fmt::Debug for ForeignSmimeKeys {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ForeignSmimeKeys")
+            .field("installed", &self.0.is_some())
+            .finish()
+    }
+}
+
+const NOT_INSTALLED: KeyOpsError = KeyOpsError::Failed {
+    reason: "no S/MIME keys installed",
+};
+
+/// Every key-transport failure the adapter itself finds: one code (decision 7).
+const DECRYPT_FAILED: KeyOpsError = KeyOpsError::Failed { reason: "decrypt" };
+
+/// Maps a platform error, logging only the call and the variant.
+fn mapped(call: &'static str, err: SmimeKeysError) -> KeyOpsError {
+    tracing::debug!(
+        call,
+        error = err.variant(),
+        "platform S/MIME key call failed"
+    );
+    err.into()
+}
+
+fn bad_result(call: &'static str, err: KeyOpsError) -> KeyOpsError {
+    tracing::debug!(call, "platform S/MIME key call gave a bad result");
+    err
+}
+
+impl ForeignSmimeKeys {
+    fn platform(&self) -> Result<&Arc<dyn PlatformSmimeKeys>, KeyOpsError> {
+        self.0.as_ref().ok_or(NOT_INSTALLED)
+    }
+
+    /// Whether the key under `alias` is in secure hardware; `false` with nothing installed.
+    pub fn hardware_backed(&self, alias: &str) -> bool {
+        self.0
+            .as_ref()
+            .is_some_and(|p| p.hardware_backed(alias.to_owned()))
+    }
+}
+
+impl SmimeKeyOps for ForeignSmimeKeys {
+    fn sign(
+        &self,
+        alias: &str,
+        algorithm: SignatureAlgorithm,
+        digest: &[u8],
+    ) -> Result<Vec<u8>, KeyOpsError> {
+        let platform = self.platform()?;
+        // Refused before the key is touched (decision 5).
+        if digest.len() != algorithm.digest_len() {
+            return Err(KeyOpsError::Failed {
+                reason: "digest length",
+            });
+        }
+        let signature = platform
+            .sign(alias.to_owned(), algorithm.into(), digest.to_vec())
+            .map_err(|e| mapped("sign", e))?;
+        if signature.is_empty() || signature.len() > MAX_SIGNATURE_BYTES {
+            return Err(bad_result(
+                "sign",
+                KeyOpsError::Failed {
+                    reason: "bad sign result",
+                },
+            ));
+        }
+        Ok(signature)
+    }
+
+    fn decrypt_key_transport(
+        &self,
+        alias: &str,
+        padding: KeyTransport,
+        wrapped: &[u8],
+    ) -> Result<Zeroizing<Vec<u8>>, KeyOpsError> {
+        let platform = self.platform()?;
+        // Moved straight into `Zeroizing`, never copied first.
+        let key = Zeroizing::new(
+            platform
+                .decrypt_key_transport(alias.to_owned(), padding.into(), wrapped.to_vec())
+                .map_err(|e| mapped("decrypt_key_transport", e))?,
+        );
+        if key.is_empty() || key.len() > MAX_CONTENT_KEY_BYTES {
+            // `key` is zeroed as it drops, before the error is returned. The same code as any
+            // other decryption failure, so a caller can't tell them apart.
+            drop(key);
+            return Err(bad_result("decrypt_key_transport", DECRYPT_FAILED));
+        }
+        Ok(key)
+    }
+
+    fn has_key(&self, alias: &str) -> bool {
+        self.0.as_ref().is_some_and(|p| p.has_key(alias.to_owned()))
+    }
+}
+
+impl SmimeKeyStore for ForeignSmimeKeys {
+    fn import_private_key(
+        &self,
+        alias: &str,
+        algorithm: KeyAlgorithm,
+        pkcs8: &[u8],
+        chain: &[Vec<u8>],
+    ) -> Result<(), KeyOpsError> {
+        let platform = self.platform()?;
+        let mut copy = pkcs8.to_vec();
+        let result = platform.import_private_key(
+            alias.to_owned(),
+            algorithm.into(),
+            // UniFFI lowers the vector into its own buffer; ours is zeroed below.
+            copy.clone(),
+            chain.to_vec(),
+        );
+        copy.zeroize();
+        result.map_err(|e| mapped("import_private_key", e))
+    }
+
+    fn delete_key(&self, alias: &str) -> Result<(), KeyOpsError> {
+        self.platform()?
+            .delete_key(alias.to_owned())
+            .map_err(|e| mapped("delete_key", e))
+    }
+
+    fn aliases(&self) -> Result<Vec<String>, KeyOpsError> {
+        let all = self
+            .platform()?
+            .aliases()
+            .map_err(|e| mapped("aliases", e))?;
+        // The callback promises only S/MIME names; a name outside that is dropped, never acted on.
+        let count = all.len();
+        let ours: Vec<String> = all
+            .into_iter()
+            .filter(|a| a.starts_with(ALIAS_PREFIX) && a.len() <= MAX_ALIAS_LEN)
+            .collect();
+        if ours.len() != count {
+            tracing::debug!(
+                dropped = count - ours.len(),
+                "platform S/MIME aliases held other names"
+            );
+        }
+        Ok(ours)
+    }
+}
+
+impl ChainValidator for ForeignSmimeKeys {
+    fn validate(&self, chain: &[Vec<u8>], at: i64, usage: ChainUsage) -> ChainStatus {
+        match &self.0 {
+            Some(platform) => platform
+                .validate_chain(chain.to_vec(), at, usage.into())
+                .into(),
+            None => ChainStatus::Failed,
+        }
+    }
+}
+
+type Slot = RwLock<Option<Arc<ForeignSmimeKeys>>>;
+
+static SMIME_KEYS: Slot = RwLock::new(None);
+
+fn install_into(slot: &Slot, keys: Arc<dyn PlatformSmimeKeys>) {
+    let adapted = Arc::new(ForeignSmimeKeys(Some(keys)));
+    match slot.write() {
+        Ok(mut slot) => *slot = Some(adapted),
+        // A poisoned lock still holds a valid Option: replace it.
+        Err(poisoned) => *poisoned.into_inner() = Some(adapted),
+    }
+}
+
+fn read_from(slot: &Slot) -> Arc<ForeignSmimeKeys> {
+    let slot = match slot.read() {
+        Ok(slot) => slot,
+        Err(poisoned) => poisoned.into_inner(),
+    };
+    slot.clone()
+        .unwrap_or_else(|| Arc::new(ForeignSmimeKeys(None)))
+}
+
+/// Give the core the app's S/MIME keys and path validator. Call once at start-up, before any
+/// S/MIME call. Calling it again replaces the first.
+#[uniffi::export]
+pub fn install_smime_keys(keys: Arc<dyn PlatformSmimeKeys>) {
+    // As `install_key_wrap`: tests use `install_into` on a slot of their own, so one test can't
+    // change what another sees.
+    #[cfg(test)]
+    {
+        drop(keys);
+        panic!(
+            "tests install S/MIME keys with install_into on their own slot, never the global one"
+        );
+    }
+    #[cfg(not(test))]
+    install_into(&SMIME_KEYS, keys);
+}
+
+/// The S/MIME keys and validator the app installed, for the rest of the FFI (#667 passes it as
+/// `&dyn SmimeKeyOps` and `&dyn ChainValidator`). Never fails: before [`install_smime_keys`] it
+/// is an adapter whose every call fails with `Failed`, whose `has_key` is false and whose
+/// `validate` is `Failed`.
+///
+/// Its calls may block, so callers are sync exports run on `Dispatchers.IO` or run inside
+/// `tokio::task::spawn_blocking`; never on an async worker or the main thread.
+pub fn installed() -> Arc<ForeignSmimeKeys> {
+    read_from(&SMIME_KEYS)
+}
+
+#[cfg(test)]
+pub(crate) mod tests {
+    #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+
+    use super::*;
+    use std::sync::Mutex;
+
+    use mailcrane_smime::test_ops::{TestChainValidator, TestKeyOps};
+
+    /// What the fake gets wrong on purpose.
+    #[derive(Clone, Copy, PartialEq, Eq, Debug)]
+    pub(crate) enum Bad {
+        None,
+        EmptySignature,
+        HugeSignature,
+        EmptyKey,
+        HugeKey,
+        ForeignAliases,
+    }
+
+    fn platform_error(err: KeyOpsError) -> SmimeKeysError {
+        match err {
+            KeyOpsError::AliasMissing => SmimeKeysError::AliasMissing,
+            KeyOpsError::Invalidated => SmimeKeysError::Invalidated,
+            KeyOpsError::AuthenticationRequired => SmimeKeysError::AuthenticationRequired,
+            KeyOpsError::Unsupported => SmimeKeysError::Unsupported,
+            KeyOpsError::Failed { reason } => SmimeKeysError::Failed {
+                reason: reason.to_owned(),
+            },
+        }
+    }
+
+    fn core_algorithm(a: SmimeKeyAlgorithm) -> KeyAlgorithm {
+        match a {
+            SmimeKeyAlgorithm::Rsa => KeyAlgorithm::Rsa,
+            SmimeKeyAlgorithm::EcdsaP256 => KeyAlgorithm::EcdsaP256,
+            SmimeKeyAlgorithm::EcdsaP384 => KeyAlgorithm::EcdsaP384,
+        }
+    }
+
+    fn core_signature(a: SmimeSignatureAlgorithm) -> SignatureAlgorithm {
+        match a {
+            SmimeSignatureAlgorithm::RsaPkcs1Sha256 => SignatureAlgorithm::RsaPkcs1Sha256,
+            SmimeSignatureAlgorithm::RsaPkcs1Sha384 => SignatureAlgorithm::RsaPkcs1Sha384,
+            SmimeSignatureAlgorithm::RsaPkcs1Sha512 => SignatureAlgorithm::RsaPkcs1Sha512,
+            SmimeSignatureAlgorithm::EcdsaSha256 => SignatureAlgorithm::EcdsaSha256,
+            SmimeSignatureAlgorithm::EcdsaSha384 => SignatureAlgorithm::EcdsaSha384,
+        }
+    }
+
+    fn core_transport(p: SmimeKeyTransport) -> KeyTransport {
+        match p {
+            SmimeKeyTransport::Pkcs1v15 => KeyTransport::Pkcs1v15,
+            SmimeKeyTransport::OaepSha1 => KeyTransport::OaepSha1,
+            SmimeKeyTransport::OaepSha256 => KeyTransport::OaepSha256,
+        }
+    }
+
+    fn platform_status(s: ChainStatus) -> SmimeChainStatus {
+        match s {
+            ChainStatus::Trusted => SmimeChainStatus::Trusted,
+            ChainStatus::Untrusted => SmimeChainStatus::Untrusted,
+            ChainStatus::Expired => SmimeChainStatus::Expired,
+            ChainStatus::NotYetValid => SmimeChainStatus::NotYetValid,
+            ChainStatus::Failed => SmimeChainStatus::Failed,
+        }
+    }
+
+    fn core_usage(u: SmimeChainUsage) -> ChainUsage {
+        match u {
+            SmimeChainUsage::Signing => ChainUsage::Signing,
+            SmimeChainUsage::Encryption => ChainUsage::Encryption,
+        }
+    }
+
+    /// A platform over `mailcrane-smime`'s in-memory test keystore and validator, with switches
+    /// to fail or misbehave, and a count of the calls that reach it.
+    pub(crate) struct FakePlatformSmimeKeys {
+        pub(crate) keys: TestKeyOps,
+        validator: TestChainValidator,
+        fail: Mutex<Option<SmimeKeysError>>,
+        /// Fails `delete_key` for aliases containing this.
+        refuse_delete: Mutex<Option<String>>,
+        bad: Mutex<Bad>,
+        pub(crate) calls: Mutex<Vec<&'static str>>,
+    }
+
+    impl FakePlatformSmimeKeys {
+        pub(crate) fn new(roots: Vec<Vec<u8>>) -> Arc<Self> {
+            Arc::new(Self {
+                keys: TestKeyOps::new(),
+                validator: TestChainValidator::new(roots),
+                fail: Mutex::new(None),
+                refuse_delete: Mutex::new(None),
+                bad: Mutex::new(Bad::None),
+                calls: Mutex::new(Vec::new()),
+            })
+        }
+
+        pub(crate) fn fail_with(&self, err: Option<SmimeKeysError>) {
+            *self.fail.lock().unwrap() = err;
+        }
+
+        pub(crate) fn refuse_delete(&self, containing: Option<&str>) {
+            *self.refuse_delete.lock().unwrap() = containing.map(str::to_owned);
+        }
+
+        fn misbehave(&self, bad: Bad) {
+            *self.bad.lock().unwrap() = bad;
+        }
+
+        fn enter(&self, call: &'static str) -> Result<(), SmimeKeysError> {
+            self.calls.lock().unwrap().push(call);
+            match self.fail.lock().unwrap().clone() {
+                Some(err) => Err(err),
+                None => Ok(()),
+            }
+        }
+
+        fn bad(&self) -> Bad {
+            *self.bad.lock().unwrap()
+        }
+    }
+
+    impl PlatformSmimeKeys for FakePlatformSmimeKeys {
+        fn import_private_key(
+            &self,
+            alias: String,
+            algorithm: SmimeKeyAlgorithm,
+            pkcs8: Vec<u8>,
+            chain: Vec<Vec<u8>>,
+        ) -> Result<(), SmimeKeysError> {
+            self.enter("import_private_key")?;
+            self.keys
+                .import_private_key(&alias, core_algorithm(algorithm), &pkcs8, &chain)
+                .map_err(platform_error)
+        }
+
+        fn delete_key(&self, alias: String) -> Result<(), SmimeKeysError> {
+            self.enter("delete_key")?;
+            if let Some(refused) = self.refuse_delete.lock().unwrap().as_deref() {
+                if alias.contains(refused) {
+                    return Err(SmimeKeysError::Failed {
+                        reason: "KeyStoreException".to_owned(),
+                    });
+                }
+            }
+            self.keys.delete_key(&alias).map_err(platform_error)
+        }
+
+        fn aliases(&self) -> Result<Vec<String>, SmimeKeysError> {
+            self.enter("aliases")?;
+            let mut all = self.keys.aliases().map_err(platform_error)?;
+            if self.bad() == Bad::ForeignAliases {
+                all.push("mailcrane_secrets_v1".to_owned());
+                all.push(format!("{ALIAS_PREFIX}{}", "9".repeat(MAX_ALIAS_LEN)));
+            }
+            Ok(all)
+        }
+
+        fn has_key(&self, alias: String) -> bool {
+            self.calls.lock().unwrap().push("has_key");
+            self.fail.lock().unwrap().is_none() && self.keys.has_key(&alias)
+        }
+
+        fn hardware_backed(&self, alias: String) -> bool {
+            self.calls.lock().unwrap().push("hardware_backed");
+            // The fake's "hardware" is any stored key, so the record shows the platform's answer.
+            self.keys.has_key(&alias)
+        }
+
+        fn sign(
+            &self,
+            alias: String,
+            algorithm: SmimeSignatureAlgorithm,
+            digest: Vec<u8>,
+        ) -> Result<Vec<u8>, SmimeKeysError> {
+            self.enter("sign")?;
+            let mut signature = self
+                .keys
+                .sign(&alias, core_signature(algorithm), &digest)
+                .map_err(platform_error)?;
+            match self.bad() {
+                Bad::EmptySignature => signature.clear(),
+                Bad::HugeSignature => signature.resize(MAX_SIGNATURE_BYTES + 1, 0),
+                _ => {}
+            }
+            Ok(signature)
+        }
+
+        fn decrypt_key_transport(
+            &self,
+            alias: String,
+            padding: SmimeKeyTransport,
+            wrapped: Vec<u8>,
+        ) -> Result<Vec<u8>, SmimeKeysError> {
+            self.enter("decrypt_key_transport")?;
+            match self.bad() {
+                Bad::EmptyKey => return Ok(Vec::new()),
+                Bad::HugeKey => return Ok(vec![0x5a; 1024 * 1024]),
+                _ => {}
+            }
+            self.keys
+                .decrypt_key_transport(&alias, core_transport(padding), &wrapped)
+                .map(|k| k.to_vec())
+                .map_err(|_| SmimeKeysError::Failed {
+                    reason: "decrypt".to_owned(),
+                })
+        }
+
+        fn validate_chain(
+            &self,
+            chain: Vec<Vec<u8>>,
+            at: i64,
+            usage: SmimeChainUsage,
+        ) -> SmimeChainStatus {
+            self.calls.lock().unwrap().push("validate_chain");
+            platform_status(self.validator.validate(&chain, at, core_usage(usage)))
+        }
+    }
+
+    pub(crate) fn not_installed() -> ForeignSmimeKeys {
+        ForeignSmimeKeys(None)
+    }
+
+    pub(crate) fn bridge(fake: &Arc<FakePlatformSmimeKeys>) -> ForeignSmimeKeys {
+        ForeignSmimeKeys(Some(fake.clone()))
+    }
+
+    pub(crate) fn fixture(name: &str) -> Vec<u8> {
+        let path = format!(
+            "{}/../../../tests/fixtures/smime/{name}",
+            env!("CARGO_MANIFEST_DIR")
+        );
+        std::fs::read(&path).unwrap_or_else(|e| panic!("{path}: {e}"))
+    }
+
+    const NOW: i64 = 1_800_000_000;
+    const PASSWORD: &str = "fixture-password";
+    const ALIAS: &str =
+        "mailcrane-smime-1-00112233445566778899AABBCCDDEEFF00112233445566778899AABBCCDDEEFF";
+
+    fn imported(fake: &Arc<FakePlatformSmimeKeys>, p12: &str) -> ForeignSmimeKeys {
+        let keys = bridge(fake);
+        let contents = mailcrane_smime::pkcs12::parse(&fixture(p12), PASSWORD).unwrap();
+        keys.import_private_key(
+            ALIAS,
+            contents.key.algorithm(),
+            contents.key.pkcs8_der(),
+            std::slice::from_ref(&contents.leaf.der),
+        )
+        .unwrap();
+        keys
+    }
+
+    #[test]
+    fn nothing_installed_fails_and_never_reads_as_a_definitive_answer() {
+        let slot: Slot = RwLock::new(None);
+        let keys = read_from(&slot);
+        let failed = |r: Result<_, KeyOpsError>| {
+            assert!(
+                matches!(
+                    r,
+                    Err(KeyOpsError::Failed {
+                        reason: "no S/MIME keys installed"
+                    })
+                ),
+                "{r:?}"
+            );
+        };
+        failed(
+            keys.sign(ALIAS, SignatureAlgorithm::RsaPkcs1Sha256, &[0; 32])
+                .map(|_| ()),
+        );
+        failed(
+            keys.decrypt_key_transport(ALIAS, KeyTransport::Pkcs1v15, &[0; 256])
+                .map(|_| ()),
+        );
+        failed(keys.import_private_key(ALIAS, KeyAlgorithm::Rsa, b"pk", &[]));
+        failed(keys.delete_key(ALIAS));
+        failed(keys.aliases().map(|_| ()));
+        assert!(!keys.has_key(ALIAS));
+        assert!(!keys.hardware_backed(ALIAS));
+        assert_eq!(
+            keys.validate(&[fixture("alice.der")], NOW, ChainUsage::Signing),
+            ChainStatus::Failed
+        );
+
+        // Installed, the same slot gives the platform's answers.
+        let fake = FakePlatformSmimeKeys::new(Vec::new());
+        install_into(&slot, fake.clone());
+        assert_eq!(read_from(&slot).aliases(), Ok(Vec::new()));
+        assert_eq!(*fake.calls.lock().unwrap(), ["aliases"]);
+    }
+
+    #[test]
+    #[should_panic(expected = "never the global one")]
+    fn the_global_slot_is_never_filled_by_a_test() {
+        install_smime_keys(FakePlatformSmimeKeys::new(Vec::new()));
+    }
+
+    #[test]
+    fn signatures_and_keys_pass_through() {
+        for (p12, algorithm) in [
+            ("alice-pbes2-aes.p12", SignatureAlgorithm::RsaPkcs1Sha256),
+            ("alice-pbes2-aes.p12", SignatureAlgorithm::RsaPkcs1Sha384),
+            ("alice-pbes2-aes.p12", SignatureAlgorithm::RsaPkcs1Sha512),
+            ("carol-p256.p12", SignatureAlgorithm::EcdsaSha256),
+            ("dave-p384.p12", SignatureAlgorithm::EcdsaSha384),
+        ] {
+            let fake = FakePlatformSmimeKeys::new(Vec::new());
+            let keys = imported(&fake, p12);
+            assert!(keys.has_key(ALIAS));
+            assert!(keys.hardware_backed(ALIAS));
+            assert_eq!(keys.aliases().unwrap(), [ALIAS]);
+            let digest = vec![0x42; algorithm.digest_len()];
+            let signature = keys.sign(ALIAS, algorithm, &digest).unwrap();
+            assert!(!signature.is_empty(), "{p12} {algorithm:?}");
+            // A wrong digest length never reaches the platform.
+            let before = fake.calls.lock().unwrap().len();
+            for len in [0, algorithm.digest_len() - 1, algorithm.digest_len() + 1] {
+                assert_eq!(
+                    keys.sign(ALIAS, algorithm, &vec![0; len]),
+                    Err(KeyOpsError::Failed {
+                        reason: "digest length"
+                    })
+                );
+            }
+            assert_eq!(fake.calls.lock().unwrap().len(), before);
+            keys.delete_key(ALIAS).unwrap();
+            assert!(!keys.has_key(ALIAS));
+            assert_eq!(keys.aliases().unwrap(), Vec::<String>::new());
+            assert_eq!(
+                keys.sign(ALIAS, algorithm, &digest),
+                Err(KeyOpsError::AliasMissing)
+            );
+        }
+    }
+
+    #[test]
+    fn out_of_shape_results_are_refused() {
+        let fake = FakePlatformSmimeKeys::new(Vec::new());
+        let keys = imported(&fake, "alice-pbes2-aes.p12");
+        let digest = [0x42; 32];
+        for bad in [Bad::EmptySignature, Bad::HugeSignature] {
+            fake.misbehave(bad);
+            assert_eq!(
+                keys.sign(ALIAS, SignatureAlgorithm::RsaPkcs1Sha256, &digest),
+                Err(KeyOpsError::Failed {
+                    reason: "bad sign result"
+                }),
+                "{bad:?}"
+            );
+        }
+        for bad in [Bad::EmptyKey, Bad::HugeKey] {
+            fake.misbehave(bad);
+            assert_eq!(
+                keys.decrypt_key_transport(ALIAS, KeyTransport::Pkcs1v15, &[1; 256])
+                    .map(|k| k.len()),
+                Err(DECRYPT_FAILED),
+                "{bad:?}"
+            );
+        }
+        fake.misbehave(Bad::ForeignAliases);
+        assert_eq!(keys.aliases().unwrap(), [ALIAS]);
+    }
+
+    #[test]
+    fn a_decrypt_failure_is_one_code() {
+        let fake = FakePlatformSmimeKeys::new(Vec::new());
+        let keys = imported(&fake, "alice-pbes2-aes.p12");
+        // Garbage, the wrong length, empty: the same error every time.
+        for wrapped in [vec![0u8; 256], vec![1u8; 17], Vec::new()] {
+            for padding in [
+                KeyTransport::Pkcs1v15,
+                KeyTransport::OaepSha1,
+                KeyTransport::OaepSha256,
+            ] {
+                assert_eq!(
+                    keys.decrypt_key_transport(ALIAS, padding, &wrapped)
+                        .map(|k| k.len()),
+                    Err(DECRYPT_FAILED)
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn platform_errors_map_by_variant_and_known_codes_only() {
+        let fake = FakePlatformSmimeKeys::new(Vec::new());
+        let keys = bridge(&fake);
+        for (from, to) in [
+            (SmimeKeysError::AliasMissing, KeyOpsError::AliasMissing),
+            (SmimeKeysError::Invalidated, KeyOpsError::Invalidated),
+            (
+                SmimeKeysError::AuthenticationRequired,
+                KeyOpsError::AuthenticationRequired,
+            ),
+            (SmimeKeysError::Unsupported, KeyOpsError::Unsupported),
+            (
+                SmimeKeysError::Failed {
+                    reason: "decrypt".to_owned(),
+                },
+                DECRYPT_FAILED,
+            ),
+            (
+                SmimeKeysError::Failed {
+                    reason: "MainThread".to_owned(),
+                },
+                KeyOpsError::Failed {
+                    reason: "MainThread",
+                },
+            ),
+            (
+                // A code the adapter doesn't know never reaches core as text.
+                SmimeKeysError::Failed {
+                    reason: "secret-looking text 0123".to_owned(),
+                },
+                KeyOpsError::Failed { reason: "platform" },
+            ),
+            (
+                SmimeKeysError::from(uniffi::UnexpectedUniFFICallbackError::new("boom")),
+                KeyOpsError::Failed {
+                    reason: "unexpected callback error",
+                },
+            ),
+        ] {
+            fake.fail_with(Some(from));
+            assert_eq!(keys.delete_key(ALIAS), Err(to));
+            assert_eq!(keys.aliases(), Err(to));
+            assert_eq!(
+                keys.sign(ALIAS, SignatureAlgorithm::EcdsaSha256, &[0; 32]),
+                Err(to)
+            );
+        }
+    }
+
+    #[test]
+    fn validation_passes_the_platform_verdict_through() {
+        let fake = FakePlatformSmimeKeys::new(vec![fixture("ca.der")]);
+        let keys = bridge(&fake);
+        let alice = fixture("alice.der");
+        let info = mailcrane_smime::parse_certificate(&alice).unwrap();
+        assert_eq!(
+            keys.validate(
+                std::slice::from_ref(&alice),
+                NOW.min(info.not_after - 1),
+                ChainUsage::Signing
+            ),
+            ChainStatus::Trusted
+        );
+        assert_eq!(
+            keys.validate(
+                std::slice::from_ref(&alice),
+                info.not_after + 1,
+                ChainUsage::Signing
+            ),
+            ChainStatus::Expired
+        );
+        assert_eq!(
+            keys.validate(&[alice], info.not_before - 1, ChainUsage::Signing),
+            ChainStatus::NotYetValid
+        );
+        assert_eq!(
+            keys.validate(&[b"garbage".to_vec()], NOW, ChainUsage::Signing),
+            ChainStatus::Failed
+        );
+        let untrusting = bridge(&FakePlatformSmimeKeys::new(Vec::new()));
+        assert_eq!(
+            untrusting.validate(&[fixture("alice.der")], NOW, ChainUsage::Signing),
+            ChainStatus::Untrusted
+        );
+    }
+
+    #[test]
+    fn a_p12_import_through_core_reaches_the_platform_once() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = mailcrane_store::Store::open(dir.path().join("m.db")).unwrap();
+        let account = store
+            .insert_account(&crate::smime_certs::tests::new_account("alice@example.org"))
+            .unwrap();
+        let fake = FakePlatformSmimeKeys::new(Vec::new());
+        let keys = bridge(&fake);
+        let info = mailcrane_core::smime::import_pkcs12(
+            &store,
+            &keys,
+            account,
+            &fixture("alice-pbes2-aes.p12"),
+            PASSWORD,
+            NOW,
+        )
+        .unwrap();
+        let alias = mailcrane_core::smime::key_alias(account, &info.fingerprint);
+        assert_eq!(keys.aliases().unwrap(), std::slice::from_ref(&alias));
+        assert_eq!(
+            fake.calls
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|c| **c == "import_private_key")
+                .count(),
+            1
+        );
+        assert!(mailcrane_core::smime::delete_certificate(
+            &store,
+            &keys,
+            account,
+            &info.fingerprint
+        )
+        .unwrap());
+        assert!(!keys.has_key(&alias));
+    }
+}

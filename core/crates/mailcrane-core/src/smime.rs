@@ -277,3 +277,97 @@ pub fn delete_account_keys(
         None => Ok(n),
     }
 }
+
+/// What every S/MIME keystore alias starts with ([`key_alias`]).
+const ALIAS_PREFIX: &str = "mailcrane-smime-";
+
+/// The account and fingerprint an alias names, only when it is exactly what [`key_alias`] makes
+/// of them: a decimal account id with no sign or leading zero, then a 64-character upper-case hex
+/// fingerprint. Any other name (another app component's alias, a lower-case or short fingerprint,
+/// a padded number) is `None`: the sweep never deletes a name it doesn't own.
+fn parse_alias(alias: &str) -> Option<(AccountId, &str)> {
+    let rest = alias.strip_prefix(ALIAS_PREFIX)?;
+    let (id, fingerprint) = rest.split_once('-')?;
+    let is_hex_upper = |c: char| c.is_ascii_digit() || ('A'..='F').contains(&c);
+    if fingerprint.len() != 64 || !fingerprint.chars().all(is_hex_upper) {
+        return None;
+    }
+    if id.is_empty() || !id.chars().all(|c| c.is_ascii_digit()) {
+        return None;
+    }
+    let account = AccountId(id.parse().ok()?);
+    // Round trip: "007" parses to 7, but 7's alias is "…-7-…", so "…-007-…" isn't ours.
+    (key_alias(account, fingerprint) == alias).then_some((account, fingerprint))
+}
+
+/// Deletes every S/MIME keystore key with no `own` row for its account and fingerprint: a key
+/// whose row is gone (a key deletion that failed, an account removal whose key deletion failed,
+/// the process killed between an import's keystore write and its row). Call it at app start, off
+/// the main thread. Aliases that aren't exactly [`key_alias`]'s form are never touched. A store
+/// read that fails stops the sweep before anything more is deleted (a key is deleted only when its
+/// row is known to be missing); a key deletion that fails doesn't stop the others, and the first
+/// such failure is returned. Otherwise returns how many keys were deleted.
+pub fn sweep_orphan_keys(store: &Store, keystore: &dyn SmimeKeyStore) -> Result<usize, SmimeError> {
+    let _changes = key_changes();
+    let mut n = 0usize;
+    let mut first_error = None;
+    for alias in keystore.aliases()? {
+        let Some((account, fingerprint)) = parse_alias(&alias) else {
+            continue;
+        };
+        let own = store
+            .smime_cert(account, fingerprint)?
+            .is_some_and(|row| row.source == SmimeCertSource::Own);
+        if own {
+            continue;
+        }
+        match keystore.delete_key(&alias) {
+            Ok(()) => n = n.saturating_add(1),
+            Err(e) => {
+                first_error.get_or_insert(e);
+            }
+        }
+    }
+    match first_error {
+        Some(e) => Err(e.into()),
+        None => Ok(n),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const FPR: &str = "3B4F7C0E1D2A39485766758493A2B1C0D0E0F0010203040506070809A0B0C0D0";
+
+    #[test]
+    fn only_key_alias_names_parse() {
+        assert_eq!(FPR.len(), 64);
+        for id in [0_i64, 1, 42, i64::MAX] {
+            let alias = key_alias(AccountId(id), FPR);
+            assert_eq!(parse_alias(&alias), Some((AccountId(id), FPR)), "{alias}");
+        }
+        let lower = FPR.to_ascii_lowercase();
+        for bad in [
+            "mailcrane_secrets_v1".to_owned(),
+            "mailcrane_at_rest_v1".to_owned(),
+            "mailcrane_at_rest_auth_v1".to_owned(),
+            format!("mailcrane-smime-1-{lower}"),
+            format!("mailcrane-smime-1-{}", &FPR[..63]),
+            format!("mailcrane-smime-1-{FPR}0"),
+            format!("mailcrane-smime-1-{FPR}-x"),
+            format!("mailcrane-smime-01-{FPR}"),
+            format!("mailcrane-smime-+1-{FPR}"),
+            format!("mailcrane-smime--1-{FPR}"),
+            format!("mailcrane-smime--{FPR}"),
+            format!("mailcrane-smime-99999999999999999999-{FPR}"),
+            format!("mailcrane-smime-1-{}G", &FPR[..63]),
+            format!("Mailcrane-smime-1-{FPR}"),
+            format!("x-mailcrane-smime-1-{FPR}"),
+            "mailcrane-smime-".to_owned(),
+            String::new(),
+        ] {
+            assert_eq!(parse_alias(&bad), None, "{bad}");
+        }
+    }
+}
