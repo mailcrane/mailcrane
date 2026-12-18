@@ -120,7 +120,7 @@ fn a_live_drafts_floor_moves_to_the_leftovers_in_one_write() -> R {
     let (store, account, drafts) = fixture()?;
     let id = store.create_draft(account, &fields("One"), "a@example.org", NOW)?;
     store.set_draft_upload_floor(id, Some(&floor(drafts, 1)))?;
-    store.draft_uploaded_leaving_leftovers(id, 1, drafts, Some(7))?;
+    store.draft_uploaded_leaving_leftovers(id, 1, drafts, 7)?;
 
     assert_eq!(store.draft_upload_floor(id)?, None);
     let draft = store.get_draft(id)?.ok_or("kept")?;
@@ -141,6 +141,52 @@ fn a_live_drafts_floor_moves_to_the_leftovers_in_one_write() -> R {
     // No floor, no row.
     store.leave_draft_upload_leftovers(id)?;
     assert_eq!(store.draft_upload_leftovers(account)?.len(), 1);
+    Ok(())
+}
+
+/// #2484: an upload whose copy's UID is unknown records the upload but
+/// keeps the floor, the only record of that copy; a delete then leaves it
+/// to the leftovers, so the copy isn't orphaned.
+#[test]
+fn an_upload_with_its_copy_unknown_keeps_the_floor() -> R {
+    let (store, account, drafts) = fixture()?;
+    let id = store.create_draft(account, &fields("One"), "a@example.org", NOW)?;
+    let written = floor(drafts, 1);
+    store.set_draft_upload_floor(id, Some(&written))?;
+    store.draft_uploaded_copy_unknown(id, 1, drafts)?;
+
+    let draft = store.get_draft(id)?.ok_or("kept")?;
+    assert!(!draft.dirty, "the version sent is the one stored");
+    assert_eq!(draft.server_folder_id, Some(drafts));
+    assert_eq!(draft.server_uid, None);
+    assert_eq!(store.draft_upload_floor(id)?, Some(written.clone()));
+    assert!(store.draft_upload_leftovers(account)?.is_empty());
+
+    // Edited after the version sent: it stays to upload.
+    store.update_draft(id, &fields("Two"), NOW + 1)?;
+    store.draft_uploaded_copy_unknown(id, 1, drafts)?;
+    assert!(store.get_draft(id)?.ok_or("kept")?.dirty);
+
+    store.delete_draft(id)?;
+    let left = store.draft_upload_leftovers(account)?;
+    assert_eq!(left.len(), 1, "the unknown copy is still cleaned up");
+    assert_eq!(left[0].first_uidnext, written.first_uidnext);
+    assert_eq!(left[0].hashes, written.hashes);
+    Ok(())
+}
+
+/// #2484: with no floor to keep, the draft is recorded as never uploaded,
+/// and stays to upload.
+#[test]
+fn a_copy_unrecorded_makes_the_draft_never_uploaded() -> R {
+    let (store, account, drafts) = fixture()?;
+    let id = store.create_draft(account, &fields("One"), "a@example.org", NOW)?;
+    store.draft_uploaded(id, 1, drafts, Some(50))?;
+    store.update_draft(id, &fields("Two"), NOW + 1)?;
+    store.draft_copy_unrecorded(id)?;
+    let draft = store.get_draft(id)?.ok_or("kept")?;
+    assert_eq!((draft.server_folder_id, draft.server_uid), (None, None));
+    assert!(draft.dirty);
     Ok(())
 }
 

@@ -1022,7 +1022,11 @@ async fn upload_one(
 
     // Copies with our id that we didn't upload. A draft that was never on
     // the server can only find leftovers of its own interrupted uploads.
-    let foreign: Vec<u32> = if draft.server_uid.is_some() {
+    // One uploaded with its copy's UID unknown (#2484) was on the server:
+    // its copy is at or above the floor with one of its hashes, a leftover,
+    // and any other copy is another client's.
+    let uploaded_here = draft.server_folder_id == Some(folder);
+    let foreign: Vec<u32> = if draft.server_uid.is_some() || uploaded_here {
         before
             .iter()
             .copied()
@@ -1202,16 +1206,30 @@ async fn upload_one(
     // Copies the server wouldn't send go to the leftovers with the floor,
     // in the same write (#2476 review): every pass reads them again and
     // deletes them once they match, and the draft's own copy, known to
-    // the store, is never among those deleted. With the new copy's UID
-    // unknown (no UIDPLUS, and the search found no copy or gave no answer),
-    // a leftover could match that copy and delete it, so the upload
-    // finishes as without them (#2484).
-    crate::outbox::retrying("an uploaded draft", || {
-        if unread.is_empty() || new_uid.is_none() {
-            store.draft_uploaded(draft.id, draft.version, folder, new_uid)
-        } else {
-            store.draft_uploaded_leaving_leftovers(draft.id, draft.version, folder, new_uid)
+    // the store, is never among those deleted.
+    // With the new copy's UID unknown (no UIDPLUS, and the search found no
+    // copy or gave no answer), the floor is the only record of that copy
+    // and stays (#2484): the next upload of this version adopts it, a newer
+    // one deletes it with the stale copies, and a delete or send leaves it
+    // to the leftovers. It still covers the unread copies, read again next
+    // pass. With no floor (no UIDVALIDITY or UIDNEXT), nothing records the
+    // copy: the draft is recorded as never uploaded and stays due, and the
+    // next pass deletes that copy as stale and uploads again.
+    let floor_written = info.uidvalidity != 0 && info.uidnext != 0;
+    if new_uid.is_none() && !floor_written {
+        crate::outbox::retrying("an unrecorded draft copy", || {
+            store.draft_copy_unrecorded(draft.id)
+        })
+        .await
+        .map_err(store_error)?;
+        return Err(ChangeError::Refused { transient: true });
+    }
+    crate::outbox::retrying("an uploaded draft", || match new_uid {
+        None => store.draft_uploaded_copy_unknown(draft.id, draft.version, folder),
+        Some(uid) if !unread.is_empty() => {
+            store.draft_uploaded_leaving_leftovers(draft.id, draft.version, folder, uid)
         }
+        Some(uid) => store.draft_uploaded(draft.id, draft.version, folder, Some(uid)),
     })
     .await
     .map_err(store_error)?;
