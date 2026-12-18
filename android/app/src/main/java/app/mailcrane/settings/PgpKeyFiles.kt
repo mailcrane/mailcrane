@@ -20,11 +20,18 @@ import javax.inject.Inject
  */
 internal const val PGP_FILE_CAP = 1024 * 1024
 
-/** The MIME types the file picker offers: key files often come without a type, hence the last. */
+/**
+ * The MIME types the import picker offers: key files often come without a type, hence the last. Only for opening:
+ * a saved key is written as [PGP_SAVE_MIME].
+ */
 internal val PGP_FILE_TYPES = arrayOf("application/pgp-keys", "application/pgp-signature", "text/plain", "*/*")
 
-/** The type a saved key is written as. */
-internal const val PGP_KEY_MIME = "application/pgp-keys"
+/**
+ * The type a saved key is written as (#2491). Not `application/pgp-keys`: the documents provider appends the extension
+ * it knows for a type when the name doesn't end in it, which made `<KEYID>-public.asc.key`. For octet-stream it
+ * appends none, as for a saved attachment (MessageScreen), so the suggested `.asc` name is kept.
+ */
+internal const val PGP_SAVE_MIME = "application/octet-stream"
 
 /** Reads a picked key file and writes an exported one, through the picker's grant. An interface for tests. */
 interface PgpKeyFiles {

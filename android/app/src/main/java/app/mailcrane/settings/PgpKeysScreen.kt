@@ -117,7 +117,7 @@ internal fun PgpKeysScreen(
             uri?.let(viewModel::filePicked)
         }
     val saver =
-        rememberLauncherForActivityResult(ActivityResultContracts.CreateDocument(PGP_KEY_MIME)) { uri ->
+        rememberLauncherForActivityResult(ActivityResultContracts.CreateDocument(PGP_SAVE_MIME)) { uri ->
             viewModel.saveTo(uri)
         }
     // Which requests were already acted on: a rotation brings the same request back, and must not open it twice.

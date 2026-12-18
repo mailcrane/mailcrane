@@ -116,8 +116,28 @@ class PgpKeysScreenTest {
         show(loaded(keys = listOf(pgpKey(expiresAt = expired))))
         compose.onNode(hasContentDescription("alice@example.org, Created ", substring = true)).assertIsDisplayed()
         compose
-            .onNode(hasContentDescription(" · Expired 2 Jan 2026, Created here", substring = true))
+            .onNode(hasContentDescription(" · Expired 2 Jan 2026, Your key", substring = true))
             .assertIsDisplayed()
+    }
+
+    /** #2490: an own key reads "Your key" whether it was made here or imported; nothing claims where it came from. */
+    @Test
+    fun generatedAndImportedOwnKeysGetTheSameLabel() {
+        // The core lists both as MINE (a secret part is stored); nothing the screen sees tells them apart.
+        val generated = pgpKey(fingerprint = "AB12".repeat(10), addresses = listOf("alice@example.org"))
+        val imported = pgpKey(fingerprint = "CD34".repeat(10), addresses = listOf("bob@example.org"))
+        show(loaded(keys = listOf(generated, imported)))
+        for (address in listOf("alice@example.org", "bob@example.org")) {
+            compose
+                .onNode(hasContentDescription("$address, Created ", substring = true))
+                .performScrollTo()
+                .assert(hasContentDescription(", Your key", substring = true))
+        }
+        // The row clears its children's semantics: its content description is what TalkBack reads.
+        compose.onAllNodes(hasContentDescription(", Your key", substring = true)).assertCountEquals(2)
+        // The old label, split so that the literal stays out of the tree (#2490 greps android for it).
+        val oldLabel = "Created" + " here"
+        compose.onAllNodes(hasContentDescription(oldLabel, substring = true)).assertCountEquals(0)
     }
 
     @Test
