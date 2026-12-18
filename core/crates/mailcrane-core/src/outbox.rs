@@ -1096,18 +1096,10 @@ fn to_draft(
 /// An outbox message's fields with its attachments, taken back out of the
 /// built message (#975). A forward's original attachments are among them.
 /// One signed with S/MIME (#2433) gives back the files it signed, never its
-/// `smime.p7s`.
+/// `smime.p7s` (`attachments_in`).
 fn fields_with_attachments(m: &mailcrane_store::OutboxMessage) -> DraftFields {
-    use mailcrane_mime::protected::{protection, Coverage, Protection};
-    let signed = (m.fields.security.scheme == mailcrane_store::SecurityScheme::Smime)
-        .then(|| protection(&m.raw).ok())
-        .flatten()
-        .and_then(|found| match found {
-            Protection::SmimeSigned(s) if s.coverage == Coverage::Whole => Some(s.signed),
-            _ => None,
-        });
     DraftFields {
-        attachments: crate::drafts::attachments_in(signed.as_deref().unwrap_or(&m.raw)),
+        attachments: crate::drafts::attachments_in(&m.raw),
         ..m.fields.clone()
     }
 }

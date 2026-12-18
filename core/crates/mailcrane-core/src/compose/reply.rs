@@ -142,7 +142,7 @@ fn prepare(
         .first()
         .map(|a| a.email.clone())
         .unwrap_or_default();
-    let (encrypted, content, scheme): (bool, Option<Content>, Scheme) =
+    let (encrypted, content, scheme, detached): (bool, Option<Content>, Scheme, bool) =
         match crate::drafts::open_smime(
             store,
             folder.details.account_id,
@@ -151,8 +151,12 @@ fn prepare(
             &from,
             now,
         ) {
-            SmimeOpen::Opened { content, encrypted } => (encrypted, content, Scheme::Smime),
-            SmimeOpen::Closed { encrypted, .. } => (encrypted, None, Scheme::Smime),
+            SmimeOpen::Opened {
+                content,
+                encrypted,
+                detached,
+            } => (encrypted, content, Scheme::Smime, detached),
+            SmimeOpen::Closed { encrypted, .. } => (encrypted, None, Scheme::Smime, false),
             SmimeOpen::NotSmime => {
                 let encrypted = crate::drafts::is_pgp_encrypted(&raw);
                 // What it decrypts to: a MIME entity, or the text of an inline message.
@@ -160,16 +164,19 @@ fn prepare(
                     .pgp
                     .filter(|_| encrypted)
                     .and_then(|kw| crate::drafts::decrypted(store, kw, &raw));
-                (encrypted, content, Scheme::OpenPgp)
+                (encrypted, content, Scheme::OpenPgp, false)
             }
         };
     let inner = content
         .as_ref()
         .filter(|c| c.kind == ContentKind::Entity)
         .map(|c| c.bytes.as_slice());
-    // An S/MIME message that opened (a signed-only one too, whose opaque
-    // form has no text outside the CMS) is read from what it opened to.
-    let opened_smime = scheme == Scheme::Smime && content.is_some();
+    // An S/MIME message that opened with no text outside the CMS (an opaque
+    // signed one too) is read from what it opened to. A clear-signed one
+    // (`multipart/signed`) is read as it is stored, as before (#2443 review):
+    // its files are forwarded from the stored body, parts beside the signed
+    // entity included.
+    let opened_smime = scheme == Scheme::Smime && content.is_some() && !detached;
     if encrypted || opened_smime {
         // Never the ciphertext parts: the decrypted text, or nothing.
         parsed.text_plain = match &content {

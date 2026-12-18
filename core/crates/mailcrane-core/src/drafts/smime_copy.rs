@@ -8,7 +8,7 @@
 
 use mailcrane_mime::parse_message;
 use mailcrane_mime::protected::{protection, Protection};
-use mailcrane_smime::{ChainValidator, SmimeKeyOps};
+use mailcrane_smime::{parse_content_info, ChainValidator, CmsContent, CmsError, SmimeKeyOps};
 use mailcrane_store::{AccountId, DraftFields, SecurityScheme, Store};
 
 use super::{apply_content, fields_of, DraftError};
@@ -49,11 +49,13 @@ impl<'a> OwnKeys<'a> {
 pub(crate) enum SmimeOpen {
     /// It isn't S/MIME: OpenPGP or plain.
     NotSmime,
-    /// It opened: its content (`None` when it decrypted to nothing), and whether it was
-    /// encrypted (a signed-only one wasn't).
+    /// It opened: its content (`None` when it decrypted to nothing), whether it was
+    /// encrypted (a signed-only one wasn't), and whether it was clear-signed
+    /// (`multipart/signed`), whose text and files are readable without the CMS.
     Opened {
         content: Option<Content>,
         encrypted: bool,
+        detached: bool,
     },
     /// It didn't open. `transient`: it may with the user's keys later (none were given, the
     /// keystore lost the key or failed, the screen lock is needed, or the store failed);
@@ -62,16 +64,38 @@ pub(crate) enum SmimeOpen {
     Closed { encrypted: bool, transient: bool },
 }
 
-/// Whether `raw` is S/MIME, and if so whether it's encrypted (enveloped or authEnveloped data;
-/// an untyped `pkcs7-mime` counts as encrypted until it's opened). `None` for OpenPGP or plain.
-fn smime_kind(raw: &[u8]) -> Option<bool> {
+/// What an S/MIME message holds, by its structure and its CMS content type.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Kind {
+    /// enveloped-data or authEnveloped-data (RFC 5652 §6, RFC 5083), whatever the
+    /// `smime-type` label says; also a CMS over the size limit, which can't be told apart.
+    Encrypted,
+    /// signed-data in an `application/pkcs7-mime` part: no text outside the CMS.
+    Opaque,
+    /// A clear-signed `multipart/signed` (RFC 8551 §3.5.3).
+    Detached,
+    /// Something that protects nothing this device opens: compressed-data (RFC 3274), plain
+    /// data, another content type, or a ContentInfo that doesn't parse. It never opens here.
+    Neither,
+}
+
+/// Whether `raw` is S/MIME, and if so what it holds (#2443 review: an untyped or
+/// compressed `pkcs7-mime` is encrypted only when its CMS is). `None` for OpenPGP or plain.
+fn smime_kind(raw: &[u8]) -> Option<Kind> {
     if !mailcrane_mime::mentions_smime(raw) {
         return None;
     }
     let found = protection(raw).ok()?;
     let kind = match &found {
-        Protection::SmimeEnveloped(_) => Some(true),
-        Protection::SmimeSigned(_) | Protection::SmimeOpaque(_) => Some(false),
+        Protection::SmimeEnveloped(c) => Some(match parse_content_info(&c.cms) {
+            Ok(CmsContent::Enveloped(_) | CmsContent::AuthEnveloped) | Err(CmsError::TooLarge) => {
+                Kind::Encrypted
+            }
+            Ok(CmsContent::Signed(_)) => Kind::Opaque,
+            Ok(_) | Err(_) => Kind::Neither,
+        }),
+        Protection::SmimeOpaque(_) => Some(Kind::Opaque),
+        Protection::SmimeSigned(_) => Some(Kind::Detached),
         _ => None,
     };
     wipe(found);
@@ -88,9 +112,18 @@ pub(crate) fn open_smime(
     from: &str,
     now: i64,
 ) -> SmimeOpen {
-    let Some(enveloped) = smime_kind(raw) else {
+    let Some(kind) = smime_kind(raw) else {
         return SmimeOpen::NotSmime;
     };
+    let enveloped = kind == Kind::Encrypted;
+    // A CMS that doesn't parse, or one that protects nothing, never opens: it stays as it is,
+    // never `Locked` (#2433 review), and isn't encrypted.
+    if kind == Kind::Neither {
+        return SmimeOpen::Closed {
+            encrypted: false,
+            transient: false,
+        };
+    }
     let Some(keys) = keys else {
         return SmimeOpen::Closed {
             encrypted: enveloped,
@@ -118,11 +151,13 @@ pub(crate) fn open_smime(
     };
     match (opened.status.encryption, opened.content) {
         // Only what this device can never decrypt is final: not one of its recipients, an
-        // algorithm it doesn't do, or too big. A keystore that fails once ends as a content
-        // failure (a random key, RFC 3218), so `Malformed` and `NotIntegrityProtected` may open
-        // later and count as transient (#2433 review), as do the lost key and the screen lock.
+        // algorithm it doesn't do, or too big. Its ContentInfo parsed (`smime_kind`), so a
+        // `Malformed` here comes after the key transport: a keystore that fails once ends as
+        // such a content failure (a random key, RFC 3218), so it and `NotIntegrityProtected` may
+        // open later and count as transient (#2433 review), as do the lost key and the screen
+        // lock.
         (Encryption::CannotDecrypt(reason), _) => SmimeOpen::Closed {
-            encrypted: true,
+            encrypted: enveloped,
             transient: !matches!(
                 reason,
                 CannotDecrypt::NoSecretKey | CannotDecrypt::Unsupported | CannotDecrypt::OverLimit
@@ -131,10 +166,12 @@ pub(crate) fn open_smime(
         (Encryption::Decrypted, content) => SmimeOpen::Opened {
             content,
             encrypted: true,
+            detached: false,
         },
         (Encryption::None, Some(content)) => SmimeOpen::Opened {
             content: Some(content),
             encrypted: false,
+            detached: kind == Kind::Detached,
         },
         (Encryption::None, None) => SmimeOpen::Closed {
             encrypted: false,
@@ -151,8 +188,8 @@ pub(crate) fn open_smime(
 /// opened now (no keys given, the keystore lost the key or failed, the screen lock is needed, or
 /// it decrypted to nothing readable) is [`DraftError::Locked`]: an empty draft in its place could
 /// replace the real one. One that never can be here (another client's draft, encrypted to a
-/// certificate this account doesn't have, an algorithm it doesn't do, or over the size limit)
-/// opens as it is, with its `smime.p7m` attached and encryption off.
+/// certificate this account doesn't have, an algorithm it doesn't do, over the size limit, or a
+/// CMS that doesn't parse or isn't encrypted, such as compressed-data) opens as it is, with its `smime.p7m` attached and encryption off.
 pub(crate) fn fields_from_smime_copy(
     store: &Store,
     account: AccountId,
@@ -168,8 +205,11 @@ pub(crate) fn fields_from_smime_copy(
         SmimeOpen::Opened {
             content: None,
             encrypted: true,
+            ..
         } => Err(DraftError::Locked),
-        SmimeOpen::Opened { content, encrypted } => {
+        SmimeOpen::Opened {
+            content, encrypted, ..
+        } => {
             let mut fields = fields_of(raw);
             if let Some(content) = content {
                 apply_content(&mut fields, &content);

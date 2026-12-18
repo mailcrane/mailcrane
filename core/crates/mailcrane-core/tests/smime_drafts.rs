@@ -558,9 +558,12 @@ fn a_reply_to_an_opaque_signed_smime_message_quotes_what_was_signed() {
     assert_eq!(reply.forward_attachments_of, None);
 }
 
-/// `raw` with the last block of its CMS's ciphertext cut off: a content failure, which a
-/// keystore that failed once leaves too (a random content key, RFC 3218), rather than "not for
-/// us". The headers and the recipient infos are as they were.
+/// `raw` with its CMS's padding broken: the byte of the next-to-last ciphertext block that the
+/// last padding byte is XORed with (AES-CBC, RFC 5652 §6.3), flipped, so the padding is never
+/// valid. A content failure after the key transport, which a keystore that failed once leaves
+/// too (a random content key, RFC 3218), rather than "not for us". The CMS's structure, its
+/// headers and its recipient infos are as they were. The encrypted content is the CMS's last
+/// element (DER, no unprotected attributes).
 fn damaged(raw: &[u8]) -> Vec<u8> {
     use base64::Engine as _;
     let b64 = base64::engine::general_purpose::STANDARD;
@@ -570,7 +573,9 @@ fn damaged(raw: &[u8]) -> Vec<u8> {
         .filter(|c| !c.is_whitespace())
         .collect();
     let mut cms = b64.decode(text).unwrap();
-    cms.truncate(cms.len() - 16);
+    assert_ne!(cms[cms.len() - 2..], [0, 0], "definite lengths");
+    let at = cms.len() - 17;
+    cms[at] ^= 0xFF;
     let mut out = raw[..body].to_vec();
     for chunk in b64.encode(&cms).as_bytes().chunks(76) {
         out.extend_from_slice(chunk);
@@ -591,4 +596,108 @@ fn an_own_smime_copy_that_fails_to_decrypt_is_locked_not_opened_as_p7m() {
         Err(DraftError::Locked)
     ));
     assert!(w.store.list_drafts(w.account).unwrap().is_empty());
+}
+
+/// SMIMECapabilities advertising AES-256-GCM only (RFC 8551 §2.5.2, RFC 5084).
+fn gcm_capabilities() -> Vec<u8> {
+    let gcm_oid = [
+        0x06, 0x09, 0x60, 0x86, 0x48, 0x01, 0x65, 0x03, 0x04, 0x01, 0x2E,
+    ];
+    let one = [&[0x30, gcm_oid.len() as u8][..], &gcm_oid].concat();
+    [&[0x30, one.len() as u8][..], &one].concat()
+}
+
+/// #2433 review: signed, then encrypted with AES-256-GCM (oscar's certificate advertises it),
+/// the own copy decrypts to the whole `multipart/signed`; Undo and Edit give back its files
+/// without `smime.p7s`.
+#[test]
+fn undo_and_edit_after_gcm_sign_and_encrypt_keep_the_files_without_the_signature() {
+    let w = world();
+    smime::add_peer_certificate(
+        &w.store,
+        w.account,
+        &fixture("oscar-9999.der"),
+        Some(&gcm_capabilities()),
+        NOW,
+    )
+    .unwrap();
+    let id = w.queue(SMIME_BOTH);
+    let raw = w.store.get_outbox(id).unwrap().unwrap().raw;
+    assert!(contains(&raw, "authEnveloped-data"), "sent with AES-GCM");
+    let draft = undo_send_with_keys(&w.store, w.own_keys(), id, NOW)
+        .unwrap()
+        .expect("undone");
+    assert_editable(&w.fields(draft));
+    let id = w.queue(SMIME_BOTH);
+    let edited = edit_with_keys(&w.store, w.own_keys(), id, NOW).unwrap();
+    assert_editable(&w.fields(edited));
+}
+
+/// #2443 review: a clear-signed message forwards as it is: its files are read from the stored
+/// body when it's sent (never copied into the draft), parts beside the signed entity included.
+#[test]
+fn a_forward_of_a_clear_signed_smime_message_forwards_its_stored_files() {
+    let w = world();
+    let id = w.queue(SMIME_SIGN);
+    let raw = w.store.get_outbox(id).unwrap().unwrap().raw;
+    let message = w.stored(FolderRole::Inbox, 1, &raw);
+    let forward = prepare_reply_with_keys(
+        &w.store,
+        w.own_keys(),
+        message,
+        ReplyKind::Forward,
+        "x",
+        NOW,
+    )
+    .unwrap();
+    assert!(forward.body_text.contains(CANARY), "{}", forward.body_text);
+    assert!(!forward.security.encrypt);
+    assert!(
+        forward.attachments.is_empty(),
+        "no bytes copied into the draft"
+    );
+    assert_eq!(forward.forward_attachments_of, Some(message));
+}
+
+/// #2433 review: an S/MIME draft copy whose CMS doesn't parse at all never opens, on any
+/// retry: it opens as it is, its `smime.p7m` attached, never `Locked` for good.
+#[test]
+fn an_smime_draft_copy_whose_cms_does_not_parse_keeps_its_p7m() {
+    let w = world();
+    let raw = b"From: alice@example.org\r\nTo: oscar@example.org\r\nSubject: Broken\r\n\
+MIME-Version: 1.0\r\nContent-Type: application/pkcs7-mime; smime-type=enveloped-data; \
+name=\"smime.p7m\"\r\nContent-Disposition: attachment; filename=\"smime.p7m\"\r\n\
+Content-Transfer-Encoding: base64\r\n\r\nMIIBAAQDAAAA\r\n";
+    let message = w.stored(FolderRole::Drafts, 1, raw);
+    let draft = open_draft_with_keys(&w.store, w.own_keys(), message, NOW).unwrap();
+    let fields = w.fields(draft);
+    assert!(!fields.security.encrypt);
+    let names: Vec<_> = fields
+        .attachments
+        .iter()
+        .map(|a| a.filename.as_str())
+        .collect();
+    assert_eq!(names, ["smime.p7m"]);
+}
+
+/// #2443 review: a `pkcs7-mime` that isn't encrypted (compressed-data, RFC 3274; or an old
+/// client's opaque signed message with no `smime-type`) is never read as encrypted: the reply
+/// isn't forced to S/MIME encryption, with the keys or without them.
+#[test]
+fn a_reply_to_an_unencrypted_pkcs7_mime_is_not_encrypted() {
+    let w = world();
+    let compressed = fixture("messages/compressed.eml");
+    let untyped = String::from_utf8(fixture("messages/signed-opaque-stream.eml"))
+        .unwrap()
+        .replace("smime-type=signed-data; ", "")
+        .into_bytes();
+    for (uid, raw) in [(1, compressed), (2, untyped)] {
+        let message = w.stored(FolderRole::Inbox, uid, &raw);
+        for keys in [w.own_keys(), OwnKeys::default()] {
+            let reply =
+                prepare_reply_with_keys(&w.store, keys, message, ReplyKind::Reply, "x", NOW)
+                    .unwrap();
+            assert!(!reply.security.encrypt, "uid {uid}");
+        }
+    }
 }
