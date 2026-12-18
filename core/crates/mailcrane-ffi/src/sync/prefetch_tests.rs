@@ -949,3 +949,31 @@ fn a_bounded_wait_that_gives_up_still_counts_once() {
     drop(held);
     assert!(gate.is_free());
 }
+
+#[test]
+fn the_lock_is_taken_on_a_spawn_blocking_thread() {
+    // #2493 review: a runtime's blocking thread may block for the user's
+    // lock. (Background work's `lock_background` is `WriteLock::blocking_lock`,
+    // tested on such a thread in mailcrane-core.)
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(1)
+        .enable_all()
+        .build()
+        .expect("runtime");
+    let gate = Arc::new(super::prefetch::AccountGate::default());
+    let base = gate.queued();
+    let held = gate.lock();
+    let user = {
+        let gate = gate.clone();
+        runtime.spawn_blocking(move || {
+            let _guard = gate.lock();
+        })
+    };
+    until_gate_queued(&gate, base + 1);
+    drop(held);
+    runtime
+        .block_on(async { tokio::time::timeout(Duration::from_secs(30), user).await })
+        .expect("the user's call got the lock")
+        .expect("no panic on a blocking thread");
+    assert!(gate.is_free());
+}

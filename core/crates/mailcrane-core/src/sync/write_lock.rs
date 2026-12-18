@@ -55,46 +55,7 @@ impl WriteLock {
 
     /// [`Self::lock`] outside any runtime.
     pub fn blocking_lock(&self) -> MutexGuard<'_, ()> {
-        self.blocking_lock_queued(|| {})
-    }
-
-    /// [`Self::blocking_lock`] that calls `on_queued` once the call is in
-    /// the lock's queue: tokio's lock is first come, first served, and puts
-    /// a waiter in its queue on the poll that finds it held. Not called
-    /// when the lock is free. A test waits on it to order waiters (#2470).
-    ///
-    /// Panics inside a runtime, as tokio's `blocking_lock` does.
-    pub fn blocking_lock_queued(&self, on_queued: impl FnOnce()) -> MutexGuard<'_, ()> {
-        use std::future::Future;
-        use std::task::{Context, Poll, Wake, Waker};
-        struct Unpark(std::thread::Thread);
-        impl Wake for Unpark {
-            fn wake(self: Arc<Self>) {
-                self.0.unpark();
-            }
-        }
-        assert!(
-            tokio::runtime::Handle::try_current().is_err(),
-            "Cannot block the current thread from within a runtime."
-        );
-        let waker = Waker::from(Arc::new(Unpark(std::thread::current())));
-        let mut context = Context::from_waker(&waker);
-        let mut acquire = std::pin::pin!(self.lock.lock());
-        let mut on_queued = Some(on_queued);
-        // Each poll registers this thread's waker again, so no hand-over is
-        // missed; a wake-up that isn't one (`park` may return at any time)
-        // only polls again.
-        let guard = loop {
-            match acquire.as_mut().poll(&mut context) {
-                Poll::Ready(guard) => break guard,
-                Poll::Pending => {
-                    if let Some(on_queued) = on_queued.take() {
-                        on_queued();
-                    }
-                    std::thread::park();
-                }
-            }
-        };
+        let guard = self.lock.blocking_lock();
         self.show_heard(None);
         guard
     }
@@ -155,39 +116,31 @@ mod tests {
     use super::*;
 
     #[test]
-    fn a_blocking_lock_says_once_that_it_queued_and_only_when_held() {
-        // #2470: called on the poll that queued the call, never for a free
-        // lock; the lock is still handed over.
+    fn a_blocking_lock_is_taken_on_a_spawn_blocking_thread() {
+        // A blocking thread of a runtime may block: its handle is set, but
+        // it runs no async task (#2493 review). A held lock is waited for
+        // there and handed over.
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(1)
+            .enable_time()
+            .build()
+            .expect("runtime");
         let lock = WriteLock::default();
-        let calls = std::sync::atomic::AtomicUsize::new(0);
-        drop(lock.blocking_lock_queued(|| {
-            calls.fetch_add(1, Ordering::SeqCst);
-        }));
-        assert_eq!(
-            calls.load(Ordering::SeqCst),
-            0,
-            "a free lock queues nothing"
-        );
         let held = lock.blocking_lock();
-        let (queued_tx, queued_rx) = std::sync::mpsc::channel();
-        let (got_tx, got_rx) = std::sync::mpsc::channel();
         let waiter = {
             let lock = lock.clone();
-            std::thread::spawn(move || {
-                let _guard = lock.blocking_lock_queued(|| queued_tx.send(()).expect("send"));
-                got_tx.send(()).expect("send");
+            runtime.spawn_blocking(move || {
+                let _guard = lock.blocking_lock();
             })
         };
-        queued_rx
-            .recv_timeout(std::time::Duration::from_secs(30))
-            .expect("the waiter queued");
-        assert!(got_rx.try_recv().is_err(), "it took a held lock");
         drop(held);
-        got_rx
-            .recv_timeout(std::time::Duration::from_secs(30))
-            .expect("the waiter got the lock once it was let go");
-        waiter.join().expect("waiter");
-        assert!(queued_rx.try_recv().is_err(), "said once");
+        runtime
+            .block_on(async {
+                tokio::time::timeout(std::time::Duration::from_secs(30), waiter).await
+            })
+            .expect("the waiter got the lock")
+            .expect("no panic on a blocking thread");
+        assert!(lock.try_lock().is_ok());
     }
 
     #[test]

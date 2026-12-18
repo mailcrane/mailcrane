@@ -133,7 +133,54 @@ impl AccountGate {
     pub(crate) fn lock(&self) -> tokio::sync::MutexGuard<'_, ()> {
         super::pool::check_lock_order();
         let _waiting = self.announce();
-        self.write_lock.blocking_lock_queued(|| self.count_queued())
+        self.wait_in_queue()
+    }
+
+    /// Tokio's `blocking_lock`, as shipped.
+    #[cfg(not(test))]
+    fn wait_in_queue(&self) -> tokio::sync::MutexGuard<'_, ()> {
+        self.write_lock.blocking_lock()
+    }
+
+    /// The same wait in tests, polled by hand so that the poll that puts
+    /// the call in the lock's queue (tokio's lock queues a waiter on a poll
+    /// that finds it held) is counted in [`Self::queued`] (#2470). Each poll
+    /// registers the waker again, so no hand-over is missed, and a wake-up
+    /// that isn't one (`park` may return at any time) only polls again.
+    /// Once taken, it does what `WriteLock::blocking_lock` does after
+    /// tokio's wait: clears what the last holder showed.
+    ///
+    /// Tokio refuses to block inside a runtime's async context and has no
+    /// public check for it (a blocking thread has a runtime handle too, and
+    /// may block), so this copy doesn't refuse: a test that took the lock
+    /// from async code would block a worker here rather than panic.
+    #[cfg(test)]
+    fn wait_in_queue(&self) -> tokio::sync::MutexGuard<'_, ()> {
+        use std::future::Future;
+        use std::task::{Context, Poll, Wake, Waker};
+        struct Unpark(std::thread::Thread);
+        impl Wake for Unpark {
+            fn wake(self: Arc<Self>) {
+                self.0.unpark();
+            }
+        }
+        let waker = Waker::from(Arc::new(Unpark(std::thread::current())));
+        let mut context = Context::from_waker(&waker);
+        let mut acquire = std::pin::pin!(self.write_lock.mutex().lock());
+        let mut first = true;
+        let guard = loop {
+            match acquire.as_mut().poll(&mut context) {
+                Poll::Ready(guard) => break guard,
+                Poll::Pending => {
+                    if std::mem::take(&mut first) {
+                        self.count_queued();
+                    }
+                    std::thread::park();
+                }
+            }
+        };
+        self.write_lock.show_heard(None);
+        guard
     }
 
     /// Counts a call put in the lock's queue, in tests ([`Self::queued`]).
