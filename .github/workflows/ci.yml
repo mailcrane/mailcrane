@@ -13,7 +13,8 @@
 #   android-lint  ktlint, then Android lint
 #   android-test  the app's unit tests
 #   android-apk   the debug build and its checks; uploads the debug APK
-#                 (android-debug-apk, which QA installs); the release build too,
+#                 (android-debug-apk, which QA installs) and the device tests' APK
+#                 (android-debug-androidtest-apk, #1494); the release build too,
 #                 in the merge queue, on pushes to main and by hand (#1542)
 #   windows-lint  fmt and clippy of the core on Windows, to keep it portable
 #   windows       the core's tests on Windows, in three parallel shards (#1617, #2360)
@@ -922,6 +923,16 @@ jobs:
         with:
           name: android-debug-apk
           path: android/app/build/outputs/apk/debug/*.apk
+          retention-days: 7
+          if-no-files-found: error
+
+      # The device tests' APK (#1494), built by the same Gradle call, so a test that does not
+      # compile fails this job. QA installs it next to the debug APK and runs
+      # `adb shell am instrument -w` with no local Gradle (docs/fleet.md, QA).
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: android-debug-androidtest-apk
+          path: android/app/build/outputs/apk/androidTest/debug/*.apk
           retention-days: 7
           if-no-files-found: error
 

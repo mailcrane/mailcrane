@@ -127,13 +127,13 @@ Commands:
             cargo deny check advisories: RustSec advisories against the locked
             dependencies, its own step so CI can run it outside the fast fail (#1016)
   android   ktlintCheck, lintDebug, verifyRoborazziDebug (the unit tests and screenshot
-            tests), assembleDebug and checkFreeDependencies
+            tests), assembleDebug, assembleDebugAndroidTest (#1494) and checkFreeDependencies
             through Gradle; then assembleRelease and assembleDebug, and a check that
             each APK packages its own core (the debug one has the fixture loader)
   android-lint, android-test, android-apk, android-release
             the android step in four parts, for CI's parallel jobs (#604): ktlintCheck
-            then lintDebug; verifyRoborazziDebug; assembleDebug, checkFreeDependencies and
-            the debug APK's core check; and the release build with both APKs' core checks
+            then lintDebug; verifyRoborazziDebug; assembleDebug, assembleDebugAndroidTest,
+            checkFreeDependencies and the debug APK's core check; and the release build with both APKs' core checks
             (CI runs it only in the merge queue, on main and by hand, #1542). Only with
             --only (or as a command); a plain ci runs android
   bindings  generate Kotlin and Swift bindings into core/target/bindings/
@@ -1193,6 +1193,7 @@ fn android(ctx: &Ctx) -> Result<Outcome, Error> {
         "lintDebug",
         "verifyRoborazziDebug",
         "assembleDebug",
+        "assembleDebugAndroidTest",
         "checkFreeDependencies",
     ];
     if let Some(failed) = gradle_run(&dir, &wrapper, &args)? {
@@ -1227,7 +1228,7 @@ fn android_test(ctx: &Ctx) -> Result<Outcome, Error> {
     Ok(gradle_run(&dir, &wrapper, &["verifyRoborazziDebug"])?.unwrap_or(Outcome::Passed))
 }
 
-/// `android`'s debug build (#604): the debug APK, the free-dependencies
+/// `android`'s debug build (#604): the debug APK, the device-test APK (#1494), the free-dependencies
 /// check, and that the debug APK packages the debug core. The release build
 /// is [`android_release`], which pull request CI skips (#1542).
 fn android_apk(ctx: &Ctx) -> Result<Outcome, Error> {
@@ -1235,7 +1236,11 @@ fn android_apk(ctx: &Ctx) -> Result<Outcome, Error> {
         Ok(found) => found,
         Err(skipped) => return Ok(skipped),
     };
-    if let Some(failed) = gradle_run(&dir, &wrapper, &["assembleDebug", "checkFreeDependencies"])? {
+    // assembleDebugAndroidTest compiles the device tests and packages their APK (#1494): a test
+    // that does not compile fails the job, and QA runs the APK without a local Gradle. It shares
+    // this call's daemon and the debug build's outputs.
+    let args = ["assembleDebug", "assembleDebugAndroidTest", "checkFreeDependencies"];
+    if let Some(failed) = gradle_run(&dir, &wrapper, &args)? {
         return Ok(failed);
     }
     let apk = dir.join("app/build/outputs/apk/debug/app-debug.apk");
