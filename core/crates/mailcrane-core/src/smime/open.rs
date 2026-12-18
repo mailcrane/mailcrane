@@ -243,8 +243,8 @@ impl Walk<'_, '_> {
             }
             // An `application/pkcs7-mime` with no `smime-type` (older clients) holding
             // signed-data: opaque-signed, read as such. Only at the top: inside a decrypted
-            // layer it would be a signature over plaintext that the layer's integrity is judged
-            // by, and `inside_decrypted` only finds those by their `smime-type`.
+            // layer `inside_decrypted` finds it first, so its signature counts toward the
+            // layer's integrity.
             Err(DecryptError::SignedData) if depth == 1 => {
                 self.status.encryption = Encryption::None;
                 self.status.coverage = Coverage::Whole;
@@ -282,6 +282,14 @@ impl Walk<'_, '_> {
                 Err(_) => Some(entity(bytes)),
             };
         }
+        // An `application/pkcs7-mime` with no `smime-type` (older clients) that holds signed-data
+        // is classed as enveloped: it's the signed layer of sign-then-encrypt, read as opaque.
+        let found = match found {
+            Ok(Protection::SmimeEnveloped(c)) if holds_signed_data(&c.cms) => {
+                Ok(Protection::SmimeOpaque(c))
+            }
+            other => other,
+        };
         match found {
             Ok(inner @ Protection::SmimeEnveloped(_)) => self.open(inner, depth + 1),
             Ok(Protection::SmimeSigned(s)) if s.coverage == Coverage::Whole => {
@@ -316,6 +324,12 @@ impl Walk<'_, '_> {
 
     /// A signature inside a decrypted layer: it counts, and only a valid one over SHA-2 makes CBC
     /// content [`Integrity::SignedInside`].
+    ///
+    /// Any valid signature does, whoever signed it (the spec: "cryptographically verifies over
+    /// the whole displayed content"). EFAIL's exfiltration needs plaintext the attacker doesn't
+    /// know inside what's rendered, and a signature over every rendered byte can't be made
+    /// without knowing them. Asking for a trusted signer would add nothing: an attacker can get a
+    /// CA certificate for an address of their own and send from it.
     fn signed_inside(&mut self, judged: Judged) {
         let valid = matches!(judged.signature, Signature::Valid { .. });
         self.count(judged);
@@ -461,6 +475,14 @@ fn names(cert: &mailcrane_smime::CertInfo, from: &str) -> bool {
             .addresses
             .iter()
             .any(|a| a.trim().eq_ignore_ascii_case(from))
+}
+
+/// Whether `cms` is a ContentInfo holding signed-data.
+fn holds_signed_data(cms: &[u8]) -> bool {
+    matches!(
+        mailcrane_smime::parse_content_info(cms),
+        Ok(mailcrane_smime::CmsContent::Signed(_))
+    )
 }
 
 fn reason(e: DecryptError) -> CannotDecrypt {

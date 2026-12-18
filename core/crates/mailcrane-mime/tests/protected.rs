@@ -665,7 +665,7 @@ fn the_smime_signature_part_is_a_protocol_part() {
         .iter()
         .find(|a| a.mime_type == "application/pkcs7-signature")
         .expect("the parser lists the p7s");
-    assert_eq!(ids, [p7s.part_id.clone()]);
+    assert_eq!(ids, std::slice::from_ref(&p7s.part_id));
     assert_eq!(mailcrane_mime::protocol_parts(SMIME_SIGNED), ids);
     // Until the FFI opens it, a pkcs7-mime body stays a file (see protocol_part_ids).
     let enveloped = pkcs7_mime("application/pkcs7-mime; smime-type=enveloped-data");

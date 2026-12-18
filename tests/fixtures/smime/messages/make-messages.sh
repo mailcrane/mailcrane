@@ -99,6 +99,13 @@ perl -pe 's/^Hello from the example.org/Jello from the example.org/' signed-trus
 "$OPENSSL" cms -sign -in keys/body.html -signer keys/bob.pem -inkey keys/bob.key -md sha256 \
   -out keys/signed-inner.eml
 crlf keys/signed-inner.eml
+# The same, opaque-signed and labelled as older clients do: application/x-pkcs7-mime with no
+# smime-type, so only the CMS inside says it's signed-data.
+"$OPENSSL" cms -sign -in keys/body.html -signer keys/bob.pem -inkey keys/bob.key -md sha256 \
+  -nodetach -out keys/untyped-inner.eml
+crlf keys/untyped-inner.eml
+perl -pi -e 's/application\/pkcs7-mime; smime-type=signed-data;/application\/x-pkcs7-mime;/' \
+  keys/untyped-inner.eml
 # encrypt OUT INPUT [openssl cms args]: an application/pkcs7-mime message from bob to alice.
 encrypt() {
   local out=$1 input=$2; shift 2
@@ -120,6 +127,7 @@ encrypt enveloped-des3 keys/body.txt -des3 -recip keys/alice.pem
 encrypt enveloped-signed-inside keys/signed-inner.eml -aes256 -recip keys/alice.pem
 encrypt auth-enveloped-gcm-signed-inside keys/signed-inner.eml -aes-256-gcm -recip keys/alice.pem
 encrypt auth-enveloped-gcm keys/body.html -aes-128-gcm -recip keys/alice.pem
+encrypt enveloped-untyped-signed-inside keys/untyped-inner.eml -aes256 -recip keys/alice.pem
 # OpenPGP inside S/MIME: decrypted, then shown as it is, never opened (one scheme per message).
 encrypt enveloped-pgp-inside ../../pgp/encrypted.eml -aes256 -recip keys/alice.pem
 # Layers inside layers: three open, a fourth is over the limit (core's MAX_LAYERS).

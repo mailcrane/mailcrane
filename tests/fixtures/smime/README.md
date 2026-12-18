@@ -70,7 +70,9 @@ The PKCS #12 password is `fixture-password`, except
   - Encrypted to alice: `enveloped-cbc` (AES-256-CBC, HTML),
     `-aes128`, `-ski` (recipient by subjectKeyIdentifier), `-oaep`,
     `-oaep-sha256`, `-stream` (BER), `-two-recipients`, `-signed-inside`
-    (bob's signed HTML, then encrypted), `auth-enveloped-gcm` and
+    (bob's signed HTML, then encrypted), `-untyped-signed-inside` (the same,
+    opaque-signed as `application/x-pkcs7-mime` with no `smime-type`),
+    `auth-enveloped-gcm` and
     `auth-enveloped-gcm-signed-inside` (AES-GCM), `-des3` (unsupported),
     `-ec` (to carol: key agreement, unsupported), `-for-dave`,
     `compressed` (RFC 3274, unsupported), `-pgp-inside` (an OpenPGP message

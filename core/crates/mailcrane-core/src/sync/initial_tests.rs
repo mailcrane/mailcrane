@@ -1218,9 +1218,9 @@ fn smime_fixture(name: &str) -> Vec<u8> {
     std::fs::read(&path).unwrap_or_else(|e| panic!("{path}: {e}"))
 }
 
-/// S/MIME enveloped-data and authEnveloped-data (#667) are encrypted like OpenPGP: no snippet, no
-/// search text, and a draft or reply never reads them as plain. Signed S/MIME keeps both, as
-/// signed OpenPGP does.
+/// S/MIME enveloped-data and authEnveloped-data (#667) are encrypted like OpenPGP: no snippet and
+/// no search text. Signed S/MIME keeps both, as signed OpenPGP does. Drafts and replies, which
+/// decrypt only OpenPGP, keep their OpenPGP-only test, so an S/MIME draft is never `Locked`.
 #[test]
 fn smime_encrypted_mail_gives_no_snippet_or_search_text_and_signed_mail_keeps_it() {
     for name in [
@@ -1231,6 +1231,7 @@ fn smime_encrypted_mail_gives_no_snippet_or_search_text_and_signed_mail_keeps_it
     ] {
         let raw = smime_fixture(name);
         assert!(super::is_encrypted(&raw), "{name}: encrypted");
+        assert!(!super::is_pgp_encrypted(&raw), "{name}: not OpenPGP");
         let parsed = super::parse_body(MessageId(1), &raw);
         assert_eq!(parsed.snippet, "", "{name}: no snippet");
         assert_eq!(parsed.body_text, "", "{name}: no search text");
@@ -1239,6 +1240,8 @@ fn smime_encrypted_mail_gives_no_snippet_or_search_text_and_signed_mail_keeps_it
         let raw = smime_fixture(name);
         assert!(!super::is_encrypted(&raw), "{name}: only signed");
     }
+    let pgp = pgp_fixture("encrypted.eml");
+    assert!(super::is_encrypted(&pgp) && super::is_pgp_encrypted(&pgp));
     let signed = super::parse_body(MessageId(1), &smime_fixture("signed-trusted.eml"));
     assert!(
         signed.body_text.contains("Hello from the example.org"),

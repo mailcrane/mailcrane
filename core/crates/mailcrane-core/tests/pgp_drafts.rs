@@ -356,6 +356,25 @@ async fn an_encrypted_draft_from_the_server_opens_decrypted() {
     assert_eq!(draft.fields.attachments[0].filename, "plan.txt");
 }
 
+/// An S/MIME-encrypted copy in the Drafts folder (another client's, #667) is not an OpenPGP one:
+/// drafts decrypt only OpenPGP, so it opens as it did before S/MIME reading, with its
+/// `smime.p7m` attached, never as `Locked` with an unlock that could never open it.
+#[tokio::test]
+async fn an_smime_encrypted_draft_from_the_server_opens_with_its_p7m_attached() {
+    let w = world(true).await;
+    let path = format!(
+        "{}/../../../tests/fixtures/smime/messages/enveloped-cbc.eml",
+        env!("CARGO_MANIFEST_DIR")
+    );
+    let raw = std::fs::read(&path).unwrap_or_else(|e| panic!("{path}: {e}"));
+    let message = w.stored(w.folder(Some(FolderRole::Drafts)), 8, &raw);
+    let id = open_draft(&w.store, message, NOW).expect("opens");
+    let draft = w.store.get_draft(id).expect("read").expect("draft");
+    assert!(!draft.fields.security.encrypt);
+    assert_eq!(draft.fields.attachments.len(), 1);
+    assert_eq!(draft.fields.attachments[0].filename, "smime.p7m");
+}
+
 /// A changed copy another device left (encrypted, with our Message-ID) can't be read by a
 /// background sync: it stays on the server for the user to open, rather than being imported as
 /// an empty draft.

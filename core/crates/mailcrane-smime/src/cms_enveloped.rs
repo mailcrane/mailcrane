@@ -455,7 +455,7 @@ fn decrypt_content(envelope: &Envelope, key: &[u8]) -> Result<Zeroizing<Vec<u8>>
     let mut buffer = Zeroizing::new(envelope.ciphertext.clone());
     match &envelope.cipher {
         Cipher::Cbc { key_len, iv } => {
-            if buffer.is_empty() || buffer.len() % AES_BLOCK != 0 {
+            if buffer.is_empty() || !buffer.len().is_multiple_of(AES_BLOCK) {
                 return Err(());
             }
             let plain_len = match key_len {

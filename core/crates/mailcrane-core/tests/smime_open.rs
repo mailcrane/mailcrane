@@ -3,6 +3,8 @@
 //! `tests/fixtures/smime/messages/`, made by `openssl cms`; what each must open as comes from the
 //! spec's table and OpenSSL's own verdicts (the `.expected` files), not from this code.
 
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+
 use base64::Engine as _;
 use mailcrane_core::pgp::{
     self, Binding, CannotDecrypt, ContentKind, Coverage, Encryption, Integrity, Opened, Scheme,
@@ -383,6 +385,25 @@ fn every_encrypted_fixture_opens_as_the_status_table_says() {
 }
 
 #[test]
+fn an_untyped_opaque_signature_inside_is_read_as_signed() {
+    // Older clients label the signed layer application/x-pkcs7-mime with no smime-type: only the
+    // CMS says it's signed-data. Its signature still counts, and what it signed is shown.
+    let alice = setup("alice");
+    let name = "enveloped-untyped-signed-inside";
+    let opened = alice.open(name, "bob@example.org");
+    let row = Row {
+        encryption: Encryption::Decrypted,
+        signature: valid("bob", Binding::OnFileForSender),
+        integrity: Some(Integrity::SignedInside),
+        coverage: Coverage::Whole,
+        chain: Some(ChainStatus::Trusted),
+    };
+    check(name, &opened, &row);
+    let content = opened.content.unwrap();
+    assert!(String::from_utf8_lossy(&content.bytes).contains("<b>from</b>"));
+}
+
+#[test]
 fn an_ec_recipient_is_unsupported_for_its_own_key() {
     // carol's own key is P-256: key agreement, which this release doesn't decrypt.
     let carol = setup("carol");
@@ -544,7 +565,7 @@ fn a_peer_certificate_is_stored_only_from_a_valid_trusted_signature_naming_the_s
     }
     alice.open("enveloped-signed-inside", "bob@example.org");
     let bob = fingerprint("bob.der");
-    assert_eq!(alice.peers(), [bob.clone()]);
+    assert_eq!(alice.peers(), std::slice::from_ref(&bob));
     // Again, and from the detached and the GCM message: still one row.
     alice.open("signed-trusted", "bob@example.org");
     alice.open("auth-enveloped-gcm-signed-inside", "bob@example.org");
@@ -622,7 +643,7 @@ fn open_protected_takes_the_keys_it_is_given() {
         "alice",
         contents.key.algorithm(),
         contents.key.pkcs8_der(),
-        &[contents.leaf.der.clone()],
+        std::slice::from_ref(&contents.leaf.der),
     )
     .unwrap();
     let own = [mailcrane_smime::OwnKey {

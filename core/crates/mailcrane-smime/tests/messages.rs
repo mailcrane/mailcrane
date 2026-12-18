@@ -245,7 +245,7 @@ fn import(store: &TestKeyOps, alias: &str, file: &str) {
             alias,
             contents.key.algorithm(),
             contents.key.pkcs8_der(),
-            &[contents.leaf.der.clone()],
+            std::slice::from_ref(&contents.leaf.der),
         )
         .unwrap();
 }
