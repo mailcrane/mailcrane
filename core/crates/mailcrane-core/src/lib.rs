@@ -26,7 +26,6 @@ pub mod outbox;
 pub mod pgp;
 pub mod phishing;
 pub mod rules;
-pub mod sasl;
 pub mod search;
 pub mod secret_at_rest;
 pub mod secrets;
