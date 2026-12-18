@@ -1479,6 +1479,118 @@ try {
     Check (Test-EmuHasStatus $fakeEmu) 'an emu.ps1 whose verbs include status is detected'
 } finally { Remove-Item -Force -LiteralPath $fakeEmu -ErrorAction SilentlyContinue }
 
+# #1464: MAIN PUSH FAILED and SEAT-BLOCKED.
+$mpFail = @{ databaseId = 21; status = 'completed'; conclusion = 'cancelled'; url = 'https://github.com/o/n/actions/runs/21'; createdAt = '2026-12-12T10:00:00Z'; headSha = '0123456789abcdef0123456789abcdef01234567' }
+$mpOk = @{ databaseId = 20; status = 'completed'; conclusion = 'success'; url = 'https://github.com/o/n/actions/runs/20'; createdAt = '2026-12-12T09:00:00Z'; headSha = 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa' }
+$mp = @(Get-MainPushRows @($mpOk, $mpFail) @('changes'))
+Check ($mp.Count -eq 1 -and $mp[0].Flag -eq 'MAIN PUSH FAILED' -and $mp[0].Detail -match '0123456' -and $mp[0].Detail -match 'runs/21' -and $mp[0].Detail -match 'cancelled' -and $mp[0].Detail -match 'failing job: changes') "MAIN PUSH FAILED names the sha, the run and the failed job (got $($mp.Detail))"
+foreach ($c in 'failure', 'timed_out') {
+    $one = @(Get-MainPushRows @(@{ databaseId = 22; status = 'completed'; conclusion = $c; url = 'u'; createdAt = '2026-12-12T10:00:00Z'; headSha = 'bbbbbbbbbbbb' }) @('rust'))
+    Check ($one.Count -eq 1) "MAIN PUSH FAILED fires for a $c run"
+}
+Check (@(Get-MainPushRows @($mpFail, @{ databaseId = 23; status = 'completed'; conclusion = 'success'; url = 'u'; createdAt = '2026-12-12T11:00:00Z'; headSha = 'c' }) @()).Count -eq 0) 'MAIN PUSH FAILED is absent when the newest completed push run succeeded'
+Check (@(Get-MainPushRows @(@{ databaseId = 24; status = 'in_progress'; conclusion = ''; url = 'u'; createdAt = '2026-12-12T11:00:00Z'; headSha = 'c' }, $mpOk) @()).Count -eq 0) 'MAIN PUSH FAILED judges the newest completed run, not one still running'
+Check (@(Get-MainPushRows @() @()).Count -eq 0) 'MAIN PUSH FAILED is absent with no push runs'
+$mu = @(Get-MainPushRows $null $null)
+Check ($mu.Count -eq 1 -and $mu[0].Detail -match '^unknown') 'MAIN PUSH FAILED is an unknown row when gh failed'
+$mj = @(Get-MainPushRows @($mpFail) $null)
+Check ($mj.Count -eq 1 -and $mj[0].Detail -match 'failing job unknown') 'MAIN PUSH FAILED still shows when only the job read failed'
+$mh = @(Get-MainPushRows @($mpFail) @('a|b @x'))
+Check ($mh[0].Detail -notmatch '[|@]') 'MAIN PUSH FAILED makes a job name safe for the table'
+
+# SEAT-BLOCKED: the decision.
+$sbTasks = @([pscustomobject]@{ Seat = 'dev1'; Item = '#950' })
+function New-SeatLog($Min, $Tool = 'Bash') { @{ dev1 = [pscustomobject]@{ Found = $true; Modified = $aNow.AddMinutes(-$Min); Pending = $Tool; Unreadable = $false } } }
+$sb = @(Get-SeatBlockedRows $sbTasks (New-SeatLog 21) $aNow)
+Check ($sb.Count -eq 1 -and $sb[0].Flag -eq 'SEAT-BLOCKED' -and $sb[0].Ref -eq 'mailbot.dev1' -and $sb[0].Detail -match 'Bash' -and $sb[0].Detail -match '21 min' -and $sb[0].Detail -match '#950') "SEAT-BLOCKED names the seat, the tool, the age and the task (got $($sb.Detail))"
+Check (@(Get-SeatBlockedRows $sbTasks (New-SeatLog 20) $aNow).Count -eq 0) 'SEAT-BLOCKED is absent at exactly 20 minutes'
+Check (@(Get-SeatBlockedRows $sbTasks (New-SeatLog 300 '') $aNow).Count -eq 0) 'SEAT-BLOCKED is absent when the last line is not a pending tool call'
+Check (@(Get-SeatBlockedRows $sbTasks (New-SeatLog 300 'Agent') $aNow).Count -eq 0)
+Check (@(Get-SeatBlockedRows $sbTasks (New-SeatLog 300 'Agent,Task') $aNow).Count -eq 0) 'SEAT-BLOCKED leaves out a batch of only Agent and Task calls'
+$sbb = @(Get-SeatBlockedRows $sbTasks (New-SeatLog 300 'Bash,Agent') $aNow)
+Check ($sbb.Count -eq 1 -and $sbb[0].Detail -match 'Bash call') 'SEAT-BLOCKED counts a Bash call waiting beside an Agent call in one batch' 'SEAT-BLOCKED leaves out a pending Agent call (a sub-agent is running)'
+Check (@(Get-SeatBlockedRows $sbTasks (New-SeatLog -30) $aNow).Count -eq 0) 'SEAT-BLOCKED is absent for a log dated in the future (clock skew)'
+Check (@(Get-SeatBlockedRows @() (New-SeatLog 300) $aNow).Count -eq 0) 'SEAT-BLOCKED is absent for a seat with no in-progress task'
+$su = @(Get-SeatBlockedRows $sbTasks @{} $aNow)
+Check ($su.Count -eq 1 -and $su[0].Detail -match '^unknown: no readable session log for dev1') 'SEAT-BLOCKED says so when the log is not found, and does not guess'
+$sx = @(Get-SeatBlockedRows $sbTasks @{ dev1 = [pscustomobject]@{ Found = $true; Modified = $aNow.AddMinutes(-90); Pending = ''; Unreadable = $true } } $aNow)
+Check ($sx.Count -eq 1 -and $sx[0].Detail -match '^unknown') 'SEAT-BLOCKED says unknown for a log whose end is unreadable'
+
+# The board: only running seats with an item In progress (qa: also QA).
+function New-BoardItem($N, $Seat, $Status) { @{ content = @{ number = $N; state = 'OPEN' }; fieldValues = @{ nodes = @(@{ field = @{ name = 'Seat' }; name = $Seat }, @{ field = @{ name = 'Status' }; name = $Status }) } } }
+$sbData = @{ data = @{ organization = @{ projectV2 = @{ items = @{ nodes = @(
+                        (New-BoardItem 950 'dev1' 'In progress'), (New-BoardItem 951 'dev1' 'In progress'), (New-BoardItem 952 'review' 'In review'),
+                        (New-BoardItem 953 'qa' 'QA'), (New-BoardItem 954 'lead' 'In progress'), (New-BoardItem 955 'dev2' 'In progress')) } } } } }
+$bt = @(Get-InProgressSeatTasks ([pscustomobject]$sbData | ConvertTo-Json -Depth 12 | ConvertFrom-Json) @('dev1', 'review', 'qa'))
+Check (($bt | ForEach-Object { "$($_.Seat) $($_.Item)" }) -join ';' -eq 'dev1 #950 (+1 more);qa #953') "in-progress tasks: running seats only, In progress (qa: QA too), not In review (got $(($bt | ForEach-Object { "$($_.Seat) $($_.Item)" }) -join ';'))"
+
+# Reading a real-shaped transcript: the end is bookkeeping, the last conversation line decides, the tail only is read.
+$slDir = Join-Path ([IO.Path]::GetTempPath()) "seat-log-$PID"
+$slProj = Join-Path $slDir 'C--x-mailcrane--worktrees-dev1'
+New-Item -ItemType Directory -Force $slProj | Out-Null
+try {
+    $title = '{"type":"custom-title","customTitle":"mailbot.dev1","sessionId":"s"}'
+    $toolUse = '{"type":"assistant","message":{"content":[{"type":"text","text":"x"},{"type":"tool_use","id":"t1","name":"Bash","input":{"command":"ls"}}]}}'
+    $result = '{"type":"user","message":{"content":[{"type":"tool_result","tool_use_id":"t1","content":"ok"}]}}'
+    $side = '{"type":"assistant","isSidechain":true,"message":{"content":[{"type":"tool_use","id":"t9","name":"Read","input":{}}]}}'
+    $book = '{"type":"last-prompt","leafUuid":"u","sessionId":"s"}'
+    $filler = '{"type":"user","message":{"content":"' + ('z' * 1000) + '"}}'
+    $f1 = Join-Path $slProj 'a.jsonl'
+    # Pending: a huge head (over the tail window) and a result-less tool call, then bookkeeping and a sub-agent line.
+    Set-Content -LiteralPath $f1 -Encoding utf8 -Value (@($title) + @(1..700 | ForEach-Object { $filler }) + @($result, $toolUse, $side, $book, $title))
+    (Get-Item $f1).LastWriteTimeUtc = $aNow.AddMinutes(-45)
+    $st = Read-SeatLogState $slDir 'dev1'
+    Check ($st.Found -and $st.Pending -eq 'Bash' -and [Math]::Abs(($st.Modified - $aNow.AddMinutes(-45)).TotalSeconds) -lt 2) "Read-SeatLogState finds the pending Bash call behind bookkeeping and a sidechain line (got $($st | ConvertTo-Json -Compress))"
+    Set-Content -LiteralPath $f1 -Encoding utf8 -Value @($title, $toolUse, $result, $book)
+    Check ((Read-SeatLogState $slDir 'dev1').Pending -eq '') 'Read-SeatLogState: a tool call followed by its result is not pending'
+    # Keys differing only in case parse (the 5.1 ConvertFrom-Json throws): the result line decides, so nothing is pending.
+    Set-Content -LiteralPath $f1 -Encoding utf8 -Value @($title, $toolUse, '{"type":"user","message":{"content":[{"Id":1,"id":2}]}}', $book)
+    Check ((Read-SeatLogState $slDir 'dev1').Pending -eq '') 'Read-SeatLogState reads a result line with keys that differ only in case'
+    # A nested "type":"user" inside a progress record is not a conversation line.
+    Set-Content -LiteralPath $f1 -Encoding utf8 -Value @($title, $toolUse, '{"type":"progress","data":{"message":{"type":"user"}}}', $book)
+    $pg = Read-SeatLogState $slDir 'dev1'
+    Check ($pg.Pending -eq 'Bash' -and -not $pg.Unreadable) "Read-SeatLogState skips a progress record that holds a nested type (got $($pg | ConvertTo-Json -Compress))"
+    # A parallel batch: one assistant record per call, the results after the last. An earlier call still waits.
+    $agentUse = '{"type":"assistant","message":{"content":[{"type":"tool_use","id":"t2","name":"Agent","input":{}}]}}'
+    Set-Content -LiteralPath $f1 -Encoding utf8 -Value @($title, $result, $toolUse, $agentUse, $book)
+    Check (((Read-SeatLogState $slDir 'dev1').Pending -split ',' | Sort-Object) -join ',' -eq 'Agent,Bash') 'Read-SeatLogState collects every call of a parallel batch back to the last result'
+    # An unreadable newest log must not send the read to an older, possibly dead, log of the same seat (review of 23b03fb).
+    Set-Content -LiteralPath $f1 -Encoding utf8 -Value @($title, $toolUse)
+    (Get-Item $f1).LastWriteTimeUtc = $aNow.AddMinutes(-300)
+    $f3 = Join-Path $slProj 'c.jsonl'
+    Set-Content -LiteralPath $f3 -Encoding utf8 -Value @($title, $result)
+    $lock = [IO.File]::Open($f3, 'Open', 'ReadWrite', 'None')
+    try { $locked = Read-SeatLogState $slDir 'dev1' } finally { $lock.Dispose() }
+    Check ($locked.Found -and $locked.Unreadable -and $locked.Pending -eq '') "Read-SeatLogState: a newest log that can't be opened is unknown, not the older log's pending call (got $($locked | ConvertTo-Json -Compress))"
+    Remove-Item -LiteralPath $f3 -Force
+    (Get-Item $f1).LastWriteTimeUtc = $aNow
+    Set-Content -LiteralPath $f1 -Encoding utf8 -Value @($title, $book)
+    # A newer log of another seat is not this seat's; the newest of two for one seat wins.
+    $f2 = Join-Path $slProj 'b.jsonl'
+    Set-Content -LiteralPath $f2 -Encoding utf8 -Value @('{"type":"custom-title","customTitle":"mailbot.qa"}', $toolUse)
+    Check ((Read-SeatLogState $slDir 'dev1').Pending -eq '') 'Read-SeatLogState matches the seat by its title, not by the newest file'
+    Check (-not (Read-SeatLogState $slDir 'review').Found) 'Read-SeatLogState says not found for a seat with no log'
+    Check (-not (Read-SeatLogState (Join-Path $slDir 'nope') 'dev1').Found) 'Read-SeatLogState says not found for a missing root'
+    Set-Content -LiteralPath $f1 -Encoding utf8 -Value @($title, $toolUse, '{"type":"user","message":{"content":[')
+    Check ((Read-SeatLogState $slDir 'dev1').Unreadable) 'Read-SeatLogState: an unparsable newest line is unreadable, not an older pending call'
+    Set-Content -LiteralPath $f1 -Encoding utf8 -Value @($title, $book)
+    Check ((Read-SeatLogState $slDir 'dev1').Unreadable) 'Read-SeatLogState says unreadable when the tail holds no conversation line'
+} finally { Remove-Item -Recurse -Force -LiteralPath $slDir -ErrorAction SilentlyContinue }
+
+# End to end: both rows print, are counted, and fail the sweep.
+$mbDir = Join-Path ([IO.Path]::GetTempPath()) "pr-sweep-1464-$PID"
+New-Item -ItemType Directory -Force $mbDir | Out-Null
+try {
+    $mbFix = Join-Path $mbDir 'prs.json'
+    @{ data = @{ repository = @{ pullRequests = @{ nodes = @() } } }
+        alertInputs = @{ nightlyRuns = @(); openIssues = @(); mainPushRuns = @($mpFail); mainPushFailedJobs = @('changes'); tunnel = @{ down = $false }
+            seatTasks = @(@{ seat = 'dev1'; item = '#950' }); seatLogs = @(@{ seat = 'dev1'; found = $true; modified = '2026-12-12T11:00:00Z'; pendingTool = 'Bash' }) } } |
+        ConvertTo-Json -Depth 10 | Set-Content -LiteralPath $mbFix -Encoding utf8
+    $mbOut = (& powershell.exe -NoProfile -ExecutionPolicy Bypass -File (Join-Path $PSScriptRoot 'pr-sweep.ps1') -Json $mbFix -Now '2026-12-12T12:00:00Z' -NoBoard -NoBus -NoHeavy -NoMemory 2>&1 | ForEach-Object { "$_" }) -join "`n"
+    Check ($mbOut -match 'SEAT-BLOCKED' -and $mbOut -match 'MAIN PUSH FAILED' -and $mbOut -match '2 alert\(s\)') "the sweep prints SEAT-BLOCKED and MAIN PUSH FAILED and counts them: $mbOut"
+    Check ($LASTEXITCODE -eq 1) 'these rows fail the sweep'
+} finally { Remove-Item -Recurse -Force -LiteralPath $mbDir -ErrorAction SilentlyContinue }
+
 # The alert reads: no variable named like a parameter (PowerShell names ignore case: $since is -Since), and each
 # read in its own try, so one failing never clears another's result (#2061 review).
 $sweepText = Get-Content -Raw -LiteralPath (Join-Path $PSScriptRoot 'pr-sweep.ps1')
