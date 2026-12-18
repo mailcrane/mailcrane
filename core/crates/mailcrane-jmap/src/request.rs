@@ -255,11 +255,13 @@ mod tests {
         }
     }
 
-    /// `items` joined into one JSON array of about `len` bytes.
+    /// `items` joined into one JSON array of at most `len` bytes (and within
+    /// `item.len()` of it): each pass leaves room for the item and comma it
+    /// pushes plus the final item and `]`.
     fn array_of(item: &str, len: usize) -> Vec<u8> {
         let mut out = Vec::with_capacity(len);
         out.push(b'[');
-        while out.len() + item.len() + 2 < len {
+        while out.len() + 2 * item.len() + 2 <= len {
             out.extend_from_slice(item.as_bytes());
             out.push(b',');
         }
