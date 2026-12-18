@@ -993,6 +993,22 @@ impl Store {
         Ok(())
     }
 
+    /// Records where a draft whose copy's UID is unknown has that copy
+    /// (#2484, #2514 review): `Some(folder)` when a floor is its record,
+    /// `None` when nothing records it, so the draft counts as never
+    /// uploaded. A draft whose copy's UID is known is left as it is.
+    pub fn draft_copy_uid_unknown(
+        &self,
+        id: DraftId,
+        folder: Option<FolderId>,
+    ) -> Result<(), StoreError> {
+        self.conn.execute(
+            "UPDATE drafts SET server_folder_id = ?2 WHERE id = ?1 AND server_uid IS NULL",
+            params![id.0, folder.map(|f| f.0)],
+        )?;
+        Ok(())
+    }
+
     /// [`Store::draft_uploaded`] for an upload that left copies the server
     /// wouldn't send (#2476 review): in the same transaction, the draft's
     /// floor goes to [`Store::draft_upload_leftovers`] first, as a deleted

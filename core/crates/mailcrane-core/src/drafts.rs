@@ -667,6 +667,13 @@ async fn remove_leftovers(
                     }),
                 )
                 .map_err(store_error)?;
+            // Its copy's UID unknown (the send took no record of it): the
+            // floor is now that copy's record, so another client's copy
+            // with this Message-ID is kept as a conflict, not deleted with
+            // the stale ones (#2514 review). A known UID stays.
+            store
+                .draft_copy_uid_unknown(draft.id, Some(folder))
+                .map_err(store_error)?;
         } else if !void {
             match remove_copies(session, leftover, &kept).await {
                 Ok(true) => {}
@@ -971,6 +978,20 @@ async fn upload_one(
     // Where this draft's unfinished uploads began (#2205), void once the
     // folder is renumbered or the server names no UIDVALIDITY.
     let recorded = store.draft_upload_floor(draft.id).map_err(store_error)?;
+    // A copy whose UID is unknown with no floor recording it (a row from
+    // before #2484, or an upload that found no UIDVALIDITY or UIDNEXT): no
+    // copy can be told to be that one, so the draft is recorded as never
+    // uploaded before anything else is written. A floor an interrupted
+    // APPEND leaves later then doesn't pass for that copy's record, and its
+    // old copy goes as before rather than come back as a conflict (#2514
+    // review).
+    let mut server_folder = draft.server_folder_id;
+    if recorded.is_none() && draft.server_uid.is_none() && server_folder.is_some() {
+        store
+            .draft_copy_uid_unknown(draft.id, None)
+            .map_err(store_error)?;
+        server_folder = None;
+    }
     let floor_kept = recorded.as_ref().is_some_and(|f| f.folder == folder);
     let floor = recorded.filter(|f| {
         f.folder == folder && info.uidvalidity != 0 && f.uidvalidity == info.uidvalidity
@@ -1026,10 +1047,16 @@ async fn upload_one(
     // and any other copy is another client's. A floor voided by a
     // renumbered folder can't tell its copy from others', so none is
     // deleted: they are kept as conflicts (spec path 7). A row with no
-    // floor at all (one from before #2484, which cleared it) is handled
-    // as before, as a draft never uploaded, so its own old copy isn't
-    // brought back as a conflict.
-    let copy_unknown = draft.server_folder_id == Some(folder) && floor_kept;
+    // floor at all (one from before #2484, which cleared it) was recorded
+    // as never uploaded above, so its own old copy isn't brought back as a
+    // conflict.
+    let copy_unknown = draft.server_uid.is_none() && server_folder == Some(folder) && floor_kept;
+    // No UIDVALIDITY on this SELECT is not a renumbered folder: the copy's
+    // record is kept and the upload waits, rather than take every copy,
+    // ours too, as a conflict (#2514 review).
+    if copy_unknown && info.uidvalidity == 0 {
+        return Err(ChangeError::Refused { transient: true });
+    }
     let foreign: Vec<u32> = if draft.server_uid.is_some() || copy_unknown {
         before
             .iter()
@@ -1039,6 +1066,15 @@ async fn upload_one(
     } else {
         Vec::new()
     };
+    if copy_unknown && !foreign.is_empty() {
+        // A server that rewrites a stored draft (re-encoding, rewrapping)
+        // makes our own copy miss its hash: it is kept as a conflict, never
+        // deleted on a guess. Logged so such servers show up (#2514 review).
+        tracing::info!(
+            copies = foreign.len(),
+            "draft upload: copies with the draft's id that match none of its uploads, kept as conflicts"
+        );
+    }
     let mut kept = 0;
     for uid in &foreign {
         // Gone meanwhile, or answered without its body (#2466): the copy

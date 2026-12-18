@@ -200,3 +200,29 @@ fn removing_the_account_leaves_nothing_behind() -> R {
     assert!(store.draft_upload_leftovers(account)?.is_empty());
     Ok(())
 }
+
+/// #2514 review: a copy whose UID is unknown is recorded in a folder, or as
+/// nowhere; a draft whose copy's UID is known keeps its record.
+#[test]
+fn a_copy_with_its_uid_unknown_is_recorded_or_forgotten() -> R {
+    let (store, account, drafts) = fixture()?;
+    let id = store.create_draft(account, &fields("One"), "a@example.org", NOW)?;
+    store.draft_copy_uid_unknown(id, Some(drafts))?;
+    let draft = store.get_draft(id)?.ok_or("kept")?;
+    assert_eq!(
+        (draft.server_folder_id, draft.server_uid),
+        (Some(drafts), None)
+    );
+    store.draft_copy_uid_unknown(id, None)?;
+    let draft = store.get_draft(id)?.ok_or("kept")?;
+    assert_eq!((draft.server_folder_id, draft.server_uid), (None, None));
+
+    store.draft_uploaded(id, 1, drafts, Some(50))?;
+    store.draft_copy_uid_unknown(id, None)?;
+    let draft = store.get_draft(id)?.ok_or("kept")?;
+    assert_eq!(
+        (draft.server_folder_id, draft.server_uid),
+        (Some(drafts), Some(50))
+    );
+    Ok(())
+}
