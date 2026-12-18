@@ -493,8 +493,13 @@ async fn add_oauth_revoking(
     core::check_oauth_account(config, &token, options).await?;
     let store = Store::open(db_path).map_err(|_| AddAccountError::SaveFailed)?;
     let id = core::save_oauth_account(&store, config, provider)?;
+    // Another account at this provider may be the same user's, under an
+    // address `ensure_not_added` can't match (a dot or googlemail.com
+    // variant): revoking this sign-in's token would end its grant too
+    // (#2413 review).
+    let in_use = || stored_account_at(db_path, provider, Some(id.0));
     // Removed while the token was written (#2393), or the write failed
-    // (#2413): `attach_with` revokes it.
+    // (#2413): `attach_with` revokes it, unless the grant may be in use.
     let attached = crate::oauth::attach_with(
         secrets,
         &Store::scope_of(db_path),
@@ -502,16 +507,23 @@ async fn add_oauth_revoking(
         id.0,
         provider,
         how,
+        &in_use,
     )
     .await;
     if attached.is_err() {
         // Through the removal path, not a bare row delete (#2413): it
         // tombstones the id, deletes what the attach may have stored (a
         // keychain that wrote and then failed, or a token kept for a removal
-        // under way) and revokes it. The token a failed write dropped was
-        // already revoked by the attach. `NotFound`: another removal deleted
-        // the row and revokes what it found. Not waited for.
+        // under way) and revokes it, unless the grant may be in use (#2413
+        // review): then it is deleted here and left live. The token a
+        // failed write dropped was already handled by the attach.
+        // `NotFound`: another removal deleted the row and revokes what it
+        // found. Not waited for.
         drop(store);
+        let shared =
+            in_use() || (how.provider)(provider).is_some_and(|p| crate::oauth::sign_in_waiting(&p));
+        let quiet = Revocation::none();
+        let how = if shared { &quiet } else { how };
         match remove_account_revoking(db_path, secrets, id.0, how) {
             Ok(handle) => drop(handle),
             Err(RemoveAccountFailure::NotFound) => {}
@@ -642,9 +654,22 @@ pub(crate) async fn sign_in_again_revoking(
             .ok_or(AddAccountError::SaveFailed)?
     };
     let scope = Store::scope_of(db_path);
-    crate::oauth::attach_with(secrets, &scope, sign_in_id, account_id, &provider_id, how)
-        .await
-        .map_err(|_| AddAccountError::SaveFailed)?;
+    // While the account is still stored, its own stored token holds the same
+    // grant: a new token dropped by a failed write isn't revoked (#2425),
+    // or Google would end that one too. Only one whose account went (its
+    // removal finished meanwhile, #2393) is, when no other account may use it.
+    let in_use = || stored_account_at(db_path, &provider_id, None);
+    crate::oauth::attach_with(
+        secrets,
+        &scope,
+        sign_in_id,
+        account_id,
+        &provider_id,
+        how,
+        &in_use,
+    )
+    .await
+    .map_err(|_| AddAccountError::SaveFailed)?;
     // Removed between that check and the attach (#1416): the refresh token
     // just stored goes again, and is revoked (#2393): no removal saw it if
     // the row went some other way, and one that did revokes it twice, a
@@ -1591,6 +1616,38 @@ impl Default for Revocation {
             timeout: REVOKE_LIMIT,
         }
     }
+}
+
+impl Revocation {
+    /// Revokes nothing: no provider is known.
+    fn none() -> Self {
+        Self {
+            provider: Box::new(|_| None),
+            extra_roots: Vec::new(),
+            timeout: REVOKE_LIMIT,
+        }
+    }
+}
+
+/// Whether the database at `db_path` stores an account signing in at
+/// `provider_id`, other than `except` (#2413 review, #2425): at Google it
+/// may be the same user's, whose grant a revoke would end. Yes when it
+/// can't tell, so that nothing is revoked.
+fn stored_account_at(db_path: &str, provider_id: &str, except: Option<i64>) -> bool {
+    let Ok(store) = Store::open(db_path) else {
+        return true;
+    };
+    let Ok(accounts) = store.list_accounts() else {
+        return true;
+    };
+    accounts
+        .iter()
+        .filter(|account| Some(account.id.0) != except)
+        .any(|account| {
+            store
+                .oauth_provider(account.id)
+                .map_or(true, |stored| stored.as_deref() == Some(provider_id))
+        })
 }
 
 /// How long the revocation of a removed account's refresh token may take.

@@ -244,7 +244,12 @@ impl TokenCache {
     /// never waited for and never changing the result. No provider, or one
     /// without a revocation endpoint, revokes nothing; nor does a sign-in
     /// without a refresh token (Google may leave it out on a repeat): its
-    /// access token, never stored, lapses within the hour.
+    /// access token, never stored, lapses within the hour. Nor is it revoked
+    /// while `in_use` says another account or sign-in may use the same grant
+    /// (#2413 review, #2425): Google ends the whole grant for any of its
+    /// refresh tokens, so the revoke would sign that one out too. It is then
+    /// dropped live. `in_use` is asked only for a token to revoke, after
+    /// the cache lock is let go.
     #[allow(clippy::too_many_arguments)]
     pub async fn save_signed_in(
         &self,
@@ -256,6 +261,7 @@ impl TokenCache {
         timeout: Duration,
         provider: Option<&OAuthProvider>,
         extra_roots: &[Vec<u8>],
+        in_use: &(dyn Fn() -> bool + Sync),
     ) -> Result<AccessToken, OAuthError> {
         let key = (scope.to_owned(), account);
         let waited = timeout.saturating_mul(3);
@@ -265,6 +271,12 @@ impl TokenCache {
         let kept = self.keep(secrets, scope, account, tokens, now, false);
         if let Some(dropped) = kept.dropped {
             match provider {
+                Some(_) if in_use() => {
+                    tracing::info!(
+                        account,
+                        "dropped refresh token not revoked: grant may be in use"
+                    );
+                }
                 Some(provider) => {
                     revoke_dropped(account, provider, dropped, extra_roots, timeout);
                 }

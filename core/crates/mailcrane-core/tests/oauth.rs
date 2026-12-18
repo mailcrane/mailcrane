@@ -354,14 +354,14 @@ async fn a_sign_in_saved_after_removal_revokes_its_refresh_token() {
     without.refresh_token = None;
     assert_eq!(
         cache
-            .save_signed_in(&secrets, DB, 3, &without, 0, T, Some(&p), &roots)
+            .save_signed_in(&secrets, DB, 3, &without, 0, T, Some(&p), &roots, &|| false)
             .await,
         Err(OAuthError::ReauthRequired)
     );
     let tokens = sign_in(&server).await;
     assert_eq!(
         cache
-            .save_signed_in(&secrets, DB, 3, &tokens, 0, T, Some(&p), &roots)
+            .save_signed_in(&secrets, DB, 3, &tokens, 0, T, Some(&p), &roots, &|| false)
             .await,
         Err(OAuthError::ReauthRequired)
     );
@@ -390,7 +390,7 @@ async fn a_sign_in_saved_for_a_kept_account_revokes_nothing() {
     let cache = TokenCache::new();
     let tokens = sign_in(&server).await;
     let saved = cache
-        .save_signed_in(&secrets, DB, 4, &tokens, 0, T, Some(&p), &roots)
+        .save_signed_in(&secrets, DB, 4, &tokens, 0, T, Some(&p), &roots, &|| false)
         .await
         .expect("saved");
     assert_eq!(cache.cached(DB, 4, 60), Some(saved));
@@ -416,7 +416,7 @@ async fn a_sign_in_saved_after_an_unsettled_removal_revokes_nothing() {
     let tokens = sign_in(&server).await;
     assert_eq!(
         cache
-            .save_signed_in(&secrets, DB, 5, &tokens, 0, T, Some(&p), &roots)
+            .save_signed_in(&secrets, DB, 5, &tokens, 0, T, Some(&p), &roots, &|| false)
             .await,
         Err(OAuthError::ReauthRequired),
         "still tombstoned"
@@ -433,7 +433,7 @@ async fn a_sign_in_saved_after_an_unsettled_removal_revokes_nothing() {
     let late = sign_in(&server).await;
     assert_eq!(
         cache
-            .save_signed_in(&secrets, DB, 5, &late, 0, T, Some(&p), &roots)
+            .save_signed_in(&secrets, DB, 5, &late, 0, T, Some(&p), &roots, &|| false)
             .await,
         Err(OAuthError::ReauthRequired)
     );
@@ -1087,7 +1087,7 @@ async fn a_sign_in_saved_while_a_refusal_checks_the_stored_token_keeps_the_new_o
         tokio::spawn(async move {
             reached_rx.await.expect("re-read reached");
             let saved = cache
-                .save_signed_in(&*secrets, DB, 7, &again, 10_000, T, None, &[])
+                .save_signed_in(&*secrets, DB, 7, &again, 10_000, T, None, &[], &|| false)
                 .await;
             let _ = saved_tx.send(());
             saved
@@ -1157,7 +1157,7 @@ async fn a_sign_in_whose_write_fails_revokes_its_refresh_token() {
     let refresh = tokens.refresh_token.clone().expect("refresh token");
     assert_eq!(
         cache
-            .save_signed_in(&secrets, DB, 8, &tokens, 0, T, Some(&p), &roots)
+            .save_signed_in(&secrets, DB, 8, &tokens, 0, T, Some(&p), &roots, &|| false)
             .await,
         Err(OAuthError::StorageLocked)
     );
@@ -1252,7 +1252,7 @@ async fn a_sign_in_whose_write_fails_sends_nothing_without_an_endpoint() {
             .store(true, std::sync::atomic::Ordering::SeqCst);
         assert_eq!(
             cache
-                .save_signed_in(&secrets, DB, account, tokens, 0, T, p, &roots)
+                .save_signed_in(&secrets, DB, account, tokens, 0, T, p, &roots, &|| false)
                 .await,
             Err(OAuthError::StorageLocked)
         );

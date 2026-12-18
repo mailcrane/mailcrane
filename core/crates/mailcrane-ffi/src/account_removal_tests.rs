@@ -368,6 +368,7 @@ async fn the_log_never_holds_the_refresh_token() {
                 HANG_GUARD,
                 Some(&no_endpoint),
                 &roots,
+                &|| false,
             ));
             (removed, saved)
         })
@@ -546,7 +547,8 @@ async fn a_sign_in_attached_after_removal_stores_nothing() {
     let how = Revocation::default();
     let scope = Store::scope_of(&path);
     assert_eq!(
-        crate::oauth::attach_with(&secrets, &scope, &sign_in_id, id, "google", &how).await,
+        crate::oauth::attach_with(&secrets, &scope, &sign_in_id, id, "google", &how, &|| false)
+            .await,
         Err(crate::oauth::OAuthFailure::ReauthRequired)
     );
     assert_gone(&path, &secrets, id);
@@ -566,7 +568,8 @@ async fn a_sign_in_attached_after_removal_revokes_its_refresh_token() {
     let how = revocation(&server, true);
     let scope = Store::scope_of(&path);
     assert_eq!(
-        crate::oauth::attach_with(&secrets, &scope, &sign_in_id, id, "google", &how).await,
+        crate::oauth::attach_with(&secrets, &scope, &sign_in_id, id, "google", &how, &|| false)
+            .await,
         Err(crate::oauth::OAuthFailure::ReauthRequired)
     );
     assert_gone(&path, &secrets, id);
@@ -575,7 +578,8 @@ async fn a_sign_in_attached_after_removal_revokes_its_refresh_token() {
     assert_eq!(server.revoke_hints(), ["refresh_token"]);
     // Used up: attached again, it finds nothing, and revokes nothing more.
     assert_eq!(
-        crate::oauth::attach_with(&secrets, &scope, &sign_in_id, id, "google", &how).await,
+        crate::oauth::attach_with(&secrets, &scope, &sign_in_id, id, "google", &how, &|| false)
+            .await,
         Err(crate::oauth::OAuthFailure::NoSuchSignIn)
     );
     assert_eq!(server.revoked().len(), 1);
@@ -594,7 +598,8 @@ async fn a_sign_in_attached_after_removal_sends_nothing_without_an_endpoint() {
         remove_account_with(&path, &secrets, id).expect("removed");
         let scope = Store::scope_of(&path);
         assert_eq!(
-            crate::oauth::attach_with(&secrets, &scope, &sign_in_id, id, "google", &how).await,
+            crate::oauth::attach_with(&secrets, &scope, &sign_in_id, id, "google", &how, &|| false)
+                .await,
             Err(crate::oauth::OAuthFailure::ReauthRequired)
         );
         assert_gone(&path, &secrets, id);
@@ -1024,12 +1029,7 @@ async fn a_failed_add_never_revokes_a_grant_another_account_may_use() {
             .map(|a| a.id)
             .collect();
         assert_eq!(ids, [existing], "only the account already there");
-        assert_eq!(
-            inner.keys().len(),
-            1,
-            "only its secret: {:?}",
-            inner.keys()
-        );
+        assert_eq!(inner.keys().len(), 1, "only its secret: {:?}", inner.keys());
         settled(&server).await;
         assert_eq!(server.revoked(), Vec::<String>::new(), "nothing revoked");
         assert!(server.live_refresh_tokens().contains(&kept_refresh));
@@ -1145,6 +1145,7 @@ async fn a_sign_in_attached_to_a_kept_account_revokes_nothing() {
         id,
         "google",
         &how,
+        &|| false,
     )
     .await
     .expect("attached");
