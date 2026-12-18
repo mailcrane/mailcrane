@@ -354,4 +354,16 @@ mod tests {
             Some(format!("<ol style=\"font-family:'a;b'\">{items}</ol>"))
         );
     }
+
+    /// #2463: a `;` inside a `(` block doesn't end a declaration either, so
+    /// the block is kept whole when the letter style beside it goes.
+    #[test]
+    fn a_block_is_kept_whole() {
+        let items = "<li>x</li>".repeat(30);
+        let html = format!("<ol style=\"a:x(;);list-style-type:lower-roman\">{items}</ol>");
+        assert_eq!(
+            limit_list_markers(&html),
+            Some(format!("<ol style=\"a:x(;)\">{items}</ol>"))
+        );
+    }
 }

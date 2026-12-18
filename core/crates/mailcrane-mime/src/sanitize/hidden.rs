@@ -36,6 +36,8 @@
 //! a real preheader pairs it with `display:none`.
 
 use std::collections::HashMap;
+use std::iter::Peekable;
+use std::str::CharIndices;
 
 use super::css_number::single;
 use super::{parse_tag, split_important};
@@ -155,99 +157,229 @@ fn is_css_newline(c: char) -> bool {
     matches!(c, '\n' | '\r' | '\x0c')
 }
 
-/// The declarations of a style split on `;` outside quoted strings, in one
-/// pass (the one splitter for every style reader, #2459). A backslash escapes
-/// the next character, in a string or out of one (CR LF counts as one, so an
-/// escaped CR LF continues a string). A newline not escaped ends a string as
-/// a bad one. `None` when it holds a comment or a block, which this doesn't
-/// read (fail safe).
-pub(super) fn split_declarations(style: &str) -> Option<Declarations<'_>> {
-    if style.contains("/*") || style.contains('{') {
-        return None;
+/// How deep `(`, `[` and `{` blocks may nest before the rest of a style is
+/// read as one open declaration (fail safe), so a style of 100,000 `(` stays
+/// linear in time and memory (#2463).
+const MAX_BLOCK_DEPTH: usize = 256;
+
+/// Whether `c` is a CSS name code point (CSS Syntax 3 §4.2).
+fn is_name_code_point(c: char) -> bool {
+    c.is_ascii_alphanumeric() || matches!(c, '-' | '_') || !c.is_ascii()
+}
+
+/// The code point of an escape whose `\` and a first character that is no
+/// newline are already known (CSS Syntax 3 §4.3.7): up to six hex digits and
+/// one whitespace after them (CR LF as one), or that one character.
+fn consume_escape(chars: &mut Peekable<CharIndices<'_>>) -> char {
+    let Some((_, first)) = chars.next() else {
+        return '\u{FFFD}';
+    };
+    let Some(mut value) = first.to_digit(16) else {
+        return first;
+    };
+    for _ in 0..5 {
+        let Some(digit) = chars.peek().and_then(|&(_, h)| h.to_digit(16)) else {
+            break;
+        };
+        value = value.saturating_mul(16).saturating_add(digit);
+        chars.next();
     }
+    match chars.peek().map(|&(_, w)| w) {
+        Some(' ' | '\t' | '\n' | '\x0c') => {
+            chars.next();
+        }
+        Some('\r') => {
+            chars.next();
+            if chars.peek().is_some_and(|&(_, n)| n == '\n') {
+                chars.next();
+            }
+        }
+        _ => {}
+    }
+    char::from_u32(value)
+        .filter(|&c| c != '\0')
+        .unwrap_or('\u{FFFD}')
+}
+
+/// The name being read, to tell the url token (`url(` with no quote after
+/// it) from a function or a block: only its first three code points are
+/// kept, lower case, with whether it can be an ident at all (not after `#`
+/// or `@`, not a number's unit).
+#[derive(Default)]
+struct NameRun {
+    first: [char; 3],
+    len: usize,
+    ident: bool,
+}
+
+impl NameRun {
+    fn push(&mut self, c: char, before: Option<char>) {
+        if self.len == 0 {
+            self.ident = !matches!(before, Some('#' | '@')) && !c.is_ascii_digit();
+        }
+        if let Some(slot) = self.first.get_mut(self.len) {
+            *slot = c.to_ascii_lowercase();
+        }
+        self.len = self.len.saturating_add(1);
+    }
+
+    fn reset(&mut self) {
+        self.len = 0;
+    }
+
+    fn is_url(&self) -> bool {
+        self.ident && self.len == 3 && self.first == ['u', 'r', 'l']
+    }
+}
+
+/// The declarations of a style, split where a browser's tokeniser ends them
+/// (CSS Syntax 3 §4.3, §5.4), in one pass: the one splitter for every style
+/// reader (#2459). A `;` splits only outside strings, unquoted urls, comments
+/// and `(`, `[` or `{` blocks (#2463). A block closes only at its own closer;
+/// another closer inside it, or one with no block, does nothing. A newline not
+/// escaped ends a string as a bad one; a newline doesn't end a block. A
+/// string, url or block still open at the end leaves the last declaration
+/// open. Escapes are read as CSS reads them (hex digits and the whitespace
+/// after them included), so an escaped quote, bracket or `;` is none of them.
+/// `None` only when a slice can't be taken, which a valid `&str` never gives.
+pub(super) fn split_declarations(style: &str) -> Option<Declarations<'_>> {
     let mut all = Vec::new();
     let mut bad = Vec::new();
     let mut is_bad = false;
     let mut start = 0;
     let mut quote: Option<char> = None;
-    let mut escaped = false;
     let mut in_url = false;
+    let mut in_comment = false;
+    let mut closers: Vec<char> = Vec::new();
+    let mut too_deep = false;
+    let mut name = NameRun::default();
+    // The code point before this one, outside strings, urls and comments.
+    let mut before: Option<char> = None;
     let mut chars = style.char_indices().peekable();
     while let Some((i, c)) = chars.next() {
-        if escaped {
-            escaped = false;
-            if c == '\r' && chars.peek().is_some_and(|&(_, n)| n == '\n') {
+        if in_comment {
+            if c == '*' && chars.peek().is_some_and(|&(_, n)| n == '/') {
                 chars.next();
+                in_comment = false;
+            }
+            continue;
+        }
+        if c == '\\' {
+            let outside = quote.is_none() && !in_url;
+            match chars.peek().map(|&(_, n)| n) {
+                None => {}
+                Some(n) if is_css_newline(n) => {
+                    // In a string an escaped newline continues it; elsewhere
+                    // the `\` is no escape, and the newline is read next.
+                    if quote.is_some() {
+                        chars.next();
+                        if n == '\r' && chars.peek().is_some_and(|&(_, l)| l == '\n') {
+                            chars.next();
+                        }
+                    } else if outside {
+                        name.reset();
+                    }
+                }
+                Some(_) => {
+                    let code_point = consume_escape(&mut chars);
+                    if outside {
+                        name.push(code_point, before);
+                    }
+                }
+            }
+            if outside {
+                before = Some('\\');
             }
             continue;
         }
         if in_url {
             // An unquoted url, good or bad, runs to its `)` or the end:
-            // a quote or `;` in it is neither a string nor a split.
-            match c {
-                '\\' => escaped = true,
-                ')' => in_url = false,
-                _ => {}
+            // a quote, bracket or `;` in it is none of them.
+            if c == ')' {
+                in_url = false;
             }
             continue;
         }
-        match (c, quote) {
-            ('\\', _) => escaped = true,
-            ('(', None) if opens_unquoted_url(style, i) => in_url = true,
-            ('"' | '\'', None) => quote = Some(c),
-            (q, Some(open)) if q == open => quote = None,
-            (n, Some(_)) if is_css_newline(n) => {
+        if let Some(open) = quote {
+            if c == open {
+                quote = None;
+            } else if is_css_newline(c) {
                 quote = None;
                 is_bad = true;
             }
-            (';', None) => {
+            continue;
+        }
+        let closer = match c {
+            '(' => Some(')'),
+            '[' => Some(']'),
+            '{' => Some('}'),
+            _ => None,
+        };
+        match (c, closer) {
+            ('/', _) if chars.peek().is_some_and(|&(_, n)| n == '*') => {
+                chars.next();
+                in_comment = true;
+                name.reset();
+            }
+            ('"' | '\'', _) => {
+                quote = Some(c);
+                name.reset();
+            }
+            ('(', _) if name.is_url() && !quote_follows(style, i) => {
+                in_url = true;
+                name.reset();
+            }
+            (_, Some(closer)) => {
+                if closers.len() >= MAX_BLOCK_DEPTH {
+                    too_deep = true;
+                    break;
+                }
+                closers.push(closer);
+                name.reset();
+            }
+            (')' | ']' | '}', _) => {
+                if closers.last() == Some(&c) {
+                    closers.pop();
+                }
+                name.reset();
+            }
+            (';', _) if closers.is_empty() => {
                 all.push(style.get(start..i)?);
                 bad.push(std::mem::take(&mut is_bad));
                 start = i.saturating_add(1);
+                name.reset();
             }
-            _ => {}
+            _ if is_name_code_point(c) => name.push(c, before),
+            _ => name.reset(),
         }
+        before = Some(c);
     }
     all.push(style.get(start..)?);
     bad.push(is_bad);
     Some(Declarations {
         all,
-        open: quote.is_some() || in_url,
+        open: quote.is_some() || in_url || !closers.is_empty() || too_deep,
         bad,
     })
 }
 
-/// Whether the `(` at `i` opens an unquoted url token (CSS Syntax 3 §4.3.4,
-/// §4.3.6): it follows the name `url` (any case, not the end of a longer
-/// name) and the first character after the CSS whitespace past it is no
-/// quote. A quote in such a url makes a bad url, never a string, so a
-/// tracker size after `url(a'b)` is still read (#2459 review). An escaped
-/// letter in the name (`\75rl(`) isn't decoded here.
-fn opens_unquoted_url(style: &str, i: usize) -> bool {
-    let Some(before) = i.checked_sub(3).and_then(|s| style.get(..s)) else {
-        return false;
-    };
-    let named_url = style
-        .get(before.len()..i)
-        .is_some_and(|name| name.eq_ignore_ascii_case("url"));
-    let is_name =
-        |c: char| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '\\') || !c.is_ascii();
-    let whole_name = !before.chars().next_back().is_some_and(is_name);
+/// Whether the first code point after the CSS whitespace past the `(` at `i`
+/// is a quote: then `url(` is a function holding a string, not the url
+/// token (CSS Syntax 3 §4.3.4).
+fn quote_follows(style: &str, i: usize) -> bool {
     let first = style
         .get(i.saturating_add(1)..)
         .unwrap_or_default()
         .trim_start_matches([' ', '\t', '\n', '\r', '\x0c'])
         .chars()
         .next();
-    named_url && whole_name && !matches!(first, Some('"' | '\''))
+    matches!(first, Some('"' | '\''))
 }
 
-/// [`split_declarations`], or for a style it can't read (one with a comment
-/// or a block) a split on every `;`, the reading before #2459. For the readers
-/// that drop or size by declaration, where dropping the whole style would
-/// lose a hiding or tracker-sized declaration the old reading saw (#2459
-/// review): each piece is still checked on its own, and the CSS filter
-/// rejects a comment or a brace in a value.
+/// [`split_declarations`], or, should it ever fail to slice, a split on every
+/// `;` (the reading before #2459), for the readers that drop or size by
+/// declaration: each piece is still checked on its own. Comments and blocks
+/// are read by the splitter itself since #2463.
 pub(super) fn split_or_plain(style: &str) -> Declarations<'_> {
     split_declarations(style).unwrap_or_else(|| {
         let all: Vec<&str> = style.split(';').collect();
@@ -263,8 +395,13 @@ pub(super) fn split_or_plain(style: &str) -> Declarations<'_> {
 /// The declarations of one inline style, the winning value per property:
 /// the last one, unless an earlier one is `!important` and it isn't. One
 /// lookup per declaration, so a huge style costs linear time. `None` when
-/// the style can't be read (fail safe).
+/// the style can't be read (fail safe): one with a comment or a `{` block,
+/// whose names and values this doesn't take apart, as before #2463 (a
+/// comment inside `visibility:/**/visible` would hide the `visible`).
 fn declarations(style: &str) -> Option<HashMap<String, (String, bool)>> {
+    if style.contains("/*") || style.contains('{') {
+        return None;
+    }
     let mut out: HashMap<String, (String, bool)> = HashMap::new();
     for declaration in split_declarations(style)?.closed() {
         let Some((name, value)) = declaration.split_once(':') else {
@@ -542,6 +679,11 @@ mod tests {
         }
         // An unreadable style may unhide (fail safe).
         assert!(may_unhide("color:red/*x*/"));
+        // #2463: the splitter reads comments and `{` blocks now, but this
+        // reader still doesn't take their declarations apart.
+        assert!(may_unhide("visibility:/**/visible"));
+        assert!(may_unhide("visibility/**/:visible"));
+        assert!(may_unhide("a:{x};visibility:visible"));
         // Only CSS whitespace is trimmed: U+00A0 makes the value unknown.
         assert_eq!(hides_element("div", "display:\u{a0}none"), Hiding::No);
         assert_eq!(hides_element("div", "display:\tnone ;"), Hiding::Yes);

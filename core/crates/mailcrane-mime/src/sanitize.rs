@@ -965,8 +965,8 @@ fn filter_attribute<'a>(
 ///
 /// Split where a browser splits (#2459): never inside a quoted string, and a
 /// string left open runs to the end of the style, so its declaration goes and
-/// nothing after its quote is read as a declaration. A style with a comment or
-/// a block is split on every `;`, as before, and each piece checked on its own.
+/// nothing after its quote is read as a declaration. The same for a comment
+/// and a `(`, `[` or `{` block (#2463): an open one takes the rest of the style.
 fn filter_style(style: &str, is_img: bool) -> String {
     let split = hidden::split_or_plain(style);
     let mut out: Vec<String> = Vec::new();
@@ -1719,8 +1719,8 @@ fn size_or_visibility(attrs: &[(&str, &str)]) -> Option<TrackerKind> {
             "style" => {
                 // Split as a browser splits (#2459): a `;` inside a quoted string
                 // doesn't end a declaration, and one left open is dropped, as the
-                // CSS filter drops it. A style with a comment or a block is
-                // split on every `;`, as before (#2459 review).
+                // CSS filter drops it. Nor inside a comment or a block, and
+                // one left open takes the rest of the style (#2463).
                 let declarations = hidden::split_or_plain(&value).closed();
                 // A `min-` holds it open only when it can really be larger than a tracker
                 // (#1114: `min-width:auto` doesn't, nor a negative one, #1109 review). Read once
@@ -2190,6 +2190,126 @@ mod tests {
         }
     }
 
+    /// The number of declarations the shared splitter finds, and whether the
+    /// last one is open.
+    fn split_shape(style: &str) -> Option<(usize, bool)> {
+        hidden::split_declarations(style).map(|s| (s.all.len(), s.open))
+    }
+
+    /// #2463: an open `[` or `(` block takes the rest of the style, as a
+    /// browser reads it, so a tracker's size before it still counts and the
+    /// declarations after it are no declarations.
+    #[test]
+    fn an_open_block_takes_the_rest_of_the_style() {
+        for style in [
+            "width:1px;height:1px;border:[;min-width:50px;min-height:50px",
+            "width:1px;height:1px;border:rgb(;min-width:50px;min-height:50px",
+            "width:1px;height:1px;a:([;b:c);min-width:50px;min-height:50px",
+            "width:1px;height:1px;border:[/**/;min-width:50px;min-height:50px",
+            "width:1px;height:1px;border:{;min-width:50px;min-height:50px",
+        ] {
+            assert_eq!(filter_style(style, true), "width:1px;height:1px", "{style}");
+            let html = format!("<p>a</p><img src=\"https://example.com/p.gif\" style=\"{style}\">");
+            let out = run(&html, true);
+            assert_eq!(out.trackers_removed, 1, "{style}: {}", out.html);
+            assert!(!out.html.contains("<img"), "{style}: {}", out.html);
+        }
+    }
+
+    /// #2463: blocks split where a browser splits them.
+    #[test]
+    fn blocks_split_where_a_browser_splits() {
+        for (style, shape) in [
+            ("background:rgb(1,2,3);width:1px", (2, false)),
+            ("margin:calc(1px + [x]);height:1px", (2, false)),
+            ("font-family:\"a;b\";width:1px", (2, false)),
+            ("a:(b;c);d:e", (2, false)),
+            // A `)` in a string inside a block doesn't close it.
+            ("a:(\"x)\";width:1px", (1, true)),
+            // A closer that isn't the block's own does nothing.
+            ("a:(b];width:1px", (1, true)),
+            ("a:[b);width:1px", (1, true)),
+            // A closer with no block does nothing either.
+            ("a:b);width:1px", (2, false)),
+            ("a:b]];width:1px", (2, false)),
+            // An escaped bracket is no bracket.
+            ("a:\\(;width:1px", (2, false)),
+            ("a:\\5b;width:1px", (2, false)),
+            // A bracket in an unquoted url or a comment is no bracket.
+            ("background:url(a[b);width:1px", (2, false)),
+            ("a:b/*(*/;width:1px", (2, false)),
+            // A newline doesn't end a block.
+            ("a:(\n;width:1px", (1, true)),
+            ("border:[;width:1px !important", (1, true)),
+            ("(;a:b", (1, true)),
+            ("", (1, false)),
+            ("a:é(;b:c", (1, true)),
+            ("a:(é);b:c", (2, false)),
+        ] {
+            assert_eq!(split_shape(style), Some(shape), "{style:?}");
+        }
+    }
+
+    /// #2463: what is and isn't the url token. Only the ident `url` (its
+    /// letters may be escaped) right before `(` with no quote after opens
+    /// it; a hash, an at-keyword, a unit or a space before `(` is a block.
+    #[test]
+    fn only_the_url_ident_opens_a_url() {
+        for (style, shape) in [
+            ("a:url(x[;b:c", (1, true)),
+            ("a:URL(x[);b:c", (2, false)),
+            ("a:\\75rl(x[);b:c", (2, false)),
+            ("a:ur\\l(x[);b:c", (2, false)),
+            ("a:\\000075 rl(x[);b:c", (2, false)),
+            // A block, not a url: the `[` stays open.
+            ("a:#url(x[);b:c", (1, true)),
+            ("a:@url(x[);b:c", (1, true)),
+            ("a:1url(x[);b:c", (1, true)),
+            ("a:-url(x[);b:c", (1, true)),
+            ("a:xurl(x[);b:c", (1, true)),
+            ("a:url (x[);b:c", (1, true)),
+            ("a:u/**/rl(x[);b:c", (1, true)),
+            ("a:url(\"x[\");b:c", (2, false)),
+            ("a:url( 'x[' );b:c", (2, false)),
+            // A number then a `.` then `url` is a url.
+            ("a:5.url(x[);b:c", (2, false)),
+        ] {
+            assert_eq!(split_shape(style), Some(shape), "{style:?}");
+        }
+        // A quote in an unquoted url makes a bad url, which still runs to
+        // its `)`: the image's size is read as before.
+        let html = "<p>a</p><img src=\"https://example.com/p.gif\" \
+                    style=\"background:url(a'b);width:1px;height:1px\">";
+        assert_eq!(run(html, true).trackers_removed, 1);
+    }
+
+    /// #2463: a hex escape takes one whitespace after it, a newline too, so
+    /// a string goes on past `\a` and a newline.
+    #[test]
+    fn a_hex_escape_takes_the_newline_after_it() {
+        assert_eq!(split_shape("a:'x\\a\n;b';c:d"), Some((2, false)));
+        assert_eq!(split_shape("a:'x\\a\r\n;b';c:d"), Some((2, false)));
+        assert_eq!(split_shape("a:'x\\g\n;b';c:d"), Some((2, true)));
+    }
+
+    /// #2463: a style that nests too deep is read as open from there on,
+    /// in linear time.
+    #[test]
+    fn a_deep_style_is_open_and_fast() {
+        for style in [
+            format!("width:1px;height:1px;a:{}", "(".repeat(100_000)),
+            format!("width:1px;height:1px;a:{}", "[;".repeat(100_000)),
+            format!("width:1px;height:1px;a:{}", "{(;".repeat(100_000)),
+        ] {
+            let started = std::time::Instant::now();
+            let split = hidden::split_declarations(&style).expect("splits");
+            assert!(split.open);
+            assert_eq!(split.closed(), vec!["width:1px", "height:1px"]);
+            assert_eq!(filter_style(&style, true), "width:1px;height:1px");
+            assert!(started.elapsed() < std::time::Duration::from_secs(1));
+        }
+    }
+
     /// #2459 review: the hidden check reads the declarations a browser
     /// applies. An open string after `display:none` takes only its own
     /// declaration, so the element is still hidden and its remote image goes.
@@ -2272,68 +2392,263 @@ mod tests {
         assert_eq!(run(&html, true).trackers_removed, 50);
     }
 
-    proptest! {
-        /// #2459: the shared splitter agrees with a small independent CSS
-        /// tokeniser over quotes, `;`, `:`, `\` and letters.
-        #[test]
-        fn the_splitter_matches_a_css_tokeniser(style in "[\"';:\\\\ab\n\r\x0c]{0,40}") {
-            let mut want: Vec<String> = Vec::new();
-            let mut want_bad: Vec<bool> = Vec::new();
-            let mut last = String::new();
-            let mut is_bad = false;
-            let mut chars = style.chars().peekable();
-            let mut open = false;
-            // An escape takes the next character, and CR LF as one.
-            let escape = |chars: &mut std::iter::Peekable<std::str::Chars<'_>>, last: &mut String| {
-                if let Some(e) = chars.next() {
-                    last.push(e);
-                    if e == '\r' && chars.peek() == Some(&'\n') {
-                        chars.next();
-                        last.push('\n');
-                    }
-                }
-            };
-            while let Some(c) = chars.next() {
-                match c {
-                    ';' => {
-                        want.push(std::mem::take(&mut last));
-                        want_bad.push(std::mem::take(&mut is_bad));
-                    }
-                    '\\' => {
-                        last.push(c);
-                        escape(&mut chars, &mut last);
-                    }
-                    '\'' | '"' => {
-                        // A string token, to its matching quote, a newline
-                        // (a bad string) or the end.
-                        last.push(c);
-                        open = true;
-                        while let Some(n) = chars.next() {
-                            last.push(n);
-                            if n == '\\' {
-                                escape(&mut chars, &mut last);
-                            } else if n == c {
-                                open = false;
-                                break;
-                            } else if matches!(n, '\n' | '\r' | '\x0c') {
-                                open = false;
-                                is_bad = true;
-                                break;
-                            }
-                        }
-                        if open {
-                            break;
-                        }
-                    }
-                    _ => last.push(c),
-                }
+    /// One token of a style, as the reference tokeniser reads it: only what
+    /// splitting needs.
+    enum RefToken {
+        Semicolon,
+        Open(char),
+        Close(char),
+        BadString,
+        Other,
+    }
+
+    fn ref_at(cs: &[(usize, char)], k: usize) -> Option<char> {
+        cs.get(k).map(|&(_, c)| c)
+    }
+
+    /// CSS Syntax 3 §4.2: a newline (CR and FF too, before preprocessing).
+    fn ref_newline(c: Option<char>) -> bool {
+        matches!(c, Some('\n' | '\r' | '\x0c'))
+    }
+
+    fn ref_whitespace(c: Option<char>) -> bool {
+        matches!(c, Some(' ' | '\t')) || ref_newline(c)
+    }
+
+    /// §4.3.8: a `\` and a code point after it that is no newline.
+    fn ref_valid_escape(cs: &[(usize, char)], k: usize) -> bool {
+        ref_at(cs, k) == Some('\\')
+            && ref_at(cs, k + 1).is_some()
+            && !ref_newline(ref_at(cs, k + 1))
+    }
+
+    /// §4.3.7, from the code point after the `\`: the code point it stands
+    /// for and the index after the escape.
+    fn ref_escape(cs: &[(usize, char)], k: usize) -> (char, usize) {
+        let digit = |k: usize| ref_at(cs, k).and_then(|c| c.to_digit(16));
+        let Some(first) = digit(k) else {
+            return (ref_at(cs, k).unwrap_or('\u{FFFD}'), k + 1);
+        };
+        let mut value = first;
+        let mut k = k + 1;
+        let mut digits = 1;
+        while digits < 6 {
+            let Some(d) = digit(k) else { break };
+            value = value * 16 + d;
+            k += 1;
+            digits += 1;
+        }
+        let k = if ref_at(cs, k) == Some('\r') && ref_at(cs, k + 1) == Some('\n') {
+            k + 2
+        } else if ref_whitespace(ref_at(cs, k)) {
+            k + 1
+        } else {
+            k
+        };
+        let c = char::from_u32(value)
+            .filter(|&c| c != '\0')
+            .unwrap_or('\u{FFFD}');
+        (c, k)
+    }
+
+    /// §4.3.14: the rest of a bad url, to its `)` or the end. The index
+    /// after it, and whether the end came first.
+    fn ref_bad_url(cs: &[(usize, char)], mut k: usize) -> (usize, bool) {
+        loop {
+            match ref_at(cs, k) {
+                Some(')') => return (k + 1, false),
+                None => return (k, true),
+                _ if ref_valid_escape(cs, k) => k = ref_escape(cs, k + 1).1,
+                _ => k += 1,
             }
-            want.push(last);
-            want_bad.push(is_bad);
+        }
+    }
+
+    /// §4.3.6, from after `url(` and its whitespace: the index after the url
+    /// token, and whether the end came first.
+    fn ref_url(cs: &[(usize, char)], mut k: usize) -> (usize, bool) {
+        let non_printable =
+            |c: char| matches!(c, '\0'..='\x08' | '\x0b' | '\x0e'..='\x1f' | '\x7f');
+        loop {
+            match ref_at(cs, k) {
+                Some(')') => return (k + 1, false),
+                None => return (k, true),
+                w if ref_whitespace(w) => {
+                    while ref_whitespace(ref_at(cs, k)) {
+                        k += 1;
+                    }
+                    return match ref_at(cs, k) {
+                        Some(')') => (k + 1, false),
+                        None => (k, true),
+                        _ => ref_bad_url(cs, k),
+                    };
+                }
+                Some('"' | '\'' | '(') => return ref_bad_url(cs, k),
+                Some(c) if non_printable(c) => return ref_bad_url(cs, k),
+                Some('\\') if ref_valid_escape(cs, k) => k = ref_escape(cs, k + 1).1,
+                Some('\\') => return ref_bad_url(cs, k),
+                Some(_) => k += 1,
+            }
+        }
+    }
+
+    /// An independent reading of a style's declarations from the CSS Syntax 3
+    /// tokeniser (§4.3) and block rules (§5.4.7 to §5.4.9), written from the
+    /// spec, not from the splitter: the declarations split at a `;` outside
+    /// every block, whether a string, url or block is open at the end, and
+    /// which declarations hold a bad string.
+    fn reference_split(style: &str) -> (Vec<String>, bool, Vec<bool>) {
+        let cs: Vec<(usize, char)> = style.char_indices().collect();
+        let offset = |k: usize| cs.get(k).map_or(style.len(), |&(o, _)| o);
+        let name_start = |c: char| c.is_ascii_alphabetic() || c == '_' || !c.is_ascii();
+        let name = |c: char| name_start(c) || c.is_ascii_digit() || c == '-';
+        let mut tokens: Vec<(usize, RefToken)> = Vec::new();
+        let mut open_at_end = false;
+        let mut k = 0;
+        while let Some(c) = ref_at(&cs, k) {
+            let at = offset(k);
+            let token = if c == '/' && ref_at(&cs, k + 1) == Some('*') {
+                k += 2;
+                while ref_at(&cs, k).is_some()
+                    && !(ref_at(&cs, k) == Some('*') && ref_at(&cs, k + 1) == Some('/'))
+                {
+                    k += 1;
+                }
+                if ref_at(&cs, k).is_some() {
+                    k += 2;
+                }
+                RefToken::Other
+            } else if ref_whitespace(Some(c)) {
+                while ref_whitespace(ref_at(&cs, k)) {
+                    k += 1;
+                }
+                RefToken::Other
+            } else if c == '"' || c == '\'' {
+                k += 1;
+                loop {
+                    match ref_at(&cs, k) {
+                        None => {
+                            open_at_end = true;
+                            break RefToken::Other;
+                        }
+                        Some(q) if q == c => {
+                            k += 1;
+                            break RefToken::Other;
+                        }
+                        n if ref_newline(n) => break RefToken::BadString,
+                        Some('\\') => match ref_at(&cs, k + 1) {
+                            None => k += 1,
+                            n if ref_newline(n) => {
+                                k += 2;
+                                if n == Some('\r') && ref_at(&cs, k) == Some('\n') {
+                                    k += 1;
+                                }
+                            }
+                            Some(_) => k = ref_escape(&cs, k + 1).1,
+                        },
+                        Some(_) => k += 1,
+                    }
+                }
+            } else if c == ';' {
+                k += 1;
+                RefToken::Semicolon
+            } else if let Some(closer) = match c {
+                '(' => Some(')'),
+                '[' => Some(']'),
+                '{' => Some('}'),
+                _ => None,
+            } {
+                k += 1;
+                RefToken::Open(closer)
+            } else if matches!(c, ')' | ']' | '}') {
+                k += 1;
+                RefToken::Close(c)
+            } else if ref_valid_escape(&cs, k) || name_start(c) {
+                // §4.3.4, an ident-like token.
+                let mut ident = String::new();
+                loop {
+                    if ref_valid_escape(&cs, k) {
+                        let (code_point, end) = ref_escape(&cs, k + 1);
+                        ident.push(code_point);
+                        k = end;
+                    } else if let Some(n) = ref_at(&cs, k).filter(|&n| name(n)) {
+                        ident.push(n);
+                        k += 1;
+                    } else {
+                        break;
+                    }
+                }
+                if ident.eq_ignore_ascii_case("url") && ref_at(&cs, k) == Some('(') {
+                    k += 1;
+                    while ref_whitespace(ref_at(&cs, k)) && ref_whitespace(ref_at(&cs, k + 1)) {
+                        k += 1;
+                    }
+                    let quote = |x: Option<char>| matches!(x, Some('"' | '\''));
+                    if quote(ref_at(&cs, k))
+                        || (ref_whitespace(ref_at(&cs, k)) && quote(ref_at(&cs, k + 1)))
+                    {
+                        RefToken::Open(')')
+                    } else {
+                        while ref_whitespace(ref_at(&cs, k)) {
+                            k += 1;
+                        }
+                        let (end, at_end) = ref_url(&cs, k);
+                        k = end;
+                        open_at_end |= at_end;
+                        RefToken::Other
+                    }
+                } else if ref_at(&cs, k) == Some('(') {
+                    k += 1;
+                    RefToken::Open(')')
+                } else {
+                    RefToken::Other
+                }
+            } else {
+                k += 1;
+                RefToken::Other
+            };
+            tokens.push((at, token));
+        }
+        let mut declarations = Vec::new();
+        let mut bad = Vec::new();
+        let mut closers: Vec<char> = Vec::new();
+        let mut from = 0;
+        let mut this_bad = false;
+        for (at, token) in tokens {
+            match token {
+                RefToken::Semicolon if closers.is_empty() => {
+                    declarations.push(style.get(from..at).unwrap_or_default().to_owned());
+                    bad.push(std::mem::take(&mut this_bad));
+                    from = at + 1;
+                }
+                RefToken::Open(closer) => closers.push(closer),
+                RefToken::Close(closer) => {
+                    if closers.last() == Some(&closer) {
+                        closers.pop();
+                    }
+                }
+                RefToken::BadString => this_bad = true,
+                _ => {}
+            }
+        }
+        declarations.push(style.get(from..).unwrap_or_default().to_owned());
+        bad.push(this_bad);
+        (declarations, open_at_end || !closers.is_empty(), bad)
+    }
+
+    proptest! {
+        #![proptest_config(ProptestConfig::with_cases(2_000))]
+        /// #2459, #2463: the shared splitter agrees with an independent CSS
+        /// tokeniser over quotes, escapes, newlines, comments, blocks, the
+        /// letters of `url` and hex digits.
+        #[test]
+        fn the_splitter_matches_a_css_tokeniser(
+            style in "[\"';:\\\\abulr()\\[\\]{}/* \n\r\x0c]{0,40}"
+        ) {
             let got = hidden::split_declarations(&style).map(|s| {
                 (s.all.iter().map(|d| (*d).to_owned()).collect::<Vec<_>>(), s.open, s.bad)
             });
-            prop_assert_eq!(got, Some((want, open, want_bad)));
+            prop_assert_eq!(got, Some(reference_split(&style)));
         }
     }
 

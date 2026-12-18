@@ -2562,6 +2562,24 @@ mod tests {
         assert_eq!(visible(&[("span", "font-family:\"x;color:#fff")], "x"), "x");
     }
 
+    /// #2463: an open `[` or `(` block runs to the end too, so the `color`
+    /// after it isn't applied and the white text stays white.
+    #[test]
+    fn an_open_block_takes_the_rest_of_the_style() {
+        assert_eq!(
+            visible(&[("span", "color:#fff;border:[;color:#000")], "x"),
+            ""
+        );
+        assert_eq!(
+            visible(&[("span", "color:#fff;border:rgb(;color:#000")], "x"),
+            ""
+        );
+        assert_eq!(
+            visible(&[("span", "color:#fff;a:(b;c);color:#000")], "x"),
+            "x"
+        );
+    }
+
     /// #2401: a colour this can't turn into numbers is still a colour a
     /// browser draws. `currentcolor` as a background is the same frame's
     /// text colour (CSS Color 4 §6.4); the system colours Canvas, Field and
