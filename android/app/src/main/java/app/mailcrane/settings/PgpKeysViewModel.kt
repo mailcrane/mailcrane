@@ -23,6 +23,7 @@ import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 import javax.inject.Inject
+import kotlin.random.Random
 
 /** How many contacts' keys one page reads (the core takes 1 to 200). */
 internal const val PGP_PEER_PAGE = 100
@@ -134,9 +135,12 @@ data class PgpKeysState(
 fun PgpKeysState.myKeys(): List<PgpKeyEntry> =
     keys.orEmpty().filter { it.secret != PgpSecretState.NONE && (it.accountId == null || it.accountId == accountId) }
 
-/** The public keys the user imported (a correspondent's key from a file), for every account. */
+/**
+ * The public keys without a secret part: a correspondent's key imported from a file, or one of the user's whose secret
+ * part was removed. Like [myKeys], those made or imported for another account stay on that account's list.
+ */
 fun PgpKeysState.importedPublicKeys(): List<PgpKeyEntry> =
-    keys.orEmpty().filter { it.secret == PgpSecretState.NONE }
+    keys.orEmpty().filter { it.secret == PgpSecretState.NONE && (it.accountId == null || it.accountId == accountId) }
 
 /**
  * Creates, imports, exports and deletes OpenPGP keys, and lists the contacts' keys (#529 part a), over #2030's core
@@ -167,9 +171,15 @@ class PgpKeysViewModel
 
         private var accounts: List<AccountSummary>? = null
         private var pendingUri: Uri? = null
-        private var seq = 0L
+
+        // Random start: the screen remembers the last request it acted on across process death (rememberSaveable),
+        // and a new view model counting from 0 again could repeat that number and be skipped.
+        private var seq = Random.nextLong(0L, Long.MAX_VALUE / 2)
         private var listSeq = 0L
         private var peerSeq = 0L
+
+        /** Where the last contacts' keys load started: Try again repeats it, so a failed refresh starts over. */
+        private var peersAfter: PgpPeerKey? = null
 
         /** Whether a picked file or an export is held: for tests, which check none outlives its dialog. */
         internal val holdsSecrets: Boolean get() = pendingImport != null || pendingSave != null || waiting != null
@@ -259,6 +269,7 @@ class PgpKeysViewModel
             after: PgpPeerKey?,
         ) {
             val mine = ++peerSeq
+            peersAfter = after
             mutableState.update { it.copy(peersLoading = true) }
             viewModelScope.launch {
                 val page =
@@ -288,7 +299,7 @@ class PgpKeysViewModel
         fun retryPeers() {
             val now = mutableState.value
             val accountId = now.accountId ?: return
-            loadPeers(accountId, after = now.peers?.lastOrNull())
+            loadPeers(accountId, after = peersAfter)
         }
 
         // Create.
@@ -593,6 +604,16 @@ class PgpKeysViewModel
             mutableState.update {
                 it.copy(error = PgpError(R.string.pgp_unlock_title, R.string.pgp_unlock_unavailable))
             }
+        }
+
+        /**
+         * The phone has no app to pick or save files ([saving] for the save picker): a waiting export is dropped and
+         * zeroed, and the screen says why nothing opened.
+         */
+        fun noFileApp(saving: Boolean) {
+            if (saving) saveTo(null)
+            val title = if (saving) R.string.pgp_save_failed_title else R.string.pgp_import_failed_title
+            mutableState.update { it.copy(error = PgpError(title, R.string.pgp_no_file_app)) }
         }
 
         fun errorShown() {

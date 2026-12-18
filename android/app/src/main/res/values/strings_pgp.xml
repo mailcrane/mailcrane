@@ -69,6 +69,13 @@
     <string name="pgp_key_screen_lock">Opens with your screen lock</string>
     <string name="pgp_key_unreadable">This key couldn\'t be read</string>
     <string name="pgp_key_no_address">No address</string>
+    <!-- A key's two date lines on one line: "Created 14 Nov 2023 · Expires 2 Jan 2027". -->
+    <string name="pgp_key_dates">%1$s · %2$s</string>
+    <!-- A key's first address and how many more it has: "alice@example.org and 2 more". -->
+    <plurals name="pgp_key_title_more">
+        <item quantity="one">%1$s and %2$d more</item>
+        <item quantity="other">%1$s and %2$d more</item>
+    </plurals>
     <string name="pgp_source_mine">Created here</string>
     <string name="pgp_source_imported">Imported</string>
     <string name="pgp_source_autocrypt">From their mail (Autocrypt)</string>
@@ -76,8 +83,6 @@
     <string name="pgp_fingerprint">Fingerprint</string>
     <!-- What TalkBack reads for a fingerprint: %1$s is its groups, read one at a time. -->
     <string name="pgp_fingerprint_label_spoken">Fingerprint: %1$s</string>
-    <string name="pgp_show_details">Show details</string>
-    <string name="pgp_hide_details">Hide details</string>
     <string name="pgp_save_public">Save public key</string>
     <string name="pgp_share_public">Share public key</string>
     <string name="pgp_share_title">Share public key</string>
@@ -159,6 +164,7 @@
     <string name="pgp_delete_failed_title">The key wasn\'t deleted</string>
     <string name="pgp_remove_failed_title">Nothing was removed</string>
     <string name="pgp_acknowledge_failed_title">The key wasn\'t marked</string>
+    <string name="pgp_no_file_app">This phone has no app for picking or saving files.</string>
     <string name="pgp_save_failed_title">The file wasn\'t saved</string>
     <string name="pgp_save_failed">The file couldn\'t be written. Pick another place and try again.</string>
     <string name="pgp_failure_not_found">The key isn\'t there any more.</string>

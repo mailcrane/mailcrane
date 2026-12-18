@@ -1,5 +1,6 @@
 package app.mailcrane.settings
 
+import android.content.ActivityNotFoundException
 import android.content.Intent
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
@@ -10,14 +11,19 @@ import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.text.KeyboardOptions
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
+import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
+import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.SnackbarHost
 import androidx.compose.material3.SnackbarHostState
@@ -27,6 +33,7 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableLongStateOf
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
@@ -38,12 +45,19 @@ import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.res.pluralStringResource
 import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.semantics.LiveRegionMode
 import androidx.compose.ui.semantics.clearAndSetSemantics
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.heading
+import androidx.compose.ui.semantics.liveRegion
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontFamily
+import androidx.compose.ui.text.input.KeyboardType
+import androidx.compose.ui.text.input.PasswordVisualTransformation
+import androidx.compose.ui.text.input.VisualTransformation
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.window.DialogProperties
+import androidx.compose.ui.window.SecureFlagPolicy
 import androidx.fragment.app.FragmentActivity
 import androidx.hilt.lifecycle.viewmodel.compose.hiltViewModel
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
@@ -53,26 +67,13 @@ import app.mailcrane.core.PgpKeyEntry
 import app.mailcrane.core.PgpKeySource
 import app.mailcrane.core.PgpPeerKey
 import app.mailcrane.core.PgpProtection
+import app.mailcrane.core.PgpSecretKind
 import app.mailcrane.core.PgpSecretState
 import app.mailcrane.security.DeviceAuth
+import app.mailcrane.security.SecureWindowWhileShown
 import app.mailcrane.ui.components.MailcraneTopBar
 import app.mailcrane.ui.message.groupedFingerprint
 import app.mailcrane.ui.message.spokenFingerprint
-import androidx.compose.foundation.layout.size
-import androidx.compose.foundation.text.KeyboardOptions
-import androidx.compose.foundation.verticalScroll
-import androidx.compose.material3.CircularProgressIndicator
-import androidx.compose.material3.OutlinedTextField
-import androidx.compose.runtime.mutableStateOf
-import androidx.compose.ui.semantics.LiveRegionMode
-import androidx.compose.ui.semantics.liveRegion
-import androidx.compose.ui.text.input.KeyboardType
-import androidx.compose.ui.text.input.PasswordVisualTransformation
-import androidx.compose.ui.text.input.VisualTransformation
-import androidx.compose.ui.window.DialogProperties
-import androidx.compose.ui.window.SecureFlagPolicy
-import app.mailcrane.core.PgpSecretKind
-import app.mailcrane.security.SecureWindowWhileShown
 import java.util.Locale
 
 internal const val PGP_SCREEN_TAG = "pgp-keys"
@@ -104,8 +105,11 @@ internal fun PgpKeysScreen(
     onBack: () -> Unit,
     viewModel: PgpKeysViewModel = hiltViewModel(),
 ) {
-    LaunchedEffect(viewModel, accounts) { viewModel.setAccounts(accounts) }
     val state by viewModel.state.collectAsStateWithLifecycle()
+    // Again once a dialog or call ends: the account can't change under one, so a change that came meanwhile (the
+    // account removed) is applied then.
+    val idle = state.dialog == null && !state.busy
+    LaunchedEffect(viewModel, accounts, idle) { viewModel.setAccounts(accounts) }
     val context = LocalContext.current
     val picker =
         rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
@@ -121,7 +125,11 @@ internal fun PgpKeysScreen(
         val save = state.save ?: return@LaunchedEffect
         if (save.seq == savedSeq) return@LaunchedEffect
         savedSeq = save.seq
-        saver.launch(save.fileName)
+        try {
+            saver.launch(save.fileName)
+        } catch (_: ActivityNotFoundException) {
+            viewModel.noFileApp(saving = true)
+        }
     }
     val shareTitle = stringResource(R.string.pgp_share_title)
     LaunchedEffect(state.share) {
@@ -159,7 +167,13 @@ internal fun PgpKeysScreen(
                 selectAccount = viewModel::selectAccount,
                 retry = viewModel::retry,
                 create = viewModel::askCreate,
-                pick = { picker.launch(PGP_FILE_TYPES) },
+                pick = {
+                    try {
+                        picker.launch(PGP_FILE_TYPES)
+                    } catch (_: ActivityNotFoundException) {
+                        viewModel.noFileApp(saving = false)
+                    }
+                },
                 savePublic = viewModel::savePublic,
                 sharePublic = viewModel::sharePublic,
                 exportSecret = viewModel::askExportSecret,
@@ -349,22 +363,27 @@ private fun KeyRow(
     idle: Boolean,
     actions: PgpActions,
 ) {
-    val title = pgpKeyTitle(key.addresses, key.primaryUserId, key.keyId)
+    val title = pgpKeyTitle(key.addresses, key.primaryUserId)
     val lines =
         buildList {
-            add(pgpDatesText(key.createdAt, key.expiresAt, nowSeconds))
-            add(stringResource(pgpSourceText(key.source)))
-            if (key.revoked) add(stringResource(R.string.pgp_key_revoked))
-            if (!key.readable) add(stringResource(R.string.pgp_key_unreadable))
-            if (key.secret == PgpSecretState.UNAVAILABLE) add(stringResource(R.string.pgp_key_unavailable))
-            if (key.secret == PgpSecretState.PRESENT && key.protection == PgpProtection.SCREEN_LOCK) {
-                add(stringResource(R.string.pgp_key_screen_lock))
+            val dates = pgpDatesText(key.createdAt, key.expiresAt, nowSeconds)
+            add(KeyLine(dates, warn = isExpired(key.expiresAt, nowSeconds)))
+            add(KeyLine(stringResource(pgpSourceText(key.source))))
+            if (key.revoked) add(KeyLine(stringResource(R.string.pgp_key_revoked), warn = true))
+            if (!key.readable) add(KeyLine(stringResource(R.string.pgp_key_unreadable), warn = true))
+            if (key.secret == PgpSecretState.UNAVAILABLE) {
+                add(KeyLine(stringResource(R.string.pgp_key_unavailable), warn = true))
             }
-            if (!key.canEncrypt) add(stringResource(R.string.pgp_key_cant_encrypt))
-            if (key.secret != PgpSecretState.NONE && !key.canSign) add(stringResource(R.string.pgp_key_cant_sign))
+            if (key.secret == PgpSecretState.PRESENT && key.protection == PgpProtection.SCREEN_LOCK) {
+                add(KeyLine(stringResource(R.string.pgp_key_screen_lock)))
+            }
+            if (!key.canEncrypt) add(KeyLine(stringResource(R.string.pgp_key_cant_encrypt)))
+            if (key.secret != PgpSecretState.NONE && !key.canSign) {
+                add(KeyLine(stringResource(R.string.pgp_key_cant_sign)))
+            }
         }
     Column(Modifier.fillMaxWidth().testTag(PGP_KEY_ROW_TAG)) {
-        KeySummary(title, lines, warn = key.revoked || isExpired(key.expiresAt, nowSeconds))
+        KeySummary(title, lines)
         if (key.fingerprint.isNotEmpty()) PgpFingerprint(key.fingerprint, Modifier.padding(horizontal = 16.dp))
         FlowRow(Modifier.fillMaxWidth().padding(horizontal = 8.dp)) {
             TextButton(
@@ -406,18 +425,21 @@ private fun PeerRow(
     val changedAt = peer.keyChangedAt
     val lines =
         buildList {
-            if (changedAt != null) add(stringResource(R.string.pgp_key_changed, pgpDate(changedAt, locale)))
-            if (peer.readable) {
-                add(pgpDatesText(peer.createdAt, peer.expiresAt, nowSeconds))
-            } else {
-                add(stringResource(R.string.pgp_key_unreadable))
+            if (changedAt != null) {
+                add(KeyLine(stringResource(R.string.pgp_key_changed, pgpDate(changedAt, locale)), warn = true))
             }
-            add(stringResource(pgpSourceText(peer.source)))
-            if (peer.revoked) add(stringResource(R.string.pgp_key_revoked))
-            if (peer.readable && !peer.canEncrypt) add(stringResource(R.string.pgp_key_cant_encrypt))
+            if (peer.readable) {
+                val dates = pgpDatesText(peer.createdAt, peer.expiresAt, nowSeconds)
+                add(KeyLine(dates, warn = isExpired(peer.expiresAt, nowSeconds)))
+            } else {
+                add(KeyLine(stringResource(R.string.pgp_key_unreadable), warn = true))
+            }
+            add(KeyLine(stringResource(pgpSourceText(peer.source))))
+            if (peer.revoked) add(KeyLine(stringResource(R.string.pgp_key_revoked), warn = true))
+            if (peer.readable && !peer.canEncrypt) add(KeyLine(stringResource(R.string.pgp_key_cant_encrypt)))
         }
     Column(Modifier.fillMaxWidth().testTag(PGP_PEER_ROW_TAG)) {
-        KeySummary(peer.addr, lines, warn = changedAt != null || peer.revoked || isExpired(peer.expiresAt, nowSeconds))
+        KeySummary(peer.addr, lines)
         if (peer.fingerprint.isNotEmpty()) PgpFingerprint(peer.fingerprint, Modifier.padding(horizontal = 16.dp))
         if (changedAt != null) {
             Row(Modifier.fillMaxWidth().padding(horizontal = 8.dp)) {
@@ -431,14 +453,19 @@ private fun PeerRow(
     }
 }
 
+/** One line under a key's name; [warn] draws it in the error colour (expired, revoked, changed, unusable). */
+private data class KeyLine(
+    val text: String,
+    val warn: Boolean = false,
+)
+
 /** A key's name and its lines, read by TalkBack as one: "<address>, <dates>, <source>, …". */
 @Composable
 private fun KeySummary(
     title: String,
-    lines: List<String>,
-    warn: Boolean,
+    lines: List<KeyLine>,
 ) {
-    val spoken = (listOf(title) + lines).joinToString(", ")
+    val spoken = (listOf(title) + lines.map { it.text }).joinToString(", ")
     Column(
         Modifier
             .fillMaxWidth()
@@ -447,12 +474,12 @@ private fun KeySummary(
         verticalArrangement = Arrangement.spacedBy(2.dp),
     ) {
         Text(title, style = MaterialTheme.typography.titleMedium)
-        lines.forEachIndexed { index, line ->
+        lines.forEach { line ->
             Text(
-                line,
+                line.text,
                 style = MaterialTheme.typography.bodyMedium,
                 color =
-                    if (warn && index == 0) {
+                    if (line.warn) {
                         MaterialTheme.colorScheme.error
                     } else {
                         MaterialTheme.colorScheme.onSurfaceVariant
@@ -571,7 +598,7 @@ private fun PgpDialogs(
                 title =
                     stringResource(
                         R.string.pgp_delete_title,
-                        pgpKeyTitle(dialog.key.addresses, dialog.key.primaryUserId, dialog.key.keyId),
+                        pgpKeyTitle(dialog.key.addresses, dialog.key.primaryUserId),
                     ),
                 text =
                     stringResource(
@@ -630,19 +657,23 @@ private fun PgpConfirmDialog(
                 Text(confirm)
             }
         },
-        dismissButton = { TextButton(onClick = onCancel, enabled = !busy) { Text(stringResource(R.string.pgp_cancel)) } },
+        dismissButton = {
+            TextButton(onClick = onCancel, enabled = !busy) { Text(stringResource(R.string.pgp_cancel)) }
+        },
     )
 }
 
-/** A key's name in a list: its first address, "+n" for the others; its user id, or key id, with none. */
+/** A key's name in a list: its first address, "and n more" for the others; with none, its user id or "No address". */
+@Composable
 internal fun pgpKeyTitle(
     addresses: List<String>,
     primaryUserId: String?,
-    keyId: String,
 ): String {
-    val first = addresses.firstOrNull() ?: return primaryUserId?.takeIf { it.isNotBlank() } ?: groupedFingerprint(keyId)
+    val first =
+        addresses.firstOrNull()
+            ?: return primaryUserId?.takeIf { it.isNotBlank() } ?: stringResource(R.string.pgp_key_no_address)
     val more = addresses.size - 1
-    return if (more > 0) "$first +$more" else first
+    return if (more > 0) pluralStringResource(R.plurals.pgp_key_title_more, more, first, more) else first
 }
 
 private fun isExpired(
@@ -665,7 +696,7 @@ private fun pgpDatesText(
             expiresAt <= nowSeconds -> stringResource(R.string.pgp_key_expired, pgpDate(expiresAt, locale))
             else -> stringResource(R.string.pgp_key_expires, pgpDate(expiresAt, locale))
         }
-    return "$created · $expiry"
+    return stringResource(R.string.pgp_key_dates, created, expiry)
 }
 
 /** A date in the phone's medium style, in its time zone (as the S/MIME screen's). */
@@ -759,7 +790,9 @@ private fun PgpImportDialog(
                 modifier = Modifier.testTag(PGP_CONFIRM_TAG),
             ) { Text(stringResource(R.string.pgp_import_button)) }
         },
-        dismissButton = { TextButton(onClick = onCancel, enabled = !busy) { Text(stringResource(R.string.pgp_cancel)) } },
+        dismissButton = {
+            TextButton(onClick = onCancel, enabled = !busy) { Text(stringResource(R.string.pgp_cancel)) }
+        },
     )
 }
 
@@ -820,7 +853,9 @@ private fun PgpExportSecretDialog(
                 modifier = Modifier.testTag(PGP_CONFIRM_TAG),
             ) { Text(stringResource(R.string.pgp_export_button)) }
         },
-        dismissButton = { TextButton(onClick = onCancel, enabled = !busy) { Text(stringResource(R.string.pgp_cancel)) } },
+        dismissButton = {
+            TextButton(onClick = onCancel, enabled = !busy) { Text(stringResource(R.string.pgp_cancel)) }
+        },
     )
 }
 

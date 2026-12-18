@@ -104,7 +104,10 @@ class PgpKeysScreenTest {
         compose
             .onNodeWithTag(PGP_FINGERPRINT_TAG)
             .assert(SemanticsMatcher.keyNotDefined(SemanticsProperties.Text))
-        compose.onNodeWithText("0123 4567 89AB CDEF", substring = true, useUnmergedTree = true).assertDoesNotExist()
+        // What is drawn: upper case, in groups of four.
+        compose
+            .onNodeWithText("0123 4567 89AB CDEF 0123 4567 89AB CDEF 0123 4567", useUnmergedTree = true)
+            .assertExists()
     }
 
     @Test
@@ -112,7 +115,9 @@ class PgpKeysScreenTest {
         val expired = noon(LocalDate.of(2026, 1, 2))
         show(loaded(keys = listOf(pgpKey(expiresAt = expired))))
         compose.onNode(hasContentDescription("alice@example.org, Created ", substring = true)).assertIsDisplayed()
-        compose.onNode(hasContentDescription(" · Expired 2 Jan 2026, Created here", substring = true)).assertIsDisplayed()
+        compose
+            .onNode(hasContentDescription(" · Expired 2 Jan 2026, Created here", substring = true))
+            .assertIsDisplayed()
     }
 
     @Test

@@ -58,13 +58,48 @@ class PgpKeysViewModelTest {
             listOf(
                 pgpKey("AAAA".repeat(10), accountId = 1),
                 pgpKey("BBBB".repeat(10), addresses = listOf("carol@example.org"), accountId = 2),
-                pgpKey("CCCC".repeat(10), secret = PgpSecretState.NONE, source = PgpKeySource.IMPORTED),
+                pgpKey(
+                    "CCCC".repeat(10),
+                    secret = PgpSecretState.NONE,
+                    source = PgpKeySource.IMPORTED,
+                    accountId = 1,
+                ),
+                // Carol's own key once its secret part was removed: a public key, still Carol's.
+                pgpKey("DDDD".repeat(10), secret = PgpSecretState.NONE, source = PgpKeySource.IMPORTED, accountId = 2),
+                // A public key whose account is gone: shown on every account.
+                pgpKey(
+                    "EEEE".repeat(10),
+                    secret = PgpSecretState.NONE,
+                    source = PgpKeySource.IMPORTED,
+                    accountId = null,
+                ),
             )
         val vm = viewModel(listOf(alice, carol))
-        assertEquals(listOf("AAAA".repeat(10)), vm.state.value.myKeys().map { it.fingerprint })
-        assertEquals(listOf("CCCC".repeat(10)), vm.state.value.importedPublicKeys().map { it.fingerprint })
+        assertEquals(
+            listOf("AAAA".repeat(10)),
+            vm.state.value
+                .myKeys()
+                .map { it.fingerprint },
+        )
+        assertEquals(
+            listOf("CCCC".repeat(10), "EEEE".repeat(10)),
+            vm.state.value
+                .importedPublicKeys()
+                .map { it.fingerprint },
+        )
         vm.selectAccount(2)
-        assertEquals(listOf("BBBB".repeat(10)), vm.state.value.myKeys().map { it.fingerprint })
+        assertEquals(
+            listOf("BBBB".repeat(10)),
+            vm.state.value
+                .myKeys()
+                .map { it.fingerprint },
+        )
+        assertEquals(
+            listOf("DDDD".repeat(10), "EEEE".repeat(10)),
+            vm.state.value
+                .importedPublicKeys()
+                .map { it.fingerprint },
+        )
     }
 
     @Test
@@ -87,8 +122,17 @@ class PgpKeysViewModelTest {
         vm.confirmCreate()
         assertEquals(listOf(Triple(1L, "alice@example.org", "Alice")), core.generated)
         assertNull(vm.state.value.dialog)
-        assertEquals(PgpNotice.Kind.Created, vm.state.value.notice?.kind)
-        assertEquals(1, vm.state.value.myKeys().size)
+        assertEquals(
+            PgpNotice.Kind.Created,
+            vm.state.value.notice
+                ?.kind,
+        )
+        assertEquals(
+            1,
+            vm.state.value
+                .myKeys()
+                .size,
+        )
     }
 
     @Test
@@ -104,8 +148,16 @@ class PgpKeysViewModelTest {
         assertTrue(core.imports.single().isZeroed())
         assertFalse(vm.holdsSecrets)
         assertNull(vm.state.value.dialog)
-        assertEquals(PgpNotice.Kind.Imported, vm.state.value.notice?.kind)
-        assertEquals(1, vm.state.value.notice?.count)
+        assertEquals(
+            PgpNotice.Kind.Imported,
+            vm.state.value.notice
+                ?.kind,
+        )
+        assertEquals(
+            1,
+            vm.state.value.notice
+                ?.count,
+        )
     }
 
     @Test
@@ -185,10 +237,20 @@ class PgpKeysViewModelTest {
         assertEquals("${key.keyId}-public.asc", save?.fileName)
         assertTrue(vm.holdsSecrets)
         vm.saveTo(saveUri)
-        assertTrue(files.written.single().second.decodeToString().contains("PUBLIC KEY BLOCK"))
+        assertTrue(
+            files.written
+                .single()
+                .second
+                .decodeToString()
+                .contains("PUBLIC KEY BLOCK"),
+        )
         assertFalse(vm.holdsSecrets)
         assertNull(vm.state.value.save)
-        assertEquals(PgpNotice.Kind.Saved, vm.state.value.notice?.kind)
+        assertEquals(
+            PgpNotice.Kind.Saved,
+            vm.state.value.notice
+                ?.kind,
+        )
     }
 
     @Test
@@ -228,9 +290,19 @@ class PgpKeysViewModelTest {
         assertEquals("correct horse battery staple".length, core.exportPassphrases.single().size)
         assertTrue(core.exportPassphrases.single().isZeroed())
         assertNull(vm.state.value.dialog)
-        assertEquals("${key.keyId}-secret.asc", vm.state.value.save?.fileName)
+        assertEquals(
+            "${key.keyId}-secret.asc",
+            vm.state.value.save
+                ?.fileName,
+        )
         vm.saveTo(saveUri)
-        assertEquals("LOCKED ${key.fingerprint}", files.written.single().second.decodeToString())
+        assertEquals(
+            "LOCKED ${key.fingerprint}",
+            files.written
+                .single()
+                .second
+                .decodeToString(),
+        )
         assertTrue(core.exported.single().isZeroed())
         assertFalse(vm.holdsSecrets)
     }
@@ -245,6 +317,21 @@ class PgpKeysViewModelTest {
         assertTrue(files.written.isEmpty())
         assertTrue(core.exported.single().isZeroed())
         assertFalse(vm.holdsSecrets)
+    }
+
+    /** Review of #529: with no app to save files, the export is dropped and zeroed and the screen says why. */
+    @Test
+    fun noFileAppZeroesTheExportAndSaysSo() {
+        val vm = viewModel()
+        vm.askExportSecret(pgpKey())
+        vm.exportSecret("correct horse battery staple", "correct horse battery staple")
+        vm.noFileApp(saving = true)
+        assertNull(vm.state.value.save)
+        assertTrue(core.exported.single().isZeroed())
+        assertFalse(vm.holdsSecrets)
+        assertEquals(PgpError(R.string.pgp_save_failed_title, R.string.pgp_no_file_app), vm.state.value.error)
+        vm.noFileApp(saving = false)
+        assertEquals(PgpError(R.string.pgp_import_failed_title, R.string.pgp_no_file_app), vm.state.value.error)
     }
 
     @Test
@@ -324,8 +411,16 @@ class PgpKeysViewModelTest {
         assertEquals(PgpDialog.Delete(key), vm.state.value.dialog)
         vm.confirmDelete()
         assertEquals(listOf(key.fingerprint), core.deleted)
-        assertTrue(vm.state.value.myKeys().isEmpty())
-        assertEquals(PgpNotice.Kind.Deleted, vm.state.value.notice?.kind)
+        assertTrue(
+            vm.state.value
+                .myKeys()
+                .isEmpty(),
+        )
+        assertEquals(
+            PgpNotice.Kind.Deleted,
+            vm.state.value.notice
+                ?.kind,
+        )
     }
 
     @Test
@@ -340,18 +435,34 @@ class PgpKeysViewModelTest {
         assertEquals(PgpDialog.RemoveUnusable(2), vm.state.value.dialog)
         vm.confirmRemoveUnusable()
         assertEquals(0, vm.state.value.unusable)
-        assertEquals(PgpNotice.Kind.RemovedUnusable, vm.state.value.notice?.kind)
-        assertEquals(2, vm.state.value.notice?.count)
+        assertEquals(
+            PgpNotice.Kind.RemovedUnusable,
+            vm.state.value.notice
+                ?.kind,
+        )
+        assertEquals(
+            2,
+            vm.state.value.notice
+                ?.count,
+        )
     }
 
     @Test
     fun pagesTheContactsKeysFromTheLastEntry() {
         repeat(PGP_PEER_PAGE + 1) { i -> core.peers += pgpPeer(addr = "p%03d@example.org".format(i)) }
         val vm = viewModel()
-        assertEquals(PGP_PEER_PAGE, vm.state.value.peers?.size)
+        assertEquals(
+            PGP_PEER_PAGE,
+            vm.state.value.peers
+                ?.size,
+        )
         assertTrue(vm.state.value.peersMore)
         vm.morePeers()
-        assertEquals(PGP_PEER_PAGE + 1, vm.state.value.peers?.size)
+        assertEquals(
+            PGP_PEER_PAGE + 1,
+            vm.state.value.peers
+                ?.size,
+        )
         assertFalse(vm.state.value.peersMore)
         assertEquals("p%03d@example.org".format(PGP_PEER_PAGE - 1) to false, core.peerCalls.last())
     }
@@ -363,12 +474,20 @@ class PgpKeysViewModelTest {
         val peer = checkNotNull(vm.state.value.peers).single()
         vm.acknowledge(peer)
         assertEquals(listOf("bob@example.org"), core.acknowledged)
-        assertEquals(PgpNotice.Kind.Acknowledged, vm.state.value.notice?.kind)
+        assertEquals(
+            PgpNotice.Kind.Acknowledged,
+            vm.state.value.notice
+                ?.kind,
+        )
         assertNull(checkNotNull(vm.state.value.peers).single().keyChangedAt)
         core.peers[0] = pgpPeer(keyChangedAt = 1_766_000_000)
         core.acknowledgeResult = false
         vm.acknowledge(core.peers[0])
-        assertEquals(PgpNotice.Kind.ChangedAgain, vm.state.value.notice?.kind)
+        assertEquals(
+            PgpNotice.Kind.ChangedAgain,
+            vm.state.value.notice
+                ?.kind,
+        )
     }
 
     @Test
@@ -380,20 +499,55 @@ class PgpKeysViewModelTest {
         core.peers += pgpPeer()
         vm.retryPeers()
         assertFalse(vm.state.value.peersFailed)
-        assertEquals(1, vm.state.value.peers?.size)
+        assertEquals(
+            1,
+            vm.state.value.peers
+                ?.size,
+        )
+    }
+
+    /** Review of #529: a refresh that failed after Mark as checked is read again from the start, not paged on. */
+    @Test
+    fun retryAfterAFailedRefreshReadsTheListAgain() {
+        core.peers += pgpPeer(keyChangedAt = 1_765_000_000)
+        val vm = viewModel()
+        val peer = checkNotNull(vm.state.value.peers).single()
+        core.peersFail = true
+        vm.acknowledge(peer)
+        assertTrue(vm.state.value.peersFailed)
+        core.peersFail = false
+        vm.retryPeers()
+        assertEquals(null to false, core.peerCalls.last())
+        assertNull(checkNotNull(vm.state.value.peers).single().keyChangedAt)
     }
 
     @Test
     fun everyFailureHasItsOwnWords() {
         val failures =
             listOf(
-                PgpFailure.NotFound(), PgpFailure.UnknownAddress(), PgpFailure.NoKeys(), PgpFailure.TooLarge(),
-                PgpFailure.TooManyKeys(), PgpFailure.Malformed(), PgpFailure.PassphraseRequired(),
-                PgpFailure.WrongPassphrase(), PgpFailure.PassphraseEmpty(), PgpFailure.PassphraseTooShort(),
-                PgpFailure.PassphraseTooLong(), PgpFailure.NoSecret(), PgpFailure.StubbedSecret(),
-                PgpFailure.Unsupported(), PgpFailure.BadUserId(), PgpFailure.NotATestKey(),
-                PgpFailure.KeysUnavailable(), PgpFailure.AuthenticationRequired(), PgpFailure.SecretDamaged(),
-                PgpFailure.KeyWrapNotInstalled(), PgpFailure.Platform(), PgpFailure.Storage(), PgpFailure.Internal(),
+                PgpFailure.NotFound(),
+                PgpFailure.UnknownAddress(),
+                PgpFailure.NoKeys(),
+                PgpFailure.TooLarge(),
+                PgpFailure.TooManyKeys(),
+                PgpFailure.Malformed(),
+                PgpFailure.PassphraseRequired(),
+                PgpFailure.WrongPassphrase(),
+                PgpFailure.PassphraseEmpty(),
+                PgpFailure.PassphraseTooShort(),
+                PgpFailure.PassphraseTooLong(),
+                PgpFailure.NoSecret(),
+                PgpFailure.StubbedSecret(),
+                PgpFailure.Unsupported(),
+                PgpFailure.BadUserId(),
+                PgpFailure.NotATestKey(),
+                PgpFailure.KeysUnavailable(),
+                PgpFailure.AuthenticationRequired(),
+                PgpFailure.SecretDamaged(),
+                PgpFailure.KeyWrapNotInstalled(),
+                PgpFailure.Platform(),
+                PgpFailure.Storage(),
+                PgpFailure.Internal(),
             )
         assertEquals(failures.size, failures.map(::pgpFailureText).toSet().size)
     }

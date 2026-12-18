@@ -7,6 +7,8 @@ import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
 import androidx.compose.material3.Text
 import androidx.compose.runtime.CompositionLocalProvider
+import androidx.compose.runtime.saveable.LocalSaveableStateRegistry
+import androidx.compose.runtime.saveable.SaveableStateRegistry
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.ui.test.junit4.createAndroidComposeRule
 import androidx.compose.ui.test.onNodeWithTag
@@ -73,7 +75,7 @@ class PgpPassphraseBundleTest {
         compose.onNodeWithTag(PGP_PASSPHRASE_TAG).performTextInput(first)
         compose.onNodeWithTag(PGP_REPEAT_TAG).performTextInput(repeat)
         val bundle = savedState()
-        assertTrue("the search must reach Compose's saved values", bundle.holds(canary))
+        assertTrue("the search must reach Compose's saved values: ${bundle.describe()}", bundle.holds(canary))
         assertFalse(bundle.holds(first))
         assertFalse(bundle.holds(repeat))
     }
@@ -83,15 +85,69 @@ class PgpPassphraseBundleTest {
         show(PgpDialog.Import(1, listOf(pgpPreview(secret = PgpSecretKind.LOCKED)), needsPassphrase = true))
         compose.onNodeWithTag(PGP_PASSPHRASE_TAG).performTextInput(first)
         val bundle = savedState()
-        assertTrue(bundle.holds(canary))
+        assertTrue(bundle.describe(), bundle.holds(canary))
         assertFalse(bundle.holds(first))
     }
+
+    /**
+     * The same, one level down: everything the screen hands Compose's saveable-state registry, which is what the
+     * activity's Bundle is made from. A registry of the test's own, so nothing else decides what reaches it.
+     */
+    @Test
+    fun nothingTypedReachesTheSaveableStateRegistry() {
+        val registry = SaveableStateRegistry(restoredValues = null) { true }
+        compose.activity.setContent {
+            CompositionLocalProvider(LocalSaveableStateRegistry provides registry) {
+                MailcraneTheme {
+                    CompositionLocalProvider(LocalSecureWindowRequests provides SecureWindowRequests()) {
+                        Text(rememberSaveable { canary })
+                        PgpKeysContent(
+                            PgpKeysState(
+                                accountId = 1,
+                                keys = emptyList(),
+                                peers = emptyList(),
+                                dialog = PgpDialog.ExportSecret(pgpKey()),
+                            ),
+                            listOf(alice),
+                            onBack = {},
+                            actions = PgpActions(),
+                        )
+                    }
+                }
+            }
+        }
+        compose.onNodeWithTag(PGP_PASSPHRASE_TAG).performTextInput(first)
+        compose.onNodeWithTag(PGP_REPEAT_TAG).performTextInput(repeat)
+        val saved = compose.runOnIdle { registry.performSave() }
+        assertTrue(saved.toString(), saved.holds(canary))
+        assertFalse(saved.holds(first))
+        assertFalse(saved.holds(repeat))
+    }
+
+    /** The Bundle's shape, for a failure message: its keys and each value's type, nested. */
+    private fun Any?.describe(): String =
+        when (this) {
+            is Bundle ->
+                keySet().joinToString(prefix = "{", postfix = "}") { key ->
+                    @Suppress("DEPRECATION")
+                    val value = get(key)
+                    "$key=${value.describe()}"
+                }
+            is Iterable<*> -> joinToString(prefix = "[", postfix = "]") { it.describe() }
+            null -> "null"
+            else -> this::class.java.simpleName
+        }
 
     /** Whether [text] is anywhere in this value: a Bundle's values, a list's or array's items, or a string. */
     private fun Any?.holds(text: String): Boolean =
         when (this) {
             null -> false
-            is Bundle -> keySet().any { key -> key.contains(text) || @Suppress("DEPRECATION") get(key).holds(text) }
+            is Bundle ->
+                keySet().any { key ->
+                    key.contains(text) ||
+                        @Suppress("DEPRECATION")
+                        get(key).holds(text)
+                }
             is Map<*, *> -> entries.any { it.key.holds(text) || it.value.holds(text) }
             is Iterable<*> -> any { it.holds(text) }
             is Array<*> -> any { it.holds(text) }

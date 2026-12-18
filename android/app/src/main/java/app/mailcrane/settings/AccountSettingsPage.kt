@@ -507,7 +507,7 @@ internal fun AccountRowsContent(
         modifier = Modifier.testTag("account-server"),
     )
     Highlightable(listOf(TRUSTED_IMAGES_KEY)) { trustedImages() }
-    encryption()
+    Highlightable(listOf(PGP_PREFER_ENCRYPT_KEY, PGP_SCREEN_LOCK_KEY)) { encryption() }
 }
 
 /** The protocol and whether the account is signed in: "IMAP · Signed in", or "Sign in again". */

@@ -39,9 +39,14 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
+import kotlin.random.Random
 
 internal const val PGP_ENCRYPTION_TAG = "pgp-encryption"
 internal const val PGP_SCREEN_LOCK_FAILED_TAG = "pgp-screen-lock-failed"
+
+/** Search keys for the account page's two switches (#529); the core stores both, so no app storage key. */
+internal const val PGP_PREFER_ENCRYPT_KEY = "pgp_prefer_encrypt"
+internal const val PGP_SCREEN_LOCK_KEY = "pgp_screen_lock"
 
 /**
  * An account's two OpenPGP settings (#529): "Prefer encryption" (the Autocrypt prefer-encrypt=mutual it announces)
@@ -74,7 +79,9 @@ class PgpEncryptionViewModel
 
         /** The screen-lock value waiting on the device unlock, or null. */
         private var waiting: Boolean? = null
-        private var authSeq = 0L
+
+        // Random start, as in PgpKeysViewModel: the composable's saved last request must not match a new one.
+        private var authSeq = Random.nextLong(0L, Long.MAX_VALUE / 2)
 
         init {
             viewModelScope.launch {

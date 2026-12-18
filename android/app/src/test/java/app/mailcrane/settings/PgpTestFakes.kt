@@ -19,7 +19,8 @@ internal fun pgpKey(
     addresses: List<String> = listOf("alice@example.org"),
     secret: PgpSecretState = PgpSecretState.PRESENT,
     source: PgpKeySource = PgpKeySource.MINE,
-    accountId: Long? = 1,
+    // A public key, by default, has no account: the account's own keys do.
+    accountId: Long? = if (secret == PgpSecretState.NONE) null else 1,
     protection: PgpProtection? = PgpProtection.PLAIN,
     expiresAt: Long? = null,
     revoked: Boolean = false,
@@ -40,7 +41,7 @@ internal fun pgpKey(
     source = source,
     secret = secret,
     protection = if (secret == PgpSecretState.NONE) null else protection,
-    accountId = if (secret == PgpSecretState.NONE) null else accountId,
+    accountId = accountId,
 )
 
 internal fun pgpPreview(

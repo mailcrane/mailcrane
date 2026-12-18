@@ -352,6 +352,25 @@ val settingsRegistry: List<SettingEntry> =
             screen = SettingsScreenId.Account,
             scope = SettingScope.Account,
         ),
+        // The account page's OpenPGP switches (#529), shown only behind the crypto flag; stored by the core.
+        SettingEntry(
+            PGP_PREFER_ENCRYPT_KEY,
+            R.string.pgp_prefer_encrypt,
+            R.string.pgp_prefer_encrypt_summary,
+            listOf(R.string.pgp_search_syn_keys),
+            screen = SettingsScreenId.Account,
+            scope = SettingScope.Account,
+            available = { it.cryptoUi },
+        ),
+        SettingEntry(
+            PGP_SCREEN_LOCK_KEY,
+            R.string.pgp_screen_lock,
+            R.string.pgp_screen_lock_summary,
+            listOf(R.string.pgp_search_syn_keys),
+            screen = SettingsScreenId.Account,
+            scope = SettingScope.Account,
+            available = { it.cryptoUi },
+        ),
         // The account page's row to its trusted image senders (#555, their own page since #2024). One key, on the
         // account page: the Privacy & security row opens a view over the same per-account lists.
         SettingEntry(

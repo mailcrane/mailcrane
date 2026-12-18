@@ -221,6 +221,20 @@ class SettingsRegistryTest {
         assertEquals(SettingsScreenId.Advanced, hit.single { it.entry.key == "pgp_keys" }.entry.screen)
     }
 
+    /** Review of #529: the account page's two OpenPGP switches are found, per account, only with the flag on. */
+    @Test
+    fun theAccountsOpenPgpSwitchesAreFoundOnlyWithTheCryptoFlagOn() {
+        for ((query, key) in listOf(
+            "Prefer encryption" to PGP_PREFER_ENCRYPT_KEY,
+            "screen lock" to PGP_SCREEN_LOCK_KEY,
+        )) {
+            val off = searchSettings(query, accounts, app::getString, SettingsShown(cryptoUi = false))
+            assertTrue(query, off.none { it.entry.key == key })
+            val on = searchSettings(query, accounts, app::getString, SettingsShown(cryptoUi = true))
+            assertTrue(query, on.any { it.entry.key == key && it.entry.screen == SettingsScreenId.Account })
+        }
+    }
+
     @Test
     fun theCryptoFlagDecidesTheDefault() {
         val was = CryptoUi.enabled
