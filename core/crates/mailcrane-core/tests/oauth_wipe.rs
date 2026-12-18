@@ -648,22 +648,22 @@ fn raw_tokens_body() -> String {
     )
 }
 
+/// A refresh's new access token and refresh token, if any.
+type RawOutcome = Result<
+    (
+        zeroize::Zeroizing<String>,
+        Option<zeroize::Zeroizing<String>>,
+    ),
+    OAuthError,
+>;
+
 /// Refreshes at `endpoint`, which answers with `reply`: the outcome (the
 /// tokens, if any, copied into `Zeroizing` buffers) and the blocks freed.
 fn refreshed_by_raw(
     endpoint: &Endpoint,
     reply: mailcrane_testkit::RawReply,
     timeout: Duration,
-) -> (
-    Result<
-        (
-            zeroize::Zeroizing<String>,
-            Option<zeroize::Zeroizing<String>>,
-        ),
-        OAuthError,
-    >,
-    Vec<Freed>,
-) {
+) -> (RawOutcome, Vec<Freed>) {
     endpoint.server.reply_raw(Some(reply));
     let roots = endpoint.roots();
     let provider = endpoint.provider();
