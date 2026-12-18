@@ -339,7 +339,9 @@ fn named(v: &str) -> Option<Rgba> {
 /// its dark palette (`dark`), then darkens what it draws
 /// ([`Rgba::darkened`]). Measured in #2439 (#2412, #2419; API 34, WebView
 /// 113.0.5672.136): Canvas is #121212, CanvasText and FieldText white, Field
-/// #3B3B3B, and the link colours stay light. Each §6.3 colour draws as the
+/// #3B3B3B, and the link colours stay light. These are palette values,
+/// before darkening: drawn, Field is #3B3B3B as a background and #D5D5D5 as
+/// text, Canvas #121212 and #FFFFFF, as darkening them gives. Each §6.3 colour draws as the
 /// one that section names but ActiveCaption, which is black (in the dark
 /// palette, Canvas). Every other one is the WebView's palette:
 /// [`Paint::Unpinned`], named by its §6.2 colour so aliases compare equal.
