@@ -171,6 +171,17 @@ interface ComposeCore {
      * @throws SendFailure when nothing was sent.
      */
     suspend fun send(draft: ComposeDraft): SendResult
+
+    /**
+     * The Autocrypt recommendation (#529) for a message from [accountId] to [recipients] (their addresses), with
+     * [replyToEncrypted] when it replies to an encrypted message; null with none. One that can't be read throws, so
+     * compose doesn't take it as advice (#529 review).
+     */
+    suspend fun encryptionRecommendation(
+        accountId: Long,
+        recipients: List<String>,
+        replyToEncrypted: Boolean,
+    ): AutocryptRecommendation? = null
 }
 
 /** Calls the core through the generated UniFFI bindings. [dbPath] is the app's database file. */
@@ -182,6 +193,13 @@ class UniffiComposeCore(
     private val io: CoroutineDispatcher = Dispatchers.IO,
 ) : ComposeCore {
     override suspend fun listAccounts(): List<AccountSummary> = withContext(io) { listAccounts(dbPath) }
+
+    override suspend fun encryptionRecommendation(
+        accountId: Long,
+        recipients: List<String>,
+        replyToEncrypted: Boolean,
+    ): AutocryptRecommendation? =
+        withContext(io) { autocryptRecommendation(dbPath, accountId, recipients, replyToEncrypted) }
 
     override suspend fun suggestContacts(
         accountId: Long?,

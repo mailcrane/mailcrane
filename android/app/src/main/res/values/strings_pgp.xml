@@ -1,6 +1,37 @@
 <?xml version="1.0" encoding="utf-8"?>
 <!-- OpenPGP (#529): shown only behind the crypto flag. -->
 <resources>
+    <!-- Compose (#529 part b): the Encrypt and Sign switches under the recipients. -->
+    <string name="pgp_compose_encrypt">Encrypt</string>
+    <string name="pgp_compose_sign">Sign</string>
+    <!-- What the Autocrypt recommendation says of the recipients, under the switches. -->
+    <string name="pgp_compose_advice_encrypt">Every recipient has a key and prefers encrypted mail.</string>
+    <string name="pgp_compose_advice_available">Every recipient has a key: it can be encrypted.</string>
+    <string name="pgp_compose_advice_discourage">It can be encrypted, but some recipients may not be able to read it.</string>
+    <string name="pgp_compose_advice_disable">It can\'t be encrypted: a key is missing.</string>
+    <!-- %1$s: the addresses with no key, separated by commas. -->
+    <string name="pgp_compose_advice_no_key">No key for %1$s: it can\'t be encrypted to them.</string>
+    <string name="pgp_compose_subject_not_encrypted">The subject isn\'t encrypted.</string>
+    <!-- Chip descriptions for TalkBack: %1$s is what the chip already says. -->
+    <string name="pgp_compose_chip_has_key">%1$s, has a key</string>
+    <string name="pgp_compose_chip_no_key">%1$s, no key</string>
+    <!-- Asked when a send stops because some recipients have no key. -->
+    <string name="pgp_compose_missing_keys_title">Some recipients have no key</string>
+    <!-- %1$s: the addresses, one per line. -->
+    <string name="pgp_compose_missing_keys_text">The message can\'t be encrypted to:\n%1$s\n\nSent unencrypted, it goes unencrypted to everyone.</string>
+    <string name="pgp_compose_missing_keys_cancel">Cancel</string>
+    <string name="pgp_compose_send_unencrypted">Send unencrypted</string>
+    <!-- Asked when encryption is turned off on a reply to, or forward of, encrypted mail. -->
+    <string name="pgp_compose_plain_reply_title">Turn off encryption?</string>
+    <string name="pgp_compose_plain_reply_text">The original message was encrypted. Sent unencrypted, this message and the text it quotes or forwards can be read on the way.</string>
+    <!-- The same question on a reopened reply or forward draft saved encrypted: the original may or may not have been. -->
+    <string name="pgp_compose_plain_draft_text">This draft was saved encrypted. Sent unencrypted, this message and the text it quotes or forwards can be read on the way.</string>
+    <string name="pgp_compose_plain_reply_keep">Keep encrypted</string>
+    <string name="pgp_compose_plain_reply_turn_off">Turn off</string>
+    <!-- Send errors. -->
+    <string name="compose_error_no_own_key">This account has no key of its own on this device to sign or encrypt with.</string>
+    <string name="compose_error_key_unavailable">Your key couldn\'t be unlocked to sign or encrypt. Try again.</string>
+    <string name="compose_error_keys_not_checked">The recipients\' keys couldn\'t be checked, so nothing was sent. Try again.</string>
     <string name="pgp_banner_encrypted_signed">Encrypted · Signed by %1$s</string>
     <string name="pgp_banner_signed">Signed by %1$s</string>
     <string name="pgp_banner_encrypted_unsigned">Encrypted, not signed</string>
