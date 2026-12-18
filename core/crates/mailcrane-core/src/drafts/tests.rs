@@ -1721,12 +1721,14 @@ async fn a_leftover_copy_the_server_wont_send_is_kept_for_later() {
 }
 
 /// A live draft's own leftover the server answers `BODY[] NIL` for (#2476
-/// review) stays ours: not deleted unchecked, not taken as another client's,
-/// and the floor stays, so the next upload, once it can read it, deletes it
-/// rather than import it as a conflict draft.
+/// review) stays ours: not deleted unchecked, not taken as another client's.
+/// It goes to the leftovers with the floor, and a later pass, edited or
+/// not, deletes it once it can read it, never importing it as a conflict.
 #[tokio::test]
 async fn a_live_drafts_leftover_answered_without_its_body_stays_ours() {
-    for uploaded_first in [true, false] {
+    for (uploaded_first, edit_after) in [(true, false), (true, true), (false, false), (false, true)]
+    {
+        let case = format!("uploaded_first {uploaded_first}, edit_after {edit_after}");
         let imap = fake(&[], true).await;
         let store = Store::open_in_memory().expect("store");
         let account = setup(&imap, &store).await;
@@ -1745,43 +1747,75 @@ async fn a_live_drafts_leftover_answered_without_its_body_stays_ours() {
         imap.mailbox().set_nil_body("Drafts", leftover, true).await;
 
         let report = upload(&imap, &store, account, LATER).await;
-        assert_eq!(
-            (report.uploaded, report.conflicts),
-            (1, 0),
-            "{uploaded_first}"
-        );
+        assert_eq!((report.uploaded, report.conflicts), (1, 0), "{case}");
         let live = live_drafts(&imap).await;
         assert!(
             live.iter().any(|(uid, _)| *uid == leftover),
-            "{uploaded_first}: not deleted unchecked: {live:?}"
+            "{case}: not deleted unchecked: {live:?}"
+        );
+        assert_eq!(live.len(), 2, "{case}: {live:?}");
+        assert_eq!(
+            store.draft_upload_leftovers(account).expect("read").len(),
+            1,
+            "{case}: kept for the next pass"
         );
         assert!(
-            store.draft_upload_floor(id).expect("read").is_some(),
-            "{uploaded_first}: the floor stays"
+            store.draft_upload_floor(id).expect("read").is_none(),
+            "{case}"
         );
+        let draft = store.get_draft(id).expect("read").expect("kept");
+        assert!(!draft.dirty, "{case}");
+        let own = draft.server_uid.expect("its copy");
 
-        // Readable again: the next upload knows it as ours and deletes it.
+        if edit_after {
+            // The draft's own copy unreadable too: as the old copy, it still
+            // goes; the leftover, still unread, stays a leftover.
+            imap.mailbox().set_nil_body("Drafts", own, true).await;
+            save_draft(
+                &store,
+                account,
+                Some(id),
+                &fields("Version three"),
+                LATER + 1,
+            )
+            .expect("saved");
+            let report = upload(&imap, &store, account, LATER * 2).await;
+            assert_eq!((report.uploaded, report.conflicts), (1, 0), "{case}");
+            let live = live_drafts(&imap).await;
+            assert!(!live.iter().any(|(uid, _)| *uid == own), "{case}: {live:?}");
+            assert_eq!(live.len(), 2, "{case}: {live:?}");
+            assert_eq!(
+                store.draft_upload_leftovers(account).expect("read").len(),
+                1,
+                "{case}"
+            );
+        }
+
+        // Readable again: the next pass, with nothing else to upload, knows
+        // it as ours and deletes it.
         imap.mailbox().set_nil_body("Drafts", leftover, false).await;
-        save_draft(
-            &store,
-            account,
-            Some(id),
-            &fields("Version three"),
-            LATER + 1,
-        )
-        .expect("saved");
-        let report = upload(&imap, &store, account, LATER * 2).await;
-        assert_eq!(
-            (report.uploaded, report.conflicts),
-            (1, 0),
-            "{uploaded_first}: no conflict draft"
-        );
+        let report = upload(&imap, &store, account, LATER * 3).await;
+        assert_eq!(report.conflicts, 0, "{case}");
         let live = live_drafts(&imap).await;
-        assert_eq!(live.len(), 1, "{uploaded_first}: {live:?}");
-        assert!(live[0].1.contains("Version three"));
+        assert_eq!(live.len(), 1, "{case}: {live:?}");
+        let want = if edit_after {
+            "Version three"
+        } else if uploaded_first {
+            "Version two"
+        } else {
+            "Version one"
+        };
+        assert!(live[0].1.contains(want), "{case}: {live:?}");
+        assert!(
+            store
+                .draft_upload_leftovers(account)
+                .expect("read")
+                .is_empty(),
+            "{case}"
+        );
         let drafts = store.list_drafts(account).expect("list");
-        assert_eq!(drafts.len(), 1, "{uploaded_first}: {drafts:?}");
-        assert!(store.draft_upload_floor(id).expect("read").is_none());
+        assert_eq!(drafts.len(), 1, "{case}: {drafts:?}");
+        assert_eq!(drafts[0].server_uid, Some(live[0].0), "{case}");
     }
 }
 

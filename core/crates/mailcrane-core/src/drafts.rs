@@ -1004,12 +1004,17 @@ async fn upload_one(
     // at or above that try's UIDNEXT, is taken as this upload, and the rest go
     // with the old copy below. One the server won't send (refused, or
     // answered without its body, #2466) may be ours too: it is neither
-    // taken as another client's nor deleted unchecked, and the floor stays
-    // so the next upload reads it again (#2476 review).
+    // taken as another client's nor deleted unchecked, and goes to the
+    // leftovers, which the next pass reads again (#2476 review). The
+    // draft's own known copy is never among them: it goes as before.
     let (leftovers, unread): (BTreeSet<u32>, BTreeSet<u32>) = match &floor {
         Some(f) => sent_here(session, before.range(f.first_uidnext..).copied(), &f.hashes).await?,
         None => (BTreeSet::new(), BTreeSet::new()),
     };
+    let unread: BTreeSet<u32> = unread
+        .into_iter()
+        .filter(|uid| Some(*uid) != ours)
+        .collect();
     let adopted = floor
         .as_ref()
         .filter(|f| f.version == draft.version)
@@ -1156,10 +1161,15 @@ async fn upload_one(
         // With the new copy known and gone, no try is left unfinished: an
         // undo then uploads afresh (#2205 review). Unknown, the floor stays,
         // so the next upload still finds that copy as a leftover.
-        if new_uid.is_some() && unread.is_empty() {
-            store
-                .set_draft_upload_floor(draft.id, None)
-                .map_err(store_error)?;
+        // Copies the server wouldn't send go to the leftovers with the
+        // floor (#2476 review), for the next pass to read again.
+        if new_uid.is_some() {
+            if unread.is_empty() {
+                store.set_draft_upload_floor(draft.id, None)
+            } else {
+                store.leave_draft_upload_leftovers(draft.id)
+            }
+            .map_err(store_error)?;
         }
         return Ok(kept);
     }
@@ -1189,33 +1199,24 @@ async fn upload_one(
     // moment (#2056, as #1996 does after a send). If it still fails, the
     // floor written before the APPEND stays, and the next try adopts the
     // copy rather than append again or keep it as a conflict (#2205).
-    // A leftover the server wouldn't send keeps the floor (#2476 review):
-    // read before `draft_uploaded` clears it, and put back after, with no
-    // version or UIDNEXT a later upload could adopt from, so the next
-    // upload still knows that copy as ours rather than import it as a
-    // conflict.
-    let kept_floor = if unread.is_empty() {
-        None
-    } else {
-        store
-            .draft_upload_floor(draft.id)
-            .map_err(store_error)?
-            .map(|f| DraftUploadFloor {
-                uidnext: u32::MAX,
-                version: i64::MIN,
-                ..f
-            })
-    };
+    // Copies the server wouldn't send go to the leftovers with the floor,
+    // in the same write (#2476 review): every pass reads them again and
+    // deletes them once they match, and the draft's own copy, known to
+    // the store, is never among those deleted. With the new copy unknown
+    // as well, nothing tells it from them: the floor stays and the upload
+    // waits, so the next try adopts the new copy (#1924).
+    if !unread.is_empty() && new_uid.is_none() {
+        return Err(ChangeError::Refused { transient: true });
+    }
     crate::outbox::retrying("an uploaded draft", || {
-        store.draft_uploaded(draft.id, draft.version, folder, new_uid)
+        if unread.is_empty() {
+            store.draft_uploaded(draft.id, draft.version, folder, new_uid)
+        } else {
+            store.draft_uploaded_leaving_leftovers(draft.id, draft.version, folder, new_uid)
+        }
     })
     .await
     .map_err(store_error)?;
-    if let Some(f) = &kept_floor {
-        store
-            .set_draft_upload_floor(draft.id, Some(f))
-            .map_err(store_error)?;
-    }
     Ok(kept)
 }
 
