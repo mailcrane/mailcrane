@@ -792,21 +792,26 @@ fn open_gives_up_not_while_the_open_before_it_is_still_downloading() {
 
     // Timed from before the first open starts, so the whole trickle falls
     // inside and no stall of the runner before the second starts shortens
-    // it (#2471 review).
+    // it; read as soon as the second returns, before the first is joined,
+    // so a second that skipped the queue still fails it (#2471 review).
     let started = Instant::now();
     let (first, second) = std::thread::scope(|scope| {
         let first = scope.spawn(|| engine.fetch_body(list[0]));
         // The first holds the connection and hears its server; the second
         // queues behind it.
         until_heard_by_the_pool(&engine, account, before);
-        let queued = Instant::now();
         let second = engine.fetch_body(list[1]);
-        (first.join().expect("first"), (second, queued.elapsed()))
+        let took = started.elapsed();
+        (first.join().expect("first"), (second, took))
     });
     assert_eq!(first, Ok(()));
     assert_eq!(second.0, Ok(()), "the second open, after {:?}", second.1);
-    // The only bound on time, a lower one: the scenario outlasted the limit.
-    waited_past_the_limit(started);
+    // The only bound on time, a lower one: the wait outlasted the limit.
+    assert!(
+        second.1 > SLOW_LIMIT,
+        "it waited past the limit: {:?}",
+        second.1
+    );
     assert!(errors(&listener).is_empty());
     assert!(body_of(&path, list[1]).is_some());
 }
@@ -986,7 +991,8 @@ fn until_heard_by_the_pool(engine: &SyncEngine, account: AccountId, before: Opti
 /// Asserts that more than [`SLOW_LIMIT`] has passed since `started`, taken
 /// before the holder whose answer trickles was started: the holder can't
 /// let go before its trickle ends, so a runner stall at any point can't
-/// make this fail, only lengthen it (#2471 review).
+/// make this fail, only lengthen it (#2471 review). Call it as soon as the
+/// waiter returns, before joining the holder, or it proves nothing.
 fn waited_past_the_limit(started: Instant) {
     let took = started.elapsed();
     assert!(took > SLOW_LIMIT, "it waited past the limit: {took:?}");
