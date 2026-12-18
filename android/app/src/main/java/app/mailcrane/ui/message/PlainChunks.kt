@@ -134,7 +134,9 @@ private fun cutPoint(
  * Whether the character at [at] in [text] belongs with the one before it, so a cut must not go between them: the
  * halves of a surrogate pair, a joiner on either side, a variation selector, an emoji skin-tone modifier or tag, a
  * combining mark (supplementary ones too, read by code point), or the second regional indicator of a flag. [start]
- * is where the current piece starts, a place where no flag is open, for counting regional indicators.
+ * is where the current piece starts, a place where no flag is open, for counting regional indicators. Callers keep
+ * `start < at < text.length`, so the reads at [at] and before it are in the text (AGENTS.md §3; the random test in
+ * PlainChunksTest checks it on arbitrary text).
  */
 private fun joinsPrevious(
     text: String,
