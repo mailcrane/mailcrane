@@ -33,7 +33,7 @@ not in the merge queue: a stuck auto-queue or a lapsed app token; #951, rule 120
 
 In the ALERTS table (sweep-alerts.ps1), each failing the sweep and in `-Out json`'s `alerts`: SEAT-BLOCKED (#1464: a
 running seat with a board item In progress whose newest session log ends with a tool call with no result for over
-20 min), MAIN PUSH FAILED (#1464: the newest completed ci.yml push run on main didn't succeed; its sha and failing
+20 min; a seat waiting on a foreground sub-agent is judged by that sub-agent's newest transcript, #2521), MAIN PUSH FAILED (#1464: the newest completed ci.yml push run on main didn't succeed; its sha and failing
 job), QUEUE BLOCKED
 (#2128: a cleared head auto-queue refused, with the reason from its note on that head, the owner and the
 note's age) and STAGE-WAIT (#2129: a fleet PR waiting too long for the seat that owns its next step: review

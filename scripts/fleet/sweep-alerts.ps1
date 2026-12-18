@@ -42,6 +42,7 @@ $AlertFindingsRedispatchMinutes = 90
 $AlertTunnelMinutes = 10
 # SEAT-BLOCKED (#1464): how long a tool call may sit with no result before the seat is flagged.
 $SeatBlockedMinutes = 20
+$SeatBlockedAgentCapMinutes = 60   # a pending Agent call with no sub-agent transcript this long is unknown, not silent (#2521)
 # QUEUE BLOCKED (#2128): how long after auto-queue's note a head still not queued gets a row (as UNQUEUED).
 $QueueBlockedMinutes = 10
 # STAGE-WAIT thresholds (#2129), the lead's: a row at the threshold, none a minute under it.
@@ -358,7 +359,31 @@ function Get-SeatBlockedRows($Tasks, $Logs, [datetime] $At) {
         # Pending: the tool calls with no result, comma-separated (a parallel batch has several); Agent and Task
         # calls alone are left out, but a sibling call in the same batch still counts.
         $tool = (@("$($log.Pending)" -split ',' | Where-Object { $_ -and $_ -notin 'Agent', 'Task' }) -join ', ')
-        if (-not $tool) { continue }
+        if (-not $tool) {
+            # Only Agent/Task calls pending (#2521): the seat's own log is quiet while a foreground sub-agent works, so
+            # look at the newest sub-agent transcript written since the call. Parallel sub-agents: the newest decides,
+            # so one stuck beside one that works is not flagged (accepted).
+            if (-not "$($log.Pending)") { continue }
+            $sub = $log.Sub
+            if (-not $sub) {
+                if (-not $log.PSObject.Properties['Sub']) { continue }   # a state without the field (an older caller): today's behaviour
+                $callMins = if ($log.Modified) { ($At - ([datetime]$log.Modified).ToUniversalTime()).TotalMinutes } else { 0 }
+                if ($callMins -gt $SeatBlockedAgentCapMinutes) {
+                    $rows += New-AlertRow 'SEAT-BLOCKED' "mailbot.$seat" "unknown: $seat has had an Agent call with no result for $([int][Math]::Floor($callMins)) min and no sub-agent transcript was found (it has $($t.Item) in progress); look at its window by hand."
+                }
+                continue
+            }
+            if ($sub.Unreadable) {
+                $rows += New-AlertRow 'SEAT-BLOCKED' "mailbot.$seat" "unknown: the end of $seat's newest sub-agent transcript couldn't be read (it has $($t.Item) in progress); look at its window by hand."
+                continue
+            }
+            $subTool = (@("$($sub.SubPending)" -split ',' | Where-Object { $_ }) -join ', ')
+            if (-not $subTool) { continue }
+            $subMins = ($At - ([datetime]$sub.SubModified).ToUniversalTime()).TotalMinutes
+            if ($subMins -le $SeatBlockedMinutes) { continue }
+            $rows += New-AlertRow 'SEAT-BLOCKED' "mailbot.$seat" "its newest sub-agent transcript ends with a $(Format-AlertText $subTool 40) call with no result for $([int][Math]::Floor($subMins)) min while $($t.Item) is in progress: the sub-agent is probably waiting on a prompt or hung. Look at $seat's window and answer it, or dev_wake it; restart per docs/fleet.md if it is stuck."
+            continue
+        }
         $mins = ($At - ([datetime]$log.Modified).ToUniversalTime()).TotalMinutes
         if ($mins -le $SeatBlockedMinutes) { continue }
         $rows += New-AlertRow 'SEAT-BLOCKED' "mailbot.$seat" "its newest session log ends with a $(Format-AlertText $tool 40) call with no result for $([int][Math]::Floor($mins)) min while $($t.Item) is in progress: it is probably waiting on a prompt or hung. Look at its window and answer it, or dev_wake it; restart per docs/fleet.md if it is stuck."
@@ -383,7 +408,54 @@ function Get-InProgressSeatTasks($Data, [string[]] $Running) {
         })
 }
 
-# One seat's newest session log, read cheaply (#1464): @{ Found; Modified (UTC); Pending; Unreadable }. Pending is the
+# The newest sub-agent transcript of a session written at or after $Since (#2521): @{ SubModified (UTC); SubPending;
+# Unreadable }, or $null when there is none. Transcripts live in <session id>/subagents/agent-*.jsonl next to the
+# session's <session id>.jsonl; their conversation records carry isSidechain true. Same tail read (512 KB, shared) as
+# the seat's own log. SubPending is the tool calls after the last result, else ''. The newest file decides, and an
+# unreadable one is Unreadable, never skipped for an older file.
+function Read-SubAgentState([string] $SessionDir, $Since) {
+    if (-not $SessionDir -or -not (Test-Path -LiteralPath $SessionDir)) { return $null }
+    $subs = @(Get-ChildItem -LiteralPath $SessionDir -Filter 'agent-*.jsonl' -File -ErrorAction SilentlyContinue |
+            Where-Object { -not $Since -or $_.LastWriteTimeUtc -ge $Since } | Sort-Object LastWriteTimeUtc -Descending)
+    if ($subs.Count -eq 0) { return $null }
+    $f = $subs[0]
+    try {
+        $stream = [IO.File]::Open($f.FullName, 'Open', 'Read', 'ReadWrite')
+        try {
+            $take = [int][Math]::Min($stream.Length, 512KB)
+            $null = $stream.Seek(-$take, 'End')
+            $buf = New-Object byte[] $take
+            $got = $stream.Read($buf, 0, $take)
+            $text = [Text.Encoding]::UTF8.GetString($buf, 0, $got)
+            $cut = $take -lt $stream.Length
+        } finally { $stream.Dispose() }
+        $lines = @($text.Split("`n"))
+        if ($cut -and $lines.Count -gt 0) { $lines = @($lines | Select-Object -Skip 1) }
+        Add-Type -AssemblyName System.Web.Extensions
+        $parser = New-Object System.Web.Script.Serialization.JavaScriptSerializer
+        $parser.MaxJsonLength = [int]::MaxValue
+        $parser.RecursionLimit = 1000
+        $tools = @()
+        $found = $false
+        for ($i = $lines.Count - 1; $i -ge 0; $i--) {
+            $line = $lines[$i].Trim()
+            if (-not ($line.StartsWith('{') -and ($line -match '"type":"(assistant|user)"'))) { continue }
+            try { $rec = $parser.DeserializeObject($line) } catch { return [pscustomobject]@{ SubModified = $f.LastWriteTimeUtc; SubPending = ''; Unreadable = $true } }
+            if ($rec -isnot [System.Collections.IDictionary] -or "$($rec['type'])" -notin 'assistant', 'user') { continue }
+            $found = $true
+            if ("$($rec['type'])" -eq 'user') { break }
+            $msg = $rec['message']
+            if ($msg -is [System.Collections.IDictionary] -and $msg['content'] -is [System.Collections.IEnumerable] -and $msg['content'] -isnot [string]) {
+                foreach ($c in @($msg['content'])) { if ($c -is [System.Collections.IDictionary] -and "$($c['type'])" -eq 'tool_use') { $tools += "$($c['name'])" } }
+            }
+        }
+        if (-not $found) { return [pscustomobject]@{ SubModified = $f.LastWriteTimeUtc; SubPending = ''; Unreadable = $true } }
+        return [pscustomobject]@{ SubModified = $f.LastWriteTimeUtc; SubPending = ($tools -join ','); Unreadable = $false }
+    } catch { return [pscustomobject]@{ SubModified = $null; SubPending = ''; Unreadable = $true } }
+}
+
+# One seat's newest session log, read cheaply (#1464): @{ Found; Modified (UTC); Pending; Unreadable; Sub }. Sub is Read-SubAgentState's answer when only Agent/Task
+# calls are pending (#2521), else $null. Pending is the
 # names of the tool calls with no result, comma-separated (a parallel batch has several), else ''. $Root holds the
 # project folders (~/.claude/projects). The log is the newest *.jsonl, in a folder named like mailcrane, whose first
 # 40 lines hold `"customTitle":"mailbot.<seat>"` (as seat-memory.ps1 finds it). Only the last 512 KB is read; the
@@ -422,6 +494,7 @@ function Read-SeatLogState([string] $Root, [string] $Seat) {
             # Walk back from the end: the newest conversation record decides. A parallel batch is one assistant record per
             # call, with the results after the last call, so collect every tool call back to the newest user record.
             $tools = @()
+            $agentSince = $null
             $found = $false
             for ($i = $lines.Count - 1; $i -ge 0; $i--) {
                 $line = $lines[$i].Trim()
@@ -432,11 +505,22 @@ function Read-SeatLogState([string] $Root, [string] $Seat) {
                 if ("$($rec['type'])" -eq 'user') { break }
                 $msg = $rec['message']
                 if ($msg -is [System.Collections.IDictionary] -and $msg['content'] -is [System.Collections.IEnumerable] -and $msg['content'] -isnot [string]) {
-                    foreach ($c in @($msg['content'])) { if ($c -is [System.Collections.IDictionary] -and "$($c['type'])" -eq 'tool_use') { $tools += "$($c['name'])" } }
+                    foreach ($c in @($msg['content'])) {
+                        if ($c -is [System.Collections.IDictionary] -and "$($c['type'])" -eq 'tool_use') {
+                            $tools += "$($c['name'])"
+                            if ("$($c['name'])" -in 'Agent', 'Task') { try { $agentSince = ([datetime]::Parse("$($rec['timestamp'])", [Globalization.CultureInfo]::InvariantCulture, 'RoundtripKind')).ToUniversalTime() } catch { $agentSince = $f.LastWriteTimeUtc } }
+                        }
+                    }
                 }
             }
             if (-not $found) { return [pscustomobject]@{ Found = $true; Modified = $f.LastWriteTimeUtc; Pending = ''; Unreadable = $true } }
-            return [pscustomobject]@{ Found = $true; Modified = $f.LastWriteTimeUtc; Pending = ($tools -join ','); Unreadable = $false }
+            $sub = $null
+            if ($tools.Count -gt 0 -and -not @($tools | Where-Object { $_ -notin 'Agent', 'Task' })) {
+                # The call time is the oldest pending Agent record (the walk goes backwards, so the last one set); an
+                # older sub-agent file from earlier in the session doesn't count.
+                $sub = Read-SubAgentState (Join-Path (Join-Path $f.DirectoryName $f.BaseName) 'subagents') $agentSince
+            }
+            return [pscustomobject]@{ Found = $true; Modified = $f.LastWriteTimeUtc; Pending = ($tools -join ','); Unreadable = $false; Sub = $sub }
         } catch { return [pscustomobject]@{ Found = $true; Modified = $null; Pending = ''; Unreadable = $true } }   # unreadable: never fall back to an older log
     }
     return $none

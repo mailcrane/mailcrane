@@ -1510,6 +1510,19 @@ Check (@(Get-SeatBlockedRows $sbTasks (New-SeatLog 300 'Agent,Task') $aNow).Coun
 $sbb = @(Get-SeatBlockedRows $sbTasks (New-SeatLog 300 'Bash,Agent') $aNow)
 Check ($sbb.Count -eq 1 -and $sbb[0].Detail -match 'Bash call') 'SEAT-BLOCKED counts a Bash call waiting beside an Agent call in one batch' 'SEAT-BLOCKED leaves out a pending Agent call (a sub-agent is running)'
 Check (@(Get-SeatBlockedRows $sbTasks (New-SeatLog -30) $aNow).Count -eq 0) 'SEAT-BLOCKED is absent for a log dated in the future (clock skew)'
+# #2521: a seat whose pending calls are only Agent/Task is judged by its newest sub-agent transcript.
+function New-AgentSeatLog($MainMin, $Sub) { @{ dev1 = [pscustomobject]@{ Found = $true; Modified = $aNow.AddMinutes(-$MainMin); Pending = 'Agent'; Unreadable = $false; Sub = $Sub } } }
+function New-SubState($Min, $Tool = 'Bash', $Unreadable = $false) { [pscustomobject]@{ SubModified = $aNow.AddMinutes(-$Min); SubPending = $Tool; Unreadable = $Unreadable } }
+$sg = @(Get-SeatBlockedRows $sbTasks (New-AgentSeatLog 40 (New-SubState 21)) $aNow)
+Check ($sg.Count -eq 1 -and $sg[0].Flag -eq 'SEAT-BLOCKED' -and $sg[0].Detail -match 'sub-agent' -and $sg[0].Detail -match 'Bash' -and $sg[0].Detail -match '21 min' -and $sg[0].Ref -match 'dev1') "SEAT-BLOCKED flags a quiet sub-agent with a pending Bash call behind an Agent call (got $($sg | ConvertTo-Json -Compress))"
+Check (@(Get-SeatBlockedRows $sbTasks (New-AgentSeatLog 40 (New-SubState 5)) $aNow).Count -eq 0) 'SEAT-BLOCKED is absent when the sub-agent wrote 5 minutes ago'
+Check (@(Get-SeatBlockedRows $sbTasks (New-AgentSeatLog 40 (New-SubState 20)) $aNow).Count -eq 0) 'SEAT-BLOCKED is absent for a sub-agent quiet exactly 20 minutes'
+Check (@(Get-SeatBlockedRows $sbTasks (New-AgentSeatLog 90 (New-SubState 300 '')) $aNow).Count -eq 0) 'SEAT-BLOCKED is absent when the sub-agent log ends with a result or text'
+Check (@(Get-SeatBlockedRows $sbTasks (New-AgentSeatLog 30 $null) $aNow).Count -eq 0) 'SEAT-BLOCKED is absent for an Agent call with no sub-agent transcript, under the 60-minute cap'
+$sc = @(Get-SeatBlockedRows $sbTasks (New-AgentSeatLog 61 $null) $aNow)
+Check ($sc.Count -eq 1 -and $sc[0].Detail -match '^unknown' -and $sc[0].Detail -match 'no sub-agent transcript') 'SEAT-BLOCKED is an unknown row for an Agent call pending over 60 minutes with no transcript'
+$sw = @(Get-SeatBlockedRows $sbTasks (New-AgentSeatLog 40 (New-SubState 300 '' $true)) $aNow)
+Check ($sw.Count -eq 1 -and $sw[0].Detail -match '^unknown' -and $sw[0].Detail -match 'sub-agent') 'SEAT-BLOCKED is an unknown row for an unreadable sub-agent transcript'
 Check (@(Get-SeatBlockedRows @() (New-SeatLog 300) $aNow).Count -eq 0) 'SEAT-BLOCKED is absent for a seat with no in-progress task'
 $su = @(Get-SeatBlockedRows $sbTasks @{} $aNow)
 Check ($su.Count -eq 1 -and $su[0].Detail -match '^unknown: no readable session log for dev1') 'SEAT-BLOCKED says so when the log is not found, and does not guess'
@@ -1575,6 +1588,38 @@ try {
     Check ((Read-SeatLogState $slDir 'dev1').Unreadable) 'Read-SeatLogState: an unparsable newest line is unreadable, not an older pending call'
     Set-Content -LiteralPath $f1 -Encoding utf8 -Value @($title, $book)
     Check ((Read-SeatLogState $slDir 'dev1').Unreadable) 'Read-SeatLogState says unreadable when the tail holds no conversation line'
+    # #2521: sub-agent transcripts live in <session id>/subagents/agent-*.jsonl, their records marked isSidechain.
+    $ts = $aNow.AddMinutes(-60).ToString('o')
+    $agentCall = '{"type":"assistant","timestamp":"' + $ts + '","message":{"content":[{"type":"tool_use","id":"t5","name":"Agent","input":{}}]}}'
+    $subDir = Join-Path $slProj 'a\subagents'
+    New-Item -ItemType Directory -Force $subDir | Out-Null
+    $subUse = '{"type":"assistant","isSidechain":true,"agentId":"x1","message":{"content":[{"type":"tool_use","id":"s1","name":"Bash","input":{}}]}}'
+    $subRes = '{"type":"user","isSidechain":true,"agentId":"x1","message":{"content":[{"type":"tool_result","tool_use_id":"s1","content":"ok"}]}}'
+    $subAtt = '{"type":"attachment","isSidechain":true,"attachment":{"type":"x"}}'
+    Set-Content -LiteralPath $f1 -Encoding utf8 -Value @($title, $agentCall)
+    (Get-Item $f1).LastWriteTimeUtc = $aNow.AddMinutes(-59)
+    Check ($null -eq (Read-SeatLogState $slDir 'dev1').Sub) 'Read-SeatLogState: a pending Agent call with no subagents folder has no sub state'
+    $fOld = Join-Path $subDir 'agent-old.jsonl'
+    Set-Content -LiteralPath $fOld -Encoding utf8 -Value @($book, $subUse)
+    (Get-Item $fOld).LastWriteTimeUtc = $aNow.AddMinutes(-200)
+    Check ($null -eq (Read-SeatLogState $slDir 'dev1').Sub) 'Read-SeatLogState: a transcript older than the pending Agent call does not count'
+    $fNew = Join-Path $subDir 'agent-new.jsonl'
+    Set-Content -LiteralPath $fNew -Encoding utf8 -Value @($book, $subRes, $subUse, $subAtt)
+    (Get-Item $fNew).LastWriteTimeUtc = $aNow.AddMinutes(-30)
+    $ss = Read-SeatLogState $slDir 'dev1'
+    Check ($ss.Sub -and $ss.Sub.SubPending -eq 'Bash' -and -not $ss.Sub.Unreadable -and [Math]::Abs(($ss.Sub.SubModified - $aNow.AddMinutes(-30)).TotalSeconds) -lt 2) "Read-SeatLogState finds the sub-agent's pending Bash call behind an attachment line (got $($ss | ConvertTo-Json -Compress))"
+    Set-Content -LiteralPath $fNew -Encoding utf8 -Value @($book, $subUse, $subRes)
+    (Get-Item $fNew).LastWriteTimeUtc = $aNow.AddMinutes(-30)
+    Check ((Read-SeatLogState $slDir 'dev1').Sub.SubPending -eq '') 'Read-SeatLogState: a sub-agent call followed by its result is not pending'
+    Set-Content -LiteralPath $fNew -Encoding utf8 -Value @($book, $subUse, '{"type":"user","isSidechain":true,"message":{"content":[')
+    (Get-Item $fNew).LastWriteTimeUtc = $aNow.AddMinutes(-30)
+    Check ((Read-SeatLogState $slDir 'dev1').Sub.Unreadable) 'Read-SeatLogState: an unparsable sub-agent line is unreadable, not an older pending call'
+    $lock = [IO.File]::Open($fNew, 'Open', 'ReadWrite', 'None')
+    try { $sl = Read-SeatLogState $slDir 'dev1' } finally { $lock.Dispose() }
+    Check ($sl.Sub.Unreadable) 'Read-SeatLogState: a sub-agent transcript that cannot be opened is unreadable, not skipped for an older file'
+    Set-Content -LiteralPath $f1 -Encoding utf8 -Value @($title, $toolUse, $agentCall)
+    (Get-Item $f1).LastWriteTimeUtc = $aNow.AddMinutes(-59)
+    Check ($null -ne (Read-SeatLogState $slDir 'dev1').Pending -and $null -eq (Read-SeatLogState $slDir 'dev1').Sub) 'Read-SeatLogState: a Bash call beside the Agent call is judged on the seat log, with no sub state'
 } finally { Remove-Item -Recurse -Force -LiteralPath $slDir -ErrorAction SilentlyContinue }
 
 # End to end: both rows print, are counted, and fail the sweep.
