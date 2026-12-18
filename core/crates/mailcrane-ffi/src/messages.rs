@@ -1211,8 +1211,8 @@ impl<'a> Protected<'a> {
         // it: S/MIME protects only the whole message.
         let smime = opened.status.scheme == pgp::Scheme::Smime;
         // Only a decrypted copy replaces the stored parts. An opaque signed S/MIME message is
-        // shown from its signed content, but its `smime.p7m` stays listed: the signed original,
-        // which sync's paperclip counts too (#1405).
+        // shown from its signed content beside its stored parts; its own `smime.p7m` isn't one
+        // of them, as sync's paperclip doesn't count it (#1405, #2443).
         let decrypted = opened.status.encryption == pgp::Encryption::Decrypted;
         Self {
             opened: shown.is_some(),
