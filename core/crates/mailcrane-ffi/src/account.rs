@@ -462,7 +462,9 @@ async fn add_oauth_with(
 }
 
 /// [`add_oauth_with`], revoking as `how` says the new refresh token of an
-/// account removed while it was attached (#2393).
+/// account removed while it was attached (#2393), or of one whose attach
+/// failed (#2413): that account is removed as [`remove_account_revoking`]
+/// does it, so nothing of it stays stored or live.
 async fn add_oauth_revoking(
     db_path: &str,
     secrets: &dyn SecretStore,
@@ -491,7 +493,8 @@ async fn add_oauth_revoking(
     core::check_oauth_account(config, &token, options).await?;
     let store = Store::open(db_path).map_err(|_| AddAccountError::SaveFailed)?;
     let id = core::save_oauth_account(&store, config, provider)?;
-    // Removed while the token was written (#2393): `attach_with` revokes it.
+    // Removed while the token was written (#2393), or the write failed
+    // (#2413): `attach_with` revokes it.
     let attached = crate::oauth::attach_with(
         secrets,
         &Store::scope_of(db_path),
@@ -502,7 +505,14 @@ async fn add_oauth_revoking(
     )
     .await;
     if attached.is_err() {
-        let _ = store.delete_account(id);
+        // Through the removal path, not a bare row delete (#2413): it
+        // tombstones the id, deletes what the attach may have stored (a
+        // keychain that wrote and then failed, or a token kept for a removal
+        // under way) and revokes it. The token a failed write dropped was
+        // already revoked by the attach. `NotFound`: another removal deleted
+        // the row and revokes what it found. Not waited for.
+        drop(store);
+        drop(remove_account_revoking(db_path, secrets, id.0, how));
         return Err(AddAccountError::SaveFailed);
     }
     Ok(id.0)
