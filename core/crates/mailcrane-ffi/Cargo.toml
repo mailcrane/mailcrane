@@ -31,6 +31,9 @@ mailcrane-core = { path = "../mailcrane-core" }
 mailcrane-imap = { path = "../mailcrane-imap" }
 mailcrane-jmap = { path = "../mailcrane-jmap" }
 mailcrane-mime = { path = "../mailcrane-mime" }
+# The S/MIME key and validator traits the app implements (#666). Never with
+# `test-key-ops` here: mailcrane-smime's tests/guards.rs fails the build if so.
+mailcrane-smime = { path = "../mailcrane-smime" }
 mailcrane-store = { path = "../mailcrane-store" }
 thiserror = "2.0.21"
 tracing = "0.1"
@@ -48,6 +51,8 @@ rustls-platform-verifier = "0.7.1"
 [dev-dependencies]
 tokio = { version = "1.54.1", features = ["macros", "rt-multi-thread", "time"] }
 mailcrane-testkit = { path = "../mailcrane-testkit" }
+# The in-memory keystore and validator behind the fake platform, tests only.
+mailcrane-smime = { path = "../mailcrane-smime", features = ["test-key-ops"] }
 # Already in the tree (mailcrane-store); tests use it to damage a database.
 rusqlite = { version = "0.43.0", features = ["bundled"] }
 tempfile = "3.27.0"
