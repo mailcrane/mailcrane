@@ -945,7 +945,8 @@ pub async fn gone_after_refused_select(
 }
 
 /// Saves a complete `LIST` with [`save_folder_list`] and tells `listener`
-/// what it changed: a `FolderChanged` for each removed folder, and the moves
+/// what it changed: a `FolderChanged` for each removed folder and each one
+/// marked not selectable (#2480), and the moves
 /// queued into them that were undone (#1430). Every path that saves a
 /// folder list goes through here, so none undoes a move silently (#1567
 /// review). Returns the listed folders' ids, in order.
@@ -956,7 +957,7 @@ pub(crate) fn save_listed_folders(
     listener: &dyn EventListener,
 ) -> Result<Vec<FolderId>, ImapError> {
     let saved = save_folder_list(store, account, folders)?;
-    for folder in saved.removed {
+    for folder in saved.removed.into_iter().chain(saved.marked) {
         listener.on_event(CoreEvent::FolderChanged { folder_id: folder });
     }
     crate::actions::report_moves_dropped(listener, account, saved.dropped);

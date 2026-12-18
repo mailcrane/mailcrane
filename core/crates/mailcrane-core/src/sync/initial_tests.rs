@@ -645,6 +645,83 @@ async fn gmail_layout_syncs_every_folder_and_never_selects_the_noselect_parent()
 }
 
 #[tokio::test]
+async fn a_stored_folder_whose_name_holds_a_nul_is_passed_over_not_failed() {
+    // #2480: a folder stored under a name holding a NUL before #2476 can
+    // never be selected (CHAR8 excludes NUL, so not even a literal carries
+    // it): every pass used to fail on it before sending anything. Once the
+    // list is saved it is not selectable, and syncing it does nothing, as
+    // for a `\Noselect` folder.
+    let imap = FakeImap::builder()
+        .user(USER, PASSWORD)
+        .folder("INBOX", raws(3))
+        .folder("Arc\0hive", raws(2))
+        .start()
+        .await
+        .expect("fake imap starts");
+    let (store, account, inbox) = setup();
+    let nul = store
+        .upsert_folder(&NewFolder {
+            account_id: account,
+            remote_name: "Arc\0hive".into(),
+            display_name: "Arc\0hive".into(),
+            delimiter: Some("/".into()),
+            role: None,
+            uidvalidity: Some(UV),
+            uidnext: Some(3),
+            highestmodseq: None,
+            is_subscribed: true,
+            selectable: true,
+            virtual_role: None,
+        })
+        .expect("folder");
+    stored_header(&store, nul, 1);
+    stored_header(&store, nul, 2);
+    let events = Events::default();
+    let mut session = connect(&imap).await;
+    let listed = session.list_folders().await.expect("list");
+    assert!(listed.skipped.contains("Arc\0hive"), "{listed:?}");
+    crate::account::stored::save_listed_folders(&store, account, &listed, &events).expect("save");
+    let row = store.get_folder(nul).expect("get").expect("kept");
+    assert!(!row.details.selectable);
+    // The app is told the folder changed (#2480 review).
+    assert!(events
+        .all()
+        .iter()
+        .any(|e| matches!(e, CoreEvent::FolderChanged { folder_id } if *folder_id == nul)));
+
+    let mut syncer = FolderSyncer::new(
+        &store,
+        &mut session,
+        &events,
+        account,
+        SyncConfig::default(),
+    );
+    for folder in [inbox, nul] {
+        syncer
+            .sync_folder(folder)
+            .await
+            .unwrap_or_else(|e| panic!("sync {folder:?}: {e:?}"));
+    }
+    assert_eq!(
+        syncer.sync_changes(nul).await.expect("skip").strategy,
+        super::super::Strategy::NotSelectable
+    );
+    assert_eq!(syncer.load_older(nul, 10).await.expect("skip"), 0);
+    assert!(events
+        .all()
+        .iter()
+        .all(|e| !matches!(e, CoreEvent::SyncError { .. })));
+    // Its messages are kept, and only the Inbox was opened.
+    assert_eq!(store.list_uids(nul).expect("uids").len(), 2);
+    assert_eq!(store.list_uids(inbox).expect("uids").len(), 3);
+    let opened = imap.selected_folders().await;
+    assert!(
+        !opened.is_empty() && opened.iter().all(|n| n == "INBOX"),
+        "{opened:?}"
+    );
+}
+
+#[tokio::test]
 async fn a_refused_select_logs_the_command_and_error_but_no_server_text() {
     // The fake lists the folder as `\Noselect` and answers its SELECT with
     // "NO [NONEXISTENT] no such folder". Still listed, so it is kept and the

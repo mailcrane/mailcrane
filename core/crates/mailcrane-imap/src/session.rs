@@ -93,16 +93,17 @@ pub struct ImapFolder {
 }
 
 /// What [`Session::list_folders`] returns: the folders, and the names it
-/// skipped for being too long (#1286). [`save_folder_list`] keeps a stored
-/// folder whose name was skipped, and removes one the server no longer
-/// lists at all (#1286 review). It derefs to the folders, and one built
+/// skipped for being too long (#1286) or holding a NUL (#2476).
+/// [`save_folder_list`] keeps a stored folder whose name was skipped (one
+/// holding a NUL marked not selectable, #2480), and removes one the server
+/// no longer lists at all (#1286 review). It derefs to the folders, and one built
 /// from folders alone skips nothing.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct FolderList {
     /// The folders, in the order listed.
     pub folders: Vec<ImapFolder>,
-    /// The raw names over the length limit (1,000 bytes) that were valid UTF-8;
-    /// one that isn't can't match a stored name.
+    /// The raw names over the length limit (1,000 bytes) or holding a NUL
+    /// that were valid UTF-8; one that isn't can't match a stored name.
     pub skipped: HashSet<String>,
 }
 
@@ -1121,6 +1122,9 @@ pub struct SavedFolders {
     /// Moves queued into the removed folders, undone and dropped (#1430),
     /// for the caller to report.
     pub dropped: Vec<DroppedOp>,
+    /// Kept folders just marked not selectable because their name holds a
+    /// NUL (#2480), for the caller to report as changed. Empty once marked.
+    pub marked: Vec<FolderId>,
 }
 
 /// Saves listed folders to the store in one transaction, keyed by their
@@ -1278,11 +1282,31 @@ pub fn save_folder_list(
             }
         })
         .collect();
-    let (ids, dropped) = store.apply_folder_list(&renames, &rows, &removed)?;
+    // A stored name holding a NUL that `list_folders` skipped (#2476): the
+    // folder is still there, but CHAR8 excludes NUL (RFC 9051 §4.3), so no
+    // command can name it. It keeps its row and messages and is marked not
+    // selectable, so a sync passes over it as over a `\Noselect` folder
+    // instead of failing on it every pass (#2480). Nothing marks it
+    // selectable again: it isn't in `rows`. Stored names are `String`s, so
+    // one that isn't UTF-8 can't be stored and needs no case here. An empty
+    // list marks nothing, as it removes nothing.
+    let unselectable: Vec<FolderId> = if folders.is_empty() {
+        Vec::new()
+    } else {
+        stored
+            .iter()
+            .filter(|f| f.details.selectable && f.details.remote_name.contains('\0'))
+            .filter(|f| !listed.contains(f.details.remote_name.as_str()))
+            .filter(|f| folders.skipped.contains(&f.details.remote_name))
+            .map(|f| f.id)
+            .collect()
+    };
+    let (ids, dropped) = store.apply_folder_list(&renames, &rows, &removed, &unselectable)?;
     Ok(SavedFolders {
         ids,
         removed,
         dropped,
+        marked: unselectable,
     })
 }
 
