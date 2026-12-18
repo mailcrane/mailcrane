@@ -22,6 +22,10 @@ use std::time::Instant;
 
 /// The open limit in these tests.
 const LIMIT: Duration = Duration::from_secs(1);
+/// The open limit of a test in which a real-time gap must stay shorter
+/// than the limit (#2449): forty times a 200 ms pause, so only a stall of
+/// the runner longer than 7.8 s, not 0.8 s, can pass for silence.
+const SLOW_LIMIT: Duration = Duration::from_secs(8);
 /// The longest a call that honours the limit may take, however slow the
 /// runner: below the 30 s connect timeout and the 60 s command timeout an
 /// unbounded call runs into, above any slow-runner delay seen (14 s).
@@ -707,9 +711,11 @@ fn open_gives_up_not_on_a_reused_connection_silent_mid_job() {
 #[test]
 fn open_gives_up_not_while_the_open_before_it_is_still_downloading() {
     // Two cards of one conversation (#2220) on a slow but working server:
-    // the first body arrives a chunk every fifth of the limit, for three
-    // times the limit; the second open waits for the connection all that
-    // time and must not count it as silence (#2340 review).
+    // the first body arrives a chunk every fortieth of the limit, for more
+    // than the limit; the second open waits for the connection all that
+    // time and must not count it as silence (#2340 review). The limit is
+    // [`SLOW_LIMIT`] and the second starts once the first is heard, not
+    // after a sleep, so a slow runner can't decide it (#2449).
     let runtime = runtime_for_fakes();
     let raw = |n: usize| {
         format!(
@@ -730,34 +736,43 @@ fn open_gives_up_not_while_the_open_before_it_is_still_downloading() {
     let listener = Arc::new(Collect::default());
     let (_lease, engine, path, folder) = imap_engine_with(&dir, &imap, listener.clone());
     assert_eq!(engine.sync_folder(folder.0), Ok(2));
-    shorten(&engine);
+    engine.pool.set_config(PoolConfig {
+        open_limit: SLOW_LIMIT,
+        ..PoolConfig::default()
+    });
     listener.0.lock().expect("events").clear();
     let account = account_of(&path, folder);
+    // About 50 chunks of 22 bytes, 200 ms apart: some 10 s, longer than
+    // the limit, never silent for more than a fortieth of it. The pauses
+    // are the fake server's, so a faster runner doesn't shorten them.
     let trickle = twin(
         &runtime,
         &imap,
         Fault::TrickleOnce {
             text: "UID FETCH".into(),
-            chunk: raw(1).len() / 14,
-            every: LIMIT / 5,
+            chunk: raw(1).len() / 50,
+            every: Duration::from_millis(200),
         },
     );
     move_account(&path, account, imap.addr().port(), trickle.addr().port());
     *engine.extra_root_cert.lock().expect("lock") = Some(trickle.root_cert_der().to_vec());
     let list = ids(&path, folder);
+    let before = engine.pool.holder_heard(account);
 
     let (first, second) = std::thread::scope(|scope| {
         let first = scope.spawn(|| engine.fetch_body(list[0]));
-        // The first holds the connection by now; the second queues.
-        std::thread::sleep(LIMIT / 10);
+        // The first holds the connection and hears its server; the second
+        // queues behind it.
+        until_heard_by_the_pool(&engine, account, before);
         let started = Instant::now();
         let second = engine.fetch_body(list[1]);
         (first.join().expect("first"), (second, started.elapsed()))
     });
     assert_eq!(first, Ok(()));
     assert_eq!(second.0, Ok(()), "the second open, after {:?}", second.1);
+    // The only bound on time, a lower one: the wait outlasted the limit.
     assert!(
-        second.1 > LIMIT * 2,
+        second.1 > SLOW_LIMIT,
         "it waited past the limit: {:?}",
         second.1
     );
@@ -916,6 +931,21 @@ fn until_held_by_a_connection(gate: &super::prefetch::AccountGate) {
     let until = Instant::now() + Duration::from_secs(60);
     while gate.is_free() || gate.heard().is_none() {
         assert!(Instant::now() < until, "nothing took the lock");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+}
+
+/// Waits until a pooled call of `account` holds the connection and has
+/// heard from its server: the pool shows a count other than `before` (what
+/// it showed before that call started), with bytes in it (#2449).
+fn until_heard_by_the_pool(engine: &SyncEngine, account: AccountId, before: Option<(u64, u64)>) {
+    let until = Instant::now() + Duration::from_secs(60);
+    loop {
+        let now = engine.pool.holder_heard(account);
+        if now != before && now.is_some_and(|(_, bytes)| bytes > 0) {
+            return;
+        }
+        assert!(Instant::now() < until, "no call heard from its server");
         std::thread::sleep(Duration::from_millis(5));
     }
 }

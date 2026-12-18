@@ -313,6 +313,69 @@ mod tests {
     }
 
     #[test]
+    fn a_gap_is_not_silence_while_the_holder_is_busy() {
+        // The test holds the lock while a helper bumps the holder's count
+        // every 20 ms for 10 ticks, starting once the waiter has looked
+        // at it, then lets go (#2449). The bumps fall between the waiter's
+        // first look and the look after it takes the lock, so it hears
+        // them however its thread is scheduled: the outcome, not a margin
+        // of time, is what is checked; against the 2 s limit, the 20 ms
+        // gaps leave a stall of the runner almost 2 s of room.
+        let lock = Arc::new(Mutex::new(()));
+        let heard = Arc::new(AtomicU64::new(0));
+        let held = lock.lock().expect("lock");
+        let (looked_tx, looked_rx) = std::sync::mpsc::channel();
+        let waiter = {
+            let lock = lock.clone();
+            let heard = heard.clone();
+            std::thread::spawn(move || {
+                let mut deadline = Deadline::start(Duration::from_secs(2));
+                let started = deadline.quiet_since;
+                let got = deadline
+                    .lock(&lock, || {
+                        let _ = looked_tx.send(());
+                        Some(heard.load(Ordering::Relaxed))
+                    })
+                    .is_some();
+                (got, started, deadline)
+            })
+        };
+        looked_rx.recv().expect("the waiter looked");
+        let bumper = {
+            let heard = heard.clone();
+            std::thread::spawn(move || {
+                for _ in 0..10 {
+                    std::thread::sleep(Duration::from_millis(20));
+                    heard.fetch_add(1, Ordering::Relaxed);
+                }
+            })
+        };
+        bumper.join().expect("bumper");
+        drop(held);
+        let (got, started, deadline) = waiter.join().expect("waiter");
+        assert!(got, "gave up while the holder was hearing");
+        assert!(!deadline.expired());
+        // The silence started again at a bump: without that, the short
+        // wait alone would pass the two checks above.
+        assert!(deadline.quiet_since > started, "the bumps were not heard");
+    }
+
+    #[test]
+    fn a_held_lock_whose_count_is_frozen_expires() {
+        // The same wait with a count that never moves: a holder showing a
+        // count is not an answer unless it grows. The lock is held all
+        // along, so the outcome doesn't depend on the runner (#2449).
+        let lock = Mutex::new(());
+        let held = lock.lock().expect("lock");
+        let mut deadline = Deadline::start(Duration::from_millis(300));
+        let started = deadline.quiet_since;
+        assert!(deadline.lock(&lock, || Some(10)).is_none());
+        assert!(deadline.expired());
+        assert_eq!(deadline.quiet_since, started, "a frozen count was heard");
+        drop(held);
+    }
+
+    #[test]
     fn a_free_tokio_lock_is_taken_with_no_time_left() {
         let lock = tokio::sync::Mutex::new(());
         let mut deadline = Deadline::start(Duration::ZERO);
