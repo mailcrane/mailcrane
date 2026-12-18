@@ -1001,16 +1001,18 @@ fn count_announcements(gate: &super::prefetch::AccountGate) -> Arc<AtomicUsize> 
     count
 }
 
-/// Waits until `count` has reached `n`, and then a moment more for the
-/// last call to queue: between announcing and queueing it only takes the
-/// lock order's check, no I/O (#2467).
+/// Waits until `count` has reached `n`, and then 100 ms more for the last
+/// call to queue. The announcement comes just before the call queues on
+/// the mutex, which shows no queue to a test, so this last step is still
+/// a sleep: only the call's own few steps (the lock order's check, no
+/// I/O) are left to it, not its thread's start, as before (#2467).
 fn until_announced(count: &AtomicUsize, n: usize) {
     let until = Instant::now() + Duration::from_secs(60);
     while count.load(Ordering::SeqCst) < n {
         assert!(Instant::now() < until, "only {count:?} of {n} calls queued");
         std::thread::sleep(Duration::from_millis(5));
     }
-    std::thread::sleep(Duration::from_millis(50));
+    std::thread::sleep(Duration::from_millis(100));
 }
 
 /// Holds `gate` on a thread of its own, showing no bytes, until the
@@ -1277,8 +1279,9 @@ fn bounded_wait_keeps_its_place_ahead_of_a_waiter_queued_after_it() {
     // polled would lose the hand-over to a waiter queued after it.
     let gate = Arc::new(super::prefetch::AccountGate::default());
     let (release, holder) = hold_without_a_count(&gate);
-    // Each waiter queues once the one before it has: ordered by their
-    // announcements, not by sleeps a slow runner can outlast (#2467).
+    // Each waiter starts once the one before it has announced itself, not
+    // after a fixed sleep from its spawn, which had to cover the bounded
+    // wait building its runtime (#2467); see [`until_announced`].
     let announced = count_announcements(&gate);
     let order = Arc::new(Mutex::new(Vec::new()));
     let bounded = {
