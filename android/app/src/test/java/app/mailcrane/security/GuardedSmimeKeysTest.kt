@@ -60,8 +60,17 @@ class GuardedSmimeKeysTest {
         /** Thrown from [load] while set. */
         @Volatile var loadThrows: Exception? = null
 
-        /** While set, [load] throws [KeyPermanentlyInvalidatedException]; [contains] still answers (the Keystore). */
-        @Volatile var invalidated = false
+        /**
+         * While set, [load] throws [KeyPermanentlyInvalidatedException] (the Keystore's `getKey` with an invalidation
+         * cause); [contains] still answers.
+         */
+        @Volatile var invalidatedAtLoad = false
+
+        /**
+         * While set, [load] still gives the key and starting a signature with it throws
+         * [KeyPermanentlyInvalidatedException]: what AndroidKeyStore usually does for an invalidated key.
+         */
+        @Volatile var invalidatedAtInit = false
 
         /** Imports running now, and whether two ever ran at once. */
         val inImport = AtomicInteger()
@@ -89,7 +98,7 @@ class GuardedSmimeKeysTest {
         override fun load(alias: String): PrivateKey? {
             loads.incrementAndGet()
             loadThrows?.let { throw it }
-            if (invalidated && keys.containsKey(alias)) throw KeyPermanentlyInvalidatedException()
+            if (invalidatedAtLoad && keys.containsKey(alias)) throw KeyPermanentlyInvalidatedException()
             return keys[alias]
         }
 
@@ -129,7 +138,16 @@ class GuardedSmimeKeysTest {
     private val fake = FakeEntries()
     private val ca = certificate("ca.der")
     private val validator = PlatformCertValidator({ emptySet() }, listOf(ca))
-    private val keys = GuardedSmimeKeys(fake, validator, isMainThread = { false })
+    private val keys =
+        GuardedSmimeKeys(
+            fake,
+            validator,
+            isMainThread = { false },
+            initSign = { signer, key ->
+                if (fake.invalidatedAtInit) throw KeyPermanentlyInvalidatedException()
+                signer.initSign(key)
+            },
+        )
 
     private fun certificate(name: String): X509Certificate =
         java.security.cert.CertificateFactory
@@ -299,21 +317,33 @@ class GuardedSmimeKeysTest {
     @Test
     fun anInvalidatedKeyIsStoredButNotUsable() {
         import(RSA_ALIAS, SmimeKeyAlgorithm.RSA, identity(ALICE))
-        assertTrue(keys.hasKey(RSA_ALIAS))
-        assertTrue(keys.keyUsable(RSA_ALIAS))
-        fake.invalidated = true
-        assertTrue(keys.hasKey(RSA_ALIAS))
-        assertFalse(keys.keyUsable(RSA_ALIAS))
-        assertTrue(
-            failure {
-                keys.sign(RSA_ALIAS, SmimeSignatureAlgorithm.RSA_PKCS1_SHA256, ByteArray(32))
-            } is SmimeKeysException.Invalidated,
-        )
+        import(EC_ALIAS, SmimeKeyAlgorithm.ECDSA_P256, identity(CAROL))
+        for (alias in listOf(RSA_ALIAS, EC_ALIAS)) {
+            assertTrue(alias, keys.hasKey(alias))
+            assertTrue(alias, keys.keyUsable(alias))
+        }
+        // Reported when a signature starts (the usual AndroidKeyStore way), then from getKey itself.
+        for (at in listOf("init", "load")) {
+            fake.invalidatedAtInit = at == "init"
+            fake.invalidatedAtLoad = at == "load"
+            for (alias in listOf(RSA_ALIAS, EC_ALIAS)) {
+                assertTrue("$at $alias", keys.hasKey(alias))
+                assertFalse("$at $alias", keys.keyUsable(alias))
+            }
+            assertTrue(
+                at,
+                failure {
+                    keys.sign(RSA_ALIAS, SmimeSignatureAlgorithm.RSA_PKCS1_SHA256, ByteArray(32))
+                } is SmimeKeysException.Invalidated,
+            )
+        }
+        fake.invalidatedAtInit = false
+        fake.invalidatedAtLoad = false
         // Missing: false and false.
+        fake.delete(EC_ALIAS)
         assertFalse(keys.hasKey(EC_ALIAS))
         assertFalse(keys.keyUsable(EC_ALIAS))
         // A store that can't answer is an error, not "unusable".
-        fake.invalidated = false
         fake.loadThrows = UnrecoverableKeyException("secret text")
         assertEquals(GuardedSmimeKeys.KEYSTORE, reason { keys.keyUsable(RSA_ALIAS) })
     }

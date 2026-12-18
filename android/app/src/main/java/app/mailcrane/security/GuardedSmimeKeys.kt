@@ -40,6 +40,11 @@ class GuardedSmimeKeys(
     private val keys: SmimeKeyEntries,
     private val validator: PlatformCertValidator,
     private val isMainThread: () -> Boolean = { Looper.getMainLooper().isCurrentThread },
+    /**
+     * Starts [Signature.initSign] with a key: where AndroidKeyStore reports a permanently invalidated key
+     * ([KeyPermanentlyInvalidatedException]); `getKey` usually still returns it. A test replaces it to model that.
+     */
+    private val initSign: (Signature, PrivateKey) -> Unit = { signer, key -> signer.initSign(key) },
 ) : PlatformSmimeKeys {
     override fun importPrivateKey(
         alias: String,
@@ -77,18 +82,27 @@ class GuardedSmimeKeys(
     override fun hasKey(alias: String): Boolean = guard(KEYSTORE) { keys.contains(alias) }
 
     /**
-     * Whether the key under [alias] can be used now (#2452): stored, and [SmimeKeyEntries.load] gives it. A key the
-     * platform has permanently invalidated keeps its alias, so [hasKey] is true for it; this is false. A store that
-     * can't answer (`UnrecoverableKeyException` without an invalidation cause, a `KeyStoreException`) throws
-     * `Failed`, never answers false.
+     * Whether the key under [alias] can be used now (#2452): stored, [SmimeKeyEntries.load] gives it, and a signature
+     * starts with it. A key the platform has permanently invalidated keeps its alias, so [hasKey] is true for it; this
+     * is false. AndroidKeyStore reports the invalidation when an operation starts ([Signature.initSign]), and only
+     * sometimes from `getKey`, so both are asked. Every S/MIME key here may sign (`KeystoreSmimeKeys.protection`),
+     * so the start fails only for a key that can't be used. A store that can't answer (`UnrecoverableKeyException`
+     * without an invalidation cause, a `KeyStoreException`) throws `Failed`, never answers false.
      *
-     * Cost: one `KeyStore.getKey` per call, and no signature. The core asks once per own certificate when it chooses
-     * a scheme or sends, and never caches the answer: a key can be invalidated between two calls.
+     * Cost: one `KeyStore.getKey` and one started, never finished signature per call: nothing is signed, and the
+     * unfinished operation is dropped with its `Signature`. The core asks once per own certificate when it chooses a
+     * scheme or sends, and never caches the answer: a key can be invalidated between two calls.
      */
     override fun keyUsable(alias: String): Boolean =
         guard(KEYSTORE) {
             try {
-                keys.contains(alias) && keys.load(alias) != null
+                val key = if (keys.contains(alias)) keys.load(alias) else null
+                if (key == null) {
+                    false
+                } else {
+                    initSign(Signature.getInstance(if (key.algorithm == RSA) "NONEwithRSA" else "NONEwithECDSA"), key)
+                    true
+                }
             } catch (e: KeyPermanentlyInvalidatedException) {
                 false
             }
@@ -113,7 +127,7 @@ class GuardedSmimeKeys(
             val rsa = isRsa(algorithm)
             if (rsa != (key.algorithm == RSA)) throw SmimeKeysException.Unsupported()
             val signer = Signature.getInstance(if (rsa) "NONEwithRSA" else "NONEwithECDSA")
-            signer.initSign(key)
+            initSign(signer, key)
             // RSA PKCS #1 v1.5 signs a DigestInfo (RFC 8017, 9.2), which NONEwithRSA doesn't build: the hash's
             // prefix goes before the digest. ECDSA signs the digest itself, giving a DER Ecdsa-Sig-Value.
             if (rsa) signer.update(digestInfoPrefix(algorithm))
