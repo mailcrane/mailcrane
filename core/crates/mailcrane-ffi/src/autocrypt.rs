@@ -103,6 +103,7 @@ pub fn autocrypt_recommendation(
 /// Level 1 "Key Gossip": reads the `Autocrypt-Gossip` fields of a message that just decrypted
 /// (#526) into the peers' gossip state. `internal_date` is when it arrived, the time of receipt
 /// its effective date can't pass. Never fails the open: errors are logged as codes only.
+/// Autocrypt is OpenPGP's: an S/MIME message's gossip is never read (#667).
 pub(crate) fn gossip_on_open(
     store: &Store,
     folder: FolderId,
@@ -110,6 +111,9 @@ pub(crate) fn gossip_on_open(
     outer_raw: &[u8],
     opened: &mailcrane_core::pgp::Opened,
 ) {
+    if opened.status.scheme != mailcrane_core::pgp::Scheme::OpenPgp {
+        return;
+    }
     let folder = match store.get_folder(folder) {
         Ok(Some(folder)) => folder,
         Ok(None) => return,

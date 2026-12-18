@@ -971,7 +971,8 @@ pub(crate) fn get_message_with(
     // attachments: with whole coverage they're the encryption's (the control part and the
     // ciphertext). Bodies stored since #1427 have no rows for those; this hides the ones stored
     // before it, when the message is decrypted (#1427 decision 3: no migration for the rest).
-    let stored = if protected.decrypted && protected.whole {
+    // S/MIME protects only the whole message, so its stored part is always the CMS (#667).
+    let stored = if protected.own_parts_only {
         Vec::new()
     } else {
         store
@@ -994,7 +995,7 @@ pub(crate) fn get_message_with(
     let stored_len = stored.len();
     let mut listed: Vec<Listed> = stored;
     // The decrypted entity's own, saved from the opened copy (`save_attachment`).
-    if protected.decrypted {
+    if protected.opened {
         if let Some(inner) = &protected.entity {
             listed.extend(inner.attachments.iter().map(|a| Listed {
                 inline: a.disposition == mailcrane_mime::Disposition::Inline,
@@ -1076,7 +1077,7 @@ pub(crate) fn get_message_with(
                     let allow_remote = allow_remote || detail.images_allowed;
                     render_body(html, parsed.text_plain, allow_remote)
                 }
-                body => protected_body(body, protected.entity, allow_remote),
+                body => protected_body(body, protected.entity, protected.text_only, allow_remote),
             }
         }
         Err(_) => match protected.body {
@@ -1085,7 +1086,7 @@ pub(crate) fn get_message_with(
                 text: plain_text(&String::from_utf8_lossy(&raw)),
                 quoted: None,
             },
-            body => protected_body(body, protected.entity, allow_remote),
+            body => protected_body(body, protected.entity, protected.text_only, allow_remote),
         },
     };
     // An inline image is left out of the list only when the body shows it (#1609): an
@@ -1139,12 +1140,16 @@ struct Listed {
     content_id: Option<String>,
 }
 
-/// What an OpenPGP message's body is built from (#526).
+/// What a protected message's body is built from (#526, #667).
 pub(crate) struct Protected<'a> {
-    /// Decrypted, with its content.
-    decrypted: bool,
-    /// The protection covers everything shown.
-    whole: bool,
+    /// Shown from the opened copy ([`crate::crypto_status::shown_content`]): decrypted, or
+    /// opaque-signed S/MIME.
+    opened: bool,
+    /// Its stored parts are all the protection's (the ciphertext, the control part): only the
+    /// opened copy's are listed.
+    own_parts_only: bool,
+    /// Shown as text only ([`pgp::CryptoStatus::text_only`]): no HTML, no images.
+    pub(crate) text_only: bool,
     pub(crate) body: ProtectedBody<'a>,
     /// The content as a parsed MIME entity, when it is one.
     pub(crate) entity: Option<mailcrane_mime::ParsedMessage>,
@@ -1154,8 +1159,9 @@ pub(crate) enum ProtectedBody<'a> {
     /// Nothing decrypted (only signed, not decrypted, or its protection couldn't be read): the
     /// stored message, as usual. Nothing in it was decrypted, so there's nothing for unprotected
     /// parts to exfiltrate, and ciphertext the app can't open stays there to copy elsewhere.
+    /// Opaque-signed S/MIME isn't this: its content is only in the signed-data.
     Unprotected,
-    /// The decrypted part, a MIME entity.
+    /// The decrypted part, or an opaque-signed S/MIME message's content: a MIME entity.
     Entity(&'a [u8]),
     /// The decrypted text of an inline block, shown as plain text only.
     Text(&'a [u8]),
@@ -1165,29 +1171,32 @@ impl<'a> Protected<'a> {
     pub(crate) fn of(opened: Option<&'a pgp::Opened>) -> Self {
         let Some(opened) = opened else {
             return Self {
-                decrypted: false,
-                whole: true,
+                opened: false,
+                own_parts_only: false,
+                text_only: false,
                 body: ProtectedBody::Unprotected,
                 entity: None,
             };
         };
-        let whole = opened.status.coverage == pgp::Coverage::Whole;
-        let decrypted = opened.status.encryption == pgp::Encryption::Decrypted;
-        let body = match (&opened.content, opened.status.encryption) {
-            (Some(c), pgp::Encryption::Decrypted) if c.kind == pgp::ContentKind::Entity => {
-                ProtectedBody::Entity(&c.bytes)
-            }
-            (Some(c), pgp::Encryption::Decrypted) => ProtectedBody::Text(&c.bytes),
+        let shown = crate::crypto_status::shown_content(opened);
+        let body = match shown {
+            Some(c) if c.kind == pgp::ContentKind::Entity => ProtectedBody::Entity(&c.bytes),
+            Some(c) => ProtectedBody::Text(&c.bytes),
             // Only signed, or not decrypted: shown as received (see `get_message`).
-            _ => ProtectedBody::Unprotected,
+            None => ProtectedBody::Unprotected,
         };
         let entity = match body {
             ProtectedBody::Entity(bytes) => parse_message(bytes).ok(),
             _ => None,
         };
+        let whole = opened.status.coverage == pgp::Coverage::Whole;
+        // S/MIME's CBC content is `Partial` until a signature covers it, yet nothing sits beside
+        // it: S/MIME protects only the whole message.
+        let smime = opened.status.scheme == pgp::Scheme::Smime;
         Self {
-            decrypted,
-            whole,
+            opened: shown.is_some(),
+            own_parts_only: shown.is_some() && (whole || smime),
+            text_only: opened.status.text_only(),
             body,
             entity,
         }
@@ -1197,12 +1206,23 @@ impl<'a> Protected<'a> {
 /// The body of an encrypted message: the decrypted part alone, never the unprotected parts beside
 /// it (EFAIL). A trusted sender's images aren't let in without the tap here: the trust
 /// is in the outer, unprotected headers.
-fn protected_body(
+///
+/// `text_only` content (S/MIME CBC without a signature over it, #667) is its text alone, as plain
+/// text: never HTML, so nothing in it loads or runs.
+pub(crate) fn protected_body(
     body: ProtectedBody<'_>,
     entity: Option<mailcrane_mime::ParsedMessage>,
+    text_only: bool,
     allow_remote: bool,
 ) -> MessageBody {
     match (body, entity) {
+        (ProtectedBody::Entity(_), Some(inner)) if text_only => {
+            // The HTML part as text when there is one, as the reader would have shown it; link
+            // text, never addresses.
+            let text = plain_text(&inner.shown_text().unwrap_or_default());
+            let (text, quoted) = mailcrane_mime::split_plain_quote(&text);
+            MessageBody::Plain { text, quoted }
+        }
         (ProtectedBody::Entity(_), Some(inner)) => {
             render_body(inner.html_or_plain_html(), inner.text_plain, allow_remote)
         }
@@ -1430,16 +1450,27 @@ fn with_inline_source<T>(
     let Some(Stored { raw, opened }) = stored_or_opened(&store, MessageId(message_id), kw)? else {
         return Ok(None);
     };
-    let source: Option<&[u8]> = match opened.as_ref().map(|o| (&o.content, o.status.encryption)) {
-        Some((Some(c), pgp::Encryption::Decrypted)) if c.kind == pgp::ContentKind::Entity => {
-            Some(&c.bytes)
-        }
-        // Inline text: no parts are shown.
-        Some((_, pgp::Encryption::Decrypted)) => None,
-        // Nothing decrypted: shown as received.
-        _ => Some(&raw),
-    };
-    Ok(Some(f(source)))
+    Ok(Some(f(inline_source(&raw, opened.as_deref()))))
+}
+
+/// Where a message's `cid:` images come from ([`with_inline_source`]): `raw` as received, the
+/// opened copy's entity, or nowhere.
+pub(crate) fn inline_source<'a>(
+    raw: &'a [u8],
+    opened: Option<&'a pgp::Opened>,
+) -> Option<&'a [u8]> {
+    match opened {
+        // Text only (#667): nothing inline is loaded.
+        Some(o) if o.status.text_only() => None,
+        Some(o) => match crate::crypto_status::shown_content(o) {
+            Some(c) if c.kind == pgp::ContentKind::Entity => Some(&c.bytes),
+            // Inline text: no parts are shown.
+            Some(_) => None,
+            // Nothing decrypted: shown as received.
+            None => Some(raw),
+        },
+        None => Some(raw),
+    }
 }
 
 /// The decrypted entity of the stored message `id`, for a part inside it
@@ -1454,10 +1485,8 @@ pub(crate) fn decrypted_entity(
         return Ok(None);
     };
     Ok(opened
-        .filter(|o| o.status.encryption == pgp::Encryption::Decrypted)
         .filter(|o| {
-            o.content
-                .as_ref()
+            crate::crypto_status::shown_content(o)
                 .is_some_and(|c| c.kind == pgp::ContentKind::Entity)
         })
         .map(DecryptedEntity))
@@ -3573,6 +3602,7 @@ b@example.net"
                     encryption: CryptoEncryption::None,
                     signature: CryptoSignature::UnknownKey { .. },
                     coverage: CryptoCoverage::Whole,
+                    ..
                 })
             ),
             "{:?}",
@@ -3590,6 +3620,8 @@ b@example.net"
                     on_file_for_sender: true,
                 },
                 coverage: CryptoCoverage::Whole,
+                smime: None,
+                text_only: false,
             })
         );
         let m = get_message(path, changed, false).expect("message");
@@ -3869,6 +3901,8 @@ b@example.net"
                     encryption: CryptoEncryption::Decrypted,
                     signature: CryptoSignature::None,
                     coverage: CryptoCoverage::Whole,
+                    smime: None,
+                    text_only: false,
                 }),
                 "{name}"
             );
@@ -4171,7 +4205,7 @@ b@example.net"
             "<html><body><p>Secret <a href=\"https://example.org/y\">plan</a></p></body></html>",
         );
         let entity = parse_message(&inner).expect("parses");
-        let body = protected_body(ProtectedBody::Entity(&inner), Some(entity), false);
+        let body = protected_body(ProtectedBody::Entity(&inner), Some(entity), false, false);
         let MessageBody::Html { html, links, .. } = &body else {
             panic!("expected HTML, got {body:?}");
         };
