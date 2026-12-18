@@ -174,22 +174,31 @@ function Get-DroppedDashDash([string] $Line, [object[]] $Passed) {
         $errs = $null
         $tokens = @([System.Management.Automation.PSParser]::Tokenize($line, [ref] $errs))
     } catch { return $false }
-    $at = -1
-    for ($i = 0; $i -lt $tokens.Count; $i++) {
-        if ($tokens[$i].Type -in 'String', 'Command', 'CommandArgument' -and $tokens[$i].Content -match '(^|[\\/])heavy\.ps1$') { $at = $i }
+    # Every call of heavy.ps1 on the line is read on its own (a line can hold two), at nesting depth 0 only: a block
+    # or parenthesis is one argument and PowerShell keeps a `--` inside it. A call is the one that was run when its
+    # words, less its bare `--`, are as many as $args holds; a bare `--` that did arrive makes the counts differ.
+    for ($at = 0; $at -lt $tokens.Count; $at++) {
+        $head = $tokens[$at]
+        if ($head.Type -notin 'String', 'Command', 'CommandArgument' -or $head.Content -notmatch '(^|[\\/])heavy\.ps1$') { continue }
+        $bare = 0
+        $words = 0
+        $depth = 0
+        for ($i = $at + 1; $i -lt $tokens.Count; $i++) {
+            $t = $tokens[$i]
+            if ($t.Type -in 'NewLine', 'StatementSeparator', 'Comment') { break }
+            if ($t.Type -eq 'GroupEnd') { if ($depth -eq 0) { break }; $depth--; continue }
+            if ($t.Type -eq 'GroupStart') { if ($depth -eq 0) { $words++ }; $depth++; continue }
+            if ($depth -gt 0) { continue }
+            if ($t.Type -eq 'Operator') {
+                if ($t.Content -eq '--') { $bare++; $words++ }
+                elseif ($t.Content -in '|', '&&', '||') { break }
+                continue
+            }
+            $words++
+        }
+        if ($bare -gt 0 -and ($words - $bare) -eq @($Passed).Count) { return $true }
     }
-    if ($at -lt 0) { return $false }
-    $bare = 0
-    $quoted = 0
-    for ($i = $at + 1; $i -lt $tokens.Count; $i++) {
-        $t = $tokens[$i]
-        if ($t.Type -in 'NewLine', 'StatementSeparator', 'Comment' -or ($t.Type -eq 'Operator' -and $t.Content -in '|', '}', ')')) { break }
-        if ($t.Type -eq 'Operator' -and $t.Content -eq '--') { $bare++ }
-        elseif ($t.Type -eq 'String' -and $t.Content -eq '--') { $quoted++ }
-    }
-    if ($bare -eq 0) { return $false }
-    $kept = @($Passed | Where-Object { "$_" -eq '--' }).Count
-    return ($kept -lt ($bare + $quoted))
+    return $false
 }
 if (Get-DroppedDashDash $MyInvocation.Line $args) {
     Write-Host "heavy: a bare -- is dropped by Windows PowerShell 5.1 before this script sees it, so the command would run without it. Write '--' (quoted), as in: heavy.ps1 cargo clippy '--' -D warnings, or run through powershell -File. Nothing was run."

@@ -48,7 +48,7 @@ $KtlintVersion = '1.5.0'
 $KtlintSha256 = 'a27854622198800f50971a049dcdba38f2105d47e7e7258786c7d28045c5735d'
 $KtlintUrl = "https://repo1.maven.org/maven2/com/pinterest/ktlint/ktlint-cli/$KtlintVersion/ktlint-cli-$KtlintVersion-all.jar"
 
-$root = (git rev-parse --show-toplevel 2>$null).Trim()
+$root = (Invoke-Native { git rev-parse --show-toplevel 2>$null }).Trim()
 Set-Location $root
 
 # The branch's changes against the base, plus anything not committed yet:
@@ -56,15 +56,15 @@ Set-Location $root
 # An empty list from a failed diff would pass the push unchecked, so a missing merge base stops it (#1289). Under
 # Stop, Windows PowerShell 5.1 turns git's stderr into an error, so the diff runs under Continue.
 $ErrorActionPreference = 'Continue'
-$sinceBase = @(git diff --name-only --diff-filter=ACMR "$Base...HEAD" 2>$null)
+$sinceBase = @(Invoke-Native { git diff --name-only --diff-filter=ACMR "$Base...HEAD" 2>$null })
 $diffCode = $LASTEXITCODE
 $ErrorActionPreference = 'Stop'
 if ($diffCode -ne 0) {
     Write-Host "prepush: no merge base with $Base; fetch it (git fetch origin main) and run again"
     exit 2
 }
-$changed = $sinceBase + @(git diff --name-only --diff-filter=ACMR HEAD 2>$null) +
-    @(git ls-files --others --exclude-standard 2>$null) |
+$changed = $sinceBase + @(Invoke-Native { git diff --name-only --diff-filter=ACMR HEAD 2>$null }) +
+    @(Invoke-Native { git ls-files --others --exclude-standard 2>$null }) |
     Where-Object { $_ } | Sort-Object -Unique
 $kotlin = @($changed | Where-Object { $_ -match '^android/.*\.kts?$' -and $_ -notmatch '/build/' })
 $rust = @($changed | Where-Object { $_ -match '^core/' })

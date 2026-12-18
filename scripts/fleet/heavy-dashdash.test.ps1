@@ -67,6 +67,24 @@ function Invoke-Statement([string] $Statement) {
     [pscustomobject]@{ Code = $proc.ExitCode; Out = "$($out.Result)$($err.Result)"; Got = $args2 }
 }
 function Same($Actual, [string[]] $Expected) { $null -ne $Actual -and (@($Actual) -join '|') -eq ($Expected -join '|') }
+# The scan itself, on lines the parser gives as they would be typed (fast: no process per case): the function is cut
+# out of heavy.ps1 and called with a line and the $args that call would have received on 5.1.
+$ast = [System.Management.Automation.Language.Parser]::ParseFile($heavy, [ref] $null, [ref] $null)
+$fn = $ast.Find({ param($n) $n -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $n.Name -eq 'Get-DroppedDashDash' }, $true)
+. ([scriptblock]::Create($fn.Extent.Text))
+function Scan([string] $Line, [string[]] $Passed, [bool] $Expect, [string] $What) {
+    $got = Get-DroppedDashDash $Line $Passed
+    Check ($got -eq $Expect) "$What (got $got)"
+}
+Scan 'try { & heavy.ps1 cargo build } finally { $n-- }' @('cargo', 'build') $false 'a -- after the call, past a closing brace, is not an argument'
+Scan 'if (& heavy.ps1 cargo check) { $n-- }' @('cargo', 'check') $false 'a -- after the call, past a closing parenthesis, is not an argument'
+Scan '& heavy.ps1 powershell -NoProfile -Command { cargo clippy -- -D warnings }' @('powershell', '-NoProfile', '-Command', ' cargo clippy -- -D warnings ') $false 'a -- inside a script block argument is kept by PowerShell, so not dropped'
+Scan '& heavy.ps1 cargo test (Get-Args -- x)' @('cargo', 'test', 'x') $false 'a -- inside a parenthesised argument is not counted'
+Scan '& heavy.ps1 cargo build; & heavy.ps1 cargo test -- --x' @('cargo', 'build') $false 'two calls: the first, with no --, is not refused for the second one''s --'
+Scan '& heavy.ps1 cargo test -- --ignored; & heavy.ps1 cargo fmt ''--'' --check' @('cargo', 'test', '--ignored') $true 'two calls: a dropped -- in the first is caught'
+Scan '& heavy.ps1 cargo clippy -- -D warnings' @('cargo', 'clippy', '-D', 'warnings') $true 'a plain dropped -- is caught'
+Scan '& heavy.ps1 cargo clippy ''--'' -D warnings' @('cargo', 'clippy', '--', '-D', 'warnings') $false 'a quoted -- is not a drop'
+
 $h = "& '$heavy'"
 try {
     $r = Invoke-Statement "$h cargo clippy -- -D warnings; exit `$LASTEXITCODE"

@@ -54,6 +54,16 @@ try {
     git add README.md 2>&1 | Out-Null
     git -c user.name=t -c user.email=t@example.invalid commit -q -m init 2>&1 | Out-Null
     $sha = (git rev-parse HEAD).Trim()
+    # A git that warns on stderr (CRLF in a file the repo wants as LF), exit 0: under Stop on 5.1 that line throws
+    # even with 2>$null (review, #1585). The fakes can't make git do it, so the repo does.
+    Set-Content -LiteralPath (Join-Path $repo '.gitattributes') -Value '* text eol=lf' -Encoding ascii
+    [IO.File]::WriteAllText((Join-Path $repo 'f.txt'), "a`n")
+    git add .gitattributes f.txt 2>&1 | Out-Null
+    git -c user.name=t -c user.email=t@example.invalid commit -q -m attrs 2>&1 | Out-Null
+    $sha = (git rev-parse HEAD).Trim()
+    [IO.File]::WriteAllText((Join-Path $repo 'f.txt'), "a`r`nb`r`n")
+    $warn = (cmd /c "git diff --name-only HEAD 2>&1") -join ' '
+    Check ($warn -match 'CRLF will be replaced') "precondition: git warns about CRLF on stderr (got '$warn')"
     New-Item -ItemType Directory -Force (Join-Path $repo 'core') | Out-Null
     Set-Content -LiteralPath (Join-Path $repo 'core/Cargo.lock') -Value '# lock' -Encoding ascii
     $env:PATH = "$fakes;$($saved['PATH'])"
