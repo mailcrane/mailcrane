@@ -31,6 +31,9 @@ enum class SettingsScreenId(
 
     /** Own S/MIME certificates, opened from Advanced behind the crypto flag (#669) until an Encryption keys screen. */
     SmimeCertificates(R.string.smime_certificates_title),
+
+    /** Own and contacts' OpenPGP keys, opened from Advanced behind the crypto flag (#529). */
+    PgpKeys(R.string.pgp_keys_title),
     About(R.string.about_title),
 
     /** One account's page; a breadcrumb names the account instead. */
@@ -48,6 +51,7 @@ enum class SettingsScreenId(
                 Top -> null
                 PushWakeUps -> Advanced
                 SmimeCertificates -> Advanced
+                PgpKeys -> Advanced
                 TrustedImages -> PrivacyAndSecurity
                 else -> Top
             }
@@ -287,6 +291,14 @@ val settingsRegistry: List<SettingEntry> =
             SettingsScreenId.Advanced,
             available = { it.cryptoUi },
         ),
+        SettingEntry(
+            "pgp_keys",
+            R.string.pgp_keys_title,
+            R.string.pgp_keys_row_summary,
+            listOf(R.string.pgp_search_syn_keys),
+            SettingsScreenId.Advanced,
+            available = { it.cryptoUi },
+        ),
         // About.
         SettingEntry(
             "about",
@@ -339,6 +351,25 @@ val settingsRegistry: List<SettingEntry> =
             R.string.settings_authserv_explain,
             screen = SettingsScreenId.Account,
             scope = SettingScope.Account,
+        ),
+        // The account page's OpenPGP switches (#529), shown only behind the crypto flag; stored by the core.
+        SettingEntry(
+            PGP_PREFER_ENCRYPT_KEY,
+            R.string.pgp_prefer_encrypt,
+            R.string.pgp_prefer_encrypt_summary,
+            listOf(R.string.pgp_search_syn_keys),
+            screen = SettingsScreenId.Account,
+            scope = SettingScope.Account,
+            available = { it.cryptoUi },
+        ),
+        SettingEntry(
+            PGP_SCREEN_LOCK_KEY,
+            R.string.pgp_screen_lock,
+            R.string.pgp_screen_lock_summary,
+            listOf(R.string.pgp_search_syn_keys),
+            screen = SettingsScreenId.Account,
+            scope = SettingScope.Account,
+            available = { it.cryptoUi },
         ),
         // The account page's row to its trusted image senders (#555, their own page since #2024). One key, on the
         // account page: the Privacy & security row opens a view over the same per-account lists.

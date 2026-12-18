@@ -56,6 +56,7 @@ import app.mailcrane.core.RulesFailure
 import app.mailcrane.core.SignInKind
 import app.mailcrane.core.SyncFailure
 import app.mailcrane.notify.MailNotifier
+import app.mailcrane.security.CryptoUi
 import app.mailcrane.settings.groups.Highlightable
 import app.mailcrane.settings.groups.LocalSettingsHighlight
 import app.mailcrane.ui.account.OnSignedIn
@@ -445,14 +446,16 @@ private fun AccountPageScope.AccountRows(
         readReceipts = { ReadReceiptsSection(account.id) },
         colour = { AccountColorSection(account.id, onChanged = onChanged) },
         trustedImages = { TrustedImagesRow(account, onOpen = { open(AccountSubPage.TRUSTED_IMAGES) }) },
+        // Only with the crypto flag on (#529): off, the page has no Encryption section.
+        encryption = { if (CryptoUi.enabled) PgpEncryptionSection(account.id) },
     )
 }
 
 /**
  * The rows of an account's page, one line each, in #1284's order: the status line, Sign-in, Your name, Signature,
  * Notifications, Sent copies, Read receipts (#264), Colour, Rules and Server settings, then the trusted image senders'
- * row (#555, #2024).
- * The rows that read their own settings come in as slots. Encryption joins them once #824/#529 give it its flag.
+ * row (#555, #2024), then Encryption (#529) behind the crypto flag.
+ * The rows that read their own settings come in as slots.
  */
 @Composable
 internal fun AccountRowsContent(
@@ -471,6 +474,8 @@ internal fun AccountRowsContent(
     onUpdatePassword: () -> Unit = {},
     /** The row to the senders whose images load without asking (#555), with their count (#2024). */
     trustedImages: @Composable () -> Unit = {},
+    /** Prefer encryption and Require screen lock to decrypt (#529): empty while the crypto flag is off. */
+    encryption: @Composable () -> Unit = {},
 ) {
     StatusLine(account, state.details?.protocol)
     Highlightable(listOf("sign_in")) {
@@ -502,6 +507,7 @@ internal fun AccountRowsContent(
         modifier = Modifier.testTag("account-server"),
     )
     Highlightable(listOf(TRUSTED_IMAGES_KEY)) { trustedImages() }
+    Highlightable(listOf(PGP_PREFER_ENCRYPT_KEY, PGP_SCREEN_LOCK_KEY)) { encryption() }
 }
 
 /** The protocol and whether the account is signed in: "IMAP · Signed in", or "Sign in again". */

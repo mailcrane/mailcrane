@@ -32,4 +32,173 @@
     <string name="pgp_tone_neutral">Note</string>
     <string name="pgp_tone_warning">Warning</string>
     <string name="pgp_tone_error">Problem</string>
+    <!-- The keys screen (#529 part a): Settings › Advanced › OpenPGP keys, behind the crypto flag. -->
+    <string name="pgp_keys_title">OpenPGP keys</string>
+    <!-- Glosses "OpenPGP" once (P2). -->
+    <string name="pgp_keys_row_summary">Your keys and your contacts\' keys for encrypted and signed mail</string>
+    <!-- Words search finds the row by. -->
+    <string name="pgp_search_syn_keys">OpenPGP, PGP, GPG, key, public key, secret key, fingerprint, Autocrypt, encryption keys</string>
+    <string name="pgp_account">Account</string>
+    <string name="pgp_no_account">Add an account to create or import a key.</string>
+    <string name="pgp_loading">Reading keys…</string>
+    <string name="pgp_list_failed">The keys couldn\'t be read.</string>
+    <string name="pgp_retry">Try again</string>
+    <string name="pgp_test_keys_only">This test build takes only keys for example addresses (example.org, example.com, example.net).</string>
+    <string name="pgp_my_keys">My keys</string>
+    <string name="pgp_my_keys_empty">No key for this account yet. Create one, or import one you already use.</string>
+    <string name="pgp_imported_keys">Imported public keys</string>
+    <string name="pgp_contacts_keys">Contacts\' keys</string>
+    <string name="pgp_contacts_empty">No contacts\' keys yet. They come with mail from people who use OpenPGP.</string>
+    <string name="pgp_contacts_failed">Contacts\' keys couldn\'t be read.</string>
+    <string name="pgp_contacts_more">Show more</string>
+    <string name="pgp_create">Create key</string>
+    <string name="pgp_import">Import from file</string>
+    <string name="pgp_cancel">Cancel</string>
+    <string name="pgp_ok">OK</string>
+    <string name="pgp_working">Working…</string>
+
+    <!-- A key's lines. %1$s is a date. -->
+    <string name="pgp_key_created">Created %1$s</string>
+    <string name="pgp_key_expires">Expires %1$s</string>
+    <string name="pgp_key_expired">Expired %1$s</string>
+    <string name="pgp_key_no_expiry">Doesn\'t expire</string>
+    <string name="pgp_key_revoked">Revoked: don\'t use it</string>
+    <string name="pgp_key_cant_encrypt">Can\'t be used to encrypt</string>
+    <string name="pgp_key_cant_sign">Can\'t be used to sign</string>
+    <string name="pgp_key_unavailable">The secret key can\'t be unlocked on this device</string>
+    <string name="pgp_key_screen_lock">Opens with your screen lock</string>
+    <string name="pgp_key_unreadable">This key couldn\'t be read</string>
+    <string name="pgp_key_no_address">No address</string>
+    <!-- A key's two date lines on one line: "Created 14 Nov 2023 · Expires 2 Jan 2027". -->
+    <string name="pgp_key_dates">%1$s · %2$s</string>
+    <!-- A key's first address and how many more it has: "alice@example.org and 2 more". -->
+    <plurals name="pgp_key_title_more">
+        <item quantity="one">%1$s and %2$d more</item>
+        <item quantity="other">%1$s and %2$d more</item>
+    </plurals>
+    <string name="pgp_source_mine">Created here</string>
+    <string name="pgp_source_imported">Imported</string>
+    <string name="pgp_source_autocrypt">From their mail (Autocrypt)</string>
+    <string name="pgp_source_gossip">Passed on in someone else\'s mail</string>
+    <string name="pgp_fingerprint">Fingerprint</string>
+    <!-- What TalkBack reads for a fingerprint: %1$s is its groups, read one at a time. -->
+    <string name="pgp_fingerprint_label_spoken">Fingerprint: %1$s</string>
+    <string name="pgp_save_public">Save public key</string>
+    <string name="pgp_share_public">Share public key</string>
+    <string name="pgp_share_title">Share public key</string>
+    <string name="pgp_share_failed_title">The key wasn\'t shared</string>
+    <string name="pgp_share_failed">No app on this phone could take it. Save it as a file instead.</string>
+    <string name="pgp_share_too_big">This key is too big to share as text. Save it as a file instead.</string>
+    <string name="pgp_export_secret">Export secret key</string>
+    <string name="pgp_delete">Delete</string>
+    <!-- TalkBack: %1$s names the key (its address). -->
+    <string name="pgp_delete_spoken">Delete key %1$s</string>
+    <!-- A contact's key that changed. %1$s is a date. -->
+    <string name="pgp_key_changed">Their key changed on %1$s. Check with them that the new one is theirs.</string>
+    <string name="pgp_acknowledge">Mark as checked</string>
+
+    <!-- Create. %1$s is the account's address. -->
+    <string name="pgp_create_title">Create a key for %1$s?</string>
+    <string name="pgp_create_text">The key is made and kept on this phone. Its public part goes with your mail, so others can encrypt to you.</string>
+    <string name="pgp_create_button">Create</string>
+
+    <!-- Import. -->
+    <string name="pgp_import_title">Import these keys?</string>
+    <string name="pgp_import_secret">With its secret key</string>
+    <string name="pgp_import_public">Public key only</string>
+    <string name="pgp_import_stubbed">Only part of the secret key is in the file: it can\'t sign or decrypt here.</string>
+    <string name="pgp_import_passphrase_explain">The secret key is locked. Enter the passphrase it was saved with.</string>
+    <string name="pgp_import_button">Import</string>
+    <string name="pgp_passphrase">Passphrase</string>
+    <string name="pgp_passphrase_show">Show</string>
+    <string name="pgp_passphrase_hide">Hide</string>
+    <string name="pgp_wrong_passphrase">That passphrase isn\'t right. Try again.</string>
+    <string name="pgp_file_too_big">The file is over 1 MB, more than a key file holds.</string>
+    <string name="pgp_file_unreadable">The file couldn\'t be opened. Pick it again.</string>
+
+    <!-- Export the secret key. -->
+    <string name="pgp_export_secret_title">Export the secret key?</string>
+    <string name="pgp_export_secret_warning">Anyone with this file and its passphrase can read your encrypted mail and sign as you. Keep them apart, and safe.</string>
+    <string name="pgp_new_passphrase">New passphrase</string>
+    <string name="pgp_repeat_passphrase">Repeat the passphrase</string>
+    <string name="pgp_passphrase_rule">At least 8 characters. The file is locked with it.</string>
+    <string name="pgp_passphrase_mismatch">The two passphrases aren\'t the same.</string>
+    <string name="pgp_export_button">Export</string>
+
+    <!-- Delete. %1$s names the key (its address). -->
+    <string name="pgp_delete_title">Delete key %1$s?</string>
+    <string name="pgp_delete_text_secret">Mail encrypted to this key can\'t be read afterwards, here or anywhere else that doesn\'t keep this key. Export the secret key first if you might need it.</string>
+    <string name="pgp_delete_text_public">You won\'t be able to encrypt to this key or check its signatures until you import it again.</string>
+
+    <!-- Secret keys this device can't unlock any more. -->
+    <plurals name="pgp_unusable_count">
+        <item quantity="one">%d secret key can\'t be unlocked on this device</item>
+        <item quantity="other">%d secret keys can\'t be unlocked on this device</item>
+    </plurals>
+    <string name="pgp_unusable_explain">This happens after moving to a new phone, or after the screen lock was reset: the keys were locked to the old one. Removing them keeps their public keys, so you can create or import new ones.</string>
+    <string name="pgp_unusable_remove">Remove unusable secret keys</string>
+    <string name="pgp_unusable_confirm_title">Remove unusable secret keys?</string>
+    <string name="pgp_unusable_confirm_text">Their public keys stay. Mail encrypted to them can then be read only where the secret key is still kept.</string>
+    <string name="pgp_remove">Remove</string>
+
+    <!-- Snackbars. -->
+    <string name="pgp_created">Key created</string>
+    <plurals name="pgp_imported">
+        <item quantity="one">%d key imported</item>
+        <item quantity="other">%d keys imported</item>
+    </plurals>
+    <string name="pgp_deleted">Key deleted</string>
+    <string name="pgp_saved">Saved</string>
+    <plurals name="pgp_removed_unusable">
+        <item quantity="one">%d unusable secret key removed</item>
+        <item quantity="other">%d unusable secret keys removed</item>
+    </plurals>
+    <string name="pgp_acknowledged">Marked as checked</string>
+    <string name="pgp_changed_again">Their key changed again: check the new one.</string>
+
+    <!-- The device unlock, before a key that needs the screen lock is used. -->
+    <string name="pgp_unlock_title">Unlock to use your key</string>
+    <string name="pgp_unlock_unavailable">This phone has no screen lock set, so keys that need one can\'t be used.</string>
+    <string name="pgp_unlock_use_credential">Your key still needs your PIN, pattern or password. Try again and choose one of those instead of your face or fingerprint.</string>
+
+    <!-- Failure dialogs: a title for what failed, then the sentence for the core's code. -->
+    <string name="pgp_create_failed_title">The key wasn\'t created</string>
+    <string name="pgp_import_failed_title">Nothing was imported</string>
+    <string name="pgp_export_failed_title">The key wasn\'t exported</string>
+    <string name="pgp_delete_failed_title">The key wasn\'t deleted</string>
+    <string name="pgp_remove_failed_title">Nothing was removed</string>
+    <string name="pgp_acknowledge_failed_title">The key wasn\'t marked</string>
+    <string name="pgp_save_lost">Mailcrane was closed while you chose where to save, so the key wasn\'t saved. Export it again.</string>
+    <string name="pgp_no_file_app">This phone has no app for picking or saving files.</string>
+    <string name="pgp_save_failed_title">The file wasn\'t saved</string>
+    <string name="pgp_save_failed">The file couldn\'t be written. Pick another place and try again.</string>
+    <string name="pgp_failure_not_found">The key isn\'t there any more.</string>
+    <string name="pgp_failure_unknown_address">That address isn\'t this account\'s, so a key can\'t be made for it.</string>
+    <string name="pgp_failure_no_keys">The file holds no OpenPGP key.</string>
+    <string name="pgp_failure_too_large">The file is too large to be a key.</string>
+    <string name="pgp_failure_too_many_keys">The file holds more keys than can be imported at once.</string>
+    <string name="pgp_failure_malformed">The file isn\'t a key Mailcrane can read. Check that it\'s an OpenPGP key (.asc, .gpg or .pgp).</string>
+    <string name="pgp_failure_passphrase_required">The secret key is locked: enter its passphrase.</string>
+    <string name="pgp_failure_passphrase_empty">Enter a passphrase.</string>
+    <string name="pgp_failure_passphrase_too_short">Use at least 8 characters.</string>
+    <string name="pgp_failure_passphrase_too_long">That passphrase is too long.</string>
+    <string name="pgp_failure_no_secret">There\'s no secret key here to export.</string>
+    <string name="pgp_failure_stubbed_secret">Only part of this secret key is here, so it can\'t be exported.</string>
+    <string name="pgp_failure_unsupported">The key uses a method this version doesn\'t support.</string>
+    <string name="pgp_failure_bad_user_id">The account\'s name can\'t go in a key. Change it in the account\'s settings and try again.</string>
+    <string name="pgp_failure_keys_unavailable">Your secret keys can\'t be unlocked on this device. Remove them, then create or import a key again.</string>
+    <string name="pgp_failure_authentication_required">Unlock with your screen lock, then try again.</string>
+    <string name="pgp_failure_secret_damaged">The secret key is damaged and can\'t be used.</string>
+    <string name="pgp_failure_key_wrap_not_installed">Key storage isn\'t ready. Close Mailcrane and open it again.</string>
+    <string name="pgp_failure_platform">This phone\'s key storage refused. Try again; if it keeps failing, restart the phone.</string>
+    <string name="pgp_failure_storage">Mailcrane\'s storage couldn\'t be read or written. Try again.</string>
+    <string name="pgp_failure_internal">Something went wrong. Try again.</string>
+
+    <!-- Each account's page: its Encryption rows. -->
+    <string name="pgp_encryption_header">Encryption</string>
+    <string name="pgp_prefer_encrypt">Prefer encryption</string>
+    <string name="pgp_prefer_encrypt_summary">Tell other OpenPGP apps you\'d like your mail encrypted when both sides can</string>
+    <string name="pgp_screen_lock">Require screen lock to decrypt</string>
+    <string name="pgp_screen_lock_summary">Your secret keys open only after you unlock with your fingerprint, face or screen lock</string>
+    <string name="pgp_screen_lock_failed">The setting wasn\'t changed. Try again.</string>
 </resources>

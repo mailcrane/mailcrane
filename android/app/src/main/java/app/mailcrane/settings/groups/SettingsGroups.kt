@@ -165,6 +165,8 @@ data class GroupSections(
      * no row and the screen can't be reached.
      */
     val smimeCertificates: (@Composable (onBack: () -> Unit) -> Unit)? = null,
+    /** The OpenPGP keys' screen (#529), with its Back: null while the crypto flag is off, as [smimeCertificates]. */
+    val pgpKeys: (@Composable (onBack: () -> Unit) -> Unit)? = null,
 )
 
 /**
@@ -199,6 +201,7 @@ fun SettingsGroupScreen(
         // With the flag off (a screen restored after it was turned off) there is no S/MIME screen: Advanced instead.
         SettingsScreenId.SmimeCertificates ->
             sections.smimeCertificates?.invoke(onBack) ?: AdvancedScreen(sections, onOpen, onBack)
+        SettingsScreenId.PgpKeys -> sections.pgpKeys?.invoke(onBack) ?: AdvancedScreen(sections, onOpen, onBack)
         SettingsScreenId.Encryption,
         SettingsScreenId.Top,
         SettingsScreenId.About,
