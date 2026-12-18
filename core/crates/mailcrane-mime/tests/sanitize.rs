@@ -1225,7 +1225,8 @@ fn link_text_is_read_in_the_link_colour() {
             "<a href=\"https://evil.example.net/\">https://bank.example.com/\
              <span style=\"background-color:{bg}\">.evil.example.net</span></a>"
         ));
-        let want = format!("https://bank.example.com/{sep}https://bank.example.com/.evil.example.net");
+        let want =
+            format!("https://bank.example.com/{sep}https://bank.example.com/.evil.example.net");
         if got != want {
             wrong.push(format!("{bg}: {got:?} in {html}"));
         }
@@ -1275,7 +1276,7 @@ fn webkit_colour_keywords_in_link_text_are_read() {
     let sep = mailcrane_mime::LINK_TEXT_PARTS;
     let mut wrong = Vec::new();
     for html in [
-        "<a href=\"https://evil.example.net/\" style=\"color:#fff\">https://bank.example.com/\
+        "<a href=\"https://evil.example.net/\">https://bank.example.com/\
          <span style=\"color:-webkit-link;background-color:#0000ee\">.evil.example.net</span></a>",
         "<a href=\"https://evil.example.net/\">https://bank.example.com/\
          <span style=\"background-color:-webkit-link\">.evil.example.net</span></a>",

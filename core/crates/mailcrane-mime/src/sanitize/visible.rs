@@ -1368,6 +1368,7 @@ impl<'a> Seen<'a> {
     fn of(paint: &'a Paint, current: &Seen<'a>) -> Self {
         match paint {
             Paint::Known(c) => Seen::Rgba(*c),
+            Paint::Either(a, b) => Seen::Either(*a, *b),
             Paint::Unpinned(c) => Seen::Unpinned(Cow::Borrowed(c)),
             Paint::Current => current.clone(),
             Paint::FromCurrent(r) => match current {
@@ -1406,6 +1407,34 @@ impl<'a> Seen<'a> {
             Seen::Either(a, b) => Some([*a, *b]),
             Seen::Unpinned(_) | Seen::Unreadable => None,
         }
+    }
+}
+
+/// The background seen where `drawn` is painted over `under`, in each link
+/// state: where it is transparent the one under it shows (#2408
+/// self-review), so a background transparent in one state only is the
+/// earlier one there and its own in the other.
+fn over<'a>(drawn: Seen<'a>, under: Seen<'a>) -> Seen<'a> {
+    let Some(d) = drawn.states() else {
+        return drawn;
+    };
+    match d.map(|c| c.is_transparent()) {
+        [true, true] => under,
+        [false, false] => drawn,
+        _ => match under.states() {
+            Some(u) => {
+                let [a, b] = [0, 1].map(|i| if d[i].is_transparent() { u[i] } else { d[i] });
+                if a == b {
+                    Seen::Rgba(a)
+                } else {
+                    Seen::Either(a, b)
+                }
+            }
+            // A palette colour in one state and a number in the other:
+            // this can't say both, so it is read as one that may hide the
+            // text.
+            None => Seen::Unreadable,
+        },
     }
 }
 
@@ -1623,13 +1652,7 @@ impl Visibility {
             let Some(paint) = &f.background else {
                 continue;
             };
-            let drawn = Seen::of(paint, &color);
-            if !drawn
-                .states()
-                .is_some_and(|s| s.iter().all(|c| c.is_transparent()))
-            {
-                background = drawn;
-            }
+            background = over(Seen::of(paint, &color), background);
         }
         // A colour from the WebView's palette is compared only with the same
         // one; with any other, this can't tell, so the text is seen, as
@@ -2720,12 +2743,27 @@ mod tests {
         const HREF: (&str, &str) = ("href", "https://example.com/");
         let link: &[(&str, &str)] = &[HREF];
         let hidden: [Html; 17] = [
-            &[("a", link), ("span", &[("style", "background-color:#0000ee")])],
-            &[("a", link), ("span", &[("style", "background-color:LinkText")])],
-            &[("a", link), ("span", &[("style", "background-color:#551a8b")])],
-            &[("a", link), ("span", &[("style", "background-color:visitedtext")])],
+            &[
+                ("a", link),
+                ("span", &[("style", "background-color:#0000ee")]),
+            ],
+            &[
+                ("a", link),
+                ("span", &[("style", "background-color:LinkText")]),
+            ],
+            &[
+                ("a", link),
+                ("span", &[("style", "background-color:#551a8b")]),
+            ],
+            &[
+                ("a", link),
+                ("span", &[("style", "background-color:visitedtext")]),
+            ],
             // Near enough to read as the same colour.
-            &[("a", link), ("span", &[("style", "background-color:#0000f0")])],
+            &[
+                ("a", link),
+                ("span", &[("style", "background-color:#0000f0")]),
+            ],
             &[("a", &[HREF, ("style", "background-color:#0000ee")])],
             // Its own `background:currentcolor` is the link colour.
             &[("a", &[HREF, ("style", "background:currentcolor")])],
@@ -2733,16 +2771,25 @@ mod tests {
             // A child inherits the link colour.
             &[
                 ("a", link),
-                ("span", &[("style", "color:currentcolor;background-color:#0000ee")]),
+                (
+                    "span",
+                    &[("style", "color:currentcolor;background-color:#0000ee")],
+                ),
             ],
             &[
                 ("a", link),
-                ("span", &[("style", "color:inherit;background-color:#0000ee")]),
+                (
+                    "span",
+                    &[("style", "color:inherit;background-color:#0000ee")],
+                ),
             ],
             // Revert on the child rolls back to no rule of its own: inherits.
             &[
                 ("a", link),
-                ("span", &[("style", "color:revert;background-color:#0000ee")]),
+                (
+                    "span",
+                    &[("style", "color:revert;background-color:#0000ee")],
+                ),
             ],
             // An invalid `color` is dropped: the link colour stays.
             &[
@@ -2761,8 +2808,14 @@ mod tests {
                 ("span", &[("style", "background-color:#0000ee")]),
             ],
             // `inherit` and `unset` on the link: the parent's white, on white.
-            &[("div", &[("style", "color:#fff")]), ("a", &[HREF, ("style", "color:inherit")])],
-            &[("div", &[("style", "color:#fff")]), ("a", &[HREF, ("style", "color:unset")])],
+            &[
+                ("div", &[("style", "color:#fff")]),
+                ("a", &[HREF, ("style", "color:inherit")]),
+            ],
+            &[
+                ("div", &[("style", "color:#fff")]),
+                ("a", &[HREF, ("style", "color:unset")]),
+            ],
             // The inner of two links decides.
             &[
                 ("a", &[HREF, ("style", "color:#fff")]),
@@ -2779,8 +2832,14 @@ mod tests {
                 ("span", &[("style", "background-color:#0000ee")]),
             ],
             // No `href`: not a link, black on blue.
-            &[("a", &[]), ("span", &[("style", "background-color:#0000ee")])],
-            &[("a", &[("name", "top")]), ("span", &[("style", "background-color:#0000ee")])],
+            &[
+                ("a", &[]),
+                ("span", &[("style", "background-color:#0000ee")]),
+            ],
+            &[
+                ("a", &[("name", "top")]),
+                ("span", &[("style", "background-color:#0000ee")]),
+            ],
             // A child's own colour.
             &[
                 ("a", link),
@@ -2794,13 +2853,19 @@ mod tests {
             // An ancestor's white doesn't reach the link: blue on white.
             &[("div", &[("style", "color:#fff")]), ("a", link)],
             &[("font", &[("color", "#fff")]), ("a", link)],
-            &[("div", &[("style", "color:#fff")]), ("a", &[HREF, ("style", "color:revert")])],
+            &[
+                ("div", &[("style", "color:#fff")]),
+                ("a", &[HREF, ("style", "color:revert")]),
+            ],
             &[
                 ("div", &[("style", "color:#fff")]),
                 ("a", &[HREF, ("style", "color:revert-layer")]),
             ],
             // `initial` is CanvasText, black, on the white page.
-            &[("div", &[("style", "color:#fff")]), ("a", &[HREF, ("style", "color:initial")])],
+            &[
+                ("div", &[("style", "color:#fff")]),
+                ("a", &[HREF, ("style", "color:initial")]),
+            ],
         ];
         let mut wrong = Vec::new();
         for html in hidden {
