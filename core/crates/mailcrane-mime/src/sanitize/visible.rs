@@ -285,6 +285,86 @@ fn font_global(value: &str) -> Option<Option<FontSize>> {
     }
 }
 
+/// The `background` words (CSS Backgrounds 3 §2: image, repeat style,
+/// attachment, position; Backgrounds 4 §2.1: the `text` clip, which
+/// Chromium reads in the shorthand) the sanitiser keeps, letters only, that make a
+/// valid shorthand naming no colour (#2406). [`background_shorthand`] reads
+/// them; the tests check each one alone.
+#[cfg(test)]
+const BACKGROUND_WORDS: &[&str] = &[
+    "none", "repeat", "space", "round", "scroll", "fixed", "local", "left", "right", "top",
+    "bottom", "center", "text",
+];
+
+/// The colour a `background` shorthand sets (CSS Backgrounds 3 §3.10):
+/// `Some(None)` for a valid one naming no colour (transparent), `None` for
+/// an invalid one, which a browser drops whole (#2406). The sanitiser keeps
+/// only letter words here, so each part is one of [`BACKGROUND_WORDS`] or a
+/// colour keyword: at most one image (`none`), colour, attachment and clip
+/// (`text`; the box words that also set it have a hyphen), one
+/// repeat style of one or two adjacent words, and one position of one or
+/// two adjacent words, not both horizontal nor both vertical.
+fn background_shorthand(value: &str) -> Option<Option<Paint>> {
+    #[derive(PartialEq)]
+    enum Part {
+        Image,
+        Repeat,
+        Attachment,
+        Clip,
+        Position,
+        Colour,
+    }
+    let words: Vec<&str> = value
+        .split(is_css_space)
+        .filter(|w| !w.is_empty())
+        .collect();
+    let mut colour = None;
+    let mut seen: Vec<Part> = Vec::new();
+    let mut i = 0;
+    while i < words.len() {
+        let word = words[i];
+        let part = match word {
+            "none" => Part::Image,
+            "repeat" | "space" | "round" => Part::Repeat,
+            "scroll" | "fixed" | "local" => Part::Attachment,
+            "text" => Part::Clip,
+            "left" | "right" | "top" | "bottom" | "center" => Part::Position,
+            _ => {
+                colour = Some(parse_colour(word)?);
+                Part::Colour
+            }
+        };
+        if seen.contains(&part) {
+            return None;
+        }
+        // A repeat style or a position takes the next word of its kind too.
+        let next = words.get(i + 1).copied();
+        match (&part, next) {
+            (Part::Repeat, Some("repeat" | "space" | "round")) => i += 1,
+            (Part::Position, Some(second @ ("left" | "right" | "top" | "bottom" | "center"))) => {
+                let side = |w: &str| match w {
+                    "left" | "right" => 1,
+                    "top" | "bottom" => 2,
+                    _ => 0,
+                };
+                if side(word) != 0 && side(word) == side(second) {
+                    return None;
+                }
+                i += 1;
+            }
+            _ => {}
+        }
+        seen.push(part);
+        i += 1;
+    }
+    // A colour clipped to the text is painted only under the glyphs, which
+    // the text is drawn over: around them what is behind shows through.
+    if seen.contains(&Part::Clip) {
+        return Some(None);
+    }
+    Some(colour)
+}
+
 /// A CSS-wide keyword (CSS Cascade 4 §7.3): `Some(true)` for `initial`,
 /// `Some(false)` for the ones that inherit or roll back, `None` otherwise.
 fn css_wide(value: &str) -> Option<bool> {
@@ -1135,6 +1215,12 @@ impl Frame {
                     self.background = None;
                 } else if let Some(c) = parse_colour(value) {
                     self.background = Some(c);
+                } else if name == "background" {
+                    // A shorthand naming no colour sets it to its initial
+                    // value, transparent (#2406); an invalid one is dropped.
+                    if let Some(colour) = background_shorthand(value) {
+                        self.background = colour;
+                    }
                 }
             }
             "letter-spacing" => self.letter_spacing = parse_len(value).or(self.letter_spacing),
@@ -1398,6 +1484,15 @@ impl<'a> Seen<'a> {
     /// The link colour (#2408): LinkText or VisitedText.
     const LINK: Self = Seen::Either(Rgba::LINK_TEXT, Rgba::VISITED_TEXT);
 
+    /// What it is drawn in: unvisited outside a link, as it is in one state
+    /// only there.
+    fn outside_unless(self, in_link: bool) -> Self {
+        match self {
+            Seen::Either(a, _) if !in_link => Seen::Rgba(a),
+            seen => seen,
+        }
+    }
+
     /// The colours it may be drawn in, as two, one per link state (the
     /// same twice for one colour); `None` for one known only by its text or
     /// not read.
@@ -1643,16 +1738,20 @@ impl Visibility {
         let mut background = Seen::Rgba(Rgba::WHITE);
         // A link with no colour of its own is drawn in the link colour,
         // not the inherited one (#2408): the UA rule is on the `a`.
+        // Outside a link there is one state, unvisited: `-webkit-link` is
+        // LinkText there (#2416 self-review).
+        let mut in_link = false;
         for f in &self.stack {
+            in_link |= f.link;
             if let Some(paint) = &f.color {
-                color = Seen::of(paint, &color);
+                color = Seen::of(paint, &color).outside_unless(in_link);
             } else if f.link && !f.color_from_parent {
                 color = Seen::LINK;
             }
             let Some(paint) = &f.background else {
                 continue;
             };
-            background = over(Seen::of(paint, &color), background);
+            background = over(Seen::of(paint, &color).outside_unless(in_link), background);
         }
         // A colour from the WebView's palette is compared only with the same
         // one; with any other, this can't tell, so the text is seen, as
@@ -2891,6 +2990,147 @@ mod tests {
         assert!(wrong.is_empty(), "{wrong:#?}");
     }
 
+    /// #2406: a `background` shorthand naming no colour resets the
+    /// background colour to transparent (CSS Backgrounds 3), so what is
+    /// behind shows; an invalid word is dropped and the earlier one stays.
+    #[test]
+    fn a_background_shorthand_with_no_colour_resets_it() {
+        let mut wrong = Vec::new();
+        for html in [
+            &[("span", "color:#fff;background-color:#000;background:none")][..],
+            &[("span", "color:#fff;background-color:#000;background:center")],
+            &[("span", "color:#fff;background-color:#000;background:REPEAT")],
+            &[(
+                "span",
+                "color:#fff;background-color:#000;background:none !important",
+            )],
+            &[("span", "color:#fff;background-color:#000;BACKGROUND: None ")],
+            &[(
+                "span",
+                "color:#fff;background-color:#000;background:initial",
+            )],
+            // No parent: the page's background, as #2404 decided.
+            &[(
+                "span",
+                "color:#fff;background-color:#000;background:inherit",
+            )],
+            &[(
+                "span",
+                "color:#fff;background:#000 !important;background:none !important",
+            )],
+        ] {
+            if !visible(html, "x").is_empty() {
+                wrong.push(format!("shown {html:?}"));
+            }
+        }
+        for html in [
+            &[("span", "background:none;background-color:#000;color:#fff")][..],
+            // The reset shows the ancestor's background, not the page.
+            &[
+                ("td", "background-color:#000"),
+                ("span", "color:#fff;background-color:#f00;background:none"),
+            ],
+            // Invalid: dropped, the earlier colour stays.
+            &[("span", "color:#fff;background-color:#000;background:foo")],
+            &[(
+                "span",
+                "color:#fff;background-color:#000;background:\u{a0}none",
+            )],
+            // `none` is no colour for the longhand: dropped.
+            &[(
+                "span",
+                "color:#fff;background-color:#000;background-color:none",
+            )],
+            // An important colour wins over a later normal reset.
+            &[(
+                "span",
+                "color:#fff;background-color:#000 !important;background:none",
+            )],
+        ] {
+            if visible(html, "x") != "x" {
+                wrong.push(format!("hidden {html:?}"));
+            }
+        }
+        // The style wins over `bgcolor`, so the reset applies to it too.
+        let mut v = Visibility::default();
+        v.open(
+            "td",
+            &[
+                ("bgcolor", "#000".to_owned()),
+                ("style", "color:#fff;background:none".to_owned()),
+            ],
+        );
+        let mut out = String::new();
+        v.push_visible("x", &mut out);
+        if !out.is_empty() {
+            wrong.push("shown: bgcolor then background:none".to_owned());
+        }
+        assert!(wrong.is_empty(), "{wrong:#?}");
+    }
+
+    /// #2406 self-review: the sanitiser keeps a `background` of several
+    /// letter words (`is_colour` reads it without spaces). A valid one
+    /// sets the colour it names, or transparent; an invalid one is dropped
+    /// whole, as a browser does, so the earlier colour stays.
+    #[test]
+    fn a_background_shorthand_of_several_words_is_read_whole() {
+        let mut wrong = Vec::new();
+        for value in [
+            "none repeat",
+            "left top",
+            "top left",
+            "center center",
+            "left center",
+            "repeat space fixed none center",
+            "round round",
+            "none  REPEAT",
+            "white none",
+            "none white repeat",
+            "text",
+            "none text",
+            "text fixed",
+            "white text left top",
+            "black text",
+            "text black fixed",
+        ] {
+            let style = format!("color:#fff;background-color:#000;background:{value}");
+            if !visible(&[("span", &style)], "x").is_empty() {
+                wrong.push(format!("shown: {style}"));
+            }
+        }
+        for value in [
+            "none none",
+            "left right",
+            "top bottom",
+            "left none top",
+            "repeat none repeat",
+            "fixed scroll",
+            "black white",
+            "none foo",
+            "black none black",
+            "repeat round space",
+            "left top center",
+            "text text",
+            "text none text",
+        ] {
+            let style = format!("color:#fff;background-color:#000;background:{value}");
+            if visible(&[("span", &style)], "x") != "x" {
+                wrong.push(format!("hidden: {style}"));
+            }
+        }
+        assert!(wrong.is_empty(), "{wrong:#?}");
+    }
+
+    /// #2406: the words that reset it are valid `background` words that
+    /// reach this (letters only, as `is_colour` keeps) and no colour.
+    #[test]
+    fn background_words_are_letters_and_no_colour() {
+        for word in BACKGROUND_WORDS {
+            assert!(word.chars().all(|c| c.is_ascii_lowercase()), "{word}");
+            assert!(parse_colour(word).is_none(), "{word}");
+        }
+    }
+
     /// #2407: Chromium's own colour keywords, which the sanitiser keeps on
     /// `color` and `background-color`, are read as the WebView draws them:
     /// `-webkit-link` as LinkText, `-webkit-activelink` as ActiveText,
@@ -2954,6 +3194,34 @@ mod tests {
         );
         // Unvisited: transparent, blue on white. Visited: purple on blue.
         assert_eq!(seen("#fff", "rgb(from currentcolor 0 0 238 / r)"), "x");
+    }
+
+    /// #2416 self-review: outside a link `-webkit-link` is LinkText only,
+    /// as Chromium draws VisitedText for it inside a visited link alone.
+    #[test]
+    fn webkit_link_outside_a_link_is_the_unvisited_colour() {
+        let seen = |outer: &[(&str, String)], inner: &[(&str, String)]| {
+            let mut v = Visibility::default();
+            v.open("td", &[("style", "background-color:#551a8b".to_owned())]);
+            v.open("div", outer);
+            v.open("a", inner);
+            let mut out = String::new();
+            v.push_visible("x", &mut out);
+            out
+        };
+        let href = ("href", "https://example.com/".to_owned());
+        // The div is transparent (r of LinkText is 0): the visited link is
+        // purple on the td's purple.
+        let div = [(
+            "style",
+            "background-color:rgb(from -webkit-link 255 255 255 / r)".to_owned(),
+        )];
+        assert_eq!(seen(&div, std::slice::from_ref(&href)), "");
+        // A div in `-webkit-link` gives LinkText to the text it holds: on a
+        // purple background it is seen, though a visited link's would not be.
+        let div = [("style", "color:-webkit-link".to_owned())];
+        let span_like = [href.clone(), ("style", "color:inherit".to_owned())];
+        assert_eq!(seen(&div, &span_like), "x");
     }
 
     /// #1123: text pushed past reach right or down by anything that moves it, not only a left

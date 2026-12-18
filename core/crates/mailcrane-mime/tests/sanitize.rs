@@ -1268,6 +1268,32 @@ fn link_text_is_read_in_the_link_colour() {
     assert!(wrong.is_empty(), "{wrong:#?}");
 }
 
+/// #2406: a `background` shorthand with no colour resets the background to
+/// transparent, so link text on it is read on what is behind it.
+#[test]
+fn a_background_shorthand_with_no_colour_hides_link_text() {
+    let sep = mailcrane_mime::LINK_TEXT_PARTS;
+    let out = run(
+        "<a href=\"https://evil.example.net/\">https://bank.example.com/\
+         <span style=\"color:#fff;background-color:#000;background:none\">.evil.example.net</span></a>",
+        false,
+    );
+    assert_eq!(
+        out.links.first().map(|l| l.text.clone()),
+        Some(format!(
+            "https://bank.example.com/{sep}https://bank.example.com/.evil.example.net"
+        )),
+        "{}",
+        out.html
+    );
+    // Words with a hyphen never pass `is_colour`: the sanitiser drops them.
+    let out = run(
+        "<span style=\"color:#fff;background-color:#000;background:no-repeat\">x</span>",
+        false,
+    );
+    assert!(!out.html.contains("no-repeat"), "{}", out.html);
+}
+
 /// #2407: Chromium's colour keywords, kept by the sanitiser on `color` and
 /// `background-color`, are read as the WebView draws them: `-webkit-link`
 /// is the link colour, so link text on it is hidden.
