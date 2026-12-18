@@ -786,6 +786,102 @@ fn a_whole_reply_followed_by_more_is_refused_and_wiped() {
     assert!(outcome.is_ok(), "{outcome:?}");
 }
 
+/// Tokens with characters RFC 6749 allows in a token (Appendix A, VSCHAR)
+/// that common encoders write as `\u` escapes: System.Text.Json writes `+`
+/// as `+`, Gson writes `=` as `=` (#2418 review). With a quote
+/// and a backslash, which JSON always escapes.
+const ESCAPED_ACCESS: &str = r#"esc-access+2415+0123456789abcdef=="#;
+const ESCAPED_REFRESH: &str = r#"esc-refresh"2415\qrstuvwxyz+98765="#;
+
+#[test]
+fn a_token_with_any_json_escape_is_decoded_without_leaving_it() {
+    use mailcrane_testkit::RawReply;
+    let endpoint = Endpoint::start();
+    let escape = |t: &str| {
+        t.replace('\\', r"\\")
+            .replace('"', r#"\""#)
+            .replace('+', r"+")
+            .replace('=', r"=")
+    };
+    let body = format!(
+        r#"{{"access_token":"{}","token_type":"Bearer","refresh_token":"{}"}}"#,
+        escape(ESCAPED_ACCESS),
+        escape(ESCAPED_REFRESH)
+    );
+    let bytes = body.as_bytes();
+    let (head, tail) = bytes.split_at(bytes.len() / 2);
+    for (what, reply) in [
+        ("content-length", RawReply::with_length(200, bytes)),
+        ("two chunks", RawReply::chunked(200, &[head, tail])),
+    ] {
+        let (outcome, freed) = refreshed_by_raw(&endpoint, reply, T);
+        let (access, refresh) = outcome.unwrap_or_else(|e| panic!("{what}: {e:?}"));
+        assert_eq!(access.as_str(), ESCAPED_ACCESS, "{what}");
+        assert_eq!(
+            refresh.as_deref().map(String::as_str),
+            Some(ESCAPED_REFRESH),
+            "{what}"
+        );
+        for secret in [ESCAPED_ACCESS, ESCAPED_REFRESH] {
+            assert_none_holds(&freed, secret.as_bytes(), &format!("{secret} ({what})"));
+        }
+    }
+}
+
+/// A 2xx reply whose JSON breaks after the tokens, or repeats a token's
+/// key, is read as far as it goes: every token string built on the way is
+/// wiped (#2418 review, #2417).
+#[test]
+fn a_broken_or_repeated_reply_leaves_no_token() {
+    use mailcrane_testkit::RawReply;
+    let endpoint = Endpoint::start();
+    let tokens = format!(
+        r#""access_token":"{RAW_ACCESS}","token_type":"Bearer","refresh_token":"{RAW_REFRESH}""#
+    );
+    for (what, body) in [
+        (
+            "a trailing comma",
+            format!(r#"{{{tokens},"expires_in":3600,}}"#),
+        ),
+        ("a bad value after", format!(r#"{{{tokens},"x":tru}}"#)),
+        ("a bad escape after", format!(r#"{{{tokens},"x":"\q"}}"#)),
+        ("no closing brace", format!("{{{tokens}")),
+        (
+            "a nested value cut",
+            format!(r#"{{{tokens},"x":[{{"y":"z"}}"#),
+        ),
+    ] {
+        let (outcome, freed) =
+            refreshed_by_raw(&endpoint, RawReply::with_length(200, body.as_bytes()), T);
+        assert_eq!(outcome.err(), Some(OAuthError::Malformed), "{what}");
+        assert_none_holds(
+            &freed,
+            RAW_ACCESS.as_bytes(),
+            &format!("access token ({what})"),
+        );
+        assert_none_holds(
+            &freed,
+            RAW_REFRESH.as_bytes(),
+            &format!("refresh token ({what})"),
+        );
+    }
+    // A repeated key: the last one counts, as before, and the earlier
+    // value is wiped when it is replaced.
+    let body = format!(
+        r#"{{"refresh_token":"{RAW_REFRESH}","access_token":"{RAW_ACCESS}","token_type":"Bearer","access_token":"second-access","refresh_token":"second-refresh"}}"#
+    );
+    let (outcome, freed) =
+        refreshed_by_raw(&endpoint, RawReply::with_length(200, body.as_bytes()), T);
+    let (access, refresh) = outcome.expect("a repeated key");
+    assert_eq!(access.as_str(), "second-access");
+    assert_eq!(
+        refresh.as_deref().map(String::as_str),
+        Some("second-refresh")
+    );
+    assert_none_holds(&freed, RAW_ACCESS.as_bytes(), "replaced access token");
+    assert_none_holds(&freed, RAW_REFRESH.as_bytes(), "replaced refresh token");
+}
+
 /// 32 bytes no other block could hold by chance.
 const MARKER: &str = "marker-2415-ABCDEFGHIJKLMNOPQRS-";
 
