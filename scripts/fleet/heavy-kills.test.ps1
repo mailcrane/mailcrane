@@ -184,6 +184,8 @@ try {
         while (@(Get-Lines $csv).Count -lt 2 -and (Get-Date) -lt $until) { Start-Sleep -Milliseconds 200 }
         Check (@(Get-Lines $csv).Count -eq 2) "the holder killed after it gets exactly one row (got $(@(Get-Lines $csv).Count - 1))"
     }
+    # Whatever happened above, no run outlives the test.
+    foreach ($leftover in @($proc, $holder, $waiter)) { if ($leftover -and -not $leftover.HasExited) { try { $leftover.Kill() } catch { } } }
 
     # The end reading is taken as the gate takes it: 3 tries of the perf counter, then the OS's free memory (review, #1589).
     $savedFile = $env:MAILCRANE_HEAVY_FREE_MB_FILE
