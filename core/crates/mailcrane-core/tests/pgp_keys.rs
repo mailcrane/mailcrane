@@ -733,6 +733,53 @@ fn an_identity_address_is_one_of_the_accounts() {
     ));
 }
 
+/// Under a wildcard identity the address is the app's, so a local part that
+/// hides a character, breaks the line or holds a second `@` is refused: it
+/// isn't an address the person sees (#2487).
+#[test]
+fn a_wildcard_address_with_a_hidden_character_or_a_second_at_is_refused() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = Store::open(dir.path().join("m.db")).unwrap();
+    let kw = Counting::default();
+    let a = new_account(&store, "ann@example.org");
+    assert!(store
+        .apply_jmap_identities(
+            a,
+            &IdentityChange::Full(vec![StoredIdentity {
+                identity_id: "i1".into(),
+                name: "Ann".into(),
+                email: "*@example.net".into(),
+                ..StoredIdentity::default()
+            }]),
+            "s1",
+        )
+        .unwrap());
+    for address in [
+        // Invisible characters, one per class.
+        "sa\u{200b}les@example.net",
+        "sales\u{e0041}@example.net",
+        "sales\u{fe0f}@example.net",
+        "sa\u{17b4}les@example.net",
+        "\u{3164}sales@example.net",
+        "sa\u{202e}les@example.net",
+        // Line and paragraph separators.
+        "sa\u{2028}les@example.net",
+        "sales\u{2029}@example.net",
+        // A second `@`.
+        "sales@evil.example@example.net",
+    ] {
+        assert!(
+            matches!(
+                pgp::generate_for_address(&store, &kw, a, address, "", NOW),
+                Err(PgpError::UnknownAddress)
+            ),
+            "{address:?}"
+        );
+    }
+    assert!(store.pgp_keys().unwrap().is_empty());
+    assert_eq!(kw.calls().create, 0);
+}
+
 #[test]
 fn generating_with_the_platform_key_invalidated_under_existing_keys_is_unavailable() {
     let dir = tempfile::tempdir().unwrap();
