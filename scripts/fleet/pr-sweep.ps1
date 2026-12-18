@@ -167,8 +167,8 @@ status text ({"mailbot.dev1": "waiting for clippy retry result"}), or a list of 
 STALLED WAIT (#1673) flags a seat whose status says it's waiting while its newest heavy job (heavy.ps1's
 job record, one per seat and worktree) has no process any more: its result has come and was missed, or
 never will. The status must name the job: a word of its command (clippy, test, gradlew) or "heavy", so
-"waiting for CI" after a prepush clippy is no stall. Without it, a newest job that didn't end by itself (it died, or was stopped, killed or
-released, but not cancelled by its seat), in the last 6 hours, is flagged instead. A table sweep on this machine runs the check; -HeavyLockFile or -SeatStatusFile runs
+"waiting for CI" after a prepush clippy is no stall. Without it, a newest job that didn't end by itself (it died, or was killed or
+released, but not stopped or cancelled by its seat: a stop is the usual result of a seat restart, #1686), in the last 6 hours, is flagged instead. A table sweep on this machine runs the check; -HeavyLockFile or -SeatStatusFile runs
 it anywhere. Any row fails the sweep.
 
 .PARAMETER NoBoardSync
@@ -873,7 +873,7 @@ function Get-StaleSeatTasks($Data, [string[]] $Expected, [string[]] $Running) {
 # heavy.ps1's job records, the newest per seat and worktree (dev1's sub-agents share its seat): its
 # process gone (by pid and start time, so a reused id doesn't count) while the seat's status says it's
 # waiting on it (the status names a word of its command, or "heavy"). With no statuses, a job that didn't
-# end by itself (no end recorded, or stopped, killed or released rather than cancelled by its seat), in
+# end by itself (no end recorded, or killed or released; not stopped, which a seat restart also leaves, #1686), in
 # the last 6 hours, is flagged instead. $IsAlive takes a record and says whether its process is still the
 # recorded one.
 function Get-StalledWaits($Records, $Statuses, [datetime] $At, [scriptblock] $IsAlive) {
@@ -889,7 +889,7 @@ function Get-StalledWaits($Records, $Statuses, [datetime] $At, [scriptblock] $Is
         $since = [DateTime]::new([long]$r.sinceTicks, [DateTimeKind]::Utc)
         $minutes = [int][Math]::Floor(($At - $since).TotalMinutes)
         $exit = "$($r.exit)"
-        $died = ($null -eq $r.endedTicks) -or $exit -in 'stopped', 'killed', 'released'
+        $died = ($null -eq $r.endedTicks) -or $exit -in 'killed', 'released'
         $how = if ($null -eq $r.endedTicks) { 'died before it ended' }
         elseif ($exit -match '^-?\d+$') { "ended (exit $exit)" }
         else { "was $exit" }

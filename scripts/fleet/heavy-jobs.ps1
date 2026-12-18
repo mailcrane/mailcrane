@@ -18,13 +18,17 @@ Stop-HeavyJob ends them. It replaces `taskkill /T`, which follows parent ids: Wi
 missed a child whose parent had exited and could stop an unrelated process that got a reused id (#1668).
 Machine-wide daemons a run may start (the adb server, an sccache server that restarted mid-run) are
 shared by every seat, so they are left running: each process is checked to be in the job before it's
-stopped, and those are skipped by name.
+stopped, and those are skipped by name. So is what a detached one started inside the job (an sccache
+server's rustc compilers compile for every seat, #1686): a process whose parent chain, inside the job, reaches
+a spared process whose own parent isn't in the job. A client the run's own cargo started (cargo, sccache,
+rustc) is spared by name but shelters nothing, so a hung compile of this run is stopped. A link counts only when the parent was created no later than the child, so a reused parent id
+spares nothing; a parent that has exited ends the chain, so an orphan is stopped.
 
 The job type is compiled (Add-Type) only when a function needs it, never for the records alone, and a
 failed compile means no job: the callers fall back to stopping by process id.
 #>
 
-# Shared by every seat; never stopped with a run's job.
+# Shared by every seat; never stopped with a run's job, nor what they started inside it (#1686).
 $script:HeavyJobSharedDaemons = @('adb', 'sccache')
 
 # Compiles the FleetJob type on first use. $false when it can't be (csc blocked, TEMP unwritable).
@@ -64,8 +68,17 @@ public sealed class FleetJob : IDisposable {
     static extern bool QueryFullProcessImageName(IntPtr process, int flags, StringBuilder name, ref int size);
     [DllImport("kernel32.dll", SetLastError = true)]
     static extern bool TerminateProcess(IntPtr process, uint exitCode);
+    [DllImport("kernel32.dll", SetLastError = true)]
+    static extern bool GetProcessTimes(IntPtr process, out long creation, out long exit, out long kernel, out long user);
+    [DllImport("ntdll.dll")]
+    static extern int NtQueryInformationProcess(IntPtr process, int infoClass, out ProcessBasicInformation info, int length, out int returned);
     [DllImport("kernel32.dll")]
     static extern bool CloseHandle(IntPtr handle);
+
+    [StructLayout(LayoutKind.Sequential)]
+    struct ProcessBasicInformation {
+        public IntPtr exitStatus, pebBaseAddress, affinityMask, basePriority, id, parentId;
+    }
 
     [StructLayout(LayoutKind.Sequential)]
     struct BasicAccounting {
@@ -122,14 +135,39 @@ public sealed class FleetJob : IDisposable {
         } finally { Marshal.FreeHGlobal(buffer); }
     }
 
-    // Stops every process in the job but the ones named in keep (an image name without .exe), until none
-    // is left or 5 s have passed; each is checked to be in the job through its own handle, so a reused id
-    // is never stopped. Returns how many it couldn't stop.
+    // Whether a process is a descendant, inside the job, of a process in spared (#1686): each link is the parent id
+    // read from the process, and counts only when the parent is in the job (in create) and was created no
+    // later than the child, so a reused parent id never spares an unrelated process (the #1668 rule). A
+    // parent that is gone or unreadable ends the chain: an orphan isn't spared. At most 32 hops, against a
+    // cycle made of reused ids.
+    public static bool SparedByAncestry(int id, Dictionary<int, long> create, Dictionary<int, int> parent, HashSet<int> spared) {
+        int current = id;
+        for (int hop = 0; hop < 32; hop++) {
+            int up;
+            long childTime, upTime;
+            if (!parent.TryGetValue(current, out up) || !create.TryGetValue(current, out childTime)) return false;
+            if (!create.TryGetValue(up, out upTime) || upTime > childTime) return false;
+            if (spared.Contains(up)) return true;
+            current = up;
+        }
+        return false;
+    }
+
+    // Stops every process in the job but the ones named in keep (an image name without .exe) and what a
+    // spared one started inside the job (its parent chain reaches it, SparedByAncestry), until none is left
+    // or 5 s have passed; each is checked to be in the job through its own handle, so a reused id is never
+    // stopped. Ids() holds at most 1024 processes. Returns how many it couldn't stop; spared ones aren't counted.
     public int StopAllBut(string[] keep) {
         var spare = new HashSet<string>(keep, StringComparer.OrdinalIgnoreCase);
         int left = 0;
+        var detachedAt = new Dictionary<int, long>();
         for (int round = 0; round < 50; round++) {
             left = 0;
+            // One look at the job per round: who is in it, by name, creation time and parent id.
+            var create = new Dictionary<int, long>();
+            var parent = new Dictionary<int, int>();
+            var spared = new HashSet<int>();
+            var ordinary = new List<int>();
             foreach (int id in Ids()) {
                 IntPtr p = OpenProcess(ProcessAccess, false, id);
                 if (p == IntPtr.Zero) continue;
@@ -139,7 +177,43 @@ public sealed class FleetJob : IDisposable {
                     var name = new StringBuilder(1024);
                     int length = name.Capacity;
                     string image = QueryFullProcessImageName(p, 0, name, ref length) ? Path.GetFileNameWithoutExtension(name.ToString()) : "";
-                    if (spare.Contains(image)) continue;
+                    long made, exited, kernel, user;
+                    if (GetProcessTimes(p, out made, out exited, out kernel, out user)) create[id] = made;
+                    ProcessBasicInformation info;
+                    int returned;
+                    if (NtQueryInformationProcess(p, 0, out info, Marshal.SizeOf(typeof(ProcessBasicInformation)), out returned) == 0)
+                        parent[id] = (int)info.parentId.ToInt64();
+                    if (spare.Contains(image)) spared.Add(id); else ordinary.Add(id);
+                } finally { CloseHandle(p); }
+            }
+            // Only a detached daemon (its parent isn't in the job, or is a later process under a reused id)
+            // shelters its descendants: a client the run's own cargo started (cargo -> sccache -> rustc) is
+            // spared by name but its children are not, so a hung compile of this run is still stopped. The
+            // set is decided from the first look only: once cargo is stopped, its client's parent is gone,
+            // and it must not then look detached in a later round.
+            if (round == 0) {
+                foreach (int id in spared) {
+                    int up;
+                    long upTime, childTime;
+                    if (parent.TryGetValue(id, out up) && create.TryGetValue(up, out upTime) && create.TryGetValue(id, out childTime) && upTime <= childTime) continue;
+                    if (create.TryGetValue(id, out childTime)) detachedAt[id] = childTime;
+                }
+            }
+            var detached = new HashSet<int>();
+            foreach (var d in detachedAt) {
+                long now;
+                if (create.TryGetValue(d.Key, out now) && now == d.Value) detached.Add(d.Key);
+            }
+            foreach (int id in ordinary) {
+                if (SparedByAncestry(id, create, parent, detached)) continue;
+                IntPtr p = OpenProcess(ProcessAccess, false, id);
+                if (p == IntPtr.Zero) continue;
+                try {
+                    // Still in the job, and the same process: its creation time is what it was a moment ago.
+                    bool inJob;
+                    long made, exited, kernel, user;
+                    if (!IsProcessInJob(p, job, out inJob) || !inJob) continue;
+                    if (!GetProcessTimes(p, out made, out exited, out kernel, out user) || (create.ContainsKey(id) && create[id] != made)) continue;
                     TerminateProcess(p, 1);
                     left++;
                 } finally { CloseHandle(p); }

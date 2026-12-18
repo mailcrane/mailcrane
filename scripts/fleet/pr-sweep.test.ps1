@@ -718,6 +718,11 @@ try {
     $killed = & $rec 'mailbot.dev1' 'C:\b' 3 20 5
     $killed.exit = 'killed'
     Check ((Get-StalledWaits @($killed) $null $at $alive).Count -eq 1) 'with no statuses, a job killed from outside is flagged'
+    # #1686: a seat restart stops its job ('stopped'): with no statuses that's no stall, but a seat that says it waits is judged as before.
+    $stoppedJob = & $rec 'mailbot.dev1' 'C:\b' 3 20 5
+    $stoppedJob.exit = 'stopped'
+    Check ((Get-StalledWaits @($stoppedJob) $null $at $alive).Count -eq 0) 'with no statuses, a job stopped because its caller went away (a seat restart) is not flagged'
+    Check ((Get-StalledWaits @($stoppedJob) @{ 'mailbot.dev1' = 'waiting for the clippy job' } $at $alive).Count -eq 1) 'a stopped job a seat is waiting on is still flagged'
     $killed.exit = 'cancelled'
     Check ((Get-StalledWaits @($killed) $null $at $alive).Count -eq 0) 'with no statuses, a job its seat cancelled is not flagged'
 } finally {
