@@ -10,6 +10,7 @@ use crate::sync::{failed, SyncEngine, SyncFailure};
 use mailcrane_core::compose::{self as core, PreparedSend};
 use mailcrane_core::events;
 use mailcrane_core::outbox::{self, NotPrepared, OutboxError, SendOutcome};
+use mailcrane_core::secret_at_rest::{KeyState, KeyWrap, WrapError, WrapPolicy, Wrapped};
 use mailcrane_core::secrets::SecretStore;
 use mailcrane_store::{
     AccountId, OutboxId, OutboxMessage, OutboxState, ScheduleMode, SentCopy, Store,
@@ -206,7 +207,8 @@ fn enqueue_draft(db_path: &str, draft: ComposeDraft) -> Result<OutboxId, SendFai
 }
 
 /// Queues `draft`, signed or encrypted first when it asks for that (#527):
-/// the sender's own key is reached through the installed key wrap.
+/// the sender's own OpenPGP key is reached through the installed key wrap,
+/// an S/MIME key (#668) through the installed S/MIME keys.
 pub(crate) fn enqueue_core(
     store: &Store,
     draft: &core::ComposeDraft,
@@ -215,11 +217,97 @@ pub(crate) fn enqueue_core(
     now: i64,
 ) -> Result<OutboxId, core::SendError> {
     if draft.security.any() {
-        let kw = crate::key_wrap::key_wrap().map_err(|_| core::SendError::KeyUnavailable)?;
-        outbox::enqueue_protected(store, kw.as_ref(), draft, from, not_before, now)
+        let kw = send_key_wrap(draft.security.scheme)?;
+        let keys = crate::smime_keys::installed();
+        enqueue_protected_core(store, kw.as_ref(), &keys, draft, from, not_before, now)
     } else {
         outbox::enqueue_from_draft(store, draft, from, not_before, now)
     }
+}
+
+/// The key wrap for a protected send in `scheme`. OpenPGP needs the installed
+/// one; S/MIME never uses it (its keys are the platform keystore's), so a key
+/// wrap that isn't installed yet doesn't stop an S/MIME send (#668).
+pub(crate) fn send_key_wrap(
+    scheme: core::Scheme,
+) -> Result<std::sync::Arc<dyn KeyWrap>, core::SendError> {
+    match (crate::key_wrap::key_wrap(), scheme) {
+        (Ok(kw), _) => Ok(kw),
+        (Err(_), core::Scheme::Smime) => Ok(std::sync::Arc::new(NoKeyWrap)),
+        (Err(_), core::Scheme::OpenPgp) => Err(core::SendError::KeyUnavailable),
+    }
+}
+
+/// Stands in for the key wrap on an S/MIME send when none is installed: every
+/// call fails, and nothing on the S/MIME path makes one.
+pub(crate) struct NoKeyWrap;
+
+impl NoKeyWrap {
+    fn failed() -> WrapError {
+        WrapError::Failed {
+            reason: "no key wrap installed".into(),
+        }
+    }
+}
+
+impl KeyWrap for NoKeyWrap {
+    fn key_state(&self, _: WrapPolicy) -> Result<KeyState, WrapError> {
+        Err(Self::failed())
+    }
+
+    fn create_key(&self, _: WrapPolicy) -> Result<(), WrapError> {
+        Err(Self::failed())
+    }
+
+    fn delete_key(&self, _: WrapPolicy) -> Result<(), WrapError> {
+        Err(Self::failed())
+    }
+
+    fn wrap(&self, _: WrapPolicy, _: &[u8], _: &[u8]) -> Result<Wrapped, WrapError> {
+        Err(Self::failed())
+    }
+
+    fn unwrap(
+        &self,
+        _: WrapPolicy,
+        _: &[u8],
+        _: &[u8],
+        _: &[u8],
+    ) -> Result<zeroize::Zeroizing<Vec<u8>>, WrapError> {
+        Err(Self::failed())
+    }
+}
+
+/// [`enqueue_core`] for a draft that asks for protection, with the key wrap
+/// and S/MIME keys given (tests pass their own; the globals can't be filled
+/// in a test).
+pub(crate) fn enqueue_protected_core(
+    store: &Store,
+    kw: &dyn KeyWrap,
+    keys: &crate::smime_keys::ForeignSmimeKeys,
+    draft: &core::ComposeDraft,
+    from: Option<mailcrane_store::DraftId>,
+    not_before: i64,
+    now: i64,
+) -> Result<OutboxId, core::SendError> {
+    crate::compose::with_smime_keys(keys, |smime| {
+        outbox::enqueue_protected_with(store, kw, smime, draft, from, not_before, now)
+    })
+}
+
+/// [`outbox::schedule_protected_with`] through [`crate::compose::with_smime_keys`],
+/// as [`enqueue_protected_core`].
+pub(crate) fn schedule_protected_core(
+    store: &Store,
+    kw: &dyn KeyWrap,
+    keys: &crate::smime_keys::ForeignSmimeKeys,
+    draft: &core::ComposeDraft,
+    send_at: i64,
+    now: i64,
+) -> Result<OutboxId, core::SendError> {
+    crate::compose::with_smime_keys(keys, |smime| {
+        outbox::schedule_protected_with(store, kw, smime, draft, send_at, now)
+    })
 }
 
 /// Claims and prepares a message; in its own function so the `Store` (not
@@ -523,8 +611,9 @@ pub fn schedule_message(
     let store = Store::open(&db_path).map_err(|_| SendFailure::Storage)?;
     let draft: core::ComposeDraft = draft.into();
     let id = if draft.security.any() {
-        let kw = crate::key_wrap::key_wrap().map_err(|_| SendFailure::KeyUnavailable)?;
-        outbox::schedule_protected(&store, kw.as_ref(), &draft, send_at, now())?
+        let kw = send_key_wrap(draft.security.scheme)?;
+        let keys = crate::smime_keys::installed();
+        schedule_protected_core(&store, kw.as_ref(), &keys, &draft, send_at, now())?
     } else {
         outbox::schedule(&store, &draft, send_at, now())?
     };
