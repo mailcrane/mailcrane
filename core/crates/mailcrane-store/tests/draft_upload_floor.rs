@@ -112,6 +112,38 @@ fn a_draft_deleted_with_an_upload_unfinished_leaves_its_floor() -> R {
     Ok(())
 }
 
+/// A live draft's floor goes to the leftovers when its upload finishes with
+/// copies the server wouldn't send, or when the upload waits on them
+/// (#2476 review), in one write each.
+#[test]
+fn a_live_drafts_floor_moves_to_the_leftovers_in_one_write() -> R {
+    let (store, account, drafts) = fixture()?;
+    let id = store.create_draft(account, &fields("One"), "a@example.org", NOW)?;
+    store.set_draft_upload_floor(id, Some(&floor(drafts, 1)))?;
+    store.draft_uploaded_leaving_leftovers(id, 1, drafts, Some(7))?;
+
+    assert_eq!(store.draft_upload_floor(id)?, None);
+    let draft = store.get_draft(id)?.ok_or("kept")?;
+    assert!(!draft.dirty);
+    assert_eq!(draft.server_uid, Some(7));
+    let left = store.draft_upload_leftovers(account)?;
+    assert_eq!(left.len(), 1);
+    assert_eq!(left[0].folder, drafts);
+    assert_eq!(left[0].first_uidnext, 40);
+    assert_eq!(left[0].message_id_header, "a@example.org");
+    assert_eq!(left[0].hashes, vec![[1; 32], [2; 32]]);
+
+    store.forget_draft_upload_leftover(left[0].id)?;
+    store.set_draft_upload_floor(id, Some(&floor(drafts, 1)))?;
+    store.leave_draft_upload_leftovers(id)?;
+    assert_eq!(store.draft_upload_floor(id)?, None);
+    assert_eq!(store.draft_upload_leftovers(account)?.len(), 1);
+    // No floor, no row.
+    store.leave_draft_upload_leftovers(id)?;
+    assert_eq!(store.draft_upload_leftovers(account)?.len(), 1);
+    Ok(())
+}
+
 #[test]
 fn a_floor_keeps_only_the_newest_hashes() -> R {
     let (store, account, drafts) = fixture()?;

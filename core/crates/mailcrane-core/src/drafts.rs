@@ -1202,14 +1202,12 @@ async fn upload_one(
     // Copies the server wouldn't send go to the leftovers with the floor,
     // in the same write (#2476 review): every pass reads them again and
     // deletes them once they match, and the draft's own copy, known to
-    // the store, is never among those deleted. With the new copy unknown
-    // as well, nothing tells it from them: the floor stays and the upload
-    // waits, so the next try adopts the new copy (#1924).
-    if !unread.is_empty() && new_uid.is_none() {
-        return Err(ChangeError::Refused { transient: true });
-    }
+    // the store, is never among those deleted. With the new copy's UID
+    // unknown (no UIDPLUS, and the search found no copy or gave no answer),
+    // a leftover could match that copy and delete it, so the upload
+    // finishes as without them (#2484).
     crate::outbox::retrying("an uploaded draft", || {
-        if unread.is_empty() {
+        if unread.is_empty() || new_uid.is_none() {
             store.draft_uploaded(draft.id, draft.version, folder, new_uid)
         } else {
             store.draft_uploaded_leaving_leftovers(draft.id, draft.version, folder, new_uid)
