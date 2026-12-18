@@ -318,6 +318,67 @@ async fn the_inbox_sync_a_push_wakes_refreshes_the_identities() {
     assert_eq!(stored[0].name, "Alice B");
 }
 
+/// #2498: identities an older build stored with invisible characters (before #2486 cleaned them)
+/// are read whole again after the upgrade, although their Identity state still matches the
+/// server's: migration 0069 forgets the state, so the next sync fetches the whole list.
+#[tokio::test]
+async fn identities_stored_before_the_cleaning_are_read_again() {
+    let dir = tempfile::tempdir().expect("dir");
+    let path = dir.path().join("m.db");
+    let s = setup_with(Store::open(&path).expect("store")).await;
+    let dirty = "Ali\u{200b}ce\u{202e}";
+    s.server.put_identity(
+        json!({"id": "id-1", "name": dirty, "email": "alice@example.org",
+        "textSignature": "-- \nAli\u{200b}ce"}),
+    );
+    syncer(&s)
+        .await
+        .refresh_identities()
+        .await
+        .expect("identities");
+    let state = s.store.jmap_identity_state(s.account).expect("state");
+    assert_eq!(state, Some(s.server.identity_state()));
+    let Setup {
+        server,
+        store,
+        account,
+        config,
+    } = s;
+    drop(store);
+    // What a build before #2486 left: the server's text as it came, at the server's state, in a
+    // schema at version 68.
+    rusqlite::Connection::open(&path)
+        .expect("open")
+        .execute_batch(&format!(
+            "UPDATE jmap_identities SET name = '{dirty}', text_signature = '-- \nAli\u{200b}ce';
+             PRAGMA user_version = 68;"
+        ))
+        .expect("downgrade");
+    let s = Setup {
+        server,
+        store: Store::open(&path).expect("upgrade"),
+        account,
+        config,
+    };
+    assert_eq!(s.store.jmap_identity_state(s.account).expect("state"), None);
+    let kept = s.store.jmap_identities(s.account).expect("identities");
+    assert_eq!(kept.len(), 1, "the rows stay until the next sync");
+
+    syncer(&s)
+        .await
+        .refresh_identities()
+        .await
+        .expect("identities");
+    let stored = s.store.jmap_identities(s.account).expect("identities");
+    assert_eq!(stored.len(), 1);
+    assert_eq!(stored[0].name, "Alice");
+    assert_eq!(stored[0].text_signature, "-- \nAlice");
+    assert_eq!(
+        s.store.jmap_identity_state(s.account).expect("state"),
+        Some(s.server.identity_state())
+    );
+}
+
 /// Criterion 1: a session without the submission capability keeps none.
 #[tokio::test]
 async fn an_account_that_cannot_send_keeps_no_identities() {
