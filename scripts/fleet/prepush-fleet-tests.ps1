@@ -25,8 +25,7 @@ The budget decides what starts, from recorded seconds; the runner's own hard dea
 machine running recorded 290 s as 350 s isn't failed for being slow, while a hang still ends at its limit.
 
 The tests run as CI runs them, outside any git hook: git's per-repository variables (GIT_DIR, GIT_INDEX_FILE and the
-rest, which a pre-push hook exports) are removed for the run, because a test that makes a throwaway repository
-would otherwise commit into the seat's own (prepush.test.ps1 did, on the first push of this very step).
+rest, which a pre-push hook exports) are removed by run-fleet-tests.ps1 (git-clean-env.ps1, #2392).
 
 Exit code: 0 (nothing selected, all that ran passed), 1 when a test that ran failed or timed out (its own
 output is printed above).
@@ -129,16 +128,8 @@ if ($run.Count -eq 0) { exit 0 }
 
 Write-Host "prepush: fleet tests for the changed scripts: $($run -join ', ')"
 $runner = Join-Path $PSScriptRoot 'run-fleet-tests.ps1'
-$gitVars = @('GIT_DIR', 'GIT_WORK_TREE', 'GIT_INDEX_FILE', 'GIT_PREFIX', 'GIT_COMMON_DIR', 'GIT_OBJECT_DIRECTORY',
-    'GIT_ALTERNATE_OBJECT_DIRECTORIES', 'GIT_QUARANTINE_PATH', 'GIT_NAMESPACE', 'GIT_CEILING_DIRECTORIES')
-$savedGit = @{}
-foreach ($v in $gitVars) { $savedGit[$v] = [Environment]::GetEnvironmentVariable($v); [Environment]::SetEnvironmentVariable($v, $null) }
-try {
-    & (Get-Process -Id $PID).Path -NoProfile -ExecutionPolicy Bypass -File $runner -Dir $Dir -Only ($run -join ',') -TimeoutSeconds $TimeoutSeconds -DeadlineSeconds (2 * $DeadlineSeconds)
-    $runCode = $LASTEXITCODE
-} finally {
-    foreach ($v in $gitVars) { [Environment]::SetEnvironmentVariable($v, $savedGit[$v]) }
-}
+& (Get-Process -Id $PID).Path -NoProfile -ExecutionPolicy Bypass -File $runner -Dir $Dir -Only ($run -join ',') -TimeoutSeconds $TimeoutSeconds -DeadlineSeconds (2 * $DeadlineSeconds)
+$runCode = $LASTEXITCODE
 if ($runCode -ne 0) {
     Write-Host "prepush: a fleet test failed (output above); CI's fleet job would fail the same way."
     exit 1
