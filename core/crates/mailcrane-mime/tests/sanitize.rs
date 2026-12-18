@@ -1201,6 +1201,72 @@ fn link_text_hidden_with_a_colour_keyword_is_not_seen() {
     assert!(wrong.is_empty(), "{wrong:#?}");
 }
 
+/// #2408: text in `<a href>` is drawn in the link colour (the WebView's UA
+/// rule `a:-webkit-any-link { color: -webkit-link }`: LinkText #0000EE,
+/// VisitedText #551A8B), so a background of that colour hides it, and an
+/// ancestor's colour doesn't reach it.
+#[test]
+fn link_text_is_read_in_the_link_colour() {
+    let sep = mailcrane_mime::LINK_TEXT_PARTS;
+    let text = |html: &str| {
+        let out = run(html, false);
+        (
+            out.links
+                .first()
+                .map(|l| l.text.clone())
+                .unwrap_or_default(),
+            out.html,
+        )
+    };
+    let mut wrong = Vec::new();
+    // The issue's example: the reader sees only the bank's address.
+    for bg in ["#0000ee", "#0000EE", "linktext", "#551a8b", "VisitedText"] {
+        let (got, html) = text(&format!(
+            "<a href=\"https://evil.example.net/\">https://bank.example.com/\
+             <span style=\"background-color:{bg}\">.evil.example.net</span></a>"
+        ));
+        let want = format!("https://bank.example.com/{sep}https://bank.example.com/.evil.example.net");
+        if got != want {
+            wrong.push(format!("{bg}: {got:?} in {html}"));
+        }
+    }
+    for html in [
+        "<a href=\"https://example.net/x\" style=\"background-color:#0000ee\">https://example.com/</a>",
+        "<a href=\"https://example.net/x\" style=\"background:currentcolor\">https://example.com/</a>",
+        "<font color=\"#ffffff\"><a href=\"https://example.net/x\">\
+         <span style=\"background-color:#0000ee\">https://example.com/</span></a></font>",
+        "<div style=\"color:#fff\"><a href=\"https://example.net/x\" style=\"color:inherit\">https://example.com/</a></div>",
+    ] {
+        let (got, out) = text(html);
+        if got != format!("{sep}https://example.com/") {
+            wrong.push(format!("shown: {got:?} in {out}"));
+        }
+    }
+    for html in [
+        "<a href=\"https://example.net/x\">https://example.com/</a>",
+        // An ancestor's white doesn't reach the link: blue on white.
+        "<div style=\"color:#fff\"><a href=\"https://example.net/x\">https://example.com/</a></div>",
+        "<div style=\"color:#fff\"><a href=\"https://example.net/x\" style=\"color:revert\">https://example.com/</a></div>",
+        "<a href=\"https://example.net/x\" style=\"color:#fff\">\
+         <span style=\"background-color:#0000ee\">https://example.com/</span></a>",
+    ] {
+        let (got, out) = text(html);
+        if got != "https://example.com/" {
+            wrong.push(format!("hidden: {got:?} in {out}"));
+        }
+    }
+    // A `javascript:` href is dropped: no link, so no link colour and no
+    // link text to check.
+    let out = run(
+        "<a href=\"javascript:alert(1)\"><span style=\"background-color:#0000ee\">x</span></a>",
+        false,
+    );
+    if !out.links.is_empty() || out.html.contains("href") {
+        wrong.push(format!("javascript: kept: {:?} in {}", out.links, out.html));
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
+}
+
 // #958 (the lead's decision): layout properties for real email layouts, each kept only with safe values.
 
 fn style_kept(style: &str) -> String {

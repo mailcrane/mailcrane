@@ -2645,6 +2645,137 @@ mod tests {
         assert!(wrong.is_empty(), "{wrong:#?}");
     }
 
+    /// #2408: text in `<a href>` is drawn in the link colour by the
+    /// WebView's UA rule `a:-webkit-any-link { color: -webkit-link }`:
+    /// LinkText #0000EE, or VisitedText #551A8B once visited. The rule is on
+    /// the `a` itself, so it beats an inherited colour and loses to the
+    /// link's own `color` or a child's. `inherit`, `unset` and
+    /// `currentcolor` on the link take its parent's colour; `revert` goes
+    /// back to the UA rule. Every expected result is written by hand from
+    /// those rules (CSS Cascade 4 §6, §7.3; CSS Color 4 §6.2, §6.4).
+    #[test]
+    fn link_text_is_drawn_in_the_link_colour() {
+        type Html<'a> = &'a [(&'a str, &'a [(&'a str, &'a str)])];
+        let seen = |html: Html| {
+            let mut v = Visibility::default();
+            for (name, attrs) in html {
+                let attrs: Vec<(&str, String)> =
+                    attrs.iter().map(|(n, v)| (*n, (*v).to_owned())).collect();
+                v.open(name, &attrs);
+            }
+            let mut out = String::new();
+            v.push_visible("x", &mut out);
+            out
+        };
+        const HREF: (&str, &str) = ("href", "https://example.com/");
+        let link: &[(&str, &str)] = &[HREF];
+        let hidden: [Html; 17] = [
+            &[("a", link), ("span", &[("style", "background-color:#0000ee")])],
+            &[("a", link), ("span", &[("style", "background-color:LinkText")])],
+            &[("a", link), ("span", &[("style", "background-color:#551a8b")])],
+            &[("a", link), ("span", &[("style", "background-color:visitedtext")])],
+            // Near enough to read as the same colour.
+            &[("a", link), ("span", &[("style", "background-color:#0000f0")])],
+            &[("a", &[HREF, ("style", "background-color:#0000ee")])],
+            // Its own `background:currentcolor` is the link colour.
+            &[("a", &[HREF, ("style", "background:currentcolor")])],
+            &[("a", &[HREF, ("style", "background-color:currentcolor")])],
+            // A child inherits the link colour.
+            &[
+                ("a", link),
+                ("span", &[("style", "color:currentcolor;background-color:#0000ee")]),
+            ],
+            &[
+                ("a", link),
+                ("span", &[("style", "color:inherit;background-color:#0000ee")]),
+            ],
+            // Revert on the child rolls back to no rule of its own: inherits.
+            &[
+                ("a", link),
+                ("span", &[("style", "color:revert;background-color:#0000ee")]),
+            ],
+            // An invalid `color` is dropped: the link colour stays.
+            &[
+                ("a", &[HREF, ("style", "color:bluish")]),
+                ("span", &[("style", "background-color:#0000ee")]),
+            ],
+            // The UA rule on the `a` beats the colour it inherits.
+            &[
+                ("font", &[("color", "#fff")]),
+                ("a", link),
+                ("span", &[("style", "background-color:#0000ee")]),
+            ],
+            // `revert` on the link is the UA rule again.
+            &[
+                ("a", &[HREF, ("style", "color:#fff;color:revert")]),
+                ("span", &[("style", "background-color:#0000ee")]),
+            ],
+            // `inherit` and `unset` on the link: the parent's white, on white.
+            &[("div", &[("style", "color:#fff")]), ("a", &[HREF, ("style", "color:inherit")])],
+            &[("div", &[("style", "color:#fff")]), ("a", &[HREF, ("style", "color:unset")])],
+            // The inner of two links decides.
+            &[
+                ("a", &[HREF, ("style", "color:#fff")]),
+                ("a", link),
+                ("span", &[("style", "background-color:#0000ee")]),
+            ],
+        ];
+        let shown: [Html; 12] = [
+            &[("a", link)],
+            &[("a", link), ("span", &[("style", "background-color:#fff")])],
+            // Its own white on blue.
+            &[
+                ("a", &[HREF, ("style", "color:#fff")]),
+                ("span", &[("style", "background-color:#0000ee")]),
+            ],
+            // No `href`: not a link, black on blue.
+            &[("a", &[]), ("span", &[("style", "background-color:#0000ee")])],
+            &[("a", &[("name", "top")]), ("span", &[("style", "background-color:#0000ee")])],
+            // A child's own colour.
+            &[
+                ("a", link),
+                ("span", &[("style", "color:#fff;background-color:#0000ee")]),
+            ],
+            &[
+                ("a", link),
+                ("font", &[("color", "#fff")]),
+                ("span", &[("style", "background-color:#0000ee")]),
+            ],
+            // An ancestor's white doesn't reach the link: blue on white.
+            &[("div", &[("style", "color:#fff")]), ("a", link)],
+            &[("font", &[("color", "#fff")]), ("a", link)],
+            &[("div", &[("style", "color:#fff")]), ("a", &[HREF, ("style", "color:revert")])],
+            &[
+                ("div", &[("style", "color:#fff")]),
+                ("a", &[HREF, ("style", "color:revert-layer")]),
+            ],
+            // `initial` is CanvasText, black, on the white page.
+            &[("div", &[("style", "color:#fff")]), ("a", &[HREF, ("style", "color:initial")])],
+        ];
+        let mut wrong = Vec::new();
+        for html in hidden {
+            if !seen(html).is_empty() {
+                wrong.push(format!("shown: {html:?}"));
+            }
+        }
+        for html in shown {
+            if seen(html) != "x" {
+                wrong.push(format!("hidden: {html:?}"));
+            }
+        }
+        // `<font color>` inside the link, on the link colour.
+        if !seen(&[
+            ("div", &[("style", "background-color:#0000ee")]),
+            ("a", link),
+            ("font", &[("color", "#0000ee")]),
+        ])
+        .is_empty()
+        {
+            wrong.push("shown: font in a link on blue".into());
+        }
+        assert!(wrong.is_empty(), "{wrong:#?}");
+    }
+
     /// #1123: text pushed past reach right or down by anything that moves it, not only a left
     /// margin, at the declaring element's own font and the largest plausible viewport.
     #[test]

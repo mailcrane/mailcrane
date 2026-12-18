@@ -24,6 +24,12 @@ impl Rgba {
 
     pub(super) const WHITE: Self = Self::opaque(255, 255, 255);
     pub(super) const BLACK: Self = Self::opaque(0, 0, 0);
+    /// LinkText, Chromium's light default (#2408): an unvisited link.
+    pub(super) const LINK_TEXT: Self = Self::opaque(0, 0, 0xee);
+    /// VisitedText, Chromium's light default (#2408): a visited link.
+    pub(super) const VISITED_TEXT: Self = Self::opaque(0x55, 0x1a, 0x8b);
+    /// ActiveText, Chromium's light default (#2408): a link being pressed.
+    pub(super) const ACTIVE_TEXT: Self = Self::opaque(0xff, 0, 0);
 
     /// Practically not drawn.
     pub(super) fn is_transparent(self) -> bool {
@@ -1094,6 +1100,34 @@ mod tests {
             parse_colour("\u{a0}canvas"),
             None,
             "U+00A0 isn't CSS whitespace"
+        );
+    }
+
+    /// #2408: the link colours are Chromium's light defaults, which the
+    /// visibility check draws link text in: LinkText #0000EE, VisitedText
+    /// #551A8B, ActiveText #FF0000. Written by hand from its UA palette.
+    #[test]
+    fn link_colours_are_the_webviews_defaults() {
+        for (v, rgb) in [
+            ("linktext", [0, 0, 0xee]),
+            (" LinkText ", [0, 0, 0xee]),
+            ("visitedtext", [0x55, 0x1a, 0x8b]),
+            ("VisitedText", [0x55, 0x1a, 0x8b]),
+            ("activetext", [0xff, 0, 0]),
+        ] {
+            assert_eq!(
+                parse_colour(v),
+                Some(Paint::Known(Rgba::opaque(rgb[0], rgb[1], rgb[2]))),
+                "{v}"
+            );
+        }
+        for name in ["linktext", "visitedtext", "activetext"] {
+            assert!(SYSTEM.contains(&name), "{name} stays a system colour");
+        }
+        // A relative colour from one is computed.
+        assert_eq!(
+            parse_colour("rgb(from linktext r g b)"),
+            Some(Paint::Known(Rgba::LINK_TEXT))
         );
     }
 
