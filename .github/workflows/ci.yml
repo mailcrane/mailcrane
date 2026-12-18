@@ -1524,8 +1524,9 @@ jobs:
           prfiles() { gh api --paginate "repos/$REPO/pulls/$1/files" --jq '.[] | [.filename, (.previous_filename // empty)] | @tsv'; }
           # gh lists at most 100 files, and a list cut short counts as touching android/ (queue_gate_problem, #1116). When
           # the PR has more (changedFiles above the files listed, or no changedFiles and a list of 100), read the full list
-          # from the REST API and put it in pr.json, with the old path of a renamed file too (a move out of android/
-          # touches it), so the gate sees what the PR changes (#2435). A read that fails or comes back short (fewer
+          # from the REST API and put it in pr.json, with the old paths of renamed files under their own key,
+          # previous_files, which only the android/ rule reads (a move out of android/
+          # touches it; the docs-only rules judge the new paths), so the gate sees what the PR changes (#2435). A read that fails or comes back short (fewer
           # names than changedFiles, or 3000, the most the REST list holds, with more files than that, or with no
           # count) leaves pr.json as it is, and the gate then fails closed on its own. The names are only data.
           widen_files() {
@@ -1537,7 +1538,7 @@ jobs:
             count=$(grep -c . "$RUNNER_TEMP/prfiles.tsv" || true)
             if [ "$count" -lt "$need" ] || { [ "$count" -ge 3000 ] && [ "$count" -gt "$need" ]; }; then return 0; fi
             jq --argjson total "$count" --rawfile list "$RUNNER_TEMP/prfiles.tsv" \
-              '.files = [$list | split("\n")[] | select(length > 0) | split("\t")[] | select(length > 0) | {path: .}] | .changedFiles = $total' \
+              '($list | split("\n") | map(select(length > 0) | split("\t"))) as $rows | .files = [$rows[] | {path: .[0]}] | .previous_files = [$rows[] | select(length > 1 and .[1] != "") | {path: .[1]}] | .changedFiles = $total' \
               "$RUNNER_TEMP/pr.json" > "$RUNNER_TEMP/pr-full.json" || return 0
             mv "$RUNNER_TEMP/pr-full.json" "$RUNNER_TEMP/pr.json"
           }

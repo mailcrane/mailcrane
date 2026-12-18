@@ -98,10 +98,12 @@ elif prog.startswith("if (any(.labels"):
     listed, changed = len(pr["files"]), pr.get("changedFiles")
     if gated and ((changed is None and listed >= 100) or ((changed or 0) > listed)):
         print(max(changed or 0, listed))
-elif "--rawfile" in a and prog.startswith(".files = ["):
+elif "--rawfile" in a and prog.startswith("($list"):
     total = int(a[a.index("--argjson") + 2])
     text = open(a[a.index("--rawfile") + 2], encoding="utf-8").read()
-    pr["files"] = [{"path": p} for line in text.split("\n") for p in line.split("\t") if p]
+    rows = [line.split("\t") for line in text.split("\n") if line]
+    pr["files"] = [{"path": r[0]} for r in rows]
+    pr["previous_files"] = [{"path": r[1]} for r in rows if len(r) > 1 and r[1]]
     pr["changedFiles"] = total
     print(json.dumps(pr))
 else:
@@ -317,6 +319,13 @@ try {
     Set-Fake 'files-7.tsv' (($moved -join "`n") + "`n")
     $r = Invoke-Gate $ref7
     Check ($r.Code -ne 0 -and $r.Out -match 'no QA pass') "a file moved out of android/ needs QA (exit $($r.Code): $($r.Out))"
+    # Old paths are for the android/ rule only: a docs-only PR of 120 files with a rename (from a non-docs path) is still docs-only.
+    $docs120 = @(1..119 | ForEach-Object { "docs/p$_.md" }) + @("docs/new.md`told/code.rs")
+    New-Pr 7 $h7 @(1..100 | ForEach-Object { "docs/p$_.md" }) -Changed 120 -NoSelfReview
+    Set-Fake 'files-7.tsv' (($docs120 -join "`n") + "`n")
+    $r = Invoke-Gate $ref7
+    Check ($r.Code -eq 0 -and $r.Out -notmatch 'Self-review') "a docs-only PR of 120 files with a rename stays docs-only (exit $($r.Code): $($r.Out))"
+    New-Pr 7 $h7 $first100 -Changed 120
     # A failed or short read leaves the list as gh gave it, and the gate fails closed.
     Remove-Item -LiteralPath "$dir\fake\files-7.tsv"
     $r = Invoke-Gate $ref7

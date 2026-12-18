@@ -907,8 +907,9 @@ class QueueGateTests(unittest.TestCase):
         self.assertIn("QA pass", self.gate(pr, [self.status(self.REVIEW)]))
 
     def test_a_rename_out_of_android_needs_qa(self):
-        # The step lists a renamed file's old path too, so core/x.kt moved from android/x.kt counts.
-        pr = self.pr(files=("core/x.kt", "android/x.kt"))
+        # The step lists a renamed file's old path under previous_files, so core/x.kt moved from android/x.kt counts.
+        pr = self.pr(files=("core/x.kt",))
+        pr["previous_files"] = [{"path": "android/x.kt"}]
         pr["changedFiles"] = 1
         self.assertIn("QA pass", self.gate(pr, [self.status(self.REVIEW)]))
 

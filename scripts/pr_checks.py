@@ -858,7 +858,7 @@ def qa_passed(statuses, fleet_account):
 
 def queue_gate_problem(number, pr, statuses, fleet_account):
     """Why a PR in the merge queue mustn't merge, or None (#1111, rule 100). `pr` is `gh pr view --json
-    author,labels,files,changedFiles,headRefOid`; `statuses` are its head's (`GET /commits/<head>/statuses`, newest first).
+    author,labels,files,changedFiles,headRefOid`, plus `previous_files` from ci.yml's full read; `statuses` are its head's (`GET /commits/<head>/statuses`, newest first).
 
     `merge.ps1` checks review's clearance and QA's pass on the head it queues, but a later head (a merge
     of main) keeps auto-merge armed, and nothing checked it again before it merged (#1088, #1056 on 30
@@ -886,7 +886,9 @@ def queue_gate_problem(number, pr, statuses, fleet_account):
     files = [f.get("path", "") for f in pr.get("files") or []]
     changed = pr.get("changedFiles")
     cut_short = len(files) >= 100 if changed is None else int(changed or 0) > len(files)
-    android = cut_short or any(p.startswith("android/") for p in files)
+    # The old paths of renamed files (`previous_files`, from ci.yml's full read): a move out of android/ touches it.
+    previous = [f.get("path", "") for f in pr.get("previous_files") or []]
+    android = cut_short or any(p.startswith("android/") for p in files + previous)
     missing = []
     if not _status_success(statuses, REVIEW_STATUS_CONTEXT, fleet_account):
         missing.append("review clearance")
