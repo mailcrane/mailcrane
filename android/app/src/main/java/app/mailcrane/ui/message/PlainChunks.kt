@@ -1,0 +1,179 @@
+package app.mailcrane.ui.message
+
+/**
+ * The most characters one `Text` of a plain body holds (#2250). A single paragraph with no break opportunity is
+ * measured as one unit, at a cost far above linear in its length: 200,000 characters on one line froze the reader
+ * for 15 to 39 s on the emulator. Cut into pieces this size, each piece lays out quickly.
+ */
+internal const val PLAIN_CHUNK_CHARS = 2_000
+
+/**
+ * How many characters of a plain body are composed before a "Show the rest" button (#2250), and how many more each
+ * tap shows. Even cut into pieces, the core's 1,000,000 characters would be 500 `Text`s measured in one frame.
+ */
+internal const val PLAIN_SHOWN_CHARS = 200_000
+
+/** How far back from the window's end a cut looks for a better place: the final quarter of the window. */
+private const val SOFT_CUT_SHARE = 4
+
+/** At a hard cut, how many characters back it may step so as not to split a character from its marks. */
+private const val HARD_CUT_STEP_BACK = 32
+
+/** Where a cut may go when a long paragraph has no whitespace near the window's end: after one of these. */
+private const val CUT_AFTER = "/-_.,?"
+
+/**
+ * [text] cut into pieces of at most [maxChunk] characters, for one `Text` each (#2250). Joined, the pieces are
+ * exactly [text]: nothing is dropped, added or trimmed.
+ *
+ * - The text is read as paragraphs, each with its `\n`, and whole paragraphs are packed into one piece up to
+ *   [maxChunk], so a text of many short lines makes about `length / maxChunk` pieces, not one per line, and a text
+ *   no longer than [maxChunk] is one piece: an ordinary message renders as before.
+ * - A paragraph longer than [maxChunk] starts a piece of its own and is cut: after the last whitespace in the final
+ *   quarter of the window, so a word under that length is not split; else after the last of [CUT_AFTER] there;
+ *   else at the window's end, stepped back so as not to land between the halves of a surrogate pair or before a
+ *   combining mark, joiner or variation selector. Its pieces hold that paragraph only (see [continuedDirections]).
+ *
+ * One pass, linear in the length, no regex.
+ */
+internal fun chunkPlain(
+    text: String,
+    maxChunk: Int = PLAIN_CHUNK_CHARS,
+): List<String> {
+    // Four at least, so a hard cut can step back over a surrogate pair, and leave a character before a line ending,
+    // and still move forward.
+    val max = maxChunk.coerceAtLeast(4)
+    if (text.length <= max) return listOf(text)
+    val chunks = ArrayList<String>(text.length / max + 2)
+    var chunkStart = 0
+    var pos = 0
+    while (pos < text.length) {
+        val newline = text.indexOf('\n', pos)
+        val paragraphEnd = if (newline < 0) text.length else newline + 1
+        if (paragraphEnd - pos > max) {
+            if (chunkStart < pos) chunks += text.substring(chunkStart, pos)
+            // The paragraph's text without its line ending: a piece is never only "\n" or "\r\n", which would draw as
+            // an empty line of its own.
+            var contentEnd = paragraphEnd
+            if (contentEnd > pos && text[contentEnd - 1] == '\n') contentEnd--
+            if (contentEnd > pos && text[contentEnd - 1] == '\r') contentEnd--
+            var start = pos
+            while (paragraphEnd - start > max) {
+                val cut = cutPoint(text, start, minOf(start + max, contentEnd - 1))
+                chunks += text.substring(start, cut)
+                start = cut
+            }
+            chunks += text.substring(start, paragraphEnd)
+            chunkStart = paragraphEnd
+        } else if (paragraphEnd - chunkStart > max) {
+            chunks += text.substring(chunkStart, pos)
+            chunkStart = pos
+        }
+        pos = paragraphEnd
+    }
+    if (chunkStart < text.length) chunks += text.substring(chunkStart)
+    return chunks
+}
+
+/** Where to end the piece of [text] that starts at [start], given that the paragraph runs past [end]. */
+private fun cutPoint(
+    text: String,
+    start: Int,
+    end: Int,
+): Int {
+    val floor = end - (end - start) / SOFT_CUT_SHARE
+    for (i in end - 1 downTo floor) if (text[i].isWhitespace()) return i + 1
+    for (i in end - 1 downTo floor) if (text[i] in CUT_AFTER) return i + 1
+    var cut = end
+    val lowest = maxOf(start + 1, end - HARD_CUT_STEP_BACK)
+    while (cut > lowest && joinsPrevious(text, cut)) cut--
+    if (cut == lowest && joinsPrevious(text, cut)) {
+        // A run of marks longer than the step back: only keep a surrogate pair whole.
+        cut = end
+        if (text[cut].isLowSurrogate() && text[cut - 1].isHighSurrogate()) cut--
+    }
+    return cut
+}
+
+/** Whether the character at [at] in [text] belongs with the one before it, so a cut must not go between them. */
+private fun joinsPrevious(
+    text: String,
+    at: Int,
+): Boolean {
+    val c = text[at]
+    val before = text[at - 1]
+    if (c.isLowSurrogate() && before.isHighSurrogate()) return true
+    if (c == ZERO_WIDTH_JOINER || before == ZERO_WIDTH_JOINER) return true
+    if (c in '︀'..'️') return true
+    val type = Character.getType(c).toByte()
+    return type == Character.NON_SPACING_MARK ||
+        type == Character.ENCLOSING_MARK ||
+        type == Character.COMBINING_SPACING_MARK
+}
+
+private const val ZERO_WIDTH_JOINER = '‍'
+
+/**
+ * For each of [chunks] (from [chunkPlain]), the direction its `Text` must take, or null to take its own: true for
+ * right-to-left, false for left-to-right (#1344, #2250). A piece of a paragraph [chunkPlain] cut takes that whole
+ * paragraph's direction, from the paragraph's first strong character (UAX #9 P2), so the second half of a
+ * right-to-left paragraph doesn't flip to left-to-right at a Latin word or number. A paragraph with no strong
+ * character leaves its pieces null, so all of them fall back alike. Linear in the text.
+ */
+internal fun continuedDirections(chunks: List<String>): List<Boolean?> {
+    val directions = arrayOfNulls<Boolean>(chunks.size)
+    var i = 0
+    while (i < chunks.size) {
+        // A run of pieces of one paragraph: each but the last ends without its newline.
+        var last = i
+        while (last < chunks.lastIndex && !chunks[last].endsWith('\n')) last++
+        if (last > i) {
+            val rtl = firstStrongIsRtl(chunks, i, last)
+            for (k in i..last) directions[k] = rtl
+        }
+        i = last + 1
+    }
+    return directions.toList()
+}
+
+/** Whether the first strong character of [chunks] from [first] to [last] is right-to-left; null with none. */
+private fun firstStrongIsRtl(
+    chunks: List<String>,
+    first: Int,
+    last: Int,
+): Boolean? {
+    // A surrogate pair is never split across pieces, so each piece can be read by code point on its own.
+    for (k in first..last) {
+        val piece = chunks[k]
+        var at = 0
+        while (at < piece.length) {
+            val codePoint = piece.codePointAt(at)
+            when (Character.getDirectionality(codePoint)) {
+                Character.DIRECTIONALITY_LEFT_TO_RIGHT -> return false
+                Character.DIRECTIONALITY_RIGHT_TO_LEFT,
+                Character.DIRECTIONALITY_RIGHT_TO_LEFT_ARABIC,
+                -> return true
+            }
+            at += Character.charCount(codePoint)
+        }
+    }
+    return null
+}
+
+/**
+ * How many of [chunks], from the first, fit in [shownChars] characters: at least one, so a body always shows
+ * something (#2250).
+ */
+internal fun shownChunkCount(
+    chunks: List<String>,
+    shownChars: Int,
+): Int {
+    var total = 0L
+    var count = 0
+    for (chunk in chunks) {
+        total += chunk.length
+        if (count > 0 && total > shownChars) break
+        count++
+    }
+    return count
+}

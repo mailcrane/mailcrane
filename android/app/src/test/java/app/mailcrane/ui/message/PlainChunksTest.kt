@@ -1,0 +1,198 @@
+package app.mailcrane.ui.message
+
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNull
+import org.junit.Assert.assertTrue
+import org.junit.Test
+import kotlin.random.Random
+
+/** #2250: a plain body is cut into pieces small enough to lay out quickly, with nothing lost and words kept whole. */
+class PlainChunksTest {
+    /** The properties every cut keeps, whatever the text. */
+    private fun assertWellCut(
+        text: String,
+        maxChunk: Int = PLAIN_CHUNK_CHARS,
+    ): List<String> {
+        val chunks = chunkPlain(text, maxChunk)
+        assertEquals("joined, the pieces are the text", text, chunks.joinToString(""))
+        for ((i, chunk) in chunks.withIndex()) {
+            assertTrue("piece $i is ${chunk.length} long", chunk.length <= maxChunk)
+            if (text.isNotEmpty()) assertTrue("piece $i is empty", chunk.isNotEmpty())
+            assertFalse("piece $i ends inside a surrogate pair", chunk.last().isHighSurrogate())
+            assertFalse("piece $i starts inside a surrogate pair", chunk.first().isLowSurrogate())
+            // A blank line between paragraphs may be a piece of its own, but a cut never leaves a paragraph's line
+            // ending alone, which would draw as an extra empty line.
+            val continues = i > 0 && !chunks[i - 1].endsWith('\n')
+            assertFalse("piece $i is only a cut-off line ending", continues && (chunk == "\n" || chunk == "\r\n"))
+        }
+        // Whole paragraphs are packed together, so the count is bounded by the length, not the number of lines.
+        assertTrue("${chunks.size} pieces", chunks.size <= 2 * (text.length / maxChunk) + 2)
+        return chunks
+    }
+
+    private fun timed(block: () -> Unit): Long {
+        val start = System.nanoTime()
+        block()
+        return (System.nanoTime() - start) / 1_000_000
+    }
+
+    @Test
+    fun anOrdinaryBodyIsOnePiece() {
+        val body = "Hi Ann,\n\nThe agenda is at https://example.org/agenda.\n\nBen"
+        assertEquals(listOf(body), chunkPlain(body))
+        assertEquals(listOf(""), chunkPlain(""))
+        assertEquals(listOf("a"), chunkPlain("a"))
+        assertEquals(listOf("\n"), chunkPlain("\n"))
+    }
+
+    @Test
+    fun exactlyMaxChunkIsOnePieceAndOneMoreIsTwo() {
+        val max = "a".repeat(PLAIN_CHUNK_CHARS)
+        assertEquals(listOf(max), chunkPlain(max))
+        assertEquals(2, assertWellCut(max + "a").size)
+    }
+
+    @Test
+    fun aLongRunWithNoBreakIsCutHard() {
+        val chunks = assertWellCut("a".repeat(200_000))
+        assertEquals(100, chunks.size)
+    }
+
+    @Test
+    fun aDottedRunIsCutAfterADot() {
+        val text = "a.bb.bb.".repeat(25_000)
+        val chunks = assertWellCut(text)
+        for (chunk in chunks.dropLast(1)) assertTrue(chunk.endsWith('.'))
+    }
+
+    @Test
+    fun base64OnOneLineIsCutAfterASlashOrHard() {
+        val alphabet = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/"
+        val random = Random(2250)
+        assertWellCut(buildString { repeat(1_000_000) { append(alphabet[random.nextInt(alphabet.length)]) } })
+    }
+
+    @Test
+    fun aWordIsNotSplitWhenTheParagraphHasSpaces() {
+        val random = Random(7)
+        val words = List(50_000) { "w" + "x".repeat(random.nextInt(1, 30)) }
+        val text = words.joinToString(" ")
+        val chunks = assertWellCut(text)
+        // Each piece but the last ends at a space, so every word is whole in one piece.
+        for (chunk in chunks.dropLast(1)) assertTrue(chunk.endsWith(' '))
+        val address = "ann.example.long.name@sub.example.co.uk"
+        for (chunk in assertWellCut(List(2_000) { address }.joinToString(" "))) {
+            assertTrue(chunk.trim().split(' ').all { it == address })
+        }
+    }
+
+    @Test
+    fun manyShortLinesArePackedNotOnePerLine() {
+        val text = "\n".repeat(100_000)
+        val chunks = assertWellCut(text)
+        assertTrue("${chunks.size} pieces", chunks.size <= text.length / PLAIN_CHUNK_CHARS + 1)
+        val lines = "line\n".repeat(100_000)
+        assertTrue(assertWellCut(lines).size <= lines.length / PLAIN_CHUNK_CHARS + 1)
+    }
+
+    @Test
+    fun aShortParagraphAfterALongOneIsNotMergedIntoItsPieces() {
+        val text = "a".repeat(5_000) + "\nnext\n"
+        val chunks = assertWellCut(text)
+        assertTrue(chunks.last() == "next\n")
+        // The long paragraph's pieces end without a break until its last one, which carries its own "\n".
+        assertTrue(chunks[chunks.size - 2].endsWith("a\n"))
+    }
+
+    @Test
+    fun aLineEndingIsNeverAPieceOfItsOwn() {
+        for (ending in listOf("\n", "\r\n")) {
+            for (extra in 1..3) {
+                assertWellCut("a".repeat(PLAIN_CHUNK_CHARS - 1 + extra) + ending + "b")
+                assertWellCut("a".repeat(2 * PLAIN_CHUNK_CHARS - 1 + extra) + ending)
+            }
+        }
+    }
+
+    @Test
+    fun crlfTextKeepsEveryCharacter() {
+        assertWellCut("line one\r\n".repeat(20_000))
+        assertWellCut(("x".repeat(3_000) + "\r\n").repeat(50))
+    }
+
+    @Test
+    fun aSurrogatePairIsNeverSplit() {
+        // An emoji (two UTF-16 units) at every position across the cut.
+        for (offset in 0..3) {
+            assertWellCut("a".repeat(PLAIN_CHUNK_CHARS - offset) + "😀".repeat(10))
+        }
+        assertWellCut("😀".repeat(100_000))
+        assertWellCut("😀".repeat(100_000), maxChunk = 5)
+    }
+
+    @Test
+    fun aCombiningMarkStaysWithItsLetter() {
+        // "e" and a combining acute accent, repeated: no piece starts with the accent.
+        val text = "é".repeat(100_000)
+        for (chunk in assertWellCut(text)) assertFalse(chunk.first() == '́')
+        // A joined emoji sequence stays whole too.
+        val family = "👩‍👧"
+        for (chunk in assertWellCut(family.repeat(50_000))) assertTrue(chunk.startsWith("👩"))
+    }
+
+    @Test
+    fun randomTextKeepsEveryProperty() {
+        val random = Random(42)
+        val pieces = listOf("a", "b ", ".", "/", "\n", "\r\n", "😀", "é", "م", " ", "x".repeat(50))
+        repeat(200) {
+            val max = random.nextInt(4, 120)
+            val text = buildString { repeat(random.nextInt(0, 2_000)) { append(pieces[random.nextInt(pieces.size)]) } }
+            assertWellCut(text, max)
+        }
+    }
+
+    @Test(timeout = 10_000)
+    fun aMillionCharactersAreCutInLinearTime() {
+        chunkPlain("warm up ".repeat(1_000))
+        for (text in listOf("a".repeat(1_000_000), "a.bb.bb.".repeat(125_000), ".".repeat(1_000_000))) {
+            val ms = timed { chunkPlain(text) }
+            assertTrue("$ms ms", ms < 1_000)
+        }
+        assertTrue(timed { chunkPlain("é".repeat(500_000)) } < 1_000)
+    }
+
+    @Test
+    fun aPieceOfACutParagraphTakesTheParagraphsDirection() {
+        val arabic = "مرحبا "
+        // A right-to-left paragraph cut where a piece starts with Latin and digits: every piece is right-to-left.
+        val rtl = arabic.repeat(300) + "Latin 123 ".repeat(300) + arabic.repeat(300) + "\n"
+        val ltr = "English 42 ".repeat(400) + "\n"
+        val short = "م\n"
+        val chunks = assertWellCut(rtl + ltr + short)
+        val directions = continuedDirections(chunks)
+        val rtlPieces = chunkPlain(rtl).size
+        val ltrPieces = chunkPlain(ltr).size
+        assertTrue(rtlPieces > 1 && ltrPieces > 1)
+        assertEquals(List(rtlPieces) { true }, directions.take(rtlPieces))
+        assertEquals(List(ltrPieces) { false }, directions.drop(rtlPieces).take(ltrPieces))
+        // A paragraph in one piece takes its own direction, as before (#1344).
+        assertNull(directions.last())
+    }
+
+    @Test
+    fun aCutParagraphWithNoStrongCharacterIsLeftToTheDefault() {
+        val directions = continuedDirections(chunkPlain("1234 ".repeat(1_000)))
+        assertTrue(directions.size > 1)
+        assertTrue(directions.all { it == null })
+    }
+
+    @Test
+    fun theShownCountStopsAtTheCapAndShowsAtLeastOnePiece() {
+        val chunks = chunkPlain("a".repeat(250_000))
+        assertEquals(125, chunks.size)
+        assertEquals(100, shownChunkCount(chunks, PLAIN_SHOWN_CHARS))
+        assertEquals(125, shownChunkCount(chunks, 2 * PLAIN_SHOWN_CHARS))
+        assertEquals(1, shownChunkCount(chunks, 1))
+    }
+}

@@ -61,6 +61,8 @@ import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.SideEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.key
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.produceState
 import androidx.compose.runtime.remember
@@ -71,6 +73,7 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.rotate
+import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.input.key.Key
 import androidx.compose.ui.input.key.KeyEventType
 import androidx.compose.ui.input.key.isCtrlPressed
@@ -79,6 +82,7 @@ import androidx.compose.ui.input.key.isShiftPressed
 import androidx.compose.ui.input.key.key
 import androidx.compose.ui.input.key.onKeyEvent
 import androidx.compose.ui.input.key.type
+import androidx.compose.ui.layout.layout
 import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
@@ -99,6 +103,7 @@ import androidx.compose.ui.semantics.stateDescription
 import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.LinkAnnotation
 import androidx.compose.ui.text.SpanStyle
+import androidx.compose.ui.text.TextLayoutResult
 import androidx.compose.ui.text.TextLinkStyles
 import androidx.compose.ui.text.buildAnnotatedString
 import androidx.compose.ui.text.rememberTextMeasurer
@@ -157,6 +162,7 @@ import java.time.ZoneId
 import java.time.format.DateTimeFormatter
 import java.time.format.FormatStyle
 import java.util.Locale
+import kotlin.math.roundToInt
 
 /** Message [messageId], opened from the list. */
 @Composable
@@ -1136,27 +1142,117 @@ private fun PlainBody(
     links: Boolean = true,
 ) {
     val linkColor = MaterialTheme.colorScheme.primary
-    val annotated =
-        remember(text, linkColor, links) {
-            if (!links) {
-                AnnotatedString(text)
-            } else {
-                linkify(text, TextLinkStyles(SpanStyle(color = linkColor, textDecoration = TextDecoration.Underline))) {
-                    onOpenLink(Uri.parse(it))
+    // One Text per piece (#2250): one Text holding a long unbroken line froze the app while it was laid out.
+    val chunks = remember(text) { chunkPlain(text) }
+    if (chunks.size <= 1) {
+        // An ordinary body is one piece and renders exactly as before, one Text tagged [tag].
+        SelectionContainer {
+            val annotated = remember(text, links, linkColor) { plainAnnotated(text, links, linkColor, onOpenLink) }
+            // The full width, so a right-to-left paragraph ends at the screen's right edge, not at the longest
+            // line's (#1859 QA).
+            PlainText(annotated, TextDirection.Content, Modifier.fillMaxWidth().padding(16.dp).testTag(tag))
+        }
+        return
+    }
+    val directions = remember(chunks) { continuedDirections(chunks) }
+    // A huge body shows PLAIN_SHOWN_CHARS at a time, so its first frame stays bounded; keyed by length so another
+    // body doesn't inherit this one's count, and saved so a rotation keeps it.
+    var shownChars by rememberSaveable(text.length) { mutableIntStateOf(PLAIN_SHOWN_CHARS) }
+    val count = shownChunkCount(chunks, shownChars)
+    Column(Modifier.fillMaxWidth()) {
+        // One SelectionContainer around every piece, so a selection runs across them (#2250).
+        SelectionContainer {
+            Column(Modifier.fillMaxWidth().padding(16.dp).testTag(tag)) {
+                for (i in 0 until count) {
+                    key(i) {
+                        val chunk = chunks[i]
+                        val annotated =
+                            remember(chunk, links, linkColor) {
+                                plainAnnotated(chunk, links, linkColor, onOpenLink)
+                            }
+                        val direction =
+                            when (directions[i]) {
+                                true -> TextDirection.Rtl
+                                false -> TextDirection.Ltr
+                                null -> TextDirection.Content
+                            }
+                        PlainText(
+                            annotated,
+                            direction,
+                            Modifier.testTag("$tag-$i").fillMaxWidth(),
+                            dropTrailingBreak = true,
+                        )
+                    }
                 }
             }
         }
-    SelectionContainer {
-        Text(
-            text = annotated,
-            // Each paragraph takes its direction from its own first strong character, not the device's (#1344).
-            style = MaterialTheme.typography.bodyLarge.copy(textDirection = TextDirection.Content),
-            // The full width, so a right-to-left paragraph ends at the screen's right edge, not at the longest line's
-            // (#1859 QA).
-            modifier = Modifier.fillMaxWidth().padding(16.dp).testTag(tag),
-        )
+        if (count < chunks.size) {
+            TextButton(
+                onClick = { if (shownChars < text.length) shownChars += PLAIN_SHOWN_CHARS },
+                modifier = Modifier.padding(horizontal = 8.dp).heightIn(min = 48.dp).testTag("$tag-more"),
+            ) {
+                Text(stringResource(R.string.message_show_rest))
+            }
+        }
     }
 }
+
+/** [text] as a plain body shows it: with its links made tappable unless [links] is false (#667). */
+private fun plainAnnotated(
+    text: String,
+    links: Boolean,
+    linkColor: Color,
+    onOpenLink: (Uri) -> Unit,
+): AnnotatedString =
+    if (!links) {
+        AnnotatedString(text)
+    } else {
+        linkify(text, TextLinkStyles(SpanStyle(color = linkColor, textDecoration = TextDecoration.Underline))) {
+            onOpenLink(Uri.parse(it))
+        }
+    }
+
+/**
+ * One Text of a plain body, with [modifier]. [direction] is [TextDirection.Content], so each paragraph takes its
+ * direction from its own first strong character, not the device's (#1344), unless the Text continues a paragraph cut
+ * in pieces (#2250). With [dropTrailingBreak], a piece that ends with its paragraph's line
+ * break keeps it, so copying a selection across pieces keeps the break, but doesn't draw the empty line a trailing
+ * break adds: the next piece starts on the next line anyway.
+ */
+@Composable
+private fun PlainText(
+    text: AnnotatedString,
+    direction: TextDirection,
+    modifier: Modifier,
+    dropTrailingBreak: Boolean = false,
+) {
+    // Read only while measuring, right after the Text has measured itself: no state, so no extra recomposition.
+    val laidOut = remember { arrayOfNulls<TextLayoutResult>(1) }
+    val trailingBreak = dropTrailingBreak && text.text.endsWith('\n')
+    Text(
+        text = text,
+        style = MaterialTheme.typography.bodyLarge.copy(textDirection = direction),
+        onTextLayout = { laidOut[0] = it },
+        // Inside [modifier], so a test tag in it reports the height drawn.
+        modifier = if (trailingBreak) modifier.withoutLastLine(laidOut) else modifier,
+    )
+}
+
+/** The measured height less the last line of the Text inside, read from [laidOut] once that Text has measured. */
+private fun Modifier.withoutLastLine(laidOut: Array<TextLayoutResult?>): Modifier =
+    layout { measurable, constraints ->
+        val placeable = measurable.measure(constraints)
+        val result = laidOut[0]
+        val drop =
+            if (result != null && result.lineCount > 1) {
+                val last = result.lineCount - 1
+                (result.getLineBottom(last) - result.getLineTop(last)).roundToInt()
+            } else {
+                0
+            }
+        val height = (placeable.height - drop).coerceIn(constraints.minHeight, constraints.maxHeight)
+        layout(placeable.width, height) { placeable.place(0, 0) }
+    }
 
 /**
  * The open message's attachments: tapping a row opens the file, its Save button saves a copy. Each Save button's

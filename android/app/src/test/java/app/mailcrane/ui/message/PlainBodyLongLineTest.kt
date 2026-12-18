@@ -1,0 +1,178 @@
+package app.mailcrane.ui.message
+
+import android.app.Application
+import androidx.compose.ui.semantics.SemanticsActions
+import androidx.compose.ui.test.assertHeightIsAtLeast
+import androidx.compose.ui.test.junit4.createComposeRule
+import androidx.compose.ui.test.onNodeWithTag
+import androidx.compose.ui.test.onNodeWithText
+import androidx.compose.ui.test.performClick
+import androidx.compose.ui.test.performScrollTo
+import androidx.compose.ui.text.TextLayoutResult
+import androidx.compose.ui.text.style.ResolvedTextDirection.Ltr
+import androidx.compose.ui.text.style.ResolvedTextDirection.Rtl
+import androidx.compose.ui.unit.dp
+import app.mailcrane.core.MessageAddress
+import app.mailcrane.core.MessageBody
+import app.mailcrane.core.MessageDetail
+import app.mailcrane.core.Priority
+import app.mailcrane.ui.theme.MailcraneTheme
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertTrue
+import org.junit.Rule
+import org.junit.Test
+import org.junit.runner.RunWith
+import org.robolectric.RobolectricTestRunner
+import org.robolectric.annotation.Config
+import org.robolectric.annotation.GraphicsMode
+
+/**
+ * #2250: a plain body with a very long unbroken line is drawn as one Text per piece ([chunkPlain]), and a huge one
+ * shows [PLAIN_SHOWN_CHARS] at a time behind "Show the rest", so opening it never lays out one huge Text.
+ */
+@GraphicsMode(GraphicsMode.Mode.NATIVE)
+@RunWith(RobolectricTestRunner::class)
+// A plain Application: the real one loads the native core, which these tests don't need.
+@Config(sdk = [35], application = Application::class, qualifiers = "en-rGB")
+class PlainBodyLongLineTest {
+    @get:Rule
+    val compose = createComposeRule()
+
+    private fun show(
+        text: String,
+        quoted: String? = null,
+    ) {
+        compose.setContent {
+            MailcraneTheme {
+                MessageContent(
+                    state =
+                        MessageState.Ready(
+                            MessageDetail(
+                                priority = Priority.NORMAL,
+                                id = 1,
+                                folderId = 7,
+                                from = MessageAddress("Ben", "ben@example.org"),
+                                to = listOf(MessageAddress("Me", "me@example.org")),
+                                cc = emptyList(),
+                                date = 1_764_700_000,
+                                subject = "Long line",
+                                isSeen = true,
+                                isFlagged = false,
+                                body = MessageBody.Plain(text, quoted = quoted),
+                                attachments = emptyList(),
+                            ),
+                            remoteAllowed = false,
+                        ),
+                    onBack = {},
+                    onRetry = {},
+                    onLoadRemoteImages = {},
+                    inlinePart = { null },
+                    onOpenLink = {},
+                )
+            }
+        }
+        compose.waitForIdle()
+    }
+
+    private fun layout(tag: String): TextLayoutResult {
+        val results = mutableListOf<TextLayoutResult>()
+        compose
+            .onNodeWithTag(tag, useUnmergedTree = true)
+            .fetchSemanticsNode()
+            .config[SemanticsActions.GetTextLayoutResult]
+            .action!!
+            .invoke(results)
+        return results.single()
+    }
+
+    @Test
+    fun aLongRunIsDrawnInPieces() {
+        show("a".repeat(200_000))
+        compose.onNodeWithTag("message-plain").assertExists()
+        // 100 pieces of 2,000: no single Text holds the whole run.
+        assertEquals(2_000, layout("message-plain-0").layoutInput.text.length)
+        compose.onNodeWithTag("message-plain-99", useUnmergedTree = true).assertExists()
+        compose.onNodeWithTag("message-plain-100", useUnmergedTree = true).assertDoesNotExist()
+        // Exactly 200,000 characters: all of it fits under the cap, so there's no button.
+        compose.onNodeWithTag("message-plain-more").assertDoesNotExist()
+    }
+
+    @Test
+    fun aHugeBodyShowsTheRestOnTap() {
+        show("a".repeat(250_000) + " https://example.org/end")
+        compose.onNodeWithTag("message-plain-99", useUnmergedTree = true).assertExists()
+        compose.onNodeWithTag("message-plain-100", useUnmergedTree = true).assertDoesNotExist()
+        compose
+            .onNodeWithTag("message-plain-more")
+            .assertHeightIsAtLeast(48.dp)
+            .performScrollTo()
+            .performClick()
+        compose.waitForIdle()
+        // Another 200,000 is more than is left: everything is shown, the link at the end included, and the button goes.
+        compose.onNodeWithTag("message-plain-125", useUnmergedTree = true).assertExists()
+        compose.onNodeWithTag("message-plain-more").assertDoesNotExist()
+        assertTrue(
+            layout("message-plain-125")
+                .layoutInput.text.text
+                .endsWith("https://example.org/end"),
+        )
+    }
+
+    @Test
+    fun theButtonHasASpokenLabel() {
+        show("a".repeat(250_000))
+        compose.onNodeWithText("Show the rest of this message").assertExists()
+    }
+
+    @Test
+    fun theQuotedPartIsCutTheSameWay() {
+        show("Thanks!", quoted = "b".repeat(250_000))
+        compose.onNodeWithTag(MESSAGE_QUOTED_TOGGLE).performScrollTo().performClick()
+        compose.waitForIdle()
+        compose.onNodeWithTag("$MESSAGE_QUOTED_PLAIN-0", useUnmergedTree = true).assertExists()
+        compose.onNodeWithTag("$MESSAGE_QUOTED_PLAIN-100", useUnmergedTree = true).assertDoesNotExist()
+        compose.onNodeWithTag("$MESSAGE_QUOTED_PLAIN-more").assertExists()
+    }
+
+    @Test
+    fun anOrdinaryBodyIsStillOneText() {
+        show("Hi Ann,\n\nSee you at ten.\n")
+        assertEquals("Hi Ann,\n\nSee you at ten.\n", layout("message-plain").layoutInput.text.text)
+        compose.onNodeWithTag("message-plain-0", useUnmergedTree = true).assertDoesNotExist()
+    }
+
+    @Test
+    fun aPieceContinuingARightToLeftParagraphStaysRightToLeft() {
+        val arabic = "مرحبا "
+        // The second piece starts with Latin words: on its own it would be left to right.
+        show(arabic.repeat(330) + "Latin words and 123 ".repeat(200) + "\nEnglish after.")
+        val second = layout("message-plain-1")
+        assertTrue(
+            second.layoutInput.text.text
+                .startsWith("Latin"),
+        )
+        assertEquals(Rtl, second.getParagraphDirection(0))
+        // The next paragraph, in a piece of its own, takes its own direction again (#1344).
+        val last = layout("message-plain-3")
+        assertEquals(Ltr, last.getParagraphDirection(last.layoutInput.text.length - 1))
+    }
+
+    @Test
+    fun aPieceEndingWithALineBreakDrawsNoExtraEmptyLine() {
+        show("line\n".repeat(1_000))
+        val piece = layout("message-plain-0")
+        assertTrue(
+            piece.layoutInput.text.text
+                .endsWith("\n"),
+        )
+        val drawn =
+            compose
+                .onNodeWithTag("message-plain-0", useUnmergedTree = true)
+                .fetchSemanticsNode()
+                .size.height
+        val last = piece.lineCount - 1
+        val emptyLine = piece.getLineBottom(last) - piece.getLineTop(last)
+        // Its height is the Text's less the empty line its trailing break adds.
+        assertEquals(piece.size.height - emptyLine, drawn.toFloat(), 1f)
+    }
+}
