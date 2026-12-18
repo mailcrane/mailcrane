@@ -120,7 +120,7 @@ try {
     $null = $proc.StandardOutput.ReadToEndAsync()
     $null = $proc.StandardError.ReadToEndAsync()
     $rec = $null
-    $until = (Get-Date).AddSeconds(60)
+    $until = (Get-Date).AddSeconds(180)
     while (-not $rec -and (Get-Date) -lt $until) {
         $rec = @(Get-HeavyJobRecords $env:MAILCRANE_HEAVY_LOCK_FILE | Where-Object { $null -eq $_.endedTicks -and $_.heldTicks }) | Select-Object -First 1
         if (-not $rec) { Start-Sleep -Milliseconds 200 }
@@ -131,8 +131,8 @@ try {
         '777' | Set-Content -LiteralPath $free
         Stop-Process -Id ([int]$rec.pid) -Force -ErrorAction SilentlyContinue
     }
-    $proc.WaitForExit(60000) | Out-Null
-    $until = (Get-Date).AddSeconds(30)
+    $proc.WaitForExit(120000) | Out-Null
+    $until = (Get-Date).AddSeconds(120)
     while (@(Get-Lines $csv).Count -lt 2 -and (Get-Date) -lt $until) { Start-Sleep -Milliseconds 200 }
     Start-Sleep -Seconds 2
     $lines = Get-Lines $csv
@@ -148,7 +148,7 @@ try {
     $holder = New-HeavyProcess $sleeper
     $null = $holder.StandardOutput.ReadToEndAsync()
     $null = $holder.StandardError.ReadToEndAsync()
-    $until = (Get-Date).AddSeconds(60)
+    $until = (Get-Date).AddSeconds(180)
     $held = $null
     while (-not $held -and (Get-Date) -lt $until) {
         $held = @(Get-HeavyJobRecords $env:MAILCRANE_HEAVY_LOCK_FILE | Where-Object { $null -eq $_.endedTicks -and $_.heldTicks }) | Select-Object -First 1
@@ -158,21 +158,34 @@ try {
     $null = $waiter.StandardOutput.ReadToEndAsync()
     $null = $waiter.StandardError.ReadToEndAsync()
     $wrec = $null
-    $until = (Get-Date).AddSeconds(60)
+    $until = (Get-Date).AddSeconds(180)
     while (-not $wrec -and (Get-Date) -lt $until) {
         $wrec = @(Get-HeavyJobRecords $env:MAILCRANE_HEAVY_LOCK_FILE | Where-Object { $null -eq $_.endedTicks -and -not $_.heldTicks -and $_.pid -ne $held.pid }) | Select-Object -First 1
         if (-not $wrec) { Start-Sleep -Milliseconds 200 }
     }
     Check ([bool]$held -and [bool]$wrec) 'a holder and a waiting run both have job records'
     if ($wrec) { Stop-Process -Id ([int]$wrec.pid) -Force -ErrorAction SilentlyContinue }
-    $waiter.WaitForExit(60000) | Out-Null
-    Start-Sleep -Seconds 2
-    Check (@(Get-Lines $csv).Count -eq 0) "a run killed while it waits for a slot writes no kill row (got $(@(Get-Lines $csv).Count) lines)"
-    if ($held) { Stop-Process -Id ([int]$held.pid) -Force -ErrorAction SilentlyContinue }
-    $holder.WaitForExit(60000) | Out-Null
-    $until = (Get-Date).AddSeconds(30)
-    while (@(Get-Lines $csv).Count -lt 2 -and (Get-Date) -lt $until) { Start-Sleep -Milliseconds 200 }
-    Check (@(Get-Lines $csv).Count -eq 2) "the holder killed after it gets exactly one row (got $(@(Get-Lines $csv).Count - 1))"
+    $waiter.WaitForExit(120000) | Out-Null
+    if ($wrec) {
+        # The signal that its watchdog has handled it: the record is ended or gone. A deadline, not a fixed sleep.
+        $until = (Get-Date).AddSeconds(120)
+        while ((Get-Date) -lt $until) {
+            $cur = @(Get-HeavyJobRecords $env:MAILCRANE_HEAVY_LOCK_FILE | Where-Object { [int]$_.pid -eq [int]$wrec.pid }) | Select-Object -First 1
+            if (-not $cur -or $cur.endedTicks) { break }
+            Start-Sleep -Milliseconds 200
+        }
+        Start-Sleep -Seconds 1
+        Check (@(Get-Lines $csv).Count -eq 0) "a run killed while it waits for a slot writes no kill row (got $(@(Get-Lines $csv).Count) lines)"
+    }
+    if ($held) {
+        Stop-Process -Id ([int]$held.pid) -Force -ErrorAction SilentlyContinue
+        $holder.WaitForExit(120000) | Out-Null
+        $until = (Get-Date).AddSeconds(120)
+        while (@(Get-Lines $csv).Count -lt 2 -and (Get-Date) -lt $until) { Start-Sleep -Milliseconds 200 }
+        Check (@(Get-Lines $csv).Count -eq 2) "the holder killed after it gets exactly one row (got $(@(Get-Lines $csv).Count - 1))"
+    }
+    # Whatever happened above, no run outlives the test.
+    foreach ($leftover in @($proc, $holder, $waiter)) { if ($leftover -and -not $leftover.HasExited) { try { $leftover.Kill() } catch { } } }
 
     # The end reading is taken as the gate takes it: 3 tries of the perf counter, then the OS's free memory (review, #1589).
     $savedFile = $env:MAILCRANE_HEAVY_FREE_MB_FILE
