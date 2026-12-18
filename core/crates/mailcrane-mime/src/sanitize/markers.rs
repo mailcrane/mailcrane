@@ -100,13 +100,21 @@ fn split_mark(style: &str) -> (&str, &str) {
     ("", style)
 }
 
+/// A style's declarations, split as a browser splits them (#2459): a `;`
+/// inside a quoted string doesn't end one. A style the splitter can't read
+/// (never one the CSS filter kept) is split on every `;`, which can only find
+/// more letter styles, never fewer.
+fn pieces(declarations: &str) -> Vec<&str> {
+    hidden::split_or_plain(declarations).all
+}
+
 /// What a `style` tells this pass: the element is a list item, and it names
 /// a letter style.
 fn read_style(style: &str) -> (bool, bool) {
     let (_, declarations) = split_mark(style);
     let mut item = false;
     let mut letters = false;
-    for d in declarations.split(';') {
+    for d in pieces(declarations) {
         item |= declaration(d).is_some_and(|(n, v)| n == "display" && v == "list-item");
         letters |= letter_limit(d).is_some();
     }
@@ -264,11 +272,13 @@ pub(super) fn limit_list_markers(html: &str) -> Option<String> {
             } else if name.eq_ignore_ascii_case("style") {
                 let style = unescape(raw);
                 let (mark, declarations) = split_mark(&style);
-                let kept: Vec<&str> = declarations
-                    .split(';')
+                let all = pieces(declarations);
+                let count = all.len();
+                let kept: Vec<&str> = all
+                    .into_iter()
                     .filter(|d| !letter_limit(d).is_some_and(|limit| max > limit))
                     .collect();
-                if kept.len() == declarations.split(';').count() {
+                if kept.len() == count {
                     Cow::Borrowed(*raw)
                 } else {
                     changed = true;
@@ -326,5 +336,22 @@ mod tests {
         let out = limit_list_markers(html);
         assert_eq!(out.as_deref(), Some("<ol><li>x</li></b></ol>"));
         assert_eq!(limit_list_markers("<ol type=\"a\"><li>x</li></ol>"), None);
+    }
+
+    /// #2459: a `;` inside a quoted string doesn't end a declaration, so a
+    /// letter style written inside a font name is no letter style, and the
+    /// style is left as it is; a real one beside the string still goes.
+    #[test]
+    fn a_letter_style_inside_a_string_is_not_read() {
+        let items = "<li>x</li>".repeat(30);
+        let quoted =
+            format!("<ol style=\"font-family:'a;list-style-type:lower-roman;b'\">{items}</ol>");
+        assert_eq!(limit_list_markers(&quoted), None);
+        let real =
+            format!("<ol style=\"font-family:'a;b';list-style-type:lower-roman\">{items}</ol>");
+        assert_eq!(
+            limit_list_markers(&real),
+            Some(format!("<ol style=\"font-family:'a;b'\">{items}</ol>"))
+        );
     }
 }

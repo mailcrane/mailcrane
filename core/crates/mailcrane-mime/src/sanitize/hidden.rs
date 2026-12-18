@@ -118,34 +118,146 @@ fn css_trim(s: &str) -> &str {
     s.trim_matches(|c| matches!(c, ' ' | '\t' | '\n' | '\r' | '\x0c'))
 }
 
-/// The declarations of a style split on `;` outside quoted strings. `None`
-/// when it holds a comment or a block, which this doesn't read (fail safe).
-fn split_declarations(style: &str) -> Option<Vec<&str>> {
+/// A style's declarations, split where a browser splits them.
+pub(super) struct Declarations<'a> {
+    /// Every declaration, the one left open included.
+    pub(super) all: Vec<&'a str>,
+    /// Whether the last one ends inside a string that never closes: a
+    /// browser reads that string to the end of the style (CSS Syntax 3
+    /// §4.3.5), so every `;` after its quote is part of it (#2459).
+    pub(super) open: bool,
+    /// Per declaration, whether it holds a string a newline ended (LF, CR or
+    /// FF not escaped): CSS makes that a bad string, which no property
+    /// accepts, so the browser drops that declaration, and the `;` after the
+    /// newline splits again (CSS Syntax 3 §4.3.5, #2459 review).
+    pub(super) bad: Vec<bool>,
+}
+
+impl<'a> Declarations<'a> {
+    /// The declarations a browser can apply: without the one left open and
+    /// without those holding a bad string, which the CSS filter drops too
+    /// (#2459).
+    pub(super) fn closed(&self) -> Vec<&'a str> {
+        let n = self.all.len().saturating_sub(usize::from(self.open));
+        self.all
+            .iter()
+            .zip(&self.bad)
+            .take(n)
+            .filter(|(_, bad)| !**bad)
+            .map(|(declaration, _)| *declaration)
+            .collect()
+    }
+}
+
+/// Whether `c` is a newline to the CSS tokeniser, after its preprocessing
+/// (CSS Syntax 3 §3.3: CR, FF and CR LF become LF).
+fn is_css_newline(c: char) -> bool {
+    matches!(c, '\n' | '\r' | '\x0c')
+}
+
+/// The declarations of a style split on `;` outside quoted strings, in one
+/// pass (the one splitter for every style reader, #2459). A backslash escapes
+/// the next character, in a string or out of one (CR LF counts as one, so an
+/// escaped CR LF continues a string). A newline not escaped ends a string as
+/// a bad one. `None` when it holds a comment or a block, which this doesn't
+/// read (fail safe).
+pub(super) fn split_declarations(style: &str) -> Option<Declarations<'_>> {
     if style.contains("/*") || style.contains('{') {
         return None;
     }
-    let mut out = Vec::new();
+    let mut all = Vec::new();
+    let mut bad = Vec::new();
+    let mut is_bad = false;
     let mut start = 0;
     let mut quote: Option<char> = None;
     let mut escaped = false;
-    for (i, c) in style.char_indices() {
+    let mut in_url = false;
+    let mut chars = style.char_indices().peekable();
+    while let Some((i, c)) = chars.next() {
         if escaped {
             escaped = false;
+            if c == '\r' && chars.peek().is_some_and(|&(_, n)| n == '\n') {
+                chars.next();
+            }
+            continue;
+        }
+        if in_url {
+            // An unquoted url, good or bad, runs to its `)` or the end:
+            // a quote or `;` in it is neither a string nor a split.
+            match c {
+                '\\' => escaped = true,
+                ')' => in_url = false,
+                _ => {}
+            }
             continue;
         }
         match (c, quote) {
             ('\\', _) => escaped = true,
+            ('(', None) if opens_unquoted_url(style, i) => in_url = true,
             ('"' | '\'', None) => quote = Some(c),
             (q, Some(open)) if q == open => quote = None,
+            (n, Some(_)) if is_css_newline(n) => {
+                quote = None;
+                is_bad = true;
+            }
             (';', None) => {
-                out.push(style.get(start..i)?);
+                all.push(style.get(start..i)?);
+                bad.push(std::mem::take(&mut is_bad));
                 start = i.saturating_add(1);
             }
             _ => {}
         }
     }
-    out.push(style.get(start..)?);
-    Some(out)
+    all.push(style.get(start..)?);
+    bad.push(is_bad);
+    Some(Declarations {
+        all,
+        open: quote.is_some() || in_url,
+        bad,
+    })
+}
+
+/// Whether the `(` at `i` opens an unquoted url token (CSS Syntax 3 §4.3.4,
+/// §4.3.6): it follows the name `url` (any case, not the end of a longer
+/// name) and the first character after the CSS whitespace past it is no
+/// quote. A quote in such a url makes a bad url, never a string, so a
+/// tracker size after `url(a'b)` is still read (#2459 review). An escaped
+/// letter in the name (`\75rl(`) isn't decoded here.
+fn opens_unquoted_url(style: &str, i: usize) -> bool {
+    let Some(before) = i.checked_sub(3).and_then(|s| style.get(..s)) else {
+        return false;
+    };
+    let named_url = style
+        .get(before.len()..i)
+        .is_some_and(|name| name.eq_ignore_ascii_case("url"));
+    let is_name =
+        |c: char| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '\\') || !c.is_ascii();
+    let whole_name = !before.chars().next_back().is_some_and(is_name);
+    let first = style
+        .get(i.saturating_add(1)..)
+        .unwrap_or_default()
+        .trim_start_matches([' ', '\t', '\n', '\r', '\x0c'])
+        .chars()
+        .next();
+    named_url && whole_name && !matches!(first, Some('"' | '\''))
+}
+
+/// [`split_declarations`], or for a style it can't read (one with a comment
+/// or a block) a split on every `;`, the reading before #2459. For the readers
+/// that drop or size by declaration, where dropping the whole style would
+/// lose a hiding or tracker-sized declaration the old reading saw (#2459
+/// review): each piece is still checked on its own, and the CSS filter
+/// rejects a comment or a brace in a value.
+pub(super) fn split_or_plain(style: &str) -> Declarations<'_> {
+    split_declarations(style).unwrap_or_else(|| {
+        let all: Vec<&str> = style.split(';').collect();
+        let bad = vec![false; all.len()];
+        Declarations {
+            all,
+            open: false,
+            bad,
+        }
+    })
 }
 
 /// The declarations of one inline style, the winning value per property:
@@ -154,7 +266,7 @@ fn split_declarations(style: &str) -> Option<Vec<&str>> {
 /// the style can't be read (fail safe).
 fn declarations(style: &str) -> Option<HashMap<String, (String, bool)>> {
     let mut out: HashMap<String, (String, bool)> = HashMap::new();
-    for declaration in split_declarations(style)? {
+    for declaration in split_declarations(style)?.closed() {
         let Some((name, value)) = declaration.split_once(':') else {
             continue;
         };

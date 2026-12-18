@@ -44,7 +44,7 @@ use std::borrow::Cow;
 
 use super::colour::{parse_colour, parse_legacy_colour, Paint, Rgba, Role};
 use super::css_number::{components, is_css_space, saturate, trim_css, Component, Dimension};
-use super::{blank_in_link_text, invisible_in_link_text, split_important};
+use super::{blank_in_link_text, hidden, invisible_in_link_text, split_important};
 
 /// Elements that never have content or a closing tag.
 const VOID: &[&str] = &[
@@ -1110,8 +1110,13 @@ impl Frame {
     }
 
     fn read_style(&mut self, style: &str, parent: Option<&Frame>) {
-        let declarations: Vec<(String, String, bool)> = style
-            .split(';')
+        // Split as a browser splits (#2459): a `;` inside a quoted string
+        // doesn't end a declaration, and one left open is dropped, as the CSS
+        // filter drops it.
+        let split = hidden::split_or_plain(style);
+        let declarations: Vec<(String, String, bool)> = split
+            .closed()
+            .into_iter()
             .filter_map(|d| d.split_once(':'))
             .map(|(name, value)| {
                 let (value, important) = split_important(trim_css(value));
@@ -2534,6 +2539,27 @@ mod tests {
         // A space too narrow to see.
         assert_eq!(visible(&[("span", "word-spacing:-1em")], " "), "");
         assert_eq!(visible(&[("span", "font-size:6px")], " x "), "x");
+    }
+
+    /// #2459: a style is split where a browser splits it. A `;` inside a
+    /// quoted string doesn't end a declaration, so `color:#000` written in a
+    /// font name doesn't undo the white text before it; and a string left
+    /// open runs to the end, so the `color` after its quote isn't applied.
+    #[test]
+    fn a_style_splits_where_a_browser_splits() {
+        assert_eq!(
+            visible(&[("span", "color:#fff;font-family:'a;color:#000;b'")], "x"),
+            ""
+        );
+        assert_eq!(
+            visible(
+                &[("span", "color:#fff;font-family:\"a;color:#000;b\"")],
+                "x"
+            ),
+            ""
+        );
+        assert_eq!(visible(&[("span", "font-family:'x;color:#fff")], "x"), "x");
+        assert_eq!(visible(&[("span", "font-family:\"x;color:#fff")], "x"), "x");
     }
 
     /// #2401: a colour this can't turn into numbers is still a colour a
