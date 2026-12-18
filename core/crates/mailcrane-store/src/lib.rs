@@ -92,6 +92,10 @@ pub use repo::{NewMail, MAX_NOTICE_DELIVERIES};
 pub use repo::{PgpKeyRow, WrappedPrivate};
 pub use repo::{ServerRules, ServerRulesState};
 pub use repo::{SignInEpoch, SignInMethod, SignInNeeded, SignInScope};
+pub use repo::{
+    SmimeCertRow, SmimeCertSource, MAX_SMIME_CAPABILITIES_BYTES, MAX_SMIME_CERT_ADDRESSES,
+    MAX_SMIME_CERT_DER_BYTES, MAX_SMIME_PEER_CERTS,
+};
 pub use repo::{TrustKind, TrustedImageSender};
 
 use rusqlite::Connection;

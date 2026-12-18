@@ -28,6 +28,7 @@ mailcrane-jmap = { path = "../mailcrane-jmap" }
 mailcrane-mime = { path = "../mailcrane-mime" }
 mailcrane-pgp = { path = "../mailcrane-pgp" }
 mailcrane-sieve = { path = "../mailcrane-sieve" }
+mailcrane-smime = { path = "../mailcrane-smime" }
 mailcrane-smtp = { path = "../mailcrane-smtp" }
 mailcrane-store = { path = "../mailcrane-store" }
 quick-xml = "0.42.0"
@@ -44,6 +45,9 @@ zeroize = "1.9.2"
 [dev-dependencies]
 tokio = { version = "1.54.1", features = ["macros", "rt-multi-thread", "time", "test-util"] }
 mailcrane-testkit = { path = "../mailcrane-testkit" }
+# The test-only in-Rust keystore (TestKeyOps) for the S/MIME import tests (#665). Never a
+# [dependencies] entry: mailcrane-smime's tests/guards.rs fails the build if it is.
+mailcrane-smime = { path = "../mailcrane-smime", features = ["test-key-ops"] }
 proptest = "1"
 # The same rPGP build mailcrane-pgp uses, only to strip a test key's revocations (#525).
 pgp = { version = "0.21.1", default-features = false }

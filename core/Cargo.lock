@@ -1731,6 +1731,7 @@ dependencies = [
  "mailcrane-mime",
  "mailcrane-pgp",
  "mailcrane-sieve",
+ "mailcrane-smime",
  "mailcrane-smtp",
  "mailcrane-store",
  "mailcrane-testkit",

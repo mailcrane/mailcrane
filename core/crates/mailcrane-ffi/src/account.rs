@@ -454,6 +454,24 @@ async fn add_oauth_with(
     provider: &str,
     options: &core::SetupOptions,
 ) -> Result<i64, AddAccountError> {
+    let how = Revocation::default();
+    add_oauth_revoking(
+        db_path, secrets, sign_in_id, config, provider, options, &how,
+    )
+    .await
+}
+
+/// [`add_oauth_with`], revoking as `how` says the new refresh token of an
+/// account removed while it was attached (#2393).
+async fn add_oauth_revoking(
+    db_path: &str,
+    secrets: &dyn SecretStore,
+    sign_in_id: &str,
+    config: &core::ManualAccountConfig,
+    provider: &str,
+    options: &core::SetupOptions,
+    how: &Revocation,
+) -> Result<i64, AddAccountError> {
     // A sign-in that expired or was never finished: sign in again.
     let token =
         crate::oauth::finished_access_token(sign_in_id).ok_or(AddAccountError::AuthFailed {
@@ -473,10 +491,17 @@ async fn add_oauth_with(
     core::check_oauth_account(config, &token, options).await?;
     let store = Store::open(db_path).map_err(|_| AddAccountError::SaveFailed)?;
     let id = core::save_oauth_account(&store, config, provider)?;
-    if crate::oauth::attach_with(secrets, &Store::scope_of(db_path), sign_in_id, id.0)
-        .await
-        .is_err()
-    {
+    // Removed while the token was written (#2393): `attach_with` revokes it.
+    let attached = crate::oauth::attach_with(
+        secrets,
+        &Store::scope_of(db_path),
+        sign_in_id,
+        id.0,
+        provider,
+        how,
+    )
+    .await;
+    if attached.is_err() {
         let _ = store.delete_account(id);
         return Err(AddAccountError::SaveFailed);
     }
@@ -516,6 +541,20 @@ pub(crate) async fn sign_in_again_with(
     sign_in_id: &str,
     account_id: i64,
     options: &core::SetupOptions,
+) -> Result<(), AddAccountError> {
+    let how = Revocation::default();
+    sign_in_again_revoking(db_path, secrets, sign_in_id, account_id, options, &how).await
+}
+
+/// [`sign_in_again_with`], revoking as `how` says the new refresh token of
+/// an account removed while it was attached (#2393).
+pub(crate) async fn sign_in_again_revoking(
+    db_path: &str,
+    secrets: &dyn SecretStore,
+    sign_in_id: &str,
+    account_id: i64,
+    options: &core::SetupOptions,
+    how: &Revocation,
 ) -> Result<(), AddAccountError> {
     // A sign-in that expired or was never finished: sign in again.
     let token =
@@ -570,23 +609,22 @@ pub(crate) async fn sign_in_again_with(
     core::check_oauth_account(&config, &token, options).await?;
     // Removed during the check (#740 review): attach nothing, or its secret
     // would be left behind.
-    {
+    let provider_id = {
         let store = Store::open(db_path).map_err(|_| AddAccountError::SaveFailed)?;
         let account = mailcrane_store::AccountId(account_id);
-        let still = store
+        store
             .oauth_provider(account)
             .map_err(|_| AddAccountError::SaveFailed)?
-            .is_some();
-        if !still {
-            return Err(AddAccountError::SaveFailed);
-        }
-    }
+            .ok_or(AddAccountError::SaveFailed)?
+    };
     let scope = Store::scope_of(db_path);
-    crate::oauth::attach_with(secrets, &scope, sign_in_id, account_id)
+    crate::oauth::attach_with(secrets, &scope, sign_in_id, account_id, &provider_id, how)
         .await
         .map_err(|_| AddAccountError::SaveFailed)?;
     // Removed between that check and the attach (#1416): the refresh token
-    // just stored goes again. A read error keeps it: a removal in this
+    // just stored goes again, and is revoked (#2393): no removal saw it if
+    // the row went some other way, and one that did revokes it twice, a
+    // no-op (RFC 7009 §2.2). A read error keeps it: a removal in this
     // process left a tombstone that `attach_with` already honoured (#1508),
     // and the removal deletes the secrets once more after the row (#1416).
     let gone = Store::open(db_path)
@@ -594,6 +632,7 @@ pub(crate) async fn sign_in_again_with(
         .is_ok_and(|provider| provider.is_none());
     if gone {
         let key = mailcrane_core::secrets::SecretKey::oauth_refresh_token(account_id);
+        let stored = secrets.get(&key).ok().flatten();
         if secrets.delete(&key).is_err() {
             tracing::warn!(
                 account = account_id,
@@ -601,6 +640,15 @@ pub(crate) async fn sign_in_again_with(
             );
         }
         mailcrane_core::oauth::token_cache().forget(&scope, account_id);
+        let provider = (how.provider)(&provider_id).filter(|p| p.revocation_endpoint.is_some());
+        if let Some(provider) = provider {
+            drop(revoke_later(
+                account_id,
+                provider,
+                stored.into_iter().collect(),
+                how,
+            ));
+        }
         return Err(AddAccountError::SaveFailed);
     }
     // Signed in again: every scope may log in again (#766). Best effort: the
