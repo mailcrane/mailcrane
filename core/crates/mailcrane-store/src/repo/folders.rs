@@ -141,14 +141,22 @@ impl Store {
     /// `rows` upserted, then `removed` taken out as [`Store::delete_folder`]
     /// does. Returns the ids of `rows`, in order, and the moves queued into
     /// the removed folders that it undid and dropped, oldest first per
-    /// folder (#1430). On error nothing changes.
+    /// folder (#1430). `unselectable` folders are kept, with every other
+    /// column, but marked not selectable (#2480). On error nothing changes.
     pub fn apply_folder_list(
         &self,
         renames: &[(FolderId, String, String)],
         rows: &[NewFolder],
         removed: &[FolderId],
+        unselectable: &[FolderId],
     ) -> Result<(Vec<FolderId>, Vec<crate::DroppedOp>), StoreError> {
         let tx = self.write_tx()?;
+        for id in unselectable {
+            self.conn.execute(
+                "UPDATE folders SET selectable = 0 WHERE id = ?1 AND selectable <> 0",
+                params![id.0],
+            )?;
+        }
         for (id, remote, display) in renames {
             self.conn.execute(
                 "UPDATE folders SET remote_name = ?2, display_name = ?3 WHERE id = ?1",
