@@ -178,7 +178,8 @@ public sealed class FleetJob : IDisposable {
                     long made, exited, kernel, user;
                     if (GetProcessTimes(p, out made, out exited, out kernel, out user)) create[id] = made;
                     ProcessBasicInformation info;
-                    if (NtQueryInformationProcess(p, 0, out info, Marshal.SizeOf(typeof(ProcessBasicInformation)), out length) == 0)
+                    int returned;
+                    if (NtQueryInformationProcess(p, 0, out info, Marshal.SizeOf(typeof(ProcessBasicInformation)), out returned) == 0)
                         parent[id] = (int)info.parentId.ToInt64();
                     if (spare.Contains(image)) spared.Add(id); else ordinary.Add(id);
                 } finally { CloseHandle(p); }
