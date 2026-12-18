@@ -2858,3 +2858,45 @@ async fn signing_in_again_revokes_the_token_it_attached_not_the_stored_one() {
     none_live(&server).await;
     assert_eq!(server.revoked(), server.issued_refresh_tokens(), "the attached one");
 }
+
+/// #2414 review: a sign-in refused as the duplicate of an account that
+/// signs in with a password is revoked: that account holds no grant.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_duplicate_of_a_password_account_revokes_its_sign_in() {
+    let server = FakeTokenEndpoint::start().await.expect("server");
+    let dir = tempfile::tempdir().expect("tempdir");
+    let (path, _) = account(&dir, false);
+    let secrets = MemorySecretStore::new();
+    let how = revocation(&server, true);
+    let (sign_in_id, token) = finished_sign_in(&server).await;
+    assert_eq!(
+        add_finished(&sign_in_id, &token, &path, &secrets, &how, Imap::Takes).await,
+        Err(AddAccountError::AlreadyAdded)
+    );
+    none_live(&server).await;
+    assert_eq!(server.revoked(), server.issued_refresh_tokens(), "once");
+    assert!(crate::oauth::finished_access_token(&sign_in_id).is_none());
+}
+
+/// #2414 review: signing in again an account that signs in with a password
+/// revokes the sign-in: that account holds no grant.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn signing_in_again_a_password_account_revokes_its_sign_in() {
+    let server = FakeTokenEndpoint::start().await.expect("server");
+    let (sign_in_id, _) = finished_sign_in(&server).await;
+    let dir = tempfile::tempdir().expect("tempdir");
+    let (path, id) = account(&dir, false);
+    let secrets = MemorySecretStore::new();
+    let how = revocation(&server, true);
+    let options = core::SetupOptions {
+        timeout: HANG_GUARD,
+        extra_root_certs: vec![],
+    };
+    assert_eq!(
+        sign_in_again_revoking(&path, &secrets, &sign_in_id, id, &options, &how).await,
+        Err(AddAccountError::SaveFailed)
+    );
+    none_live(&server).await;
+    assert_eq!(server.revoked(), server.issued_refresh_tokens(), "once");
+    assert!(crate::oauth::finished_access_token(&sign_in_id).is_none());
+}

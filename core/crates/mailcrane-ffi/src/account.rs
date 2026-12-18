@@ -584,20 +584,20 @@ async fn check_and_save_oauth(
 /// What a refusal before the attach does with the finished sign-in (#2414,
 /// #2428): `None` keeps it, so the user can try again without the browser
 /// (the servers couldn't be reached); `Some(revoke)` drops it, revoking its
-/// refresh token when `revoke`, unless the grant may be in use. A duplicate
-/// is never revoked: the account already added is the same user's and holds
-/// the same grant, which a revoke would end at Google (#2425). Every other
-/// refusal comes after `ensure_not_added` found no such account.
+/// refresh token when `revoke`, unless the grant may be in use: an OAuth
+/// account stored at the provider, such as the one a duplicate matched,
+/// keeps it unrevoked (#2425). A duplicate that signs in with a password
+/// holds no grant, so its sign-in is revoked.
 fn refusal_drops_sign_in(e: &AddAccountError) -> Option<bool> {
     use AddAccountError as E;
     match e {
-        E::AlreadyAdded => Some(false),
         E::Invalid { .. }
         | E::AuthFailed { .. }
         | E::AppPasswordRequired { .. }
         | E::TokenRequired { .. }
         | E::LoginDisabled { .. }
         | E::AccountRefused { .. }
+        | E::AlreadyAdded
         | E::SaveFailed => Some(true),
         E::CannotConnect { .. }
         | E::TlsFailure { .. }
@@ -692,13 +692,14 @@ pub(crate) async fn sign_in_again_revoking(
             return Err(AddAccountError::SaveFailed);
         };
         // Only an account that signs in with OAuth: a password account has
-        // nothing to attach tokens to.
+        // nothing to attach tokens to, and holds no grant: the sign-in is
+        // revoked unless another account at the provider may use it.
         if store
             .oauth_provider(account)
             .map_err(|_| AddAccountError::SaveFailed)?
             .is_none()
         {
-            drop_sign_in(false);
+            drop_sign_in(true);
             return Err(AddAccountError::SaveFailed);
         }
         let d = account_row.details;
@@ -1701,7 +1702,16 @@ pub(crate) fn remove_account_with(
     secrets: &dyn SecretStore,
     account_id: i64,
 ) -> Result<(), RemoveAccountFailure> {
-    remove_account_revoking(db_path, secrets, account_id, &Revocation::default()).map(|_| ())
+    let how = Revocation::default();
+    remove_account_revoking(db_path, secrets, account_id, &how)?;
+    // Sign-ins no account kept in time (#2428): with the row gone, this
+    // account no longer counts as holding their grant. Here, not in
+    // `remove_account_revoking`, whose `how` is quiet when the grant is
+    // shared: a sweep that knows no provider would drop them unrevoked.
+    drop(crate::oauth::revoke_expired(&how, &|p| {
+        stored_account_at(db_path, p, None)
+    }));
+    Ok(())
 }
 
 /// The provider for a stored `accounts.oauth_provider` id, if known.
@@ -1899,11 +1909,6 @@ pub(crate) fn remove_account_revoking(
     // Its S/MIME keystore keys, found by alias prefix (#666). Best effort: logged by code, never
     // a failure of the removal, and the start-up sweep retries what's left.
     crate::smime_certs::delete_removed_account_keys(account_id);
-    // Sign-ins no account kept in time (#2414): with the row gone, this
-    // account no longer counts as holding their grant.
-    drop(crate::oauth::revoke_expired(how, &|p| {
-        stored_account_at(db_path, p, None)
-    }));
     // Only once the local wipe succeeded: tell the provider (#1508).
     Ok(provider.and_then(|provider| {
         revoke_later(Some(account_id), provider, tokens, how, revoking.take())
