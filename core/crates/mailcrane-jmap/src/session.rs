@@ -50,13 +50,13 @@ pub fn session_url(input: &str) -> Result<url::Url, JmapError> {
     url::Url::parse(&format!("https://{t}/.well-known/jmap")).map_err(|_| JmapError::InvalidUrl)
 }
 
-/// Largest session document read (#1519). It is parsed whole into a
-/// `serde_json::Value` (about 16 times its size at worst, see
-/// [`crate::request::MAX_CALL_RESPONSE_BYTES`]), and an honest one is a few
-/// KiB: the capabilities and their limits, one entry per account, and four
-/// URLs (RFC 8620 §2). 1 MiB leaves room for a server with hundreds of
-/// shared accounts.
-pub const MAX_SESSION_BYTES: usize = 1024 * 1024;
+/// Largest session document read (#1519). It lists every account the
+/// user can reach with its capabilities (RFC 8620 §2), about 1.5 to 3 KB
+/// each, so a user with a thousand shared or delegated accounts has a
+/// session of a few MiB (#1519 review). Its tree is bounded on its own
+/// ([`crate::request::MAX_TREE_BYTES`]), so the text cap can be as large as
+/// a method call's.
+pub const MAX_SESSION_BYTES: usize = 4 * 1024 * 1024;
 
 /// Fetches and checks the session. Redirects from the well-known URL are
 /// followed (to `https:` only), with the credentials only to the entered
@@ -79,12 +79,15 @@ pub async fn discover(
 /// the credentials for `entered` may go to (its host, a subdomain, or a
 /// sibling under a suffix we positively know), since every method call
 /// carries the credentials there (#1172). The download and upload templates
-/// are checked when used.
+/// are checked when used. A session whose tree could pass
+/// [`crate::request::MAX_TREE_BYTES`] is [`JmapError::TooLarge`], refused
+/// before it is parsed (#1519 review).
 pub fn parse_session(
     body: &[u8],
     base: &url::Url,
     entered: &url::Url,
 ) -> Result<Session, JmapError> {
+    crate::request::check_tree_cost(body)?;
     let v: Value = serde_json::from_slice(body).map_err(|_| JmapError::Malformed)?;
     let caps = v.get("capabilities").and_then(Value::as_object);
     if !caps.is_some_and(|c| c.contains_key(CAP_CORE) && c.contains_key(CAP_MAIL)) {
@@ -150,6 +153,71 @@ mod tests {
         ] {
             assert_eq!(session_url(bad), Err(JmapError::InvalidUrl), "{bad}");
         }
+    }
+
+    /// #1519 review: a session listing a thousand shared accounts, each
+    /// with its capabilities, is under [`MAX_SESSION_BYTES`] and its tree
+    /// budget, and parses; one whose tree could pass the budget is refused
+    /// before it is parsed.
+    #[test]
+    fn a_session_with_a_thousand_shared_accounts_parses() {
+        use serde_json::json;
+        let account = |i: usize| {
+            json!({
+                "name": format!("shared-mailbox-{i}@example.org"),
+                "isPersonal": false,
+                "isReadOnly": false,
+                "accountCapabilities": {
+                    "urn:ietf:params:jmap:mail": {
+                        "maxMailboxesPerEmail": null,
+                        "maxMailboxDepth": 10,
+                        "maxSizeMailboxName": 490,
+                        "maxSizeAttachmentsPerEmail": 50_000_000,
+                        "emailQuerySortOptions": ["receivedAt", "sentAt", "size", "from", "to", "subject", "hasKeyword", "allInThreadHaveKeyword", "someInThreadHaveKeyword"],
+                        "mayCreateTopLevelMailbox": true,
+                    },
+                    "urn:ietf:params:jmap:submission": {"maxDelayedSend": 2_592_000, "submissionExtensions": {"FUTURERELEASE": ["2592000"], "SIZE": ["50000000"], "DSN": [], "REQUIRETLS": []}},
+                    "urn:ietf:params:jmap:vacationresponse": {},
+                    "urn:ietf:params:jmap:sieve": {"maxSizeScriptName": 512, "maxSizeScript": 1_048_576, "maxNumberScripts": 100, "maxNumberRedirects": 1, "sieveExtensions": ["body", "comparator-elbonia", "comparator-i;ascii-casemap", "comparator-i;ascii-numeric", "comparator-i;octet", "convert", "copy", "date", "duplicate", "editheader", "enclose", "encoded-character", "enotify", "envelope", "envelope-deliverby", "envelope-dsn", "environment", "ereject", "extlists", "extracttext", "fcc", "fileinto", "foreverypart", "ihave", "imap4flags", "imapsieve", "include", "index", "mailbox", "mailboxid", "mboxmetadata", "mime", "redirect-deliverby", "redirect-dsn", "regex", "reject", "relational", "replace", "servermetadata", "spamtest", "spamtestplus", "special-use", "subaddress", "vacation", "vacation-seconds", "variables", "virustest"], "notificationMethods": ["mailto"], "externalLists": null},
+                    "urn:ietf:params:jmap:quota": {},
+                    "urn:ietf:params:jmap:contacts": {"maxAddressBooksPerCard": null, "mayCreateAddressBook": false},
+                    "urn:ietf:params:jmap:calendars": {"maxCalendarsPerEvent": null, "mayCreateCalendar": false, "maxParticipantsPerEvent": null, "minDateTime": "1970-01-01T00:00:00", "maxDateTime": "9999-12-31T23:59:59", "maxExpandedQueryDuration": "P52W1D"},
+                },
+            })
+        };
+        let accounts: serde_json::Map<String, Value> = (0..1000)
+            .map(|i| (format!("a{i:08}"), account(i)))
+            .collect();
+        let body = serde_json::to_vec(&json!({
+            "capabilities": {"urn:ietf:params:jmap:core": {}, "urn:ietf:params:jmap:mail": {}},
+            "accounts": accounts,
+            "apiUrl": "/jmap/api/",
+            "downloadUrl": "/d/{accountId}/{blobId}",
+            "uploadUrl": "/u/",
+            "username": "admin@example.org",
+            "primaryAccounts": {"urn:ietf:params:jmap:mail": "a00000000"},
+            "state": "s1",
+        }))
+        .expect("json");
+        assert!(body.len() > 1024 * 1024, "{} bytes", body.len());
+        assert!(body.len() <= MAX_SESSION_BYTES, "{} bytes", body.len());
+        let cost = crate::request::tree_cost(&body);
+        assert!(
+            cost <= crate::request::MAX_TREE_BYTES,
+            "{cost} bytes of tree"
+        );
+        let base = url::Url::parse("https://mail.example.org/.well-known/jmap").expect("url");
+        assert!(parse_session(&body, &base, &base).is_ok());
+
+        let mut hostile = br#"{"accounts":["#.to_vec();
+        while hostile.len() + 8 < MAX_SESSION_BYTES {
+            hostile.extend_from_slice(br#"{"":0},"#);
+        }
+        hostile.extend_from_slice(b"0]}");
+        assert_eq!(
+            parse_session(&hostile, &base, &base).map(|_| ()),
+            Err(JmapError::TooLarge)
+        );
     }
 
     #[test]

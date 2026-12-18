@@ -42,7 +42,10 @@ pub use push::{
     create_push_subscription, destroy_push_subscription, parse_push, refresh_push_subscription,
     verify_push_subscription, CreatedPush, PushKeys, PushObject,
 };
-pub use request::{call, parse_response, MethodCall, MethodResponse, MAX_CALL_RESPONSE_BYTES};
+pub use request::{
+    call, parse_response, tree_cost, MethodCall, MethodResponse, MAX_CALL_RESPONSE_BYTES,
+    MAX_TREE_BYTES,
+};
 pub use session::{discover, Session, MAX_SESSION_BYTES};
 pub use submission::{
     get_identities, get_identity_list, identity_changes, parse_identity_list, refresh_identities,

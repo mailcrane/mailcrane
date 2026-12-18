@@ -1567,6 +1567,9 @@ mod tests {
             "{} bytes",
             body.len()
         );
+        // Its tree fits the budget with room to spare too (#1519 review).
+        let cost = crate::tree_cost(&body);
+        assert!(cost < crate::MAX_TREE_BYTES / 4, "{cost} bytes of tree");
         let args =
             crate::request::take(crate::parse_response(&body).expect("parse"), "c0").expect("args");
         assert_eq!(parse_emails(&args).map(|e| e.len()), Ok(MAX_PAGE as usize));
@@ -1602,6 +1605,8 @@ mod tests {
             "{} bytes",
             body.len()
         );
+        let cost = crate::tree_cost(body.as_bytes());
+        assert!(cost < crate::MAX_TREE_BYTES / 4, "{cost} bytes of tree");
         let args =
             crate::request::take(crate::parse_response(body.as_bytes()).expect("parse"), "t0")
                 .expect("args");

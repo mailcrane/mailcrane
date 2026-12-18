@@ -319,7 +319,7 @@ async fn a_content_length_over_the_cap_is_refused_before_the_body() {
     }
 }
 
-/// The session document has a cap of its own, far below the call cap.
+/// The session document has a cap of its own.
 #[tokio::test]
 async fn a_session_over_its_cap_is_too_large_and_never_parsed() {
     for (len, want) in [

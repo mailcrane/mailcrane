@@ -4439,3 +4439,90 @@ async fn text_read_before_a_later_call_fails_is_kept() {
     assert!(j.text_batch(&todo).await.is_err());
     assert_eq!(unsearched(&s.store, inbox), TEXT_BATCH as u64);
 }
+
+/// #1519 review: an `Email/changes` batch whose answer is over the call cap
+/// (two emails with long headers, each fitting alone) is split, both
+/// changes arrive, and the sync doesn't fail at every run.
+#[tokio::test]
+async fn a_changes_batch_over_the_cap_is_split() {
+    use mailcrane_jmap::MAX_CALL_RESPONSE_BYTES;
+    let s = setup().await;
+    let mut j = syncer(&s).await;
+    let inbox = j
+        .refresh_mailboxes()
+        .await
+        .expect("mailboxes")
+        .expect("inbox");
+    j.sync_folder(inbox).await.expect("first sync");
+    for id in ["m1", "m2"] {
+        s.server.pad_email(id, MAX_CALL_RESPONSE_BYTES * 3 / 5);
+        elsewhere(&s, id, "$flagged", true).await;
+    }
+    j.sync_folder(inbox).await.expect("sync");
+    assert!(seen_flagged(&s.store, inbox, "Subject m1").1);
+    assert!(seen_flagged(&s.store, inbox, "Subject m2").1);
+}
+
+/// #1519 review: an email whose answer alone is over the call cap is left
+/// as it was, not taken for gone; the other changes arrive, and the Email
+/// state moves on, so it isn't asked for again at every run.
+#[tokio::test]
+async fn an_email_too_large_alone_is_kept_and_the_state_moves_on() {
+    use mailcrane_jmap::MAX_CALL_RESPONSE_BYTES;
+    let s = setup().await;
+    let mut j = syncer(&s).await;
+    let inbox = j
+        .refresh_mailboxes()
+        .await
+        .expect("mailboxes")
+        .expect("inbox");
+    j.sync_folder(inbox).await.expect("first sync");
+    s.server.pad_email("m1", MAX_CALL_RESPONSE_BYTES + 1);
+    elsewhere(&s, "m1", "$flagged", true).await;
+    elsewhere(&s, "m2", "$flagged", true).await;
+    j.sync_folder(inbox).await.expect("sync");
+    assert_eq!(subjects(&s.store, inbox), ["Subject m1", "Subject m2"]);
+    assert!(!seen_flagged(&s.store, inbox, "Subject m1").1);
+    assert!(seen_flagged(&s.store, inbox, "Subject m2").1);
+    let before = s.server.api_bodies().len();
+    j.sync_folder(inbox).await.expect("sync again");
+    assert!(
+        !s.server.api_bodies()[before..]
+            .iter()
+            .any(|b| b.contains("\"Email/get\"") && b.contains("\"m1\"")),
+        "m1 is asked for again"
+    );
+}
+
+/// #1519 review: the reconcile after an `Email/set` reply that leaves
+/// emails out splits a fetch whose answer is over the call cap, so the
+/// change is confirmed rather than failed.
+#[tokio::test]
+async fn the_reconcile_fetch_is_split_when_over_the_cap() {
+    use mailcrane_core::actions::{apply_action, Action};
+    use mailcrane_jmap::MAX_CALL_RESPONSE_BYTES;
+    let s = setup().await;
+    let mut j = syncer(&s).await;
+    let inbox = j
+        .refresh_mailboxes()
+        .await
+        .expect("mailboxes")
+        .expect("inbox");
+    j.sync_folder(inbox).await.expect("sync");
+    for id in ["m1", "m2"] {
+        s.server.pad_email(id, MAX_CALL_RESPONSE_BYTES * 3 / 5);
+        s.server.omit_from_set_reply(id, true);
+    }
+    let ids: Vec<_> = s
+        .store
+        .list_messages(inbox, 10, 0)
+        .expect("list")
+        .iter()
+        .map(|m| m.id)
+        .collect();
+    apply_action(&s.store, &ids, Action::Flag, 0, &NoListener).expect("flag");
+    let report = j.replay_actions(0).await.expect("replay");
+    assert_eq!((report.done, report.failed), (1, 0));
+    assert!(seen_flagged(&s.store, inbox, "Subject m1").1);
+    assert!(seen_flagged(&s.store, inbox, "Subject m2").1);
+}

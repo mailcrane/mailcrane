@@ -184,7 +184,7 @@ impl JmapSyncer<'_> {
         if ids.is_empty() {
             return Ok(());
         }
-        let emails = self.get_in_batches(ids).await?;
+        let emails = self.get_in_batches(ids).await?.emails;
         let mut changed: BTreeSet<FolderId> = BTreeSet::new();
         let mut held = Vec::new();
         // Taken before any row is added: a row added here would be its own

@@ -166,9 +166,11 @@ impl JmapSyncer<'_> {
             return Answer::NotInSent;
         }
         // Any failure to read the emails the query named is no answer: one
-        // of them may be the sent copy (#2198 review).
+        // of them may be the sent copy (#2198 review). So is one too large
+        // to read alone (#1519 review).
         let emails = match self.get_in_batches(&ids).await {
-            Ok(emails) => emails,
+            Ok(fetched) if fetched.too_large.is_empty() => fetched.emails,
+            Ok(_) => return unanswered(JmapError::TooLarge),
             Err(e) => return unanswered(e),
         };
         // A `$draft` copy is the imported one not yet submitted (RFC 8621

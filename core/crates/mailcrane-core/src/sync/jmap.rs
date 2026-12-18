@@ -757,7 +757,7 @@ impl<'a> JmapSyncer<'a> {
                         "JMAP server left emails out of its Email/set reply; reconciling"
                     );
                     match self.get_in_batches(&unanswered).await {
-                        Ok(emails) => Ok((refused, Some((unanswered, emails)))),
+                        Ok(fetched) => Ok((refused, Some((unanswered, fetched)))),
                         Err(e) if transient(&e) => Err(Some(e)),
                         Err(_) => {
                             refused.extend(
@@ -787,7 +787,7 @@ impl<'a> JmapSyncer<'a> {
                     // would give it. Only then is the op completed. A local
                     // database failure at any point leaves the email shown,
                     // never lost (lead's decision on #451).
-                    if let Some((unanswered, emails)) = &reconcile {
+                    if let Some((unanswered, Fetched { emails, too_large })) = &reconcile {
                         let later: Vec<&String> =
                             unanswered.iter().filter(|e| later_op(e)).collect();
                         let is_applied = |email: &String| {
@@ -808,7 +808,10 @@ impl<'a> JmapSyncer<'a> {
                             .collect();
                         self.store.fail_op_messages(op.id, &unconfirmed)?;
                         let mut changed: BTreeSet<FolderId> = BTreeSet::new();
-                        for id in unanswered.iter().filter(|id| !later.contains(id)) {
+                        for id in unanswered
+                            .iter()
+                            .filter(|id| !later.contains(id) && !too_large.contains(id))
+                        {
                             if !emails.iter().any(|e| &e.id == id) {
                                 for row in self.store.jmap_rows(self.account, id)? {
                                     changed.insert(row.folder_id);
@@ -1746,7 +1749,7 @@ impl<'a> JmapSyncer<'a> {
         if ids.is_empty() {
             return Ok(Vec::new());
         }
-        Ok(self.get_in_batches(&ids).await?)
+        Ok(self.get_in_batches(&ids).await?.emails)
     }
 
     /// Looks for `gone`'s message on the server by its `Message-ID` (#979),
@@ -1869,11 +1872,17 @@ impl<'a> JmapSyncer<'a> {
             ids.sort();
             ids.dedup();
             for batch in ids.chunks(self.get_batch()) {
-                let (_, emails) =
-                    mailcrane_jmap::get_emails(&self.session, &self.auth, &self.config, batch)
-                        .await?;
-                // Ids the server no longer returns are gone.
+                // Split while over the cap, so a large honest batch can't
+                // hold the Email state back for good (#1519 review).
+                let Fetched { emails, too_large } = self.get_splitting(batch).await?;
+                // Ids the server no longer returns are gone. One whose answer
+                // alone is over the cap is not: it is left as it is, and the
+                // state moves on.
                 for id in batch {
+                    if too_large.contains(id) {
+                        tracing::warn!("an email too large to fetch is left as it was");
+                        continue;
+                    }
                     if !emails.iter().any(|e| &e.id == id) {
                         for row in self.store.jmap_rows(self.account, id)? {
                             changed.insert(row.folder_id);
@@ -1975,7 +1984,9 @@ impl<'a> JmapSyncer<'a> {
             return Ok(0);
         }
         let ids: Vec<String> = ready.iter().map(|(_, id)| id.clone()).collect();
-        let emails = self.get_in_batches(&ids).await?;
+        // One too large to fetch alone is paid like one gone: asking for it
+        // again would fail the same way at every run.
+        let emails = self.get_in_batches(&ids).await?.emails;
         let mut changed: BTreeSet<FolderId> = BTreeSet::new();
         let mut held = Vec::new();
         let mut n = 0usize;
@@ -2015,15 +2026,31 @@ impl<'a> JmapSyncer<'a> {
     }
 
     /// `Email/get` of `ids`, in batches of at most the server's
-    /// `maxObjectsInGet` (RFC 8620 §2), and never more than [`GET_BATCH`].
-    async fn get_in_batches(&self, ids: &[String]) -> Result<Vec<JmapEmail>, JmapError> {
-        let mut out = Vec::new();
+    /// `maxObjectsInGet` (RFC 8620 §2), and never more than [`GET_BATCH`],
+    /// each split while its answer is over the cap ([`Self::get_splitting`]).
+    /// Also returns the ids whose answer alone is over the cap: the server
+    /// has them, so a caller must not take them for gone (#1519 review).
+    async fn get_in_batches(&self, ids: &[String]) -> Result<Fetched, JmapError> {
+        let mut out = Fetched::default();
         for batch in ids.chunks(self.get_batch()) {
-            let (_, emails) =
-                mailcrane_jmap::get_emails(&self.session, &self.auth, &self.config, batch).await?;
-            out.extend(emails);
+            let mut fetched = self.get_splitting(batch).await?;
+            out.emails.append(&mut fetched.emails);
+            out.too_large.append(&mut fetched.too_large);
         }
         Ok(out)
+    }
+
+    /// `Email/get` of `batch`, split in halves while an answer is over the
+    /// response cap (#1519 review): an honest batch of emails with long
+    /// recipient lists can be, and asking for it again whole would fail at
+    /// every run. An email whose answer alone is over the cap is in
+    /// [`Fetched::too_large`]. Any other failure is returned as it is.
+    async fn get_splitting(&self, batch: &[String]) -> Result<Fetched, JmapError> {
+        let (emails, too_large) = get_splitting_with(batch, |ids| {
+            mailcrane_jmap::get_emails(&self.session, &self.auth, &self.config, ids)
+        })
+        .await?;
+        Ok(Fetched { emails, too_large })
     }
 
     /// Stores the email in each synced folder it's now in, and removes it
@@ -2488,6 +2515,52 @@ struct TextReply {
     answered: bool,
 }
 
+/// What [`JmapSyncer::get_splitting`] fetched.
+#[derive(Debug, Default)]
+pub(super) struct Fetched {
+    /// The emails the server returned.
+    pub(super) emails: Vec<JmapEmail>,
+    /// The ids whose answer alone was over the response cap.
+    pub(super) too_large: Vec<String>,
+}
+
+/// Asks `get` for `ids`, and asks again for each half of a call whose
+/// answer is over the response cap ([`JmapError::TooLarge`]), until a call
+/// is answered or asks for one email. Returns what the calls returned, in
+/// the order asked for, and the ids whose answer alone was over the cap.
+/// Any other failure is returned (#1519 review).
+async fn get_splitting_with<'a, T, F, Fut>(
+    ids: &'a [String],
+    get: F,
+) -> Result<(Vec<T>, Vec<String>), JmapError>
+where
+    F: Fn(&'a [String]) -> Fut,
+    Fut: std::future::Future<Output = Result<(String, Vec<T>), JmapError>>,
+{
+    let mut found = Vec::new();
+    let mut too_large = Vec::new();
+    // Still to ask for, the next on top.
+    let mut todo: Vec<&'a [String]> = vec![ids];
+    while let Some(batch) = todo.pop() {
+        if batch.is_empty() {
+            continue;
+        }
+        match get(batch).await {
+            Ok((_, mut items)) => found.append(&mut items),
+            Err(JmapError::TooLarge) if batch.len() == 1 => {
+                too_large.extend(batch.iter().cloned());
+            }
+            Err(JmapError::TooLarge) => {
+                let (first, second) = batch.split_at(batch.len() / 2);
+                todo.push(second);
+                todo.push(first);
+            }
+            Err(e) => return Err(e),
+        }
+    }
+    Ok((found, too_large))
+}
+
 /// Asks `get` for the text of `ids`. An answer over the response cap, or a
 /// lasting failure that isn't about the account ([`is_lasting`],
 /// [`about_the_account`]), is asked for again one email at a time, for the
@@ -2560,6 +2633,44 @@ where
 mod text_tests {
     use super::*;
     use std::cell::Cell;
+
+    /// #1519 review: a batch whose answer is over the cap is asked for again
+    /// in halves until each answer fits, every email is found in order, and
+    /// one too large alone is named, not lost or taken for gone.
+    #[tokio::test]
+    async fn a_batch_over_the_cap_is_split_until_it_fits() {
+        let ids: Vec<String> = (0..7).map(|i| format!("e{i}")).collect();
+        let asked: std::cell::RefCell<Vec<usize>> = std::cell::RefCell::new(Vec::new());
+        // Fits up to 2 emails; e5 never fits.
+        let get = |batch: &[String]| {
+            asked.borrow_mut().push(batch.len());
+            let r = if batch.len() > 2 || batch.iter().any(|e| e == "e5") {
+                Err(JmapError::TooLarge)
+            } else {
+                Ok((String::from("s1"), batch.to_vec()))
+            };
+            async move { r }
+        };
+        let (found, too_large) = get_splitting_with(&ids, get).await.expect("ok");
+        assert_eq!(found, ["e0", "e1", "e2", "e3", "e4", "e6"]);
+        assert_eq!(too_large, ["e5"]);
+        assert_eq!(*asked.borrow(), [7, 3, 1, 2, 4, 2, 2, 1, 1]);
+        // Any other failure is returned as it is.
+        let fails = |_: &[String]| async { Err::<(String, Vec<String>), _>(JmapError::Http(500)) };
+        assert_eq!(
+            get_splitting_with(&ids, fails).await.map(|_| ()),
+            Err(JmapError::Http(500))
+        );
+        // A batch that fits is asked for once.
+        let calls = Cell::new(0);
+        let fits = |batch: &[String]| {
+            calls.set(calls.get() + 1);
+            let r = Ok((String::new(), batch.to_vec()));
+            async move { r }
+        };
+        let (found, too_large) = get_splitting_with(&ids, fits).await.expect("ok");
+        assert_eq!((found.len(), too_large.len(), calls.get()), (7, 0, 1));
+    }
 
     fn text(id: &str) -> mailcrane_jmap::EmailText {
         mailcrane_jmap::EmailText {
