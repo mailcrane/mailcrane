@@ -51,6 +51,52 @@ async fn code_exchange_with_pkce_gives_tokens() {
     assert_eq!(server.grants(), ["authorization_code"]);
 }
 
+/// #2497: with an https redirect URI, a redirect for another host, port or
+/// userinfo is refused and no token request is sent; ours, with or without
+/// the default port written out, still exchanges the code.
+#[tokio::test]
+async fn only_our_https_redirect_exchanges_the_code() {
+    const OURS: &str = "https://app.example.org/cb";
+    let server = FakeTokenEndpoint::start().await.expect("server");
+    let roots = [server.root_cert_der().to_vec()];
+    let mut p = provider(&server);
+    p.redirect_uri = OURS.into();
+    for forged in [
+        "https://other.example.org/cb",
+        "https://app.example.org:8443/cb",
+        "https://x@app.example.org/cb",
+    ] {
+        let (request, pending) = begin(&p, None).expect("begin");
+        let redirect = format!("{forged}?code=c&state={}", request.state);
+        assert_eq!(
+            complete(&pending, &redirect, &roots, T).await,
+            Err(OAuthError::MalformedRedirect),
+            "{forged}"
+        );
+    }
+    assert!(server.grants().is_empty(), "no token request");
+
+    for ours in [OURS, "https://app.example.org:443/cb"] {
+        let (request, pending) = begin(&p, None).expect("begin");
+        let challenge = request
+            .url
+            .query_pairs()
+            .find(|(k, _)| k == "code_challenge")
+            .map(|(_, v)| v.into_owned())
+            .expect("challenge");
+        let code = server.authorize(&challenge, OURS, "client-1");
+        let redirect = format!("{ours}?code={code}&state={}", request.state);
+        let tokens = complete(&pending, &redirect, &roots, T)
+            .await
+            .expect("tokens");
+        assert!(tokens.access_token.starts_with("access-"), "{ours}");
+    }
+    assert_eq!(
+        server.grants(),
+        ["authorization_code", "authorization_code"]
+    );
+}
+
 #[tokio::test]
 async fn a_code_used_with_the_wrong_verifier_is_refused() {
     let server = FakeTokenEndpoint::start().await.expect("server");
