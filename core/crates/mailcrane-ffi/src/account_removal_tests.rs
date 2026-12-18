@@ -356,9 +356,9 @@ async fn the_log_never_holds_the_refresh_token() {
             tracing::callsite::rebuild_interest_cache();
             let removed = remove_account_revoking(&path, &secrets, id, &how);
             // Once revoked, once refused (the provider down).
-            revoke_now(id, &p, &token, &roots, HANG_GUARD);
+            revoke_now(Some(id), &p, &token, &roots, HANG_GUARD);
             server.outage(true);
-            revoke_now(id, &p, &token, &roots, HANG_GUARD);
+            revoke_now(Some(id), &p, &token, &roots, HANG_GUARD);
             let saved = tokio::runtime::Handle::current().block_on(token_cache().save_signed_in(
                 &failing,
                 &scope,
@@ -2536,4 +2536,325 @@ async fn a_token_rotated_after_a_shared_removal_is_dropped_unrevoked() {
     assert_eq!(server.revoked(), Vec::<String>::new(), "nothing revoked");
     assert!(server.live_refresh_tokens().contains(&other_refresh));
     assert_removed_beside(&path, &secrets, id, other);
+}
+
+/// How the fake IMAP server of [`add_finished`] answers the sign-in's
+/// access token.
+#[derive(Clone, Copy, PartialEq, Debug)]
+enum Imap {
+    Takes,
+    Refuses,
+    Down,
+}
+
+/// Adds the finished sign-in `sign_in_id` (access token `token`) as a new
+/// account in the database at `path`, revoking as `how` says, against fake
+/// servers whose IMAP answers as `imap` says.
+async fn add_finished(
+    sign_in_id: &str,
+    token: &str,
+    path: &str,
+    secrets: &dyn SecretStore,
+    how: &Revocation,
+    imap: Imap,
+) -> Result<i64, AddAccountError> {
+    use mailcrane_testkit::{FakeImap, FakeSmtp};
+    let accepted = if imap == Imap::Refuses {
+        "some-other-token".to_owned()
+    } else {
+        token.to_owned()
+    };
+    let server = FakeImap::builder()
+        .user("ann@example.org", "unused")
+        .xoauth2_token(accepted)
+        .start()
+        .await
+        .expect("fake imap");
+    let smtp = FakeSmtp::builder().start().await.expect("fake smtp");
+    let port = if imap == Imap::Down {
+        // A port nobody listens on: the connection is refused.
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
+        let port = listener.local_addr().expect("addr").port();
+        drop(listener);
+        port
+    } else {
+        server.addr().port()
+    };
+    let mut config =
+        mailcrane_core::oauth::providers::google::account_config("ann@example.org", "Ann");
+    config.imap.host = "localhost".into();
+    config.imap.port = u32::from(port);
+    config.smtp.host = "localhost".into();
+    config.smtp.port = u32::from(smtp.addr().port());
+    let options = core::SetupOptions {
+        timeout: HANG_GUARD,
+        extra_root_certs: vec![server.root_cert_der().to_vec(), smtp.root_cert_der().to_vec()],
+    };
+    add_oauth_revoking(path, secrets, sign_in_id, &config, "google", &options, how).await
+}
+
+/// Waits for the revoking threads `handles` started.
+async fn all_finished(handles: Vec<std::thread::JoinHandle<()>>) {
+    for handle in handles {
+        finished(handle).await;
+    }
+}
+
+/// #2428: a finished sign-in no account kept within `FINISHED_FOR` is
+/// revoked at the next sweep, once, and is gone.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_expired_sign_in_is_revoked_at_the_next_sweep() {
+    let server = FakeTokenEndpoint::start().await.expect("server");
+    let (sign_in_id, _) = finished_sign_in(&server).await;
+    crate::oauth::backdate_finished(&sign_in_id);
+    let how = revocation(&server, true);
+    all_finished(crate::oauth::revoke_expired(&how, &|_| false)).await;
+    none_live(&server).await;
+    assert_eq!(server.revoked(), server.issued_refresh_tokens(), "once");
+    assert!(crate::oauth::finished_access_token(&sign_in_id).is_none());
+}
+
+/// #2428 under #2425: an expired sign-in at a provider where an account is
+/// stored isn't revoked (that account may hold the same grant), only
+/// dropped.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_expired_sign_in_beside_a_stored_account_is_dropped_unrevoked() {
+    let server = FakeTokenEndpoint::start().await.expect("server");
+    let (sign_in_id, _) = finished_sign_in(&server).await;
+    crate::oauth::backdate_finished(&sign_in_id);
+    let how = revocation(&server, true);
+    all_finished(crate::oauth::revoke_expired(&how, &|p| p == "google")).await;
+    settled(&server).await;
+    assert_eq!(server.revoked(), Vec::<String>::new());
+    assert_eq!(server.live_refresh_tokens(), server.issued_refresh_tokens());
+    assert!(crate::oauth::finished_access_token(&sign_in_id).is_none());
+}
+
+/// #2428: a sweep leaves a sign-in still in time alone: it's added after.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_sweep_leaves_a_sign_in_in_time_to_its_add() {
+    let server = FakeTokenEndpoint::start().await.expect("server");
+    let (sign_in_id, token) = finished_sign_in(&server).await;
+    let how = revocation(&server, true);
+    all_finished(crate::oauth::revoke_expired(&how, &|_| false)).await;
+    let dir = tempfile::tempdir().expect("tempdir");
+    let (path, _) = new_database(&dir);
+    let secrets = MemorySecretStore::new();
+    assert!(add_finished(&sign_in_id, &token, &path, &secrets, &how, Imap::Takes)
+        .await
+        .is_ok());
+    settled(&server).await;
+    assert_eq!(server.revoked(), Vec::<String>::new());
+}
+
+/// #2428: a sweep that doesn't know an expired sign-in's provider keeps it
+/// for one that does, which revokes it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_expired_sign_in_waits_for_a_sweep_that_knows_its_provider() {
+    let server = FakeTokenEndpoint::start().await.expect("server");
+    let (sign_in_id, _) = finished_sign_in(&server).await;
+    crate::oauth::backdate_finished(&sign_in_id);
+    let unknown = Revocation {
+        provider: Box::new(|_| None),
+        extra_roots: vec![],
+        timeout: HANG_GUARD,
+    };
+    assert!(crate::oauth::revoke_expired(&unknown, &|_| false).is_empty());
+    settled(&server).await;
+    assert_eq!(server.revoked(), Vec::<String>::new());
+    let how = revocation(&server, true);
+    all_finished(crate::oauth::revoke_expired(&how, &|_| false)).await;
+    none_live(&server).await;
+    assert_eq!(server.revoked(), server.issued_refresh_tokens(), "once");
+}
+
+/// #2414: a sign-in its server refuses is dropped and revoked: no account
+/// will keep it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_refused_add_revokes_its_sign_in() {
+    let server = FakeTokenEndpoint::start().await.expect("server");
+    let (sign_in_id, token) = finished_sign_in(&server).await;
+    let dir = tempfile::tempdir().expect("tempdir");
+    let (path, _) = new_database(&dir);
+    let secrets = MemorySecretStore::new();
+    let how = revocation(&server, true);
+    assert!(matches!(
+        add_finished(&sign_in_id, &token, &path, &secrets, &how, Imap::Refuses).await,
+        Err(AddAccountError::AuthFailed { .. })
+    ));
+    none_live(&server).await;
+    assert_eq!(server.revoked(), server.issued_refresh_tokens(), "once");
+    assert!(crate::oauth::finished_access_token(&sign_in_id).is_none());
+    assert!(secrets.keys().is_empty());
+}
+
+/// #2414 under #2425: a sign-in refused as a duplicate is dropped, never
+/// revoked: the account already there holds the same grant.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_duplicate_add_drops_its_sign_in_unrevoked() {
+    let server = FakeTokenEndpoint::start().await.expect("server");
+    let dir = tempfile::tempdir().expect("tempdir");
+    let (path, _) = new_database(&dir);
+    let secrets = MemorySecretStore::new();
+    let how = revocation(&server, true);
+    let (first, token) = finished_sign_in(&server).await;
+    add_finished(&first, &token, &path, &secrets, &how, Imap::Takes)
+        .await
+        .expect("first add");
+    let (second, token) = finished_sign_in(&server).await;
+    assert_eq!(
+        add_finished(&second, &token, &path, &secrets, &how, Imap::Takes).await,
+        Err(AddAccountError::AlreadyAdded)
+    );
+    settled(&server).await;
+    assert_eq!(server.revoked(), Vec::<String>::new());
+    assert_eq!(server.live_refresh_tokens(), server.issued_refresh_tokens());
+    assert!(crate::oauth::finished_access_token(&second).is_none());
+}
+
+/// #2414: a sign-in that couldn't reach its server is kept for another try,
+/// unrevoked, and that try adds it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_add_that_cant_connect_keeps_its_sign_in_for_another_try() {
+    let server = FakeTokenEndpoint::start().await.expect("server");
+    let (sign_in_id, token) = finished_sign_in(&server).await;
+    let dir = tempfile::tempdir().expect("tempdir");
+    let (path, _) = new_database(&dir);
+    let secrets = MemorySecretStore::new();
+    let how = revocation(&server, true);
+    assert!(matches!(
+        add_finished(&sign_in_id, &token, &path, &secrets, &how, Imap::Down).await,
+        Err(AddAccountError::CannotConnect { .. })
+    ));
+    assert!(crate::oauth::finished_access_token(&sign_in_id).is_some());
+    assert!(add_finished(&sign_in_id, &token, &path, &secrets, &how, Imap::Takes)
+        .await
+        .is_ok());
+    settled(&server).await;
+    assert_eq!(server.revoked(), Vec::<String>::new());
+}
+
+/// An OAuth account at `google` in a new database in `dir`, whose fake
+/// IMAP server takes `accepted`: the path, the id and the servers (kept
+/// running while held).
+async fn stored_oauth_account(
+    dir: &tempfile::TempDir,
+    accepted: &str,
+) -> (
+    String,
+    i64,
+    core::SetupOptions,
+    mailcrane_testkit::FakeImap,
+    mailcrane_testkit::FakeSmtp,
+) {
+    use mailcrane_testkit::{FakeImap, FakeSmtp};
+    let imap = FakeImap::builder()
+        .user("ann@example.org", "unused")
+        .xoauth2_token(accepted.to_owned())
+        .start()
+        .await
+        .expect("fake imap");
+    let smtp = FakeSmtp::builder().start().await.expect("fake smtp");
+    let path = dir.path().join("mail.db").to_string_lossy().into_owned();
+    let store = Store::open(&path).expect("store");
+    let id = store
+        .insert_account(&new_account(
+            "ann@example.org",
+            imap.addr().port(),
+            smtp.addr().port(),
+        ))
+        .expect("account");
+    assert!(store.set_oauth_provider(id, Some("google")).expect("oauth"));
+    let options = core::SetupOptions {
+        timeout: HANG_GUARD,
+        extra_root_certs: vec![imap.root_cert_der().to_vec(), smtp.root_cert_der().to_vec()],
+    };
+    (path, id.0, options, imap, smtp)
+}
+
+/// #2414 under #2425: signing in again refused while the account is stored
+/// drops the sign-in and revokes nothing: the account's own token may hold
+/// the same grant.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_refused_sign_in_again_drops_its_sign_in_unrevoked() {
+    let server = FakeTokenEndpoint::start().await.expect("server");
+    let (sign_in_id, _) = finished_sign_in(&server).await;
+    let dir = tempfile::tempdir().expect("tempdir");
+    let (path, id, options, _imap, _smtp) = stored_oauth_account(&dir, "some-other-token").await;
+    let secrets = MemorySecretStore::new();
+    let how = revocation(&server, true);
+    assert!(matches!(
+        sign_in_again_revoking(&path, &secrets, &sign_in_id, id, &options, &how).await,
+        Err(AddAccountError::AuthFailed { .. })
+    ));
+    settled(&server).await;
+    assert_eq!(server.revoked(), Vec::<String>::new());
+    assert!(crate::oauth::finished_access_token(&sign_in_id).is_none());
+}
+
+/// #2414: signing in again an account already removed revokes the sign-in
+/// (nothing will keep it), unless another account at the provider may hold
+/// its grant (#2425).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn signing_in_again_a_removed_account_revokes_its_sign_in() {
+    for other in [false, true] {
+        let server = FakeTokenEndpoint::start().await.expect("server");
+        let (sign_in_id, token) = finished_sign_in(&server).await;
+        let dir = tempfile::tempdir().expect("tempdir");
+        let (path, id, options, _imap, _smtp) = stored_oauth_account(&dir, &token).await;
+        let store = Store::open(&path).expect("store");
+        if other {
+            let bob = store
+                .insert_account(&new_account("bob@example.org", 993, 465))
+                .expect("account");
+            assert!(store.set_oauth_provider(bob, Some("google")).expect("oauth"));
+        }
+        store.delete_account(AccountId(id)).expect("removed");
+        let secrets = MemorySecretStore::new();
+        let how = revocation(&server, true);
+        assert_eq!(
+            sign_in_again_revoking(&path, &secrets, &sign_in_id, id, &options, &how).await,
+            Err(AddAccountError::SaveFailed)
+        );
+        assert!(crate::oauth::finished_access_token(&sign_in_id).is_none());
+        if other {
+            settled(&server).await;
+            assert_eq!(server.revoked(), Vec::<String>::new(), "other: {other}");
+        } else {
+            none_live(&server).await;
+            assert_eq!(server.revoked(), server.issued_refresh_tokens(), "once");
+        }
+    }
+}
+
+/// #2420: signing in again an account removed during the attach revokes the
+/// token this sign-in attached, not whatever the key holds by then.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn signing_in_again_revokes_the_token_it_attached_not_the_stored_one() {
+    let server = FakeTokenEndpoint::start().await.expect("server");
+    let (sign_in_id, token) = finished_sign_in(&server).await;
+    let dir = tempfile::tempdir().expect("tempdir");
+    let (path, id, options, _imap, _smtp) = stored_oauth_account(&dir, &token).await;
+    let remover = path.clone();
+    let secrets = Hooked {
+        inner: MemorySecretStore::new(),
+        after_put: move |inner: &MemorySecretStore, key: &SecretKey| {
+            // Another write replaced it, then the row went.
+            inner
+                .put(key, &Secret::from_string("unrelated".into()))
+                .expect("put");
+            Store::open(&remover)
+                .expect("store")
+                .delete_account(AccountId(id))
+                .expect("removed");
+        },
+        after_delete: |_: &MemorySecretStore, _: &SecretKey| {},
+    };
+    let how = revocation(&server, true);
+    assert_eq!(
+        sign_in_again_revoking(&path, &secrets, &sign_in_id, id, &options, &how).await,
+        Err(AddAccountError::SaveFailed)
+    );
+    none_live(&server).await;
+    assert_eq!(server.revoked(), server.issued_refresh_tokens(), "the attached one");
 }

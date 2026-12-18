@@ -124,13 +124,27 @@ impl TryFrom<OAuthProviderConfig> for OAuthProvider {
     }
 }
 
+/// A finished sign-in waiting for an account.
+struct Finished {
+    tokens: Tokens,
+    /// When it finished.
+    at: Instant,
+    /// The token endpoint that issued `tokens` (#2413 review).
+    server: String,
+    /// The id of the provider it signed in at: where its refresh token is
+    /// revoked if no account keeps it (#2414), as `Revocation` finds it.
+    provider: String,
+}
+
 #[derive(Default)]
 struct Sessions {
     /// state → started sign-in
     pending: HashMap<String, (PendingAuth, Instant)>,
-    /// sign-in id → tokens waiting for an account, and the token endpoint
-    /// that issued them (#2413 review)
-    finished: HashMap<String, (Tokens, Instant, String)>,
+    /// sign-in id → tokens waiting for an account
+    finished: HashMap<String, Finished>,
+    /// Finished sign-ins no account kept within [`FINISHED_FOR`], waiting
+    /// for [`revoke_expired`] (#2414).
+    expired: Vec<Finished>,
     /// token endpoint → sign-ins trading their code there, out of `pending`
     /// and not yet in `finished` (#2413 review): see [`Trading`].
     trading: HashMap<String, usize>,
@@ -177,8 +191,16 @@ fn sessions() -> MutexGuard<'static, Sessions> {
     let now = Instant::now();
     s.pending
         .retain(|_, (_, at)| now.duration_since(*at) < PENDING_FOR);
-    s.finished
-        .retain(|_, (_, at, _)| now.duration_since(*at) < FINISHED_FOR);
+    // Kept for their revoke, not dropped (#2414). Nothing is allocated
+    // while nothing expired.
+    let Sessions {
+        finished, expired, ..
+    } = &mut *s;
+    expired.extend(
+        finished
+            .extract_if(|_, f| now.duration_since(f.at) >= FINISHED_FOR)
+            .map(|(_, f)| f),
+    );
     s
 }
 
@@ -248,12 +270,16 @@ pub(crate) async fn complete_with(
             tracing::info!("a revocation is still under way; signing in all the same");
         }
         let tokens = core::complete(&pending, &redirect_url, &extra_roots, TIMEOUT).await?;
-        let server = pending.provider.token_endpoint.as_str().to_owned();
+        let finished = Finished {
+            tokens,
+            at: Instant::now(),
+            server: pending.provider.token_endpoint.as_str().to_owned(),
+            provider: pending.provider.id.clone(),
+        };
         let mut s = sessions();
         s.next = s.next.wrapping_add(1);
         let id = format!("signin-{}", s.next);
-        s.finished
-            .insert(id.clone(), (tokens, Instant::now(), server));
+        s.finished.insert(id.clone(), finished);
         // Let go before `_trading` drops, which takes the lock again.
         drop(s);
         Ok(id)
@@ -274,7 +300,11 @@ pub(crate) async fn complete_with(
 /// no revocation endpoint (#1508). Not waited for. Nothing is revoked while
 /// `stored_in_use` says another stored account may use the grant, or while
 /// another sign-in at the same provider is under way ([`sign_in_waiting`], #2413
-/// review, #2425): see [`TokenCache::save_signed_in`].
+/// review, #2425): see [`TokenCache::save_signed_in`]. Returns the refresh
+/// token it stored, if the sign-in brought one (#2420): what a caller that
+/// finds the account gone afterwards revokes, never a value read back from
+/// the store, which a removal or another write may have changed. Wiped when
+/// dropped.
 pub(crate) async fn attach_with(
     secrets: &dyn mailcrane_core::secrets::SecretStore,
     scope: &str,
@@ -283,19 +313,26 @@ pub(crate) async fn attach_with(
     provider_id: &str,
     how: &crate::account::Revocation,
     stored_in_use: &(dyn Fn() -> bool + Sync),
-) -> Result<(), OAuthFailure> {
-    let (tokens, finished, server) = sessions()
+) -> Result<Option<zeroize::Zeroizing<String>>, OAuthFailure> {
+    let finished = sessions()
         .finished
         .remove(sign_in_id)
         .ok_or(OAuthFailure::NoSuchSignIn)?;
+    // Copied before the save, into a buffer wiped on every path out, a
+    // cancelled await included (#2224).
+    let refresh = finished
+        .tokens
+        .refresh_token
+        .clone()
+        .map(zeroize::Zeroizing::new);
     let provider = (how.provider)(provider_id);
-    let in_use = || sign_ins_waiting_at(&server) || stored_in_use();
+    let in_use = || sign_ins_waiting_at(&finished.server) || stored_in_use();
     let saved = token_cache()
         .save_signed_in(
             secrets,
             scope,
             account_id,
-            &tokens,
+            &finished.tokens,
             now(),
             mailcrane_core::account::stored::OAUTH_TIMEOUT,
             provider.as_ref(),
@@ -308,10 +345,147 @@ pub(crate) async fn attach_with(
         // again, rather than done again in the browser.
         sessions()
             .finished
-            .insert(sign_in_id.to_owned(), (tokens, finished, server));
+            .insert(sign_in_id.to_owned(), finished);
     }
     saved?;
-    Ok(())
+    Ok(refresh)
+}
+
+/// How a refresh token no account keeps is dealt with, by where its
+/// provider is found.
+enum Unattached {
+    /// At a provider `how` knows that issued it and has a revocation endpoint.
+    Revoke(OAuthProvider),
+    /// Its provider has no revocation endpoint, or it has no refresh token:
+    /// nothing to send.
+    Nothing,
+    /// `how` doesn't know its provider, or knows another one under its id.
+    Unknown,
+}
+
+fn unattached(finished: &Finished, how: &crate::account::Revocation) -> Unattached {
+    if finished.tokens.refresh_token.is_none() {
+        return Unattached::Nothing;
+    }
+    // Only the provider that issued it: one found under the same id with
+    // another token endpoint is not.
+    match (how.provider)(&finished.provider)
+        .filter(|p| p.token_endpoint.as_str() == finished.server)
+    {
+        Some(p) if p.revocation_endpoint.is_some() => Unattached::Revoke(p),
+        Some(_) => Unattached::Nothing,
+        None => Unattached::Unknown,
+    }
+}
+
+/// Revokes the refresh tokens of finished sign-ins no account will keep
+/// (#2414), one thread per provider, each token in turn (RFC 7009, best
+/// effort, as `revoke_later` does). Nothing is revoked at a provider while
+/// the grant may be in use (#2425, #2428): `stored_in_use` says a stored
+/// account signs in at that provider id, or a sign-in there is under way
+/// ([`sign_in_waiting`]). Counted as under way from before that check. The
+/// sessions are never locked across a revoke. Returns the revoking threads:
+/// only tests wait for them.
+fn revoke_unattached(
+    entries: Vec<Finished>,
+    how: &crate::account::Revocation,
+    stored_in_use: &dyn Fn(&str) -> bool,
+) -> Vec<std::thread::JoinHandle<()>> {
+    // server → provider, its id and the tokens to revoke there
+    let mut by_server: HashMap<String, (OAuthProvider, String, Vec<mailcrane_core::secrets::Secret>)> =
+        HashMap::new();
+    for mut finished in entries {
+        let Unattached::Revoke(provider) = unattached(&finished, how) else {
+            tracing::info!("unused sign-in's token not revoked: no endpoint");
+            continue;
+        };
+        // Moved out, not copied: `Tokens` wipes what is left.
+        let Some(refresh) = finished.tokens.refresh_token.take() else {
+            continue;
+        };
+        by_server
+            .entry(std::mem::take(&mut finished.server))
+            .or_insert_with(|| (provider, std::mem::take(&mut finished.provider), Vec::new()))
+            .2
+            .push(mailcrane_core::secrets::Secret::from_string(refresh));
+    }
+    let mut threads = Vec::new();
+    for (server, (provider, provider_id, tokens)) in by_server {
+        let revoking = core::Revoking::start(&provider);
+        if stored_in_use(&provider_id) || sign_ins_waiting_at(&server) {
+            tracing::info!("unused sign-in's token not revoked: grant may be in use");
+            continue;
+        }
+        threads.extend(crate::account::revoke_later(
+            None,
+            provider,
+            tokens,
+            how,
+            Some(revoking),
+        ));
+    }
+    threads
+}
+
+/// Drops the finished sign-in `sign_in_id`, which an add or a sign-in again
+/// refused for good (#2414): no account will keep it. When `revoke`, its
+/// refresh token is revoked as [`revoke_unattached`] does it; otherwise it is
+/// only wiped. A sign-in already used or dropped: nothing.
+pub(crate) fn discard_finished(
+    sign_in_id: &str,
+    revoke: bool,
+    how: &crate::account::Revocation,
+    stored_in_use: &dyn Fn(&str) -> bool,
+) -> Vec<std::thread::JoinHandle<()>> {
+    let Some(finished) = sessions().finished.remove(sign_in_id) else {
+        return Vec::new();
+    };
+    if !revoke {
+        tracing::info!("refused sign-in's token not revoked: grant may be in use");
+        return Vec::new();
+    }
+    revoke_unattached(vec![finished], how, stored_in_use)
+}
+
+/// Revokes the refresh tokens of finished sign-ins no account kept within
+/// [`FINISHED_FOR`] (#2414), as [`revoke_unattached`] does it. There is no
+/// timer: this runs at the next add, sign-in again or removal, the calls
+/// that know the database `stored_in_use` reads (#2428); `oauth_begin` and
+/// `oauth_complete` don't. If the process ends first, nothing is revoked. An
+/// entry whose provider `how` doesn't know is kept for a call that does, up
+/// to [`FINISHED_FOR`] more, then dropped unrevoked.
+pub(crate) fn revoke_expired(
+    how: &crate::account::Revocation,
+    stored_in_use: &dyn Fn(&str) -> bool,
+) -> Vec<std::thread::JoinHandle<()>> {
+    // Sorted and taken out under one lock, so a sweep that doesn't know an
+    // entry's provider never hides it from one that does. `how.provider` is
+    // a lookup (`providers::by_id`): no lock of its own, no I/O.
+    let now = Instant::now();
+    let taken: Vec<Finished> = {
+        let mut s = sessions();
+        if s.expired.is_empty() {
+            return Vec::new();
+        }
+        s.expired
+            .extract_if(.., |f| {
+                !matches!(unattached(f, how), Unattached::Unknown)
+                    || now.duration_since(f.at) >= FINISHED_FOR.saturating_mul(2)
+            })
+            .collect()
+    };
+    let ours = taken
+        .into_iter()
+        .filter(|f| match unattached(f, how) {
+            Unattached::Revoke(_) => true,
+            Unattached::Nothing => false,
+            Unattached::Unknown => {
+                tracing::info!("unused sign-in's token not revoked: provider unknown");
+                false
+            }
+        })
+        .collect();
+    revoke_unattached(ours, how, stored_in_use)
 }
 
 /// Whether a sign-in at `provider` is under way (#2413 review): started and
@@ -328,7 +502,7 @@ fn sign_ins_waiting_at(server: &str) -> bool {
     let s = sessions();
     let now = Instant::now();
     s.trading.contains_key(server)
-        || s.finished.values().any(|(_, _, from)| from == server)
+        || s.finished.values().any(|f| f.server == server)
         || s.pending.values().any(|(p, at)| {
             p.provider.token_endpoint.as_str() == server
                 && now.duration_since(*at) < PENDING_SHARED_FOR
@@ -345,13 +519,25 @@ pub(crate) fn backdate_pending(state: &str, by: Duration) {
     *at = at.checked_sub(by).expect("an instant that old");
 }
 
+/// Makes the finished sign-in `sign_in_id` older than [`FINISHED_FOR`], as
+/// if no account had kept it in time (#2414): tests don't sleep.
+#[cfg(test)]
+pub(crate) fn backdate_finished(sign_in_id: &str) {
+    let mut s = sessions();
+    let f = s.finished.get_mut(sign_in_id).expect("a finished sign-in");
+    f.at = f
+        .at
+        .checked_sub(FINISHED_FOR + Duration::from_secs(1))
+        .expect("an instant that old");
+}
+
 /// Whether a finished sign-in brought a refresh token: without one, an
 /// account signed in again would need it again within the hour (#740 review).
 pub(crate) fn finished_has_refresh_token(sign_in_id: &str) -> bool {
     sessions()
         .finished
         .get(sign_in_id)
-        .is_some_and(|(tokens, _, _)| tokens.refresh_token.is_some())
+        .is_some_and(|f| f.tokens.refresh_token.is_some())
 }
 
 /// The access token of a finished sign-in, still waiting for an account.
@@ -361,7 +547,7 @@ pub(crate) fn finished_access_token(sign_in_id: &str) -> Option<zeroize::Zeroizi
     sessions()
         .finished
         .get(sign_in_id)
-        .map(|(tokens, _, _)| zeroize::Zeroizing::new(tokens.access_token.clone()))
+        .map(|f| zeroize::Zeroizing::new(f.tokens.access_token.clone()))
 }
 
 /// The Google provider's settings (M3-02), for `oauth_begin`.

@@ -474,25 +474,27 @@ async fn add_oauth_revoking(
     options: &core::SetupOptions,
     how: &Revocation,
 ) -> Result<i64, AddAccountError> {
+    let stored_at = |p: &str| stored_account_at(db_path, p, None);
+    drop(crate::oauth::revoke_expired(how, &stored_at));
     // A sign-in that expired or was never finished: sign in again.
     let token =
         crate::oauth::finished_access_token(sign_in_id).ok_or(AddAccountError::AuthFailed {
             server: MailServer::Imap,
         })?;
-    // A duplicate (#346) is refused before Google's servers are contacted.
-    // The store is dropped before the await: it isn't `Sync`.
-    {
-        let store = Store::open(db_path).map_err(|_| AddAccountError::SaveFailed)?;
-        core::ensure_not_added(
-            &store,
-            core::IncomingServer::Imap(config.imap.host.trim()),
-            config.username.trim(),
-            config.email.trim(),
-        )?;
-    }
-    core::check_oauth_account(config, &token, options).await?;
-    let store = Store::open(db_path).map_err(|_| AddAccountError::SaveFailed)?;
-    let id = core::save_oauth_account(&store, config, provider)?;
+    let checked = check_and_save_oauth(db_path, &token, config, provider, options).await;
+    drop(token);
+    let (store, id) = match checked {
+        Ok(saved) => saved,
+        Err(e) => {
+            // Refused for good: no account will keep this sign-in (#2414).
+            if let Some(revoke) = refusal_drops_sign_in(&e) {
+                drop(crate::oauth::discard_finished(
+                    sign_in_id, revoke, how, &stored_at,
+                ));
+            }
+            return Err(e);
+        }
+    };
     // Another account at this provider may be the same user's, under an
     // address `ensure_not_added` can't match (a dot or googlemail.com
     // variant): revoking this sign-in's token would end its grant too
@@ -553,6 +555,58 @@ async fn add_oauth_revoking(
     Ok(id.0)
 }
 
+/// The checks of a new OAuth account and its save, for
+/// [`add_oauth_revoking`]: the store and the new account's id.
+async fn check_and_save_oauth(
+    db_path: &str,
+    token: &str,
+    config: &core::ManualAccountConfig,
+    provider: &str,
+    options: &core::SetupOptions,
+) -> Result<(Store, mailcrane_store::AccountId), AddAccountError> {
+    // A duplicate (#346) is refused before Google's servers are contacted.
+    // The store is dropped before the await: it isn't `Sync`.
+    {
+        let store = Store::open(db_path).map_err(|_| AddAccountError::SaveFailed)?;
+        core::ensure_not_added(
+            &store,
+            core::IncomingServer::Imap(config.imap.host.trim()),
+            config.username.trim(),
+            config.email.trim(),
+        )?;
+    }
+    core::check_oauth_account(config, token, options).await?;
+    let store = Store::open(db_path).map_err(|_| AddAccountError::SaveFailed)?;
+    let id = core::save_oauth_account(&store, config, provider)?;
+    Ok((store, id))
+}
+
+/// What a refusal before the attach does with the finished sign-in (#2414,
+/// #2428): `None` keeps it, so the user can try again without the browser
+/// (the servers couldn't be reached); `Some(revoke)` drops it, revoking its
+/// refresh token when `revoke`, unless the grant may be in use. A duplicate
+/// is never revoked: the account already added is the same user's and holds
+/// the same grant, which a revoke would end at Google (#2425). Every other
+/// refusal comes after `ensure_not_added` found no such account.
+fn refusal_drops_sign_in(e: &AddAccountError) -> Option<bool> {
+    use AddAccountError as E;
+    match e {
+        E::AlreadyAdded => Some(false),
+        E::Invalid { .. }
+        | E::AuthFailed { .. }
+        | E::AppPasswordRequired { .. }
+        | E::TokenRequired { .. }
+        | E::LoginDisabled { .. }
+        | E::AccountRefused { .. }
+        | E::SaveFailed => Some(true),
+        E::CannotConnect { .. }
+        | E::TlsFailure { .. }
+        | E::StartTlsNotOffered { .. }
+        | E::Timeout { .. }
+        | E::NotReady => None,
+    }
+}
+
 /// Signs an OAuth account in again (#663) once its provider stopped
 /// accepting it (a refresh token that expired or was revoked). Checks that a
 /// finished sign-in ([`crate::oauth::oauth_complete`]) logs in to this
@@ -592,7 +646,10 @@ pub(crate) async fn sign_in_again_with(
 }
 
 /// [`sign_in_again_with`], revoking as `how` says the new refresh token of
-/// an account removed while it was attached (#2393).
+/// an account removed while it was attached (#2393), or of a refused sign-in
+/// whose account is gone (#2414). While the account is stored, its own
+/// stored token holds the same grant: a refused sign-in is then dropped
+/// unrevoked (#2425, #2428), or Google would end that one too.
 pub(crate) async fn sign_in_again_revoking(
     db_path: &str,
     secrets: &dyn SecretStore,
@@ -601,20 +658,39 @@ pub(crate) async fn sign_in_again_revoking(
     options: &core::SetupOptions,
     how: &Revocation,
 ) -> Result<(), AddAccountError> {
+    let stored_at = |p: &str| stored_account_at(db_path, p, None);
+    drop(crate::oauth::revoke_expired(how, &stored_at));
+    // Refused for good: no account will keep this sign-in (#2414).
+    let drop_sign_in = |revoke: bool| {
+        drop(crate::oauth::discard_finished(
+            sign_in_id, revoke, how, &stored_at,
+        ));
+    };
     // A sign-in that expired or was never finished: sign in again.
     let token =
         crate::oauth::finished_access_token(sign_in_id).ok_or(AddAccountError::AuthFailed {
             server: MailServer::Imap,
         })?;
     // No refresh token: it would need signing in again within the hour.
+    // Nothing to revoke.
     if !crate::oauth::finished_has_refresh_token(sign_in_id) {
+        drop_sign_in(false);
         return Err(AddAccountError::SaveFailed);
     }
     // The account's own servers and user. The store is dropped before the
-    // await: it isn't `Sync`.
+    // await: it isn't `Sync`. A store that can't be read keeps the sign-in
+    // for another try.
     let config = {
         let store = Store::open(db_path).map_err(|_| AddAccountError::SaveFailed)?;
         let account = mailcrane_store::AccountId(account_id);
+        let Some(account_row) = store
+            .get_account(account)
+            .map_err(|_| AddAccountError::SaveFailed)?
+        else {
+            // Gone: nobody will keep this sign-in.
+            drop_sign_in(true);
+            return Err(AddAccountError::SaveFailed);
+        };
         // Only an account that signs in with OAuth: a password account has
         // nothing to attach tokens to.
         if store
@@ -622,13 +698,10 @@ pub(crate) async fn sign_in_again_revoking(
             .map_err(|_| AddAccountError::SaveFailed)?
             .is_none()
         {
+            drop_sign_in(false);
             return Err(AddAccountError::SaveFailed);
         }
-        let d = store
-            .get_account(account)
-            .map_err(|_| AddAccountError::SaveFailed)?
-            .ok_or(AddAccountError::SaveFailed)?
-            .details;
+        let d = account_row.details;
         let security = |s: mailcrane_store::Security| match s {
             mailcrane_store::Security::Tls => core::Security::Tls,
             mailcrane_store::Security::Starttls => core::Security::StartTls,
@@ -651,16 +724,29 @@ pub(crate) async fn sign_in_again_revoking(
             username: d.username,
         }
     };
-    core::check_oauth_account(&config, &token, options).await?;
+    let checked = core::check_oauth_account(&config, &token, options).await;
+    drop(token);
+    if let Err(e) = checked {
+        let e = AddAccountError::from(e);
+        // The account is still stored: dropped, never revoked.
+        if refusal_drops_sign_in(&e).is_some() {
+            drop_sign_in(false);
+        }
+        return Err(e);
+    }
     // Removed during the check (#740 review): attach nothing, or its secret
-    // would be left behind.
+    // would be left behind, and the sign-in no account keeps is revoked.
     let provider_id = {
         let store = Store::open(db_path).map_err(|_| AddAccountError::SaveFailed)?;
         let account = mailcrane_store::AccountId(account_id);
-        store
+        let Some(provider_id) = store
             .oauth_provider(account)
             .map_err(|_| AddAccountError::SaveFailed)?
-            .ok_or(AddAccountError::SaveFailed)?
+        else {
+            drop_sign_in(true);
+            return Err(AddAccountError::SaveFailed);
+        };
+        provider_id
     };
     let scope = Store::scope_of(db_path);
     // While the account is still stored, its own stored token holds the same
@@ -668,7 +754,7 @@ pub(crate) async fn sign_in_again_revoking(
     // or Google would end that one too. Only one whose account went (its
     // removal finished meanwhile, #2393) is, when no other account may use it.
     let in_use = || stored_account_at(db_path, &provider_id, None);
-    crate::oauth::attach_with(
+    let attached = crate::oauth::attach_with(
         secrets,
         &scope,
         sign_in_id,
@@ -681,16 +767,18 @@ pub(crate) async fn sign_in_again_revoking(
     .map_err(|_| AddAccountError::SaveFailed)?;
     // Removed between that check and the attach (#1416): the refresh token
     // just stored goes again, and is revoked (#2393): no removal saw it if
-    // the row went some other way, and one that did revokes it twice, a
-    // no-op (RFC 7009 §2.2). A read error keeps it: a removal in this
-    // process left a tombstone that `attach_with` already honoured (#1508),
-    // and the removal deletes the secrets once more after the row (#1416).
+    // the row went some other way. The one revoked is the one this sign-in
+    // attached, never one read back from the store (#2420): a removal may
+    // have deleted it, or another write replaced it, since. A removal that
+    // read it revokes it twice, a no-op (RFC 7009 §2.2). A read error keeps
+    // it: a removal in this process left a tombstone that `attach_with`
+    // already honoured (#1508), and the removal deletes the secrets once
+    // more after the row (#1416).
     let gone = Store::open(db_path)
         .and_then(|store| store.oauth_provider(mailcrane_store::AccountId(account_id)))
         .is_ok_and(|provider| provider.is_none());
     if gone {
         let key = mailcrane_core::secrets::SecretKey::oauth_refresh_token(account_id);
-        let stored = secrets.get(&key).ok().flatten();
         if secrets.delete(&key).is_err() {
             tracing::warn!(
                 account = account_id,
@@ -712,10 +800,15 @@ pub(crate) async fn sign_in_again_revoking(
                     "removed account's token not revoked: grant may be in use"
                 );
             } else {
+                // Moved into the secret, not copied.
+                let tokens = attached
+                    .map(|mut t| Secret::from_string(std::mem::take(&mut *t)))
+                    .into_iter()
+                    .collect();
                 drop(revoke_later(
-                    account_id,
+                    Some(account_id),
                     provider,
-                    stored.into_iter().collect(),
+                    tokens,
                     how,
                     Some(revoking),
                 ));
@@ -1750,7 +1843,13 @@ pub(crate) fn remove_account_revoking(
         let tokens = cache.removal_found_row_gone(&scope, account_id, read);
         if let Some(provider) = provider.clone() {
             // Not waited for: this removal reports `NotFound` or a failure.
-            drop(revoke_later(account_id, provider, tokens, how, revoking.take()));
+            drop(revoke_later(
+                Some(account_id),
+                provider,
+                tokens,
+                how,
+                revoking.take(),
+            ));
         }
     };
     // A failed removal lifts the tombstone only while the row is still
@@ -1800,9 +1899,14 @@ pub(crate) fn remove_account_revoking(
     // Its S/MIME keystore keys, found by alias prefix (#666). Best effort: logged by code, never
     // a failure of the removal, and the start-up sweep retries what's left.
     crate::smime_certs::delete_removed_account_keys(account_id);
+    // Sign-ins no account kept in time (#2414): with the row gone, this
+    // account no longer counts as holding their grant.
+    drop(crate::oauth::revoke_expired(how, &|p| {
+        stored_account_at(db_path, p, None)
+    }));
     // Only once the local wipe succeeded: tell the provider (#1508).
     Ok(provider.and_then(|provider| {
-        revoke_later(account_id, provider, tokens, how, revoking.take())
+        revoke_later(Some(account_id), provider, tokens, how, revoking.take())
     }))
 }
 
@@ -1849,8 +1953,10 @@ fn to_revoke(
 /// process ends first, nothing is revoked: there is no retry queue.
 /// `revoking`: the count the caller started before it checked whether the
 /// grant is shared (#2437), held until the thread ends; `None` starts one.
-fn revoke_later(
-    account_id: i64,
+/// `account_id`, for the log only: `None` for a sign-in no account kept
+/// (#2414).
+pub(crate) fn revoke_later(
+    account_id: Option<i64>,
     provider: mailcrane_core::oauth::OAuthProvider,
     tokens: Vec<Secret>,
     how: &Revocation,
@@ -1882,7 +1988,7 @@ fn revoke_later(
 
 /// [`revoke_later`]'s work, on the calling thread.
 fn revoke_now(
-    account_id: i64,
+    account_id: Option<i64>,
     provider: &mailcrane_core::oauth::OAuthProvider,
     token: &Secret,
     roots: &[Vec<u8>],
