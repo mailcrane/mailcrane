@@ -138,16 +138,26 @@ function Test-HeavyKillExit($ExitCode) {
     return ($n -lt 0 -or $n -eq 137 -or $n -eq 143)
 }
 
-# Available memory in MB now, or $null when unknown (a 0 is unknown too, #1636).
+# Available memory in MB now, or $null when unknown (a 0 is unknown too, #1636). Read as the gate's Get-FreeMB does:
+# the perf counter, 3 tries 500 ms apart (a 0 is retried), then the OS's free memory when no try gave a reading, so
+# under memory pressure, when WMI is slow, the end reading is still there (review, #1589).
 function Read-HeavyFreeMB {
-    try {
-        if ($env:MAILCRANE_HEAVY_FREE_MB_FILE) {
-            $mb = [int](Get-Content -Raw $env:MAILCRANE_HEAVY_FREE_MB_FILE).Trim()
-        } else {
-            $perf = Get-CimInstance Win32_PerfFormattedData_PerfOS_Memory -ErrorAction Stop
-            $mb = [int]$perf.AvailableMBytes
-        }
+    if ($env:MAILCRANE_HEAVY_FREE_MB_FILE) {
+        $mb = 0
+        try { $mb = [int](Get-Content -Raw $env:MAILCRANE_HEAVY_FREE_MB_FILE).Trim() } catch {}
         if ($mb -gt 0) { return $mb }
+        return $null
+    }
+    for ($try = 1; $try -le 3; $try++) {
+        try {
+            $perf = Get-CimInstance Win32_PerfFormattedData_PerfOS_Memory -ErrorAction Stop
+            if ($perf -and [int]$perf.AvailableMBytes -gt 0) { return [int]$perf.AvailableMBytes }
+        } catch {}
+        if ($try -lt 3) { Start-Sleep -Milliseconds 500 }
+    }
+    try {
+        $os = Get-CimInstance Win32_OperatingSystem -ErrorAction Stop
+        if ($os -and [int]($os.FreePhysicalMemory / 1024) -gt 0) { return [int]($os.FreePhysicalMemory / 1024) }
     } catch {}
     return $null
 }
@@ -214,7 +224,9 @@ function Test-HeavyJobRecordLogged([string] $RecordPath, [long] $StartTicks) {
 # row was written for the run yet.
 function Add-HeavyLogRowForRecord([string] $RecordPath, [string[]] $Accept, [string] $LockName) {
     # Read before the log's mutex is taken (a slow reading never holds up other writers), and only for a kill.
-    $freeEnd = if ($Accept -contains 'killed') { Read-HeavyFreeMB } else { $null }
+    # Only on the watchdog's own path: -Release can log a killed run hours after it died, and that reading would be
+    # the memory at that later moment, not the run's end.
+    $freeEnd = if ($Accept.Count -eq 1 -and $Accept[0] -eq 'killed') { Read-HeavyFreeMB } else { $null }
     try {
         Use-HeavyLogLock $LockName {
             $r = Get-Content -Raw -LiteralPath $RecordPath -ErrorAction Stop | ConvertFrom-Json
@@ -228,7 +240,9 @@ function Add-HeavyLogRowForRecord([string] $RecordPath, [string[]] $Accept, [str
             $class = if ($r.class) { "$($r.class)" } else { Get-HeavyCommandClass @("$($r.command)" -split ' ') }
             Add-HeavyLogRow ([DateTime]::new($since, [DateTimeKind]::Utc)) "$($r.seat)" $class $wait $ran $null $null $null $null "$($r.exit)" $LockName
             # The watchdog's 'killed' is a kill (#1589); -Cancel and -Release are the user's own stops.
-            if ("$($r.exit)" -eq 'killed') {
+            # Only a run that held a slot: the watchdog starts before the slot, and a run killed while it waited
+            # (a fleet restart) never ran, so it is not a run lost to low memory.
+            if ("$($r.exit)" -eq 'killed' -and $r.heldTicks) {
                 Add-HeavyKillRow ([DateTime]::new($since, [DateTimeKind]::Utc)) "$($r.seat)" $class $null $ran $r.freeMb $freeEnd
             }
             Set-HeavyJobRecordLogged $RecordPath ([long]$r.pidStart)

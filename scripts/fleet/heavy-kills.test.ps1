@@ -16,6 +16,7 @@ $ErrorActionPreference = 'Stop'
 $here = Split-Path -Parent $MyInvocation.MyCommand.Path
 $heavy = Join-Path $here 'heavy.ps1'
 . (Join-Path $here 'heavy-jobs.ps1')
+. (Join-Path $here 'heavy-log.ps1')
 $dir = Join-Path ([IO.Path]::GetTempPath()) "heavy-kills-test-$PID"
 New-Item -ItemType Directory -Force $dir | Out-Null
 $failed = 0
@@ -139,6 +140,70 @@ try {
     if ($lines.Count -ge 2) {
         Check ($lines[1] -match "^$timeRe,kills-seat,other,,\d+(\.\d)?,65536,777$") "the row has an empty exit and both readings (got '$($lines[1])')"
     }
+
+    # A run killed while it still waits for a slot never ran: no kill row (review, #1589). A holder takes the slot,
+    # a second run waits behind it and is killed; only when the holder is killed too does a row appear (its own).
+    Reset-Kills
+    '65536' | Set-Content -LiteralPath $free
+    $holder = New-HeavyProcess $sleeper
+    $null = $holder.StandardOutput.ReadToEndAsync()
+    $null = $holder.StandardError.ReadToEndAsync()
+    $until = (Get-Date).AddSeconds(60)
+    $held = $null
+    while (-not $held -and (Get-Date) -lt $until) {
+        $held = @(Get-HeavyJobRecords $env:MAILCRANE_HEAVY_LOCK_FILE | Where-Object { $null -eq $_.endedTicks -and $_.heldTicks }) | Select-Object -First 1
+        if (-not $held) { Start-Sleep -Milliseconds 200 }
+    }
+    $waiter = New-HeavyProcess $sleeper
+    $null = $waiter.StandardOutput.ReadToEndAsync()
+    $null = $waiter.StandardError.ReadToEndAsync()
+    $wrec = $null
+    $until = (Get-Date).AddSeconds(60)
+    while (-not $wrec -and (Get-Date) -lt $until) {
+        $wrec = @(Get-HeavyJobRecords $env:MAILCRANE_HEAVY_LOCK_FILE | Where-Object { $null -eq $_.endedTicks -and -not $_.heldTicks -and $_.pid -ne $held.pid }) | Select-Object -First 1
+        if (-not $wrec) { Start-Sleep -Milliseconds 200 }
+    }
+    Check ([bool]$held -and [bool]$wrec) 'a holder and a waiting run both have job records'
+    if ($wrec) { Stop-Process -Id ([int]$wrec.pid) -Force -ErrorAction SilentlyContinue }
+    $waiter.WaitForExit(60000) | Out-Null
+    Start-Sleep -Seconds 4
+    Check (@(Get-Lines $csv).Count -eq 0) "a run killed while it waits for a slot writes no kill row (got $(@(Get-Lines $csv).Count) lines)"
+    if ($held) { Stop-Process -Id ([int]$held.pid) -Force -ErrorAction SilentlyContinue }
+    $holder.WaitForExit(60000) | Out-Null
+    $until = (Get-Date).AddSeconds(30)
+    while (@(Get-Lines $csv).Count -lt 2 -and (Get-Date) -lt $until) { Start-Sleep -Milliseconds 200 }
+    Check (@(Get-Lines $csv).Count -eq 2) "the holder killed after it gets exactly one row (got $(@(Get-Lines $csv).Count - 1))"
+
+    # The end reading is taken as the gate takes it: 3 tries of the perf counter, then the OS's free memory (review, #1589).
+    $savedFile = $env:MAILCRANE_HEAVY_FREE_MB_FILE
+    Remove-Item Env:\MAILCRANE_HEAVY_FREE_MB_FILE
+    $script:perfCalls = 0
+    function global:Get-CimInstance {
+        [CmdletBinding()] param([Parameter(Position = 0)] [string] $ClassName)
+        if ($ClassName -like '*PerfOS_Memory') {
+            $script:perfCalls++
+            if ($script:perfFails -ge $script:perfCalls) { return [pscustomobject]@{ AvailableMBytes = 0 } }
+            return [pscustomobject]@{ AvailableMBytes = 1234 }
+        }
+        return [pscustomobject]@{ FreePhysicalMemory = 2048000 }
+    }
+    try {
+        $script:perfFails = 2; $script:perfCalls = 0
+        Check ((Read-HeavyFreeMB) -eq 1234 -and $script:perfCalls -eq 3) "a perf counter that reads 0 twice is retried (calls $($script:perfCalls))"
+        $script:perfFails = 9; $script:perfCalls = 0
+        Check ((Read-HeavyFreeMB) -eq 2000) 'a perf counter that never reads falls back to the OS free memory (2048000 KB is 2000 MB)'
+    } finally {
+        Remove-Item Function:\global:Get-CimInstance -ErrorAction SilentlyContinue
+        $env:MAILCRANE_HEAVY_FREE_MB_FILE = $savedFile
+    }
+
+    # -Release logs a killed run with an empty end reading: the memory then isn't the run's end.
+    Reset-Kills
+    $rec = Join-Path $dir 'release-record.json'
+    Set-Content -LiteralPath $rec -Encoding utf8 -Value (([pscustomobject]@{ pid = 2147480002; pidStart = 99; seat = 'kills-seat'; command = 'cargo test'; class = 'cargo-test'; sinceTicks = 637000000000000000; heldTicks = 637000000010000000; endedTicks = 637000000020000000; exit = 'killed'; freeMb = 4000 }) | ConvertTo-Json -Compress)
+    Add-HeavyLogRowForRecord $rec @('released', 'killed', 'stopped') $env:MAILCRANE_HEAVY_MUTEX
+    $lines = Get-Lines $csv
+    Check ($lines.Count -eq 2 -and $lines[1] -match ',cargo-test,,1,4000,$') "a killed run logged by -Release has an empty free_mb_end (got '$($lines -join ' | ')')"
 
     # Rotation: a file at the maximum moves to .1.csv; a maximum that is not a number means 1 MB.
     Reset-Kills
