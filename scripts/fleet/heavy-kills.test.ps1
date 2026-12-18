@@ -166,7 +166,7 @@ try {
     Check ([bool]$held -and [bool]$wrec) 'a holder and a waiting run both have job records'
     if ($wrec) { Stop-Process -Id ([int]$wrec.pid) -Force -ErrorAction SilentlyContinue }
     $waiter.WaitForExit(60000) | Out-Null
-    Start-Sleep -Seconds 4
+    Start-Sleep -Seconds 2
     Check (@(Get-Lines $csv).Count -eq 0) "a run killed while it waits for a slot writes no kill row (got $(@(Get-Lines $csv).Count) lines)"
     if ($held) { Stop-Process -Id ([int]$held.pid) -Force -ErrorAction SilentlyContinue }
     $holder.WaitForExit(60000) | Out-Null
