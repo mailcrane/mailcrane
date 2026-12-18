@@ -24,6 +24,12 @@ impl Rgba {
 
     pub(super) const WHITE: Self = Self::opaque(255, 255, 255);
     pub(super) const BLACK: Self = Self::opaque(0, 0, 0);
+    /// LinkText, Chromium's light default (#2408): an unvisited link.
+    pub(super) const LINK_TEXT: Self = Self::opaque(0, 0, 0xee);
+    /// VisitedText, Chromium's light default (#2408): a visited link.
+    pub(super) const VISITED_TEXT: Self = Self::opaque(0x55, 0x1a, 0x8b);
+    /// ActiveText, Chromium's light default (#2408): a link being pressed.
+    pub(super) const ACTIVE_TEXT: Self = Self::opaque(0xff, 0, 0);
 
     /// Practically not drawn.
     pub(super) fn is_transparent(self) -> bool {
@@ -42,6 +48,10 @@ impl Rgba {
 pub(super) enum Paint {
     /// A colour this can compute.
     Known(Rgba),
+    /// One of two it can compute, by the link state of the text it is
+    /// drawn for: unvisited, then visited (#2407: `-webkit-link`, which
+    /// Chromium draws as VisitedText inside a visited link).
+    Either(Rgba, Rgba),
     /// `currentcolor` (CSS Color 4 §6.4): the element's own text colour.
     Current,
     /// A valid colour this can't compute: a system colour from the
@@ -77,7 +87,7 @@ impl Relative {
             Paint::Current => current,
             Paint::FromCurrent(r) => r.resolve(current)?,
             Paint::Known(c) => *c,
-            Paint::Unpinned(_) | Paint::Unreadable => return None,
+            Paint::Either(..) | Paint::Unpinned(_) | Paint::Unreadable => return None,
         };
         compute(
             self.rgb,
@@ -138,8 +148,35 @@ fn parse_at(value: &str, depth: usize) -> Option<Paint> {
     if let Some(c) = named(&v) {
         return Some(Paint::Known(c));
     }
-    system(&v)
+    system(&v).or_else(|| webkit(&v))
 }
+
+/// One of Chromium's own colour keywords (#2407), which the sanitiser
+/// keeps on `color` and `background-color` and the WebView draws: the
+/// author-visible colour ones of its `css_value_keywords`, read as Chromium's
+/// `TextLinkColors::ColorFromCSSValue` gives them. `-webkit-link` is the link
+/// colour of the text's link state, `-webkit-activelink` ActiveText,
+/// `-webkit-text` the page's text colour (CanvasText) and
+/// `-webkit-focus-ring-color` the platform's, so a palette colour. Any other
+/// prefixed word is no colour.
+fn webkit(v: &str) -> Option<Paint> {
+    let (_, alias) = WEBKIT.iter().find(|(name, _)| *name == v)?;
+    match alias {
+        Some("linktext") => Some(Paint::Either(Rgba::LINK_TEXT, Rgba::VISITED_TEXT)),
+        Some(alias) => system(alias),
+        None => Some(Paint::Unpinned(v.to_owned())),
+    }
+}
+
+/// Chromium's colour keywords, lower-case, each with the system colour it
+/// draws as (`linktext` meaning LinkText or VisitedText by link state), or
+/// `None` for one from the platform's palette.
+const WEBKIT: &[(&str, Option<&str>)] = &[
+    ("-webkit-activelink", Some("activetext")),
+    ("-webkit-focus-ring-color", None),
+    ("-webkit-link", Some("linktext")),
+    ("-webkit-text", Some("canvastext")),
+];
 
 fn named(v: &str) -> Option<Rgba> {
     NAMED
@@ -153,7 +190,11 @@ fn named(v: &str) -> Option<Rgba> {
 /// page's own pair is read as the defaults the visibility check assumes:
 /// Canvas and Field are its white background, CanvasText and FieldText its
 /// black text. In dark mode both sides swap together, so text in one on the
-/// other is hidden either way. Every other one is the WebView's palette:
+/// other is hidden either way. LinkText, VisitedText and ActiveText are
+/// Chromium's light defaults, the colours link text is drawn in (#2408): no
+/// page the app shows sets `color-scheme`, so the WebView draws them light.
+/// If it ever darkens pages, LinkText becomes #9E9EFF and these must change.
+/// Every other one is the WebView's palette:
 /// [`Paint::Unpinned`], named by its §6.2 colour so aliases compare equal.
 fn system(v: &str) -> Option<Paint> {
     if !SYSTEM.contains(&v) {
@@ -172,6 +213,11 @@ fn system(v: &str) -> Option<Paint> {
     Some(match v {
         "canvas" | "field" => Paint::Known(Rgba::WHITE),
         "canvastext" | "fieldtext" => Paint::Known(Rgba::BLACK),
+        // The link colours the check draws link text in (#2408), so a
+        // background in one compares by numbers.
+        "linktext" => Paint::Known(Rgba::LINK_TEXT),
+        "visitedtext" => Paint::Known(Rgba::VISITED_TEXT),
+        "activetext" => Paint::Known(Rgba::ACTIVE_TEXT),
         _ => Paint::Unpinned(v.to_owned()),
     })
 }
@@ -427,7 +473,11 @@ fn relative_paint(rest: &str, rgb: bool, depth: usize) -> Option<Paint> {
     if a.len() == 3 {
         a.push(Arg::Ident("alpha".into()));
     }
-    let system = SYSTEM.contains(&trim_css(origin_text));
+    // A palette colour is opaque, Chromium's included (#2407).
+    let system = SYSTEM.contains(&trim_css(origin_text))
+        || WEBKIT
+            .iter()
+            .any(|(name, _)| *name == trim_css(origin_text));
     // It reads the origin's channels (`r g b` or `h s l`), in any place;
     // `alpha` alone is the origin's alpha.
     let reads_channels = a
@@ -452,6 +502,16 @@ fn relative_paint(rest: &str, rgb: bool, depth: usize) -> Option<Paint> {
     let text = relative_text(rgb, &origin, origin_text, &a, origin_alpha, computed.a);
     Some(match origin {
         Paint::Known(_) => Paint::Known(computed),
+        // Computed in each link state.
+        Paint::Either(x, y) => {
+            let x = compute(rgb, a.clone(), origin_numbers(x, rgb))?;
+            let y = compute(rgb, a, origin_numbers(y, rgb))?;
+            if x == y {
+                Paint::Known(x)
+            } else {
+                Paint::Either(x, y)
+            }
+        }
         _ if literal_alpha && computed.is_transparent() => Paint::Known(Rgba {
             a: 0.0,
             ..Rgba::BLACK
@@ -1095,6 +1155,95 @@ mod tests {
             None,
             "U+00A0 isn't CSS whitespace"
         );
+    }
+
+    /// #2408: the link colours are Chromium's light defaults, which the
+    /// visibility check draws link text in: LinkText #0000EE, VisitedText
+    /// #551A8B, ActiveText #FF0000. Written by hand from its UA palette.
+    #[test]
+    fn link_colours_are_the_webviews_defaults() {
+        for (v, rgb) in [
+            ("linktext", [0, 0, 0xee]),
+            (" LinkText ", [0, 0, 0xee]),
+            ("visitedtext", [0x55, 0x1a, 0x8b]),
+            ("VisitedText", [0x55, 0x1a, 0x8b]),
+            ("activetext", [0xff, 0, 0]),
+        ] {
+            assert_eq!(
+                parse_colour(v),
+                Some(Paint::Known(Rgba::opaque(rgb[0], rgb[1], rgb[2]))),
+                "{v}"
+            );
+        }
+        for name in ["linktext", "visitedtext", "activetext"] {
+            assert!(SYSTEM.contains(&name), "{name} stays a system colour");
+        }
+        // A relative colour from one is computed.
+        assert_eq!(
+            parse_colour("rgb(from linktext r g b)"),
+            Some(Paint::Known(Rgba::LINK_TEXT))
+        );
+    }
+
+    /// #2407: Chromium's author-visible colour keywords (its
+    /// `css_value_keywords`), each read as the colour it draws.
+    #[test]
+    fn webkit_colour_keywords_are_chromiums() {
+        for name in WEBKIT.iter().map(|(name, _)| *name) {
+            assert!(name.starts_with("-webkit-"), "{name}");
+            assert_eq!(name, name.to_ascii_lowercase(), "{name}");
+            assert!(!SYSTEM.contains(&name) && named(name).is_none(), "{name}");
+        }
+        // The link colour of the text's link state, as the link's own.
+        let link = Some(Paint::Either(Rgba::LINK_TEXT, Rgba::VISITED_TEXT));
+        for (v, want) in [
+            ("-webkit-link", link.clone()),
+            (" -WebKit-Link ", link.clone()),
+            ("-webkit-activelink", parse_colour("activetext")),
+            ("-webkit-text", Some(Paint::Known(Rgba::BLACK))),
+            (
+                "-webkit-focus-ring-color",
+                Some(Paint::Unpinned("-webkit-focus-ring-color".into())),
+            ),
+            ("rgb(from -webkit-link r g b)", link.clone()),
+            (
+                "rgb(from -webkit-link 255 255 255 / r)",
+                Some(Paint::Either(
+                    Rgba {
+                        a: 0.0,
+                        ..Rgba::WHITE
+                    },
+                    Rgba {
+                        a: 1.0,
+                        ..Rgba::WHITE
+                    },
+                )),
+            ),
+            (
+                "rgb(from -webkit-link 1 2 3)",
+                Some(Paint::Known(Rgba::opaque(1, 2, 3))),
+            ),
+            (
+                "rgb(from -webkit-text r g b)",
+                Some(Paint::Known(Rgba::BLACK)),
+            ),
+            (
+                "rgb(from -webkit-focus-ring-color r g b / 1)",
+                Some(Paint::Unpinned("-webkit-focus-ring-color".into())),
+            ),
+            ("-webkit-foo", None),
+            ("-webkit-", None),
+            ("-moz-default-color", None),
+            ("-ms-link", None),
+            ("-o-link", None),
+            ("-internal-quirk-inherit", None),
+            ("\u{a0}-webkit-link", None),
+        ] {
+            assert_eq!(parse_colour(v), want, "{v:?}");
+        }
+        // HTML attributes don't read them: a legacy colour is digits.
+        assert_ne!(parse_legacy_colour("-webkit-link"), Some(Rgba::LINK_TEXT));
+        assert_ne!(parse_legacy_colour("-webkit-text"), Some(Rgba::BLACK));
     }
 
     /// #2401: `none` is 0 in the modern layout only (CSS Color 4 §4.4); the

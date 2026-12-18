@@ -914,6 +914,14 @@ struct Frame {
     /// Its own text colour, when it sets one (never [`Paint::Current`]: on
     /// `color` that inherits, so it is `None`).
     color: Option<Paint>,
+    /// `<a href>`, which the WebView's UA rule `a:-webkit-any-link { color:
+    /// -webkit-link }` draws in the link colour (#2408): with no own colour,
+    /// that colour, not the inherited one.
+    link: bool,
+    /// Its last `color` declaration was `inherit`, `unset` or
+    /// `currentcolor`: the parent's colour, even on a link (#2408), where
+    /// `revert` is the UA rule's link colour.
+    color_from_parent: bool,
     /// Its own background colour; [`Paint::Current`] is its text colour,
     /// and [`Paint::FromCurrent`] is computed from it, in
     /// [`Visibility::look`].
@@ -972,6 +980,9 @@ impl Frame {
     fn new(name: &str, attrs: &[(&str, String)], parent: Option<&Frame>) -> Self {
         let mut frame = Self {
             name: name.to_owned(),
+            // `:any-link` is an `a` with an `href`, whatever its value; the
+            // sanitiser keeps only the ones it allows (#2408).
+            link: name == "a" && attrs.iter().any(|(n, _)| n.eq_ignore_ascii_case("href")),
             ..Self::default()
         };
         for (attr, value) in attrs {
@@ -1105,9 +1116,15 @@ impl Frame {
             // the parent's own value as it is computed, `currentcolor` still
             // a keyword (CSS Color 4 §6.4; review round 1), so it is this
             // frame's own text colour.
+            // On a link (#2408), `inherit`, `unset` and `currentcolor` take
+            // the parent's colour; `revert` and `revert-layer` roll back to
+            // the UA rule, the link colour (CSS Cascade 4 §7.3).
             "color" => match (css_wide(value), parse_colour(value)) {
                 (Some(true), _) => self.color = Some(Paint::Known(Rgba::BLACK)),
-                (Some(false), _) | (None, Some(Paint::Current)) => self.color = None,
+                (Some(false), _) | (None, Some(Paint::Current)) => {
+                    self.color = None;
+                    self.color_from_parent = !matches!(value, "revert" | "revert-layer");
+                }
                 (None, Some(c)) => self.color = Some(c),
                 (None, None) => {}
             },
@@ -1334,10 +1351,14 @@ impl Frame {
 
 /// A colour as [`Visibility::look`] resolves it (#2401): numbers, one
 /// from the WebView's palette, known only by its text, or one nested too
-/// deep to read, which may hide the text (review round 1).
+/// deep to read, which may hide the text (review round 1), or the link
+/// colour, one of two (#2408).
 #[derive(Clone)]
 enum Seen<'a> {
     Rgba(Rgba),
+    /// One of two colours, as a link is drawn unvisited or visited
+    /// (#2408), which the sender can't know: either may be the one drawn.
+    Either(Rgba, Rgba),
     Unpinned(Cow<'a, str>),
     Unreadable,
 }
@@ -1347,10 +1368,15 @@ impl<'a> Seen<'a> {
     fn of(paint: &'a Paint, current: &Seen<'a>) -> Self {
         match paint {
             Paint::Known(c) => Seen::Rgba(*c),
+            Paint::Either(a, b) => Seen::Either(*a, *b),
             Paint::Unpinned(c) => Seen::Unpinned(Cow::Borrowed(c)),
             Paint::Current => current.clone(),
             Paint::FromCurrent(r) => match current {
                 Seen::Rgba(c) => r.resolve(*c).map_or(Seen::Unreadable, Seen::Rgba),
+                Seen::Either(a, b) => match (r.resolve(*a), r.resolve(*b)) {
+                    (Some(a), Some(b)) => Seen::Either(a, b),
+                    _ => Seen::Unreadable,
+                },
                 // From a palette colour: read again with it in place of
                 // `currentcolor`, so numbers that ignore it are computed
                 // (self-review: `rgb(from currentcolor 255 255 255)`).
@@ -1367,6 +1393,48 @@ impl<'a> Seen<'a> {
             },
             Paint::Unreadable => Seen::Unreadable,
         }
+    }
+
+    /// The link colour (#2408): LinkText or VisitedText.
+    const LINK: Self = Seen::Either(Rgba::LINK_TEXT, Rgba::VISITED_TEXT);
+
+    /// The colours it may be drawn in, as two, one per link state (the
+    /// same twice for one colour); `None` for one known only by its text or
+    /// not read.
+    fn states(&self) -> Option<[Rgba; 2]> {
+        match self {
+            Seen::Rgba(c) => Some([*c, *c]),
+            Seen::Either(a, b) => Some([*a, *b]),
+            Seen::Unpinned(_) | Seen::Unreadable => None,
+        }
+    }
+}
+
+/// The background seen where `drawn` is painted over `under`, in each link
+/// state: where it is transparent the one under it shows (#2408
+/// self-review), so a background transparent in one state only is the
+/// earlier one there and its own in the other.
+fn over<'a>(drawn: Seen<'a>, under: Seen<'a>) -> Seen<'a> {
+    let Some(d) = drawn.states() else {
+        return drawn;
+    };
+    match d.map(|c| c.is_transparent()) {
+        [true, true] => under,
+        [false, false] => drawn,
+        _ => match under.states() {
+            Some(u) => {
+                let [a, b] = [0, 1].map(|i| if d[i].is_transparent() { u[i] } else { d[i] });
+                if a == b {
+                    Seen::Rgba(a)
+                } else {
+                    Seen::Either(a, b)
+                }
+            }
+            // A palette colour in one state and a number in the other:
+            // this can't say both, so it is read as one that may hide the
+            // text.
+            None => Seen::Unreadable,
+        },
     }
 }
 
@@ -1573,27 +1641,32 @@ impl Visibility {
         // (review round 1).
         let mut color = Seen::Rgba(Rgba::BLACK);
         let mut background = Seen::Rgba(Rgba::WHITE);
+        // A link with no colour of its own is drawn in the link colour,
+        // not the inherited one (#2408): the UA rule is on the `a`.
         for f in &self.stack {
             if let Some(paint) = &f.color {
                 color = Seen::of(paint, &color);
+            } else if f.link && !f.color_from_parent {
+                color = Seen::LINK;
             }
             let Some(paint) = &f.background else {
                 continue;
             };
-            let drawn = Seen::of(paint, &color);
-            if !matches!(drawn, Seen::Rgba(c) if c.is_transparent()) {
-                background = drawn;
-            }
+            background = over(Seen::of(paint, &color), background);
         }
         // A colour from the WebView's palette is compared only with the same
         // one; with any other, this can't tell, so the text is seen, as
-        // before #2401. One nested too deep to read may hide it.
+        // before #2401. One nested too deep to read may hide it. A link
+        // colour hides the text when either state does (#2408): text and
+        // background in the same state, as one link is in one.
         let colour_hides = match (&color, &background) {
             (Seen::Unreadable, _) | (_, Seen::Unreadable) => true,
-            (Seen::Rgba(c), _) if c.is_transparent() => true,
-            (Seen::Rgba(c), Seen::Rgba(b)) => c.looks_like(*b),
             (Seen::Unpinned(c), Seen::Unpinned(b)) => c == b,
-            _ => false,
+            (c, b) => match (c.states(), b.states()) {
+                (Some(c), _) if c.iter().any(|c| c.is_transparent()) => true,
+                (Some(c), Some(b)) => c.iter().zip(b).any(|(c, b)| c.looks_like(b)),
+                _ => false,
+            },
         };
         let nearest = |get: fn(&Frame) -> Option<Len>| self.stack.iter().rev().find_map(get);
         let letter = nearest(|f| f.letter_spacing);
@@ -2645,6 +2718,244 @@ mod tests {
         assert!(wrong.is_empty(), "{wrong:#?}");
     }
 
+    /// #2408: text in `<a href>` is drawn in the link colour by the
+    /// WebView's UA rule `a:-webkit-any-link { color: -webkit-link }`:
+    /// LinkText #0000EE, or VisitedText #551A8B once visited. The rule is on
+    /// the `a` itself, so it beats an inherited colour and loses to the
+    /// link's own `color` or a child's. `inherit`, `unset` and
+    /// `currentcolor` on the link take its parent's colour; `revert` goes
+    /// back to the UA rule. Every expected result is written by hand from
+    /// those rules (CSS Cascade 4 §6, §7.3; CSS Color 4 §6.2, §6.4).
+    #[test]
+    fn link_text_is_drawn_in_the_link_colour() {
+        type Html<'a> = &'a [(&'a str, &'a [(&'a str, &'a str)])];
+        let seen = |html: Html| {
+            let mut v = Visibility::default();
+            for (name, attrs) in html {
+                let attrs: Vec<(&str, String)> =
+                    attrs.iter().map(|(n, v)| (*n, (*v).to_owned())).collect();
+                v.open(name, &attrs);
+            }
+            let mut out = String::new();
+            v.push_visible("x", &mut out);
+            out
+        };
+        const HREF: (&str, &str) = ("href", "https://example.com/");
+        let link: &[(&str, &str)] = &[HREF];
+        let hidden: [Html; 17] = [
+            &[
+                ("a", link),
+                ("span", &[("style", "background-color:#0000ee")]),
+            ],
+            &[
+                ("a", link),
+                ("span", &[("style", "background-color:LinkText")]),
+            ],
+            &[
+                ("a", link),
+                ("span", &[("style", "background-color:#551a8b")]),
+            ],
+            &[
+                ("a", link),
+                ("span", &[("style", "background-color:visitedtext")]),
+            ],
+            // Near enough to read as the same colour.
+            &[
+                ("a", link),
+                ("span", &[("style", "background-color:#0000f0")]),
+            ],
+            &[("a", &[HREF, ("style", "background-color:#0000ee")])],
+            // Its own `background:currentcolor` is the link colour.
+            &[("a", &[HREF, ("style", "background:currentcolor")])],
+            &[("a", &[HREF, ("style", "background-color:currentcolor")])],
+            // A child inherits the link colour.
+            &[
+                ("a", link),
+                (
+                    "span",
+                    &[("style", "color:currentcolor;background-color:#0000ee")],
+                ),
+            ],
+            &[
+                ("a", link),
+                (
+                    "span",
+                    &[("style", "color:inherit;background-color:#0000ee")],
+                ),
+            ],
+            // Revert on the child rolls back to no rule of its own: inherits.
+            &[
+                ("a", link),
+                (
+                    "span",
+                    &[("style", "color:revert;background-color:#0000ee")],
+                ),
+            ],
+            // An invalid `color` is dropped: the link colour stays.
+            &[
+                ("a", &[HREF, ("style", "color:bluish")]),
+                ("span", &[("style", "background-color:#0000ee")]),
+            ],
+            // The UA rule on the `a` beats the colour it inherits.
+            &[
+                ("font", &[("color", "#fff")]),
+                ("a", link),
+                ("span", &[("style", "background-color:#0000ee")]),
+            ],
+            // `revert` on the link is the UA rule again.
+            &[
+                ("a", &[HREF, ("style", "color:#fff;color:revert")]),
+                ("span", &[("style", "background-color:#0000ee")]),
+            ],
+            // `inherit` and `unset` on the link: the parent's white, on white.
+            &[
+                ("div", &[("style", "color:#fff")]),
+                ("a", &[HREF, ("style", "color:inherit")]),
+            ],
+            &[
+                ("div", &[("style", "color:#fff")]),
+                ("a", &[HREF, ("style", "color:unset")]),
+            ],
+            // The inner of two links decides.
+            &[
+                ("a", &[HREF, ("style", "color:#fff")]),
+                ("a", link),
+                ("span", &[("style", "background-color:#0000ee")]),
+            ],
+        ];
+        let shown: [Html; 12] = [
+            &[("a", link)],
+            &[("a", link), ("span", &[("style", "background-color:#fff")])],
+            // Its own white on blue.
+            &[
+                ("a", &[HREF, ("style", "color:#fff")]),
+                ("span", &[("style", "background-color:#0000ee")]),
+            ],
+            // No `href`: not a link, black on blue.
+            &[
+                ("a", &[]),
+                ("span", &[("style", "background-color:#0000ee")]),
+            ],
+            &[
+                ("a", &[("name", "top")]),
+                ("span", &[("style", "background-color:#0000ee")]),
+            ],
+            // A child's own colour.
+            &[
+                ("a", link),
+                ("span", &[("style", "color:#fff;background-color:#0000ee")]),
+            ],
+            &[
+                ("a", link),
+                ("font", &[("color", "#fff")]),
+                ("span", &[("style", "background-color:#0000ee")]),
+            ],
+            // An ancestor's white doesn't reach the link: blue on white.
+            &[("div", &[("style", "color:#fff")]), ("a", link)],
+            &[("font", &[("color", "#fff")]), ("a", link)],
+            &[
+                ("div", &[("style", "color:#fff")]),
+                ("a", &[HREF, ("style", "color:revert")]),
+            ],
+            &[
+                ("div", &[("style", "color:#fff")]),
+                ("a", &[HREF, ("style", "color:revert-layer")]),
+            ],
+            // `initial` is CanvasText, black, on the white page.
+            &[
+                ("div", &[("style", "color:#fff")]),
+                ("a", &[HREF, ("style", "color:initial")]),
+            ],
+        ];
+        let mut wrong = Vec::new();
+        for html in hidden {
+            if !seen(html).is_empty() {
+                wrong.push(format!("shown: {html:?}"));
+            }
+        }
+        for html in shown {
+            if seen(html) != "x" {
+                wrong.push(format!("hidden: {html:?}"));
+            }
+        }
+        // `<font color>` inside the link, on the link colour.
+        if !seen(&[
+            ("div", &[("style", "background-color:#0000ee")]),
+            ("a", link),
+            ("font", &[("color", "#0000ee")]),
+        ])
+        .is_empty()
+        {
+            wrong.push("shown: font in a link on blue".into());
+        }
+        assert!(wrong.is_empty(), "{wrong:#?}");
+    }
+
+    /// #2407: Chromium's own colour keywords, which the sanitiser keeps on
+    /// `color` and `background-color`, are read as the WebView draws them:
+    /// `-webkit-link` as LinkText, `-webkit-activelink` as ActiveText,
+    /// `-webkit-text` as CanvasText, `-webkit-focus-ring-color` as a palette
+    /// colour. Any other prefixed word is no colour, so the earlier stays.
+    #[test]
+    fn webkit_colour_keywords_hide_text_as_the_webview_draws_them() {
+        let mut wrong = Vec::new();
+        for style in [
+            "background-color:#0000ee;color:#fff;color:-webkit-link",
+            "color:-webkit-link;background-color:linktext",
+            "color:-webkit-activelink;background-color:#f00",
+            "color:-webkit-text;background-color:#000",
+            "color:-webkit-focus-ring-color;background-color:-webkit-focus-ring-color",
+            "background-color:#0000EE;COLOR:-WebKit-Link",
+            "color:-webkit-link;background-color:rgb(from -webkit-link r g b)",
+            "color:#fff;color:-webkit-foo",
+            "color:#fff;color:-moz-default-color",
+            "color:#fff;color:-internal-quirk-inherit",
+        ] {
+            if !visible(&[("span", style)], "x").is_empty() {
+                wrong.push(format!("shown: {style}"));
+            }
+        }
+        for style in [
+            "color:-webkit-link;background-color:#fff",
+            "color:-webkit-focus-ring-color",
+            "color:-moz-default-color",
+            "background-color:#000;color:#fff;color:-webkit-text-x",
+        ] {
+            if visible(&[("span", style)], "x") != "x" {
+                wrong.push(format!("hidden: {style}"));
+            }
+        }
+        assert!(wrong.is_empty(), "{wrong:#?}");
+    }
+
+    /// #2408 self-review: a link's background transparent in one link state
+    /// only shows the one behind it in that state, and is drawn in the other.
+    #[test]
+    fn a_link_background_transparent_in_one_state_shows_what_is_behind() {
+        let seen = |bg: &str, own: &str| {
+            let mut v = Visibility::default();
+            v.open("div", &[("style", format!("background-color:{bg}"))]);
+            v.open(
+                "a",
+                &[
+                    ("href", "https://example.com/".to_owned()),
+                    ("style", format!("background-color:{own}")),
+                ],
+            );
+            let mut out = String::new();
+            v.push_visible("x", &mut out);
+            out
+        };
+        // Unvisited: red 0 is alpha 0, so the blue behind shows, blue on
+        // blue. Visited: alpha 1, purple on white.
+        assert_eq!(
+            seen("#0000ee", "rgb(from currentcolor 255 255 255 / r)"),
+            ""
+        );
+        // Unvisited: transparent, blue on white. Visited: purple on blue.
+        assert_eq!(seen("#fff", "rgb(from currentcolor 0 0 238 / r)"), "x");
+    }
+
     /// #1123: text pushed past reach right or down by anything that moves it, not only a left
     /// margin, at the declaring element's own font and the largest plausible viewport.
     #[test]
@@ -3046,6 +3357,11 @@ mod tests {
                 "p",
                 "border-left:20000px solid;border-left:0 solid currentcolor",
             )][..],
+            // #2407: Chromium's colour keywords are colours too.
+            &[(
+                "p",
+                "border-left:20000px solid;border-left:0 solid -webkit-link",
+            )],
             // No style that draws, so no width.
             &[("p", "border-left:20000px currentcolor")][..],
             &[("p", "border-left:20000px none currentcolor")],
