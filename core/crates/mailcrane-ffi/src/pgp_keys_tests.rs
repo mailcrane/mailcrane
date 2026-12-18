@@ -509,6 +509,21 @@ fn a_release_build_takes_a_real_domain_key() {
 }
 
 #[test]
+fn a_key_too_costly_to_unlock_is_refused_as_such_and_not_stored() {
+    // The fuzz seed: alice's key behind an Argon2 S2K asking for 2^40 KiB, far past the 256 MiB cap
+    // (#2116). Refused before any derivation, with its own code, whatever the passphrase.
+    let (_dir, path) = database();
+    let id = account(&path);
+    let kw = MemoryKeyWrap::new();
+    let costly = fixture("alice-argon2-costly.sec.asc");
+    assert_eq!(
+        import_keys(Some(&kw), &path, id, &costly, Some(b"any passphrase")),
+        Err(PgpFailure::TooCostly)
+    );
+    assert!(list_keys(Some(&kw), &path).unwrap().is_empty());
+}
+
+#[test]
 fn every_core_error_maps_to_its_own_code() {
     let cases: Vec<(PgpError, PgpFailure)> = vec![
         (KeyError::TooLarge { max: 1 }.into(), PgpFailure::TooLarge),
@@ -544,6 +559,7 @@ fn every_core_error_maps_to_its_own_code() {
             KeyError::Unsupported { what: "x" }.into(),
             PgpFailure::Unsupported,
         ),
+        (KeyError::TooCostly.into(), PgpFailure::TooCostly),
         (KeyError::DifferentKey.into(), PgpFailure::Internal),
         (KeyError::BadUserId.into(), PgpFailure::BadUserId),
         (KeyError::Generate.into(), PgpFailure::Internal),

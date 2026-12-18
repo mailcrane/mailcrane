@@ -79,6 +79,10 @@ pub enum PgpFailure {
     /// A kind of key or protection this app can't use.
     #[error("unsupported")]
     Unsupported,
+    /// The key's passphrase protection needs more memory than a phone has: it must be exported
+    /// again with less. Retyping the passphrase can't help.
+    #[error("too costly")]
+    TooCostly,
     /// The user id can't be used.
     #[error("bad user id")]
     BadUserId,
@@ -125,6 +129,7 @@ impl From<&KeyError> for PgpFailure {
             KeyError::NoSecret => Self::NoSecret,
             KeyError::StubbedSecret => Self::StubbedSecret,
             KeyError::Unsupported { .. } => Self::Unsupported,
+            KeyError::TooCostly => Self::TooCostly,
             KeyError::BadUserId => Self::BadUserId,
             KeyError::DifferentKey | KeyError::Generate | KeyError::Operation => Self::Internal,
         }

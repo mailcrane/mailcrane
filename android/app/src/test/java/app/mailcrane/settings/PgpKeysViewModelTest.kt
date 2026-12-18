@@ -609,6 +609,7 @@ class PgpKeysViewModelTest {
                 PgpFailure.NoSecret(),
                 PgpFailure.StubbedSecret(),
                 PgpFailure.Unsupported(),
+                PgpFailure.TooCostly(),
                 PgpFailure.BadUserId(),
                 PgpFailure.NotATestKey(),
                 PgpFailure.KeysUnavailable(),

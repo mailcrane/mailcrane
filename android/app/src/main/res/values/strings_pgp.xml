@@ -217,6 +217,7 @@
     <string name="pgp_failure_no_secret">There\'s no secret key here to export.</string>
     <string name="pgp_failure_stubbed_secret">Only part of this secret key is here, so it can\'t be exported.</string>
     <string name="pgp_failure_unsupported">The key uses a method this version doesn\'t support.</string>
+    <string name="pgp_failure_too_costly">This key\'s passphrase protection needs more memory than a phone has. Export it again from your key tool with lower Argon2 memory (256 MiB or less), then import it.</string>
     <string name="pgp_failure_bad_user_id">The account\'s name can\'t go in a key. Change it in the account\'s settings and try again.</string>
     <string name="pgp_failure_keys_unavailable">Your secret keys can\'t be unlocked on this device. Remove them, then create or import a key again.</string>
     <string name="pgp_failure_authentication_required">Unlock with your screen lock, then try again.</string>
