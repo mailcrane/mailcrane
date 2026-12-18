@@ -520,11 +520,18 @@ async fn add_oauth_revoking(
         // `NotFound`: another removal deleted the row and revokes what it
         // found. Not waited for.
         drop(store);
-        let shared =
-            in_use() || (how.provider)(provider).is_some_and(|p| crate::oauth::sign_in_waiting(&p));
+        // Counted as under way before the shared check, and until the
+        // removal has counted its own revoke (#2413 review): a sign-in that
+        // starts after the check waits for it instead of trading its code
+        // meanwhile.
+        let known = (how.provider)(provider);
+        let checking = known.as_ref().map(mailcrane_core::oauth::Revoking::start);
+        let shared = in_use() || known.as_ref().is_some_and(crate::oauth::sign_in_waiting);
         let quiet = Revocation::none();
         let how = if shared { &quiet } else { how };
-        match remove_account_revoking(db_path, secrets, id.0, how) {
+        let removed = remove_account_revoking(db_path, secrets, id.0, how);
+        drop(checking);
+        match removed {
             Ok(handle) => drop(handle),
             Err(RemoveAccountFailure::NotFound) => {}
             // Its secrets couldn't be deleted (the keychain that failed the

@@ -265,7 +265,7 @@ pub(crate) async fn complete_with(
 /// as `how` finds it (#2393): never the app's provider settings, which have
 /// no revocation endpoint (#1508). Not waited for. Nothing is revoked while
 /// `stored_in_use` says another stored account may use the grant, or while
-/// another sign-in at the same provider waits for its account (#2413
+/// another sign-in at the same provider is under way ([`sign_in_waiting`], #2413
 /// review, #2425): see [`TokenCache::save_signed_in`].
 pub(crate) async fn attach_with(
     secrets: &dyn mailcrane_core::secrets::SecretStore,
@@ -306,9 +306,10 @@ pub(crate) async fn attach_with(
     Ok(())
 }
 
-/// Whether a sign-in at `provider` is trading its code or, finished, still
-/// waits for its account (#2413 review): it may be the same user's,
-/// holding the same grant.
+/// Whether a sign-in at `provider` is under way (#2413 review): started and
+/// not yet back from the browser (the user may already have approved it),
+/// trading its code, or finished and waiting for its account. It may be the
+/// same user's, holding the same grant.
 pub(crate) fn sign_in_waiting(provider: &mailcrane_core::oauth::OAuthProvider) -> bool {
     sign_ins_waiting_at(provider.token_endpoint.as_str())
 }
@@ -316,7 +317,12 @@ pub(crate) fn sign_in_waiting(provider: &mailcrane_core::oauth::OAuthProvider) -
 /// [`sign_in_waiting`] for the token endpoint `server`.
 fn sign_ins_waiting_at(server: &str) -> bool {
     let s = sessions();
-    s.trading.contains_key(server) || s.finished.values().any(|(_, _, from)| from == server)
+    s.trading.contains_key(server)
+        || s.finished.values().any(|(_, _, from)| from == server)
+        || s
+            .pending
+            .values()
+            .any(|(p, _)| p.provider.token_endpoint.as_str() == server)
 }
 
 /// Whether a finished sign-in brought a refresh token: without one, an

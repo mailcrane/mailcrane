@@ -271,14 +271,21 @@ impl TokenCache {
         let kept = self.keep(secrets, scope, account, tokens, now, false);
         if let Some(dropped) = kept.dropped {
             match provider {
-                Some(_) if in_use() => {
-                    tracing::info!(
-                        account,
-                        "dropped refresh token not revoked: grant may be in use"
-                    );
-                }
                 Some(provider) => {
-                    revoke_dropped(account, provider, dropped, extra_roots, timeout);
+                    // Counted as under way before `in_use` is asked, and
+                    // until `revoke_dropped` has counted its own (#2413
+                    // review): a sign-in that starts after the check waits
+                    // for the revoke instead of trading its code meanwhile.
+                    let checking = super::Revoking::start(provider);
+                    if in_use() {
+                        tracing::info!(
+                            account,
+                            "dropped refresh token not revoked: grant may be in use"
+                        );
+                    } else {
+                        revoke_dropped(account, provider, dropped, extra_roots, timeout);
+                    }
+                    drop(checking);
                 }
                 None => tracing::info!(account, "dropped refresh token not revoked: no provider"),
             }
