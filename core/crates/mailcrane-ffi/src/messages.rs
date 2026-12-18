@@ -994,8 +994,9 @@ pub(crate) fn get_message_with(
     };
     let stored_len = stored.len();
     let mut listed: Vec<Listed> = stored;
-    // The decrypted entity's own, saved from the opened copy (`save_attachment`).
-    if protected.opened {
+    // The decrypted entity's own, saved from the opened copy (`save_attachment`); none for text
+    // only content ([`served_entity`]).
+    if protected.opened && !protected.text_only {
         if let Some(inner) = &protected.entity {
             listed.extend(inner.attachments.iter().map(|a| Listed {
                 inline: a.disposition == mailcrane_mime::Disposition::Inline,
@@ -1485,11 +1486,18 @@ pub(crate) fn decrypted_entity(
         return Ok(None);
     };
     Ok(opened
-        .filter(|o| {
-            crate::crypto_status::shown_content(o)
-                .is_some_and(|c| c.kind == pgp::ContentKind::Entity)
-        })
+        .filter(|o| served_entity(o).is_some())
         .map(DecryptedEntity))
+}
+
+/// The opened entity whose parts are listed and saved, if any: none for text only content (#667),
+/// where a CBC gadget could plant a part, an HTML file that sends the rest of the plaintext out
+/// when opened.
+pub(crate) fn served_entity(opened: &pgp::Opened) -> Option<&pgp::Content> {
+    if opened.status.text_only() {
+        return None;
+    }
+    crate::crypto_status::shown_content(opened).filter(|c| c.kind == pgp::ContentKind::Entity)
 }
 
 /// A decrypted message's entity ([`decrypted_entity`]), shared with the other reads of its view.

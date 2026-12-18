@@ -7,7 +7,9 @@
 
 use super::*;
 use crate::messages::tests::{fixture, header, setup, with_header_and_body};
-use crate::messages::{inline_source, protected_body, MessageBody, Protected, ProtectedBody};
+use crate::messages::{
+    inline_source, protected_body, served_entity, MessageBody, Protected, ProtectedBody,
+};
 use crate::smime_keys::tests::{bridge, not_installed, FakePlatformSmimeKeys};
 use mailcrane_store::{FolderId, SmimeCertSource};
 
@@ -176,6 +178,17 @@ fn cbc_without_a_signature_is_shown_as_text_only() {
     assert!(!text.contains('<'), "{text}");
     // No `cid:` image is served for it, from either copy.
     assert_eq!(inline_source(&raw, Some(&opened)), None);
+    // Nor any part: a gadget could plant one (`get_message` lists none, `save_attachment` saves none).
+    assert!(served_entity(&opened).is_none());
+}
+
+#[test]
+fn authenticated_content_serves_its_parts() {
+    let alice = reader();
+    let (_, opened) = alice.open("auth-enveloped-gcm");
+    assert!(!opened.status.text_only());
+    let served = served_entity(&opened).expect("the decrypted entity");
+    assert_eq!(served.kind, pgp::ContentKind::Entity);
 }
 
 #[test]
@@ -206,6 +219,7 @@ fn text_only_content_never_becomes_html_a_link_or_an_image() {
     assert!(!text.contains("attacker"), "{text}");
     assert!(!text.contains("cid:"), "{text}");
     assert_eq!(inline_source(b"outer", Some(&opened)), None);
+    assert!(served_entity(&opened).is_none());
 }
 
 #[test]
