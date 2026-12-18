@@ -1245,11 +1245,12 @@ impl<'a> JmapSyncer<'a> {
     /// neither counts nor starts the count again. The list and count updates
     /// are best effort.
     ///
-    /// `started` is when the catch-up started. A catch-up done, or given up,
-    /// while the account has an Email state stamps the folder synced as of
-    /// then ([`Self::stamp_caught_up`]): `Email/changes` leaves a listed
-    /// folder's stamp alone, since its mail from before the state hadn't
-    /// arrived yet (#1911).
+    /// `started` is when the catch-up started. A catch-up done, or given up
+    /// after a run that queried (one that left an email out), while the account
+    /// has an Email state stamps the folder synced as of then
+    /// ([`Self::stamp_caught_up`]): `Email/changes` leaves a listed folder's
+    /// stamp alone, since its mail from before the state hadn't arrived yet
+    /// (#1911). A give-up on a lasting error leaves the stamp as it was.
     fn settle_catch_up(
         &self,
         folder: FolderId,
@@ -1320,7 +1321,11 @@ impl<'a> JmapSyncer<'a> {
                     .is_some();
                 // As #1347's give-up of a first sync: what it left out loads on
                 // scroll, so the folder counts as synced with what it has (#1911).
-                if stops {
+                // Only when the run queried, though: one that ended on a lasting
+                // error may never have listed the folder's mail from before the
+                // state, so its stamp stays as it was and the hides its copies
+                // could need age through the age limit (#2522 review).
+                if stops && error.is_none() {
                     self.stamp_caught_up(folder, started);
                 }
                 match (&error, stops) {
@@ -1989,17 +1994,6 @@ impl<'a> JmapSyncer<'a> {
                 }
                 Err(e) => return Err(e.into()),
             };
-            if changes.new_state.is_empty() && changes.has_more_changes {
-                // No state to ask for the next page from: asking from `since` again would
-                // bring this page back on every sync and never the ones after it. Like
-                // `cannotCalculateChanges`, the sync starts over (#1909 self-review).
-                tracing::warn!(
-                    account = self.account.0,
-                    "Email/changes gave no newState but has more changes; starting over"
-                );
-                self.start_over()?;
-                return Ok(touched);
-            }
             let mut changed: BTreeSet<FolderId> = BTreeSet::new();
             for id in &changes.destroyed {
                 for row in self.store.jmap_rows(self.account, id)? {
@@ -2058,7 +2052,11 @@ impl<'a> JmapSyncer<'a> {
                 if changes.new_state.is_empty() {
                     // RFC 8620 §5.2 requires a state. None is no state to keep: the state
                     // stays where it was, and the next sync asks for these changes again,
-                    // which is harmless (#1909).
+                    // which is harmless (#1909). With `hasMoreChanges` too, there's no
+                    // state to ask for the next page from, so the loop stops below and
+                    // the next sync asks from the kept state again. Not a start-over, as
+                    // `cannotCalculateChanges` is: that would drop the queued actions on
+                    // every sync of such a server (#2522 review).
                     tracing::warn!(
                         account = self.account.0,
                         "Email/changes gave no newState; Email state kept"

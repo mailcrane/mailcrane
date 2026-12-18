@@ -4682,16 +4682,18 @@ async fn an_empty_new_state_is_not_kept() {
     );
 }
 
-/// #1909 self-review: an empty `newState` on a page that has more changes
-/// leaves no state to ask for the next page from, so the sync starts over
-/// rather than reading the same first page on every sync. As after
-/// `cannotCalculateChanges`, the folder is forgotten and the same sync fills
-/// it again from the start, keeping the state that first sync reads, not the
-/// one held before (which applying the page would have kept).
+/// #2522 review: an empty `newState` on a page that has more changes leaves no
+/// state to ask for the next page from. The page is applied as any other, the
+/// kept state stays where it was (RFC 8620 §5.2 requires one in the answer),
+/// and the loop stops: the next sync asks again from it. No start-over, so the
+/// user's queued actions survive and the folder keeps its rows.
 #[tokio::test]
-async fn an_empty_new_state_with_more_changes_starts_over() {
+async fn an_empty_new_state_with_more_changes_keeps_the_state_and_queued_actions() {
+    use mailcrane_core::actions::{apply_action, Action};
+    use mailcrane_core::events::CoreEvent;
     let s = setup().await;
-    let mut j = syncer(&s).await;
+    let events = Events::default();
+    let mut j = syncer_with(&s, &events).await;
     let inbox = j
         .refresh_mailboxes()
         .await
@@ -4707,23 +4709,56 @@ async fn an_empty_new_state_with_more_changes_starts_over() {
         .into_iter()
         .map(|m| m.id)
         .collect();
+    let m2 = s
+        .store
+        .list_messages(inbox, 10, 0)
+        .expect("list")
+        .into_iter()
+        .find(|m| m.details.subject == "Subject m2")
+        .map(|m| m.id)
+        .expect("m2");
+    apply_action(&s.store, &[m2], Action::MarkRead, 0, &NoListener).expect("mark read");
+    assert_eq!(s.store.count_pending_ops(s.account).expect("count"), 1);
     s.server.blank_email_changes_state();
     s.server.more_email_changes();
     s.server
         .deliver(email("m3", "mb-inbox", "2026-11-26T08:00:00Z", false));
-    j.sync_folder(inbox).await.expect("sync");
-    let after = s.store.list_messages(inbox, 100, 0).expect("list");
-    assert!(
-        after.iter().all(|m| !before.contains(&m.id)),
-        "the folder was forgotten and filled again"
-    );
+    for _ in 0..2 {
+        j.sync_folder(inbox).await.expect("sync");
+    }
     assert_eq!(
         subjects(&s.store, inbox),
-        ["Subject m1", "Subject m2", "Subject m3"]
+        ["Subject m1", "Subject m2", "Subject m3"],
+        "the page is applied"
     );
-    let now = s.store.jmap_state(s.account, "Email").expect("state");
-    assert!(now.is_some(), "the first sync keeps a state again");
-    assert_ne!(now, state, "not the state held before the empty newState");
+    let after: Vec<mailcrane_store::MessageId> = s
+        .store
+        .list_messages(inbox, 100, 0)
+        .expect("list")
+        .into_iter()
+        .map(|m| m.id)
+        .collect();
+    assert!(
+        before.iter().all(|id| after.contains(id)),
+        "the folder wasn't forgotten"
+    );
+    assert_eq!(
+        s.store.jmap_state(s.account, "Email").expect("state"),
+        state,
+        "the state stays where it was"
+    );
+    assert_eq!(
+        s.store.count_pending_ops(s.account).expect("count"),
+        1,
+        "the queued action survives"
+    );
+    let dropped = events
+        .0
+        .lock()
+        .expect("lock")
+        .iter()
+        .any(|e| matches!(e, CoreEvent::ActionFailed { .. }));
+    assert!(!dropped, "nothing is reported dropped");
 }
 
 /// #1911: a Trash synced while the account had no Email state is listed for a
@@ -4807,4 +4842,68 @@ async fn a_folder_waiting_for_its_catch_up_keeps_its_orphan_hides() {
     let caught_up = stamp(trash).expect("stamped");
     assert!(caught_up >= before, "{caught_up} >= {before}");
     assert_eq!(hides(), 0, "aged once every folder synced after it");
+}
+
+/// #2522 review: a listed catch-up that gives up after three runs whose query
+/// failed with a lasting error never listed the folder's mail from before the
+/// state, so the give-up leaves the folder's stamp as it was. A colour hide
+/// orphaned in the Inbox, whose copy may sit in that folder, isn't aged by it.
+#[tokio::test]
+async fn a_catch_up_given_up_on_query_errors_leaves_the_stamp() {
+    let dir = tempfile::tempdir().expect("dir");
+    let path = dir.path().join("mail.db");
+    let s = setup_with(Store::open(&path).expect("store")).await;
+    s.server.refuse_empty_get();
+    let mut j = syncer(&s).await;
+    let inbox = j
+        .refresh_mailboxes()
+        .await
+        .expect("mailboxes")
+        .expect("inbox");
+    let trash = folder_of(&s, "mb-trash");
+    j.sync_folder(trash).await.expect("trash first sync");
+    j.sync_folder(inbox).await.expect("inbox first sync");
+    assert!(listed(&s, trash));
+    let conn = rusqlite::Connection::open(&path).expect("open");
+    let stamp = |folder: FolderId| -> Option<i64> {
+        conn.query_row(
+            "SELECT synced_at FROM folders WHERE id = ?1",
+            [folder.0],
+            |r| r.get(0),
+        )
+        .expect("synced_at")
+    };
+    let hides = || -> i64 {
+        conn.query_row(
+            "SELECT count(*) FROM local_colour_hidden WHERE folder_id = ?1",
+            [inbox.0],
+            |r| r.get(0),
+        )
+        .expect("hides")
+    };
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .expect("clock")
+        .as_secs();
+    let orphaned = i64::try_from(now).expect("now") - 60;
+    // Trash synced long ago; the Inbox's copy of the message went a minute ago.
+    conn.execute("UPDATE folders SET synced_at = 1 WHERE id = ?1", [trash.0])
+        .expect("stamp");
+    conn.execute(
+        "INSERT INTO local_colour_hidden \
+         (account_id, folder_id, message_id_header, label, orphaned_at, reset_orphan) \
+         VALUES (?1, ?2, '<gone@example.org>', '$label2', ?3, 0)",
+        rusqlite::params![s.account.0, inbox.0, orphaned],
+    )
+    .expect("hide");
+
+    s.server.fail_email_query_with(500);
+    for _ in 0..3 {
+        j.sync_folder(trash)
+            .await
+            .expect("lasting: not a sync error");
+    }
+    assert!(!listed(&s, trash), "given up");
+    assert_eq!(stamp(trash), Some(1), "the give-up doesn't stamp Trash");
+    assert_eq!(hides(), 1, "so the Inbox's hide isn't aged by it");
 }
