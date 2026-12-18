@@ -307,6 +307,24 @@ fn a_signed_message_shows_what_was_signed() {
     }
 }
 
+/// A CBC layer made SignedInside by a detached signature inside shows only what the signature
+/// covers: the multipart/signed wrapper round it (headers, preamble, epilogue) is unauthenticated
+/// plaintext a CBC gadget could change, so it's never shown under that status.
+#[test]
+fn signed_inside_cbc_shows_only_the_signed_part() {
+    let alice = setup("alice");
+    let opened = alice.open("enveloped-signed-inside", "bob@example.org");
+    assert_eq!(
+        opened.status.smime.as_ref().unwrap().integrity,
+        Some(Integrity::SignedInside)
+    );
+    let content = opened.content.unwrap();
+    let text = String::from_utf8_lossy(&content.bytes);
+    assert!(text.contains("<b>from</b>"));
+    assert!(!text.to_ascii_lowercase().contains("multipart/signed"));
+    assert!(!text.contains("pkcs7-signature"));
+}
+
 /// The decrypted bytes, against what `openssl cms -decrypt` wrote.
 fn expected(name: &str) -> Vec<u8> {
     message(&format!("{name}.expected"))
@@ -377,7 +395,19 @@ fn every_encrypted_fixture_opens_as_the_status_table_says() {
         check(name, &opened, &row);
         if row.encryption == Encryption::Decrypted {
             let content = opened.content.unwrap_or_else(|| panic!("{name}: content"));
-            assert_eq!(*content.bytes, expected(name), "{name}: the whole entity");
+            let whole = expected(name);
+            if row.integrity == Some(Integrity::SignedInside) {
+                // Only the signed part of the multipart/signed: what the signature covers.
+                assert!(content.bytes.len() < whole.len(), "{name}: the signed part");
+                assert!(
+                    whole
+                        .windows(content.bytes.len())
+                        .any(|w| w == content.bytes.as_slice()),
+                    "{name}: the signed part"
+                );
+            } else {
+                assert_eq!(*content.bytes, whole, "{name}: the whole entity");
+            }
         } else {
             assert!(opened.content.is_none(), "{name}: nothing shown");
         }

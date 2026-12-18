@@ -357,6 +357,8 @@ struct Tried {
     content_failure: Option<DecryptError>,
     keys_unavailable: bool,
     unsupported: bool,
+    /// A RecipientInfo that couldn't be read: skipped, since it may be someone else's.
+    malformed: bool,
 }
 
 fn unwrap_and_decrypt(
@@ -366,8 +368,14 @@ fn unwrap_and_decrypt(
 ) -> Result<Decrypted, DecryptError> {
     let mut tried = Tried::default();
     for raw in &envelope.recipients {
-        let info = RecipientInfo::from_der(&raw.to_der().map_err(|_| DecryptError::Malformed)?)
-            .map_err(|_| DecryptError::Malformed)?;
+        let Some(info) = raw
+            .to_der()
+            .ok()
+            .and_then(|der| RecipientInfo::from_der(&der).ok())
+        else {
+            tried.malformed = true;
+            continue;
+        };
         let ktri = match &info {
             RecipientInfo::Ktri(k) => k,
             RecipientInfo::Kari(k) => {
@@ -375,7 +383,13 @@ fn unwrap_and_decrypt(
                 for key in k.recipient_enc_keys.iter() {
                     let id = match &key.rid {
                         KeyAgreeRecipientIdentifier::IssuerAndSerialNumber(i) => {
-                            identifier_from_issuer_serial(&i.issuer, &i.serial_number)?
+                            match identifier_from_issuer_serial(&i.issuer, &i.serial_number) {
+                                Ok(id) => id,
+                                Err(_) => {
+                                    tried.malformed = true;
+                                    continue;
+                                }
+                            }
                         }
                         KeyAgreeRecipientIdentifier::RKeyId(r) => CmsIdentifier::SubjectKeyId(
                             r.subject_key_identifier.0.as_bytes().to_vec(),
@@ -391,7 +405,13 @@ fn unwrap_and_decrypt(
         };
         let id = match &ktri.rid {
             RecipientIdentifier::IssuerAndSerialNumber(i) => {
-                identifier_from_issuer_serial(&i.issuer, &i.serial_number)?
+                match identifier_from_issuer_serial(&i.issuer, &i.serial_number) {
+                    Ok(id) => id,
+                    Err(_) => {
+                        tried.malformed = true;
+                        continue;
+                    }
+                }
             }
             RecipientIdentifier::SubjectKeyIdentifier(ski) => {
                 CmsIdentifier::SubjectKeyId(ski.0.as_bytes().to_vec())
@@ -438,6 +458,8 @@ fn unwrap_and_decrypt(
         DecryptError::KeysUnavailable
     } else if tried.unsupported {
         DecryptError::Unsupported
+    } else if tried.malformed {
+        DecryptError::Malformed
     } else {
         DecryptError::NotARecipient
     })

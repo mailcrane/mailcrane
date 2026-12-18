@@ -10,9 +10,9 @@ use common::{detached, message, pkcs7_mime, tlv, PASSWORD};
 use der::{Any, Decode, Encode, Tag, Tagged};
 use mailcrane_smime::test_ops::TestKeyOps;
 use mailcrane_smime::{
-    decrypt, parse_certificate, pkcs12, verify_detached, verify_opaque, CertInfo, DecryptError,
-    KeyOpsError, KeyTransport, OwnKey, SignatureAlgorithm, SignerCheck, SmimeKeyOps, SmimeKeyStore,
-    VerifyError, MAX_CHECKED_SIGNERS,
+    decrypt, is_signed_data, parse_certificate, pkcs12, verify_detached, verify_opaque, CertInfo,
+    DecryptError, KeyOpsError, KeyTransport, OwnKey, SignatureAlgorithm, SignerCheck, SmimeKeyOps,
+    SmimeKeyStore, VerifyError, MAX_CHECKED_SIGNERS,
 };
 use proptest::prelude::*;
 use zeroize::Zeroizing;
@@ -335,6 +335,63 @@ fn what_cannot_be_decrypted_says_why() {
         open("enveloped-cbc", &[], &ops),
         Err(DecryptError::NotARecipient)
     );
+}
+
+/// `cms`, an enveloped-data, with `extra` added to its recipientInfos (first, as DER orders a
+/// shorter SET member first), or with only `extra` when `keep` is false.
+fn with_recipient(cms: &[u8], extra: &[u8], keep: bool) -> Vec<u8> {
+    let info = cms::content_info::ContentInfo::from_der(cms).unwrap();
+    let fields = Vec::<Any>::from_der(&info.content.to_der().unwrap()).unwrap();
+    let mut out = Vec::new();
+    for field in &fields {
+        if field.tag() == Tag::Set {
+            let mut members = extra.to_vec();
+            if keep {
+                members.extend_from_slice(field.value());
+            }
+            out.push(tlv(0x31, &members));
+        } else {
+            out.push(field.to_der().unwrap());
+        }
+    }
+    // id-envelopedData
+    let oid = [
+        0x06, 0x09, 0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 0x01, 0x07, 0x03,
+    ];
+    let enveloped = tlv(0x30, &out.concat());
+    tlv(0x30, &[&oid[..], &tlv(0xa0, &enveloped)].concat())
+}
+
+#[test]
+fn someone_elses_unreadable_recipient_info_never_stops_ours() {
+    let ops = alice_store();
+    let alice = cert("alice");
+    let own = [OwnKey {
+        certificate: &alice,
+        alias: "alice",
+    }];
+    let cms = pkcs7_mime(&message("enveloped-cbc.eml"));
+    // A SEQUENCE that is no KeyTransRecipientInfo.
+    let garbage = tlv(0x30, &[0x02, 0x01, 0x00]);
+    let both = with_recipient(&cms, &garbage, true);
+    assert_eq!(
+        *decrypt(&both, &own, &ops).unwrap().content,
+        expected("enveloped-cbc")
+    );
+    let only = with_recipient(&cms, &garbage, false);
+    assert_eq!(
+        decrypt(&only, &own, &ops).err(),
+        Some(DecryptError::Malformed)
+    );
+}
+
+#[test]
+fn only_signed_data_is_signed_data() {
+    let opaque = opaque_fixture();
+    assert!(is_signed_data(&opaque));
+    assert!(!is_signed_data(&pkcs7_mime(&message("enveloped-cbc.eml"))));
+    assert!(!is_signed_data(b"not CMS"));
+    assert!(!is_signed_data(&[]));
 }
 
 #[test]

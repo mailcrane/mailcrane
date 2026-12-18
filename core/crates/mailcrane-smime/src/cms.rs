@@ -181,6 +181,18 @@ pub fn parse_content_info(input: &[u8]) -> Result<CmsContent, CmsError> {
     })
 }
 
+/// Whether `input` is a ContentInfo whose contentType is signed-data (RFC 5652 §5). Only the
+/// type is read: the signed-data itself isn't parsed or held to [`parse_content_info`]'s limits.
+pub fn is_signed_data(input: &[u8]) -> bool {
+    if input.len() > MAX_CMS_BYTES {
+        return false;
+    }
+    ber::to_der(input, &ber::Limits::new(MAX_CMS_BYTES))
+        .ok()
+        .and_then(|der| ContentInfo::from_der(&der).ok())
+        .is_some_and(|info| info.content_type == ID_SIGNED_DATA)
+}
+
 pub(crate) fn identifier_from_issuer_serial(
     issuer: &x509_cert::name::Name,
     serial: &x509_cert::serial_number::SerialNumber,

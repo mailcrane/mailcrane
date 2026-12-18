@@ -243,8 +243,8 @@ impl Walk<'_, '_> {
             }
             // An `application/pkcs7-mime` with no `smime-type` (older clients) holding
             // signed-data: opaque-signed, read as such. Only at the top: inside a decrypted
-            // layer `inside_decrypted` finds it first, so its signature counts toward the
-            // layer's integrity.
+            // layer `inside_decrypted` finds it first (`holds_signed_data` reads the same
+            // contentType), so its signature counts toward the layer's integrity.
             Err(DecryptError::SignedData) if depth == 1 => {
                 self.status.encryption = Encryption::None;
                 self.status.coverage = Coverage::Whole;
@@ -270,8 +270,8 @@ impl Walk<'_, '_> {
         if depth >= MAX_LAYERS {
             return match found {
                 // An encrypted layer past the limit isn't decrypted: never under a "decrypted"
-                // status.
-                Ok(Protection::SmimeEnveloped(c)) => {
+                // status. An untyped signed layer isn't one: it's shown, unverified, below.
+                Ok(Protection::SmimeEnveloped(c)) if !holds_signed_data(&c.cms) => {
                     drop(Zeroizing::new(c.cms));
                     self.over_limit()
                 }
@@ -294,10 +294,17 @@ impl Walk<'_, '_> {
             Ok(inner @ Protection::SmimeEnveloped(_)) => self.open(inner, depth + 1),
             Ok(Protection::SmimeSigned(s)) if s.coverage == Coverage::Whole => {
                 let (judged, signed) = self.verify_detached(s);
-                self.signed_inside(judged);
-                // The whole decrypted entity: its signature part is hidden as a protocol part.
-                drop(signed);
-                Some(entity(bytes))
+                if self.signed_inside(judged) {
+                    // Only what the signature covers: the multipart/signed wrapper round it
+                    // (headers, preamble, epilogue) is unauthenticated CBC plaintext.
+                    drop(bytes);
+                    Some(entity(signed))
+                } else {
+                    // The whole decrypted entity: its signature part is hidden as a protocol
+                    // part.
+                    drop(signed);
+                    Some(entity(bytes))
+                }
             }
             Ok(Protection::SmimeOpaque(c)) => {
                 let (judged, content) = self.verify_opaque(c);
@@ -330,14 +337,18 @@ impl Walk<'_, '_> {
     /// know inside what's rendered, and a signature over every rendered byte can't be made
     /// without knowing them. Asking for a trusted signer would add nothing: an attacker can get a
     /// CA certificate for an address of their own and send from it.
-    fn signed_inside(&mut self, judged: Judged) {
+    ///
+    /// Returns whether it made the content [`Integrity::SignedInside`].
+    fn signed_inside(&mut self, judged: Judged) -> bool {
         let valid = matches!(judged.signature, Signature::Valid { .. });
         self.count(judged);
         let detail = self.detail();
-        if valid && detail.integrity == Some(Integrity::Unauthenticated) {
+        let upgraded = valid && detail.integrity == Some(Integrity::Unauthenticated);
+        if upgraded {
             detail.integrity = Some(Integrity::SignedInside);
             self.status.coverage = Coverage::Whole;
         }
+        upgraded
     }
 
     /// Records the signature that counts for what's shown.
@@ -477,12 +488,11 @@ fn names(cert: &mailcrane_smime::CertInfo, from: &str) -> bool {
             .any(|a| a.trim().eq_ignore_ascii_case(from))
 }
 
-/// Whether `cms` is a ContentInfo holding signed-data.
+/// Whether `cms` is a ContentInfo whose contentType is signed-data. Only the type is read, so a
+/// signed layer too large for the parser's limits is still found and fails as a signature, not
+/// as a decryption.
 fn holds_signed_data(cms: &[u8]) -> bool {
-    matches!(
-        mailcrane_smime::parse_content_info(cms),
-        Ok(mailcrane_smime::CmsContent::Signed(_))
-    )
+    mailcrane_smime::is_signed_data(cms)
 }
 
 fn reason(e: DecryptError) -> CannotDecrypt {

@@ -37,8 +37,8 @@ pub use cert::{
 };
 pub use chain::{ChainStatus, ChainUsage, ChainValidator, Revocation, REVOCATION};
 pub use cms::{
-    parse_content_info, CmsContent, CmsError, CmsIdentifier, EnvelopedSummary, RecipientKind,
-    RecipientSummary, SignedSummary, SignerSummary,
+    is_signed_data, parse_content_info, CmsContent, CmsError, CmsIdentifier, EnvelopedSummary,
+    RecipientKind, RecipientSummary, SignedSummary, SignerSummary,
 };
 pub use cms_enveloped::{decrypt, DecryptError, Decrypted, OwnKey};
 pub use cms_signed::{
