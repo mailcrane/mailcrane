@@ -161,18 +161,26 @@ pub async fn complete(
 /// in), path and userinfo, all as parsed, so `https://other.example.org`
 /// with our path, another port or a `user@` part is refused (#2497). A
 /// private-use scheme (`app.mailcrane:/oauth2redirect`) has no host or
-/// port, so `app.mailcrane://evil/...` is refused too.
+/// port, so `app.mailcrane://evil/...` is refused too; an empty authority
+/// (`app.mailcrane:///oauth2redirect`, which `url` reads as the host `""`)
+/// names no host and counts as none.
 ///
 /// Strict on purpose: no provider uses a loopback redirect. RFC 8252 §7.3
 /// has the client pick a loopback port at run time; supporting that means
 /// ignoring the port here, for an IP literal loopback host only.
 fn same_redirect(got: &url::Url, expected: &url::Url) -> bool {
     got.scheme() == expected.scheme()
-        && got.host_str() == expected.host_str()
+        && host(got) == host(expected)
         && got.port_or_known_default() == expected.port_or_known_default()
         && got.path() == expected.path()
         && got.username() == expected.username()
         && got.password().unwrap_or("") == expected.password().unwrap_or("")
+}
+
+/// A URL's host, with an empty one (only a non-special scheme has that)
+/// read as none.
+fn host(url: &url::Url) -> Option<&str> {
+    url.host_str().filter(|h| !h.is_empty())
 }
 
 /// The `state` of the redirect a browser handed back, or `None` if it isn't
@@ -642,7 +650,10 @@ mod tests {
             ("http://127.0.0.1/cb", &["http://127.0.0.1:80/cb"]),
             (
                 "app.mailcrane:/oauth2redirect",
-                &["app.mailcrane:/oauth2redirect"],
+                &[
+                    "app.mailcrane:/oauth2redirect",
+                    "app.mailcrane:///oauth2redirect",
+                ],
             ),
         ];
         for (ours, same) in cases {
