@@ -130,8 +130,9 @@ function Add-HeadNote([int] $Number, [string] $Head, [string] $Reason, [string] 
 # Why a PR that's queued or armed for auto-merge mustn't stay so, or $null (#1111): review's clearance and,
 # for an android/ diff, QA's pass must be on its current head, as merge.ps1 checked them on the head it
 # queued. A later head (a merge of main) keeps auto-merge armed; this re-checks it every run, as a backstop
-# for the head-moved job, and ci-ok's queue gate is the last word. A file list of 100 may be cut short, so
-# it counts as touching android/.
+# for the head-moved job, and ci-ok's queue gate is the last word. The GraphQL list holds 100 files: for a
+# longer one the full list is read from the REST API (Resolve-PrFiles, #2435), and only a list that can't be read
+# in full (a failed or short read) is counted as touching android/.
 # Returns $null when it's covered, the reason when it isn't, or '?' when the statuses can't be read (a
 # GitHub hiccup is never a reason to disarm). One read of the head's statuses serves both checks, with the
 # rules of review-clearance.ps1's helpers: the newest status of each context decides, success by the fleet's
@@ -149,9 +150,15 @@ function Get-ArmedProblem($Pr) {
     }
     if (-not (& $passed $ReviewStatusContext)) { return "review hasn't cleared its head $short" }
     $paths = @($Pr.files.nodes | ForEach-Object { "$($_.path)" })
-    # A list cut short (more files than listed) may hide android/ ones, as merge.ps1 counts it; never into
-    # website, whose own rule keeps a PR to website/ and changelog fragments.
-    $cutShort = $Pr.baseRefName -ne 'website' -and [int]$Pr.files.totalCount -gt $paths.Count
+    # More files than listed: read them all (no call for a PR of 100 files or fewer), never for website, whose own
+    # rule keeps a PR to website/ and changelog fragments. A list that can't be read in full may hide android/ files,
+    # as merge.ps1 counts it; a renamed file's old path counts too.
+    $cutShort = $false
+    if ($Pr.baseRefName -ne 'website' -and [int]$Pr.files.totalCount -gt $paths.Count) {
+        $resolved = Resolve-PrFiles $Repo ([int]$Pr.number) $paths ([int]$Pr.files.totalCount)
+        $paths = @($resolved.Files) + @($resolved.Previous)
+        $cutShort = -not $resolved.Full
+    }
     $android = $cutShort -or @($paths | Where-Object { $_ -like 'android/*' }).Count -gt 0
     if ($android -and -not (& $passed $QaStatusContext)) { return "QA hasn't passed its head $short" }
     return $null

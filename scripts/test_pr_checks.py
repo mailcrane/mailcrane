@@ -880,6 +880,45 @@ class QueueGateTests(unittest.TestCase):
         pr["changedFiles"] = 150
         self.assertIn("QA pass", self.gate(pr, [self.status(self.REVIEW)]))
 
+    def test_a_full_list_of_120_non_android_files_passes(self):
+        # #2435: ci.yml's step reads the full list past gh's 100, so a long PR with no android/ file needs no QA pass.
+        pr = self.pr(files=[f"docs/p{i}.md" for i in range(120)])
+        pr["changedFiles"] = 120
+        self.assertIsNone(self.gate(pr, [self.status(self.REVIEW)]))
+
+    def test_an_android_file_at_position_110_needs_qa(self):
+        files = [f"docs/p{i}.md" for i in range(120)]
+        files[109] = "android/app/src/main/A.kt"
+        pr = self.pr(files=files)
+        pr["changedFiles"] = 120
+        self.assertIn("QA pass", self.gate(pr, [self.status(self.REVIEW)]))
+        self.assertIsNone(self.gate(pr, [self.status(self.REVIEW), self.status(self.QA)]))
+
+    def test_a_list_left_short_by_a_failed_read_fails_closed(self):
+        # The step leaves pr.json as gh wrote it: 100 files and changedFiles 120.
+        pr = self.pr(files=[f"docs/p{i}.md" for i in range(100)])
+        pr["changedFiles"] = 120
+        self.assertIn("no QA pass", self.gate(pr, [self.status(self.REVIEW)]))
+
+    def test_more_than_3000_files_fails_closed(self):
+        # The REST list stops at 3000 names: changedFiles 3001 stays above them.
+        pr = self.pr(files=[f"docs/p{i}.md" for i in range(3000)])
+        pr["changedFiles"] = 3001
+        self.assertIn("QA pass", self.gate(pr, [self.status(self.REVIEW)]))
+
+    def test_a_rename_out_of_android_needs_qa(self):
+        # The step lists a renamed file's old path under previous_files, so core/x.kt moved from android/x.kt counts.
+        pr = self.pr(files=("core/x.kt",))
+        pr["previous_files"] = [{"path": "android/x.kt"}]
+        pr["changedFiles"] = 1
+        self.assertIn("QA pass", self.gate(pr, [self.status(self.REVIEW)]))
+
+    def test_no_changed_files_count_and_a_list_of_100_counts_as_cut_short(self):
+        # Without `changedFiles` a list that long can't be known to be whole; a short one is taken as it is.
+        pr = self.pr(files=[f"docs/p{i}.md" for i in range(100)])
+        self.assertIn("QA pass", self.gate(pr, [self.status(self.REVIEW)]))
+        self.assertIsNone(self.gate(self.pr(files=[f"docs/p{i}.md" for i in range(99)]), [self.status(self.REVIEW)]))
+
     def test_exactly_100_files_isnt_cut_short(self):
         # #1116 review: the same rule as merge.ps1, or such a PR would be queued and ejected in turn.
         pr = self.pr(files=[f"docs/p{i}.md" for i in range(100)])

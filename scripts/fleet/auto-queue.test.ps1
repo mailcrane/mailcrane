@@ -68,6 +68,14 @@ if ($args[0] -eq 'api' -and $args[1] -match '^repos/(.+)/issues/(\d+)$') {
     exit 1
 }
 if ($args[0] -eq 'pr' -and $args[1] -in 'merge', 'edit', 'comment') { Add-Content -LiteralPath (Join-Path $d 'changes.txt') -Value $all; exit 0 }
+# The REST file list (#2435), as `--jq '.[] | [.filename, (.previous_filename // empty)] | @tsv'` prints it: from files-<n>.txt.
+if ($args[0] -eq 'api' -and $args[1] -eq '--paginate' -and $args[2] -match '^repos/.+/pulls/(\d+)/files$') {
+    Add-Content -LiteralPath (Join-Path $d 'rest-files.txt') -Value $args[2]
+    if ($args[3] -ne '--jq' -or $args[4] -match '"') { exit 1 }
+    $f = Join-Path $d "files-$($Matches[1]).txt"
+    if (-not (Test-Path $f)) { exit 1 }
+    Get-Content -Raw $f; exit 0
+}
 exit 1
 '@
 
@@ -78,12 +86,12 @@ function Write-Status([string] $Sha, [string] $State = 'success', [string] $By =
         Set-Content -Encoding utf8 (Join-Path $dir "status-$Sha.json")
 }
 function New-Node([int] $N, [string[]] $Labels = @('fleet', 'review-cleared'), [string] $Body = "$SR`nNo issue: a fixture", [string] $Base = 'main',
-    $Queue = $null, $Auto = $null, [object[]] $Removed = @(), [bool] $Draft = $false, [string[]] $Files = @("core/src/n$N.rs"), [string] $Commit = '', [int[]] $Linked = @(), [string] $Author = 'fleet-account') {
+    $Queue = $null, $Auto = $null, [object[]] $Removed = @(), [bool] $Draft = $false, [string[]] $Files = @("core/src/n$N.rs"), [string] $Commit = '', [int[]] $Linked = @(), [string] $Author = 'fleet-account', [int] $Total = 0) {
     @{
         id = "PR_node_$N"; number = $N; baseRefName = $Base; headRefOid = (Head $N); body = $Body; isDraft = $Draft; author = @{ login = $Author }
         labels = @{ nodes = @($Labels | ForEach-Object { @{ name = $_ } }) }
         commits = @{ nodes = @($(if ($Commit) { @{ commit = @{ committedDate = $Commit } } })) }
-        files = @{ totalCount = @($Files).Count; nodes = @($Files | ForEach-Object { @{ path = $_ } }) }
+        files = @{ totalCount = $(if ($Total) { $Total } else { @($Files).Count }); nodes = @($Files | ForEach-Object { @{ path = $_ } }) }
         mergeQueueEntry = $Queue; autoMergeRequest = $Auto
         closingIssuesReferences = @{ nodes = @($Linked | ForEach-Object { @{ number = $_; repository = @{ name = 'mailcrane'; owner = @{ login = 'mailcrane' } } } }) }
         timelineItems = @{ nodes = $Removed }
@@ -362,6 +370,46 @@ try {
     $out = (& powershell -NoProfile -ExecutionPolicy Bypass -File $script) -join "`n"
     $lines = if (Test-Path $changes) { @(Get-Content $changes) } else { @() }
     Check (@($lines -match '^pr merge 50 ').Count -eq 1 -and -not ($out -match 'waits')) "with #49 gone, #50 is queued on the next run:`n$out"
+
+    # #2435: past GraphQL's 100 files, the full list is read from the REST API and decides, so a long PR with no android/
+    # file needs no QA pass (#2423 was disarmed at 116 files), and one with an android/ file anywhere in it still does.
+    $first100 = @(1..100 | ForEach-Object { "core/f$_.rs" })
+    $armedNode = @{ Auto = @{ enabledAt = '2026-11-28T20:00:00Z' } }
+    $long = @(
+        (New-Node 70 @armedNode -Files $first100 -Total 116),                                  # no android/ in the full list
+        (New-Node 71 @armedNode -Files $first100 -Total 116),                                  # one android/ file at position 110
+        (New-Node 72 @armedNode -Files $first100 -Total 116),                                  # the REST read fails
+        (New-Node 73 @armedNode -Files $first100 -Total 116),                                  # the REST read comes back short
+        (New-Node 74 @armedNode -Files $first100 -Total 116),                                  # a rename out of android/
+        (New-Node 75 @armedNode -Files $first100 -Total 3001),                                 # past the REST list's 3000-file cap
+        (New-Node 76 @armedNode -Files $first100 -Total 116 -Base 'website'),                  # website: unchanged, no read
+        (New-Node 77 @armedNode -Files $first100)                                              # exactly 100: no read
+    )
+    @{ data = @{ repository = @{ pullRequests = @{ nodes = $long } } } } | ConvertTo-Json -Depth 10 | Set-Content -Encoding utf8 (Join-Path $dir 'list.json')
+    foreach ($n in 70..77) { Write-Status (Head $n); Write-Pr $n }
+    $core116 = @(1..116 | ForEach-Object { "core/f$_.rs" })
+    $core116 -join "`n" | Set-Content (Join-Path $dir 'files-70.txt')
+    (@($core116[0..108]) + @('android/app/src/main/A.kt') + @($core116[110..114])) -join "`n" | Set-Content (Join-Path $dir 'files-71.txt')
+    'x' | Set-Content (Join-Path $dir 'files-72.fail')
+    @($core116[0..104]) -join "`n" | Set-Content (Join-Path $dir 'files-73.txt')
+    (@($core116[0..108]) + @("core/x.kt`tandroid/app/src/main/x.kt") + @($core116[110..114])) -join "`n" | Set-Content (Join-Path $dir 'files-74.txt')
+    @(1..3000 | ForEach-Object { "core/g$_.rs" }) -join "`n" | Set-Content (Join-Path $dir 'files-75.txt')
+    Remove-Item -LiteralPath $changes, (Join-Path $dir 'rest-files.txt') -ErrorAction SilentlyContinue
+    $out = (& powershell -NoProfile -ExecutionPolicy Bypass -File $script) -join "`n"
+    $lines = if (Test-Path $changes) { @(Get-Content $changes) } else { @() }
+    $rest = if (Test-Path (Join-Path $dir 'rest-files.txt')) { @(Get-Content (Join-Path $dir 'rest-files.txt')) } else { @() }
+    Check ($out -match '#70 skipped: already queued' -and @($lines -match '^(pr (merge|comment) 70 |dequeue id=PR_node_70)').Count -eq 0) "116 files with none under android/ need no QA pass:`n$out"
+    Check ($out -match "#71 disarmed: QA hasn't passed its head" -and @($lines -match '^pr merge 71 .*--disable-auto').Count -eq 1) "an android/ file at position 110 needs QA:`n$out"
+    Check ($out -match "#72 disarmed: QA hasn't passed its head" -and @($lines -match '^pr merge 72 .*--disable-auto').Count -eq 1) "a failed REST read fails closed:`n$out"
+    Check ($out -match "#73 disarmed: QA hasn't passed its head" -and @($lines -match '^pr merge 73 .*--disable-auto').Count -eq 1) "a short REST read fails closed:`n$out"
+    Check ($out -match "#74 disarmed: QA hasn't passed its head" -and @($lines -match '^pr merge 74 .*--disable-auto').Count -eq 1) "a file moved out of android/ needs QA (previous_filename):`n$out"
+    Check ($out -match "#75 disarmed: QA hasn't passed its head" -and @($lines -match '^pr merge 75 .*--disable-auto').Count -eq 1) "3001 files, 3000 listed by the REST read: fails closed:`n$out"
+    Check ($out -match '#76 skipped: already queued' -and @($lines -match '^pr (merge|comment) 76 ').Count -eq 0) "a website PR is unchanged:`n$out"
+    Check ($out -match '#77 skipped: already queued' -and @($lines -match '^pr (merge|comment) 77 ').Count -eq 0) "exactly 100 files: no QA pass needed:`n$out"
+    # The body rules (Get-ArmedProblems) read the list for the Self-review line too, so a PR of more than 100 files is read
+    # twice, a website one once; one of 100 or fewer, never.
+    $perPr = @{}; foreach ($c in $rest) { if ($c -match '/pulls/(\d+)/files$') { $perPr[[int]$Matches[1]] = 1 + [int]$perPr[[int]$Matches[1]] } }
+    Check ((@(70..77 | ForEach-Object { "$_=$([int]$perPr[$_])" }) -join ',') -eq '70=2,71=2,72=2,73=2,74=2,75=2,76=1,77=0') "the REST list is read only for a PR with more than 100 files (got '$((@(70..77 | ForEach-Object { "$_=$([int]$perPr[$_])" })) -join ',')')"
 } finally {
     Remove-Item Env:\AUTO_QUEUE_GH, Env:\MERGE_PS1_GH, Env:\MERGE_FLEET_ACCOUNT, Env:\FAKE_DIR -ErrorAction SilentlyContinue
     Remove-Item -Recurse -Force -LiteralPath $dir -ErrorAction SilentlyContinue

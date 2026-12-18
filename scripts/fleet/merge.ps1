@@ -144,13 +144,14 @@ $info = $json | ConvertFrom-Json
 $head = $info.headRefOid
 $labels = @($info.labels | ForEach-Object { $_.name })
 $files = @($info.files | ForEach-Object { $_.path })
-# gh lists at most 100 files. When changedFiles is higher, read the full list from the REST API (#2177) and
-# decide on that; if the call fails or still comes back short, the list stays cut short and the rules below refuse.
+# gh lists at most 100 files. When changedFiles is higher, read the full list from the REST API (#2177, Resolve-PrFiles in
+# queued-rules.ps1, which auto-queue's re-check reads it with too, #2435) and decide on that; if the call fails or still
+# comes back short, the list stays cut short and the rules below refuse. A renamed file's old path counts as touched.
 $filesFull = $false
+$previousPaths = @()
 if ([int]$info.changedFiles -gt $files.Count) {
-    $allRaw = Invoke-Gh @('api', '--paginate', "repos/$Repo/pulls/$Pr/files", '--jq', '.[].filename')
-    $all = @("$allRaw" -split "\r?\n" | Where-Object { $_ })
-    if ($all.Count -ge [int]$info.changedFiles) { $files = $all; $filesFull = $true }
+    $resolved = Resolve-PrFiles $Repo $Pr $files ([int]$info.changedFiles)
+    if ($resolved.Full) { $files = @($resolved.Files); $previousPaths = @($resolved.Previous); $filesFull = $true }
 }
 
 Write-Output "merge: #$Pr at $($head.Substring(0, [Math]::Min(12, $head.Length))), $($files.Count) file(s):"
@@ -299,11 +300,12 @@ if ($website) {
         Exit-Refused "it changes .github/workflows/website.yml, the site's build, whose own build check can't vouch for it: the lead reads it and merges with -AllowWorkflow."
     }
 }
-$android = @($files | Where-Object { $_ -like 'android/*' })
-# gh lists at most 100 files: a list cut short (changedFiles above the files listed) may hide android/ ones,
-# so it needs QA too, as auto-queue's re-check counts it (#1111), or a PR would be queued and dequeued in
-# turn. Never into website, whose rule above refuses a cut-short list.
-$cutShort = -not $website -and [int]$info.changedFiles -gt $files.Count
+$android = @(@($files) + @($previousPaths) | Where-Object { $_ -like 'android/*' })
+# gh lists at most 100 files: a list that couldn't be read in full (the REST read above failed or came back short, so
+# $filesFull is false and changedFiles is above the files listed) may hide android/ ones, so it needs QA too, as
+# auto-queue's re-check counts it (#1111), or a PR would be queued and dequeued in turn. A list read in full is
+# judged by what it holds (#2435). Never into website, whose rule above refuses a cut-short list.
+$cutShort = -not $website -and -not $filesFull -and [int]$info.changedFiles -gt $files.Count
 if ($android.Count -gt 0 -or $cutShort) {
     # QA's pass on this exact head (#762): a label belongs to the PR, not to the commit QA tested.
     $qaPass = Get-QaPass $Repo $head $me.Trim()

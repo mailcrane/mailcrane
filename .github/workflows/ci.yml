@@ -1506,14 +1506,41 @@ jobs:
           base="${BASH_REMATCH[2]}"
           own="${BASH_REMATCH[3]}"
           # fetch OUT CMD...: three tries, each writing OUT afresh (an error body never stays in it).
-          fetch() {
+          try_fetch() {
             local out="$1"; shift
             for wait in ${QUEUE_GATE_WAITS:-10 30 0}; do
               if "$@" > "$out"; then return 0; fi
               [ "$wait" = 0 ] || sleep "$wait"
             done
-            echo "::error::The API didn't answer after three tries, so the queue gate fails closed (#1111)."
-            exit 1
+            return 1
+          }
+          fetch() {
+            try_fetch "$@" || {
+              echo "::error::The API didn't answer after three tries, so the queue gate fails closed (#1111)."
+              exit 1
+            }
+          }
+          # A PR's files, one per line: the new path, a tab and the old path when it was renamed.
+          prfiles() { gh api --paginate "repos/$REPO/pulls/$1/files" --jq '.[] | [.filename, (.previous_filename // empty)] | @tsv'; }
+          # gh lists at most 100 files, and a list cut short counts as touching android/ (queue_gate_problem, #1116). When
+          # the PR has more (changedFiles above the files listed, or no changedFiles and a list of 100), read the full list
+          # from the REST API and put it in pr.json, with the old paths of renamed files under their own key,
+          # previous_files, which only the android/ rule reads (a move out of android/
+          # touches it; the docs-only rules judge the new paths), so the gate sees what the PR changes (#2435). A read that fails or comes back short (fewer
+          # names than changedFiles, or 3000, the most the REST list holds, with more files than that, or with no
+          # count) leaves pr.json as it is, and the gate then fails closed on its own. The names are only data.
+          widen_files() {
+            local n="$1" need count
+            # Only a PR the gate checks (the fleet label, the fleet's account or Renovate) is read; the others make no call.
+            need=$(jq -r --arg fleet "$FLEET" 'if (any(.labels[]?; .name == "fleet") or (.author.login // "") == "app/renovate" or ($fleet != "" and (.author.login // "") == $fleet)) and ((.changedFiles == null and (.files | length) >= 100) or ((.changedFiles // 0) > (.files | length))) then [(.changedFiles // 0), (.files | length)] | max else empty end' "$RUNNER_TEMP/pr.json") || return 0
+            [ -n "$need" ] || return 0
+            try_fetch "$RUNNER_TEMP/prfiles.tsv" prfiles "$n" || return 0
+            count=$(grep -c . "$RUNNER_TEMP/prfiles.tsv" || true)
+            if [ "$count" -lt "$need" ] || { [ "$count" -ge 3000 ] && [ "$count" -gt "$need" ]; }; then return 0; fi
+            jq --argjson total "$count" --rawfile list "$RUNNER_TEMP/prfiles.tsv" \
+              '($list | split("\n") | map(select(length > 0) | split("\t"))) as $rows | .files = [$rows[] | {path: .[0]}] | .previous_files = [$rows[] | select(length > 1 and .[1] != "") | {path: .[1]}] | .changedFiles = $total' \
+              "$RUNNER_TEMP/pr.json" > "$RUNNER_TEMP/pr-full.json" || return 0
+            mv "$RUNNER_TEMP/pr-full.json" "$RUNNER_TEMP/pr.json"
           }
           # Every page of a head's statuses, as one array, newest first.
           statuses() { gh api --paginate "repos/$REPO/commits/$1/statuses?per_page=100" | jq -s add; }
@@ -1539,6 +1566,7 @@ jobs:
               echo "::error::#$n's head couldn't be read, so the queue gate fails closed (#1111)."
               exit 1
             fi
+            widen_files "$n"
             fetch "$RUNNER_TEMP/statuses.json" statuses "$head"
             echo "#$n head ${head:0:7}"
             python3 "$gate" queue-gate "$n" "$RUNNER_TEMP/pr.json" "$RUNNER_TEMP/statuses.json" "$FLEET" || failed=1

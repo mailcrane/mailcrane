@@ -67,16 +67,48 @@ gh() {
       if [ -f "$FAKE/fail-statuses" ]; then rm "$FAKE/fail-statuses"; echo '{"message":"Server Error"}'; return 1; fi
       sha=$(printf '%s' "$*" | sed -E 's#.*commits/([0-9a-f]{40})/statuses.*#\1#'); cat "$FAKE/statuses-$sha.json" ;;
     "pr view "*) cat "$FAKE/pr-$3.json" ;;
+    "api --paginate repos/"*/pulls/*/files*)
+      n=$(printf '%s' "$*" | sed -E 's#.*/pulls/([0-9]+)/files.*#\1#')
+      echo "$n" >> "$FAKE/rest-calls"
+      case "$*" in *'"'*) return 1 ;; esac
+      [ -f "$FAKE/files-$n.tsv" ] || return 1
+      cat "$FAKE/files-$n.tsv" ;;
     *) echo "fake gh: unexpected $*" >&2; return 1 ;;
   esac
 }
 jq() {
   if [ "$1" = -s ]; then cat; return; fi
-  "PYTHON" -c 'import json,sys; print(json.load(open(sys.argv[1]))["headRefOid"])' "$3"
+  "PYTHON" "$FAKE/jq.py" "$@"
 }
 python3() { "PYTHON" "$@"; }
 pwsh() { powershell.exe -NoProfile -ExecutionPolicy Bypass "$@"; }
 '@).Replace('PYTHON', $pyUnix)
+# The jq stand-in: the step's four programs, each read the way jq would, from the argument that names it.
+[IO.File]::WriteAllText("$dir\fake\jq.py", @'
+import json, sys
+a = sys.argv[1:]
+prog, path = a[-2], a[-1]
+pr = json.load(open(path, encoding="utf-8"))
+if prog == ".headRefOid":
+    print(pr["headRefOid"])
+elif prog.startswith("if (any(.labels"):
+    fleet = a[a.index("--arg") + 2]
+    login = (pr.get("author") or {}).get("login") or ""
+    gated = any(l.get("name") == "fleet" for l in pr.get("labels") or []) or login == "app/renovate" or (fleet != "" and login == fleet)
+    listed, changed = len(pr["files"]), pr.get("changedFiles")
+    if gated and ((changed is None and listed >= 100) or ((changed or 0) > listed)):
+        print(max(changed or 0, listed))
+elif "--rawfile" in a and prog.startswith("($list"):
+    total = int(a[a.index("--argjson") + 2])
+    text = open(a[a.index("--rawfile") + 2], encoding="utf-8").read()
+    rows = [line.split("\t") for line in text.split("\n") if line]
+    pr["files"] = [{"path": r[0]} for r in rows]
+    pr["previous_files"] = [{"path": r[1]} for r in rows if len(r) > 1 and r[1]]
+    pr["changedFiles"] = total
+    print(json.dumps(pr))
+else:
+    sys.exit("fake jq: unexpected " + repr(a))
+'@, $utf8)
 [IO.File]::WriteAllText("$dir\step.sh", ($prelude + "`n" + $stepScript + "`n"), $utf8)
 # The PowerShell side's gh (QUEUE_GATE_GH): issue states from fake\issue-<n>.json (a missing file is unreadable), and the
 # release window from fake\window.txt (a count; missing is closed, 'x' is a failed call).
@@ -101,10 +133,10 @@ exit 1
 $mainGate = Join-Path $PSScriptRoot '..\pr_checks.py'
 
 function Set-Fake([string] $Name, [string] $Text) { [IO.File]::WriteAllText("$dir\fake\$Name", $Text, $utf8) }
-function New-Pr([int] $N, [string] $Head, [string[]] $Files = @('core/src/lib.rs'), [string[]] $Labels = @('fleet'), [string] $Author = 'fleet-account', $Body = 'No issue: a fixture', [int[]] $Linked = @(), [switch] $NoSelfReview, [string] $Base = 'main') {
+function New-Pr([int] $N, [string] $Head, [string[]] $Files = @('core/src/lib.rs'), [string[]] $Labels = @('fleet'), [string] $Author = 'fleet-account', $Body = 'No issue: a fixture', [int[]] $Linked = @(), [switch] $NoSelfReview, [string] $Base = 'main', [int] $Changed = -1) {
     # merge.ps1's rules are read again at the gate (#2192): a body carries the Self-review line unless the case is about it.
     if (-not $NoSelfReview) { $Body = "$Body`nSelf-review: done (1 finding, 1 fixed)" }
-    $pr = @{ number = $N; baseRefName = $Base; changedFiles = @($Files).Count; headRefOid = $Head; author = @{ login = $Author }; body = $Body
+    $pr = @{ number = $N; baseRefName = $Base; changedFiles = $(if ($Changed -ge 0) { $Changed } else { @($Files).Count }); headRefOid = $Head; author = @{ login = $Author }; body = $Body
         closingIssuesReferences = @($Linked | ForEach-Object { @{ number = $_; repository = @{ name = 'n'; owner = @{ login = 'o' } } } }); labels = @($Labels | ForEach-Object { @{ name = $_ } }); files = @($Files | ForEach-Object { @{ path = $_ } }) }
     Set-Fake "pr-$N.json" ($pr | ConvertTo-Json -Depth 4 -Compress)
 }
@@ -264,6 +296,68 @@ try {
     $r = Invoke-Gate $ref7
     Check ($r.Code -eq 0) "main without stray-closing.ps1 skips the check (exit $($r.Code): $($r.Out))"
     Copy-Item -LiteralPath (Join-Path $PSScriptRoot 'stray-closing.ps1') -Destination "$dir\base\scripts\fleet" -Force
+    New-Pr 7 $h7
+    # #2435: gh lists 100 files; the step reads the rest from the REST API, so a long PR without android/ needs no QA pass.
+    $first100 = @(1..100 | ForEach-Object { "core/f$_.rs" })
+    $core120 = @(1..120 | ForEach-Object { "core/f$_.rs" })
+    Set-Statuses $h7 @('mailbot-review/cleared')
+    $calls = "$dir\fake\rest-calls"
+    New-Pr 7 $h7 $first100 -Changed 120
+    Set-Fake 'files-7.tsv' (($core120 -join "`n") + "`n")
+    Remove-Item -LiteralPath $calls -ErrorAction SilentlyContinue
+    $r = Invoke-Gate $ref7
+    Check ($r.Code -eq 0 -and @(Get-Content $calls).Count -eq 1) "120 files with none under android/ pass without QA, after one REST read (exit $($r.Code): $($r.Out))"
+    $withAndroid = @($core120[0..108]) + @('android/app/src/main/A.kt') + @($core120[110..119])
+    Set-Fake 'files-7.tsv' (($withAndroid -join "`n") + "`n")
+    $r = Invoke-Gate $ref7
+    Check ($r.Code -ne 0 -and $r.Out -match 'no QA pass') "an android/ file at position 110 needs QA (exit $($r.Code): $($r.Out))"
+    Set-Statuses $h7 @('mailbot-qa/passed', 'mailbot-review/cleared')
+    $r = Invoke-Gate $ref7
+    Check ($r.Code -eq 0) "and passes with QA's pass on the head (exit $($r.Code): $($r.Out))"
+    Set-Statuses $h7 @('mailbot-review/cleared')
+    $moved = @($core120[0..118]) + @("core/x.kt`tandroid/app/src/main/x.kt")
+    Set-Fake 'files-7.tsv' (($moved -join "`n") + "`n")
+    $r = Invoke-Gate $ref7
+    Check ($r.Code -ne 0 -and $r.Out -match 'no QA pass') "a file moved out of android/ needs QA (exit $($r.Code): $($r.Out))"
+    # Old paths are for the android/ rule only: a docs-only PR of 120 files with a rename (from a non-docs path) is still docs-only.
+    $docs120 = @(1..119 | ForEach-Object { "docs/p$_.md" }) + @("docs/new.md`told/code.rs")
+    New-Pr 7 $h7 @(1..100 | ForEach-Object { "docs/p$_.md" }) -Changed 120 -NoSelfReview
+    Set-Fake 'files-7.tsv' (($docs120 -join "`n") + "`n")
+    $r = Invoke-Gate $ref7
+    Check ($r.Code -eq 0 -and $r.Out -notmatch 'Self-review') "a docs-only PR of 120 files with a rename stays docs-only (exit $($r.Code): $($r.Out))"
+    New-Pr 7 $h7 $first100 -Changed 120
+    # A failed or short read leaves the list as gh gave it, and the gate fails closed.
+    Remove-Item -LiteralPath "$dir\fake\files-7.tsv"
+    $r = Invoke-Gate $ref7
+    Check ($r.Code -ne 0 -and $r.Out -match 'no QA pass') "a failed REST read fails closed (exit $($r.Code): $($r.Out))"
+    Set-Fake 'files-7.tsv' ((@($core120[0..104]) -join "`n") + "`n")
+    $r = Invoke-Gate $ref7
+    Check ($r.Code -ne 0 -and $r.Out -match 'no QA pass') "a short REST read fails closed (exit $($r.Code): $($r.Out))"
+    # More than 3000 files: the REST list stops at 3000 names, short of changedFiles.
+    New-Pr 7 $h7 $first100 -Changed 3001
+    Set-Fake 'files-7.tsv' ((@(1..3000 | ForEach-Object { "core/g$_.rs" }) -join "`n") + "`n")
+    $r = Invoke-Gate $ref7
+    Check ($r.Code -ne 0 -and $r.Out -match 'no QA pass') "3001 files, 3000 listed: fails closed (exit $($r.Code): $($r.Out))"
+    # No changedFiles and exactly 100 files: can't be known to be whole, so it is read; 3000 names then fail closed.
+    Set-Fake 'pr-7.json' ('{"headRefOid":"' + $h7 + '","author":{"login":"fleet-account"},"labels":[{"name":"fleet"}],"body":"Closes #50\nSelf-review: done (1 finding, 1 fixed)","files":[' + (($first100 | ForEach-Object { '{"path":"' + $_ + '"}' }) -join ',') + ']}')
+    Set-Fake 'files-7.tsv' (($core120 -join "`n") + "`n")
+    $r = Invoke-Gate $ref7
+    Check ($r.Code -eq 0) "no changedFiles and 100 files: the full list decides (exit $($r.Code): $($r.Out))"
+    Set-Fake 'files-7.tsv' ((@(1..3000 | ForEach-Object { "core/g$_.rs" }) -join "`n") + "`n")
+    $r = Invoke-Gate $ref7
+    Check ($r.Code -ne 0 -and $r.Out -match 'no QA pass') "no changedFiles and 3000 names: fails closed (exit $($r.Code): $($r.Out))"
+    # 100 files with changedFiles 100, and a short PR: no REST read at all.
+    New-Pr 7 $h7 $first100
+    Remove-Item -LiteralPath $calls -ErrorAction SilentlyContinue
+    $r = Invoke-Gate $ref7
+    Check ($r.Code -eq 0 -and -not (Test-Path $calls)) "100 files with changedFiles 100: no REST read (exit $($r.Code): $($r.Out))"
+    New-Pr 7 $h7
+    $r = Invoke-Gate $ref7
+    Check ($r.Code -eq 0 -and -not (Test-Path $calls)) "a short PR: no REST read (exit $($r.Code): $($r.Out))"
+    # A PR that isn't the fleet's is never read at all.
+    New-Pr 7 $h7 $first100 -Changed 120 -Labels @() -Author 'the-maintainer'
+    $r = Invoke-Gate $ref7
+    Check ($r.Code -eq 0 -and -not (Test-Path $calls)) "a maintainer's PR makes no REST read (exit $($r.Code): $($r.Out))"
     New-Pr 7 $h7
     # Not a queue ref: fails closed.
     $r = Invoke-Gate 'main'

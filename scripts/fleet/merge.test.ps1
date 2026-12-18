@@ -295,6 +295,11 @@ try {
     Remove-Item Env:FAKE_PR_FILES_FAIL
     $env:FAKE_PR_FILES = (@(1..105 | ForEach-Object { "core/f$_.rs" })) -join "`n"
     Test-Merge '112 files, the paginated call comes back short' (New-Pr -Files $first100 -ChangedFiles 112) 2 'file list is cut short \(100 of 112\)'
+    # #2435: a 116-file PR with no android/ file passes without QA once the full list is read; a file moved out of android/ doesn't.
+    $env:FAKE_PR_FILES = (@(1..116 | ForEach-Object { "core/f$_.rs" })) -join "`n"
+    Test-Merge '116 files, none under android/, full read' (New-Pr -Files $first100 -ChangedFiles 116) 0 'passes every check \(dry run' -Extra @('-DryRun')
+    $env:FAKE_PR_FILES = (@(1..115 | ForEach-Object { "core/f$_.rs" }) + @("core/x.kt`tandroid/app/src/main/x.kt")) -join "`n"
+    Test-Merge '116 files, one moved out of android/' (New-Pr -Files $first100 -ChangedFiles 116) 2 'it changes 1 file\(s\) under android/ and QA hasn''t passed'
     Remove-Item Env:FAKE_PR_FILES
     # #1866: a negated sentence is no dependency.
     foreach ($neg in @('Nothing here depends on #99', 'Nothing depends on #99',
