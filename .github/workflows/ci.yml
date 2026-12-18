@@ -14,7 +14,8 @@
 #   android-test  the app's unit tests
 #   android-apk   the debug build and its checks; uploads the debug APK
 #                 (android-debug-apk, which QA installs) and the device tests' APK
-#                 (android-debug-androidtest-apk, #1494); the release build too,
+#                 (android-debug-androidtest-apk, #1494) and a debug APK with the
+#                 crypto screens on (android-debug-apk-crypto-ui, #2530); the release build too,
 #                 in the merge queue, on pushes to main and by hand (#1542)
 #   windows-lint  fmt and clippy of the core on Windows, to keep it portable
 #   windows       the core's tests on Windows, in three parallel shards (#1617, #2360)
@@ -933,6 +934,60 @@ jobs:
         with:
           name: android-debug-androidtest-apk
           path: android/app/build/outputs/apk/androidTest/debug/*.apk
+          retention-days: 7
+          if-no-files-found: error
+
+      # A second debug APK with the OpenPGP and S/MIME screens on (#2530), for QA's flag-on pass
+      # (#529) without a local build. Built after both uploads above, since it replaces app-debug.apk
+      # in place. The core is already built for debug, so only BuildConfig, the Kotlin, dex and
+      # packaging run again. The log shows each APK's flag, read from the generated BuildConfig: off
+      # in android-debug-apk, on here. Release ignores the property (build.gradle.kts), and the
+      # release step below runs without it.
+      - name: Debug APK with the crypto screens on
+        working-directory: android
+        env:
+          ANDROID_NDK_HOME: ${{ env.ANDROID_HOME }}/ndk/${{ env.NDK_VERSION }}
+        run: |
+          # The debug BuildConfig's CRYPTO_UI line: from the generated source, or with javap if AGP
+          # emits BuildConfig as bytecode (a jar, or a loose class). The device tests' BuildConfig
+          # has no such field, so it is left out.
+          crypto_ui() {
+            local f
+            f=$(find app/build/generated -path '*/buildConfig/debug/*' -name BuildConfig.java | head -n 1)
+            if [ -n "$f" ]; then
+              grep -h 'CRYPTO_UI' "$f"
+              return
+            fi
+            f=$(find app/build/intermediates -path '*debug*' -not -path '*ndroidTest*' -iname '*buildconfig*.jar' | head -n 1)
+            if [ -n "$f" ]; then
+              javap -constants -cp "$f" app.mailcrane.BuildConfig | grep 'CRYPTO_UI'
+              return
+            fi
+            f=$(find app/build/intermediates -path '*debug*' -not -path '*ndroidTest*' -name BuildConfig.class | head -n 1)
+            if [ -n "$f" ]; then
+              javap -constants "$f" | grep 'CRYPTO_UI'
+              return
+            fi
+            echo "::error title=crypto-ui APK::no debug BuildConfig under app/build" >&2
+            return 1
+          }
+          expect() {
+            local line
+            line=$(crypto_ui)
+            echo "$1: $line"
+            case "$line" in
+              *"CRYPTO_UI = $2;"*) ;;
+              *) echo "::error title=crypto-ui APK::$1 should have CRYPTO_UI = $2" >&2; return 1 ;;
+            esac
+          }
+          expect android-debug-apk false
+          ./gradlew assembleDebug -PmailcraneCryptoUi=true
+          expect android-debug-apk-crypto-ui true
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: android-debug-apk-crypto-ui
+          path: android/app/build/outputs/apk/debug/*.apk
           retention-days: 7
           if-no-files-found: error
 
