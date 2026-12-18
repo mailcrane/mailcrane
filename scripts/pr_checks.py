@@ -864,8 +864,10 @@ def queue_gate_problem(number, pr, statuses, fleet_account):
     of main) keeps auto-merge armed, and nothing checked it again before it merged (#1088, #1056 on 30
     Nov). ci-ok runs this on the merge group, the one place GitHub can't skip. A fleet PR needs review's
     `mailbot-review/cleared` on its current head, set by the fleet's account, and with any `android/`
-    file QA's `mailbot-qa/passed` too. A file list cut short (`changedFiles` above the files listed, gh
-    lists at most 100) counts as touching android/, as merge.ps1 and auto-queue count it (#1116 review).
+    file QA's `mailbot-qa/passed` too. A file list that is cut short (`changedFiles` above the files listed;
+    gh lists at most 100, so ci.yml's step reads the full list from the REST API first and puts it in `files`,
+    #2435) counts as touching android/, as merge.ps1 and auto-queue count one they can't read in full (#1116
+    review). Without `changedFiles`, a list of 100 or more counts as cut short too.
     Fleet PRs are those with the `fleet` label or by the fleet's account or Renovate, as merge.ps1 takes
     them by author, so taking the label off doesn't skip the gate (#1115 review). The maintainer's own
     unlabelled PRs are theirs. Fails closed with no fleet account.
@@ -882,7 +884,8 @@ def queue_gate_problem(number, pr, statuses, fleet_account):
         )
     head = str(pr.get("headRefOid") or "")
     files = [f.get("path", "") for f in pr.get("files") or []]
-    cut_short = int(pr.get("changedFiles") or 0) > len(files)
+    changed = pr.get("changedFiles")
+    cut_short = len(files) >= 100 if changed is None else int(changed or 0) > len(files)
     android = cut_short or any(p.startswith("android/") for p in files)
     missing = []
     if not _status_success(statuses, REVIEW_STATUS_CONTEXT, fleet_account):
