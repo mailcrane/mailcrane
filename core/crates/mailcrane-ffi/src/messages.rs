@@ -994,20 +994,10 @@ pub(crate) fn get_message_with(
     };
     let stored_len = stored.len();
     let mut listed: Vec<Listed> = stored;
-    // The decrypted entity's own, saved from the opened copy (`save_attachment`); none for text
-    // only content ([`served_entity`]).
-    if protected.opened && !protected.text_only {
+    // The decrypted entity's own, saved from the opened copy (`save_attachment`).
+    if protected.opened {
         if let Some(inner) = &protected.entity {
-            listed.extend(inner.attachments.iter().map(|a| Listed {
-                inline: a.disposition == mailcrane_mime::Disposition::Inline,
-                content_id: a.content_id.clone(),
-                info: AttachmentInfo {
-                    name: display_filename(a.filename.as_deref().unwrap_or_default()),
-                    mime_type: display_mime_type(&a.mime_type),
-                    size: u64::try_from(a.size).unwrap_or(0),
-                    part_id: format!("{PROTECTED_PART_PREFIX}{}", a.part_id),
-                },
-            }));
+            listed.extend(inner_listed(inner, protected.text_only));
         }
     }
     // The stored part the invite card shows (#2043): listed as a file too, it would be an
@@ -1135,10 +1125,36 @@ pub(crate) fn get_message_with(
 }
 
 /// A file for the reader's list, with what `mailcrane_mime::listed_in_order` reads of it.
-struct Listed {
-    info: AttachmentInfo,
-    inline: bool,
-    content_id: Option<String>,
+pub(crate) struct Listed {
+    pub(crate) info: AttachmentInfo,
+    pub(crate) inline: bool,
+    pub(crate) content_id: Option<String>,
+}
+
+/// The opened entity's parts for the reader's list, saved from the opened copy
+/// (`save_attachment`). Text only content's (#667) are listed as plain files, by name, type
+/// and size: none is inline or has a Content-ID, so the body never shows one and nothing
+/// previews it ([`inline_source`] serves none). Opening one is the user's choice, as for any
+/// attachment, in another app.
+pub(crate) fn inner_listed(inner: &mailcrane_mime::ParsedMessage, text_only: bool) -> Vec<Listed> {
+    inner
+        .attachments
+        .iter()
+        .map(|a| Listed {
+            inline: !text_only && a.disposition == mailcrane_mime::Disposition::Inline,
+            content_id: if text_only {
+                None
+            } else {
+                a.content_id.clone()
+            },
+            info: AttachmentInfo {
+                name: display_filename(a.filename.as_deref().unwrap_or_default()),
+                mime_type: display_mime_type(&a.mime_type),
+                size: u64::try_from(a.size).unwrap_or(0),
+                part_id: format!("{PROTECTED_PART_PREFIX}{}", a.part_id),
+            },
+        })
+        .collect()
 }
 
 /// What a protected message's body is built from (#526, #667).
@@ -1490,13 +1506,11 @@ pub(crate) fn decrypted_entity(
         .map(DecryptedEntity))
 }
 
-/// The opened entity whose parts are listed and saved, if any: none for text only content (#667),
-/// where a CBC gadget could plant a part, an HTML file that sends the rest of the plaintext out
-/// when opened.
+/// The opened entity whose parts are listed and saved, if any. Text only content's (#667) are
+/// too, as core's `CryptoStatus::text_only` says: listed without previews ([`inner_listed`]),
+/// never shown inline ([`inline_source`]), saved or opened in another app only when the user
+/// asks.
 pub(crate) fn served_entity(opened: &pgp::Opened) -> Option<&pgp::Content> {
-    if opened.status.text_only() {
-        return None;
-    }
     crate::crypto_status::shown_content(opened).filter(|c| c.kind == pgp::ContentKind::Entity)
 }
 

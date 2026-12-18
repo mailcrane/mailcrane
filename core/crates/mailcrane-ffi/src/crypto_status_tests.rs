@@ -8,7 +8,8 @@
 use super::*;
 use crate::messages::tests::{fixture, header, setup, with_header_and_body};
 use crate::messages::{
-    inline_source, protected_body, served_entity, MessageBody, Protected, ProtectedBody,
+    inline_source, inner_listed, protected_body, served_entity, MessageBody, Protected,
+    ProtectedBody,
 };
 use crate::smime_keys::tests::{bridge, not_installed, FakePlatformSmimeKeys};
 use mailcrane_store::{FolderId, SmimeCertSource};
@@ -178,8 +179,8 @@ fn cbc_without_a_signature_is_shown_as_text_only() {
     assert!(!text.contains('<'), "{text}");
     // No `cid:` image is served for it, from either copy.
     assert_eq!(inline_source(&raw, Some(&opened)), None);
-    // Nor any part: a gadget could plant one (`get_message` lists none, `save_attachment` saves none).
-    assert!(served_entity(&opened).is_none());
+    // Its parts are still served, for the list and `save_attachment` (core's text_only contract).
+    assert!(served_entity(&opened).is_some());
 }
 
 #[test]
@@ -219,7 +220,77 @@ fn text_only_content_never_becomes_html_a_link_or_an_image() {
     assert!(!text.contains("attacker"), "{text}");
     assert!(!text.contains("cid:"), "{text}");
     assert_eq!(inline_source(b"outer", Some(&opened)), None);
-    assert!(served_entity(&opened).is_none());
+}
+
+/// Opened content with an inline `cid:` image and an HTML file, under `integrity`.
+fn opened_with_parts(integrity: pgp::Integrity) -> pgp::Opened {
+    let entity = b"Content-Type: multipart/mixed; boundary=b\r\n\r\n\
+--b\r\nContent-Type: text/html; charset=utf-8\r\n\r\n<p>Hi <img src=\"cid:pic@example.org\"></p>\r\n\
+--b\r\nContent-Type: image/png\r\nContent-ID: <pic@example.org>\r\nContent-Disposition: inline; filename=pic.png\r\nContent-Transfer-Encoding: base64\r\n\r\niVBORw0KGgo=\r\n\
+--b\r\nContent-Type: text/html; name=x.html\r\nContent-Disposition: attachment; filename=x.html\r\n\r\n<img src=\"https://attacker.example.net/?\">\r\n\
+--b--\r\n";
+    let text_only = integrity == pgp::Integrity::Unauthenticated;
+    pgp::Opened {
+        content: Some(pgp::Content {
+            bytes: zeroize::Zeroizing::new(entity.to_vec()),
+            kind: pgp::ContentKind::Entity,
+        }),
+        status: pgp::CryptoStatus {
+            encryption: pgp::Encryption::Decrypted,
+            signature: pgp::Signature::None,
+            coverage: if text_only {
+                pgp::Coverage::Partial
+            } else {
+                pgp::Coverage::Whole
+            },
+            scheme: pgp::Scheme::Smime,
+            smime: Some(pgp::SmimeDetail {
+                integrity: Some(integrity),
+                chain: None,
+                revocation_checked: false,
+            }),
+        },
+    }
+}
+
+#[test]
+fn text_only_parts_are_listed_as_plain_files_with_no_preview() {
+    let opened = opened_with_parts(pgp::Integrity::Unauthenticated);
+    let protected = Protected::of(Some(&opened));
+    assert!(protected.text_only);
+    let entity = protected.entity.as_ref().expect("the parsed entity");
+    let listed = inner_listed(entity, protected.text_only);
+    let names: Vec<&str> = listed.iter().map(|l| l.info.name.as_str()).collect();
+    assert_eq!(names, ["pic.png", "x.html"]);
+    for l in &listed {
+        // Name, type and size only: nothing inline, no Content-ID for the body to show.
+        assert!(!l.inline, "{}", l.info.name);
+        assert_eq!(l.content_id, None, "{}", l.info.name);
+        assert!(l
+            .info
+            .part_id
+            .starts_with(crate::messages::PROTECTED_PART_PREFIX));
+        assert!(!l.info.mime_type.is_empty());
+    }
+    assert_eq!(listed[1].info.mime_type, "text/html");
+    // Saved from the opened copy when asked; no inline image served from it.
+    assert!(served_entity(&opened).is_some());
+    assert_eq!(inline_source(b"outer", Some(&opened)), None);
+    // The body stays text: the image is not shown.
+    let body = protected_body(protected.body, protected.entity, true, true);
+    assert!(!shown_text(&body).contains("cid:"));
+}
+
+#[test]
+fn authenticated_parts_keep_their_inline_image() {
+    let opened = opened_with_parts(pgp::Integrity::Authenticated);
+    let protected = Protected::of(Some(&opened));
+    assert!(!protected.text_only);
+    let listed = inner_listed(protected.entity.as_ref().unwrap(), false);
+    let pic = listed.iter().find(|l| l.info.name == "pic.png").unwrap();
+    assert!(pic.inline);
+    assert_eq!(pic.content_id.as_deref(), Some("pic@example.org"));
+    assert!(inline_source(b"outer", Some(&opened)).is_some());
 }
 
 #[test]
