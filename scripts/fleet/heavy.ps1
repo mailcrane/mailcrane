@@ -1280,12 +1280,14 @@ if ($skipEnd) {
             $restartMutex.Dispose()
         }
     }
-} elseif (-not $isCargo -and -not $isGradle -and $env:RUSTC_WRAPPER -eq 'sccache' -and (Get-Command sccache -ErrorAction SilentlyContinue)) {
+} elseif (-not $isCargo -and -not $isGradle -and (Test-NamesSccache $env:RUSTC_WRAPPER) -and
+    (Get-Command $env:RUSTC_WRAPPER.Trim().Trim('"') -CommandType Application -ErrorAction SilentlyContinue)) {
     # Other commands (a Gradle call that isn't a separate gradlew argument too, #1971): no probe, the server
-    # is only started, with its log.
+    # is only started, with its log. The wrapper's own path when it is one, as above (#1686).
+    $otherSccache = $env:RUSTC_WRAPPER.Trim().Trim('"')
     Initialize-SccacheLog
     $ErrorActionPreference = 'Continue'
-    & sccache --start-server 2>&1 | Out-Null
+    & $otherSccache --start-server 2>&1 | Out-Null
     $ErrorActionPreference = 'Stop'
 }
 # This run, and everything it starts from here on, in a job object of its own (#1673): the watchdog,

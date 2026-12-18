@@ -164,6 +164,56 @@ try {
     Check ($leftPid -gt 0 -and (Wait-Gone $leftPid 90)) "the watchdog stopped the run's ordinary leftover" (Get-Output $dRun)
     Check ($daemonPid -gt 0 -and (Get-Process -Id $daemonPid -ErrorAction SilentlyContinue)) 'the watchdog leaves a shared daemon (adb) running' (Get-Output $dRun)
 
+    # 3a. (#1686) What a spared daemon started inside the run is spared with it, and an ordinary process's
+    # child is not. The stand-in sccache server is a copy of powershell.exe named sccache.exe; it starts a ping
+    # (its "rustc") and sleeps. An ordinary leftover starts a ping of its own, the negative case. The watchdog,
+    # -Cancel and -Release all stop through Stop-HeavyJobProcesses, so this covers the rule for each.
+    $sccExe = Join-Path $tmp 'sccache.exe'
+    Copy-Item (Join-Path $env:SystemRoot 'System32\WindowsPowerShell\v1.0\powershell.exe') $sccExe
+    $sccDaemon = Join-Path $tmp 'scc-daemon.ps1'
+    "param(`$Out, `$ChildFile) `$c = Start-Process '$fastChildExe' -PassThru -WindowStyle Hidden -ArgumentList '-n', '120', '127.0.0.1'; `$c.Id | Set-Content -LiteralPath `$ChildFile; `$PID | Set-Content -LiteralPath `$Out; Start-Sleep -Seconds 120" | Set-Content $sccDaemon
+    $ordLeft = Join-Path $tmp 'scc-ordinary.ps1'
+    "param(`$Out, `$ChildFile) `$c = Start-Process '$fastChildExe' -PassThru -WindowStyle Hidden -ArgumentList '-n', '120', '127.0.0.1'; `$c.Id | Set-Content -LiteralPath `$ChildFile; `$PID | Set-Content -LiteralPath `$Out; Start-Sleep -Seconds 120" | Set-Content $ordLeft
+    $sccTop = Join-Path $tmp 'scc-top.ps1'
+    $f = @{}
+    foreach ($n in 'sd', 'sc', 'od', 'oc') { $f[$n] = Join-Path $tmp "scc-$n.pid" }
+    @"
+`$null = Start-Process powershell.exe -WindowStyle Hidden -ArgumentList @('-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', '$ordLeft', '$($f.od)', '$($f.oc)')
+`$null = Start-Process '$sccExe' -WindowStyle Hidden -ArgumentList @('-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', '$sccDaemon', '$($f.sd)', '$($f.sc)')
+`$until = (Get-Date).AddSeconds(90)
+while ((Get-Date) -lt `$until -and -not ((Test-Path '$($f.od)') -and (Test-Path '$($f.oc)') -and (Test-Path '$($f.sd)') -and (Test-Path '$($f.sc)'))) { Start-Sleep -Milliseconds 200 }
+& '$($waitWatch.Replace("'", "''"))'
+exit 0
+"@ | Set-Content $sccTop
+    $sRun = [pscustomobject]@{ Name = 'sccache' }
+    $p = Start-Process powershell.exe -PassThru -WindowStyle Hidden -RedirectStandardOutput (Join-Path $tmp 'sccache.out') `
+        -RedirectStandardError (Join-Path $tmp 'sccache.err') -ArgumentList @('-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', $heavy,
+        'powershell.exe', '-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', $sccTop)
+    $null = $p.Handle
+    Check ($p.WaitForExit(180000)) 'the run that starts the sccache stand-in ends' (Get-Output $sRun)
+    $ids = @{}
+    foreach ($n in $f.Keys) { $ids[$n] = if ((Test-Path $f[$n]) -and (Get-Content -Raw $f[$n]) -match '\d') { [int]((Get-Content -Raw $f[$n]).Trim()) } else { 0 }; $grandPids += $ids[$n] }
+    # Gone leftover = the watchdog has acted.
+    Check ($ids.od -gt 0 -and (Wait-Gone $ids.od 90)) "the watchdog stopped the run's ordinary leftover" (Get-Output $sRun)
+    Check ($ids.oc -gt 0 -and (Wait-Gone $ids.oc 30)) "an ordinary process's child is stopped too: the rule isn't 'spare everything'" (Get-Output $sRun)
+    Check ($ids.sd -gt 0 -and (Get-Process -Id $ids.sd -ErrorAction SilentlyContinue)) 'the watchdog leaves a shared daemon (sccache) running' (Get-Output $sRun)
+    Check ($ids.sc -gt 0 -and (Get-Process -Id $ids.sc -ErrorAction SilentlyContinue)) 'and the compiler the daemon started inside the run' (Get-Output $sRun)
+    # The creation-time rule, with ids the test makes up: a parent created after its child never spares it.
+    Check (Initialize-FleetJob) 'the job type compiles'
+    $make = { param([hashtable] $Create, [hashtable] $Parent)
+        $c = New-Object 'System.Collections.Generic.Dictionary[int,long]'; foreach ($k in $Create.Keys) { $c[[int]$k] = [long]$Create[$k] }
+        $pa = New-Object 'System.Collections.Generic.Dictionary[int,int]'; foreach ($k in $Parent.Keys) { $pa[[int]$k] = [int]$Parent[$k] }
+        , @($c, $pa) }
+    $sp = New-Object 'System.Collections.Generic.HashSet[int]'; $null = $sp.Add(10)
+    $m = & $make @{ 10 = 100; 11 = 200; 12 = 300 } @{ 11 = 10; 12 = 11 }
+    Check ([FleetJob]::SparedByAncestry(12, $m[0], $m[1], $sp)) 'a deep chain to a spared daemon is spared (rustc under the server, then a linker)'
+    $m = & $make @{ 10 = 500; 11 = 200 } @{ 11 = 10 }
+    Check (-not [FleetJob]::SparedByAncestry(11, $m[0], $m[1], $sp)) 'a process whose parent id was reused by a later process is not spared (created before it)'
+    $m = & $make @{ 11 = 200 } @{ 11 = 10 }
+    Check (-not [FleetJob]::SparedByAncestry(11, $m[0], $m[1], $sp)) 'an orphan whose spared parent is gone is not spared'
+    $m = & $make @{ 20 = 100; 21 = 200 } @{ 20 = 21; 21 = 20 }
+    Check (-not [FleetJob]::SparedByAncestry(20, $m[0], $m[1], $sp)) 'a cycle of reused ids ends, and spares nothing'
+
     # 3b. A run that ends at once, before its watchdog has even started (#2383): no wait for the watchdog here.
     # The run lets go of its job only once the watchdog holds it, so the child is still stopped.
     # The watchdog waits 8 s before its first poll, so the run (a few seconds) is over by then, however fast
