@@ -1411,6 +1411,15 @@ impl<'a> Seen<'a> {
     /// The link colour (#2408): LinkText or VisitedText.
     const LINK: Self = Seen::Either(Rgba::LINK_TEXT, Rgba::VISITED_TEXT);
 
+    /// What it is drawn in: unvisited outside a link, as it is in one state
+    /// only there.
+    fn outside_unless(self, in_link: bool) -> Self {
+        match self {
+            Seen::Either(a, _) if !in_link => Seen::Rgba(a),
+            seen => seen,
+        }
+    }
+
     /// The colours it may be drawn in, as two, one per link state (the
     /// same twice for one colour); `None` for one known only by its text or
     /// not read.
@@ -1656,16 +1665,20 @@ impl Visibility {
         let mut background = Seen::Rgba(Rgba::WHITE);
         // A link with no colour of its own is drawn in the link colour,
         // not the inherited one (#2408): the UA rule is on the `a`.
+        // Outside a link there is one state, unvisited: `-webkit-link` is
+        // LinkText there (#2416 self-review).
+        let mut in_link = false;
         for f in &self.stack {
+            in_link |= f.link;
             if let Some(paint) = &f.color {
-                color = Seen::of(paint, &color);
+                color = Seen::of(paint, &color).outside_unless(in_link);
             } else if f.link && !f.color_from_parent {
                 color = Seen::LINK;
             }
             let Some(paint) = &f.background else {
                 continue;
             };
-            background = over(Seen::of(paint, &color), background);
+            background = over(Seen::of(paint, &color).outside_unless(in_link), background);
         }
         // A colour from the WebView's palette is compared only with the same
         // one; with any other, this can't tell, so the text is seen, as
@@ -3055,6 +3068,34 @@ mod tests {
         );
         // Unvisited: transparent, blue on white. Visited: purple on blue.
         assert_eq!(seen("#fff", "rgb(from currentcolor 0 0 238 / r)"), "x");
+    }
+
+    /// #2416 self-review: outside a link `-webkit-link` is LinkText only,
+    /// as Chromium draws VisitedText for it inside a visited link alone.
+    #[test]
+    fn webkit_link_outside_a_link_is_the_unvisited_colour() {
+        let seen = |outer: &[(&str, String)], inner: &[(&str, String)]| {
+            let mut v = Visibility::default();
+            v.open("td", &[("style", "background-color:#551a8b".to_owned())]);
+            v.open("div", outer);
+            v.open("a", inner);
+            let mut out = String::new();
+            v.push_visible("x", &mut out);
+            out
+        };
+        let href = ("href", "https://example.com/".to_owned());
+        // The div is transparent (r of LinkText is 0): the visited link is
+        // purple on the td's purple.
+        let div = [(
+            "style",
+            "background-color:rgb(from -webkit-link 255 255 255 / r)".to_owned(),
+        )];
+        assert_eq!(seen(&div, std::slice::from_ref(&href)), "");
+        // A div in `-webkit-link` gives LinkText to the text it holds: on a
+        // purple background it is seen, though a visited link's would not be.
+        let div = [("style", "color:-webkit-link".to_owned())];
+        let span_like = [href.clone(), ("style", "color:inherit".to_owned())];
+        assert_eq!(seen(&div, &span_like), "x");
     }
 
     /// #1123: text pushed past reach right or down by anything that moves it, not only a left
