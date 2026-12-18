@@ -147,6 +147,11 @@ scripts/fleet/heavy.ps1 ./gradlew ktlintCheck
 scripts/fleet/heavy.ps1 cargo test -p mailcrane-store
 
 .EXAMPLE
+scripts/fleet/heavy.ps1 cargo clippy '--' -D warnings
+Write the `--` quoted when calling with `&` from Windows PowerShell 5.1, which drops a bare one (#1585): a bare
+`--` there is refused with exit 2 and nothing runs. `powershell -File` and Git Bash (heavy.sh) keep it as it is.
+
+.EXAMPLE
 scripts/fleet/heavy.ps1 -Cancel
 #>
 # No param block: every argument is passed through as it is, so the wrapped command's own options
@@ -155,6 +160,55 @@ scripts/fleet/heavy.ps1 -Cancel
 # (#2020), which is dropped from the command once checked.
 $ErrorActionPreference = 'Stop'
 $Command = @($args)
+
+# A bare `--` after the script name is eaten by Windows PowerShell 5.1 when it calls a script that reads $args
+# (#1585): `& heavy.ps1 cargo clippy -- -D warnings` reaches this script as `cargo clippy -D warnings`, and cargo
+# then answers "unexpected argument '-D'". It can't be put back (nothing says where it stood), so the call is
+# refused (exit 2), with the way to write it. Detected from the call as typed ($MyInvocation.Line): a bare `--`
+# (the parser's operator token) after the heavy.ps1 token on that statement, beyond the `--` strings in $args. No
+# line (powershell -File, -Command from a script block, a dot-sourced test) means no check.
+function Get-DroppedDashDash([string] $Line, [object[]] $Passed) {
+    $line = "$Line"
+    if (-not $line -or $line -notmatch '--') { return $false }
+    try {
+        $errs = $null
+        $tokens = @([System.Management.Automation.PSParser]::Tokenize($line, [ref] $errs))
+    } catch { return $false }
+    # Every call of heavy.ps1 on the line is read on its own (a line can hold two), at nesting depth 0 only: a block
+    # or parenthesis is one argument and PowerShell keeps a `--` inside it. A call is the one that was run when its
+    # words, less its bare `--`, are as many as $args holds; a bare `--` that did arrive makes the counts differ.
+    for ($at = 0; $at -lt $tokens.Count; $at++) {
+        $head = $tokens[$at]
+        if ($head.Type -notin 'String', 'Command', 'CommandArgument' -or $head.Content -notmatch '(^|[\\/])heavy\.ps1$') { continue }
+        $bare = 0
+        $words = 0
+        $depth = 0
+        $skipNext = $false
+        for ($i = $at + 1; $i -lt $tokens.Count; $i++) {
+            $t = $tokens[$i]
+            if ($t.Type -in 'NewLine', 'StatementSeparator', 'Comment') { break }
+            if ($t.Type -eq 'GroupEnd') { if ($depth -eq 0) { break }; $depth--; continue }
+            if ($t.Type -eq 'GroupStart') { if ($depth -eq 0) { $words++ }; $depth++; continue }
+            if ($depth -gt 0) { continue }
+            if ($skipNext) { $skipNext = $false; continue }
+            if ($t.Type -eq 'LineContinuation') { continue }
+            if ($t.Type -eq 'Operator') {
+                if ($t.Content -eq '--') { $bare++; $words++ }
+                elseif ($t.Content -in '|', '&&', '||') { break }
+                elseif ($t.Content -eq ',') { $words-- }      # a,b is one argument
+                elseif ($t.Content -match '^[0-9*]*(>>?|<)$') { $skipNext = $true }      # the redirection's target is no argument
+                continue
+            }
+            $words++
+        }
+        if ($bare -gt 0 -and ($words - $bare) -eq @($Passed).Count) { return $true }
+    }
+    return $false
+}
+if (Get-DroppedDashDash $MyInvocation.Line $args) {
+    Write-Host "heavy: a bare -- is dropped by Windows PowerShell 5.1 before this script sees it, so the command would run without it. Write '--' (quoted), as in: heavy.ps1 cargo clippy '--' -D warnings, or run through powershell -File. Nothing was run."
+    exit 2
+}
 if ($Command.Count -eq 0) {
     Write-Host 'usage: scripts/fleet/heavy.ps1 <command...> | -Cancel | -Release | -Status'
     exit 2

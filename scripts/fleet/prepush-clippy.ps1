@@ -82,19 +82,26 @@ function Publish-ClippySkip([string] $Sha, [string] $Branch) {
     else { Write-Host "prepush: couldn't comment on #$pr."; Write-Host $byHand }
 }
 
-$root = (git rev-parse --show-toplevel).Trim()
+# Runs a native command and leaves its verdict to $LASTEXITCODE (#1585). Under Stop, Windows PowerShell 5.1 turns any
+# stderr line of a native command (a git CRLF warning, even with 2>$null) into a terminating error.
+function Invoke-Native([scriptblock] $Body) {
+    $before = $ErrorActionPreference
+    $ErrorActionPreference = 'Continue'
+    try { & $Body } finally { $ErrorActionPreference = $before }
+}
+$root = (Invoke-Native { git rev-parse --show-toplevel 2>$null }).Trim()
 # powershell -File passes a list as one comma-separated string.
 $Files = @($Files | ForEach-Object { "$_" -split ',' } | Where-Object { $_ })
 if ($Files.Count -eq 0) {
     # A failed diff (no merge base) gives an empty list that would pass the push unchecked: stop instead (#1289).
-    $sinceBase = @(git -C $root diff --name-only --diff-filter=ACMR "$Base...HEAD" 2>$null)
+    $sinceBase = @(Invoke-Native { git -C $root diff --name-only --diff-filter=ACMR "$Base...HEAD" 2>$null })
     if ($LASTEXITCODE -ne 0) {
         Write-Host "prepush: no merge base with $Base; fetch it (git fetch origin main) and run again"
         exit 2
     }
     $Files = $sinceBase +
-        @(git -C $root diff --name-only --diff-filter=ACMR HEAD) +
-        @(git -C $root ls-files --others --exclude-standard) | Where-Object { $_ } | Sort-Object -Unique
+        @(Invoke-Native { git -C $root diff --name-only --diff-filter=ACMR HEAD 2>$null }) +
+        @(Invoke-Native { git -C $root ls-files --others --exclude-standard 2>$null }) | Where-Object { $_ } | Sort-Object -Unique
 }
 
 # Files in the core workspace that clippy's result depends on.
@@ -147,11 +154,15 @@ $heavy = if ($env:MAILCRANE_PREPUSH_HEAVY) { $env:MAILCRANE_PREPUSH_HEAVY } else
 $wait = if ($env:MAILCRANE_PREPUSH_CLIPPY_WAIT) { $env:MAILCRANE_PREPUSH_CLIPPY_WAIT } else { '120' }
 $before = $env:MAILCRANE_HEAVY_MAX_WAIT_SECONDS
 $env:MAILCRANE_HEAVY_MAX_WAIT_SECONDS = $wait
+$errorBefore = $ErrorActionPreference
 try {
-    # A child process, not `&` on the script: PowerShell would take the `--` for itself.
+    # A child process, not `&` on the script: PowerShell would take the `--` for itself. Under Stop (a caller's, or a
+    # dot-sourced test's) a stderr line from it, with stderr merged, would be an error: its exit code is the verdict (#1585).
+    $ErrorActionPreference = 'Continue'
     & (Get-Process -Id $PID).Path -NoProfile -ExecutionPolicy Bypass -File $heavy @cargoArgs
     $code = $LASTEXITCODE
 } finally {
+    $ErrorActionPreference = $errorBefore
     $env:MAILCRANE_HEAVY_MAX_WAIT_SECONDS = $before
     $env:CARGO_TARGET_DIR = $targetBefore
 }
@@ -166,7 +177,7 @@ switch ($code) {
         # Clippy's file list described HEAD ($Base...HEAD), so only a pushed commit that is HEAD gets the marker
         # (review, #2132). As the git hook, prepush.sh passes each pushed branch and its commit ("none" when the
         # push holds no branch, such as a tag); run by hand, it's HEAD and the checked-out branch.
-        $headSha = "$(& git rev-parse HEAD 2>$null)".Trim().ToLowerInvariant()
+        $headSha = "$(Invoke-Native { git rev-parse HEAD 2>$null })".Trim().ToLowerInvariant()
         if ($headSha -notmatch '^[0-9a-f]{40}$') {
             Write-Host "prepush: clippy didn't run (heavy.ps1 busy) and HEAD couldn't be read, so the skip can't be recorded."
             exit 4
@@ -177,7 +188,7 @@ switch ($code) {
                     [pscustomobject]@{ Sha = "$sha".ToLowerInvariant(); Branch = "$branch" }
                 })
         } else {
-            $refs = @([pscustomobject]@{ Sha = $headSha; Branch = "$(& git rev-parse --abbrev-ref HEAD 2>$null)".Trim() })
+            $refs = @([pscustomobject]@{ Sha = $headSha; Branch = "$(Invoke-Native { git rev-parse --abbrev-ref HEAD 2>$null })".Trim() })
         }
         $pushed = @($refs | Where-Object { $_.Sha -eq $headSha })
         if ($pushed.Count -eq 0) {

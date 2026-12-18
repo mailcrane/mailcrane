@@ -31,15 +31,24 @@ param(
 )
 $ErrorActionPreference = 'Stop'
 
+# Runs a native command (or a child powershell) and leaves its verdict to $LASTEXITCODE (#1585). Under Stop, Windows
+# PowerShell 5.1 turns a native command's stderr line into a terminating error when the caller merges stderr (2>&1),
+# so a check that passed but printed "Checking ..." failed the push. A real failure is still its non-zero exit code.
+function Invoke-Native([scriptblock] $Body) {
+    $before = $ErrorActionPreference
+    $ErrorActionPreference = 'Continue'
+    try { & $Body } finally { $ErrorActionPreference = $before }
+}
+
 # Rule 130 (#1051): no push while the branch's last CI run is still queued; a re-push cancels it.
-& (Get-Process -Id $PID).Path -NoProfile -ExecutionPolicy Bypass -File (Join-Path $PSScriptRoot 'prepush-queue.ps1') @(if ($Force) { '-Force' })
+Invoke-Native { & (Get-Process -Id $PID).Path -NoProfile -ExecutionPolicy Bypass -File (Join-Path $PSScriptRoot 'prepush-queue.ps1') @(if ($Force) { '-Force' }) }
 if ($LASTEXITCODE -ne 0) { exit 1 }
 
 $KtlintVersion = '1.5.0'
 $KtlintSha256 = 'a27854622198800f50971a049dcdba38f2105d47e7e7258786c7d28045c5735d'
 $KtlintUrl = "https://repo1.maven.org/maven2/com/pinterest/ktlint/ktlint-cli/$KtlintVersion/ktlint-cli-$KtlintVersion-all.jar"
 
-$root = (git rev-parse --show-toplevel).Trim()
+$root = (Invoke-Native { git rev-parse --show-toplevel 2>$null }).Trim()
 Set-Location $root
 
 # The branch's changes against the base, plus anything not committed yet:
@@ -47,15 +56,15 @@ Set-Location $root
 # An empty list from a failed diff would pass the push unchecked, so a missing merge base stops it (#1289). Under
 # Stop, Windows PowerShell 5.1 turns git's stderr into an error, so the diff runs under Continue.
 $ErrorActionPreference = 'Continue'
-$sinceBase = @(git diff --name-only --diff-filter=ACMR "$Base...HEAD" 2>$null)
+$sinceBase = @(Invoke-Native { git diff --name-only --diff-filter=ACMR "$Base...HEAD" 2>$null })
 $diffCode = $LASTEXITCODE
 $ErrorActionPreference = 'Stop'
 if ($diffCode -ne 0) {
     Write-Host "prepush: no merge base with $Base; fetch it (git fetch origin main) and run again"
     exit 2
 }
-$changed = $sinceBase + @(git diff --name-only --diff-filter=ACMR HEAD) +
-    @(git ls-files --others --exclude-standard) |
+$changed = $sinceBase + @(Invoke-Native { git diff --name-only --diff-filter=ACMR HEAD 2>$null }) +
+    @(Invoke-Native { git ls-files --others --exclude-standard 2>$null }) |
     Where-Object { $_ } | Sort-Object -Unique
 $kotlin = @($changed | Where-Object { $_ -match '^android/.*\.kts?$' -and $_ -notmatch '/build/' })
 $rust = @($changed | Where-Object { $_ -match '^core/' })
@@ -89,7 +98,7 @@ if ($kotlin.Count -gt 0) {
         $studio = 'C:\Program Files\Android\Android Studio\jbr\bin\java.exe'
         if (Test-Path $studio) { $java = $studio }
     }
-    & $java -jar $jar --relative @kotlin
+    Invoke-Native { & $java -jar $jar --relative @kotlin }
     if ($LASTEXITCODE -eq 0) {
         Write-Host "prepush: ktlint ok ($($kotlin.Count) file(s))"
     } else {
@@ -101,7 +110,7 @@ if ($kotlin.Count -gt 0) {
 if ($rust.Count -gt 0) {
     Push-Location (Join-Path $root 'core')
     try {
-        cargo fmt --all --check
+        Invoke-Native { cargo fmt --all --check }
         if ($LASTEXITCODE -eq 0) {
             Write-Host 'prepush: cargo fmt ok'
         } else {
@@ -116,7 +125,7 @@ if ($rust.Count -gt 0) {
     if (-not $failed) {
         # Run by hand, the push is HEAD: no pushed refs from a hook (prepush.sh sets them, #2130).
         Remove-Item Env:MAILCRANE_PREPUSH_REFS -ErrorAction SilentlyContinue
-        & (Get-Process -Id $PID).Path -NoProfile -ExecutionPolicy Bypass -File (Join-Path $PSScriptRoot 'prepush-clippy.ps1') -Base $Base
+        Invoke-Native { & (Get-Process -Id $PID).Path -NoProfile -ExecutionPolicy Bypass -File (Join-Path $PSScriptRoot 'prepush-clippy.ps1') -Base $Base }
         if ($LASTEXITCODE -ne 0) { $failed = $true }
     }
 }
@@ -125,7 +134,7 @@ if ($rust.Count -gt 0) {
 # (#1201). The child process starts only for such a change, with the files it needs (#1201 review).
 $workflow = @($changed | Where-Object { $_ -match '^\.github/(workflows/[^/]+\.ya?ml|actions/.+|actionlint\.yaml)$' })
 if ($workflow.Count -gt 0) {
-    & (Get-Process -Id $PID).Path -NoProfile -ExecutionPolicy Bypass -File (Join-Path $PSScriptRoot 'prepush-actionlint.ps1') -Base $Base -Files ($workflow -join ',')
+    Invoke-Native { & (Get-Process -Id $PID).Path -NoProfile -ExecutionPolicy Bypass -File (Join-Path $PSScriptRoot 'prepush-actionlint.ps1') -Base $Base -Files ($workflow -join ',') }
     if ($LASTEXITCODE -ne 0) { $failed = $true }
 }
 
@@ -140,7 +149,7 @@ if ($fleetTests.Count -gt 0) {
         $m = [regex]::Match((Get-Content -Raw -LiteralPath $ciYml), 'run-fleet-tests\.ps1[^\r\n]*-Shards (\d+)')
         if ($m.Success) { $shards = [int]$m.Groups[1].Value }
     }
-    & (Get-Process -Id $PID).Path -NoProfile -ExecutionPolicy Bypass -File (Join-Path $PSScriptRoot 'run-fleet-tests.ps1') -CheckTimes -Dir (Join-Path $root 'scripts/fleet') -Shards $shards
+    Invoke-Native { & (Get-Process -Id $PID).Path -NoProfile -ExecutionPolicy Bypass -File (Join-Path $PSScriptRoot 'run-fleet-tests.ps1') -CheckTimes -Dir (Join-Path $root 'scripts/fleet') -Shards $shards }
     if ($LASTEXITCODE -ne 0) { $failed = $true }
 }
 # The fleet tests that belong to the changed scripts/fleet/*.ps1 or *.sh (#1588), within a time budget: a red one fails the push.
