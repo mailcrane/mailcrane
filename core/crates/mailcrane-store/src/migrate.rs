@@ -74,6 +74,7 @@ pub(crate) const MIGRATIONS: &[&str] = &[
     include_str!("../migrations/0066_jmap_search_rows.sql"),
     include_str!("../migrations/0067_smime_certs.sql"),
     include_str!("../migrations/0068_security_scheme.sql"),
+    include_str!("../migrations/0069_jmap_identity_reread.sql"),
 ];
 
 /// The first line of a migration that rebuilds a table others reference
