@@ -291,6 +291,46 @@ try {
     Check (@($j.reverts) -notcontains 'other.txt') 'C3 other.txt is not under REVERTS'
     G switch -q main | Out-Null
 
+    # C4 to C6 (#1587 review): a conflict is EDITED even when nothing else changed, and a hand edit that
+    # undoes main's work stays under REVERTS. third.txt is changed by main in the same commit that conflicts.
+    G switch -q main | Out-Null
+    Write-File 'conflict.txt' "base 4`n"; Write-File 'third.txt' "third v1`n"
+    $c4Base = Commit 'conflict base 4'
+    G switch -q -c cpr4 $c4Base | Out-Null
+    Write-File 'conflict.txt' "pr side 4`n"
+    $c4Reviewed = Commit 'pr changes conflict.txt again'
+    G switch -q main | Out-Null
+    Write-File 'conflict.txt' "main side 4`n"; Write-File 'third.txt' "third v2, from main`n"
+    $c4Main = Commit 'main changes conflict.txt and third.txt'
+
+    # C4. The merge resolves the conflict and puts third.txt back to v1, undoing main's change: both are named
+    # under EDITED, and third.txt stays under REVERTS.
+    G switch -q cpr4 | Out-Null
+    & git -C $repo merge --no-commit --no-ff main 2>&1 | Out-Null
+    Write-File 'conflict.txt' "resolved 4`n"
+    Write-File 'third.txt' "third v1`n"
+    $c4Head = Commit 'Merge branch main'
+    $j = & $json $c4Head $c4Reviewed
+    Check ($j.verdict -eq 'EDITED' -and (@($j.why) -join ' ') -match 'resolved by hand in: conflict\.txt, third\.txt' -and @($j.reverts) -contains 'third.txt') "C4 a hand edit that undoes main's change is EDITED and stays under REVERTS (got: $($j | ConvertTo-Json -Compress))"
+
+    # C5. The conflict committed as merge-tree wrote it, markers and all: the tree equals the written tree, and
+    # it is still EDITED, not clearable.
+    $mtLines = @(& git -C $repo merge-tree --write-tree --name-only --no-messages $c4Reviewed $c4Main 2>$null)
+    $mtTree = "$($mtLines[0])".Trim()
+    $c5Head = "$(G commit-tree $mtTree -p $c4Reviewed -p $c4Main -m 'Merge branch main')".Trim()
+    $j = & $json $c5Head $c4Reviewed
+    Check ($j.verdict -eq 'EDITED' -and $j.clearable -eq $false -and (@($j.why) -join ' ') -match 'resolved by hand in: .*conflict\.txt') "C5 a conflict committed with its markers is EDITED, not clearable (got: $($j | ConvertTo-Json -Compress))"
+    $r = Run $c5Head $c4Reviewed
+    Check ($r.Code -eq 1 -and $r.Out -match 'rule 23: EDITED') 'C5 exits 1'
+
+    # C6. The same for a rebase: the replayed commit holds the written tree, markers and all.
+    $mtLines = @(& git -C $repo merge-tree --write-tree --name-only --no-messages "--merge-base=$c4Base" $c4Reviewed $c4Main 2>$null)
+    $mtTree = "$($mtLines[0])".Trim()
+    $c6Head = "$(G commit-tree $mtTree -p $c4Main -m 'pr changes conflict.txt again')".Trim()
+    $j = & $json $c6Head $c4Reviewed
+    Check ($j.kind -eq 'rebase' -and $j.verdict -eq 'EDITED' -and $j.clearable -eq $false -and (@($j.why) -join ' ') -match 'has conflicts, resolved by hand in: .*conflict\.txt') "C6 a rebase with its conflict markers committed is EDITED, not clearable (got: $($j | ConvertTo-Json -Compress))"
+    G switch -q main | Out-Null
+
     # 9. -Json for review's routine: clearable only for UNEDITED without REVERTS.
     $j = & powershell.exe -NoProfile -ExecutionPolicy Bypass -File $check -Head $twice -ReviewedHead $reviewed -Main main -RepoDir $repo -Json 2>$null | ConvertFrom-Json
     Check ($j.verdict -eq 'UNEDITED' -and $j.clearable -eq $true -and $j.head -eq $twice) '-Json: an unedited chain is clearable'
