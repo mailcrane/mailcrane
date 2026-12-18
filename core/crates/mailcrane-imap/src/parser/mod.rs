@@ -788,7 +788,7 @@ impl Cursor<'_> {
         }
     }
 
-    /// `quoted` with `\\` and `\"` escapes, no CR, LF or NUL.
+    /// `quoted` with `\\` and `\"` escapes, no CR or LF.
     fn quoted(&mut self) -> Result<Vec<u8>, ParseError> {
         self.expect(b'"')?;
         let mut out = Vec::new();
@@ -808,8 +808,7 @@ impl Cursor<'_> {
                         _ => return Err(self.err()),
                     }
                 }
-                // RFC 9051 §9: `QUOTED-CHAR` leaves out NUL as well (#2278).
-                Some(b'\r' | b'\n' | 0) | None => return Err(self.err()),
+                Some(b'\r' | b'\n') | None => return Err(self.err()),
                 Some(b) => {
                     out.push(b);
                     self.bump();

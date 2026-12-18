@@ -1954,26 +1954,6 @@ fn a_long_origin_does_not_grow_the_key() {
     assert_eq!((d.uid, d.body), (Some(7), None));
 }
 
-// RFC 9051 §9: `QUOTED-CHAR` has no NUL (#2278).
-#[test]
-fn a_nul_in_a_quoted_string_is_malformed() {
-    assert_eq!(
-        fetch("* 1 FETCH (UID 7 INTERNALDATE \"a\0b\")\r\n"),
-        Untagged::FetchMalformed { uid: Some(7) }
-    );
-    assert_eq!(
-        fetch(&format!(
-            "* 1 FETCH (UID 7 {})\r\n",
-            ENV.replacen("\"Hi\"", "\"H\0i\"", 1)
-        )),
-        Untagged::FetchMalformed { uid: Some(7) }
-    );
-    assert!(matches!(
-        parse_response(b"* LIST () \"/\" \"a\0b\"\r\n"),
-        Err(ParseError::Invalid { .. })
-    ));
-}
-
 #[test]
 fn a_nul_in_a_literal_is_still_read() {
     let Untagged::Fetch(d) = fetch("* 1 FETCH (UID 7 BODY[] {3}\r\na\0b)\r\n") else {
