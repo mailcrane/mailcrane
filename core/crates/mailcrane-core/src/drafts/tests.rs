@@ -2131,6 +2131,52 @@ async fn a_leftover_unread_on_every_pass_is_forgotten_after_five() {
     }
 }
 
+/// A live draft's own leftover unread on every pass (#2478 review): no
+/// limit, it stays a leftover, so once the server sends the copy again it
+/// is known as ours and deleted, never kept as a conflict draft.
+#[tokio::test]
+async fn a_live_drafts_leftover_unread_past_the_limit_never_becomes_a_conflict() {
+    let imap = fake(&[], true).await;
+    let store = Store::open_in_memory().expect("store");
+    let account = setup(&imap, &store).await;
+    let id = save_draft(&store, account, None, &fields("Version one"), NOW).expect("saved");
+    upload_losing_the_append_ok(&imap, &store, account, NOW).await;
+    let leftover = live_drafts(&imap)
+        .await
+        .iter()
+        .map(|(uid, _)| *uid)
+        .max()
+        .expect("the lost APPEND's copy");
+    imap.mailbox().set_nil_body("Drafts", leftover, true).await;
+
+    for pass in 1..=UNREAD_PASSES_MAX + 1 {
+        let report = upload(&imap, &store, account, LATER + i64::from(pass)).await;
+        assert_eq!(report.conflicts, 0, "pass {pass}");
+        assert_eq!(
+            store.draft_upload_leftovers(account).expect("read").len(),
+            1,
+            "pass {pass}: kept"
+        );
+    }
+    let received = imap.received_commands().await;
+    assert!(deletes(&received).is_empty(), "{received:?}");
+
+    // Readable again, and the draft edited: the old copies go, no conflict.
+    imap.mailbox().set_nil_body("Drafts", leftover, false).await;
+    save_draft(&store, account, Some(id), &fields("Version two"), LATER * 2).expect("saved");
+    let report = upload(&imap, &store, account, LATER * 3).await;
+    assert_eq!((report.uploaded, report.conflicts), (1, 0));
+    let drafts = store.list_drafts(account).expect("list");
+    assert_eq!(drafts.len(), 1, "no conflict draft: {drafts:?}");
+    let live = live_drafts(&imap).await;
+    assert_eq!(live.len(), 1, "{live:?}");
+    assert!(live[0].1.contains("Version two"), "{live:?}");
+    assert!(store
+        .draft_upload_leftovers(account)
+        .expect("read")
+        .is_empty());
+}
+
 /// The server recovers on pass 3 (#2478): the copy is read, found ours and
 /// deleted, and the leftover goes; the count it had doesn't matter.
 #[tokio::test]

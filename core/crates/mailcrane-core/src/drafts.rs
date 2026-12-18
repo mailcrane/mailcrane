@@ -636,11 +636,12 @@ async fn remove_leftovers(
         // to upload: its upload clears the floor, so the window doesn't stay
         // open (#2205 review). A clean one keeps its own copy (`kept`) and
         // the leftovers go. Message-IDs are unique among drafts.
-        let restored = store
+        let live = store
             .find_draft(&leftover.message_id_header)
             .map_err(store_error)?
-            .filter(|d| d.account_id == account && d.dirty);
-        if let (false, Some(draft)) = (void, &restored) {
+            .filter(|d| d.account_id == account);
+        let restored = live.as_ref().filter(|d| d.dirty);
+        if let (false, Some(draft)) = (void, restored) {
             let own = store
                 .draft_upload_floor(draft.id)
                 .map_err(store_error)?
@@ -678,7 +679,11 @@ async fn remove_leftovers(
                 // UNREAD_PASSES_MAX such passes (#2478); then the
                 // leftover is forgotten and its copies stay on the server,
                 // never deleted unchecked. The count is in the store, so a
-                // restarted app still reaches the limit.
+                // restarted app still reaches the limit. Only for a deleted
+                // draft's: a draft still here would take the copy, once
+                // read, as another client's and keep it as a conflict
+                // (#2478 review), so its leftover stays, tried each pass.
+                Ok(Removal::Unread) if live.is_some() => continue,
                 Ok(Removal::Unread) => {
                     let passes = store
                         .note_draft_upload_leftover_unread(leftover.id)
