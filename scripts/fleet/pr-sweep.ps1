@@ -497,10 +497,11 @@ function Get-SweepRows($Data, [datetime] $At, [scriptblock] $ClearedOf, [scriptb
         if ($commit -and $commit.statusCheckRollup) {
             $checks = @($commit.statusCheckRollup.contexts.nodes | Where-Object { $_.name })
         }
-        # A dispatched run (workflow_dispatch, #2441) is not in the rollup: for a ready PR with no ci-ok there, the head's
-        # own check runs are read ($HeadRunsOf, once per head), so a green dispatched run shows green, not none. A failed
-        # read leaves it none.
-        if ($HeadRunsOf -and -not $pr.isDraft -and $pr.headRefOid -and -not ($checks | Where-Object { $_.name -eq 'ci-ok' })) {
+        # A dispatched run (workflow_dispatch, #2441) is not in the rollup. For a ready PR whose newest rollup ci-ok is not
+        # green (or has none), the head's own check runs are read ($HeadRunsOf) and merged in, as merge.ps1 does, so a newer
+        # dispatched run decides. A failed read leaves the rollup's view.
+        $rollupCi = Select-NewestRun @($checks | Where-Object { $_.name -eq 'ci-ok' })
+        if ($HeadRunsOf -and -not $pr.isDraft -and $pr.headRefOid -and (-not $rollupCi -or (Test-RunUnfinished $rollupCi) -or "$($rollupCi.conclusion)" -ne 'SUCCESS')) {
             $headRuns = & $HeadRunsOf "$($pr.headRefOid)"
             if ($null -ne $headRuns) { $checks = @(Merge-CiRuns $checks @($headRuns)) }
         }
@@ -1159,6 +1160,8 @@ function Expand-PrFiles($Data, [scriptblock] $FilesOf) {
             $full = New-Object System.Collections.Generic.List[object]
             for ($i = 0; $i -lt @($resolved.Files).Count; $i++) {
                 $status = if ($i -lt @($resolved.Statuses).Count) { "$(@($resolved.Statuses)[$i])".ToUpperInvariant() } else { '' }
+                # GraphQL calls a deleted file DELETED, REST `removed`.
+                if ($status -eq 'REMOVED') { $status = 'DELETED' }
                 $full.Add([pscustomobject]@{ path = "$(@($resolved.Files)[$i])"; changeType = $status })
             }
             foreach ($old in @($resolved.Previous)) { $full.Add([pscustomobject]@{ path = "$old"; changeType = 'RENAMED_FROM' }) }
@@ -1327,7 +1330,8 @@ $qaFindingsOf = if ($Json) {
     { param($pr) $list = & $statusesOf $pr.headRefOid; Get-QaFindingsState $Repo $pr.headRefOid $account -Statuses $list }.GetNewClosure()
 }
 # A dispatched run's ci-ok (#2441): a fixture has none; a live sweep asks once per head.
-$headRunsOf = if ($Json) { { param($sha) @() } } else { { param($sha) Read-HeadCiRuns $Repo $sha 'ci-ok' }.GetNewClosure() }
+$headRunsCache = @{}
+$headRunsOf = if ($Json) { { param($sha) @() } } else { { param($sha) if (-not $headRunsCache.ContainsKey($sha)) { $headRunsCache[$sha] = Read-HeadCiRuns $Repo $sha 'ci-ok' }; $headRunsCache[$sha] }.GetNewClosure() }
 $rows = Get-SweepRows $data $Now.ToUniversalTime() $clearedOf $qaOf $findingsOf $qaFindingsOf $headRunsOf
 $flagged = @($rows | Where-Object { $_.Flags })
 $stateOf = if ($Json) {
