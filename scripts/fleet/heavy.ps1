@@ -183,15 +183,20 @@ function Get-DroppedDashDash([string] $Line, [object[]] $Passed) {
         $bare = 0
         $words = 0
         $depth = 0
+        $skipNext = $false
         for ($i = $at + 1; $i -lt $tokens.Count; $i++) {
             $t = $tokens[$i]
             if ($t.Type -in 'NewLine', 'StatementSeparator', 'Comment') { break }
             if ($t.Type -eq 'GroupEnd') { if ($depth -eq 0) { break }; $depth--; continue }
             if ($t.Type -eq 'GroupStart') { if ($depth -eq 0) { $words++ }; $depth++; continue }
             if ($depth -gt 0) { continue }
+            if ($skipNext) { $skipNext = $false; continue }
+            if ($t.Type -eq 'LineContinuation') { continue }
             if ($t.Type -eq 'Operator') {
                 if ($t.Content -eq '--') { $bare++; $words++ }
                 elseif ($t.Content -in '|', '&&', '||') { break }
+                elseif ($t.Content -eq ',') { $words-- }      # a,b is one argument
+                elseif ($t.Content -match '^[0-9*]*(>>?|<)$') { $skipNext = $true }      # the redirection's target is no argument
                 continue
             }
             $words++

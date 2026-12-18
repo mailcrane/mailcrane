@@ -83,6 +83,9 @@ Scan '& heavy.ps1 cargo test (Get-Args -- x)' @('cargo', 'test', 'x') $false 'a 
 Scan '& heavy.ps1 cargo build; & heavy.ps1 cargo test -- --x' @('cargo', 'build') $false 'two calls: the first, with no --, is not refused for the second one''s --'
 Scan '& heavy.ps1 cargo test -- --ignored; & heavy.ps1 cargo fmt ''--'' --check' @('cargo', 'test', '--ignored') $true 'two calls: a dropped -- in the first is caught'
 Scan '& heavy.ps1 cargo clippy -- -D warnings' @('cargo', 'clippy', '-D', 'warnings') $true 'a plain dropped -- is caught'
+Scan '& heavy.ps1 cargo clippy -- -D warnings > clippy.log' @('cargo', 'clippy', '-D', 'warnings') $true 'a redirection target is no argument, so the dropped -- is still caught'
+Scan '& heavy.ps1 cargo clippy -- -D warnings 2>&1' @('cargo', 'clippy', '-D', 'warnings') $true 'a merged stderr is no argument, so the dropped -- is still caught'
+Scan '& heavy.ps1 cargo test -p a,b -- x' @('cargo', 'test', '-p', 'System.Object[]', 'x') $true 'a list argument is one word, so the dropped -- is still caught'
 Scan '& heavy.ps1 cargo clippy ''--'' -D warnings' @('cargo', 'clippy', '--', '-D', 'warnings') $false 'a quoted -- is not a drop'
 
 $h = "& '$heavy'"
