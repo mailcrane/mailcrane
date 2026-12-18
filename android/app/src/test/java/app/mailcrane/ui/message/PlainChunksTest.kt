@@ -1,14 +1,26 @@
 package app.mailcrane.ui.message
 
+import android.app.Application
+import android.icu.text.BreakIterator
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
+import org.junit.runner.RunWith
+import org.robolectric.RobolectricTestRunner
+import org.robolectric.annotation.Config
 import java.lang.Character.UnicodeScript
+import java.util.Locale
 import kotlin.random.Random
 
-/** #2250: a plain body is cut into pieces small enough to lay out quickly, with nothing lost and words kept whole. */
+/**
+ * #2250: a plain body is cut into pieces small enough to lay out quickly, with nothing lost and words kept whole.
+ * Run on Robolectric for android.icu: its line breaker splits Thai into words by dictionary, as on a device; the
+ * JVM's java.text one does not.
+ */
+@RunWith(RobolectricTestRunner::class)
+@Config(sdk = [35], application = Application::class)
 class PlainChunksTest {
     /** The properties every cut keeps, whatever the text. */
     private fun assertWellCut(
@@ -216,6 +228,33 @@ class PlainChunksTest {
             for ((i, chunk) in assertWellCut(text).withIndex()) {
                 assertFalse("piece $i starts with a closing bracket", chunk.first() == '」')
                 assertFalse("piece $i ends with an opening bracket", chunk.last() == '「')
+            }
+        }
+    }
+
+    @Test
+    fun aRunOfThaiMarksIsCutLikeAnyUnbrokenRun() {
+        // No line may break between a letter and its marks, so this is one unbroken run, not prose: it is cut.
+        for (body in listOf("ก" + "\u0E31".repeat(9_000), "\u0E46".repeat(9_000))) {
+            val chunks = assertWellCut(body)
+            assertTrue("${chunks.size} pieces", chunks.size >= 5)
+            for (chunk in chunks) assertTrue(chunk.length <= PLAIN_CHUNK_CHARS)
+        }
+    }
+
+    @Test
+    fun aLongThaiParagraphIsCutBetweenWords() {
+        // Past the prose limit, every cut is where the line breaker, reading the whole text, would break a line:
+        // never inside a word the window's end falls in.
+        val sentence = "สวัสดีครับวันนี้อากาศดีมากเราจะไปเที่ยวทะเลกัน"
+        for (offset in 0..12) {
+            val text = "ก".repeat(offset) + sentence.repeat(400)
+            val lines = BreakIterator.getLineInstance(Locale.getDefault())
+            lines.setText(text)
+            var at = 0
+            for (chunk in assertWellCut(text).dropLast(1)) {
+                at += chunk.length
+                assertTrue("a cut at $at, offset $offset, inside a word", lines.isBoundary(at))
             }
         }
     }

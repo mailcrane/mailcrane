@@ -1,6 +1,7 @@
 package app.mailcrane.ui.message
 
-import java.text.BreakIterator
+import android.icu.text.BreakIterator
+import java.text.StringCharacterIterator
 import java.util.Locale
 
 /**
@@ -28,6 +29,12 @@ internal const val PLAIN_PROSE_CHARS = 10_000
 /** How far back from the window's end a cut looks for a better place: the final quarter of the window. */
 private const val SOFT_CUT_SHARE = 4
 
+/**
+ * How far past a cut window the line breaker reads (#2250 review): Thai, Lao, Khmer and Myanmar are split into words
+ * by a dictionary, which needs the rest of a word the window's end falls in, or it finds a break inside that word.
+ */
+private const val LINE_BREAK_LOOKAHEAD = 64
+
 /** At a hard cut, how many characters back it may step so as not to split a character from its marks. */
 private const val HARD_CUT_STEP_BACK = 32
 
@@ -46,7 +53,7 @@ private const val CUT_AFTER = "/-_.,?\u3002\uFF0C\u3001\uFF0E"
  *   no longer than [maxChunk] is one piece: an ordinary message renders as before.
  * - A paragraph longer than [maxChunk] starts a piece of its own and is cut: after the last whitespace in the final
  *   quarter of the window, so a word under that length is not split; else at the last line break opportunity there
- *   (the platform's line [BreakIterator]: between Chinese or Japanese characters, between Thai words); else after
+ *   (ICU's line [BreakIterator], which Android's own text layout uses: between Chinese or Japanese characters, between Thai words); else after
  *   the last of [CUT_AFTER] there;
  *   else at the window's end, stepped back so as not to land between the halves of a surrogate pair or before a
  *   combining mark, joiner, modifier or variation selector. Its pieces hold that paragraph only (see
@@ -55,7 +62,8 @@ private const val CUT_AFTER = "/-_.,?\u3002\uFF0C\u3001\uFF0E"
  *   break (a space, or a character of a script written without spaces): it wraps quickly, so it stays one piece
  *   rather than show a break mid-sentence.
  *
- * Linear in the length, no regex: the line breaker reads only each cut's window.
+ * Linear in the length, no regex: the line breaker reads only paragraphs of at most [proseMax] characters, and a
+ * cut's window plus [LINE_BREAK_LOOKAHEAD], and only where they hold a character of a script written without spaces.
  */
 internal fun chunkPlain(
     text: String,
@@ -80,7 +88,7 @@ internal fun chunkPlain(
         if (contentEnd > pos && text[contentEnd - 1] == '\r') contentEnd--
         if (contentEnd - pos > max) {
             if (chunkStart < pos) chunks += text.substring(chunkStart, pos)
-            if (paragraphEnd - pos <= proseMax && longestRun(text, pos, paragraphEnd) < max) {
+            if (paragraphEnd - pos <= proseMax && longestRun(text, pos, paragraphEnd, lines) < max) {
                 chunks += text.substring(pos, paragraphEnd)
                 chunkStart = paragraphEnd
                 pos = paragraphEnd
@@ -89,7 +97,7 @@ internal fun chunkPlain(
             var start = pos
             while (contentEnd - start > max) {
                 // start + max < contentEnd <= text.length, so every index cutPoint reads is in the text.
-                val cut = cutPoint(text, start, start + max, lines)
+                val cut = cutPoint(text, start, start + max, contentEnd, lines)
                 chunks += text.substring(start, cut)
                 start = cut
             }
@@ -106,22 +114,38 @@ internal fun chunkPlain(
 }
 
 /**
- * The longest run in [text] from [start] to [end] with no place a line may break: no whitespace, and no character of
- * a script written without spaces, which wraps between its characters or words (#2250 review).
+ * The longest run in [text] from [start] to [end] with no place a line may break (#2250 review). For text of spaced
+ * scripts that is the longest run without whitespace. Where the paragraph holds a character of a script written
+ * without spaces, it is the longest gap between the platform line breaker's break opportunities: a line breaks
+ * between Chinese characters and between Thai words, but not between a letter and its marks, so a run of marks or
+ * of letters no dictionary splits still counts as one run and is cut.
  */
 private fun longestRun(
     text: String,
     start: Int,
     end: Int,
+    lines: BreakIterator,
 ): Int {
     var longest = 0
     var run = 0
+    var spaceless = false
     var i = start
     while (i < end) {
         val codePoint = text.codePointAt(i)
-        run = if (Character.isWhitespace(codePoint) || breaksWithoutSpaces(codePoint)) 0 else run + 1
+        if (breaksWithoutSpaces(codePoint)) spaceless = true
+        run = if (Character.isWhitespace(codePoint)) 0 else run + 1
         if (run > longest) longest = run
         i += Character.charCount(codePoint)
+    }
+    if (!spaceless) return longest
+    longest = 0
+    lines.setText(StringCharacterIterator(text, start, end, start))
+    var previous = lines.first()
+    var next = lines.next()
+    while (next != BreakIterator.DONE) {
+        if (next - previous > longest) longest = next - previous
+        previous = next
+        next = lines.next()
     }
     return longest
 }
@@ -150,12 +174,13 @@ private fun cutPoint(
     text: String,
     start: Int,
     end: Int,
+    limit: Int,
     lines: BreakIterator,
 ): Int {
     val floor = end - (end - start) / SOFT_CUT_SHARE
     // A soft cut is skipped where the next character belongs with this one (a space or "." can carry a mark too).
     for (i in end - 1 downTo floor) if (text[i].isWhitespace() && !joinsPrevious(text, start, i + 1)) return i + 1
-    lineBreak(text, start, floor, end, lines)?.let { return it }
+    lineBreak(text, start, floor, end, limit, lines)?.let { return it }
     for (i in end - 1 downTo floor) if (text[i] in CUT_AFTER && !joinsPrevious(text, start, i + 1)) return i + 1
     var cut = end
     val lowest = maxOf(start + 1, end - HARD_CUT_STEP_BACK)
@@ -170,20 +195,31 @@ private fun cutPoint(
 
 /**
  * The last line break opportunity in [text] after [floor] and at most [end], by the platform's line breaker, or
- * null. It reads the window from [start] to one past [end] (inside the text: [end] is before the paragraph's line
- * ending), so a cut costs the window's length and the whole cut stays linear.
+ * null. Only a window holding a character of a script written without spaces is read: elsewhere the whitespace and
+ * [CUT_AFTER] scans find the same places, without the breaker's cost. It reads from [start] to
+ * [LINE_BREAK_LOOKAHEAD] past [end], at most to [limit] (the paragraph's end without its line ending, past [end]),
+ * so a dictionary word the window's end falls in is seen whole, and a cut costs about the window's length.
  */
 private fun lineBreak(
     text: String,
     start: Int,
     floor: Int,
     end: Int,
+    limit: Int,
     lines: BreakIterator,
 ): Int? {
-    lines.setText(text.substring(start, end + 1))
-    var at = lines.preceding(end - start + 1)
-    while (at != BreakIterator.DONE && start + at > floor) {
-        if (!joinsPrevious(text, start, start + at)) return start + at
+    var spaceless = false
+    var i = floor
+    while (i <= end && !spaceless) {
+        val codePoint = text.codePointAt(i)
+        spaceless = breaksWithoutSpaces(codePoint)
+        i += Character.charCount(codePoint)
+    }
+    if (!spaceless) return null
+    lines.setText(StringCharacterIterator(text, start, minOf(limit, end + LINE_BREAK_LOOKAHEAD), start))
+    var at = lines.preceding(end + 1)
+    while (at != BreakIterator.DONE && at > floor) {
+        if (!joinsPrevious(text, start, at)) return at
         at = lines.previous()
     }
     return null
