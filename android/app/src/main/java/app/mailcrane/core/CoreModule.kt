@@ -170,6 +170,13 @@ object CoreModule {
         @ApplicationContext context: Context,
     ): SmimeCertificatesCore = UniffiSmimeCertificatesCore(dbPath = dbPath(context))
 
+    // OpenPGP keys (#529 part a): reached only from the screens behind the crypto flag.
+    @Provides
+    @Singleton
+    fun providePgpKeysCore(
+        @ApplicationContext context: Context,
+    ): PgpKeysCore = UniffiPgpKeysCore(dbPath = dbPath(context))
+
     private fun dbPath(context: Context): String = databasePath(context)
 }
 

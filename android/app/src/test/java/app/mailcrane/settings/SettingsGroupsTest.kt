@@ -49,6 +49,7 @@ class SettingsGroupsTest {
             debugTools = { Text("debug tools") },
             trustedImages = { Text("trusted images page") },
             smimeCertificates = { Text("smime page") },
+            pgpKeys = { Text("pgp page") },
         )
 
     /** The groups and the screens they open, by hand (#1282): every app-wide setting lives on one of them. */
@@ -84,6 +85,7 @@ class SettingsGroupsTest {
             "app_lock_allow_screenshots" to SettingsScreenId.PrivacyAndSecurity,
             "background_download" to SettingsScreenId.Advanced,
             "smime_certificates" to SettingsScreenId.Advanced,
+            "pgp_keys" to SettingsScreenId.Advanced,
         )
 
     private val heading = SemanticsMatcher.keyIsDefined(SemanticsProperties.Heading)
@@ -186,6 +188,39 @@ class SettingsGroupsTest {
         compose.waitForIdle()
         compose.onAllNodesWithText("advanced").assertCountEquals(1)
         compose.onAllNodesWithText("smime page").assertCountEquals(0)
+    }
+
+    /** #529: with the crypto flag on, Advanced opens the OpenPGP keys; the screen is the section's page. */
+    @Test
+    fun advancedOpensTheOpenPgpKeysWithTheFlagOn() {
+        val opened = mutableListOf<SettingsScreenId>()
+        show(SettingsScreenId.Advanced, onOpen = { opened += it })
+        compose
+            .onNodeWithTag("group-PgpKeys")
+            .assert(hasText("OpenPGP keys"))
+            .performClick()
+        assertEquals(listOf(SettingsScreenId.PgpKeys), opened)
+    }
+
+    @Test
+    fun theOpenPgpScreenIsThePage() {
+        show(SettingsScreenId.PgpKeys)
+        compose.onAllNodesWithText("pgp page").assertCountEquals(1)
+    }
+
+    /** #529: with the flag off there is no row under Advanced, and a restored screen shows Advanced. */
+    @Test
+    fun theFlagOffLeavesNoOpenPgpRowAndNoRoute() {
+        val off = sections.copy(pgpKeys = null)
+        var screen by mutableStateOf(SettingsScreenId.Advanced)
+        compose.setContent {
+            MailcraneTheme { SettingsGroupScreen(screen, GroupSettings(), off, onBack = {}) }
+        }
+        compose.onAllNodesWithTag("group-PgpKeys").assertCountEquals(0)
+        screen = SettingsScreenId.PgpKeys
+        compose.waitForIdle()
+        compose.onAllNodesWithText("advanced").assertCountEquals(1)
+        compose.onAllNodesWithText("pgp page").assertCountEquals(0)
     }
 
     /** #2024: Privacy & security opens every account's trusted picture senders, a page with no registry key. */

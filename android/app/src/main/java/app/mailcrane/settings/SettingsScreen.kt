@@ -310,6 +310,13 @@ fun SettingsScreen(
                     } else {
                         null
                     },
+                // The OpenPGP keys (#529), likewise only with the crypto flag on.
+                pgpKeys =
+                    if (CryptoUi.enabled) {
+                        { back -> PageViewModels(PGP_KEYS_PAGE) { PgpKeysScreen(accounts, back) } }
+                    } else {
+                        null
+                    },
             )
         CompositionLocalProvider(LocalSettingsHighlight provides highlight) {
             // Advanced opens Push wake-ups, whose Back returns to Advanced (#1282).
@@ -512,6 +519,7 @@ internal fun groupStatus(
         SettingsScreenId.PushWakeUps,
         SettingsScreenId.TrustedImages,
         SettingsScreenId.SmimeCertificates,
+        SettingsScreenId.PgpKeys,
         SettingsScreenId.Top,
         SettingsScreenId.About,
         SettingsScreenId.Account,

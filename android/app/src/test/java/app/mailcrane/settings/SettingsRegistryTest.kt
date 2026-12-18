@@ -162,6 +162,7 @@ class SettingsRegistryTest {
         assertEquals(null, SettingsScreenId.Top.parent)
         // #669: the S/MIME certificates' Back returns to Advanced, where they opened.
         assertEquals(SettingsScreenId.Advanced, settingsBack(SettingsScreenId.SmimeCertificates))
+        assertEquals(SettingsScreenId.Advanced, settingsBack(SettingsScreenId.PgpKeys))
     }
 
     @Test
@@ -203,6 +204,21 @@ class SettingsRegistryTest {
         }
         val hit = searchSettings("S/MIME", accounts, app::getString, SettingsShown(cryptoUi = true))
         assertEquals(SettingsScreenId.Advanced, hit.single { it.entry.key == "smime_certificates" }.entry.screen)
+    }
+
+    /** #529: search finds the OpenPGP keys only with the crypto flag on, and then on Advanced. */
+    @Test
+    fun openPgpIsFoundOnlyWithTheCryptoFlagOn() {
+        fun keys(
+            q: String,
+            on: Boolean,
+        ) = searchSettings(q, accounts, app::getString, SettingsShown(cryptoUi = on)).map { it.entry.key }
+        for (query in listOf("OpenPGP", "GPG", "fingerprint", "Autocrypt")) {
+            assertTrue(query, "pgp_keys" !in keys(query, on = false))
+            assertTrue(query, "pgp_keys" in keys(query, on = true))
+        }
+        val hit = searchSettings("OpenPGP", accounts, app::getString, SettingsShown(cryptoUi = true))
+        assertEquals(SettingsScreenId.Advanced, hit.single { it.entry.key == "pgp_keys" }.entry.screen)
     }
 
     @Test

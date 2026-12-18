@@ -37,6 +37,16 @@ internal fun AdvancedScreen(
                 )
             }
         }
+        if (sections.pgpKeys != null) {
+            Highlightable(listOf("pgp_keys")) {
+                OpeningRow(
+                    title = stringResource(SettingsScreenId.PgpKeys.title),
+                    summary = stringResource(R.string.pgp_keys_row_summary),
+                    onClick = { onOpen(SettingsScreenId.PgpKeys) },
+                    modifier = Modifier.testTag("group-${SettingsScreenId.PgpKeys.name}"),
+                )
+            }
+        }
         sections.debugTools()
     }
 }

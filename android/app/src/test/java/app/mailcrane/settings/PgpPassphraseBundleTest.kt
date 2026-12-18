@@ -1,0 +1,104 @@
+package app.mailcrane.settings
+
+import android.app.Application
+import android.os.Bundle
+import android.util.SparseArray
+import androidx.activity.ComponentActivity
+import androidx.activity.compose.setContent
+import androidx.compose.material3.Text
+import androidx.compose.runtime.CompositionLocalProvider
+import androidx.compose.runtime.saveable.rememberSaveable
+import androidx.compose.ui.test.junit4.createAndroidComposeRule
+import androidx.compose.ui.test.onNodeWithTag
+import androidx.compose.ui.test.onNodeWithText
+import androidx.compose.ui.test.performTextInput
+import androidx.test.platform.app.InstrumentationRegistry
+import app.mailcrane.core.AccountSummary
+import app.mailcrane.core.PgpSecretKind
+import app.mailcrane.security.LocalSecureWindowRequests
+import app.mailcrane.security.SecureWindowRequests
+import app.mailcrane.ui.theme.MailcraneTheme
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertTrue
+import org.junit.Rule
+import org.junit.Test
+import org.junit.runner.RunWith
+import org.robolectric.RobolectricTestRunner
+import org.robolectric.annotation.Config
+
+/**
+ * #529: a typed passphrase is never written to the activity's saved state, the Bundle the system keeps (and may write
+ * to disk) when the app is in the background. The whole Bundle is searched; a saved canary proves the search reaches
+ * what Compose saves.
+ */
+@RunWith(RobolectricTestRunner::class)
+@Config(sdk = [35], application = Application::class, qualifiers = "en-rGB")
+class PgpPassphraseBundleTest {
+    @get:Rule
+    val compose = createAndroidComposeRule<ComponentActivity>()
+
+    private val alice = AccountSummary(1, "alice@example.org", "Alice")
+    private val canary = "canary-saved-7f3a"
+    private val first = "first-passphrase-91c2"
+    private val repeat = "repeat-passphrase-4d8e"
+
+    private fun show(dialog: PgpDialog) {
+        compose.activity.setContent {
+            MailcraneTheme {
+                CompositionLocalProvider(LocalSecureWindowRequests provides SecureWindowRequests()) {
+                    Text(rememberSaveable { canary })
+                    PgpKeysContent(
+                        PgpKeysState(accountId = 1, keys = emptyList(), peers = emptyList(), dialog = dialog),
+                        listOf(alice),
+                        onBack = {},
+                        actions = PgpActions(),
+                    )
+                }
+            }
+        }
+        compose.onNodeWithText(canary).assertExists()
+    }
+
+    private fun savedState(): Bundle {
+        val bundle = Bundle()
+        compose.runOnIdle {
+            InstrumentationRegistry.getInstrumentation().callActivityOnSaveInstanceState(compose.activity, bundle)
+        }
+        return bundle
+    }
+
+    @Test
+    fun theExportPassphrasesAreNeverInTheSavedState() {
+        show(PgpDialog.ExportSecret(pgpKey()))
+        compose.onNodeWithTag(PGP_PASSPHRASE_TAG).performTextInput(first)
+        compose.onNodeWithTag(PGP_REPEAT_TAG).performTextInput(repeat)
+        val bundle = savedState()
+        assertTrue("the search must reach Compose's saved values", bundle.holds(canary))
+        assertFalse(bundle.holds(first))
+        assertFalse(bundle.holds(repeat))
+    }
+
+    @Test
+    fun theImportPassphraseIsNeverInTheSavedState() {
+        show(PgpDialog.Import(1, listOf(pgpPreview(secret = PgpSecretKind.LOCKED)), needsPassphrase = true))
+        compose.onNodeWithTag(PGP_PASSPHRASE_TAG).performTextInput(first)
+        val bundle = savedState()
+        assertTrue(bundle.holds(canary))
+        assertFalse(bundle.holds(first))
+    }
+
+    /** Whether [text] is anywhere in this value: a Bundle's values, a list's or array's items, or a string. */
+    private fun Any?.holds(text: String): Boolean =
+        when (this) {
+            null -> false
+            is Bundle -> keySet().any { key -> key.contains(text) || @Suppress("DEPRECATION") get(key).holds(text) }
+            is Map<*, *> -> entries.any { it.key.holds(text) || it.value.holds(text) }
+            is Iterable<*> -> any { it.holds(text) }
+            is Array<*> -> any { it.holds(text) }
+            is SparseArray<*> -> (0 until size()).any { valueAt(it).holds(text) }
+            is CharSequence -> toString().contains(text)
+            is CharArray -> String(this).contains(text)
+            is ByteArray -> decodeToString().contains(text)
+            else -> toString().contains(text)
+        }
+}

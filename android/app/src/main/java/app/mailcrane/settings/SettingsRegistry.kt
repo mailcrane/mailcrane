@@ -31,6 +31,9 @@ enum class SettingsScreenId(
 
     /** Own S/MIME certificates, opened from Advanced behind the crypto flag (#669) until an Encryption keys screen. */
     SmimeCertificates(R.string.smime_certificates_title),
+
+    /** Own and contacts' OpenPGP keys, opened from Advanced behind the crypto flag (#529). */
+    PgpKeys(R.string.pgp_keys_title),
     About(R.string.about_title),
 
     /** One account's page; a breadcrumb names the account instead. */
@@ -48,6 +51,7 @@ enum class SettingsScreenId(
                 Top -> null
                 PushWakeUps -> Advanced
                 SmimeCertificates -> Advanced
+                PgpKeys -> Advanced
                 TrustedImages -> PrivacyAndSecurity
                 else -> Top
             }
@@ -284,6 +288,14 @@ val settingsRegistry: List<SettingEntry> =
             R.string.smime_certificates_title,
             R.string.smime_certificates_row_summary,
             listOf(R.string.smime_search_syn_certificate),
+            SettingsScreenId.Advanced,
+            available = { it.cryptoUi },
+        ),
+        SettingEntry(
+            "pgp_keys",
+            R.string.pgp_keys_title,
+            R.string.pgp_keys_row_summary,
+            listOf(R.string.pgp_search_syn_keys),
             SettingsScreenId.Advanced,
             available = { it.cryptoUi },
         ),
