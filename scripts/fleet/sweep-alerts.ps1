@@ -367,17 +367,22 @@ function Get-SeatBlockedRows($Tasks, $Logs, [datetime] $At) {
             $sub = $log.Sub
             if (-not $sub) {
                 if (-not $log.PSObject.Properties['Sub']) { continue }   # a state without the field (an older caller): today's behaviour
-                $callMins = if ($log.Modified) { ($At - ([datetime]$log.Modified).ToUniversalTime()).TotalMinutes } else { 0 }
+                $callAt = if ($log.PSObject.Properties['AgentCallAt'] -and $log.AgentCallAt) { $log.AgentCallAt } else { $log.Modified }
+                $callMins = if ($callAt) { ($At - ([datetime]$callAt).ToUniversalTime()).TotalMinutes } else { 0 }
                 if ($callMins -gt $SeatBlockedAgentCapMinutes) {
                     $rows += New-AlertRow 'SEAT-BLOCKED' "mailbot.$seat" "unknown: $seat has had an Agent call with no result for $([int][Math]::Floor($callMins)) min and no sub-agent transcript was found (it has $($t.Item) in progress); look at its window by hand."
                 }
                 continue
             }
-            if ($sub.Unreadable) {
+            # Unreadable: a half-flushed line or a new empty file is likely for the file being written now, so a file
+            # written within the threshold is not yet unknown; one that can't be opened (no time) or is quiet is.
+            if ($sub.Unreadable -and (-not $sub.SubModified -or ($At - ([datetime]$sub.SubModified).ToUniversalTime()).TotalMinutes -gt $SeatBlockedMinutes)) {
                 $rows += New-AlertRow 'SEAT-BLOCKED' "mailbot.$seat" "unknown: the end of $seat's newest sub-agent transcript couldn't be read (it has $($t.Item) in progress); look at its window by hand."
                 continue
             }
-            $subTool = (@("$($sub.SubPending)" -split ',' | Where-Object { $_ }) -join ', ')
+            if ($sub.Unreadable) { continue }
+            # A nested Agent/Task call is a sub-agent working, as at the seat level.
+            $subTool = (@("$($sub.SubPending)" -split ',' | Where-Object { $_ -and $_ -notin 'Agent', 'Task' }) -join ', ')
             if (-not $subTool) { continue }
             $subMins = ($At - ([datetime]$sub.SubModified).ToUniversalTime()).TotalMinutes
             if ($subMins -le $SeatBlockedMinutes) { continue }
@@ -508,7 +513,7 @@ function Read-SeatLogState([string] $Root, [string] $Seat) {
                     foreach ($c in @($msg['content'])) {
                         if ($c -is [System.Collections.IDictionary] -and "$($c['type'])" -eq 'tool_use') {
                             $tools += "$($c['name'])"
-                            if ("$($c['name'])" -in 'Agent', 'Task') { try { $agentSince = ([datetime]::Parse("$($rec['timestamp'])", [Globalization.CultureInfo]::InvariantCulture, 'RoundtripKind')).ToUniversalTime() } catch { $agentSince = $f.LastWriteTimeUtc } }
+                            if ("$($c['name'])" -in 'Agent', 'Task') { try { $agentSince = ([datetime]::Parse("$($rec['timestamp'])", [Globalization.CultureInfo]::InvariantCulture, 'RoundtripKind')).ToUniversalTime() } catch { $agentSince = $null } }
                         }
                     }
                 }
@@ -520,7 +525,7 @@ function Read-SeatLogState([string] $Root, [string] $Seat) {
                 # older sub-agent file from earlier in the session doesn't count.
                 $sub = Read-SubAgentState (Join-Path (Join-Path $f.DirectoryName $f.BaseName) 'subagents') $agentSince
             }
-            return [pscustomobject]@{ Found = $true; Modified = $f.LastWriteTimeUtc; Pending = ($tools -join ','); Unreadable = $false; Sub = $sub }
+            return [pscustomobject]@{ Found = $true; Modified = $f.LastWriteTimeUtc; Pending = ($tools -join ','); Unreadable = $false; Sub = $sub; AgentCallAt = $agentSince }
         } catch { return [pscustomobject]@{ Found = $true; Modified = $null; Pending = ''; Unreadable = $true } }   # unreadable: never fall back to an older log
     }
     return $none

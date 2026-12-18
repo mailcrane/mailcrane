@@ -1523,6 +1523,10 @@ $sc = @(Get-SeatBlockedRows $sbTasks (New-AgentSeatLog 61 $null) $aNow)
 Check ($sc.Count -eq 1 -and $sc[0].Detail -match '^unknown' -and $sc[0].Detail -match 'no sub-agent transcript') 'SEAT-BLOCKED is an unknown row for an Agent call pending over 60 minutes with no transcript'
 $sw = @(Get-SeatBlockedRows $sbTasks (New-AgentSeatLog 40 (New-SubState 300 '' $true)) $aNow)
 Check ($sw.Count -eq 1 -and $sw[0].Detail -match '^unknown' -and $sw[0].Detail -match 'sub-agent') 'SEAT-BLOCKED is an unknown row for an unreadable sub-agent transcript'
+Check (@(Get-SeatBlockedRows $sbTasks (New-AgentSeatLog 40 (New-SubState 2 '' $true)) $aNow).Count -eq 0) 'SEAT-BLOCKED waits for an unreadable sub-agent transcript written 2 minutes ago (it is being written)'
+Check (@(Get-SeatBlockedRows $sbTasks (New-AgentSeatLog 90 (New-SubState 300 'Agent,Task')) $aNow).Count -eq 0) 'SEAT-BLOCKED leaves out a sub-agent whose pending call is a nested Agent'
+$sa = New-AgentSeatLog 5 $null; $sa.dev1 | Add-Member AgentCallAt $aNow.AddMinutes(-90)
+Check (@(Get-SeatBlockedRows $sbTasks $sa $aNow).Count -eq 1) 'SEAT-BLOCKED measures the 60-minute cap from the Agent call, not the log mtime'
 Check (@(Get-SeatBlockedRows @() (New-SeatLog 300) $aNow).Count -eq 0) 'SEAT-BLOCKED is absent for a seat with no in-progress task'
 $su = @(Get-SeatBlockedRows $sbTasks @{} $aNow)
 Check ($su.Count -eq 1 -and $su[0].Detail -match '^unknown: no readable session log for dev1') 'SEAT-BLOCKED says so when the log is not found, and does not guess'
@@ -1607,6 +1611,7 @@ try {
     Set-Content -LiteralPath $fNew -Encoding utf8 -Value @($book, $subRes, $subUse, $subAtt)
     (Get-Item $fNew).LastWriteTimeUtc = $aNow.AddMinutes(-30)
     $ss = Read-SeatLogState $slDir 'dev1'
+    Check ($ss.AgentCallAt -and [Math]::Abs(($ss.AgentCallAt - $aNow.AddMinutes(-60)).TotalSeconds) -lt 2) 'Read-SeatLogState returns the time of the pending Agent call'
     Check ($ss.Sub -and $ss.Sub.SubPending -eq 'Bash' -and -not $ss.Sub.Unreadable -and [Math]::Abs(($ss.Sub.SubModified - $aNow.AddMinutes(-30)).TotalSeconds) -lt 2) "Read-SeatLogState finds the sub-agent's pending Bash call behind an attachment line (got $($ss | ConvertTo-Json -Compress))"
     Set-Content -LiteralPath $fNew -Encoding utf8 -Value @($book, $subUse, $subRes)
     (Get-Item $fNew).LastWriteTimeUtc = $aNow.AddMinutes(-30)
