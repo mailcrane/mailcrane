@@ -71,7 +71,27 @@ function Resolve-OpenPath([string] $Path) {
 }
 
 $prs = @(Invoke-GhJson @('pr', 'list', '--repo', $Repo, '--label', 'fleet', '--state', 'open', '--limit', '100',
-        '--json', 'number,title,files'))
+        '--json', 'number,title,files,changedFiles'))
+
+# gh lists at most 100 files per PR (#2436): for a PR with more, the full list comes from the REST API
+# (Resolve-PrFiles, queued-rules.ps1; a renamed file's old path counts). A failed read keeps the first 100 and says so.
+. (Join-Path $PSScriptRoot 'queued-rules.ps1')
+function Invoke-Gh([string[]] $Arguments) {
+    $out = & $gh @Arguments 2>$null
+    if ($LASTEXITCODE -ne 0) { return $null }
+    return ($out -join "`n")
+}
+foreach ($pr in $prs) {
+    $listed = @($pr.files | ForEach-Object { "$($_.path)" } | Where-Object { $_ })
+    $total = if ($null -ne $pr.PSObject.Properties['changedFiles']) { [int]$pr.changedFiles } else { $listed.Count }
+    if ($total -le $listed.Count) { continue }
+    $resolved = Resolve-PrFiles $Repo ([int]$pr.number) $listed $total
+    if ($resolved.Full) {
+        $pr.files = @(@($resolved.Files) + @($resolved.Previous) | ForEach-Object { [pscustomobject]@{ path = $_ } })
+    } else {
+        Write-Output "overlap: note: #$($pr.number)'s file list is cut short (the full list couldn't be read): overlaps past its first $($listed.Count) files aren't shown."
+    }
+}
 
 # File -> the PR numbers that change it.
 $byFile = @{}

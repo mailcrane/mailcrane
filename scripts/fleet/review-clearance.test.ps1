@@ -115,6 +115,30 @@ foreach ($none in @($null, @())) {
 }
 Check ($script:calls -eq 0) '-Statuses: a failed read is not retried by the helpers'
 
+# #2441: the head's check runs (a run dispatched with `gh workflow run` is not in a PR's rollup).
+function Invoke-Gh([string[]] $Arguments) { return $script:statuses }
+$h = 'a' * 40
+function Run-Line([string] $Sha = $h, [string] $Slug = 'github-actions', [string] $Name = 'ci-ok', [string] $Conclusion = 'success', [string] $Url = 'https://github.com/o/r/actions/runs/7/job/1') {
+    @{ name = $Name; status = 'completed'; conclusion = $Conclusion; started_at = '2026-12-18T05:00:00Z'; completed_at = '2026-12-18T05:10:00Z'; details_url = $Url; head_sha = $Sha; slug = $Slug } | ConvertTo-Json -Compress
+}
+$script:statuses = Run-Line
+$r = Read-HeadCiRuns 'o/r' $h 'ci-ok'
+Check (@($r).Count -eq 1 -and $r[0].status -eq 'COMPLETED' -and $r[0].conclusion -eq 'SUCCESS' -and $r[0].detailsUrl -match '/runs/7/' -and $r[0].startedAt -and $r[0].completedAt) 'a head check run is read in the rollup shape (upper-case status and conclusion)'
+$script:statuses = (Run-Line -Sha ('b' * 40)) + "`n" + (Run-Line -Slug 'some-app') + "`n" + (Run-Line -Name 'lint')
+$r = Read-HeadCiRuns 'o/r' $h 'ci-ok'
+Check ($null -ne $r -and @($r).Count -eq 0) "another commit's run, another app's and another name are ignored (empty, not null)"
+$script:statuses = ''
+$r = Read-HeadCiRuns 'o/r' $h 'ci-ok'
+Check ($null -ne $r -and @($r).Count -eq 0) 'no runs is an empty list, not a failed read'
+$script:statuses = 'not json'
+Check ($null -eq (Read-HeadCiRuns 'o/r' $h 'ci-ok')) 'a line that is not JSON is a failed read'
+$script:statuses = $null
+Check ($null -eq (Read-HeadCiRuns 'o/r' $h 'ci-ok')) 'a failed gh call is a failed read'
+$a = @{ name = 'ci-ok'; detailsUrl = 'u1'; conclusion = 'SUCCESS' }
+$b = @{ name = 'ci-ok'; detailsUrl = 'u2'; conclusion = 'SUCCESS' }
+Check (@(Merge-CiRuns @($a) @($b, $a)).Count -eq 2) 'Merge-CiRuns adds a run the rollup lacks, once, and not one it has'
+Check (@(Merge-CiRuns @() @()).Count -eq 0 -and @(Merge-CiRuns @($a) @()).Count -eq 1) 'Merge-CiRuns with nothing to add keeps the rollup'
+
 if ($failed -gt 0) { Write-Output "$failed check(s) failed"; exit 1 }
 Write-Output 'all checks passed'
 exit 0

@@ -116,7 +116,7 @@ function Add-Comment([string] $Body) {
 # $After: what was already set when this is the re-read, so a failed read doesn't hide it.
 # -Fail also reads the PR's files: pr-sweep reads QA's findings only on a PR that touches android/.
 function Get-Head([string] $After = '') {
-    $fields = if ($Fail) { 'state,headRefOid,labels,files' } else { 'state,headRefOid,labels' }
+    $fields = if ($Fail) { 'state,headRefOid,labels,files,changedFiles' } else { 'state,headRefOid,labels' }
     $json = Invoke-Gh @('pr', 'view', "$Pr", '--repo', $Repo, '--json', $fields)
     if (-not $json) { Exit-Error $(if ($After) { "$After is set, but #$Pr couldn't be read again to check its head hadn't moved" } else { "#$Pr couldn't be read" }) }
     return ($json | ConvertFrom-Json)
@@ -160,7 +160,22 @@ if ($Fail) {
     # pr-sweep reads QA's findings only on a PR that touches android/ (no QA otherwise), so findings on any
     # other PR would show nowhere while it's queued (review of #1837). Files that couldn't be read refuse too.
     if ($null -eq $view.PSObject.Properties['files']) { Exit-Refused "its files couldn't be read, so it can't be checked for android/ changes" }
-    if (-not @($view.files | Where-Object { "$($_.path)" -like 'android/*' })) {
+    # gh lists at most 100 files (#2436): for a longer PR the full list comes from the REST API (Resolve-PrFiles), and a
+    # renamed file's old path counts. If that read fails, the list stays cut short and the PR is taken as touching
+    # android/ (the refusal exists only to stop findings on a PR with no QA step, so doubt goes to accepting).
+    $paths = @($view.files | ForEach-Object { "$($_.path)" })
+    $total = if ($null -ne $view.PSObject.Properties['changedFiles']) { [int]$view.changedFiles } else { $paths.Count }
+    $listCut = $false
+    if ($total -gt $paths.Count) {
+        . (Join-Path $PSScriptRoot 'queued-rules.ps1')
+        $resolved = Resolve-PrFiles $Repo $Pr $paths $total
+        $paths = @($resolved.Files) + @($resolved.Previous)
+        if (-not $resolved.Full) {
+            $listCut = $true
+            Write-Output "qa-pass: #$Pr has $total files and only $(@($resolved.Files).Count) could be read (the list is cut short), so it is taken as touching android/."
+        }
+    }
+    if (-not $listCut -and -not @($paths | Where-Object { $_ -like 'android/*' })) {
         Exit-Refused "it touches no android/ files, so it has no QA step and pr-sweep never reads QA's findings on it. Tell its owner and review instead."
     }
     # A pass on this head would still let it merge (auto-queue and the queue gate read only the pass): take it

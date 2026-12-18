@@ -68,7 +68,9 @@ if ($args[0] -eq 'api' -and $args[1] -match '^repos/(.+)/issues/(\d+)$') {
     exit 1
 }
 if ($args[0] -eq 'pr' -and $args[1] -in 'merge', 'edit', 'comment') { Add-Content -LiteralPath (Join-Path $d 'changes.txt') -Value $all; exit 0 }
-# The REST file list (#2435), as `--jq '.[] | [.filename, (.previous_filename // empty)] | @tsv'` prints it: from files-<n>.txt.
+# The head's ci-ok check runs (#2441, merge.ps1 reads them with the rollup's): none besides the rollup's.
+if ($args[0] -eq 'api' -and $args[1] -eq '--paginate' -and $args[2] -match '^repos/.+/commits/.+/check-runs\?check_name=') { exit 0 }
+# The REST file list (#2435), as `--jq '.[] | [.filename, .status, (.previous_filename // empty)] | @tsv'` prints it: from files-<n>.txt.
 if ($args[0] -eq 'api' -and $args[1] -eq '--paginate' -and $args[2] -match '^repos/.+/pulls/(\d+)/files$') {
     Add-Content -LiteralPath (Join-Path $d 'rest-files.txt') -Value $args[2]
     if ($args[3] -ne '--jq' -or $args[4] -match '"') { exit 1 }
@@ -392,7 +394,7 @@ try {
     (@($core116[0..108]) + @('android/app/src/main/A.kt') + @($core116[110..114])) -join "`n" | Set-Content (Join-Path $dir 'files-71.txt')
     'x' | Set-Content (Join-Path $dir 'files-72.fail')
     @($core116[0..104]) -join "`n" | Set-Content (Join-Path $dir 'files-73.txt')
-    (@($core116[0..108]) + @("core/x.kt`tandroid/app/src/main/x.kt") + @($core116[110..114])) -join "`n" | Set-Content (Join-Path $dir 'files-74.txt')
+    (@($core116[0..108]) + @("core/x.kt`trenamed`tandroid/app/src/main/x.kt") + @($core116[110..114])) -join "`n" | Set-Content (Join-Path $dir 'files-74.txt')
     @(1..3000 | ForEach-Object { "core/g$_.rs" }) -join "`n" | Set-Content (Join-Path $dir 'files-75.txt')
     Remove-Item -LiteralPath $changes, (Join-Path $dir 'rest-files.txt') -ErrorAction SilentlyContinue
     $out = (& powershell -NoProfile -ExecutionPolicy Bypass -File $script) -join "`n"

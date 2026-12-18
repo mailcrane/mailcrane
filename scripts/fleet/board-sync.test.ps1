@@ -184,6 +184,8 @@ $repo = @{
             $pr9,                                                                     # wrong Status on the board: repaired
             (Pr 20 -Body 'Owner: mailbot.docs' -F @('scripts/fleet/merge.ps1', 'docs/changelog.d/20.internal.md')),  # pipeline only: fleet board
             (Pr 21 -Body "Closes #108`nOwner: mailbot.dev3" -F @('.github/workflows/ci.yml')),  # closes an alpha item: app board
+            (Pr 27 -Body 'Owner: mailbot.docs' -F @(1..99 | ForEach-Object { "scripts/fleet/f$_.ps1" })),   # 99 pipeline files: all listed, fleet board (#2436)
+            (Pr 28 -Body 'Owner: mailbot.docs' -F @(1..100 | ForEach-Object { "scripts/fleet/f$_.ps1" })),  # exactly 100: may be cut short, goes by its labels: app board (#2436)
             (Pr 23 -Draft $true -Body "Closes #123`nOwner: mailbot.dev1"),        # closes #123 (stuck by age, but followed)
             (Pr 24 -Draft $true -Body "Part of #124`nOwner: mailbot.dev1"),  # names #124: not stuck
             (Pr 25 -L @() -Body 'Closes #125' -Author 'a-person'),            # no fleet label: still keeps #125 from being stuck
@@ -298,6 +300,8 @@ try {
     # #108 follows the open PR that closes it (#21), on the app board: no move, no delete.
     Check (-not ($w -contains 'add p=FLEET c=I108') -and -not ($w -contains 'delete p=APP i=APP-ITEM108') -and (Wrote 'APP' 'APP-ITEM108' 'Status' 'In review')) 'an area:ci issue on the alpha checklist stays on the app board'
     Check (($w -contains 'add p=APP c=PR21') -and -not ($w -contains 'add p=FLEET c=PR21')) 'a pipeline PR that closes an alpha item goes on the app board'
+    Check (($w -contains 'add p=FLEET c=PR27') -and -not ($w -contains 'add p=APP c=PR27')) 'a PR with 99 pipeline-only files goes by its files: the fleet board (#2436)'
+    Check (($w -contains 'add p=APP c=PR28') -and -not ($w -contains 'add p=FLEET c=PR28')) 'a PR with exactly 100 files may be cut short, so it goes by its labels: the app board (#2436)'
     # A move a capped run left half done: the values come from the old board, and the delete is last.
     Check ((Wrote 'FLEET' 'FLEET-ITEM109' 'Status' 'In progress') -and (Wrote 'FLEET' 'FLEET-ITEM109' 'Seat' 'dev3')) 'a half-finished move keeps the old board''s Status and Seat'
     $i109Writes = @($w | Where-Object { $_ -match 'ITEM109' })

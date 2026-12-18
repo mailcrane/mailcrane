@@ -67,20 +67,23 @@ function Get-DependsProblem([string] $Repo, [string] $Body, [int] $Self = 0, [st
 
 # The files of a PR: gh lists at most 100, and when the PR has more, the full list comes from the REST API (#2177, as
 # merge.ps1 reads it; #2435, as auto-queue's android/ check reads it). Returns Files (the new paths), Previous (the
-# old paths of renamed files, which a move out of android/ leaves there: a read of the REST list only) and Full (the
+# old paths of renamed files, which a move out of android/ leaves there: a read of the REST list only), Statuses (the
+# REST `status` of each file in Files, in order: added, modified, renamed ...; empty when unknown; #2436) and Full (the
 # list is the whole one). A failed or short read, or one that stops at the REST list's 3000-file cap, leaves the list
 # cut short: never docs-only, and counted as touching android/.
 function Resolve-PrFiles([string] $Repo, [int] $Pr, [string[]] $Files, [int] $Total) {
     $files = @($Files | Where-Object { $_ })
-    if ($Total -le $files.Count) { return [pscustomobject]@{ Files = $files; Previous = @(); Full = $true } }
-    # One line per file: the new path, a tab, the old path when it was renamed (no double quotes in the filter: Windows
+    if ($Total -le $files.Count) { return [pscustomobject]@{ Files = $files; Previous = @(); Statuses = @(); Full = $true } }
+    # One line per file: the new path, a tab, the REST status (added, renamed ...), and when it was renamed a tab and the old path (no double quotes in the filter: Windows
     # PowerShell 5.1 drops them from a native argument).
-    $raw = Invoke-Gh @('api', '--paginate', "repos/$Repo/pulls/$Pr/files", '--jq', '.[] | [.filename, (.previous_filename // empty)] | @tsv')
+    $raw = Invoke-Gh @('api', '--paginate', "repos/$Repo/pulls/$Pr/files", '--jq', '.[] | [.filename, .status, (.previous_filename // empty)] | @tsv')
     $rows = @("$raw" -split "\r?\n" | Where-Object { $_ })
-    $all = @($rows | ForEach-Object { ($_ -split "`t", 2)[0] })
-    $previous = @($rows | ForEach-Object { $p = $_ -split "`t", 2; if ($p.Count -gt 1 -and $p[1]) { $p[1] } })
-    if ($all.Count -ge $Total) { return [pscustomobject]@{ Files = $all; Previous = $previous; Full = $true } }
-    return [pscustomobject]@{ Files = $files; Previous = @(); Full = $false }
+    $parts = @($rows | ForEach-Object { , @($_ -split "`t", 3) })
+    $all = @($parts | ForEach-Object { $_[0] })
+    $statuses = @($parts | ForEach-Object { if ($_.Count -gt 1) { $_[1] } else { '' } })
+    $previous = @($parts | ForEach-Object { if ($_.Count -gt 2 -and $_[2]) { $_[2] } })
+    if ($all.Count -ge $Total) { return [pscustomobject]@{ Files = $all; Previous = $previous; Statuses = $statuses; Full = $true } }
+    return [pscustomobject]@{ Files = $files; Previous = @(); Statuses = @(); Full = $false }
 }
 
 # Every rule above plus the issue references (#1075) and closing references (#1516, #1650) on one PR already queued

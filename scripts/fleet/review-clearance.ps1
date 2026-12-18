@@ -78,6 +78,38 @@ function Select-NewestRun($Runs) {
     return $newest[0]
 }
 
+# The head commit's check runs named $Name (#2441), as Select-NewestRun reads them (the shape of a PR's
+# statusCheckRollup: upper-case status and conclusion, startedAt, completedAt, detailsUrl), or $null when the read
+# failed or can't be parsed (never "no runs": that is an empty list). A PR's rollup leaves out a run started by
+# `gh workflow run ci.yml --ref <branch>` (rule 76, ready.ps1's fallback) although it is a check run on the
+# commit, so merge.ps1 and pr-sweep.ps1 read both. Kept: runs on exactly $Head from the github-actions app. Not
+# trusted: the run's event or branch (anyone who can push a branch controls its own ci.yml; review and the merge
+# queue's run on merge_group close that, as they do for a pull_request run). --paginate reads every page, so
+# 100+ runs of one name are never cut at the first page. The jq filter holds no double quotes (Windows
+# PowerShell 5.1 drops them from a native argument): each run is one JSON line, made by @json.
+function Read-HeadCiRuns([string] $Repo, [string] $Head, [string] $Name) {
+    $filter = '.check_runs[] | {name: .name, status: .status, conclusion: .conclusion, started_at: .started_at, completed_at: .completed_at, details_url: .details_url, head_sha: .head_sha, slug: .app.slug} | @json'
+    $raw = Invoke-Gh @('api', '--paginate', "repos/$Repo/commits/$Head/check-runs?check_name=$Name&per_page=100", '--jq', $filter)
+    if ($null -eq $raw) { return $null }
+    $runs = New-Object System.Collections.Generic.List[object]
+    foreach ($line in @("$raw" -split "\r?\n" | Where-Object { $_.Trim() })) {
+        try { $r = $line | ConvertFrom-Json -ErrorAction Stop } catch { return $null }
+        if ($null -eq $r -or $r -isnot [pscustomobject]) { return $null }
+        if ("$($r.head_sha)" -ne $Head -or "$($r.slug)" -ne 'github-actions' -or "$($r.name)" -ne $Name) { continue }
+        $runs.Add([pscustomobject]@{
+                name = "$($r.name)"; status = "$($r.status)".ToUpperInvariant(); conclusion = "$($r.conclusion)".ToUpperInvariant()
+                startedAt = "$($r.started_at)"; completedAt = "$($r.completed_at)"; detailsUrl = "$($r.details_url)"; workflowName = ''
+            })
+    }
+    return , $runs.ToArray()
+}
+
+# The rollup's runs plus Read-HeadCiRuns' extra ones, minus any already in the rollup (the same detailsUrl).
+function Merge-CiRuns($Rollup, $Extra) {
+    $have = @(@($Rollup) | Where-Object { $_ -and "$($_.detailsUrl)" } | ForEach-Object { "$($_.detailsUrl)" })
+    return @(@($Rollup | Where-Object { $_ }) + @(@($Extra) | Where-Object { $_ -and $have -notcontains "$($_.detailsUrl)" }))
+}
+
 $QaStatusContext = 'mailbot-qa/passed'
 
 # When QA passed $Head (#762), as @{ At; Level }, or $null: the newest mailbot-qa/passed status on the
