@@ -329,7 +329,10 @@ class ConversationViewModel
          * fold opened. Back from a message opened over it, nothing closed, so what the user expanded stays.
          */
         fun shown() {
-            if (closed) {
+            val reopened = closed
+            // Before the read: one that answers at once must already see this visit open, or it never counts (#1846).
+            closed = false
+            if (reopened) {
                 expandedAtOpen = false
                 _revealedFolds.value = emptySet()
                 // Nothing shown until that read: the screen opens at its first expanded message.
@@ -337,7 +340,6 @@ class ConversationViewModel
                 _loadFailed.value = false
                 reload()
             }
-            closed = false
         }
 
         /**
