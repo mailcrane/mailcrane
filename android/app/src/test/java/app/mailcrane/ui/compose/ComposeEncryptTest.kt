@@ -382,6 +382,67 @@ class ComposeEncryptTest {
     }
 
     @Test
+    fun discardingWhileSendWaitsForTheAdviceSendsNothing() {
+        val core = ComposeViewModelTest.FakeCore()
+        val answer = CompletableDeferred<Unit>()
+        core.recommend = { _, _ ->
+            answer.await()
+            AutocryptRecommendation.ENCRYPT
+        }
+        val vm = viewModel(core).apply { start(1) }
+        vm.onRecipientInput(RecipientField.TO, "bob@example.net")
+        vm.onSubjectChange("Hello")
+        vm.send()
+        // The Discard question is open when the advice comes: the waiting send is dropped.
+        vm.requestDiscard()
+        assertTrue(vm.state.value.confirmingDiscard)
+        answer.complete(Unit)
+        assertNull(core.sent)
+        assertFalse(vm.state.value.checkingKeys)
+    }
+
+    @Test
+    fun aRecipientAddedWhileSendWaitsIsInTheAdviceItWaitsFor() {
+        val core = ComposeViewModelTest.FakeCore()
+        val answer = CompletableDeferred<Unit>()
+        core.recommend = { recipients, _ ->
+            answer.await()
+            if (recipients.all { it == "bob@example.net" || it == "dan@example.net" }) {
+                AutocryptRecommendation.ENCRYPT
+            } else {
+                AutocryptRecommendation.DISABLE
+            }
+        }
+        val vm = viewModel(core).apply { start(1) }
+        vm.onRecipientInput(RecipientField.TO, "bob@example.net")
+        vm.send()
+        vm.onRecipientInput(RecipientField.CC, "dan@example.net,")
+        answer.complete(Unit)
+        assertEquals(listOf("dan@example.net"), core.sent?.cc)
+        assertTrue(listOf("bob@example.net", "dan@example.net") to false in core.recommendationsAsked)
+        assertEquals(true, core.sent?.security?.encrypt)
+    }
+
+    @Test
+    fun aReopenedReplyDraftIsNotAdvisedAsAReplyToEncryptedMail() {
+        val core = ComposeViewModelTest.FakeCore()
+        val vm = viewModel(core).apply { start(1) }
+        vm.onRecipientInput(RecipientField.TO, "ana@example.net,")
+        vm.setEncrypt(true)
+        vm.requestClose()
+        val saved = core.drafts.entries.single()
+        core.drafts[saved.key] = saved.value.copy(inReplyTo = "m2@example.net")
+        core.recommendationsAsked.clear()
+        val again = viewModel(core)
+        again.start(1, draft = DraftRequest(draftId = saved.key))
+        // It still asks before going plain, but it doesn't claim the original was encrypted, nor ask the core as if.
+        assertTrue(again.state.value.replyToEncrypted)
+        assertFalse(again.state.value.originalEncrypted)
+        assertTrue(core.recommendationsAsked.isNotEmpty())
+        assertTrue(core.recommendationsAsked.none { it.second })
+    }
+
+    @Test
     fun adviceThatNeverComesSendsNothingAndSaysSo() {
         val core = ComposeViewModelTest.FakeCore()
         core.recommend = { _, _ -> CompletableDeferred<AutocryptRecommendation?>().await() }

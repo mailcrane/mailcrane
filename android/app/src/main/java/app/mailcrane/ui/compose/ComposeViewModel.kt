@@ -199,7 +199,7 @@ data class KeyQuery(
 )
 
 internal fun ComposeUiState.keyQuery() =
-    KeyQuery(fromAccountId, keyAddresses, replyToEncrypted, securityScheme, adviceRound)
+    KeyQuery(fromAccountId, keyAddresses, originalEncrypted, securityScheme, adviceRound)
 
 /** A one-off notice for the compose screen to show (#1959). */
 enum class ComposeNotice {
@@ -406,6 +406,11 @@ data class ComposeUiState(
     val checkingKeys: Boolean = false,
     /** A reply to an encrypted message (#529): starts encrypted, and turning that off asks first. */
     val replyToEncrypted: Boolean = false,
+    /**
+     * The core said the original was encrypted (#529): a new reply or forward, not a reopened draft, which is only
+     * taken as one ([replyToEncrypted]). Only this goes into the recommendation and says so in the question.
+     */
+    val originalEncrypted: Boolean = false,
     /**
      * Encryption was set by the user or a reopened draft (#529): the recommendation no longer turns it on or off. A
      * reply to encrypted mail counts as chosen too.
@@ -700,6 +705,7 @@ class ComposeViewModel
                             encrypt = false,
                             securityScheme = null,
                             replyToEncrypted = false,
+                            originalEncrypted = false,
                             encryptChosen = false,
                             // Its advice follows its recipients, read again as they change; the questions of the
                             // last message go (#529 review): a "Send unencrypted" left open would send this one.
@@ -1275,6 +1281,7 @@ class ComposeViewModel
                 encrypt = security?.encrypt == true,
                 securityScheme = security?.scheme,
                 replyToEncrypted = replyToEncrypted,
+                originalEncrypted = security?.encrypt == true && !opened,
                 encryptChosen = chosen || replyToEncrypted,
                 missingKeys = null,
                 confirmingPlainReply = false,
@@ -1925,6 +1932,8 @@ class ComposeViewModel
         /** Sends it again, unencrypted to everyone, as the user chose after missing keys (#529); a scheduled one again. */
         fun sendUnencrypted() {
             val prompt = _state.value.missingKeys ?: return
+            // A resend that can't start now keeps the question, rather than closing it with nothing sent (#529 review).
+            if (!_state.value.canSend) return
             _state.update { it.copy(missingKeys = null) }
             val sendAt = prompt.sendAt
             if (sendAt != null) schedule(sendAt, allowUnencrypted = true) else send(allowUnencrypted = true)
@@ -2007,6 +2016,16 @@ class ComposeViewModel
             }
         }
 
+        /**
+         * Drops a Send or Schedule waiting for the advice (#529 review): closing or discarding wins, even while its
+         * save still runs. A new round also reads the advice again, as for a new message.
+         */
+        private fun stopAdviceWait() {
+            _state.update {
+                if (it.checkingKeys) it.copy(checkingKeys = false, adviceRound = it.adviceRound + 1) else it
+            }
+        }
+
         /** The core's recommendation, or null when it can't be read: a failed read must not crash compose (#529 review). */
         private suspend fun recommendation(
             accountId: Long,
@@ -2038,12 +2057,9 @@ class ComposeViewModel
 
         /**
          * Sends it; with [allowUnencrypted], the user confirmed it may go unencrypted to recipients with no key (#529).
-         * Unless [adviceAsked], it first waits for the recommendation of the recipients being sent to.
+         * It first waits for the recommendation of the recipients being sent to, those added meanwhile too.
          */
-        private fun send(
-            allowUnencrypted: Boolean,
-            adviceAsked: Boolean = false,
-        ) {
+        private fun send(allowUnencrypted: Boolean) {
             val current = _state.value
             if (!current.canSend) return
             bannerHadMarks = false
@@ -2066,8 +2082,8 @@ class ComposeViewModel
                     )
                 return
             }
-            if (!adviceAsked && awaitsAdvice(committed)) {
-                waitForAdvice(committed) { send(allowUnencrypted, adviceAsked = true) }
+            if (awaitsAdvice(committed)) {
+                waitForAdvice(committed) { send(allowUnencrypted) }
                 return
             }
             val moved = endSaves()
@@ -2142,7 +2158,6 @@ class ComposeViewModel
         private fun schedule(
             sendAt: Long,
             allowUnencrypted: Boolean,
-            adviceAsked: Boolean = false,
         ) {
             val current = _state.value
             if (!current.canSend) return
@@ -2153,8 +2168,8 @@ class ComposeViewModel
                 _state.value = committed.copy(error = ComposeError.INVALID_RECIPIENTS)
                 return
             }
-            if (!adviceAsked && awaitsAdvice(committed)) {
-                waitForAdvice(committed) { schedule(sendAt, allowUnencrypted, adviceAsked = true) }
+            if (awaitsAdvice(committed)) {
+                waitForAdvice(committed) { schedule(sendAt, allowUnencrypted) }
                 return
             }
             val moved = endSaves()
@@ -2231,6 +2246,7 @@ class ComposeViewModel
          * while sending.
          */
         fun requestClose() {
+            stopAdviceWait()
             val s = _state.value
             if (s.sending || s.result != null) return
             // Shared or picked files still being read (#1341 review, #1960): saved now, the draft would have none of
@@ -2284,6 +2300,7 @@ class ComposeViewModel
 
         /** The Discard button: asks first when there is anything to lose. */
         fun requestDiscard() {
+            stopAdviceWait()
             _state.update { s ->
                 when {
                     s.sending -> s

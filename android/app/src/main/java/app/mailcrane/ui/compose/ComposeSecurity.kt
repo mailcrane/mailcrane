@@ -153,11 +153,14 @@ internal fun MissingKeysDialog(
 internal fun PlainReplyDialog(
     onTurnOff: () -> Unit,
     onKeep: () -> Unit,
+    originalEncrypted: Boolean = true,
 ) {
+    // A reopened draft only knows it was saved encrypted, not that the original was (#529 review).
+    val text = if (originalEncrypted) R.string.pgp_compose_plain_reply_text else R.string.pgp_compose_plain_draft_text
     AlertDialog(
         onDismissRequest = onKeep,
         title = { Text(stringResource(R.string.pgp_compose_plain_reply_title)) },
-        text = { Text(stringResource(R.string.pgp_compose_plain_reply_text)) },
+        text = { Text(stringResource(text)) },
         confirmButton = {
             TextButton(onClick = onKeep) { Text(stringResource(R.string.pgp_compose_plain_reply_keep)) }
         },

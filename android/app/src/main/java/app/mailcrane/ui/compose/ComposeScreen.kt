@@ -446,7 +446,9 @@ fun ComposeContent(
     }
     if (CryptoUi.enabled) {
         state.missingKeys?.let { MissingKeysDialog(it, actions.onSendUnencrypted, actions.onCancelMissingKeys) }
-        if (state.confirmingPlainReply) PlainReplyDialog(actions.onConfirmPlainReply, actions.onKeepEncrypted)
+        if (state.confirmingPlainReply) {
+            PlainReplyDialog(actions.onConfirmPlainReply, actions.onKeepEncrypted, state.originalEncrypted)
+        }
     }
 }
 

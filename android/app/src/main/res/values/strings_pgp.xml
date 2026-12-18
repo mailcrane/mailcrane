@@ -24,6 +24,8 @@
     <!-- Asked when encryption is turned off on a reply to, or forward of, encrypted mail. -->
     <string name="pgp_compose_plain_reply_title">Turn off encryption?</string>
     <string name="pgp_compose_plain_reply_text">The original message was encrypted. Sent unencrypted, this message and the text it quotes or forwards can be read on the way.</string>
+    <!-- The same question on a reopened reply or forward draft saved encrypted: the original may or may not have been. -->
+    <string name="pgp_compose_plain_draft_text">This draft was saved encrypted. Sent unencrypted, this message and the text it quotes or forwards can be read on the way.</string>
     <string name="pgp_compose_plain_reply_keep">Keep encrypted</string>
     <string name="pgp_compose_plain_reply_turn_off">Turn off</string>
     <!-- Send errors. -->
