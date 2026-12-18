@@ -4682,11 +4682,11 @@ async fn an_empty_new_state_is_not_kept() {
     );
 }
 
-/// #2522 review: an empty `newState` on a page that has more changes leaves no
-/// state to ask for the next page from. The page is applied as any other, the
-/// kept state stays where it was (RFC 8620 §5.2 requires one in the answer),
-/// and the loop stops: the next sync asks again from it. No start-over, so the
-/// user's queued actions survive and the folder keeps its rows.
+/// #2522 review: an empty `newState` on a page that has more changes, while
+/// the user has a queued action. The page is applied as any other, the kept
+/// state stays where it was (RFC 8620 §5.2 requires one in the answer), and
+/// the loop stops: the next sync asks again from it. No start-over, so the
+/// queued action survives and the folder keeps its rows.
 #[tokio::test]
 async fn an_empty_new_state_with_more_changes_keeps_the_state_and_queued_actions() {
     use mailcrane_core::actions::{apply_action, Action};
@@ -4759,6 +4759,51 @@ async fn an_empty_new_state_with_more_changes_keeps_the_state_and_queued_actions
         .iter()
         .any(|e| matches!(e, CoreEvent::ActionFailed { .. }));
     assert!(!dropped, "nothing is reported dropped");
+}
+
+/// #1909 self-review: an empty `newState` on a page that has more changes
+/// leaves no state to ask for the next page from, so with no queued action to
+/// lose the sync starts over rather than reading the same first page on every
+/// sync for good. As after
+/// `cannotCalculateChanges`, the folder is forgotten and the same sync fills
+/// it again from the start, keeping the state that first sync reads, not the
+/// one held before (which applying the page would have kept).
+#[tokio::test]
+async fn an_empty_new_state_with_more_changes_and_nothing_queued_starts_over() {
+    let s = setup().await;
+    let mut j = syncer(&s).await;
+    let inbox = j
+        .refresh_mailboxes()
+        .await
+        .expect("mailboxes")
+        .expect("inbox");
+    j.sync_folder(inbox).await.expect("first sync");
+    let state = s.store.jmap_state(s.account, "Email").expect("state");
+    assert!(state.is_some());
+    let before: Vec<mailcrane_store::MessageId> = s
+        .store
+        .list_messages(inbox, 100, 0)
+        .expect("list")
+        .into_iter()
+        .map(|m| m.id)
+        .collect();
+    s.server.blank_email_changes_state();
+    s.server.more_email_changes();
+    s.server
+        .deliver(email("m3", "mb-inbox", "2026-11-26T08:00:00Z", false));
+    j.sync_folder(inbox).await.expect("sync");
+    let after = s.store.list_messages(inbox, 100, 0).expect("list");
+    assert!(
+        after.iter().all(|m| !before.contains(&m.id)),
+        "the folder was forgotten and filled again"
+    );
+    assert_eq!(
+        subjects(&s.store, inbox),
+        ["Subject m1", "Subject m2", "Subject m3"]
+    );
+    let now = s.store.jmap_state(s.account, "Email").expect("state");
+    assert!(now.is_some(), "the first sync keeps a state again");
+    assert_ne!(now, state, "not the state held before the empty newState");
 }
 
 /// #1911: a Trash synced while the account had no Email state is listed for a
@@ -4906,4 +4951,68 @@ async fn a_catch_up_given_up_on_query_errors_leaves_the_stamp() {
     assert!(!listed(&s, trash), "given up");
     assert_eq!(stamp(trash), Some(1), "the give-up doesn't stamp Trash");
     assert_eq!(hides(), 1, "so the Inbox's hide isn't aged by it");
+
+    // Nor do later syncs' `Email/changes`, though Trash is off the list: the
+    // hide ages through the age limit only (#2522 self-review).
+    s.server.accept_api();
+    s.server
+        .deliver(email("m3", "mb-inbox", "2026-11-26T08:00:00Z", false));
+    j.sync_folder(inbox).await.expect("next sync");
+    assert_eq!(
+        subjects(&s.store, inbox),
+        ["Subject m1", "Subject m2", "Subject m3"],
+        "Email/changes ran"
+    );
+    assert_eq!(stamp(trash), Some(1), "Email/changes leaves Trash out");
+    assert_eq!(hides(), 1, "kept for the age limit");
+}
+
+/// #2522 self-review: a folder left out after its catch-up gave up on query
+/// errors waits only for the age limit: past it, `Email/changes` stamps the
+/// folder again.
+#[tokio::test]
+async fn a_catch_up_given_up_on_query_errors_waits_only_for_the_age_limit() {
+    let dir = tempfile::tempdir().expect("dir");
+    let path = dir.path().join("mail.db");
+    let s = setup_with(Store::open(&path).expect("store")).await;
+    let (mut j, inbox, trash) = listed_trash(&s, &NoListener, &[]).await;
+    s.server.fail_email_query_with(500);
+    for _ in 0..3 {
+        j.sync_folder(trash)
+            .await
+            .expect("lasting: not a sync error");
+    }
+    assert!(!listed(&s, trash), "given up");
+    let conn = rusqlite::Connection::open(&path).expect("open");
+    conn.execute("UPDATE folders SET synced_at = 1 WHERE id = ?1", [trash.0])
+        .expect("stamp");
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .expect("clock")
+        .as_secs();
+    let long_ago = i64::try_from(now).expect("now") - mailcrane_store::ORPHAN_HIDE_MAX_AGE - 1;
+    s.store
+        .set_jmap_state(
+            s.account,
+            "mailcrane:catch-up-gave-up",
+            &format!("{}:{long_ago}", trash.0),
+        )
+        .expect("aged entry");
+    s.server.accept_api();
+    j.sync_folder(inbox).await.expect("next sync");
+    let stamp: Option<i64> = conn
+        .query_row(
+            "SELECT synced_at FROM folders WHERE id = ?1",
+            [trash.0],
+            |r| r.get(0),
+        )
+        .expect("synced_at");
+    assert_ne!(stamp, Some(1), "stamped by Email/changes again");
+    assert_eq!(
+        s.store
+            .jmap_state(s.account, "mailcrane:catch-up-gave-up")
+            .expect("state"),
+        None,
+        "the entry left"
+    );
 }
