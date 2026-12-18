@@ -8,6 +8,7 @@
 use crate::email::{credential_url, percent_encode, JmapAddress};
 use crate::http::{send, Auth, ClientConfig};
 use crate::invisible::is_invisible;
+use crate::joiner;
 use crate::request::{call_using, MethodCall, MethodResponse};
 use crate::session::Session;
 use crate::{JmapError, CAP_CORE, CAP_MAIL};
@@ -164,7 +165,7 @@ fn clean(v: Option<&Value>, max: usize, single_line: bool) -> String {
         .unwrap_or_default()
         .chars()
         .collect();
-    chars
+    let mut out: String = chars
         .iter()
         .enumerate()
         .filter(|&(i, &c)| {
@@ -175,32 +176,33 @@ fn clean(v: Option<&Value>, max: usize, single_line: bool) -> String {
         })
         .map(|(_, &c)| c)
         .take(max)
-        .collect()
+        .collect();
+    // A joiner kept for the character after it, which the cut took off, now
+    // joins nothing and only hides (#2486 self-review).
+    while out.ends_with(['\u{200C}', '\u{200D}']) {
+        out.pop();
+    }
+    out
 }
 
-/// Whether the invisible `chars[i]` is a joiner or selector the text needs
-/// (#2486 self-review): a zero-width non-joiner or joiner (U+200C, U+200D)
-/// between two visible characters that aren't ASCII, as a Persian or Indic
-/// word or an emoji sequence such as 👩‍💻 has it, or an emoji variation
-/// selector (U+FE0E, U+FE0F) right after a visible symbol that isn't ASCII,
-/// as in ❤️. Between ASCII letters, after a letter or at either end they
-/// only hide, so they go. A narrower copy of `mailcrane_mime::is_kept_joiner`
-/// and the core's `joiner_in_word`, which this crate can't use.
+/// Whether the invisible `chars[i]` is a joiner or selector the text needs,
+/// by the rule the core's `folder_admin::joiner_in_word` keeps (#2486
+/// self-review): a zero-width joiner or a variation selector that the shared
+/// `joiner` rule keeps (between two emoji as in 👩‍💻, or two letters of one
+/// non-Latin script; an emoji selector right after an emoji as in ❤️; a
+/// Mongolian or ideographic selector after its letter), or a zero-width
+/// non-joiner between two visible characters that aren't ASCII, as a Persian
+/// word has it. Between ASCII letters, or at either end, each only hides.
 fn needed_joiner(chars: &[char], i: usize) -> bool {
-    let at = |j: Option<usize>| j.and_then(|j| chars.get(j)).copied();
-    let visible = |x: Option<char>| {
-        x.is_some_and(|x| {
+    if joiner::is_kept_joiner(chars, i) || joiner::is_kept_variation_selector(chars, i) {
+        return true;
+    }
+    let letter = |j: Option<usize>| {
+        j.and_then(|j| chars.get(j)).is_some_and(|&x| {
             !x.is_ascii() && !x.is_whitespace() && !x.is_control() && !is_invisible(x)
         })
     };
-    let (before, after) = (at(i.checked_sub(1)), at(i.checked_add(1)));
-    match chars.get(i).copied() {
-        Some('\u{200C}' | '\u{200D}') => visible(before) && visible(after),
-        Some('\u{FE0E}' | '\u{FE0F}') => {
-            visible(before) && before.is_some_and(|b| !b.is_alphanumeric())
-        }
-        _ => false,
-    }
+    chars.get(i) == Some(&'\u{200C}') && letter(i.checked_sub(1)) && letter(i.checked_add(1))
 }
 
 /// An address an identity may give (#2486): fit for the envelope, and with

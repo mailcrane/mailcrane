@@ -153,6 +153,25 @@ fn a_needed_joiner_or_emoji_selector_is_kept() {
     )
     .expect("kept");
     assert_eq!(i.name, "Receipts");
+    // Not an emoji or one script's letters: a ZWJ between Latin letters or
+    // dashes, a selector after punctuation.
+    for (text, shown) in [
+        ("\u{e9}\u{200d}\u{e9}", "\u{e9}\u{e9}"),
+        ("\u{2014}\u{200d}\u{2014}", "\u{2014}\u{2014}"),
+        ("\u{3002}\u{fe0f}", "\u{3002}"),
+    ] {
+        let i = one(json!({"id": "i1", "name": text, "email": "ann@example.com"})).expect("kept");
+        assert_eq!(i.name, shown, "{text:?}");
+    }
+}
+
+/// #2486 self-review: a joiner kept for the letter after it doesn't end a
+/// name the cut shortened.
+#[test]
+fn a_cut_name_does_not_end_in_a_joiner() {
+    let name = format!("{}\u{200c}\u{62e}\u{648}", "\u{645}".repeat(255));
+    let i = one(json!({"id": "i1", "name": name, "email": "ann@example.com"})).expect("kept");
+    assert_eq!(i.name, "\u{645}".repeat(255));
 }
 
 /// #2486: an identity whose address holds an invisible character, U+2028/2029, a second `@` or an
