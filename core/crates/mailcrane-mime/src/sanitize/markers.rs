@@ -105,9 +105,7 @@ fn split_mark(style: &str) -> (&str, &str) {
 /// (never one the CSS filter kept) is split on every `;`, which can only find
 /// more letter styles, never fewer.
 fn pieces(declarations: &str) -> Vec<&str> {
-    hidden::split_declarations(declarations)
-        .map(|split| split.all)
-        .unwrap_or_else(|| declarations.split(';').collect())
+    hidden::split_or_plain(declarations).all
 }
 
 /// What a `style` tells this pass: the element is a list item, and it names

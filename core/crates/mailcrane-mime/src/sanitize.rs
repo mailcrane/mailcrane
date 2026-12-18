@@ -966,11 +966,9 @@ fn filter_attribute<'a>(
 /// Split where a browser splits (#2459): never inside a quoted string, and a
 /// string left open runs to the end of the style, so its declaration goes and
 /// nothing after its quote is read as a declaration. A style with a comment or
-/// a block goes whole (fail safe).
+/// a block is split on every `;`, as before, and each piece checked on its own.
 fn filter_style(style: &str, is_img: bool) -> String {
-    let Some(split) = hidden::split_declarations(style) else {
-        return String::new();
-    };
+    let split = hidden::split_or_plain(style);
     let mut out: Vec<String> = Vec::new();
     let font_px = own_font_bound(style);
     for declaration in split.closed() {
@@ -1075,9 +1073,8 @@ fn attribute_out_of_reach(element: &str, attribute: &str, value: &str) -> bool {
 /// as 18,000 px. Every declaration counts, overridden ones and one left open
 /// too, split as a browser splits (#2459).
 fn own_font_bound(style: &str) -> f32 {
-    hidden::split_declarations(style)
-        .map(|split| split.all)
-        .unwrap_or_default()
+    hidden::split_or_plain(style)
+        .all
         .into_iter()
         .filter_map(|d| d.split_once(':'))
         .map(|(name, value)| (name.trim().to_ascii_lowercase(), value))
@@ -1722,10 +1719,9 @@ fn size_or_visibility(attrs: &[(&str, &str)]) -> Option<TrackerKind> {
             "style" => {
                 // Split as a browser splits (#2459): a `;` inside a quoted string
                 // doesn't end a declaration, and one left open is dropped, as the
-                // CSS filter drops it. A style this can't read sets no size.
-                let declarations = hidden::split_declarations(&value)
-                    .map(|split| split.closed().to_vec())
-                    .unwrap_or_default();
+                // CSS filter drops it. A style with a comment or a block is
+                // split on every `;`, as before (#2459 review).
+                let declarations = hidden::split_or_plain(&value).closed().to_vec();
                 // A `min-` holds it open only when it can really be larger than a tracker
                 // (#1114: `min-width:auto` doesn't, nor a negative one, #1109 review). Read once
                 // per style, not once per declaration: a long style stays linear (#1267).
@@ -2090,19 +2086,54 @@ mod tests {
         );
     }
 
-    /// #2459: a comment or block can't be split safely, so the whole style
-    /// goes: an image with a tracker size there is kept without its style,
-    /// never with its size hidden.
+    /// #2459 review: a style with a comment or a block is split on every `;`,
+    /// as before, not dropped whole: its tracker-sized declarations still make
+    /// a 1x1 image a removed tracker, here and in the quote check.
     #[test]
-    fn a_style_with_a_comment_or_block_goes_whole() {
+    fn a_style_with_a_comment_or_block_is_split_as_before() {
         for style in [
             "width:1px;height:1px;color:red/*x*/",
             "width:1px;height:1px;a{b}",
+            "font-family:'/*';width:1px;height:1px",
         ] {
-            assert_eq!(filter_style(style, true), "", "{style}");
+            assert_eq!(filter_style(style, true), "width:1px;height:1px", "{style}");
             let html = format!("<p>a</p><img src=\"https://example.com/p.gif\" style=\"{style}\">");
             let out = run(&html, true);
-            assert_eq!(img_style(&out.html), None, "{style}: {}", out.html);
+            assert_eq!(out.trackers_removed, 1, "{style}: {}", out.html);
+            assert!(!out.html.contains("<img"), "{style}: {}", out.html);
+        }
+        // The quote check reads the raw attributes: a comment in the value
+        // still reads as the size before it, as before.
+        for style in [
+            "width:1px;height:1px;color:red/*x*/",
+            "width:1px;height:1px/**/",
+        ] {
+            assert!(
+                is_tracker_sized(&[("src", "https://example.com/p.gif"), ("style", style)]),
+                "{style}"
+            );
+        }
+    }
+
+    /// #2459 review: the hidden check reads the declarations a browser
+    /// applies. An open string after `display:none` takes only its own
+    /// declaration, so the element is still hidden and its remote image goes.
+    #[test]
+    fn an_open_string_does_not_unhide_an_element() {
+        for style in [
+            "display:none;display:'",
+            "opacity:0;opacity:'",
+            "display:none;color:red;font-family:'x;display:block",
+        ] {
+            let html = format!(
+                "<p>a</p><div style=\"{style}\"><img src=\"https://example.com/p.gif\" width=\"300\" height=\"200\"></div>"
+            );
+            let out = run(&html, true);
+            assert!(
+                !out.html.contains("example.com/p.gif"),
+                "{style}: {}",
+                out.html
+            );
         }
     }
 

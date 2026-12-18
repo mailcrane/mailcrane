@@ -174,13 +174,26 @@ pub(super) fn split_declarations(style: &str) -> Option<Declarations<'_>> {
     })
 }
 
+/// [`split_declarations`], or for a style it can't read (one with a comment
+/// or a block) a split on every `;`, the reading before #2459. For the readers
+/// that drop or size by declaration, where dropping the whole style would
+/// lose a hiding or tracker-sized declaration the old reading saw (#2459
+/// review): each piece is still checked on its own, and the CSS filter
+/// rejects a comment or a brace in a value.
+pub(super) fn split_or_plain(style: &str) -> Declarations<'_> {
+    split_declarations(style).unwrap_or_else(|| Declarations {
+        all: style.split(';').collect(),
+        open: false,
+    })
+}
+
 /// The declarations of one inline style, the winning value per property:
 /// the last one, unless an earlier one is `!important` and it isn't. One
 /// lookup per declaration, so a huge style costs linear time. `None` when
 /// the style can't be read (fail safe).
 fn declarations(style: &str) -> Option<HashMap<String, (String, bool)>> {
     let mut out: HashMap<String, (String, bool)> = HashMap::new();
-    for declaration in split_declarations(style)?.all {
+    for declaration in split_declarations(style)?.closed() {
         let Some((name, value)) = declaration.split_once(':') else {
             continue;
         };

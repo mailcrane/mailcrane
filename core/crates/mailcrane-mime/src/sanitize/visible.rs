@@ -1113,11 +1113,9 @@ impl Frame {
         // Split as a browser splits (#2459): a `;` inside a quoted string
         // doesn't end a declaration, and one left open is dropped, as the CSS
         // filter drops it.
-        let split = hidden::split_declarations(style);
+        let split = hidden::split_or_plain(style);
         let declarations: Vec<(String, String, bool)> = split
-            .as_ref()
-            .map(|split| split.closed())
-            .unwrap_or_default()
+            .closed()
             .iter()
             .filter_map(|d| d.split_once(':'))
             .map(|(name, value)| {
