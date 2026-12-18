@@ -29,7 +29,8 @@ pub use actions::{apply, EmailAction, SetOutcome};
 pub use email::{
     download_blob, email_changes, email_state, get_emails, get_text_bodies, query_by_message_id,
     query_mailbox, query_search, EmailChanges, EmailPage, EmailText, JmapAddress, JmapEmail,
-    JmapSearch, TextValue, MAX_SEARCH_TERMS, MAX_SEARCH_TERM_CHARS, TEXT_VALUE_MAX_BYTES,
+    JmapSearch, TextValue, MAX_SEARCH_TERMS, MAX_SEARCH_TERM_CHARS, TEXT_BATCH,
+    TEXT_VALUE_MAX_BYTES,
 };
 pub use error::JmapError;
 pub use http::{counting_reads, Auth, ClientConfig, ServerQuirk, MAX_RESPONSE_BYTES};
@@ -41,12 +42,15 @@ pub use push::{
     create_push_subscription, destroy_push_subscription, parse_push, refresh_push_subscription,
     verify_push_subscription, CreatedPush, PushKeys, PushObject,
 };
-pub use request::{call, parse_response, MethodCall, MethodResponse};
-pub use session::{discover, Session};
+pub use request::{
+    call, parse_response, tree_cost, MethodCall, MethodResponse, MAX_CALL_RESPONSE_BYTES,
+    MAX_TREE_BYTES,
+};
+pub use session::{discover, Session, MAX_SESSION_BYTES};
 pub use submission::{
     get_identities, get_identity_list, identity_changes, parse_identity_list, refresh_identities,
     send_message, upload, Identity, IdentityList, IdentityUpdate, Outgoing, Sent, CAP_SUBMISSION,
-    MAX_IDENTITIES, MAX_SIGNATURE_CHARS,
+    MAX_IDENTITIES, MAX_SIGNATURE_CHARS, MAX_UPLOAD_RESPONSE_BYTES,
 };
 
 /// The name of this crate.

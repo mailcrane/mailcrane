@@ -165,6 +165,9 @@ struct State {
     /// not-done map, against RFC 8620 §5.3), with whether the change is
     /// still carried out (#448).
     omitted: std::collections::BTreeMap<String, bool>,
+    /// [`FakeJmap::pad_email`]: bytes of padding each email's `Email/get`
+    /// entry carries.
+    padded: std::collections::BTreeMap<String, usize>,
     /// `maxObjectsInGet` (RFC 8620 §2), when set: advertised, and a larger
     /// `Email/get` is refused with `requestTooLarge`.
     max_objects_in_get: Option<usize>,
@@ -868,6 +871,14 @@ impl FakeJmap {
     /// carried out; without, it isn't.
     pub fn omit_from_set_reply(&self, id: &str, applied: bool) {
         lock(&self.state).omitted.insert(id.to_owned(), applied);
+    }
+
+    /// From now on, email `id`'s entry in every `Email/get` answer carries
+    /// a string property of `bytes` bytes, as an email with a very long
+    /// recipient list or header would (#1519 review): enough of them make
+    /// an answer over the client's cap.
+    pub fn pad_email(&self, id: &str, bytes: usize) {
+        lock(&self.state).padded.insert(id.to_owned(), bytes);
     }
 
     /// Advertises `maxObjectsInGet` = `n` in the session and refuses a
@@ -1716,6 +1727,12 @@ fn method_responses(
                     let mut json = email_json(e);
                     if text_values {
                         add_text_body(&mut json, e, max_value);
+                    }
+                    if let (Some(n), Some(o)) = (state.padded.get(&e.id), json.as_object_mut()) {
+                        o.insert(
+                            "header:X-Padding:asText".into(),
+                            Value::String("x".repeat(*n)),
+                        );
                     }
                     json
                 })

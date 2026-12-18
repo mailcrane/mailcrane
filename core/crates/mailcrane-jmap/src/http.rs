@@ -73,8 +73,12 @@ impl<S: AsyncWrite + Unpin> AsyncWrite for Counted<S> {
     }
 }
 
-/// Largest response accepted (RFC 8620 §2 lets servers state limits; this
-/// is ours for reading).
+/// Largest blob download accepted (RFC 8620 §2 lets servers state limits;
+/// this is ours for reading): a raw message, kept as bytes for
+/// `mailcrane-mime` and never parsed into a JSON tree, so the same 32 MiB as
+/// the IMAP and PGP/S/MIME message limits. A JSON answer has a much smaller
+/// cap of its own (#1519): [`crate::request::MAX_CALL_RESPONSE_BYTES`],
+/// [`crate::session::MAX_SESSION_BYTES`] and the upload answer's.
 pub const MAX_RESPONSE_BYTES: usize = 32 * 1024 * 1024;
 
 /// Most redirects followed while discovering the session.
@@ -206,17 +210,28 @@ pub(crate) struct Response {
     pub body: Vec<u8>,
 }
 
-/// One request. Only `https:` URLs; the body (if any) is sent as JSON.
+/// One request. Only `https:` URLs; the body (if any) is sent as JSON. An
+/// answer longer than `limit` bytes is [`JmapError::TooLarge`]: refused on
+/// its `Content-Length` before any of the body is read, otherwise as soon as
+/// the bytes read pass `limit` (a chunked answer that keeps sending). Each
+/// caller passes the cap for what that answer may honestly hold (#1519).
+/// The body is counted as it comes off the wire: no `Accept-Encoding` is
+/// sent and nothing is decompressed, so a compressed answer can't grow past
+/// the cap after the check.
 pub(crate) async fn send(
     method: Method,
     url: &url::Url,
     auth: Option<&Auth>,
     body: Option<(Vec<u8>, &str)>,
     config: &ClientConfig,
+    limit: usize,
 ) -> Result<Response, JmapError> {
-    tokio::time::timeout(config.timeout, send_inner(method, url, auth, body, config))
-        .await
-        .map_err(|_| JmapError::Timeout)?
+    tokio::time::timeout(
+        config.timeout,
+        send_inner(method, url, auth, body, config, limit),
+    )
+    .await
+    .map_err(|_| JmapError::Timeout)?
 }
 
 async fn send_inner(
@@ -225,6 +240,7 @@ async fn send_inner(
     auth: Option<&Auth>,
     body: Option<(Vec<u8>, &str)>,
     config: &ClientConfig,
+    limit: usize,
 ) -> Result<Response, JmapError> {
     if url.scheme() != "https" {
         return Err(JmapError::InvalidUrl);
@@ -304,7 +320,26 @@ async fn send_inner(
             .iter()
             .filter_map(|v| v.to_str().ok()),
     );
-    let collected = Limited::new(response.into_body(), MAX_RESPONSE_BYTES)
+    // Only a success's body is ever read by a caller: any other answer is
+    // returned by its status alone, its body unread, so a large error page
+    // is reported as what it is and not as an answer over the cap (#1519
+    // self-review).
+    if !(200..=299).contains(&status) {
+        driver.abort();
+        return Ok(Response {
+            status,
+            location,
+            wants_token,
+            body: Vec::new(),
+        });
+    }
+    // A `Content-Length` (RFC 9112 §6.3) over the cap: refused before any
+    // of the body is read (#1519).
+    if hyper::body::Body::size_hint(response.body()).lower() > limit as u64 {
+        driver.abort();
+        return Err(JmapError::TooLarge);
+    }
+    let collected = Limited::new(response.into_body(), limit)
         .collect()
         .await
         .map_err(|e| {
@@ -321,7 +356,9 @@ async fn send_inner(
         status,
         location,
         wants_token,
-        body: collected.to_bytes().to_vec(),
+        // Moved out of the collected `Bytes`, not copied, when it is the
+        // only owner (one chunk).
+        body: Vec::from(collected.to_bytes()),
     })
 }
 
@@ -535,15 +572,25 @@ pub(crate) fn sends_blob_credentials(entered: &url::Url, to: &url::Url) -> bool 
 /// session would be unauthenticated (RFC 8620 §2 requires authentication),
 /// and its 401 or 403 says nothing about the user's password, so either is
 /// `InvalidUrl`, the server's address being the problem, not `Unauthorized`.
+/// Every answer, the redirects' included, is capped at `limit`.
 pub(crate) async fn get_following(
     url: &url::Url,
     auth: &Auth,
     config: &ClientConfig,
+    limit: usize,
 ) -> Result<(url::Url, Vec<u8>), JmapError> {
     let mut current = url.clone();
     for _ in 0..=MAX_REDIRECTS {
         let ours = sends_credentials(url, &current);
-        let r = send(Method::GET, &current, ours.then_some(auth), None, config).await?;
+        let r = send(
+            Method::GET,
+            &current,
+            ours.then_some(auth),
+            None,
+            config,
+            limit,
+        )
+        .await?;
         match r.status {
             200..=299 if ours => return Ok((current, r.body)),
             301 | 302 | 303 | 307 | 308 => {

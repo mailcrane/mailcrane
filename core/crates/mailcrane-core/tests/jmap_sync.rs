@@ -4242,8 +4242,10 @@ async fn text_of_an_email_gone_from_the_server_is_not_asked_for_again() {
 
 /// #2139 follow-up: a server that keeps failing on one email (a lasting
 /// HTTP 500 for any request that names it) doesn't stop the text pass at
-/// every run. The others are found, and the emails a failed call didn't ask
-/// for one by one are asked for in a later batch, not skipped for the run.
+/// every run. The others are found. Its call holds at most
+/// [`mailcrane_jmap::TEXT_BATCH`] emails (#1519), each then asked for
+/// alone; the server answered about the next call's emails after it, so the
+/// fault is that email's, and it has no text (#2156 review).
 #[tokio::test]
 async fn text_of_the_others_is_found_when_the_server_fails_on_one_email() {
     let words = [
@@ -4272,13 +4274,8 @@ async fn text_of_the_others_is_found_when_the_server_fails_on_one_email() {
             assert_eq!(found, [format!("Subject m{i}")], "{w}");
         }
     }
-    // No answer came after it in its batch, so the server may have gone
-    // down there: it keeps no state, and each run asks for it again, alone
-    // (#2156 self-review).
-    assert_eq!(unsearched(&s.store, inbox), 1);
-    index_text(&s, inbox).await;
-    assert_eq!(unsearched(&s.store, inbox), 1);
-    assert!(text_found(&s.store, inbox, "dingo").is_empty());
+    assert_eq!(unsearched(&s.store, inbox), 0);
+    assert_eq!(index_text(&s, inbox).await, 0);
 }
 
 /// Emails `m0` (the oldest) to `m{n-1}`, each with its own word.
@@ -4387,4 +4384,165 @@ async fn a_server_failing_on_every_text_marks_nothing_as_searched() {
     .expect("candidates");
     assert!(j.text_batch(&todo).await.is_err());
     assert_eq!(unsearched(&s.store, inbox), 6);
+}
+
+/// #1519: text is asked for at most [`mailcrane_jmap::TEXT_BATCH`] emails
+/// per call, so an honest answer fits the call cap, and every email's text
+/// is found.
+#[tokio::test]
+async fn text_is_asked_for_a_few_emails_at_a_time() {
+    use mailcrane_jmap::TEXT_BATCH;
+    let words: Vec<String> = (0..2 * TEXT_BATCH + 1)
+        .map(|i| format!("word{i}x"))
+        .collect();
+    let refs: Vec<&str> = words.iter().map(String::as_str).collect();
+    let (s, inbox) = text_setup_words(&refs).await;
+    let before = s.server.api_bodies().len();
+    index_text(&s, inbox).await;
+    for (i, w) in words.iter().enumerate() {
+        assert_eq!(
+            text_found(&s.store, inbox, w),
+            [format!("Subject m{i}")],
+            "{w}"
+        );
+    }
+    let asked: Vec<usize> = s.server.api_bodies()[before..]
+        .iter()
+        .filter_map(|body| {
+            let v: serde_json::Value = serde_json::from_str(body).expect("json");
+            let args = &v["methodCalls"][0][1];
+            (args["fetchTextBodyValues"] == true)
+                .then(|| args["ids"].as_array().map_or(0, Vec::len))
+        })
+        .collect();
+    assert_eq!(asked, [TEXT_BATCH, TEXT_BATCH, 1]);
+}
+
+/// #1519 self-review: a call failing after others were answered loses none
+/// of their text: each call's answer is written before the next is asked
+/// for.
+#[tokio::test]
+async fn text_read_before_a_later_call_fails_is_kept() {
+    use mailcrane_jmap::TEXT_BATCH;
+    let words: Vec<String> = (0..2 * TEXT_BATCH).map(|i| format!("word{i}x")).collect();
+    let refs: Vec<&str> = words.iter().map(String::as_str).collect();
+    let (s, inbox) = text_setup_words(&refs).await;
+    s.server.fail_email_get_after(1);
+    let mut j = syncer(&s).await;
+    let todo = mailcrane_core::sync::text_index::candidates(
+        &s.store,
+        inbox,
+        20,
+        &std::collections::HashSet::new(),
+    )
+    .expect("candidates");
+    assert!(j.text_batch(&todo).await.is_err());
+    assert_eq!(unsearched(&s.store, inbox), TEXT_BATCH as u64);
+}
+
+/// #1519 review: an `Email/changes` batch whose answer is over the call cap
+/// (two emails with long headers, each fitting alone) is split, both
+/// changes arrive, and the sync doesn't fail at every run.
+#[tokio::test]
+async fn a_changes_batch_over_the_cap_is_split() {
+    use mailcrane_jmap::MAX_CALL_RESPONSE_BYTES;
+    let s = setup().await;
+    let mut j = syncer(&s).await;
+    let inbox = j
+        .refresh_mailboxes()
+        .await
+        .expect("mailboxes")
+        .expect("inbox");
+    j.sync_folder(inbox).await.expect("first sync");
+    for id in ["m1", "m2"] {
+        s.server.pad_email(id, MAX_CALL_RESPONSE_BYTES * 3 / 5);
+        elsewhere(&s, id, "$flagged", true).await;
+    }
+    j.sync_folder(inbox).await.expect("sync");
+    assert!(seen_flagged(&s.store, inbox, "Subject m1").1);
+    assert!(seen_flagged(&s.store, inbox, "Subject m2").1);
+}
+
+/// #1519 review: an email whose answer alone is over the call cap is left
+/// as it was, not taken for gone; the other changes arrive, and the Email
+/// state moves on, so it isn't asked for again at every run.
+#[tokio::test]
+async fn an_email_too_large_alone_is_kept_and_the_state_moves_on() {
+    use mailcrane_jmap::MAX_CALL_RESPONSE_BYTES;
+    let s = setup().await;
+    let mut j = syncer(&s).await;
+    let inbox = j
+        .refresh_mailboxes()
+        .await
+        .expect("mailboxes")
+        .expect("inbox");
+    j.sync_folder(inbox).await.expect("first sync");
+    s.server.pad_email("m1", MAX_CALL_RESPONSE_BYTES + 1);
+    elsewhere(&s, "m1", "$flagged", true).await;
+    elsewhere(&s, "m2", "$flagged", true).await;
+    j.sync_folder(inbox).await.expect("sync");
+    assert_eq!(subjects(&s.store, inbox), ["Subject m1", "Subject m2"]);
+    assert!(!seen_flagged(&s.store, inbox, "Subject m1").1);
+    assert!(seen_flagged(&s.store, inbox, "Subject m2").1);
+    let before = s.server.api_bodies().len();
+    j.sync_folder(inbox).await.expect("sync again");
+    assert!(
+        !s.server.api_bodies()[before..]
+            .iter()
+            .any(|b| b.contains("\"Email/get\"") && b.contains("\"m1\"")),
+        "m1 is asked for again"
+    );
+}
+
+/// #1519 review: the reconcile after an `Email/set` reply that leaves
+/// emails out splits a fetch whose answer is over the call cap, so the
+/// change is confirmed rather than failed.
+#[tokio::test]
+async fn the_reconcile_fetch_is_split_when_over_the_cap() {
+    use mailcrane_core::actions::{apply_action, Action};
+    use mailcrane_jmap::MAX_CALL_RESPONSE_BYTES;
+    let s = setup().await;
+    let mut j = syncer(&s).await;
+    let inbox = j
+        .refresh_mailboxes()
+        .await
+        .expect("mailboxes")
+        .expect("inbox");
+    j.sync_folder(inbox).await.expect("sync");
+    for id in ["m1", "m2"] {
+        s.server.pad_email(id, MAX_CALL_RESPONSE_BYTES * 3 / 5);
+        s.server.omit_from_set_reply(id, true);
+    }
+    let ids: Vec<_> = s
+        .store
+        .list_messages(inbox, 10, 0)
+        .expect("list")
+        .iter()
+        .map(|m| m.id)
+        .collect();
+    apply_action(&s.store, &ids, Action::Flag, 0, &NoListener).expect("flag");
+    let report = j.replay_actions(0).await.expect("replay");
+    assert_eq!((report.done, report.failed), (1, 0));
+    assert!(seen_flagged(&s.store, inbox, "Subject m1").1);
+    assert!(seen_flagged(&s.store, inbox, "Subject m2").1);
+}
+
+/// #1519 self-review: a folder's first sync splits a batch whose answer is
+/// over the call cap too, so two honest emails with long headers don't make
+/// it fail at every run.
+#[tokio::test]
+async fn a_first_sync_batch_over_the_cap_is_split() {
+    use mailcrane_jmap::MAX_CALL_RESPONSE_BYTES;
+    let s = setup().await;
+    for id in ["m1", "m2"] {
+        s.server.pad_email(id, MAX_CALL_RESPONSE_BYTES * 3 / 5);
+    }
+    let mut j = syncer(&s).await;
+    let inbox = j
+        .refresh_mailboxes()
+        .await
+        .expect("mailboxes")
+        .expect("inbox");
+    j.sync_folder(inbox).await.expect("first sync");
+    assert_eq!(subjects(&s.store, inbox), ["Subject m1", "Subject m2"]);
 }
