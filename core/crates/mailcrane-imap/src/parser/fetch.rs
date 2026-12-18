@@ -15,6 +15,9 @@ const MAX_NODES: usize = 20_000;
 /// Most flags kept from one message's `FLAGS` (#1497). A message with more
 /// is [`Untagged::FetchMalformed`], so it alone is skipped, not the batch.
 pub(crate) const MAX_FLAGS: usize = 4096;
+/// Most digits of a non-zero `<origin>` kept in a `FETCH` item's key: a
+/// `u64`'s width. A longer origin is read past under the same key (#2278).
+const MAX_ORIGIN_DIGITS: usize = 20;
 
 /// One address of an `ENVELOPE` (RFC 9051 §7.5.2). Text is as sent: it can
 /// hold RFC 2047 encoded words.
@@ -906,7 +909,7 @@ impl Cursor<'_> {
     }
 
     /// The data item name, including a `[section]` and `<partial>` for `BODY`.
-    fn fetch_key(&mut self) -> Result<String, ParseError> {
+    pub(super) fn fetch_key(&mut self) -> Result<String, ParseError> {
         let bytes = self.take_while(|b| b != b' ' && b != b'[' && b != b'(' && b != b')');
         let mut key = String::from_utf8_lossy(bytes).to_ascii_uppercase();
         if key.is_empty() {
@@ -918,8 +921,25 @@ impl Cursor<'_> {
             key.push_str(&String::from_utf8_lossy(section).to_ascii_uppercase());
             self.expect(b']')?;
             key.push(']');
+            // A reply's origin is `"<" number ">"` (RFC 9051 §7.5.2). The
+            // client only asks for origin 0, so `<0>` is the answer to its
+            // own request and keyed as `BODY[...]`; any other origin stays in
+            // the key (`BODY[]<500>`), matches no item and is read past, so
+            // a fragment from mid-message is never taken as its start (#2278).
             if self.eat(b'<') {
-                self.take_while(|b| b.is_ascii_digit());
+                let digits = self.take_while(|b| b.is_ascii_digit());
+                if digits.is_empty() {
+                    return Err(self.err());
+                }
+                let first = digits.iter().position(|&b| b != b'0');
+                if let Some(nz) = first.and_then(|i| digits.get(i..)) {
+                    // At most 20 digits (a `u64`'s width) reach the key: a
+                    // longer origin is non-zero all the same.
+                    let kept = nz.get(..MAX_ORIGIN_DIGITS).unwrap_or(nz);
+                    key.push('<');
+                    key.push_str(&String::from_utf8_lossy(kept));
+                    key.push('>');
+                }
                 self.expect(b'>')?;
             }
         }
@@ -995,7 +1015,7 @@ impl Cursor<'_> {
                     data.modseq = Some(self.number()?);
                     self.expect(b')')?;
                 }
-                k if k.starts_with("BODY[HEADER.FIELDS") => {
+                k if k.starts_with("BODY[HEADER.FIELDS") && k.ends_with(']') => {
                     data.header_fields = self.nstring_value()?;
                 }
                 // `BODY[1.2]`: one numbered part (#2052).

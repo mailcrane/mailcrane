@@ -1841,3 +1841,123 @@ fn one_part_s_body_is_read_with_its_number() {
         assert_eq!(d.part_body, None, "{key}");
     }
 }
+
+// #2278: the client only asks for origin 0, so a reply with another origin
+// is read past, never taken as the start of the body.
+#[test]
+fn body_from_a_non_zero_origin_is_read_past() {
+    let Untagged::Fetch(d) = fetch("* 1 FETCH (UID 7 BODY[]<500> {3}\r\nabc)\r\n") else {
+        panic!("expected FETCH");
+    };
+    assert_eq!(d.uid, Some(7));
+    assert_eq!(d.body, None);
+    // Other items around it are kept.
+    let Untagged::Fetch(d) = fetch(
+        "* 1 FETCH (UID 7 BODY[]<18446744073709551616> {3}\r\nabc FLAGS (\\Seen) MODSEQ (5))\r\n",
+    ) else {
+        panic!("expected FETCH");
+    };
+    assert_eq!((d.uid, d.body, d.modseq), (Some(7), None, Some(5)));
+    assert_eq!(d.flags, Some(vec!["\\Seen".to_string()]));
+    // Mixed case is upper-cased first.
+    let Untagged::Fetch(d) = fetch("* 1 FETCH (UID 7 body[]<500> {3}\r\nabc)\r\n") else {
+        panic!("expected FETCH");
+    };
+    assert_eq!(d.body, None);
+    // Origin 0 first, then a fragment: the fragment doesn't overwrite it.
+    let Untagged::Fetch(d) =
+        fetch("* 1 FETCH (UID 7 BODY[] {3}\r\nabc BODY[]<500> {3}\r\nxyz)\r\n")
+    else {
+        panic!("expected FETCH");
+    };
+    assert_eq!(d.body, Some(b"abc".to_vec()));
+}
+
+#[test]
+fn body_from_origin_zero_is_kept() {
+    for origin in ["<0>", "<00>", "<000>", ""] {
+        let Untagged::Fetch(d) = fetch(&format!(
+            "* 1 FETCH (UID 7 BODY[]{origin} {{3}}\r\nabc)\r\n"
+        )) else {
+            panic!("expected FETCH: {origin}");
+        };
+        assert_eq!(d.body, Some(b"abc".to_vec()), "{origin}");
+    }
+    let Untagged::Fetch(d) = fetch("* 1 FETCH (UID 7 BODY[]<0> NIL)\r\n") else {
+        panic!("expected FETCH");
+    };
+    assert_eq!(d.body, None);
+}
+
+#[test]
+fn one_part_from_a_non_zero_origin_is_read_past() {
+    let Untagged::Fetch(d) = fetch("* 1 FETCH (UID 7 BODY[1.2]<500> {5}\r\nhello)\r\n") else {
+        panic!("expected FETCH");
+    };
+    assert_eq!((d.uid, d.part_body), (Some(7), None));
+}
+
+#[test]
+fn header_fields_from_a_non_zero_origin_are_read_past() {
+    let line = |origin: &str| {
+        format!("* 1 FETCH (UID 7 BODY[HEADER.FIELDS (SUBJECT)]{origin} {{8}}\r\nSubj: x\n)\r\n")
+    };
+    let Untagged::Fetch(d) = fetch(&line("<5>")) else {
+        panic!("expected FETCH");
+    };
+    assert_eq!((d.uid, d.header_fields), (Some(7), None));
+    for origin in ["", "<0>"] {
+        let Untagged::Fetch(d) = fetch(&line(origin)) else {
+            panic!("expected FETCH: {origin}");
+        };
+        assert_eq!(d.header_fields, Some(b"Subj: x\n".to_vec()), "{origin}");
+    }
+}
+
+#[test]
+fn an_origin_without_digits_or_end_is_malformed() {
+    for key in ["BODY[]<>", "BODY[]<5", "BODY[]<x>"] {
+        assert_eq!(
+            fetch(&format!("* 1 FETCH (UID 7 {key} {{3}}\r\nabc)\r\n")),
+            Untagged::FetchMalformed { uid: Some(7) },
+            "{key}"
+        );
+    }
+}
+
+#[test]
+fn a_long_origin_does_not_grow_the_key() {
+    let digits = "9".repeat(100_000);
+    let input = format!("BODY[]<{digits}> ");
+    let mut cursor = Cursor {
+        buf: input.as_bytes(),
+        pos: 0,
+    };
+    let key = cursor.fetch_key().expect("parses");
+    assert_eq!(key, format!("BODY[]<{}>", "9".repeat(20)));
+    assert_eq!(cursor.pos, input.len() - 1);
+    let mut cursor = Cursor {
+        buf: b"BODY[]<0018446744073709551616> ",
+        pos: 0,
+    };
+    assert_eq!(
+        cursor.fetch_key().expect("parses"),
+        "BODY[]<18446744073709551616>"
+    );
+    // A whole response under the line limit, with a long origin.
+    let digits = "9".repeat(1000);
+    let Untagged::Fetch(d) = fetch(&format!(
+        "* 1 FETCH (UID 7 BODY[]<{digits}> {{3}}\r\nabc)\r\n"
+    )) else {
+        panic!("expected FETCH");
+    };
+    assert_eq!((d.uid, d.body), (Some(7), None));
+}
+
+#[test]
+fn a_nul_in_a_literal_is_still_read() {
+    let Untagged::Fetch(d) = fetch("* 1 FETCH (UID 7 BODY[] {3}\r\na\0b)\r\n") else {
+        panic!("expected FETCH");
+    };
+    assert_eq!(d.body, Some(b"a\0b".to_vec()));
+}
