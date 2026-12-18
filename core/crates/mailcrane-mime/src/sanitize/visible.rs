@@ -42,7 +42,7 @@
 
 use std::borrow::Cow;
 
-use super::colour::{parse_colour, parse_legacy_colour, Paint, Rgba};
+use super::colour::{parse_colour, parse_legacy_colour, Paint, Rgba, Role};
 use super::css_number::{components, is_css_space, saturate, trim_css, Component, Dimension};
 use super::{blank_in_link_text, invisible_in_link_text, split_important};
 
@@ -1450,9 +1450,10 @@ enum Seen<'a> {
 }
 
 impl<'a> Seen<'a> {
-    /// What `paint` draws where the current colour is `current`.
-    fn of(paint: &'a Paint, current: &Seen<'a>) -> Self {
-        match paint {
+    /// What `paint` draws where the current colour is `current`, in the
+    /// light palette or the dark one (#2419).
+    fn of(paint: &'a Paint, current: &Seen<'a>, dark: bool) -> Self {
+        match paint.in_scheme(dark) {
             Paint::Known(c) => Seen::Rgba(*c),
             Paint::Either(a, b) => Seen::Either(*a, *b),
             Paint::Unpinned(c) => Seen::Unpinned(Cow::Borrowed(c)),
@@ -1468,21 +1469,31 @@ impl<'a> Seen<'a> {
                 // (self-review: `rgb(from currentcolor 255 255 255)`).
                 Seen::Unpinned(c) => {
                     let text = r.text_with(c);
-                    match parse_colour(&text) {
-                        Some(Paint::Known(c)) => Seen::Rgba(c),
+                    match parse_colour(&text).as_ref().map(|p| p.in_scheme(dark)) {
+                        Some(Paint::Known(c)) => Seen::Rgba(*c),
                         Some(Paint::Unreadable) => Seen::Unreadable,
-                        Some(Paint::Unpinned(t)) => Seen::Unpinned(Cow::Owned(t)),
+                        Some(Paint::Unpinned(t)) => Seen::Unpinned(Cow::Owned(t.clone())),
                         _ => Seen::Unpinned(Cow::Owned(text)),
                     }
                 }
                 Seen::Unreadable => Seen::Unreadable,
             },
             Paint::Unreadable => Seen::Unreadable,
+            // `in_scheme` never gives one.
+            Paint::Schemed(_) => Seen::Unreadable,
         }
     }
 
-    /// The link colour (#2408): LinkText or VisitedText.
-    const LINK: Self = Seen::Either(Rgba::LINK_TEXT, Rgba::VISITED_TEXT);
+    /// The link colour (#2408): LinkText or VisitedText, or in the dark
+    /// palette the WebView's dark link colours (#2419; a plain link is
+    /// measured #9E9EFF in #2439).
+    fn link(dark: bool) -> Self {
+        if dark {
+            Seen::Either(Rgba::DARK_LINK_TEXT, Rgba::DARK_VISITED_TEXT)
+        } else {
+            Seen::Either(Rgba::LINK_TEXT, Rgba::VISITED_TEXT)
+        }
+    }
 
     /// What it is drawn in: unvisited outside a link, as it is in one state
     /// only there.
@@ -1529,6 +1540,33 @@ fn over<'a>(drawn: Seen<'a>, under: Seen<'a>) -> Seen<'a> {
             // this can't say both, so it is read as one that may hide the
             // text.
             None => Seen::Unreadable,
+        },
+    }
+}
+
+/// Whether text in `color` on `background` can't be seen, in the light
+/// palette or darkened from the dark one (#2419).
+///
+/// A colour from the WebView's palette is compared only with the same one;
+/// with any other, this can't tell, so the text is seen, as before #2401. One
+/// nested too deep to read may hide it. A link colour hides the text when
+/// either state does (#2408): text and background in the same state, as one
+/// link is in one. Darkened, each may be drawn as either of two colours
+/// ([`Rgba::darkened`]), and any pair that looks alike hides it.
+fn colour_hides(color: &Seen<'_>, background: &Seen<'_>, dark: bool) -> bool {
+    match (color, background) {
+        (Seen::Unreadable, _) | (_, Seen::Unreadable) => true,
+        (Seen::Unpinned(c), Seen::Unpinned(b)) => c == b,
+        (c, b) => match (c.states(), b.states()) {
+            (Some(c), _) if c.iter().any(|c| c.is_transparent()) => true,
+            (Some(c), Some(b)) if dark => c.iter().zip(b).any(|(c, b)| {
+                let backgrounds = b.darkened(Role::Background);
+                c.darkened(Role::Text)
+                    .iter()
+                    .any(|c| backgrounds.iter().any(|b| c.looks_like(*b)))
+            }),
+            (Some(c), Some(b)) => c.iter().zip(b).any(|(c, b)| c.looks_like(b)),
+            _ => false,
         },
     }
 }
@@ -1725,15 +1763,18 @@ impl Visibility {
             .max(0.0)
     }
 
-    fn look(&self) -> Look {
-        let font_px = self.font_px();
+    /// The text colour and the background it is drawn on, in the light
+    /// palette or the dark one (#2419), before any darkening.
+    fn paints(&self, dark: bool) -> (Seen<'_>, Seen<'_>) {
         // From the outermost frame in: the text colour each one inherits or
         // sets, and the nearest background drawn. `currentcolor` as a
         // background is that same frame's text colour, whatever the order of
         // its declarations, resolved before the transparency test (#2401).
         // A relative colour from `currentcolor` is computed against the
         // inherited colour on `color` and the frame's own on a background
-        // (review round 1).
+        // (review round 1). The page itself is black on white in both
+        // palettes: darkened, its white is #121212, 5 from the app's
+        // surface behind the transparent WebView (#121316).
         let mut color = Seen::Rgba(Rgba::BLACK);
         let mut background = Seen::Rgba(Rgba::WHITE);
         // A link with no colour of its own is drawn in the link colour,
@@ -1744,29 +1785,30 @@ impl Visibility {
         for f in &self.stack {
             in_link |= f.link;
             if let Some(paint) = &f.color {
-                color = Seen::of(paint, &color).outside_unless(in_link);
+                color = Seen::of(paint, &color, dark).outside_unless(in_link);
             } else if f.link && !f.color_from_parent {
-                color = Seen::LINK;
+                color = Seen::link(dark).outside_unless(in_link);
             }
             let Some(paint) = &f.background else {
                 continue;
             };
-            background = over(Seen::of(paint, &color).outside_unless(in_link), background);
+            background = over(
+                Seen::of(paint, &color, dark).outside_unless(in_link),
+                background,
+            );
         }
-        // A colour from the WebView's palette is compared only with the same
-        // one; with any other, this can't tell, so the text is seen, as
-        // before #2401. One nested too deep to read may hide it. A link
-        // colour hides the text when either state does (#2408): text and
-        // background in the same state, as one link is in one.
-        let colour_hides = match (&color, &background) {
-            (Seen::Unreadable, _) | (_, Seen::Unreadable) => true,
-            (Seen::Unpinned(c), Seen::Unpinned(b)) => c == b,
-            (c, b) => match (c.states(), b.states()) {
-                (Some(c), _) if c.iter().any(|c| c.is_transparent()) => true,
-                (Some(c), Some(b)) => c.iter().zip(b).any(|(c, b)| c.looks_like(b)),
-                _ => false,
-            },
-        };
+        (color, background)
+    }
+
+    fn look(&self) -> Look {
+        let font_px = self.font_px();
+        // Hidden on the page as it is sent, or with "Dark message bodies"
+        // on, where the WebView darkens it (#2419): the check can't know
+        // the setting, so either hides it.
+        let colour_hides = [false, true].into_iter().any(|dark| {
+            let (color, background) = self.paints(dark);
+            colour_hides(&color, &background, dark)
+        });
         let nearest = |get: fn(&Frame) -> Option<Len>| self.stack.iter().rev().find_map(get);
         let letter = nearest(|f| f.letter_spacing);
         let word = nearest(|f| f.word_spacing);

@@ -1328,6 +1328,141 @@ fn webkit_colour_keywords_in_link_text_are_read() {
     assert!(wrong.is_empty(), "{wrong:#?}");
 }
 
+/// Whether the span in `<a href><span style>` is read as hidden link text.
+fn span_in_link_hidden(style: &str) -> (bool, String) {
+    let sep = mailcrane_mime::LINK_TEXT_PARTS;
+    let out = run(
+        &format!(
+            "<a href=\"https://evil.example.net/\">https://bank.example.com/\
+             <span style=\"{style}\">.evil.example.net</span></a>"
+        ),
+        false,
+    );
+    let got = out
+        .links
+        .first()
+        .map(|l| l.text.clone())
+        .unwrap_or_default();
+    let hidden =
+        format!("https://bank.example.com/{sep}https://bank.example.com/.evil.example.net");
+    (got == hidden, out.html)
+}
+
+/// #2419: with "Dark message bodies" on, the WebView darkens the page
+/// (algorithmic darkening; measured on API 34, WebView 113.0.5672.136, in
+/// #2439): dark text is drawn light and light backgrounds dark, each by its
+/// own rule, and a plain link is drawn in #9E9EFF. Link text is hidden when
+/// either the page's pair or the darkened pair looks alike. Each row is just
+/// inside or just outside a threshold; the measured colours are in the
+/// comments.
+#[test]
+fn link_text_hidden_by_darkened_bodies_is_read() {
+    let mut wrong = Vec::new();
+    for (style, hidden) in [
+        // Dark text is drawn light: #606060 is #a9a9a9, on #a9a9a9 kept.
+        ("color:#606060;background-color:#a9a9a9", true),
+        ("color:#606060;background-color:#b6b6b6", false),
+        // #808080 (brightness 128) is still inverted: #878787 on #898989.
+        ("color:#808080;background-color:#898989", true),
+        ("color:#808080;background-color:#a0a0a0", false),
+        // #a0a0a0 (brightness 160) is kept as it is: #a0a0a0 on #898989.
+        ("color:#a0a0a0;background-color:#898989", false),
+        // A plain link is #9e9eff, and a background that light (brightness
+        // 169) is kept, so the link on #9e9eff is hidden, and 24 away too.
+        ("background-color:#9e9eff", true),
+        ("background-color:#aaaaff", true),
+        ("background-color:#abaaff", false),
+        // VisitedText in dark, Chromium's #d0adf0 (not measured: a probe
+        // can't visit a link): a visited link on it.
+        ("background-color:#d0adf0", true),
+        // `-webkit-activelink` is #ff9e9e in dark, `-webkit-link` #9e9eff.
+        ("color:-webkit-activelink;background-color:#ff9e9e", true),
+        ("color:-webkit-link;background-color:#9e9eff", true),
+        // FieldText is white in dark; as a background, white is drawn #121212.
+        ("color:#121212;background-color:fieldtext", false),
+        // Field is #3b3b3b in dark, drawn as text in #d5d5d5; #d0d0d0
+        // (brightness 208) is between the measured background thresholds,
+        // so it may be kept: hidden.
+        ("color:field;background-color:#d0d0d0", true),
+        ("color:field;background-color:#c8c8c8", false),
+        // The issue's example, judged by the measurement: #303030 is drawn
+        // #e3e3e3 on #c8c8c8, 81 apart, so it reads (low contrast; the link
+        // sheet shows the real destination either way).
+        ("color:#303030;background-color:#c8c8c8", false),
+        // Ordinary pairs stay visible.
+        ("color:#000;background-color:#fff", false),
+        ("color:#fff;background-color:#000", false),
+        ("color:#333;background-color:#fff", false),
+        ("color:#0000ee;background-color:#fff", false),
+        ("color:#999999;background-color:#fff", false),
+        ("color:#333;background-color:#f5f5f5", false),
+        ("", false),
+    ] {
+        let (got, html) = span_in_link_hidden(style);
+        if got != hidden {
+            wrong.push(format!("{style}: hidden {got}, want {hidden}, in {html}"));
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
+}
+
+/// #2419: darkening only adds hidden text: every pair that looks alike on
+/// the page (within 24 summed over the channels) is still hidden.
+#[test]
+fn darkened_bodies_never_show_link_text_that_looks_alike() {
+    let levels = [
+        0u8, 17, 40, 64, 96, 128, 140, 150, 160, 192, 205, 213, 224, 240, 255,
+    ];
+    let mut wrong = Vec::new();
+    for &t in &levels {
+        for &b in &levels {
+            for (dr, db) in [(0i16, 0i16), (8, -8), (-12, 12), (24, 0), (0, 25)] {
+                let ch = |v: u8, d: i16| (i16::from(v) + d).clamp(0, 255) as u8;
+                let text = [t, ch(t, dr), t];
+                let back = [b, b, ch(b, db)];
+                let alike = text
+                    .iter()
+                    .zip(back)
+                    .map(|(x, y)| (i16::from(*x) - i16::from(y)).abs())
+                    .sum::<i16>()
+                    <= 24;
+                if !alike {
+                    continue;
+                }
+                let hex = |c: [u8; 3]| format!("#{:02x}{:02x}{:02x}", c[0], c[1], c[2]);
+                let style = format!("color:{};background-color:{}", hex(text), hex(back));
+                let (hidden, html) = span_in_link_hidden(&style);
+                if !hidden {
+                    wrong.push(format!("{style}: shown in {html}"));
+                }
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
+}
+
+/// #2412: the deprecated system colours as the WebView draws them
+/// (measured in #2439): ActiveCaption is black, as text and as a background,
+/// not Canvas, so black text on it is hidden.
+#[test]
+fn deprecated_system_colours_are_read_as_drawn() {
+    let mut wrong = Vec::new();
+    for (style, hidden) in [
+        ("color:#000;background-color:activecaption", true),
+        ("color:#fff;background-color:ActiveCaption", false),
+        ("color:activecaption;background-color:#000", true),
+        ("color:#000;background-color:inactivecaption", false),
+        ("color:#fff;background-color:InactiveCaption", true),
+        ("color:#000;background-color:appworkspace", false),
+    ] {
+        let (got, html) = span_in_link_hidden(style);
+        if got != hidden {
+            wrong.push(format!("{style}: hidden {got}, want {hidden}, in {html}"));
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
+}
+
 // #958 (the lead's decision): layout properties for real email layouts, each kept only with safe values.
 
 fn style_kept(style: &str) -> String {
