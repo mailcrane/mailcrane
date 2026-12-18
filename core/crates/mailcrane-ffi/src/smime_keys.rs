@@ -273,15 +273,16 @@ pub trait PlatformSmimeKeys: Send + Sync {
     /// never `false`: the core imports a key only when this is `Ok(false)`.
     fn has_key(&self, alias: String) -> Result<bool, SmimeKeysError>;
 
-    /// Whether the key under `alias` can be used now: stored, and the platform loads it (#2452).
-    /// A key the platform has permanently invalidated keeps its entry, so [`Self::has_key`] is
-    /// still true for it; this is `Ok(false)` or `Err(Invalidated)`. A missing entry is
-    /// `Ok(false)` or `Err(AliasMissing)`. A store that can't answer is an error (`Failed`),
-    /// never `Ok(false)`.
+    /// Whether the key under `alias` can be used now: stored, loaded, and an operation starts
+    /// with it (#2452; Android reports an invalidated key at `Signature.initSign`, rarely at
+    /// `getKey`). A key the platform has permanently invalidated keeps its entry, so
+    /// [`Self::has_key`] is still true for it; this is `Ok(false)` or `Err(Invalidated)`. A
+    /// missing entry is `Ok(false)` or `Err(AliasMissing)`. A store that can't answer is an
+    /// error (`Failed`), never `Ok(false)`.
     ///
-    /// Cost: one key load (Android's `KeyStore.getKey`) per call and no signature. The core
-    /// asks it once per own certificate when it chooses a scheme or sends, and never caches the
-    /// answer: a key can be invalidated between two calls.
+    /// Cost: one key load and one started, never finished signature per call; nothing is
+    /// signed. The core asks it once per own certificate when it chooses a scheme or sends, and
+    /// never caches the answer: a key can be invalidated between two calls.
     fn key_usable(&self, alias: String) -> Result<bool, SmimeKeysError>;
 
     /// Whether the key under `alias` is inside secure hardware (`KeyInfo.isInsideSecureHardware`).
