@@ -325,19 +325,19 @@ mod tests {
         let heard = Arc::new(AtomicU64::new(0));
         let held = lock.lock().expect("lock");
         let (looked_tx, looked_rx) = std::sync::mpsc::channel();
-        let started = Instant::now();
         let waiter = {
             let lock = lock.clone();
             let heard = heard.clone();
             std::thread::spawn(move || {
                 let mut deadline = Deadline::start(Duration::from_secs(2));
+                let started = deadline.quiet_since;
                 let got = deadline
                     .lock(&lock, || {
                         let _ = looked_tx.send(());
                         Some(heard.load(Ordering::Relaxed))
                     })
                     .is_some();
-                (got, deadline)
+                (got, started, deadline)
             })
         };
         looked_rx.recv().expect("the waiter looked");
@@ -352,9 +352,11 @@ mod tests {
         };
         bumper.join().expect("bumper");
         drop(held);
-        let (got, deadline) = waiter.join().expect("waiter");
+        let (got, started, deadline) = waiter.join().expect("waiter");
         assert!(got, "gave up while the holder was hearing");
         assert!(!deadline.expired());
+        // The silence started again at a bump: without that, the short
+        // wait alone would pass the two checks above.
         assert!(deadline.quiet_since > started, "the bumps were not heard");
     }
 
