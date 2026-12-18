@@ -355,8 +355,10 @@ function Get-SeatBlockedRows($Tasks, $Logs, [datetime] $At) {
             $rows += New-AlertRow 'SEAT-BLOCKED' "mailbot.$seat" "unknown: the end of $seat's session log couldn't be read (it has $($t.Item) in progress); look at its window by hand."
             continue
         }
-        $tool = "$($log.Pending)"
-        if (-not $tool -or $tool -in 'Agent', 'Task') { continue }
+        # Pending: the tool calls with no result, comma-separated (a parallel batch has several); Agent and Task
+        # calls alone are left out, but a sibling call in the same batch still counts.
+        $tool = (@("$($log.Pending)" -split ',' | Where-Object { $_ -and $_ -notin 'Agent', 'Task' }) -join ', ')
+        if (-not $tool) { continue }
         $mins = ($At - ([datetime]$log.Modified).ToUniversalTime()).TotalMinutes
         if ($mins -le $SeatBlockedMinutes) { continue }
         $rows += New-AlertRow 'SEAT-BLOCKED' "mailbot.$seat" "its newest session log ends with a $(Format-AlertText $tool 40) call with no result for $([int][Math]::Floor($mins)) min while $($t.Item) is in progress: it is probably waiting on a prompt or hung. Look at its window and answer it, or dev_wake it; restart per docs/fleet.md if it is stuck."
@@ -381,12 +383,13 @@ function Get-InProgressSeatTasks($Data, [string[]] $Running) {
         })
 }
 
-# One seat's newest session log, read cheaply (#1464): @{ Found; Modified (UTC); Pending (the tool's name when the
-# last conversation line is an assistant tool call, else ''); Unreadable }. $Root holds the project folders
-# (~/.claude/projects). The log is the newest *.jsonl, in a folder named like mailcrane, whose first 40 lines
-# hold `"customTitle":"mailbot.<seat>"` (as seat-memory.ps1 finds it). Only the last 512 KB is read; the file's end
-# is bookkeeping lines (last-prompt, titles), so the last conversation line is the newest `assistant` or `user`
-# record that isn't a sub-agent's (isSidechain). Opened shared: the seat's own process holds it.
+# One seat's newest session log, read cheaply (#1464): @{ Found; Modified (UTC); Pending; Unreadable }. Pending is the
+# names of the tool calls with no result, comma-separated (a parallel batch has several), else ''. $Root holds the
+# project folders (~/.claude/projects). The log is the newest *.jsonl, in a folder named like mailcrane, whose first
+# 40 lines hold `"customTitle":"mailbot.<seat>"` (as seat-memory.ps1 finds it). Only the last 512 KB is read; the
+# file's end is bookkeeping lines (last-prompt, titles), so the last conversation line is the newest `assistant` or
+# `user` record that isn't a sub-agent's (isSidechain). A log that can't be opened or parsed is Unreadable and is
+# never skipped for an older one. Opened shared: the seat's own process holds it.
 function Read-SeatLogState([string] $Root, [string] $Seat) {
     $none = [pscustomobject]@{ Found = $false; Modified = $null; Pending = ''; Unreadable = $false }
     if (-not $Root -or -not (Test-Path -LiteralPath $Root)) { return $none }
@@ -410,20 +413,31 @@ function Read-SeatLogState([string] $Root, [string] $Seat) {
             } finally { $stream.Dispose() }
             $lines = @($text.Split("`n"))
             if ($cut -and $lines.Count -gt 0) { $lines = @($lines | Select-Object -Skip 1) }   # the first line is cut off
+            # A case-sensitive parser (ConvertFrom-Json in 5.1 throws on keys that differ only in case); the top-level
+            # type is read from the parsed record, since nested "type" keys (progress records) match a text search.
+            Add-Type -AssemblyName System.Web.Extensions
+            $parser = New-Object System.Web.Script.Serialization.JavaScriptSerializer
+            $parser.MaxJsonLength = [int]::MaxValue
+            $parser.RecursionLimit = 1000
+            # Walk back from the end: the newest conversation record decides. A parallel batch is one assistant record per
+            # call, with the results after the last call, so collect every tool call back to the newest user record.
+            $tools = @()
+            $found = $false
             for ($i = $lines.Count - 1; $i -ge 0; $i--) {
                 $line = $lines[$i].Trim()
                 if (-not ($line.StartsWith('{') -and ($line -match '"type":"(assistant|user)"'))) { continue }
-                try { $rec = $line | ConvertFrom-Json } catch { return [pscustomobject]@{ Found = $true; Modified = $f.LastWriteTimeUtc; Pending = ''; Unreadable = $true } }   # never fall back to an older line
-                if ("$($rec.type)" -notin 'assistant', 'user' -or $rec.isSidechain) { continue }
-                $pending = ''
-                if ("$($rec.type)" -eq 'assistant') {
-                    $content = @($rec.message.content)
-                    if ($content.Count -gt 0 -and "$($content[-1].type)" -eq 'tool_use') { $pending = "$($content[-1].name)" }
+                try { $rec = $parser.DeserializeObject($line) } catch { return [pscustomobject]@{ Found = $true; Modified = $f.LastWriteTimeUtc; Pending = ''; Unreadable = $true } }   # never fall back to an older line
+                if ($rec -isnot [System.Collections.IDictionary] -or "$($rec['type'])" -notin 'assistant', 'user' -or $rec['isSidechain'] -eq $true) { continue }
+                $found = $true
+                if ("$($rec['type'])" -eq 'user') { break }
+                $msg = $rec['message']
+                if ($msg -is [System.Collections.IDictionary] -and $msg['content'] -is [System.Collections.IEnumerable] -and $msg['content'] -isnot [string]) {
+                    foreach ($c in @($msg['content'])) { if ($c -is [System.Collections.IDictionary] -and "$($c['type'])" -eq 'tool_use') { $tools += "$($c['name'])" } }
                 }
-                return [pscustomobject]@{ Found = $true; Modified = $f.LastWriteTimeUtc; Pending = $pending; Unreadable = $false }
             }
-            return [pscustomobject]@{ Found = $true; Modified = $f.LastWriteTimeUtc; Pending = ''; Unreadable = $true }
-        } catch { continue }
+            if (-not $found) { return [pscustomobject]@{ Found = $true; Modified = $f.LastWriteTimeUtc; Pending = ''; Unreadable = $true } }
+            return [pscustomobject]@{ Found = $true; Modified = $f.LastWriteTimeUtc; Pending = ($tools -join ','); Unreadable = $false }
+        } catch { return [pscustomobject]@{ Found = $true; Modified = $null; Pending = ''; Unreadable = $true } }   # unreadable: never fall back to an older log
     }
     return $none
 }
