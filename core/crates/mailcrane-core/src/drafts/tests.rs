@@ -1785,6 +1785,14 @@ fn an_smime_draft_copy_is_locked_not_an_empty_draft() {
         b"From: alice@example.org\nContent-Type:\n APPLICATION/X-PKCS7-MIME;\n smime-type=authEnveloped-data\n\nMIIB\n",
         b"content-type: application/pkcs7-mime\r\n\r\nMIIB\r\n",
     ];
+    // The composed fixture (#2427 review): what `smime::encrypt_to_self` uploads has this shape.
+    let composed = std::fs::read(format!(
+        "{}/../../../tests/fixtures/mime/composed-smime-enveloped.eml",
+        env!("CARGO_MANIFEST_DIR")
+    ))
+    .expect("fixture");
+    assert!(is_smime_wrapped(&composed));
+    assert!(fields_from_copy(&store, None, &composed).is_none());
     for raw in copies {
         assert!(is_smime_wrapped(raw));
         assert!(is_protected_copy(raw));

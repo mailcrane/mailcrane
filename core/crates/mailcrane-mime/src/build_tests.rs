@@ -799,6 +799,114 @@ fn pgp_wrappers_match_golden_fixtures() {
     }
 }
 
+/// The S/MIME wrappers' output (#668) for the same fixed draft as the OpenPGP
+/// ones, kept as fixtures so changes to the wire format show up in review
+/// (`MAILCRANE_BLESS=1` rewrites them). The CMS inside is a real one from
+/// `tests/fixtures/smime/` (not over this text: the reading side's own
+/// fixtures check signatures), so the fixtures parse like a sent message.
+#[test]
+fn smime_wrappers_match_golden_fixtures() {
+    let mut d = draft();
+    d.from = addr(Some("Zoë Example"), "zoe@example.org");
+    d.subject = "Grüße".into();
+    d.body_text = "Hi,\n\nFrom now on: café = 3 €.  \n.\nBye\n".into();
+    let p = parts(&d);
+    let signature = smime_fixture("cms-signed-detached.der");
+    let enveloped = smime_fixture("cms-enveloped.der");
+    for (name, built) in [
+        (
+            "composed-smime-signed.eml",
+            smime_signed_message(&p, "sha-256", &signature),
+        ),
+        (
+            "composed-smime-enveloped.eml",
+            smime_enveloped_message(&p, &enveloped, false),
+        ),
+    ] {
+        let path = format!(
+            "{}/../../../tests/fixtures/mime/{name}",
+            env!("CARGO_MANIFEST_DIR")
+        );
+        if std::env::var_os("MAILCRANE_BLESS").is_some() {
+            std::fs::write(&path, &built).expect("write fixture");
+        }
+        let want = std::fs::read(&path).expect("fixture exists");
+        assert_eq!(text(&built), text(&want), "{name}");
+    }
+}
+
+fn smime_fixture(name: &str) -> Vec<u8> {
+    let path = format!(
+        "{}/../../../tests/fixtures/smime/{name}",
+        env!("CARGO_MANIFEST_DIR")
+    );
+    std::fs::read(&path).expect("smime fixture exists")
+}
+
+fn mime_fixture(name: &str) -> Vec<u8> {
+    let path = format!(
+        "{}/../../../tests/fixtures/mime/{name}",
+        env!("CARGO_MANIFEST_DIR")
+    );
+    std::fs::read(&path).expect("mime fixture exists")
+}
+
+/// RFC 8551 §3.5.3: the composed signed fixture parses as the text the user
+/// wrote, with its signature as one `application/pkcs7-signature` part named
+/// smime.p7s, whose bytes are the CMS given, and nothing else.
+#[test]
+fn the_composed_smime_signed_fixture_parses_as_text_and_one_signature() {
+    let raw = mime_fixture("composed-smime-signed.eml");
+    let parsed = parse_message(&raw).expect("parse");
+    assert_eq!(parsed.subject.as_deref(), Some("Grüße"));
+    assert_eq!(
+        parsed
+            .text_plain
+            .as_deref()
+            .map(|t| t.replace("\r\n", "\n")),
+        Some("Hi,\n\nFrom now on: café = 3 €.  \n.\nBye\n".into())
+    );
+    let head = header_block(&raw);
+    assert!(head.contains("multipart/signed"), "{head}");
+    assert!(
+        head.contains("protocol=\"application/pkcs7-signature\""),
+        "{head}"
+    );
+    assert!(head.contains("micalg=sha-256"), "{head}");
+    let files: Vec<(&str, Option<&str>)> = parsed
+        .attachments
+        .iter()
+        .map(|a| (a.mime_type.as_str(), a.filename.as_deref()))
+        .collect();
+    assert_eq!(files, [("application/pkcs7-signature", Some("smime.p7s"))]);
+    assert_eq!(
+        base64_after(&raw, "Content-Type: application/pkcs7-signature"),
+        base64(&smime_fixture("cms-signed-detached.der"))
+    );
+}
+
+/// RFC 8551 §3.3: the composed enveloped fixture shows nothing of the text:
+/// one `application/pkcs7-mime` body, smime-type enveloped-data, holding the
+/// CMS given, with the outer headers only.
+#[test]
+fn the_composed_smime_enveloped_fixture_holds_only_the_cms() {
+    let raw = mime_fixture("composed-smime-enveloped.eml");
+    let parsed = parse_message(&raw).expect("parse");
+    assert!(!text(&raw).contains("café"));
+    assert!(parsed.text_plain.as_deref().is_none_or(str::is_empty));
+    let head = header_block(&raw);
+    assert!(
+        head.contains("Content-Type: application/pkcs7-mime; smime-type=enveloped-data;"),
+        "{head}"
+    );
+    assert!(head.contains("smime.p7m"), "{head}");
+    let body = text(&raw)
+        .split_once("\r\n\r\n")
+        .map(|(_, b)| b.replace("\r\n", ""))
+        .expect("body");
+    assert_eq!(body.trim(), base64(&smime_fixture("cms-enveloped.der")));
+}
+
 /// RFC 5322 §3.6.2: an identity's Reply-To (#1661) is written; an address
 /// that isn't an addr-spec is left out, and none writes nothing.
 #[test]

@@ -23,3 +23,11 @@ same part (that side is tested in `mailcrane-imap`'s parser tests).
 it stores keeps it (#2227): headers added, `Date` replaced, `To` in lower
 case, the encoded-word `Subject` and `Content-Type` folded anew, bare LF line
 ends and empty lines after the body. The drafts tests check both hash alike.
+
+`composed-smime-signed.eml` and `composed-smime-enveloped.eml` are what the
+S/MIME builders write (#668) for the same draft as the `composed-pgp-*`
+files: `multipart/signed` with an `application/pkcs7-signature` part, and
+`application/pkcs7-mime; smime-type=enveloped-data`. The CMS inside is a real
+one from `tests/fixtures/smime/` but not over this text, so the signature
+doesn't verify. `smime_wrappers_match_golden_fixtures` rewrites them with
+`MAILCRANE_BLESS=1`.
