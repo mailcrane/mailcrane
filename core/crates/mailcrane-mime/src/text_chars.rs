@@ -1,6 +1,6 @@
 //! Text another sender wrote, as Mailcrane may show or quote it
-//! ([`shown_chars`]) or use it as a signature ([`draft_chars`]) (#2506,
-//! #2539).
+//! ([`shown_chars`]), use it as a signature ([`draft_chars`]) or put it on
+//! one line such as a Subject ([`line_chars`]) (#2506, #2539, #2549).
 
 /// `text` with every character that breaks a line (CR LF, a lone CR, NEL
 /// U+0085, VT, FF, and the line and paragraph separators U+2028 and
@@ -67,9 +67,32 @@ pub fn draft_chars(text: &str) -> String {
         .collect()
 }
 
+/// `text` as one line, such as a reply's or forward's Subject (#2549): as
+/// [`shown_chars`], but a character that breaks a line, and a tab, is a
+/// space, so a decoded `=0D=0A` can't start a header line of its own in a
+/// forwarded block; and every bidi control goes, the marks too
+/// ([`crate::strip_bidi`], #333), so one can't reorder the field.
+#[must_use]
+pub fn line_chars(text: &str) -> String {
+    lines_of(text, ' ')
+        .map(|c| if c == '\n' { ' ' } else { c })
+        .filter(|&c| !c.is_control() && !crate::is_bidi_control(c))
+        .collect()
+}
+
 #[cfg(test)]
 mod tests {
-    use super::{draft_chars, shown_chars};
+    use super::{draft_chars, line_chars, shown_chars};
+
+    #[test]
+    fn one_line_has_spaces_for_line_breaks_and_no_controls() {
+        assert_eq!(line_chars(RAW), "Ann[31m Bob  x y z\u{200B}!");
+        assert_eq!(
+            line_chars("Hi\r\nTo: boss@example.org"),
+            "Hi To: boss@example.org"
+        );
+        assert_eq!(line_chars("a\u{202E}b\u{200F}c"), "abc");
+    }
 
     const RAW: &str = "Ann\u{1B}[31m\r\nBob\r\u{7}\tx\u{0C}y\u{85}z\u{200B}!";
 

@@ -306,8 +306,9 @@ fn draft_for(
 ) -> ComposeDraft {
     let (to, cc) = recipients(original, kind, own_email);
     // Without bidi controls, so an override in the original can't reverse
-    // the compose field or go out in the reply's Subject (#333).
-    let subject = mailcrane_mime::strip_bidi(original.subject.as_deref().unwrap_or(""));
+    // the compose field or go out in the reply's Subject (#333), and on one
+    // line with no control character (#2549).
+    let subject = mailcrane_mime::line_chars(original.subject.as_deref().unwrap_or(""));
     let subject = subject.trim();
     // A plain part holding an HTML document is quoted as its visible text
     // (#1246), with no control character its entities spelled (#2539).
@@ -496,7 +497,8 @@ fn forwarded(original: &ParsedMessage, text: &str, intro: &str, stored_date: i64
     ));
     out.push_str(&format!(
         "Subject: {}\n",
-        mailcrane_mime::strip_bidi(original.subject.as_deref().unwrap_or(""))
+        // One line: a decoded line break can't add a header line (#2549).
+        mailcrane_mime::line_chars(original.subject.as_deref().unwrap_or(""))
     ));
     out.push_str(&format!("To: {}\n", list(&original.to)));
     if !original.cc.is_empty() {

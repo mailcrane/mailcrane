@@ -627,6 +627,37 @@ fn a_draft_opened_from_the_server_keeps_its_priority() {
     assert_eq!(plain.priority, mailcrane_store::Priority::Normal);
 }
 
+/// #2549: a server copy's text opens in compose with no control character,
+/// an HTML-only copy's entities included; line breaks and tabs stay. So
+/// does a protected copy's text.
+#[test]
+fn a_draft_opened_from_the_server_has_no_control_character() {
+    let plain =
+        fields_of(b"From: ann@example.org\r\nSubject: Later\r\n\r\nA\x1b[31m\x07\tB\r\nC\r\n");
+    assert_eq!(plain.body, "A[31m\tB\nC\n");
+    let html = fields_of(
+        b"From: ann@example.org\r\nSubject: Later\r\nContent-Type: text/html\r\n\r\n\
+        <p>A&#x1B;[31m&#7;B</p>\r\n",
+    );
+    assert!(html.body.contains("A[31mB"), "{:?}", html.body);
+    assert!(!html.body.contains(['\u{1B}', '\u{7}']), "{:?}", html.body);
+
+    let mut fields = fields_of(b"From: ann@example.org\r\n\r\n");
+    use zeroize::Zeroizing;
+    let text = Content {
+        kind: ContentKind::Text,
+        bytes: Zeroizing::new(b"x\x1by\r\nz".to_vec()),
+    };
+    apply_content(&mut fields, &text);
+    assert_eq!(fields.body, "xy\nz");
+    let entity = Content {
+        kind: ContentKind::Entity,
+        bytes: Zeroizing::new(b"Content-Type: text/plain\r\n\r\nx\x07y\r\n".to_vec()),
+    };
+    apply_content(&mut fields, &entity);
+    assert_eq!(fields.body, "xy\n");
+}
+
 /// #975, #989 review: this device's server copy carries the text and formatting but not the files
 /// (they stay in the local draft, so no oversized APPEND and no re-upload per autosave). A copy
 /// another client wrote with files opens here with them, byte for byte.
