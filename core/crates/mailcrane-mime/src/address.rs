@@ -224,25 +224,16 @@ fn shown_as_hidden(c: char) -> bool {
     hidden_in_address(c) || c == '\u{FFFD}'
 }
 
-/// Whether `c` in a recipient entry's name or around its address is
-/// reported as [`AddressProblem::ControlCharacter`]: a control character
-/// other than tab (spacing), a line or paragraph separator, or a bidi
-/// embedding, override or isolate, which would reorder the address after
-/// it (#2563). Bidi marks and joiners stay allowed in a name: a
-/// right-to-left name keeps its marks, and an emoji sequence its joiners.
-fn hidden_in_entry(c: char) -> bool {
-    (c.is_control() && c != '\t')
-        || matches!(c, '\u{2028}' | '\u{2029}')
-        || crate::is_bidi_override(c)
-}
-
 /// Parses one trimmed, non-empty entry.
 fn parse_entry(text: &str) -> Result<Address, AddressProblem> {
     // Checked first, so a line break is always reported as such and never
     // reaches a header (AGENTS.md §4.6). A tab is only spacing. The address
     // itself gets the wider [`hidden_in_address`] check in
-    // [`check_addr_spec`].
-    if text.chars().any(hidden_in_entry) {
+    // [`check_addr_spec`]; a name keeps what it could hold before (#2563
+    // self-review: a right-to-left name wrapped in an embedding or an
+    // isolate, as other apps paste it, still sends, and an incoming
+    // Disposition-Notification-To or Return-Path with one is still read).
+    if text.chars().any(|c| c.is_control() && c != '\t') {
         return Err(AddressProblem::ControlCharacter);
     }
     let (name, address) = match text.rfind('<') {
@@ -506,8 +497,8 @@ mod tests {
     }
 
     /// #2563: every character that hides or reorders part of an address is
-    /// one problem, wherever it sits; a bidi mark or a joiner in a name is
-    /// not.
+    /// one problem, wherever it sits in the address; in a name, a bidi
+    /// mark, an embedding, an isolate or a joiner is not.
     #[test]
     fn a_hidden_character_in_an_address_is_a_control_character() {
         let flagged = [
@@ -526,8 +517,6 @@ mod tests {
             "ann\u{85}@example.org",
             "ann\u{7f}@example.org",
             "Ann <a\u{200b}nn@example.org>",
-            "Ann\u{202e} <ann@example.org>",
-            "\"Ann\u{2066}\" <ann@example.org>",
             "Ann <ann@example.org\u{2028}>",
             "Ann <ann@compa\u{FFFD}ny.example.com>",
             "ann@compa\u{FFFD}ny.example.com",
@@ -545,6 +534,10 @@ mod tests {
         for kept in [
             "\u{5e9}\u{5dc}\u{5d5}\u{5dd}\u{200f} <ann@example.org>",
             "Ann \u{1f468}\u{200d}\u{1f469} <ann@example.org>",
+            "Ann\u{202e} <ann@example.org>",
+            "\"Ann\u{2066}\" <ann@example.org>",
+            "\u{2068}Ann\u{2069} <ann@example.org>",
+            "\"\u{202b}\u{5e9}\u{5dc}\u{5d5}\u{5dd}\u{202c}\" <ann@example.org>",
             "Zo\u{eb} <zoe@example.org>",
         ] {
             assert!(

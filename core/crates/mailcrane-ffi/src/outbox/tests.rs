@@ -202,22 +202,18 @@ async fn a_permanent_refusal_is_reported_and_leaves_the_outbox_empty() {
 }
 
 /// #1468: a reply's recipients come from the received From, display name
-/// included, so the outbox row drops their bidi controls. Since #2563 an
-/// entry holding an isolate or override is refused before it is queued
-/// (the reply itself writes names without them), so none reaches the row.
+/// included, so the outbox row drops their bidi controls.
 #[tokio::test]
 async fn listed_recipients_carry_no_bidi_controls() {
     let s = setup(&[]).await;
     s.smtp.set_down(true);
     let mut d = draft(&s, "Re: plans");
     d.to = vec!["\"Bo\u{2067}b\" <bob@example.net>".into()];
-    assert!(matches!(
-        send_via_outbox_with(&s.db_path, &s.secrets, d, &options(&s)).await,
-        Err(SendFailure::InvalidRecipients { .. })
-    ));
-    assert!(list_outbox(s.db_path.clone(), s.account)
-        .expect("list")
-        .is_empty());
+    send_via_outbox_with(&s.db_path, &s.secrets, d, &options(&s))
+        .await
+        .expect("queued");
+    let list = list_outbox(s.db_path.clone(), s.account).expect("list");
+    assert_eq!(list[0].to, "\"Bob\" <bob@example.net>");
 }
 
 #[tokio::test]

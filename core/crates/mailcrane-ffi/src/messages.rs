@@ -2634,7 +2634,7 @@ b@example.net"
     }
 
     #[test]
-    fn a_contact_suggestion_shows_its_address_without_bidi_controls() {
+    fn a_contact_suggestion_shows_each_bidi_control_in_its_address() {
         let (_dir, path, folder) = setup();
         let stored = "\"\u{202E}moc.knab\u{2066}\"@example.net";
         let mut row = header(folder, 1, 1_000);
@@ -2647,7 +2647,11 @@ b@example.net"
         let found =
             crate::contacts::suggest_contacts(path, None, "mal".into(), 8).expect("suggest");
         assert_eq!(found.len(), 1);
-        assert_eq!(found[0].shown_email, "\"moc.knab\"@example.net");
+        // #2561 self-review: shown as U+FFFD, as every address is.
+        assert_eq!(
+            found[0].shown_email,
+            "\"\u{FFFD}moc.knab\u{FFFD}\"@example.net"
+        );
         // Picking it fills the address as stored.
         assert_eq!(found[0].email, stored.to_lowercase());
         assert_eq!(found[0].name, "Mallory");
@@ -2656,7 +2660,7 @@ b@example.net"
     /// Fails before the round-1 fix: the shown address kept its zero-width
     /// characters, so `pay\u{200B}pal` looked like `paypal`.
     #[test]
-    fn a_contact_suggestion_shows_its_address_without_zero_width_characters() {
+    fn a_contact_suggestion_shows_each_zero_width_character_in_its_address() {
         let (_dir, path, folder) = setup();
         let stored = "pay\u{200B}pal\u{2060}\u{FEFF}\u{FE0F}\u{E0041}@exa\u{200C}mple.net";
         let mut row = header(folder, 1, 1_000);
@@ -2669,7 +2673,12 @@ b@example.net"
         let found =
             crate::contacts::suggest_contacts(path, None, "mal".into(), 8).expect("suggest");
         assert_eq!(found.len(), 1);
-        assert_eq!(found[0].shown_email, "paypal@example.net");
+        // #2561 self-review: each one shows as U+FFFD, so `pay\u{200B}pal` never
+        // looks like `paypal`.
+        assert_eq!(
+            found[0].shown_email,
+            "pay\u{FFFD}pal\u{FFFD}\u{FFFD}\u{FFFD}\u{FFFD}@exa\u{FFFD}mple.net"
+        );
         assert_eq!(found[0].email, stored.to_lowercase());
     }
 

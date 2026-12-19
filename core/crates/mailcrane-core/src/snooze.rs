@@ -268,10 +268,25 @@ pub fn wake_due(
             notice_id: notice.id,
             account_id: notice.account_id,
             message_id: notice.local_message_id,
-            from: notice_sender(store, notice.sender, notice.local_message_id),
+            from: shown_sender(notice_sender(store, notice.sender, notice.local_message_id)),
             subject: notice.subject,
         })
         .collect())
+}
+
+/// The sender as a notice shows it: an address (one word with an `@`, as
+/// the store keeps one and [`notice_sender`] returns one) shows each
+/// character no address can hold as U+FFFD
+/// ([`mailcrane_mime::address_chars`], #2561 self-review), so the app's
+/// line cleaning, which drops them from a name, can't show
+/// `ceo@compa<ESC>ny.example.com` as the clean `ceo@company.example.com`.
+/// A name is left as it is.
+fn shown_sender(sender: String) -> String {
+    if sender.contains('@') && !sender.contains(' ') {
+        mailcrane_mime::address_chars(&sender)
+    } else {
+        sender
+    }
 }
 
 /// The sender a "back from snooze" notice names: the one it kept, unless
