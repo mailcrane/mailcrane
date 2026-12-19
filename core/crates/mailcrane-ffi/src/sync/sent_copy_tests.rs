@@ -115,3 +115,72 @@ fn a_copy_a_sync_appended_but_never_recorded_is_not_appended_again() {
     assert_eq!(in_sent(), 1, "appended once");
     assert!(appended.ids().is_empty(), "forgotten once recorded");
 }
+
+/// A message already in a dev-mail Sent folder (#2536).
+const SENT_FIXTURE: &[u8] = b"From: alice@example.org\r\nTo: bob@example.net\r\n\
+Message-ID: <fixture-sent@example.org>\r\nSubject: Re: Train times\r\n\r\nFine.\r\n";
+
+/// #2536: against a server built as `dev-mail` builds its IMAP (a
+/// `Mailbox` with its six folders, Sent already holding mail, a set
+/// UIDVALIDITY, a second user, the five SPECIAL-USE marks), the replay the
+/// app runs after a send appends the copy, records it saved and lists it
+/// in the app's Sent.
+#[test]
+fn the_replay_after_a_send_files_the_copy_on_a_dev_mail_style_server() {
+    let runtime = runtime_for_fakes();
+    let folders = |sent: Vec<Vec<u8>>| {
+        mailcrane_testkit::Mailbox::new(&[
+            ("INBOX", Vec::new()),
+            ("Sent", sent),
+            ("Drafts", Vec::new()),
+            ("Archive", Vec::new()),
+            ("Junk", Vec::new()),
+            ("Trash", Vec::new()),
+        ])
+    };
+    let imap = runtime.block_on(async {
+        let mailbox = folders(vec![SENT_FIXTURE.to_vec()]);
+        mailbox.set_uidvalidity(1_766_000_000);
+        FakeImap::builder()
+            .user("alice@example.org", "pw")
+            .mailbox(mailbox)
+            .account("test2@example.org", "pw", folders(Vec::new()))
+            .special_use("Sent", "\\Sent")
+            .special_use("Drafts", "\\Drafts")
+            .special_use("Archive", "\\Archive")
+            .special_use("Junk", "\\Junk")
+            .special_use("Trash", "\\Trash")
+            .start()
+            .await
+            .expect("fake imap")
+    });
+    let dir = tempfile::tempdir().expect("tempdir");
+    let (_lease, engine, path, inbox) = imap_engine(&dir, &imap);
+    let account = engine.folder_account(inbox).expect("account");
+    engine.refresh_folders(account.0).expect("folders");
+    let id = sent_message(&path, account);
+
+    assert_eq!(engine.replay_actions(account.0), Ok(0), "nothing left");
+
+    assert_eq!(
+        runtime.block_on(imap.mailbox().messages("Sent")).len(),
+        2,
+        "the fixture and the copy"
+    );
+    assert_eq!(copy_state(&path, id), SentCopy::Saved);
+    let store = Store::open(&path).expect("store");
+    let sent = store
+        .list_folders(account)
+        .expect("folders")
+        .into_iter()
+        .find(|f| f.details.role == Some(mailcrane_store::FolderRole::Sent))
+        .expect("a Sent folder")
+        .id;
+    assert!(
+        store
+            .find_message_by_header(sent, MESSAGE_ID)
+            .expect("find")
+            .is_some(),
+        "listed in the app's Sent"
+    );
+}
