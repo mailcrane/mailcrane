@@ -38,12 +38,30 @@ pub struct Session {
 /// stored with the account, so a password in it would sit in plain text
 /// outside the keystore.
 pub fn session_url(input: &str) -> Result<url::Url, JmapError> {
+    let url = any_session_url(input)?;
+    if !url.username().is_empty() || url.password().is_some() {
+        return Err(JmapError::InvalidUrl);
+    }
+    Ok(url)
+}
+
+/// The URL [`discover`] fetches for a stored session URL: as
+/// [`session_url`], but a user name or password is dropped rather than
+/// refused (#2560 self-review), so an account saved before that check
+/// keeps working. The account's own credentials sign in, never these.
+fn stored_session_url(input: &str) -> Result<url::Url, JmapError> {
+    let mut url = any_session_url(input)?;
+    // Only fails for a URL that cannot have a user name (no host), which
+    // `any_session_url` never returns.
+    let _ = url.set_username("");
+    let _ = url.set_password(None);
+    Ok(url)
+}
+
+fn any_session_url(input: &str) -> Result<url::Url, JmapError> {
     let t = input.trim();
     if t.to_ascii_lowercase().starts_with("https://") {
         let mut url = url::Url::parse(t).map_err(|_| JmapError::InvalidUrl)?;
-        if !url.username().is_empty() || url.password().is_some() {
-            return Err(JmapError::InvalidUrl);
-        }
         if url.path() == "/" && url.query().is_none() {
             url.set_path("/.well-known/jmap");
         }
@@ -75,7 +93,7 @@ pub async fn discover(
     auth: &Auth,
     config: &ClientConfig,
 ) -> Result<Session, JmapError> {
-    let url = session_url(input)?;
+    let url = stored_session_url(input)?;
     let (final_url, body) = get_following(&url, auth, config, MAX_SESSION_BYTES).await?;
     parse_session(&body, &final_url, &url)
 }
@@ -174,6 +192,15 @@ mod tests {
             "HTTPS://u:p@jmap.example.org",
         ] {
             assert_eq!(session_url(bad), Err(JmapError::InvalidUrl), "{bad}");
+        }
+        // An account stored before that check still reaches its server,
+        // without the user name or password.
+        for stored in ["https://u:p@jmap.example.org/", "https://u@jmap.example.org"] {
+            assert_eq!(
+                stored_session_url(stored).map(|u| u.to_string()),
+                Ok("https://jmap.example.org/.well-known/jmap".to_owned()),
+                "{stored}"
+            );
         }
         // An @ in the path is not userinfo.
         assert_eq!(
