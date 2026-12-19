@@ -45,13 +45,14 @@ $fakeLines = @(
 )
 [IO.File]::WriteAllText($ghCmd, ($fakeLines -join "`r`n") + "`r`n", (New-Object Text.ASCIIEncoding))
 $env:FAKE_GH_LOG = Join-Path $dir 'gh.log'
+$env:RECORD_GOLDENS_GH = $ghCmd
 
 function Invoke-Script([string] $Mode, [string[]] $Extra) {
     $env:FAKE_GH_MODE = $Mode
     Remove-Item -LiteralPath $env:FAKE_GH_LOG, "$($env:FAKE_GH_LOG).dispatched" -ErrorAction SilentlyContinue
     $psi = New-Object Diagnostics.ProcessStartInfo
     $psi.FileName = 'powershell.exe'
-    $psi.Arguments = "-NoProfile -ExecutionPolicy Bypass -File `"$script`" -Gh `"$ghCmd`" -PollSeconds 1 $($Extra -join ' ')"
+    $psi.Arguments = "-NoProfile -ExecutionPolicy Bypass -File `"$script`" -PollSeconds 1 $($Extra -join ' ')"
     $psi.UseShellExecute = $false
     $psi.RedirectStandardOutput = $true
     $psi.RedirectStandardError = $true
@@ -70,6 +71,11 @@ try {
     Check ($r.Code -eq 0 -and $r.Out -match 'run 222 https://example/runs/222') "ok: exit 0, prints the new run id (got $($r.Code): $($r.Out) $($r.Err))"
     $log = Get-Content -Raw -LiteralPath $env:FAKE_GH_LOG
     Check ($log -match 'workflow run record-goldens\.yml --repo mailcrane/mailcrane --ref feat-x') "ok: dispatches on the branch (log: $log)"
+
+    # #2590: the seats run this with no prompt, so no argument picks the program it starts or the repo.
+    $r = Invoke-Script 'ok' @('-Branch', 'feat-x', '-Gh', 'C:/nowhere/evil.cmd', '-Repo', 'someone/else')
+    $log = Get-Content -Raw -LiteralPath $env:FAKE_GH_LOG
+    Check ($r.Code -eq 0 -and $log -match 'workflow run record-goldens\.yml --repo mailcrane/mailcrane --ref feat-x' -and $log -notmatch 'someone/else') "-Gh and -Repo arguments change nothing (got $($r.Code): $($r.Err); log: $log)"
 
     $r = Invoke-Script 'ok' @('-Pr', '77')
     Check ($r.Code -eq 0 -and $r.Out -match 'run 222' -and (Get-Content -Raw -LiteralPath $env:FAKE_GH_LOG) -match '--ref feat-x') "-Pr: reads the head branch, then dispatches (got $($r.Code): $($r.Out) $($r.Err))"
@@ -100,7 +106,7 @@ try {
     if (-not $returned) { try { $null = & taskkill.exe /PID $chain.Id /T /F 2>&1 } catch { } }
     Check (-not $returned) 'the plain chain with a hanging gh does not return within 2.5 s (the failure the script prevents)'
 } finally {
-    Remove-Item Env:FAKE_GH_LOG, Env:FAKE_GH_MODE -ErrorAction SilentlyContinue
+    Remove-Item Env:FAKE_GH_LOG, Env:FAKE_GH_MODE, Env:RECORD_GOLDENS_GH -ErrorAction SilentlyContinue
     Remove-Item -Recurse -Force $dir -ErrorAction SilentlyContinue
 }
 if ($failed -gt 0) { Write-Host "$failed check(s) failed"; exit 1 }

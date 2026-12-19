@@ -30,11 +30,9 @@ The longest to wait for the new run to show up in the run list. Default 120.
 .PARAMETER PollSeconds
 Seconds between run-list polls. Default 5.
 
-.PARAMETER Repo
-owner/name. Default: mailcrane/mailcrane.
-
-.PARAMETER Gh
-The gh executable. Default: gh (a test swaps it).
+The repo is always mailcrane/mailcrane, and the gh executable is gh unless $env:RECORD_GOLDENS_GH names
+another (a test swaps it). Neither is a parameter (#2590): the seats run this script with no prompt, so its
+arguments must not choose the program it starts or the repo it dispatches on.
 
 .EXAMPLE
 scripts/fleet/record-goldens.ps1 -Pr 2001
@@ -44,11 +42,11 @@ param(
     [string] $Branch,
     [int] $CallTimeoutSeconds = 60,
     [int] $DeadlineSeconds = 120,
-    [int] $PollSeconds = 5,
-    [string] $Gh = 'gh',
-    [string] $Repo = 'mailcrane/mailcrane'
+    [int] $PollSeconds = 5
 )
 $ErrorActionPreference = 'Stop'
+$Gh = if ($env:RECORD_GOLDENS_GH) { $env:RECORD_GOLDENS_GH } else { 'gh' }
+$Repo = 'mailcrane/mailcrane'
 $Workflow = 'record-goldens.yml'
 
 function Stop-Script([int] $Code, [string] $Message) {
