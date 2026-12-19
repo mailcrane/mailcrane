@@ -36,10 +36,16 @@ pub struct Session {
 /// `https:` URL without a path; an `https:` URL with a path is used as
 /// given. One with a user name or password is refused (#2560): the URL is
 /// stored with the account, so a password in it would sit in plain text
-/// outside the keystore.
+/// outside the keystore. So is one with a query or a fragment (#2570
+/// review), where a token such as `?access_token=` would sit the same way;
+/// a JMAP session resource (RFC 8620 §2) takes neither.
 pub fn session_url(input: &str) -> Result<url::Url, JmapError> {
     let url = any_session_url(input)?;
-    if !url.username().is_empty() || url.password().is_some() {
+    if !url.username().is_empty()
+        || url.password().is_some()
+        || url.query().is_some()
+        || url.fragment().is_some()
+    {
         return Err(JmapError::InvalidUrl);
     }
     Ok(url)
@@ -209,6 +215,29 @@ mod tests {
         assert_eq!(
             session_url("https://api.example.org/jmap/@me").map(|u| u.to_string()),
             Ok("https://api.example.org/jmap/@me".to_owned())
+        );
+    }
+
+    /// #2570 review: a URL with a query or a fragment is refused, since a
+    /// token in it would be stored in plain text with the account, as a
+    /// password in the userinfo would. A stored one is left as it is, so
+    /// an account that works keeps working.
+    #[test]
+    fn a_url_with_a_query_or_a_fragment_is_refused() {
+        for bad in [
+            "https://jmap.example.org/session?access_token=tok-123",
+            "https://jmap.example.org/?token=tok-123",
+            "https://jmap.example.org/session?",
+            "https://jmap.example.org/session#tok-123",
+            "https://jmap.example.org/session#",
+            "HTTPS://jmap.example.org/.well-known/jmap?password=p",
+        ] {
+            assert_eq!(session_url(bad), Err(JmapError::InvalidUrl), "{bad}");
+        }
+        assert_eq!(
+            stored_session_url("https://jmap.example.org/session?access_token=tok-123")
+                .map(|u| u.to_string()),
+            Ok("https://jmap.example.org/session?access_token=tok-123".to_owned())
         );
     }
 
