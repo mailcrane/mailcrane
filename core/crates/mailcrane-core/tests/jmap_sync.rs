@@ -5274,7 +5274,10 @@ async fn an_owed_email_left_out_of_one_answer_is_asked_for_again() {
     s.server.omit_state_from_get(false);
     j.sync_folder(inbox).await.expect("sync keeping the state");
     assert_eq!(owed(&s, inbox), 2);
-    assert!(!seen_flagged(&s.store, inbox, "Subject m2").1, "not read yet");
+    assert!(
+        !seen_flagged(&s.store, inbox, "Subject m2").1,
+        "not read yet"
+    );
     s.server.leave_out_of_next_get("m2");
     let before = gets_naming(&s, "m2");
     j.sync_folder(inbox).await.expect("sync paying");
