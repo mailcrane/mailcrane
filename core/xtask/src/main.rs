@@ -957,7 +957,7 @@ fn test(ctx: &Ctx) -> Result<Outcome, Error> {
 /// gated test whose path lacks `fixtures` is not skipped. The workspace run has the
 /// feature off, so it never ran them. With a partition (`hash:m/n`, nextest only) each part
 /// runs its share of them (#2543).
-fn fixture_test_args<'a>(nextest: bool, hash: Option<&'a str>) -> [Vec<&'a str>; 2] {
+fn fixture_test_args(nextest: bool, hash: Option<&str>) -> [Vec<&str>; 2] {
     [
         ("mailcrane-core", "fixtures"),
         ("mailcrane-ffi", DEBUG_FIXTURES),
