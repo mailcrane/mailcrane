@@ -57,6 +57,9 @@ const GAVE_UP: &str = "mailcrane:catch-up-gave-up";
 const FIRST_SYNC_GIVE_UP: u32 = 3;
 /// Ids per `Email/get` call.
 const GET_BATCH: usize = 50;
+/// How many owed rows one sync reads again (#2524): 20 `Email/get` calls of
+/// [`GET_BATCH`]. A larger debt is paid across syncs.
+const OWED_PER_SYNC: usize = 1_000;
 /// Changes asked for per `Email/changes` call.
 const MAX_CHANGES: u32 = 256;
 /// `Email/changes` pages per sync, so a hostile server can't loop us.
@@ -1137,7 +1140,27 @@ impl<'a> JmapSyncer<'a> {
     /// before (`cannotCalculateChanges` clears the marks with the state). The
     /// list is written first, so a run cut off between the two lists them
     /// again with the next state.
+    ///
+    /// Before both, every row the account holds is owed a re-read (#2524): it
+    /// was stored with no state, in a folder marked synced, by a first sync
+    /// cut off or running now, or by a server search, and the server may have
+    /// changed its flags or destroyed it since. The catch-up fetches only the
+    /// ids a folder lacks, and `Email/changes` from this state reports only
+    /// later changes, so nothing else would correct it. [`Self::pay_owed_flags`]
+    /// reads it, from the next sync on. Every caller keeps the state before
+    /// it stores the batch that gave it, so an account whose first state comes
+    /// before any row (the `Email/get` for no ids, or the first batch of its
+    /// first sync) owes nothing. With a state kept, every sync starts with
+    /// [`Self::apply_changes`], which ends with that re-read.
     fn keep_first_state(&self, state: &str) -> Result<(), SyncError> {
+        let owed = self.store.owe_jmap_account_flags(self.account)?;
+        if owed > 0 {
+            tracing::info!(
+                account = self.account.0,
+                rows = owed,
+                "rows stored before the first Email state are read again"
+            );
+        }
         let mailboxes = self.store.jmap_mailboxes(self.account)?;
         let mut list = self.catch_up_list()?;
         let before = list.clone();
@@ -2227,34 +2250,138 @@ impl<'a> JmapSyncer<'a> {
     }
 
     /// `Email/get` of the owed emails nothing is queued on any more: stores
-    /// the server's keywords and mailboxes, and forgets the debt (#708).
+    /// the server's keywords and mailboxes, and forgets the debt (#708). At
+    /// most [`OWED_PER_SYNC`] rows a sync, so a large debt (every row held
+    /// before the first state, #2524) is paid across syncs. Each batch is
+    /// written and paid before the next is asked for, so an error keeps only
+    /// the rest owed. An id the server lists in `notFound` (RFC 8620 §5.1)
+    /// is gone: its owed rows are deleted, as `Email/changes` would for a
+    /// destroyed one (#2524). An email whose answer alone is over the cap is
+    /// not gone, and one the server leaves out of both `list` and `notFound`
+    /// (twice: it is asked for once more at once) may not be: either is kept
+    /// as it is and paid, since asking for it at every sync would most
+    /// likely be answered the same way, and would keep it ahead of the rows
+    /// after it (#2524 review). An answer with no `notFound` at all is read
+    /// as listing every id it leaves out ([`Fetched::not_found`]). A row whose
+    /// change is held back for a queued action again stays owed.
     async fn pay_owed_flags(&mut self) -> Result<usize, SyncError> {
-        let ready = self.store.flags_owed_ready_jmap(self.account)?;
+        let ready = self
+            .store
+            .flags_owed_ready_jmap(self.account, OWED_PER_SYNC)?;
         if ready.is_empty() {
             return Ok(0);
         }
-        let ids: Vec<String> = ready.iter().map(|(_, id)| id.clone()).collect();
-        // One too large to fetch alone is paid like one gone: asking for it
-        // again would fail the same way at every run.
-        let emails = self.get_in_batches(&ids).await?.emails;
+        // One email in two folders is two rows: asked for once.
+        let mut ids: Vec<String> = ready.iter().map(|(_, id)| id.clone()).collect();
+        ids.sort();
+        ids.dedup();
         let mut changed: BTreeSet<FolderId> = BTreeSet::new();
-        let mut held = Vec::new();
         let mut n = 0usize;
-        for e in &emails {
-            n = n.saturating_add(self.place(e, &mut changed, &mut held)?);
+        let mut result = Ok(());
+        for batch in ids.chunks(self.get_batch()) {
+            if let Err(e) = self
+                .pay_owed_batch(&ready, batch, &mut changed, &mut n)
+                .await
+            {
+                result = Err(e);
+                break;
+            }
         }
-        // Gone from the server: the next change removes the row; nothing is owed.
-        let paid: Vec<MessageId> = ready
-            .iter()
-            .map(|(id, _)| *id)
-            .filter(|id| !held.contains(id))
-            .collect();
-        self.store.flags_paid(&paid)?;
+        // Also after a failure: the batches before it were written.
         for folder in changed {
             self.listener
                 .on_event(CoreEvent::MessagesChanged { folder_id: folder });
         }
-        Ok(n)
+        result.map(|()| n)
+    }
+
+    /// One `Email/get` batch of [`Self::pay_owed_flags`]: `batch` is the ids
+    /// asked for, `ready` every owed row of this sync.
+    async fn pay_owed_batch(
+        &mut self,
+        ready: &[(MessageId, String)],
+        batch: &[String],
+        changed: &mut BTreeSet<FolderId>,
+        n: &mut usize,
+    ) -> Result<(), SyncError> {
+        let Fetched {
+            mut emails,
+            mut too_large,
+            mut not_found,
+            ..
+        } = self.get_splitting(batch).await?;
+        // Ids left out of the answer are asked for once more at once, so one
+        // short answer alone doesn't pay them unread (#2524 self-review).
+        let unanswered: Vec<String> = batch
+            .iter()
+            .filter(|id| {
+                !emails.iter().any(|e| &e.id == *id)
+                    && !not_found.contains(id)
+                    && !too_large.contains(id)
+            })
+            .cloned()
+            .collect();
+        if !unanswered.is_empty() {
+            let mut again = self.get_splitting(&unanswered).await?;
+            emails.append(&mut again.emails);
+            too_large.append(&mut again.too_large);
+            not_found.append(&mut again.not_found);
+        }
+        let mut held = Vec::new();
+        for e in &emails {
+            *n = n.saturating_add(self.place(e, changed, &mut held)?);
+        }
+        let mut paid = Vec::new();
+        let mut gone = Vec::new();
+        let mut kept_large = 0usize;
+        let mut kept_unanswered = 0usize;
+        for (row, id) in ready.iter().filter(|(_, id)| batch.contains(id)) {
+            if emails.iter().any(|e| &e.id == id) {
+                if !held.contains(row) {
+                    paid.push(*row);
+                }
+            } else if not_found.contains(id) {
+                // Only the owed row: another of the same email may have a
+                // queued action, and is read once that is done.
+                gone.push(*row);
+            } else {
+                // Too large to fetch, or left out of the answer: kept as it
+                // is, and paid (#2524 review).
+                if too_large.contains(id) {
+                    kept_large = kept_large.saturating_add(1);
+                } else {
+                    kept_unanswered = kept_unanswered.saturating_add(1);
+                }
+                paid.push(*row);
+            }
+        }
+        if kept_large > 0 {
+            tracing::warn!(
+                count = kept_large,
+                "owed emails too large to fetch are kept as they are"
+            );
+        }
+        if kept_unanswered > 0 {
+            tracing::warn!(
+                count = kept_unanswered,
+                "owed emails the server left out of its answer are kept as they are"
+            );
+        }
+        let mut folders = Vec::with_capacity(gone.len());
+        for row in &gone {
+            folders.push(self.store.jmap_row(*row)?.map(|r| (*row, r.folder_id)));
+        }
+        // A row the user queued an action on while `Email/get` was out stays,
+        // still owed (#2524 self-review).
+        let deleted = self.store.delete_owed_gone(&gone)?;
+        for (row, folder) in folders.into_iter().flatten() {
+            if deleted.contains(&row) {
+                changed.insert(folder);
+            }
+        }
+        *n = n.saturating_add(deleted.len());
+        self.store.flags_paid(&paid)?;
+        Ok(())
     }
 
     /// How many ids one `Email/get` asks for: [`GET_BATCH`], or fewer when
@@ -2289,6 +2416,7 @@ impl<'a> JmapSyncer<'a> {
             }
             out.emails.append(&mut fetched.emails);
             out.too_large.append(&mut fetched.too_large);
+            out.not_found.append(&mut fetched.not_found);
         }
         Ok(out)
     }
@@ -2299,14 +2427,44 @@ impl<'a> JmapSyncer<'a> {
     /// every run. An email whose answer alone is over the cap is in
     /// [`Fetched::too_large`]. Any other failure is returned as it is.
     async fn get_splitting(&self, batch: &[String]) -> Result<Fetched, JmapError> {
-        let (state, emails, too_large) = get_splitting_with(batch, |ids| {
-            mailcrane_jmap::get_emails(&self.session, &self.auth, &self.config, ids)
+        let (state, answers, too_large) = get_splitting_with(batch, |ids| async move {
+            let (state, emails, not_found) = mailcrane_jmap::get_emails_and_not_found(
+                &self.session,
+                &self.auth,
+                &self.config,
+                ids,
+            )
+            .await?;
+            // An answer with no `notFound` at all says nothing either way:
+            // an id it leaves out of `list` is taken as not found, as
+            // `apply_changes` takes it (#2524 self-review).
+            let not_found = not_found.unwrap_or_else(|| {
+                ids.iter()
+                    .filter(|id| !emails.iter().any(|e| &e.id == *id))
+                    .cloned()
+                    .collect()
+            });
+            let answers = emails
+                .into_iter()
+                .map(|e| Answer::Found(Box::new(e)))
+                .chain(not_found.into_iter().map(Answer::NotFound))
+                .collect::<Vec<_>>();
+            Ok((state, answers))
         })
         .await?;
+        let mut emails = Vec::new();
+        let mut not_found = Vec::new();
+        for answer in answers {
+            match answer {
+                Answer::Found(e) => emails.push(*e),
+                Answer::NotFound(id) => not_found.push(id),
+            }
+        }
         Ok(Fetched {
             state,
             emails,
             too_large,
+            not_found,
         })
     }
 
@@ -2784,6 +2942,20 @@ pub(super) struct Fetched {
     pub(super) emails: Vec<JmapEmail>,
     /// The ids whose answer alone was over the response cap.
     pub(super) too_large: Vec<String>,
+    /// The ids the server says it doesn't have (`notFound`, RFC 8620 §5.1),
+    /// or, from an answer with no `notFound`, the ids it left out of `list`.
+    /// One in neither this nor `emails` was left out of an answer that has a
+    /// `notFound`: nothing is known about it (#2524 review).
+    pub(super) not_found: Vec<String>,
+}
+
+/// One entry of an `Email/get` answer, as [`JmapSyncer::get_splitting`]
+/// gathers them.
+enum Answer {
+    /// In `list`.
+    Found(Box<JmapEmail>),
+    /// In `notFound`.
+    NotFound(String),
 }
 
 /// Asks `get` for `ids`, and asks again for each half of a call whose
