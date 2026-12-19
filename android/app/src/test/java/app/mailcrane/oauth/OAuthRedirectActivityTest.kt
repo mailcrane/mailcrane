@@ -17,6 +17,8 @@ import org.robolectric.Robolectric
 import org.robolectric.RobolectricTestRunner
 import org.robolectric.Shadows.shadowOf
 import org.robolectric.annotation.Config
+import java.nio.CharBuffer
+import java.nio.charset.CodingErrorAction
 import java.util.concurrent.atomic.AtomicInteger
 
 /** #376: after approving in the browser, the user lands back in the app, not in the browser tab. */
@@ -94,4 +96,44 @@ class OAuthRedirectActivityTest {
         assertNull(shadowOf(activity).nextStartedActivity)
         assertTrue(activity.isFinishing)
     }
+
+    // #2559: another app sends a redirect holding a lone surrogate. UniFFI's string converter throws
+    // on one (a REPORT encoder, as here), outside the OAuthFailure the activity catches, so it must
+    // never reach the core: it is ignored, and the real redirect is still reported.
+    @Test
+    fun aRedirectThatIsNotWellFormedUtf16NeverReachesTheCore() =
+        runBlocking {
+            val handedToCore = AtomicInteger()
+            OAuthRedirectActivity.complete = { redirect ->
+                handedToCore.incrementAndGet()
+                Charsets.UTF_8
+                    .newEncoder()
+                    .onMalformedInput(CodingErrorAction.REPORT)
+                    .encode(CharBuffer.wrap(redirect))
+                "signin-9"
+            }
+            val attempt = OAuthSignIn.begin(null, "xyz")
+            for (forged in listOf(
+                "app.mailcrane:/oauth2redirect?code=\uD800&state=xyz",
+                "app.mailcrane:/oauth2redirect?code=abc&state=xyz\uDC00",
+                "app.mailcrane:/oauth2redirect?code=abc&state=xyz&x=\uD83D",
+            )) {
+                val ignored =
+                    Robolectric
+                        .buildActivity(OAuthRedirectActivity::class.java, Intent(Intent.ACTION_VIEW, Uri.parse(forged)))
+                        .create()
+                        .get()
+                assertNull(forged, shadowOf(ignored).nextStartedActivity)
+                assertTrue(ignored.isFinishing)
+            }
+            assertEquals(0, handedToCore.get())
+            assertNull(OAuthSignIn.pending.value)
+
+            // A pair is fine: the real redirect, with an emoji in a parameter, still reaches its sign-in.
+            val real = Uri.parse("app.mailcrane:/oauth2redirect?code=abc&state=xyz&x=\uD83D\uDE00")
+            Robolectric.buildActivity(OAuthRedirectActivity::class.java, Intent(Intent.ACTION_VIEW, real)).create()
+            val final = withTimeout(5_000) { OAuthSignIn.pending.first { it?.result is OAuthResult.SignedIn } }
+            assertEquals(attempt, final?.attempt)
+            assertEquals(1, handedToCore.get())
+        }
 }
