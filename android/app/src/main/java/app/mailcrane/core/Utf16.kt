@@ -4,9 +4,9 @@ package app.mailcrane.core
  * Text from another app is checked here before it goes to the core (#2559). Java strings are UTF-16 and may hold a
  * lone surrogate; UniFFI encodes every string to UTF-8 with an encoder that reports malformed input, so one lone
  * surrogate throws `CharacterCodingException`, which no caller expects, and the app dies.
+ *
+ * This says whether [text] encodes to UTF-8 as it is: every surrogate in it is half of a pair.
  */
-
-/** Whether every surrogate in [text] is half of a pair, so it encodes to UTF-8 as it is. */
 fun isWellFormedUtf16(text: String): Boolean = firstLoneSurrogate(text) < 0
 
 /** [text] with each lone surrogate replaced by U+FFFD, as a UTF-8 decoder shows a bad byte; pairs are kept. */

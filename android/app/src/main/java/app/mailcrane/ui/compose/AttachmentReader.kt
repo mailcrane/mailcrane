@@ -302,7 +302,8 @@ private fun readOne(
                 val seen = left + 1 + countAtMost(it, MAX_ATTACHMENT_BYTES - left - 1, stopped)
                 return refuse(RefusedReason.TOO_LARGE, seen.takeIf { n -> n <= MAX_ATTACHMENT_BYTES })
             }
-            ReadOutcome.Read(ComposeAttachment(name, resolver.getType(uri)?.let(::wellFormedUtf16) ?: "application/octet-stream", bytes))
+            val type = resolver.getType(uri)?.let(::wellFormedUtf16) ?: "application/octet-stream"
+            ReadOutcome.Read(ComposeAttachment(name, type, bytes))
         }
     } catch (e: CancellationException) {
         throw e

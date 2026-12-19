@@ -349,7 +349,11 @@ private fun cleanBody(raw: String): Pair<String, Boolean> {
     return cut to (cut.length < text.length)
 }
 
-private fun headerSafe(raw: String): String = wellFormedUtf16(raw).replace('\r', ' ').replace('\n', ' ').replace('\u0000', ' ')
+private fun headerSafe(raw: String): String =
+    wellFormedUtf16(raw)
+        .replace('\r', ' ')
+        .replace('\n', ' ')
+        .replace('\u0000', ' ')
 
 /** [text] cut to at most [max] characters, never between the two halves of a surrogate pair. */
 private fun cutAt(

@@ -7,11 +7,11 @@ import android.net.Uri
 import android.os.SystemClock
 import android.util.Log
 import androidx.annotation.VisibleForTesting
-import app.mailcrane.core.isWellFormedUtf16
 import androidx.browser.customtabs.CustomTabsIntent
 import app.mailcrane.BuildConfig
 import app.mailcrane.core.OAuthFailure
 import app.mailcrane.core.OAuthProviderConfig
+import app.mailcrane.core.isWellFormedUtf16
 import app.mailcrane.core.oauthBegin
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
