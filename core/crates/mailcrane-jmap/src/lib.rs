@@ -24,7 +24,8 @@ mod psl;
 #[path = "../../mailcrane-mime/src/invisible.rs"]
 mod invisible;
 // The rule for which joiners and selectors a word or an emoji needs, shared
-// the same way (#2486 self-review); only part of it is used here.
+// the same way (#2486 self-review); only part of it is used here. It reads
+// `crate::invisible`, the module above, as it does in mailcrane-mime (#2506).
 #[allow(dead_code)]
 #[path = "../../mailcrane-mime/src/joiner.rs"]
 mod joiner;
