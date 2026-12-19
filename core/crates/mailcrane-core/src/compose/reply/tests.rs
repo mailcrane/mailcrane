@@ -311,3 +311,17 @@ fn a_quote_keeps_tabs_and_bidi_marks() {
         reply.body_text
     );
 }
+
+#[test]
+fn a_quote_has_no_bidi_override_or_line_separator() {
+    // #2550 review: U+202E would reverse the quoted line, and U+2028 would
+    // break it with no `> ` on the second half.
+    let mut o = original();
+    o.text_plain = Some("ok\u{2028}I agree\n\u{202E}gnp.exe\n".into());
+    let reply = draft(&o, ReplyKind::Reply);
+    assert!(
+        reply.body_text.ends_with("> ok\n> I agree\n> gnp.exe\n"),
+        "{:?}",
+        reply.body_text
+    );
+}

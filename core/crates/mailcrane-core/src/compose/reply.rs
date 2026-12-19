@@ -312,7 +312,8 @@ fn draft_for(
     // A plain part holding an HTML document is quoted as its visible text
     // (#1246), with no control character its entities spelled (#2539).
     // Tabs and bidi marks stay: a table's columns and an RTL line's order
-    // are the original's.
+    // are the original's. Bidi overrides and isolates go, as they go from
+    // the Subject (#2550 review).
     let text = original
         .readable_text()
         .map(|t| mailcrane_mime::shown_chars(&t))
