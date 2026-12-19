@@ -49,7 +49,7 @@ pub fn session_url(input: &str) -> Result<url::Url, JmapError> {
 /// [`session_url`], but a user name or password is dropped rather than
 /// refused (#2560 self-review), so an account saved before that check
 /// keeps working. The account's own credentials sign in, never these.
-fn stored_session_url(input: &str) -> Result<url::Url, JmapError> {
+pub fn stored_session_url(input: &str) -> Result<url::Url, JmapError> {
     let mut url = any_session_url(input)?;
     // Only fails for a URL that cannot have a user name (no host), which
     // `any_session_url` never returns.
