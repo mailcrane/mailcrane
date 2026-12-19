@@ -25,7 +25,9 @@ $fakeLines = @(
     '@if "%1 %2"=="run list" goto list',
     '@exit /b 0',
     ':prview',
-    '@echo {"headRefName":"feat-x"}',
+    '@if "%FAKE_GH_MODE%"=="fork" echo {"headRefName":"feat-x","isCrossRepository":true}',
+    '@if "%FAKE_GH_MODE%"=="fork" exit /b 0',
+    '@echo {"headRefName":"feat-x","isCrossRepository":false}',
     '@exit /b 0',
     ':dispatch',
     '@if "%FAKE_GH_MODE%"=="hang-dispatch" ping -n 120 127.0.0.1 >nul',
@@ -89,6 +91,21 @@ try {
 
     $r = Invoke-Script 'ok' @('-Pr', '77')
     Check ($r.Code -eq 0 -and $r.Out -match 'run 222' -and (Get-Content -Raw -LiteralPath $env:FAKE_GH_LOG) -match '--ref feat-x') "-Pr: reads the head branch, then dispatches (got $($r.Code): $($r.Out) $($r.Err))"
+
+    $r = Invoke-Script 'fork' @('-Pr', '78')
+    $log = Get-Content -Raw -LiteralPath $env:FAKE_GH_LOG
+    Check ($r.Code -eq 1 -and $r.Err -match 'not a branch of mailcrane/mailcrane' -and $log -notmatch 'workflow run') "-Pr of a fork: refused, nothing dispatched (got $($r.Code): $($r.Err))"
+
+    # A gh under the current directory is never run, even with '.' first on PATH.
+    $cwdGh = Join-Path $dir 'cwd'
+    New-Item -ItemType Directory -Force $cwdGh | Out-Null
+    [IO.File]::WriteAllText((Join-Path $cwdGh 'gh.cmd'), "@echo planted>> `"%FAKE_GH_LOG%`"`r`n@exit /b 0`r`n", (New-Object Text.ASCIIEncoding))
+    $savedPath = $env:PATH
+    $env:PATH = ".;$savedPath"
+    Push-Location $cwdGh
+    try { [Environment]::CurrentDirectory = $cwdGh; $r = Invoke-Script 'ok' @('-Branch', 'feat-x') } finally { Pop-Location; $env:PATH = $savedPath; [Environment]::CurrentDirectory = $PWD.ProviderPath }
+    $log = Get-Content -Raw -LiteralPath $env:FAKE_GH_LOG
+    Check ($r.Code -eq 0 -and $log -notmatch 'planted') "a gh.cmd in the current directory is not run (got $($r.Code); log: $log)"
 
     $r = Invoke-Script 'ok' @()
     Check ($r.Code -eq 1 -and $r.Err -match 'give -Pr') "no -Pr or -Branch: exit 1 with a message (got $($r.Code): $($r.Err))"

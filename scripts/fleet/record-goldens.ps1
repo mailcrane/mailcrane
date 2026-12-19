@@ -57,15 +57,26 @@ function Stop-Script([int] $Code, [string] $Message) {
 }
 
 # A bare 'gh' given to ProcessStartInfo goes to CreateProcess, which looks in the current directory before PATH:
-# a gh.exe committed at a worktree root would run. Get-Command searches PATH only (#2590 review).
-$Gh = @(Get-Command gh -CommandType Application -ErrorAction SilentlyContinue)[0]
-if (-not $Gh) { Stop-Script 1 'gh is not on PATH.' }
+# a gh.exe committed at a worktree root would run. Get-Command searches PATH only, and a gh under the current
+# directory (reached through a relative PATH entry such as '.' or 'bin') is skipped too (#2590 review).
+$here = (Get-Location).ProviderPath.TrimEnd('\') + '\'
+$Gh = @(Get-Command gh -CommandType Application -All -ErrorAction SilentlyContinue |
+    Where-Object { -not $_.Source.StartsWith($here, [StringComparison]::OrdinalIgnoreCase) })[0]
+if (-not $Gh) { Stop-Script 1 'gh is not on PATH (outside the current directory).' }
 $Gh = $Gh.Source
+
+# One argument for a Windows command line, quoted so gh sees exactly $Arg: backslashes before a quote and at the
+# end are doubled, quotes escaped (the CommandLineToArgvW rules). A plain '"' -> '\"' lets 'x\"' end the argument.
+function ConvertTo-WinArg([string] $Arg) {
+    if ($Arg -and $Arg -notmatch '[\s"]') { return $Arg }
+    $escaped = [regex]::Replace($Arg, '(\\*)"', { param($m) $m.Groups[1].Value * 2 + '\"' })
+    return '"' + [regex]::Replace($escaped, '(\\+)$', { param($m) $m.Groups[1].Value * 2 }) + '"'
+}
 
 # One gh call with a timeout. Returns @{ Code; Out; Err; TimedOut }. A call that runs over is killed with its
 # child processes (taskkill /T), so nothing keeps running behind a failed run.
 function Invoke-GhTimed([string[]] $GhArgs) {
-    $quoted = $GhArgs | ForEach-Object { if ($_ -match '[\s"]') { '"' + ($_ -replace '"', '\"') + '"' } else { $_ } }
+    $quoted = @($GhArgs | ForEach-Object { ConvertTo-WinArg $_ })
     $psi = New-Object Diagnostics.ProcessStartInfo
     $psi.FileName = $Gh
     $psi.Arguments = $quoted -join ' '
@@ -100,8 +111,11 @@ function Get-RunIds([string] $Ref, [string] $MaybeDone = '') {
 
 if (-not $Pr -and -not $Branch) { Stop-Script 1 'give -Pr <number> or -Branch <name>.' }
 if ($Pr -and -not $Branch) {
-    $json = Invoke-GhOrStop @('pr', 'view', "$Pr", '--repo', $Repo, '--json', 'headRefName') "reading PR #$Pr"
-    try { $Branch = "$(($json | ConvertFrom-Json).headRefName)" } catch { Stop-Script 1 "gh's PR view isn't JSON: $json" }
+    $json = Invoke-GhOrStop @('pr', 'view', "$Pr", '--repo', $Repo, '--json', 'headRefName,isCrossRepository') "reading PR #$Pr"
+    try { $view = $json | ConvertFrom-Json } catch { Stop-Script 1 "gh's PR view isn't JSON: $json" }
+    # A fork's head branch isn't in $Repo: a branch of the same name there may be another seat's (#2590 review).
+    if ($view.isCrossRepository -ne $false) { Stop-Script 1 "PR #$Pr's head is not a branch of $Repo (a fork, or gh didn't say)." }
+    $Branch = "$($view.headRefName)"
     if (-not $Branch) { Stop-Script 1 "PR #$Pr has no head branch." }
 }
 if ($Branch -eq 'main') { Stop-Script 1 'record-goldens.yml refuses to run on main.' }
