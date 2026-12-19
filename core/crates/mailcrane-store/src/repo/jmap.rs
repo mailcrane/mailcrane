@@ -18,6 +18,17 @@ pub enum Protocol {
     Jmap { session_url: String },
 }
 
+/// Where a JMAP folder's own paging reached (#2548): the last email it
+/// reached, which loading older mail goes on from (RFC 8620 §5.5 `anchor`),
+/// and the oldest `receivedAt` it reached, which rows leaving the folder
+/// don't raise. `at_end` once a page came back short.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct JmapPaging {
+    pub anchor: Option<String>,
+    pub received_at: Option<i64>,
+    pub at_end: bool,
+}
+
 /// What [`Store::upsert_jmap_email_checked`] did.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct JmapUpserted {
@@ -609,6 +620,11 @@ impl Store {
              first_sync_failures = 0 WHERE id = ?1",
             params![folder.0],
         )?;
+        // Its paging starts over with the first sync (#2548).
+        tx.execute(
+            "DELETE FROM jmap_paging WHERE folder_id = ?1",
+            params![folder.0],
+        )?;
         tx.commit()?;
         Ok(dropped)
     }
@@ -718,6 +734,69 @@ impl Store {
             [folder.0],
             |r| r.get(0),
         )?)
+    }
+
+    /// Where `folder`'s own paging reached; `None` for a folder whose first
+    /// sync ran before schema v71, or since it was forgotten (#2548).
+    pub fn jmap_paging(&self, folder: FolderId) -> Result<Option<JmapPaging>, StoreError> {
+        Ok(self
+            .conn
+            .query_row(
+                "SELECT anchor, received_at, at_end FROM jmap_paging WHERE folder_id = ?1",
+                [folder.0],
+                |r| {
+                    Ok(JmapPaging {
+                        anchor: r.get(0)?,
+                        received_at: r.get(1)?,
+                        at_end: r.get(2)?,
+                    })
+                },
+            )
+            .optional()?)
+    }
+
+    /// Sets where `folder`'s own paging reached (#2548).
+    pub fn set_jmap_paging(&self, folder: FolderId, paging: &JmapPaging) -> Result<(), StoreError> {
+        self.conn.execute(
+            "INSERT INTO jmap_paging (folder_id, anchor, received_at, at_end) \
+             VALUES (?1, ?2, ?3, ?4) ON CONFLICT (folder_id) DO UPDATE SET \
+             anchor = excluded.anchor, received_at = excluded.received_at, \
+             at_end = excluded.at_end",
+            params![folder.0, paging.anchor, paging.received_at, paging.at_end],
+        )?;
+        Ok(())
+    }
+
+    /// The oldest `internal_date` (`receivedAt`) of `folder`'s rows for
+    /// `email_ids`; `None` when it holds none of them (#2548).
+    pub fn jmap_oldest_date_of(
+        &self,
+        folder: FolderId,
+        email_ids: &[String],
+    ) -> Result<Option<i64>, StoreError> {
+        let mut oldest: Option<i64> = None;
+        for chunk in email_ids.chunks(500) {
+            let marks = vec!["?"; chunk.len()].join(",");
+            let args = std::iter::once(rusqlite::types::Value::Integer(folder.0)).chain(
+                chunk
+                    .iter()
+                    .map(|id| rusqlite::types::Value::Text(id.clone())),
+            );
+            let date: Option<i64> = self.conn.query_row(
+                &format!(
+                    "SELECT MIN(m.internal_date) FROM messages m \
+                     JOIN jmap_emails j ON j.message_id = m.id \
+                     WHERE m.folder_id = ?1 AND j.email_id IN ({marks})"
+                ),
+                rusqlite::params_from_iter(args),
+                |r| r.get(0),
+            )?;
+            oldest = match (oldest, date) {
+                (Some(a), Some(b)) => Some(a.min(b)),
+                (a, b) => a.or(b),
+            };
+        }
+        Ok(oldest)
     }
 
     /// The newest `internal_date` (`receivedAt`) of any of `folder`'s

@@ -358,16 +358,59 @@ pub async fn query_mailbox(
     position: u64,
     limit: u32,
 ) -> Result<EmailPage, JmapError> {
+    query_mailbox_from(
+        session,
+        auth,
+        config,
+        mailbox_id,
+        Start::Position(position),
+        limit,
+    )
+    .await
+}
+
+/// Where [`query_mailbox_from`]'s page starts.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Start<'a> {
+    /// At this index of the sorted list (RFC 8620 §5.5 `position`).
+    Position(u64),
+    /// Right after this email (§5.5 `anchor` with `anchorOffset` 1), wherever
+    /// the server sorts it now (#2548). One no longer in the mailbox fails
+    /// with the `anchorNotFound` method error.
+    After(&'a str),
+}
+
+/// [`query_mailbox`], from `start`.
+pub async fn query_mailbox_from(
+    session: &Session,
+    auth: &Auth,
+    config: &ClientConfig,
+    mailbox_id: &str,
+    start: Start<'_>,
+    limit: u32,
+) -> Result<EmailPage, JmapError> {
+    let mut args = json!({
+        "accountId": session.mail_account_id,
+        "filter": {"inMailbox": mailbox_id},
+        "sort": [{"property": "receivedAt", "isAscending": false}],
+        "limit": limit.min(MAX_PAGE),
+        "calculateTotal": true,
+    });
+    let position = match start {
+        Start::Position(position) => {
+            args["position"] = json!(position);
+            position
+        }
+        // With an anchor, `position` is ignored (§5.5).
+        Start::After(anchor) => {
+            args["anchor"] = json!(anchor);
+            args["anchorOffset"] = json!(1);
+            0
+        }
+    };
     let calls = [MethodCall {
         name: "Email/query".into(),
-        args: json!({
-            "accountId": session.mail_account_id,
-            "filter": {"inMailbox": mailbox_id},
-            "sort": [{"property": "receivedAt", "isAscending": false}],
-            "position": position,
-            "limit": limit.min(MAX_PAGE),
-            "calculateTotal": true,
-        }),
+        args,
         id: "q0".into(),
     }];
     let args = take(call(session, auth, config, &calls).await?, "q0")?;

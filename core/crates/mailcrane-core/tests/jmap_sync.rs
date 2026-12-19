@@ -2542,6 +2542,71 @@ async fn an_email_moved_in_with_the_floors_date_skips_nothing() {
     );
 }
 
+/// #2548, case 1: an email moved in with the oldest paged row's exact
+/// `receivedAt`, while another email with that date isn't loaded yet, and
+/// the server sorts the unloaded one between them (w3, x, t1). Loading older
+/// mail goes on from the last email it reached (RFC 8620 §5.5 `anchor`), so
+/// it doesn't start past x.
+#[tokio::test]
+async fn a_tie_with_the_paging_position_skips_nothing() {
+    let (s, inbox, work) = two_folders(vec![
+        email("m1", "mb-inbox", "2026-11-25T08:00:00Z", true),
+        email("w1", "mb-work", "2026-11-21T08:00:00Z", true),
+        email("w2", "mb-work", "2026-11-22T08:00:00Z", true),
+        email("w3", "mb-work", "2026-11-23T08:00:00Z", true),
+        email("x", "mb-work", "2026-11-23T08:00:00Z", true),
+        email("t1", "mb-inbox", "2026-11-23T08:00:00Z", true),
+    ])
+    .await;
+    let mut j = newest_only(&s).await;
+    j.sync_folder(inbox).await.expect("inbox sync");
+    j.sync_folder(work).await.expect("work sync");
+    assert_eq!(subjects(&s.store, work), ["Subject w3"]);
+    s.server.move_email("t1", "mb-inbox", "mb-work");
+    j.sync_folder(work).await.expect("t1 comes");
+    load_to_the_end(&mut j, work).await;
+    assert_eq!(
+        subjects(&s.store, work),
+        [
+            "Subject t1",
+            "Subject w1",
+            "Subject w2",
+            "Subject w3",
+            "Subject x"
+        ]
+    );
+}
+
+/// #2548, case 2: every row Work's paging stored has left it, and another
+/// app imports an email older than all the folder's mail. It is a created
+/// email, but older than where Work's paging reached, so it doesn't count
+/// as paged and loading older mail still gets w2.
+#[tokio::test]
+async fn an_old_import_into_a_folder_with_no_paged_row_skips_nothing() {
+    let (s, inbox, work) = two_folders(vec![
+        email("m1", "mb-inbox", "2026-11-25T08:00:00Z", true),
+        email("w1", "mb-work", "2026-11-21T08:00:00Z", true),
+        email("w2", "mb-work", "2026-11-22T08:00:00Z", true),
+        email("w3", "mb-work", "2026-11-23T08:00:00Z", true),
+    ])
+    .await;
+    let mut j = newest_only(&s).await;
+    j.sync_folder(inbox).await.expect("inbox sync");
+    j.sync_folder(work).await.expect("work sync");
+    assert_eq!(subjects(&s.store, work), ["Subject w3"]);
+    s.server.move_email("w3", "mb-work", "mb-inbox");
+    j.sync_folder(work).await.expect("w3 leaves");
+    assert!(subjects(&s.store, work).is_empty());
+    s.server
+        .deliver(email("o1", "mb-work", "2026-11-20T08:00:00Z", true));
+    j.sync_folder(work).await.expect("o1 comes");
+    load_to_the_end(&mut j, work).await;
+    assert_eq!(
+        subjects(&s.store, work),
+        ["Subject o1", "Subject w1", "Subject w2"]
+    );
+}
+
 /// #2535 review: new mail delivered to a synced folder with no paged row
 /// (an empty one here) sorts at the top, where the paging starts, so it
 /// counts as paged. Listed as a search's, it would keep load-older's

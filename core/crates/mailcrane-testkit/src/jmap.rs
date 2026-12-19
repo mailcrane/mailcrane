@@ -1698,7 +1698,7 @@ fn method_responses(
                 None => json!(["error", {"type": "cannotCalculateChanges"}, id]),
             }
         }
-        "Email/query" if state.emails.is_empty() => {
+        "Email/query" if state.emails.is_empty() && args.get("anchor").is_none() => {
             json!(["Email/query", {"ids": [], "position": 0, "total": 0}, id])
         }
         "Email/query" if args.pointer("/filter/header").is_some() => {
@@ -1735,7 +1735,22 @@ fn method_responses(
                 .filter(|e| filter.is_object() && filter_keeps(e, &filter))
                 .collect();
             matching.sort_by(|a, b| b.received_at.cmp(&a.received_at));
-            let position = args.get("position").and_then(Value::as_u64).unwrap_or(0);
+            // An anchor sets the start, and `position` is ignored (RFC 8620
+            // §5.5); one not in the results fails the call.
+            let position = match args.get("anchor").and_then(Value::as_str) {
+                Some(anchor) => {
+                    let Some(at) = matching.iter().position(|e| e.id == anchor) else {
+                        return vec![json!(["error", {"type": "anchorNotFound"}, id])];
+                    };
+                    let offset = args
+                        .get("anchorOffset")
+                        .and_then(Value::as_i64)
+                        .unwrap_or(0);
+                    let at = i64::try_from(at).unwrap_or(i64::MAX).saturating_add(offset);
+                    u64::try_from(at.max(0)).unwrap_or(0)
+                }
+                None => args.get("position").and_then(Value::as_u64).unwrap_or(0),
+            };
             let limit = args.get("limit").and_then(Value::as_u64).unwrap_or(100);
             let ids: Vec<&str> = matching
                 .iter()

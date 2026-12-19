@@ -452,6 +452,58 @@ fn first_sync_failures_count_and_reset() -> R {
     Ok(())
 }
 
+/// #2548: where a folder's paging reached is kept per folder, the oldest
+/// date of the rows it holds for a page is read, and forgetting or deleting
+/// the folder drops the paging.
+#[test]
+fn a_folders_paging_is_kept_until_it_is_forgotten() -> R {
+    let store = Store::open_in_memory()?;
+    let a = store.insert_jmap_account(&account("a@example.org"), "https://jmap.example.org/s")?;
+    let inbox = store.upsert_folder(&folder(a, "Inbox"))?;
+    let work = store.upsert_folder(&folder(a, "Work"))?;
+    assert_eq!(store.jmap_paging(inbox)?, None);
+    let at = |date| NewMessageHeader {
+        internal_date: date,
+        ..header(inbox, false)
+    };
+    store.upsert_jmap_email(&at(300), "e1", "b1", Priority::Normal)?;
+    store.upsert_jmap_email(&at(200), "e2", "b2", Priority::Normal)?;
+    store.upsert_jmap_email(&header(work, false), "e3", "b3", Priority::Normal)?;
+    let ids = |v: &[&str]| v.iter().map(|s| (*s).to_owned()).collect::<Vec<_>>();
+    assert_eq!(
+        store.jmap_oldest_date_of(inbox, &ids(&["e1", "e2"]))?,
+        Some(200)
+    );
+    assert_eq!(
+        store.jmap_oldest_date_of(inbox, &ids(&["e1", "gone"]))?,
+        Some(300)
+    );
+    // e3 is Work's, not Inbox's.
+    assert_eq!(store.jmap_oldest_date_of(inbox, &ids(&["e3"]))?, None);
+    assert_eq!(store.jmap_oldest_date_of(inbox, &[])?, None);
+
+    let paging = JmapPaging {
+        anchor: Some("e2".into()),
+        received_at: Some(200),
+        at_end: false,
+    };
+    store.set_jmap_paging(inbox, &paging)?;
+    assert_eq!(store.jmap_paging(inbox)?, Some(paging));
+    let ended = JmapPaging {
+        at_end: true,
+        ..JmapPaging::default()
+    };
+    store.set_jmap_paging(inbox, &ended)?;
+    store.set_jmap_paging(work, &ended)?;
+    assert_eq!(store.jmap_paging(inbox)?, Some(ended.clone()));
+    store.forget_folder(inbox)?;
+    assert_eq!(store.jmap_paging(inbox)?, None);
+    assert_eq!(store.jmap_paging(work)?, Some(ended));
+    store.delete_folder(work)?;
+    assert_eq!(store.jmap_paging(work)?, None);
+    Ok(())
+}
+
 /// #1912: marking a folder marked already, as a first sync run again does,
 /// keeps its count, which then counts its catch-ups that make no progress.
 #[test]
@@ -517,6 +569,7 @@ fn migration_0050_clears_the_synced_mark_of_jmap_folders_only() -> R {
         db.execute_batch(
             "DROP TRIGGER drafts_upload_leftover;
              DROP TABLE jmap_search_rows;
+             DROP TABLE jmap_paging;
              DROP TABLE draft_upload_leftovers;
              ALTER TABLE drafts DROP COLUMN upload_folder_id;
              ALTER TABLE drafts DROP COLUMN upload_uidvalidity;
