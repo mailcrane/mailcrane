@@ -346,11 +346,12 @@ async fn identities_stored_before_the_cleaning_are_read_again() {
     } = s;
     drop(store);
     // What a build before #2486 left: the server's text as it came, at the server's state, in a
-    // schema at version 68.
+    // schema at version 68, so without 0070's column (#2478) either.
     rusqlite::Connection::open(&path)
         .expect("open")
         .execute_batch(&format!(
             "UPDATE jmap_identities SET name = '{dirty}', text_signature = '-- \nAli\u{200b}ce';
+             ALTER TABLE draft_upload_leftovers DROP COLUMN unread_passes;
              PRAGMA user_version = 68;"
         ))
         .expect("downgrade");

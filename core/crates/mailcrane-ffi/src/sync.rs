@@ -67,6 +67,10 @@ pub enum SyncErrorKind {
     /// The server refused to hand over this message's content (#814). Shown
     /// on that message.
     DownloadRefused,
+    /// The server answered for this message without its content (#2478),
+    /// as a server with a damaged mail file does every time: say the server
+    /// didn't send it, not that it took too long. Shown on that message.
+    NoBody,
     /// The folder's `UIDVALIDITY` changed; sync the folder again. For an
     /// action that failed: its folder was refreshed from the server, so the
     /// change was dropped.
@@ -96,6 +100,7 @@ impl From<events::SyncErrorKind> for SyncErrorKind {
             events::SyncErrorKind::NotFound => Self::NotFound,
             events::SyncErrorKind::MessageGone => Self::MessageGone,
             events::SyncErrorKind::DownloadRefused => Self::DownloadRefused,
+            events::SyncErrorKind::NoBody => Self::NoBody,
             events::SyncErrorKind::FolderReset => Self::FolderReset,
             events::SyncErrorKind::FolderResetUnfinished => Self::FolderResetUnfinished,
             events::SyncErrorKind::Busy => Self::Busy,

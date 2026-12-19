@@ -177,6 +177,9 @@ pub struct DraftUploadLeftover {
     pub message_id_header: String,
     /// As [`DraftUploadFloor::hashes`].
     pub hashes: Vec<[u8; 32]>,
+    /// Upload passes whose copies came back unread (#2478): the
+    /// server answered without the body, or refused it. Starts at 0.
+    pub unread_passes: u32,
 }
 
 /// Recipient entries one per line; CR and LF inside an entry become spaces.
@@ -1114,8 +1117,8 @@ impl Store {
         account: AccountId,
     ) -> Result<Vec<DraftUploadLeftover>, StoreError> {
         let mut stmt = self.conn.prepare(
-            "SELECT id, folder_id, uidvalidity, first_uidnext, message_id_header, hashes \
-             FROM draft_upload_leftovers WHERE account_id = ?1 ORDER BY id",
+            "SELECT id, folder_id, uidvalidity, first_uidnext, message_id_header, hashes, \
+             unread_passes FROM draft_upload_leftovers WHERE account_id = ?1 ORDER BY id",
         )?;
         let mut rows = stmt.query(params![account.0])?;
         let mut out = Vec::new();
@@ -1127,9 +1130,27 @@ impl Store {
                 first_uidnext: narrow(r.get(3)?, "first_uidnext")?,
                 message_id_header: r.get(4)?,
                 hashes: hashes_from(&r.get::<_, Vec<u8>>(5)?),
+                unread_passes: narrow(r.get(6)?, "unread_passes")?,
             });
         }
         Ok(out)
+    }
+
+    /// Entry `id`'s copies came back unread one more pass (#2478): adds one
+    /// to its count, which stops at `u32::MAX`, and returns the new count
+    /// (0 when the entry is gone).
+    pub fn note_draft_upload_leftover_unread(&self, id: i64) -> Result<u32, StoreError> {
+        let count: Option<i64> = self
+            .conn
+            .query_row(
+                "UPDATE draft_upload_leftovers \
+                 SET unread_passes = min(unread_passes + 1, 4294967295) \
+                 WHERE id = ?1 RETURNING unread_passes",
+                params![id],
+                |r| r.get(0),
+            )
+            .optional()?;
+        count.map_or(Ok(0), |c| narrow(c, "unread_passes"))
     }
 
     /// The leftovers of [`Store::draft_upload_leftovers`] entry `id` are gone,

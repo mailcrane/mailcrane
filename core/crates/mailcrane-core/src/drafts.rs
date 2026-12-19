@@ -636,11 +636,12 @@ async fn remove_leftovers(
         // to upload: its upload clears the floor, so the window doesn't stay
         // open (#2205 review). A clean one keeps its own copy (`kept`) and
         // the leftovers go. Message-IDs are unique among drafts.
-        let restored = store
+        let live = store
             .find_draft(&leftover.message_id_header)
             .map_err(store_error)?
-            .filter(|d| d.account_id == account && d.dirty);
-        if let (false, Some(draft)) = (void, &restored) {
+            .filter(|d| d.account_id == account);
+        let restored = live.as_ref().filter(|d| d.dirty);
+        if let (false, Some(draft)) = (void, restored) {
             let own = store
                 .draft_upload_floor(draft.id)
                 .map_err(store_error)?
@@ -676,9 +677,32 @@ async fn remove_leftovers(
                 .map_err(store_error)?;
         } else if !void {
             match remove_copies(session, leftover, &kept).await {
-                Ok(true) => {}
-                // No answer (#1924): tried again next time.
-                Ok(false) => continue,
+                Ok(Removal::Done) => {}
+                // No answer (#1924): tried again next time, with no limit:
+                // the next search may well be answered.
+                Ok(Removal::NoAnswer) => continue,
+                // A copy came back unread (no body, or refused): it may be
+                // ours, so it stays. Tried again next pass, up to
+                // UNREAD_PASSES_MAX such passes (#2478); then the
+                // leftover is forgotten and its copies stay on the server,
+                // never deleted unchecked. The count is in the store, so a
+                // restarted app still reaches the limit. Only for a deleted
+                // draft's: a draft still here would take the copy, once
+                // read, as another client's and keep it as a conflict
+                // (#2478 review), so its leftover stays, tried each pass.
+                Ok(Removal::Unread) if live.is_some() => continue,
+                Ok(Removal::Unread) => {
+                    let passes = store
+                        .note_draft_upload_leftover_unread(leftover.id)
+                        .map_err(store_error)?;
+                    if passes < UNREAD_PASSES_MAX {
+                        continue;
+                    }
+                    tracing::info!(
+                        passes,
+                        "draft leftover: copies unread every pass, left on the server"
+                    );
+                }
                 // Refused for this one: the others are still tried, so one
                 // copy the server won't delete doesn't hold back the rest
                 // (#2205 review). It is tried again next time.
@@ -697,19 +721,20 @@ async fn remove_leftovers(
 }
 
 /// Deletes `leftover`'s copies other than `kept` (only those its tries sent,
-/// so not another client's). False when the server's search had no answer,
-/// or it wouldn't send one of the copies, so it is tried again later.
+/// so not another client's). [`Removal::NoAnswer`] when the server's search
+/// had no answer, [`Removal::Unread`] when it wouldn't send one of the
+/// copies: either way it is tried again later.
 async fn remove_copies(
     session: &mut Session,
     leftover: &DraftUploadLeftover,
     kept: &BTreeSet<u32>,
-) -> Result<bool, ChangeError> {
+) -> Result<Removal, ChangeError> {
     let Some(hits) = session
         .uid_search_live_message_id(&leftover.message_id_header)
         .await?
         .hits()
     else {
-        return Ok(false);
+        return Ok(Removal::NoAnswer);
     };
     let candidates: Vec<u32> = hits
         .into_iter()
@@ -737,9 +762,29 @@ async fn remove_copies(
         }
     }
     // A copy the server wouldn't send may still be one of ours: the
-    // leftover stays for the next pass (#2205 self-review).
-    Ok(!unread)
+    // leftover stays for the next pass (#2205 self-review). Copies read as
+    // ours are deleted above either way.
+    Ok(if unread {
+        Removal::Unread
+    } else {
+        Removal::Done
+    })
 }
+
+/// How [`remove_copies`] ended for a leftover.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Removal {
+    /// Its copies are gone, or known not to be ours: forget it.
+    Done,
+    /// The search for its copies had no answer (#1924).
+    NoAnswer,
+    /// One of its copies came back unread: no body, or refused (#2478).
+    Unread,
+}
+
+/// Upload passes a leftover's copies may come back unread before
+/// it is forgotten and its copies left on the server (#2478).
+const UNREAD_PASSES_MAX: u32 = 5;
 
 /// The headers of a draft copy that [`upload_hash`] reads, in the order it
 /// reads them (#2227): those [`message_bytes`] writes whose value is what

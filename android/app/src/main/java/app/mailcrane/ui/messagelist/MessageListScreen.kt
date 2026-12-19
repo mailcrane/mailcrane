@@ -859,6 +859,7 @@ internal fun errorText(kind: SyncErrorKind): Int =
         SyncErrorKind.MESSAGE_IN_TRASH -> R.string.sync_error_message_in_trash
         SyncErrorKind.MESSAGE_IN_SPAM -> R.string.sync_error_message_in_spam
         SyncErrorKind.DOWNLOAD_REFUSED -> R.string.sync_error_download_refused
+        SyncErrorKind.NO_BODY -> R.string.sync_error_no_body
         SyncErrorKind.FOLDER_RESET, SyncErrorKind.FOLDER_RESET_UNFINISHED -> R.string.sync_error_folder_reset
         SyncErrorKind.BUSY -> R.string.sync_error_busy
     }

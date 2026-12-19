@@ -1,0 +1,11 @@
+-- Schema v69: how many upload passes a draft leftover's copies
+-- came back unread (#2478).
+--
+-- A server can answer a FETCH for a copy without its body for good (a
+-- damaged mail file, `BODY[] NIL` every time), or refuse it. Such a copy
+-- may still be ours, so it is never deleted unchecked; after a few passes
+-- the leftover is forgotten and its copies stay on the server. The count is
+-- kept here, not in memory, so an app the phone restarts still reaches the
+-- limit. Rows made by the trigger and by leave_draft_upload_leftovers start
+-- at 0.
+ALTER TABLE draft_upload_leftovers ADD COLUMN unread_passes INTEGER NOT NULL DEFAULT 0;
