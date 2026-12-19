@@ -74,6 +74,10 @@ pub struct EmailPage {
     pub position: u64,
     /// The mailbox's total, if the server calculated it.
     pub total: Option<u64>,
+    /// The most ids the page could hold: the limit asked for, at most
+    /// [`MAX_PAGE`], or the lower one the server says it used (RFC 8620
+    /// §5.5). A page with fewer reached the end of the list.
+    pub limit: u64,
 }
 
 /// What changed since a state (RFC 8620 §5.2).
@@ -358,16 +362,69 @@ pub async fn query_mailbox(
     position: u64,
     limit: u32,
 ) -> Result<EmailPage, JmapError> {
+    query_mailbox_from(
+        session,
+        auth,
+        config,
+        mailbox_id,
+        Start::Position(position),
+        limit,
+    )
+    .await
+}
+
+/// Where [`query_mailbox_from`]'s page starts.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Start<'a> {
+    /// At this index of the sorted list (RFC 8620 §5.5 `position`).
+    Position(u64),
+    /// Right after this email (§5.5 `anchor` with `anchorOffset` 1), wherever
+    /// the server sorts it now (#2548). One no longer in the mailbox fails
+    /// with the `anchorNotFound` method error.
+    After(&'a str),
+    /// At the newest email received at or before this time, in unix seconds
+    /// (RFC 8621 §4.4.1 `before`, one second later), for going on when the
+    /// anchor left (#2548).
+    AtOrBefore(i64),
+}
+
+/// [`query_mailbox`], from `start`.
+pub async fn query_mailbox_from(
+    session: &Session,
+    auth: &Auth,
+    config: &ClientConfig,
+    mailbox_id: &str,
+    start: Start<'_>,
+    limit: u32,
+) -> Result<EmailPage, JmapError> {
+    let mut args = json!({
+        "accountId": session.mail_account_id,
+        "filter": {"inMailbox": mailbox_id},
+        "sort": [{"property": "receivedAt", "isAscending": false}],
+        "limit": limit.min(MAX_PAGE),
+        "calculateTotal": true,
+    });
+    let position = match start {
+        Start::Position(position) => {
+            args["position"] = json!(position);
+            position
+        }
+        // With an anchor, `position` is ignored (§5.5).
+        Start::After(anchor) => {
+            args["anchor"] = json!(anchor);
+            args["anchorOffset"] = json!(1);
+            0
+        }
+        // One condition with both properties holds both (RFC 8621 §4.4.1).
+        Start::AtOrBefore(secs) => {
+            args["filter"]["before"] = json!(crate::push::utc_date(secs.saturating_add(1)));
+            0
+        }
+    };
+    let asked = u64::from(limit.min(MAX_PAGE));
     let calls = [MethodCall {
         name: "Email/query".into(),
-        args: json!({
-            "accountId": session.mail_account_id,
-            "filter": {"inMailbox": mailbox_id},
-            "sort": [{"property": "receivedAt", "isAscending": false}],
-            "position": position,
-            "limit": limit.min(MAX_PAGE),
-            "calculateTotal": true,
-        }),
+        args,
         id: "q0".into(),
     }];
     let args = take(call(session, auth, config, &calls).await?, "q0")?;
@@ -394,6 +451,10 @@ pub async fn query_mailbox(
             .and_then(Value::as_u64)
             .unwrap_or(position),
         total: args.get("total").and_then(Value::as_u64),
+        limit: args
+            .get("limit")
+            .and_then(Value::as_u64)
+            .map_or(asked, |used| used.min(asked)),
     })
 }
 
