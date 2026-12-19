@@ -10,6 +10,12 @@ A fake sccache and a fake cargo first on PATH, never a real build. The fake scca
 whether this run's job record (written just after the job object is made) already exists. Its probe
 (`rustc -vV`) fails the first MAILCRANE_FAKE_SCCACHE_FAIL times, or hangs with MAILCRANE_FAKE_SCCACHE_HANG.
 The fake cargo logs the wrappers it sees. Exits 1 if any check fails.
+
+Every case that doesn't set MAILCRANE_HEAVY_SCCACHE_PROBE_SECONDS gets 90 s (#2586): each fake sccache call
+is a cold cmd.exe running `find` and `for /f`, which on a machine short of memory (3-4 GB free) can take
+longer than heavy.ps1's real 15 s, so a healthy fake server reads as dead and the job runs uncached. The cases about
+the default or the wait budget (7c, 7c2; a restart costs 3 * probe + 10 s of it) set 15 themselves, the
+hang cases set 1 or 2, and the bad values (0, abc) still reach heavy.ps1 as given.
 #>
 $ErrorActionPreference = 'Stop'
 $here = Split-Path -Parent $MyInvocation.MyCommand.Path
@@ -19,7 +25,7 @@ $failed = $false
 $saved = @{}
 foreach ($n in 'RUSTC_WRAPPER', 'CARGO_BUILD_RUSTC_WRAPPER', 'MAILCRANE_HEAVY_NO_SCCACHE', 'SCCACHE_DIR', 'SCCACHE_CACHE_SIZE', 'DEV_SYNC_SEAT',
     'MAILCRANE_HEAVY_MUTEX', 'MAILCRANE_HEAVY_LOCK_FILE', 'MAILCRANE_HEAVY_WATCH_SECONDS', 'MAILCRANE_HEAVY_REFUSALS_FILE',
-    'MAILCRANE_HEAVY_FREE_MB_FILE', 'MAILCRANE_HEAVY_FREE_DISK_GB', 'SCCACHE_ERROR_LOG', 'SCCACHE_LOG') {
+    'MAILCRANE_HEAVY_FREE_MB_FILE', 'MAILCRANE_HEAVY_FREE_DISK_GB', 'SCCACHE_ERROR_LOG', 'SCCACHE_LOG', 'MAILCRANE_HEAVY_SCCACHE_PROBE_SECONDS') {
     $saved[$n] = [Environment]::GetEnvironmentVariable($n)
 }
 # Its own mutex and lock file, so the tests never wait behind (or block) a real build.
@@ -52,6 +58,11 @@ $env:MAILCRANE_FAKE_SCCACHE_COUNT = $probeCount
 $env:MAILCRANE_FAKE_CARGO_LOG = $cargoLog
 $envLog = Join-Path $dir 'sccache-env.log'
 $env:MAILCRANE_FAKE_SCCACHE_ENVLOG = $envLog
+# The probe timeout each probe ran under, as heavy.ps1's environment gave it (#2586).
+$probeLog = Join-Path $dir 'sccache-probe.log'
+$env:MAILCRANE_FAKE_SCCACHE_PROBELOG = $probeLog
+# The probe timeout a case gets unless it sets one (see the header).
+$longProbe = '90'
 @(
     '@echo off',
     'set job=no',
@@ -60,6 +71,7 @@ $env:MAILCRANE_FAKE_SCCACHE_ENVLOG = $envLog
     'if "%~1"=="--start-server" >> "%MAILCRANE_FAKE_SCCACHE_ENVLOG%" echo ERRLOG=[%SCCACHE_ERROR_LOG%] LOG=[%SCCACHE_LOG%]',
     'if defined MAILCRANE_FAKE_SCCACHE_HANG_STOP if "%~1"=="--stop-server" ping -n 8 127.0.0.1 >nul',
     'if not "%~1"=="rustc" exit /b 0',
+    '>> "%MAILCRANE_FAKE_SCCACHE_PROBELOG%" echo [%MAILCRANE_HEAVY_SCCACHE_PROBE_SECONDS%]',
     'if defined MAILCRANE_FAKE_SCCACHE_HANG ping -n 6 127.0.0.1 >nul',
     '>> "%MAILCRANE_FAKE_SCCACHE_COUNT%" echo x',
     'for /f %%c in (''find /c /v "" ^< "%MAILCRANE_FAKE_SCCACHE_COUNT%"'') do set n=%%c',
@@ -94,13 +106,14 @@ $fakeGradle = Join-Path $dir 'gradlew.bat'
 function Read-Log([string] $Path) { if (Test-Path $Path) { @(Get-Content $Path | ForEach-Object { $_.TrimEnd() }) } else { @() } }
 # One heavy.ps1 run from a clean slate: no logs, no job records, the given environment.
 function Invoke-Case([hashtable] $EnvVars, [string[]] $Command, [switch] $KeepStamp) {
-    Remove-Item -Force $sccacheLog, $probeCount, $cargoLog, $envLog -ErrorAction SilentlyContinue
+    Remove-Item -Force $sccacheLog, $probeCount, $cargoLog, $envLog, $probeLog -ErrorAction SilentlyContinue
     if (-not $KeepStamp) { Remove-Item -Force "$($env:MAILCRANE_HEAVY_LOCK_FILE).sccache-skip" -ErrorAction SilentlyContinue }
     Get-ChildItem -LiteralPath $dir -Filter 'heavy.lock.job-*' | Remove-Item -Force -ErrorAction SilentlyContinue
     foreach ($n in 'RUSTC_WRAPPER', 'CARGO_BUILD_RUSTC_WRAPPER', 'MAILCRANE_HEAVY_NO_SCCACHE', 'SCCACHE_ERROR_LOG', 'SCCACHE_LOG', 'MAILCRANE_FAKE_SCCACHE_FAIL', 'MAILCRANE_FAKE_SCCACHE_FAIL_FROM',
         'MAILCRANE_FAKE_SCCACHE_HANG', 'MAILCRANE_FAKE_SCCACHE_HANG_STOP', 'MAILCRANE_FAKE_CARGO_EXIT', 'MAILCRANE_HEAVY_SCCACHE_PROBE_SECONDS', 'MAILCRANE_HEAVY_MAX_WAIT_SECONDS', 'MAILCRANE_HEAVY_SCCACHE_SKIP_MINUTES') {
         Remove-Item "Env:\$n" -ErrorAction SilentlyContinue
     }
+    if (-not $EnvVars.ContainsKey('MAILCRANE_HEAVY_SCCACHE_PROBE_SECONDS')) { $env:MAILCRANE_HEAVY_SCCACHE_PROBE_SECONDS = $longProbe }
     foreach ($k in $EnvVars.Keys) { Set-Item "Env:\$k" $EnvVars[$k] }
     $env:PATH = "$dir;$savedPath"
     # The fake sccache.bat must win over the fake server's sccache.exe (same folder) when heavy.ps1 looks it up.
@@ -114,7 +127,7 @@ function Invoke-Case([hashtable] $EnvVars, [string[]] $Command, [switch] $KeepSt
     $env:PATHEXT = $savedPathExt
     return [pscustomobject]@{
         Code = $code; Out = $out; Seconds = ((Get-Date) - $started).TotalSeconds
-        Sccache = @(Read-Log $sccacheLog); Cargo = @(Read-Log $cargoLog); Env = @(Read-Log $envLog)
+        Sccache = @(Read-Log $sccacheLog); Cargo = @(Read-Log $cargoLog); Env = @(Read-Log $envLog); Probe = @(Read-Log $probeLog)
     }
 }
 function Format-Case($R) {
@@ -175,6 +188,7 @@ try {
     Check ($r.Code -eq 0 -and ((Get-Calls $r) -join ' / ') -eq '--start-server / rustc -vV') 'healthy server: --start-server, then one probe, nothing else' (Format-Case $r)
     Check ($r.Cargo.Count -eq 1 -and $r.Cargo[0] -eq $withWrapper -and $r.Out -notmatch 'sccache') 'healthy server: cargo sees RUSTC_WRAPPER=sccache, and no sccache line' (Format-Case $r)
     Check (Test-BeforeJob $r) 'healthy server: every sccache call comes before the job object' (Format-Case $r)
+    Check (($r.Probe -join ' ') -eq "[$longProbe]") "a case that sets no probe timeout probes under the test's long one ($longProbe s; got $($r.Probe -join ' '))" (Format-Case $r)
 
     # 5. The probe fails once, then passes: one restart, and the job keeps the wrapper.
     $r = Invoke-Case @{ RUSTC_WRAPPER = 'sccache'; MAILCRANE_FAKE_SCCACHE_FAIL = '1' } @($fakeCargo, 'clippy')
@@ -217,12 +231,15 @@ try {
     Check ($r.Code -eq 0 -and ((Get-Calls $r) -join ' / ') -eq '--start-server / rustc -vV / --stop-server / --start-server / rustc -vV' -and $r.Cargo[0] -eq $withWrapper) 'a slot holder that doesn''t use sccache: the server is restarted, the job keeps the wrapper' (Format-Case $r)
 
     # 7c. Too little of the wait budget left for a restart: none, the job runs uncached.
-    $r = Invoke-Case @{ RUSTC_WRAPPER = 'sccache'; MAILCRANE_FAKE_SCCACHE_FAIL = '1'; MAILCRANE_HEAVY_MAX_WAIT_SECONDS = '20' } @($fakeCargo, 'build')
+    $r = Invoke-Case @{ RUSTC_WRAPPER = 'sccache'; MAILCRANE_FAKE_SCCACHE_FAIL = '1'; MAILCRANE_HEAVY_MAX_WAIT_SECONDS = '20'; MAILCRANE_HEAVY_SCCACHE_PROBE_SECONDS = '15' } @($fakeCargo, 'build')
     Check ($r.Code -eq 0 -and ((Get-Calls $r) -join ' / ') -eq '--start-server / rustc -vV' -and $r.Cargo[0] -eq $noWrapper -and $r.Out -match 'too little of the wait budget is left') 'little budget left: no restart, the job runs without the wrapper' (Format-Case $r)
+    Check (($r.Probe -join ' ') -eq '[15]') "little budget left: the probe ran under heavy.ps1's real 15 s (got $($r.Probe -join ' '))" (Format-Case $r)
 
-    # 7c2. Pre-push's budget (prepush-clippy: 120 s) with the default probe timeout: the restart happens.
-    $r = Invoke-Case @{ RUSTC_WRAPPER = 'sccache'; MAILCRANE_FAKE_SCCACHE_FAIL = '1'; MAILCRANE_HEAVY_MAX_WAIT_SECONDS = '120' } @($fakeCargo, 'clippy')
+    # 7c2. Pre-push's budget (prepush-clippy: 120 s) with the default probe timeout (15 s, set here: the test's
+    # long one would make a restart cost more than 120 s): the restart happens.
+    $r = Invoke-Case @{ RUSTC_WRAPPER = 'sccache'; MAILCRANE_FAKE_SCCACHE_FAIL = '1'; MAILCRANE_HEAVY_MAX_WAIT_SECONDS = '120'; MAILCRANE_HEAVY_SCCACHE_PROBE_SECONDS = '15' } @($fakeCargo, 'clippy')
     Check ($r.Code -eq 0 -and ((Get-Calls $r) -join ' / ') -eq '--start-server / rustc -vV / --stop-server / --start-server / rustc -vV' -and $r.Cargo[0] -eq $withWrapper -and $r.Out -match 'answers after the restart') 'pre-push budget (120 s), default probe timeout: the server is restarted' (Format-Case $r)
+    Check (($r.Probe -join ' ') -eq '[15] [15]') "pre-push budget: both probes ran under 15 s (got $($r.Probe -join ' '))" (Format-Case $r)
 
     # 7c3. Another run is restarting the server: this one waits, probes again, and doesn't restart it too.
     $null = Start-RestartHolder 120 $probeCount
@@ -294,9 +311,10 @@ try {
     $r = Invoke-Case @{ RUSTC_WRAPPER = 'sccache'; MAILCRANE_HEAVY_SCCACHE_SKIP_MINUTES = '0' } @($fakeCargo, 'build') -KeepStamp
     Check ($r.Sccache.Count -eq 0 -and $r.Cargo[0] -eq $noWrapper) 'MAILCRANE_HEAVY_SCCACHE_SKIP_MINUTES=0 is ignored: the default 10 minutes apply' (Format-Case $r)
 
-    # 7d. A probe timeout that isn't a number above 0 falls back to 30 s (0 would fail every probe).
+    # 7d. A probe timeout that isn't a number above 0 falls back to heavy.ps1's 15 s (0 would fail every probe).
     $r = Invoke-Case @{ RUSTC_WRAPPER = 'sccache'; MAILCRANE_HEAVY_SCCACHE_PROBE_SECONDS = '0' } @($fakeCargo, 'build')
     Check ($r.Code -eq 0 -and ((Get-Calls $r) -join ' / ') -eq '--start-server / rustc -vV' -and $r.Cargo[0] -eq $withWrapper) 'MAILCRANE_HEAVY_SCCACHE_PROBE_SECONDS=0 is ignored' (Format-Case $r)
+    Check (($r.Probe -join ' ') -eq '[0]') "MAILCRANE_HEAVY_SCCACHE_PROBE_SECONDS=0 reaches heavy.ps1 as given, not the test's long one (got $($r.Probe -join ' '))" (Format-Case $r)
     $r = Invoke-Case @{ RUSTC_WRAPPER = 'sccache'; MAILCRANE_HEAVY_SCCACHE_PROBE_SECONDS = 'abc' } @($fakeCargo, 'build')
     Check ($r.Code -eq 0 -and $r.Cargo[0] -eq $withWrapper) 'MAILCRANE_HEAVY_SCCACHE_PROBE_SECONDS=abc is ignored' (Format-Case $r)
 
@@ -403,7 +421,7 @@ try {
     $env:PATHEXT = $savedPathExt
     if ($fakeServer -and -not $fakeServer.HasExited) { $fakeServer.Kill() }
     foreach ($n in 'MAILCRANE_FAKE_SCCACHE_FAIL', 'MAILCRANE_FAKE_SCCACHE_FAIL_FROM', 'MAILCRANE_FAKE_SCCACHE_HANG', 'MAILCRANE_FAKE_SCCACHE_HANG_STOP', 'MAILCRANE_FAKE_CARGO_EXIT', 'MAILCRANE_HEAVY_SCCACHE_PROBE_SECONDS', 'MAILCRANE_HEAVY_MAX_WAIT_SECONDS', 'MAILCRANE_HEAVY_SCCACHE_SKIP_MINUTES',
-        'MAILCRANE_FAKE_SCCACHE_LOG', 'MAILCRANE_FAKE_SCCACHE_COUNT', 'MAILCRANE_FAKE_CARGO_LOG', 'MAILCRANE_FAKE_SCCACHE_ENVLOG') {
+        'MAILCRANE_FAKE_SCCACHE_LOG', 'MAILCRANE_FAKE_SCCACHE_COUNT', 'MAILCRANE_FAKE_CARGO_LOG', 'MAILCRANE_FAKE_SCCACHE_ENVLOG', 'MAILCRANE_FAKE_SCCACHE_PROBELOG') {
         Remove-Item "Env:\$n" -ErrorAction SilentlyContinue
     }
     foreach ($n in $saved.Keys) {
