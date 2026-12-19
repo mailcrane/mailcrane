@@ -274,15 +274,16 @@ pub fn wake_due(
         .collect())
 }
 
-/// The sender as a notice shows it: an address (one word with an `@`, as
-/// the store keeps one and [`notice_sender`] returns one) shows each
-/// character no address can hold as U+FFFD
-/// ([`mailcrane_mime::address_chars`], #2561 self-review), so the app's
-/// line cleaning, which drops them from a name, can't show
-/// `ceo@compa<ESC>ny.example.com` as the clean `ceo@company.example.com`.
-/// A name is left as it is.
+/// The sender as a notice shows it: one with an `@` shows each character
+/// no address can hold as U+FFFD ([`mailcrane_mime::address_chars`], #2561
+/// self-review), so the app's line cleaning, which drops them from a name,
+/// can't show `ceo@compa<ESC>ny.example.com` as the clean
+/// `ceo@company.example.com`. That covers an address with a quoted local
+/// part holding a space (`"ceo office"@…`) too, and a name that reads as
+/// an address, where a hidden character is as misleading. A name without
+/// an `@` is left as it is.
 fn shown_sender(sender: String) -> String {
-    if sender.contains('@') && !sender.contains(' ') {
+    if sender.contains('@') {
         mailcrane_mime::address_chars(&sender)
     } else {
         sender
@@ -318,10 +319,13 @@ fn notice_sender(store: &Store, kept: String, message: Option<MessageId>) -> Str
     // without them. Checking the kept text itself, not the row's name,
     // keeps a name with other blanks around it (SQL TRIM removes spaces
     // only) from slipping past.
-    let addr = mailcrane_mime::strip_bidi(addr);
-    let look_alike = |text: &str| crate::phishing::display_name_warning(text, &addr).is_some();
+    // The address as stored is what the notice names: [`shown_sender`]
+    // shows its bidi controls as U+FFFD, where the stripped one would show
+    // a clean look-alike (#2561 self-review).
+    let bare = mailcrane_mime::strip_bidi(addr);
+    let look_alike = |text: &str| crate::phishing::display_name_warning(text, &bare).is_some();
     if look_alike(&kept) || look_alike(&mailcrane_mime::strip_bidi(&kept)) {
-        return addr.into_owned();
+        return addr.to_owned();
     }
     kept
 }
@@ -336,4 +340,30 @@ pub fn ack_woken(store: &Store, notice_ids: &[i64]) -> Result<(), StoreError> {
 /// The account's snoozes (`None`: every account's), soonest first.
 pub fn list_snoozed(store: &Store, account: Option<AccountId>) -> Result<Vec<Snooze>, StoreError> {
     store.list_snoozes(account)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::shown_sender;
+
+    /// #2561 self-review: every sender with an `@` shows its hidden
+    /// characters, an address with a quoted local part holding a space
+    /// included; a name without one is left as it is.
+    #[test]
+    fn a_sender_with_an_at_sign_shows_its_hidden_characters() {
+        for (sender, shown) in [
+            (
+                "ceo@compa\u{200b}ny.example.com",
+                "ceo@compa\u{FFFD}ny.example.com",
+            ),
+            (
+                "\"ceo office\"@compa\u{1b}ny.example.com",
+                "\"ceo office\"@compa\u{FFFD}ny.example.com",
+            ),
+            ("x@atta\u{200e}cker.example", "x@atta\u{FFFD}cker.example"),
+            ("Ann\u{200e} Lee", "Ann\u{200e} Lee"),
+        ] {
+            assert_eq!(shown_sender(sender.to_owned()), shown, "{sender:?}");
+        }
+    }
 }

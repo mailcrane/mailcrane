@@ -2006,6 +2006,47 @@ async fn a_woken_senders_address_shows_its_hidden_characters() {
     );
 }
 
+/// #2561 self-review: a snooze kept before the store kept the address for
+/// a look-alike name still holds the name; the wake names the address from
+/// the message's row, with its bidi mark shown as U+FFFD, not stripped to
+/// the clean `x@attacker.example`.
+#[tokio::test]
+async fn an_older_look_alike_snooze_shows_its_addresss_bidi_mark() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let path = dir.path().join("m.db");
+    let look_alike = b"From: \"security@yourbank.example\" <x@attacker.example>\r\n\
+        To: alice@example.org\r\nSubject: Verify\r\nMessage-ID: <verify@x>\r\n\r\nHello\r\n"
+        .to_vec();
+    let imap = FakeImap::builder()
+        .user(USER, PASSWORD)
+        .folder("INBOX", vec![look_alike])
+        .start()
+        .await
+        .expect("imap");
+    let store = Store::open(&path).expect("store");
+    let account = setup(&imap, &store).await;
+    let inbox = folder(&store, account, "INBOX");
+    snooze(&store, &visible(&store, inbox), WAKE, &Quiet).expect("snooze");
+    assert_eq!(run_sync(&imap, &store, account, NOW).await.snoozed, 1);
+    sync_all(&imap, &store, account).await;
+    // What an older build kept: the name. The row's address holds a
+    // left-to-right mark.
+    let conn = rusqlite::Connection::open(&path).expect("open");
+    conn.execute_batch(
+        "UPDATE snoozes SET sender = 'security@yourbank.example';
+         UPDATE messages SET from_addr = 'x@atta\u{200e}cker.example'
+             WHERE from_addr = 'x@attacker.example';",
+    )
+    .expect("older snooze");
+    drop(conn);
+
+    let woken = wake_due(&store, WAKE, &Quiet).expect("wake");
+    assert_eq!(
+        woken.iter().map(|w| w.from.as_str()).collect::<Vec<_>>(),
+        ["x@atta\u{FFFD}cker.example"]
+    );
+}
+
 /// #1417 review: the sync of the first folder a wake landed in fails with
 /// an error that may pass but isn't a dropped connection (the server
 /// refuses the header fetch): the syncs after it aren't tried either. On
