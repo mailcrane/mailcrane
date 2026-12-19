@@ -2006,12 +2006,10 @@ async fn a_woken_senders_address_shows_its_hidden_characters() {
     );
 }
 
-/// #2561 self-review: a snooze kept before the store kept the address for
-/// a look-alike name still holds the name; the wake names the address from
-/// the message's row, with its bidi mark shown as U+FFFD, not stripped to
-/// the clean `x@attacker.example`.
-#[tokio::test]
-async fn an_older_look_alike_snooze_shows_its_addresss_bidi_mark() {
+/// What a snooze kept before the store kept the address wakes as: the kept
+/// name is `security@yourbank.example` and the message's row says it came
+/// from `addr` (#2561 self-review, #2584).
+async fn an_older_snooze_of_a_look_alike_from(addr: &str) -> Vec<String> {
     let dir = tempfile::tempdir().expect("tempdir");
     let path = dir.path().join("m.db");
     let look_alike = b"From: \"security@yourbank.example\" <x@attacker.example>\r\n\
@@ -2029,21 +2027,52 @@ async fn an_older_look_alike_snooze_shows_its_addresss_bidi_mark() {
     snooze(&store, &visible(&store, inbox), WAKE, &Quiet).expect("snooze");
     assert_eq!(run_sync(&imap, &store, account, NOW).await.snoozed, 1);
     sync_all(&imap, &store, account).await;
-    // What an older build kept: the name. The row's address holds a
-    // left-to-right mark.
+    // What an older build kept: the name. The row's address is `addr`.
     let conn = rusqlite::Connection::open(&path).expect("open");
-    conn.execute_batch(
-        "UPDATE snoozes SET sender = 'security@yourbank.example';
-         UPDATE messages SET from_addr = 'x@atta\u{200e}cker.example'
-             WHERE from_addr = 'x@attacker.example';",
+    conn.execute_batch("UPDATE snoozes SET sender = 'security@yourbank.example';")
+        .expect("older snooze");
+    conn.execute(
+        "UPDATE messages SET from_addr = ?1 WHERE from_addr = 'x@attacker.example'",
+        [addr],
     )
-    .expect("older snooze");
+    .expect("row address");
     drop(conn);
 
     let woken = wake_due(&store, WAKE, &Quiet).expect("wake");
+    woken.into_iter().map(|w| w.from).collect()
+}
+
+/// #2561 self-review: the wake names the address from the message's row,
+/// with its bidi mark shown as U+FFFD, not stripped to the clean
+/// `x@attacker.example`.
+#[tokio::test]
+async fn an_older_look_alike_snooze_shows_its_addresss_bidi_mark() {
     assert_eq!(
-        woken.iter().map(|w| w.from.as_str()).collect::<Vec<_>>(),
+        an_older_snooze_of_a_look_alike_from("x@atta\u{200e}cker.example").await,
         ["x@atta\u{FFFD}cker.example"]
+    );
+}
+
+/// #2584: a mark or a zero-width character inside the claimed domain makes
+/// the address another organisation's, as the apps' rows check it, so the
+/// wake names the marked address, never the look-alike name.
+#[tokio::test]
+async fn an_older_snooze_from_a_marked_copy_of_the_claimed_domain_names_the_address() {
+    for (addr, shown) in [
+        ("x@your\u{200e}bank.example", "x@your\u{FFFD}bank.example"),
+        ("x@your\u{200b}bank.example", "x@your\u{FFFD}bank.example"),
+    ] {
+        assert_eq!(
+            an_older_snooze_of_a_look_alike_from(addr).await,
+            [shown],
+            "{addr:?}"
+        );
+    }
+    // The claimed domain itself, unmarked: the same organisation, so the
+    // kept name stays.
+    assert_eq!(
+        an_older_snooze_of_a_look_alike_from("x@yourbank.example").await,
+        ["security@yourbank.example"]
     );
 }
 

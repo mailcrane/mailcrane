@@ -314,16 +314,18 @@ fn notice_sender(store: &Store, kept: String, message: Option<MessageId>) -> Str
     let Some(addr) = header.details.from_addr.as_deref() else {
         return kept;
     };
-    // As the apps' rows check it (`mailcrane-ffi`'s `sender.rs`): the kept
-    // text as stored and with bidi controls removed, against the address
-    // without them. Checking the kept text itself, not the row's name,
-    // keeps a name with other blanks around it (SQL TRIM removes spaces
-    // only) from slipping past.
+    // As the apps' rows check it (`mailcrane-ffi`'s `sender.rs`, #2584):
+    // the kept text as stored and with bidi controls removed, against the
+    // whole address with each hidden character a U+FFFD, so a mark or a
+    // zero-width character in its domain makes it another organisation's
+    // there too. Checking the kept text itself, not the row's name, keeps a
+    // name with other blanks around it (SQL TRIM removes spaces only) from
+    // slipping past.
     // The address as stored is what the notice names: [`shown_sender`]
-    // shows its bidi controls as U+FFFD, where the stripped one would show
-    // a clean look-alike (#2561 self-review).
-    let bare = mailcrane_mime::strip_bidi(addr);
-    let look_alike = |text: &str| crate::phishing::display_name_warning(text, &bare).is_some();
+    // shows its hidden characters as U+FFFD, where a stripped one would
+    // show a clean look-alike (#2561 self-review).
+    let marked = mailcrane_mime::address_chars(addr);
+    let look_alike = |text: &str| crate::phishing::display_name_warning(text, &marked).is_some();
     if look_alike(&kept) || look_alike(&mailcrane_mime::strip_bidi(&kept)) {
         return addr.to_owned();
     }
