@@ -1319,6 +1319,8 @@ fn filter_keeps(e: &Stored, filter: &Value) -> bool {
             "to" => contains(&header(&e.raw, "To"), wanted),
             "cc" => contains(&header(&e.raw, "Cc"), wanted),
             "subject" => contains(&e.subject, wanted),
+            // RFC 3339 in UTC compares as text.
+            "before" => e.received_at.as_str() < wanted,
             "hasKeyword" => e.keywords.contains(wanted),
             "notKeyword" => !e.keywords.contains(wanted),
             // No email here has an attachment (`hasAttachment` is served false).

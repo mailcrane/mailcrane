@@ -1665,7 +1665,7 @@ impl<'a> JmapSyncer<'a> {
         // folder marked synced may have loaded older mail since, by row count,
         // and keeps paging that way.
         if !was_synced && self.store.jmap_paging(folder)?.is_none() {
-            self.paged_to(folder, None, &page.ids, limit)?;
+            self.paged_to(folder, None, &page)?;
         }
         // Loaded now, so its orphan colour hides wait for its syncs (#1261). Best effort.
         if !was_synced {
@@ -1812,15 +1812,29 @@ impl<'a> JmapSyncer<'a> {
             )
             .await
             {
-                // It left the folder: by row count instead.
+                // It left the folder: on from the paging's date below.
                 Err(JmapError::Method(kind)) if kind == "anchorNotFound" => None,
                 page => Some(page?),
             },
             None => None,
         };
-        let page = match anchored {
-            Some(page) => page,
-            None => {
+        let page = match (anchored, paging.as_ref().and_then(|p| p.received_at)) {
+            (Some(page), _) => page,
+            // From the oldest date the paging reached, that date included:
+            // rows held already come again, but no row moved in above it can
+            // push the page past mail never loaded, as a row count would.
+            (None, Some(reached)) => {
+                mailcrane_jmap::query_mailbox_from(
+                    &self.session,
+                    &self.auth,
+                    &self.config,
+                    &mailbox,
+                    mailcrane_jmap::Start::AtOrBefore(reached),
+                    limit,
+                )
+                .await?
+            }
+            (None, None) => {
                 // Rows a server search stored lie outside this paging: counted, they
                 // would push the position past mail never loaded (#1572 review).
                 let position = self
@@ -1840,22 +1854,23 @@ impl<'a> JmapSyncer<'a> {
         };
         // What it leaves out stays out: the paging goes on past it (#1912 spec).
         self.store_into(folder, &mailbox, &page.ids, true).await?;
-        self.paged_to(folder, paging, &page.ids, limit)?;
+        self.paged_to(folder, paging, &page)?;
         Ok(page.ids.len())
     }
 
-    /// Notes that `folder`'s own paging reached the end of `ids`, a page of
-    /// at most `limit` (#2548): the last one is where the next page starts,
-    /// and the oldest `receivedAt` of those it holds lowers the paging's,
-    /// which rows leaving never raise. A page that came back short reached
-    /// the end. `paging` is where it was; with none (a folder whose first
-    /// sync ran before schema v71), the oldest row it pages already is.
+    /// Notes that `folder`'s own paging reached the end of `page` (#2548):
+    /// the last email of it the folder holds is where the next page starts
+    /// (one that moved out before it was fetched would fail as an anchor),
+    /// and the oldest `receivedAt` of those lowers the paging's, which rows
+    /// leaving never raise. Whether it reached the end of the folder is the
+    /// page's to say, so a later full page clears it. `paging` is where it
+    /// was; with none (a folder whose first sync ran before schema v71), the
+    /// oldest row it pages already is.
     fn paged_to(
         &self,
         folder: FolderId,
         paging: Option<JmapPaging>,
-        ids: &[String],
-        limit: u32,
+        page: &mailcrane_jmap::EmailPage,
     ) -> Result<(), SyncError> {
         let mut paging = match paging {
             Some(paging) => paging,
@@ -1864,15 +1879,18 @@ impl<'a> JmapSyncer<'a> {
                 ..JmapPaging::default()
             },
         };
-        if let Some(last) = ids.last() {
+        let held = self.store.jmap_ids_in_folder(folder, &page.ids)?;
+        if let Some(last) = page.ids.iter().rev().find(|id| held.contains(*id)) {
             paging.anchor = Some(last.clone());
         }
-        if let Some(date) = self.store.jmap_oldest_date_of(folder, ids)? {
+        if let Some(date) = self.store.jmap_oldest_date_of(folder, &page.ids)? {
             paging.received_at = Some(paging.received_at.map_or(date, |d| d.min(date)));
         }
-        if ids.len() < usize::try_from(limit).unwrap_or(usize::MAX) {
-            paging.at_end = true;
-        }
+        let count = u64::try_from(page.ids.len()).unwrap_or(u64::MAX);
+        paging.at_end = match page.total {
+            Some(total) => page.position.saturating_add(count) >= total,
+            None => count < page.limit,
+        };
         Ok(self.store.set_jmap_paging(folder, &paging)?)
     }
 

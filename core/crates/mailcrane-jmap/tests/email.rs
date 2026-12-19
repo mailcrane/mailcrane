@@ -67,6 +67,22 @@ async fn a_mailbox_pages_on_from_an_anchor() {
             .map(|p| p.ids),
         Err(JmapError::Method("anchorNotFound".into()))
     );
+    // m3's own second is included: 2026-11-22T08:00:00Z.
+    let from_m3 = query_mailbox_from(
+        &session,
+        &auth,
+        &cfg,
+        "mb-inbox",
+        Start::AtOrBefore(1795334400),
+        5,
+    )
+    .await
+    .expect("query");
+    assert_eq!(from_m3.ids, ["m3", "m1"]);
+    assert_eq!(
+        (from_m3.position, from_m3.total, from_m3.limit),
+        (0, Some(2), 5)
+    );
 }
 
 #[tokio::test]
