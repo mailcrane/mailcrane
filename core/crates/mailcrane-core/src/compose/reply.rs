@@ -405,11 +405,16 @@ pub(crate) fn format_entry(a: &Address) -> String {
 }
 
 /// [`format_entry`] for the user's own entries, a draft's recipients and an
-/// identity's: the name goes through [`mailcrane_mime::own_line_chars`], so
-/// it stays one line but keeps the bidi marks and isolates the user typed
-/// (#2549), and the next save uploads the same name.
+/// identity's: the name goes through [`mailcrane_mime::own_line_chars`] and
+/// then the rule for a name in an address (#1775,
+/// [`mailcrane_mime::strip_name_reordering`]). It stays one line and keeps
+/// RLM and ALM in a right-to-left name, but loses any embedding or isolate,
+/// as the identity's own From name does: one left open would reorder the
+/// `<email>` after it, and a server copy can come from any client.
 pub(crate) fn format_own_entry(a: &Address) -> String {
-    entry(a, mailcrane_mime::own_line_chars)
+    entry(a, |n| {
+        mailcrane_mime::strip_name_reordering(&mailcrane_mime::own_line_chars(n)).into_owned()
+    })
 }
 
 fn entry(a: &Address, line: fn(&str) -> String) -> String {

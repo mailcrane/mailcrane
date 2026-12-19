@@ -368,6 +368,16 @@ mod tests {
             email: "j@example.org".into(),
         }];
         assert_eq!(identity_entries(&bcc), vec!["\"Doe, J\" <j@example.org>"]);
+        // #2556 self-review: an embedding left open in a name from the
+        // server can't reorder the address after it (#1775).
+        let bcc = [mailcrane_store::IdentityAddress {
+            name: Some("\u{202B}Audit\u{2028}Desk".into()),
+            email: "audit@example.org".into(),
+        }];
+        assert_eq!(
+            identity_entries(&bcc),
+            vec!["Audit Desk <audit@example.org>"]
+        );
     }
 
     /// Whether `s` holds a control character (Unicode general category Cc)
