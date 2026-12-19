@@ -47,12 +47,19 @@ function Format-Runs($Runs, [string] $Log) {
 function Set-Free([int] $MB) { Set-FreeMB $freeFile $MB }
 
 # #2576: rewriting the free file while heavy.ps1's Get-FreeMB reads it never fails the write, and the reader sees a
-# written value every time (never 0, never an error). The reader is a second runspace running Get-FreeMB as
-# heavy.ps1 defines it (taken from the script's own text, so a change there is what is tested).
-$ast = [Management.Automation.Language.Parser]::ParseFile($heavy, [ref]$null, [ref]$null)
-$getFree = $ast.Find({ param($n) $n -is [Management.Automation.Language.FunctionDefinitionAst] -and $n.Name -eq 'Get-FreeMB' }, $true)
-Check ([bool]$getFree) 'heavy.ps1 defines Get-FreeMB'
-if ($getFree) {
+# written value every time (never 0, never an unknown, which is also what a failed read gives: no earlier reading
+# stands in). The reader is a second runspace running Get-FreeMB and Read-HeavyFreeFile as the scripts define them
+# (taken from their own text, so a change there is what is tested). The writes start only once the reader has read, and
+# the check needs reads taken while they ran.
+function Get-FunctionText([string] $Path, [string] $Name) {
+    $a = [Management.Automation.Language.Parser]::ParseFile($Path, [ref]$null, [ref]$null)
+    $f = $a.Find({ param($n) $n -is [Management.Automation.Language.FunctionDefinitionAst] -and $n.Name -eq $Name }, $true)
+    if ($f) { $f.Extent.Text } else { $null }
+}
+$getFree = Get-FunctionText $heavy 'Get-FreeMB'
+$readFile = Get-FunctionText (Join-Path $here 'heavy-log.ps1') 'Read-HeavyFreeFile'
+Check ([bool]$getFree -and [bool]$readFile) 'heavy.ps1 defines Get-FreeMB and heavy-log.ps1 defines Read-HeavyFreeFile'
+if ($getFree -and $readFile) {
     Set-Free 4000
     $state = [hashtable]::Synchronized(@{ Stop = $false; Reads = 0; Bad = @() })
     $rs = [runspacefactory]::CreateRunspace(); $rs.Open()
@@ -62,20 +69,27 @@ if ($getFree) {
         . ([scriptblock]::Create($Def))
         while (-not $State.Stop) {
             $v = Get-FreeMB
-            $State.Reads++; Start-Sleep -Milliseconds 1
+            $State.Reads++
             if ($v -ne 4000 -and $v -ne 7000) { $State.Bad += "$v" }
+            Start-Sleep -Milliseconds 1
         }
-    }).AddArgument($state).AddArgument($getFree.Extent.Text)
+    }).AddArgument($state).AddArgument("$readFile`n$getFree")
     $async = $ps.BeginInvoke()
+    $clock = [Diagnostics.Stopwatch]::StartNew()
+    while ($state.Reads -lt 1 -and $clock.Elapsed.TotalSeconds -lt 20) { Start-Sleep -Milliseconds 5 }
+    $readsBefore = $state.Reads
     $writeErrors = @()
     for ($i = 0; $i -lt 200; $i++) {
         try { Set-Free $(if ($i % 2) { 4000 } else { 7000 }) } catch { $writeErrors += $_.Exception.Message }
+        Start-Sleep -Milliseconds 2
     }
+    $readsDuring = $state.Reads - $readsBefore
     $state.Stop = $true
     $null = $ps.EndInvoke($async)
     $ps.Dispose(); $rs.Dispose()
     Check ($writeErrors.Count -eq 0) '200 rewrites of the free file while Get-FreeMB reads it: no write throws' ($writeErrors | Select-Object -First 3 | Out-String)
-    Check ($state.Bad.Count -eq 0 -and $state.Reads -gt 0) "every read in the meantime was a written value ($($state.Reads) reads; bad: $((@($state.Bad) | Select-Object -First 5) -join ','))"
+    Check ($readsBefore -gt 0 -and $readsDuring -ge 10) "the reader read before the writes and during them ($readsBefore before, $readsDuring during)"
+    Check ($state.Bad.Count -eq 0) "every read in the meantime was a written value (bad: $((@($state.Bad) | Select-Object -First 5) -join ','))"
 }
 
 # A step that logs its start and end (name, log and length come from T_NAME, T_LOG, T_MS), and fake cargos

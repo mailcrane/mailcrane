@@ -873,34 +873,10 @@ if (-not $isSweep -and $isStress) {
 # MAILCRANE_HEAVY_FREE_MB_FILE at a file holding a number instead.
 # A reading of 0, or none, is unknown ($null), wherever it comes from (#1636): a perf counter can read 0
 # while it starts up, and a file being rewritten can read empty. Unknown is never taken as "none free".
-# The file, when a test supplies one, is read twice at most: a read that fails (the file is missing or locked for a
-# moment while a test swaps it) or gives an empty text (mid-write) is tried once more after 100 ms, and if that fails
-# too the last good reading of this run from the same file stands in; unknown only when there was none (#2576). A
-# number that is 0 or less is a reading, and unknown at once: a test writes 0 to say so.
-$script:LastFileFreeMB = $null
-$script:LastFileFreePath = $null
+# The file, when a test supplies one, is read by Read-HeavyFreeFile (heavy-log.ps1): shared, retried, and unknown
+# ($null) when it can't be read: never a number from an earlier read (#2576).
 function Get-FreeMB {
-    if ($env:MAILCRANE_HEAVY_FREE_MB_FILE) {
-        $path = $env:MAILCRANE_HEAVY_FREE_MB_FILE
-        if ($script:LastFileFreePath -ne $path) { $script:LastFileFreeMB = $null; $script:LastFileFreePath = $path }
-        for ($try = 1; $try -le 2; $try++) {
-            $text = ''
-            # Opened to share reads, writes and deletes, so a test's atomic swap of the file (Set-FreeMB) is never held
-            # up by this read.
-            try {
-                $fs = [IO.File]::Open($path, 'Open', 'Read', 'ReadWrite, Delete')
-                try { $text = "$([IO.StreamReader]::new($fs).ReadToEnd())".Trim() } finally { $fs.Dispose() }
-            } catch {}
-            if ($text) {
-                $mb = 0
-                try { $mb = [int]$text } catch {}
-                if ($mb -gt 0) { $script:LastFileFreeMB = $mb; return $mb }
-                return $null
-            }
-            if ($try -eq 1) { Start-Sleep -Milliseconds 100 }
-        }
-        return $script:LastFileFreeMB
-    }
+    if ($env:MAILCRANE_HEAVY_FREE_MB_FILE) { return (Read-HeavyFreeFile) }
     # The perf counter, 3 tries 500 ms apart (a 0 is retried: it can read 0 while it starts up). The
     # OS's strict free memory understates what is usable (#763), so it stands in only when no try gave
     # a reading: a perf class that can't be read, or one stuck at 0 (broken counters), never waits the

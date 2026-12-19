@@ -138,15 +138,35 @@ function Test-HeavyKillExit($ExitCode) {
     return ($n -lt 0 -or $n -eq 137 -or $n -eq 143)
 }
 
+# The fake free-memory file a test points MAILCRANE_HEAVY_FREE_MB_FILE at, read by every reader of it (Get-FreeMB in
+# heavy.ps1, Read-HeavyFreeMB and the sampler here): opened to share reads, writes and deletes, so a test's atomic swap
+# (Set-FreeMB in heavy-test-free.ps1) is never held up, and tried 5 times 50 ms apart because the swap leaves the file
+# missing for an instant. A number that is 0 or less, or none after the tries, is unknown ($null): no earlier reading
+# stands in for it (#2576).
+function Read-HeavyFreeFile {
+    for ($try = 1; $try -le 5; $try++) {
+        $text = ''
+        try {
+            $fs = [IO.File]::Open($env:MAILCRANE_HEAVY_FREE_MB_FILE, 'Open', 'Read', 'ReadWrite, Delete')
+            try { $text = "$([IO.StreamReader]::new($fs).ReadToEnd())".Trim() } finally { $fs.Dispose() }
+        } catch {}
+        if ($text) {
+            $mb = 0
+            try { $mb = [int]$text } catch {}
+            if ($mb -gt 0) { return $mb }
+            return $null
+        }
+        if ($try -lt 5) { Start-Sleep -Milliseconds 50 }
+    }
+    return $null
+}
+
 # Available memory in MB now, or $null when unknown (a 0 is unknown too, #1636). Read as the gate's Get-FreeMB does:
 # the perf counter, 3 tries 500 ms apart (a 0 is retried), then the OS's free memory when no try gave a reading, so
 # under memory pressure, when WMI is slow, the end reading is still there (review, #1589).
 function Read-HeavyFreeMB {
     if ($env:MAILCRANE_HEAVY_FREE_MB_FILE) {
-        $mb = 0
-        try { $mb = [int](Get-Content -Raw $env:MAILCRANE_HEAVY_FREE_MB_FILE).Trim() } catch {}
-        if ($mb -gt 0) { return $mb }
-        return $null
+        return (Read-HeavyFreeFile)
     }
     for ($try = 1; $try -le 3; $try++) {
         try {
@@ -286,11 +306,12 @@ function Get-HeavyTreeJavaMB {
 # What the sampler runs, in its own runspace so it keeps going while the command blocks the script. Each
 # round is one process query and one memory reading; it sleeps in short slices so a stop is seen at once.
 $script:HeavySamplerBody = {
-    param($State, [double] $Interval, [int] $RootPid, [string] $TreeJava)
+    param($State, [double] $Interval, [int] $RootPid, [string] $TreeJava, [string] $FreeFile)
     ${function:Get-HeavyTreeJavaMB} = [scriptblock]::Create($TreeJava)
+    ${function:Read-HeavyFreeFile} = [scriptblock]::Create($FreeFile)
     function Read-Memory {
         if ($env:MAILCRANE_HEAVY_FREE_MB_FILE) {
-            try { return [int](Get-Content -Raw $env:MAILCRANE_HEAVY_FREE_MB_FILE).Trim() } catch { return $null }
+            return (Read-HeavyFreeFile)
         }
         $perf = Get-CimInstance Win32_PerfFormattedData_PerfOS_Memory -ErrorAction SilentlyContinue
         if ($perf -and [int]$perf.AvailableMBytes -gt 0) { return [int]$perf.AvailableMBytes }
@@ -331,7 +352,8 @@ function Start-HeavySampler([int] $RootPid) {
         $ps = [powershell]::Create()
         $ps.Runspace = $rs
         $tree = (Get-Item function:Get-HeavyTreeJavaMB).ScriptBlock.ToString()
-        [void]$ps.AddScript($script:HeavySamplerBody.ToString()).AddArgument($state).AddArgument($interval).AddArgument($RootPid).AddArgument($tree)
+        $freeFile = (Get-Item function:Read-HeavyFreeFile).ScriptBlock.ToString()
+        [void]$ps.AddScript($script:HeavySamplerBody.ToString()).AddArgument($state).AddArgument($interval).AddArgument($RootPid).AddArgument($tree).AddArgument($freeFile)
         $handle = $ps.BeginInvoke()
         return [pscustomobject]@{ State = $state; Ps = $ps; Rs = $rs; Handle = $handle }
     } catch { return $null }
