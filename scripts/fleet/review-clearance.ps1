@@ -93,7 +93,9 @@ function Get-RunId([string] $DetailsUrl) {
 function Get-RunWorkflowPath([string] $Repo, [string] $RunId, [hashtable] $Cache) {
     if (-not $Cache.ContainsKey($RunId)) {
         $p = Invoke-Gh @('api', "repos/$Repo/actions/runs/$RunId", '--jq', '.path')
-        $Cache[$RunId] = if ($null -eq $p -or -not "$p".Trim()) { $null } else { "$p".Trim() }
+        # A failure is not cached: a hiccup must not fail every later check of the same run.
+        if ($null -eq $p -or -not "$p".Trim()) { return $null }
+        $Cache[$RunId] = "$p".Trim()
     }
     return $Cache[$RunId]
 }
@@ -106,6 +108,8 @@ function Select-CiWorkflowRuns([string] $Repo, $Runs, [hashtable] $Cache = @{}, 
     foreach ($run in @($Runs | Where-Object { $_ })) {
         $id = Get-RunId "$($run.detailsUrl)"
         if ($null -eq $id) { continue }
+        # A run of another repository (a fork, a required workflow) is not ci.yml's: dropped, not looked up (it would 404).
+        if ("$($run.detailsUrl)" -notmatch "^https://github\.com/$([regex]::Escape($Repo))/actions/runs/") { continue }
         $path = Get-RunWorkflowPath $Repo $id $Cache
         if ($null -eq $path) { return $null }
         if ($path -eq $Workflow) { $kept.Add($run) }

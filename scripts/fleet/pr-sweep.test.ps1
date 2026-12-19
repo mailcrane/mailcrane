@@ -2185,6 +2185,9 @@ $wfPaths = @{}
 $script:wfCache = @{}
 $noRows = Get-SweepRows (Big-Data @((New-Pr 2612 -Checks (Wf-Ci '921')))) $now { param($pr) $false } { param($pr) $false } $null $null $null $wfOf
 Check ($noRows[0].CI -ne 'green') "a failed run lookup is not green (got '$($noRows[0].CI)')"
+$wfHeadCalls = 0
+$noRows2 = Get-SweepRows (Big-Data @((New-Pr 2613 -Checks (Wf-Ci '921')))) $now { param($pr) $false } { param($pr) $false } $null $null { param($sha) $script:wfHeadCalls++; Wf-Ci '921' } $wfOf
+Check ($noRows2[0].CI -ne 'green' -and $wfHeadCalls -eq 0) "a failed run lookup doesn't fall back to the head's dispatched runs (got '$($noRows2[0].CI)', $wfHeadCalls calls)"
 if ($failed -gt 0) { exit 1 }
 Write-Host 'ok'
 exit 0

@@ -178,6 +178,8 @@ foreach ($id in '8', '9', '10', '11') {
 }
 $k = Select-CiWorkflowRuns 'o/r' @([pscustomobject]@{ name = 'ci-ok'; detailsUrl = 'https://ci.example.com/build/5' }, [pscustomobject]@{ name = 'ci-ok'; detailsUrl = '' }, [pscustomobject]@{ name = 'ci-ok'; detailsUrl = 'https://github.com/o/r/actions/runs/007/job/1' }, [pscustomobject]@{ name = 'ci-ok'; detailsUrl = 'https://github.com/o/r/actions/runs/7x/job/1' }) @{}
 Check ($null -ne $k -and @($k).Count -eq 0) 'a details_url that is no Actions run (or has a bad id) is dropped'
+$k = Select-CiWorkflowRuns 'o/r' @([pscustomobject]@{ name = 'ci-ok'; detailsUrl = 'https://github.com/other/repo/actions/runs/7/job/1' }) @{}
+Check ($null -ne $k -and @($k).Count -eq 0) "a run of another repository is dropped without a lookup (it would 404)"
 $script:runPaths = @{}
 Check ($null -eq (Select-CiWorkflowRuns 'o/r' @(Roll '7') @{})) 'a failed or empty run lookup is $null, not a pass'
 $script:runPaths = @{ '7' = '.github/workflows/ci.yml' }

@@ -503,18 +503,20 @@ function Get-SweepRows($Data, [datetime] $At, [scriptblock] $ClearedOf, [scriptb
             $checks = @($commit.statusCheckRollup.contexts.nodes | Where-Object { $_.name })
         }
         # A rollup ci-ok counts only from ci.yml ($CiWorkflowOf, #2531), as in merge.ps1: others are dropped, and a failed
-        # lookup drops them all, so the PR reads as not green, never as green.
+        # lookup drops them all and skips the head-runs read, so the PR reads as not green, never as green.
+        $ciLookupFailed = $false
         if ($CiWorkflowOf) {
             $rollupCi = @($checks | Where-Object { $_.name -eq 'ci-ok' })
             if ($rollupCi.Count -gt 0) {
                 $fromCi = & $CiWorkflowOf $rollupCi
+                if ($null -eq $fromCi) { $ciLookupFailed = $true }
                 $checks = @(@($checks | Where-Object { $_.name -ne 'ci-ok' }) + $(if ($null -ne $fromCi) { @($fromCi) } else { @() }))
             }
         }
         # A dispatched run (workflow_dispatch, #2441) is not in the rollup. Only for a ready PR whose rollup has no ci-ok at
         # all are the head's own check runs read ($HeadRunsOf), exactly when merge.ps1 reads them: a rollup ci-ok decides
         # alone, so both agree. A failed read leaves the rollup's view.
-        if ($HeadRunsOf -and -not $pr.isDraft -and $pr.headRefOid -and -not ($checks | Where-Object { $_.name -eq 'ci-ok' })) {
+        if ($HeadRunsOf -and -not $ciLookupFailed -and -not $pr.isDraft -and $pr.headRefOid -and -not ($checks | Where-Object { $_.name -eq 'ci-ok' })) {
             $headRuns = & $HeadRunsOf "$($pr.headRefOid)"
             if ($null -ne $headRuns) { $checks = @(Merge-CiRuns $checks @($headRuns)) }
         }
