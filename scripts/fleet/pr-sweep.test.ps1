@@ -1173,10 +1173,10 @@ Check ((($cIdle | Where-Object { $_.Seat -eq 'dev1' }).Evidence) -match 'last co
 $liveDir = Join-Path ([IO.Path]::GetTempPath()) "pr-sweep-findings-$PID"
 New-Item -ItemType Directory -Force $liveDir | Out-Null
 $sha = @{ draft = 'd' * 40; red = 'e' * 40; queued = 'f' * 40; cleared = 'c' * 40; found = 'a' * 40; plain = 'b' * 40; qafound = '9' * 40; waitqa = '8' * 40; failed = '7' * 40 }
-$green = @(@{ name = 'ci-ok'; status = 'COMPLETED'; conclusion = 'SUCCESS'; completedAt = '2026-11-28T19:00:00Z'; detailsUrl = 'https://github.com/o/n/actions/runs/1/job/2' })
+$green = @(@{ name = 'ci-ok'; status = 'COMPLETED'; conclusion = 'SUCCESS'; completedAt = '2026-11-28T19:00:00Z'; detailsUrl = 'https://github.com/mailcrane/mailcrane/actions/runs/1/job/2' })
 $livePrs = @(
     (New-Pr 1961 -Head $sha.draft -Draft $true),
-    (New-Pr 1962 -Head $sha.red -Checks @(@{ name = 'ci-ok'; status = 'COMPLETED'; conclusion = 'FAILURE'; detailsUrl = 'https://github.com/o/n/actions/runs/5/job/6' })),
+    (New-Pr 1962 -Head $sha.red -Checks @(@{ name = 'ci-ok'; status = 'COMPLETED'; conclusion = 'FAILURE'; detailsUrl = 'https://github.com/mailcrane/mailcrane/actions/runs/5/job/6' })),
     (New-Pr 1963 -Head $sha.queued -Queue @{ state = 'QUEUED'; position = 1 }),
     (New-Pr 1964 -Head $sha.cleared -Checks $green),
     (New-Pr 1965 -Head $sha.found -Checks $green),
