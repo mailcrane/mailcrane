@@ -61,13 +61,9 @@ class OAuthSignInTest {
     // #2559: a lone surrogate anywhere makes a redirect answer nothing; a pair is fine.
     @Test
     fun onlyWellFormedUtf16AnswersTheSignIn() {
-        assertTrue(OAuthSignIn.isWellFormed("a\uD83D\uDE00b"))
-        assertTrue(OAuthSignIn.isWellFormed(""))
-        assertFalse(OAuthSignIn.isWellFormed("\uD800"))
-        assertFalse(OAuthSignIn.isWellFormed("a\uDC00b"))
-        assertFalse(OAuthSignIn.isWellFormed("\uDE00\uD83D"))
         assertFalse(OAuthSignIn.answersSignIn(Uri.parse("app.mailcrane:/oauth2redirect?code=\uD800&state=b")))
         assertFalse(OAuthSignIn.answersSignIn(Uri.parse("app.mailcrane:/oauth2redirect?code=a&state=b\uDC00")))
+        assertFalse(OAuthSignIn.answersSignIn(Uri.parse("app.mailcrane:/oauth2redirect?code=a&state=b&x=\uDE00\uD83D")))
         assertTrue(OAuthSignIn.answersSignIn(Uri.parse("app.mailcrane:/oauth2redirect?code=a&state=b&x=\uD83D\uDE00")))
     }
 

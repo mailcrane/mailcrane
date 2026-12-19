@@ -11,6 +11,7 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.launch
+import java.nio.charset.CharacterCodingException
 
 /**
  * Receives the browser's redirect after sign-in (M3-01) and hands it to the core, which checks
@@ -39,6 +40,10 @@ class OAuthRedirectActivity : Activity() {
                         OAuthResult.SignedIn(complete(redirect))
                     } catch (e: OAuthFailure) {
                         OAuthResult.Failed(e)
+                    } catch (_: CharacterCodingException) {
+                        // answersSignIn keeps text UniFFI can't encode away from the core (#2559); should any get
+                        // through, the sign-in fails like any refused redirect rather than taking the app down.
+                        OAuthResult.Failed(null)
                     }
                 OAuthSignIn.report(result, attempt, owner)
             }

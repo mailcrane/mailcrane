@@ -7,6 +7,7 @@ import android.net.Uri
 import android.os.SystemClock
 import android.util.Log
 import androidx.annotation.VisibleForTesting
+import app.mailcrane.core.isWellFormedUtf16
 import androidx.browser.customtabs.CustomTabsIntent
 import app.mailcrane.BuildConfig
 import app.mailcrane.core.OAuthFailure
@@ -257,29 +258,11 @@ object OAuthSignIn {
      * outside the `OAuthFailure` the activity catches, and take the app down.
      */
     fun answersSignIn(uri: Uri?): Boolean {
-        if (uri == null || !uri.isHierarchical || !isWellFormed(uri.toString())) return false
+        if (uri == null || !uri.isHierarchical || !isWellFormedUtf16(uri.toString())) return false
         // The core trims spaces and C0 controls from both ends of the whole URL first (#2542 review): with no
         // fragment, the end of the URL is the end of the query.
         val query = uri.encodedQuery ?: return false
         return answersInQuery(if (uri.encodedFragment == null) query.trimEnd { it <= ' ' } else query)
-    }
-
-    /** Whether every surrogate in [text] is half of a pair, so it encodes to UTF-8 as it is. */
-    @VisibleForTesting
-    internal fun isWellFormed(text: String): Boolean {
-        var i = 0
-        while (i < text.length) {
-            val c = text[i]
-            if (c.isHighSurrogate()) {
-                if (i + 1 >= text.length || !text[i + 1].isLowSurrogate()) return false
-                i += 2
-            } else if (c.isLowSurrogate()) {
-                return false
-            } else {
-                i++
-            }
-        }
-        return true
     }
 
     /**

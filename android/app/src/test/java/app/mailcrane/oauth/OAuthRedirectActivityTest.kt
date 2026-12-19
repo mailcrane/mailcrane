@@ -18,6 +18,7 @@ import org.robolectric.RobolectricTestRunner
 import org.robolectric.Shadows.shadowOf
 import org.robolectric.annotation.Config
 import java.nio.CharBuffer
+import java.nio.charset.CharacterCodingException
 import java.nio.charset.CodingErrorAction
 import java.util.concurrent.atomic.AtomicInteger
 
@@ -135,5 +136,18 @@ class OAuthRedirectActivityTest {
             val final = withTimeout(5_000) { OAuthSignIn.pending.first { it?.result is OAuthResult.SignedIn } }
             assertEquals(attempt, final?.attempt)
             assertEquals(1, handedToCore.get())
+        }
+
+    // #2559: should text UniFFI can't encode ever get past answersSignIn, the sign-in fails; the app doesn't crash.
+    @Test
+    fun aCodingErrorInTheCoreCallIsReportedAsAFailedSignIn() =
+        runBlocking {
+            OAuthRedirectActivity.complete = { throw CharacterCodingException() }
+            val attempt = OAuthSignIn.begin(null, "xyz")
+            val uri = Uri.parse("app.mailcrane:/oauth2redirect?code=abc&state=xyz")
+            Robolectric.buildActivity(OAuthRedirectActivity::class.java, Intent(Intent.ACTION_VIEW, uri)).create()
+            val final = withTimeout(5_000) { OAuthSignIn.pending.first { it?.result is OAuthResult.Failed } }
+            assertEquals(attempt, final?.attempt)
+            assertEquals(OAuthResult.Failed(null), final?.result)
         }
 }
