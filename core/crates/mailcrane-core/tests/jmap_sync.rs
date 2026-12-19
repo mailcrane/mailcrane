@@ -5160,10 +5160,34 @@ async fn a_first_state_before_any_row_owes_nothing() {
     }
 }
 
-/// #2524: an owed email whose answer alone is over the call cap is not taken for gone: its row
-/// stays, still owed, while the rest of the debt is paid.
+/// How many `Email/get` calls the server has answered that name email `id`.
+fn gets_naming(s: &Setup, id: &str) -> usize {
+    s.server
+        .api_bodies()
+        .iter()
+        .filter_map(|b| serde_json::from_str::<serde_json::Value>(b).ok())
+        .flat_map(|b| {
+            b.get("methodCalls")
+                .and_then(serde_json::Value::as_array)
+                .cloned()
+                .unwrap_or_default()
+        })
+        .filter(|c| c.get(0).and_then(serde_json::Value::as_str) == Some("Email/get"))
+        .filter(|c| {
+            c.get(1)
+                .and_then(|a| a.get("ids"))
+                .and_then(serde_json::Value::as_array)
+                .is_some_and(|ids| ids.iter().any(|i| i.as_str() == Some(id)))
+        })
+        .count()
+}
+
+/// #2524 review: an owed email whose answer alone is over the call cap is not taken for gone:
+/// its row is kept, and paid, so it is asked for in one sync only and never again (asking would
+/// fail the same way), and stays out of the owed rows the next syncs take first. The rest of
+/// the debt is paid too.
 #[tokio::test]
-async fn an_owed_email_too_large_to_fetch_is_kept_and_stays_owed() {
+async fn an_owed_email_too_large_to_fetch_is_kept_and_asked_for_once() {
     use mailcrane_jmap::MAX_CALL_RESPONSE_BYTES;
     let s = stateless_setup(0).await;
     let mut j = syncer(&s).await;
@@ -5178,13 +5202,59 @@ async fn an_owed_email_too_large_to_fetch_is_kept_and_stays_owed() {
     assert_eq!(owed(&s, inbox), 2);
     s.server.pad_email("m1", MAX_CALL_RESPONSE_BYTES + 1);
     s.server.set_keyword("m2", "$flagged");
+    let before = gets_naming(&s, "m1");
     j.sync_folder(inbox).await.expect("sync paying");
+    let asked = gets_naming(&s, "m1") - before;
+    assert!(asked > 0, "asked for in the paying sync");
     assert_eq!(subjects(&s.store, inbox), ["Subject m1", "Subject m2"]);
     let m1 = row_of(&s, inbox, "m1").expect("m1 kept");
     let m2 = row_of(&s, inbox, "m2").expect("m2");
-    assert!(s.store.owes_flags(m1).expect("owed"), "m1 stays owed");
+    assert!(!s.store.owes_flags(m1).expect("owed"), "m1 paid as it is");
     assert!(!s.store.owes_flags(m2).expect("owed"), "m2 paid");
     assert!(seen_flagged(&s.store, inbox, "Subject m2").1);
+    assert_eq!(owed(&s, inbox), 0, "nothing left ahead of later debt");
+
+    for _ in 0..3 {
+        j.sync_folder(inbox).await.expect("later sync");
+    }
+    assert_eq!(
+        gets_naming(&s, "m1") - before,
+        asked,
+        "never asked for again"
+    );
+    assert!(row_of(&s, inbox, "m1").is_some(), "still kept");
+}
+
+/// #2524 review: a server that cuts its `Email/get` answer short, leaving an owed email out of
+/// both `list` and `notFound` (against RFC 8620 §5.1), deletes no row: the one left out is kept
+/// as it is, and paid, so it isn't asked for at every sync. One in `notFound` is still deleted.
+#[tokio::test]
+async fn an_owed_email_left_out_of_a_short_answer_is_kept() {
+    let s = stateless_setup(2).await;
+    let mut j = syncer(&s).await;
+    let inbox = j
+        .refresh_mailboxes()
+        .await
+        .expect("mailboxes")
+        .expect("inbox");
+    j.sync_folder(inbox).await.expect("sync with no state");
+    s.server.omit_state_from_get(false);
+    j.sync_folder(inbox).await.expect("sync keeping the state");
+    assert_eq!(owed(&s, inbox), 4);
+    s.server.leave_out_of_get("m1");
+    s.server.leave_out_of_get("e01");
+    s.server.forget_email("e02");
+    j.sync_folder(inbox).await.expect("sync paying");
+    assert_eq!(
+        subjects(&s.store, inbox),
+        ["Subject e01", "Subject m1", "Subject m2"],
+        "only the one in notFound is deleted"
+    );
+    assert_eq!(owed(&s, inbox), 0, "the ones left out are paid");
+    let before = gets_naming(&s, "m1");
+    j.sync_folder(inbox).await.expect("next sync");
+    assert_eq!(gets_naming(&s, "m1"), before, "not asked for again");
+    assert_eq!(subjects(&s.store, inbox).len(), 3);
 }
 
 /// #2524: a row with a queued action is neither read again nor deleted while the action waits,
