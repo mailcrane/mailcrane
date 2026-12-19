@@ -768,7 +768,9 @@ impl Store {
     }
 
     /// The oldest `internal_date` (`receivedAt`) of `folder`'s rows for
-    /// `email_ids`; `None` when it holds none of them (#2548).
+    /// `email_ids`; `None` when it holds none of them (#2548). A row with no
+    /// date (0, a `receivedAt` missing or unreadable) is left out: it would
+    /// sink the paging's date to 1970 (#2554 review).
     pub fn jmap_oldest_date_of(
         &self,
         folder: FolderId,
@@ -786,7 +788,8 @@ impl Store {
                 &format!(
                     "SELECT MIN(m.internal_date) FROM messages m \
                      JOIN jmap_emails j ON j.message_id = m.id \
-                     WHERE m.folder_id = ?1 AND j.email_id IN ({marks})"
+                     WHERE m.folder_id = ?1 AND m.internal_date > 0 \
+                     AND j.email_id IN ({marks})"
                 ),
                 rusqlite::params_from_iter(args),
                 |r| r.get(0),

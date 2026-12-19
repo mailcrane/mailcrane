@@ -1664,8 +1664,18 @@ impl<'a> JmapSyncer<'a> {
         // Its paging starts where this page ends (#2548). A run again in a
         // folder marked synced may have loaded older mail since, by row count,
         // and keeps paging that way.
-        if !was_synced && self.store.jmap_paging(folder)?.is_none() {
-            self.paged_to(folder, None, &page)?;
+        // Best effort, as the steps below are (#2554 review): without it,
+        // the first load-older pages by row count and records it then.
+        if !was_synced {
+            match self.store.jmap_paging(folder) {
+                Ok(None) => {
+                    if let Err(e) = self.paged_to(folder, None, &page) {
+                        tracing::warn!(folder = folder.0, error = %e, "paging not recorded");
+                    }
+                }
+                Ok(Some(_)) => {}
+                Err(e) => tracing::warn!(folder = folder.0, error = %e, "paging not read"),
+            }
         }
         // Loaded now, so its orphan colour hides wait for its syncs (#1261). Best effort.
         if !was_synced {
@@ -1801,6 +1811,7 @@ impl<'a> JmapSyncer<'a> {
         // On from the last email the paging reached, wherever the server sorts
         // it now (RFC 8620 §5.5 `anchor`), so rows another client moved in
         // above it can't push the page past mail never loaded (#2548).
+        let mut refused = false;
         let anchored = match paging.as_ref().and_then(|p| p.anchor.as_deref()) {
             Some(anchor) => match mailcrane_jmap::query_mailbox_from(
                 &self.session,
@@ -1814,11 +1825,24 @@ impl<'a> JmapSyncer<'a> {
             {
                 // It left the folder: on from the paging's date below.
                 Err(JmapError::Method(kind)) if kind == "anchorNotFound" => None,
+                // A server that refuses the anchor itself (RFC 8620 §5.5 makes
+                // it core; #2554 review) pages by row count, as before #2548:
+                // from the date, a page of rows held already would come again
+                // and again.
+                Err(JmapError::Method(kind)) => {
+                    tracing::warn!(folder = folder.0, kind = %kind, "anchored query refused");
+                    refused = true;
+                    None
+                }
                 page => Some(page?),
             },
             None => None,
         };
-        let page = match (anchored, paging.as_ref().and_then(|p| p.received_at)) {
+        let reached = paging
+            .as_ref()
+            .and_then(|p| p.received_at)
+            .filter(|_| !refused);
+        let page = match (anchored, reached) {
             (Some(page), _) => page,
             // From the oldest date the paging reached, that date included:
             // rows held already come again, but no row moved in above it can
@@ -1875,7 +1899,8 @@ impl<'a> JmapSyncer<'a> {
         let mut paging = match paging {
             Some(paging) => paging,
             None => JmapPaging {
-                received_at: self.store.jmap_paged_floor(folder)?,
+                // A row with no date (0) would sink it to 1970 (#2554 review).
+                received_at: self.store.jmap_paged_floor(folder)?.filter(|d| *d > 0),
                 ..JmapPaging::default()
             },
         };

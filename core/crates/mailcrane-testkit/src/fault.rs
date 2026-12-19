@@ -198,6 +198,10 @@ pub enum Quirk {
     /// realm="jmap", Bearer realm="jmap"` (RFC 9110 §11.6.1): passwords and
     /// API tokens both sign in (#1194 self-review).
     BearerBesideBasic,
+    /// JMAP: an `Email/query` with an `anchor` fails with
+    /// `invalidArguments`, as a server that doesn't take one might answer
+    /// (#2554 review).
+    JmapNoAnchor,
     /// IMAP: answer `UID SEARCH` as an IMAP4rev2 server does, with
     /// `* ESEARCH (TAG "<tag>") UID [ALL <uids>]` in place of `* SEARCH`
     /// (RFC 9051 §6.4.4, §7.3.4; #1753).

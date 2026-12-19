@@ -382,6 +382,8 @@ struct Config {
     bearer_only: bool,
     /// [`Quirk::BearerBesideBasic`]: a 401 offers both schemes.
     bearer_beside_basic: bool,
+    /// [`Quirk::JmapNoAnchor`]: an anchored `Email/query` fails.
+    no_anchor: bool,
     redirect_session: bool,
     redirect_to: Option<String>,
     session_host: String,
@@ -550,6 +552,7 @@ impl FakeJmapBuilder {
             token: self.token,
             bearer_only: self.quirks.contains(&Quirk::BearerOnly),
             bearer_beside_basic: self.quirks.contains(&Quirk::BearerBesideBasic),
+            no_anchor: self.quirks.contains(&Quirk::JmapNoAnchor),
             redirect_session: self.redirect_session,
             redirect_to: self.redirect_to,
             session_host: self.session_host,
@@ -1699,6 +1702,9 @@ fn method_responses(
                 Some(changes) => json!(["Identity/changes", changes, id]),
                 None => json!(["error", {"type": "cannotCalculateChanges"}, id]),
             }
+        }
+        "Email/query" if config.no_anchor && args.get("anchor").is_some() => {
+            json!(["error", {"type": "invalidArguments"}, id])
         }
         "Email/query" if state.emails.is_empty() && args.get("anchor").is_none() => {
             json!(["Email/query", {"ids": [], "position": 0, "total": 0}, id])

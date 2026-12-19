@@ -6,7 +6,7 @@ use mailcrane_core::events::NoListener;
 use mailcrane_core::sync::{JmapSyncer, SyncConfig};
 use mailcrane_jmap::{Auth, ClientConfig};
 use mailcrane_store::{AccountId, FolderId, FolderRole, NewAccount, Security, Store, VirtualRole};
-use mailcrane_testkit::{FakeEmail, FakeJmap};
+use mailcrane_testkit::{FakeEmail, FakeJmap, Quirk};
 use proptest::prelude::*;
 use std::time::Duration;
 
@@ -2634,6 +2634,59 @@ async fn an_old_import_into_a_folder_with_no_paged_row_skips_nothing() {
         subjects(&s.store, work),
         ["Subject o1", "Subject w1", "Subject w2"]
     );
+}
+
+/// #2554 review: a server that refuses an anchored query (`invalidArguments`)
+/// still pages to the end, from the paging's date, as it did by row count
+/// before #2548.
+#[tokio::test]
+async fn a_server_refusing_the_anchor_still_pages_to_the_end() {
+    let server = FakeJmap::builder()
+        .mailbox("mb-inbox", "Inbox", Some("inbox"), None)
+        .quirk(Quirk::JmapNoAnchor)
+        .email(email("a", "mb-inbox", "2026-11-21T08:00:00Z", true))
+        .email(email("b", "mb-inbox", "2026-11-22T08:00:00Z", true))
+        .email(email("c", "mb-inbox", "2026-11-23T08:00:00Z", true))
+        .start()
+        .await
+        .expect("server");
+    let s = setup_with_server(server).await;
+    let mut j = newest_only(&s).await;
+    let inbox = j
+        .refresh_mailboxes()
+        .await
+        .expect("mailboxes")
+        .expect("inbox");
+    j.sync_folder(inbox).await.expect("sync");
+    assert_eq!(subjects(&s.store, inbox), ["Subject c"]);
+    load_to_the_end(&mut j, inbox).await;
+    assert_eq!(
+        subjects(&s.store, inbox),
+        ["Subject a", "Subject b", "Subject c"]
+    );
+}
+
+/// #2554 review: a row whose `receivedAt` can't be read is stored with no
+/// date (0). It doesn't become the paging's date, so when it leaves,
+/// load-older doesn't ask for mail from before 1970 and stop.
+#[tokio::test]
+async fn a_paged_email_with_no_date_leaving_skips_nothing() {
+    let (s, inbox, work) = two_folders(vec![
+        email("m1", "mb-inbox", "2026-11-25T08:00:00Z", true),
+        email("w1", "mb-work", "2026-11-21T08:00:00Z", true),
+        email("w2", "mb-work", "2026-11-22T08:00:00Z", true),
+        // The fake server sorts by the text, so this comes first.
+        email("w0", "mb-work", "not a date", true),
+    ])
+    .await;
+    let mut j = newest_only(&s).await;
+    j.sync_folder(inbox).await.expect("inbox sync");
+    j.sync_folder(work).await.expect("work sync");
+    assert_eq!(subjects(&s.store, work), ["Subject w0"]);
+    s.server.move_email("w0", "mb-work", "mb-inbox");
+    j.sync_folder(work).await.expect("w0 leaves");
+    load_to_the_end(&mut j, work).await;
+    assert_eq!(subjects(&s.store, work), ["Subject w1", "Subject w2"]);
 }
 
 /// #2535 review: new mail delivered to a synced folder with no paged row
