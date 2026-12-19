@@ -103,6 +103,26 @@ fn a_very_long_look_alike_name_is_dropped() {
     assert_eq!(shown_sender_name(&hidden, REAL), "");
 }
 
+/// #2575 review: an address padded past the shown line's cut, in a quoted
+/// local part, still has its domain checked.
+#[test]
+fn a_padded_address_still_has_its_domain_checked() {
+    for pad in ["\u{200E}", "\u{200B}", "a"] {
+        let addr = format!("\"x{}\"@attacker.example", pad.repeat(1_000));
+        assert_eq!(
+            shown_sender_name(LOOK_ALIKE, &addr),
+            "",
+            "padded with {pad:?}"
+        );
+        // The label is then the address, marked and cut to one line.
+        let label = sender_label(Some(LOOK_ALIKE), Some(&addr));
+        assert_ne!(label, LOOK_ALIKE, "padded with {pad:?}");
+    }
+    // The same organisation still keeps its name.
+    let addr = format!("\"x{}\"@yourbank.example", "\u{200E}".repeat(1_000));
+    assert_eq!(shown_sender_name(LOOK_ALIKE, &addr), LOOK_ALIKE);
+}
+
 fn account(store: &Store) -> AccountId {
     store
         .insert_account(&NewAccount {

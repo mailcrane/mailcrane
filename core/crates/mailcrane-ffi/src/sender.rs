@@ -18,7 +18,11 @@ use mailcrane_core::phishing;
 /// a blank name.
 pub(crate) fn shown_sender_name(name: &str, addr: &str) -> String {
     let shown = display_line(name);
-    let addr = address_line(addr);
+    // The address as shown, each hidden character a U+FFFD (so a forged
+    // domain is another organisation's), but uncut (#2575 review): the
+    // check reads only the domain after the last '@', and a quoted local
+    // part padded past the shown line's cut would push the '@' out of it.
+    let addr = mailcrane_mime::address_chars(addr);
     // The raw name for what bidi controls make it look like (an RLO-reversed
     // address), and the shown one for what is left once they are gone: a
     // name padded with thousands of them would hide its address from the
