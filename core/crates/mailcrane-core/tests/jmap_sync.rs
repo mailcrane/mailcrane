@@ -1687,6 +1687,66 @@ async fn an_undo_while_the_change_is_being_sent_is_too_late() {
 }
 
 #[tokio::test]
+async fn a_stored_session_url_with_userinfo_or_a_query_still_takes_a_new_password() {
+    // #2560 self-review: setup now refuses a session URL with a user name or
+    // password, but one stored before that (restored from an old backup, say)
+    // must not stop the account from taking a new password.
+    let server = FakeJmap::builder()
+        .user("alice@example.org", "new-s3cret")
+        .start()
+        .await
+        .expect("server");
+    // #2570 review: nor one stored with a query or a fragment, which setup
+    // now refuses too. Such a URL names the session resource by its path,
+    // since a bare host with a query is not taken for `/.well-known/jmap`.
+    for stored in [
+        server.base_url().replacen("https://", "https://old:pw@", 1),
+        format!("{}/jmap/session?access_token=old#frag", server.base_url()),
+    ] {
+        assert_ne!(stored, server.base_url());
+        a_stored_session_url_takes_a_new_password(&server, &stored).await;
+    }
+}
+
+async fn a_stored_session_url_takes_a_new_password(server: &FakeJmap, stored: &str) {
+    use mailcrane_core::account::setup::SetupOptions;
+    use mailcrane_core::account::stored::update_password;
+    use mailcrane_core::secrets::Secret;
+    use mailcrane_testkit::MemorySecretStore;
+    let store = Store::open_in_memory().expect("store");
+    let account = store
+        .insert_jmap_account(
+            &NewAccount {
+                display_name: "Alice".into(),
+                email: "alice@example.org".into(),
+                imap_host: String::new(),
+                imap_port: 0,
+                imap_security: Security::Tls,
+                smtp_host: String::new(),
+                smtp_port: 0,
+                smtp_security: Security::Tls,
+                username: "alice@example.org".into(),
+            },
+            stored,
+        )
+        .expect("account");
+    let secrets = MemorySecretStore::new();
+    let options = SetupOptions {
+        timeout: HANG_GUARD,
+        extra_root_certs: vec![server.root_cert_der().to_vec()],
+    };
+    let updated = update_password(
+        &store,
+        &secrets,
+        account,
+        &Secret::from_string("new-s3cret".into()),
+        &options,
+    )
+    .await;
+    assert!(updated.is_ok(), "{stored}: {updated:?}");
+}
+
+#[tokio::test]
 async fn a_jmap_password_account_updates_its_password_against_its_own_server() {
     // #766 part 3: a JMAP account has no IMAP or SMTP server, so the new password is
     // checked against its saved session URL; a wrong one keeps the old one and the sign-out.
