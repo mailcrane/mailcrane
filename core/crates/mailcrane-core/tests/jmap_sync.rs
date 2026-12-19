@@ -2393,6 +2393,124 @@ async fn an_old_email_moved_into_a_paged_folder_skips_nothing_on_scroll() {
     );
 }
 
+/// A server with an Inbox and a Work mailbox holding `emails`, and a syncer
+/// whose first sync of a folder stores its newest email only.
+async fn two_folders(emails: Vec<FakeEmail>) -> (Setup, FolderId, FolderId) {
+    let mut builder = FakeJmap::builder()
+        .mailbox("mb-inbox", "Inbox", Some("inbox"), None)
+        .mailbox("mb-work", "Work", None, None);
+    for e in emails {
+        builder = builder.email(e);
+    }
+    let s = setup_with_server(builder.start().await.expect("server")).await;
+    let mut j = newest_only(&s).await;
+    let inbox = j
+        .refresh_mailboxes()
+        .await
+        .expect("mailboxes")
+        .expect("inbox");
+    let work = s
+        .store
+        .list_folders(s.account)
+        .expect("folders")
+        .into_iter()
+        .find(|f| f.details.display_name == "Work")
+        .expect("Work")
+        .id;
+    drop(j);
+    (s, inbox, work)
+}
+
+/// A syncer whose first sync of a folder stores its newest email only.
+async fn newest_only(s: &Setup) -> JmapSyncer<'_> {
+    JmapSyncer::connect(
+        &s.store,
+        &NoListener,
+        s.account,
+        &s.server.base_url(),
+        Auth::Bearer("token".into()),
+        s.config.clone(),
+        SyncConfig {
+            initial_count: 1,
+            ..SyncConfig::default()
+        },
+    )
+    .await
+    .expect("connect")
+}
+
+/// Loads older mail into `folder` one email at a time until the server has
+/// none left.
+async fn load_to_the_end(j: &mut JmapSyncer<'_>, folder: FolderId) {
+    let mut ended = false;
+    for _ in 0..20 {
+        if j.load_older(folder, 1).await.expect("older") == 0 {
+            ended = true;
+            break;
+        }
+    }
+    assert!(ended, "load-older never reached the end");
+}
+
+/// #2535 self-review: once every row Work's paging stored has left it, Work
+/// has no floor, and an old email moved in is outside its paging too.
+#[tokio::test]
+async fn an_old_email_moved_into_a_folder_with_no_paged_row_skips_nothing() {
+    let (s, inbox, work) = two_folders(vec![
+        email("o1", "mb-inbox", "2026-11-05T08:00:00Z", true),
+        email("m1", "mb-inbox", "2026-11-25T08:00:00Z", true),
+        email("w1", "mb-work", "2026-11-21T08:00:00Z", true),
+        email("w2", "mb-work", "2026-11-22T08:00:00Z", true),
+        email("w3", "mb-work", "2026-11-23T08:00:00Z", true),
+    ])
+    .await;
+    let mut j = newest_only(&s).await;
+    j.sync_folder(inbox).await.expect("inbox sync");
+    j.sync_folder(work).await.expect("work sync");
+    assert_eq!(subjects(&s.store, work), ["Subject w3"]);
+    s.server.move_email("w3", "mb-work", "mb-inbox");
+    j.sync_folder(work).await.expect("w3 leaves");
+    assert!(subjects(&s.store, work).is_empty());
+    s.server.move_email("o1", "mb-inbox", "mb-work");
+    j.sync_folder(work).await.expect("o1 comes");
+    assert_eq!(subjects(&s.store, work), ["Subject o1"]);
+    // The server's order in Work: w2, w1, o1.
+    assert_eq!(j.load_older(work, 1).await.expect("older"), 1);
+    assert_eq!(subjects(&s.store, work), ["Subject o1", "Subject w2"]);
+    load_to_the_end(&mut j, work).await;
+    assert_eq!(
+        subjects(&s.store, work),
+        ["Subject o1", "Subject w1", "Subject w2"]
+    );
+}
+
+/// #2535 self-review: an email moved in with the floor's own date may sort
+/// on either side of the floor. It counts as paged: either way the two take
+/// the first two places, and load-older loads every email. Listed as a
+/// search's, sorted above the floor, it would hold load-older in place.
+#[tokio::test]
+async fn an_email_moved_in_with_the_floors_date_skips_nothing() {
+    let (s, inbox, work) = two_folders(vec![
+        email("t1", "mb-inbox", "2026-11-23T08:00:00Z", true),
+        email("m1", "mb-inbox", "2026-11-25T08:00:00Z", true),
+        email("w1", "mb-work", "2026-11-21T08:00:00Z", true),
+        email("w2", "mb-work", "2026-11-22T08:00:00Z", true),
+        email("w3", "mb-work", "2026-11-23T08:00:00Z", true),
+    ])
+    .await;
+    let mut j = newest_only(&s).await;
+    j.sync_folder(inbox).await.expect("inbox sync");
+    j.sync_folder(work).await.expect("work sync");
+    s.server.move_email("t1", "mb-inbox", "mb-work");
+    j.sync_folder(work).await.expect("t1 comes");
+    assert_eq!(s.store.count_jmap_search_rows(work).expect("count"), 0);
+    load_to_the_end(&mut j, work).await;
+    assert_eq!(
+        subjects(&s.store, work),
+        ["Subject t1", "Subject w1", "Subject w2", "Subject w3"]
+    );
+}
+
 /// #1901: on a server that refuses an `Email/get` for no ids, a first sync of
 /// an empty folder fetches no batch, so the account has no Email state yet.
 /// Mail delivered there afterwards still arrives.
