@@ -567,11 +567,36 @@ pub async fn email_state(
     auth: &Auth,
     config: &ClientConfig,
 ) -> Result<String, JmapError> {
+    state_of_get(session, auth, config, &[]).await
+}
+
+/// The account's email state now, from an `Email/get` of one email, `id`,
+/// for its id alone (RFC 8620 §5.1: `state` is always returned, also when
+/// `id` is `notFound`). For a server that refuses [`email_state`]'s call
+/// for no ids, or leaves its state out (#1909). Empty if the answer has no
+/// `state`.
+pub async fn email_state_of(
+    session: &Session,
+    auth: &Auth,
+    config: &ClientConfig,
+    id: &str,
+) -> Result<String, JmapError> {
+    state_of_get(session, auth, config, &[id]).await
+}
+
+/// The `state` of an `Email/get` of `ids`, for their id alone; empty if the
+/// answer has none.
+async fn state_of_get(
+    session: &Session,
+    auth: &Auth,
+    config: &ClientConfig,
+    ids: &[&str],
+) -> Result<String, JmapError> {
     let calls = [MethodCall {
         name: "Email/get".into(),
         args: json!({
             "accountId": session.mail_account_id,
-            "ids": [],
+            "ids": ids,
             "properties": ["id"],
         }),
         id: "s0".into(),

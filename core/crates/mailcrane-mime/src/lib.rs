@@ -15,6 +15,7 @@ pub mod build;
 pub mod calendar;
 pub mod filename;
 mod headers;
+mod invisible;
 pub mod joiner;
 pub mod limits;
 pub mod listed;
@@ -46,7 +47,7 @@ pub use build::{
     OutgoingAttachment, OutgoingMessage, TransferEncoding, MAX_ATTACHMENT_BYTES,
 };
 pub use filename::safe_filename;
-pub use filename::{is_default_ignorable, is_invisible};
+pub use invisible::{is_default_ignorable, is_invisible};
 pub use joiner::{is_kept_joiner, is_kept_variation_selector};
 pub use listed::{
     card_part, cid_url, forwarded_part_ids, is_listed, listed, listed_in_order, listed_part_ids,

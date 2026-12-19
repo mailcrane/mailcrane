@@ -175,6 +175,12 @@ struct State {
     no_state_for_empty_get: bool,
     /// An `Email/get` for no ids is refused with `invalidArguments`.
     refuse_empty_get: bool,
+    /// An `Email/get` for some ids answers without `state` (#1909).
+    no_state_for_get: bool,
+    /// `Email/changes` answers with an empty `newState` (#1909).
+    blank_email_changes_state: bool,
+    /// `Email/changes` says it has more changes (#1909 self-review).
+    more_email_changes: bool,
     /// Submissions still to refuse (`Fault::RefuseSubmissions`).
     refuse_submissions: usize,
     push_subscriptions: Vec<FakePushSubscription>,
@@ -898,6 +904,24 @@ impl FakeJmap {
     /// `invalidArguments`, although RFC 8620 §5.1 allows it (#1325 review).
     pub fn refuse_empty_get(&self) {
         lock(&self.state).refuse_empty_get = true;
+    }
+
+    /// With `omit`, from now on an `Email/get` for some ids answers without
+    /// `state`, against RFC 8620 §5.1, as a buggy server might (#1909);
+    /// without, it gives it again.
+    pub fn omit_state_from_get(&self, omit: bool) {
+        lock(&self.state).no_state_for_get = omit;
+    }
+
+    /// From now on, `Email/changes` answers with an empty `newState`, as a
+    /// server that can't give one might (#1909).
+    pub fn blank_email_changes_state(&self) {
+        lock(&self.state).blank_email_changes_state = true;
+    }
+
+    /// From now on, `Email/changes` answers with `hasMoreChanges: true`.
+    pub fn more_email_changes(&self) {
+        lock(&self.state).more_email_changes = true;
     }
 
     /// Adds an identity (a JSON object with at least `id` and `email`), as
@@ -1742,6 +1766,11 @@ fn method_responses(
                 .copied()
                 .filter(|w| !state.emails.iter().any(|e| e.id == *w))
                 .collect();
+            if state.no_state_for_get {
+                return vec![
+                    json!(["Email/get", {"accountId": "A1", "list": list, "notFound": not_found}, id]),
+                ];
+            }
             json!(["Email/get", {"accountId": "A1", "state": state.email_state(), "list": list, "notFound": not_found}, id])
         }
         // No sinceState at all: the smoke test's bare call gets an empty answer.
@@ -1754,7 +1783,15 @@ fn method_responses(
             .and_then(Value::as_str)
             .and_then(|since| state.changes_since(since))
         {
-            Some(changes) => json!(["Email/changes", changes, id]),
+            Some(mut changes) => {
+                if state.blank_email_changes_state {
+                    changes["newState"] = json!("");
+                }
+                if state.more_email_changes {
+                    changes["hasMoreChanges"] = json!(true);
+                }
+                json!(["Email/changes", changes, id])
+            }
             None => json!(["error", {"type": "cannotCalculateChanges"}, id]),
         },
         "Email/set" => email_set(state, args, id),

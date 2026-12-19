@@ -26,6 +26,7 @@ if ($args[0] -eq 'pr' -and $args[1] -eq 'comment') {
 if ($args[0] -eq 'pr' -and $args[1] -eq 'view') { $env:FAKE_PR; exit 0 }
 if ($args[0] -eq 'api' -and $args[1] -eq 'user') { 'fleet-account'; exit 0 }
 if ($args[0] -eq 'issue' -and $args[1] -eq 'list' -and $all -match 'release-window') { if ($env:FAKE_WINDOW -eq 'fail') { exit 1 }; if ($env:FAKE_WINDOW -eq 'noisy') { "A new release of gh is available`n0"; exit 0 }; if ($env:FAKE_WINDOW) { $env:FAKE_WINDOW } else { '0' }; exit 0 }
+if ($args[0] -eq 'api' -and $args[1] -match '^repos/.+/actions/runs/4242$') { if ($env:FAKE_RUN_PATH) { $env:FAKE_RUN_PATH } else { '.github/workflows/ci.yml' }; exit 0 }
 if ($args[0] -eq 'api' -and $args[1] -match '^repos/.+/actions/runs/4242/jobs') { $env:FAKE_JOBS; exit 0 }
 if ($args[0] -eq 'api' -and $args[1] -eq '--paginate' -and $args[2] -match '^repos/.+/commits/.+/check-runs\?check_name=') {
     Add-Content -LiteralPath (Join-Path $env:FAKE_DIR 'checkruns.txt') -Value $args[2]
@@ -388,6 +389,11 @@ try {
     Test-Merge 'dispatched green on another head_sha' (New-Pr -CiRuns $noCi) 2 'ci-ok on the head is missing'
     $env:FAKE_CHECKRUNS = New-HeadRun 'success' 'completed' '2026-12-18T05:26:56Z' $headSha 'some-app'
     Test-Merge 'dispatched green from another app' (New-Pr -CiRuns $noCi) 2 'ci-ok on the head is missing'
+    # #2447: a green job named ci-ok from another workflow file is not ci.yml's.
+    $env:FAKE_CHECKRUNS = New-HeadRun 'success'
+    $env:FAKE_RUN_PATH = '.github/workflows/other.yml'
+    Test-Merge 'dispatched green ci-ok from another workflow' (New-Pr -CiRuns $noCi) 2 'ci-ok on the head is missing'
+    $env:FAKE_RUN_PATH = ''
     # A rollup ci-ok already green: no read at all, even when the read would fail.
     $env:FAKE_CHECKRUNS_FAIL = '1'
     Test-Merge 'rollup green: no check-runs read' (New-Pr) 0 'passes every check \(dry run' -Extra @('-DryRun')
