@@ -25,7 +25,7 @@ class OAuthRedirectActivity : Activity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         val uri = intent?.data
-        if (OAuthSignIn.isRedirect(uri)) {
+        if (OAuthSignIn.isRedirect(uri) && OAuthSignIn.answersSignIn(uri)) {
             val redirect = uri.toString()
             // The sign-in this redirect answers, found by its own `state`, so its result lands on that sign-in only
             // (#1150). One this process didn't start is still handed to the core, which refuses it, but its result

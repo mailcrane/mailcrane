@@ -301,11 +301,24 @@ pub(crate) async fn complete_with(
         // Wipes the decoded code it walks past (#2239 review).
         let state = mailcrane_core::oauth::redirect_state(&redirect_url)
             .ok_or(OAuthFailure::StateMismatch)?;
-        // Taken out, so a replayed redirect finds nothing, and counted as
+        // Checked in place first (#2504): a redirect with our `state` that
+        // `complete` would refuse anyway (another redirect URI, no code)
+        // leaves the sign-in for the real redirect. One that passes is
+        // taken out, so a replayed redirect finds nothing, and counted as
         // trading its code under the same lock, so the shared-grant guard
-        // sees it at every moment until it is in `finished`.
+        // sees it at every moment until it is in `finished`. A refusal from
+        // the provider (the user said no) ends the sign-in, with no trade.
         let (pending, _trading) = {
             let mut s = sessions();
+            let (pending, _) = s.pending.get(&state).ok_or(OAuthFailure::NoSuchSignIn)?;
+            match core::check_redirect(pending, &redirect_url) {
+                Ok(()) => {}
+                Err(core::OAuthError::Denied) => {
+                    s.pending.remove(&state);
+                    return Err(OAuthFailure::Denied);
+                }
+                Err(e) => return Err(e.into()),
+            }
             let pending = s
                 .pending
                 .remove(&state)
@@ -751,6 +764,77 @@ mod tests {
         drop(token);
         assert!(finished_access_token(&id).is_some());
         assert!(finished_access_token("no-such-sign-in").is_none());
+    }
+
+    /// #2504: a redirect that carries the right `state` but is refused
+    /// before the exchange (another authority, another path, no code)
+    /// leaves the started sign-in in place, so the real redirect that comes
+    /// after it still trades its code. One that is used still ends it.
+    #[tokio::test]
+    async fn a_refused_redirect_with_our_state_leaves_the_sign_in() {
+        let server = FakeTokenEndpoint::start().await.expect("server");
+        let start = oauth_begin(config(&server), None).expect("begin");
+        let url = url::Url::parse(&start.url).expect("url");
+        let q: HashMap<String, String> = url.query_pairs().into_owned().collect();
+        let code = server.authorize(
+            &q["code_challenge"],
+            "app.mailcrane:/oauth2redirect",
+            "client-1",
+        );
+        let state = &q["state"];
+        let roots = vec![server.root_cert_der().to_vec()];
+        for refused in [
+            format!("app.mailcrane://evil.example.org/oauth2redirect?code={code}&state={state}"),
+            format!("app.mailcrane://x@/oauth2redirect?code={code}&state={state}"),
+            format!("https://evil.example.org/oauth2redirect?code={code}&state={state}"),
+            format!("app.mailcrane:/other?code={code}&state={state}"),
+            format!("app.mailcrane:/oauth2redirect?state={state}"),
+            format!("app.mailcrane:/oauth2redirect?code=&state={state}"),
+        ] {
+            assert_eq!(
+                complete_with(refused.clone(), roots.clone()).await,
+                Err(OAuthFailure::StateMismatch),
+                "{refused}"
+            );
+        }
+        assert_eq!(
+            server.grants(),
+            Vec::<String>::new(),
+            "nothing was exchanged"
+        );
+
+        let real = format!("app.mailcrane:/oauth2redirect?code={code}&state={state}");
+        let id = complete_with(real.clone(), roots.clone())
+            .await
+            .expect("the real redirect still signs in");
+        assert!(finished_access_token(&id).is_some());
+        // Used: the same redirect again finds nothing.
+        assert_eq!(
+            complete_with(real, roots).await,
+            Err(OAuthFailure::NoSuchSignIn)
+        );
+    }
+
+    /// #2504: a refusal from the provider (the user said no) passes the
+    /// redirect check, so it ends the sign-in, as before.
+    #[tokio::test]
+    async fn a_denied_redirect_ends_the_sign_in() {
+        let server = FakeTokenEndpoint::start().await.expect("server");
+        let start = oauth_begin(config(&server), None).expect("begin");
+        let url = url::Url::parse(&start.url).expect("url");
+        let q: HashMap<String, String> = url.query_pairs().into_owned().collect();
+        let denied = format!(
+            "app.mailcrane:/oauth2redirect?error=access_denied&state={}",
+            q["state"]
+        );
+        assert_eq!(
+            complete_with(denied.clone(), vec![]).await,
+            Err(OAuthFailure::Denied)
+        );
+        assert_eq!(
+            complete_with(denied, vec![]).await,
+            Err(OAuthFailure::NoSuchSignIn)
+        );
     }
 
     #[tokio::test]

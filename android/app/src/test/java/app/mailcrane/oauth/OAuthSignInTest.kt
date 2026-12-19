@@ -32,6 +32,32 @@ class OAuthSignInTest {
         assertFalse(OAuthSignIn.isRedirect(null))
     }
 
+    // #2505: our redirect has no authority, so one naming a host, a port or
+    // userinfo isn't ours; an empty authority names none and still is.
+    @Test
+    fun aRedirectWithAnAuthorityIsRefused() {
+        assertFalse(OAuthSignIn.isRedirect(Uri.parse("app.mailcrane://evil/oauth2redirect?code=a&state=b")))
+        assertFalse(OAuthSignIn.isRedirect(Uri.parse("app.mailcrane://x@/oauth2redirect?code=a&state=b")))
+        assertFalse(OAuthSignIn.isRedirect(Uri.parse("app.mailcrane://:443/oauth2redirect?code=a&state=b")))
+        // #2537 review: Android reads these as no host, port or userinfo; the core refuses them.
+        assertFalse(OAuthSignIn.isRedirect(Uri.parse("app.mailcrane://@/oauth2redirect?code=a&state=b")))
+        assertFalse(OAuthSignIn.isRedirect(Uri.parse("app.mailcrane://:/oauth2redirect?code=a&state=b")))
+        assertFalse(OAuthSignIn.isRedirect(Uri.parse("app.mailcrane://:abc/oauth2redirect?code=a&state=b")))
+        assertTrue(OAuthSignIn.isRedirect(Uri.parse("app.mailcrane:///oauth2redirect?code=a&state=b")))
+        // The path as written, as the core reads it.
+        assertFalse(OAuthSignIn.isRedirect(Uri.parse("app.mailcrane:/%6Fauth2redirect?code=a&state=b")))
+    }
+
+    // #2504 review: a redirect with neither a code nor an error answers nothing.
+    @Test
+    fun onlyARedirectWithACodeOrAnErrorAnswersTheSignIn() {
+        assertTrue(OAuthSignIn.answersSignIn(Uri.parse("app.mailcrane:/oauth2redirect?code=a&state=b")))
+        assertTrue(OAuthSignIn.answersSignIn(Uri.parse("app.mailcrane:/oauth2redirect?error=access_denied&state=b")))
+        assertFalse(OAuthSignIn.answersSignIn(Uri.parse("app.mailcrane:/oauth2redirect?state=b")))
+        assertFalse(OAuthSignIn.answersSignIn(Uri.parse("app.mailcrane:/oauth2redirect?code=&state=b")))
+        assertFalse(OAuthSignIn.answersSignIn(null))
+    }
+
     @Test
     fun theRedirectUriIsAPrivateUseScheme() {
         // RFC 8252 §7.1: reverse domain of the app, single slash.
