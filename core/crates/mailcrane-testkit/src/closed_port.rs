@@ -102,9 +102,17 @@ mod tests {
         let err =
             TcpStream::connect((Ipv4Addr::LOCALHOST, closed.port())).expect_err("nothing listens");
         assert_eq!(err.kind(), ErrorKind::ConnectionRefused, "{err}");
-        // Through `localhost`, as the tests connect: `::1` refuses too.
-        let err = TcpStream::connect(("localhost", closed.port())).expect_err("nothing listens");
-        assert_eq!(err.kind(), ErrorKind::ConnectionRefused, "{err}");
+        // Through `localhost`, as the tests connect: `::1` refuses too. Only
+        // where `::1` works: with no IPv6 loopback, `localhost` can still
+        // list `::1`, whose error (not a refusal) comes last.
+        if TcpListener::bind((Ipv6Addr::LOCALHOST, 0)).is_ok() {
+            let err = TcpStream::connect((Ipv6Addr::LOCALHOST, closed.port()))
+                .expect_err("nothing listens");
+            assert_eq!(err.kind(), ErrorKind::ConnectionRefused, "{err}");
+            let err =
+                TcpStream::connect(("localhost", closed.port())).expect_err("nothing listens");
+            assert_eq!(err.kind(), ErrorKind::ConnectionRefused, "{err}");
+        }
     }
 
     #[test]
