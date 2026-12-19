@@ -460,7 +460,7 @@ line two
         assert_eq!(list.len(), 1);
         assert_eq!(list[0].id, id);
         assert_eq!(
-            list[0].subject, "Plans  X",
+            list[0].subject, "Plans X",
             "one line, no bidi controls (#333)"
         );
         assert_eq!(list[0].to, "Bob <bob@example.net>");

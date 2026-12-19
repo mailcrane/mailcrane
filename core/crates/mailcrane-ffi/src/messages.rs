@@ -143,13 +143,19 @@ pub(crate) fn one_line(text: &str) -> String {
         .collect()
 }
 
-/// [`one_line`] for text the app shows as a line of its own: subjects,
-/// attachment names, names and addresses (#314), list previews and
-/// recipient lines (#1468). Bidi controls are removed too, so an override can't
-/// reverse what's shown (`invoice\u{202E}fdp.exe` showing as
-/// `invoiceexe.pdf`, #315).
+/// Text the app shows as a line of its own: subjects, attachment names,
+/// names and addresses (#314), list previews and recipient lines (#1468).
+/// [`mailcrane_mime::line_chars`] (#2555): a line break or tab is a space,
+/// every other control character (ESC, BEL, NUL, C1) is dropped, as are
+/// bidi controls, so an override can't reverse what's shown
+/// (`invoice\u{202E}fdp.exe` showing as `invoiceexe.pdf`, #315). Then at
+/// most [`MAX_TEXT_CHARS`] chars.
 pub(crate) fn display_line(text: &str) -> String {
-    one_line(&mailcrane_mime::strip_bidi(text))
+    let mut line = mailcrane_mime::line_chars(text);
+    if let Some((cut, _)) = line.char_indices().nth(MAX_TEXT_CHARS) {
+        line.truncate(cut);
+    }
+    line
 }
 
 /// Whether [`display_bare`] drops `c`: a control character (C0 and C1),
@@ -482,12 +488,12 @@ pub struct TrackerInfo {
 impl From<TrackerHit> for TrackerInfo {
     fn from(hit: TrackerHit) -> Self {
         let service = match hit.kind {
-            TrackerKind::KnownService(name) => Some(one_line(&name)),
+            TrackerKind::KnownService(name) => Some(display_line(&name)),
             TrackerKind::Tiny | TrackerKind::Hidden => None,
         };
         Self {
             service,
-            domain: one_line(&hit.domain),
+            domain: display_line(&hit.domain),
         }
     }
 }
@@ -640,7 +646,7 @@ pub struct DisplayNameWarning {
 
 impl From<phishing::SenderCheck> for SenderCheck {
     fn from(c: phishing::SenderCheck) -> Self {
-        let domain = |d: Option<String>| d.map(|d| one_line(&d)).filter(|d| !d.is_empty());
+        let domain = |d: Option<String>| d.map(|d| display_line(&d)).filter(|d| !d.is_empty());
         Self {
             trusted: c.trusted,
             verdict: c.verdict.map(|v| match v {
@@ -658,7 +664,7 @@ impl From<phishing::SenderCheck> for SenderCheck {
                 // `normalise` already dropped any bidi control from the
                 // claimed address; the real one is the sender's From address,
                 // which may carry them in a quoted local part (#1696).
-                claimed: one_line(&w.claimed),
+                claimed: display_line(&w.claimed),
                 actual: display_line(&w.actual),
             }),
         }
@@ -1317,7 +1323,7 @@ fn render_body(
                     .into_iter()
                     .map(|l| LinkText {
                         href: l.href,
-                        text: one_line(&l.text),
+                        text: display_line(&l.text),
                     })
                     .collect(),
                 quoted_html,
@@ -1706,10 +1712,37 @@ pub(crate) mod tests {
 
         let rows = list_messages(path, folder.0, 0, 10).expect("list");
         let row = rows.first().expect("one row");
-        assert!(row.subject.starts_with("Line one  Line two "));
+        // #2555: CR LF is one space; NUL is dropped.
+        assert!(
+            row.subject.starts_with("Line one Line twox"),
+            "{}",
+            row.subject
+        );
         assert!(!row.subject.contains(['\r', '\n', '\0']));
         assert_eq!(row.subject.chars().count(), MAX_TEXT_CHARS);
         assert_eq!(row.from_name, "Ana Example");
+    }
+
+    /// #2555: the list's Subject, sender and preview keep no ESC, BEL or
+    /// C1 control, so a decoded `=1B[8m` can't reach the screen.
+    #[test]
+    fn the_list_shows_no_control_characters() {
+        let (_dir, path, folder) = setup();
+        let store = Store::open(&path).expect("store");
+        let mut m = header(folder, 1, 1_000);
+        m.subject = "Invoice\u{1B}[8mhidden\u{7}".into();
+        m.from_name = Some("Ana\u{85}\u{9B}31m".into());
+        m.from_addr = Some("ana\u{1B}@example.org".into());
+        m.snippet = "Pay\u{1B}]8;;x\u{7}now".into();
+        store.upsert_message_header(&m).expect("insert");
+        drop(store);
+
+        let rows = list_messages(path, folder.0, 0, 10).expect("list");
+        let row = rows.first().expect("one row");
+        assert_eq!(row.subject, "Invoice[8mhidden");
+        assert_eq!(row.from_name, "Ana 31m", "NEL is a line break");
+        assert_eq!(row.from_addr, "ana@example.org");
+        assert_eq!(row.snippet, "Pay]8;;xnow");
     }
 
     #[test]
@@ -3480,8 +3513,22 @@ b@example.net"
     #[test]
     fn display_line_removes_bidi_controls() {
         assert_eq!(display_line("invoice\u{202e}fdp.exe"), "invoicefdp.exe");
-        assert_eq!(display_line("a\u{2067}b\u{2069}\r\nc"), "ab  c");
+        assert_eq!(display_line("a\u{2067}b\u{2069}\r\nc"), "ab c");
         assert_eq!(display_line("שלום"), "שלום", "right-to-left letters stay");
+    }
+
+    /// #2555: a decoded Subject, name or preview keeps no control
+    /// character, and a line still holds at most `MAX_TEXT_CHARS` chars.
+    #[test]
+    fn display_line_drops_control_characters() {
+        assert_eq!(
+            display_line("Invoice\u{1B}[8mhidden\u{7}\u{85}x\u{0}y\tz"),
+            "Invoice[8mhidden xy z"
+        );
+        assert_eq!(
+            display_line(&"a".repeat(2000)).chars().count(),
+            MAX_TEXT_CHARS
+        );
     }
 
     /// #1468: the list preview drops the sender's bidi controls on every
@@ -4662,5 +4709,22 @@ b@example.net"
             2,
             "{names:?}"
         );
+    }
+
+    /// #2555 self-review: a link's text in the reader's link list keeps no
+    /// control character either.
+    #[test]
+    fn link_text_has_no_control_character() {
+        let inner = labelled(
+            "text/html",
+            "<p><a href=\"https://example.org/y\">Pay&#x1B;[8m&#7; now</a></p>",
+        );
+        let entity = parse_message(&inner).expect("parses");
+        let body = protected_body(ProtectedBody::Entity(&inner), Some(entity), false, false);
+        let MessageBody::Html { links, .. } = &body else {
+            panic!("expected HTML, got {body:?}");
+        };
+        assert_eq!(links.len(), 1, "{links:?}");
+        assert_eq!(links[0].text, "Pay[8m now");
     }
 }

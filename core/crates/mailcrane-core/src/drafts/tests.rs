@@ -684,6 +684,30 @@ fn a_draft_opened_from_the_server_keeps_its_bidi_marks_and_isolates() {
     assert_eq!(fields.body, "\u{5E9}\u{2067}abc\u{2069}\u{200F}\u{2028}x\n");
 }
 
+/// #2556 self-review: a draft's recipient name keeps RLM in a
+/// right-to-left name, but no isolate or embedding, even one left open,
+/// can reach the `<email>` after it (#1775); a line separator becomes a
+/// space.
+#[test]
+fn a_draft_recipient_keeps_its_marks_but_no_isolate() {
+    let fields = fields_of(
+        "From: ann@example.org\r\n\
+        To: =?utf-8?q?=D7=A9=E2=80=8F=E2=81=A7x=E2=81=A9=E2=80=A8Co?= <a@example.org>,\r\n \
+        =?utf-8?q?=E2=81=A7Bob?= <bob@example.org>,\r\n \
+        =?utf-8?q?=E2=80=ABAudit?= <audit@example.org>\r\n\
+        Subject: x\r\n\r\nbody\r\n"
+            .as_bytes(),
+    );
+    assert_eq!(
+        fields.to,
+        [
+            "\"\u{5E9}\u{200F}x Co\" <a@example.org>",
+            "Bob <bob@example.org>",
+            "Audit <audit@example.org>",
+        ]
+    );
+}
+
 /// #975, #989 review: this device's server copy carries the text and formatting but not the files
 /// (they stay in the local draft, so no oversized APPEND and no re-upload per autosave). A copy
 /// another client wrote with files opens here with them, byte for byte.
