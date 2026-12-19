@@ -193,7 +193,8 @@ impl ParsedMessage {
     /// such as an unfilled `{{MailBody}}` placeholder, isn't what the user
     /// read (#1277). An HTML part with no text (one image, perhaps with
     /// padding) gives [`Self::readable_text`] instead. Links keep their text,
-    /// not their address.
+    /// not their address. Control characters but line breaks and tabs, raw
+    /// or spelled as entities, are left out ([`crate::shown_chars`], #2539).
     #[must_use]
     pub fn shown_text(&self) -> Option<String> {
         self.html_or_plain_html()
@@ -201,5 +202,6 @@ impl ParsedMessage {
             // As the snippet decides it (#1277): preheader padding alone isn't text.
             .filter(|text| !crate::snippet::snippet(text).is_empty())
             .or_else(|| self.readable_text())
+            .map(|text| crate::shown_chars(&text))
     }
 }

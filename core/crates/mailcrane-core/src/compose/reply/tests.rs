@@ -255,3 +255,46 @@ fn replies_and_forwards_quote_the_folded_history_too() {
         forward.body_text
     );
 }
+
+/// An HTML message whose text spells control characters as entities.
+fn html_with_controls() -> ParsedMessage {
+    mailcrane_mime::parse_message(
+        b"From: Ana <ana@example.net>\r\nTo: me@example.org\r\nSubject: s\r\n\
+          MIME-Version: 1.0\r\nContent-Type: text/html; charset=utf-8\r\n\r\n\
+          <p>Ann&#x1B;[31m<br>Bob&#13;</p>\r\n",
+    )
+    .expect("parse")
+}
+
+/// No control character but a line feed in `body`.
+fn assert_no_controls(body: &str) {
+    assert!(
+        !body.chars().any(|c| c != '\n' && c.is_control()),
+        "{body:?}"
+    );
+}
+
+/// #2539: a reply quotes an HTML message's text without the control
+/// characters its entities spelled.
+#[test]
+fn a_reply_quotes_no_control_character_an_entity_spelled() {
+    let reply = draft(&html_with_controls(), ReplyKind::Reply);
+    assert_no_controls(&reply.body_text);
+    assert!(
+        reply.body_text.contains("> Ann[31m\n> Bob\n"),
+        "{:?}",
+        reply.body_text
+    );
+}
+
+/// #2539: so does a forward.
+#[test]
+fn a_forward_carries_no_control_character_an_entity_spelled() {
+    let forward = draft(&html_with_controls(), ReplyKind::Forward);
+    assert_no_controls(&forward.body_text);
+    assert!(
+        forward.body_text.ends_with("\nAnn[31m\nBob\n"),
+        "{:?}",
+        forward.body_text
+    );
+}

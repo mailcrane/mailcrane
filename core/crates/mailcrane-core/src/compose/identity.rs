@@ -114,7 +114,7 @@ pub(crate) struct Sender {
 /// signature, else its HTML one as safe text
 /// ([`mailcrane_mime::html_signature_text`]), else empty, when the
 /// account's own signature is used. Either way it goes through
-/// [`signature_chars`]: the HTML one's text drops every invisible character
+/// [`mailcrane_mime::draft_chars`]: the HTML one's text drops every invisible character
 /// its entities spelled (`&#x200B;`, `&zwnj;`, `&#x202E;`), which the JMAP
 /// cleaning can't see before they are decoded, apart from a joiner a word
 /// or an emoji needs ([`mailcrane_mime::joiner_in_word`], #2486
@@ -123,51 +123,16 @@ pub(crate) struct Sender {
 /// counts as none.
 #[must_use]
 pub fn identity_signature(identity: &StoredIdentity) -> String {
-    let text = signature_chars(&identity.text_signature);
+    let text = mailcrane_mime::draft_chars(&identity.text_signature);
     if !text.trim().is_empty() {
         return text;
     }
     if identity.html_signature.trim().is_empty() {
         return String::new();
     }
-    signature_chars(&mailcrane_mime::html_signature_text(
+    mailcrane_mime::draft_chars(&mailcrane_mime::html_signature_text(
         &identity.html_signature,
     ))
-}
-
-/// `text` as a signature in compose may hold it (#2506): a tab is a space;
-/// a control that breaks a line (CR LF, a lone CR, NEL U+0085, VT, FF) is a
-/// line feed, so the words either side stay apart (#2538 review); any other
-/// control character (ESC, BEL, NUL, the other C1 controls) is dropped, since one can recolour or hide text where the
-/// signature is shown or copied; line breaks stay. Invisible characters go
-/// too, apart from a joiner or selector the word around it needs
-/// ([`mailcrane_mime::joiner_in_word`]). It only takes characters out (and
-/// a tab for a space), so it never makes the text longer: the cap is the
-/// JMAP read's, on the stored row, before this.
-fn signature_chars(text: &str) -> String {
-    let mut chars: Vec<char> = Vec::with_capacity(text.len());
-    let mut it = text.chars().peekable();
-    while let Some(c) = it.next() {
-        chars.push(match c {
-            '\t' => ' ',
-            '\r' => {
-                // CR LF is one line break, not two.
-                it.next_if_eq(&'\n');
-                '\n'
-            }
-            '\u{0B}' | '\u{0C}' | '\u{85}' => '\n',
-            c => c,
-        });
-    }
-    chars
-        .iter()
-        .enumerate()
-        .filter(|&(i, &c)| {
-            (c == '\n' || !c.is_control())
-                && (!mailcrane_mime::is_invisible(c) || mailcrane_mime::joiner_in_word(&chars, i))
-        })
-        .map(|(_, &c)| c)
-        .collect()
 }
 
 /// `list` as recipient entries for a compose field (`Name <email>`), as a
