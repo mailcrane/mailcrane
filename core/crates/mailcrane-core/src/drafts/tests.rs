@@ -668,6 +668,22 @@ fn a_draft_opened_from_the_server_has_no_control_character() {
     assert_eq!(fields.subject, "Hi[31m");
 }
 
+/// #2557 review: a draft is the user's own text, so its bidi marks and
+/// isolates stay as they were saved (a mixed RTL/LTR Subject keeps its
+/// order, and the next save uploads the same text); only an override goes
+/// from the Subject.
+#[test]
+fn a_draft_opened_from_the_server_keeps_its_bidi_marks_and_isolates() {
+    let fields = fields_of(
+        "From: ann@example.org\r\n\
+        Subject: =?utf-8?q?=D7=A9=D7=9C=D7=95=D7=9D=E2=80=8F_v2=E2=80=AE?=\r\n\r\n\
+        \u{5E9}\u{2067}abc\u{2069}\u{200F}\u{2028}x\r\n"
+            .as_bytes(),
+    );
+    assert_eq!(fields.subject, "\u{5E9}\u{5DC}\u{5D5}\u{5DD}\u{200F} v2");
+    assert_eq!(fields.body, "\u{5E9}\u{2067}abc\u{2069}\u{200F}\u{2028}x\n");
+}
+
 /// #975, #989 review: this device's server copy carries the text and formatting but not the files
 /// (they stay in the local draft, so no oversized APPEND and no re-upload per autosave). A copy
 /// another client wrote with files opens here with them, byte for byte.

@@ -57,7 +57,7 @@ pub use listed::{
 pub use model::{Address, AttachmentInfo, Disposition, ParsedMessage, Priority, UnsanitisedHtml};
 pub use quote::{split_html_quote, split_plain_quote};
 pub use snippet::{html_snippet, looks_like_html};
-pub use text_chars::{draft_chars, line_chars, shown_chars};
+pub use text_chars::{draft_chars, line_chars, own_chars, own_line_chars, shown_chars};
 
 /// The priority given by `X-Priority`, `Importance` and `Priority` header
 /// values (#264): for clients that get the header values on their own, as

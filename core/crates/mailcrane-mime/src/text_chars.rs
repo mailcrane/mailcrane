@@ -1,6 +1,7 @@
 //! Text another sender wrote, as Mailcrane may show or quote it
 //! ([`shown_chars`]), use it as a signature ([`draft_chars`]) or put it on
-//! one line such as a Subject ([`line_chars`]) (#2506, #2539, #2549).
+//! one line such as a Subject ([`line_chars`]) (#2506, #2539, #2549); the
+//! user's own draft text keeps more ([`own_chars`], [`own_line_chars`]).
 
 /// `text` with every character that breaks a line (CR LF, a lone CR, NEL
 /// U+0085, VT, FF, and the line and paragraph separators U+2028 and
@@ -80,9 +81,59 @@ pub fn line_chars(text: &str) -> String {
         .collect()
 }
 
+/// The user's own text from a draft, as another device or an outbox copy
+/// stored it, put back for editing (#2557 review): CR LF and a lone CR are
+/// a line feed, every other control character but LF and tab is dropped,
+/// and everything else stays as the user wrote it, bidi marks, isolates and
+/// line separators included, so the next save uploads what was there.
+#[must_use]
+pub fn own_chars(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut it = text.chars().peekable();
+    while let Some(c) = it.next() {
+        match c {
+            '\r' => {
+                it.next_if_eq(&'\n');
+                out.push('\n');
+            }
+            '\n' | '\t' => out.push(c),
+            c if c.is_control() => {}
+            c => out.push(c),
+        }
+    }
+    out
+}
+
+/// A draft's own Subject (#2557 review): one line, as [`line_chars`], but
+/// only bidi embeddings, overrides and isolates go; the marks (LRM, RLM,
+/// ALM) keep a mixed RTL and LTR Subject in the order the user saved it.
+#[must_use]
+pub fn own_line_chars(text: &str) -> String {
+    lines_of(text, ' ')
+        .map(|c| if c == '\n' { ' ' } else { c })
+        .filter(|&c| !c.is_control() && !crate::is_bidi_override(c))
+        .collect()
+}
+
 #[cfg(test)]
 mod tests {
-    use super::{draft_chars, line_chars, shown_chars};
+    use super::{draft_chars, line_chars, own_chars, own_line_chars, shown_chars};
+
+    #[test]
+    fn own_text_drops_controls_but_keeps_bidi_and_separators() {
+        assert_eq!(
+            own_chars("a\u{1B}[1m\r\nb\rc\t\u{7}d\u{2067}e\u{2069}\u{200F}f\u{2028}g"),
+            "a[1m\nb\nc\td\u{2067}e\u{2069}\u{200F}f\u{2028}g"
+        );
+    }
+
+    #[test]
+    fn an_own_subject_is_one_line_and_keeps_the_marks() {
+        assert_eq!(
+            own_line_chars("a\u{202E}b\u{200F}c\r\nTo: x\u{1B}\ty"),
+            "ab\u{200F}c To: x y"
+        );
+    }
 
     #[test]
     fn one_line_has_spaces_for_line_breaks_and_no_controls() {
