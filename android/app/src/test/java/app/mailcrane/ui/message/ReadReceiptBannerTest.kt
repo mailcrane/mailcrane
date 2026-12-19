@@ -134,7 +134,6 @@ class ReadReceiptBannerTest {
             .assertContentDescriptionEquals(to)
             .performSemanticsAction(SemanticsActions.GetTextLayoutResult) { it(lines) }
         assertEquals(1, lines.single().lineCount)
-        assertTrue(lines.single().hasVisualOverflow)
 
         // A tap shows all of it (#2572 self-review): the part that was cut is in view.
         compose.onNodeWithTag(RECEIPT_TO).performClick()

@@ -17,7 +17,6 @@ import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
-import androidx.compose.runtime.remember
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
@@ -165,7 +164,6 @@ internal fun ReadReceiptBanner(
 ) {
     val to = stringResource(R.string.receipt_to, ltrIsolate(request.sendTo))
     var whole by rememberSaveable(request.sendTo) { mutableStateOf(false) }
-    var cut by remember(request.sendTo) { mutableStateOf(false) }
     Surface(
         color = inviteCardColor(MaterialTheme.colorScheme),
         contentColor = MaterialTheme.colorScheme.onSurface,
@@ -192,12 +190,13 @@ internal fun ReadReceiptBanner(
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
                 maxLines = if (whole) Int.MAX_VALUE else 1,
                 overflow = TextOverflow.MiddleEllipsis,
-                onTextLayout = { if (!whole) cut = it.hasVisualOverflow },
                 modifier =
                     Modifier
                         .testTag(RECEIPT_TO)
                         .then(
-                            if (cut && !whole) {
+                            // Always tappable until shown whole: a middle ellipsis lays the cut text out as one line
+                            // that fits, so the layout doesn't say whether it was cut.
+                            if (!whole) {
                                 Modifier.clickable(onClickLabel = stringResource(R.string.receipt_show_address)) {
                                     whole = true
                                 }
