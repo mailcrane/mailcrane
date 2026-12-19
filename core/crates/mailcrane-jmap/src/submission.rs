@@ -152,7 +152,8 @@ fn clean_text(v: Option<&Value>, max: usize) -> String {
     clean(v, max, true)
 }
 
-/// A signature: line breaks kept, other control characters and everything
+/// A signature: line breaks kept (a lone CR, NEL, VT or FF as one, a CR LF
+/// as one, #2538 review), other control characters and everything
 /// [`is_invisible`] lists taken out as for [`clean_text`], capped at
 /// [`MAX_SIGNATURE_CHARS`].
 fn clean_signature(v: Option<&Value>) -> String {
@@ -169,12 +170,24 @@ fn clean_signature(v: Option<&Value>) -> String {
 /// character after it, as `joiner::joiner_in_word` needs.
 fn clean(v: Option<&Value>, max: usize, single_line: bool) -> String {
     let window = max.saturating_mul(4);
-    let chars: Vec<char> = v
+    let mut chars: Vec<char> = v
         .and_then(Value::as_str)
         .unwrap_or_default()
         .chars()
         .take(window.saturating_add(1))
         .collect();
+    if !single_line {
+        // A control that breaks a line (a lone CR, NEL, VT, FF) is a line
+        // feed, so the words either side stay apart (#2538 review); the CR
+        // of a CR LF is left for the filter to drop, as the LF breaks the
+        // line. One character for one, so the joiner rule's indexes hold.
+        for i in 0..chars.len() {
+            let crlf = chars[i] == '\r' && chars.get(i + 1) == Some(&'\n');
+            if !crlf && matches!(chars[i], '\r' | '\u{0B}' | '\u{0C}' | '\u{85}') {
+                chars[i] = '\n';
+            }
+        }
+    }
     let mut out: String = chars
         .iter()
         .take(window)
@@ -757,6 +770,30 @@ mod tests {
                 "{input:?}"
             );
         }
+    }
+
+    /// #2538 review: a signature from the server keeps its words apart where
+    /// a control breaks the line: a lone CR, NEL, VT or FF is a line feed,
+    /// a CR LF is one, and ESC is still dropped. A name, one line, drops
+    /// them all.
+    #[test]
+    fn a_line_breaking_control_in_a_signature_is_a_line_break() {
+        for (input, want) in [
+            ("Ann\rSales", "Ann\nSales"),
+            ("Ann\r\nSales", "Ann\nSales"),
+            ("Ann\r\rSales", "Ann\n\nSales"),
+            ("A.\u{85}Bob", "A.\nBob"),
+            ("A.\u{0B}Bob", "A.\nBob"),
+            ("A.\u{0C}Bob", "A.\nBob"),
+            ("Ann\u{1B}Sales", "AnnSales"),
+            ("Ann\r", "Ann\n"),
+        ] {
+            assert_eq!(clean_signature(Some(&json!(input))), want, "{input:?}");
+        }
+        assert_eq!(
+            clean_text(Some(&json!("Ann\rSales")), MAX_NAME_CHARS),
+            "AnnSales"
+        );
     }
 
     /// #2489 review: a server string far longer than the cap is read only
