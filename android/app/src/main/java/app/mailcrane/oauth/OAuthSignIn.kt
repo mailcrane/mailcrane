@@ -202,7 +202,7 @@ object OAuthSignIn {
     ): Long? {
         val url =
             try {
-                Uri.parse(oauthBegin(provider, loginHint).url)
+                Uri.parse(oauthBegin(provider, hintToSend(loginHint)).url)
             } catch (_: OAuthFailure) {
                 return null
             }
@@ -210,6 +210,14 @@ object OAuthSignIn {
         if (!open(context, url)) return null
         return begin(owner, url.getQueryParameter("state"))
     }
+
+    /**
+     * The login hint passed to the core: none for one that isn't well-formed UTF-16 (#2565 review). The email field
+     * takes a pasted lone surrogate, and the core's string converter would throw on it, outside the `OAuthFailure`
+     * [start] catches, and take the app down. A hint only fills in the provider's sign-in page, so it can go.
+     */
+    @VisibleForTesting
+    internal fun hintToSend(loginHint: String?): String? = loginHint?.takeIf { isWellFormedUtf16(it) }
 
     // The tab opens in a task of its own (#1953 review): MainActivity is singleTask, so a launcher tap brings
     // its task back to MainActivity and closes what's above it, which would close a tab left open there while
