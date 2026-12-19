@@ -241,7 +241,7 @@ pr-sweep prints an `ALERTS` table (#2012), one row per case, each saying what to
 
 - `NIGHTLY-FAILED`: the newest completed scheduled `nightly.yml` run failed; the row has the run link and the failing job.
 - `FLAKY-UNSPECCED`: an open issue with "flake" or "flaky" in its title, or the `flaky` label, over 30 min old without `agent-ready` (held issues are left out).
-- `FLAKY REPEAT` (its own block under FLAKY, #2553): a test that failed in CI in 2 or more distinct PRs (or `main`) in 7 days, from re-run passes, merge-queue ejections and failed pushes to `main`, with its open `Flaky:` issue or `UNFILED`; an UNFILED or flaked-again row fails the sweep.
+- `FLAKY REPEAT` (its own block under FLAKY, #2553): a test that failed in CI in 2 or more distinct PRs (or `main`) in 7 days, from re-run passes, merge-queue ejections and failed pushes to `main`, with its open `Flaky:` issue or `UNFILED`; an UNFILED or flaked-again row fails the sweep. A real break of `main` fails the same test in each queue group, so the row can mean a break, not a flake: check `main` first.
 - `FINDINGS-STALE`: a `fleet` PR with an unresolved review thread newer than its head commit and over 45 min old; over 90 min the row says to re-dispatch the owner.
 - `QUEUE BLOCKED`: a cleared PR, waiting on its owner or auto-queue, still not queued 10 min after auto-queue's note on its head; the row gives the note's reason (its first refusal of that head) and the owner (#2128).
 - `STAGE-WAIT`: a fleet PR waiting too long for the seat that owns its next step (review 90 min, queue 60 min, push after findings 120 min), with the owner and the action; one row per PR where `UNQUEUED`, `QUEUE BLOCKED` or `FINDINGS-STALE` already names it (#2129).

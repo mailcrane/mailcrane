@@ -2108,7 +2108,7 @@ $frCalls = New-Object System.Collections.Generic.List[object]
 $frGh = { param($a) $frCalls.Add($a); '{"total_count":1,"workflow_runs":[{"id":5,"run_attempt":1,"conclusion":"failure","event":"merge_group","head_sha":"x","head_branch":"gh-readonly-queue/main/pr-5-ab","created_at":"2026-12-12T09:00:00Z"}]}' }.GetNewClosure()
 $frRes = & (New-FlakyLiveIo $frGh 'o/n' $flNow).FailedRuns
 $frQ = [uri]::UnescapeDataString("$($frCalls[0][1])")
-Check (@($frRes.Runs).Count -eq 1 -and $frQ -match 'status=failure' -and $frQ -match 'created=>=2026-12-05T12:00:00Z') "FLAKY REPEAT: the live reader lists failed runs since 7 days ago (got '$frQ')"
+Check (@($frRes.Runs).Count -eq 2 -and $frQ -match 'event=merge_group' -and $frQ -match 'created=>=2026-12-05T12:00:00Z') "FLAKY REPEAT: the live reader lists failed runs since 7 days ago (got '$frQ')"
 # (10) end to end: -Out json has flakyRepeat, exit 1 only for a flagged row
 $rpDir = Join-Path ([IO.Path]::GetTempPath()) "pr-sweep-rep-e2e-$PID"
 New-Item -ItemType Directory -Force $rpDir | Out-Null
@@ -2126,6 +2126,49 @@ try {
         Check ($LASTEXITCODE -eq $case.Exit -and $t -match 'FLAKY REPEAT' -and $t -match '\d+ repeat flake\(s\) to file') "FLAKY REPEAT: the table prints the block and exit is $($case.Exit) ($($case.Name)): exit $LASTEXITCODE"
     }
 } finally { Remove-Item -Recurse -Force -LiteralPath $rpDir -ErrorAction SilentlyContinue }
+
+
+# Review of #2568: a cancelled queue ejection counts; a failed fill is retried; the fill is capped; unknown counts once.
+$rpCanc = @((New-FlRun 200 'cancelled' 'merge_group' ('b' * 40) '2026-12-12T08:00:00Z' 1 'gh-readonly-queue/main/pr-5-abc123'), (New-FlRun 250 'cancelled' 'merge_group' ('b' * 40) '2026-12-12T09:00:00Z' 1 'gh-readonly-queue/main/pr-6-abc123'))
+$rpC1 = Get-RpRows (New-RpFix $rpCanc @() $rpJobs $rpLogs)
+Check (@($rpC1.Rows).Count -eq 1 -and $rpC1.Rows[0].hits -eq 2) 'FLAKY REPEAT: two cancelled merge_group runs whose test step failed count'
+$rpC2 = Get-RpRows (New-RpFix $rpCanc @() @{ '200/1' = @((New-FlJob 2001 'test' 'Run cargo xtask ci --strict --only test' 'cancelled')); '250/1' = @((New-FlJob 2501 'test' 'Run cargo xtask ci --strict --only test' 'cancelled')) } $rpLogs)
+Check (@($rpC2.Rows).Count -eq 0) 'FLAKY REPEAT: a merge_group run that was only cancelled is no hit'
+$rpC3 = Get-RpRows (New-RpFix @() $rpCanc $rpJobs $rpLogs)
+Check (@($rpC3.Rows).Count -eq 1) 'FLAKY REPEAT: the 7-day fill counts cancelled runs too'
+$frG = New-Object System.Collections.Generic.List[object]
+$frGh2 = { param($a) $frG.Add($a); '{"total_count":0,"workflow_runs":[]}' }.GetNewClosure()
+$null = & (New-FlakyLiveIo $frGh2 'o/n' $flNow).FailedRuns
+Check (-not ("$($frG | ForEach-Object { $_[1] })" -match 'status=') -and "$($frG | ForEach-Object { $_[1] })" -match 'event=merge_group' -and "$($frG | ForEach-Object { $_[1] })" -match 'event=push&branch=main') 'FLAKY REPEAT: the live fill lists the queue and main runs by event, with no status filter'
+# a failed fill is retried even when the 24 h listing already filled the ledger
+$stR = Read-FlakyState ''
+$stR.listing = @{ at = $flNow.ToString('o'); runs = @((& $rpQ 200 5 '2026-12-12T08:00:00Z')); capped = $false }
+$ioR = New-FlakyFixtureIo (New-RpFix @() @((& $rpQ 250 6 '2026-12-10T09:00:00Z')) $rpJobs $rpLogs)
+$good = $ioR.FailedRuns; $ioR.FailedRuns = { $null }
+$null = Get-FlakyRepeatRows $ioR $stR $flNow @()
+Check (@($stR.hits).Count -eq 1 -and -not $stR.repeatFilledAt) 'FLAKY REPEAT: a failed fill leaves the ledger with the 24 h hit and no filled mark'
+$ioR.FailedRuns = $good
+$rpR = Get-FlakyRepeatRows $ioR $stR $flNow.AddMinutes(11) @()
+Check (@($rpR.Rows).Count -eq 1 -and $stR.repeatFilledAt) 'FLAKY REPEAT: the fill is retried while the ledger already has hits'
+# a fill that could not read a run's jobs is not marked done
+$ioB = New-FlakyFixtureIo (New-RpFix @() @((& $rpQ 250 6 '2026-12-10T09:00:00Z')) @{} @{})
+$stB = Read-FlakyState ''
+$null = Get-FlakyRepeatRows $ioB $stB $flNow @()
+Check (-not $stB.repeatFilledAt) 'FLAKY REPEAT: a fill with an unreadable run is not marked done'
+# the fill reads at most 40 runs per sweep and goes on in the next
+$many = @(1..50 | ForEach-Object { New-FlRun (1000 + $_) 'cancelled' 'merge_group' ('b' * 40) '2026-12-11T09:00:00Z' 1 "gh-readonly-queue/main/pr-$_-abc" })
+$manyJobs = @{}; foreach ($i in 1..50) { $manyJobs["$(1000 + $i)/1"] = @((New-FlJob (5000 + $i))) }
+$manyLogs = @{}; foreach ($i in 1..50) { $manyLogs["$(5000 + $i)"] = $rpLog }
+$cm = New-FlCounter (New-FlakyFixtureIo (New-RpFix @() $many $manyJobs $manyLogs))
+$stM = Read-FlakyState ''
+$rm = Get-FlakyRepeatRows $cm.Io $stM $flNow @()
+$jobCalls1 = $cm.Count.n
+Check (-not $stM.repeatFilledAt -and ($rm.Notes -join ' ') -match 'goes on in the next sweep' -and $stM.jobs.Count -eq 40) "FLAKY REPEAT: the fill reads 40 runs per sweep (read $($stM.jobs.Count))"
+$null = Get-FlakyRepeatRows $cm.Io $stM $flNow.AddMinutes(1) @()
+Check ($stM.repeatFilledAt -and $stM.jobs.Count -eq 50) 'FLAKY REPEAT: the next sweep finishes the fill'
+# hits with no PR number count once together
+$rpU = Get-RpRows (New-RpFix @((New-FlRun 200 'cancelled' 'merge_group' ('b' * 40) '2026-12-12T08:00:00Z' 1 'x/y'), (New-FlRun 250 'cancelled' 'merge_group' ('b' * 40) '2026-12-12T09:00:00Z' 1 'x/z')) @() $rpJobs $rpLogs)
+Check (@($rpU.Rows).Count -eq 0) 'FLAKY REPEAT: hits with no PR number are one count'
 
 if ($failed -gt 0) { exit 1 }
 Write-Host 'ok'
