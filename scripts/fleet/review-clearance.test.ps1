@@ -166,6 +166,28 @@ $b = @{ name = 'ci-ok'; detailsUrl = 'u2'; conclusion = 'SUCCESS' }
 Check (@(Merge-CiRuns @($a) @($b, $a)).Count -eq 2) 'Merge-CiRuns adds a run the rollup lacks, once, and not one it has'
 Check (@(Merge-CiRuns @() @()).Count -eq 0 -and @(Merge-CiRuns @($a) @()).Count -eq 1) 'Merge-CiRuns with nothing to add keeps the rollup'
 
+# #2531: a rollup's ci-ok counts only from ci.yml. The run lookup answers from $script:runPaths (id -> path); a run
+# of another repository would 404 on repos/$Repo/actions/runs/<id>, which is a failed lookup (fail closed).
+function Roll([string] $Id, [string] $Conc = 'SUCCESS') { [pscustomobject]@{ name = 'ci-ok'; conclusion = $Conc; detailsUrl = "https://github.com/o/r/actions/runs/$Id/job/1" } }
+$script:runPaths = @{ '7' = '.github/workflows/ci.yml'; '8' = '.github/workflows/evil.yml'; '9' = '.github/workflows/ci.yml.disabled'; '10' = '.github/workflows/ci.yaml'; '11' = 'sub/.github/workflows/ci.yml' }
+$k = Select-CiWorkflowRuns 'o/r' @((Roll '8'), (Roll '7' 'FAILURE')) @{}
+Check (@($k).Count -eq 1 -and $k[0].conclusion -eq 'FAILURE') "a rollup ci-ok from another workflow is dropped; ci.yml's red one stays"
+foreach ($id in '8', '9', '10', '11') {
+    $k = Select-CiWorkflowRuns 'o/r' @(Roll $id) @{}
+    Check ($null -ne $k -and @($k).Count -eq 0) "run $id ($($script:runPaths[$id])) is not ci.yml: dropped, not a failed read"
+}
+$k = Select-CiWorkflowRuns 'o/r' @([pscustomobject]@{ name = 'ci-ok'; detailsUrl = 'https://ci.example.com/build/5' }, [pscustomobject]@{ name = 'ci-ok'; detailsUrl = '' }, [pscustomobject]@{ name = 'ci-ok'; detailsUrl = 'https://github.com/o/r/actions/runs/007/job/1' }, [pscustomobject]@{ name = 'ci-ok'; detailsUrl = 'https://github.com/o/r/actions/runs/7x/job/1' }) @{}
+Check ($null -ne $k -and @($k).Count -eq 0) 'a details_url that is no Actions run (or has a bad id) is dropped'
+$k = Select-CiWorkflowRuns 'o/r' @([pscustomobject]@{ name = 'ci-ok'; detailsUrl = 'https://github.com/other/repo/actions/runs/7/job/1' }) @{}
+Check ($null -ne $k -and @($k).Count -eq 0) "a run of another repository is dropped without a lookup (it would 404)"
+$script:runPaths = @{}
+Check ($null -eq (Select-CiWorkflowRuns 'o/r' @(Roll '7') @{})) 'a failed or empty run lookup is $null, not a pass'
+$script:runPaths = @{ '7' = '.github/workflows/ci.yml' }
+$script:lookups = 0
+function Invoke-Gh([string[]] $Arguments) { $script:lookups++; return '.github/workflows/ci.yml' }
+$k = Select-CiWorkflowRuns 'o/r' @((Roll '7'), (Roll '7'), (Roll '7' 'FAILURE')) @{}
+Check (@($k).Count -eq 3 -and $script:lookups -eq 1) "each run id is looked up once (got $($script:lookups) calls)"
+
 if ($failed -gt 0) { Write-Output "$failed check(s) failed"; exit 1 }
 Write-Output 'all checks passed'
 exit 0

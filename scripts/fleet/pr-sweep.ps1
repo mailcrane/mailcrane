@@ -487,7 +487,7 @@ $UnqueuedMinutes = 10
 # review's, #2129). Each is asked only for a PR it decides: ready, green and not cleared
 # (review's), or cleared without a QA pass (QA's), so a draft, red, queued or cleared PR costs no call.
 function Get-SweepRows($Data, [datetime] $At, [scriptblock] $ClearedOf, [scriptblock] $QaOf = $null,
-        [scriptblock] $FindingsOf = $null, [scriptblock] $QaFindingsOf = $null, [scriptblock] $HeadRunsOf = $null) {
+        [scriptblock] $FindingsOf = $null, [scriptblock] $QaFindingsOf = $null, [scriptblock] $HeadRunsOf = $null, [scriptblock] $CiWorkflowOf = $null) {
     $rows = @()
     foreach ($pr in $Data.data.repository.pullRequests.nodes) {
         $labels = @($pr.labels.nodes | ForEach-Object { $_.name })
@@ -502,10 +502,21 @@ function Get-SweepRows($Data, [datetime] $At, [scriptblock] $ClearedOf, [scriptb
         if ($commit -and $commit.statusCheckRollup) {
             $checks = @($commit.statusCheckRollup.contexts.nodes | Where-Object { $_.name })
         }
+        # A rollup ci-ok counts only from ci.yml ($CiWorkflowOf, #2531), as in merge.ps1: others are dropped, and a failed
+        # lookup drops them all and skips the head-runs read, so the PR reads as not green, never as green.
+        $ciLookupFailed = $false
+        if ($CiWorkflowOf) {
+            $rollupCi = @($checks | Where-Object { $_.name -eq 'ci-ok' })
+            if ($rollupCi.Count -gt 0) {
+                $fromCi = & $CiWorkflowOf $rollupCi
+                if ($null -eq $fromCi) { $ciLookupFailed = $true }
+                $checks = @(@($checks | Where-Object { $_.name -ne 'ci-ok' }) + $(if ($null -ne $fromCi) { @($fromCi) } else { @() }))
+            }
+        }
         # A dispatched run (workflow_dispatch, #2441) is not in the rollup. Only for a ready PR whose rollup has no ci-ok at
         # all are the head's own check runs read ($HeadRunsOf), exactly when merge.ps1 reads them: a rollup ci-ok decides
         # alone, so both agree. A failed read leaves the rollup's view.
-        if ($HeadRunsOf -and -not $pr.isDraft -and $pr.headRefOid -and -not ($checks | Where-Object { $_.name -eq 'ci-ok' })) {
+        if ($HeadRunsOf -and -not $ciLookupFailed -and -not $pr.isDraft -and $pr.headRefOid -and -not ($checks | Where-Object { $_.name -eq 'ci-ok' })) {
             $headRuns = & $HeadRunsOf "$($pr.headRefOid)"
             if ($null -ne $headRuns) { $checks = @(Merge-CiRuns $checks @($headRuns)) }
         }
@@ -1336,7 +1347,10 @@ $qaFindingsOf = if ($Json) {
 # A dispatched run's ci-ok (#2441): a fixture has none; a live sweep asks once per head.
 $headRunsCache = @{}
 $headRunsOf = if ($Json) { { param($sha) @() } } else { { param($sha) if (-not $headRunsCache.ContainsKey($sha)) { $headRunsCache[$sha] = Read-HeadCiRuns $Repo $sha 'ci-ok' }; $headRunsCache[$sha] }.GetNewClosure() }
-$rows = Get-SweepRows $data $Now.ToUniversalTime() $clearedOf $qaOf $findingsOf $qaFindingsOf $headRunsOf
+# The rollup's ci-ok must be ci.yml's (#2531): a fixture has no runs to look up; a live sweep asks once per run id.
+$runPathCache = @{}
+$ciWorkflowOf = if ($Json) { $null } else { { param($runs) Select-CiWorkflowRuns $Repo $runs $runPathCache }.GetNewClosure() }
+$rows = Get-SweepRows $data $Now.ToUniversalTime() $clearedOf $qaOf $findingsOf $qaFindingsOf $headRunsOf $ciWorkflowOf
 $flagged = @($rows | Where-Object { $_.Flags })
 $stateOf = if ($Json) {
     { param($n) $v = $data.issueStates."$n"; if ($v) { "$v" } else { $null } }

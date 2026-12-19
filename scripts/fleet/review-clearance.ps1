@@ -78,6 +78,45 @@ function Select-NewestRun($Runs) {
     return $newest[0]
 }
 
+# The one workflow file whose ci-ok counts (#2447, #2531): the constant lives here only.
+$CiWorkflowPath = '.github/workflows/ci.yml'
+
+# The Actions run id in a check's details_url (.../actions/runs/<id>/job/<job>), or $null for anything else (a
+# third-party status, an empty or malformed url, an id with non-digits).
+function Get-RunId([string] $DetailsUrl) {
+    if ("$DetailsUrl" -match '^https://github\.com/[^/]+/[^/]+/actions/runs/([1-9]\d*)(/|$)') { return $Matches[1] }
+    return $null
+}
+
+# The workflow file a run belongs to (its `path`, e.g. .github/workflows/ci.yml), or $null when the lookup fails or
+# answers nothing. $Cache (run id -> path) makes each run id one call.
+function Get-RunWorkflowPath([string] $Repo, [string] $RunId, [hashtable] $Cache) {
+    if (-not $Cache.ContainsKey($RunId)) {
+        $p = Invoke-Gh @('api', "repos/$Repo/actions/runs/$RunId", '--jq', '.path')
+        # A failure is not cached: a hiccup must not fail every later check of the same run.
+        if ($null -eq $p -or -not "$p".Trim()) { return $null }
+        $Cache[$RunId] = "$p".Trim()
+    }
+    return $Cache[$RunId]
+}
+
+# The rollup's runs (#2531) that belong to $Workflow, so a pull_request run of another workflow with a job named
+# ci-ok can't pass the gate. A run whose details_url is no Actions run is dropped; a failed lookup returns $null
+# (the caller refuses or reads it as not green, never as a pass). The path is an exact match, as in Read-HeadCiRuns.
+function Select-CiWorkflowRuns([string] $Repo, $Runs, [hashtable] $Cache = @{}, [string] $Workflow = $CiWorkflowPath) {
+    $kept = New-Object System.Collections.Generic.List[object]
+    foreach ($run in @($Runs | Where-Object { $_ })) {
+        $id = Get-RunId "$($run.detailsUrl)"
+        if ($null -eq $id) { continue }
+        # A run of another repository (a fork, a required workflow) is not ci.yml's: dropped, not looked up (it would 404).
+        if ("$($run.detailsUrl)" -notmatch "^https://github\.com/$([regex]::Escape($Repo))/actions/runs/") { continue }
+        $path = Get-RunWorkflowPath $Repo $id $Cache
+        if ($null -eq $path) { return $null }
+        if ($path -eq $Workflow) { $kept.Add($run) }
+    }
+    return , $kept.ToArray()
+}
+
 # The head commit's check runs named $Name (#2441), as Select-NewestRun reads them (the shape of a PR's
 # statusCheckRollup: upper-case status and conclusion, startedAt, completedAt, detailsUrl), or $null when the read
 # failed or can't be parsed (never "no runs": that is an empty list). A PR's rollup leaves out a run started by
@@ -88,7 +127,7 @@ function Select-NewestRun($Runs) {
 # workflow file is $Workflow (#2447), so a job named ci-ok in another workflow can't stand in for it. --paginate reads every page, so
 # 100+ runs of one name are never cut at the first page. The jq filter holds no double quotes (Windows
 # PowerShell 5.1 drops them from a native argument): each run is one JSON line, made by @json.
-function Read-HeadCiRuns([string] $Repo, [string] $Head, [string] $Name, [string] $Workflow = '.github/workflows/ci.yml') {
+function Read-HeadCiRuns([string] $Repo, [string] $Head, [string] $Name, [string] $Workflow = $CiWorkflowPath) {
     $filter = '.check_runs[] | {name: .name, status: .status, conclusion: .conclusion, started_at: .started_at, completed_at: .completed_at, details_url: .details_url, head_sha: .head_sha, slug: .app.slug} | @json'
     $raw = Invoke-Gh @('api', '--paginate', "repos/$Repo/commits/$Head/check-runs?check_name=$Name&per_page=100", '--jq', $filter)
     if ($null -eq $raw) { return $null }
@@ -98,14 +137,13 @@ function Read-HeadCiRuns([string] $Repo, [string] $Head, [string] $Name, [string
         try { $r = $line | ConvertFrom-Json -ErrorAction Stop } catch { return $null }
         if ($null -eq $r -or $r -isnot [pscustomobject]) { return $null }
         if ("$($r.head_sha)" -ne $Head -or "$($r.slug)" -ne 'github-actions' -or "$($r.name)" -ne $Name) { continue }
-        # Only a run of ci.yml (#2447): another workflow's job named like it must not pass the gate. The run's
-        # workflow path comes from /actions/runs/<id>, the id from details_url; a lookup that fails fails the read.
-        if ("$($r.details_url)" -notmatch '/actions/runs/(\d+)') { return $null }
-        $runId = $Matches[1]
-        if (-not $paths.ContainsKey($runId)) { $paths[$runId] = Invoke-Gh @('api', "repos/$Repo/actions/runs/$runId", '--jq', '.path') }
-        $path = $paths[$runId]
-        if ($null -eq $path -or -not "$path".Trim()) { return $null }
-        if ("$path".Trim() -ne $Workflow) { continue }
+        # Only a run of ci.yml (#2447): another workflow's job named like it must not pass the gate. A details_url
+        # with no run id, or a lookup that fails, fails the read.
+        $runId = Get-RunId "$($r.details_url)"
+        if ($null -eq $runId) { return $null }
+        $path = Get-RunWorkflowPath $Repo $runId $paths
+        if ($null -eq $path) { return $null }
+        if ($path -ne $Workflow) { continue }
         $runs.Add([pscustomobject]@{
                 name = "$($r.name)"; status = "$($r.status)".ToUpperInvariant(); conclusion = "$($r.conclusion)".ToUpperInvariant()
                 startedAt = "$($r.started_at)"; completedAt = "$($r.completed_at)"; detailsUrl = "$($r.details_url)"; workflowName = ''
