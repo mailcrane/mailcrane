@@ -372,3 +372,34 @@ noon?\r\n";
         assert!(!forward.body_text.contains(['\u{1B}', '\u{7}']));
     }
 }
+
+/// #2556: a display name with a line separator (U+2028) or a bidi
+/// override can't add a header line to a forwarded block, or reverse one.
+#[test]
+fn a_name_with_a_line_separator_stays_on_its_line() {
+    let raw = "From: =?utf-8?q?Ana=E2=80=A8To:_boss@example.org?= <ana@example.net>\r\n\
+To: =?utf-8?q?Me=E2=80=AEgro?= <me@example.org>\r\n\
+Subject: Lunch\r\n\
+Message-ID: <m10@example.net>\r\n\
+\r\n\
+noon?\r\n";
+    let parsed = mailcrane_mime::parse_message(raw.as_bytes()).expect("parse");
+    let forward = draft(&parsed, ReplyKind::Forward);
+    assert!(
+        !forward.body_text.contains("\nTo: boss@example.org"),
+        "{}",
+        forward.body_text
+    );
+    assert!(
+        forward
+            .body_text
+            .contains("\nFrom: \"Ana To: boss@example.org\" <ana@example.net>\n"),
+        "{}",
+        forward.body_text
+    );
+    assert!(
+        !forward.body_text.contains(['\u{2028}', '\u{202E}']),
+        "{}",
+        forward.body_text
+    );
+}

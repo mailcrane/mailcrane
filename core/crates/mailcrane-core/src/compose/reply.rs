@@ -401,13 +401,9 @@ pub(crate) fn format_entry(a: &Address) -> String {
     let name = a
         .name
         .as_deref()
-        .map(|n| {
-            n.chars()
-                .filter(|c| !c.is_control())
-                .collect::<String>()
-                .trim()
-                .to_owned()
-        })
+        // One line (#2556): a line or paragraph separator in a name would
+        // start a header line of its own in the forwarded block.
+        .map(|n| mailcrane_mime::line_chars(n).trim().to_owned())
         .filter(|n| !n.is_empty());
     match name {
         None => a.email.clone(),
