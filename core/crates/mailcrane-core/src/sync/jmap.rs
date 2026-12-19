@@ -2258,9 +2258,11 @@ impl<'a> JmapSyncer<'a> {
     /// is gone: its owed rows are deleted, as `Email/changes` would for a
     /// destroyed one (#2524). An email whose answer alone is over the cap is
     /// not gone, and one the server leaves out of both `list` and `notFound`
-    /// may not be: either is kept as it is and paid, since asking for it
-    /// again would most likely be answered the same way at every sync, and
-    /// would keep it ahead of the rows after it (#2524 review). A row whose
+    /// (twice: it is asked for once more at once) may not be: either is kept
+    /// as it is and paid, since asking for it at every sync would most
+    /// likely be answered the same way, and would keep it ahead of the rows
+    /// after it (#2524 review). An answer with no `notFound` at all is read
+    /// as listing every id it leaves out ([`Fetched::not_found`]). A row whose
     /// change is held back for a queued action again stays owed.
     async fn pay_owed_flags(&mut self) -> Result<usize, SyncError> {
         let ready = self
@@ -2303,11 +2305,28 @@ impl<'a> JmapSyncer<'a> {
         n: &mut usize,
     ) -> Result<(), SyncError> {
         let Fetched {
-            emails,
-            too_large,
-            not_found,
+            mut emails,
+            mut too_large,
+            mut not_found,
             ..
         } = self.get_splitting(batch).await?;
+        // Ids left out of the answer are asked for once more at once, so one
+        // short answer alone doesn't pay them unread (#2524 self-review).
+        let unanswered: Vec<String> = batch
+            .iter()
+            .filter(|id| {
+                !emails.iter().any(|e| &e.id == *id)
+                    && !not_found.contains(id)
+                    && !too_large.contains(id)
+            })
+            .cloned()
+            .collect();
+        if !unanswered.is_empty() {
+            let mut again = self.get_splitting(&unanswered).await?;
+            emails.append(&mut again.emails);
+            too_large.append(&mut again.too_large);
+            not_found.append(&mut again.not_found);
+        }
         let mut held = Vec::new();
         for e in &emails {
             *n = n.saturating_add(self.place(e, changed, &mut held)?);
@@ -2416,6 +2435,15 @@ impl<'a> JmapSyncer<'a> {
                 ids,
             )
             .await?;
+            // An answer with no `notFound` at all says nothing either way:
+            // an id it leaves out of `list` is taken as not found, as
+            // `apply_changes` takes it (#2524 self-review).
+            let not_found = not_found.unwrap_or_else(|| {
+                ids.iter()
+                    .filter(|id| !emails.iter().any(|e| &e.id == *id))
+                    .cloned()
+                    .collect()
+            });
             let answers = emails
                 .into_iter()
                 .map(|e| Answer::Found(Box::new(e)))
@@ -2914,9 +2942,10 @@ pub(super) struct Fetched {
     pub(super) emails: Vec<JmapEmail>,
     /// The ids whose answer alone was over the response cap.
     pub(super) too_large: Vec<String>,
-    /// The ids the server says it doesn't have (`notFound`, RFC 8620 §5.1).
-    /// One in neither this nor `emails` was left out of the answer: nothing
-    /// is known about it (#2524 review).
+    /// The ids the server says it doesn't have (`notFound`, RFC 8620 §5.1),
+    /// or, from an answer with no `notFound`, the ids it left out of `list`.
+    /// One in neither this nor `emails` was left out of an answer that has a
+    /// `notFound`: nothing is known about it (#2524 review).
     pub(super) not_found: Vec<String>,
 }
 

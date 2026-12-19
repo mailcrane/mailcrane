@@ -5257,6 +5257,58 @@ async fn an_owed_email_left_out_of_a_short_answer_is_kept() {
     assert_eq!(subjects(&s.store, inbox).len(), 3);
 }
 
+/// #2524 self-review: an owed email left out of one answer only is asked for again at once,
+/// and read: its flags from the server arrive although the first answer was cut short.
+#[tokio::test]
+async fn an_owed_email_left_out_of_one_answer_is_asked_for_again() {
+    let s = stateless_setup(0).await;
+    let mut j = syncer(&s).await;
+    let inbox = j
+        .refresh_mailboxes()
+        .await
+        .expect("mailboxes")
+        .expect("inbox");
+    j.sync_folder(inbox).await.expect("sync with no state");
+    // Before the state is kept, so no `Email/changes` reports it: only the re-read reads it.
+    s.server.set_keyword("m2", "$flagged");
+    s.server.omit_state_from_get(false);
+    j.sync_folder(inbox).await.expect("sync keeping the state");
+    assert_eq!(owed(&s, inbox), 2);
+    assert!(!seen_flagged(&s.store, inbox, "Subject m2").1, "not read yet");
+    s.server.leave_out_of_next_get("m2");
+    let before = gets_naming(&s, "m2");
+    j.sync_folder(inbox).await.expect("sync paying");
+    assert_eq!(gets_naming(&s, "m2") - before, 2, "asked for twice");
+    assert!(
+        seen_flagged(&s.store, inbox, "Subject m2").1,
+        "read the second time"
+    );
+    assert_eq!(owed(&s, inbox), 0);
+}
+
+/// #2524 self-review: a server whose `Email/get` answers carry no `notFound` at all (against
+/// RFC 8620 §5.1) still has the owed rows of its destroyed emails deleted: an id such an answer
+/// leaves out is taken as gone, as `Email/changes` updates take it.
+#[tokio::test]
+async fn an_answer_with_no_not_found_still_deletes_the_destroyed() {
+    let s = stateless_setup(1).await;
+    let mut j = syncer(&s).await;
+    let inbox = j
+        .refresh_mailboxes()
+        .await
+        .expect("mailboxes")
+        .expect("inbox");
+    j.sync_folder(inbox).await.expect("sync with no state");
+    s.server.omit_state_from_get(false);
+    j.sync_folder(inbox).await.expect("sync keeping the state");
+    assert_eq!(owed(&s, inbox), 3);
+    s.server.omit_not_found_from_get();
+    s.server.forget_email("e01");
+    j.sync_folder(inbox).await.expect("sync paying");
+    assert_eq!(subjects(&s.store, inbox), ["Subject m1", "Subject m2"]);
+    assert_eq!(owed(&s, inbox), 0);
+}
+
 /// #2524: a row with a queued action is neither read again nor deleted while the action waits,
 /// although the server destroyed its email; once the action is gone, the re-read deletes it.
 #[tokio::test]

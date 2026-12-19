@@ -171,6 +171,12 @@ struct State {
     /// [`FakeJmap::leave_out_of_get`]: emails left out of every `Email/get`
     /// answer, in neither `list` nor `notFound`.
     left_out_of_get: BTreeSet<String>,
+    /// [`FakeJmap::leave_out_of_next_get`]: emails left out of the next
+    /// `Email/get` answer that asks for them only.
+    left_out_of_next_get: BTreeSet<String>,
+    /// [`FakeJmap::omit_not_found_from_get`]: `Email/get` answers carry no
+    /// `notFound`.
+    no_not_found_in_get: bool,
     /// `maxObjectsInGet` (RFC 8620 §2), when set: advertised, and a larger
     /// `Email/get` is refused with `requestTooLarge`.
     max_objects_in_get: Option<usize>,
@@ -896,6 +902,19 @@ impl FakeJmap {
     /// on the server.
     pub fn leave_out_of_get(&self, id: &str) {
         lock(&self.state).left_out_of_get.insert(id.to_owned());
+    }
+
+    /// Like [`Self::leave_out_of_get`], for the next `Email/get` that asks
+    /// for `id` only, as a server under load cutting one answer short might.
+    pub fn leave_out_of_next_get(&self, id: &str) {
+        lock(&self.state).left_out_of_next_get.insert(id.to_owned());
+    }
+
+    /// From now on, `Email/get` answers carry no `notFound`, against RFC
+    /// 8620 §5.1, as a server that also leaves out `state` might (#2524
+    /// self-review).
+    pub fn omit_not_found_from_get(&self) {
+        lock(&self.state).no_not_found_in_get = true;
     }
 
     /// Advertises `maxObjectsInGet` = `n` in the session and refuses a
@@ -1755,9 +1774,17 @@ fn method_responses(
                 .and_then(Value::as_u64)
                 .and_then(|n| usize::try_from(n).ok())
                 .filter(|n| *n > 0);
+            let once: Vec<String> = wanted
+                .iter()
+                .filter(|w| state.left_out_of_next_get.contains(**w))
+                .map(|w| (*w).to_owned())
+                .collect();
+            for w in &once {
+                state.left_out_of_next_get.remove(w);
+            }
             let wanted: Vec<&str> = wanted
                 .into_iter()
-                .filter(|w| !state.left_out_of_get.contains(*w))
+                .filter(|w| !state.left_out_of_get.contains(*w) && !once.iter().any(|o| o == w))
                 .collect();
             let list: Vec<Value> = wanted
                 .iter()
@@ -1781,12 +1808,16 @@ fn method_responses(
                 .copied()
                 .filter(|w| !state.emails.iter().any(|e| e.id == *w))
                 .collect();
-            if state.no_state_for_get {
-                return vec![
-                    json!(["Email/get", {"accountId": "A1", "list": list, "notFound": not_found}, id]),
-                ];
+            let mut answer = json!({"accountId": "A1", "list": list, "notFound": not_found});
+            if let Some(o) = answer.as_object_mut() {
+                if !state.no_state_for_get {
+                    o.insert("state".into(), Value::String(state.email_state()));
+                }
+                if state.no_not_found_in_get {
+                    o.remove("notFound");
+                }
             }
-            json!(["Email/get", {"accountId": "A1", "state": state.email_state(), "list": list, "notFound": not_found}, id])
+            json!(["Email/get", answer, id])
         }
         // No sinceState at all: the smoke test's bare call gets an empty answer.
         "Email/changes" if args.get("sinceState").is_none() => json!(["Email/changes", {

@@ -624,15 +624,17 @@ pub async fn get_emails(
 /// [`get_emails`], with the ids the server says it doesn't have (`notFound`,
 /// RFC 8620 §5.1) (#2524 review). Only ids that were asked for are kept, at
 /// most as many as were asked for. An id the server leaves out of both
-/// `list` and `notFound` is in neither: nothing is known about it.
+/// `list` and `notFound` is in neither: nothing is known about it. `None`
+/// when the answer has no `notFound` array at all, as a server that also
+/// leaves out `state` might send: then it says nothing either way.
 pub async fn get_emails_and_not_found(
     session: &Session,
     auth: &Auth,
     config: &ClientConfig,
     ids: &[String],
-) -> Result<(String, Vec<JmapEmail>, Vec<String>), JmapError> {
+) -> Result<(String, Vec<JmapEmail>, Option<Vec<String>>), JmapError> {
     if ids.is_empty() {
-        return Ok((String::new(), Vec::new(), Vec::new()));
+        return Ok((String::new(), Vec::new(), Some(Vec::new())));
     }
     if ids.len() > MAX_PAGE as usize {
         return Err(JmapError::TooLarge);
@@ -658,16 +660,11 @@ pub async fn get_emails_and_not_found(
 }
 
 /// The ids of a `/get` answer's `notFound` (RFC 8620 §5.1) that were asked
-/// for, each once. A missing or malformed `notFound` is taken as empty.
-fn not_found(args: &Value, asked: &[String]) -> Vec<String> {
+/// for, each once; `None` when there is no `notFound` array.
+fn not_found(args: &Value, asked: &[String]) -> Option<Vec<String>> {
+    let listed = args.get("notFound").and_then(Value::as_array)?;
     let mut out: Vec<String> = Vec::new();
-    for id in args
-        .get("notFound")
-        .and_then(Value::as_array)
-        .into_iter()
-        .flatten()
-        .filter_map(Value::as_str)
-    {
+    for id in listed.iter().filter_map(Value::as_str) {
         if out.len() >= asked.len() {
             break;
         }
@@ -675,7 +672,7 @@ fn not_found(args: &Value, asked: &[String]) -> Vec<String> {
             out.push(id.to_owned());
         }
     }
-    out
+    Some(out)
 }
 
 /// Most bytes of one text value asked for by [`get_text_bodies`] (#2052):
@@ -1149,15 +1146,19 @@ mod tests {
     }
 
     /// #2524 review: `notFound` keeps only ids asked for, each once; a
-    /// missing or malformed one is empty.
+    /// missing or malformed one is none, apart from an empty one.
     #[test]
     fn not_found_parses() {
         let asked = ["M1".to_owned(), "M2".to_owned()];
         let args = json!({"notFound": ["M2", "X9", "M2", 7, "M1", "M1"]});
-        assert_eq!(not_found(&args, &asked), ["M2", "M1"]);
-        assert!(not_found(&json!({}), &asked).is_empty());
-        assert!(not_found(&json!({"notFound": null}), &asked).is_empty());
-        assert!(not_found(&json!({"notFound": {"M1": true}}), &asked).is_empty());
+        assert_eq!(
+            not_found(&args, &asked),
+            Some(vec!["M2".to_owned(), "M1".to_owned()])
+        );
+        assert_eq!(not_found(&json!({"notFound": []}), &asked), Some(vec![]));
+        assert_eq!(not_found(&json!({}), &asked), None);
+        assert_eq!(not_found(&json!({"notFound": null}), &asked), None);
+        assert_eq!(not_found(&json!({"notFound": {"M1": true}}), &asked), None);
     }
 
     /// #2052: the text parts of `textBody` with their values; media parts are
