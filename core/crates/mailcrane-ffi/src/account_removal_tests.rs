@@ -2594,11 +2594,11 @@ async fn add_finished(
         .expect("fake imap");
     let smtp = FakeSmtp::builder().start().await.expect("fake smtp");
     let port = if imap == Imap::Down {
-        // A port nobody listens on: the connection is refused.
-        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
-        let port = listener.local_addr().expect("addr").port();
-        drop(listener);
-        port
+        // A port nobody listens on: the connection is refused. Kept
+        // reserved, so no parallel test's server takes it (#2546).
+        mailcrane_testkit::ClosedPort::new()
+            .expect("reserve")
+            .leak()
     } else {
         server.addr().port()
     };

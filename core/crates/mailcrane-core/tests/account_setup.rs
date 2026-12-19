@@ -447,11 +447,10 @@ mod account {
         #[tokio::test]
         async fn unreachable_host_is_cannot_connect_and_nothing_saved() {
             let servers = servers(&[], &[]).await;
-            // A port nothing listens on: bind one, then let it go.
-            let closed = std::net::TcpListener::bind("127.0.0.1:0")
-                .and_then(|l| l.local_addr())
-                .expect("free port")
-                .port();
+            // A port nothing listens on, held for the whole test so no
+            // parallel test's server can take it (#2546).
+            let closed_port = mailcrane_testkit::ClosedPort::new().expect("free port");
+            let closed = closed_port.port();
             let store = Store::open_in_memory().expect("store");
             let secrets = MemorySecretStore::new();
             let mut config = config_for(&servers, Security::Tls, Security::Tls);
