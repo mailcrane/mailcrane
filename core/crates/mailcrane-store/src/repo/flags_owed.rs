@@ -124,6 +124,28 @@ impl Store {
         Ok(rows.collect::<Result<_, _>>()?)
     }
 
+    /// Deletes the owed rows among `ids` whose email the server no longer
+    /// has (#2524), except a row an action was queued on since it was listed
+    /// as ready: that one stays, still owed, and is read again once the
+    /// action is done. Checked in the deleting transaction. Returns the rows
+    /// deleted.
+    pub fn delete_owed_gone(&self, ids: &[MessageId]) -> Result<Vec<MessageId>, StoreError> {
+        let tx = self.write_tx()?;
+        let mut deleted = Vec::new();
+        {
+            let mut delete = tx.prepare(&format!(
+                "DELETE FROM messages WHERE id = ?1 AND NOT {HAS_QUEUED_OP}"
+            ))?;
+            for id in ids {
+                if delete.execute(params![id.0])? > 0 {
+                    deleted.push(*id);
+                }
+            }
+        }
+        tx.commit()?;
+        Ok(deleted)
+    }
+
     /// These messages' flags were read again: nothing is owed any more.
     pub fn flags_paid(&self, ids: &[MessageId]) -> Result<(), StoreError> {
         if ids.is_empty() {

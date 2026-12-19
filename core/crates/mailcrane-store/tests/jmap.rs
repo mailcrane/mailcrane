@@ -352,6 +352,40 @@ fn flags_owed_for_a_jmap_account_cover_its_rows_only() -> R {
     Ok(())
 }
 
+/// #2524 self-review: an owed row the server no longer has is deleted, unless an action was
+/// queued on it since it was listed as ready; that one stays, still owed.
+#[test]
+fn an_owed_row_gone_from_the_server_keeps_a_queued_action() -> R {
+    let store = Store::open_in_memory()?;
+    let a = store.insert_jmap_account(&account("a@example.org"), "https://jmap.example.org/s")?;
+    let inbox = store.upsert_folder(&folder(a, "Inbox"))?;
+    let gone = store.upsert_jmap_email(&header(inbox, false), "e1", "b1", Priority::Normal)?;
+    let acted = store.upsert_jmap_email(&header(inbox, false), "e2", "b2", Priority::Normal)?;
+    store.owe_jmap_account_flags(a)?;
+    let uid = store
+        .get_message_header(acted)?
+        .map(|h| h.details.uid)
+        .ok_or("row")?;
+    store
+        .queue_op(
+            a,
+            OpKind::MarkRead,
+            inbox,
+            None,
+            &[OpMessage {
+                message_id: acted,
+                uid,
+            }],
+            100,
+        )?
+        .ok_or("queued")?;
+    assert_eq!(store.delete_owed_gone(&[gone, acted])?, [gone]);
+    assert!(store.get_message_header(gone)?.is_none());
+    assert!(store.get_message_header(acted)?.is_some());
+    assert!(store.owes_flags(acted)?);
+    Ok(())
+}
+
 /// #1347: failures are counted per folder, a completed first sync and a forgotten folder start
 /// the count again, and a new folder starts at 0.
 #[test]

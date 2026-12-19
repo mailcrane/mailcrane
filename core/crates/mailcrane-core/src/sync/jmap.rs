@@ -1146,11 +1146,12 @@ impl<'a> JmapSyncer<'a> {
     /// cut off or running now, or by a server search, and the server may have
     /// changed its flags or destroyed it since. The catch-up fetches only the
     /// ids a folder lacks, and `Email/changes` from this state reports only
-    /// later changes, so nothing else would correct it. The next sync's
-    /// [`Self::pay_owed_flags`] reads it. Every caller keeps the state before
+    /// later changes, so nothing else would correct it. [`Self::pay_owed_flags`]
+    /// reads it, from the next sync on. Every caller keeps the state before
     /// it stores the batch that gave it, so an account whose first state comes
     /// before any row (the `Email/get` for no ids, or the first batch of its
-    /// first sync) owes nothing.
+    /// first sync) owes nothing. With a state kept, every sync starts with
+    /// [`Self::apply_changes`], which ends with that re-read.
     fn keep_first_state(&self, state: &str) -> Result<(), SyncError> {
         let owed = self.store.owe_jmap_account_flags(self.account)?;
         if owed > 0 {
@@ -2307,9 +2308,10 @@ impl<'a> JmapSyncer<'a> {
         }
         let mut paid = Vec::new();
         let mut gone = Vec::new();
+        let mut kept_large = 0usize;
         for (row, id) in ready.iter().filter(|(_, id)| batch.contains(id)) {
             if too_large.contains(id) {
-                tracing::warn!("an owed email too large to fetch stays owed");
+                kept_large = kept_large.saturating_add(1);
             } else if !emails.iter().any(|e| &e.id == id) {
                 // Only the owed row: another of the same email may have a
                 // queued action, and is read once that is done.
@@ -2318,12 +2320,25 @@ impl<'a> JmapSyncer<'a> {
                 paid.push(*row);
             }
         }
+        if kept_large > 0 {
+            tracing::warn!(
+                count = kept_large,
+                "owed emails too large to fetch stay owed"
+            );
+        }
+        let mut folders = Vec::with_capacity(gone.len());
         for row in &gone {
-            if let Some(r) = self.store.jmap_row(*row)? {
-                changed.insert(r.folder_id);
+            folders.push(self.store.jmap_row(*row)?.map(|r| (*row, r.folder_id)));
+        }
+        // A row the user queued an action on while `Email/get` was out stays,
+        // still owed (#2524 self-review).
+        let deleted = self.store.delete_owed_gone(&gone)?;
+        for (row, folder) in folders.into_iter().flatten() {
+            if deleted.contains(&row) {
+                changed.insert(folder);
             }
         }
-        *n = n.saturating_add(self.store.delete_message_rows(&gone)?);
+        *n = n.saturating_add(deleted.len());
         self.store.flags_paid(&paid)?;
         Ok(())
     }
