@@ -57,6 +57,9 @@ const GAVE_UP: &str = "mailcrane:catch-up-gave-up";
 const FIRST_SYNC_GIVE_UP: u32 = 3;
 /// Ids per `Email/get` call.
 const GET_BATCH: usize = 50;
+/// How many owed rows one sync reads again (#2524): 20 `Email/get` calls of
+/// [`GET_BATCH`]. A larger debt is paid across syncs.
+const OWED_PER_SYNC: usize = 1_000;
 /// Changes asked for per `Email/changes` call.
 const MAX_CHANGES: u32 = 256;
 /// `Email/changes` pages per sync, so a hostile server can't loop us.
@@ -1137,7 +1140,26 @@ impl<'a> JmapSyncer<'a> {
     /// before (`cannotCalculateChanges` clears the marks with the state). The
     /// list is written first, so a run cut off between the two lists them
     /// again with the next state.
+    ///
+    /// Before both, every row the account holds is owed a re-read (#2524): it
+    /// was stored with no state, in a folder marked synced, by a first sync
+    /// cut off or running now, or by a server search, and the server may have
+    /// changed its flags or destroyed it since. The catch-up fetches only the
+    /// ids a folder lacks, and `Email/changes` from this state reports only
+    /// later changes, so nothing else would correct it. The next sync's
+    /// [`Self::pay_owed_flags`] reads it. Every caller keeps the state before
+    /// it stores the batch that gave it, so an account whose first state comes
+    /// before any row (the `Email/get` for no ids, or the first batch of its
+    /// first sync) owes nothing.
     fn keep_first_state(&self, state: &str) -> Result<(), SyncError> {
+        let owed = self.store.owe_jmap_account_flags(self.account)?;
+        if owed > 0 {
+            tracing::info!(
+                account = self.account.0,
+                rows = owed,
+                "rows stored before the first Email state are read again"
+            );
+        }
         let mailboxes = self.store.jmap_mailboxes(self.account)?;
         let mut list = self.catch_up_list()?;
         let before = list.clone();
@@ -2227,34 +2249,83 @@ impl<'a> JmapSyncer<'a> {
     }
 
     /// `Email/get` of the owed emails nothing is queued on any more: stores
-    /// the server's keywords and mailboxes, and forgets the debt (#708).
+    /// the server's keywords and mailboxes, and forgets the debt (#708). At
+    /// most [`OWED_PER_SYNC`] rows a sync, so a large debt (every row held
+    /// before the first state, #2524) is paid across syncs. Each batch is
+    /// written and paid before the next is asked for, so an error keeps only
+    /// the rest owed. An id the server no longer returns (`notFound`, or left
+    /// out) is gone: its owed rows are deleted, as `Email/changes` would for a
+    /// destroyed one (#2524). An email whose answer alone is over the cap is
+    /// not gone, and stays owed until it can be read. A row whose change is
+    /// held back for a queued action again stays owed.
     async fn pay_owed_flags(&mut self) -> Result<usize, SyncError> {
-        let ready = self.store.flags_owed_ready_jmap(self.account)?;
+        let ready = self
+            .store
+            .flags_owed_ready_jmap(self.account, OWED_PER_SYNC)?;
         if ready.is_empty() {
             return Ok(0);
         }
-        let ids: Vec<String> = ready.iter().map(|(_, id)| id.clone()).collect();
-        // One too large to fetch alone is paid like one gone: asking for it
-        // again would fail the same way at every run.
-        let emails = self.get_in_batches(&ids).await?.emails;
+        // One email in two folders is two rows: asked for once.
+        let mut ids: Vec<String> = ready.iter().map(|(_, id)| id.clone()).collect();
+        ids.sort();
+        ids.dedup();
         let mut changed: BTreeSet<FolderId> = BTreeSet::new();
-        let mut held = Vec::new();
         let mut n = 0usize;
-        for e in &emails {
-            n = n.saturating_add(self.place(e, &mut changed, &mut held)?);
+        let mut result = Ok(());
+        for batch in ids.chunks(self.get_batch()) {
+            if let Err(e) = self
+                .pay_owed_batch(&ready, batch, &mut changed, &mut n)
+                .await
+            {
+                result = Err(e);
+                break;
+            }
         }
-        // Gone from the server: the next change removes the row; nothing is owed.
-        let paid: Vec<MessageId> = ready
-            .iter()
-            .map(|(id, _)| *id)
-            .filter(|id| !held.contains(id))
-            .collect();
-        self.store.flags_paid(&paid)?;
+        // Also after a failure: the batches before it were written.
         for folder in changed {
             self.listener
                 .on_event(CoreEvent::MessagesChanged { folder_id: folder });
         }
-        Ok(n)
+        result.map(|()| n)
+    }
+
+    /// One `Email/get` batch of [`Self::pay_owed_flags`]: `batch` is the ids
+    /// asked for, `ready` every owed row of this sync.
+    async fn pay_owed_batch(
+        &mut self,
+        ready: &[(MessageId, String)],
+        batch: &[String],
+        changed: &mut BTreeSet<FolderId>,
+        n: &mut usize,
+    ) -> Result<(), SyncError> {
+        let Fetched {
+            emails, too_large, ..
+        } = self.get_splitting(batch).await?;
+        let mut held = Vec::new();
+        for e in &emails {
+            *n = n.saturating_add(self.place(e, changed, &mut held)?);
+        }
+        let mut paid = Vec::new();
+        let mut gone = Vec::new();
+        for (row, id) in ready.iter().filter(|(_, id)| batch.contains(id)) {
+            if too_large.contains(id) {
+                tracing::warn!("an owed email too large to fetch stays owed");
+            } else if !emails.iter().any(|e| &e.id == id) {
+                // Only the owed row: another of the same email may have a
+                // queued action, and is read once that is done.
+                gone.push(*row);
+            } else if !held.contains(row) {
+                paid.push(*row);
+            }
+        }
+        for row in &gone {
+            if let Some(r) = self.store.jmap_row(*row)? {
+                changed.insert(r.folder_id);
+            }
+        }
+        *n = n.saturating_add(self.store.delete_message_rows(&gone)?);
+        self.store.flags_paid(&paid)?;
+        Ok(())
     }
 
     /// How many ids one `Email/get` asks for: [`GET_BATCH`], or fewer when

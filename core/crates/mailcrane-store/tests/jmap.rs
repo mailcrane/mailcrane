@@ -323,6 +323,35 @@ fn jmap_ids_in_folder_tells_which_emails_the_folder_holds() -> R {
     Ok(())
 }
 
+/// #2524: every JMAP row of the account is owed a re-read, in every folder, and no other
+/// account's; owing it again adds nothing. The ready rows come oldest first, `limit` at a time.
+#[test]
+fn flags_owed_for_a_jmap_account_cover_its_rows_only() -> R {
+    let store = Store::open_in_memory()?;
+    let a = store.insert_jmap_account(&account("a@example.org"), "https://jmap.example.org/s")?;
+    let b = store.insert_jmap_account(&account("b@example.org"), "https://jmap.example.org/t")?;
+    let inbox = store.upsert_folder(&folder(a, "Inbox"))?;
+    let work = store.upsert_folder(&folder(a, "Work"))?;
+    let other = store.upsert_folder(&folder(b, "Inbox"))?;
+    let e1 = store.upsert_jmap_email(&header(inbox, false), "e1", "b1", Priority::Normal)?;
+    let e2 = store.upsert_jmap_email(&header(work, false), "e2", "b2", Priority::Normal)?;
+    let e3 = store.upsert_jmap_email(&header(inbox, true), "e3", "b3", Priority::Normal)?;
+    let theirs = store.upsert_jmap_email(&header(other, false), "e1", "b1", Priority::Normal)?;
+    assert_eq!(store.owe_jmap_account_flags(a)?, 3);
+    assert_eq!(store.owe_jmap_account_flags(a)?, 0, "owed already");
+    for row in [e1, e2, e3] {
+        assert!(store.owes_flags(row)?);
+    }
+    assert!(!store.owes_flags(theirs)?);
+    assert_eq!(
+        store.flags_owed_ready_jmap(a, 2)?,
+        [(e1, "e1".to_string()), (e2, "e2".to_string())]
+    );
+    assert_eq!(store.flags_owed_ready_jmap(a, 10)?.len(), 3);
+    assert!(store.flags_owed_ready_jmap(b, 10)?.is_empty());
+    Ok(())
+}
+
 /// #1347: failures are counted per folder, a completed first sync and a forgotten folder start
 /// the count again, and a new folder starts at 0.
 #[test]

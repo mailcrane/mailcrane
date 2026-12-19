@@ -5016,3 +5016,279 @@ async fn a_catch_up_given_up_on_query_errors_waits_only_for_the_age_limit() {
         "the entry left"
     );
 }
+
+/// #2524: [`setup`] with `extra` more unread emails in the inbox (`e01`, `e02`, ...), on a
+/// server that refuses the `Email/get` for no ids and leaves the state out of every other
+/// `Email/get`, so the inbox's rows are stored with no Email state.
+async fn stateless_setup(extra: usize) -> Setup {
+    let s = setup().await;
+    for i in 1..=extra {
+        s.server.deliver(email(
+            &format!("e{i:02}"),
+            "mb-inbox",
+            &format!("2026-11-{:02}T{:02}:00:00Z", 1 + i / 24, i % 24),
+            false,
+        ));
+    }
+    s.server.refuse_empty_get();
+    s.server.omit_state_from_get(true);
+    s
+}
+
+/// How many of `folder`'s rows are owed a re-read of their flags.
+fn owed(s: &Setup, folder: FolderId) -> usize {
+    s.store
+        .list_messages(folder, 1_000, 0)
+        .expect("list")
+        .into_iter()
+        .filter(|m| s.store.owes_flags(m.id).expect("owed"))
+        .count()
+}
+
+/// The row of `folder` whose subject is `Subject <id>`, if any.
+fn row_of(s: &Setup, folder: FolderId, id: &str) -> Option<mailcrane_store::MessageId> {
+    s.store
+        .list_messages(folder, 1_000, 0)
+        .expect("list")
+        .into_iter()
+        .find(|m| m.details.subject == format!("Subject {id}"))
+        .map(|m| m.id)
+}
+
+/// Whether the row of `folder` whose subject is `Subject <id>` is read.
+fn seen_of(s: &Setup, folder: FolderId, id: &str) -> bool {
+    s.store
+        .list_messages(folder, 1_000, 0)
+        .expect("list")
+        .into_iter()
+        .find(|m| m.details.subject == format!("Subject {id}"))
+        .map(|m| m.details.flags.seen)
+        .expect("row")
+}
+
+/// #2524, the issue's scenario: a server leaves the state out, and three syncs store the
+/// inbox's 50 emails with none. On another device 10 are read and 5 destroyed. Sync 4 keeps a
+/// state (the `Email/get` of a held email gives one, #1909) and owes every row a re-read; the
+/// catch-up fetches nothing, since every id is held. Sync 5 pays it: the 10 are read, the 5
+/// rows are gone, and the inbox is reported changed.
+#[tokio::test]
+async fn rows_stored_before_the_first_state_get_the_servers_flags_and_deletions() {
+    let s = stateless_setup(48).await;
+    let events = Events(std::sync::Mutex::new(Vec::new()));
+    let mut j = syncer_with(&s, &events).await;
+    let inbox = j
+        .refresh_mailboxes()
+        .await
+        .expect("mailboxes")
+        .expect("inbox");
+    for _ in 0..3 {
+        j.sync_folder(inbox).await.expect("sync with no state");
+    }
+    assert_eq!(subjects(&s.store, inbox).len(), 50);
+    assert_eq!(s.store.jmap_state(s.account, "Email").expect("state"), None);
+    assert_eq!(owed(&s, inbox), 0, "nothing owed while there's no state");
+
+    // On another device: e01..e10 read, e11..e15 destroyed.
+    let read: Vec<String> = (1..=10).map(|i| format!("e{i:02}")).collect();
+    let gone: Vec<String> = (11..=15).map(|i| format!("e{i:02}")).collect();
+    for id in &read {
+        s.server.set_keyword(id, "$seen");
+    }
+    for id in &gone {
+        s.server.forget_email(id);
+    }
+
+    s.server.omit_state_from_get(false);
+    j.sync_folder(inbox).await.expect("sync 4");
+    assert!(
+        s.store
+            .jmap_state(s.account, "Email")
+            .expect("state")
+            .is_some(),
+        "sync 4 keeps a state"
+    );
+    assert_eq!(owed(&s, inbox), 50, "every row is owed a re-read");
+    assert!(!seen_of(&s, inbox, "e01"), "still as stored");
+
+    let before = messages_changed(&events, inbox);
+    j.sync_folder(inbox).await.expect("sync 5");
+    for id in &read {
+        assert!(seen_of(&s, inbox, id), "{id} is read");
+    }
+    for id in &gone {
+        assert_eq!(row_of(&s, inbox, id), None, "{id} is gone");
+    }
+    assert_eq!(subjects(&s.store, inbox).len(), 45);
+    assert!(
+        !seen_of(&s, inbox, "e16"),
+        "the others are as on the server"
+    );
+    assert!(seen_of(&s, inbox, "m1"));
+    assert_eq!(owed(&s, inbox), 0, "all paid");
+    assert!(
+        messages_changed(&events, inbox) > before,
+        "the inbox is reported changed"
+    );
+}
+
+/// #2524: an account whose first state comes before any row is stored owes nothing, so no
+/// `Email/get` is spent on a re-read: one from the `Email/get` for no ids, and one from the
+/// first batch of its first sync.
+#[tokio::test]
+async fn a_first_state_before_any_row_owes_nothing() {
+    for refuse_empty_get in [false, true] {
+        let s = setup().await;
+        if refuse_empty_get {
+            s.server.refuse_empty_get();
+        }
+        let mut j = syncer(&s).await;
+        let inbox = j
+            .refresh_mailboxes()
+            .await
+            .expect("mailboxes")
+            .expect("inbox");
+        let sent = folder_of(&s, "mb-sent");
+        j.sync_folder(inbox).await.expect("first sync");
+        j.sync_folder(sent).await.expect("sent's first sync");
+        assert!(s
+            .store
+            .jmap_state(s.account, "Email")
+            .expect("state")
+            .is_some());
+        assert_eq!(owed(&s, inbox), 0, "refuse_empty_get: {refuse_empty_get}");
+        assert_eq!(owed(&s, sent), 0, "refuse_empty_get: {refuse_empty_get}");
+    }
+}
+
+/// #2524: an owed email whose answer alone is over the call cap is not taken for gone: its row
+/// stays, still owed, while the rest of the debt is paid.
+#[tokio::test]
+async fn an_owed_email_too_large_to_fetch_is_kept_and_stays_owed() {
+    use mailcrane_jmap::MAX_CALL_RESPONSE_BYTES;
+    let s = stateless_setup(0).await;
+    let mut j = syncer(&s).await;
+    let inbox = j
+        .refresh_mailboxes()
+        .await
+        .expect("mailboxes")
+        .expect("inbox");
+    j.sync_folder(inbox).await.expect("sync with no state");
+    s.server.omit_state_from_get(false);
+    j.sync_folder(inbox).await.expect("sync keeping the state");
+    assert_eq!(owed(&s, inbox), 2);
+    s.server.pad_email("m1", MAX_CALL_RESPONSE_BYTES + 1);
+    s.server.set_keyword("m2", "$flagged");
+    j.sync_folder(inbox).await.expect("sync paying");
+    assert_eq!(subjects(&s.store, inbox), ["Subject m1", "Subject m2"]);
+    let m1 = row_of(&s, inbox, "m1").expect("m1 kept");
+    let m2 = row_of(&s, inbox, "m2").expect("m2");
+    assert!(s.store.owes_flags(m1).expect("owed"), "m1 stays owed");
+    assert!(!s.store.owes_flags(m2).expect("owed"), "m2 paid");
+    assert!(seen_flagged(&s.store, inbox, "Subject m2").1);
+}
+
+/// #2524: a row with a queued action is neither read again nor deleted while the action waits,
+/// although the server destroyed its email; once the action is gone, the re-read deletes it.
+#[tokio::test]
+async fn an_owed_row_with_a_queued_action_waits_for_it() {
+    use mailcrane_core::actions::{apply_action, undo, Action};
+    let s = stateless_setup(0).await;
+    let mut j = syncer(&s).await;
+    let inbox = j
+        .refresh_mailboxes()
+        .await
+        .expect("mailboxes")
+        .expect("inbox");
+    j.sync_folder(inbox).await.expect("sync with no state");
+    let m2 = row_of(&s, inbox, "m2").expect("m2");
+    apply_action(&s.store, &[m2], Action::MarkRead, 0, &NoListener).expect("mark read");
+    s.server.forget_email("m2");
+    s.server.omit_state_from_get(false);
+    j.sync_folder(inbox).await.expect("sync keeping the state");
+    j.sync_folder(inbox).await.expect("sync paying");
+    assert_eq!(row_of(&s, inbox, "m2"), Some(m2), "kept for its action");
+    assert!(s.store.owes_flags(m2).expect("owed"), "still owed");
+    assert!(
+        seen_flagged(&s.store, inbox, "Subject m2").0,
+        "the queued mark-read shows, not re-read"
+    );
+    let m1 = row_of(&s, inbox, "m1").expect("m1");
+    assert!(!s.store.owes_flags(m1).expect("owed"), "m1 paid");
+
+    assert!(undo(&s.store, m2, &NoListener).expect("undo"));
+    j.sync_folder(inbox).await.expect("sync after undo");
+    assert_eq!(row_of(&s, inbox, "m2"), None, "gone once the action is");
+}
+
+/// #2524: a network failure partway through the re-read keeps what was read and paid, and
+/// leaves the rest owed and as it was; the next sync pays it. Batches of two (the server's
+/// `maxObjectsInGet`), asked for in email id order: e01 e02, e03 e04, m1 m2.
+#[tokio::test]
+async fn a_failure_partway_through_the_re_read_keeps_the_rest_owed() {
+    let s = stateless_setup(4).await;
+    let mut j = syncer(&s).await;
+    let inbox = j
+        .refresh_mailboxes()
+        .await
+        .expect("mailboxes")
+        .expect("inbox");
+    j.sync_folder(inbox).await.expect("sync with no state");
+    s.server.omit_state_from_get(false);
+    j.sync_folder(inbox).await.expect("sync keeping the state");
+    assert_eq!(owed(&s, inbox), 6);
+    s.server.set_max_objects_in_get(2);
+    let mut j = syncer(&s).await;
+    // Destroyed with no change recorded, so `Email/changes` asks for nothing:
+    // the re-read's first batch is answered, its second fails.
+    s.server.forget_email("e02");
+    s.server.forget_email("m2");
+    s.server.fail_email_get_after(1);
+    j.sync_folder(inbox)
+        .await
+        .expect("a failed re-read fails no sync");
+    s.server.accept_api();
+    assert_eq!(row_of(&s, inbox, "e02"), None, "the first batch was read");
+    let e01 = row_of(&s, inbox, "e01").expect("e01");
+    assert!(!s.store.owes_flags(e01).expect("owed"), "e01 paid");
+    for id in ["e03", "e04", "m1", "m2"] {
+        let row = row_of(&s, inbox, id).expect("kept");
+        assert!(s.store.owes_flags(row).expect("owed"), "{id} still owed");
+    }
+    assert!(
+        row_of(&s, inbox, "m2").is_some(),
+        "not read, so not deleted"
+    );
+
+    j.sync_folder(inbox).await.expect("next sync");
+    assert_eq!(owed(&s, inbox), 0);
+    assert_eq!(row_of(&s, inbox, "m2"), None);
+    assert_eq!(
+        subjects(&s.store, inbox),
+        ["Subject e01", "Subject e03", "Subject e04", "Subject m1"]
+    );
+}
+
+/// #2524: a start-over (`cannotCalculateChanges`, RFC 8620 §5.2) after the debt is written
+/// forgets the rows and their debt, and the refill stores the server's mail with nothing owed.
+#[tokio::test]
+async fn a_start_over_clears_the_debt_and_keeps_the_mail() {
+    let s = stateless_setup(0).await;
+    let mut j = syncer(&s).await;
+    let inbox = j
+        .refresh_mailboxes()
+        .await
+        .expect("mailboxes")
+        .expect("inbox");
+    j.sync_folder(inbox).await.expect("sync with no state");
+    s.server.omit_state_from_get(false);
+    j.sync_folder(inbox).await.expect("sync keeping the state");
+    assert_eq!(owed(&s, inbox), 2);
+    s.server
+        .fail_method_with("Email/changes", "cannotCalculateChanges");
+    j.sync_folder(inbox).await.expect("sync starting over");
+    s.server.accept_api();
+    assert_eq!(subjects(&s.store, inbox), ["Subject m1", "Subject m2"]);
+    assert_eq!(owed(&s, inbox), 0);
+    j.sync_folder(inbox).await.expect("next sync");
+    assert_eq!(subjects(&s.store, inbox), ["Subject m1", "Subject m2"]);
+}

@@ -54,6 +54,25 @@ impl Store {
         Ok(())
     }
 
+    /// Every JMAP row of `account` is owed a re-read of its flags and
+    /// mailboxes (#2524): kept just before the account's first Email state,
+    /// which is "now", so `Email/changes` from it won't report what changed
+    /// on the server since these rows were stored with no state. Returns how
+    /// many rows weren't owed already.
+    pub fn owe_jmap_account_flags(&self, account: AccountId) -> Result<usize, StoreError> {
+        let tx = self.write_tx()?;
+        let n = tx.execute(
+            "INSERT OR IGNORE INTO flags_owed (message_id) \
+             SELECT messages.id FROM messages \
+             JOIN jmap_emails ON jmap_emails.message_id = messages.id \
+             JOIN folders ON folders.id = messages.folder_id \
+             WHERE folders.account_id = ?1",
+            params![account.0],
+        )?;
+        tx.commit()?;
+        Ok(n)
+    }
+
     /// Whether `message` is owed a re-read of its flags, queued action or not.
     pub fn owes_flags(&self, message: MessageId) -> Result<bool, StoreError> {
         Ok(self.conn.query_row(
@@ -82,20 +101,24 @@ impl Store {
         Ok(out)
     }
 
-    /// [`Store::flags_owed_ready`] for a JMAP account: the owed messages with
-    /// their email ids.
+    /// [`Store::flags_owed_ready`] for a JMAP account: the first `limit`
+    /// owed messages, oldest row first, with their email ids. A sync reads
+    /// that many and leaves the rest to the next (#2524).
     pub fn flags_owed_ready_jmap(
         &self,
         account: AccountId,
+        limit: usize,
     ) -> Result<Vec<(MessageId, String)>, StoreError> {
         let mut stmt = self.conn.prepare(&format!(
             "SELECT messages.id, jmap_emails.email_id FROM flags_owed \
              JOIN messages ON messages.id = flags_owed.message_id \
              JOIN jmap_emails ON jmap_emails.message_id = messages.id \
              JOIN folders ON folders.id = messages.folder_id \
-             WHERE folders.account_id = ?1 AND NOT {HAS_QUEUED_OP} ORDER BY messages.id"
+             WHERE folders.account_id = ?1 AND NOT {HAS_QUEUED_OP} ORDER BY messages.id \
+             LIMIT ?2"
         ))?;
-        let rows = stmt.query_map(params![account.0], |r| {
+        let limit = i64::try_from(limit).unwrap_or(i64::MAX);
+        let rows = stmt.query_map(params![account.0, limit], |r| {
             Ok((MessageId(r.get(0)?), r.get::<_, String>(1)?))
         })?;
         Ok(rows.collect::<Result<_, _>>()?)
