@@ -11,9 +11,13 @@ whether this run's job record (written just after the job object is made) alread
 (`rustc -vV`) fails the first MAILCRANE_FAKE_SCCACHE_FAIL times, or hangs with MAILCRANE_FAKE_SCCACHE_HANG.
 The fake cargo logs the wrappers it sees. Exits 1 if any check fails.
 
-Every case that doesn't set MAILCRANE_HEAVY_SCCACHE_PROBE_SECONDS gets 90 s (#2586): each fake sccache call
-is a cold cmd.exe running `find` and `for /f`, which on a machine short of memory (3-4 GB free) can take
-longer than heavy.ps1's real 15 s, so a healthy fake server reads as dead and the job runs uncached. The cases about
+The fake sccache counts its probes with Windows' own find.exe, by full path (#2586): a bare `find` run from
+Git Bash (the pre-push hook) is Git's GNU find, which walked the C: drive and outlasted heavy.ps1's 15 s
+probe, so a healthy fake server read as dead. A decoy find.bat first on PATH keeps that pinned.
+
+Every case that doesn't set MAILCRANE_HEAVY_SCCACHE_PROBE_SECONDS also gets 90 s (#2586): each fake sccache
+call is a cold cmd.exe, which on a machine short of memory (3-4 GB free) can take longer than heavy.ps1's
+real 15 s, so a healthy fake server would read as dead and the job run uncached. The cases about
 the default or the wait budget (7c, 7c2; a restart costs 3 * probe + 10 s of it) set 15 themselves, the
 hang cases set 1 or 2, and the bad values (0, abc) still reach heavy.ps1 as given. Those four cases still
 probe under the real 15 s, so on a very slow machine they are the ones that can still fail.
@@ -75,7 +79,7 @@ $longProbe = '90'
     '>> "%MAILCRANE_FAKE_SCCACHE_PROBELOG%" echo [%MAILCRANE_HEAVY_SCCACHE_PROBE_SECONDS%]',
     'if defined MAILCRANE_FAKE_SCCACHE_HANG ping -n 6 127.0.0.1 >nul',
     '>> "%MAILCRANE_FAKE_SCCACHE_COUNT%" echo x',
-    'for /f %%c in (''find /c /v "" ^< "%MAILCRANE_FAKE_SCCACHE_COUNT%"'') do set n=%%c',
+    'for /f %%c in (''%SystemRoot%\System32\find.exe /c /v "" ^< "%MAILCRANE_FAKE_SCCACHE_COUNT%"'') do set n=%%c',
     'if defined MAILCRANE_FAKE_SCCACHE_FAIL_FROM if %n% GEQ %MAILCRANE_FAKE_SCCACHE_FAIL_FROM% goto fail',
     'if not defined MAILCRANE_FAKE_SCCACHE_FAIL goto pass',
     'if %n% GTR %MAILCRANE_FAKE_SCCACHE_FAIL% goto pass',
@@ -103,6 +107,8 @@ $fakeGradle = Join-Path $dir 'gradlew.bat'
     '>> "%MAILCRANE_FAKE_CARGO_LOG%" echo RUSTC_WRAPPER=[%RUSTC_WRAPPER%] CARGO_BUILD_RUSTC_WRAPPER=[%CARGO_BUILD_RUSTC_WRAPPER%]',
     'exit /b 0'
 ) | Set-Content -Encoding ascii $fakeGradle
+# A decoy `find` first on PATH, as Git's GNU find is under Git Bash: the fake sccache must not run it (#2586).
+@('@echo off', 'exit /b 9') | Set-Content -Encoding ascii (Join-Path $dir 'find.bat')
 
 function Read-Log([string] $Path) { if (Test-Path $Path) { @(Get-Content $Path | ForEach-Object { $_.TrimEnd() }) } else { @() } }
 # One heavy.ps1 run from a clean slate: no logs, no job records, the given environment.
