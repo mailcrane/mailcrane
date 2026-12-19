@@ -2511,6 +2511,30 @@ async fn an_email_moved_in_with_the_floors_date_skips_nothing() {
     );
 }
 
+/// #2535 review: new mail delivered to a synced folder with no paged row
+/// (an empty one here) sorts at the top, where the paging starts, so it
+/// counts as paged. Listed as a search's, it would keep load-older's
+/// position at 0, and the first scroll would fetch mail already held.
+#[tokio::test]
+async fn new_mail_into_an_empty_synced_folder_is_not_listed() {
+    let (s, inbox, work) =
+        two_folders(vec![email("m1", "mb-inbox", "2026-11-25T08:00:00Z", true)]).await;
+    let mut j = newest_only(&s).await;
+    j.sync_folder(inbox).await.expect("inbox sync");
+    j.sync_folder(work).await.expect("work sync");
+    assert!(subjects(&s.store, work).is_empty());
+    s.server
+        .deliver(email("n1", "mb-work", "2026-11-26T08:00:00Z", true));
+    j.sync_folder(work).await.expect("n1 comes");
+    s.server
+        .deliver(email("n2", "mb-work", "2026-11-27T08:00:00Z", true));
+    j.sync_folder(work).await.expect("n2 comes");
+    assert_eq!(subjects(&s.store, work), ["Subject n1", "Subject n2"]);
+    assert_eq!(s.store.count_jmap_search_rows(work).expect("count"), 0);
+    // Work holds all its mail: there's nothing older to load.
+    assert_eq!(j.load_older(work, 1).await.expect("older"), 0);
+}
+
 /// #1901: on a server that refuses an `Email/get` for no ids, a first sync of
 /// an empty folder fetches no batch, so the account has no Email state yet.
 /// Mail delivered there afterwards still arrives.

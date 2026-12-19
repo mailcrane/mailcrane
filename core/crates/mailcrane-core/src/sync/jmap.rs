@@ -79,6 +79,11 @@ const PREFETCH_REFUSALS_STOP: usize = 3;
 /// The catch-up list ([`CATCH_UP`]): each folder with its mark when listed.
 type CatchUpList = BTreeMap<FolderId, Option<(i64, i64)>>;
 
+/// Each folder's paged floor ([`Store::jmap_paged_floor`]) as far as one
+/// batch of [`JmapSync::place`] has read it, so a batch reads it once per
+/// folder (#2535 review). A row deleted from a folder takes its entry out.
+type Floors = BTreeMap<FolderId, Option<i64>>;
+
 /// Reads [`CATCH_UP`]'s text. An entry it can't read is left out; a bare id
 /// (as written before marks, or for a folder listed empty) has no mark.
 fn parse_catch_up_list(text: &str) -> CatchUpList {
@@ -840,8 +845,9 @@ impl<'a> JmapSyncer<'a> {
                         }
                         // A re-read, not a step of the Email state: a hold here changes nothing saved.
                         let mut held = Vec::new();
+                        let mut floors = Floors::new();
                         for e in emails.iter().filter(|e| !later.contains(&&e.id)) {
-                            self.place(e, &mut changed, &mut held)?;
+                            self.place(e, false, &mut floors, &mut changed, &mut held)?;
                         }
                         changed.insert(op.folder_id);
                         for folder in changed {
@@ -2144,8 +2150,17 @@ impl<'a> JmapSyncer<'a> {
                         }
                     }
                 }
+                // Read after this batch's deletes, which can raise a floor.
+                let mut floors = Floors::new();
                 for e in &emails {
-                    touched = touched.saturating_add(self.place(e, &mut changed, &mut held)?);
+                    let created = changes.created.contains(&e.id);
+                    touched = touched.saturating_add(self.place(
+                        e,
+                        created,
+                        &mut floors,
+                        &mut changed,
+                        &mut held,
+                    )?);
                 }
             }
             let give_up = if held.is_empty() {
@@ -2328,8 +2343,9 @@ impl<'a> JmapSyncer<'a> {
             not_found.append(&mut again.not_found);
         }
         let mut held = Vec::new();
+        let mut floors = Floors::new();
         for e in &emails {
-            *n = n.saturating_add(self.place(e, changed, &mut held)?);
+            *n = n.saturating_add(self.place(e, false, &mut floors, changed, &mut held)?);
         }
         let mut paid = Vec::new();
         let mut gone = Vec::new();
@@ -2477,26 +2493,28 @@ impl<'a> JmapSyncer<'a> {
     /// A row it adds for an email older than the oldest row the folder's
     /// paging stored is listed as a search's row: it lies outside that
     /// paging, and counted in it, it would push load-older's position past an
-    /// email never loaded (#2535). So is any row of a folder with no paged
-    /// row: its paging starts at the top again. A paging that reaches a
-    /// listed row takes it off ([`Self::reached`], `store_into_with`). A tie
-    /// with the floor isn't listed: the server may sort it above the floor,
-    /// where no paging reaches it, and its mark would hold load-older on one
-    /// position for good; counted, it shares the floor's place in either
-    /// order. A row already there, older than the floor, is listed again, in
-    /// case listing it failed before.
+    /// email never loaded (#2535). So is a row of a folder with no paged row,
+    /// unless the email is new (`created`, from `Email/changes`): new mail
+    /// sorts at the top, where the paging starts, so it counts as paged; an
+    /// old email moved in doesn't. A paging that reaches a listed row takes
+    /// it off ([`Self::reached`], `store_into_with`). A tie with the floor
+    /// isn't listed: the server may sort it above the floor, where no paging
+    /// reaches it, and its mark would hold load-older on one position for
+    /// good; counted, it shares the floor's place in either order. The row
+    /// and its listing are written in one transaction, so a failure leaves
+    /// neither; a row already there keeps its listing as it is (#2535
+    /// review). `floors` caches each folder's floor for the batch.
     fn place(
         &self,
         e: &JmapEmail,
+        created: bool,
+        floors: &mut Floors,
         changed: &mut BTreeSet<FolderId>,
         held: &mut Vec<MessageId>,
     ) -> Result<usize, SyncError> {
         let mut n = 0usize;
         let rows = self.store.jmap_rows(self.account, &e.id)?;
         let mut wanted = Vec::new();
-        // Each new row's floor, read before any row is added: an added row
-        // would be its own folder's floor otherwise.
-        let mut below_floor = Vec::new();
         for (folder, mailbox) in self.store.jmap_mailboxes(self.account)? {
             if !e.mailbox_ids.iter().any(|m| m == &mailbox) {
                 continue;
@@ -2506,41 +2524,54 @@ impl<'a> JmapSyncer<'a> {
                 .get_folder(folder)?
                 .is_some_and(|f| f.details.uidvalidity.is_some());
             let held_here = rows.iter().any(|r| r.folder_id == folder);
-            let floor = self.store.jmap_paged_floor(folder)?;
-            let unpaged = if held_here {
-                floor.is_some_and(|f| e.received_at < f)
-            } else {
-                floor.is_none_or(|f| e.received_at < f)
-            };
             // A folder that holds mail counts as open even while it waits for its first
             // sync to run (again): else an email another client moves into it now would
             // be dropped from where it was and never reach it (#1347 review).
             if synced || held_here || self.store.count_folder_messages(folder)? > 0 {
-                wanted.push(folder);
-                if unpaged {
-                    below_floor.push(folder);
-                }
+                wanted.push((folder, held_here));
             }
         }
         for row in rows {
-            if !wanted.contains(&row.folder_id) {
+            if !wanted.iter().any(|(f, _)| *f == row.folder_id) {
                 self.store.delete_message_rows(&[row.message_id])?;
+                floors.remove(&row.folder_id);
                 changed.insert(row.folder_id);
                 n = n.saturating_add(1);
             }
         }
-        for folder in wanted {
-            let upserted = self.store.upsert_jmap_email_checked(
+        for (folder, held_here) in wanted {
+            // Only a row added here needs the floor: one already there keeps its listing.
+            let unpaged = if held_here {
+                false
+            } else {
+                let floor = match floors.get(&folder) {
+                    Some(floor) => *floor,
+                    None => {
+                        let floor = self.store.jmap_paged_floor(folder)?;
+                        floors.insert(folder, floor);
+                        floor
+                    }
+                };
+                let unpaged = match floor {
+                    Some(f) => e.received_at < f,
+                    None => !created,
+                };
+                if !unpaged {
+                    // Counted as paged, it may be the folder's new floor.
+                    let lower = floor.map_or(e.received_at, |f| f.min(e.received_at));
+                    floors.insert(folder, Some(lower));
+                }
+                unpaged
+            };
+            let upserted = self.store.upsert_jmap_email_listed(
                 &jmap_header_row(folder, e),
                 &e.id,
                 &e.blob_id,
                 jmap_priority(e),
+                unpaged,
             )?;
             if upserted.held_back {
                 held.push(upserted.id);
-            }
-            if below_floor.contains(&folder) {
-                self.store.mark_jmap_search_rows(&[upserted.id])?;
             }
             changed.insert(folder);
             n = n.saturating_add(1);

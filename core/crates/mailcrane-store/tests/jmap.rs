@@ -304,6 +304,49 @@ fn an_emails_priority_is_written_with_its_row() -> R {
     Ok(())
 }
 
+#[test]
+fn a_new_row_and_its_search_listing_are_written_together() -> R {
+    // #2535 review: a file store, so a second connection can fail the listing.
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("mail.db");
+    let store = Store::open(&path)?;
+    let a = store.insert_jmap_account(&account("a@example.org"), "https://jmap.example.org/s")?;
+    let inbox = store.upsert_folder(&folder(a, "Inbox"))?;
+    store.set_jmap_mailbox(inbox, "mb-inbox")?;
+    let second = rusqlite::Connection::open(&path)?;
+    second.execute_batch(
+        "CREATE TRIGGER fail_listing BEFORE INSERT ON jmap_search_rows \
+         BEGIN SELECT RAISE(FAIL, 'injected'); END;",
+    )?;
+    // The failed listing takes the row with it: none is left stored but unlisted.
+    assert!(store
+        .upsert_jmap_email_listed(&header(inbox, false), "e1", "b1", Priority::Normal, true)
+        .is_err());
+    assert!(store.jmap_rows(a, "e1")?.is_empty());
+    second.execute_batch("DROP TRIGGER fail_listing;")?;
+    let listed = store.upsert_jmap_email_listed(
+        &header(inbox, false),
+        "e1",
+        "b1",
+        Priority::Normal,
+        true,
+    )?;
+    assert_eq!(store.count_jmap_search_rows(inbox)?, 1);
+    // A row already there keeps its listing either way.
+    store.unmark_jmap_search_rows(&[listed.id])?;
+    let again =
+        store.upsert_jmap_email_listed(&header(inbox, true), "e1", "b1", Priority::Normal, true)?;
+    assert_eq!(again.id, listed.id);
+    assert_eq!(store.count_jmap_search_rows(inbox)?, 0);
+    store.mark_jmap_search_rows(&[listed.id])?;
+    store.upsert_jmap_email_checked(&header(inbox, false), "e1", "b1", Priority::Normal)?;
+    assert_eq!(store.count_jmap_search_rows(inbox)?, 1);
+    // Without `list_new`, a new row isn't listed.
+    store.upsert_jmap_email_listed(&header(inbox, false), "e2", "b2", Priority::Normal, false)?;
+    assert_eq!(store.count_jmap_search_rows(inbox)?, 1);
+    Ok(())
+}
+
 /// #1347: which of some ids a folder holds, in chunks past SQLite's variable limit, and only
 /// that folder's.
 #[test]
