@@ -195,7 +195,10 @@ mod tests {
         }
         // An account stored before that check still reaches its server,
         // without the user name or password.
-        for stored in ["https://u:p@jmap.example.org/", "https://u@jmap.example.org"] {
+        for stored in [
+            "https://u:p@jmap.example.org/",
+            "https://u@jmap.example.org",
+        ] {
             assert_eq!(
                 stored_session_url(stored).map(|u| u.to_string()),
                 Ok("https://jmap.example.org/.well-known/jmap".to_owned()),
