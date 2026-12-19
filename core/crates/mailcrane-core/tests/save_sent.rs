@@ -770,3 +770,71 @@ async fn a_lost_append_ok_leaves_one_sent_copy() {
     assert_eq!(s.imap.mailbox().messages("Sent").await.len(), 1);
     assert_eq!(copy_state(&s, id), SentCopy::Saved);
 }
+
+/// A message already in a dev-mail-style Sent folder, as its fixtures put
+/// there (#2536).
+const SENT_FIXTURE: &[u8] = b"From: ann@example.org\r\n\
+To: bob@example.net\r\n\
+Subject: Re: Train times for the trip\r\n\
+Message-ID: <fixture-sent@example.org>\r\n\
+Date: Tue, 1 Dec 2026 09:00:00 +0000\r\n\
+\r\n\
+The 9:12 is fine.\r\n";
+
+/// A fake built the way `dev-mail` builds its IMAP server: a `Mailbox`
+/// with all six folders, Sent already holding a message, a UIDVALIDITY set
+/// before it listens, a second user, and the five SPECIAL-USE marks.
+async fn like_dev_mail() -> FakeImap {
+    let mailbox = mailcrane_testkit::Mailbox::new(&[
+        ("INBOX", Vec::new()),
+        ("Sent", vec![SENT_FIXTURE.to_vec()]),
+        ("Drafts", Vec::new()),
+        ("Archive", Vec::new()),
+        ("Junk", Vec::new()),
+        ("Trash", Vec::new()),
+    ]);
+    mailbox.set_uidvalidity(1_766_000_000);
+    let second = mailcrane_testkit::Mailbox::new(&[
+        ("INBOX", Vec::new()),
+        ("Sent", Vec::new()),
+        ("Drafts", Vec::new()),
+        ("Archive", Vec::new()),
+        ("Junk", Vec::new()),
+        ("Trash", Vec::new()),
+    ]);
+    FakeImap::builder()
+        .user(USER, PASSWORD)
+        .mailbox(mailbox)
+        .account("test2@example.org", PASSWORD, second)
+        .special_use("Sent", "\\Sent")
+        .special_use("Drafts", "\\Drafts")
+        .special_use("Archive", "\\Archive")
+        .special_use("Junk", "\\Junk")
+        .special_use("Trash", "\\Trash")
+        .start()
+        .await
+        .expect("imap")
+}
+
+/// #2536: against a server set up like dev-mail, a sent message is
+/// appended to Sent beside the fixture already there, recorded as saved,
+/// and its row is in the app's Sent list.
+#[tokio::test]
+async fn a_copy_reaches_a_dev_mail_style_sent_that_already_holds_mail() {
+    let s = setup(like_dev_mail().await).await;
+    let id = send_one_message(&s).await;
+    let header = header_of(&s, id);
+
+    assert_eq!(save(&s, &s.imap, NOW).await.saved, 1, "one copy saved");
+
+    let copies = s.imap.mailbox().messages("Sent").await;
+    assert_eq!(copies.len(), 2, "the fixture and the new copy");
+    assert_eq!(copy_state(&s, id), SentCopy::Saved);
+    assert!(
+        s.store
+            .find_message_by_header(sent_folder_id(&s), &header)
+            .expect("find")
+            .is_some(),
+        "the copy is listed in the app's Sent"
+    );
+}
