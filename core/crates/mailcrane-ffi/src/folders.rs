@@ -312,7 +312,8 @@ impl Look {
 /// case is folded, since `В` looks like `B` but `в` doesn't look like `b`;
 /// case is folded; and a zero-width joiner or emoji variation selector
 /// [`folder_name_line`] kept is dropped, since `👨‍👩` can look like `👨👩`
-/// (#1411) and `❤︎` like `❤` (#1498); so is a Mongolian or ideographic
+/// (#1411) and `❤︎` like `❤` (#1498); so is a kept zero-width non-joiner,
+/// since `Кор<U+200C>зина` looks like `Корзина` (#2540); so is a Mongolian or ideographic
 /// variation selector it kept, since `葛<U+E0100>飾` can look like `葛飾`
 /// (#1498 review). Rows and role names
 /// go through this same function, so a translation's own case or blanks
@@ -342,7 +343,7 @@ fn is_variation_selector(c: char) -> bool {
 /// а) and `qaaf9` are spelled differently, `почта` and `ПОЧТА` aren't. A
 /// kept emoji variation selector counts (#1498): `❤️ x` isn't `❤ x`.
 fn spelling_key(shown: &str) -> String {
-    let unjoined: String = shown.chars().filter(|&c| c != ZWJ).collect();
+    let unjoined: String = shown.chars().filter(|&c| c != ZWJ && c != ZWNJ).collect();
     unjoined
         .split_whitespace()
         .collect::<Vec<_>>()
@@ -2338,6 +2339,38 @@ mod tests {
         let mut names = shown_names(&path, account);
         names.sort();
         assert_eq!(names, ["&2D3caCAN2D3caQ-", "\u{1F468}\u{1F469}"]);
+    }
+
+    #[test]
+    fn a_name_with_a_kept_non_joiner_is_told_apart_from_its_twin() {
+        // #2540 self-review: the kept U+200C draws nothing between these
+        // letters, so the row with it shows its raw name.
+        let (_dir, path, account, _) = setup_remote(&[
+            (
+                "\u{041A}\u{043E}\u{0440}\u{200C}\u{0437}\u{0438}\u{043D}\u{0430}",
+                "&BBoEPgRAIAwENwQ4BD0EMA-",
+                None,
+            ),
+            (
+                "\u{041A}\u{043E}\u{0440}\u{0437}\u{0438}\u{043D}\u{0430}",
+                "&BBoEPgRABDcEOAQ9BDA-",
+                None,
+            ),
+        ]);
+        let mut names = shown_names(&path, account);
+        names.sort();
+        assert_eq!(
+            names,
+            [
+                "&BBoEPgRAIAwENwQ4BD0EMA-",
+                "\u{041A}\u{043E}\u{0440}\u{0437}\u{0438}\u{043D}\u{0430}",
+            ]
+        );
+        // Nor can one pass for a role folder: Cyrillic а and ѕ with a
+        // non-joiner between them read as `Trash`.
+        let shown = folder_name_line("Tr\u{0430}\u{200C}\u{0455}h");
+        assert!(shown.contains('\u{200C}'), "{shown:?}");
+        assert_eq!(look_key(&shown), look_key("Trash"));
     }
 
     fn row(id: i64, name: &str) -> FolderSummary {
