@@ -1333,11 +1333,15 @@ New-Item -ItemType Directory -Force $fsDir | Out-Null
 $fsLedger = Join-Path $fsDir 'pr-sweep-findings.json'
 $script:busSent = New-Object Collections.ArrayList
 $script:busFailTo = ''
+$script:busFailWith = 'bus proof failed (the connection was refused)'
 $origInvokeBus = ${function:Invoke-Bus}
 function Invoke-Bus([string] $Method, [string] $Path, $Body = $null) {
-    if ($Method -ne 'POST' -or $Path -ne 'message/direct') { throw "unexpected bus call $Method $Path" }
-    if ($script:busFailTo -and $Body.to -eq $script:busFailTo) { throw 'bus slow (call: timed out)' }
-    [void]$script:busSent.Add(@{ To = $Body.to; Content = $Body.content; From = $Body.from })
+    if ($Method -ne 'POST') { throw "unexpected bus call $Method $Path" }
+    if ($Path -eq 'message/direct') { $to = $Body.to; $from = $Body.from }
+    elseif ($Path -eq 'message' -and $Body.channel -eq 'alerts') { $to = '#alerts'; $from = $Body.sender }
+    else { throw "unexpected bus call $Method $Path" }
+    if ($script:busFailTo -and $to -eq $script:busFailTo) { throw $script:busFailWith }
+    [void]$script:busSent.Add(@{ To = $to; Content = $Body.content; From = $from })
     return @{ ok = $true }
 }
 function New-FsPr([string] $Thread, [string] $Head = ('a' * 40)) {
@@ -1353,7 +1357,7 @@ function Sent-To([string] $To) { return @($script:busSent | Where-Object { $_.To
 try {
     # 31 min: one nudge to the owner, no alert; recorded under the head.
     $r = Invoke-FsStep (New-FsPr '2026-12-12T11:29:00Z')
-    Check ((Sent-To 'mailbot.dev1') -eq 1 -and (Sent-To 'mailbot.lead') -eq 0 -and $script:busSent.Count -eq 1) "31 min: 1 nudge, 0 alerts (got $($script:busSent.Count) sends)"
+    Check ((Sent-To 'mailbot.dev1') -eq 1 -and (Sent-To '#alerts') -eq 0 -and $script:busSent.Count -eq 1) "31 min: 1 nudge, 0 alerts (got $($script:busSent.Count) sends)"
     Check ($script:busSent[0].From -eq 'mailbot.lead' -and $script:busSent[0].Content -match '^FINDINGS-STALE #77 ' -and $script:busSent[0].Content -notmatch "[`r`n|@]") "the nudge names the PR on one line, no | or @ (got '$($script:busSent[0].Content)')"
     Check (@($r.Rows).Count -eq 1 -and $r.Rows[0].Flag -eq 'FINDINGS-STALE' -and $r.Rows[0].Detail -notmatch 're-dispatch') 'the row is there at 31 min, without a re-dispatch'
     $led = Get-Content -Raw $fsLedger | ConvertFrom-Json
@@ -1363,7 +1367,7 @@ try {
     Check ($script:busSent.Count -eq 0) "a second sweep on the same head sends nothing (got $($script:busSent.Count))"
     # Later, over 90 min on that head: only the alert, once.
     $null = Invoke-FsStep (New-FsPr '2026-12-12T10:29:00Z')
-    Check ((Sent-To 'mailbot.lead') -eq 1 -and (Sent-To 'mailbot.dev1') -eq 0) "91 min after a nudge: only the lead alert (got $($script:busSent.Count) sends)"
+    Check ((Sent-To '#alerts') -eq 1 -and (Sent-To 'mailbot.dev1') -eq 0) "91 min after a nudge: only the lead alert (got $($script:busSent.Count) sends)"
     Check ($script:busSent[0].Content -match 'FINDINGS-STALE #77 .*owner: mailbot\.dev1') "the alert names the owner (got '$($script:busSent[0].Content)')"
     $null = Invoke-FsStep (New-FsPr '2026-12-12T10:29:00Z')
     Check ($script:busSent.Count -eq 0) 'and not again'
@@ -1373,19 +1377,39 @@ try {
     # A fresh ledger at 91 min (the sweep was down from 20 to 91 min): the nudge and the alert in one pass.
     Remove-Item -Force $fsLedger
     $null = Invoke-FsStep (New-FsPr '2026-12-12T10:29:00Z')
-    Check ((Sent-To 'mailbot.dev1') -eq 1 -and (Sent-To 'mailbot.lead') -eq 1 -and $script:busSent.Count -eq 2) "91 min: 1 nudge and 1 alert (got $($script:busSent.Count) sends)"
+    Check ((Sent-To 'mailbot.dev1') -eq 1 -and (Sent-To '#alerts') -eq 1 -and $script:busSent.Count -eq 2) "91 min: 1 nudge and 1 alert (got $($script:busSent.Count) sends)"
     # Without -Notify nothing is sent and the ledger is not written.
     Remove-Item -Force $fsLedger
     $r = Invoke-FsStep (New-FsPr '2026-12-12T10:29:00Z') -Notify $false
     Check ($script:busSent.Count -eq 0 -and -not (Test-Path $fsLedger) -and @($r.Rows).Count -eq 1) 'without -Notify: no send, no ledger, the row still shows'
     # A failed send is not recorded, and the next sweep tries again; the row is unchanged.
-    $script:busFailTo = 'mailbot.lead'
+    $script:busFailTo = '#alerts'
     $r = Invoke-FsStep (New-FsPr '2026-12-12T10:29:00Z')
-    Check ((Sent-To 'mailbot.dev1') -eq 1 -and @($r.Lines | Where-Object { $_ -match 'alert to mailbot\.lead not sent' }).Count -eq 1 -and @($r.Rows).Count -eq 1) "a failed alert says so; the nudge still went (got '$($r.Lines -join ' / ')')"
+    Check ((Sent-To 'mailbot.dev1') -eq 1 -and @($r.Lines | Where-Object { $_ -match 'alert to #alerts not sent' }).Count -eq 1 -and @($r.Rows).Count -eq 1) "a failed alert says so; the nudge still went (got '$($r.Lines -join ' / ')')"
     Check (@((Get-Content -Raw $fsLedger | ConvertFrom-Json).sent.PSObject.Properties.Name | Where-Object { $_ -like '*|alert' }).Count -eq 0) 'the failed alert is not in the ledger'
     $script:busFailTo = ''
     $null = Invoke-FsStep (New-FsPr '2026-12-12T10:29:00Z')
-    Check ((Sent-To 'mailbot.lead') -eq 1 -and $script:busSent.Count -eq 1) "the next sweep sends the alert that failed, and only it (got $($script:busSent.Count))"
+    Check ((Sent-To '#alerts') -eq 1 -and $script:busSent.Count -eq 1) "the next sweep sends the alert that failed, and only it (got $($script:busSent.Count))"
+    Check ($script:busSent[0].From -eq 'mailbot.lead' -and $script:busSent[0].Content -match 'for the lead') 'the alert is posted in alerts as mailbot.lead, for the lead'
+    # A send that failed after its request went out may have arrived: recorded, not sent again on every sweep.
+    Remove-Item -Force $fsLedger
+    $script:busFailTo = 'mailbot.dev1'; $script:busFailWith = 'bus slow (call: timed out)'
+    $r = Invoke-FsStep (New-FsPr '2026-12-12T11:29:00Z')
+    Check (@($r.Lines | Where-Object { $_ -match 'may not have arrived' }).Count -eq 1) "a call that timed out says it may not have arrived (got '$($r.Lines -join ' / ')')"
+    $script:busFailTo = ''; $script:busFailWith = 'bus proof failed (the connection was refused)'
+    $null = Invoke-FsStep (New-FsPr '2026-12-12T11:29:00Z')
+    Check ($script:busSent.Count -eq 0) 'and it is not sent again on the next sweep'
+    # After a bus failure the rest of the sweep's sends wait: two PRs due, the bus refuses, one attempt only.
+    Remove-Item -Force $fsLedger
+    $script:busCalls = 0
+    $countingBus = ${function:Invoke-Bus}
+    function Invoke-Bus([string] $Method, [string] $Path, $Body = $null) { $script:busCalls++; throw 'bus proof failed (the connection was refused)' }
+    $two = Stale-Data (New-FsPr '2026-12-12T10:29:00Z')
+    $second = New-FsPr '2026-12-12T10:29:00Z' ('d' * 40); $second.number = 78
+    $two.data.repository.pullRequests.nodes += $second
+    $r = Invoke-FindingsStaleStep $two $aNow @() @{ 77 = 'dev1'; 78 = 'dev2' } $true $fsLedger
+    Check ($script:busCalls -eq 1 -and @($r.Lines | Where-Object { $_ -match 'the bus failed earlier' }).Count -eq 3) "a refused bus is tried once per sweep, the other sends wait (got $($script:busCalls) calls: '$($r.Lines -join ' / ')')"
+    ${function:Invoke-Bus} = $countingBus
     # A row that cleared (thread resolved, or answered by a push) sends nothing.
     Remove-Item -Force $fsLedger
     $cleared = New-ThreadPr '2026-12-12T09:00:00Z' @() @('2026-12-12T10:00:00Z'); $cleared.headRefOid = 'c' * 40
@@ -1399,7 +1423,7 @@ try {
     }
     Remove-Item -Force $fsLedger -ErrorAction SilentlyContinue
     $null = Invoke-FsStep (New-FsPr '2026-12-12T10:29:00Z') @{}
-    Check ((Sent-To 'mailbot.lead') -eq 1 -and $script:busSent.Count -eq 1 -and $script:busSent[0].Content -match 'owner: no owner seat') 'with no owner the lead still gets the alert'
+    Check ((Sent-To '#alerts') -eq 1 -and $script:busSent.Count -eq 1 -and $script:busSent[0].Content -match 'owner: no owner seat') 'with no owner the lead still gets the alert'
     # No head id: nothing can be keyed, so nothing is sent, and the row says so.
     $r = Invoke-FsStep (New-FsPr '2026-12-12T10:29:00Z' '')
     Check ($script:busSent.Count -eq 0 -and $r.Rows[0].Detail -match 'No head commit id') "no head id: nothing sent, the row says so (got '$($r.Rows[0].Detail)')"

@@ -139,9 +139,10 @@ It also skips board-tasks.ps1 -Apply (#1205), which marks Synapse board tasks do
 
 .PARAMETER Notify
 Send the FINDINGS-STALE messages (#2591): over 30 minutes one direct nudge to the PR's owner seat, over 90 one
-alert to mailbot.lead, each once per PR head, from mailbot.lead through bus-client.ps1's Invoke-Bus (no retry). The
-ledger is pr-sweep-findings.json next to pr-sweep-flaky.json (-FindingsLedgerFile for the tests); only a send that
-worked is recorded. Off by default: without it nothing is sent and the ledger is not read or written. Never in
+alert for the lead in the alerts channel (the bus hands no seat a direct message from itself), each once per PR
+head, as mailbot.lead through bus-client.ps1's Invoke-Bus (no retry). The ledger is pr-sweep-findings.json next to
+pr-sweep-flaky.json (-FindingsLedgerFile for the tests); a send that failed before it went out is not recorded, so
+the next sweep tries it again, and after a bus failure the rest of that sweep's sends wait. Off by default: without it nothing is sent and the ledger is not read or written. Never in
 GitHub Actions.
 
 .PARAMETER NoDisk

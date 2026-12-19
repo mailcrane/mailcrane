@@ -117,10 +117,13 @@ function Read-BusHttpResponse([IO.Stream] $Stream, [Diagnostics.Stopwatch] $Cloc
 # never 'bus slow'. $TimeoutMs bounds each address attempt, $MaxBytes the keyed answer's body (the proof's is capped at
 # 64 KB). With -Retry, a GET that timed out or lost its connection is tried once more from the proof, on a fresh
 # connection with a fresh clock (#2591); a POST, PATCH or any other method is never retried, since its key request
-# may already have been applied, and a refusal or a failed proof is never retried.
+# may already have been applied, and a refusal or a failed proof is never retried. $TotalMs bounds the whole call,
+# every address and try together (default: $TimeoutMs for each address and try); an attempt gets what is left of it, at most
+# $TimeoutMs. Over two addresses the failure kept is a 'bus slow' one when either was slow, so a stalled ::1 is not
+# reported as 127.0.0.1's refusal.
 function Invoke-BusKeyed([string] $SynapseHome, [string] $HostName, [int] $Port, [string] $Key, [string] $Method,
     [string] $Path, [AllowNull()] $Body = $null, [string] $Project = 'mailcrane', [int] $TimeoutMs = 5000, [int] $MaxBytes = 4194304,
-    [switch] $Retry) {
+    [switch] $Retry, [int] $TotalMs = 0) {
     if ($HostName -notin '127.0.0.1', 'localhost', '::1') { throw 'bus host is not loopback' }
     # A key with a CR/LF or any byte outside printable ASCII would split the header: refuse, never write it.
     if (-not $Key -or $Key -notmatch '^[\x21-\x7e]+\z') { throw 'bus key is not a token' }
@@ -135,18 +138,26 @@ function Invoke-BusKeyed([string] $SynapseHome, [string] $HostName, [int] $Port,
     # always means no key byte was written; once the key is written nothing is retried.
     $addrs = if ($HostName -eq '::1') { @([Net.IPAddress]::IPv6Loopback) } elseif ($HostName -eq 'localhost') { @([Net.IPAddress]::IPv6Loopback, [Net.IPAddress]::Loopback) } else { @([Net.IPAddress]::Loopback) }
     $tries = if ($Retry -and $Method -ceq 'GET') { 2 } else { 1 }
+    $total = if ($TotalMs -gt 0) { $TotalMs } else { $TimeoutMs * $tries * $addrs.Count }
+    $overall = [Diagnostics.Stopwatch]::StartNew()
     $failure = $null
     for ($try = 1; $try -le $tries; $try++) {
+        $failure = $null
         foreach ($addr in $addrs) {
+            $left = [int]($total - $overall.ElapsedMilliseconds)
+            if ($left -lt 1) { break }
             $clock = [Diagnostics.Stopwatch]::StartNew()   # each address gets its own budget: a stalled ::1 must not starve 127.0.0.1
-            try { return (Invoke-BusKeyedOnce $addr $clock $secret $HostName $Port $Key $Method $Path $Body $Project $TimeoutMs $MaxBytes) }
+            try { return (Invoke-BusKeyedOnce $addr $clock $secret $HostName $Port $Key $Method $Path $Body $Project ([Math]::Min($TimeoutMs, $left)) $MaxBytes) }
             catch {
-                $failure = $_
                 $m = "$($_.Exception.Message)"
+                if ($null -eq $failure -or $m -like 'bus slow*' -or "$($failure.Exception.Message)" -notlike 'bus slow*') { $failure = $_ }
                 if ($m -like 'bus proof failed*' -or $m -like 'bus slow (proof*') { continue }
+                $failure = $_
                 break
             }
         }
+        if ($null -eq $failure) { throw 'bus slow (proof: timed out)' }   # the whole budget was spent before this try
+        if ($total - $overall.ElapsedMilliseconds -lt 1) { break }
         if (-not (Test-BusRetryable "$($failure.Exception.Message)")) { break }
     }
     throw $failure

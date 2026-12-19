@@ -258,6 +258,9 @@ try {
         Check ($c.Error -eq '' -and $c.Result.ok -eq $true) "::1 reaches a bus on ::1 (got '$($c.Error)')"
         $c = Invoke-Case 'honest' { param($p) Invoke-BusKeyed $dir '127.0.0.1' $p $fakeKey 'GET' 'tasks' } (Get-FreePort) '::1'
         Check ($c.Error -match '^bus proof failed' -and $c.Log.Count -eq 0) '127.0.0.1 does not reach a bus that listens on ::1 only'
+        # #2591: a bus on ::1 that is slow, with 127.0.0.1 refused, is 'bus slow' (the refusal does not hide it) and is retried.
+        $c = Invoke-Case 'slowproof' { param($p) Invoke-BusKeyed $dir 'localhost' $p $fakeKey 'GET' 'tasks' $null 'mailcrane' 700 -Retry } (Get-FreePort) '::1'
+        Check ($c.Error -eq 'bus slow (proof: timed out)' -and $c.State.nonces.Count -eq 2) "localhost: a slow ::1 beats 127.0.0.1's refusal, and is retried (got '$($c.Error)', $($c.State.nonces.Count) proofs)"
     } else { Write-Host 'note: no IPv6 loopback here, the ::1 cases are skipped' }
     # 7. Refused before connecting: no secret, a bad secret, a non-loopback host, a key with CR/LF or a space.
     $c = Invoke-Case 'honest' { param($p) Call-Keyed $p 'GET' 'tasks' $null 5000 4194304 "$fakeKey`r`nX-Evil: 1" }
@@ -300,6 +303,9 @@ try {
     Check ($c.Error -match '^bus call failed \(the connection was closed\)' -and (Keyed-Reqs $c).Count -eq 2) "a GET whose connection closed is tried once more, and only once (got '$($c.Error)', $((Keyed-Reqs $c).Count) keyed)"
     $c = Invoke-Case 'slowproof' { param($p) Timed { Call-Keyed $p 'GET' 'tasks' $null 700 -Retry } }
     Check ($c.Error -eq 'bus slow (proof: timed out)' -and $c.State.nonces.Count -eq 2 -and $script:caseMs -lt (2 * 700 + 1000) -and (Keyed-Reqs $c).Count -eq 0) "a bus that never answers ends within two limits as 'bus slow', no key sent (got '$($c.Error)', $($c.State.nonces.Count) proofs, $($script:caseMs) ms)"
+    # -TotalMs bounds the whole call: the retry gets only what is left of it.
+    $c = Invoke-Case 'slowproof' { param($p) Timed { Invoke-BusKeyed $dir '127.0.0.1' $p $fakeKey 'GET' 'tasks' $null 'mailcrane' 700 -Retry -TotalMs 900 | Out-Null } }
+    Check ($c.Error -eq 'bus slow (proof: timed out)' -and $script:caseMs -lt (900 + 700)) "-TotalMs 900 ends the call near 900 ms, not two limits (got '$($c.Error)', $($script:caseMs) ms)"
     $c = Invoke-Case 'badproof' { param($p) Call-Keyed $p 'GET' 'tasks' $null 1000 -Retry }
     Check ($c.Error -match '^bus proof failed \(the answer did not verify\)' -and $c.State.nonces.Count -eq 1) "a failed proof is not retried and is not 'bus slow' (got '$($c.Error)', $($c.State.nonces.Count) proofs)"
     try { Invoke-BusKeyed $dir '127.0.0.1' (Get-FreePort) $fakeKey 'GET' 'tasks' $null 'mailcrane' 5000 -Retry | Out-Null; $err = '' } catch { $err = "$($_.Exception.Message)" }

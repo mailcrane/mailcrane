@@ -14,7 +14,7 @@ Each function returns rows of { Flag, Ref, Detail }. Detail ends with what to do
 - FINDINGS-STALE: a fleet PR whose newest unresolved review thread is newer than the head commit (nothing
   pushed since) and over 30 minutes old; at 90 minutes the row says to re-dispatch the owner. Under pr-sweep's
   -Notify (#2591), Get-FindingsStaleActions gives the messages due: over 30 minutes one direct nudge to the
-  owner seat, over 90 one alert to the lead, each once per PR head (a ledger, pr-sweep-findings.json, keyed
+  owner seat, over 90 one alert to the lead in the alerts channel, each once per PR head (a ledger, pr-sweep-findings.json, keyed
   `<pr>|<head>|nudge` and `|alert`). A PR with no owner seat gets no nudge, and one with no head id nothing:
   its row says so.
 - QUEUE BLOCKED (#2128): a PR cleared at its head, waiting on its owner or on auto-queue, not draft, wip or
@@ -144,7 +144,8 @@ function Get-FindingsStaleRows($Data, [datetime] $At, [string[]] $Held = @(), [h
 # The FINDINGS-STALE messages due (#2591), from Get-FindingsStaleItems' $Items, $PrSeat (PR number -> seat, as
 # Get-AlertOwner reads it) and $Sent (the ledger: key -> when sent). Over $AlertFindingsMinutes: a nudge to the
 # owner seat (`mailbot.<seat>`; none for no seat, or a seat of review or lead). Over
-# $AlertFindingsRedispatchMinutes: an alert to mailbot.lead. Each goes once per PR head, keyed
+# $AlertFindingsRedispatchMinutes: an alert for the lead, posted in the `alerts` channel (To = '#alerts'): pr-sweep
+# sends as mailbot.lead, and the bus never hands a seat a direct message from itself. Each goes once per PR head, keyed
 # `<pr>|<head>|nudge` or `|alert`, so a push (a new head) starts both again; with no head id nothing can be keyed,
 # so nothing is sent. Returns @{ Sends = @(@{ Key; Kind; Number; To; Content }); Notes = @{ number -> sentence } }.
 # The texts hold only numbers, the seat and fixed words, all through Format-AlertText: no thread text.
@@ -165,8 +166,8 @@ function Get-FindingsStaleActions($Items, [hashtable] $PrSeat = @{}, [hashtable]
         }
         if ($age -gt $AlertFindingsRedispatchMinutes -and -not $Sent.ContainsKey("$n|$head|alert")) {
             $owner = if ($to) { "$to, nudged at $AlertFindingsMinutes min" } else { 'no owner seat' }
-            $sends += @{ Key = "$n|$head|alert"; Kind = 'alert'; Number = $n; To = 'mailbot.lead'
-                Content = (Format-AlertText "FINDINGS-STALE #${n} (pr-sweep): a review thread has sat $age min with no push since (owner: $owner). Re-dispatch the owner (dev_wake) with the open threads." 400) }
+            $sends += @{ Key = "$n|$head|alert"; Kind = 'alert'; Number = $n; To = '#alerts'
+                Content = (Format-AlertText "FINDINGS-STALE #${n} (pr-sweep, for the lead): a review thread has sat $age min with no push since (owner: $owner). Re-dispatch the owner (dev_wake) with the open threads." 400) }
         }
     }
     return @{ Sends = $sends; Notes = $notes }
@@ -211,19 +212,34 @@ function Save-FindingsLedger([string] $Path, [hashtable] $Sent, [datetime] $At) 
     }
 }
 
-# Sends $Sends (Get-FindingsStaleActions) as direct messages from mailbot.lead through Invoke-Bus (bus-client.ps1:
-# 20 s, no retry, since a POST may already have been applied). Only a send that succeeded goes in $Sent, so a failed
-# one (a timeout too) is tried again on the next sweep. Returns one line per send for the sweep's notes.
+# Sends $Sends (Get-FindingsStaleActions) through Invoke-Bus (bus-client.ps1: 20 s, no retry, since a POST may
+# already have been applied): a nudge as a direct message from mailbot.lead, an alert ('#alerts') as a post in the
+# alerts channel. A send that succeeded goes in $Sent. One that failed before its request went out (a refusal, a
+# failed proof, no key) does not, so the next sweep tries it again; one that failed after ('bus call failed',
+# 'bus slow (call: ...)') may have reached the bus, so it is recorded too, rather than sent again on every sweep.
+# After the first failure that is the bus's, not the message's (anything but an HTTP answer), the rest wait for the
+# next sweep, so a stalled bus costs one timeout, not one per message. Returns one line per send for the notes.
 function Send-FindingsStaleActions($Sends, [hashtable] $Sent, [datetime] $At) {
     $lines = @()
+    $down = ''
     foreach ($s in @($Sends)) {
         if (-not $s) { continue }
+        if ($down) { $lines += "findings-stale: #$($s.Number) $($s.Kind) to $($s.To) not sent (the bus failed earlier in this sweep); the next sweep tries again."; continue }
         try {
-            $null = Invoke-Bus 'POST' 'message/direct' @{ from = 'mailbot.lead'; to = $s.To; content = $s.Content }
+            if ("$($s.To)" -eq '#alerts') { $null = Invoke-Bus 'POST' 'message' @{ sender = 'mailbot.lead'; channel = 'alerts'; content = $s.Content } }
+            else { $null = Invoke-Bus 'POST' 'message/direct' @{ from = 'mailbot.lead'; to = $s.To; content = $s.Content } }
             $Sent[$s.Key] = $At.ToUniversalTime()
             $lines += "findings-stale: #$($s.Number) $($s.Kind) sent to $($s.To)."
         } catch {
-            $lines += "findings-stale: #$($s.Number) $($s.Kind) to $($s.To) not sent ($(Format-AlertText "$($_.Exception.Message)" 120)); the next sweep tries again."
+            $m = "$($_.Exception.Message)"
+            $why = Format-AlertText $m 120
+            if ($m -like 'bus call failed*' -or $m -like 'bus slow (call*') {
+                $Sent[$s.Key] = $At.ToUniversalTime()
+                $lines += "findings-stale: #$($s.Number) $($s.Kind) to $($s.To) may not have arrived ($why); it went out, so it is not sent again."
+            } else {
+                $lines += "findings-stale: #$($s.Number) $($s.Kind) to $($s.To) not sent ($why); the next sweep tries again."
+            }
+            if ($m -notlike 'bus answered HTTP*') { $down = $m }
         }
     }
     return $lines
