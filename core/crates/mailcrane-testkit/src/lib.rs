@@ -2,6 +2,7 @@
 
 #![forbid(unsafe_code)]
 
+mod closed_port;
 pub mod fault;
 pub mod https;
 pub mod imap;
@@ -15,6 +16,7 @@ pub mod sieve;
 pub mod smtp;
 mod tls;
 
+pub use closed_port::ClosedPort;
 pub use fault::{Fault, Hold, Quirk};
 pub use https::{FakeHttps, HttpsRequest};
 pub use imap::{FakeImap, FakeImapBuilder};

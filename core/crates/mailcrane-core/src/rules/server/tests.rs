@@ -970,11 +970,9 @@ async fn no_server_is_remembered() {
     let mut l = login(&server);
     server.shutdown();
     drop(server);
-    let closed = tokio::net::TcpListener::bind("127.0.0.1:0")
-        .await
-        .expect("bind");
-    l.port_override = Some(closed.local_addr().expect("addr").port());
-    drop(closed);
+    // Held for the whole test, so no parallel test's server takes it (#2546).
+    let closed = mailcrane_testkit::ClosedPort::new().expect("reserve");
+    l.port_override = Some(closed.port());
     let out = sync(&f.store, f.account, &l, &NoDns, NOW)
         .await
         .expect("sync");

@@ -365,13 +365,9 @@ enum Down {
 /// refused; the socket is held for the rest of the run so no parallel test
 /// can take the port (#1600 review).
 fn refused_port() -> u16 {
-    let socket = tokio::net::TcpSocket::new_v4().expect("socket");
-    socket
-        .bind(std::net::SocketAddr::from(([127, 0, 0, 1], 0)))
-        .expect("bind");
-    let port = socket.local_addr().expect("addr").port();
-    std::mem::forget(socket);
-    port
+    mailcrane_testkit::ClosedPort::new()
+        .expect("reserve")
+        .leak()
 }
 
 /// A port on `127.0.0.1` that behaves as `down`. The listener threads
