@@ -425,3 +425,136 @@ fn an_address_with_a_line_separator_stays_on_its_line() {
         forward.body_text
     );
 }
+
+/// The problem each entry of a field parses back to.
+fn problems(entries: &[String]) -> Vec<Option<mailcrane_mime::AddressProblem>> {
+    entries
+        .iter()
+        .map(|e| {
+            mailcrane_mime::split_address_list(e, true).entries[0]
+                .result
+                .clone()
+                .err()
+        })
+        .collect()
+}
+
+/// #2563: a Reply-To whose quoted local part holds a bidi override shows
+/// in the reply as a problem chip with U+FFFD where the override was, in a
+/// reply and a reply-all alike, and a send with it is refused.
+#[test]
+fn an_address_with_a_bidi_override_is_a_problem_chip_in_a_reply() {
+    let raw = "From: Ana <ana@example.net>\r\n\
+Reply-To: \"x\u{202e}gro.elpmaxe@evil\"@example.net\r\n\
+To: me@example.org\r\n\
+Subject: Lunch\r\n\
+Message-ID: <m11@example.net>\r\n\
+\r\n\
+noon?\r\n";
+    let parsed = mailcrane_mime::parse_message(raw.as_bytes()).expect("parse");
+    for kind in [ReplyKind::Reply, ReplyKind::ReplyAll] {
+        let reply = draft(&parsed, kind);
+        assert_eq!(reply.to.len(), 1, "{kind:?}: {:?}", reply.to);
+        assert!(!reply.to[0].contains('\u{202e}'), "{:?}", reply.to);
+        assert!(reply.to[0].contains('\u{FFFD}'), "{:?}", reply.to);
+        assert_eq!(
+            problems(&reply.to),
+            [Some(mailcrane_mime::AddressProblem::ControlCharacter)]
+        );
+        match crate::compose::validate_recipients(&reply) {
+            Err(crate::compose::SendError::InvalidRecipients(errors)) => {
+                assert_eq!(
+                    errors[0].problem,
+                    mailcrane_mime::AddressProblem::ControlCharacter
+                );
+            }
+            other => panic!("{kind:?}: sent with a hidden character: {other:?}"),
+        }
+    }
+}
+
+/// #2563: each hidden character in a recipient's address, in the name too,
+/// gives a flagged chip; the same address twice is one chip.
+#[test]
+fn every_hidden_character_in_an_address_is_shown_and_flagged() {
+    for email in [
+        "ana@exam\u{2028}ple.net",
+        "a\u{200e}na@example.net",
+        "a\u{200f}na@example.net",
+        "a\u{200b}na@example.net",
+        "ana\u{2029}@example.net",
+        "ana@example.net\r\nBcc: x@example.org",
+    ] {
+        let mut o = original();
+        o.from = vec![addr(Some("Ana\u{202e} \u{2028}"), email), addr(None, email)];
+        let reply = draft(&o, ReplyKind::Reply);
+        assert_eq!(reply.to.len(), 1, "{email:?}: {:?}", reply.to);
+        assert!(reply.to[0].contains('\u{FFFD}'), "{:?}", reply.to);
+        assert!(
+            !reply.to[0].contains(['\u{202e}', '\u{2028}', '\r', '\n']),
+            "{:?}",
+            reply.to
+        );
+        assert_eq!(
+            problems(&reply.to),
+            [Some(mailcrane_mime::AddressProblem::ControlCharacter)],
+            "{email:?}"
+        );
+    }
+}
+
+/// #2563: a look-alike of the user's own address is not taken for it and
+/// left out, and a look-alike of a recipient doesn't stand in for the real
+/// one: both compare the address as it came, not as it is shown.
+#[test]
+fn a_look_alike_of_an_own_or_known_address_is_kept_and_flagged() {
+    let mut o = original();
+    o.to = vec![
+        addr(None, "m\u{200b}e@example.org"),
+        addr(None, "b\u{200b}ob@example.com"),
+        addr(None, "bob@example.com"),
+    ];
+    o.cc = Vec::new();
+    let all = draft(&o, ReplyKind::ReplyAll);
+    assert_eq!(
+        all.to,
+        [
+            "Ana <ana@example.net>",
+            "m\u{FFFD}e@example.org",
+            "b\u{FFFD}ob@example.com",
+            "bob@example.com",
+        ]
+    );
+    assert_eq!(
+        problems(&all.to),
+        [
+            None,
+            Some(mailcrane_mime::AddressProblem::ControlCharacter),
+            Some(mailcrane_mime::AddressProblem::ControlCharacter),
+            None,
+        ]
+    );
+}
+
+/// #2563: an address with nothing hidden, a name with ordinary non-ASCII
+/// letters, an RTL name with its mark and an emoji with its joiner are
+/// written as before.
+#[test]
+fn an_address_with_nothing_hidden_is_written_as_before() {
+    for (a, entry) in [
+        (
+            addr(Some("Zoë"), "zoe@example.org"),
+            "Zoë <zoe@example.org>",
+        ),
+        (addr(None, "a+b.c@sub.example.org"), "a+b.c@sub.example.org"),
+        (
+            addr(Some("שלום\u{200f}"), "s@example.org"),
+            "שלום <s@example.org>",
+        ),
+    ] {
+        assert_eq!(format_entry(&a), entry);
+    }
+    let own = format_own_entry(&addr(Some("שלום\u{200f}"), "s@example.org"));
+    assert_eq!(own, "\"שלום\u{200f}\" <s@example.org>");
+    assert!(mailcrane_mime::parse_address_list(&own).is_ok(), "{own}");
+}

@@ -190,11 +190,56 @@ fn push_entry(entries: &mut Vec<AddressEntry>, raw: &str) {
     });
 }
 
+/// Whether `c` can't be in an address as one is shown or sent (#2561,
+/// #2563): a control character (C0, C1, DEL, tab and line breaks too), the
+/// line and paragraph separators U+2028 and U+2029, any bidi control
+/// ([`crate::is_bidi_control`], the marks too) and anything
+/// [`crate::is_invisible`] (zero width, joiners, selectors, tag
+/// characters). No valid address holds one: [`check_addr_spec`] takes ASCII
+/// only, and a quoted local part could carry one to show a reversed or
+/// clean-looking look-alike of another address.
+#[must_use]
+pub fn hidden_in_address(c: char) -> bool {
+    c.is_control()
+        || matches!(c, '\u{2028}' | '\u{2029}')
+        || crate::is_bidi_control(c)
+        || crate::is_invisible(c)
+}
+
+/// `address` with each [`hidden_in_address`] character as U+FFFD and
+/// nothing else changed, so a forged address shows visibly wrong at the
+/// spot and is never cleaned into another, valid one (#2561, #2563). The
+/// text keeps its length in chars, so a caller may cut it before or after.
+#[must_use]
+pub fn address_chars(address: &str) -> String {
+    address
+        .chars()
+        .map(|c| if hidden_in_address(c) { '\u{FFFD}' } else { c })
+        .collect()
+}
+
+/// A [`hidden_in_address`] character, or the U+FFFD that
+/// [`address_chars`] shows in its place.
+fn shown_as_hidden(c: char) -> bool {
+    hidden_in_address(c) || c == '\u{FFFD}'
+}
+
 /// Parses one trimmed, non-empty entry.
 fn parse_entry(text: &str) -> Result<Address, AddressProblem> {
     // Checked first, so a line break is always reported as such and never
-    // reaches a header (AGENTS.md §4.6). A tab is only spacing.
-    if text.chars().any(|c| c.is_control() && c != '\t') {
+    // reaches a header (AGENTS.md §4.6). A tab is only spacing. The address
+    // itself gets the wider [`hidden_in_address`] check in
+    // [`check_addr_spec`]; a name keeps what it could hold before (#2563
+    // self-review: a right-to-left name wrapped in an embedding or an
+    // isolate, as other apps paste it, still sends, and an incoming
+    // Disposition-Notification-To or Return-Path with one is still read).
+    // The line and paragraph separators are checked here, on the whole
+    // entry, because `trim` would take one off the end of the address
+    // before that check saw it.
+    if text
+        .chars()
+        .any(|c| (c.is_control() && c != '\t') || matches!(c, '\u{2028}' | '\u{2029}'))
+    {
         return Err(AddressProblem::ControlCharacter);
     }
     let (name, address) = match text.rfind('<') {
@@ -208,6 +253,12 @@ fn parse_entry(text: &str) -> Result<Address, AddressProblem> {
             (name, after.get(..close).unwrap_or_default().trim())
         }
         _ => {
+            // The whole entry is the address: a hidden character in it is
+            // that problem, even in a quoted local part this parser
+            // doesn't take (#2563).
+            if text.chars().any(shown_as_hidden) {
+                return Err(AddressProblem::ControlCharacter);
+            }
             if text.contains('"') || text.contains('>') {
                 return Err(AddressProblem::Malformed);
             }
@@ -294,7 +345,10 @@ fn is_atext(c: char) -> bool {
 /// host name (RFC 1035 §2.3.1, RFC 5321 §4.1.2), within the RFC 5321 size
 /// limits. Used both for typed input and before building a message.
 pub fn check_addr_spec(address: &str) -> Result<(), AddressProblem> {
-    if address.chars().any(|c| c.is_control()) {
+    // A hidden character, or its U+FFFD, is one accurate problem wherever
+    // it is (#2563): never `NonAscii` or `InvalidLocalPart`, which would
+    // read as a typo.
+    if address.chars().any(shown_as_hidden) {
         return Err(AddressProblem::ControlCharacter);
     }
     if !address.is_ascii() {
@@ -448,6 +502,77 @@ mod tests {
         }
     }
 
+    /// #2563: every character that hides or reorders part of an address is
+    /// one problem, wherever it sits in the address; in a name, a bidi
+    /// mark, an embedding, an isolate or a joiner is not.
+    #[test]
+    fn a_hidden_character_in_an_address_is_a_control_character() {
+        let flagged = [
+            "\"x\u{202e}gro.elpmaxe@evil\"@example.net",
+            "ann@example\u{2028}.org",
+            "ann\u{2029}@example.org",
+            "a\u{200e}nn@example.org",
+            "ann@exa\u{200f}mple.org",
+            "a\u{200b}nn@example.org",
+            "ann@exam\u{200b}ple.org",
+            "a\u{200d}nn@example.org",
+            "ann\u{feff}@example.org",
+            "ann\u{fe0f}@example.org",
+            "ann\u{e0041}@example.org",
+            "ann@compa\u{1b}ny.example.com",
+            "ann\u{85}@example.org",
+            "ann\u{7f}@example.org",
+            "Ann <a\u{200b}nn@example.org>",
+            "Ann <ann@example.org\u{2028}>",
+            "Ann <ann@compa\u{FFFD}ny.example.com>",
+            "ann@compa\u{FFFD}ny.example.com",
+            "\"x\u{FFFD}gro.elpmaxe@evil\"@example.net",
+            "\"a\u{200b}b\"@example.net",
+        ];
+        for input in flagged {
+            let split = split_address_list(input, true);
+            assert_eq!(
+                split.entries[0].result,
+                Err(AddressProblem::ControlCharacter),
+                "input: {input:?}"
+            );
+        }
+        for kept in [
+            "\u{5e9}\u{5dc}\u{5d5}\u{5dd}\u{200f} <ann@example.org>",
+            "Ann \u{1f468}\u{200d}\u{1f469} <ann@example.org>",
+            "Ann\u{202e} <ann@example.org>",
+            "\"Ann\u{2066}\" <ann@example.org>",
+            "\u{2068}Ann\u{2069} <ann@example.org>",
+            "\"\u{202b}\u{5e9}\u{5dc}\u{5d5}\u{5dd}\u{202c}\" <ann@example.org>",
+            "Zo\u{eb} <zoe@example.org>",
+        ] {
+            assert!(
+                split_address_list(kept, true).entries[0].result.is_ok(),
+                "input: {kept:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn address_chars_shows_each_hidden_character_and_keeps_the_rest() {
+        assert_eq!(
+            address_chars("ceo@compa\u{1b}ny.example.com"),
+            "ceo@compa\u{FFFD}ny.example.com"
+        );
+        assert_eq!(
+            address_chars("\"x\u{202e}gro.elpmaxe@evil\"@example.net"),
+            "\"x\u{FFFD}gro.elpmaxe@evil\"@example.net"
+        );
+        assert_eq!(
+            address_chars("\"a b\"@x\t\u{200b}"),
+            "\"a b\"@x\u{FFFD}\u{FFFD}"
+        );
+        assert_eq!(
+            address_chars("zo\u{eb}@b\u{fc}cher.de"),
+            "zo\u{eb}@b\u{fc}cher.de"
+        );
+    }
+
     #[test]
     fn reports_positions_of_bad_entries_among_good_ones() {
         let got = parse_address_list("a@example.org, nope, b@example.org; x@");
@@ -536,6 +661,16 @@ mod tests {
                     }
                 }
                 let _ = split_address_list(&s, false);
+            }
+
+            /// #2563: a valid address, and so any address with nothing
+            /// hidden in it, comes out of [`address_chars`] byte for byte.
+            #[test]
+            fn address_chars_keeps_a_valid_address(
+                s in "[a-zA-Z0-9!#$%&'*+/=?^_`{|}~-]{1,20}(\\.[a-z0-9]{1,8}){0,2}@[a-z0-9]{1,15}(\\.[a-z]{2,6}){1,2}"
+            ) {
+                prop_assert!(check_addr_spec(&s).is_ok(), "{s}");
+                prop_assert_eq!(address_chars(&s), s);
             }
         }
     }

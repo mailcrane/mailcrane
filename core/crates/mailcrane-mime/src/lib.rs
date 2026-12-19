@@ -34,8 +34,8 @@ pub mod unsubscribe;
 use mail_parser::{MessageParser, PartFlags, PartKind};
 
 pub use address::{
-    check_addr_spec, parse_address_list, split_address_list, AddressEntry, AddressProblem,
-    InvalidAddress, SplitList,
+    address_chars, check_addr_spec, hidden_in_address, parse_address_list, split_address_list,
+    AddressEntry, AddressProblem, InvalidAddress, SplitList,
 };
 pub use bidi::{
     is_bidi_control, is_bidi_override, is_right_to_left_letter, name_reorders, strip_bidi,

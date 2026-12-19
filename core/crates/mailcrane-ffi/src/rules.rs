@@ -517,10 +517,12 @@ pub fn preview_rule(
             .map(|h| {
                 let d = h.details;
                 // Cleaned first: a name of hidden characters only falls
-                // back to the address.
+                // back to the address, which shows each hidden character
+                // as U+FFFD, as everywhere else an address is shown (#2561
+                // self-review).
                 let name = shown_line(d.from_name.as_deref().unwrap_or_default());
                 let from = if name.is_empty() {
-                    shown_line(d.from_addr.as_deref().unwrap_or_default())
+                    crate::messages::address_line(d.from_addr.as_deref().unwrap_or_default())
                 } else {
                     name
                 };
@@ -1301,6 +1303,30 @@ mod tests {
         for bad in ["\u{202E}fdp.exe", "pad\u{200B}", "a\u{34F}b", "\u{2060}x"] {
             assert!(!subject_shows_as_compared(bad), "{bad:?}");
         }
+    }
+
+    /// #2561 self-review: a preview row with no name shows its sender's
+    /// address with each hidden character as U+FFFD, as the message list
+    /// does, not as the clean look-alike.
+    #[test]
+    fn a_preview_rows_address_shows_its_hidden_characters() {
+        let (_dir, path, _a, fa, _fb) = rule_db();
+        let now = now();
+        let rows = [Row {
+            name: "",
+            addr: "ceo@compa\u{200B}ny.example.com",
+            to: "a@example.org",
+            subject: "Invoice",
+            attach: true,
+            age_days: 1,
+            list_id: None,
+        }];
+        store_rows(&path, fa, &rows, now);
+        let mut rule = input("");
+        rule.actions.clear();
+        rule.conditions = vec![RuleConditionInfo::HasAttachment];
+        let got = preview_rule(path, rule, fa.0, 10).expect("preview");
+        assert_eq!(got.sample[0].from, "ceo@compa\u{FFFD}ny.example.com");
     }
 
     #[test]
