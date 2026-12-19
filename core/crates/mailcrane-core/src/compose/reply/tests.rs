@@ -298,3 +298,16 @@ fn a_forward_carries_no_control_character_an_entity_spelled() {
         forward.body_text
     );
 }
+
+/// #2539 self-review: a quote keeps the original's tabs and bidi marks.
+#[test]
+fn a_quote_keeps_tabs_and_bidi_marks() {
+    let mut o = original();
+    o.text_plain = Some("a\tb\n\u{5DE}\u{200F} 50$\n".into());
+    let reply = draft(&o, ReplyKind::Reply);
+    assert!(
+        reply.body_text.ends_with("> a\tb\n> \u{5DE}\u{200F} 50$\n"),
+        "{:?}",
+        reply.body_text
+    );
+}

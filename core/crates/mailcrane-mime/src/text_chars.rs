@@ -1,5 +1,6 @@
-//! Text another sender wrote, as Mailcrane may show it ([`shown_chars`]) or
-//! put in a draft ([`draft_chars`]) (#2506, #2539).
+//! Text another sender wrote, as Mailcrane may show or quote it
+//! ([`shown_chars`]) or use it as a signature ([`draft_chars`]) (#2506,
+//! #2539).
 
 /// `text` with every control that breaks a line (CR LF, a lone CR, NEL
 /// U+0085, VT, FF) as a line feed, so the words either side stay apart
@@ -22,10 +23,12 @@ fn lines_of(text: &str, tab: char) -> Vec<char> {
     chars
 }
 
-/// `text` as the reader may show or share it (#2539): a control that
+/// `text` as the reader may show or share it, or a reply or forward quote
+/// it (#2539): a control that
 /// breaks a line is a line feed; every other control character (ESC, BEL,
 /// NUL, the other C1 controls) is dropped, since one can recolour or hide
-/// text where it is shown or copied; tabs stay. Run it after entities are
+/// text where it is shown or copied; tabs stay, and so do invisible
+/// characters such as bidi marks, which keep an RTL line in order. Run it after entities are
 /// decoded: `&#x1B;` and `&#13;` are only characters then. It only takes
 /// characters out (and a CR LF for a line feed), so the text never gets
 /// longer.
@@ -37,8 +40,8 @@ pub fn shown_chars(text: &str) -> String {
         .collect()
 }
 
-/// `text` as a draft may hold it (#2506, #2539): a quote of another
-/// message, or an identity's signature. As [`shown_chars`], but a tab is a
+/// `text` as an identity's signature in a draft (#2506): as
+/// [`shown_chars`], but a tab is a
 /// space, and invisible characters go too, apart from a joiner or selector
 /// the word around it needs ([`crate::joiner_in_word`]).
 #[must_use]

@@ -311,9 +311,11 @@ fn draft_for(
     let subject = subject.trim();
     // A plain part holding an HTML document is quoted as its visible text
     // (#1246), with no control character its entities spelled (#2539).
+    // Tabs and bidi marks stay: a table's columns and an RTL line's order
+    // are the original's.
     let text = original
         .readable_text()
-        .map(|t| mailcrane_mime::draft_chars(&t))
+        .map(|t| mailcrane_mime::shown_chars(&t))
         .unwrap_or_default();
     let text = text.as_str();
     let (in_reply_to, references, subject, body_text) = match kind {
