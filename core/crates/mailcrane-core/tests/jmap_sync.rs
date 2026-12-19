@@ -82,6 +82,37 @@ async fn setup_faulted(store: Store, faults: &[mailcrane_testkit::Fault]) -> Set
     }
 }
 
+/// A [`Setup`] on `server`, with a new store.
+async fn setup_with_server(server: FakeJmap) -> Setup {
+    let store = Store::open_in_memory().expect("store");
+    let account = store
+        .insert_jmap_account(
+            &NewAccount {
+                display_name: "Alice".into(),
+                email: "alice@example.org".into(),
+                imap_host: String::new(),
+                imap_port: 0,
+                imap_security: Security::Tls,
+                smtp_host: String::new(),
+                smtp_port: 0,
+                smtp_security: Security::Tls,
+                username: "alice@example.org".into(),
+            },
+            &server.base_url(),
+        )
+        .expect("account");
+    let config = ClientConfig {
+        timeout: HANG_GUARD,
+        extra_roots: vec![server.root_cert_der().to_vec()],
+    };
+    Setup {
+        server,
+        store,
+        account,
+        config,
+    }
+}
+
 async fn syncer<'a>(s: &'a Setup) -> JmapSyncer<'a> {
     syncer_with(s, &NoListener).await
 }
@@ -2272,6 +2303,285 @@ async fn an_old_email_moved_in_before_the_kept_state_loads_on_scroll() {
         ["Subject m1", "Subject m2", "Subject s1"]
     );
     assert_eq!(j.load_older(inbox, 1).await.expect("older"), 0);
+}
+
+/// #2535: an old email another client moves into a folder already paged
+/// lands below that folder's paged floor. `Email/changes` stores it there,
+/// as a search's row is, so load-older still pages from the rows it loaded
+/// and skips none; a newer email moved in with it is an ordinary row.
+#[tokio::test]
+async fn an_old_email_moved_into_a_paged_folder_skips_nothing_on_scroll() {
+    let server = FakeJmap::builder()
+        .mailbox("mb-inbox", "Inbox", Some("inbox"), None)
+        .mailbox("mb-work", "Work", None, None)
+        .email(email("m1", "mb-inbox", "2026-11-25T08:00:00Z", true))
+        .email(email("o1", "mb-inbox", "2026-11-05T08:00:00Z", true))
+        .email(email("w1", "mb-work", "2026-11-21T08:00:00Z", true))
+        .email(email("w2", "mb-work", "2026-11-22T08:00:00Z", true))
+        .email(email("w3", "mb-work", "2026-11-23T08:00:00Z", true))
+        .start()
+        .await
+        .expect("server");
+    let s = setup_with_server(server).await;
+    let mut j = JmapSyncer::connect(
+        &s.store,
+        &NoListener,
+        s.account,
+        &s.server.base_url(),
+        Auth::Bearer("token".into()),
+        s.config.clone(),
+        SyncConfig {
+            initial_count: 1,
+            ..SyncConfig::default()
+        },
+    )
+    .await
+    .expect("connect");
+    let inbox = j
+        .refresh_mailboxes()
+        .await
+        .expect("mailboxes")
+        .expect("inbox");
+    let work = s
+        .store
+        .list_folders(s.account)
+        .expect("folders")
+        .into_iter()
+        .find(|f| f.details.display_name == "Work")
+        .expect("Work")
+        .id;
+    j.sync_folder(inbox).await.expect("inbox sync");
+    j.sync_folder(work).await.expect("work sync");
+    assert_eq!(subjects(&s.store, work), ["Subject w3"]);
+    // Above Work's floor (w3) and below it.
+    s.server.move_email("m1", "mb-inbox", "mb-work");
+    s.server.move_email("o1", "mb-inbox", "mb-work");
+    j.sync_folder(work).await.expect("changes");
+    assert_eq!(
+        subjects(&s.store, work),
+        ["Subject m1", "Subject o1", "Subject w3"]
+    );
+    assert_eq!(
+        s.store.count_jmap_search_rows(work).expect("count"),
+        1,
+        "only the email below the floor is outside the paging"
+    );
+    // The server's order in Work: m1, w3, w2, w1, o1.
+    assert_eq!(j.load_older(work, 1).await.expect("older"), 1);
+    assert_eq!(
+        subjects(&s.store, work),
+        ["Subject m1", "Subject o1", "Subject w2", "Subject w3"],
+        "the email right after the floor, none skipped"
+    );
+    assert_eq!(j.load_older(work, 1).await.expect("older"), 1);
+    assert_eq!(j.load_older(work, 1).await.expect("older"), 1);
+    assert_eq!(
+        s.store.count_jmap_search_rows(work).expect("count"),
+        0,
+        "loading o1 in its turn makes it a paged row"
+    );
+    assert_eq!(j.load_older(work, 1).await.expect("older"), 0);
+    assert_eq!(
+        subjects(&s.store, work),
+        [
+            "Subject m1",
+            "Subject o1",
+            "Subject w1",
+            "Subject w2",
+            "Subject w3"
+        ]
+    );
+}
+
+/// A server with an Inbox and a Work mailbox holding `emails`, and a syncer
+/// whose first sync of a folder stores its newest email only.
+async fn two_folders(emails: Vec<FakeEmail>) -> (Setup, FolderId, FolderId) {
+    let mut builder = FakeJmap::builder()
+        .mailbox("mb-inbox", "Inbox", Some("inbox"), None)
+        .mailbox("mb-work", "Work", None, None);
+    for e in emails {
+        builder = builder.email(e);
+    }
+    let s = setup_with_server(builder.start().await.expect("server")).await;
+    let mut j = newest_only(&s).await;
+    let inbox = j
+        .refresh_mailboxes()
+        .await
+        .expect("mailboxes")
+        .expect("inbox");
+    let work = s
+        .store
+        .list_folders(s.account)
+        .expect("folders")
+        .into_iter()
+        .find(|f| f.details.display_name == "Work")
+        .expect("Work")
+        .id;
+    drop(j);
+    (s, inbox, work)
+}
+
+/// A syncer whose first sync of a folder stores its newest email only.
+async fn newest_only(s: &Setup) -> JmapSyncer<'_> {
+    JmapSyncer::connect(
+        &s.store,
+        &NoListener,
+        s.account,
+        &s.server.base_url(),
+        Auth::Bearer("token".into()),
+        s.config.clone(),
+        SyncConfig {
+            initial_count: 1,
+            ..SyncConfig::default()
+        },
+    )
+    .await
+    .expect("connect")
+}
+
+/// Loads older mail into `folder` one email at a time until the server has
+/// none left.
+async fn load_to_the_end(j: &mut JmapSyncer<'_>, folder: FolderId) {
+    let mut ended = false;
+    for _ in 0..20 {
+        if j.load_older(folder, 1).await.expect("older") == 0 {
+            ended = true;
+            break;
+        }
+    }
+    assert!(ended, "load-older never reached the end");
+}
+
+/// #2535 self-review: once every row Work's paging stored has left it, Work
+/// has no floor, and an old email moved in is outside its paging too.
+#[tokio::test]
+async fn an_old_email_moved_into_a_folder_with_no_paged_row_skips_nothing() {
+    let (s, inbox, work) = two_folders(vec![
+        email("o1", "mb-inbox", "2026-11-05T08:00:00Z", true),
+        email("m1", "mb-inbox", "2026-11-25T08:00:00Z", true),
+        email("w1", "mb-work", "2026-11-21T08:00:00Z", true),
+        email("w2", "mb-work", "2026-11-22T08:00:00Z", true),
+        email("w3", "mb-work", "2026-11-23T08:00:00Z", true),
+    ])
+    .await;
+    let mut j = newest_only(&s).await;
+    j.sync_folder(inbox).await.expect("inbox sync");
+    j.sync_folder(work).await.expect("work sync");
+    assert_eq!(subjects(&s.store, work), ["Subject w3"]);
+    s.server.move_email("w3", "mb-work", "mb-inbox");
+    j.sync_folder(work).await.expect("w3 leaves");
+    assert!(subjects(&s.store, work).is_empty());
+    s.server.move_email("o1", "mb-inbox", "mb-work");
+    j.sync_folder(work).await.expect("o1 comes");
+    assert_eq!(subjects(&s.store, work), ["Subject o1"]);
+    // The server's order in Work: w2, w1, o1.
+    assert_eq!(j.load_older(work, 1).await.expect("older"), 1);
+    assert_eq!(subjects(&s.store, work), ["Subject o1", "Subject w2"]);
+    load_to_the_end(&mut j, work).await;
+    assert_eq!(
+        subjects(&s.store, work),
+        ["Subject o1", "Subject w1", "Subject w2"]
+    );
+}
+
+/// #2535 self-review: an old email imported (an `Email/changes` created id)
+/// into a folder with no paged row, older than a row the folder holds, is
+/// listed like one moved in: counted, it would skip w2.
+#[tokio::test]
+async fn an_old_email_imported_into_a_folder_with_no_paged_row_skips_nothing() {
+    let (s, inbox, work) = two_folders(vec![
+        email("o1", "mb-inbox", "2026-11-05T08:00:00Z", true),
+        email("m1", "mb-inbox", "2026-11-25T08:00:00Z", true),
+        email("w1", "mb-work", "2026-11-21T08:00:00Z", true),
+        email("w2", "mb-work", "2026-11-22T08:00:00Z", true),
+        email("w3", "mb-work", "2026-11-23T08:00:00Z", true),
+    ])
+    .await;
+    let mut j = newest_only(&s).await;
+    j.sync_folder(inbox).await.expect("inbox sync");
+    j.sync_folder(work).await.expect("work sync");
+    s.server.move_email("w3", "mb-work", "mb-inbox");
+    j.sync_folder(work).await.expect("w3 leaves");
+    s.server.move_email("o1", "mb-inbox", "mb-work");
+    j.sync_folder(work).await.expect("o1 comes");
+    s.server
+        .deliver(email("i1", "mb-work", "2026-11-04T08:00:00Z", true));
+    j.sync_folder(work).await.expect("i1 comes");
+    assert_eq!(s.store.count_jmap_search_rows(work).expect("count"), 2);
+    load_to_the_end(&mut j, work).await;
+    assert_eq!(
+        subjects(&s.store, work),
+        ["Subject i1", "Subject o1", "Subject w1", "Subject w2"]
+    );
+}
+
+/// #2535 self-review: an email moved in with the floor's own date may sort
+/// on either side of the floor. It counts as paged: either way the two take
+/// the first two places, and load-older loads every email. Listed as a
+/// search's, sorted above the floor, it would hold load-older in place.
+#[tokio::test]
+async fn an_email_moved_in_with_the_floors_date_skips_nothing() {
+    let (s, inbox, work) = two_folders(vec![
+        email("t1", "mb-inbox", "2026-11-23T08:00:00Z", true),
+        email("m1", "mb-inbox", "2026-11-25T08:00:00Z", true),
+        email("w1", "mb-work", "2026-11-21T08:00:00Z", true),
+        email("w2", "mb-work", "2026-11-22T08:00:00Z", true),
+        email("w3", "mb-work", "2026-11-23T08:00:00Z", true),
+    ])
+    .await;
+    let mut j = newest_only(&s).await;
+    j.sync_folder(inbox).await.expect("inbox sync");
+    j.sync_folder(work).await.expect("work sync");
+    s.server.move_email("t1", "mb-inbox", "mb-work");
+    j.sync_folder(work).await.expect("t1 comes");
+    assert_eq!(s.store.count_jmap_search_rows(work).expect("count"), 0);
+    load_to_the_end(&mut j, work).await;
+    assert_eq!(
+        subjects(&s.store, work),
+        ["Subject t1", "Subject w1", "Subject w2", "Subject w3"]
+    );
+}
+
+/// #2535 review: new mail delivered to a synced folder with no paged row
+/// (an empty one here) sorts at the top, where the paging starts, so it
+/// counts as paged. Listed as a search's, it would keep load-older's
+/// position at 0, and the first scroll would fetch mail already held.
+#[tokio::test]
+async fn new_mail_into_an_empty_synced_folder_is_not_listed() {
+    let (s, inbox, work) =
+        two_folders(vec![email("m1", "mb-inbox", "2026-11-25T08:00:00Z", true)]).await;
+    let mut j = newest_only(&s).await;
+    j.sync_folder(inbox).await.expect("inbox sync");
+    j.sync_folder(work).await.expect("work sync");
+    assert!(subjects(&s.store, work).is_empty());
+    s.server
+        .deliver(email("n1", "mb-work", "2026-11-26T08:00:00Z", true));
+    j.sync_folder(work).await.expect("n1 comes");
+    s.server
+        .deliver(email("n2", "mb-work", "2026-11-27T08:00:00Z", true));
+    j.sync_folder(work).await.expect("n2 comes");
+    assert_eq!(subjects(&s.store, work), ["Subject n1", "Subject n2"]);
+    assert_eq!(s.store.count_jmap_search_rows(work).expect("count"), 0);
+    // Work holds all its mail: there's nothing older to load.
+    assert_eq!(j.load_older(work, 1).await.expect("older"), 0);
+}
+
+/// #2545 review: two new emails in one batch into a folder with no paged
+/// row, the newer one first by id, are both new mail: neither is listed.
+#[tokio::test]
+async fn two_new_emails_in_one_batch_are_both_new_mail() {
+    let (s, inbox, work) =
+        two_folders(vec![email("m1", "mb-inbox", "2026-11-25T08:00:00Z", true)]).await;
+    let mut j = newest_only(&s).await;
+    j.sync_folder(inbox).await.expect("inbox sync");
+    j.sync_folder(work).await.expect("work sync");
+    s.server
+        .deliver(email("a1", "mb-work", "2026-11-27T08:00:00Z", true));
+    s.server
+        .deliver(email("b1", "mb-work", "2026-11-26T08:00:00Z", true));
+    j.sync_folder(work).await.expect("a1 and b1 come");
+    assert_eq!(subjects(&s.store, work), ["Subject a1", "Subject b1"]);
+    assert_eq!(s.store.count_jmap_search_rows(work).expect("count"), 0);
 }
 
 /// #1901: on a server that refuses an `Email/get` for no ids, a first sync of

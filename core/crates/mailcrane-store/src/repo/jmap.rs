@@ -408,6 +408,22 @@ impl Store {
         blob_id: &str,
         priority: crate::Priority,
     ) -> Result<JmapUpserted, StoreError> {
+        self.upsert_jmap_email_listed(header, email_id, blob_id, priority, false)
+    }
+
+    /// [`Store::upsert_jmap_email_checked`]; with `list_new`, a row it
+    /// inserts is also listed as a server search's row
+    /// ([`Self::mark_jmap_search_rows`]) in the same transaction, so a
+    /// failure leaves neither (#2535 review). A row already there keeps its
+    /// listing as it is.
+    pub fn upsert_jmap_email_listed(
+        &self,
+        header: &NewMessageHeader,
+        email_id: &str,
+        blob_id: &str,
+        priority: crate::Priority,
+        list_new: bool,
+    ) -> Result<JmapUpserted, StoreError> {
         let tx = self.write_tx()?;
         let mut held_back = false;
         let existing: Option<i64> = tx
@@ -480,6 +496,12 @@ impl Store {
                 "INSERT INTO jmap_emails (message_id, email_id, blob_id) VALUES (?1, ?2, ?3)",
                 params![id.0, email_id, blob_id],
             )?;
+            if list_new {
+                tx.execute(
+                    "INSERT OR IGNORE INTO jmap_search_rows (message_id) VALUES (?1)",
+                    params![id.0],
+                )?;
+            }
             id
         };
         // Also over a stored row: that puts back a priority an earlier
@@ -693,6 +715,16 @@ impl Store {
         Ok(self.conn.query_row(
             "SELECT MIN(m.internal_date) FROM messages m WHERE m.folder_id = ?1 \
              AND NOT EXISTS (SELECT 1 FROM jmap_search_rows s WHERE s.message_id = m.id)",
+            [folder.0],
+            |r| r.get(0),
+        )?)
+    }
+
+    /// The newest `internal_date` (`receivedAt`) of any of `folder`'s
+    /// rows, listed or not; `None` for an empty folder (#2535 self-review).
+    pub fn jmap_newest_date(&self, folder: FolderId) -> Result<Option<i64>, StoreError> {
+        Ok(self.conn.query_row(
+            "SELECT MAX(internal_date) FROM messages WHERE folder_id = ?1",
             [folder.0],
             |r| r.get(0),
         )?)
