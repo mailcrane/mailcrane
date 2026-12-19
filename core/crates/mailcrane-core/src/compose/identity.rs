@@ -113,27 +113,47 @@ pub(crate) struct Sender {
 /// The identity's signature for the compose body (#1661): its text
 /// signature, else its HTML one as safe text
 /// ([`mailcrane_mime::html_signature_text`]), else empty, when the
-/// account's own signature is used. The HTML one's text drops every invisible
-/// character its entities spelled (`&#x200B;`, `&zwnj;`, `&#x202E;`), which the
-/// JMAP cleaning can't see before they are decoded, apart from a joiner a word
-/// or an emoji needs ([`crate::folder_admin::joiner_in_word`], #2486
-/// self-review).
+/// account's own signature is used. Either way it goes through
+/// [`signature_chars`]: the HTML one's text drops every invisible character
+/// its entities spelled (`&#x200B;`, `&zwnj;`, `&#x202E;`), which the JMAP
+/// cleaning can't see before they are decoded, apart from a joiner a word
+/// or an emoji needs ([`mailcrane_mime::joiner_in_word`], #2486
+/// self-review), and every control character but a line feed, spelled
+/// (`&#x1B;`, `&#13;`) or not (#2506). A text signature with nothing left
+/// counts as none.
 #[must_use]
 pub fn identity_signature(identity: &StoredIdentity) -> String {
-    if !identity.text_signature.trim().is_empty() {
-        return identity.text_signature.clone();
+    let text = signature_chars(&identity.text_signature);
+    if !text.trim().is_empty() {
+        return text;
     }
     if identity.html_signature.trim().is_empty() {
         return String::new();
     }
-    let chars: Vec<char> = mailcrane_mime::html_signature_text(&identity.html_signature)
+    signature_chars(&mailcrane_mime::html_signature_text(
+        &identity.html_signature,
+    ))
+}
+
+/// `text` as a signature in compose may hold it (#2506): a tab is a space,
+/// and a control character other than a line feed (ESC, CR, BEL, NUL, the
+/// C1 controls) is dropped, since one can recolour or hide text where the
+/// signature is shown or copied; line breaks stay. Invisible characters go
+/// too, apart from a joiner or selector the word around it needs
+/// ([`mailcrane_mime::joiner_in_word`]). It only takes characters out (and
+/// a tab for a space), so it never makes the text longer: the cap is the
+/// JMAP read's, on the stored row, before this.
+fn signature_chars(text: &str) -> String {
+    let chars: Vec<char> = text
         .chars()
+        .map(|c| if c == '\t' { ' ' } else { c })
         .collect();
     chars
         .iter()
         .enumerate()
         .filter(|&(i, &c)| {
-            !mailcrane_mime::is_invisible(c) || crate::folder_admin::joiner_in_word(&chars, i)
+            (c == '\n' || !c.is_control())
+                && (!mailcrane_mime::is_invisible(c) || mailcrane_mime::joiner_in_word(&chars, i))
         })
         .map(|(_, &c)| c)
         .collect()
@@ -372,6 +392,84 @@ mod tests {
             email: "j@example.org".into(),
         }];
         assert_eq!(identity_entries(&bcc), vec!["\"Doe, J\" <j@example.org>"]);
+    }
+
+    /// Whether `s` holds a control character (Unicode general category Cc)
+    /// other than a line feed.
+    fn has_control(s: &str) -> bool {
+        s.chars().any(|c| c.is_control() && c != '\n')
+    }
+
+    /// #2506: control characters an HTML signature spells as entities
+    /// (ESC U+001B, CR U+000D, BEL U+0007, NUL) never reach compose, and a
+    /// `<br>` still breaks the line. Expected strings from Unicode: U+001B
+    /// and U+000D are controls (Cc), so `Ann&#x1B;[31m<br>Bob&#13;` reads
+    /// as `Ann[31m`, a line break, then `Bob`.
+    #[test]
+    fn an_html_signature_has_no_control_characters() {
+        let mut i = identity("id-1", "alice@example.org");
+        i.html_signature = "Ann&#x1B;[31m<br>Bob&#13;".into();
+        let sig = identity_signature(&i);
+        assert!(!sig.contains('\u{1B}') && !sig.contains('\r'), "{sig:?}");
+        assert_eq!(sig, "Ann[31m\nBob");
+        // A tab, spelled or not, is a space.
+        i.html_signature = "<p>Ann&#9;A.&#x7;</p>".into();
+        assert_eq!(identity_signature(&i), "Ann A.");
+        // `&#10;` is a real line break and stays one.
+        i.html_signature = "<pre>Ann&#10;Bob</pre>".into();
+        assert_eq!(identity_signature(&i), "Ann\nBob");
+        // The other tricky references: NUL, ESC, CR, a C1 control (NEL,
+        // U+0085), an invisible ZWSP and a line separator. None leaves a
+        // control character.
+        for html in [
+            "a&#0;b",
+            "a&#x1B;b",
+            "a&#13;b",
+            "a&#x85;b",
+            "a&#x9F;b",
+            "a&#x200B;b",
+            "a&#x2028;b",
+            "a&#x1b;&#x1B;&#27;&#X1B;b",
+        ] {
+            i.html_signature = html.into();
+            let sig = identity_signature(&i);
+            assert!(!has_control(&sig), "{html}: {sig:?}");
+            assert!(!sig.contains('\u{200B}'), "{html}: {sig:?}");
+            assert!(
+                sig.starts_with('a') && sig.ends_with('b'),
+                "{html}: {sig:?}"
+            );
+        }
+    }
+
+    /// #2506: a text signature is a stored row too, and one written by an
+    /// older version or another path may hold a control character, so it
+    /// is cleaned the same way: a CR or BEL is gone, a tab is a space, line
+    /// feeds stay.
+    #[test]
+    fn a_text_signature_has_no_control_characters() {
+        let mut i = identity("id-1", "alice@example.org");
+        i.text_signature = "-- \r\nAnn\u{1B}[31m\tA.\u{7}\u{85}\nBob\u{0}".into();
+        let sig = identity_signature(&i);
+        assert!(!has_control(&sig), "{sig:?}");
+        assert_eq!(sig, "-- \nAnn[31m A.\nBob");
+        // A text signature of only control characters shows nothing, so the
+        // HTML one is used, as for an empty text signature.
+        i.text_signature = "\u{1B}\u{7}".into();
+        i.html_signature = "<p>Ann</p>".into();
+        assert_eq!(identity_signature(&i), "Ann");
+    }
+
+    /// #2506 tricky input: a very long signature. The cap is the JMAP
+    /// read's (`MAX_SIGNATURE_CHARS` of the stored HTML, before this
+    /// filter); the filter only takes characters out, so the text is never
+    /// longer than the decoded HTML and every control is gone.
+    #[test]
+    fn a_long_signature_loses_its_controls_and_grows_no_longer() {
+        let mut i = identity("id-1", "alice@example.org");
+        i.html_signature = "a&#x1B;".repeat(4096);
+        let sig = identity_signature(&i);
+        assert!(sig == "a".repeat(4096), "{} chars", sig.chars().count());
     }
 
     /// Tricky input: under a wildcard, From is the matched address with

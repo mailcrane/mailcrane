@@ -145,7 +145,8 @@ fn state_of(v: Option<&Value>) -> String {
 /// list calls invisible ([`is_invisible`]: zero-width characters, bidi
 /// controls, variation selectors, tag characters, blank letters, #2486) and
 /// the line and paragraph separators U+2028/2029 taken out, apart from a
-/// joiner or selector the text needs ([`needed_joiner`]); capped at `max`
+/// joiner or selector the text needs (`joiner::joiner_in_word`, the rule a
+/// folder name follows too, #2506); capped at `max`
 /// characters.
 fn clean_text(v: Option<&Value>, max: usize) -> String {
     clean(v, max, true)
@@ -165,7 +166,7 @@ fn clean_signature(v: Option<&Value>) -> String {
 /// `Vec<char>` costs four bytes a character. That leaves room for three
 /// dropped characters to each kept one. One more is read past that window
 /// and only looked at, so a joiner at its last place is judged by the
-/// character after it, as [`needed_joiner`] needs.
+/// character after it, as `joiner::joiner_in_word` needs.
 fn clean(v: Option<&Value>, max: usize, single_line: bool) -> String {
     let window = max.saturating_mul(4);
     let chars: Vec<char> = v
@@ -182,7 +183,7 @@ fn clean(v: Option<&Value>, max: usize, single_line: bool) -> String {
             let separator = c == '\u{2028}' || c == '\u{2029}';
             ((!single_line && c == '\n') || !c.is_control())
                 && !(single_line && separator)
-                && (!is_invisible(c) || needed_joiner(&chars, i))
+                && (!is_invisible(c) || joiner::joiner_in_word(&chars, i))
         })
         .map(|(_, &c)| c)
         .take(max)
@@ -193,34 +194,6 @@ fn clean(v: Option<&Value>, max: usize, single_line: bool) -> String {
         out.pop();
     }
     out
-}
-
-/// Whether the invisible `chars[i]` is a joiner or selector the text needs,
-/// by the rule the core's `folder_admin::joiner_in_word` keeps (#2486
-/// self-review): a zero-width joiner or a variation selector that the shared
-/// `joiner` rule keeps (between two emoji as in 👩‍💻, or two letters of one
-/// non-Latin script; an emoji selector right after an emoji as in ❤️; a
-/// Mongolian or ideographic selector after its letter), or a zero-width
-/// non-joiner between two visible characters that aren't ASCII (or a kept
-/// selector, which ends its emoji or letter), as a Persian word has it. Between ASCII letters, or at either end, each only hides.
-fn needed_joiner(chars: &[char], i: usize) -> bool {
-    let kept =
-        |j: usize| joiner::is_kept_joiner(chars, j) || joiner::is_kept_variation_selector(chars, j);
-    if kept(i) {
-        return true;
-    }
-    // A kept selector ends its emoji or letter, as in `joiner_in_word`
-    // (#2489 self-review): `❤️<ZWNJ>م` keeps the ZWNJ as `❤<ZWNJ>م` does.
-    let letter = |j: Option<usize>| {
-        j.and_then(|j| chars.get(j).map(|&x| (j, x)))
-            .is_some_and(|(j, x)| {
-                !x.is_ascii()
-                    && !x.is_whitespace()
-                    && !x.is_control()
-                    && (!is_invisible(x) || (x != joiner::ZWJ && kept(j)))
-            })
-    };
-    chars.get(i) == Some(&'\u{200C}') && letter(i.checked_sub(1)) && letter(i.checked_add(1))
 }
 
 /// An address an identity may give (#2486): fit for the envelope, and with
@@ -746,6 +719,42 @@ mod tests {
                 send_calls("A1", "B", &o).map(|_| ()),
                 Err(JmapError::Malformed),
                 "{bad}"
+            );
+        }
+    }
+
+    /// #2506: a zero-width non-joiner in an identity's name stays only where
+    /// the shared rule (`joiner::joiner_in_word`) keeps it: between two
+    /// letters of a script that needs it, as in the Persian `می‌خواهم`
+    /// ("I want", from Unicode §23.2: ZWNJ keeps the two letters from
+    /// joining). Between ASCII letters, at either end, next to an ASCII
+    /// letter, or doubled, it only hides. Expected strings by hand.
+    #[test]
+    fn a_name_keeps_a_non_joiner_only_inside_a_word() {
+        let name = |s: &str| clean_text(Some(&json!(s)), MAX_NAME_CHARS);
+        let persian = "\u{645}\u{6CC}\u{200C}\u{62E}\u{648}\u{627}\u{647}\u{645}";
+        assert_eq!(name(persian), persian);
+        for (input, want) in [
+            ("Rec\u{200C}eipts", "Receipts"),
+            ("\u{200C}\u{645}\u{6CC}", "\u{645}\u{6CC}"),
+            ("\u{645}\u{6CC}\u{200C}", "\u{645}\u{6CC}"),
+            ("\u{645}\u{200C}a", "\u{645}a"),
+            ("a\u{200C}\u{645}", "a\u{645}"),
+            // Doubled: neither has a letter on both sides.
+            ("\u{6CC}\u{200C}\u{200C}\u{6A9}", "\u{6CC}\u{6A9}"),
+            ("\u{200C}\u{200C}\u{200C}", ""),
+            // An emoji ZWJ sequence is as #2489 left it.
+            (
+                "\u{1F469}\u{200D}\u{1F4BB} Ann",
+                "\u{1F469}\u{200D}\u{1F4BB} Ann",
+            ),
+            ("Ann\u{200D}", "Ann"),
+        ] {
+            let got = name(input);
+            assert_eq!(got, want, "{input:?}");
+            assert!(
+                !got.starts_with('\u{200C}') && !got.ends_with('\u{200C}'),
+                "{input:?}"
             );
         }
     }
