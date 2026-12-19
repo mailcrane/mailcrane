@@ -36,7 +36,8 @@ import org.robolectric.annotation.Config
 /** #264: the reader's read receipt banner, with Send and Don't send. */
 @RunWith(RobolectricTestRunner::class)
 // A plain Application: the real one loads the native core, which these tests don't need.
-@Config(sdk = [35], application = Application::class, qualifiers = "en-rGB")
+// #2572: a phone-sized screen; on Robolectric's default 320x470 dp the taller card's buttons sit at the bottom edge and taps miss them.
+@Config(sdk = [35], application = Application::class, qualifiers = "en-rGB-w411dp-h891dp")
 class ReadReceiptBannerTest {
     @get:Rule
     val compose = createComposeRule()
