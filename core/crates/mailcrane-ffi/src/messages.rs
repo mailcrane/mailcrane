@@ -211,9 +211,12 @@ fn display_mime_type(mime_type: &str) -> String {
 /// control, bidi or invisible characters
 /// ([`mailcrane_mime::is_invisible`]) and every run of blanks one space, the
 /// rules of the saved name, so neither can hide the real extension. The one
-/// exception, which the saved name doesn't make, is a zero-width joiner between two emoji or two letters of
-/// one non-Latin script ([`mailcrane_mime::is_kept_joiner`], the folder
-/// list's rule, #1411), which can't sit next to an ASCII letter or dot; at
+/// exception, which the saved name doesn't make, is a joiner a word needs
+/// ([`mailcrane_mime::joiner_in_word`], the folder list's rule, #1411,
+/// #2540): a zero-width joiner between two emoji or two letters of one
+/// non-Latin script, a zero-width non-joiner inside a Persian word, a
+/// variation selector its letter uses; none can sit next to an ASCII letter
+/// or dot; at
 /// most [`MAX_TEXT_CHARS`] chars, cut before the extension so the extension
 /// stays. Unlike the saved name it keeps leading dots and the whole path:
 /// the app checks this name for a risky extension (#1258), and `.html` must
@@ -225,7 +228,7 @@ fn display_filename(name: &str) -> String {
     for (i, &c) in chars.iter().enumerate() {
         let hidden =
             c.is_control() || mailcrane_mime::is_bidi_control(c) || mailcrane_mime::is_invisible(c);
-        if hidden && !mailcrane_mime::is_kept_joiner(&chars, i) {
+        if hidden && !mailcrane_mime::joiner_in_word(&chars, i) {
             continue;
         }
         if c.is_whitespace() {
@@ -251,7 +254,7 @@ fn display_filename(name: &str) -> String {
     // Cutting can leave a kept joiner with nothing after it.
     format!(
         "{}{ext}",
-        stem.trim_end_matches(mailcrane_mime::joiner::ZWJ)
+        stem.trim_end_matches([mailcrane_mime::joiner::ZWJ, '\u{200C}'])
             .trim_end()
     )
 }
@@ -3423,6 +3426,11 @@ b@example.net"
         // (which the saved name drops) must stay.
         assert_eq!(display_filename(".html"), ".html");
         assert_eq!(display_filename("a\u{202e}b\u{200b}c.exe"), "abc.exe");
+        // #2540: a non-joiner a Persian word needs stays; before the dot it
+        // only hides.
+        let persian = "\u{0645}\u{06CC}\u{200C}\u{062E}\u{0648}\u{0627}\u{0647}\u{0645}.pdf";
+        assert_eq!(display_filename(persian), persian);
+        assert_eq!(display_filename("\u{0645}\u{200C}.pdf"), "\u{0645}.pdf");
         // Nothing visible: empty, so the app shows its own label.
         assert_eq!(display_filename("\u{3164}\u{3164} \t"), "");
         assert_eq!(display_filename(""), "");
@@ -3461,6 +3469,10 @@ b@example.net"
         // A cut that ends on a kept joiner drops it.
         let long = format!("{}\u{1F469}.pdf", "\u{1F469}\u{200D}".repeat(600));
         let want = format!("{}\u{1F469}.pdf", "\u{1F469}\u{200D}".repeat(496));
+        assert_eq!(display_filename(&long), want);
+        // #2540: so does one that ends on a kept non-joiner.
+        let long = format!("{}\u{0645}.pdf", "\u{0645}\u{200C}".repeat(600));
+        let want = format!("{}\u{0645}.pdf", "\u{0645}\u{200C}".repeat(496));
         assert_eq!(display_filename(&long), want);
     }
 
