@@ -168,6 +168,9 @@ struct State {
     /// [`FakeJmap::pad_email`]: bytes of padding each email's `Email/get`
     /// entry carries.
     padded: std::collections::BTreeMap<String, usize>,
+    /// [`FakeJmap::leave_out_of_get`]: emails left out of every `Email/get`
+    /// answer, in neither `list` nor `notFound`.
+    left_out_of_get: BTreeSet<String>,
     /// `maxObjectsInGet` (RFC 8620 §2), when set: advertised, and a larger
     /// `Email/get` is refused with `requestTooLarge`.
     max_objects_in_get: Option<usize>,
@@ -885,6 +888,14 @@ impl FakeJmap {
     /// an answer over the client's cap.
     pub fn pad_email(&self, id: &str, bytes: usize) {
         lock(&self.state).padded.insert(id.to_owned(), bytes);
+    }
+
+    /// From now on, email `id` is left out of every `Email/get` answer, in
+    /// neither `list` nor `notFound`, against RFC 8620 §5.1, as a server
+    /// that cuts its answer short might do (#2524 review). The email stays
+    /// on the server.
+    pub fn leave_out_of_get(&self, id: &str) {
+        lock(&self.state).left_out_of_get.insert(id.to_owned());
     }
 
     /// Advertises `maxObjectsInGet` = `n` in the session and refuses a
@@ -1744,6 +1755,10 @@ fn method_responses(
                 .and_then(Value::as_u64)
                 .and_then(|n| usize::try_from(n).ok())
                 .filter(|n| *n > 0);
+            let wanted: Vec<&str> = wanted
+                .into_iter()
+                .filter(|w| !state.left_out_of_get.contains(*w))
+                .collect();
             let list: Vec<Value> = wanted
                 .iter()
                 .filter_map(|w| state.emails.iter().find(|e| e.id == *w))

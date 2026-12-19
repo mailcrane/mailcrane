@@ -616,8 +616,23 @@ pub async fn get_emails(
     config: &ClientConfig,
     ids: &[String],
 ) -> Result<(String, Vec<JmapEmail>), JmapError> {
+    get_emails_and_not_found(session, auth, config, ids)
+        .await
+        .map(|(state, emails, _)| (state, emails))
+}
+
+/// [`get_emails`], with the ids the server says it doesn't have (`notFound`,
+/// RFC 8620 §5.1) (#2524 review). Only ids that were asked for are kept, at
+/// most as many as were asked for. An id the server leaves out of both
+/// `list` and `notFound` is in neither: nothing is known about it.
+pub async fn get_emails_and_not_found(
+    session: &Session,
+    auth: &Auth,
+    config: &ClientConfig,
+    ids: &[String],
+) -> Result<(String, Vec<JmapEmail>, Vec<String>), JmapError> {
     if ids.is_empty() {
-        return Ok((String::new(), Vec::new()));
+        return Ok((String::new(), Vec::new(), Vec::new()));
     }
     if ids.len() > MAX_PAGE as usize {
         return Err(JmapError::TooLarge);
@@ -638,7 +653,29 @@ pub async fn get_emails(
         .and_then(Value::as_str)
         .unwrap_or_default()
         .to_owned();
-    Ok((state, parse_emails(&args)?))
+    let emails = parse_emails(&args)?;
+    Ok((state, emails, not_found(&args, ids)))
+}
+
+/// The ids of a `/get` answer's `notFound` (RFC 8620 §5.1) that were asked
+/// for, each once. A missing or malformed `notFound` is taken as empty.
+fn not_found(args: &Value, asked: &[String]) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    for id in args
+        .get("notFound")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(Value::as_str)
+    {
+        if out.len() >= asked.len() {
+            break;
+        }
+        if asked.iter().any(|a| a == id) && !out.iter().any(|o| o == id) {
+            out.push(id.to_owned());
+        }
+    }
+    out
 }
 
 /// Most bytes of one text value asked for by [`get_text_bodies`] (#2052):
@@ -1109,6 +1146,18 @@ mod tests {
         assert_eq!(e.subject, "Hi  there", "no line breaks");
         assert!(e.attachment_names.is_empty(), "no attachments property");
         assert_eq!(parse_emails(&json!({})), Err(JmapError::Malformed));
+    }
+
+    /// #2524 review: `notFound` keeps only ids asked for, each once; a
+    /// missing or malformed one is empty.
+    #[test]
+    fn not_found_parses() {
+        let asked = ["M1".to_owned(), "M2".to_owned()];
+        let args = json!({"notFound": ["M2", "X9", "M2", 7, "M1", "M1"]});
+        assert_eq!(not_found(&args, &asked), ["M2", "M1"]);
+        assert!(not_found(&json!({}), &asked).is_empty());
+        assert!(not_found(&json!({"notFound": null}), &asked).is_empty());
+        assert!(not_found(&json!({"notFound": {"M1": true}}), &asked).is_empty());
     }
 
     /// #2052: the text parts of `textBody` with their values; media parts are
