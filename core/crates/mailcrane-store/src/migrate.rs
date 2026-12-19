@@ -77,6 +77,7 @@ pub(crate) const MIGRATIONS: &[&str] = &[
     include_str!("../migrations/0069_jmap_identity_reread.sql"),
     include_str!("../migrations/0070_leftover_unread_passes.sql"),
     include_str!("../migrations/0071_jmap_paging.sql"),
+    include_str!("../migrations/0072_jmap_url_userinfo.sql"),
 ];
 
 /// The first line of a migration that rebuilds a table others reference
@@ -1623,6 +1624,51 @@ mod tests {
             );
             assert_eq!(done.is_ok(), ok, "{at} {fp}");
         }
+        Ok(())
+    }
+
+    #[test]
+    fn a_stored_jmap_url_loses_its_user_name_and_password() -> R {
+        // #2560: setup stored the session URL as typed, password and all.
+        // Only the userinfo goes; an @ in the path, an IMAP account and a
+        // clean URL are left as they were.
+        let mut conn = Connection::open_in_memory()?;
+        run(&mut conn, before("-- Schema v72")?)?;
+        let urls = [
+            "https://alice:app%40pass@jmap.example.org/.well-known/jmap",
+            "https://alice@jmap.example.org:8443/jmap/session",
+            "https://jmap.example.org/jmap/@me",
+            "https://jmap.example.org/.well-known/jmap",
+        ];
+        for (i, url) in urls.iter().enumerate() {
+            conn.execute(
+                "INSERT INTO accounts (display_name, email, imap_host, imap_port, imap_security, \
+                 smtp_host, smtp_port, smtp_security, username, protocol, jmap_session_url) \
+                 VALUES ('A', ?1, '', 0, 'tls', '', 0, 'tls', 'a', 'jmap', ?2)",
+                rusqlite::params![format!("a{i}@example.org"), url],
+            )?;
+        }
+        conn.execute_batch(
+            "INSERT INTO accounts (display_name, email, imap_host, imap_port, imap_security, \
+             smtp_host, smtp_port, smtp_security, username) VALUES \
+             ('B','b@example.org','i',993,'tls','s',465,'tls','b');",
+        )?;
+        run(&mut conn, MIGRATIONS)?;
+        assert_eq!(user_version(&conn)?, i64::try_from(MIGRATIONS.len())?);
+        let stored: Vec<Option<String>> = conn
+            .prepare("SELECT jmap_session_url FROM accounts ORDER BY id")?
+            .query_map([], |r| r.get(0))?
+            .collect::<Result<_, _>>()?;
+        assert_eq!(
+            stored,
+            [
+                Some("https://jmap.example.org/.well-known/jmap".to_owned()),
+                Some("https://jmap.example.org:8443/jmap/session".to_owned()),
+                Some("https://jmap.example.org/jmap/@me".to_owned()),
+                Some("https://jmap.example.org/.well-known/jmap".to_owned()),
+                None,
+            ]
+        );
         Ok(())
     }
 }
