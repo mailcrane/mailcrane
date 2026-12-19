@@ -39,6 +39,10 @@ class OAuthSignInTest {
         assertFalse(OAuthSignIn.isRedirect(Uri.parse("app.mailcrane://evil/oauth2redirect?code=a&state=b")))
         assertFalse(OAuthSignIn.isRedirect(Uri.parse("app.mailcrane://x@/oauth2redirect?code=a&state=b")))
         assertFalse(OAuthSignIn.isRedirect(Uri.parse("app.mailcrane://:443/oauth2redirect?code=a&state=b")))
+        // #2537 review: Android reads these as no host, port or userinfo; the core refuses them.
+        assertFalse(OAuthSignIn.isRedirect(Uri.parse("app.mailcrane://@/oauth2redirect?code=a&state=b")))
+        assertFalse(OAuthSignIn.isRedirect(Uri.parse("app.mailcrane://:/oauth2redirect?code=a&state=b")))
+        assertFalse(OAuthSignIn.isRedirect(Uri.parse("app.mailcrane://:abc/oauth2redirect?code=a&state=b")))
         assertTrue(OAuthSignIn.isRedirect(Uri.parse("app.mailcrane:///oauth2redirect?code=a&state=b")))
         // The path as written, as the core reads it.
         assertFalse(OAuthSignIn.isRedirect(Uri.parse("app.mailcrane:/%6Fauth2redirect?code=a&state=b")))
