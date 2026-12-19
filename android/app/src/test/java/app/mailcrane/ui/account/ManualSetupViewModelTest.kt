@@ -58,6 +58,31 @@ class ManualSetupViewModelTest {
     }
 
     @Test
+    fun aPastedLoneSurrogateNeverReachesTheCore() {
+        // #2565 review: the core's string converter throws on a lone surrogate, so each field keeps it as U+FFFD.
+        val core = FakeSetupCore { 7 }
+        val vm = ManualSetupViewModel(core)
+        vm.onEmailChange("ana\uD800@example.org")
+        vm.onDisplayNameChange("Ana\uDC00")
+        vm.onImapHostChange("imap\uD800.example.org")
+        vm.onSmtpHostChange("smtp\uD800.example.org")
+        vm.onUsernameChange("ana\uDBFF")
+        vm.onPasswordChange("pw\uD800")
+        vm.onJmapServerChange("jmap\uD800.example.org")
+        val s = vm.state.value
+        assertEquals("ana\uFFFD@example.org", s.email)
+        assertEquals("Ana\uFFFD", s.displayName)
+        assertEquals("imap\uFFFD.example.org", s.imapHost)
+        assertEquals("smtp\uFFFD.example.org", s.smtpHost)
+        assertEquals("ana\uFFFD", s.username)
+        assertEquals("pw\uFFFD", s.password)
+        assertEquals("jmap\uFFFD.example.org", s.jmapServer)
+        // A pair is kept as it is.
+        vm.onDisplayNameChange("Ana \uD83D\uDE00")
+        assertEquals("Ana \uD83D\uDE00", vm.state.value.displayName)
+    }
+
+    @Test
     fun fieldErrorsAreShownAndClearedOnEdit() {
         val vm =
             ManualSetupViewModel(
