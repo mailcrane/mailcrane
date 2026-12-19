@@ -233,7 +233,13 @@ fn parse_entry(text: &str) -> Result<Address, AddressProblem> {
     // self-review: a right-to-left name wrapped in an embedding or an
     // isolate, as other apps paste it, still sends, and an incoming
     // Disposition-Notification-To or Return-Path with one is still read).
-    if text.chars().any(|c| c.is_control() && c != '\t') {
+    // The line and paragraph separators are checked here, on the whole
+    // entry, because `trim` would take one off the end of the address
+    // before that check saw it.
+    if text
+        .chars()
+        .any(|c| (c.is_control() && c != '\t') || matches!(c, '\u{2028}' | '\u{2029}'))
+    {
         return Err(AddressProblem::ControlCharacter);
     }
     let (name, address) = match text.rfind('<') {
