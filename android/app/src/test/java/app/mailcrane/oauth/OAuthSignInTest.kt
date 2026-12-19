@@ -40,6 +40,18 @@ class OAuthSignInTest {
         assertFalse(OAuthSignIn.isRedirect(Uri.parse("app.mailcrane://x@/oauth2redirect?code=a&state=b")))
         assertFalse(OAuthSignIn.isRedirect(Uri.parse("app.mailcrane://:443/oauth2redirect?code=a&state=b")))
         assertTrue(OAuthSignIn.isRedirect(Uri.parse("app.mailcrane:///oauth2redirect?code=a&state=b")))
+        // The path as written, as the core reads it.
+        assertFalse(OAuthSignIn.isRedirect(Uri.parse("app.mailcrane:/%6Fauth2redirect?code=a&state=b")))
+    }
+
+    // #2504 review: a redirect with neither a code nor an error answers nothing.
+    @Test
+    fun onlyARedirectWithACodeOrAnErrorAnswersTheSignIn() {
+        assertTrue(OAuthSignIn.answersSignIn(Uri.parse("app.mailcrane:/oauth2redirect?code=a&state=b")))
+        assertTrue(OAuthSignIn.answersSignIn(Uri.parse("app.mailcrane:/oauth2redirect?error=access_denied&state=b")))
+        assertFalse(OAuthSignIn.answersSignIn(Uri.parse("app.mailcrane:/oauth2redirect?state=b")))
+        assertFalse(OAuthSignIn.answersSignIn(Uri.parse("app.mailcrane:/oauth2redirect?code=&state=b")))
+        assertFalse(OAuthSignIn.answersSignIn(null))
     }
 
     @Test

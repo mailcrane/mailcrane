@@ -236,7 +236,7 @@ object OAuthSignIn {
      * Whether [uri] is a redirect to us at all (the core checks the rest, `state` first). Our
      * redirect has no authority (RFC 8252 §7.1), so one naming a host, a port or userinfo is
      * refused, as the core refuses it (#2505); an empty authority (`app.mailcrane:///...`) names
-     * none.
+     * none. The path is compared as written, as the core compares it: `/%6Fauth2redirect` isn't ours.
      */
     fun isRedirect(uri: Uri?): Boolean =
         uri != null &&
@@ -244,5 +244,16 @@ object OAuthSignIn {
             uri.host.isNullOrEmpty() &&
             uri.port == -1 &&
             uri.userInfo.isNullOrEmpty() &&
-            uri.path == REDIRECT_URI.substringAfter(':')
+            uri.encodedPath == REDIRECT_URI.substringAfter(':')
+
+    /**
+     * Whether a redirect [isRedirect] accepted answers its sign-in: it carries a code or an error
+     * (RFC 6749 §4.1.2). One with neither is ignored, not handed to the core or reported (#2504
+     * review): the core refuses it and keeps the sign-in open, so the real redirect that follows
+     * must still find its screen waiting.
+     */
+    fun answersSignIn(uri: Uri?): Boolean =
+        uri != null &&
+            uri.isHierarchical &&
+            (!uri.getQueryParameter("code").isNullOrEmpty() || uri.getQueryParameter("error") != null)
 }

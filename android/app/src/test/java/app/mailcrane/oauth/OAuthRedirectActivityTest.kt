@@ -17,6 +17,7 @@ import org.robolectric.Robolectric
 import org.robolectric.RobolectricTestRunner
 import org.robolectric.Shadows.shadowOf
 import org.robolectric.annotation.Config
+import java.util.concurrent.atomic.AtomicInteger
 
 /** #376: after approving in the browser, the user lands back in the app, not in the browser tab. */
 @RunWith(RobolectricTestRunner::class)
@@ -51,6 +52,35 @@ class OAuthRedirectActivityTest {
             val final = withTimeout(5_000) { OAuthSignIn.pending.first { it?.result is OAuthResult.SignedIn } }
             assertEquals(attempt, final?.attempt)
             assertEquals(OAuthResult.SignedIn("signin-9"), OAuthSignIn.take(attempt, null))
+        }
+
+    // #2504 review: a stray redirect with our state but no code is ignored, so the screen keeps
+    // waiting and the real redirect after it is still reported to it.
+    @Test
+    fun aRedirectWithNoCodeLeavesTheSignInWaitingForTheRealOne() =
+        runBlocking {
+            val handedToCore = AtomicInteger()
+            OAuthRedirectActivity.complete = {
+                handedToCore.incrementAndGet()
+                "signin-9"
+            }
+            val attempt = OAuthSignIn.begin(null, "xyz")
+            val stray = Uri.parse("app.mailcrane:/oauth2redirect?state=xyz")
+            val ignored =
+                Robolectric
+                    .buildActivity(OAuthRedirectActivity::class.java, Intent(Intent.ACTION_VIEW, stray))
+                    .create()
+                    .get()
+            assertNull(shadowOf(ignored).nextStartedActivity)
+            assertTrue(ignored.isFinishing)
+            assertEquals(0, handedToCore.get())
+            assertNull(OAuthSignIn.pending.value)
+
+            val real = Uri.parse("app.mailcrane:/oauth2redirect?code=abc&state=xyz")
+            Robolectric.buildActivity(OAuthRedirectActivity::class.java, Intent(Intent.ACTION_VIEW, real)).create()
+            val final = withTimeout(5_000) { OAuthSignIn.pending.first { it?.result is OAuthResult.SignedIn } }
+            assertEquals(attempt, final?.attempt)
+            assertEquals(1, handedToCore.get())
         }
 
     @Test
