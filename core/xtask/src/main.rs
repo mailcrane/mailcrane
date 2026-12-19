@@ -803,11 +803,11 @@ fn test_runner(nextest: bool, profile: Option<&str>) -> Result<TestRunner<'_>, S
 }
 
 /// Runs one part of the tests (#1617), so CI's windows job can spread them over parallel
-/// runners: `m/n` runs nextest's `--partition hash:m/n` of the workspace tests, and the
-/// doctests and the fixture loader tests only in the last part, so every test runs in exactly
-/// one part. The last, because the slowest test (colour_flags_hold_their_invariants, 4 to 5
-/// minutes on Windows) hashes to part 1 of 2: the extras there made it the longest job by
-/// about 1.5 minutes. Unset or empty runs every test.
+/// runners: `m/n` runs nextest's `--partition hash:m/n` of the workspace tests and of each
+/// fixture lib run (#2543), and the doctests only in the last part, so every test runs in
+/// exactly one part. The last, because the slowest test (colour_flags_hold_their_invariants,
+/// 4 to 5 minutes on Windows) hashes to part 1 of 2. The fixture runs are split too: all of
+/// them in the last part took 15 minutes there. Unset or empty runs every test.
 const TEST_PARTITION_VAR: &str = "MAILCRANE_TEST_PARTITION";
 
 /// Part `part` of `of` (both from 1), from [`TEST_PARTITION_VAR`].
@@ -817,8 +817,9 @@ struct Partition {
     of: u32,
 }
 
-/// Whether this run also runs the doctests and the fixture loader tests: every run but a
-/// partitioned one's earlier parts, so they run exactly once, in the last part (#1617).
+/// Whether this run also runs the doctests: every run but a partitioned one's earlier
+/// parts, so they run exactly once, in the last part (#1617). The fixture lib runs are
+/// partitioned instead (#2543).
 fn runs_extras(partition: Option<Partition>) -> bool {
     partition.is_none_or(|p| p.part == p.of)
 }
@@ -918,9 +919,9 @@ fn test(ctx: &Ctx) -> Result<Outcome, Error> {
             p.part,
             p.of,
             if extras {
-                ", then the doctests and the fixture loader tests"
+                ", the same part of each fixture lib run, then the doctests (#2543)"
             } else {
-                "; the doctests and the fixture loader tests run in the last part"
+                ", the same part of each fixture lib run; the doctests run in the last part"
             }
         ));
     }
@@ -937,15 +938,14 @@ fn test(ctx: &Ctx) -> Result<Outcome, Error> {
         TestRunner::Nextest { profile, .. } if extras => Some(doc_test_args(profile)),
         TestRunner::Nextest { .. } | TestRunner::CargoTest => None,
     };
-    let fixtures = fixture_test_args(nextest);
+    let fixtures = fixture_test_args(nextest, hash.as_deref());
     // Each command runs even when one before it failed, as the doctests did
     // when one cargo test ran them all, and the step names every one that
     // failed, so one run shows every broken test.
     let mut results: Vec<(&[&str], bool)> = Vec::new();
-    let fixtures: &[Vec<&str>] = if extras { &fixtures } else { &[] };
     for args in std::iter::once(&workspace)
         .chain(doc.as_ref())
-        .chain(fixtures)
+        .chain(&fixtures)
     {
         results.push((args.as_slice(), run(&ctx.core, &cargo(), args)?));
     }
@@ -955,14 +955,15 @@ fn test(ctx: &Ctx) -> Result<Outcome, Error> {
 /// The tests that need a fixtures feature (#289, #1724), in the core and through the
 /// FFI: all of each crate's lib tests with the feature on, with no name filter, so a
 /// gated test whose path lacks `fixtures` is not skipped. The workspace run has the
-/// feature off, so it never ran them.
-fn fixture_test_args(nextest: bool) -> [Vec<&'static str>; 2] {
+/// feature off, so it never ran them. With a partition (`hash:m/n`, nextest only) each part
+/// runs its share of them (#2543).
+fn fixture_test_args<'a>(nextest: bool, hash: Option<&'a str>) -> [Vec<&'a str>; 2] {
     [
         ("mailcrane-core", "fixtures"),
         ("mailcrane-ffi", DEBUG_FIXTURES),
     ]
     .map(|(krate, feature)| {
-        let rest = [
+        let mut rest = vec![
             "-p",
             krate,
             "--features",
@@ -970,6 +971,9 @@ fn fixture_test_args(nextest: bool) -> [Vec<&'static str>; 2] {
             "--lib",
             "--no-fail-fast",
         ];
+        if let Some(hash) = hash {
+            rest.extend(["--partition", hash]);
+        }
         test_args(nextest, &rest)
     })
 }
@@ -1610,7 +1614,7 @@ mod tests {
     #[test]
     fn the_fixture_commands_carry_no_name_filter() {
         for nextest in [true, false] {
-            let [core, ffi] = fixture_test_args(nextest);
+            let [core, ffi] = fixture_test_args(nextest, None);
             let head: &[&str] = if nextest {
                 &["nextest", "run"]
             } else {
@@ -1634,7 +1638,23 @@ mod tests {
         }
     }
 
-    /// #1617: the doctests and the fixture loader tests run in exactly one part, the last.
+    /// #2543: with a partition every part's fixture runs carry `--partition hash:m/n`.
+    #[test]
+    fn the_fixture_commands_carry_the_partition() {
+        for part in 1..=3 {
+            let hash = format!("hash:{part}/3");
+            let [core, ffi] = fixture_test_args(true, Some(&hash));
+            for (got, krate) in [(core, "mailcrane-core"), (ffi, "mailcrane-ffi")] {
+                assert_eq!(got[0..2], ["nextest", "run"]);
+                assert!(got.contains(&krate));
+                assert_eq!(got[got.len() - 2..], ["--partition", hash.as_str()]);
+            }
+        }
+        let [core, ffi] = fixture_test_args(true, None);
+        assert!(!core.contains(&"--partition") && !ffi.contains(&"--partition"));
+    }
+
+    /// #1617: the doctests run in exactly one part, the last.
     #[test]
     fn the_extras_run_once_in_the_last_part() {
         assert!(runs_extras(None));

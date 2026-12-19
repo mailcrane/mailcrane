@@ -1006,8 +1006,8 @@ jobs:
   # and the tests one after another in 17 to 18 minutes, the slowest job of most runs and so the
   # merge queue's pace; the tests alone took 11. So clippy has its own job and the tests run in
   # three shards, each one nextest hash partition of the workspace tests (MAILCRANE_TEST_PARTITION,
-  # read by xtask's test step; the doctests and the fixture loader tests run in the last shard
-  # only), so every test still runs exactly once. Two shards left the last one (with the extras)
+  # read by xtask's test step; the two fixture lib runs take the same partition in every shard
+  # (#2543), the doctests run in the last shard only), so every test still runs exactly once. Two shards left the last one (with the extras)
   # at 20 to 25 minutes against 13 to 15 for the first, the longest job of every run (#2360); a
   # third pays its own setup, cache restore and test build (about 4 minutes) but ends near the
   # next-longest job. A fourth would gain about 2 minutes for 4 more runner minutes. Each job
@@ -1072,7 +1072,7 @@ jobs:
           toolchain: "1.100.0"
 
       # All shards build the workspace tests, so they share the key; only shard 3 saves it, as it
-      # also builds the doctests and the fixture builds (so its cache covers both), and several
+      # also builds the doctests (every shard builds the fixture builds, #2543), and several
       # shards saving one key on main would race.
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
