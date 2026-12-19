@@ -237,7 +237,8 @@ object OAuthSignIn {
      * redirect has no authority (RFC 8252 §7.1), so one naming a host, a port or userinfo is
      * refused, as the core refuses it (#2505); an empty authority (`app.mailcrane:///...`) names
      * none. Any authority text counts, even one Android reads as no host, no port and no userinfo
-     * (`app.mailcrane://@/`, `://:/`): the core refuses those too (#2537 review). The path is compared as written, as the core compares it: `/%6Fauth2redirect` isn't ours.
+     * (`app.mailcrane://@/`, `://:/`): the core refuses those too (#2537 review).
+     * The path is compared as written, as the core compares it: `/%6Fauth2redirect` isn't ours.
      */
     fun isRedirect(uri: Uri?): Boolean =
         uri != null &&
