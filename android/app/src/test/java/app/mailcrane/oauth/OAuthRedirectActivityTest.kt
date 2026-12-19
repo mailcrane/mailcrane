@@ -138,16 +138,20 @@ class OAuthRedirectActivityTest {
             assertEquals(1, handedToCore.get())
         }
 
-    // #2559: should text UniFFI can't encode ever get past answersSignIn, the sign-in fails; the app doesn't crash.
+    // #2559: should text UniFFI can't encode ever get past answersSignIn, or the binding fail some other way, the
+    // sign-in fails; the app doesn't crash.
     @Test
-    fun aCodingErrorInTheCoreCallIsReportedAsAFailedSignIn() =
+    fun aCodingErrorOrAnyOtherErrorInTheCoreCallIsReportedAsAFailedSignIn() =
         runBlocking {
-            OAuthRedirectActivity.complete = { throw CharacterCodingException() }
-            val attempt = OAuthSignIn.begin(null, "xyz")
-            val uri = Uri.parse("app.mailcrane:/oauth2redirect?code=abc&state=xyz")
-            Robolectric.buildActivity(OAuthRedirectActivity::class.java, Intent(Intent.ACTION_VIEW, uri)).create()
-            val final = withTimeout(5_000) { OAuthSignIn.pending.first { it?.result is OAuthResult.Failed } }
-            assertEquals(attempt, final?.attempt)
-            assertEquals(OAuthResult.Failed(null), final?.result)
+            for ((i, error) in listOf(CharacterCodingException(), IllegalStateException("internal")).withIndex()) {
+                OAuthSignIn.resetForTest()
+                OAuthRedirectActivity.complete = { throw error }
+                val attempt = OAuthSignIn.begin(null, "xyz$i")
+                val uri = Uri.parse("app.mailcrane:/oauth2redirect?code=abc&state=xyz$i")
+                Robolectric.buildActivity(OAuthRedirectActivity::class.java, Intent(Intent.ACTION_VIEW, uri)).create()
+                val final = withTimeout(5_000) { OAuthSignIn.pending.first { it?.result is OAuthResult.Failed } }
+                assertEquals(error.toString(), attempt, final?.attempt)
+                assertEquals(OAuthResult.Failed(null), final?.result)
+            }
         }
 }

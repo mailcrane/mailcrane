@@ -7,11 +7,11 @@ import android.os.Bundle
 import app.mailcrane.MainActivity
 import app.mailcrane.core.OAuthFailure
 import app.mailcrane.core.oauthComplete
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.launch
-import java.nio.charset.CharacterCodingException
 
 /**
  * Receives the browser's redirect after sign-in (M3-01) and hands it to the core, which checks
@@ -40,9 +40,12 @@ class OAuthRedirectActivity : Activity() {
                         OAuthResult.SignedIn(complete(redirect))
                     } catch (e: OAuthFailure) {
                         OAuthResult.Failed(e)
-                    } catch (_: CharacterCodingException) {
-                        // answersSignIn keeps text UniFFI can't encode away from the core (#2559); should any get
-                        // through, the sign-in fails like any refused redirect rather than taking the app down.
+                    } catch (e: CancellationException) {
+                        throw e
+                    } catch (_: Exception) {
+                        // Anything else the binding throws: text UniFFI can't encode (answersSignIn keeps it away
+                        // from the core, #2559) or an internal error. This activity takes redirects from any app, so
+                        // the sign-in fails like a refused redirect rather than taking the app down.
                         OAuthResult.Failed(null)
                     }
                 OAuthSignIn.report(result, attempt, owner)

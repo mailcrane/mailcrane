@@ -1,9 +1,23 @@
 package app.mailcrane.contacts
 
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertNull
 import org.junit.Test
 
 class MergeSuggestionsTest {
+    // #2559: another app can write a contact with a lone surrogate; it's shown as U+FFFD, never handed to the core.
+    @Test
+    fun aDeviceContactWithALoneSurrogateIsCleanedAndOneWithNoAddressIsSkipped() {
+        assertEquals(
+            RecipientSuggestion("A\uFFFD \uD83D\uDE00", "x\uFFFD@example.org", fromDevice = true),
+            deviceSuggestion("A\uD800 \uD83D\uDE00", " x\uDC00@example.org "),
+        )
+        val unnamed = RecipientSuggestion("", "a@example.org", fromDevice = true)
+        assertEquals(unnamed, deviceSuggestion(null, "a@example.org"))
+        assertNull(deviceSuggestion("Ana", null))
+        assertNull(deviceSuggestion("Ana", "no address"))
+    }
+
     @Test
     fun correspondentsComeFirstAndDuplicatesGo() {
         val past =
