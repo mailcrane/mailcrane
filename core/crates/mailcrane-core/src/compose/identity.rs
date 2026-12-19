@@ -135,19 +135,30 @@ pub fn identity_signature(identity: &StoredIdentity) -> String {
     ))
 }
 
-/// `text` as a signature in compose may hold it (#2506): a tab is a space,
-/// and a control character other than a line feed (ESC, CR, BEL, NUL, the
-/// C1 controls) is dropped, since one can recolour or hide text where the
+/// `text` as a signature in compose may hold it (#2506): a tab is a space;
+/// a control that breaks a line (CR LF, a lone CR, NEL U+0085, VT, FF) is a
+/// line feed, so the words either side stay apart (#2538 review); any other
+/// control character (ESC, BEL, NUL, the other C1 controls) is dropped, since one can recolour or hide text where the
 /// signature is shown or copied; line breaks stay. Invisible characters go
 /// too, apart from a joiner or selector the word around it needs
 /// ([`mailcrane_mime::joiner_in_word`]). It only takes characters out (and
 /// a tab for a space), so it never makes the text longer: the cap is the
 /// JMAP read's, on the stored row, before this.
 fn signature_chars(text: &str) -> String {
-    let chars: Vec<char> = text
-        .chars()
-        .map(|c| if c == '\t' { ' ' } else { c })
-        .collect();
+    let mut chars: Vec<char> = Vec::with_capacity(text.len());
+    let mut it = text.chars().peekable();
+    while let Some(c) = it.next() {
+        chars.push(match c {
+            '\t' => ' ',
+            '\r' => {
+                // CR LF is one line break, not two.
+                it.next_if_eq(&'\n');
+                '\n'
+            }
+            '\u{0B}' | '\u{0C}' | '\u{85}' => '\n',
+            c => c,
+        });
+    }
     chars
         .iter()
         .enumerate()
@@ -452,12 +463,47 @@ mod tests {
         i.text_signature = "-- \r\nAnn\u{1B}[31m\tA.\u{7}\u{85}\nBob\u{0}".into();
         let sig = identity_signature(&i);
         assert!(!has_control(&sig), "{sig:?}");
-        assert_eq!(sig, "-- \nAnn[31m A.\nBob");
+        assert_eq!(sig, "-- \nAnn[31m A.\n\nBob");
         // A text signature of only control characters shows nothing, so the
         // HTML one is used, as for an empty text signature.
         i.text_signature = "\u{1B}\u{7}".into();
         i.html_signature = "<p>Ann</p>".into();
         assert_eq!(identity_signature(&i), "Ann");
+    }
+
+    /// #2538 review: a control that breaks a line or a page (CR, CR LF, NEL,
+    /// VT, FF), spelled or not, keeps the words either side apart as a line
+    /// break; only the others are dropped. Expected strings: in a text
+    /// signature one `\n` for each, and one (not two) for CR LF; in HTML
+    /// whatever the HTML reading gives, never the words run together.
+    #[test]
+    fn a_line_breaking_control_keeps_the_words_apart() {
+        let mut i = identity("id-1", "alice@example.org");
+        for (html, want) in [
+            // In HTML a CR (and CR LF) is white space, so a space.
+            ("Ann&#13;Sales", "Ann Sales"),
+            ("Ann&#13;&#10;Sales", "Ann Sales"),
+            ("Ann&#12;Sales", "Ann\nSales"),
+            ("Ann&#11;Sales", "Ann\nSales"),
+            // HTML reads `&#x85;` as Windows-1252's 0x85, an ellipsis
+            // (WHATWG HTML, numeric character reference end state).
+            ("Ann&#x85;Sales", "Ann\u{2026}Sales"),
+            ("Ann&#x1B;Sales", "AnnSales"),
+        ] {
+            i.html_signature = html.into();
+            assert_eq!(identity_signature(&i), want, "{html}");
+        }
+        i.html_signature = String::new();
+        for (text, want) in [
+            ("A.\u{85}Bob", "A.\nBob"),
+            ("A.\rBob", "A.\nBob"),
+            ("A.\r\nBob", "A.\nBob"),
+            ("A.\r\rBob", "A.\n\nBob"),
+            ("A.\u{0C}Bob", "A.\nBob"),
+        ] {
+            i.text_signature = text.into();
+            assert_eq!(identity_signature(&i), want, "{text:?}");
+        }
     }
 
     /// #2506 tricky input: a very long signature. The cap is the JMAP
