@@ -202,6 +202,10 @@ pub enum Quirk {
     /// `invalidArguments`, as a server that doesn't take one might answer
     /// (#2554 review).
     JmapNoAnchor,
+    /// JMAP: an `Email/query` with an `anchor` fails with
+    /// `serverUnavailable`, a server error to try again later (RFC 8620
+    /// §3.6.2; #2554 self-review).
+    JmapAnchorUnavailable,
     /// IMAP: answer `UID SEARCH` as an IMAP4rev2 server does, with
     /// `* ESEARCH (TAG "<tag>") UID [ALL <uids>]` in place of `* SEARCH`
     /// (RFC 9051 §6.4.4, §7.3.4; #1753).

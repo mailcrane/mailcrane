@@ -1828,8 +1828,11 @@ impl<'a> JmapSyncer<'a> {
                 // A server that refuses the anchor itself (RFC 8620 §5.5 makes
                 // it core; #2554 review) pages by row count, as before #2548:
                 // from the date, a page of rows held already would come again
-                // and again.
-                Err(JmapError::Method(kind)) => {
+                // and again. A server error (`serverUnavailable` and the like)
+                // still fails the call, to be tried again.
+                Err(JmapError::Method(kind))
+                    if kind == "invalidArguments" || kind == "unsupportedFilter" =>
+                {
                     tracing::warn!(folder = folder.0, kind = %kind, "anchored query refused");
                     refused = true;
                     None
@@ -1899,8 +1902,7 @@ impl<'a> JmapSyncer<'a> {
         let mut paging = match paging {
             Some(paging) => paging,
             None => JmapPaging {
-                // A row with no date (0) would sink it to 1970 (#2554 review).
-                received_at: self.store.jmap_paged_floor(folder)?.filter(|d| *d > 0),
+                received_at: self.store.jmap_paged_floor(folder)?,
                 ..JmapPaging::default()
             },
         };

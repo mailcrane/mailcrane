@@ -2666,6 +2666,31 @@ async fn a_server_refusing_the_anchor_still_pages_to_the_end() {
     );
 }
 
+/// #2554 self-review: a server error on the anchored query fails
+/// load-older, to be tried again, rather than paging by row count, which
+/// rows moved in above the anchor could push past mail never loaded.
+#[tokio::test]
+async fn a_server_error_on_the_anchored_query_fails_load_older() {
+    let server = FakeJmap::builder()
+        .mailbox("mb-inbox", "Inbox", Some("inbox"), None)
+        .quirk(Quirk::JmapAnchorUnavailable)
+        .email(email("a", "mb-inbox", "2026-11-21T08:00:00Z", true))
+        .email(email("b", "mb-inbox", "2026-11-22T08:00:00Z", true))
+        .start()
+        .await
+        .expect("server");
+    let s = setup_with_server(server).await;
+    let mut j = newest_only(&s).await;
+    let inbox = j
+        .refresh_mailboxes()
+        .await
+        .expect("mailboxes")
+        .expect("inbox");
+    j.sync_folder(inbox).await.expect("sync");
+    assert!(j.load_older(inbox, 1).await.is_err());
+    assert_eq!(subjects(&s.store, inbox), ["Subject b"]);
+}
+
 /// #2554 review: a row whose `receivedAt` can't be read is stored with no
 /// date (0). It doesn't become the paging's date, so when it leaves,
 /// load-older doesn't ask for mail from before 1970 and stop.

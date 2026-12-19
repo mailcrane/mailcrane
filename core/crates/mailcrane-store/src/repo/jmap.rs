@@ -727,10 +727,12 @@ impl Store {
     /// The oldest `internal_date` (`receivedAt`) of `folder`'s rows that
     /// aren't on the server search's list: where the folder's own paging
     /// has reached. `None` for a folder with no such row (#1572 self-review).
+    /// A row with no date (0) is left out, as it says nothing of where the
+    /// paging reached (#2554 review).
     pub fn jmap_paged_floor(&self, folder: FolderId) -> Result<Option<i64>, StoreError> {
         Ok(self.conn.query_row(
             "SELECT MIN(m.internal_date) FROM messages m WHERE m.folder_id = ?1 \
-             AND NOT EXISTS (SELECT 1 FROM jmap_search_rows s WHERE s.message_id = m.id)",
+             AND m.internal_date > 0 AND NOT EXISTS (SELECT 1 FROM jmap_search_rows s WHERE s.message_id = m.id)",
             [folder.0],
             |r| r.get(0),
         )?)
