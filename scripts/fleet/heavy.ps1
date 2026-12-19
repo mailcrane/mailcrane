@@ -873,13 +873,10 @@ if (-not $isSweep -and $isStress) {
 # MAILCRANE_HEAVY_FREE_MB_FILE at a file holding a number instead.
 # A reading of 0, or none, is unknown ($null), wherever it comes from (#1636): a perf counter can read 0
 # while it starts up, and a file being rewritten can read empty. Unknown is never taken as "none free".
+# The file, when a test supplies one, is read by Read-HeavyFreeFile (heavy-log.ps1): shared, retried, and unknown
+# ($null) when it can't be read: never a number from an earlier read (#2576).
 function Get-FreeMB {
-    if ($env:MAILCRANE_HEAVY_FREE_MB_FILE) {
-        $mb = 0
-        try { $mb = [int](Get-Content -Raw $env:MAILCRANE_HEAVY_FREE_MB_FILE).Trim() } catch {}
-        if ($mb -gt 0) { return $mb }
-        return $null
-    }
+    if ($env:MAILCRANE_HEAVY_FREE_MB_FILE) { return (Read-HeavyFreeFile) }
     # The perf counter, 3 tries 500 ms apart (a 0 is retried: it can read 0 while it starts up). The
     # OS's strict free memory understates what is usable (#763), so it stands in only when no try gave
     # a reading: a perf class that can't be read, or one stuck at 0 (broken counters), never waits the

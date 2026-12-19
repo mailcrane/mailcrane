@@ -11,6 +11,7 @@ file rotates at its limit. Exits 1 on the first failure.
 #>
 $ErrorActionPreference = 'Stop'
 $here = Split-Path -Parent $MyInvocation.MyCommand.Path
+. (Join-Path $here 'heavy-test-free.ps1')
 $heavy = Join-Path $here 'heavy.ps1'
 . (Join-Path $here 'heavy-log.ps1')
 . (Join-Path $here 'heavy-jobs.ps1')
@@ -25,7 +26,7 @@ $rotated = Join-Path $tmp "heavy-log-test-$PID.1.csv"
 $env:MAILCRANE_HEAVY_LOG_FILE = $logFile
 $plenty = Join-Path $tmp "heavy-log-test-plenty-$PID.txt"
 $javaFile = Join-Path $tmp "heavy-log-test-java-$PID.txt"
-'65536' | Set-Content $plenty
+Set-FreeMB $plenty 65536
 '1234.5' | Set-Content $javaFile
 $env:MAILCRANE_HEAVY_FREE_MB_FILE = $plenty
 $env:MAILCRANE_HEAVY_JAVA_MB_FILE = $javaFile
@@ -122,9 +123,9 @@ $rows = @(Get-Rows)
 Check ($r.Code -eq 7 -and $rows.Count -eq 2 -and $rows[1].outcome -eq 'failed' -and $rows[1].exit -eq '7') "a failing run adds a row: failed, exit 7 (exit $($r.Code), $($rows.Count) rows)"
 
 # 4. A run refused for memory at once.
-'100' | Set-Content $plenty
+Set-FreeMB $plenty 100
 $r = Invoke-Heavy @('powershell.exe', '-NoProfile', '-Command', 'exit 0')
-'65536' | Set-Content $plenty
+Set-FreeMB $plenty 65536
 $rows = @(Get-Rows)
 Check ($r.Code -eq 3 -and $rows.Count -eq 3 -and $rows[2].outcome -eq 'memory-gate' -and $rows[2].run -eq '0') "a refusal for memory adds a memory-gate row (exit $($r.Code), $($rows.Count) rows)" $r.Out
 

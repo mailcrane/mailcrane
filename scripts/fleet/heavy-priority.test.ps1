@@ -10,6 +10,7 @@ A fake cargo and a fake emu.ps1, never a real build. Exits 1 if any check fails.
 $ErrorActionPreference = 'Stop'
 $here = Split-Path -Parent $MyInvocation.MyCommand.Path
 $heavy = Join-Path $here 'heavy.ps1'
+. (Join-Path $here 'heavy-test-free.ps1')
 $failed = $false
 $env:MAILCRANE_HEAVY_MUTEX = "Global\mailcrane-heavy-priority-test-$PID"
 $savedNoSccache = $env:MAILCRANE_HEAVY_NO_SCCACHE
@@ -21,7 +22,7 @@ $env:MAILCRANE_HEAVY_WATCH_SECONDS = '1'
 $env:MAILCRANE_HEAVY_REFUSALS_FILE = Join-Path $lockDir 'refusals.csv'
 # 3 GB: above the 2 GB floor, under the 6 GB a second cargo job needs, so two cargo jobs never overlap.
 $memFile = Join-Path $lockDir 'free-mb.txt'
-'3000' | Set-Content $memFile
+Set-FreeMB $memFile 3000
 $env:MAILCRANE_HEAVY_FREE_MB_FILE = $memFile
 $env:MAILCRANE_HEAVY_FREE_DISK_GB = '500'
 $env:MAILCRANE_HEAVY_POLL_SECONDS = '1'
@@ -200,7 +201,7 @@ try {
     # 5. An exclusive run that holds slot 1 and waits for slot 2 yields to a priority request that comes meanwhile:
     # it lets go of slot 1, the priority build takes it, and X runs after (held, X would have run first).
     Remove-Item -Force $log -ErrorAction SilentlyContinue
-    '8000' | Set-Content $memFile
+    Set-FreeMB $memFile 8000
     $slowDir = Join-Path $lockDir 'slow'
     New-Item -ItemType Directory -Force $slowDir | Out-Null
     $slowCargo = Join-Path $slowDir 'cargo.bat'
@@ -227,7 +228,7 @@ try {
     Wait-Exit $x 90
     Wait-Exit $j2 60
     Remove-Item Env:\MAILCRANE_SLEEP -ErrorAction SilentlyContinue
-    '3000' | Set-Content $memFile
+    Set-FreeMB $memFile 3000
     $iPP = Get-Index '^cargo PP '; $iX = Get-Index '^X ran'
     Check ($pp.ExitCode -eq 0 -and $x.ExitCode -eq 0 -and $iPP -ge 0 -and $iX -gt $iPP) "an exclusive run waiting for slot 2 lets a priority request go first (PP at $iPP, X at $iX)" ((Read-Log) -join "`n")
 }
