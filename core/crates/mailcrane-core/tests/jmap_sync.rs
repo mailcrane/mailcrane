@@ -2566,6 +2566,24 @@ async fn new_mail_into_an_empty_synced_folder_is_not_listed() {
     assert_eq!(j.load_older(work, 1).await.expect("older"), 0);
 }
 
+/// #2545 review: two new emails in one batch into a folder with no paged
+/// row, the newer one first by id, are both new mail: neither is listed.
+#[tokio::test]
+async fn two_new_emails_in_one_batch_are_both_new_mail() {
+    let (s, inbox, work) =
+        two_folders(vec![email("m1", "mb-inbox", "2026-11-25T08:00:00Z", true)]).await;
+    let mut j = newest_only(&s).await;
+    j.sync_folder(inbox).await.expect("inbox sync");
+    j.sync_folder(work).await.expect("work sync");
+    s.server
+        .deliver(email("a1", "mb-work", "2026-11-27T08:00:00Z", true));
+    s.server
+        .deliver(email("b1", "mb-work", "2026-11-26T08:00:00Z", true));
+    j.sync_folder(work).await.expect("a1 and b1 come");
+    assert_eq!(subjects(&s.store, work), ["Subject a1", "Subject b1"]);
+    assert_eq!(s.store.count_jmap_search_rows(work).expect("count"), 0);
+}
+
 /// #1901: on a server that refuses an `Email/get` for no ids, a first sync of
 /// an empty folder fetches no batch, so the account has no Email state yet.
 /// Mail delivered there afterwards still arrives.

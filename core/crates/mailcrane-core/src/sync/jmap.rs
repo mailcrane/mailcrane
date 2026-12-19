@@ -2152,6 +2152,11 @@ impl<'a> JmapSyncer<'a> {
                 }
                 // Read after this batch's deletes, which can raise a floor.
                 let mut floors = Floors::new();
+                // Oldest first, so new mail is never placed below new mail
+                // this batch placed already, and listed as older (#2545
+                // review): the ids come sorted by id, not by date.
+                let mut emails = emails;
+                emails.sort_by_key(|e| e.received_at);
                 for e in &emails {
                     let created = changes.created.contains(&e.id);
                     touched = touched.saturating_add(self.place(
