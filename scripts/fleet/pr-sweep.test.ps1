@@ -1326,6 +1326,106 @@ $pushedPr = New-ThreadPr '2026-12-12T09:00:00Z' @('2026-12-12T10:00:00Z')
 $pushedPr.commits.nodes[0].commit.checkSuites = @{ nodes = @(@{ workflowRun = @{ createdAt = '2026-12-12T10:50:00Z'; event = 'pull_request'; workflow = @{ name = 'CI' } } }) }
 Check (@(Get-FindingsStaleRows (Stale-Data $pushedPr) $aNow).Count -eq 0) 'FINDINGS-STALE: a head pushed after the thread (commit made before it) is not stale'
 
+# #2591: FINDINGS-STALE notifies. Over 30 min one nudge to the owner seat, over 90 one alert to the lead, each once
+# per PR head; nothing without -Notify; a failed send is not recorded. A stub Invoke-Bus records (to, content).
+$fsDir = Join-Path ([IO.Path]::GetTempPath()) "pr-sweep-findings-$PID"
+New-Item -ItemType Directory -Force $fsDir | Out-Null
+$fsLedger = Join-Path $fsDir 'pr-sweep-findings.json'
+$script:busSent = New-Object Collections.ArrayList
+$script:busFailTo = ''
+$origInvokeBus = ${function:Invoke-Bus}
+function Invoke-Bus([string] $Method, [string] $Path, $Body = $null) {
+    if ($Method -ne 'POST' -or $Path -ne 'message/direct') { throw "unexpected bus call $Method $Path" }
+    if ($script:busFailTo -and $Body.to -eq $script:busFailTo) { throw 'bus slow (call: timed out)' }
+    [void]$script:busSent.Add(@{ To = $Body.to; Content = $Body.content; From = $Body.from })
+    return @{ ok = $true }
+}
+function New-FsPr([string] $Thread, [string] $Head = ('a' * 40)) {
+    $p = New-ThreadPr '2026-12-12T09:00:00Z' @($Thread)
+    if ($Head) { $p.headRefOid = $Head }
+    return $p
+}
+function Invoke-FsStep($Pr, [hashtable] $Seat = @{ 77 = 'dev1' }, [bool] $Notify = $true) {
+    $script:busSent.Clear()
+    return (Invoke-FindingsStaleStep (Stale-Data $Pr) $aNow @() $Seat $Notify $fsLedger)
+}
+function Sent-To([string] $To) { return @($script:busSent | Where-Object { $_.To -eq $To }).Count }
+try {
+    # 31 min: one nudge to the owner, no alert; recorded under the head.
+    $r = Invoke-FsStep (New-FsPr '2026-12-12T11:29:00Z')
+    Check ((Sent-To 'mailbot.dev1') -eq 1 -and (Sent-To 'mailbot.lead') -eq 0 -and $script:busSent.Count -eq 1) "31 min: 1 nudge, 0 alerts (got $($script:busSent.Count) sends)"
+    Check ($script:busSent[0].From -eq 'mailbot.lead' -and $script:busSent[0].Content -match '^FINDINGS-STALE #77 ' -and $script:busSent[0].Content -notmatch "[`r`n|@]") "the nudge names the PR on one line, no | or @ (got '$($script:busSent[0].Content)')"
+    Check (@($r.Rows).Count -eq 1 -and $r.Rows[0].Flag -eq 'FINDINGS-STALE' -and $r.Rows[0].Detail -notmatch 're-dispatch') 'the row is there at 31 min, without a re-dispatch'
+    $led = Get-Content -Raw $fsLedger | ConvertFrom-Json
+    Check ("$($led.schema)" -eq '1' -and @($led.sent.PSObject.Properties.Name) -contains "77|$('a' * 40)|nudge") 'the ledger records the nudge under the PR and head'
+    # A second sweep on the same head sends nothing more.
+    $null = Invoke-FsStep (New-FsPr '2026-12-12T11:29:00Z')
+    Check ($script:busSent.Count -eq 0) "a second sweep on the same head sends nothing (got $($script:busSent.Count))"
+    # Later, over 90 min on that head: only the alert, once.
+    $null = Invoke-FsStep (New-FsPr '2026-12-12T10:29:00Z')
+    Check ((Sent-To 'mailbot.lead') -eq 1 -and (Sent-To 'mailbot.dev1') -eq 0) "91 min after a nudge: only the lead alert (got $($script:busSent.Count) sends)"
+    Check ($script:busSent[0].Content -match 'FINDINGS-STALE #77 .*owner: mailbot\.dev1') "the alert names the owner (got '$($script:busSent[0].Content)')"
+    $null = Invoke-FsStep (New-FsPr '2026-12-12T10:29:00Z')
+    Check ($script:busSent.Count -eq 0) 'and not again'
+    # A push (a new head) starts both again; the old head's entries don't block it.
+    $null = Invoke-FsStep (New-FsPr '2026-12-12T11:29:00Z' ('b' * 40))
+    Check ((Sent-To 'mailbot.dev1') -eq 1 -and $script:busSent.Count -eq 1) "a new head gets 1 more nudge (got $($script:busSent.Count) sends)"
+    # A fresh ledger at 91 min (the sweep was down from 20 to 91 min): the nudge and the alert in one pass.
+    Remove-Item -Force $fsLedger
+    $null = Invoke-FsStep (New-FsPr '2026-12-12T10:29:00Z')
+    Check ((Sent-To 'mailbot.dev1') -eq 1 -and (Sent-To 'mailbot.lead') -eq 1 -and $script:busSent.Count -eq 2) "91 min: 1 nudge and 1 alert (got $($script:busSent.Count) sends)"
+    # Without -Notify nothing is sent and the ledger is not written.
+    Remove-Item -Force $fsLedger
+    $r = Invoke-FsStep (New-FsPr '2026-12-12T10:29:00Z') -Notify $false
+    Check ($script:busSent.Count -eq 0 -and -not (Test-Path $fsLedger) -and @($r.Rows).Count -eq 1) 'without -Notify: no send, no ledger, the row still shows'
+    # A failed send is not recorded, and the next sweep tries again; the row is unchanged.
+    $script:busFailTo = 'mailbot.lead'
+    $r = Invoke-FsStep (New-FsPr '2026-12-12T10:29:00Z')
+    Check ((Sent-To 'mailbot.dev1') -eq 1 -and @($r.Lines | Where-Object { $_ -match 'alert to mailbot\.lead not sent' }).Count -eq 1 -and @($r.Rows).Count -eq 1) "a failed alert says so; the nudge still went (got '$($r.Lines -join ' / ')')"
+    Check (@((Get-Content -Raw $fsLedger | ConvertFrom-Json).sent.PSObject.Properties.Name | Where-Object { $_ -like '*|alert' }).Count -eq 0) 'the failed alert is not in the ledger'
+    $script:busFailTo = ''
+    $null = Invoke-FsStep (New-FsPr '2026-12-12T10:29:00Z')
+    Check ((Sent-To 'mailbot.lead') -eq 1 -and $script:busSent.Count -eq 1) "the next sweep sends the alert that failed, and only it (got $($script:busSent.Count))"
+    # A row that cleared (thread resolved, or answered by a push) sends nothing.
+    Remove-Item -Force $fsLedger
+    $cleared = New-ThreadPr '2026-12-12T09:00:00Z' @() @('2026-12-12T10:00:00Z'); $cleared.headRefOid = 'c' * 40
+    $r = Invoke-FsStep $cleared
+    Check ($script:busSent.Count -eq 0 -and @($r.Rows).Count -eq 0) 'a cleared row sends nothing'
+    # No owner seat (or one of review or lead): no nudge, the row says so; the lead alert still goes at 91 min.
+    foreach ($seat in @(@{}, @{ 77 = 'review' }, @{ 77 = 'lead' })) {
+        Remove-Item -Force $fsLedger -ErrorAction SilentlyContinue
+        $r = Invoke-FsStep (New-FsPr '2026-12-12T11:29:00Z') $seat
+        Check ($script:busSent.Count -eq 0 -and $r.Rows[0].Detail -match 'No owner seat, so no nudge') "owner '$($seat[77])': no nudge, and the row says so (got '$($r.Rows[0].Detail)')"
+    }
+    Remove-Item -Force $fsLedger -ErrorAction SilentlyContinue
+    $null = Invoke-FsStep (New-FsPr '2026-12-12T10:29:00Z') @{}
+    Check ((Sent-To 'mailbot.lead') -eq 1 -and $script:busSent.Count -eq 1 -and $script:busSent[0].Content -match 'owner: no owner seat') 'with no owner the lead still gets the alert'
+    # No head id: nothing can be keyed, so nothing is sent, and the row says so.
+    $r = Invoke-FsStep (New-FsPr '2026-12-12T10:29:00Z' '')
+    Check ($script:busSent.Count -eq 0 -and $r.Rows[0].Detail -match 'No head commit id') "no head id: nothing sent, the row says so (got '$($r.Rows[0].Detail)')"
+    # A missing, empty, corrupt or future-schema ledger reads as empty and is rewritten.
+    foreach ($bad in @('', 'not json {', '{"schema":2,"sent":{}}', '{"schema":1,"sent":"x"}', '[1,2]')) {
+        [IO.File]::WriteAllText($fsLedger, $bad)
+        $null = Invoke-FsStep (New-FsPr '2026-12-12T11:29:00Z')
+        $ok = $false; try { $ok = "$((Get-Content -Raw $fsLedger | ConvertFrom-Json).schema)" -eq '1' } catch { }
+        Check ($script:busSent.Count -eq 1 -and $ok) "a ledger of '$bad' reads as empty and is rewritten"
+    }
+    Check (@(Get-ChildItem $fsDir -Filter '*.tmp').Count -eq 0) 'no temp file is left behind'
+    $l = Read-FindingsLedger $fsLedger
+    Check ($l.Count -eq 1 -and $l["77|$('a' * 40)|nudge"] -is [datetime]) 'the ledger reads back its entry and time'
+    # Entries over 14 days old are dropped on save.
+    Save-FindingsLedger $fsLedger @{ "1|$('d' * 40)|nudge" = $aNow.AddDays(-20); "2|$('e' * 40)|alert" = $aNow.AddDays(-1) } $aNow
+    $l = Read-FindingsLedger $fsLedger
+    Check ($l.Count -eq 1 -and $l.ContainsKey("2|$('e' * 40)|alert")) 'old ledger entries are dropped'
+    # The pure function: a thread-text-free message, with numbers and the seat only.
+    $acts = Get-FindingsStaleActions @(@{ Number = 5; Head = ('f' * 40); Age = 31 }) @{ 5 = 'docs' } @{}
+    Check (@($acts.Sends).Count -eq 1 -and $acts.Sends[0].To -eq 'mailbot.docs' -and $acts.Sends[0].Key -eq "5|$('f' * 40)|nudge") 'a docs-owned PR nudges mailbot.docs'
+    Check (@((Get-FindingsStaleActions @(@{ Number = 5; Head = ('f' * 40); Age = 30 }) @{ 5 = 'docs' } @{}).Sends).Count -eq 0) 'no nudge at exactly 30 min'
+} finally {
+    ${function:Invoke-Bus} = $origInvokeBus
+    Remove-Item -Recurse -Force $fsDir -ErrorAction SilentlyContinue
+}
+
 $qaRows = @([pscustomobject]@{ PR = 650; Waiting = 'QA' }, [pscustomobject]@{ PR = 651; Waiting = 'review' })
 $td = @(Get-TunnelRows $qaRows @{ Down = $true; Since = [datetime]'2026-12-12T11:40:00Z' } $aNow)
 Check ($td.Count -eq 1 -and $td[0].Flag -eq 'TUNNEL-DOWN' -and $td[0].Ref -eq '#650') "TUNNEL-DOWN names the PR waiting on QA (got $($td.Ref))"

@@ -137,6 +137,13 @@ Don't run bus-watchdog.ps1 (#883). Without it, a table sweep on this machine che
 it once when it's down, and prints a BUS row; it's never run with -Json, -Out json or in GitHub Actions.
 It also skips board-tasks.ps1 -Apply (#1205), which marks Synapse board tasks done when their PR merged.
 
+.PARAMETER Notify
+Send the FINDINGS-STALE messages (#2591): over 30 minutes one direct nudge to the PR's owner seat, over 90 one
+alert to mailbot.lead, each once per PR head, from mailbot.lead through bus-client.ps1's Invoke-Bus (no retry). The
+ledger is pr-sweep-findings.json next to pr-sweep-flaky.json (-FindingsLedgerFile for the tests); only a send that
+worked is recorded. Off by default: without it nothing is sent and the ledger is not read or written. Never in
+GitHub Actions.
+
 .PARAMETER NoDisk
 Don't run disk-watch.ps1 (#1067). Without it, a table sweep on this machine checks the free space on the
 .worktrees drive: under 50 GB a DISK LOW row (a flag), under 30 GB it also starts disk-sweep -Apply through
@@ -231,7 +238,11 @@ param(
     [double] $WeeklyBudget = 0,
     [string] $UsageScript = '',
     # For the tests: the FLAKY step's cache file (#1951); a table sweep otherwise keeps it in .worktrees.
-    [string] $FlakyStateFile
+    [string] $FlakyStateFile,
+    # FINDINGS-STALE messages (#2591): off by default, so a test or a read-only sweep never sends.
+    [switch] $Notify,
+    # For the tests: the FINDINGS-STALE ledger; a sweep otherwise keeps it in .worktrees next to pr-sweep-flaky.json.
+    [string] $FindingsLedgerFile
 )
 $ErrorActionPreference = 'Stop'
 $gh = if ($env:PR_SWEEP_GH) { $env:PR_SWEEP_GH } else { 'gh' }
@@ -1246,6 +1257,7 @@ function Get-MigrationClashes($Data) {
 . (Join-Path $PSScriptRoot 'queued-rules.ps1')   # Resolve-PrFiles (#2436)
 . (Join-Path $PSScriptRoot 'board-route.ps1')
 . (Join-Path $PSScriptRoot 'sweep-flaky.ps1')
+. (Join-Path $PSScriptRoot 'bus-client.ps1')     # Invoke-Bus, for -Notify's FINDINGS-STALE messages (#2591)
 . (Join-Path $PSScriptRoot 'sweep-alerts.ps1')   # NIGHTLY-FAILED, FLAKY-UNSPECCED, FINDINGS-STALE, TUNNEL-DOWN (#2012), QUEUE BLOCKED (#2128), STAGE-WAIT (#2129), SEAT-BLOCKED and MAIN PUSH FAILED (#1464)
 
 if ($env:PR_SWEEP_LIB) { return }
@@ -1533,14 +1545,22 @@ if ($alertIn -or (-not $NoAlerts -and -not $Report -and -not $Json -and -not $en
     $alerts += @(Get-SeatBlockedRows $blockedTasks $blockedLogs $alertNow)
     $alerts += @(Get-MainPushRows $mainRuns $mainJobs)
 }
-$alerts += @(Get-FindingsStaleRows $data $alertNow $NotNow)
-# QUEUE BLOCKED (#2128) and STAGE-WAIT (#2129), from data already read: no further call per PR (rule 128).
 # The owner is the PR's seat as the seat tables read it: the board Seat, or the Owner line (alone with -NoBoard).
 $alertPrSeat = if ($signals -and $signals.PrSeat) { $signals.PrSeat } else {
     $ps = @{}
     foreach ($pr in @($data.data.repository.pullRequests.nodes)) { if ($pr) { $s = Get-PrSeat $pr @{} $fleetLogin; if ($s) { $ps[[int]$pr.number] = $s } } }
     $ps
 }
+# FINDINGS-STALE, and with -Notify its nudge and lead alert, once per PR head (#2591).
+$findingsNotify = [bool]($Notify -and -not $env:GITHUB_ACTIONS)
+$findingsLedger = if (-not $findingsNotify) { '' } elseif ($FindingsLedgerFile) { $FindingsLedgerFile } else {
+    $sf = Get-SeatStateFile (Get-GitCommonDir)
+    if ($sf) { Join-Path (Split-Path $sf -Parent) 'pr-sweep-findings.json' } else { '' }
+}
+$findingsStep = Invoke-FindingsStaleStep $data $alertNow $NotNow $alertPrSeat $findingsNotify $findingsLedger
+$alerts += @($findingsStep.Rows)
+$findingsLines = @($findingsStep.Lines)
+# QUEUE BLOCKED (#2128) and STAGE-WAIT (#2129), from data already read: no further call per PR (rule 128).
 $alerts += @(Get-QueueBlockedRows $data $rows $alertNow $alertPrSeat $fleetLogin $NotNow)
 $alerts += @(Get-StageWaitRows $data $rows $alertNow $alertPrSeat $alerts $NotNow)
 
@@ -1834,6 +1854,7 @@ if ($flakyRepeat.Count -gt 0) {
     $flakyRepeat | ForEach-Object { Write-Output $_.text }
 }
 foreach ($n in $flakyNotes) { Write-Output "pr-sweep: $n" }
+foreach ($n in $findingsLines) { Write-Output "pr-sweep: $n" }
 if ($alerts.Count -gt 0) {
     Write-Output 'ALERTS (#2012; each row says what to do):'
     $alerts | Format-Table -AutoSize -Wrap Flag, Ref, Detail | Out-String -Width 240 | Write-Output
