@@ -1,18 +1,28 @@
 package app.mailcrane.ui.message
 
+import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
+import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
+import androidx.compose.material3.Button
+import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
-import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.heading
+import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
@@ -22,6 +32,7 @@ import app.mailcrane.core.ReceiptCore
 import app.mailcrane.core.ReceiptFailure
 import app.mailcrane.core.ReceiptRequest
 import app.mailcrane.ui.text.ltrIsolate
+import app.mailcrane.ui.theme.outlinedButtonBorder
 import dagger.hilt.android.lifecycle.HiltViewModel
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.NonCancellable
@@ -39,6 +50,9 @@ import javax.inject.Inject
 
 /** The read receipt banner's test tag (#264). */
 internal const val RECEIPT_BANNER = "receipt-banner"
+
+/** The read receipt card's address line (#2572). */
+internal const val RECEIPT_TO = "receipt-to"
 
 /**
  * The read receipt [message] asks for, to offer (#264): null when it asks none (the core leaves it out once
@@ -131,32 +145,56 @@ class ReadReceiptViewModel
     }
 
 /**
- * "The sender asked for a read receipt to <address>", with Send and Don't send (#264). Drawn in native UI outside
- * the content, so a message can't imitate it.
+ * The read receipt card (#264, #2572): an icon and a title, what the sender asks, the address the receipt would go to
+ * on one line (cut in the middle, so its start and its domain stay in view; TalkBack reads all of it), and Don't send
+ * and Send receipt. Drawn in native UI outside the content, so a message can't imitate it; on the invitation card's
+ * background, which the outlined button's border meets 3:1 on (#2043).
  */
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
 internal fun ReadReceiptBanner(
     request: ReceiptRequest,
     answering: ReceiptAnswering,
 ) {
+    val to = stringResource(R.string.receipt_to, ltrIsolate(request.sendTo))
     Surface(
-        color = MaterialTheme.colorScheme.secondaryContainer,
-        modifier = Modifier.fillMaxWidth().testTag(RECEIPT_BANNER),
+        color = inviteCardColor(MaterialTheme.colorScheme),
+        contentColor = MaterialTheme.colorScheme.onSurface,
+        shape = MaterialTheme.shapes.medium,
+        modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 8.dp).testTag(RECEIPT_BANNER),
     ) {
-        Column(Modifier.padding(start = 16.dp, end = 8.dp, top = 8.dp, bottom = 4.dp)) {
+        Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+            Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+                Icon(
+                    painterResource(R.drawable.ic_mc_mail_open),
+                    contentDescription = null,
+                    tint = MaterialTheme.colorScheme.primary,
+                )
+                Text(
+                    stringResource(R.string.receipt_title),
+                    style = MaterialTheme.typography.titleMedium,
+                    modifier = Modifier.semantics { heading() },
+                )
+            }
+            Text(stringResource(R.string.receipt_explain), style = MaterialTheme.typography.bodyMedium)
             Text(
-                text = stringResource(R.string.receipt_banner, ltrIsolate(request.sendTo)),
+                to,
                 style = MaterialTheme.typography.bodyMedium,
-                modifier = Modifier.padding(end = 8.dp),
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                maxLines = 1,
+                overflow = TextOverflow.MiddleEllipsis,
+                modifier = Modifier.testTag(RECEIPT_TO).semantics { contentDescription = to },
             )
-            Row(
-                verticalAlignment = Alignment.CenterVertically,
-                modifier = Modifier.align(Alignment.End),
+            FlowRow(
+                horizontalArrangement = Arrangement.spacedBy(8.dp, Alignment.End),
+                modifier = Modifier.fillMaxWidth().padding(top = 8.dp),
             ) {
-                TextButton(onClick = answering.onDecline, enabled = !answering.waiting) {
-                    Text(stringResource(R.string.receipt_decline))
-                }
-                TextButton(onClick = answering.onSend, enabled = !answering.waiting) {
+                OutlinedButton(
+                    onClick = answering.onDecline,
+                    enabled = !answering.waiting,
+                    border = outlinedButtonBorder(enabled = !answering.waiting),
+                ) { Text(stringResource(R.string.receipt_decline)) }
+                Button(onClick = answering.onSend, enabled = !answering.waiting) {
                     Text(stringResource(R.string.receipt_send))
                 }
             }

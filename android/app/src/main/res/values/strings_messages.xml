@@ -116,11 +116,15 @@
     <string name="message_a11y_high_priority">High priority.</string>
     <!-- #264: shown with an exclamation-mark icon in the open message's header when the sender marked it High. -->
     <string name="message_priority_high">High priority</string>
-    <!-- #264: banner on an open message whose sender asked for a read receipt (RFC 8098). %1$s: the address the receipt would go to. Nothing is sent unless Send is tapped. -->
-    <string name="receipt_banner">The sender asked for a read receipt to %1$s</string>
-    <!-- #264: the banner's button that sends the read receipt. -->
-    <string name="receipt_send">Send</string>
-    <!-- #264: the banner's button that turns the request down; nothing is sent and the banner goes. -->
+    <!-- #2572: title of the card on an open message whose sender asked for a read receipt (RFC 8098). Nothing is sent unless Send receipt is tapped. -->
+    <string name="receipt_title">Read receipt requested</string>
+    <!-- #2572: the read receipt card's explanation, under its title. -->
+    <string name="receipt_explain">The sender wants to know when you open this message.</string>
+    <!-- #2572: the read receipt card's line naming where the receipt would go, kept to one line. %1$s: that email address. -->
+    <string name="receipt_to">Sent to %1$s</string>
+    <!-- #264, #2572: the card's button that sends the read receipt. -->
+    <string name="receipt_send">Send receipt</string>
+    <!-- #264: the card's button that turns the request down; nothing is sent and the card goes. -->
     <string name="receipt_decline">Don’t send</string>
     <!-- #264: snackbar when the answer to a read receipt request couldn't be saved; the banner stays. -->
     <string name="receipt_failed">Couldn’t save your answer to the read receipt request. Try again.</string>

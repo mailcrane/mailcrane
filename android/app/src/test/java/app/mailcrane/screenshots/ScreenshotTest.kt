@@ -25,6 +25,7 @@ import app.mailcrane.core.MessageDetail
 import app.mailcrane.core.MessageSummary
 import app.mailcrane.core.Priority
 import app.mailcrane.core.ReceiptPolicy
+import app.mailcrane.core.ReceiptRequest
 import app.mailcrane.core.RuleActionInfo
 import app.mailcrane.core.RuleConditionInfo
 import app.mailcrane.core.RuleInfo
@@ -61,6 +62,8 @@ import app.mailcrane.ui.compose.RecipientChip
 import app.mailcrane.ui.compose.RecipientFieldState
 import app.mailcrane.ui.message.MessageContent
 import app.mailcrane.ui.message.MessageState
+import app.mailcrane.ui.message.ReadReceiptBanner
+import app.mailcrane.ui.message.ReceiptAnswering
 import app.mailcrane.ui.messagelist.MessageListContent
 import app.mailcrane.ui.messagelist.MessageListState
 import app.mailcrane.ui.theme.MailcraneTheme
@@ -144,6 +147,16 @@ class ScreenshotTest {
                 inlinePart = { null },
                 onOpenLink = {},
                 folders = folders,
+            )
+        }
+
+    /** #2572: the read receipt card, with an address long enough to be cut. */
+    @Test
+    fun readReceipt() =
+        capture("read_receipt") {
+            ReadReceiptBanner(
+                ReceiptRequest(sendTo = "read-receipts-for-the-planning-group@departments.example.org"),
+                ReceiptAnswering(waiting = false, onSend = {}, onDecline = {}),
             )
         }
 
