@@ -3,6 +3,8 @@
 One table of every open PR's real state, so nothing sits conflicting, red or cleared unnoticed (#687).
 
 .DESCRIPTION
+FLAKY REPEAT (#2553, sweep-flaky.ps1): a test that failed in CI in 2 or more distinct PRs (or main) in 7 days, from re-run passes,
+merge-queue ejections and failed pushes to main, with its Flaky: issue or UNFILED; UNFILED fails the sweep, `flakyRepeat` in -Out json.
 Read-only apart from the schedule kick (below). One GraphQL call for every open PR, plus one jobs call per red run to name its failed step.
 Each row has:
 - the merge state (mergeable, mergeStateStatus);
@@ -1532,6 +1534,7 @@ $alerts += @(Get-StageWaitRows $data $rows $alertNow $alertPrSeat $alerts $NotNo
 # flakyJobs, flakyLogs and flakyIssues and makes no call; a table sweep on this machine reads
 # them live (one listing, cached 10 minutes in .worktrees\pr-sweep-flaky.json). Skipped under 500 API calls left.
 $flaky = @()
+$flakyRepeat = @()
 $flakyNotes = @()
 $flakyFixture = [bool]($Json -and $data.PSObject.Properties['flakyRuns'])
 $flakyLive = (-not $NoAlerts -and -not $Report -and -not $Json -and -not $env:PR_SWEEP_GH -and $Out -eq 'table' -and -not $env:GITHUB_ACTIONS)
@@ -1552,6 +1555,9 @@ if ($flakyFixture -or $flakyLive) {
             $flakyState = Read-FlakyState $flakyFile
             $flakyNow = $Now.ToUniversalTime()
             $flakyRes = Get-FlakeTestRows $flakyIo $flakyState $flakyNow
+            $flakyRepeatRes = $null
+            try { $flakyRepeatRes = Get-FlakyRepeatRows $flakyIo $flakyState $flakyNow @($flakyRes.Rows) } catch { $flakyNotes += "flaky repeat: the check failed ($($_.Exception.Message))." }
+            if ($flakyRepeatRes) { $flakyRepeat = @($flakyRepeatRes.Rows); $flakyNotes += @($flakyRepeatRes.Notes) }
             Optimize-FlakyState $flakyState $flakyNow
             Save-FlakyState $flakyFile $flakyState
             $flaky = @($flakyRes.Rows)
@@ -1560,6 +1566,7 @@ if ($flakyFixture -or $flakyLive) {
     } catch { Write-Warning "pr-sweep: flaky check failed: $($_.Exception.Message)"; $flakyNotes += 'flaky: the check failed, see the warning.' }
 }
 $flakyFlagged = @($flaky | Where-Object { $_.flagged })
+$flakyRepeatFlagged = @($flakyRepeat | Where-Object { $_.flagged })
 
 # The Synapse bus (#883) and the disk (#1067) are checked by the table sweep and by -Report (#1525), through these.
 $busDown = $false
@@ -1794,6 +1801,7 @@ if ($Out -eq 'json') {
         migrationClashes = @($clashes)
         alerts = @($alerts)
         flaky = @($flaky | ForEach-Object { $_ | Select-Object test, job, step, pr, runId, attempt, event, headSha, issue, issueState })
+        flakyRepeat = @($flakyRepeat | ForEach-Object { $_ | Select-Object test, hits, detail, issue, issueState, flagged })
         flakyNotes = @($flakyNotes)
     } | ConvertTo-Json -Depth 8 | Write-Output
     exit 0
@@ -1806,6 +1814,10 @@ if ($issues.Count -gt 0) {
 if ($flaky.Count -gt 0) {
     Write-Output 'FLAKY (#1951; a test failed and passed on a re-run of the same code; file a Flaky: issue for UNFILED):'
     $flaky | ForEach-Object { Write-Output $_.text }
+}
+if ($flakyRepeat.Count -gt 0) {
+    Write-Output 'FLAKY REPEAT (#2553; a test that failed in 2 or more PRs, or main, in 7 days; file a Flaky: issue for UNFILED):'
+    $flakyRepeat | ForEach-Object { Write-Output $_.text }
 }
 foreach ($n in $flakyNotes) { Write-Output "pr-sweep: $n" }
 if ($alerts.Count -gt 0) {
@@ -1934,6 +1946,6 @@ if (-not $NoBoardSync -and -not $Json -and -not $Report -and $Out -eq 'table' -a
     if ($kickCode -eq 1) { $kickFlag = $true }
     elseif ($kickCode -ne 0) { Write-Output "SCHEDULE-KICK WARNING: schedule-kick.ps1 exited $kickCode; nothing more dispatched this sweep; run schedule-kick.ps1 by hand to see why."; $kickFlag = $true }
 }
-Write-Output "pr-sweep: $($rows.Count) open, $($flagged.Count) flagged; $($issues.Count) issue(s) flagged; $($offline.Count) seat(s) offline; $($staleTasks.Count) stale seat task(s); $($seatRows.Count) idle seat(s); $($decisions.Count) decision(s), $($stale.Count) stale; $($gaps.Count) board gap(s); $($clashes.Count) migration clash(es); $($alerts.Count) alert(s); $($flakyFlagged.Count) flaky test(s) to file$(if ($kickFlag) { '; a schedule needs a look' })$(if ($memoryLow) { '; memory is low' })$(if ($heavyStuck) { '; the heavy slot is stuck' })$(if ($heavyError) { '; the heavy check failed' })$(if ($stalled.Count -gt 0) { "; $($stalled.Count) stalled wait(s)" })$(if ($stalledError) { '; the stalled-wait check failed' })."
-if ($flagged.Count -gt 0 -or @($issues | Where-Object { $_.Flag -ne 'READY-HELD-SEV' }).Count -gt 0 -or $stale.Count -gt 0 -or $busDown -or $diskLow -or $heavyStuck -or $heavyError -or $stalled.Count -gt 0 -or $stalledError -or $offline.Count -gt 0 -or $clashes.Count -gt 0 -or $alerts.Count -gt 0 -or $flakyFlagged.Count -gt 0 -or $kickFlag) { exit 1 }
+Write-Output "pr-sweep: $($rows.Count) open, $($flagged.Count) flagged; $($issues.Count) issue(s) flagged; $($offline.Count) seat(s) offline; $($staleTasks.Count) stale seat task(s); $($seatRows.Count) idle seat(s); $($decisions.Count) decision(s), $($stale.Count) stale; $($gaps.Count) board gap(s); $($clashes.Count) migration clash(es); $($alerts.Count) alert(s); $($flakyFlagged.Count) flaky test(s) to file; $($flakyRepeatFlagged.Count) repeat flake(s) to file$(if ($kickFlag) { '; a schedule needs a look' })$(if ($memoryLow) { '; memory is low' })$(if ($heavyStuck) { '; the heavy slot is stuck' })$(if ($heavyError) { '; the heavy check failed' })$(if ($stalled.Count -gt 0) { "; $($stalled.Count) stalled wait(s)" })$(if ($stalledError) { '; the stalled-wait check failed' })."
+if ($flagged.Count -gt 0 -or @($issues | Where-Object { $_.Flag -ne 'READY-HELD-SEV' }).Count -gt 0 -or $stale.Count -gt 0 -or $busDown -or $diskLow -or $heavyStuck -or $heavyError -or $stalled.Count -gt 0 -or $stalledError -or $offline.Count -gt 0 -or $clashes.Count -gt 0 -or $alerts.Count -gt 0 -or $flakyFlagged.Count -gt 0 -or $flakyRepeatFlagged.Count -gt 0 -or $kickFlag) { exit 1 }
 exit 0
