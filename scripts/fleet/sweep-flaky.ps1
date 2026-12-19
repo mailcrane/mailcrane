@@ -37,6 +37,9 @@ $FlakyListingTtl = [timespan]::FromMinutes(10)
 $FlakyLogTtl = [timespan]::FromDays(7)
 $FlakyIssueTtl = [timespan]::FromHours(1)
 $FlakyMaxPages = 3
+$FlakyRepeatWindow = [timespan]::FromDays(7)
+$FlakyRepeatMinPrs = 2
+$FlakyBackfillReads = 40
 $FlakyMinRateRemaining = 500
 $FlakyTrustedAuthors = @('OWNER', 'MEMBER', 'COLLABORATOR')
 
@@ -164,13 +167,14 @@ function Select-FlakyIssue($Found, [string] $Segment, $RunAt = $null) {
     return $null
 }
 
-# The cache file: { listing: {at, runs}, jobs: {key: {at, jobs}}, logs: {key: {at, names}}, issues: {name: {at, found}} }.
+# The cache file: { listing: {at, runs}, jobs: {key: {at, jobs}}, logs: {key: {at, names}}, issues: {name: {at, found}},
+# hits: the 7-day FLAKY REPEAT ledger [{test, pr, run, kind, at}], repeatFilledAt }.
 function Read-FlakyState([string] $Path) {
-    $empty = @{ listing = $null; jobs = @{}; logs = @{}; issues = @{} }
+    $empty = @{ listing = $null; jobs = @{}; logs = @{}; issues = @{}; hits = @(); repeatFilledAt = $null }
     if (-not $Path -or -not (Test-Path -LiteralPath $Path)) { return $empty }
     try {
         $o = Get-Content -Raw -LiteralPath $Path | ConvertFrom-Json
-        $s = @{ listing = $o.listing; jobs = @{}; logs = @{}; issues = @{} }
+        $s = @{ listing = $o.listing; jobs = @{}; logs = @{}; issues = @{}; hits = @(@($o.hits) | Where-Object { $_ -and $_.test -and $_.at -and (Test-FlakyDate $_.at) }); repeatFilledAt = $o.repeatFilledAt }
         foreach ($k in 'jobs', 'logs', 'issues') { if ($o.$k) { foreach ($p in $o.$k.PSObject.Properties) { $s[$k][$p.Name] = $p.Value } } }
         return $s
     } catch { return $empty }
@@ -274,6 +278,10 @@ function Optimize-FlakyState($State, [datetime] $Now) {
         foreach ($key in @($State[$k].Keys)) { if (-not (Test-FlakyFresh $State[$k][$key] $Now $FlakyLogTtl)) { $State[$k].Remove($key) } }
     }
     foreach ($key in @($State.issues.Keys)) { if (-not (Test-FlakyFresh $State.issues[$key] $Now $FlakyIssueTtl)) { $State.issues.Remove($key) } }
+    # The FLAKY REPEAT ledger keeps a hit for 7 days (one exactly 7 days old still counts).
+    if ($State.ContainsKey('hits')) {
+        $State.hits = @(@($State.hits) | Where-Object { $_ -and ($u = ConvertTo-FlakyUtc $_.at) -and (($Now.ToUniversalTime() - $u) -le $FlakyRepeatWindow) })
+    }
 }
 
 # The readers for a fixture: the keys flakyRuns (the listing), flakyJobs ("runId/attempt"), flakyLogs (job id),
@@ -285,12 +293,14 @@ function New-FlakyFixtureIo($Fix) {
         Jobs    = { param($id, $att) $v = & $get $Fix.flakyJobs "$id/$att"; if ($null -eq $v) { $null } else { , @($v) } }.GetNewClosure()
         Log     = { param($id) $v = & $get $Fix.flakyLogs "$id"; if ($null -eq $v) { $null } else { "$v" } }.GetNewClosure()
         Issues  = { param($name) $v = & $get $Fix.flakyIssues "$name"; if ($null -eq $v) { , @() } else { , @($v) } }.GetNewClosure()
+        # The 7-day listing of failed runs for an empty ledger (flakyFailedRuns).
+        FailedRuns = { [pscustomobject]@{ Runs = @(@($Fix.flakyFailedRuns) | Where-Object { $_ }); Capped = [bool]$Fix.flakyFailedCapped } }.GetNewClosure()
     }
 }
 
 # The readers for the real repository. $GhCall: a scriptblock taking the gh arguments and giving stdout or $null.
 function New-FlakyLiveIo([scriptblock] $GhCall, [string] $Repo, [datetime] $Now) {
-    $since = $Now.ToUniversalTime().AddHours(-24).ToString('yyyy-MM-ddTHH:mm:ssZ')
+    $since = $Now.ToUniversalTime().AddHours(-24).ToString('yyyy-MM-ddTHH:mm:ssZ', [Globalization.CultureInfo]::InvariantCulture)
     return @{
         Runs   = {
             $all = @()
@@ -303,6 +313,25 @@ function New-FlakyLiveIo([scriptblock] $GhCall, [string] $Repo, [datetime] $Now)
                 $all += @($page.workflow_runs | ForEach-Object { [pscustomobject]@{ id = $_.id; run_attempt = $_.run_attempt; conclusion = $_.conclusion; event = $_.event; head_sha = $_.head_sha; head_branch = $_.head_branch; created_at = $(if ($_.created_at -is [datetime]) { $_.created_at.ToUniversalTime().ToString("o") } else { "$($_.created_at)" }); pull_requests = @($_.pull_requests | ForEach-Object { [pscustomobject]@{ number = $_.number } }) } })
                 if ($all.Count -ge [int]$page.total_count) { break }
                 if ($p -eq $FlakyMaxPages) { $capped = $true }
+            }
+            [pscustomobject]@{ Runs = $all; Capped = $capped }
+        }.GetNewClosure()
+        FailedRuns = {
+            $since7 = $Now.ToUniversalTime().AddDays(-7).ToString('yyyy-MM-ddTHH:mm:ssZ', [Globalization.CultureInfo]::InvariantCulture)
+            $all = @()
+            $capped = $false
+            # A queue ejection ends "cancelled" (a failed job makes cancel-on-* cancel the rest), so no status filter: the
+            # queue runs and the main pushes are listed by event and the conclusion is judged in the scan.
+            foreach ($q in @('event=merge_group', 'event=push&branch=main')) {
+                for ($p = 1; $p -le $FlakyMaxPages; $p++) {
+                    $raw = & $GhCall @('api', "repos/$Repo/actions/workflows/ci.yml/runs?$q&created=%3E%3D$since7&per_page=100&page=$p")
+                    if (-not $raw) { return $null }
+                    $page = $raw | ConvertFrom-Json
+                    $got = @($page.workflow_runs | ForEach-Object { [pscustomobject]@{ id = $_.id; run_attempt = $_.run_attempt; conclusion = $_.conclusion; event = $_.event; head_sha = $_.head_sha; head_branch = $_.head_branch; created_at = $(if ($_.created_at -is [datetime]) { $_.created_at.ToUniversalTime().ToString("o") } else { "$($_.created_at)" }); pull_requests = @() } })
+                    $all += $got
+                    if ($got.Count -ge [int]$page.total_count -or ($p * 100) -ge [int]$page.total_count) { break }
+                    if ($p -eq $FlakyMaxPages) { $capped = $true }
+                }
             }
             [pscustomobject]@{ Runs = $all; Capped = $capped }
         }.GetNewClosure()
@@ -322,4 +351,143 @@ function New-FlakyLiveIo([scriptblock] $GhCall, [string] $Repo, [datetime] $Now)
             , $rows
         }.GetNewClosure()
     }
+}
+
+# --- FLAKY REPEAT (#2553): a test that failed in CI in at least 2 distinct PRs (or main) in 7 days. ---
+
+# The failed test names of one run's latest attempt, through the same jobs and log caches as the FLAKY rows.
+# Bad is $true when the jobs or a log could not be read (that run gives no hit, and is not cached as empty).
+function Get-FlakyRunNames($Io, $State, [datetime] $Now, $Run) {
+    $att = [math]::Max(1, [int]$Run.run_attempt)
+    $jk = "$($Run.id)/$att"
+    $iso = $Now.ToString('o')
+    $failedJobs = $null
+    if (Test-FlakyFresh $State.jobs[$jk] $Now $FlakyLogTtl) { $failedJobs = @($State.jobs[$jk].jobs) }
+    else {
+        $jobs = & $Io.Jobs "$($Run.id)" $att
+        if ($null -eq $jobs) { return [pscustomobject]@{ Names = @(); Bad = $true } }
+        $failedJobs = @(Select-FlakyTestJobs $jobs)
+        $State.jobs[$jk] = @{ at = $iso; jobs = @($failedJobs | ForEach-Object { @{ Id = $_.Id; Name = $_.Name; Step = $_.Step } }) }
+    }
+    $names = @(); $bad = $false
+    foreach ($j in $failedJobs) {
+        $lk = "$($Run.id)/$att/$($j.Id)"
+        if (Test-FlakyFresh $State.logs[$lk] $Now $FlakyLogTtl) { $names += @($State.logs[$lk].names); continue }
+        $log = & $Io.Log "$($j.Id)"
+        if ($null -eq $log) { $bad = $true; continue }
+        $n = @(Get-FlakyTestNames "$log")
+        $State.logs[$lk] = @{ at = $iso; names = @($n) }
+        $names += $n
+    }
+    return [pscustomobject]@{ Names = @($names); Bad = $bad }
+}
+
+# The PR a merge-queue branch belongs to (anchored; the branch is the PR author's), 'unknown' when it does not match.
+function Get-FlakyQueuePr([string] $Branch) {
+    if ("$Branch" -match '^gh-readonly-queue/[^/]+/pr-(\d{1,9})-[0-9a-fA-F]+$') { return "$([int]$Matches[1])" }
+    return 'unknown'
+}
+
+# The FLAKY REPEAT rows. $FlakeRows: the rows of Get-FlakeTestRows (source A); the 24 h listing in $State.listing gives
+# the queue ejections (B) and failed main pushes (C); an empty ledger is filled once from $Io.FailedRuns.
+# Returns { Rows; Notes }. Nothing here throws on a bad reader: the part is skipped with a note.
+function Get-FlakyRepeatRows($Io, $State, [datetime] $Now, $FlakeRows = @()) {
+    $notes = @()
+    $now = $Now.ToUniversalTime()
+    $hits = New-Object System.Collections.Generic.List[object]
+    if ($State.ContainsKey('hits')) { foreach ($h in @($State.hits)) { if ($h -and $h.test) { $hits.Add($h) } } }
+    $seen = @{}
+    foreach ($h in $hits) { $seen["$($h.test)|$($h.pr)|$($h.run)"] = $true }
+    $add = {
+        param($test, $pr, $run, $kind, $at)
+        $t = Format-FlakyName $test
+        $u = ConvertTo-FlakyUtc $at
+        if (-not $t -or -not $u) { return }
+        $k = "$t|$pr|$run"
+        if ($seen.ContainsKey($k)) { return }
+        $seen[$k] = $true
+        $hits.Add(@{ test = $t; pr = "$pr"; run = "$run"; kind = $kind; at = $u.ToString('o') })
+    }
+    $bad = @{ n = 0; reads = 0; more = $false; fill = $false }
+    $scan = {
+        param($runs, $limit = -1)
+        foreach ($r in @($runs | Where-Object { $_ -and $_.created_at -and (Test-FlakyDate $_.created_at) })) {
+            $ev = "$($r.event)"
+            # "cancelled" counts: a failed test job makes the cancel-on-* jobs cancel the run. Select-FlakyTestJobs keeps only
+            # failed test steps, so a run that was only cancelled gives no hit.
+            if ($ev -notin 'merge_group', 'push' -or "$($r.conclusion)" -notin 'failure', 'timed_out', 'cancelled') { continue }
+            if ($ev -eq 'push' -and "$($r.head_branch)" -ne 'main') { continue }
+            if ($limit -ge 0 -and -not (Test-FlakyFresh $State.jobs["$($r.id)/$([math]::Max(1, [int]$r.run_attempt))"] $now $FlakyLogTtl)) {
+                if ($bad.reads -ge $limit) { $bad.more = $true; continue }
+                $bad.reads++
+            }
+            $res = Get-FlakyRunNames $Io $State $now $r
+            if ($res.Bad) { $bad.n++; $bad.fill = $true }
+            $pr = if ($ev -eq 'push') { 'main' } else { Get-FlakyQueuePr "$($r.head_branch)" }
+            $kind = if ($ev -eq 'push') { 'main' } else { 'queue' }
+            foreach ($n in $res.Names) { & $add $n $pr $r.id $kind $r.created_at }
+        }
+    }
+    try {
+        # The 7-day fill runs until it has read every run (repeatFilledAt), however many hits the 24 h listing added meanwhile.
+        # At most $FlakyBackfillReads runs are read per sweep; the jobs and logs are cached, so the next sweep goes on.
+        if (-not (Test-FlakyFresh @{ at = $State.repeatFilledAt } $now $FlakyRepeatWindow) -and $Io.ContainsKey('FailedRuns')) {
+            $res = & $Io.FailedRuns
+            if ($null -eq $res) { $notes += 'flaky repeat: the 7-day failed-run list could not be read, so older hits are missing.' }
+            else {
+                $bad.fill = $false; $bad.more = $false
+                & $scan @($res.Runs) $FlakyBackfillReads
+                if ($bad.more) { $notes += 'flaky repeat: the 7-day fill goes on in the next sweep.' }
+                elseif (-not $bad.fill) { $State.repeatFilledAt = $now.ToString('o') }
+                if ($res.Capped) { $notes += 'flaky repeat: listing capped' }
+            }
+        }
+        if ($State.listing -and $State.listing.runs) { & $scan @($State.listing.runs) }
+        foreach ($row in @($FlakeRows)) {
+            if (-not $row -or "$($row.test)" -eq '(test not found in log)') { continue }
+            $pr = if ("$($row.event)" -eq 'push') { 'main' } elseif ($row.pr) { "$($row.pr)" } else { 'unknown' }
+            & $add $row.test $pr $row.runId 're-run' $row.at
+        }
+    } catch { $notes += "flaky repeat: the check failed ($($_.Exception.Message))." }
+    if ($bad.n -gt 0) { $notes += "flaky repeat: the jobs or log of $($bad.n) failed run(s) could not be read, so those give no hit." }
+    $State.hits = @($hits | Where-Object { $u = ConvertTo-FlakyUtc $_.at; $u -and (($now - $u) -le $FlakyRepeatWindow) })
+
+    $rows = @()
+    foreach ($g in ($State.hits | Group-Object { "$($_.test)" })) {
+        # One count per PR (or main); every hit with no PR number counts once together (a fork PR's runs carry none). Its newest hit stands for it.
+        $per = @{}
+        foreach ($h in $g.Group) {
+            $key = "$($h.pr)"
+            $u = ConvertTo-FlakyUtc $h.at
+            if (-not $per.ContainsKey($key) -or $u -gt $per[$key].u) { $per[$key] = @{ u = $u; h = $h } }
+        }
+        if ($per.Count -lt $FlakyRepeatMinPrs) { continue }
+        $ord = @($per.Values | Sort-Object { $_.u })
+        $parts = @($ord | ForEach-Object {
+                $h = $_.h
+                if ("$($h.pr)" -eq 'main') { "main (run $($h.run))" }
+                elseif ("$($h.pr)" -eq 'unknown') { "PR unknown ($($h.kind), run $($h.run))" }
+                else { "PR #$($h.pr) ($($h.kind), run $($h.run))" } })
+        $newest = $ord[-1].u
+        $test = "$($g.Name)"
+        $seg = Get-FlakySearchName $test
+        $ik = $seg.ToLowerInvariant()
+        $found = $null
+        if (Test-FlakyFresh $State.issues[$ik] $now $FlakyIssueTtl) { $found = @($State.issues[$ik].found) }
+        else {
+            $found = & $Io.Issues $seg
+            if ($null -ne $found) { $found = @($found | Where-Object { $_ }); $State.issues[$ik] = @{ at = $now.ToString('o'); found = @($found) } }
+        }
+        $issue = $null; $searchFailed = $false
+        if ($null -ne $found) { $issue = Select-FlakyIssue $found $seg $newest } else { $searchFailed = $true }
+        $filed = if ($searchFailed) { 'issue search failed' } elseif (-not $issue) { 'UNFILED' } elseif ($issue.State -eq 'open') { "filed #$($issue.Number)" } elseif ($issue.Since) { "filed #$($issue.Number) (closed since)" } else { "filed #$($issue.Number) (closed: flaked again)" }
+        $rows += [pscustomobject][ordered]@{
+            test = $test; hits = $per.Count; detail = @($parts)
+            issue = $(if ($issue) { $issue.Number } else { $null }); issueState = $(if ($issue) { $issue.State } else { $null })
+            flagged = [bool](-not $searchFailed -and (-not $issue -or ($issue.State -ne 'open' -and -not $issue.Since)))
+            text = "FLAKY REPEAT $test  $($per.Count) hits in 7 days: $($parts -join ', ')  $filed"; at = $newest
+        }
+    }
+    $rows = @($rows | Sort-Object at -Descending)
+    return [pscustomobject]@{ Rows = $rows; Notes = $notes }
 }
