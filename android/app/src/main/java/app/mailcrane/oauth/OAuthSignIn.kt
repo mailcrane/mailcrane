@@ -252,7 +252,13 @@ object OAuthSignIn {
      * review): the core refuses it and keeps the sign-in open, so the real redirect that follows
      * must still find its screen waiting.
      */
-    fun answersSignIn(uri: Uri?): Boolean = uri != null && uri.isHierarchical && answersInQuery(uri.encodedQuery)
+    fun answersSignIn(uri: Uri?): Boolean {
+        if (uri == null || !uri.isHierarchical) return false
+        // The core trims spaces and C0 controls from both ends of the whole URL first (#2542 review): with no
+        // fragment, the end of the URL is the end of the query.
+        val query = uri.encodedQuery ?: return false
+        return answersInQuery(if (uri.encodedFragment == null) query.trimEnd { it <= ' ' } else query)
+    }
 
     /**
      * Whether [rawQuery] carries an `error` or a non-empty first `code`, read as the core's `redirect_query` reads

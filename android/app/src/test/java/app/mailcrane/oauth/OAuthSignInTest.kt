@@ -67,6 +67,11 @@ class OAuthSignInTest {
         assertFalse(answers("code=\t&state=b"))
         assertFalse(answers("code=\n\r&state=b"))
         assertFalse(answers("code=%E2%82&state=b"))
+        // The core trims spaces and C0 controls from the end of the URL, which is the query's end with no fragment.
+        assertFalse(answers("state=b&code= "))
+        assertFalse(answers("state=b&code=\u0001"))
+        assertTrue(answers("state=b&code=x\u0001"))
+        assertTrue(answers("state=b&code= #f"))
         // Only the first code counts, as in the core.
         assertFalse(answers("code=&code=x&state=b"))
         // An escaped tab is a tab the core keeps; an escape that isn't one is kept as it is.
