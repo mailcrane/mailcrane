@@ -17,7 +17,7 @@ function Check([bool] $Ok, [string] $What) {
 
 # The fake gh: a .cmd that runs a PowerShell script. FAKE_GH_MODE: ok | hang-dispatch | hang-list | no-new |
 # fail-dispatch. A dispatch writes a flag file; the run list shows run 111, and 222 too once the flag exists.
-$ghCmd = Join-Path $dir 'fake-gh.cmd'
+$ghCmd = Join-Path $dir 'gh.cmd'
 $fakeLines = @(
     '@echo %* >> "%FAKE_GH_LOG%"',
     '@if "%1 %2"=="pr view" goto prview',
@@ -45,14 +45,24 @@ $fakeLines = @(
 )
 [IO.File]::WriteAllText($ghCmd, ($fakeLines -join "`r`n") + "`r`n", (New-Object Text.ASCIIEncoding))
 $env:FAKE_GH_LOG = Join-Path $dir 'gh.log'
-$env:RECORD_GOLDENS_GH = $ghCmd
+# The script runs the first gh on PATH; the child inherits this PATH, so the fake comes first.
+$oldPath = $env:PATH
+$env:PATH = "$dir;$env:PATH"
+
+# One argument for a Windows command line, quoted so the child sees exactly $Arg (backslashes before a quote
+# doubled, quotes escaped), so a test can hand the script a branch with quotes and backslashes in it.
+function ConvertTo-WinArg([string] $Arg) {
+    if ($Arg -and $Arg -notmatch '[\s"]') { return $Arg }
+    $escaped = [regex]::Replace($Arg, '(\\*)"', { param($m) $m.Groups[1].Value * 2 + '\"' })
+    return '"' + [regex]::Replace($escaped, '(\\+)$', { param($m) $m.Groups[1].Value * 2 }) + '"'
+}
 
 function Invoke-Script([string] $Mode, [string[]] $Extra) {
     $env:FAKE_GH_MODE = $Mode
     Remove-Item -LiteralPath $env:FAKE_GH_LOG, "$($env:FAKE_GH_LOG).dispatched" -ErrorAction SilentlyContinue
     $psi = New-Object Diagnostics.ProcessStartInfo
     $psi.FileName = 'powershell.exe'
-    $psi.Arguments = "-NoProfile -ExecutionPolicy Bypass -File `"$script`" -PollSeconds 1 $($Extra -join ' ')"
+    $psi.Arguments = "-NoProfile -ExecutionPolicy Bypass -File `"$script`" -PollSeconds 1 $(@($Extra | ForEach-Object { ConvertTo-WinArg $_ }) -join ' ')"
     $psi.UseShellExecute = $false
     $psi.RedirectStandardOutput = $true
     $psi.RedirectStandardError = $true
@@ -84,6 +94,14 @@ try {
     Check ($r.Code -eq 1 -and $r.Err -match 'give -Pr') "no -Pr or -Branch: exit 1 with a message (got $($r.Code): $($r.Err))"
     $r = Invoke-Script 'ok' @('-Branch', 'main')
     Check ($r.Code -eq 1 -and $r.Err -match 'main') "main: refused (got $($r.Code): $($r.Err))"
+    # #2590 review: a branch that would end its quoted argument and add gh flags is refused before any gh call.
+    foreach ($bad in @('x\" --ref main --repo someone/else', 'x" --repo someone/else', '--repo=a/b', 'refs/heads/main', 'a b')) {
+        $r = Invoke-Script 'ok' @('-Branch', $bad)
+        $log = if (Test-Path -LiteralPath $env:FAKE_GH_LOG) { Get-Content -Raw -LiteralPath $env:FAKE_GH_LOG } else { '' }
+        Check ($r.Code -eq 1 -and $r.Err -match 'not a plain branch name' -and $log -notmatch 'workflow run') "branch $bad : refused, nothing dispatched (got $($r.Code): $($r.Err); log: $log)"
+    }
+    $r = Invoke-Script 'ok' @('-Branch', 'feat/x_1.2-y')
+    Check ($r.Code -eq 0) "a branch with '/', '_', '.' and '-' is accepted (got $($r.Code): $($r.Err))"
 
     $r = Invoke-Script 'fail-dispatch' @('-Branch', 'feat-x')
     Check ($r.Code -eq 1 -and $r.Err -match 'dispatching the workflow failed' -and $r.Err -match 'HTTP 422') "a failing dispatch: exit 1 with gh's error (got $($r.Code): $($r.Err))"
@@ -106,7 +124,8 @@ try {
     if (-not $returned) { try { $null = & taskkill.exe /PID $chain.Id /T /F 2>&1 } catch { } }
     Check (-not $returned) 'the plain chain with a hanging gh does not return within 2.5 s (the failure the script prevents)'
 } finally {
-    Remove-Item Env:FAKE_GH_LOG, Env:FAKE_GH_MODE, Env:RECORD_GOLDENS_GH -ErrorAction SilentlyContinue
+    $env:PATH = $oldPath
+    Remove-Item Env:FAKE_GH_LOG, Env:FAKE_GH_MODE -ErrorAction SilentlyContinue
     Remove-Item -Recurse -Force $dir -ErrorAction SilentlyContinue
 }
 if ($failed -gt 0) { Write-Host "$failed check(s) failed"; exit 1 }

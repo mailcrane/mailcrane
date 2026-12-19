@@ -30,9 +30,11 @@ The longest to wait for the new run to show up in the run list. Default 120.
 .PARAMETER PollSeconds
 Seconds between run-list polls. Default 5.
 
-The repo is always mailcrane/mailcrane, and the gh executable is gh unless $env:RECORD_GOLDENS_GH names
-another (a test swaps it). Neither is a parameter (#2590): the seats run this script with no prompt, so its
-arguments must not choose the program it starts or the repo it dispatches on.
+The repo is always mailcrane/mailcrane, and gh is the first gh program on PATH, resolved to its full path (a
+test puts a fake one first on PATH). Neither is a parameter or read from anywhere else (#2590): the seats run
+this script with no prompt, so nothing they pass may choose the program it starts or the repo it dispatches on.
+For the same reason the branch must be a plain ref name (letters, digits, '.', '_', '/', '-', not starting with
+'-'), so it can't carry quotes or more gh arguments, and neither main nor a refs/ name is accepted.
 
 .EXAMPLE
 scripts/fleet/record-goldens.ps1 -Pr 2001
@@ -45,7 +47,6 @@ param(
     [int] $PollSeconds = 5
 )
 $ErrorActionPreference = 'Stop'
-$Gh = if ($env:RECORD_GOLDENS_GH) { $env:RECORD_GOLDENS_GH } else { 'gh' }
 $Repo = 'mailcrane/mailcrane'
 $Workflow = 'record-goldens.yml'
 
@@ -54,6 +55,12 @@ function Stop-Script([int] $Code, [string] $Message) {
     [Console]::Error.WriteLine("record-goldens: $Message")
     exit $Code
 }
+
+# A bare 'gh' given to ProcessStartInfo goes to CreateProcess, which looks in the current directory before PATH:
+# a gh.exe committed at a worktree root would run. Get-Command searches PATH only (#2590 review).
+$Gh = @(Get-Command gh -CommandType Application -ErrorAction SilentlyContinue)[0]
+if (-not $Gh) { Stop-Script 1 'gh is not on PATH.' }
+$Gh = $Gh.Source
 
 # One gh call with a timeout. Returns @{ Code; Out; Err; TimedOut }. A call that runs over is killed with its
 # child processes (taskkill /T), so nothing keeps running behind a failed run.
@@ -98,6 +105,11 @@ if ($Pr -and -not $Branch) {
     if (-not $Branch) { Stop-Script 1 "PR #$Pr has no head branch." }
 }
 if ($Branch -eq 'main') { Stop-Script 1 'record-goldens.yml refuses to run on main.' }
+# Every argument is quoted by hand below, so a branch is only ever a plain ref name (#2590 review): no quote,
+# backslash, space or leading '-' that could end the argument or add another --ref or --repo.
+if ($Branch -cnotmatch '^[A-Za-z0-9._/][A-Za-z0-9._/-]*$' -or $Branch -match '^refs/') {
+    Stop-Script 1 "'$Branch' is not a plain branch name (letters, digits, '.', '_', '/', '-'; no leading '-', no refs/)."
+}
 
 $before = @(Get-RunIds $Branch | ForEach-Object { "$($_.databaseId)" })
 $null = Invoke-GhOrStop @('workflow', 'run', $Workflow, '--repo', $Repo, '--ref', $Branch) 'dispatching the workflow' 'It may still have started: look at the run list before dispatching again.'
