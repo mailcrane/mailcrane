@@ -417,23 +417,30 @@ pub(crate) fn format_own_entry(a: &Address) -> String {
     })
 }
 
+/// The address part shows each hidden character as U+FFFD
+/// ([`mailcrane_mime::address_chars`], #2563): it can't be cleaned, which
+/// would send to another mailbox, nor dropped, which would lose a recipient
+/// without a trace, so the entry parses back as a
+/// [`mailcrane_mime::AddressProblem::ControlCharacter`] problem chip the
+/// user can see, delete or retype, and is never sent.
 fn entry(a: &Address, line: fn(&str) -> String) -> String {
+    let email = mailcrane_mime::address_chars(&a.email);
     let name = a
         .name
         .as_deref()
         .map(|n| line(n).trim().to_owned())
         .filter(|n| !n.is_empty());
     match name {
-        None => a.email.clone(),
+        None => email,
         Some(n)
             if n.chars()
                 .all(|c| c.is_alphanumeric() || " .-'_".contains(c)) =>
         {
-            format!("{n} <{}>", a.email)
+            format!("{n} <{email}>")
         }
         Some(n) => {
             let escaped = n.replace('\\', "\\\\").replace('"', "\\\"");
-            format!("\"{escaped}\" <{}>", a.email)
+            format!("\"{escaped}\" <{email}>")
         }
     }
 }
