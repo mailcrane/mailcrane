@@ -114,7 +114,13 @@ pub async fn check_jmap_account(
     password: &Secret,
     options: &JmapSetupOptions,
 ) -> Result<CheckedJmap, AddAccountError> {
-    check_with(config, password, options, mailcrane_jmap::session::session_url).await
+    check_with(
+        config,
+        password,
+        options,
+        mailcrane_jmap::session::session_url,
+    )
+    .await
 }
 
 /// As [`check_jmap_account`], for an account's saved session URL: one

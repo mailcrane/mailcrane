@@ -1734,15 +1734,15 @@ async fn a_stored_session_url_takes_a_new_password(server: &FakeJmap, stored: &s
         timeout: HANG_GUARD,
         extra_root_certs: vec![server.root_cert_der().to_vec()],
     };
-    update_password(
+    let updated = update_password(
         &store,
         &secrets,
         account,
         &Secret::from_string("new-s3cret".into()),
         &options,
     )
-    .await
-    .unwrap_or_else(|e| panic!("{stored}: {e:?}"));
+    .await;
+    assert!(updated.is_ok(), "{stored}: {updated:?}");
 }
 
 #[tokio::test]
