@@ -4,8 +4,8 @@
 #![cfg(test)]
 
 use mailcrane_jmap::{
-    discover, download_blob, email_changes, get_emails, query_mailbox, Auth, ClientConfig,
-    JmapError, Session,
+    discover, download_blob, email_changes, get_emails, query_mailbox, query_mailbox_from, Auth,
+    ClientConfig, JmapError, Session, Start,
 };
 use mailcrane_testkit::{FakeEmail, FakeJmap};
 use std::time::Duration;
@@ -45,6 +45,44 @@ async fn setup() -> (FakeJmap, ClientConfig, Auth, Session) {
         .await
         .expect("session");
     (server, cfg, auth, session)
+}
+
+/// #2548: a page can start right after an email (RFC 8620 §5.5 `anchor`,
+/// `anchorOffset` 1), and one not in the mailbox is `anchorNotFound`.
+#[tokio::test]
+async fn a_mailbox_pages_on_from_an_anchor() {
+    let (_server, cfg, auth, session) = setup().await;
+    let after_m2 = query_mailbox_from(&session, &auth, &cfg, "mb-inbox", Start::After("m2"), 1)
+        .await
+        .expect("query");
+    assert_eq!(after_m2.ids, ["m3"]);
+    assert_eq!(after_m2.position, 1);
+    let after_m1 = query_mailbox_from(&session, &auth, &cfg, "mb-inbox", Start::After("m1"), 5)
+        .await
+        .expect("query");
+    assert!(after_m1.ids.is_empty());
+    assert_eq!(
+        query_mailbox_from(&session, &auth, &cfg, "mb-inbox", Start::After("s1"), 5)
+            .await
+            .map(|p| p.ids),
+        Err(JmapError::Method("anchorNotFound".into()))
+    );
+    // m3's own second is included: 2026-11-22T08:00:00Z.
+    let from_m3 = query_mailbox_from(
+        &session,
+        &auth,
+        &cfg,
+        "mb-inbox",
+        Start::AtOrBefore(1795334400),
+        5,
+    )
+    .await
+    .expect("query");
+    assert_eq!(from_m3.ids, ["m3", "m1"]);
+    assert_eq!(
+        (from_m3.position, from_m3.total, from_m3.limit),
+        (0, Some(2), 5)
+    );
 }
 
 #[tokio::test]

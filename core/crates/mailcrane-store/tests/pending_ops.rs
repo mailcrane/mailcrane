@@ -1612,6 +1612,7 @@ fn migration_0039_gives_each_colour_its_copys_session() -> R {
         db.execute_batch(
             "DROP TRIGGER drafts_upload_leftover;
              DROP TABLE jmap_search_rows;
+             DROP TABLE jmap_paging;
              DROP TABLE draft_upload_leftovers;
              ALTER TABLE drafts DROP COLUMN upload_folder_id;
              ALTER TABLE drafts DROP COLUMN upload_uidvalidity;
