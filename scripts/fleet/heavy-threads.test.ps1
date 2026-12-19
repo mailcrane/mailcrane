@@ -11,6 +11,7 @@ check fails.
 $ErrorActionPreference = 'Stop'
 $here = Split-Path -Parent $MyInvocation.MyCommand.Path
 $heavy = Join-Path $here 'heavy.ps1'
+. (Join-Path $here 'heavy-test-free.ps1')
 $failed = $false
 $saved = @{}
 $names = 'CARGO_BUILD_JOBS', 'DEV_SYNC_SEAT', 'MAILCRANE_HEAVY_MUTEX', 'MAILCRANE_HEAVY_LOCK_FILE', 'MAILCRANE_HEAVY_WATCH_SECONDS',
@@ -65,7 +66,7 @@ function Read-Log { if (Test-Path $log) { @(Get-Content $log | ForEach-Object { 
 function Invoke-Case([string] $FreeMB, [hashtable] $EnvVars, [string[]] $Command) {
     Remove-Item -Force $log -ErrorAction SilentlyContinue
     Remove-Item Env:\CARGO_BUILD_JOBS, Env:\MAILCRANE_HEAVY_MAX_WAIT_SECONDS, Env:\GRADLE_OPTS, Env:\JAVA_OPTS -ErrorAction SilentlyContinue
-    $FreeMB | Set-Content $freeFile
+    Set-FreeMB $freeFile $FreeMB
     foreach ($k in $EnvVars.Keys) { Set-Item "Env:\$k" $EnvVars[$k] }
     $started = Get-Date
     $ErrorActionPreference = 'Continue'
@@ -143,13 +144,13 @@ try {
 
     # 4. Memory frees up during the wait: the job starts at once (within a poll or two), not after the budget.
     Remove-Item -Force $log -ErrorAction SilentlyContinue
-    '1800' | Set-Content $freeFile
+    Set-FreeMB $freeFile 1800
     $env:MAILCRANE_HEAVY_MAX_WAIT_SECONDS = '60'
     $p = Start-Process powershell.exe -PassThru -WindowStyle Hidden -ArgumentList @('-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', "`"$heavy`"", "`"$fakeCargo`"", 'check')
     $null = $p.Handle
     Start-Sleep -Seconds 3
     $early = @(Read-Log).Count
-    '8000' | Set-Content $freeFile
+    Set-FreeMB $freeFile 8000
     $freed = Get-Date
     $null = $p.WaitForExit(30000)
     $after = ((Get-Date) - $freed).TotalSeconds

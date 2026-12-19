@@ -42,7 +42,41 @@ function Format-Runs($Runs, [string] $Log) {
     if ($Log -and (Test-Path $Log)) { $lines += '     step log:'; $lines += @(Get-Content $Log | ForEach-Object { "       $_" }) }
     return ($lines -join "`n")
 }
-function Set-Free([int] $MB) { "$MB" | Set-Content $freeFile }
+# An atomic swap, so a heavy.ps1 reading the file at that moment never fails the write (#2576).
+. (Join-Path $here 'heavy-test-free.ps1')
+function Set-Free([int] $MB) { Set-FreeMB $freeFile $MB }
+
+# #2576: rewriting the free file while heavy.ps1's Get-FreeMB reads it never fails the write, and the reader sees a
+# written value every time (never 0, never an error). The reader is a second runspace running Get-FreeMB as
+# heavy.ps1 defines it (taken from the script's own text, so a change there is what is tested).
+$ast = [Management.Automation.Language.Parser]::ParseFile($heavy, [ref]$null, [ref]$null)
+$getFree = $ast.Find({ param($n) $n -is [Management.Automation.Language.FunctionDefinitionAst] -and $n.Name -eq 'Get-FreeMB' }, $true)
+Check ([bool]$getFree) 'heavy.ps1 defines Get-FreeMB'
+if ($getFree) {
+    Set-Free 4000
+    $state = [hashtable]::Synchronized(@{ Stop = $false; Reads = 0; Bad = @() })
+    $rs = [runspacefactory]::CreateRunspace(); $rs.Open()
+    $ps = [powershell]::Create(); $ps.Runspace = $rs
+    $null = $ps.AddScript({
+        param($State, [string] $Def)
+        . ([scriptblock]::Create($Def))
+        while (-not $State.Stop) {
+            $v = Get-FreeMB
+            $State.Reads++; Start-Sleep -Milliseconds 1
+            if ($v -ne 4000 -and $v -ne 7000) { $State.Bad += "$v" }
+        }
+    }).AddArgument($state).AddArgument($getFree.Extent.Text)
+    $async = $ps.BeginInvoke()
+    $writeErrors = @()
+    for ($i = 0; $i -lt 200; $i++) {
+        try { Set-Free $(if ($i % 2) { 4000 } else { 7000 }) } catch { $writeErrors += $_.Exception.Message }
+    }
+    $state.Stop = $true
+    $null = $ps.EndInvoke($async)
+    $ps.Dispose(); $rs.Dispose()
+    Check ($writeErrors.Count -eq 0) '200 rewrites of the free file while Get-FreeMB reads it: no write throws' ($writeErrors | Select-Object -First 3 | Out-String)
+    Check ($state.Bad.Count -eq 0 -and $state.Reads -gt 0) "every read in the meantime was a written value ($($state.Reads) reads; bad: $((@($state.Bad) | Select-Object -First 5) -join ','))"
+}
 
 # A step that logs its start and end (name, log and length come from T_NAME, T_LOG, T_MS), and fake cargos
 # (named cargo.bat, so heavy.ps1 sees a cargo job) that run it.
