@@ -239,6 +239,14 @@ if ($info.isDraft) { Exit-Refused 'it is a draft.' }
 # ci-ok into main, the site's build into website.
 $ciName = if ($website) { 'build' } else { 'ci-ok' }
 $ciOk = @($info.statusCheckRollup | Where-Object { $_.name -eq $ciName })
+# A rollup ci-ok counts only from ci.yml (#2531): a pull_request run of another workflow with a job named ci-ok must not
+# pass. One that isn't is dropped (then "missing"); a failed run lookup refuses (exit 1), never passes. The site's
+# build is left as it is.
+if (-not $website -and $ciOk.Count -gt 0) {
+    $fromCi = Select-CiWorkflowRuns $Repo $ciOk
+    if ($null -eq $fromCi) { Exit-Error "$ciName's workflow runs couldn't be read." }
+    $ciOk = @($fromCi)
+}
 # A run started by `gh workflow run ci.yml --ref <branch>` (rule 76) is a check run on the commit but not in the
 # PR's rollup (#2441). Only when the rollup has no ci-ok at all is the head's ci-ok check runs read: a rollup ci-ok
 # decides alone, so a red or cancelled pull_request run is never overridden by a newer dispatched one (a dispatched

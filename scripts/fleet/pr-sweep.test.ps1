@@ -1197,6 +1197,7 @@ Set-Content -LiteralPath (Join-Path $liveDir "fail-$($sha.failed)") -Value 'x'
 $fakeGh = Join-Path $liveDir 'gh.ps1'
 Set-Content -LiteralPath $fakeGh -Encoding utf8 -Value @'
 if ($args[0] -eq 'api' -and $args[1] -eq 'graphql') { Get-Content -Raw -LiteralPath (Join-Path $env:FAKE_DIR 'graphql.json'); exit 0 }
+if ($args[0] -eq 'api' -and "$($args[1])" -match '/actions/runs/\d+$') { '.github/workflows/ci.yml'; exit 0 }
 if ($args[0] -eq 'api' -and "$($args[1])" -match '/commits/([0-9a-f]{40})/statuses') {
     Add-Content -LiteralPath (Join-Path $env:FAKE_DIR 'status-calls.txt') -Value $Matches[1]
     if (Test-Path (Join-Path $env:FAKE_DIR "fail-$($Matches[1])")) { exit 1 }
@@ -2170,6 +2171,20 @@ Check ($stM.repeatFilledAt -and $stM.jobs.Count -eq 50) 'FLAKY REPEAT: the next 
 $rpU = Get-RpRows (New-RpFix @((New-FlRun 200 'cancelled' 'merge_group' ('b' * 40) '2026-12-12T08:00:00Z' 1 'x/y'), (New-FlRun 250 'cancelled' 'merge_group' ('b' * 40) '2026-12-12T09:00:00Z' 1 'x/z')) @() $rpJobs $rpLogs)
 Check (@($rpU.Rows).Count -eq 0) 'FLAKY REPEAT: hits with no PR number are one count'
 
+# #2531: a rollup ci-ok counts only from ci.yml, as merge.ps1 reads it; a failed lookup is not green.
+$wfPaths = @{ '920' = '.github/workflows/evil.yml'; '921' = '.github/workflows/ci.yml' }
+$wfOf = { param($runs) Select-CiWorkflowRuns 'o/n' $runs $script:wfCache }
+$script:wfCache = @{}
+function Wf-Ci([string] $Id) { @(@{ name = 'ci-ok'; status = 'COMPLETED'; conclusion = 'SUCCESS'; startedAt = '2026-11-28T19:00:00Z'; completedAt = '2026-11-28T19:10:00Z'; detailsUrl = "https://github.com/o/n/actions/runs/$Id/job/1"; workflowName = '' }) }
+function Invoke-Gh([string[]] $Arguments) { if ("$($Arguments -join ' ')" -match 'actions/runs/(\d+)') { return $wfPaths[$Matches[1]] }; return $null }
+$evilRows = Get-SweepRows (Big-Data @((New-Pr 2610 -Checks (Wf-Ci '920')))) $now { param($pr) $false } { param($pr) $false } $null $null $null $wfOf
+Check ($evilRows[0].CI -ne 'green') "a rollup ci-ok from another workflow is not green (got '$($evilRows[0].CI)')"
+$okRows = Get-SweepRows (Big-Data @((New-Pr 2611 -Checks (Wf-Ci '921')))) $now { param($pr) $false } { param($pr) $false } $null $null $null $wfOf
+Check ($okRows[0].CI -eq 'green') "a rollup ci-ok from ci.yml is green (got '$($okRows[0].CI)')"
+$wfPaths = @{}
+$script:wfCache = @{}
+$noRows = Get-SweepRows (Big-Data @((New-Pr 2612 -Checks (Wf-Ci '921')))) $now { param($pr) $false } { param($pr) $false } $null $null $null $wfOf
+Check ($noRows[0].CI -ne 'green') "a failed run lookup is not green (got '$($noRows[0].CI)')"
 if ($failed -gt 0) { exit 1 }
 Write-Host 'ok'
 exit 0

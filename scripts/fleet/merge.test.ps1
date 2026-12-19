@@ -26,7 +26,13 @@ if ($args[0] -eq 'pr' -and $args[1] -eq 'comment') {
 if ($args[0] -eq 'pr' -and $args[1] -eq 'view') { $env:FAKE_PR; exit 0 }
 if ($args[0] -eq 'api' -and $args[1] -eq 'user') { 'fleet-account'; exit 0 }
 if ($args[0] -eq 'issue' -and $args[1] -eq 'list' -and $all -match 'release-window') { if ($env:FAKE_WINDOW -eq 'fail') { exit 1 }; if ($env:FAKE_WINDOW -eq 'noisy') { "A new release of gh is available`n0"; exit 0 }; if ($env:FAKE_WINDOW) { $env:FAKE_WINDOW } else { '0' }; exit 0 }
-if ($args[0] -eq 'api' -and $args[1] -match '^repos/.+/actions/runs/4242$') { if ($env:FAKE_RUN_PATH) { $env:FAKE_RUN_PATH } else { '.github/workflows/ci.yml' }; exit 0 }
+if ($args[0] -eq 'api' -and $args[1] -match '^repos/.+/actions/runs/(\d+)$') {
+    # FAKE_RUN_PATH answers every run; FAKE_RUN_PATH_<id> one run; FAKE_RUN_FAIL makes the lookup fail (#2531).
+    if ($env:FAKE_RUN_FAIL) { exit 1 }
+    $one = [Environment]::GetEnvironmentVariable("FAKE_RUN_PATH_$($Matches[1])")
+    if ($env:FAKE_RUN_PATH) { $env:FAKE_RUN_PATH } elseif ($one) { $one } else { '.github/workflows/ci.yml' }
+    exit 0
+}
 if ($args[0] -eq 'api' -and $args[1] -match '^repos/.+/actions/runs/4242/jobs') { $env:FAKE_JOBS; exit 0 }
 if ($args[0] -eq 'api' -and $args[1] -eq '--paginate' -and $args[2] -match '^repos/.+/commits/.+/check-runs\?check_name=') {
     Add-Content -LiteralPath (Join-Path $env:FAKE_DIR 'checkruns.txt') -Value $args[2]
@@ -74,7 +80,10 @@ function New-Pr {
         labels = @($Labels | ForEach-Object { @{ name = $_ } })
         author = @{ login = $Author }
         files = @($Files | ForEach-Object { @{ path = $_ } })
-        statusCheckRollup = @(@{ name = 'linux'; conclusion = 'SUCCESS' }) + $(if ($CiRuns) { $CiRuns } else { @(
+        statusCheckRollup = @(@{ name = 'linux'; conclusion = 'SUCCESS' }) + $(if ($CiRuns) {
+                # A rollup ci-ok counts only from ci.yml (#2531): one without a run url gets the default run's.
+                @($CiRuns | ForEach-Object { if ($_.name -eq 'ci-ok' -and -not $_.detailsUrl) { $_ + @{ detailsUrl = 'https://github.com/mailcrane/mailcrane/actions/runs/4242/job/1' } } else { $_ } })
+            } else { @(
                     @{ name = $Checks; conclusion = $Ci; detailsUrl = 'https://github.com/mailcrane/mailcrane/actions/runs/4242/job/1' },
                     @{ name = $Checks; conclusion = 'SUCCESS' }) }) + $Others
         mergeable = $Mergeable; body = $Body; changedFiles = $(if ($ChangedFiles -ge 0) { $ChangedFiles } else { @($Files).Count })
@@ -394,6 +403,20 @@ try {
     $env:FAKE_RUN_PATH = '.github/workflows/other.yml'
     Test-Merge 'dispatched green ci-ok from another workflow' (New-Pr -CiRuns $noCi) 2 'ci-ok on the head is missing'
     $env:FAKE_RUN_PATH = ''
+    # #2531: the rollup's own ci-ok must be ci.yml's too.
+    $evilUrl = 'https://github.com/mailcrane/mailcrane/actions/runs/5000/job/1'
+    $evilGreen = @{ name = 'ci-ok'; status = 'COMPLETED'; conclusion = 'SUCCESS'; startedAt = '2026-12-18T05:10:00Z'; completedAt = '2026-12-18T05:20:00Z'; detailsUrl = $evilUrl }
+    $ciRed = @{ name = 'ci-ok'; status = 'COMPLETED'; conclusion = 'FAILURE'; startedAt = '2026-12-18T04:00:00Z'; completedAt = '2026-12-18T04:10:00Z'; detailsUrl = 'https://github.com/mailcrane/mailcrane/actions/runs/4242/job/1' }
+    $env:FAKE_CHECKRUNS = ''
+    [Environment]::SetEnvironmentVariable('FAKE_RUN_PATH_5000', '.github/workflows/evil.yml')
+    Test-Merge 'rollup ci-ok from another workflow only' (New-Pr -CiRuns @($evilGreen)) 2 'ci-ok on the head is missing'
+    Test-Merge 'rollup: ci.yml red, newer green from another workflow' (New-Pr -CiRuns @($ciRed, $evilGreen)) 2 'ci-ok on the head is failure, not success'
+    Test-Merge 'rollup ci-ok from ci.yml passes' (New-Pr) 0 'passes every check \(dry run' -Extra @('-DryRun')
+    Test-Merge 'rollup ci-ok from a third-party status' (New-Pr -CiRuns @(@{ name = 'ci-ok'; conclusion = 'SUCCESS'; detailsUrl = 'https://ci.example.com/b/1' })) 2 'ci-ok on the head is missing'
+    $env:FAKE_RUN_FAIL = '1'
+    Test-Merge 'rollup ci-ok whose run lookup fails' (New-Pr) 1 "ci-ok's workflow runs couldn't be read"
+    $env:FAKE_RUN_FAIL = ''
+    [Environment]::SetEnvironmentVariable('FAKE_RUN_PATH_5000', $null)
     # A rollup ci-ok already green: no read at all, even when the read would fail.
     $env:FAKE_CHECKRUNS_FAIL = '1'
     Test-Merge 'rollup green: no check-runs read' (New-Pr) 0 'passes every check \(dry run' -Extra @('-DryRun')
