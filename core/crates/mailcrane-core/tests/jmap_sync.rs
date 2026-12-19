@@ -1687,22 +1687,32 @@ async fn an_undo_while_the_change_is_being_sent_is_too_late() {
 }
 
 #[tokio::test]
-async fn a_stored_session_url_with_userinfo_still_takes_a_new_password() {
+async fn a_stored_session_url_with_userinfo_or_a_query_still_takes_a_new_password() {
     // #2560 self-review: setup now refuses a session URL with a user name or
     // password, but one stored before that (restored from an old backup, say)
     // must not stop the account from taking a new password.
-    use mailcrane_core::account::setup::SetupOptions;
-    use mailcrane_core::account::stored::update_password;
-    use mailcrane_core::secrets::Secret;
-    use mailcrane_testkit::MemorySecretStore;
     let server = FakeJmap::builder()
         .user("alice@example.org", "new-s3cret")
         .start()
         .await
         .expect("server");
+    // #2570 review: nor one stored with a query or a fragment, which setup
+    // now refuses too.
+    for stored in [
+        server.base_url().replacen("https://", "https://old:pw@", 1),
+        format!("{}?access_token=old#frag", server.base_url()),
+    ] {
+        assert_ne!(stored, server.base_url());
+        a_stored_session_url_takes_a_new_password(&server, &stored).await;
+    }
+}
+
+async fn a_stored_session_url_takes_a_new_password(server: &FakeJmap, stored: &str) {
+    use mailcrane_core::account::setup::SetupOptions;
+    use mailcrane_core::account::stored::update_password;
+    use mailcrane_core::secrets::Secret;
+    use mailcrane_testkit::MemorySecretStore;
     let store = Store::open_in_memory().expect("store");
-    let stored = server.base_url().replacen("https://", "https://old:pw@", 1);
-    assert_ne!(stored, server.base_url(), "the URL carries userinfo");
     let account = store
         .insert_jmap_account(
             &NewAccount {
@@ -1716,7 +1726,7 @@ async fn a_stored_session_url_with_userinfo_still_takes_a_new_password() {
                 smtp_security: Security::Tls,
                 username: "alice@example.org".into(),
             },
-            &stored,
+            stored,
         )
         .expect("account");
     let secrets = MemorySecretStore::new();
@@ -1732,7 +1742,7 @@ async fn a_stored_session_url_with_userinfo_still_takes_a_new_password() {
         &options,
     )
     .await
-    .expect("updated");
+    .unwrap_or_else(|e| panic!("{stored}: {e:?}"));
 }
 
 #[tokio::test]
