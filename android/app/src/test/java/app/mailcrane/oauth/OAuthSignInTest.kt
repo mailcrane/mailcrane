@@ -58,6 +58,28 @@ class OAuthSignInTest {
         assertFalse(OAuthSignIn.answersSignIn(null))
     }
 
+    // #2542: the code is read as the core reads it. One the core reads as empty (bytes that aren't UTF-8, only a
+    // raw tab or newline) leaves the screen waiting, as the core keeps the sign-in open for the real redirect.
+    @Test
+    fun aCodeTheCoreReadsAsEmptyDoesNotAnswerTheSignIn() {
+        fun answers(query: String) = OAuthSignIn.answersSignIn(Uri.parse("app.mailcrane:/oauth2redirect?$query"))
+        assertFalse(answers("code=%FF&state=b"))
+        assertFalse(answers("code=\t&state=b"))
+        assertFalse(answers("code=\n\r&state=b"))
+        assertFalse(answers("code=%E2%82&state=b"))
+        // Only the first code counts, as in the core.
+        assertFalse(answers("code=&code=x&state=b"))
+        // An escaped tab is a tab the core keeps; an escape that isn't one is kept as it is.
+        assertTrue(answers("code=%09&state=b"))
+        assertTrue(answers("code=%zz&state=b"))
+        assertTrue(answers("code=a%E2%82%ACb&state=b"))
+        assertTrue(answers("code=\tx&state=b"))
+        // Names are decoded too.
+        assertTrue(answers("co%64e=x&state=b"))
+        assertTrue(answers("%65rror=access_denied&state=b"))
+        assertTrue(answers("err\tor&state=b"))
+    }
+
     @Test
     fun theRedirectUriIsAPrivateUseScheme() {
         // RFC 8252 §7.1: reverse domain of the app, single slash.

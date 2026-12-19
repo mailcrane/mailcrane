@@ -252,8 +252,94 @@ object OAuthSignIn {
      * review): the core refuses it and keeps the sign-in open, so the real redirect that follows
      * must still find its screen waiting.
      */
-    fun answersSignIn(uri: Uri?): Boolean =
-        uri != null &&
-            uri.isHierarchical &&
-            (!uri.getQueryParameter("code").isNullOrEmpty() || uri.getQueryParameter("error") != null)
+    fun answersSignIn(uri: Uri?): Boolean = uri != null && uri.isHierarchical && answersInQuery(uri.encodedQuery)
+
+    /**
+     * Whether [rawQuery] carries an `error` or a non-empty first `code`, read as the core's `redirect_query` reads
+     * it (#2542), not as [Uri.getQueryParameter] does: that keeps a tab or newline and turns bytes that aren't
+     * UTF-8 into U+FFFD, so a code the core reads as empty looked non-empty here, and the screen got `Failed` for a
+     * sign-in the core kept open. Names are decoded too: `%65rror` is an `error` to the core.
+     */
+    @VisibleForTesting
+    internal fun answersInQuery(rawQuery: String?): Boolean {
+        var codeSeen = false
+        var hasCode = false
+        for (pair in rawQuery.orEmpty().split('&')) {
+            if (pair.isEmpty()) continue
+            val key = pair.substringBefore('=')
+            val value = if ('=' in pair) pair.substringAfter('=') else ""
+            if (formDecodes(key, "error")) return true
+            if (!codeSeen && formDecodes(key, "code")) {
+                codeSeen = true
+                hasCode = formDecodedLength(value) > 0
+            }
+        }
+        return hasCode
+    }
+
+    /** Whether [raw] form-decodes to exactly [name]. */
+    private fun formDecodes(
+        raw: String,
+        name: String,
+    ): Boolean {
+        val bytes = formDecode(raw) ?: return false
+        return bytes.contentEquals(name.toByteArray(Charsets.UTF_8)).also { bytes.fill(0) }
+    }
+
+    /** How many bytes [raw] form-decodes to: 0 when they aren't UTF-8, as the core makes the value empty then. */
+    private fun formDecodedLength(raw: String): Int {
+        val bytes = formDecode(raw) ?: return 0
+        return bytes.size.also { bytes.fill(0) }
+    }
+
+    /**
+     * The core's `form_decode`: tabs and newlines dropped first (so one inside an escape doesn't split it), `+` a
+     * space, `%XX` a byte, an escape that isn't one kept as it is; null when the bytes aren't UTF-8.
+     */
+    private fun formDecode(raw: String): ByteArray? {
+        val input = raw.toByteArray(Charsets.UTF_8).filter { it != TAB && it != LF && it != CR }
+        val out = java.io.ByteArrayOutputStream(input.size)
+        var i = 0
+        while (i < input.size) {
+            val b = input[i]
+            val hi = input.getOrNull(i + 1)?.let(::hexValue)
+            val lo = input.getOrNull(i + 2)?.let(::hexValue)
+            when {
+                b == PLUS -> out.write(' '.code)
+                b == PERCENT && hi != null && lo != null -> {
+                    out.write(hi shl 4 or lo)
+                    i += 2
+                }
+                else -> out.write(b.toInt())
+            }
+            i++
+        }
+        val bytes = out.toByteArray()
+        val utf8 =
+            try {
+                Charsets.UTF_8
+                    .newDecoder()
+                    .onMalformedInput(java.nio.charset.CodingErrorAction.REPORT)
+                    .onUnmappableCharacter(java.nio.charset.CodingErrorAction.REPORT)
+                    .decode(java.nio.ByteBuffer.wrap(bytes))
+                true
+            } catch (_: java.nio.charset.CharacterCodingException) {
+                false
+            }
+        return if (utf8) bytes else null.also { bytes.fill(0) }
+    }
+
+    private fun hexValue(b: Byte): Int? =
+        when (val c = b.toInt().toChar()) {
+            in '0'..'9' -> c - '0'
+            in 'a'..'f' -> c - 'a' + 10
+            in 'A'..'F' -> c - 'A' + 10
+            else -> null
+        }
+
+    private const val TAB = '\t'.code.toByte()
+    private const val LF = '\n'.code.toByte()
+    private const val CR = '\r'.code.toByte()
+    private const val PLUS = '+'.code.toByte()
+    private const val PERCENT = '%'.code.toByte()
 }
