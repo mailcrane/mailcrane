@@ -1007,7 +1007,8 @@ jobs:
   # merge queue's pace; the tests alone took 11. So clippy has its own job and the tests run in
   # three shards, each one nextest hash partition of the workspace tests (MAILCRANE_TEST_PARTITION,
   # read by xtask's test step; the two fixture lib runs take the same partition in every shard
-  # (#2543), the doctests run in the last shard only), so every test still runs exactly once. Two shards left the last one (with the extras)
+  # (#2543), the doctests run in the last shard only), so every test still runs exactly once.
+  # Two shards left the last one (with the extras)
   # at 20 to 25 minutes against 13 to 15 for the first, the longest job of every run (#2360); a
   # third pays its own setup, cache restore and test build (about 4 minutes) but ends near the
   # next-longest job. A fourth would gain about 2 minutes for 4 more runner minutes. Each job
