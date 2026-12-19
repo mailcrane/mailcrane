@@ -1630,8 +1630,8 @@ mod tests {
     #[test]
     fn a_stored_jmap_url_loses_its_user_name_and_password() -> R {
         // #2560: setup stored the session URL as typed, password and all.
-        // Only the userinfo goes; an @ in the path, an IMAP account and a
-        // clean URL are left as they were.
+        // Only the userinfo goes, the rest byte for byte; an @ in the path,
+        // an IMAP account and a clean URL are left as they were.
         let mut conn = Connection::open_in_memory()?;
         run(&mut conn, before("-- Schema v72")?)?;
         let urls = [
@@ -1639,6 +1639,7 @@ mod tests {
             "https://alice@jmap.example.org:8443/jmap/session",
             "https://jmap.example.org/jmap/@me",
             "https://jmap.example.org/.well-known/jmap",
+            "https://u%3Ax:p@JMAP.example.org:443/a%20b/@c;d?x=1&y=@%2F#frag",
         ];
         for (i, url) in urls.iter().enumerate() {
             conn.execute(
@@ -1666,6 +1667,9 @@ mod tests {
                 Some("https://jmap.example.org:8443/jmap/session".to_owned()),
                 Some("https://jmap.example.org/jmap/@me".to_owned()),
                 Some("https://jmap.example.org/.well-known/jmap".to_owned()),
+                // Only the userinfo goes: case, port, escapes, query and
+                // fragment are kept byte for byte.
+                Some("https://JMAP.example.org:443/a%20b/@c;d?x=1&y=@%2F#frag".to_owned()),
                 None,
             ]
         );
