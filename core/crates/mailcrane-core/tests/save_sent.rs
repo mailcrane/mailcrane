@@ -781,12 +781,21 @@ Date: Tue, 1 Dec 2026 09:00:00 +0000\r\n\
 \r\n\
 The 9:12 is fine.\r\n";
 
+/// A message already in a dev-mail Inbox, as its fixtures put there.
+const INBOX_FIXTURE: &[u8] = b"From: bob@example.net\r\n\
+To: ann@example.org\r\n\
+Subject: Train times for the trip\r\n\
+Message-ID: <fixture-inbox@example.net>\r\n\
+Date: Mon, 30 Nov 2026 18:00:00 +0000\r\n\
+\r\n\
+Which train?\r\n";
+
 /// A fake built the way `dev-mail` builds its IMAP server: a `Mailbox`
 /// with all six folders, Sent already holding a message, a UIDVALIDITY set
 /// before it listens, a second user, and the five SPECIAL-USE marks.
 async fn like_dev_mail() -> FakeImap {
     let mailbox = mailcrane_testkit::Mailbox::new(&[
-        ("INBOX", Vec::new()),
+        ("INBOX", vec![INBOX_FIXTURE.to_vec()]),
         ("Sent", vec![SENT_FIXTURE.to_vec()]),
         ("Drafts", Vec::new()),
         ("Archive", Vec::new()),
@@ -816,14 +825,20 @@ async fn like_dev_mail() -> FakeImap {
         .expect("imap")
 }
 
-/// #2536: against a server set up like dev-mail, a sent message is
-/// appended to Sent beside the fixture already there, recorded as saved,
-/// and its row is in the app's Sent list.
+/// #2536: against a server set up like dev-mail, a sent message whose
+/// copy the server already delivered to the Inbox (the account mailed
+/// itself, as reported) is appended to Sent beside the fixture there,
+/// recorded as saved, and its row is in the app's Sent list. What starts
+/// this pass after a send is the app's (`OutboxSender`), not covered here.
 #[tokio::test]
 async fn a_copy_reaches_a_dev_mail_style_sent_that_already_holds_mail() {
     let s = setup(like_dev_mail().await).await;
     let id = send_one_message(&s).await;
     let header = header_of(&s, id);
+    // As reported, the account mailed itself: dev-mail delivers the same
+    // message (same Message-ID) to its Inbox before the copy is saved.
+    let delivered = s.smtp.sent().await[0].data.clone();
+    s.imap.mailbox().deliver("INBOX", delivered).await;
 
     assert_eq!(save(&s, &s.imap, NOW).await.saved, 1, "one copy saved");
 
