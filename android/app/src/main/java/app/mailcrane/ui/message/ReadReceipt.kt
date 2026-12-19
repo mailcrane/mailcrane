@@ -1,5 +1,6 @@
 package app.mailcrane.ui.message
 
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.ExperimentalLayoutApi
@@ -14,6 +15,11 @@ import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.saveable.rememberSaveable
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.testTag
@@ -146,8 +152,9 @@ class ReadReceiptViewModel
 
 /**
  * The read receipt card (#264, #2572): an icon and a title, what the sender asks, the address the receipt would go to
- * on one line (cut in the middle, so its start and its domain stay in view; TalkBack reads all of it), and Don't send
- * and Send receipt. Drawn in native UI outside the content, so a message can't imitate it; on the invitation card's
+ * on one line, and Don't send and Send receipt. A long address is cut in the middle, so its start and its domain stay
+ * in view; a tap shows all of it, as TalkBack always reads it, so a sender can't hide where a receipt goes in the
+ * part that's cut (#2572 self-review). Drawn in native UI outside the content, so a message can't imitate it; on the invitation card's
  * background, which the outlined button's border meets 3:1 on (#2043).
  */
 @OptIn(ExperimentalLayoutApi::class)
@@ -157,6 +164,8 @@ internal fun ReadReceiptBanner(
     answering: ReceiptAnswering,
 ) {
     val to = stringResource(R.string.receipt_to, ltrIsolate(request.sendTo))
+    var whole by rememberSaveable(request.sendTo) { mutableStateOf(false) }
+    var cut by remember(request.sendTo) { mutableStateOf(false) }
     Surface(
         color = inviteCardColor(MaterialTheme.colorScheme),
         contentColor = MaterialTheme.colorScheme.onSurface,
@@ -181,9 +190,21 @@ internal fun ReadReceiptBanner(
                 to,
                 style = MaterialTheme.typography.bodyMedium,
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
-                maxLines = 1,
+                maxLines = if (whole) Int.MAX_VALUE else 1,
                 overflow = TextOverflow.MiddleEllipsis,
-                modifier = Modifier.testTag(RECEIPT_TO).semantics { contentDescription = to },
+                onTextLayout = { if (!whole) cut = it.hasVisualOverflow },
+                modifier =
+                    Modifier
+                        .testTag(RECEIPT_TO)
+                        .then(
+                            if (cut && !whole) {
+                                Modifier.clickable(onClickLabel = stringResource(R.string.receipt_show_address)) {
+                                    whole = true
+                                }
+                            } else {
+                                Modifier
+                            },
+                        ).semantics { contentDescription = to },
             )
             FlowRow(
                 horizontalArrangement = Arrangement.spacedBy(8.dp, Alignment.End),

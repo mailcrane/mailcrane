@@ -25,6 +25,8 @@ import app.mailcrane.core.ReceiptRequest
 import app.mailcrane.ui.text.ltrIsolate
 import app.mailcrane.ui.theme.MailcraneTheme
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertTrue
 import org.junit.Rule
 import org.junit.Test
 import org.junit.runner.RunWith
@@ -131,6 +133,17 @@ class ReadReceiptBannerTest {
             .assertContentDescriptionEquals(to)
             .performSemanticsAction(SemanticsActions.GetTextLayoutResult) { it(lines) }
         assertEquals(1, lines.single().lineCount)
+        assertTrue(lines.single().hasVisualOverflow)
+
+        // A tap shows all of it (#2572 self-review): the part that was cut is in view.
+        compose.onNodeWithTag(RECEIPT_TO).performClick()
+        compose.waitForIdle()
+        lines.clear()
+        compose
+            .onNodeWithTag(RECEIPT_TO)
+            .performSemanticsAction(SemanticsActions.GetTextLayoutResult) { it(lines) }
+        assertTrue(lines.single().lineCount > 1)
+        assertFalse(lines.single().hasVisualOverflow)
     }
 
     @Test
