@@ -1,0 +1,107 @@
+//! Text another sender wrote, as Mailcrane may show or quote it
+//! ([`shown_chars`]) or use it as a signature ([`draft_chars`]) (#2506,
+//! #2539).
+
+/// `text` with every character that breaks a line (CR LF, a lone CR, NEL
+/// U+0085, VT, FF, and the line and paragraph separators U+2028 and
+/// U+2029) as a line feed, so the words either side stay apart (#2538
+/// review) and a quote's `> ` covers each shown line (#2550 review), and
+/// `tab` for a tab. Lazy, so a whole message body is never held as 4-byte
+/// chars (#2550 review).
+fn lines_of(text: &str, tab: char) -> impl Iterator<Item = char> + '_ {
+    let mut it = text.chars().peekable();
+    std::iter::from_fn(move || {
+        let c = it.next()?;
+        Some(match c {
+            '\t' => tab,
+            '\r' => {
+                // CR LF is one line break, not two.
+                it.next_if_eq(&'\n');
+                '\n'
+            }
+            '\u{0B}' | '\u{0C}' | '\u{85}' | '\u{2028}' | '\u{2029}' => '\n',
+            c => c,
+        })
+    })
+}
+
+/// `text` as the reader may show or share it, or a reply or forward quote
+/// it (#2539): a character that breaks a line is a line feed
+/// ([`lines_of`]); every other control character (ESC, BEL, NUL, the other
+/// C1 controls) is dropped, since one can recolour or hide text where it is
+/// shown or copied; so are bidi embeddings, overrides and isolates
+/// ([`crate::is_bidi_override`]), which can reverse a quoted line (#2550
+/// review). Tabs stay, and so do other invisible characters such as the
+/// bidi marks (LRM, RLM, ALM), which keep an RTL line in order. Run it
+/// after entities are decoded: `&#x1B;` and `&#13;` are only characters
+/// then. It only takes characters out (and a CR LF for a line feed), so
+/// the text never gets longer, and it streams: the body is copied once.
+#[must_use]
+pub fn shown_chars(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    out.extend(
+        lines_of(text, '\t').filter(|&c| {
+            (matches!(c, '\n' | '\t') || !c.is_control()) && !crate::is_bidi_override(c)
+        }),
+    );
+    out
+}
+
+/// `text` as an identity's signature in a draft (#2506): as
+/// [`shown_chars`], but a tab is a
+/// space, and invisible characters go too, apart from a joiner or selector
+/// the word around it needs ([`crate::joiner_in_word`]).
+#[must_use]
+pub fn draft_chars(text: &str) -> String {
+    // A signature is capped, so holding its chars for the look-around
+    // that [`crate::joiner_in_word`] needs is cheap.
+    let chars: Vec<char> = lines_of(text, ' ').collect();
+    chars
+        .iter()
+        .enumerate()
+        .filter(|&(i, &c)| {
+            (c == '\n' || !c.is_control())
+                && (!crate::is_invisible(c) || crate::joiner_in_word(&chars, i))
+        })
+        .map(|(_, &c)| c)
+        .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{draft_chars, shown_chars};
+
+    const RAW: &str = "Ann\u{1B}[31m\r\nBob\r\u{7}\tx\u{0C}y\u{85}z\u{200B}!";
+
+    #[test]
+    fn shown_text_drops_controls_but_line_breaks_and_tabs() {
+        assert_eq!(shown_chars(RAW), "Ann[31m\nBob\n\tx\ny\nz\u{200B}!");
+    }
+
+    #[test]
+    fn line_and_paragraph_separators_break_the_line() {
+        // #2550 review: otherwise the quote's `> ` covers only the first half.
+        assert_eq!(shown_chars("ok\u{2028}I agree\u{2029}x"), "ok\nI agree\nx");
+        assert_eq!(draft_chars("a\u{2028}b"), "a\nb");
+    }
+
+    #[test]
+    fn shown_text_drops_bidi_overrides_but_keeps_the_marks() {
+        // #2550 review: U+202E would reverse the quoted line; LRM, RLM and
+        // ALM keep an RTL line in order.
+        assert_eq!(
+            shown_chars("a\u{202A}b\u{202E}c\u{2066}d\u{2069}e\u{200E}f\u{200F}g\u{061C}h"),
+            "abcde\u{200E}f\u{200F}g\u{061C}h"
+        );
+    }
+
+    #[test]
+    fn a_draft_also_has_spaces_for_tabs_and_only_needed_joiners() {
+        assert_eq!(draft_chars(RAW), "Ann[31m\nBob\n x\ny\nz!");
+        // The joiner inside an emoji stays.
+        assert_eq!(
+            draft_chars("\u{1F469}\u{200D}\u{1F4BB}"),
+            "\u{1F469}\u{200D}\u{1F4BB}"
+        );
+    }
+}

@@ -255,3 +255,73 @@ fn replies_and_forwards_quote_the_folded_history_too() {
         forward.body_text
     );
 }
+
+/// An HTML message whose text spells control characters as entities.
+fn html_with_controls() -> ParsedMessage {
+    mailcrane_mime::parse_message(
+        b"From: Ana <ana@example.net>\r\nTo: me@example.org\r\nSubject: s\r\n\
+          MIME-Version: 1.0\r\nContent-Type: text/html; charset=utf-8\r\n\r\n\
+          <p>Ann&#x1B;[31m<br>Bob&#13;</p>\r\n",
+    )
+    .expect("parse")
+}
+
+/// No control character but a line feed in `body`.
+fn assert_no_controls(body: &str) {
+    assert!(
+        !body.chars().any(|c| c != '\n' && c.is_control()),
+        "{body:?}"
+    );
+}
+
+/// #2539: a reply quotes an HTML message's text without the control
+/// characters its entities spelled.
+#[test]
+fn a_reply_quotes_no_control_character_an_entity_spelled() {
+    let reply = draft(&html_with_controls(), ReplyKind::Reply);
+    assert_no_controls(&reply.body_text);
+    assert!(
+        reply.body_text.contains("> Ann[31m\n> Bob\n"),
+        "{:?}",
+        reply.body_text
+    );
+}
+
+/// #2539: so does a forward.
+#[test]
+fn a_forward_carries_no_control_character_an_entity_spelled() {
+    let forward = draft(&html_with_controls(), ReplyKind::Forward);
+    assert_no_controls(&forward.body_text);
+    assert!(
+        forward.body_text.ends_with("\nAnn[31m\nBob\n"),
+        "{:?}",
+        forward.body_text
+    );
+}
+
+/// #2539 self-review: a quote keeps the original's tabs and bidi marks.
+#[test]
+fn a_quote_keeps_tabs_and_bidi_marks() {
+    let mut o = original();
+    o.text_plain = Some("a\tb\n\u{5DE}\u{200F} 50$\n".into());
+    let reply = draft(&o, ReplyKind::Reply);
+    assert!(
+        reply.body_text.ends_with("> a\tb\n> \u{5DE}\u{200F} 50$\n"),
+        "{:?}",
+        reply.body_text
+    );
+}
+
+#[test]
+fn a_quote_has_no_bidi_override_or_line_separator() {
+    // #2550 review: U+202E would reverse the quoted line, and U+2028 would
+    // break it with no `> ` on the second half.
+    let mut o = original();
+    o.text_plain = Some("ok\u{2028}I agree\n\u{202E}gnp.exe\n".into());
+    let reply = draft(&o, ReplyKind::Reply);
+    assert!(
+        reply.body_text.ends_with("> ok\n> I agree\n> gnp.exe\n"),
+        "{:?}",
+        reply.body_text
+    );
+}
