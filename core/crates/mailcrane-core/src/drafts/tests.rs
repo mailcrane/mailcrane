@@ -632,8 +632,14 @@ fn a_draft_opened_from_the_server_keeps_its_priority() {
 /// does a protected copy's text.
 #[test]
 fn a_draft_opened_from_the_server_has_no_control_character() {
-    let plain =
-        fields_of(b"From: ann@example.org\r\nSubject: Later\r\n\r\nA\x1b[31m\x07\tB\r\nC\r\n");
+    let plain = fields_of(
+        b"From: ann@example.org\r\n\
+        Subject: =?utf-8?q?Hi=0D=0ABcc:_x@example.net=1B[31m=E2=80=AE?=\r\n\r\n\
+        A\x1b[31m\x07\tB\r\nC\r\n",
+    );
+    let bad = |c: char| c.is_control() || c == '\u{202E}';
+    assert!(!plain.subject.contains(bad), "{:?}", plain.subject);
+    assert!(plain.subject.starts_with("Hi"), "{:?}", plain.subject);
     assert_eq!(plain.body, "A[31m\tB\nC\n");
     let html = fields_of(
         b"From: ann@example.org\r\nSubject: Later\r\nContent-Type: text/html\r\n\r\n\
@@ -652,10 +658,14 @@ fn a_draft_opened_from_the_server_has_no_control_character() {
     assert_eq!(fields.body, "xy\nz");
     let entity = Content {
         kind: ContentKind::Entity,
-        bytes: Zeroizing::new(b"Content-Type: text/plain\r\n\r\nx\x07y\r\n".to_vec()),
+        bytes: Zeroizing::new(
+            b"Subject: =?utf-8?q?Hi=1B[31m?=\r\nContent-Type: text/plain\r\n\r\nx\x07y\r\n"
+                .to_vec(),
+        ),
     };
     apply_content(&mut fields, &entity);
     assert_eq!(fields.body, "xy\n");
+    assert_eq!(fields.subject, "Hi[31m");
 }
 
 /// #975, #989 review: this device's server copy carries the text and formatting but not the files
