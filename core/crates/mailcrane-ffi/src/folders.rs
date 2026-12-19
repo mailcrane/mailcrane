@@ -14,6 +14,9 @@ use mailcrane_core::folder_admin;
 use mailcrane_core::lookalike::{has_latin_lookalike, latin_skeleton};
 use mailcrane_mime::joiner::{VS15, VS16, ZWJ};
 
+/// A zero-width non-joiner, which a Persian word can need (#2540).
+const ZWNJ: char = '\u{200C}';
+
 mod role_names {
     //! `ROLE_NAMES`: every name the apps show a standard folder by, in every
     //! shipped language (the `folder_*` strings `roleName()` uses), read
@@ -38,7 +41,9 @@ use role_names::ROLE_NAMES;
 /// ([`mailcrane_mime::is_kept_variation_selector`]: Mongolian after a
 /// Mongolian letter, ideographic after a CJK ideograph), so a name typed
 /// with one ([`folder_admin::joiner_in_word`]) shows as typed (#1498
-/// review).
+/// review). So does a zero-width non-joiner inside a word of a non-Latin
+/// script, as in Persian `می<U+200C>خواهم` (#2540): the same rule
+/// ([`mailcrane_mime::joiner_in_word`]) as a typed name's.
 /// Cut to length as [`one_line`] cuts it.
 pub(crate) fn folder_name_line(name: &str) -> String {
     let chars: Vec<char> = name.chars().collect();
@@ -47,9 +52,7 @@ pub(crate) fn folder_name_line(name: &str) -> String {
         .enumerate()
         .filter(|&(i, &c)| {
             let hidden = mailcrane_mime::is_bidi_control(c) || mailcrane_mime::is_invisible(c);
-            !hidden
-                || mailcrane_mime::is_kept_joiner(&chars, i)
-                || mailcrane_mime::is_kept_variation_selector(&chars, i)
+            !hidden || mailcrane_mime::joiner_in_word(&chars, i)
         })
         .map(|(_, &c)| {
             if c.is_control() || c.is_whitespace() {
@@ -62,10 +65,10 @@ pub(crate) fn folder_name_line(name: &str) -> String {
     without_final_joiner(one_line(&visible))
 }
 
-/// `name` without a zero-width joiner at its end, where cutting to length
-/// can leave one with nothing to join.
+/// `name` without a zero-width joiner or non-joiner at its end, where
+/// cutting to length can leave one with nothing to join (#2540).
 fn without_final_joiner(mut name: String) -> String {
-    while name.ends_with(ZWJ) {
+    while name.ends_with([ZWJ, ZWNJ]) {
         name.pop();
     }
     name
@@ -309,7 +312,8 @@ impl Look {
 /// case is folded, since `В` looks like `B` but `в` doesn't look like `b`;
 /// case is folded; and a zero-width joiner or emoji variation selector
 /// [`folder_name_line`] kept is dropped, since `👨‍👩` can look like `👨👩`
-/// (#1411) and `❤︎` like `❤` (#1498); so is a Mongolian or ideographic
+/// (#1411) and `❤︎` like `❤` (#1498); so is a kept zero-width non-joiner,
+/// since `Кор<U+200C>зина` looks like `Корзина` (#2540); so is a Mongolian or ideographic
 /// variation selector it kept, since `葛<U+E0100>飾` can look like `葛飾`
 /// (#1498 review). Rows and role names
 /// go through this same function, so a translation's own case or blanks
@@ -339,7 +343,7 @@ fn is_variation_selector(c: char) -> bool {
 /// а) and `qaaf9` are spelled differently, `почта` and `ПОЧТА` aren't. A
 /// kept emoji variation selector counts (#1498): `❤️ x` isn't `❤ x`.
 fn spelling_key(shown: &str) -> String {
-    let unjoined: String = shown.chars().filter(|&c| c != ZWJ).collect();
+    let unjoined: String = shown.chars().filter(|&c| c != ZWJ && c != ZWNJ).collect();
     unjoined
         .split_whitespace()
         .collect::<Vec<_>>()
@@ -818,8 +822,8 @@ fn by_path(a: &Folder, b: &Folder, jmap: bool) -> Ordering {
         .then_with(|| a.details.remote_name.cmp(&b.details.remote_name))
 }
 
-/// [`by_path`]'s key: per segment, the folded name as shown, then that
-/// segment's server name.
+/// [`by_path`]'s key: per segment, the folded name as shown (without a
+/// kept zero-width non-joiner, #2540), then that segment's server name.
 ///
 /// With an ASCII delimiter the server name splits into as many segments as
 /// the shown name, since modified UTF-7 never encodes ASCII (RFC 3501
@@ -836,7 +840,10 @@ fn path_key(f: &Folder, jmap: bool) -> Vec<(String, String)> {
                 .as_deref()
                 .and_then(|r| r.get(i).copied())
                 .unwrap_or(s.as_ref());
-            (folder_name_line(s).to_lowercase(), exact.to_owned())
+            // A kept non-joiner draws nothing, so it doesn't sort
+            // (#2551 review); a kept ZWJ still does, as it did.
+            let folded: String = folder_name_line(s).chars().filter(|&c| c != ZWNJ).collect();
+            (folded.to_lowercase(), exact.to_owned())
         })
         .collect()
 }
@@ -2098,6 +2105,10 @@ mod tests {
         let long = "\u{1F469}\u{200D}".repeat(600);
         let want = format!("{}\u{1F469}", "\u{1F469}\u{200D}".repeat(498));
         assert_eq!(folder_name_line(&long), want);
+        // #2540: nor in a non-joiner a Persian word kept.
+        let long = "\u{0645}\u{200C}".repeat(600);
+        let want = format!("{}\u{0645}", "\u{0645}\u{200C}".repeat(498));
+        assert_eq!(folder_name_line(&long), want);
     }
 
     #[test]
@@ -2166,12 +2177,20 @@ mod tests {
             ("a\u{E0100}b", "ab"),
             ("a\u{180B}b", "ab"),
             ("a\u{FE00}b", "ab"),
+            // #2540: a non-joiner at an edge, next to an ASCII letter or
+            // beside a space only hides.
+            ("\u{200C}\u{0645}\u{06CC}", "\u{0645}\u{06CC}"),
+            ("\u{0645}\u{06CC}\u{200C}", "\u{0645}\u{06CC}"),
+            ("\u{0645}\u{200C}a", "\u{0645}a"),
+            ("\u{0645} \u{200C}\u{062E}", "\u{0645} \u{062E}"),
         ] {
             assert_eq!(folder_name_line(name), shown, "{name:?}");
         }
         // #1498 review: shown as typed ([`folder_admin::joiner_in_word`]),
-        // a variation selector the letter before it uses.
+        // a variation selector the letter before it uses; #2540: a non-joiner
+        // a Persian word needs.
         for name in [
+            "\u{0645}\u{06CC}\u{200C}\u{062E}\u{0648}\u{0627}\u{0647}\u{0645}",
             "\u{845B}\u{E0100}\u{98FE}",
             "\u{795E}\u{FE00}\u{793E}",
             "\u{182E}\u{1823}\u{1829}\u{182D}\u{180B}\u{1823}\u{182F}",
@@ -2323,6 +2342,55 @@ mod tests {
         let mut names = shown_names(&path, account);
         names.sort();
         assert_eq!(names, ["&2D3caCAN2D3caQ-", "\u{1F468}\u{1F469}"]);
+    }
+
+    #[test]
+    fn a_name_with_a_kept_non_joiner_is_told_apart_from_its_twin() {
+        // #2540 self-review: the kept U+200C draws nothing between these
+        // letters, so the row with it shows its raw name.
+        let (_dir, path, account, _) = setup_remote(&[
+            (
+                "\u{041A}\u{043E}\u{0440}\u{200C}\u{0437}\u{0438}\u{043D}\u{0430}",
+                "&BBoEPgRAIAwENwQ4BD0EMA-",
+                None,
+            ),
+            (
+                "\u{041A}\u{043E}\u{0440}\u{0437}\u{0438}\u{043D}\u{0430}",
+                "&BBoEPgRABDcEOAQ9BDA-",
+                None,
+            ),
+        ]);
+        let mut names = shown_names(&path, account);
+        names.sort();
+        assert_eq!(
+            names,
+            [
+                "&BBoEPgRAIAwENwQ4BD0EMA-",
+                "\u{041A}\u{043E}\u{0440}\u{0437}\u{0438}\u{043D}\u{0430}",
+            ]
+        );
+        // Nor can one pass for a role folder: Cyrillic а and ѕ with a
+        // non-joiner between them read as `Trash`.
+        let shown = folder_name_line("Tr\u{0430}\u{200C}\u{0455}h");
+        assert!(shown.contains('\u{200C}'), "{shown:?}");
+        assert_eq!(look_key(&shown), look_key("Trash"));
+    }
+
+    #[test]
+    fn a_kept_non_joiner_does_not_move_a_name_in_the_sort() {
+        // #2551 review: `می<U+200C>ا` sorts as `میا`, before `میب`; with the
+        // non-joiner (U+200C, after every Arabic letter) it would come last.
+        let (_dir, path, account, _) = setup_remote(&[
+            ("\u{0645}\u{06CC}\u{0628}", "&BkUGzAYo-", None),
+            ("\u{0645}\u{06CC}\u{200C}\u{0627}", "&BkUGzCAMBic-", None),
+        ]);
+        assert_eq!(
+            shown_names(&path, account),
+            [
+                "\u{0645}\u{06CC}\u{200C}\u{0627}",
+                "\u{0645}\u{06CC}\u{0628}"
+            ]
+        );
     }
 
     fn row(id: i64, name: &str) -> FolderSummary {
