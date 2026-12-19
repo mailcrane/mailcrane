@@ -2484,6 +2484,37 @@ async fn an_old_email_moved_into_a_folder_with_no_paged_row_skips_nothing() {
     );
 }
 
+/// #2535 self-review: an old email imported (an `Email/changes` created id)
+/// into a folder with no paged row, older than a row the folder holds, is
+/// listed like one moved in: counted, it would skip w2.
+#[tokio::test]
+async fn an_old_email_imported_into_a_folder_with_no_paged_row_skips_nothing() {
+    let (s, inbox, work) = two_folders(vec![
+        email("o1", "mb-inbox", "2026-11-05T08:00:00Z", true),
+        email("m1", "mb-inbox", "2026-11-25T08:00:00Z", true),
+        email("w1", "mb-work", "2026-11-21T08:00:00Z", true),
+        email("w2", "mb-work", "2026-11-22T08:00:00Z", true),
+        email("w3", "mb-work", "2026-11-23T08:00:00Z", true),
+    ])
+    .await;
+    let mut j = newest_only(&s).await;
+    j.sync_folder(inbox).await.expect("inbox sync");
+    j.sync_folder(work).await.expect("work sync");
+    s.server.move_email("w3", "mb-work", "mb-inbox");
+    j.sync_folder(work).await.expect("w3 leaves");
+    s.server.move_email("o1", "mb-inbox", "mb-work");
+    j.sync_folder(work).await.expect("o1 comes");
+    s.server
+        .deliver(email("i1", "mb-work", "2026-11-04T08:00:00Z", true));
+    j.sync_folder(work).await.expect("i1 comes");
+    assert_eq!(s.store.count_jmap_search_rows(work).expect("count"), 2);
+    load_to_the_end(&mut j, work).await;
+    assert_eq!(
+        subjects(&s.store, work),
+        ["Subject i1", "Subject o1", "Subject w1", "Subject w2"]
+    );
+}
+
 /// #2535 self-review: an email moved in with the floor's own date may sort
 /// on either side of the floor. It counts as paged: either way the two take
 /// the first two places, and load-older loads every email. Listed as a

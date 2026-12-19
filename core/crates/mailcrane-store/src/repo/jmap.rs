@@ -720,6 +720,16 @@ impl Store {
         )?)
     }
 
+    /// The newest `internal_date` (`receivedAt`) of any of `folder`'s
+    /// rows, listed or not; `None` for an empty folder (#2535 self-review).
+    pub fn jmap_newest_date(&self, folder: FolderId) -> Result<Option<i64>, StoreError> {
+        Ok(self.conn.query_row(
+            "SELECT MAX(internal_date) FROM messages WHERE folder_id = ?1",
+            [folder.0],
+            |r| r.get(0),
+        )?)
+    }
+
     /// How many of `folder`'s rows a server search stored and no sync or
     /// load of older mail has stored since (#1572 review).
     pub fn count_jmap_search_rows(&self, folder: FolderId) -> Result<u64, StoreError> {

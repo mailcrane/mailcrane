@@ -2496,7 +2496,11 @@ impl<'a> JmapSyncer<'a> {
     /// email never loaded (#2535). So is a row of a folder with no paged row,
     /// unless the email is new (`created`, from `Email/changes`): new mail
     /// sorts at the top, where the paging starts, so it counts as paged; an
-    /// old email moved in doesn't. A paging that reaches a listed row takes
+    /// old email moved in doesn't. Such a folder's rows are all listed, so
+    /// they lie below where its paging reached: a created email older than
+    /// one of them (an old email imported) does too, and is listed. One
+    /// imported newer than all of them can't be told from new mail without a
+    /// stored paging position, and counts as paged. A paging that reaches a listed row takes
     /// it off ([`Self::reached`], `store_into_with`). A tie with the floor
     /// isn't listed: the server may sort it above the floor, where no paging
     /// reaches it, and its mark would hold load-older on one position for
@@ -2554,7 +2558,15 @@ impl<'a> JmapSyncer<'a> {
                 };
                 let unpaged = match floor {
                     Some(f) => e.received_at < f,
-                    None => !created,
+                    // New mail at the top. Not an old email imported (also `created`)
+                    // that sorts below a row the folder holds, all of them listed.
+                    None => {
+                        !created
+                            || self
+                                .store
+                                .jmap_newest_date(folder)?
+                                .is_some_and(|newest| e.received_at < newest)
+                    }
                 };
                 if !unpaged {
                     // Counted as paged, it may be the folder's new floor.
