@@ -2419,7 +2419,10 @@ fn two_orphan_hides(
         "UPDATE local_colour_hidden SET orphaned_at = ?1 WHERE orphaned_at IS NOT NULL",
         [orphaned],
     )?;
-    assert_eq!(orphans, 2, "the inbox's and the archive's hides are orphaned");
+    assert_eq!(
+        orphans, 2,
+        "the inbox's and the archive's hides are orphaned"
+    );
     db.execute(
         "UPDATE folders SET synced_at = ?1 WHERE account_id = ?2",
         [stamped, f.account.0],
@@ -2481,8 +2484,7 @@ fn the_changes_stamp_ages_the_others_hides_not_a_waiting_folders() -> R {
 fn a_hide_younger_than_the_stamp_is_kept() -> R {
     let (_dir, f, _projects, db) = two_orphan_hides(ORPHANED, ORPHANED - 100)?;
     f.store.folder_synced_at(f.inbox, ORPHANED - 50)?;
-    f.store
-        .account_synced_at(f.account, ORPHANED - 10, &[])?;
+    f.store.account_synced_at(f.account, ORPHANED - 10, &[])?;
     assert_eq!(orphan_hides(&db, f.inbox)?, 1);
     assert_eq!(orphan_hides(&db, f.archive)?, 1);
     Ok(())
@@ -2501,7 +2503,11 @@ fn another_folders_newer_stamp_leaves_a_hide_older_than_its_own_stamp() -> R {
     )?;
     f.store.folder_synced_at(projects, ORPHANED + 200)?;
     assert_eq!(orphan_hides(&db, f.inbox)?, 1, "its own stamp is older");
-    assert_eq!(orphan_hides(&db, f.archive)?, 1, "the inbox hasn't synced since");
+    assert_eq!(
+        orphan_hides(&db, f.archive)?,
+        1,
+        "the inbox hasn't synced since"
+    );
     f.store.folder_synced_at(f.inbox, ORPHANED + 300)?;
     assert_eq!(orphan_hides(&db, f.inbox)?, 0);
     assert_eq!(orphan_hides(&db, f.archive)?, 0);
@@ -2522,7 +2528,11 @@ fn a_catch_up_stamp_waits_for_a_waiting_folder_stamped_before_the_hides() -> R {
     )?;
     f.store
         .folder_synced_at_except(f.inbox, ORPHANED + 200, &[f.archive])?;
-    assert_eq!(orphan_hides(&db, f.inbox)?, 1, "the archive may bring its copy");
+    assert_eq!(
+        orphan_hides(&db, f.inbox)?,
+        1,
+        "the archive may bring its copy"
+    );
     assert_eq!(orphan_hides(&db, f.archive)?, 1, "still waiting");
     f.store
         .folder_synced_at_except(f.archive, ORPHANED + 300, &[])?;
