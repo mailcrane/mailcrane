@@ -15,7 +15,8 @@ Every case that doesn't set MAILCRANE_HEAVY_SCCACHE_PROBE_SECONDS gets 90 s (#25
 is a cold cmd.exe running `find` and `for /f`, which on a machine short of memory (3-4 GB free) can take
 longer than heavy.ps1's real 15 s, so a healthy fake server reads as dead and the job runs uncached. The cases about
 the default or the wait budget (7c, 7c2; a restart costs 3 * probe + 10 s of it) set 15 themselves, the
-hang cases set 1 or 2, and the bad values (0, abc) still reach heavy.ps1 as given.
+hang cases set 1 or 2, and the bad values (0, abc) still reach heavy.ps1 as given. Those four cases still
+probe under the real 15 s, so on a very slow machine they are the ones that can still fail.
 #>
 $ErrorActionPreference = 'Stop'
 $here = Split-Path -Parent $MyInvocation.MyCommand.Path
