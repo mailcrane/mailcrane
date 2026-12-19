@@ -10,7 +10,7 @@
 //! shown, not "name <address>", because a padded name would push the address
 //! out of a one-line row.
 
-use crate::messages::display_line;
+use crate::messages::{address_line, display_line};
 use mailcrane_core::phishing;
 
 /// `name` as shown on one line, or `""` when it claims another organisation
@@ -18,7 +18,7 @@ use mailcrane_core::phishing;
 /// a blank name.
 pub(crate) fn shown_sender_name(name: &str, addr: &str) -> String {
     let shown = display_line(name);
-    let addr = display_line(addr);
+    let addr = address_line(addr);
     // The raw name for what bidi controls make it look like (an RLO-reversed
     // address), and the shown one for what is left once they are gone: a
     // name padded with thousands of them would hide its address from the
@@ -37,7 +37,7 @@ pub(crate) fn sender_label(name: Option<&str>, addr: Option<&str>) -> String {
     let addr = addr.unwrap_or_default();
     let name = shown_sender_name(name.unwrap_or_default(), addr);
     if name.trim().is_empty() {
-        display_line(addr)
+        address_line(addr)
     } else {
         name
     }

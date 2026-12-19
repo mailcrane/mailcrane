@@ -668,6 +668,58 @@ fn a_draft_opened_from_the_server_has_no_control_character() {
     assert_eq!(fields.subject, "Hi[31m");
 }
 
+/// #2563: a recipient of a draft from the server (its outer headers, or a
+/// protected copy's own) whose address hides a character opens as a
+/// problem chip with U+FFFD in its place, never as a clean look-alike.
+#[test]
+fn a_draft_recipient_with_a_hidden_character_opens_as_a_problem_chip() {
+    let problem = |entry: &str| {
+        mailcrane_mime::split_address_list(entry, true).entries[0]
+            .result
+            .clone()
+            .err()
+    };
+    let mut fields = fields_of(
+        "From: ann@example.org\r\n\
+        To: \"x\u{202e}gro.elpmaxe@evil\"@example.net\r\n\
+        Cc: Bob <b\u{200b}ob@example.org>\r\n\
+        Subject: x\r\n\r\nbody\r\n"
+            .as_bytes(),
+    );
+    assert_eq!(fields.to.len(), 1);
+    assert_eq!(fields.cc, ["Bob <b\u{FFFD}ob@example.org>"]);
+    for entry in fields.to.iter().chain(&fields.cc) {
+        assert!(entry.contains('\u{FFFD}'), "{entry:?}");
+        assert!(!entry.contains(['\u{202e}', '\u{200b}']), "{entry:?}");
+        assert_eq!(
+            problem(entry),
+            Some(mailcrane_mime::AddressProblem::ControlCharacter),
+            "{entry:?}"
+        );
+    }
+
+    use zeroize::Zeroizing;
+    let entity = Content {
+        kind: ContentKind::Entity,
+        bytes: Zeroizing::new(
+            "To: ann@exam\u{2028}ple.org\r\nCc: c\u{200f}c@example.org\r\n\
+            Content-Type: text/plain\r\n\r\nx\r\n"
+                .as_bytes()
+                .to_vec(),
+        ),
+    };
+    apply_content(&mut fields, &entity);
+    assert_eq!(fields.to, ["ann@exam\u{FFFD}ple.org"]);
+    assert_eq!(fields.cc, ["c\u{FFFD}c@example.org"]);
+    for entry in fields.to.iter().chain(&fields.cc) {
+        assert_eq!(
+            problem(entry),
+            Some(mailcrane_mime::AddressProblem::ControlCharacter),
+            "{entry:?}"
+        );
+    }
+}
+
 /// #2557 review: a draft is the user's own text, so its bidi marks and
 /// isolates stay as they were saved (a mixed RTL/LTR Subject keeps its
 /// order, and the next save uploads the same text); only an override goes

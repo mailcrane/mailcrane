@@ -1954,6 +1954,99 @@ async fn a_look_alike_sender_wakes_as_its_real_address() {
     );
 }
 
+/// #2561 self-review: a sender's address that comes back from snooze shows
+/// a hidden character as U+FFFD, both when the look-alike check names the
+/// address and when the address was all the message had; the app's line
+/// cleaning would otherwise drop it and show a clean look-alike.
+#[tokio::test]
+async fn a_woken_senders_address_shows_its_hidden_characters() {
+    let message = |from: &str, subject: &str| {
+        format!(
+            "From: {from}\r\nTo: alice@example.org\r\nSubject: {subject}\r\n\
+             Message-ID: <{subject}@x>\r\n\r\nHello\r\n"
+        )
+        .into_bytes()
+    };
+    let imap = FakeImap::builder()
+        .user(USER, PASSWORD)
+        .folder(
+            "INBOX",
+            vec![
+                message(
+                    "\"ceo@company.example.com\" <ceo@compa\u{1b}ny.example.com>",
+                    "Named",
+                ),
+                message("ceo@compa\u{200b}ny.example.com", "Bare"),
+                raw("Lunch", "lunch@example.net"),
+            ],
+        )
+        .start()
+        .await
+        .expect("imap");
+    let store = Store::open_in_memory().expect("store");
+    let account = setup(&imap, &store).await;
+    let inbox = folder(&store, account, "INBOX");
+    snooze(&store, &visible(&store, inbox), WAKE, &Quiet).expect("snooze");
+    assert_eq!(run_sync(&imap, &store, account, NOW).await.snoozed, 3);
+    sync_all(&imap, &store, account).await;
+
+    let woken = wake_due(&store, WAKE, &Quiet).expect("wake");
+    let mut senders: Vec<(&str, &str)> = woken
+        .iter()
+        .map(|w| (w.subject.as_str(), w.from.as_str()))
+        .collect();
+    senders.sort_unstable();
+    assert_eq!(
+        senders,
+        [
+            ("Bare", "ceo@compa\u{FFFD}ny.example.com"),
+            ("Lunch", "Bob"),
+            ("Named", "ceo@compa\u{FFFD}ny.example.com")
+        ]
+    );
+}
+
+/// #2561 self-review: a snooze kept before the store kept the address for
+/// a look-alike name still holds the name; the wake names the address from
+/// the message's row, with its bidi mark shown as U+FFFD, not stripped to
+/// the clean `x@attacker.example`.
+#[tokio::test]
+async fn an_older_look_alike_snooze_shows_its_addresss_bidi_mark() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let path = dir.path().join("m.db");
+    let look_alike = b"From: \"security@yourbank.example\" <x@attacker.example>\r\n\
+        To: alice@example.org\r\nSubject: Verify\r\nMessage-ID: <verify@x>\r\n\r\nHello\r\n"
+        .to_vec();
+    let imap = FakeImap::builder()
+        .user(USER, PASSWORD)
+        .folder("INBOX", vec![look_alike])
+        .start()
+        .await
+        .expect("imap");
+    let store = Store::open(&path).expect("store");
+    let account = setup(&imap, &store).await;
+    let inbox = folder(&store, account, "INBOX");
+    snooze(&store, &visible(&store, inbox), WAKE, &Quiet).expect("snooze");
+    assert_eq!(run_sync(&imap, &store, account, NOW).await.snoozed, 1);
+    sync_all(&imap, &store, account).await;
+    // What an older build kept: the name. The row's address holds a
+    // left-to-right mark.
+    let conn = rusqlite::Connection::open(&path).expect("open");
+    conn.execute_batch(
+        "UPDATE snoozes SET sender = 'security@yourbank.example';
+         UPDATE messages SET from_addr = 'x@atta\u{200e}cker.example'
+             WHERE from_addr = 'x@attacker.example';",
+    )
+    .expect("older snooze");
+    drop(conn);
+
+    let woken = wake_due(&store, WAKE, &Quiet).expect("wake");
+    assert_eq!(
+        woken.iter().map(|w| w.from.as_str()).collect::<Vec<_>>(),
+        ["x@atta\u{FFFD}cker.example"]
+    );
+}
+
 /// #1417 review: the sync of the first folder a wake landed in fails with
 /// an error that may pass but isn't a dropped connection (the server
 /// refuses the header fetch): the syncs after it aren't tried either. On

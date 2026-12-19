@@ -158,6 +158,22 @@ pub(crate) fn display_line(text: &str) -> String {
     line
 }
 
+/// An address as the app shows it (#2561): each character no address can
+/// hold ([`mailcrane_mime::hidden_in_address`]: a control, tab and line
+/// breaks included, a line or paragraph separator, a bidi control or an
+/// invisible one) is a visible U+FFFD, not dropped as [`display_line`]
+/// drops it from a name, so `ceo@compa<ESC>ny.example.com` never shows as
+/// the clean `ceo@company.example.com`. Nothing else changes. Then at most
+/// [`MAX_TEXT_CHARS`] chars: the replacement keeps one char for one, so
+/// cutting first reads only what is shown.
+pub(crate) fn address_line(text: &str) -> String {
+    let end = text
+        .char_indices()
+        .nth(MAX_TEXT_CHARS)
+        .map_or(text.len(), |(i, _)| i);
+    mailcrane_mime::address_chars(text.get(..end).unwrap_or(text))
+}
+
 /// Whether [`display_bare`] drops `c`: a control character (C0 and C1),
 /// the line and paragraph separators U+2028 and U+2029, and anything
 /// [`mailcrane_mime::is_invisible`], every default-ignorable code point
@@ -275,7 +291,7 @@ impl From<MessageHeader> for MessageSummary {
                 d.from_name.as_deref().unwrap_or_default(),
                 d.from_addr.as_deref().unwrap_or_default(),
             ),
-            from_addr: display_line(d.from_addr.as_deref().unwrap_or_default()),
+            from_addr: address_line(d.from_addr.as_deref().unwrap_or_default()),
             subject: display_line(&d.subject),
             snippet: display_line(&d.snippet),
             date: d.date,
@@ -665,7 +681,7 @@ impl From<phishing::SenderCheck> for SenderCheck {
                 // claimed address; the real one is the sender's From address,
                 // which may carry them in a quoted local part (#1696).
                 claimed: display_line(&w.claimed),
-                actual: display_line(&w.actual),
+                actual: address_line(&w.actual),
             }),
         }
     }
@@ -867,7 +883,7 @@ fn paragraph_direction_css() -> &'static str {
 fn address(a: mailcrane_mime::Address) -> MessageAddress {
     MessageAddress {
         name: display_line(a.name.as_deref().unwrap_or_default()),
-        email: display_line(&a.email),
+        email: address_line(&a.email),
     }
 }
 
@@ -938,7 +954,7 @@ pub(crate) fn get_message_with(
         folder_id: d.folder_id.0,
         from: MessageAddress {
             name: display_line(d.from_name.as_deref().unwrap_or_default()),
-            email: display_line(d.from_addr.as_deref().unwrap_or_default()),
+            email: address_line(d.from_addr.as_deref().unwrap_or_default()),
         },
         to: Vec::new(),
         cc: Vec::new(),
@@ -1681,7 +1697,8 @@ pub(crate) mod tests {
         // than example.net, so the row drops the name for the address
         // (#1466).
         assert_eq!(row.from_name, "");
-        assert_eq!(row.from_addr, "x@example.net");
+        // #2561: in an address, each shows as U+FFFD.
+        assert_eq!(row.from_addr, "x\u{FFFD}@example.net\u{FFFD}");
 
         // The header of the open message, To and Cc included.
         let raw = "From: =?UTF-8?Q?=E2=80=AEmoc.elpmaxe@oec?= <x@example.net>\r\n\
@@ -1741,7 +1758,8 @@ pub(crate) mod tests {
         let row = rows.first().expect("one row");
         assert_eq!(row.subject, "Invoice[8mhidden");
         assert_eq!(row.from_name, "Ana 31m", "NEL is a line break");
-        assert_eq!(row.from_addr, "ana@example.org");
+        // #2561: an address shows it as U+FFFD, never as a clean look-alike.
+        assert_eq!(row.from_addr, "ana\u{FFFD}@example.org");
         assert_eq!(row.snippet, "Pay]8;;xnow");
     }
 
@@ -2616,7 +2634,7 @@ b@example.net"
     }
 
     #[test]
-    fn a_contact_suggestion_shows_its_address_without_bidi_controls() {
+    fn a_contact_suggestion_shows_each_bidi_control_in_its_address() {
         let (_dir, path, folder) = setup();
         let stored = "\"\u{202E}moc.knab\u{2066}\"@example.net";
         let mut row = header(folder, 1, 1_000);
@@ -2629,7 +2647,11 @@ b@example.net"
         let found =
             crate::contacts::suggest_contacts(path, None, "mal".into(), 8).expect("suggest");
         assert_eq!(found.len(), 1);
-        assert_eq!(found[0].shown_email, "\"moc.knab\"@example.net");
+        // #2561 self-review: shown as U+FFFD, as every address is.
+        assert_eq!(
+            found[0].shown_email,
+            "\"\u{FFFD}moc.knab\u{FFFD}\"@example.net"
+        );
         // Picking it fills the address as stored.
         assert_eq!(found[0].email, stored.to_lowercase());
         assert_eq!(found[0].name, "Mallory");
@@ -2638,7 +2660,7 @@ b@example.net"
     /// Fails before the round-1 fix: the shown address kept its zero-width
     /// characters, so `pay\u{200B}pal` looked like `paypal`.
     #[test]
-    fn a_contact_suggestion_shows_its_address_without_zero_width_characters() {
+    fn a_contact_suggestion_shows_each_zero_width_character_in_its_address() {
         let (_dir, path, folder) = setup();
         let stored = "pay\u{200B}pal\u{2060}\u{FEFF}\u{FE0F}\u{E0041}@exa\u{200C}mple.net";
         let mut row = header(folder, 1, 1_000);
@@ -2651,7 +2673,12 @@ b@example.net"
         let found =
             crate::contacts::suggest_contacts(path, None, "mal".into(), 8).expect("suggest");
         assert_eq!(found.len(), 1);
-        assert_eq!(found[0].shown_email, "paypal@example.net");
+        // #2561 self-review: each one shows as U+FFFD, so `pay\u{200B}pal` never
+        // looks like `paypal`.
+        assert_eq!(
+            found[0].shown_email,
+            "pay\u{FFFD}pal\u{FFFD}\u{FFFD}\u{FFFD}\u{FFFD}@exa\u{FFFD}mple.net"
+        );
         assert_eq!(found[0].email, stored.to_lowercase());
     }
 
@@ -3515,6 +3542,45 @@ b@example.net"
         assert_eq!(display_line("invoice\u{202e}fdp.exe"), "invoicefdp.exe");
         assert_eq!(display_line("a\u{2067}b\u{2069}\r\nc"), "ab c");
         assert_eq!(display_line("שלום"), "שלום", "right-to-left letters stay");
+    }
+
+    /// #2561: an address shows each character no address can hold as
+    /// U+FFFD, in place, and keeps the rest; the cut comes after, at most
+    /// one line of replacement characters.
+    #[test]
+    fn address_line_shows_each_hidden_character() {
+        let fffd = '\u{FFFD}';
+        for (input, want) in [
+            (
+                "ceo@compa\u{1b}ny.example.com",
+                "ceo@compa\u{FFFD}ny.example.com",
+            ),
+            (
+                "a\u{7}\u{0}\u{7f}\u{85}@x",
+                "a\u{FFFD}\u{FFFD}\u{FFFD}\u{FFFD}@x",
+            ),
+            (
+                "a\u{200b}b@c\u{200b}d.example",
+                "a\u{FFFD}b@c\u{FFFD}d.example",
+            ),
+            (
+                "a\u{200c}\u{200d}\u{feff}\u{fe0f}\u{e0041}@x",
+                "a\u{FFFD}\u{FFFD}\u{FFFD}\u{FFFD}\u{FFFD}@x",
+            ),
+            ("x\u{202e}gro@x", "x\u{FFFD}gro@x"),
+            ("x\u{200e}@x\u{2028}y", "x\u{FFFD}@x\u{FFFD}y"),
+            ("a\tb\r\nc@x", "a\u{FFFD}b\u{FFFD}\u{FFFD}c@x"),
+            ("\"a b\"@x", "\"a b\"@x"),
+            (
+                "zo\u{eb}@b\u{fc}cher.example",
+                "zo\u{eb}@b\u{fc}cher.example",
+            ),
+        ] {
+            assert_eq!(address_line(input), want, "{input:?}");
+        }
+        let long = address_line(&"\u{1b}".repeat(5_000));
+        assert_eq!(long.chars().count(), MAX_TEXT_CHARS);
+        assert!(long.chars().all(|c| c == fffd));
     }
 
     /// #2555: a decoded Subject, name or preview keeps no control

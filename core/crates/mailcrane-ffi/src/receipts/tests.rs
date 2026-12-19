@@ -112,6 +112,29 @@ fn the_reader_offers_a_receipt_until_it_is_sent() {
     );
 }
 
+/// #2561: no receipt is offered to an address holding a control or other
+/// hidden character, so the row never shows one: the core reads
+/// `Disposition-Notification-To` and `Return-Path` through
+/// `parse_address_list`, which refuses it. `send_to` still goes through
+/// `address_line`, so a later change there can't show a clean look-alike.
+#[test]
+fn no_receipt_is_offered_to_an_address_with_a_hidden_character() {
+    for hidden in ["\u{1b}", "\u{200b}", "\u{202e}"] {
+        let (_dir, path, _account, folder) = setup();
+        let forged = format!("<ann@compa{hidden}ny.example.org>");
+        let raw = String::from_utf8(fixture("mdn-request.eml"))
+            .expect("utf-8")
+            .replace("<Ann@Example.ORG>", &forged)
+            .replace("<Ann@example.org>", &forged);
+        let m = deliver(&path, folder, raw.as_bytes());
+        assert_eq!(offer(&path, m), None, "{hidden:?}");
+    }
+    assert_eq!(
+        address_line("ann@compa\u{1b}ny.example.org"),
+        "ann@compa\u{FFFD}ny.example.org"
+    );
+}
+
 #[test]
 fn dont_send_sends_nothing_and_stops_asking() {
     let (_dir, path, account, folder) = setup();

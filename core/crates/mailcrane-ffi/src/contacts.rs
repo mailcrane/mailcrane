@@ -12,9 +12,10 @@ pub struct ContactSuggestion {
     pub email: String,
     /// Display name; may be empty.
     pub name: String,
-    /// [`Self::email`] as the suggestion shows it, without controls, bidi
-    /// controls or any default-ignorable character such as a zero-width
-    /// space (`display_bare`, #1696): a harvested address is the sender's.
+    /// [`Self::email`] as the suggestion shows it: each control, bidi
+    /// control or invisible character, such as a zero-width space, as a
+    /// visible U+FFFD (`address_line`, #1696, #2561): a harvested address is
+    /// the sender's, and must not look like a clean, different one.
     /// Picking the suggestion fills `email`, the stored address, unchanged.
     pub shown_email: String,
 }
@@ -44,7 +45,10 @@ pub fn suggest_contacts(
     Ok(found
         .into_iter()
         .map(|s| ContactSuggestion {
-            shown_email: crate::messages::display_bare(&s.email),
+            // As every address the app shows (#2561 self-review): a hidden
+            // character is a visible U+FFFD, never dropped into a clean
+            // look-alike of another address.
+            shown_email: crate::messages::address_line(&s.email),
             email: s.email,
             name: crate::messages::display_line(&s.name),
         })
