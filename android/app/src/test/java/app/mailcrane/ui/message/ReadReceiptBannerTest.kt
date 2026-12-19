@@ -4,12 +4,17 @@ import android.app.Application
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
+import androidx.compose.ui.semantics.SemanticsActions
+import androidx.compose.ui.test.assertContentDescriptionEquals
 import androidx.compose.ui.test.assertIsEnabled
 import androidx.compose.ui.test.assertIsNotEnabled
+import androidx.compose.ui.test.assertTextEquals
 import androidx.compose.ui.test.junit4.createComposeRule
 import androidx.compose.ui.test.onNodeWithTag
 import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performClick
+import androidx.compose.ui.test.performSemanticsAction
+import androidx.compose.ui.text.TextLayoutResult
 import androidx.test.core.app.ApplicationProvider
 import app.mailcrane.R
 import app.mailcrane.core.MessageAddress
@@ -20,6 +25,8 @@ import app.mailcrane.core.ReceiptRequest
 import app.mailcrane.ui.text.ltrIsolate
 import app.mailcrane.ui.theme.MailcraneTheme
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertTrue
 import org.junit.Rule
 import org.junit.Test
 import org.junit.runner.RunWith
@@ -29,7 +36,8 @@ import org.robolectric.annotation.Config
 /** #264: the reader's read receipt banner, with Send and Don't send. */
 @RunWith(RobolectricTestRunner::class)
 // A plain Application: the real one loads the native core, which these tests don't need.
-@Config(sdk = [35], application = Application::class, qualifiers = "en-rGB")
+// #2572: a phone-sized screen; on Robolectric's default 320x470 dp the taller card's buttons sit at the bottom edge and taps miss them.
+@Config(sdk = [35], application = Application::class, qualifiers = "en-rGB-w411dp-h891dp")
 class ReadReceiptBannerTest {
     @get:Rule
     val compose = createComposeRule()
@@ -98,9 +106,10 @@ class ReadReceiptBannerTest {
                 )
             }
         }
-        compose
-            .onNodeWithText(app.getString(R.string.receipt_banner, ltrIsolate("receipts@example.org")))
-            .assertExists()
+        compose.onNodeWithText(app.getString(R.string.receipt_title)).assertExists()
+        // #2572: the address on its own line, all of it read out even when the line cuts it.
+        val to = app.getString(R.string.receipt_to, ltrIsolate("receipts@example.org"))
+        compose.onNodeWithTag(RECEIPT_TO).assertTextEquals(to).assertContentDescriptionEquals(to)
         val send = compose.onNodeWithText(app.getString(R.string.receipt_send))
         send.assertIsEnabled().performClick()
         compose.waitForIdle()
@@ -108,6 +117,34 @@ class ReadReceiptBannerTest {
         send.assertIsNotEnabled()
         compose.onNodeWithText(app.getString(R.string.receipt_decline)).assertIsNotEnabled()
         assertEquals(listOf("send"), taps)
+    }
+
+    /** #2572: a long address stays on one line, cut in the middle, and TalkBack still reads all of it. */
+    @Test
+    fun aLongAddressStaysOnOneLine() {
+        val long = "read-receipts-for-the-quarterly-planning-group@departments.example.org"
+        show(
+            message(ReceiptRequest(sendTo = long)),
+            ReceiptAnswering(waiting = false, onSend = {}, onDecline = {}),
+        )
+        val to = app.getString(R.string.receipt_to, ltrIsolate(long))
+        val lines = mutableListOf<TextLayoutResult>()
+        compose
+            .onNodeWithTag(RECEIPT_TO)
+            .assertContentDescriptionEquals(to)
+            .performSemanticsAction(SemanticsActions.GetTextLayoutResult) { it(lines) }
+        assertEquals(1, lines.single().lineCount)
+        assertTrue(lines.single().hasVisualOverflow)
+
+        // A tap shows all of it (#2572 self-review): the part that was cut is in view.
+        compose.onNodeWithTag(RECEIPT_TO).performClick()
+        compose.waitForIdle()
+        lines.clear()
+        compose
+            .onNodeWithTag(RECEIPT_TO)
+            .performSemanticsAction(SemanticsActions.GetTextLayoutResult) { it(lines) }
+        assertTrue(lines.single().lineCount > 1)
+        assertFalse(lines.single().hasVisualOverflow)
     }
 
     @Test
