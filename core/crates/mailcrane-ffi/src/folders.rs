@@ -822,8 +822,8 @@ fn by_path(a: &Folder, b: &Folder, jmap: bool) -> Ordering {
         .then_with(|| a.details.remote_name.cmp(&b.details.remote_name))
 }
 
-/// [`by_path`]'s key: per segment, the folded name as shown, then that
-/// segment's server name.
+/// [`by_path`]'s key: per segment, the folded name as shown (without a
+/// kept zero-width non-joiner, #2540), then that segment's server name.
 ///
 /// With an ASCII delimiter the server name splits into as many segments as
 /// the shown name, since modified UTF-7 never encodes ASCII (RFC 3501
@@ -840,7 +840,10 @@ fn path_key(f: &Folder, jmap: bool) -> Vec<(String, String)> {
                 .as_deref()
                 .and_then(|r| r.get(i).copied())
                 .unwrap_or(s.as_ref());
-            (folder_name_line(s).to_lowercase(), exact.to_owned())
+            // A kept non-joiner draws nothing, so it doesn't sort
+            // (#2551 review); a kept ZWJ still does, as it did.
+            let folded: String = folder_name_line(s).chars().filter(|&c| c != ZWNJ).collect();
+            (folded.to_lowercase(), exact.to_owned())
         })
         .collect()
 }
@@ -2371,6 +2374,23 @@ mod tests {
         let shown = folder_name_line("Tr\u{0430}\u{200C}\u{0455}h");
         assert!(shown.contains('\u{200C}'), "{shown:?}");
         assert_eq!(look_key(&shown), look_key("Trash"));
+    }
+
+    #[test]
+    fn a_kept_non_joiner_does_not_move_a_name_in_the_sort() {
+        // #2551 review: `می<U+200C>ا` sorts as `میا`, before `میب`; with the
+        // non-joiner (U+200C, after every Arabic letter) it would come last.
+        let (_dir, path, account, _) = setup_remote(&[
+            ("\u{0645}\u{06CC}\u{0628}", "&BkUGzAYo-", None),
+            ("\u{0645}\u{06CC}\u{200C}\u{0627}", "&BkUGzCAMBic-", None),
+        ]);
+        assert_eq!(
+            shown_names(&path, account),
+            [
+                "\u{0645}\u{06CC}\u{200C}\u{0627}",
+                "\u{0645}\u{06CC}\u{0628}"
+            ]
+        );
     }
 
     fn row(id: i64, name: &str) -> FolderSummary {
