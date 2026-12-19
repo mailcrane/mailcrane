@@ -81,11 +81,20 @@ pub fn line_chars(text: &str) -> String {
         .collect()
 }
 
+/// The two overrides, LRO and RLO, which force a run of text into one
+/// direction and so can show it reversed. Embeddings and isolates only set
+/// a run's base direction, and the marks only steer neutral characters.
+fn reverses(c: char) -> bool {
+    matches!(c, '\u{202D}' | '\u{202E}')
+}
+
 /// The user's own text from a draft, as another device or an outbox copy
-/// stored it, put back for editing (#2557 review): CR LF and a lone CR are
-/// a line feed, every other control character but LF and tab is dropped,
-/// and everything else stays as the user wrote it, bidi marks, isolates and
-/// line separators included, so the next save uploads what was there.
+/// stored it, put back for editing (#2557 review): a character that breaks
+/// a line is a line feed, except the line and paragraph separators, which
+/// stay; every other control character but tab is dropped, and so are LRO
+/// and RLO; everything else stays as the user wrote it, bidi marks,
+/// embeddings and isolates included, so the next save uploads what was
+/// there.
 #[must_use]
 pub fn own_chars(text: &str) -> String {
     let mut out = String::with_capacity(text.len());
@@ -96,8 +105,9 @@ pub fn own_chars(text: &str) -> String {
                 it.next_if_eq(&'\n');
                 out.push('\n');
             }
+            '\u{0B}' | '\u{0C}' | '\u{85}' => out.push('\n'),
             '\n' | '\t' => out.push(c),
-            c if c.is_control() => {}
+            c if c.is_control() || reverses(c) => {}
             c => out.push(c),
         }
     }
@@ -105,13 +115,14 @@ pub fn own_chars(text: &str) -> String {
 }
 
 /// A draft's own Subject (#2557 review): one line, as [`line_chars`], but
-/// only bidi embeddings, overrides and isolates go; the marks (LRM, RLM,
-/// ALM) keep a mixed RTL and LTR Subject in the order the user saved it.
+/// of the bidi controls only LRO and RLO go; the marks, embeddings and
+/// isolates keep a mixed RTL and LTR Subject in the order the user saved
+/// it.
 #[must_use]
 pub fn own_line_chars(text: &str) -> String {
     lines_of(text, ' ')
         .map(|c| if c == '\n' { ' ' } else { c })
-        .filter(|&c| !c.is_control() && !crate::is_bidi_override(c))
+        .filter(|&c| !c.is_control() && !reverses(c))
         .collect()
 }
 
@@ -125,6 +136,12 @@ mod tests {
             own_chars("a\u{1B}[1m\r\nb\rc\t\u{7}d\u{2067}e\u{2069}\u{200F}f\u{2028}g"),
             "a[1m\nb\nc\td\u{2067}e\u{2069}\u{200F}f\u{2028}g"
         );
+        // A line break that is a control character stays one, so words
+        // don't run together; an override goes.
+        assert_eq!(
+            own_chars("a\u{0B}b\u{0C}c\u{85}d\u{202E}e\u{202B}f"),
+            "a\nb\nc\nde\u{202B}f"
+        );
     }
 
     #[test]
@@ -132,6 +149,10 @@ mod tests {
         assert_eq!(
             own_line_chars("a\u{202E}b\u{200F}c\r\nTo: x\u{1B}\ty"),
             "ab\u{200F}c To: x y"
+        );
+        assert_eq!(
+            own_line_chars("\u{5E9} \u{2066}v2.1\u{2069}\u{202B}x\u{202C}"),
+            "\u{5E9} \u{2066}v2.1\u{2069}\u{202B}x\u{202C}"
         );
     }
 
