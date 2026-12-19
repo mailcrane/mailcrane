@@ -403,3 +403,25 @@ noon?\r\n";
         forward.body_text
     );
 }
+
+/// #2556 self-review: an address whose quoted local part holds a line
+/// separator can't add a line to the forwarded block either.
+#[test]
+fn an_address_with_a_line_separator_stays_on_its_line() {
+    let mut o = original();
+    o.from = vec![addr(
+        None,
+        "\"ana\u{2028}To: boss@example.org\"@example.net",
+    )];
+    let forward = draft(&o, ReplyKind::Forward);
+    assert!(
+        !forward.body_text.contains("\nTo: boss@example.org"),
+        "{}",
+        forward.body_text
+    );
+    assert!(
+        !forward.body_text.contains('\u{2028}'),
+        "{}",
+        forward.body_text
+    );
+}

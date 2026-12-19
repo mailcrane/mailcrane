@@ -684,6 +684,22 @@ fn a_draft_opened_from_the_server_keeps_its_bidi_marks_and_isolates() {
     assert_eq!(fields.body, "\u{5E9}\u{2067}abc\u{2069}\u{200F}\u{2028}x\n");
 }
 
+/// #2556 self-review: a draft's recipient names are the user's own text,
+/// so they keep their isolates; a line separator still becomes a space.
+#[test]
+fn a_draft_recipient_keeps_its_isolates() {
+    let fields = fields_of(
+        "From: ann@example.org\r\n\
+        To: =?utf-8?q?=E2=81=A7=D7=A9=E2=81=A9=E2=80=A8Co?= <a@example.org>\r\n\
+        Subject: x\r\n\r\nbody\r\n"
+            .as_bytes(),
+    );
+    assert_eq!(
+        fields.to,
+        ["\"\u{2067}\u{5E9}\u{2069} Co\" <a@example.org>"]
+    );
+}
+
 /// #975, #989 review: this device's server copy carries the text and formatting but not the files
 /// (they stay in the local draft, so no oversized APPEND and no re-upload per autosave). A copy
 /// another client wrote with files opens here with them, byte for byte.

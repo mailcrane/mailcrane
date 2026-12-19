@@ -488,12 +488,12 @@ pub struct TrackerInfo {
 impl From<TrackerHit> for TrackerInfo {
     fn from(hit: TrackerHit) -> Self {
         let service = match hit.kind {
-            TrackerKind::KnownService(name) => Some(one_line(&name)),
+            TrackerKind::KnownService(name) => Some(display_line(&name)),
             TrackerKind::Tiny | TrackerKind::Hidden => None,
         };
         Self {
             service,
-            domain: one_line(&hit.domain),
+            domain: display_line(&hit.domain),
         }
     }
 }
@@ -646,7 +646,7 @@ pub struct DisplayNameWarning {
 
 impl From<phishing::SenderCheck> for SenderCheck {
     fn from(c: phishing::SenderCheck) -> Self {
-        let domain = |d: Option<String>| d.map(|d| one_line(&d)).filter(|d| !d.is_empty());
+        let domain = |d: Option<String>| d.map(|d| display_line(&d)).filter(|d| !d.is_empty());
         Self {
             trusted: c.trusted,
             verdict: c.verdict.map(|v| match v {
@@ -664,7 +664,7 @@ impl From<phishing::SenderCheck> for SenderCheck {
                 // `normalise` already dropped any bidi control from the
                 // claimed address; the real one is the sender's From address,
                 // which may carry them in a quoted local part (#1696).
-                claimed: one_line(&w.claimed),
+                claimed: display_line(&w.claimed),
                 actual: display_line(&w.actual),
             }),
         }
@@ -1323,7 +1323,7 @@ fn render_body(
                     .into_iter()
                     .map(|l| LinkText {
                         href: l.href,
-                        text: one_line(&l.text),
+                        text: display_line(&l.text),
                     })
                     .collect(),
                 quoted_html,
@@ -4709,5 +4709,22 @@ b@example.net"
             2,
             "{names:?}"
         );
+    }
+
+    /// #2555 self-review: a link's text in the reader's link list keeps no
+    /// control character either.
+    #[test]
+    fn link_text_has_no_control_character() {
+        let inner = labelled(
+            "text/html",
+            "<p><a href=\"https://example.org/y\">Pay&#x1B;[8m&#7; now</a></p>",
+        );
+        let entity = parse_message(&inner).expect("parses");
+        let body = protected_body(ProtectedBody::Entity(&inner), Some(entity), false, false);
+        let MessageBody::Html { links, .. } = &body else {
+            panic!("expected HTML, got {body:?}");
+        };
+        assert_eq!(links.len(), 1, "{links:?}");
+        assert_eq!(links[0].text, "Pay[8m now");
     }
 }

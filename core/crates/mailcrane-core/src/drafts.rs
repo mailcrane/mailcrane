@@ -28,7 +28,7 @@ pub(crate) use smime_copy::{fields_from_smime_copy, from_address, open_smime, Sm
 pub use smime_copy::{OwnKeys, SmimeAccess};
 
 use crate::actions::backoff_secs;
-use crate::compose::reply::format_entry;
+use crate::compose::reply::format_own_entry;
 use crate::compose::ComposeIdentity;
 use crate::pgp::{Content, ContentKind, ProtectError};
 use crate::secret_at_rest::KeyWrap;
@@ -122,9 +122,9 @@ fn fields_of(raw: &[u8]) -> DraftFields {
         priority: crate::convert_priority(parsed.priority),
         // A copy saved by any client asks for one with the header (#264).
         request_read_receipt: !parsed.disposition_notification_to.is_empty(),
-        to: parsed.to.iter().map(format_entry).collect(),
-        cc: parsed.cc.iter().map(format_entry).collect(),
-        bcc: parsed.bcc.iter().map(format_entry).collect(),
+        to: parsed.to.iter().map(format_own_entry).collect(),
+        cc: parsed.cc.iter().map(format_own_entry).collect(),
+        bcc: parsed.bcc.iter().map(format_own_entry).collect(),
         // On one line with no control character, as a reply's (#2549).
         subject: mailcrane_mime::own_line_chars(&parsed.subject.unwrap_or_default()),
         // Another client's text, or an HTML-only copy's: no control
@@ -259,10 +259,10 @@ fn apply_content(fields: &mut DraftFields, content: &Content) {
                 fields.subject = mailcrane_mime::own_line_chars(&subject);
             }
             if !inner.to.is_empty() {
-                fields.to = inner.to.iter().map(format_entry).collect();
+                fields.to = inner.to.iter().map(format_own_entry).collect();
             }
             if !inner.cc.is_empty() {
-                fields.cc = inner.cc.iter().map(format_entry).collect();
+                fields.cc = inner.cc.iter().map(format_own_entry).collect();
             }
             // As an unprotected copy's (#2549).
             fields.body = mailcrane_mime::own_chars(&inner.text_plain.unwrap_or_default());

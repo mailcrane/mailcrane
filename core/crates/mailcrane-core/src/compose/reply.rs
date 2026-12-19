@@ -394,16 +394,29 @@ fn entries(list: &[Address], seen: &mut HashSet<String>, own: Option<&str>) -> V
         .collect()
 }
 
-/// `Name <email>`, quoting the name when it has characters that would be
-/// read as address syntax (RFC 5322 §3.2.3), so the entry parses back to
-/// the same address.
+/// `Name <email>` for another sender's address, quoting the name when it
+/// has characters that would be read as address syntax (RFC 5322 §3.2.3),
+/// so the entry parses back to the same address. The name goes through
+/// [`mailcrane_mime::line_chars`] (#2556): a line or paragraph separator
+/// would start a header line of its own in the forwarded block, and a bidi
+/// control would reorder it.
 pub(crate) fn format_entry(a: &Address) -> String {
+    entry(a, mailcrane_mime::line_chars)
+}
+
+/// [`format_entry`] for the user's own entries, a draft's recipients and an
+/// identity's: the name goes through [`mailcrane_mime::own_line_chars`], so
+/// it stays one line but keeps the bidi marks and isolates the user typed
+/// (#2549), and the next save uploads the same name.
+pub(crate) fn format_own_entry(a: &Address) -> String {
+    entry(a, mailcrane_mime::own_line_chars)
+}
+
+fn entry(a: &Address, line: fn(&str) -> String) -> String {
     let name = a
         .name
         .as_deref()
-        // One line (#2556): a line or paragraph separator in a name would
-        // start a header line of its own in the forwarded block.
-        .map(|n| mailcrane_mime::line_chars(n).trim().to_owned())
+        .map(|n| line(n).trim().to_owned())
         .filter(|n| !n.is_empty());
     match name {
         None => a.email.clone(),
@@ -476,10 +489,12 @@ fn quoted(text: &str, quote_header: &str) -> String {
 /// An empty line for the cursor, the intro line, the original's headers,
 /// then its text.
 fn forwarded(original: &ParsedMessage, text: &str, intro: &str, stored_date: i64) -> String {
+    // The whole entry, address too: a quoted local part can hold a line
+    // separator as well (#2556).
     let list = |addrs: &[Address]| {
         addrs
             .iter()
-            .map(format_entry)
+            .map(|a| mailcrane_mime::line_chars(&format_entry(a)))
             .collect::<Vec<_>>()
             .join(", ")
     };

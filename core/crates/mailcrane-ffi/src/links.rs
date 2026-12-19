@@ -47,7 +47,7 @@ impl From<CoreWarning> for LinkWarning {
             CoreWarning::MixedScript => Self::MixedScript,
             CoreWarning::LookalikeHost => Self::LookalikeHost,
             CoreWarning::TextHostMismatch { text_host } => Self::TextHostMismatch {
-                text_host: crate::messages::one_line(&text_host),
+                text_host: crate::messages::display_line(&text_host),
             },
             CoreWarning::IpAddress => Self::IpAddress,
             CoreWarning::UserInfo => Self::UserInfo,

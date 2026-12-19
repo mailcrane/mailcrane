@@ -141,7 +141,7 @@ pub fn identity_signature(identity: &StoredIdentity) -> String {
 pub fn identity_entries(list: &[mailcrane_store::IdentityAddress]) -> Vec<String> {
     addresses(list)
         .iter()
-        .map(super::reply::format_entry)
+        .map(super::reply::format_own_entry)
         .collect()
 }
 
