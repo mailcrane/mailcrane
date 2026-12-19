@@ -125,8 +125,11 @@ fn fields_of(raw: &[u8]) -> DraftFields {
         to: parsed.to.iter().map(format_entry).collect(),
         cc: parsed.cc.iter().map(format_entry).collect(),
         bcc: parsed.bcc.iter().map(format_entry).collect(),
-        subject: parsed.subject.unwrap_or_default(),
-        body: parsed.text_plain.unwrap_or_default(),
+        // On one line with no control character, as a reply's (#2549).
+        subject: mailcrane_mime::own_line_chars(&parsed.subject.unwrap_or_default()),
+        // Another client's text, or an HTML-only copy's: no control
+        // character its entities spelled goes into the compose body (#2549).
+        body: mailcrane_mime::own_chars(&parsed.text_plain.unwrap_or_default()),
         in_reply_to: parsed.in_reply_to.first().cloned(),
         references: parsed.references,
         rich_json: None,
@@ -253,7 +256,7 @@ fn apply_content(fields: &mut DraftFields, content: &Content) {
         ContentKind::Entity => {
             let inner = parse_message(&content.bytes).unwrap_or_default();
             if let Some(subject) = inner.subject {
-                fields.subject = subject;
+                fields.subject = mailcrane_mime::own_line_chars(&subject);
             }
             if !inner.to.is_empty() {
                 fields.to = inner.to.iter().map(format_entry).collect();
@@ -261,11 +264,12 @@ fn apply_content(fields: &mut DraftFields, content: &Content) {
             if !inner.cc.is_empty() {
                 fields.cc = inner.cc.iter().map(format_entry).collect();
             }
-            fields.body = inner.text_plain.unwrap_or_default();
+            // As an unprotected copy's (#2549).
+            fields.body = mailcrane_mime::own_chars(&inner.text_plain.unwrap_or_default());
             fields.attachments = attachments_in(&content.bytes);
         }
         ContentKind::Text => {
-            fields.body = String::from_utf8_lossy(&content.bytes).into_owned();
+            fields.body = mailcrane_mime::own_chars(&String::from_utf8_lossy(&content.bytes));
             fields.attachments = Vec::new();
         }
     }

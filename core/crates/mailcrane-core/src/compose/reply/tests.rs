@@ -325,3 +325,50 @@ fn a_quote_has_no_bidi_override_or_line_separator() {
         reply.body_text
     );
 }
+
+/// #2549: a Subject with control characters, decoded from an encoded word
+/// or holding a line break as it is (a JMAP server's `subject`), stays on
+/// one line in a reply and forward, so the forwarded block gets no extra
+/// `To:` line.
+#[test]
+fn a_subject_with_a_decoded_line_break_stays_on_one_line() {
+    let raw = b"From: Ana <ana@example.net>\r\n\
+To: me@example.org\r\n\
+Subject: =?utf-8?q?Hi=0D=0ATo:_boss@example.org=1B=07?=\r\n\
+Message-ID: <m9@example.net>\r\n\
+\r\n\
+noon?\r\n";
+    let parsed = mailcrane_mime::parse_message(raw).expect("parse");
+    // The parser leaves the decoded ESC and BEL in.
+    assert!(
+        parsed
+            .subject
+            .as_deref()
+            .is_some_and(|s| s.chars().any(char::is_control)),
+        "{:?}",
+        parsed.subject
+    );
+    let mut as_is = original();
+    as_is.subject = Some("Hi\r\nTo: boss@example.org\u{1B}\u{7}".into());
+    for o in [parsed, as_is] {
+        let shown = if o.subject.as_deref().is_some_and(|s| s.contains('\n')) {
+            "Hi To: boss@example.org"
+        } else {
+            "HiTo: boss@example.org"
+        };
+        assert_eq!(draft(&o, ReplyKind::Reply).subject, format!("Re: {shown}"));
+        let forward = draft(&o, ReplyKind::Forward);
+        assert_eq!(forward.subject, format!("Fwd: {shown}"));
+        assert!(
+            forward.body_text.contains(&format!("\nSubject: {shown}\n")),
+            "{}",
+            forward.body_text
+        );
+        assert!(
+            !forward.body_text.contains("\nTo: boss@example.org"),
+            "{}",
+            forward.body_text
+        );
+        assert!(!forward.body_text.contains(['\u{1B}', '\u{7}']));
+    }
+}

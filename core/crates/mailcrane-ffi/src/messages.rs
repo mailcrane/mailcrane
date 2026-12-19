@@ -865,12 +865,13 @@ fn address(a: mailcrane_mime::Address) -> MessageAddress {
     }
 }
 
-/// Text for display: NUL removed, at most [`MAX_PLAIN_CHARS`] chars.
+/// Text for display: at most [`MAX_PLAIN_CHARS`] chars, with no control
+/// character but line feeds and tabs and no bidi override
+/// ([`mailcrane_mime::shown_chars`], #2549), so text decrypted inline or a
+/// body that doesn't parse can't recolour or hide what the reader shows.
 fn plain_text(text: &str) -> String {
-    text.chars()
-        .filter(|c| *c != '\0')
-        .take(MAX_PLAIN_CHARS)
-        .collect()
+    let capped: String = text.chars().take(MAX_PLAIN_CHARS).collect();
+    mailcrane_mime::shown_chars(&capped)
 }
 
 /// What an OpenPGP message's [`AttachmentInfo::part_id`]s start with when the part is inside its
@@ -4233,6 +4234,21 @@ b@example.net"
             panic!("expected plain text, got {body:?}");
         };
         assert!(text.starts_with("<bodyshop@example.org> wrote:"), "{text}");
+    }
+
+    /// #2549: inline-decrypted text, an entity that doesn't parse and a
+    /// body that doesn't parse show no control character; line breaks and
+    /// tabs stay.
+    #[test]
+    fn plain_text_shown_outside_shown_text_has_no_control_character() {
+        let bytes = b"Hi\x1b[31m\x07\tthere\r\nBye\x00";
+        for body in [ProtectedBody::Text(bytes), ProtectedBody::Entity(bytes)] {
+            let MessageBody::Plain { text, .. } = protected_body(body, None, false, false) else {
+                panic!("expected plain text");
+            };
+            assert_eq!(text, "Hi[31m\tthere\nBye");
+        }
+        assert_eq!(plain_text("a\u{1B}b\u{202E}c\u{85}d"), "abc\nd");
     }
 
     #[test]

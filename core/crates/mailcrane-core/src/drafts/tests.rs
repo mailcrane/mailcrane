@@ -627,6 +627,63 @@ fn a_draft_opened_from_the_server_keeps_its_priority() {
     assert_eq!(plain.priority, mailcrane_store::Priority::Normal);
 }
 
+/// #2549: a server copy's text opens in compose with no control character,
+/// an HTML-only copy's entities included; line breaks and tabs stay. So
+/// does a protected copy's text.
+#[test]
+fn a_draft_opened_from_the_server_has_no_control_character() {
+    let plain = fields_of(
+        b"From: ann@example.org\r\n\
+        Subject: =?utf-8?q?Hi=0D=0ABcc:_x@example.net=1B[31m=E2=80=AE?=\r\n\r\n\
+        A\x1b[31m\x07\tB\r\nC\r\n",
+    );
+    let bad = |c: char| c.is_control() || c == '\u{202E}';
+    assert!(!plain.subject.contains(bad), "{:?}", plain.subject);
+    assert!(plain.subject.starts_with("Hi"), "{:?}", plain.subject);
+    assert_eq!(plain.body, "A[31m\tB\nC\n");
+    let html = fields_of(
+        b"From: ann@example.org\r\nSubject: Later\r\nContent-Type: text/html\r\n\r\n\
+        <p>A&#x1B;[31m&#7;B</p>\r\n",
+    );
+    assert!(html.body.contains("A[31mB"), "{:?}", html.body);
+    assert!(!html.body.contains(['\u{1B}', '\u{7}']), "{:?}", html.body);
+
+    let mut fields = fields_of(b"From: ann@example.org\r\n\r\n");
+    use zeroize::Zeroizing;
+    let text = Content {
+        kind: ContentKind::Text,
+        bytes: Zeroizing::new(b"x\x1by\r\nz".to_vec()),
+    };
+    apply_content(&mut fields, &text);
+    assert_eq!(fields.body, "xy\nz");
+    let entity = Content {
+        kind: ContentKind::Entity,
+        bytes: Zeroizing::new(
+            b"Subject: =?utf-8?q?Hi=1B[31m?=\r\nContent-Type: text/plain\r\n\r\nx\x07y\r\n"
+                .to_vec(),
+        ),
+    };
+    apply_content(&mut fields, &entity);
+    assert_eq!(fields.body, "xy\n");
+    assert_eq!(fields.subject, "Hi[31m");
+}
+
+/// #2557 review: a draft is the user's own text, so its bidi marks and
+/// isolates stay as they were saved (a mixed RTL/LTR Subject keeps its
+/// order, and the next save uploads the same text); only an override goes
+/// from the Subject.
+#[test]
+fn a_draft_opened_from_the_server_keeps_its_bidi_marks_and_isolates() {
+    let fields = fields_of(
+        "From: ann@example.org\r\n\
+        Subject: =?utf-8?q?=D7=A9=D7=9C=D7=95=D7=9D=E2=80=8F_v2=E2=80=AE?=\r\n\r\n\
+        \u{5E9}\u{2067}abc\u{2069}\u{200F}\u{2028}x\r\n"
+            .as_bytes(),
+    );
+    assert_eq!(fields.subject, "\u{5E9}\u{5DC}\u{5D5}\u{5DD}\u{200F} v2");
+    assert_eq!(fields.body, "\u{5E9}\u{2067}abc\u{2069}\u{200F}\u{2028}x\n");
+}
+
 /// #975, #989 review: this device's server copy carries the text and formatting but not the files
 /// (they stay in the local draft, so no oversized APPEND and no re-upload per autosave). A copy
 /// another client wrote with files opens here with them, byte for byte.
