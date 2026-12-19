@@ -679,6 +679,30 @@ foreach ($c in $asked) {
     Check ((Get-Verdict $c) -eq 'ask') "asked, not refused: $c (got $(Get-Verdict $c))"
     Check ((Get-Verdict $c 'PowerShell') -eq 'ask') "asked in PowerShell too: $c"
 }
+# #2590: goldens are recorded through record-goldens.ps1, which never waits on a prompt; a raw
+# 'gh workflow run' still asks (dev1 sat on that prompt for 130, 109 and 99 minutes on 19 Dec).
+$goldenRules = @(
+    'Bash(scripts/fleet/record-goldens.ps1 *)',
+    'Bash(powershell -NoProfile -File scripts/fleet/record-goldens.ps1 *)',
+    'Bash(pwsh -NoProfile -File scripts/fleet/record-goldens.ps1 *)',
+    'Bash(powershell.exe -NoProfile -File scripts/fleet/record-goldens.ps1 *)'
+)
+foreach ($r in $goldenRules) {
+    Check (@($lists.allow) -ccontains $r) "the shared allow list holds $r"
+    Check (@($bare.permissions.allow) -ccontains $r -and @($bare.permissions.allow) -ccontains ('PowerShell(' + $r.Substring(5))) "a merged seat has $r and its PowerShell twin"
+}
+Check (@($lists.ask) -ccontains 'Bash(gh workflow run *)' -and @($lists.allow) -cnotcontains 'Bash(gh workflow run *)') 'Bash(gh workflow run *) stays in ask, not in allow'
+foreach ($c in 'scripts/fleet/record-goldens.ps1 -Pr 2001', 'powershell -NoProfile -File scripts/fleet/record-goldens.ps1 -Pr 2001',
+    'pwsh -NoProfile -File scripts/fleet/record-goldens.ps1 -Pr 2001', 'powershell.exe -NoProfile -File scripts/fleet/record-goldens.ps1 -Pr 2001',
+    'scripts/fleet/record-goldens.ps1 -Branch 420-x') {
+    Check ((Get-Verdict $c) -eq 'allow' -and (Get-Verdict $c 'PowerShell') -eq 'allow') "allowed: $c (got $(Get-Verdict $c) / $(Get-Verdict $c 'PowerShell'))"
+}
+# Another file of that name, or the script by a path the patterns don't name, still asks. Test-Rule matches one
+# call, not a compound command (Claude Code checks each part of a chain itself), so no chained case is tested.
+foreach ($c in 'scripts\fleet\record-goldens.ps1 -Pr 2001', 'C:/x/scripts/fleet/record-goldens.ps1 -Pr 2001',
+    'gh workflow run record-goldens.yml --ref 420-x -f compare=true -f pr=2001', 'gh workflow run ci.yml --ref 420-x') {
+    Check ((Get-Verdict $c) -eq 'ask' -and (Get-Verdict $c 'PowerShell') -eq 'ask') "still asks: $c (got $(Get-Verdict $c) / $(Get-Verdict $c 'PowerShell'))"
+}
 # Free text that only mentions a token or a flag is asked, not refused (#420 self-review); commits always ask now.
 foreach ($c in 'git commit -m "fix: refresh_token expiry"', 'git commit -m "fix: oauth/tokens.rs keeps the scope"') {
     Check ((Get-Verdict $c) -eq 'ask') "asked, not refused: $c (got $(Get-Verdict $c))"

@@ -17,7 +17,7 @@ function Check([bool] $Ok, [string] $What) {
 
 # The fake gh: a .cmd that runs a PowerShell script. FAKE_GH_MODE: ok | hang-dispatch | hang-list | no-new |
 # fail-dispatch. A dispatch writes a flag file; the run list shows run 111, and 222 too once the flag exists.
-$ghCmd = Join-Path $dir 'fake-gh.cmd'
+$ghCmd = Join-Path $dir 'gh.cmd'
 $fakeLines = @(
     '@echo %* >> "%FAKE_GH_LOG%"',
     '@if "%1 %2"=="pr view" goto prview',
@@ -25,7 +25,9 @@ $fakeLines = @(
     '@if "%1 %2"=="run list" goto list',
     '@exit /b 0',
     ':prview',
-    '@echo {"headRefName":"feat-x"}',
+    '@if "%FAKE_GH_MODE%"=="fork" echo {"headRefName":"feat-x","isCrossRepository":true}',
+    '@if "%FAKE_GH_MODE%"=="fork" exit /b 0',
+    '@echo {"headRefName":"feat-x","isCrossRepository":false}',
     '@exit /b 0',
     ':dispatch',
     '@if "%FAKE_GH_MODE%"=="hang-dispatch" ping -n 120 127.0.0.1 >nul',
@@ -45,13 +47,24 @@ $fakeLines = @(
 )
 [IO.File]::WriteAllText($ghCmd, ($fakeLines -join "`r`n") + "`r`n", (New-Object Text.ASCIIEncoding))
 $env:FAKE_GH_LOG = Join-Path $dir 'gh.log'
+# The script runs the first gh on PATH; the child inherits this PATH, so the fake comes first.
+$oldPath = $env:PATH
+$env:PATH = "$dir;$env:PATH"
+
+# One argument for a Windows command line, quoted so the child sees exactly $Arg (backslashes before a quote
+# doubled, quotes escaped), so a test can hand the script a branch with quotes and backslashes in it.
+function ConvertTo-WinArg([string] $Arg) {
+    if ($Arg -and $Arg -notmatch '[\s"]') { return $Arg }
+    $escaped = [regex]::Replace($Arg, '(\\*)"', { param($m) $m.Groups[1].Value * 2 + '\"' })
+    return '"' + [regex]::Replace($escaped, '(\\+)$', { param($m) $m.Groups[1].Value * 2 }) + '"'
+}
 
 function Invoke-Script([string] $Mode, [string[]] $Extra) {
     $env:FAKE_GH_MODE = $Mode
     Remove-Item -LiteralPath $env:FAKE_GH_LOG, "$($env:FAKE_GH_LOG).dispatched" -ErrorAction SilentlyContinue
     $psi = New-Object Diagnostics.ProcessStartInfo
     $psi.FileName = 'powershell.exe'
-    $psi.Arguments = "-NoProfile -ExecutionPolicy Bypass -File `"$script`" -Gh `"$ghCmd`" -PollSeconds 1 $($Extra -join ' ')"
+    $psi.Arguments = "-NoProfile -ExecutionPolicy Bypass -File `"$script`" -PollSeconds 1 $(@($Extra | ForEach-Object { ConvertTo-WinArg $_ }) -join ' ')"
     $psi.UseShellExecute = $false
     $psi.RedirectStandardOutput = $true
     $psi.RedirectStandardError = $true
@@ -71,13 +84,41 @@ try {
     $log = Get-Content -Raw -LiteralPath $env:FAKE_GH_LOG
     Check ($log -match 'workflow run record-goldens\.yml --repo mailcrane/mailcrane --ref feat-x') "ok: dispatches on the branch (log: $log)"
 
+    # #2590: the seats run this with no prompt, so no argument picks the program it starts or the repo.
+    $r = Invoke-Script 'ok' @('-Branch', 'feat-x', '-Gh', 'C:/nowhere/evil.cmd', '-Repo', 'someone/else')
+    $log = Get-Content -Raw -LiteralPath $env:FAKE_GH_LOG
+    Check ($r.Code -eq 0 -and $log -match 'workflow run record-goldens\.yml --repo mailcrane/mailcrane --ref feat-x' -and $log -notmatch 'someone/else') "-Gh and -Repo arguments change nothing (got $($r.Code): $($r.Err); log: $log)"
+
     $r = Invoke-Script 'ok' @('-Pr', '77')
     Check ($r.Code -eq 0 -and $r.Out -match 'run 222' -and (Get-Content -Raw -LiteralPath $env:FAKE_GH_LOG) -match '--ref feat-x') "-Pr: reads the head branch, then dispatches (got $($r.Code): $($r.Out) $($r.Err))"
+
+    $r = Invoke-Script 'fork' @('-Pr', '78')
+    $log = Get-Content -Raw -LiteralPath $env:FAKE_GH_LOG
+    Check ($r.Code -eq 1 -and $r.Err -match 'not a branch of mailcrane/mailcrane' -and $log -notmatch 'workflow run') "-Pr of a fork: refused, nothing dispatched (got $($r.Code): $($r.Err))"
+
+    # A gh under the current directory is never run, even with '.' first on PATH.
+    $cwdGh = Join-Path $dir 'cwd'
+    New-Item -ItemType Directory -Force $cwdGh | Out-Null
+    [IO.File]::WriteAllText((Join-Path $cwdGh 'gh.cmd'), "@echo planted>> `"%FAKE_GH_LOG%`"`r`n@exit /b 0`r`n", (New-Object Text.ASCIIEncoding))
+    $savedPath = $env:PATH
+    $env:PATH = ".;$savedPath"
+    Push-Location $cwdGh
+    try { [Environment]::CurrentDirectory = $cwdGh; $r = Invoke-Script 'ok' @('-Branch', 'feat-x') } finally { Pop-Location; $env:PATH = $savedPath; [Environment]::CurrentDirectory = $PWD.ProviderPath }
+    $log = Get-Content -Raw -LiteralPath $env:FAKE_GH_LOG
+    Check ($r.Code -eq 0 -and $log -notmatch 'planted') "a gh.cmd in the current directory is not run (got $($r.Code); log: $log)"
 
     $r = Invoke-Script 'ok' @()
     Check ($r.Code -eq 1 -and $r.Err -match 'give -Pr') "no -Pr or -Branch: exit 1 with a message (got $($r.Code): $($r.Err))"
     $r = Invoke-Script 'ok' @('-Branch', 'main')
     Check ($r.Code -eq 1 -and $r.Err -match 'main') "main: refused (got $($r.Code): $($r.Err))"
+    # #2590 review: a branch that would end its quoted argument and add gh flags is refused before any gh call.
+    foreach ($bad in @('x\" --ref main --repo someone/else', 'x" --repo someone/else', '--repo=a/b', 'refs/heads/main', 'a b')) {
+        $r = Invoke-Script 'ok' @('-Branch', $bad)
+        $log = if (Test-Path -LiteralPath $env:FAKE_GH_LOG) { Get-Content -Raw -LiteralPath $env:FAKE_GH_LOG } else { '' }
+        Check ($r.Code -eq 1 -and $r.Err -match 'not a plain branch name' -and $log -notmatch 'workflow run') "branch $bad : refused, nothing dispatched (got $($r.Code): $($r.Err); log: $log)"
+    }
+    $r = Invoke-Script 'ok' @('-Branch', 'feat/x_1.2-y')
+    Check ($r.Code -eq 0) "a branch with '/', '_', '.' and '-' is accepted (got $($r.Code): $($r.Err))"
 
     $r = Invoke-Script 'fail-dispatch' @('-Branch', 'feat-x')
     Check ($r.Code -eq 1 -and $r.Err -match 'dispatching the workflow failed' -and $r.Err -match 'HTTP 422') "a failing dispatch: exit 1 with gh's error (got $($r.Code): $($r.Err))"
@@ -100,6 +141,7 @@ try {
     if (-not $returned) { try { $null = & taskkill.exe /PID $chain.Id /T /F 2>&1 } catch { } }
     Check (-not $returned) 'the plain chain with a hanging gh does not return within 2.5 s (the failure the script prevents)'
 } finally {
+    $env:PATH = $oldPath
     Remove-Item Env:FAKE_GH_LOG, Env:FAKE_GH_MODE -ErrorAction SilentlyContinue
     Remove-Item -Recurse -Force $dir -ErrorAction SilentlyContinue
 }
