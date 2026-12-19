@@ -222,6 +222,34 @@ class ConversationViewModelTest {
     @After
     fun tearDown() = Dispatchers.resetMain()
 
+    /** #1846: only a read made during this visit counts; a rotation keeps the visit, a close ends it. */
+    @Test
+    fun aCloseEndsTheVisitsReadAndARotationKeepsIt() =
+        runTest {
+            val core = FakeThreadCore()
+            val vm = ConversationViewModel(core, FakeAppSettings(), THREAD, TestUndoClock())
+            assertTrue("the first read counts", vm.readThisVisit.value)
+            vm.shown()
+            assertTrue("a rotation (no close) keeps it", vm.readThisVisit.value)
+            vm.close()
+            assertFalse("the last visit's list is no longer this visit's", vm.readThisVisit.value)
+            vm.shown()
+            assertTrue("the reopen's read counts", vm.readThisVisit.value)
+        }
+
+    /** #1846: a read still running when the conversation closes never counts for a later visit. */
+    @Test
+    fun aReadFinishingAfterACloseDoesntCount() =
+        runTest {
+            val gate = kotlinx.coroutines.CompletableDeferred<Unit>()
+            val core = FakeThreadCore().apply { firstReadGate = gate }
+            val vm = ConversationViewModel(core, FakeAppSettings(), THREAD, TestUndoClock())
+            assertFalse(vm.readThisVisit.value)
+            vm.close()
+            gate.complete(Unit)
+            assertFalse("read before the close", vm.readThisVisit.value)
+        }
+
     /** #1135: asked twice for one offer (the tap's click, then the snackbar's coroutine), Undo runs once. */
     @Test
     fun anUndoAskedTwiceRunsOnceAndIsNoLongerOffered() =
