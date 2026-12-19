@@ -2473,6 +2473,12 @@ impl<'a> JmapSyncer<'a> {
     /// keeps and updates the rows it already holds (#1327 review).
     /// Adds to `held` the rows whose flag change was left out for a queued
     /// action.
+    ///
+    /// A row it adds to a synced folder, for an email older than the oldest
+    /// row that folder's paging stored, is listed as a search's row: it lies
+    /// outside that paging, and counted in it, it would push load-older's
+    /// position past an email never loaded (#2535). A folder whose first
+    /// sync hasn't run fetches its own rows, so its rows aren't listed.
     fn place(
         &self,
         e: &JmapEmail,
@@ -2482,6 +2488,9 @@ impl<'a> JmapSyncer<'a> {
         let mut n = 0usize;
         let rows = self.store.jmap_rows(self.account, &e.id)?;
         let mut wanted = Vec::new();
+        // Each new row's floor, read before any row is added: an added row
+        // would be its own folder's floor otherwise.
+        let mut below_floor = Vec::new();
         for (folder, mailbox) in self.store.jmap_mailboxes(self.account)? {
             if !e.mailbox_ids.iter().any(|m| m == &mailbox) {
                 continue;
@@ -2490,6 +2499,15 @@ impl<'a> JmapSyncer<'a> {
                 .store
                 .get_folder(folder)?
                 .is_some_and(|f| f.details.uidvalidity.is_some());
+            if synced
+                && !rows.iter().any(|r| r.folder_id == folder)
+                && self
+                    .store
+                    .jmap_paged_floor(folder)?
+                    .is_some_and(|floor| e.received_at < floor)
+            {
+                below_floor.push(folder);
+            }
             // A folder that holds mail counts as open even while it waits for its first
             // sync to run (again): else an email another client moves into it now would
             // be dropped from where it was and never reach it (#1347 review).
@@ -2516,6 +2534,9 @@ impl<'a> JmapSyncer<'a> {
             )?;
             if upserted.held_back {
                 held.push(upserted.id);
+            }
+            if below_floor.contains(&folder) {
+                self.store.mark_jmap_search_rows(&[upserted.id])?;
             }
             changed.insert(folder);
             n = n.saturating_add(1);
