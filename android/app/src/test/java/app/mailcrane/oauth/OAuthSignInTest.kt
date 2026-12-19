@@ -58,8 +58,27 @@ class OAuthSignInTest {
         assertFalse(OAuthSignIn.answersSignIn(null))
     }
 
+    // #2559: a lone surrogate anywhere makes a redirect answer nothing; a pair is fine.
+    @Test
+    fun onlyWellFormedUtf16AnswersTheSignIn() {
+        assertFalse(OAuthSignIn.answersSignIn(Uri.parse("app.mailcrane:/oauth2redirect?code=\uD800&state=b")))
+        assertFalse(OAuthSignIn.answersSignIn(Uri.parse("app.mailcrane:/oauth2redirect?code=a&state=b\uDC00")))
+        assertFalse(OAuthSignIn.answersSignIn(Uri.parse("app.mailcrane:/oauth2redirect?code=a&state=b&x=\uDE00\uD83D")))
+        assertTrue(OAuthSignIn.answersSignIn(Uri.parse("app.mailcrane:/oauth2redirect?code=a&state=b&x=\uD83D\uDE00")))
+    }
+
     // #2542: the code is read as the core reads it. One the core reads as empty (bytes that aren't UTF-8, only a
     // raw tab or newline) leaves the screen waiting, as the core keeps the sign-in open for the real redirect.
+    @Test
+    fun aLoginHintThatIsNotWellFormedUtf16IsNotSent() {
+        // #2565 review: a lone surrogate pasted into the email field would throw in the core's string converter.
+        assertNull(OAuthSignIn.hintToSend("ana\uD800@example.org"))
+        assertNull(OAuthSignIn.hintToSend("\uDC00"))
+        assertNull(OAuthSignIn.hintToSend(null))
+        assertEquals("ana@example.org", OAuthSignIn.hintToSend("ana@example.org"))
+        assertEquals("zo\u00eb\uD83D\uDE00@example.org", OAuthSignIn.hintToSend("zo\u00eb\uD83D\uDE00@example.org"))
+    }
+
     @Test
     fun aCodeTheCoreReadsAsEmptyDoesNotAnswerTheSignIn() {
         fun answers(query: String) = OAuthSignIn.answersSignIn(Uri.parse("app.mailcrane:/oauth2redirect?$query"))

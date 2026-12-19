@@ -17,6 +17,7 @@ import app.mailcrane.core.OAuthFailure
 import app.mailcrane.core.OAuthProviderConfig
 import app.mailcrane.core.ServerConfig
 import app.mailcrane.core.SetupRefusedException
+import app.mailcrane.core.wellFormedUtf16
 import app.mailcrane.oauth.OAuthResult
 import app.mailcrane.oauth.OAuthSignIn
 import app.mailcrane.oauth.PendingOAuth
@@ -154,22 +155,27 @@ class ManualSetupViewModel
             _state.value = emptyForm()
         }
 
-        fun onEmailChange(value: String) =
-            edit(Field.EMAIL) { copy(email = value, gmail = googleSignIn && core.isGmailAddress(value.trim())) }
+        // Each typed field keeps a pasted lone surrogate only as U+FFFD (#2565 review): every one of them reaches the
+        // core (the Gmail check on each edit, discovery, setup, the sign-in hint), whose string converter would throw
+        // on it and take the app down.
+        fun onEmailChange(value: String) {
+            val email = wellFormedUtf16(value)
+            edit(Field.EMAIL) { copy(email = email, gmail = googleSignIn && core.isGmailAddress(email.trim())) }
+        }
 
-        fun onDisplayNameChange(value: String) = edit(Field.DISPLAY_NAME) { copy(displayName = value) }
+        fun onDisplayNameChange(value: String) = edit(Field.DISPLAY_NAME) { copy(displayName = wellFormedUtf16(value)) }
 
-        fun onImapHostChange(value: String) = edit(Field.IMAP_HOST) { copy(imapHost = value) }
+        fun onImapHostChange(value: String) = edit(Field.IMAP_HOST) { copy(imapHost = wellFormedUtf16(value)) }
 
         fun onImapPortChange(value: String) = edit(Field.IMAP_PORT) { copy(imapPort = digits(value)) }
 
-        fun onSmtpHostChange(value: String) = edit(Field.SMTP_HOST) { copy(smtpHost = value) }
+        fun onSmtpHostChange(value: String) = edit(Field.SMTP_HOST) { copy(smtpHost = wellFormedUtf16(value)) }
 
         fun onSmtpPortChange(value: String) = edit(Field.SMTP_PORT) { copy(smtpPort = digits(value)) }
 
-        fun onUsernameChange(value: String) = edit(Field.USERNAME) { copy(username = value) }
+        fun onUsernameChange(value: String) = edit(Field.USERNAME) { copy(username = wellFormedUtf16(value)) }
 
-        fun onPasswordChange(value: String) = edit(Field.PASSWORD) { copy(password = value) }
+        fun onPasswordChange(value: String) = edit(Field.PASSWORD) { copy(password = wellFormedUtf16(value)) }
 
         fun onJmapChange(value: Boolean) =
             _state.update {
@@ -186,7 +192,7 @@ class ManualSetupViewModel
             }
 
         // The core reports a bad JMAP server under the incoming-server field.
-        fun onJmapServerChange(value: String) = edit(Field.IMAP_HOST) { copy(jmapServer = value) }
+        fun onJmapServerChange(value: String) = edit(Field.IMAP_HOST) { copy(jmapServer = wellFormedUtf16(value)) }
 
         fun onTogglePasswordVisible() = _state.update { it.copy(passwordVisible = !it.passwordVisible) }
 

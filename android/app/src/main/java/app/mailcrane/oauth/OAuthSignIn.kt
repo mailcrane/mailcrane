@@ -11,6 +11,7 @@ import androidx.browser.customtabs.CustomTabsIntent
 import app.mailcrane.BuildConfig
 import app.mailcrane.core.OAuthFailure
 import app.mailcrane.core.OAuthProviderConfig
+import app.mailcrane.core.isWellFormedUtf16
 import app.mailcrane.core.oauthBegin
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
@@ -201,7 +202,7 @@ object OAuthSignIn {
     ): Long? {
         val url =
             try {
-                Uri.parse(oauthBegin(provider, loginHint).url)
+                Uri.parse(oauthBegin(provider, hintToSend(loginHint)).url)
             } catch (_: OAuthFailure) {
                 return null
             }
@@ -209,6 +210,14 @@ object OAuthSignIn {
         if (!open(context, url)) return null
         return begin(owner, url.getQueryParameter("state"))
     }
+
+    /**
+     * The login hint passed to the core: none for one that isn't well-formed UTF-16 (#2565 review). The email field
+     * takes a pasted lone surrogate, and the core's string converter would throw on it, outside the `OAuthFailure`
+     * [start] catches, and take the app down. A hint only fills in the provider's sign-in page, so it can go.
+     */
+    @VisibleForTesting
+    internal fun hintToSend(loginHint: String?): String? = loginHint?.takeIf { isWellFormedUtf16(it) }
 
     // The tab opens in a task of its own (#1953 review): MainActivity is singleTask, so a launcher tap brings
     // its task back to MainActivity and closes what's above it, which would close a tab left open there while
@@ -251,9 +260,13 @@ object OAuthSignIn {
      * (RFC 6749 §4.1.2). One with neither is ignored, not handed to the core or reported (#2504
      * review): the core refuses it and keeps the sign-in open, so the real redirect that follows
      * must still find its screen waiting.
+     *
+     * One whose text isn't well-formed UTF-16 is ignored too (#2559): another app can send a lone
+     * surrogate, which no browser redirect holds, and the core's string converter would throw on it,
+     * outside the `OAuthFailure` the activity catches, and take the app down.
      */
     fun answersSignIn(uri: Uri?): Boolean {
-        if (uri == null || !uri.isHierarchical) return false
+        if (uri == null || !uri.isHierarchical || !isWellFormedUtf16(uri.toString())) return false
         // The core trims spaces and C0 controls from both ends of the whole URL first (#2542 review): with no
         // fragment, the end of the URL is the end of the query.
         val query = uri.encodedQuery ?: return false

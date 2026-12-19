@@ -5,6 +5,7 @@ import android.content.Context
 import android.content.pm.PackageManager
 import android.provider.ContactsContract
 import androidx.core.content.ContextCompat
+import app.mailcrane.core.wellFormedUtf16
 import dagger.hilt.android.qualifiers.ApplicationContext
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
@@ -81,9 +82,7 @@ class AndroidDeviceContacts
                 try {
                     context.contentResolver.query(uri, projection, null, null, null)?.use { cursor ->
                         while (cursor.moveToNext() && out.size < limit) {
-                            val email = cursor.getString(1)?.trim().orEmpty()
-                            if ('@' !in email) continue
-                            out += RecipientSuggestion(cursor.getString(0).orEmpty(), email, fromDevice = true)
+                            out += deviceSuggestion(cursor.getString(0), cursor.getString(1)) ?: continue
                         }
                     }
                 } catch (_: SecurityException) {
@@ -93,6 +92,19 @@ class AndroidDeviceContacts
             }
         }
     }
+
+/**
+ * One device contact as a suggestion, or null without an address. Any app with WRITE_CONTACTS can write these, so a
+ * lone surrogate becomes U+FFFD: the core's UTF-8 encoder would throw on it once the address is used (#2559).
+ */
+internal fun deviceSuggestion(
+    name: String?,
+    address: String?,
+): RecipientSuggestion? {
+    val email = wellFormedUtf16(address?.trim().orEmpty())
+    if ('@' !in email) return null
+    return RecipientSuggestion(wellFormedUtf16(name.orEmpty()), email, fromDevice = true)
+}
 
 /**
  * Past correspondents first (they are ranked), then device contacts not already listed, without

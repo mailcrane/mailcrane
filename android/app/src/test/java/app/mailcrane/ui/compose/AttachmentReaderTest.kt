@@ -193,6 +193,15 @@ class AttachmentReaderTest {
             )
         }
 
+    // #2564: a provider's name with a lone surrogate would throw in UniFFI's UTF-8 encoder; it's shown as U+FFFD.
+    @Test
+    fun aNameWithALoneSurrogateIsReadInWithAReplacementCharacter() =
+        runTest {
+            serve("broken") { CountingStream(4) }
+            val picked = readAttachments(app, listOf(uri("broken")))
+            assertEquals(listOf("re\uFFFDport.pdf"), picked.files.map { it.filename })
+        }
+
     @Test
     fun aMixedPickKeepsTheFilesThatFitAndAnEmptyNameFallsBack() =
         runTest {
@@ -592,6 +601,7 @@ class AttachmentReaderTest {
                 "fails" to ("fails.bin" to 10L),
                 "nostream" to ("nostream.bin" to null),
                 "small" to ("small.bin" to 23L),
+                "broken" to ("re\uD800port.pdf" to 4L),
                 "unnamed" to ("" to -1L),
             )
     }

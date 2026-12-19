@@ -7,6 +7,7 @@ import android.net.Uri
 import android.os.Process
 import android.provider.OpenableColumns
 import app.mailcrane.core.ComposeAttachment
+import app.mailcrane.core.wellFormedUtf16
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -286,7 +287,7 @@ private fun readOne(
             .query(uri, arrayOf(OpenableColumns.DISPLAY_NAME, OpenableColumns.SIZE), null, null, null)
             ?.use {
                 if (it.moveToFirst()) {
-                    name = it.getString(0)?.takeIf(String::isNotBlank) ?: name
+                    name = it.getString(0)?.takeIf(String::isNotBlank)?.let(::wellFormedUtf16) ?: name
                     if (!it.isNull(1)) size = it.getLong(1).takeIf { s -> s >= 0 }
                 }
             }
@@ -301,7 +302,8 @@ private fun readOne(
                 val seen = left + 1 + countAtMost(it, MAX_ATTACHMENT_BYTES - left - 1, stopped)
                 return refuse(RefusedReason.TOO_LARGE, seen.takeIf { n -> n <= MAX_ATTACHMENT_BYTES })
             }
-            ReadOutcome.Read(ComposeAttachment(name, resolver.getType(uri) ?: "application/octet-stream", bytes))
+            val type = resolver.getType(uri)?.let(::wellFormedUtf16) ?: "application/octet-stream"
+            ReadOutcome.Read(ComposeAttachment(name, type, bytes))
         }
     } catch (e: CancellationException) {
         throw e
