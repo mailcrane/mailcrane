@@ -300,38 +300,46 @@ object OAuthSignIn {
 
     /**
      * The core's `form_decode`: tabs and newlines dropped first (so one inside an escape doesn't split it), `+` a
-     * space, `%XX` a byte, an escape that isn't one kept as it is; null when the bytes aren't UTF-8.
+     * space, `%XX` a byte, an escape that isn't one kept as it is; null when the bytes aren't UTF-8. It works in one
+     * buffer, decoding in place, and wipes that buffer and the one it checks UTF-8 into before it returns (#2558
+     * review); the redirect `String` it reads can't be wiped.
      */
     private fun formDecode(raw: String): ByteArray? {
-        val input = raw.toByteArray(Charsets.UTF_8).filter { it != TAB && it != LF && it != CR }
-        val out = java.io.ByteArrayOutputStream(input.size)
+        val buf = raw.toByteArray(Charsets.UTF_8)
+        var size = 0
+        for (b in buf) {
+            if (b != TAB && b != LF && b != CR) buf[size++] = b
+        }
+        // What is written never runs ahead of what is read, so the bytes still to read stay as they were.
+        var n = 0
         var i = 0
-        while (i < input.size) {
-            val b = input[i]
-            val hi = input.getOrNull(i + 1)?.let(::hexValue)
-            val lo = input.getOrNull(i + 2)?.let(::hexValue)
+        while (i < size) {
+            val b = buf[i]
+            val hi = if (i + 1 < size) hexValue(buf[i + 1]) else null
+            val lo = if (i + 2 < size) hexValue(buf[i + 2]) else null
             when {
-                b == PLUS -> out.write(' '.code)
+                b == PLUS -> buf[n++] = SPACE
                 b == PERCENT && hi != null && lo != null -> {
-                    out.write(hi shl 4 or lo)
+                    buf[n++] = (hi shl 4 or lo).toByte()
                     i += 2
                 }
-                else -> out.write(b.toInt())
+                else -> buf[n++] = b
             }
             i++
         }
-        val bytes = out.toByteArray()
+        val bytes = buf.copyOf(n)
+        buf.fill(0)
+        // UTF-8 gives at most one char per byte, so this buffer is big enough.
+        val chars = java.nio.CharBuffer.allocate(n)
+        val decoder =
+            Charsets.UTF_8
+                .newDecoder()
+                .onMalformedInput(java.nio.charset.CodingErrorAction.REPORT)
+                .onUnmappableCharacter(java.nio.charset.CodingErrorAction.REPORT)
         val utf8 =
-            try {
-                Charsets.UTF_8
-                    .newDecoder()
-                    .onMalformedInput(java.nio.charset.CodingErrorAction.REPORT)
-                    .onUnmappableCharacter(java.nio.charset.CodingErrorAction.REPORT)
-                    .decode(java.nio.ByteBuffer.wrap(bytes))
-                true
-            } catch (_: java.nio.charset.CharacterCodingException) {
-                false
-            }
+            !decoder.decode(java.nio.ByteBuffer.wrap(bytes), chars, true).isError &&
+                !decoder.flush(chars).isError
+        chars.array().fill('\u0000')
         return if (utf8) bytes else null.also { bytes.fill(0) }
     }
 
@@ -347,5 +355,6 @@ object OAuthSignIn {
     private const val LF = '\n'.code.toByte()
     private const val CR = '\r'.code.toByte()
     private const val PLUS = '+'.code.toByte()
+    private const val SPACE = ' '.code.toByte()
     private const val PERCENT = '%'.code.toByte()
 }
