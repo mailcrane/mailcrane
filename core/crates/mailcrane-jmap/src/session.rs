@@ -34,11 +34,16 @@ pub struct Session {
 /// The session URL for what the user typed: a domain becomes
 /// `https://<domain>/.well-known/jmap` (RFC 8620 §2.2), and so does an
 /// `https:` URL without a path; an `https:` URL with a path is used as
-/// given.
+/// given. One with a user name or password is refused (#2560): the URL is
+/// stored with the account, so a password in it would sit in plain text
+/// outside the keystore.
 pub fn session_url(input: &str) -> Result<url::Url, JmapError> {
     let t = input.trim();
     if t.to_ascii_lowercase().starts_with("https://") {
         let mut url = url::Url::parse(t).map_err(|_| JmapError::InvalidUrl)?;
+        if !url.username().is_empty() || url.password().is_some() {
+            return Err(JmapError::InvalidUrl);
+        }
         if url.path() == "/" && url.query().is_none() {
             url.set_path("/.well-known/jmap");
         }
@@ -154,6 +159,27 @@ mod tests {
         ] {
             assert_eq!(session_url(bad), Err(JmapError::InvalidUrl), "{bad}");
         }
+    }
+
+    /// #2560: a URL with a user name or password is refused. The password
+    /// would otherwise be stored with the account's session URL, in plain
+    /// text outside the keystore.
+    #[test]
+    fn a_url_with_userinfo_is_refused() {
+        for bad in [
+            "https://u:p@jmap.example.org/",
+            "https://u@jmap.example.org/",
+            "https://:p@jmap.example.org/",
+            "https://u:p@api.example.org/jmap/session",
+            "HTTPS://u:p@jmap.example.org",
+        ] {
+            assert_eq!(session_url(bad), Err(JmapError::InvalidUrl), "{bad}");
+        }
+        // An @ in the path is not userinfo.
+        assert_eq!(
+            session_url("https://api.example.org/jmap/@me").map(|u| u.to_string()),
+            Ok("https://api.example.org/jmap/@me".to_owned())
+        );
     }
 
     /// #1519 review: a session listing two thousand shared accounts, each
