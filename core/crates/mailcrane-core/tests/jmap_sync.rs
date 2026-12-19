@@ -1697,10 +1697,11 @@ async fn a_stored_session_url_with_userinfo_or_a_query_still_takes_a_new_passwor
         .await
         .expect("server");
     // #2570 review: nor one stored with a query or a fragment, which setup
-    // now refuses too.
+    // now refuses too. Such a URL names the session resource by its path,
+    // since a bare host with a query is not taken for `/.well-known/jmap`.
     for stored in [
         server.base_url().replacen("https://", "https://old:pw@", 1),
-        format!("{}?access_token=old#frag", server.base_url()),
+        format!("{}/jmap/session?access_token=old#frag", server.base_url()),
     ] {
         assert_ne!(stored, server.base_url());
         a_stored_session_url_takes_a_new_password(&server, &stored).await;
