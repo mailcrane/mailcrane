@@ -126,6 +126,33 @@ pub async fn complete(
     extra_roots: &[Vec<u8>],
     timeout: Duration,
 ) -> Result<Tokens, OAuthError> {
+    let code = checked_code(pending, redirect_url)?;
+    let body = form(&[
+        ("grant_type", "authorization_code"),
+        ("code", code.as_str()),
+        ("redirect_uri", &pending.provider.redirect_uri),
+        ("client_id", &pending.provider.client_id),
+        ("code_verifier", pending.verifier.as_str()),
+    ]);
+    token_request(&pending.provider, body, extra_roots, timeout).await
+}
+
+/// Runs every check [`complete`] runs before it sends anything, and sends
+/// nothing: `Ok` when [`complete`] would go on to exchange the code. The FFI
+/// runs it before it uses up the started sign-in (#2504), so a redirect it
+/// refuses here (another redirect URI, no code) leaves that sign-in for the
+/// real redirect. [`OAuthError::Denied`] is the provider's answer to this
+/// sign-in, so it counts as used.
+pub fn check_redirect(pending: &PendingAuth, redirect_url: &str) -> Result<(), OAuthError> {
+    checked_code(pending, redirect_url).map(drop)
+}
+
+/// The code of a redirect that passed [`complete`]'s checks: for our
+/// redirect URI, with our `state`, no error and a code. Wiped when dropped.
+fn checked_code(
+    pending: &PendingAuth,
+    redirect_url: &str,
+) -> Result<Zeroizing<String>, OAuthError> {
     let expected =
         url::Url::parse(&pending.provider.redirect_uri).map_err(|_| OAuthError::InvalidProvider)?;
     let (redirect, query) = split_redirect(redirect_url).ok_or(OAuthError::MalformedRedirect)?;
@@ -142,18 +169,10 @@ pub async fn complete(
     }
     // Single-use and bound to the verifier: the decoded copy is wiped
     // (#2239), and so is the request body that carries both (#2398).
-    let code = query
+    query
         .code
         .filter(|c| !c.is_empty())
-        .ok_or(OAuthError::MalformedRedirect)?;
-    let body = form(&[
-        ("grant_type", "authorization_code"),
-        ("code", code.as_str()),
-        ("redirect_uri", &pending.provider.redirect_uri),
-        ("client_id", &pending.provider.client_id),
-        ("code_verifier", pending.verifier.as_str()),
-    ]);
-    token_request(&pending.provider, body, extra_roots, timeout).await
+        .ok_or(OAuthError::MalformedRedirect)
 }
 
 /// Whether a redirect is for our redirect URI (RFC 6749 §10.12, RFC 8252
@@ -186,8 +205,9 @@ fn host(url: &url::Url) -> Option<&str> {
 /// The `state` of the redirect a browser handed back, or `None` if it isn't
 /// a URL or has none. The FFI looks a pending sign-in up by it. Reads the
 /// redirect as [`complete`] does, so the code it passes is wiped too
-/// (#2239). It checks nothing else: [`complete`] is the one check that the
-/// redirect is ours.
+/// (#2239). It checks nothing else: [`check_redirect`] and [`complete`]
+/// check that the redirect is ours, so the FFI runs [`check_redirect`]
+/// before it uses up the sign-in this finds (#2504).
 pub fn redirect_state(redirect_url: &str) -> Option<String> {
     // Not secret once the redirect has come back: a plain copy.
     let (_, query) = split_redirect(redirect_url)?;
@@ -668,6 +688,43 @@ mod tests {
                     "{ours}: {url}"
                 );
             }
+        }
+    }
+
+    /// #2504: `check_redirect` gives `complete`'s answer for every redirect
+    /// `complete` refuses before sending anything, and `Ok` for one it
+    /// would exchange.
+    #[tokio::test]
+    async fn check_redirect_answers_as_complete_does_before_the_exchange() {
+        let (_, pending) = begin(&provider("https://127.0.0.1:9/token"), None).expect("begin");
+        let state = pending.state();
+        for redirect in [
+            format!("app.mailcrane://evil/oauth2redirect?code=c&state={state}"),
+            format!("app.mailcrane://x@/oauth2redirect?code=c&state={state}"),
+            format!("https://evil.example.org/oauth2redirect?code=c&state={state}"),
+            format!("app.mailcrane:/other?code=c&state={state}"),
+            format!("app.mailcrane:/oauth2redirect?state={state}"),
+            format!("app.mailcrane:/oauth2redirect?code=&state={state}"),
+            "app.mailcrane:/oauth2redirect?code=c&state=forged".to_owned(),
+            "app.mailcrane:/oauth2redirect?code=c".to_owned(),
+            format!("app.mailcrane:/oauth2redirect?error=access_denied&state={state}"),
+            "not a url".to_owned(),
+        ] {
+            let checked = check_redirect(&pending, &redirect).err();
+            assert!(checked.is_some(), "{redirect}");
+            assert_eq!(
+                checked,
+                complete(&pending, &redirect, &[], Duration::from_secs(1))
+                    .await
+                    .err(),
+                "{redirect}"
+            );
+        }
+        for ours in [
+            format!("app.mailcrane:/oauth2redirect?code=c&state={state}"),
+            format!("app.mailcrane:///oauth2redirect?code=c&state={state}"),
+        ] {
+            assert_eq!(check_redirect(&pending, &ours), Ok(()), "{ours}");
         }
     }
 

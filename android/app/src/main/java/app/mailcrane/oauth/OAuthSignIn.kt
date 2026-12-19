@@ -232,7 +232,17 @@ object OAuthSignIn {
             }
         }
 
-    /** Whether [uri] is a redirect to us at all (the core checks the rest, `state` first). */
+    /**
+     * Whether [uri] is a redirect to us at all (the core checks the rest, `state` first). Our
+     * redirect has no authority (RFC 8252 §7.1), so one naming a host, a port or userinfo is
+     * refused, as the core refuses it (#2505); an empty authority (`app.mailcrane:///...`) names
+     * none.
+     */
     fun isRedirect(uri: Uri?): Boolean =
-        uri != null && uri.scheme == REDIRECT_URI.substringBefore(':') && uri.path == REDIRECT_URI.substringAfter(':')
+        uri != null &&
+            uri.scheme == REDIRECT_URI.substringBefore(':') &&
+            uri.host.isNullOrEmpty() &&
+            uri.port == -1 &&
+            uri.userInfo.isNullOrEmpty() &&
+            uri.path == REDIRECT_URI.substringAfter(':')
 }

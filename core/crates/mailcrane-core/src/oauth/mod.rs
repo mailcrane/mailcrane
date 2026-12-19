@@ -20,7 +20,8 @@ mod revoking;
 mod tokens;
 
 pub use flow::{
-    begin, complete, redirect_state, refresh, revoke, AuthRequest, PendingAuth, Tokens,
+    begin, check_redirect, complete, redirect_state, refresh, revoke, AuthRequest, PendingAuth,
+    Tokens,
 };
 pub use provider::OAuthProvider;
 pub use revoking::{revocations_settled, revocations_under_way, Revoking};

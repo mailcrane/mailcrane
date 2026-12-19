@@ -32,6 +32,16 @@ class OAuthSignInTest {
         assertFalse(OAuthSignIn.isRedirect(null))
     }
 
+    // #2505: our redirect has no authority, so one naming a host, a port or
+    // userinfo isn't ours; an empty authority names none and still is.
+    @Test
+    fun aRedirectWithAnAuthorityIsRefused() {
+        assertFalse(OAuthSignIn.isRedirect(Uri.parse("app.mailcrane://evil/oauth2redirect?code=a&state=b")))
+        assertFalse(OAuthSignIn.isRedirect(Uri.parse("app.mailcrane://x@/oauth2redirect?code=a&state=b")))
+        assertFalse(OAuthSignIn.isRedirect(Uri.parse("app.mailcrane://:443/oauth2redirect?code=a&state=b")))
+        assertTrue(OAuthSignIn.isRedirect(Uri.parse("app.mailcrane:///oauth2redirect?code=a&state=b")))
+    }
+
     @Test
     fun theRedirectUriIsAPrivateUseScheme() {
         // RFC 8252 §7.1: reverse domain of the app, single slash.
