@@ -92,6 +92,23 @@ try {
     $r = Invoke-Script 'ok' @('-Pr', '77')
     Check ($r.Code -eq 0 -and $r.Out -match 'run 222' -and (Get-Content -Raw -LiteralPath $env:FAKE_GH_LOG) -match '--ref feat-x') "-Pr: reads the head branch, then dispatches (got $($r.Code): $($r.Out) $($r.Err))"
 
+    # #2593: -Compare passes compare=true and the PR number; a plain run passes neither.
+    $r = Invoke-Script 'ok' @('-Pr', '77')
+    $log = Get-Content -Raw -LiteralPath $env:FAKE_GH_LOG
+    Check ($log -notmatch 'compare=true' -and $log -notmatch ' -f ') "no -Compare: no -f inputs (log: $log)"
+    $r = Invoke-Script 'ok' @('-Pr', '77', '-Compare')
+    $log = Get-Content -Raw -LiteralPath $env:FAKE_GH_LOG
+    Check ($r.Code -eq 0 -and $r.Out -match 'run 222' -and $log -match '--ref feat-x -f compare=true -f pr=77') "-Compare: dispatches with compare=true and pr=77 (got $($r.Code): $($r.Out) $($r.Err); log: $log)"
+    $r = Invoke-Script 'ok' @('-Branch', 'feat-x', '-Compare')
+    $log = if (Test-Path -LiteralPath $env:FAKE_GH_LOG) { Get-Content -Raw -LiteralPath $env:FAKE_GH_LOG } else { '' }
+    Check ($r.Code -eq 1 -and $r.Err -match '-Compare needs -Pr' -and $log -notmatch 'workflow run') "-Compare with only -Branch: refused, nothing dispatched (got $($r.Code): $($r.Err))"
+    $r = Invoke-Script 'ok' @('-Pr', '77', '-Branch', 'other-branch', '-Compare')
+    $log = Get-Content -Raw -LiteralPath $env:FAKE_GH_LOG
+    Check ($r.Code -eq 0 -and $log -match '--ref feat-x -f compare=true' -and $log -notmatch 'other-branch') "-Compare takes the branch from the PR, not -Branch (got $($r.Code): $($r.Err); log: $log)"
+    $r = Invoke-Script 'fork' @('-Pr', '78', '-Compare')
+    $log = Get-Content -Raw -LiteralPath $env:FAKE_GH_LOG
+    Check ($r.Code -eq 1 -and $log -notmatch 'workflow run') "-Compare of a fork's PR: refused too (got $($r.Code): $($r.Err))"
+
     $r = Invoke-Script 'fork' @('-Pr', '78')
     $log = Get-Content -Raw -LiteralPath $env:FAKE_GH_LOG
     Check ($r.Code -eq 1 -and $r.Err -match 'not a branch of mailcrane/mailcrane' -and $log -notmatch 'workflow run') "-Pr of a fork: refused, nothing dispatched (got $($r.Code): $($r.Err))"
