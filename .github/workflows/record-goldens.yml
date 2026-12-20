@@ -16,7 +16,7 @@
 #   gh run download <run id> -n golden-compare -D .worktrees/qa-artifacts/<pr>-<sha7>-goldens
 # and posts the images with qa-shots.ps1 after its dry-run review (#915, #936).
 # Run on demand only, by QA or the lead: never per push (#474 rule 130). Its run
-# is named "Compare goldens", which push-goldens.yml skips.
+# is named "Compare goldens" (plus " <run_id>"), which push-goldens.yml skips by that prefix.
 #
 # Why on the branch, not on main: a run's caches belong to its ref. A run on main
 # that builds a PR's code could write main's caches (the PR's Gradle reaches the
@@ -27,8 +27,11 @@
 # It records the goldens and uploads them as the `goldens` artifact (or the
 # compare images as `golden-compare`); nothing is pushed from here.
 name: Record goldens
-# push-goldens.yml skips a run by this exact name: change both together.
-run-name: ${{ inputs.compare && 'Compare goldens' || 'Record goldens' }}
+# push-goldens.yml skips a run whose name starts with 'Compare goldens': change both together. The run_id input
+# (record-goldens.ps1 makes it, #2599) is appended after a space so the script finds its own run by title. An
+# expression can't test for hex, so the title takes the id only when it is exactly 32 characters long, and the first
+# step of the job fails the run unless it is 32 hex characters (or empty). The title is only ever read by its prefix.
+run-name: ${{ inputs.compare && 'Compare goldens' || 'Record goldens' }}${{ length(inputs.run_id) == 32 && format(' {0}', inputs.run_id) || '' }}
 
 on:
   workflow_dispatch:
@@ -39,6 +42,10 @@ on:
         default: false
       pr:
         description: The PR number this branch must belong to (optional; QA passes it so the wrong branch fails)
+        type: string
+        default: ''
+      run_id:
+        description: Added to the run name so record-goldens.ps1 finds its own run (32 hex characters, optional; #2599)
         type: string
         default: ''
 
@@ -64,6 +71,18 @@ jobs:
       contents: read
       pull-requests: read
     steps:
+      # The run name carries run_id (#2599); only 32 hex characters (or none) are accepted.
+      - name: The run id is 32 hex characters or empty
+        env:
+          RUN_ID: ${{ inputs.run_id }}
+        run: |
+          set -eu
+          case "$RUN_ID" in
+            '') ;;
+            *[!0-9a-f]*) echo "::error::run_id must be 32 lowercase hex characters."; exit 1 ;;
+            *) [ "${#RUN_ID}" = 32 ] || { echo "::error::run_id must be 32 lowercase hex characters."; exit 1; } ;;
+          esac
+
       - name: The branch belongs to an open fleet PR from this repository
         env:
           GH_TOKEN: ${{ github.token }}

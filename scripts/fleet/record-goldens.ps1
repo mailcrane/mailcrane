@@ -10,11 +10,14 @@ twice on 13 Dec (about 115 minutes in all): one gh call that never returned held
 puts a timeout on every gh call (a hung gh and its children are killed) and a deadline on the wait for the new
 run, and always ends.
 
-It reads the branch's recent record-goldens runs, dispatches, then polls the run list until a run id
-that wasn't there before appears. It prints `record-goldens: run <id> <url>` and exits 0.
+It makes a random id (32 hex characters, made here, never a parameter), dispatches with `-f run_id=<id>`, and polls
+the run list until a run whose title ends with ` <id>` appears (the workflow puts the id at the end of its run
+name, #2599). Another run dispatched on the branch meanwhile, by another seat or the maintainer, is never taken
+for this one. A run that was already in the list before the dispatch is skipped too, as a second guard. It prints `record-goldens: run <id> <url>` and exits 0.
 
 Exit codes: 0 the run id was printed; 1 a gh call failed or the arguments are wrong; 2 a gh call timed out or
-no new run appeared before the deadline (the message says which, and whether the dispatch may have gone through:
+no run with this script's id appeared before the deadline (a second dispatch of the same mode on the branch is
+queued or cancels this one, so that case ends here too; the message says which, and whether the dispatch may have gone through:
 check `gh run list --workflow record-goldens.yml --branch <b>` before dispatching again).
 
 .PARAMETER Pr
@@ -37,6 +40,9 @@ The longest to wait for the new run to show up in the run list. Default 120.
 
 .PARAMETER PollSeconds
 Seconds between run-list polls. Default 5.
+
+A branch whose record-goldens.yml predates the `run_id` input makes the dispatch fail with HTTP 422 "Unexpected
+inputs" (exit 1): merge main into the branch first.
 
 The repo is always mailcrane/mailcrane, and gh is the first gh program on PATH, resolved to its full path (a
 test puts a fake one first on PATH). Neither is a parameter or read from anywhere else (#2590): the seats run
@@ -117,7 +123,7 @@ function Invoke-GhOrStop([string[]] $GhArgs, [string] $What, [string] $MaybeDone
 }
 
 function Get-RunIds([string] $Ref, [string] $MaybeDone = '') {
-    $json = Invoke-GhOrStop @('run', 'list', '--repo', $Repo, '--workflow', $Workflow, '--branch', $Ref, '--event', 'workflow_dispatch', '--limit', '20', '--json', 'databaseId,url') 'listing the runs' $MaybeDone
+    $json = Invoke-GhOrStop @('run', 'list', '--repo', $Repo, '--workflow', $Workflow, '--branch', $Ref, '--event', 'workflow_dispatch', '--limit', '20', '--json', 'databaseId,url,displayTitle') 'listing the runs' $MaybeDone
     try { return @($json | ConvertFrom-Json | ForEach-Object { $_ }) } catch { Stop-Script 1 "gh's run list isn't JSON: $json" }
 }
 
@@ -140,19 +146,25 @@ if ($Branch -cnotmatch '^[A-Za-z0-9._/][A-Za-z0-9._/-]*$' -or $Branch -match '^r
 }
 
 $before = @(Get-RunIds $Branch | ForEach-Object { "$($_.databaseId)" })
+# The run's own id (#2599): the workflow appends it to the run name, so this script finds its run by title and not
+# by "the newest run on the branch", which another dispatch could be.
+$runId = [guid]::NewGuid().ToString('N')
 $dispatch = @('workflow', 'run', $Workflow, '--repo', $Repo, '--ref', $Branch)
 if ($Compare) { $dispatch += @('-f', 'compare=true', '-f', "pr=$Pr") }
+$dispatch += @('-f', "run_id=$runId")
 $null = Invoke-GhOrStop $dispatch 'dispatching the workflow' 'It may still have started: look at the run list before dispatching again.'
 $deadline = [datetime]::UtcNow.AddSeconds($DeadlineSeconds)
 while ($true) {
-    $new = @(Get-RunIds $Branch 'The workflow was already dispatched and may be running: do not dispatch again, look at the run list.' | Where-Object { "$($_.databaseId)" -notin $before })
-    if ($new.Count -gt 0) {
-        $run = @($new | Sort-Object { [int64] $_.databaseId } -Descending)[0]
+    # A title without displayTitle (an old gh) is no match. The suffix needs the space before the id.
+    $mine = @(Get-RunIds $Branch 'The workflow was already dispatched and may be running: do not dispatch again, look at the run list.' |
+        Where-Object { "$($_.databaseId)" -notin $before -and $_.displayTitle -and "$($_.displayTitle)".EndsWith(" $runId", [StringComparison]::Ordinal) })
+    if ($mine.Count -gt 0) {
+        $run = $mine[0]
         Write-Output "record-goldens: run $($run.databaseId) $($run.url)"
         exit 0
     }
     if ([datetime]::UtcNow -ge $deadline) {
-        Stop-Script 2 "no new $Workflow run appeared for $Branch within $DeadlineSeconds s. The dispatch may still have gone through: check gh run list --workflow $Workflow --branch $Branch before dispatching again."
+        Stop-Script 2 "no $Workflow run with its own id appeared for $Branch within $DeadlineSeconds s. The dispatch may still have gone through: check gh run list --workflow $Workflow --branch $Branch before dispatching again."
     }
     Start-Sleep -Seconds $PollSeconds
 }
