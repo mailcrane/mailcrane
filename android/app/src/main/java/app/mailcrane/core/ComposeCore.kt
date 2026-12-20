@@ -254,14 +254,19 @@ class UniffiComposeCore(
         new: String?,
         quoteHeader: String?,
         kind: DraftKind?,
-    ): String =
-        app.mailcrane.core.swapSignature(
-            wellFormedUtf16(body),
-            old?.let(::wellFormedUtf16),
-            new?.let(::wellFormedUtf16),
-            quoteHeader?.let(::wellFormedUtf16),
-            kind,
-        )
+    ): String {
+        val clean = wellFormedUtf16(body)
+        val swapped =
+            app.mailcrane.core.swapSignature(
+                clean,
+                old?.let(::wellFormedUtf16),
+                new?.let(::wellFormedUtf16),
+                quoteHeader?.let(::wellFormedUtf16),
+                kind,
+            )
+        // Nothing swapped stays the very body passed in: compose compares them to tell a kept signature (#2571).
+        return if (swapped == clean) body else swapped
+    }
 
     override suspend fun saveDraft(
         draftId: Long?,
