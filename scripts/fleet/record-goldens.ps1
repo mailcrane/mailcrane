@@ -164,7 +164,7 @@ if ($d.Code -ne 0) {
 }
 $deadline = [datetime]::UtcNow.AddSeconds($DeadlineSeconds)
 while ($true) {
-    # A title without displayTitle (an old gh) is no match. The suffix needs the space before the id.
+    # A run listed without a displayTitle is no match (a gh too old to know the field fails the list call instead). The suffix needs the space before the id.
     $mine = @(Get-RunIds $Branch 'The workflow was already dispatched and may be running: do not dispatch again, look at the run list.' |
         Where-Object { "$($_.databaseId)" -notin $before -and $_.displayTitle -and "$($_.displayTitle)".EndsWith(" $runId", [StringComparison]::Ordinal) })
     if ($mine.Count -gt 0) {
