@@ -104,11 +104,21 @@ class ComposeContentTest {
         state = state.copy(to = RecipientFieldState(chips = listOf(good, bad)))
         compose.onNodeWithTag("compose-draft-not-synced").assertTextEquals(note)
 
-        // Text not yet made a chip is saved in the draft too (#2574 self-review).
-        state = state.copy(to = RecipientFieldState(chips = listOf(good), input = " bo ", inputValid = false))
-        compose.onNodeWithTag("compose-draft-not-synced").assertTextEquals(note)
-        state = state.copy(to = RecipientFieldState(chips = listOf(good), input = "bo@example.org", inputValid = true))
-        compose.onNodeWithTag("compose-draft-not-synced").assertDoesNotExist()
+        // Typing an address never shows it: each step on the way is half an address (#2609 review). Leaving the
+        // field makes the text a chip, which counts as above.
+        for (typed in listOf("b", "bo", "bob@", "bob@example.", "bob@example.org")) {
+            state =
+                state.copy(
+                    to =
+                        RecipientFieldState(
+                            chips = listOf(good),
+                            input = typed,
+                            inputValid =
+                                '.' in typed.substringAfter('@', ""),
+                        ),
+                )
+            compose.onNodeWithTag("compose-draft-not-synced").assertDoesNotExist()
+        }
 
         // A chip that's only one too many parses on its own, and the core uploads it.
         val extra = RecipientChip("x@example.org", "", "x@example.org", RecipientProblem.TOO_MANY)

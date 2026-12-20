@@ -624,12 +624,18 @@ async fn a_recipient_that_does_not_parse_keeps_the_draft_on_this_device() {
         edited.body = format!("Edited with {bad}");
         save_draft(&store, account, Some(id), &edited, NOW).expect("saved");
         let report = upload(&imap, &store, account, NOW).await;
-        assert_eq!((report.uploaded, report.remaining), (0, 1), "{bad}");
+        // Parked until an edit: not work that keeps a replay polling (#2609 review).
+        assert_eq!((report.uploaded, report.remaining), (0, 0), "{bad}");
+        assert!(!store.has_server_work(account).expect("work"), "{bad}");
         // The copy on the server still lists every recipient.
         assert_eq!(live_drafts(&imap).await, first, "{bad}");
         let draft = store.get_draft(id).expect("store").expect("draft");
         assert!(draft.dirty, "{bad}");
         assert_eq!(draft.fields.cc, edited.cc, "kept on this device");
+        // A day on, it still waits for the edit, and tries nothing.
+        let later = upload(&imap, &store, account, NOW + 86_400).await;
+        assert_eq!((later.uploaded, later.remaining), (0, 0), "{bad}");
+        assert_eq!(live_drafts(&imap).await, first, "{bad}");
     }
 
     // Fixed: it goes at once, the backoff reset by the edit.

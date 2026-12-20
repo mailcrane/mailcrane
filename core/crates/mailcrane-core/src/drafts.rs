@@ -17,7 +17,7 @@ use mailcrane_mime::{
 };
 use mailcrane_store::{
     AccountId, Draft, DraftFields, DraftId, DraftUploadFloor, DraftUploadLeftover, FolderId,
-    FolderRole, MessageId, OpKind, OpMessage, ServerCopy, Store, StoreError,
+    FolderRole, MessageId, OpKind, OpMessage, ServerCopy, Store, StoreError, DRAFT_PARKED,
 };
 
 mod fields;
@@ -429,6 +429,11 @@ fn addresses(entries: &[String]) -> Option<Vec<Address>> {
     Some(out)
 }
 
+/// Whether every To and Cc entry of `f` parses, so a copy can be built.
+fn recipients_parse(f: &DraftFields) -> bool {
+    addresses(&f.to).is_some() && addresses(&f.cc).is_some()
+}
+
 /// The server copy of `draft`. One to be sent encrypted (#527, decision 1)
 /// is encrypted to the sender's own key, and is never uploaded in the clear:
 /// without an own key it stays on this device.
@@ -549,7 +554,8 @@ pub async fn upload_drafts(
     let pending: Vec<Draft> = store
         .list_drafts(account)?
         .into_iter()
-        .filter(|d| d.dirty && !held.contains(&d.id))
+        // Not one parked until an edit (#2574): it isn't work for now.
+        .filter(|d| d.dirty && d.next_attempt_at != DRAFT_PARKED && !held.contains(&d.id))
         .collect();
     let leftovers = store.draft_upload_leftovers(account)?;
     if pending.is_empty() && leftovers.is_empty() {
@@ -584,6 +590,13 @@ pub async fn upload_drafts(
         };
         // Deleted or moved away since the list was read (#1476).
         if store.held_drafts(account)?.contains(&draft.id) {
+            continue;
+        }
+        // A To or Cc entry that doesn't parse: only an edit can fix it, so
+        // the draft waits for one and keeps no replay polling (#2609 review).
+        if !recipients_parse(&draft.fields) {
+            store.defer_draft(draft.id, u32::MAX, DRAFT_PARKED)?;
+            tracing::info!("draft upload parked until an edit");
             continue;
         }
         // A draft that can't be built (or encrypted, #527) waits on its own:

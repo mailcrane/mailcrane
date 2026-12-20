@@ -2667,15 +2667,15 @@ internal fun rebaseEdit(
 private fun ComposeUiState.allAddressesValid(): Boolean = to.allValid && cc.allValid && bcc.allValid
 
 /**
- * The first To or Cc entry that keeps the draft on this device (#2574), as the field shows it: a chip with a problem,
- * or text not yet made a chip, which the draft saves too. The core won't upload a copy without it, so the user is
- * told which one to fix. Not a chip that's only one too many: on its own it parses, and the core takes each entry on
- * its own. Bcc is never in the server copy, so it holds nothing back.
+ * The first To or Cc entry that keeps the draft on this device (#2574), as the field shows it: a chip with a problem.
+ * The core won't upload a copy without it, so the user is told which one to fix. Not text still being typed: every
+ * address is half-typed on its way, and leaving the field makes the text a chip, which then counts (#2609 review).
+ * Not a chip that's only one too many: on its own it parses, and the core takes each entry on its own. Bcc is never
+ * in the server copy, so it holds nothing back.
  */
 internal fun ComposeUiState.unsyncedRecipient(): String? =
     listOf(to, cc).firstNotNullOfOrNull { field ->
         field.chips.firstOrNull { !it.isValid && it.problem != RecipientProblem.TOO_MANY }?.label
-            ?: field.input.trim().takeIf { it.isNotEmpty() && !field.inputValid }
     }
 
 /** Some chip shows a problem, so the banner points at something to fix. */
