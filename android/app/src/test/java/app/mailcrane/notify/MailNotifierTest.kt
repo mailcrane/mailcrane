@@ -254,6 +254,48 @@ class MailNotifierTest {
         assertEquals(SnoozeNotifier.TAG, manager.activeNotifications.single().tag)
     }
 
+    /** Each shown notification as "account kind", so the expected sets can be written by hand. */
+    private fun shade(): Set<String> =
+        manager.activeNotifications
+            .map {
+                val n = it.notification
+                when {
+                    it.tag == SnoozeNotifier.TAG -> "notice ${it.id}"
+                    isSummary(n) -> "${MailNotifier.accountOfChannel(n.channelId)} summary"
+                    else -> "${MailNotifier.accountOfChannel(n.channelId)} message ${it.id}"
+                }
+            }.toSet()
+
+    @Test
+    fun turningHidingOnTakesAwayWhatShowsASenderOrSubject() {
+        // #2581: account 1 posted while nothing was hidden, account 2 after; a notice of each kind; and a
+        // message notification from an older build, which says nothing of what it shows.
+        notifier.post(listOf(mail(7), mail(8)), hideContent = false)
+        notifier.post(listOf(mail(9, account = 2)), hideContent = true)
+        SnoozeNotifier.notify(context, listOf(WokenMessage(1, null, "Lunch", "Ana", 3)), hideContent = false)
+        SnoozeNotifier.notify(context, listOf(WokenMessage(2, null, "Lunch", "Ana", 4)), hideContent = true)
+        val old =
+            NotificationCompat
+                .Builder(context, posted(9).channelId)
+                .setSmallIcon(R.drawable.ic_mc_mail)
+                .setGroup(posted(9).group)
+                .setContentTitle("Carol")
+                .build()
+        manager.notify(MailNotifier.notificationId(11), old)
+
+        notifier.withdrawShownContent()
+
+        assertEquals(setOf("2 message 9", "2 summary", "notice 4"), shade())
+    }
+
+    @Test
+    fun withNothingShownWithContentNothingIsTakenAway() {
+        notifier.post(listOf(mail(7)), hideContent = true)
+        SnoozeNotifier.notify(context, listOf(WokenMessage(1, null, "Lunch", "Ana", 3)), hideContent = true)
+        notifier.withdrawShownContent()
+        assertEquals(setOf("1 message 7", "1 summary", "notice 3"), shade())
+    }
+
     /**
      * A notifier whose posts go to [seen] (#1472): every id it is asked to post, in order. It
      * refuses the ids in [refused], as a permission revoked mid-post does.

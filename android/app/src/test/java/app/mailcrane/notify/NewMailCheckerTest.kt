@@ -98,6 +98,13 @@ private class FakeShade : NotificationShade {
     override fun sweepSummaries(keepSummariesOf: Set<Long>) {
         keptSummaries += keepSummariesOf
     }
+
+    /** How many times every notification with a sender or Subject was taken away (#2581). */
+    var contentWithdrawals = 0
+
+    override fun withdrawShownContent() {
+        contentWithdrawals++
+    }
 }
 
 @OptIn(ExperimentalCoroutinesApi::class)
@@ -446,5 +453,56 @@ class NewMailCheckerTest {
             checker.checkStored()
             assertEquals(emptyList<List<Long>>(), posts)
             assertEquals(emptyList<List<Long>>(), core.acks)
+        }
+
+    @Test
+    fun turningHidingOnTakesAwayWhatIsShownWithContent() =
+        runTest {
+            // #2581: off at first, so nothing is taken away; each setting turned on takes it away once.
+            backgroundScope.launch { checker.withdrawShownContentWhenHidden() }
+            runCurrent()
+            assertEquals(0, shade.contentWithdrawals)
+            settings.setHideContentOutsideApp(true)
+            runCurrent()
+            assertEquals(1, shade.contentWithdrawals)
+            // The lock turned on too: content was already hidden, so nothing new to take away.
+            settings.setAppLockEnabled(true)
+            runCurrent()
+            assertEquals(1, shade.contentWithdrawals)
+            settings.setHideContentOutsideApp(false)
+            settings.setAppLockEnabled(false)
+            runCurrent()
+            assertEquals(1, shade.contentWithdrawals)
+            settings.setAppLockEnabled(true)
+            runCurrent()
+            assertEquals(2, shade.contentWithdrawals)
+        }
+
+    @Test
+    fun startingWithContentHiddenTakesAwayWhatAnEarlierRunShowed() =
+        runTest {
+            settings.setAppLockEnabled(true)
+            backgroundScope.launch { checker.withdrawShownContentWhenHidden() }
+            runCurrent()
+            assertEquals(1, shade.contentWithdrawals)
+        }
+
+    @Test
+    fun aPostWithContentUnderWayIsTakenAwayOnceItIsDone() =
+        runTest {
+            // The check read the gate (nothing hidden) and waits on the foreground check, holding the lock.
+            foregroundGate = CompletableDeferred()
+            backgroundScope.launch { checker.withdrawShownContentWhenHidden() }
+            val check = launch { checker.checkStored() }
+            runCurrent()
+            settings.setHideContentOutsideApp(true)
+            runCurrent()
+            assertEquals(0, shade.contentWithdrawals)
+            foregroundGate!!.complete(Unit)
+            check.join()
+            runCurrent()
+            assertEquals(listOf(listOf(7L)), posts)
+            assertEquals(listOf(false), hides)
+            assertEquals(1, shade.contentWithdrawals)
         }
 }

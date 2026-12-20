@@ -30,6 +30,7 @@ import app.mailcrane.R
 import app.mailcrane.core.MailboxCore
 import app.mailcrane.core.SnoozeFailure
 import app.mailcrane.core.WokenMessage
+import app.mailcrane.notify.MailNotifier
 import app.mailcrane.notify.notificationGate
 import app.mailcrane.settings.AppSettings
 import app.mailcrane.widget.EXTRA_ACCOUNT_ID
@@ -646,7 +647,12 @@ object SnoozeNotifier {
                     // Message text stays off the lock screen.
                     .setVisibility(NotificationCompat.VISIBILITY_PRIVATE)
                     // Its account, so removing the account takes the notice away too (#1324).
-                    .addExtras(Bundle().apply { putLong(EXTRA_ACCOUNT_ID, message.accountId) })
+                    .addExtras(
+                        Bundle().apply {
+                            putLong(EXTRA_ACCOUNT_ID, message.accountId)
+                            putBoolean(MailNotifier.EXTRA_CONTENT_HIDDEN, hideContent)
+                        },
+                    )
                     .build()
             try {
                 manager.notify(TAG, notificationId(message.noticeId), notification)
@@ -682,6 +688,29 @@ object SnoozeNotifier {
                 system.cancel(TAG, sbn.id)
             } catch (_: RuntimeException) {
                 // The system refused: the next start tries again, and nothing to log.
+            }
+        }
+    }
+
+    /**
+     * Cancels each notice not posted with hideContent, one from a build before this one included (#2581):
+     * it may show a sender and Subject. Never throws.
+     */
+    fun withdrawShownContent(context: Context) {
+        val system = context.getSystemService(NotificationManager::class.java) ?: return
+        val active =
+            try {
+                system.activeNotifications.orEmpty()
+            } catch (_: RuntimeException) {
+                return
+            }
+        for (sbn in active) {
+            if (sbn.tag != TAG) continue
+            if (sbn.notification.extras?.getBoolean(MailNotifier.EXTRA_CONTENT_HIDDEN, false) == true) continue
+            try {
+                system.cancel(TAG, sbn.id)
+            } catch (_: RuntimeException) {
+                // The system refused: the next time a setting hides content it tries again, and nothing to log.
             }
         }
     }

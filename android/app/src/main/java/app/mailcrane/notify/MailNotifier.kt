@@ -21,6 +21,7 @@ import app.mailcrane.core.NewMailNotification
 import app.mailcrane.widget.EXTRA_ACCOUNT_ID
 import app.mailcrane.widget.EXTRA_MESSAGE_ID
 import app.mailcrane.widget.EXTRA_OPEN_INBOX
+import app.mailcrane.work.SnoozeNotifier
 import dagger.hilt.android.qualifiers.ApplicationContext
 import javax.inject.Inject
 import javax.inject.Singleton
@@ -33,8 +34,9 @@ import javax.inject.Singleton
  * Archive and Mark read change the mailbox, so on Android 12 and up they ask for the device unlock
  * first when tapped on a locked screen (#1467). Below Android 12 the system can't ask, so a
  * notification posted with hideContent carries no actions at all: it shows "New message" only, and
- * the buttons would act on mail nobody saw. A notification posted before the app lock was turned on
- * keeps its actions there until it's replaced or withdrawn.
+ * the buttons would act on mail nobody saw. A notification posted before the app lock or hiding was
+ * turned on is withdrawn then, by [withdrawShownContent] (#2581): it showed the sender and Subject, and
+ * its actions.
  *
  * Tapping one opens the message through [MainActivity], so the app lock still applies. Each one
  * carries its message, account and the message's key in its extras, so [shownMail] can tell which
@@ -160,6 +162,24 @@ class MailNotifier
             }
         }
 
+        /**
+         * Cancels each new-mail notification not posted with hideContent (#2581): one posted without it, or by a
+         * build before this one, may show a sender and Subject. Then the snooze notices likewise
+         * ([SnoozeNotifier.withdrawShownContent]) and each summary left empty ([sweepSummaries]). Never throws.
+         */
+        override fun withdrawShownContent() {
+            try {
+                for (sbn in activeMail().filterNot(::isSummary)) {
+                    if (sbn.notification.extras?.getBoolean(EXTRA_CONTENT_HIDDEN, false) == true) continue
+                    manager.cancel(sbn.tag, sbn.id)
+                }
+            } catch (_: RuntimeException) {
+                // The system refused: the next time a setting hides content it tries again, and nothing to log.
+            }
+            SnoozeNotifier.withdrawShownContent(context)
+            sweepSummaries(keepSummariesOf = emptySet())
+        }
+
         /** This app's notifications on a new-mail channel, untagged (snooze notices carry a tag). */
         private fun activeMail(): List<StatusBarNotification> =
             try {
@@ -220,6 +240,7 @@ class MailNotifier
                             putLong(EXTRA_MESSAGE_ID, m.messageId)
                             putLong(EXTRA_ACCOUNT_ID, m.accountId)
                             putString(EXTRA_NOTIFY_KEY, m.key)
+                            putBoolean(EXTRA_CONTENT_HIDDEN, hideContent)
                         },
                     )
             // Below Android 12 an action can't ask for the unlock, so hidden content gets none (#1467).
@@ -359,6 +380,9 @@ class MailNotifier
 
             /** The extra holding the key a take gave the notification's message (#1548). */
             private const val EXTRA_NOTIFY_KEY = "app.mailcrane.notify.KEY"
+
+            /** Whether a notification was posted with hideContent, so shows no sender or Subject (#2581). */
+            internal const val EXTRA_CONTENT_HIDDEN = "app.mailcrane.notify.CONTENT_HIDDEN"
 
             /** The channels [channelId] makes: only their notifications are ever withdrawn (#1454). */
             private val MAIL_CHANNEL = Regex("mail-[0-9]+")
