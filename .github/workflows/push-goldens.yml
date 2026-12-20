@@ -18,9 +18,9 @@
 # copy (a sparse checkout of main), before any PR code is checked out. The job's token can write PR comments
 # for that note; the push itself uses the roadmap app's token.
 #
-# A compare run (record-goldens.yml with compare=true, run name "Compare goldens",
-# #1081) records nothing, so it is skipped by name. The name is record-goldens.yml's
-# run-name: change both together. If they ever drift apart, the first step still
+# A compare run (record-goldens.yml with compare=true, run name "Compare goldens"
+# plus an optional " <run_id>", #1081, #2599) records nothing, so it is skipped by the name's prefix. The name is
+# record-goldens.yml's run-name: change both together. If they ever drift apart, the first step still
 # finds the run has no `goldens` artifact, says so and stops before the app token
 # is minted (#1185); it pushes nothing.
 #
@@ -40,7 +40,7 @@ jobs:
   push:
     if: >-
       github.event.workflow_run.conclusion == 'success' &&
-      github.event.workflow_run.display_title != 'Compare goldens' &&
+      !startsWith(github.event.workflow_run.display_title, 'Compare goldens') &&
       github.event.workflow_run.event == 'workflow_dispatch' &&
       github.event.workflow_run.head_branch != 'main' &&
       github.event.workflow_run.head_repository.full_name == github.repository
