@@ -189,7 +189,8 @@ internal fun ReadReceiptBanner(
                 style = MaterialTheme.typography.bodyMedium,
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
                 maxLines = if (whole) Int.MAX_VALUE else 1,
-                overflow = TextOverflow.MiddleEllipsis,
+                // A middle ellipsis keeps the text on one line, so the whole address is laid out without one.
+                overflow = if (whole) TextOverflow.Clip else TextOverflow.MiddleEllipsis,
                 modifier =
                     Modifier
                         .testTag(RECEIPT_TO)
