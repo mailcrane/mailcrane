@@ -801,9 +801,12 @@ impl FolderSyncer<'_> {
         // between, so the scan starts at the stored `UIDNEXT`, not above the
         // newest stored UID, and skips what is stored. A folder row from
         // before #1506 has no `UIDNEXT`: the newest stored UID is all there is.
+        // Nor does one at or below the oldest stored UID (a server that sent
+        // `UIDNEXT 0` once, or lowered it): starting there would download
+        // every older message the user never loaded.
         let start = match cached.uidnext {
-            Some(next) => next.max(1),
-            None => cached.high.saturating_add(1),
+            Some(next) if next > cached.low => next,
+            _ => cached.high.saturating_add(1),
         };
         if top < start || info.is_empty() {
             return Ok((0, None));

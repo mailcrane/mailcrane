@@ -2237,6 +2237,39 @@ async fn a_refresh_after_a_cut_scan_leaves_no_gap_below_the_newest_it_filled() {
     }
 }
 
+/// #2516 self-review: a stored `UIDNEXT` at or below the oldest stored UID
+/// (here 0, as a server once sent) is not where the scan starts: the sync
+/// fetches only the new mail, not every older message never loaded.
+#[tokio::test]
+async fn a_stored_uidnext_below_the_stored_mail_fetches_only_new_mail() {
+    let imap = fake(10, Some(Quirk::NoQresync), &[]).await;
+    let (store, account, folder) = setup();
+    let events = Events::default();
+    let mut session = connect(&imap).await;
+    let config = SyncConfig {
+        initial_count: 5,
+        ..SyncConfig::default()
+    };
+    FolderSyncer::new(&store, &mut session, &events, account, config)
+        .sync_folder(folder)
+        .await
+        .expect("first sync");
+    assert_eq!(stored_uids(&store, folder), [6, 7, 8, 9, 10]);
+    for bad in [0, 6] {
+        assert!(store
+            .set_folder_sync_state(folder, bad, None)
+            .expect("state"));
+        imap.mailbox().deliver(INBOX, raw(11)).await;
+        let report = FolderSyncer::new(&store, &mut session, &events, account, config)
+            .sync_changes(folder)
+            .await
+            .expect("syncs");
+        assert_eq!(report.new, 1, "{bad}");
+        let uids = stored_uids(&store, folder);
+        assert!(uids.iter().all(|uid| *uid >= 6), "{bad}: {uids:?}");
+    }
+}
+
 /// #2624: a server search in a folder that has fallen behind stores its
 /// newest match, above the stored `UIDNEXT`. The next sync still goes on
 /// from the stored `UIDNEXT`, so every message between is stored, with each
