@@ -1256,7 +1256,7 @@ foreach ($seat in $Seats) {
     $claudeArgs = Get-SeatClaudeArgs $seat $roles[$seat] $PermissionMode (Get-SeatModel $seat) $settingsFile $resumeId $isUnattended $seatMcp
     $prompt = if ($isUnattended) { $loop + $unattendedNote } else { $loop }
     $trustedUsable = Get-UsableTrustedScripts
-    if ($trustedUsable) { $prompt += " The trusted copy of scripts/fleet is $trustedUsable (also `$env:MAILCRANE_FLEET_TRUSTED): run ready.ps1, emu.ps1 and record-goldens.ps1 as $trustedUsable/<name>.ps1, written out in full, for no prompt." }
+    if ($trustedUsable) { $prompt += " The trusted copy of scripts/fleet is $trustedUsable (also in the MAILCRANE_FLEET_TRUSTED environment variable): run ready.ps1, emu.ps1 and record-goldens.ps1 as $trustedUsable/<name>.ps1, typed out as that literal path, never through a variable or a relative path, for no prompt." }
     $cacheText = if ($useSccache) {
         "`$env:RUSTC_WRAPPER = 'sccache'; `$env:SCCACHE_DIR = $(ConvertTo-Quoted $sccacheDir); `$env:SCCACHE_CACHE_SIZE = '8G'"
     } else { '' }
