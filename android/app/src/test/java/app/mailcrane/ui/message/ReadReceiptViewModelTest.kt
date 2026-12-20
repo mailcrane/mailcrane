@@ -119,6 +119,30 @@ class ReadReceiptViewModelTest {
         assertNull(receiptOffer(detail(asked), vm.answered.value))
     }
 
+    /** #2572: each answer the core took is confirmed once; a second tap, or one not asked any more, says nothing. */
+    @Test
+    fun anAnswerIsConfirmedOnceAndOnlyWhenTheCoreTookIt() =
+        runTest(UnconfinedTestDispatcher()) {
+            val vm = ReadReceiptViewModel(core)
+            val answers = mutableListOf<ReceiptAnswered>()
+            backgroundScope.launch { vm.answers.collect { answers += it } }
+            vm.send(ID, ACCOUNT)
+            vm.send(ID, ACCOUNT)
+            assertEquals(listOf(ReceiptAnswered(sent = true)), answers)
+
+            vm.decline(ID + 1, ACCOUNT)
+            vm.decline(ID + 1, ACCOUNT)
+            assertEquals(listOf(ReceiptAnswered(sent = true), ReceiptAnswered(sent = false)), answers)
+
+            core.failure = ReceiptFailure.NotAsked()
+            vm.send(ID + 2, ACCOUNT)
+            core.failure = ReceiptFailure.NotFound()
+            vm.send(ID + 3, ACCOUNT)
+            core.failure = ReceiptFailure.Storage()
+            vm.decline(ID + 4, ACCOUNT)
+            assertEquals(2, answers.size)
+        }
+
     @Test
     fun aSecondTapWhileTheFirstIsQueuedSendsNothingMore() =
         runTest(UnconfinedTestDispatcher()) {

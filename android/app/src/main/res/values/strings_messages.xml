@@ -116,14 +116,24 @@
     <string name="message_a11y_high_priority">High priority.</string>
     <!-- #264: shown with an exclamation-mark icon in the open message's header when the sender marked it High. -->
     <string name="message_priority_high">High priority</string>
-    <!-- #264: banner on an open message whose sender asked for a read receipt (RFC 8098). %1$s: the address the receipt would go to. Nothing is sent unless Send is tapped. -->
-    <string name="receipt_banner">The sender asked for a read receipt to %1$s</string>
-    <!-- #264: the banner's button that sends the read receipt. -->
-    <string name="receipt_send">Send</string>
-    <!-- #264: the banner's button that turns the request down; nothing is sent and the banner goes. -->
+    <!-- #2572: title of the card on an open message whose sender asked for a read receipt (RFC 8098). Nothing is sent unless Send receipt is tapped. -->
+    <string name="receipt_title">Read receipt requested</string>
+    <!-- #2572: the read receipt card's explanation, under its title. -->
+    <string name="receipt_explain">The sender wants to know when you open this message.</string>
+    <!-- #2572: the read receipt card's line naming where the receipt would go if Send receipt is tapped; nothing has been sent yet. %1$s: that email address. -->
+    <string name="receipt_to">Goes to %1$s</string>
+    <!-- #2572: what tapping a cut receipt address does; TalkBack says it as "double-tap to show the whole address". -->
+    <string name="receipt_show_address">show the whole address</string>
+    <!-- #264, #2572: the card's button that sends the read receipt. -->
+    <string name="receipt_send">Send receipt</string>
+    <!-- #264: the card's button that turns the request down; nothing is sent and the card goes. -->
     <string name="receipt_decline">Don’t send</string>
     <!-- #264: snackbar when the answer to a read receipt request couldn't be saved; the banner stays. -->
     <string name="receipt_failed">Couldn’t save your answer to the read receipt request. Try again.</string>
+    <!-- #2572: snackbar once Send receipt was tapped and the receipt is queued to go; the card is gone. -->
+    <string name="receipt_sent">Read receipt sent</string>
+    <!-- #2572: snackbar once Don't send was tapped; nothing was sent and the card is gone. -->
+    <string name="receipt_declined">No read receipt sent</string>
     <!-- #2270: link preview warning when the link's text couldn't be compared with where it goes (too many links, cut text, or an address too long to read). -->
     <string name="link_warning_text_not_checked">The text of this link could not be checked against where it goes. Make sure the site above is the one you expect.</string>
     <!-- Opening a message the server answered without its content (#2478), as one with a damaged mail file does. -->

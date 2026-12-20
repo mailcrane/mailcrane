@@ -391,6 +391,13 @@ fun MessageScreen(
     LaunchedEffect(receipts) {
         receipts.failures.collect { snackbar.showSnackbar(resources.getString(R.string.receipt_failed)) }
     }
+    // Say what the tap did (#2572): the card goes either way.
+    LaunchedEffect(receipts) {
+        receipts.answers.collect {
+            val text = if (it.sent) R.string.receipt_sent else R.string.receipt_declined
+            snackbar.showSnackbar(resources.getString(text))
+        }
+    }
     val receiptAnswering =
         open?.message?.takeIf { it.accountId > 0 && receiptOffer(it, receiptsAnswered) != null }?.let { m ->
             ReceiptAnswering(
