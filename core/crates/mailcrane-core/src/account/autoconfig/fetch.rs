@@ -149,6 +149,11 @@ async fn get_following(url: &url::Url, extra_roots: &[Vec<u8>]) -> Result<Vec<u8
                 if next.scheme() != "https" {
                     return Err(FetchError::NotHttps);
                 }
+                // #2567: never follow a hop that carries a user name or
+                // password, as the JMAP probe (`jmap.rs`) already doesn't.
+                if mailcrane_jmap::url_has_userinfo(&next) {
+                    return Err(FetchError::InvalidUrl);
+                }
                 current = next;
             }
             404 | 410 => return Err(FetchError::NotFound),
@@ -237,6 +242,32 @@ mod tests {
             trusting(&gone).get(&url(&gone.url("/x"))).await,
             Err(FetchError::NotFound)
         );
+    }
+
+    /// #2567: a redirect to a URL with a user name or password is refused
+    /// before a second request is sent (here to port 1, which would fail as
+    /// `Network` were it tried).
+    #[tokio::test]
+    async fn a_redirect_with_a_user_name_or_password_is_refused() {
+        for location in [
+            "https://x:y@localhost:1/mail/config-v1.1.xml",
+            "https://x@localhost:1/mail/config-v1.1.xml",
+            "https://:y@localhost:1/mail/config-v1.1.xml",
+            "//x:y@localhost:1/mail/config-v1.1.xml",
+        ] {
+            let server = FakeHttps::builder()
+                .status(302)
+                .location(location)
+                .start()
+                .await
+                .expect("server");
+            assert_eq!(
+                trusting(&server).get(&url(&server.url("/x"))).await,
+                Err(FetchError::InvalidUrl),
+                "{location}"
+            );
+            assert_eq!(server.requests().await.len(), 1, "{location}");
+        }
     }
 
     #[tokio::test]

@@ -621,7 +621,7 @@ pub(crate) async fn get_following(
 fn next_hop(current: &url::Url, location: Option<&str>) -> Result<url::Url, JmapError> {
     let next = location.ok_or(JmapError::Malformed)?;
     let next = current.join(next).map_err(|_| JmapError::InvalidUrl)?;
-    if next.scheme() != "https" || !next.username().is_empty() || next.password().is_some() {
+    if next.scheme() != "https" || crate::session::url_has_userinfo(&next) {
         return Err(JmapError::InvalidUrl);
     }
     Ok(next)

@@ -1049,7 +1049,12 @@ pub(crate) fn credential_url(session: &Session, given: &str) -> Result<url::Url,
         .api_url
         .join(given)
         .map_err(|_| JmapError::InvalidUrl)?;
-    if url.scheme() != "https" || !sends_blob_credentials(&session.entered_url, &url) {
+    // #2567: `parse_session` refuses a template with userinfo that resolves
+    // as written; this catches one that only does once filled in.
+    if url.scheme() != "https"
+        || crate::session::url_has_userinfo(&url)
+        || !sends_blob_credentials(&session.entered_url, &url)
+    {
         return Err(JmapError::InvalidUrl);
     }
     Ok(url)
