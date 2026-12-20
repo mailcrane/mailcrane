@@ -264,6 +264,11 @@ $connectorsFile = Join-Path $tmp 'claude-connectors.txt'
 [IO.File]::WriteAllText("$bin\claude.ps1", "ConvertTo-Json -InputObject @(`$args) | Set-Content -Encoding UTF8 -LiteralPath '$argsFile'`n(Get-ChildItem Env: | Where-Object { `$_.Name -like 'CLAUDE*' } | ForEach-Object { `$_.Name }) -join ',' | Set-Content -Encoding UTF8 -LiteralPath '$envFile'`n`"[`$env:ENABLE_CLAUDEAI_MCP_SERVERS]`" | Set-Content -Encoding UTF8 -LiteralPath '$connectorsFile'`n", $utf8)
 $prompt = $loop + $unattendedNote
 $command = New-SeatWindowCommand 'dev1' $un $prompt "C:\it's\target-dev1"
+Check ((Get-Content -Raw (Join-Path $PSScriptRoot 'start-fleet.ps1')) -match 'trusted copy of scripts/fleet is \$trustedUsable') 'the seat''s start prompt names the trusted folder in full'
+Check ($command -match [regex]::Escape("`$env:MAILCRANE_FLEET_TRUSTED = '$(Get-TrustedFleetScripts)'")) 'a seat window exports the trusted copy''s scripts folder as MAILCRANE_FLEET_TRUSTED'
+$kept = $env:MAILCRANE_TRUSTED_DIR; $env:MAILCRANE_TRUSTED_DIR = 'C:\Users\Jane Doe\fleet-trusted'
+Check ((New-SeatWindowCommand 'dev1' @('--agent', 'x') 'p' 'C:\t') -match [regex]::Escape("`$env:MAILCRANE_FLEET_TRUSTED = ''")) 'an unusable folder exports an empty MAILCRANE_FLEET_TRUSTED'
+$env:MAILCRANE_TRUSTED_DIR = $kept
 $encoded = [Convert]::ToBase64String([Text.Encoding]::Unicode.GetBytes("`$ProgressPreference = 'SilentlyContinue'`n`$env:PATH = '$bin;' + `$env:PATH`n" + $command))
 # #1009: the window inherits a parent Claude session's variables (start-fleet run from the lead's shell).
 $inherited = [ordered]@{ CLAUDE_CODE_CHILD_SESSION = 'parent'; CLAUDECODE = '1'; CLAUDE_CODE_SESSION_ID = 'x'; CLAUDE_CODE_MESSAGING_TOKEN = 't'; CLAUDE_PID = '1'; CLAUDE_CODE_USE_POWERSHELL_TOOL = '1'; CLAUDE_CODE_GIT_BASH_PATH = 'C:\Git\bin\bash.exe' }
@@ -484,6 +489,10 @@ Check ((Get-SeatWaitSeconds '') -eq 90 -and (Get-SeatWaitSeconds '30') -eq 30 -a
 
 # #420: the seats' pre-approved commands, merged into a seat worktree's settings.
 $listFile = Join-Path $PSScriptRoot 'seat-permissions.json'
+# The trusted copy's folder the allow lines name (#2594); every case below that doesn't pass its own gets this one.
+$trusted = 'C:/Users/Seat/AppData/Local/mailcrane/fleet-trusted/scripts/fleet'
+$env:MAILCRANE_TRUSTED_DIR = 'C:\Users\Seat\AppData\Local\mailcrane\fleet-trusted'
+Check ((Get-TrustedFleetScripts) -ceq $trusted) 'MAILCRANE_TRUSTED_DIR names the copy, scripts\fleet inside it, with forward slashes'
 $lists = Get-Content -Raw -Encoding UTF8 $listFile | ConvertFrom-Json
 $wt = [pscustomobject]@{ permissions = [pscustomobject]@{ allow = @('Bash(npm test)', 'Bash(git status *)'); deny = @('Bash(curl *)') }; hooks = [pscustomobject]@{} }
 Add-SeatPermissions $wt $listFile
@@ -521,6 +530,135 @@ $fn = [regex]::Match($src, '(?s)function Get-WorktreeSettings.*?\n}').Value
 Check ($fn -match 'Add-SeatPermissions') 'it is called from Get-WorktreeSettings'
 Check ($src -match "lead'\) \{ \`$root \} else \{ Initialize-Worktree") 'the lead runs in the main checkout, without Initialize-Worktree'
 Check (-not ($src -match "WriteAllText\(\(?Join-Path \`$root '\.claude")) "nothing writes the main checkout's .claude settings"
+
+# #2594: the no-prompt script lines name the trusted copy of scripts/fleet, never a path in a worktree.
+# The expected lines are literals, not read from the list: the 3 scripts, each bare, through powershell and pwsh
+# (record-goldens also through powershell.exe), each also as a PowerShell rule.
+$wtRoot = (Join-Path $tmp 'repo\.worktrees\review') -replace '\\', '/'
+$trustedBash = @(
+    "Bash($trusted/emu.ps1 *)", "Bash(powershell -NoProfile -File $trusted/emu.ps1 *)", "Bash(pwsh -NoProfile -File $trusted/emu.ps1 *)",
+    "Bash($trusted/ready.ps1 *)", "Bash(powershell -NoProfile -File $trusted/ready.ps1 *)", "Bash(pwsh -NoProfile -File $trusted/ready.ps1 *)",
+    "Bash($trusted/record-goldens.ps1 *)", "Bash(powershell -NoProfile -File $trusted/record-goldens.ps1 *)",
+    "Bash(pwsh -NoProfile -File $trusted/record-goldens.ps1 *)", "Bash(powershell.exe -NoProfile -File $trusted/record-goldens.ps1 *)"
+)
+$trustedAll = @($trustedBash | ForEach-Object { $_; $_ -replace '^Bash\(', 'PowerShell(' })
+$ownBranchOnly = @()   # seats allowed a worktree-relative script line: none, since every seat can check out a branch it didn't write
+foreach ($seat in $roles.Keys) {
+    $s = New-Object psobject -Property @{ permissions = [pscustomobject]@{ allow = @(); deny = @() } }
+    Add-SeatPermissions $s $listFile $seat
+    $scriptLines = @(@($s.permissions.allow) | Where-Object { $_ -match '(?i)(emu|ready|record-goldens)\.ps1' })
+    Check (($scriptLines -join "`n") -ceq ($trustedAll -join "`n")) "$seat's script lines are exactly the 20 trusted-copy ones (got $($scriptLines.Count))"
+    if ($ownBranchOnly -notcontains $seat) {
+        Check (@($scriptLines | Where-Object { $_ -match '(^|[\s(])\.?[\\/]?scripts[\\/]fleet[\\/]' }).Count -eq 0) "$seat has no worktree-relative scripts/fleet line"
+    }
+    Check (@(@($s.permissions.allow) | Where-Object { $_ -match '\.worktrees' }).Count -eq 0) "$seat's allow list names no worktree"
+    foreach ($line in $scriptLines) {
+        $path = [regex]::Match($line, '[A-Za-z]:/\S+?\.ps1').Value
+        $full = if ($path) { [IO.Path]::GetFullPath($path) } else { '' }
+        Check ($path -and -not $full.StartsWith(([IO.Path]::GetFullPath($wtRoot)), [StringComparison]::OrdinalIgnoreCase)) "$seat's script path ($path) is absolute and outside the worktree $wtRoot"
+    }
+}
+# Only the allow list changed: ask and deny are the same as before (3 ask rules, the deny rules the file has).
+Check ((@($lists.ask) -join '|') -ceq 'Bash(git push --force-with-lease*)|Bash(git push * --force-with-lease*)|Bash(gh workflow run *)') 'the ask list is unchanged'
+Check ((@($lists.deny) | Where-Object { $_ -match '\{trusted\}|scripts/fleet' }).Count -eq 0) 'no deny rule names the scripts or the placeholder'
+# No usable folder (none, a space, a quote, a relative one): the lines are left out, never made relative.
+foreach ($bad in '', 'scripts/fleet', 'C:/Users/A B/fleet-trusted/scripts/fleet', 'C:/x"y/scripts/fleet', 'C:/x;y/scripts/fleet') {
+    $s = [pscustomobject]@{}
+    Add-SeatPermissions $s $listFile 'review' $bad 3>$null
+    Check (@(@($s.permissions.allow) | Where-Object { $_ -match '(emu|ready|record-goldens)\.ps1' }).Count -eq 0) "folder '$bad': no script line at all"
+    Check (@($s.permissions.allow) -contains 'Bash(gh pr view *)') "folder '$bad': the other lines stay"
+}
+# Backslashes in the folder are written with forward slashes, and a trailing slash is dropped.
+$s = [pscustomobject]@{}
+Add-SeatPermissions $s $listFile 'qa' 'C:\Users\Seat\fleet-trusted\scripts\fleet\'
+Check (@($s.permissions.allow) -ccontains 'Bash(C:/Users/Seat/fleet-trusted/scripts/fleet/ready.ps1 *)') 'a backslash folder is written with forward slashes'
+
+# Update-TrustedFleet: a copy of the ref's scripts/fleet, outside the checkout, read-only, never a link.
+$trRepo = Join-Path $tmp 'trrepo'
+New-Item -ItemType Directory -Force -Path (Join-Path $trRepo 'scripts\fleet') | Out-Null
+[IO.File]::WriteAllText((Join-Path $trRepo 'scripts\fleet\ready.ps1'), "'main version'`n", $utf8)
+[IO.File]::WriteAllText((Join-Path $trRepo 'scripts\fleet\emu.ps1'), "'emu'`n", $utf8)
+[IO.File]::WriteAllText((Join-Path $trRepo 'scripts\fleet\record-goldens.ps1'), "'goldens'`n", $utf8)
+& git -C $trRepo init -q 2>$null
+& git -C $trRepo -c user.name=t -c user.email=t@t add -A
+& git -C $trRepo -c user.name=t -c user.email=t@t -c commit.gpgsign=false commit -q -m one --no-verify
+& git -C $trRepo update-ref refs/remotes/origin/main HEAD
+$mainSha = "$(& git -C $trRepo rev-parse HEAD)".Trim()
+$trDest = Join-Path $tmp 'trusted-dest'
+$got = Update-TrustedFleet $trRepo $trDest 'origin/main'
+Check ($got -eq $mainSha) "it returns the commit it copied (got $got)"
+Check ((Get-Content -Raw (Join-Path $trDest 'scripts\fleet\ready.ps1')).Trim() -eq "'main version'") 'the copy holds main''s ready.ps1'
+Check ((Get-Content -Raw (Join-Path $trDest 'scripts\fleet\.trusted-copy')).Trim() -eq $mainSha) 'the marker holds the commit'
+Check ((Get-Item (Join-Path $trDest 'scripts\fleet\ready.ps1')).IsReadOnly) 'the copied files are read-only'
+Check ((Get-TrustedFleetScripts $trDest) -ceq (($trDest + '\scripts\fleet') -replace '\\', '/')) 'the allow folder is the copy''s scripts\fleet with forward slashes'
+# A branch edit in the checkout does not reach the copy; a merged change does, at the next refresh.
+[IO.File]::WriteAllText((Join-Path $trRepo 'scripts\fleet\ready.ps1'), "'hostile branch'`n", $utf8)
+$null = Update-TrustedFleet $trRepo $trDest 'origin/main'
+Check ((Get-Content -Raw (Join-Path $trDest 'scripts\fleet\ready.ps1')).Trim() -eq "'main version'") 'an uncommitted or branch edit never reaches the copy'
+& git -C $trRepo -c user.name=t -c user.email=t@t -c commit.gpgsign=false commit -q -am two --no-verify
+& git -C $trRepo update-ref refs/remotes/origin/main HEAD
+[IO.File]::WriteAllText((Join-Path $trDest 'scripts\fleet\stale.ps1'), "x", $utf8)
+$null = Update-TrustedFleet $trRepo $trDest 'origin/main'
+Check ((Get-Content -Raw (Join-Path $trDest 'scripts\fleet\ready.ps1')).Trim() -eq "'hostile branch'") 'a refresh brings in what main now holds'
+Check (-not (Test-Path (Join-Path $trDest 'scripts\fleet\stale.ps1'))) 'a refresh drops a file main does not have'
+Check (@(Get-ChildItem -LiteralPath $tmp | Where-Object { $_.Name -like 'trusted-dest.*' }).Count -eq 0) 'no staging or old folder is left'
+$again = Update-TrustedFleet $trRepo $trDest 'origin/main'
+Check ($again -eq ("$(& git -C $trRepo rev-parse HEAD)").Trim() -and (Get-Item (Join-Path $trDest 'scripts\fleet\ready.ps1')).IsReadOnly) 'a refresh at the same commit changes nothing'
+# #2613 review: a copy changed in place is put back at the next start or restart, though the commit has not moved.
+$tcReady = Join-Path $trDest 'scripts\fleet\ready.ps1'
+$wantReady = (Get-Content -Raw $tcReady)
+$untouched = (Get-Item (Join-Path $trDest 'scripts\fleet\emu.ps1')).CreationTimeUtc
+foreach ($tamper in @(
+        @{ Why = 'an edited script'; Do = { (Get-Item $tcReady).IsReadOnly = $false; [IO.File]::WriteAllText($tcReady, "'edited'`n", $utf8) } },
+        @{ Why = 'an extra file'; Do = { [IO.File]::WriteAllText((Join-Path $trDest 'scripts\fleet\extra.ps1'), 'x', $utf8) } },
+        @{ Why = 'an extra folder'; Do = { New-Item -ItemType Directory -Force -Path (Join-Path $trDest 'scripts\fleet\sub') | Out-Null; [IO.File]::WriteAllText((Join-Path $trDest 'scripts\fleet\sub\a.ps1'), 'x', $utf8) } },
+        @{ Why = 'a deleted file'; Do = { $f = Join-Path $trDest 'scripts\fleet\emu.ps1'; (Get-Item $f).IsReadOnly = $false; Remove-Item -LiteralPath $f } },
+        @{ Why = 'an edited marker'; Do = { $f = Join-Path $trDest 'scripts\fleet\.trusted-copy'; (Get-Item $f).IsReadOnly = $false; [IO.File]::WriteAllText($f, "deadbeef`n", $utf8) } })) {
+    & $tamper.Do
+    $null = Update-TrustedFleet $trRepo $trDest 'origin/main'
+    Check ((Get-Content -Raw $tcReady) -ceq $wantReady) "$($tamper.Why) is put back at the next refresh (ready.ps1)"
+    Check (-not (Test-Path (Join-Path $trDest 'scripts\fleet\extra.ps1')) -and -not (Test-Path (Join-Path $trDest 'scripts\fleet\sub'))) "$($tamper.Why): no extra file is left"
+    Check (Test-Path (Join-Path $trDest 'scripts\fleet\emu.ps1')) "$($tamper.Why): no file is missing"
+    Check ((Get-Content -Raw (Join-Path $trDest 'scripts\fleet\.trusted-copy')).Trim() -eq $again) "$($tamper.Why): the marker holds the commit"
+    Check ((Get-Item $tcReady).IsReadOnly) "$($tamper.Why): the files are read-only again"
+}
+$stampBefore = (Get-Item $tcReady).LastWriteTimeUtc
+Start-Sleep -Milliseconds 50
+$null = Update-TrustedFleet $trRepo $trDest 'origin/main'
+Check ((Get-Item $tcReady).LastWriteTimeUtc -eq $stampBefore -and @(Get-ChildItem -LiteralPath $tmp | Where-Object { $_.Name -like 'trusted-dest.*' }).Count -eq 0) 'an intact copy is left as it is, and no staging folder remains'
+foreach ($case in @(
+        @{ Dest = (Join-Path $trRepo 'inside'); Why = 'inside the checkout' },
+        @{ Dest = $trRepo; Why = 'the checkout itself' })) {
+    $threw = $false
+    try { $null = Update-TrustedFleet $trRepo $case.Dest 'origin/main' } catch { $threw = $_.Exception.Message -match 'inside the checkout' }
+    Check $threw "a copy folder $($case.Why) is refused"
+}
+$linkTarget = Join-Path $tmp 'link-target'
+New-Item -ItemType Directory -Force -Path $linkTarget | Out-Null
+$linkDest = Join-Path $tmp 'link-dest'
+$junction = $false
+try { New-Item -ItemType Junction -Path $linkDest -Target $linkTarget -ErrorAction Stop | Out-Null; $junction = $true } catch { }
+if ($junction) {
+    $threw = $false
+    try { $null = Update-TrustedFleet $trRepo $linkDest 'origin/main' } catch { $threw = $_.Exception.Message -match 'link' }
+    Check $threw 'a copy folder that is a junction is refused'
+    $threw = $false
+    try { $null = Update-TrustedFleet $trRepo (Join-Path $linkDest 'sub') 'origin/main' } catch { $threw = $_.Exception.Message -match 'link' }
+    Check $threw 'a copy folder inside a junction is refused'
+    Check ((@(Get-ChildItem -LiteralPath $linkTarget -Force)).Count -eq 0) 'nothing was written through the junction'
+}
+$threw = $false
+try { $null = Update-TrustedFleet $trRepo (Join-Path $tmp 'nowhere') 'origin/nope' } catch { $threw = $_.Exception.Message -match 'no origin/nope' }
+Check $threw 'a ref that does not exist is refused'
+Check (-not (Test-Path (Join-Path $tmp 'nowhere'))) 'a refused refresh creates no copy'
+# The wiring: the copy is refreshed from the fetched origin/main before any worktree is made, the generated
+# settings carry its folder, and a restart with a failing refresh keeps the copy it has.
+Check ($src -match '(?s)fetch origin --quiet.*Update-TrustedFleet \$root \$trustedRoot ''origin/main''.*function Initialize-Worktree') 'start-fleet refreshes the trusted copy after the fetch, before Initialize-Worktree'
+Check ($src -match "seat-permissions\.json'\) \`$Seat \(Get-TrustedFleetScripts\)") 'the generated settings name the trusted copy''s folder'
+$envKept = $env:MAILCRANE_TRUSTED_DIR
+Remove-Item Env:MAILCRANE_TRUSTED_DIR
+Check ((Get-TrustedFleetRoot) -match 'mailcrane\\fleet-trusted$') 'the default folder is under LocalAppData\mailcrane'
+$env:MAILCRANE_TRUSTED_DIR = $envKept
 
 # #1274: a seat's "denyExcept" leaves those deny patterns, and their PowerShell twins, out of that seat's list only.
 $qaExcept = @('Bash(adb install*)', 'Bash(adb uninstall*)', 'Bash(adb shell pm *)')
@@ -661,13 +799,13 @@ $routine = @(
 )
 foreach ($c in $routine) { Check ((Get-Verdict $c) -eq 'allow') "allowed: $c (got $(Get-Verdict $c))" }
 # #1950: emu.ps1 is the seats' allowlisted way onto the emulator; raw adb install stays denied.
-$emuRules = @('Bash(scripts/fleet/emu.ps1 *)', 'Bash(powershell -NoProfile -File scripts/fleet/emu.ps1 *)', 'Bash(pwsh -NoProfile -File scripts/fleet/emu.ps1 *)')
-Check (@($emuRules | Where-Object { @($lists.allow) -cnotcontains $_ }).Count -eq 0) "the emu.ps1 patterns are in the shared allow list"
+$emuRules = @("Bash($trusted/emu.ps1 *)", "Bash(powershell -NoProfile -File $trusted/emu.ps1 *)", "Bash(pwsh -NoProfile -File $trusted/emu.ps1 *)")
+Check (@($emuRules | Where-Object { @($bare.permissions.allow) -cnotcontains $_ }).Count -eq 0) "the emu.ps1 trusted-copy patterns are in a seat's allow list"
 Check (@($lists.deny) -ccontains 'Bash(adb install*)') "Bash(adb install*) is still in the shared deny list"
 # #2011: QA's restart after a memory kill (restore) and its session end (shutdown) never wait on a prompt (emu.ps1 itself refuses them for any seat but QA).
-foreach ($c in 'powershell -NoProfile -File scripts/fleet/emu.ps1 install -Apk a.apk', 'scripts/fleet/emu.ps1 dev-mail start',
-    'scripts/fleet/emu.ps1 restore', 'scripts/fleet/emu.ps1 restore -NoDevMail', 'powershell -NoProfile -File scripts/fleet/emu.ps1 restore',
-    'scripts/fleet/emu.ps1 shutdown', 'powershell -NoProfile -File scripts/fleet/emu.ps1 shutdown') {
+foreach ($c in "powershell -NoProfile -File $trusted/emu.ps1 install -Apk a.apk", "$trusted/emu.ps1 dev-mail start",
+    "$trusted/emu.ps1 restore", "$trusted/emu.ps1 restore -NoDevMail", "powershell -NoProfile -File $trusted/emu.ps1 restore",
+    "$trusted/emu.ps1 shutdown", "powershell -NoProfile -File $trusted/emu.ps1 shutdown") {
     Check ((Get-Verdict $c) -eq 'allow' -and (Get-Verdict $c 'PowerShell') -eq 'allow') "allowed: $c"
 }
 # The role's own rebase push and golden recording are never refused, but always asked, though 'git push *' allows.
@@ -682,24 +820,23 @@ foreach ($c in $asked) {
 # #2590: goldens are recorded through record-goldens.ps1, which never waits on a prompt; a raw
 # 'gh workflow run' still asks (dev1 sat on that prompt for 130, 109 and 99 minutes on 19 Dec).
 $goldenRules = @(
-    'Bash(scripts/fleet/record-goldens.ps1 *)',
-    'Bash(powershell -NoProfile -File scripts/fleet/record-goldens.ps1 *)',
-    'Bash(pwsh -NoProfile -File scripts/fleet/record-goldens.ps1 *)',
-    'Bash(powershell.exe -NoProfile -File scripts/fleet/record-goldens.ps1 *)'
+    "Bash($trusted/record-goldens.ps1 *)",
+    "Bash(powershell -NoProfile -File $trusted/record-goldens.ps1 *)",
+    "Bash(pwsh -NoProfile -File $trusted/record-goldens.ps1 *)",
+    "Bash(powershell.exe -NoProfile -File $trusted/record-goldens.ps1 *)"
 )
 foreach ($r in $goldenRules) {
-    Check (@($lists.allow) -ccontains $r) "the shared allow list holds $r"
     Check (@($bare.permissions.allow) -ccontains $r -and @($bare.permissions.allow) -ccontains ('PowerShell(' + $r.Substring(5))) "a merged seat has $r and its PowerShell twin"
 }
 Check (@($lists.ask) -ccontains 'Bash(gh workflow run *)' -and @($lists.allow) -cnotcontains 'Bash(gh workflow run *)') 'Bash(gh workflow run *) stays in ask, not in allow'
-foreach ($c in 'scripts/fleet/record-goldens.ps1 -Pr 2001', 'powershell -NoProfile -File scripts/fleet/record-goldens.ps1 -Pr 2001',
-    'pwsh -NoProfile -File scripts/fleet/record-goldens.ps1 -Pr 2001', 'powershell.exe -NoProfile -File scripts/fleet/record-goldens.ps1 -Pr 2001',
-    'scripts/fleet/record-goldens.ps1 -Branch 420-x') {
+foreach ($c in "$trusted/record-goldens.ps1 -Pr 2001", "powershell -NoProfile -File $trusted/record-goldens.ps1 -Pr 2001",
+    "pwsh -NoProfile -File $trusted/record-goldens.ps1 -Pr 2001", "powershell.exe -NoProfile -File $trusted/record-goldens.ps1 -Pr 2001",
+    "$trusted/record-goldens.ps1 -Branch 420-x") {
     Check ((Get-Verdict $c) -eq 'allow' -and (Get-Verdict $c 'PowerShell') -eq 'allow') "allowed: $c (got $(Get-Verdict $c) / $(Get-Verdict $c 'PowerShell'))"
 }
 # Another file of that name, or the script by a path the patterns don't name, still asks. Test-Rule matches one
 # call, not a compound command (Claude Code checks each part of a chain itself), so no chained case is tested.
-foreach ($c in 'scripts\fleet\record-goldens.ps1 -Pr 2001', 'C:/x/scripts/fleet/record-goldens.ps1 -Pr 2001',
+foreach ($c in 'scripts\fleet\record-goldens.ps1 -Pr 2001', 'C:/x/scripts/fleet/record-goldens.ps1 -Pr 2001', 'scripts/fleet/record-goldens.ps1 -Pr 2001', 'scripts/fleet/ready.ps1 -Pr 2349', 'powershell -NoProfile -File scripts/fleet/emu.ps1 restore', 'C:/Users/Seat/AppData/Local/mailcrane/fleet-trusted/scripts/fleet/../../../x/emu.ps1 restore',
     'gh workflow run record-goldens.yml --ref 420-x -f compare=true -f pr=2001', 'gh workflow run ci.yml --ref 420-x') {
     Check ((Get-Verdict $c) -eq 'ask' -and (Get-Verdict $c 'PowerShell') -eq 'ask') "still asks: $c (got $(Get-Verdict $c) / $(Get-Verdict $c 'PowerShell'))"
 }

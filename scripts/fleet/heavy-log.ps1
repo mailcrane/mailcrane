@@ -34,6 +34,11 @@ function Get-HeavyLogPath {
         $ErrorActionPreference = 'Continue'
         $common = & git -C $PSScriptRoot rev-parse --path-format=absolute --git-common-dir 2>$null
         if ($LASTEXITCODE -ne 0) { $common = $null }
+        # The trusted copy of scripts/fleet (#2594) is no checkout: the caller's repository is the working directory's.
+        if (-not $common) {
+            $common = & git rev-parse --path-format=absolute --git-common-dir 2>$null
+            if ($LASTEXITCODE -ne 0) { $common = $null }
+        }
     } catch { $common = $null }
     if ($common) {
         $main = Split-Path -Parent ("$common".Replace('/', '\').TrimEnd('\'))

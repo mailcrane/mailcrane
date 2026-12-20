@@ -236,6 +236,14 @@ public sealed class FleetJob : IDisposable {
     }
 }
 
+# The folder whose drive the free-disk check reads (#2594): the script's own, except in the trusted copy start-fleet
+# keeps under LocalAppData (it has a .trusted-copy marker), where the work, and the build output, are on the
+# caller's checkout's drive.
+function Get-DiskCheckPath([string] $ScriptDir, [string] $WorkDir) {
+    if ($WorkDir -and (Test-Path -LiteralPath (Join-Path $ScriptDir '.trusted-copy'))) { return $WorkDir }
+    return $ScriptDir
+}
+
 # The job object's name for a run: its pid and start time, so a reused pid never names another run's job.
 # Local\: the seats all run in the one logged-on session.
 function Get-HeavyJobName([int] $Id, [long] $StartTicks) { return "Local\mailcrane-heavy-$Id-$StartTicks" }

@@ -758,7 +758,7 @@ for ($i = 0; $i -lt $Command.Count; $i++) { if ($Command[$i] -ieq '-File') { $fi
 $isSweep = $fileAt -ge 0 -and $fileAt + 1 -lt $Command.Count -and $Command[$fileAt + 1] -match 'disk-sweep\.ps1$'
 if (-not $isSweep) {
     $diskGB = if ($env:MAILCRANE_HEAVY_FREE_DISK_GB) { [double]$env:MAILCRANE_HEAVY_FREE_DISK_GB } else {
-        $drive = Get-PSDrive -Name ([IO.Path]::GetPathRoot($PSScriptRoot).Substring(0, 1)) -ErrorAction SilentlyContinue
+        $drive = Get-PSDrive -Name ([IO.Path]::GetPathRoot((Get-DiskCheckPath $PSScriptRoot (Get-WorkDir))).Substring(0, 1)) -ErrorAction SilentlyContinue
         if ($drive) { $drive.Free / 1GB } else { -1 }
     }
     if ($diskGB -ge 0 -and $diskGB -lt $minDiskGB) {
