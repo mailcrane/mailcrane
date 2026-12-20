@@ -467,7 +467,7 @@ fn reply_to_an_occurrence_names_it_with_its_zone() {
 /// the sender put in them, an ATTENDEE, a nested VEVENT, an X- property or
 /// parameter, a TZURL, a TZNAME or text in a value, stays out of what the
 /// user sends. A zone that can't be copied whole is left out, and the
-/// RECURRENCE-ID then gives the time in UTC if the zone can be read.
+/// RECURRENCE-ID then names the organizer's zone as it came.
 #[test]
 fn a_reply_copies_only_the_timezone_from_the_senders_zone() {
     let reply_for = |zone: &str| {
@@ -529,8 +529,8 @@ TZOFFSETTO:+0100\r\nRRULE:freq=yearly;bymonth=10;byday=-1su\r\nEND:STANDARD\r\n"
     assert!(reply.contains("\r\nRECURRENCE-ID;TZID=Z:20261203T090000\r\n"));
 
     // One observance can't be copied (a space in its rule): no part of the
-    // zone goes out, as it could give another time. The zone can still be
-    // read, so the occurrence goes out in UTC (09:00 at +01:00 in December).
+    // zone goes out, as it could give another time. The occurrence names
+    // the organizer's zone as it came, which the organizer can resolve.
     let reply = reply_for(&format!(
         "BEGIN:VTIMEZONE\r\nTZID:Z\r\n{standard}BEGIN:DAYLIGHT\r\n\
 DTSTART:16010325T020000\r\nTZOFFSETFROM:+0100\r\nTZOFFSETTO:+0200\r\n\
@@ -538,12 +538,12 @@ RRULE:FREQ=YEARLY; BYMONTH=3;BYDAY=-1SU\r\nEND:DAYLIGHT\r\nEND:VTIMEZONE\r\n"
     ));
     assert_eq!(zone_of(&reply), None);
     assert!(
-        reply.contains("\r\nRECURRENCE-ID:20261203T080000Z\r\n"),
+        reply.contains("\r\nRECURRENCE-ID;TZID=Z:20261203T090000\r\n"),
         "{reply}"
     );
-    assert!(!reply.contains("TZID"));
+    assert!(!reply.contains("BYMONTH"));
 
-    // Over the cap: left out, the occurrence in UTC.
+    // Over the cap: left out, the zone named as it came.
     let reply = reply_for(&format!(
         "BEGIN:VTIMEZONE\r\nTZID:Z\r\nBEGIN:STANDARD\r\nDTSTART:19990101T000000\r\n\
 TZOFFSETFROM:+0100\r\nTZOFFSETTO:+0100\r\nRDATE:{}19990101T000000\r\nEND:STANDARD\r\n\
@@ -552,7 +552,7 @@ END:VTIMEZONE\r\n",
     ));
     assert_eq!(zone_of(&reply), None);
     assert!(
-        reply.contains("\r\nRECURRENCE-ID:20261203T080000Z\r\n"),
+        reply.contains("\r\nRECURRENCE-ID;TZID=Z:20261203T090000\r\n"),
         "{reply}"
     );
 
@@ -575,6 +575,24 @@ TZOFFSETFROM:+0100\r\nTZOFFSETTO:soon\r\nEND:STANDARD\r\nEND:VTIMEZONE\r\n",
     assert!(zone_of(&reply).is_some_and(|z| z.starts_with("TZID:/Z\r\nBEGIN:STANDARD")));
     assert!(reply.contains("\r\nRECURRENCE-ID;TZID=/Z:20261203T090000\r\n"));
     assert!(!reply.contains("TZURL"));
+
+    // A RECURRENCE-ID that can't be read gives no reply at all, never one
+    // about the whole series.
+    let ics = "BEGIN:VCALENDAR\r\nMETHOD:REQUEST\r\nBEGIN:VEVENT\r\nUID:z@example.com\r\n\
+ORGANIZER:mailto:bob@example.com\r\nATTENDEE:mailto:alice@example.org\r\n\
+RECURRENCE-ID:soon\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n";
+    let i = parse_invite(ics.as_bytes()).expect("invite");
+    assert!(i.has_recurrence_id() && i.occurrence().is_none());
+    assert_eq!(
+        reply_ics(&ReplyEvent {
+            invite: &i,
+            attendee: "alice@example.org",
+            attendee_name: None,
+            answer: PartStat::Accepted,
+            now: 0,
+        }),
+        None
+    );
 }
 
 #[test]

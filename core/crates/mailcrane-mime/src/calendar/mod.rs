@@ -166,8 +166,7 @@ pub struct Invite {
     /// The event has a RECURRENCE-ID, readable or not.
     pub(crate) has_recurrence_id: bool,
     /// The RECURRENCE-ID for the reply (RFC 5546 §3.2.3), rebuilt from its
-    /// value: the time, its TZID (or the time in UTC when the zone it names
-    /// can't be copied but can be read), `VALUE=DATE` and a
+    /// value: the time, its TZID, `VALUE=DATE` and a
     /// `RANGE=THISANDFUTURE`, nothing else of the sender's (#2588); see
     /// `recurrence_line`.
     pub(crate) recurrence_id_line: Option<String>,
@@ -253,8 +252,8 @@ impl Component {
     /// a value that isn't well formed (an RRULE or RDATE may hold only the
     /// characters its grammar uses, §3.3.10, §3.8.5.2), if it has none, or
     /// if the copy would pass [`MAX_REPLY_TIMEZONE_BYTES`]. A part of a zone
-    /// could give the occurrence another time; the reply then gives it in
-    /// UTC instead (see `recurrence_line`).
+    /// could give the occurrence another time; the reply then names the
+    /// zone without it (see `recurrence_line`).
     fn timezone_lines(&self) -> Option<(String, Vec<String>)> {
         let tzid = self.value("TZID")?.trim();
         if tzid.is_empty() || tzid.chars().any(|c| c == '"' || c.is_control()) {
@@ -445,13 +444,8 @@ pub fn parse_invite(bytes: &[u8]) -> Result<Invite, CalendarError> {
         }
         _ => None,
     };
-    let recurrence_id_line = recurrence_id.and_then(|p| {
-        recurrence_line(
-            p,
-            &timezones,
-            copied_zone.as_ref().map(|(tzid, _)| tzid.as_str()),
-        )
-    });
+    let recurrence_id_line = recurrence_id
+        .and_then(|p| recurrence_line(p, copied_zone.as_ref().map(|(tzid, _)| tzid.as_str())));
     let timezone_lines = copied_zone.map(|(_, lines)| lines).unwrap_or_default();
     let text = |name: &str| {
         event
@@ -601,17 +595,15 @@ fn occurrence_key(p: &Property) -> Option<String> {
 /// The reply's RECURRENCE-ID, built from what the invite's value says
 /// rather than copied, so no parameter or text of the sender's goes out
 /// with it (#2588). A local time whose zone the reply carries names it by
-/// `copied_tzid`, exactly as the copied VTIMEZONE does. When the message's
-/// zone can't be copied but can be read, the time goes out in UTC
-/// (§3.3.5 form 2). Otherwise the TZID goes out as the invite gave it with
-/// no VTIMEZONE: the message describes no zone (as with a TZID that names
-/// an IANA zone), or one nothing here can read; the reply goes back to the
-/// organizer, whose own calendar defined that TZID.
-fn recurrence_line(
-    p: &Property,
-    timezones: &[&Component],
-    copied_tzid: Option<&str>,
-) -> Option<String> {
+/// `copied_tzid`, exactly as the copied VTIMEZONE does. Otherwise the TZID
+/// goes out as the invite gave it, with no VTIMEZONE: the message describes
+/// no zone (as with a TZID that names an IANA zone), or one that can't be
+/// copied whole. The reply goes back to the organizer, whose own calendar
+/// defined that TZID, so it names the same occurrence; a time worked out
+/// here from a zone that couldn't be copied could name another one. That
+/// TZID is the organizer's own text, and [`MAX_OCCURRENCE_KEY_BYTES`]
+/// bounds it: past that the invite can't be answered at all.
+fn recurrence_line(p: &Property, copied_tzid: Option<&str>) -> Option<String> {
     let stamp = |t: LocalDateTime| {
         format!(
             "{:04}{:02}{:02}T{:02}{:02}{:02}",
@@ -627,22 +619,9 @@ fn recurrence_line(
         }
         RawTime::Local(t, None) => stamp(t),
         RawTime::Local(t, Some(tzid)) => {
-            let offset = match copied_tzid {
-                Some(_) => None,
-                None => find_timezone(timezones, &tzid).and_then(|tz| tz::offset_at(tz, t)),
-            };
-            match offset {
-                Some(seconds) => {
-                    let utc =
-                        LocalDateTime::from_seconds(t.seconds().checked_sub(i64::from(seconds))?)?;
-                    format!("{}Z", stamp(utc))
-                }
-                None => {
-                    let tzid = copied_tzid.map_or(tzid, str::to_owned);
-                    params.push(("TZID".to_owned(), vec![tzid]));
-                    stamp(t)
-                }
-            }
+            let tzid = copied_tzid.map_or(tzid, str::to_owned);
+            params.push(("TZID".to_owned(), vec![tzid]));
+            stamp(t)
         }
     };
     if p.param("RANGE")
