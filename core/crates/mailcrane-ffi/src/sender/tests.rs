@@ -57,6 +57,33 @@ fn the_label_falls_back_to_the_address() {
     );
 }
 
+/// #2583: a joiner an IDN domain allows shows in the row as it is; one a
+/// Latin domain holds is still U+FFFD.
+#[test]
+fn a_joiner_an_idn_domain_allows_shows_in_the_row() {
+    let persian = "ali@\u{0645}\u{06cc}\u{200c}\u{062e}\u{0648}\u{0627}\u{0647}\u{0645}.ir";
+    assert_eq!(sender_label(None, Some(persian)), persian);
+    assert_eq!(shown_sender_name("Ali", persian), "Ali");
+    assert_eq!(
+        sender_label(None, Some("ali@exa\u{200c}mple.com")),
+        "ali@exa\u{FFFD}mple.com"
+    );
+    // #2612 review: a long quoted local part with an allowed-looking ZWJ is
+    // marked by the real domain, not by an '@' left after a cut.
+    let padded = format!(
+        "\"{}@\u{0915}\u{094d}\u{200d}\u{0937}\"@evil.example",
+        "a".repeat(990)
+    );
+    let shown = crate::messages::address_line(&padded);
+    assert!(!shown.contains('\u{200d}'), "{shown:?}");
+    assert!(shown.contains('\u{FFFD}'));
+    // A name that is the sender's own IDN address: the row checks the name
+    // as shown, which display_line strips of its joiner, so it still falls
+    // back to the address; deferred to #2616. The raw-name check (the
+    // reader's banner) is right: phishing::display_name tests (#2614).
+    assert_eq!(sender_label(Some(persian), Some(persian)), persian);
+}
+
 const FORGED: &str = "ceo@compa\u{1b}ny.example.com";
 const FORGED_SHOWN: &str = "ceo@compa\u{FFFD}ny.example.com";
 

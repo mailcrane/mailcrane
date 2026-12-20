@@ -164,14 +164,12 @@ pub(crate) fn display_line(text: &str) -> String {
 /// invisible one) is a visible U+FFFD, not dropped as [`display_line`]
 /// drops it from a name, so `ceo@compa<ESC>ny.example.com` never shows as
 /// the clean `ceo@company.example.com`. Nothing else changes. Then at most
-/// [`MAX_TEXT_CHARS`] chars: the replacement keeps one char for one, so
-/// cutting first reads only what is shown.
+/// [`MAX_TEXT_CHARS`] chars. Marked whole, then cut (#2612 review): a
+/// joiner an IDN domain may hold is decided by the domain after the last
+/// `@`, which a cut first could drop, so a quoted local part's joiner
+/// would read as a domain's.
 pub(crate) fn address_line(text: &str) -> String {
-    let end = text
-        .char_indices()
-        .nth(MAX_TEXT_CHARS)
-        .map_or(text.len(), |(i, _)| i);
-    mailcrane_mime::address_chars(text.get(..end).unwrap_or(text))
+    mailcrane_mime::address_chars_cut(text, MAX_TEXT_CHARS)
 }
 
 /// Whether [`display_bare`] drops `c`: a control character (C0 and C1),

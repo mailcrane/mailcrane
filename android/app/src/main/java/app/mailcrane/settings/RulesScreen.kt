@@ -240,6 +240,13 @@ data class RuleDraft(
         fun fromSender(address: String): RuleDraft =
             RuleDraft(name = address, conditions = listOf(ConditionDraft(ConditionKind.FROM, address)))
 
+        /**
+         * Whether "Create rule from this message" can use [address] as shown (#2585). A sender whose address
+         * holds a hidden character shows U+FFFD in its place (#2561), which no stored address holds, so a rule
+         * made from it would never match: the app says so instead. A blank one opens the editor, as before.
+         */
+        fun canMatchSender(address: String): Boolean = '\uFFFD' !in address
+
         fun of(rule: RuleInfo): RuleDraft =
             RuleDraft(
                 id = rule.id,

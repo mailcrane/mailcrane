@@ -95,6 +95,13 @@ fn displayed_order(name: &str) -> Option<String> {
                 flush(&mut run, &mut out, rtl);
                 overrides.pop();
             }
+            // A joiner goes on for `normalise` to keep or drop (#2614),
+            // uncounted; one right after another never could be kept.
+            c if mailcrane_mime::is_idn_joiner(c) => {
+                if !run.ends_with(mailcrane_mime::is_idn_joiner) {
+                    run.push(c);
+                }
+            }
             c if shows_as_nothing(c) => {}
             c => {
                 if shown >= MAX_NAME_CHARS {
@@ -120,17 +127,74 @@ fn displayed_order(name: &str) -> Option<String> {
 ///
 /// They are removed before the [`MAX_NAME_CHARS`] cap, so padding made of
 /// them can't push an address out of what is looked at.
+///
+/// Except a ZWNJ or ZWJ where an internationalised domain may hold it
+/// (#2614): the address side keeps it ([`mailcrane_mime::address_chars`],
+/// #2583), so the name keeps it too, and `bank@<label with ZWNJ>.ir` is
+/// another domain than `<the label without it>.ir`. A joiner doesn't count
+/// towards the cap; one right after another is dropped at once (CONTEXTJ
+/// never allows two in a row), so they can't pad the text either.
 fn normalise(name: &str) -> String {
-    name.chars()
-        .filter(|&c| !shows_as_nothing(c))
-        .take(MAX_NAME_CHARS)
-        .map(|c| match c {
+    let mut text = String::new();
+    let mut counted = 0usize;
+    let mut last_joiner = false;
+    for c in name.chars() {
+        let joiner = mailcrane_mime::is_idn_joiner(c);
+        if joiner {
+            if !last_joiner && !text.is_empty() {
+                text.push(c);
+            }
+            last_joiner = true;
+            continue;
+        }
+        if shows_as_nothing(c) {
+            continue;
+        }
+        if counted >= MAX_NAME_CHARS {
+            break;
+        }
+        counted = counted.saturating_add(1);
+        last_joiner = false;
+        text.push(match c {
             '\u{FF20}' | '\u{FE6B}' => '@',
             '\u{FF0E}' | '\u{FE52}' | '\u{3002}' => '.',
             c => c,
-        })
-        .flat_map(char::to_lowercase)
+        });
+    }
+    let kept = kept_joiners(&text);
+    text.char_indices()
+        .filter(|&(i, c)| !mailcrane_mime::is_idn_joiner(c) || kept.binary_search(&i).is_ok())
+        .flat_map(|(_, c)| c.to_lowercase())
         .collect()
+}
+
+/// The byte offsets of the joiners in `text` that a domain may hold where
+/// they are: each run of domain characters and joiners is read as a domain
+/// ([`mailcrane_mime::idn_joiners_kept`]). One in a local part, a Latin
+/// label or anywhere else is dropped, as before #2614.
+fn kept_joiners(text: &str) -> Vec<usize> {
+    let mut kept = Vec::new();
+    let mut run_start = None;
+    let in_run = |c: char| is_domain_char(c) || mailcrane_mime::is_idn_joiner(c);
+    for (i, c) in text
+        .char_indices()
+        .chain(std::iter::once((text.len(), ' ')))
+    {
+        match (in_run(c), run_start) {
+            (true, None) => run_start = Some(i),
+            (false, Some(start)) => {
+                let run = text.get(start..i).unwrap_or_default();
+                kept.extend(
+                    mailcrane_mime::idn_joiners_kept(run)
+                        .into_iter()
+                        .map(|j| start + j),
+                );
+                run_start = None;
+            }
+            _ => {}
+        }
+    }
+    kept
 }
 
 /// A character that renders as nothing, so it can split an address without
@@ -168,8 +232,10 @@ fn is_local_char(c: char) -> bool {
         )
 }
 
+/// After [`normalise`], a joiner left in the text is one a domain may hold
+/// there (#2614), so it is part of the domain.
 fn is_domain_char(c: char) -> bool {
-    c.is_alphanumeric() || matches!(c, '.' | '-')
+    c.is_alphanumeric() || matches!(c, '.' | '-') || mailcrane_mime::is_idn_joiner(c)
 }
 
 /// Every `local@domain` in `text` (rule C2): around each `@`, the run of
