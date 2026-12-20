@@ -117,9 +117,9 @@ struct FlightEntry {
 /// One account's refresh lock. It holds why the last refresh failed, for the
 /// callers that waited for it (#1639 review): they take that answer instead
 /// of each trying again in turn, one timeout after another. A refusal the
-/// store couldn't be read to check is left for them as `ReauthRequired`
-/// (#1825): they couldn't read it either, so each would send the refused
-/// token again and be refused in turn.
+/// store couldn't be read to check is left for them as the read's own error
+/// (#1825): they would send the refused token again and be refused in turn,
+/// and a store that is only locked stays a temporary `StorageLocked`.
 type FlightLock = Arc<tokio::sync::Mutex<Option<Failure>>>;
 
 /// Why a refresh failed, and who may take that answer.
@@ -142,9 +142,12 @@ enum Held {
     /// The answer, as the caller gets it.
     Failed(OAuthError),
     /// Refused, and the store couldn't be read to tell whether the refused
-    /// token is still the stored one (#1825): `ReauthRequired` for the
-    /// caller and for those waiting behind it.
-    Unreadable,
+    /// token is still the stored one: `ReauthRequired` for the caller, as
+    /// since #1639, and the read's own error for those waiting behind it
+    /// (#1825 review), so a store that is only locked stays temporary
+    /// (`StorageLocked`) for them. None of them sends the refused token
+    /// again.
+    Unreadable(OAuthError),
 }
 
 impl From<OAuthError> for Held {
@@ -281,7 +284,9 @@ impl TokenCache {
     /// same account that is out, as a second refresh would, so a refresh
     /// refused meanwhile can't compare the stored token, see the old one,
     /// and then delete the one this sign-in saved. `timeout` is the
-    /// refresh's: it makes at most two requests of that long.
+    /// refresh's: it makes at most two requests of that long. The wait is
+    /// three times `timeout` in all, however many refreshes are queued
+    /// (#1825 review), then `Network`.
     ///
     /// For an account whose removal finished meanwhile, or when the new
     /// refresh token can't be written (#2413), it is dropped and revoked at
@@ -312,7 +317,11 @@ impl TokenCache {
     ) -> Result<AccessToken, OAuthError> {
         let key = (scope.to_owned(), account);
         let waited = timeout.saturating_mul(3);
-        let Some(mut flight) = self.flight(key, waited).await else {
+        // A sign-in the user is watching waits `waited` in all, however many
+        // refreshes are queued ahead of it (#1825 review): `Network` then,
+        // and the sign-in can be tried again.
+        let Ok(Some(mut flight)) = tokio::time::timeout(waited, self.flight(key, waited)).await
+        else {
             return Err(OAuthError::Network);
         };
         let kept = self.keep(secrets, scope, account, tokens, now, false);
@@ -830,9 +839,10 @@ impl TokenCache {
                 flight.failed(failure.clone(), timeout);
                 Err(failure)
             }
-            // The waiters can't read the store either (#1825).
-            Err(Held::Unreadable) => {
-                flight.failed(OAuthError::ReauthRequired, timeout);
+            // The waiters can't read the store either (#1825): they take
+            // the read's error, temporary while it is only locked.
+            Err(Held::Unreadable(read)) => {
+                flight.failed(read, timeout);
                 Err(OAuthError::ReauthRequired)
             }
         }
@@ -892,13 +902,17 @@ impl TokenCache {
                 let _ = secrets.delete(&SecretKey::oauth_refresh_token(account));
                 return Err(OAuthError::ReauthRequired.into());
             }
-            let Ok(now_stored) = stored_refresh_token(secrets, account) else {
+            let now_stored = match stored_refresh_token(secrets, account) {
+                Ok(now_stored) => now_stored,
                 // Refused, and the store can't say whether the refused token
-                // is still the stored one: nothing is deleted, but the account
-                // is asked to sign in, as before #1639 (#1639 review). So are
-                // the callers waiting behind this one (#1825).
-                self.forget(scope, account);
-                return Err(Held::Unreadable);
+                // is still the stored one: nothing is deleted, but the
+                // account is asked to sign in, as before #1639 (#1639
+                // review). The callers waiting behind this one take the
+                // read's error instead of sending it again (#1825).
+                Err(read) => {
+                    self.forget(scope, account);
+                    return Err(Held::Unreadable(read));
+                }
             };
             match now_stored {
                 // Still the refused one: it's dead. Deleted, so the app asks

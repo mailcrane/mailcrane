@@ -1032,6 +1032,60 @@ async fn a_waiter_behind_two_holders_waits_for_each_in_turn() {
     assert!(refreshes(&server) <= 2, "{:?}", server.grants());
 }
 
+/// #1825 review: a sign-in the user is watching waits 3 × its timeout in
+/// all, however many refreshes are queued ahead of it. A and B each hold
+/// the lock for 2t: the sign-in answers `Network` at 3t, not after B at 4t.
+#[tokio::test]
+async fn a_sign_in_behind_two_holders_waits_three_timeouts_in_all() {
+    let server = FakeTokenEndpoint::start().await.expect("server");
+    let secrets = unshared();
+    let cache = TokenCache::new();
+    let roots = [server.root_cert_der().to_vec()];
+    cache
+        .save(&secrets, DB, 7, &sign_in(&server).await, 0)
+        .expect("save");
+    let again = sign_in(&server).await;
+    let p = provider(&server);
+    let t = Duration::from_millis(500);
+    let first_hold = server.hold_next_refresh();
+    let mut a = Box::pin(cache.access_token(&secrets, DB, 7, &p, 10_000, &roots, T));
+    tokio::select! {
+        _ = &mut a => panic!("A's refresh is held"),
+        () = first_hold.reached() => {}
+    }
+    let second_hold = server.hold_next_refresh();
+    let b = cache.access_token(&secrets, DB, 7, &p, 10_000, &roots, T);
+    let signed_in = async {
+        let started = std::time::Instant::now();
+        let result = cache
+            .save_signed_in(
+                &secrets,
+                DB,
+                7,
+                &again,
+                10_000,
+                t,
+                Some(&p),
+                &roots,
+                &|| false,
+            )
+            .await;
+        (result, started.elapsed())
+    };
+    let script = async {
+        tokio::time::sleep(t * 2).await;
+        drop(a);
+        second_hold.reached().await;
+        tokio::time::sleep(t * 2).await;
+        second_hold.release();
+        first_hold.release();
+    };
+    let (b, (signed_in, waited), ()) = tokio::join!(b, signed_in, script);
+    assert!(b.is_ok(), "{b:?}");
+    assert_eq!(signed_in, Err(OAuthError::Network));
+    assert!(waited >= t * 3 && waited < t * 4, "{waited:?}");
+}
+
 /// #1825 item 1: a holder that never finishes still fails a waiter with
 /// `Network` after 3 × its timeout, and a zero timeout tries once without
 /// waiting rather than spinning.
@@ -1077,8 +1131,10 @@ async fn a_waiter_behind_a_stuck_holder_gives_up_after_three_timeouts() {
 }
 
 /// #1825 item 2: callers waiting behind a refusal the store couldn't be
-/// read to check take its `ReauthRequired`, rather than each sending the
-/// refused token again; and nothing is deleted.
+/// read to check take the read's error (`StorageLocked` here, #1825 review),
+/// rather than each sending the refused token again, even once the store
+/// reads again; and nothing is deleted. The holder answers
+/// `ReauthRequired`.
 #[tokio::test]
 async fn waiters_behind_a_refusal_with_the_store_unreadable_send_nothing() {
     let server = FakeTokenEndpoint::start().await.expect("server");
@@ -1094,7 +1150,17 @@ async fn waiters_behind_a_refusal_with_the_store_unreadable_send_nothing() {
     server.refuse_refreshes(Some("invalid_grant"));
     let hold = server.hold_next_refresh();
     let p = provider(&server);
-    let first = cache.access_token(&secrets, DB, 7, &p, 10_000, &roots, T);
+    let first = async {
+        let first = cache
+            .access_token(&secrets, DB, 7, &p, 10_000, &roots, T)
+            .await;
+        // The store reads again before the waiters run: they still take
+        // the read's error, and send nothing.
+        secrets
+            .good_reads
+            .store(usize::MAX, std::sync::atomic::Ordering::SeqCst);
+        first
+    };
     let waiters = async {
         hold.reached().await;
         let second = cache.access_token(&secrets, DB, 7, &p, 10_000, &roots, T);
@@ -1108,8 +1174,9 @@ async fn waiters_behind_a_refusal_with_the_store_unreadable_send_nothing() {
     };
     let (first, (second, third)) = tokio::join!(first, waiters);
     assert_eq!(first, Err(OAuthError::ReauthRequired));
-    assert_eq!(second, Err(OAuthError::ReauthRequired));
-    assert_eq!(third, Err(OAuthError::ReauthRequired));
+    // Only locked: temporary for the waiters (#1825 review).
+    assert_eq!(second, Err(OAuthError::StorageLocked));
+    assert_eq!(third, Err(OAuthError::StorageLocked));
     assert_eq!(
         server.grants(),
         ["authorization_code", "refresh_token"],
