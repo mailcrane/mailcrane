@@ -549,9 +549,10 @@ RRULE:FREQ=YEARLY; BYMONTH=3;BYDAY=-1SU\r\nEND:DAYLIGHT\r\nEND:VTIMEZONE\r\n"
     // Over the cap: left out, the zone named as it came.
     let reply = reply_for(&format!(
         "BEGIN:VTIMEZONE\r\nTZID:Z\r\nBEGIN:STANDARD\r\nDTSTART:19990101T000000\r\n\
-TZOFFSETFROM:+0100\r\nTZOFFSETTO:+0100\r\nRDATE:{}19990101T000000\r\nEND:STANDARD\r\n\
+TZOFFSETFROM:+0100\r\nTZOFFSETTO:+0100\r\n{}END:STANDARD\r\n\
 END:VTIMEZONE\r\n",
-        "19990101T000000,".repeat(1_100)
+        // Many short lines: one long one would fail the line limit first.
+        "RDATE:19990101T000000\r\n".repeat(1_100)
     ));
     assert_eq!(zone_of(&reply), None);
     assert!(
@@ -770,7 +771,24 @@ fn a_bare_cr_in_a_copied_line_cannot_add_lines_to_the_reply() {
     // left in one would start a line the invite's author chose.
     let ics = fixture("hostile-bare-cr.ics");
     assert!(ics.windows(2).any(|w| w[0] == b'\r' && w[1] != b'\n'));
-    let i = parse_invite(&ics).expect("invite");
+    let answer = |i: &Invite| {
+        reply_ics(&ReplyEvent {
+            invite: i,
+            attendee: "alice@example.org",
+            attendee_name: None,
+            answer: PartStat::Accepted,
+            now: 0,
+        })
+    };
+    // Its RECURRENCE-ID can't be read, so there is no reply at all (#2588).
+    assert_eq!(answer(&parse_invite(&ics).expect("invite")), None);
+    // With that line clean, the bare CR in the zone still adds no line.
+    let text = String::from_utf8(ics).expect("utf-8");
+    let rid = "RECURRENCE-ID;TZID=X:20261204T090000\r";
+    let at = text.find(rid).expect("rid") + rid.len() - 1;
+    let end = at + text[at..].find("\r\n").expect("line end");
+    let ics = format!("{}{}", &text[..at], &text[end..]);
+    let i = parse_invite(ics.as_bytes()).expect("invite");
     let reply = reply_ics(&ReplyEvent {
         invite: &i,
         attendee: "alice@example.org",
