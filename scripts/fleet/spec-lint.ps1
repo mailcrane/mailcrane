@@ -45,9 +45,9 @@ param(
     [string] $Repo = 'mailcrane/mailcrane',
     [string] $Labels = ''
 )
+. (Join-Path $PSScriptRoot 'gh-call.ps1')
 # Not 'Stop': in Windows PowerShell that turns any stderr line from gh into a terminating error.
 # Exit codes are checked instead.
-. (Join-Path $PSScriptRoot 'gh-call.ps1')
 $gh = if ($env:SPEC_LINT_GH) { $env:SPEC_LINT_GH } else { 'gh' }
 
 function Exit-Unreadable([string] $Why) {

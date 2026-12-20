@@ -103,6 +103,7 @@ if (-not $NoFetch) {
 # So a time asks GitHub which PRs merged since then (mergedAt, in UTC; one call), and takes their commits
 # from main's first-parent line.
 $wanted = $null
+. (Join-Path $PSScriptRoot 'gh-call.ps1')
 if ($Since -match '^[0-9a-fA-F]{7,40}$') {
     $log = Invoke-Git @('log', '--first-parent', '--format=%H%x09%s', "$Since..$Main")
 } else {
@@ -111,8 +112,8 @@ if ($Since -match '^[0-9a-fA-F]{7,40}$') {
     $mergedJson = if ($MergedFile) { Get-Content -Raw -LiteralPath $MergedFile } else {
         $ghm = if ($env:MERGE_FEED_GH) { $env:MERGE_FEED_GH } else { 'gh' }
         $iso = $cutoff.ToString('yyyy-MM-ddTHH:mm:ssZ')
-        $out = & $ghm pr list --repo $Repo --state merged --base main --search "merged:>=$iso" --limit 200 --json number,mergedAt 2>$null
-        if ($LASTEXITCODE -ne 0) { Exit-Error "merged PRs since $iso couldn't be read" }
+        $ghEnc = Enter-GhUtf8; try { $out = & $ghm pr list --repo $Repo --state merged --base main --search "merged:>=$iso" --limit 200 --json number,mergedAt 2>$null; $code = $LASTEXITCODE } finally { Exit-GhUtf8 $ghEnc }
+        if ($code -ne 0) { Exit-Error "merged PRs since $iso couldn't be read" }
         $out -join "`n"
     }
     $wanted = @{}
@@ -137,7 +138,6 @@ $merges = @(Get-Lines $log | ForEach-Object {
     })
 [array]::Reverse($merges)
 
-. (Join-Path $PSScriptRoot 'gh-call.ps1')
 # --- Issues (one call) ---
 $issuesJson = if ($IssuesFile) { Get-Content -Raw -LiteralPath $IssuesFile } else {
     $gh = if ($env:MERGE_FEED_GH) { $env:MERGE_FEED_GH } else { 'gh' }
