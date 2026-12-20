@@ -10,6 +10,8 @@ non-ASCII text around the marker must still count as recording the skip, and the
 scripts/fleet/gh-utf8-direct.test.ps1
 Prints "ok" and exits 0, or the failed checks and exits 1.
 #>
+. (Join-Path $PSScriptRoot 'git-clean-env.ps1')
+$null = Clear-GitEnv   # a hook's GIT_DIR and friends would send this test's git calls to the real repository (#2392)
 $prefixScript = Join-Path $PSScriptRoot 'review-comment-prefix.ps1'
 $clippyScript = Join-Path $PSScriptRoot 'prepush-clippy.ps1'
 $dir = Join-Path ([IO.Path]::GetTempPath()) "gh-utf8-direct-test-$PID"
