@@ -34,3 +34,8 @@ pub const MAX_CALENDAR_EVENTS: usize = 50;
 
 /// Longest `UID` kept, in octets; a longer one makes the invite unreadable.
 pub const MAX_CALENDAR_UID_BYTES: usize = 1024;
+
+/// Most of a sender's `VTIMEZONE` copied into a reply, in octets of content
+/// lines (#2588). A zone's rules are a few hundred; one with its whole
+/// history, a few KiB. Observances past it are left out.
+pub const MAX_REPLY_TIMEZONE_BYTES: usize = 16 * 1024;

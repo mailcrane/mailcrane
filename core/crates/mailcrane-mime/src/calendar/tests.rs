@@ -338,6 +338,67 @@ END:VEVENT\nEND:VCALENDAR\n";
     assert_eq!(i.recurrence, None);
 }
 
+/// #2587: a mailto holds one address. A `;` (which the reply's To splits
+/// at, as at `,`) or anything that doesn't read back as that one address is
+/// no organizer or attendee at all, so Accept can't copy a second address
+/// the sender picked, and "you" can't be matched by a padded attendee.
+#[test]
+fn a_mailto_with_a_second_address_is_no_participant() {
+    for value in [
+        "mailto:boss@example.com;spy@example.net",
+        "mailto:boss@example.com; spy@example.net",
+        "mailto:boss@example.com;",
+        "mailto:\"a;b\"@example.com",
+        "mailto:boss@exa\u{200b}mple.com",
+        "mailto:boss@@example.com",
+        "mailto:boss@example.com(spy@example.net)",
+        "mailto:<boss@example.com>",
+        "mailto:Boss:spy@example.net",
+        "mailto:boss@example.com:spy",
+    ] {
+        let ics = format!(
+            "BEGIN:VCALENDAR\nMETHOD:REQUEST\nBEGIN:VEVENT\nUID:a@example.com\n\
+ORGANIZER;CN=Boss:{value}\nATTENDEE:{value}\n\
+ATTENDEE;CN=Ok:mailto:ok@example.org\nEND:VEVENT\nEND:VCALENDAR\n"
+        );
+        let i = parse_invite(ics.as_bytes()).expect("invite");
+        assert!(i.organizer.is_none(), "{value:?}");
+        assert_eq!(
+            i.attendees
+                .iter()
+                .map(|a| a.address.as_str())
+                .collect::<Vec<_>>(),
+            ["ok@example.org"],
+            "{value:?}"
+        );
+    }
+    // One plain address, a query or a second `,` entry cut off, still is.
+    for (value, address) in [
+        ("mailto:Boss@Example.com", "Boss@Example.com"),
+        ("mailto:boss@example.com?subject=x", "boss@example.com"),
+        (
+            "mailto:boss@example.com,other@example.com",
+            "boss@example.com",
+        ),
+        // #2587 self-review: an international address and an address
+        // literal are one address too.
+        ("mailto:jörg@bücher.example", "jörg@bücher.example"),
+        ("mailto:user@[192.0.2.1]", "user@[192.0.2.1]"),
+        ("mailto:user@[IPv6:2001:db8::1]", "user@[IPv6:2001:db8::1]"),
+    ] {
+        let ics = format!(
+            "BEGIN:VCALENDAR\nMETHOD:REQUEST\nBEGIN:VEVENT\nUID:a@example.com\n\
+ORGANIZER:{value}\nEND:VEVENT\nEND:VCALENDAR\n"
+        );
+        let i = parse_invite(ics.as_bytes()).expect("invite");
+        assert_eq!(
+            i.organizer.as_ref().map(|o| o.address.as_str()),
+            Some(address),
+            "{value:?}"
+        );
+    }
+}
+
 #[test]
 fn debug_output_holds_no_personal_data() {
     let i = invite("google-iana.ics");
@@ -401,6 +462,220 @@ fn reply_to_an_occurrence_names_it_with_its_zone() {
     assert_eq!(back.recurrence_id_line, i.recurrence_id_line);
     assert!(ics.contains("BEGIN:VTIMEZONE\r\nTZID:W. Europe Standard Time\r\n"));
     assert!(ics.contains("PARTSTAT=DECLINED"));
+}
+
+/// #2588: the zone a changed occurrence names is copied into the reply
+/// whole, with only what a timezone needs (RFC 5545 §3.6.5), each value
+/// checked, and the RECURRENCE-ID is rebuilt from its value. Whatever else
+/// the sender put in them, an ATTENDEE, a nested VEVENT, an X- property or
+/// parameter, a TZURL, a TZNAME or text in a value, stays out of what the
+/// user sends. A zone that can't be copied whole is left out, and the
+/// RECURRENCE-ID then names the organizer's zone as it came.
+#[test]
+fn a_reply_copies_only_the_timezone_from_the_senders_zone() {
+    let reply_for = |zone: &str| {
+        let ics = format!(
+            "BEGIN:VCALENDAR\r\nMETHOD:REQUEST\r\n{zone}BEGIN:VEVENT\r\n\
+UID:z@example.com\r\nORGANIZER:mailto:bob@example.com\r\n\
+ATTENDEE:mailto:alice@example.org\r\n\
+RECURRENCE-ID;X-AD=\"https://example.net/rid\";TZID=Z:20261203T090000\r\n\
+DTSTART;TZID=Z:20261203T090000\r\n\
+END:VEVENT\r\nEND:VCALENDAR\r\n"
+        );
+        let i = parse_invite(ics.as_bytes()).expect("invite");
+        let reply = reply_ics(&ReplyEvent {
+            invite: &i,
+            attendee: "alice@example.org",
+            attendee_name: None,
+            answer: PartStat::Accepted,
+            now: 0,
+        })
+        .expect("reply");
+        let back = parse_invite(reply.as_bytes()).expect("reads back");
+        assert_eq!(back.recurrence_id_line, i.recurrence_id_line);
+        assert!(!reply.contains("example.net"), "{reply}");
+        reply
+    };
+    let zone_of = |reply: &str| {
+        reply
+            .split("BEGIN:VTIMEZONE\r\n")
+            .nth(1)
+            .and_then(|rest| rest.split("END:VTIMEZONE\r\n").next())
+            .map(str::to_owned)
+    };
+    let standard = "BEGIN:STANDARD\r\nDTSTART:16011028T030000\r\nTZOFFSETFROM:+0200\r\n\
+TZOFFSETTO:+0100\r\nRRULE:FREQ=YEARLY;BYMONTH=10;BYDAY=-1SU\r\nEND:STANDARD\r\n";
+
+    let reply = reply_for(
+        "BEGIN:VTIMEZONE\r\nTZID:Z\r\nX-AD:https://example.net/track\r\n\
+TZURL:https://example.net/t1\r\nTZURL:https://example.net/t2\r\n\
+LAST-MODIFIED:not a time\r\n\
+ATTENDEE;PARTSTAT=ACCEPTED:mailto:other@example.net\r\n\
+BEGIN:VEVENT\r\nUID:other@example.com\r\nEND:VEVENT\r\n\
+BEGIN:STANDARD\r\nDTSTART;X-NOTE=hi;VALUE=\"value text\":16010101T000000\r\n\
+TZOFFSETFROM:+0100\r\nTZOFFSETTO:+0100\r\nTZNAME:name text\r\nCOMMENT:comment text\r\n\
+RRULE:freq=yearly;bymonth=10;byday=-1su\r\n\
+BEGIN:X-INNER\r\nX-DEEP:deeper\r\nEND:X-INNER\r\nEND:STANDARD\r\n\
+END:VTIMEZONE\r\n",
+    );
+    assert_eq!(
+        zone_of(&reply).as_deref(),
+        Some(
+            "TZID:Z\r\nBEGIN:STANDARD\r\nDTSTART:16010101T000000\r\nTZOFFSETFROM:+0100\r\n\
+TZOFFSETTO:+0100\r\nRRULE:freq=yearly;bymonth=10;byday=-1su\r\nEND:STANDARD\r\n"
+        )
+    );
+    for left_out in ["X-", "text", "deeper", "TZURL", "other@"] {
+        assert!(!reply.contains(left_out), "{left_out}");
+    }
+    assert_eq!(reply.matches("BEGIN:VEVENT").count(), 1);
+    assert!(reply.contains("\r\nRECURRENCE-ID;TZID=Z:20261203T090000\r\n"));
+
+    // One observance can't be copied (a space in its rule): no part of the
+    // zone goes out, as it could give another time. The occurrence names
+    // the organizer's zone as it came, which the organizer can resolve.
+    let reply = reply_for(&format!(
+        "BEGIN:VTIMEZONE\r\nTZID:Z\r\n{standard}BEGIN:DAYLIGHT\r\n\
+DTSTART:16010325T020000\r\nTZOFFSETFROM:+0100\r\nTZOFFSETTO:+0200\r\n\
+RRULE:FREQ=YEARLY; BYMONTH=3;BYDAY=-1SU\r\nEND:DAYLIGHT\r\nEND:VTIMEZONE\r\n"
+    ));
+    assert_eq!(zone_of(&reply), None);
+    assert!(
+        reply.contains("\r\nRECURRENCE-ID;TZID=Z:20261203T090000\r\n"),
+        "{reply}"
+    );
+    assert!(!reply.contains("BYMONTH"));
+
+    // Over the cap: left out, the zone named as it came.
+    let reply = reply_for(&format!(
+        "BEGIN:VTIMEZONE\r\nTZID:Z\r\nBEGIN:STANDARD\r\nDTSTART:19990101T000000\r\n\
+TZOFFSETFROM:+0100\r\nTZOFFSETTO:+0100\r\n{}END:STANDARD\r\n\
+END:VTIMEZONE\r\n",
+        // Many short lines: one long one would fail the line limit first.
+        "RDATE:19990101T000000\r\n".repeat(1_100)
+    ));
+    assert_eq!(zone_of(&reply), None);
+    assert!(
+        reply.contains("\r\nRECURRENCE-ID;TZID=Z:20261203T090000\r\n"),
+        "{reply}"
+    );
+
+    // #2606 review: a full-history zone's first observance holds a local
+    // mean time past ±14:00 (Sitka +14:58:47, Manila -15:56), and a value
+    // type in lower case is still one. Both are copied, VALUE in the RFC's
+    // case, so a PERIOD stays a PERIOD.
+    let reply = reply_for(
+        "BEGIN:VTIMEZONE\r\nTZID:Z\r\nBEGIN:STANDARD\r\nDTSTART:18450101T000000\r\n\
+TZOFFSETFROM:+145847\r\nTZOFFSETTO:-155600\r\n\
+RDATE;VALUE=period:19990101T000000/PT1H\r\nEND:STANDARD\r\nEND:VTIMEZONE\r\n",
+    );
+    assert_eq!(
+        zone_of(&reply).as_deref(),
+        Some(
+            "TZID:Z\r\nBEGIN:STANDARD\r\nDTSTART:18450101T000000\r\n\
+TZOFFSETFROM:+145847\r\nTZOFFSETTO:-155600\r\n\
+RDATE;VALUE=PERIOD:19990101T000000/PT1H\r\nEND:STANDARD\r\n"
+        ),
+        "{reply}"
+    );
+    // An offset that isn't one (hours past 23, minutes past 59, `-0000`,
+    // the wrong length) still keeps the whole zone out.
+    for bad in [
+        "+2400", "+1801", "-180001", "+0160", "-0000", "-000000", "+01000", "0100", "+01a0",
+    ] {
+        let reply = reply_for(&format!(
+            "BEGIN:VTIMEZONE\r\nTZID:Z\r\nBEGIN:STANDARD\r\nDTSTART:16010101T000000\r\n\
+TZOFFSETFROM:+0100\r\nTZOFFSETTO:{bad}\r\nEND:STANDARD\r\nEND:VTIMEZONE\r\n"
+        ));
+        assert_eq!(zone_of(&reply), None, "{bad}");
+    }
+
+    // ±18:00 is the widest offset copied.
+    let reply = reply_for(
+        "BEGIN:VTIMEZONE\r\nTZID:Z\r\nBEGIN:STANDARD\r\nDTSTART:16010101T000000\r\n\
+TZOFFSETFROM:+1800\r\nTZOFFSETTO:-180000\r\nEND:STANDARD\r\nEND:VTIMEZONE\r\n",
+    );
+    assert!(zone_of(&reply).is_some(), "{reply}");
+
+    // A VALUE goes out only on an RDATE, and only when every value has its
+    // form; one that doesn't keeps the whole zone out.
+    let reply = reply_for(
+        "BEGIN:VTIMEZONE\r\nTZID:Z\r\nBEGIN:STANDARD\r\n\
+DTSTART;VALUE=period:16010101T000000\r\nTZOFFSETFROM;VALUE=date:+0100\r\n\
+TZOFFSETTO:+0100\r\nRRULE;VALUE=period:FREQ=YEARLY\r\n\
+RDATE;VALUE=Date:19990101,20000101\r\nEND:STANDARD\r\nEND:VTIMEZONE\r\n",
+    );
+    assert_eq!(
+        zone_of(&reply).as_deref(),
+        Some(
+            "TZID:Z\r\nBEGIN:STANDARD\r\nDTSTART:16010101T000000\r\nTZOFFSETFROM:+0100\r\n\
+TZOFFSETTO:+0100\r\nRRULE:FREQ=YEARLY\r\nRDATE;VALUE=DATE:19990101,20000101\r\n\
+END:STANDARD\r\n"
+        ),
+        "{reply}"
+    );
+    for bad in [
+        "RDATE;VALUE=DATE:19990101T000000",
+        "RDATE;VALUE=PERIOD:19990101T000000",
+        "RDATE:19990101",
+        "RDATE;VALUE=TEXT:19990101T000000",
+        "RDATE;VALUE=PERIOD:19990101T000000/PT1H,19990101",
+    ] {
+        let reply = reply_for(&format!(
+            "BEGIN:VTIMEZONE\r\nTZID:Z\r\nBEGIN:STANDARD\r\nDTSTART:16010101T000000\r\n\
+TZOFFSETFROM:+0100\r\nTZOFFSETTO:+0100\r\n{bad}\r\nEND:STANDARD\r\nEND:VTIMEZONE\r\n"
+        ));
+        assert_eq!(zone_of(&reply), None, "{bad}");
+    }
+
+    // Its only observance can't be read either: the TZID goes back to the
+    // organizer as it came, with no zone.
+    let reply = reply_for(
+        "BEGIN:VTIMEZONE\r\nTZID:Z\r\nBEGIN:STANDARD\r\nDTSTART:16010101T000000\r\n\
+TZOFFSETFROM:+0100\r\nTZOFFSETTO:soon\r\nEND:STANDARD\r\nEND:VTIMEZONE\r\n",
+    );
+    assert_eq!(zone_of(&reply), None);
+    assert!(reply.contains("\r\nRECURRENCE-ID;TZID=Z:20261203T090000\r\n"));
+
+    // Thousands of TZURL lines in the zone itself copy nothing, and the
+    // RECURRENCE-ID names the zone exactly as the copy does, leading `/`
+    // and all (§3.2.19).
+    let reply = reply_for(&format!(
+        "BEGIN:VTIMEZONE\r\nTZID:/Z\r\n{}{standard}END:VTIMEZONE\r\n",
+        "TZURL:https://example.net/track\r\n".repeat(3_000)
+    ));
+    assert!(zone_of(&reply).is_some_and(|z| z.starts_with("TZID:/Z\r\nBEGIN:STANDARD")));
+    assert!(reply.contains("\r\nRECURRENCE-ID;TZID=/Z:20261203T090000\r\n"));
+    assert!(!reply.contains("TZURL"));
+    // With no zone in the message, the TZID goes back as written, its
+    // leading `/` (a globally unique id, RFC 5545 §3.2.19) and all.
+    let ics = "BEGIN:VCALENDAR\r\nMETHOD:REQUEST\r\nBEGIN:VEVENT\r\nUID:z@example.com\r\n\
+ORGANIZER:mailto:bob@example.com\r\nATTENDEE:mailto:alice@example.org\r\n\
+RECURRENCE-ID;TZID=/example.org/Europe/Berlin:20261203T090000\r\n\
+END:VEVENT\r\nEND:VCALENDAR\r\n";
+    let i = parse_invite(ics.as_bytes()).expect("invite");
+    assert_eq!(
+        i.recurrence_id_line.as_deref(),
+        Some("RECURRENCE-ID;TZID=/example.org/Europe/Berlin:20261203T090000")
+    );
+
+    // A RECURRENCE-ID that can't be read gives no reply at all, never one
+    // about the whole series.
+    let ics = "BEGIN:VCALENDAR\r\nMETHOD:REQUEST\r\nBEGIN:VEVENT\r\nUID:z@example.com\r\n\
+ORGANIZER:mailto:bob@example.com\r\nATTENDEE:mailto:alice@example.org\r\n\
+RECURRENCE-ID:soon\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n";
+    let i = parse_invite(ics.as_bytes()).expect("invite");
+    assert!(i.has_recurrence_id() && i.occurrence().is_none());
+    assert_eq!(
+        reply_ics(&ReplyEvent {
+            invite: &i,
+            attendee: "alice@example.org",
+            attendee_name: None,
+            answer: PartStat::Accepted,
+            now: 0,
+        }),
+        None
+    );
 }
 
 #[test]
@@ -564,7 +839,24 @@ fn a_bare_cr_in_a_copied_line_cannot_add_lines_to_the_reply() {
     // left in one would start a line the invite's author chose.
     let ics = fixture("hostile-bare-cr.ics");
     assert!(ics.windows(2).any(|w| w[0] == b'\r' && w[1] != b'\n'));
-    let i = parse_invite(&ics).expect("invite");
+    let answer = |i: &Invite| {
+        reply_ics(&ReplyEvent {
+            invite: i,
+            attendee: "alice@example.org",
+            attendee_name: None,
+            answer: PartStat::Accepted,
+            now: 0,
+        })
+    };
+    // Its RECURRENCE-ID can't be read, so there is no reply at all (#2588).
+    assert_eq!(answer(&parse_invite(&ics).expect("invite")), None);
+    // With that line clean, the bare CR in the zone still adds no line.
+    let text = String::from_utf8(ics).expect("utf-8");
+    let rid = "RECURRENCE-ID;TZID=X:20261204T090000\r";
+    let at = text.find(rid).expect("rid") + rid.len() - 1;
+    let end = at + text[at..].find("\r\n").expect("line end");
+    let ics = format!("{}{}", &text[..at], &text[end..]);
+    let i = parse_invite(ics.as_bytes()).expect("invite");
     let reply = reply_ics(&ReplyEvent {
         invite: &i,
         attendee: "alice@example.org",

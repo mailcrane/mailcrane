@@ -56,8 +56,12 @@ pub fn reply_ics(r: &ReplyEvent<'_>) -> Option<String> {
         r.attendee_name,
         r.attendee,
     ));
-    if let Some(line) = &invite.recurrence_id_line {
-        lines.push(line.clone());
+    // An answer about one occurrence never goes out as one about the
+    // whole series.
+    match &invite.recurrence_id_line {
+        Some(line) => lines.push(line.clone()),
+        None if invite.has_recurrence_id => return None,
+        None => {}
     }
     lines.push("END:VEVENT".into());
     lines.push("END:VCALENDAR".into());
