@@ -103,6 +103,17 @@ class ComposeContentTest {
         compose.onNodeWithTag("compose-draft-not-synced").assertDoesNotExist()
         state = state.copy(to = RecipientFieldState(chips = listOf(good, bad)))
         compose.onNodeWithTag("compose-draft-not-synced").assertTextEquals(note)
+
+        // Text not yet made a chip is saved in the draft too (#2574 self-review).
+        state = state.copy(to = RecipientFieldState(chips = listOf(good), input = " bo ", inputValid = false))
+        compose.onNodeWithTag("compose-draft-not-synced").assertTextEquals(note)
+        state = state.copy(to = RecipientFieldState(chips = listOf(good), input = "bo@example.org", inputValid = true))
+        compose.onNodeWithTag("compose-draft-not-synced").assertDoesNotExist()
+
+        // A chip that's only one too many parses on its own, and the core uploads it.
+        val extra = RecipientChip("x@example.org", "", "x@example.org", RecipientProblem.TOO_MANY)
+        state = state.copy(to = RecipientFieldState(chips = listOf(good, extra)))
+        compose.onNodeWithTag("compose-draft-not-synced").assertDoesNotExist()
     }
 
     @Test
