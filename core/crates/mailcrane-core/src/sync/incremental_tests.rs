@@ -2186,6 +2186,127 @@ async fn a_uid_scan_cut_short_goes_on_from_the_cut_next_sync() {
     assert_eq!(uid_searches_after(&imap, before).await, 0);
 }
 
+/// #2516: a refresh whose UID scan is cut short at the window cap stores the
+/// newest `initial_count` above the cut (`fill_newest`). The next sync goes
+/// on from the cut, not from above the newest stored UID, so the mail
+/// between them is stored too, by a refresh and by `sync_changes` alone.
+#[tokio::test]
+async fn a_refresh_after_a_cut_scan_leaves_no_gap_below_the_newest_it_filled() {
+    for next_is_refresh in [true, false] {
+        let imap = fake(10, Some(Quirk::NoQresync), &[]).await;
+        let (store, account, folder) = setup();
+        let events = Events::default();
+        let mut session = connect(&imap).await;
+        synced(&store, &mut session, &events, account, folder).await;
+        imap.mailbox().deliver(INBOX, raw(11)).await;
+        // 401 messages past 256 windows of 4,096 UIDs: more than `initial_count`.
+        imap.mailbox().set_uidnext(INBOX, 1_048_600).await;
+        for n in 0..401 {
+            imap.mailbox().deliver(INBOX, raw(12 + n)).await;
+        }
+        assert!(401 > SyncConfig::default().initial_count);
+
+        let liar = lying_about_exists(&imap, None).await;
+        let mut session = connect(&liar).await;
+        refresh(&store, &mut session, &events, account, folder).await;
+        assert_eq!(stored_uidnext(&store, folder), Some(1_048_587));
+        let uids = stored_uids(&store, folder);
+        assert!(
+            uids.contains(&11) && uids.contains(&1_049_000),
+            "{next_is_refresh}"
+        );
+        // The gap this fix is about: below what `fill_newest` stored.
+        assert!(!uids.contains(&1_048_600), "{next_is_refresh}");
+
+        if next_is_refresh {
+            refresh(&store, &mut session, &events, account, folder).await;
+        } else {
+            sync_changes(&store, &mut session, &events, account, folder).await;
+        }
+        let uids = stored_uids(&store, folder);
+        assert_eq!(uids, server_uids(&imap).await, "{next_is_refresh}");
+        assert_eq!(
+            stored_uidnext(&store, folder),
+            Some(i64::from(imap.mailbox().uidnext(INBOX).await)),
+            "{next_is_refresh}"
+        );
+        // Settled: nothing more is fetched.
+        let report = sync_changes(&store, &mut session, &events, account, folder).await;
+        assert_eq!(report.new, 0, "{next_is_refresh}");
+        assert_eq!(stored_uids(&store, folder), uids, "{next_is_refresh}");
+    }
+}
+
+/// #2624: a server search in a folder that has fallen behind stores its
+/// newest match, above the stored `UIDNEXT`. The next sync still goes on
+/// from the stored `UIDNEXT`, so every message between is stored, with each
+/// strategy and by a refresh, and nothing is stored twice.
+#[tokio::test]
+async fn a_search_storing_a_newer_match_leaves_no_gap_for_the_next_sync() {
+    let runs = STRATEGIES
+        .iter()
+        .map(|(quirk, _)| (*quirk, false))
+        .chain([(None, true)]);
+    for (quirk, next_is_refresh) in runs {
+        let imap = fake(10, quirk, &[]).await;
+        let (store, account, folder) = setup();
+        let events = Events::default();
+        let mut session = connect(&imap).await;
+        refresh(&store, &mut session, &events, account, folder).await;
+        assert_eq!(stored_uidnext(&store, folder), Some(11));
+        // 300 new messages, 11 to 310; the only match is 300.
+        for n in 11..=310 {
+            let message = if n == 300 {
+                b"From: alice@example.org\r\nSubject: Needle\r\n\r\naardwolf\r\n".to_vec()
+            } else {
+                raw(n)
+            };
+            imap.mailbox().deliver(INBOX, message).await;
+        }
+
+        let query = crate::search::parse_query("aardwolf");
+        let mut syncer = FolderSyncer::new(
+            &store,
+            &mut session,
+            &events,
+            account,
+            SyncConfig::default(),
+        );
+        let found = syncer
+            .search_server(folder, &query)
+            .await
+            .expect("searches");
+        assert_eq!(found.stored, 1, "{quirk:?} {next_is_refresh}");
+        assert!(stored_uids(&store, folder).contains(&300));
+        // Searching again stores nothing more.
+        let again = syncer
+            .search_server(folder, &query)
+            .await
+            .expect("searches");
+        assert_eq!(again.stored, 0, "{quirk:?} {next_is_refresh}");
+        assert_eq!(again.matches.len(), 1, "{quirk:?} {next_is_refresh}");
+
+        if next_is_refresh {
+            refresh(&store, &mut session, &events, account, folder).await;
+        } else {
+            sync_changes(&store, &mut session, &events, account, folder).await;
+        }
+        let uids = stored_uids(&store, folder);
+        assert_eq!(
+            uids,
+            server_uids(&imap).await,
+            "{quirk:?} {next_is_refresh}"
+        );
+        assert_eq!(
+            stored_uidnext(&store, folder),
+            Some(311),
+            "{quirk:?} {next_is_refresh}"
+        );
+        let report = sync_changes(&store, &mut session, &events, account, folder).await;
+        assert_eq!(report.new, 0, "{quirk:?} {next_is_refresh}");
+    }
+}
+
 /// #1506 review: every stored message expunged and a scan cut short leaves
 /// no stored message to carry the cursor: the sync after that stores the
 /// server's `UIDNEXT` once its first-sync path has run, so the folder isn't
