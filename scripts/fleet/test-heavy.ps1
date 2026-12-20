@@ -194,6 +194,11 @@ $cases2611 = @(
     @{ Seat = 'review'; Cmd = 'rg --pre=sh -n x scripts/fleet/heavy.sh'; Refused = $true },
     @{ Seat = 'review'; Cmd = "LESSOPEN='|sh %s' less scripts/fleet/heavy.sh"; Refused = $true },
     @{ Seat = 'review'; Cmd = 'env LESSOPEN=x less scripts/fleet/heavy.sh'; Refused = $true },
+    @{ Seat = 'review'; Cmd = 'cat $(sh scripts/fleet/heavy.sh cargo test)'; Refused = $true },
+    @{ Seat = 'review'; Cmd = 'cat `sh scripts/fleet/heavy.sh cargo test`'; Refused = $true },
+    @{ Seat = 'review'; Cmd = 'diff <(sh scripts/fleet/heavy.sh cargo test) x'; Refused = $true },
+    @{ Seat = 'qa'; Cmd = 'Get-Content (./scripts/fleet/heavy.ps1 cargo test)'; Refused = $true },
+    @{ Seat = 'review'; Cmd = 'less scripts/fleet/heavy.sh'; Refused = $true },
     @{ Seat = 'review'; Cmd = 'echo scripts/fleet/heavy.ps1'; Refused = $true }
 )
 foreach ($case in $cases2611) {
