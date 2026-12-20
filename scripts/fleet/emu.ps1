@@ -252,6 +252,18 @@ $pollMs = 5000
 if ($waitOverride) { $vmWait = $startWait; $deviceWait = $startWait; $pollMs = 200 }
 
 $repoRoot = Split-Path (Split-Path $PSScriptRoot -Parent) -Parent
+# Run from the trusted copy of scripts/fleet (#2594, start-fleet.ps1): its folder is no checkout, so the repository is
+# the caller's, found from the working directory. The helpers (heavy.ps1, emu-guard.ps1, qa-emulators.json) stay the
+# trusted copy's; core/ and the dev-mail binaries come from the caller's checkout, as before.
+if (Test-Path -LiteralPath (Join-Path $PSScriptRoot '.trusted-copy') -PathType Leaf) {
+    $old = $ErrorActionPreference
+    $ErrorActionPreference = 'Continue'
+    $top = "$(& git rev-parse --show-toplevel 2>$null)".Trim()
+    $topOk = $LASTEXITCODE -eq 0
+    $ErrorActionPreference = $old
+    if (-not $topOk -or -not $top) { Exit-Refused "run emu.ps1 from inside a mailcrane checkout (its trusted copy finds the repository from the working directory)." }
+    $repoRoot = $top -replace '/', '\'
+}
 # The dev-mail binaries (#2020): cargo's workspace is core/, and its target folder is CARGO_TARGET_DIR or core/target.
 $coreDir = Get-Override 'EMU_CORE_DIR'
 if (-not $coreDir) { $coreDir = Join-Path $repoRoot 'core' }

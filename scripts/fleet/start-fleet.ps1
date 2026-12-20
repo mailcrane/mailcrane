@@ -267,6 +267,21 @@ function Get-SeatDenyExcept($Lists, [string] $Seat) {
     return , @(@($entry.Value.denyExcept) | Where-Object { $_ -is [string] -and $_ })
 }
 
+# The seats' no-prompt script lines name the trusted copy of scripts/fleet (#2594), written "{trusted}/<name>.ps1" in
+# seat-permissions.json and given the copy's absolute folder here (forward slashes, so a Bash and a PowerShell command
+# type the same text). Without a folder, or when it holds a space or a quote (the rule would not match the command a
+# seat types), those lines are dropped, never turned into a worktree-relative path: the seat asks, as before.
+function Expand-TrustedPlaceholder([string[]] $Patterns, [string] $TrustedDir) {
+    $dir = ($TrustedDir -replace '\\', '/').TrimEnd('/')
+    $usable = $dir -and $dir -match '^[A-Za-z]:/' -and $dir -notmatch '[\s"''`$;&|()*?]'
+    $dropped = 0
+    foreach ($p in $Patterns) {
+        if (-not $p.Contains('{trusted}')) { $p; continue }
+        if ($usable) { $p.Replace('{trusted}', $dir) } else { $dropped++ }
+    }
+    if ($dropped -gt 0) { Write-Warning "start-fleet: no usable trusted copy folder ('$TrustedDir'); $dropped no-prompt script lines are left out and the seats ask for those scripts" }
+}
+
 # The seats' pre-approved commands (#420): $ListFile's allow, ask and deny lists added to $Settings'
 # permissions.allow / ask / deny. Only for a seat worktree's settings.local.json, never the main
 # checkout's or the lead's, so contributors who are people get no pre-approval. What's there stays, in its
@@ -279,7 +294,7 @@ function Get-SeatDenyExcept($Lists, [string] $Seat) {
 # already holds (the main checkout's own rules, or an earlier run's copy), so no older copy brings the rule back.
 # Exact case, as Claude Code compares rules; a pattern no deny list holds, or an entry for another seat, changes
 # nothing. Any other seat's settings come out exactly as without it.
-function Add-SeatPermissions($Settings, [string] $ListFile, [string] $Seat = '') {
+function Add-SeatPermissions($Settings, [string] $ListFile, [string] $Seat = '', [string] $TrustedDir = (Get-TrustedFleetScripts)) {
     if (-not ($ListFile -and (Test-Path -LiteralPath $ListFile))) {
         Write-Warning "start-fleet: no seat permission list at $ListFile; the seats ask for every command"
         return
@@ -307,6 +322,7 @@ function Add-SeatPermissions($Settings, [string] $ListFile, [string] $Seat = '')
     })
     foreach ($kind in 'allow', 'ask', 'deny') {
         $listed = @(if ($lists.PSObject.Properties[$kind]) { @($lists.$kind) | Where-Object { $_ -is [string] -and $_ } })
+        $listed = @(Expand-TrustedPlaceholder $listed $TrustedDir)
         # Each Bash rule also as a PowerShell rule, which has the same shape (code.claude.com/docs/en/permissions,
         # "PowerShell"): a seat runs git and gh from either tool, and one list keeps them the same.
         $add = @(foreach ($p in $listed) {
@@ -538,6 +554,65 @@ function Get-RepoTopLevel {
     $top = & git rev-parse --show-toplevel 2>$null
     if ($LASTEXITCODE -ne 0 -or -not $top) { return $null }
     return "$top"
+}
+
+# The trusted copy of scripts/fleet (#2594). The seats' no-prompt script lines (seat-permissions.json) name a copy
+# of origin/main's scripts/fleet in a folder outside every worktree, never the checkout's own: a seat that reviews
+# or tests a PR has that branch checked out, and the branch's copy of ready.ps1, emu.ps1 or record-goldens.ps1
+# would run with no prompt before anyone read the diff. The folder is MAILCRANE_TRUSTED_DIR, else
+# %LOCALAPPDATA%\mailcrane\fleet-trusted; the scripts are in <folder>\scripts\fleet, so a script's own
+# "..\.." still means a repository-shaped root. A branch can't write there; a merged PR reaches it at the next
+# start or restart. A seat that wants a branch's own copy of a script runs it through the normal prompt.
+function Get-TrustedFleetRoot {
+    if ($env:MAILCRANE_TRUSTED_DIR) { return $env:MAILCRANE_TRUSTED_DIR }
+    $base = if ($env:LOCALAPPDATA) { $env:LOCALAPPDATA } else { Join-Path $env:USERPROFILE 'AppData\Local' }
+    return (Join-Path $base 'mailcrane\fleet-trusted')
+}
+
+# The folder the allow lines name: the copy's scripts\fleet, forward slashes.
+function Get-TrustedFleetScripts([string] $TrustedRoot = (Get-TrustedFleetRoot)) {
+    return ((Join-Path $TrustedRoot 'scripts\fleet') -replace '\\', '/')
+}
+
+# Replaces the copy with $Ref's scripts/fleet. Refuses a folder inside the repository's checkout or one that is
+# (or sits in) a link, since a link into a worktree is the same hole. It writes next to the copy and swaps, and
+# marks the files read-only. Throws with a message; the caller decides whether that stops the fleet.
+function Update-TrustedFleet([string] $Repo, [string] $TrustedRoot, [string] $Ref = 'origin/main') {
+    $full = [IO.Path]::GetFullPath($TrustedRoot).TrimEnd('\')
+    $repoFull = [IO.Path]::GetFullPath($Repo).TrimEnd('\')
+    if ($full -ieq $repoFull -or $full.StartsWith($repoFull + '\', [StringComparison]::OrdinalIgnoreCase)) {
+        throw "the trusted copy folder $full is inside the checkout $repoFull; set MAILCRANE_TRUSTED_DIR to a folder outside it"
+    }
+    for ($p = $full; $p; $p = Split-Path $p -Parent) {
+        $item = Get-Item -LiteralPath $p -Force -ErrorAction SilentlyContinue
+        if ($item -and ($item.Attributes -band [IO.FileAttributes]::ReparsePoint)) { throw "the trusted copy folder $full is, or is inside, a link ($p)" }
+    }
+    $sha = "$(& git -C $Repo rev-parse --verify --quiet "$Ref^{commit}" 2>$null)".Trim()
+    if ($LASTEXITCODE -ne 0 -or -not $sha) { throw "no $Ref to copy from" }
+    $stage = "$full.new"
+    foreach ($d in $stage) { if (Test-Path -LiteralPath $d) { Remove-TrustedTree $d } }
+    New-Item -ItemType Directory -Force -Path $stage | Out-Null
+    try {
+        $zip = Join-Path $stage 'fleet.zip'
+        & git -C $Repo archive --format=zip -o $zip $sha scripts/fleet
+        if ($LASTEXITCODE -ne 0) { throw "git archive of $Ref failed" }
+        Expand-Archive -LiteralPath $zip -DestinationPath $stage -Force
+        Remove-Item -LiteralPath $zip -Force
+        if (-not (Test-Path -LiteralPath (Join-Path $stage 'scripts\fleet\ready.ps1'))) { throw "$Ref has no scripts/fleet/ready.ps1" }
+        [IO.File]::WriteAllText((Join-Path $stage 'scripts\fleet\.trusted-copy'), "$sha`n", (New-Object Text.UTF8Encoding $false))
+        foreach ($f in Get-ChildItem -LiteralPath $stage -Recurse -File) { $f.IsReadOnly = $true }
+        if (Test-Path -LiteralPath $full) { Remove-TrustedTree $full }
+        Move-Item -LiteralPath $stage -Destination $full
+    } catch {
+        if (Test-Path -LiteralPath $stage) { Remove-TrustedTree $stage }
+        throw
+    }
+    return $sha
+}
+
+function Remove-TrustedTree([string] $Path) {
+    foreach ($f in Get-ChildItem -LiteralPath $Path -Recurse -File -Force -ErrorAction SilentlyContinue) { $f.IsReadOnly = $false }
+    Remove-Item -LiteralPath $Path -Recurse -Force
 }
 
 # The GitHub login gh is signed in as, or $null (same 5.1 reason as Get-RepoTopLevel).
@@ -825,7 +900,7 @@ function Get-WorktreeSettings([string] $Path, [string] $Seat) {
     Add-Guard $settings 'heavy-guard.ps1'
     Add-Guard $settings 'close-guard.ps1'
     # The main checkout's copy, like the guards: it exists whatever branch a seat has checked out.
-    Add-SeatPermissions $settings (Join-Path $root 'scripts\fleet\seat-permissions.json') $Seat
+    Add-SeatPermissions $settings (Join-Path $root 'scripts\fleet\seat-permissions.json') $Seat (Get-TrustedFleetScripts)
     return ($settings | ConvertTo-Json -Depth 32)
 }
 
@@ -1044,6 +1119,18 @@ switch ($hookState) {
 
 & git -C $root fetch origin --quiet
 if ($LASTEXITCODE -ne 0) { Stop-Fleet 'git fetch origin failed.' }
+
+# The trusted copy, refreshed from the origin/main just fetched, before any window opens and on a restart too
+# (#2594). A failure stops a start; a restart keeps the copy it has (a dead seat must come back) and says so.
+$trustedRoot = Get-TrustedFleetRoot
+try {
+    $trustedSha = Update-TrustedFleet $root $trustedRoot 'origin/main'
+    Write-Host "Trusted copy of scripts/fleet at $((Get-TrustedFleetScripts $trustedRoot)): origin/main $($trustedSha.Substring(0, 9))."
+} catch {
+    $copyMsg = "can't refresh the trusted copy of scripts/fleet ($($_.Exception.Message))"
+    if ($Restart -and (Test-Path -LiteralPath (Join-Path $trustedRoot 'scripts\fleet\.trusted-copy'))) { Write-Warning "$copyMsg; the seat restarts with the copy already there" }
+    else { Stop-Fleet "$copyMsg." }
+}
 
 function Initialize-Worktree([string] $Seat) {
     $wt = Join-Path $root ".worktrees\$Seat"
