@@ -595,7 +595,7 @@ pub async fn upload_drafts(
         // A To or Cc entry that doesn't parse: only an edit can fix it, so
         // the draft waits for one and keeps no replay polling (#2609 review).
         if !recipients_parse(&draft.fields) {
-            store.defer_draft(draft.id, u32::MAX, DRAFT_PARKED)?;
+            store.park_draft(draft.id, draft.version)?;
             tracing::info!("draft upload parked until an edit");
             continue;
         }

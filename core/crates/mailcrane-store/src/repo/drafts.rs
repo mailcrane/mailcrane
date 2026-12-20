@@ -1210,6 +1210,17 @@ impl Store {
         Ok(())
     }
 
+    /// Parks `version` of the draft until its next save (`DRAFT_PARKED`,
+    /// #2574). Only that version: a save since then keeps its own retry
+    /// time, so a fix made meanwhile isn't parked with it (#2609 review).
+    pub fn park_draft(&self, id: DraftId, version: i64) -> Result<(), StoreError> {
+        self.conn.execute(
+            "UPDATE drafts SET attempts = ?3, next_attempt_at = ?4 WHERE id = ?1 AND version = ?2",
+            params![id.0, version, u32::MAX, DRAFT_PARKED],
+        )?;
+        Ok(())
+    }
+
     /// Deletes the draft. Returns where its server copy was, so the caller
     /// can delete that too.
     pub fn delete_draft(&self, id: DraftId) -> Result<Option<ServerCopy>, StoreError> {

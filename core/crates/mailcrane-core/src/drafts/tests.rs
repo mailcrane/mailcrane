@@ -638,11 +638,16 @@ async fn a_recipient_that_does_not_parse_keeps_the_draft_on_this_device() {
         assert_eq!(live_drafts(&imap).await, first, "{bad}");
     }
 
+    let parked = store.get_draft(id).expect("store").expect("draft").version;
+
     // Fixed: it goes at once, the backoff reset by the edit.
     let mut fixed = f.clone();
     fixed.cc.push("Bob <bob@example.org>".into());
     fixed.body = "Fixed".into();
     save_draft(&store, account, Some(id), &fixed, NOW).expect("saved");
+    // An upload that read the unfixed version parks only that one: the fix
+    // saved meanwhile still goes (#2609 review).
+    store.park_draft(id, parked).expect("park");
     assert_eq!(upload(&imap, &store, account, NOW).await.uploaded, 1);
     let live = live_drafts(&imap).await;
     assert_eq!(live.len(), 1);
