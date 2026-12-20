@@ -6,7 +6,9 @@ import app.mailcrane.core.RuleActionInfo
 import app.mailcrane.core.RuleConditionInfo
 import app.mailcrane.core.RuleInfo
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
+import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class RuleDraftTest {
@@ -75,6 +77,16 @@ class RuleDraftTest {
         assertNull("a folder still has to be picked", d.toInput(1))
         assertEquals(RuleDraft(name = "x").thisAccountOnly, true)
         assertEquals(null, RuleDraft(name = "x", thisAccountOnly = false).toInput(1)?.accountId)
+    }
+
+    @Test
+    fun aSenderShownWithAHiddenCharacterOffersNoRule() {
+        // #2585: core shows "pay\u200Bpal@x" as "pay\uFFFDpal@x", which matches no stored address.
+        assertFalse(RuleDraft.canMatchSender("pay\uFFFDpal@example.com"))
+        assertFalse(RuleDraft.canMatchSender(""))
+        assertTrue(RuleDraft.canMatchSender("news@shop.example"))
+        // #2583: a joiner an IDN domain allows is shown as it is, so its rule can match.
+        assertTrue(RuleDraft.canMatchSender("ali@\u0645\u06cc\u200c\u062e\u0648\u0627\u0647\u0645.ir"))
     }
 
     @Test

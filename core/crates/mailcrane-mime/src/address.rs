@@ -197,7 +197,9 @@ fn push_entry(entries: &mut Vec<AddressEntry>, raw: &str) {
 /// [`crate::is_invisible`] (zero width, joiners, selectors, tag
 /// characters). No valid address holds one: [`check_addr_spec`] takes ASCII
 /// only, and a quoted local part could carry one to show a reversed or
-/// clean-looking look-alike of another address.
+/// clean-looking look-alike of another address. Taken on its own: a ZWNJ or
+/// ZWJ that an internationalised domain may hold where it is, is kept by
+/// [`address_chars`] (#2583).
 #[must_use]
 pub fn hidden_in_address(c: char) -> bool {
     c.is_control()
@@ -210,18 +212,69 @@ pub fn hidden_in_address(c: char) -> bool {
 /// nothing else changed, so a forged address shows visibly wrong at the
 /// spot and is never cleaned into another, valid one (#2561, #2563). The
 /// text keeps its length in chars, so a caller may cut it before or after.
+///
+/// Except a ZWNJ or ZWJ in the domain where IDNA2008 allows it (#2583): the
+/// CONTEXTJ rules of RFC 5892 Appendix A.1 and A.2, after a virama or (ZWNJ
+/// only) between joining letters, as in Persian or an Indic script. An
+/// address received over EAI (RFC 6532) shows as it is. In a label with any
+/// other hidden character, or in the local part, it is still U+FFFD.
 #[must_use]
 pub fn address_chars(address: &str) -> String {
+    let kept = joiners_kept(address);
     address
-        .chars()
-        .map(|c| if hidden_in_address(c) { '\u{FFFD}' } else { c })
+        .char_indices()
+        .map(|(i, c)| {
+            if hidden_in_address(c) && !kept.contains(&i) {
+                '\u{FFFD}'
+            } else {
+                c
+            }
+        })
         .collect()
 }
 
-/// A [`hidden_in_address`] character, or the U+FFFD that
-/// [`address_chars`] shows in its place.
-fn shown_as_hidden(c: char) -> bool {
-    hidden_in_address(c) || c == '\u{FFFD}'
+/// Whether [`address_chars`] shows a U+FFFD in `address`: a hidden
+/// character, or a U+FFFD already there.
+fn shows_hidden(address: &str) -> bool {
+    address.contains('\u{FFFD}') || address_chars(address).contains('\u{FFFD}')
+}
+
+/// ZWNJ and ZWJ.
+fn is_joiner(c: char) -> bool {
+    matches!(c, '\u{200C}' | '\u{200D}')
+}
+
+/// The byte offsets in `address` of the joiners its domain (after the last
+/// `@`) may hold where they are (#2583). A label's joiners are kept only
+/// when UTS #46 processing, which applies CONTEXTJ (`CheckJoiners`), keeps
+/// every one of them and the label has no other hidden character: one
+/// refused joiner shows them all, never the reverse.
+fn joiners_kept(address: &str) -> Vec<usize> {
+    let Some(at) = address.rfind('@') else {
+        return Vec::new();
+    };
+    let domain_start = at + 1;
+    let domain = address.get(domain_start..).unwrap_or_default();
+    if !domain.chars().any(is_joiner) {
+        return Vec::new();
+    }
+    let count = |s: &str| s.chars().filter(|&c| is_joiner(c)).count();
+    let mut kept = Vec::new();
+    let mut start = domain_start;
+    for label in domain.split('.') {
+        let joiners = count(label);
+        let clean = !label.chars().any(|c| hidden_in_address(c) && !is_joiner(c));
+        if joiners > 0 && clean && count(&idna::domain_to_unicode(label).0) == joiners {
+            kept.extend(
+                label
+                    .char_indices()
+                    .filter(|&(_, c)| is_joiner(c))
+                    .map(|(i, _)| start + i),
+            );
+        }
+        start += label.len() + 1;
+    }
+    kept
 }
 
 /// Parses one trimmed, non-empty entry.
@@ -256,7 +309,7 @@ fn parse_entry(text: &str) -> Result<Address, AddressProblem> {
             // The whole entry is the address: a hidden character in it is
             // that problem, even in a quoted local part this parser
             // doesn't take (#2563).
-            if text.chars().any(shown_as_hidden) {
+            if shows_hidden(text) {
                 return Err(AddressProblem::ControlCharacter);
             }
             if text.contains('"') || text.contains('>') {
@@ -348,7 +401,7 @@ pub fn check_addr_spec(address: &str) -> Result<(), AddressProblem> {
     // A hidden character, or its U+FFFD, is one accurate problem wherever
     // it is (#2563): never `NonAscii` or `InvalidLocalPart`, which would
     // read as a typo.
-    if address.chars().any(shown_as_hidden) {
+    if shows_hidden(address) {
         return Err(AddressProblem::ControlCharacter);
     }
     if !address.is_ascii() {
@@ -570,6 +623,54 @@ mod tests {
         assert_eq!(
             address_chars("zo\u{eb}@b\u{fc}cher.de"),
             "zo\u{eb}@b\u{fc}cher.de"
+        );
+    }
+
+    /// #2583: a ZWNJ or ZWJ that IDNA2008's CONTEXTJ rules allow in a
+    /// domain label (RFC 5892 Appendix A.1, A.2) shows as it is; anywhere
+    /// else it is still U+FFFD.
+    #[test]
+    fn address_chars_keeps_a_joiner_an_idn_domain_allows() {
+        // Persian: ZWNJ between Farsi yeh and khah, both dual joining.
+        let persian = "ali@\u{0645}\u{06cc}\u{200c}\u{062e}\u{0648}\u{0627}\u{0647}\u{0645}.ir";
+        assert_eq!(address_chars(persian), persian);
+        // Devanagari: ZWJ (and ZWNJ) after a virama.
+        let hindi = "ali@\u{0915}\u{094d}\u{200d}\u{0937}.\u{0915}\u{094d}\u{200c}\u{0937}.in";
+        assert_eq!(address_chars(hindi), hindi);
+        // Latin letters don't join: shown.
+        assert_eq!(
+            address_chars("ali@exa\u{200c}mple.com"),
+            "ali@exa\u{FFFD}mple.com"
+        );
+        assert_eq!(
+            address_chars("ali@exa\u{200d}mple.com"),
+            "ali@exa\u{FFFD}mple.com"
+        );
+        // ZWJ between Persian letters: only after a virama.
+        assert_eq!(
+            address_chars("ali@\u{06cc}\u{200d}\u{062e}.ir"),
+            "ali@\u{06cc}\u{FFFD}\u{062e}.ir"
+        );
+        // In the local part, at a label's start, or beside another hidden
+        // character: shown.
+        assert_eq!(
+            address_chars("\u{06cc}\u{200c}\u{062e}@example.ir"),
+            "\u{06cc}\u{FFFD}\u{062e}@example.ir"
+        );
+        assert_eq!(
+            address_chars("ali@\u{200c}\u{062e}.ir"),
+            "ali@\u{FFFD}\u{062e}.ir"
+        );
+        assert_eq!(
+            address_chars("ali@\u{06cc}\u{200c}\u{062e}\u{200b}.ir"),
+            "ali@\u{06cc}\u{FFFD}\u{062e}\u{FFFD}.ir"
+        );
+        // Typed, it isn't a hidden character: only an address this app
+        // can't send to yet.
+        assert_eq!(check_addr_spec(persian), Err(AddressProblem::NonAscii));
+        assert_eq!(
+            check_addr_spec("ali@exa\u{200c}mple.com"),
+            Err(AddressProblem::ControlCharacter)
         );
     }
 

@@ -223,4 +223,5 @@
     <string name="rules_preview_checking">Checking…</string>
     <string name="rules_preview_unavailable">Couldn’t check which messages match</string>
     <string name="rules_preview_show_all">Show all</string>
+    <string name="rules_sender_hidden_chars">This sender’s address has hidden characters, so a rule can’t match it.</string>
 </resources>
