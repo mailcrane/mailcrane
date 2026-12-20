@@ -235,61 +235,135 @@ impl Component {
     }
 
     /// This VTIMEZONE again as content lines, unfolded, for a reply: only
-    /// what RFC 5545 §3.6.5 defines for a timezone, so the reply carries
-    /// none of the sender's other text (#2588). The zone keeps TZID,
-    /// LAST-MODIFIED and TZURL; its STANDARD and DAYLIGHT observances keep
-    /// DTSTART, TZOFFSETFROM, TZOFFSETTO, RRULE, RDATE and TZNAME, each with
-    /// only its VALUE parameter. Anything else, a nested component or an
-    /// X- property, is left out, and observances stop at
-    /// [`MAX_REPLY_TIMEZONE_BYTES`].
+    /// what RFC 5545 §3.6.5 needs for a timezone, each value checked, so the
+    /// reply carries none of the sender's own text (#2588). The zone keeps
+    /// its first TZID and a LAST-MODIFIED that is a UTC date-time; each
+    /// STANDARD or DAYLIGHT observance keeps DTSTART, TZOFFSETFROM and
+    /// TZOFFSETTO (all three well formed, or the observance is left out),
+    /// and an RRULE or RDATE made only of the characters their grammar uses
+    /// (§3.3.10, §3.8.5.2). TZURL, TZNAME, COMMENT, X- properties, every
+    /// parameter but a known VALUE, and any nested component are left out.
+    /// Past [`MAX_REPLY_TIMEZONE_BYTES`] the newest observances are kept,
+    /// as the rule in force now is usually the last one listed. With no
+    /// observance to copy, the zone is left out: the receiver resolves the
+    /// TZID by name (§3.2.19) rather than from a zone without rules.
     fn timezone_lines(&self, out: &mut Vec<String>) {
-        const ZONE: [&str; 3] = ["TZID", "LAST-MODIFIED", "TZURL"];
-        const RULE: [&str; 6] = [
-            "DTSTART",
-            "TZOFFSETFROM",
-            "TZOFFSETTO",
-            "RRULE",
-            "RDATE",
-            "TZNAME",
-        ];
-        let kept = |props: &[Property], names: &[&str]| -> Vec<String> {
-            props
-                .iter()
-                .filter(|p| names.contains(&p.name.as_str()))
-                .map(|p| {
-                    Property {
-                        params: p
-                            .params
-                            .iter()
-                            .filter(|(n, _)| n == "VALUE")
-                            .cloned()
-                            .collect(),
-                        ..p.clone()
-                    }
-                    .to_line()
-                })
-                .collect()
+        let Some(tzid) = self.prop("TZID") else {
+            return;
         };
-        let mut lines = vec!["BEGIN:VTIMEZONE".to_owned()];
-        lines.extend(kept(&self.props, &ZONE));
-        let mut size: usize = lines.iter().map(String::len).sum();
-        for child in &self.children {
-            if !matches!(child.name.as_str(), "STANDARD" | "DAYLIGHT") {
-                continue;
+        let line = |p: &Property| {
+            let value = p
+                .param("VALUE")
+                .filter(|v| matches!(*v, "DATE-TIME" | "DATE" | "PERIOD"));
+            Property {
+                name: p.name.clone(),
+                params: value
+                    .map(|v| vec![("VALUE".to_owned(), vec![v.to_owned()])])
+                    .unwrap_or_default(),
+                value: p.value.trim().to_owned(),
             }
-            let mut rule = vec![format!("BEGIN:{}", child.name)];
-            rule.extend(kept(&child.props, &RULE));
-            rule.push(format!("END:{}", child.name));
-            let rule_size: usize = rule.iter().map(String::len).sum();
-            if size + rule_size > MAX_REPLY_TIMEZONE_BYTES {
-                break;
-            }
-            size += rule_size;
-            lines.extend(rule);
+            .to_line()
+        };
+        let mut head = vec!["BEGIN:VTIMEZONE".to_owned(), line(tzid)];
+        if let Some(modified) = self
+            .prop("LAST-MODIFIED")
+            .filter(|p| is_utc_stamp(&p.value))
+        {
+            head.push(line(modified));
         }
-        lines.push("END:VTIMEZONE".to_owned());
-        out.extend(lines);
+        head.push("END:VTIMEZONE".to_owned());
+        // Each observance as (its DTSTART, its lines), in document order.
+        let rules: Vec<(&str, Vec<String>)> = self
+            .children
+            .iter()
+            .filter(|c| matches!(c.name.as_str(), "STANDARD" | "DAYLIGHT"))
+            .filter_map(|c| {
+                let start = c.prop("DTSTART").filter(|p| is_local_stamp(&p.value))?;
+                let from = c.prop("TZOFFSETFROM").filter(|p| is_offset(&p.value))?;
+                let to = c.prop("TZOFFSETTO").filter(|p| is_offset(&p.value))?;
+                let mut lines = vec![
+                    format!("BEGIN:{}", c.name),
+                    line(start),
+                    line(from),
+                    line(to),
+                ];
+                lines.extend(
+                    c.props
+                        .iter()
+                        .filter(|p| match p.name.as_str() {
+                            "RRULE" => is_rule_text(&p.value, "=;,+-"),
+                            "RDATE" => is_rule_text(&p.value, ",/+-"),
+                            _ => false,
+                        })
+                        .map(line),
+                );
+                lines.push(format!("END:{}", c.name));
+                Some((start.value.trim(), lines))
+            })
+            .collect();
+        // The newest that fit, by DTSTART (the same fixed-width form, so
+        // compared as text), then written in their own order.
+        let mut by_start: Vec<(&str, usize, usize)> = rules
+            .iter()
+            .enumerate()
+            .map(|(at, (start, lines))| (*start, at, lines.iter().map(String::len).sum()))
+            .collect();
+        by_start.sort_by(|a, b| b.0.cmp(a.0));
+        let mut size: usize = head.iter().map(String::len).sum();
+        let mut kept = vec![false; rules.len()];
+        for (_, at, rule_size) in by_start {
+            if size + rule_size <= MAX_REPLY_TIMEZONE_BYTES {
+                size += rule_size;
+                if let Some(keep) = kept.get_mut(at) {
+                    *keep = true;
+                }
+            }
+        }
+        if size > MAX_REPLY_TIMEZONE_BYTES || !kept.contains(&true) {
+            return;
+        }
+        let end = head.pop();
+        out.extend(head);
+        for (rule, keep) in rules.into_iter().zip(kept) {
+            if keep {
+                out.extend(rule.1);
+            }
+        }
+        out.extend(end);
     }
+}
+
+/// `YYYYMMDDTHHMMSS`: an observance's DTSTART, a local date-time (§3.6.5).
+fn is_local_stamp(v: &str) -> bool {
+    let v = v.trim().as_bytes();
+    v.len() == 15
+        && v.iter().enumerate().all(|(i, b)| {
+            if i == 8 {
+                *b == b'T'
+            } else {
+                b.is_ascii_digit()
+            }
+        })
+}
+
+/// `YYYYMMDDTHHMMSSZ`: a UTC date-time, as LAST-MODIFIED is (§3.8.7.3).
+fn is_utc_stamp(v: &str) -> bool {
+    let v = v.trim();
+    v.strip_suffix('Z').is_some_and(is_local_stamp)
+}
+
+/// A UTC offset, `+HHMM` or `+HHMMSS` (§3.3.14).
+fn is_offset(v: &str) -> bool {
+    time::parse_utc_offset(v.trim()).is_some()
+}
+
+/// Only ASCII letters, digits and `extra`: what an RRULE (§3.3.10) or an
+/// RDATE list of dates, date-times or periods (§3.3.9) is written with.
+fn is_rule_text(v: &str, extra: &str) -> bool {
+    let v = v.trim();
+    !v.is_empty()
+        && v.chars()
+            .all(|c| c.is_ascii_uppercase() || c.is_ascii_digit() || extra.contains(c))
 }
 
 /// Reads the first VCALENDAR in `text` into its component tree. Unknown
@@ -451,14 +525,16 @@ pub(crate) fn mailto_address(value: &str) -> Option<String> {
         && addr
             .split_once('@')
             .is_some_and(|(l, d)| !l.is_empty() && !d.is_empty())
-        && !addr
-            .chars()
-            .any(|c| c.is_whitespace() || c.is_control() || matches!(c, '<' | '>' | ';'))
-        // The reply's To reads this as an address list, which splits at ';'
-        // as well as ','; so it must read back as this one address, never
-        // two (#2587; RFC 6068 §2: a mailto's `to` is addr-specs only).
-        && crate::address::parse_address_list(addr).is_ok_and(|list| {
-            matches!(list.as_slice(), [one] if one.name.is_none() && one.email == addr)
+        // One '@' and nothing the reply's To, read as an address list,
+        // would take as a second entry, a name, a comment or a quoted part:
+        // that list splits at ';' as well as ',' (#2587; RFC 6068 §2: a
+        // mailto's `to` holds addr-specs). An international address or an
+        // address literal is still one address and still kept.
+        && addr.matches('@').count() == 1
+        && !addr.chars().any(|c| {
+            c.is_whitespace()
+                || crate::address::hidden_in_address(c)
+                || matches!(c, '<' | '>' | ';' | '"' | '(' | ')' | '\\')
         });
     ok.then(|| addr.to_owned())
 }

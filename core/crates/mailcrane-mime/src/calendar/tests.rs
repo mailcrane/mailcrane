@@ -351,6 +351,8 @@ fn a_mailto_with_a_second_address_is_no_participant() {
         "mailto:\"a;b\"@example.com",
         "mailto:boss@exa\u{200b}mple.com",
         "mailto:boss@@example.com",
+        "mailto:boss@example.com(spy@example.net)",
+        "mailto:<boss@example.com>",
     ] {
         let ics = format!(
             "BEGIN:VCALENDAR\nMETHOD:REQUEST\nBEGIN:VEVENT\nUID:a@example.com\n\
@@ -376,6 +378,10 @@ ATTENDEE;CN=Ok:mailto:ok@example.org\nEND:VEVENT\nEND:VCALENDAR\n"
             "mailto:boss@example.com,other@example.com",
             "boss@example.com",
         ),
+        // #2587 self-review: an international address and an address
+        // literal are one address too.
+        ("mailto:jörg@bücher.example", "jörg@bücher.example"),
+        ("mailto:user@[192.0.2.1]", "user@[192.0.2.1]"),
     ] {
         let ics = format!(
             "BEGIN:VCALENDAR\nMETHOD:REQUEST\nBEGIN:VEVENT\nUID:a@example.com\n\
@@ -456,9 +462,10 @@ fn reply_to_an_occurrence_names_it_with_its_zone() {
 }
 
 /// #2588: the zone a changed occurrence names is copied into the reply
-/// with only what a timezone is (RFC 5545 §3.6.5). Whatever else the sender
-/// put in it, an ATTENDEE, a nested VEVENT, an X- property or parameter,
-/// stays out of what the user sends, and a huge zone is cut short.
+/// with only what a timezone needs (RFC 5545 §3.6.5), each value checked.
+/// Whatever else the sender put in it, an ATTENDEE, a nested VEVENT, an X-
+/// property or parameter, a TZURL, a TZNAME or text in a value, stays out
+/// of what the user sends, and a huge zone is cut to its newest rules.
 #[test]
 fn a_reply_copies_only_the_timezone_from_the_senders_zone() {
     let reply_for = |zone: &str| {
@@ -482,51 +489,91 @@ END:VEVENT\r\nEND:VCALENDAR\r\n"
         assert_eq!(back.recurrence_id_line, i.recurrence_id_line);
         reply
     };
+    let zone_of = |reply: &str| {
+        reply
+            .split("BEGIN:VTIMEZONE\r\n")
+            .nth(1)
+            .and_then(|rest| rest.split("END:VTIMEZONE\r\n").next())
+            .map(str::to_owned)
+    };
     let reply = reply_for(
         "BEGIN:VTIMEZONE\r\nTZID:Z\r\nX-AD:https://example.net/track\r\n\
+TZURL:https://example.net/t1\r\nTZURL:https://example.net/t2\r\n\
+LAST-MODIFIED:not a time\r\n\
 ATTENDEE;PARTSTAT=ACCEPTED:mailto:other@example.org\r\n\
 BEGIN:VEVENT\r\nUID:other@example.com\r\nEND:VEVENT\r\n\
-BEGIN:STANDARD\r\nDTSTART;X-NOTE=hi:16010101T000000\r\nTZOFFSETFROM:+0100\r\n\
-TZOFFSETTO:+0100\r\nTZNAME:Z\r\nCOMMENT:hidden text\r\n\
+BEGIN:STANDARD\r\nDTSTART;X-NOTE=hi;VALUE=\"value text\":16010101T000000\r\n\
+TZOFFSETFROM:+0100\r\nTZOFFSETTO:+0100\r\nTZNAME:name text\r\nCOMMENT:comment text\r\n\
+RRULE:FREQ=YEARLY;X-NOTE=rule text\r\nRDATE:19990101T000000,2000 text\r\n\
 BEGIN:X-INNER\r\nX-DEEP:deeper\r\nEND:X-INNER\r\nEND:STANDARD\r\n\
+BEGIN:DAYLIGHT\r\nDTSTART:16010101T000000\r\nTZOFFSETFROM:offset text\r\n\
+TZOFFSETTO:+0200\r\nEND:DAYLIGHT\r\n\
 END:VTIMEZONE\r\n",
     );
-    let zone = reply
-        .split("BEGIN:VTIMEZONE\r\n")
-        .nth(1)
-        .and_then(|rest| rest.split("END:VTIMEZONE\r\n").next())
-        .expect("the zone is copied");
     assert_eq!(
-        zone,
-        "TZID:Z\r\nBEGIN:STANDARD\r\nDTSTART:16010101T000000\r\nTZOFFSETFROM:+0100\r\n\
-TZOFFSETTO:+0100\r\nTZNAME:Z\r\nEND:STANDARD\r\n"
+        zone_of(&reply).as_deref(),
+        Some(
+            "TZID:Z\r\nBEGIN:STANDARD\r\nDTSTART:16010101T000000\r\nTZOFFSETFROM:+0100\r\n\
+TZOFFSETTO:+0100\r\nEND:STANDARD\r\n"
+        )
     );
     for left_out in [
-        "other@example",
         "X-AD",
+        "example.net",
         "X-NOTE",
-        "hidden text",
+        "value text",
+        "name text",
+        "comment text",
+        "rule text",
+        "2000 text",
+        "offset text",
         "X-INNER",
         "deeper",
+        "DAYLIGHT",
     ] {
         assert!(!reply.contains(left_out), "{left_out}");
     }
     assert_eq!(reply.matches("BEGIN:VEVENT").count(), 1);
 
-    // A zone padded with 700 observances, six times the cap: the copy
-    // stops at the cap, and the reply still names the zone.
-    let rule = "BEGIN:DAYLIGHT\r\nDTSTART:16010101T000000\r\nTZOFFSETFROM:+0100\r\n\
-TZOFFSETTO:+0200\r\nTZNAME:ZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZ\r\nEND:DAYLIGHT\r\n";
-    let reply = reply_for(&format!(
-        "BEGIN:VTIMEZONE\r\nTZID:Z\r\n{}END:VTIMEZONE\r\n",
-        rule.repeat(700)
-    ));
-    assert!(reply.contains("BEGIN:VTIMEZONE\r\nTZID:Z\r\nBEGIN:DAYLIGHT\r\n"));
-    assert!(
-        reply.len() < crate::limits::MAX_REPLY_TIMEZONE_BYTES + 4096,
-        "{}",
-        reply.len()
+    // Its only observance malformed: no zone without rules; the reply
+    // names the TZID alone.
+    let reply = reply_for(
+        "BEGIN:VTIMEZONE\r\nTZID:Z\r\nBEGIN:STANDARD\r\nDTSTART:16010101T000000\r\n\
+TZOFFSETFROM:+0100\r\nTZOFFSETTO:soon\r\nEND:STANDARD\r\nEND:VTIMEZONE\r\n",
     );
+    assert_eq!(zone_of(&reply), None);
+
+    // 700 observances, a year apart, several times the cap: the copy keeps
+    // the newest that fit, still names the zone, and stays near the cap.
+    let rules: String = (1300..2000)
+        .map(|year| {
+            format!(
+                "BEGIN:DAYLIGHT\r\nDTSTART:{year}0101T000000\r\nTZOFFSETFROM:+0100\r\n\
+TZOFFSETTO:+0200\r\nRRULE:FREQ=YEARLY;BYMONTH=3;BYDAY=-1SU;UNTIL={year}1231T000000Z\r\n\
+END:DAYLIGHT\r\n"
+            )
+        })
+        .collect();
+    let reply = reply_for(&format!(
+        "BEGIN:VTIMEZONE\r\nTZID:Z\r\n{rules}END:VTIMEZONE\r\n"
+    ));
+    let zone = zone_of(&reply).expect("the zone is copied");
+    assert!(zone.starts_with("TZID:Z\r\nBEGIN:DAYLIGHT\r\n"));
+    assert!(zone.contains("DTSTART:19990101T000000"));
+    assert!(!zone.contains("DTSTART:13000101T000000"));
+    assert!(
+        zone.len() <= crate::limits::MAX_REPLY_TIMEZONE_BYTES + 2048,
+        "{}",
+        zone.len()
+    );
+
+    // Thousands of TZURL lines in the zone itself copy nothing.
+    let reply = reply_for(&format!(
+        "BEGIN:VTIMEZONE\r\nTZID:Z\r\n{}BEGIN:STANDARD\r\nDTSTART:16010101T000000\r\n\
+TZOFFSETFROM:+0100\r\nTZOFFSETTO:+0100\r\nEND:STANDARD\r\nEND:VTIMEZONE\r\n",
+        "TZURL:https://example.net/track\r\n".repeat(3_000)
+    ));
+    assert!(!reply.contains("TZURL"));
 }
 
 #[test]
