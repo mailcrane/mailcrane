@@ -131,7 +131,7 @@ class ComposeContentTest {
         compose.onNodeWithTag("compose-draft-not-synced").assertDoesNotExist()
     }
 
-    /** #2619: a bad Bcc-only entry is named, the first of two, with Send off; the draft isn't said to be unsynced. */
+    /** #2619: a bad Bcc-only entry is named, the first of two; the draft isn't said to be unsynced. */
     @Test
     fun anInvalidBccOnlyRecipientIsNamedWithoutNotSynced() {
         val good = RecipientChip("Bob <bob@example.net>", "Bob", "bob@example.net", null)
@@ -156,7 +156,8 @@ class ComposeContentTest {
             .onNodeWithTag("compose-bcc-invalid")
             .assertTextEquals("Fix or remove “\u2068bo\u2069”: it isn’t a valid address.")
         compose.onNodeWithTag("compose-draft-not-synced").assertDoesNotExist()
-        compose.onNodeWithContentDescription("Send").assertIsNotEnabled()
+        // Send stays on with a valid To, as for a bad To or Cc entry: tapping it shows the invalid-recipients banner.
+        compose.onNodeWithContentDescription("Send").assertIsEnabled()
     }
 
     @Test
