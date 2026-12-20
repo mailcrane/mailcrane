@@ -51,6 +51,26 @@ pub fn clean_display_name(name: &str) -> Result<&str, DisplayNameError> {
     Ok(name)
 }
 
+/// A stored name as it is shown and sent, the read-side twin of
+/// [`clean_display_name`] (#1831): without what makes it read reordered
+/// ([`mailcrane_mime::strip_name_reordering`]: bidi overrides, embeddings and
+/// isolates, and RLM and ALM in a name with no right-to-left letter),
+/// trimmed, and empty when nothing is left to show ([`name_is_blank`]). For
+/// a name stored before #1775, and for a JMAP identity's name, which the
+/// server sets. The FFI hands every account and identity name out through
+/// it, and From uses it too, so a screen can't show what recipients don't
+/// see. Nothing is written back: every read cleans it. A name stored before
+/// the length limit is shown whole.
+pub fn shown_display_name(stored: &str) -> String {
+    let clean = mailcrane_mime::strip_name_reordering(stored);
+    let clean = clean.trim();
+    if name_is_blank(clean) {
+        String::new()
+    } else {
+        clean.to_owned()
+    }
+}
+
 /// Checks and saves account `id`'s sender name, returning it as stored.
 pub fn set_display_name(
     store: &Store,
@@ -71,6 +91,46 @@ pub fn set_display_name(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// #1831: the expected names are written from the rule by hand: U+202A
+    /// to U+202E and U+2066 to U+2069 go, and RLM and ALM go when the name
+    /// has no right-to-left letter.
+    #[test]
+    fn a_stored_name_is_shown_without_what_reorders_it() {
+        let cases = [
+            ("Ann \u{202E}moc", "Ann moc"),
+            ("\u{202E}Ann", "Ann"),
+            ("Ann\u{202C}", "Ann"),
+            ("\u{2067}A\u{2066}B\u{2069}\u{2069}", "AB"),
+            ("\u{202A}Ann \u{202B}Lee\u{202C}", "Ann Lee"),
+            // RLM in a Latin name goes; in a Hebrew one it stays.
+            ("Ann\u{200F}", "Ann"),
+            ("Ann\u{061C} Lee", "Ann Lee"),
+            (
+                "\u{05E9}\u{05DC}\u{05D5}\u{05DD}\u{200F}",
+                "\u{05E9}\u{05DC}\u{05D5}\u{05DD}\u{200F}",
+            ),
+            // White space left around a removed control is trimmed.
+            (" \u{2066} Ann \u{2069} ", "Ann"),
+            // Nothing visible left: no name.
+            ("\u{202E}", ""),
+            ("\u{200F}\u{2066}", ""),
+            ("  ", ""),
+            // Untouched: LRM, emoji with ZWJ.
+            ("Ann\u{200E}", "Ann\u{200E}"),
+            (
+                "\u{1F469}\u{200D}\u{1F4BB} Ann",
+                "\u{1F469}\u{200D}\u{1F4BB} Ann",
+            ),
+            ("Ann Example", "Ann Example"),
+        ];
+        for (stored, shown) in cases {
+            assert_eq!(shown_display_name(stored), shown, "{stored:?}");
+        }
+        // Stored before the length limit: shown whole, not cut.
+        let long = "a".repeat(MAX_DISPLAY_NAME_CHARS + 44);
+        assert_eq!(shown_display_name(&format!("{long}\u{202E}")), long);
+    }
 
     #[test]
     fn names_are_trimmed_and_spaces_only_is_empty() {

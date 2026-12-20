@@ -25,7 +25,8 @@ use crate::sync::{SyncErrorKind, SyncFailure};
 pub struct AccountSummary {
     pub id: i64,
     pub email: String,
-    /// Empty when the user gave no name.
+    /// Empty when the user gave no name. As From sends it: a name stored
+    /// before #1775 with a bidi override comes without it (#1831).
     pub display_name: String,
     /// The account's marker colour (0–7): the one the user chose (M4-20),
     /// else the automatic one.
@@ -97,7 +98,9 @@ pub fn list_accounts(db_path: String) -> Result<Vec<AccountSummary>, SyncFailure
                     .is_ok_and(|provider| provider.is_none()),
                 can_send: !store.is_local_account(a.id).unwrap_or(false),
                 email: a.details.email,
-                display_name: a.details.display_name,
+                display_name: mailcrane_core::account::display_name::shown_display_name(
+                    &a.details.display_name,
+                ),
                 color: crate::messages::marker_color(&colors, a.id.0),
             }
         })

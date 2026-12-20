@@ -531,4 +531,61 @@ mod display_name_tests {
             Ok(String::new())
         );
     }
+
+    /// #1831: a name stored before #1775 with a bidi override is listed as
+    /// From sends it, for the From picker, settings search and Your name, and
+    /// the stored row is left as it was.
+    #[test]
+    fn a_name_stored_with_a_bidi_override_is_listed_without_it() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("s.db").to_string_lossy().into_owned();
+        let store = Store::open(&path).expect("store");
+        let id = store
+            .insert_account(&NewAccount {
+                display_name: "Ann".into(),
+                email: "ann@example.org".into(),
+                imap_host: "imap.example.org".into(),
+                imap_port: 993,
+                imap_security: Security::Tls,
+                smtp_host: "smtp.example.org".into(),
+                smtp_port: 465,
+                smtp_security: Security::Tls,
+                username: "ann".into(),
+            })
+            .expect("account");
+        let stored = |name: &str| {
+            store
+                .set_account_display_name(id, name)
+                .expect("stored as an older build did");
+        };
+        let raw = || -> String {
+            rusqlite::Connection::open(&path)
+                .expect("open")
+                .query_row(
+                    "SELECT display_name FROM accounts WHERE id = ?1",
+                    [id.0],
+                    |row| row.get(0),
+                )
+                .expect("row")
+        };
+        let listed = || {
+            crate::compose::list_accounts(path.clone()).expect("accounts")[0]
+                .display_name
+                .clone()
+        };
+
+        stored("Ann \u{202E}moc");
+        assert_eq!(listed(), "Ann moc");
+        assert_eq!(raw(), "Ann \u{202E}moc", "no write on read");
+
+        // Nothing visible left: no name, so the address shows alone.
+        stored("\u{200F}\u{2066}");
+        assert_eq!(listed(), "");
+        stored("\u{202E}");
+        assert_eq!(listed(), "");
+
+        // A Hebrew name keeps its RLM.
+        stored("\u{05E9}\u{05DC}\u{05D5}\u{05DD}\u{200F}");
+        assert_eq!(listed(), "\u{05E9}\u{05DC}\u{05D5}\u{05DD}\u{200F}");
+    }
 }
