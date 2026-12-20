@@ -353,6 +353,8 @@ fn a_mailto_with_a_second_address_is_no_participant() {
         "mailto:boss@@example.com",
         "mailto:boss@example.com(spy@example.net)",
         "mailto:<boss@example.com>",
+        "mailto:Boss:spy@example.net",
+        "mailto:boss@example.com:spy",
     ] {
         let ics = format!(
             "BEGIN:VCALENDAR\nMETHOD:REQUEST\nBEGIN:VEVENT\nUID:a@example.com\n\
@@ -382,6 +384,7 @@ ATTENDEE;CN=Ok:mailto:ok@example.org\nEND:VEVENT\nEND:VCALENDAR\n"
         // literal are one address too.
         ("mailto:jörg@bücher.example", "jörg@bücher.example"),
         ("mailto:user@[192.0.2.1]", "user@[192.0.2.1]"),
+        ("mailto:user@[IPv6:2001:db8::1]", "user@[IPv6:2001:db8::1]"),
     ] {
         let ics = format!(
             "BEGIN:VCALENDAR\nMETHOD:REQUEST\nBEGIN:VEVENT\nUID:a@example.com\n\
@@ -575,6 +578,17 @@ TZOFFSETFROM:+0100\r\nTZOFFSETTO:soon\r\nEND:STANDARD\r\nEND:VTIMEZONE\r\n",
     assert!(zone_of(&reply).is_some_and(|z| z.starts_with("TZID:/Z\r\nBEGIN:STANDARD")));
     assert!(reply.contains("\r\nRECURRENCE-ID;TZID=/Z:20261203T090000\r\n"));
     assert!(!reply.contains("TZURL"));
+    // With no zone in the message, the TZID goes back as written, its
+    // leading `/` (a globally unique id, RFC 5545 §3.2.19) and all.
+    let ics = "BEGIN:VCALENDAR\r\nMETHOD:REQUEST\r\nBEGIN:VEVENT\r\nUID:z@example.com\r\n\
+ORGANIZER:mailto:bob@example.com\r\nATTENDEE:mailto:alice@example.org\r\n\
+RECURRENCE-ID;TZID=/example.org/Europe/Berlin:20261203T090000\r\n\
+END:VEVENT\r\nEND:VCALENDAR\r\n";
+    let i = parse_invite(ics.as_bytes()).expect("invite");
+    assert_eq!(
+        i.recurrence_id_line.as_deref(),
+        Some("RECURRENCE-ID;TZID=/example.org/Europe/Berlin:20261203T090000")
+    );
 
     // A RECURRENCE-ID that can't be read gives no reply at all, never one
     // about the whole series.

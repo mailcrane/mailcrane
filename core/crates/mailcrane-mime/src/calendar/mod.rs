@@ -506,11 +506,15 @@ pub(crate) fn mailto_address(value: &str) -> Option<String> {
             .split_once('@')
             .is_some_and(|(l, d)| !l.is_empty() && !d.is_empty())
         // One '@' and nothing the reply's To, read as an address list,
-        // would take as a second entry, a name, a comment or a quoted part:
-        // that list splits at ';' as well as ',' (#2587; RFC 6068 §2: a
-        // mailto's `to` holds addr-specs). An international address or an
-        // address literal is still one address and still kept.
+        // would take as a second entry, a name, a group, a comment or a
+        // quoted part: that list splits at ';' as well as ',' (#2587; RFC
+        // 6068 §2: a mailto's `to` holds addr-specs). An international
+        // address or an address literal is still one address and still
+        // kept; only a literal (`[IPv6:...]`) may hold a ':'.
         && addr.matches('@').count() == 1
+        && addr.split_once('@').is_some_and(|(l, d)| {
+            !l.contains(':') && (!d.contains(':') || (d.starts_with('[') && d.ends_with(']')))
+        })
         && !addr.chars().any(|c| {
             c.is_whitespace()
                 || crate::address::hidden_in_address(c)
@@ -619,7 +623,10 @@ fn recurrence_line(p: &Property, copied_tzid: Option<&str>) -> Option<String> {
         }
         RawTime::Local(t, None) => stamp(t),
         RawTime::Local(t, Some(tzid)) => {
-            let tzid = copied_tzid.map_or(tzid, str::to_owned);
+            // Not copied: the TZID as written, a leading `/` and all.
+            let tzid = copied_tzid
+                .or_else(|| p.param("TZID").map(str::trim))
+                .map_or(tzid, str::to_owned);
             params.push(("TZID".to_owned(), vec![tzid]));
             stamp(t)
         }
