@@ -146,6 +146,15 @@ class UnsubscribeDialogTest {
     private fun assertNoHostShown(url: String) {
         showWeb(url, UnsubscribeMethod.ONE_CLICK) { LinkCheck("", "", false, listOf(LinkWarning.UnsupportedScheme)) }
         compose.onNodeWithText("This is not a web link", substring = true).assertIsDisplayed()
+        // Nothing to confirm: the page can't be opened (#2582 self-review).
+        compose.onAllNodesWithText("Unsubscribe").assertCountEquals(0)
+    }
+
+    @Test
+    fun aUrlTheCoreCantNameIsShownWhole() {
+        val url = "https://bank.example\uFF0Flogin.evil.example/u"
+        showWeb(url, UnsubscribeMethod.WEB) { LinkCheck("", "", false, listOf(LinkWarning.UnsupportedScheme)) }
+        compose.onNodeWithText("opens \u2066$url\u2069 in your browser", substring = true).assertIsDisplayed()
     }
 
     @Test

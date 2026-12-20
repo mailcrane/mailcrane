@@ -27,6 +27,7 @@ import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.unit.dp
 import app.mailcrane.R
 import app.mailcrane.core.LinkCheck
+import app.mailcrane.core.LinkWarning
 import app.mailcrane.core.UnsubscribeInfo
 import app.mailcrane.core.checkUrl
 import app.mailcrane.ui.text.isolate
@@ -149,7 +150,8 @@ internal fun UnsubscribeDialog(
     // before the browser opens the page or the core posts to it.
     val web = method == UnsubscribeMethod.ONE_CLICK || method == UnsubscribeMethod.WEB
     val check = if (web) remember(info.webUrl, linkCheck) { linkCheck(info.webUrl.orEmpty()) } else null
-    val host = check?.displayHost.orEmpty()
+    // A URL the core can't name a host for is shown whole, as the link preview does (#2582 self-review).
+    val host = check?.displayHost.orEmpty().ifEmpty { info.webUrl.orEmpty() }
     val explanation =
         when (method) {
             UnsubscribeMethod.ONE_CLICK -> stringResource(R.string.unsubscribe_how_one_click, ltrIsolate(host))
@@ -173,7 +175,12 @@ internal fun UnsubscribeDialog(
                 }
             }
         },
-        confirmButton = { TextButton(onClick = onConfirm) { Text(stringResource(R.string.unsubscribe_button)) } },
+        confirmButton = {
+            // Not for a page the core says isn't a web link: the warning says it can't be opened (#2582 self-review).
+            if (check?.warnings?.contains(LinkWarning.UnsupportedScheme) != true) {
+                TextButton(onClick = onConfirm) { Text(stringResource(R.string.unsubscribe_button)) }
+            }
+        },
         dismissButton = { TextButton(onClick = onDismiss) { Text(stringResource(R.string.unsubscribe_cancel)) } },
     )
 }
