@@ -216,8 +216,9 @@ internal fun cutLocalPart(
  * The read receipt card (#264, #2572): an icon and a title, what the sender asks, the address the receipt would go to
  * on one line, and Don't send and Send receipt. A long address has the middle of its local part cut ([cutLocalPart]),
  * so its start and its whole domain stay in view, and wraps if even that doesn't fit; a tap shows all of it, as
- * TalkBack always reads it, so a sender can't hide where a receipt goes in the part that's cut (#2572 self-review). Drawn in native UI outside the content, so a message can't imitate it; on the
- * invitation card's background, which the outlined button's border meets 3:1 on (#2043).
+ * TalkBack always reads it, so a sender can't hide where a receipt goes in the part that's cut (#2572 self-review).
+ * Drawn in native UI outside the content, so a message can't imitate it; on the invitation card's background, which
+ * the outlined button's border meets 3:1 on (#2043).
  */
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
@@ -276,7 +277,8 @@ internal fun ReadReceiptBanner(
                     stringResource(R.string.receipt_to, ltrIsolate(shown)),
                     style = toStyle,
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
-                    maxLines = if (cut == null || whole) Int.MAX_VALUE else 1,
+                    // Never limited to one line: if the layout came out a hair wider than the measure, the line
+                    // wraps rather than clip the end of the domain.
                     overflow = TextOverflow.Clip,
                     modifier =
                         Modifier
