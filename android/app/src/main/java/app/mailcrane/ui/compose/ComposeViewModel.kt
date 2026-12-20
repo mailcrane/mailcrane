@@ -2666,5 +2666,11 @@ internal fun rebaseEdit(
 /** Every recipient field holds only valid addresses (#1461). */
 private fun ComposeUiState.allAddressesValid(): Boolean = to.allValid && cc.allValid && bcc.allValid
 
+/**
+ * The first To or Cc chip that keeps the draft on this device (#2574), as the chip shows it: the core won't upload a
+ * copy without it, so the user is told which one to fix. Bcc is never in the server copy, so it holds nothing back.
+ */
+internal fun ComposeUiState.unsyncedRecipient(): String? = (to.chips + cc.chips).firstOrNull { !it.isValid }?.label
+
 /** Some chip shows a problem, so the banner points at something to fix. */
 private fun ComposeUiState.hasMarkedChip(): Boolean = (to.chips + cc.chips + bcc.chips).any { !it.isValid }

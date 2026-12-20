@@ -416,13 +416,17 @@ pub struct UploadReport {
     pub no_drafts_folder: bool,
 }
 
-fn addresses(entries: &[String]) -> Vec<Address> {
-    // A draft may hold half-typed entries; only valid ones go into the copy.
-    entries
-        .iter()
-        .filter_map(|e| parse_address_list(e).ok())
-        .flatten()
-        .collect()
+/// A draft's To or Cc entries as the copy's addresses, `None` while one
+/// doesn't parse (#2574): a half-typed entry, or one that opened as a
+/// problem chip. Left out, it would be gone from the server copy and from
+/// the draft on every other device; so the draft stays on this device, its
+/// server copy as it was, until the entry is fixed, and compose says so.
+fn addresses(entries: &[String]) -> Option<Vec<Address>> {
+    let mut out = Vec::new();
+    for entry in entries.iter().filter(|e| !e.trim().is_empty()) {
+        out.extend(parse_address_list(entry).ok()?);
+    }
+    Some(out)
 }
 
 /// The server copy of `draft`. One to be sent encrypted (#527, decision 1)
@@ -462,12 +466,17 @@ fn message_bytes(store: &Store, draft: &Draft, now: i64) -> Result<Vec<u8>, Chan
         Ok(own)
     })
     .map_err(|_: crate::compose::SendError| ChangeError::Refused { transient: true })?;
+    // Not transient: it waits for an edit, which resets its tries. Bcc is
+    // never in the copy, so it holds nothing back.
+    let (Some(to), Some(cc)) = (addresses(&f.to), addresses(&f.cc)) else {
+        return Err(ChangeError::Refused { transient: false });
+    };
     let message = OutgoingMessage {
         priority: crate::mime_priority(f.priority),
         from: sender.from,
         reply_to: sender.reply_to,
-        to: addresses(&f.to),
-        cc: addresses(&f.cc),
+        to,
+        cc,
         // Never written into the message (the builder leaves Bcc out); the
         // local draft keeps it.
         bcc: Vec::new(),

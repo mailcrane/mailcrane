@@ -21,6 +21,7 @@ import androidx.compose.ui.test.assertIsEnabled
 import androidx.compose.ui.test.assertIsFocused
 import androidx.compose.ui.test.assertIsNotEnabled
 import androidx.compose.ui.test.assertIsNotFocused
+import androidx.compose.ui.test.assertTextEquals
 import androidx.compose.ui.test.getUnclippedBoundsInRoot
 import androidx.compose.ui.test.hasText
 import androidx.compose.ui.test.junit4.createComposeRule
@@ -77,6 +78,31 @@ class ComposeContentTest {
         compose.onNodeWithContentDescription("Send").assertIsNotEnabled()
         // Invalid chips are announced as such, not only coloured.
         compose.onNodeWithContentDescription("\u2068nope\u2069, not a valid email address").assertIsDisplayed()
+    }
+
+    /** #2574: a To or Cc address that isn't valid keeps the draft on this device, and the screen says which one. */
+    @Test
+    fun anInvalidRecipientSaysTheDraftIsNotSynced() {
+        val bad = RecipientChip("bo", "", "", RecipientProblem.MISSING_AT)
+        val good = RecipientChip("Bob <bob@example.net>", "Bob", "bob@example.net", null)
+        val note = "Not synced: this draft stays on this device until you fix or remove “\u2068bo\u2069”."
+        var state by mutableStateOf(
+            ComposeUiState(
+                accounts = one,
+                fromAccountId = 1,
+                showCcBcc = true,
+                to = RecipientFieldState(chips = listOf(good)),
+                cc = RecipientFieldState(chips = listOf(bad)),
+            ),
+        )
+        compose.setContent { MailcraneTheme { ComposeContent(state, ComposeActions()) } }
+        compose.onNodeWithTag("compose-draft-not-synced").assertTextEquals(note)
+
+        // Bcc is never in the server copy: it holds nothing back.
+        state = state.copy(cc = RecipientFieldState(), bcc = RecipientFieldState(chips = listOf(bad)))
+        compose.onNodeWithTag("compose-draft-not-synced").assertDoesNotExist()
+        state = state.copy(to = RecipientFieldState(chips = listOf(good, bad)))
+        compose.onNodeWithTag("compose-draft-not-synced").assertTextEquals(note)
     }
 
     @Test
