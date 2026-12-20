@@ -106,10 +106,12 @@ struct FlightEntry {
     /// number before it waits, so a failure can tell who was already
     /// waiting when it was set ([`Failure::waiting`]).
     arrivals: u64,
-    /// How many callers have taken this lock so far: a waiter gives up only
+    /// How many holders have let this lock go so far: a waiter gives up only
     /// when it didn't move for a whole wait, so it waits for each holder in
-    /// turn rather than for the whole queue at once (#1825).
-    taken: u64,
+    /// turn rather than for the whole queue at once (#1825). Counted before
+    /// the lock is let go, so a waiter whose wait ends as it passes on
+    /// can't miss it.
+    released: u64,
 }
 
 /// One account's refresh lock. It holds why the last refresh failed, for the
@@ -196,14 +198,6 @@ impl Flight {
         }
     }
 
-    /// Holds the lock with `guard`, counted as taken ([`FlightEntry::taken`]).
-    fn hold(&mut self, guard: tokio::sync::OwnedMutexGuard<Option<Failure>>) {
-        if let Some(entry) = self.cache.lock().flights.get_mut(&self.key) {
-            entry.taken = entry.taken.saturating_add(1);
-        }
-        self.guard = Some(guard);
-    }
-
     /// This refresh had an answer: nobody after it takes an older failure.
     fn answered(&mut self) {
         if let Some(kept) = self.guard.as_mut() {
@@ -214,6 +208,11 @@ impl Flight {
 
 impl Drop for Flight {
     fn drop(&mut self) {
+        if self.guard.is_some() {
+            if let Some(entry) = self.cache.lock().flights.get_mut(&self.key) {
+                entry.released = entry.released.saturating_add(1);
+            }
+        }
         // Released first, so the next caller can go on.
         self.guard.take();
         let mut inner = self.cache.lock();
@@ -1012,8 +1011,8 @@ impl TokenCache {
 
     /// Waits for, then holds, the right to refresh `key`'s token. `None`
     /// once one caller has held it for a whole `waited` (one that is never
-    /// finished nor dropped): the wait starts again each time another caller
-    /// takes it, so a waiter behind a queue isn't failed for the time the
+    /// finished nor dropped): the wait starts again each time a holder lets
+    /// it go, so a waiter behind a queue isn't failed for the time the
     /// callers ahead of it took together (#1825). A zero `waited` tries
     /// once, without waiting. The place in the queue is kept throughout.
     ///
@@ -1040,22 +1039,29 @@ impl TokenCache {
         let acquire = flight.lock.clone().lock_owned();
         tokio::pin!(acquire);
         loop {
-            let taken = self.taken(&flight.key);
+            let released = self.released(&flight.key);
             match tokio::time::timeout(waited, &mut acquire).await {
                 Ok(guard) => {
-                    flight.hold(guard);
+                    flight.guard = Some(guard);
                     return Some(flight);
                 }
-                Err(_) if waited.is_zero() || self.taken(&flight.key) == taken => return None,
-                // Another caller took it meanwhile: it gets its own wait.
+                Err(_) if waited.is_zero() || self.released(&flight.key) == released => {
+                    return None
+                }
+                // The holder let it go meanwhile: the next one gets its own
+                // wait.
                 Err(_) => {}
             }
         }
     }
 
-    /// How many callers have taken `key`'s refresh lock ([`FlightEntry::taken`]).
-    fn taken(&self, key: &(String, i64)) -> u64 {
-        self.lock().flights.get(key).map_or(0, |entry| entry.taken)
+    /// How many holders have let `key`'s refresh lock go
+    /// ([`FlightEntry::released`]).
+    fn released(&self, key: &(String, i64)) -> u64 {
+        self.lock()
+            .flights
+            .get(key)
+            .map_or(0, |entry| entry.released)
     }
 
     /// The cached access token for `account` if it hasn't expired, without
