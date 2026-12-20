@@ -74,7 +74,8 @@ function Test-HeavyPart([string]$Part) {
 # A part that starts with git or gh is free text (a commit message, a PR body) and names none. A reader (cat, grep,
 # Get-Content and the like) names none either when it is the whole command ($Alone) and redirects nothing, so a
 # review of a PR that changes heavy.ps1 can still read it; piped or chained (`cat heavy.sh | sh`), or written to a
-# file with `>`, it counts like any other word.
+# file with `>`, it counts like any other word. Nor is a reader exempt after an environment assignment
+# (`LESSOPEN='|sh %s' less heavy.sh` runs it) or given a preprocessor (`rg --pre sh ... heavy.sh`) (#2628 round 2).
 $script:HeavyReaders = @('cat', 'head', 'tail', 'less', 'more', 'wc', 'grep', 'rg', 'diff', 'ls', 'file', 'stat',
     'Get-Content', 'gc', 'type', 'Select-String', 'sls', 'Get-Item', 'Get-ChildItem', 'Test-Path', 'Get-FileHash')
 function Get-HeavyScripts([string]$Part, [bool]$Alone = $false) {
@@ -88,7 +89,9 @@ function Get-HeavyScripts([string]$Part, [bool]$Alone = $false) {
     }
     if ($i -ge $words.Count) { return , @() }
     if ($words[$i].Trim("'", '"') -match '(^|[\\/])(git|gh)(\.exe)?$') { return , @() }
-    if ($Alone -and $words[$i] -in $script:HeavyReaders -and -not $Part.Contains('>')) { return , @() }
+    $preprocessor = @($words | Where-Object { $_.Trim("'", '"') -match '^--pre(=|$)' }).Count -gt 0
+    if ($Alone -and $i -eq 0 -and $words[$i] -in $script:HeavyReaders -and -not $Part.Contains('>') -and
+        -not $preprocessor) { return , @() }
     $found = @()
     for ($j = $i; $j -lt $words.Count; $j++) {
         foreach ($piece in ($words[$j] -split '[,;]')) {
