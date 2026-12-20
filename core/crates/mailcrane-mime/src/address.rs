@@ -221,9 +221,19 @@ pub fn hidden_in_address(c: char) -> bool {
 /// other hidden character, or in the local part, it is still U+FFFD.
 #[must_use]
 pub fn address_chars(address: &str) -> String {
+    address_chars_cut(address, usize::MAX)
+}
+
+/// [`address_chars`] of the whole `address`, cut to its first `max_chars`
+/// chars (#2612 review). A joiner is decided by the domain after the last
+/// `@`, which a cut made first could drop; only the domain is read for
+/// that, so a long address costs no more than the part that is shown.
+#[must_use]
+pub fn address_chars_cut(address: &str, max_chars: usize) -> String {
     let kept = joiners_kept(address);
     address
         .char_indices()
+        .take(max_chars)
         .map(|(i, c)| {
             // `kept` is in ascending order: a search, so a domain of many
             // joiners costs no more than a scan per character (self-review).
@@ -241,6 +251,10 @@ pub fn address_chars(address: &str) -> String {
 fn shows_hidden(address: &str) -> bool {
     address.contains('\u{FFFD}') || address_chars(address).contains('\u{FFFD}')
 }
+
+/// Longer than any domain can be in UTF-8: 253 A-label octets come from at
+/// most a few hundred code points of 4 bytes or fewer.
+const MAX_IDN_DOMAIN_BYTES: usize = 1024;
 
 /// ZWNJ or ZWJ: the two hidden characters an internationalised domain may
 /// hold where IDNA2008's CONTEXTJ rules allow it (#2583).
@@ -272,7 +286,9 @@ fn joiners_kept(address: &str) -> Vec<usize> {
 /// (#2614).
 #[must_use]
 pub fn idn_joiners_kept(domain: &str) -> Vec<usize> {
-    if !domain.chars().any(is_idn_joiner) {
+    // Far past the longest domain (253 octets as an A-label): none is kept,
+    // so a hostile one costs a length check, not IDNA (#2612 review).
+    if domain.len() > MAX_IDN_DOMAIN_BYTES || !domain.chars().any(is_idn_joiner) {
         return Vec::new();
     }
     let count = |s: &str| s.chars().filter(|&c| is_idn_joiner(c)).count();
@@ -693,6 +709,18 @@ mod tests {
             address_chars("ali@\u{0301}\u{06cc}\u{200c}\u{062e}.ir"),
             "ali@\u{0301}\u{06cc}\u{FFFD}\u{062e}.ir"
         );
+        // A cut keeps the whole address's marks; a domain past any real
+        // length keeps no joiner.
+        let cut = address_chars_cut(
+            &format!("\"{}@\u{0915}\u{094d}\u{200d}\"@x.org", "a".repeat(10)),
+            15,
+        );
+        assert_eq!(
+            cut,
+            format!("\"{}@\u{0915}\u{094d}\u{FFFD}", "a".repeat(10))
+        );
+        let huge = format!("a@{}.ir", "\u{06cc}\u{200c}\u{062e}".repeat(200));
+        assert!(address_chars(&huge).contains('\u{FFFD}'));
         // Many allowed joiners in one domain.
         let long = format!("a@{}.ir", "\u{06cc}\u{200c}\u{062e}".repeat(20));
         assert_eq!(address_chars(&long), long);

@@ -95,6 +95,13 @@ fn displayed_order(name: &str) -> Option<String> {
                 flush(&mut run, &mut out, rtl);
                 overrides.pop();
             }
+            // A joiner goes on for `normalise` to keep or drop (#2614),
+            // uncounted; one right after another never could be kept.
+            c if mailcrane_mime::is_idn_joiner(c) => {
+                if !run.ends_with(mailcrane_mime::is_idn_joiner) {
+                    run.push(c);
+                }
+            }
             c if shows_as_nothing(c) => {}
             c => {
                 if shown >= MAX_NAME_CHARS {

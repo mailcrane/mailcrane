@@ -63,6 +63,15 @@ fn an_idn_joiner_counts_on_both_sides() {
         claimed(&format!("bank@{without}"), &own).as_deref(),
         Some(format!("bank@{without}").as_str())
     );
+    // Under a right-to-left override too (self-review): the displayed
+    // order keeps the joiner for the check.
+    let rlo = |s: &str| format!("\u{202E}{}", s.chars().rev().collect::<String>());
+    let claim = format!("bank@{with}");
+    assert_eq!(
+        claimed(&rlo(&claim), &format!("x@{without}")).as_deref(),
+        Some(claim.as_str())
+    );
+    assert_eq!(claimed(&rlo(&own), &own), None);
     // Joiners that pad, or sit in a Latin label, are still dropped.
     let padded = format!("{}ceo@example.com", "\u{200c}".repeat(10_000));
     assert_eq!(

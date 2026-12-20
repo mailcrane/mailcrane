@@ -169,11 +169,7 @@ pub(crate) fn display_line(text: &str) -> String {
 /// `@`, which a cut first could drop, so a quoted local part's joiner
 /// would read as a domain's.
 pub(crate) fn address_line(text: &str) -> String {
-    let mut line = mailcrane_mime::address_chars(text);
-    if let Some((cut, _)) = line.char_indices().nth(MAX_TEXT_CHARS) {
-        line.truncate(cut);
-    }
-    line
+    mailcrane_mime::address_chars_cut(text, MAX_TEXT_CHARS)
 }
 
 /// Whether [`display_bare`] drops `c`: a control character (C0 and C1),
