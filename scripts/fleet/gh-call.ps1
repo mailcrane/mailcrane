@@ -93,7 +93,14 @@ function Wait-GhWrite {
 # Enter-GhUtf8 returns the encoding to hand back to Exit-GhUtf8, or $null when it couldn't be read or set.
 function Enter-GhUtf8 {
     $saved = $null
-    try { $saved = [Console]::OutputEncoding; [Console]::OutputEncoding = New-Object Text.UTF8Encoding $false } catch { $saved = $null }
+    try {
+        $saved = [Console]::OutputEncoding
+        [Console]::OutputEncoding = New-Object Text.UTF8Encoding $false
+    } catch {
+        # Set failed after the read: put back what was read, in case it half applied.
+        if ($null -ne $saved) { try { [Console]::OutputEncoding = $saved } catch { } }
+        $saved = $null
+    }
     return $saved
 }
 function Exit-GhUtf8($Saved) {
