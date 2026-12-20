@@ -102,4 +102,6 @@
     <string name="compose_priority_low">Low</string>
     <!-- #264: Compose's More options item, with a check box: asks the recipient's app to send a read receipt (Disposition-Notification-To). -->
     <string name="compose_request_receipt">Request read receipt</string>
+    <!-- #2574: under the recipients while a To or Cc address isn't valid. %1$s is that address as its chip shows it. The draft is saved on this device but not copied to the server's Drafts folder until the address is fixed or removed. -->
+    <string name="compose_draft_not_synced">Not synced: this draft stays on this device until you fix or remove “%1$s”.</string>
 </resources>

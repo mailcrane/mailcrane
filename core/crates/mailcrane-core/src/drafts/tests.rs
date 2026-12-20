@@ -86,7 +86,7 @@ async fn setup(imap: &FakeImap, store: &Store) -> AccountId {
 fn fields(body: &str) -> DraftFields {
     DraftFields {
         priority: Default::default(),
-        to: vec!["Bob <bob@example.net>".into(), "half-typ".into()],
+        to: vec!["Bob <bob@example.net>".into()],
         cc: vec![],
         bcc: vec!["carol@example.com".into()],
         subject: "Plans".into(),
@@ -142,6 +142,13 @@ async fn a_saved_draft_survives_closing_the_app() {
 
 #[tokio::test]
 async fn edits_leave_exactly_one_server_copy_with_the_latest_content() {
+    // Half-typed in Bcc holds nothing back (#2574): Bcc isn't in the copy.
+    // Only here: sending refuses it, which other tests' drafts must not hit.
+    let fields = |body: &str| {
+        let mut f = fields(body);
+        f.bcc.push("half-typ".into());
+        f
+    };
     for quirks in [vec![], vec![Quirk::NoUidplus]] {
         let imap = fake(&quirks, true).await;
         let store = Store::open_in_memory().expect("store");
@@ -155,10 +162,7 @@ async fn edits_leave_exactly_one_server_copy_with_the_latest_content() {
         let live = live_drafts(&imap).await;
         assert_eq!(live.len(), 1, "{quirks:?}");
         assert!(live[0].1.contains("Version three"));
-        assert!(
-            !live[0].1.contains("half-typ"),
-            "only valid addresses go out"
-        );
+        assert!(!live[0].1.contains("half-typ"), "no Bcc entry goes out");
         assert!(!live[0].1.to_ascii_lowercase().contains("bcc:"));
         let message = imap
             .mailbox()
@@ -594,6 +598,61 @@ async fn without_a_drafts_folder_drafts_stay_on_the_device() {
     assert!(report.no_drafts_folder);
     assert_eq!((report.uploaded, report.remaining), (0, 1));
     assert!(imap.received_commands().await.iter().all(|c| c != "APPEND"));
+}
+
+/// #2574: a To or Cc entry that doesn't parse (half-typed, or opened as a
+/// problem chip) keeps the draft on this device, its server copy as it
+/// was, rather than upload a copy without that recipient. An edit that
+/// fixes it uploads at once; a Bcc entry, never in the copy, holds nothing.
+#[tokio::test]
+async fn a_recipient_that_does_not_parse_keeps_the_draft_on_this_device() {
+    let imap = fake(&[], true).await;
+    let store = Store::open_in_memory().expect("store");
+    let account = setup(&imap, &store).await;
+    let mut f = fields("First");
+    f.cc = vec!["Dan <dan@example.org>".into()];
+    f.bcc.push("half-typ".into());
+    let id = save_draft(&store, account, None, &f, NOW).expect("saved");
+    assert_eq!(upload(&imap, &store, account, NOW).await.uploaded, 1);
+    let first = live_drafts(&imap).await;
+    assert_eq!(first.len(), 1);
+    assert!(first[0].1.contains("dan@example.org"));
+
+    for bad in ["bo", "Bob <b\u{FFFD}ob@example.org>"] {
+        let mut edited = f.clone();
+        edited.cc.push(bad.into());
+        edited.body = format!("Edited with {bad}");
+        save_draft(&store, account, Some(id), &edited, NOW).expect("saved");
+        let report = upload(&imap, &store, account, NOW).await;
+        // Parked until an edit: not work that keeps a replay polling (#2609 review).
+        assert_eq!((report.uploaded, report.remaining), (0, 0), "{bad}");
+        assert!(!store.has_server_work(account).expect("work"), "{bad}");
+        // The copy on the server still lists every recipient.
+        assert_eq!(live_drafts(&imap).await, first, "{bad}");
+        let draft = store.get_draft(id).expect("store").expect("draft");
+        assert!(draft.dirty, "{bad}");
+        assert_eq!(draft.fields.cc, edited.cc, "kept on this device");
+        // A day on, it still waits for the edit, and tries nothing.
+        let later = upload(&imap, &store, account, NOW + 86_400).await;
+        assert_eq!((later.uploaded, later.remaining), (0, 0), "{bad}");
+        assert_eq!(live_drafts(&imap).await, first, "{bad}");
+    }
+
+    let parked = store.get_draft(id).expect("store").expect("draft").version;
+
+    // Fixed: it goes at once, the backoff reset by the edit.
+    let mut fixed = f.clone();
+    fixed.cc.push("Bob <bob@example.org>".into());
+    fixed.body = "Fixed".into();
+    save_draft(&store, account, Some(id), &fixed, NOW).expect("saved");
+    // An upload that read the unfixed version parks only that one: the fix
+    // saved meanwhile still goes (#2609 review).
+    store.park_draft(id, parked).expect("park");
+    assert_eq!(upload(&imap, &store, account, NOW).await.uploaded, 1);
+    let live = live_drafts(&imap).await;
+    assert_eq!(live.len(), 1);
+    assert!(live[0].1.contains("bob@example.org") && live[0].1.contains("dan@example.org"));
+    assert!(!live[0].1.contains("half-typ"), "Bcc stays out of the copy");
 }
 
 #[tokio::test]

@@ -113,6 +113,12 @@ impl SecurityScheme {
     }
 }
 
+/// A draft's `next_attempt_at` while no upload can go before an edit
+/// (#2574): a To or Cc entry that doesn't parse. Saving the draft resets it
+/// to now. `server_work!` in `pending_ops.rs` spells the same value out, so
+/// such a draft keeps no replay polling the server.
+pub const DRAFT_PARKED: i64 = i64::MAX;
+
 /// A stored draft.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Draft {
@@ -127,6 +133,7 @@ pub struct Draft {
     /// Changed since the last upload.
     pub dirty: bool,
     pub attempts: u32,
+    /// When the next upload may go; `DRAFT_PARKED` waits for an edit.
     pub next_attempt_at: i64,
     /// Bumped on every save.
     pub version: i64,
@@ -1188,7 +1195,8 @@ impl Store {
         Ok(())
     }
 
-    /// The upload failed for now: try again at `next_attempt_at`.
+    /// The upload failed for now: try again at `next_attempt_at`, or with
+    /// `DRAFT_PARKED` once the draft is saved again.
     pub fn defer_draft(
         &self,
         id: DraftId,
@@ -1198,6 +1206,17 @@ impl Store {
         self.conn.execute(
             "UPDATE drafts SET attempts = ?2, next_attempt_at = ?3 WHERE id = ?1",
             params![id.0, attempts, next_attempt_at],
+        )?;
+        Ok(())
+    }
+
+    /// Parks `version` of the draft until its next save (`DRAFT_PARKED`,
+    /// #2574). Only that version: a save since then keeps its own retry
+    /// time, so a fix made meanwhile isn't parked with it (#2609 review).
+    pub fn park_draft(&self, id: DraftId, version: i64) -> Result<(), StoreError> {
+        self.conn.execute(
+            "UPDATE drafts SET attempts = ?3, next_attempt_at = ?4 WHERE id = ?1 AND version = ?2",
+            params![id.0, version, u32::MAX, DRAFT_PARKED],
         )?;
         Ok(())
     }

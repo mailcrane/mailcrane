@@ -590,7 +590,8 @@ const WAITS_FOR_SIGN_IN: &str = concat!("NOT (", signed_in!(), ") AND (", server
 ///   account with a server (IMAP or JMAP);
 /// - a snooze not carried out yet, a Sent copy still to save, or a changed
 ///   draft, for an IMAP account only: a JMAP replay does actions and the
-///   synced moves alone (M3-04).
+///   synced moves alone (M3-04). Not a draft parked until an edit
+///   (`DRAFT_PARKED`, #2574): no try can upload it before then.
 macro_rules! server_work {
     () => {
         concat!(
@@ -605,7 +606,8 @@ macro_rules! server_work {
                  OR EXISTS (SELECT 1 FROM outbox o WHERE o.account_id = a.id \
                      AND o.state = 'sent' AND o.sent_copy = 'pending') \
                  OR EXISTS (SELECT 1 FROM drafts d \
-                     WHERE d.account_id = a.id AND d.dirty <> 0)))"
+                     WHERE d.account_id = a.id AND d.dirty <> 0 \
+                     AND d.next_attempt_at <> 9223372036854775807)))"
         )
     };
 }

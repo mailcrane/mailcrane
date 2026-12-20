@@ -17,7 +17,7 @@ use mailcrane_mime::{
 };
 use mailcrane_store::{
     AccountId, Draft, DraftFields, DraftId, DraftUploadFloor, DraftUploadLeftover, FolderId,
-    FolderRole, MessageId, OpKind, OpMessage, ServerCopy, Store, StoreError,
+    FolderRole, MessageId, OpKind, OpMessage, ServerCopy, Store, StoreError, DRAFT_PARKED,
 };
 
 mod fields;
@@ -416,13 +416,22 @@ pub struct UploadReport {
     pub no_drafts_folder: bool,
 }
 
-fn addresses(entries: &[String]) -> Vec<Address> {
-    // A draft may hold half-typed entries; only valid ones go into the copy.
-    entries
-        .iter()
-        .filter_map(|e| parse_address_list(e).ok())
-        .flatten()
-        .collect()
+/// A draft's To or Cc entries as the copy's addresses, `None` while one
+/// doesn't parse (#2574): a half-typed entry, or one that opened as a
+/// problem chip. Left out, it would be gone from the server copy and from
+/// the draft on every other device; so the draft stays on this device, its
+/// server copy as it was, until the entry is fixed, and compose says so.
+fn addresses(entries: &[String]) -> Option<Vec<Address>> {
+    let mut out = Vec::new();
+    for entry in entries.iter().filter(|e| !e.trim().is_empty()) {
+        out.extend(parse_address_list(entry).ok()?);
+    }
+    Some(out)
+}
+
+/// Whether every To and Cc entry of `f` parses, so a copy can be built.
+fn recipients_parse(f: &DraftFields) -> bool {
+    addresses(&f.to).is_some() && addresses(&f.cc).is_some()
 }
 
 /// The server copy of `draft`. One to be sent encrypted (#527, decision 1)
@@ -462,12 +471,17 @@ fn message_bytes(store: &Store, draft: &Draft, now: i64) -> Result<Vec<u8>, Chan
         Ok(own)
     })
     .map_err(|_: crate::compose::SendError| ChangeError::Refused { transient: true })?;
+    // Not transient: it waits for an edit, which resets its tries. Bcc is
+    // never in the copy, so it holds nothing back.
+    let (Some(to), Some(cc)) = (addresses(&f.to), addresses(&f.cc)) else {
+        return Err(ChangeError::Refused { transient: false });
+    };
     let message = OutgoingMessage {
         priority: crate::mime_priority(f.priority),
         from: sender.from,
         reply_to: sender.reply_to,
-        to: addresses(&f.to),
-        cc: addresses(&f.cc),
+        to,
+        cc,
         // Never written into the message (the builder leaves Bcc out); the
         // local draft keeps it.
         bcc: Vec::new(),
@@ -540,7 +554,8 @@ pub async fn upload_drafts(
     let pending: Vec<Draft> = store
         .list_drafts(account)?
         .into_iter()
-        .filter(|d| d.dirty && !held.contains(&d.id))
+        // Not one parked until an edit (#2574): it isn't work for now.
+        .filter(|d| d.dirty && d.next_attempt_at != DRAFT_PARKED && !held.contains(&d.id))
         .collect();
     let leftovers = store.draft_upload_leftovers(account)?;
     if pending.is_empty() && leftovers.is_empty() {
@@ -575,6 +590,13 @@ pub async fn upload_drafts(
         };
         // Deleted or moved away since the list was read (#1476).
         if store.held_drafts(account)?.contains(&draft.id) {
+            continue;
+        }
+        // A To or Cc entry that doesn't parse: only an edit can fix it, so
+        // the draft waits for one and keeps no replay polling (#2609 review).
+        if !recipients_parse(&draft.fields) {
+            store.park_draft(draft.id, draft.version)?;
+            tracing::info!("draft upload parked until an edit");
             continue;
         }
         // A draft that can't be built (or encrypted, #527) waits on its own:
