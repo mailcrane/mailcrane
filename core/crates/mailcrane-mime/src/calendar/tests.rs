@@ -455,6 +455,80 @@ fn reply_to_an_occurrence_names_it_with_its_zone() {
     assert!(ics.contains("PARTSTAT=DECLINED"));
 }
 
+/// #2588: the zone a changed occurrence names is copied into the reply
+/// with only what a timezone is (RFC 5545 §3.6.5). Whatever else the sender
+/// put in it, an ATTENDEE, a nested VEVENT, an X- property or parameter,
+/// stays out of what the user sends, and a huge zone is cut short.
+#[test]
+fn a_reply_copies_only_the_timezone_from_the_senders_zone() {
+    let reply_for = |zone: &str| {
+        let ics = format!(
+            "BEGIN:VCALENDAR\r\nMETHOD:REQUEST\r\n{zone}BEGIN:VEVENT\r\n\
+UID:z@example.com\r\nORGANIZER:mailto:bob@example.com\r\n\
+ATTENDEE:mailto:alice@example.org\r\n\
+RECURRENCE-ID;TZID=Z:20261203T090000\r\nDTSTART;TZID=Z:20261203T090000\r\n\
+END:VEVENT\r\nEND:VCALENDAR\r\n"
+        );
+        let i = parse_invite(ics.as_bytes()).expect("invite");
+        let reply = reply_ics(&ReplyEvent {
+            invite: &i,
+            attendee: "alice@example.org",
+            attendee_name: None,
+            answer: PartStat::Accepted,
+            now: 0,
+        })
+        .expect("reply");
+        let back = parse_invite(reply.as_bytes()).expect("reads back");
+        assert_eq!(back.recurrence_id_line, i.recurrence_id_line);
+        reply
+    };
+    let reply = reply_for(
+        "BEGIN:VTIMEZONE\r\nTZID:Z\r\nX-AD:https://example.net/track\r\n\
+ATTENDEE;PARTSTAT=ACCEPTED:mailto:other@example.org\r\n\
+BEGIN:VEVENT\r\nUID:other@example.com\r\nEND:VEVENT\r\n\
+BEGIN:STANDARD\r\nDTSTART;X-NOTE=hi:16010101T000000\r\nTZOFFSETFROM:+0100\r\n\
+TZOFFSETTO:+0100\r\nTZNAME:Z\r\nCOMMENT:hidden text\r\n\
+BEGIN:X-INNER\r\nX-DEEP:deeper\r\nEND:X-INNER\r\nEND:STANDARD\r\n\
+END:VTIMEZONE\r\n",
+    );
+    let zone = reply
+        .split("BEGIN:VTIMEZONE\r\n")
+        .nth(1)
+        .and_then(|rest| rest.split("END:VTIMEZONE\r\n").next())
+        .expect("the zone is copied");
+    assert_eq!(
+        zone,
+        "TZID:Z\r\nBEGIN:STANDARD\r\nDTSTART:16010101T000000\r\nTZOFFSETFROM:+0100\r\n\
+TZOFFSETTO:+0100\r\nTZNAME:Z\r\nEND:STANDARD\r\n"
+    );
+    for left_out in [
+        "other@example",
+        "X-AD",
+        "X-NOTE",
+        "hidden text",
+        "X-INNER",
+        "deeper",
+    ] {
+        assert!(!reply.contains(left_out), "{left_out}");
+    }
+    assert_eq!(reply.matches("BEGIN:VEVENT").count(), 1);
+
+    // A zone padded with 700 observances, six times the cap: the copy
+    // stops at the cap, and the reply still names the zone.
+    let rule = "BEGIN:DAYLIGHT\r\nDTSTART:16010101T000000\r\nTZOFFSETFROM:+0100\r\n\
+TZOFFSETTO:+0200\r\nTZNAME:ZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZ\r\nEND:DAYLIGHT\r\n";
+    let reply = reply_for(&format!(
+        "BEGIN:VTIMEZONE\r\nTZID:Z\r\n{}END:VTIMEZONE\r\n",
+        rule.repeat(700)
+    ));
+    assert!(reply.contains("BEGIN:VTIMEZONE\r\nTZID:Z\r\nBEGIN:DAYLIGHT\r\n"));
+    assert!(
+        reply.len() < crate::limits::MAX_REPLY_TIMEZONE_BYTES + 4096,
+        "{}",
+        reply.len()
+    );
+}
+
 #[test]
 fn no_reply_without_an_organizer() {
     let i = invite("floating.ics");

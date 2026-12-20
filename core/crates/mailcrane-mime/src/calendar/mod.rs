@@ -16,6 +16,7 @@ pub use reply::{reply_ics, ReplyEvent};
 
 use crate::limits::{
     MAX_CALENDAR_BYTES, MAX_CALENDAR_DEPTH, MAX_CALENDAR_EVENTS, MAX_CALENDAR_UID_BYTES,
+    MAX_REPLY_TIMEZONE_BYTES,
 };
 use lines::Property;
 use time::{Date, LocalDateTime};
@@ -233,14 +234,61 @@ impl Component {
         self.prop(name).map(|p| p.value.as_str())
     }
 
-    /// The component again as content lines, unfolded.
-    fn to_lines(&self, out: &mut Vec<String>) {
-        out.push(format!("BEGIN:{}", self.name));
-        out.extend(self.props.iter().map(Property::to_line));
+    /// This VTIMEZONE again as content lines, unfolded, for a reply: only
+    /// what RFC 5545 §3.6.5 defines for a timezone, so the reply carries
+    /// none of the sender's other text (#2588). The zone keeps TZID,
+    /// LAST-MODIFIED and TZURL; its STANDARD and DAYLIGHT observances keep
+    /// DTSTART, TZOFFSETFROM, TZOFFSETTO, RRULE, RDATE and TZNAME, each with
+    /// only its VALUE parameter. Anything else, a nested component or an
+    /// X- property, is left out, and observances stop at
+    /// [`MAX_REPLY_TIMEZONE_BYTES`].
+    fn timezone_lines(&self, out: &mut Vec<String>) {
+        const ZONE: [&str; 3] = ["TZID", "LAST-MODIFIED", "TZURL"];
+        const RULE: [&str; 6] = [
+            "DTSTART",
+            "TZOFFSETFROM",
+            "TZOFFSETTO",
+            "RRULE",
+            "RDATE",
+            "TZNAME",
+        ];
+        let kept = |props: &[Property], names: &[&str]| -> Vec<String> {
+            props
+                .iter()
+                .filter(|p| names.contains(&p.name.as_str()))
+                .map(|p| {
+                    Property {
+                        params: p
+                            .params
+                            .iter()
+                            .filter(|(n, _)| n == "VALUE")
+                            .cloned()
+                            .collect(),
+                        ..p.clone()
+                    }
+                    .to_line()
+                })
+                .collect()
+        };
+        let mut lines = vec!["BEGIN:VTIMEZONE".to_owned()];
+        lines.extend(kept(&self.props, &ZONE));
+        let mut size: usize = lines.iter().map(String::len).sum();
         for child in &self.children {
-            child.to_lines(out);
+            if !matches!(child.name.as_str(), "STANDARD" | "DAYLIGHT") {
+                continue;
+            }
+            let mut rule = vec![format!("BEGIN:{}", child.name)];
+            rule.extend(kept(&child.props, &RULE));
+            rule.push(format!("END:{}", child.name));
+            let rule_size: usize = rule.iter().map(String::len).sum();
+            if size + rule_size > MAX_REPLY_TIMEZONE_BYTES {
+                break;
+            }
+            size += rule_size;
+            lines.extend(rule);
         }
-        out.push(format!("END:{}", self.name));
+        lines.push("END:VTIMEZONE".to_owned());
+        out.extend(lines);
     }
 }
 
@@ -343,7 +391,7 @@ pub fn parse_invite(bytes: &[u8]) -> Result<Invite, CalendarError> {
     let mut timezone_lines = Vec::new();
     if let Some(tzid) = recurrence_id.and_then(|p| p.param("TZID")) {
         if let Some(tz) = find_timezone(&timezones, tzid) {
-            tz.to_lines(&mut timezone_lines);
+            tz.timezone_lines(&mut timezone_lines);
         }
     }
     let text = |name: &str| {
