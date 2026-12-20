@@ -357,8 +357,9 @@ async fn fetch_body_stores_raw_snippet_and_attachments_without_setting_seen() {
 }
 
 #[tokio::test]
-async fn a_body_answered_nil_is_retried_later_not_gone() {
-    // #2466: `BODY[] NIL` is no body, not a message that is gone.
+async fn a_body_answered_nil_is_no_body_not_gone_or_a_timeout() {
+    // #2466: `BODY[] NIL` is no body, not a message that is gone; #2478:
+    // nor a timeout, which it isn't.
     let imap = fake(raws(2), &[]).await;
     let (store, account, folder) = setup();
     let events = Events::default();
@@ -381,7 +382,7 @@ async fn a_body_answered_nil_is_retried_later_not_gone() {
     imap.mailbox().set_nil_body("INBOX", 2, true).await;
 
     let err = syncer.fetch_body(header.id).await.expect_err("no body");
-    assert_eq!(err.kind(), SyncErrorKind::Timeout, "{err:?}");
+    assert_eq!(err.kind(), SyncErrorKind::NoBody, "{err:?}");
     let stored = store
         .get_message_header(header.id)
         .expect("get")

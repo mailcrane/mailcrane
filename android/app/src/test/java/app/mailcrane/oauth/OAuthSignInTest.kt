@@ -32,6 +32,78 @@ class OAuthSignInTest {
         assertFalse(OAuthSignIn.isRedirect(null))
     }
 
+    // #2505: our redirect has no authority, so one naming a host, a port or
+    // userinfo isn't ours; an empty authority names none and still is.
+    @Test
+    fun aRedirectWithAnAuthorityIsRefused() {
+        assertFalse(OAuthSignIn.isRedirect(Uri.parse("app.mailcrane://evil/oauth2redirect?code=a&state=b")))
+        assertFalse(OAuthSignIn.isRedirect(Uri.parse("app.mailcrane://x@/oauth2redirect?code=a&state=b")))
+        assertFalse(OAuthSignIn.isRedirect(Uri.parse("app.mailcrane://:443/oauth2redirect?code=a&state=b")))
+        // #2537 review: Android reads these as no host, port or userinfo; the core refuses them.
+        assertFalse(OAuthSignIn.isRedirect(Uri.parse("app.mailcrane://@/oauth2redirect?code=a&state=b")))
+        assertFalse(OAuthSignIn.isRedirect(Uri.parse("app.mailcrane://:/oauth2redirect?code=a&state=b")))
+        assertFalse(OAuthSignIn.isRedirect(Uri.parse("app.mailcrane://:abc/oauth2redirect?code=a&state=b")))
+        assertTrue(OAuthSignIn.isRedirect(Uri.parse("app.mailcrane:///oauth2redirect?code=a&state=b")))
+        // The path as written, as the core reads it.
+        assertFalse(OAuthSignIn.isRedirect(Uri.parse("app.mailcrane:/%6Fauth2redirect?code=a&state=b")))
+    }
+
+    // #2504 review: a redirect with neither a code nor an error answers nothing.
+    @Test
+    fun onlyARedirectWithACodeOrAnErrorAnswersTheSignIn() {
+        assertTrue(OAuthSignIn.answersSignIn(Uri.parse("app.mailcrane:/oauth2redirect?code=a&state=b")))
+        assertTrue(OAuthSignIn.answersSignIn(Uri.parse("app.mailcrane:/oauth2redirect?error=access_denied&state=b")))
+        assertFalse(OAuthSignIn.answersSignIn(Uri.parse("app.mailcrane:/oauth2redirect?state=b")))
+        assertFalse(OAuthSignIn.answersSignIn(Uri.parse("app.mailcrane:/oauth2redirect?code=&state=b")))
+        assertFalse(OAuthSignIn.answersSignIn(null))
+    }
+
+    // #2559: a lone surrogate anywhere makes a redirect answer nothing; a pair is fine.
+    @Test
+    fun onlyWellFormedUtf16AnswersTheSignIn() {
+        assertFalse(OAuthSignIn.answersSignIn(Uri.parse("app.mailcrane:/oauth2redirect?code=\uD800&state=b")))
+        assertFalse(OAuthSignIn.answersSignIn(Uri.parse("app.mailcrane:/oauth2redirect?code=a&state=b\uDC00")))
+        assertFalse(OAuthSignIn.answersSignIn(Uri.parse("app.mailcrane:/oauth2redirect?code=a&state=b&x=\uDE00\uD83D")))
+        assertTrue(OAuthSignIn.answersSignIn(Uri.parse("app.mailcrane:/oauth2redirect?code=a&state=b&x=\uD83D\uDE00")))
+    }
+
+    // #2542: the code is read as the core reads it. One the core reads as empty (bytes that aren't UTF-8, only a
+    // raw tab or newline) leaves the screen waiting, as the core keeps the sign-in open for the real redirect.
+    @Test
+    fun aLoginHintThatIsNotWellFormedUtf16IsNotSent() {
+        // #2565 review: a lone surrogate pasted into the email field would throw in the core's string converter.
+        assertNull(OAuthSignIn.hintToSend("ana\uD800@example.org"))
+        assertNull(OAuthSignIn.hintToSend("\uDC00"))
+        assertNull(OAuthSignIn.hintToSend(null))
+        assertEquals("ana@example.org", OAuthSignIn.hintToSend("ana@example.org"))
+        assertEquals("zo\u00eb\uD83D\uDE00@example.org", OAuthSignIn.hintToSend("zo\u00eb\uD83D\uDE00@example.org"))
+    }
+
+    @Test
+    fun aCodeTheCoreReadsAsEmptyDoesNotAnswerTheSignIn() {
+        fun answers(query: String) = OAuthSignIn.answersSignIn(Uri.parse("app.mailcrane:/oauth2redirect?$query"))
+        assertFalse(answers("code=%FF&state=b"))
+        assertFalse(answers("code=\t&state=b"))
+        assertFalse(answers("code=\n\r&state=b"))
+        assertFalse(answers("code=%E2%82&state=b"))
+        // The core trims spaces and C0 controls from the end of the URL, which is the query's end with no fragment.
+        assertFalse(answers("state=b&code= "))
+        assertFalse(answers("state=b&code=\u0001"))
+        assertTrue(answers("state=b&code=x\u0001"))
+        assertTrue(answers("state=b&code= #f"))
+        // Only the first code counts, as in the core.
+        assertFalse(answers("code=&code=x&state=b"))
+        // An escaped tab is a tab the core keeps; an escape that isn't one is kept as it is.
+        assertTrue(answers("code=%09&state=b"))
+        assertTrue(answers("code=%zz&state=b"))
+        assertTrue(answers("code=a%E2%82%ACb&state=b"))
+        assertTrue(answers("code=\tx&state=b"))
+        // Names are decoded too.
+        assertTrue(answers("co%64e=x&state=b"))
+        assertTrue(answers("%65rror=access_denied&state=b"))
+        assertTrue(answers("err\tor&state=b"))
+    }
+
     @Test
     fun theRedirectUriIsAPrivateUseScheme() {
         // RFC 8252 §7.1: reverse domain of the app, single slash.

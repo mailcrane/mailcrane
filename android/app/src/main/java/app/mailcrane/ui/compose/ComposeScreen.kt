@@ -83,6 +83,7 @@ import app.mailcrane.ui.components.CollectPending
 import app.mailcrane.ui.components.MailcraneTopBar
 import app.mailcrane.ui.components.readableWidth
 import app.mailcrane.ui.text.StripBidiOnCopy
+import app.mailcrane.ui.text.isolate
 import app.mailcrane.ui.text.ltrIsolate
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.launch
@@ -382,6 +383,20 @@ fun ComposeContent(
                     Recipient(RecipientField.CC, R.string.compose_cc, state, actions, editable)
                     HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
                     Recipient(RecipientField.BCC, R.string.compose_bcc, state, actions, editable)
+                    HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
+                }
+                // Why the draft doesn't sync (#2574): not dismissable; it goes once the address is fixed or removed.
+                state.unsyncedRecipient()?.let { label ->
+                    Text(
+                        stringResource(R.string.compose_draft_not_synced, isolate(label)),
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        style = MaterialTheme.typography.bodySmall,
+                        modifier =
+                            Modifier
+                                .fillMaxWidth()
+                                .padding(horizontal = 16.dp, vertical = 8.dp)
+                                .testTag("compose-draft-not-synced"),
+                    )
                     HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
                 }
                 // Behind the crypto flag (#529): nothing of it shows in a build without it.

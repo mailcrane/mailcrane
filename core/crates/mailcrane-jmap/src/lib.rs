@@ -20,6 +20,15 @@ mod org;
 // The bundled Public Suffix List, shared the same way (#1678).
 #[path = "../../mailcrane-mime/src/psl.rs"]
 mod psl;
+// The invisible-character list, shared the same way (#2486).
+#[path = "../../mailcrane-mime/src/invisible.rs"]
+mod invisible;
+// The rule for which joiners and selectors a word or an emoji needs, shared
+// the same way (#2486 self-review); only part of it is used here. It reads
+// `crate::invisible`, the module above, as it does in mailcrane-mime (#2506).
+#[allow(dead_code)]
+#[path = "../../mailcrane-mime/src/joiner.rs"]
+mod joiner;
 pub mod push;
 pub mod request;
 pub mod session;
@@ -27,9 +36,10 @@ pub mod submission;
 
 pub use actions::{apply, EmailAction, SetOutcome};
 pub use email::{
-    download_blob, email_changes, email_state, get_emails, get_text_bodies, query_by_message_id,
-    query_mailbox, query_search, EmailChanges, EmailPage, EmailText, JmapAddress, JmapEmail,
-    JmapSearch, TextValue, MAX_SEARCH_TERMS, MAX_SEARCH_TERM_CHARS, TEXT_BATCH,
+    download_blob, email_changes, email_state, email_state_of, get_emails,
+    get_emails_and_not_found, get_text_bodies, query_by_message_id, query_mailbox,
+    query_mailbox_from, query_search, EmailChanges, EmailPage, EmailText, JmapAddress, JmapEmail,
+    JmapSearch, Start, TextValue, MAX_SEARCH_TERMS, MAX_SEARCH_TERM_CHARS, TEXT_BATCH,
     TEXT_VALUE_MAX_BYTES,
 };
 pub use error::JmapError;

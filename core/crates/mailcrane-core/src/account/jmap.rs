@@ -114,6 +114,40 @@ pub async fn check_jmap_account(
     password: &Secret,
     options: &JmapSetupOptions,
 ) -> Result<CheckedJmap, AddAccountError> {
+    check_with(
+        config,
+        password,
+        options,
+        mailcrane_jmap::session::session_url,
+    )
+    .await
+}
+
+/// As [`check_jmap_account`], for an account's saved session URL: one
+/// saved before setup refused a user name, password, query or fragment in
+/// it (#2560, #2570 review) is read as sync reads it
+/// ([`mailcrane_jmap::session::stored_session_url`]), so the account can
+/// still take a new password.
+pub(crate) async fn check_stored_jmap_account(
+    config: &JmapAccountConfig,
+    password: &Secret,
+    options: &JmapSetupOptions,
+) -> Result<CheckedJmap, AddAccountError> {
+    check_with(
+        config,
+        password,
+        options,
+        mailcrane_jmap::session::stored_session_url,
+    )
+    .await
+}
+
+async fn check_with(
+    config: &JmapAccountConfig,
+    password: &Secret,
+    options: &JmapSetupOptions,
+    session_url: fn(&str) -> Result<url::Url, JmapError>,
+) -> Result<CheckedJmap, AddAccountError> {
     let mut errors = Vec::new();
     if let Some(problem) = email_problem(&config.email) {
         errors.push(FieldError {
@@ -129,7 +163,7 @@ pub async fn check_jmap_account(
         });
     }
     let server = config.server.trim();
-    let url = mailcrane_jmap::session::session_url(server);
+    let url = session_url(server);
     if server.is_empty() {
         errors.push(FieldError {
             field: Field::ImapHost,

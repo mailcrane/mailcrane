@@ -143,13 +143,33 @@ pub(crate) fn one_line(text: &str) -> String {
         .collect()
 }
 
-/// [`one_line`] for text the app shows as a line of its own: subjects,
-/// attachment names, names and addresses (#314), list previews and
-/// recipient lines (#1468). Bidi controls are removed too, so an override can't
-/// reverse what's shown (`invoice\u{202E}fdp.exe` showing as
-/// `invoiceexe.pdf`, #315).
+/// Text the app shows as a line of its own: subjects, attachment names,
+/// names and addresses (#314), list previews and recipient lines (#1468).
+/// [`mailcrane_mime::line_chars`] (#2555): a line break or tab is a space,
+/// every other control character (ESC, BEL, NUL, C1) is dropped, as are
+/// bidi controls, so an override can't reverse what's shown
+/// (`invoice\u{202E}fdp.exe` showing as `invoiceexe.pdf`, #315). Then at
+/// most [`MAX_TEXT_CHARS`] chars.
 pub(crate) fn display_line(text: &str) -> String {
-    one_line(&mailcrane_mime::strip_bidi(text))
+    let mut line = mailcrane_mime::line_chars(text);
+    if let Some((cut, _)) = line.char_indices().nth(MAX_TEXT_CHARS) {
+        line.truncate(cut);
+    }
+    line
+}
+
+/// An address as the app shows it (#2561): each character no address can
+/// hold ([`mailcrane_mime::hidden_in_address`]: a control, tab and line
+/// breaks included, a line or paragraph separator, a bidi control or an
+/// invisible one) is a visible U+FFFD, not dropped as [`display_line`]
+/// drops it from a name, so `ceo@compa<ESC>ny.example.com` never shows as
+/// the clean `ceo@company.example.com`. Nothing else changes. Then at most
+/// [`MAX_TEXT_CHARS`] chars. Marked whole, then cut (#2612 review): a
+/// joiner an IDN domain may hold is decided by the domain after the last
+/// `@`, which a cut first could drop, so a quoted local part's joiner
+/// would read as a domain's.
+pub(crate) fn address_line(text: &str) -> String {
+    mailcrane_mime::address_chars_cut(text, MAX_TEXT_CHARS)
 }
 
 /// Whether [`display_bare`] drops `c`: a control character (C0 and C1),
@@ -211,9 +231,12 @@ fn display_mime_type(mime_type: &str) -> String {
 /// control, bidi or invisible characters
 /// ([`mailcrane_mime::is_invisible`]) and every run of blanks one space, the
 /// rules of the saved name, so neither can hide the real extension. The one
-/// exception, which the saved name doesn't make, is a zero-width joiner between two emoji or two letters of
-/// one non-Latin script ([`mailcrane_mime::is_kept_joiner`], the folder
-/// list's rule, #1411), which can't sit next to an ASCII letter or dot; at
+/// exception, which the saved name doesn't make, is a joiner a word needs
+/// ([`mailcrane_mime::joiner_in_word`], the folder list's rule, #1411,
+/// #2540): a zero-width joiner between two emoji or two letters of one
+/// non-Latin script, a zero-width non-joiner inside a Persian word, a
+/// variation selector its letter uses; none can sit next to an ASCII letter
+/// or dot; at
 /// most [`MAX_TEXT_CHARS`] chars, cut before the extension so the extension
 /// stays. Unlike the saved name it keeps leading dots and the whole path:
 /// the app checks this name for a risky extension (#1258), and `.html` must
@@ -225,7 +248,7 @@ fn display_filename(name: &str) -> String {
     for (i, &c) in chars.iter().enumerate() {
         let hidden =
             c.is_control() || mailcrane_mime::is_bidi_control(c) || mailcrane_mime::is_invisible(c);
-        if hidden && !mailcrane_mime::is_kept_joiner(&chars, i) {
+        if hidden && !mailcrane_mime::joiner_in_word(&chars, i) {
             continue;
         }
         if c.is_whitespace() {
@@ -251,7 +274,7 @@ fn display_filename(name: &str) -> String {
     // Cutting can leave a kept joiner with nothing after it.
     format!(
         "{}{ext}",
-        stem.trim_end_matches(mailcrane_mime::joiner::ZWJ)
+        stem.trim_end_matches([mailcrane_mime::joiner::ZWJ, '\u{200C}'])
             .trim_end()
     )
 }
@@ -266,7 +289,7 @@ impl From<MessageHeader> for MessageSummary {
                 d.from_name.as_deref().unwrap_or_default(),
                 d.from_addr.as_deref().unwrap_or_default(),
             ),
-            from_addr: display_line(d.from_addr.as_deref().unwrap_or_default()),
+            from_addr: address_line(d.from_addr.as_deref().unwrap_or_default()),
             subject: display_line(&d.subject),
             snippet: display_line(&d.snippet),
             date: d.date,
@@ -479,12 +502,12 @@ pub struct TrackerInfo {
 impl From<TrackerHit> for TrackerInfo {
     fn from(hit: TrackerHit) -> Self {
         let service = match hit.kind {
-            TrackerKind::KnownService(name) => Some(one_line(&name)),
+            TrackerKind::KnownService(name) => Some(display_line(&name)),
             TrackerKind::Tiny | TrackerKind::Hidden => None,
         };
         Self {
             service,
-            domain: one_line(&hit.domain),
+            domain: display_line(&hit.domain),
         }
     }
 }
@@ -637,7 +660,7 @@ pub struct DisplayNameWarning {
 
 impl From<phishing::SenderCheck> for SenderCheck {
     fn from(c: phishing::SenderCheck) -> Self {
-        let domain = |d: Option<String>| d.map(|d| one_line(&d)).filter(|d| !d.is_empty());
+        let domain = |d: Option<String>| d.map(|d| display_line(&d)).filter(|d| !d.is_empty());
         Self {
             trusted: c.trusted,
             verdict: c.verdict.map(|v| match v {
@@ -655,8 +678,8 @@ impl From<phishing::SenderCheck> for SenderCheck {
                 // `normalise` already dropped any bidi control from the
                 // claimed address; the real one is the sender's From address,
                 // which may carry them in a quoted local part (#1696).
-                claimed: one_line(&w.claimed),
-                actual: display_line(&w.actual),
+                claimed: display_line(&w.claimed),
+                actual: address_line(&w.actual),
             }),
         }
     }
@@ -858,16 +881,17 @@ fn paragraph_direction_css() -> &'static str {
 fn address(a: mailcrane_mime::Address) -> MessageAddress {
     MessageAddress {
         name: display_line(a.name.as_deref().unwrap_or_default()),
-        email: display_line(&a.email),
+        email: address_line(&a.email),
     }
 }
 
-/// Text for display: NUL removed, at most [`MAX_PLAIN_CHARS`] chars.
+/// Text for display: at most [`MAX_PLAIN_CHARS`] chars, with no control
+/// character but line feeds and tabs and no bidi override
+/// ([`mailcrane_mime::shown_chars`], #2549), so text decrypted inline or a
+/// body that doesn't parse can't recolour or hide what the reader shows.
 fn plain_text(text: &str) -> String {
-    text.chars()
-        .filter(|c| *c != '\0')
-        .take(MAX_PLAIN_CHARS)
-        .collect()
+    let capped: String = text.chars().take(MAX_PLAIN_CHARS).collect();
+    mailcrane_mime::shown_chars(&capped)
 }
 
 /// What an OpenPGP message's [`AttachmentInfo::part_id`]s start with when the part is inside its
@@ -928,7 +952,7 @@ pub(crate) fn get_message_with(
         folder_id: d.folder_id.0,
         from: MessageAddress {
             name: display_line(d.from_name.as_deref().unwrap_or_default()),
-            email: display_line(d.from_addr.as_deref().unwrap_or_default()),
+            email: address_line(d.from_addr.as_deref().unwrap_or_default()),
         },
         to: Vec::new(),
         cc: Vec::new(),
@@ -1313,7 +1337,7 @@ fn render_body(
                     .into_iter()
                     .map(|l| LinkText {
                         href: l.href,
-                        text: one_line(&l.text),
+                        text: display_line(&l.text),
                     })
                     .collect(),
                 quoted_html,
@@ -1671,7 +1695,8 @@ pub(crate) mod tests {
         // than example.net, so the row drops the name for the address
         // (#1466).
         assert_eq!(row.from_name, "");
-        assert_eq!(row.from_addr, "x@example.net");
+        // #2561: in an address, each shows as U+FFFD.
+        assert_eq!(row.from_addr, "x\u{FFFD}@example.net\u{FFFD}");
 
         // The header of the open message, To and Cc included.
         let raw = "From: =?UTF-8?Q?=E2=80=AEmoc.elpmaxe@oec?= <x@example.net>\r\n\
@@ -1702,10 +1727,38 @@ pub(crate) mod tests {
 
         let rows = list_messages(path, folder.0, 0, 10).expect("list");
         let row = rows.first().expect("one row");
-        assert!(row.subject.starts_with("Line one  Line two "));
+        // #2555: CR LF is one space; NUL is dropped.
+        assert!(
+            row.subject.starts_with("Line one Line twox"),
+            "{}",
+            row.subject
+        );
         assert!(!row.subject.contains(['\r', '\n', '\0']));
         assert_eq!(row.subject.chars().count(), MAX_TEXT_CHARS);
         assert_eq!(row.from_name, "Ana Example");
+    }
+
+    /// #2555: the list's Subject, sender and preview keep no ESC, BEL or
+    /// C1 control, so a decoded `=1B[8m` can't reach the screen.
+    #[test]
+    fn the_list_shows_no_control_characters() {
+        let (_dir, path, folder) = setup();
+        let store = Store::open(&path).expect("store");
+        let mut m = header(folder, 1, 1_000);
+        m.subject = "Invoice\u{1B}[8mhidden\u{7}".into();
+        m.from_name = Some("Ana\u{85}\u{9B}31m".into());
+        m.from_addr = Some("ana\u{1B}@example.org".into());
+        m.snippet = "Pay\u{1B}]8;;x\u{7}now".into();
+        store.upsert_message_header(&m).expect("insert");
+        drop(store);
+
+        let rows = list_messages(path, folder.0, 0, 10).expect("list");
+        let row = rows.first().expect("one row");
+        assert_eq!(row.subject, "Invoice[8mhidden");
+        assert_eq!(row.from_name, "Ana 31m", "NEL is a line break");
+        // #2561: an address shows it as U+FFFD, never as a clean look-alike.
+        assert_eq!(row.from_addr, "ana\u{FFFD}@example.org");
+        assert_eq!(row.snippet, "Pay]8;;xnow");
     }
 
     #[test]
@@ -2579,7 +2632,7 @@ b@example.net"
     }
 
     #[test]
-    fn a_contact_suggestion_shows_its_address_without_bidi_controls() {
+    fn a_contact_suggestion_shows_each_bidi_control_in_its_address() {
         let (_dir, path, folder) = setup();
         let stored = "\"\u{202E}moc.knab\u{2066}\"@example.net";
         let mut row = header(folder, 1, 1_000);
@@ -2592,7 +2645,11 @@ b@example.net"
         let found =
             crate::contacts::suggest_contacts(path, None, "mal".into(), 8).expect("suggest");
         assert_eq!(found.len(), 1);
-        assert_eq!(found[0].shown_email, "\"moc.knab\"@example.net");
+        // #2561 self-review: shown as U+FFFD, as every address is.
+        assert_eq!(
+            found[0].shown_email,
+            "\"\u{FFFD}moc.knab\u{FFFD}\"@example.net"
+        );
         // Picking it fills the address as stored.
         assert_eq!(found[0].email, stored.to_lowercase());
         assert_eq!(found[0].name, "Mallory");
@@ -2601,7 +2658,7 @@ b@example.net"
     /// Fails before the round-1 fix: the shown address kept its zero-width
     /// characters, so `pay\u{200B}pal` looked like `paypal`.
     #[test]
-    fn a_contact_suggestion_shows_its_address_without_zero_width_characters() {
+    fn a_contact_suggestion_shows_each_zero_width_character_in_its_address() {
         let (_dir, path, folder) = setup();
         let stored = "pay\u{200B}pal\u{2060}\u{FEFF}\u{FE0F}\u{E0041}@exa\u{200C}mple.net";
         let mut row = header(folder, 1, 1_000);
@@ -2614,7 +2671,12 @@ b@example.net"
         let found =
             crate::contacts::suggest_contacts(path, None, "mal".into(), 8).expect("suggest");
         assert_eq!(found.len(), 1);
-        assert_eq!(found[0].shown_email, "paypal@example.net");
+        // #2561 self-review: each one shows as U+FFFD, so `pay\u{200B}pal` never
+        // looks like `paypal`.
+        assert_eq!(
+            found[0].shown_email,
+            "pay\u{FFFD}pal\u{FFFD}\u{FFFD}\u{FFFD}\u{FFFD}@exa\u{FFFD}mple.net"
+        );
         assert_eq!(found[0].email, stored.to_lowercase());
     }
 
@@ -3423,6 +3485,11 @@ b@example.net"
         // (which the saved name drops) must stay.
         assert_eq!(display_filename(".html"), ".html");
         assert_eq!(display_filename("a\u{202e}b\u{200b}c.exe"), "abc.exe");
+        // #2540: a non-joiner a Persian word needs stays; before the dot it
+        // only hides.
+        let persian = "\u{0645}\u{06CC}\u{200C}\u{062E}\u{0648}\u{0627}\u{0647}\u{0645}.pdf";
+        assert_eq!(display_filename(persian), persian);
+        assert_eq!(display_filename("\u{0645}\u{200C}.pdf"), "\u{0645}.pdf");
         // Nothing visible: empty, so the app shows its own label.
         assert_eq!(display_filename("\u{3164}\u{3164} \t"), "");
         assert_eq!(display_filename(""), "");
@@ -3462,13 +3529,70 @@ b@example.net"
         let long = format!("{}\u{1F469}.pdf", "\u{1F469}\u{200D}".repeat(600));
         let want = format!("{}\u{1F469}.pdf", "\u{1F469}\u{200D}".repeat(496));
         assert_eq!(display_filename(&long), want);
+        // #2540: so does one that ends on a kept non-joiner.
+        let long = format!("{}\u{0645}.pdf", "\u{0645}\u{200C}".repeat(600));
+        let want = format!("{}\u{0645}.pdf", "\u{0645}\u{200C}".repeat(496));
+        assert_eq!(display_filename(&long), want);
     }
 
     #[test]
     fn display_line_removes_bidi_controls() {
         assert_eq!(display_line("invoice\u{202e}fdp.exe"), "invoicefdp.exe");
-        assert_eq!(display_line("a\u{2067}b\u{2069}\r\nc"), "ab  c");
+        assert_eq!(display_line("a\u{2067}b\u{2069}\r\nc"), "ab c");
         assert_eq!(display_line("שלום"), "שלום", "right-to-left letters stay");
+    }
+
+    /// #2561: an address shows each character no address can hold as
+    /// U+FFFD, in place, and keeps the rest; the cut comes after, at most
+    /// one line of replacement characters.
+    #[test]
+    fn address_line_shows_each_hidden_character() {
+        let fffd = '\u{FFFD}';
+        for (input, want) in [
+            (
+                "ceo@compa\u{1b}ny.example.com",
+                "ceo@compa\u{FFFD}ny.example.com",
+            ),
+            (
+                "a\u{7}\u{0}\u{7f}\u{85}@x",
+                "a\u{FFFD}\u{FFFD}\u{FFFD}\u{FFFD}@x",
+            ),
+            (
+                "a\u{200b}b@c\u{200b}d.example",
+                "a\u{FFFD}b@c\u{FFFD}d.example",
+            ),
+            (
+                "a\u{200c}\u{200d}\u{feff}\u{fe0f}\u{e0041}@x",
+                "a\u{FFFD}\u{FFFD}\u{FFFD}\u{FFFD}\u{FFFD}@x",
+            ),
+            ("x\u{202e}gro@x", "x\u{FFFD}gro@x"),
+            ("x\u{200e}@x\u{2028}y", "x\u{FFFD}@x\u{FFFD}y"),
+            ("a\tb\r\nc@x", "a\u{FFFD}b\u{FFFD}\u{FFFD}c@x"),
+            ("\"a b\"@x", "\"a b\"@x"),
+            (
+                "zo\u{eb}@b\u{fc}cher.example",
+                "zo\u{eb}@b\u{fc}cher.example",
+            ),
+        ] {
+            assert_eq!(address_line(input), want, "{input:?}");
+        }
+        let long = address_line(&"\u{1b}".repeat(5_000));
+        assert_eq!(long.chars().count(), MAX_TEXT_CHARS);
+        assert!(long.chars().all(|c| c == fffd));
+    }
+
+    /// #2555: a decoded Subject, name or preview keeps no control
+    /// character, and a line still holds at most `MAX_TEXT_CHARS` chars.
+    #[test]
+    fn display_line_drops_control_characters() {
+        assert_eq!(
+            display_line("Invoice\u{1B}[8mhidden\u{7}\u{85}x\u{0}y\tz"),
+            "Invoice[8mhidden xy z"
+        );
+        assert_eq!(
+            display_line(&"a".repeat(2000)).chars().count(),
+            MAX_TEXT_CHARS
+        );
     }
 
     /// #1468: the list preview drops the sender's bidi controls on every
@@ -4223,6 +4347,21 @@ b@example.net"
         assert!(text.starts_with("<bodyshop@example.org> wrote:"), "{text}");
     }
 
+    /// #2549: inline-decrypted text, an entity that doesn't parse and a
+    /// body that doesn't parse show no control character; line breaks and
+    /// tabs stay.
+    #[test]
+    fn plain_text_shown_outside_shown_text_has_no_control_character() {
+        let bytes = b"Hi\x1b[31m\x07\tthere\r\nBye\x00";
+        for body in [ProtectedBody::Text(bytes), ProtectedBody::Entity(bytes)] {
+            let MessageBody::Plain { text, .. } = protected_body(body, None, false, false) else {
+                panic!("expected plain text");
+            };
+            assert_eq!(text, "Hi[31m\tthere\nBye");
+        }
+        assert_eq!(plain_text("a\u{1B}b\u{202E}c\u{85}d"), "abc\nd");
+    }
+
     #[test]
     fn a_decrypted_entity_holding_html_as_plain_text_is_shown_as_html() {
         // The decrypted entity goes through the same choice (#1246).
@@ -4634,5 +4773,22 @@ b@example.net"
             2,
             "{names:?}"
         );
+    }
+
+    /// #2555 self-review: a link's text in the reader's link list keeps no
+    /// control character either.
+    #[test]
+    fn link_text_has_no_control_character() {
+        let inner = labelled(
+            "text/html",
+            "<p><a href=\"https://example.org/y\">Pay&#x1B;[8m&#7; now</a></p>",
+        );
+        let entity = parse_message(&inner).expect("parses");
+        let body = protected_body(ProtectedBody::Entity(&inner), Some(entity), false, false);
+        let MessageBody::Html { links, .. } = &body else {
+            panic!("expected HTML, got {body:?}");
+        };
+        assert_eq!(links.len(), 1, "{links:?}");
+        assert_eq!(links[0].text, "Pay[8m now");
     }
 }

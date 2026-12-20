@@ -44,6 +44,7 @@ fn every_table_and_index_exists() -> R {
             "jmap_identities",
             "jmap_identity_state",
             "jmap_mailboxes",
+            "jmap_paging",
             // JMAP push subscriptions (M4-27).
             "jmap_push_subscriptions",
             // Rows a JMAP server search stored (#1572).
@@ -146,7 +147,7 @@ fn reopen_runs_no_migrations_and_keeps_data() -> R {
     let dir = tempfile::tempdir()?;
     let path = dir.path().join("m.db");
     let store = Store::open(&path)?;
-    assert_eq!(store.schema_version()?, 68);
+    assert_eq!(store.schema_version()?, 72);
     drop(store);
     let conn = Connection::open(&path)?;
     conn.execute(
@@ -157,7 +158,7 @@ fn reopen_runs_no_migrations_and_keeps_data() -> R {
     )?;
     drop(conn);
     let store = Store::open(&path)?;
-    assert_eq!(store.schema_version()?, 68);
+    assert_eq!(store.schema_version()?, 72);
     assert_eq!(store.list_accounts()?.len(), 1);
     Ok(())
 }

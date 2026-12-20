@@ -74,7 +74,7 @@ pub use repo::{
     OutboxState, PendingOp, QueuedOps, ReadReceiptPolicy, Rule, RuleAction, RuleCondition, RuleId,
     RuleValueStat, SaveSentCopy, ScheduleMode, SearchFilter, SecurityScheme, SentCopy, ServerCopy,
     SignatureSetting, ThreadSummary, UnthreadedMessage, ACCOUNT_COLOR_COUNT, COPY_WAKE_ATTEMPTS,
-    MAX_DRAFT_ATTACHMENT_BYTES, MAX_SIGNATURE_BYTES, MDN_SENT, ORPHAN_HIDE_MAX_AGE,
+    DRAFT_PARKED, MAX_DRAFT_ATTACHMENT_BYTES, MAX_SIGNATURE_BYTES, MDN_SENT, ORPHAN_HIDE_MAX_AGE,
     SCHEDULE_RECHECK_MAX_SECS,
 };
 pub use repo::{
@@ -87,7 +87,7 @@ pub use repo::{
 };
 pub use repo::{IdentityAddress, IdentityChange, StoredIdentity};
 pub use repo::{InviteAnswer, InviteKey, InviteReply, InviteReplyState};
-pub use repo::{JmapMailboxesApplied, JmapRow, JmapUpserted, Protocol};
+pub use repo::{JmapMailboxesApplied, JmapPaging, JmapRow, JmapUpserted, Protocol};
 pub use repo::{NewMail, MAX_NOTICE_DELIVERIES};
 pub use repo::{PgpKeyRow, WrappedPrivate};
 pub use repo::{ServerRules, ServerRulesState};

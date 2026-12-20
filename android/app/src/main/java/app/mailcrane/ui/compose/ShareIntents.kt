@@ -7,6 +7,7 @@ import android.os.Bundle
 import androidx.core.content.IntentCompat
 import androidx.core.os.BundleCompat
 import app.mailcrane.R
+import app.mailcrane.core.wellFormedUtf16
 import java.io.ByteArrayOutputStream
 import java.text.NumberFormat
 
@@ -150,7 +151,7 @@ fun shareRequestOf(intent: Intent?): ShareRequest? {
     }
     val base =
         if (mailto) {
-            when (val parsed = parseMailto(data.toString())) {
+            when (val parsed = parseMailto(wellFormedUtf16(data.toString()))) {
                 is MailtoResult.Prefill -> parsed.prefill
                 MailtoResult.Refused -> return ShareRequest.Refused
             }
@@ -343,12 +344,16 @@ private fun cleanSubject(raw: String): String = cutAt(headerSafe(raw), MAX_SHARE
 
 /** The body as plain text: CRLF and CR become LF, NUL goes; cut to [MAX_SHARED_BODY], and whether it was. */
 private fun cleanBody(raw: String): Pair<String, Boolean> {
-    val text = raw.replace("\r\n", "\n").replace('\r', '\n').replace("\u0000", "")
+    val text = wellFormedUtf16(raw).replace("\r\n", "\n").replace('\r', '\n').replace("\u0000", "")
     val cut = cutAt(text, MAX_SHARED_BODY)
     return cut to (cut.length < text.length)
 }
 
-private fun headerSafe(raw: String): String = raw.replace('\r', ' ').replace('\n', ' ').replace('\u0000', ' ')
+private fun headerSafe(raw: String): String =
+    wellFormedUtf16(raw)
+        .replace('\r', ' ')
+        .replace('\n', ' ')
+        .replace('\u0000', ' ')
 
 /** [text] cut to at most [max] characters, never between the two halves of a surrogate pair. */
 private fun cutAt(

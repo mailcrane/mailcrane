@@ -538,7 +538,19 @@ fn shown_text_is_the_html_parts_unless_it_has_none() -> R {
     assert_eq!(image_only.shown_text(), image_only.text_plain);
 
     let plain = message("text/plain", "Just words")?;
-    assert_eq!(plain.shown_text(), plain.text_plain);
+    // CR LF is a line feed in the shown text (#2539).
+    assert_eq!(plain.shown_text().as_deref(), Some("Just words\n"));
+    Ok(())
+}
+
+/// #2539: the shown text has no control character but a line feed or a tab,
+/// spelled as an entity in HTML or raw in a plain part.
+#[test]
+fn shown_text_has_no_control_characters() -> R {
+    let html = message("text/html", "<p>Ann&#x1B;[31m<br>Bob&#13;&#7;</p>")?;
+    assert_eq!(html.shown_text().ok_or("text")?.trim_end(), "Ann[31m\nBob");
+    let plain = message("text/plain", "Ann\u{1B}[31m\u{7}\tBob")?;
+    assert_eq!(plain.shown_text().ok_or("text")?.trim_end(), "Ann[31m\tBob");
     Ok(())
 }
 

@@ -34,11 +34,11 @@ pub use autocrypt::{
 pub use contacts::Correspondent;
 pub use drafts::{
     Draft, DraftAttachment, DraftFields, DraftId, DraftOrigin, DraftSecurity, DraftUploadFloor,
-    DraftUploadLeftover, SecurityScheme, ServerCopy, MAX_DRAFT_ATTACHMENT_BYTES,
+    DraftUploadLeftover, SecurityScheme, ServerCopy, DRAFT_PARKED, MAX_DRAFT_ATTACHMENT_BYTES,
 };
 pub use identities::{IdentityAddress, IdentityChange, StoredIdentity};
 pub use invite_replies::{InviteAnswer, InviteKey, InviteReply, InviteReplyState};
-pub use jmap::{JmapMailboxesApplied, JmapRow, JmapUpserted, Protocol};
+pub use jmap::{JmapMailboxesApplied, JmapPaging, JmapRow, JmapUpserted, Protocol};
 pub use notify::{NewMail, MAX_DELIVERIES as MAX_NOTICE_DELIVERIES};
 pub use outbox::{
     schedule_recheck_gap, NewOutboxMessage, OutboxBccCopy, OutboxId, OutboxMessage, OutboxState,

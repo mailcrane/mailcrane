@@ -663,7 +663,7 @@ class UniffiMailboxCore(
                 dbPath,
                 accountId,
                 folderId,
-                query,
+                wellFormedUtf16(query),
                 limit.coerceAtLeast(0).toUInt(),
                 offset.coerceAtLeast(0).toUInt(),
             )
@@ -672,7 +672,7 @@ class UniffiMailboxCore(
     override suspend fun searchServer(
         folderId: Long,
         query: String,
-    ): ServerSearchResult = withContext(io) { engine.searchServer(folderId, query) }
+    ): ServerSearchResult = withContext(io) { engine.searchServer(folderId, wellFormedUtf16(query)) }
 
     override suspend fun canSearchServer(folderId: Long): Boolean =
         withContext(io) { canSearchServer(dbPath, folderId) }
@@ -683,7 +683,10 @@ class UniffiMailboxCore(
         folderId: Long?,
     ): Int =
         withContext(io) {
-            minOf(searchUnsearchedCount(dbPath, accountId, folderId, query), Int.MAX_VALUE.toUInt()).toInt()
+            minOf(
+                searchUnsearchedCount(dbPath, accountId, folderId, wellFormedUtf16(query)),
+                Int.MAX_VALUE.toUInt(),
+            ).toInt()
         }
 
     override suspend fun searchMayAskServer(): Boolean = withContext(io) { engine.searchMayAskServer() }
@@ -696,7 +699,10 @@ class UniffiMailboxCore(
         query: String,
         messageIds: List<Long>,
         shownIds: List<Long>,
-    ): List<MessageSummary> = withContext(io) { searchMatchesNow(dbPath, accountId, query, messageIds, shownIds) }
+    ): List<MessageSummary> =
+        withContext(io) {
+            searchMatchesNow(dbPath, accountId, wellFormedUtf16(query), messageIds, shownIds)
+        }
 
     override suspend fun searchAllAccounts(
         query: String,
@@ -704,7 +710,12 @@ class UniffiMailboxCore(
         offset: Int,
     ): List<MessageSummary> =
         withContext(io) {
-            searchAllAccounts(dbPath, query, limit.coerceAtLeast(0).toUInt(), offset.coerceAtLeast(0).toUInt())
+            searchAllAccounts(
+                dbPath,
+                wellFormedUtf16(query),
+                limit.coerceAtLeast(0).toUInt(),
+                offset.coerceAtLeast(0).toUInt(),
+            )
         }
 
     override suspend fun searchDrafts(
@@ -714,34 +725,40 @@ class UniffiMailboxCore(
         limit: Int,
     ): List<DraftSearchResult> =
         withContext(io) {
-            app.mailcrane.core.searchDrafts(dbPath, accountId, query, shownIds, limit.coerceAtLeast(0).toUInt())
+            app.mailcrane.core.searchDrafts(
+                dbPath,
+                accountId,
+                wellFormedUtf16(query),
+                shownIds,
+                limit.coerceAtLeast(0).toUInt(),
+            )
         }
 
-    override fun searchFilters(query: String): SearchFilters = app.mailcrane.core.searchFilters(query)
+    override fun searchFilters(query: String): SearchFilters = app.mailcrane.core.searchFilters(wellFormedUtf16(query))
 
     override fun searchWithFlag(
         query: String,
         flag: SearchFlag,
         on: Boolean,
-    ): String = app.mailcrane.core.searchWithFlag(query, flag, on)
+    ): String = app.mailcrane.core.searchWithFlag(wellFormedUtf16(query), flag, on)
 
-    override fun searchWithoutFrom(query: String): String = app.mailcrane.core.searchWithoutFrom(query)
+    override fun searchWithoutFrom(query: String): String = app.mailcrane.core.searchWithoutFrom(wellFormedUtf16(query))
 
     override fun searchWithDates(
         query: String,
         afterDay: Long?,
         beforeDay: Long?,
-    ): String = app.mailcrane.core.searchWithDates(query, afterDay, beforeDay)
+    ): String = app.mailcrane.core.searchWithDates(wellFormedUtf16(query), afterDay, beforeDay)
 
     override fun searchWithAccount(
         query: String,
         account: String?,
-    ): String = app.mailcrane.core.searchWithAccount(query, account)
+    ): String = app.mailcrane.core.searchWithAccount(wellFormedUtf16(query), account?.let(::wellFormedUtf16))
 
     override fun searchWithLabel(
         query: String,
         label: ColourFlag?,
-    ): String = app.mailcrane.core.searchWithLabel(query, label)
+    ): String = app.mailcrane.core.searchWithLabel(wellFormedUtf16(query), label)
 
     // Replays outlive the screen that started them (an archived message's screen closes at once).
     private val background = CoroutineScope(SupervisorJob() + io)
@@ -873,12 +890,12 @@ class UniffiMailboxCore(
         accountId: Long,
         parentId: Long?,
         name: String,
-    ): Long = withContext(io) { engine.createFolder(accountId, parentId, name) }
+    ): Long = withContext(io) { engine.createFolder(accountId, parentId, wellFormedUtf16(name)) }
 
     override suspend fun renameFolder(
         folderId: Long,
         name: String,
-    ) = withContext(io) { engine.renameFolder(folderId, name) }
+    ) = withContext(io) { engine.renameFolder(folderId, wellFormedUtf16(name)) }
 
     override suspend fun moveFolder(
         folderId: Long,

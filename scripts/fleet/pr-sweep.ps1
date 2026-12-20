@@ -3,6 +3,8 @@
 One table of every open PR's real state, so nothing sits conflicting, red or cleared unnoticed (#687).
 
 .DESCRIPTION
+FLAKY REPEAT (#2553, sweep-flaky.ps1): a test that failed in CI in 2 or more distinct PRs (or main) in 7 days, from re-run passes,
+merge-queue ejections and failed pushes to main, with its Flaky: issue or UNFILED; UNFILED fails the sweep, `flakyRepeat` in -Out json.
 Read-only apart from the schedule kick (below). One GraphQL call for every open PR, plus one jobs call per red run to name its failed step.
 Each row has:
 - the merge state (mergeable, mergeStateStatus);
@@ -33,7 +35,7 @@ not in the merge queue: a stuck auto-queue or a lapsed app token; #951, rule 120
 
 In the ALERTS table (sweep-alerts.ps1), each failing the sweep and in `-Out json`'s `alerts`: SEAT-BLOCKED (#1464: a
 running seat with a board item In progress whose newest session log ends with a tool call with no result for over
-20 min), MAIN PUSH FAILED (#1464: the newest completed ci.yml push run on main didn't succeed; its sha and failing
+20 min; a seat waiting on a foreground sub-agent is judged by that sub-agent's newest transcript, #2521), MAIN PUSH FAILED (#1464: the newest completed ci.yml push run on main didn't succeed; its sha and failing
 job), QUEUE BLOCKED
 (#2128: a cleared head auto-queue refused, with the reason from its note on that head, the owner and the
 note's age) and STAGE-WAIT (#2129: a fleet PR waiting too long for the seat that owns its next step: review
@@ -135,6 +137,19 @@ Don't run bus-watchdog.ps1 (#883). Without it, a table sweep on this machine che
 it once when it's down, and prints a BUS row; it's never run with -Json, -Out json or in GitHub Actions.
 It also skips board-tasks.ps1 -Apply (#1205), which marks Synapse board tasks done when their PR merged.
 
+.PARAMETER Notify
+Send the FINDINGS-STALE messages (#2591) in any mode or seat. The lead's live table sweep (DEV_SYNC_SEAT lead, as start-fleet sets it) sends them anyway (not with
+-Json, -Report, -NoAlerts, -NoBus, -Out json, PR_SWEEP_GH or in CI), so the lead's plain `pr-sweep.ps1` does: over
+30 minutes one direct nudge to the PR's owner seat (dev<n>, docs, qa or spec only), over 90 one alert for the lead
+in the alerts channel, each once per PR head, as mailbot.lead through bus-client.ps1's Invoke-Bus (5 s, no retry).
+The bus doesn't echo a post to its sender, so the lead reads the alert from history (dev_msg_history) at its next
+wake-up, besides the row. The ledger is pr-sweep-findings.json next to pr-sweep-flaky.json (-FindingsLedgerFile for
+the tests); a send that failed before it went out is not recorded, so the next sweep tries it again, and after a
+bus failure the rest of that sweep's sends wait. Never in GitHub Actions.
+
+.PARAMETER NoNotify
+Send no FINDINGS-STALE message, even on a live table sweep or with -Notify; the ledger is not read or written.
+
 .PARAMETER NoDisk
 Don't run disk-watch.ps1 (#1067). Without it, a table sweep on this machine checks the free space on the
 .worktrees drive: under 50 GB a DISK LOW row (a flag), under 30 GB it also starts disk-sweep -Apply through
@@ -229,16 +244,24 @@ param(
     [double] $WeeklyBudget = 0,
     [string] $UsageScript = '',
     # For the tests: the FLAKY step's cache file (#1951); a table sweep otherwise keeps it in .worktrees.
-    [string] $FlakyStateFile
+    [string] $FlakyStateFile,
+    # FINDINGS-STALE messages (#2591): sent by the lead's live table sweep (see .PARAMETER Notify); -Notify sends in any
+    # other mode too (the tests), -NoNotify never.
+    [switch] $Notify,
+    [switch] $NoNotify,
+    # For the tests: the FINDINGS-STALE ledger; a sweep otherwise keeps it in .worktrees next to pr-sweep-flaky.json.
+    [string] $FindingsLedgerFile
 )
 $ErrorActionPreference = 'Stop'
 $gh = if ($env:PR_SWEEP_GH) { $env:PR_SWEEP_GH } else { 'gh' }
+. (Join-Path $PSScriptRoot 'gh-call.ps1')   # Enter-GhUtf8: gh's output is UTF-8 (#2603)
 
 function Invoke-Gh([string[]] $Arguments) {
     # Windows PowerShell turns a native program's stderr into errors; read only stdout and the exit code.
     $ErrorActionPreference = 'Continue'
-    $out = & $gh @Arguments 2>$null
-    if ($LASTEXITCODE -ne 0) { return $null }
+    $savedEnc = Enter-GhUtf8
+    try { $out = & $gh @Arguments 2>$null; $code = $LASTEXITCODE } finally { Exit-GhUtf8 $savedEnc }
+    if ($code -ne 0) { return $null }
     return ($out -join "`n")
 }
 
@@ -485,7 +508,7 @@ $UnqueuedMinutes = 10
 # review's, #2129). Each is asked only for a PR it decides: ready, green and not cleared
 # (review's), or cleared without a QA pass (QA's), so a draft, red, queued or cleared PR costs no call.
 function Get-SweepRows($Data, [datetime] $At, [scriptblock] $ClearedOf, [scriptblock] $QaOf = $null,
-        [scriptblock] $FindingsOf = $null, [scriptblock] $QaFindingsOf = $null, [scriptblock] $HeadRunsOf = $null) {
+        [scriptblock] $FindingsOf = $null, [scriptblock] $QaFindingsOf = $null, [scriptblock] $HeadRunsOf = $null, [scriptblock] $CiWorkflowOf = $null) {
     $rows = @()
     foreach ($pr in $Data.data.repository.pullRequests.nodes) {
         $labels = @($pr.labels.nodes | ForEach-Object { $_.name })
@@ -500,10 +523,21 @@ function Get-SweepRows($Data, [datetime] $At, [scriptblock] $ClearedOf, [scriptb
         if ($commit -and $commit.statusCheckRollup) {
             $checks = @($commit.statusCheckRollup.contexts.nodes | Where-Object { $_.name })
         }
+        # A rollup ci-ok counts only from ci.yml ($CiWorkflowOf, #2531), as in merge.ps1: others are dropped, and a failed
+        # lookup drops them all and skips the head-runs read, so the PR reads as not green, never as green.
+        $ciLookupFailed = $false
+        if ($CiWorkflowOf) {
+            $rollupCi = @($checks | Where-Object { $_.name -eq 'ci-ok' })
+            if ($rollupCi.Count -gt 0) {
+                $fromCi = & $CiWorkflowOf $rollupCi
+                if ($null -eq $fromCi) { $ciLookupFailed = $true }
+                $checks = @(@($checks | Where-Object { $_.name -ne 'ci-ok' }) + $(if ($null -ne $fromCi) { @($fromCi) } else { @() }))
+            }
+        }
         # A dispatched run (workflow_dispatch, #2441) is not in the rollup. Only for a ready PR whose rollup has no ci-ok at
         # all are the head's own check runs read ($HeadRunsOf), exactly when merge.ps1 reads them: a rollup ci-ok decides
         # alone, so both agree. A failed read leaves the rollup's view.
-        if ($HeadRunsOf -and -not $pr.isDraft -and $pr.headRefOid -and -not ($checks | Where-Object { $_.name -eq 'ci-ok' })) {
+        if ($HeadRunsOf -and -not $ciLookupFailed -and -not $pr.isDraft -and $pr.headRefOid -and -not ($checks | Where-Object { $_.name -eq 'ci-ok' })) {
             $headRuns = & $HeadRunsOf "$($pr.headRefOid)"
             if ($null -ne $headRuns) { $checks = @(Merge-CiRuns $checks @($headRuns)) }
         }
@@ -1233,6 +1267,7 @@ function Get-MigrationClashes($Data) {
 . (Join-Path $PSScriptRoot 'queued-rules.ps1')   # Resolve-PrFiles (#2436)
 . (Join-Path $PSScriptRoot 'board-route.ps1')
 . (Join-Path $PSScriptRoot 'sweep-flaky.ps1')
+. (Join-Path $PSScriptRoot 'bus-client.ps1')     # Invoke-Bus, for -Notify's FINDINGS-STALE messages (#2591)
 . (Join-Path $PSScriptRoot 'sweep-alerts.ps1')   # NIGHTLY-FAILED, FLAKY-UNSPECCED, FINDINGS-STALE, TUNNEL-DOWN (#2012), QUEUE BLOCKED (#2128), STAGE-WAIT (#2129), SEAT-BLOCKED and MAIN PUSH FAILED (#1464)
 
 if ($env:PR_SWEEP_LIB) { return }
@@ -1334,7 +1369,10 @@ $qaFindingsOf = if ($Json) {
 # A dispatched run's ci-ok (#2441): a fixture has none; a live sweep asks once per head.
 $headRunsCache = @{}
 $headRunsOf = if ($Json) { { param($sha) @() } } else { { param($sha) if (-not $headRunsCache.ContainsKey($sha)) { $headRunsCache[$sha] = Read-HeadCiRuns $Repo $sha 'ci-ok' }; $headRunsCache[$sha] }.GetNewClosure() }
-$rows = Get-SweepRows $data $Now.ToUniversalTime() $clearedOf $qaOf $findingsOf $qaFindingsOf $headRunsOf
+# The rollup's ci-ok must be ci.yml's (#2531): a fixture has no runs to look up; a live sweep asks once per run id.
+$runPathCache = @{}
+$ciWorkflowOf = if ($Json) { $null } else { { param($runs) Select-CiWorkflowRuns $Repo $runs $runPathCache }.GetNewClosure() }
+$rows = Get-SweepRows $data $Now.ToUniversalTime() $clearedOf $qaOf $findingsOf $qaFindingsOf $headRunsOf $ciWorkflowOf
 $flagged = @($rows | Where-Object { $_.Flags })
 $stateOf = if ($Json) {
     { param($n) $v = $data.issueStates."$n"; if ($v) { "$v" } else { $null } }
@@ -1517,14 +1555,23 @@ if ($alertIn -or (-not $NoAlerts -and -not $Report -and -not $Json -and -not $en
     $alerts += @(Get-SeatBlockedRows $blockedTasks $blockedLogs $alertNow)
     $alerts += @(Get-MainPushRows $mainRuns $mainJobs)
 }
-$alerts += @(Get-FindingsStaleRows $data $alertNow $NotNow)
-# QUEUE BLOCKED (#2128) and STAGE-WAIT (#2129), from data already read: no further call per PR (rule 128).
 # The owner is the PR's seat as the seat tables read it: the board Seat, or the Owner line (alone with -NoBoard).
 $alertPrSeat = if ($signals -and $signals.PrSeat) { $signals.PrSeat } else {
     $ps = @{}
     foreach ($pr in @($data.data.repository.pullRequests.nodes)) { if ($pr) { $s = Get-PrSeat $pr @{} $fleetLogin; if ($s) { $ps[[int]$pr.number] = $s } } }
     $ps
 }
+# FINDINGS-STALE, and on the lead's live table sweep (or with -Notify) its nudge and lead alert, once per PR head (#2591).
+$findingsNotify = Test-FindingsNotify -Notify:$Notify -NoNotify:$NoNotify -NoAlerts:$NoAlerts -Report:$Report -Json ([bool]$Json) `
+    -NoBus:$NoBus -FakeGh ([bool]$env:PR_SWEEP_GH) -Out $Out -Ci ([bool]$env:GITHUB_ACTIONS) -Seat "$env:DEV_SYNC_SEAT"
+$findingsLedger = if (-not $findingsNotify) { '' } elseif ($FindingsLedgerFile) { $FindingsLedgerFile } else {
+    $sf = Get-SeatStateFile (Get-GitCommonDir)
+    if ($sf) { Join-Path (Split-Path $sf -Parent) 'pr-sweep-findings.json' } else { '' }
+}
+$findingsStep = Invoke-FindingsStaleStep $data $alertNow $NotNow $alertPrSeat $findingsNotify $findingsLedger
+$alerts += @($findingsStep.Rows)
+$findingsLines = @($findingsStep.Lines)
+# QUEUE BLOCKED (#2128) and STAGE-WAIT (#2129), from data already read: no further call per PR (rule 128).
 $alerts += @(Get-QueueBlockedRows $data $rows $alertNow $alertPrSeat $fleetLogin $NotNow)
 $alerts += @(Get-StageWaitRows $data $rows $alertNow $alertPrSeat $alerts $NotNow)
 
@@ -1532,6 +1579,7 @@ $alerts += @(Get-StageWaitRows $data $rows $alertNow $alertPrSeat $alerts $NotNo
 # flakyJobs, flakyLogs and flakyIssues and makes no call; a table sweep on this machine reads
 # them live (one listing, cached 10 minutes in .worktrees\pr-sweep-flaky.json). Skipped under 500 API calls left.
 $flaky = @()
+$flakyRepeat = @()
 $flakyNotes = @()
 $flakyFixture = [bool]($Json -and $data.PSObject.Properties['flakyRuns'])
 $flakyLive = (-not $NoAlerts -and -not $Report -and -not $Json -and -not $env:PR_SWEEP_GH -and $Out -eq 'table' -and -not $env:GITHUB_ACTIONS)
@@ -1552,6 +1600,9 @@ if ($flakyFixture -or $flakyLive) {
             $flakyState = Read-FlakyState $flakyFile
             $flakyNow = $Now.ToUniversalTime()
             $flakyRes = Get-FlakeTestRows $flakyIo $flakyState $flakyNow
+            $flakyRepeatRes = $null
+            try { $flakyRepeatRes = Get-FlakyRepeatRows $flakyIo $flakyState $flakyNow @($flakyRes.Rows) } catch { $flakyNotes += "flaky repeat: the check failed ($($_.Exception.Message))." }
+            if ($flakyRepeatRes) { $flakyRepeat = @($flakyRepeatRes.Rows); $flakyNotes += @($flakyRepeatRes.Notes) }
             Optimize-FlakyState $flakyState $flakyNow
             Save-FlakyState $flakyFile $flakyState
             $flaky = @($flakyRes.Rows)
@@ -1560,6 +1611,7 @@ if ($flakyFixture -or $flakyLive) {
     } catch { Write-Warning "pr-sweep: flaky check failed: $($_.Exception.Message)"; $flakyNotes += 'flaky: the check failed, see the warning.' }
 }
 $flakyFlagged = @($flaky | Where-Object { $_.flagged })
+$flakyRepeatFlagged = @($flakyRepeat | Where-Object { $_.flagged })
 
 # The Synapse bus (#883) and the disk (#1067) are checked by the table sweep and by -Report (#1525), through these.
 $busDown = $false
@@ -1681,7 +1733,8 @@ if ($Report) {
             # Read directly, not through Invoke-Gh: one number that resolves to nothing (a deleted or moved issue)
             # makes GraphQL answer with errors and a non-zero exit, yet the other numbers' data is still there.
             $ErrorActionPreference = 'Continue'
-            $stateRaw = (& $gh api graphql -f "query=query(`$o: String!, `$n: String!) { repository(owner: `$o, name: `$n) { $fields } }" -f "o=$owner" -f "n=$name" 2>$null) -join "`n"
+            $savedEnc = Enter-GhUtf8
+            try { $stateRaw = (& $gh api graphql -f "query=query(`$o: String!, `$n: String!) { repository(owner: `$o, name: `$n) { $fields } }" -f "o=$owner" -f "n=$name" 2>$null) -join "`n" } finally { Exit-GhUtf8 $savedEnc }
             $ErrorActionPreference = 'Stop'
             $repoNode = $null
             if ($stateRaw) { try { $repoNode = ($stateRaw | ConvertFrom-Json).data.repository } catch { $repoNode = $null } }
@@ -1794,6 +1847,7 @@ if ($Out -eq 'json') {
         migrationClashes = @($clashes)
         alerts = @($alerts)
         flaky = @($flaky | ForEach-Object { $_ | Select-Object test, job, step, pr, runId, attempt, event, headSha, issue, issueState })
+        flakyRepeat = @($flakyRepeat | ForEach-Object { $_ | Select-Object test, hits, detail, issue, issueState, flagged })
         flakyNotes = @($flakyNotes)
     } | ConvertTo-Json -Depth 8 | Write-Output
     exit 0
@@ -1807,7 +1861,12 @@ if ($flaky.Count -gt 0) {
     Write-Output 'FLAKY (#1951; a test failed and passed on a re-run of the same code; file a Flaky: issue for UNFILED):'
     $flaky | ForEach-Object { Write-Output $_.text }
 }
+if ($flakyRepeat.Count -gt 0) {
+    Write-Output 'FLAKY REPEAT (#2553; a test that failed in 2 or more PRs, or main, in 7 days; file a Flaky: issue for UNFILED):'
+    $flakyRepeat | ForEach-Object { Write-Output $_.text }
+}
 foreach ($n in $flakyNotes) { Write-Output "pr-sweep: $n" }
+foreach ($n in $findingsLines) { Write-Output "pr-sweep: $n" }
 if ($alerts.Count -gt 0) {
     Write-Output 'ALERTS (#2012; each row says what to do):'
     $alerts | Format-Table -AutoSize -Wrap Flag, Ref, Detail | Out-String -Width 240 | Write-Output
@@ -1934,6 +1993,6 @@ if (-not $NoBoardSync -and -not $Json -and -not $Report -and $Out -eq 'table' -a
     if ($kickCode -eq 1) { $kickFlag = $true }
     elseif ($kickCode -ne 0) { Write-Output "SCHEDULE-KICK WARNING: schedule-kick.ps1 exited $kickCode; nothing more dispatched this sweep; run schedule-kick.ps1 by hand to see why."; $kickFlag = $true }
 }
-Write-Output "pr-sweep: $($rows.Count) open, $($flagged.Count) flagged; $($issues.Count) issue(s) flagged; $($offline.Count) seat(s) offline; $($staleTasks.Count) stale seat task(s); $($seatRows.Count) idle seat(s); $($decisions.Count) decision(s), $($stale.Count) stale; $($gaps.Count) board gap(s); $($clashes.Count) migration clash(es); $($alerts.Count) alert(s); $($flakyFlagged.Count) flaky test(s) to file$(if ($kickFlag) { '; a schedule needs a look' })$(if ($memoryLow) { '; memory is low' })$(if ($heavyStuck) { '; the heavy slot is stuck' })$(if ($heavyError) { '; the heavy check failed' })$(if ($stalled.Count -gt 0) { "; $($stalled.Count) stalled wait(s)" })$(if ($stalledError) { '; the stalled-wait check failed' })."
-if ($flagged.Count -gt 0 -or @($issues | Where-Object { $_.Flag -ne 'READY-HELD-SEV' }).Count -gt 0 -or $stale.Count -gt 0 -or $busDown -or $diskLow -or $heavyStuck -or $heavyError -or $stalled.Count -gt 0 -or $stalledError -or $offline.Count -gt 0 -or $clashes.Count -gt 0 -or $alerts.Count -gt 0 -or $flakyFlagged.Count -gt 0 -or $kickFlag) { exit 1 }
+Write-Output "pr-sweep: $($rows.Count) open, $($flagged.Count) flagged; $($issues.Count) issue(s) flagged; $($offline.Count) seat(s) offline; $($staleTasks.Count) stale seat task(s); $($seatRows.Count) idle seat(s); $($decisions.Count) decision(s), $($stale.Count) stale; $($gaps.Count) board gap(s); $($clashes.Count) migration clash(es); $($alerts.Count) alert(s); $($flakyFlagged.Count) flaky test(s) to file; $($flakyRepeatFlagged.Count) repeat flake(s) to file$(if ($kickFlag) { '; a schedule needs a look' })$(if ($memoryLow) { '; memory is low' })$(if ($heavyStuck) { '; the heavy slot is stuck' })$(if ($heavyError) { '; the heavy check failed' })$(if ($stalled.Count -gt 0) { "; $($stalled.Count) stalled wait(s)" })$(if ($stalledError) { '; the stalled-wait check failed' })."
+if ($flagged.Count -gt 0 -or @($issues | Where-Object { $_.Flag -ne 'READY-HELD-SEV' }).Count -gt 0 -or $stale.Count -gt 0 -or $busDown -or $diskLow -or $heavyStuck -or $heavyError -or $stalled.Count -gt 0 -or $stalledError -or $offline.Count -gt 0 -or $clashes.Count -gt 0 -or $alerts.Count -gt 0 -or $flakyFlagged.Count -gt 0 -or $flakyRepeatFlagged.Count -gt 0 -or $kickFlag) { exit 1 }
 exit 0

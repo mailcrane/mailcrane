@@ -11,7 +11,9 @@ attacker's bytes hold no key); a wrong proof, a missing bus-secret, a non-loopba
 answer, a negative or huge Content-Length, HTTP/1.0, Connection: close, a proof over the cap, a stall, a key with
 CR/LF: each fails closed with no key sent and none in the message. Also: a proof split across reads with header
 names in lower case, a keyed answer that is not JSON, an HTTP error, a keyed answer over the cap, the nonce fresh
-on every call, and Invoke-Bus's GET/POST/PATCH results. The key is the test's own fake literal.
+on every call, and Invoke-Bus's GET/POST/PATCH results. A timeout is 'bus slow (...)', a refusal is not; with
+-Retry a GET that timed out or lost its connection is tried once more and a POST or PATCH never is (#2591). The key
+is the test's own fake literal.
 
 .EXAMPLE
 scripts/fleet/bus-client.test.ps1
@@ -97,6 +99,8 @@ $serverScript = {
                             'closehdr'   { Reply $st (Proof-Json $nonce $false) "Connection: close`r`n" }
                             'notjson'    { Reply $st 'not json at all' }
                             'stall'      { Start-Sleep -Seconds 6 }
+                            'slowproof'  { Start-Sleep -Milliseconds 1000 }
+                            'stallonce'  { $State.hits++; if ($State.hits -eq 1) { Start-Sleep -Milliseconds 1200 } else { Reply $st (Proof-Json $nonce $false) } }
                             'split'      {
                                 $j = Proof-Json $nonce $false; $b = [Text.Encoding]::UTF8.GetBytes($j)
                                 $all = [Text.Encoding]::ASCII.GetBytes("HTTP/1.1 200 OK`r`ncontent-type: application/json`r`ncontent-length: $($b.Length)`r`n`r`n") + $b
@@ -121,12 +125,14 @@ $serverScript = {
                             }
                             default      { Reply $st (Proof-Json $nonce $false) }
                         }
-                        if ($Mode -in 'nolength', 'stall') { break }
+                        if ($Mode -in 'nolength', 'stall', 'slowproof') { break }
+                        if ($Mode -eq 'stallonce' -and $State.hits -eq 1) { break }
                     } else {
                         $keyed = $rq.Head -match '(?im)^x-dev-key:'
                         $State.keyed.Add("$id") | Out-Null
                         switch ($Mode) {
                             'stallkeyed'   { Start-Sleep -Seconds 6 }
+                            'stallkeyedonce' { if ($State.keyed.Count -eq 1) { Start-Sleep -Milliseconds 1200; break } else { Reply $st ('{"ok":true,"line":' + (ConvertTo-Json $line) + '}') } }
                             'closekeyed'   { $cl.Close() }
                             'notjsonkeyed' { Reply $st 'plain text' }
                             'bigkeyed'     { Reply $st ('{"x":"' + ('a' * 3000) + '"}') }
@@ -144,7 +150,7 @@ $modeOf = @{ notjsonkeyed = 'ok'; bigkeyed = 'ok'; http500 = 'ok' }
 
 # Runs $Call against a fake bus in $Mode. Returns the result, the error message, and the fake's logs.
 function Invoke-Case([string] $Mode, [scriptblock] $Call, [int] $Port = (Get-FreePort), [string] $Bind = '127.0.0.1') {
-    $state = [hashtable]::Synchronized(@{ stop = $false
+    $state = [hashtable]::Synchronized(@{ stop = $false; hits = 0
         log = [Collections.ArrayList]::Synchronized((New-Object Collections.ArrayList))
         attacker = [Collections.ArrayList]::Synchronized((New-Object Collections.ArrayList))
         nonces = [Collections.ArrayList]::Synchronized((New-Object Collections.ArrayList))
@@ -157,7 +163,7 @@ function Invoke-Case([string] $Mode, [scriptblock] $Call, [int] $Port = (Get-Fre
     }
     # The probe above is itself a connection: let the fake finish with it and clear its log.
     Start-Sleep -Milliseconds 150
-    $state.log.Clear(); $state.nonces.Clear(); $state.keyed.Clear()
+    $state.log.Clear(); $state.nonces.Clear(); $state.keyed.Clear(); $state.hits = 0
     $r = $null; $err = ''
     try { $r = & $Call $Port } catch { $err = "$($_.Exception.Message)" }
     Start-Sleep -Milliseconds 200
@@ -166,9 +172,11 @@ function Invoke-Case([string] $Mode, [scriptblock] $Call, [int] $Port = (Get-Fre
     $ps.Dispose()
     return @{ Result = $r; Error = $err; State = $state; Log = @($state.log); Attacker = @($state.attacker) }
 }
-function Call-Keyed($Port, [string] $Method = 'GET', [string] $Path = 'tasks', $Body = $null, [int] $TimeoutMs = 5000, [int] $MaxBytes = 4194304, [string] $Key = $fakeKey) {
-    return Invoke-BusKeyed $dir '127.0.0.1' $Port $Key $Method $Path $Body 'mailcrane' $TimeoutMs $MaxBytes
+function Call-Keyed($Port, [string] $Method = 'GET', [string] $Path = 'tasks', $Body = $null, [int] $TimeoutMs = 5000, [int] $MaxBytes = 4194304, [string] $Key = $fakeKey, [switch] $Retry) {
+    return Invoke-BusKeyed $dir '127.0.0.1' $Port $Key $Method $Path $Body 'mailcrane' $TimeoutMs $MaxBytes -Retry:$Retry
 }
+# Runs $Call and records its elapsed milliseconds in $script:caseMs.
+function Timed([scriptblock] $Call) { $sw = [Diagnostics.Stopwatch]::StartNew(); try { & $Call } finally { $script:caseMs = [int]$sw.Elapsed.TotalMilliseconds } }
 function Has-Key($Text) { return ("$Text").Contains($fakeKey) }
 function Keyed-Reqs($c) { return @($c.Log | Where-Object { $_ -match '(?im)x-dev-key:' }) }
 
@@ -215,7 +223,7 @@ try {
     }
     # A stall: the answer never comes, the call ends at its limit (shortened here from 5 s), no key sent.
     $c = Invoke-Case 'stall' { param($p) $sw = [Diagnostics.Stopwatch]::StartNew(); try { Call-Keyed $p 'GET' 'tasks' -TimeoutMs 700 } finally { $script:stallMs = [int]$sw.Elapsed.TotalMilliseconds } }
-    Check ($c.Error -match '^bus proof failed' -and $script:stallMs -lt 3000 -and @($c.Log | Where-Object { Has-Key $_ }).Count -eq 0) "a stalled bus times out with no key sent (got '$($c.Error)', $($script:stallMs) ms)"
+    Check ($c.Error -eq 'bus slow (proof: timed out)' -and $script:stallMs -lt 3000 -and @($c.Log | Where-Object { Has-Key $_ }).Count -eq 0) "a stalled bus times out as 'bus slow' with no key sent (got '$($c.Error)', $($script:stallMs) ms)"
 
     # 5. A proof split over many reads, with lower-case header names, still verifies.
     $c = Invoke-Case 'split' { param($p) Call-Keyed $p 'GET' 'tasks' }
@@ -231,7 +239,7 @@ try {
 
     # 6b. After the key request is written, a stall or a close is the call's failure, never a proof failure.
     $c = Invoke-Case 'stallkeyed' { param($p) Call-Keyed $p 'GET' 'tasks' $null 700 }
-    Check ($c.Error -match '^bus call failed' -and $c.Error -notmatch 'proof' -and -not (Has-Key $c.Error)) "a bus that takes the call and stalls is 'bus call failed' (got '$($c.Error)')"
+    Check ($c.Error -eq 'bus slow (call: timed out)' -and -not (Has-Key $c.Error)) "a bus that takes the call and stalls is 'bus slow (call: ...)' (got '$($c.Error)')"
     Check ((Keyed-Reqs $c).Count -eq 1) 'that stalled call did put the key on the wire once, to the proven connection'
     $c = Invoke-Case 'closekeyed' { param($p) Call-Keyed $p }
     Check ($c.Error -match '^bus call failed' -and $c.Error -notmatch 'proof' -and -not (Has-Key $c.Error)) "a close after the key request is 'bus call failed' (got '$($c.Error)')"
@@ -250,6 +258,9 @@ try {
         Check ($c.Error -eq '' -and $c.Result.ok -eq $true) "::1 reaches a bus on ::1 (got '$($c.Error)')"
         $c = Invoke-Case 'honest' { param($p) Invoke-BusKeyed $dir '127.0.0.1' $p $fakeKey 'GET' 'tasks' } (Get-FreePort) '::1'
         Check ($c.Error -match '^bus proof failed' -and $c.Log.Count -eq 0) '127.0.0.1 does not reach a bus that listens on ::1 only'
+        # #2591: a bus on ::1 that is slow, with 127.0.0.1 refused, is 'bus slow' (the refusal does not hide it) and is retried.
+        $c = Invoke-Case 'slowproof' { param($p) Invoke-BusKeyed $dir 'localhost' $p $fakeKey 'GET' 'tasks' $null 'mailcrane' 700 -Retry } (Get-FreePort) '::1'
+        Check ($c.Error -eq 'bus slow (proof: timed out)' -and $c.State.nonces.Count -eq 2) "localhost: a slow ::1 beats 127.0.0.1's refusal, and is retried (got '$($c.Error)', $($c.State.nonces.Count) proofs)"
     } else { Write-Host 'note: no IPv6 loopback here, the ::1 cases are skipped' }
     # 7. Refused before connecting: no secret, a bad secret, a non-loopback host, a key with CR/LF or a space.
     $c = Invoke-Case 'honest' { param($p) Call-Keyed $p 'GET' 'tasks' $null 5000 4194304 "$fakeKey`r`nX-Evil: 1" }
@@ -272,7 +283,34 @@ try {
     # Nothing listening: a refusal to connect is a failed proof, with no key in it.
     $dead = Get-FreePort
     try { Invoke-BusKeyed $dir '127.0.0.1' $dead $fakeKey 'GET' 'tasks' | Out-Null; $err = '' } catch { $err = "$($_.Exception.Message)" }
-    Check ($err -match '^bus proof failed' -and -not (Has-Key $err)) "no listener: bus proof failed (got '$err')"
+    Check ($err -match '^bus proof failed' -and $err -notmatch 'slow' -and -not (Has-Key $err)) "no listener: bus proof failed, not bus slow (got '$err')"
+
+    # 7b. Retry (#2591): a GET that timed out or lost its connection gets one more try, from the proof, on a fresh
+    #     connection with a fresh clock; a POST or PATCH never does, nor a refusal or a failed proof.
+    $c = Invoke-Case 'stallonce' { param($p) Call-Keyed $p 'GET' 'tasks' $null 1000 -Retry }
+    Check ($c.Error -eq '' -and $c.Result.ok -eq $true -and $c.State.nonces.Count -eq 2 -and (Keyed-Reqs $c).Count -eq 1) "a GET whose proof timed out once succeeds on the retry, one result (got '$($c.Error)', $($c.State.nonces.Count) proofs, $((Keyed-Reqs $c).Count) keyed)"
+    $c = Invoke-Case 'stallkeyedonce' { param($p) Call-Keyed $p 'GET' 'tasks' $null 1000 -Retry }
+    Check ($c.Error -eq '' -and $c.Result.ok -eq $true -and $c.State.nonces.Count -eq 2 -and (Keyed-Reqs $c).Count -eq 2) "a GET whose answer timed out once succeeds on the retry with a fresh proof (got '$($c.Error)', $($c.State.nonces.Count) proofs, $((Keyed-Reqs $c).Count) keyed)"
+    $c = Invoke-Case 'stallkeyedonce' { param($p) Call-Keyed $p 'GET' 'tasks' $null 1000 }
+    Check ($c.Error -eq 'bus slow (call: timed out)' -and (Keyed-Reqs $c).Count -eq 1) "without -Retry a GET is not retried (got '$($c.Error)', $((Keyed-Reqs $c).Count) keyed)"
+    foreach ($m in 'POST', 'PATCH') {
+        $c = Invoke-Case 'stallkeyedonce' { param($p) Call-Keyed $p $m 'tasks' '{"a":1}' 1000 -Retry }
+        Check ($c.Error -eq 'bus slow (call: timed out)' -and (Keyed-Reqs $c).Count -eq 1 -and $c.State.nonces.Count -eq 1) "a $m that timed out is never retried, even with -Retry (got '$($c.Error)', $((Keyed-Reqs $c).Count) keyed)"
+        $c = Invoke-Case 'closekeyed' { param($p) Call-Keyed $p $m 'tasks' '{"a":1}' 1000 -Retry }
+        Check ($c.Error -match '^bus call failed \(the connection was closed\)' -and (Keyed-Reqs $c).Count -eq 1) "a $m whose connection closed is never retried (got '$($c.Error)', $((Keyed-Reqs $c).Count) keyed)"
+    }
+    $c = Invoke-Case 'closekeyed' { param($p) Call-Keyed $p 'GET' 'tasks' $null 1000 -Retry }
+    Check ($c.Error -match '^bus call failed \(the connection was closed\)' -and (Keyed-Reqs $c).Count -eq 2) "a GET whose connection closed is tried once more, and only once (got '$($c.Error)', $((Keyed-Reqs $c).Count) keyed)"
+    $c = Invoke-Case 'slowproof' { param($p) Timed { Call-Keyed $p 'GET' 'tasks' $null 700 -Retry } }
+    Check ($c.Error -eq 'bus slow (proof: timed out)' -and $c.State.nonces.Count -eq 2 -and $script:caseMs -lt (2 * 700 + 1000) -and (Keyed-Reqs $c).Count -eq 0) "a bus that never answers ends within two limits as 'bus slow', no key sent (got '$($c.Error)', $($c.State.nonces.Count) proofs, $($script:caseMs) ms)"
+    # -TotalMs bounds the whole call: the retry gets only what is left of it.
+    $c = Invoke-Case 'slowproof' { param($p) Timed { Invoke-BusKeyed $dir '127.0.0.1' $p $fakeKey 'GET' 'tasks' $null 'mailcrane' 700 -Retry -TotalMs 900 | Out-Null } }
+    Check ($c.Error -eq 'bus slow (proof: timed out)' -and $script:caseMs -lt (900 + 700)) "-TotalMs 900 ends the call near 900 ms, not two limits (got '$($c.Error)', $($script:caseMs) ms)"
+    $c = Invoke-Case 'badproof' { param($p) Call-Keyed $p 'GET' 'tasks' $null 1000 -Retry }
+    Check ($c.Error -match '^bus proof failed \(the answer did not verify\)' -and $c.State.nonces.Count -eq 1) "a failed proof is not retried and is not 'bus slow' (got '$($c.Error)', $($c.State.nonces.Count) proofs)"
+    try { Invoke-BusKeyed $dir '127.0.0.1' (Get-FreePort) $fakeKey 'GET' 'tasks' $null 'mailcrane' 5000 -Retry | Out-Null; $err = '' } catch { $err = "$($_.Exception.Message)" }
+    Check ($err -match '^bus proof failed' -and $err -notmatch 'slow') "a refused connection is not 'bus slow', even with -Retry (got '$err')"
+    Check ((Test-BusRetryable 'bus proof failed (the connection was refused)') -eq $false -and (Test-BusRetryable 'bus answered HTTP 500') -eq $false -and (Test-BusRetryable 'bus slow (call: timed out)') -eq $true) 'only a timeout or a lost connection is retryable'
 
     # 8. The nonce is fresh on every call.
     $c = Invoke-Case 'honest' { param($p) Call-Keyed $p; Call-Keyed $p; Call-Keyed $p }
@@ -290,6 +328,17 @@ try {
         Check ($c.Error -eq '' -and $c.Result[0].line -eq 'GET /api/tasks HTTP/1.1' -and $c.Result[1].body -eq '{"title":"t"}' -and $c.Result[2].line -eq 'PATCH /api/tasks/x HTTP/1.1') "Invoke-Bus returns parsed objects for GET, POST and PATCH (got '$($c.Error)')"
         $c = Invoke-Case 'drop' { param($p) Invoke-Bus 'GET' 'tasks' } (Get-FreePort)
         Check ($c.Error -match '^bus (proof|call) failed' -and -not (Has-Key $c.Error)) 'Invoke-Bus against a bus that drops after the proof fails closed'
+        # Invoke-Bus passes its limit and -Retry through: a GET retried once; a POST and a PATCH never, with -Retry or not.
+        [IO.File]::WriteAllText((Join-Path $dir 'synapse.config.json'), "{ `"server`": { `"host`": `"127.0.0.1`", `"port`": $port } }", (New-Object Text.UTF8Encoding($false)))
+        $c = Invoke-Case 'stallkeyedonce' { param($p) Invoke-Bus 'GET' 'tasks' -TimeoutMs 1000 -Retry } $port
+        Check ($c.Error -eq '' -and (Keyed-Reqs $c).Count -eq 2) "Invoke-Bus -Retry retries a slow GET once (got '$($c.Error)', $((Keyed-Reqs $c).Count) keyed)"
+        $c = Invoke-Case 'stallkeyedonce' { param($p) Invoke-Bus 'POST' 'message/direct' @{ to = 'x' } -TimeoutMs 1000 -Retry } $port
+        Check ($c.Error -eq 'bus slow (call: timed out)' -and (Keyed-Reqs $c).Count -eq 1) "Invoke-Bus never retries a POST (got '$($c.Error)', $((Keyed-Reqs $c).Count) keyed)"
+        $c = Invoke-Case 'stallkeyedonce' { param($p) Invoke-Bus 'PATCH' 'tasks/x' @{ status = 'done' } -TimeoutMs 1000 -Retry } $port
+        Check ($c.Error -eq 'bus slow (call: timed out)' -and (Keyed-Reqs $c).Count -eq 1) "Invoke-Bus never retries a PATCH (got '$($c.Error)', $((Keyed-Reqs $c).Count) keyed)"
+        # A write keeps the old 5 s default (#2591 review): a stalled bus holds a PATCH 5 s, not the 20 s a GET gets.
+        $c = Invoke-Case 'stallkeyed' { param($p) Timed { Invoke-Bus 'PATCH' 'tasks/x' @{ status = 'done' } } } $port
+        Check ($c.Error -eq 'bus slow (call: timed out)' -and $script:caseMs -ge 4500 -and $script:caseMs -lt 5900) "Invoke-Bus gives a write 5 s by default (got '$($c.Error)', $($script:caseMs) ms)"
     } finally {
         if ($realHome) { $env:SYNAPSE_HOME = $realHome } else { Remove-Item Env:SYNAPSE_HOME -ErrorAction SilentlyContinue }
         if ($realKey) { $env:SYNAPSE_KEY_MAILCRANE = $realKey }

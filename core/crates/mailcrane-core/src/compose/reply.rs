@@ -306,12 +306,20 @@ fn draft_for(
 ) -> ComposeDraft {
     let (to, cc) = recipients(original, kind, own_email);
     // Without bidi controls, so an override in the original can't reverse
-    // the compose field or go out in the reply's Subject (#333).
-    let subject = mailcrane_mime::strip_bidi(original.subject.as_deref().unwrap_or(""));
+    // the compose field or go out in the reply's Subject (#333), and on one
+    // line with no control character (#2549).
+    let subject = mailcrane_mime::line_chars(original.subject.as_deref().unwrap_or(""));
     let subject = subject.trim();
-    // A plain part holding an HTML document is quoted as its visible text (#1246).
-    let readable = original.readable_text();
-    let text = readable.as_deref().unwrap_or("");
+    // A plain part holding an HTML document is quoted as its visible text
+    // (#1246), with no control character its entities spelled (#2539).
+    // Tabs and bidi marks stay: a table's columns and an RTL line's order
+    // are the original's. Bidi overrides and isolates go, as they go from
+    // the Subject (#2550 review).
+    let text = original
+        .readable_text()
+        .map(|t| mailcrane_mime::shown_chars(&t))
+        .unwrap_or_default();
+    let text = text.as_str();
     let (in_reply_to, references, subject, body_text) = match kind {
         ReplyKind::Reply | ReplyKind::ReplyAll => (
             original.message_id.clone(),
@@ -386,32 +394,53 @@ fn entries(list: &[Address], seen: &mut HashSet<String>, own: Option<&str>) -> V
         .collect()
 }
 
-/// `Name <email>`, quoting the name when it has characters that would be
-/// read as address syntax (RFC 5322 §3.2.3), so the entry parses back to
-/// the same address.
+/// `Name <email>` for another sender's address, quoting the name when it
+/// has characters that would be read as address syntax (RFC 5322 §3.2.3),
+/// so the entry parses back to the same address. The name goes through
+/// [`mailcrane_mime::line_chars`] (#2556): a line or paragraph separator
+/// would start a header line of its own in the forwarded block, and a bidi
+/// control would reorder it.
 pub(crate) fn format_entry(a: &Address) -> String {
+    entry(a, mailcrane_mime::line_chars)
+}
+
+/// [`format_entry`] for the user's own entries, a draft's recipients and an
+/// identity's: the name goes through [`mailcrane_mime::own_line_chars`] and
+/// then the rule for a name in an address (#1775,
+/// [`mailcrane_mime::strip_name_reordering`]). It stays one line and keeps
+/// RLM and ALM in a right-to-left name, but loses any embedding or isolate,
+/// as the identity's own From name does: one left open would reorder the
+/// `<email>` after it, and a server copy can come from any client.
+pub(crate) fn format_own_entry(a: &Address) -> String {
+    entry(a, |n| {
+        mailcrane_mime::strip_name_reordering(&mailcrane_mime::own_line_chars(n)).into_owned()
+    })
+}
+
+/// The address part shows each hidden character as U+FFFD
+/// ([`mailcrane_mime::address_chars`], #2563): it can't be cleaned, which
+/// would send to another mailbox, nor dropped, which would lose a recipient
+/// without a trace, so the entry parses back as a
+/// [`mailcrane_mime::AddressProblem::ControlCharacter`] problem chip the
+/// user can see, delete or retype, and is never sent.
+fn entry(a: &Address, line: fn(&str) -> String) -> String {
+    let email = mailcrane_mime::address_chars(&a.email);
     let name = a
         .name
         .as_deref()
-        .map(|n| {
-            n.chars()
-                .filter(|c| !c.is_control())
-                .collect::<String>()
-                .trim()
-                .to_owned()
-        })
+        .map(|n| line(n).trim().to_owned())
         .filter(|n| !n.is_empty());
     match name {
-        None => a.email.clone(),
+        None => email,
         Some(n)
             if n.chars()
                 .all(|c| c.is_alphanumeric() || " .-'_".contains(c)) =>
         {
-            format!("{n} <{}>", a.email)
+            format!("{n} <{email}>")
         }
         Some(n) => {
             let escaped = n.replace('\\', "\\\\").replace('"', "\\\"");
-            format!("\"{escaped}\" <{}>", a.email)
+            format!("\"{escaped}\" <{email}>")
         }
     }
 }
@@ -472,10 +501,12 @@ fn quoted(text: &str, quote_header: &str) -> String {
 /// An empty line for the cursor, the intro line, the original's headers,
 /// then its text.
 fn forwarded(original: &ParsedMessage, text: &str, intro: &str, stored_date: i64) -> String {
+    // The whole entry, address too: a quoted local part can hold a line
+    // separator as well (#2556).
     let list = |addrs: &[Address]| {
         addrs
             .iter()
-            .map(format_entry)
+            .map(|a| mailcrane_mime::line_chars(&format_entry(a)))
             .collect::<Vec<_>>()
             .join(", ")
     };
@@ -489,7 +520,8 @@ fn forwarded(original: &ParsedMessage, text: &str, intro: &str, stored_date: i64
     ));
     out.push_str(&format!(
         "Subject: {}\n",
-        mailcrane_mime::strip_bidi(original.subject.as_deref().unwrap_or(""))
+        // One line: a decoded line break can't add a header line (#2549).
+        mailcrane_mime::line_chars(original.subject.as_deref().unwrap_or(""))
     ));
     out.push_str(&format!("To: {}\n", list(&original.to)));
     if !original.cc.is_empty() {

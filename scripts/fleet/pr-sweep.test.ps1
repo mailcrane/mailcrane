@@ -1173,10 +1173,10 @@ Check ((($cIdle | Where-Object { $_.Seat -eq 'dev1' }).Evidence) -match 'last co
 $liveDir = Join-Path ([IO.Path]::GetTempPath()) "pr-sweep-findings-$PID"
 New-Item -ItemType Directory -Force $liveDir | Out-Null
 $sha = @{ draft = 'd' * 40; red = 'e' * 40; queued = 'f' * 40; cleared = 'c' * 40; found = 'a' * 40; plain = 'b' * 40; qafound = '9' * 40; waitqa = '8' * 40; failed = '7' * 40 }
-$green = @(@{ name = 'ci-ok'; status = 'COMPLETED'; conclusion = 'SUCCESS'; completedAt = '2026-11-28T19:00:00Z'; detailsUrl = 'https://github.com/o/n/actions/runs/1/job/2' })
+$green = @(@{ name = 'ci-ok'; status = 'COMPLETED'; conclusion = 'SUCCESS'; completedAt = '2026-11-28T19:00:00Z'; detailsUrl = 'https://github.com/mailcrane/mailcrane/actions/runs/1/job/2' })
 $livePrs = @(
     (New-Pr 1961 -Head $sha.draft -Draft $true),
-    (New-Pr 1962 -Head $sha.red -Checks @(@{ name = 'ci-ok'; status = 'COMPLETED'; conclusion = 'FAILURE'; detailsUrl = 'https://github.com/o/n/actions/runs/5/job/6' })),
+    (New-Pr 1962 -Head $sha.red -Checks @(@{ name = 'ci-ok'; status = 'COMPLETED'; conclusion = 'FAILURE'; detailsUrl = 'https://github.com/mailcrane/mailcrane/actions/runs/5/job/6' })),
     (New-Pr 1963 -Head $sha.queued -Queue @{ state = 'QUEUED'; position = 1 }),
     (New-Pr 1964 -Head $sha.cleared -Checks $green),
     (New-Pr 1965 -Head $sha.found -Checks $green),
@@ -1197,6 +1197,7 @@ Set-Content -LiteralPath (Join-Path $liveDir "fail-$($sha.failed)") -Value 'x'
 $fakeGh = Join-Path $liveDir 'gh.ps1'
 Set-Content -LiteralPath $fakeGh -Encoding utf8 -Value @'
 if ($args[0] -eq 'api' -and $args[1] -eq 'graphql') { Get-Content -Raw -LiteralPath (Join-Path $env:FAKE_DIR 'graphql.json'); exit 0 }
+if ($args[0] -eq 'api' -and "$($args[1])" -match '/actions/runs/\d+$') { '.github/workflows/ci.yml'; exit 0 }
 if ($args[0] -eq 'api' -and "$($args[1])" -match '/commits/([0-9a-f]{40})/statuses') {
     Add-Content -LiteralPath (Join-Path $env:FAKE_DIR 'status-calls.txt') -Value $Matches[1]
     if (Test-Path (Join-Path $env:FAKE_DIR "fail-$($Matches[1])")) { exit 1 }
@@ -1324,6 +1325,137 @@ Check ($trunc.Count -eq 1 -and $trunc[0].Detail -match '^unknown: a search hit i
 $pushedPr = New-ThreadPr '2026-12-12T09:00:00Z' @('2026-12-12T10:00:00Z')
 $pushedPr.commits.nodes[0].commit.checkSuites = @{ nodes = @(@{ workflowRun = @{ createdAt = '2026-12-12T10:50:00Z'; event = 'pull_request'; workflow = @{ name = 'CI' } } }) }
 Check (@(Get-FindingsStaleRows (Stale-Data $pushedPr) $aNow).Count -eq 0) 'FINDINGS-STALE: a head pushed after the thread (commit made before it) is not stale'
+
+# #2591: FINDINGS-STALE notifies. Over 30 min one nudge to the owner seat, over 90 one alert to the lead, each once
+# per PR head; nothing without -Notify; a failed send is not recorded. A stub Invoke-Bus records (to, content).
+$fsDir = Join-Path ([IO.Path]::GetTempPath()) "pr-sweep-findings-$PID"
+New-Item -ItemType Directory -Force $fsDir | Out-Null
+$fsLedger = Join-Path $fsDir 'pr-sweep-findings.json'
+$script:busSent = New-Object Collections.ArrayList
+$script:busFailTo = ''
+$script:busFailWith = 'bus proof failed (the connection was refused)'
+$origInvokeBus = ${function:Invoke-Bus}
+function Invoke-Bus([string] $Method, [string] $Path, $Body = $null) {
+    if ($Method -ne 'POST') { throw "unexpected bus call $Method $Path" }
+    if ($Path -eq 'message/direct') { $to = $Body.to; $from = $Body.from }
+    elseif ($Path -eq 'message' -and $Body.channel -eq 'alerts') { $to = '#alerts'; $from = $Body.sender }
+    else { throw "unexpected bus call $Method $Path" }
+    if ($script:busFailTo -and $to -eq $script:busFailTo) { throw $script:busFailWith }
+    [void]$script:busSent.Add(@{ To = $to; Content = $Body.content; From = $from })
+    return @{ ok = $true }
+}
+function New-FsPr([string] $Thread, [string] $Head = ('a' * 40)) {
+    $p = New-ThreadPr '2026-12-12T09:00:00Z' @($Thread)
+    if ($Head) { $p.headRefOid = $Head }
+    return $p
+}
+function Invoke-FsStep($Pr, [hashtable] $Seat = @{ 77 = 'dev1' }, [bool] $Notify = $true) {
+    $script:busSent.Clear()
+    return (Invoke-FindingsStaleStep (Stale-Data $Pr) $aNow @() $Seat $Notify $fsLedger)
+}
+function Sent-To([string] $To) { return @($script:busSent | Where-Object { $_.To -eq $To }).Count }
+try {
+    # 31 min: one nudge to the owner, no alert; recorded under the head.
+    $r = Invoke-FsStep (New-FsPr '2026-12-12T11:29:00Z')
+    Check ((Sent-To 'mailbot.dev1') -eq 1 -and (Sent-To '#alerts') -eq 0 -and $script:busSent.Count -eq 1) "31 min: 1 nudge, 0 alerts (got $($script:busSent.Count) sends)"
+    Check ($script:busSent[0].From -eq 'mailbot.lead' -and $script:busSent[0].Content -match '^FINDINGS-STALE #77 ' -and $script:busSent[0].Content -notmatch "[`r`n|@]") "the nudge names the PR on one line, no | or @ (got '$($script:busSent[0].Content)')"
+    Check (@($r.Rows).Count -eq 1 -and $r.Rows[0].Flag -eq 'FINDINGS-STALE' -and $r.Rows[0].Detail -notmatch 're-dispatch') 'the row is there at 31 min, without a re-dispatch'
+    $led = Get-Content -Raw $fsLedger | ConvertFrom-Json
+    Check ("$($led.schema)" -eq '1' -and @($led.sent.PSObject.Properties.Name) -contains "77|$('a' * 40)|nudge") 'the ledger records the nudge under the PR and head'
+    # A second sweep on the same head sends nothing more.
+    $null = Invoke-FsStep (New-FsPr '2026-12-12T11:29:00Z')
+    Check ($script:busSent.Count -eq 0) "a second sweep on the same head sends nothing (got $($script:busSent.Count))"
+    # Later, over 90 min on that head: only the alert, once.
+    $null = Invoke-FsStep (New-FsPr '2026-12-12T10:29:00Z')
+    Check ((Sent-To '#alerts') -eq 1 -and (Sent-To 'mailbot.dev1') -eq 0) "91 min after a nudge: only the lead alert (got $($script:busSent.Count) sends)"
+    Check ($script:busSent[0].Content -match 'FINDINGS-STALE #77 .*owner: mailbot\.dev1') "the alert names the owner (got '$($script:busSent[0].Content)')"
+    $null = Invoke-FsStep (New-FsPr '2026-12-12T10:29:00Z')
+    Check ($script:busSent.Count -eq 0) 'and not again'
+    # A push (a new head) starts both again; the old head's entries don't block it.
+    $null = Invoke-FsStep (New-FsPr '2026-12-12T11:29:00Z' ('b' * 40))
+    Check ((Sent-To 'mailbot.dev1') -eq 1 -and $script:busSent.Count -eq 1) "a new head gets 1 more nudge (got $($script:busSent.Count) sends)"
+    # A fresh ledger at 91 min (the sweep was down from 20 to 91 min): the nudge and the alert in one pass.
+    Remove-Item -Force $fsLedger
+    $null = Invoke-FsStep (New-FsPr '2026-12-12T10:29:00Z')
+    Check ((Sent-To 'mailbot.dev1') -eq 1 -and (Sent-To '#alerts') -eq 1 -and $script:busSent.Count -eq 2) "91 min: 1 nudge and 1 alert (got $($script:busSent.Count) sends)"
+    # Without -Notify nothing is sent and the ledger is not written.
+    Remove-Item -Force $fsLedger
+    $r = Invoke-FsStep (New-FsPr '2026-12-12T10:29:00Z') -Notify $false
+    Check ($script:busSent.Count -eq 0 -and -not (Test-Path $fsLedger) -and @($r.Rows).Count -eq 1) 'without -Notify: no send, no ledger, the row still shows'
+    # A failed send is not recorded, and the next sweep tries again; the row is unchanged.
+    $script:busFailTo = '#alerts'
+    $r = Invoke-FsStep (New-FsPr '2026-12-12T10:29:00Z')
+    Check ((Sent-To 'mailbot.dev1') -eq 1 -and @($r.Lines | Where-Object { $_ -match 'alert to #alerts not sent' }).Count -eq 1 -and @($r.Rows).Count -eq 1) "a failed alert says so; the nudge still went (got '$($r.Lines -join ' / ')')"
+    Check (@((Get-Content -Raw $fsLedger | ConvertFrom-Json).sent.PSObject.Properties.Name | Where-Object { $_ -like '*|alert' }).Count -eq 0) 'the failed alert is not in the ledger'
+    $script:busFailTo = ''
+    $null = Invoke-FsStep (New-FsPr '2026-12-12T10:29:00Z')
+    Check ((Sent-To '#alerts') -eq 1 -and $script:busSent.Count -eq 1) "the next sweep sends the alert that failed, and only it (got $($script:busSent.Count))"
+    Check ($script:busSent[0].From -eq 'mailbot.lead' -and $script:busSent[0].Content -match 'for the lead') 'the alert is posted in alerts as mailbot.lead, for the lead'
+    # A send that failed after its request went out may have arrived: recorded, not sent again on every sweep.
+    Remove-Item -Force $fsLedger
+    $script:busFailTo = 'mailbot.dev1'; $script:busFailWith = 'bus slow (call: timed out)'
+    $r = Invoke-FsStep (New-FsPr '2026-12-12T11:29:00Z')
+    Check (@($r.Lines | Where-Object { $_ -match 'may not have arrived' }).Count -eq 1) "a call that timed out says it may not have arrived (got '$($r.Lines -join ' / ')')"
+    $script:busFailTo = ''; $script:busFailWith = 'bus proof failed (the connection was refused)'
+    $null = Invoke-FsStep (New-FsPr '2026-12-12T11:29:00Z')
+    Check ($script:busSent.Count -eq 0) 'and it is not sent again on the next sweep'
+    # After a bus failure the rest of the sweep's sends wait: two PRs due, the bus refuses, one attempt only.
+    Remove-Item -Force $fsLedger
+    $script:busCalls = 0
+    $countingBus = ${function:Invoke-Bus}
+    function Invoke-Bus([string] $Method, [string] $Path, $Body = $null) { $script:busCalls++; throw 'bus proof failed (the connection was refused)' }
+    $two = Stale-Data (New-FsPr '2026-12-12T10:29:00Z')
+    $second = New-FsPr '2026-12-12T10:29:00Z' ('d' * 40); $second.number = 78
+    $two.data.repository.pullRequests.nodes += $second
+    $r = Invoke-FindingsStaleStep $two $aNow @() @{ 77 = 'dev1'; 78 = 'dev2' } $true $fsLedger
+    Check ($script:busCalls -eq 1 -and @($r.Lines | Where-Object { $_ -match 'the bus failed earlier' }).Count -eq 3) "a refused bus is tried once per sweep, the other sends wait (got $($script:busCalls) calls: '$($r.Lines -join ' / ')')"
+    ${function:Invoke-Bus} = $countingBus
+    # A row that cleared (thread resolved, or answered by a push) sends nothing.
+    Remove-Item -Force $fsLedger
+    $cleared = New-ThreadPr '2026-12-12T09:00:00Z' @() @('2026-12-12T10:00:00Z'); $cleared.headRefOid = 'c' * 40
+    $r = Invoke-FsStep $cleared
+    Check ($script:busSent.Count -eq 0 -and @($r.Rows).Count -eq 0) 'a cleared row sends nothing'
+    # No owner seat (or one of review or lead): no nudge, the row says so; the lead alert still goes at 91 min.
+    foreach ($seat in @(@{}, @{ 77 = 'review' }, @{ 77 = 'lead' }, @{ 77 = 'human' }, @{ 77 = 'coach' })) {
+        Remove-Item -Force $fsLedger -ErrorAction SilentlyContinue
+        $r = Invoke-FsStep (New-FsPr '2026-12-12T11:29:00Z') $seat
+        Check ($script:busSent.Count -eq 0 -and $r.Rows[0].Detail -match 'No owner seat, so no nudge') "owner '$($seat[77])': no nudge, and the row says so (got '$($r.Rows[0].Detail)')"
+    }
+    Remove-Item -Force $fsLedger -ErrorAction SilentlyContinue
+    $null = Invoke-FsStep (New-FsPr '2026-12-12T10:29:00Z') @{}
+    Check ((Sent-To '#alerts') -eq 1 -and $script:busSent.Count -eq 1 -and $script:busSent[0].Content -match 'owner: no owner seat') 'with no owner the lead still gets the alert'
+    # No head id: nothing can be keyed, so nothing is sent, and the row says so.
+    $r = Invoke-FsStep (New-FsPr '2026-12-12T10:29:00Z' '')
+    Check ($script:busSent.Count -eq 0 -and $r.Rows[0].Detail -match 'No head commit id') "no head id: nothing sent, the row says so (got '$($r.Rows[0].Detail)')"
+    # A missing, empty, corrupt or future-schema ledger reads as empty and is rewritten.
+    foreach ($bad in @('', 'not json {', '{"schema":2,"sent":{}}', '{"schema":1,"sent":"x"}', '[1,2]')) {
+        [IO.File]::WriteAllText($fsLedger, $bad)
+        $null = Invoke-FsStep (New-FsPr '2026-12-12T11:29:00Z')
+        $ok = $false; try { $ok = "$((Get-Content -Raw $fsLedger | ConvertFrom-Json).schema)" -eq '1' } catch { }
+        Check ($script:busSent.Count -eq 1 -and $ok) "a ledger of '$bad' reads as empty and is rewritten"
+    }
+    Check (@(Get-ChildItem $fsDir -Filter '*.tmp').Count -eq 0) 'no temp file is left behind'
+    $l = Read-FindingsLedger $fsLedger
+    Check ($l.Count -eq 1 -and $l["77|$('a' * 40)|nudge"] -is [datetime]) 'the ledger reads back its entry and time'
+    # Entries over 14 days old are dropped on save.
+    Save-FindingsLedger $fsLedger @{ "1|$('d' * 40)|nudge" = $aNow.AddDays(-20); "2|$('e' * 40)|alert" = $aNow.AddDays(-1) } $aNow
+    $l = Read-FindingsLedger $fsLedger
+    Check ($l.Count -eq 1 -and $l.ContainsKey("2|$('e' * 40)|alert")) 'old ledger entries are dropped'
+    # The pure function: a thread-text-free message, with numbers and the seat only.
+    $acts = Get-FindingsStaleActions @(@{ Number = 5; Head = ('f' * 40); Age = 31 }) @{ 5 = 'docs' } @{}
+    Check (@($acts.Sends).Count -eq 1 -and $acts.Sends[0].To -eq 'mailbot.docs' -and $acts.Sends[0].Key -eq "5|$('f' * 40)|nudge") 'a docs-owned PR nudges mailbot.docs'
+    Check (@((Get-FindingsStaleActions @(@{ Number = 5; Head = ('f' * 40); Age = 30 }) @{ 5 = 'docs' } @{}).Sends).Count -eq 0) 'no nudge at exactly 30 min'
+    # Who sends: the lead's plain live table sweep does; another seat, no seat, -Json, -Report, -NoAlerts, -NoBus,
+    # -Out json or a stand-in gh don't, unless -Notify; -NoNotify and CI never (#2591 review).
+    Check ((Test-FindingsNotify) -eq $true -and (Test-FindingsNotify -Seat 'mailbot.lead') -eq $true) "the lead's plain live table sweep sends"
+    foreach ($off in @(@{ Seat = 'dev1' }, @{ Seat = 'mailbot.dev2' }, @{ Seat = '' }, @{ Seat = 'leader' }, @{ Json = $true }, @{ Report = $true }, @{ NoAlerts = $true }, @{ NoBus = $true }, @{ FakeGh = $true }, @{ Out = 'json' }, @{ NoNotify = $true }, @{ Ci = $true })) {
+        Check ((Test-FindingsNotify @off) -eq $false) "no send with $($off.Keys) = $($off.Values)"
+    }
+    Check ((Test-FindingsNotify -Notify -Json $true) -eq $true -and (Test-FindingsNotify -Notify -Seat 'dev1') -eq $true -and (Test-FindingsNotify -Notify -Ci $true) -eq $false -and (Test-FindingsNotify -Notify -NoNotify) -eq $false) '-Notify sends in any mode but CI or -NoNotify'
+} finally {
+    ${function:Invoke-Bus} = $origInvokeBus
+    Remove-Item -Recurse -Force $fsDir -ErrorAction SilentlyContinue
+}
 
 $qaRows = @([pscustomobject]@{ PR = 650; Waiting = 'QA' }, [pscustomobject]@{ PR = 651; Waiting = 'review' })
 $td = @(Get-TunnelRows $qaRows @{ Down = $true; Since = [datetime]'2026-12-12T11:40:00Z' } $aNow)
@@ -1510,6 +1642,23 @@ Check (@(Get-SeatBlockedRows $sbTasks (New-SeatLog 300 'Agent,Task') $aNow).Coun
 $sbb = @(Get-SeatBlockedRows $sbTasks (New-SeatLog 300 'Bash,Agent') $aNow)
 Check ($sbb.Count -eq 1 -and $sbb[0].Detail -match 'Bash call') 'SEAT-BLOCKED counts a Bash call waiting beside an Agent call in one batch' 'SEAT-BLOCKED leaves out a pending Agent call (a sub-agent is running)'
 Check (@(Get-SeatBlockedRows $sbTasks (New-SeatLog -30) $aNow).Count -eq 0) 'SEAT-BLOCKED is absent for a log dated in the future (clock skew)'
+# #2521: a seat whose pending calls are only Agent/Task is judged by its newest sub-agent transcript.
+function New-AgentSeatLog($MainMin, $Sub) { @{ dev1 = [pscustomobject]@{ Found = $true; Modified = $aNow.AddMinutes(-$MainMin); Pending = 'Agent'; Unreadable = $false; Sub = $Sub } } }
+function New-SubState($Min, $Tool = 'Bash', $Unreadable = $false) { [pscustomobject]@{ SubModified = $aNow.AddMinutes(-$Min); SubPending = $Tool; Unreadable = $Unreadable } }
+$sg = @(Get-SeatBlockedRows $sbTasks (New-AgentSeatLog 40 (New-SubState 21)) $aNow)
+Check ($sg.Count -eq 1 -and $sg[0].Flag -eq 'SEAT-BLOCKED' -and $sg[0].Detail -match 'sub-agent' -and $sg[0].Detail -match 'Bash' -and $sg[0].Detail -match '21 min' -and $sg[0].Ref -match 'dev1') "SEAT-BLOCKED flags a quiet sub-agent with a pending Bash call behind an Agent call (got $($sg | ConvertTo-Json -Compress))"
+Check (@(Get-SeatBlockedRows $sbTasks (New-AgentSeatLog 40 (New-SubState 5)) $aNow).Count -eq 0) 'SEAT-BLOCKED is absent when the sub-agent wrote 5 minutes ago'
+Check (@(Get-SeatBlockedRows $sbTasks (New-AgentSeatLog 40 (New-SubState 20)) $aNow).Count -eq 0) 'SEAT-BLOCKED is absent for a sub-agent quiet exactly 20 minutes'
+Check (@(Get-SeatBlockedRows $sbTasks (New-AgentSeatLog 90 (New-SubState 300 '')) $aNow).Count -eq 0) 'SEAT-BLOCKED is absent when the sub-agent log ends with a result or text'
+Check (@(Get-SeatBlockedRows $sbTasks (New-AgentSeatLog 30 $null) $aNow).Count -eq 0) 'SEAT-BLOCKED is absent for an Agent call with no sub-agent transcript, under the 60-minute cap'
+$sc = @(Get-SeatBlockedRows $sbTasks (New-AgentSeatLog 61 $null) $aNow)
+Check ($sc.Count -eq 1 -and $sc[0].Detail -match '^unknown' -and $sc[0].Detail -match 'no sub-agent transcript') 'SEAT-BLOCKED is an unknown row for an Agent call pending over 60 minutes with no transcript'
+$sw = @(Get-SeatBlockedRows $sbTasks (New-AgentSeatLog 40 (New-SubState 300 '' $true)) $aNow)
+Check ($sw.Count -eq 1 -and $sw[0].Detail -match '^unknown' -and $sw[0].Detail -match 'sub-agent') 'SEAT-BLOCKED is an unknown row for an unreadable sub-agent transcript'
+Check (@(Get-SeatBlockedRows $sbTasks (New-AgentSeatLog 40 (New-SubState 2 '' $true)) $aNow).Count -eq 0) 'SEAT-BLOCKED waits for an unreadable sub-agent transcript written 2 minutes ago (it is being written)'
+Check (@(Get-SeatBlockedRows $sbTasks (New-AgentSeatLog 90 (New-SubState 300 'Agent,Task')) $aNow).Count -eq 0) 'SEAT-BLOCKED leaves out a sub-agent whose pending call is a nested Agent'
+$sa = New-AgentSeatLog 5 $null; $sa.dev1 | Add-Member AgentCallAt $aNow.AddMinutes(-90)
+Check (@(Get-SeatBlockedRows $sbTasks $sa $aNow).Count -eq 1) 'SEAT-BLOCKED measures the 60-minute cap from the Agent call, not the log mtime'
 Check (@(Get-SeatBlockedRows @() (New-SeatLog 300) $aNow).Count -eq 0) 'SEAT-BLOCKED is absent for a seat with no in-progress task'
 $su = @(Get-SeatBlockedRows $sbTasks @{} $aNow)
 Check ($su.Count -eq 1 -and $su[0].Detail -match '^unknown: no readable session log for dev1') 'SEAT-BLOCKED says so when the log is not found, and does not guess'
@@ -1575,6 +1724,62 @@ try {
     Check ((Read-SeatLogState $slDir 'dev1').Unreadable) 'Read-SeatLogState: an unparsable newest line is unreadable, not an older pending call'
     Set-Content -LiteralPath $f1 -Encoding utf8 -Value @($title, $book)
     Check ((Read-SeatLogState $slDir 'dev1').Unreadable) 'Read-SeatLogState says unreadable when the tail holds no conversation line'
+    # #2521: sub-agent transcripts live in <session id>/subagents/agent-*.jsonl, their records marked isSidechain.
+    $ts = $aNow.AddMinutes(-60).ToString('o')
+    $agentCall = '{"type":"assistant","timestamp":"' + $ts + '","message":{"content":[{"type":"tool_use","id":"t5","name":"Agent","input":{}}]}}'
+    $subDir = Join-Path $slProj 'a\subagents'
+    New-Item -ItemType Directory -Force $subDir | Out-Null
+    $subUse = '{"type":"assistant","isSidechain":true,"agentId":"x1","message":{"content":[{"type":"tool_use","id":"s1","name":"Bash","input":{}}]}}'
+    $subRes = '{"type":"user","isSidechain":true,"agentId":"x1","message":{"content":[{"type":"tool_result","tool_use_id":"s1","content":"ok"}]}}'
+    $subAtt = '{"type":"attachment","isSidechain":true,"attachment":{"type":"x"}}'
+    Set-Content -LiteralPath $f1 -Encoding utf8 -Value @($title, $agentCall)
+    (Get-Item $f1).LastWriteTimeUtc = $aNow.AddMinutes(-59)
+    Check ($null -eq (Read-SeatLogState $slDir 'dev1').Sub) 'Read-SeatLogState: a pending Agent call with no subagents folder has no sub state'
+    $fOld = Join-Path $subDir 'agent-old.jsonl'
+    Set-Content -LiteralPath $fOld -Encoding utf8 -Value @($book, $subUse)
+    (Get-Item $fOld).LastWriteTimeUtc = $aNow.AddMinutes(-200)
+    Check ($null -eq (Read-SeatLogState $slDir 'dev1').Sub) 'Read-SeatLogState: a transcript older than the pending Agent call does not count'
+    $fNew = Join-Path $subDir 'agent-new.jsonl'
+    Set-Content -LiteralPath $fNew -Encoding utf8 -Value @($book, $subRes, $subUse, $subAtt)
+    (Get-Item $fNew).LastWriteTimeUtc = $aNow.AddMinutes(-30)
+    $ss = Read-SeatLogState $slDir 'dev1'
+    Check ($ss.AgentCallAt -and [Math]::Abs(($ss.AgentCallAt - $aNow.AddMinutes(-60)).TotalSeconds) -lt 2) 'Read-SeatLogState returns the time of the pending Agent call'
+    Check ($ss.Sub -and $ss.Sub.SubPending -eq 'Bash' -and -not $ss.Sub.Unreadable -and [Math]::Abs(($ss.Sub.SubModified - $aNow.AddMinutes(-30)).TotalSeconds) -lt 2) "Read-SeatLogState finds the sub-agent's pending Bash call behind an attachment line (got $($ss | ConvertTo-Json -Compress))"
+    Set-Content -LiteralPath $fNew -Encoding utf8 -Value @($book, $subUse, $subRes)
+    (Get-Item $fNew).LastWriteTimeUtc = $aNow.AddMinutes(-30)
+    Check ((Read-SeatLogState $slDir 'dev1').Sub.SubPending -eq '') 'Read-SeatLogState: a sub-agent call followed by its result is not pending'
+    # A busy background transcript beside a stuck one: the stuck one decides (the worst state, not the newest file).
+    Set-Content -LiteralPath $fNew -Encoding utf8 -Value @($book, $subUse)
+    (Get-Item $fNew).LastWriteTimeUtc = $aNow.AddMinutes(-30)
+    $fBusy = Join-Path $subDir 'agent-busy.jsonl'
+    Set-Content -LiteralPath $fBusy -Encoding utf8 -Value @($book, $subUse.Replace('"Bash"', '"Read"'))
+    (Get-Item $fBusy).LastWriteTimeUtc = $aNow.AddMinutes(-1)
+    $wr = (Read-SeatLogState $slDir 'dev1').Sub
+    Check ($wr.SubPending -eq 'Bash' -and [Math]::Abs(($wr.SubModified - $aNow.AddMinutes(-30)).TotalSeconds) -lt 2) "Read-SubAgentState: a busy transcript does not hide a stuck one (got $($wr | ConvertTo-Json -Compress))"
+    Set-Content -LiteralPath $fNew -Encoding utf8 -Value @($book, $subUse, $subRes)
+    (Get-Item $fNew).LastWriteTimeUtc = $aNow.AddMinutes(-30)
+    Set-Content -LiteralPath $fBusy -Encoding utf8 -Value @($book, $subUse.Replace('"Bash"', '"Agent"'))
+    (Get-Item $fBusy).LastWriteTimeUtc = $aNow.AddMinutes(-1)
+    Check ((Read-SeatLogState $slDir 'dev1').Sub.SubPending -notmatch 'Bash') 'Read-SubAgentState: finished and nested-Agent transcripts raise nothing'
+    Remove-Item -LiteralPath $fBusy -Force
+    # An Agent record with an unparsable time keeps the good time from the batch.
+    $badTs = $agentCall.Replace($ts, 'nope').Replace('"t5"', '"t6"')
+    Set-Content -LiteralPath $f1 -Encoding utf8 -Value @($title, $badTs, $agentCall)
+    (Get-Item $f1).LastWriteTimeUtc = $aNow.AddMinutes(-59)
+    Check ($null -ne (Read-SeatLogState $slDir 'dev1').AgentCallAt) 'Read-SeatLogState keeps a parsable Agent call time when a newer record in the batch has none'
+    Set-Content -LiteralPath $f1 -Encoding utf8 -Value @($title, $agentCall)
+    (Get-Item $f1).LastWriteTimeUtc = $aNow.AddMinutes(-59)
+    Set-Content -LiteralPath $fNew -Encoding utf8 -Value @($book, $subUse, '{"type":"user","isSidechain":true,"message":{"content":[')
+    (Get-Item $fNew).LastWriteTimeUtc = $aNow.AddMinutes(-30)
+    Set-Content -LiteralPath $fNew -Encoding utf8 -Value @($book, $subUse, '{"type":"user","isSidechain":true,"message":{"content":[')
+    (Get-Item $fNew).LastWriteTimeUtc = $aNow.AddMinutes(-30)
+    Check ((Read-SeatLogState $slDir 'dev1').Sub.Unreadable) 'Read-SeatLogState: an unparsable sub-agent line is unreadable, not an older pending call'
+    $lock = [IO.File]::Open($fNew, 'Open', 'ReadWrite', 'None')
+    try { $sl = Read-SeatLogState $slDir 'dev1' } finally { $lock.Dispose() }
+    Check ($sl.Sub.Unreadable) 'Read-SeatLogState: a sub-agent transcript that cannot be opened is unreadable, not skipped for an older file'
+    Set-Content -LiteralPath $f1 -Encoding utf8 -Value @($title, $toolUse, $agentCall)
+    (Get-Item $f1).LastWriteTimeUtc = $aNow.AddMinutes(-59)
+    Check ($null -ne (Read-SeatLogState $slDir 'dev1').Pending -and $null -eq (Read-SeatLogState $slDir 'dev1').Sub) 'Read-SeatLogState: a Bash call beside the Agent call is judged on the seat log, with no sub state'
 } finally { Remove-Item -Recurse -Force -LiteralPath $slDir -ErrorAction SilentlyContinue }
 
 # End to end: both rows print, are counted, and fail the sweep.
@@ -1936,6 +2141,184 @@ $oldRed = @(@{ name = 'ci-ok'; status = 'COMPLETED'; conclusion = 'FAILURE'; sta
 $redCalls = 0
 $newerRows = Get-SweepRows (Big-Data @((New-Pr 2606 -Checks $oldRed))) $now { param($pr) $false } { param($pr) $false } $null $null { param($sha) $script:redCalls++; $dispGreen }
 Check ($newerRows[0].CI -eq 'red' -and $redCalls -eq 0) "a rollup ci-ok decides alone: red stays red, no head-run read (got '$($newerRows[0].CI)', $redCalls calls)"
+
+# FLAKY REPEAT (#2553): the 7-day ledger over passed-after-fail hits, queue ejections and failed main pushes.
+$rpT = 'a-bin sync::tests::rep_one'
+$rpLog = "        FAIL [   1.0s] a-bin sync::tests::rep_one"
+function New-RpFix([array] $Runs, [array] $Failed, $Jobs, $Logs, $Issues = @{}) {
+    ConvertTo-FlFixture @{ flakyRuns = $Runs; flakyFailedRuns = $Failed; flakyJobs = $Jobs; flakyLogs = $Logs; flakyIssues = $Issues }
+}
+function Get-RpRows($Fix, $State = $null, $Now = $flNow) {
+    if (-not $State) { $State = Read-FlakyState '' }
+    $io = New-FlakyFixtureIo $Fix
+    $fr = Get-FlakeTestRows $io $State $Now
+    $rp = Get-FlakyRepeatRows $io $State $Now @($fr.Rows)
+    Optimize-FlakyState $State $Now
+    return $rp
+}
+$rpQ = { param($id, $pr, $at = '2026-12-12T09:00:00Z') New-FlRun $id 'failure' 'merge_group' ('b' * 40) $at 1 "gh-readonly-queue/main/pr-$pr-abc123" }
+$rpJobs = @{ '100/1' = @((New-FlJob 1001)); '200/1' = @((New-FlJob 2001)); '250/1' = @((New-FlJob 2501)); '300/1' = @((New-FlJob 3001)) }
+$rpLogs = @{ '1001' = $rpLog; '2001' = $rpLog; '2501' = $rpLog; '3001' = $rpLog }
+# (1) a queue ejection for PR 5 and a passed-after-fail run for PR 6: one row, 2 hits, newest last
+$rp1 = Get-RpRows (New-RpFix @((& $rpQ 200 5 '2026-12-12T08:00:00Z'), (New-FlRun 100 'success' 'pull_request' ('a' * 40) '2026-12-12T10:30:00Z' 2 'feature' 6)) @() $rpJobs $rpLogs)
+Check (@($rp1.Rows).Count -eq 1 -and $rp1.Rows[0].hits -eq 2 -and $rp1.Rows[0].flagged -and $rp1.Rows[0].text -eq "FLAKY REPEAT $rpT  2 hits in 7 days: PR #5 (queue, run 200), PR #6 (re-run, run 100)  UNFILED") "FLAKY REPEAT: a queue ejection and a re-run pass on two PRs give one UNFILED row (got '$(@($rp1.Rows).text)')"
+# (2) both shards of one run: one count
+$rpShard = @{ '200/1' = @((New-FlJob 2001 'windows (1/2)'), (New-FlJob 2002 'windows (2/2)')) }
+$rp2 = Get-RpRows (New-RpFix @((& $rpQ 200 5)) @() $rpShard @{ '2001' = $rpLog; '2002' = $rpLog })
+Check (@($rp2.Rows).Count -eq 0) 'FLAKY REPEAT: the shards of one run count once'
+# (3) one PR ejected twice: one count
+$rpTwice = @{ '200/1' = @((New-FlJob 2001)); '201/1' = @((New-FlJob 2011)) }
+$rp3 = Get-RpRows (New-RpFix @((& $rpQ 200 5), (& $rpQ 201 5 '2026-12-12T09:30:00Z')) @() $rpTwice @{ '2001' = $rpLog; '2011' = $rpLog })
+Check (@($rp3.Rows).Count -eq 0) 'FLAKY REPEAT: one PR ejected twice counts once'
+# (4) a failed main push and a queue run name main and the PR
+$rpMain = New-FlRun 300 'failure' 'push' ('9' * 40) '2026-12-12T07:00:00Z' 1 'main'
+$rp4 = Get-RpRows (New-RpFix @($rpMain, (& $rpQ 200 5)) @() $rpJobs $rpLogs)
+Check (@($rp4.Rows).Count -eq 1 -and $rp4.Rows[0].text -match 'main \(run 300\), PR #5 \(queue, run 200\)' ) "FLAKY REPEAT: a main push and a queue run name main and the PR (got '$(@($rp4.Rows).text)')"
+# a branch outside the queue format is unknown, a push on another branch is no hit
+$rp4b = Get-RpRows (New-RpFix @($rpMain, (New-FlRun 200 'failure' 'merge_group' ('b' * 40) '2026-12-12T09:00:00Z' 1 'evil/branch'), (New-FlRun 250 'failure' 'push' ('8' * 40) '2026-12-12T09:10:00Z' 1 'topic')) @() $rpJobs $rpLogs)
+Check (@($rp4b.Rows).Count -eq 1 -and $rp4b.Rows[0].text -match 'PR unknown \(queue, run 200\)' -and $rp4b.Rows[0].text -notmatch 'run 250') 'FLAKY REPEAT: a branch not in the queue format is PR unknown; a push to another branch is no hit'
+# (5) the window: 8 days old dropped, 6 days 23 h counts, exactly 7 days counts
+$rpOld = @((& $rpQ 200 5 '2026-12-04T12:00:00Z'), (& $rpQ 250 7 '2026-12-05T13:00:00Z'), (& $rpQ 300 8 '2026-12-05T12:00:00Z'))
+$rp5 = Get-RpRows (New-RpFix @() $rpOld $rpJobs $rpLogs)
+Check (@($rp5.Rows).Count -eq 1 -and $rp5.Rows[0].hits -eq 2 -and $rp5.Rows[0].text -match 'PR #7' -and $rp5.Rows[0].text -match 'PR #8' -and $rp5.Rows[0].text -notmatch 'PR #5') "FLAKY REPEAT: an 8-day-old hit is dropped, 6 d 23 h and exactly 7 d count (got '$(@($rp5.Rows).text)')"
+# (6) the issue states
+$rpTwo = @((& $rpQ 200 5 '2026-12-12T08:00:00Z'), (& $rpQ 250 6 '2026-12-12T09:00:00Z'))
+function Get-RpIssueRow($Found) { @((Get-RpRows (New-RpFix $rpTwo @() $rpJobs $rpLogs @{ rep_one = $Found })).Rows)[0] }
+$m = Get-RpIssueRow @(@{ number = 50; title = 'Flaky: sync::tests::rep_one'; state = 'OPEN'; authorAssociation = 'MEMBER' })
+Check ($m.issue -eq 50 -and -not $m.flagged -and $m.text -match 'filed #50$') 'FLAKY REPEAT: an open Flaky: issue files it, no flag'
+$m = Get-RpIssueRow @(@{ number = 51; title = 'Flaky: rep_one'; state = 'OPEN'; authorAssociation = 'NONE' })
+Check ($m.flagged -and $m.text -match 'UNFILED$') 'FLAKY REPEAT: an outside author never files it'
+$m = Get-RpIssueRow @(@{ number = 53; title = 'Flaky: rep_one'; state = 'CLOSED'; authorAssociation = 'OWNER'; closedAt = '2026-12-12T08:30:00Z' })
+Check ($m.flagged -and $m.text -match 'filed #53 \(closed: flaked again\)$') 'FLAKY REPEAT: closed before the newest hit is flagged flaked again'
+$m = Get-RpIssueRow @(@{ number = 54; title = 'Flaky: rep_one'; state = 'CLOSED'; authorAssociation = 'OWNER'; closedAt = '2026-12-12T11:00:00Z' })
+Check (-not $m.flagged -and $m.text -match 'closed since') 'FLAKY REPEAT: closed after the newest hit counts as fixed'
+# (7) an Install toolchain failure and a cancel are no hit
+$rpNo = @{ '200/1' = @((New-FlJob 2001 'test' 'Install toolchain')); '250/1' = @((New-FlJob 2501 'test' 'Run cargo xtask ci --strict --only test' 'cancelled')) }
+$rp7 = Get-RpRows (New-RpFix @((& $rpQ 200 5), (& $rpQ 250 6)) @() $rpNo $rpLogs)
+Check (@($rp7.Rows).Count -eq 0) 'FLAKY REPEAT: an Install toolchain failure or a cancel is no hit'
+# a failure with no name in the log: no row
+$rp7b = Get-RpRows (New-RpFix @((& $rpQ 200 5), (& $rpQ 250 6)) @() $rpJobs @{ '2001' = 'no test here'; '2501' = 'none' })
+Check (@($rp7b.Rows).Count -eq 0) 'FLAKY REPEAT: a log with no test name gives no row'
+# (8) readers that return $null: a note, no row, no throw
+$io8 = New-FlakyFixtureIo (New-RpFix @() @() @{} @{})
+$io8.FailedRuns = { $null }
+$rp8 = Get-FlakyRepeatRows $io8 (Read-FlakyState '') $flNow @()
+Check (@($rp8.Rows).Count -eq 0 -and ($rp8.Notes -join ' ') -match 'flaky repeat: .*could not be read') 'FLAKY REPEAT: an unreadable failed-run list is a note, no row, no error'
+$io8b = New-FlakyFixtureIo (New-RpFix @((& $rpQ 200 5)) @() @{} @{})
+$io8b.Jobs = { $null }
+$st8 = Read-FlakyState ''; $st8.listing = @{ at = $flNow.ToString('o'); runs = @((& $rpQ 200 5)); capped = $false }
+$rp8b = Get-FlakyRepeatRows $io8b $st8 $flNow @()
+Check (@($rp8b.Rows).Count -eq 0 -and ($rp8b.Notes -join ' ') -match 'flaky repeat: .*1 failed run') 'FLAKY REPEAT: an unreadable jobs list is a note and no hit'
+$cap = New-FlakyFixtureIo (ConvertTo-FlFixture @{ flakyFailedRuns = @(); flakyFailedCapped = $true })
+Check ((Get-FlakyRepeatRows $cap (Read-FlakyState '') $flNow @()).Notes -contains 'flaky repeat: listing capped') 'FLAKY REPEAT: a capped listing is noted'
+# the ledger is filled once: a second call does not read the failed-run list again
+$stF = Read-FlakyState ''
+$cnt = New-FlCounter (New-FlakyFixtureIo (New-RpFix @() @() @{} @{}))
+$null = Get-FlakyRepeatRows $cnt.Io $stF $flNow @()
+$n1 = $cnt.Count.n
+$null = Get-FlakyRepeatRows $cnt.Io $stF $flNow.AddMinutes(11) @()
+Check ($n1 -eq 1 -and $cnt.Count.n -eq 1) "FLAKY REPEAT: an empty ledger is filled once (calls $n1 then $($cnt.Count.n))"
+# (9) the ledger survives Save/Read, a corrupt file starts empty
+$rpFile = Join-Path ([IO.Path]::GetTempPath()) "pr-sweep-rep-$PID.json"
+try {
+    $stS = Read-FlakyState ''
+    $null = Get-RpRows (New-RpFix @((& $rpQ 200 5), (& $rpQ 250 6 '2026-12-12T09:30:00Z')) @() $rpJobs $rpLogs) $stS
+    Save-FlakyState $rpFile $stS
+    $back = Read-FlakyState $rpFile
+    Check (@($back.hits).Count -eq 2 -and $back.hits[0].test -eq $rpT) 'FLAKY REPEAT: the ledger survives Save-FlakyState and Read-FlakyState'
+    $cntB = New-FlCounter (New-FlakyFixtureIo (New-RpFix @() @() @{} @{}))
+    $rpBack = Get-FlakyRepeatRows $cntB.Io $back $flNow.AddMinutes(1) @()
+    Check (@($rpBack.Rows).Count -eq 1 -and $cntB.Count.n -eq 0) 'FLAKY REPEAT: a stored ledger gives the row with no call'
+    Set-Content -LiteralPath $rpFile -Value '{ not json'
+    Check (@((Read-FlakyState $rpFile).hits).Count -eq 0) 'FLAKY REPEAT: a corrupt cache starts with an empty ledger'
+} finally { Remove-Item -LiteralPath $rpFile -ErrorAction SilentlyContinue }
+# a name with ANSI escapes is printed sanitised
+$rp9 = Get-RpRows (New-RpFix @((& $rpQ 200 5), (& $rpQ 250 6)) @() $rpJobs @{ '2001' = "        FAIL [   1.0s] a-bin $esc[31mansi_t$esc[0m"; '2501' = "        FAIL [   1.0s] a-bin ansi_t" })
+Check (@($rp9.Rows).Count -eq 1 -and $rp9.Rows[0].text -notmatch [char]27) 'FLAKY REPEAT: a name with ANSI escapes is sanitised and still counts'
+# the live reader asks for failed runs of the last 7 days
+$frCalls = New-Object System.Collections.Generic.List[object]
+$frGh = { param($a) $frCalls.Add($a); '{"total_count":1,"workflow_runs":[{"id":5,"run_attempt":1,"conclusion":"failure","event":"merge_group","head_sha":"x","head_branch":"gh-readonly-queue/main/pr-5-ab","created_at":"2026-12-12T09:00:00Z"}]}' }.GetNewClosure()
+$frRes = & (New-FlakyLiveIo $frGh 'o/n' $flNow).FailedRuns
+$frQ = [uri]::UnescapeDataString("$($frCalls[0][1])")
+Check (@($frRes.Runs).Count -eq 2 -and $frQ -match 'event=merge_group' -and $frQ -match 'created=>=2026-12-05T12:00:00Z') "FLAKY REPEAT: the live reader lists failed runs since 7 days ago (got '$frQ')"
+# (10) end to end: -Out json has flakyRepeat, exit 1 only for a flagged row
+$rpDir = Join-Path ([IO.Path]::GetTempPath()) "pr-sweep-rep-e2e-$PID"
+New-Item -ItemType Directory -Force $rpDir | Out-Null
+try {
+    foreach ($case in @(@{ Name = 'open'; Issues = @{ rep_one = @(@{ number = 50; title = 'Flaky: rep_one'; state = 'OPEN'; authorAssociation = 'MEMBER' }) }; Exit = 0; Flagged = $false }, @{ Name = 'none'; Issues = @{}; Exit = 1; Flagged = $true })) {
+        $fx = @{ data = @{ repository = @{ pullRequests = @{ nodes = @() } } }
+            flakyRuns = @((& $rpQ 200 5 '2026-12-12T08:00:00Z'), (& $rpQ 250 6 '2026-12-12T09:00:00Z')); flakyJobs = $rpJobs; flakyLogs = $rpLogs; flakyIssues = $case.Issues } | ConvertTo-Json -Depth 12
+        $fxFile = Join-Path $rpDir "$($case.Name).json"
+        Set-Content -LiteralPath $fxFile -Encoding utf8 -Value $fx
+        $o = (& powershell.exe -NoProfile -ExecutionPolicy Bypass -File (Join-Path $PSScriptRoot 'pr-sweep.ps1') -Json $fxFile -Out json -Now '2026-12-12T12:00:00Z' -NoBoard -NoBus -NoHeavy -NoMemory -NoAlerts 2>$null) -join "`n"
+        $code = $LASTEXITCODE
+        $j = $o | ConvertFrom-Json
+        Check (@($j.flakyRepeat).Count -eq 1 -and $j.flakyRepeat[0].flagged -eq $case.Flagged -and $j.flakyRepeat[0].hits -eq 2) "FLAKY REPEAT: -Out json has flakyRepeat ($($case.Name))"
+        $t = (& powershell.exe -NoProfile -ExecutionPolicy Bypass -File (Join-Path $PSScriptRoot 'pr-sweep.ps1') -Json $fxFile -Now '2026-12-12T12:00:00Z' -NoBoard -NoBus -NoHeavy -NoMemory -NoAlerts 2>&1 | ForEach-Object { "$_" }) -join "`n"
+        Check ($LASTEXITCODE -eq $case.Exit -and $t -match 'FLAKY REPEAT' -and $t -match '\d+ repeat flake\(s\) to file') "FLAKY REPEAT: the table prints the block and exit is $($case.Exit) ($($case.Name)): exit $LASTEXITCODE"
+    }
+} finally { Remove-Item -Recurse -Force -LiteralPath $rpDir -ErrorAction SilentlyContinue }
+
+
+# Review of #2568: a cancelled queue ejection counts; a failed fill is retried; the fill is capped; unknown counts once.
+$rpCanc = @((New-FlRun 200 'cancelled' 'merge_group' ('b' * 40) '2026-12-12T08:00:00Z' 1 'gh-readonly-queue/main/pr-5-abc123'), (New-FlRun 250 'cancelled' 'merge_group' ('b' * 40) '2026-12-12T09:00:00Z' 1 'gh-readonly-queue/main/pr-6-abc123'))
+$rpC1 = Get-RpRows (New-RpFix $rpCanc @() $rpJobs $rpLogs)
+Check (@($rpC1.Rows).Count -eq 1 -and $rpC1.Rows[0].hits -eq 2) 'FLAKY REPEAT: two cancelled merge_group runs whose test step failed count'
+$rpC2 = Get-RpRows (New-RpFix $rpCanc @() @{ '200/1' = @((New-FlJob 2001 'test' 'Run cargo xtask ci --strict --only test' 'cancelled')); '250/1' = @((New-FlJob 2501 'test' 'Run cargo xtask ci --strict --only test' 'cancelled')) } $rpLogs)
+Check (@($rpC2.Rows).Count -eq 0) 'FLAKY REPEAT: a merge_group run that was only cancelled is no hit'
+$rpC3 = Get-RpRows (New-RpFix @() $rpCanc $rpJobs $rpLogs)
+Check (@($rpC3.Rows).Count -eq 1) 'FLAKY REPEAT: the 7-day fill counts cancelled runs too'
+$frG = New-Object System.Collections.Generic.List[object]
+$frGh2 = { param($a) $frG.Add($a); '{"total_count":0,"workflow_runs":[]}' }.GetNewClosure()
+$null = & (New-FlakyLiveIo $frGh2 'o/n' $flNow).FailedRuns
+Check (-not ("$($frG | ForEach-Object { $_[1] })" -match 'status=') -and "$($frG | ForEach-Object { $_[1] })" -match 'event=merge_group' -and "$($frG | ForEach-Object { $_[1] })" -match 'event=push&branch=main') 'FLAKY REPEAT: the live fill lists the queue and main runs by event, with no status filter'
+# a failed fill is retried even when the 24 h listing already filled the ledger
+$stR = Read-FlakyState ''
+$stR.listing = @{ at = $flNow.ToString('o'); runs = @((& $rpQ 200 5 '2026-12-12T08:00:00Z')); capped = $false }
+$ioR = New-FlakyFixtureIo (New-RpFix @() @((& $rpQ 250 6 '2026-12-10T09:00:00Z')) $rpJobs $rpLogs)
+$good = $ioR.FailedRuns; $ioR.FailedRuns = { $null }
+$null = Get-FlakyRepeatRows $ioR $stR $flNow @()
+Check (@($stR.hits).Count -eq 1 -and -not $stR.repeatFilledAt) 'FLAKY REPEAT: a failed fill leaves the ledger with the 24 h hit and no filled mark'
+$ioR.FailedRuns = $good
+$rpR = Get-FlakyRepeatRows $ioR $stR $flNow.AddMinutes(11) @()
+Check (@($rpR.Rows).Count -eq 1 -and $stR.repeatFilledAt) 'FLAKY REPEAT: the fill is retried while the ledger already has hits'
+# a fill that could not read a run's jobs is not marked done
+$ioB = New-FlakyFixtureIo (New-RpFix @() @((& $rpQ 250 6 '2026-12-10T09:00:00Z')) @{} @{})
+$stB = Read-FlakyState ''
+$null = Get-FlakyRepeatRows $ioB $stB $flNow @()
+Check (-not $stB.repeatFilledAt) 'FLAKY REPEAT: a fill with an unreadable run is not marked done'
+# the fill reads at most 40 runs per sweep and goes on in the next
+$many = @(1..50 | ForEach-Object { New-FlRun (1000 + $_) 'cancelled' 'merge_group' ('b' * 40) '2026-12-11T09:00:00Z' 1 "gh-readonly-queue/main/pr-$_-abc" })
+$manyJobs = @{}; foreach ($i in 1..50) { $manyJobs["$(1000 + $i)/1"] = @((New-FlJob (5000 + $i))) }
+$manyLogs = @{}; foreach ($i in 1..50) { $manyLogs["$(5000 + $i)"] = $rpLog }
+$cm = New-FlCounter (New-FlakyFixtureIo (New-RpFix @() $many $manyJobs $manyLogs))
+$stM = Read-FlakyState ''
+$rm = Get-FlakyRepeatRows $cm.Io $stM $flNow @()
+$jobCalls1 = $cm.Count.n
+Check (-not $stM.repeatFilledAt -and ($rm.Notes -join ' ') -match 'goes on in the next sweep' -and $stM.jobs.Count -eq 40) "FLAKY REPEAT: the fill reads 40 runs per sweep (read $($stM.jobs.Count))"
+$null = Get-FlakyRepeatRows $cm.Io $stM $flNow.AddMinutes(1) @()
+Check ($stM.repeatFilledAt -and $stM.jobs.Count -eq 50) 'FLAKY REPEAT: the next sweep finishes the fill'
+# hits with no PR number count once together
+$rpU = Get-RpRows (New-RpFix @((New-FlRun 200 'cancelled' 'merge_group' ('b' * 40) '2026-12-12T08:00:00Z' 1 'x/y'), (New-FlRun 250 'cancelled' 'merge_group' ('b' * 40) '2026-12-12T09:00:00Z' 1 'x/z')) @() $rpJobs $rpLogs)
+Check (@($rpU.Rows).Count -eq 0) 'FLAKY REPEAT: hits with no PR number are one count'
+
+# #2531: a rollup ci-ok counts only from ci.yml, as merge.ps1 reads it; a failed lookup is not green.
+$wfPaths = @{ '920' = '.github/workflows/evil.yml'; '921' = '.github/workflows/ci.yml' }
+$wfOf = { param($runs) Select-CiWorkflowRuns 'o/n' $runs $script:wfCache }
+$script:wfCache = @{}
+function Wf-Ci([string] $Id) { @(@{ name = 'ci-ok'; status = 'COMPLETED'; conclusion = 'SUCCESS'; startedAt = '2026-11-28T19:00:00Z'; completedAt = '2026-11-28T19:10:00Z'; detailsUrl = "https://github.com/o/n/actions/runs/$Id/job/1"; workflowName = '' }) }
+function Invoke-Gh([string[]] $Arguments) { if ("$($Arguments -join ' ')" -match 'actions/runs/(\d+)') { return $wfPaths[$Matches[1]] }; return $null }
+$evilRows = Get-SweepRows (Big-Data @((New-Pr 2610 -Checks (Wf-Ci '920')))) $now { param($pr) $false } { param($pr) $false } $null $null $null $wfOf
+Check ($evilRows[0].CI -ne 'green') "a rollup ci-ok from another workflow is not green (got '$($evilRows[0].CI)')"
+$okRows = Get-SweepRows (Big-Data @((New-Pr 2611 -Checks (Wf-Ci '921')))) $now { param($pr) $false } { param($pr) $false } $null $null $null $wfOf
+Check ($okRows[0].CI -eq 'green') "a rollup ci-ok from ci.yml is green (got '$($okRows[0].CI)')"
+$wfPaths = @{}
+$script:wfCache = @{}
+$noRows = Get-SweepRows (Big-Data @((New-Pr 2612 -Checks (Wf-Ci '921')))) $now { param($pr) $false } { param($pr) $false } $null $null $null $wfOf
+Check ($noRows[0].CI -ne 'green') "a failed run lookup is not green (got '$($noRows[0].CI)')"
+$wfHeadCalls = 0
+$noRows2 = Get-SweepRows (Big-Data @((New-Pr 2613 -Checks (Wf-Ci '921')))) $now { param($pr) $false } { param($pr) $false } $null $null { param($sha) $script:wfHeadCalls++; Wf-Ci '921' } $wfOf
+Check ($noRows2[0].CI -ne 'green' -and $wfHeadCalls -eq 0) "a failed run lookup doesn't fall back to the head's dispatched runs (got '$($noRows2[0].CI)', $wfHeadCalls calls)"
 if ($failed -gt 0) { exit 1 }
 Write-Host 'ok'
 exit 0

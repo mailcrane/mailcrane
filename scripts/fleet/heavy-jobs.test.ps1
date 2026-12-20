@@ -12,6 +12,7 @@ prints the run's output (#1851).
 $ErrorActionPreference = 'Stop'
 $heavy = Join-Path $PSScriptRoot 'heavy.ps1'
 . (Join-Path $PSScriptRoot 'heavy-jobs.ps1')
+. (Join-Path $PSScriptRoot 'heavy-test-free.ps1')   # Set-FreeMB (#2576)
 $failed = $false
 # Every MAILCRANE_HEAVY_* variable heavy.ps1 reads: cleared here so the caller's (a dev shell inside a real
 # heavy job sets some) can't change a check, and put back at the end (#1851).
@@ -28,7 +29,7 @@ $env:MAILCRANE_HEAVY_MUTEX = "Global\mailcrane-heavy-jobs-test-$PID"
 $env:MAILCRANE_HEAVY_LOCK_FILE = Join-Path $tmp 'heavy.lock'
 $env:MAILCRANE_HEAVY_WATCH_SECONDS = '1'
 $env:MAILCRANE_HEAVY_REFUSALS_FILE = Join-Path $tmp 'refusals.csv'
-'65536' | Set-Content (Join-Path $tmp 'free.txt')
+Set-FreeMB (Join-Path $tmp 'free.txt') 65536
 $env:MAILCRANE_HEAVY_FREE_MB_FILE = Join-Path $tmp 'free.txt'
 $env:MAILCRANE_HEAVY_FREE_DISK_GB = '500'
 $env:DEV_SYNC_SEAT = 'jobs-test-seat'

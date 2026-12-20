@@ -190,11 +190,147 @@ fn push_entry(entries: &mut Vec<AddressEntry>, raw: &str) {
     });
 }
 
+/// Whether `c` can't be in an address as one is shown or sent (#2561,
+/// #2563): a control character (C0, C1, DEL, tab and line breaks too), the
+/// line and paragraph separators U+2028 and U+2029, any bidi control
+/// ([`crate::is_bidi_control`], the marks too) and anything
+/// [`crate::is_invisible`] (zero width, joiners, selectors, tag
+/// characters). No valid address holds one: [`check_addr_spec`] takes ASCII
+/// only, and a quoted local part could carry one to show a reversed or
+/// clean-looking look-alike of another address. Taken on its own: a ZWNJ or
+/// ZWJ that an internationalised domain may hold where it is, is kept by
+/// [`address_chars`] (#2583).
+#[must_use]
+pub fn hidden_in_address(c: char) -> bool {
+    c.is_control()
+        || matches!(c, '\u{2028}' | '\u{2029}')
+        || crate::is_bidi_control(c)
+        || crate::is_invisible(c)
+}
+
+/// `address` with each [`hidden_in_address`] character as U+FFFD and
+/// nothing else changed, so a forged address shows visibly wrong at the
+/// spot and is never cleaned into another, valid one (#2561, #2563). The
+/// text keeps its length in chars, so a caller may cut the result; cut the
+/// address first and a joiner's context is lost (#2612 review).
+///
+/// Except a ZWNJ or ZWJ in the domain where IDNA2008 allows it (#2583): the
+/// CONTEXTJ rules of RFC 5892 Appendix A.1 and A.2, after a virama or (ZWNJ
+/// only) between joining letters, as in Persian or an Indic script. An
+/// address received over EAI (RFC 6532) shows as it is. In a label with any
+/// other hidden character, or in the local part, it is still U+FFFD.
+#[must_use]
+pub fn address_chars(address: &str) -> String {
+    address_chars_cut(address, usize::MAX)
+}
+
+/// [`address_chars`] of the whole `address`, cut to its first `max_chars`
+/// chars (#2612 review). A joiner is decided by the domain after the last
+/// `@`, which a cut made first could drop; only the domain is read for
+/// that, so a long address costs no more than the part that is shown.
+#[must_use]
+pub fn address_chars_cut(address: &str, max_chars: usize) -> String {
+    let kept = joiners_kept(address);
+    address
+        .char_indices()
+        .take(max_chars)
+        .map(|(i, c)| {
+            // `kept` is in ascending order: a search, so a domain of many
+            // joiners costs no more than a scan per character (self-review).
+            if hidden_in_address(c) && kept.binary_search(&i).is_err() {
+                '\u{FFFD}'
+            } else {
+                c
+            }
+        })
+        .collect()
+}
+
+/// Whether [`address_chars`] shows a U+FFFD in `address`: a hidden
+/// character, or a U+FFFD already there.
+fn shows_hidden(address: &str) -> bool {
+    address.contains('\u{FFFD}') || address_chars(address).contains('\u{FFFD}')
+}
+
+/// Longer than any domain can be in UTF-8: 253 A-label octets come from at
+/// most a few hundred code points of 4 bytes or fewer.
+const MAX_IDN_DOMAIN_BYTES: usize = 1024;
+
+/// ZWNJ or ZWJ: the two hidden characters an internationalised domain may
+/// hold where IDNA2008's CONTEXTJ rules allow it (#2583).
+#[must_use]
+pub fn is_idn_joiner(c: char) -> bool {
+    matches!(c, '\u{200C}' | '\u{200D}')
+}
+
+/// The byte offsets in `address`, in ascending order, of the joiners its
+/// domain (after the last `@`) may hold where they are (#2583). A label's
+/// joiners are kept only when UTS #46 processing, which applies CONTEXTJ
+/// (`CheckJoiners`), finds no error in the label and keeps every one of
+/// them, and the label has no other hidden character: one refused joiner
+/// shows them all, never the reverse.
+fn joiners_kept(address: &str) -> Vec<usize> {
+    let Some(at) = address.rfind('@') else {
+        return Vec::new();
+    };
+    let domain_start = at + 1;
+    idn_joiners_kept(address.get(domain_start..).unwrap_or_default())
+        .into_iter()
+        .map(|i| domain_start + i)
+        .collect()
+}
+
+/// The byte offsets in `domain`, in ascending order, of the joiners it may
+/// hold where they are: [`address_chars`]'s rule for an address's domain,
+/// for text that is only a domain, such as one a display name claims
+/// (#2614).
+#[must_use]
+pub fn idn_joiners_kept(domain: &str) -> Vec<usize> {
+    // Far past the longest domain (253 octets as an A-label): none is kept,
+    // so a hostile one costs a length check, not IDNA (#2612 review).
+    if domain.len() > MAX_IDN_DOMAIN_BYTES || !domain.chars().any(is_idn_joiner) {
+        return Vec::new();
+    }
+    let count = |s: &str| s.chars().filter(|&c| is_idn_joiner(c)).count();
+    let mut kept = Vec::new();
+    let mut start = 0;
+    for label in domain.split('.') {
+        let joiners = count(label);
+        let clean = !label
+            .chars()
+            .any(|c| hidden_in_address(c) && !is_idn_joiner(c));
+        if joiners > 0 && clean && {
+            let (shown, checked) = idna::domain_to_unicode(label);
+            checked.is_ok() && count(&shown) == joiners
+        } {
+            kept.extend(
+                label
+                    .char_indices()
+                    .filter(|&(_, c)| is_idn_joiner(c))
+                    .map(|(i, _)| start + i),
+            );
+        }
+        start += label.len() + 1;
+    }
+    kept
+}
+
 /// Parses one trimmed, non-empty entry.
 fn parse_entry(text: &str) -> Result<Address, AddressProblem> {
     // Checked first, so a line break is always reported as such and never
-    // reaches a header (AGENTS.md §4.6). A tab is only spacing.
-    if text.chars().any(|c| c.is_control() && c != '\t') {
+    // reaches a header (AGENTS.md §4.6). A tab is only spacing. The address
+    // itself gets the wider [`hidden_in_address`] check in
+    // [`check_addr_spec`]; a name keeps what it could hold before (#2563
+    // self-review: a right-to-left name wrapped in an embedding or an
+    // isolate, as other apps paste it, still sends, and an incoming
+    // Disposition-Notification-To or Return-Path with one is still read).
+    // The line and paragraph separators are checked here, on the whole
+    // entry, because `trim` would take one off the end of the address
+    // before that check saw it.
+    if text
+        .chars()
+        .any(|c| (c.is_control() && c != '\t') || matches!(c, '\u{2028}' | '\u{2029}'))
+    {
         return Err(AddressProblem::ControlCharacter);
     }
     let (name, address) = match text.rfind('<') {
@@ -208,6 +344,12 @@ fn parse_entry(text: &str) -> Result<Address, AddressProblem> {
             (name, after.get(..close).unwrap_or_default().trim())
         }
         _ => {
+            // The whole entry is the address: a hidden character in it is
+            // that problem, even in a quoted local part this parser
+            // doesn't take (#2563).
+            if shows_hidden(text) {
+                return Err(AddressProblem::ControlCharacter);
+            }
             if text.contains('"') || text.contains('>') {
                 return Err(AddressProblem::Malformed);
             }
@@ -294,7 +436,10 @@ fn is_atext(c: char) -> bool {
 /// host name (RFC 1035 §2.3.1, RFC 5321 §4.1.2), within the RFC 5321 size
 /// limits. Used both for typed input and before building a message.
 pub fn check_addr_spec(address: &str) -> Result<(), AddressProblem> {
-    if address.chars().any(|c| c.is_control()) {
+    // A hidden character, or its U+FFFD, is one accurate problem wherever
+    // it is (#2563): never `NonAscii` or `InvalidLocalPart`, which would
+    // read as a typo.
+    if shows_hidden(address) {
         return Err(AddressProblem::ControlCharacter);
     }
     if !address.is_ascii() {
@@ -448,6 +593,146 @@ mod tests {
         }
     }
 
+    /// #2563: every character that hides or reorders part of an address is
+    /// one problem, wherever it sits in the address; in a name, a bidi
+    /// mark, an embedding, an isolate or a joiner is not.
+    #[test]
+    fn a_hidden_character_in_an_address_is_a_control_character() {
+        let flagged = [
+            "\"x\u{202e}gro.elpmaxe@evil\"@example.net",
+            "ann@example\u{2028}.org",
+            "ann\u{2029}@example.org",
+            "a\u{200e}nn@example.org",
+            "ann@exa\u{200f}mple.org",
+            "a\u{200b}nn@example.org",
+            "ann@exam\u{200b}ple.org",
+            "a\u{200d}nn@example.org",
+            "ann\u{feff}@example.org",
+            "ann\u{fe0f}@example.org",
+            "ann\u{e0041}@example.org",
+            "ann@compa\u{1b}ny.example.com",
+            "ann\u{85}@example.org",
+            "ann\u{7f}@example.org",
+            "Ann <a\u{200b}nn@example.org>",
+            "Ann <ann@example.org\u{2028}>",
+            "Ann <ann@compa\u{FFFD}ny.example.com>",
+            "ann@compa\u{FFFD}ny.example.com",
+            "\"x\u{FFFD}gro.elpmaxe@evil\"@example.net",
+            "\"a\u{200b}b\"@example.net",
+        ];
+        for input in flagged {
+            let split = split_address_list(input, true);
+            assert_eq!(
+                split.entries[0].result,
+                Err(AddressProblem::ControlCharacter),
+                "input: {input:?}"
+            );
+        }
+        for kept in [
+            "\u{5e9}\u{5dc}\u{5d5}\u{5dd}\u{200f} <ann@example.org>",
+            "Ann \u{1f468}\u{200d}\u{1f469} <ann@example.org>",
+            "Ann\u{202e} <ann@example.org>",
+            "\"Ann\u{2066}\" <ann@example.org>",
+            "\u{2068}Ann\u{2069} <ann@example.org>",
+            "\"\u{202b}\u{5e9}\u{5dc}\u{5d5}\u{5dd}\u{202c}\" <ann@example.org>",
+            "Zo\u{eb} <zoe@example.org>",
+        ] {
+            assert!(
+                split_address_list(kept, true).entries[0].result.is_ok(),
+                "input: {kept:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn address_chars_shows_each_hidden_character_and_keeps_the_rest() {
+        assert_eq!(
+            address_chars("ceo@compa\u{1b}ny.example.com"),
+            "ceo@compa\u{FFFD}ny.example.com"
+        );
+        assert_eq!(
+            address_chars("\"x\u{202e}gro.elpmaxe@evil\"@example.net"),
+            "\"x\u{FFFD}gro.elpmaxe@evil\"@example.net"
+        );
+        assert_eq!(
+            address_chars("\"a b\"@x\t\u{200b}"),
+            "\"a b\"@x\u{FFFD}\u{FFFD}"
+        );
+        assert_eq!(
+            address_chars("zo\u{eb}@b\u{fc}cher.de"),
+            "zo\u{eb}@b\u{fc}cher.de"
+        );
+    }
+
+    /// #2583: a ZWNJ or ZWJ that IDNA2008's CONTEXTJ rules allow in a
+    /// domain label (RFC 5892 Appendix A.1, A.2) shows as it is; anywhere
+    /// else it is still U+FFFD.
+    #[test]
+    fn address_chars_keeps_a_joiner_an_idn_domain_allows() {
+        // Persian: ZWNJ between Farsi yeh and khah, both dual joining.
+        let persian = "ali@\u{0645}\u{06cc}\u{200c}\u{062e}\u{0648}\u{0627}\u{0647}\u{0645}.ir";
+        assert_eq!(address_chars(persian), persian);
+        // Devanagari: ZWJ (and ZWNJ) after a virama.
+        let hindi = "ali@\u{0915}\u{094d}\u{200d}\u{0937}.\u{0915}\u{094d}\u{200c}\u{0937}.in";
+        assert_eq!(address_chars(hindi), hindi);
+        // Latin letters don't join: shown.
+        assert_eq!(
+            address_chars("ali@exa\u{200c}mple.com"),
+            "ali@exa\u{FFFD}mple.com"
+        );
+        assert_eq!(
+            address_chars("ali@exa\u{200d}mple.com"),
+            "ali@exa\u{FFFD}mple.com"
+        );
+        // ZWJ between Persian letters: only after a virama.
+        assert_eq!(
+            address_chars("ali@\u{06cc}\u{200d}\u{062e}.ir"),
+            "ali@\u{06cc}\u{FFFD}\u{062e}.ir"
+        );
+        // In the local part, at a label's start, or beside another hidden
+        // character: shown.
+        assert_eq!(
+            address_chars("\u{06cc}\u{200c}\u{062e}@example.ir"),
+            "\u{06cc}\u{FFFD}\u{062e}@example.ir"
+        );
+        assert_eq!(
+            address_chars("ali@\u{200c}\u{062e}.ir"),
+            "ali@\u{FFFD}\u{062e}.ir"
+        );
+        assert_eq!(
+            address_chars("ali@\u{06cc}\u{200c}\u{062e}\u{200b}.ir"),
+            "ali@\u{06cc}\u{FFFD}\u{062e}\u{FFFD}.ir"
+        );
+        // A label IDNA refuses for another reason (it starts with a
+        // combining mark, UTS #46 4.1 criterion 6) shows its joiners too.
+        assert_eq!(
+            address_chars("ali@\u{0301}\u{06cc}\u{200c}\u{062e}.ir"),
+            "ali@\u{0301}\u{06cc}\u{FFFD}\u{062e}.ir"
+        );
+        // A cut keeps the whole address's marks; a domain past any real
+        // length keeps no joiner.
+        let cut = address_chars_cut(
+            &format!("\"{}@\u{0915}\u{094d}\u{200d}\"@x.org", "a".repeat(10)),
+            15,
+        );
+        assert_eq!(
+            cut,
+            format!("\"{}@\u{0915}\u{094d}\u{FFFD}", "a".repeat(10))
+        );
+        let huge = format!("a@{}.ir", "\u{06cc}\u{200c}\u{062e}".repeat(200));
+        assert!(address_chars(&huge).contains('\u{FFFD}'));
+        // Many allowed joiners in one domain.
+        let long = format!("a@{}.ir", "\u{06cc}\u{200c}\u{062e}".repeat(20));
+        assert_eq!(address_chars(&long), long);
+        // Typed, it isn't a hidden character: only an address this app
+        // can't send to yet.
+        assert_eq!(check_addr_spec(persian), Err(AddressProblem::NonAscii));
+        assert_eq!(
+            check_addr_spec("ali@exa\u{200c}mple.com"),
+            Err(AddressProblem::ControlCharacter)
+        );
+    }
+
     #[test]
     fn reports_positions_of_bad_entries_among_good_ones() {
         let got = parse_address_list("a@example.org, nope, b@example.org; x@");
@@ -536,6 +821,16 @@ mod tests {
                     }
                 }
                 let _ = split_address_list(&s, false);
+            }
+
+            /// #2563: a valid address, and so any address with nothing
+            /// hidden in it, comes out of [`address_chars`] byte for byte.
+            #[test]
+            fn address_chars_keeps_a_valid_address(
+                s in "[a-zA-Z0-9!#$%&'*+/=?^_`{|}~-]{1,20}(\\.[a-z0-9]{1,8}){0,2}@[a-z0-9]{1,15}(\\.[a-z]{2,6}){1,2}"
+            ) {
+                prop_assert!(check_addr_spec(&s).is_ok(), "{s}");
+                prop_assert_eq!(address_chars(&s), s);
             }
         }
     }

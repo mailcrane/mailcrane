@@ -11,6 +11,7 @@ import androidx.browser.customtabs.CustomTabsIntent
 import app.mailcrane.BuildConfig
 import app.mailcrane.core.OAuthFailure
 import app.mailcrane.core.OAuthProviderConfig
+import app.mailcrane.core.isWellFormedUtf16
 import app.mailcrane.core.oauthBegin
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
@@ -201,7 +202,7 @@ object OAuthSignIn {
     ): Long? {
         val url =
             try {
-                Uri.parse(oauthBegin(provider, loginHint).url)
+                Uri.parse(oauthBegin(provider, hintToSend(loginHint)).url)
             } catch (_: OAuthFailure) {
                 return null
             }
@@ -209,6 +210,14 @@ object OAuthSignIn {
         if (!open(context, url)) return null
         return begin(owner, url.getQueryParameter("state"))
     }
+
+    /**
+     * The login hint passed to the core: none for one that isn't well-formed UTF-16 (#2565 review). The email field
+     * takes a pasted lone surrogate, and the core's string converter would throw on it, outside the `OAuthFailure`
+     * [start] catches, and take the app down. A hint only fills in the provider's sign-in page, so it can go.
+     */
+    @VisibleForTesting
+    internal fun hintToSend(loginHint: String?): String? = loginHint?.takeIf { isWellFormedUtf16(it) }
 
     // The tab opens in a task of its own (#1953 review): MainActivity is singleTask, so a launcher tap brings
     // its task back to MainActivity and closes what's above it, which would close a tab left open there while
@@ -232,7 +241,133 @@ object OAuthSignIn {
             }
         }
 
-    /** Whether [uri] is a redirect to us at all (the core checks the rest, `state` first). */
+    /**
+     * Whether [uri] is a redirect to us at all (the core checks the rest, `state` first). Our
+     * redirect has no authority (RFC 8252 §7.1), so one naming a host, a port or userinfo is
+     * refused, as the core refuses it (#2505); an empty authority (`app.mailcrane:///...`) names
+     * none. Any authority text counts, even one Android reads as no host, no port and no userinfo
+     * (`app.mailcrane://@/`, `://:/`): the core refuses those too (#2537 review).
+     * The path is compared as written, as the core compares it: `/%6Fauth2redirect` isn't ours.
+     */
     fun isRedirect(uri: Uri?): Boolean =
-        uri != null && uri.scheme == REDIRECT_URI.substringBefore(':') && uri.path == REDIRECT_URI.substringAfter(':')
+        uri != null &&
+            uri.scheme == REDIRECT_URI.substringBefore(':') &&
+            uri.encodedAuthority.isNullOrEmpty() &&
+            uri.encodedPath == REDIRECT_URI.substringAfter(':')
+
+    /**
+     * Whether a redirect [isRedirect] accepted answers its sign-in: it carries a code or an error
+     * (RFC 6749 §4.1.2). One with neither is ignored, not handed to the core or reported (#2504
+     * review): the core refuses it and keeps the sign-in open, so the real redirect that follows
+     * must still find its screen waiting.
+     *
+     * One whose text isn't well-formed UTF-16 is ignored too (#2559): another app can send a lone
+     * surrogate, which no browser redirect holds, and the core's string converter would throw on it,
+     * outside the `OAuthFailure` the activity catches, and take the app down.
+     */
+    fun answersSignIn(uri: Uri?): Boolean {
+        if (uri == null || !uri.isHierarchical || !isWellFormedUtf16(uri.toString())) return false
+        // The core trims spaces and C0 controls from both ends of the whole URL first (#2542 review): with no
+        // fragment, the end of the URL is the end of the query.
+        val query = uri.encodedQuery ?: return false
+        return answersInQuery(if (uri.encodedFragment == null) query.trimEnd { it <= ' ' } else query)
+    }
+
+    /**
+     * Whether [rawQuery] carries an `error` or a non-empty first `code`, read as the core's `redirect_query` reads
+     * it (#2542), not as [Uri.getQueryParameter] does: that keeps a tab or newline and turns bytes that aren't
+     * UTF-8 into U+FFFD, so a code the core reads as empty looked non-empty here, and the screen got `Failed` for a
+     * sign-in the core kept open. Names are decoded too: `%65rror` is an `error` to the core.
+     */
+    @VisibleForTesting
+    internal fun answersInQuery(rawQuery: String?): Boolean {
+        var codeSeen = false
+        var hasCode = false
+        for (pair in rawQuery.orEmpty().split('&')) {
+            if (pair.isEmpty()) continue
+            val key = pair.substringBefore('=')
+            val value = if ('=' in pair) pair.substringAfter('=') else ""
+            if (formDecodes(key, "error")) return true
+            if (!codeSeen && formDecodes(key, "code")) {
+                codeSeen = true
+                hasCode = formDecodedLength(value) > 0
+            }
+        }
+        return hasCode
+    }
+
+    /** Whether [raw] form-decodes to exactly [name]. */
+    private fun formDecodes(
+        raw: String,
+        name: String,
+    ): Boolean {
+        val bytes = formDecode(raw) ?: return false
+        return bytes.contentEquals(name.toByteArray(Charsets.UTF_8)).also { bytes.fill(0) }
+    }
+
+    /** How many bytes [raw] form-decodes to: 0 when they aren't UTF-8, as the core makes the value empty then. */
+    private fun formDecodedLength(raw: String): Int {
+        val bytes = formDecode(raw) ?: return 0
+        return bytes.size.also { bytes.fill(0) }
+    }
+
+    /**
+     * The core's `form_decode`: tabs and newlines dropped first (so one inside an escape doesn't split it), `+` a
+     * space, `%XX` a byte, an escape that isn't one kept as it is; null when the bytes aren't UTF-8. It works in one
+     * buffer, decoding in place, and wipes that buffer and the one it checks UTF-8 into before it returns (#2558
+     * review); the redirect `String` it reads can't be wiped.
+     */
+    private fun formDecode(raw: String): ByteArray? {
+        val buf = raw.toByteArray(Charsets.UTF_8)
+        var size = 0
+        for (b in buf) {
+            if (b != TAB && b != LF && b != CR) buf[size++] = b
+        }
+        // What is written never runs ahead of what is read, so the bytes still to read stay as they were.
+        var n = 0
+        var i = 0
+        while (i < size) {
+            val b = buf[i]
+            val hi = if (i + 1 < size) hexValue(buf[i + 1]) else null
+            val lo = if (i + 2 < size) hexValue(buf[i + 2]) else null
+            when {
+                b == PLUS -> buf[n++] = SPACE
+                b == PERCENT && hi != null && lo != null -> {
+                    buf[n++] = (hi shl 4 or lo).toByte()
+                    i += 2
+                }
+                else -> buf[n++] = b
+            }
+            i++
+        }
+        val bytes = buf.copyOf(n)
+        buf.fill(0)
+        // UTF-8 gives at most one char per byte, so this buffer is big enough.
+        val chars = java.nio.CharBuffer.allocate(n)
+        val decoder =
+            Charsets.UTF_8
+                .newDecoder()
+                .onMalformedInput(java.nio.charset.CodingErrorAction.REPORT)
+                .onUnmappableCharacter(java.nio.charset.CodingErrorAction.REPORT)
+        val utf8 =
+            !decoder.decode(java.nio.ByteBuffer.wrap(bytes), chars, true).isError &&
+                !decoder.flush(chars).isError
+        chars.array().fill('\u0000')
+        return if (utf8) bytes else null.also { bytes.fill(0) }
+    }
+
+    private fun hexValue(b: Byte): Int? =
+        when (val c = b.toInt().toChar()) {
+            in '0'..'9' -> c - '0'
+            in 'a'..'f' -> c - 'a' + 10
+            in 'A'..'F' -> c - 'A' + 10
+            else -> null
+        }
+
+    private const val TAB = '\t'.code.toByte()
+    private const val LF = '\n'.code.toByte()
+    private const val CR = '\r'.code.toByte()
+    private const val PLUS = '+'.code.toByte()
+    private const val SPACE = ' '.code.toByte()
+    private const val PERCENT = '%'.code.toByte()
 }

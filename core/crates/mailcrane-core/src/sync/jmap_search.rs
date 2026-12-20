@@ -8,7 +8,7 @@ use std::collections::{BTreeSet, HashMap, HashSet};
 use mailcrane_jmap::JmapSearch;
 use mailcrane_store::{FolderId, MessageHeader, MessageId};
 
-use super::{JmapSyncer, SyncError, EMAIL};
+use super::{Floors, JmapSyncer, SyncError, EMAIL};
 use crate::events::CoreEvent;
 use crate::search::SearchQuery;
 use crate::sync::search::{in_scope, MAX_NEW};
@@ -187,32 +187,12 @@ impl JmapSyncer<'_> {
         let emails = self.get_in_batches(ids).await?.emails;
         let mut changed: BTreeSet<FolderId> = BTreeSet::new();
         let mut held = Vec::new();
-        // Taken before any row is added: a row added here would be its own
-        // folder's floor otherwise.
-        let mut floors: HashMap<FolderId, Option<i64>> = HashMap::new();
-        for (folder, _) in self.store.jmap_mailboxes(self.account)? {
-            floors.insert(folder, self.store.jmap_paged_floor(folder)?);
-        }
+        // A row `place` adds in another folder, older than any that folder's
+        // paging stored, is listed as a search's row with it, as the ones
+        // stored above are (#1572 review, #2535 review).
+        let mut floors = Floors::new();
         for e in &emails {
-            let before: HashSet<MessageId> = self
-                .store
-                .jmap_rows(self.account, &e.id)?
-                .into_iter()
-                .map(|r| r.message_id)
-                .collect();
-            self.place(e, &mut changed, &mut held)?;
-            // A row it adds in another folder, older than any that folder's
-            // paging stored, is listed as a search's row, as the ones stored
-            // above are (#1572 review).
-            for row in self.store.jmap_rows(self.account, &e.id)? {
-                if before.contains(&row.message_id) {
-                    continue;
-                }
-                let floor = floors.get(&row.folder_id).copied().flatten();
-                if floor.is_none_or(|f| e.received_at < f) {
-                    self.store.mark_jmap_search_rows(&[row.message_id])?;
-                }
-            }
+            self.place(e, false, &mut floors, &mut changed, &mut held)?;
         }
         for folder in changed {
             self.listener

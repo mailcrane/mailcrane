@@ -293,6 +293,7 @@ fn text_state_upgrade_from_0060_backfills_downloaded_bodies() -> R {
     Connection::open(&path)?.execute_batch(
         "DROP TRIGGER drafts_upload_leftover;
          DROP TABLE jmap_search_rows;
+             DROP TABLE jmap_paging;
          DROP TABLE draft_upload_leftovers;
          ALTER TABLE drafts DROP COLUMN upload_folder_id;
          ALTER TABLE drafts DROP COLUMN upload_uidvalidity;
@@ -314,7 +315,7 @@ fn text_state_upgrade_from_0060_backfills_downloaded_bodies() -> R {
          PRAGMA user_version = 60;",
     )?;
     let store = Store::open(&path)?;
-    assert_eq!(store.schema_version()?, 68);
+    assert_eq!(store.schema_version()?, 72);
     let conn = Connection::open(&path)?;
     let state = |id: MessageId| -> Result<i64, rusqlite::Error> {
         conn.query_row(

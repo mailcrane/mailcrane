@@ -138,6 +138,7 @@ import app.mailcrane.core.TrustKind
 import app.mailcrane.core.sanitizeFilename
 import app.mailcrane.security.CryptoUi
 import app.mailcrane.settings.MarkReadMode
+import app.mailcrane.settings.RuleDraft
 import app.mailcrane.ui.components.CollectPending
 import app.mailcrane.ui.components.ColourFlagSheet
 import app.mailcrane.ui.components.MailcraneTopBar
@@ -212,6 +213,7 @@ fun MessageScreen(
     }
     val context = LocalContext.current
     val snackbar = remember { SnackbarHostState() }
+    val snackbarScope = rememberCoroutineScope()
     val resources = LocalResources.current
     // An unsubscribe email the dialog can send straight away (#1057): only from the message's own account, never
     // the screen's (#1785); when that isn't known, the dialog's Unsubscribe opens compose as before.
@@ -391,6 +393,13 @@ fun MessageScreen(
     LaunchedEffect(receipts) {
         receipts.failures.collect { snackbar.showSnackbar(resources.getString(R.string.receipt_failed)) }
     }
+    // Say what the tap did (#2572): the card goes either way.
+    LaunchedEffect(receipts) {
+        receipts.answers.collect {
+            val text = if (it.sent) R.string.receipt_sent else R.string.receipt_declined
+            snackbar.showSnackbar(resources.getString(text))
+        }
+    }
     val receiptAnswering =
         open?.message?.takeIf { it.accountId > 0 && receiptOffer(it, receiptsAnswered) != null }?.let { m ->
             ReceiptAnswering(
@@ -436,11 +445,16 @@ fun MessageScreen(
                 onCreateRule =
                     onCreateRule?.let { create ->
                         {
-                            (state as? MessageState.Ready)
-                                ?.message
-                                ?.from
-                                ?.email
-                                ?.let(create)
+                            (state as? MessageState.Ready)?.message?.from?.email?.let { sender ->
+                                // A sender shown with U+FFFD can't be matched (#2585): say so, not a dead rule.
+                                if (RuleDraft.canMatchSender(sender)) {
+                                    create(sender)
+                                } else {
+                                    snackbarScope.launch {
+                                        snackbar.showSnackbar(resources.getString(R.string.rules_sender_hidden_chars))
+                                    }
+                                }
+                            }
                         }
                     },
             ),

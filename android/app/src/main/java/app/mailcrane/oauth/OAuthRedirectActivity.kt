@@ -7,6 +7,7 @@ import android.os.Bundle
 import app.mailcrane.MainActivity
 import app.mailcrane.core.OAuthFailure
 import app.mailcrane.core.oauthComplete
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
@@ -25,7 +26,7 @@ class OAuthRedirectActivity : Activity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         val uri = intent?.data
-        if (OAuthSignIn.isRedirect(uri)) {
+        if (OAuthSignIn.isRedirect(uri) && OAuthSignIn.answersSignIn(uri)) {
             val redirect = uri.toString()
             // The sign-in this redirect answers, found by its own `state`, so its result lands on that sign-in only
             // (#1150). One this process didn't start is still handed to the core, which refuses it, but its result
@@ -39,6 +40,13 @@ class OAuthRedirectActivity : Activity() {
                         OAuthResult.SignedIn(complete(redirect))
                     } catch (e: OAuthFailure) {
                         OAuthResult.Failed(e)
+                    } catch (e: CancellationException) {
+                        throw e
+                    } catch (_: Exception) {
+                        // Anything else the binding throws: text UniFFI can't encode (answersSignIn keeps it away
+                        // from the core, #2559) or an internal error. This activity takes redirects from any app, so
+                        // the sign-in fails like a refused redirect rather than taking the app down.
+                        OAuthResult.Failed(null)
                     }
                 OAuthSignIn.report(result, attempt, owner)
             }

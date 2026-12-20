@@ -63,7 +63,7 @@ pub const MAX_PASSPHRASE_BYTES: usize = 1024;
 pub const MIN_PASSPHRASE_BYTES: usize = 8;
 
 /// The most memory an Argon2 S2K (RFC 9580 §3.7.1.4) may ask for before
-/// [`unlock`] refuses the key as `Unsupported`, as the exponent of KiB:
+/// [`unlock`] refuses the key as [`KeyError::TooCostly`], as the exponent of KiB:
 /// 2^18 KiB is 256 MiB, four times rPGP's own default for new keys. rPGP's own
 /// limit is 2 GiB, more than a phone has to give, so a hostile key file could
 /// get the app killed on import; and an exponent of 32 or more overflows in
@@ -133,6 +133,17 @@ pub enum KeyError {
     /// `--export-secret-subkeys` writes (S2K type 101, "gnu-dummy").
     #[error("part of the secret key is missing (a GnuPG stub)")]
     StubbedSecret,
+    /// The key's Argon2 passphrase protection asks for more memory or passes
+    /// than [`MAX_ARGON2_MEMORY_EXPONENT`] and [`MAX_ARGON2_PASSES`] allow: it
+    /// can't be unlocked on a phone, whatever the passphrase (#2116).
+    #[error("the passphrase protection needs more memory or time than a phone has")]
+    TooCostly,
+    /// Every protected part of one file is within [`MAX_ARGON2_MEMORY_EXPONENT`]
+    /// and [`MAX_ARGON2_PASSES`], but together they ask for more Argon2 work
+    /// than twice one part's most: fewer passes on each part, or fewer
+    /// protected parts, would fit (#2116).
+    #[error("the file's keys together need more passphrase work than a phone has")]
+    TooCostlyTogether,
     /// Something this version doesn't support.
     #[error("not supported: {what}")]
     Unsupported {
@@ -451,17 +462,11 @@ fn check_s2k_cost(key: &SignedSecretKey) -> Result<(), KeyError> {
     for s2k in protected_parts(key) {
         if let Some(StringToKey::Argon2 { t, m_enc, .. }) = s2k {
             if *m_enc > MAX_ARGON2_MEMORY_EXPONENT || *t > MAX_ARGON2_PASSES {
-                return Err(too_costly());
+                return Err(KeyError::TooCostly);
             }
         }
     }
     Ok(())
-}
-
-fn too_costly() -> KeyError {
-    KeyError::Unsupported {
-        what: "an Argon2 passphrase protection this costly",
-    }
 }
 
 /// The S2K of each passphrase-protected part of `key` (`None` for a legacy
@@ -486,8 +491,10 @@ fn protected_parts(key: &SignedSecretKey) -> impl Iterator<Item = Option<&String
 /// Whether unlocking every key in `keys` (one file) costs no more than a
 /// phone can give: each part within [`MAX_ARGON2_MEMORY_EXPONENT`] and
 /// [`MAX_ARGON2_PASSES`], at most [`MAX_PROTECTED_PARTS`] protected parts,
-/// and twice one part's most Argon2 work in all. `Unsupported` otherwise,
-/// checked before any key derivation, so a hostile file can't hang an import.
+/// and twice one part's most Argon2 work in all. `TooCostly` for one part's
+/// memory or passes, `TooCostlyTogether` for the work in all, `Unsupported`
+/// for the count; all are checked before any key derivation, so a hostile
+/// file can't hang an import.
 pub fn check_unlock_cost(keys: &[ParsedKey]) -> Result<(), KeyError> {
     let mut parts = 0usize;
     let mut work = 0u64;
@@ -509,7 +516,7 @@ pub fn check_unlock_cost(keys: &[ParsedKey]) -> Result<(), KeyError> {
         });
     }
     if work > MAX_ARGON2_WORK {
-        return Err(too_costly());
+        return Err(KeyError::TooCostlyTogether);
     }
     Ok(())
 }

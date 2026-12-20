@@ -255,3 +255,306 @@ fn replies_and_forwards_quote_the_folded_history_too() {
         forward.body_text
     );
 }
+
+/// An HTML message whose text spells control characters as entities.
+fn html_with_controls() -> ParsedMessage {
+    mailcrane_mime::parse_message(
+        b"From: Ana <ana@example.net>\r\nTo: me@example.org\r\nSubject: s\r\n\
+          MIME-Version: 1.0\r\nContent-Type: text/html; charset=utf-8\r\n\r\n\
+          <p>Ann&#x1B;[31m<br>Bob&#13;</p>\r\n",
+    )
+    .expect("parse")
+}
+
+/// No control character but a line feed in `body`.
+fn assert_no_controls(body: &str) {
+    assert!(
+        !body.chars().any(|c| c != '\n' && c.is_control()),
+        "{body:?}"
+    );
+}
+
+/// #2539: a reply quotes an HTML message's text without the control
+/// characters its entities spelled.
+#[test]
+fn a_reply_quotes_no_control_character_an_entity_spelled() {
+    let reply = draft(&html_with_controls(), ReplyKind::Reply);
+    assert_no_controls(&reply.body_text);
+    assert!(
+        reply.body_text.contains("> Ann[31m\n> Bob\n"),
+        "{:?}",
+        reply.body_text
+    );
+}
+
+/// #2539: so does a forward.
+#[test]
+fn a_forward_carries_no_control_character_an_entity_spelled() {
+    let forward = draft(&html_with_controls(), ReplyKind::Forward);
+    assert_no_controls(&forward.body_text);
+    assert!(
+        forward.body_text.ends_with("\nAnn[31m\nBob\n"),
+        "{:?}",
+        forward.body_text
+    );
+}
+
+/// #2539 self-review: a quote keeps the original's tabs and bidi marks.
+#[test]
+fn a_quote_keeps_tabs_and_bidi_marks() {
+    let mut o = original();
+    o.text_plain = Some("a\tb\n\u{5DE}\u{200F} 50$\n".into());
+    let reply = draft(&o, ReplyKind::Reply);
+    assert!(
+        reply.body_text.ends_with("> a\tb\n> \u{5DE}\u{200F} 50$\n"),
+        "{:?}",
+        reply.body_text
+    );
+}
+
+#[test]
+fn a_quote_has_no_bidi_override_or_line_separator() {
+    // #2550 review: U+202E would reverse the quoted line, and U+2028 would
+    // break it with no `> ` on the second half.
+    let mut o = original();
+    o.text_plain = Some("ok\u{2028}I agree\n\u{202E}gnp.exe\n".into());
+    let reply = draft(&o, ReplyKind::Reply);
+    assert!(
+        reply.body_text.ends_with("> ok\n> I agree\n> gnp.exe\n"),
+        "{:?}",
+        reply.body_text
+    );
+}
+
+/// #2549: a Subject with control characters, decoded from an encoded word
+/// or holding a line break as it is (a JMAP server's `subject`), stays on
+/// one line in a reply and forward, so the forwarded block gets no extra
+/// `To:` line.
+#[test]
+fn a_subject_with_a_decoded_line_break_stays_on_one_line() {
+    let raw = b"From: Ana <ana@example.net>\r\n\
+To: me@example.org\r\n\
+Subject: =?utf-8?q?Hi=0D=0ATo:_boss@example.org=1B=07?=\r\n\
+Message-ID: <m9@example.net>\r\n\
+\r\n\
+noon?\r\n";
+    let parsed = mailcrane_mime::parse_message(raw).expect("parse");
+    // The parser leaves the decoded ESC and BEL in.
+    assert!(
+        parsed
+            .subject
+            .as_deref()
+            .is_some_and(|s| s.chars().any(char::is_control)),
+        "{:?}",
+        parsed.subject
+    );
+    let mut as_is = original();
+    as_is.subject = Some("Hi\r\nTo: boss@example.org\u{1B}\u{7}".into());
+    for o in [parsed, as_is] {
+        let shown = if o.subject.as_deref().is_some_and(|s| s.contains('\n')) {
+            "Hi To: boss@example.org"
+        } else {
+            "HiTo: boss@example.org"
+        };
+        assert_eq!(draft(&o, ReplyKind::Reply).subject, format!("Re: {shown}"));
+        let forward = draft(&o, ReplyKind::Forward);
+        assert_eq!(forward.subject, format!("Fwd: {shown}"));
+        assert!(
+            forward.body_text.contains(&format!("\nSubject: {shown}\n")),
+            "{}",
+            forward.body_text
+        );
+        assert!(
+            !forward.body_text.contains("\nTo: boss@example.org"),
+            "{}",
+            forward.body_text
+        );
+        assert!(!forward.body_text.contains(['\u{1B}', '\u{7}']));
+    }
+}
+
+/// #2556: a display name with a line separator (U+2028) or a bidi
+/// override can't add a header line to a forwarded block, or reverse one.
+#[test]
+fn a_name_with_a_line_separator_stays_on_its_line() {
+    let raw = "From: =?utf-8?q?Ana=E2=80=A8To:_boss@example.org?= <ana@example.net>\r\n\
+To: =?utf-8?q?Me=E2=80=AEgro?= <me@example.org>\r\n\
+Subject: Lunch\r\n\
+Message-ID: <m10@example.net>\r\n\
+\r\n\
+noon?\r\n";
+    let parsed = mailcrane_mime::parse_message(raw.as_bytes()).expect("parse");
+    let forward = draft(&parsed, ReplyKind::Forward);
+    assert!(
+        !forward.body_text.contains("\nTo: boss@example.org"),
+        "{}",
+        forward.body_text
+    );
+    assert!(
+        forward
+            .body_text
+            .contains("\nFrom: \"Ana To: boss@example.org\" <ana@example.net>\n"),
+        "{}",
+        forward.body_text
+    );
+    assert!(
+        !forward.body_text.contains(['\u{2028}', '\u{202E}']),
+        "{}",
+        forward.body_text
+    );
+}
+
+/// #2556 self-review: an address whose quoted local part holds a line
+/// separator can't add a line to the forwarded block either.
+#[test]
+fn an_address_with_a_line_separator_stays_on_its_line() {
+    let mut o = original();
+    o.from = vec![addr(
+        None,
+        "\"ana\u{2028}To: boss@example.org\"@example.net",
+    )];
+    let forward = draft(&o, ReplyKind::Forward);
+    assert!(
+        !forward.body_text.contains("\nTo: boss@example.org"),
+        "{}",
+        forward.body_text
+    );
+    assert!(
+        !forward.body_text.contains('\u{2028}'),
+        "{}",
+        forward.body_text
+    );
+}
+
+/// The problem each entry of a field parses back to.
+fn problems(entries: &[String]) -> Vec<Option<mailcrane_mime::AddressProblem>> {
+    entries
+        .iter()
+        .map(|e| {
+            mailcrane_mime::split_address_list(e, true).entries[0]
+                .result
+                .clone()
+                .err()
+        })
+        .collect()
+}
+
+/// #2563: a Reply-To whose quoted local part holds a bidi override shows
+/// in the reply as a problem chip with U+FFFD where the override was, in a
+/// reply and a reply-all alike, and a send with it is refused.
+#[test]
+fn an_address_with_a_bidi_override_is_a_problem_chip_in_a_reply() {
+    let raw = "From: Ana <ana@example.net>\r\n\
+Reply-To: \"x\u{202e}gro.elpmaxe@evil\"@example.net\r\n\
+To: me@example.org\r\n\
+Subject: Lunch\r\n\
+Message-ID: <m11@example.net>\r\n\
+\r\n\
+noon?\r\n";
+    let parsed = mailcrane_mime::parse_message(raw.as_bytes()).expect("parse");
+    for kind in [ReplyKind::Reply, ReplyKind::ReplyAll] {
+        let reply = draft(&parsed, kind);
+        assert_eq!(reply.to.len(), 1, "{kind:?}: {:?}", reply.to);
+        assert!(!reply.to[0].contains('\u{202e}'), "{:?}", reply.to);
+        assert!(reply.to[0].contains('\u{FFFD}'), "{:?}", reply.to);
+        assert_eq!(
+            problems(&reply.to),
+            [Some(mailcrane_mime::AddressProblem::ControlCharacter)]
+        );
+        match crate::compose::validate_recipients(&reply) {
+            Err(crate::compose::SendError::InvalidRecipients(errors)) => {
+                assert_eq!(
+                    errors[0].problem,
+                    mailcrane_mime::AddressProblem::ControlCharacter
+                );
+            }
+            other => panic!("{kind:?}: sent with a hidden character: {other:?}"),
+        }
+    }
+}
+
+/// #2563: each hidden character in a recipient's address, in the name too,
+/// gives a flagged chip; the same address twice is one chip.
+#[test]
+fn every_hidden_character_in_an_address_is_shown_and_flagged() {
+    for email in [
+        "ana@exam\u{2028}ple.net",
+        "a\u{200e}na@example.net",
+        "a\u{200f}na@example.net",
+        "a\u{200b}na@example.net",
+        "ana\u{2029}@example.net",
+        "ana@example.net\r\nBcc: x@example.org",
+    ] {
+        let mut o = original();
+        o.from = vec![addr(Some("Ana\u{202e} \u{2028}"), email), addr(None, email)];
+        let reply = draft(&o, ReplyKind::Reply);
+        assert_eq!(reply.to.len(), 1, "{email:?}: {:?}", reply.to);
+        assert!(reply.to[0].contains('\u{FFFD}'), "{:?}", reply.to);
+        assert!(
+            !reply.to[0].contains(['\u{202e}', '\u{2028}', '\r', '\n']),
+            "{:?}",
+            reply.to
+        );
+        assert_eq!(
+            problems(&reply.to),
+            [Some(mailcrane_mime::AddressProblem::ControlCharacter)],
+            "{email:?}"
+        );
+    }
+}
+
+/// #2563: a look-alike of the user's own address is not taken for it and
+/// left out, and a look-alike of a recipient doesn't stand in for the real
+/// one: both compare the address as it came, not as it is shown.
+#[test]
+fn a_look_alike_of_an_own_or_known_address_is_kept_and_flagged() {
+    let mut o = original();
+    o.to = vec![
+        addr(None, "m\u{200b}e@example.org"),
+        addr(None, "b\u{200b}ob@example.com"),
+        addr(None, "bob@example.com"),
+    ];
+    o.cc = Vec::new();
+    let all = draft(&o, ReplyKind::ReplyAll);
+    assert_eq!(
+        all.to,
+        [
+            "Ana <ana@example.net>",
+            "m\u{FFFD}e@example.org",
+            "b\u{FFFD}ob@example.com",
+            "bob@example.com",
+        ]
+    );
+    assert_eq!(
+        problems(&all.to),
+        [
+            None,
+            Some(mailcrane_mime::AddressProblem::ControlCharacter),
+            Some(mailcrane_mime::AddressProblem::ControlCharacter),
+            None,
+        ]
+    );
+}
+
+/// #2563: an address with nothing hidden, a name with ordinary non-ASCII
+/// letters, an RTL name with its mark and an emoji with its joiner are
+/// written as before.
+#[test]
+fn an_address_with_nothing_hidden_is_written_as_before() {
+    for (a, entry) in [
+        (
+            addr(Some("Zoë"), "zoe@example.org"),
+            "Zoë <zoe@example.org>",
+        ),
+        (addr(None, "a+b.c@sub.example.org"), "a+b.c@sub.example.org"),
+        (
+            addr(Some("שלום\u{200f}"), "s@example.org"),
+            "שלום <s@example.org>",
+        ),
+    ] {
+        assert_eq!(format_entry(&a), entry);
+    }
+    let own = format_own_entry(&addr(Some("שלום\u{200f}"), "s@example.org"));
+    assert_eq!(own, "\"שלום\u{200f}\" <s@example.org>");
+    assert!(mailcrane_mime::parse_address_list(&own).is_ok(), "{own}");
+}

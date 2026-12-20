@@ -12,6 +12,7 @@ scripts/fleet/heavy-refusals.test.ps1
 Prints "ok" and exits 0, or the failed checks and exits 1.
 #>
 $heavy = Join-Path $PSScriptRoot 'heavy.ps1'
+. (Join-Path $PSScriptRoot 'heavy-test-free.ps1')
 $dir = Join-Path ([IO.Path]::GetTempPath()) "heavy-refusals-test-$PID"
 New-Item -ItemType Directory -Force $dir | Out-Null
 $failed = 0
@@ -29,7 +30,7 @@ $env:MAILCRANE_HEAVY_NO_SCCACHE = '1'
 $env:MAILCRANE_HEAVY_WATCH_SECONDS = '1'
 $env:MAILCRANE_HEAVY_FREE_DISK_GB = '500'
 $free = Join-Path $dir 'free.txt'
-'100' | Set-Content -LiteralPath $free
+Set-FreeMB $free 100
 $env:MAILCRANE_HEAVY_FREE_MB_FILE = $free
 
 function Invoke-Heavy {

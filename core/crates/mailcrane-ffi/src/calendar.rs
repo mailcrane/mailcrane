@@ -168,7 +168,7 @@ impl From<core::InviteState> for InviteCard {
             end: i.end.map(Into::into),
             organizer: i.organizer.map(|o| InvitePerson {
                 name: display_line(o.name.as_deref().unwrap_or_default()),
-                email: display_line(&o.address),
+                email: crate::messages::address_line(&o.address),
             }),
             recurrence: i.recurrence.as_deref().map(display_line),
             changed_occurrence: i.changed_occurrence,

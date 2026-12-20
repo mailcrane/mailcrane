@@ -7,6 +7,8 @@
 
 use crate::email::{credential_url, percent_encode, JmapAddress};
 use crate::http::{send, Auth, ClientConfig};
+use crate::invisible::is_invisible;
+use crate::joiner;
 use crate::request::{call_using, MethodCall, MethodResponse};
 use crate::session::Session;
 use crate::{JmapError, CAP_CORE, CAP_MAIL};
@@ -139,32 +141,84 @@ fn state_of(v: Option<&Value>) -> String {
         .to_owned()
 }
 
-/// Text with control characters (bidi overrides included) taken out,
-/// capped at `max` characters.
+/// A single-line name: control characters, everything the shared invisible
+/// list calls invisible ([`is_invisible`]: zero-width characters, bidi
+/// controls, variation selectors, tag characters, blank letters, #2486) and
+/// the line and paragraph separators U+2028/2029 taken out, apart from a
+/// joiner or selector the text needs (`joiner::joiner_in_word`, the rule a
+/// folder name follows too, #2506); capped at `max`
+/// characters.
 fn clean_text(v: Option<&Value>, max: usize) -> String {
-    v.and_then(Value::as_str)
-        .unwrap_or_default()
-        .chars()
-        .filter(|c| !c.is_control() && !is_bidi_control(*c))
-        .take(max)
-        .collect()
+    clean(v, max, true)
 }
 
-/// A signature: line breaks kept, other control characters and bidi
-/// overrides taken out, capped at [`MAX_SIGNATURE_CHARS`].
+/// A signature: line breaks kept (a lone CR, NEL, VT or FF as one, a CR LF
+/// as one, #2538 review), other control characters and everything
+/// [`is_invisible`] lists taken out as for [`clean_text`], capped at
+/// [`MAX_SIGNATURE_CHARS`].
 fn clean_signature(v: Option<&Value>) -> String {
-    v.and_then(Value::as_str)
-        .unwrap_or_default()
-        .chars()
-        .filter(|c| (*c == '\n' || !c.is_control()) && !is_bidi_control(*c))
-        .take(MAX_SIGNATURE_CHARS)
-        .collect()
+    clean(v, MAX_SIGNATURE_CHARS, false)
 }
 
-/// The Unicode bidi marks, embeddings, overrides and isolates, which can
-/// make a name read differently from what it is.
-fn is_bidi_control(c: char) -> bool {
-    matches!(c, '\u{200E}' | '\u{200F}' | '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}')
+/// [`clean_text`] when `single_line`, else [`clean_signature`].
+///
+/// Only the first `max * 4` characters are read (#2489 review): a server
+/// string can be as long as a whole response, and copying all of it into a
+/// `Vec<char>` costs four bytes a character. That leaves room for three
+/// dropped characters to each kept one. One more is read past that window
+/// and only looked at, so a joiner at its last place is judged by the
+/// character after it, as `joiner::joiner_in_word` needs.
+fn clean(v: Option<&Value>, max: usize, single_line: bool) -> String {
+    let window = max.saturating_mul(4);
+    let mut chars: Vec<char> = v
+        .and_then(Value::as_str)
+        .unwrap_or_default()
+        .chars()
+        .take(window.saturating_add(1))
+        .collect();
+    if !single_line {
+        // A control that breaks a line (a lone CR, NEL, VT, FF) is a line
+        // feed, so the words either side stay apart (#2538 review); the CR
+        // of a CR LF is left for the filter to drop, as the LF breaks the
+        // line. One character for one, so the joiner rule's indexes hold.
+        for i in 0..chars.len() {
+            let crlf = chars[i] == '\r' && chars.get(i + 1) == Some(&'\n');
+            if !crlf && matches!(chars[i], '\r' | '\u{0B}' | '\u{0C}' | '\u{85}') {
+                chars[i] = '\n';
+            }
+        }
+    }
+    let mut out: String = chars
+        .iter()
+        .take(window)
+        .enumerate()
+        .filter(|&(i, &c)| {
+            let separator = c == '\u{2028}' || c == '\u{2029}';
+            ((!single_line && c == '\n') || !c.is_control())
+                && !(single_line && separator)
+                && (!is_invisible(c) || joiner::joiner_in_word(&chars, i))
+        })
+        .map(|(_, &c)| c)
+        .take(max)
+        .collect();
+    // A joiner kept for the character after it, which the cut took off, now
+    // joins nothing and only hides (#2486 self-review).
+    while out.ends_with(['\u{200C}', '\u{200D}']) {
+        out.pop();
+    }
+    out
+}
+
+/// An address an identity may give (#2486): fit for the envelope, and with
+/// no character that hides what it is: nothing [`is_invisible`] lists, no
+/// line or paragraph separator (U+2028/2029, already whitespace) and no `@`
+/// lookalike (fullwidth U+FF20, small U+FE6B). The core refuses such an
+/// address for a PGP key the same way (`crate::visible_address` there).
+fn identity_address(a: &str) -> bool {
+    envelope_address(a)
+        && !a
+            .chars()
+            .any(|c| is_invisible(c) || matches!(c, '\u{fe6b}' | '\u{ff20}'))
 }
 
 /// An `EmailAddress[]` (RFC 8621 §4.1.2.3) of an identity: only addresses
@@ -176,7 +230,7 @@ fn identity_addresses(v: Option<&Value>) -> Vec<JmapAddress> {
                 .take(MAX_IDENTITY_ADDRESSES)
                 .filter_map(|x| {
                     let email = x.get("email")?.as_str()?;
-                    if !envelope_address(email) {
+                    if !identity_address(email) {
                         return None;
                     }
                     let name = clean_text(x.get("name"), MAX_NAME_CHARS);
@@ -197,8 +251,8 @@ fn parse_identity(i: &Value) -> Option<Identity> {
     let email = i.get("email")?.as_str()?;
     let wildcard = email
         .strip_prefix("*@")
-        .is_some_and(|d| !d.is_empty() && envelope_address(&format!("x@{d}")));
-    if id.is_empty() || id.len() > 255 || !(wildcard || envelope_address(email)) {
+        .is_some_and(|d| !d.is_empty() && identity_address(&format!("x@{d}")));
+    if id.is_empty() || id.len() > 255 || !(wildcard || identity_address(email)) {
         return None;
     }
     Some(Identity {
@@ -680,6 +734,109 @@ mod tests {
                 "{bad}"
             );
         }
+    }
+
+    /// #2506: a zero-width non-joiner in an identity's name stays only where
+    /// the shared rule (`joiner::joiner_in_word`) keeps it: between two
+    /// letters of a script that needs it, as in the Persian `می‌خواهم`
+    /// ("I want", from Unicode §23.2: ZWNJ keeps the two letters from
+    /// joining). Between ASCII letters, at either end, next to an ASCII
+    /// letter, or doubled, it only hides. Expected strings by hand.
+    #[test]
+    fn a_name_keeps_a_non_joiner_only_inside_a_word() {
+        let name = |s: &str| clean_text(Some(&json!(s)), MAX_NAME_CHARS);
+        let persian = "\u{645}\u{6CC}\u{200C}\u{62E}\u{648}\u{627}\u{647}\u{645}";
+        assert_eq!(name(persian), persian);
+        for (input, want) in [
+            ("Rec\u{200C}eipts", "Receipts"),
+            ("\u{200C}\u{645}\u{6CC}", "\u{645}\u{6CC}"),
+            ("\u{645}\u{6CC}\u{200C}", "\u{645}\u{6CC}"),
+            ("\u{645}\u{200C}a", "\u{645}a"),
+            ("a\u{200C}\u{645}", "a\u{645}"),
+            // Doubled: neither has a letter on both sides.
+            ("\u{6CC}\u{200C}\u{200C}\u{6A9}", "\u{6CC}\u{6A9}"),
+            ("\u{200C}\u{200C}\u{200C}", ""),
+            // An emoji ZWJ sequence is as #2489 left it.
+            (
+                "\u{1F469}\u{200D}\u{1F4BB} Ann",
+                "\u{1F469}\u{200D}\u{1F4BB} Ann",
+            ),
+            ("Ann\u{200D}", "Ann"),
+        ] {
+            let got = name(input);
+            assert_eq!(got, want, "{input:?}");
+            assert!(
+                !got.starts_with('\u{200C}') && !got.ends_with('\u{200C}'),
+                "{input:?}"
+            );
+        }
+    }
+
+    /// #2538 review: a signature from the server keeps its words apart where
+    /// a control breaks the line: a lone CR, NEL, VT or FF is a line feed,
+    /// a CR LF is one, and ESC is still dropped. A name, one line, drops
+    /// them all.
+    #[test]
+    fn a_line_breaking_control_in_a_signature_is_a_line_break() {
+        for (input, want) in [
+            ("Ann\rSales", "Ann\nSales"),
+            ("Ann\r\nSales", "Ann\nSales"),
+            ("Ann\r\rSales", "Ann\n\nSales"),
+            ("A.\u{85}Bob", "A.\nBob"),
+            ("A.\u{0B}Bob", "A.\nBob"),
+            ("A.\u{0C}Bob", "A.\nBob"),
+            ("Ann\u{1B}Sales", "AnnSales"),
+            ("Ann\r", "Ann\n"),
+        ] {
+            assert_eq!(clean_signature(Some(&json!(input))), want, "{input:?}");
+        }
+        assert_eq!(
+            clean_text(Some(&json!("Ann\rSales")), MAX_NAME_CHARS),
+            "AnnSales"
+        );
+    }
+
+    /// #2489 review: a server string far longer than the cap is read only
+    /// up to four times the cap, and still gives the cap's worth of its
+    /// start.
+    #[test]
+    fn a_huge_string_is_read_only_to_a_bound() {
+        let long = json!("ab\u{200B}c".repeat(MAX_SIGNATURE_CHARS * 2));
+        let out = clean_signature(Some(&long));
+        assert_eq!(out.chars().count(), MAX_SIGNATURE_CHARS);
+        assert_eq!(
+            out,
+            "abc"
+                .repeat(MAX_SIGNATURE_CHARS)
+                .chars()
+                .take(MAX_SIGNATURE_CHARS)
+                .collect::<String>()
+        );
+        // Past four times the cap nothing is read: text after that many
+        // dropped characters never shows.
+        let hidden = json!(format!("{}visible", "\u{200B}".repeat(4 * MAX_NAME_CHARS)));
+        assert_eq!(clean_text(Some(&hidden), MAX_NAME_CHARS), "");
+        let shown = json!(format!(
+            "{}visible",
+            "\u{200B}".repeat(4 * MAX_NAME_CHARS - 7)
+        ));
+        assert_eq!(clean_text(Some(&shown), MAX_NAME_CHARS), "visible");
+        // A joiner a word needs inside the bound stays.
+        let word = json!(format!(
+            "{}\u{645}\u{6CC}\u{200C}\u{62E}",
+            "\u{200B}".repeat(100)
+        ));
+        assert_eq!(
+            clean_text(
+                Some(&json!("\u{2764}\u{FE0F}\u{200C}\u{645}")),
+                MAX_NAME_CHARS
+            ),
+            "\u{2764}\u{FE0F}\u{200C}\u{645}"
+        );
+        assert_eq!(
+            clean_text(Some(&word), MAX_NAME_CHARS),
+            "\u{645}\u{6CC}\u{200C}\u{62E}"
+        );
     }
 
     #[test]

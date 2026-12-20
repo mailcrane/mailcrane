@@ -229,6 +229,9 @@ pub async fn update_password(
     // A JMAP account has no IMAP or SMTP server: its new password is checked
     // against its saved session URL instead (#766 part 3).
     if let mailcrane_store::Protocol::Jmap { session_url } = protocol {
+        // A URL stored with a user name, password, query or fragment, which
+        // setup now refuses (#2560, #2570 review), is checked as sync reaches
+        // it, so the account can still take a new password.
         let config = crate::account::jmap::JmapAccountConfig {
             email: d.email,
             // Only the login is checked: a name stored before setup refused
@@ -242,7 +245,8 @@ pub async fn update_password(
             extra_roots: options.extra_root_certs.clone(),
         };
         let checked =
-            crate::account::jmap::check_jmap_account(&config, password, &jmap_options).await?;
+            crate::account::jmap::check_stored_jmap_account(&config, password, &jmap_options)
+                .await?;
         // A password can be replaced by an API token, or back (#1194). The
         // kind changes right after the secret, before the sign-in banner
         // goes, both under the swap lock, so no request pairs the new secret

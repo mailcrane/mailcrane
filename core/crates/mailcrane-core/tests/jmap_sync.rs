@@ -6,7 +6,7 @@ use mailcrane_core::events::NoListener;
 use mailcrane_core::sync::{JmapSyncer, SyncConfig};
 use mailcrane_jmap::{Auth, ClientConfig};
 use mailcrane_store::{AccountId, FolderId, FolderRole, NewAccount, Security, Store, VirtualRole};
-use mailcrane_testkit::{FakeEmail, FakeJmap};
+use mailcrane_testkit::{FakeEmail, FakeJmap, Quirk};
 use proptest::prelude::*;
 use std::time::Duration;
 
@@ -58,6 +58,37 @@ async fn setup_faulted(store: Store, faults: &[mailcrane_testkit::Fault]) -> Set
             &NewAccount {
                 display_name: "Alice".into(),
                 // The fake server's identity, so sending finds it.
+                email: "alice@example.org".into(),
+                imap_host: String::new(),
+                imap_port: 0,
+                imap_security: Security::Tls,
+                smtp_host: String::new(),
+                smtp_port: 0,
+                smtp_security: Security::Tls,
+                username: "alice@example.org".into(),
+            },
+            &server.base_url(),
+        )
+        .expect("account");
+    let config = ClientConfig {
+        timeout: HANG_GUARD,
+        extra_roots: vec![server.root_cert_der().to_vec()],
+    };
+    Setup {
+        server,
+        store,
+        account,
+        config,
+    }
+}
+
+/// A [`Setup`] on `server`, with a new store.
+async fn setup_with_server(server: FakeJmap) -> Setup {
+    let store = Store::open_in_memory().expect("store");
+    let account = store
+        .insert_jmap_account(
+            &NewAccount {
+                display_name: "Alice".into(),
                 email: "alice@example.org".into(),
                 imap_host: String::new(),
                 imap_port: 0,
@@ -1656,6 +1687,66 @@ async fn an_undo_while_the_change_is_being_sent_is_too_late() {
 }
 
 #[tokio::test]
+async fn a_stored_session_url_with_userinfo_or_a_query_still_takes_a_new_password() {
+    // #2560 self-review: setup now refuses a session URL with a user name or
+    // password, but one stored before that (restored from an old backup, say)
+    // must not stop the account from taking a new password.
+    let server = FakeJmap::builder()
+        .user("alice@example.org", "new-s3cret")
+        .start()
+        .await
+        .expect("server");
+    // #2570 review: nor one stored with a query or a fragment, which setup
+    // now refuses too. Such a URL names the session resource by its path,
+    // since a bare host with a query is not taken for `/.well-known/jmap`.
+    for stored in [
+        server.base_url().replacen("https://", "https://old:pw@", 1),
+        format!("{}/jmap/session?access_token=old#frag", server.base_url()),
+    ] {
+        assert_ne!(stored, server.base_url());
+        a_stored_session_url_takes_a_new_password(&server, &stored).await;
+    }
+}
+
+async fn a_stored_session_url_takes_a_new_password(server: &FakeJmap, stored: &str) {
+    use mailcrane_core::account::setup::SetupOptions;
+    use mailcrane_core::account::stored::update_password;
+    use mailcrane_core::secrets::Secret;
+    use mailcrane_testkit::MemorySecretStore;
+    let store = Store::open_in_memory().expect("store");
+    let account = store
+        .insert_jmap_account(
+            &NewAccount {
+                display_name: "Alice".into(),
+                email: "alice@example.org".into(),
+                imap_host: String::new(),
+                imap_port: 0,
+                imap_security: Security::Tls,
+                smtp_host: String::new(),
+                smtp_port: 0,
+                smtp_security: Security::Tls,
+                username: "alice@example.org".into(),
+            },
+            stored,
+        )
+        .expect("account");
+    let secrets = MemorySecretStore::new();
+    let options = SetupOptions {
+        timeout: HANG_GUARD,
+        extra_root_certs: vec![server.root_cert_der().to_vec()],
+    };
+    let updated = update_password(
+        &store,
+        &secrets,
+        account,
+        &Secret::from_string("new-s3cret".into()),
+        &options,
+    )
+    .await;
+    assert!(updated.is_ok(), "{stored}: {updated:?}");
+}
+
+#[tokio::test]
 async fn a_jmap_password_account_updates_its_password_against_its_own_server() {
     // #766 part 3: a JMAP account has no IMAP or SMTP server, so the new password is
     // checked against its saved session URL; a wrong one keeps the old one and the sign-out.
@@ -2272,6 +2363,457 @@ async fn an_old_email_moved_in_before_the_kept_state_loads_on_scroll() {
         ["Subject m1", "Subject m2", "Subject s1"]
     );
     assert_eq!(j.load_older(inbox, 1).await.expect("older"), 0);
+}
+
+/// #2535: an old email another client moves into a folder already paged
+/// lands below that folder's paged floor. `Email/changes` stores it there,
+/// as a search's row is, so load-older still pages from the rows it loaded
+/// and skips none; a newer email moved in with it is an ordinary row.
+#[tokio::test]
+async fn an_old_email_moved_into_a_paged_folder_skips_nothing_on_scroll() {
+    let server = FakeJmap::builder()
+        .mailbox("mb-inbox", "Inbox", Some("inbox"), None)
+        .mailbox("mb-work", "Work", None, None)
+        .email(email("m1", "mb-inbox", "2026-11-25T08:00:00Z", true))
+        .email(email("o1", "mb-inbox", "2026-11-05T08:00:00Z", true))
+        .email(email("w1", "mb-work", "2026-11-21T08:00:00Z", true))
+        .email(email("w2", "mb-work", "2026-11-22T08:00:00Z", true))
+        .email(email("w3", "mb-work", "2026-11-23T08:00:00Z", true))
+        .start()
+        .await
+        .expect("server");
+    let s = setup_with_server(server).await;
+    let mut j = JmapSyncer::connect(
+        &s.store,
+        &NoListener,
+        s.account,
+        &s.server.base_url(),
+        Auth::Bearer("token".into()),
+        s.config.clone(),
+        SyncConfig {
+            initial_count: 1,
+            ..SyncConfig::default()
+        },
+    )
+    .await
+    .expect("connect");
+    let inbox = j
+        .refresh_mailboxes()
+        .await
+        .expect("mailboxes")
+        .expect("inbox");
+    let work = s
+        .store
+        .list_folders(s.account)
+        .expect("folders")
+        .into_iter()
+        .find(|f| f.details.display_name == "Work")
+        .expect("Work")
+        .id;
+    j.sync_folder(inbox).await.expect("inbox sync");
+    j.sync_folder(work).await.expect("work sync");
+    assert_eq!(subjects(&s.store, work), ["Subject w3"]);
+    // Above Work's floor (w3) and below it.
+    s.server.move_email("m1", "mb-inbox", "mb-work");
+    s.server.move_email("o1", "mb-inbox", "mb-work");
+    j.sync_folder(work).await.expect("changes");
+    assert_eq!(
+        subjects(&s.store, work),
+        ["Subject m1", "Subject o1", "Subject w3"]
+    );
+    assert_eq!(
+        s.store.count_jmap_search_rows(work).expect("count"),
+        1,
+        "only the email below the floor is outside the paging"
+    );
+    // The server's order in Work: m1, w3, w2, w1, o1.
+    assert_eq!(j.load_older(work, 1).await.expect("older"), 1);
+    assert_eq!(
+        subjects(&s.store, work),
+        ["Subject m1", "Subject o1", "Subject w2", "Subject w3"],
+        "the email right after the floor, none skipped"
+    );
+    assert_eq!(j.load_older(work, 1).await.expect("older"), 1);
+    assert_eq!(j.load_older(work, 1).await.expect("older"), 1);
+    assert_eq!(
+        s.store.count_jmap_search_rows(work).expect("count"),
+        0,
+        "loading o1 in its turn makes it a paged row"
+    );
+    assert_eq!(j.load_older(work, 1).await.expect("older"), 0);
+    assert_eq!(
+        subjects(&s.store, work),
+        [
+            "Subject m1",
+            "Subject o1",
+            "Subject w1",
+            "Subject w2",
+            "Subject w3"
+        ]
+    );
+}
+
+/// A server with an Inbox and a Work mailbox holding `emails`, and a syncer
+/// whose first sync of a folder stores its newest email only.
+async fn two_folders(emails: Vec<FakeEmail>) -> (Setup, FolderId, FolderId) {
+    let mut builder = FakeJmap::builder()
+        .mailbox("mb-inbox", "Inbox", Some("inbox"), None)
+        .mailbox("mb-work", "Work", None, None);
+    for e in emails {
+        builder = builder.email(e);
+    }
+    let s = setup_with_server(builder.start().await.expect("server")).await;
+    let mut j = newest_only(&s).await;
+    let inbox = j
+        .refresh_mailboxes()
+        .await
+        .expect("mailboxes")
+        .expect("inbox");
+    let work = s
+        .store
+        .list_folders(s.account)
+        .expect("folders")
+        .into_iter()
+        .find(|f| f.details.display_name == "Work")
+        .expect("Work")
+        .id;
+    drop(j);
+    (s, inbox, work)
+}
+
+/// A syncer whose first sync of a folder stores its newest email only.
+async fn newest_only(s: &Setup) -> JmapSyncer<'_> {
+    JmapSyncer::connect(
+        &s.store,
+        &NoListener,
+        s.account,
+        &s.server.base_url(),
+        Auth::Bearer("token".into()),
+        s.config.clone(),
+        SyncConfig {
+            initial_count: 1,
+            ..SyncConfig::default()
+        },
+    )
+    .await
+    .expect("connect")
+}
+
+/// Loads older mail into `folder` one email at a time until the server has
+/// none left.
+async fn load_to_the_end(j: &mut JmapSyncer<'_>, folder: FolderId) {
+    let mut ended = false;
+    for _ in 0..20 {
+        if j.load_older(folder, 1).await.expect("older") == 0 {
+            ended = true;
+            break;
+        }
+    }
+    assert!(ended, "load-older never reached the end");
+}
+
+/// #2535 self-review: once every row Work's paging stored has left it, Work
+/// has no floor, and an old email moved in is outside its paging too.
+#[tokio::test]
+async fn an_old_email_moved_into_a_folder_with_no_paged_row_skips_nothing() {
+    let (s, inbox, work) = two_folders(vec![
+        email("o1", "mb-inbox", "2026-11-05T08:00:00Z", true),
+        email("m1", "mb-inbox", "2026-11-25T08:00:00Z", true),
+        email("w1", "mb-work", "2026-11-21T08:00:00Z", true),
+        email("w2", "mb-work", "2026-11-22T08:00:00Z", true),
+        email("w3", "mb-work", "2026-11-23T08:00:00Z", true),
+    ])
+    .await;
+    let mut j = newest_only(&s).await;
+    j.sync_folder(inbox).await.expect("inbox sync");
+    j.sync_folder(work).await.expect("work sync");
+    assert_eq!(subjects(&s.store, work), ["Subject w3"]);
+    s.server.move_email("w3", "mb-work", "mb-inbox");
+    j.sync_folder(work).await.expect("w3 leaves");
+    assert!(subjects(&s.store, work).is_empty());
+    s.server.move_email("o1", "mb-inbox", "mb-work");
+    j.sync_folder(work).await.expect("o1 comes");
+    assert_eq!(subjects(&s.store, work), ["Subject o1"]);
+    // The server's order in Work: w2, w1, o1.
+    assert_eq!(j.load_older(work, 1).await.expect("older"), 1);
+    assert_eq!(subjects(&s.store, work), ["Subject o1", "Subject w2"]);
+    load_to_the_end(&mut j, work).await;
+    assert_eq!(
+        subjects(&s.store, work),
+        ["Subject o1", "Subject w1", "Subject w2"]
+    );
+}
+
+/// #2535 self-review: an old email imported (an `Email/changes` created id)
+/// into a folder with no paged row, older than a row the folder holds, is
+/// listed like one moved in: counted, it would skip w2.
+#[tokio::test]
+async fn an_old_email_imported_into_a_folder_with_no_paged_row_skips_nothing() {
+    let (s, inbox, work) = two_folders(vec![
+        email("o1", "mb-inbox", "2026-11-05T08:00:00Z", true),
+        email("m1", "mb-inbox", "2026-11-25T08:00:00Z", true),
+        email("w1", "mb-work", "2026-11-21T08:00:00Z", true),
+        email("w2", "mb-work", "2026-11-22T08:00:00Z", true),
+        email("w3", "mb-work", "2026-11-23T08:00:00Z", true),
+    ])
+    .await;
+    let mut j = newest_only(&s).await;
+    j.sync_folder(inbox).await.expect("inbox sync");
+    j.sync_folder(work).await.expect("work sync");
+    s.server.move_email("w3", "mb-work", "mb-inbox");
+    j.sync_folder(work).await.expect("w3 leaves");
+    s.server.move_email("o1", "mb-inbox", "mb-work");
+    j.sync_folder(work).await.expect("o1 comes");
+    s.server
+        .deliver(email("i1", "mb-work", "2026-11-04T08:00:00Z", true));
+    j.sync_folder(work).await.expect("i1 comes");
+    assert_eq!(s.store.count_jmap_search_rows(work).expect("count"), 2);
+    load_to_the_end(&mut j, work).await;
+    assert_eq!(
+        subjects(&s.store, work),
+        ["Subject i1", "Subject o1", "Subject w1", "Subject w2"]
+    );
+}
+
+/// #2535 self-review: an email moved in with the floor's own date may sort
+/// on either side of the floor. It counts as paged: either way the two take
+/// the first two places, and load-older loads every email. Listed as a
+/// search's, sorted above the floor, it would hold load-older in place.
+#[tokio::test]
+async fn an_email_moved_in_with_the_floors_date_skips_nothing() {
+    let (s, inbox, work) = two_folders(vec![
+        email("t1", "mb-inbox", "2026-11-23T08:00:00Z", true),
+        email("m1", "mb-inbox", "2026-11-25T08:00:00Z", true),
+        email("w1", "mb-work", "2026-11-21T08:00:00Z", true),
+        email("w2", "mb-work", "2026-11-22T08:00:00Z", true),
+        email("w3", "mb-work", "2026-11-23T08:00:00Z", true),
+    ])
+    .await;
+    let mut j = newest_only(&s).await;
+    j.sync_folder(inbox).await.expect("inbox sync");
+    j.sync_folder(work).await.expect("work sync");
+    s.server.move_email("t1", "mb-inbox", "mb-work");
+    j.sync_folder(work).await.expect("t1 comes");
+    assert_eq!(s.store.count_jmap_search_rows(work).expect("count"), 0);
+    load_to_the_end(&mut j, work).await;
+    assert_eq!(
+        subjects(&s.store, work),
+        ["Subject t1", "Subject w1", "Subject w2", "Subject w3"]
+    );
+}
+
+/// #2548, case 1: an email moved in with the oldest paged row's exact
+/// `receivedAt`, while another email with that date isn't loaded yet, and
+/// the server sorts the unloaded one between them (w3, x, t1). Loading older
+/// mail goes on from the last email it reached (RFC 8620 §5.5 `anchor`), so
+/// it doesn't start past x.
+#[tokio::test]
+async fn a_tie_with_the_paging_position_skips_nothing() {
+    let (s, inbox, work) = two_folders(vec![
+        email("m1", "mb-inbox", "2026-11-25T08:00:00Z", true),
+        email("w1", "mb-work", "2026-11-21T08:00:00Z", true),
+        email("w2", "mb-work", "2026-11-22T08:00:00Z", true),
+        email("w3", "mb-work", "2026-11-23T08:00:00Z", true),
+        email("x", "mb-work", "2026-11-23T08:00:00Z", true),
+        email("t1", "mb-inbox", "2026-11-23T08:00:00Z", true),
+    ])
+    .await;
+    let mut j = newest_only(&s).await;
+    j.sync_folder(inbox).await.expect("inbox sync");
+    j.sync_folder(work).await.expect("work sync");
+    assert_eq!(subjects(&s.store, work), ["Subject w3"]);
+    s.server.move_email("t1", "mb-inbox", "mb-work");
+    j.sync_folder(work).await.expect("t1 comes");
+    load_to_the_end(&mut j, work).await;
+    assert_eq!(
+        subjects(&s.store, work),
+        [
+            "Subject t1",
+            "Subject w1",
+            "Subject w2",
+            "Subject w3",
+            "Subject x"
+        ]
+    );
+}
+
+/// #2548 review: the email the paging reached (w3) leaves after t1 moved in
+/// with its date, so the anchor fails. Going on by row count would start at
+/// position 1 of x, t1, w2, w1 and skip x; going on from w3's date doesn't.
+#[tokio::test]
+async fn the_last_paged_email_leaving_skips_nothing() {
+    let (s, inbox, work) = two_folders(vec![
+        email("m1", "mb-inbox", "2026-11-25T08:00:00Z", true),
+        email("w1", "mb-work", "2026-11-21T08:00:00Z", true),
+        email("w2", "mb-work", "2026-11-22T08:00:00Z", true),
+        email("w3", "mb-work", "2026-11-23T08:00:00Z", true),
+        email("x", "mb-work", "2026-11-23T08:00:00Z", true),
+        email("t1", "mb-inbox", "2026-11-23T08:00:00Z", true),
+    ])
+    .await;
+    let mut j = newest_only(&s).await;
+    j.sync_folder(inbox).await.expect("inbox sync");
+    j.sync_folder(work).await.expect("work sync");
+    assert_eq!(subjects(&s.store, work), ["Subject w3"]);
+    s.server.move_email("t1", "mb-inbox", "mb-work");
+    j.sync_folder(work).await.expect("t1 comes");
+    s.server.move_email("w3", "mb-work", "mb-inbox");
+    j.sync_folder(work).await.expect("w3 leaves");
+    load_to_the_end(&mut j, work).await;
+    assert_eq!(
+        subjects(&s.store, work),
+        ["Subject t1", "Subject w1", "Subject w2", "Subject x"]
+    );
+}
+
+/// #2548, case 2: every row Work's paging stored has left it, and another
+/// app imports an email older than all the folder's mail. It is a created
+/// email, but older than where Work's paging reached, so it doesn't count
+/// as paged and loading older mail still gets w2.
+#[tokio::test]
+async fn an_old_import_into_a_folder_with_no_paged_row_skips_nothing() {
+    let (s, inbox, work) = two_folders(vec![
+        email("m1", "mb-inbox", "2026-11-25T08:00:00Z", true),
+        email("w1", "mb-work", "2026-11-21T08:00:00Z", true),
+        email("w2", "mb-work", "2026-11-22T08:00:00Z", true),
+        email("w3", "mb-work", "2026-11-23T08:00:00Z", true),
+    ])
+    .await;
+    let mut j = newest_only(&s).await;
+    j.sync_folder(inbox).await.expect("inbox sync");
+    j.sync_folder(work).await.expect("work sync");
+    assert_eq!(subjects(&s.store, work), ["Subject w3"]);
+    s.server.move_email("w3", "mb-work", "mb-inbox");
+    j.sync_folder(work).await.expect("w3 leaves");
+    assert!(subjects(&s.store, work).is_empty());
+    s.server
+        .deliver(email("o1", "mb-work", "2026-11-20T08:00:00Z", true));
+    j.sync_folder(work).await.expect("o1 comes");
+    load_to_the_end(&mut j, work).await;
+    assert_eq!(
+        subjects(&s.store, work),
+        ["Subject o1", "Subject w1", "Subject w2"]
+    );
+}
+
+/// #2554 review: a server that refuses an anchored query (`invalidArguments`)
+/// still pages to the end, from the paging's date, as it did by row count
+/// before #2548.
+#[tokio::test]
+async fn a_server_refusing_the_anchor_still_pages_to_the_end() {
+    let server = FakeJmap::builder()
+        .mailbox("mb-inbox", "Inbox", Some("inbox"), None)
+        .quirk(Quirk::JmapNoAnchor)
+        .email(email("a", "mb-inbox", "2026-11-21T08:00:00Z", true))
+        .email(email("b", "mb-inbox", "2026-11-22T08:00:00Z", true))
+        .email(email("c", "mb-inbox", "2026-11-23T08:00:00Z", true))
+        .start()
+        .await
+        .expect("server");
+    let s = setup_with_server(server).await;
+    let mut j = newest_only(&s).await;
+    let inbox = j
+        .refresh_mailboxes()
+        .await
+        .expect("mailboxes")
+        .expect("inbox");
+    j.sync_folder(inbox).await.expect("sync");
+    assert_eq!(subjects(&s.store, inbox), ["Subject c"]);
+    load_to_the_end(&mut j, inbox).await;
+    assert_eq!(
+        subjects(&s.store, inbox),
+        ["Subject a", "Subject b", "Subject c"]
+    );
+}
+
+/// #2554 self-review: a server error on the anchored query fails
+/// load-older, to be tried again, rather than paging by row count, which
+/// rows moved in above the anchor could push past mail never loaded.
+#[tokio::test]
+async fn a_server_error_on_the_anchored_query_fails_load_older() {
+    let server = FakeJmap::builder()
+        .mailbox("mb-inbox", "Inbox", Some("inbox"), None)
+        .quirk(Quirk::JmapAnchorUnavailable)
+        .email(email("a", "mb-inbox", "2026-11-21T08:00:00Z", true))
+        .email(email("b", "mb-inbox", "2026-11-22T08:00:00Z", true))
+        .start()
+        .await
+        .expect("server");
+    let s = setup_with_server(server).await;
+    let mut j = newest_only(&s).await;
+    let inbox = j
+        .refresh_mailboxes()
+        .await
+        .expect("mailboxes")
+        .expect("inbox");
+    j.sync_folder(inbox).await.expect("sync");
+    assert!(j.load_older(inbox, 1).await.is_err());
+    assert_eq!(subjects(&s.store, inbox), ["Subject b"]);
+}
+
+/// #2554 review: a row whose `receivedAt` can't be read is stored with no
+/// date (0). It doesn't become the paging's date, so when it leaves,
+/// load-older doesn't ask for mail from before 1970 and stop.
+#[tokio::test]
+async fn a_paged_email_with_no_date_leaving_skips_nothing() {
+    let (s, inbox, work) = two_folders(vec![
+        email("m1", "mb-inbox", "2026-11-25T08:00:00Z", true),
+        email("w1", "mb-work", "2026-11-21T08:00:00Z", true),
+        email("w2", "mb-work", "2026-11-22T08:00:00Z", true),
+        // The fake server sorts by the text, so this comes first.
+        email("w0", "mb-work", "not a date", true),
+    ])
+    .await;
+    let mut j = newest_only(&s).await;
+    j.sync_folder(inbox).await.expect("inbox sync");
+    j.sync_folder(work).await.expect("work sync");
+    assert_eq!(subjects(&s.store, work), ["Subject w0"]);
+    s.server.move_email("w0", "mb-work", "mb-inbox");
+    j.sync_folder(work).await.expect("w0 leaves");
+    load_to_the_end(&mut j, work).await;
+    assert_eq!(subjects(&s.store, work), ["Subject w1", "Subject w2"]);
+}
+
+/// #2535 review: new mail delivered to a synced folder with no paged row
+/// (an empty one here) sorts at the top, where the paging starts, so it
+/// counts as paged. Listed as a search's, it would keep load-older's
+/// position at 0, and the first scroll would fetch mail already held.
+#[tokio::test]
+async fn new_mail_into_an_empty_synced_folder_is_not_listed() {
+    let (s, inbox, work) =
+        two_folders(vec![email("m1", "mb-inbox", "2026-11-25T08:00:00Z", true)]).await;
+    let mut j = newest_only(&s).await;
+    j.sync_folder(inbox).await.expect("inbox sync");
+    j.sync_folder(work).await.expect("work sync");
+    assert!(subjects(&s.store, work).is_empty());
+    s.server
+        .deliver(email("n1", "mb-work", "2026-11-26T08:00:00Z", true));
+    j.sync_folder(work).await.expect("n1 comes");
+    s.server
+        .deliver(email("n2", "mb-work", "2026-11-27T08:00:00Z", true));
+    j.sync_folder(work).await.expect("n2 comes");
+    assert_eq!(subjects(&s.store, work), ["Subject n1", "Subject n2"]);
+    assert_eq!(s.store.count_jmap_search_rows(work).expect("count"), 0);
+    // Work holds all its mail: there's nothing older to load.
+    assert_eq!(j.load_older(work, 1).await.expect("older"), 0);
+}
+
+/// #2545 review: two new emails in one batch into a folder with no paged
+/// row, the newer one first by id, are both new mail: neither is listed.
+#[tokio::test]
+async fn two_new_emails_in_one_batch_are_both_new_mail() {
+    let (s, inbox, work) =
+        two_folders(vec![email("m1", "mb-inbox", "2026-11-25T08:00:00Z", true)]).await;
+    let mut j = newest_only(&s).await;
+    j.sync_folder(inbox).await.expect("inbox sync");
+    j.sync_folder(work).await.expect("work sync");
+    s.server
+        .deliver(email("a1", "mb-work", "2026-11-27T08:00:00Z", true));
+    s.server
+        .deliver(email("b1", "mb-work", "2026-11-26T08:00:00Z", true));
+    j.sync_folder(work).await.expect("a1 and b1 come");
+    assert_eq!(subjects(&s.store, work), ["Subject a1", "Subject b1"]);
+    assert_eq!(s.store.count_jmap_search_rows(work).expect("count"), 0);
 }
 
 /// #1901: on a server that refuses an `Email/get` for no ids, a first sync of
@@ -4544,5 +5086,876 @@ async fn a_first_sync_batch_over_the_cap_is_split() {
         .expect("mailboxes")
         .expect("inbox");
     j.sync_folder(inbox).await.expect("first sync");
+    assert_eq!(subjects(&s.store, inbox), ["Subject m1", "Subject m2"]);
+}
+
+/// How many `Email/get` calls the server answered that ask for one email's
+/// state: some ids, for their id alone (#1909).
+fn state_gets(s: &Setup) -> usize {
+    s.server
+        .api_bodies()
+        .iter()
+        .filter(|b| {
+            b.contains("Email/get")
+                && b.contains(r#""properties":["id"]"#)
+                && !b.contains(r#""ids":[]"#)
+        })
+        .count()
+}
+
+/// #1909: a server that refuses the `Email/get` for no ids and leaves `state`
+/// out of the first sync's batch. The first sync stores both emails with no
+/// state; the next, which holds them all and fetches nothing, gets the state
+/// from an `Email/get` of one of them (RFC 8620 §5.1). From then on
+/// `Email/changes` runs: a flag set and an email destroyed elsewhere reach the
+/// store.
+#[tokio::test]
+async fn a_folder_whose_rows_are_all_held_gets_an_email_state() {
+    let s = setup().await;
+    s.server.refuse_empty_get();
+    s.server.omit_state_from_get(true);
+    let mut j = syncer(&s).await;
+    let inbox = j
+        .refresh_mailboxes()
+        .await
+        .expect("mailboxes")
+        .expect("inbox");
+    j.sync_folder(inbox).await.expect("first sync");
+    assert_eq!(subjects(&s.store, inbox), ["Subject m1", "Subject m2"]);
+    assert_eq!(s.store.jmap_state(s.account, "Email").expect("state"), None);
+
+    s.server.omit_state_from_get(false);
+    j.sync_folder(inbox).await.expect("next sync");
+    assert!(
+        s.store
+            .jmap_state(s.account, "Email")
+            .expect("state")
+            .is_some(),
+        "a state is kept"
+    );
+
+    s.server.set_keyword("m1", "$flagged");
+    let auth = Auth::Bearer("token".into());
+    let session = mailcrane_jmap::discover(&s.server.base_url(), &auth, &s.config)
+        .await
+        .expect("session");
+    mailcrane_jmap::apply(
+        &session,
+        &auth,
+        &s.config,
+        &["m2".to_string()],
+        &mailcrane_jmap::EmailAction::Destroy,
+    )
+    .await
+    .expect("destroy");
+    j.sync_folder(inbox).await.expect("sync after the changes");
+    assert_eq!(subjects(&s.store, inbox), ["Subject m1"], "m2 is gone");
+    assert_eq!(
+        seen_flagged(&s.store, inbox, "Subject m1"),
+        (true, true),
+        "the flag arrived"
+    );
+}
+
+/// #1909: a server that leaves the state out of the `Email/get` of one held
+/// email too. Each sync asks once, fails nothing, and keeps no state.
+#[tokio::test]
+async fn a_held_emails_get_with_no_state_is_asked_once_per_sync() {
+    let s = setup().await;
+    s.server.refuse_empty_get();
+    s.server.omit_state_from_get(true);
+    let mut j = syncer(&s).await;
+    let inbox = j
+        .refresh_mailboxes()
+        .await
+        .expect("mailboxes")
+        .expect("inbox");
+    j.sync_folder(inbox).await.expect("first sync");
+    assert_eq!(state_gets(&s), 0, "nothing held before the first sync");
+    for n in 1..=2 {
+        j.sync_folder(inbox).await.expect("next sync");
+        assert_eq!(state_gets(&s), n, "one a sync");
+    }
+    assert_eq!(subjects(&s.store, inbox), ["Subject m1", "Subject m2"]);
+    assert_eq!(s.store.jmap_state(s.account, "Email").expect("state"), None);
+}
+
+/// #1909, as #1901 accepted: an empty folder holds nothing to ask the state
+/// of, so it makes no `Email/get` of one email.
+#[tokio::test]
+async fn an_empty_folder_asks_no_held_emails_state() {
+    let s = setup().await;
+    s.server.refuse_empty_get();
+    let mut j = syncer(&s).await;
+    j.refresh_mailboxes().await.expect("mailboxes");
+    let trash = folder_of(&s, "mb-trash");
+    j.sync_folder(trash).await.expect("first sync");
+    j.sync_folder(trash).await.expect("run again");
+    assert_eq!(state_gets(&s), 0);
+    assert_eq!(s.store.jmap_state(s.account, "Email").expect("state"), None);
+}
+
+/// #1909 (the same quirk on another path): an `Email/changes` with an empty
+/// `newState` is no state to keep. The changes are applied, and the state
+/// stays where it was rather than becoming empty.
+#[tokio::test]
+async fn an_empty_new_state_is_not_kept() {
+    let s = setup().await;
+    let mut j = syncer(&s).await;
+    let inbox = j
+        .refresh_mailboxes()
+        .await
+        .expect("mailboxes")
+        .expect("inbox");
+    j.sync_folder(inbox).await.expect("first sync");
+    let state = s.store.jmap_state(s.account, "Email").expect("state");
+    assert!(state.is_some());
+    s.server.blank_email_changes_state();
+    s.server
+        .deliver(email("m3", "mb-inbox", "2026-11-26T08:00:00Z", false));
+    j.sync_folder(inbox).await.expect("sync");
+    assert_eq!(
+        subjects(&s.store, inbox),
+        ["Subject m1", "Subject m2", "Subject m3"]
+    );
+    assert_eq!(
+        s.store.jmap_state(s.account, "Email").expect("state"),
+        state
+    );
+}
+
+/// #2522 review: an empty `newState` on a page that has more changes, while
+/// the user has a queued action. The page is applied as any other, the kept
+/// state stays where it was (RFC 8620 §5.2 requires one in the answer), and
+/// the loop stops: the next sync asks again from it. No start-over, so the
+/// queued action survives and the folder keeps its rows.
+#[tokio::test]
+async fn an_empty_new_state_with_more_changes_keeps_the_state_and_queued_actions() {
+    use mailcrane_core::actions::{apply_action, Action};
+    use mailcrane_core::events::CoreEvent;
+    let s = setup().await;
+    let events = Events::default();
+    let mut j = syncer_with(&s, &events).await;
+    let inbox = j
+        .refresh_mailboxes()
+        .await
+        .expect("mailboxes")
+        .expect("inbox");
+    j.sync_folder(inbox).await.expect("first sync");
+    let state = s.store.jmap_state(s.account, "Email").expect("state");
+    assert!(state.is_some());
+    let before: Vec<mailcrane_store::MessageId> = s
+        .store
+        .list_messages(inbox, 100, 0)
+        .expect("list")
+        .into_iter()
+        .map(|m| m.id)
+        .collect();
+    let m2 = s
+        .store
+        .list_messages(inbox, 10, 0)
+        .expect("list")
+        .into_iter()
+        .find(|m| m.details.subject == "Subject m2")
+        .map(|m| m.id)
+        .expect("m2");
+    apply_action(&s.store, &[m2], Action::MarkRead, 0, &NoListener).expect("mark read");
+    assert_eq!(s.store.count_pending_ops(s.account).expect("count"), 1);
+    s.server.blank_email_changes_state();
+    s.server.more_email_changes();
+    s.server
+        .deliver(email("m3", "mb-inbox", "2026-11-26T08:00:00Z", false));
+    for _ in 0..2 {
+        j.sync_folder(inbox).await.expect("sync");
+    }
+    assert_eq!(
+        subjects(&s.store, inbox),
+        ["Subject m1", "Subject m2", "Subject m3"],
+        "the page is applied"
+    );
+    let after: Vec<mailcrane_store::MessageId> = s
+        .store
+        .list_messages(inbox, 100, 0)
+        .expect("list")
+        .into_iter()
+        .map(|m| m.id)
+        .collect();
+    assert!(
+        before.iter().all(|id| after.contains(id)),
+        "the folder wasn't forgotten"
+    );
+    assert_eq!(
+        s.store.jmap_state(s.account, "Email").expect("state"),
+        state,
+        "the state stays where it was"
+    );
+    assert_eq!(
+        s.store.count_pending_ops(s.account).expect("count"),
+        1,
+        "the queued action survives"
+    );
+    let dropped = events
+        .0
+        .lock()
+        .expect("lock")
+        .iter()
+        .any(|e| matches!(e, CoreEvent::ActionFailed { .. }));
+    assert!(!dropped, "nothing is reported dropped");
+}
+
+/// #1909 self-review: an empty `newState` on a page that has more changes
+/// leaves no state to ask for the next page from, so with no queued action to
+/// lose the sync starts over rather than reading the same first page on every
+/// sync for good. As after
+/// `cannotCalculateChanges`, the folder is forgotten and the same sync fills
+/// it again from the start, keeping the state that first sync reads, not the
+/// one held before (which applying the page would have kept).
+#[tokio::test]
+async fn an_empty_new_state_with_more_changes_and_nothing_queued_starts_over() {
+    let s = setup().await;
+    let mut j = syncer(&s).await;
+    let inbox = j
+        .refresh_mailboxes()
+        .await
+        .expect("mailboxes")
+        .expect("inbox");
+    j.sync_folder(inbox).await.expect("first sync");
+    let state = s.store.jmap_state(s.account, "Email").expect("state");
+    assert!(state.is_some());
+    let before: Vec<mailcrane_store::MessageId> = s
+        .store
+        .list_messages(inbox, 100, 0)
+        .expect("list")
+        .into_iter()
+        .map(|m| m.id)
+        .collect();
+    s.server.blank_email_changes_state();
+    s.server.more_email_changes();
+    s.server
+        .deliver(email("m3", "mb-inbox", "2026-11-26T08:00:00Z", false));
+    j.sync_folder(inbox).await.expect("sync");
+    let after = s.store.list_messages(inbox, 100, 0).expect("list");
+    assert!(
+        after.iter().all(|m| !before.contains(&m.id)),
+        "the folder was forgotten and filled again"
+    );
+    assert_eq!(
+        subjects(&s.store, inbox),
+        ["Subject m1", "Subject m2", "Subject m3"]
+    );
+    let now = s.store.jmap_state(s.account, "Email").expect("state");
+    assert!(now.is_some(), "the first sync keeps a state again");
+    assert_ne!(now, state, "not the state held before the empty newState");
+}
+
+/// #1911: a Trash synced while the account had no Email state is listed for a
+/// catch-up when the Inbox's first sync keeps one. A colour hide orphaned in
+/// it before then waits for that catch-up: `Email/changes` stamps the other
+/// folders but not Trash, so the hide isn't aged while the catch-up's query
+/// fails. Once the catch-up is done, Trash is stamped as of its start and the
+/// hide ages from there.
+#[tokio::test]
+async fn a_folder_waiting_for_its_catch_up_keeps_its_orphan_hides() {
+    let dir = tempfile::tempdir().expect("dir");
+    let path = dir.path().join("mail.db");
+    let s = setup_with(Store::open(&path).expect("store")).await;
+    s.server.refuse_empty_get();
+    let mut j = syncer(&s).await;
+    let inbox = j
+        .refresh_mailboxes()
+        .await
+        .expect("mailboxes")
+        .expect("inbox");
+    let trash = folder_of(&s, "mb-trash");
+    j.sync_folder(trash).await.expect("trash first sync");
+    let conn = rusqlite::Connection::open(&path).expect("open");
+    let stamp = |folder: FolderId| -> Option<i64> {
+        conn.query_row(
+            "SELECT synced_at FROM folders WHERE id = ?1",
+            [folder.0],
+            |r| r.get(0),
+        )
+        .expect("synced_at")
+    };
+    let hides = || -> i64 {
+        conn.query_row(
+            "SELECT count(*) FROM local_colour_hidden WHERE folder_id = ?1",
+            [trash.0],
+            |r| r.get(0),
+        )
+        .expect("hides")
+    };
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .expect("clock")
+        .as_secs();
+    let orphaned = i64::try_from(now).expect("now") - 60;
+    // Trash synced long ago; its copy of the message went a minute ago.
+    conn.execute("UPDATE folders SET synced_at = 1 WHERE id = ?1", [trash.0])
+        .expect("stamp");
+    conn.execute(
+        "INSERT INTO local_colour_hidden \
+         (account_id, folder_id, message_id_header, label, orphaned_at, reset_orphan) \
+         VALUES (?1, ?2, '<gone@example.org>', '$label2', ?3, 0)",
+        rusqlite::params![s.account.0, trash.0, orphaned],
+    )
+    .expect("hide");
+
+    j.sync_folder(inbox).await.expect("inbox first sync");
+    assert!(listed(&s, trash));
+    assert_eq!(hides(), 1, "Trash hasn't synced since");
+    conn.execute("UPDATE folders SET synced_at = 1 WHERE id = ?1", [inbox.0])
+        .expect("stamp");
+
+    s.server.fail_email_query_with(500);
+    j.sync_folder(trash)
+        .await
+        .expect("changes, catch-up failing");
+    assert!(listed(&s, trash));
+    assert_ne!(stamp(inbox), Some(1), "Email/changes stamps the Inbox");
+    assert_eq!(stamp(trash), Some(1), "but not Trash");
+    assert_eq!(hides(), 1, "kept while Trash waits for its catch-up");
+
+    s.server.accept_api();
+    let before = i64::try_from(
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .expect("clock")
+            .as_secs(),
+    )
+    .expect("now");
+    j.sync_folder(trash).await.expect("catch-up");
+    assert!(!listed(&s, trash));
+    let caught_up = stamp(trash).expect("stamped");
+    assert!(caught_up >= before, "{caught_up} >= {before}");
+    assert_eq!(hides(), 0, "aged once every folder synced after it");
+}
+
+/// #2522 review: a listed catch-up that gives up after three runs whose query
+/// failed with a lasting error never listed the folder's mail from before the
+/// state, so the give-up leaves the folder's stamp as it was. A colour hide
+/// orphaned in the Inbox, whose copy may sit in that folder, isn't aged by it.
+#[tokio::test]
+async fn a_catch_up_given_up_on_query_errors_leaves_the_stamp() {
+    let dir = tempfile::tempdir().expect("dir");
+    let path = dir.path().join("mail.db");
+    let s = setup_with(Store::open(&path).expect("store")).await;
+    s.server.refuse_empty_get();
+    let mut j = syncer(&s).await;
+    let inbox = j
+        .refresh_mailboxes()
+        .await
+        .expect("mailboxes")
+        .expect("inbox");
+    let trash = folder_of(&s, "mb-trash");
+    j.sync_folder(trash).await.expect("trash first sync");
+    j.sync_folder(inbox).await.expect("inbox first sync");
+    assert!(listed(&s, trash));
+    let conn = rusqlite::Connection::open(&path).expect("open");
+    let stamp = |folder: FolderId| -> Option<i64> {
+        conn.query_row(
+            "SELECT synced_at FROM folders WHERE id = ?1",
+            [folder.0],
+            |r| r.get(0),
+        )
+        .expect("synced_at")
+    };
+    let hides = || -> i64 {
+        conn.query_row(
+            "SELECT count(*) FROM local_colour_hidden WHERE folder_id = ?1",
+            [inbox.0],
+            |r| r.get(0),
+        )
+        .expect("hides")
+    };
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .expect("clock")
+        .as_secs();
+    let orphaned = i64::try_from(now).expect("now") - 60;
+    // Trash synced long ago; the Inbox's copy of the message went a minute ago.
+    conn.execute("UPDATE folders SET synced_at = 1 WHERE id = ?1", [trash.0])
+        .expect("stamp");
+    conn.execute(
+        "INSERT INTO local_colour_hidden \
+         (account_id, folder_id, message_id_header, label, orphaned_at, reset_orphan) \
+         VALUES (?1, ?2, '<gone@example.org>', '$label2', ?3, 0)",
+        rusqlite::params![s.account.0, inbox.0, orphaned],
+    )
+    .expect("hide");
+
+    s.server.fail_email_query_with(500);
+    for _ in 0..3 {
+        j.sync_folder(trash)
+            .await
+            .expect("lasting: not a sync error");
+    }
+    assert!(!listed(&s, trash), "given up");
+    assert_eq!(stamp(trash), Some(1), "the give-up doesn't stamp Trash");
+    assert_eq!(hides(), 1, "so the Inbox's hide isn't aged by it");
+
+    // Nor do later syncs' `Email/changes`, though Trash is off the list: the
+    // hide ages through the age limit only (#2522 self-review).
+    s.server.accept_api();
+    s.server
+        .deliver(email("m3", "mb-inbox", "2026-11-26T08:00:00Z", false));
+    j.sync_folder(inbox).await.expect("next sync");
+    assert_eq!(
+        subjects(&s.store, inbox),
+        ["Subject m1", "Subject m2", "Subject m3"],
+        "Email/changes ran"
+    );
+    assert_eq!(stamp(trash), Some(1), "Email/changes leaves Trash out");
+    assert_eq!(hides(), 1, "kept for the age limit");
+}
+
+/// #2522 self-review: a folder left out after its catch-up gave up on query
+/// errors waits only for the age limit: past it, `Email/changes` stamps the
+/// folder again.
+#[tokio::test]
+async fn a_catch_up_given_up_on_query_errors_waits_only_for_the_age_limit() {
+    let dir = tempfile::tempdir().expect("dir");
+    let path = dir.path().join("mail.db");
+    let s = setup_with(Store::open(&path).expect("store")).await;
+    let (mut j, inbox, trash) = listed_trash(&s, &NoListener, &[]).await;
+    s.server.fail_email_query_with(500);
+    for _ in 0..3 {
+        j.sync_folder(trash)
+            .await
+            .expect("lasting: not a sync error");
+    }
+    assert!(!listed(&s, trash), "given up");
+    let conn = rusqlite::Connection::open(&path).expect("open");
+    conn.execute("UPDATE folders SET synced_at = 1 WHERE id = ?1", [trash.0])
+        .expect("stamp");
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .expect("clock")
+        .as_secs();
+    let long_ago = i64::try_from(now).expect("now") - mailcrane_store::ORPHAN_HIDE_MAX_AGE - 1;
+    s.store
+        .set_jmap_state(
+            s.account,
+            "mailcrane:catch-up-gave-up",
+            &format!("{}:{long_ago}", trash.0),
+        )
+        .expect("aged entry");
+    s.server.accept_api();
+    j.sync_folder(inbox).await.expect("next sync");
+    let stamp: Option<i64> = conn
+        .query_row(
+            "SELECT synced_at FROM folders WHERE id = ?1",
+            [trash.0],
+            |r| r.get(0),
+        )
+        .expect("synced_at");
+    assert_ne!(stamp, Some(1), "stamped by Email/changes again");
+    assert_eq!(
+        s.store
+            .jmap_state(s.account, "mailcrane:catch-up-gave-up")
+            .expect("state"),
+        None,
+        "the entry left"
+    );
+}
+
+/// #2524: [`setup`] with `extra` more unread emails in the inbox (`e01`, `e02`, ...), on a
+/// server that refuses the `Email/get` for no ids and leaves the state out of every other
+/// `Email/get`, so the inbox's rows are stored with no Email state.
+async fn stateless_setup(extra: usize) -> Setup {
+    let s = setup().await;
+    for i in 1..=extra {
+        s.server.deliver(email(
+            &format!("e{i:02}"),
+            "mb-inbox",
+            &format!("2026-11-{:02}T{:02}:00:00Z", 1 + i / 24, i % 24),
+            false,
+        ));
+    }
+    s.server.refuse_empty_get();
+    s.server.omit_state_from_get(true);
+    s
+}
+
+/// How many of `folder`'s rows are owed a re-read of their flags.
+fn owed(s: &Setup, folder: FolderId) -> usize {
+    s.store
+        .list_messages(folder, 1_000, 0)
+        .expect("list")
+        .into_iter()
+        .filter(|m| s.store.owes_flags(m.id).expect("owed"))
+        .count()
+}
+
+/// The row of `folder` whose subject is `Subject <id>`, if any.
+fn row_of(s: &Setup, folder: FolderId, id: &str) -> Option<mailcrane_store::MessageId> {
+    s.store
+        .list_messages(folder, 1_000, 0)
+        .expect("list")
+        .into_iter()
+        .find(|m| m.details.subject == format!("Subject {id}"))
+        .map(|m| m.id)
+}
+
+/// Whether the row of `folder` whose subject is `Subject <id>` is read.
+fn seen_of(s: &Setup, folder: FolderId, id: &str) -> bool {
+    s.store
+        .list_messages(folder, 1_000, 0)
+        .expect("list")
+        .into_iter()
+        .find(|m| m.details.subject == format!("Subject {id}"))
+        .map(|m| m.details.flags.seen)
+        .expect("row")
+}
+
+/// #2524, the issue's scenario: a server leaves the state out, and three syncs store the
+/// inbox's 50 emails with none. On another device 10 are read and 5 destroyed. Sync 4 keeps a
+/// state (the `Email/get` of a held email gives one, #1909) and owes every row a re-read; the
+/// catch-up fetches nothing, since every id is held. Sync 5 pays it: the 10 are read, the 5
+/// rows are gone, and the inbox is reported changed.
+#[tokio::test]
+async fn rows_stored_before_the_first_state_get_the_servers_flags_and_deletions() {
+    let s = stateless_setup(48).await;
+    let events = Events(std::sync::Mutex::new(Vec::new()));
+    let mut j = syncer_with(&s, &events).await;
+    let inbox = j
+        .refresh_mailboxes()
+        .await
+        .expect("mailboxes")
+        .expect("inbox");
+    for _ in 0..3 {
+        j.sync_folder(inbox).await.expect("sync with no state");
+    }
+    assert_eq!(subjects(&s.store, inbox).len(), 50);
+    assert_eq!(s.store.jmap_state(s.account, "Email").expect("state"), None);
+    assert_eq!(owed(&s, inbox), 0, "nothing owed while there's no state");
+
+    // On another device: e01..e10 read, e11..e15 destroyed.
+    let read: Vec<String> = (1..=10).map(|i| format!("e{i:02}")).collect();
+    let gone: Vec<String> = (11..=15).map(|i| format!("e{i:02}")).collect();
+    for id in &read {
+        s.server.set_keyword(id, "$seen");
+    }
+    for id in &gone {
+        s.server.forget_email(id);
+    }
+
+    s.server.omit_state_from_get(false);
+    j.sync_folder(inbox).await.expect("sync 4");
+    assert!(
+        s.store
+            .jmap_state(s.account, "Email")
+            .expect("state")
+            .is_some(),
+        "sync 4 keeps a state"
+    );
+    assert_eq!(owed(&s, inbox), 50, "every row is owed a re-read");
+    assert!(!seen_of(&s, inbox, "e01"), "still as stored");
+
+    let before = messages_changed(&events, inbox);
+    j.sync_folder(inbox).await.expect("sync 5");
+    for id in &read {
+        assert!(seen_of(&s, inbox, id), "{id} is read");
+    }
+    for id in &gone {
+        assert_eq!(row_of(&s, inbox, id), None, "{id} is gone");
+    }
+    assert_eq!(subjects(&s.store, inbox).len(), 45);
+    assert!(
+        !seen_of(&s, inbox, "e16"),
+        "the others are as on the server"
+    );
+    assert!(seen_of(&s, inbox, "m1"));
+    assert_eq!(owed(&s, inbox), 0, "all paid");
+    assert!(
+        messages_changed(&events, inbox) > before,
+        "the inbox is reported changed"
+    );
+}
+
+/// #2524: an account whose first state comes before any row is stored owes nothing, so no
+/// `Email/get` is spent on a re-read: one from the `Email/get` for no ids, and one from the
+/// first batch of its first sync.
+#[tokio::test]
+async fn a_first_state_before_any_row_owes_nothing() {
+    for refuse_empty_get in [false, true] {
+        let s = setup().await;
+        if refuse_empty_get {
+            s.server.refuse_empty_get();
+        }
+        let mut j = syncer(&s).await;
+        let inbox = j
+            .refresh_mailboxes()
+            .await
+            .expect("mailboxes")
+            .expect("inbox");
+        let sent = folder_of(&s, "mb-sent");
+        j.sync_folder(inbox).await.expect("first sync");
+        j.sync_folder(sent).await.expect("sent's first sync");
+        assert!(s
+            .store
+            .jmap_state(s.account, "Email")
+            .expect("state")
+            .is_some());
+        assert_eq!(owed(&s, inbox), 0, "refuse_empty_get: {refuse_empty_get}");
+        assert_eq!(owed(&s, sent), 0, "refuse_empty_get: {refuse_empty_get}");
+    }
+}
+
+/// How many `Email/get` calls the server has answered that name email `id`.
+fn gets_naming(s: &Setup, id: &str) -> usize {
+    s.server
+        .api_bodies()
+        .iter()
+        .filter_map(|b| serde_json::from_str::<serde_json::Value>(b).ok())
+        .flat_map(|b| {
+            b.get("methodCalls")
+                .and_then(serde_json::Value::as_array)
+                .cloned()
+                .unwrap_or_default()
+        })
+        .filter(|c| c.get(0).and_then(serde_json::Value::as_str) == Some("Email/get"))
+        .filter(|c| {
+            c.get(1)
+                .and_then(|a| a.get("ids"))
+                .and_then(serde_json::Value::as_array)
+                .is_some_and(|ids| ids.iter().any(|i| i.as_str() == Some(id)))
+        })
+        .count()
+}
+
+/// #2524 review: an owed email whose answer alone is over the call cap is not taken for gone:
+/// its row is kept, and paid, so it is asked for in one sync only and never again (asking would
+/// fail the same way), and stays out of the owed rows the next syncs take first. The rest of
+/// the debt is paid too.
+#[tokio::test]
+async fn an_owed_email_too_large_to_fetch_is_kept_and_asked_for_once() {
+    use mailcrane_jmap::MAX_CALL_RESPONSE_BYTES;
+    let s = stateless_setup(0).await;
+    let mut j = syncer(&s).await;
+    let inbox = j
+        .refresh_mailboxes()
+        .await
+        .expect("mailboxes")
+        .expect("inbox");
+    j.sync_folder(inbox).await.expect("sync with no state");
+    s.server.omit_state_from_get(false);
+    j.sync_folder(inbox).await.expect("sync keeping the state");
+    assert_eq!(owed(&s, inbox), 2);
+    s.server.pad_email("m1", MAX_CALL_RESPONSE_BYTES + 1);
+    s.server.set_keyword("m2", "$flagged");
+    let before = gets_naming(&s, "m1");
+    j.sync_folder(inbox).await.expect("sync paying");
+    let asked = gets_naming(&s, "m1") - before;
+    assert!(asked > 0, "asked for in the paying sync");
+    assert_eq!(subjects(&s.store, inbox), ["Subject m1", "Subject m2"]);
+    let m1 = row_of(&s, inbox, "m1").expect("m1 kept");
+    let m2 = row_of(&s, inbox, "m2").expect("m2");
+    assert!(!s.store.owes_flags(m1).expect("owed"), "m1 paid as it is");
+    assert!(!s.store.owes_flags(m2).expect("owed"), "m2 paid");
+    assert!(seen_flagged(&s.store, inbox, "Subject m2").1);
+    assert_eq!(owed(&s, inbox), 0, "nothing left ahead of later debt");
+
+    for _ in 0..3 {
+        j.sync_folder(inbox).await.expect("later sync");
+    }
+    assert_eq!(
+        gets_naming(&s, "m1") - before,
+        asked,
+        "never asked for again"
+    );
+    assert!(row_of(&s, inbox, "m1").is_some(), "still kept");
+}
+
+/// #2524 review: a server that cuts its `Email/get` answer short, leaving an owed email out of
+/// both `list` and `notFound` (against RFC 8620 §5.1), deletes no row: the one left out is kept
+/// as it is, and paid, so it isn't asked for at every sync. One in `notFound` is still deleted.
+#[tokio::test]
+async fn an_owed_email_left_out_of_a_short_answer_is_kept() {
+    let s = stateless_setup(2).await;
+    let mut j = syncer(&s).await;
+    let inbox = j
+        .refresh_mailboxes()
+        .await
+        .expect("mailboxes")
+        .expect("inbox");
+    j.sync_folder(inbox).await.expect("sync with no state");
+    s.server.omit_state_from_get(false);
+    j.sync_folder(inbox).await.expect("sync keeping the state");
+    assert_eq!(owed(&s, inbox), 4);
+    s.server.leave_out_of_get("m1");
+    s.server.leave_out_of_get("e01");
+    s.server.forget_email("e02");
+    j.sync_folder(inbox).await.expect("sync paying");
+    assert_eq!(
+        subjects(&s.store, inbox),
+        ["Subject e01", "Subject m1", "Subject m2"],
+        "only the one in notFound is deleted"
+    );
+    assert_eq!(owed(&s, inbox), 0, "the ones left out are paid");
+    let before = gets_naming(&s, "m1");
+    j.sync_folder(inbox).await.expect("next sync");
+    assert_eq!(gets_naming(&s, "m1"), before, "not asked for again");
+    assert_eq!(subjects(&s.store, inbox).len(), 3);
+}
+
+/// #2524 self-review: an owed email left out of one answer only is asked for again at once,
+/// and read: its flags from the server arrive although the first answer was cut short.
+#[tokio::test]
+async fn an_owed_email_left_out_of_one_answer_is_asked_for_again() {
+    let s = stateless_setup(0).await;
+    let mut j = syncer(&s).await;
+    let inbox = j
+        .refresh_mailboxes()
+        .await
+        .expect("mailboxes")
+        .expect("inbox");
+    j.sync_folder(inbox).await.expect("sync with no state");
+    // Before the state is kept, so no `Email/changes` reports it: only the re-read reads it.
+    s.server.set_keyword("m2", "$flagged");
+    s.server.omit_state_from_get(false);
+    j.sync_folder(inbox).await.expect("sync keeping the state");
+    assert_eq!(owed(&s, inbox), 2);
+    assert!(
+        !seen_flagged(&s.store, inbox, "Subject m2").1,
+        "not read yet"
+    );
+    s.server.leave_out_of_next_get("m2");
+    let before = gets_naming(&s, "m2");
+    j.sync_folder(inbox).await.expect("sync paying");
+    assert_eq!(gets_naming(&s, "m2") - before, 2, "asked for twice");
+    assert!(
+        seen_flagged(&s.store, inbox, "Subject m2").1,
+        "read the second time"
+    );
+    assert_eq!(owed(&s, inbox), 0);
+}
+
+/// #2524 self-review: a server whose `Email/get` answers carry no `notFound` at all (against
+/// RFC 8620 §5.1) still has the owed rows of its destroyed emails deleted: an id such an answer
+/// leaves out is taken as gone, as `Email/changes` updates take it.
+#[tokio::test]
+async fn an_answer_with_no_not_found_still_deletes_the_destroyed() {
+    let s = stateless_setup(1).await;
+    let mut j = syncer(&s).await;
+    let inbox = j
+        .refresh_mailboxes()
+        .await
+        .expect("mailboxes")
+        .expect("inbox");
+    j.sync_folder(inbox).await.expect("sync with no state");
+    s.server.omit_state_from_get(false);
+    j.sync_folder(inbox).await.expect("sync keeping the state");
+    assert_eq!(owed(&s, inbox), 3);
+    s.server.omit_not_found_from_get();
+    s.server.forget_email("e01");
+    j.sync_folder(inbox).await.expect("sync paying");
+    assert_eq!(subjects(&s.store, inbox), ["Subject m1", "Subject m2"]);
+    assert_eq!(owed(&s, inbox), 0);
+}
+
+/// #2524: a row with a queued action is neither read again nor deleted while the action waits,
+/// although the server destroyed its email; once the action is gone, the re-read deletes it.
+#[tokio::test]
+async fn an_owed_row_with_a_queued_action_waits_for_it() {
+    use mailcrane_core::actions::{apply_action, undo, Action};
+    let s = stateless_setup(0).await;
+    let mut j = syncer(&s).await;
+    let inbox = j
+        .refresh_mailboxes()
+        .await
+        .expect("mailboxes")
+        .expect("inbox");
+    j.sync_folder(inbox).await.expect("sync with no state");
+    let m2 = row_of(&s, inbox, "m2").expect("m2");
+    apply_action(&s.store, &[m2], Action::MarkRead, 0, &NoListener).expect("mark read");
+    s.server.forget_email("m2");
+    s.server.omit_state_from_get(false);
+    j.sync_folder(inbox).await.expect("sync keeping the state");
+    j.sync_folder(inbox).await.expect("sync paying");
+    assert_eq!(row_of(&s, inbox, "m2"), Some(m2), "kept for its action");
+    assert!(s.store.owes_flags(m2).expect("owed"), "still owed");
+    assert!(
+        seen_flagged(&s.store, inbox, "Subject m2").0,
+        "the queued mark-read shows, not re-read"
+    );
+    let m1 = row_of(&s, inbox, "m1").expect("m1");
+    assert!(!s.store.owes_flags(m1).expect("owed"), "m1 paid");
+
+    assert!(undo(&s.store, m2, &NoListener).expect("undo"));
+    j.sync_folder(inbox).await.expect("sync after undo");
+    assert_eq!(row_of(&s, inbox, "m2"), None, "gone once the action is");
+}
+
+/// #2524: a network failure partway through the re-read keeps what was read and paid, and
+/// leaves the rest owed and as it was; the next sync pays it. Batches of two (the server's
+/// `maxObjectsInGet`), asked for in email id order: e01 e02, e03 e04, m1 m2.
+#[tokio::test]
+async fn a_failure_partway_through_the_re_read_keeps_the_rest_owed() {
+    let s = stateless_setup(4).await;
+    let mut j = syncer(&s).await;
+    let inbox = j
+        .refresh_mailboxes()
+        .await
+        .expect("mailboxes")
+        .expect("inbox");
+    j.sync_folder(inbox).await.expect("sync with no state");
+    s.server.omit_state_from_get(false);
+    j.sync_folder(inbox).await.expect("sync keeping the state");
+    assert_eq!(owed(&s, inbox), 6);
+    s.server.set_max_objects_in_get(2);
+    let mut j = syncer(&s).await;
+    // Destroyed with no change recorded, so `Email/changes` asks for nothing:
+    // the re-read's first batch is answered, its second fails.
+    s.server.forget_email("e02");
+    s.server.forget_email("m2");
+    s.server.fail_email_get_after(1);
+    j.sync_folder(inbox)
+        .await
+        .expect("a failed re-read fails no sync");
+    s.server.accept_api();
+    assert_eq!(row_of(&s, inbox, "e02"), None, "the first batch was read");
+    let e01 = row_of(&s, inbox, "e01").expect("e01");
+    assert!(!s.store.owes_flags(e01).expect("owed"), "e01 paid");
+    for id in ["e03", "e04", "m1", "m2"] {
+        let row = row_of(&s, inbox, id).expect("kept");
+        assert!(s.store.owes_flags(row).expect("owed"), "{id} still owed");
+    }
+    assert!(
+        row_of(&s, inbox, "m2").is_some(),
+        "not read, so not deleted"
+    );
+
+    j.sync_folder(inbox).await.expect("next sync");
+    assert_eq!(owed(&s, inbox), 0);
+    assert_eq!(row_of(&s, inbox, "m2"), None);
+    assert_eq!(
+        subjects(&s.store, inbox),
+        ["Subject e01", "Subject e03", "Subject e04", "Subject m1"]
+    );
+}
+
+/// #2524: a start-over (`cannotCalculateChanges`, RFC 8620 §5.2) after the debt is written
+/// forgets the rows and their debt, and the refill stores the server's mail with nothing owed.
+#[tokio::test]
+async fn a_start_over_clears_the_debt_and_keeps_the_mail() {
+    let s = stateless_setup(0).await;
+    let mut j = syncer(&s).await;
+    let inbox = j
+        .refresh_mailboxes()
+        .await
+        .expect("mailboxes")
+        .expect("inbox");
+    j.sync_folder(inbox).await.expect("sync with no state");
+    s.server.omit_state_from_get(false);
+    j.sync_folder(inbox).await.expect("sync keeping the state");
+    assert_eq!(owed(&s, inbox), 2);
+    s.server
+        .fail_method_with("Email/changes", "cannotCalculateChanges");
+    j.sync_folder(inbox).await.expect("sync starting over");
+    s.server.accept_api();
+    assert_eq!(subjects(&s.store, inbox), ["Subject m1", "Subject m2"]);
+    assert_eq!(owed(&s, inbox), 0);
+    j.sync_folder(inbox).await.expect("next sync");
     assert_eq!(subjects(&s.store, inbox), ["Subject m1", "Subject m2"]);
 }

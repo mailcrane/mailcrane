@@ -30,6 +30,9 @@
 //! The folder list, typed folder names and attachment names share this one
 //! rule.
 
+// A path from this file's folder, so mailcrane-jmap, which includes this file
+// with `#[path]` (#2486), finds the tables too.
+#[path = "joiner/tables.rs"]
 mod tables;
 
 /// U+200D ZERO WIDTH JOINER.
@@ -114,6 +117,53 @@ pub fn is_kept_variation_selector(chars: &[char], i: usize) -> bool {
         '\u{FE00}'..='\u{FE02}' | '\u{E0100}'..='\u{E01EF}' => is_unified_ideograph(prev),
         _ => false,
     }
+}
+
+/// Whether `chars[i]` is a joiner, selector or space that belongs in the
+/// word around it, the one rule for a typed folder or rule name and a JMAP
+/// identity's name and signature (#2506; it was the core's
+/// `folder_admin::joiner_in_word`). A zero-width joiner (U+200D) or emoji
+/// variation selector follows [`is_kept_joiner`] (#1411): between two emoji,
+/// as in 👩‍💻, or two letters of one non-Latin script, as Indic words need;
+/// right after an emoji, as in ❤️ (#1498). A Mongolian free variation
+/// selector or an ideographic one follows [`is_kept_variation_selector`],
+/// as in `葛<U+E0100>` (#1498 review).
+///
+/// A zero-width non-joiner (U+200C) or an ideographic space (U+3000) is
+/// kept between two non-ASCII letters or symbols: Persian words need the
+/// non-joiner (`می<U+200C>خواهم`), and an IME types U+3000 between CJK words
+/// (#1399 review). A kept selector ends its emoji or letter, so
+/// `❤️<U+200C>م` keeps it as `❤<U+200C>م` does (#1498 self-review). Between
+/// ASCII letters, as in `Rec<U+200C>eipts`, next to an ASCII letter, next
+/// to another invisible character (so of two in a row neither is kept), or
+/// at either end, each only hides.
+///
+/// No bidi check is needed: every bidi control is invisible
+/// (`crate::is_invisible`) and none is a kept selector.
+pub fn joiner_in_word(chars: &[char], i: usize) -> bool {
+    let Some(&c) = chars.get(i) else {
+        return false;
+    };
+    if kept_selector(chars, i) {
+        return true;
+    }
+    let letter = |j: Option<usize>| {
+        j.and_then(|j| chars.get(j).map(|&x| (j, x)))
+            .is_some_and(|(j, x)| {
+                !x.is_ascii()
+                    && !x.is_whitespace()
+                    && !x.is_control()
+                    && (!crate::invisible::is_invisible(x) || (x != ZWJ && kept_selector(chars, j)))
+            })
+    };
+    matches!(c, '\u{200C}' | '\u{3000}') && letter(i.checked_sub(1)) && letter(i.checked_add(1))
+}
+
+/// Whether `chars[i]` is a joiner or variation selector kept for the
+/// character before it: [`is_kept_joiner`] or [`is_kept_variation_selector`].
+/// The same selector after a Latin letter, as in `a<U+E0100>b`, isn't kept.
+fn kept_selector(chars: &[char], i: usize) -> bool {
+    is_kept_joiner(chars, i) || is_kept_variation_selector(chars, i)
 }
 
 /// A letter of the Mongolian block (Scripts.txt, general category Lo):

@@ -17,7 +17,7 @@ use crate::events::{AccountId, CoreEvent, EventListener, FolderId};
 use crate::folder_admin::{CreatePlan, FolderAdminError, RenamePlan};
 use mailcrane_jmap::{Auth, ClientConfig, JmapEmail, JmapError, MailboxRole, Session};
 use mailcrane_store::{
-    BodyState, Folder, FolderRole, MessageId, NewFolder, Store, TextState, VirtualRole,
+    BodyState, Folder, FolderRole, JmapPaging, MessageId, NewFolder, Store, TextState, VirtualRole,
 };
 use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
@@ -42,11 +42,24 @@ const ESCAPED_PATHS: &str = "mailcrane:escaped-paths";
 /// row that stored nothing and left an email out or failed with a lasting
 /// error (#1912, [`JmapSyncer::settle_catch_up`]). Never a JMAP data type's name.
 const CATCH_UP: &str = "mailcrane:catch-up";
+/// Kept in `jmap_state` beside the data types' states: the folders whose
+/// catch-up ([`CATCH_UP`]) gave up after runs that ended on a lasting error, so
+/// it may never have listed their mail from before the Email state, split by
+/// spaces, each as `id:when` (Unix seconds). Their stamps stay as they were and
+/// `Email/changes` leaves them out, as it does the listed folders, so the
+/// colour hides their copies could need age only through
+/// [`mailcrane_store::ORPHAN_HIDE_MAX_AGE`]. An entry leaves after that long,
+/// when every hide it could keep has aged anyway, or once the folder is
+/// stamped (#2522 review). Never a JMAP data type's name.
+const GAVE_UP: &str = "mailcrane:catch-up-gave-up";
 /// Failed first syncs in a row after which a folder that holds some mail counts as synced (#1347),
 /// and catch-ups in a row with no progress after which a folder leaves the catch-up list (#1912).
 const FIRST_SYNC_GIVE_UP: u32 = 3;
 /// Ids per `Email/get` call.
 const GET_BATCH: usize = 50;
+/// How many owed rows one sync reads again (#2524): 20 `Email/get` calls of
+/// [`GET_BATCH`]. A larger debt is paid across syncs.
+const OWED_PER_SYNC: usize = 1_000;
 /// Changes asked for per `Email/changes` call.
 const MAX_CHANGES: u32 = 256;
 /// `Email/changes` pages per sync, so a hostile server can't loop us.
@@ -65,6 +78,11 @@ const PREFETCH_REFUSALS_STOP: usize = 3;
 
 /// The catch-up list ([`CATCH_UP`]): each folder with its mark when listed.
 type CatchUpList = BTreeMap<FolderId, Option<(i64, i64)>>;
+
+/// Each folder's paged floor ([`Store::jmap_paged_floor`]) as far as one
+/// batch of [`JmapSync::place`] has read it, so a batch reads it once per
+/// folder (#2535 review). A row deleted from a folder takes its entry out.
+type Floors = BTreeMap<FolderId, Option<i64>>;
 
 /// Reads [`CATCH_UP`]'s text. An entry it can't read is left out; a bare id
 /// (as written before marks, or for a folder listed empty) has no mark.
@@ -827,8 +845,9 @@ impl<'a> JmapSyncer<'a> {
                         }
                         // A re-read, not a step of the Email state: a hold here changes nothing saved.
                         let mut held = Vec::new();
+                        let mut floors = Floors::new();
                         for e in emails.iter().filter(|e| !later.contains(&&e.id)) {
-                            self.place(e, &mut changed, &mut held)?;
+                            self.place(e, false, &mut floors, &mut changed, &mut held)?;
                         }
                         changed.insert(op.folder_id);
                         for folder in changed {
@@ -1083,9 +1102,10 @@ impl<'a> JmapSyncer<'a> {
         let marked = row.details.uidvalidity.is_some();
         if !marked || state.is_none() {
             let before = self.store.count_folder_messages(folder)?;
+            let started = super::incremental::unix_now();
             let result = self.first_sync(folder, &mailbox).await;
             if marked {
-                let n = self.settle_catch_up(folder, result, before)?;
+                let n = self.settle_catch_up(folder, result, before, started)?;
                 stored = stored.saturating_add(n);
             } else {
                 match result {
@@ -1126,7 +1146,27 @@ impl<'a> JmapSyncer<'a> {
     /// before (`cannotCalculateChanges` clears the marks with the state). The
     /// list is written first, so a run cut off between the two lists them
     /// again with the next state.
+    ///
+    /// Before both, every row the account holds is owed a re-read (#2524): it
+    /// was stored with no state, in a folder marked synced, by a first sync
+    /// cut off or running now, or by a server search, and the server may have
+    /// changed its flags or destroyed it since. The catch-up fetches only the
+    /// ids a folder lacks, and `Email/changes` from this state reports only
+    /// later changes, so nothing else would correct it. [`Self::pay_owed_flags`]
+    /// reads it, from the next sync on. Every caller keeps the state before
+    /// it stores the batch that gave it, so an account whose first state comes
+    /// before any row (the `Email/get` for no ids, or the first batch of its
+    /// first sync) owes nothing. With a state kept, every sync starts with
+    /// [`Self::apply_changes`], which ends with that re-read.
     fn keep_first_state(&self, state: &str) -> Result<(), SyncError> {
+        let owed = self.store.owe_jmap_account_flags(self.account)?;
+        if owed > 0 {
+            tracing::info!(
+                account = self.account.0,
+                rows = owed,
+                "rows stored before the first Email state are read again"
+            );
+        }
         let mailboxes = self.store.jmap_mailboxes(self.account)?;
         let mut list = self.catch_up_list()?;
         let before = list.clone();
@@ -1217,7 +1257,7 @@ impl<'a> JmapSyncer<'a> {
                 (_, Ok(_)) => {}
             }
         }
-        self.settle_catch_up(folder, result, before)
+        self.settle_catch_up(folder, result, before, started)
     }
 
     /// Ends a catch-up of `folder`, a folder marked synced: a listed folder's
@@ -1243,11 +1283,19 @@ impl<'a> JmapSyncer<'a> {
     /// `accountNotFound` or `forbidden`, the store) is returned as before, and
     /// neither counts nor starts the count again. The list and count updates
     /// are best effort.
+    ///
+    /// `started` is when the catch-up started. A catch-up done, or given up
+    /// after a run that queried (one that left an email out), while the account
+    /// has an Email state stamps the folder synced as of then
+    /// ([`Self::stamp_caught_up`]): `Email/changes` leaves a listed folder's
+    /// stamp alone, since its mail from before the state hadn't arrived yet
+    /// (#1911). A give-up on a lasting error leaves the stamp as it was.
     fn settle_catch_up(
         &self,
         folder: FolderId,
         result: Result<Stored, SyncError>,
         before: u64,
+        started: i64,
     ) -> Result<usize, SyncError> {
         let (run, error) = match result {
             Ok(run) if run.left_out == 0 => {
@@ -1255,6 +1303,7 @@ impl<'a> JmapSyncer<'a> {
                     s.unlist_catch_up(folder)?;
                     Ok(s.store.reset_first_sync_failures(folder)?)
                 });
+                self.stamp_caught_up(folder, started);
                 return Ok(run.stored);
             }
             Ok(run) => (run, None),
@@ -1309,6 +1358,21 @@ impl<'a> JmapSyncer<'a> {
                     .ok()
                     .flatten()
                     .is_some();
+                // As #1347's give-up of a first sync: what it left out loads on
+                // scroll, so the folder counts as synced with what it has (#1911).
+                // Only when the run queried, though: one that ended on a lasting
+                // error may never have listed the folder's mail from before the
+                // state, so its stamp stays as it was and the hides its copies
+                // could need age through the age limit (#2522 review).
+                if stops && error.is_none() {
+                    self.stamp_caught_up(folder, started);
+                } else if stops {
+                    self.settled(folder, "catch-up give-up", |s| {
+                        let mut list = s.gave_up_list()?;
+                        list.insert(folder, super::incremental::unix_now());
+                        s.write_gave_up_list(&list)
+                    });
+                }
                 match (&error, stops) {
                     (Some(e), true) => tracing::warn!(
                         folder = folder.0,
@@ -1336,6 +1400,99 @@ impl<'a> JmapSyncer<'a> {
             }
         }
         Ok(run.stored)
+    }
+
+    /// Stamps `folder`, whose catch-up started at `started`, synced as of
+    /// then, and ages the account's orphan colour hides from there (#1261,
+    /// #1911), if the account has an Email state: a first sync run again with
+    /// none leaves its stamp as it was (#1907 review). Best effort, as the
+    /// other stamps are.
+    fn stamp_caught_up(&self, folder: FolderId, started: i64) {
+        match self.store.jmap_state(self.account, EMAIL) {
+            Ok(Some(_)) => {}
+            Ok(None) => return,
+            Err(e) => {
+                tracing::warn!(folder = folder.0, error = %e, "orphan colour hides not aged yet");
+                return;
+            }
+        }
+        if let Err(e) = self.folder_synced_at(folder, started) {
+            tracing::warn!(folder = folder.0, error = %e, "orphan colour hides not aged yet");
+        }
+    }
+
+    /// Stamps `folder` synced as of `now` and ages the account's orphan colour
+    /// hides ([`Store::folder_synced_at`]), except the hides in the other folders
+    /// still waiting for their catch-up: their mail from before the Email state
+    /// hasn't arrived, so this stamp doesn't cover their copies, as
+    /// `Email/changes` doesn't (#1911 self-review).
+    fn folder_synced_at(&self, folder: FolderId, now: i64) -> Result<(), SyncError> {
+        let mut gave_up = self.gave_up_list()?;
+        if gave_up.remove(&folder).is_some() {
+            // Stamped now: it waits no more (#2522 review).
+            self.write_gave_up_list(&gave_up)?;
+        }
+        let waiting: Vec<FolderId> = self
+            .waiting()?
+            .into_iter()
+            .filter(|f| *f != folder)
+            .collect();
+        Ok(self.store.folder_synced_at_except(folder, now, &waiting)?)
+    }
+
+    /// The folders `Email/changes` doesn't stamp, whose own colour hides age only
+    /// through the age limit: those listed for a catch-up (#1911) and those
+    /// whose catch-up gave up on a lasting error ([`GAVE_UP`], #2522 review).
+    fn waiting(&self) -> Result<Vec<FolderId>, SyncError> {
+        let mut waiting: Vec<FolderId> = self.catch_up_list()?.into_keys().collect();
+        for folder in self.gave_up_list()?.into_keys() {
+            if !waiting.contains(&folder) {
+                waiting.push(folder);
+            }
+        }
+        Ok(waiting)
+    }
+
+    /// [`GAVE_UP`]'s folders, each with when it gave up. An entry
+    /// [`mailcrane_store::ORPHAN_HIDE_MAX_AGE`] old, one for a folder that is no
+    /// JMAP mailbox any more, or one it can't read leaves it here.
+    fn gave_up_list(&self) -> Result<BTreeMap<FolderId, i64>, SyncError> {
+        let Some(text) = self.store.jmap_state(self.account, GAVE_UP)? else {
+            return Ok(BTreeMap::new());
+        };
+        let now = super::incremental::unix_now();
+        let mailboxes = self.store.jmap_mailboxes(self.account)?;
+        let mut read = 0usize;
+        let list: BTreeMap<FolderId, i64> = text
+            .split(' ')
+            .filter_map(|entry| {
+                read += 1;
+                let (id, when) = entry.split_once(':')?;
+                Some((FolderId(id.parse().ok()?), when.parse::<i64>().ok()?))
+            })
+            .filter(|(f, when)| {
+                now.saturating_sub(*when) < mailcrane_store::ORPHAN_HIDE_MAX_AGE
+                    && mailboxes.iter().any(|(m, _)| m == f)
+            })
+            .collect();
+        if list.len() != read {
+            self.write_gave_up_list(&list)?;
+        }
+        Ok(list)
+    }
+
+    fn write_gave_up_list(&self, list: &BTreeMap<FolderId, i64>) -> Result<(), SyncError> {
+        if list.is_empty() {
+            self.store.clear_jmap_state(self.account, GAVE_UP)?;
+        } else {
+            let text: Vec<String> = list
+                .iter()
+                .map(|(folder, when)| format!("{}:{when}", folder.0))
+                .collect();
+            self.store
+                .set_jmap_state(self.account, GAVE_UP, &text.join(" "))?;
+        }
+        Ok(())
     }
 
     /// The catch-up list and count updates of [`Self::settle_catch_up`], best
@@ -1388,8 +1545,7 @@ impl<'a> JmapSyncer<'a> {
                 return Ok(());
             }
             self.store.mark_folder_synced(folder)?;
-            self.store
-                .folder_synced_at(folder, super::incremental::unix_now())?;
+            self.folder_synced_at(folder, super::incremental::unix_now())?;
             tracing::warn!(
                 folder = folder.0,
                 kind = ?error.kind(),
@@ -1470,17 +1626,23 @@ impl<'a> JmapSyncer<'a> {
         let mut result = self.store_into(folder, mailbox, &missing, was_synced).await;
         if let (true, Ok(stored)) = (fallback, &result) {
             let stored = *stored;
-            result = match self.store.jmap_state(self.account, EMAIL) {
+            let kept = match self.store.jmap_state(self.account, EMAIL) {
+                Ok(Some(_)) => Ok(true),
+                // No batch, or none with a state: one the folder holds gives it (#1909).
+                Ok(None) => self.state_of_held(&page.ids, &held, was_synced).await,
+                // A store error ends the sync, as elsewhere (#1902).
+                Err(e) => Err(e.into()),
+            };
+            result = match kept {
                 // Before the gap acknowledgement: a row the catch-up stores below
                 // the mark filled a gap too (#1834 self-review).
-                Ok(Some(_)) => self
+                Ok(true) => self
                     .catch_up(folder, mailbox, limit, was_synced)
                     .await
                     .map(|more| stored.add(more)),
-                // No batch, no state: the next sync runs the first sync again (#1901).
-                Ok(None) => Ok(stored),
-                // A store error ends the sync, as elsewhere (#1902).
-                Err(e) => Err(e.into()),
+                // Still no state: the next sync runs the first sync again (#1901).
+                Ok(false) => Ok(stored),
+                Err(e) => Err(e),
             };
         }
         if let Some(mark) = mark {
@@ -1499,9 +1661,25 @@ impl<'a> JmapSyncer<'a> {
         }
         let stored = result?;
         self.store.mark_folder_synced(folder)?;
+        // Its paging starts where this page ends (#2548). A run again in a
+        // folder marked synced may have loaded older mail since, by row count,
+        // and keeps paging that way.
+        // Best effort, as the steps below are (#2554 review): without it,
+        // the first load-older pages by row count and records it then.
+        if !was_synced {
+            match self.store.jmap_paging(folder) {
+                Ok(None) => {
+                    if let Err(e) = self.paged_to(folder, None, &page) {
+                        tracing::warn!(folder = folder.0, error = %e, "paging not recorded");
+                    }
+                }
+                Ok(Some(_)) => {}
+                Err(e) => tracing::warn!(folder = folder.0, error = %e, "paging not read"),
+            }
+        }
         // Loaded now, so its orphan colour hides wait for its syncs (#1261). Best effort.
         if !was_synced {
-            if let Err(e) = self.store.folder_synced_at(folder, started) {
+            if let Err(e) = self.folder_synced_at(folder, started) {
                 tracing::warn!(folder = folder.0, error = %e, "orphan colour hides not aged yet");
             }
         }
@@ -1516,6 +1694,56 @@ impl<'a> JmapSyncer<'a> {
             }
         }
         Ok(stored)
+    }
+
+    /// A first sync's state when neither the `Email/get` for no ids nor a batch
+    /// gave one (#1909): a server that refuses the former and leaves the state
+    /// out of the latter, or a folder whose listed emails it held already, so
+    /// no batch was fetched. Without it, every later run holds every id, fetches
+    /// nothing and keeps no state, so `Email/changes` never runs and flag changes
+    /// and deletions of the stored mail never sync. This asks `Email/get` for
+    /// the newest email of `listed` that the folder holds (`held`), its id alone:
+    /// RFC 8620 §5.1 requires `state` in every `/get` answer, also when the email
+    /// is `notFound` by then. A state it gives is kept, and the caller catches
+    /// the folder up from it. Returns whether one was kept. With none held (an
+    /// empty folder, #1901) there's no call. A method error or an answer with
+    /// no state leaves it to the next sync, which asks once again; logged once
+    /// per folder, as the `Email/get` for no ids is (#1907 review). A network,
+    /// auth or store error ends the sync, as that call's does.
+    async fn state_of_held(
+        &mut self,
+        listed: &[String],
+        held: &HashSet<String>,
+        was_synced: bool,
+    ) -> Result<bool, SyncError> {
+        let Some(id) = listed.iter().find(|id| held.contains(*id)) else {
+            return Ok(false);
+        };
+        match mailcrane_jmap::email_state_of(&self.session, &self.auth, &self.config, id).await {
+            Ok(state) if !state.is_empty() => {
+                self.keep_first_state(&state)?;
+                Ok(true)
+            }
+            Ok(_) if was_synced => {
+                tracing::debug!("Email/get of a held email gave no state again");
+                Ok(false)
+            }
+            Ok(_) => {
+                tracing::warn!(
+                    "Email/get of a held email gave no state; the first sync runs again"
+                );
+                Ok(false)
+            }
+            Err(JmapError::Method(_)) if was_synced => {
+                tracing::debug!("Email/get of a held email refused again");
+                Ok(false)
+            }
+            Err(JmapError::Method(_)) => {
+                tracing::warn!("Email/get of a held email refused; the first sync runs again");
+                Ok(false)
+            }
+            Err(e) => Err(e.into()),
+        }
     }
 
     /// After a first sync that kept its first batch's state (#1834): an email
@@ -1578,25 +1806,119 @@ impl<'a> JmapSyncer<'a> {
             .store
             .jmap_mailbox(folder)?
             .ok_or(SyncError::UnknownFolder)?;
-        // Rows a server search stored lie outside this paging: counted, they
-        // would push the position past mail never loaded (#1572 review).
-        let position = self
-            .store
-            .count_folder_messages(folder)?
-            .saturating_sub(self.store.count_jmap_search_rows(folder)?);
         let limit = u32::try_from(count).unwrap_or(u32::MAX);
-        let page = mailcrane_jmap::query_mailbox(
-            &self.session,
-            &self.auth,
-            &self.config,
-            &mailbox,
-            position,
-            limit,
-        )
-        .await?;
-        // What it leaves out stays out: load-older pages by row count (#1912 spec).
+        let paging = self.store.jmap_paging(folder)?;
+        // On from the last email the paging reached, wherever the server sorts
+        // it now (RFC 8620 §5.5 `anchor`), so rows another client moved in
+        // above it can't push the page past mail never loaded (#2548).
+        let mut refused = false;
+        let anchored = match paging.as_ref().and_then(|p| p.anchor.as_deref()) {
+            Some(anchor) => match mailcrane_jmap::query_mailbox_from(
+                &self.session,
+                &self.auth,
+                &self.config,
+                &mailbox,
+                mailcrane_jmap::Start::After(anchor),
+                limit,
+            )
+            .await
+            {
+                // It left the folder: on from the paging's date below.
+                Err(JmapError::Method(kind)) if kind == "anchorNotFound" => None,
+                // A server that refuses the anchor itself (RFC 8620 §5.5 makes
+                // it core; #2554 review) pages by row count, as before #2548:
+                // from the date, a page of rows held already would come again
+                // and again. A server error (`serverUnavailable` and the like)
+                // still fails the call, to be tried again.
+                Err(JmapError::Method(kind))
+                    if kind == "invalidArguments" || kind == "unsupportedFilter" =>
+                {
+                    tracing::warn!(folder = folder.0, kind = %kind, "anchored query refused");
+                    refused = true;
+                    None
+                }
+                page => Some(page?),
+            },
+            None => None,
+        };
+        let reached = paging
+            .as_ref()
+            .and_then(|p| p.received_at)
+            .filter(|_| !refused);
+        let page = match (anchored, reached) {
+            (Some(page), _) => page,
+            // From the oldest date the paging reached, that date included:
+            // rows held already come again, but no row moved in above it can
+            // push the page past mail never loaded, as a row count would.
+            (None, Some(reached)) => {
+                mailcrane_jmap::query_mailbox_from(
+                    &self.session,
+                    &self.auth,
+                    &self.config,
+                    &mailbox,
+                    mailcrane_jmap::Start::AtOrBefore(reached),
+                    limit,
+                )
+                .await?
+            }
+            (None, None) => {
+                // Rows a server search stored lie outside this paging: counted, they
+                // would push the position past mail never loaded (#1572 review).
+                let position = self
+                    .store
+                    .count_folder_messages(folder)?
+                    .saturating_sub(self.store.count_jmap_search_rows(folder)?);
+                mailcrane_jmap::query_mailbox(
+                    &self.session,
+                    &self.auth,
+                    &self.config,
+                    &mailbox,
+                    position,
+                    limit,
+                )
+                .await?
+            }
+        };
+        // What it leaves out stays out: the paging goes on past it (#1912 spec).
         self.store_into(folder, &mailbox, &page.ids, true).await?;
+        self.paged_to(folder, paging, &page)?;
         Ok(page.ids.len())
+    }
+
+    /// Notes that `folder`'s own paging reached the end of `page` (#2548):
+    /// the last email of it the folder holds is where the next page starts
+    /// (one that moved out before it was fetched would fail as an anchor),
+    /// and the oldest `receivedAt` of those lowers the paging's, which rows
+    /// leaving never raise. Whether it reached the end of the folder is the
+    /// page's to say, so a later full page clears it. `paging` is where it
+    /// was; with none (a folder whose first sync ran before schema v71), the
+    /// oldest row it pages already is.
+    fn paged_to(
+        &self,
+        folder: FolderId,
+        paging: Option<JmapPaging>,
+        page: &mailcrane_jmap::EmailPage,
+    ) -> Result<(), SyncError> {
+        let mut paging = match paging {
+            Some(paging) => paging,
+            None => JmapPaging {
+                received_at: self.store.jmap_paged_floor(folder)?,
+                ..JmapPaging::default()
+            },
+        };
+        let held = self.store.jmap_ids_in_folder(folder, &page.ids)?;
+        if let Some(last) = page.ids.iter().rev().find(|id| held.contains(*id)) {
+            paging.anchor = Some(last.clone());
+        }
+        if let Some(date) = self.store.jmap_oldest_date_of(folder, &page.ids)? {
+            paging.received_at = Some(paging.received_at.map_or(date, |d| d.min(date)));
+        }
+        let count = u64::try_from(page.ids.len()).unwrap_or(u64::MAX);
+        paging.at_end = match page.total {
+            Some(total) => page.position.saturating_add(count) >= total,
+            None => count < page.limit,
+        };
+        Ok(self.store.set_jmap_paging(folder, &paging)?)
     }
 
     /// Fetches `ids` and stores those still in `mailbox` into `folder`. One
@@ -1862,8 +2184,13 @@ impl<'a> JmapSyncer<'a> {
         // too long, the held messages are owed a re-read instead and the state moves on (#708).
         let mut held: Vec<MessageId> = Vec::new();
         let mut gave_up: Option<bool> = None;
-        // Every mailbox is up to date as of the first read once the last page is applied (#1261).
+        // Every mailbox is up to date as of the first read once the last page is applied (#1261),
+        // except those still waiting for a catch-up: their mail from before the state hasn't
+        // arrived yet, so each is stamped when its catch-up is done (#1911); and those whose
+        // catch-up gave up on a lasting error, for the age limit (#2522 review). Read once, before
+        // the first page: a store error ends the sync, rather than stamping them all.
         let started = super::incremental::unix_now();
+        let waiting: Vec<FolderId> = self.waiting()?;
         for _ in 0..MAX_CHANGE_PAGES {
             let changes = match mailcrane_jmap::email_changes(
                 &self.session,
@@ -1883,6 +2210,23 @@ impl<'a> JmapSyncer<'a> {
                 }
                 Err(e) => return Err(e.into()),
             };
+            if changes.new_state.is_empty()
+                && changes.has_more_changes
+                && self.store.count_pending_ops(self.account)? == 0
+            {
+                // No state to ask for the next page from (RFC 8620 §5.2 requires one):
+                // asking from `since` again would bring this page back on every sync and
+                // never the ones after it. With no queued action to lose, the sync starts
+                // over, as after `cannotCalculateChanges` (#1909 self-review). With some,
+                // the page is applied below and the state kept, so they survive until
+                // they're sent and a later sync starts over (#2522 review).
+                tracing::warn!(
+                    account = self.account.0,
+                    "Email/changes gave no newState but has more changes; starting over"
+                );
+                self.start_over()?;
+                return Ok(touched);
+            }
             let mut changed: BTreeSet<FolderId> = BTreeSet::new();
             for id in &changes.destroyed {
                 for row in self.store.jmap_rows(self.account, id)? {
@@ -1916,8 +2260,22 @@ impl<'a> JmapSyncer<'a> {
                         }
                     }
                 }
+                // Read after this batch's deletes, which can raise a floor.
+                let mut floors = Floors::new();
+                // Oldest first, so new mail is never placed below new mail
+                // this batch placed already, and listed as older (#2545
+                // review): the ids come sorted by id, not by date.
+                let mut emails = emails;
+                emails.sort_by_key(|e| e.received_at);
                 for e in &emails {
-                    touched = touched.saturating_add(self.place(e, &mut changed, &mut held)?);
+                    let created = changes.created.contains(&e.id);
+                    touched = touched.saturating_add(self.place(
+                        e,
+                        created,
+                        &mut floors,
+                        &mut changed,
+                        &mut held,
+                    )?);
                 }
             }
             let give_up = if held.is_empty() {
@@ -1938,12 +2296,28 @@ impl<'a> JmapSyncer<'a> {
                     "server changes held back for queued actions; Email state kept"
                 );
             } else {
-                self.store
-                    .set_jmap_state(self.account, EMAIL, &changes.new_state)?;
+                if changes.new_state.is_empty() {
+                    // RFC 8620 §5.2 requires a state. None is no state to keep: the state
+                    // stays where it was, and the next sync asks for these changes again,
+                    // which is harmless (#1909). With `hasMoreChanges` too (queued
+                    // actions held the start-over off, above), there's no state to ask
+                    // for the next page from, so the loop stops below and the next sync
+                    // asks from the kept state again (#2522 review).
+                    tracing::warn!(
+                        account = self.account.0,
+                        "Email/changes gave no newState; Email state kept"
+                    );
+                } else {
+                    self.store
+                        .set_jmap_state(self.account, EMAIL, &changes.new_state)?;
+                }
                 // A later page can still bring a moved copy, so orphan colour hides age only
                 // after the last one (#1261). Best effort: the next sync ages them again.
                 if !changes.has_more_changes {
-                    if let Err(e) = self.store.account_synced_at(self.account, started) {
+                    if let Err(e) = self
+                        .store
+                        .account_synced_at(self.account, started, &waiting)
+                    {
                         tracing::warn!(
                             account = self.account.0,
                             error = %e,
@@ -1956,7 +2330,10 @@ impl<'a> JmapSyncer<'a> {
                 self.listener
                     .on_event(CoreEvent::MessagesChanged { folder_id: folder });
             }
-            if !changes.has_more_changes || changes.new_state == since {
+            if !changes.has_more_changes
+                || changes.new_state == since
+                || changes.new_state.is_empty()
+            {
                 break;
             }
             since = changes.new_state;
@@ -2003,34 +2380,139 @@ impl<'a> JmapSyncer<'a> {
     }
 
     /// `Email/get` of the owed emails nothing is queued on any more: stores
-    /// the server's keywords and mailboxes, and forgets the debt (#708).
+    /// the server's keywords and mailboxes, and forgets the debt (#708). At
+    /// most [`OWED_PER_SYNC`] rows a sync, so a large debt (every row held
+    /// before the first state, #2524) is paid across syncs. Each batch is
+    /// written and paid before the next is asked for, so an error keeps only
+    /// the rest owed. An id the server lists in `notFound` (RFC 8620 §5.1)
+    /// is gone: its owed rows are deleted, as `Email/changes` would for a
+    /// destroyed one (#2524). An email whose answer alone is over the cap is
+    /// not gone, and one the server leaves out of both `list` and `notFound`
+    /// (twice: it is asked for once more at once) may not be: either is kept
+    /// as it is and paid, since asking for it at every sync would most
+    /// likely be answered the same way, and would keep it ahead of the rows
+    /// after it (#2524 review). An answer with no `notFound` at all is read
+    /// as listing every id it leaves out ([`Fetched::not_found`]). A row whose
+    /// change is held back for a queued action again stays owed.
     async fn pay_owed_flags(&mut self) -> Result<usize, SyncError> {
-        let ready = self.store.flags_owed_ready_jmap(self.account)?;
+        let ready = self
+            .store
+            .flags_owed_ready_jmap(self.account, OWED_PER_SYNC)?;
         if ready.is_empty() {
             return Ok(0);
         }
-        let ids: Vec<String> = ready.iter().map(|(_, id)| id.clone()).collect();
-        // One too large to fetch alone is paid like one gone: asking for it
-        // again would fail the same way at every run.
-        let emails = self.get_in_batches(&ids).await?.emails;
+        // One email in two folders is two rows: asked for once.
+        let mut ids: Vec<String> = ready.iter().map(|(_, id)| id.clone()).collect();
+        ids.sort();
+        ids.dedup();
         let mut changed: BTreeSet<FolderId> = BTreeSet::new();
-        let mut held = Vec::new();
         let mut n = 0usize;
-        for e in &emails {
-            n = n.saturating_add(self.place(e, &mut changed, &mut held)?);
+        let mut result = Ok(());
+        for batch in ids.chunks(self.get_batch()) {
+            if let Err(e) = self
+                .pay_owed_batch(&ready, batch, &mut changed, &mut n)
+                .await
+            {
+                result = Err(e);
+                break;
+            }
         }
-        // Gone from the server: the next change removes the row; nothing is owed.
-        let paid: Vec<MessageId> = ready
-            .iter()
-            .map(|(id, _)| *id)
-            .filter(|id| !held.contains(id))
-            .collect();
-        self.store.flags_paid(&paid)?;
+        // Also after a failure: the batches before it were written.
         for folder in changed {
             self.listener
                 .on_event(CoreEvent::MessagesChanged { folder_id: folder });
         }
-        Ok(n)
+        result.map(|()| n)
+    }
+
+    /// One `Email/get` batch of [`Self::pay_owed_flags`]: `batch` is the ids
+    /// asked for, `ready` every owed row of this sync.
+    async fn pay_owed_batch(
+        &mut self,
+        ready: &[(MessageId, String)],
+        batch: &[String],
+        changed: &mut BTreeSet<FolderId>,
+        n: &mut usize,
+    ) -> Result<(), SyncError> {
+        let Fetched {
+            mut emails,
+            mut too_large,
+            mut not_found,
+            ..
+        } = self.get_splitting(batch).await?;
+        // Ids left out of the answer are asked for once more at once, so one
+        // short answer alone doesn't pay them unread (#2524 self-review).
+        let unanswered: Vec<String> = batch
+            .iter()
+            .filter(|id| {
+                !emails.iter().any(|e| &e.id == *id)
+                    && !not_found.contains(id)
+                    && !too_large.contains(id)
+            })
+            .cloned()
+            .collect();
+        if !unanswered.is_empty() {
+            let mut again = self.get_splitting(&unanswered).await?;
+            emails.append(&mut again.emails);
+            too_large.append(&mut again.too_large);
+            not_found.append(&mut again.not_found);
+        }
+        let mut held = Vec::new();
+        let mut floors = Floors::new();
+        for e in &emails {
+            *n = n.saturating_add(self.place(e, false, &mut floors, changed, &mut held)?);
+        }
+        let mut paid = Vec::new();
+        let mut gone = Vec::new();
+        let mut kept_large = 0usize;
+        let mut kept_unanswered = 0usize;
+        for (row, id) in ready.iter().filter(|(_, id)| batch.contains(id)) {
+            if emails.iter().any(|e| &e.id == id) {
+                if !held.contains(row) {
+                    paid.push(*row);
+                }
+            } else if not_found.contains(id) {
+                // Only the owed row: another of the same email may have a
+                // queued action, and is read once that is done.
+                gone.push(*row);
+            } else {
+                // Too large to fetch, or left out of the answer: kept as it
+                // is, and paid (#2524 review).
+                if too_large.contains(id) {
+                    kept_large = kept_large.saturating_add(1);
+                } else {
+                    kept_unanswered = kept_unanswered.saturating_add(1);
+                }
+                paid.push(*row);
+            }
+        }
+        if kept_large > 0 {
+            tracing::warn!(
+                count = kept_large,
+                "owed emails too large to fetch are kept as they are"
+            );
+        }
+        if kept_unanswered > 0 {
+            tracing::warn!(
+                count = kept_unanswered,
+                "owed emails the server left out of its answer are kept as they are"
+            );
+        }
+        let mut folders = Vec::with_capacity(gone.len());
+        for row in &gone {
+            folders.push(self.store.jmap_row(*row)?.map(|r| (*row, r.folder_id)));
+        }
+        // A row the user queued an action on while `Email/get` was out stays,
+        // still owed (#2524 self-review).
+        let deleted = self.store.delete_owed_gone(&gone)?;
+        for (row, folder) in folders.into_iter().flatten() {
+            if deleted.contains(&row) {
+                changed.insert(folder);
+            }
+        }
+        *n = n.saturating_add(deleted.len());
+        self.store.flags_paid(&paid)?;
+        Ok(())
     }
 
     /// How many ids one `Email/get` asks for: [`GET_BATCH`], or fewer when
@@ -2065,6 +2547,7 @@ impl<'a> JmapSyncer<'a> {
             }
             out.emails.append(&mut fetched.emails);
             out.too_large.append(&mut fetched.too_large);
+            out.not_found.append(&mut fetched.not_found);
         }
         Ok(out)
     }
@@ -2075,14 +2558,44 @@ impl<'a> JmapSyncer<'a> {
     /// every run. An email whose answer alone is over the cap is in
     /// [`Fetched::too_large`]. Any other failure is returned as it is.
     async fn get_splitting(&self, batch: &[String]) -> Result<Fetched, JmapError> {
-        let (state, emails, too_large) = get_splitting_with(batch, |ids| {
-            mailcrane_jmap::get_emails(&self.session, &self.auth, &self.config, ids)
+        let (state, answers, too_large) = get_splitting_with(batch, |ids| async move {
+            let (state, emails, not_found) = mailcrane_jmap::get_emails_and_not_found(
+                &self.session,
+                &self.auth,
+                &self.config,
+                ids,
+            )
+            .await?;
+            // An answer with no `notFound` at all says nothing either way:
+            // an id it leaves out of `list` is taken as not found, as
+            // `apply_changes` takes it (#2524 self-review).
+            let not_found = not_found.unwrap_or_else(|| {
+                ids.iter()
+                    .filter(|id| !emails.iter().any(|e| &e.id == *id))
+                    .cloned()
+                    .collect()
+            });
+            let answers = emails
+                .into_iter()
+                .map(|e| Answer::Found(Box::new(e)))
+                .chain(not_found.into_iter().map(Answer::NotFound))
+                .collect::<Vec<_>>();
+            Ok((state, answers))
         })
         .await?;
+        let mut emails = Vec::new();
+        let mut not_found = Vec::new();
+        for answer in answers {
+            match answer {
+                Answer::Found(e) => emails.push(*e),
+                Answer::NotFound(id) => not_found.push(id),
+            }
+        }
         Ok(Fetched {
             state,
             emails,
             too_large,
+            not_found,
         })
     }
 
@@ -2091,9 +2604,30 @@ impl<'a> JmapSyncer<'a> {
     /// keeps and updates the rows it already holds (#1327 review).
     /// Adds to `held` the rows whose flag change was left out for a queued
     /// action.
+    ///
+    /// A row it adds for an email older than the oldest row the folder's
+    /// paging stored is listed as a search's row: it lies outside that
+    /// paging, and counted in it, it would push load-older's position past an
+    /// email never loaded (#2535). So is a row of a folder with no paged row,
+    /// unless the email is new (`created`, from `Email/changes`): new mail
+    /// sorts at the top, where the paging starts, so it counts as paged; an
+    /// old email moved in doesn't. Such a folder's rows are all listed, so
+    /// they lie below where its paging reached: a created email older than
+    /// one of them (an old email imported) does too, and is listed. One
+    /// imported newer than all of them can't be told from new mail without a
+    /// stored paging position, and counts as paged. A paging that reaches a listed row takes
+    /// it off ([`Self::reached`], `store_into_with`). A tie with the floor
+    /// isn't listed: the server may sort it above the floor, where no paging
+    /// reaches it, and its mark would hold load-older on one position for
+    /// good; counted, it shares the floor's place in either order. The row
+    /// and its listing are written in one transaction, so a failure leaves
+    /// neither; a row already there keeps its listing as it is (#2535
+    /// review). `floors` caches each folder's floor for the batch.
     fn place(
         &self,
         e: &JmapEmail,
+        created: bool,
+        floors: &mut Floors,
         changed: &mut BTreeSet<FolderId>,
         held: &mut Vec<MessageId>,
     ) -> Result<usize, SyncError> {
@@ -2108,29 +2642,72 @@ impl<'a> JmapSyncer<'a> {
                 .store
                 .get_folder(folder)?
                 .is_some_and(|f| f.details.uidvalidity.is_some());
+            let held_here = rows.iter().any(|r| r.folder_id == folder);
             // A folder that holds mail counts as open even while it waits for its first
             // sync to run (again): else an email another client moves into it now would
             // be dropped from where it was and never reach it (#1347 review).
-            if synced
-                || rows.iter().any(|r| r.folder_id == folder)
-                || self.store.count_folder_messages(folder)? > 0
-            {
-                wanted.push(folder);
+            if synced || held_here || self.store.count_folder_messages(folder)? > 0 {
+                wanted.push((folder, held_here));
             }
         }
         for row in rows {
-            if !wanted.contains(&row.folder_id) {
+            if !wanted.iter().any(|(f, _)| *f == row.folder_id) {
                 self.store.delete_message_rows(&[row.message_id])?;
+                floors.remove(&row.folder_id);
                 changed.insert(row.folder_id);
                 n = n.saturating_add(1);
             }
         }
-        for folder in wanted {
-            let upserted = self.store.upsert_jmap_email_checked(
+        for (folder, held_here) in wanted {
+            // Only a row added here needs the floor: one already there keeps its listing.
+            let paging = if held_here {
+                None
+            } else {
+                self.store.jmap_paging(folder)?
+            };
+            let unpaged = if held_here {
+                false
+            } else if paging.as_ref().is_some_and(|p| p.at_end) {
+                // The paging saw the whole folder: every row is inside it (#2548).
+                false
+            } else if let Some(reached) = paging.and_then(|p| p.received_at) {
+                // Where the paging reached is kept (#2548): below it, the row
+                // is outside the paging; at or above it, inside, new or not.
+                e.received_at < reached
+            } else {
+                let floor = match floors.get(&folder) {
+                    Some(floor) => *floor,
+                    None => {
+                        let floor = self.store.jmap_paged_floor(folder)?;
+                        floors.insert(folder, floor);
+                        floor
+                    }
+                };
+                let unpaged = match floor {
+                    Some(f) => e.received_at < f,
+                    // New mail at the top. Not an old email imported (also `created`)
+                    // that sorts below a row the folder holds, all of them listed.
+                    None => {
+                        !created
+                            || self
+                                .store
+                                .jmap_newest_date(folder)?
+                                .is_some_and(|newest| e.received_at < newest)
+                    }
+                };
+                if !unpaged {
+                    // Counted as paged, it may be the folder's new floor.
+                    let lower = floor.map_or(e.received_at, |f| f.min(e.received_at));
+                    floors.insert(folder, Some(lower));
+                }
+                unpaged
+            };
+            let upserted = self.store.upsert_jmap_email_listed(
                 &jmap_header_row(folder, e),
                 &e.id,
                 &e.blob_id,
                 jmap_priority(e),
+                unpaged,
             )?;
             if upserted.held_back {
                 held.push(upserted.id);
@@ -2150,8 +2727,10 @@ impl<'a> JmapSyncer<'a> {
             self.forget_and_report(folder)?;
         }
         self.store.clear_jmap_state(self.account, EMAIL)?;
-        // Every folder syncs from the start again: none needs a catch-up.
+        // Every folder syncs from the start again: none needs a catch-up, and
+        // each first sync stamps its folder.
         self.store.clear_jmap_state(self.account, CATCH_UP)?;
+        self.store.clear_jmap_state(self.account, GAVE_UP)?;
         Ok(())
     }
 
@@ -2558,6 +3137,20 @@ pub(super) struct Fetched {
     pub(super) emails: Vec<JmapEmail>,
     /// The ids whose answer alone was over the response cap.
     pub(super) too_large: Vec<String>,
+    /// The ids the server says it doesn't have (`notFound`, RFC 8620 §5.1),
+    /// or, from an answer with no `notFound`, the ids it left out of `list`.
+    /// One in neither this nor `emails` was left out of an answer that has a
+    /// `notFound`: nothing is known about it (#2524 review).
+    pub(super) not_found: Vec<String>,
+}
+
+/// One entry of an `Email/get` answer, as [`JmapSyncer::get_splitting`]
+/// gathers them.
+enum Answer {
+    /// In `list`.
+    Found(Box<JmapEmail>),
+    /// In `notFound`.
+    NotFound(String),
 }
 
 /// Asks `get` for `ids`, and asks again for each half of a call whose

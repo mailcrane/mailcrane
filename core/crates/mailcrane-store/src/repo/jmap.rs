@@ -18,6 +18,17 @@ pub enum Protocol {
     Jmap { session_url: String },
 }
 
+/// Where a JMAP folder's own paging reached (#2548): the last email it
+/// reached, which loading older mail goes on from (RFC 8620 §5.5 `anchor`),
+/// and the oldest `receivedAt` it reached, which rows leaving the folder
+/// don't raise. `at_end` once a page came back short.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct JmapPaging {
+    pub anchor: Option<String>,
+    pub received_at: Option<i64>,
+    pub at_end: bool,
+}
+
 /// What [`Store::upsert_jmap_email_checked`] did.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct JmapUpserted {
@@ -408,6 +419,22 @@ impl Store {
         blob_id: &str,
         priority: crate::Priority,
     ) -> Result<JmapUpserted, StoreError> {
+        self.upsert_jmap_email_listed(header, email_id, blob_id, priority, false)
+    }
+
+    /// [`Store::upsert_jmap_email_checked`]; with `list_new`, a row it
+    /// inserts is also listed as a server search's row
+    /// ([`Self::mark_jmap_search_rows`]) in the same transaction, so a
+    /// failure leaves neither (#2535 review). A row already there keeps its
+    /// listing as it is.
+    pub fn upsert_jmap_email_listed(
+        &self,
+        header: &NewMessageHeader,
+        email_id: &str,
+        blob_id: &str,
+        priority: crate::Priority,
+        list_new: bool,
+    ) -> Result<JmapUpserted, StoreError> {
         let tx = self.write_tx()?;
         let mut held_back = false;
         let existing: Option<i64> = tx
@@ -480,6 +507,12 @@ impl Store {
                 "INSERT INTO jmap_emails (message_id, email_id, blob_id) VALUES (?1, ?2, ?3)",
                 params![id.0, email_id, blob_id],
             )?;
+            if list_new {
+                tx.execute(
+                    "INSERT OR IGNORE INTO jmap_search_rows (message_id) VALUES (?1)",
+                    params![id.0],
+                )?;
+            }
             id
         };
         // Also over a stored row: that puts back a priority an earlier
@@ -587,6 +620,11 @@ impl Store {
              first_sync_failures = 0 WHERE id = ?1",
             params![folder.0],
         )?;
+        // Its paging starts over with the first sync (#2548).
+        tx.execute(
+            "DELETE FROM jmap_paging WHERE folder_id = ?1",
+            params![folder.0],
+        )?;
         tx.commit()?;
         Ok(dropped)
     }
@@ -689,10 +727,88 @@ impl Store {
     /// The oldest `internal_date` (`receivedAt`) of `folder`'s rows that
     /// aren't on the server search's list: where the folder's own paging
     /// has reached. `None` for a folder with no such row (#1572 self-review).
+    /// A row with no date (0) is left out, as it says nothing of where the
+    /// paging reached (#2554 review).
     pub fn jmap_paged_floor(&self, folder: FolderId) -> Result<Option<i64>, StoreError> {
         Ok(self.conn.query_row(
             "SELECT MIN(m.internal_date) FROM messages m WHERE m.folder_id = ?1 \
-             AND NOT EXISTS (SELECT 1 FROM jmap_search_rows s WHERE s.message_id = m.id)",
+             AND m.internal_date > 0 AND NOT EXISTS (SELECT 1 FROM jmap_search_rows s WHERE s.message_id = m.id)",
+            [folder.0],
+            |r| r.get(0),
+        )?)
+    }
+
+    /// Where `folder`'s own paging reached; `None` for a folder whose first
+    /// sync ran before schema v71, or since it was forgotten (#2548).
+    pub fn jmap_paging(&self, folder: FolderId) -> Result<Option<JmapPaging>, StoreError> {
+        Ok(self
+            .conn
+            .query_row(
+                "SELECT anchor, received_at, at_end FROM jmap_paging WHERE folder_id = ?1",
+                [folder.0],
+                |r| {
+                    Ok(JmapPaging {
+                        anchor: r.get(0)?,
+                        received_at: r.get(1)?,
+                        at_end: r.get(2)?,
+                    })
+                },
+            )
+            .optional()?)
+    }
+
+    /// Sets where `folder`'s own paging reached (#2548).
+    pub fn set_jmap_paging(&self, folder: FolderId, paging: &JmapPaging) -> Result<(), StoreError> {
+        self.conn.execute(
+            "INSERT INTO jmap_paging (folder_id, anchor, received_at, at_end) \
+             VALUES (?1, ?2, ?3, ?4) ON CONFLICT (folder_id) DO UPDATE SET \
+             anchor = excluded.anchor, received_at = excluded.received_at, \
+             at_end = excluded.at_end",
+            params![folder.0, paging.anchor, paging.received_at, paging.at_end],
+        )?;
+        Ok(())
+    }
+
+    /// The oldest `internal_date` (`receivedAt`) of `folder`'s rows for
+    /// `email_ids`; `None` when it holds none of them (#2548). A row with no
+    /// date (0, a `receivedAt` missing or unreadable) is left out: it would
+    /// sink the paging's date to 1970 (#2554 review).
+    pub fn jmap_oldest_date_of(
+        &self,
+        folder: FolderId,
+        email_ids: &[String],
+    ) -> Result<Option<i64>, StoreError> {
+        let mut oldest: Option<i64> = None;
+        for chunk in email_ids.chunks(500) {
+            let marks = vec!["?"; chunk.len()].join(",");
+            let args = std::iter::once(rusqlite::types::Value::Integer(folder.0)).chain(
+                chunk
+                    .iter()
+                    .map(|id| rusqlite::types::Value::Text(id.clone())),
+            );
+            let date: Option<i64> = self.conn.query_row(
+                &format!(
+                    "SELECT MIN(m.internal_date) FROM messages m \
+                     JOIN jmap_emails j ON j.message_id = m.id \
+                     WHERE m.folder_id = ?1 AND m.internal_date > 0 \
+                     AND j.email_id IN ({marks})"
+                ),
+                rusqlite::params_from_iter(args),
+                |r| r.get(0),
+            )?;
+            oldest = match (oldest, date) {
+                (Some(a), Some(b)) => Some(a.min(b)),
+                (a, b) => a.or(b),
+            };
+        }
+        Ok(oldest)
+    }
+
+    /// The newest `internal_date` (`receivedAt`) of any of `folder`'s
+    /// rows, listed or not; `None` for an empty folder (#2535 self-review).
+    pub fn jmap_newest_date(&self, folder: FolderId) -> Result<Option<i64>, StoreError> {
+        Ok(self.conn.query_row(
+            "SELECT MAX(internal_date) FROM messages WHERE folder_id = ?1",
             [folder.0],
             |r| r.get(0),
         )?)

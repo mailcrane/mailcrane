@@ -46,14 +46,71 @@ fn the_label_falls_back_to_the_address() {
     assert_eq!(sender_label(Some("  "), Some(REAL)), REAL);
     assert_eq!(sender_label(None, Some(REAL)), REAL);
     assert_eq!(sender_label(None, None), "");
-    // Bidi controls never reach the label, name or address.
+    // Bidi controls never reach the label: dropped from a name, shown as
+    // U+FFFD in an address (#2561).
     assert_eq!(
         sender_label(
             Some("\u{202E}moc.elpmaxe@oec"),
             Some("x\u{2066}@example.net")
         ),
-        "x@example.net"
+        "x\u{FFFD}@example.net"
     );
+}
+
+/// #2583: a joiner an IDN domain allows shows in the row as it is; one a
+/// Latin domain holds is still U+FFFD.
+#[test]
+fn a_joiner_an_idn_domain_allows_shows_in_the_row() {
+    let persian = "ali@\u{0645}\u{06cc}\u{200c}\u{062e}\u{0648}\u{0627}\u{0647}\u{0645}.ir";
+    assert_eq!(sender_label(None, Some(persian)), persian);
+    assert_eq!(shown_sender_name("Ali", persian), "Ali");
+    assert_eq!(
+        sender_label(None, Some("ali@exa\u{200c}mple.com")),
+        "ali@exa\u{FFFD}mple.com"
+    );
+    // #2612 review: a long quoted local part with an allowed-looking ZWJ is
+    // marked by the real domain, not by an '@' left after a cut.
+    let padded = format!(
+        "\"{}@\u{0915}\u{094d}\u{200d}\u{0937}\"@evil.example",
+        "a".repeat(990)
+    );
+    let shown = crate::messages::address_line(&padded);
+    assert!(!shown.contains('\u{200d}'), "{shown:?}");
+    assert!(shown.contains('\u{FFFD}'));
+    // A name that is the sender's own IDN address: the row checks the name
+    // as shown, which display_line strips of its joiner, so it still falls
+    // back to the address; deferred to #2616. The raw-name check (the
+    // reader's banner) is right: phishing::display_name tests (#2614).
+    assert_eq!(sender_label(Some(persian), Some(persian)), persian);
+}
+
+const FORGED: &str = "ceo@compa\u{1b}ny.example.com";
+const FORGED_SHOWN: &str = "ceo@compa\u{FFFD}ny.example.com";
+
+/// #2561: a control character in the address shows as U+FFFD, so the
+/// address never looks like the clean one, and a name claiming the clean
+/// one is checked against the address as shown: where the forgery is in
+/// the organisation's domain, the name claims another organisation, so it
+/// is dropped and the label falls to the marked address.
+#[test]
+fn an_address_with_a_hidden_character_is_shown_marked() {
+    assert_eq!(sender_label(None, Some(FORGED)), FORGED_SHOWN);
+    let forged_org = "ceo@compa\u{1b}ny.com";
+    assert_eq!(shown_sender_name("ceo@company.com", forged_org), "");
+    assert_eq!(
+        sender_label(Some("ceo@company.com"), Some(forged_org)),
+        "ceo@compa\u{FFFD}ny.com"
+    );
+    // A forged label under the same organisation is that organisation's
+    // own business, as for any of its subdomains: the rule (M5-07) is by
+    // organisation, so the name stays; the address shows marked wherever
+    // it is shown.
+    assert_eq!(
+        shown_sender_name("ceo@company.example.com", FORGED),
+        "ceo@company.example.com"
+    );
+    // An honest name still shows.
+    assert_eq!(sender_label(Some("Ceo"), Some(FORGED)), "Ceo");
 }
 
 #[test]
@@ -71,6 +128,26 @@ fn a_very_long_look_alike_name_is_dropped() {
     // self-review): the check itself skips them before its cap.
     let hidden = format!("{}{LOOK_ALIKE}", "\u{AD}".repeat(5_000));
     assert_eq!(shown_sender_name(&hidden, REAL), "");
+}
+
+/// #2575 review: an address padded past the shown line's cut, in a quoted
+/// local part, still has its domain checked.
+#[test]
+fn a_padded_address_still_has_its_domain_checked() {
+    for pad in ["\u{200E}", "\u{200B}", "a"] {
+        let addr = format!("\"x{}\"@attacker.example", pad.repeat(1_000));
+        assert_eq!(
+            shown_sender_name(LOOK_ALIKE, &addr),
+            "",
+            "padded with {pad:?}"
+        );
+        // The label is then the address, marked and cut to one line.
+        let label = sender_label(Some(LOOK_ALIKE), Some(&addr));
+        assert_ne!(label, LOOK_ALIKE, "padded with {pad:?}");
+    }
+    // The same organisation still keeps its name.
+    let addr = format!("\"x{}\"@yourbank.example", "\u{200E}".repeat(1_000));
+    assert_eq!(shown_sender_name(LOOK_ALIKE, &addr), LOOK_ALIKE);
 }
 
 fn account(store: &Store) -> AccountId {
@@ -141,6 +218,7 @@ fn list_rows_show_the_real_address() {
     let store = Store::open(&path).expect("store");
     let folder = inbox(&store, account(&store));
     for (uid, name, addr) in [
+        (6, "", FORGED),
         (5, "security@your\u{AD}bank.example", REAL),
         (4, "Ana\u{202E}Example", "ana@example.org"),
         (3, LOOK_ALIKE, REAL),
@@ -160,6 +238,8 @@ fn list_rows_show_the_real_address() {
     assert_eq!(
         shown,
         [
+            // #2561: the row shows where the hidden character is.
+            ("", FORGED_SHOWN),
             // A soft hyphen hides nothing from the check (#1466 review).
             ("", REAL),
             // An honest name stays, with its bidi controls removed.
@@ -169,6 +249,25 @@ fn list_rows_show_the_real_address() {
             ("ana@example.org", "ana@example.org"),
         ]
     );
+}
+
+/// #2561: the reader's header shows the sender's address marked as the
+/// list row does.
+#[test]
+fn the_reader_shows_a_hidden_character_in_the_address() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let path = dir.path().join("m.db").to_string_lossy().into_owned();
+    let store = Store::open(&path).expect("store");
+    let folder = inbox(&store, account(&store));
+    let id = store
+        .upsert_message_header(&header(folder, 1, "Ceo", FORGED))
+        .expect("insert");
+    let raw = format!("From: Ceo <{FORGED}>\r\nSubject: Hi\r\n\r\nHi\r\n");
+    assert!(store.store_body(id, raw.as_bytes(), 1).expect("body"));
+    drop(store);
+    let m = crate::messages::get_message(path, id.0, false).expect("message");
+    assert_eq!(m.from.email, FORGED_SHOWN);
+    assert_eq!(m.from.name, "Ceo");
 }
 
 #[test]
@@ -191,6 +290,9 @@ fn notifications_show_the_real_address() {
     assert_eq!(n.sender, "Ana");
     let n = NewMailNotification::from_store(mail(" ", REAL), &account);
     assert_eq!(n.sender, REAL);
+    // #2561: a hidden character in the address shows as U+FFFD.
+    let n = NewMailNotification::from_store(mail("", FORGED), &account);
+    assert_eq!(n.sender, FORGED_SHOWN);
     // Invisible characters hide nothing (#1466 review).
     let n =
         NewMailNotification::from_store(mail("security@your\u{AD}bank.example", REAL), &account);

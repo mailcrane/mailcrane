@@ -1151,13 +1151,11 @@ fn a_generated_and_a_locked_rsa_key_both_export() {
     }
 }
 
-/// alice's key with its primary secret part replaced by an Argon2 S2K
-/// (RFC 9580 §3.7.1.4) with memory exponent `m_enc` and `t` passes.
-fn argon2_locked_alice(m_enc: u8, t: u8) -> Vec<u8> {
+/// An Argon2 S2K (RFC 9580 §3.7.1.4) with memory exponent `m_enc` (2^m_enc KiB, RFC 9106 §3.1) and
+/// `t` passes, over junk data: nothing derived from it could decrypt.
+fn argon2_params(m_enc: u8, t: u8) -> SecretParams {
     use pgp::crypto::aead::AeadAlgorithm;
     use pgp::crypto::sym::SymmetricKeyAlgorithm;
-    let (mut key, _) =
-        SignedSecretKey::from_armor_single(Cursor::new(fixture("alice.sec.asc"))).unwrap();
     let params = S2kParams::Aead {
         sym_alg: SymmetricKeyAlgorithm::AES256,
         aead_mode: AeadAlgorithm::Ocb,
@@ -1169,34 +1167,68 @@ fn argon2_locked_alice(m_enc: u8, t: u8) -> Vec<u8> {
         },
         nonce: vec![0; 15].into(),
     };
-    let encrypted = pgp::types::EncryptedSecretParams::new(vec![0x5a; 48].into(), params);
+    SecretParams::Encrypted(pgp::types::EncryptedSecretParams::new(
+        vec![0x5a; 48].into(),
+        params,
+    ))
+}
+
+/// alice's key with its primary secret part replaced by an Argon2 S2K
+/// (RFC 9580 §3.7.1.4) with memory exponent `m_enc` and `t` passes.
+fn argon2_locked_alice(m_enc: u8, t: u8) -> Vec<u8> {
+    let (mut key, _) =
+        SignedSecretKey::from_armor_single(Cursor::new(fixture("alice.sec.asc"))).unwrap();
     key.primary_key = pgp::packet::SecretKey::new(
         key.primary_key.public_key().clone(),
-        SecretParams::Encrypted(encrypted),
+        argon2_params(m_enc, t),
     )
     .unwrap();
     key.to_armored_bytes(ArmorOptions::default()).unwrap()
 }
 
+/// alice's key with its primary secret part left unprotected and its first subkey's replaced by an
+/// Argon2 S2K with memory exponent `m_enc` and `t` passes.
+fn argon2_locked_alice_subkey(m_enc: u8, t: u8) -> Vec<u8> {
+    let (mut key, _) =
+        SignedSecretKey::from_armor_single(Cursor::new(fixture("alice.sec.asc"))).unwrap();
+    let sub = key.secret_subkeys.first_mut().unwrap();
+    sub.key = pgp::packet::SecretSubkey::new(sub.key.public_key().clone(), argon2_params(m_enc, t))
+        .unwrap();
+    key.to_armored_bytes(ArmorOptions::default()).unwrap()
+}
+
 #[test]
-fn an_argon2_protection_asking_too_much_is_unsupported_not_a_crash() {
-    // 2^40 KiB overflows rPGP's own check (a panic in a debug build); 2^22
-    // KiB (4 GiB) and 64 passes are under rPGP's limits but more than a phone
-    // can give. None is a wrong passphrase: retyping can't help.
+fn an_argon2_protection_asking_too_much_is_too_costly_not_a_crash() {
+    // Above the cap of 2^18 KiB (256 MiB) or 16 passes, from the spec of #2116. 2^21 KiB (2 GiB)
+    // is RFC 9106 §4's first choice; 2^32 and up overflow in rPGP before its own limit (2^40 is a
+    // panic in a debug build). None is a wrong passphrase, nor a generic `Unsupported`: retyping
+    // can't help, and the user is told what to do instead. All are refused before any
+    // derivation: none of these allocates a byte of Argon2 memory.
     for (m_enc, t) in [
+        (255, 1),
         (40, 1),
+        (32, 1),
+        (31, 1),
         (22, 1),
-        (MAX_ARGON2_MEMORY_EXPONENT + 1, 1),
+        (21, 1),
+        (19, 1),
+        (19, 16),
+        (10, 17),
         (10, 64),
+        (8, 255),
+        (21, 255),
     ] {
         let armored = argon2_locked_alice(m_enc, t);
         let key = only(&armored);
         assert_eq!(key.secret_state(), SecretState::Locked);
         assert_eq!(
+            check_unlock_cost(std::slice::from_ref(&key)),
+            Err(KeyError::TooCostly),
+            "m_enc {m_enc}, t {t}"
+        );
+        assert_eq!(
             unlock(key, Some(EXPORT_PASSPHRASE)).unwrap_err(),
-            KeyError::Unsupported {
-                what: "an Argon2 passphrase protection this costly"
-            },
+            KeyError::TooCostly,
             "m_enc {m_enc}, t {t}"
         );
     }
@@ -1207,11 +1239,50 @@ fn an_argon2_protection_within_the_cap_is_tried() {
     // Within the cap the passphrase is checked (here the data is junk, so
     // it's refused, but not as too costly).
     let key = only(&argon2_locked_alice(8, 1));
-    assert_ne!(
+    assert_eq!(
         unlock(key, Some(EXPORT_PASSPHRASE)).unwrap_err(),
-        KeyError::Unsupported {
-            what: "an Argon2 passphrase protection this costly"
-        }
+        KeyError::WrongPassphrase
+    );
+    // At the cap exactly (2^18 KiB, 16 passes) the cost check lets it through to the passphrase
+    // check. Only the gate is run: a real derivation would take 256 MiB sixteen times over, too
+    // much for a test run on a laptop.
+    for (m_enc, t) in [
+        (MAX_ARGON2_MEMORY_EXPONENT, 1),
+        (8, MAX_ARGON2_PASSES),
+        (18, 16),
+    ] {
+        let key = only(&argon2_locked_alice(m_enc, t));
+        assert_eq!(
+            check_unlock_cost(std::slice::from_ref(&key)),
+            Ok(()),
+            "m_enc {m_enc}, t {t}"
+        );
+    }
+}
+
+#[test]
+fn a_costly_subkey_or_a_costly_second_key_refuses_the_whole_file() {
+    // A cheap (unprotected) primary key with a 2 GiB subkey.
+    let key = only(&argon2_locked_alice_subkey(21, 1));
+    assert_eq!(key.secret_state(), SecretState::Locked);
+    assert_eq!(
+        check_unlock_cost(std::slice::from_ref(&key)),
+        Err(KeyError::TooCostly)
+    );
+    assert_eq!(
+        unlock(key, Some(EXPORT_PASSPHRASE)).unwrap_err(),
+        KeyError::TooCostly
+    );
+    // Two keys in one file, the first fine, the second costly.
+    let keys = [
+        only(&fixture("alice.sec.asc")),
+        only(&argon2_locked_alice(21, 1)),
+    ];
+    assert_eq!(check_unlock_cost(&keys), Err(KeyError::TooCostly));
+    // A cheap subkey within the cap is tried.
+    assert_eq!(
+        check_unlock_cost(&[only(&argon2_locked_alice_subkey(8, 1))]),
+        Ok(())
     );
 }
 
@@ -1251,12 +1322,12 @@ fn the_fuzz_seeds_are_what_they_claim() {
     );
     // The Argon2 one parses, and is refused before any derivation, whatever cap #2116 settles.
     let keys = parse_keys(&fixture(ARGON2_SEED)).unwrap();
-    assert_eq!(check_unlock_cost(&keys), Err(too_costly()));
+    assert_eq!(check_unlock_cost(&keys), Err(KeyError::TooCostly));
     let [costly] = <[ParsedKey; 1]>::try_from(keys).ok().unwrap();
     assert_eq!(costly.secret_state(), SecretState::Locked);
     assert_eq!(
         unlock(costly, Some(EXPORT_PASSPHRASE)).unwrap_err(),
-        too_costly()
+        KeyError::TooCostly
     );
 }
 
@@ -1270,14 +1341,13 @@ fn argon2_file(n: usize, m_enc: u8, t: u8) -> Result<(), KeyError> {
 
 #[test]
 fn one_file_is_capped_in_protected_parts_and_in_argon2_work() {
-    // At the per-part cap, two parts fit the file's budget and a third doesn't.
+    // At the per-part cap, two parts fit the file's budget and a third doesn't: each part is within
+    // its own cap, so it's the file's work in all, not `TooCostly`.
     let max = (MAX_ARGON2_MEMORY_EXPONENT, MAX_ARGON2_PASSES);
     assert_eq!(argon2_file(2, max.0, max.1), Ok(()));
     assert_eq!(
         argon2_file(3, max.0, max.1),
-        Err(KeyError::Unsupported {
-            what: "an Argon2 passphrase protection this costly"
-        })
+        Err(KeyError::TooCostlyTogether)
     );
     // Cheap parts: the count cap.
     assert_eq!(argon2_file(MAX_PROTECTED_PARTS, 8, 1), Ok(()));
@@ -1288,17 +1358,40 @@ fn one_file_is_capped_in_protected_parts_and_in_argon2_work() {
         })
     );
     // One part over its own cap is refused as before.
-    assert_eq!(
-        argon2_file(1, max.0 + 1, 1),
-        Err(KeyError::Unsupported {
-            what: "an Argon2 passphrase protection this costly"
-        })
-    );
+    assert_eq!(argon2_file(1, max.0 + 1, 1), Err(KeyError::TooCostly));
     // Unprotected keys cost nothing.
     assert_eq!(
         check_unlock_cost(&parse_keys(&fixture("alice.sec.asc")).unwrap()),
         Ok(())
     );
+}
+
+#[test]
+fn parts_each_within_the_cap_but_over_it_together_are_too_costly_together() {
+    // Review's case on #2526: three parts at 256 MiB and 11 passes each, 33 * 2^18 KiB of work in
+    // all, over the file's 32 * 2^18. Every part meets the "256 MiB or less, 16 passes or fewer"
+    // that `TooCostly` tells the user to re-export at, so the file gets its own refusal.
+    let (m_enc, t) = (MAX_ARGON2_MEMORY_EXPONENT, 11);
+    assert_eq!(argon2_file(1, m_enc, t), Ok(()));
+    assert_eq!(argon2_file(2, m_enc, t), Ok(()));
+    assert_eq!(argon2_file(3, m_enc, t), Err(KeyError::TooCostlyTogether));
+    // A primary key and its subkey protected in one key, and a second key: the same three parts.
+    let (mut both, _) =
+        SignedSecretKey::from_armor_single(Cursor::new(argon2_locked_alice(m_enc, t))).unwrap();
+    let sub = both.secret_subkeys.first_mut().unwrap();
+    sub.key = pgp::packet::SecretSubkey::new(sub.key.public_key().clone(), argon2_params(m_enc, t))
+        .unwrap();
+    let both = only(&both.to_armored_bytes(ArmorOptions::default()).unwrap());
+    assert_eq!(check_unlock_cost(std::slice::from_ref(&both)), Ok(()));
+    let keys = [both, only(&argon2_locked_alice(m_enc, t))];
+    assert_eq!(check_unlock_cost(&keys), Err(KeyError::TooCostlyTogether));
+    // One part over its own cap is still `TooCostly`, even in a file over the work cap too.
+    let keys = [
+        only(&argon2_locked_alice(m_enc, t)),
+        only(&argon2_locked_alice(m_enc, t)),
+        only(&argon2_locked_alice(m_enc + 1, t)),
+    ];
+    assert_eq!(check_unlock_cost(&keys), Err(KeyError::TooCostly));
 }
 
 proptest::proptest! {

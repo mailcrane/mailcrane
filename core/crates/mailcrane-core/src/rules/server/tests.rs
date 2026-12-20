@@ -970,11 +970,9 @@ async fn no_server_is_remembered() {
     let mut l = login(&server);
     server.shutdown();
     drop(server);
-    let closed = tokio::net::TcpListener::bind("127.0.0.1:0")
-        .await
-        .expect("bind");
-    l.port_override = Some(closed.local_addr().expect("addr").port());
-    drop(closed);
+    // Held for the whole test, so no parallel test's server takes it (#2546).
+    let closed = mailcrane_testkit::ClosedPort::new().expect("reserve");
+    l.port_override = Some(closed.port());
     let out = sync(&f.store, f.account, &l, &NoDns, NOW)
         .await
         .expect("sync");
@@ -1246,4 +1244,48 @@ fn a_rule_after_a_moving_list_id_rule_is_fingerprinted_anew() {
         fnv(&format!("{r:?}")),
         "a rule after a List-Id rule that moves mail"
     );
+}
+
+/// A script name drops every invisible character from the shared list
+/// (`mailcrane_mime::is_invisible`) and the line and paragraph separators,
+/// not only the bidi controls (#2486).
+#[test]
+fn a_script_name_drops_every_invisible_class() {
+    for hidden in [
+        '\u{fe0f}',  // variation selector
+        '\u{e0041}', // tag character
+        '\u{17b4}',  // blank Khmer vowel
+        '\u{3164}',  // Hangul filler
+        '\u{200b}',  // zero-width space
+        '\u{202e}',  // bidi control
+        '\u{2028}',  // line separator
+        '\u{2029}',  // paragraph separator
+    ] {
+        let name = format!("{hidden}Vaca{hidden}tion reply{hidden}");
+        assert_eq!(clean_name(&name), "Vacation reply", "{:04X}", hidden as u32);
+    }
+    // Visible text, other scripts and a combining accent stay.
+    assert_eq!(
+        clean_name("Urlaub Zoe\u{301} 休暇 חופשה"),
+        "Urlaub Zoe\u{301} 休暇 חופשה"
+    );
+}
+
+/// #2489 review: a joiner a word or an emoji needs stays in a script name,
+/// as the changelog for #2486 says; one the cut leaves at the end goes.
+#[test]
+fn a_script_name_keeps_a_needed_joiner() {
+    let persian = "\u{645}\u{6CC}\u{200C}\u{62E}\u{648}\u{627}\u{647}\u{645}";
+    assert_eq!(clean_name(persian), persian);
+    let emoji = "\u{1F469}\u{200D}\u{1F4BB} rules";
+    assert_eq!(clean_name(emoji), emoji);
+    // Between ASCII letters the same joiners only hide.
+    assert_eq!(clean_name("Vaca\u{200C}tion\u{200D}"), "Vacation");
+    // The cut at 64 characters lands right after a ZWNJ: it joins nothing
+    // that shows, so it's taken off.
+    let cut = format!("{}\u{645}\u{200C}\u{62E}", "\u{6CC}".repeat(62));
+    assert_eq!(clean_name(&cut), format!("{}\u{645}", "\u{6CC}".repeat(62)));
+    // A very long name is read only so far, and gives 64 characters.
+    let long = "x".repeat(10_000_000);
+    assert_eq!(clean_name(&long), "x".repeat(64));
 }

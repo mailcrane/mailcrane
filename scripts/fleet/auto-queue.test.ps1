@@ -68,6 +68,8 @@ if ($args[0] -eq 'api' -and $args[1] -match '^repos/(.+)/issues/(\d+)$') {
     exit 1
 }
 if ($args[0] -eq 'pr' -and $args[1] -in 'merge', 'edit', 'comment') { Add-Content -LiteralPath (Join-Path $d 'changes.txt') -Value $all; exit 0 }
+# The rollup's ci-ok must be a run of ci.yml (#2531): the run lookup answers with it.
+if ($args[0] -eq 'api' -and "$($args[1])" -match '^repos/.+/actions/runs/\d+$') { '.github/workflows/ci.yml'; exit 0 }
 # The head's ci-ok check runs (#2441, merge.ps1 reads them with the rollup's): none besides the rollup's.
 if ($args[0] -eq 'api' -and $args[1] -eq '--paginate' -and $args[2] -match '^repos/.+/commits/.+/check-runs\?check_name=') { exit 0 }
 # The REST file list (#2435), as `--jq '.[] | [.filename, .status, (.previous_filename // empty)] | @tsv'` prints it: from files-<n>.txt.
@@ -108,7 +110,7 @@ function Write-Pr([int] $N, [string] $Ci = 'SUCCESS', [string] $Author = 'fleet-
         number = $N; state = 'OPEN'; isDraft = $false; baseRefName = $Base; headRefOid = (Head $N)
         labels = @(@{ name = 'fleet' }, @{ name = 'review-cleared' }); author = @{ login = $Author }
         files = @($Files | ForEach-Object { @{ path = $_ } })
-        statusCheckRollup = @(@{ name = $Check; conclusion = $Ci; detailsUrl = 'https://github.com/o/n/actions/runs/1/job/1' })
+        statusCheckRollup = @(@{ name = $Check; conclusion = $Ci; detailsUrl = 'https://github.com/mailcrane/mailcrane/actions/runs/1/job/1' })
         mergeable = 'MERGEABLE'; body = $Body
     } | ConvertTo-Json -Depth 5 -Compress | Set-Content -Encoding utf8 (Join-Path $dir "pr-$N.json")
 }

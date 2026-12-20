@@ -30,9 +30,14 @@ this seat arrived (broadcasts and messages to the base `mailbot` name are not co
 wake came from a message or a lead wake, not the timer: it always counts), or anything can't be read (gh or
 the bus failing is a wake, never a silent sleep). On an unreadable source nothing is written, so the next run
 still compares with the last good observation. The line is under 200 bytes. Exit code 0 either way.
+A bus read has 20 s and, after a timeout or a dropped connection, one more try from a fresh proof (#2591): a busy
+bus that answers in 10 s reads normally. A bus that took the connection and still gave no answer in time is
+`bus slow`; a refusal, a failed proof or a missing key is `bus unreadable`. Either one is CHANGED with nothing
+written, and after a failed board read the messages are not read.
 
 Test hooks: MAILCRANE_WAKE_DIR moves the state file; WAKE_GATE_GH is a script that stands in for `gh`;
-WAKE_GATE_BUS is a script called with the bus path (`tasks` or `messages`) and the seat, printing its JSON.
+WAKE_GATE_BUS is a script called with the bus path (`tasks` or `messages`) and the seat, printing its JSON;
+WAKE_GATE_BUS_TIMEOUT_MS (digits, under 20000) shortens the bus read's limit (each attempt; both reads together get twice it).
 The bus is read over HTTP with the seat's key (X-Dev-Key), found as the Synapse client does: the variable the
 registry binds (default SYNAPSE_KEY_MAILCRANE) from the environment, else from <SYNAPSE_HOME>/.env (#2051). The
 key is never printed or stored. A missing key is `bus unreadable`. It is sent only after the same proof of bus
@@ -113,7 +118,22 @@ function Read-Bus([string] $What) {
     $key = Get-BusKey $synapseHome $full
     if (-not $key) { throw 'no bus key' }
     # Proof of bus and the keyed read on one connection (#2169): the key reaches only the process that proved itself.
-    return Invoke-BusKeyed $synapseHome $hostName $port $key 'GET' $query $null 'mailcrane'
+    # 20 s and one retry (#2591): a busy bus can take 10 s to answer; the hook only shortens it, for the tests. Both
+    # reads together get at most twice that, however many addresses and tries, so a stalled bus costs the gate 40 s.
+    $limit = 20000
+    if ("$env:WAKE_GATE_BUS_TIMEOUT_MS" -match '^\d{1,5}\z' -and [int]$env:WAKE_GATE_BUS_TIMEOUT_MS -ge 1 -and [int]$env:WAKE_GATE_BUS_TIMEOUT_MS -lt $limit) { $limit = [int]$env:WAKE_GATE_BUS_TIMEOUT_MS }
+    if ($null -eq $script:busClock) { $script:busClock = [Diagnostics.Stopwatch]::StartNew() }
+    $left = [int](2 * $limit - $script:busClock.ElapsedMilliseconds)
+    if ($left -lt 1000) { throw 'bus slow (proof: timed out)' }
+    return Invoke-BusKeyed $synapseHome $hostName $port $key 'GET' $query $null 'mailcrane' -TimeoutMs $limit -Retry -TotalMs $left
+}
+$script:busClock = $null
+
+# What a failed bus read adds to the line: 'bus slow' when the bus took the connection but gave no answer in time
+# (bus-client.ps1's 'bus slow (...)'), else 'bus unreadable' (refused, failed proof, no key, a bad answer).
+function Get-BusFailure([string] $Message) {
+    if ($Message -like 'bus slow*') { return 'bus slow' }
+    return 'bus unreadable'
 }
 
 function Read-Gh([string[]] $ghArgs) {
@@ -139,7 +159,7 @@ try {
     $t = Read-Bus 'tasks'
     $mine = @($t.tasks | Where-Object { $bare -in 'lead', 'coach' -or "$($_.owner)" -in $full, $bare })
     $boardLines = @($mine | ForEach-Object { "$($_.id)|$($_.status)|$($_.owner)|$($_.title)" } | Sort-Object)
-} catch { $unreadable = $true; $why.Add('bus unreadable') }
+} catch { $unreadable = $true; $why.Add((Get-BusFailure "$($_.Exception.Message)")) }
 
 # Direct messages above the cursor.
 $maxDm = $null; $newDms = 0
@@ -151,7 +171,7 @@ if (-not $unreadable) {
         $ids = @($m.messages | Where-Object { "$($_.channel)" -eq 'direct' -and "$($_.to)" -eq $full -and "$($_.sender)" -ne $full } | ForEach-Object { Get-MsgNumber $_.id } | Where-Object { $null -ne $_ })
         if ($ids.Count -gt 0) { $maxDm = ($ids | Measure-Object -Maximum).Maximum }
         if ($state -and $null -ne $state.dm -and $null -ne $maxDm) { $newDms = @($ids | Where-Object { $_ -gt [long]$state.dm }).Count }
-    } catch { $unreadable = $true; $why.Add('bus unreadable') }
+    } catch { $unreadable = $true; $why.Add((Get-BusFailure "$($_.Exception.Message)")) }
 }
 
 # PRs.

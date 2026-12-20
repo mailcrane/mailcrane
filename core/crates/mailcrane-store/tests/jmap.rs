@@ -304,6 +304,49 @@ fn an_emails_priority_is_written_with_its_row() -> R {
     Ok(())
 }
 
+#[test]
+fn a_new_row_and_its_search_listing_are_written_together() -> R {
+    // #2535 review: a file store, so a second connection can fail the listing.
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("mail.db");
+    let store = Store::open(&path)?;
+    let a = store.insert_jmap_account(&account("a@example.org"), "https://jmap.example.org/s")?;
+    let inbox = store.upsert_folder(&folder(a, "Inbox"))?;
+    store.set_jmap_mailbox(inbox, "mb-inbox")?;
+    let second = rusqlite::Connection::open(&path)?;
+    second.execute_batch(
+        "CREATE TRIGGER fail_listing BEFORE INSERT ON jmap_search_rows \
+         BEGIN SELECT RAISE(FAIL, 'injected'); END;",
+    )?;
+    // The failed listing takes the row with it: none is left stored but unlisted.
+    assert!(store
+        .upsert_jmap_email_listed(&header(inbox, false), "e1", "b1", Priority::Normal, true)
+        .is_err());
+    assert!(store.jmap_rows(a, "e1")?.is_empty());
+    second.execute_batch("DROP TRIGGER fail_listing;")?;
+    let listed = store.upsert_jmap_email_listed(
+        &header(inbox, false),
+        "e1",
+        "b1",
+        Priority::Normal,
+        true,
+    )?;
+    assert_eq!(store.count_jmap_search_rows(inbox)?, 1);
+    // A row already there keeps its listing either way.
+    store.unmark_jmap_search_rows(&[listed.id])?;
+    let again =
+        store.upsert_jmap_email_listed(&header(inbox, true), "e1", "b1", Priority::Normal, true)?;
+    assert_eq!(again.id, listed.id);
+    assert_eq!(store.count_jmap_search_rows(inbox)?, 0);
+    store.mark_jmap_search_rows(&[listed.id])?;
+    store.upsert_jmap_email_checked(&header(inbox, false), "e1", "b1", Priority::Normal)?;
+    assert_eq!(store.count_jmap_search_rows(inbox)?, 1);
+    // Without `list_new`, a new row isn't listed.
+    store.upsert_jmap_email_listed(&header(inbox, false), "e2", "b2", Priority::Normal, false)?;
+    assert_eq!(store.count_jmap_search_rows(inbox)?, 1);
+    Ok(())
+}
+
 /// #1347: which of some ids a folder holds, in chunks past SQLite's variable limit, and only
 /// that folder's.
 #[test]
@@ -320,6 +363,69 @@ fn jmap_ids_in_folder_tells_which_emails_the_folder_holds() -> R {
     let held = store.jmap_ids_in_folder(inbox, &ids)?;
     assert_eq!(held, ["e1".to_string()].into_iter().collect());
     assert!(store.jmap_ids_in_folder(inbox, &[])?.is_empty());
+    Ok(())
+}
+
+/// #2524: every JMAP row of the account is owed a re-read, in every folder, and no other
+/// account's; owing it again adds nothing. The ready rows come oldest first, `limit` at a time.
+#[test]
+fn flags_owed_for_a_jmap_account_cover_its_rows_only() -> R {
+    let store = Store::open_in_memory()?;
+    let a = store.insert_jmap_account(&account("a@example.org"), "https://jmap.example.org/s")?;
+    let b = store.insert_jmap_account(&account("b@example.org"), "https://jmap.example.org/t")?;
+    let inbox = store.upsert_folder(&folder(a, "Inbox"))?;
+    let work = store.upsert_folder(&folder(a, "Work"))?;
+    let other = store.upsert_folder(&folder(b, "Inbox"))?;
+    let e1 = store.upsert_jmap_email(&header(inbox, false), "e1", "b1", Priority::Normal)?;
+    let e2 = store.upsert_jmap_email(&header(work, false), "e2", "b2", Priority::Normal)?;
+    let e3 = store.upsert_jmap_email(&header(inbox, true), "e3", "b3", Priority::Normal)?;
+    let theirs = store.upsert_jmap_email(&header(other, false), "e1", "b1", Priority::Normal)?;
+    assert_eq!(store.owe_jmap_account_flags(a)?, 3);
+    assert_eq!(store.owe_jmap_account_flags(a)?, 0, "owed already");
+    for row in [e1, e2, e3] {
+        assert!(store.owes_flags(row)?);
+    }
+    assert!(!store.owes_flags(theirs)?);
+    assert_eq!(
+        store.flags_owed_ready_jmap(a, 2)?,
+        [(e1, "e1".to_string()), (e2, "e2".to_string())]
+    );
+    assert_eq!(store.flags_owed_ready_jmap(a, 10)?.len(), 3);
+    assert!(store.flags_owed_ready_jmap(b, 10)?.is_empty());
+    Ok(())
+}
+
+/// #2524 self-review: an owed row the server no longer has is deleted, unless an action was
+/// queued on it since it was listed as ready; that one stays, still owed.
+#[test]
+fn an_owed_row_gone_from_the_server_keeps_a_queued_action() -> R {
+    let store = Store::open_in_memory()?;
+    let a = store.insert_jmap_account(&account("a@example.org"), "https://jmap.example.org/s")?;
+    let inbox = store.upsert_folder(&folder(a, "Inbox"))?;
+    let gone = store.upsert_jmap_email(&header(inbox, false), "e1", "b1", Priority::Normal)?;
+    let acted = store.upsert_jmap_email(&header(inbox, false), "e2", "b2", Priority::Normal)?;
+    store.owe_jmap_account_flags(a)?;
+    let uid = store
+        .get_message_header(acted)?
+        .map(|h| h.details.uid)
+        .ok_or("row")?;
+    store
+        .queue_op(
+            a,
+            OpKind::MarkRead,
+            inbox,
+            None,
+            &[OpMessage {
+                message_id: acted,
+                uid,
+            }],
+            100,
+        )?
+        .ok_or("queued")?;
+    assert_eq!(store.delete_owed_gone(&[gone, acted])?, [gone]);
+    assert!(store.get_message_header(gone)?.is_none());
+    assert!(store.get_message_header(acted)?.is_some());
+    assert!(store.owes_flags(acted)?);
     Ok(())
 }
 
@@ -343,6 +449,58 @@ fn first_sync_failures_count_and_reset() -> R {
     assert_eq!(store.bump_first_sync_failures(inbox)?, 1);
     store.forget_folder(inbox)?;
     assert_eq!(store.first_sync_failures(inbox)?, 0);
+    Ok(())
+}
+
+/// #2548: where a folder's paging reached is kept per folder, the oldest
+/// date of the rows it holds for a page is read, and forgetting or deleting
+/// the folder drops the paging.
+#[test]
+fn a_folders_paging_is_kept_until_it_is_forgotten() -> R {
+    let store = Store::open_in_memory()?;
+    let a = store.insert_jmap_account(&account("a@example.org"), "https://jmap.example.org/s")?;
+    let inbox = store.upsert_folder(&folder(a, "Inbox"))?;
+    let work = store.upsert_folder(&folder(a, "Work"))?;
+    assert_eq!(store.jmap_paging(inbox)?, None);
+    let at = |date| NewMessageHeader {
+        internal_date: date,
+        ..header(inbox, false)
+    };
+    store.upsert_jmap_email(&at(300), "e1", "b1", Priority::Normal)?;
+    store.upsert_jmap_email(&at(200), "e2", "b2", Priority::Normal)?;
+    store.upsert_jmap_email(&header(work, false), "e3", "b3", Priority::Normal)?;
+    let ids = |v: &[&str]| v.iter().map(|s| (*s).to_owned()).collect::<Vec<_>>();
+    assert_eq!(
+        store.jmap_oldest_date_of(inbox, &ids(&["e1", "e2"]))?,
+        Some(200)
+    );
+    assert_eq!(
+        store.jmap_oldest_date_of(inbox, &ids(&["e1", "gone"]))?,
+        Some(300)
+    );
+    // e3 is Work's, not Inbox's.
+    assert_eq!(store.jmap_oldest_date_of(inbox, &ids(&["e3"]))?, None);
+    assert_eq!(store.jmap_oldest_date_of(inbox, &[])?, None);
+
+    let paging = JmapPaging {
+        anchor: Some("e2".into()),
+        received_at: Some(200),
+        at_end: false,
+    };
+    store.set_jmap_paging(inbox, &paging)?;
+    assert_eq!(store.jmap_paging(inbox)?, Some(paging));
+    let ended = JmapPaging {
+        at_end: true,
+        ..JmapPaging::default()
+    };
+    store.set_jmap_paging(inbox, &ended)?;
+    store.set_jmap_paging(work, &ended)?;
+    assert_eq!(store.jmap_paging(inbox)?, Some(ended.clone()));
+    store.forget_folder(inbox)?;
+    assert_eq!(store.jmap_paging(inbox)?, None);
+    assert_eq!(store.jmap_paging(work)?, Some(ended));
+    store.delete_folder(work)?;
+    assert_eq!(store.jmap_paging(work)?, None);
     Ok(())
 }
 
@@ -411,6 +569,7 @@ fn migration_0050_clears_the_synced_mark_of_jmap_folders_only() -> R {
         db.execute_batch(
             "DROP TRIGGER drafts_upload_leftover;
              DROP TABLE jmap_search_rows;
+             DROP TABLE jmap_paging;
              DROP TABLE draft_upload_leftovers;
              ALTER TABLE drafts DROP COLUMN upload_folder_id;
              ALTER TABLE drafts DROP COLUMN upload_uidvalidity;

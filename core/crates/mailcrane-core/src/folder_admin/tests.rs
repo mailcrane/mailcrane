@@ -171,6 +171,101 @@ fn names_cannot_hide_or_reverse_characters() {
     );
 }
 
+/// An identity named `name`, read the way an `Identity/get` response is
+/// (mailcrane-jmap's name cleaning), and its cleaned name.
+fn jmap_identity_name(name: &str) -> String {
+    let args = serde_json::json!({
+        "state": "s1",
+        "list": [{"id": "id-1", "email": "ann@example.org", "name": name}],
+    });
+    mailcrane_jmap::parse_identity_list(&args)
+        .ok()
+        .and_then(|l| l.list.into_iter().next())
+        .map(|i| i.name)
+        .unwrap_or_else(|| "<identity dropped>".into())
+}
+
+/// `name` with every invisible character the folder rule doesn't keep
+/// ([`joiner_in_word`]) taken out.
+fn folder_rule_kept(name: &str) -> String {
+    let chars: Vec<char> = name.chars().collect();
+    chars
+        .iter()
+        .enumerate()
+        .filter(|&(i, &c)| !mailcrane_mime::is_invisible(c) || joiner_in_word(&chars, i))
+        .map(|(_, &c)| c)
+        .collect()
+}
+
+/// #2506: an identity's name (mailcrane-jmap) and a typed folder name give
+/// the same answer for the same string: the JMAP name keeps exactly the
+/// joiners the folder rule keeps, and a folder name is accepted exactly when
+/// the JMAP cleaning leaves it as it was. One shared rule
+/// (`mailcrane_mime::joiner::joiner_in_word`), checked over a small table.
+#[test]
+fn identity_names_and_folder_names_keep_the_same_joiners() {
+    for (name, kept) in [
+        (
+            "\u{645}\u{6CC}\u{200C}\u{62E}\u{648}\u{627}\u{647}\u{645}",
+            true,
+        ),
+        ("Rec\u{200C}eipts", false),
+        ("\u{200C}\u{645}", false),
+        ("\u{645}\u{200C}", false),
+        ("\u{645}\u{200C}a", false),
+        ("\u{6CC}\u{200C}\u{200C}\u{6A9}", false),
+        ("\u{1F469}\u{200D}\u{1F4BB}", true),
+        ("\u{2764}\u{FE0F}\u{200C}\u{6CC}", true),
+        ("Rec\u{200D}eipts", false),
+        ("\u{915}\u{94D}\u{200D}\u{937}", true),
+    ] {
+        assert_eq!(jmap_identity_name(name), folder_rule_kept(name), "{name:?}");
+        assert_eq!(jmap_identity_name(name) == name, kept, "{name:?}");
+        assert_eq!(clean_folder_name(name, Some('/')).is_ok(), kept, "{name:?}");
+    }
+}
+
+/// #2506: the shared rule has no bidi check of its own (the core's copy had
+/// one) because every bidi control is invisible and none is a kept
+/// selector, so a bidi control next to a non-joiner still breaks the word.
+#[test]
+fn every_bidi_control_is_invisible() {
+    for c in ('\u{0}'..='\u{10FFFF}').filter(|&c| mailcrane_mime::is_bidi_control(c)) {
+        assert!(mailcrane_mime::is_invisible(c), "{c:?}");
+        let chars = ['\u{645}', c, '\u{200C}', '\u{6CC}'];
+        assert!(
+            !joiner_in_word(&chars, 1) && !joiner_in_word(&chars, 2),
+            "{c:?}"
+        );
+    }
+}
+
+proptest::proptest! {
+    #![proptest_config(proptest::prelude::ProptestConfig::with_cases(256))]
+    /// #2506: the same over strings drawn from letters, joiners, selectors
+    /// and emoji, ASCII and not.
+    #[test]
+    fn identity_and_folder_rules_agree(
+        name in proptest::collection::vec(
+            proptest::sample::select(vec![
+                'a', 'B', '\u{645}', '\u{6CC}', '\u{62E}', '\u{915}', '\u{94D}',
+                '\u{937}', '\u{65E5}', '\u{200C}', '\u{200D}', '\u{200B}',
+                '\u{FE0F}', '\u{2764}', '\u{1F469}', '\u{1F4BB}', '\u{845B}',
+                '\u{E0100}',
+            ]),
+            1..12,
+        )
+    ) {
+        let name: String = name.into_iter().collect();
+        let jmap = jmap_identity_name(&name);
+        proptest::prop_assert_eq!(&jmap, &folder_rule_kept(&name));
+        proptest::prop_assert_eq!(
+            clean_folder_name(&name, Some('/')).is_ok(),
+            jmap == name
+        );
+    }
+}
+
 #[test]
 fn create_and_rename_refuse_a_reversed_name() {
     let all = folders();

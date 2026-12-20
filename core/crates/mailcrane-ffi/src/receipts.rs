@@ -6,21 +6,22 @@ use mailcrane_core::mdn::{self as core, ReceiptError};
 use mailcrane_store::{AccountId, MessageId, ReadReceiptPolicy, Store};
 
 use crate::actions::now;
-use crate::messages::display_line;
+use crate::messages::address_line;
 use crate::settings::SettingsFailure;
 
 /// A read receipt the reader may offer to send: "The sender asked for a read
 /// receipt", with Send and Don't send.
 #[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
 pub struct ReceiptRequest {
-    /// Where the receipt would go, for display: one line, no bidi controls.
+    /// Where the receipt would go, for display: one line, each character no
+    /// address can hold shown as U+FFFD (#2561).
     pub send_to: String,
 }
 
 impl From<core::ReceiptRequest> for ReceiptRequest {
     fn from(r: core::ReceiptRequest) -> Self {
         Self {
-            send_to: display_line(&r.send_to),
+            send_to: address_line(&r.send_to),
         }
     }
 }

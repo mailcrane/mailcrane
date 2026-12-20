@@ -455,10 +455,10 @@ async fn update_servers_a_refused_check_changes_nothing() -> R {
     let s = Servers::start(&[]).await;
     let no_starttls = Servers::start(&[Fault::NoStartTls]).await;
     let refusing = Servers::start(&[Fault::RejectLogin]).await;
-    // A port nothing listens on: the connection is refused at once.
-    let closed = std::net::TcpListener::bind("127.0.0.1:0")?
-        .local_addr()?
-        .port();
+    // A port nothing listens on: the connection is refused at once. Held
+    // for the whole test, so no parallel test's server takes it (#2546).
+    let closed_port = mailcrane_testkit::ClosedPort::new()?;
+    let closed = closed_port.port();
     let mut options = s.options();
     options
         .extra_root_certs

@@ -15,6 +15,7 @@ pub mod build;
 pub mod calendar;
 pub mod filename;
 mod headers;
+mod invisible;
 pub mod joiner;
 pub mod limits;
 pub mod listed;
@@ -26,13 +27,15 @@ mod quote;
 pub mod richtext;
 mod sanitize;
 mod snippet;
+mod text_chars;
 mod trackers;
 pub mod unsubscribe;
 
 use mail_parser::{MessageParser, PartFlags, PartKind};
 
 pub use address::{
-    check_addr_spec, parse_address_list, split_address_list, AddressEntry, AddressProblem,
+    address_chars, address_chars_cut, check_addr_spec, hidden_in_address, idn_joiners_kept,
+    is_idn_joiner, parse_address_list, split_address_list, AddressEntry, AddressProblem,
     InvalidAddress, SplitList,
 };
 pub use bidi::{
@@ -46,8 +49,8 @@ pub use build::{
     OutgoingAttachment, OutgoingMessage, TransferEncoding, MAX_ATTACHMENT_BYTES,
 };
 pub use filename::safe_filename;
-pub use filename::{is_default_ignorable, is_invisible};
-pub use joiner::{is_kept_joiner, is_kept_variation_selector};
+pub use invisible::{is_default_ignorable, is_invisible};
+pub use joiner::{is_kept_joiner, is_kept_variation_selector, joiner_in_word};
 pub use listed::{
     card_part, cid_url, forwarded_part_ids, is_listed, listed, listed_in_order, listed_part_ids,
     mentions_pgp, mentions_smime, protocol_parts, shown_html, CID_URL_PREFIX, SHOWN_IMAGE_TYPES,
@@ -55,6 +58,7 @@ pub use listed::{
 pub use model::{Address, AttachmentInfo, Disposition, ParsedMessage, Priority, UnsanitisedHtml};
 pub use quote::{split_html_quote, split_plain_quote};
 pub use snippet::{html_snippet, looks_like_html};
+pub use text_chars::{draft_chars, line_chars, own_chars, own_line_chars, shown_chars};
 
 /// The priority given by `X-Priority`, `Importance` and `Priority` header
 /// values (#264): for clients that get the header values on their own, as

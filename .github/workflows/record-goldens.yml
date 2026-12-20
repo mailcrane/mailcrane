@@ -9,7 +9,7 @@
 # main's goldens (at the branch's merge-base with main, so main's later changes
 # don't show) and uploads only the screens that changed, as before/after
 # images, so QA can judge a visual-only change without an emulator session:
-#   gh workflow run record-goldens.yml --ref <pr-branch> -f compare=true -f pr=<number>
+#   scripts/fleet/record-goldens.ps1 -Pr <number> -Compare   (#2593; it runs gh workflow run ... -f compare=true -f pr=<number>)
 # Each image in the `golden-compare` artifact is named main_vs_pr_<screen>.png and
 # shows three panels labelled Reference (main's golden), Diff, and New (this PR).
 # No image means nothing visual changed. QA downloads it with

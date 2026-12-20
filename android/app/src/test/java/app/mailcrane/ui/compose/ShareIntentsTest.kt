@@ -227,6 +227,26 @@ class ShareIntentsTest {
         )
     }
 
+    // #2564: text another app shares goes to the core through UniFFI, whose UTF-8 encoder throws on a lone
+    // surrogate; each one is shown as U+FFFD instead, in every field, and a pair is kept.
+    @Test
+    fun aLoneSurrogateInAShareBecomesAReplacementCharacter() {
+        val intent =
+            Intent(Intent.ACTION_SEND)
+                .setType("text/plain")
+                .putExtra(Intent.EXTRA_TEXT, "hi \uD83D\uDE00 \uD800")
+                .putExtra(Intent.EXTRA_SUBJECT, "a\uDC00b")
+                .putExtra(Intent.EXTRA_EMAIL, arrayOf("x\uD800@example.org"))
+        val prefill = (shareRequestOf(intent) as ShareRequest.Open).prefill
+        assertEquals("hi \uD83D\uDE00 \uFFFD", prefill.body)
+        assertEquals("a\uFFFDb", prefill.subject)
+        assertEquals("x\uFFFD@example.org", prefill.to)
+        val link = shareRequestOf(Intent(Intent.ACTION_SENDTO, Uri.parse("mailto:y\uDC00@example.org?subject=s\uD800")))
+        val linked = (link as ShareRequest.Open).prefill
+        assertEquals("y\uFFFD@example.org", linked.to)
+        assertEquals("s\uFFFD", linked.subject)
+    }
+
     @Test
     fun aShareRemembersWhetherItGrantedItsFiles() {
         // #1341 review: a share that didn't grant its links has none of them read.

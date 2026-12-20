@@ -3,6 +3,8 @@
 Dispatches record-goldens.yml for a branch and prints the new run's id (#2090, rule 148).
 
 .DESCRIPTION
+With -Compare it dispatches the workflow's compare mode instead: nothing is recorded or pushed (#2593).
+
 `gh workflow run record-goldens.yml --ref <b> && sleep 5; gh run list ...` in one blocking call stalled dev1
 twice on 13 Dec (about 115 minutes in all): one gh call that never returned held the whole seat. This script
 puts a timeout on every gh call (a hung gh and its children are killed) and a deadline on the wait for the new
@@ -21,6 +23,12 @@ The pull request number; its head branch is looked up.
 .PARAMETER Branch
 The branch to record on. Give -Pr or -Branch.
 
+.PARAMETER Compare
+Dispatch the workflow's compare mode (#2593, #1081) instead of recording: it records nothing and uploads the
+changed screens as main-vs-PR images (the `golden-compare` artifact), for QA's golden review. It passes
+`-f compare=true -f pr=<n>`, so it needs -Pr (the workflow fails if the branch isn't that PR's), and it
+replaces QA's raw `gh workflow run ... -f compare=true`, which prompts.
+
 .PARAMETER CallTimeoutSeconds
 The longest any one gh call may take. Default 60.
 
@@ -30,25 +38,28 @@ The longest to wait for the new run to show up in the run list. Default 120.
 .PARAMETER PollSeconds
 Seconds between run-list polls. Default 5.
 
-.PARAMETER Repo
-owner/name. Default: mailcrane/mailcrane.
-
-.PARAMETER Gh
-The gh executable. Default: gh (a test swaps it).
+The repo is always mailcrane/mailcrane, and gh is the first gh program on PATH, resolved to its full path (a
+test puts a fake one first on PATH). Neither is a parameter or read from anywhere else (#2590): the seats run
+this script with no prompt, so nothing they pass may choose the program it starts or the repo it dispatches on.
+For the same reason the branch must be a plain ref name (letters, digits, '.', '_', '/', '-', not starting with
+'-'), so it can't carry quotes or more gh arguments, and neither main nor a refs/ name is accepted.
 
 .EXAMPLE
 scripts/fleet/record-goldens.ps1 -Pr 2001
+
+.EXAMPLE
+scripts/fleet/record-goldens.ps1 -Pr 2001 -Compare
 #>
 param(
     [int] $Pr,
     [string] $Branch,
+    [switch] $Compare,
     [int] $CallTimeoutSeconds = 60,
     [int] $DeadlineSeconds = 120,
-    [int] $PollSeconds = 5,
-    [string] $Gh = 'gh',
-    [string] $Repo = 'mailcrane/mailcrane'
+    [int] $PollSeconds = 5
 )
 $ErrorActionPreference = 'Stop'
+$Repo = 'mailcrane/mailcrane'
 $Workflow = 'record-goldens.yml'
 
 function Stop-Script([int] $Code, [string] $Message) {
@@ -57,10 +68,27 @@ function Stop-Script([int] $Code, [string] $Message) {
     exit $Code
 }
 
+# A bare 'gh' given to ProcessStartInfo goes to CreateProcess, which looks in the current directory before PATH:
+# a gh.exe committed at a worktree root would run. Get-Command searches PATH only, and a gh under the current
+# directory (reached through a relative PATH entry such as '.' or 'bin') is skipped too (#2590 review).
+$here = (Get-Location).ProviderPath.TrimEnd('\') + '\'
+$Gh = @(Get-Command gh -CommandType Application -All -ErrorAction SilentlyContinue |
+    Where-Object { -not $_.Source.StartsWith($here, [StringComparison]::OrdinalIgnoreCase) })[0]
+if (-not $Gh) { Stop-Script 1 'gh is not on PATH (outside the current directory).' }
+$Gh = $Gh.Source
+
+# One argument for a Windows command line, quoted so gh sees exactly $Arg: backslashes before a quote and at the
+# end are doubled, quotes escaped (the CommandLineToArgvW rules). A plain '"' -> '\"' lets 'x\"' end the argument.
+function ConvertTo-WinArg([string] $Arg) {
+    if ($Arg -and $Arg -notmatch '[\s"]') { return $Arg }
+    $escaped = [regex]::Replace($Arg, '(\\*)"', { param($m) $m.Groups[1].Value * 2 + '\"' })
+    return '"' + [regex]::Replace($escaped, '(\\+)$', { param($m) $m.Groups[1].Value * 2 }) + '"'
+}
+
 # One gh call with a timeout. Returns @{ Code; Out; Err; TimedOut }. A call that runs over is killed with its
 # child processes (taskkill /T), so nothing keeps running behind a failed run.
 function Invoke-GhTimed([string[]] $GhArgs) {
-    $quoted = $GhArgs | ForEach-Object { if ($_ -match '[\s"]') { '"' + ($_ -replace '"', '\"') + '"' } else { $_ } }
+    $quoted = @($GhArgs | ForEach-Object { ConvertTo-WinArg $_ })
     $psi = New-Object Diagnostics.ProcessStartInfo
     $psi.FileName = $Gh
     $psi.Arguments = $quoted -join ' '
@@ -94,15 +122,27 @@ function Get-RunIds([string] $Ref, [string] $MaybeDone = '') {
 }
 
 if (-not $Pr -and -not $Branch) { Stop-Script 1 'give -Pr <number> or -Branch <name>.' }
-if ($Pr -and -not $Branch) {
-    $json = Invoke-GhOrStop @('pr', 'view', "$Pr", '--repo', $Repo, '--json', 'headRefName') "reading PR #$Pr"
-    try { $Branch = "$(($json | ConvertFrom-Json).headRefName)" } catch { Stop-Script 1 "gh's PR view isn't JSON: $json" }
+if ($Pr -and (-not $Branch -or $Compare)) {
+    $Branch = ''
+    $json = Invoke-GhOrStop @('pr', 'view', "$Pr", '--repo', $Repo, '--json', 'headRefName,isCrossRepository') "reading PR #$Pr"
+    try { $view = $json | ConvertFrom-Json } catch { Stop-Script 1 "gh's PR view isn't JSON: $json" }
+    # A fork's head branch isn't in $Repo: a branch of the same name there may be another seat's (#2590 review).
+    if ($view.isCrossRepository -ne $false) { Stop-Script 1 "PR #$Pr's head is not a branch of $Repo (a fork, or gh didn't say)." }
+    $Branch = "$($view.headRefName)"
     if (-not $Branch) { Stop-Script 1 "PR #$Pr has no head branch." }
 }
+if ($Compare -and -not $Pr) { Stop-Script 1 '-Compare needs -Pr <number>: the workflow checks the branch belongs to that PR.' }
 if ($Branch -eq 'main') { Stop-Script 1 'record-goldens.yml refuses to run on main.' }
+# Every argument is quoted by hand below, so a branch is only ever a plain ref name (#2590 review): no quote,
+# backslash, space or leading '-' that could end the argument or add another --ref or --repo.
+if ($Branch -cnotmatch '^[A-Za-z0-9._/][A-Za-z0-9._/-]*$' -or $Branch -match '^refs/') {
+    Stop-Script 1 "'$Branch' is not a plain branch name (letters, digits, '.', '_', '/', '-'; no leading '-', no refs/)."
+}
 
 $before = @(Get-RunIds $Branch | ForEach-Object { "$($_.databaseId)" })
-$null = Invoke-GhOrStop @('workflow', 'run', $Workflow, '--repo', $Repo, '--ref', $Branch) 'dispatching the workflow' 'It may still have started: look at the run list before dispatching again.'
+$dispatch = @('workflow', 'run', $Workflow, '--repo', $Repo, '--ref', $Branch)
+if ($Compare) { $dispatch += @('-f', 'compare=true', '-f', "pr=$Pr") }
+$null = Invoke-GhOrStop $dispatch 'dispatching the workflow' 'It may still have started: look at the run list before dispatching again.'
 $deadline = [datetime]::UtcNow.AddSeconds($DeadlineSeconds)
 while ($true) {
     $new = @(Get-RunIds $Branch 'The workflow was already dispatched and may be running: do not dispatch again, look at the run list.' | Where-Object { "$($_.databaseId)" -notin $before })

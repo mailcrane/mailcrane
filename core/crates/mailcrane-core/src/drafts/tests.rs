@@ -86,7 +86,7 @@ async fn setup(imap: &FakeImap, store: &Store) -> AccountId {
 fn fields(body: &str) -> DraftFields {
     DraftFields {
         priority: Default::default(),
-        to: vec!["Bob <bob@example.net>".into(), "half-typ".into()],
+        to: vec!["Bob <bob@example.net>".into()],
         cc: vec![],
         bcc: vec!["carol@example.com".into()],
         subject: "Plans".into(),
@@ -142,6 +142,13 @@ async fn a_saved_draft_survives_closing_the_app() {
 
 #[tokio::test]
 async fn edits_leave_exactly_one_server_copy_with_the_latest_content() {
+    // Half-typed in Bcc holds nothing back (#2574): Bcc isn't in the copy.
+    // Only here: sending refuses it, which other tests' drafts must not hit.
+    let fields = |body: &str| {
+        let mut f = fields(body);
+        f.bcc.push("half-typ".into());
+        f
+    };
     for quirks in [vec![], vec![Quirk::NoUidplus]] {
         let imap = fake(&quirks, true).await;
         let store = Store::open_in_memory().expect("store");
@@ -155,10 +162,7 @@ async fn edits_leave_exactly_one_server_copy_with_the_latest_content() {
         let live = live_drafts(&imap).await;
         assert_eq!(live.len(), 1, "{quirks:?}");
         assert!(live[0].1.contains("Version three"));
-        assert!(
-            !live[0].1.contains("half-typ"),
-            "only valid addresses go out"
-        );
+        assert!(!live[0].1.contains("half-typ"), "no Bcc entry goes out");
         assert!(!live[0].1.to_ascii_lowercase().contains("bcc:"));
         let message = imap
             .mailbox()
@@ -596,6 +600,61 @@ async fn without_a_drafts_folder_drafts_stay_on_the_device() {
     assert!(imap.received_commands().await.iter().all(|c| c != "APPEND"));
 }
 
+/// #2574: a To or Cc entry that doesn't parse (half-typed, or opened as a
+/// problem chip) keeps the draft on this device, its server copy as it
+/// was, rather than upload a copy without that recipient. An edit that
+/// fixes it uploads at once; a Bcc entry, never in the copy, holds nothing.
+#[tokio::test]
+async fn a_recipient_that_does_not_parse_keeps_the_draft_on_this_device() {
+    let imap = fake(&[], true).await;
+    let store = Store::open_in_memory().expect("store");
+    let account = setup(&imap, &store).await;
+    let mut f = fields("First");
+    f.cc = vec!["Dan <dan@example.org>".into()];
+    f.bcc.push("half-typ".into());
+    let id = save_draft(&store, account, None, &f, NOW).expect("saved");
+    assert_eq!(upload(&imap, &store, account, NOW).await.uploaded, 1);
+    let first = live_drafts(&imap).await;
+    assert_eq!(first.len(), 1);
+    assert!(first[0].1.contains("dan@example.org"));
+
+    for bad in ["bo", "Bob <b\u{FFFD}ob@example.org>"] {
+        let mut edited = f.clone();
+        edited.cc.push(bad.into());
+        edited.body = format!("Edited with {bad}");
+        save_draft(&store, account, Some(id), &edited, NOW).expect("saved");
+        let report = upload(&imap, &store, account, NOW).await;
+        // Parked until an edit: not work that keeps a replay polling (#2609 review).
+        assert_eq!((report.uploaded, report.remaining), (0, 0), "{bad}");
+        assert!(!store.has_server_work(account).expect("work"), "{bad}");
+        // The copy on the server still lists every recipient.
+        assert_eq!(live_drafts(&imap).await, first, "{bad}");
+        let draft = store.get_draft(id).expect("store").expect("draft");
+        assert!(draft.dirty, "{bad}");
+        assert_eq!(draft.fields.cc, edited.cc, "kept on this device");
+        // A day on, it still waits for the edit, and tries nothing.
+        let later = upload(&imap, &store, account, NOW + 86_400).await;
+        assert_eq!((later.uploaded, later.remaining), (0, 0), "{bad}");
+        assert_eq!(live_drafts(&imap).await, first, "{bad}");
+    }
+
+    let parked = store.get_draft(id).expect("store").expect("draft").version;
+
+    // Fixed: it goes at once, the backoff reset by the edit.
+    let mut fixed = f.clone();
+    fixed.cc.push("Bob <bob@example.org>".into());
+    fixed.body = "Fixed".into();
+    save_draft(&store, account, Some(id), &fixed, NOW).expect("saved");
+    // An upload that read the unfixed version parks only that one: the fix
+    // saved meanwhile still goes (#2609 review).
+    store.park_draft(id, parked).expect("park");
+    assert_eq!(upload(&imap, &store, account, NOW).await.uploaded, 1);
+    let live = live_drafts(&imap).await;
+    assert_eq!(live.len(), 1);
+    assert!(live[0].1.contains("bob@example.org") && live[0].1.contains("dan@example.org"));
+    assert!(!live[0].1.contains("half-typ"), "Bcc stays out of the copy");
+}
+
 #[tokio::test]
 async fn bad_requests_change_nothing() {
     let imap = fake(&[], true).await;
@@ -625,6 +684,139 @@ fn a_draft_opened_from_the_server_keeps_its_priority() {
     assert_eq!(f.priority, mailcrane_store::Priority::High);
     let plain = fields_of(b"From: ann@example.org\r\nSubject: Later\r\n\r\nLater.\r\n");
     assert_eq!(plain.priority, mailcrane_store::Priority::Normal);
+}
+
+/// #2549: a server copy's text opens in compose with no control character,
+/// an HTML-only copy's entities included; line breaks and tabs stay. So
+/// does a protected copy's text.
+#[test]
+fn a_draft_opened_from_the_server_has_no_control_character() {
+    let plain = fields_of(
+        b"From: ann@example.org\r\n\
+        Subject: =?utf-8?q?Hi=0D=0ABcc:_x@example.net=1B[31m=E2=80=AE?=\r\n\r\n\
+        A\x1b[31m\x07\tB\r\nC\r\n",
+    );
+    let bad = |c: char| c.is_control() || c == '\u{202E}';
+    assert!(!plain.subject.contains(bad), "{:?}", plain.subject);
+    assert!(plain.subject.starts_with("Hi"), "{:?}", plain.subject);
+    assert_eq!(plain.body, "A[31m\tB\nC\n");
+    let html = fields_of(
+        b"From: ann@example.org\r\nSubject: Later\r\nContent-Type: text/html\r\n\r\n\
+        <p>A&#x1B;[31m&#7;B</p>\r\n",
+    );
+    assert!(html.body.contains("A[31mB"), "{:?}", html.body);
+    assert!(!html.body.contains(['\u{1B}', '\u{7}']), "{:?}", html.body);
+
+    let mut fields = fields_of(b"From: ann@example.org\r\n\r\n");
+    use zeroize::Zeroizing;
+    let text = Content {
+        kind: ContentKind::Text,
+        bytes: Zeroizing::new(b"x\x1by\r\nz".to_vec()),
+    };
+    apply_content(&mut fields, &text);
+    assert_eq!(fields.body, "xy\nz");
+    let entity = Content {
+        kind: ContentKind::Entity,
+        bytes: Zeroizing::new(
+            b"Subject: =?utf-8?q?Hi=1B[31m?=\r\nContent-Type: text/plain\r\n\r\nx\x07y\r\n"
+                .to_vec(),
+        ),
+    };
+    apply_content(&mut fields, &entity);
+    assert_eq!(fields.body, "xy\n");
+    assert_eq!(fields.subject, "Hi[31m");
+}
+
+/// #2563: a recipient of a draft from the server (its outer headers, or a
+/// protected copy's own) whose address hides a character opens as a
+/// problem chip with U+FFFD in its place, never as a clean look-alike.
+#[test]
+fn a_draft_recipient_with_a_hidden_character_opens_as_a_problem_chip() {
+    let problem = |entry: &str| {
+        mailcrane_mime::split_address_list(entry, true).entries[0]
+            .result
+            .clone()
+            .err()
+    };
+    let mut fields = fields_of(
+        "From: ann@example.org\r\n\
+        To: \"x\u{202e}gro.elpmaxe@evil\"@example.net\r\n\
+        Cc: Bob <b\u{200b}ob@example.org>\r\n\
+        Subject: x\r\n\r\nbody\r\n"
+            .as_bytes(),
+    );
+    assert_eq!(fields.to.len(), 1);
+    assert_eq!(fields.cc, ["Bob <b\u{FFFD}ob@example.org>"]);
+    for entry in fields.to.iter().chain(&fields.cc) {
+        assert!(entry.contains('\u{FFFD}'), "{entry:?}");
+        assert!(!entry.contains(['\u{202e}', '\u{200b}']), "{entry:?}");
+        assert_eq!(
+            problem(entry),
+            Some(mailcrane_mime::AddressProblem::ControlCharacter),
+            "{entry:?}"
+        );
+    }
+
+    use zeroize::Zeroizing;
+    let entity = Content {
+        kind: ContentKind::Entity,
+        bytes: Zeroizing::new(
+            "To: ann@exam\u{2028}ple.org\r\nCc: c\u{200f}c@example.org\r\n\
+            Content-Type: text/plain\r\n\r\nx\r\n"
+                .as_bytes()
+                .to_vec(),
+        ),
+    };
+    apply_content(&mut fields, &entity);
+    assert_eq!(fields.to, ["ann@exam\u{FFFD}ple.org"]);
+    assert_eq!(fields.cc, ["c\u{FFFD}c@example.org"]);
+    for entry in fields.to.iter().chain(&fields.cc) {
+        assert_eq!(
+            problem(entry),
+            Some(mailcrane_mime::AddressProblem::ControlCharacter),
+            "{entry:?}"
+        );
+    }
+}
+
+/// #2557 review: a draft is the user's own text, so its bidi marks and
+/// isolates stay as they were saved (a mixed RTL/LTR Subject keeps its
+/// order, and the next save uploads the same text); only an override goes
+/// from the Subject.
+#[test]
+fn a_draft_opened_from_the_server_keeps_its_bidi_marks_and_isolates() {
+    let fields = fields_of(
+        "From: ann@example.org\r\n\
+        Subject: =?utf-8?q?=D7=A9=D7=9C=D7=95=D7=9D=E2=80=8F_v2=E2=80=AE?=\r\n\r\n\
+        \u{5E9}\u{2067}abc\u{2069}\u{200F}\u{2028}x\r\n"
+            .as_bytes(),
+    );
+    assert_eq!(fields.subject, "\u{5E9}\u{5DC}\u{5D5}\u{5DD}\u{200F} v2");
+    assert_eq!(fields.body, "\u{5E9}\u{2067}abc\u{2069}\u{200F}\u{2028}x\n");
+}
+
+/// #2556 self-review: a draft's recipient name keeps RLM in a
+/// right-to-left name, but no isolate or embedding, even one left open,
+/// can reach the `<email>` after it (#1775); a line separator becomes a
+/// space.
+#[test]
+fn a_draft_recipient_keeps_its_marks_but_no_isolate() {
+    let fields = fields_of(
+        "From: ann@example.org\r\n\
+        To: =?utf-8?q?=D7=A9=E2=80=8F=E2=81=A7x=E2=81=A9=E2=80=A8Co?= <a@example.org>,\r\n \
+        =?utf-8?q?=E2=81=A7Bob?= <bob@example.org>,\r\n \
+        =?utf-8?q?=E2=80=ABAudit?= <audit@example.org>\r\n\
+        Subject: x\r\n\r\nbody\r\n"
+            .as_bytes(),
+    );
+    assert_eq!(
+        fields.to,
+        [
+            "\"\u{5E9}\u{200F}x Co\" <a@example.org>",
+            "Bob <bob@example.org>",
+            "Audit <audit@example.org>",
+        ]
+    );
 }
 
 /// #975, #989 review: this device's server copy carries the text and formatting but not the files
@@ -2484,4 +2676,260 @@ async fn many_unknown_uids_keep_the_floor_bounded_and_one_copy() {
     let draft = store.get_draft(id).expect("read").expect("kept");
     assert_eq!(draft.server_uid, Some(live[0].0));
     assert_eq!(store.draft_upload_floor(id).expect("read"), None);
+}
+
+/// A deleted draft whose lost APPEND left one copy on the server: its
+/// leftover is in the store, its copy's UID returned (#2478).
+async fn leftover_of_a_deleted_draft(imap: &FakeImap, store: &Store, account: AccountId) -> u32 {
+    let gone = save_draft(store, account, None, &fields("Deleted"), NOW).expect("saved");
+    upload_losing_the_append_ok(imap, store, account, NOW).await;
+    delete_draft(store, gone, NOW + 1).expect("deleted");
+    let copies = live_drafts(imap).await;
+    assert_eq!(copies.len(), 1, "the lost APPEND's copy");
+    assert_eq!(
+        store.draft_upload_leftovers(account).expect("read").len(),
+        1
+    );
+    copies[0].0
+}
+
+fn unread_passes(store: &Store, account: AccountId) -> Vec<u32> {
+    store
+        .draft_upload_leftovers(account)
+        .expect("read")
+        .iter()
+        .map(|l| l.unread_passes)
+        .collect()
+}
+
+fn deletes(commands: &[String]) -> Vec<&String> {
+    commands
+        .iter()
+        .filter(|c| c.as_str() == "UID STORE" || c.ends_with("EXPUNGE"))
+        .collect()
+}
+
+/// A leftover whose copy comes back unread on every pass (#2478): `BODY[]
+/// NIL`, or the FETCH refused. Passes 1 to 4 keep it and count; pass 5
+/// forgets it. The copy stays on the server, never flagged or expunged.
+/// The count is in the store: each pass opens it again, as a restarted
+/// app does.
+#[tokio::test]
+async fn a_leftover_unread_on_every_pass_is_forgotten_after_five() {
+    for refused in [false, true] {
+        let case = if refused {
+            "FETCH refused"
+        } else {
+            "BODY[] NIL"
+        };
+        let imap = fake(&[], true).await;
+        let dir = tempfile::tempdir().expect("dir");
+        let path = dir.path().join("m.db");
+        let store = Store::open(&path).expect("store");
+        let account = setup(&imap, &store).await;
+        let copy = leftover_of_a_deleted_draft(&imap, &store, account).await;
+        assert_eq!(
+            unread_passes(&store, account),
+            vec![0],
+            "{case}: starts at 0"
+        );
+        drop(store);
+        let server = if refused {
+            flaky(
+                &imap,
+                &[Fault::RefuseCommand {
+                    folder: None,
+                    text: "BODY.PEEK[]".into(),
+                }],
+            )
+            .await
+        } else {
+            imap.mailbox().set_nil_body("Drafts", copy, true).await;
+            fake_sharing(&imap, &[]).await
+        };
+
+        for pass in 1..=UNREAD_PASSES_MAX {
+            let store = Store::open(&path).expect("reopened");
+            let before = server.received_commands().await.len();
+            upload(&server, &store, account, LATER + i64::from(pass)).await;
+            let received = server.received_commands().await;
+            let this_pass = &received[before..];
+            assert_eq!(
+                this_pass
+                    .iter()
+                    .filter(|c| c.as_str() == "UID FETCH")
+                    .count(),
+                1,
+                "{case}, pass {pass}: one FETCH per candidate: {this_pass:?}"
+            );
+            if pass < UNREAD_PASSES_MAX {
+                assert_eq!(
+                    unread_passes(&store, account),
+                    vec![pass],
+                    "{case}, pass {pass}"
+                );
+            } else {
+                assert!(
+                    unread_passes(&store, account).is_empty(),
+                    "{case}: forgotten"
+                );
+            }
+        }
+        let received = server.received_commands().await;
+        assert!(deletes(&received).is_empty(), "{case}: {received:?}");
+        let live = live_drafts(&imap).await;
+        assert_eq!(live.len(), 1, "{case}: left on the server");
+        assert_eq!(live[0].0, copy, "{case}");
+
+        // Forgotten: the next pass doesn't look for it again.
+        let store = Store::open(&path).expect("reopened");
+        let before = server.received_commands().await.len();
+        upload(&server, &store, account, LATER * 2).await;
+        let received = server.received_commands().await;
+        assert!(
+            !received[before..]
+                .iter()
+                .any(|c| c == "UID FETCH" || c == "UID SEARCH"),
+            "{case}: {:?}",
+            &received[before..]
+        );
+    }
+}
+
+/// A live draft's own leftover unread on every pass (#2478 review): no
+/// limit, it stays a leftover, so once the server sends the copy again it
+/// is known as ours and deleted, never kept as a conflict draft.
+#[tokio::test]
+async fn a_live_drafts_leftover_unread_past_the_limit_never_becomes_a_conflict() {
+    let imap = fake(&[], true).await;
+    let store = Store::open_in_memory().expect("store");
+    let account = setup(&imap, &store).await;
+    let id = save_draft(&store, account, None, &fields("Version one"), NOW).expect("saved");
+    upload_losing_the_append_ok(&imap, &store, account, NOW).await;
+    let leftover = live_drafts(&imap)
+        .await
+        .iter()
+        .map(|(uid, _)| *uid)
+        .max()
+        .expect("the lost APPEND's copy");
+    imap.mailbox().set_nil_body("Drafts", leftover, true).await;
+
+    for pass in 1..=UNREAD_PASSES_MAX + 1 {
+        let report = upload(&imap, &store, account, LATER + i64::from(pass)).await;
+        assert_eq!(report.conflicts, 0, "pass {pass}");
+        assert_eq!(
+            store.draft_upload_leftovers(account).expect("read").len(),
+            1,
+            "pass {pass}: kept"
+        );
+    }
+    let received = imap.received_commands().await;
+    assert!(deletes(&received).is_empty(), "{received:?}");
+
+    // Readable again, and the draft edited: the old copies go, no conflict.
+    imap.mailbox().set_nil_body("Drafts", leftover, false).await;
+    save_draft(&store, account, Some(id), &fields("Version two"), LATER * 2).expect("saved");
+    let report = upload(&imap, &store, account, LATER * 3).await;
+    assert_eq!((report.uploaded, report.conflicts), (1, 0));
+    let drafts = store.list_drafts(account).expect("list");
+    assert_eq!(drafts.len(), 1, "no conflict draft: {drafts:?}");
+    let live = live_drafts(&imap).await;
+    assert_eq!(live.len(), 1, "{live:?}");
+    assert!(live[0].1.contains("Version two"), "{live:?}");
+    assert!(store
+        .draft_upload_leftovers(account)
+        .expect("read")
+        .is_empty());
+}
+
+/// The server recovers on pass 3 (#2478): the copy is read, found ours and
+/// deleted, and the leftover goes; the count it had doesn't matter.
+#[tokio::test]
+async fn a_leftover_read_again_on_pass_three_is_deleted() {
+    let imap = fake(&[], true).await;
+    let store = Store::open_in_memory().expect("store");
+    let account = setup(&imap, &store).await;
+    let copy = leftover_of_a_deleted_draft(&imap, &store, account).await;
+    imap.mailbox().set_nil_body("Drafts", copy, true).await;
+    upload(&imap, &store, account, LATER).await;
+    upload(&imap, &store, account, LATER + 1).await;
+    assert_eq!(unread_passes(&store, account), vec![2]);
+
+    imap.mailbox().set_nil_body("Drafts", copy, false).await;
+    upload(&imap, &store, account, LATER + 2).await;
+    assert!(unread_passes(&store, account).is_empty());
+    assert!(live_drafts(&imap).await.is_empty(), "deleted: it was ours");
+}
+
+/// A search with no answer (#1924) is not an unread copy: it doesn't count
+/// toward the limit, and the leftover stays for as long as that lasts.
+#[tokio::test]
+async fn an_unanswered_search_does_not_count_toward_the_limit() {
+    let imap = fake(&[], true).await;
+    let store = Store::open_in_memory().expect("store");
+    let account = setup(&imap, &store).await;
+    let copy = leftover_of_a_deleted_draft(&imap, &store, account).await;
+    imap.mailbox().set_nil_body("Drafts", copy, true).await;
+    upload(&imap, &store, account, LATER).await;
+    assert_eq!(unread_passes(&store, account), vec![1]);
+
+    // An IMAP4rev2-only server must answer every SEARCH: none is no answer.
+    let silent = fake_sharing(&imap, &[Quirk::SearchWithoutAnswer, Quirk::Imap4Rev2Only]).await;
+    for pass in 0..(UNREAD_PASSES_MAX + 2) {
+        upload(&silent, &store, account, LATER + 1 + i64::from(pass)).await;
+    }
+    assert_eq!(unread_passes(&store, account), vec![1], "unchanged");
+    assert_eq!(live_drafts(&imap).await.len(), 1);
+}
+
+/// Two leftovers, one stuck and one fine (#2478): the fine one's copy is
+/// deleted and it goes on the first pass; the stuck one counts on its own.
+#[tokio::test]
+async fn a_stuck_leftover_does_not_hold_back_another() {
+    let imap = fake(&[], true).await;
+    let store = Store::open_in_memory().expect("store");
+    let account = setup(&imap, &store).await;
+    let stuck = leftover_of_a_deleted_draft(&imap, &store, account).await;
+    // Unread from now on, so the next pass, which leaves the second
+    // leftover, counts it once.
+    imap.mailbox().set_nil_body("Drafts", stuck, true).await;
+    let fine = save_draft(&store, account, None, &fields("Also deleted"), NOW + 2).expect("saved");
+    upload_losing_the_append_ok(&imap, &store, account, NOW + 2).await;
+    delete_draft(&store, fine, NOW + 3).expect("deleted");
+    assert_eq!(live_drafts(&imap).await.len(), 2);
+    assert_eq!(unread_passes(&store, account), vec![1, 0]);
+
+    upload(&imap, &store, account, LATER).await;
+    assert_eq!(unread_passes(&store, account), vec![2]);
+    let live = live_drafts(&imap).await;
+    assert_eq!(live.len(), 1, "{live:?}");
+    assert_eq!(live[0].0, stuck);
+}
+
+/// A leftover with two copies of ours, one the server answers without its
+/// body (#2478): the readable one is deleted on that pass, the other kept
+/// and counted.
+#[tokio::test]
+async fn copies_read_as_ours_are_deleted_before_the_count() {
+    let imap = fake(&[], true).await;
+    let store = Store::open_in_memory().expect("store");
+    let account = setup(&imap, &store).await;
+    let gone = save_draft(&store, account, None, &fields("Version one"), NOW).expect("saved");
+    upload_losing_the_append_ok(&imap, &store, account, NOW).await;
+    let first = live_drafts(&imap).await;
+    assert_eq!(first.len(), 1, "the first lost APPEND's copy");
+    let unread = first[0].0;
+    // Unread, it stays through the next try, whose APPEND's OK is lost too.
+    imap.mailbox().set_nil_body("Drafts", unread, true).await;
+    save_draft(&store, account, Some(gone), &fields("Version two"), NOW + 1).expect("saved");
+    upload_losing_the_append_ok(&imap, &store, account, LATER).await;
+    delete_draft(&store, gone, LATER + 1).expect("deleted");
+    let copies = live_drafts(&imap).await;
+    assert_eq!(copies.len(), 2, "both lost APPENDs' copies: {copies:?}");
+
+    upload(&imap, &store, account, LATER * 2).await;
+    assert_eq!(unread_passes(&store, account), vec![1]);
+    let live = live_drafts(&imap).await;
+    assert_eq!(live.len(), 1, "{live:?}");
+    assert_eq!(live[0].0, unread, "the unread one stays");
 }

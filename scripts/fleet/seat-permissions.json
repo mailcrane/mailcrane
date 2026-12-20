@@ -40,7 +40,11 @@
     "Bash(pwsh -NoProfile -File scripts/fleet/emu.ps1 *)",
     "Bash(scripts/fleet/ready.ps1 *)",
     "Bash(powershell -NoProfile -File scripts/fleet/ready.ps1 *)",
-    "Bash(pwsh -NoProfile -File scripts/fleet/ready.ps1 *)"
+    "Bash(pwsh -NoProfile -File scripts/fleet/ready.ps1 *)",
+    "Bash(scripts/fleet/record-goldens.ps1 *)",
+    "Bash(powershell -NoProfile -File scripts/fleet/record-goldens.ps1 *)",
+    "Bash(pwsh -NoProfile -File scripts/fleet/record-goldens.ps1 *)",
+    "Bash(powershell.exe -NoProfile -File scripts/fleet/record-goldens.ps1 *)"
   ],
   "ask": [
     "Bash(git push --force-with-lease*)",

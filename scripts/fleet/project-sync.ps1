@@ -67,23 +67,23 @@ function Stop-Sync([string] $Message) {
 if (-not $env:PROJECT_SYNC_GH -and -not (Get-Command gh -ErrorAction SilentlyContinue)) { Stop-Sync "'gh' is not on PATH." }
 
 # The issue API answers for pull requests too, with the pull request's URL.
-$url = & $gh api "repos/$Repo/issues/$Item" --jq .html_url 2>$null
-if ($LASTEXITCODE -ne 0 -or -not $url) { Stop-Sync "#$Item not found in $Repo." }
+$ghEnc = Enter-GhUtf8; try { $url = & $gh api "repos/$Repo/issues/$Item" --jq .html_url 2>$null; $code = $LASTEXITCODE } finally { Exit-GhUtf8 $ghEnc }
+if ($code -ne 0 -or -not $url) { Stop-Sync "#$Item not found in $Repo." }
 
 # Which board (#1015).
 $target = $Board
 if ($target -eq 'auto') {
-    $issueJson = & $gh api "repos/$Repo/issues/$Item" 2>$null
+    $ghEnc = Enter-GhUtf8; try { $issueJson = & $gh api "repos/$Repo/issues/$Item" 2>$null } finally { Exit-GhUtf8 $ghEnc }
     $issue = if ($issueJson) { ($issueJson -join "`n") | ConvertFrom-Json } else { $null }
     $labels = @($issue.labels | ForEach-Object { $_.name })
     $files = $null
     if ($issue -and $issue.pull_request) {
-        $files = @(& $gh api "repos/$Repo/pulls/$Item/files" --paginate --jq '.[].filename' 2>$null)
+        $ghEnc = Enter-GhUtf8; try { $files = @(& $gh api "repos/$Repo/pulls/$Item/files" --paginate --jq '.[].filename' 2>$null) } finally { Exit-GhUtf8 $ghEnc }
         # board-sync sees at most 100 files: route a PR with more by its labels, as it does.
         if ($files.Count -ge 100) { $files = $null }
     }
     # The alpha path (#917 and the release items) stays on the app board, as board-sync decides.
-    $checklist = & $gh api "repos/$Repo/issues/$AlphaChecklistIssue" --jq .body 2>$null
+    $ghEnc = Enter-GhUtf8; try { $checklist = & $gh api "repos/$Repo/issues/$AlphaChecklistIssue" --jq .body 2>$null } finally { Exit-GhUtf8 $ghEnc }
     $alpha = Get-AlphaNumbers "$($checklist -join "`n")"
     $closes = @([regex]::Matches("$($issue.body)", '(?i)\b(?:close[sd]?|fix(?:e[sd])?|resolve[sd]?)\s*:?\s+#(\d+)') | ForEach-Object { [int]$_.Groups[1].Value })
     # A PR closing an alpha item: by whether it's a PR, not by its file list (a PR with 100 or more files has
@@ -92,7 +92,7 @@ if ($target -eq 'auto') {
     $target = Get-ItemBoard $labels $files "$($issue.body)" $alphaPath "$($issue.milestone.title)"
 }
 if ($target -eq 'fleet') {
-    $list = & $gh project list --owner $Owner --format json --limit 50 2>$null
+    $ghEnc = Enter-GhUtf8; try { $list = & $gh project list --owner $Owner --format json --limit 50 2>$null } finally { Exit-GhUtf8 $ghEnc }
     $fleetNumber = if ($list) { @((($list -join "`n") | ConvertFrom-Json).projects | Where-Object { $_.title -eq $FleetBoardTitle -and -not $_.closed } | ForEach-Object { $_.number }) | Select-Object -First 1 } else { $null }
     if ($fleetNumber) {
         $Project = [int]$fleetNumber

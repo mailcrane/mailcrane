@@ -113,6 +113,12 @@ impl SecurityScheme {
     }
 }
 
+/// A draft's `next_attempt_at` while no upload can go before an edit
+/// (#2574): a To or Cc entry that doesn't parse. Saving the draft resets it
+/// to now. `server_work!` in `pending_ops.rs` spells the same value out, so
+/// such a draft keeps no replay polling the server.
+pub const DRAFT_PARKED: i64 = i64::MAX;
+
 /// A stored draft.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Draft {
@@ -127,6 +133,7 @@ pub struct Draft {
     /// Changed since the last upload.
     pub dirty: bool,
     pub attempts: u32,
+    /// When the next upload may go; `DRAFT_PARKED` waits for an edit.
     pub next_attempt_at: i64,
     /// Bumped on every save.
     pub version: i64,
@@ -177,6 +184,9 @@ pub struct DraftUploadLeftover {
     pub message_id_header: String,
     /// As [`DraftUploadFloor::hashes`].
     pub hashes: Vec<[u8; 32]>,
+    /// Upload passes whose copies came back unread (#2478): the
+    /// server answered without the body, or refused it. Starts at 0.
+    pub unread_passes: u32,
 }
 
 /// Recipient entries one per line; CR and LF inside an entry become spaces.
@@ -1114,8 +1124,8 @@ impl Store {
         account: AccountId,
     ) -> Result<Vec<DraftUploadLeftover>, StoreError> {
         let mut stmt = self.conn.prepare(
-            "SELECT id, folder_id, uidvalidity, first_uidnext, message_id_header, hashes \
-             FROM draft_upload_leftovers WHERE account_id = ?1 ORDER BY id",
+            "SELECT id, folder_id, uidvalidity, first_uidnext, message_id_header, hashes, \
+             unread_passes FROM draft_upload_leftovers WHERE account_id = ?1 ORDER BY id",
         )?;
         let mut rows = stmt.query(params![account.0])?;
         let mut out = Vec::new();
@@ -1127,9 +1137,27 @@ impl Store {
                 first_uidnext: narrow(r.get(3)?, "first_uidnext")?,
                 message_id_header: r.get(4)?,
                 hashes: hashes_from(&r.get::<_, Vec<u8>>(5)?),
+                unread_passes: narrow(r.get(6)?, "unread_passes")?,
             });
         }
         Ok(out)
+    }
+
+    /// Entry `id`'s copies came back unread one more pass (#2478): adds one
+    /// to its count, which stops at `u32::MAX`, and returns the new count
+    /// (0 when the entry is gone).
+    pub fn note_draft_upload_leftover_unread(&self, id: i64) -> Result<u32, StoreError> {
+        let count: Option<i64> = self
+            .conn
+            .query_row(
+                "UPDATE draft_upload_leftovers \
+                 SET unread_passes = min(unread_passes + 1, 4294967295) \
+                 WHERE id = ?1 RETURNING unread_passes",
+                params![id],
+                |r| r.get(0),
+            )
+            .optional()?;
+        count.map_or(Ok(0), |c| narrow(c, "unread_passes"))
     }
 
     /// The leftovers of [`Store::draft_upload_leftovers`] entry `id` are gone,
@@ -1167,7 +1195,8 @@ impl Store {
         Ok(())
     }
 
-    /// The upload failed for now: try again at `next_attempt_at`.
+    /// The upload failed for now: try again at `next_attempt_at`, or with
+    /// `DRAFT_PARKED` once the draft is saved again.
     pub fn defer_draft(
         &self,
         id: DraftId,
@@ -1177,6 +1206,17 @@ impl Store {
         self.conn.execute(
             "UPDATE drafts SET attempts = ?2, next_attempt_at = ?3 WHERE id = ?1",
             params![id.0, attempts, next_attempt_at],
+        )?;
+        Ok(())
+    }
+
+    /// Parks `version` of the draft until its next save (`DRAFT_PARKED`,
+    /// #2574). Only that version: a save since then keeps its own retry
+    /// time, so a fix made meanwhile isn't parked with it (#2609 review).
+    pub fn park_draft(&self, id: DraftId, version: i64) -> Result<(), StoreError> {
+        self.conn.execute(
+            "UPDATE drafts SET attempts = ?3, next_attempt_at = ?4 WHERE id = ?1 AND version = ?2",
+            params![id.0, version, u32::MAX, DRAFT_PARKED],
         )?;
         Ok(())
     }

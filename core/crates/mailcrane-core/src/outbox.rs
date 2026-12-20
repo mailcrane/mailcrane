@@ -1140,10 +1140,13 @@ fn decrypted_fields(
             .and_then(|o| o.content)
             .filter(|c| c.kind == crate::pgp::ContentKind::Entity)
             .ok_or(OutboxError::Locked)?;
-        let body = mailcrane_mime::parse_message(&content.bytes)
-            .ok()
-            .and_then(|p| p.text_plain)
-            .unwrap_or_default();
+        // As the S/MIME copy's body is (#2557 review).
+        let body = mailcrane_mime::own_chars(
+            &mailcrane_mime::parse_message(&content.bytes)
+                .ok()
+                .and_then(|p| p.text_plain)
+                .unwrap_or_default(),
+        );
         (body, crate::drafts::attachments_in(&content.bytes))
     };
     Ok(DraftFields {

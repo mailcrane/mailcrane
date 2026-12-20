@@ -17,6 +17,7 @@ $here = Split-Path -Parent $MyInvocation.MyCommand.Path
 $heavy = Join-Path $here 'heavy.ps1'
 . (Join-Path $here 'heavy-jobs.ps1')
 . (Join-Path $here 'heavy-log.ps1')
+. (Join-Path $here 'heavy-test-free.ps1')   # Set-FreeMB: an atomic write of the free-memory file (#2576)
 $dir = Join-Path ([IO.Path]::GetTempPath()) "heavy-kills-test-$PID"
 New-Item -ItemType Directory -Force $dir | Out-Null
 $failed = 0
@@ -53,7 +54,8 @@ function New-Child([string] $Name, [string] $Body) {
 $freeEsc = $free.Replace("'", "''")
 $exit0 = New-Child 'exit0' 'exit 0'
 $exit1 = New-Child 'exit1' 'exit 1'
-$killed = New-Child 'killed' "Start-Sleep -Seconds 1; '900' | Set-Content -LiteralPath '$freeEsc'; exit $ctrlC"
+$helperEsc = (Join-Path $here 'heavy-test-free.ps1').Replace("'", "''")
+$killed = New-Child 'killed' "Start-Sleep -Seconds 1; . '$helperEsc'; Set-FreeMB '$freeEsc' 900; exit $ctrlC"
 $sleeper = New-Child 'sleeper' 'Start-Sleep -Seconds 60'
 
 function New-HeavyProcess([string] $Child) {
@@ -66,7 +68,7 @@ function New-HeavyProcess([string] $Child) {
     return [Diagnostics.Process]::Start($psi)
 }
 function Invoke-Heavy([string] $Child) {
-    '65536' | Set-Content -LiteralPath $free
+    Set-FreeMB $free 65536
     $proc = New-HeavyProcess $Child
     $out = $proc.StandardOutput.ReadToEndAsync()
     $err = $proc.StandardError.ReadToEndAsync()
@@ -115,7 +117,7 @@ try {
 
     # A run killed from outside: its watchdog writes exactly one row, with no exit code.
     Reset-Kills
-    '65536' | Set-Content -LiteralPath $free
+    Set-FreeMB $free 65536
     $proc = New-HeavyProcess $sleeper
     $null = $proc.StandardOutput.ReadToEndAsync()
     $null = $proc.StandardError.ReadToEndAsync()
@@ -128,7 +130,7 @@ try {
     Check ([bool]$rec) 'the run holds a slot and has a job record'
     if ($rec) {
         Start-Sleep -Seconds 1
-        '777' | Set-Content -LiteralPath $free
+        Set-FreeMB $free 777
         Stop-Process -Id ([int]$rec.pid) -Force -ErrorAction SilentlyContinue
     }
     $proc.WaitForExit(120000) | Out-Null
@@ -144,7 +146,7 @@ try {
     # A run killed while it still waits for a slot never ran: no kill row (review, #1589). A holder takes the slot,
     # a second run waits behind it and is killed; only when the holder is killed too does a row appear (its own).
     Reset-Kills
-    '65536' | Set-Content -LiteralPath $free
+    Set-FreeMB $free 65536
     $holder = New-HeavyProcess $sleeper
     $null = $holder.StandardOutput.ReadToEndAsync()
     $null = $holder.StandardError.ReadToEndAsync()

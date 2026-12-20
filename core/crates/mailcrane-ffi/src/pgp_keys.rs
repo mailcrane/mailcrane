@@ -79,6 +79,15 @@ pub enum PgpFailure {
     /// A kind of key or protection this app can't use.
     #[error("unsupported")]
     Unsupported,
+    /// The key's passphrase protection (Argon2 memory or passes) needs more than a phone has: it must
+    /// be exported again with lower settings. Retyping the passphrase can't help.
+    #[error("too costly")]
+    TooCostly,
+    /// Each key part's passphrase protection is within the limits, but the file's parts together
+    /// ask for more Argon2 work than a phone can give: export again with fewer passes on each part,
+    /// or fewer protected subkeys. Retyping the passphrase can't help.
+    #[error("too costly together")]
+    TooCostlyTogether,
     /// The user id can't be used.
     #[error("bad user id")]
     BadUserId,
@@ -125,6 +134,8 @@ impl From<&KeyError> for PgpFailure {
             KeyError::NoSecret => Self::NoSecret,
             KeyError::StubbedSecret => Self::StubbedSecret,
             KeyError::Unsupported { .. } => Self::Unsupported,
+            KeyError::TooCostly => Self::TooCostly,
+            KeyError::TooCostlyTogether => Self::TooCostlyTogether,
             KeyError::BadUserId => Self::BadUserId,
             KeyError::DifferentKey | KeyError::Generate | KeyError::Operation => Self::Internal,
         }

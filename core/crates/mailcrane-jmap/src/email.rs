@@ -74,6 +74,10 @@ pub struct EmailPage {
     pub position: u64,
     /// The mailbox's total, if the server calculated it.
     pub total: Option<u64>,
+    /// The most ids the page could hold: the limit asked for, at most
+    /// [`MAX_PAGE`], or the lower one the server says it used (RFC 8620
+    /// §5.5). A page with fewer reached the end of the list.
+    pub limit: u64,
 }
 
 /// What changed since a state (RFC 8620 §5.2).
@@ -358,16 +362,69 @@ pub async fn query_mailbox(
     position: u64,
     limit: u32,
 ) -> Result<EmailPage, JmapError> {
+    query_mailbox_from(
+        session,
+        auth,
+        config,
+        mailbox_id,
+        Start::Position(position),
+        limit,
+    )
+    .await
+}
+
+/// Where [`query_mailbox_from`]'s page starts.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Start<'a> {
+    /// At this index of the sorted list (RFC 8620 §5.5 `position`).
+    Position(u64),
+    /// Right after this email (§5.5 `anchor` with `anchorOffset` 1), wherever
+    /// the server sorts it now (#2548). One no longer in the mailbox fails
+    /// with the `anchorNotFound` method error.
+    After(&'a str),
+    /// At the newest email received at or before this time, in unix seconds
+    /// (RFC 8621 §4.4.1 `before`, one second later), for going on when the
+    /// anchor left (#2548).
+    AtOrBefore(i64),
+}
+
+/// [`query_mailbox`], from `start`.
+pub async fn query_mailbox_from(
+    session: &Session,
+    auth: &Auth,
+    config: &ClientConfig,
+    mailbox_id: &str,
+    start: Start<'_>,
+    limit: u32,
+) -> Result<EmailPage, JmapError> {
+    let mut args = json!({
+        "accountId": session.mail_account_id,
+        "filter": {"inMailbox": mailbox_id},
+        "sort": [{"property": "receivedAt", "isAscending": false}],
+        "limit": limit.min(MAX_PAGE),
+        "calculateTotal": true,
+    });
+    let position = match start {
+        Start::Position(position) => {
+            args["position"] = json!(position);
+            position
+        }
+        // With an anchor, `position` is ignored (§5.5).
+        Start::After(anchor) => {
+            args["anchor"] = json!(anchor);
+            args["anchorOffset"] = json!(1);
+            0
+        }
+        // One condition with both properties holds both (RFC 8621 §4.4.1).
+        Start::AtOrBefore(secs) => {
+            args["filter"]["before"] = json!(crate::push::utc_date(secs.saturating_add(1)));
+            0
+        }
+    };
+    let asked = u64::from(limit.min(MAX_PAGE));
     let calls = [MethodCall {
         name: "Email/query".into(),
-        args: json!({
-            "accountId": session.mail_account_id,
-            "filter": {"inMailbox": mailbox_id},
-            "sort": [{"property": "receivedAt", "isAscending": false}],
-            "position": position,
-            "limit": limit.min(MAX_PAGE),
-            "calculateTotal": true,
-        }),
+        args,
         id: "q0".into(),
     }];
     let args = take(call(session, auth, config, &calls).await?, "q0")?;
@@ -394,6 +451,10 @@ pub async fn query_mailbox(
             .and_then(Value::as_u64)
             .unwrap_or(position),
         total: args.get("total").and_then(Value::as_u64),
+        limit: args
+            .get("limit")
+            .and_then(Value::as_u64)
+            .map_or(asked, |used| used.min(asked)),
     })
 }
 
@@ -567,11 +628,36 @@ pub async fn email_state(
     auth: &Auth,
     config: &ClientConfig,
 ) -> Result<String, JmapError> {
+    state_of_get(session, auth, config, &[]).await
+}
+
+/// The account's email state now, from an `Email/get` of one email, `id`,
+/// for its id alone (RFC 8620 §5.1: `state` is always returned, also when
+/// `id` is `notFound`). For a server that refuses [`email_state`]'s call
+/// for no ids, or leaves its state out (#1909). Empty if the answer has no
+/// `state`.
+pub async fn email_state_of(
+    session: &Session,
+    auth: &Auth,
+    config: &ClientConfig,
+    id: &str,
+) -> Result<String, JmapError> {
+    state_of_get(session, auth, config, &[id]).await
+}
+
+/// The `state` of an `Email/get` of `ids`, for their id alone; empty if the
+/// answer has none.
+async fn state_of_get(
+    session: &Session,
+    auth: &Auth,
+    config: &ClientConfig,
+    ids: &[&str],
+) -> Result<String, JmapError> {
     let calls = [MethodCall {
         name: "Email/get".into(),
         args: json!({
             "accountId": session.mail_account_id,
-            "ids": [],
+            "ids": ids,
             "properties": ["id"],
         }),
         id: "s0".into(),
@@ -591,8 +677,25 @@ pub async fn get_emails(
     config: &ClientConfig,
     ids: &[String],
 ) -> Result<(String, Vec<JmapEmail>), JmapError> {
+    get_emails_and_not_found(session, auth, config, ids)
+        .await
+        .map(|(state, emails, _)| (state, emails))
+}
+
+/// [`get_emails`], with the ids the server says it doesn't have (`notFound`,
+/// RFC 8620 §5.1) (#2524 review). Only ids that were asked for are kept, at
+/// most as many as were asked for. An id the server leaves out of both
+/// `list` and `notFound` is in neither: nothing is known about it. `None`
+/// when the answer has no `notFound` array at all, as a server that also
+/// leaves out `state` might send: then it says nothing either way.
+pub async fn get_emails_and_not_found(
+    session: &Session,
+    auth: &Auth,
+    config: &ClientConfig,
+    ids: &[String],
+) -> Result<(String, Vec<JmapEmail>, Option<Vec<String>>), JmapError> {
     if ids.is_empty() {
-        return Ok((String::new(), Vec::new()));
+        return Ok((String::new(), Vec::new(), Some(Vec::new())));
     }
     if ids.len() > MAX_PAGE as usize {
         return Err(JmapError::TooLarge);
@@ -613,7 +716,24 @@ pub async fn get_emails(
         .and_then(Value::as_str)
         .unwrap_or_default()
         .to_owned();
-    Ok((state, parse_emails(&args)?))
+    let emails = parse_emails(&args)?;
+    Ok((state, emails, not_found(&args, ids)))
+}
+
+/// The ids of a `/get` answer's `notFound` (RFC 8620 §5.1) that were asked
+/// for, each once; `None` when there is no `notFound` array.
+fn not_found(args: &Value, asked: &[String]) -> Option<Vec<String>> {
+    let listed = args.get("notFound").and_then(Value::as_array)?;
+    let mut out: Vec<String> = Vec::new();
+    for id in listed.iter().filter_map(Value::as_str) {
+        if out.len() >= asked.len() {
+            break;
+        }
+        if asked.iter().any(|a| a == id) && !out.iter().any(|o| o == id) {
+            out.push(id.to_owned());
+        }
+    }
+    Some(out)
 }
 
 /// Most bytes of one text value asked for by [`get_text_bodies`] (#2052):
@@ -1084,6 +1204,22 @@ mod tests {
         assert_eq!(e.subject, "Hi  there", "no line breaks");
         assert!(e.attachment_names.is_empty(), "no attachments property");
         assert_eq!(parse_emails(&json!({})), Err(JmapError::Malformed));
+    }
+
+    /// #2524 review: `notFound` keeps only ids asked for, each once; a
+    /// missing or malformed one is none, apart from an empty one.
+    #[test]
+    fn not_found_parses() {
+        let asked = ["M1".to_owned(), "M2".to_owned()];
+        let args = json!({"notFound": ["M2", "X9", "M2", 7, "M1", "M1"]});
+        assert_eq!(
+            not_found(&args, &asked),
+            Some(vec!["M2".to_owned(), "M1".to_owned()])
+        );
+        assert_eq!(not_found(&json!({"notFound": []}), &asked), Some(vec![]));
+        assert_eq!(not_found(&json!({}), &asked), None);
+        assert_eq!(not_found(&json!({"notFound": null}), &asked), None);
+        assert_eq!(not_found(&json!({"notFound": {"M1": true}}), &asked), None);
     }
 
     /// #2052: the text parts of `textBody` with their values; media parts are

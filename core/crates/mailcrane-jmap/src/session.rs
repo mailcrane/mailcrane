@@ -34,8 +34,37 @@ pub struct Session {
 /// The session URL for what the user typed: a domain becomes
 /// `https://<domain>/.well-known/jmap` (RFC 8620 §2.2), and so does an
 /// `https:` URL without a path; an `https:` URL with a path is used as
-/// given.
+/// given. One with a user name or password is refused (#2560): the URL is
+/// stored with the account, so a password in it would sit in plain text
+/// outside the keystore. So is one with a query or a fragment (#2570
+/// review), where a token such as `?access_token=` would sit the same way;
+/// a JMAP session resource (RFC 8620 §2) takes neither.
 pub fn session_url(input: &str) -> Result<url::Url, JmapError> {
+    let url = any_session_url(input)?;
+    if !url.username().is_empty()
+        || url.password().is_some()
+        || url.query().is_some()
+        || url.fragment().is_some()
+    {
+        return Err(JmapError::InvalidUrl);
+    }
+    Ok(url)
+}
+
+/// The URL [`discover`] fetches for a stored session URL: as
+/// [`session_url`], but a user name or password is dropped rather than
+/// refused (#2560 self-review), so an account saved before that check
+/// keeps working. The account's own credentials sign in, never these.
+pub fn stored_session_url(input: &str) -> Result<url::Url, JmapError> {
+    let mut url = any_session_url(input)?;
+    // Only fails for a URL that cannot have a user name (no host), which
+    // `any_session_url` never returns.
+    let _ = url.set_username("");
+    let _ = url.set_password(None);
+    Ok(url)
+}
+
+fn any_session_url(input: &str) -> Result<url::Url, JmapError> {
     let t = input.trim();
     if t.to_ascii_lowercase().starts_with("https://") {
         let mut url = url::Url::parse(t).map_err(|_| JmapError::InvalidUrl)?;
@@ -70,7 +99,7 @@ pub async fn discover(
     auth: &Auth,
     config: &ClientConfig,
 ) -> Result<Session, JmapError> {
-    let url = session_url(input)?;
+    let url = stored_session_url(input)?;
     let (final_url, body) = get_following(&url, auth, config, MAX_SESSION_BYTES).await?;
     parse_session(&body, &final_url, &url)
 }
@@ -154,6 +183,62 @@ mod tests {
         ] {
             assert_eq!(session_url(bad), Err(JmapError::InvalidUrl), "{bad}");
         }
+    }
+
+    /// #2560: a URL with a user name or password is refused. The password
+    /// would otherwise be stored with the account's session URL, in plain
+    /// text outside the keystore.
+    #[test]
+    fn a_url_with_userinfo_is_refused() {
+        for bad in [
+            "https://u:p@jmap.example.org/",
+            "https://u@jmap.example.org/",
+            "https://:p@jmap.example.org/",
+            "https://u:p@api.example.org/jmap/session",
+            "HTTPS://u:p@jmap.example.org",
+        ] {
+            assert_eq!(session_url(bad), Err(JmapError::InvalidUrl), "{bad}");
+        }
+        // An account stored before that check still reaches its server,
+        // without the user name or password.
+        for stored in [
+            "https://u:p@jmap.example.org/",
+            "https://u@jmap.example.org",
+        ] {
+            assert_eq!(
+                stored_session_url(stored).map(|u| u.to_string()),
+                Ok("https://jmap.example.org/.well-known/jmap".to_owned()),
+                "{stored}"
+            );
+        }
+        // An @ in the path is not userinfo.
+        assert_eq!(
+            session_url("https://api.example.org/jmap/@me").map(|u| u.to_string()),
+            Ok("https://api.example.org/jmap/@me".to_owned())
+        );
+    }
+
+    /// #2570 review: a URL with a query or a fragment is refused, since a
+    /// token in it would be stored in plain text with the account, as a
+    /// password in the userinfo would. A stored one is left as it is, so
+    /// an account that works keeps working.
+    #[test]
+    fn a_url_with_a_query_or_a_fragment_is_refused() {
+        for bad in [
+            "https://jmap.example.org/session?access_token=tok-123",
+            "https://jmap.example.org/?token=tok-123",
+            "https://jmap.example.org/session?",
+            "https://jmap.example.org/session#tok-123",
+            "https://jmap.example.org/session#",
+            "HTTPS://jmap.example.org/.well-known/jmap?password=p",
+        ] {
+            assert_eq!(session_url(bad), Err(JmapError::InvalidUrl), "{bad}");
+        }
+        assert_eq!(
+            stored_session_url("https://jmap.example.org/session?access_token=tok-123")
+                .map(|u| u.to_string()),
+            Ok("https://jmap.example.org/session?access_token=tok-123".to_owned())
+        );
     }
 
     /// #1519 review: a session listing two thousand shared accounts, each

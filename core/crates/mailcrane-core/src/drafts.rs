@@ -17,7 +17,7 @@ use mailcrane_mime::{
 };
 use mailcrane_store::{
     AccountId, Draft, DraftFields, DraftId, DraftUploadFloor, DraftUploadLeftover, FolderId,
-    FolderRole, MessageId, OpKind, OpMessage, ServerCopy, Store, StoreError,
+    FolderRole, MessageId, OpKind, OpMessage, ServerCopy, Store, StoreError, DRAFT_PARKED,
 };
 
 mod fields;
@@ -28,7 +28,7 @@ pub(crate) use smime_copy::{fields_from_smime_copy, from_address, open_smime, Sm
 pub use smime_copy::{OwnKeys, SmimeAccess};
 
 use crate::actions::backoff_secs;
-use crate::compose::reply::format_entry;
+use crate::compose::reply::format_own_entry;
 use crate::compose::ComposeIdentity;
 use crate::pgp::{Content, ContentKind, ProtectError};
 use crate::secret_at_rest::KeyWrap;
@@ -122,11 +122,14 @@ fn fields_of(raw: &[u8]) -> DraftFields {
         priority: crate::convert_priority(parsed.priority),
         // A copy saved by any client asks for one with the header (#264).
         request_read_receipt: !parsed.disposition_notification_to.is_empty(),
-        to: parsed.to.iter().map(format_entry).collect(),
-        cc: parsed.cc.iter().map(format_entry).collect(),
-        bcc: parsed.bcc.iter().map(format_entry).collect(),
-        subject: parsed.subject.unwrap_or_default(),
-        body: parsed.text_plain.unwrap_or_default(),
+        to: parsed.to.iter().map(format_own_entry).collect(),
+        cc: parsed.cc.iter().map(format_own_entry).collect(),
+        bcc: parsed.bcc.iter().map(format_own_entry).collect(),
+        // On one line with no control character, as a reply's (#2549).
+        subject: mailcrane_mime::own_line_chars(&parsed.subject.unwrap_or_default()),
+        // Another client's text, or an HTML-only copy's: no control
+        // character its entities spelled goes into the compose body (#2549).
+        body: mailcrane_mime::own_chars(&parsed.text_plain.unwrap_or_default()),
         in_reply_to: parsed.in_reply_to.first().cloned(),
         references: parsed.references,
         rich_json: None,
@@ -253,19 +256,20 @@ fn apply_content(fields: &mut DraftFields, content: &Content) {
         ContentKind::Entity => {
             let inner = parse_message(&content.bytes).unwrap_or_default();
             if let Some(subject) = inner.subject {
-                fields.subject = subject;
+                fields.subject = mailcrane_mime::own_line_chars(&subject);
             }
             if !inner.to.is_empty() {
-                fields.to = inner.to.iter().map(format_entry).collect();
+                fields.to = inner.to.iter().map(format_own_entry).collect();
             }
             if !inner.cc.is_empty() {
-                fields.cc = inner.cc.iter().map(format_entry).collect();
+                fields.cc = inner.cc.iter().map(format_own_entry).collect();
             }
-            fields.body = inner.text_plain.unwrap_or_default();
+            // As an unprotected copy's (#2549).
+            fields.body = mailcrane_mime::own_chars(&inner.text_plain.unwrap_or_default());
             fields.attachments = attachments_in(&content.bytes);
         }
         ContentKind::Text => {
-            fields.body = String::from_utf8_lossy(&content.bytes).into_owned();
+            fields.body = mailcrane_mime::own_chars(&String::from_utf8_lossy(&content.bytes));
             fields.attachments = Vec::new();
         }
     }
@@ -412,13 +416,22 @@ pub struct UploadReport {
     pub no_drafts_folder: bool,
 }
 
-fn addresses(entries: &[String]) -> Vec<Address> {
-    // A draft may hold half-typed entries; only valid ones go into the copy.
-    entries
-        .iter()
-        .filter_map(|e| parse_address_list(e).ok())
-        .flatten()
-        .collect()
+/// A draft's To or Cc entries as the copy's addresses, `None` while one
+/// doesn't parse (#2574): a half-typed entry, or one that opened as a
+/// problem chip. Left out, it would be gone from the server copy and from
+/// the draft on every other device; so the draft stays on this device, its
+/// server copy as it was, until the entry is fixed, and compose says so.
+fn addresses(entries: &[String]) -> Option<Vec<Address>> {
+    let mut out = Vec::new();
+    for entry in entries.iter().filter(|e| !e.trim().is_empty()) {
+        out.extend(parse_address_list(entry).ok()?);
+    }
+    Some(out)
+}
+
+/// Whether every To and Cc entry of `f` parses, so a copy can be built.
+fn recipients_parse(f: &DraftFields) -> bool {
+    addresses(&f.to).is_some() && addresses(&f.cc).is_some()
 }
 
 /// The server copy of `draft`. One to be sent encrypted (#527, decision 1)
@@ -458,12 +471,17 @@ fn message_bytes(store: &Store, draft: &Draft, now: i64) -> Result<Vec<u8>, Chan
         Ok(own)
     })
     .map_err(|_: crate::compose::SendError| ChangeError::Refused { transient: true })?;
+    // Not transient: it waits for an edit, which resets its tries. Bcc is
+    // never in the copy, so it holds nothing back.
+    let (Some(to), Some(cc)) = (addresses(&f.to), addresses(&f.cc)) else {
+        return Err(ChangeError::Refused { transient: false });
+    };
     let message = OutgoingMessage {
         priority: crate::mime_priority(f.priority),
         from: sender.from,
         reply_to: sender.reply_to,
-        to: addresses(&f.to),
-        cc: addresses(&f.cc),
+        to,
+        cc,
         // Never written into the message (the builder leaves Bcc out); the
         // local draft keeps it.
         bcc: Vec::new(),
@@ -536,7 +554,8 @@ pub async fn upload_drafts(
     let pending: Vec<Draft> = store
         .list_drafts(account)?
         .into_iter()
-        .filter(|d| d.dirty && !held.contains(&d.id))
+        // Not one parked until an edit (#2574): it isn't work for now.
+        .filter(|d| d.dirty && d.next_attempt_at != DRAFT_PARKED && !held.contains(&d.id))
         .collect();
     let leftovers = store.draft_upload_leftovers(account)?;
     if pending.is_empty() && leftovers.is_empty() {
@@ -571,6 +590,13 @@ pub async fn upload_drafts(
         };
         // Deleted or moved away since the list was read (#1476).
         if store.held_drafts(account)?.contains(&draft.id) {
+            continue;
+        }
+        // A To or Cc entry that doesn't parse: only an edit can fix it, so
+        // the draft waits for one and keeps no replay polling (#2609 review).
+        if !recipients_parse(&draft.fields) {
+            store.park_draft(draft.id, draft.version)?;
+            tracing::info!("draft upload parked until an edit");
             continue;
         }
         // A draft that can't be built (or encrypted, #527) waits on its own:
@@ -636,11 +662,12 @@ async fn remove_leftovers(
         // to upload: its upload clears the floor, so the window doesn't stay
         // open (#2205 review). A clean one keeps its own copy (`kept`) and
         // the leftovers go. Message-IDs are unique among drafts.
-        let restored = store
+        let live = store
             .find_draft(&leftover.message_id_header)
             .map_err(store_error)?
-            .filter(|d| d.account_id == account && d.dirty);
-        if let (false, Some(draft)) = (void, &restored) {
+            .filter(|d| d.account_id == account);
+        let restored = live.as_ref().filter(|d| d.dirty);
+        if let (false, Some(draft)) = (void, restored) {
             let own = store
                 .draft_upload_floor(draft.id)
                 .map_err(store_error)?
@@ -676,9 +703,32 @@ async fn remove_leftovers(
                 .map_err(store_error)?;
         } else if !void {
             match remove_copies(session, leftover, &kept).await {
-                Ok(true) => {}
-                // No answer (#1924): tried again next time.
-                Ok(false) => continue,
+                Ok(Removal::Done) => {}
+                // No answer (#1924): tried again next time, with no limit:
+                // the next search may well be answered.
+                Ok(Removal::NoAnswer) => continue,
+                // A copy came back unread (no body, or refused): it may be
+                // ours, so it stays. Tried again next pass, up to
+                // UNREAD_PASSES_MAX such passes (#2478); then the
+                // leftover is forgotten and its copies stay on the server,
+                // never deleted unchecked. The count is in the store, so a
+                // restarted app still reaches the limit. Only for a deleted
+                // draft's: a draft still here would take the copy, once
+                // read, as another client's and keep it as a conflict
+                // (#2478 review), so its leftover stays, tried each pass.
+                Ok(Removal::Unread) if live.is_some() => continue,
+                Ok(Removal::Unread) => {
+                    let passes = store
+                        .note_draft_upload_leftover_unread(leftover.id)
+                        .map_err(store_error)?;
+                    if passes < UNREAD_PASSES_MAX {
+                        continue;
+                    }
+                    tracing::info!(
+                        passes,
+                        "draft leftover: copies unread every pass, left on the server"
+                    );
+                }
                 // Refused for this one: the others are still tried, so one
                 // copy the server won't delete doesn't hold back the rest
                 // (#2205 review). It is tried again next time.
@@ -697,19 +747,20 @@ async fn remove_leftovers(
 }
 
 /// Deletes `leftover`'s copies other than `kept` (only those its tries sent,
-/// so not another client's). False when the server's search had no answer,
-/// or it wouldn't send one of the copies, so it is tried again later.
+/// so not another client's). [`Removal::NoAnswer`] when the server's search
+/// had no answer, [`Removal::Unread`] when it wouldn't send one of the
+/// copies: either way it is tried again later.
 async fn remove_copies(
     session: &mut Session,
     leftover: &DraftUploadLeftover,
     kept: &BTreeSet<u32>,
-) -> Result<bool, ChangeError> {
+) -> Result<Removal, ChangeError> {
     let Some(hits) = session
         .uid_search_live_message_id(&leftover.message_id_header)
         .await?
         .hits()
     else {
-        return Ok(false);
+        return Ok(Removal::NoAnswer);
     };
     let candidates: Vec<u32> = hits
         .into_iter()
@@ -737,9 +788,29 @@ async fn remove_copies(
         }
     }
     // A copy the server wouldn't send may still be one of ours: the
-    // leftover stays for the next pass (#2205 self-review).
-    Ok(!unread)
+    // leftover stays for the next pass (#2205 self-review). Copies read as
+    // ours are deleted above either way.
+    Ok(if unread {
+        Removal::Unread
+    } else {
+        Removal::Done
+    })
 }
+
+/// How [`remove_copies`] ended for a leftover.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Removal {
+    /// Its copies are gone, or known not to be ours: forget it.
+    Done,
+    /// The search for its copies had no answer (#1924).
+    NoAnswer,
+    /// One of its copies came back unread: no body, or refused (#2478).
+    Unread,
+}
+
+/// Upload passes a leftover's copies may come back unread before
+/// it is forgotten and its copies left on the server (#2478).
+const UNREAD_PASSES_MAX: u32 = 5;
 
 /// The headers of a draft copy that [`upload_hash`] reads, in the order it
 /// reads them (#2227): those [`message_bytes`] writes whose value is what
