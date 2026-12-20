@@ -93,7 +93,8 @@ class MailNotifier
                         stopped = true
                         break
                     }
-                    synchronized(postedHere) { postedHere[id] = PostedHere(account, hideContent, SystemClock.elapsedRealtime()) }
+                    val here = PostedHere(account, hideContent, SystemClock.elapsedRealtime())
+                    synchronized(postedHere) { postedHere[id] = here }
                     posted += m
                     postedCount++
                 }
