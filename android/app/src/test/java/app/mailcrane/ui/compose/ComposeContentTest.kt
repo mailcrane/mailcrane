@@ -86,7 +86,7 @@ class ComposeContentTest {
         val bad = RecipientChip("bo", "", "", RecipientProblem.MISSING_AT)
         val good = RecipientChip("Bob <bob@example.net>", "Bob", "bob@example.net", null)
         val note = "Not synced: this draft stays on this device until you fix or remove “\u2068bo\u2069”."
-        val bccNote = "Fix or remove “\u2068bo\u2069”: it isn't a valid address."
+        val bccNote = "Fix or remove “\u2068bo\u2069”: it isn’t a valid address."
         var state by mutableStateOf(
             ComposeUiState(
                 accounts = one,
@@ -154,7 +154,7 @@ class ComposeContentTest {
         show(state)
         compose
             .onNodeWithTag("compose-bcc-invalid")
-            .assertTextEquals("Fix or remove “\u2068bo\u2069”: it isn't a valid address.")
+            .assertTextEquals("Fix or remove “\u2068bo\u2069”: it isn’t a valid address.")
         compose.onNodeWithTag("compose-draft-not-synced").assertDoesNotExist()
         compose.onNodeWithContentDescription("Send").assertIsNotEnabled()
     }
