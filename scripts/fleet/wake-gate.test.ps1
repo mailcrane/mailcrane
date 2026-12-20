@@ -210,7 +210,7 @@ try {
     Set-Content -LiteralPath (Join-Path $home1 'synapse.config.json') -Encoding utf8 -Value (ConvertTo-Json @{ server = @{ host = '127.0.0.1'; port = $port } })
     $keyLog = Join-Path $dir 'keys.log'
     $serverBlock = {
-        param($port, $secret, $honest, $keyLog, $dir)
+        param($port, $secret, $honest, $keyLog, $dir, $delayMs)
         $l = [Net.HttpListener]::new(); $l.Prefixes.Add("http://127.0.0.1:$port/"); $l.Start()
         while ($true) {
             # A blocking GetContext() can't be interrupted: Stop-Job then waits about two minutes. Poll instead (#2051).
@@ -223,10 +223,17 @@ try {
                 $h = New-Object Security.Cryptography.HMACSHA256 (, [Text.Encoding]::UTF8.GetBytes($(if ($honest) { $secret } else { 'cd' * 32 })))
                 $proof = ([BitConverter]::ToString($h.ComputeHash([Text.Encoding]::UTF8.GetBytes("synapse-bus-proof-v1`n$nonce`n$pid1`n$inst"))) -replace '-', '').ToLowerInvariant()
                 $body = ConvertTo-Json @{ pid = $pid1; instance = $inst; proof = $proof } -Compress
-            } elseif ($path -eq '/api/tasks') { $body = '{"tasks":[]}' }
+            } elseif ($path -eq '/api/tasks') {
+                # A busy bus (#2591): the board answer comes $delayMs late.
+                if ($delayMs) { Start-Sleep -Milliseconds $delayMs }
+                $body = '{"tasks":[]}'
+            }
             else { $body = '{"messages":[]}' }
-            $bytes = [Text.Encoding]::UTF8.GetBytes($body); $c.Response.ContentType = 'application/json'; $c.Response.ContentLength64 = $bytes.Length
-            $c.Response.OutputStream.Write($bytes, 0, $bytes.Length); $c.Response.Close()
+            # The client may have given up on a slow answer: a write to its closed connection must not stop the server.
+            try {
+                $bytes = [Text.Encoding]::UTF8.GetBytes($body); $c.Response.ContentType = 'application/json'; $c.Response.ContentLength64 = $bytes.Length
+                $c.Response.OutputStream.Write($bytes, 0, $bytes.Length); $c.Response.Close()
+            } catch { }
         }
     }
     function Invoke-RealBusGate {
@@ -303,6 +310,43 @@ try {
             }
         } finally { Stop-Job $job -ErrorAction SilentlyContinue; Remove-Job $job -Force -ErrorAction SilentlyContinue }
     }
+
+    # #2591: a slow bus. A board answer 9.5 s late is read (the limit is 20 s); one that never comes in time is
+    # `bus slow` (not `bus unreadable`) after one retry, writes no state and skips the message read; a refused
+    # connection is still `bus unreadable`.
+    function Start-SlowBus([int] $DelayMs) {
+        $j = Start-Job -ScriptBlock $serverBlock -ArgumentList $port, $secret, $true, $keyLog, $dir, $DelayMs
+        $up = $false
+        for ($i = 0; $i -lt 50 -and -not $up; $i++) { try { $null = Invoke-RestMethod "http://127.0.0.1:$port/api/ping" -TimeoutSec 1; $up = $true } catch { Start-Sleep -Milliseconds 200 } }
+        Remove-Item -Force $keyLog -ErrorAction SilentlyContinue
+        return $j
+    }
+    function Get-KeyedPaths { if (Test-Path $keyLog) { @(Get-Content -LiteralPath $keyLog | ForEach-Object { ($_ -split ' ')[-1] }) } else { @() } }
+    Reset-State; Set-Prs
+    $job = Start-SlowBus 9500
+    try {
+        $out = Invoke-RealBusGate
+        Check ($out -eq 'CHANGED: no saved state' -and $out -notmatch 'bus unreadable|bus slow') "a bus that answers in 9.5 s is read normally (got '$out')"
+        Check ((Test-Path (Join-Path $dir 'wake-gate-review.pending.json'))) 'and its observation is kept'
+    } finally { Stop-Job $job -ErrorAction SilentlyContinue; Remove-Job $job -Force -ErrorAction SilentlyContinue }
+    Reset-State; Set-Prs
+    $job = Start-SlowBus 2000
+    $env:WAKE_GATE_BUS_TIMEOUT_MS = '1500'
+    try {
+        $sw = [Diagnostics.Stopwatch]::StartNew()
+        $out = Invoke-RealBusGate
+        $ms = [int]$sw.Elapsed.TotalMilliseconds
+        $paths = @(Get-KeyedPaths)
+        Check ($out -eq 'CHANGED: bus slow' -and $out -notmatch 'unreadable') "a bus that never answers in time is 'bus slow' (got '$out')"
+        Check (@($paths | Where-Object { $_ -eq '/api/tasks' }).Count -eq 2) "the board read was tried twice (got '$($paths -join ',')')"
+        Check (@($paths | Where-Object { $_ -eq '/api/messages' }).Count -eq 0) 'the message read is skipped after it'
+        Check ($ms -lt (2 * 1500 + 8000)) "it ends within two limits and a margin ($ms ms)"
+        Check (-not (Test-Path (Join-Path $dir 'wake-gate-review.json')) -and -not (Test-Path (Join-Path $dir 'wake-gate-review.pending.json'))) 'and writes no state'
+    } finally { Remove-Item Env:WAKE_GATE_BUS_TIMEOUT_MS -ErrorAction SilentlyContinue; Stop-Job $job -ErrorAction SilentlyContinue; Remove-Job $job -Force -ErrorAction SilentlyContinue }
+    # Nothing listens on the port: a refusal, not a slow bus.
+    Reset-State; Set-Prs; Remove-Item -Force $keyLog -ErrorAction SilentlyContinue
+    $out = Invoke-RealBusGate
+    Check ($out -eq 'CHANGED: bus unreadable') "a refused connection is still bus unreadable (got '$out')"
 
     # The line is one line under 200 bytes, also with many changed PRs.
     $many = 1..30 | ForEach-Object { @{ number = 1000 + $_; isDraft = $false; headRefOid = "$_".PadLeft(40, 'c'); body = ''; labels = @(@{ name = 'fleet' }); statusCheckRollup = @() } }

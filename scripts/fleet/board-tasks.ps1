@@ -48,7 +48,8 @@ function Invoke-BoardBus([string] $Method, [string] $Path, $Body = $null) {
         if ($LASTEXITCODE -ne 0) { throw 'bus script failed' }
         return (($out -join "`n") | ConvertFrom-Json)
     }
-    return Invoke-Bus $Method $Path $Body 'mailbot.lead'
+    # A read gets one more try when a busy bus times out or drops it (#2591); a PATCH or POST never does.
+    return Invoke-Bus $Method $Path $Body 'mailbot.lead' -Retry:($Method -ceq 'GET')
 }
 
 try { $board = Invoke-BoardBus 'GET' 'tasks' } catch { Write-Output "board-tasks: can't read the board ($($_.Exception.Message)); nothing changed."; exit 2 }

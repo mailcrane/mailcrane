@@ -12,7 +12,11 @@ Each function returns rows of { Flag, Ref, Detail }. Detail ends with what to do
 - FLAKY-UNSPECCED: an open issue with "flake" or "flaky" in its title, or the `flaky` label, over 30 minutes
   old and without `agent-ready` (issues held on purpose, by $Held, are left out).
 - FINDINGS-STALE: a fleet PR whose newest unresolved review thread is newer than the head commit (nothing
-  pushed since) and over 45 minutes old; at 90 minutes the row says to re-dispatch the owner.
+  pushed since) and over 30 minutes old; at 90 minutes the row says to re-dispatch the owner. On the lead's live
+  pr-sweep table sweep or with -Notify (#2591), Get-FindingsStaleActions gives the messages due: over 30 minutes one direct nudge to the
+  owner seat, over 90 one alert to the lead in the alerts channel, each once per PR head (a ledger, pr-sweep-findings.json, keyed
+  `<pr>|<head>|nudge` and `|alert`). A PR with no owner seat gets no nudge, and one with no head id nothing:
+  its row says so.
 - QUEUE BLOCKED (#2128): a PR cleared at its head, waiting on its owner or on auto-queue, not draft, wip or
   held, still not queued 10 min after auto-queue's note on that head (Add-HeadNote, #871: posted once per head,
   at merge.ps1's first refusal). The row has that first reason, the owner (the PR's board Seat, else `lead`) and the note's age. The note counts only from an
@@ -37,7 +41,7 @@ Each function returns rows of { Flag, Ref, Detail }. Detail ends with what to do
 #>
 
 $AlertFlakyMinutes = 30
-$AlertFindingsMinutes = 45
+$AlertFindingsMinutes = 30   # the row and the owner's nudge (#2591; 45 before)
 $AlertFindingsRedispatchMinutes = 90
 $AlertTunnelMinutes = 10
 # SEAT-BLOCKED (#1464): how long a tool call may sit with no result before the seat is flagged.
@@ -92,8 +96,9 @@ function Get-FlakyRows($Issues, [datetime] $At, [string[]] $Held = @(), [bool] $
 # or `**mailbot.qa:**`; the fleet shares one account, so the prefix is the only author), not from the owner's
 # "Fixed in <sha>" reply; a thread whose last word is the owner's, at or after the head's push, is answered.
 # A reviewer comment dated after $At (clock skew) is never stale. Drafts and PRs wip, held or in $Held are parked.
-function Get-FindingsStaleRows($Data, [datetime] $At, [string[]] $Held = @()) {
-    $rows = @()
+# Returns @{ Number; Head (headRefOid, '' when the data has none); Age (minutes) } per PR over $AlertFindingsMinutes.
+function Get-FindingsStaleItems($Data, [datetime] $At, [string[]] $Held = @()) {
+    $items = @()
     foreach ($pr in @($Data.data.repository.pullRequests.nodes)) {
         $labels = @($pr.labels.nodes | ForEach-Object { "$($_.name)" })
         if ($labels -notcontains 'fleet' -or $pr.isDraft) { continue }
@@ -118,10 +123,159 @@ function Get-FindingsStaleRows($Data, [datetime] $At, [string[]] $Held = @()) {
         if ($newest -le $headAt) { continue }
         $age = [int]($At - $newest).TotalMinutes
         if ($age -le $AlertFindingsMinutes) { continue }
+        $items += @{ Number = [int]$pr.number; Head = "$($pr.headRefOid)"; Age = $age }
+    }
+    return $items
+}
+
+# The FINDINGS-STALE rows (see Get-FindingsStaleItems). $Notes (PR number -> a sentence) adds what the notify step
+# could not do for that PR (no owner seat, no head id).
+function Get-FindingsStaleRows($Data, [datetime] $At, [string[]] $Held = @(), [hashtable] $Notes = @{}) {
+    $rows = @()
+    foreach ($i in @(Get-FindingsStaleItems $Data $At $Held)) {
+        $age = $i.Age
         $what = if ($age -gt $AlertFindingsRedispatchMinutes) { "re-dispatch the owner (dev_wake) with the open threads" } else { 'wake the owner if it is not on it' }
-        $rows += New-AlertRow 'FINDINGS-STALE' "#$($pr.number)" "an unanswered review thread has sat $age min with no push since: $what."
+        $note = if ($Notes -and $Notes.ContainsKey([int]$i.Number)) { " $($Notes[[int]$i.Number])" } else { '' }
+        $rows += New-AlertRow 'FINDINGS-STALE' "#$($i.Number)" "an unanswered review thread has sat $age min with no push since: $what.$note"
     }
     return $rows
+}
+
+# The FINDINGS-STALE messages due (#2591), from Get-FindingsStaleItems' $Items, $PrSeat (PR number -> seat, as
+# Get-AlertOwner reads it) and $Sent (the ledger: key -> when sent). Over $AlertFindingsMinutes: a nudge to the
+# owner seat (`mailbot.<seat>`, only for dev<n>, docs, qa or spec, the seats that own PRs: a person's PR, Seat
+# `human` from board-sync, or review or lead, counts as no owner seat). Over
+# $AlertFindingsRedispatchMinutes: an alert for the lead, posted in the `alerts` channel (To = '#alerts'): pr-sweep
+# sends as mailbot.lead, and the bus never hands a seat a direct message from itself. A channel post isn't echoed
+# to its sender either: the lead reads it from history (dev_msg_history) at its next wake-up, as well as the row. Each goes once per PR head, keyed
+# `<pr>|<head>|nudge` or `|alert`, so a push (a new head) starts both again; with no head id nothing can be keyed,
+# so nothing is sent. Returns @{ Sends = @(@{ Key; Kind; Number; To; Content }); Notes = @{ number -> sentence } }.
+# The texts hold only numbers, the seat and fixed words, all through Format-AlertText: no thread text.
+function Get-FindingsStaleActions($Items, [hashtable] $PrSeat = @{}, [hashtable] $Sent = @{}) {
+    $sends = @(); $notes = @{}
+    foreach ($i in @($Items)) {
+        if (-not $i) { continue }
+        $n = [int]$i.Number; $head = "$($i.Head)".ToLowerInvariant(); $age = [int]$i.Age
+        if ($head -notmatch '^[0-9a-f]{40}([0-9a-f]{24})?$') { $notes[$n] = 'No head commit id in the data, so no nudge or alert was sent.'; continue }
+        $seat = if ($PrSeat -and $PrSeat.ContainsKey($n)) { "$($PrSeat[$n])" } else { '' }
+        $to = if ($seat -match '^(dev\d{1,3}|docs|qa|spec)$') { "mailbot.$seat" } else { '' }
+        if ($age -gt $AlertFindingsMinutes) {
+            if (-not $to) { $notes[$n] = 'No owner seat, so no nudge.' }
+            elseif (-not $Sent.ContainsKey("$n|$head|nudge")) {
+                $sends += @{ Key = "$n|$head|nudge"; Kind = 'nudge'; Number = $n; To = $to
+                    Content = (Format-AlertText "FINDINGS-STALE #${n} (pr-sweep): a review thread on your PR has sat $age min with no push since. Fix or answer each open thread (fixed in <sha>, or deferred to #N) and push, or tell the lead what blocks it." 400) }
+            }
+        }
+        if ($age -gt $AlertFindingsRedispatchMinutes -and -not $Sent.ContainsKey("$n|$head|alert")) {
+            $owner = if ($to) { "$to, nudged at $AlertFindingsMinutes min" } else { 'no owner seat' }
+            $sends += @{ Key = "$n|$head|alert"; Kind = 'alert'; Number = $n; To = '#alerts'
+                Content = (Format-AlertText "FINDINGS-STALE #${n} (pr-sweep, for the lead): a review thread has sat $age min with no push since (owner: $owner). Re-dispatch the owner (dev_wake) with the open threads." 400) }
+        }
+    }
+    return @{ Sends = $sends; Notes = $notes }
+}
+
+# The FINDINGS-STALE ledger (#2591): { schema: 1, sent: { "<pr>|<head>|nudge|alert": "<ISO time>" } }. A missing,
+# empty, corrupt or other-schema file reads as empty (it is rewritten on the next save), never an error.
+function Read-FindingsLedger([string] $Path) {
+    $sent = @{}
+    if (-not $Path -or -not (Test-Path -LiteralPath $Path -PathType Leaf)) { return $sent }
+    try { $o = Get-Content -Raw -LiteralPath $Path -ErrorAction Stop | ConvertFrom-Json -ErrorAction Stop } catch { return $sent }
+    # A `sent` that isn't an object (a string, a list) has no property named like a key, so it reads as empty.
+    if (-not $o -or "$($o.schema)" -ne '1' -or -not $o.sent) { return $sent }
+    foreach ($p in $o.sent.PSObject.Properties) {
+        if ($p.Name -notmatch '^\d{1,9}\|[0-9a-f]{40}([0-9a-f]{24})?\|(nudge|alert)$') { continue }
+        $d = [datetime]::MinValue
+        if ($p.Value -is [datetime]) { $sent[$p.Name] = $p.Value.ToUniversalTime() }
+        elseif ([datetime]::TryParse("$($p.Value)", [Globalization.CultureInfo]::InvariantCulture, [Globalization.DateTimeStyles]::AdjustToUniversal -bor [Globalization.DateTimeStyles]::AssumeUniversal, [ref] $d)) { $sent[$p.Name] = $d }
+    }
+    return $sent
+}
+
+# Writes the ledger through a temp file and a rename, so a sweep killed mid-write or two sweeps at once never leave
+# a torn file (a doubled nudge is acceptable, a lost ledger is not). Entries over 14 days old are dropped.
+function Save-FindingsLedger([string] $Path, [hashtable] $Sent, [datetime] $At) {
+    if (-not $Path) { return }
+    $keep = [ordered]@{}
+    foreach ($k in @($Sent.Keys | Sort-Object)) {
+        $when = ([datetime]$Sent[$k]).ToUniversalTime()
+        if (($At.ToUniversalTime() - $when).TotalDays -le 14) { $keep[$k] = $when.ToString('yyyy-MM-ddTHH:mm:ssZ', [Globalization.CultureInfo]::InvariantCulture) }
+    }
+    $json = ConvertTo-Json @{ schema = 1; sent = $keep } -Depth 4
+    $tmp = "$Path.$PID.$([guid]::NewGuid().ToString('N').Substring(0, 8)).tmp"
+    try {
+        $dir = Split-Path $Path -Parent
+        if ($dir -and -not (Test-Path -LiteralPath $dir)) { New-Item -ItemType Directory -Force $dir | Out-Null }
+        [IO.File]::WriteAllText($tmp, $json, (New-Object Text.UTF8Encoding($false)))
+        if ([IO.File]::Exists($Path)) { [IO.File]::Replace($tmp, $Path, [NullString]::Value) } else { [IO.File]::Move($tmp, $Path) }
+    } catch {
+        Write-Warning "pr-sweep: findings ledger not saved: $($_.Exception.Message)"
+        Remove-Item -LiteralPath $tmp -Force -ErrorAction SilentlyContinue
+    }
+}
+
+# Sends $Sends (Get-FindingsStaleActions) through Invoke-Bus (bus-client.ps1: 5 s, no retry, since a POST may
+# already have been applied): a nudge as a direct message from mailbot.lead, an alert ('#alerts') as a post in the
+# alerts channel. A send that succeeded goes in $Sent. One that failed before its request went out (a refusal, a
+# failed proof, no key) does not, so the next sweep tries it again; one that failed after ('bus call failed',
+# 'bus slow (call: ...)') may have reached the bus, so it is recorded too, rather than sent again on every sweep.
+# After the first failure that is the bus's, not the message's (anything but an HTTP answer), the rest wait for the
+# next sweep, so a stalled bus costs one timeout, not one per message. Returns one line per send for the notes.
+function Send-FindingsStaleActions($Sends, [hashtable] $Sent, [datetime] $At) {
+    $lines = @()
+    $down = ''
+    foreach ($s in @($Sends)) {
+        if (-not $s) { continue }
+        if ($down) { $lines += "findings-stale: #$($s.Number) $($s.Kind) to $($s.To) not sent (the bus failed earlier in this sweep); the next sweep tries again."; continue }
+        try {
+            if ("$($s.To)" -eq '#alerts') { $null = Invoke-Bus 'POST' 'message' @{ sender = 'mailbot.lead'; channel = 'alerts'; content = $s.Content } }
+            else { $null = Invoke-Bus 'POST' 'message/direct' @{ from = 'mailbot.lead'; to = $s.To; content = $s.Content } }
+            $Sent[$s.Key] = $At.ToUniversalTime()
+            $lines += "findings-stale: #$($s.Number) $($s.Kind) sent to $($s.To)."
+        } catch {
+            $m = "$($_.Exception.Message)"
+            $why = Format-AlertText $m 120
+            if ($m -like 'bus call failed*' -or $m -like 'bus slow (call*') {
+                $Sent[$s.Key] = $At.ToUniversalTime()
+                $lines += "findings-stale: #$($s.Number) $($s.Kind) to $($s.To) may not have arrived ($why); it went out, so it is not sent again."
+            } else {
+                $lines += "findings-stale: #$($s.Number) $($s.Kind) to $($s.To) not sent ($why); the next sweep tries again."
+            }
+            if ($m -notlike 'bus answered HTTP*') { $down = $m }
+        }
+    }
+    return $lines
+}
+
+# Whether a sweep sends the FINDINGS-STALE messages (#2591): the lead's live table sweep does (DEV_SYNC_SEAT lead,
+# which start-fleet sets; not -Json, -Report, -NoAlerts, -NoBus, -Out json or a stand-in gh), so its plain
+# pr-sweep.ps1 sends, while a dev seat or a person trying pr-sweep stays read-only; -Notify sends in any other mode
+# or seat; -NoNotify and CI never.
+function Test-FindingsNotify([switch] $Notify, [switch] $NoNotify, [switch] $NoAlerts, [switch] $Report, [bool] $Json,
+    [switch] $NoBus, [bool] $FakeGh, [string] $Out = 'table', [bool] $Ci, [string] $Seat = 'lead') {
+    if ($NoNotify -or $Ci) { return $false }
+    if ($Notify) { return $true }
+    return ($Seat -match '^(mailbot\.)?lead$' -and -not $NoAlerts -and -not $Report -and -not $Json -and -not $NoBus -and -not $FakeGh -and $Out -eq 'table')
+}
+
+# The FINDINGS-STALE step of a sweep: the rows, and with $Notify the messages due, sent and recorded in the ledger
+# at $LedgerFile. Without $Notify nothing is sent and the ledger is neither read nor written. Returns @{ Rows; Lines }.
+function Invoke-FindingsStaleStep($Data, [datetime] $At, [string[]] $Held, [hashtable] $PrSeat, [bool] $Notify, [string] $LedgerFile) {
+    $items = @(Get-FindingsStaleItems $Data $At $Held)
+    $acts = Get-FindingsStaleActions $items $PrSeat @{}
+    $lines = @()
+    if ($Notify -and $items.Count -gt 0) {
+        if (-not $LedgerFile) { $lines += 'findings-stale: no ledger file (no repository), so nothing was sent.' }
+        else {
+            $sent = Read-FindingsLedger $LedgerFile
+            $acts = Get-FindingsStaleActions $items $PrSeat $sent
+            if (@($acts.Sends).Count -gt 0) {
+                $lines += @(Send-FindingsStaleActions $acts.Sends $sent $At)
+                Save-FindingsLedger $LedgerFile $sent $At
+            }
+        }
+    }
+    return @{ Rows = @(Get-FindingsStaleRows $Data $At $Held $acts.Notes); Lines = $lines }
 }
 
 # Text someone else wrote, made safe for one table cell: one line, no `|` (the summary table's separator),

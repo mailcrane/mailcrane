@@ -110,12 +110,20 @@ function Read-BusHttpResponse([IO.Stream] $Stream, [Diagnostics.Stopwatch] $Cloc
 # parsed JSON answer. It never reconnects: when the peer closed after the proof (an idle timeout, a bus restart,
 # a swapped listener) or the proof answer says HTTP/1.0 or Connection: close, the call fails with 'bus proof
 # failed (...)' before any key byte is written; a failure after the key request started is 'bus call failed (...)'.
-# For localhost it tries ::1, then 127.0.0.1, moving on only after a 'bus proof failed'. Throws, with no key in any message: 'bus host is not loopback',
-# 'bus proof failed (<reason>)', 'bus call failed (<reason>)', 'bus answered HTTP <code>', 'bus key is not a
-# token', 'no bus secret'. $TimeoutMs bounds each address attempt, $MaxBytes the keyed answer's body (the proof's is
-# capped at 64 KB).
+# For localhost it tries ::1, then 127.0.0.1, moving on only after a 'bus proof failed' or 'bus slow (proof: ...)'. Throws, with no key in any message: 'bus host is not loopback',
+# 'bus proof failed (<reason>)', 'bus call failed (<reason>)', 'bus slow (proof: timed out)' or 'bus slow (call: timed
+# out)' (the bus took the connection but gave no answer in time: busy, not down, #2591), 'bus answered HTTP <code>',
+# 'bus key is not a token', 'no bus secret'. A refused connection is 'bus proof failed (the connection was refused)',
+# never 'bus slow'. $TimeoutMs bounds each address attempt, $MaxBytes the keyed answer's body (the proof's is capped at
+# 64 KB). With -Retry, a GET that timed out or lost its connection is tried once more from the proof, on a fresh
+# connection with a fresh clock (#2591); a POST, PATCH or any other method is never retried, since its key request
+# may already have been applied, and a refusal or a failed proof is never retried. $TotalMs bounds the whole call,
+# every address and try together (default: $TimeoutMs for each address and try); an attempt gets what is left of it, at most
+# $TimeoutMs. Over two addresses the failure kept is a 'bus slow' one when either was slow, so a stalled ::1 is not
+# reported as 127.0.0.1's refusal.
 function Invoke-BusKeyed([string] $SynapseHome, [string] $HostName, [int] $Port, [string] $Key, [string] $Method,
-    [string] $Path, [AllowNull()] $Body = $null, [string] $Project = 'mailcrane', [int] $TimeoutMs = 5000, [int] $MaxBytes = 4194304) {
+    [string] $Path, [AllowNull()] $Body = $null, [string] $Project = 'mailcrane', [int] $TimeoutMs = 5000, [int] $MaxBytes = 4194304,
+    [switch] $Retry, [int] $TotalMs = 0) {
     if ($HostName -notin '127.0.0.1', 'localhost', '::1') { throw 'bus host is not loopback' }
     # A key with a CR/LF or any byte outside printable ASCII would split the header: refuse, never write it.
     if (-not $Key -or $Key -notmatch '^[\x21-\x7e]+\z') { throw 'bus key is not a token' }
@@ -129,18 +137,62 @@ function Invoke-BusKeyed([string] $SynapseHome, [string] $HostName, [int] $Port,
     # either (::1 first, as Windows resolves it). The next address is tried only after a 'bus proof failed', which
     # always means no key byte was written; once the key is written nothing is retried.
     $addrs = if ($HostName -eq '::1') { @([Net.IPAddress]::IPv6Loopback) } elseif ($HostName -eq 'localhost') { @([Net.IPAddress]::IPv6Loopback, [Net.IPAddress]::Loopback) } else { @([Net.IPAddress]::Loopback) }
+    $tries = if ($Retry -and $Method -ceq 'GET') { 2 } else { 1 }
+    $total = if ($TotalMs -gt 0) { $TotalMs } else { $TimeoutMs * $tries * $addrs.Count }
+    $overall = [Diagnostics.Stopwatch]::StartNew()
     $failure = $null
-    foreach ($addr in $addrs) {
-        $clock = [Diagnostics.Stopwatch]::StartNew()   # each address gets its own budget: a stalled ::1 must not starve 127.0.0.1
-        try { return (Invoke-BusKeyedOnce $addr $clock $secret $HostName $Port $Key $Method $Path $Body $Project $TimeoutMs $MaxBytes) }
-        catch { $failure = $_; if ("$($_.Exception.Message)" -notlike 'bus proof failed*') { throw } }
+    for ($try = 1; $try -le $tries; $try++) {
+        $failure = $null
+        foreach ($addr in $addrs) {
+            $left = [int]($total - $overall.ElapsedMilliseconds)
+            if ($left -lt 1) { break }
+            $clock = [Diagnostics.Stopwatch]::StartNew()   # each address gets its own budget: a stalled ::1 must not starve 127.0.0.1
+            try { return (Invoke-BusKeyedOnce $addr $clock $secret $HostName $Port $Key $Method $Path $Body $Project ([Math]::Min($TimeoutMs, $left)) $MaxBytes) }
+            catch {
+                $m = "$($_.Exception.Message)"
+                if ($null -eq $failure -or $m -like 'bus slow*' -or "$($failure.Exception.Message)" -notlike 'bus slow*') { $failure = $_ }
+                if ($m -like 'bus proof failed*' -or $m -like 'bus slow (proof*') { continue }
+                $failure = $_
+                break
+            }
+        }
+        if ($null -eq $failure) { throw 'bus slow (proof: timed out)' }   # the whole budget was spent before this try
+        if ($total - $overall.ElapsedMilliseconds -lt 1) { break }
+        if (-not (Test-BusRetryable "$($failure.Exception.Message)")) { break }
     }
     throw $failure
 }
 
+# Whether a failed GET is worth one more try (#2591): it timed out ('bus slow (...)') or the connection closed under
+# it. A refusal, a failed proof, an HTTP error or a bad answer is not: trying again would only fail the same way.
+function Test-BusRetryable([string] $Message) {
+    if ($Message -like 'bus slow (*') { return $true }
+    return ($Message -match '^bus (proof|call) failed \(the connection (was closed|did not stay open after the proof)\)$')
+}
+
+# The reason for a socket failure that isn't one of our own 'BUSIO:' texts, from the exception and its inner ones:
+# 'timeout' for a socket read or write that timed out, else a fixed text (never the exception's own message).
+function Get-BusSocketReason([Exception] $Exception) {
+    $e = $Exception
+    while ($e) {
+        if ($e -is [Net.Sockets.SocketException]) {
+            switch ($e.SocketErrorCode) {
+                'TimedOut' { return 'timeout' }
+                'ConnectionRefused' { return 'the connection was refused' }
+                'ConnectionReset' { return 'the connection was closed' }
+                'ConnectionAborted' { return 'the connection was closed' }
+            }
+        }
+        $e = $e.InnerException
+    }
+    return 'no answer in time, or the connection failed'
+}
+
 # One attempt of Invoke-BusKeyed on one loopback address (see there): connect, proof, then the keyed call, all on
-# the one connection. 'bus proof failed (...)' means no key byte was written; once the key request's first byte may
-# have gone out, every failure is 'bus call failed (...)'.
+# the one connection. 'bus proof failed (...)' and 'bus slow (proof: ...)' mean no key byte was written; once the key
+# request's first byte may have gone out, every failure is 'bus call failed (...)' or 'bus slow (call: ...)'. A
+# connect that doesn't finish in time is 'bus proof failed (no answer)', not 'bus slow': on loopback a listening
+# bus takes the connection at once however busy it is, so a hung connect means nothing usable is listening.
 function Invoke-BusKeyedOnce([Net.IPAddress] $addr, [Diagnostics.Stopwatch] $clock, [string] $secret, [string] $HostName, [int] $Port,
     [string] $Key, [string] $Method, [string] $Path, $Body, [string] $Project, [int] $TimeoutMs, [int] $MaxBytes) {
     $nonce = New-BusNonce
@@ -184,7 +236,8 @@ function Invoke-BusKeyedOnce([Net.IPAddress] $addr, [Diagnostics.Stopwatch] $clo
         } catch {
             $m = "$($_.Exception.Message)"
             if ($m -like 'bus *' -or $m -like 'no bus *') { throw }
-            $why = if ($m -like 'BUSIO:*') { $m.Substring(6) } else { 'no answer in time, or the connection failed' }
+            $why = if ($m -like 'BUSIO:*') { $m.Substring(6) } else { Get-BusSocketReason $_.Exception }
+            if ($why -eq 'timed out' -or $why -eq 'timeout') { throw "bus slow (${phase}: timed out)" }
             if ($phase -eq 'proof') { throw "bus proof failed ($why)" }
             throw "bus call failed ($why)"
         }
@@ -230,8 +283,11 @@ function Get-BusKey([string] $SynapseHome, [string] $Seat) {
 
 # One call to the bus: $Method GET/POST/PATCH, $Path under /api (`tasks`, `tasks/task-5`), $Body an object or $null.
 # Returns the parsed answer; throws (with no key in the message) when the bus can't be proved or answers an error.
-# Proof and call share one connection (Invoke-BusKeyed, #2169).
-function Invoke-Bus([string] $Method, [string] $Path, $Body = $null, [string] $Seat = 'mailbot.lead') {
+# Proof and call share one connection (Invoke-BusKeyed, #2169). $TimeoutMs bounds each attempt; by default 20 s for a
+# GET (a busy bus can take 10 s to answer, #2591) and 5 s for a write, which is never retried, so a stalled bus
+# holds a caller's writes no longer than before. -Retry gives a GET one more try after a timeout or a lost connection.
+function Invoke-Bus([string] $Method, [string] $Path, $Body = $null, [string] $Seat = 'mailbot.lead', [int] $TimeoutMs = 0, [switch] $Retry) {
+    if ($TimeoutMs -le 0) { $TimeoutMs = if ($Method -ceq 'GET') { 20000 } else { 5000 } }
     $synapseHome = if ($env:SYNAPSE_HOME) { $env:SYNAPSE_HOME } else { Join-Path $env:USERPROFILE '.synapse' }
     $port = 4560; $hostName = '127.0.0.1'
     try {
@@ -244,5 +300,5 @@ function Invoke-Bus([string] $Method, [string] $Path, $Body = $null, [string] $S
     $key = Get-BusKey $synapseHome $Seat
     if (-not $key) { throw 'no bus key' }
     $json = if ($null -ne $Body) { $Body | ConvertTo-Json -Depth 6 -Compress } else { $null }
-    return Invoke-BusKeyed $synapseHome $hostName $port $key $Method $Path $json 'mailcrane'
+    return Invoke-BusKeyed $synapseHome $hostName $port $key $Method $Path $json 'mailcrane' -TimeoutMs $TimeoutMs -Retry:$Retry
 }
