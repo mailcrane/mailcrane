@@ -83,7 +83,8 @@ class RuleDraftTest {
     fun aSenderShownWithAHiddenCharacterOffersNoRule() {
         // #2585: core shows "pay\u200Bpal@x" as "pay\uFFFDpal@x", which matches no stored address.
         assertFalse(RuleDraft.canMatchSender("pay\uFFFDpal@example.com"))
-        assertFalse(RuleDraft.canMatchSender(""))
+        // #2612 review: a message with no From opens the editor as before, not the hidden-characters note.
+        assertTrue(RuleDraft.canMatchSender(""))
         assertTrue(RuleDraft.canMatchSender("news@shop.example"))
         // #2583: a joiner an IDN domain allows is shown as it is, so its rule can match.
         assertTrue(RuleDraft.canMatchSender("ali@\u0645\u06cc\u200c\u062e\u0648\u0627\u0647\u0645.ir"))

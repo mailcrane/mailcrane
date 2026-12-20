@@ -211,7 +211,8 @@ pub fn hidden_in_address(c: char) -> bool {
 /// `address` with each [`hidden_in_address`] character as U+FFFD and
 /// nothing else changed, so a forged address shows visibly wrong at the
 /// spot and is never cleaned into another, valid one (#2561, #2563). The
-/// text keeps its length in chars, so a caller may cut it before or after.
+/// text keeps its length in chars, so a caller may cut the result; cut the
+/// address first and a joiner's context is lost (#2612 review).
 ///
 /// Except a ZWNJ or ZWJ in the domain where IDNA2008 allows it (#2583): the
 /// CONTEXTJ rules of RFC 5892 Appendix A.1 and A.2, after a virama or (ZWNJ
@@ -241,8 +242,10 @@ fn shows_hidden(address: &str) -> bool {
     address.contains('\u{FFFD}') || address_chars(address).contains('\u{FFFD}')
 }
 
-/// ZWNJ and ZWJ.
-fn is_joiner(c: char) -> bool {
+/// ZWNJ or ZWJ: the two hidden characters an internationalised domain may
+/// hold where IDNA2008's CONTEXTJ rules allow it (#2583).
+#[must_use]
+pub fn is_idn_joiner(c: char) -> bool {
     matches!(c, '\u{200C}' | '\u{200D}')
 }
 
@@ -257,16 +260,29 @@ fn joiners_kept(address: &str) -> Vec<usize> {
         return Vec::new();
     };
     let domain_start = at + 1;
-    let domain = address.get(domain_start..).unwrap_or_default();
-    if !domain.chars().any(is_joiner) {
+    idn_joiners_kept(address.get(domain_start..).unwrap_or_default())
+        .into_iter()
+        .map(|i| domain_start + i)
+        .collect()
+}
+
+/// The byte offsets in `domain`, in ascending order, of the joiners it may
+/// hold where they are: [`address_chars`]'s rule for an address's domain,
+/// for text that is only a domain, such as one a display name claims
+/// (#2614).
+#[must_use]
+pub fn idn_joiners_kept(domain: &str) -> Vec<usize> {
+    if !domain.chars().any(is_idn_joiner) {
         return Vec::new();
     }
-    let count = |s: &str| s.chars().filter(|&c| is_joiner(c)).count();
+    let count = |s: &str| s.chars().filter(|&c| is_idn_joiner(c)).count();
     let mut kept = Vec::new();
-    let mut start = domain_start;
+    let mut start = 0;
     for label in domain.split('.') {
         let joiners = count(label);
-        let clean = !label.chars().any(|c| hidden_in_address(c) && !is_joiner(c));
+        let clean = !label
+            .chars()
+            .any(|c| hidden_in_address(c) && !is_idn_joiner(c));
         if joiners > 0 && clean && {
             let (shown, checked) = idna::domain_to_unicode(label);
             checked.is_ok() && count(&shown) == joiners
@@ -274,7 +290,7 @@ fn joiners_kept(address: &str) -> Vec<usize> {
             kept.extend(
                 label
                     .char_indices()
-                    .filter(|&(_, c)| is_joiner(c))
+                    .filter(|&(_, c)| is_idn_joiner(c))
                     .map(|(i, _)| start + i),
             );
         }

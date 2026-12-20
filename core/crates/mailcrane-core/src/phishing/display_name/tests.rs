@@ -43,6 +43,38 @@ fn the_same_organisation_does_not_warn() {
     );
 }
 
+/// #2614: a joiner an IDN domain may hold is part of the domain on both
+/// sides, as the address shows it (#2583); anywhere else it is dropped.
+#[test]
+fn an_idn_joiner_counts_on_both_sides() {
+    let with = "\u{0645}\u{06cc}\u{200c}\u{062e}\u{0648}\u{0627}\u{0647}\u{0645}.ir";
+    let without = "\u{0645}\u{06cc}\u{062e}\u{0648}\u{0627}\u{0647}\u{0645}.ir";
+    let own = format!("ali@{with}");
+    // The sender's own address as its name: the same organisation.
+    assert_eq!(claimed(&own, &own), None);
+    assert_eq!(claimed(&format!("Ali <{own}>"), &own), None);
+    // A name claiming the domain with the joiner, sent from the one
+    // without (another registrable domain), and the reverse: both warn.
+    assert_eq!(
+        claimed(&format!("bank@{with}"), &format!("x@{without}")).as_deref(),
+        Some(format!("bank@{with}").as_str())
+    );
+    assert_eq!(
+        claimed(&format!("bank@{without}"), &own).as_deref(),
+        Some(format!("bank@{without}").as_str())
+    );
+    // Joiners that pad, or sit in a Latin label, are still dropped.
+    let padded = format!("{}ceo@example.com", "\u{200c}".repeat(10_000));
+    assert_eq!(
+        claimed(&padded, "x@example.net").as_deref(),
+        Some("ceo@example.com")
+    );
+    assert_eq!(
+        claimed("ceo@exa\u{200c}mple.com", "x@example.net").as_deref(),
+        Some("ceo@example.com")
+    );
+}
+
 #[test]
 fn fullwidth_and_zero_width_tricks_still_warn() {
     for name in [
