@@ -152,7 +152,16 @@ $runId = [guid]::NewGuid().ToString('N')
 $dispatch = @('workflow', 'run', $Workflow, '--repo', $Repo, '--ref', $Branch)
 if ($Compare) { $dispatch += @('-f', 'compare=true', '-f', "pr=$Pr") }
 $dispatch += @('-f', "run_id=$runId")
-$null = Invoke-GhOrStop $dispatch 'dispatching the workflow' 'It may still have started: look at the run list before dispatching again.'
+$d = Invoke-GhTimed $dispatch
+if ($d.TimedOut) { Stop-Script 2 "dispatching the workflow timed out after $CallTimeoutSeconds s. It may still have started: look at the run list before dispatching again." }
+if ($d.Code -ne 0) {
+    # A branch cut before #2599 has no run_id input: nothing was dispatched. No fallback to "the newest new run":
+    # that guess is what this id replaces, and QA could be given another dispatcher's run.
+    if ("$($d.Err)" -match 'Unexpected inputs' -and "$($d.Err)" -match 'run_id') {
+        Stop-Script 1 "this branch predates #2599 (its record-goldens.yml has no run_id input, so nothing was dispatched): merge origin/main into it first, then run this again."
+    }
+    Stop-Script 1 "dispatching the workflow failed (gh exit $($d.Code)): $("$($d.Err)".Trim())"
+}
 $deadline = [datetime]::UtcNow.AddSeconds($DeadlineSeconds)
 while ($true) {
     # A title without displayTitle (an old gh) is no match. The suffix needs the space before the id.

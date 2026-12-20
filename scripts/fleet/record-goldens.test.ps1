@@ -32,6 +32,8 @@ $fakeLines = @(
     '@exit /b 0',
     ':dispatch',
     '@if "%FAKE_GH_MODE%"=="hang-dispatch" ping -n 120 127.0.0.1 >nul',
+    '@if "%FAKE_GH_MODE%"=="old-branch" echo HTTP 422: Unexpected inputs provided: ["run_id"] 1>&2',
+    '@if "%FAKE_GH_MODE%"=="old-branch" exit /b 1',
     '@if "%FAKE_GH_MODE%"=="fail-dispatch" echo HTTP 422: nope 1>&2',
     '@if "%FAKE_GH_MODE%"=="fail-dispatch" exit /b 1',
     '@powershell -NoProfile -ExecutionPolicy Bypass -File "%~dp0fake-dispatch.ps1" %*',
@@ -189,6 +191,11 @@ try {
 
     $r = Invoke-Script 'fail-dispatch' @('-Branch', 'feat-x')
     Check ($r.Code -eq 1 -and $r.Err -match 'dispatching the workflow failed' -and $r.Err -match 'HTTP 422') "a failing dispatch: exit 1 with gh's error (got $($r.Code): $($r.Err))"
+
+    # A branch cut before #2599 has no run_id input: gh answers 422, the script says to merge main and dispatches nothing more.
+    $r = Invoke-Script 'old-branch' @('-Branch', 'feat-x')
+    $log = Get-Content -Raw -LiteralPath $env:FAKE_GH_LOG
+    Check ($r.Code -eq 1 -and $r.Err -match 'predates #2599' -and $r.Err -match 'merge origin/main' -and $r.Out -eq '' -and ([regex]::Matches($log, 'workflow run')).Count -eq 1) "422 on run_id: exit 1, merge main, one dispatch only, no fallback (got $($r.Code): $($r.Err); log: $log)"
 
     $r = Invoke-Script 'hang-dispatch' @('-Branch', 'feat-x', '-CallTimeoutSeconds', '1')
     Check ($r.Ended -and $r.Code -eq 2 -and $r.Err -match 'dispatching the workflow timed out after 1 s' -and $r.Err -match 'look at the run list') "a hung dispatch: exit 2 after the call timeout, with a clear message (ended $($r.Ended), $($r.Code), $($r.Secs) s: $($r.Err))"
