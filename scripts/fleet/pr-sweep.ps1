@@ -254,12 +254,14 @@ param(
 )
 $ErrorActionPreference = 'Stop'
 $gh = if ($env:PR_SWEEP_GH) { $env:PR_SWEEP_GH } else { 'gh' }
+. (Join-Path $PSScriptRoot 'gh-call.ps1')   # Enter-GhUtf8: gh's output is UTF-8 (#2603)
 
 function Invoke-Gh([string[]] $Arguments) {
     # Windows PowerShell turns a native program's stderr into errors; read only stdout and the exit code.
     $ErrorActionPreference = 'Continue'
-    $out = & $gh @Arguments 2>$null
-    if ($LASTEXITCODE -ne 0) { return $null }
+    $savedEnc = Enter-GhUtf8
+    try { $out = & $gh @Arguments 2>$null; $code = $LASTEXITCODE } finally { Exit-GhUtf8 $savedEnc }
+    if ($code -ne 0) { return $null }
     return ($out -join "`n")
 }
 
@@ -1731,7 +1733,8 @@ if ($Report) {
             # Read directly, not through Invoke-Gh: one number that resolves to nothing (a deleted or moved issue)
             # makes GraphQL answer with errors and a non-zero exit, yet the other numbers' data is still there.
             $ErrorActionPreference = 'Continue'
-            $stateRaw = (& $gh api graphql -f "query=query(`$o: String!, `$n: String!) { repository(owner: `$o, name: `$n) { $fields } }" -f "o=$owner" -f "n=$name" 2>$null) -join "`n"
+            $savedEnc = Enter-GhUtf8
+            try { $stateRaw = (& $gh api graphql -f "query=query(`$o: String!, `$n: String!) { repository(owner: `$o, name: `$n) { $fields } }" -f "o=$owner" -f "n=$name" 2>$null) -join "`n" } finally { Exit-GhUtf8 $savedEnc }
             $ErrorActionPreference = 'Stop'
             $repoNode = $null
             if ($stateRaw) { try { $repoNode = ($stateRaw | ConvertFrom-Json).data.repository } catch { $repoNode = $null } }

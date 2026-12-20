@@ -74,10 +74,11 @@ function Exit-Error([string] $Why) {
 }
 
 # gh, with its output as text; $null when it failed.
+. (Join-Path $PSScriptRoot 'gh-call.ps1')
 function Invoke-Gh([string[]] $Arguments) {
-    $out = & $gh @Arguments 2>$null
-    if ($LASTEXITCODE -ne 0) { return $null }
-    return ($out -join "`n")
+    # Through gh-call.ps1: gh's output read as UTF-8 (#2603) and GitHub's rate limit honoured (rule 128). -Once: no
+    # retry after a 5xx, as this script's single call never had one.
+    return Invoke-GhCall $gh $Arguments -Once
 }
 
 # $After: what was already set when this is the re-read, so a failed read doesn't hide it.

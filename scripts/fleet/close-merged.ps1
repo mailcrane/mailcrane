@@ -52,10 +52,11 @@ param(
 $gh = if ($env:CLOSE_MERGED_GH) { $env:CLOSE_MERGED_GH } else { 'gh' }
 $closeIssue = Join-Path $PSScriptRoot 'close-issue.ps1'
 
+. (Join-Path $PSScriptRoot 'gh-call.ps1')
 function Invoke-Gh([string[]] $Arguments) {
-    $out = & $gh @Arguments 2>$null
-    if ($LASTEXITCODE -ne 0) { return $null }
-    return ($out -join "`n")
+    # Through gh-call.ps1: gh's output read as UTF-8 (#2603) and GitHub's rate limit honoured (rule 128). -Once: no
+    # retry after a 5xx, as this script's single call never had one.
+    return Invoke-GhCall $gh $Arguments -Once
 }
 
 . (Join-Path $PSScriptRoot 'issue-refs.ps1')

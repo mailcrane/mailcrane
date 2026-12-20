@@ -76,10 +76,11 @@ $prs = @(Invoke-GhJson @('pr', 'list', '--repo', $Repo, '--label', 'fleet', '--s
 # gh lists at most 100 files per PR (#2436): for a PR with more, the full list comes from the REST API
 # (Resolve-PrFiles, queued-rules.ps1; a renamed file's old path counts). A failed read keeps the first 100 and says so.
 . (Join-Path $PSScriptRoot 'queued-rules.ps1')
+. (Join-Path $PSScriptRoot 'gh-call.ps1')
 function Invoke-Gh([string[]] $Arguments) {
-    $out = & $gh @Arguments 2>$null
-    if ($LASTEXITCODE -ne 0) { return $null }
-    return ($out -join "`n")
+    # Through gh-call.ps1: gh's output read as UTF-8 (#2603) and GitHub's rate limit honoured (rule 128). -Once: no
+    # retry after a 5xx, as this script's single call never had one.
+    return Invoke-GhCall $gh $Arguments -Once
 }
 foreach ($pr in $prs) {
     $listed = @($pr.files | ForEach-Object { "$($_.path)" } | Where-Object { $_ })
