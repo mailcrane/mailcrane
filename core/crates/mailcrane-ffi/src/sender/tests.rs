@@ -57,6 +57,19 @@ fn the_label_falls_back_to_the_address() {
     );
 }
 
+/// #2583: a joiner an IDN domain allows shows in the row as it is; one a
+/// Latin domain holds is still U+FFFD.
+#[test]
+fn a_joiner_an_idn_domain_allows_shows_in_the_row() {
+    let persian = "ali@\u{0645}\u{06cc}\u{200c}\u{062e}\u{0648}\u{0627}\u{0647}\u{0645}.ir";
+    assert_eq!(sender_label(None, Some(persian)), persian);
+    assert_eq!(shown_sender_name("Ali", persian), "Ali");
+    assert_eq!(
+        sender_label(None, Some("ali@exa\u{200c}mple.com")),
+        "ali@exa\u{FFFD}mple.com"
+    );
+}
+
 const FORGED: &str = "ceo@compa\u{1b}ny.example.com";
 const FORGED_SHOWN: &str = "ceo@compa\u{FFFD}ny.example.com";
 

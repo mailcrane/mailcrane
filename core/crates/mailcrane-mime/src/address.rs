@@ -224,7 +224,9 @@ pub fn address_chars(address: &str) -> String {
     address
         .char_indices()
         .map(|(i, c)| {
-            if hidden_in_address(c) && !kept.contains(&i) {
+            // `kept` is in ascending order: a search, so a domain of many
+            // joiners costs no more than a scan per character (self-review).
+            if hidden_in_address(c) && kept.binary_search(&i).is_err() {
                 '\u{FFFD}'
             } else {
                 c
@@ -244,11 +246,12 @@ fn is_joiner(c: char) -> bool {
     matches!(c, '\u{200C}' | '\u{200D}')
 }
 
-/// The byte offsets in `address` of the joiners its domain (after the last
-/// `@`) may hold where they are (#2583). A label's joiners are kept only
-/// when UTS #46 processing, which applies CONTEXTJ (`CheckJoiners`), keeps
-/// every one of them and the label has no other hidden character: one
-/// refused joiner shows them all, never the reverse.
+/// The byte offsets in `address`, in ascending order, of the joiners its
+/// domain (after the last `@`) may hold where they are (#2583). A label's
+/// joiners are kept only when UTS #46 processing, which applies CONTEXTJ
+/// (`CheckJoiners`), finds no error in the label and keeps every one of
+/// them, and the label has no other hidden character: one refused joiner
+/// shows them all, never the reverse.
 fn joiners_kept(address: &str) -> Vec<usize> {
     let Some(at) = address.rfind('@') else {
         return Vec::new();
@@ -264,7 +267,10 @@ fn joiners_kept(address: &str) -> Vec<usize> {
     for label in domain.split('.') {
         let joiners = count(label);
         let clean = !label.chars().any(|c| hidden_in_address(c) && !is_joiner(c));
-        if joiners > 0 && clean && count(&idna::domain_to_unicode(label).0) == joiners {
+        if joiners > 0 && clean && {
+            let (shown, checked) = idna::domain_to_unicode(label);
+            checked.is_ok() && count(&shown) == joiners
+        } {
             kept.extend(
                 label
                     .char_indices()
@@ -665,6 +671,15 @@ mod tests {
             address_chars("ali@\u{06cc}\u{200c}\u{062e}\u{200b}.ir"),
             "ali@\u{06cc}\u{FFFD}\u{062e}\u{FFFD}.ir"
         );
+        // A label IDNA refuses for another reason (it starts with a
+        // combining mark, UTS #46 4.1 criterion 6) shows its joiners too.
+        assert_eq!(
+            address_chars("ali@\u{0301}\u{06cc}\u{200c}\u{062e}.ir"),
+            "ali@\u{0301}\u{06cc}\u{FFFD}\u{062e}.ir"
+        );
+        // Many allowed joiners in one domain.
+        let long = format!("a@{}.ir", "\u{06cc}\u{200c}\u{062e}".repeat(20));
+        assert_eq!(address_chars(&long), long);
         // Typed, it isn't a hidden character: only an address this app
         // can't send to yet.
         assert_eq!(check_addr_spec(persian), Err(AddressProblem::NonAscii));
