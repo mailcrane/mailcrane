@@ -15,6 +15,7 @@ import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performClick
 import androidx.compose.ui.test.performSemanticsAction
 import androidx.compose.ui.text.TextLayoutResult
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.test.core.app.ApplicationProvider
 import app.mailcrane.R
 import app.mailcrane.core.MessageAddress
@@ -26,7 +27,6 @@ import app.mailcrane.ui.text.ltrIsolate
 import app.mailcrane.ui.theme.MailcraneTheme
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
-import org.junit.Assert.assertTrue
 import org.junit.Rule
 import org.junit.Test
 import org.junit.runner.RunWith
@@ -134,6 +134,10 @@ class ReadReceiptBannerTest {
             .assertContentDescriptionEquals(to)
             .performSemanticsAction(SemanticsActions.GetTextLayoutResult) { it(lines) }
         assertEquals(1, lines.single().lineCount)
+        // Robolectric's default graphics don't measure text, so a long address never lays out wider than the
+        // card here: check the limits the layout was given, not where it wrapped.
+        assertEquals(1, lines.single().layoutInput.maxLines)
+        assertEquals(TextOverflow.MiddleEllipsis, lines.single().layoutInput.overflow)
 
         // A tap shows all of it (#2572 self-review): the part that was cut is in view.
         compose.onNodeWithTag(RECEIPT_TO).performClick()
@@ -142,7 +146,8 @@ class ReadReceiptBannerTest {
         compose
             .onNodeWithTag(RECEIPT_TO)
             .performSemanticsAction(SemanticsActions.GetTextLayoutResult) { it(lines) }
-        assertTrue(lines.single().lineCount > 1)
+        assertEquals(Int.MAX_VALUE, lines.single().layoutInput.maxLines)
+        assertEquals(TextOverflow.Clip, lines.single().layoutInput.overflow)
         assertFalse(lines.single().hasVisualOverflow)
     }
 
