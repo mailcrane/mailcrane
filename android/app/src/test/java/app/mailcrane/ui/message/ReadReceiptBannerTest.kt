@@ -26,6 +26,8 @@ import app.mailcrane.core.ReceiptRequest
 import app.mailcrane.ui.text.ltrIsolate
 import app.mailcrane.ui.theme.MailcraneTheme
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertNull
+import org.junit.Assert.assertTrue
 import org.junit.Rule
 import org.junit.Test
 import org.junit.runner.RunWith
@@ -134,21 +136,37 @@ class ReadReceiptBannerTest {
             .assertContentDescriptionEquals(to)
             .performSemanticsAction(SemanticsActions.GetTextLayoutResult) { it(lines) }
         assertEquals(1, lines.single().lineCount)
-        // Robolectric's default graphics don't measure text, so a long address never lays out wider than the
-        // card here: check the limits the layout was given, not where it wrapped.
-        assertEquals(1, lines.single().layoutInput.maxLines)
-        assertEquals(TextOverflow.MiddleEllipsis, lines.single().layoutInput.overflow)
-
-        // A tap shows all of it (#2572 self-review): the part that was cut is in view.
-        compose.onNodeWithTag(RECEIPT_TO).performClick()
-        compose.waitForIdle()
-        lines.clear()
-        compose
-            .onNodeWithTag(RECEIPT_TO)
-            .performSemanticsAction(SemanticsActions.GetTextLayoutResult) { it(lines) }
-        assertEquals(Int.MAX_VALUE, lines.single().layoutInput.maxLines)
-        // Whether it then fits is a measurement, which these graphics don't make (see above).
+        // Robolectric's default graphics don't measure text, so a long address always fits here and is shown
+        // whole; where it's cut is [cutLocalPart]'s, tested below with a width it's given.
         assertEquals(TextOverflow.Clip, lines.single().layoutInput.overflow)
+        compose.onNodeWithTag(RECEIPT_TO).assertTextEquals(to)
+    }
+
+    /** #2572 review: only the middle of the local part is ever cut; the domain a receipt goes to stays whole. */
+    @Test
+    fun aCutAddressKeepsItsWholeDomain() {
+        val long = "read-receipts-for-the-planning-group@departments.example.org"
+        val domain = "@departments.example.org"
+        for (room in listOf(40, 30, domain.length + 3, domain.length + 1)) {
+            val cut = cutLocalPart(long) { it.length <= room }!!
+            assertTrue(cut, cut.endsWith(domain))
+            if (room > domain.length + 1) assertTrue(cut, cut.startsWith("r"))
+            assertTrue(cut, "…" in cut)
+            assertTrue(cut, cut.length <= room)
+            // As much of the address as fits: one character more doesn't.
+            assertTrue(cut, cut.length >= room - 1)
+        }
+        assertEquals(long, cutLocalPart(long) { true })
+        // Not even "…@domain" fits: null, and the card wraps the whole address rather than cut its domain.
+        assertNull(cutLocalPart(long) { it.length <= domain.length })
+        assertNull(cutLocalPart("no-at-sign-at-all") { it.length < 10 })
+        // A surrogate pair is kept or cut whole, never split.
+        val emoji = "\uD83D\uDCE7".repeat(20) + "@example.org"
+        for (room in 14..40) {
+            val cut = cutLocalPart(emoji) { it.length <= room } ?: continue
+            assertTrue(cut, cut.endsWith("@example.org"))
+            assertTrue(cut, cut.codePoints().noneMatch { Character.isSurrogate(it.toChar()) })
+        }
     }
 
     @Test
