@@ -71,8 +71,13 @@ function Test-HeavyPart([string]$Part) {
 # Every heavy.ps1 / heavy.sh a part names (#2611), as typed (quotes, brackets, `&`, `,` and `;` trimmed, `\` as
 # `/`), wherever it stands: not only the first word or the script after an interpreter, since dot-sourcing
 # (`. x/heavy.ps1`), `source`, `iex '...'`, `Start-Process ... -ArgumentList` and the like run it too (#2628 review).
-# A part that starts with git or gh is free text (a commit message, a PR body) and names none.
-function Get-HeavyScripts([string]$Part) {
+# A part that starts with git or gh is free text (a commit message, a PR body) and names none. A reader (cat, grep,
+# Get-Content and the like) names none either when it is the whole command ($Alone) and redirects nothing, so a
+# review of a PR that changes heavy.ps1 can still read it; piped or chained (`cat heavy.sh | sh`), or written to a
+# file with `>`, it counts like any other word.
+$script:HeavyReaders = @('cat', 'head', 'tail', 'less', 'more', 'wc', 'grep', 'rg', 'diff', 'ls', 'file', 'stat',
+    'Get-Content', 'gc', 'type', 'Select-String', 'sls', 'Get-Item', 'Get-ChildItem', 'Test-Path', 'Get-FileHash')
+function Get-HeavyScripts([string]$Part, [bool]$Alone = $false) {
     $words = @($Part.Trim() -split '\s+' | Where-Object { $_ })
     $i = 0
     while ($i -lt $words.Count) {
@@ -83,6 +88,7 @@ function Get-HeavyScripts([string]$Part) {
     }
     if ($i -ge $words.Count) { return , @() }
     if ($words[$i].Trim("'", '"') -match '(^|[\\/])(git|gh)(\.exe)?$') { return , @() }
+    if ($Alone -and $words[$i] -in $script:HeavyReaders -and -not $Part.Contains('>')) { return , @() }
     $found = @()
     for ($j = $i; $j -lt $words.Count; $j++) {
         foreach ($piece in ($words[$j] -split '[,;]')) {
@@ -98,11 +104,11 @@ function Get-HeavyScripts([string]$Part) {
 # $env:MAILCRANE_FLEET_TRUSTED, typed in full. Without a usable folder (empty) there is no trusted path to name, so
 # the relative form stays accepted rather than leaving the seat with no way to run a heavy job. Dev seats may test
 # their own copy of the script.
-function Test-UntrustedHeavyScript([string]$Part, [string]$Seat, [string]$Trusted) {
+function Test-UntrustedHeavyScript([string]$Part, [string]$Seat, [string]$Trusted, [bool]$Alone = $false) {
     if ($Seat -notin @('review', 'qa', 'mailbot.review', 'mailbot.qa')) { return $false }
     if (-not $Trusted) { return $false }
     $dir = ($Trusted -replace '\\', '/').TrimEnd('/')
-    foreach ($script in (Get-HeavyScripts $Part)) {
+    foreach ($script in (Get-HeavyScripts $Part $Alone)) {
         if (-not ($script -ceq "$dir/heavy.ps1" -or $script -ceq "$dir/heavy.sh")) { return $true }
     }
     return $false
@@ -129,8 +135,10 @@ try {
 }
 $text = $call.tool_input.command
 if (-not $text) { exit 0 }
-foreach ($part in (Get-CommandParts $text)) {
-    if (Test-UntrustedHeavyScript $part $env:DEV_SYNC_SEAT $env:MAILCRANE_FLEET_TRUSTED) {
+$parts = @(Get-CommandParts $text)
+$alone = @($parts | Where-Object { $_.Trim() }).Count -eq 1
+foreach ($part in $parts) {
+    if (Test-UntrustedHeavyScript $part $env:DEV_SYNC_SEAT $env:MAILCRANE_FLEET_TRUSTED $alone) {
         [Console]::Error.WriteLine(
             'Refused (#2611): this seat has a pull request branch checked out, and a relative heavy.ps1 would be the ' +
             "branch's own copy. Run the trusted copy, typed out in full: $($env:MAILCRANE_FLEET_TRUSTED)/heavy.ps1 <command...>   " +

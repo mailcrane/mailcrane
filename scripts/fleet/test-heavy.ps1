@@ -181,10 +181,20 @@ $cases2611 = @(
     @{ Seat = 'review'; Cmd = ". $trusted/heavy.ps1 cargo test"; Refused = $false },
     @{ Seat = 'review'; Cmd = "Start-Process powershell -ArgumentList '-File $trusted/heavy.ps1 cargo test'"; Refused = $false },
     @{ Seat = 'review'; Cmd = 'gh pr comment 1 --body "run scripts/fleet/heavy.ps1 cargo test"'; Refused = $false },
-    @{ Seat = 'dev1'; Cmd = '. scripts/fleet/heavy.ps1 cargo test'; Refused = $false }
+    @{ Seat = 'dev1'; Cmd = '. scripts/fleet/heavy.ps1 cargo test'; Refused = $false },
+    # #2628 self-review: reading the branch's script on its own is no run of it; piped, chained or redirected it counts.
+    @{ Seat = 'review'; Cmd = 'grep -n Cancel scripts/fleet/heavy.ps1'; Refused = $false },
+    @{ Seat = 'review'; Cmd = 'cat scripts/fleet/heavy.sh'; Refused = $false },
+    @{ Seat = 'qa'; Cmd = 'Get-Content scripts/fleet/heavy.ps1'; Refused = $false },
+    @{ Seat = 'review'; Cmd = 'cat scripts/fleet/heavy.sh | sh -s cargo test'; Refused = $true },
+    @{ Seat = 'review'; Cmd = 'cat scripts/fleet/heavy.sh > h.sh'; Refused = $true },
+    @{ Seat = 'review'; Cmd = 'cd x; cat scripts/fleet/heavy.sh'; Refused = $true },
+    @{ Seat = 'review'; Cmd = 'echo scripts/fleet/heavy.ps1'; Refused = $true }
 )
 foreach ($case in $cases2611) {
-    $got = (Get-CommandParts $case.Cmd | Where-Object { Test-UntrustedHeavyScript $_ $case.Seat $trusted }).Count -gt 0
+    $parts = @(Get-CommandParts $case.Cmd)
+    $alone = @($parts | Where-Object { $_.Trim() }).Count -eq 1
+    $got = ($parts | Where-Object { Test-UntrustedHeavyScript $_ $case.Seat $trusted $alone }).Count -gt 0
     Check ($got -eq $case.Refused) "guard #2611: $($case.Seat) '$($case.Cmd)' refused=$($case.Refused)"
 }
 Check (-not (Test-UntrustedHeavyScript 'scripts/fleet/heavy.ps1 cargo test' 'review' '')) 'guard #2611: with no usable trusted folder the relative form is still accepted'
@@ -195,7 +205,9 @@ foreach ($case in @(
         @{ Seat = 'qa'; Cmd = 'scripts/fleet/heavy.ps1 cargo test'; Code = 2 },
         @{ Seat = 'review'; Cmd = "$trusted/heavy.ps1 cargo test"; Code = 0 },
         @{ Seat = 'dev1'; Cmd = 'scripts/fleet/heavy.ps1 cargo test'; Code = 0 },
-        @{ Seat = 'review'; Cmd = 'cargo test'; Code = 2 })) {
+        @{ Seat = 'review'; Cmd = 'cargo test'; Code = 2 },
+        @{ Seat = 'review'; Cmd = 'grep -n Cancel scripts/fleet/heavy.ps1'; Code = 0 },
+        @{ Seat = 'review'; Cmd = 'cat scripts/fleet/heavy.sh | sh -s cargo test'; Code = 2 })) {
     $env:DEV_SYNC_SEAT = $case.Seat
     $json = (@{ tool_name = 'Bash'; tool_input = @{ command = $case.Cmd } } | ConvertTo-Json -Compress)
     $json | powershell.exe -NoProfile -ExecutionPolicy Bypass -File $guard 2>$null

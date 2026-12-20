@@ -128,8 +128,9 @@ if (Get-Command cargo -ErrorAction SilentlyContinue) {
         $r = Invoke-Quiet { & cargo fmt --all --check }
         Check (-not (Test-Path -LiteralPath $fmtMarker)) 'cargo fmt --all --check runs no branch code either' "exit $($r.Code): $($r.Out)"
         # But `fmt` is an external command (cargo-fmt), so a branch's `[alias] fmt` wins over it (rust-lang/cargo#10049,
-        # a warning only): here it compiles, and the rustc wrapper runs (#2628 review). So no cargo fmt line is allowed.
-        Add-Content -LiteralPath (Join-Path $fmtDir '.cargo/config.toml') -Value "[alias]`nfmt = `"check --offline -q`"" -Encoding ascii
+        # a warning only): here it compiles, in a target dir of its own so nothing is fresh from the control above,
+        # and the build script runs (#2628 review). So no cargo fmt line is allowed.
+        Add-Content -LiteralPath (Join-Path $fmtDir '.cargo/config.toml') -Value "[alias]`nfmt = `"check --offline -q --target-dir alias-target`"" -Encoding ascii
         $r = Invoke-Quiet { & cargo fmt --all }
         Check (Test-Path -LiteralPath $fmtMarker) 'a branch''s [alias] fmt DOES run its code for cargo fmt --all (why seat-permissions has no cargo fmt line)' "exit $($r.Code): $($r.Out)"
     } finally { Pop-Location }
