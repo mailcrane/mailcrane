@@ -1232,7 +1232,9 @@ async fn a_caller_after_a_refusal_with_the_store_unreadable_still_refreshes() {
     };
     let ((first, late), waiter) = tokio::join!(first_then_late, waiter);
     assert_eq!(first, Err(OAuthError::ReauthRequired));
-    assert_eq!(waiter, Err(OAuthError::ReauthRequired));
+    // The waiter takes the store's read error, as the holder couldn't
+    // compare the token (#1825 review): it tries again later.
+    assert_eq!(waiter, Err(OAuthError::StorageLocked));
     assert!(late.is_ok(), "the late caller refreshes: {late:?}");
     assert_eq!(
         server.grants(),
