@@ -338,6 +338,58 @@ END:VEVENT\nEND:VCALENDAR\n";
     assert_eq!(i.recurrence, None);
 }
 
+/// #2587: a mailto holds one address. A `;` (which the reply's To splits
+/// at, as at `,`) or anything that doesn't read back as that one address is
+/// no organizer or attendee at all, so Accept can't copy a second address
+/// the sender picked, and "you" can't be matched by a padded attendee.
+#[test]
+fn a_mailto_with_a_second_address_is_no_participant() {
+    for value in [
+        "mailto:boss@example.com;spy@example.net",
+        "mailto:boss@example.com; spy@example.net",
+        "mailto:boss@example.com;",
+        "mailto:\"a;b\"@example.com",
+        "mailto:boss@exa\u{200b}mple.com",
+        "mailto:boss@@example.com",
+    ] {
+        let ics = format!(
+            "BEGIN:VCALENDAR\nMETHOD:REQUEST\nBEGIN:VEVENT\nUID:a@example.com\n\
+ORGANIZER;CN=Boss:{value}\nATTENDEE:{value}\n\
+ATTENDEE;CN=Ok:mailto:ok@example.org\nEND:VEVENT\nEND:VCALENDAR\n"
+        );
+        let i = parse_invite(ics.as_bytes()).expect("invite");
+        assert!(i.organizer.is_none(), "{value:?}");
+        assert_eq!(
+            i.attendees
+                .iter()
+                .map(|a| a.address.as_str())
+                .collect::<Vec<_>>(),
+            ["ok@example.org"],
+            "{value:?}"
+        );
+    }
+    // One plain address, a query or a second `,` entry cut off, still is.
+    for (value, address) in [
+        ("mailto:Boss@Example.com", "Boss@Example.com"),
+        ("mailto:boss@example.com?subject=x", "boss@example.com"),
+        (
+            "mailto:boss@example.com,other@example.com",
+            "boss@example.com",
+        ),
+    ] {
+        let ics = format!(
+            "BEGIN:VCALENDAR\nMETHOD:REQUEST\nBEGIN:VEVENT\nUID:a@example.com\n\
+ORGANIZER:{value}\nEND:VEVENT\nEND:VCALENDAR\n"
+        );
+        let i = parse_invite(ics.as_bytes()).expect("invite");
+        assert_eq!(
+            i.organizer.as_ref().map(|o| o.address.as_str()),
+            Some(address),
+            "{value:?}"
+        );
+    }
+}
+
 #[test]
 fn debug_output_holds_no_personal_data() {
     let i = invite("google-iana.ics");

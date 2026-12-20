@@ -405,7 +405,13 @@ pub(crate) fn mailto_address(value: &str) -> Option<String> {
             .is_some_and(|(l, d)| !l.is_empty() && !d.is_empty())
         && !addr
             .chars()
-            .any(|c| c.is_whitespace() || c.is_control() || c == '<' || c == '>');
+            .any(|c| c.is_whitespace() || c.is_control() || matches!(c, '<' | '>' | ';'))
+        // The reply's To reads this as an address list, which splits at ';'
+        // as well as ','; so it must read back as this one address, never
+        // two (#2587; RFC 6068 §2: a mailto's `to` is addr-specs only).
+        && crate::address::parse_address_list(addr).is_ok_and(|list| {
+            matches!(list.as_slice(), [one] if one.name.is_none() && one.email == addr)
+        });
     ok.then(|| addr.to_owned())
 }
 
