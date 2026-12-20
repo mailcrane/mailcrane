@@ -97,11 +97,16 @@ function Invoke-GhCall([string] $Gh, [string[]] $Arguments, [switch] $Write, [sw
         # Every write attempt, a retry included, is paced and counted (rule 128).
         if ($Write) { Wait-GhWrite }
         $errFile = [IO.Path]::GetTempFileName()
+        # gh writes UTF-8; Windows PowerShell 5.1 decodes a native program's output with the console's code page
+        # (OEM, e.g. 437), which turned a PR body's section sign, arrow and emoji into mojibake (#2600).
+        $savedEnc = $null
+        try { $savedEnc = [Console]::OutputEncoding; [Console]::OutputEncoding = New-Object Text.UTF8Encoding $false } catch { $savedEnc = $null }
         try {
             $out = & $Gh @Arguments 2>$errFile
             $code = $LASTEXITCODE
             $errText = [IO.File]::ReadAllText($errFile)
         } finally {
+            if ($null -ne $savedEnc) { try { [Console]::OutputEncoding = $savedEnc } catch { } }
             Remove-Item -LiteralPath $errFile -Force -ErrorAction SilentlyContinue
         }
         if ($code -eq 0) { return ($out -join "`n") }
