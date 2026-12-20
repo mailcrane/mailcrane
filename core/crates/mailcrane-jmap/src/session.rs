@@ -41,14 +41,19 @@ pub struct Session {
 /// a JMAP session resource (RFC 8620 §2) takes neither.
 pub fn session_url(input: &str) -> Result<url::Url, JmapError> {
     let url = any_session_url(input)?;
-    if !url.username().is_empty()
-        || url.password().is_some()
-        || url.query().is_some()
-        || url.fragment().is_some()
-    {
+    if url_has_userinfo(&url) || url.query().is_some() || url.fragment().is_some() {
         return Err(JmapError::InvalidUrl);
     }
     Ok(url)
+}
+
+/// Whether `url` carries a user name or a password, an empty one included
+/// (`https://:p@host/`). The one rule for every JMAP URL (#2560, #2567): the
+/// entered session URL, each redirect hop, the session's `apiUrl` and
+/// templates, and autoconfig's fetches. Userinfo in any of them would be
+/// stored in plain text, or sent as Basic auth next to the account's own.
+pub fn url_has_userinfo(url: &url::Url) -> bool {
+    !url.username().is_empty() || url.password().is_some()
 }
 
 /// The URL [`discover`] fetches for a stored session URL: as
@@ -109,7 +114,10 @@ pub async fn discover(
 /// the credentials for `entered` may go to (its host, a subdomain, or a
 /// sibling under a suffix we positively know), since every method call
 /// carries the credentials there (#1172). The download and upload templates
-/// are checked when used. A session whose tree could pass
+/// are checked when used. None of `apiUrl`, `downloadUrl`, `uploadUrl` or
+/// `eventSourceUrl` may carry a user name or password (#2567): a template
+/// that resolves to one is refused here, before it is stored; one that
+/// doesn't resolve as written is left to its check when used. A session whose tree could pass
 /// [`crate::request::MAX_TREE_BYTES`] is [`JmapError::TooLarge`], refused
 /// before it is parsed (#1519 review).
 pub fn parse_session(
@@ -126,8 +134,18 @@ pub fn parse_session(
     let text = |key: &str| v.get(key).and_then(Value::as_str).map(str::to_owned);
     let api = text("apiUrl").ok_or(JmapError::Malformed)?;
     let api_url = base.join(&api).map_err(|_| JmapError::InvalidUrl)?;
-    if api_url.scheme() != "https" || !sends_credentials(entered, &api_url) {
+    if api_url.scheme() != "https"
+        || url_has_userinfo(&api_url)
+        || !sends_credentials(entered, &api_url)
+    {
         return Err(JmapError::InvalidUrl);
+    }
+    for key in ["downloadUrl", "uploadUrl", "eventSourceUrl"] {
+        let given = text(key);
+        let joined = given.as_deref().and_then(|g| api_url.join(g).ok());
+        if joined.as_ref().is_some_and(url_has_userinfo) {
+            return Err(JmapError::InvalidUrl);
+        }
     }
     let mail_account_id = v
         .get("primaryAccounts")
@@ -334,6 +352,43 @@ mod tests {
             parse_session(b"not json", &base, &base),
             Err(JmapError::Malformed)
         );
+    }
+
+    /// #2567: a session whose `apiUrl`, download, upload or event-source
+    /// URL carries a user name or password is refused, absolute or relative;
+    /// the same session with clean URLs parses.
+    #[test]
+    fn a_session_url_with_userinfo_is_refused() {
+        let base = url::Url::parse("https://mail.example.org/.well-known/jmap").expect("url");
+        let body = |key: &str, value: &str| {
+            let mut v: Value = serde_json::from_str(
+                r#"{"capabilities":{"urn:ietf:params:jmap:core":{},"urn:ietf:params:jmap:mail":{}},
+                "apiUrl":"/jmap/api/","downloadUrl":"/d/{accountId}/{blobId}/{name}?accept={type}",
+                "uploadUrl":"/u/{accountId}/","eventSourceUrl":"/es?types={types}",
+                "primaryAccounts":{"urn:ietf:params:jmap:mail":"A1"}}"#,
+            )
+            .expect("json");
+            v[key] = Value::String(value.to_owned());
+            serde_json::to_vec(&v).expect("bytes")
+        };
+        assert!(parse_session(&body("apiUrl", "/jmap/api/"), &base, &base).is_ok());
+        for key in ["apiUrl", "downloadUrl", "uploadUrl", "eventSourceUrl"] {
+            for bad in [
+                "https://u:p@mail.example.org/x/{accountId}",
+                "https://u@mail.example.org/x/",
+                "https://:p@mail.example.org/x/",
+                "https://%75:%70@mail.example.org/x/",
+                "//u:p@mail.example.org/x/",
+            ] {
+                assert_eq!(
+                    parse_session(&body(key, bad), &base, &base).map(|_| ()),
+                    Err(JmapError::InvalidUrl),
+                    "{key}: {bad}"
+                );
+            }
+        }
+        // An @ in the path is not userinfo.
+        assert!(parse_session(&body("downloadUrl", "/d/@me/{blobId}"), &base, &base).is_ok());
     }
 
     /// #1191: on a shared hosting suffix another tenant's `apiUrl` is

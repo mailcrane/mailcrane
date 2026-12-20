@@ -266,6 +266,48 @@ async fn a_redirect_to_another_port_never_gets_the_credentials() {
     );
 }
 
+/// #2567: a redirect whose `Location` carries a user name and password is
+/// refused before it is followed, so no later URL (a relative `apiUrl` or
+/// template resolved against that hop) can keep the userinfo.
+#[tokio::test]
+async fn a_redirect_with_a_user_name_or_password_is_refused() {
+    let other = FakeJmap::builder()
+        .user("alice@example.org", "app-password")
+        .start()
+        .await
+        .expect("other server");
+    let server = FakeJmap::builder()
+        .user("alice@example.org", "app-password")
+        .redirect_session_to_url(&format!(
+            "https://x:y@localhost:{}/jmap/session",
+            other.addr().port()
+        ))
+        .start()
+        .await
+        .expect("server");
+    let cfg = ClientConfig {
+        timeout: HANG_GUARD,
+        extra_roots: vec![
+            server.root_cert_der().to_vec(),
+            other.root_cert_der().to_vec(),
+        ],
+    };
+    let err = discover(&server.base_url(), &alice(), &cfg)
+        .await
+        .expect_err("userinfo in the redirect");
+    assert_eq!(err, JmapError::InvalidUrl);
+    let entered = server.requests().await;
+    assert!(
+        entered.iter().all(|r| r.path == "/.well-known/jmap"),
+        "{entered:?}"
+    );
+    let elsewhere = other.requests().await;
+    assert!(
+        elsewhere.is_empty(),
+        "the redirect was followed: {elsewhere:?}"
+    );
+}
+
 /// #1189: an absolute redirect to the entered host and port keeps the
 /// credentials on every hop, as before.
 #[tokio::test]

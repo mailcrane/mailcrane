@@ -110,8 +110,7 @@ async fn probe_chain<F: HttpFetcher>(start: &url::Url, http: &F) -> bool {
                     return false;
                 };
                 let allowed = next.scheme() == "https"
-                    && next.username().is_empty()
-                    && next.password().is_none()
+                    && !mailcrane_jmap::url_has_userinfo(&next)
                     && matches!(next.host(), Some(url::Host::Domain(h)) if same_site(origin, h));
                 if !allowed {
                     return false;

@@ -116,6 +116,9 @@ pub enum DiscoveryError {
 pub enum FetchError {
     #[error("only https is allowed")]
     NotHttps,
+    /// A redirect to a URL with a user name or password (#2567).
+    #[error("invalid URL")]
+    InvalidUrl,
     #[error("not found")]
     NotFound,
     #[error("network error")]
