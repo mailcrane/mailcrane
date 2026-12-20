@@ -581,11 +581,49 @@ RDATE;VALUE=PERIOD:19990101T000000/PT1H\r\nEND:STANDARD\r\n"
     // An offset that isn't one (hours past 23, minutes past 59, `-0000`,
     // the wrong length) still keeps the whole zone out.
     for bad in [
-        "+2400", "+0160", "-0000", "-000000", "+01000", "0100", "+01a0",
+        "+2400", "+1801", "-180001", "+0160", "-0000", "-000000", "+01000", "0100", "+01a0",
     ] {
         let reply = reply_for(&format!(
             "BEGIN:VTIMEZONE\r\nTZID:Z\r\nBEGIN:STANDARD\r\nDTSTART:16010101T000000\r\n\
 TZOFFSETFROM:+0100\r\nTZOFFSETTO:{bad}\r\nEND:STANDARD\r\nEND:VTIMEZONE\r\n"
+        ));
+        assert_eq!(zone_of(&reply), None, "{bad}");
+    }
+
+    // ±18:00 is the widest offset copied.
+    let reply = reply_for(
+        "BEGIN:VTIMEZONE\r\nTZID:Z\r\nBEGIN:STANDARD\r\nDTSTART:16010101T000000\r\n\
+TZOFFSETFROM:+1800\r\nTZOFFSETTO:-180000\r\nEND:STANDARD\r\nEND:VTIMEZONE\r\n",
+    );
+    assert!(zone_of(&reply).is_some(), "{reply}");
+
+    // A VALUE goes out only on an RDATE, and only when every value has its
+    // form; one that doesn't keeps the whole zone out.
+    let reply = reply_for(
+        "BEGIN:VTIMEZONE\r\nTZID:Z\r\nBEGIN:STANDARD\r\n\
+DTSTART;VALUE=period:16010101T000000\r\nTZOFFSETFROM;VALUE=date:+0100\r\n\
+TZOFFSETTO:+0100\r\nRRULE;VALUE=period:FREQ=YEARLY\r\n\
+RDATE;VALUE=Date:19990101,20000101\r\nEND:STANDARD\r\nEND:VTIMEZONE\r\n",
+    );
+    assert_eq!(
+        zone_of(&reply).as_deref(),
+        Some(
+            "TZID:Z\r\nBEGIN:STANDARD\r\nDTSTART:16010101T000000\r\nTZOFFSETFROM:+0100\r\n\
+TZOFFSETTO:+0100\r\nRRULE:FREQ=YEARLY\r\nRDATE;VALUE=DATE:19990101,20000101\r\n\
+END:STANDARD\r\n"
+        ),
+        "{reply}"
+    );
+    for bad in [
+        "RDATE;VALUE=DATE:19990101T000000",
+        "RDATE;VALUE=PERIOD:19990101T000000",
+        "RDATE:19990101",
+        "RDATE;VALUE=TEXT:19990101T000000",
+        "RDATE;VALUE=PERIOD:19990101T000000/PT1H,19990101",
+    ] {
+        let reply = reply_for(&format!(
+            "BEGIN:VTIMEZONE\r\nTZID:Z\r\nBEGIN:STANDARD\r\nDTSTART:16010101T000000\r\n\
+TZOFFSETFROM:+0100\r\nTZOFFSETTO:+0100\r\n{bad}\r\nEND:STANDARD\r\nEND:VTIMEZONE\r\n"
         ));
         assert_eq!(zone_of(&reply), None, "{bad}");
     }

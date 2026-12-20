@@ -259,14 +259,8 @@ impl Component {
         if tzid.is_empty() || tzid.chars().any(|c| c == '"' || c.is_control()) {
             return None;
         }
-        let line = |p: &Property| {
-            // Value types are case-insensitive (§3.2): `period` is PERIOD,
-            // written in the RFC's case.
-            let value = p.param("VALUE").and_then(|v| {
-                ["DATE-TIME", "DATE", "PERIOD"]
-                    .into_iter()
-                    .find(|t| v.trim().eq_ignore_ascii_case(t))
-            });
+        // Only an RDATE carries a VALUE (§3.8.5.2), from `rdate_value`.
+        let line = |p: &Property, value: Option<&str>| {
             Property {
                 name: p.name.clone(),
                 params: value
@@ -281,7 +275,7 @@ impl Component {
             .prop("LAST-MODIFIED")
             .filter(|p| is_utc_stamp(&p.value))
         {
-            out.push(line(modified));
+            out.push(line(modified, None));
         }
         let mut observances = 0;
         for c in &self.children {
@@ -293,17 +287,17 @@ impl Component {
             let from = c.prop("TZOFFSETFROM").filter(|p| is_offset(&p.value))?;
             let to = c.prop("TZOFFSETTO").filter(|p| is_offset(&p.value))?;
             out.push(format!("BEGIN:{}", c.name));
-            out.extend([line(start), line(from), line(to)]);
+            out.extend([line(start, None), line(from, None), line(to, None)]);
             for p in &c.props {
-                let extra = match p.name.as_str() {
-                    "RRULE" => "=;,+-",
-                    "RDATE" => ",/+-",
+                let (extra, value) = match p.name.as_str() {
+                    "RRULE" => ("=;,+-", None),
+                    "RDATE" => (",/+-", rdate_value(p)?),
                     _ => continue,
                 };
                 if !is_rule_text(&p.value.to_ascii_uppercase(), extra) {
                     return None;
                 }
-                out.push(line(p));
+                out.push(line(p, value));
             }
             out.push(format!("END:{}", c.name));
         }
@@ -326,16 +320,43 @@ fn is_local_stamp(v: &str) -> bool {
         })
 }
 
+/// An observance's RDATE value type (§3.8.5.2), in the RFC's case, when
+/// every value in its list has that form: `Some(None)` for date-times with
+/// no VALUE (the default), `None` when the type is unknown or a value
+/// doesn't fit it, so the zone isn't copied. Value types are
+/// case-insensitive (§3.2): `period` is PERIOD.
+fn rdate_value(p: &Property) -> Option<Option<&'static str>> {
+    let stamp = |v: &str| is_local_stamp(v) || is_utc_stamp(v);
+    let kind = match p.param("VALUE").map(str::trim) {
+        None => None,
+        Some(v) => Some(
+            ["DATE-TIME", "DATE", "PERIOD"]
+                .into_iter()
+                .find(|t| v.eq_ignore_ascii_case(t))?,
+        ),
+    };
+    let fits = |v: &str| match kind {
+        None | Some("DATE-TIME") => stamp(v),
+        Some("DATE") => v.len() == 8 && v.bytes().all(|b| b.is_ascii_digit()),
+        _ => v
+            .split_once('/')
+            .is_some_and(|(start, rest)| stamp(start) && !rest.is_empty()),
+    };
+    p.value.trim().split(',').all(fits).then_some(kind)
+}
+
 /// `YYYYMMDDTHHMMSSZ`: a UTC date-time, as LAST-MODIFIED is (§3.8.7.3).
 fn is_utc_stamp(v: &str) -> bool {
     let v = v.trim();
     v.strip_suffix('Z').is_some_and(is_local_stamp)
 }
 
-/// A UTC offset, `+HHMM` or `+HHMMSS` (§3.3.14), by its syntax only: a
-/// zone's oldest observance may hold a local mean time past ±14:00 (Manila
-/// was -15:56 before 1844), and the zone is copied as the organizer wrote
-/// it. Resolving event times keeps its own cap. `-0000` isn't allowed.
+/// A UTC offset, `+HHMM` or `+HHMMSS` (§3.3.14), up to ±18:00: a zone's
+/// oldest observance may hold a local mean time past ±14:00 (Manila was
+/// -15:56 before 1844), and the zone is copied as the organizer wrote it,
+/// but a wider one is no real zone, and many calendars' offset types stop
+/// at ±18:00. Resolving event times keeps its own cap. `-0000` isn't
+/// allowed.
 fn is_offset(v: &str) -> bool {
     let v = v.trim().as_bytes();
     let (sign, digits) = match v.split_first() {
@@ -356,7 +377,7 @@ fn is_offset(v: &str) -> bool {
     let [Some(hours), Some(minutes), Some(seconds)] = parts else {
         return false;
     };
-    hours < 24
+    (hours < 18 || (hours == 18 && minutes == 0 && seconds == 0))
         && minutes <= 59
         && seconds <= 59
         && !(sign == b'-' && hours == 0 && minutes == 0 && seconds == 0)
