@@ -34,6 +34,7 @@ class SnoozeNotifierTest {
     @Before
     fun allowNotifications() {
         shadowOf(context).grantPermissions(Manifest.permission.POST_NOTIFICATIONS)
+        SnoozeNotifier.forgetPostsForTest()
     }
 
     private fun woken(notice: Long) = WokenMessage(1, null, "Lunch", "Ana", notice)

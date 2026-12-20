@@ -20,6 +20,8 @@ import org.junit.runner.RunWith
 import org.robolectric.RobolectricTestRunner
 import org.robolectric.Shadows.shadowOf
 import org.robolectric.annotation.Config
+import org.robolectric.shadows.ShadowSystemClock
+import java.time.Duration
 
 private fun mail(
     id: Long,
@@ -45,6 +47,8 @@ class MailNotifierTest {
     @Before
     fun allowNotifications() {
         shadowOf(context).grantPermissions(Manifest.permission.POST_NOTIFICATIONS)
+        MailNotifier.forgetPostsForTest()
+        SnoozeNotifier.forgetPostsForTest()
     }
 
     /** The posted notification of message [id]. */
@@ -303,6 +307,28 @@ class MailNotifierTest {
 
         assertFalse(id in MailNotifier.idsPostedWithContent())
         assertFalse(MailNotifier.notificationId(22) in MailNotifier.idsPostedWithContent())
+    }
+
+    @Test
+    fun aHiddenPostSwipedAwayLeavesNoSummaryBehind() {
+        // #2633 self-review: a hidden post the user swiped away is no child once the system had time to list it.
+        notifier.post(listOf(mail(5)), hideContent = true)
+        manager.cancel(MailNotifier.notificationId(5))
+        notifier.post(listOf(mail(6)), hideContent = false)
+        ShadowSystemClock.advanceBy(Duration.ofSeconds(6))
+
+        notifier.withdrawShownContent()
+
+        assertEquals(emptySet<String>(), shade())
+    }
+
+    @Test
+    fun aHiddenPostJustMadeKeepsItsSummary() {
+        // Posted a moment ago, it may not be listed yet: its summary stays rather than take it away.
+        notifier.post(listOf(mail(5)), hideContent = true)
+        notifier.post(listOf(mail(6)), hideContent = false)
+        notifier.withdrawShownContent()
+        assertEquals(setOf("1 message 5", "1 summary"), shade())
     }
 
     @Test

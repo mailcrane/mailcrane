@@ -714,6 +714,9 @@ object SnoozeNotifier {
      */
     private val postedWithContent = HashSet<Int>()
 
+    /** Forgets [postedWithContent], for tests: it outlives a test in its sandbox. */
+    internal fun forgetPostsForTest() = synchronized(postedWithContent) { postedWithContent.clear() }
+
     /** [postedWithContent], for tests. */
     internal fun idsPostedWithContent(): Set<Int> = synchronized(postedWithContent) { postedWithContent.toSet() }
 

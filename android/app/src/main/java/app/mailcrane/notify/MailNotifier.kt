@@ -10,6 +10,7 @@ import android.content.Intent
 import android.content.pm.PackageManager
 import android.os.Build
 import android.os.Bundle
+import android.os.SystemClock
 import android.service.notification.StatusBarNotification
 import androidx.annotation.VisibleForTesting
 import androidx.core.app.NotificationCompat
@@ -92,7 +93,7 @@ class MailNotifier
                         stopped = true
                         break
                     }
-                    synchronized(postedHere) { postedHere[id] = PostedHere(account, hideContent) }
+                    synchronized(postedHere) { postedHere[id] = PostedHere(account, hideContent, SystemClock.elapsedRealtime()) }
                     posted += m
                     postedCount++
                 }
@@ -185,12 +186,19 @@ class MailNotifier
             for ((id, here) in tracked) {
                 if (!here.hidden && (id in cancelled || cancel(id))) cancelled += id
             }
-            synchronized(postedHere) { cancelled.forEach { postedHere.remove(it) } }
+            // A hidden post not listed after [LISTING_LAG_MS] was swiped away or tapped: forget it.
+            val now = SystemClock.elapsedRealtime()
+            val listedIds = children.map { it.id }.toSet()
+            val stale =
+                tracked.filter { (id, here) -> here.hidden && id !in listedIds && now - here.at >= LISTING_LAG_MS }
+            synchronized(postedHere) { (cancelled + stale.keys).forEach { postedHere.remove(it) } }
             SnoozeNotifier.withdrawShownContent(context)
-            // A child left: listed and not cancelled, or posted hidden by this process and maybe not listed yet.
+            // A child left: listed and not cancelled, or posted hidden by this process a moment ago, maybe not
+            // listed yet.
+            val justPosted = tracked.filter { (id, here) -> here.hidden && id !in cancelled && id !in stale }
             val left =
                 children.filter { it.id !in cancelled }.mapNotNull { it.notification.group }.toSet() +
-                    tracked.filter { (id, here) -> here.hidden && id !in cancelled }.values.map { groupKey(it.account) }
+                    justPosted.values.map { groupKey(it.account) }
             val accounts =
                 listed.filter(::isSummary).mapNotNull { accountOfChannel(it.notification.channelId) } +
                     tracked.values.map { it.account }
@@ -416,7 +424,12 @@ class MailNotifier
             private data class PostedHere(
                 val account: Long,
                 val hidden: Boolean,
+                /** When it was posted, [SystemClock.elapsedRealtime]. */
+                val at: Long,
             )
+
+            /** How long the system may take to list a post (a notification assistant holds it about 200 ms). */
+            private const val LISTING_LAG_MS = 5_000L
 
             /**
              * Every message notification this process posted, by id, until withdrawn here (#2633 review): what
@@ -424,6 +437,9 @@ class MailNotifier
              * itself.
              */
             private val postedHere = HashMap<Int, PostedHere>()
+
+            /** Forgets every post this process made, for tests: [postedHere] outlives a test in its sandbox. */
+            internal fun forgetPostsForTest() = synchronized(postedHere) { postedHere.clear() }
 
             /** The ids this process posted with content and has not withdrawn, for tests. */
             internal fun idsPostedWithContent(): Set<Int> =
