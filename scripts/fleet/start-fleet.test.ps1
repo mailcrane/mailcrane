@@ -264,6 +264,7 @@ $connectorsFile = Join-Path $tmp 'claude-connectors.txt'
 [IO.File]::WriteAllText("$bin\claude.ps1", "ConvertTo-Json -InputObject @(`$args) | Set-Content -Encoding UTF8 -LiteralPath '$argsFile'`n(Get-ChildItem Env: | Where-Object { `$_.Name -like 'CLAUDE*' } | ForEach-Object { `$_.Name }) -join ',' | Set-Content -Encoding UTF8 -LiteralPath '$envFile'`n`"[`$env:ENABLE_CLAUDEAI_MCP_SERVERS]`" | Set-Content -Encoding UTF8 -LiteralPath '$connectorsFile'`n", $utf8)
 $prompt = $loop + $unattendedNote
 $command = New-SeatWindowCommand 'dev1' $un $prompt "C:\it's\target-dev1"
+Check ((Get-Content -Raw (Join-Path $PSScriptRoot 'start-fleet.ps1')) -match 'trusted copy of scripts/fleet is \$trustedUsable') 'the seat''s start prompt names the trusted folder in full'
 Check ($command -match [regex]::Escape("`$env:MAILCRANE_FLEET_TRUSTED = '$(Get-TrustedFleetScripts)'")) 'a seat window exports the trusted copy''s scripts folder as MAILCRANE_FLEET_TRUSTED'
 $kept = $env:MAILCRANE_TRUSTED_DIR; $env:MAILCRANE_TRUSTED_DIR = 'C:\Users\Jane Doe\fleet-trusted'
 Check ((New-SeatWindowCommand 'dev1' @('--agent', 'x') 'p' 'C:\t') -match [regex]::Escape("`$env:MAILCRANE_FLEET_TRUSTED = ''")) 'an unusable folder exports an empty MAILCRANE_FLEET_TRUSTED'

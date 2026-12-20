@@ -362,7 +362,7 @@ Get-ChildItem Env: | Where-Object { `$_.Name -match $(ConvertTo-Quoted $Inherite
 `$env:DEV_SYNC_SEAT = $(ConvertTo-Quoted $Seat)
 `$env:CARGO_TARGET_DIR = $(ConvertTo-Quoted $Target)
 `$env:ENABLE_CLAUDEAI_MCP_SERVERS = 'false'
-`$env:MAILCRANE_FLEET_TRUSTED = $(ConvertTo-Quoted $(if ((Get-TrustedFleetScripts) -match '^[A-Za-z]:/' -and (Get-TrustedFleetScripts) -notmatch '[\s"''`$;&|()*?]') { Get-TrustedFleetScripts } else { '' }))
+`$env:MAILCRANE_FLEET_TRUSTED = $(ConvertTo-Quoted (Get-UsableTrustedScripts))
 Remove-Item -ErrorAction SilentlyContinue -LiteralPath (Join-Path `$env:LOCALAPPDATA "mailcrane\wake-gate-$Seat.json"), (Join-Path `$env:LOCALAPPDATA "mailcrane\wake-gate-$Seat.pending.json")
 $CacheText
 claude $argText $(ConvertTo-Quoted $Prompt)
@@ -573,6 +573,13 @@ function Get-TrustedFleetRoot {
 # The folder the allow lines name: the copy's scripts\fleet, forward slashes.
 function Get-TrustedFleetScripts([string] $TrustedRoot = (Get-TrustedFleetRoot)) {
     return ((Join-Path $TrustedRoot 'scripts\fleet') -replace '\\', '/')
+}
+
+# The folder the seats are told, or '' when it holds a space or a shell character (the allow lines are dropped then).
+function Get-UsableTrustedScripts {
+    $d = Get-TrustedFleetScripts
+    if ($d -match '^[A-Za-z]:/' -and $d -notmatch '[\s"''`$;&|()*?]') { return $d }
+    return ''
 }
 
 # Replaces the copy with $Ref's scripts/fleet. Refuses a folder inside the repository's checkout or one that is
@@ -1248,6 +1255,8 @@ foreach ($seat in $Seats) {
     [IO.File]::WriteAllText($seatMcp, (Get-SeatMcpConfig $seat $projectMcp), (New-Object Text.UTF8Encoding $false))
     $claudeArgs = Get-SeatClaudeArgs $seat $roles[$seat] $PermissionMode (Get-SeatModel $seat) $settingsFile $resumeId $isUnattended $seatMcp
     $prompt = if ($isUnattended) { $loop + $unattendedNote } else { $loop }
+    $trustedUsable = Get-UsableTrustedScripts
+    if ($trustedUsable) { $prompt += " The trusted copy of scripts/fleet is $trustedUsable (also `$env:MAILCRANE_FLEET_TRUSTED): run ready.ps1, emu.ps1 and record-goldens.ps1 as $trustedUsable/<name>.ps1, written out in full, for no prompt." }
     $cacheText = if ($useSccache) {
         "`$env:RUSTC_WRAPPER = 'sccache'; `$env:SCCACHE_DIR = $(ConvertTo-Quoted $sccacheDir); `$env:SCCACHE_CACHE_SIZE = '8G'"
     } else { '' }
