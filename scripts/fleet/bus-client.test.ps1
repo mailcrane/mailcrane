@@ -336,6 +336,9 @@ try {
         Check ($c.Error -eq 'bus slow (call: timed out)' -and (Keyed-Reqs $c).Count -eq 1) "Invoke-Bus never retries a POST (got '$($c.Error)', $((Keyed-Reqs $c).Count) keyed)"
         $c = Invoke-Case 'stallkeyedonce' { param($p) Invoke-Bus 'PATCH' 'tasks/x' @{ status = 'done' } -TimeoutMs 1000 -Retry } $port
         Check ($c.Error -eq 'bus slow (call: timed out)' -and (Keyed-Reqs $c).Count -eq 1) "Invoke-Bus never retries a PATCH (got '$($c.Error)', $((Keyed-Reqs $c).Count) keyed)"
+        # A write keeps the old 5 s default (#2591 review): a stalled bus holds a PATCH 5 s, not the 20 s a GET gets.
+        $c = Invoke-Case 'stallkeyed' { param($p) Timed { Invoke-Bus 'PATCH' 'tasks/x' @{ status = 'done' } } } $port
+        Check ($c.Error -eq 'bus slow (call: timed out)' -and $script:caseMs -ge 4500 -and $script:caseMs -lt 5900) "Invoke-Bus gives a write 5 s by default (got '$($c.Error)', $($script:caseMs) ms)"
     } finally {
         if ($realHome) { $env:SYNAPSE_HOME = $realHome } else { Remove-Item Env:SYNAPSE_HOME -ErrorAction SilentlyContinue }
         if ($realKey) { $env:SYNAPSE_KEY_MAILCRANE = $realKey }

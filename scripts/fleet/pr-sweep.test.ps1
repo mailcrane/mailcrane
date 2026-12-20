@@ -1416,7 +1416,7 @@ try {
     $r = Invoke-FsStep $cleared
     Check ($script:busSent.Count -eq 0 -and @($r.Rows).Count -eq 0) 'a cleared row sends nothing'
     # No owner seat (or one of review or lead): no nudge, the row says so; the lead alert still goes at 91 min.
-    foreach ($seat in @(@{}, @{ 77 = 'review' }, @{ 77 = 'lead' })) {
+    foreach ($seat in @(@{}, @{ 77 = 'review' }, @{ 77 = 'lead' }, @{ 77 = 'human' }, @{ 77 = 'coach' })) {
         Remove-Item -Force $fsLedger -ErrorAction SilentlyContinue
         $r = Invoke-FsStep (New-FsPr '2026-12-12T11:29:00Z') $seat
         Check ($script:busSent.Count -eq 0 -and $r.Rows[0].Detail -match 'No owner seat, so no nudge') "owner '$($seat[77])': no nudge, and the row says so (got '$($r.Rows[0].Detail)')"
@@ -1445,6 +1445,13 @@ try {
     $acts = Get-FindingsStaleActions @(@{ Number = 5; Head = ('f' * 40); Age = 31 }) @{ 5 = 'docs' } @{}
     Check (@($acts.Sends).Count -eq 1 -and $acts.Sends[0].To -eq 'mailbot.docs' -and $acts.Sends[0].Key -eq "5|$('f' * 40)|nudge") 'a docs-owned PR nudges mailbot.docs'
     Check (@((Get-FindingsStaleActions @(@{ Number = 5; Head = ('f' * 40); Age = 30 }) @{ 5 = 'docs' } @{}).Sends).Count -eq 0) 'no nudge at exactly 30 min'
+    # Who sends: the lead's plain live table sweep does; another seat, no seat, -Json, -Report, -NoAlerts, -NoBus,
+    # -Out json or a stand-in gh don't, unless -Notify; -NoNotify and CI never (#2591 review).
+    Check ((Test-FindingsNotify) -eq $true -and (Test-FindingsNotify -Seat 'mailbot.lead') -eq $true) "the lead's plain live table sweep sends"
+    foreach ($off in @(@{ Seat = 'dev1' }, @{ Seat = 'mailbot.dev2' }, @{ Seat = '' }, @{ Seat = 'leader' }, @{ Json = $true }, @{ Report = $true }, @{ NoAlerts = $true }, @{ NoBus = $true }, @{ FakeGh = $true }, @{ Out = 'json' }, @{ NoNotify = $true }, @{ Ci = $true })) {
+        Check ((Test-FindingsNotify @off) -eq $false) "no send with $($off.Keys) = $($off.Values)"
+    }
+    Check ((Test-FindingsNotify -Notify -Json $true) -eq $true -and (Test-FindingsNotify -Notify -Seat 'dev1') -eq $true -and (Test-FindingsNotify -Notify -Ci $true) -eq $false -and (Test-FindingsNotify -Notify -NoNotify) -eq $false) '-Notify sends in any mode but CI or -NoNotify'
 } finally {
     ${function:Invoke-Bus} = $origInvokeBus
     Remove-Item -Recurse -Force $fsDir -ErrorAction SilentlyContinue

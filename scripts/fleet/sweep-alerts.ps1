@@ -12,8 +12,8 @@ Each function returns rows of { Flag, Ref, Detail }. Detail ends with what to do
 - FLAKY-UNSPECCED: an open issue with "flake" or "flaky" in its title, or the `flaky` label, over 30 minutes
   old and without `agent-ready` (issues held on purpose, by $Held, are left out).
 - FINDINGS-STALE: a fleet PR whose newest unresolved review thread is newer than the head commit (nothing
-  pushed since) and over 30 minutes old; at 90 minutes the row says to re-dispatch the owner. Under pr-sweep's
-  -Notify (#2591), Get-FindingsStaleActions gives the messages due: over 30 minutes one direct nudge to the
+  pushed since) and over 30 minutes old; at 90 minutes the row says to re-dispatch the owner. On the lead's live
+  pr-sweep table sweep or with -Notify (#2591), Get-FindingsStaleActions gives the messages due: over 30 minutes one direct nudge to the
   owner seat, over 90 one alert to the lead in the alerts channel, each once per PR head (a ledger, pr-sweep-findings.json, keyed
   `<pr>|<head>|nudge` and `|alert`). A PR with no owner seat gets no nudge, and one with no head id nothing:
   its row says so.
@@ -143,9 +143,11 @@ function Get-FindingsStaleRows($Data, [datetime] $At, [string[]] $Held = @(), [h
 
 # The FINDINGS-STALE messages due (#2591), from Get-FindingsStaleItems' $Items, $PrSeat (PR number -> seat, as
 # Get-AlertOwner reads it) and $Sent (the ledger: key -> when sent). Over $AlertFindingsMinutes: a nudge to the
-# owner seat (`mailbot.<seat>`; none for no seat, or a seat of review or lead). Over
+# owner seat (`mailbot.<seat>`, only for dev<n>, docs, qa or spec, the seats that own PRs: a person's PR, Seat
+# `human` from board-sync, or review or lead, counts as no owner seat). Over
 # $AlertFindingsRedispatchMinutes: an alert for the lead, posted in the `alerts` channel (To = '#alerts'): pr-sweep
-# sends as mailbot.lead, and the bus never hands a seat a direct message from itself. Each goes once per PR head, keyed
+# sends as mailbot.lead, and the bus never hands a seat a direct message from itself. A channel post isn't echoed
+# to its sender either: the lead reads it from history (dev_msg_history) at its next wake-up, as well as the row. Each goes once per PR head, keyed
 # `<pr>|<head>|nudge` or `|alert`, so a push (a new head) starts both again; with no head id nothing can be keyed,
 # so nothing is sent. Returns @{ Sends = @(@{ Key; Kind; Number; To; Content }); Notes = @{ number -> sentence } }.
 # The texts hold only numbers, the seat and fixed words, all through Format-AlertText: no thread text.
@@ -156,7 +158,7 @@ function Get-FindingsStaleActions($Items, [hashtable] $PrSeat = @{}, [hashtable]
         $n = [int]$i.Number; $head = "$($i.Head)".ToLowerInvariant(); $age = [int]$i.Age
         if ($head -notmatch '^[0-9a-f]{40}([0-9a-f]{24})?$') { $notes[$n] = 'No head commit id in the data, so no nudge or alert was sent.'; continue }
         $seat = if ($PrSeat -and $PrSeat.ContainsKey($n)) { "$($PrSeat[$n])" } else { '' }
-        $to = if ($seat -match '^[a-z][a-z0-9-]{0,30}$' -and $seat -notin 'review', 'lead') { "mailbot.$seat" } else { '' }
+        $to = if ($seat -match '^(dev\d{1,3}|docs|qa|spec)$') { "mailbot.$seat" } else { '' }
         if ($age -gt $AlertFindingsMinutes) {
             if (-not $to) { $notes[$n] = 'No owner seat, so no nudge.' }
             elseif (-not $Sent.ContainsKey("$n|$head|nudge")) {
@@ -212,7 +214,7 @@ function Save-FindingsLedger([string] $Path, [hashtable] $Sent, [datetime] $At) 
     }
 }
 
-# Sends $Sends (Get-FindingsStaleActions) through Invoke-Bus (bus-client.ps1: 20 s, no retry, since a POST may
+# Sends $Sends (Get-FindingsStaleActions) through Invoke-Bus (bus-client.ps1: 5 s, no retry, since a POST may
 # already have been applied): a nudge as a direct message from mailbot.lead, an alert ('#alerts') as a post in the
 # alerts channel. A send that succeeded goes in $Sent. One that failed before its request went out (a refusal, a
 # failed proof, no key) does not, so the next sweep tries it again; one that failed after ('bus call failed',
@@ -243,6 +245,17 @@ function Send-FindingsStaleActions($Sends, [hashtable] $Sent, [datetime] $At) {
         }
     }
     return $lines
+}
+
+# Whether a sweep sends the FINDINGS-STALE messages (#2591): the lead's live table sweep does (DEV_SYNC_SEAT lead,
+# which start-fleet sets; not -Json, -Report, -NoAlerts, -NoBus, -Out json or a stand-in gh), so its plain
+# pr-sweep.ps1 sends, while a dev seat or a person trying pr-sweep stays read-only; -Notify sends in any other mode
+# or seat; -NoNotify and CI never.
+function Test-FindingsNotify([switch] $Notify, [switch] $NoNotify, [switch] $NoAlerts, [switch] $Report, [bool] $Json,
+    [switch] $NoBus, [bool] $FakeGh, [string] $Out = 'table', [bool] $Ci, [string] $Seat = 'lead') {
+    if ($NoNotify -or $Ci) { return $false }
+    if ($Notify) { return $true }
+    return ($Seat -match '^(mailbot\.)?lead$' -and -not $NoAlerts -and -not $Report -and -not $Json -and -not $NoBus -and -not $FakeGh -and $Out -eq 'table')
 }
 
 # The FINDINGS-STALE step of a sweep: the rows, and with $Notify the messages due, sent and recorded in the ledger

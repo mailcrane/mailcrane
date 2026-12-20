@@ -138,12 +138,17 @@ it once when it's down, and prints a BUS row; it's never run with -Json, -Out js
 It also skips board-tasks.ps1 -Apply (#1205), which marks Synapse board tasks done when their PR merged.
 
 .PARAMETER Notify
-Send the FINDINGS-STALE messages (#2591): over 30 minutes one direct nudge to the PR's owner seat, over 90 one
-alert for the lead in the alerts channel (the bus hands no seat a direct message from itself), each once per PR
-head, as mailbot.lead through bus-client.ps1's Invoke-Bus (no retry). The ledger is pr-sweep-findings.json next to
-pr-sweep-flaky.json (-FindingsLedgerFile for the tests); a send that failed before it went out is not recorded, so
-the next sweep tries it again, and after a bus failure the rest of that sweep's sends wait. Off by default: without it nothing is sent and the ledger is not read or written. Never in
-GitHub Actions.
+Send the FINDINGS-STALE messages (#2591) in any mode or seat. The lead's live table sweep (DEV_SYNC_SEAT lead, as start-fleet sets it) sends them anyway (not with
+-Json, -Report, -NoAlerts, -NoBus, -Out json, PR_SWEEP_GH or in CI), so the lead's plain `pr-sweep.ps1` does: over
+30 minutes one direct nudge to the PR's owner seat (dev<n>, docs, qa or spec only), over 90 one alert for the lead
+in the alerts channel, each once per PR head, as mailbot.lead through bus-client.ps1's Invoke-Bus (5 s, no retry).
+The bus doesn't echo a post to its sender, so the lead reads the alert from history (dev_msg_history) at its next
+wake-up, besides the row. The ledger is pr-sweep-findings.json next to pr-sweep-flaky.json (-FindingsLedgerFile for
+the tests); a send that failed before it went out is not recorded, so the next sweep tries it again, and after a
+bus failure the rest of that sweep's sends wait. Never in GitHub Actions.
+
+.PARAMETER NoNotify
+Send no FINDINGS-STALE message, even on a live table sweep or with -Notify; the ledger is not read or written.
 
 .PARAMETER NoDisk
 Don't run disk-watch.ps1 (#1067). Without it, a table sweep on this machine checks the free space on the
@@ -240,8 +245,10 @@ param(
     [string] $UsageScript = '',
     # For the tests: the FLAKY step's cache file (#1951); a table sweep otherwise keeps it in .worktrees.
     [string] $FlakyStateFile,
-    # FINDINGS-STALE messages (#2591): off by default, so a test or a read-only sweep never sends.
+    # FINDINGS-STALE messages (#2591): sent by the lead's live table sweep (see .PARAMETER Notify); -Notify sends in any
+    # other mode too (the tests), -NoNotify never.
     [switch] $Notify,
+    [switch] $NoNotify,
     # For the tests: the FINDINGS-STALE ledger; a sweep otherwise keeps it in .worktrees next to pr-sweep-flaky.json.
     [string] $FindingsLedgerFile
 )
@@ -1552,8 +1559,9 @@ $alertPrSeat = if ($signals -and $signals.PrSeat) { $signals.PrSeat } else {
     foreach ($pr in @($data.data.repository.pullRequests.nodes)) { if ($pr) { $s = Get-PrSeat $pr @{} $fleetLogin; if ($s) { $ps[[int]$pr.number] = $s } } }
     $ps
 }
-# FINDINGS-STALE, and with -Notify its nudge and lead alert, once per PR head (#2591).
-$findingsNotify = [bool]($Notify -and -not $env:GITHUB_ACTIONS)
+# FINDINGS-STALE, and on the lead's live table sweep (or with -Notify) its nudge and lead alert, once per PR head (#2591).
+$findingsNotify = Test-FindingsNotify -Notify:$Notify -NoNotify:$NoNotify -NoAlerts:$NoAlerts -Report:$Report -Json ([bool]$Json) `
+    -NoBus:$NoBus -FakeGh ([bool]$env:PR_SWEEP_GH) -Out $Out -Ci ([bool]$env:GITHUB_ACTIONS) -Seat "$env:DEV_SYNC_SEAT"
 $findingsLedger = if (-not $findingsNotify) { '' } elseif ($FindingsLedgerFile) { $FindingsLedgerFile } else {
     $sf = Get-SeatStateFile (Get-GitCommonDir)
     if ($sf) { Join-Path (Split-Path $sf -Parent) 'pr-sweep-findings.json' } else { '' }

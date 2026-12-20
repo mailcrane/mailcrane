@@ -283,9 +283,11 @@ function Get-BusKey([string] $SynapseHome, [string] $Seat) {
 
 # One call to the bus: $Method GET/POST/PATCH, $Path under /api (`tasks`, `tasks/task-5`), $Body an object or $null.
 # Returns the parsed answer; throws (with no key in the message) when the bus can't be proved or answers an error.
-# Proof and call share one connection (Invoke-BusKeyed, #2169). $TimeoutMs bounds each attempt (20 s: a busy bus can
-# take 10 s to answer, #2591); -Retry gives a GET one more try after a timeout or a lost connection, never a POST/PATCH.
-function Invoke-Bus([string] $Method, [string] $Path, $Body = $null, [string] $Seat = 'mailbot.lead', [int] $TimeoutMs = 20000, [switch] $Retry) {
+# Proof and call share one connection (Invoke-BusKeyed, #2169). $TimeoutMs bounds each attempt; by default 20 s for a
+# GET (a busy bus can take 10 s to answer, #2591) and 5 s for a write, which is never retried, so a stalled bus
+# holds a caller's writes no longer than before. -Retry gives a GET one more try after a timeout or a lost connection.
+function Invoke-Bus([string] $Method, [string] $Path, $Body = $null, [string] $Seat = 'mailbot.lead', [int] $TimeoutMs = 0, [switch] $Retry) {
+    if ($TimeoutMs -le 0) { $TimeoutMs = if ($Method -ceq 'GET') { 20000 } else { 5000 } }
     $synapseHome = if ($env:SYNAPSE_HOME) { $env:SYNAPSE_HOME } else { Join-Path $env:USERPROFILE '.synapse' }
     $port = 4560; $hostName = '127.0.0.1'
     try {
