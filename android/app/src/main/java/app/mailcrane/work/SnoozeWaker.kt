@@ -660,8 +660,7 @@ object SnoozeNotifier {
                             putLong(EXTRA_ACCOUNT_ID, message.accountId)
                             putBoolean(MailNotifier.EXTRA_CONTENT_HIDDEN, hideContent)
                         },
-                    )
-                    .build()
+                    ).build()
             try {
                 manager.notify(TAG, notificationId(message.noticeId), notification)
             } catch (_: SecurityException) {
