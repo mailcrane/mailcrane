@@ -29,9 +29,9 @@
 name: Record goldens
 # push-goldens.yml skips a run whose name starts with 'Compare goldens': change both together. The run_id input
 # (record-goldens.ps1 makes it, #2599) is appended after a space so the script finds its own run by title. An
-# expression can't test for hex, so the title takes the id only when it is exactly 32 characters long, and the first
-# step of the job fails the run unless it is 32 hex characters (or empty). The title is only ever read by its prefix.
-run-name: ${{ inputs.compare && 'Compare goldens' || 'Record goldens' }}${{ length(inputs.run_id) == 32 && format(' {0}', inputs.run_id) || '' }}
+# expression can't test for hex or length, so the title takes any non-empty id, and the first step of the job fails
+# the run unless it is 32 hex characters (or empty). The title is only ever read by its prefix.
+run-name: ${{ inputs.compare && 'Compare goldens' || 'Record goldens' }}${{ inputs.run_id != '' && format(' {0}', inputs.run_id) || '' }}
 
 on:
   workflow_dispatch:
