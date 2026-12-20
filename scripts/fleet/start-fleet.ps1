@@ -606,7 +606,7 @@ function Update-TrustedFleet([string] $Repo, [string] $TrustedRoot, [string] $Re
         if ($LASTEXITCODE -ne 0) { throw "git archive of $Ref failed" }
         Expand-Archive -LiteralPath $zip -DestinationPath $stage -Force
         Remove-Item -LiteralPath $zip -Force
-        if (-not (Test-TrustedCopyComplete $stage)) { throw "$Ref has no scripts/fleet with ready.ps1, emu.ps1 and record-goldens.ps1" }
+        if (-not (Test-TrustedCopyComplete $stage)) { throw "$Ref has no scripts/fleet with ready.ps1, emu.ps1, record-goldens.ps1, clear.ps1, heavy.ps1 and lychee.toml" }
         [IO.File]::WriteAllText((Join-Path $stage 'scripts\fleet\.trusted-copy'), "$sha`n", (New-Object Text.UTF8Encoding $false))
         # The copy in place is checked against what was just extracted from the commit, file by file (names and
         # contents, the marker included), so an edited, added or deleted file is replaced at every start and
@@ -641,10 +641,16 @@ function Get-TreeFingerprint([string] $Root) {
     return (@($lines | Sort-Object -CaseSensitive) -join "`n")
 }
 
-# The three scripts the allow lines name are all there.
-function Test-TrustedCopyComplete([string] $TrustedRoot) {
-    foreach ($n in 'ready.ps1', 'emu.ps1', 'record-goldens.ps1') {
-        if (-not (Test-Path -LiteralPath (Join-Path $TrustedRoot "scripts\fleet\$n") -PathType Leaf)) { return $false }
+# The scripts and the lychee config the allow lines name are all there (#2611 added clear.ps1, heavy.ps1, lychee.toml).
+# -Restart is the fallback of a restart whose refresh failed (#2628 review): a copy made before #2611 has only the
+# #2594 scripts, and a dead seat must still come back, so only those are needed; each later file missing is a
+# warning (its allow line then names a file that isn't there, so that command fails rather than running branch code).
+function Test-TrustedCopyComplete([string] $TrustedRoot, [switch] $Restart) {
+    $later = @('clear.ps1', 'heavy.ps1', 'lychee.toml')
+    foreach ($n in @('ready.ps1', 'emu.ps1', 'record-goldens.ps1') + $later) {
+        if (Test-Path -LiteralPath (Join-Path $TrustedRoot "scripts\fleet\$n") -PathType Leaf) { continue }
+        if (-not ($Restart -and $n -in $later)) { return $false }
+        Write-Warning "start-fleet: the trusted copy has no $n (made before #2611); its no-prompt line names a missing file until the copy is refreshed"
     }
     return $true
 }
@@ -1167,7 +1173,7 @@ try {
     Write-Host "Trusted copy of scripts/fleet at $((Get-TrustedFleetScripts $trustedRoot)): origin/main $($trustedSha.Substring(0, 9))."
 } catch {
     $copyMsg = "can't refresh the trusted copy of scripts/fleet ($($_.Exception.Message))"
-    if ($Restart -and (Test-Path -LiteralPath (Join-Path $trustedRoot 'scripts\fleet\.trusted-copy')) -and (Test-TrustedCopyComplete $trustedRoot)) { Write-Warning "$copyMsg; the seat restarts with the copy already there (commit $((Get-Content -Raw -LiteralPath (Join-Path $trustedRoot 'scripts\fleet\.trusted-copy')).Trim()))" }
+    if ($Restart -and (Test-Path -LiteralPath (Join-Path $trustedRoot 'scripts\fleet\.trusted-copy')) -and (Test-TrustedCopyComplete $trustedRoot -Restart)) { Write-Warning "$copyMsg; the seat restarts with the copy already there (commit $((Get-Content -Raw -LiteralPath (Join-Path $trustedRoot 'scripts\fleet\.trusted-copy')).Trim()))" }
     else { Stop-Fleet "$copyMsg." }
 }
 
@@ -1256,7 +1262,7 @@ foreach ($seat in $Seats) {
     $claudeArgs = Get-SeatClaudeArgs $seat $roles[$seat] $PermissionMode (Get-SeatModel $seat) $settingsFile $resumeId $isUnattended $seatMcp
     $prompt = if ($isUnattended) { $loop + $unattendedNote } else { $loop }
     $trustedUsable = Get-UsableTrustedScripts
-    if ($trustedUsable) { $prompt += " The trusted copy of scripts/fleet is $trustedUsable (also in the MAILCRANE_FLEET_TRUSTED environment variable): run ready.ps1, emu.ps1 and record-goldens.ps1 as $trustedUsable/<name>.ps1, typed out as that literal path, never through a variable or a relative path, for no prompt." }
+    if ($trustedUsable) { $prompt += " The trusted copy of scripts/fleet is $trustedUsable (also in the MAILCRANE_FLEET_TRUSTED environment variable): run ready.ps1, emu.ps1, record-goldens.ps1 and clear.ps1 as $trustedUsable/<name>.ps1, typed out as that literal path, never through a variable or a relative path, for no prompt. Review and QA seats run heavy.ps1 the same way ($trustedUsable/heavy.ps1): the guard refuses their relative scripts/fleet/heavy.ps1. lychee runs only as lychee --offline --config $trustedUsable/lychee.toml <path>." }
     $cacheText = if ($useSccache) {
         "`$env:RUSTC_WRAPPER = 'sccache'; `$env:SCCACHE_DIR = $(ConvertTo-Quoted $sccacheDir); `$env:SCCACHE_CACHE_SIZE = '8G'"
     } else { '' }

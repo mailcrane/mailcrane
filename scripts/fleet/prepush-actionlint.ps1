@@ -35,7 +35,8 @@ param(
     [string[]] $Files
 )
 
-$root = (git -C $PSScriptRoot rev-parse --show-toplevel).Trim()
+# From the trusted copy of scripts/fleet (#2611) the repository is the caller's, found from the working directory.
+$root = (git -C $(if (Test-Path -LiteralPath (Join-Path $PSScriptRoot '.trusted-copy') -PathType Leaf) { '.' } else { $PSScriptRoot }) rev-parse --show-toplevel).Trim()
 # powershell -File passes a list as one comma-separated string.
 $Files = @($Files | ForEach-Object { "$_" -split ',' } | Where-Object { $_ })
 if ($Files.Count -eq 0) {

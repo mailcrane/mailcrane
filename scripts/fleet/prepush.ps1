@@ -157,7 +157,10 @@ $fleetScripts = @($changed | Where-Object { $_ -match '^scripts/fleet/[^/]+\.(ps
 if ($fleetScripts.Count -gt 0) {
     # The branch's own copy when it has one (the tests come from its folder too), else this script's.
     $fleetTestsScript = Join-Path $root 'scripts/fleet/prepush-fleet-tests.ps1'
-    if (-not (Test-Path -LiteralPath $fleetTestsScript -PathType Leaf)) { $fleetTestsScript = Join-Path $PSScriptRoot 'prepush-fleet-tests.ps1' }
+    # Run from the trusted copy (#2611) this only avoids the branch's own copy of this helper. The branch's changed
+    # fleet tests still run, and so does clippy over its code: prepush is a seat's own-branch tool, never a no-prompt line.
+    $fromTrusted = Test-Path -LiteralPath (Join-Path $PSScriptRoot '.trusted-copy') -PathType Leaf
+    if ($fromTrusted -or -not (Test-Path -LiteralPath $fleetTestsScript -PathType Leaf)) { $fleetTestsScript = Join-Path $PSScriptRoot 'prepush-fleet-tests.ps1' }
     if ($env:OS -ne 'Windows_NT') {
         # run-fleet-tests.ps1 is Windows-only (powershell.exe, cmd.exe, job objects): a notice, as prepush.sh prints, not a refusal.
         Write-Host "prepush: not on Windows (the fleet test runner is Windows-only), so CI's fleet job runs the fleet tests of the changed scripts."

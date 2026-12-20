@@ -532,12 +532,13 @@ Check ($src -match "lead'\) \{ \`$root \} else \{ Initialize-Worktree") 'the lea
 Check (-not ($src -match "WriteAllText\(\(?Join-Path \`$root '\.claude")) "nothing writes the main checkout's .claude settings"
 
 # #2594: the no-prompt script lines name the trusted copy of scripts/fleet, never a path in a worktree.
-# The expected lines are literals, not read from the list: the 3 scripts, each bare, through powershell and pwsh
-# (record-goldens also through powershell.exe), each also as a PowerShell rule.
+# The expected lines are literals, not read from the list: the 4 scripts, each bare, through powershell and pwsh
+# (record-goldens also through powershell.exe), each also as a PowerShell rule. #2611 added clear.ps1.
 $wtRoot = (Join-Path $tmp 'repo\.worktrees\review') -replace '\\', '/'
 $trustedBash = @(
     "Bash($trusted/emu.ps1 *)", "Bash(powershell -NoProfile -File $trusted/emu.ps1 *)", "Bash(pwsh -NoProfile -File $trusted/emu.ps1 *)",
     "Bash($trusted/ready.ps1 *)", "Bash(powershell -NoProfile -File $trusted/ready.ps1 *)", "Bash(pwsh -NoProfile -File $trusted/ready.ps1 *)",
+    "Bash($trusted/clear.ps1 *)", "Bash(powershell -NoProfile -File $trusted/clear.ps1 *)", "Bash(pwsh -NoProfile -File $trusted/clear.ps1 *)",
     "Bash($trusted/record-goldens.ps1 *)", "Bash(powershell -NoProfile -File $trusted/record-goldens.ps1 *)",
     "Bash(pwsh -NoProfile -File $trusted/record-goldens.ps1 *)", "Bash(powershell.exe -NoProfile -File $trusted/record-goldens.ps1 *)"
 )
@@ -546,8 +547,8 @@ $ownBranchOnly = @()   # seats allowed a worktree-relative script line: none, si
 foreach ($seat in $roles.Keys) {
     $s = New-Object psobject -Property @{ permissions = [pscustomobject]@{ allow = @(); deny = @() } }
     Add-SeatPermissions $s $listFile $seat
-    $scriptLines = @(@($s.permissions.allow) | Where-Object { $_ -match '(?i)(emu|ready|record-goldens)\.ps1' })
-    Check (($scriptLines -join "`n") -ceq ($trustedAll -join "`n")) "$seat's script lines are exactly the 20 trusted-copy ones (got $($scriptLines.Count))"
+    $scriptLines = @(@($s.permissions.allow) | Where-Object { $_ -match '(?i)(emu|ready|clear|record-goldens)\.ps1' })
+    Check (($scriptLines -join "`n") -ceq ($trustedAll -join "`n")) "$seat's script lines are exactly the 26 trusted-copy ones (got $($scriptLines.Count))"
     if ($ownBranchOnly -notcontains $seat) {
         Check (@($scriptLines | Where-Object { $_ -match '(^|[\s(])\.?[\\/]?scripts[\\/]fleet[\\/]' }).Count -eq 0) "$seat has no worktree-relative scripts/fleet line"
     }
@@ -558,8 +559,8 @@ foreach ($seat in $roles.Keys) {
         Check ($path -and -not $full.StartsWith(([IO.Path]::GetFullPath($wtRoot)), [StringComparison]::OrdinalIgnoreCase)) "$seat's script path ($path) is absolute and outside the worktree $wtRoot"
     }
 }
-# Only the allow list changed: ask and deny are the same as before (3 ask rules, the deny rules the file has).
-Check ((@($lists.ask) -join '|') -ceq 'Bash(git push --force-with-lease*)|Bash(git push * --force-with-lease*)|Bash(gh workflow run *)') 'the ask list is unchanged'
+# The ask list: the 3 rules from before, and the 2 that ask for any flag after the trusted lychee config (#2628 review).
+Check ((@($lists.ask) -join '|') -ceq 'Bash(git push --force-with-lease*)|Bash(git push * --force-with-lease*)|Bash(gh workflow run *)|Bash(lychee --offline --config {trusted}/lychee.toml -*)|Bash(lychee --offline --config {trusted}/lychee.toml * -*)') 'the ask list is the 3 earlier rules and the 2 lychee flag rules'
 Check ((@($lists.deny) | Where-Object { $_ -match '\{trusted\}|scripts/fleet' }).Count -eq 0) 'no deny rule names the scripts or the placeholder'
 # No usable folder (none, a space, a quote, a relative one): the lines are left out, never made relative.
 foreach ($bad in '', 'scripts/fleet', 'C:/Users/A B/fleet-trusted/scripts/fleet', 'C:/x"y/scripts/fleet', 'C:/x;y/scripts/fleet') {
@@ -579,6 +580,7 @@ New-Item -ItemType Directory -Force -Path (Join-Path $trRepo 'scripts\fleet') | 
 [IO.File]::WriteAllText((Join-Path $trRepo 'scripts\fleet\ready.ps1'), "'main version'`n", $utf8)
 [IO.File]::WriteAllText((Join-Path $trRepo 'scripts\fleet\emu.ps1'), "'emu'`n", $utf8)
 [IO.File]::WriteAllText((Join-Path $trRepo 'scripts\fleet\record-goldens.ps1'), "'goldens'`n", $utf8)
+foreach ($n in 'clear.ps1', 'heavy.ps1', 'lychee.toml') { [IO.File]::WriteAllText((Join-Path $trRepo "scripts\fleet\$n"), "# $n`n", $utf8) }
 & git -C $trRepo init -q 2>$null
 & git -C $trRepo -c user.name=t -c user.email=t@t add -A
 & git -C $trRepo -c user.name=t -c user.email=t@t -c commit.gpgsign=false commit -q -m one --no-verify
@@ -651,6 +653,28 @@ $threw = $false
 try { $null = Update-TrustedFleet $trRepo (Join-Path $tmp 'nowhere') 'origin/nope' } catch { $threw = $_.Exception.Message -match 'no origin/nope' }
 Check $threw 'a ref that does not exist is refused'
 Check (-not (Test-Path (Join-Path $tmp 'nowhere'))) 'a refused refresh creates no copy'
+# #2611: a ref without lychee.toml, clear.ps1 or heavy.ps1 is no complete copy (the allow lines name them).
+$trShort = Join-Path $tmp 'trshort'
+New-Item -ItemType Directory -Force -Path (Join-Path $trShort 'scripts\fleet') | Out-Null
+foreach ($n in 'ready.ps1', 'emu.ps1', 'record-goldens.ps1', 'clear.ps1', 'heavy.ps1') { [IO.File]::WriteAllText((Join-Path $trShort "scripts\fleet\$n"), "# $n`n", $utf8) }
+& git -C $trShort init -q 2>$null
+& git -C $trShort -c user.name=t -c user.email=t@t add -A
+& git -C $trShort -c user.name=t -c user.email=t@t -c commit.gpgsign=false commit -q -m one --no-verify
+& git -C $trShort update-ref refs/remotes/origin/main HEAD
+$threw = $false
+try { $null = Update-TrustedFleet $trShort (Join-Path $tmp 'short-dest') 'origin/main' } catch { $threw = $_.Exception.Message -match 'lychee\.toml' }
+Check $threw 'a ref without lychee.toml is refused as an incomplete copy'
+# #2628 review: a restart whose refresh failed keeps a copy made before #2611 (only the #2594 scripts), with a warning.
+$trOld = Join-Path $tmp 'trold'
+New-Item -ItemType Directory -Force -Path (Join-Path $trOld 'scripts\fleet') | Out-Null
+foreach ($n in 'ready.ps1', 'emu.ps1', 'record-goldens.ps1') { [IO.File]::WriteAllText((Join-Path $trOld "scripts\fleet\$n"), "# $n`n", $utf8) }
+Check (-not (Test-TrustedCopyComplete $trOld 3>$null)) 'a copy without the #2611 files is not complete for a refresh'
+Check (Test-TrustedCopyComplete $trOld -Restart 3>$null) 'a restart keeps a copy made before #2611'
+$warn = @(& { $null = Test-TrustedCopyComplete $trOld -Restart } 3>&1 | Where-Object { $_ -is [Management.Automation.WarningRecord] })
+Check ($warn.Count -eq 3 -and ($warn -join ' ') -match 'lychee\.toml') 'it warns once for each missing #2611 file' "$warn"
+Remove-Item -LiteralPath (Join-Path $trOld 'scripts\fleet\emu.ps1')
+Check (-not (Test-TrustedCopyComplete $trOld -Restart 3>$null)) 'a restart still refuses a copy missing a #2594 script'
+Check ($src -match 'Test-TrustedCopyComplete \$trustedRoot -Restart\)\) \{ Write-Warning') 'the restart fallback uses the lenient check'
 # The wiring: the copy is refreshed from the fetched origin/main before any worktree is made, the generated
 # settings carry its folder, and a restart with a failing refresh keeps the copy it has.
 Check ($src -match '(?s)fetch origin --quiet.*Update-TrustedFleet \$root \$trustedRoot ''origin/main''.*function Initialize-Worktree') 'start-fleet refreshes the trusted copy after the fetch, before Initialize-Worktree'
@@ -794,7 +818,7 @@ $routine = @(
     'git status', 'git status -s', 'git diff', 'git diff --stat origin/main...HEAD', 'git log --oneline -1',
     'git fetch', 'git fetch origin', 'git fetch origin main', 'git add -A', 'git diff --stat',
     'git switch --detach origin/main', 'git merge origin/main',
-    'cargo fmt --all', 'zola build', 'zola check', 'lychee --offline docs',
+    'zola build', 'zola check', "lychee --offline --config $trusted/lychee.toml docs",
     'adb devices', 'adb shell dumpsys window'
 )
 foreach ($c in $routine) { Check ((Get-Verdict $c) -eq 'allow') "allowed: $c (got $(Get-Verdict $c))" }
@@ -834,9 +858,32 @@ foreach ($c in "$trusted/record-goldens.ps1 -Pr 2001", "powershell -NoProfile -F
     "$trusted/record-goldens.ps1 -Branch 420-x") {
     Check ((Get-Verdict $c) -eq 'allow' -and (Get-Verdict $c 'PowerShell') -eq 'allow') "allowed: $c (got $(Get-Verdict $c) / $(Get-Verdict $c 'PowerShell'))"
 }
+# #2611: lychee reads ./lychee.toml, whose `preprocess` runs a command, so only the trusted config's line is allowed.
+Check (@($lists.allow) -cnotcontains 'Bash(lychee --offline *)') 'the bare "lychee --offline *" line is gone (a branch lychee.toml could run code)'
+Check (@($lists.allow) -ccontains 'Bash(lychee --offline --config {trusted}/lychee.toml *)') 'lychee is allowed only with --config from the trusted copy'
+foreach ($c in 'lychee --offline docs', 'lychee --offline public/', 'lychee --offline --config lychee.toml docs', 'lychee --offline --config scripts/fleet/lychee.toml docs',
+    'lychee --offline --config C:/x/scripts/fleet/lychee.toml docs') {
+    Check ((Get-Verdict $c) -eq 'ask' -and (Get-Verdict $c 'PowerShell') -eq 'ask') "still asks: $c (got $(Get-Verdict $c) / $(Get-Verdict $c 'PowerShell'))"
+}
+# Extra flags that load another config or a preprocess command are refused outright, even after the trusted --config.
+foreach ($c in 'lychee --offline --preprocess evil docs', "lychee --offline --config $trusted/lychee.toml --preprocess evil docs", "lychee --offline --config $trusted/lychee.toml -p evil docs",
+    "lychee --offline --config $trusted/lychee.toml --config lychee.toml docs", "lychee --offline --config $trusted/lychee.toml -c lychee.toml docs",
+    # #2628 review: clap's attached forms.
+    "lychee --offline --config $trusted/lychee.toml -pevil.cmd docs", "lychee --offline --config $trusted/lychee.toml -p=evil.cmd docs",
+    "lychee --offline --config $trusted/lychee.toml -clychee.toml docs", "lychee --offline --config $trusted/lychee.toml -c=lychee.toml docs",
+    "lychee --offline --config $trusted/lychee.toml --config=lychee.toml docs", "lychee --offline --config=lychee.toml docs") {
+    Check ((Get-Verdict $c) -eq 'deny') "refused: $c (got $(Get-Verdict $c))"
+}
+# Clustered short flags (-vp CMD) can't all be denied by shape, so any flag after the trusted config asks (#2628 review).
+foreach ($c in "lychee --offline --config $trusted/lychee.toml -vpevil.cmd docs", "lychee --offline --config $trusted/lychee.toml docs -v") {
+    Check ((Get-Verdict $c) -eq 'ask') "asked: $c (got $(Get-Verdict $c))"
+}
+Check ((Get-Verdict "lychee --offline --config $trusted/lychee.toml docs") -eq 'allow') 'the trusted lychee run stays allowed'
+# heavy.ps1 and prepush.ps1 stay unlisted (#2611): a branch's cargo build and tests are the policy of #2621, not this change.
+Check (@(@($lists.allow) | Where-Object { $_ -match 'heavy|prepush' }).Count -eq 0) 'no allow line names heavy.ps1 or prepush.ps1'
 # Another file of that name, or the script by a path the patterns don't name, still asks. Test-Rule matches one
 # call, not a compound command (Claude Code checks each part of a chain itself), so no chained case is tested.
-foreach ($c in 'scripts\fleet\record-goldens.ps1 -Pr 2001', 'C:/x/scripts/fleet/record-goldens.ps1 -Pr 2001', 'scripts/fleet/record-goldens.ps1 -Pr 2001', 'scripts/fleet/ready.ps1 -Pr 2349', 'powershell -NoProfile -File scripts/fleet/emu.ps1 restore', 'C:/Users/Seat/AppData/Local/mailcrane/fleet-trusted/scripts/fleet/../../../x/emu.ps1 restore',
+foreach ($c in 'scripts\fleet\record-goldens.ps1 -Pr 2001', 'C:/x/scripts/fleet/record-goldens.ps1 -Pr 2001', 'scripts/fleet/record-goldens.ps1 -Pr 2001', 'scripts/fleet/ready.ps1 -Pr 2349', 'scripts/fleet/clear.ps1 -Pr 12 -Sha abc', 'powershell -NoProfile -File scripts/fleet/clear.ps1 -Pr 12 -Sha abc', 'powershell -NoProfile -File scripts/fleet/emu.ps1 restore', 'C:/Users/Seat/AppData/Local/mailcrane/fleet-trusted/scripts/fleet/../../../x/emu.ps1 restore',
     'gh workflow run record-goldens.yml --ref 420-x -f compare=true -f pr=2001', 'gh workflow run ci.yml --ref 420-x') {
     Check ((Get-Verdict $c) -eq 'ask' -and (Get-Verdict $c 'PowerShell') -eq 'ask') "still asks: $c (got $(Get-Verdict $c) / $(Get-Verdict $c 'PowerShell'))"
 }
@@ -860,7 +907,7 @@ $bypasses = @(
     'git switch -qf main', 'git switch main -qf', 'git switch -C 420-x origin/main', 'git switch --orphan x',
     'git switch -c 420-x origin/main', 'git diff --no-index C:/Users/x/hosts.yml NUL',
     'git diff C:/Users/x/.credentials.json NUL', 'git diff --stat --no-index a b', 'git diff --ext-diff',
-    'cargo fmtx'
+    'cargo fmtx', 'cargo fmt --all', 'cargo fmt --all --check'
 )
 foreach ($c in $bypasses) {
     foreach ($tool in 'Bash', 'PowerShell') {

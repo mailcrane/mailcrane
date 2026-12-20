@@ -34,7 +34,8 @@ Not a heavy job: nothing is built and no heavy.ps1 slot is taken. Names reach th
 names of the shape <name>.test.ps1 or test-<name>.ps1 (letters, digits, dot, underscore, hyphen) that exist in
 -Dir are run.
 
-For the tests: -Dir is the folder of scripts and tests (default this script's folder). Without -Files the changed
+For the tests: -Dir is the folder of scripts and tests (default this script's folder; from the trusted copy, the
+working directory's repository's scripts/fleet). Without -Files the changed
 list comes from git and names are matched as scripts/fleet/<name>, so -Dir is meant to be the repository's folder.
 
 .EXAMPLE
@@ -49,10 +50,16 @@ param(
     [int] $TimeoutSeconds = 240
 )
 $ErrorActionPreference = 'Stop'
-if (-not $Dir) { $Dir = $PSScriptRoot }
+# From the trusted copy of scripts/fleet (#2611) the repository is the caller's, found from the working directory, and
+# so are the tests: by default they are the branch's scripts/fleet, never the copy's own, which would test origin/main's
+# scripts for the branch's changes and pass (#2628 review).
+$fromTrusted = Test-Path -LiteralPath (Join-Path $PSScriptRoot '.trusted-copy') -PathType Leaf
+if (-not $Dir) {
+    $Dir = if ($fromTrusted) { Join-Path (git rev-parse --show-toplevel).Trim() 'scripts/fleet' } else { $PSScriptRoot }
+}
 $Files = @($Files | ForEach-Object { "$_" -split ',' } | Where-Object { $_ })
 if ($Files.Count -eq 0) {
-    $root = (git -C $PSScriptRoot rev-parse --show-toplevel).Trim()
+    $root = (git -C $(if ($fromTrusted) { '.' } else { $PSScriptRoot }) rev-parse --show-toplevel).Trim()
     # A failed diff (no merge base) gives an empty list that would pass the push unchecked: stop instead (#1289).
     $ErrorActionPreference = 'Continue'
     $sinceBase = @(git -C $root diff --name-only --diff-filter=ACMR "$Base...HEAD" 2>$null)
