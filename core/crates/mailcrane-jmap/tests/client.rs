@@ -278,7 +278,10 @@ async fn a_redirect_with_a_user_name_or_password_is_refused() {
         .expect("other server");
     let server = FakeJmap::builder()
         .user("alice@example.org", "app-password")
-        .redirect_session_to_host(&format!("x:y@localhost:{}", other.addr().port()))
+        .redirect_session_to_url(&format!(
+            "https://x:y@localhost:{}/jmap/session",
+            other.addr().port()
+        ))
         .start()
         .await
         .expect("server");

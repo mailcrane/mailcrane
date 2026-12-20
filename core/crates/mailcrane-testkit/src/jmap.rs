@@ -459,6 +459,14 @@ impl FakeJmapBuilder {
         self.redirect_to = Some(host.to_owned());
         self
     }
+    /// `/.well-known/jmap` answers with a redirect to `url`, sent as the
+    /// `Location` exactly as given (#2567: a target with a user name or
+    /// password, which `redirect_session_to_host` can't spell).
+    pub fn redirect_session_to_url(mut self, url: &str) -> Self {
+        assert!(url.starts_with("https://"), "an absolute https URL: {url}");
+        self.redirect_to = Some(url.to_owned());
+        self
+    }
     /// The host the session object names in `apiUrl` and the templates
     /// (default `localhost`; the certificate also covers `127.0.0.1`).
     pub fn session_host(mut self, host: &str) -> Self {
@@ -1051,8 +1059,13 @@ impl Drop for FakeJmap {
 /// The absolute URL `redirect_session_to_host` sends `/.well-known/jmap` to.
 /// A `host` that already names a port (`localhost:4443`) keeps it, so a
 /// test can send the redirect to another port of the same host (#1189).
+/// A whole URL from `redirect_session_to_url` is sent as it is.
 fn redirect_target(config: &Config) -> Option<String> {
-    Some(session_url(config.redirect_to.as_deref()?, config.port))
+    let to = config.redirect_to.as_deref()?;
+    if to.starts_with("https://") {
+        return Some(to.to_owned());
+    }
+    Some(session_url(to, config.port))
 }
 
 /// `https://<host>[:port]/jmap/session`. A port is a colon after the name, or
