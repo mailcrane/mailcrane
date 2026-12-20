@@ -613,11 +613,15 @@ pub(crate) async fn get_following(
 /// Where a redirect from `current` leads: its `Location` resolved against
 /// `current` (RFC 9110 §10.2.2), which must stay on `https`. The caller
 /// decides with [`sends_credentials`] whether that hop gets the
-/// credentials.
+/// credentials. A target with a user name or password is refused (#2567):
+/// `get_following` returns the last hop, the session's relative `apiUrl`
+/// and templates resolve against it and would keep that userinfo, and the
+/// HTTP client may send it as Basic auth next to the account's own. The
+/// autoconfig probe refuses the same (`account/autoconfig/jmap.rs`).
 fn next_hop(current: &url::Url, location: Option<&str>) -> Result<url::Url, JmapError> {
     let next = location.ok_or(JmapError::Malformed)?;
     let next = current.join(next).map_err(|_| JmapError::InvalidUrl)?;
-    if next.scheme() != "https" {
+    if next.scheme() != "https" || !next.username().is_empty() || next.password().is_some() {
         return Err(JmapError::InvalidUrl);
     }
     Ok(next)
@@ -878,6 +882,20 @@ mod tests {
             next_hop(&u("https://alice.org.de/"), None),
             Err(JmapError::Malformed)
         );
+        // #2567: a target with a user name, a password or both is refused,
+        // absolute or relative to a host that had none.
+        for location in [
+            "https://x:y@alice.org.de/jmap/session",
+            "https://x@alice.org.de/jmap/session",
+            "https://:y@alice.org.de/jmap/session",
+            "//x:y@alice.org.de/jmap/session",
+        ] {
+            assert_eq!(
+                next_hop(&u("https://alice.org.de/"), Some(location)),
+                Err(JmapError::InvalidUrl),
+                "{location}"
+            );
+        }
     }
 
     /// #1678: every suffix of the Public Suffix List is a suffix, a private
