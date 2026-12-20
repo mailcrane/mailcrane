@@ -150,10 +150,13 @@ class UnsubscribeDialogTest {
     }
 
     @Test
-    fun aUrlTheCoreCantNameIsShownWhole() {
+    fun aUrlTheCoreCantNameIsNotNamedAsASite() {
+        // Not "This opens bank.example／login… in your browser" above "it can't be opened" (#2582 review).
         val url = "https://bank.example\uFF0Flogin.evil.example/u"
         showWeb(url, UnsubscribeMethod.WEB) { LinkCheck("", "", false, listOf(LinkWarning.UnsupportedScheme)) }
-        compose.onNodeWithText("opens \u2066$url\u2069 in your browser", substring = true).assertIsDisplayed()
+        compose.onNodeWithText("This is not a web link", substring = true).assertIsDisplayed()
+        compose.onAllNodesWithText("in your browser", substring = true).assertCountEquals(0)
+        compose.onAllNodesWithText("bank.example", substring = true).assertCountEquals(0)
     }
 
     @Test

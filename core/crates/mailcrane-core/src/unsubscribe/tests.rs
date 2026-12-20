@@ -80,6 +80,48 @@ fn without_the_post_header_there_is_no_one_click() {
 }
 
 #[test]
+fn an_https_uri_the_url_parser_rejects_is_not_offered() {
+    // A full-width solidus in the host (UTS 46 maps it to '/', which a host can't hold) and a port
+    // out of range pass the header's own checks but not `Url::parse` (#2582 review).
+    let ok = Some("mx.example.org; dkim=pass header.d=example.net");
+    for bad in [
+        "https://bank.example\u{FF0F}login.evil.example/u",
+        "https://example.net:99999/u",
+    ] {
+        assert!(url::Url::parse(bad).is_err(), "{bad}");
+        // With a mailto as well: the mailto is what's offered.
+        let list = format!("<{bad}>, <mailto:unsub@example.net>");
+        let o = options_from_raw(&raw(ok, "news@example.net", &list, POST)).expect("options");
+        assert_eq!(
+            (o.one_click.as_deref(), o.web.as_deref()),
+            (None, None),
+            "{bad}"
+        );
+        assert_eq!(
+            o.mailto.as_ref().map(|m| m.address.as_str()),
+            Some("unsub@example.net"),
+            "{bad}"
+        );
+        // Alone: nothing to offer.
+        let alone = format!("<{bad}>");
+        assert_eq!(
+            options_from_raw(&raw(ok, "news@example.net", &alone, POST)),
+            None,
+            "{bad}"
+        );
+        // A parseable https URI after it is the one offered.
+        let list = format!("<{bad}>, <https://example.net/u/2>");
+        let o = options_from_raw(&raw(ok, "news@example.net", &list, POST)).expect("options");
+        assert_eq!(
+            o.one_click.as_deref(),
+            Some("https://example.net/u/2"),
+            "{bad}"
+        );
+        assert_eq!(o.web.as_deref(), Some("https://example.net/u/2"), "{bad}");
+    }
+}
+
+#[test]
 fn messages_without_the_header_offer_nothing() {
     assert_eq!(options_from_raw(b"From: a@example.net\r\n\r\nHi\r\n"), None);
     assert_eq!(options_from_raw(b""), None);

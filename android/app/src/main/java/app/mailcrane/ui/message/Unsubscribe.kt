@@ -150,8 +150,10 @@ internal fun UnsubscribeDialog(
     // before the browser opens the page or the core posts to it.
     val web = method == UnsubscribeMethod.ONE_CLICK || method == UnsubscribeMethod.WEB
     val check = if (web) remember(info.webUrl, linkCheck) { linkCheck(info.webUrl.orEmpty()) } else null
-    // A URL the core can't name a host for is shown whole, as the link preview does (#2582 self-review).
-    val host = check?.displayHost.orEmpty().ifEmpty { info.webUrl.orEmpty() }
+    val host = check?.displayHost.orEmpty()
+    // A page the core can't read isn't named at all (#2582 review): only its warning is shown, with nothing to confirm.
+    // The core offers no such page (options_from_raw_for keeps only URIs the url crate parses), so this is a guard.
+    val unusable = check?.warnings?.contains(LinkWarning.UnsupportedScheme) == true
     val explanation =
         when (method) {
             UnsubscribeMethod.ONE_CLICK -> stringResource(R.string.unsubscribe_how_one_click, ltrIsolate(host))
@@ -164,7 +166,7 @@ internal fun UnsubscribeDialog(
         title = { Text(stringResource(R.string.unsubscribe_confirm_title, isolate(sender))) },
         text = {
             Column(Modifier.verticalScroll(rememberScrollState())) {
-                Text(explanation)
+                if (!unusable) Text(explanation)
                 for (warning in check?.warnings.orEmpty()) {
                     Text(
                         warningText(warning, host),
@@ -177,7 +179,7 @@ internal fun UnsubscribeDialog(
         },
         confirmButton = {
             // Not for a page the core says isn't a web link: the warning says it can't be opened (#2582 self-review).
-            if (check?.warnings?.contains(LinkWarning.UnsupportedScheme) != true) {
+            if (!unusable) {
                 TextButton(onClick = onConfirm) { Text(stringResource(R.string.unsubscribe_button)) }
             }
         },
