@@ -1,7 +1,7 @@
 package app.mailcrane.ui.message
 
-import android.net.Uri
 import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.ExperimentalLayoutApi
 import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.Row
@@ -11,11 +11,13 @@ import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
@@ -24,7 +26,10 @@ import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.unit.dp
 import app.mailcrane.R
+import app.mailcrane.core.LinkCheck
+import app.mailcrane.core.LinkWarning
 import app.mailcrane.core.UnsubscribeInfo
+import app.mailcrane.core.checkUrl
 import app.mailcrane.ui.text.isolate
 import app.mailcrane.ui.text.ltrIsolate
 
@@ -41,9 +46,6 @@ data class UnsubscribeEmail(
     val onEdit: () -> Unit,
 )
 
-/** The host of an unsubscribe page, for the confirmation ("example.net"). */
-internal fun unsubscribeHost(url: String?): String = url?.let { Uri.parse(it).host }.orEmpty()
-
 /**
  * "Unsubscribe" under the message header (M4-10). Tapping asks first, saying which method will be used;
  * nothing happens until the user confirms.
@@ -56,6 +58,8 @@ internal fun UnsubscribeAction(
     email: UnsubscribeEmail? = null,
     /** An unsubscribe email for this message is on its way (#1089 review). */
     sending: Boolean = false,
+    /** Where the unsubscribe page really goes (#2582); the core's check, faked in tests. */
+    linkCheck: (String) -> LinkCheck = ::checkUrl,
 ) {
     val method = unsubscribeMethod(info) ?: return
     var asking by rememberSaveable { mutableStateOf(false) }
@@ -77,6 +81,7 @@ internal fun UnsubscribeAction(
                 onConfirm()
             },
             onDismiss = { asking = false },
+            linkCheck = linkCheck,
             email =
                 email?.let { e ->
                     e.copy(
@@ -102,6 +107,7 @@ internal fun UnsubscribeDialog(
     onConfirm: () -> Unit,
     onDismiss: () -> Unit,
     email: UnsubscribeEmail? = null,
+    linkCheck: (String) -> LinkCheck = ::checkUrl,
 ) {
     val sender = info.sender.ifBlank { stringResource(R.string.message_unknown_sender) }
     val to = info.mailto?.address
@@ -139,26 +145,44 @@ internal fun UnsubscribeDialog(
         )
         return
     }
+    // The page is named as the link preview names a tapped link's site (#2582): the core's display host, in punycode
+    // when its Unicode form could pass for another site, with the same warnings. This dialog is the only check
+    // before the browser opens the page or the core posts to it.
+    val web = method == UnsubscribeMethod.ONE_CLICK || method == UnsubscribeMethod.WEB
+    val check = if (web) remember(info.webUrl, linkCheck) { linkCheck(info.webUrl.orEmpty()) } else null
+    val host = check?.displayHost.orEmpty()
+    // A page the core can't read isn't named at all (#2582 review): only its warning is shown, with nothing to confirm.
+    // The core offers no such page (options_from_raw_for keeps only URIs the url crate parses), so this is a guard.
+    val unusable = check?.warnings?.contains(LinkWarning.UnsupportedScheme) == true
     val explanation =
         when (method) {
-            UnsubscribeMethod.ONE_CLICK ->
-                stringResource(
-                    R.string.unsubscribe_how_one_click,
-                    ltrIsolate(unsubscribeHost(info.webUrl)),
-                )
+            UnsubscribeMethod.ONE_CLICK -> stringResource(R.string.unsubscribe_how_one_click, ltrIsolate(host))
             UnsubscribeMethod.EMAIL ->
                 stringResource(R.string.unsubscribe_how_email, ltrIsolate(info.mailto?.address.orEmpty()))
-            UnsubscribeMethod.WEB ->
-                stringResource(
-                    R.string.unsubscribe_how_web,
-                    ltrIsolate(unsubscribeHost(info.webUrl)),
-                )
+            UnsubscribeMethod.WEB -> stringResource(R.string.unsubscribe_how_web, ltrIsolate(host))
         }
     AlertDialog(
         onDismissRequest = onDismiss,
         title = { Text(stringResource(R.string.unsubscribe_confirm_title, isolate(sender))) },
-        text = { Text(explanation) },
-        confirmButton = { TextButton(onClick = onConfirm) { Text(stringResource(R.string.unsubscribe_button)) } },
+        text = {
+            Column(Modifier.verticalScroll(rememberScrollState())) {
+                if (!unusable) Text(explanation)
+                for (warning in check?.warnings.orEmpty()) {
+                    Text(
+                        warningText(warning, host),
+                        style = MaterialTheme.typography.bodyMedium,
+                        color = MaterialTheme.colorScheme.error,
+                        modifier = Modifier.padding(top = 12.dp),
+                    )
+                }
+            }
+        },
+        confirmButton = {
+            // Not for a page the core says isn't a web link: the warning says it can't be opened (#2582 self-review).
+            if (!unusable) {
+                TextButton(onClick = onConfirm) { Text(stringResource(R.string.unsubscribe_button)) }
+            }
+        },
         dismissButton = { TextButton(onClick = onDismiss) { Text(stringResource(R.string.unsubscribe_cancel)) } },
     )
 }

@@ -124,7 +124,14 @@ pub fn options_from_raw_for(
         .unwrap_or_default()
         .iter()
         .any(|d| dkim_aligned(d, from_domain));
-    let first_https = list.https.first().cloned();
+    // Only a URI the url crate parses (#2582 review): one it rejects, such as a host with a
+    // full-width solidus, can be neither posted to nor named by `check_link`, so offering it would
+    // leave a confirmation with nothing to confirm and hide the mailto behind it.
+    let first_https = list
+        .https
+        .iter()
+        .find(|u| url::Url::parse(u).is_ok())
+        .cloned();
     let options = UnsubscribeOptions {
         sender,
         one_click: if list.one_click && authenticated {

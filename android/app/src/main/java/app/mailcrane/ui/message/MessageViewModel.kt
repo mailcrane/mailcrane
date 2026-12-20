@@ -1189,6 +1189,8 @@ class MessageViewModel
                     }
                 }
                 UnsubscribeMethod.WEB -> {
+                    // Not through checkTappedLink, as a tapped link is: the confirmation the user just accepted
+                    // named this page by the core's check_link, with its warnings (#2582).
                     val url = info.webUrl ?: return
                     viewModelScope.launch { effects.post(MessageEffect.OpenUnsubscribePage(url)) }
                 }

@@ -25,3 +25,10 @@ object CoreLinkChecker : LinkChecker {
         links: List<LinkText>,
     ): LinkCheck = checkTappedLink(tapped, target, links)
 }
+
+/**
+ * Where [url] really goes, when no link text was seen (#2582): the core's `check_link` with no text, as the
+ * Unsubscribe confirmation names its page. Its `displayHost` is punycode when the Unicode form could pass for
+ * another site.
+ */
+fun checkUrl(url: String): LinkCheck = checkLink(url, null)

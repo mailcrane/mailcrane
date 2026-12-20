@@ -116,6 +116,34 @@ fn mixed_script_shows_punycode() {
 }
 
 #[test]
+fn a_slash_look_alike_in_the_host_shows_in_punycode() {
+    // #2582: U+2044 reads as "bank.example/login", but the host is a
+    // subdomain of evil.example. The A-label is RFC 3492 Punycode of the
+    // label as written (UTS #46 leaves U+2044 as it is).
+    let c = check_link("https://bank.example\u{2044}login.evil.example/u", None);
+    assert_eq!(c.ascii_host, "bank.xn--examplelogin-xk0g.evil.example");
+    assert_eq!(c.display_host, c.ascii_host);
+    assert!(
+        c.warnings.contains(&LinkWarning::MixedScript),
+        "{:?}",
+        c.warnings
+    );
+    // The other slashes and a dot leader: whatever the host becomes, it is
+    // never shown with the look-alike, and a slash is never shown at all.
+    for look in ['\u{2215}', '\u{FF0F}', '\u{2024}'] {
+        let c = check_link(
+            &format!("https://bank.example{look}login.evil.example/u"),
+            None,
+        );
+        assert!(
+            !c.display_host.contains([look, '/']),
+            "{look:?}: {}",
+            c.display_host
+        );
+    }
+}
+
+#[test]
 fn unknown_script_counts_as_mixed() {
     // Ethiopic is not in the table.
     let c = check_link("https://\u{1200}\u{1201}.example.com/", None);

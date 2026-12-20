@@ -79,8 +79,9 @@ fun LinkPreviewDialog(
     )
 }
 
+/** A [LinkWarning] as the user reads it; the Unsubscribe confirmation shows the same ones (#2582). */
 @Composable
-private fun warningText(
+internal fun warningText(
     warning: LinkWarning,
     host: String,
 ): String =
