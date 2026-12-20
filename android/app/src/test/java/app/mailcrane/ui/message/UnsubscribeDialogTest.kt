@@ -1,9 +1,9 @@
 package app.mailcrane.ui.message
 
 import android.app.Application
+import androidx.compose.ui.test.assertCountEquals
 import androidx.compose.ui.test.assertIsDisplayed
 import androidx.compose.ui.test.junit4.createComposeRule
-import androidx.compose.ui.test.assertCountEquals
 import androidx.compose.ui.test.onAllNodesWithText
 import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performClick
@@ -120,8 +120,7 @@ class UnsubscribeDialogTest {
     fun theWebWayNamesASlashLookalikeInPunycodeWithTheWarning() = assertLookalikeNamed(UnsubscribeMethod.WEB)
 
     @Test
-    fun theOneClickWayNamesASlashLookalikeInPunycodeWithTheWarning() =
-        assertLookalikeNamed(UnsubscribeMethod.ONE_CLICK)
+    fun theOneClickWayNamesASlashLookalikeInPunycodeWithTheWarning() = assertLookalikeNamed(UnsubscribeMethod.ONE_CLICK)
 
     @Test
     fun aPlainHostIsNamedWithNoWarning() {
