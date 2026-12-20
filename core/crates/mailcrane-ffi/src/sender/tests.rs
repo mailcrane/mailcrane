@@ -77,11 +77,48 @@ fn a_joiner_an_idn_domain_allows_shows_in_the_row() {
     let shown = crate::messages::address_line(&padded);
     assert!(!shown.contains('\u{200d}'), "{shown:?}");
     assert!(shown.contains('\u{FFFD}'));
-    // A name that is the sender's own IDN address: the row checks the name
-    // as shown, which display_line strips of its joiner, so it still falls
-    // back to the address; deferred to #2616. The raw-name check (the
-    // reader's banner) is right: phishing::display_name tests (#2614).
+    // A name that is the sender's own IDN address shows (#2616); see
+    // `a_name_keeps_the_joiners_its_script_needs`.
     assert_eq!(sender_label(Some(persian), Some(persian)), persian);
+}
+
+/// #2616: a name with a ZWNJ or ZWJ its script needs is shown with it, and
+/// one that is the sender's own IDN address with an allowed ZWNJ is not
+/// blanked. A name claiming another organisation through a joiner in a
+/// Latin label still is: the check drops that joiner (#2614).
+#[test]
+fn a_name_keeps_the_joiners_its_script_needs() {
+    let word = "\u{0645}\u{06cc}\u{200c}\u{062e}\u{0648}\u{0627}\u{0647}\u{0645}";
+    let own = format!("ali@{word}.ir");
+    assert_eq!(shown_sender_name(word, &own), word);
+    assert_eq!(sender_label(Some(word), Some(&own)), word);
+    let conjunct = "\u{0915}\u{094d}\u{200d}\u{0937}";
+    assert_eq!(shown_sender_name(conjunct, REAL), conjunct);
+    // The sender's own address as its name: the same organisation.
+    assert_eq!(shown_sender_name(&own, &own), own);
+    assert_eq!(sender_label(Some(&own), Some(&own)), own);
+    // The same name from the domain without the joiner, another
+    // registrable domain, is blanked, so the row shows that address.
+    let without = "ali@\u{0645}\u{06cc}\u{062e}\u{0648}\u{0627}\u{0647}\u{0645}.ir";
+    assert_eq!(shown_sender_name(&own, without), "");
+    assert_eq!(sender_label(Some(&own), Some(without)), without);
+
+    // A joiner in a Latin label is dropped by the check, so this name
+    // claims ceo@example.com: blanked from another organisation, kept (with
+    // its joiner, as display_line shows it) from example.com itself.
+    let latin = "ceo@exa\u{200c}mple.com";
+    assert_eq!(shown_sender_name(latin, "x@example.net"), "");
+    assert_eq!(shown_sender_name(latin, "ceo@example.com"), latin);
+    // Under a right-to-left override, and padded past the check's cap with
+    // joiners (a run counts once there; display_line cuts the shown name
+    // before its address).
+    let rlo = format!("\u{202E}{}", latin.chars().rev().collect::<String>());
+    assert_eq!(shown_sender_name(&rlo, "x@example.net"), "");
+    let padded = format!("{}{latin}", "\u{200c}".repeat(10_000));
+    assert_eq!(shown_sender_name(&padded, "x@example.net"), "");
+    // A quoted local part holding a ZWNJ, the Persian domain after it.
+    let quoted = format!("\"a\u{200c}b\"@{word}.ir");
+    assert_eq!(shown_sender_name(&quoted, &own), quoted);
 }
 
 const FORGED: &str = "ceo@compa\u{1b}ny.example.com";
