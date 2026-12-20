@@ -3542,6 +3542,34 @@ b@example.net"
         assert_eq!(display_line("שלום"), "שלום", "right-to-left letters stay");
     }
 
+    /// #2616: a name keeps the ZWNJ and ZWJ its script needs (a Persian
+    /// word, an Indic conjunct, an emoji sequence), anywhere in it. Only
+    /// controls and bidi controls go; other invisibles stay (#2555, the
+    /// lead's option A on #2616), and the sender check reads the name
+    /// with its joiners (`sender::shown_sender_name`).
+    #[test]
+    fn display_line_keeps_joiners() {
+        for kept in [
+            // Persian "می‌خواهم": ZWNJ after the prefix.
+            "\u{0645}\u{06cc}\u{200c}\u{062e}\u{0648}\u{0627}\u{0647}\u{0645}",
+            // Devanagari half form: virama, ZWJ.
+            "\u{0915}\u{094d}\u{200d}\u{0937}",
+            // A family emoji: ZWJ between the people.
+            "\u{1F468}\u{200d}\u{1F469}\u{200d}\u{1F467}",
+            // At either end, two in a row, between Latin letters.
+            "\u{200c}\u{0645}\u{06cc}\u{200c}",
+            "\u{0645}\u{200c}\u{200c}\u{06cc}",
+            "exa\u{200c}mple a\u{200d}b",
+        ] {
+            assert_eq!(display_line(kept), kept, "{kept:?}");
+        }
+        // With a bidi control in it, only the control goes.
+        assert_eq!(
+            display_line("\u{202e}\u{0645}\u{06cc}\u{200c}\u{062e}"),
+            "\u{0645}\u{06cc}\u{200c}\u{062e}"
+        );
+    }
+
     /// #2561: an address shows each character no address can hold as
     /// U+FFFD, in place, and keeps the rest; the cut comes after, at most
     /// one line of replacement characters.
