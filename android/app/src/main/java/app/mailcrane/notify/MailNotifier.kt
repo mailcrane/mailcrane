@@ -168,13 +168,19 @@ class MailNotifier
          * ([SnoozeNotifier.withdrawShownContent]) and each summary left empty ([sweepSummaries]). Never throws.
          */
         override fun withdrawShownContent() {
-            try {
-                for (sbn in activeMail().filterNot(::isSummary)) {
-                    if (sbn.notification.extras?.getBoolean(EXTRA_CONTENT_HIDDEN, false) == true) continue
-                    manager.cancel(sbn.tag, sbn.id)
+            val shown =
+                try {
+                    activeMail().filterNot(::isSummary)
+                } catch (_: RuntimeException) {
+                    emptyList()
                 }
-            } catch (_: RuntimeException) {
-                // The system refused: the next time a setting hides content it tries again, and nothing to log.
+            for (sbn in shown) {
+                if (sbn.notification.extras?.getBoolean(EXTRA_CONTENT_HIDDEN, false) == true) continue
+                try {
+                    manager.cancel(sbn.tag, sbn.id)
+                } catch (_: RuntimeException) {
+                    // The system refused this one: the rest are still taken away, and nothing to log.
+                }
             }
             SnoozeNotifier.withdrawShownContent(context)
             sweepSummaries(keepSummariesOf = emptySet())

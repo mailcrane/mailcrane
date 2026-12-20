@@ -62,8 +62,9 @@ interface NotificationShade {
     /**
      * Takes away every notification that shows a sender or Subject: the new-mail ones posted without
      * hideContent, and the "Back from snooze" notices likewise (#2581). Then, as [sweepSummaries] with no
-     * account kept, each summary left with no notification under it. Call it only where nothing is posting
-     * meanwhile. Never throws.
+     * account kept, each summary left with no notification under it. Call it only where no new-mail
+     * notification is posting meanwhile; a snooze notice posted with content during it is taken away by
+     * its own poster, which reads the settings again once posted. Never throws.
      */
     fun withdrawShownContent()
 }

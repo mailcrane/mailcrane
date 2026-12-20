@@ -213,6 +213,10 @@ internal val wakeScheduleGate = WakeScheduleGate()
  * Posts "Back from snooze" notices as the user's settings allow when each wake posts them (#1421):
  * nothing while the in-app notifications switch is off, and no sender or subject while hide-content or
  * the app lock is on. The settings are read on every call, so a change applies to the next wake.
+ *
+ * Posted with content, the gate is read again afterwards (#2581): hiding turned on between the first
+ * read and the post may have been swept by [app.mailcrane.notify.NewMailChecker] before this notice was
+ * there, which does not hold [noticeLock], so this takes away what it just showed itself.
  */
 internal fun gatedSnoozeNotices(
     context: Context,
@@ -220,7 +224,11 @@ internal fun gatedSnoozeNotices(
 ): suspend (List<WokenMessage>) -> List<Long> =
     { woken ->
         val gate = settings.notificationGate()
-        SnoozeNotifier.notify(context, woken, gate.enabled, gate.hideContent)
+        val handled = SnoozeNotifier.notify(context, woken, gate.enabled, gate.hideContent)
+        if (gate.enabled && !gate.hideContent && settings.notificationGate().hideContent) {
+            SnoozeNotifier.withdrawShownContent(context)
+        }
+        handled
     }
 
 /**
@@ -710,7 +718,7 @@ object SnoozeNotifier {
             try {
                 system.cancel(TAG, sbn.id)
             } catch (_: RuntimeException) {
-                // The system refused: the next time a setting hides content it tries again, and nothing to log.
+                // The system refused this one: the rest are still taken away, and nothing to log.
             }
         }
     }
