@@ -39,7 +39,8 @@ impl From<core::ComposeIdentity> for ComposeIdentity {
 #[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
 pub struct IdentitySummary {
     pub identity_id: String,
-    /// May be empty: show the address alone then.
+    /// May be empty: show the address alone then. As From sends it: one
+    /// the server set with a bidi override comes without it (#1831).
     pub name: String,
     /// The address, or `*@domain` for a wildcard identity, which the
     /// picker never lists as an address (`is_wildcard`).
@@ -59,7 +60,7 @@ pub struct IdentitySummary {
 fn summary(i: &StoredIdentity) -> IdentitySummary {
     IdentitySummary {
         identity_id: i.identity_id.clone(),
-        name: i.name.clone(),
+        name: mailcrane_core::account::display_name::shown_display_name(&i.name),
         email: i.email.clone(),
         is_wildcard: i.email.starts_with("*@"),
         bcc: core::identity_entries(&i.bcc),
@@ -138,6 +139,32 @@ mod tests {
             email: email.into(),
             ..StoredIdentity::default()
         }
+    }
+
+    /// #1831: an identity name the server set with a bidi override is listed
+    /// for the From picker as From sends it.
+    #[test]
+    fn an_identity_name_with_a_bidi_override_is_listed_without_it() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("i.db").to_string_lossy().into_owned();
+        let store = Store::open(&path).expect("store");
+        let a = jmap_account(&store);
+        let list = vec![
+            StoredIdentity {
+                name: "Ann \u{202E}moc".into(),
+                ..identity("id-1", "alice@example.org")
+            },
+            StoredIdentity {
+                name: "\u{2066}\u{2069}".into(),
+                ..identity("id-2", "ann@example.org")
+            },
+        ];
+        store
+            .apply_jmap_identities(a, &IdentityChange::Full(list), "s1")
+            .expect("stored");
+        let got = list_identities(path, a.0).expect("identities");
+        let names: Vec<_> = got.iter().map(|i| i.name.as_str()).collect();
+        assert_eq!(names, ["Ann moc", ""]);
     }
 
     #[test]

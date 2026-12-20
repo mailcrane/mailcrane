@@ -26,7 +26,10 @@ pub enum SuggestField {
 pub struct ValueSuggestion {
     /// What picking it fills in, as the engine will compare it.
     pub value: String,
-    /// The sender's or identity's display name, as stored; empty for others.
+    /// The display name: a correspondent's as stored, the account's own and
+    /// its identities' as shown (`shown_display_name`, #1831; one that
+    /// cleans to nothing takes another row's name for the same address);
+    /// empty when there is none.
     pub name: String,
     /// Messages it was seen on (0 for the account's own addresses).
     pub messages: u32,
@@ -208,9 +211,11 @@ fn recipients(
     offered: &dyn Fn(&str) -> bool,
 ) -> Result<Vec<ValueSuggestion>, StoreError> {
     let p = fold(prefix.trim());
+    // The name as the app shows it everywhere else (#1831): a name stored
+    // before #1775, or a server's identity name, can carry bidi controls.
     let own_row = |email: &str, name: &str| ValueSuggestion {
         value: email.trim().to_lowercase(),
-        name: name.to_owned(),
+        name: crate::account::display_name::shown_display_name(name),
         messages: 0,
         newest: 0,
     };
@@ -951,6 +956,46 @@ mod tests {
         assert_eq!(
             values(&got),
             [("other@example.com", 0), ("erin@example.com", 1)]
+        );
+    }
+
+    /// #1831 review: the account's and its identities' names are offered as
+    /// the app shows them, without what reorders them.
+    #[test]
+    fn own_names_are_offered_without_bidi_controls() {
+        let store = Store::open_in_memory().expect("store");
+        let a = account(&store, "me@example.org");
+        store
+            .set_account_display_name(a, "Ann \u{202E}moc")
+            .expect("stored as an older build did");
+        store
+            .apply_jmap_identities(
+                a,
+                &IdentityChange::Full(vec![StoredIdentity {
+                    identity_id: "i1".into(),
+                    name: "Sales \u{2066}team\u{2069}".into(),
+                    email: "sales@example.org".into(),
+                    reply_to: Vec::new(),
+                    bcc: Vec::new(),
+                    text_signature: String::new(),
+                    html_signature: String::new(),
+                    may_delete: true,
+                }]),
+                "s1",
+            )
+            .expect("identities");
+        let got =
+            suggest_values(&store, Some(a), SuggestField::ToOrCc, "", 50, &|_| true).expect("ok");
+        let names: Vec<_> = got
+            .iter()
+            .map(|s| (s.value.as_str(), s.name.as_str()))
+            .collect();
+        assert_eq!(
+            names,
+            [
+                ("me@example.org", "Ann moc"),
+                ("sales@example.org", "Sales team")
+            ]
         );
     }
 }

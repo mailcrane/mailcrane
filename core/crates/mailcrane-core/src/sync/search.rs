@@ -236,9 +236,13 @@ pub(super) fn in_scope(
         }
     }
     if let Some(name) = &query.account {
-        let named = store
-            .get_account(account)?
-            .is_some_and(|a| has(&a.details.email, name) || has(&a.details.display_name, name));
+        // The name as the app shows it (#1831), so `account:` finds what
+        // the user reads; the stored one too, as the local search's SQL
+        // reads it.
+        let named = store.get_account(account)?.is_some_and(|a| {
+            let shown = crate::account::display_name::shown_display_name(&a.details.display_name);
+            has(&a.details.email, name) || has(&shown, name) || has(&a.details.display_name, name)
+        });
         if !named {
             return Ok(false);
         }
@@ -310,4 +314,60 @@ pub fn drop_other_copies(
         .zip(keep)
         .filter_map(|(m, keep)| keep.then_some(m))
         .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use mailcrane_store::{NewAccount, NewFolder, Security};
+
+    /// #1831 review: `account:` finds an account by the name the app shows,
+    /// a stored name with a bidi override included, and still by the stored
+    /// name and the address.
+    #[test]
+    fn account_filter_finds_the_name_as_shown() {
+        let store = Store::open_in_memory().expect("store");
+        let account = store
+            .insert_account(&NewAccount {
+                display_name: "Ann".into(),
+                email: "ann@example.org".into(),
+                imap_host: "localhost".into(),
+                imap_port: 993,
+                imap_security: Security::Tls,
+                smtp_host: "localhost".into(),
+                smtp_port: 587,
+                smtp_security: Security::Starttls,
+                username: "ann".into(),
+            })
+            .expect("account");
+        store
+            .set_account_display_name(account, "Ann \u{202E}moc")
+            .expect("stored as an older build did");
+        let folder = store
+            .upsert_folder(&NewFolder {
+                account_id: account,
+                remote_name: "INBOX".into(),
+                display_name: "INBOX".into(),
+                delimiter: Some("/".into()),
+                role: None,
+                uidvalidity: None,
+                uidnext: None,
+                highestmodseq: None,
+                is_subscribed: true,
+                selectable: true,
+                virtual_role: None,
+            })
+            .expect("folder");
+        let keeps = |name: &str| {
+            let query = SearchQuery {
+                account: Some(name.into()),
+                ..SearchQuery::default()
+            };
+            in_scope(&store, account, folder, &query).expect("scope")
+        };
+        assert!(keeps("ann moc"));
+        assert!(keeps("Ann \u{202E}moc"));
+        assert!(keeps("example.org"));
+        assert!(!keeps("Bob"));
+    }
 }

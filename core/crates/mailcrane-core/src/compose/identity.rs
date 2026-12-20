@@ -154,20 +154,20 @@ fn addresses(list: &[mailcrane_store::IdentityAddress]) -> Vec<Address> {
         .collect()
 }
 
-/// A name as From carries it (#1775): without what makes it read
-/// reordered (bidi overrides, embeddings and isolates, and RLM and ALM in a
-/// name with no right-to-left letter, [`mailcrane_mime::strip_name_reordering`]),
-/// trimmed, `None` when nothing is left to show (only white space and marks
-/// would give a blank display name). Setup and Your name refuse those
+/// A name as From carries it (#1775): as the screens show it
+/// ([`crate::account::display_name::shown_display_name`], #1831), without
+/// what makes it read reordered (bidi overrides, embeddings and isolates,
+/// and RLM and ALM in a name with no right-to-left letter), trimmed, `None`
+/// when nothing is left to show (only white space and marks would give a
+/// blank display name). Setup and Your name refuse those
 /// characters now, but a name stored before #1775 may hold one, and it would
 /// make From read differently for every recipient. Other marks are kept.
 /// A JMAP identity's name has every bidi control, marks included, removed
 /// as it is read from the server (mailcrane-jmap `submission.rs`
 /// `clean_text`); this covers it again if one was stored another way.
 fn from_name(name: &str) -> Option<String> {
-    let clean = mailcrane_mime::strip_name_reordering(name);
-    let clean = clean.trim();
-    (!crate::account::setup::name_is_blank(clean)).then(|| clean.to_owned())
+    let shown = crate::account::display_name::shown_display_name(name);
+    (!shown.is_empty()).then_some(shown)
 }
 
 /// The sender for a message of `account` (whose details are `name` and
