@@ -362,6 +362,7 @@ Get-ChildItem Env: | Where-Object { `$_.Name -match $(ConvertTo-Quoted $Inherite
 `$env:DEV_SYNC_SEAT = $(ConvertTo-Quoted $Seat)
 `$env:CARGO_TARGET_DIR = $(ConvertTo-Quoted $Target)
 `$env:ENABLE_CLAUDEAI_MCP_SERVERS = 'false'
+`$env:MAILCRANE_FLEET_TRUSTED = $(ConvertTo-Quoted (Get-TrustedFleetScripts))
 Remove-Item -ErrorAction SilentlyContinue -LiteralPath (Join-Path `$env:LOCALAPPDATA "mailcrane\wake-gate-$Seat.json"), (Join-Path `$env:LOCALAPPDATA "mailcrane\wake-gate-$Seat.pending.json")
 $CacheText
 claude $argText $(ConvertTo-Quoted $Prompt)
@@ -589,10 +590,6 @@ function Update-TrustedFleet([string] $Repo, [string] $TrustedRoot, [string] $Re
     }
     $sha = "$(& git -C $Repo rev-parse --verify --quiet "$Ref^{commit}" 2>$null)".Trim()
     if ($LASTEXITCODE -ne 0 -or -not $sha) { throw "no $Ref to copy from" }
-    # Already this commit and complete: nothing to swap, so two restarts at once, or a seat running a script
-    # meanwhile, never meet a half-made copy.
-    $marker = Join-Path $full 'scripts\fleet\.trusted-copy'
-    if ((Test-Path -LiteralPath $marker) -and ((Get-Content -Raw -LiteralPath $marker).Trim() -eq $sha) -and (Test-TrustedCopyComplete $full)) { return $sha }
     $stage = "$full.new-$PID"
     if (Test-Path -LiteralPath $stage) { Remove-TrustedTree $stage }
     New-Item -ItemType Directory -Force -Path $stage | Out-Null
@@ -604,6 +601,14 @@ function Update-TrustedFleet([string] $Repo, [string] $TrustedRoot, [string] $Re
         Remove-Item -LiteralPath $zip -Force
         if (-not (Test-TrustedCopyComplete $stage)) { throw "$Ref has no scripts/fleet with ready.ps1, emu.ps1 and record-goldens.ps1" }
         [IO.File]::WriteAllText((Join-Path $stage 'scripts\fleet\.trusted-copy'), "$sha`n", (New-Object Text.UTF8Encoding $false))
+        # The copy in place is checked against what was just extracted from the commit, file by file (names and
+        # contents, the marker included), so an edited, added or deleted file is replaced at every start and
+        # restart, not only when the commit moves. An identical copy is left alone: nothing to swap, so two
+        # restarts at once, or a seat running a script meanwhile, never meet a half-made copy.
+        if ((Test-Path -LiteralPath $full) -and (Test-TrustedCopyComplete $full) -and ((Get-TreeFingerprint $full) -ceq (Get-TreeFingerprint $stage))) {
+            Remove-TrustedTree $stage
+            return $sha
+        }
         foreach ($f in Get-ChildItem -LiteralPath $stage -Recurse -File) { $f.IsReadOnly = $true }
         # The old copy is renamed aside first and removed after the new one is in place, so the folder is missing
         # only for the instant of two renames.
@@ -617,6 +622,16 @@ function Update-TrustedFleet([string] $Repo, [string] $TrustedRoot, [string] $Re
         throw
     }
     return $sha
+}
+
+# Every file under a folder as "relative path<TAB>SHA-256" lines, sorted: two trees with the same text are the same.
+function Get-TreeFingerprint([string] $Root) {
+    $base = (Resolve-Path -LiteralPath $Root).Path.TrimEnd('\')
+    $lines = foreach ($f in Get-ChildItem -LiteralPath $base -Recurse -File -Force) {
+        $rel = $f.FullName.Substring($base.Length + 1)
+        "$rel`t$((Get-FileHash -LiteralPath $f.FullName -Algorithm SHA256).Hash)"
+    }
+    return (@($lines | Sort-Object -CaseSensitive) -join "`n")
 }
 
 # The three scripts the allow lines name are all there.

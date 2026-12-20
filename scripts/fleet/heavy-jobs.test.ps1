@@ -297,6 +297,16 @@ Start-Sleep -Seconds 120
     # 4. Stop-HeavyJob with no such job says so and stops nothing.
     Check (-not (Stop-HeavyJob $PID 1)) 'Stop-HeavyJob without a job returns false'
     Check ([bool](Get-Process -Id $PID -ErrorAction SilentlyContinue)) 'and stops nothing'
+    # The free-disk check reads the checkout's drive when heavy.ps1 runs from the trusted copy (#2594).
+    $dcScripts = Join-Path $tmp 'dc-trusted\scripts\fleet'
+    $dcPlain = Join-Path $tmp 'dc-plain\scripts\fleet'
+    New-Item -ItemType Directory -Force $dcScripts, $dcPlain | Out-Null
+    Set-Content -LiteralPath (Join-Path $dcScripts '.trusted-copy') -Value 'abc'
+    Check ((Get-DiskCheckPath $dcScripts 'D:\work\repo') -ceq 'D:\work\repo') 'from the trusted copy the disk check reads the working checkout'
+    Check ((Get-DiskCheckPath $dcPlain 'D:\work\repo') -ceq $dcPlain) 'from a checkout the disk check reads the script folder'
+    Check ((Get-DiskCheckPath $dcScripts '') -ceq $dcScripts) 'with no working folder the disk check falls back to the script folder'
+    $heavySrc = Get-Content -Raw -LiteralPath $heavy
+    Check ($heavySrc -match 'GetPathRoot\(\(Get-DiskCheckPath \$PSScriptRoot \(Get-WorkDir\)\)\)') 'heavy.ps1 takes the disk-check drive from Get-DiskCheckPath'
 } finally {
     foreach ($g in $grandPids) { if ($g) { Stop-Process -Id $g -Force -ErrorAction SilentlyContinue } }
     # Whatever else runs from this test's own folder (the stand-in sccache.exe and fastchild.exe copies, however

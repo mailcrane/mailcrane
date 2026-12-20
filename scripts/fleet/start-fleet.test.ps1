@@ -264,6 +264,7 @@ $connectorsFile = Join-Path $tmp 'claude-connectors.txt'
 [IO.File]::WriteAllText("$bin\claude.ps1", "ConvertTo-Json -InputObject @(`$args) | Set-Content -Encoding UTF8 -LiteralPath '$argsFile'`n(Get-ChildItem Env: | Where-Object { `$_.Name -like 'CLAUDE*' } | ForEach-Object { `$_.Name }) -join ',' | Set-Content -Encoding UTF8 -LiteralPath '$envFile'`n`"[`$env:ENABLE_CLAUDEAI_MCP_SERVERS]`" | Set-Content -Encoding UTF8 -LiteralPath '$connectorsFile'`n", $utf8)
 $prompt = $loop + $unattendedNote
 $command = New-SeatWindowCommand 'dev1' $un $prompt "C:\it's\target-dev1"
+Check ($command -match [regex]::Escape("`$env:MAILCRANE_FLEET_TRUSTED = '$(Get-TrustedFleetScripts)'")) 'a seat window exports the trusted copy''s scripts folder as MAILCRANE_FLEET_TRUSTED'
 $encoded = [Convert]::ToBase64String([Text.Encoding]::Unicode.GetBytes("`$ProgressPreference = 'SilentlyContinue'`n`$env:PATH = '$bin;' + `$env:PATH`n" + $command))
 # #1009: the window inherits a parent Claude session's variables (start-fleet run from the lead's shell).
 $inherited = [ordered]@{ CLAUDE_CODE_CHILD_SESSION = 'parent'; CLAUDECODE = '1'; CLAUDE_CODE_SESSION_ID = 'x'; CLAUDE_CODE_MESSAGING_TOKEN = 't'; CLAUDE_PID = '1'; CLAUDE_CODE_USE_POWERSHELL_TOOL = '1'; CLAUDE_CODE_GIT_BASH_PATH = 'C:\Git\bin\bash.exe' }
@@ -599,6 +600,28 @@ Check (-not (Test-Path (Join-Path $trDest 'scripts\fleet\stale.ps1'))) 'a refres
 Check (@(Get-ChildItem -LiteralPath $tmp | Where-Object { $_.Name -like 'trusted-dest.*' }).Count -eq 0) 'no staging or old folder is left'
 $again = Update-TrustedFleet $trRepo $trDest 'origin/main'
 Check ($again -eq ("$(& git -C $trRepo rev-parse HEAD)").Trim() -and (Get-Item (Join-Path $trDest 'scripts\fleet\ready.ps1')).IsReadOnly) 'a refresh at the same commit changes nothing'
+# #2613 review: a copy changed in place is put back at the next start or restart, though the commit has not moved.
+$tcReady = Join-Path $trDest 'scripts\fleet\ready.ps1'
+$wantReady = (Get-Content -Raw $tcReady)
+$untouched = (Get-Item (Join-Path $trDest 'scripts\fleet\emu.ps1')).CreationTimeUtc
+foreach ($tamper in @(
+        @{ Why = 'an edited script'; Do = { (Get-Item $tcReady).IsReadOnly = $false; [IO.File]::WriteAllText($tcReady, "'edited'`n", $utf8) } },
+        @{ Why = 'an extra file'; Do = { [IO.File]::WriteAllText((Join-Path $trDest 'scripts\fleet\extra.ps1'), 'x', $utf8) } },
+        @{ Why = 'an extra folder'; Do = { New-Item -ItemType Directory -Force -Path (Join-Path $trDest 'scripts\fleet\sub') | Out-Null; [IO.File]::WriteAllText((Join-Path $trDest 'scripts\fleet\sub\a.ps1'), 'x', $utf8) } },
+        @{ Why = 'a deleted file'; Do = { $f = Join-Path $trDest 'scripts\fleet\emu.ps1'; (Get-Item $f).IsReadOnly = $false; Remove-Item -LiteralPath $f } },
+        @{ Why = 'an edited marker'; Do = { $f = Join-Path $trDest 'scripts\fleet\.trusted-copy'; (Get-Item $f).IsReadOnly = $false; [IO.File]::WriteAllText($f, "deadbeef`n", $utf8) } })) {
+    & $tamper.Do
+    $null = Update-TrustedFleet $trRepo $trDest 'origin/main'
+    Check ((Get-Content -Raw $tcReady) -ceq $wantReady) "$($tamper.Why) is put back at the next refresh (ready.ps1)"
+    Check (-not (Test-Path (Join-Path $trDest 'scripts\fleet\extra.ps1')) -and -not (Test-Path (Join-Path $trDest 'scripts\fleet\sub'))) "$($tamper.Why): no extra file is left"
+    Check (Test-Path (Join-Path $trDest 'scripts\fleet\emu.ps1')) "$($tamper.Why): no file is missing"
+    Check ((Get-Content -Raw (Join-Path $trDest 'scripts\fleet\.trusted-copy')).Trim() -eq $again) "$($tamper.Why): the marker holds the commit"
+    Check ((Get-Item $tcReady).IsReadOnly) "$($tamper.Why): the files are read-only again"
+}
+$stampBefore = (Get-Item $tcReady).LastWriteTimeUtc
+Start-Sleep -Milliseconds 50
+$null = Update-TrustedFleet $trRepo $trDest 'origin/main'
+Check ((Get-Item $tcReady).LastWriteTimeUtc -eq $stampBefore -and @(Get-ChildItem -LiteralPath $tmp | Where-Object { $_.Name -like 'trusted-dest.*' }).Count -eq 0) 'an intact copy is left as it is, and no staging folder remains'
 foreach ($case in @(
         @{ Dest = (Join-Path $trRepo 'inside'); Why = 'inside the checkout' },
         @{ Dest = $trRepo; Why = 'the checkout itself' })) {
