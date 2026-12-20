@@ -14,6 +14,7 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
+import androidx.compose.material3.minimumInteractiveComponentSize
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -153,8 +154,8 @@ class ReadReceiptViewModel
  * The read receipt card (#264, #2572): an icon and a title, what the sender asks, the address the receipt would go to
  * on one line, and Don't send and Send receipt. A long address is cut in the middle, so its start and its domain stay
  * in view; a tap shows all of it, as TalkBack always reads it, so a sender can't hide where a receipt goes in the
- * part that's cut (#2572 self-review). Drawn in native UI outside the content, so a message can't imitate it; on the invitation card's
- * background, which the outlined button's border meets 3:1 on (#2043).
+ * part that's cut (#2572 self-review). Drawn in native UI outside the content, so a message can't imitate it; on the
+ * invitation card's background, which the outlined button's border meets 3:1 on (#2043).
  */
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
@@ -197,10 +198,13 @@ internal fun ReadReceiptBanner(
                         .then(
                             // Always tappable until shown whole: a middle ellipsis lays the cut text out as one line
                             // that fits, so the layout doesn't say whether it was cut.
+                            // At least 48 dp tall to tap, though the text is one line.
                             if (!whole) {
-                                Modifier.clickable(onClickLabel = stringResource(R.string.receipt_show_address)) {
-                                    whole = true
-                                }
+                                Modifier
+                                    .minimumInteractiveComponentSize()
+                                    .clickable(onClickLabel = stringResource(R.string.receipt_show_address)) {
+                                        whole = true
+                                    }
                             } else {
                                 Modifier
                             },
