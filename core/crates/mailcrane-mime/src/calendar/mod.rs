@@ -168,7 +168,8 @@ pub struct Invite {
     /// The RECURRENCE-ID for the reply (RFC 5546 §3.2.3), rebuilt from its
     /// value: the time, its TZID (or the time in UTC when the zone it names
     /// can't be copied but can be read), `VALUE=DATE` and a
-    /// `RANGE=THISANDFUTURE`, nothing else of the sender's (#2588).
+    /// `RANGE=THISANDFUTURE`, nothing else of the sender's (#2588); see
+    /// `recurrence_line`.
     pub(crate) recurrence_id_line: Option<String>,
     /// The occurrence the RECURRENCE-ID names, written the same way however
     /// the line was: see [`Invite::occurrence`].
@@ -238,25 +239,27 @@ impl Component {
         self.prop(name).map(|p| p.value.as_str())
     }
 
-    /// This VTIMEZONE again as content lines, unfolded, for a reply: only
-    /// what RFC 5545 §3.6.5 needs for a timezone, each value checked, so the
-    /// reply carries none of the sender's own text but the TZID, which the
-    /// RECURRENCE-ID must repeat (#2588). The zone keeps
-    /// its first TZID and a LAST-MODIFIED that is a UTC date-time; each
-    /// STANDARD or DAYLIGHT observance keeps DTSTART, TZOFFSETFROM and
-    /// TZOFFSETTO (all three well formed, or the observance is left out),
-    /// and an RRULE or RDATE made only of the characters their grammar uses
-    /// (§3.3.10, §3.8.5.2; any other leaves the observance out). TZURL,
-    /// TZNAME, COMMENT, X- properties, every
-    /// parameter but a known VALUE, and any nested component are left out.
-    /// Past [`MAX_REPLY_TIMEZONE_BYTES`] the newest years of observances
-    /// are kept, as the rules in force now are usually the last ones. With
-    /// no observance to copy, the zone is left out, and the reply's
-    /// RECURRENCE-ID is written in UTC instead (see `recurrence_line`).
-    fn timezone_lines(&self, out: &mut Vec<String>) {
-        let Some(tzid) = self.prop("TZID") else {
-            return;
-        };
+    /// This VTIMEZONE again as content lines, unfolded, for a reply, and
+    /// the TZID it was written under, which the reply's RECURRENCE-ID must
+    /// repeat exactly. Only what RFC 5545 §3.6.5 needs for a timezone is
+    /// copied, each value checked, so the reply carries none of the
+    /// sender's own text but the TZID (#2588): the zone's TZID and a
+    /// LAST-MODIFIED that is a UTC date-time; each STANDARD or DAYLIGHT
+    /// observance's DTSTART, TZOFFSETFROM, TZOFFSETTO, RRULE and RDATE.
+    /// TZURL, TZNAME, COMMENT, X- properties, every parameter but a known
+    /// VALUE, and any nested component are left out.
+    ///
+    /// The zone is copied whole or not at all: `None` if any observance has
+    /// a value that isn't well formed (an RRULE or RDATE may hold only the
+    /// characters its grammar uses, §3.3.10, §3.8.5.2), if it has none, or
+    /// if the copy would pass [`MAX_REPLY_TIMEZONE_BYTES`]. A part of a zone
+    /// could give the occurrence another time; the reply then gives it in
+    /// UTC instead (see `recurrence_line`).
+    fn timezone_lines(&self) -> Option<(String, Vec<String>)> {
+        let tzid = self.value("TZID")?.trim();
+        if tzid.is_empty() || tzid.chars().any(|c| c == '"' || c.is_control()) {
+            return None;
+        }
         let line = |p: &Property| {
             let value = p
                 .param("VALUE")
@@ -270,85 +273,40 @@ impl Component {
             }
             .to_line()
         };
-        let mut head = vec!["BEGIN:VTIMEZONE".to_owned(), line(tzid)];
+        let mut out = vec!["BEGIN:VTIMEZONE".to_owned(), format!("TZID:{tzid}")];
         if let Some(modified) = self
             .prop("LAST-MODIFIED")
             .filter(|p| is_utc_stamp(&p.value))
         {
-            head.push(line(modified));
+            out.push(line(modified));
         }
-        head.push("END:VTIMEZONE".to_owned());
-        // Each observance as (its DTSTART, its lines), in document order.
-        let rules: Vec<(&str, Vec<String>)> = self
-            .children
-            .iter()
-            .filter(|c| matches!(c.name.as_str(), "STANDARD" | "DAYLIGHT"))
-            .filter_map(|c| {
-                let start = c.prop("DTSTART").filter(|p| is_local_stamp(&p.value))?;
-                let from = c.prop("TZOFFSETFROM").filter(|p| is_offset(&p.value))?;
-                let to = c.prop("TZOFFSETTO").filter(|p| is_offset(&p.value))?;
-                let mut lines = vec![
-                    format!("BEGIN:{}", c.name),
-                    line(start),
-                    line(from),
-                    line(to),
-                ];
-                // A rule that can't be copied leaves the observance out:
-                // without it the observance would say something else.
-                for p in &c.props {
-                    let extra = match p.name.as_str() {
-                        "RRULE" => "=;,+-",
-                        "RDATE" => ",/+-",
-                        _ => continue,
-                    };
-                    if !is_rule_text(&p.value.to_ascii_uppercase(), extra) {
-                        return None;
-                    }
-                    lines.push(line(p));
+        let mut observances = 0;
+        for c in &self.children {
+            if !matches!(c.name.as_str(), "STANDARD" | "DAYLIGHT") {
+                continue;
+            }
+            observances += 1;
+            let start = c.prop("DTSTART").filter(|p| is_local_stamp(&p.value))?;
+            let from = c.prop("TZOFFSETFROM").filter(|p| is_offset(&p.value))?;
+            let to = c.prop("TZOFFSETTO").filter(|p| is_offset(&p.value))?;
+            out.push(format!("BEGIN:{}", c.name));
+            out.extend([line(start), line(from), line(to)]);
+            for p in &c.props {
+                let extra = match p.name.as_str() {
+                    "RRULE" => "=;,+-",
+                    "RDATE" => ",/+-",
+                    _ => continue,
+                };
+                if !is_rule_text(&p.value.to_ascii_uppercase(), extra) {
+                    return None;
                 }
-                lines.push(format!("END:{}", c.name));
-                Some((start.value.trim(), lines))
-            })
-            .collect();
-        // The newest years of observances that fit, by DTSTART (the same
-        // fixed-width form, so compared as text), then written in their own
-        // order. A year goes in whole or not at all, so the STANDARD and
-        // DAYLIGHT pair in force stay together, and the first year that
-        // doesn't fit ends the copy, so no gap is left before older ones.
-        let mut years: Vec<&str> = rules
-            .iter()
-            .map(|(start, _)| start.get(..4).unwrap_or(start))
-            .collect();
-        years.sort_unstable_by(|a, b| b.cmp(a));
-        years.dedup();
-        let mut size: usize = head.iter().map(String::len).sum();
-        let mut kept = vec![false; rules.len()];
-        for year in years {
-            let in_year = |start: &str| start.get(..4).unwrap_or(start) == year;
-            let year_size: usize = rules
-                .iter()
-                .filter(|(start, _)| in_year(start))
-                .flat_map(|(_, lines)| lines.iter().map(String::len))
-                .sum();
-            if size + year_size > MAX_REPLY_TIMEZONE_BYTES {
-                break;
+                out.push(line(p));
             }
-            size += year_size;
-            for ((start, _), keep) in rules.iter().zip(kept.iter_mut()) {
-                *keep |= in_year(start);
-            }
+            out.push(format!("END:{}", c.name));
         }
-        if size > MAX_REPLY_TIMEZONE_BYTES || !kept.contains(&true) {
-            return;
-        }
-        let end = head.pop();
-        out.extend(head);
-        for (rule, keep) in rules.into_iter().zip(kept) {
-            if keep {
-                out.extend(rule.1);
-            }
-        }
-        out.extend(end);
+        out.push("END:VTIMEZONE".to_owned());
+        let size: usize = out.iter().map(String::len).sum();
+        (observances > 0 && size <= MAX_REPLY_TIMEZONE_BYTES).then(|| (tzid.to_owned(), out))
     }
 }
 
@@ -480,15 +438,21 @@ pub fn parse_invite(bytes: &[u8]) -> Result<Invite, CalendarError> {
         },
     };
     let recurrence_id = event.prop("RECURRENCE-ID");
-    // The zone the reply's RECURRENCE-ID refers to.
-    let mut timezone_lines = Vec::new();
-    if let Some(RawTime::Local(_, Some(tzid))) = recurrence_id.and_then(raw_time) {
-        if let Some(tz) = find_timezone(&timezones, &tzid) {
-            tz.timezone_lines(&mut timezone_lines);
+    // The zone the reply's RECURRENCE-ID refers to, if it can be copied.
+    let copied_zone = match recurrence_id.and_then(raw_time) {
+        Some(RawTime::Local(_, Some(tzid))) => {
+            find_timezone(&timezones, &tzid).and_then(Component::timezone_lines)
         }
-    }
-    let recurrence_id_line =
-        recurrence_id.and_then(|p| recurrence_line(p, &timezones, !timezone_lines.is_empty()));
+        _ => None,
+    };
+    let recurrence_id_line = recurrence_id.and_then(|p| {
+        recurrence_line(
+            p,
+            &timezones,
+            copied_zone.as_ref().map(|(tzid, _)| tzid.as_str()),
+        )
+    });
+    let timezone_lines = copied_zone.map(|(_, lines)| lines).unwrap_or_default();
     let text = |name: &str| {
         event
             .value(name)
@@ -636,11 +600,18 @@ fn occurrence_key(p: &Property) -> Option<String> {
 
 /// The reply's RECURRENCE-ID, built from what the invite's value says
 /// rather than copied, so no parameter or text of the sender's goes out
-/// with it (#2588). A local time keeps its TZID when the reply carries that
-/// zone (`zone_copied`) or names none the message describes; when the
-/// message's zone can be read but not copied, the time goes out in UTC
-/// (§3.3.5 form 2) so the reply never names a zone it leaves out.
-fn recurrence_line(p: &Property, timezones: &[&Component], zone_copied: bool) -> Option<String> {
+/// with it (#2588). A local time whose zone the reply carries names it by
+/// `copied_tzid`, exactly as the copied VTIMEZONE does. When the message's
+/// zone can't be copied but can be read, the time goes out in UTC
+/// (§3.3.5 form 2). Otherwise the TZID goes out as the invite gave it with
+/// no VTIMEZONE: the message describes no zone (as with a TZID that names
+/// an IANA zone), or one nothing here can read; the reply goes back to the
+/// organizer, whose own calendar defined that TZID.
+fn recurrence_line(
+    p: &Property,
+    timezones: &[&Component],
+    copied_tzid: Option<&str>,
+) -> Option<String> {
     let stamp = |t: LocalDateTime| {
         format!(
             "{:04}{:02}{:02}T{:02}{:02}{:02}",
@@ -656,10 +627,10 @@ fn recurrence_line(p: &Property, timezones: &[&Component], zone_copied: bool) ->
         }
         RawTime::Local(t, None) => stamp(t),
         RawTime::Local(t, Some(tzid)) => {
-            let offset = (!zone_copied)
-                .then(|| find_timezone(timezones, &tzid))
-                .flatten()
-                .and_then(|tz| tz::offset_at(tz, t));
+            let offset = match copied_tzid {
+                Some(_) => None,
+                None => find_timezone(timezones, &tzid).and_then(|tz| tz::offset_at(tz, t)),
+            };
             match offset {
                 Some(seconds) => {
                     let utc =
@@ -667,6 +638,7 @@ fn recurrence_line(p: &Property, timezones: &[&Component], zone_copied: bool) ->
                     format!("{}Z", stamp(utc))
                 }
                 None => {
+                    let tzid = copied_tzid.map_or(tzid, str::to_owned);
                     params.push(("TZID".to_owned(), vec![tzid]));
                     stamp(t)
                 }
