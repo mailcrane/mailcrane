@@ -973,6 +973,302 @@ async fn a_refusal_with_the_store_unreadable_still_asks_to_sign_in() {
     );
 }
 
+/// A store that never fails, run in the caller (not shared, #1816): a caller
+/// cancelled with its refresh out lets the lock go at once.
+fn unshared() -> ReadsFailAfter {
+    ReadsFailAfter {
+        inner: MemorySecretStore::new(),
+        good_reads: std::sync::atomic::AtomicUsize::new(usize::MAX),
+    }
+}
+
+/// How many refresh requests the provider answered.
+fn refreshes(server: &FakeTokenEndpoint) -> usize {
+    server
+        .grants()
+        .iter()
+        .filter(|grant| *grant == "refresh_token")
+        .count()
+}
+
+/// #1825 item 1: a waiter's wait is counted per holder, not for the whole
+/// queue. A holds the lock for 2t and is cancelled; B then holds it for 2t
+/// and succeeds. C, with 3t per holder, waited 4t in all and takes B's
+/// token instead of failing with `Network` at 3t.
+#[tokio::test]
+async fn a_waiter_behind_two_holders_waits_for_each_in_turn() {
+    let server = FakeTokenEndpoint::start().await.expect("server");
+    let secrets = unshared();
+    let cache = TokenCache::new();
+    let roots = [server.root_cert_der().to_vec()];
+    cache
+        .save(&secrets, DB, 7, &sign_in(&server).await, 0)
+        .expect("save");
+    let p = provider(&server);
+    let t = Duration::from_millis(500);
+    let first_hold = server.hold_next_refresh();
+    let mut a = Box::pin(cache.access_token(&secrets, DB, 7, &p, 10_000, &roots, T));
+    tokio::select! {
+        _ = &mut a => panic!("A's refresh is held"),
+        () = first_hold.reached() => {}
+    }
+    let second_hold = server.hold_next_refresh();
+    let b = cache.access_token(&secrets, DB, 7, &p, 10_000, &roots, T);
+    let c = cache.access_token(&secrets, DB, 7, &p, 10_000, &roots, t);
+    let script = async {
+        // B and C queue behind A.
+        tokio::time::sleep(t * 2).await;
+        drop(a);
+        // B took the lock and its refresh is out.
+        second_hold.reached().await;
+        tokio::time::sleep(t * 2).await;
+        second_hold.release();
+        first_hold.release();
+    };
+    let (b, c, ()) = tokio::join!(b, c, script);
+    let b = b.expect("B refreshes");
+    assert_eq!(c, Ok(b), "C takes B's token: it sent nothing");
+    // A's request may or may not be answered once its caller is gone.
+    assert!(refreshes(&server) <= 2, "{:?}", server.grants());
+}
+
+/// #1825 item 1: a holder that never finishes still fails a waiter with
+/// `Network` after 3 × its timeout, and a zero timeout tries once without
+/// waiting rather than spinning.
+#[tokio::test]
+async fn a_waiter_behind_a_stuck_holder_gives_up_after_three_timeouts() {
+    let server = FakeTokenEndpoint::start().await.expect("server");
+    let secrets = MemorySecretStore::new();
+    let cache = TokenCache::new();
+    let roots = [server.root_cert_der().to_vec()];
+    cache
+        .save(&secrets, DB, 7, &sign_in(&server).await, 0)
+        .expect("save");
+    let p = provider(&server);
+    let t = Duration::from_millis(300);
+    let hold = server.hold_next_refresh();
+    let stuck = cache.access_token(&secrets, DB, 7, &p, 10_000, &roots, T);
+    let waiters = async {
+        hold.reached().await;
+        let started = std::time::Instant::now();
+        let waiter = cache
+            .access_token(&secrets, DB, 7, &p, 10_000, &roots, t)
+            .await;
+        let waited = started.elapsed();
+        let at_once = tokio::time::timeout(
+            T,
+            cache.access_token(&secrets, DB, 7, &p, 10_000, &roots, Duration::ZERO),
+        )
+        .await
+        .expect("a zero timeout doesn't wait");
+        hold.release();
+        (waiter, waited, at_once)
+    };
+    let (stuck, (waiter, waited, at_once)) = tokio::join!(stuck, waiters);
+    assert!(stuck.is_ok(), "{stuck:?}");
+    assert_eq!(waiter, Err(OAuthError::Network));
+    assert!(waited >= t * 3, "gave up after {waited:?}");
+    assert_eq!(at_once, Err(OAuthError::Network));
+    assert_eq!(
+        server.grants(),
+        ["authorization_code", "refresh_token"],
+        "only the stuck one's request"
+    );
+}
+
+/// #1825 item 2: callers waiting behind a refusal the store couldn't be
+/// read to check take its `ReauthRequired`, rather than each sending the
+/// refused token again; and nothing is deleted.
+#[tokio::test]
+async fn waiters_behind_a_refusal_with_the_store_unreadable_send_nothing() {
+    let server = FakeTokenEndpoint::start().await.expect("server");
+    let secrets = ReadsFailAfter {
+        inner: MemorySecretStore::new(),
+        good_reads: std::sync::atomic::AtomicUsize::new(1),
+    };
+    let cache = TokenCache::new();
+    let roots = [server.root_cert_der().to_vec()];
+    cache
+        .save(&secrets, DB, 7, &sign_in(&server).await, 0)
+        .expect("save");
+    server.refuse_refreshes(Some("invalid_grant"));
+    let hold = server.hold_next_refresh();
+    let p = provider(&server);
+    let first = cache.access_token(&secrets, DB, 7, &p, 10_000, &roots, T);
+    let waiters = async {
+        hold.reached().await;
+        let second = cache.access_token(&secrets, DB, 7, &p, 10_000, &roots, T);
+        let third = cache.access_token(&secrets, DB, 7, &p, 10_000, &roots, T);
+        let release = async {
+            let_others_run().await;
+            hold.release();
+        };
+        let (second, third, ()) = tokio::join!(second, third, release);
+        (second, third)
+    };
+    let (first, (second, third)) = tokio::join!(first, waiters);
+    assert_eq!(first, Err(OAuthError::ReauthRequired));
+    assert_eq!(second, Err(OAuthError::ReauthRequired));
+    assert_eq!(third, Err(OAuthError::ReauthRequired));
+    assert_eq!(
+        server.grants(),
+        ["authorization_code", "refresh_token"],
+        "one refresh request"
+    );
+    assert_eq!(
+        secrets.inner.keys().len(),
+        1,
+        "not compared, so not deleted"
+    );
+}
+
+/// #1825 item 2 with #1817: a caller that comes after that refusal, while a
+/// waiter still keeps the lock's entry alive, asks the provider itself.
+#[tokio::test]
+async fn a_caller_after_a_refusal_with_the_store_unreadable_still_refreshes() {
+    let server = FakeTokenEndpoint::start().await.expect("server");
+    let secrets = ReadsFailAfter {
+        inner: MemorySecretStore::new(),
+        good_reads: std::sync::atomic::AtomicUsize::new(1),
+    };
+    let cache = TokenCache::new();
+    let roots = [server.root_cert_der().to_vec()];
+    cache
+        .save(&secrets, DB, 7, &sign_in(&server).await, 0)
+        .expect("save");
+    server.refuse_refreshes(Some("invalid_grant"));
+    let hold = server.hold_next_refresh();
+    let p = provider(&server);
+    let first_then_late = async {
+        let first = cache
+            .access_token(&secrets, DB, 7, &p, 10_000, &roots, T)
+            .await;
+        // The store reads again and the provider answers. The waiter is
+        // woken, not yet run.
+        secrets
+            .good_reads
+            .store(1, std::sync::atomic::Ordering::SeqCst);
+        server.refuse_refreshes(None);
+        let late = cache
+            .access_token(&secrets, DB, 7, &p, 10_000, &roots, T)
+            .await;
+        (first, late)
+    };
+    let waiter = async {
+        hold.reached().await;
+        let waiter = cache.access_token(&secrets, DB, 7, &p, 10_000, &roots, T);
+        let release = async {
+            let_others_run().await;
+            hold.release();
+        };
+        tokio::join!(waiter, release).0
+    };
+    let ((first, late), waiter) = tokio::join!(first_then_late, waiter);
+    assert_eq!(first, Err(OAuthError::ReauthRequired));
+    assert_eq!(waiter, Err(OAuthError::ReauthRequired));
+    assert!(late.is_ok(), "the late caller refreshes: {late:?}");
+    assert_eq!(
+        server.grants(),
+        ["authorization_code", "refresh_token", "refresh_token"]
+    );
+}
+
+/// #1825 item 3: a holder whose refresh timed out after t leaves `Network`
+/// only to waiters that wouldn't wait longer. One with t takes it without a
+/// request; one with 3t asks the provider itself, and gets a token.
+#[tokio::test]
+async fn a_timed_out_refresh_is_shared_only_with_waiters_as_patient() {
+    let server = FakeTokenEndpoint::start().await.expect("server");
+    let secrets = MemorySecretStore::new();
+    let cache = TokenCache::new();
+    let roots = [server.root_cert_der().to_vec()];
+    cache
+        .save(&secrets, DB, 7, &sign_in(&server).await, 0)
+        .expect("save");
+    let p = provider(&server);
+    let t = Duration::from_millis(300);
+    // Held past the holder's timeout, then let go.
+    let hold = server.hold_next_refresh();
+    let holder = cache.access_token(&secrets, DB, 7, &p, 10_000, &roots, t);
+    let waiters = async {
+        hold.reached().await;
+        let as_patient = cache.access_token(&secrets, DB, 7, &p, 10_000, &roots, t);
+        let more_patient = cache.access_token(&secrets, DB, 7, &p, 10_000, &roots, t * 3);
+        let (as_patient, more_patient) = tokio::join!(as_patient, more_patient);
+        hold.release();
+        (as_patient, more_patient)
+    };
+    let (holder, (as_patient, more_patient)) = tokio::join!(holder, waiters);
+    assert_eq!(holder, Err(OAuthError::Network), "timed out");
+    // A request from it would have had an answer at once.
+    assert_eq!(as_patient, Err(OAuthError::Network), "took the failure");
+    assert!(more_patient.is_ok(), "asked itself: {more_patient:?}");
+}
+
+/// #1825 item 3: `refresh_held`'s second pass, refused twice for tokens
+/// replaced meanwhile, ends in a `Network` that no timeout caused. It goes
+/// to a waiter with the same timeout, not to one with a longer one, which
+/// refreshes with the stored token, never refused.
+#[tokio::test]
+async fn refused_twice_for_replaced_tokens_is_shared_only_with_waiters_as_patient() {
+    let server = FakeTokenEndpoint::start().await.expect("server");
+    server.rotate_refresh_tokens();
+    let secrets = MemorySecretStore::new();
+    let cache = TokenCache::new();
+    let roots = [server.root_cert_der().to_vec()];
+    let tokens = sign_in(&server).await;
+    let r1 = tokens.refresh_token.clone().expect("refresh token");
+    cache.save(&secrets, DB, 7, &tokens, 0).expect("save");
+    let p = provider(&server);
+    let rotate_elsewhere = |old: String| {
+        let (p, roots, secrets) = (&p, &roots, &secrets);
+        async move {
+            let newer = mailcrane_core::oauth::refresh(p, &old, roots, T)
+                .await
+                .expect("other refresh")
+                .refresh_token
+                .clone()
+                .expect("rotated");
+            secrets
+                .put(
+                    &SecretKey::oauth_refresh_token(7),
+                    &Secret::from_string(newer.clone()),
+                )
+                .expect("put");
+            newer
+        }
+    };
+    let first_hold = server.hold_next_refresh();
+    let refreshing = cache.access_token(&secrets, DB, 7, &p, 10_000, &roots, T);
+    let elsewhere = async {
+        first_hold.reached().await;
+        let as_patient = cache.access_token(&secrets, DB, 7, &p, 10_000, &roots, T);
+        let more_patient = cache.access_token(&secrets, DB, 7, &p, 10_000, &roots, T * 3);
+        let script = async {
+            // Both waiters queue behind the refresh out.
+            let_others_run().await;
+            let r2 = rotate_elsewhere(r1.clone()).await;
+            let second_hold = server.hold_next_refresh();
+            first_hold.release();
+            second_hold.reached().await;
+            let r3 = rotate_elsewhere(r2).await;
+            second_hold.release();
+            r3
+        };
+        tokio::join!(as_patient, more_patient, script)
+    };
+    let (result, (as_patient, more_patient, _r3)) = tokio::join!(refreshing, elsewhere);
+    assert_eq!(result, Err(OAuthError::Network));
+    assert_eq!(as_patient, Err(OAuthError::Network), "took the failure");
+    assert!(more_patient.is_ok(), "asked itself: {more_patient:?}");
+    assert_eq!(
+        refreshes(&server),
+        5,
+        "two refused, two elsewhere, one by the more patient waiter: {:?}",
+        server.grants()
+    );
+}
+
 /// #1639: a caller cancelled with its refresh out doesn't hold the next one
 /// up. Since #1816 that refresh goes on without it, so the next caller waits
 /// for it and takes its token rather than sending the same refresh token
