@@ -26,7 +26,10 @@ pub enum SuggestField {
 pub struct ValueSuggestion {
     /// What picking it fills in, as the engine will compare it.
     pub value: String,
-    /// The sender's or identity's display name, as stored; empty for others.
+    /// The display name: a correspondent's as stored, the account's own and
+    /// its identities' as shown (`shown_display_name`, #1831; one that
+    /// cleans to nothing takes another row's name for the same address);
+    /// empty when there is none.
     pub name: String,
     /// Messages it was seen on (0 for the account's own addresses).
     pub messages: u32,
