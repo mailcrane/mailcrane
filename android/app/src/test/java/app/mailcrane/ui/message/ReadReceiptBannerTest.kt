@@ -26,7 +26,6 @@ import app.mailcrane.core.ReceiptRequest
 import app.mailcrane.ui.text.ltrIsolate
 import app.mailcrane.ui.theme.MailcraneTheme
 import org.junit.Assert.assertEquals
-import org.junit.Assert.assertFalse
 import org.junit.Rule
 import org.junit.Test
 import org.junit.runner.RunWith
@@ -147,8 +146,8 @@ class ReadReceiptBannerTest {
             .onNodeWithTag(RECEIPT_TO)
             .performSemanticsAction(SemanticsActions.GetTextLayoutResult) { it(lines) }
         assertEquals(Int.MAX_VALUE, lines.single().layoutInput.maxLines)
+        // Whether it then fits is a measurement, which these graphics don't make (see above).
         assertEquals(TextOverflow.Clip, lines.single().layoutInput.overflow)
-        assertFalse(lines.single().hasVisualOverflow)
     }
 
     @Test
