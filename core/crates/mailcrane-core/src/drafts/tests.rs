@@ -88,8 +88,7 @@ fn fields(body: &str) -> DraftFields {
         priority: Default::default(),
         to: vec!["Bob <bob@example.net>".into()],
         cc: vec![],
-        // Half-typed in Bcc holds nothing back (#2574): Bcc isn't in the copy.
-        bcc: vec!["carol@example.com".into(), "half-typ".into()],
+        bcc: vec!["carol@example.com".into()],
         subject: "Plans".into(),
         body: body.into(),
         in_reply_to: None,
@@ -143,6 +142,13 @@ async fn a_saved_draft_survives_closing_the_app() {
 
 #[tokio::test]
 async fn edits_leave_exactly_one_server_copy_with_the_latest_content() {
+    // Half-typed in Bcc holds nothing back (#2574): Bcc isn't in the copy.
+    // Only here: sending refuses it, which other tests' drafts must not hit.
+    let fields = |body: &str| {
+        let mut f = fields(body);
+        f.bcc.push("half-typ".into());
+        f
+    };
     for quirks in [vec![], vec![Quirk::NoUidplus]] {
         let imap = fake(&quirks, true).await;
         let store = Store::open_in_memory().expect("store");
@@ -605,6 +611,7 @@ async fn a_recipient_that_does_not_parse_keeps_the_draft_on_this_device() {
     let account = setup(&imap, &store).await;
     let mut f = fields("First");
     f.cc = vec!["Dan <dan@example.org>".into()];
+    f.bcc.push("half-typ".into());
     let id = save_draft(&store, account, None, &f, NOW).expect("saved");
     assert_eq!(upload(&imap, &store, account, NOW).await.uploaded, 1);
     let first = live_drafts(&imap).await;
