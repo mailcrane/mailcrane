@@ -2673,10 +2673,25 @@ private fun ComposeUiState.allAddressesValid(): Boolean = to.allValid && cc.allV
  * Not a chip that's only one too many: on its own it parses, and the core takes each entry on its own. Bcc is never
  * in the server copy, so it holds nothing back.
  */
-internal fun ComposeUiState.unsyncedRecipient(): String? =
-    listOf(to, cc).firstNotNullOfOrNull { field ->
-        field.chips.firstOrNull { !it.isValid && it.problem != RecipientProblem.TOO_MANY }?.label
+internal fun ComposeUiState.unsyncedRecipient(): String? = listOf(to, cc).firstNotNullOfOrNull { it.firstUnparsed() }
+
+/**
+ * The first Bcc entry that isn't a valid address (#2619), as its chip shows it. The draft still syncs, since its
+ * server copy never carries Bcc, so the user is told only that the entry isn't valid. `null` while a To or Cc entry
+ * holds the draft back: then that line shows instead, and only one line is shown.
+ */
+internal fun ComposeUiState.invalidBccRecipient(): String? =
+    if (unsyncedRecipient() !=
+        null
+    ) {
+        null
+    } else {
+        bcc.firstUnparsed()
     }
+
+/** A chip that doesn't parse: not one that's only one too many, which parses on its own. */
+private fun RecipientFieldState.firstUnparsed(): String? =
+    chips.firstOrNull { !it.isValid && it.problem != RecipientProblem.TOO_MANY }?.label
 
 /** Some chip shows a problem, so the banner points at something to fix. */
 private fun ComposeUiState.hasMarkedChip(): Boolean = (to.chips + cc.chips + bcc.chips).any { !it.isValid }

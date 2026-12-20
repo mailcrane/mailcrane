@@ -86,6 +86,7 @@ class ComposeContentTest {
         val bad = RecipientChip("bo", "", "", RecipientProblem.MISSING_AT)
         val good = RecipientChip("Bob <bob@example.net>", "Bob", "bob@example.net", null)
         val note = "Not synced: this draft stays on this device until you fix or remove “\u2068bo\u2069”."
+        val bccNote = "Fix or remove “\u2068bo\u2069”: it isn’t a valid address."
         var state by mutableStateOf(
             ComposeUiState(
                 accounts = one,
@@ -98,11 +99,15 @@ class ComposeContentTest {
         compose.setContent { MailcraneTheme { ComposeContent(state, ComposeActions()) } }
         compose.onNodeWithTag("compose-draft-not-synced").assertTextEquals(note)
 
-        // Bcc is never in the server copy: it holds nothing back.
+        // Bcc is never in the server copy: it holds nothing back, so it gets its own line (#2619).
         state = state.copy(cc = RecipientFieldState(), bcc = RecipientFieldState(chips = listOf(bad)))
         compose.onNodeWithTag("compose-draft-not-synced").assertDoesNotExist()
+        compose.onNodeWithTag("compose-bcc-invalid").assertTextEquals(bccNote)
         state = state.copy(to = RecipientFieldState(chips = listOf(good, bad)))
         compose.onNodeWithTag("compose-draft-not-synced").assertTextEquals(note)
+        compose.onNodeWithTag("compose-bcc-invalid").assertDoesNotExist()
+        state = state.copy(to = RecipientFieldState(chips = listOf(good)), bcc = RecipientFieldState())
+        compose.onNodeWithTag("compose-bcc-invalid").assertDoesNotExist()
 
         // Typing an address never shows it: each step on the way is half an address (#2609 review). Leaving the
         // field makes the text a chip, which counts as above.
@@ -124,6 +129,35 @@ class ComposeContentTest {
         val extra = RecipientChip("x@example.org", "", "x@example.org", RecipientProblem.TOO_MANY)
         state = state.copy(to = RecipientFieldState(chips = listOf(good, extra)))
         compose.onNodeWithTag("compose-draft-not-synced").assertDoesNotExist()
+    }
+
+    /** #2619: a bad Bcc-only entry is named, the first of two; the draft isn't said to be unsynced. */
+    @Test
+    fun anInvalidBccOnlyRecipientIsNamedWithoutNotSynced() {
+        val good = RecipientChip("Bob <bob@example.net>", "Bob", "bob@example.net", null)
+        val first = RecipientChip("bo", "", "", RecipientProblem.MISSING_AT)
+        val second = RecipientChip("zed", "", "", RecipientProblem.MISSING_AT)
+        val extra = RecipientChip("x@example.org", "", "x@example.org", RecipientProblem.TOO_MANY)
+        val state =
+            ComposeUiState(
+                accounts = one,
+                fromAccountId = 1,
+                showCcBcc = true,
+                to = RecipientFieldState(chips = listOf(good)),
+                bcc = RecipientFieldState(chips = listOf(extra, first, second)),
+            )
+        assertEquals(null, state.unsyncedRecipient())
+        assertEquals("bo", state.invalidBccRecipient())
+        val withCc = state.copy(cc = RecipientFieldState(chips = listOf(second)))
+        assertEquals("zed", withCc.unsyncedRecipient())
+        assertEquals(null, withCc.invalidBccRecipient())
+        show(state)
+        compose
+            .onNodeWithTag("compose-bcc-invalid")
+            .assertTextEquals("Fix or remove “\u2068bo\u2069”: it isn’t a valid address.")
+        compose.onNodeWithTag("compose-draft-not-synced").assertDoesNotExist()
+        // Send stays on with a valid To, as for a bad To or Cc entry: tapping it shows the invalid-recipients banner.
+        compose.onNodeWithContentDescription("Send").assertIsEnabled()
     }
 
     @Test

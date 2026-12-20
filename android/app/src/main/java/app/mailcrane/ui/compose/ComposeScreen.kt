@@ -399,6 +399,20 @@ fun ComposeContent(
                     )
                     HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
                 }
+                // A Bcc-only entry that isn't valid (#2619): the draft syncs, so it's named without "Not synced".
+                state.invalidBccRecipient()?.let { label ->
+                    Text(
+                        stringResource(R.string.compose_bcc_invalid, isolate(label)),
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        style = MaterialTheme.typography.bodySmall,
+                        modifier =
+                            Modifier
+                                .fillMaxWidth()
+                                .padding(horizontal = 16.dp, vertical = 8.dp)
+                                .testTag("compose-bcc-invalid"),
+                    )
+                    HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
+                }
                 // Behind the crypto flag (#529): nothing of it shows in a build without it.
                 val crypto = CryptoUi.enabled
                 if (crypto) {
