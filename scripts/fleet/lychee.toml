@@ -1,0 +1,4 @@
+# The lychee config the seats' no-prompt line passes with --config (#2611): `lychee --offline --config
+# <trusted>/lychee.toml <path>`. lychee reads ./lychee.toml from the working directory when no --config is given, and
+# its `preprocess` option runs a command on every input file, so a PR branch's own lychee.toml would run code. With
+# --config the working directory's file is not read. Nothing is set here on purpose.

@@ -68,6 +68,44 @@ function Test-HeavyPart([string]$Part) {
     return $false
 }
 
+# The heavy.ps1 / heavy.sh a part runs (#2611), as typed (quotes off, `\` as `/`), or $null: the first word, or the
+# script after `-File` / `-f` for powershell and pwsh, or after bash / sh.
+function Get-HeavyScript([string]$Part) {
+    $words = @($Part.Trim() -split '\s+' | Where-Object { $_ })
+    $i = 0
+    while ($i -lt $words.Count) {
+        $w = $words[$i]
+        if ($w -eq 'timeout' -and ($i + 1) -lt $words.Count) { $i += 2; continue }
+        if ($w -eq 'env' -or $w -eq '&' -or $w -match '^[A-Za-z_][A-Za-z0-9_]*=') { $i += 1; continue }
+        break
+    }
+    if ($i -ge $words.Count) { return $null }
+    $cand = $words[$i].Trim("'", '"')
+    if ($cand -match '(^|[\\/])(powershell|pwsh|bash|sh|cmd)(\.exe)?$') {
+        # Behind an interpreter, any word naming heavy.ps1 / heavy.sh counts (-File, -Command, bash -x, cmd /c ...).
+        for ($j = $i + 1; $j -lt $words.Count; $j++) {
+            $w = $words[$j].Trim("'", '"', '(', ')', '&')
+            if ($w -match '(^|[\\/])heavy\.(ps1|sh)$') { $cand = $w; break }
+        }
+    }
+    if ($cand -notmatch '(^|[\\/])heavy\.(ps1|sh)$') { return $null }
+    return ($cand -replace '\\', '/')
+}
+
+# Review and QA seats have a pull request's branch checked out, so a relative scripts/fleet/heavy.ps1 would be the
+# branch's own copy (#2611). They run the trusted copy's: `<trusted>/heavy.ps1` (or heavy.sh), the folder in
+# $env:MAILCRANE_FLEET_TRUSTED, typed in full. Without a usable folder (empty) there is no trusted path to name, so
+# the relative form stays accepted rather than leaving the seat with no way to run a heavy job. Dev seats may test
+# their own copy of the script.
+function Test-UntrustedHeavyScript([string]$Part, [string]$Seat, [string]$Trusted) {
+    if ($Seat -notin @('review', 'qa', 'mailbot.review', 'mailbot.qa')) { return $false }
+    if (-not $Trusted) { return $false }
+    $script = Get-HeavyScript $Part
+    if (-not $script) { return $false }
+    $dir = ($Trusted -replace '\\', '/').TrimEnd('/')
+    return -not ($script -ceq "$dir/heavy.ps1" -or $script -ceq "$dir/heavy.sh")
+}
+
 function Test-HeavyCommand([string]$Text) {
     foreach ($part in (Get-CommandParts $Text)) {
         if (Test-HeavyPart $part) { return $true }
@@ -89,11 +127,20 @@ try {
 }
 $text = $call.tool_input.command
 if (-not $text) { exit 0 }
+foreach ($part in (Get-CommandParts $text)) {
+    if (Test-UntrustedHeavyScript $part $env:DEV_SYNC_SEAT $env:MAILCRANE_FLEET_TRUSTED) {
+        [Console]::Error.WriteLine(
+            'Refused (#2611): this seat has a pull request branch checked out, and a relative heavy.ps1 would be the ' +
+            "branch's own copy. Run the trusted copy, typed out in full: $($env:MAILCRANE_FLEET_TRUSTED)/heavy.ps1 <command...>   " +
+            "(Git Bash: $($env:MAILCRANE_FLEET_TRUSTED)/heavy.sh <command...>).")
+        exit 2
+    }
+}
 if (Test-HeavyCommand $text) {
     [Console]::Error.WriteLine(
         'Refused (#602, rule 59): Gradle and cargo build/test/clippy/xtask ci run only through the heavy-job ' +
         'wrapper, whose mutex lets one heavy command run at a time on this machine and queues the rest. ' +
-        'Run it as: scripts/fleet/heavy.ps1 <command...>   (Git Bash: scripts/fleet/heavy.sh <command...>). ' +
+        'Run it as: scripts/fleet/heavy.ps1 <command...>   (Git Bash: scripts/fleet/heavy.sh <command...>); review and QA seats use the trusted copy, <trusted>/heavy.ps1 (#2611). ' +
         'cargo fmt, cargo check and scripts/fleet/prepush are not affected.')
     exit 2
 }

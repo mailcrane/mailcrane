@@ -144,6 +144,50 @@ Check ($LASTEXITCODE -eq 2) 'hook: a bare ./gradlew is refused (exit 2)'
 $allow = '{"tool_name":"Bash","tool_input":{"command":"scripts/fleet/heavy.ps1 ./gradlew ktlintCheck"}}' |
     powershell.exe -NoProfile -ExecutionPolicy Bypass -File $guard 2>$null
 Check ($LASTEXITCODE -eq 0) 'hook: the wrapped command runs (exit 0)'
+# #2611: review and QA have a PR branch checked out, so they run the trusted copy's heavy.ps1; the relative form is the
+# branch's own copy and is refused for them. The oracle strings are literals. Dev seats keep the relative form.
+$trusted = 'C:/Users/Seat/AppData/Local/mailcrane/fleet-trusted/scripts/fleet'
+$cases2611 = @(
+    @{ Seat = 'review'; Cmd = 'scripts/fleet/heavy.ps1 cargo test -p x'; Refused = $true },
+    @{ Seat = 'qa'; Cmd = 'scripts/fleet/heavy.ps1 cargo test -p x'; Refused = $true },
+    @{ Seat = 'qa'; Cmd = './scripts/fleet/heavy.ps1 ./gradlew lintDebug'; Refused = $true },
+    @{ Seat = 'review'; Cmd = 'scripts\fleet\heavy.ps1 cargo test'; Refused = $true },
+    @{ Seat = 'review'; Cmd = 'cd core && scripts/fleet/heavy.sh cargo test'; Refused = $true },
+    @{ Seat = 'review'; Cmd = 'powershell -NoProfile -File scripts/fleet/heavy.ps1 cargo test'; Refused = $true },
+    @{ Seat = 'review'; Cmd = 'bash scripts/fleet/heavy.sh cargo test'; Refused = $true },
+    @{ Seat = 'review'; Cmd = 'pwsh -NoProfile -Command "scripts/fleet/heavy.ps1 cargo test"'; Refused = $true },
+    @{ Seat = 'qa'; Cmd = 'bash -x scripts/fleet/heavy.sh cargo test'; Refused = $true },
+    @{ Seat = 'qa'; Cmd = 'cmd /c scripts\fleet\heavy.ps1 cargo test'; Refused = $true },
+    @{ Seat = 'review'; Cmd = 'C:/x/scripts/fleet/heavy.ps1 cargo test'; Refused = $true },
+    @{ Seat = 'review'; Cmd = "$trusted/../../../x/heavy.ps1 cargo test"; Refused = $true },
+    @{ Seat = 'review'; Cmd = "$trusted/heavy.ps1 cargo test -p x"; Refused = $false },
+    @{ Seat = 'qa'; Cmd = "powershell -NoProfile -File $trusted/heavy.ps1 ./gradlew lintDebug"; Refused = $false },
+    @{ Seat = 'review'; Cmd = "$trusted/heavy.sh cargo test"; Refused = $false },
+    @{ Seat = 'review'; Cmd = "cd core; $trusted/heavy.ps1 cargo clippy"; Refused = $false },
+    @{ Seat = 'dev1'; Cmd = 'scripts/fleet/heavy.ps1 cargo test -p x'; Refused = $false },
+    @{ Seat = 'dev1'; Cmd = "$trusted/heavy.ps1 cargo test -p x"; Refused = $false },
+    @{ Seat = 'review'; Cmd = 'git commit -m "run scripts/fleet/heavy.ps1 cargo test"'; Refused = $false },
+    @{ Seat = 'review'; Cmd = 'cargo fmt --all --check'; Refused = $false }
+)
+foreach ($case in $cases2611) {
+    $got = (Get-CommandParts $case.Cmd | Where-Object { Test-UntrustedHeavyScript $_ $case.Seat $trusted }).Count -gt 0
+    Check ($got -eq $case.Refused) "guard #2611: $($case.Seat) '$($case.Cmd)' refused=$($case.Refused)"
+}
+Check (-not (Test-UntrustedHeavyScript 'scripts/fleet/heavy.ps1 cargo test' 'review' '')) 'guard #2611: with no usable trusted folder the relative form is still accepted'
+$trustedBefore = $env:MAILCRANE_FLEET_TRUSTED
+$env:MAILCRANE_FLEET_TRUSTED = $trusted
+foreach ($case in @(
+        @{ Seat = 'review'; Cmd = 'scripts/fleet/heavy.ps1 cargo test'; Code = 2 },
+        @{ Seat = 'qa'; Cmd = 'scripts/fleet/heavy.ps1 cargo test'; Code = 2 },
+        @{ Seat = 'review'; Cmd = "$trusted/heavy.ps1 cargo test"; Code = 0 },
+        @{ Seat = 'dev1'; Cmd = 'scripts/fleet/heavy.ps1 cargo test'; Code = 0 },
+        @{ Seat = 'review'; Cmd = 'cargo test'; Code = 2 })) {
+    $env:DEV_SYNC_SEAT = $case.Seat
+    $json = (@{ tool_name = 'Bash'; tool_input = @{ command = $case.Cmd } } | ConvertTo-Json -Compress)
+    $json | powershell.exe -NoProfile -ExecutionPolicy Bypass -File $guard 2>$null
+    Check ($LASTEXITCODE -eq $case.Code) "hook #2611: $($case.Seat) '$($case.Cmd)' exits $($case.Code) (got $LASTEXITCODE)"
+}
+if ($trustedBefore) { $env:MAILCRANE_FLEET_TRUSTED = $trustedBefore } else { Remove-Item Env:\MAILCRANE_FLEET_TRUSTED -ErrorAction SilentlyContinue }
 if ($seatBefore) { $env:DEV_SYNC_SEAT = $seatBefore } else { Remove-Item Env:\DEV_SYNC_SEAT }
 $ErrorActionPreference = 'Stop'
 

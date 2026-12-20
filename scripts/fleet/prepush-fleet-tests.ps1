@@ -52,7 +52,8 @@ $ErrorActionPreference = 'Stop'
 if (-not $Dir) { $Dir = $PSScriptRoot }
 $Files = @($Files | ForEach-Object { "$_" -split ',' } | Where-Object { $_ })
 if ($Files.Count -eq 0) {
-    $root = (git -C $PSScriptRoot rev-parse --show-toplevel).Trim()
+    # From the trusted copy of scripts/fleet (#2611) the repository is the caller's, found from the working directory.
+    $root = (git -C $(if (Test-Path -LiteralPath (Join-Path $PSScriptRoot '.trusted-copy') -PathType Leaf) { '.' } else { $PSScriptRoot }) rev-parse --show-toplevel).Trim()
     # A failed diff (no merge base) gives an empty list that would pass the push unchecked: stop instead (#1289).
     $ErrorActionPreference = 'Continue'
     $sinceBase = @(git -C $root diff --name-only --diff-filter=ACMR "$Base...HEAD" 2>$null)
