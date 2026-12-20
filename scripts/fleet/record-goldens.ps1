@@ -3,6 +3,8 @@
 Dispatches record-goldens.yml for a branch and prints the new run's id (#2090, rule 148).
 
 .DESCRIPTION
+With -Compare it dispatches the workflow's compare mode instead: nothing is recorded or pushed (#2593).
+
 `gh workflow run record-goldens.yml --ref <b> && sleep 5; gh run list ...` in one blocking call stalled dev1
 twice on 13 Dec (about 115 minutes in all): one gh call that never returned held the whole seat. This script
 puts a timeout on every gh call (a hung gh and its children are killed) and a deadline on the wait for the new
@@ -21,6 +23,12 @@ The pull request number; its head branch is looked up.
 .PARAMETER Branch
 The branch to record on. Give -Pr or -Branch.
 
+.PARAMETER Compare
+Dispatch the workflow's compare mode (#2593, #1081) instead of recording: it records nothing and uploads the
+changed screens as main-vs-PR images (the `golden-compare` artifact), for QA's golden review. It passes
+`-f compare=true -f pr=<n>`, so it needs -Pr (the workflow fails if the branch isn't that PR's), and it
+replaces QA's raw `gh workflow run ... -f compare=true`, which prompts.
+
 .PARAMETER CallTimeoutSeconds
 The longest any one gh call may take. Default 60.
 
@@ -38,10 +46,14 @@ For the same reason the branch must be a plain ref name (letters, digits, '.', '
 
 .EXAMPLE
 scripts/fleet/record-goldens.ps1 -Pr 2001
+
+.EXAMPLE
+scripts/fleet/record-goldens.ps1 -Pr 2001 -Compare
 #>
 param(
     [int] $Pr,
     [string] $Branch,
+    [switch] $Compare,
     [int] $CallTimeoutSeconds = 60,
     [int] $DeadlineSeconds = 120,
     [int] $PollSeconds = 5
@@ -110,7 +122,8 @@ function Get-RunIds([string] $Ref, [string] $MaybeDone = '') {
 }
 
 if (-not $Pr -and -not $Branch) { Stop-Script 1 'give -Pr <number> or -Branch <name>.' }
-if ($Pr -and -not $Branch) {
+if ($Pr -and (-not $Branch -or $Compare)) {
+    $Branch = ''
     $json = Invoke-GhOrStop @('pr', 'view', "$Pr", '--repo', $Repo, '--json', 'headRefName,isCrossRepository') "reading PR #$Pr"
     try { $view = $json | ConvertFrom-Json } catch { Stop-Script 1 "gh's PR view isn't JSON: $json" }
     # A fork's head branch isn't in $Repo: a branch of the same name there may be another seat's (#2590 review).
@@ -118,6 +131,7 @@ if ($Pr -and -not $Branch) {
     $Branch = "$($view.headRefName)"
     if (-not $Branch) { Stop-Script 1 "PR #$Pr has no head branch." }
 }
+if ($Compare -and -not $Pr) { Stop-Script 1 '-Compare needs -Pr <number>: the workflow checks the branch belongs to that PR.' }
 if ($Branch -eq 'main') { Stop-Script 1 'record-goldens.yml refuses to run on main.' }
 # Every argument is quoted by hand below, so a branch is only ever a plain ref name (#2590 review): no quote,
 # backslash, space or leading '-' that could end the argument or add another --ref or --repo.
@@ -126,7 +140,9 @@ if ($Branch -cnotmatch '^[A-Za-z0-9._/][A-Za-z0-9._/-]*$' -or $Branch -match '^r
 }
 
 $before = @(Get-RunIds $Branch | ForEach-Object { "$($_.databaseId)" })
-$null = Invoke-GhOrStop @('workflow', 'run', $Workflow, '--repo', $Repo, '--ref', $Branch) 'dispatching the workflow' 'It may still have started: look at the run list before dispatching again.'
+$dispatch = @('workflow', 'run', $Workflow, '--repo', $Repo, '--ref', $Branch)
+if ($Compare) { $dispatch += @('-f', 'compare=true', '-f', "pr=$Pr") }
+$null = Invoke-GhOrStop $dispatch 'dispatching the workflow' 'It may still have started: look at the run list before dispatching again.'
 $deadline = [datetime]::UtcNow.AddSeconds($DeadlineSeconds)
 while ($true) {
     $new = @(Get-RunIds $Branch 'The workflow was already dispatched and may be running: do not dispatch again, look at the run list.' | Where-Object { "$($_.databaseId)" -notin $before })
