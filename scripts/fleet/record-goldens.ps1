@@ -15,6 +15,9 @@ the run list until a run whose title ends with ` <id>` appears (the workflow put
 name, #2599). Another run dispatched on the branch meanwhile, by another seat or the maintainer, is never taken
 for this one. A run that was already in the list before the dispatch is skipped too, as a second guard. It prints `record-goldens: run <id> <url>` and exits 0.
 
+A branch whose record-goldens.yml predates the `run_id` input makes the dispatch fail with HTTP 422 "Unexpected
+inputs" (exit 1): merge main into the branch first.
+
 Exit codes: 0 the run id was printed; 1 a gh call failed or the arguments are wrong; 2 a gh call timed out or
 no run with this script's id appeared before the deadline (a second dispatch of the same mode on the branch is
 queued or cancels this one, so that case ends here too; the message says which, and whether the dispatch may have gone through:
@@ -40,9 +43,6 @@ The longest to wait for the new run to show up in the run list. Default 120.
 
 .PARAMETER PollSeconds
 Seconds between run-list polls. Default 5.
-
-A branch whose record-goldens.yml predates the `run_id` input makes the dispatch fail with HTTP 422 "Unexpected
-inputs" (exit 1): merge main into the branch first.
 
 The repo is always mailcrane/mailcrane, and gh is the first gh program on PATH, resolved to its full path (a
 test puts a fake one first on PATH). Neither is a parameter or read from anywhere else (#2590): the seats run
