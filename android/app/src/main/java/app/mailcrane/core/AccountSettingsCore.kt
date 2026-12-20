@@ -99,7 +99,7 @@ class UniffiAccountSettingsCore(
     override suspend fun setSignature(
         accountId: Long,
         signature: AccountSignature,
-    ) = withContext(io) { setSignature(dbPath, accountId, signature) }
+    ) = withContext(io) { setSignature(dbPath, accountId, signature.copy(text = wellFormedUtf16(signature.text))) }
 
     override suspend fun getSaveSent(accountId: Long): SaveSentSetting =
         withContext(io) { getSaveSent(dbPath, accountId) }
@@ -136,12 +136,12 @@ class UniffiAccountSettingsCore(
     override suspend fun setProviderAuthservId(
         accountId: Long,
         value: String,
-    ): String? = withContext(io) { setProviderAuthservId(dbPath, accountId, value) }
+    ): String? = withContext(io) { setProviderAuthservId(dbPath, accountId, wellFormedUtf16(value)) }
 
     override suspend fun setDisplayName(
         accountId: Long,
         name: String,
-    ): String = withContext(io) { setAccountDisplayName(dbPath, accountId, name) }
+    ): String = withContext(io) { setAccountDisplayName(dbPath, accountId, wellFormedUtf16(name)) }
 
     override suspend fun listTrustedImageSenders(accountId: Long): List<TrustedImageSender> =
         withContext(io) { listTrustedImageSenders(dbPath, accountId) }

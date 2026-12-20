@@ -41,4 +41,86 @@ class Utf16Test {
             assertTrue(raw, encodes(wellFormedUtf16(raw)))
         }
     }
+
+    private val bad = "x\uDC00"
+    private val fixed = "x\uFFFD"
+
+    /** #2571: every field Compose hands the core on draft save, send, queue or schedule. */
+    @Test
+    fun aDraftIsWellFormedInEveryTypedField() {
+        val span = RichSpan(bad, bold = false, italic = false, link = "https://example.org/$bad")
+        val cleanSpan = RichSpan(fixed, bold = false, italic = false, link = "https://example.org/$fixed")
+        val draft =
+            ComposeDraft(
+                1,
+                listOf(bad, "bob@example.net"),
+                listOf(bad),
+                listOf(bad),
+                bad,
+                bad,
+                rich =
+                    RichDoc(
+                        listOf(
+                            RichBlock.Paragraph(listOf(span)),
+                            RichBlock.BulletList(listOf(listOf(span))),
+                            RichBlock.NumberedList(listOf(listOf(span))),
+                        ),
+                    ),
+                priority = Priority.NORMAL,
+            )
+        val clean = draft.wellFormed()
+        assertEquals(listOf(fixed, "bob@example.net"), clean.to)
+        assertEquals(listOf(fixed), clean.cc)
+        assertEquals(listOf(fixed), clean.bcc)
+        assertEquals(fixed, clean.subject)
+        assertEquals(fixed, clean.bodyText)
+        assertEquals(
+            RichDoc(
+                listOf(
+                    RichBlock.Paragraph(listOf(cleanSpan)),
+                    RichBlock.BulletList(listOf(listOf(cleanSpan))),
+                    RichBlock.NumberedList(listOf(listOf(cleanSpan))),
+                ),
+            ),
+            clean.rich,
+        )
+    }
+
+    /** #2580: a rule's name and condition text, saved or previewed. */
+    @Test
+    fun aRuleIsWellFormedInItsNameAndConditions() {
+        val rule =
+            RuleInput(
+                accountId = null,
+                name = bad,
+                enabled = true,
+                matchAll = true,
+                stopProcessing = false,
+                conditions =
+                    listOf(
+                        RuleConditionInfo.From(bad),
+                        RuleConditionInfo.ToOrCc(bad),
+                        RuleConditionInfo.Subject(bad),
+                        RuleConditionInfo.ListId(bad),
+                        RuleConditionInfo.HasAttachment,
+                        RuleConditionInfo.OlderThanDays(3u),
+                    ),
+                actions = listOf(RuleActionInfo.Flag),
+            )
+        assertEquals(
+            rule.copy(
+                name = fixed,
+                conditions =
+                    listOf(
+                        RuleConditionInfo.From(fixed),
+                        RuleConditionInfo.ToOrCc(fixed),
+                        RuleConditionInfo.Subject(fixed),
+                        RuleConditionInfo.ListId(fixed),
+                        RuleConditionInfo.HasAttachment,
+                        RuleConditionInfo.OlderThanDays(3u),
+                    ),
+            ),
+            rule.wellFormed(),
+        )
+    }
 }

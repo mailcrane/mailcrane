@@ -74,7 +74,7 @@ class UniffiRulesCore(
     override suspend fun saveRule(
         id: Long?,
         rule: RuleInput,
-    ): Long = withContext(io) { saveRule(dbPath, id, rule) }
+    ): Long = withContext(io) { saveRule(dbPath, id, rule.wellFormed()) }
 
     override suspend fun deleteRule(id: Long) = withContext(io) { deleteRule(dbPath, id) }
 
@@ -100,11 +100,14 @@ class UniffiRulesCore(
         prefix: String,
         limit: Int,
     ): List<RuleValueSuggestion> =
-        withContext(io) { suggestRuleValues(dbPath, accountId, field, prefix, limit.coerceAtLeast(0).toUInt()) }
+        withContext(io) {
+            suggestRuleValues(dbPath, accountId, field, wellFormedUtf16(prefix), limit.coerceAtLeast(0).toUInt())
+        }
 
     override suspend fun previewRule(
         rule: RuleInput,
         folderId: Long,
         limit: Int,
-    ): RulePreview = withContext(io) { previewRule(dbPath, rule, folderId, limit.coerceAtLeast(0).toUInt()) }
+    ): RulePreview =
+        withContext(io) { previewRule(dbPath, rule.wellFormed(), folderId, limit.coerceAtLeast(0).toUInt()) }
 }

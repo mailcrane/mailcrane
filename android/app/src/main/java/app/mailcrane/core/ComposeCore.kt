@@ -199,7 +199,9 @@ class UniffiComposeCore(
         recipients: List<String>,
         replyToEncrypted: Boolean,
     ): AutocryptRecommendation? =
-        withContext(io) { autocryptRecommendation(dbPath, accountId, recipients, replyToEncrypted) }
+        withContext(io) {
+            autocryptRecommendation(dbPath, accountId, recipients.map(::wellFormedUtf16), replyToEncrypted)
+        }
 
     override suspend fun suggestContacts(
         accountId: Long?,
@@ -208,7 +210,7 @@ class UniffiComposeCore(
     ): List<ContactSuggestion> =
         withContext(io) {
             try {
-                suggestContacts(dbPath, accountId, prefix, limit.coerceAtLeast(0).toUInt())
+                suggestContacts(dbPath, accountId, wellFormedUtf16(prefix), limit.coerceAtLeast(0).toUInt())
             } catch (_: ContactsFailure) {
                 // Suggestions only (#792): none is right, typing the address still works.
                 emptyList()
@@ -218,7 +220,7 @@ class UniffiComposeCore(
     override fun parseRecipients(
         text: String,
         whole: Boolean,
-    ): RecipientInput = app.mailcrane.core.parseRecipients(text, whole)
+    ): RecipientInput = app.mailcrane.core.parseRecipients(wellFormedUtf16(text), whole)
 
     override suspend fun prepareReply(
         messageId: Long,
@@ -244,7 +246,7 @@ class UniffiComposeCore(
         body: String,
         signature: String?,
         kind: DraftKind,
-    ): String = app.mailcrane.core.applySignature(body, signature, kind)
+    ): String = app.mailcrane.core.applySignature(wellFormedUtf16(body), signature?.let(::wellFormedUtf16), kind)
 
     override fun swapSignature(
         body: String,
@@ -252,12 +254,19 @@ class UniffiComposeCore(
         new: String?,
         quoteHeader: String?,
         kind: DraftKind?,
-    ): String = app.mailcrane.core.swapSignature(body, old, new, quoteHeader, kind)
+    ): String =
+        app.mailcrane.core.swapSignature(
+            wellFormedUtf16(body),
+            old?.let(::wellFormedUtf16),
+            new?.let(::wellFormedUtf16),
+            quoteHeader?.let(::wellFormedUtf16),
+            kind,
+        )
 
     override suspend fun saveDraft(
         draftId: Long?,
         draft: ComposeDraft,
-    ): Long = withContext(io) { app.mailcrane.core.saveDraft(dbPath, draftId, draft) }
+    ): Long = withContext(io) { app.mailcrane.core.saveDraft(dbPath, draftId, draft.wellFormed()) }
 
     override fun uploadDraftsSoon(accountId: Long) = pushLocalChanges(accountId)
 
@@ -293,7 +302,7 @@ class UniffiComposeCore(
 
     /** Through the outbox: sent at once if possible, otherwise queued and retried in the background. */
     override suspend fun send(draft: ComposeDraft): SendResult {
-        val result = sendViaOutbox(dbPath, draft)
+        val result = sendViaOutbox(dbPath, draft.wellFormed())
         // Queued: keep trying. Sent: the sender also saves the copy to the Sent folder.
         outbox?.kick(draft.accountId)
         return result
@@ -305,7 +314,7 @@ class UniffiComposeCore(
         draftId: Long?,
     ): Long {
         val delay = delaySeconds.coerceAtLeast(0).toUInt()
-        val id = withContext(io) { app.mailcrane.core.enqueueWithDelay(dbPath, draft, delay, draftId) }
+        val id = withContext(io) { app.mailcrane.core.enqueueWithDelay(dbPath, draft.wellFormed(), delay, draftId) }
         // The sender waits until the delay is over, then sends (and keeps going if the app closes).
         outbox?.kick(draft.accountId)
         return id
@@ -318,7 +327,7 @@ class UniffiComposeCore(
         draft: ComposeDraft,
         sendAt: Long,
     ): Long {
-        val id = withContext(io) { app.mailcrane.core.scheduleMessage(dbPath, draft, sendAt) }
+        val id = withContext(io) { app.mailcrane.core.scheduleMessage(dbPath, draft.wellFormed(), sendAt) }
         // Lets the server take it now if it can; the job at the time is the device's fallback.
         outbox?.kick(draft.accountId)
         outbox?.sendAt(sendAt)
