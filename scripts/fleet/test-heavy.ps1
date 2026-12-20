@@ -167,7 +167,21 @@ $cases2611 = @(
     @{ Seat = 'dev1'; Cmd = 'scripts/fleet/heavy.ps1 cargo test -p x'; Refused = $false },
     @{ Seat = 'dev1'; Cmd = "$trusted/heavy.ps1 cargo test -p x"; Refused = $false },
     @{ Seat = 'review'; Cmd = 'git commit -m "run scripts/fleet/heavy.ps1 cargo test"'; Refused = $false },
-    @{ Seat = 'review'; Cmd = 'cargo fmt --all --check'; Refused = $false }
+    @{ Seat = 'review'; Cmd = 'cargo fmt --all --check'; Refused = $false },
+    # #2628 review: the branch's copy run other than as the first word or behind an interpreter.
+    @{ Seat = 'review'; Cmd = '. scripts/fleet/heavy.ps1 cargo test -p x'; Refused = $true },
+    @{ Seat = 'review'; Cmd = 'source scripts/fleet/heavy.sh cargo test'; Refused = $true },
+    @{ Seat = 'qa'; Cmd = '. scripts/fleet/heavy.sh ./gradlew lintDebug'; Refused = $true },
+    @{ Seat = 'review'; Cmd = "iex 'scripts/fleet/heavy.ps1 cargo test'"; Refused = $true },
+    @{ Seat = 'review'; Cmd = "Invoke-Expression 'scripts/fleet/heavy.ps1 cargo test'"; Refused = $true },
+    @{ Seat = 'review'; Cmd = "Start-Process powershell -ArgumentList '-File scripts/fleet/heavy.ps1 cargo test'"; Refused = $true },
+    @{ Seat = 'qa'; Cmd = "Start-Process powershell -ArgumentList '-File','scripts/fleet/heavy.ps1','cargo','test'"; Refused = $true },
+    @{ Seat = 'review'; Cmd = '& (Join-Path scripts/fleet heavy.ps1) cargo test'; Refused = $true },
+    @{ Seat = 'review'; Cmd = "& '$trusted/heavy.ps1' cargo test; . scripts/fleet/heavy.ps1 cargo test"; Refused = $true },
+    @{ Seat = 'review'; Cmd = ". $trusted/heavy.ps1 cargo test"; Refused = $false },
+    @{ Seat = 'review'; Cmd = "Start-Process powershell -ArgumentList '-File $trusted/heavy.ps1 cargo test'"; Refused = $false },
+    @{ Seat = 'review'; Cmd = 'gh pr comment 1 --body "run scripts/fleet/heavy.ps1 cargo test"'; Refused = $false },
+    @{ Seat = 'dev1'; Cmd = '. scripts/fleet/heavy.ps1 cargo test'; Refused = $false }
 )
 foreach ($case in $cases2611) {
     $got = (Get-CommandParts $case.Cmd | Where-Object { Test-UntrustedHeavyScript $_ $case.Seat $trusted }).Count -gt 0

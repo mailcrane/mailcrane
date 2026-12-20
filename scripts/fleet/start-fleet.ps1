@@ -642,9 +642,15 @@ function Get-TreeFingerprint([string] $Root) {
 }
 
 # The scripts and the lychee config the allow lines name are all there (#2611 added clear.ps1, heavy.ps1, lychee.toml).
-function Test-TrustedCopyComplete([string] $TrustedRoot) {
-    foreach ($n in 'ready.ps1', 'emu.ps1', 'record-goldens.ps1', 'clear.ps1', 'heavy.ps1', 'lychee.toml') {
-        if (-not (Test-Path -LiteralPath (Join-Path $TrustedRoot "scripts\fleet\$n") -PathType Leaf)) { return $false }
+# -Restart is the fallback of a restart whose refresh failed (#2628 review): a copy made before #2611 has only the
+# #2594 scripts, and a dead seat must still come back, so only those are needed; each later file missing is a
+# warning (its allow line then names a file that isn't there, so that command fails rather than running branch code).
+function Test-TrustedCopyComplete([string] $TrustedRoot, [switch] $Restart) {
+    $later = @('clear.ps1', 'heavy.ps1', 'lychee.toml')
+    foreach ($n in @('ready.ps1', 'emu.ps1', 'record-goldens.ps1') + $later) {
+        if (Test-Path -LiteralPath (Join-Path $TrustedRoot "scripts\fleet\$n") -PathType Leaf) { continue }
+        if (-not ($Restart -and $n -in $later)) { return $false }
+        Write-Warning "start-fleet: the trusted copy has no $n (made before #2611); its no-prompt line names a missing file until the copy is refreshed"
     }
     return $true
 }
@@ -1167,7 +1173,7 @@ try {
     Write-Host "Trusted copy of scripts/fleet at $((Get-TrustedFleetScripts $trustedRoot)): origin/main $($trustedSha.Substring(0, 9))."
 } catch {
     $copyMsg = "can't refresh the trusted copy of scripts/fleet ($($_.Exception.Message))"
-    if ($Restart -and (Test-Path -LiteralPath (Join-Path $trustedRoot 'scripts\fleet\.trusted-copy')) -and (Test-TrustedCopyComplete $trustedRoot)) { Write-Warning "$copyMsg; the seat restarts with the copy already there (commit $((Get-Content -Raw -LiteralPath (Join-Path $trustedRoot 'scripts\fleet\.trusted-copy')).Trim()))" }
+    if ($Restart -and (Test-Path -LiteralPath (Join-Path $trustedRoot 'scripts\fleet\.trusted-copy')) -and (Test-TrustedCopyComplete $trustedRoot -Restart)) { Write-Warning "$copyMsg; the seat restarts with the copy already there (commit $((Get-Content -Raw -LiteralPath (Join-Path $trustedRoot 'scripts\fleet\.trusted-copy')).Trim()))" }
     else { Stop-Fleet "$copyMsg." }
 }
 

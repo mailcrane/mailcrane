@@ -559,8 +559,8 @@ foreach ($seat in $roles.Keys) {
         Check ($path -and -not $full.StartsWith(([IO.Path]::GetFullPath($wtRoot)), [StringComparison]::OrdinalIgnoreCase)) "$seat's script path ($path) is absolute and outside the worktree $wtRoot"
     }
 }
-# Only the allow list changed: ask and deny are the same as before (3 ask rules, the deny rules the file has).
-Check ((@($lists.ask) -join '|') -ceq 'Bash(git push --force-with-lease*)|Bash(git push * --force-with-lease*)|Bash(gh workflow run *)') 'the ask list is unchanged'
+# The ask list: the 3 rules from before, and the 2 that ask for any flag after the trusted lychee config (#2628 review).
+Check ((@($lists.ask) -join '|') -ceq 'Bash(git push --force-with-lease*)|Bash(git push * --force-with-lease*)|Bash(gh workflow run *)|Bash(lychee --offline --config {trusted}/lychee.toml -*)|Bash(lychee --offline --config {trusted}/lychee.toml * -*)') 'the ask list is the 3 earlier rules and the 2 lychee flag rules'
 Check ((@($lists.deny) | Where-Object { $_ -match '\{trusted\}|scripts/fleet' }).Count -eq 0) 'no deny rule names the scripts or the placeholder'
 # No usable folder (none, a space, a quote, a relative one): the lines are left out, never made relative.
 foreach ($bad in '', 'scripts/fleet', 'C:/Users/A B/fleet-trusted/scripts/fleet', 'C:/x"y/scripts/fleet', 'C:/x;y/scripts/fleet') {
@@ -664,6 +664,17 @@ foreach ($n in 'ready.ps1', 'emu.ps1', 'record-goldens.ps1', 'clear.ps1', 'heavy
 $threw = $false
 try { $null = Update-TrustedFleet $trShort (Join-Path $tmp 'short-dest') 'origin/main' } catch { $threw = $_.Exception.Message -match 'lychee\.toml' }
 Check $threw 'a ref without lychee.toml is refused as an incomplete copy'
+# #2628 review: a restart whose refresh failed keeps a copy made before #2611 (only the #2594 scripts), with a warning.
+$trOld = Join-Path $tmp 'trold'
+New-Item -ItemType Directory -Force -Path (Join-Path $trOld 'scripts\fleet') | Out-Null
+foreach ($n in 'ready.ps1', 'emu.ps1', 'record-goldens.ps1') { [IO.File]::WriteAllText((Join-Path $trOld "scripts\fleet\$n"), "# $n`n", $utf8) }
+Check (-not (Test-TrustedCopyComplete $trOld 3>$null)) 'a copy without the #2611 files is not complete for a refresh'
+Check (Test-TrustedCopyComplete $trOld -Restart 3>$null) 'a restart keeps a copy made before #2611'
+$warn = @(& { $null = Test-TrustedCopyComplete $trOld -Restart } 3>&1 | Where-Object { $_ -is [Management.Automation.WarningRecord] })
+Check ($warn.Count -eq 3 -and ($warn -join ' ') -match 'lychee\.toml') 'it warns once for each missing #2611 file' "$warn"
+Remove-Item -LiteralPath (Join-Path $trOld 'scripts\fleet\emu.ps1')
+Check (-not (Test-TrustedCopyComplete $trOld -Restart 3>$null)) 'a restart still refuses a copy missing a #2594 script'
+Check ($src -match 'Test-TrustedCopyComplete \$trustedRoot -Restart\)\) \{ Write-Warning') 'the restart fallback uses the lenient check'
 # The wiring: the copy is refreshed from the fetched origin/main before any worktree is made, the generated
 # settings carry its folder, and a restart with a failing refresh keeps the copy it has.
 Check ($src -match '(?s)fetch origin --quiet.*Update-TrustedFleet \$root \$trustedRoot ''origin/main''.*function Initialize-Worktree') 'start-fleet refreshes the trusted copy after the fetch, before Initialize-Worktree'
@@ -807,7 +818,7 @@ $routine = @(
     'git status', 'git status -s', 'git diff', 'git diff --stat origin/main...HEAD', 'git log --oneline -1',
     'git fetch', 'git fetch origin', 'git fetch origin main', 'git add -A', 'git diff --stat',
     'git switch --detach origin/main', 'git merge origin/main',
-    'cargo fmt --all', 'zola build', 'zola check', "lychee --offline --config $trusted/lychee.toml docs",
+    'zola build', 'zola check', "lychee --offline --config $trusted/lychee.toml docs",
     'adb devices', 'adb shell dumpsys window'
 )
 foreach ($c in $routine) { Check ((Get-Verdict $c) -eq 'allow') "allowed: $c (got $(Get-Verdict $c))" }
@@ -856,9 +867,18 @@ foreach ($c in 'lychee --offline docs', 'lychee --offline public/', 'lychee --of
 }
 # Extra flags that load another config or a preprocess command are refused outright, even after the trusted --config.
 foreach ($c in 'lychee --offline --preprocess evil docs', "lychee --offline --config $trusted/lychee.toml --preprocess evil docs", "lychee --offline --config $trusted/lychee.toml -p evil docs",
-    "lychee --offline --config $trusted/lychee.toml --config lychee.toml docs", "lychee --offline --config $trusted/lychee.toml -c lychee.toml docs") {
+    "lychee --offline --config $trusted/lychee.toml --config lychee.toml docs", "lychee --offline --config $trusted/lychee.toml -c lychee.toml docs",
+    # #2628 review: clap's attached forms.
+    "lychee --offline --config $trusted/lychee.toml -pevil.cmd docs", "lychee --offline --config $trusted/lychee.toml -p=evil.cmd docs",
+    "lychee --offline --config $trusted/lychee.toml -clychee.toml docs", "lychee --offline --config $trusted/lychee.toml -c=lychee.toml docs",
+    "lychee --offline --config $trusted/lychee.toml --config=lychee.toml docs", "lychee --offline --config=lychee.toml docs") {
     Check ((Get-Verdict $c) -eq 'deny') "refused: $c (got $(Get-Verdict $c))"
 }
+# Clustered short flags (-vp CMD) can't all be denied by shape, so any flag after the trusted config asks (#2628 review).
+foreach ($c in "lychee --offline --config $trusted/lychee.toml -vpevil.cmd docs", "lychee --offline --config $trusted/lychee.toml docs -v") {
+    Check ((Get-Verdict $c) -eq 'ask') "asked: $c (got $(Get-Verdict $c))"
+}
+Check ((Get-Verdict "lychee --offline --config $trusted/lychee.toml docs") -eq 'allow') 'the trusted lychee run stays allowed'
 # heavy.ps1 and prepush.ps1 stay unlisted (#2611): a branch's cargo build and tests are the policy of #2621, not this change.
 Check (@(@($lists.allow) | Where-Object { $_ -match 'heavy|prepush' }).Count -eq 0) 'no allow line names heavy.ps1 or prepush.ps1'
 # Another file of that name, or the script by a path the patterns don't name, still asks. Test-Rule matches one
@@ -887,7 +907,7 @@ $bypasses = @(
     'git switch -qf main', 'git switch main -qf', 'git switch -C 420-x origin/main', 'git switch --orphan x',
     'git switch -c 420-x origin/main', 'git diff --no-index C:/Users/x/hosts.yml NUL',
     'git diff C:/Users/x/.credentials.json NUL', 'git diff --stat --no-index a b', 'git diff --ext-diff',
-    'cargo fmtx'
+    'cargo fmtx', 'cargo fmt --all', 'cargo fmt --all --check'
 )
 foreach ($c in $bypasses) {
     foreach ($tool in 'Bash', 'PowerShell') {

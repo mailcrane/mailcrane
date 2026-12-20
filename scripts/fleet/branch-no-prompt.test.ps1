@@ -16,7 +16,7 @@ The verdicts are in the PR (#2611) and in docs/fleet.md, "Seat permissions and t
   git merge/switch/add no   (hooks and drivers come from .git/config, which a tree can't write)
   heavy, clear         YES  (relative path runs the branch's copy): fixed, trusted copy + guard (test-heavy.ps1)
   prepush              YES  (runs the branch's changed fleet tests and clippy, by design): own-branch tool, no allow line
-  cargo fmt            no   (no build script, proc macro or rustc wrapper is run)
+  cargo fmt            YES  (a branch [alias] fmt in .cargo/config.toml wins over cargo-fmt): no allow line (#2628)
 
 .EXAMPLE
 scripts/fleet/branch-no-prompt.test.ps1
@@ -127,6 +127,11 @@ if (Get-Command cargo -ErrorAction SilentlyContinue) {
         Check (-not (Test-Path -LiteralPath $fmtMarker)) 'cargo fmt --all runs no build script, proc macro or rustc wrapper from the branch' "exit $($r.Code): $($r.Out)"
         $r = Invoke-Quiet { & cargo fmt --all --check }
         Check (-not (Test-Path -LiteralPath $fmtMarker)) 'cargo fmt --all --check runs no branch code either' "exit $($r.Code): $($r.Out)"
+        # But `fmt` is an external command (cargo-fmt), so a branch's `[alias] fmt` wins over it (rust-lang/cargo#10049,
+        # a warning only): here it compiles, and the rustc wrapper runs (#2628 review). So no cargo fmt line is allowed.
+        Add-Content -LiteralPath (Join-Path $fmtDir '.cargo/config.toml') -Value "[alias]`nfmt = `"check --offline -q`"" -Encoding ascii
+        $r = Invoke-Quiet { & cargo fmt --all }
+        Check (Test-Path -LiteralPath $fmtMarker) 'a branch''s [alias] fmt DOES run its code for cargo fmt --all (why seat-permissions has no cargo fmt line)' "exit $($r.Code): $($r.Out)"
     } finally { Pop-Location }
 } else { Write-Output 'skip cargo fmt cases: no cargo' }
 
@@ -224,6 +229,24 @@ try {
 } finally { Pop-Location }
 foreach ($n in $envBefore.Keys) { [Environment]::SetEnvironmentVariable($n, $envBefore[$n]) }
 
+# prepush-fleet-tests from the trusted copy with no -Dir (#2628 review): the branch's changed script is tested by the
+# branch's own test, not by the copy's test of origin/main's script (which would pass whatever the branch broke).
+$pft = Join-Path $tmp 'pft-repo'
+$pftMarker = Join-Path $tmp 'pft-marker.txt'
+New-Item -ItemType Directory -Force $pft | Out-Null
+Push-Location $pft
+try {
+    $null = Invoke-G @('init', '-q', '-b', 'main', '.')
+    Write-File (Join-Path $pft 'README.md') "x`n"
+    $null = Invoke-G @('add', '-A'); $null = Invoke-G @('commit', '-q', '-m', 'base')
+    $null = Invoke-G @('update-ref', 'refs/remotes/origin/main', 'HEAD')
+    Write-File (Join-Path $pft 'scripts/fleet/clear.ps1') "# the branch's clear.ps1`n"
+    Write-File (Join-Path $pft 'scripts/fleet/clear.test.ps1') "Set-Content -LiteralPath '$(Fwd $pftMarker)' -Value branch-test`nexit 0`n"
+    $null = Invoke-G @('add', '-A'); $null = Invoke-G @('commit', '-q', '-m', 'change clear')
+    $r = Invoke-Quiet { & $ps -NoProfile -ExecutionPolicy Bypass -File (Join-Path $trusted 'prepush-fleet-tests.ps1') -Base origin/main }
+    Check ((Test-Path -LiteralPath $pftMarker) -and (Get-Content -Raw $pftMarker) -match 'branch-test') 'prepush-fleet-tests.ps1 from the trusted copy, with no -Dir, runs the branch''s clear.test.ps1 for its clear.ps1' "exit $($r.Code): $($r.Out)"
+} finally { Pop-Location }
+
 # --- the permission lines (literal oracles, not read from the code under test) -----------------------------------
 $lists = Get-Content -Raw (Join-Path $PSScriptRoot 'seat-permissions.json') | ConvertFrom-Json
 $allow = @($lists.allow)
@@ -235,7 +258,8 @@ foreach ($line in $allow) {
     }
 }
 Check (@($allow | Where-Object { $_ -match 'heavy|prepush' }).Count -eq 0) 'heavy.ps1 and prepush.ps1 stay unlisted: a seat asks (the policy for building a PR is #2621)'
-Check (@($allow | Where-Object { $_ -ceq 'Bash(zola build)' -or $_ -ceq 'Bash(zola check *)' -or $_ -ceq 'Bash(cargo fmt *)' -or $_ -ceq 'Bash(git merge origin/main)' -or $_ -ceq 'Bash(git add *)' -or $_ -ceq 'Bash(git switch --detach origin/main)' }).Count -eq 6) 'the zola, cargo fmt and git lines stay as they were (their checks above found no branch code)'
+Check (@($allow | Where-Object { $_ -ceq 'Bash(zola build)' -or $_ -ceq 'Bash(zola check *)' -or $_ -ceq 'Bash(git merge origin/main)' -or $_ -ceq 'Bash(git add *)' -or $_ -ceq 'Bash(git switch --detach origin/main)' }).Count -eq 5) 'the zola and git lines stay as they were (their checks above found no branch code)'
+Check (@($allow | Where-Object { $_ -match '^Bash\(cargo fmt' }).Count -eq 0) 'no cargo fmt line is allowed: a branch [alias] fmt runs its code (#2628 review)'
 
 Remove-Item -Recurse -Force $tmp -ErrorAction SilentlyContinue
 if ($failed -gt 0) { Write-Output "$failed check(s) failed"; exit 1 }

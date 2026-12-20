@@ -29,7 +29,6 @@
     "Bash(git merge origin/main)",
     "Bash(git add *)",
     "Bash(git switch --detach origin/main)",
-    "Bash(cargo fmt *)",
     "Bash(zola build)",
     "Bash(zola check *)",
     "Bash(lychee --offline --config {trusted}/lychee.toml *)",
@@ -52,7 +51,9 @@
   "ask": [
     "Bash(git push --force-with-lease*)",
     "Bash(git push * --force-with-lease*)",
-    "Bash(gh workflow run *)"
+    "Bash(gh workflow run *)",
+    "Bash(lychee --offline --config {trusted}/lychee.toml -*)",
+    "Bash(lychee --offline --config {trusted}/lychee.toml * -*)"
   ],
   "deny": [
     "Bash(git push --force *)",
@@ -113,9 +114,10 @@
     "Bash(adb uninstall*)",
     "Bash(adb shell pm *)",
     "Bash(lychee * --preprocess*)",
-    "Bash(lychee * -p *)",
+    "Bash(lychee * -p*)",
     "Bash(lychee * --config * --config *)",
-    "Bash(lychee * -c *)",
+    "Bash(lychee * --config=*)",
+    "Bash(lychee * -c*)",
     "Bash(*.ssh*)",
     "Bash(*$*_TOKEN*)",
     "Bash(*env:*_TOKEN*)",

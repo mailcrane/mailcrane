@@ -68,9 +68,11 @@ function Test-HeavyPart([string]$Part) {
     return $false
 }
 
-# The heavy.ps1 / heavy.sh a part runs (#2611), as typed (quotes off, `\` as `/`), or $null: the first word, or the
-# script after `-File` / `-f` for powershell and pwsh, or after bash / sh.
-function Get-HeavyScript([string]$Part) {
+# Every heavy.ps1 / heavy.sh a part names (#2611), as typed (quotes, brackets, `&`, `,` and `;` trimmed, `\` as
+# `/`), wherever it stands: not only the first word or the script after an interpreter, since dot-sourcing
+# (`. x/heavy.ps1`), `source`, `iex '...'`, `Start-Process ... -ArgumentList` and the like run it too (#2628 review).
+# A part that starts with git or gh is free text (a commit message, a PR body) and names none.
+function Get-HeavyScripts([string]$Part) {
     $words = @($Part.Trim() -split '\s+' | Where-Object { $_ })
     $i = 0
     while ($i -lt $words.Count) {
@@ -79,17 +81,16 @@ function Get-HeavyScript([string]$Part) {
         if ($w -eq 'env' -or $w -eq '&' -or $w -match '^[A-Za-z_][A-Za-z0-9_]*=') { $i += 1; continue }
         break
     }
-    if ($i -ge $words.Count) { return $null }
-    $cand = $words[$i].Trim("'", '"')
-    if ($cand -match '(^|[\\/])(powershell|pwsh|bash|sh|cmd)(\.exe)?$') {
-        # Behind an interpreter, any word naming heavy.ps1 / heavy.sh counts (-File, -Command, bash -x, cmd /c ...).
-        for ($j = $i + 1; $j -lt $words.Count; $j++) {
-            $w = $words[$j].Trim("'", '"', '(', ')', '&')
-            if ($w -match '(^|[\\/])heavy\.(ps1|sh)$') { $cand = $w; break }
+    if ($i -ge $words.Count) { return , @() }
+    if ($words[$i].Trim("'", '"') -match '(^|[\\/])(git|gh)(\.exe)?$') { return , @() }
+    $found = @()
+    for ($j = $i; $j -lt $words.Count; $j++) {
+        foreach ($piece in ($words[$j] -split '[,;]')) {
+            $w = $piece.Trim("'", '"', '(', ')', '&', '{', '}', '[', ']')
+            if ($w -match '(^|[\\/:=])heavy\.(ps1|sh)$') { $found += ($w -replace '\\', '/') }
         }
     }
-    if ($cand -notmatch '(^|[\\/])heavy\.(ps1|sh)$') { return $null }
-    return ($cand -replace '\\', '/')
+    return , $found
 }
 
 # Review and QA seats have a pull request's branch checked out, so a relative scripts/fleet/heavy.ps1 would be the
@@ -100,10 +101,11 @@ function Get-HeavyScript([string]$Part) {
 function Test-UntrustedHeavyScript([string]$Part, [string]$Seat, [string]$Trusted) {
     if ($Seat -notin @('review', 'qa', 'mailbot.review', 'mailbot.qa')) { return $false }
     if (-not $Trusted) { return $false }
-    $script = Get-HeavyScript $Part
-    if (-not $script) { return $false }
     $dir = ($Trusted -replace '\\', '/').TrimEnd('/')
-    return -not ($script -ceq "$dir/heavy.ps1" -or $script -ceq "$dir/heavy.sh")
+    foreach ($script in (Get-HeavyScripts $Part)) {
+        if (-not ($script -ceq "$dir/heavy.ps1" -or $script -ceq "$dir/heavy.sh")) { return $true }
+    }
+    return $false
 }
 
 function Test-HeavyCommand([string]$Text) {
