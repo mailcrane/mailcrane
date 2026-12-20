@@ -46,10 +46,12 @@ function Exit-Error([string] $Why) {
     exit 1
 }
 
+. (Join-Path $PSScriptRoot 'gh-call.ps1')   # Enter-GhUtf8 (#2603)
 function Invoke-GhJson([string[]] $Arguments) {
     # gh's stderr (hints, warnings) isn't data.
-    $out = & $gh @Arguments 2>$null
-    if ($LASTEXITCODE -ne 0) { Exit-Error "gh $($Arguments -join ' ') failed" }
+    $savedEnc = Enter-GhUtf8
+    try { $out = & $gh @Arguments 2>$null; $code = $LASTEXITCODE } finally { Exit-GhUtf8 $savedEnc }
+    if ($code -ne 0) { Exit-Error "gh $($Arguments -join ' ') failed" }
     $text = ($out | Out-String).Trim()
     if (-not $text) { return @() }
     $parsed = ConvertFrom-Json $text
@@ -77,8 +79,10 @@ $prs = @(Invoke-GhJson @('pr', 'list', '--repo', $Repo, '--label', 'fleet', '--s
 # (Resolve-PrFiles, queued-rules.ps1; a renamed file's old path counts). A failed read keeps the first 100 and says so.
 . (Join-Path $PSScriptRoot 'queued-rules.ps1')
 function Invoke-Gh([string[]] $Arguments) {
-    $out = & $gh @Arguments 2>$null
-    if ($LASTEXITCODE -ne 0) { return $null }
+    # gh's output is UTF-8; read it as such (#2603).
+    $savedEnc = Enter-GhUtf8
+    try { $out = & $gh @Arguments 2>$null; $code = $LASTEXITCODE } finally { Exit-GhUtf8 $savedEnc }
+    if ($code -ne 0) { return $null }
     return ($out -join "`n")
 }
 foreach ($pr in $prs) {

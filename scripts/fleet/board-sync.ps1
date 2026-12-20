@@ -87,6 +87,7 @@ param(
 . (Join-Path $PSScriptRoot 'board-archive.ps1')
 . (Join-Path $PSScriptRoot 'board-fields.ps1')
 . (Join-Path $PSScriptRoot 'issue-refs.ps1')   # Remove-BodyBom (#2372)
+. (Join-Path $PSScriptRoot 'gh-call.ps1')   # Enter-GhUtf8 (#2603)
 
 $gh = if ($env:BOARD_SYNC_GH) { $env:BOARD_SYNC_GH } else { 'gh' }
 
@@ -94,11 +95,12 @@ function Invoke-Gh([string[]] $Arguments) {
     # Windows PowerShell turns a native program's stderr into errors; keep it in a file, for the reason.
     $ErrorActionPreference = 'Continue'
     $errFile = [IO.Path]::GetTempFileName()
+    $savedEnc = Enter-GhUtf8
     try {
         $out = & $gh @Arguments 2>$errFile
         $code = $LASTEXITCODE
         $script:LastGhError = [IO.File]::ReadAllText($errFile)
-    } finally { Remove-Item -LiteralPath $errFile -Force -ErrorAction SilentlyContinue }
+    } finally { Exit-GhUtf8 $savedEnc; Remove-Item -LiteralPath $errFile -Force -ErrorAction SilentlyContinue }
     if ($code -ne 0) { return $null }
     return ($out -join "`n")
 }

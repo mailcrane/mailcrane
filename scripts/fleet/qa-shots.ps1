@@ -60,9 +60,12 @@ $maxBytes = 5MB
 $maxFiles = 30
 $marker = '<!-- qa-shots'
 
+. (Join-Path $PSScriptRoot 'gh-call.ps1')
 function Invoke-Gh([string[]] $Arguments) {
-    $out = & $gh @Arguments 2>$null
-    if ($LASTEXITCODE -ne 0) { return $null }
+    # gh's output is UTF-8; read it as such (#2603).
+    $savedEnc = Enter-GhUtf8
+    try { $out = & $gh @Arguments 2>$null; $code = $LASTEXITCODE } finally { Exit-GhUtf8 $savedEnc }
+    if ($code -ne 0) { return $null }
     return ($out -join "`n")
 }
 function Exit-Refused([string] $Why) { Write-Output "qa-shots: refused: $Why"; exit 2 }

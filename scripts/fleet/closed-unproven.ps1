@@ -30,9 +30,12 @@ param(
 )
 
 $gh = if ($env:CLOSED_UNPROVEN_GH) { $env:CLOSED_UNPROVEN_GH } else { 'gh' }
+. (Join-Path $PSScriptRoot 'gh-call.ps1')
 function Invoke-Gh([string[]] $Arguments) {
-    $out = & $gh @Arguments 2>$null
-    if ($LASTEXITCODE -ne 0) { return $null }
+    # gh's output is UTF-8; read it as such (#2603).
+    $savedEnc = Enter-GhUtf8
+    try { $out = & $gh @Arguments 2>$null; $code = $LASTEXITCODE } finally { Exit-GhUtf8 $savedEnc }
+    if ($code -ne 0) { return $null }
     return ($out -join "`n")
 }
 
