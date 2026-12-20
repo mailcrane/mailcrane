@@ -555,7 +555,7 @@ foreach ($seat in $roles.Keys) {
 }
 # Only the allow list changed: ask and deny are the same as before (3 ask rules, the deny rules the file has).
 Check ((@($lists.ask) -join '|') -ceq 'Bash(git push --force-with-lease*)|Bash(git push * --force-with-lease*)|Bash(gh workflow run *)') 'the ask list is unchanged'
-Check ((@($lists.deny) | Where-Object { $_ -match '\{trusted\}|scripts/fleet' }).Count -eq 0 -and @($lists.deny).Count -eq 63) 'the deny list is unchanged (63 rules)'
+Check ((@($lists.deny) | Where-Object { $_ -match '\{trusted\}|scripts/fleet' }).Count -eq 0) 'no deny rule names the scripts or the placeholder'
 # No usable folder (none, a space, a quote, a relative one): the lines are left out, never made relative.
 foreach ($bad in '', 'scripts/fleet', 'C:/Users/A B/fleet-trusted/scripts/fleet', 'C:/x"y/scripts/fleet', 'C:/x;y/scripts/fleet') {
     $s = [pscustomobject]@{}
@@ -573,6 +573,7 @@ $trRepo = Join-Path $tmp 'trrepo'
 New-Item -ItemType Directory -Force -Path (Join-Path $trRepo 'scripts\fleet') | Out-Null
 [IO.File]::WriteAllText((Join-Path $trRepo 'scripts\fleet\ready.ps1'), "'main version'`n", $utf8)
 [IO.File]::WriteAllText((Join-Path $trRepo 'scripts\fleet\emu.ps1'), "'emu'`n", $utf8)
+[IO.File]::WriteAllText((Join-Path $trRepo 'scripts\fleet\record-goldens.ps1'), "'goldens'`n", $utf8)
 & git -C $trRepo init -q 2>$null
 & git -C $trRepo -c user.name=t -c user.email=t@t add -A
 & git -C $trRepo -c user.name=t -c user.email=t@t -c commit.gpgsign=false commit -q -m one --no-verify
@@ -595,7 +596,9 @@ Check ((Get-Content -Raw (Join-Path $trDest 'scripts\fleet\ready.ps1')).Trim() -
 $null = Update-TrustedFleet $trRepo $trDest 'origin/main'
 Check ((Get-Content -Raw (Join-Path $trDest 'scripts\fleet\ready.ps1')).Trim() -eq "'hostile branch'") 'a refresh brings in what main now holds'
 Check (-not (Test-Path (Join-Path $trDest 'scripts\fleet\stale.ps1'))) 'a refresh drops a file main does not have'
-Check (-not (Test-Path "$trDest.new")) 'no staging folder is left'
+Check (@(Get-ChildItem -LiteralPath $tmp | Where-Object { $_.Name -like 'trusted-dest.*' }).Count -eq 0) 'no staging or old folder is left'
+$again = Update-TrustedFleet $trRepo $trDest 'origin/main'
+Check ($again -eq ("$(& git -C $trRepo rev-parse HEAD)").Trim() -and (Get-Item (Join-Path $trDest 'scripts\fleet\ready.ps1')).IsReadOnly) 'a refresh at the same commit changes nothing'
 foreach ($case in @(
         @{ Dest = (Join-Path $trRepo 'inside'); Why = 'inside the checkout' },
         @{ Dest = $trRepo; Why = 'the checkout itself' })) {

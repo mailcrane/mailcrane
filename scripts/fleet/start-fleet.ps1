@@ -589,8 +589,12 @@ function Update-TrustedFleet([string] $Repo, [string] $TrustedRoot, [string] $Re
     }
     $sha = "$(& git -C $Repo rev-parse --verify --quiet "$Ref^{commit}" 2>$null)".Trim()
     if ($LASTEXITCODE -ne 0 -or -not $sha) { throw "no $Ref to copy from" }
-    $stage = "$full.new"
-    foreach ($d in $stage) { if (Test-Path -LiteralPath $d) { Remove-TrustedTree $d } }
+    # Already this commit and complete: nothing to swap, so two restarts at once, or a seat running a script
+    # meanwhile, never meet a half-made copy.
+    $marker = Join-Path $full 'scripts\fleet\.trusted-copy'
+    if ((Test-Path -LiteralPath $marker) -and ((Get-Content -Raw -LiteralPath $marker).Trim() -eq $sha) -and (Test-TrustedCopyComplete $full)) { return $sha }
+    $stage = "$full.new-$PID"
+    if (Test-Path -LiteralPath $stage) { Remove-TrustedTree $stage }
     New-Item -ItemType Directory -Force -Path $stage | Out-Null
     try {
         $zip = Join-Path $stage 'fleet.zip'
@@ -598,16 +602,29 @@ function Update-TrustedFleet([string] $Repo, [string] $TrustedRoot, [string] $Re
         if ($LASTEXITCODE -ne 0) { throw "git archive of $Ref failed" }
         Expand-Archive -LiteralPath $zip -DestinationPath $stage -Force
         Remove-Item -LiteralPath $zip -Force
-        if (-not (Test-Path -LiteralPath (Join-Path $stage 'scripts\fleet\ready.ps1'))) { throw "$Ref has no scripts/fleet/ready.ps1" }
+        if (-not (Test-TrustedCopyComplete $stage)) { throw "$Ref has no scripts/fleet with ready.ps1, emu.ps1 and record-goldens.ps1" }
         [IO.File]::WriteAllText((Join-Path $stage 'scripts\fleet\.trusted-copy'), "$sha`n", (New-Object Text.UTF8Encoding $false))
         foreach ($f in Get-ChildItem -LiteralPath $stage -Recurse -File) { $f.IsReadOnly = $true }
-        if (Test-Path -LiteralPath $full) { Remove-TrustedTree $full }
-        Move-Item -LiteralPath $stage -Destination $full
+        # The old copy is renamed aside first and removed after the new one is in place, so the folder is missing
+        # only for the instant of two renames.
+        $old = "$full.old-$PID"
+        if (Test-Path -LiteralPath $full) { Move-Item -LiteralPath $full -Destination $old }
+        try { Move-Item -LiteralPath $stage -Destination $full }
+        catch { if (Test-Path -LiteralPath $old) { Move-Item -LiteralPath $old -Destination $full }; throw }
+        if (Test-Path -LiteralPath $old) { try { Remove-TrustedTree $old } catch { Write-Warning "start-fleet: couldn't remove the old trusted copy $old ($($_.Exception.Message))" } }
     } catch {
         if (Test-Path -LiteralPath $stage) { Remove-TrustedTree $stage }
         throw
     }
     return $sha
+}
+
+# The three scripts the allow lines name are all there.
+function Test-TrustedCopyComplete([string] $TrustedRoot) {
+    foreach ($n in 'ready.ps1', 'emu.ps1', 'record-goldens.ps1') {
+        if (-not (Test-Path -LiteralPath (Join-Path $TrustedRoot "scripts\fleet\$n") -PathType Leaf)) { return $false }
+    }
+    return $true
 }
 
 function Remove-TrustedTree([string] $Path) {
@@ -1128,7 +1145,7 @@ try {
     Write-Host "Trusted copy of scripts/fleet at $((Get-TrustedFleetScripts $trustedRoot)): origin/main $($trustedSha.Substring(0, 9))."
 } catch {
     $copyMsg = "can't refresh the trusted copy of scripts/fleet ($($_.Exception.Message))"
-    if ($Restart -and (Test-Path -LiteralPath (Join-Path $trustedRoot 'scripts\fleet\.trusted-copy'))) { Write-Warning "$copyMsg; the seat restarts with the copy already there" }
+    if ($Restart -and (Test-Path -LiteralPath (Join-Path $trustedRoot 'scripts\fleet\.trusted-copy')) -and (Test-TrustedCopyComplete $trustedRoot)) { Write-Warning "$copyMsg; the seat restarts with the copy already there (commit $((Get-Content -Raw -LiteralPath (Join-Path $trustedRoot 'scripts\fleet\.trusted-copy')).Trim()))" }
     else { Stop-Fleet "$copyMsg." }
 }
 
