@@ -152,7 +152,18 @@ class SnoozeNotifierTest {
             assertEquals(listOf(1L), notify(listOf(woken(1))))
             assertEquals(2, reads)
             assertEquals(0, manager.activeNotifications.size)
+            assertFalse(SnoozeNotifier.notificationId(1) in SnoozeNotifier.idsPostedWithContent())
         }
+
+    @Test
+    fun aNoticePostedWithContentIsRememberedUntilTakenAway() {
+        // #2633 review: cancelled by id too, for a post not listed yet or snoozed by the user.
+        SnoozeNotifier.notify(context, listOf(woken(31)))
+        assertTrue(SnoozeNotifier.notificationId(31) in SnoozeNotifier.idsPostedWithContent())
+        manager.cancelAll()
+        SnoozeNotifier.withdrawShownContent(context)
+        assertFalse(SnoozeNotifier.notificationId(31) in SnoozeNotifier.idsPostedWithContent())
+    }
 
     @Test
     fun aNoticeShownWithContentWhileNothingIsHiddenStays() =

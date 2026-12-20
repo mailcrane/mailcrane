@@ -84,18 +84,20 @@ class MailNotifier
                 val email = messages.first().accountEmail
                 val channel = ensureChannel(account, email)
                 val group = groupKey(account)
-                var postedHere = 0
+                var postedCount = 0
                 var stopped = false
                 for (m in messages) {
-                    if (!notify(notificationId(m.messageId), build(m, channel, group, hideContent))) {
+                    val id = notificationId(m.messageId)
+                    if (!notify(id, build(m, channel, group, hideContent))) {
                         stopped = true
                         break
                     }
+                    synchronized(postedHere) { postedHere[id] = PostedHere(account, hideContent) }
                     posted += m
-                    postedHere++
+                    postedCount++
                 }
                 // What was posted before a stop still gets its group's summary (#1417 review).
-                if (postedHere > 0) {
+                if (postedCount > 0) {
                     notify(summaryId(account), summary(account, email, channel, group, hideContent))
                 }
                 if (stopped) return posted
@@ -136,6 +138,7 @@ class MailNotifier
                     val other = shown?.extras?.takeIf { it.containsKey(EXTRA_MESSAGE_ID) }?.getLong(EXTRA_MESSAGE_ID)
                     if (other != null && other != messageId) continue
                     manager.cancel(id)
+                    synchronized(postedHere) { postedHere.remove(id) }
                 }
             } catch (_: RuntimeException) {
                 // The system refused (a SecurityException among them): nothing to undo, and nothing to log.
@@ -164,27 +167,46 @@ class MailNotifier
 
         /**
          * Cancels each new-mail notification not posted with hideContent (#2581): one posted without it, or by a
-         * build before this one, may show a sender and Subject. Then the snooze notices likewise
-         * ([SnoozeNotifier.withdrawShownContent]) and each summary left empty ([sweepSummaries]). Never throws.
+         * build before this one, may show a sender and Subject. Those the system lists, and those this process
+         * posted with content, by id (#2633 review): a post the system has not listed yet, or one the user
+         * snoozed in the shade, is not listed, and a cancel after a notify applies in order. Then the snooze
+         * notices likewise ([SnoozeNotifier.withdrawShownContent]) and each account's summary with no child
+         * left, counting the ones just cancelled as gone though still listed. Never throws.
          */
         override fun withdrawShownContent() {
-            val shown =
-                try {
-                    activeMail().filterNot(::isSummary)
-                } catch (_: RuntimeException) {
-                    emptyList()
-                }
-            for (sbn in shown) {
+            val listed = activeMail()
+            val children = listed.filterNot(::isSummary)
+            val cancelled = mutableSetOf<Int>()
+            for (sbn in children) {
                 if (sbn.notification.extras?.getBoolean(EXTRA_CONTENT_HIDDEN, false) == true) continue
-                try {
-                    manager.cancel(sbn.tag, sbn.id)
-                } catch (_: RuntimeException) {
-                    // The system refused this one: the rest are still taken away, and nothing to log.
-                }
+                if (cancel(sbn.id)) cancelled += sbn.id
             }
+            val tracked = synchronized(postedHere) { postedHere.toMap() }
+            for ((id, here) in tracked) {
+                if (!here.hidden && (id in cancelled || cancel(id))) cancelled += id
+            }
+            synchronized(postedHere) { cancelled.forEach { postedHere.remove(it) } }
             SnoozeNotifier.withdrawShownContent(context)
-            sweepSummaries(keepSummariesOf = emptySet())
+            // A child left: listed and not cancelled, or posted hidden by this process and maybe not listed yet.
+            val left =
+                children.filter { it.id !in cancelled }.mapNotNull { it.notification.group }.toSet() +
+                    tracked.filter { (id, here) -> here.hidden && id !in cancelled }.values.map { groupKey(it.account) }
+            val accounts =
+                listed.filter(::isSummary).mapNotNull { accountOfChannel(it.notification.channelId) } +
+                    tracked.values.map { it.account }
+            for (account in accounts.toSet()) {
+                if (groupKey(account) !in left) cancel(summaryId(account))
+            }
         }
+
+        /** Cancels this app's untagged notification [id]; false if the system refused. */
+        private fun cancel(id: Int): Boolean =
+            try {
+                manager.cancel(id)
+                true
+            } catch (_: RuntimeException) {
+                false
+            }
 
         /** This app's notifications on a new-mail channel, untagged (snooze notices carry a tag). */
         private fun activeMail(): List<StatusBarNotification> =
@@ -389,6 +411,23 @@ class MailNotifier
 
             /** Whether a notification was posted with hideContent, so shows no sender or Subject (#2581). */
             internal const val EXTRA_CONTENT_HIDDEN = "app.mailcrane.notify.CONTENT_HIDDEN"
+
+            /** A notification this process posted: its account, and whether it was posted with hideContent. */
+            private data class PostedHere(
+                val account: Long,
+                val hidden: Boolean,
+            )
+
+            /**
+             * Every message notification this process posted, by id, until withdrawn here (#2633 review): what
+             * [withdrawShownContent] cancels without the system listing it. Lost with the process; guarded by
+             * itself.
+             */
+            private val postedHere = HashMap<Int, PostedHere>()
+
+            /** The ids this process posted with content and has not withdrawn, for tests. */
+            internal fun idsPostedWithContent(): Set<Int> =
+                synchronized(postedHere) { postedHere.filterValues { !it.hidden }.keys.toSet() }
 
             /** The channels [channelId] makes: only their notifications are ever withdrawn (#1454). */
             private val MAIL_CHANNEL = Regex("mail-[0-9]+")

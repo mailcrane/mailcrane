@@ -12,6 +12,7 @@ import app.mailcrane.core.NewMailNotification
 import app.mailcrane.core.WokenMessage
 import app.mailcrane.work.SnoozeNotifier
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Before
 import org.junit.Test
@@ -286,6 +287,31 @@ class MailNotifierTest {
         notifier.withdrawShownContent()
 
         assertEquals(setOf("2 message 9", "2 summary", "notice 4"), shade())
+    }
+
+    @Test
+    fun aPostTheSystemDoesNotListYetIsStillTakenAway() {
+        // #2633 review: the system lists a post a moment later, or never while the user has it snoozed. This
+        // process remembers what it posted with content and cancels it by id.
+        val seen = mutableListOf<Int>()
+        recording(seen).post(listOf(mail(21), mail(22)), hideContent = false)
+        val id = MailNotifier.notificationId(21)
+        assertEquals(0, manager.activeNotifications.size)
+        assertTrue(id in MailNotifier.idsPostedWithContent())
+
+        notifier.withdrawShownContent()
+
+        assertFalse(id in MailNotifier.idsPostedWithContent())
+        assertFalse(MailNotifier.notificationId(22) in MailNotifier.idsPostedWithContent())
+    }
+
+    @Test
+    fun aPostWithContentHiddenLaterIsNoLongerRemembered() {
+        notifier.post(listOf(mail(23)), hideContent = false)
+        notifier.post(listOf(mail(23)), hideContent = true)
+        assertFalse(MailNotifier.notificationId(23) in MailNotifier.idsPostedWithContent())
+        notifier.withdrawShownContent()
+        assertEquals(setOf("1 message 23", "1 summary"), shade())
     }
 
     @Test
