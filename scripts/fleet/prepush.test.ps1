@@ -93,6 +93,12 @@ try {
     # prepush.sh runs the repository's own prepush-clippy.ps1, so the throwaway repository gets a copy.
     New-Item -ItemType Directory -Force (Join-Path $repo 'scripts/fleet'), (Join-Path $repo 'core') | Out-Null
     Copy-Item -LiteralPath (Join-Path $PSScriptRoot 'prepush-clippy.ps1') -Destination (Join-Path $repo 'scripts/fleet')
+    # prepush-clippy.ps1 dot-sources gh-call.ps1 (Enter-GhUtf8, #2605): without it the copy fails to load.
+    Copy-Item -LiteralPath (Join-Path $PSScriptRoot 'gh-call.ps1') -Destination (Join-Path $repo 'scripts/fleet')
+    # A copied script that can't load its dependencies must fail the test, not pass on an exit code alone.
+    function Test-NoLoadError([string] $Out, [string] $What) {
+        Check ($Out -notmatch "(?i)is not recognized as the name of a cmdlet|CommandNotFoundException|Enter-GhUtf8|Cannot find path|cannot be loaded|ParserError") "$What loaded its dependencies (got):`n$Out"
+    }
     Set-Content -LiteralPath (Join-Path $repo 'core/Cargo.lock') -Value '# lock' -Encoding ascii
     $savedPath = $env:PATH
     $env:MAILCRANE_PREPUSH_HEAVY = Join-Path $fakes 'heavy.ps1'
@@ -103,6 +109,7 @@ try {
             $env:PATH = "$psBin;$savedPath"
             $out = (& powershell -NoProfile -ExecutionPolicy Bypass -File $script -Base $sha) -join "`n"
             $code = $LASTEXITCODE
+            Test-NoLoadError $out 'prepush run 1'
             if ($null -eq $value) {
                 Check ($code -eq 1 -and $out -match 'run it again when the slot is free' -and $out -match 'MAILCRANE_PREPUSH_SKIP_CLIPPY=1') "prepush.ps1, heavy.ps1 busy: the push fails (got $code):`n$out"
             } else {
@@ -112,6 +119,7 @@ try {
                 $env:PATH = "$shBin;$savedPath"
                 $out = (& $sh $shScript $sha 2>&1 | ForEach-Object { "$_" }) -join "`n"
                 $code = $LASTEXITCODE
+                Test-NoLoadError $out 'prepush run 2'
                 if ($null -eq $value) {
                     Check ($code -eq 1 -and $out -match 'run it again when the slot is free') "prepush.sh, heavy.ps1 busy: the push fails (got $code):`n$out"
                 } else {
@@ -124,12 +132,14 @@ try {
                     $env:MAILCRANE_PREPUSH_HOOK = '1'
                     $out = ("refs/heads/x $headSha refs/heads/feature $zero`nrefs/heads/y $otherSha refs/heads/other $zero" | & $sh $shScript $sha 2>&1 | ForEach-Object { "$_" }) -join "`n"
                     $code = $LASTEXITCODE
+                    Test-NoLoadError $out 'prepush run 3'
                     Remove-Item Env:MAILCRANE_PREPUSH_HOOK
                     Check ($code -eq 0 -and $out.Contains("<!-- prepush:clippy-skipped $headSha -->") -and $out -notmatch "^<!-- prepush:clippy-skipped $otherSha -->" -and $out -match "(?m)^<!-- prepush:clippy-skipped $headSha -->") "prepush.sh as the hook marks the pushed branch at HEAD only (got $code):`n$out"
                     # A hook from before #1146 sends refs without MAILCRANE_PREPUSH_HOOK; they're still read (a 2 s
                     # timeout), so a tag-only push marks nothing instead of falling back to HEAD.
                     $out = ("refs/tags/t $headSha refs/tags/t $zero" | & $sh $shScript $sha 2>&1 | ForEach-Object { "$_" }) -join "`n"
                     $code = $LASTEXITCODE
+                    Test-NoLoadError $out 'prepush run 4'
                     Check ($code -eq 0 -and $out -match 'nothing is marked' -and $out -notmatch '(?m)^<!-- prepush:clippy-skipped') "prepush.sh with refs on stdin but no MAILCRANE_PREPUSH_HOOK, a tag only: nothing marked (got $code):`n$out"
                 }
             }
