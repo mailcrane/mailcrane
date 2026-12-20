@@ -260,9 +260,13 @@ impl Component {
             return None;
         }
         let line = |p: &Property| {
-            let value = p
-                .param("VALUE")
-                .filter(|v| matches!(*v, "DATE-TIME" | "DATE" | "PERIOD"));
+            // Value types are case-insensitive (§3.2): `period` is PERIOD,
+            // written in the RFC's case.
+            let value = p.param("VALUE").and_then(|v| {
+                ["DATE-TIME", "DATE", "PERIOD"]
+                    .into_iter()
+                    .find(|t| v.trim().eq_ignore_ascii_case(t))
+            });
             Property {
                 name: p.name.clone(),
                 params: value
@@ -328,9 +332,34 @@ fn is_utc_stamp(v: &str) -> bool {
     v.strip_suffix('Z').is_some_and(is_local_stamp)
 }
 
-/// A UTC offset, `+HHMM` or `+HHMMSS` (§3.3.14).
+/// A UTC offset, `+HHMM` or `+HHMMSS` (§3.3.14), by its syntax only: a
+/// zone's oldest observance may hold a local mean time past ±14:00 (Manila
+/// was -15:56 before 1844), and the zone is copied as the organizer wrote
+/// it. Resolving event times keeps its own cap. `-0000` isn't allowed.
 fn is_offset(v: &str) -> bool {
-    time::parse_utc_offset(v.trim()).is_some()
+    let v = v.trim().as_bytes();
+    let (sign, digits) = match v.split_first() {
+        Some((sign @ (b'+' | b'-'), digits)) => (*sign, digits),
+        _ => return false,
+    };
+    let two = |i: usize| -> Option<u8> {
+        let pair = digits.get(i..i + 2)?;
+        pair.iter()
+            .all(u8::is_ascii_digit)
+            .then(|| (pair[0] - b'0') * 10 + (pair[1] - b'0'))
+    };
+    let parts = match digits.len() {
+        4 => [two(0), two(2), Some(0)],
+        6 => [two(0), two(2), two(4)],
+        _ => return false,
+    };
+    let [Some(hours), Some(minutes), Some(seconds)] = parts else {
+        return false;
+    };
+    hours < 24
+        && minutes <= 59
+        && seconds <= 59
+        && !(sign == b'-' && hours == 0 && minutes == 0 && seconds == 0)
 }
 
 /// Only ASCII letters, digits and `extra`: what an RRULE (§3.3.10) or an
@@ -607,6 +636,13 @@ fn occurrence_key(p: &Property) -> Option<String> {
 /// here from a zone that couldn't be copied could name another one. That
 /// TZID is the organizer's own text, and [`MAX_OCCURRENCE_KEY_BYTES`]
 /// bounds it: past that the invite can't be answered at all.
+///
+/// A deviation, chosen on purpose (#2606 review): RFC 5545 §3.2.19 asks
+/// for a VTIMEZONE for every TZID that isn't a globally unique id.
+/// Refusing the reply would lose the user's answer, and a UTC time can
+/// name another occurrence at a DST change; the organizer's calendar
+/// resolves its own TZID. This is left only for zones that are missing or
+/// that [`Component::timezone_lines`] refuses to copy.
 fn recurrence_line(p: &Property, copied_tzid: Option<&str>) -> Option<String> {
     let stamp = |t: LocalDateTime| {
         format!(

@@ -560,6 +560,36 @@ END:VTIMEZONE\r\n",
         "{reply}"
     );
 
+    // #2606 review: a full-history zone's first observance holds a local
+    // mean time past ±14:00 (Sitka +14:58:47, Manila -15:56), and a value
+    // type in lower case is still one. Both are copied, VALUE in the RFC's
+    // case, so a PERIOD stays a PERIOD.
+    let reply = reply_for(
+        "BEGIN:VTIMEZONE\r\nTZID:Z\r\nBEGIN:STANDARD\r\nDTSTART:18450101T000000\r\n\
+TZOFFSETFROM:+145847\r\nTZOFFSETTO:-155600\r\n\
+RDATE;VALUE=period:19990101T000000/PT1H\r\nEND:STANDARD\r\nEND:VTIMEZONE\r\n",
+    );
+    assert_eq!(
+        zone_of(&reply).as_deref(),
+        Some(
+            "TZID:Z\r\nBEGIN:STANDARD\r\nDTSTART:18450101T000000\r\n\
+TZOFFSETFROM:+145847\r\nTZOFFSETTO:-155600\r\n\
+RDATE;VALUE=PERIOD:19990101T000000/PT1H\r\nEND:STANDARD\r\n"
+        ),
+        "{reply}"
+    );
+    // An offset that isn't one (hours past 23, minutes past 59, `-0000`,
+    // the wrong length) still keeps the whole zone out.
+    for bad in [
+        "+2400", "+0160", "-0000", "-000000", "+01000", "0100", "+01a0",
+    ] {
+        let reply = reply_for(&format!(
+            "BEGIN:VTIMEZONE\r\nTZID:Z\r\nBEGIN:STANDARD\r\nDTSTART:16010101T000000\r\n\
+TZOFFSETFROM:+0100\r\nTZOFFSETTO:{bad}\r\nEND:STANDARD\r\nEND:VTIMEZONE\r\n"
+        ));
+        assert_eq!(zone_of(&reply), None, "{bad}");
+    }
+
     // Its only observance can't be read either: the TZID goes back to the
     // organizer as it came, with no zone.
     let reply = reply_for(
