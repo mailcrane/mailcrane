@@ -362,7 +362,7 @@ Get-ChildItem Env: | Where-Object { `$_.Name -match $(ConvertTo-Quoted $Inherite
 `$env:DEV_SYNC_SEAT = $(ConvertTo-Quoted $Seat)
 `$env:CARGO_TARGET_DIR = $(ConvertTo-Quoted $Target)
 `$env:ENABLE_CLAUDEAI_MCP_SERVERS = 'false'
-`$env:MAILCRANE_FLEET_TRUSTED = $(ConvertTo-Quoted (Get-TrustedFleetScripts))
+`$env:MAILCRANE_FLEET_TRUSTED = $(ConvertTo-Quoted $(if ((Get-TrustedFleetScripts) -match '^[A-Za-z]:/' -and (Get-TrustedFleetScripts) -notmatch '[\s"''`$;&|()*?]') { Get-TrustedFleetScripts } else { '' }))
 Remove-Item -ErrorAction SilentlyContinue -LiteralPath (Join-Path `$env:LOCALAPPDATA "mailcrane\wake-gate-$Seat.json"), (Join-Path `$env:LOCALAPPDATA "mailcrane\wake-gate-$Seat.pending.json")
 $CacheText
 claude $argText $(ConvertTo-Quoted $Prompt)

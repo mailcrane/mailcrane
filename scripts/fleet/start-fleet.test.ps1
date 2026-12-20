@@ -265,6 +265,9 @@ $connectorsFile = Join-Path $tmp 'claude-connectors.txt'
 $prompt = $loop + $unattendedNote
 $command = New-SeatWindowCommand 'dev1' $un $prompt "C:\it's\target-dev1"
 Check ($command -match [regex]::Escape("`$env:MAILCRANE_FLEET_TRUSTED = '$(Get-TrustedFleetScripts)'")) 'a seat window exports the trusted copy''s scripts folder as MAILCRANE_FLEET_TRUSTED'
+$kept = $env:MAILCRANE_TRUSTED_DIR; $env:MAILCRANE_TRUSTED_DIR = 'C:\Users\Jane Doe\fleet-trusted'
+Check ((New-SeatWindowCommand 'dev1' @('--agent', 'x') 'p' 'C:\t') -match [regex]::Escape("`$env:MAILCRANE_FLEET_TRUSTED = ''")) 'an unusable folder exports an empty MAILCRANE_FLEET_TRUSTED'
+$env:MAILCRANE_TRUSTED_DIR = $kept
 $encoded = [Convert]::ToBase64String([Text.Encoding]::Unicode.GetBytes("`$ProgressPreference = 'SilentlyContinue'`n`$env:PATH = '$bin;' + `$env:PATH`n" + $command))
 # #1009: the window inherits a parent Claude session's variables (start-fleet run from the lead's shell).
 $inherited = [ordered]@{ CLAUDE_CODE_CHILD_SESSION = 'parent'; CLAUDECODE = '1'; CLAUDE_CODE_SESSION_ID = 'x'; CLAUDE_CODE_MESSAGING_TOKEN = 't'; CLAUDE_PID = '1'; CLAUDE_CODE_USE_POWERSHELL_TOOL = '1'; CLAUDE_CODE_GIT_BASH_PATH = 'C:\Git\bin\bash.exe' }

@@ -1980,7 +1980,7 @@ jobs:
               quoted=$(printf '%s\n' "$threads" | tr '`' "'")
               if ! gh api "repos/$REPO/issues/$PR/comments" --paginate --jq '.[].body' | grep -F -e "$marker" > /dev/null; then
                 gh pr comment "$PR" --repo "$REPO" --body "$marker
-          Every check but Windows passed, but this draft stays a draft: it has unresolved review threads (#2128, #2366, #2368). Answer each one and resolve it, then run \`scripts/fleet/ready.ps1 -Pr $PR\` (a thread resolved starts no CI run):
+          Every check but Windows passed, but this draft stays a draft: it has unresolved review threads (#2128, #2366, #2368). Answer each one and resolve it, then run \`ready.ps1 -Pr $PR\` from the trusted copy, \`$env:MAILCRANE_FLEET_TRUSTED/ready.ps1\` (a thread resolved starts no CI run):
 
           \`\`\`
           $quoted
