@@ -47,6 +47,7 @@ param(
 )
 # Not 'Stop': in Windows PowerShell that turns any stderr line from gh into a terminating error.
 # Exit codes are checked instead.
+. (Join-Path $PSScriptRoot 'gh-call.ps1')
 $gh = if ($env:SPEC_LINT_GH) { $env:SPEC_LINT_GH } else { 'gh' }
 
 function Exit-Unreadable([string] $Why) {
@@ -54,12 +55,12 @@ function Exit-Unreadable([string] $Why) {
     exit 2
 }
 
-$meOut = & $gh api user --jq '.login' 2>$null
-if ($LASTEXITCODE -ne 0 -or -not "$meOut".Trim()) { Exit-Unreadable 'no fleet account (gh api user failed)' }
+$ghEnc = Enter-GhUtf8; try { $meOut = & $gh api user --jq '.login' 2>$null; $code = $LASTEXITCODE } finally { Exit-GhUtf8 $ghEnc }
+if ($code -ne 0 -or -not "$meOut".Trim()) { Exit-Unreadable 'no fleet account (gh api user failed)' }
 $me = "$meOut".Trim()
 
-$raw = & $gh issue view $Issue --repo $Repo --json 'labels,comments,body,author' 2>$null
-if ($LASTEXITCODE -ne 0 -or -not "$raw".Trim()) { Exit-Unreadable "gh issue view $Issue failed" }
+$ghEnc = Enter-GhUtf8; try { $raw = & $gh issue view $Issue --repo $Repo --json 'labels,comments,body,author' 2>$null; $code = $LASTEXITCODE } finally { Exit-GhUtf8 $ghEnc }
+if ($code -ne 0 -or -not "$raw".Trim()) { Exit-Unreadable "gh issue view $Issue failed" }
 try { $data = ("$($raw -join "`n")" | ConvertFrom-Json) } catch { Exit-Unreadable 'gh sent something that is not JSON' }
 
 # The rule pr-sweep.ps1 uses too: the marker line, or the older `**mailbot.spec: spec` opening.

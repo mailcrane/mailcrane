@@ -137,18 +137,20 @@ $merges = @(Get-Lines $log | ForEach-Object {
     })
 [array]::Reverse($merges)
 
+. (Join-Path $PSScriptRoot 'gh-call.ps1')
 # --- Issues (one call) ---
 $issuesJson = if ($IssuesFile) { Get-Content -Raw -LiteralPath $IssuesFile } else {
     $gh = if ($env:MERGE_FEED_GH) { $env:MERGE_FEED_GH } else { 'gh' }
-    $out = & $gh issue list --repo $Repo --state open --limit 500 --json number,title,body,comments 2>$null
-    if ($LASTEXITCODE -ne 0) { Exit-Error 'open issues couldn'"'"'t be read' }
+    $ghEnc = Enter-GhUtf8; try { $out = & $gh issue list --repo $Repo --state open --limit 500 --json number,title,body,comments 2>$null; $code = $LASTEXITCODE } finally { Exit-GhUtf8 $ghEnc }
+    if ($code -ne 0) { Exit-Error 'open issues couldn'"'"'t be read' }
     $out -join "`n"
 }
 # Windows PowerShell's ConvertFrom-Json sends a JSON array down the pipeline as one object, so loop over it.
 $parsed = $issuesJson | ConvertFrom-Json
 if (-not $FleetAccount) {
     $gh = if ($env:MERGE_FEED_GH) { $env:MERGE_FEED_GH } else { 'gh' }
-    $FleetAccount = "$(& $gh api user --jq .login 2>$null)".Trim()
+    $ghEnc = Enter-GhUtf8; try { $acct = & $gh api user --jq .login 2>$null } finally { Exit-GhUtf8 $ghEnc }
+    $FleetAccount = "$acct".Trim()
 }
 
 # The Files section of a spec: from a "Files" heading (## Files, **Files:**) to the next heading or bold

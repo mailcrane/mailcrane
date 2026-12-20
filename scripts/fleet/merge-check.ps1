@@ -101,14 +101,15 @@ function Test-Ancestor([string] $A, [string] $B) {
     return ($LASTEXITCODE -eq 0)
 }
 
+. (Join-Path $PSScriptRoot 'gh-call.ps1')
 if ($ReviewedHead -notmatch '^[0-9a-fA-F]{7,40}$') { Exit-Error "-ReviewedHead must be 7 to 40 hex characters" }
 
 if (-not $Head) {
     if ($Pr -le 0) { Exit-Error 'give -Pr (or -Head for a local check)' }
     $gh = if ($env:MERGE_CHECK_GH) { $env:MERGE_CHECK_GH } else { 'gh' }
     # Not $json: PowerShell names ignore case, so that would be the -Json switch (#835).
-    $prJson = & $gh pr view "$Pr" --repo $Repo --json headRefOid 2>$null
-    if ($LASTEXITCODE -ne 0 -or -not $prJson) { Exit-Error "#$Pr couldn't be read" }
+    $ghEnc = Enter-GhUtf8; try { $prJson = & $gh pr view "$Pr" --repo $Repo --json headRefOid 2>$null; $code = $LASTEXITCODE } finally { Exit-GhUtf8 $ghEnc }
+    if ($code -ne 0 -or -not $prJson) { Exit-Error "#$Pr couldn't be read" }
     $Head = "$(($prJson -join "`n" | ConvertFrom-Json).headRefOid)"
     $remote = ($Main -split '/', 2)[0]
     if ($null -eq (Invoke-Git @('fetch', '--quiet', $remote, "+refs/pull/$Pr/head:refs/merge-check/pr-$Pr"))) { Exit-Error "the PR head couldn't be fetched" }
@@ -119,7 +120,8 @@ if (-not $Head) {
     if (-not (Resolve-Commit $ReviewedHead)) {
         $full = $ReviewedHead
         if ($full -notmatch '^[0-9a-fA-F]{40}$') {
-            $full = "$(& $gh api "repos/$Repo/commits/$ReviewedHead" --jq .sha 2>$null)".Trim()
+            $ghEnc = Enter-GhUtf8; try { $shaOut = & $gh api "repos/$Repo/commits/$ReviewedHead" --jq .sha 2>$null } finally { Exit-GhUtf8 $ghEnc }
+            $full = "$shaOut".Trim()
         }
         if ($full -match '^[0-9a-fA-F]{40}$') {
             Invoke-Git @('fetch', '--quiet', $remote, $full) | Out-Null

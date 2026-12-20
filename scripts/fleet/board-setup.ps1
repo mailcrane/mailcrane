@@ -34,6 +34,7 @@ param(
     [switch] $DryRun
 )
 . (Join-Path $PSScriptRoot 'board-route.ps1')
+. (Join-Path $PSScriptRoot 'gh-call.ps1')
 $gh = if ($env:BOARD_SETUP_GH) { $env:BOARD_SETUP_GH } else { 'gh' }
 
 function Invoke-GraphQL([string] $Query, [string[]] $Variables) {
@@ -41,8 +42,8 @@ function Invoke-GraphQL([string] $Query, [string[]] $Variables) {
     $file = [IO.Path]::GetTempFileName()
     [IO.File]::WriteAllText($file, $Query)
     try {
-        $out = & $gh @(@('api', 'graphql', '-F', "query=@$file") + $Variables) 2>$null
-        if ($LASTEXITCODE -ne 0) { return $null }
+        $ghEnc = Enter-GhUtf8; try { $out = & $gh @(@('api', 'graphql', '-F', "query=@$file") + $Variables) 2>$null; $code = $LASTEXITCODE } finally { Exit-GhUtf8 $ghEnc }
+        if ($code -ne 0) { return $null }
         return ($out -join "`n")
     } finally { Remove-Item -Force -LiteralPath $file -ErrorAction SilentlyContinue }
 }
@@ -125,8 +126,7 @@ function Update-Views([bool] $Write) {
     $boards = @(@{ Label = 'the app board'; Number = $AppProject; Views = $app.views })
     if ($fleet -and $fleet.number) { $boards += @{ Label = "'$FleetBoardTitle'"; Number = [int]$fleet.number; Views = $fleet.views } }
     foreach ($b in $boards) {
-        $lines = & $gh api -H "X-GitHub-Api-Version: $ViewsApiVersion" "orgs/$Owner/projectsV2/$($b.Number)/fields" --paginate --jq '.[] | "\(.id)\t\(.name)"' 2>&1
-        $code = $LASTEXITCODE
+        $ghEnc = Enter-GhUtf8; try { $lines = & $gh api -H "X-GitHub-Api-Version: $ViewsApiVersion" "orgs/$Owner/projectsV2/$($b.Number)/fields" --paginate --jq '.[] | "\(.id)\t\(.name)"' 2>&1; $code = $LASTEXITCODE } finally { Exit-GhUtf8 $ghEnc }
         # gh's own message (stderr) on a failure; it carries no token, only the HTTP status and text.
         $errText = (@($lines | Where-Object { $_ -is [System.Management.Automation.ErrorRecord] } | ForEach-Object { $_.ToString() }) -join ' ').Trim()
         $lines = @($lines | Where-Object { $_ -isnot [System.Management.Automation.ErrorRecord] })
@@ -141,8 +141,8 @@ function Update-Views([bool] $Write) {
             $file = [IO.Path]::GetTempFileName()
             try {
                 [IO.File]::WriteAllText($file, $v.Body)
-                $err = & $gh api -X POST -H "X-GitHub-Api-Version: $ViewsApiVersion" "orgs/$Owner/projectsV2/$($b.Number)/views" --input $file 2>&1 | Out-String
-                if ($LASTEXITCODE -ne 0) { Write-Output "board-setup: couldn't create view ""$($v.Name)"" on $($b.Label): $($err.Trim()) (a refusal can mean the token lacks organization Projects write)."; $script:viewFailures++ }
+                $ghEnc = Enter-GhUtf8; try { $err = & $gh api -X POST -H "X-GitHub-Api-Version: $ViewsApiVersion" "orgs/$Owner/projectsV2/$($b.Number)/views" --input $file 2>&1 | Out-String; $code = $LASTEXITCODE } finally { Exit-GhUtf8 $ghEnc }
+                if ($code -ne 0) { Write-Output "board-setup: couldn't create view ""$($v.Name)"" on $($b.Label): $($err.Trim()) (a refusal can mean the token lacks organization Projects write)."; $script:viewFailures++ }
                 else { Write-Output "board-setup: created view ""$($v.Name)"" on $($b.Label)." }
             } finally { Remove-Item -Force -LiteralPath $file -ErrorAction SilentlyContinue }
         }

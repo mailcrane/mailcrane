@@ -46,6 +46,7 @@ param(
     [string] $Repo = 'mailcrane/mailcrane'
 )
 
+. (Join-Path $PSScriptRoot 'gh-call.ps1')
 # Records a skipped clippy on $Branch's open PR (#2130): the marker comment for $Sha, once per head. It never
 # blocks the push: when gh can't be used, it prints the marker for the dev to post.
 function Publish-ClippySkip([string] $Sha, [string] $Branch) {
@@ -56,14 +57,15 @@ function Publish-ClippySkip([string] $Sha, [string] $Branch) {
     if (-not $branch -or $branch -eq 'HEAD') { Write-Host 'prepush: no branch checked out, so no PR to mark.'; Write-Host $byHand; return }
     if (-not $env:PREPUSH_GH -and -not (Get-Command gh -ErrorAction SilentlyContinue)) { Write-Host "prepush: gh isn't on PATH."; Write-Host $byHand; return }
     # The branch is one argument, never part of a command string.
-    $pr = "$((& $gh pr list --repo $Repo --head $branch --state open --json number --jq '.[0].number // empty' 2>$null) -join '')".Trim()
-    if ($LASTEXITCODE -ne 0) { Write-Host "prepush: couldn't look up $branch's PR."; Write-Host $byHand; return }
+    $ghEnc = Enter-GhUtf8; try { $prOut = & $gh pr list --repo $Repo --head $branch --state open --json number --jq '.[0].number // empty' 2>$null; $code = $LASTEXITCODE } finally { Exit-GhUtf8 $ghEnc }
+    $pr = "$(@($prOut) -join '')".Trim()
+    if ($code -ne 0) { Write-Host "prepush: couldn't look up $branch's PR."; Write-Host $byHand; return }
     if ($pr -notmatch '^\d+$') {
         Write-Host "prepush: $branch has no open PR yet, so nothing to mark: ready-gate keeps a new draft a draft until CI's lint job passes."
         return
     }
-    $bodies = @(& $gh api --paginate "repos/$Repo/issues/$pr/comments" --jq '.[].body' 2>$null)
-    if ($LASTEXITCODE -ne 0) { Write-Host "prepush: couldn't read #$pr's comments."; Write-Host $byHand; return }
+    $ghEnc = Enter-GhUtf8; try { $bodies = @(& $gh api --paginate "repos/$Repo/issues/$pr/comments" --jq '.[].body' 2>$null); $code = $LASTEXITCODE } finally { Exit-GhUtf8 $ghEnc }
+    if ($code -ne 0) { Write-Host "prepush: couldn't read #$pr's comments."; Write-Host $byHand; return }
     if (@($bodies | ForEach-Object { "$_" -split "`r?`n" } | Where-Object { $_.Trim() -ceq $marker }).Count -gt 0) {
         Write-Host "prepush: #$pr already records the skip on $($Sha.Substring(0, 7))."
         return
@@ -73,8 +75,8 @@ function Publish-ClippySkip([string] $Sha, [string] $Branch) {
     $file = [IO.Path]::GetTempFileName()
     try {
         [IO.File]::WriteAllText($file, $text, (New-Object Text.UTF8Encoding $false))
-        & $gh pr comment $pr --repo $Repo --body-file $file 2>$null | Out-Null
-        $posted = $LASTEXITCODE -eq 0
+        $ghEnc = Enter-GhUtf8; try { & $gh pr comment $pr --repo $Repo --body-file $file 2>$null | Out-Null; $code = $LASTEXITCODE } finally { Exit-GhUtf8 $ghEnc }
+        $posted = $code -eq 0
     } finally {
         Remove-Item -LiteralPath $file -ErrorAction SilentlyContinue
     }

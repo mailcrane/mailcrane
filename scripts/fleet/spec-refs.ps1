@@ -44,6 +44,7 @@ param(
     [string] $Ref = 'origin/main',
     [string] $Root = (Split-Path -Parent (Split-Path -Parent $PSScriptRoot))
 )
+. (Join-Path $PSScriptRoot 'gh-call.ps1')
 $gh = if ($env:SPEC_REFS_GH) { $env:SPEC_REFS_GH } else { 'gh' }
 if (-not $Issue -and -not $Path) { Write-Output 'spec-refs: give -Issue or -Path'; exit 2 }
 
@@ -52,10 +53,11 @@ if ($Path) {
     $text = Get-Content -Raw -LiteralPath $Path
 } else {
     . (Join-Path $PSScriptRoot 'spec-text.ps1')
-    $me = "$(& $gh api user --jq '.login' 2>$null)".Trim()
-    if ($LASTEXITCODE -ne 0 -or -not $me) { Write-Output "spec-refs: #${Issue}: can't read GitHub"; exit 2 }
-    $raw = & $gh issue view $Issue --repo $Repo --json 'comments,body,author' 2>$null
-    if ($LASTEXITCODE -ne 0 -or -not "$raw".Trim()) { Write-Output "spec-refs: #${Issue}: can't read GitHub"; exit 2 }
+    $ghEnc = Enter-GhUtf8; try { $meOut = & $gh api user --jq '.login' 2>$null; $code = $LASTEXITCODE } finally { Exit-GhUtf8 $ghEnc }
+    $me = "$meOut".Trim()
+    if ($code -ne 0 -or -not $me) { Write-Output "spec-refs: #${Issue}: can't read GitHub"; exit 2 }
+    $ghEnc = Enter-GhUtf8; try { $raw = & $gh issue view $Issue --repo $Repo --json 'comments,body,author' 2>$null; $code = $LASTEXITCODE } finally { Exit-GhUtf8 $ghEnc }
+    if ($code -ne 0 -or -not "$raw".Trim()) { Write-Output "spec-refs: #${Issue}: can't read GitHub"; exit 2 }
     $data = ("$($raw -join "`n")" | ConvertFrom-Json)
     $text = $null
     foreach ($c in @($data.comments)) { if ($c.author.login -eq $me -and (Test-SpecText "$($c.body)")) { $text = "$($c.body)" } }

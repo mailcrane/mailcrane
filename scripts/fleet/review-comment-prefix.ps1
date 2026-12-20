@@ -35,6 +35,7 @@ param(
     [switch] $DryRun
 )
 
+. (Join-Path $PSScriptRoot 'gh-call.ps1')
 $gh = if ($env:REVIEW_PREFIX_GH) { $env:REVIEW_PREFIX_GH } else { 'gh' }
 
 function Exit-Error([string] $Why) {
@@ -44,8 +45,8 @@ function Exit-Error([string] $Why) {
 
 # gh, with its output as text; $null when it failed.
 function Invoke-Gh([string[]] $Arguments) {
-    $out = & $gh @Arguments 2>$null
-    if ($LASTEXITCODE -ne 0) { return $null }
+    $ghEnc = Enter-GhUtf8; try { $out = & $gh @Arguments 2>$null; $code = $LASTEXITCODE } finally { Exit-GhUtf8 $ghEnc }
+    if ($code -ne 0) { return $null }
     return (@($out) -join "`n")
 }
 
