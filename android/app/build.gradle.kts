@@ -48,7 +48,10 @@ val rustRelease = gradle.startParameter.taskNames.any { it.contains("Release", i
 //   <next pre-release>-nightly.<date> (`cargo xtask nightly-version`). A build with it
 //   on and any other versionName fails (below the android block), so a tagged
 //   release can't have the screens on.
-fun cryptoUiProperty(name: String, issue: String): Boolean =
+fun cryptoUiProperty(
+    name: String,
+    issue: String,
+): Boolean =
     when (val value = providers.gradleProperty(name).orNull) {
         null, "false" -> false
         "true" -> true
