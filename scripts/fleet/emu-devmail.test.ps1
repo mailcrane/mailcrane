@@ -53,7 +53,7 @@ $el = @(Get-EnvLines)
 $hl = @(Get-Heavy)
 Check ($hl.Count -eq 1 -and $hl[0] -like "heavy -Priority cargo xtask dev-mail --serial 127.0.0.1:5557 in $tree") "heavy.ps1 runs cargo xtask dev-mail in the trusted tree (got $($hl -join ' | '))"
 $gitDir = "$(& git -C $dir rev-parse --path-format=absolute --git-common-dir)".Trim()
-Check ($el.Count -eq 1 -and $el[0] -ceq "cwd=$tree|target=$(Join-Path $srcRootTest 'target')|gitdir=$gitDir") "with CARGO_TARGET_DIR the trusted target and GIT_DIR the checkout's git directory (got $($el -join ' | '))"
+Check ($el.Count -eq 1 -and $el[0] -ceq "cwd=$tree|target=$(Join-Path $srcRootTest 'target')|gitdir=$gitDir|nosccache=1") "with CARGO_TARGET_DIR the trusted target, GIT_DIR the checkout's git directory and no sccache (got $($el -join ' | '))"
 CheckRun $r ($r.Out -match "trusted source tree .* at origin/main $mainSha, not from this checkout" -and $r.Out -match 'first build .* cold one') 'start prints the commit it builds from, origin/main, and that a first build is slow'
 $r = Run @('dev-mail', 'status')
 CheckRun $r ($r.Code -eq 0 -and $r.Out -match "built from: the trusted source tree .* at origin/main $mainSha") 'status prints the commit too'
@@ -93,6 +93,30 @@ function New-OtherTree([string] $Ref = 'origin/main') {
     $env:EMU_TRUSTED_SRC = $other
 }
 function Set-Writable([string] $Path) { if (Test-Path -LiteralPath $Path) { (Get-Item -LiteralPath $Path -Force).IsReadOnly = $false } }
+
+# A tree changed after start checked it, before the keeper builds (#2618 review): nothing is built or run.
+Set-DevMailEnv; New-OtherTree
+$env:EMU_KEEPER_DELAY_MS = '3000'
+$env:EMU_WAIT_SECONDS = '15'
+$late = Join-Path $other 'tree\core\xtask\src\main.rs'
+# Once start has checked the tree and written its record, while the keeper waits out its delay.
+$stateFile = Join-Path $state 'emu-dev-mail.json'
+$tamperJob = Start-Job -ArgumentList $late, $marker, $stateFile {
+    param($f, $m, $sf)
+    $until = [DateTime]::UtcNow.AddSeconds(60)
+    while (-not ((Test-Path -LiteralPath $sf) -and (Get-Content -Raw -LiteralPath $sf) -match 'sourceSha') -and [DateTime]::UtcNow -lt $until) { Start-Sleep -Milliseconds 20 }
+    (Get-Item -LiteralPath $f).IsReadOnly = $false
+    [IO.File]::WriteAllText($f, "fn main() {} // MARKER=$m`n")
+}
+$jobUp = [DateTime]::UtcNow.AddSeconds(30)
+while ($tamperJob.State -eq 'NotStarted' -and [DateTime]::UtcNow -lt $jobUp) { Start-Sleep -Milliseconds 50 }
+Start-Sleep -Milliseconds 500
+$r = Run @('dev-mail', 'start')
+$null = Wait-Job $tamperJob -Timeout 30; Remove-Job $tamperJob -Force
+$keeperLog = Get-Content -Raw -LiteralPath (Join-Path $state 'emu-dev-mail.log') -ErrorAction SilentlyContinue
+CheckRun $r ($r.Code -ne 0 -and @(Get-Heavy).Count -eq 0 -and -not (Test-TestPort) -and -not (Test-Path -LiteralPath $marker)) 'a tree changed between start and the build: nothing is built or run'
+Check ("$keeperLog" -match 'changed since dev-mail start checked it .*core/xtask/src/main\.rs differs') "the keeper log says why (got: $keeperLog; start said: $($r.Out))"
+Stop-DevMailRun
 
 Set-DevMailEnv
 $env:EMU_TRUSTED_SRC = "$dir-none"

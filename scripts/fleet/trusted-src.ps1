@@ -39,26 +39,59 @@ function Assert-TrustedFolder([string] $Full, [string] $Repo, [string] $What) {
 
 # Runs git in $Repo and returns its output lines; throws with $Why when it fails. stderr is not redirected into the
 # output (PowerShell 5.1 would make it an error record, docs/fleet.md "Fleet script pitfalls").
-function Invoke-TrustedGit([string] $Repo, [string[]] $GitArgs, [string] $Why, [string[]] $InputLines) {
+function Invoke-TrustedGit([string] $Repo, [string[]] $GitArgs, [string] $Why) {
     $old = $ErrorActionPreference
     $ErrorActionPreference = 'Continue'
     try {
-        if ($PSBoundParameters.ContainsKey('InputLines')) { $out = $InputLines | & git -C $Repo @GitArgs 2>$null }
-        else { $out = & git -C $Repo @GitArgs 2>$null }
+        $out = & git -C $Repo @GitArgs 2>$null
         $code = $LASTEXITCODE
     } finally { $ErrorActionPreference = $old }
     if ($code -ne 0) { throw $Why }
     return @($out)
 }
 
-# The files the tree holds at $Sha: an ordered map of "a/b/c" to the git blob id. Throws on a link or a submodule
-# (an archive would write either as something else).
+# One argument for a Windows command line (ProcessStartInfo.Arguments): quoted, backslashes before a quote doubled.
+function ConvertTo-TrustedArg([string] $A) {
+    if ($A -and $A -notmatch '[\s"]') { return $A }
+    return '"' + ($A -replace '(\\*)"', '$1$1\"' -replace '(\\+)$', '$1$1') + '"'
+}
+
+# Starts git in $Repo with its stdin and stdout as byte streams: PowerShell 5.1's pipes re-encode text in the
+# console code page, which turns a non-ASCII path into '?' (#2618 review).
+function Start-TrustedGit([string] $Repo, [string[]] $GitArgs) {
+    $psi = New-Object Diagnostics.ProcessStartInfo
+    $psi.FileName = 'git'
+    $psi.Arguments = (@('-C', $Repo, '-c', 'core.quotePath=false') + $GitArgs | ForEach-Object { ConvertTo-TrustedArg $_ }) -join ' '
+    $psi.UseShellExecute = $false
+    $psi.RedirectStandardInput = $true
+    $psi.RedirectStandardOutput = $true
+    $psi.RedirectStandardError = $true
+    $psi.CreateNoWindow = $true
+    $p = [Diagnostics.Process]::Start($psi)
+    # stderr read in the background, so a chatty git never blocks on a full pipe.
+    $null = $p.StandardError.ReadToEndAsync()
+    return $p
+}
+
+# Runs git and returns its stdout split on NUL (for -z output), decoded as UTF-8; throws with $Why when it fails.
+function Invoke-TrustedGitZ([string] $Repo, [string[]] $GitArgs, [string] $Why) {
+    $p = Start-TrustedGit $Repo $GitArgs
+    $p.StandardInput.Close()
+    $ms = New-Object IO.MemoryStream
+    $p.StandardOutput.BaseStream.CopyTo($ms)
+    $p.WaitForExit()
+    if ($p.ExitCode -ne 0) { throw $Why }
+    $text = (New-Object Text.UTF8Encoding $false, $true).GetString($ms.ToArray())
+    return @($text.Split([char]0) | Where-Object { $_ })
+}
+
+# The files the tree holds at $Sha: an ordered map of "a/b/c" to the git blob id. Throws on a link or a submodule.
 function Get-TrustedSourceExpected([string] $Repo, [string] $Sha) {
-    $present = @(Invoke-TrustedGit $Repo (@('ls-tree', '--name-only', $Sha, '--') + $TrustedSourcePaths) "can't list commit $Sha")
+    $present = @(Invoke-TrustedGitZ $Repo (@('ls-tree', '-z', '--name-only', $Sha, '--') + $TrustedSourcePaths) "can't list commit $Sha")
     if ($present.Count -eq 0) { throw "commit $Sha has none of $($TrustedSourcePaths -join ', ')" }
     $map = [ordered]@{}
-    foreach ($line in Invoke-TrustedGit $Repo (@('ls-tree', '-r', '--full-tree', $Sha, '--') + $present) "can't list commit $Sha") {
-        if ($line -notmatch '^(\d{6}) (\w+) ([0-9a-f]{40})\t(.+)$') { throw "unexpected git ls-tree line: $line" }
+    foreach ($entry in Invoke-TrustedGitZ $Repo (@('ls-tree', '-r', '-z', '--full-tree', $Sha, '--') + $present) "can't list commit $Sha") {
+        if ($entry -notmatch '^(\d{6}) (\w+) ([0-9a-f]{40})\t(.+)$') { throw "unexpected git ls-tree entry: $entry" }
         if ($Matches[2] -ne 'blob' -or $Matches[1] -eq '120000') { throw "commit $Sha has a link or a submodule at $($Matches[4])" }
         $map[$Matches[4]] = $Matches[3]
     }
@@ -74,37 +107,117 @@ function Get-TrustedSourceStamp([string] $Tree) {
     return $null
 }
 
+# Git's blob id of a file's bytes: sha1 of "blob <length>\0" and the bytes, no filters or attributes applied.
+function Get-TrustedBlobId([string] $Path) {
+    $bytes = [IO.File]::ReadAllBytes($Path)
+    $head = [Text.Encoding]::ASCII.GetBytes("blob $($bytes.Length)`0")
+    $sha1 = [Security.Cryptography.SHA1]::Create()
+    try {
+        $null = $sha1.TransformBlock($head, 0, $head.Length, $null, 0)
+        $null = $sha1.TransformFinalBlock($bytes, 0, $bytes.Length)
+        return -join ($sha1.Hash | ForEach-Object { $_.ToString('x2') })
+    } finally { $sha1.Dispose() }
+}
+
+# Every file and folder under $Base, never entering a link (Get-ChildItem -Recurse in 5.1 follows junctions):
+# objects with Rel ("a/b"), Full, Dir and Link.
+function Get-TrustedEntries([string] $Base) {
+    $stack = [Collections.Generic.Stack[IO.DirectoryInfo]]::new()
+    $stack.Push([IO.DirectoryInfo]::new($Base))
+    while ($stack.Count -gt 0) {
+        foreach ($i in $stack.Pop().EnumerateFileSystemInfos()) {
+            $link = [bool]($i.Attributes -band [IO.FileAttributes]::ReparsePoint)
+            $dir = $i -is [IO.DirectoryInfo]
+            [pscustomobject]@{ Rel = $i.FullName.Substring($Base.Length + 1).Replace('\', '/'); Full = $i.FullName; Dir = $dir; Link = $link }
+            if ($dir -and -not $link) { $stack.Push($i) }
+        }
+    }
+}
+
 # Checks the tree against commit $Sha file by file: the same names (the stamp aside), each with the content git
 # has for it, and no link anywhere in it. $null when it matches, else the first difference, in words.
 function Test-TrustedSourceTree([string] $Repo, [string] $Tree, [string] $Sha) {
     if (-not (Test-Path -LiteralPath $Tree -PathType Container)) { return "there is no tree at $Tree" }
     $base = [IO.Path]::GetFullPath($Tree).TrimEnd('\')
+    if ((Get-Item -LiteralPath $base -Force).Attributes -band [IO.FileAttributes]::ReparsePoint) { return "$base is a link" }
     $expected = Get-TrustedSourceExpected $Repo $Sha
-    $files = [Collections.Generic.List[string]]::new()
-    foreach ($item in Get-ChildItem -LiteralPath $base -Recurse -Force) {
-        $rel = $item.FullName.Substring($base.Length + 1).Replace('\', '/')
-        if ($item.Attributes -band [IO.FileAttributes]::ReparsePoint) { return "$rel is a link" }
-        if ($item.PSIsContainer -or $rel -ceq $TrustedSourceStamp) { continue }
-        if (-not $expected.Contains($rel)) { return "$rel isn't in commit $Sha" }
-        $files.Add($rel)
+    $files = [Collections.Generic.List[object]]::new()
+    foreach ($e in Get-TrustedEntries $base) {
+        if ($e.Link) { return "$($e.Rel) is a link" }
+        if ($e.Dir -or $e.Rel -ceq $TrustedSourceStamp) { continue }
+        if (-not $expected.Contains($e.Rel)) { return "$($e.Rel) isn't in commit $Sha" }
+        $files.Add($e)
     }
     if ($files.Count -ne $expected.Count) {
-        $missing = @($expected.Keys | Where-Object { -not $files.Contains($_) } | Select-Object -First 1)
+        $have = [Collections.Generic.HashSet[string]]::new([string[]]@($files | ForEach-Object { $_.Rel }))
+        $missing = @($expected.Keys | Where-Object { -not $have.Contains($_) } | Select-Object -First 1)
         return "$($missing[0]) is missing"
     }
-    # Hashed as stored (no filters), the way git stored the blob: the archive writes the blob's bytes.
-    $paths = @($files | ForEach-Object { Join-Path $base $_ })
-    $ids = @(Invoke-TrustedGit $Repo @('hash-object', '--no-filters', '--stdin-paths') "can't hash the files of $Tree" $paths)
-    if ($ids.Count -ne $files.Count) { return "can't hash the files of $Tree" }
-    for ($i = 0; $i -lt $files.Count; $i++) {
-        if ("$($ids[$i])".Trim() -cne $expected[$files[$i]]) { return "$($files[$i]) differs from commit $Sha" }
+    foreach ($e in $files) {
+        if ((Get-TrustedBlobId $e.Full) -cne $expected[$e.Rel]) { return "$($e.Rel) differs from commit $Sha" }
     }
     return $null
 }
 
+# Deletes $Path. A link inside it (a junction, a symlink) is removed as a link: never entered, so nothing it points
+# at is touched (#2618 review: Remove-Item -Recurse in 5.1 follows junctions).
 function Remove-TrustedSourceTree([string] $Path) {
-    foreach ($f in Get-ChildItem -LiteralPath $Path -Recurse -File -Force -ErrorAction SilentlyContinue) { $f.IsReadOnly = $false }
-    Remove-Item -LiteralPath $Path -Recurse -Force
+    if (-not (Test-Path -LiteralPath $Path)) { return }
+    $top = Get-Item -LiteralPath $Path -Force
+    if ($top.Attributes -band [IO.FileAttributes]::ReparsePoint) {
+        if ($top -is [IO.DirectoryInfo]) { [IO.Directory]::Delete($top.FullName, $false) } else { [IO.File]::Delete($top.FullName) }
+        return
+    }
+    $base = $top.FullName.TrimEnd('\')
+    $entries = @(Get-TrustedEntries $base)
+    foreach ($e in $entries | Where-Object { $_.Link }) {
+        if ($e.Dir) { [IO.Directory]::Delete($e.Full, $false) } else { [IO.File]::Delete($e.Full) }
+    }
+    foreach ($e in $entries | Where-Object { -not $_.Link -and -not $_.Dir }) {
+        [IO.File]::SetAttributes($e.Full, [IO.FileAttributes]::Normal)
+        [IO.File]::Delete($e.Full)
+    }
+    # Deepest folders first.
+    foreach ($e in $entries | Where-Object { -not $_.Link -and $_.Dir } | Sort-Object { $_.Rel.Length } -Descending) {
+        [IO.Directory]::Delete($e.Full, $false)
+    }
+    [IO.Directory]::Delete($base, $false)
+}
+
+# Writes each blob of $Expected under $Stage, byte for byte as git stores it (git cat-file --batch: no
+# .gitattributes, eol or autocrlf conversion, so the files hash to their blob ids).
+function Write-TrustedBlobs([string] $Repo, $Expected, [string] $Stage) {
+    $p = Start-TrustedGit $Repo @('cat-file', '--batch')
+    try {
+        $in = $p.StandardInput.BaseStream
+        $out = $p.StandardOutput.BaseStream
+        $buf = New-Object byte[] 65536
+        foreach ($rel in $Expected.Keys) {
+            $req = [Text.Encoding]::ASCII.GetBytes("$($Expected[$rel])`n")
+            $in.Write($req, 0, $req.Length)
+            $in.Flush()
+            $line = New-Object IO.MemoryStream
+            while (($b = $out.ReadByte()) -ne 10) { if ($b -lt 0) { throw "git cat-file ended early at $rel" }; $line.WriteByte([byte]$b) }
+            $head = [Text.Encoding]::ASCII.GetString($line.ToArray())
+            if ($head -notmatch '^[0-9a-f]{40} blob (\d+)$') { throw "git cat-file answered '$head' for $rel" }
+            $left = [long]$Matches[1]
+            $dest = Join-Path $Stage ($rel.Replace('/', '\'))
+            [IO.Directory]::CreateDirectory((Split-Path -Parent $dest)) | Out-Null
+            $fs = [IO.File]::Open($dest, [IO.FileMode]::CreateNew, [IO.FileAccess]::Write)
+            try {
+                while ($left -gt 0) {
+                    $n = $out.Read($buf, 0, [int][Math]::Min($buf.Length, $left))
+                    if ($n -le 0) { throw "git cat-file ended early in $rel" }
+                    $fs.Write($buf, 0, $n)
+                    $left -= $n
+                }
+            } finally { $fs.Dispose() }
+            if ($out.ReadByte() -ne 10) { throw "git cat-file sent no newline after $rel" }
+        }
+        $in.Close()
+        $p.WaitForExit()
+        if ($p.ExitCode -ne 0) { throw "git cat-file failed" }
+    } finally { if (-not $p.HasExited) { try { $p.Kill() } catch { } }; $p.Dispose() }
 }
 
 # Makes <source root>\tree $Ref's files, stamped, read-only; leaves <source root>\target alone. A tree whose files
@@ -123,25 +236,16 @@ function Update-TrustedSource([string] $Repo, [string] $SourceRoot, [string] $Re
         return $sha
     }
     $stage = Join-Path $root "tree.new-$PID"
-    if (Test-Path -LiteralPath $stage) { Remove-TrustedSourceTree $stage }
+    Remove-TrustedSourceTree $stage
     New-Item -ItemType Directory -Force -Path $stage | Out-Null
     try {
-        $present = @(Invoke-TrustedGit $Repo (@('ls-tree', '--name-only', $sha, '--') + $TrustedSourcePaths) "can't list $Ref")
-        if ($present.Count -eq 0) { throw "$Ref has none of $($TrustedSourcePaths -join ', ')" }
-        $zip = Join-Path $root "tree-$PID.zip"
-        # The blobs' own bytes: core.autocrlf (true in Git for Windows' system config) would turn LF into CRLF on
-        # the way out. The repository's .gitattributes (eol=lf) already keeps its text LF.
-        $null = Invoke-TrustedGit $Repo (@('-c', 'core.autocrlf=false', '-c', 'core.eol=lf', 'archive', '--format=zip', '-o', $zip, $sha, '--') + $present) "git archive of $Ref failed"
-        try {
-            Add-Type -AssemblyName System.IO.Compression.FileSystem
-            [IO.Compression.ZipFile]::ExtractToDirectory($zip, $stage)
-        } finally { Remove-Item -LiteralPath $zip -Force -ErrorAction SilentlyContinue }
+        Write-TrustedBlobs $Repo (Get-TrustedSourceExpected $Repo $sha) $stage
         $bad = Test-TrustedSourceTree $Repo $stage $sha
         if ($bad) { throw "the copy of $Ref doesn't match it: $bad" }
-        # The archive dates the files to the commit. Cargo rebuilds what changed by date, and an older commit
-        # (or one older than the last build) would look built: every file is dated now, so the next build sees them.
+        # Every file is dated now: cargo rebuilds what changed by date, and a file dated before the last build
+        # (an older commit's, or one restored) would look built.
         $now = [DateTime]::UtcNow
-        foreach ($f in Get-ChildItem -LiteralPath $stage -Recurse -File -Force) { $f.LastWriteTimeUtc = $now; $f.IsReadOnly = $true }
+        foreach ($e in Get-TrustedEntries $stage) { if (-not $e.Dir) { [IO.File]::SetLastWriteTimeUtc($e.Full, $now); [IO.File]::SetAttributes($e.Full, [IO.FileAttributes]::ReadOnly) } }
         Write-TrustedSourceStamp $stage $sha
         $old = Join-Path $root "tree.old-$PID"
         if (Test-Path -LiteralPath $tree) {
@@ -150,9 +254,9 @@ function Update-TrustedSource([string] $Repo, [string] $SourceRoot, [string] $Re
         }
         try { Move-Item -LiteralPath $stage -Destination $tree }
         catch { if (Test-Path -LiteralPath $old) { Move-Item -LiteralPath $old -Destination $tree }; throw }
-        if (Test-Path -LiteralPath $old) { try { Remove-TrustedSourceTree $old } catch { Write-Warning "trusted-src: couldn't remove the old tree $old ($($_.Exception.Message))" } }
+        try { Remove-TrustedSourceTree $old } catch { Write-Warning "trusted-src: couldn't remove the old tree $old ($($_.Exception.Message))" }
     } catch {
-        if (Test-Path -LiteralPath $stage) { Remove-TrustedSourceTree $stage }
+        try { Remove-TrustedSourceTree $stage } catch { }
         throw
     }
     return $sha

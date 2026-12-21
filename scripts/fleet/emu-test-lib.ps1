@@ -127,7 +127,7 @@ if ($env:FAKE_HEAVY_PARENT -ne "$parent") {
 [IO.File]::AppendAllText($env:FAKE_HEAVY_LOG, ("heavy " + ($args -join ' ') + " in " + (Get-Location).Path + "`r`n"))
 # The build (#2618): what cargo would compile and run is whatever the working directory holds.
 if ($env:FAKE_HEAVY_ENV) {
-    [IO.File]::AppendAllText($env:FAKE_HEAVY_ENV, "cwd=$((Get-Location).Path)|target=$env:CARGO_TARGET_DIR|gitdir=$env:GIT_DIR`r`n")
+    [IO.File]::AppendAllText($env:FAKE_HEAVY_ENV, "cwd=$((Get-Location).Path)|target=$env:CARGO_TARGET_DIR|gitdir=$env:GIT_DIR|nosccache=$env:MAILCRANE_HEAVY_NO_SCCACHE`r`n")
     & (Join-Path $env:FAKE_DIR 'fake-build.ps1')
 }
 if ($env:FAKE_HEAVY_FAIL -eq '1') { 'error: could not compile'; exit 101 }

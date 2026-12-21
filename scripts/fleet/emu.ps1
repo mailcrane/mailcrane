@@ -623,6 +623,10 @@ function Assert-TrustedSource {
     $bad = $null
     try { $bad = Test-TrustedSourceTree $repo $srcTree $sha } catch { $bad = $_.Exception.Message }
     if ($bad) { Exit-Refused "the trusted source tree $srcTree doesn't match its commit $($sha.Substring(0, 9)): $bad; $how" }
+    # xtask keeps the dev CA in the git directory every checkout shares; without it, it would write one into the tree.
+    if (-not $gitDir -or -not [IO.Path]::IsPathRooted($gitDir) -or -not (Test-Path -LiteralPath $gitDir -PathType Container)) {
+        Exit-Refused "can't find this checkout's git directory (git rev-parse --path-format=absolute --git-common-dir gave '$gitDir'; git 2.31 or later is needed), where dev-mail keeps the CA every checkout shares. Nothing was started."
+    }
     return [pscustomobject]@{ Sha = $sha; Main = $main; Repo = $repo; GitDir = $gitDir }
 }
 
@@ -814,6 +818,7 @@ function Invoke-Keeper {
     try {
         # A built, current dev-mail runs at once, outside the heavy slot (#2020); anything else is built in it.
         $why = ''
+        $script:treeChanged = $false
         $xtaskExe = Get-FreshXtask ([ref]$why)
         $ran = $false
         if ($xtaskExe) {
@@ -822,7 +827,9 @@ function Invoke-Keeper {
             $started = [DateTime]::UtcNow
             $script:directFallback = $null
             $code = Invoke-KeeperRun $w $mine $st $true $xtaskExe $directArgs
-            if ($script:directFallback) {
+            if ($script:treeChanged) {
+                # Logged by Invoke-KeeperRun; nothing is built from a changed tree.
+            } elseif ($script:directFallback) {
                 # Cargo started compiling (a change the freshness check can't see), or there was no job object: the
                 # build belongs in the slot, with its memory gate.
                 $w.WriteLine("emu: $([DateTime]::UtcNow.ToString('u')) the direct run was stopped ($($script:directFallback)); building through heavy.ps1")
@@ -833,7 +840,7 @@ function Invoke-Keeper {
         } else {
             $w.WriteLine("emu: $([DateTime]::UtcNow.ToString('u')) keeper pid ${PID}: $why; building through heavy.ps1")
         }
-        if (-not $ran) {
+        if (-not $ran -and -not $script:treeChanged) {
             # -Priority: QA's request goes ahead of queued dev jobs, never ahead of the one running (#2020).
             $code = Invoke-KeeperRun $w $mine $st $false $heavyScript (@('-Priority', 'cargo', 'xtask') + $devArgs)
         }
@@ -857,6 +864,19 @@ function Invoke-KeeperRun($W, $Mine, $St, [bool] $Direct, [string] $File, [strin
         $job = New-KillOnCloseJob
         if ($job -eq [IntPtr]::Zero) { $script:directFallback = 'no job object'; return 1 }
     }
+    # The tree is checked again just before each run (#2618 review): start checked it, but the build comes later.
+    $bad = $null
+    try {
+        if ((Get-TrustedSourceStamp $srcTree) -cne "$($St.sourceSha)") { $bad = "its stamp is no longer $($St.sourceSha)" }
+        elseif (-not $St.gitDir) { $bad = 'no git directory is recorded' }
+        else { $bad = Test-TrustedSourceTree "$($St.gitDir)" $srcTree "$($St.sourceSha)" }
+    } catch { $bad = $_.Exception.Message }
+    if ($bad) {
+        $W.WriteLine("emu: $([DateTime]::UtcNow.ToString('u')) keeper pid ${PID}: the trusted source tree $srcTree changed since dev-mail start checked it ($bad), so nothing was built or run; run 'emu.ps1 dev-mail start' again")
+        $script:directFallback = $null
+        $script:treeChanged = $true
+        return 1
+    }
     $psi = New-Object Diagnostics.ProcessStartInfo
     if ($Direct) {
         $psi.FileName = $File
@@ -870,6 +890,9 @@ function Invoke-KeeperRun($W, $Mine, $St, [bool] $Direct, [string] $File, [strin
     $psi.WorkingDirectory = $srcTree
     $psi.EnvironmentVariables['CARGO_TARGET_DIR'] = $targetDir
     if ($St.gitDir) { $psi.EnvironmentVariables['GIT_DIR'] = "$($St.gitDir)" }
+    # Not through the compiler cache every seat's builds write to (#2618 review): a branch's build could put an entry
+    # there that this build would take as its own. heavy.ps1 drops an sccache wrapper for the run.
+    $psi.EnvironmentVariables['MAILCRANE_HEAVY_NO_SCCACHE'] = '1'
     $psi.UseShellExecute = $false
     $psi.CreateNoWindow = $true
     $psi.RedirectStandardOutput = $true

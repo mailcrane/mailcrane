@@ -695,6 +695,11 @@ foreach ($d in '.cargo', 'core\xtask\src', 'core\crates\a\src', 'tests\fixtures'
 [IO.File]::WriteAllText((Join-Path $tsRepo 'core\crates\a\src\lib.rs'), "// a`n", $utf8)
 [IO.File]::WriteAllText((Join-Path $tsRepo 'tests\fixtures\m.eml'), "Subject: x`r`n`r`nbody`r`n", $utf8)
 [IO.File]::WriteAllText((Join-Path $tsRepo 'android\build.gradle'), "// not copied`n", $utf8)
+# #2618 review: attributes that change a file on the way out (eol=crlf), and a non-ASCII name.
+[IO.File]::WriteAllText((Join-Path $tsRepo 'core\xtask\.gitattributes'), "*.bat text eol=crlf`n*.txt export-subst`n", $utf8)
+[IO.File]::WriteAllText((Join-Path $tsRepo 'core\xtask\run.bat'), "@echo off`necho x`n", $utf8)
+[IO.File]::WriteAllText((Join-Path $tsRepo 'core\xtask\v.txt'), "`$Format:%H`$`n", $utf8)
+[IO.File]::WriteAllText((Join-Path $tsRepo "tests\fixtures\caf$([char]0xE9) $([char]0x65E5).eml"), "Subject: y`n", $utf8)
 & git -C $tsRepo init -q 2>$null
 & git -C $tsRepo -c core.autocrlf=false add -A
 & git -C $tsRepo -c user.name=t -c user.email=t@t -c commit.gpgsign=false commit -q -m one --no-verify
@@ -705,7 +710,8 @@ $tsTree = Join-Path $tsRoot 'tree'
 $got = Update-TrustedSource $tsRepo $tsRoot 'origin/main'
 Check ($got -ceq $tsSha) "Update-TrustedSource returns the commit (got $got)"
 Check ((Get-TrustedSourceStamp $tsTree) -ceq $tsSha) 'the stamp holds the commit'
-Check ($null -eq (Test-TrustedSourceTree $tsRepo $tsTree $tsSha)) 'the tree matches its commit byte for byte (CRLF files too)'
+Check ($null -eq (Test-TrustedSourceTree $tsRepo $tsTree $tsSha)) 'the tree matches its commit byte for byte (CRLF files, eol=crlf and export-subst attributes, a non-ASCII name)'
+Check ((Get-Content -Raw (Join-Path $tsTree 'core\xtask\run.bat')) -ceq "@echo off`necho x`n") 'an eol=crlf file is written as stored, LF'
 Check (-not (Test-Path (Join-Path $tsTree 'android'))) 'only the paths the xtask build reads are copied'
 Check ((Get-Item (Join-Path $tsTree 'core\xtask\src\main.rs')).IsReadOnly -and (Get-Item (Join-Path $tsTree '.trusted-src')).IsReadOnly) 'the files and the stamp are read-only'
 Check (@(Get-ChildItem -LiteralPath $tsRoot -Force | Where-Object { $_.Name -ne 'tree' }).Count -eq 0) 'no staging folder or zip is left'
@@ -734,6 +740,17 @@ foreach ($tamper in @(
     Check ((Get-Item $tsMain).IsReadOnly) "$($tamper.Why): the files are read-only again"
 }
 Check ((Test-Path (Join-Path $tsTarget 'built.txt'))) 'the target folder is left alone by every refresh'
+# A link in the tree: the refresh replaces the tree and removes the link as a link, never what it points at.
+if ($junction) {
+    $tsOutside = Join-Path $tmp 'ts-outside'
+    New-Item -ItemType Directory -Force -Path $tsOutside | Out-Null
+    [IO.File]::WriteAllText((Join-Path $tsOutside 'keep.txt'), 'keep', $utf8)
+    New-Item -ItemType Junction -Path (Join-Path $tsTree 'core\x') -Target $tsOutside | Out-Null
+    Check ("$(Test-TrustedSourceTree $tsRepo $tsTree $tsSha)" -match 'core/x is a link') 'a junction in the tree is seen by the check'
+    $null = Update-TrustedSource $tsRepo $tsRoot 'origin/main'
+    Check ($null -eq (Test-TrustedSourceTree $tsRepo $tsTree $tsSha)) 'a junction in the tree is put back at the next refresh'
+    Check ((Test-Path (Join-Path $tsOutside 'keep.txt')) -and -not (Get-Item (Join-Path $tsOutside 'keep.txt')).IsReadOnly) 'nothing the junction pointed at was deleted or changed'
+}
 # A new commit on main: the tree follows.
 & git -C $tsRepo -c core.autocrlf=false add -A
 & git -C $tsRepo -c user.name=t -c user.email=t@t -c commit.gpgsign=false commit -q -m two --no-verify
