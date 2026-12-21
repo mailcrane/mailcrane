@@ -50,7 +50,8 @@ pub fn suggest_contacts(
             // look-alike of another address.
             shown_email: crate::messages::address_line(&s.email),
             email: s.email,
-            name: crate::messages::display_line(&s.name),
+            // "" for a name that shows nothing, so the address shows (#2625).
+            name: crate::sender::name_line(&s.name),
         })
         .collect())
 }

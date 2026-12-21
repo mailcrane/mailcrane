@@ -17,7 +17,7 @@ use mailcrane_core::phishing;
 /// than `addr`. Clients then fall back to the address, as they already do for
 /// a blank name.
 pub(crate) fn shown_sender_name(name: &str, addr: &str) -> String {
-    let shown = display_line(name);
+    let shown = name_line(name);
     // The address as shown, each hidden character a U+FFFD (so a forged
     // domain is another organisation's), but uncut (#2575 review): the
     // check reads only the domain after the last '@', and a quoted local
@@ -35,8 +35,26 @@ pub(crate) fn shown_sender_name(name: &str, addr: &str) -> String {
     shown
 }
 
+/// `name` as shown on one line ([`display_line`]), or `""` when that line
+/// shows nothing: every character is whitespace or invisible
+/// ([`mailcrane_mime::is_invisible`]), as with a name of joiners only, or one
+/// whose visible text the line's cut pushed out past invisible padding
+/// (#2625). `display_line` keeps ZWNJ and ZWJ because a script needs them
+/// (#2555, #2616), so such a name would otherwise be shown as a blank sender
+/// where the address belongs. Clients show the address for `""`.
+pub(crate) fn name_line(name: &str) -> String {
+    let shown = display_line(name);
+    if shown
+        .chars()
+        .all(|c| c.is_whitespace() || mailcrane_mime::is_invisible(c))
+    {
+        return String::new();
+    }
+    shown
+}
+
 /// The one label for a sender: the name if it shows (see
-/// [`shown_sender_name`]) and isn't blank, else the address, else `""`.
+/// [`shown_sender_name`]) and shows something, else the address, else `""`.
 pub(crate) fn sender_label(name: Option<&str>, addr: Option<&str>) -> String {
     let addr = addr.unwrap_or_default();
     let name = shown_sender_name(name.unwrap_or_default(), addr);

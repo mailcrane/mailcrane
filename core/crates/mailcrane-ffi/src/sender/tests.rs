@@ -358,3 +358,49 @@ fn five_hundred_long_names_list_quickly() {
     // Generous: a debug build on a loaded runner; the point is no blow-up.
     assert!(start.elapsed() < std::time::Duration::from_secs(10));
 }
+
+/// #2625: a name that shows nothing (only invisible characters, alone or
+/// with spaces) falls back to the address, as a blank one does; a name with
+/// visible text keeps the joiners its script needs.
+#[test]
+fn a_name_that_shows_nothing_falls_back_to_the_address() {
+    let joiners = "\u{200c}".repeat(10_000);
+    let padded_ana = format!("{joiners}Ana");
+    let only_joiners = format!("{joiners}\u{200d}");
+    // (name, address, label)
+    let table: &[(&str, &str, &str)] = &[
+        ("\u{200b}", REAL, REAL),
+        ("\u{200c}\u{200d}", REAL, REAL),
+        (" \u{200b} \u{2060}\u{feff} ", REAL, REAL),
+        ("\u{3164}\u{2800}", REAL, REAL),
+        (&only_joiners, "ana@example.org", "ana@example.org"),
+        ("", REAL, REAL),
+        ("   ", REAL, REAL),
+        // Visible text stays, with the joiners it needs.
+        ("Ana", "ana@example.org", "Ana"),
+        ("می\u{200c}خواهم", "a@example.ir", "می\u{200c}خواهم"),
+        ("क्\u{200d}ष", "a@example.in", "क्\u{200d}ष"),
+        ("👩\u{200d}💻", "a@example.org", "👩\u{200d}💻"),
+    ];
+    for &(name, addr, want) in table {
+        assert_eq!(
+            sender_label(Some(name), Some(addr)),
+            want,
+            "{name:?} <{addr}>"
+        );
+        let shown = shown_sender_name(name, addr);
+        if want == addr {
+            assert_eq!(shown, "", "{name:?}: the list row's name is blank too");
+        } else {
+            assert_eq!(shown, want, "{name:?}");
+        }
+    }
+    // A visible name pushed past the line's 998-character cut by invisible
+    // padding (same organisation, so the name isn't dropped as a look-alike):
+    // what would show is padding only, so the address shows.
+    assert_eq!(
+        sender_label(Some(&padded_ana), Some("ana@example.org")),
+        "ana@example.org"
+    );
+    assert_eq!(shown_sender_name(&padded_ana, "ana@example.org"), "");
+}

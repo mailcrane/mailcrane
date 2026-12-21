@@ -121,7 +121,7 @@ impl From<mime::EventTime> for EventTime {
 /// The invite's organizer.
 #[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
 pub struct InvitePerson {
-    /// Empty if the invite gives no name.
+    /// Empty if the invite gives no name, or one that shows nothing.
     pub name: String,
     pub email: String,
 }
@@ -167,7 +167,9 @@ impl From<core::InviteState> for InviteCard {
             start: i.start.map(Into::into),
             end: i.end.map(Into::into),
             organizer: i.organizer.map(|o| InvitePerson {
-                name: display_line(o.name.as_deref().unwrap_or_default()),
+                // "" for a name that shows nothing, so the card shows the
+                // address alone (#2625).
+                name: crate::sender::name_line(o.name.as_deref().unwrap_or_default()),
                 email: crate::messages::address_line(&o.address),
             }),
             recurrence: i.recurrence.as_deref().map(display_line),
