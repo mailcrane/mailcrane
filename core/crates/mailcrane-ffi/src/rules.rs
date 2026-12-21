@@ -406,15 +406,29 @@ fn subject_shows_as_compared(value: &str) -> bool {
 }
 
 /// [`crate::messages::display_line`] without the default-ignorable
-/// characters too (zero-width and the like), for text that is shown. They go
-/// before `display_line`'s length cut and the trim, so padding can't push
-/// the real text out of what's shown.
+/// characters too (zero-width and the like), for a name or Subject that is
+/// shown. A joiner or selector the word or emoji around it needs stays
+/// ([`mailcrane_mime::joiner_in_word`], #2631), as in a Persian `می‌خواهم`
+/// or `👩‍💻`, the rule the sender names (#2616) and typed rule names use.
+/// They go before `display_line`'s length cut and the trim, so padding can't
+/// push the real text out of what's shown; a joiner the cut left at the end,
+/// joining nothing, is taken off.
 fn shown_line(text: &str) -> String {
-    let kept: String = text
-        .chars()
-        .filter(|&c| !mailcrane_mime::is_default_ignorable(c))
+    let chars: Vec<char> = text.chars().collect();
+    let kept: String = chars
+        .iter()
+        .enumerate()
+        .filter(|&(i, &c)| {
+            !mailcrane_mime::is_default_ignorable(c) || mailcrane_mime::joiner_in_word(&chars, i)
+        })
+        .map(|(_, &c)| c)
         .collect();
-    crate::messages::display_line(&kept).trim().to_owned()
+    let mut line = crate::messages::display_line(&kept).trim().to_owned();
+    while line.ends_with(['\u{200C}', '\u{200D}']) {
+        line.pop();
+        line.truncate(line.trim_end().len());
+    }
+    line
 }
 
 /// What a rule made from one message starts with (#2332). The values are
