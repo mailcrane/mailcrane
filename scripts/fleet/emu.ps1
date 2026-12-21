@@ -459,7 +459,7 @@ function Test-PortOpen([int] $Port = $script:port) {
 # a refused loopback connect only after about 2 s of retries. Where the option is refused, the retries stay.
 # Windows also refuses a connect to a live server whose accept backlog is full (#2650 self-review), so a refused
 # connect is 'closed' only when no socket a 127.0.0.1 connect reaches listens on the port (Test-PortListener); one
-# that does is 'open'.
+# that does is 'open', and one WMI can't tell about is 'unknown'.
 function Get-PortState([int] $Port = $script:port, [int] $TimeoutMs = 5000) {
     $c = New-Object Net.Sockets.TcpClient
     try {
@@ -473,18 +473,22 @@ function Get-PortState([int] $Port = $script:port, [int] $TimeoutMs = 5000) {
         while ($e -and -not ($e -is [Net.Sockets.SocketException])) { $e = $e.InnerException }
         if (-not ($e -and $e.SocketErrorCode -eq [Net.Sockets.SocketError]::ConnectionRefused)) { return 'unknown' }
     } finally { $c.Close() }
-    if ((Test-PortListener $Port) -eq 'yes') { return 'open' }
-    return 'closed'
+    switch (Test-PortListener $Port ([Math]::Max(1, [int][Math]::Ceiling($TimeoutMs / 1000)))) {
+        'no' { return 'closed' }
+        'yes' { return 'open' }
+        default { return 'unknown' }
+    }
 }
 
-# Whether a socket a 127.0.0.1 connect reaches (one on 127.0.0.1 or 0.0.0.0) listens on $Port: 'yes' or 'no'. A
-# listener on [::1], [::] or another address is someone else's and never makes stop wait (#2650 self-review). When
-# the system can't be asked (no Get-NetTCPConnection, or WMI not answering, as Test-Keeper also meets), the refused
-# connect is taken at its word: 'no', so stop still ends once the port refuses.
-function Test-PortListener([int] $Port) {
-    if (-not (Get-Command Get-NetTCPConnection -ErrorAction SilentlyContinue)) { return 'no' }
-    $ls = @(Get-NetTCPConnection -State Listen -LocalPort $Port -ErrorAction SilentlyContinue |
-        Where-Object { $_.LocalAddress -in '127.0.0.1', '0.0.0.0' })
+# Whether a socket a 127.0.0.1 connect reaches (one on 127.0.0.1 or 0.0.0.0) listens on $Port: 'yes', 'no', or
+# 'unknown' when WMI fails or hasn't answered in $TimeoutSec (#2650 self-review; Test-Keeper meets the same). A
+# listener on [::1], [::] or another address is someone else's and never makes stop wait. The query is
+# Get-NetTCPConnection's own class, with a timeout: that cmdlet has none, and no listener is no rows, not an error.
+function Test-PortListener([int] $Port, [int] $TimeoutSec = 5) {
+    try {
+        $ls = @(Get-CimInstance -Namespace root/StandardCimv2 -ClassName MSFT_NetTCPConnection -Filter "LocalPort = $Port AND State = 2" -OperationTimeoutSec $TimeoutSec -ErrorAction Stop |
+            Where-Object { $_.LocalAddress -in '127.0.0.1', '0.0.0.0' })
+    } catch { $script:portWmiUnknown = $true; return 'unknown' }
     if ($ls.Count -gt 0) { return 'yes' }
     return 'no'
 }
@@ -746,7 +750,8 @@ function Invoke-HeavyStatus {
 
 # True once two reads in a row find the port closed (#2650): a refused connect, never a timeout (Get-PortState).
 # An 'unknown' read starts the count again. One closed read at the deadline gets one more read. Each connect waits
-# at most the time left (at least 250 ms), so the wait ends near $Seconds (#2650 self-review).
+# at most the time left (at least 250 ms), and so does the WMI query after a refused one (at least 1 s), so the wait
+# ends near $Seconds (#2650 self-review).
 function Wait-PortClosed([int] $Seconds) {
     if ($null -ne $stopWait) { $Seconds = [Math]::Min($Seconds, $stopWait) }
     $deadline = [DateTime]::UtcNow.AddSeconds($Seconds)
@@ -809,7 +814,8 @@ function Stop-DevMail {
     }
     if (-not $closed) {
         # Kept, so a retry can still reach the run while it lives.
-        Exit-Refused "the keeper is stopped, but port $port may still be held (it never refused two connects in a row); the record is kept. heavy.ps1 -Status says whose server it is; run stop again once it is down."
+        $why = if ($script:portWmiUnknown) { "it never refused two connects in a row with WMI saying nothing listens; WMI didn't always answer" } else { 'it never refused two connects in a row' }
+        Exit-Refused "the keeper is stopped, but port $port may still be held ($why); the record is kept. heavy.ps1 -Status says whose server it is; run stop again once it is down."
     }
     Disconnect-Recorded $st
     Clear-State
