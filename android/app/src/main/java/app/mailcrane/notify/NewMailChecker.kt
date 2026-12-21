@@ -15,7 +15,9 @@ import kotlinx.coroutines.FlowPreview
 import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.debounce
+import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.filter
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
@@ -56,6 +58,15 @@ interface NotificationShade {
      * list yet). Call it only where nothing is posting meanwhile. Never throws.
      */
     fun sweepSummaries(keepSummariesOf: Set<Long>)
+
+    /**
+     * Takes away every notification that shows a sender or Subject: the new-mail ones posted without
+     * hideContent, and the "Back from snooze" notices likewise (#2581). Then, as [sweepSummaries] with no
+     * account kept, each summary left with no notification under it. Call it only where no new-mail
+     * notification is posting meanwhile; a snooze notice posted with content during it is taken away by
+     * its own poster, which reads the settings again once posted. Never throws.
+     */
+    fun withdrawShownContent()
 }
 
 /**
@@ -100,6 +111,21 @@ class NewMailChecker internal constructor(
                 .debounce(DEBOUNCE_MS)
                 .collect { checkStored() }
         }
+        scope.launch { withdrawShownContentWhenHidden() }
+    }
+
+    /**
+     * Each time the app lock or "Hide message content outside the app" is on, the first value included,
+     * takes away the notifications already shown with a sender or Subject (#2581): they were posted while
+     * both were off, and a setting read only when posting never reaches them. Under [serial], so a check
+     * that read the gate before the change and is posting with content now is swept once it is done, and
+     * one after it reads the new gate. Collects until cancelled.
+     */
+    internal suspend fun withdrawShownContentWhenHidden() {
+        combine(settings.appLockEnabled, settings.hideContentOutsideApp) { lock, hide -> lock || hide }
+            .distinctUntilChanged()
+            .filter { it }
+            .collect { serial.withLock { shade.withdrawShownContent() } }
     }
 
     /**

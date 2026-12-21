@@ -12,6 +12,7 @@ import app.mailcrane.core.NewMailNotification
 import app.mailcrane.core.WokenMessage
 import app.mailcrane.work.SnoozeNotifier
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Before
 import org.junit.Test
@@ -19,6 +20,8 @@ import org.junit.runner.RunWith
 import org.robolectric.RobolectricTestRunner
 import org.robolectric.Shadows.shadowOf
 import org.robolectric.annotation.Config
+import org.robolectric.shadows.ShadowSystemClock
+import java.time.Duration
 
 private fun mail(
     id: Long,
@@ -44,6 +47,8 @@ class MailNotifierTest {
     @Before
     fun allowNotifications() {
         shadowOf(context).grantPermissions(Manifest.permission.POST_NOTIFICATIONS)
+        MailNotifier.forgetPostsForTest()
+        SnoozeNotifier.forgetPostsForTest()
     }
 
     /** The posted notification of message [id]. */
@@ -252,6 +257,95 @@ class MailNotifierTest {
         notifier.sweepSummaries(keepSummariesOf = emptySet())
         assertEquals(1, manager.activeNotifications.size)
         assertEquals(SnoozeNotifier.TAG, manager.activeNotifications.single().tag)
+    }
+
+    /** Each shown notification as "account kind", so the expected sets can be written by hand. */
+    private fun shade(): Set<String> =
+        manager.activeNotifications
+            .map {
+                val n = it.notification
+                when {
+                    it.tag == SnoozeNotifier.TAG -> "notice ${it.id}"
+                    isSummary(n) -> "${MailNotifier.accountOfChannel(n.channelId)} summary"
+                    else -> "${MailNotifier.accountOfChannel(n.channelId)} message ${it.id}"
+                }
+            }.toSet()
+
+    @Test
+    fun turningHidingOnTakesAwayWhatShowsASenderOrSubject() {
+        // #2581: account 1 posted while nothing was hidden, account 2 after; a notice of each kind; and a
+        // message notification from an older build, which says nothing of what it shows.
+        notifier.post(listOf(mail(7), mail(8)), hideContent = false)
+        notifier.post(listOf(mail(9, account = 2)), hideContent = true)
+        SnoozeNotifier.notify(context, listOf(WokenMessage(1, null, "Lunch", "Ana", 3)), hideContent = false)
+        SnoozeNotifier.notify(context, listOf(WokenMessage(2, null, "Lunch", "Ana", 4)), hideContent = true)
+        val old =
+            NotificationCompat
+                .Builder(context, posted(9).channelId)
+                .setSmallIcon(R.drawable.ic_mc_mail)
+                .setGroup(posted(9).group)
+                .setContentTitle("Carol")
+                .build()
+        manager.notify(MailNotifier.notificationId(11), old)
+
+        notifier.withdrawShownContent()
+
+        assertEquals(setOf("2 message 9", "2 summary", "notice 4"), shade())
+    }
+
+    @Test
+    fun aPostTheSystemDoesNotListYetIsStillTakenAway() {
+        // #2633 review: the system lists a post a moment later, or never while the user has it snoozed. This
+        // process remembers what it posted with content and cancels it by id.
+        val seen = mutableListOf<Int>()
+        recording(seen).post(listOf(mail(21), mail(22)), hideContent = false)
+        val id = MailNotifier.notificationId(21)
+        assertEquals(0, manager.activeNotifications.size)
+        assertTrue(id in MailNotifier.idsPostedWithContent())
+
+        notifier.withdrawShownContent()
+
+        assertFalse(id in MailNotifier.idsPostedWithContent())
+        assertFalse(MailNotifier.notificationId(22) in MailNotifier.idsPostedWithContent())
+    }
+
+    @Test
+    fun aHiddenPostSwipedAwayLeavesNoSummaryBehind() {
+        // #2633 self-review: a hidden post the user swiped away is no child once the system had time to list it.
+        notifier.post(listOf(mail(5)), hideContent = true)
+        manager.cancel(MailNotifier.notificationId(5))
+        notifier.post(listOf(mail(6)), hideContent = false)
+        ShadowSystemClock.advanceBy(Duration.ofSeconds(6))
+
+        notifier.withdrawShownContent()
+
+        assertEquals(emptySet<String>(), shade())
+    }
+
+    @Test
+    fun aHiddenPostJustMadeKeepsItsSummary() {
+        // Posted a moment ago, it may not be listed yet: its summary stays rather than take it away.
+        notifier.post(listOf(mail(5)), hideContent = true)
+        notifier.post(listOf(mail(6)), hideContent = false)
+        notifier.withdrawShownContent()
+        assertEquals(setOf("1 message 5", "1 summary"), shade())
+    }
+
+    @Test
+    fun aPostWithContentHiddenLaterIsNoLongerRemembered() {
+        notifier.post(listOf(mail(23)), hideContent = false)
+        notifier.post(listOf(mail(23)), hideContent = true)
+        assertFalse(MailNotifier.notificationId(23) in MailNotifier.idsPostedWithContent())
+        notifier.withdrawShownContent()
+        assertEquals(setOf("1 message 23", "1 summary"), shade())
+    }
+
+    @Test
+    fun withNothingShownWithContentNothingIsTakenAway() {
+        notifier.post(listOf(mail(7)), hideContent = true)
+        SnoozeNotifier.notify(context, listOf(WokenMessage(1, null, "Lunch", "Ana", 3)), hideContent = true)
+        notifier.withdrawShownContent()
+        assertEquals(setOf("1 message 7", "1 summary", "notice 3"), shade())
     }
 
     /**

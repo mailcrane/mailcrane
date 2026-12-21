@@ -8,8 +8,11 @@ import androidx.core.app.NotificationCompat
 import androidx.test.core.app.ApplicationProvider
 import app.mailcrane.R
 import app.mailcrane.core.WokenMessage
+import app.mailcrane.settings.AppSettings
 import app.mailcrane.settings.FakeAppSettings
 import app.mailcrane.widget.EXTRA_ACCOUNT_ID
+import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.flow
 import kotlinx.coroutines.test.runTest
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -31,6 +34,7 @@ class SnoozeNotifierTest {
     @Before
     fun allowNotifications() {
         shadowOf(context).grantPermissions(Manifest.permission.POST_NOTIFICATIONS)
+        SnoozeNotifier.forgetPostsForTest()
     }
 
     private fun woken(notice: Long) = WokenMessage(1, null, "Lunch", "Ana", notice)
@@ -132,6 +136,42 @@ class SnoozeNotifierTest {
             settings.setNotificationsEnabled(false)
             assertEquals(listOf(3L), notify(listOf(woken(3))))
             assertEquals(0, manager.activeNotifications.size)
+        }
+
+    @Test
+    fun hidingTurnedOnWhileANoticeIsPostedTakesItAway() =
+        runTest {
+            // #2581: the gate read before the post says nothing is hidden; the app lock is turned on and the
+            // shade swept before the notice is there. The read after the post sees the lock.
+            val fake = FakeAppSettings()
+            var reads = 0
+            val settings =
+                object : AppSettings by fake {
+                    override val appLockEnabled: Flow<Boolean> = flow { emit(reads++ > 0) }
+                }
+            val notify = gatedSnoozeNotices(context, settings)
+            assertEquals(listOf(1L), notify(listOf(woken(1))))
+            assertEquals(2, reads)
+            assertEquals(0, manager.activeNotifications.size)
+            assertFalse(SnoozeNotifier.notificationId(1) in SnoozeNotifier.idsPostedWithContent())
+        }
+
+    @Test
+    fun aNoticePostedWithContentIsRememberedUntilTakenAway() {
+        // #2633 review: cancelled by id too, for a post not listed yet or snoozed by the user.
+        SnoozeNotifier.notify(context, listOf(woken(31)))
+        assertTrue(SnoozeNotifier.notificationId(31) in SnoozeNotifier.idsPostedWithContent())
+        manager.cancelAll()
+        SnoozeNotifier.withdrawShownContent(context)
+        assertFalse(SnoozeNotifier.notificationId(31) in SnoozeNotifier.idsPostedWithContent())
+    }
+
+    @Test
+    fun aNoticeShownWithContentWhileNothingIsHiddenStays() =
+        runTest {
+            val notify = gatedSnoozeNotices(context, FakeAppSettings())
+            assertEquals(listOf(1L), notify(listOf(woken(1))))
+            assertEquals(1, manager.activeNotifications.size)
         }
 
     @Test

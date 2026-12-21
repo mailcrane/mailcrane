@@ -30,6 +30,7 @@ import app.mailcrane.R
 import app.mailcrane.core.MailboxCore
 import app.mailcrane.core.SnoozeFailure
 import app.mailcrane.core.WokenMessage
+import app.mailcrane.notify.MailNotifier
 import app.mailcrane.notify.notificationGate
 import app.mailcrane.settings.AppSettings
 import app.mailcrane.widget.EXTRA_ACCOUNT_ID
@@ -212,6 +213,10 @@ internal val wakeScheduleGate = WakeScheduleGate()
  * Posts "Back from snooze" notices as the user's settings allow when each wake posts them (#1421):
  * nothing while the in-app notifications switch is off, and no sender or subject while hide-content or
  * the app lock is on. The settings are read on every call, so a change applies to the next wake.
+ *
+ * Posted with content, the gate is read again afterwards (#2581): hiding turned on between the first
+ * read and the post may have been swept by [app.mailcrane.notify.NewMailChecker] before this notice was
+ * there, which does not hold [noticeLock], so this takes away what it just showed itself.
  */
 internal fun gatedSnoozeNotices(
     context: Context,
@@ -219,7 +224,15 @@ internal fun gatedSnoozeNotices(
 ): suspend (List<WokenMessage>) -> List<Long> =
     { woken ->
         val gate = settings.notificationGate()
-        SnoozeNotifier.notify(context, woken, gate.enabled, gate.hideContent)
+        val handled = SnoozeNotifier.notify(context, woken, gate.enabled, gate.hideContent)
+        if (gate.enabled && !gate.hideContent) {
+            // Not cancellable: a stop here would skip notifyAndAck's ack, and the notice would alert again
+            // (#2633 review).
+            withContext(NonCancellable) {
+                if (settings.notificationGate().hideContent) SnoozeNotifier.withdrawShownContent(context)
+            }
+        }
+        handled
     }
 
 /**
@@ -646,12 +659,20 @@ object SnoozeNotifier {
                     // Message text stays off the lock screen.
                     .setVisibility(NotificationCompat.VISIBILITY_PRIVATE)
                     // Its account, so removing the account takes the notice away too (#1324).
-                    .addExtras(Bundle().apply { putLong(EXTRA_ACCOUNT_ID, message.accountId) })
-                    .build()
+                    .addExtras(
+                        Bundle().apply {
+                            putLong(EXTRA_ACCOUNT_ID, message.accountId)
+                            putBoolean(MailNotifier.EXTRA_CONTENT_HIDDEN, hideContent)
+                        },
+                    ).build()
+            val id = notificationId(message.noticeId)
             try {
-                manager.notify(TAG, notificationId(message.noticeId), notification)
+                manager.notify(TAG, id, notification)
             } catch (_: SecurityException) {
                 return posted
+            }
+            synchronized(postedWithContent) {
+                if (hideContent) postedWithContent.remove(id) else postedWithContent.add(id)
             }
             posted += message.noticeId
         }
@@ -682,6 +703,48 @@ object SnoozeNotifier {
                 system.cancel(TAG, sbn.id)
             } catch (_: RuntimeException) {
                 // The system refused: the next start tries again, and nothing to log.
+            }
+        }
+    }
+
+    /**
+     * The ids of the notices this process posted with content and has not withdrawn (#2633 review): a notice
+     * just posted may not be listed by the system yet, nor one the user snoozed in the shade. Lost with the
+     * process; guarded by itself.
+     */
+    private val postedWithContent = HashSet<Int>()
+
+    /** Forgets [postedWithContent], for tests: it outlives a test in its sandbox. */
+    internal fun forgetPostsForTest() = synchronized(postedWithContent) { postedWithContent.clear() }
+
+    /** [postedWithContent], for tests. */
+    internal fun idsPostedWithContent(): Set<Int> = synchronized(postedWithContent) { postedWithContent.toSet() }
+
+    /**
+     * Cancels each notice not posted with hideContent, one from a build before this one included (#2581):
+     * it may show a sender and Subject. Those the system lists, and those this process posted with content,
+     * by id: a cancel after a notify applies in order, though the post is not listed yet. Never throws.
+     */
+    fun withdrawShownContent(context: Context) {
+        val system = context.getSystemService(NotificationManager::class.java) ?: return
+        val active =
+            try {
+                system.activeNotifications.orEmpty()
+            } catch (_: RuntimeException) {
+                emptyArray()
+            }
+        val ids = synchronized(postedWithContent) { postedWithContent.toMutableSet() }
+        for (sbn in active) {
+            if (sbn.tag != TAG) continue
+            if (sbn.notification.extras?.getBoolean(MailNotifier.EXTRA_CONTENT_HIDDEN, false) == true) continue
+            ids += sbn.id
+        }
+        for (id in ids) {
+            try {
+                system.cancel(TAG, id)
+                synchronized(postedWithContent) { postedWithContent.remove(id) }
+            } catch (_: RuntimeException) {
+                // The system refused this one: the rest are still taken away, and nothing to log.
             }
         }
     }
