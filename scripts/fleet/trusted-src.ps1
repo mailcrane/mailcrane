@@ -58,16 +58,32 @@ function ConvertTo-TrustedArg([string] $A) {
 
 # Starts git in $Repo with its stdin and stdout as byte streams: PowerShell 5.1's pipes re-encode text in the
 # console code page, which turns a non-ASCII path into '?' (#2618 review).
-function Start-TrustedGit([string] $Repo, [string[]] $GitArgs) {
+function Start-TrustedGit([string] $Repo, [string[]] $GitArgs, [switch] $Stdin) {
     $psi = New-Object Diagnostics.ProcessStartInfo
     $psi.FileName = 'git'
     $psi.Arguments = (@('-C', $Repo, '-c', 'core.quotePath=false') + $GitArgs | ForEach-Object { ConvertTo-TrustedArg $_ }) -join ' '
     $psi.UseShellExecute = $false
-    $psi.RedirectStandardInput = $true
+    $psi.RedirectStandardInput = [bool] $Stdin
     $psi.RedirectStandardOutput = $true
     $psi.RedirectStandardError = $true
     $psi.CreateNoWindow = $true
-    $p = [Diagnostics.Process]::Start($psi)
+    if (-not $Stdin) {
+        $p = [Diagnostics.Process]::Start($psi)
+    } else {
+        # .NET Framework wraps a redirected stdin in a writer of the console's input encoding and flushes it at once, so
+        # with a UTF-8 console that has a BOM (as on CI) the BOM goes to git ahead of the first request, which git then
+        # can't find (#2618 CI). Started with a BOM-less encoding, so only the bytes written here reach it.
+        $kept = [Console]::InputEncoding
+        try {
+            [Console]::InputEncoding = New-Object Text.UTF8Encoding $false
+            if ([Console]::InputEncoding.GetPreamble().Length -ne 0) { throw "the console's input encoding still writes a byte order mark" }
+            $p = [Diagnostics.Process]::Start($psi)
+        } catch {
+            throw "can't start git ${GitArgs} without a byte order mark on its input: $($_.Exception.Message)"
+        } finally {
+            try { [Console]::InputEncoding = $kept } catch { }
+        }
+    }
     # stderr read in the background, so a chatty git never blocks on a full pipe.
     $null = $p.StandardError.ReadToEndAsync()
     return $p
@@ -76,7 +92,6 @@ function Start-TrustedGit([string] $Repo, [string[]] $GitArgs) {
 # Runs git and returns its stdout split on NUL (for -z output), decoded as UTF-8; throws with $Why when it fails.
 function Invoke-TrustedGitZ([string] $Repo, [string[]] $GitArgs, [string] $Why) {
     $p = Start-TrustedGit $Repo $GitArgs
-    $p.StandardInput.Close()
     $ms = New-Object IO.MemoryStream
     $p.StandardOutput.BaseStream.CopyTo($ms)
     $p.WaitForExit()
@@ -187,7 +202,7 @@ function Remove-TrustedSourceTree([string] $Path) {
 # Writes each blob of $Expected under $Stage, byte for byte as git stores it (git cat-file --batch: no
 # .gitattributes, eol or autocrlf conversion, so the files hash to their blob ids).
 function Write-TrustedBlobs([string] $Repo, $Expected, [string] $Stage) {
-    $p = Start-TrustedGit $Repo @('cat-file', '--batch')
+    $p = Start-TrustedGit $Repo @('cat-file', '--batch') -Stdin
     try {
         $in = $p.StandardInput.BaseStream
         $out = $p.StandardOutput.BaseStream

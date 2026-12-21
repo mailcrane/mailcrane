@@ -758,6 +758,19 @@ if ($junction) {
 $tsSha2 = "$(& git -C $tsRepo rev-parse HEAD)".Trim()
 $null = Update-TrustedSource $tsRepo $tsRoot 'origin/main'
 Check ((Get-TrustedSourceStamp $tsTree) -ceq $tsSha2 -and $null -eq (Test-TrustedSourceTree $tsRepo $tsTree $tsSha2)) 'a refresh brings in what main now holds'
+# #2618 CI: a console whose input encoding is UTF-8 with a BOM (as on the CI runners) must not put the BOM ahead of
+# cat-file's first request. Fails without the fix: "git cat-file answered '???<sha> missing'".
+$bomRoot = Join-Path $tmp 'ts-bom'
+$bomScript = Join-Path $tmp 'ts-bom.ps1'
+Set-Content -LiteralPath $bomScript -Encoding ASCII -Value @'
+param([string] $Lib, [string] $Repo, [string] $Out)
+[Console]::InputEncoding = New-Object Text.UTF8Encoding $true
+. $Lib
+try { $null = Update-TrustedSource $Repo $Out 'origin/main'; "stamp=$(Get-TrustedSourceStamp (Join-Path $Out 'tree'))" } catch { "FAILED: $($_.Exception.Message)" }
+'@
+$bomOut = "$(& powershell -NoProfile -ExecutionPolicy Bypass -File $bomScript -Lib (Join-Path $PSScriptRoot 'trusted-src.ps1') -Repo $tsRepo -Out $bomRoot)"
+Check ($bomOut -ceq "stamp=$tsSha2") "a console with a UTF-8 BOM input encoding still makes the tree (got $bomOut)"
+Remove-TrustedSourceTree $bomRoot
 # The folder is never in the checkout, nor through a link.
 $threw = $false
 try { $null = Update-TrustedSource $tsRepo (Join-Path $tsRepo 'inside-src') 'origin/main' } catch { $threw = $_.Exception.Message -match 'inside the checkout' }
