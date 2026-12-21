@@ -33,9 +33,18 @@ install:
 - Never uninstall or pm: a signature mismatch is reported, and QA clears it by hand.
 
 dev-mail:
-- start: the device check, then a hidden keeper process (this script's internal keep-dev-mail verb) runs
-  `heavy.ps1 -Priority cargo xtask dev-mail [--new-mail-every <s>]` from the repo root, logging to
-  .worktrees/emu-dev-mail.log. When xtask.exe and dev-mail.exe are both newer than every file under core/
+- start: the device check, then the source check (#2618): dev-mail is built only from the trusted source tree,
+  <trusted folder>-src\tree (trusted-src.ps1), a read-only copy of origin/main's core/, .cargo/, toolchain and
+  fixtures that start-fleet.ps1 makes and verifies at each start and restart, never from the caller's checkout,
+  which may be a branch nobody has read. The tree must be there, stamped (.trusted-src) with a commit that is
+  origin/main or behind it, and match that commit file by file; otherwise start refuses (exit 1), starts nothing
+  and never falls back to the checkout. Then a hidden keeper process (this script's internal keep-dev-mail verb)
+  runs `heavy.ps1 -Priority cargo xtask dev-mail [--new-mail-every <s>]` in that tree, with CARGO_TARGET_DIR
+  <trusted folder>-src\target (writable, outside every worktree, not verified, so the build stays warm) and
+  GIT_DIR the caller's git directory (dev-mail's CA stays the one every checkout shares), logging to
+  .worktrees/emu-dev-mail.log. start and status print the commit. ~/.cargo/config.toml and CARGO_* variables
+  still apply: they are the maintainer's. Test override: EMU_TRUSTED_SRC (the folder holding tree and target).
+  When xtask.exe and dev-mail.exe are both newer than every file under core/
   and not being written (#2020), the keeper runs `xtask dev-mail --no-build ...` directly instead, outside the heavy slot, so it can never compile (#2035) (the
   record says mode direct; stop and status handle it); otherwise -Priority puts the build ahead of queued
   dev jobs in the slot. Test overrides: EMU_CORE_DIR, EMU_TARGET_DIR, EMU_XTASK_RUN.
@@ -144,11 +153,11 @@ function Exit-Refused([string] $Why) {
 # The test overrides count only with EMU_TEST=1, and say so (#1950): otherwise a seat could point the
 # script at another adb, config or device.
 $testMode = $env:EMU_TEST -eq '1'
-$overrideNames = @('EMU_ADB', 'EMU_AAPT2', 'EMU_HEAVY', 'EMU_CONFIG', 'EMU_STATE_DIR', 'EMU_PORT', 'EMU_WAIT_SECONDS', 'EMU_KEEPER_DELAY_MS', 'EMU_SSH', 'EMU_SSH_CONFIG', 'EMU_FREE_MB', 'EMU_CORE_DIR', 'EMU_TARGET_DIR', 'EMU_XTASK_RUN', 'EMU_POLL_MS', 'EMU_STOP_WAIT_SECONDS')
+$overrideNames = @('EMU_ADB', 'EMU_AAPT2', 'EMU_HEAVY', 'EMU_CONFIG', 'EMU_STATE_DIR', 'EMU_PORT', 'EMU_WAIT_SECONDS', 'EMU_KEEPER_DELAY_MS', 'EMU_SSH', 'EMU_SSH_CONFIG', 'EMU_FREE_MB', 'EMU_CORE_DIR', 'EMU_TARGET_DIR', 'EMU_XTASK_RUN', 'EMU_POLL_MS', 'EMU_STOP_WAIT_SECONDS', 'EMU_TRUSTED_SRC')
 # A path override counts only under the temp folder, where the tests put their fakes (#1962): one variable can no
 # longer point the script at any program. Resolved with GetFullPath and compared case-insensitively with a
 # trailing separator, so C:\Temp2 isn't under C:\Temp.
-$pathOverrideNames = @('EMU_ADB', 'EMU_AAPT2', 'EMU_HEAVY', 'EMU_CONFIG', 'EMU_STATE_DIR', 'EMU_SSH', 'EMU_SSH_CONFIG', 'EMU_CORE_DIR', 'EMU_TARGET_DIR', 'EMU_XTASK_RUN')
+$pathOverrideNames = @('EMU_ADB', 'EMU_AAPT2', 'EMU_HEAVY', 'EMU_CONFIG', 'EMU_STATE_DIR', 'EMU_SSH', 'EMU_SSH_CONFIG', 'EMU_CORE_DIR', 'EMU_TARGET_DIR', 'EMU_XTASK_RUN', 'EMU_TRUSTED_SRC')
 # The root is the profile's own Temp folder, not GetTempPath(): TMP and TEMP sit in the same environment as EMU_ADB,
 # so a caller could move the root to C:\ along with the override (#2072). No part of an override below the root may
 # be a link (junction or symlink): GetFullPath doesn't resolve them, so one pointing elsewhere would pass.
@@ -252,10 +261,11 @@ $pollMs = 5000
 if ($waitOverride) { $vmWait = $startWait; $deviceWait = $startWait; $pollMs = 200 }
 
 $repoRoot = Split-Path (Split-Path $PSScriptRoot -Parent) -Parent
+$fromTrustedCopy = Test-Path -LiteralPath (Join-Path $PSScriptRoot '.trusted-copy') -PathType Leaf
 # Run from the trusted copy of scripts/fleet (#2594, start-fleet.ps1): its folder is no checkout, so the repository is
 # the caller's, found from the working directory. The helpers (heavy.ps1, emu-guard.ps1, qa-emulators.json) stay the
-# trusted copy's; core/ and the dev-mail binaries come from the caller's checkout, as before.
-if (Test-Path -LiteralPath (Join-Path $PSScriptRoot '.trusted-copy') -PathType Leaf) {
+# trusted copy's; dev-mail's source is the trusted source tree beside it (#2618), never the caller's checkout.
+if ($fromTrustedCopy) {
     $old = $ErrorActionPreference
     $ErrorActionPreference = 'Continue'
     $top = "$(& git rev-parse --show-toplevel 2>$null)".Trim()
@@ -264,11 +274,18 @@ if (Test-Path -LiteralPath (Join-Path $PSScriptRoot '.trusted-copy') -PathType L
     if (-not $topOk -or -not $top) { Exit-Refused "run emu.ps1 from inside a mailcrane checkout (its trusted copy finds the repository from the working directory)." }
     $repoRoot = $top -replace '/', '\'
 }
-# The dev-mail binaries (#2020): cargo's workspace is core/, and its target folder is CARGO_TARGET_DIR or core/target.
+# The trusted source tree (#2618, trusted-src.ps1): beside the trusted copy this script was run from, else beside the
+# trusted folder start-fleet uses (MAILCRANE_TRUSTED_DIR or %LOCALAPPDATA%\mailcrane\fleet-trusted).
+. (Join-Path $PSScriptRoot 'trusted-src.ps1')
+$srcRoot = Get-Override 'EMU_TRUSTED_SRC'
+if (-not $srcRoot) { $srcRoot = if ($fromTrustedCopy) { Get-TrustedSourceRoot (Split-Path (Split-Path $PSScriptRoot -Parent) -Parent) } else { Get-TrustedSourceRoot } }
+$srcTree = Join-Path $srcRoot 'tree'
+# The dev-mail binaries (#2020): cargo's workspace is the tree's core/, and its target folder the trusted one, never
+# the seat's CARGO_TARGET_DIR (a branch's build writes there).
 $coreDir = Get-Override 'EMU_CORE_DIR'
-if (-not $coreDir) { $coreDir = Join-Path $repoRoot 'core' }
+if (-not $coreDir) { $coreDir = Join-Path $srcTree 'core' }
 $targetDir = Get-Override 'EMU_TARGET_DIR'
-if (-not $targetDir) { $targetDir = if ($env:CARGO_TARGET_DIR) { $env:CARGO_TARGET_DIR } else { Join-Path $coreDir 'target' } }
+if (-not $targetDir) { $targetDir = Join-Path $srcRoot 'target' }
 $stateDir = Get-Override 'EMU_STATE_DIR'
 if (-not $stateDir) {
     # The main checkout's .worktrees, also from a seat's worktree inside it (as disk-watch finds it).
@@ -573,6 +590,52 @@ function Write-LogTail {
     }
 }
 
+# What dev-mail start builds from (#2618): the trusted source tree, stamped with a commit that is origin/main or behind
+# it (both are merged code; a tree stays usable between a merge and the next restart), its files exactly that
+# commit's. The caller's checkout gives only the repository git answers for; nothing is read from it. Anything
+# else refuses, with no fallback. Returns the commit, origin/main, the repository and its git directory.
+function Assert-TrustedSource {
+    $how = 'start-fleet.ps1 makes it from origin/main at each start and restart (restart this seat), and dev-mail never builds from the checkout instead. Nothing was started.'
+    if (-not (Test-Path -LiteralPath $srcTree -PathType Container)) { Exit-Refused "dev-mail builds only from the trusted source tree, and there is none at $srcTree; $how" }
+    $sha = Get-TrustedSourceStamp $srcTree
+    if (-not $sha) { Exit-Refused "the trusted source tree $srcTree has no stamp ($TrustedSourceStamp naming its commit), so what it holds is unknown; $how" }
+    $old = $ErrorActionPreference
+    $ErrorActionPreference = 'Continue'
+    # git by its full path from PATH, never one in the checkout (#2618 review, Get-TrustedGitExe).
+    $git = $null
+    try { $git = Get-TrustedGitExe (Get-Location).ProviderPath } catch { Exit-Refused "$($_.Exception.Message). Nothing was started." }
+    try {
+        $top = "$(& $git rev-parse --show-toplevel 2>$null)".Trim()
+        $topOk = $LASTEXITCODE -eq 0 -and $top
+        if ($topOk) {
+            $repo = $top -replace '/', '\'
+            $gitBad = $null
+            try { $git = Get-TrustedGitExe $repo } catch { $gitBad = $_.Exception.Message }
+            if ($gitBad) { Exit-Refused "$gitBad. Nothing was started." }
+            $main = "$(& $git -C $repo rev-parse --verify --quiet 'origin/main^{commit}' 2>$null)".Trim()
+            $mainOk = $LASTEXITCODE -eq 0 -and $main
+            $gitDir = "$(& $git -C $repo rev-parse --path-format=absolute --git-common-dir 2>$null)".Trim()
+            if ($LASTEXITCODE -ne 0) { $gitDir = '' }
+            $onMain = 1
+            if ($mainOk) {
+                if ($sha -ceq $main) { $onMain = 0 }
+                else { $null = & $git -C $repo merge-base --is-ancestor $sha $main 2>$null; $onMain = $LASTEXITCODE }
+            }
+        }
+    } finally { $ErrorActionPreference = $old }
+    if (-not $topOk) { Exit-Refused "run emu.ps1 from inside a mailcrane checkout: the trusted source tree is checked against its origin/main. Nothing was started." }
+    if (-not $mainOk) { Exit-Refused "this checkout ($repo) has no origin/main to check the trusted source tree against (git fetch origin). Nothing was started." }
+    if ($onMain -ne 0) { Exit-Refused "the trusted source tree $srcTree is stamped $sha, which isn't origin/main ($main) or behind it; $how" }
+    $bad = $null
+    try { $bad = Test-TrustedSourceTree $repo $srcTree $sha } catch { $bad = $_.Exception.Message }
+    if ($bad) { Exit-Refused "the trusted source tree $srcTree doesn't match its commit $($sha.Substring(0, 9)): $bad; $how" }
+    # xtask keeps the dev CA in the git directory every checkout shares; without it, it would write one into the tree.
+    if (-not $gitDir -or -not [IO.Path]::IsPathRooted($gitDir) -or -not (Test-Path -LiteralPath $gitDir -PathType Container)) {
+        Exit-Refused "can't find this checkout's git directory (git rev-parse --path-format=absolute --git-common-dir gave '$gitDir'; git 2.31 or later is needed), where dev-mail keeps the CA every checkout shares. Nothing was started."
+    }
+    return [pscustomobject]@{ Sha = $sha; Main = $main; Repo = $repo; GitDir = $gitDir }
+}
+
 function Start-DevMail {
     $entry = Resolve-Emulator
     $script:onRefuse = { Disconnect-Ours }
@@ -603,20 +666,23 @@ function Start-DevMail {
         $null = Wait-PortClosed 10
     }
     if (Test-PortOpen) { Exit-Refused "port $port is in use (another seat's dev-mail?). Nothing was started." }
+    $src = Assert-TrustedSource
+    $behind = if ($src.Sha -cne $src.Main) { " (origin/main has moved on to $($src.Main.Substring(0, 9)): the tree follows at the next start-fleet start or restart)" } else { '' }
+    Write-Output "emu: dev-mail builds from the trusted source tree $srcTree at origin/main $($src.Sha)$behind, not from this checkout."
     $token = [guid]::NewGuid().ToString('N')
     $seat = if ($env:DEV_SYNC_SEAT) { $env:DEV_SYNC_SEAT } else { Split-Path -Leaf (Get-Location) }
-    Write-State ([pscustomobject]@{ tokenHash = (Get-TokenHash $token); seat = $seat; serial = $serial; connectedByUs = $script:connectedByUs; created = [DateTime]::UtcNow.Ticks })
+    Write-State ([pscustomobject]@{ tokenHash = (Get-TokenHash $token); seat = $seat; serial = $serial; connectedByUs = $script:connectedByUs; created = [DateTime]::UtcNow.Ticks; sourceSha = $src.Sha; gitDir = $src.GitDir })
     $keeperArgs = @('-NoProfile', '-WindowStyle', 'Hidden', '-File', "`"$PSCommandPath`"", 'keep-dev-mail')
     if ($NewMailEvery) { $keeperArgs += @('-NewMailEvery', "$NewMailEvery") }
     $psExe = (Get-Process -Id $PID).Path
     $env:EMU_DEV_MAIL_TOKEN = $token
-    try { $keeper = Start-Process -FilePath $psExe -ArgumentList $keeperArgs -WindowStyle Hidden -WorkingDirectory $repoRoot -PassThru }
+    try { $keeper = Start-Process -FilePath $psExe -ArgumentList $keeperArgs -WindowStyle Hidden -WorkingDirectory $src.Repo -PassThru }
     finally { Remove-Item Env:\EMU_DEV_MAIL_TOKEN -ErrorAction SilentlyContinue }
     # Read the handle now, so ExitCode is still there once it has exited.
     $null = $keeper.Handle
     # The keeper is up: the link stays for adb reverse, and stop drops it (its record says whether it's ours).
     $script:onRefuse = $null
-    Write-Output "emu: dev-mail starting (keeper pid $($keeper.Id)); a cold build can take minutes. Log: $logPath"
+    Write-Output "emu: dev-mail starting (keeper pid $($keeper.Id)); a first build in the trusted tree is a cold one and can take many minutes (up to $startWait s are waited for). Log: $logPath"
     $waited = Wait-Port $startWait $keeper
     if ($waited -eq 'open') {
         Write-Output "emu: dev-mail is up for $serial. Ports: $Ports."
@@ -726,6 +792,7 @@ function Get-DevMailStatus {
     Write-Output "emu: keeper: $keeperLine"
     Write-Output "emu: $(if ($st -and $st.mode -eq 'direct') { 'run' } else { 'heavy.ps1 -Status' }): $(if ($server.Count -gt 0) { $server[0].Trim() } else { "no dev-mail server of this keeper's listed" })"
     Write-Output "emu: port ${port}: $(if ($open) { 'listening' } else { 'closed' })"
+    if ($st -and $st.sourceSha) { Write-Output "emu: built from: the trusted source tree $srcTree at origin/main $($st.sourceSha)" }
     if ($alive -and $server.Count -gt 0 -and $open) { exit 0 }
     exit 1
 }
@@ -744,7 +811,7 @@ function Invoke-Keeper {
         Exit-Refused 'keep-dev-mail runs only when `emu.ps1 dev-mail start` starts it. Use that.'
     }
     $mine = Get-StartTicks $PID
-    Write-State ([pscustomobject]@{ pid = $PID; start = $mine; seat = $st.seat; serial = $st.serial; connectedByUs = $st.connectedByUs; since = [DateTime]::UtcNow.Ticks })
+    Write-State ([pscustomobject]@{ pid = $PID; start = $mine; seat = $st.seat; serial = $st.serial; connectedByUs = $st.connectedByUs; since = [DateTime]::UtcNow.Ticks; sourceSha = $st.sourceSha; gitDir = $st.gitDir })
     $devArgs = @('dev-mail')
     if ($NewMailEvery) { $devArgs += @('--new-mail-every', "$NewMailEvery") }
     # Only the checked device is set up (#1962): xtask's emulator step would otherwise restart every emulator adb lists.
@@ -757,6 +824,7 @@ function Invoke-Keeper {
     try {
         # A built, current dev-mail runs at once, outside the heavy slot (#2020); anything else is built in it.
         $why = ''
+        $script:treeChanged = $false
         $xtaskExe = Get-FreshXtask ([ref]$why)
         $ran = $false
         if ($xtaskExe) {
@@ -765,7 +833,9 @@ function Invoke-Keeper {
             $started = [DateTime]::UtcNow
             $script:directFallback = $null
             $code = Invoke-KeeperRun $w $mine $st $true $xtaskExe $directArgs
-            if ($script:directFallback) {
+            if ($script:treeChanged) {
+                # Logged by Invoke-KeeperRun; nothing is built from a changed tree.
+            } elseif ($script:directFallback) {
                 # Cargo started compiling (a change the freshness check can't see), or there was no job object: the
                 # build belongs in the slot, with its memory gate.
                 $w.WriteLine("emu: $([DateTime]::UtcNow.ToString('u')) the direct run was stopped ($($script:directFallback)); building through heavy.ps1")
@@ -776,7 +846,7 @@ function Invoke-Keeper {
         } else {
             $w.WriteLine("emu: $([DateTime]::UtcNow.ToString('u')) keeper pid ${PID}: $why; building through heavy.ps1")
         }
-        if (-not $ran) {
+        if (-not $ran -and -not $script:treeChanged) {
             # -Priority: QA's request goes ahead of queued dev jobs, never ahead of the one running (#2020).
             $code = Invoke-KeeperRun $w $mine $st $false $heavyScript (@('-Priority', 'cargo', 'xtask') + $devArgs)
         }
@@ -800,6 +870,19 @@ function Invoke-KeeperRun($W, $Mine, $St, [bool] $Direct, [string] $File, [strin
         $job = New-KillOnCloseJob
         if ($job -eq [IntPtr]::Zero) { $script:directFallback = 'no job object'; return 1 }
     }
+    # The tree is checked again just before each run (#2618 review): start checked it, but the build comes later.
+    $bad = $null
+    try {
+        if ((Get-TrustedSourceStamp $srcTree) -cne "$($St.sourceSha)") { $bad = "its stamp is no longer $($St.sourceSha)" }
+        elseif (-not $St.gitDir) { $bad = 'no git directory is recorded' }
+        else { $bad = Test-TrustedSourceTree "$($St.gitDir)" $srcTree "$($St.sourceSha)" }
+    } catch { $bad = $_.Exception.Message }
+    if ($bad) {
+        $W.WriteLine("emu: $([DateTime]::UtcNow.ToString('u')) keeper pid ${PID}: the trusted source tree $srcTree changed since dev-mail start checked it ($bad), so nothing was built or run; run 'emu.ps1 dev-mail start' again")
+        $script:directFallback = $null
+        $script:treeChanged = $true
+        return 1
+    }
     $psi = New-Object Diagnostics.ProcessStartInfo
     if ($Direct) {
         $psi.FileName = $File
@@ -808,7 +891,14 @@ function Invoke-KeeperRun($W, $Mine, $St, [bool] $Direct, [string] $File, [strin
         $psi.FileName = $psExeForHeavy
         $psi.Arguments = (@('-NoProfile', '-File', "`"$File`"") + $RunArgs) -join ' '
     }
-    $psi.WorkingDirectory = $repoRoot
+    # In the trusted tree, with its own target (#2618): cargo reads that tree's .cargo and toolchain, not the seat's
+    # checkout's. GIT_DIR is the caller's git directory, so xtask finds the CA folder every checkout shares.
+    $psi.WorkingDirectory = $srcTree
+    $psi.EnvironmentVariables['CARGO_TARGET_DIR'] = $targetDir
+    if ($St.gitDir) { $psi.EnvironmentVariables['GIT_DIR'] = "$($St.gitDir)" }
+    # Not through the compiler cache every seat's builds write to (#2618 review): a branch's build could put an entry
+    # there that this build would take as its own. heavy.ps1 drops an sccache wrapper for the run.
+    $psi.EnvironmentVariables['MAILCRANE_HEAVY_NO_SCCACHE'] = '1'
     $psi.UseShellExecute = $false
     $psi.CreateNoWindow = $true
     $psi.RedirectStandardOutput = $true
@@ -824,7 +914,7 @@ function Invoke-KeeperRun($W, $Mine, $St, [bool] $Direct, [string] $File, [strin
             return 1
         }
         # Its pid and start time, so stop can find this run and status its server line.
-        $rec = [ordered]@{ pid = $PID; start = $Mine; seat = $St.seat; serial = $St.serial; connectedByUs = $St.connectedByUs; since = [DateTime]::UtcNow.Ticks }
+        $rec = [ordered]@{ pid = $PID; start = $Mine; seat = $St.seat; serial = $St.serial; connectedByUs = $St.connectedByUs; since = [DateTime]::UtcNow.Ticks; sourceSha = $St.sourceSha; gitDir = $St.gitDir }
         if ($Direct) { $rec.mode = 'direct'; $rec.runPid = $p.Id; $rec.runStart = (Get-StartTicks $p.Id) }
         else { $rec.heavyPid = $p.Id; $rec.heavyStart = (Get-StartTicks $p.Id) }
         Write-State ([pscustomobject]$rec)

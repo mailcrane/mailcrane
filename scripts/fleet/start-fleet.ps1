@@ -564,11 +564,8 @@ function Get-RepoTopLevel {
 # %LOCALAPPDATA%\mailcrane\fleet-trusted; the scripts are in <folder>\scripts\fleet, so a script's own
 # "..\.." still means a repository-shaped root. A branch can't write there; a merged PR reaches it at the next
 # start or restart. A seat that wants a branch's own copy of a script runs it through the normal prompt.
-function Get-TrustedFleetRoot {
-    if ($env:MAILCRANE_TRUSTED_DIR) { return $env:MAILCRANE_TRUSTED_DIR }
-    $base = if ($env:LOCALAPPDATA) { $env:LOCALAPPDATA } else { Join-Path $env:USERPROFILE 'AppData\Local' }
-    return (Join-Path $base 'mailcrane\fleet-trusted')
-}
+# Get-TrustedFleetRoot, Assert-TrustedFolder and the trusted source tree dev-mail builds from (#2618).
+. (Join-Path $PSScriptRoot 'trusted-src.ps1')
 
 # The folder the allow lines name: the copy's scripts\fleet, forward slashes.
 function Get-TrustedFleetScripts([string] $TrustedRoot = (Get-TrustedFleetRoot)) {
@@ -587,14 +584,7 @@ function Get-UsableTrustedScripts {
 # marks the files read-only. Throws with a message; the caller decides whether that stops the fleet.
 function Update-TrustedFleet([string] $Repo, [string] $TrustedRoot, [string] $Ref = 'origin/main') {
     $full = [IO.Path]::GetFullPath($TrustedRoot).TrimEnd('\')
-    $repoFull = [IO.Path]::GetFullPath($Repo).TrimEnd('\')
-    if ($full -ieq $repoFull -or $full.StartsWith($repoFull + '\', [StringComparison]::OrdinalIgnoreCase)) {
-        throw "the trusted copy folder $full is inside the checkout $repoFull; set MAILCRANE_TRUSTED_DIR to a folder outside it"
-    }
-    for ($p = $full; $p; $p = Split-Path $p -Parent) {
-        $item = Get-Item -LiteralPath $p -Force -ErrorAction SilentlyContinue
-        if ($item -and ($item.Attributes -band [IO.FileAttributes]::ReparsePoint)) { throw "the trusted copy folder $full is, or is inside, a link ($p)" }
-    }
+    Assert-TrustedFolder $full $Repo 'trusted copy'
     $sha = "$(& git -C $Repo rev-parse --verify --quiet "$Ref^{commit}" 2>$null)".Trim()
     if ($LASTEXITCODE -ne 0 -or -not $sha) { throw "no $Ref to copy from" }
     $stage = "$full.new-$PID"
@@ -1175,6 +1165,15 @@ try {
     $copyMsg = "can't refresh the trusted copy of scripts/fleet ($($_.Exception.Message))"
     if ($Restart -and (Test-Path -LiteralPath (Join-Path $trustedRoot 'scripts\fleet\.trusted-copy')) -and (Test-TrustedCopyComplete $trustedRoot -Restart)) { Write-Warning "$copyMsg; the seat restarts with the copy already there (commit $((Get-Content -Raw -LiteralPath (Join-Path $trustedRoot 'scripts\fleet\.trusted-copy')).Trim()))" }
     else { Stop-Fleet "$copyMsg." }
+}
+# The source tree dev-mail builds from (#2618), beside it. Only `emu.ps1 dev-mail start` needs it, and that refuses
+# a tree that is missing or doesn't match its commit, so a failure here is a warning, never a stop.
+$trustedSrc = Get-TrustedSourceRoot $trustedRoot
+try {
+    $srcSha = Update-TrustedSource $root $trustedSrc 'origin/main'
+    Write-Host "Trusted source tree for dev-mail at $trustedSrc\tree: origin/main $($srcSha.Substring(0, 9))."
+} catch {
+    Write-Warning "start-fleet: can't refresh the trusted source tree for dev-mail ($($_.Exception.Message)); dev-mail start uses the tree already there if it still matches its commit, and refuses otherwise"
 }
 
 function Initialize-Worktree([string] $Seat) {

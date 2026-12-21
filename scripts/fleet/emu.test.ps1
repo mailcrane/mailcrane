@@ -195,7 +195,7 @@ $env:FAKE_LOG = Join-Path $dir 'log-race.txt'
 # Each handle is read the moment its process starts: PowerShell 5.1 has no ExitCode for a process that
 # exited before its handle was opened, and the second start can finish while the first is still awaited.
 $racers = foreach ($n in 1, 2) {
-    $p = Start-Process -FilePath powershell -ArgumentList @('-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', "`"$script`"", 'dev-mail', 'start') -WindowStyle Hidden -PassThru -RedirectStandardOutput (Join-Path $dir "race-$n.txt")
+    $p = Start-Process -FilePath powershell -ArgumentList @('-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', "`"$script`"", 'dev-mail', 'start') -WindowStyle Hidden -WorkingDirectory $dir -PassThru -RedirectStandardOutput (Join-Path $dir "race-$n.txt")
     $null = $p.Handle
     $p
 }
@@ -209,7 +209,7 @@ CheckRun $r ($r.Code -eq 0 -and $r.Out -match 'dev-mail stopped') 'and one stop 
 # running" with dev-mail coming up after it. The keeper waits 3 s before it reads start's token record.
 [IO.File]::WriteAllText($heavyLog, '')
 $env:EMU_KEEPER_DELAY_MS = '3000'
-$starter = Start-Process -FilePath powershell -ArgumentList @('-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', "`"$script`"", 'dev-mail', 'start') -WindowStyle Hidden -PassThru -RedirectStandardOutput (Join-Path $dir 'start-during-stop.txt')
+$starter = Start-Process -FilePath powershell -ArgumentList @('-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', "`"$script`"", 'dev-mail', 'start') -WindowStyle Hidden -WorkingDirectory $dir -PassThru -RedirectStandardOutput (Join-Path $dir 'start-during-stop.txt')
 $null = $starter.Handle
 for ($i = 0; $i -lt 200 -and -not (Read-StateFile).tokenHash; $i++) { Start-Sleep -Milliseconds 50 }
 $tokenSeen = [bool](Read-StateFile).tokenHash
