@@ -37,7 +37,8 @@ struct Shared {
     fetch_items: Arc<Mutex<Vec<String>>>,
     /// The folder names SELECT and EXAMINE asked for, in order.
     selected: Arc<Mutex<Vec<String>>>,
-    /// The `DropAfterCommandOnce`, `MalformedReplyOnce`, `SelectExistsOnce`, `BeforeClosedOnce`,
+    /// The `DropAfterCommandOnce`, `MalformedReplyOnce`, `SelectExistsOnce`,
+    /// `SelectUidnextOnce`, `BeforeClosedOnce`,
     /// `FloodBeforeTaggedOnce`, `SearchWithoutAnswerOnce` and `EsearchUnreadableOnce` faults
     /// that have fired.
     fired: std::sync::Mutex<Vec<String>>,
@@ -1036,6 +1037,7 @@ async fn handle_imap_command(
                 state.view = Some(snapshot(mailbox, folder).await);
                 let reply = select_response(mailbox, quirks, folder, qresync, tag, &command).await;
                 let reply = select_exists_fault(shared, faults, reply);
+                let reply = select_uidnext_fault(shared, faults, reply);
                 if closing {
                     format!(
                         "{}* OK [CLOSED] Previous mailbox closed\r\n{reply}",
@@ -1511,6 +1513,30 @@ fn select_exists_fault(shared: &Shared, faults: &[Fault], reply: String) -> Stri
         Some(text) => format!("* {text} EXISTS\r\n{rest}"),
         None => rest.to_string(),
     }
+}
+
+/// Applies [`Fault::SelectUidnextOnce`] to a successful SELECT's `reply`.
+fn select_uidnext_fault(shared: &Shared, faults: &[Fault], reply: String) -> String {
+    let Some(Fault::SelectUidnextOnce(value)) = faults
+        .iter()
+        .find(|f| matches!(f, Fault::SelectUidnextOnce(_)))
+    else {
+        return reply;
+    };
+    const OPEN: &str = "* OK [UIDNEXT ";
+    let Some(at) = reply.find(OPEN).map(|at| at + OPEN.len()) else {
+        return reply;
+    };
+    let Some(len) = reply[at..].find(']') else {
+        return reply;
+    };
+    // A key no command text can match (the other once-faults record theirs).
+    let key = "\0select-uidnext".to_string();
+    match shared.fired.lock() {
+        Ok(mut fired) if !fired.contains(&key) => fired.push(key),
+        _ => return reply,
+    }
+    format!("{}{value}{}", &reply[..at], &reply[at + len..])
 }
 
 /// The lines of [`Fault::BeforeClosedOnce`] the first time a SELECT closes

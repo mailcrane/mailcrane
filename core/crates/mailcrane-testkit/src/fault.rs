@@ -79,6 +79,11 @@ pub enum Fault {
     /// the EXISTS line out. The mailbox itself is unchanged. Only once per
     /// server (#1496).
     SelectExistsOnce(Option<String>),
+    /// IMAP: the first SELECT or EXAMINE (on any connection) that succeeds
+    /// reports `* OK [UIDNEXT <n>]` in place of the real one, as a server
+    /// that lowers it once. The mailbox itself is unchanged. Only once per
+    /// server (#2516 review).
+    SelectUidnextOnce(u32),
     /// IMAP: the first successful SELECT or EXAMINE (on any connection) that
     /// closes the folder selected before, the same one or another, and so
     /// starts with `* OK [CLOSED]` (QRESYNC enabled, RFC 7162 §3.2.11),
