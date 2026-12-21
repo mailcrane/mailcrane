@@ -601,19 +601,25 @@ function Assert-TrustedSource {
     if (-not $sha) { Exit-Refused "the trusted source tree $srcTree has no stamp ($TrustedSourceStamp naming its commit), so what it holds is unknown; $how" }
     $old = $ErrorActionPreference
     $ErrorActionPreference = 'Continue'
+    # git by its full path from PATH, never one in the checkout (#2618 review, Get-TrustedGitExe).
+    $git = $null
+    try { $git = Get-TrustedGitExe (Get-Location).ProviderPath } catch { Exit-Refused "$($_.Exception.Message). Nothing was started." }
     try {
-        $top = "$(& git rev-parse --show-toplevel 2>$null)".Trim()
+        $top = "$(& $git rev-parse --show-toplevel 2>$null)".Trim()
         $topOk = $LASTEXITCODE -eq 0 -and $top
         if ($topOk) {
             $repo = $top -replace '/', '\'
-            $main = "$(& git -C $repo rev-parse --verify --quiet 'origin/main^{commit}' 2>$null)".Trim()
+            $gitBad = $null
+            try { $git = Get-TrustedGitExe $repo } catch { $gitBad = $_.Exception.Message }
+            if ($gitBad) { Exit-Refused "$gitBad. Nothing was started." }
+            $main = "$(& $git -C $repo rev-parse --verify --quiet 'origin/main^{commit}' 2>$null)".Trim()
             $mainOk = $LASTEXITCODE -eq 0 -and $main
-            $gitDir = "$(& git -C $repo rev-parse --path-format=absolute --git-common-dir 2>$null)".Trim()
+            $gitDir = "$(& $git -C $repo rev-parse --path-format=absolute --git-common-dir 2>$null)".Trim()
             if ($LASTEXITCODE -ne 0) { $gitDir = '' }
             $onMain = 1
             if ($mainOk) {
                 if ($sha -ceq $main) { $onMain = 0 }
-                else { $null = & git -C $repo merge-base --is-ancestor $sha $main 2>$null; $onMain = $LASTEXITCODE }
+                else { $null = & $git -C $repo merge-base --is-ancestor $sha $main 2>$null; $onMain = $LASTEXITCODE }
             }
         }
     } finally { $ErrorActionPreference = $old }

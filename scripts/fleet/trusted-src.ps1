@@ -39,11 +39,26 @@ function Assert-TrustedFolder([string] $Full, [string] $Repo, [string] $What) {
 
 # Runs git in $Repo and returns its output lines; throws with $Why when it fails. stderr is not redirected into the
 # output (PowerShell 5.1 would make it an error record, docs/fleet.md "Fleet script pitfalls").
+# The git to run, as a full path from PATH (#2618 review). Started by bare name, CreateProcess looks in the current
+# folder before PATH, and the current folder is the seat's checkout, where a branch can plant a git.exe. A PATH entry
+# inside the checkout (or a relative one, such as ".") is refused the same way.
+function Get-TrustedGitExe([string] $Repo) {
+    $cmd = Get-Command git -CommandType Application -ErrorAction SilentlyContinue | Select-Object -First 1
+    if (-not $cmd) { throw "git isn't on PATH" }
+    $exe = [IO.Path]::GetFullPath($cmd.Source)
+    $repoFull = [IO.Path]::GetFullPath($Repo).TrimEnd('\')
+    if ($exe.StartsWith($repoFull + '\', [StringComparison]::OrdinalIgnoreCase)) {
+        throw "the git on PATH, $exe, is inside the checkout $repoFull; take that folder off PATH"
+    }
+    return $exe
+}
+
 function Invoke-TrustedGit([string] $Repo, [string[]] $GitArgs, [string] $Why) {
+    $git = Get-TrustedGitExe $Repo
     $old = $ErrorActionPreference
     $ErrorActionPreference = 'Continue'
     try {
-        $out = & git -C $Repo @GitArgs 2>$null
+        $out = & $git -C $Repo @GitArgs 2>$null
         $code = $LASTEXITCODE
     } finally { $ErrorActionPreference = $old }
     if ($code -ne 0) { throw $Why }
@@ -60,7 +75,9 @@ function ConvertTo-TrustedArg([string] $A) {
 # console code page, which turns a non-ASCII path into '?' (#2618 review).
 function Start-TrustedGit([string] $Repo, [string[]] $GitArgs, [switch] $Stdin) {
     $psi = New-Object Diagnostics.ProcessStartInfo
-    $psi.FileName = 'git'
+    # A full path, started from git's own folder, never the checkout (#2618 review: Get-TrustedGitExe).
+    $psi.FileName = Get-TrustedGitExe $Repo
+    $psi.WorkingDirectory = Split-Path $psi.FileName -Parent
     $psi.Arguments = (@('-C', $Repo, '-c', 'core.quotePath=false') + $GitArgs | ForEach-Object { ConvertTo-TrustedArg $_ }) -join ' '
     $psi.UseShellExecute = $false
     $psi.RedirectStandardInput = [bool] $Stdin

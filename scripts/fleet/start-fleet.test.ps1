@@ -771,6 +771,36 @@ try { $null = Update-TrustedSource $Repo $Out 'origin/main'; "stamp=$(Get-Truste
 $bomOut = "$(& powershell -NoProfile -ExecutionPolicy Bypass -File $bomScript -Lib (Join-Path $PSScriptRoot 'trusted-src.ps1') -Repo $tsRepo -Out $bomRoot)"
 Check ($bomOut -ceq "stamp=$tsSha2") "a console with a UTF-8 BOM input encoding still makes the tree (got $bomOut)"
 Remove-TrustedSourceTree $bomRoot
+# #2618 review: a git.exe planted in the checkout never runs. Started by bare name, CreateProcess looks in the current
+# folder (the checkout) before PATH; here the plant is hostname.exe, whose output no git call can parse. And a PATH
+# entry inside the checkout is refused. Fails without the fix: "unexpected git ls-tree entry: <host name>".
+$plantRoot = Join-Path $tmp 'ts-plant'
+$plantScript = Join-Path $tmp 'ts-plant.ps1'
+$planted = Join-Path $tsRepo 'git.exe'
+Copy-Item -LiteralPath (Join-Path $env:SystemRoot 'System32\HOSTNAME.EXE') -Destination $planted
+Set-Content -LiteralPath $plantScript -Encoding ASCII -Value @'
+param([string] $Lib, [string] $Repo, [string] $Out, [switch] $OnPath)
+. $Lib
+# The process's own folder, which CreateProcess searches (Set-Location alone doesn't move it), as for a seat
+# whose powershell starts in its checkout.
+Set-Location -LiteralPath $Repo
+[Environment]::CurrentDirectory = $Repo
+# Claude Code's shells set it, which hides the current folder from CreateProcess; a seat's may not.
+Remove-Item Env:NoDefaultCurrentDirectoryInExePath -ErrorAction SilentlyContinue
+if ($OnPath) { $env:PATH = "$Repo;$env:PATH" }
+try { $null = Update-TrustedSource $Repo $Out 'origin/main'; "stamp=$(Get-TrustedSourceStamp (Join-Path $Out 'tree'))" } catch { "FAILED: $($_.Exception.Message)" }
+'@
+try {
+    $plantOut = "$(& powershell -NoProfile -ExecutionPolicy Bypass -File $plantScript -Lib (Join-Path $PSScriptRoot 'trusted-src.ps1') -Repo $tsRepo -Out $plantRoot)"
+    Check ($plantOut -ceq "stamp=$tsSha2") "a git.exe in the checkout, the current folder, is never run (got $plantOut)"
+    Remove-TrustedSourceTree $plantRoot
+    $plantOut = "$(& powershell -NoProfile -ExecutionPolicy Bypass -File $plantScript -Lib (Join-Path $PSScriptRoot 'trusted-src.ps1') -Repo $tsRepo -Out $plantRoot -OnPath)"
+    Check ($plantOut -like 'FAILED: *inside the checkout*') "a git on PATH inside the checkout is refused (got $plantOut)"
+    Check (-not (Test-Path -LiteralPath (Join-Path $plantRoot 'tree'))) 'a refused git makes no tree'
+} finally {
+    Remove-Item -LiteralPath $planted -Force -ErrorAction SilentlyContinue
+    if (Test-Path -LiteralPath $plantRoot) { Remove-TrustedSourceTree $plantRoot }
+}
 # The folder is never in the checkout, nor through a link.
 $threw = $false
 try { $null = Update-TrustedSource $tsRepo (Join-Path $tsRepo 'inside-src') 'origin/main' } catch { $threw = $_.Exception.Message -match 'inside the checkout' }
