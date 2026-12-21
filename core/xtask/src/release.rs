@@ -622,4 +622,74 @@ mod tests {
         let text = std::fs::read_to_string(path).unwrap();
         assert!(read_gradle(&text).is_ok());
     }
+
+    /// build.gradle.kts's mailcraneNightlyCryptoUi gate (#2644): turns the crypto
+    /// screens on only for a nightly's versionName. Pinned here, with a matcher
+    /// for the same pattern (xtask has no regex crate), so every name
+    /// `nightly-version` can write passes it, and a tag's never does.
+    const NIGHTLY_GATE: &str =
+        r#"Regex("""\d+\.\d+\.\d+(-(alpha|beta|rc)\.\d+)?-nightly\.\d{8}""")"#;
+
+    fn digits(s: &str) -> bool {
+        !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit())
+    }
+
+    /// `\d+\.\d+\.\d+(-(alpha|beta|rc)\.\d+)?-nightly\.\d{8}`, whole string.
+    fn gate_matches(name: &str) -> bool {
+        let Some((head, date)) = name.rsplit_once("-nightly.") else {
+            return false;
+        };
+        if date.len() != 8 || !digits(date) {
+            return false;
+        }
+        let (core, pre) = match head.split_once('-') {
+            Some((core, pre)) => (core, Some(pre)),
+            None => (head, None),
+        };
+        let core_ok = core.split('.').count() == 3 && core.split('.').all(digits);
+        let pre_ok = pre.is_none_or(|pre| {
+            pre.split_once('.')
+                .is_some_and(|(stage, n)| matches!(stage, "alpha" | "beta" | "rc") && digits(n))
+        });
+        core_ok && pre_ok
+    }
+
+    #[test]
+    fn gate_matches_every_nightly_name() {
+        let path = concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../android/app/build.gradle.kts"
+        );
+        let text = std::fs::read_to_string(path).unwrap();
+        assert!(
+            text.contains(NIGHTLY_GATE),
+            "build.gradle.kts's nightly gate changed: update NIGHTLY_GATE and gate_matches with it"
+        );
+        let lasts = [
+            None,
+            Some("v1.0.0-alpha.1"),
+            Some("v1.0.0-alpha.39"),
+            Some("v1.0.0-beta.29"),
+            Some("v1.0.0-rc.27"),
+            Some("v1.0.0-rc.28"),
+            Some("v1.0.0"),
+            Some("v1.99.99"),
+        ];
+        for last in lasts {
+            let (name, _) = nightly_version(last, "20261221").expect("version");
+            assert!(gate_matches(&name), "{last:?}: {name}");
+        }
+        for not in [
+            "0.0.0",
+            "1.0.0",
+            "1.0.0-alpha.3",
+            "1.0.0-alpha.1-nightly.x",
+            "1.0.0-alpha.1-nightly.2026122",
+            "1.0.0-gamma.1-nightly.20261221",
+            "1.0-nightly.20261221",
+            "1.0.0-alpha.1-nightly.20261221 ",
+        ] {
+            assert!(!gate_matches(not), "{not}");
+        }
+    }
 }

@@ -212,13 +212,16 @@ android {
 }
 
 // mailcraneNightlyCryptoUi only with a nightly's whole versionName,
-// <major>.<minor>.<patch>-<alpha|beta|rc>.<n>-nightly.<YYYYMMDD> (#2644): written into
+// <major>.<minor>.<patch>[-<alpha|beta|rc>.<n>]-nightly.<YYYYMMDD> (#2644; after rc.28 the
+// next release is a plain <major>.<minor>.<patch>). The pattern is pinned in xtask's
+// release tests (gate_matches_every_nightly_name), which check every name
+// `nightly-version` can write against it, so the two stay in step. Written into
 // the working copy by `cargo xtask nightly-version --apply`, which only release.yml's
 // nightly path runs in CI. A tagged release ("1.0.0-alpha.3", which release-check
 // requires to equal the tag) or a plain local build ("0.0.0") with the property on
 // fails here, before any build. A local copy left with a nightly's versionName still
 // passes, but its APK then names itself a nightly, as it is.
-val nightlyVersionName = Regex("""\d+\.\d+\.\d+-(alpha|beta|rc)\.\d+-nightly\.\d{8}""")
+val nightlyVersionName = Regex("""\d+\.\d+\.\d+(-(alpha|beta|rc)\.\d+)?-nightly\.\d{8}""")
 if (nightlyCryptoUi && android.defaultConfig.versionName?.let(nightlyVersionName::matches) != true) {
     throw GradleException(
         "mailcraneNightlyCryptoUi=true is for the nightly test build only (#2644): this build's " +
