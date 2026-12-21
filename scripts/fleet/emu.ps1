@@ -457,6 +457,8 @@ function Test-PortOpen([int] $Port = $script:port) {
 # server still held the port. A connect that hasn't finished in $TimeoutMs, or fails another way, is 'unknown'.
 # The SYN isn't retried (SIO_TCP_INITIAL_RTO, TCP_INITIAL_RTO_NO_SYN_RETRANSMISSIONS): Windows otherwise answers
 # a refused loopback connect only after about 2 s of retries. Where the option is refused, the retries stay.
+# Windows also refuses a connect to a live server whose accept backlog is full (#2650 self-review), so a refused
+# connect is 'closed' only when no socket listens on the port either (Test-PortListener); one that does is 'open'.
 function Get-PortState([int] $Port = $script:port, [int] $TimeoutMs = 5000) {
     $c = New-Object Net.Sockets.TcpClient
     try {
@@ -468,9 +470,25 @@ function Get-PortState([int] $Port = $script:port, [int] $TimeoutMs = 5000) {
     } catch {
         $e = $_.Exception
         while ($e -and -not ($e -is [Net.Sockets.SocketException])) { $e = $e.InnerException }
-        if ($e -and $e.SocketErrorCode -eq [Net.Sockets.SocketError]::ConnectionRefused) { return 'closed' }
-        return 'unknown'
+        if (-not ($e -and $e.SocketErrorCode -eq [Net.Sockets.SocketError]::ConnectionRefused)) { return 'unknown' }
     } finally { $c.Close() }
+    switch (Test-PortListener $Port) {
+        'yes' { return 'open' }
+        'no' { return 'closed' }
+        default { return 'unknown' }
+    }
+}
+
+# Whether a socket listens on $Port on any address: 'yes', 'no', or 'unknown' when the system can't be asked. With
+# no Get-NetTCPConnection at all (NetTCPIP missing), the refused connect is taken at its word: 'no'.
+function Test-PortListener([int] $Port) {
+    if (-not (Get-Command Get-NetTCPConnection -ErrorAction SilentlyContinue)) { return 'no' }
+    $err = $null
+    $ls = @(Get-NetTCPConnection -State Listen -LocalPort $Port -ErrorAction SilentlyContinue -ErrorVariable err)
+    if ($ls.Count -gt 0) { return 'yes' }
+    # No listener is an ObjectNotFound error; any other error means the answer is not known.
+    if (@($err | Where-Object { $_.CategoryInfo.Category -ne 'ObjectNotFound' }).Count -gt 0) { return 'unknown' }
+    return 'no'
 }
 
 # Read and replaced with retries: the keeper, start, stop and status (which takes no lock) all touch it.

@@ -182,9 +182,15 @@ $testPort = 0
 $rng = New-Object Random
 for ($i = 0; $i -lt 50 -and $testPort -eq 0; $i++) {
     $try = $rng.Next(20000, $(if ($dynStart -gt 21000) { [Math]::Min(40000, $dynStart) } else { 40000 }))
-    $probe = New-Object Net.Sockets.TcpListener([Net.IPAddress]::Loopback, $try)
-    $probe.ExclusiveAddressUse = $true
-    try { $probe.Start(); $testPort = $try } catch { } finally { $probe.Stop() }
+    # On every IPv4 and IPv6 address, exclusively (#2650 self-review): a loopback-only probe would bind beside a
+    # service that listens on 0.0.0.0 or [::] with that port.
+    $free = $true
+    foreach ($a in [Net.IPAddress]::Any, [Net.IPAddress]::IPv6Any) {
+        $probe = New-Object Net.Sockets.TcpListener($a, $try)
+        $probe.ExclusiveAddressUse = $true
+        try { $probe.Start() } catch { $free = $false } finally { $probe.Stop() }
+    }
+    if ($free) { $testPort = $try }
 }
 if ($testPort -eq 0) { throw 'no free test port between 20000 and 40000 after 50 tries' }
 function Test-TestPort {
