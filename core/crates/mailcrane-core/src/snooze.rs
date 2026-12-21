@@ -302,18 +302,31 @@ fn shown_sender(sender: String) -> String {
 /// message's row. With no row left, or if reading it fails, the kept sender
 /// stays: a failed read mustn't fail the wake, which has already counted a
 /// delivery for every notice (#1466 review).
+///
+/// A kept name that shows nothing ([`mailcrane_mime::line_shows_nothing`]:
+/// `"\u{200b}"`, the Braille blank, a control, or visible text past 998
+/// chars of padding) gives way to the address too,
+/// or to `""` when there is no row to read it from, so the app names the
+/// message by its subject alone rather than by a blank sender (#2625
+/// review): SQL TRIM, which keeps the address for a blank name, removes
+/// spaces only.
 fn notice_sender(store: &Store, kept: String, message: Option<MessageId>) -> String {
+    let blank = mailcrane_mime::line_shows_nothing(&kept);
+    let kept_or_nothing = |kept: String| if blank { String::new() } else { kept };
     let header = match message.map(|id| store.get_message_header(id)) {
         Some(Ok(Some(header))) => header,
         Some(Err(e)) => {
             tracing::warn!(error = %e, "snooze notice: reading the message failed");
-            return kept;
+            return kept_or_nothing(kept);
         }
-        Some(Ok(None)) | None => return kept,
+        Some(Ok(None)) | None => return kept_or_nothing(kept),
     };
     let Some(addr) = header.details.from_addr.as_deref() else {
-        return kept;
+        return kept_or_nothing(kept);
     };
+    if blank {
+        return addr.to_owned();
+    }
     // As the apps' rows check it (`mailcrane-ffi`'s `sender.rs`, #2584):
     // the kept text as stored and with bidi controls removed, against the
     // whole address with each hidden character a U+FFFD, so a mark or a

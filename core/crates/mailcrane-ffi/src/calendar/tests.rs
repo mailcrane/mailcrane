@@ -222,6 +222,31 @@ MIME-Version: 1.0\r\nContent-Type: text/calendar; method=REQUEST; charset=utf-8\
     }
 }
 
+/// #2625: an organizer name that shows nothing (only invisible characters)
+/// is no name, so the card shows the address alone, as for no name; a
+/// visible name keeps its joiner.
+#[test]
+fn an_organizer_name_that_shows_nothing_is_no_name() {
+    let (_dir, path, folder) = setup("alice@example.org");
+    let ics = String::from_utf8(fixture("calendar", "hostile-bidi.ics")).expect("utf-8");
+    for (uid, cn, want) in [
+        (1, "\u{200b}", ""),
+        (2, " \u{200c}\u{200d}\u{2060} ", ""),
+        (3, "می\u{200c}خواهم", "می\u{200c}خواهم"),
+    ] {
+        let ics = ics.replace("Mallory\u{202e}", cn);
+        let mut raw = b"From: mallory@example.com\r\nTo: alice@example.org\r\n\
+Subject: Invitation\r\nMIME-Version: 1.0\r\n\
+Content-Type: text/calendar; method=REQUEST; charset=utf-8\r\n\r\n"
+            .to_vec();
+        raw.extend_from_slice(ics.as_bytes());
+        let m = deliver(&path, folder, uid, &raw);
+        let organizer = card(&path, m).organizer.expect("organizer");
+        assert_eq!(organizer.name, want, "CN {cn:?}");
+        assert_eq!(organizer.email, "mallory@example.com");
+    }
+}
+
 #[test]
 fn a_message_without_an_invite_has_no_card() {
     let (_dir, path, folder) = setup("alice@example.org");

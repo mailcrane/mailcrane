@@ -19,7 +19,7 @@ pub const MAX_PAGE: u32 = 500;
 
 /// The longest subject, sender name or snippet passed to the apps, in chars.
 /// Longer values are cut; a list row never shows more.
-const MAX_TEXT_CHARS: usize = 998;
+const MAX_TEXT_CHARS: usize = mailcrane_mime::limits::MAX_SHOWN_CHARS;
 
 /// How urgent the sender marked a message, or how urgent to mark one being
 /// sent (#264): from `X-Priority`, `Importance` or `Priority`.
@@ -880,7 +880,8 @@ fn paragraph_direction_css() -> &'static str {
 
 fn address(a: mailcrane_mime::Address) -> MessageAddress {
     MessageAddress {
-        name: display_line(a.name.as_deref().unwrap_or_default()),
+        // "" for a name that shows nothing, so the address shows (#2625).
+        name: crate::sender::name_line(a.name.as_deref().unwrap_or_default()),
         email: address_line(&a.email),
     }
 }
@@ -951,7 +952,7 @@ pub(crate) fn get_message_with(
         id: message_id,
         folder_id: d.folder_id.0,
         from: MessageAddress {
-            name: display_line(d.from_name.as_deref().unwrap_or_default()),
+            name: crate::sender::name_line(d.from_name.as_deref().unwrap_or_default()),
             email: address_line(d.from_addr.as_deref().unwrap_or_default()),
         },
         to: Vec::new(),
@@ -2653,6 +2654,38 @@ b@example.net"
         // Picking it fills the address as stored.
         assert_eq!(found[0].email, stored.to_lowercase());
         assert_eq!(found[0].name, "Mallory");
+    }
+
+    /// #2625: a name that shows nothing (invisible characters only) is no
+    /// name, in the reader's From, To and Cc and in a contact suggestion, so
+    /// the address shows; a visible name keeps the joiner it needs.
+    #[test]
+    fn a_name_that_shows_nothing_is_no_name_in_the_reader_and_suggestions() {
+        let (_dir, path, folder) = setup();
+        let mut row = header(folder, 1, 1_000);
+        row.from_name = Some("\u{200b}".into());
+        row.from_addr = Some("mallory@example.net".into());
+        let raw = "From: \"\u{200b}\" <mallory@example.net>\r\n\
+To: \" \u{200c}\u{2060} \" <bo@example.org>\r\n\
+Cc: \"\u{645}\u{6cc}\u{200c}\u{62e}\u{648}\u{627}\u{647}\u{645}\" <ana@example.org>\r\n\
+Subject: Hi\r\nMIME-Version: 1.0\r\nContent-Type: text/plain; charset=utf-8\r\n\r\nHello\r\n";
+        let id = with_header_and_body(&path, &row, raw.as_bytes());
+        let m = get_message(path.clone(), id, false).expect("message");
+        assert_eq!(m.from.name, "");
+        assert_eq!(m.from.email, "mallory@example.net");
+        assert_eq!(m.to.len(), 1);
+        assert_eq!(m.to[0].name, "");
+        assert_eq!(m.to[0].email, "bo@example.org");
+        assert_eq!(m.cc.len(), 1);
+        assert_eq!(
+            m.cc[0].name,
+            "\u{645}\u{6cc}\u{200c}\u{62e}\u{648}\u{627}\u{647}\u{645}"
+        );
+        let found =
+            crate::contacts::suggest_contacts(path, None, "mal".into(), 8).expect("suggest");
+        assert_eq!(found.len(), 1);
+        assert_eq!(found[0].name, "");
+        assert_eq!(found[0].shown_email, "mallory@example.net");
     }
 
     /// Fails before the round-1 fix: the shown address kept its zero-width

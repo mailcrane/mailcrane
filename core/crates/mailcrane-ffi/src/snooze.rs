@@ -131,7 +131,10 @@ impl SyncEngine {
                 account_id: w.account_id.0,
                 message_id: w.message_id.map(|m| m.0),
                 subject: crate::messages::display_line(&w.subject),
-                from: crate::messages::display_line(&w.from),
+                // A name whose line shows nothing (its text cut off past
+                // invisible padding) is `""`: the notice names the subject
+                // alone (#2625 review).
+                from: crate::sender::name_line(&w.from),
                 notice_id: w.notice_id,
             })
             .collect())
