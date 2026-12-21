@@ -520,7 +520,13 @@ pub fn preview_rule(
                 // back to the address, which shows each hidden character
                 // as U+FFFD, as everywhere else an address is shown (#2561
                 // self-review).
-                let name = shown_line(d.from_name.as_deref().unwrap_or_default());
+                // `name_line` on top: a name of blanks that aren't
+                // default-ignorable (the Braille blank, a Cf mark) shows
+                // nothing either, so it gives way to the address (#2625
+                // review).
+                let name = crate::sender::name_line(&shown_line(
+                    d.from_name.as_deref().unwrap_or_default(),
+                ));
                 let from = if name.is_empty() {
                     crate::messages::address_line(d.from_addr.as_deref().unwrap_or_default())
                 } else {
@@ -1327,6 +1333,36 @@ mod tests {
         rule.conditions = vec![RuleConditionInfo::HasAttachment];
         let got = preview_rule(path, rule, fa.0, 10).expect("preview");
         assert_eq!(got.sample[0].from, "ceo@compa\u{FFFD}ny.example.com");
+    }
+
+    /// #2625 review: a name of blanks that aren't default-ignorable (the
+    /// Braille blank, a Cf mark) shows nothing either, so the row names
+    /// its address, not a blank sender.
+    #[test]
+    fn a_preview_rows_name_that_shows_nothing_gives_way_to_its_address() {
+        let (_dir, path, _a, fa, _fb) = rule_db();
+        let now = now();
+        let row = |name, addr, age_days| Row {
+            name,
+            addr,
+            to: "a@example.org",
+            subject: "Invoice",
+            attach: true,
+            age_days,
+            list_id: None,
+        };
+        let rows = [
+            row("\u{2800}", "braille@example.net", 1),
+            row("\u{600}\u{a0}", "mark@example.net", 2),
+            row("Bob", "bob@example.com", 3),
+        ];
+        store_rows(&path, fa, &rows, now);
+        let mut rule = input("");
+        rule.actions.clear();
+        rule.conditions = vec![RuleConditionInfo::HasAttachment];
+        let got = preview_rule(path, rule, fa.0, 10).expect("preview");
+        let from: Vec<&str> = got.sample.iter().map(|r| r.from.as_str()).collect();
+        assert_eq!(from, ["braille@example.net", "mark@example.net", "Bob"]);
     }
 
     #[test]

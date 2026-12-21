@@ -1954,6 +1954,73 @@ async fn a_look_alike_sender_wakes_as_its_real_address() {
     );
 }
 
+/// #2625 review: a From name that shows nothing (a zero-width space, the
+/// Braille blank, a no-break space) comes back from snooze as its address,
+/// not as a blank sender; with no row left to read the address from, as
+/// `""`, so the notice names the subject alone.
+#[tokio::test]
+async fn a_sender_name_that_shows_nothing_wakes_as_its_address() {
+    let message = |from: &str, subject: &str| {
+        format!(
+            "From: {from}\r\nTo: alice@example.org\r\nSubject: {subject}\r\n\
+             Message-ID: <{subject}@x>\r\n\r\nHello\r\n"
+        )
+        .into_bytes()
+    };
+    let inbox_mail = || {
+        vec![
+            message("\"\u{200b}\" <mallory@example.net>", "Zwsp"),
+            message("\"\u{2800}\u{a0}\" <eve@example.net>", "Braille"),
+            raw("Lunch", "lunch@example.net"),
+        ]
+    };
+    for with_row in [true, false] {
+        let imap = FakeImap::builder()
+            .user(USER, PASSWORD)
+            .folder("INBOX", inbox_mail())
+            .start()
+            .await
+            .expect("imap");
+        let store = Store::open_in_memory().expect("store");
+        let account = setup(&imap, &store).await;
+        let inbox = folder(&store, account, "INBOX");
+        snooze(&store, &visible(&store, inbox), WAKE, &Quiet).expect("snooze");
+        if with_row {
+            assert_eq!(run_sync(&imap, &store, account, NOW).await.snoozed, 3);
+            sync_all(&imap, &store, account).await;
+        } else {
+            let flaky = same_mailbox(
+                &imap,
+                vec![Fault::DropAfterCommandOnce("BODYSTRUCTURE".into())],
+            )
+            .await;
+            assert_eq!(run_sync(&flaky, &store, account, NOW).await.snoozed, 3);
+        }
+
+        let woken = wake_due(&store, WAKE, &Quiet).expect("wake");
+        assert_eq!(
+            woken.iter().all(|w| w.message_id.is_none()),
+            !with_row,
+            "row left: {with_row}"
+        );
+        let mut senders: Vec<(&str, &str)> = woken
+            .iter()
+            .map(|w| (w.subject.as_str(), w.from.as_str()))
+            .collect();
+        senders.sort_unstable();
+        let (zwsp, braille) = if with_row {
+            ("mallory@example.net", "eve@example.net")
+        } else {
+            ("", "")
+        };
+        assert_eq!(
+            senders,
+            [("Braille", braille), ("Lunch", "Bob"), ("Zwsp", zwsp)],
+            "row left: {with_row}"
+        );
+    }
+}
+
 /// #2561 self-review: a sender's address that comes back from snooze shows
 /// a hidden character as U+FFFD, both when the look-alike check names the
 /// address and when the address was all the message had; the app's line
