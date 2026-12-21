@@ -452,6 +452,27 @@ function Test-PortOpen([int] $Port = $script:port) {
     finally { $c.Close() }
 }
 
+# Whether dev-mail's port (or -Port) is 'open', 'closed' or 'unknown' (#2650). 'closed' only on a refused connect:
+# Test-PortOpen's timeout reads a live listener as closed when the machine is busy, so stop could return while the
+# server still held the port. A connect that hasn't finished in $TimeoutMs, or fails another way, is 'unknown'.
+# The SYN isn't retried (SIO_TCP_INITIAL_RTO, TCP_INITIAL_RTO_NO_SYN_RETRANSMISSIONS): Windows otherwise answers
+# a refused loopback connect only after about 2 s of retries. Where the option is refused, the retries stay.
+function Get-PortState([int] $Port = $script:port, [int] $TimeoutMs = 5000) {
+    $c = New-Object Net.Sockets.TcpClient
+    try {
+        try { $null = $c.Client.IOControl([int]-1744830447, [byte[]](0xFF, 0xFF, 0xFE, 0), $null) } catch { }
+        $ar = $c.BeginConnect('127.0.0.1', $Port, $null, $null)
+        if (-not $ar.AsyncWaitHandle.WaitOne($TimeoutMs)) { return 'unknown' }
+        $c.EndConnect($ar)
+        return 'open'
+    } catch {
+        $e = $_.Exception
+        while ($e -and -not ($e -is [Net.Sockets.SocketException])) { $e = $e.InnerException }
+        if ($e -and $e.SocketErrorCode -eq [Net.Sockets.SocketError]::ConnectionRefused) { return 'closed' }
+        return 'unknown'
+    } finally { $c.Close() }
+}
+
 # Read and replaced with retries: the keeper, start, stop and status (which takes no lock) all touch it.
 # Read with every share mode, so a reader never blocks the replace; replaced with File.Replace, so a reader
 # never finds it missing in between.
@@ -707,14 +728,20 @@ function Invoke-HeavyStatus {
     finally { Pop-Location }
 }
 
+# True once two reads in a row find the port closed (#2650): a refused connect, never a timeout (Get-PortState).
+# An 'unknown' read starts the count again. One closed read at the deadline gets one more read.
 function Wait-PortClosed([int] $Seconds) {
     if ($null -ne $stopWait) { $Seconds = [Math]::Min($Seconds, $stopWait) }
     $deadline = [DateTime]::UtcNow.AddSeconds($Seconds)
-    while ([DateTime]::UtcNow -lt $deadline) {
-        if (-not (Test-PortOpen)) { return $true }
+    $closedReads = 0
+    do {
+        if ((Get-PortState) -eq 'closed') {
+            $closedReads++
+            if ($closedReads -ge 2) { return $true }
+        } else { $closedReads = 0 }
         Start-Sleep -Milliseconds $portPollMs
-    }
-    return (-not (Test-PortOpen))
+    } while ([DateTime]::UtcNow -lt $deadline -or $closedReads -eq 1)
+    return $false
 }
 
 # The link start made, from the record (also when its keeper was killed without stop): adb disconnect <serial>.
@@ -764,7 +791,7 @@ function Stop-DevMail {
     }
     if (-not $closed) {
         # Kept, so a retry can still reach the run while it lives.
-        Exit-Refused "the keeper is stopped, but port $port still listens; the record is kept. heavy.ps1 -Status says whose server it is; run stop again once it is down."
+        Exit-Refused "the keeper is stopped, but port $port may still be held (it never refused two connects in a row); the record is kept. heavy.ps1 -Status says whose server it is; run stop again once it is down."
     }
     Disconnect-Recorded $st
     Clear-State

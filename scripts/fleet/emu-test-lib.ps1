@@ -145,6 +145,8 @@ $l = New-Object Net.Sockets.TcpListener([Net.IPAddress]::Loopback, [int]$env:EMU
 $l.Start()
 'heavy: built; running the server'
 while ((Get-Process -Id $parent -ErrorAction SilentlyContinue) -and (Get-Process -Id $caller -ErrorAction SilentlyContinue)) { Start-Sleep -Milliseconds 200 }
+# A server slow to let its port go (#2650).
+if ($env:FAKE_HEAVY_LATE_CLOSE_MS) { Start-Sleep -Milliseconds ([int]$env:FAKE_HEAVY_LATE_CLOSE_MS) }
 $l.Stop()
 '@
 
@@ -168,11 +170,23 @@ $apk = Join-Path $dir 'my app.apk'
 Set-Content -LiteralPath $apk -Value 'apk'
 $heavyLog = Join-Path $dir 'heavy-log.txt'
 [IO.File]::WriteAllText($heavyLog, '')
-# A port the OS says is free now, not one picked from the pid that something may already hold.
-$probe = New-Object Net.Sockets.TcpListener([Net.IPAddress]::Loopback, 0)
-$probe.Start()
-$testPort = $probe.LocalEndpoint.Port
-$probe.Stop()
+# A port free now, below the ephemeral range (#2650): a port the OS hands out for port 0 is one it can hand to
+# another listener or outgoing connection as soon as this probe lets it go, so another test on the runner could
+# take it between two dev-mail starts. Ports outside that range are only taken by asking for them by number.
+$dynStart = 49152
+try {
+    $dyn = (& netsh int ipv4 show dynamicport tcp) -join ' '
+    if ($dyn -match 'Start Port\s*:\s*(\d+)') { $dynStart = [int]$Matches[1] }
+} catch { }
+$testPort = 0
+$rng = New-Object Random
+for ($i = 0; $i -lt 50 -and $testPort -eq 0; $i++) {
+    $try = $rng.Next(20000, $(if ($dynStart -gt 21000) { [Math]::Min(40000, $dynStart) } else { 40000 }))
+    $probe = New-Object Net.Sockets.TcpListener([Net.IPAddress]::Loopback, $try)
+    $probe.ExclusiveAddressUse = $true
+    try { $probe.Start(); $testPort = $try } catch { } finally { $probe.Stop() }
+}
+if ($testPort -eq 0) { throw 'no free test port between 20000 and 40000 after 50 tries' }
 function Test-TestPort {
     $c = New-Object Net.Sockets.TcpClient
     try { $c.Connect('127.0.0.1', $testPort); return $true } catch { return $false } finally { $c.Close() }
@@ -195,7 +209,7 @@ function Set-TestEnv {
     $env:FAKE_DIR = $dir
     $env:FAKE_HEAVY_LOG = $heavyLog
     $env:FAKE_PKG = 'app.mailcrane.debug'
-    foreach ($n in 'FAKE_KERNEL', 'FAKE_BOOT', 'FAKE_STATE', 'FAKE_INSTALL', 'FAKE_INSTALL_EXIT', 'FAKE_AAPT2_EXIT', 'FAKE_HEAVY_FAIL', 'FAKE_HEAVY_ORPHAN', 'FAKE_HEAVY_ENV', 'FAKE_SWAP', 'FAKE_CONNECT', 'EMU_KEEPER_DELAY_MS', 'EMU_DEV_MAIL_TOKEN', 'EMU_XTASK_RUN', 'EMU_STOP_WAIT_SECONDS') {
+    foreach ($n in 'FAKE_KERNEL', 'FAKE_BOOT', 'FAKE_STATE', 'FAKE_INSTALL', 'FAKE_INSTALL_EXIT', 'FAKE_AAPT2_EXIT', 'FAKE_HEAVY_FAIL', 'FAKE_HEAVY_ORPHAN', 'FAKE_HEAVY_ENV', 'FAKE_HEAVY_LATE_CLOSE_MS', 'FAKE_SWAP', 'FAKE_CONNECT', 'EMU_KEEPER_DELAY_MS', 'EMU_DEV_MAIL_TOKEN', 'EMU_XTASK_RUN', 'EMU_STOP_WAIT_SECONDS') {
         Remove-Item "Env:\$n" -ErrorAction SilentlyContinue
     }
 }
