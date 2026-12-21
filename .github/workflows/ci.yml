@@ -983,6 +983,22 @@ jobs:
           expect android-debug-apk false
           ./gradlew assembleDebug -PmailcraneCryptoUi=true
           expect android-debug-apk-crypto-ui true
+          # The nightly's property (#2644) is refused outside a nightly: a bad value, and "true" with
+          # this build's plain versionName (only `cargo xtask nightly-version --apply` writes a
+          # -nightly. one). Configuration only, so these take seconds.
+          refused() {
+            local out
+            if out=$(./gradlew :app:help "$1" 2>&1); then
+              echo "::error title=crypto-ui APK::$1 should fail the build" >&2
+              return 1
+            fi
+            case "$out" in
+              *"mailcraneNightlyCryptoUi"*) echo "$1: refused" ;;
+              *) echo "$out" | tail -n 20; echo "::error title=crypto-ui APK::$1 failed without naming the property" >&2; return 1 ;;
+            esac
+          }
+          refused -PmailcraneNightlyCryptoUi=maybe
+          refused -PmailcraneNightlyCryptoUi=true
 
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:

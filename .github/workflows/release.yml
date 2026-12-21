@@ -179,9 +179,17 @@ jobs:
         working-directory: core
         run: cargo xtask nightly-version --apply
 
+      # The nightly test build has the OpenPGP and S/MIME screens on (#2644); every other release
+      # keeps them off. build.gradle.kts refuses the property unless the Nightly version step above
+      # wrote a -nightly. versionName, so it can't reach a tagged release.
       - name: Build the unsigned release APK and AAB
         working-directory: android
-        run: ./gradlew --no-daemon assembleRelease bundleRelease checkFreeDependencies
+        env:
+          NIGHTLY: ${{ inputs.nightly && 'true' || 'false' }}
+        run: |
+          crypto_ui=()
+          if [ "$NIGHTLY" = true ]; then crypto_ui=(-PmailcraneNightlyCryptoUi=true); fi
+          ./gradlew --no-daemon "${crypto_ui[@]}" assembleRelease bundleRelease checkFreeDependencies
 
       - name: Collect the files
         env:

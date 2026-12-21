@@ -139,7 +139,7 @@ All work lands on `main` through the merge queue, and a release is a tag on a te
 ### What goes in an alpha
 
 - **No long freeze.** Instead, a **24-hour fixes-only window** before each tag (proposed by the fleet): only `bug` PRs queue. Seats keep opening feature PRs, which queue after the tag. With #1072, auto-queue enforces it through a `release-window` label.
-- **Unfinished features ship switched off** behind a feature flag in release builds, as OpenPGP and S/MIME are today. A feature that isn't done by a tag must be off, never half-visible.
+- **Unfinished features ship switched off** behind a feature flag in release builds, as OpenPGP and S/MIME are today (on only in the nightly test build). A feature that isn't done by a tag must be off, never half-visible.
 - **A database change (a migration) is never undone.** A bad alpha is fixed by the next alpha, which keeps the new database layout and fixes the code around it.
 
 **The checklist before a tag:**
@@ -214,6 +214,8 @@ If the release job fails, fix the cause on `main` and tag again with a new PATCH
 4. **publish** (no secrets, `main` only) makes a pre-release named `test-build-<YYYYMMDD>-nightly` with the APK, its SHA-256 and the commits since the last test build. It's never a `v*` tag, a normal release or "latest". Then it deletes test builds beyond the newest 7 (`scripts/prune_test_builds.py`, which can only delete `test-build-*` pre-releases; `--dry-run` lists what it would delete).
 
 The APK's `versionName` is the release it leads up to, `<next pre-release>-nightly.<YYYYMMDD>` (`1.0.0-alpha.2-nightly.20261129` after `v1.0.0-alpha.1`; `1.0.0-alpha.1-nightly.…` before any tag), and its `versionCode` is one below that release's, so the codes follow release order (`cargo xtask nightly-version`, #1072). Right after `alpha.N` is tagged, that night's code equals `alpha.N`'s. That doesn't matter: nightlies are signed with the development key, so a release never installs over a nightly or the other way round.
+
+The nightly has the OpenPGP and S/MIME screens on (#2644), so they get tested every day before their QA pass. Every tagged release, F-Droid build and hand-started release without `nightly` keeps them off until #670: `release.yml` passes `-PmailcraneNightlyCryptoUi=true` only on its nightly path, and `build.gradle.kts` refuses that property unless the `versionName` is a nightly's.
 
 A development-key build installs over earlier test builds, not over a store or release version.
 

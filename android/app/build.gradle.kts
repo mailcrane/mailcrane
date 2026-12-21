@@ -37,17 +37,28 @@ val rustJniLibsRoot = layout.buildDirectory.dir("rustJniLibs")
 val uniffiDir = layout.buildDirectory.dir("generated/uniffi")
 val rustRelease = gradle.startParameter.taskNames.any { it.contains("Release", ignoreCase = true) }
 
-// The OpenPGP and S/MIME screens (#529) stay off until their end QA pass. CI also
-// builds one debug APK with them on (`-PmailcraneCryptoUi=true`, #2530), so QA can
-// check them without a local build. Only "true" or "false" are accepted, and only
-// the debug build type reads it: release always has CRYPTO_UI = false, and a run
-// that names a release task with the property on fails here, before any build.
-val cryptoUi: Boolean =
-    when (val value = providers.gradleProperty("mailcraneCryptoUi").orNull) {
+// The OpenPGP and S/MIME screens (#529) stay off in every tagged release (alpha,
+// beta, F-Droid) until their end QA pass (#670). Two properties turn them on, each
+// "true" or "false" only:
+// - mailcraneCryptoUi, read only by the debug build type: CI builds one debug APK
+//   with it (#2530), so QA can check the screens without a local build. A run that
+//   names a release task with it on fails here, before any build.
+// - mailcraneNightlyCryptoUi, read only by the release build type: release.yml
+//   passes it for the nightly test build alone (#2644), whose versionName is
+//   <next pre-release>-nightly.<date> (`cargo xtask nightly-version`). A build with it
+//   on and any other versionName fails (below the android block), so a tagged
+//   release can't have the screens on.
+fun cryptoUiProperty(
+    name: String,
+    issue: String,
+): Boolean =
+    when (val value = providers.gradleProperty(name).orNull) {
         null, "false" -> false
         "true" -> true
-        else -> throw GradleException("mailcraneCryptoUi must be true or false, not \"$value\" (#2530).")
+        else -> throw GradleException("$name must be true or false, not \"$value\" ($issue).")
     }
+val cryptoUi: Boolean = cryptoUiProperty("mailcraneCryptoUi", "#2530")
+val nightlyCryptoUi: Boolean = cryptoUiProperty("mailcraneNightlyCryptoUi", "#2644")
 if (cryptoUi && rustRelease) {
     throw GradleException(
         "mailcraneCryptoUi=true is for debug builds only: a release build never shows the OpenPGP and " +
@@ -117,8 +128,9 @@ android {
         }
         release {
             buildConfigField("boolean", "GOOGLE_SIGN_IN", "true")
-            // Never on in a release (#529, #2530), whatever mailcraneCryptoUi says.
-            buildConfigField("boolean", "CRYPTO_UI", "false")
+            // Off in a release (#529, #2530), whatever mailcraneCryptoUi says; on only in the
+            // nightly test build, with -PmailcraneNightlyCryptoUi=true (#2644).
+            buildConfigField("boolean", "CRYPTO_UI", nightlyCryptoUi.toString())
             // R8 shrinks the code and the resources (#769): the dex was 13 MB in the
             // APK and 37.7 MB installed, unshrunk. Keep rules: proguard-rules.pro.
             isMinifyEnabled = true
@@ -197,6 +209,25 @@ android {
             )
         }
     }
+}
+
+// mailcraneNightlyCryptoUi only with a nightly's whole versionName,
+// <major>.<minor>.<patch>[-<alpha|beta|rc>.<n>]-nightly.<YYYYMMDD> (#2644; after rc.28 the
+// next release is a plain <major>.<minor>.<patch>). The pattern is pinned in xtask's
+// release tests (gate_matches_every_nightly_name), which check every name
+// `nightly-version` can write against it, so the two stay in step. Written into
+// the working copy by `cargo xtask nightly-version --apply`, which only release.yml's
+// nightly path runs in CI. A tagged release ("1.0.0-alpha.3", which release-check
+// requires to equal the tag) or a plain local build ("0.0.0") with the property on
+// fails here, before any build. A local copy left with a nightly's versionName still
+// passes, but its APK then names itself a nightly, as it is.
+val nightlyVersionName = Regex("""\d+\.\d+\.\d+(-(alpha|beta|rc)\.\d+)?-nightly\.\d{8}""")
+if (nightlyCryptoUi && android.defaultConfig.versionName?.let(nightlyVersionName::matches) != true) {
+    throw GradleException(
+        "mailcraneNightlyCryptoUi=true is for the nightly test build only (#2644): this build's " +
+            "versionName is \"${android.defaultConfig.versionName}\", not <next pre-release>-nightly.<date>. " +
+            "Run `cargo xtask nightly-version --apply` first, or drop the property.",
+    )
 }
 
 // Compile for Java 17 with whichever JDK (17 or newer) runs Gradle, instead of
