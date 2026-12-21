@@ -376,6 +376,15 @@ $r = Run @('dev-mail', 'start')
 CheckRun $r ($r.Code -eq 0 -and (Test-TestPort)) 'and the start after it starts'
 $r = Run @('dev-mail', 'stop')
 Set-TestEnv
+# #2650: a server still listening whose full queue refuses connects isn't closed: stop waits until it lets the port
+# go. Main's stop read the refusal's timeout as closed and returned while the server still listened.
+$env:FAKE_HEAVY_LATE_CLOSE_MS = '3000'
+$env:FAKE_HEAVY_BACKLOG = '1'
+$r = Run @('dev-mail', 'start')
+$r = Run @('dev-mail', 'stop')
+$listening = @(Get-NetTCPConnection -State Listen -LocalPort $testPort -ErrorAction SilentlyContinue).Count
+CheckRun $r ($r.Code -eq 0 -and $listening -eq 0) "a stop waits for a server whose full queue refuses connects (listeners on the port after stop: $listening)"
+Set-TestEnv
 # #2083: stop only tidies the link up: without adb it warns, carries on and still clears the record.
 $r = Run @('dev-mail', 'start')
 $goodAdb = $env:EMU_ADB

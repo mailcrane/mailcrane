@@ -142,7 +142,9 @@ if ($env:FAKE_HEAVY_ORPHAN -eq '1') {
     exit 0
 }
 $l = New-Object Net.Sockets.TcpListener([Net.IPAddress]::Loopback, [int]$env:EMU_PORT)
-$l.Start()
+# A short accept queue (#2650): the server never accepts, so once start's connect fills it, Windows refuses every
+# further connect while the server still listens, as it does for a busy server.
+if ($env:FAKE_HEAVY_BACKLOG) { $l.Start([int]$env:FAKE_HEAVY_BACKLOG) } else { $l.Start() }
 'heavy: built; running the server'
 while ((Get-Process -Id $parent -ErrorAction SilentlyContinue) -and (Get-Process -Id $caller -ErrorAction SilentlyContinue)) { Start-Sleep -Milliseconds 200 }
 # A server slow to let its port go (#2650).
@@ -221,7 +223,7 @@ function Set-TestEnv {
     $env:FAKE_DIR = $dir
     $env:FAKE_HEAVY_LOG = $heavyLog
     $env:FAKE_PKG = 'app.mailcrane.debug'
-    foreach ($n in 'FAKE_KERNEL', 'FAKE_BOOT', 'FAKE_STATE', 'FAKE_INSTALL', 'FAKE_INSTALL_EXIT', 'FAKE_AAPT2_EXIT', 'FAKE_HEAVY_FAIL', 'FAKE_HEAVY_ORPHAN', 'FAKE_HEAVY_ENV', 'FAKE_HEAVY_LATE_CLOSE_MS', 'FAKE_SWAP', 'FAKE_CONNECT', 'EMU_KEEPER_DELAY_MS', 'EMU_DEV_MAIL_TOKEN', 'EMU_XTASK_RUN', 'EMU_STOP_WAIT_SECONDS') {
+    foreach ($n in 'FAKE_KERNEL', 'FAKE_BOOT', 'FAKE_STATE', 'FAKE_INSTALL', 'FAKE_INSTALL_EXIT', 'FAKE_AAPT2_EXIT', 'FAKE_HEAVY_FAIL', 'FAKE_HEAVY_ORPHAN', 'FAKE_HEAVY_ENV', 'FAKE_HEAVY_LATE_CLOSE_MS', 'FAKE_HEAVY_BACKLOG', 'FAKE_SWAP', 'FAKE_CONNECT', 'EMU_KEEPER_DELAY_MS', 'EMU_DEV_MAIL_TOKEN', 'EMU_XTASK_RUN', 'EMU_STOP_WAIT_SECONDS') {
         Remove-Item "Env:\$n" -ErrorAction SilentlyContinue
     }
 }
