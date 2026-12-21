@@ -303,16 +303,15 @@ fn shown_sender(sender: String) -> String {
 /// stays: a failed read mustn't fail the wake, which has already counted a
 /// delivery for every notice (#1466 review).
 ///
-/// A kept name that shows nothing (whitespace and invisible characters
-/// only, `"\u{200b}"` or the Braille blank) gives way to the address too,
+/// A kept name that shows nothing ([`mailcrane_mime::line_shows_nothing`]:
+/// `"\u{200b}"`, the Braille blank, a control, or visible text past 998
+/// chars of padding) gives way to the address too,
 /// or to `""` when there is no row to read it from, so the app names the
 /// message by its subject alone rather than by a blank sender (#2625
 /// review): SQL TRIM, which keeps the address for a blank name, removes
 /// spaces only.
 fn notice_sender(store: &Store, kept: String, message: Option<MessageId>) -> String {
-    let blank = kept
-        .chars()
-        .all(|c| c.is_whitespace() || mailcrane_mime::is_invisible(c));
+    let blank = mailcrane_mime::line_shows_nothing(&kept);
     let kept_or_nothing = |kept: String| if blank { String::new() } else { kept };
     let header = match message.map(|id| store.get_message_header(id)) {
         Some(Ok(Some(header))) => header,

@@ -19,7 +19,7 @@ pub const MAX_PAGE: u32 = 500;
 
 /// The longest subject, sender name or snippet passed to the apps, in chars.
 /// Longer values are cut; a list row never shows more.
-const MAX_TEXT_CHARS: usize = 998;
+const MAX_TEXT_CHARS: usize = mailcrane_mime::limits::MAX_SHOWN_CHARS;
 
 /// How urgent the sender marked a message, or how urgent to mark one being
 /// sent (#264): from `X-Priority`, `Importance` or `Priority`.

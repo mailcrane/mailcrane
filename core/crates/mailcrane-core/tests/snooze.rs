@@ -1957,7 +1957,8 @@ async fn a_look_alike_sender_wakes_as_its_real_address() {
 /// #2625 review: a From name that shows nothing (a zero-width space, the
 /// Braille blank, a no-break space) comes back from snooze as its address,
 /// not as a blank sender; with no row left to read the address from, as
-/// `""`, so the notice names the subject alone.
+/// `""`, so the notice names the subject alone (keeping the address at
+/// snooze time is #2649).
 #[tokio::test]
 async fn a_sender_name_that_shows_nothing_wakes_as_its_address() {
     let message = |from: &str, subject: &str| {
@@ -1971,6 +1972,13 @@ async fn a_sender_name_that_shows_nothing_wakes_as_its_address() {
         vec![
             message("\"\u{200b}\" <mallory@example.net>", "Zwsp"),
             message("\"\u{2800}\u{a0}\" <eve@example.net>", "Braille"),
+            // Self-review: a control the app's line drops, and visible text
+            // the line's 998-char cut leaves behind its padding.
+            message("\"=?utf-8?q?=1B?=\" <esc@example.net>", "Esc"),
+            message(
+                &format!("\"{}Bob\" <pad@example.net>", "\u{2800}".repeat(1_000)),
+                "Pad",
+            ),
             raw("Lunch", "lunch@example.net"),
         ]
     };
@@ -1986,7 +1994,7 @@ async fn a_sender_name_that_shows_nothing_wakes_as_its_address() {
         let inbox = folder(&store, account, "INBOX");
         snooze(&store, &visible(&store, inbox), WAKE, &Quiet).expect("snooze");
         if with_row {
-            assert_eq!(run_sync(&imap, &store, account, NOW).await.snoozed, 3);
+            assert_eq!(run_sync(&imap, &store, account, NOW).await.snoozed, 5);
             sync_all(&imap, &store, account).await;
         } else {
             let flaky = same_mailbox(
@@ -1994,7 +2002,7 @@ async fn a_sender_name_that_shows_nothing_wakes_as_its_address() {
                 vec![Fault::DropAfterCommandOnce("BODYSTRUCTURE".into())],
             )
             .await;
-            assert_eq!(run_sync(&flaky, &store, account, NOW).await.snoozed, 3);
+            assert_eq!(run_sync(&flaky, &store, account, NOW).await.snoozed, 5);
         }
 
         let woken = wake_due(&store, WAKE, &Quiet).expect("wake");
@@ -2008,14 +2016,16 @@ async fn a_sender_name_that_shows_nothing_wakes_as_its_address() {
             .map(|w| (w.subject.as_str(), w.from.as_str()))
             .collect();
         senders.sort_unstable();
-        let (zwsp, braille) = if with_row {
-            ("mallory@example.net", "eve@example.net")
-        } else {
-            ("", "")
-        };
+        let addr = |a| if with_row { a } else { "" };
         assert_eq!(
             senders,
-            [("Braille", braille), ("Lunch", "Bob"), ("Zwsp", zwsp)],
+            [
+                ("Braille", addr("eve@example.net")),
+                ("Esc", addr("esc@example.net")),
+                ("Lunch", "Bob"),
+                ("Pad", addr("pad@example.net")),
+                ("Zwsp", addr("mallory@example.net")),
+            ],
             "row left: {with_row}"
         );
     }

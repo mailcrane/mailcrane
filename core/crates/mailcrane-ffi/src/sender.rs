@@ -43,14 +43,11 @@ pub(crate) fn shown_sender_name(name: &str, addr: &str) -> String {
 /// (#2555, #2616), so such a name would otherwise be shown as a blank sender
 /// where the address belongs. Clients show the address for `""`.
 pub(crate) fn name_line(name: &str) -> String {
-    let shown = display_line(name);
-    if shown
-        .chars()
-        .all(|c| c.is_whitespace() || mailcrane_mime::is_invisible(c))
-    {
+    // The same test the core makes of a snoozed sender, so the two agree.
+    if mailcrane_mime::line_shows_nothing(name) {
         return String::new();
     }
-    shown
+    display_line(name)
 }
 
 /// The one label for a sender: the name if it shows (see
