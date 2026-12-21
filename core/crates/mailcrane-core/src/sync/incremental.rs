@@ -519,7 +519,7 @@ impl FolderSyncer<'_> {
         // every re-select (#1506 review).
         // Not `HIGHESTMODSEQ`: the flags of what was stored are as of this
         // FETCH, and the first incremental sync reads them again.
-        self.save_state(folder, info, None, None)?;
+        self.save_state(folder, info, None, None, Floor::NewestStored)?;
         Ok(SyncReport {
             strategy: Strategy::Initial,
             new,
@@ -604,6 +604,7 @@ impl FolderSyncer<'_> {
             &answer.info,
             Some(if unknown { modseq } else { highest }),
             resume,
+            Floor::Stored(cached.uidnext),
         )?;
         Ok(SyncReport {
             strategy: Strategy::Qresync,
@@ -667,6 +668,7 @@ impl FolderSyncer<'_> {
             info,
             Some(if unknown { modseq } else { highest }),
             resume,
+            Floor::Stored(cached.uidnext),
         )?;
         Ok(SyncReport {
             strategy: Strategy::Condstore,
@@ -713,7 +715,7 @@ impl FolderSyncer<'_> {
         let unknown = self.owe_untaken(folder, &applied, &fetched.skipped, cached.high)?;
         let (new, resume) = self.fetch_new(folder, cached, info).await?;
         let highest = if unknown { None } else { info.highestmodseq };
-        self.save_state(folder, info, highest, resume)?;
+        self.save_state(folder, info, highest, resume, Floor::Stored(cached.uidnext))?;
         Ok(SyncReport {
             strategy: Strategy::Compare,
             new,
@@ -801,9 +803,10 @@ impl FolderSyncer<'_> {
         // between, so the scan starts at the stored `UIDNEXT`, not above the
         // newest stored UID, and skips what is stored. A folder row from
         // before #1506 has no `UIDNEXT`: the newest stored UID is all there is.
-        // Nor does one at or below the oldest stored UID (a server that sent
-        // `UIDNEXT 0` once, or lowered it): starting there would download
-        // every older message the user never loaded.
+        // Nor does one at or below the oldest stored UID (stored as a server
+        // sent it before `save_state` kept it from going down, #2516 review):
+        // starting there would download every older message the user never
+        // loaded.
         let start = match cached.uidnext {
             Some(next) if next > cached.low => next,
             _ => cached.high.saturating_add(1),
@@ -863,15 +866,30 @@ impl FolderSyncer<'_> {
     /// With `resume` (the first UID the new-mail scan didn't reach), that is
     /// stored as `UIDNEXT` instead of the server's: the next sync goes on
     /// from there, and the re-select still shows `moved_on` (#1506).
+    ///
+    /// Never below `floor` (#2516 review): a server that sends a lowered
+    /// `UIDNEXT`, stored as sent, would have the next scan start below mail
+    /// already scanned, and once a server search has stored an old match the
+    /// start can't be told from a real one: every message between would be
+    /// downloaded.
     fn save_state(
         &self,
         folder: FolderId,
         info: &SelectInfo,
         highestmodseq: Option<u64>,
         resume: Option<u32>,
+        floor: Floor,
     ) -> Result<(), SyncError> {
         let highestmodseq = highestmodseq.and_then(|m| i64::try_from(m).ok());
         let uidnext = resume.unwrap_or(info.uidnext);
+        let floor = match floor {
+            Floor::Stored(stored) => stored,
+            Floor::NewestStored => self
+                .store
+                .newest_uid(folder)?
+                .map(|uid| uid.saturating_add(1)),
+        };
+        let uidnext = floor.map_or(uidnext, |floor| uidnext.max(floor));
         if !self
             .store
             .set_folder_sync_state(folder, i64::from(uidnext), highestmodseq)?
@@ -880,6 +898,18 @@ impl FolderSyncer<'_> {
         }
         Ok(())
     }
+}
+
+/// The least `UIDNEXT` that `save_state` stores (#2516 review).
+#[derive(Debug, Clone, Copy)]
+enum Floor {
+    /// The `UIDNEXT` stored for the folder at the last sync, under the same
+    /// `UIDVALIDITY`: every UID below it was scanned, and a scan cut short
+    /// resumes at or above it, so it never goes down.
+    Stored(Option<u32>),
+    /// One above the newest stored UID, for a first sync, which has no scan
+    /// to resume: a real `UIDNEXT` is above every UID in the folder.
+    NewestStored,
 }
 
 #[cfg(test)]

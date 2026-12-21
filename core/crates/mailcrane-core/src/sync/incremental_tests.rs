@@ -2270,6 +2270,67 @@ async fn a_stored_uidnext_below_the_stored_mail_fetches_only_new_mail() {
     }
 }
 
+/// #2516 review: a server that lowers its `UIDNEXT` once, after a server
+/// search stored an old match far below the loaded mail, doesn't lower the
+/// stored one, so the next sync fetches only new mail, not every message
+/// between the match and the loaded mail.
+#[tokio::test]
+async fn a_lowered_uidnext_after_a_search_stored_an_old_match_fetches_only_new_mail() {
+    let imap = fake(0, Some(Quirk::NoQresync), &[]).await;
+    for n in 1..=60 {
+        let message = if n == 20 {
+            b"From: alice@example.org\r\nSubject: Needle\r\n\r\naardwolf\r\n".to_vec()
+        } else {
+            raw(n)
+        };
+        imap.mailbox().deliver(INBOX, message).await;
+    }
+    let (store, account, folder) = setup();
+    let events = Events::default();
+    let mut session = connect(&imap).await;
+    let config = SyncConfig {
+        initial_count: 5,
+        ..SyncConfig::default()
+    };
+    let mut syncer = FolderSyncer::new(&store, &mut session, &events, account, config);
+    syncer.sync_folder(folder).await.expect("first sync");
+    let found = syncer
+        .search_server(folder, &crate::search::parse_query("aardwolf"))
+        .await
+        .expect("searches");
+    assert_eq!(found.stored, 1);
+    let loaded = [20, 56, 57, 58, 59, 60];
+    assert_eq!(stored_uids(&store, folder), loaded);
+    assert_eq!(stored_uidnext(&store, folder), Some(61));
+
+    let liar = FakeImap::builder()
+        .user(USER, PASSWORD)
+        .mailbox(imap.mailbox())
+        .quirk(Quirk::NoQresync)
+        .fault(Fault::SelectUidnextOnce(30))
+        .start()
+        .await
+        .expect("fake imap starts");
+    let mut session = connect(&liar).await;
+    let report = FolderSyncer::new(&store, &mut session, &events, account, config)
+        .sync_changes(folder)
+        .await
+        .expect("syncs");
+    assert_eq!(report.new, 0);
+    assert_eq!(stored_uidnext(&store, folder), Some(61));
+
+    imap.mailbox().deliver(INBOX, raw(61)).await;
+    let report = FolderSyncer::new(&store, &mut session, &events, account, config)
+        .sync_changes(folder)
+        .await
+        .expect("syncs");
+    assert_eq!(report.new, 1);
+    let mut want = loaded.to_vec();
+    want.push(61);
+    assert_eq!(stored_uids(&store, folder), want);
+    assert_eq!(stored_uidnext(&store, folder), Some(62));
+}
+
 /// #2624: a server search in a folder that has fallen behind stores its
 /// newest match, above the stored `UIDNEXT`. The next sync still goes on
 /// from the stored `UIDNEXT`, so every message between is stored, with each
