@@ -184,6 +184,9 @@ Set-RestoreEnv
 [IO.File]::WriteAllText($heavyLog, '')
 $r = Run @('restore')
 CheckRun $r ($r.Code -eq 0 -and $r.Out -match 'dev-mail is up' -and $r.Out -match 'dev-mail up' -and (Test-TestPort)) 'restore brings dev-mail back too'
+# Through the same source check as dev-mail start (#2618): built in the trusted tree, never the checkout.
+$hl = @((Get-Content -LiteralPath $heavyLog) | Where-Object { $_ -like 'heavy *' })
+CheckRun $r ($hl.Count -eq 1 -and $hl[0] -like "* in $srcRootTest\tree" -and $r.Out -match "trusted source tree .* at origin/main $mainShaTest") "restore's dev-mail builds in the trusted source tree at origin/main (got $($hl -join ' | '))"
 $r = Run @('restore', '-NewMailEvery', '5')
 CheckRun $r ($r.Code -eq 0 -and $r.Out -match 'dev-mail is already running' -and $r.Out -match 'tunnel: already open') 'a second restore leaves dev-mail running'
 CheckRun $r ($r.Out -match '-NewMailEvery 5 was not applied') 'restore says a running dev-mail keeps its interval'

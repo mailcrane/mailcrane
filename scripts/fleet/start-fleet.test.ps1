@@ -684,6 +684,79 @@ Remove-Item Env:MAILCRANE_TRUSTED_DIR
 Check ((Get-TrustedFleetRoot) -match 'mailcrane\\fleet-trusted$') 'the default folder is under LocalAppData\mailcrane'
 $env:MAILCRANE_TRUSTED_DIR = $envKept
 
+# #2618: the trusted source tree dev-mail builds from, a checked copy of the ref's xtask sources, beside the copy.
+Check ((Get-TrustedSourceRoot 'C:\x\fleet-trusted') -ceq 'C:\x\fleet-trusted-src') 'the source folder sits beside the trusted copy, never inside it (the copy is swapped whole)'
+$tsRepo = Join-Path $tmp 'tsrepo'
+foreach ($d in '.cargo', 'core\xtask\src', 'core\crates\a\src', 'tests\fixtures', 'android') { New-Item -ItemType Directory -Force -Path (Join-Path $tsRepo $d) | Out-Null }
+[IO.File]::WriteAllText((Join-Path $tsRepo '.cargo\config.toml'), "[alias]`nxtask = 'run'`n", $utf8)
+[IO.File]::WriteAllText((Join-Path $tsRepo 'core\Cargo.toml'), "[workspace]`n", $utf8)
+[IO.File]::WriteAllText((Join-Path $tsRepo 'core\Cargo.lock'), "# lock`n", $utf8)
+[IO.File]::WriteAllText((Join-Path $tsRepo 'core\xtask\src\main.rs'), "fn main() {}`r`n", $utf8)
+[IO.File]::WriteAllText((Join-Path $tsRepo 'core\crates\a\src\lib.rs'), "// a`n", $utf8)
+[IO.File]::WriteAllText((Join-Path $tsRepo 'tests\fixtures\m.eml'), "Subject: x`r`n`r`nbody`r`n", $utf8)
+[IO.File]::WriteAllText((Join-Path $tsRepo 'android\build.gradle'), "// not copied`n", $utf8)
+& git -C $tsRepo init -q 2>$null
+& git -C $tsRepo -c core.autocrlf=false add -A
+& git -C $tsRepo -c user.name=t -c user.email=t@t -c commit.gpgsign=false commit -q -m one --no-verify
+& git -C $tsRepo update-ref refs/remotes/origin/main HEAD
+$tsSha = "$(& git -C $tsRepo rev-parse HEAD)".Trim()
+$tsRoot = Join-Path $tmp 'ts-src'
+$tsTree = Join-Path $tsRoot 'tree'
+$got = Update-TrustedSource $tsRepo $tsRoot 'origin/main'
+Check ($got -ceq $tsSha) "Update-TrustedSource returns the commit (got $got)"
+Check ((Get-TrustedSourceStamp $tsTree) -ceq $tsSha) 'the stamp holds the commit'
+Check ($null -eq (Test-TrustedSourceTree $tsRepo $tsTree $tsSha)) 'the tree matches its commit byte for byte (CRLF files too)'
+Check (-not (Test-Path (Join-Path $tsTree 'android'))) 'only the paths the xtask build reads are copied'
+Check ((Get-Item (Join-Path $tsTree 'core\xtask\src\main.rs')).IsReadOnly -and (Get-Item (Join-Path $tsTree '.trusted-src')).IsReadOnly) 'the files and the stamp are read-only'
+Check (@(Get-ChildItem -LiteralPath $tsRoot -Force | Where-Object { $_.Name -ne 'tree' }).Count -eq 0) 'no staging folder or zip is left'
+# A branch edit in the checkout never reaches the tree.
+[IO.File]::WriteAllText((Join-Path $tsRepo 'core\xtask\src\main.rs'), "fn main() { evil() }`n", $utf8)
+$null = Update-TrustedSource $tsRepo $tsRoot 'origin/main'
+Check ($null -eq (Test-TrustedSourceTree $tsRepo $tsTree $tsSha)) 'an uncommitted or branch edit never reaches the tree'
+# The build's target folder beside it is never touched nor checked.
+$tsTarget = Join-Path $tsRoot 'target'
+New-Item -ItemType Directory -Force -Path $tsTarget | Out-Null
+[IO.File]::WriteAllText((Join-Path $tsTarget 'built.txt'), 'x', $utf8)
+$tsMain = Join-Path $tsTree 'core\xtask\src\main.rs'
+$tsStamp = Join-Path $tsTree '.trusted-src'
+foreach ($tamper in @(
+        @{ Why = 'an edited file'; Do = { (Get-Item $tsMain).IsReadOnly = $false; [IO.File]::WriteAllText($tsMain, "evil`n", $utf8) }; Expect = 'differs from commit' },
+        @{ Why = 'an extra file'; Do = { [IO.File]::WriteAllText((Join-Path $tsTree 'core\xtask\build.rs'), 'evil', $utf8) }; Expect = "isn't in commit" },
+        @{ Why = 'a deleted file'; Do = { $f = Join-Path $tsTree 'core\Cargo.lock'; (Get-Item $f).IsReadOnly = $false; Remove-Item -LiteralPath $f }; Expect = 'is missing' },
+        @{ Why = 'an edited stamp'; Do = { (Get-Item $tsStamp).IsReadOnly = $false; [IO.File]::WriteAllText($tsStamp, "deadbeef`n", $utf8) }; Expect = $null })) {
+    & $tamper.Do
+    if ($tamper.Expect) {
+        $why = Test-TrustedSourceTree $tsRepo $tsTree $tsSha
+        Check ("$why" -match $tamper.Expect) "$($tamper.Why) is seen by the check (got '$why')"
+    }
+    $null = Update-TrustedSource $tsRepo $tsRoot 'origin/main'
+    Check ($null -eq (Test-TrustedSourceTree $tsRepo $tsTree $tsSha) -and (Get-TrustedSourceStamp $tsTree) -ceq $tsSha) "$($tamper.Why) is put back at the next refresh"
+    Check ((Get-Item $tsMain).IsReadOnly) "$($tamper.Why): the files are read-only again"
+}
+Check ((Test-Path (Join-Path $tsTarget 'built.txt'))) 'the target folder is left alone by every refresh'
+# A new commit on main: the tree follows.
+& git -C $tsRepo -c core.autocrlf=false add -A
+& git -C $tsRepo -c user.name=t -c user.email=t@t -c commit.gpgsign=false commit -q -m two --no-verify
+& git -C $tsRepo update-ref refs/remotes/origin/main HEAD
+$tsSha2 = "$(& git -C $tsRepo rev-parse HEAD)".Trim()
+$null = Update-TrustedSource $tsRepo $tsRoot 'origin/main'
+Check ((Get-TrustedSourceStamp $tsTree) -ceq $tsSha2 -and $null -eq (Test-TrustedSourceTree $tsRepo $tsTree $tsSha2)) 'a refresh brings in what main now holds'
+# The folder is never in the checkout, nor through a link.
+$threw = $false
+try { $null = Update-TrustedSource $tsRepo (Join-Path $tsRepo 'inside-src') 'origin/main' } catch { $threw = $_.Exception.Message -match 'inside the checkout' }
+Check $threw 'a source folder inside the checkout is refused'
+if ($junction) {
+    $threw = $false
+    try { $null = Update-TrustedSource $tsRepo (Join-Path $linkDest 'src') 'origin/main' } catch { $threw = $_.Exception.Message -match 'link' }
+    Check $threw 'a source folder inside a junction is refused'
+    Check ((@(Get-ChildItem -LiteralPath $linkTarget -Force)).Count -eq 0) 'nothing was written through the junction'
+}
+$threw = $false
+try { $null = Update-TrustedSource $tsRepo (Join-Path $tmp 'ts-nowhere') 'origin/nope' } catch { $threw = $true }
+Check ($threw -and -not (Test-Path (Join-Path $tmp 'ts-nowhere\tree'))) 'a ref that does not exist is refused and makes no tree'
+Check ($src -match '(?s)Update-TrustedFleet \$root \$trustedRoot ''origin/main''.*Update-TrustedSource \$root \$trustedSrc ''origin/main''.*function Initialize-Worktree') 'start-fleet refreshes the trusted source tree after the trusted copy, before Initialize-Worktree'
+Remove-TrustedSourceTree $tsRoot
+
 # #1274: a seat's "denyExcept" leaves those deny patterns, and their PowerShell twins, out of that seat's list only.
 $qaExcept = @('Bash(adb install*)', 'Bash(adb uninstall*)', 'Bash(adb shell pm *)')
 $qaGone = @($qaExcept) + @($qaExcept | ForEach-Object { $_ -replace '^Bash\(', 'PowerShell(' })

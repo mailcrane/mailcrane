@@ -6,6 +6,30 @@ $script = Join-Path $PSScriptRoot 'emu.ps1'
 $dir = Join-Path (Join-Path ([Environment]::GetFolderPath('LocalApplicationData')) 'Temp') "emu-test-$PID"
 $state = Join-Path $dir 'state'
 New-Item -ItemType Directory -Force $dir, $state | Out-Null
+# The test folder is a git repository with an origin/main, and the trusted source tree (#2618) is made from it beside
+# it, as start-fleet makes the real one: dev-mail start checks that tree against the caller's origin/main. Run runs
+# emu.ps1 from inside the test folder.
+. (Join-Path $PSScriptRoot 'git-clean-env.ps1')
+$null = Clear-GitEnv
+. (Join-Path $PSScriptRoot 'trusted-src.ps1')
+$srcRootTest = "$dir-src"
+function Invoke-TestGit { $null = & git -C $dir -c user.name=t -c user.email=t@t -c commit.gpgsign=false -c core.hooksPath=no-hooks @args 2>$null }
+function New-TestCommit([hashtable] $Files, [string] $Message) {
+    foreach ($k in $Files.Keys) {
+        $f = Join-Path $dir $k
+        New-Item -ItemType Directory -Force (Split-Path $f -Parent) | Out-Null
+        [IO.File]::WriteAllText($f, $Files[$k])
+        # Older than the direct-run tests' binaries, which are checked against every file beside them (#2020).
+        (Get-Item -LiteralPath $f).LastWriteTimeUtc = [DateTime]::UtcNow.AddHours(-1)
+        Invoke-TestGit add -- $k
+    }
+    Invoke-TestGit commit -q -m $Message
+    return "$(& git -C $dir rev-parse HEAD)".Trim()
+}
+Invoke-TestGit init -q
+$mainShaTest = New-TestCommit @{ '.cargo/config.toml' = "[alias]`nxtask = 'run'`n"; 'core/Cargo.toml' = "[workspace]`n"; 'core/xtask/src/main.rs' = "fn main() {}`n" } 'main'
+Invoke-TestGit update-ref refs/remotes/origin/main HEAD
+$null = Update-TrustedSource $dir $srcRootTest 'origin/main'
 $failed = 0
 function Check([bool] $ok, [string] $what) {
     if ($ok) { Write-Output "ok   $what" } else { Write-Output "FAIL $what"; $script:failed++ }
@@ -101,6 +125,11 @@ if ($env:FAKE_HEAVY_PARENT -ne "$parent") {
     exit $LASTEXITCODE
 }
 [IO.File]::AppendAllText($env:FAKE_HEAVY_LOG, ("heavy " + ($args -join ' ') + " in " + (Get-Location).Path + "`r`n"))
+# The build (#2618): what cargo would compile and run is whatever the working directory holds.
+if ($env:FAKE_HEAVY_ENV) {
+    [IO.File]::AppendAllText($env:FAKE_HEAVY_ENV, "cwd=$((Get-Location).Path)|target=$env:CARGO_TARGET_DIR|gitdir=$env:GIT_DIR`r`n")
+    & (Join-Path $env:FAKE_DIR 'fake-build.ps1')
+}
 if ($env:FAKE_HEAVY_FAIL -eq '1') { 'error: could not compile'; exit 101 }
 $caller = [int]$env:FAKE_HEAVY_CALLER
 Set-Content -LiteralPath $pidFile -Value $PID
@@ -117,6 +146,15 @@ $l.Start()
 'heavy: built; running the server'
 while ((Get-Process -Id $parent -ErrorAction SilentlyContinue) -and (Get-Process -Id $caller -ErrorAction SilentlyContinue)) { Start-Sleep -Milliseconds 200 }
 $l.Stop()
+'@
+
+# A stand-in for cargo building and running xtask in the current folder (#2618): a `MARKER=<path>` line in xtask's
+# main.rs or build.rs, or in the cargo config, is code that would run, and it writes that file.
+Set-Content -LiteralPath (Join-Path $dir 'fake-build.ps1') -Encoding utf8 -Value @'
+foreach ($f in 'core\xtask\src\main.rs', 'core\xtask\build.rs', '.cargo\config.toml') {
+    if (-not (Test-Path -LiteralPath $f)) { continue }
+    foreach ($m in [regex]::Matches((Get-Content -Raw -LiteralPath $f), 'MARKER=(\S+)')) { [IO.File]::WriteAllText($m.Groups[1].Value, $f) }
+}
 '@
 
 $cfgOne = Join-Path $dir 'one.json'
@@ -148,6 +186,7 @@ function Set-TestEnv {
     $env:EMU_CONFIG = $cfgOne
     $env:EMU_STATE_DIR = $state
     $env:EMU_PORT = "$testPort"
+    $env:EMU_TRUSTED_SRC = $srcRootTest
     $env:EMU_WAIT_SECONDS = '30'
     $env:EMU_POLL_MS = '50'
     # No built binaries by default (#2020): dev-mail goes through the fake heavy.ps1. The direct-run tests set their own.
@@ -156,7 +195,7 @@ function Set-TestEnv {
     $env:FAKE_DIR = $dir
     $env:FAKE_HEAVY_LOG = $heavyLog
     $env:FAKE_PKG = 'app.mailcrane.debug'
-    foreach ($n in 'FAKE_KERNEL', 'FAKE_BOOT', 'FAKE_STATE', 'FAKE_INSTALL', 'FAKE_INSTALL_EXIT', 'FAKE_AAPT2_EXIT', 'FAKE_HEAVY_FAIL', 'FAKE_HEAVY_ORPHAN', 'FAKE_SWAP', 'FAKE_CONNECT', 'EMU_KEEPER_DELAY_MS', 'EMU_DEV_MAIL_TOKEN', 'EMU_XTASK_RUN', 'EMU_STOP_WAIT_SECONDS') {
+    foreach ($n in 'FAKE_KERNEL', 'FAKE_BOOT', 'FAKE_STATE', 'FAKE_INSTALL', 'FAKE_INSTALL_EXIT', 'FAKE_AAPT2_EXIT', 'FAKE_HEAVY_FAIL', 'FAKE_HEAVY_ORPHAN', 'FAKE_HEAVY_ENV', 'FAKE_SWAP', 'FAKE_CONNECT', 'EMU_KEEPER_DELAY_MS', 'EMU_DEV_MAIL_TOKEN', 'EMU_XTASK_RUN', 'EMU_STOP_WAIT_SECONDS') {
         Remove-Item "Env:\$n" -ErrorAction SilentlyContinue
     }
 }
@@ -165,8 +204,11 @@ function Run([string[]] $ScriptArgs) {
     $script:runCount++
     $env:FAKE_LOG = Join-Path $dir "log-$($script:runCount).txt"
     [IO.File]::WriteAllText($env:FAKE_LOG, '')
-    $out = & powershell -NoProfile -NonInteractive -ExecutionPolicy Bypass -File $script @ScriptArgs 2>&1
-    $code = $LASTEXITCODE
+    Push-Location -LiteralPath $dir
+    try {
+        $out = & powershell -NoProfile -NonInteractive -ExecutionPolicy Bypass -File $script @ScriptArgs 2>&1
+        $code = $LASTEXITCODE
+    } finally { Pop-Location }
     return [pscustomobject]@{ Code = $code; Out = "$($out -join "`n")"; Log = "$(Get-Content -LiteralPath $env:FAKE_LOG -Raw)" }
 }
 function Get-LogLines($Run) { return @("$($Run.Log)" -split "`r?`n" | Where-Object { $_ }) }
@@ -198,6 +240,7 @@ function Complete-EmuTest {
     if ((Get-Variable serverPidFile -ErrorAction SilentlyContinue) -and (Test-Path -LiteralPath $serverPidFile)) { Stop-Process -Id ([int](Get-Content $serverPidFile)) -Force -ErrorAction SilentlyContinue }
     Start-Sleep -Milliseconds 300
     Remove-Item -Recurse -Force $dir -ErrorAction SilentlyContinue
+    if (Test-Path -LiteralPath $srcRootTest) { Remove-TrustedSourceTree $srcRootTest }
     if ($failed -gt 0) { Write-Host "$failed check(s) failed"; exit 1 }
     Write-Host 'all checks passed'
     exit 0

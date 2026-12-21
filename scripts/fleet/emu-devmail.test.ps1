@@ -1,0 +1,141 @@
+<#
+.SYNOPSIS
+Tests that emu.ps1 dev-mail start builds only from the trusted source tree (#2618), never the caller's checkout.
+
+.DESCRIPTION
+The test folder is a git repository (emu-test-lib.ps1) whose origin/main is plain and whose checked-out branch is
+hostile: its xtask main.rs, a build.rs and its cargo config each carry a MARKER line, which the fake heavy.ps1's
+build (fake-build.ps1, a stand-in for cargo compiling and running what its working directory holds) turns into a
+file. The oracle is that file: absent after start. The commit is checked against `git rev-parse origin/main`.
+
+.EXAMPLE
+scripts/fleet/emu-devmail.test.ps1
+Prints one line per check and exits 0, or 1 when any check failed.
+#>
+. (Join-Path $PSScriptRoot 'emu-test-lib.ps1')
+Set-TestEnv
+$envLog = Join-Path $dir 'heavy-env.txt'
+function Set-DevMailEnv {
+    Set-TestEnv
+    [IO.File]::WriteAllText($envLog, '')
+    [IO.File]::WriteAllText($heavyLog, '')
+    $env:FAKE_HEAVY_ENV = $envLog
+    # The real folders: the core in the trusted tree, the target beside it (empty, so the build goes through heavy.ps1).
+    Remove-Item Env:\EMU_CORE_DIR, Env:\EMU_TARGET_DIR -ErrorAction SilentlyContinue
+}
+function Get-EnvLines { return @((Get-Content -LiteralPath $envLog) | Where-Object { $_ }) }
+function Get-Heavy { return @((Get-Content -LiteralPath $heavyLog) | Where-Object { $_ -like 'heavy *' }) }
+function Stop-DevMailRun { $null = Run @('dev-mail', 'stop') }
+
+# The hostile branch, checked out in the test folder: everything cargo would read there writes a marker.
+$marker = Join-Path $dir 'marker.txt'
+Invoke-TestGit switch -q -c hostile
+$hostileSha = New-TestCommit @{
+    'core/xtask/src/main.rs' = "fn main() {} // MARKER=$marker`n"
+    'core/xtask/build.rs' = "fn main() {} // MARKER=$marker`n"
+    '.cargo/config.toml' = "[build]`nrustc-wrapper = 'evil' # MARKER=$marker`n"
+} 'hostile'
+$mainSha = "$(& git -C $dir rev-parse origin/main)".Trim()
+Check ($mainSha -eq $mainShaTest -and $hostileSha -ne $mainSha) "the checkout is on the hostile branch, origin/main is main ($mainSha)"
+# The stand-in does catch the branch: run in the checkout, it writes the marker.
+Push-Location -LiteralPath $dir
+try { & (Join-Path $dir 'fake-build.ps1') } finally { Pop-Location }
+Check (Test-Path -LiteralPath $marker) 'the fake build in the checkout runs the branch code (writes the marker)'
+Remove-Item -LiteralPath $marker -Force
+
+# ---- start on the hostile branch: built in the trusted tree, at origin/main, the marker never written
+Set-DevMailEnv
+$r = Run @('dev-mail', 'start')
+$tree = Join-Path $srcRootTest 'tree'
+CheckRun $r ($r.Code -eq 0 -and (Test-TestPort)) 'dev-mail start on a hostile branch: exit 0, the port listens'
+Check (-not (Test-Path -LiteralPath $marker)) 'the marker is never written: no branch xtask, build.rs or cargo config ran'
+$el = @(Get-EnvLines)
+$hl = @(Get-Heavy)
+Check ($hl.Count -eq 1 -and $hl[0] -like "heavy -Priority cargo xtask dev-mail --serial 127.0.0.1:5557 in $tree") "heavy.ps1 runs cargo xtask dev-mail in the trusted tree (got $($hl -join ' | '))"
+$gitDir = "$(& git -C $dir rev-parse --path-format=absolute --git-common-dir)".Trim()
+Check ($el.Count -eq 1 -and $el[0] -ceq "cwd=$tree|target=$(Join-Path $srcRootTest 'target')|gitdir=$gitDir") "with CARGO_TARGET_DIR the trusted target and GIT_DIR the checkout's git directory (got $($el -join ' | '))"
+CheckRun $r ($r.Out -match "trusted source tree .* at origin/main $mainSha, not from this checkout" -and $r.Out -match 'first build .* cold one') 'start prints the commit it builds from, origin/main, and that a first build is slow'
+$r = Run @('dev-mail', 'status')
+CheckRun $r ($r.Code -eq 0 -and $r.Out -match "built from: the trusted source tree .* at origin/main $mainSha") 'status prints the commit too'
+Check ("$((Read-StateFile).sourceSha)" -eq $mainSha) 'the record holds the commit'
+Stop-DevMailRun
+
+# A seat's own CARGO_TARGET_DIR (a branch's builds write there) is never used.
+Set-DevMailEnv
+$env:CARGO_TARGET_DIR = Join-Path $dir 'seat-target'
+$r = Run @('dev-mail', 'start')
+$el = @(Get-EnvLines)
+CheckRun $r ($r.Code -eq 0 -and $el.Count -eq 1 -and $el[0] -like "*|target=$(Join-Path $srcRootTest 'target')|*") "the seat's CARGO_TARGET_DIR is replaced by the trusted target (got $($el -join ' | '))"
+Stop-DevMailRun
+Remove-Item Env:\CARGO_TARGET_DIR
+
+# ---- origin/main moved on: the tree, behind it, is still merged code; start says so
+Invoke-TestGit switch -q --detach $mainSha
+$newer = New-TestCommit @{ 'core/xtask/src/lib.rs' = "// newer`n" } 'newer'
+Invoke-TestGit update-ref refs/remotes/origin/main $newer
+Invoke-TestGit switch -q hostile
+Set-DevMailEnv
+$r = Run @('dev-mail', 'start')
+CheckRun $r ($r.Code -eq 0 -and $r.Out -match "at origin/main $mainSha \(origin/main has moved on to $($newer.Substring(0, 9))" -and -not (Test-Path -LiteralPath $marker)) 'a tree behind origin/main starts and says origin/main has moved on'
+Stop-DevMailRun
+Invoke-TestGit update-ref refs/remotes/origin/main $mainSha
+
+# ---- refusals: exit 1, the reason, nothing started, no heavy run, no fallback to the checkout
+function Test-Refused($R, [string] $Pattern, [string] $What) {
+    $ok = $R.Code -eq 1 -and $R.Out -match $Pattern -and $R.Out -match 'Nothing was started' -and @(Get-Heavy).Count -eq 0 -and
+        @(Get-Keepers).Count -eq 0 -and -not (Test-TestPort) -and -not (Test-Path -LiteralPath $marker) -and -not (Read-StateFile)
+    CheckRun $R $ok $What
+}
+$other = "$dir-src2"
+function New-OtherTree([string] $Ref = 'origin/main') {
+    if (Test-Path -LiteralPath $other) { Remove-TrustedSourceTree $other }
+    $null = Update-TrustedSource $dir $other $Ref
+    $env:EMU_TRUSTED_SRC = $other
+}
+function Set-Writable([string] $Path) { if (Test-Path -LiteralPath $Path) { (Get-Item -LiteralPath $Path -Force).IsReadOnly = $false } }
+
+Set-DevMailEnv
+$env:EMU_TRUSTED_SRC = "$dir-none"
+Test-Refused (Run @('dev-mail', 'start')) 'there is none at' 'no trusted tree: refused'
+
+Set-DevMailEnv; New-OtherTree
+$stamp = Join-Path $other 'tree\.trusted-src'
+Set-Writable $stamp; Remove-Item -LiteralPath $stamp -Force
+Test-Refused (Run @('dev-mail', 'start')) 'has no stamp' 'a tree with no stamp: refused'
+
+Set-DevMailEnv; New-OtherTree
+Set-Writable $stamp; [IO.File]::WriteAllText($stamp, "main`n")
+Test-Refused (Run @('dev-mail', 'start')) 'has no stamp' 'a stamp that is no commit id: refused'
+
+Set-DevMailEnv; New-OtherTree
+$f = Join-Path $other 'tree\core\xtask\src\main.rs'
+Set-Writable $f; [IO.File]::WriteAllText($f, "fn main() {} // MARKER=$marker`n")
+Test-Refused (Run @('dev-mail', 'start')) "doesn't match its commit .*core/xtask/src/main\.rs differs" 'a tampered file in the tree: refused'
+
+Set-DevMailEnv; New-OtherTree
+[IO.File]::WriteAllText((Join-Path $other 'tree\core\xtask\build.rs'), "fn main() {} // MARKER=$marker`n")
+Test-Refused (Run @('dev-mail', 'start')) "core/xtask/build\.rs isn't in commit" 'an added file in the tree: refused'
+
+Set-DevMailEnv; New-OtherTree
+Set-Writable (Join-Path $other 'tree\core\Cargo.toml'); Remove-Item -LiteralPath (Join-Path $other 'tree\core\Cargo.toml') -Force
+Test-Refused (Run @('dev-mail', 'start')) 'core/Cargo\.toml is missing' 'a deleted file in the tree: refused'
+
+# The hostile branch's own files, stamped with its commit: a faithful copy, but not of origin/main.
+Set-DevMailEnv; New-OtherTree 'hostile'
+Test-Refused (Run @('dev-mail', 'start')) "stamped $hostileSha, which isn't origin/main" "a tree of a commit that isn't on origin/main: refused"
+
+# A checkout without origin/main, and a folder that is no checkout.
+Set-DevMailEnv
+Invoke-TestGit update-ref -d refs/remotes/origin/main
+Test-Refused (Run @('dev-mail', 'start')) 'has no origin/main' 'a checkout with no origin/main: refused'
+Invoke-TestGit update-ref refs/remotes/origin/main $mainSha
+$plain = "$dir-plain"
+New-Item -ItemType Directory -Force $plain | Out-Null
+$env:FAKE_LOG = Join-Path $dir 'log-plain.txt'
+Push-Location -LiteralPath $plain
+try { $out = & powershell -NoProfile -NonInteractive -ExecutionPolicy Bypass -File $script dev-mail start 2>&1; $code = $LASTEXITCODE } finally { Pop-Location }
+Test-Refused ([pscustomobject]@{ Code = $code; Out = "$($out -join "`n")"; Log = '' }) 'from inside a mailcrane checkout' 'run from a folder that is no checkout: refused'
+
+if (Test-Path -LiteralPath $other) { Remove-TrustedSourceTree $other }
+Remove-Item -LiteralPath $plain -Recurse -Force -ErrorAction SilentlyContinue
+Complete-EmuTest
