@@ -185,10 +185,16 @@ for ($i = 0; $i -lt 50 -and $testPort -eq 0; $i++) {
     # On every IPv4 and IPv6 address, exclusively (#2650 self-review): a loopback-only probe would bind beside a
     # service that listens on 0.0.0.0 or [::] with that port.
     $free = $true
-    foreach ($a in [Net.IPAddress]::Any, [Net.IPAddress]::IPv6Any) {
-        $probe = New-Object Net.Sockets.TcpListener($a, $try)
-        $probe.ExclusiveAddressUse = $true
-        try { $probe.Start() } catch { $free = $false } finally { $probe.Stop() }
+    # IPv6 only where the machine has it: on a runner without it, the IPv4 probe is the whole check.
+    $addrs = @([Net.IPAddress]::Any)
+    if ([Net.Sockets.Socket]::OSSupportsIPv6) { $addrs += [Net.IPAddress]::IPv6Any }
+    foreach ($a in $addrs) {
+        $probe = $null
+        try {
+            $probe = New-Object Net.Sockets.TcpListener($a, $try)
+            $probe.ExclusiveAddressUse = $true
+            $probe.Start()
+        } catch { $free = $false } finally { if ($probe) { $probe.Stop() } }
     }
     if ($free) { $testPort = $try }
 }

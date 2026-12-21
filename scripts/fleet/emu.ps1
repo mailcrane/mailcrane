@@ -458,7 +458,8 @@ function Test-PortOpen([int] $Port = $script:port) {
 # The SYN isn't retried (SIO_TCP_INITIAL_RTO, TCP_INITIAL_RTO_NO_SYN_RETRANSMISSIONS): Windows otherwise answers
 # a refused loopback connect only after about 2 s of retries. Where the option is refused, the retries stay.
 # Windows also refuses a connect to a live server whose accept backlog is full (#2650 self-review), so a refused
-# connect is 'closed' only when no socket listens on the port either (Test-PortListener); one that does is 'open'.
+# connect is 'closed' only when no socket a 127.0.0.1 connect reaches listens on the port (Test-PortListener); one
+# that does is 'open'.
 function Get-PortState([int] $Port = $script:port, [int] $TimeoutMs = 5000) {
     $c = New-Object Net.Sockets.TcpClient
     try {
@@ -472,22 +473,19 @@ function Get-PortState([int] $Port = $script:port, [int] $TimeoutMs = 5000) {
         while ($e -and -not ($e -is [Net.Sockets.SocketException])) { $e = $e.InnerException }
         if (-not ($e -and $e.SocketErrorCode -eq [Net.Sockets.SocketError]::ConnectionRefused)) { return 'unknown' }
     } finally { $c.Close() }
-    switch (Test-PortListener $Port) {
-        'yes' { return 'open' }
-        'no' { return 'closed' }
-        default { return 'unknown' }
-    }
+    if ((Test-PortListener $Port) -eq 'yes') { return 'open' }
+    return 'closed'
 }
 
-# Whether a socket listens on $Port on any address: 'yes', 'no', or 'unknown' when the system can't be asked. With
-# no Get-NetTCPConnection at all (NetTCPIP missing), the refused connect is taken at its word: 'no'.
+# Whether a socket a 127.0.0.1 connect reaches (one on 127.0.0.1 or 0.0.0.0) listens on $Port: 'yes' or 'no'. A
+# listener on [::1], [::] or another address is someone else's and never makes stop wait (#2650 self-review). When
+# the system can't be asked (no Get-NetTCPConnection, or WMI not answering, as Test-Keeper also meets), the refused
+# connect is taken at its word: 'no', so stop still ends once the port refuses.
 function Test-PortListener([int] $Port) {
     if (-not (Get-Command Get-NetTCPConnection -ErrorAction SilentlyContinue)) { return 'no' }
-    $err = $null
-    $ls = @(Get-NetTCPConnection -State Listen -LocalPort $Port -ErrorAction SilentlyContinue -ErrorVariable err)
+    $ls = @(Get-NetTCPConnection -State Listen -LocalPort $Port -ErrorAction SilentlyContinue |
+        Where-Object { $_.LocalAddress -in '127.0.0.1', '0.0.0.0' })
     if ($ls.Count -gt 0) { return 'yes' }
-    # No listener is an ObjectNotFound error; any other error means the answer is not known.
-    if (@($err | Where-Object { $_.CategoryInfo.Category -ne 'ObjectNotFound' }).Count -gt 0) { return 'unknown' }
     return 'no'
 }
 
@@ -747,13 +745,15 @@ function Invoke-HeavyStatus {
 }
 
 # True once two reads in a row find the port closed (#2650): a refused connect, never a timeout (Get-PortState).
-# An 'unknown' read starts the count again. One closed read at the deadline gets one more read.
+# An 'unknown' read starts the count again. One closed read at the deadline gets one more read. Each connect waits
+# at most the time left (at least 250 ms), so the wait ends near $Seconds (#2650 self-review).
 function Wait-PortClosed([int] $Seconds) {
     if ($null -ne $stopWait) { $Seconds = [Math]::Min($Seconds, $stopWait) }
     $deadline = [DateTime]::UtcNow.AddSeconds($Seconds)
     $closedReads = 0
     do {
-        if ((Get-PortState) -eq 'closed') {
+        $left = [int]($deadline - [DateTime]::UtcNow).TotalMilliseconds
+        if ((Get-PortState -TimeoutMs ([Math]::Min(5000, [Math]::Max(250, $left)))) -eq 'closed') {
             $closedReads++
             if ($closedReads -ge 2) { return $true }
         } else { $closedReads = 0 }
