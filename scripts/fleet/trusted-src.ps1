@@ -67,12 +67,16 @@ function Start-TrustedGit([string] $Repo, [string[]] $GitArgs, [switch] $Stdin) 
     $psi.RedirectStandardOutput = $true
     $psi.RedirectStandardError = $true
     $psi.CreateNoWindow = $true
-    if (-not $Stdin) {
+    # Whether a redirected stdin would start with a BOM (see below); a failed read means no console, so no BOM to swap.
+    $bom = $false
+    if ($Stdin) { try { $bom = [Console]::InputEncoding.GetPreamble().Length -ne 0 } catch { $bom = $false } }
+    if (-not $bom) {
         $p = [Diagnostics.Process]::Start($psi)
     } else {
         # .NET Framework wraps a redirected stdin in a writer of the console's input encoding and flushes it at once, so
         # with a UTF-8 console that has a BOM (as on CI) the BOM goes to git ahead of the first request, which git then
-        # can't find (#2618 CI). Started with a BOM-less encoding, so only the bytes written here reach it.
+        # can't find (#2618 CI). Started with a BOM-less encoding, so only the bytes written here reach it. Swapped only
+        # when it would write one (#2618 review): with no console the setter throws, and then nothing needs swapping.
         $kept = [Console]::InputEncoding
         try {
             [Console]::InputEncoding = New-Object Text.UTF8Encoding $false
