@@ -2331,6 +2331,35 @@ async fn a_lowered_uidnext_after_a_search_stored_an_old_match_fetches_only_new_m
     assert_eq!(stored_uidnext(&store, folder), Some(62));
 }
 
+/// #2516 self-review: a server that sends a `UIDNEXT` far too high once
+/// doesn't keep the next syncs from fetching the mail under it, and the
+/// stored `UIDNEXT` comes back down to the server's.
+#[tokio::test]
+async fn a_uidnext_sent_too_high_once_doesnt_stop_new_mail() {
+    let imap = fake(10, Some(Quirk::NoQresync), &[]).await;
+    let (store, account, folder) = setup();
+    let events = Events::default();
+    let mut session = connect(&imap).await;
+    synced(&store, &mut session, &events, account, folder).await;
+
+    let liar = FakeImap::builder()
+        .user(USER, PASSWORD)
+        .mailbox(imap.mailbox())
+        .quirk(Quirk::NoQresync)
+        .fault(Fault::SelectUidnextOnce(1_000_000))
+        .start()
+        .await
+        .expect("fake imap starts");
+    let mut session = connect(&liar).await;
+    sync_changes(&store, &mut session, &events, account, folder).await;
+
+    imap.mailbox().deliver(INBOX, raw(11)).await;
+    let report = sync_changes(&store, &mut session, &events, account, folder).await;
+    assert_eq!(report.new, 1);
+    assert_eq!(stored_uids(&store, folder), server_uids(&imap).await);
+    assert_eq!(stored_uidnext(&store, folder), Some(12));
+}
+
 /// #2624: a server search in a folder that has fallen behind stores its
 /// newest match, above the stored `UIDNEXT`. The next sync still goes on
 /// from the stored `UIDNEXT`, so every message between is stored, with each
