@@ -500,8 +500,9 @@ pub fn delete(store: &Store, fingerprint: &str) -> Result<bool, PgpError> {
 /// user ID, a renewed expiry) updates only that row, so its signatures are merged in on read, the
 /// union of both copies with only what the primary key signed kept
 /// ([`mailcrane_pgp::merge_public`]); the wrapped secret itself is never rewritten here. A row of
-/// another key is [`PgpError::SecretDamaged`], never mixed in; a row that no longer parses (or is
-/// too large to merge) leaves the key as it was wrapped.
+/// another key is [`PgpError::SecretDamaged`], never mixed in; a row that no longer parses, is too
+/// large to merge or can't be rebuilt into the key leaves the key as it was wrapped, with a warning
+/// logged.
 pub fn secret_key(
     store: &Store,
     kw: &dyn KeyWrap,
@@ -521,10 +522,17 @@ pub fn secret_key(
     if secret.info().fingerprint != fingerprint {
         return Err(PgpError::SecretDamaged);
     }
-    match mailcrane_pgp::merge_public(&secret.public_key_bytes()?, &row.public_key) {
-        Ok(merged) => Ok(secret.with_public_signatures(&merged)?),
+    let merged = mailcrane_pgp::merge_public(&secret.public_key_bytes()?, &row.public_key)
+        .and_then(|merged| secret.with_public_signatures(&merged));
+    match merged {
+        Ok(merged) => Ok(merged),
         Err(KeyError::DifferentKey) => Err(PgpError::SecretDamaged),
-        Err(_) => Ok(secret),
+        Err(e) => {
+            // The error's kind only, never key data (AGENTS.md §4): a revocation only the row
+            // holds isn't on the key returned.
+            tracing::warn!(error = %e, "pgp: the stored public key was not merged into the secret key");
+            Ok(secret)
+        }
     }
 }
 
