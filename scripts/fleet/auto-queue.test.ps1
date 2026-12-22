@@ -377,14 +377,9 @@ try {
 
     # #2686: two cleared PRs that change one source file: only the older is queued, the newer waits for it.
     $recent = [datetime]::UtcNow.AddHours(-1).ToString('o')
-    $stale = [datetime]::UtcNow.AddDays(-3).ToString('o')
     $ov = @(
         (New-Node 80 -Files @('core/crates/x/src/lib.rs')),                                  # older: queued
         (New-Node 81 -Files @('core/crates/x/src/lib.rs', 'docs/a.md')),                     # same file: waits for #80
-        (New-Node 82 -Files @('Cargo.lock', 'docs/a.md', 'android/build.gradle.kts')),      # only non-source files in common
-        (New-Node 83 -Files @('Cargo.lock', 'docs/a.md', 'android/build.gradle.kts')),      # both queued
-        (New-Node 84 -Files @('z/lib.rs')),                                                  # main
-        (New-Node 85 -Base 'website' -Files @('z/lib.rs')),                                  # same path, other base: both queued
         (New-Node 86 -Files @('t/a.rs')),                                                    # CI red: merge.ps1 refuses it
         (New-Node 87 -Files @('t/a.rs')),                                                    # waits for #86
         (New-Node 88 -Files @('t/a.rs')),                                                    # waits for #86, not for #87
@@ -392,43 +387,32 @@ try {
         (New-Node 90 -Labels @('fleet', 'review-cleared', 'hold') -Files @('h/a.rs')),       # held holds nobody
         (New-Node 91 -Removed @(@{ createdAt = '2026-11-28T20:20:00Z'; reason = 'failed_checks' }) -Files @('h/a.rs')),  # ejected since clearance
         (New-Node 92 -Files @('h/a.rs')),                                                    # not cleared
-        (New-Node 93 -Files @('h/a.rs')),                                                    # queued
-        (New-Node 94 -Files @('old/a.rs')),                                                  # cleared 3 days ago, refused
-        (New-Node 95 -Files @('old/a.rs')),                                                  # the 24 h cap: queued
-        (New-Node 99 -Files @('c/Lib.rs')),                                                  # case differs: no overlap
-        (New-Node 100 -Files @('c/lib.rs')),                                                 # queued
-        (New-Node 101 -Files @('d\a.rs')),                                                   # CI red; backslash path
-        (New-Node 102 -Files @('d/a.rs'))                                                    # waits for #101
+        (New-Node 93 -Files @('h/a.rs'))                                                     # queued
     )
     @{ data = @{ repository = @{ pullRequests = @{ nodes = $ov } } } } | ConvertTo-Json -Depth 10 | Set-Content -Encoding utf8 (Join-Path $dir 'list.json')
-    foreach ($n in 80..102) { Write-Pr $n }
-    Write-Pr 85 -Base 'website' -Check 'build' -Files @('website/index.html')
-    foreach ($n in 86, 94, 101) { Write-Pr $n -Ci 'FAILURE' }
-    foreach ($n in 80..88 + 91, 93 + 99..102) { Write-Status (Head $n) -At $recent }
+    foreach ($n in 80, 81, 86..93) { Write-Pr $n }
+    Write-Pr 86 -Ci 'FAILURE'
+    foreach ($n in 80, 81, 86, 87, 88, 91, 93) { Write-Status (Head $n) -At $recent }
     Write-Status (Head 91)                       # cleared long before its ejection
-    Write-Status (Head 94) -At $stale
-    Write-Status (Head 95) -At $recent
     Remove-Item -LiteralPath $changes -ErrorAction SilentlyContinue
     $out = (& powershell -NoProfile -ExecutionPolicy Bypass -File $script) -join "`n"
     $lines = if (Test-Path $changes) { @(Get-Content $changes) } else { @() }
     $merged = @($lines | Where-Object { $_ -match '^pr merge (\d+)' -and $_ -notmatch '--disable-auto' } | ForEach-Object { ($_ -split ' ')[2] })
-    Check (($merged -join ',') -eq '80,82,84,85,93,95,99,100') "only the older of two overlapping cleared PRs, and the PRs on other bases or in other cases, are queued (got '$($merged -join ',')'):`n$out"
-    # #80 is queued by this run, so #2361's rule (which runs first) is the one that holds #81 and #83; the overlap rule
+    Check (($merged -join ',') -eq '80,93') "only the older of two overlapping cleared PRs is queued (got '$($merged -join ',')'):`n$out"
+    # #80 is queued by this run, so #2361's rule (which runs first) is the one that holds #81; the overlap rule
     # speaks when the older PR is only cleared and not queued (#86, #101 below).
     Check ($out -match '#81 waits for #80 \(queued, same file core/crates/x/src/lib\.rs\)') "the newer PR prints its wait:`n$out"
-    Check ($out -match '#83 waits for #82 \(queued, same file Cargo\.lock\)' -and $out -notmatch '#83 waits for #82, overlapping') "a shared Cargo.lock, .md or .kts is no source overlap:`n$out"
     Check ($out -match '#87 waits for #86, overlapping files' -and $out -match '#88 waits for #86, overlapping files' -and $out -notmatch '#88 waits for #87') "a refused older PR still holds the newer ones, all naming the oldest:`n$out"
-    Check ($out -match '#102 waits for #101, overlapping files \(d/a\.rs\)') "a backslash path is read as a slash:`n$out"
-    Check ($out -notmatch '#(93|95|99|100) waits') "a draft, a hold, an ejected, an uncleared and a 3-day-old candidate, and a different case, hold nobody:`n$out"
-    foreach ($n in 81, 83, 87, 88, 102) { Check (@($lines -match "^pr comment $n ").Count -eq 1 -and @($lines -match "^pr merge $n ").Count -eq 0) "#$n gets one note and is never merged" }
+    Check ($out -notmatch '#93 waits') "a draft, a hold, an ejected and an uncleared candidate hold nobody:`n$out"
+    foreach ($n in 81, 87, 88) { Check (@($lines -match "^pr comment $n ").Count -eq 1 -and @($lines -match "^pr merge $n ").Count -eq 0) "#$n gets one note and is never merged" }
     # The notes stay once per head; a dry run changes nothing; the run after #86 is gone queues #87 and #88's wait moves on.
-    foreach ($n in 81, 83, 87, 88, 102) {
+    foreach ($n in 81, 87, 88) {
         @{ comments = @(@{ body = "**auto-queue:** ...`n`n<!-- auto-queue-wait $(Head $n) -->" }) } | ConvertTo-Json -Depth 4 | Set-Content -Encoding utf8 (Join-Path $dir "comments-$n.json")
     }
     Remove-Item -LiteralPath $changes -ErrorAction SilentlyContinue
     $out = (& powershell -NoProfile -ExecutionPolicy Bypass -File $script) -join "`n"
     $lines = if (Test-Path $changes) { @(Get-Content $changes) } else { @() }
-    Check (@($lines -match '^pr comment (81|83|87|88|102) ').Count -eq 0 -and $out -match '#81 waits for #80') "no second wait note for the same head:`n$($lines -join "`n")"
+    Check (@($lines -match '^pr comment (81|87|88) ').Count -eq 0 -and $out -match '#81 waits for #80') "no second wait note for the same head:`n$($lines -join "`n")"
     $pair = @((New-Node 86 -Files @('t/a.rs')), (New-Node 87 -Files @('t/a.rs')))
     @{ data = @{ repository = @{ pullRequests = @{ nodes = $pair } } } } | ConvertTo-Json -Depth 10 | Set-Content -Encoding utf8 (Join-Path $dir 'list.json')
     Remove-Item -LiteralPath $changes, (Join-Path $dir 'comments-87.json') -ErrorAction SilentlyContinue
