@@ -332,7 +332,11 @@ fn notice_sender(store: &Store, kept: String, message: Option<MessageId>) -> Str
         Some(Ok(None)) | None => return kept_or_nothing(kept),
     };
     let Some(addr) = header.details.from_addr.as_deref() else {
-        return if unbacked("") { String::new() } else { kept_or_nothing(kept) };
+        return if unbacked("") {
+            String::new()
+        } else {
+            kept_or_nothing(kept)
+        };
     };
     if blank {
         return addr.to_owned();
