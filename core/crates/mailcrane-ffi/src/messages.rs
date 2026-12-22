@@ -979,7 +979,17 @@ pub(crate) fn get_message_with(
         account_id: account.map_or(0, |a| a.0),
         receipt_request: None,
     };
+    // Without the sender check (no body yet, or one that doesn't parse) no
+    // banner can name a look-alike, so the name is dropped as in the rows
+    // (#2674).
+    let row_name = || {
+        crate::sender::shown_sender_name(
+            d.from_name.as_deref().unwrap_or_default(),
+            d.from_addr.as_deref().unwrap_or_default(),
+        )
+    };
     let Some(raw) = raw else {
+        detail.from.name = row_name();
         return Ok(detail);
     };
     // Opened once per view (#1514): the other reads of this message are served from memory.
@@ -1149,6 +1159,9 @@ pub(crate) fn get_message_with(
         .filter(|(_, keep)| *keep)
         .map(|(l, _)| l.info)
         .collect();
+    if detail.sender_check.is_none() {
+        detail.from.name = row_name();
+    }
     Ok(detail)
 }
 
