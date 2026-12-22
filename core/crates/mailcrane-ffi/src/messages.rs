@@ -897,13 +897,16 @@ fn paragraph_direction_css() -> &'static str {
 /// A recipient as the reader shows it: the address as the reader shows the
 /// sender's ([`crate::sender::reader_addr`], #2672 self-review), so one that
 /// claims another organisation by itself shows only its real domain, or
-/// nothing without one.
-fn address(a: &mailcrane_mime::Address) -> MessageAddress {
-    MessageAddress {
+/// nothing without one. `None` when neither the name nor the address shows
+/// anything, so the list never holds an empty entry ("To: , Bob", #2672
+/// review).
+fn address(a: &mailcrane_mime::Address) -> Option<MessageAddress> {
+    let shown = MessageAddress {
         // "" for a name that shows nothing, so the address shows (#2625).
         name: crate::sender::name_line(a.name.as_deref().unwrap_or_default()),
         email: crate::sender::reader_addr(&a.email),
-    }
+    };
+    (!(shown.name.is_empty() && shown.email.is_empty())).then_some(shown)
 }
 
 /// A recipient as stored, for a printout (#2672 self-review): the whole
@@ -1162,8 +1165,8 @@ pub(crate) fn read_message(
                         .flatten();
                 }
             }
-            detail.to = parsed.to.iter().map(address).collect();
-            detail.cc = parsed.cc.iter().map(address).collect();
+            detail.to = parsed.to.iter().filter_map(address).collect();
+            detail.cc = parsed.cc.iter().filter_map(address).collect();
             addresses.to = parsed.to.iter().map(stored_address).collect();
             addresses.cc = parsed.cc.iter().map(stored_address).collect();
             match protected.body {

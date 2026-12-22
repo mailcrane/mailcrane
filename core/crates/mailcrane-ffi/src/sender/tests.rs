@@ -585,7 +585,8 @@ fn the_reader_reads_the_real_domain_as_the_check_does() {
 
 /// #2672 self-review: the reader's To and Cc show an address that claims
 /// another organisation by itself as the sender's: its real domain, or
-/// nothing without one.
+/// nothing without one. One with no name and nothing to show is left out,
+/// not shown as an empty entry (#2672 review).
 #[test]
 fn the_readers_recipients_show_no_address_claim() {
     let dir = tempfile::tempdir().expect("tempdir");
@@ -596,7 +597,7 @@ fn the_readers_recipients_show_no_address_claim() {
         .upsert_message_header(&header(folder, 1, "Ana", "ana@example.org"))
         .expect("insert");
     let raw = "From: Ana <ana@example.org>\r\n\
-               To: Your Bank <\"security@yourbank.example\"@attacker.example>, Bob <bob@example.com>\r\n\
+               To: <yourbank.example>, Your Bank <\"security@yourbank.example\"@attacker.example>, Bob <bob@example.com>\r\n\
                Cc: \"Support\" <yourbank.example>\r\n\
                Subject: Hi\r\n\r\nHi\r\n";
     assert!(store.store_body(id, raw.as_bytes(), 1).expect("body"));

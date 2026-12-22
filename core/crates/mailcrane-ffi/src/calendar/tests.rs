@@ -300,6 +300,9 @@ fn an_organizer_address_claiming_a_domain_by_itself_is_not_shown() {
             "security\u{FF20}yourbank.example@attacker.example",
             Some("attacker.example"),
         ),
+        // Nothing after the claim but a hidden character: no organiser line
+        // at all, never an empty one (#2672 review).
+        (5, "security\u{FF20}yourbank.example@\u{200B}", None),
     ] {
         let ics = ics.replace("mailto:mallory@example.com", &format!("mailto:{addr}"));
         let mut raw = b"From: mallory@example.com\r\nTo: alice@example.org\r\n\
