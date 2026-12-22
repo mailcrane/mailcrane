@@ -1405,6 +1405,13 @@ mod tests {
             row("Rec\u{200C}eipts", "rec@example.org", "Hi", 3),
             row("\u{202E}Eve", "eve@example.org", "Hi", 4),
             row("Ann\u{200D}", "end@example.org", "Hi", 5),
+            // #2631 review: a Hangul filler has a script but shows nothing.
+            row(
+                "Rec\u{3164}\u{200D}\u{3164}eipts",
+                "fil@example.org",
+                "Hi",
+                6,
+            ),
         ];
         let ids = store_rows(&path, fa, &rows, now);
         let detail = |prefix: &str, addr: &str| {
@@ -1419,6 +1426,11 @@ mod tests {
         assert_eq!(detail("per", "per@example.org"), persian);
         assert_eq!(detail("rec", "rec@example.org"), "Receipts");
         assert_eq!(detail("eve", "eve@example.org"), "Eve");
+        assert_eq!(
+            detail("fil", "fil@example.org"),
+            "Receipts",
+            "a joiner between fillers"
+        );
         assert_eq!(
             detail("end", "end@example.org"),
             "Ann",
@@ -1450,7 +1462,7 @@ mod tests {
         rule.conditions = vec![RuleConditionInfo::HasAttachment];
         let got = preview_rule(path, rule, fa.0, 10).expect("preview");
         let from: Vec<&str> = got.sample.iter().map(|r| r.from.as_str()).collect();
-        assert_eq!(from, [coder, persian, "Receipts", "Eve", "Ann"]);
+        assert_eq!(from, [coder, persian, "Receipts", "Eve", "Ann", "Receipts"]);
     }
 
     #[test]
