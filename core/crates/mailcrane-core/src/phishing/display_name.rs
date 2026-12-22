@@ -30,6 +30,15 @@ pub fn display_name_warning(name: &str, email: &str) -> Option<DisplayNameWarnin
     })
 }
 
+/// The organisation an address belongs to (#2667), by the rule
+/// [`display_name_warning`] compares with: the registrable domain of the
+/// part after the last `@`, in its ASCII (punycode) form and any case, so
+/// `bob@company.example` and `calendar@Corp.Company.Example` give the same.
+/// `None` without an `@`, or with nothing after it to compare.
+pub fn address_organisation(email: &str) -> Option<String> {
+    real_org(email)
+}
+
 /// The address or bare domain a From `name` shows when `email` gives it
 /// nothing to be checked against (#2665): no `@`, as with a missing or
 /// unparseable address, or no organisation after it. Any address or domain
