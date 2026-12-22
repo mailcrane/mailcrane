@@ -1540,9 +1540,11 @@ private fun IconReplyButton(
 }
 
 /**
- * The localised line above the quoted text, or the forward intro line. With no name, the sender is the address as the
- * reader shows it: an address that claims another organisation by itself shows only its real domain, or "Unknown
- * sender" with none (#2672 self-review), never an empty "On <date>,  wrote:".
+ * The localised line above the quoted text, or the forward intro line. The name is the one the rows show
+ * ([MessageDetail.quoteName], #2717), not the reader's, which keeps a look-alike only beside its banner: the reply's
+ * recipients see the line with no banner. With no name, the sender is the address as the reader shows it: an address
+ * that claims another organisation by itself shows only its real domain, or "Unknown sender" with none (#2672
+ * self-review), never an empty "On <date>,  wrote:".
  */
 internal fun quoteHeader(
     resources: Resources,
@@ -1553,7 +1555,7 @@ internal fun quoteHeader(
         ReplyKind.FORWARD -> resources.getString(R.string.forward_header)
         else -> {
             val sender =
-                message.from.name
+                message.quoteName
                     .ifBlank { message.from.email }
                     .ifBlank { resources.getString(R.string.message_unknown_sender) }
             val date = formatFullDate(message.date, ZoneId.systemDefault(), Locale.getDefault())

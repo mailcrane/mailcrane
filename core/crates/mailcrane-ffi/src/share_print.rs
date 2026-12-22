@@ -10,7 +10,7 @@ use std::sync::Arc;
 
 use crate::messages::{
     display_line, html_document, read_message, MessageAddress, MessageBody, MessageDetail,
-    Protected, ProtectedBody, StoredAddresses,
+    PrintAddresses, Protected, ProtectedBody,
 };
 use crate::sync::{SyncErrorKind, SyncFailure};
 
@@ -127,9 +127,10 @@ pub struct PrintLabels {
 /// Content-Security-Policy and `cid:` rewrite, and remote images only when
 /// `allow_remote` or the sender is trusted), with its folded quote unfolded
 /// and a header block at the top: Subject, From, To, Cc and Date, labelled
-/// and dated by `labels`, escaped. From shows the address alone when the
-/// reader's banner would flag the name (#2676). A plain-text message is its escaped text
-/// in a `<pre>`. `None` when the body isn't downloaded, or the message is
+/// and dated by `labels`, escaped. A name the reader's banner would flag
+/// is left out, From's (#2676) and each recipient's (#2718), and each
+/// address is the one the reader shows (#2722). A plain-text message is its
+/// escaped text in a `<pre>`. `None` when the body isn't downloaded, or the message is
 /// gone. It opens the message as the reader does, with the same store
 /// writes. Unwrapping a secret key may block, so call this off the main thread.
 #[uniffi::export]
@@ -209,13 +210,12 @@ fn with_header(doc: &str, header: &str, quoted: Option<&str>) -> String {
 /// app's language, so a right-to-left app prints the labels on the right; each
 /// value takes its own.
 ///
-/// The addresses are the stored ones, hidden characters marked (#2672
-/// self-review): the reader may show only an address's real domain, or
-/// none, where it claims another organisation by itself, but a printout is
-/// a record of what the message says. The From name is the rows' (#2676):
-/// one that claims another organisation is left out, as the printout has
-/// no banner to warn about it.
-fn print_header(d: &MessageDetail, stored: &StoredAddresses, labels: &PrintLabels) -> String {
+/// A printout has no banner and leaves the app, so its addresses are the
+/// ones the reader shows, hidden characters marked: only the real domain,
+/// or no address, for one that claims another organisation by itself
+/// (#2722, #2718). Every name is the rows' (#2676, #2718): one that claims
+/// another organisation is left out, and the address shows alone.
+fn print_header(d: &MessageDetail, stored: &PrintAddresses, labels: &PrintLabels) -> String {
     let mut rows = String::new();
     let mut row = |label: &str, value: &str| {
         if !value.is_empty() {

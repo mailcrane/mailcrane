@@ -343,12 +343,13 @@ fn print_of_an_empty_body_is_the_header() {
     assert_eq!(share(&path, id).text, "");
 }
 
-/// #2672 self-review: the printout names the stored addresses, hidden
-/// characters marked, even where the reader shows only an address's real
-/// domain (a claim through a second `@`) or nothing (one with no
-/// organisation): a printout is a record of what the message says.
+/// #2722, #2718: the printout names each address as the reader shows it,
+/// hidden characters marked: only the real domain for one that claims
+/// another organisation through a second `@`, and no address (nor entry,
+/// with no name) for one with no organisation. A printout has no banner, so
+/// it never prints the stored claim.
 #[test]
-fn print_names_the_stored_addresses() {
+fn print_names_the_addresses_the_reader_shows() {
     let (_dir, path, folder) = setup();
     let mut row = header(folder, 1, 1_795_593_600);
     row.from_name = Some("Your Bank".into());
@@ -361,19 +362,140 @@ fn print_names_the_stored_addresses() {
     let id = with_header_and_body(&path, &row, raw.as_bytes());
     let m = get_message(path.clone(), id, false).expect("message");
     assert_eq!(m.from.email, "attacker.example");
-    let doc = print(&path, id, false);
+    let table = header_table(&print(&path, id, false)).to_owned();
+    assert!(!table.contains("yourbank.example"), "{table}");
     assert!(
-        doc.contains("Your Bank &lt;security@yourbank.example@attacker.example&gt;"),
-        "{doc}"
+        table.contains(&td("Your Bank &lt;attacker.example&gt;")),
+        "{table}"
     );
     assert!(
-        doc.contains("yourbank.example, Bob &lt;bob@example.com&gt;"),
-        "{doc}"
+        table.contains(&td("Bob &lt;bob@example.com&gt;")),
+        "{table}"
     );
     assert!(
-        doc.contains("Cy &lt;&quot;cy@yourbank.example&quot;@attacker\u{FFFD}.example&gt;"),
-        "{doc}"
+        table.contains(&td("Cy &lt;attacker\u{FFFD}.example&gt;")),
+        "{table}"
     );
+}
+
+/// A header row's value cell holding exactly `value`.
+fn td(value: &str) -> String {
+    format!("<td dir=\"auto\" style=\"padding-block:0 2px\">{value}</td>")
+}
+
+/// The printed header row labelled `label`, or `None` without one.
+fn row_value(table: &str, label: &str) -> Option<String> {
+    let start = table.find(&format!("{label}</th>"))? + label.len() + "</th>".len();
+    let rest = table.get(start..)?;
+    let open = rest.find('>')? + 1;
+    let close = rest.find("</td>")?;
+    rest.get(open..close).map(str::to_owned)
+}
+
+/// #2722: a From address that claims an organisation by itself prints as
+/// the reader shows it: no address for one with no organisation (the name
+/// alone, as the rows keep it), the real domain for a claim through a
+/// second `@`; never the claimed domain. An ordinary address prints as
+/// before.
+#[test]
+fn print_from_row_matches_the_reader_for_a_self_claim() {
+    let cases = [
+        ("Your Bank", "yourbank.example", Some("Your Bank")),
+        ("", "yourbank.example", None),
+        (
+            "Your Bank",
+            "security@yourbank.example@attacker.example",
+            Some("Your Bank &lt;attacker.example&gt;"),
+        ),
+        (
+            "Your Bank",
+            "security@yourbank.example@attacker\u{AD}.example",
+            Some("Your Bank &lt;attacker\u{FFFD}.example&gt;"),
+        ),
+        (
+            "Ana",
+            "ana@example.com",
+            Some("Ana &lt;ana@example.com&gt;"),
+        ),
+        ("", "ana@example.com", Some("ana@example.com")),
+    ];
+    for (name, addr, want) in cases {
+        let (_dir, path, folder) = setup();
+        let mut row = header(folder, 1, 1_795_593_600);
+        row.from_name = Some(name.into());
+        row.from_addr = Some(addr.into());
+        let raw = format!(
+            "From: {name} <{addr}>\r\nTo: Bob <bob@example.com>\r\nSubject: Hi\r\n\
+             MIME-Version: 1.0\r\nContent-Type: text/html; charset=utf-8\r\n\r\n<p>Body</p>\r\n"
+        );
+        let id = with_header_and_body(&path, &row, raw.as_bytes());
+        let table = header_table(&print(&path, id, false)).to_owned();
+        assert_eq!(
+            row_value(&table, "From").as_deref(),
+            want,
+            "{addr:?}: {table}"
+        );
+        assert!(!table.contains("yourbank.example"), "{addr:?}: {table}");
+        // The reader's address, the oracle the issue names.
+        let m = get_message(path.clone(), id, false).expect("message");
+        let printed = row_value(&table, "From").unwrap_or_default();
+        if m.from.email.is_empty() {
+            assert!(
+                !printed.contains('@') && !printed.contains("&lt;"),
+                "{printed}"
+            );
+        } else {
+            assert!(printed.contains(&m.from.email), "{printed}");
+        }
+    }
+}
+
+/// #2718: a To or Cc name that claims another organisation prints as the
+/// address alone, in To and in Cc, as the rows drop a sender's: a printout
+/// has no banner. A harmless name and a name equal to its address print as
+/// before; a claim with no address leaves no entry. The reader's To and Cc
+/// give the same names as the printout.
+#[test]
+fn print_drops_a_look_alike_recipient_name() {
+    let claims = [
+        "security@yourbank.example",
+        "YourBank.Example.",
+        "\u{202E}moc.elpmaxe@oec",
+    ];
+    for claim in claims {
+        let (_dir, path, folder) = setup();
+        let row = header(folder, 1, 1_795_593_600);
+        let raw = format!(
+            "From: Ana <ana@example.org>\r\n\
+             To: \"{claim}\" <x@attacker.example>, Bob Jones <bob@example.org>\r\n\
+             Cc: \"{claim}\" <y@attacker.example>, \"bob@example.org\" <bob@example.org>, \
+             \"{claim}\" <no-at-sign>\r\n\
+             Subject: Hi\r\nMIME-Version: 1.0\r\n\
+             Content-Type: text/html; charset=utf-8\r\n\r\n<p>Body</p>\r\n"
+        );
+        let id = with_header_and_body(&path, &row, raw.as_bytes());
+        let table = header_table(&print(&path, id, false)).to_owned();
+        assert_eq!(
+            row_value(&table, "To").as_deref(),
+            Some("x@attacker.example, Bob Jones &lt;bob@example.org&gt;"),
+            "{claim:?}: {table}"
+        );
+        assert_eq!(
+            row_value(&table, "Cc").as_deref(),
+            Some("y@attacker.example, bob@example.org &lt;bob@example.org&gt;, no-at-sign"),
+            "{claim:?}: {table}"
+        );
+        assert!(
+            !table.to_lowercase().contains("yourbank"),
+            "{claim:?}: {table}"
+        );
+        assert!(!table.contains("elpmaxe"), "{claim:?}: {table}");
+        // The reader names the same recipients the same way.
+        let m = get_message(path.clone(), id, false).expect("message");
+        let names = |l: &[MessageAddress]| l.iter().map(|a| a.name.clone()).collect::<Vec<_>>();
+        assert_eq!(names(&m.to), ["", "Bob Jones"], "{claim:?}");
+        assert_eq!(names(&m.cc), ["", "bob@example.org", ""], "{claim:?}");
+    }
 }
 
 /// The printed header table alone.
