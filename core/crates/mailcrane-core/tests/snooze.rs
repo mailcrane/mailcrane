@@ -1978,6 +1978,8 @@ async fn a_sender_name_that_shows_nothing_wakes_as_its_address() {
                 &format!("\"{}Bob\" <pad@example.net>", "\u{2800}".repeat(1_000)),
                 "Pad",
             ),
+            // #2648: combining marks with no letter under them only float.
+            message("\"\u{336}\u{336}\u{300}\" <marks@example.net>", "Marks"),
             raw("Lunch", "lunch@example.net"),
         ]
     };
@@ -1993,7 +1995,7 @@ async fn a_sender_name_that_shows_nothing_wakes_as_its_address() {
         let inbox = folder(&store, account, "INBOX");
         snooze(&store, &visible(&store, inbox), WAKE, &Quiet).expect("snooze");
         if with_row {
-            assert_eq!(run_sync(&imap, &store, account, NOW).await.snoozed, 5);
+            assert_eq!(run_sync(&imap, &store, account, NOW).await.snoozed, 6);
             sync_all(&imap, &store, account).await;
         } else {
             let flaky = same_mailbox(
@@ -2001,7 +2003,7 @@ async fn a_sender_name_that_shows_nothing_wakes_as_its_address() {
                 vec![Fault::DropAfterCommandOnce("BODYSTRUCTURE".into())],
             )
             .await;
-            assert_eq!(run_sync(&flaky, &store, account, NOW).await.snoozed, 5);
+            assert_eq!(run_sync(&flaky, &store, account, NOW).await.snoozed, 6);
         }
 
         let woken = wake_due(&store, WAKE, &Quiet).expect("wake");
@@ -2021,6 +2023,7 @@ async fn a_sender_name_that_shows_nothing_wakes_as_its_address() {
                 ("Braille", "eve@example.net"),
                 ("Esc", "esc@example.net"),
                 ("Lunch", "Bob"),
+                ("Marks", "marks@example.net"),
                 ("Pad", "pad@example.net"),
                 ("Zwsp", "mallory@example.net"),
             ],

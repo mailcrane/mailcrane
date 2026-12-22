@@ -233,6 +233,9 @@ fn an_organizer_name_that_shows_nothing_is_no_name() {
         (1, "\u{200b}", ""),
         (2, " \u{200c}\u{200d}\u{2060} ", ""),
         (3, "می\u{200c}خواهم", "می\u{200c}خواهم"),
+        // #2648: marks with no letter under them only float.
+        (4, "\u{336}\u{336}\u{300}", ""),
+        (5, "Jose\u{301}", "Jose\u{301}"),
     ] {
         let ics = ics.replace("Mallory\u{202e}", cn);
         let mut raw = b"From: mallory@example.com\r\nTo: alice@example.org\r\n\

@@ -19,6 +19,7 @@ mod invisible;
 pub mod joiner;
 pub mod limits;
 pub mod listed;
+mod marks;
 mod model;
 pub mod org;
 pub mod protected;
@@ -55,6 +56,7 @@ pub use listed::{
     card_part, cid_url, forwarded_part_ids, is_listed, listed, listed_in_order, listed_part_ids,
     mentions_pgp, mentions_smime, protocol_parts, shown_html, CID_URL_PREFIX, SHOWN_IMAGE_TYPES,
 };
+pub use marks::is_non_spacing_mark;
 pub use model::{Address, AttachmentInfo, Disposition, ParsedMessage, Priority, UnsanitisedHtml};
 pub use quote::{split_html_quote, split_plain_quote};
 pub use snippet::{html_snippet, looks_like_html};
