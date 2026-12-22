@@ -1848,3 +1848,14 @@ fn mime_fixture(name: &str) -> Vec<u8> {
     );
     std::fs::read(&path).unwrap_or_else(|e| panic!("{path}: {e}"))
 }
+
+/// #2694 review: the window cap grows by the UIDs stored mail spans, not
+/// by how much is stored, so a few old matches far below the rest still
+/// cover every message between.
+#[test]
+fn the_uid_span_covers_sparse_mail() {
+    assert_eq!(super::uid_span(&[]), 0);
+    assert_eq!(super::uid_span(&[7]), 1);
+    assert_eq!(super::uid_span(&[5_000_000, 3, 4_999_999]), 4_999_998);
+    assert_eq!(super::uid_span(&[1, u32::MAX]), 4_294_967_295);
+}

@@ -2043,6 +2043,8 @@ async fn an_empty_search_of_a_window_below_exists_is_unanswered() {
 /// #2681: a hostile `EXISTS` of 4,294,967,295, with every window answered
 /// by a UID above the range, costs a bounded number of round trips, not a
 /// million: the scan stops at the window cap and says the rest is unread.
+/// It isn't `capped`: the windows below were never asked, so a caller that
+/// found nothing has no answer, not "nothing there" (#2694 review).
 #[tokio::test]
 async fn a_huge_exists_stops_the_sequence_scan_at_the_window_cap() {
     let windows = usize::try_from(crate::MAX_UID_WINDOWS * 4).expect("fits");
@@ -2053,25 +2055,26 @@ async fn a_huge_exists_stops_the_sequence_scan_at_the_window_cap() {
         .await
         .expect("scanned");
     assert!(scan.unanswered);
-    assert!(scan.capped);
+    assert!(!scan.capped);
     assert!(scan.uids.is_empty());
     assert_eq!(sent(&written).lines().count(), windows);
 }
 
-/// #2681 self-review: a caller that stores more than the cap's 4.2 million
-/// messages raises it by what it holds, so its folder is read to the end.
+/// #2681 self-review: a caller whose stored mail spans more than the cap's
+/// 4.2 million UIDs raises it by that span, so its folder is read to the
+/// end.
 #[tokio::test]
 async fn a_held_folder_raises_the_window_cap_by_what_it_holds() {
     let base = usize::try_from(crate::MAX_UID_WINDOWS * 4).expect("fits");
-    let held = 8 * 4096;
+    let span = 8 * 4096;
     let windows = base + 8;
     let answers = vec!["* SEARCH 4294967295\r\n"; windows + 1];
     let (mut session, written) = scan_script(&answers);
     let scan = session
-        .uid_search_newest_scan_held(u32::MAX, 1, 100, &[], usize::MAX, held)
+        .uid_search_newest_scan_held(u32::MAX, 1, 100, &[], usize::MAX, span)
         .await
         .expect("scanned");
-    assert!(scan.capped);
+    assert!(scan.unanswered && !scan.capped);
     assert_eq!(sent(&written).lines().count(), windows);
 }
 

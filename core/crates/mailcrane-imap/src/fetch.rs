@@ -30,11 +30,12 @@ const MAX_UID_ROUNDS: u32 = 4;
 /// beyond what the caller holds (#2681): the same budget as a UID scan's
 /// rounds, about 4.2 million messages, so a hostile `EXISTS` (up to
 /// 4,294,967,295) costs at most this many round trips, not a million. A
-/// caller that stores mail in the range adds a window per [`SEARCH_WINDOW`]
-/// of it ([`Session::uid_search_newest_scan_held`]), so a real folder of any
-/// size it has read is still scanned in full. A scan stopped here sets
-/// [`UidScan::unanswered`] and [`UidScan::capped`], as the UID scan's round
-/// cap does: a caller deletes nothing and stores nothing past it.
+/// caller adds a window per [`SEARCH_WINDOW`] UIDs its stored mail spans
+/// ([`Session::uid_search_newest_scan_held`]), so a real folder of any size
+/// it has read is still scanned in full. A scan stopped here sets
+/// [`UidScan::unanswered`] but not [`UidScan::capped`]: the windows below
+/// were never asked, so a caller deletes nothing, stores nothing past it,
+/// and with nothing found has no answer (#2694 review).
 const MAX_SEQ_WINDOWS: u32 = MAX_UID_WINDOWS * MAX_UID_ROUNDS;
 
 /// What a UID scan found, and where it stopped (#1506).
@@ -55,8 +56,7 @@ pub struct UidScan {
     /// missing from `uids` as gone, nor move past the gap (#1753).
     pub unanswered: bool,
     /// Whether `unanswered` is set only because a UID scan stopped at its
-    /// round cap, or a scan by sequence number at its window cap (#2681):
-    /// every window it asked was answered, so finding nothing
+    /// round cap: every window it asked was answered, so finding nothing
     /// there is a real "nothing found", not a server that didn't answer
     /// (#1923 review).
     pub capped: bool,
@@ -444,9 +444,9 @@ impl Session {
     /// with no answer it could read (#1753, #1923): then `uids` holds only
     /// what is above that window, and a caller must not take a UID it
     /// didn't find as expunged, nor store anything that moves past the gap.
-    /// `next` is always `None`; a UID scan stopped at its round cap, or one
-    /// by sequence number at [`MAX_SEQ_WINDOWS`], sets `unanswered` and
-    /// [`UidScan::capped`].
+    /// `next` is always `None`; a UID scan stopped at its round cap sets
+    /// `unanswered` and [`UidScan::capped`], one by sequence number stopped
+    /// at [`MAX_SEQ_WINDOWS`] only `unanswered`.
     pub async fn uid_search_newest_scan(
         &mut self,
         exists: u32,
@@ -459,12 +459,15 @@ impl Session {
             .await
     }
 
-    /// [`Session::uid_search_newest_scan`] for a caller that stores `held`
-    /// messages the scan passes over: the cap on windows by sequence number
-    /// grows by one per [`SEARCH_WINDOW`] of them (#2681 self-review), so a
-    /// folder of more than [`MAX_SEQ_WINDOWS`] windows that is really stored
-    /// is still read to its end, and a hostile `EXISTS` costs no more than
-    /// the store already holds.
+    /// [`Session::uid_search_newest_scan`] for a caller whose stored mail
+    /// spans `span` UIDs (its highest stored UID minus its lowest, plus
+    /// one): the cap on windows by sequence number grows by one per
+    /// [`SEARCH_WINDOW`] of them (#2681 self-review), so a folder of more
+    /// than [`MAX_SEQ_WINDOWS`] windows that is really stored is still read
+    /// to its end, and a hostile `EXISTS` costs no more than the stored UIDs
+    /// already allow. The span, not the count: mail stored sparsely (old
+    /// matches of a server search) still lies across every message between
+    /// (#2694 review).
     pub async fn uid_search_newest_scan_held(
         &mut self,
         exists: u32,
@@ -472,10 +475,10 @@ impl Session {
         high: u32,
         keys: &[SearchKey],
         want: usize,
-        held: usize,
+        span: usize,
     ) -> Result<UidScan, ImapError> {
         let held_windows =
-            u32::try_from(held.div_ceil(usize::try_from(SEARCH_WINDOW).unwrap_or(usize::MAX)))
+            u32::try_from(span.div_ceil(usize::try_from(SEARCH_WINDOW).unwrap_or(usize::MAX)))
                 .unwrap_or(u32::MAX);
         let max_windows = MAX_SEQ_WINDOWS.saturating_add(held_windows);
         let scan = self
@@ -548,7 +551,8 @@ impl Session {
         let mut windows = 0u32;
         loop {
             // A hostile `EXISTS` can't buy a million round trips (#2681):
-            // stop, and say the rest is unread.
+            // stop, and say the rest is unread: no window below was asked,
+            // so finding nothing here is no answer (#2694 review).
             if windows >= max_windows {
                 tracing::warn!(windows, "stopped the sequence scan at the window cap");
                 found.sort_unstable_by(|a, b| b.cmp(a));
@@ -556,7 +560,7 @@ impl Session {
                     uids: found,
                     next: None,
                     unanswered: true,
-                    capped: true,
+                    capped: false,
                 });
             }
             windows += 1;

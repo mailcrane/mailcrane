@@ -640,9 +640,9 @@ impl FolderSyncer<'_> {
             self.fetch_flags_windowed(&stored, Some(modseq)).await?
         };
         log_skipped(&fetched);
-        // The cap on windows grows with what is stored, so a real folder of
-        // any size is checked to its end; a hostile `EXISTS` costs at most
-        // what the store holds (#2681).
+        // The cap on windows grows with the UIDs the stored mail spans, so a
+        // real folder of any size is checked to its end; a hostile `EXISTS`
+        // costs at most what the stored UIDs allow (#2681, #2694 review).
         let scan = self
             .session
             .uid_search_newest_scan_held(
@@ -651,12 +651,12 @@ impl FolderSyncer<'_> {
                 cached.high,
                 &[],
                 usize::MAX,
-                stored.len(),
+                super::initial::uid_span(&[cached.low, cached.high]),
             )
             .await?;
         // A window with no answer (neither `* SEARCH` nor this command's
         // `* ESEARCH`), an empty answer where mail must be, or a scan
-        // stopped at the window cap (#2681) says nothing about what is
+        // stopped at a cap (#2681) says nothing about what is
         // left: delete nothing rather than every stored message in it
         // (#1753).
         let expunged: Vec<u32> = if scan.unanswered {

@@ -607,22 +607,22 @@ impl<'a> FolderSyncer<'a> {
             None => info.uidnext.saturating_sub(1),
         };
         // The scan passes over the stored mail above `below` first, so the
-        // window cap grows by what is stored (#2681).
-        let held = self.store.list_uids(folder)?.len();
-        let wanted = self.newest_uids(&info, below, count, held).await?;
+        // window cap grows by the UIDs it spans (#2681, #2694 review).
+        let span = uid_span(&self.store.list_uids(folder)?);
+        let wanted = self.newest_uids(&info, below, count, span).await?;
         self.fetch_batches(folder, &wanted).await
     }
 
     /// The newest `want` UIDs from `high` down to 1 that exist, newest
     /// first. Searched in windows, so a big folder never sends one
-    /// over-long answer (issue #282). `held` is how many stored messages
-    /// the scan passes over above `high` (#2681).
+    /// over-long answer (issue #282). `span` is how many UIDs the stored
+    /// mail the scan passes over above `high` spans ([`uid_span`], #2681).
     async fn newest_uids(
         &mut self,
         info: &SelectInfo,
         high: u32,
         want: usize,
-        held: usize,
+        span: usize,
     ) -> Result<Vec<u32>, SyncError> {
         // `* 0 EXISTS` is an empty folder: nothing to search (#1506).
         if info.is_empty() {
@@ -630,13 +630,14 @@ impl<'a> FolderSyncer<'a> {
         }
         let scan = self
             .session
-            .uid_search_newest_scan_held(info.exists, 1, high, &[], want, held)
+            .uid_search_newest_scan_held(info.exists, 1, high, &[], want, span)
             .await?;
         // A window with no answer stops the scan (#1923): what it found is
         // all above the gap, and `load_older` pages below the oldest stored
         // UID, so the gap is read later and nothing is skipped. With nothing
         // found there is no progress: an error, so the sync is tried again.
-        // A scan stopped at its round cap was answered: nothing is there.
+        // A scan stopped at its round cap was answered: nothing is there. One
+        // stopped at the sequence window cap wasn't (#2694 review).
         if scan.unanswered && !scan.capped && scan.uids.is_empty() {
             tracing::warn!("newest-mail search got no answer");
             return Err(SyncError::SearchUnanswered);
@@ -745,6 +746,18 @@ impl<'a> FolderSyncer<'a> {
         self.listener
             .on_event(CoreEvent::MessagesChanged { folder_id: folder });
         Ok(())
+    }
+}
+
+/// How many UIDs `uids` span: the highest minus the lowest, plus one, or 0
+/// for none. What a sequence scan over them passes, however sparse they
+/// are (#2694 review).
+pub(super) fn uid_span(uids: &[u32]) -> usize {
+    match (uids.iter().min(), uids.iter().max()) {
+        (Some(&low), Some(&high)) => {
+            usize::try_from(high.saturating_sub(low)).map_or(usize::MAX, |n| n.saturating_add(1))
+        }
+        _ => 0,
     }
 }
 
