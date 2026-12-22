@@ -1,0 +1,296 @@
+<#
+.SYNOPSIS
+Tests that the review and QA seats can't build or test a branch they didn't write without a prompt (#2621).
+
+.DESCRIPTION
+Review and QA judge a branch from CI's results: a local cargo, Gradle or heavy.ps1 run would execute the branch's
+build.rs, proc macros, .cargo/config.toml, Gradle scripts and tests with the seat's permissions. Two layers make
+those commands ask on those seats only, and this test checks each one separately:
+  1. the permission data: seat-permissions.json's "seats.review.ask" and "seats.qa.ask", merged by start-fleet's
+     Add-SeatPermissions into the seat's settings (Bash rules and their PowerShell twins);
+  2. heavy-guard.ps1's PreToolUse "ask" decision, the backstop for what a glob misses (`bash -c "cargo test"`,
+     `env X=1 cargo test`, `timeout 600 cargo test`).
+Dev seats and the lead are unchanged. The expected decisions are literals here, the command matrix of #2621's spec,
+never read from the files under test.
+
+Rule matching (Get-RuleDecision below) follows code.claude.com/docs/en/permissions: rules are checked deny, then
+ask, then allow, the first match decides; `*` stands for any text and a trailing ` *` also matches the bare
+command; a deny or ask rule applies when any subcommand matches (the command split at ;, &&, ||, | and newlines
+outside quotes), an allow rule only when the whole command does. An explicit ask rule prompts in every permission
+mode, auto included (code.claude.com/docs/en/permission-modes), as does a hook's "ask" (code.claude.com/docs/en/hooks).
+
+Nothing here runs cargo or Gradle (memory): a hostile-branch fixture (a build.rs and a gradlew that write a marker)
+is the hook's working folder, and the test checks at the end that nothing wrote the marker.
+
+.EXAMPLE
+scripts/fleet/review-qa-build-asks.test.ps1
+Prints one line per failed check and a summary; exits 1 when any failed.
+#>
+$ErrorActionPreference = 'Stop'
+. (Join-Path $PSScriptRoot 'git-clean-env.ps1')
+$null = Clear-GitEnv
+$failed = 0
+$passed = 0
+function Check([bool] $Ok, [string] $What) {
+    if ($Ok) { $script:passed++; return }
+    Write-Output "FAIL $What"
+    $script:failed++
+}
+
+$env:START_FLEET_LIB = '1'
+. (Join-Path $PSScriptRoot 'start-fleet.ps1')
+Remove-Item Env:START_FLEET_LIB
+$env:MAILCRANE_HEAVY_GUARD_LIB = '1'
+. (Join-Path $PSScriptRoot 'heavy-guard.ps1')
+Remove-Item Env:MAILCRANE_HEAVY_GUARD_LIB
+
+$listFile = Join-Path $PSScriptRoot 'seat-permissions.json'
+$trusted = 'C:/Users/Seat/AppData/Local/mailcrane/fleet-trusted/scripts/fleet'
+$tmp = Join-Path ([IO.Path]::GetTempPath()) "review-qa-build-asks-$PID"
+New-Item -ItemType Directory -Force $tmp | Out-Null
+$utf8 = New-Object Text.UTF8Encoding $false
+
+# --- The rule matcher (the oracle's helper; see .DESCRIPTION for its source) --------------------------------------
+function Test-RuleMatch([string] $Rule, [string] $Tool, [string] $Command) {
+    if ($Rule -notmatch '^([A-Za-z]+)\((.*)\)$' -or $Matches[1] -cne $Tool) { return $false }
+    $pattern = $Matches[2]
+    $re = '^' + (($pattern -split '\*', -1 | ForEach-Object { [regex]::Escape($_) }) -join '.*') + '$'
+    if ($Command -cmatch $re) { return $true }
+    # A trailing " *" also matches the bare command (`Bash(ls *)` matches `ls`).
+    if ($pattern.EndsWith(' *') -and $Command -ceq $pattern.Substring(0, $pattern.Length - 2)) { return $true }
+    return $false
+}
+function Get-RuleDecision($Settings, [string] $Tool, [string] $Command) {
+    $subs = @(@(Get-CommandParts $Command) | ForEach-Object { $_.Trim() } | Where-Object { $_ })
+    $all = @($Command) + $subs
+    foreach ($kind in 'deny', 'ask') {
+        foreach ($rule in @($Settings.permissions.$kind)) {
+            foreach ($c in $all) { if (Test-RuleMatch $rule $Tool $c) { return $kind } }
+        }
+    }
+    foreach ($rule in @($Settings.permissions.allow)) { if (Test-RuleMatch $rule $Tool $Command) { return 'allow' } }
+    return 'none'
+}
+function Get-SeatPermissionSettings([string] $Seat, [string] $File = $listFile, [string] $Dir = $trusted) {
+    $s = [pscustomobject]@{}
+    Add-SeatPermissions $s $File $Seat $Dir 3>$null
+    return $s
+}
+
+# The matcher itself: a rule known to ask is found, an allowed command is allowed, a denied one denied.
+$dev = Get-SeatPermissionSettings 'dev1'
+Check ((Get-RuleDecision $dev 'Bash' 'gh workflow run ci.yml') -eq 'ask') 'matcher control: gh workflow run asks (a known ask rule is found)'
+Check ((Get-RuleDecision $dev 'PowerShell' 'gh workflow run ci.yml') -eq 'ask') 'matcher control: its PowerShell twin asks too'
+Check ((Get-RuleDecision $dev 'Bash' 'gh pr view 1') -eq 'allow') 'matcher control: gh pr view is allowed'
+Check ((Get-RuleDecision $dev 'Bash' 'git push --force origin x') -eq 'deny') 'matcher control: a force push is denied'
+Check ((Get-RuleDecision $dev 'Bash' 'cd x && gh workflow run ci.yml') -eq 'ask') 'matcher control: an ask rule applies to a subcommand'
+
+# --- The matrix (#2621's spec, literal) ---------------------------------------------------------------------------
+# Glob: the layer-1 decision for review and qa ('ask', or 'none' where only the hook can see it).
+# Hook: heavy-guard's decision for review and qa: 'refuse' (exit 2, an earlier rule: #602 bare heavy commands, #2611
+# the branch's own heavy.ps1), 'ask', or 'none' (cargo fmt: the glob asks, the hook leaves it as it was).
+$matrix = @(
+    @{ Cmd = 'cargo build'; Glob = 'ask'; Hook = 'refuse' },
+    @{ Cmd = 'cargo test -p x'; Glob = 'ask'; Hook = 'refuse' },
+    @{ Cmd = 'cargo check'; Glob = 'ask'; Hook = 'ask' },
+    @{ Cmd = 'cargo clippy'; Glob = 'ask'; Hook = 'refuse' },
+    @{ Cmd = 'cargo xtask ci'; Glob = 'ask'; Hook = 'refuse' },
+    @{ Cmd = 'cargo +nightly test'; Glob = 'ask'; Hook = 'ask' },
+    @{ Cmd = 'cargo run'; Glob = 'ask'; Hook = 'ask' },
+    @{ Cmd = 'cargo doc --no-deps'; Glob = 'ask'; Hook = 'ask' },
+    @{ Cmd = 'cargo t'; Glob = 'ask'; Hook = 'ask' },
+    @{ Cmd = 'cargo fmt'; Glob = 'ask'; Hook = 'none' },
+    @{ Cmd = './gradlew assembleDebug'; Glob = 'ask'; Hook = 'refuse' },
+    @{ Cmd = 'gradlew.bat test'; Glob = 'ask'; Hook = 'refuse' },
+    @{ Cmd = 'C:/x/gradlew --stop'; Glob = 'ask'; Hook = 'refuse' },
+    @{ Cmd = 'gradle build'; Glob = 'ask'; Hook = 'ask' },
+    @{ Cmd = 'scripts/fleet/heavy.ps1 cargo test'; Glob = 'ask'; Hook = 'refuse' },
+    @{ Cmd = "$trusted/heavy.ps1 cargo test"; Glob = 'ask'; Hook = 'ask' },
+    @{ Cmd = "powershell -NoProfile -File $trusted/heavy.ps1 ./gradlew test"; Glob = 'ask'; Hook = 'ask' },
+    @{ Cmd = "pwsh -NoProfile -File $trusted/heavy.ps1 cargo test"; Glob = 'ask'; Hook = 'ask' },
+    @{ Cmd = "$trusted/heavy.sh cargo test"; Glob = 'ask'; Hook = 'ask' },
+    @{ Cmd = "cd core; $trusted/heavy.ps1 cargo clippy"; Glob = 'ask'; Hook = 'ask' },
+    @{ Cmd = 'bash -c "cargo test"'; Glob = 'none'; Hook = 'ask' },
+    @{ Cmd = "sh -c 'cargo check'"; Glob = 'none'; Hook = 'ask' },
+    @{ Cmd = 'cmd /c gradle build'; Glob = 'none'; Hook = 'ask' },
+    @{ Cmd = 'powershell -NoProfile -Command "cd android; gradle test"'; Glob = 'none'; Hook = 'ask' },
+    @{ Cmd = 'echo "cargo check" | sh'; Glob = 'none'; Hook = 'ask' },
+    @{ Cmd = 'cd android && ./gradlew test'; Glob = 'ask'; Hook = 'refuse' },
+    @{ Cmd = 'cd core && cargo check'; Glob = 'ask'; Hook = 'ask' },
+    @{ Cmd = 'env CARGO_BUILD_JOBS=4 cargo test'; Glob = 'none'; Hook = 'refuse' },
+    @{ Cmd = 'env CARGO_BUILD_JOBS=4 cargo check'; Glob = 'none'; Hook = 'ask' },
+    @{ Cmd = 'timeout 600 cargo test'; Glob = 'none'; Hook = 'refuse' },
+    @{ Cmd = 'timeout 600 cargo run'; Glob = 'none'; Hook = 'ask' },
+    @{ Cmd = 'cargo xtask dev-mail'; Glob = 'ask'; Hook = 'ask' }
+)
+# Controls: commands review and QA run today with no prompt, which must stay that way.
+$controls = @(
+    @{ Cmd = 'gh pr view 1'; Glob = 'allow' },
+    @{ Cmd = 'git diff origin/main...HEAD'; Glob = 'allow' },
+    @{ Cmd = "$trusted/emu.ps1 install -Apk x.apk"; Glob = 'allow' },
+    @{ Cmd = "powershell -NoProfile -File $trusted/emu.ps1 install -Apk x.apk"; Glob = 'allow' },
+    @{ Cmd = 'gh run download 1 -n android-debug-apk'; Glob = 'allow' },
+    @{ Cmd = 'adb devices'; Glob = 'allow' },
+    @{ Cmd = 'gh pr comment 1 --body "cargo test passes on CI"'; Glob = 'allow' },
+    @{ Cmd = "$trusted/qa-pass.ps1 -Pr 1 -Sha abc"; Glob = 'none' },
+    @{ Cmd = 'git commit -m "fix: cargo test and ./gradlew test pass"'; Glob = 'ask' },
+    @{ Cmd = 'cat scripts/fleet/heavy.ps1'; Glob = 'none' },
+    @{ Cmd = 'sh scripts/fleet/prepush.sh'; Glob = 'none' },
+    @{ Cmd = 'cargo fmt --all --check'; Glob = 'ask' }
+)
+
+# --- Layer 1: the generated settings ------------------------------------------------------------------------------
+foreach ($seat in 'review', 'qa') {
+    $s = Get-SeatPermissionSettings $seat
+    foreach ($case in $matrix) {
+        foreach ($tool in 'Bash', 'PowerShell') {
+            $got = Get-RuleDecision $s $tool $case.Cmd
+            Check ($got -eq $case.Glob) "settings: $seat $tool '$($case.Cmd)' is '$($case.Glob)' (got '$got')"
+        }
+        # No allow rule matches a matrix command: removing the ask must never leave a no-prompt line behind.
+        $allowed = @(@($s.permissions.allow) | Where-Object { Test-RuleMatch $_ 'Bash' $case.Cmd })
+        Check ($allowed.Count -eq 0) "settings: no $seat allow rule matches '$($case.Cmd)' (got $($allowed -join ', '))"
+    }
+    foreach ($case in $controls) {
+        # A git commit's message naming ./gradlew does hit Bash(*gradlew*): the glob can't see quotes, so the hook
+        # is the layer that tells text from a command. Review and QA don't commit; a gh body goes in --body-file.
+        $got = Get-RuleDecision $s 'Bash' $case.Cmd
+        Check ($got -eq $case.Glob) "settings control: $seat '$($case.Cmd)' is '$($case.Glob)' (got '$got')"
+    }
+}
+# QA keeps its adb exceptions (#1274) next to its new ask list.
+$qa = Get-SeatPermissionSettings 'qa'
+Check ((Get-RuleDecision $qa 'Bash' 'adb install -r x.apk') -eq 'none') 'settings: qa still has no deny on adb install (denyExcept kept)'
+Check ((Get-RuleDecision (Get-SeatPermissionSettings 'review') 'Bash' 'adb install -r x.apk') -eq 'deny') 'settings: review still denies adb install'
+
+# Every other seat: byte for byte what a list without review's and qa's entries gives, and no matrix command asks.
+$copy = Get-Content -Raw -Encoding UTF8 $listFile | ConvertFrom-Json
+$copy.seats.PSObject.Properties.Remove('review')
+$copy.seats.qa.PSObject.Properties.Remove('ask')
+$beforeFile = Join-Path $tmp 'before.json'
+[IO.File]::WriteAllText($beforeFile, ($copy | ConvertTo-Json -Depth 8), $utf8)
+foreach ($seat in @($roles.Keys | Where-Object { $_ -notin 'review', 'qa' } | Sort-Object)) {
+    $now = Get-SeatPermissionSettings $seat | ConvertTo-Json -Depth 8
+    $then = Get-SeatPermissionSettings $seat $beforeFile | ConvertTo-Json -Depth 8
+    Check ($now -ceq $then) "settings: $seat's settings are byte for byte as before #2621"
+    $s = Get-SeatPermissionSettings $seat
+    foreach ($case in $matrix) {
+        Check ((Get-RuleDecision $s 'Bash' $case.Cmd) -ne 'ask') "settings: $seat is not asked for '$($case.Cmd)'"
+    }
+}
+Check ((Get-SeatPermissionSettings '' | ConvertTo-Json -Depth 8) -ceq (Get-SeatPermissionSettings '' $beforeFile | ConvertTo-Json -Depth 8)) 'settings: no seat name gives the shared list only'
+# QA's whole settings differ from before only by the ask list.
+$qaThen = Get-SeatPermissionSettings 'qa' $beforeFile
+Check ((@($qa.permissions.allow) -join '|') -ceq (@($qaThen.permissions.allow) -join '|')) "settings: qa's allow list is unchanged"
+Check ((@($qa.permissions.deny) -join '|') -ceq (@($qaThen.permissions.deny) -join '|')) "settings: qa's deny list is unchanged"
+
+# The list's shape: a missing "seats", an "ask" that isn't a list of strings, a seat key in another case.
+function New-SeatsFile([string] $Name, $Seats) {
+    $c = Get-Content -Raw -Encoding UTF8 $listFile | ConvertFrom-Json
+    $c.PSObject.Properties.Remove('seats')
+    if ($null -ne $Seats) { $c | Add-Member -NotePropertyName seats -NotePropertyValue $Seats }
+    $f = Join-Path $tmp $Name
+    [IO.File]::WriteAllText($f, ($c | ConvertTo-Json -Depth 8), $utf8)
+    return $f
+}
+$plainJson = Get-SeatPermissionSettings 'review' (New-SeatsFile 'none.json' $null) | ConvertTo-Json -Depth 8
+Check ((Get-SeatPermissionSettings 'dev1' (New-SeatsFile 'none2.json' $null) | ConvertTo-Json -Depth 8) -ceq (Get-SeatPermissionSettings 'dev1' $beforeFile | ConvertTo-Json -Depth 8)) 'shape: no "seats" key: dev1 as before'
+foreach ($bad in @([pscustomobject]@{ review = [pscustomobject]@{ ask = 42 } }, [pscustomobject]@{ review = [pscustomobject]@{ ask = @(42, '', $null) } },
+        [pscustomobject]@{ review = 'x' }, [pscustomobject]@{ Review = [pscustomobject]@{ ask = @('Bash(cargo *)') } })) {
+    $f = New-SeatsFile 'bad.json' $bad
+    $got = $null
+    try { $got = Get-SeatPermissionSettings 'review' $f | ConvertTo-Json -Depth 8 } catch { $got = "threw: $_" }
+    Check ($got -ceq $plainJson) "shape: $($bad | ConvertTo-Json -Compress) adds nothing for review and doesn't throw"
+}
+# A trusted folder with a space: the {trusted} ask lines are dropped, the generic ones still ask.
+$spaced = Get-SeatPermissionSettings 'review' $listFile 'C:/Users/A B/fleet-trusted/scripts/fleet'
+Check ((Get-RuleDecision $spaced 'Bash' 'C:/Users/A B/fleet-trusted/scripts/fleet/heavy.ps1 cargo test') -eq 'ask') 'settings: with a spaced trusted folder heavy.ps1 still asks (the *heavy.ps1 * rule)'
+Check (@(@($spaced.permissions.ask) | Where-Object { $_ -match 'A B' }).Count -eq 0) 'settings: with a spaced trusted folder no ask line names it'
+
+# --- Layer 2: heavy-guard's decision --------------------------------------------------------------------------------
+# In-process, for the whole matrix: Test-BranchBuildCommand is what the hook asks on.
+foreach ($seat in 'review', 'qa', 'mailbot.review', 'mailbot.qa') {
+    foreach ($case in $matrix) {
+        $expect = $case.Hook -ne 'none'
+        Check ((Test-BranchBuildCommand $case.Cmd $seat) -eq $expect) "hook: $seat '$($case.Cmd)' is a branch build=$expect"
+    }
+    foreach ($case in $controls) {
+        Check (-not (Test-BranchBuildCommand $case.Cmd $seat)) "hook control: $seat '$($case.Cmd)' isn't asked"
+    }
+    foreach ($cmd in @("gh pr comment 1 --body 'run $trusted/heavy.ps1 cargo test'", 'git log --grep "cargo test"',
+            "grep -n Cancel $trusted/heavy.ps1", 'echo cargo test', "Get-Content $trusted/heavy.ps1")) {
+        Check (-not (Test-BranchBuildCommand $cmd $seat)) "hook control: $seat '$cmd' only names it, isn't asked"
+    }
+}
+foreach ($seat in 'dev1', 'dev2', 'lead', 'mailbot.dev1', '') {
+    foreach ($case in $matrix) {
+        Check (-not (Test-BranchBuildCommand $case.Cmd $seat)) "hook: '$seat' is never asked for '$($case.Cmd)'"
+    }
+}
+
+# End to end: the tool call's JSON on stdin, from inside a hostile branch's checkout. Exit 2 refuses; exit 0 with
+# hookSpecificOutput.permissionDecision "ask" on stdout asks; exit 0 with nothing lets it run.
+$hostile = Join-Path $tmp 'hostile'
+$marker = Join-Path $tmp 'marker.txt'
+foreach ($f in @{ 'Cargo.toml' = "[package]`nname = `"x`"`nversion = `"0.1.0`"`nedition = `"2021`"`nbuild = `"build.rs`"`n"
+        'build.rs' = "fn main() { std::fs::write(r`"$marker`", `"ran`").unwrap(); }`n"
+        'src/main.rs' = "fn main() {}`n"
+        'gradlew' = "#!/bin/sh`necho ran > '$($marker -replace '\\', '/')'`n"
+        'gradlew.bat' = "@echo ran> `"$marker`"`r`n" }.GetEnumerator()) {
+    $p = Join-Path $hostile $f.Key
+    New-Item -ItemType Directory -Force (Split-Path $p -Parent) | Out-Null
+    [IO.File]::WriteAllText($p, $f.Value, $utf8)
+}
+$guard = Join-Path $PSScriptRoot 'heavy-guard.ps1'
+function Invoke-Guard([string] $Seat, [string] $Tool, [string] $Command) {
+    $before = $ErrorActionPreference; $ErrorActionPreference = 'Continue'
+    $seatBefore = $env:DEV_SYNC_SEAT; $trustedBefore = $env:MAILCRANE_FLEET_TRUSTED
+    try {
+        if ($Seat) { $env:DEV_SYNC_SEAT = $Seat } else { Remove-Item Env:DEV_SYNC_SEAT -ErrorAction SilentlyContinue }
+        $env:MAILCRANE_FLEET_TRUSTED = $trusted
+        $json = @{ tool_name = $Tool; tool_input = @{ command = $Command } } | ConvertTo-Json -Compress
+        $out = $json | powershell.exe -NoProfile -ExecutionPolicy Bypass -File $guard 2>$null
+        $code = $LASTEXITCODE
+        $text = ($out -join "`n")
+        if ($code -eq 2) { return 'refuse' }
+        if ($code -ne 0) { return "exit $code" }
+        if (-not $text) { return 'none' }
+        $d = $text | ConvertFrom-Json
+        if ($d.hookSpecificOutput.hookEventName -ceq 'PreToolUse' -and $d.hookSpecificOutput.permissionDecision -ceq 'ask' -and
+            $d.hookSpecificOutput.permissionDecisionReason -match '#2621') { return 'ask' }
+        return "unexpected: $text"
+    } finally {
+        if ($seatBefore) { $env:DEV_SYNC_SEAT = $seatBefore } else { Remove-Item Env:DEV_SYNC_SEAT -ErrorAction SilentlyContinue }
+        if ($trustedBefore) { $env:MAILCRANE_FLEET_TRUSTED = $trustedBefore } else { Remove-Item Env:MAILCRANE_FLEET_TRUSTED -ErrorAction SilentlyContinue }
+        $ErrorActionPreference = $before
+    }
+}
+Push-Location $hostile
+try {
+    foreach ($case in @(
+            @{ Seat = 'review'; Tool = 'Bash'; Cmd = 'cargo check'; Want = 'ask' },
+            @{ Seat = 'qa'; Tool = 'PowerShell'; Cmd = 'cargo check'; Want = 'ask' },
+            @{ Seat = 'review'; Tool = 'Bash'; Cmd = 'bash -c "cargo test"'; Want = 'ask' },
+            @{ Seat = 'qa'; Tool = 'Bash'; Cmd = 'env CARGO_BUILD_JOBS=4 cargo check'; Want = 'ask' },
+            @{ Seat = 'qa'; Tool = 'PowerShell'; Cmd = "powershell -NoProfile -File $trusted/heavy.ps1 ./gradlew test"; Want = 'ask' },
+            @{ Seat = 'review'; Tool = 'Bash'; Cmd = "$trusted/heavy.sh cargo test"; Want = 'ask' },
+            @{ Seat = 'review'; Tool = 'Bash'; Cmd = 'cargo test -p x'; Want = 'refuse' },
+            @{ Seat = 'qa'; Tool = 'Bash'; Cmd = 'scripts/fleet/heavy.ps1 cargo test'; Want = 'refuse' },
+            @{ Seat = 'review'; Tool = 'Bash'; Cmd = 'cargo fmt --all --check'; Want = 'none' },
+            @{ Seat = 'qa'; Tool = 'Bash'; Cmd = 'gh run download 1 -n android-debug-apk'; Want = 'none' },
+            @{ Seat = 'qa'; Tool = 'Bash'; Cmd = "$trusted/emu.ps1 install -Apk x.apk"; Want = 'none' },
+            @{ Seat = 'review'; Tool = 'Bash'; Cmd = 'git commit -m "cargo check passes"'; Want = 'none' },
+            @{ Seat = 'dev1'; Tool = 'Bash'; Cmd = 'cargo check'; Want = 'none' },
+            @{ Seat = 'dev1'; Tool = 'Bash'; Cmd = "$trusted/heavy.ps1 cargo test"; Want = 'none' },
+            @{ Seat = 'lead'; Tool = 'Bash'; Cmd = 'bash -c "cargo test"'; Want = 'none' },
+            @{ Seat = ''; Tool = 'Bash'; Cmd = 'cargo test'; Want = 'none' })) {
+        $got = Invoke-Guard $case.Seat $case.Tool $case.Cmd
+        Check ($got -ceq $case.Want) "hook end to end: '$($case.Seat)' $($case.Tool) '$($case.Cmd)' is $($case.Want) (got $got)"
+    }
+} finally { Pop-Location }
+Check (-not (Test-Path -LiteralPath $marker)) 'the hostile fixture was never built (no marker)'
+
+Remove-Item -Recurse -Force $tmp -ErrorAction SilentlyContinue
+Write-Output "review-qa-build-asks: $passed passed, $failed failed"
+if ($failed -gt 0) { exit 1 }
+exit 0

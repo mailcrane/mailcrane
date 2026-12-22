@@ -258,14 +258,21 @@ function Get-SeatSettings([string] $Seat, [string] $UserSettings, [string[]] $Pr
 # Single-quoted for the window's script.
 function ConvertTo-Quoted([string] $Text) { return "'" + ($Text -replace "'", "''") + "'" }
 
-# $Seat's "denyExcept" patterns from the permission list's optional "seats" object (#1274). The seat name is
-# matched exactly (start-fleet lower-cases it), and anything that isn't a list of non-empty strings is ignored.
-function Get-SeatDenyExcept($Lists, [string] $Seat) {
+# $Seat's $Key patterns from the permission list's optional "seats" object (#1274). The seat name is matched
+# exactly (start-fleet lower-cases it), and anything that isn't a list of non-empty strings is ignored.
+function Get-SeatList($Lists, [string] $Seat, [string] $Key) {
     if (-not $Seat -or -not $Lists.PSObject.Properties['seats'] -or $Lists.seats -isnot [System.Management.Automation.PSCustomObject]) { return , @() }
     $entry = @($Lists.seats.PSObject.Properties | Where-Object { $_.Name -ceq $Seat }) | Select-Object -First 1
-    if (-not $entry -or $entry.Value -isnot [System.Management.Automation.PSCustomObject] -or -not $entry.Value.PSObject.Properties['denyExcept']) { return , @() }
-    return , @(@($entry.Value.denyExcept) | Where-Object { $_ -is [string] -and $_ })
+    if (-not $entry -or $entry.Value -isnot [System.Management.Automation.PSCustomObject] -or -not $entry.Value.PSObject.Properties[$Key]) { return , @() }
+    return , @(@($entry.Value.$Key) | Where-Object { $_ -is [string] -and $_ })
 }
+
+# $Seat's "denyExcept" patterns (#1274): deny rules that seat doesn't get.
+function Get-SeatDenyExcept($Lists, [string] $Seat) { return , (Get-SeatList $Lists $Seat 'denyExcept') }
+
+# $Seat's own "ask" patterns (#2621), added to the shared ask list for that seat only: review and QA judge a branch
+# they didn't write from CI's results, so cargo, Gradle and heavy.ps1 ask there every time.
+function Get-SeatAsk($Lists, [string] $Seat) { return , (Get-SeatList $Lists $Seat 'ask') }
 
 # The seats' no-prompt script lines name the trusted copy of scripts/fleet (#2594), written "{trusted}/<name>.ps1" in
 # seat-permissions.json and given the copy's absolute folder here (forward slashes, so a Bash and a PowerShell command
@@ -294,6 +301,10 @@ function Expand-TrustedPlaceholder([string[]] $Patterns, [string] $TrustedDir) {
 # already holds (the main checkout's own rules, or an earlier run's copy), so no older copy brings the rule back.
 # Exact case, as Claude Code compares rules; a pattern no deny list holds, or an entry for another seat, changes
 # nothing. Any other seat's settings come out exactly as without it.
+# $Seat's "ask" list in the same object (#2621) is added after the shared ask list, for that seat only, with the same
+# {trusted} expansion and PowerShell twins. An ask rule wins over a matching allow rule and over auto mode's
+# classifier (code.claude.com/docs/en/permissions, "deny, then ask, then allow"; /permission-modes: no mode
+# auto-approves "tools matched by an explicit ask rule").
 function Add-SeatPermissions($Settings, [string] $ListFile, [string] $Seat = '', [string] $TrustedDir = (Get-TrustedFleetScripts)) {
     if (-not ($ListFile -and (Test-Path -LiteralPath $ListFile))) {
         Write-Warning "start-fleet: no seat permission list at $ListFile; the seats ask for every command"
@@ -316,12 +327,14 @@ function Add-SeatPermissions($Settings, [string] $ListFile, [string] $Seat = '',
     $permissions = $Settings.permissions
     # Exact case here too (-cmatch): "bash(...)" names no rule, so it has no PowerShell twin to drop.
     $exceptListed = Get-SeatDenyExcept $lists $Seat
+    $seatAsk = Get-SeatAsk $lists $Seat
     $except = @(foreach ($p in $exceptListed) {
         $p
         if ($p -cmatch '^Bash\((.*)\)$') { "PowerShell($($Matches[1]))" }
     })
     foreach ($kind in 'allow', 'ask', 'deny') {
         $listed = @(if ($lists.PSObject.Properties[$kind]) { @($lists.$kind) | Where-Object { $_ -is [string] -and $_ } })
+        if ($kind -eq 'ask') { $listed = @($listed) + @($seatAsk) }
         $listed = @(Expand-TrustedPlaceholder $listed $TrustedDir)
         # Each Bash rule also as a PowerShell rule, which has the same shape (code.claude.com/docs/en/permissions,
         # "PowerShell"): a seat runs git and gh from either tool, and one list keeps them the same.

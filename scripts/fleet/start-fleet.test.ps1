@@ -821,7 +821,9 @@ Remove-TrustedSourceTree $tsRoot
 $qaExcept = @('Bash(adb install*)', 'Bash(adb uninstall*)', 'Bash(adb shell pm *)')
 $qaGone = @($qaExcept) + @($qaExcept | ForEach-Object { $_ -replace '^Bash\(', 'PowerShell(' })
 Check ((@($lists.seats.qa.denyExcept) -join '|') -ceq ($qaExcept -join '|')) "seat-permissions.json excepts exactly the 3 adb patterns for qa (got $(@($lists.seats.qa.denyExcept) -join ', '))"
-Check (@($lists.seats.PSObject.Properties).Count -eq 1) 'qa is the only seat with exceptions'
+# #2621 added review's and qa's own "ask" lists (review-qa-build-asks.test.ps1 checks what they hold).
+Check ((@($lists.seats.PSObject.Properties.Name | Sort-Object) -join ',') -ceq 'qa,review') 'qa and review are the only seats with an entry'
+Check (@($lists.seats.PSObject.Properties | Where-Object { $_.Value.PSObject.Properties['denyExcept'] }).Count -eq 1) 'qa is the only seat with deny exceptions'
 foreach ($p in $qaExcept) { Check ($lists.deny -ccontains $p) "the excepted $p is in the shared deny list" }
 # Writes a copy of the list with "seats" replaced (or removed, for $null), for the cases the real file lacks.
 function New-ListFile([string] $Name, $Seats) {
@@ -854,10 +856,11 @@ $expectedQa = @($baseDeny | Where-Object { $qaGone -cnotcontains $_ })
 Check (($qaDeny -join '|') -ceq ($expectedQa -join '|')) "qa keeps every other deny rule, in order (got $($qaDeny.Count), expected $($expectedQa.Count))"
 Check ($qaDeny.Count -eq $baseDeny.Count - 6) "qa loses exactly 6 rules (got $($baseDeny.Count - $qaDeny.Count))"
 Check ((@($qa.permissions.allow) -join '|') -ceq (@($baseline.permissions.allow) -join '|')) "qa's allow list is unchanged"
-Check ((@($qa.permissions.ask) -join '|') -ceq (@($baseline.permissions.ask) -join '|')) "qa's ask list is unchanged"
+$qaAsk = @($qa.permissions.ask); $baseAsk = @($baseline.permissions.ask)
+Check ($qaAsk.Count -gt $baseAsk.Count -and (($qaAsk[0..($baseAsk.Count - 1)]) -join '|') -ceq ($baseAsk -join '|')) "qa's ask list is the shared one, in order, then its own (#2621)"
 # Every other seat: byte for byte what the list without "seats" gives, and what no seat name gives.
 $noSeatJson = Get-MergedJson $noSeatsFile ''
-foreach ($seat in @($roles.Keys | Where-Object { $_ -ne 'qa' })) {
+foreach ($seat in @($roles.Keys | Where-Object { $_ -notin 'qa', 'review' })) {
     $j = Get-MergedJson $listFile $seat
     Check ($j -ceq $noSeatJson) "$seat's settings are byte for byte the same as without `"seats`""
 }

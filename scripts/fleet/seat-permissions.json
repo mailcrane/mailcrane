@@ -126,11 +126,39 @@
     "Read(~/.ssh/**)"
   ],
   "seats": {
+    "review": {
+      "ask": [
+        "Bash(cargo *)",
+        "Bash(*gradlew*)",
+        "Bash(gradle *)",
+        "Bash({trusted}/heavy.ps1 *)",
+        "Bash({trusted}/heavy.sh *)",
+        "Bash(powershell -NoProfile -File {trusted}/heavy.ps1 *)",
+        "Bash(pwsh -NoProfile -File {trusted}/heavy.ps1 *)",
+        "Bash(powershell.exe -NoProfile -File {trusted}/heavy.ps1 *)",
+        "Bash(*heavy.ps1 *)",
+        "Bash(*heavy.sh *)",
+        "Bash(*xtask*)"
+      ]
+    },
     "qa": {
       "denyExcept": [
         "Bash(adb install*)",
         "Bash(adb uninstall*)",
         "Bash(adb shell pm *)"
+      ],
+      "ask": [
+        "Bash(cargo *)",
+        "Bash(*gradlew*)",
+        "Bash(gradle *)",
+        "Bash({trusted}/heavy.ps1 *)",
+        "Bash({trusted}/heavy.sh *)",
+        "Bash(powershell -NoProfile -File {trusted}/heavy.ps1 *)",
+        "Bash(pwsh -NoProfile -File {trusted}/heavy.ps1 *)",
+        "Bash(powershell.exe -NoProfile -File {trusted}/heavy.ps1 *)",
+        "Bash(*heavy.ps1 *)",
+        "Bash(*heavy.sh *)",
+        "Bash(*xtask*)"
       ]
     }
   }

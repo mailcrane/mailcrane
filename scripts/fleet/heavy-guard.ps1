@@ -13,6 +13,11 @@ never refused.
 
 Exit code 2 refuses the call, with the reason on stderr for the agent to read; 0 lets it run.
 
+On the review and QA seats (#2621), a command that runs cargo (build, test, check, clippy, run, doc, bench, install,
+xtask), Gradle or heavy.ps1 / heavy.sh and isn't refused gets the hook's "ask" decision instead (JSON on stdout, exit
+0): those seats have a branch they didn't write checked out, and its build scripts and tests would run with their
+permissions. They judge it from CI's results. Dev seats, the lead and non-seats are not asked.
+
 Only fleet seats are bound: start-fleet.ps1 installs this hook in each seat worktree's
 .claude/settings.local.json (never in the committed settings), and it lets everything through unless
 DEV_SYNC_SEAT is set, which start-fleet gives every seat. It is best-effort: `bash -c "cargo test"`,
@@ -122,6 +127,77 @@ function Test-UntrustedHeavyScript([string]$Part, [string]$Seat, [string]$Truste
     return $false
 }
 
+# Review and QA judge a branch they didn't write from CI's results (#2621): its build.rs, proc macros, .cargo/config.toml,
+# Gradle scripts and tests are the branch author's code, and they would run with the seat's permissions. So on those
+# seats a part that runs cargo (build, test, check, clippy, run, doc, bench, install, xtask, their one-letter aliases,
+# with or without +toolchain), gradlew or gradle, or names a heavy.ps1 / heavy.sh (the trusted copy too: it runs the
+# checkout's build) asks every time. This is the backstop for what seat-permissions.json's ask globs miss: `bash -c
+# "cargo test"`, `env X=1 cargo test`, `timeout 600 cargo test`. Quoted text after git, gh, echo and the like is free
+# text, not a command. A shell or wrapper (bash -c, cmd /c, powershell -Command, nohup, xargs...) is looked into, and
+# a bare shell that reads its commands from a pipe asks when the line names cargo, Gradle or heavy anywhere. It is
+# best-effort, as the rest of this hook: a sandbox is the only real fix (#2621).
+$script:BranchBuildSeats = @('review', 'qa', 'mailbot.review', 'mailbot.qa')
+$script:CargoBuilds = @('build', 'b', 'test', 't', 'check', 'c', 'clippy', 'run', 'r', 'doc', 'd', 'bench', 'install', 'xtask', 'rustc', 'rustdoc', 'fix')
+$script:Wrappers = @('bash', 'sh', 'zsh', 'dash', 'ksh', 'cmd', 'cmd.exe', 'powershell', 'powershell.exe', 'pwsh', 'pwsh.exe',
+    'iex', 'Invoke-Expression', 'Start-Process', 'start', 'nohup', 'time', 'nice', 'command', 'exec', 'xargs', 'call', 'sudo')
+function Get-FirstWordIndex([string[]]$Words) {
+    $i = 0
+    while ($i -lt $Words.Count) {
+        $w = $Words[$i]
+        if ($w -eq 'timeout' -and ($i + 1) -lt $Words.Count) { $i += 2; continue }
+        if ($w -eq 'env' -or $w -eq '&' -or $w -eq '.' -or $w -match '^[A-Za-z_][A-Za-z0-9_]*=') { $i += 1; continue }
+        break
+    }
+    return $i
+}
+function Test-BranchBuildPart([string]$Part, [bool]$Alone = $false, [int]$Depth = 0) {
+    $words = @($Part.Trim() -split '\s+' | Where-Object { $_ })
+    $i = Get-FirstWordIndex $words
+    if ($i -ge $words.Count) { return $false }
+    $first = $words[$i].Trim("'", '"', '(', ')', '{', '}')
+    if ($first -match '(^|[\\/])(gradlew(\.bat)?|gradle(\.bat|\.exe)?)$') { return $true }
+    if ($first -match '(^|[\\/])cargo(\.exe)?$') {
+        $j = $i + 1
+        if ($j -lt $words.Count -and $words[$j] -like '+*') { $j++ }
+        while ($j -lt $words.Count -and $words[$j] -like '-*') { $j++ }
+        return ($j -lt $words.Count -and $words[$j].Trim("'", '"') -in $script:CargoBuilds)
+    }
+    $named = Get-HeavyScripts $Part $Alone
+    if ($named.Count -gt 0) { return $true }
+    $leaf = ($first -split '[\\/]')[-1]
+    if ($Depth -lt 3 -and $leaf -in $script:Wrappers) {
+        # What the wrapper runs: the words after its own flags, quotes taken off, checked as a command of its own.
+        $j = $i + 1
+        while ($j -lt $words.Count -and ($words[$j] -match '^(-|/[A-Za-z]$)')) { $j++ }
+        if ($j -lt $words.Count) {
+            $inner = (($words[$j..($words.Count - 1)]) -join ' ') -replace '[''"]', ' '
+            foreach ($p in (Get-CommandParts $inner)) { if (Test-BranchBuildPart $p $false ($Depth + 1)) { return $true } }
+        }
+    }
+    return $false
+}
+# A bare shell or interpreter with nothing to run reads its commands from stdin (`echo "cargo test" | sh`).
+function Test-StdinShellPart([string]$Part) {
+    $words = @($Part.Trim() -split '\s+' | Where-Object { $_ })
+    $i = Get-FirstWordIndex $words
+    if ($i -ge $words.Count) { return $false }
+    $leaf = ($words[$i].Trim("'", '"') -split '[\\/]')[-1]
+    if ($leaf -notin @('bash', 'sh', 'zsh', 'dash', 'ksh', 'cmd', 'cmd.exe', 'powershell', 'powershell.exe', 'pwsh', 'pwsh.exe', 'iex', 'Invoke-Expression', 'xargs')) { return $false }
+    $rest = @($words | Select-Object -Skip ($i + 1) | Where-Object { $_ -notmatch '^-' })
+    return ($rest.Count -eq 0 -or ($rest.Count -eq 1 -and $rest[0] -eq '-'))
+}
+function Test-BranchBuildCommand([string]$Text, [string]$Seat) {
+    if ($Seat -notin $script:BranchBuildSeats) { return $false }
+    $parts = @(Get-CommandParts $Text)
+    # A reader on its own (cat heavy.ps1, as in Get-HeavyScripts) runs nothing.
+    $alone = @($parts | Where-Object { $_.Trim() }).Count -eq 1
+    foreach ($part in $parts) {
+        if (Test-BranchBuildPart $part $alone) { return $true }
+    }
+    if (@($parts | Where-Object { Test-StdinShellPart $_ }).Count -gt 0 -and $Text -match '(?i)(cargo|gradlew?|heavy\.(ps1|sh)|xtask)') { return $true }
+    return $false
+}
+
 function Test-HeavyCommand([string]$Text) {
     foreach ($part in (Get-CommandParts $Text)) {
         if (Test-HeavyPart $part) { return $true }
@@ -161,5 +237,15 @@ if (Test-HeavyCommand $text) {
         'Run it as: scripts/fleet/heavy.ps1 <command...>   (Git Bash: scripts/fleet/heavy.sh <command...>); review and QA seats use the trusted copy, <trusted>/heavy.ps1 (#2611). ' +
         'cargo fmt, cargo check and scripts/fleet/prepush are not affected.')
     exit 2
+}
+if (Test-BranchBuildCommand $text $env:DEV_SYNC_SEAT) {
+    # The hook's "ask" decision (code.claude.com/docs/en/hooks, PreToolUse decision control): a prompt, in every
+    # permission mode; auto mode's classifier doesn't decide it.
+    $reason = "Asks every time on the review and QA seats (#2621): this runs cargo, Gradle or heavy.ps1 on a branch " +
+        "this seat didn't write, so its build.rs, Gradle scripts and tests would run with this seat's permissions. " +
+        "Judge the branch from CI's results (gh pr checks, the run's logs and artifacts) and its CI-built APK instead."
+    $out = [ordered]@{ hookSpecificOutput = [ordered]@{ hookEventName = 'PreToolUse'; permissionDecision = 'ask'; permissionDecisionReason = $reason } }
+    [Console]::Out.WriteLine(($out | ConvertTo-Json -Compress -Depth 4))
+    exit 0
 }
 exit 0
