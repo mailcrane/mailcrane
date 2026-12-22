@@ -233,9 +233,11 @@ fn ordinary_names_do_not_warn() {
 /// address or none.
 #[test]
 fn look_alike_dots_read_as_a_dot() {
-    for dot in [
-        '\u{FF61}', '\u{FF0E}', '\u{3002}', '\u{FE52}', '\u{2024}', '\u{2E31}',
-    ] {
+    let dots = mailcrane_mime::IDNA_DOTS
+        .into_iter()
+        .chain(mailcrane_mime::DOT_LOOKALIKES)
+        .filter(|&c| mailcrane_mime::reads_as_dot(c));
+    for dot in dots {
         let domain = format!("yourbank{dot}example");
         let address = format!("security@yourbank{dot}example");
         assert_eq!(
@@ -262,6 +264,23 @@ fn look_alike_dots_read_as_a_dot() {
     }
     // A name with a look-alike dot that names no domain still shows.
     assert_eq!(unbacked_claim("Dr\u{2024} Ana", ""), None);
+    // The look-alikes that are digits or letters are no dot (self-review):
+    // a number, a Lisu name, or a name showing its own IDN address.
+    assert!(
+        ['\u{FF61}', '\u{2024}', '\u{2E31}', '\u{0701}', '\u{10A50}']
+            .into_iter()
+            .all(mailcrane_mime::reads_as_dot)
+    );
+    for name in [
+        "\u{0669}\u{0667}\u{0661}\u{0665}\u{0660}\u{0661}\u{0662}\u{0663}",
+        "\u{0641}\u{0631}\u{0648}\u{0634}\u{06AF}\u{0627}\u{0647}\u{06F2}\u{06F0}\u{06F2}\u{06F4}",
+        "\u{A4EB}\u{A4F3}\u{A4F8}\u{A4DF}\u{A4F4}",
+    ] {
+        assert_eq!(claimed(name, "info@example.com"), None, "{name:?}");
+        assert_eq!(unbacked_claim(name, ""), None, "{name:?}");
+    }
+    let own = "info@shop\u{0660}\u{0661}.example";
+    assert_eq!(claimed(own, own), None);
 }
 
 #[test]

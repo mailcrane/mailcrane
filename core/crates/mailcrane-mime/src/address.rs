@@ -278,13 +278,23 @@ pub const DOT_LOOKALIKES: [char; 10] = [
     '\u{2E31}',
 ];
 
-/// Whether `c` reads as a dot in a domain: `.`, a dot IDNA treats as a
-/// label separator ([`IDNA_DOTS`]), or one drawn like a full stop
-/// ([`DOT_LOOKALIKES`]). The one list the sender-name check, the link check
-/// and the snooze store's kept sender read (#2673).
+/// The [`DOT_LOOKALIKES`] that are letters or digits, not punctuation: the
+/// Arabic-Indic and extended Arabic-Indic zeros and the Lisu tone mark.
+/// They are written in ordinary names and numbers, and IDNA allows them in
+/// a label, so they are no dot in a name (#2673 self-review).
+const DOT_LOOKALIKE_LETTERS: [char; 3] = ['\u{0660}', '\u{06F0}', '\u{A4F8}'];
+
+/// Whether `c` reads as a dot in a sender name: `.`, a dot IDNA treats as a
+/// label separator ([`IDNA_DOTS`]), or punctuation drawn like a full stop
+/// (the [`DOT_LOOKALIKES`] other than the letters and digits among them).
+/// The list the sender-name check (`mailcrane-core`'s
+/// `phishing::display_name`) and the snooze store's kept sender both read
+/// (#2673), so they agree.
 #[must_use]
 pub fn reads_as_dot(c: char) -> bool {
-    c == '.' || IDNA_DOTS.contains(&c) || DOT_LOOKALIKES.contains(&c)
+    c == '.'
+        || IDNA_DOTS.contains(&c)
+        || (DOT_LOOKALIKES.contains(&c) && !DOT_LOOKALIKE_LETTERS.contains(&c))
 }
 
 /// ZWNJ or ZWJ: the two hidden characters an internationalised domain may

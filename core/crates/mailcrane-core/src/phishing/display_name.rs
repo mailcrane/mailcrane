@@ -152,10 +152,11 @@ fn displayed_order(name: &str) -> Option<String> {
 /// NFKC-lite (rule C5): lowercase, characters that show as nothing removed
 /// (zero-width and bidi controls, #314; the soft hyphen, invisible operators,
 /// fillers and variation selectors, #1466 review), and the fullwidth and
-/// small forms of `@` and `.` mapped to ASCII.
+/// small forms of `@` mapped to ASCII, and every character
+/// [`mailcrane_mime::reads_as_dot`] names mapped to `.` (#2673).
 ///
-/// Keep the dot forms in step with `kept_sender_sql` in `mailcrane-store`'s
-/// `repo/snooze.rs`, which relies on no other character becoming a dot.
+/// `kept_sender_sql` in `mailcrane-store`'s `repo/snooze.rs` asks the same
+/// function, and relies on no other character becoming a dot.
 ///
 /// They are removed before the [`MAX_NAME_CHARS`] cap, so padding made of
 /// them can't push an address out of what is looked at.

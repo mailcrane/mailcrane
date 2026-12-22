@@ -442,11 +442,18 @@ fn a_dotted_name_without_an_address_is_not_kept() -> R {
             assert_eq!(kept.sender, want, "{name:?} <{addr:?}>");
         }
     }
-    let store = Store::open_in_memory()?;
-    let a = account(&store)?;
-    snoozed_from_inbox(&store, a, "<m1@example.org>", Some("Alice Example"), None)?;
-    let kept = store.get_snooze(a, "<m1@example.org>")?.ok_or("snooze")?;
-    assert_eq!(kept.sender, "Alice Example");
+    // A dot look-alike that is a digit or a letter is no dot (#2673): an
+    // Arabic name with a zero is kept.
+    for name in [
+        "Alice Example",
+        "\u{0645}\u{062A}\u{062C}\u{0631} \u{0662}\u{0660}\u{0662}\u{0664}",
+    ] {
+        let store = Store::open_in_memory()?;
+        let a = account(&store)?;
+        snoozed_from_inbox(&store, a, "<m1@example.org>", Some(name), None)?;
+        let kept = store.get_snooze(a, "<m1@example.org>")?.ok_or("snooze")?;
+        assert_eq!(kept.sender, name);
+    }
     Ok(())
 }
 
