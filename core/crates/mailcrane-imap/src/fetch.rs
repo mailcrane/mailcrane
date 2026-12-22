@@ -30,8 +30,8 @@ const MAX_UID_ROUNDS: u32 = 4;
 /// (#2681): the same budget as a UID scan's rounds, about 4.2 million
 /// messages, so a hostile `EXISTS` (up to 4,294,967,295) costs at most this
 /// many round trips, not a million. A scan stopped here sets
-/// [`UidScan::unanswered`] and [`UidScan::capped`]: what lies below wasn't
-/// read, so a caller deletes nothing.
+/// [`UidScan::unanswered`], not [`UidScan::capped`]: what lies below wasn't
+/// read, so it isn't "nothing there", and a caller deletes nothing.
 const MAX_SEQ_WINDOWS: u32 = MAX_UID_WINDOWS * MAX_UID_ROUNDS;
 
 /// What a UID scan found, and where it stopped (#1506).
@@ -52,8 +52,7 @@ pub struct UidScan {
     /// missing from `uids` as gone, nor move past the gap (#1753).
     pub unanswered: bool,
     /// Whether `unanswered` is set only because a UID scan stopped at its
-    /// round cap, or a scan by sequence number at [`MAX_SEQ_WINDOWS`]
-    /// (#2681): every window it asked was answered, so finding nothing
+    /// round cap: every window it asked was answered, so finding nothing
     /// there is a real "nothing found", not a server that didn't answer
     /// (#1923 review).
     pub capped: bool,
@@ -528,7 +527,7 @@ impl Session {
                     uids: found,
                     next: None,
                     unanswered: true,
-                    capped: true,
+                    capped: false,
                 });
             }
             windows += 1;
@@ -548,23 +547,6 @@ impl Session {
             let done = self.run_command("UID", &args).await?;
             expect_ok(&done)?;
 
-            // `* SEARCH`, or `* ESEARCH` from an IMAP4rev2 server (#1753).
-            // With no keys the window lists every message in `bottom:top`,
-            // which all exist (RFC 9051 §2.3.1.2), so it can't be empty: no
-            // answer is unknown even from an IMAP4rev1 server (#1923). The
-            // scan stops there: what is below it is unknown.
-            let Some(mut window) = done
-                .search_answer(self.capabilities(), keys.is_empty())
-                .hits()
-            else {
-                found.sort_unstable_by(|a, b| b.cmp(a));
-                return Ok(UidScan {
-                    uids: found,
-                    next: None,
-                    unanswered: true,
-                    capped: false,
-                });
-            };
             for untagged in &done.untagged {
                 match untagged {
                     // RFC 9051 §7.4.1: the count only drops through
@@ -585,6 +567,23 @@ impl Session {
                     _ => {}
                 }
             }
+            // `* SEARCH`, or `* ESEARCH` from an IMAP4rev2 server (#1753).
+            // With no keys the window lists every message in `bottom:top`,
+            // which all exist (RFC 9051 §2.3.1.2), so it can't be empty: no
+            // answer, or an empty one (#2681), is unknown even from an
+            // IMAP4rev1 server (#1923). The scan stops there: what is below
+            // it is unknown. The count is read after this reply's EXPUNGE
+            // and VANISHED, above: a window they emptied can be empty.
+            let must_hold = keys.is_empty() && bottom <= exists;
+            let Some(mut window) = done.search_answer(self.capabilities(), must_hold).hits() else {
+                found.sort_unstable_by(|a, b| b.cmp(a));
+                return Ok(UidScan {
+                    uids: found,
+                    next: None,
+                    unanswered: true,
+                    capped: false,
+                });
+            };
             window.sort_unstable_by(|a, b| b.cmp(a));
             let window_oldest = window.last().copied();
             for uid in window {

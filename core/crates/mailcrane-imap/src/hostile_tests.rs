@@ -2042,7 +2042,8 @@ async fn an_empty_search_of_a_window_below_exists_is_unanswered() {
 
 /// #2681: a hostile `EXISTS` of 4,294,967,295, with every window answered
 /// by a UID above the range, costs a bounded number of round trips, not a
-/// million: the scan stops at the window cap and says the rest is unread.
+/// million: the scan stops at the window cap and says the rest is unread,
+/// not capped, which callers read as "nothing there" (#2681 self-review).
 #[tokio::test]
 async fn a_huge_exists_stops_the_sequence_scan_at_the_window_cap() {
     let windows = usize::try_from(crate::MAX_UID_WINDOWS * 4).expect("fits");
@@ -2053,9 +2054,23 @@ async fn a_huge_exists_stops_the_sequence_scan_at_the_window_cap() {
         .await
         .expect("scanned");
     assert!(scan.unanswered);
-    assert!(scan.capped);
+    assert!(!scan.capped);
     assert!(scan.uids.is_empty());
     assert_eq!(sent(&written).lines().count(), windows);
+}
+
+/// #2681 self-review: a window that this reply's EXPUNGEs emptied may be
+/// answered empty: the folder holds nothing now, which is an answer.
+#[tokio::test]
+async fn an_empty_search_after_every_message_is_expunged_is_an_answer() {
+    let (mut session, _) =
+        scan_script(&["* 3 EXPUNGE\r\n* 2 EXPUNGE\r\n* 1 EXPUNGE\r\n* SEARCH\r\n"]);
+    let scan = session
+        .uid_search_newest_scan(3, 1, 10, &[], usize::MAX)
+        .await
+        .expect("scanned");
+    assert!(!scan.unanswered);
+    assert!(scan.uids.is_empty());
 }
 
 /// #1506 review: a gap wider than one round of windows doesn't hide what is
