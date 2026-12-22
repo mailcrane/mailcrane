@@ -56,8 +56,11 @@ pub fn suggest_contacts(
         limit,
         now(),
         |s| {
-            !crate::sender::shown_sender_name(&s.name, &s.email).is_empty()
-                || contacts::fold(&s.email).starts_with(&query)
+            // An address that claims a domain by itself is no contact to
+            // offer (#2672): it would show as that organisation's.
+            mailcrane_core::phishing::self_claim(&s.email).is_none()
+                && (!crate::sender::shown_sender_name(&s.name, &s.email).is_empty()
+                    || contacts::fold(&s.email).starts_with(&query))
         },
     )
     .map_err(|_| ContactsFailure::Storage)?;
@@ -200,6 +203,29 @@ mod tests {
             assert_eq!(one.email, addr, "{name:?}");
             assert_eq!(one.name, want, "{name:?}");
         }
+    }
+
+    /// #2672: an address that claims a domain by itself is not offered; an
+    /// ordinary one is.
+    #[test]
+    fn an_address_claiming_a_domain_by_itself_is_not_offered() {
+        let (_dir, path) = received_from(&[
+            ("Yourbank", "yourbank.example"),
+            ("Your Bank", "security@yourbank.example@x"),
+            ("Your Bank", "yourbank.example@"),
+            // A hidden character after the last `@` (#2672 review).
+            (
+                "Your Bank",
+                "security@yourbank.example@yourbank.example\u{AD}",
+            ),
+            ("", "yourbank@example.org"),
+        ]);
+        let emails: Vec<String> = suggest_contacts(path, None, "y".into(), 8)
+            .expect("suggest")
+            .into_iter()
+            .map(|s| s.email)
+            .collect();
+        assert_eq!(emails, ["yourbank@example.org"]);
     }
 
     /// #2660 self-review: a name that isn't shown doesn't match either, so

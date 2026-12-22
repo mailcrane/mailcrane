@@ -2088,6 +2088,12 @@ async fn a_woken_senders_address_shows_its_hidden_characters() {
 /// name is `security@yourbank.example` and the message's row says it came
 /// from `addr` (#2561 self-review, #2584).
 async fn an_older_snooze_of_a_look_alike_from(addr: &str) -> Vec<String> {
+    an_older_snooze_keeping("security@yourbank.example", addr).await
+}
+
+/// The senders woken for one message whose snooze kept `kept`, as an older
+/// build did, and whose row's address is `addr`.
+async fn an_older_snooze_keeping(kept: &str, addr: &str) -> Vec<String> {
     let dir = tempfile::tempdir().expect("tempdir");
     let path = dir.path().join("m.db");
     let look_alike = b"From: \"security@yourbank.example\" <x@attacker.example>\r\n\
@@ -2107,7 +2113,7 @@ async fn an_older_snooze_of_a_look_alike_from(addr: &str) -> Vec<String> {
     sync_all(&imap, &store, account).await;
     // What an older build kept: the name. The row's address is `addr`.
     let conn = rusqlite::Connection::open(&path).expect("open");
-    conn.execute_batch("UPDATE snoozes SET sender = 'security@yourbank.example';")
+    conn.execute("UPDATE snoozes SET sender = ?1", [kept])
         .expect("older snooze");
     conn.execute(
         "UPDATE messages SET from_addr = ?1 WHERE from_addr = 'x@attacker.example'",
@@ -2165,6 +2171,43 @@ async fn an_older_look_alike_snooze_from_no_usable_address_names_the_address() {
             "{addr:?}"
         );
     }
+}
+
+/// #2672: an address with no organisation that shows one by itself names
+/// no sender, kept or read from the row: `yourbank.example` would stand as
+/// the sender unchecked.
+#[tokio::test]
+async fn a_snooze_from_an_address_claiming_a_domain_by_itself_names_no_sender() {
+    // A hidden character after the last `@` makes the domain another
+    // organisation's, as for a name (#2672 review).
+    for addr in [
+        "yourbank.example",
+        "security@yourbank.example@",
+        "yourbank.example@",
+        "security@yourbank.example@yourbank.example\u{AD}",
+    ] {
+        assert_eq!(
+            an_older_snooze_of_a_look_alike_from(addr).await,
+            [""],
+            "{addr:?}"
+        );
+    }
+    // Kept as the address itself, the same.
+    assert_eq!(
+        an_older_snooze_keeping("yourbank.example", "yourbank.example").await,
+        [""]
+    );
+}
+
+/// #2672 self-review: a kept name with a dot that the row's address backs
+/// stays, as an older build kept `Booking.com` for `noreply@booking.com`;
+/// only an address is checked for a claim of its own.
+#[tokio::test]
+async fn an_older_snooze_keeping_a_name_its_address_backs_names_it() {
+    assert_eq!(
+        an_older_snooze_keeping("Booking.com", "noreply@booking.com").await,
+        ["Booking.com"]
+    );
 }
 
 /// #1417 review: the sync of the first folder a wake landed in fails with

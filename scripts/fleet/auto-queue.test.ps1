@@ -375,6 +375,75 @@ try {
     $lines = if (Test-Path $changes) { @(Get-Content $changes) } else { @() }
     Check (@($lines -match '^pr merge 50 ').Count -eq 1 -and -not ($out -match 'waits')) "with #49 gone, #50 is queued on the next run:`n$out"
 
+    # #2686: two cleared PRs that change one source file: only the older is queued, the newer waits for it.
+    $recent = [datetime]::UtcNow.AddHours(-1).ToString('o')
+    $ov = @(
+        (New-Node 80 -Files @('core/crates/x/src/lib.rs')),                                  # older: queued
+        (New-Node 81 -Files @('core/crates/x/src/lib.rs', 'docs/a.md')),                     # same file: waits for #80
+        (New-Node 86 -Files @('t/a.rs')),                                                    # CI red: merge.ps1 refuses it
+        (New-Node 87 -Files @('t/a.rs')),                                                    # waits for #86
+        (New-Node 88 -Files @('t/a.rs')),                                                    # waits for #86, not for #87
+        (New-Node 89 -Draft $true -Files @('h/a.rs')),                                       # a draft holds nobody
+        (New-Node 90 -Labels @('fleet', 'review-cleared', 'hold') -Files @('h/a.rs')),       # held holds nobody
+        (New-Node 91 -Removed @(@{ createdAt = '2026-11-28T20:20:00Z'; reason = 'failed_checks' }) -Files @('h/a.rs')),  # ejected since clearance
+        (New-Node 92 -Files @('h/a.rs')),                                                    # not cleared
+        (New-Node 93 -Files @('h/a.rs'))                                                     # queued
+    )
+    @{ data = @{ repository = @{ pullRequests = @{ nodes = $ov } } } } | ConvertTo-Json -Depth 10 | Set-Content -Encoding utf8 (Join-Path $dir 'list.json')
+    foreach ($n in (@(80, 81) + @(86..93))) { Write-Pr $n }
+    Write-Pr 86 -Ci 'FAILURE'
+    foreach ($n in 80, 81, 86, 87, 88, 91, 93) { Write-Status (Head $n) -At $recent }
+    Write-Status (Head 91)                       # cleared long before its ejection
+    Remove-Item -LiteralPath $changes -ErrorAction SilentlyContinue
+    $out = (& powershell -NoProfile -ExecutionPolicy Bypass -File $script) -join "`n"
+    $lines = if (Test-Path $changes) { @(Get-Content $changes) } else { @() }
+    $merged = @($lines | Where-Object { $_ -match '^pr merge (\d+)' -and $_ -notmatch '--disable-auto' } | ForEach-Object { ($_ -split ' ')[2] })
+    Check (($merged -join ',') -eq '80,93') "only the older of two overlapping cleared PRs is queued (got '$($merged -join ',')'):`n$out"
+    # #80 is queued by this run, so #2361's rule (which runs first) is the one that holds #81; the overlap rule
+    # speaks when the older PR is only cleared and not queued (#86, #101 below).
+    Check ($out -match '#81 waits for #80 \(queued, same file core/crates/x/src/lib\.rs\)') "the newer PR prints its wait:`n$out"
+    Check ($out -match '#87 waits for #86, overlapping files' -and $out -match '#88 waits for #86, overlapping files' -and $out -notmatch '#88 waits for #87') "a refused older PR still holds the newer ones, all naming the oldest:`n$out"
+    Check ($out -notmatch '#93 waits') "a draft, a hold, an ejected and an uncleared candidate hold nobody:`n$out"
+    foreach ($n in 81, 87, 88) { Check (@($lines -match "^pr comment $n ").Count -eq 1 -and @($lines -match "^pr merge $n ").Count -eq 0) "#$n gets one note and is never merged" }
+    # The notes stay once per head; a dry run changes nothing; the run after #86 is gone queues #87 and #88's wait moves on.
+    foreach ($n in 81, 87, 88) {
+        @{ comments = @(@{ body = "**auto-queue:** ...`n`n<!-- auto-queue-wait $(Head $n) -->" }) } | ConvertTo-Json -Depth 4 | Set-Content -Encoding utf8 (Join-Path $dir "comments-$n.json")
+    }
+    Remove-Item -LiteralPath $changes -ErrorAction SilentlyContinue
+    $out = (& powershell -NoProfile -ExecutionPolicy Bypass -File $script) -join "`n"
+    $lines = if (Test-Path $changes) { @(Get-Content $changes) } else { @() }
+    Check (@($lines -match '^pr comment (81|87|88) ').Count -eq 0 -and $out -match '#81 waits for #80') "no second wait note for the same head:`n$($lines -join "`n")"
+    $pair = @((New-Node 86 -Files @('t/a.rs')), (New-Node 87 -Files @('t/a.rs')))
+    @{ data = @{ repository = @{ pullRequests = @{ nodes = $pair } } } } | ConvertTo-Json -Depth 10 | Set-Content -Encoding utf8 (Join-Path $dir 'list.json')
+    Remove-Item -LiteralPath $changes, (Join-Path $dir 'comments-87.json') -ErrorAction SilentlyContinue
+    $out = (& powershell -NoProfile -ExecutionPolicy Bypass -File $script -DryRun) -join "`n"
+    Check ($out -match '#87 waits for #86, overlapping files' -and -not (Test-Path $changes)) "a dry run prints the wait and posts nothing:`n$out"
+    $solo = @((New-Node 87 -Files @('t/a.rs')))
+    @{ data = @{ repository = @{ pullRequests = @{ nodes = $solo } } } } | ConvertTo-Json -Depth 10 | Set-Content -Encoding utf8 (Join-Path $dir 'list.json')
+    $out = (& powershell -NoProfile -ExecutionPolicy Bypass -File $script) -join "`n"
+    $lines = if (Test-Path $changes) { @(Get-Content $changes) } else { @() }
+    Check (@($lines -match '^pr merge 87 ').Count -eq 1 -and $out -notmatch 'waits') "with #86 gone, #87 is queued on that run:`n$out"
+
+    # Review of #2703, finding 1: an older PR armed for auto-merge but not in the queue yet (#120, checks running) holds a newer
+    # cleared one on the same file (#121). Finding 2: an older PR that depends on the newer one (#122 on #123) holds nobody.
+    $depBody = "Closes #50`n$SR`nDepends on #123"
+    $ar = @(
+        (New-Node 120 -Auto $armed -Commit $before -Files @('k/a.rs')),                      # armed, not queued
+        (New-Node 121 -Files @('k/a.rs')),                                                   # waits for #120
+        (New-Node 122 -Body $depBody -Files @('m/b.rs')),                                    # older, but depends on #123
+        (New-Node 123 -Files @('m/b.rs'))                                                    # not held by #122: queued
+    )
+    @{ data = @{ repository = @{ pullRequests = @{ nodes = $ar } } } } | ConvertTo-Json -Depth 10 | Set-Content -Encoding utf8 (Join-Path $dir 'list.json')
+    '{"state":"open","pull_request":{"merged_at":null}}' | Set-Content (Join-Path $dir 'issue-mailcrane_mailcrane-123.json')
+    foreach ($n in 120, 121, 123) { Write-Pr $n; Write-Status (Head $n) -At $recent }
+    Write-Pr 122 -Body $depBody; Write-Status (Head 122) -At $recent
+    Remove-Item -LiteralPath $changes -ErrorAction SilentlyContinue
+    $out = (& powershell -NoProfile -ExecutionPolicy Bypass -File $script) -join "`n"
+    $lines = if (Test-Path $changes) { @(Get-Content $changes) } else { @() }
+    $merged = @($lines | Where-Object { $_ -match '^pr merge (\d+)' -and $_ -notmatch '--disable-auto' } | ForEach-Object { ($_ -split ' ')[2] })
+    Check ($out -match '#121 waits for #120' -and $merged -notcontains '121') "an armed, unqueued older PR holds the newer one on its file (got '$($merged -join ',')'):`n$out"
+    Check ($merged -contains '123' -and $out -notmatch '#123 waits') "an older PR that depends on the newer one does not hold it (got '$($merged -join ',')'):`n$out"
+
     # #2435: past GraphQL's 100 files, the full list is read from the REST API and decides, so a long PR with no android/
     # file needs no QA pass (#2423 was disarmed at 116 files), and one with an android/ file anywhere in it still does.
     $first100 = @(1..100 | ForEach-Object { "core/f$_.rs" })

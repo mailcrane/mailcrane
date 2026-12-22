@@ -445,7 +445,9 @@ fun MessageScreen(
                 onCreateRule =
                     onCreateRule?.let { create ->
                         {
-                            (state as? MessageState.Ready)?.message?.from?.email?.let { sender ->
+                            // The stored address, also where the header hides it for claiming another
+                            // organisation by itself (#2672 review), so such mail can still be filed.
+                            (state as? MessageState.Ready)?.message?.ruleSender?.let { sender ->
                                 // A sender shown with U+FFFD can't be matched (#2585): say so, not a dead rule.
                                 if (RuleDraft.canMatchSender(sender)) {
                                     create(sender)
@@ -1537,7 +1539,11 @@ private fun IconReplyButton(
     }
 }
 
-/** The localised line above the quoted text, or the forward intro line. */
+/**
+ * The localised line above the quoted text, or the forward intro line. With no name, the sender is the address as the
+ * reader shows it: an address that claims another organisation by itself shows only its real domain, or "Unknown
+ * sender" with none (#2672 self-review), never an empty "On <date>,  wrote:".
+ */
 internal fun quoteHeader(
     resources: Resources,
     message: MessageDetail,
@@ -1546,7 +1552,10 @@ internal fun quoteHeader(
     when (kind) {
         ReplyKind.FORWARD -> resources.getString(R.string.forward_header)
         else -> {
-            val sender = message.from.name.ifBlank { message.from.email }
+            val sender =
+                message.from.name
+                    .ifBlank { message.from.email }
+                    .ifBlank { resources.getString(R.string.message_unknown_sender) }
             val date = formatFullDate(message.date, ZoneId.systemDefault(), Locale.getDefault())
             if (date.isEmpty()) {
                 resources.getString(R.string.reply_quote_header_no_date, sender)

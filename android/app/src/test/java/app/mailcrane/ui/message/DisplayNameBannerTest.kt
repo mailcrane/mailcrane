@@ -34,6 +34,20 @@ class DisplayNameBannerTest {
             ).assertExists()
     }
 
+    /** #2672 review: a claim in the address itself says so, with the real domain. */
+    @Test
+    fun anAddressClaimSaysTheAddressShowsIt() {
+        val warning =
+            DisplayNameWarning(claimed = "security@yourbank.example", actual = "attacker.example", inAddress = true)
+        compose.setContent { MailcraneTheme { DisplayNameBanner(warning) } }
+        compose
+            .onNodeWithText(
+                "The address shows \u2068security@yourbank.example\u2069, but this message was sent from " +
+                    "\u2066attacker.example\u2069.",
+                useUnmergedTree = true,
+            ).assertExists()
+    }
+
     @Test
     fun nothingWithoutAWarning() {
         compose.setContent { MailcraneTheme { DisplayNameBanner(null) } }

@@ -283,6 +283,22 @@ fn display_name_warnings_come_with_the_sender_check() {
     assert_eq!(display_name_check("ann@example.org"), None);
 }
 
+/// #2672 review: an address that claims the bank through a second `@`
+/// warns even when its name claims nothing.
+#[test]
+fn an_address_claim_comes_with_the_sender_check() {
+    let w = display_name_check("Your Bank <\"security@yourbank.example\"@attacker.example>")
+        .expect("warns");
+    assert_eq!(w.claimed, "security@yourbank.example");
+    assert!(w.in_address);
+    // The name's claim comes first.
+    let w =
+        display_name_check("\"ceo@example.com\" <\"security@yourbank.example\"@attacker.example>")
+            .expect("warns");
+    assert_eq!(w.claimed, "ceo@example.com");
+    assert!(!w.in_address);
+}
+
 #[test]
 fn encoded_display_names_are_checked_after_decoding() {
     // RFC 2047: "ceo＠example.com" (fullwidth @), Q and B encodings.
@@ -305,6 +321,14 @@ fn display_name_fixtures() {
             Some(("ceo@example.com", "x@example.net")),
         ),
         ("display-name-same-org", None),
+        // #2672 review: the address's own claim, through a second `@`.
+        (
+            "address-claim-second-at",
+            Some((
+                "security@example.com",
+                "\"security@example.com\"@example.net",
+            )),
+        ),
         (
             "display-name-bidi",
             Some(("ceo@example.com", "x@example.net")),

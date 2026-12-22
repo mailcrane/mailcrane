@@ -1,0 +1,9 @@
+From: Your Bank <"security@example.com"@example.net>
+To: Bob <bob@example.org>
+Subject: Display name: the address claims another address
+Date: Wed, 25 Nov 2026 09:02:00 +0000
+Message-ID: <address-claim-second-at@example.net>
+
+The From address shows security@example.com before its last @, but the message is from example.net.
+Expected: the header shows example.net, not the address, and a warning banner says the address shows
+security@example.com but the message was sent from example.net.

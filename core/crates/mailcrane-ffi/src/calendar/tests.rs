@@ -282,6 +282,40 @@ Content-Type: text/calendar; method=REQUEST; charset=utf-8\r\n\r\n"
     }
 }
 
+/// #2672: an organizer address that claims a domain by itself never
+/// reaches the card: the calendar reader takes only a `mailto:` with one
+/// `@` and something after it, so there is no organizer to show. One that
+/// claims through a fullwidth `@` shows as the reader shows such a sender,
+/// its real domain only (#2672 self-review).
+#[test]
+fn an_organizer_address_claiming_a_domain_by_itself_is_not_shown() {
+    let (_dir, path, folder) = setup("alice@example.org");
+    let ics = String::from_utf8(fixture("calendar", "hostile-bidi.ics")).expect("utf-8");
+    for (uid, addr, want) in [
+        (1, "yourbank.example", None),
+        (2, "security@yourbank.example@x", None),
+        (3, "mallory@example.com", Some("mallory@example.com")),
+        (
+            4,
+            "security\u{FF20}yourbank.example@attacker.example",
+            Some("attacker.example"),
+        ),
+        // Nothing after the claim but a hidden character: no organiser line
+        // at all, never an empty one (#2672 review).
+        (5, "security\u{FF20}yourbank.example@\u{200B}", None),
+    ] {
+        let ics = ics.replace("mailto:mallory@example.com", &format!("mailto:{addr}"));
+        let mut raw = b"From: mallory@example.com\r\nTo: alice@example.org\r\n\
+Subject: Invitation\r\nMIME-Version: 1.0\r\n\
+Content-Type: text/calendar; method=REQUEST; charset=utf-8\r\n\r\n"
+            .to_vec();
+        raw.extend_from_slice(ics.as_bytes());
+        let m = deliver(&path, folder, uid, &raw);
+        let organizer = card(&path, m).organizer.map(|o| o.email);
+        assert_eq!(organizer.as_deref(), want, "{addr:?}");
+    }
+}
+
 #[test]
 fn a_message_without_an_invite_has_no_card() {
     let (_dir, path, folder) = setup("alice@example.org");
