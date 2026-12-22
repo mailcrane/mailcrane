@@ -22,36 +22,63 @@ pub struct DisplayNameWarning {
 
 /// Rule C for one From address: `name` decoded, `email` the real address.
 pub fn display_name_warning(name: &str, email: &str) -> Option<DisplayNameWarning> {
-    let (_, real_domain) = email.rsplit_once('@')?;
-    let real_org = org_domain(&ascii_domain(real_domain));
-    if real_org.is_empty() {
-        return None;
-    }
-    // The name as stored and, when a right-to-left override reverses part of
-    // it, as it displays: `"\u{202E}moc.elpmaxe@oec"` shows as
-    // `ceo@example.com` (#314). Bidi controls themselves are dropped by
-    // `normalise`, so a claimed address never carries one.
-    let shown = displayed_order(name);
-    let claimed = claimed_elsewhere(&normalise(name), &real_org)
-        .or_else(|| shown.and_then(|shown| claimed_elsewhere(&normalise(&shown), &real_org)))?;
+    let real_org = real_org(email)?;
+    let claimed = claimed_in(name, Some(&real_org))?;
     Some(DisplayNameWarning {
-        claimed: claimed.chars().take(MAX_SHOWN_CHARS).collect(),
+        claimed,
         actual: email.chars().take(MAX_SHOWN_CHARS).collect(),
     })
 }
 
-/// The address or bare domain from outside `real_org` that the normalised
-/// `name` shows, if any.
-fn claimed_elsewhere(name: &str, real_org: &str) -> Option<String> {
+/// The address or bare domain a From `name` shows when `email` gives it
+/// nothing to be checked against (#2665): no `@`, as with a missing or
+/// unparseable address, or no organisation after it. Any address or domain
+/// is then a claim, since nothing backs it: `"security@yourbank.example"`
+/// with no address must not show as the sender. `None` when `email` has an
+/// organisation ([`display_name_warning`] decides then) or `name` shows
+/// neither. The same detection as [`display_name_warning`].
+pub fn unbacked_claim(name: &str, email: &str) -> Option<String> {
+    if real_org(email).is_some() {
+        return None;
+    }
+    claimed_in(name, None)
+}
+
+/// The organisation of the domain after the last `@` of `email`, or `None`
+/// without one.
+fn real_org(email: &str) -> Option<String> {
+    let (_, real_domain) = email.rsplit_once('@')?;
+    Some(org_domain(&ascii_domain(real_domain))).filter(|o| !o.is_empty())
+}
+
+/// What `name` claims from outside `real_org` (`None`: from anywhere), cut
+/// for showing. The name as stored and, when a right-to-left override
+/// reverses part of it, as it displays: `"\u{202E}moc.elpmaxe@oec"` shows
+/// as `ceo@example.com` (#314). Bidi controls themselves are dropped by
+/// `normalise`, so a claimed address never carries one.
+fn claimed_in(name: &str, real_org: Option<&str>) -> Option<String> {
+    let shown = displayed_order(name);
+    let claimed = claimed_elsewhere(&normalise(name), real_org)
+        .or_else(|| shown.and_then(|shown| claimed_elsewhere(&normalise(&shown), real_org)))?;
+    Some(claimed.chars().take(MAX_SHOWN_CHARS).collect())
+}
+
+/// The address or bare domain from outside `real_org` (`None`: any) that
+/// the normalised `name` shows, if any.
+fn claimed_elsewhere(name: &str, real_org: Option<&str>) -> Option<String> {
+    let elsewhere = |domain: &str| real_org.is_none_or(|o| org_domain(&ascii_domain(domain)) != o);
     for (local, domain) in address_tokens(name) {
-        if org_domain(&ascii_domain(&domain)) != real_org {
+        if elsewhere(&domain) {
             return Some(format!("{local}@{domain}"));
         }
     }
     let bare = name
         .trim()
-        .trim_matches(|c| matches!(c, '"' | '\'' | '<' | '>' | '(' | ')' | '[' | ']'));
-    if is_bare_domain(bare) && org_domain(&ascii_domain(bare)) != real_org {
+        .trim_matches(|c| matches!(c, '"' | '\'' | '<' | '>' | '(' | ')' | '[' | ']'))
+        // A trailing dot (the root) names the same domain: `YourBank.Example.`
+        // (#2665).
+        .trim_end_matches('.');
+    if is_bare_domain(bare) && elsewhere(bare) {
         return Some(bare.to_owned());
     }
     None

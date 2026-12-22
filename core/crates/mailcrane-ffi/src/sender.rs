@@ -14,8 +14,10 @@ use crate::messages::{address_line, display_line};
 use mailcrane_core::phishing;
 
 /// `name` as shown on one line, or `""` when it claims another organisation
-/// than `addr`. Clients then fall back to the address, as they already do for
-/// a blank name.
+/// than `addr`, or claims any address or domain when `addr` has none to
+/// compare with (#2665: a missing or unparseable address backs no claim).
+/// Clients then fall back to the address, as they already do for a blank
+/// name, or to what they show for a message with no sender.
 pub(crate) fn shown_sender_name(name: &str, addr: &str) -> String {
     let shown = name_line(name);
     // The address as shown, each hidden character a U+FFFD (so a forged
@@ -27,9 +29,11 @@ pub(crate) fn shown_sender_name(name: &str, addr: &str) -> String {
     // address), and the shown one for what is left once they are gone: a
     // name padded with thousands of them would hide its address from the
     // check's 4,096-character cap.
-    if phishing::display_name_warning(name, &addr).is_some()
-        || phishing::display_name_warning(&shown, &addr).is_some()
-    {
+    let claims = |name: &str| {
+        phishing::display_name_warning(name, &addr).is_some()
+            || phishing::unbacked_claim(name, &addr).is_some()
+    };
+    if claims(name) || claims(&shown) {
         return String::new();
     }
     shown

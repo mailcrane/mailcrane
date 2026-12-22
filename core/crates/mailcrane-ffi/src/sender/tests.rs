@@ -29,13 +29,41 @@ fn a_look_alike_name_is_dropped() {
             "noreply@mail.example.org",
             "billing@example.org",
         ),
-        // No usable address: nothing to compare with, the name stays.
-        (LOOK_ALIKE, "", LOOK_ALIKE),
-        (LOOK_ALIKE, "no-at-sign", LOOK_ALIKE),
+        // No usable address: nothing backs the claim, so it isn't shown
+        // either (#2665).
+        (LOOK_ALIKE, "", ""),
+        (LOOK_ALIKE, "no-at-sign", ""),
         ("", REAL, ""),
     ];
     for &(name, addr, want) in table {
         assert_eq!(shown_sender_name(name, addr), want, "{name:?} <{addr}>");
+    }
+}
+
+/// #2665: a name with no address beside it can't claim an address or a
+/// domain; an ordinary name stays, joiners and right-to-left text included.
+#[test]
+fn a_name_with_no_address_cannot_claim_one() {
+    for name in [
+        LOOK_ALIKE,
+        "yourbank.example",
+        "YourBank.Example.",
+        "Security <security@yourbank.example>",
+        "\u{202E}elpmaxe.knabruoy",
+    ] {
+        assert_eq!(shown_sender_name(name, ""), "", "{name:?}");
+        assert_eq!(sender_label(Some(name), None), "", "{name:?}");
+    }
+    for name in [
+        "Alice Example",
+        "Mr. Smith",
+        "می\u{200c}خواهم",
+        "क्\u{200d}ष",
+        "مُحَمَّد",
+        "עברית",
+    ] {
+        assert_eq!(shown_sender_name(name, ""), name, "{name:?}");
+        assert_eq!(sender_label(Some(name), None), name, "{name:?}");
     }
 }
 
