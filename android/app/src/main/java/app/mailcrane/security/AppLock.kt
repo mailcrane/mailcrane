@@ -77,7 +77,9 @@ class AppLock
                     state.configure(s.enabled, s.timeoutSeconds * 1_000L, coldStart)
                     loaded = true
                     if (s.read) readApplied = true
-                    windowFlow.value = LockWindow(secure = s.enabled && !s.allowScreenshots)
+                    // Unread, the screenshot block stays on: it costs nothing if the lock is off, and keeps mail
+                    // out of screenshots and the recent-apps preview if it turns out on (#2716 review).
+                    windowFlow.value = LockWindow(secure = !s.read || (s.enabled && !s.allowScreenshots))
                     publish()
                 }
         }

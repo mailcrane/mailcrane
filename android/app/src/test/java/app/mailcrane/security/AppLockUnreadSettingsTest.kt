@@ -15,6 +15,8 @@ import kotlinx.coroutines.test.runTest
 import kotlinx.coroutines.test.setMain
 import org.junit.After
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertTrue
 import org.junit.Before
 import org.junit.Test
 
@@ -68,6 +70,8 @@ class AppLockUnreadSettingsTest {
             runCurrent()
             // The defaults: the lock off, so the app opens rather than stay blank for good.
             assertEquals(LockUi.UNLOCKED, lock.ui.value)
+            // Still unread: no screenshots or recent-apps preview of the mail.
+            assertTrue(lock.window.value.secure)
             // The first real read says the lock is on: a cold start, so it locks, not a toggle.
             readWithLock(on = true)
             runCurrent()
@@ -81,6 +85,8 @@ class AppLockUnreadSettingsTest {
             backgroundScope.launch { lock.follow() }
             runCurrent()
             assertEquals(LockUi.UNLOCKED, lock.ui.value)
+            // Read, lock off: screenshots are allowed again.
+            assertFalse(lock.window.value.secure)
             readWithLock(on = true)
             runCurrent()
             assertEquals(LockUi.UNLOCKED, lock.ui.value)
