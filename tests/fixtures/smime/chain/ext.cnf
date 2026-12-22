@@ -1,0 +1,14 @@
+# X.509 extensions for make-chain.sh. Every identity is synthetic and uses example.org only.
+[ca]
+basicConstraints = critical, CA:TRUE
+keyUsage = critical, keyCertSign, cRLSign
+subjectKeyIdentifier = hash
+authorityKeyIdentifier = keyid
+
+[leaf]
+basicConstraints = CA:FALSE
+subjectAltName = email:${ENV::FIXTURE_EMAIL}
+keyUsage = critical, digitalSignature, keyEncipherment
+extendedKeyUsage = emailProtection
+subjectKeyIdentifier = hash
+authorityKeyIdentifier = keyid

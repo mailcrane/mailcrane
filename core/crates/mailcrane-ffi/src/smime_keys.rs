@@ -30,7 +30,7 @@ use std::sync::{Arc, RwLock};
 
 use mailcrane_smime::{
     ChainStatus, ChainUsage, ChainValidator, KeyAlgorithm, KeyOpsError, KeyTransport,
-    SignatureAlgorithm, SmimeKeyOps, SmimeKeyStore,
+    SignatureAlgorithm, SmimeKeyOps, SmimeKeyStore, MAX_CERTS_PER_MESSAGE, MAX_CERT_BYTES,
 };
 use zeroize::Zeroizing;
 
@@ -309,6 +309,12 @@ pub trait PlatformSmimeKeys: Send + Sync {
         wrapped: Vec<u8>,
     ) -> Result<Vec<u8>, SmimeKeysError>;
 
+    /// The certificate chain stored with the key under `alias` by [`Self::import_private_key`]
+    /// (DER, leaf first; Android's `KeyStore.getCertificateChain`), so a signed message can carry
+    /// the signer's intermediates (#2430). Reads certificates only: never the private key, never
+    /// an unlock. A missing entry is `Err(AliasMissing)`.
+    fn certificate_chain(&self, alias: String) -> Result<Vec<Vec<u8>>, SmimeKeysError>;
+
     /// Validates `chain` (leaf first, DER, unordered extras allowed) against the platform trust
     /// store at `at` (unix seconds), with revocation off and no network. Never throws: anything it
     /// can't run is `Failed`.
@@ -448,6 +454,31 @@ impl SmimeKeyOps for ForeignSmimeKeys {
     /// `false` (logged by `mapped`).
     fn has_key(&self, alias: &str) -> bool {
         self.key_present(alias).unwrap_or(false)
+    }
+
+    /// The platform's chain for `alias`, refused whole when it is out of shape: empty, more
+    /// certificates than one message or `.p12` may hold, or an entry larger than any certificate
+    /// `parse_certificate` reads. A send treats any error as no chain and signs with the leaf
+    /// alone.
+    fn certificate_chain(&self, alias: &str) -> Result<Vec<Vec<u8>>, KeyOpsError> {
+        let chain = self
+            .platform()?
+            .certificate_chain(alias.to_owned())
+            .map_err(|e| mapped("certificate_chain", e))?;
+        if chain.is_empty()
+            || chain.len() > MAX_CERTS_PER_MESSAGE
+            || chain
+                .iter()
+                .any(|c| c.is_empty() || c.len() > MAX_CERT_BYTES)
+        {
+            return Err(bad_result(
+                "certificate_chain",
+                KeyOpsError::Failed {
+                    reason: "bad certificate_chain result",
+                },
+            ));
+        }
+        Ok(chain)
     }
 }
 
@@ -601,6 +632,9 @@ pub(crate) mod tests {
         EmptyKey,
         HugeKey,
         ForeignAliases,
+        EmptyChain,
+        LongChain,
+        HugeCertificate,
     }
 
     fn platform_error(err: KeyOpsError) -> SmimeKeysError {
@@ -834,6 +868,21 @@ pub(crate) mod tests {
                 })
         }
 
+        fn certificate_chain(&self, alias: String) -> Result<Vec<Vec<u8>>, SmimeKeysError> {
+            self.enter("certificate_chain")?;
+            let mut chain = self
+                .keys
+                .certificate_chain(&alias)
+                .map_err(platform_error)?;
+            match self.bad() {
+                Bad::EmptyChain => chain.clear(),
+                Bad::LongChain => chain.resize(MAX_CERTS_PER_MESSAGE + 1, chain[0].clone()),
+                Bad::HugeCertificate => chain.push(vec![0x30; MAX_CERT_BYTES + 1]),
+                _ => {}
+            }
+            Ok(chain)
+        }
+
         fn validate_chain(
             &self,
             chain: Vec<Vec<u8>>,
@@ -989,6 +1038,55 @@ pub(crate) mod tests {
         }
         fake.misbehave(Bad::ForeignAliases);
         assert_eq!(keys.aliases().unwrap(), [ALIAS]);
+    }
+
+    /// #2430: the chain stored at import comes back as the platform gives it, leaf first; a
+    /// missing alias is `AliasMissing`; a platform error maps as the others do; and a chain out
+    /// of shape is refused whole, never handed on.
+    #[test]
+    fn the_stored_chain_passes_through_and_out_of_shape_is_refused() {
+        let fake = FakePlatformSmimeKeys::new(Vec::new());
+        let keys = bridge(&fake);
+        let contents = mailcrane_smime::pkcs12::parse(&fixture("chain/mia.p12"), PASSWORD).unwrap();
+        let mut chain = vec![contents.leaf.der.clone()];
+        chain.extend(contents.chain.iter().map(|c| c.der.clone()));
+        assert_eq!(chain.len(), 3);
+        keys.import_private_key(
+            ALIAS,
+            contents.key.algorithm(),
+            contents.key.pkcs8_der(),
+            &chain,
+        )
+        .unwrap();
+        assert_eq!(keys.certificate_chain(ALIAS), Ok(chain));
+        assert_eq!(
+            keys.certificate_chain("mailcrane-smime-1-NONE"),
+            Err(KeyOpsError::AliasMissing)
+        );
+
+        let bad = Err(KeyOpsError::Failed {
+            reason: "bad certificate_chain result",
+        });
+        for b in [Bad::EmptyChain, Bad::LongChain, Bad::HugeCertificate] {
+            fake.misbehave(b);
+            assert_eq!(keys.certificate_chain(ALIAS), bad, "{b:?}");
+        }
+        fake.misbehave(Bad::None);
+
+        fake.fail_with(Some(SmimeKeysError::Failed {
+            reason: "keystore".to_owned(),
+        }));
+        assert_eq!(
+            keys.certificate_chain(ALIAS),
+            Err(KeyOpsError::Failed { reason: "keystore" })
+        );
+        fake.fail_with(None);
+        assert_eq!(not_installed().certificate_chain(ALIAS), Err(NOT_INSTALLED));
+        // Never the key: the chain read is one call, and no other.
+        let calls = fake.calls.lock().unwrap();
+        assert!(calls
+            .iter()
+            .all(|c| matches!(*c, "import_private_key" | "certificate_chain")));
     }
 
     #[test]
