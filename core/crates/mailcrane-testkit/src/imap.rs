@@ -35,6 +35,8 @@ struct Shared {
     received: Arc<Mutex<Vec<String>>>,
     /// The items of every FETCH and UID FETCH, upper case (#2052).
     fetch_items: Arc<Mutex<Vec<String>>>,
+    /// The UID set of every UID FETCH, as sent (#2683).
+    uid_fetch_sets: Arc<Mutex<Vec<String>>>,
     /// The folder names SELECT and EXAMINE asked for, in order.
     selected: Arc<Mutex<Vec<String>>>,
     /// The `DropAfterCommandOnce`, `MalformedReplyOnce`, `SelectExistsOnce`,
@@ -85,6 +87,7 @@ pub struct FakeImap {
     accounts: Vec<(String, Mailbox)>,
     received: Arc<Mutex<Vec<String>>>,
     fetch_items: Arc<Mutex<Vec<String>>>,
+    uid_fetch_sets: Arc<Mutex<Vec<String>>>,
     selected: Arc<Mutex<Vec<String>>>,
     shutdown: Arc<RwLock<Option<JoinHandle<()>>>>,
     connections: Arc<std::sync::Mutex<Vec<AbortHandle>>>,
@@ -268,6 +271,7 @@ impl FakeImapBuilder {
             .collect();
         let received = Arc::new(Mutex::new(Vec::new()));
         let fetch_items = Arc::new(Mutex::new(Vec::new()));
+        let uid_fetch_sets = Arc::new(Mutex::new(Vec::new()));
         let selected = Arc::new(Mutex::new(Vec::new()));
         let shared = Arc::new(Shared {
             accounts,
@@ -279,6 +283,7 @@ impl FakeImapBuilder {
             namespace: self.namespace,
             received: received.clone(),
             fetch_items: fetch_items.clone(),
+            uid_fetch_sets: uid_fetch_sets.clone(),
             selected: selected.clone(),
             fired: std::sync::Mutex::new(Vec::new()),
             appends_armed: AtomicUsize::new(0),
@@ -312,6 +317,7 @@ impl FakeImapBuilder {
             accounts: named_accounts,
             received,
             fetch_items,
+            uid_fetch_sets,
             selected,
             shutdown: Arc::new(RwLock::new(Some(handle))),
             connections,
@@ -375,6 +381,13 @@ impl FakeImap {
     /// never a LOGIN's arguments.
     pub async fn received_fetch_items(&self) -> Vec<String> {
         self.fetch_items.lock().await.clone()
+    }
+
+    /// The UID set (the argument after `UID FETCH`, as sent) of every `UID
+    /// FETCH` the server has received, in order, such as `5,3000000:3001000`
+    /// (#2683).
+    pub async fn received_uid_fetch_sets(&self) -> Vec<String> {
+        self.uid_fetch_sets.lock().await.clone()
     }
 
     /// The folder names SELECT and EXAMINE asked for, in order, unquoted.
@@ -476,6 +489,11 @@ async fn record(shared: &Shared, parts: &[&str]) {
             .lock()
             .await
             .push(items.join(" ").to_ascii_uppercase());
+    }
+    if command == "UID FETCH" {
+        if let Some(set) = parts.get(3) {
+            shared.uid_fetch_sets.lock().await.push((*set).to_owned());
+        }
     }
     shared.received.lock().await.push(command);
 }

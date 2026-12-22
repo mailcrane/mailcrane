@@ -130,6 +130,87 @@ fn collect_flags(untagged: Vec<Untagged>, wanted: impl Fn(u32) -> bool) -> Fetch
     out
 }
 
+/// The most runs (`a` or `a:b` tokens) in one UID set from [`uid_run_sets`]
+/// (#2683). A run is at most 22 bytes (`4294967295:4294967295,`), so a set
+/// of this many stays under 7 KiB, inside the usual 8 KiB command-line
+/// limits, as the core's 500 single UIDs per owed re-read do.
+pub const UID_SET_RUNS: usize = 300;
+
+/// `uids` sorted, deduplicated and split into UID sets for one command each
+/// (#2683): each holds at most `max_uids` UIDs, so an answer holds at most
+/// that many replies, and at most `max_runs` runs of consecutive UIDs, so
+/// its command line stays short. A long run of consecutive UIDs costs one
+/// token, and a gap between them costs nothing, however large. A cap of 0
+/// counts as 1.
+pub fn uid_run_sets(uids: &[u32], max_uids: usize, max_runs: usize) -> Vec<Vec<u32>> {
+    let mut sorted = uids.to_vec();
+    sorted.sort_unstable();
+    sorted.dedup();
+    let max_uids = max_uids.max(1);
+    let max_runs = max_runs.max(1);
+    let mut out = Vec::new();
+    let mut current: Vec<u32> = Vec::new();
+    let mut runs = 0usize;
+    for uid in sorted {
+        let extends = current
+            .last()
+            .is_some_and(|&last| last.checked_add(1) == Some(uid));
+        let with = if extends {
+            runs
+        } else {
+            runs.saturating_add(1)
+        };
+        if !current.is_empty() && (current.len() >= max_uids || with > max_runs) {
+            out.push(std::mem::take(&mut current));
+            runs = 1;
+        } else {
+            runs = with;
+        }
+        current.push(uid);
+    }
+    if !current.is_empty() {
+        out.push(current);
+    }
+    out
+}
+
+/// `uids` as a UID set of runs (RFC 9051 §9 `sequence-set`): sorted,
+/// deduplicated, consecutive UIDs as one `a:b` range, the runs joined with
+/// commas, such as `5,3000000:3001000`. It names exactly `uids`, never a
+/// UID between them (#2683).
+pub(crate) fn uid_runs(uids: &[u32]) -> String {
+    let mut sorted = uids.to_vec();
+    sorted.sort_unstable();
+    sorted.dedup();
+    let mut out = String::new();
+    let mut push = |start: u32, end: u32| {
+        if !out.is_empty() {
+            out.push(',');
+        }
+        if start == end {
+            out.push_str(&start.to_string());
+        } else {
+            out.push_str(&format!("{start}:{end}"));
+        }
+    };
+    let mut iter = sorted.into_iter();
+    let Some(first) = iter.next() else {
+        return String::new();
+    };
+    let (mut start, mut end) = (first, first);
+    for uid in iter {
+        if end.checked_add(1) == Some(uid) {
+            end = uid;
+        } else {
+            push(start, end);
+            start = uid;
+            end = uid;
+        }
+    }
+    push(start, end);
+    out
+}
+
 impl Session {
     /// Whether the server supports CONDSTORE. QRESYNC implies it (RFC 7162
     /// §3.2).
@@ -245,6 +326,38 @@ impl Session {
         Ok(collect_flags(done.untagged, |uid| {
             (low..=high).contains(&uid)
         }))
+    }
+
+    /// `UID FETCH <set> (UID FLAGS)` for exactly `uids`, the set written as
+    /// runs (`5,3000000:3001000`, [`uid_runs`]; RFC 9051 §6.4.5 and §9
+    /// `sequence-set`), or with `changed_since`, `... (CHANGEDSINCE <n>)` for
+    /// only those whose mod-sequence is above `n` (RFC 7162 §3.1.4). Only
+    /// those UIDs are returned: a reply for any other is ignored (#2683). A
+    /// UID the server no longer holds is left out of its answer (RFC 9051
+    /// §6.4.8). The caller keeps each call within [`uid_run_sets`]' caps, so
+    /// the command line and the answer stay short.
+    pub async fn uid_fetch_flags_in(
+        &mut self,
+        uids: &[u32],
+        changed_since: Option<u64>,
+    ) -> Result<FetchedFlags, ImapError> {
+        let set = uid_runs(uids);
+        if set.is_empty() {
+            return Ok(FetchedFlags::default());
+        }
+        let modifier = changed_since.map(|m| format!("(CHANGEDSINCE {m})"));
+        let mut args = vec![
+            Arg::Raw("FETCH"),
+            Arg::Str(set.as_bytes()),
+            Arg::Raw("(UID FLAGS)"),
+        ];
+        if let Some(modifier) = &modifier {
+            args.push(Arg::Built(modifier));
+        }
+        let done = self.run_command("UID", &args).await?;
+        expect_ok(&done)?;
+        let wanted: HashSet<u32> = uids.iter().copied().collect();
+        Ok(collect_flags(done.untagged, |uid| wanted.contains(&uid)))
     }
 
     /// `UID FETCH <uid>,<uid>,... (UID FLAGS)` for exactly `uids`, in one
@@ -428,6 +541,76 @@ mod tests {
             "first-seen order"
         );
         assert_eq!(out.skipped, [None, Some(7)]);
+    }
+
+    /// #2683: a UID set names exactly the UIDs given, consecutive ones as one
+    /// range. Expected strings written by hand from the inputs (RFC 9051 §9
+    /// `sequence-set`).
+    #[test]
+    fn uid_runs_name_only_the_uids_given() {
+        let sparse: Vec<u32> = std::iter::once(5).chain(3_000_000..=3_001_000).collect();
+        let cases: [(&[u32], &str); 9] = [
+            (&[], ""),
+            (&[1], "1"),
+            (&[u32::MAX], "4294967295"),
+            (&[u32::MAX - 1, u32::MAX], "4294967294:4294967295"),
+            (&[1, 3, 5], "1,3,5"),
+            (&[1, 2, 3, 7, 8, 10], "1:3,7:8,10"),
+            // Unsorted, as `list_uids` may give them, and duplicated.
+            (&[9, 3, 4, 3, 9, 1], "1,3:4,9"),
+            (&sparse, "5,3000000:3001000"),
+            (&[4_294_967_295, 1], "1,4294967295"),
+        ];
+        for (uids, want) in cases {
+            assert_eq!(uid_runs(uids), want, "{uids:?}");
+        }
+    }
+
+    /// #2683: the sets cover every UID once, in order, each within both caps.
+    #[test]
+    fn uid_run_sets_keep_to_both_caps() {
+        // Zero UIDs: no set, so no command.
+        assert!(uid_run_sets(&[], 4096, UID_SET_RUNS).is_empty());
+        // A huge gap costs nothing: one set of two runs.
+        let sparse: Vec<u32> = std::iter::once(5).chain(3_000_000..=3_001_000).collect();
+        let sets = uid_run_sets(&sparse, 4096, UID_SET_RUNS);
+        assert_eq!(sets.len(), 1);
+        assert_eq!(uid_runs(&sets[0]), "5,3000000:3001000");
+        // A single long run splits only at the UID cap: 4200 in 4096 + 104.
+        let run: Vec<u32> = (1..=4200).collect();
+        let sets = uid_run_sets(&run, 4096, UID_SET_RUNS);
+        let texts: Vec<String> = sets.iter().map(|s| uid_runs(s)).collect();
+        assert_eq!(texts, ["1:4096", "4097:4200"]);
+        // Alternate UIDs, the worst case for tokens: 4096 runs of one, so
+        // 300 per set and 196 in the last.
+        let alternate: Vec<u32> = (0..4096).map(|n| 2 * n + 1).collect();
+        let sets = uid_run_sets(&alternate, 4096, UID_SET_RUNS);
+        assert_eq!(sets.len(), 14);
+        assert!(sets.iter().all(|s| s.len() <= UID_SET_RUNS));
+        assert_eq!(sets.last().map(Vec::len), Some(196));
+        for set in &sets {
+            assert!(uid_runs(set).len() < 7 * 1024);
+        }
+        assert_eq!(sets.concat(), alternate);
+        // Unsorted with duplicates, and the top UID.
+        let sets = uid_run_sets(&[u32::MAX, 3, 1, 2, 3, u32::MAX], 2, 5);
+        assert_eq!(sets, [vec![1, 2], vec![3, u32::MAX]]);
+        // The run cap: [1:2,4] then [6,8:9].
+        let sets = uid_run_sets(&[1, 2, 4, 6, 8, 9], 100, 2);
+        assert_eq!(sets, [vec![1, 2, 4], vec![6, 8, 9]]);
+        // A cap of 0 counts as 1.
+        assert_eq!(uid_run_sets(&[1, 2], 0, 0), [vec![1], vec![2]]);
+        // The worst-length set at the cap stays under 7 KiB.
+        let top: Vec<u32> = (0..UID_SET_RUNS)
+            .flat_map(|n| {
+                let n = u32::try_from(n).expect("small");
+                let start = u32::MAX - 3 * (n + 1);
+                [start, start + 1]
+            })
+            .collect();
+        let sets = uid_run_sets(&top, 4096, UID_SET_RUNS);
+        assert_eq!(sets.len(), 1);
+        assert!(uid_runs(&sets[0]).len() < 7 * 1024);
     }
 
     #[test]
