@@ -31,8 +31,9 @@ pub struct FlagUpdate {
 pub struct FetchedFlags {
     /// Messages whose flags were read, each UID once.
     pub updates: Vec<FlagUpdate>,
-    /// Responses that could not be read, with the UID where it was found.
-    /// When one has no UID, the caller cannot tell which message it was.
+    /// Responses that could not be read, with the UID where it was found:
+    /// only UIDs that were asked for (#2709). When one has no UID, the
+    /// caller cannot tell which message it was.
     pub skipped: Vec<Option<u32>>,
 }
 
@@ -66,7 +67,8 @@ pub struct QresyncSelect {
 /// with FLAGS replaces flags and mod-sequence together, one with only MODSEQ
 /// updates just the mod-sequence. A wanted UID that comes only in copies
 /// without FLAGS is skipped once (#2682): the server named it, so it is still
-/// there, but its flags are unknown and owed a re-read.
+/// there, but its flags are unknown and owed a re-read. A malformed reply
+/// is skipped only for a wanted UID, or when it has no UID (#2709).
 fn collect_flags(untagged: Vec<Untagged>, wanted: impl Fn(u32) -> bool) -> FetchedFlags {
     let mut out = FetchedFlags::default();
     // Where each UID's update is in `out.updates`: a lookup, not a scan, since
@@ -111,10 +113,17 @@ fn collect_flags(untagged: Vec<Untagged>, wanted: impl Fn(u32) -> bool) -> Fetch
                 // `skipped` holding `None` to delete nothing.
                 (None, _) => out.skipped.push(None),
             },
-            // Kept even when a good copy of the UID exists, unlike header sync
-            // (#1401): the extra skip only owes one more flags re-read, and
-            // ignoring a malformed answer here could hide a lost message.
-            Untagged::FetchMalformed { uid } => out.skipped.push(uid),
+            // For a wanted UID, kept even when a good copy of it exists, unlike
+            // header sync (#1401): the extra skip only owes one more flags
+            // re-read, and ignoring a malformed answer here could hide a lost
+            // message. For a UID we didn't ask for, dropped (#2709): the
+            // server sent it unasked, and nothing is owed for it. One with no
+            // UID could be any message, so it is always kept.
+            Untagged::FetchMalformed { uid: Some(uid) } if wanted(uid) => {
+                out.skipped.push(Some(uid));
+            }
+            Untagged::FetchMalformed { uid: Some(_) } => {}
+            Untagged::FetchMalformed { uid: None } => out.skipped.push(None),
             _ => {}
         }
     }
@@ -570,6 +579,40 @@ mod tests {
             "first-seen order"
         );
         assert_eq!(out.skipped, [None, Some(7)]);
+    }
+
+    /// #2709: a malformed reply is a skip only for a UID we asked for (also
+    /// when a good copy of it came, #1401) or for one with no UID. A
+    /// malformed reply for any other UID, 0 and `u32::MAX` included, is
+    /// dropped, however often it comes. Expected lists written by hand from
+    /// the inputs: wanted `{1,2}`, malformed for 1000, 2, 0, `u32::MAX`, none.
+    #[test]
+    fn collect_flags_skips_only_malformed_replies_it_asked_for() {
+        let wanted: HashSet<u32> = [1, 2].into_iter().collect();
+        let malformed = |uid| Untagged::FetchMalformed { uid };
+        let mut untagged = vec![
+            flags(1, "\\Seen"),
+            malformed(Some(1000)),
+            flags(2, "\\Seen"),
+            malformed(Some(2)),
+            malformed(Some(0)),
+            malformed(Some(u32::MAX)),
+            malformed(None),
+        ];
+        untagged.extend((0..100_000).map(|_| malformed(Some(1000))));
+        let out = collect_flags(untagged, |uid| wanted.contains(&uid));
+        assert_eq!(out.skipped, [Some(2), None]);
+        let uids: Vec<u32> = out.updates.iter().map(|u| u.uid).collect();
+        assert_eq!(uids, [1, 2]);
+        // Only unrequested ones: nothing owed.
+        let out = collect_flags(vec![malformed(Some(1000))], |uid| wanted.contains(&uid));
+        assert!(out.skipped.is_empty(), "{:?}", out.skipped);
+        // With no UID: still a skip.
+        let out = collect_flags(vec![malformed(None)], |uid| wanted.contains(&uid));
+        assert_eq!(out.skipped, [None]);
+        // A QRESYNC `SELECT` wants every UID, so every malformed one is kept.
+        let out = collect_flags(vec![malformed(Some(1000)), malformed(Some(2))], |_| true);
+        assert_eq!(out.skipped, [Some(1000), Some(2)]);
     }
 
     /// #2683: a UID set names exactly the UIDs given, consecutive ones as one

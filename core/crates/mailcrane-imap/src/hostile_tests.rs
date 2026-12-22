@@ -2305,6 +2305,35 @@ async fn many_malformed_copies_of_one_uid_are_reported_once_quickly() {
     assert_eq!(got.skipped, [Some(43)]);
 }
 
+/// #2709: a malformed flags reply for a UID outside what a flags fetch asked
+/// for (an unsolicited one from the server) owes the caller nothing; one for
+/// a UID it asked for, or with no UID, is still a skip. Both forms: a range
+/// and a set.
+#[tokio::test]
+async fn an_unsolicited_malformed_flags_reply_is_not_a_skip() {
+    let script = || {
+        Script::new()
+            .text("* 1 FETCH (UID 1 FLAGS (\\Seen))\r\n")
+            .text("* 9 FETCH (UID 1000 FLAGS ((\\Seen))\r\n")
+            .text("* 2 FETCH (UID 2 FLAGS ((\\Seen))\r\n")
+            .text("* 3 FETCH (FLAGS ((\\Seen))\r\n")
+            .text("A0001 OK done\r\n")
+    };
+    let (mut session, _) = script().session();
+    let got = session.uid_fetch_flags(1, 2, None).await.expect("range");
+    assert_eq!(got.skipped, [Some(2), None]);
+    assert_eq!(got.updates.len(), 1);
+    let (mut session, _) = script().session();
+    let got = session
+        .uid_fetch_flags_in(&[1, 2], None)
+        .await
+        .expect("set");
+    assert_eq!(got.skipped, [Some(2), None]);
+    let (mut session, _) = script().session();
+    let got = session.uid_fetch_flags_of(&[1, 2]).await.expect("list");
+    assert_eq!(got.skipped, [Some(2), None]);
+}
+
 // ---- #1511: over a cap while the server waits for our continuation -----
 
 /// What the session wrote, as text.
