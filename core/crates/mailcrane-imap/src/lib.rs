@@ -46,7 +46,9 @@ mod tls;
 
 pub use alert::{LoginFailure, ServerAlert};
 pub use append::{AppendFlags, SearchKey};
-pub use condstore::{FetchedFlags, FlagUpdate, QresyncParams, QresyncSelect};
+pub use condstore::{
+    uid_run_sets, FetchedFlags, FlagUpdate, QresyncParams, QresyncSelect, UID_SET_BYTES,
+};
 pub use error::ImapError;
 pub use fetch::{
     parse_internal_date, FetchedHeaders, PartText, SelectInfo, UidScan, MAX_UID_WINDOWS,

@@ -795,6 +795,219 @@ async fn the_compare_reads_a_big_folders_flags_in_windows() {
     assert_eq!(store_state(&store, folder), server_state(&imap).await);
 }
 
+/// The flags sets (`UID FETCH <set> (UID FLAGS)`) `imap` received, in order.
+async fn flags_fetch_sets(imap: &FakeImap) -> Vec<String> {
+    // Both lists gain one entry for each UID FETCH, so they line up; a plain
+    // FETCH (by sequence number) adds an item but no set, so count only UID ones.
+    let commands = imap.received_commands().await;
+    let mut items = imap.received_fetch_items().await.into_iter();
+    let mut sets = imap.received_uid_fetch_sets().await.into_iter();
+    let mut out = Vec::new();
+    for command in commands {
+        match command.as_str() {
+            "FETCH" => {
+                items.next();
+            }
+            "UID FETCH" => {
+                let (item, set) = (items.next(), sets.next());
+                if item.as_deref() == Some("(UID FLAGS)") {
+                    out.extend(set);
+                }
+            }
+            _ => {}
+        }
+    }
+    out
+}
+
+/// #2683: a folder whose stored UIDs are 5 and 3,000,000..=3,001,000 (an old
+/// message kept beside the newest mail) is compared with commands naming
+/// only stored UIDs. Before, one `UID FETCH 5:3001000` asked about every UID
+/// in the gap; a server answering it with more than the response cap failed
+/// the compare on every run, so the folder never synced again.
+#[tokio::test]
+async fn a_sparse_folders_compare_names_only_stored_uids() {
+    let imap = fake(5, Some(Quirk::NoCondstore), &[]).await;
+    let (store, account, folder) = setup();
+    let events = Events::default();
+    let mut session = connect(&imap).await;
+    let all = || SyncConfig {
+        initial_count: 2000,
+        ..SyncConfig::default()
+    };
+    FolderSyncer::new(&store, &mut session, &events, account, all())
+        .sync_folder(folder)
+        .await
+        .expect("first sync");
+    for uid in 1..=4 {
+        imap.mailbox().expunge(INBOX, uid).await;
+    }
+    imap.mailbox().set_uidnext(INBOX, 3_000_000).await;
+    for n in 0..1001 {
+        imap.mailbox().deliver(INBOX, raw(10 + n)).await;
+    }
+    FolderSyncer::new(&store, &mut session, &events, account, all())
+        .sync_changes(folder)
+        .await
+        .expect("takes the new mail");
+    let stored: Vec<u32> = std::iter::once(5).chain(3_000_000..=3_001_000).collect();
+    assert_eq!(store.list_uids(folder).expect("uids"), stored);
+
+    // A server that would flood the old range command past the response cap,
+    // and that answers about a gap UID it was never asked for.
+    imap.mailbox().add_flag(INBOX, 5, FLAGGED).await;
+    imap.mailbox().add_flag(INBOX, 3_000_500, FLAGGED).await;
+    imap.mailbox()
+        .replace_flags_line_once(
+            5,
+            "* 1 FETCH (UID 5 FLAGS (\\Flagged))\r\n* 2 FETCH (UID 1000 FLAGS (\\Seen))",
+        )
+        .await;
+    // Spaces around it, so a search window such as `2996905:3001000` doesn't match.
+    let flood = flooding(&imap, " 5:3001000 ", MAX_COMMAND_RESPONSES + 1, 0, &[]).await;
+    let mut flooded = connect_flooded(&flood).await;
+    let report = FolderSyncer::new(&store, &mut flooded, &events, account, all())
+        .sync_changes(folder)
+        .await
+        .expect("the compare finishes");
+    assert_eq!(report.strategy, Strategy::Compare);
+    assert_eq!(report.changed, 2);
+    // Written by hand from the stored UIDs above (RFC 9051 §9 sequence-set).
+    assert_eq!(flags_fetch_sets(&flood).await, ["5,3000000:3001000"]);
+    assert_eq!(store_state(&store, folder), server_state(&imap).await);
+    assert!(!store.list_uids(folder).expect("uids").contains(&1000));
+
+    // The state was saved: the next sync runs as usual and takes new mail.
+    imap.mailbox().deliver(INBOX, raw(5000)).await;
+    let next = FolderSyncer::new(&store, &mut flooded, &events, account, all())
+        .sync_changes(folder)
+        .await
+        .expect("syncs again");
+    assert_eq!(next.new, 1);
+    assert_eq!(store_state(&store, folder), server_state(&imap).await);
+}
+
+/// #2683: alternate stored UIDs, the worst case for the command line, are
+/// read in several commands of at most `UID_SET_BYTES` bytes each, and the
+/// compare still covers every stored UID.
+#[tokio::test]
+async fn the_compare_of_alternate_uids_keeps_each_command_short() {
+    let count = 8192;
+    let imap = fake(count, Some(Quirk::NoCondstore), &[]).await;
+    let (store, account, folder) = setup();
+    let events = Events::default();
+    let mut session = connect(&imap).await;
+    let all = SyncConfig {
+        initial_count: count,
+        ..SyncConfig::default()
+    };
+    FolderSyncer::new(&store, &mut session, &events, account, all)
+        .sync_folder(folder)
+        .await
+        .expect("first sync");
+    // Every second message is stored: 4096 runs of one UID.
+    let even: Vec<u32> = (1..=8192).filter(|uid| uid % 2 == 0).collect();
+    store
+        .apply_remote_changes(folder, &even, &[])
+        .expect("drop the even ones");
+    let odd: Vec<u32> = (1..=8191).step_by(2).collect();
+    assert_eq!(store.list_uids(folder).expect("uids"), odd);
+
+    imap.mailbox().add_flag(INBOX, 8191, FLAGGED).await;
+    imap.mailbox().expunge(INBOX, 4001).await;
+    let before = flags_fetch_sets(&imap).await.len();
+    let report = sync_changes(&store, &mut session, &events, account, folder).await;
+    assert_eq!(report.strategy, Strategy::Compare);
+    let sets: Vec<String> = flags_fetch_sets(&imap)
+        .await
+        .into_iter()
+        .skip(before)
+        .collect();
+    // 19,924 bytes of set text (worked out in mailcrane-imap's
+    // `uid_run_sets_keep_to_both_caps`): 1511, 1400 and 1185 UIDs.
+    let sizes: Vec<usize> = sets.iter().map(|s| s.split(',').count()).collect();
+    assert_eq!(sizes, [1511, 1400, 1185]);
+    for set in &sets {
+        assert!(set.len() <= mailcrane_imap::UID_SET_BYTES);
+        assert!(!set.contains(':'), "no two stored UIDs are consecutive");
+    }
+    assert!(sets.first().is_some_and(|s| s.starts_with("1,3,5,")));
+    assert!(sets.last().is_some_and(|s| s.ends_with(",8189,8191")));
+    let expected: Vec<u32> = odd.iter().copied().filter(|&uid| uid != 4001).collect();
+    assert_eq!(store.list_uids(folder).expect("uids"), expected);
+    let flagged = store_state(&store, folder)
+        .into_iter()
+        .find(|r| r.uid == 8191)
+        .expect("8191 stored");
+    assert_eq!(
+        flagged,
+        server_state(&imap)
+            .await
+            .into_iter()
+            .find(|r| r.uid == 8191)
+            .expect("8191 on the server")
+    );
+}
+
+/// #2683: the second guard keeps only replies about stored UIDs, so a stray
+/// reply for a gap UID gives no row and owes no re-read; a skip without a UID
+/// stays, since it could be any message.
+#[test]
+fn only_replies_about_stored_uids_reach_the_store() {
+    let update = |uid| mailcrane_imap::FlagUpdate {
+        uid,
+        flags: vec![FLAGGED.to_owned()],
+        modseq: None,
+    };
+    let fetched = mailcrane_imap::FetchedFlags {
+        updates: vec![update(5), update(1000), update(3_000_000)],
+        skipped: vec![Some(6), Some(3_000_001), None],
+    };
+    let kept = super::only_stored(fetched, &[3_000_001, 5, 3_000_000]);
+    let uids: Vec<u32> = kept.updates.iter().map(|u| u.uid).collect();
+    assert_eq!(uids, [5, 3_000_000]);
+    assert_eq!(kept.skipped, [Some(3_000_001), None]);
+    let rows: Vec<u32> = super::to_rows(&kept, u32::MAX)
+        .iter()
+        .map(|r| r.uid)
+        .collect();
+    assert_eq!(rows, [5, 3_000_000]);
+}
+
+/// #2683: one window failing fails the whole compare before anything is
+/// applied: no deletion and no flag change from the windows read before it.
+#[tokio::test]
+async fn a_failed_flags_window_applies_nothing() {
+    let count = 4200;
+    let imap = fake(count, Some(Quirk::NoCondstore), &[]).await;
+    let (store, account, folder) = setup();
+    let events = Events::default();
+    let mut session = connect(&imap).await;
+    let all = || SyncConfig {
+        initial_count: count,
+        ..SyncConfig::default()
+    };
+    FolderSyncer::new(&store, &mut session, &events, account, all())
+        .sync_folder(folder)
+        .await
+        .expect("first sync");
+    let before = store_state(&store, folder);
+    imap.mailbox().expunge(INBOX, 3).await;
+    imap.mailbox().add_flag(INBOX, 7, FLAGGED).await;
+
+    let flood = flooding(&imap, "4097:4200", MAX_COMMAND_RESPONSES + 1, 0, &[]).await;
+    let mut flooded = connect_flooded(&flood).await;
+    let failed = FolderSyncer::new(&store, &mut flooded, &events, account, all())
+        .sync_changes(folder)
+        .await;
+    assert!(
+        matches!(failed, Err(SyncError::Imap(ImapError::ResponseTooLarge))),
+        "{failed:?}"
+    );
+    assert_eq!(flags_fetch_sets(&flood).await, ["1:4096", "4097:4200"]);
+    assert_eq!(store_state(&store, folder), before);
+}
+
 /// #1497 review: the CONDSTORE `CHANGEDSINCE` fetch is windowed too, so a
 /// bulk change over a big folder never comes back as one answer past the
 /// per-command item cap.
