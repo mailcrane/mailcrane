@@ -367,6 +367,8 @@ fn a_name_that_shows_nothing_falls_back_to_the_address() {
     let joiners = "\u{200c}".repeat(10_000);
     let padded_ana = format!("{joiners}Ana");
     let only_joiners = format!("{joiners}\u{200d}");
+    let many_marks = "\u{300}".repeat(10_000);
+    let marks_then_ana = format!("{}Ana", "\u{300}".repeat(998));
     // (name, address, label)
     let table: &[(&str, &str, &str)] = &[
         ("\u{200b}", REAL, REAL),
@@ -376,6 +378,27 @@ fn a_name_that_shows_nothing_falls_back_to_the_address() {
         (&only_joiners, "ana@example.org", "ana@example.org"),
         ("", REAL, REAL),
         ("   ", REAL, REAL),
+        // #2648: non-spacing marks (Mn) with no letter under them only float.
+        ("\u{336}\u{336}\u{300}", REAL, REAL),
+        ("\u{300}", REAL, REAL),
+        ("\u{345}", REAL, REAL),
+        ("\u{93c}\u{94d}", REAL, REAL),
+        ("\u{64b}\u{651}", REAL, REAL),
+        (" \u{200b}\u{301} ", REAL, REAL),
+        (&many_marks, REAL, REAL),
+        // The line's 998-character cut leaves only marks, so the address shows.
+        (&marks_then_ana, "ana@example.org", "ana@example.org"),
+        // A letter keeps its marks: before it or after it, the line shows.
+        ("e\u{301}", "a@example.org", "e\u{301}"),
+        ("\u{300}A", "a@example.org", "\u{300}A"),
+        ("हिन्दी", "a@example.in", "हिन्दी"),
+        ("مُحَمَّد", "a@example.sa", "مُحَمَّد"),
+        ("ก็", "a@example.th", "ก็"),
+        ("Vie\u{323}\u{302}t", "a@example.vn", "Vie\u{323}\u{302}t"),
+        // Only Mn counts, as in the app: a spacing mark (Mc) and an enclosing
+        // mark (Me) alone stay a name, today's result, pinned.
+        ("\u{93e}", "a@example.in", "\u{93e}"),
+        ("\u{20dd}", "a@example.org", "\u{20dd}"),
         // Visible text stays, with the joiners it needs.
         ("Ana", "ana@example.org", "Ana"),
         ("می\u{200c}خواهم", "a@example.ir", "می\u{200c}خواهم"),
@@ -403,4 +426,16 @@ fn a_name_that_shows_nothing_falls_back_to_the_address() {
         "ana@example.org"
     );
     assert_eq!(shown_sender_name(&padded_ana, "ana@example.org"), "");
+    // #2648: a name of marks only, with no address to fall back to.
+    assert_eq!(sender_label(Some("\u{336}\u{300}"), None), "");
+    // An invisible address isn't blank: each hidden character shows as
+    // U+FFFD (#2561), so the label never looks empty.
+    assert_eq!(
+        sender_label(Some("\u{336}\u{300}"), Some("\u{200b}")),
+        "\u{fffd}"
+    );
+    assert_eq!(sender_label(None, None), "");
+    assert_eq!(name_line("\u{336}\u{336}\u{300}"), "");
+    assert_eq!(name_line(&many_marks), "");
+    assert_eq!(name_line("e\u{301}"), "e\u{301}");
 }

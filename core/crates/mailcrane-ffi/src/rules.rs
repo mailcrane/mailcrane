@@ -1355,6 +1355,8 @@ mod tests {
             row("\u{2800}", "braille@example.net", 1),
             row("\u{600}\u{a0}", "mark@example.net", 2),
             row("Bob", "bob@example.com", 3),
+            // #2648: combining marks with no letter under them.
+            row("\u{336}\u{336}\u{300}", "marks@example.net", 4),
         ];
         store_rows(&path, fa, &rows, now);
         let mut rule = input("");
@@ -1362,7 +1364,15 @@ mod tests {
         rule.conditions = vec![RuleConditionInfo::HasAttachment];
         let got = preview_rule(path, rule, fa.0, 10).expect("preview");
         let from: Vec<&str> = got.sample.iter().map(|r| r.from.as_str()).collect();
-        assert_eq!(from, ["braille@example.net", "mark@example.net", "Bob"]);
+        assert_eq!(
+            from,
+            [
+                "braille@example.net",
+                "mark@example.net",
+                "Bob",
+                "marks@example.net"
+            ]
+        );
     }
 
     #[test]
