@@ -43,28 +43,27 @@ pub fn suggest_contacts(
     let limit = usize::try_from(limit)
         .unwrap_or(contacts::MAX_SUGGESTIONS)
         .min(contacts::MAX_SUGGESTIONS);
-    // Every match, so the ones dropped below don't leave the list short.
-    let found = contacts::suggest(
+    let query = contacts::fold(prefix.trim());
+    // A name that isn't shown (it claims another organisation's address,
+    // #2660 self-review) doesn't match either: typing "security@yourb" must
+    // not offer the attacker's address with no name beside it, as if it
+    // completed what was typed. They're dropped before the list is cut, so
+    // they can't push real contacts out of it (#2666 review).
+    let found = contacts::suggest_where(
         &store,
         account_id.map(AccountId),
         &prefix,
-        contacts::MAX_SUGGESTIONS,
+        limit,
         now(),
+        |s| {
+            !crate::sender::shown_sender_name(&s.name, &s.email).is_empty()
+                || contacts::fold(&s.email).starts_with(&query)
+        },
     )
     .map_err(|_| ContactsFailure::Storage)?;
-    let query = contacts::fold(prefix.trim());
     Ok(found
         .into_iter()
-        .filter_map(|s| {
-            let name = crate::sender::shown_sender_name(&s.name, &s.email);
-            // A name that isn't shown (it claims another organisation's
-            // address, #2660 self-review) doesn't match either: typing
-            // "security@yourb" must not offer the attacker's address with
-            // no name beside it, as if it completed what was typed.
-            (!name.is_empty() || contacts::fold(&s.email).starts_with(&query)).then_some((s, name))
-        })
-        .take(limit)
-        .map(|(s, name)| ContactSuggestion {
+        .map(|s| ContactSuggestion {
             // As every address the app shows (#2561 self-review): a hidden
             // character is a visible U+FFFD, never dropped into a clean
             // look-alike of another address.
@@ -72,7 +71,7 @@ pub fn suggest_contacts(
             // "" for a name that shows nothing (#2625) or that claims another
             // organisation's address than this one (#2660), so the address
             // shows alone, as in the message list.
-            name,
+            name: crate::sender::shown_sender_name(&s.name, &s.email),
             email: s.email,
         })
         .collect())
@@ -224,5 +223,23 @@ mod tests {
         assert_eq!(emails("bank"), ["help@yourbank.example"]);
         assert_eq!(emails("x@att"), ["x@attacker.example"]);
         assert_eq!(emails("your"), ["help@yourbank.example"]);
+    }
+
+    /// #2666 review: more than 50 senders whose name isn't shown, each seen
+    /// more often than the real contact, don't push it out of the list: they
+    /// are dropped before it is cut.
+    #[test]
+    fn many_hidden_names_do_not_push_a_real_contact_out() {
+        let fakes: Vec<String> = (0..60).map(|i| format!("x{i}@attacker.example")).collect();
+        let mut senders: Vec<(&str, &str)> = Vec::new();
+        for fake in &fakes {
+            senders.push(("security@yourbank.example", fake));
+            senders.push(("security@yourbank.example", fake));
+        }
+        senders.push(("Bank Security", "help@yourbank.example"));
+        let (_dir, path) = received_from(&senders);
+        let found = suggest_contacts(path, None, "secur".into(), 8).expect("suggest");
+        let emails: Vec<String> = found.into_iter().map(|s| s.email).collect();
+        assert_eq!(emails, ["help@yourbank.example"]);
     }
 }
