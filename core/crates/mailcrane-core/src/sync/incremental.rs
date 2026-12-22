@@ -640,13 +640,25 @@ impl FolderSyncer<'_> {
             self.fetch_flags_windowed(&stored, Some(modseq)).await?
         };
         log_skipped(&fetched);
+        // The cap on windows grows with the UIDs the stored mail spans, so a
+        // real folder of any size is checked to its end; a hostile `EXISTS`
+        // costs at most what the stored UIDs allow (#2681, #2694 review).
         let scan = self
             .session
-            .uid_search_newest_scan(info.exists, cached.low, cached.high, &[], usize::MAX)
+            .uid_search_newest_scan_held(
+                info.exists,
+                cached.low,
+                cached.high,
+                &[],
+                usize::MAX,
+                super::initial::uid_span(&[cached.low, cached.high]),
+            )
             .await?;
         // A window with no answer (neither `* SEARCH` nor this command's
-        // `* ESEARCH`) says nothing about what it holds: delete nothing
-        // rather than every stored message in it (#1753).
+        // `* ESEARCH`), an empty answer where mail must be, or a scan
+        // stopped at a cap (#2681) says nothing about what is
+        // left: delete nothing rather than every stored message in it
+        // (#1753).
         let expunged: Vec<u32> = if scan.unanswered {
             tracing::warn!("a UID SEARCH got no answer; no message is taken as expunged");
             Vec::new()
@@ -819,7 +831,17 @@ impl FolderSyncer<'_> {
         if info.exists_known {
             let scan = self
                 .session
-                .uid_search_newest_scan(info.exists, start, top, &[], usize::MAX)
+                // What it may pass grows with the UIDs it asks about, so a
+                // big import above the stored mail is read in full (#2694
+                // self-review).
+                .uid_search_newest_scan_held(
+                    info.exists,
+                    start,
+                    top,
+                    &[],
+                    usize::MAX,
+                    super::initial::uid_span(&[start, top]),
+                )
                 .await?;
             // A window with no answer: what it holds is unknown. The UIDs
             // found are above it, and storing them would move the next

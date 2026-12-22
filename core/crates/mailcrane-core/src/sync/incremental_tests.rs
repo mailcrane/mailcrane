@@ -2830,6 +2830,42 @@ async fn a_condstore_check_with_no_search_answer_deletes_nothing() {
     );
 }
 
+/// #2681: a CONDSTORE check whose every UID SEARCH window, below `EXISTS`,
+/// is answered with an empty `* SEARCH` keeps every stored message. Such a
+/// window can't match nothing (RFC 3501 §6.4.4, §7.3.1), so the answer is
+/// broken, not "the folder is empty". Before the fix every stored message
+/// was deleted and never fetched again.
+#[tokio::test]
+async fn a_condstore_check_answered_with_an_empty_search_deletes_nothing() {
+    let imap = FakeImap::builder()
+        .user(USER, PASSWORD)
+        .folder(INBOX, raws(10))
+        .quirk(Quirk::NoQresync)
+        .start()
+        .await
+        .expect("fake imap starts");
+    let (store, account, folder) = setup();
+    let events = Events::default();
+    let mut session = connect(&imap).await;
+    synced(&store, &mut session, &events, account, folder).await;
+
+    let empty = FakeImap::builder()
+        .user(USER, PASSWORD)
+        .mailbox(imap.mailbox())
+        .quirk(Quirk::NoQresync)
+        .quirk(Quirk::SearchAnswersEmpty)
+        .start()
+        .await
+        .expect("empty-answering imap starts");
+    let mut session = connect(&empty).await;
+    let report = sync_changes(&store, &mut session, &events, account, folder).await;
+    assert_eq!(report.strategy, Strategy::Condstore);
+    assert_eq!(
+        store.list_uids(folder).expect("uids"),
+        (1..=10).collect::<Vec<u32>>()
+    );
+}
+
 /// #1753: an IMAP4rev2 server answers `UID SEARCH` with `* ESEARCH`, not
 /// `* SEARCH` (RFC 9051 §6.4.4, §7.3.4). Before the fix every search read
 /// as empty: the first sync stored nothing, new mail never came, and the

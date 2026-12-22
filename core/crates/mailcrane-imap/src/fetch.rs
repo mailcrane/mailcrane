@@ -26,6 +26,28 @@ pub const MAX_UID_WINDOWS: u32 = 256;
 /// round trips in one call.
 const MAX_UID_ROUNDS: u32 = 4;
 
+/// The most `UID SEARCH` windows a scan by sequence number sends in one call
+/// beyond what the caller holds (#2681): the same budget as a UID scan's
+/// rounds, about 4.2 million messages, so a hostile `EXISTS` (up to
+/// 4,294,967,295) costs at most this many round trips, not a million. A
+/// caller adds a window per [`SEARCH_WINDOW`] UIDs its stored mail spans
+/// ([`Session::uid_search_newest_scan_held`]), so a real folder of any size
+/// it has read is still scanned in full. A scan stopped here sets
+/// [`UidScan::unanswered`] but not [`UidScan::capped`]: the windows below
+/// were never asked, so a caller deletes nothing, stores nothing past it,
+/// and with nothing found has no answer (#2694 review). Only a scan with no
+/// keys stops here: a search's empty windows are answers, so a match older
+/// than the cap is reached only by asking every window, as before #2681
+/// (#2694 self-review).
+const MAX_SEQ_WINDOWS: u32 = MAX_UID_WINDOWS * MAX_UID_ROUNDS;
+
+/// The most windows a caller's stored span adds to [`MAX_SEQ_WINDOWS`]
+/// (#2694 self-review): the stored UIDs are the server's too, and one
+/// message stored at UID 1 and one at 4,294,967,295 would buy a million
+/// windows again. With it a scan sends at most 4,096 windows, about 16.7
+/// million messages, far past any real folder.
+const MAX_HELD_WINDOWS: u32 = MAX_SEQ_WINDOWS * 3;
+
 /// What a UID scan found, and where it stopped (#1506).
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct UidScan {
@@ -433,7 +455,8 @@ impl Session {
     /// what is above that window, and a caller must not take a UID it
     /// didn't find as expunged, nor store anything that moves past the gap.
     /// `next` is always `None`; a UID scan stopped at its round cap sets
-    /// `unanswered` and [`UidScan::capped`].
+    /// `unanswered` and [`UidScan::capped`], one by sequence number with no
+    /// keys stopped at [`MAX_SEQ_WINDOWS`] only `unanswered`.
     pub async fn uid_search_newest_scan(
         &mut self,
         exists: u32,
@@ -442,8 +465,35 @@ impl Session {
         keys: &[SearchKey],
         want: usize,
     ) -> Result<UidScan, ImapError> {
+        self.uid_search_newest_scan_held(exists, low, high, keys, want, 0)
+            .await
+    }
+
+    /// [`Session::uid_search_newest_scan`] for a caller whose stored mail
+    /// spans `span` UIDs (its highest stored UID minus its lowest, plus
+    /// one): the cap on windows by sequence number grows by one per
+    /// [`SEARCH_WINDOW`] of them (#2681 self-review), so a folder of more
+    /// than [`MAX_SEQ_WINDOWS`] windows that is really stored is still read
+    /// to its end, and a hostile `EXISTS` costs no more than the stored UIDs
+    /// already allow. The span, not the count: mail stored sparsely (old
+    /// matches of a server search) still lies across every message between
+    /// (#2694 review). It adds at most [`MAX_HELD_WINDOWS`].
+    pub async fn uid_search_newest_scan_held(
+        &mut self,
+        exists: u32,
+        low: u32,
+        high: u32,
+        keys: &[SearchKey],
+        want: usize,
+        span: usize,
+    ) -> Result<UidScan, ImapError> {
+        let held_windows =
+            u32::try_from(span.div_ceil(usize::try_from(SEARCH_WINDOW).unwrap_or(usize::MAX)))
+                .unwrap_or(u32::MAX)
+                .min(MAX_HELD_WINDOWS);
+        let max_windows = MAX_SEQ_WINDOWS.saturating_add(held_windows);
         let scan = self
-            .uid_search_newest_once(exists, low, high, keys, want)
+            .uid_search_newest_once(exists, low, high, keys, want, max_windows)
             .await?;
         if exists != 0 {
             return Ok(UidScan { next: None, ..scan });
@@ -494,6 +544,7 @@ impl Session {
         high: u32,
         keys: &[SearchKey],
         want: usize,
+        max_windows: u32,
     ) -> Result<UidScan, ImapError> {
         let mut found: Vec<u32> = Vec::new();
         if low == 0 || low > high || want == 0 {
@@ -503,12 +554,35 @@ impl Session {
             return self.uid_search_by_uid(low, high, keys, want).await;
         }
         let mut seen: HashSet<u32> = HashSet::new();
-        let mut exists = exists;
+        // A count the session heard lowered since the caller read it (an
+        // `EXPUNGE` during an earlier command, RFC 3501 §7.4.1) is the one
+        // the windows are judged by: a window above it is empty, not
+        // unanswered (#2694 self-review).
+        let mut exists = self
+            .conn
+            .known_exists
+            .map_or(exists, |known| known.min(exists));
         // The UIDs already taken off the count in this scan.
         let mut vanished = CountedRanges::default();
         let mut top = exists;
         let mut first = true;
+        let mut windows = 0u32;
         loop {
+            // A hostile `EXISTS` can't buy a million round trips (#2681):
+            // stop, and say the rest is unread: no window below was asked,
+            // so finding nothing here is no answer (#2694 review). A keyed
+            // search reads to the end (#2694 self-review).
+            if keys.is_empty() && windows >= max_windows {
+                tracing::warn!(windows, "stopped the sequence scan at the window cap");
+                found.sort_unstable_by(|a, b| b.cmp(a));
+                return Ok(UidScan {
+                    uids: found,
+                    next: None,
+                    unanswered: true,
+                    capped: false,
+                });
+            }
+            windows += 1;
             let bottom = top.saturating_sub(SEARCH_WINDOW.saturating_sub(1)).max(1);
             let set = if first {
                 format!("{bottom}:*")
@@ -525,23 +599,6 @@ impl Session {
             let done = self.run_command("UID", &args).await?;
             expect_ok(&done)?;
 
-            // `* SEARCH`, or `* ESEARCH` from an IMAP4rev2 server (#1753).
-            // With no keys the window lists every message in `bottom:top`,
-            // which all exist (RFC 9051 §2.3.1.2), so it can't be empty: no
-            // answer is unknown even from an IMAP4rev1 server (#1923). The
-            // scan stops there: what is below it is unknown.
-            let Some(mut window) = done
-                .search_answer(self.capabilities(), keys.is_empty())
-                .hits()
-            else {
-                found.sort_unstable_by(|a, b| b.cmp(a));
-                return Ok(UidScan {
-                    uids: found,
-                    next: None,
-                    unanswered: true,
-                    capped: false,
-                });
-            };
             for untagged in &done.untagged {
                 match untagged {
                     // RFC 9051 §7.4.1: the count only drops through
@@ -562,6 +619,23 @@ impl Session {
                     _ => {}
                 }
             }
+            // `* SEARCH`, or `* ESEARCH` from an IMAP4rev2 server (#1753).
+            // With no keys the window lists every message in `bottom:top`,
+            // which all exist (RFC 9051 §2.3.1.2), so it can't be empty: no
+            // answer, or an empty one (#2681), is unknown even from an
+            // IMAP4rev1 server (#1923). The scan stops there: what is below
+            // it is unknown. The count is read after this reply's EXPUNGE
+            // and VANISHED, above: a window they emptied can be empty.
+            let must_hold = keys.is_empty() && bottom <= exists;
+            let Some(mut window) = done.search_answer(self.capabilities(), must_hold).hits() else {
+                found.sort_unstable_by(|a, b| b.cmp(a));
+                return Ok(UidScan {
+                    uids: found,
+                    next: None,
+                    unanswered: true,
+                    capped: false,
+                });
+            };
             window.sort_unstable_by(|a, b| b.cmp(a));
             let window_oldest = window.last().copied();
             for uid in window {
