@@ -495,6 +495,13 @@ pub fn delete(store: &Store, fingerprint: &str) -> Result<bool, PgpError> {
 }
 
 /// The user's secret key, unwrapped, to sign or decrypt with. Held in memory only, zeroed on drop.
+///
+/// It carries what the stored public row says (#2664): a later public-only import (a revocation, a
+/// user ID, a renewed expiry) updates only that row, so its signatures are merged in on read, the
+/// union of both copies with only what the primary key signed kept
+/// ([`mailcrane_pgp::merge_public`]); the wrapped secret itself is never rewritten here. A row of
+/// another key is [`PgpError::SecretDamaged`], never mixed in; a row that no longer parses (or is
+/// too large to merge) leaves the key as it was wrapped.
 pub fn secret_key(
     store: &Store,
     kw: &dyn KeyWrap,
@@ -514,7 +521,11 @@ pub fn secret_key(
     if secret.info().fingerprint != fingerprint {
         return Err(PgpError::SecretDamaged);
     }
-    Ok(secret)
+    match mailcrane_pgp::merge_public(&secret.public_key_bytes()?, &row.public_key) {
+        Ok(merged) => Ok(secret.with_public_signatures(&merged)?),
+        Err(KeyError::DifferentKey) => Err(PgpError::SecretDamaged),
+        Err(_) => Ok(secret),
+    }
 }
 
 /// Clears every secret key that can't be unwrapped any more because its platform key is gone, or
