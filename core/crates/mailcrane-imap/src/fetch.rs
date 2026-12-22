@@ -26,6 +26,14 @@ pub const MAX_UID_WINDOWS: u32 = 256;
 /// round trips in one call.
 const MAX_UID_ROUNDS: u32 = 4;
 
+/// The most `UID SEARCH` windows a scan by sequence number sends in one call
+/// (#2681): the same budget as a UID scan's rounds, about 4.2 million
+/// messages, so a hostile `EXISTS` (up to 4,294,967,295) costs at most this
+/// many round trips, not a million. A scan stopped here sets
+/// [`UidScan::unanswered`] and [`UidScan::capped`]: what lies below wasn't
+/// read, so a caller deletes nothing.
+const MAX_SEQ_WINDOWS: u32 = MAX_UID_WINDOWS * MAX_UID_ROUNDS;
+
 /// What a UID scan found, and where it stopped (#1506).
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct UidScan {
@@ -44,7 +52,8 @@ pub struct UidScan {
     /// missing from `uids` as gone, nor move past the gap (#1753).
     pub unanswered: bool,
     /// Whether `unanswered` is set only because a UID scan stopped at its
-    /// round cap: every window it asked was answered, so finding nothing
+    /// round cap, or a scan by sequence number at [`MAX_SEQ_WINDOWS`]
+    /// (#2681): every window it asked was answered, so finding nothing
     /// there is a real "nothing found", not a server that didn't answer
     /// (#1923 review).
     pub capped: bool,
@@ -508,7 +517,21 @@ impl Session {
         let mut vanished = CountedRanges::default();
         let mut top = exists;
         let mut first = true;
+        let mut windows = 0u32;
         loop {
+            // A hostile `EXISTS` can't buy a million round trips (#2681):
+            // stop, and say the rest is unread.
+            if windows >= MAX_SEQ_WINDOWS {
+                tracing::warn!(windows, "stopped the sequence scan at the window cap");
+                found.sort_unstable_by(|a, b| b.cmp(a));
+                return Ok(UidScan {
+                    uids: found,
+                    next: None,
+                    unanswered: true,
+                    capped: true,
+                });
+            }
+            windows += 1;
             let bottom = top.saturating_sub(SEARCH_WINDOW.saturating_sub(1)).max(1);
             let set = if first {
                 format!("{bottom}:*")

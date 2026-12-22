@@ -2535,6 +2535,9 @@ async fn handle_uid_text(
             if quirks.contains(&Quirk::SearchWithoutAnswer) {
                 return format!("{tag} OK UID SEARCH completed\r\n").into_bytes();
             }
+            if quirks.contains(&Quirk::SearchAnswersEmpty) {
+                return format!("* SEARCH\r\n{tag} OK UID SEARCH completed\r\n").into_bytes();
+            }
             if quirks.contains(&Quirk::EsearchUnreadable) {
                 return format!(
                     "* ESEARCH (TAG \"{tag}\") UID ALL 3:\r\n{tag} OK UID SEARCH completed\r\n"

@@ -474,12 +474,21 @@ impl Done {
     ///    a window of sequence numbers below `EXISTS` with no search keys
     ///    (§2.3.1.2), so an answer can't be empty.
     ///
+    /// With `must_hold`, an answer with no hits is [`SearchAnswer::Unknown`]
+    /// too (#2681): such a set can't match nothing (RFC 3501 §6.4.4,
+    /// §7.3.1), so an empty `* SEARCH` is a broken answer, not "it holds
+    /// nothing", and a caller must not take its mail as expunged.
+    ///
     /// Otherwise nothing matched: RFC 3501 §6.4.4 asks for `* SEARCH` even
     /// when empty, but some IMAP4rev1 servers leave it out, and reading that
     /// as unknown would stall every sparse folder, replay and Sent copy on
     /// them.
     pub(crate) fn search_answer(&self, caps: &[String], must_hold: bool) -> SearchAnswer {
         if let Some(hits) = self.search_hits() {
+            if must_hold && hits.is_empty() {
+                tracing::warn!("a UID SEARCH of a set that holds mail matched nothing");
+                return SearchAnswer::Unknown;
+            }
             return SearchAnswer::Hits(hits);
         }
         let other_esearch = self.untagged.iter().any(|u| match u {
@@ -2078,7 +2087,7 @@ mod search_answer_tests {
                 "empty search",
                 vec![Untagged::Search(Vec::new())],
                 &rev2,
-                true,
+                false,
                 hits(&[]),
             ),
             (
@@ -2099,7 +2108,7 @@ mod search_answer_tests {
                 "our empty esearch",
                 vec![esearch(Some("A0001"), true, &[])],
                 &rev2,
-                true,
+                false,
                 hits(&[]),
             ),
             // A `* SEARCH` beside an ESEARCH that can't be read still answers.
@@ -2156,6 +2165,35 @@ mod search_answer_tests {
                 &rev1,
                 true,
                 SearchAnswer::Unknown,
+            ),
+            // #2681: an empty answer where the set must hold mail is broken.
+            (
+                "empty search, must hold",
+                vec![Untagged::Search(Vec::new())],
+                &rev1,
+                true,
+                SearchAnswer::Unknown,
+            ),
+            (
+                "empty esearch, must hold",
+                vec![esearch(Some("A0001"), true, &[])],
+                &rev2,
+                true,
+                SearchAnswer::Unknown,
+            ),
+            (
+                "empty search, rev1",
+                vec![Untagged::Search(Vec::new())],
+                &rev1,
+                false,
+                hits(&[]),
+            ),
+            (
+                "search, must hold",
+                vec![Untagged::Search(vec![3])],
+                &rev1,
+                true,
+                hits(&[3]),
             ),
         ];
         for (name, untagged, caps, must_hold, want) in cases {
