@@ -308,8 +308,8 @@ fn shown_sender(sender: String) -> String {
 /// chars of padding) gives way to the address too,
 /// or to `""` when there is no row to read it from, so the app names the
 /// message by its subject alone rather than by a blank sender (#2625
-/// review): SQL TRIM, which keeps the address for a blank name, removes
-/// spaces only.
+/// review). Since #2649 the store keeps the address for such a name when
+/// the snooze is saved, so this only matters for a snooze kept before.
 fn notice_sender(store: &Store, kept: String, message: Option<MessageId>) -> String {
     let blank = mailcrane_mime::line_shows_nothing(&kept);
     let kept_or_nothing = |kept: String| if blank { String::new() } else { kept };

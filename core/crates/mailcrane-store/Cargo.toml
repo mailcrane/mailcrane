@@ -11,6 +11,8 @@ repository.workspace = true
 workspace = true
 
 [dependencies]
+# The one `line_shows_nothing` test for the snooze notice's kept sender (#2649).
+mailcrane-mime = { path = "../mailcrane-mime" }
 rusqlite = { version = "0.43.0", features = ["bundled", "functions"] }
 thiserror = "2.0.21"
 
