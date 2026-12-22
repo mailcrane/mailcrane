@@ -27,6 +27,7 @@ import androidx.lifecycle.viewModelScope
 import app.mailcrane.R
 import app.mailcrane.debug.COMPOSE_LOAD_HOLD_MS
 import app.mailcrane.debug.DebugTools
+import app.mailcrane.security.CryptoUi
 import app.mailcrane.ui.theme.outlinedButtonBorder
 import dagger.hilt.android.lifecycle.HiltViewModel
 import kotlinx.coroutines.CancellationException
@@ -96,6 +97,13 @@ class DebugToolsViewModel
         private val _forget = MutableStateFlow<ForgetBodiesState>(ForgetBodiesState.Idle)
         val forget: StateFlow<ForgetBodiesState> = _forget.asStateFlow()
 
+        /**
+         * Whether to offer "Load test OpenPGP keys" (#1666): debug builds with the crypto screens on
+         * ([CryptoUi.enabled], #529). With them off, loaded keys would open the test mail with no
+         * crypto banner to say it was encrypted or signed.
+         */
+        val pgpKeysAvailable: Boolean get() = tools.available && CryptoUi.enabled
+
         private val _keys = MutableStateFlow<TestKeysState>(TestKeysState.Idle)
         val keys: StateFlow<TestKeysState> = _keys.asStateFlow()
 
@@ -136,7 +144,7 @@ class DebugToolsViewModel
 
         /** "Load test OpenPGP keys" tapped (#1666). */
         fun loadPgpKeys() {
-            if (!tools.available || _keys.value == TestKeysState.Loading) return
+            if (!pgpKeysAvailable || _keys.value == TestKeysState.Loading) return
             _keys.value = TestKeysState.Loading
             viewModelScope.launch {
                 _keys.value =
@@ -245,7 +253,7 @@ fun DebugToolsSection(
                     viewModel.loadFixtures(onAccountsChanged)
                 },
         )
-        TestKeysItem(viewModel)
+        if (viewModel.pgpKeysAvailable) TestKeysItem(viewModel)
         ForgetBodiesItem(viewModel)
         HoldComposeLoadsItem(viewModel)
     }

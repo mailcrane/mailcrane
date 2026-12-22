@@ -113,7 +113,8 @@ Commands:
   fmt       cargo fmt --all --check
   lint      release guard (#289), translated strings keep their placeholders (#69),
             cargo clippy --workspace --all-targets -- -D warnings,
-            and clippy on mailcrane-ffi with --features debug-fixtures
+            and clippy on mailcrane-ffi with --features debug-fixtures and on
+            mailcrane-core's fixture tests (#1666)
   test      cargo nextest run --workspace --no-fail-fast and the doctests (plain cargo test
             when cargo-nextest isn't installed), then the fixture loader tests (#289), with
             PROPTEST_RNG_SEED pinned unless it is set (#1311); NEXTEST_PROFILE picks the
@@ -721,9 +722,20 @@ fn lint(ctx: &Ctx) -> Result<Outcome, Error> {
         "-D",
         "warnings",
     ];
+    if !run(&ctx.core, &cargo(), &fixtures)? {
+        return Ok(Outcome::Failed(
+            "`cargo clippy -p mailcrane-ffi --features debug-fixtures` failed".into(),
+        ));
+    }
+    // And mailcrane-core's fixture integration tests (#1666), which neither run builds.
+    let mut core = vec!["clippy", "-p", "mailcrane-core", "--features", "fixtures"];
+    for test in FIXTURE_INTEGRATION_TESTS {
+        core.extend(["--test", test]);
+    }
+    core.extend(["--", "-D", "warnings"]);
     Ok(outcome(
-        run(&ctx.core, &cargo(), &fixtures)?,
-        "cargo clippy -p mailcrane-ffi --features debug-fixtures",
+        run(&ctx.core, &cargo(), &core)?,
+        "cargo clippy -p mailcrane-core --features fixtures --test fixtures_pgp",
     ))
 }
 
@@ -959,24 +971,26 @@ fn test(ctx: &Ctx) -> Result<Outcome, Error> {
 /// runs its share of them (#2543).
 fn fixture_test_args(nextest: bool, hash: Option<&str>) -> [Vec<&str>; 2] {
     [
-        ("mailcrane-core", "fixtures"),
-        ("mailcrane-ffi", DEBUG_FIXTURES),
+        ("mailcrane-core", "fixtures", FIXTURE_INTEGRATION_TESTS),
+        ("mailcrane-ffi", DEBUG_FIXTURES, &[][..]),
     ]
-    .map(|(krate, feature)| {
-        let mut rest = vec![
-            "-p",
-            krate,
-            "--features",
-            feature,
-            "--lib",
-            "--no-fail-fast",
-        ];
+    .map(|(krate, feature, tests)| {
+        let mut rest = vec!["-p", krate, "--features", feature, "--lib"];
+        for test in tests {
+            rest.extend(["--test", test]);
+        }
+        rest.push("--no-fail-fast");
         if let Some(hash) = hash {
             rest.extend(["--partition", hash]);
         }
         test_args(nextest, &rest)
     })
 }
+
+/// mailcrane-core's integration tests that need the `fixtures` feature: they use the
+/// testkit's key wrap, which a lib test can't (#1666). The workspace run leaves the feature
+/// off, so the fixture run and the fixture clippy name them.
+const FIXTURE_INTEGRATION_TESTS: &[&str] = &["fixtures_pgp"];
 
 // ---------------------------------------------------------- release guard
 
@@ -1649,19 +1663,23 @@ mod tests {
             } else {
                 &["test"]
             };
-            for (got, krate, feature) in [
-                (core, "mailcrane-core", "fixtures"),
-                (ffi, "mailcrane-ffi", "debug-fixtures"),
+            for (got, krate, feature, tests) in [
+                (
+                    core,
+                    "mailcrane-core",
+                    "fixtures",
+                    &["--test", "fixtures_pgp"][..],
+                ),
+                (ffi, "mailcrane-ffi", "debug-fixtures", &[][..]),
             ] {
-                let tail = [
-                    "-p",
-                    krate,
-                    "--features",
-                    feature,
-                    "--lib",
-                    "--no-fail-fast",
-                ];
-                let want: Vec<&str> = head.iter().copied().chain(tail).collect();
+                let tail = ["-p", krate, "--features", feature, "--lib"];
+                let want: Vec<&str> = head
+                    .iter()
+                    .copied()
+                    .chain(tail)
+                    .chain(tests.iter().copied())
+                    .chain(["--no-fail-fast"])
+                    .collect();
                 assert_eq!(got, want);
             }
         }

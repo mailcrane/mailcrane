@@ -28,7 +28,11 @@ fn repository_fixtures() -> Vec<FixtureFile> {
             if path.is_dir() {
                 walk(root, &path, out);
             } else {
-                let rel = path.strip_prefix(root).expect("rel").to_string_lossy().replace('\\', "/");
+                let rel = path
+                    .strip_prefix(root)
+                    .expect("rel")
+                    .to_string_lossy()
+                    .replace('\\', "/");
                 out.push(file(&rel, &std::fs::read(&path).expect("read")));
             }
         }
@@ -64,7 +68,6 @@ fn test_key_files() -> Vec<FixtureFile> {
 
 #[test]
 fn test_keys_import_alice_secret_and_bob_public_once() {
-    
     let store = Store::open_in_memory().expect("store");
     let kw = MemoryKeyWrap::new();
     // Every repository fixture is handed over, the impostor's and the protected keys among them:
@@ -99,8 +102,6 @@ fn test_keys_import_alice_secret_and_bob_public_once() {
 
 #[test]
 fn test_keys_open_the_pgp_fixtures_as_the_readme_says() {
-    
-    
     let store = Store::open_in_memory().expect("store");
     let kw = MemoryKeyWrap::new();
     import_test_pgp_keys(&store, &kw, &test_key_files(), WrapPolicy::Plain, NOW).expect("import");
@@ -134,7 +135,6 @@ fn test_keys_open_the_pgp_fixtures_as_the_readme_says() {
 
 #[test]
 fn test_keys_need_every_file_and_store_nothing_without_one() {
-    
     let store = Store::open_in_memory().expect("store");
     let kw = MemoryKeyWrap::new();
     let mut files = test_key_files();
@@ -151,7 +151,6 @@ fn test_keys_need_every_file_and_store_nothing_without_one() {
 
 #[test]
 fn test_keys_still_refuse_a_real_address() {
-    
     use ::pgp::composed::{Deserializable, SignedPublicKey};
     use ::pgp::ser::Serialize;
     use ::pgp::types::{PacketHeaderVersion, SignedUser};
@@ -159,10 +158,11 @@ fn test_keys_still_refuse_a_real_address() {
         return;
     }
     // Alice's slot holding a key with a user id on a real domain (a file swapped in the assets).
-    let mut key =
-        SignedPublicKey::from_bytes(std::io::Cursor::new(pgp_fixture("alice.pub.gpg"))).expect("key");
-    let id = ::pgp::packet::UserId::from_str(PacketHeaderVersion::New, "Someone <someone@gmail.com>")
-        .expect("id");
+    let mut key = SignedPublicKey::from_bytes(std::io::Cursor::new(pgp_fixture("alice.pub.gpg")))
+        .expect("key");
+    let id =
+        ::pgp::packet::UserId::from_str(PacketHeaderVersion::New, "Someone <someone@gmail.com>")
+            .expect("id");
     let signature = key.details.users[0].signatures[0].clone();
     key.details.users.push(SignedUser::new(id, vec![signature]));
     let armored = mailcrane_pgp::public_armored(&key.to_bytes().expect("bytes")).expect("armor");
@@ -215,5 +215,8 @@ fn test_keys_store_nothing_when_the_key_wrap_refuses() {
         import_test_pgp_keys(&store, &Refusing, &test_key_files(), WrapPolicy::Plain, NOW),
         Err(TestKeysError::Import(_))
     ));
-    assert!(store.pgp_keys().expect("keys").is_empty(), "nothing half-stored");
+    assert!(
+        store.pgp_keys().expect("keys").is_empty(),
+        "nothing half-stored"
+    );
 }

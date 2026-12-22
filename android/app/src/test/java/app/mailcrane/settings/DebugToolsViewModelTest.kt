@@ -2,6 +2,7 @@ package app.mailcrane.settings
 
 import app.mailcrane.debug.DebugTools
 import app.mailcrane.debug.NoDebugTools
+import app.mailcrane.security.CryptoUi
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ExperimentalCoroutinesApi
@@ -51,6 +52,18 @@ class DebugToolsViewModelTest {
 
     @After
     fun tearDown() = Dispatchers.resetMain()
+
+    /** Runs [body] with the crypto screens on (#1666), as a crypto test build has them. */
+    private fun withCryptoUi(body: suspend kotlinx.coroutines.test.TestScope.() -> Unit) =
+        runTest {
+            val was = CryptoUi.enabled
+            CryptoUi.enabled = true
+            try {
+                body()
+            } finally {
+                CryptoUi.enabled = was
+            }
+        }
 
     @Test
     fun releaseBuildsHaveNothingToShowOrRun() {
@@ -129,10 +142,28 @@ class DebugToolsViewModelTest {
             assertEquals(0, NoDebugTools.loadPgpKeys())
         }
 
+    /** #1666 review: with the crypto screens off the row isn't offered and nothing loads. */
+    @Test
+    fun noTestKeysWithTheCryptoScreensOff() =
+        runTest {
+            val was = CryptoUi.enabled
+            CryptoUi.enabled = false
+            try {
+                val tools = FakeDebugTools(keys = { 2 }, result = { 0 })
+                val vm = DebugToolsViewModel(tools)
+                assertFalse(vm.pgpKeysAvailable)
+                vm.loadPgpKeys()
+                assertEquals(TestKeysState.Idle, vm.keys.value)
+                assertEquals(0, tools.keyLoads)
+            } finally {
+                CryptoUi.enabled = was
+            }
+        }
+
     /** #1666: loading reports how many keys, and a second tap while loading does nothing. */
     @Test
     fun loadingTestKeysReportsTheCount() =
-        runTest {
+        withCryptoUi {
             val gate = CompletableDeferred<Int>()
             val tools = FakeDebugTools(keys = { gate.await() }, result = { 0 })
             val vm = DebugToolsViewModel(tools)
@@ -148,7 +179,7 @@ class DebugToolsViewModelTest {
     /** #1666: a failure (a missing asset, a refused key wrap) is shown, and the row can be tapped again. */
     @Test
     fun aFailedKeyLoadIsShown() =
-        runTest {
+        withCryptoUi {
             val vm = DebugToolsViewModel(FakeDebugTools(keys = { throw IllegalStateException("wrap") }, result = { 0 }))
             vm.loadPgpKeys()
             assertEquals(TestKeysState.Failed, vm.keys.value)
