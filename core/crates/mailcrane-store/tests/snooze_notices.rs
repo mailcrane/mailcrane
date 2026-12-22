@@ -428,7 +428,13 @@ fn a_visible_sender_name_is_kept_as_it_is() -> R {
 #[test]
 fn a_dotted_name_without_an_address_is_not_kept() -> R {
     for (addr, want) in [(None, ""), (Some("no-at-sign"), "no-at-sign")] {
-        for name in ["security@yourbank.example", "yourbank.example"] {
+        // #2673: a dot IDNA separates labels at, or a look-alike, too.
+        for name in [
+            "security@yourbank.example",
+            "yourbank.example",
+            "yourbank\u{FF61}example",
+            "security@yourbank\u{2024}example",
+        ] {
             let store = Store::open_in_memory()?;
             let a = account(&store)?;
             snoozed_from_inbox(&store, a, "<m1@example.org>", Some(name), addr)?;

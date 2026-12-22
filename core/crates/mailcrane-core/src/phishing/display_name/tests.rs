@@ -228,6 +228,42 @@ fn ordinary_names_do_not_warn() {
     }
 }
 
+/// #2673: every dot IDNA separates labels at (U+FF61 included, RFC 3490
+/// §3.1, UTS #46) and every dot look-alike reads as `.`, against a real
+/// address or none.
+#[test]
+fn look_alike_dots_read_as_a_dot() {
+    for dot in [
+        '\u{FF61}', '\u{FF0E}', '\u{3002}', '\u{FE52}', '\u{2024}', '\u{2E31}',
+    ] {
+        let domain = format!("yourbank{dot}example");
+        let address = format!("security@yourbank{dot}example");
+        assert_eq!(
+            claimed(&address, "x@attacker.example").as_deref(),
+            Some("security@yourbank.example"),
+            "{dot:?}"
+        );
+        assert_eq!(
+            unbacked_claim(&domain, "").as_deref(),
+            Some("yourbank.example"),
+            "{dot:?}"
+        );
+        assert_eq!(
+            unbacked_claim(&address, "no-at-sign").as_deref(),
+            Some("security@yourbank.example"),
+            "{dot:?}"
+        );
+        // Backed by the address, it is no claim.
+        assert_eq!(
+            claimed(&address, "security@yourbank.example"),
+            None,
+            "{dot:?}"
+        );
+    }
+    // A name with a look-alike dot that names no domain still shows.
+    assert_eq!(unbacked_claim("Dr\u{2024} Ana", ""), None);
+}
+
 #[test]
 fn no_real_address_means_no_warning() {
     assert_eq!(claimed("ceo@example.com", ""), None);

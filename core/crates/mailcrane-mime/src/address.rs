@@ -256,6 +256,37 @@ fn shows_hidden(address: &str) -> bool {
 /// most a few hundred code points of 4 bytes or fewer.
 const MAX_IDN_DOMAIN_BYTES: usize = 1024;
 
+/// The dots other than `.` that IDNA treats as label separators (UTS #46):
+/// ideographic, fullwidth and halfwidth full stops.
+pub const IDNA_DOTS: [char; 3] = ['\u{3002}', '\u{FF0E}', '\u{FF61}'];
+
+/// Characters drawn as a full stop that aren't one (#976, and #990 review):
+/// the ones Unicode's `confusables.txt` maps to `.`. One dot leader, small
+/// full stop, Syriac supralinear and sublinear full stops, Vai full stop,
+/// Kharoshthi punctuation dot, Arabic-Indic and extended Arabic-Indic zero,
+/// Lisu tone mark, and the word separator middle dot.
+pub const DOT_LOOKALIKES: [char; 10] = [
+    '\u{2024}',
+    '\u{FE52}',
+    '\u{0701}',
+    '\u{0702}',
+    '\u{A60E}',
+    '\u{10A50}',
+    '\u{0660}',
+    '\u{06F0}',
+    '\u{A4F8}',
+    '\u{2E31}',
+];
+
+/// Whether `c` reads as a dot in a domain: `.`, a dot IDNA treats as a
+/// label separator ([`IDNA_DOTS`]), or one drawn like a full stop
+/// ([`DOT_LOOKALIKES`]). The one list the sender-name check, the link check
+/// and the snooze store's kept sender read (#2673).
+#[must_use]
+pub fn reads_as_dot(c: char) -> bool {
+    c == '.' || IDNA_DOTS.contains(&c) || DOT_LOOKALIKES.contains(&c)
+}
+
 /// ZWNJ or ZWJ: the two hidden characters an internationalised domain may
 /// hold where IDNA2008's CONTEXTJ rules allow it (#2583).
 #[must_use]

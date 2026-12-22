@@ -371,27 +371,7 @@ fn canonical_href(href: &str) -> String {
     }
 }
 
-/// The dots other than `.` that IDNA treats as label separators (UTS #46):
-/// ideographic, fullwidth and halfwidth full stops.
-const IDNA_DOTS: [char; 3] = ['\u{3002}', '\u{FF0E}', '\u{FF61}'];
-
-/// Characters drawn as a full stop that aren't one (#976, and #990 review):
-/// the ones Unicode's `confusables.txt` maps to `.`. One dot leader, small
-/// full stop, Syriac supralinear and sublinear full stops, Vai full stop,
-/// Kharoshthi punctuation dot, Arabic-Indic and extended Arabic-Indic zero,
-/// Lisu tone mark, and the word separator middle dot.
-const DOT_LOOKALIKES: [char; 10] = [
-    '\u{2024}',
-    '\u{FE52}',
-    '\u{0701}',
-    '\u{0702}',
-    '\u{A60E}',
-    '\u{10A50}',
-    '\u{0660}',
-    '\u{06F0}',
-    '\u{A4F8}',
-    '\u{2E31}',
-];
+use mailcrane_mime::{DOT_LOOKALIKES, IDNA_DOTS};
 
 /// The site link text names, if it looks like a URL or a bare domain.
 fn text_site(text: &str) -> Option<TextSite> {

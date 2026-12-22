@@ -189,7 +189,9 @@ fn normalise(name: &str) -> String {
         last_joiner = false;
         text.push(match c {
             '\u{FF20}' | '\u{FE6B}' => '@',
-            '\u{FF0E}' | '\u{FE52}' | '\u{3002}' => '.',
+            // Every dot IDNA separates labels at, and every look-alike
+            // (#2673): `yourbank\u{FF61}example` reads as the domain.
+            c if mailcrane_mime::reads_as_dot(c) => '.',
             c => c,
         });
     }
