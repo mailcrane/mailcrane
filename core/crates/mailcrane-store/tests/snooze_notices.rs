@@ -422,6 +422,28 @@ fn a_visible_sender_name_is_kept_as_it_is() -> R {
     Ok(())
 }
 
+/// #2665: with no usable address, a name holding an address or a domain is
+/// a claim nothing backs, so the snooze keeps the address (or nothing), as
+/// the list rows show it.
+#[test]
+fn a_dotted_name_without_an_address_is_not_kept() -> R {
+    for (addr, want) in [(None, ""), (Some("no-at-sign"), "no-at-sign")] {
+        for name in ["security@yourbank.example", "yourbank.example"] {
+            let store = Store::open_in_memory()?;
+            let a = account(&store)?;
+            snoozed_from_inbox(&store, a, "<m1@example.org>", Some(name), addr)?;
+            let kept = store.get_snooze(a, "<m1@example.org>")?.ok_or("snooze")?;
+            assert_eq!(kept.sender, want, "{name:?} <{addr:?}>");
+        }
+    }
+    let store = Store::open_in_memory()?;
+    let a = account(&store)?;
+    snoozed_from_inbox(&store, a, "<m1@example.org>", Some("Alice Example"), None)?;
+    let kept = store.get_snooze(a, "<m1@example.org>")?.ok_or("snooze")?;
+    assert_eq!(kept.sender, "Alice Example");
+    Ok(())
+}
+
 /// #1386: snoozing again keeps the snapshot where the new one has nothing,
 /// and takes the new text where it has some.
 #[test]

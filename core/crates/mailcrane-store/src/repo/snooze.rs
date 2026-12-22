@@ -509,9 +509,11 @@ fn from_row(r: &Row<'_>) -> Result<Snooze, StoreError> {
 /// `mailcrane_core::phishing::display_name_warning`), and the kept sender
 /// outlives the row, so nothing could check it later. That check only fires
 /// on a name holding a dot, or a form its `normalise` maps to one (U+FF0E,
-/// U+FE52, U+3002), against an address with an `@`: any such name keeps the
-/// address instead. Honest names with a dot (`J. Smith`) are named by their
-/// address too, which is still who sent the message.
+/// U+FE52, U+3002), against an address with an `@`, and without one any
+/// address or domain in the name is a claim (#2665,
+/// `mailcrane_core::phishing::unbacked_claim`): any such name keeps the
+/// address instead, or `''` with none. Honest names with a dot (`J. Smith`)
+/// are named by their address too, which is still who sent the message.
 macro_rules! kept_sender_sql {
     ($p:literal) => {
         concat!(
@@ -519,15 +521,13 @@ macro_rules! kept_sender_sql {
             $p,
             "from_name) OR (instr(",
             $p,
-            "from_addr, '@') > 0 AND (instr(",
-            $p,
             "from_name, '.') > 0 OR instr(",
             $p,
             "from_name, '\u{FF0E}') > 0 OR instr(",
             $p,
             "from_name, '\u{FE52}') > 0 OR instr(",
             $p,
-            "from_name, '\u{3002}') > 0)) THEN COALESCE(",
+            "from_name, '\u{3002}') > 0) THEN COALESCE(",
             $p,
             "from_addr, '') ELSE TRIM(",
             $p,

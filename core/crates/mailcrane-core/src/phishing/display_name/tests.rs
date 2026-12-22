@@ -284,6 +284,14 @@ fn a_bare_domain_with_a_trailing_dot_warns() {
         claimed("YourBank.Example.", "x@attacker.example").as_deref(),
         Some("yourbank.example")
     );
+    for name in ["\"YourBank.Example\".", "(yourbank.example).", "yourbank.example.\""] {
+        assert_eq!(
+            claimed(name, "x@attacker.example").as_deref(),
+            Some("yourbank.example"),
+            "{name:?}"
+        );
+        assert_eq!(unbacked_claim(name, "").as_deref(), Some("yourbank.example"), "{name:?}");
+    }
     assert_eq!(claimed("Example.com.", "news@mail.example.com"), None);
 }
 

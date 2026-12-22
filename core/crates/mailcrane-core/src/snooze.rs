@@ -310,8 +310,18 @@ fn shown_sender(sender: String) -> String {
 /// message by its subject alone rather than by a blank sender (#2625
 /// review). Since #2649 the store keeps the address for such a name when
 /// the snooze is saved, so this only matters for a snooze kept before.
+///
+/// When the row has no usable address (none, or one without an
+/// organisation), a kept name holding an address or a domain is a claim
+/// nothing backs (#2665, [`crate::phishing::unbacked_claim`]): it gives way
+/// to the address, or to `""`, as in the rows. With no row this can't be
+/// told from a kept address, so the kept sender stays, as above.
 fn notice_sender(store: &Store, kept: String, message: Option<MessageId>) -> String {
     let blank = mailcrane_mime::line_shows_nothing(&kept);
+    let unbacked = |addr: &str| {
+        crate::phishing::unbacked_claim(&kept, addr).is_some()
+            || crate::phishing::unbacked_claim(&mailcrane_mime::strip_bidi(&kept), addr).is_some()
+    };
     let kept_or_nothing = |kept: String| if blank { String::new() } else { kept };
     let header = match message.map(|id| store.get_message_header(id)) {
         Some(Ok(Some(header))) => header,
@@ -322,7 +332,7 @@ fn notice_sender(store: &Store, kept: String, message: Option<MessageId>) -> Str
         Some(Ok(None)) | None => return kept_or_nothing(kept),
     };
     let Some(addr) = header.details.from_addr.as_deref() else {
-        return kept_or_nothing(kept);
+        return if unbacked("") { String::new() } else { kept_or_nothing(kept) };
     };
     if blank {
         return addr.to_owned();
@@ -339,7 +349,7 @@ fn notice_sender(store: &Store, kept: String, message: Option<MessageId>) -> Str
     // show a clean look-alike (#2561 self-review).
     let marked = mailcrane_mime::address_chars(addr);
     let look_alike = |text: &str| crate::phishing::display_name_warning(text, &marked).is_some();
-    if look_alike(&kept) || look_alike(&mailcrane_mime::strip_bidi(&kept)) {
+    if look_alike(&kept) || look_alike(&mailcrane_mime::strip_bidi(&kept)) || unbacked(&marked) {
         return addr.to_owned();
     }
     kept

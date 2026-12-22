@@ -39,6 +39,22 @@ pub(crate) fn shown_sender_name(name: &str, addr: &str) -> String {
     shown
 }
 
+/// The reader's sender name: [`name_line`], which keeps a look-alike of
+/// another organisation for the reader's banner to name, but `""` for a
+/// name that claims an address or domain with no usable address beside it
+/// (#2665, [`phishing::unbacked_claim`]): there is no real address for the
+/// banner to set against it, so it would stand as the sender unchallenged.
+pub(crate) fn reader_name(name: &str, addr: &str) -> String {
+    let shown = name_line(name);
+    let addr = mailcrane_mime::address_chars(addr);
+    if phishing::unbacked_claim(name, &addr).is_some()
+        || phishing::unbacked_claim(&shown, &addr).is_some()
+    {
+        return String::new();
+    }
+    shown
+}
+
 /// `name` as shown on one line ([`display_line`]), or `""` when that line
 /// shows nothing: every character is whitespace or invisible
 /// ([`mailcrane_mime::is_invisible`]), as with a name of joiners only, or one

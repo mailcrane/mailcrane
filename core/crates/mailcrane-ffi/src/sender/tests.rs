@@ -335,6 +335,41 @@ fn the_reader_shows_a_hidden_character_in_the_address() {
     assert_eq!(m.from.name, "Ceo");
 }
 
+/// #2665: with no usable address, the reader drops a name that claims one;
+/// an ordinary name stays, and a look-alike beside a real address stays for
+/// the banner, as before.
+#[test]
+fn the_reader_drops_a_claim_with_no_address() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let path = dir.path().join("m.db").to_string_lossy().into_owned();
+    let store = Store::open(&path).expect("store");
+    let folder = inbox(&store, account(&store));
+    let mut ids = Vec::new();
+    for (uid, name, addr) in [
+        (1, LOOK_ALIKE, ""),
+        (2, "yourbank.example", "no-at-sign"),
+        (3, "Alice Example", ""),
+        (4, LOOK_ALIKE, REAL),
+    ] {
+        ids.push(
+            store
+                .upsert_message_header(&header(folder, uid, name, addr))
+                .expect("insert"),
+        );
+    }
+    drop(store);
+    let names: Vec<String> = ids
+        .iter()
+        .map(|id| {
+            crate::messages::get_message(path.clone(), id.0, false)
+                .expect("message")
+                .from
+                .name
+        })
+        .collect();
+    assert_eq!(names, ["", "", "Alice Example", LOOK_ALIKE]);
+}
+
 #[test]
 fn notifications_show_the_real_address() {
     let store = Store::open_in_memory().expect("store");
