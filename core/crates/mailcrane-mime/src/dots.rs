@@ -32,36 +32,91 @@ pub fn digit_full_stop(c: char) -> Option<&'static str> {
     }
 }
 
-/// Whether `c` reads as a dot between `prev` and `next`, the characters
-/// that show next to it (`None` at either end):
+/// Whether `c`, at `at` in `chars`, reads as a dot. Its neighbours are the
+/// characters that show next to it: one that shows as nothing (an
+/// invisible or a bidi control) or draws on the character before it (a
+/// combining mark) is passed over, so it can't hide what is next to a dot
+/// (#2689 self-review).
 ///
-/// - every character [`reads_as_dot`] names, wherever it is;
-/// - the Arabic-Indic zero (U+0660), the extended Arabic-Indic zero
-///   (U+06F0) and the Lisu tone mark (U+A4F8) next to a Latin letter or a
-///   digit 0-9, unless the other side is of their own script: in
-///   `yourbank۰example` the zero is a dot, in `۲۰۲۴` or `shop٠١` it is a
-///   digit;
-/// - the middle dot (U+00B7), except between two `l`s (Catalan `l·l`);
-/// - the katakana middle dot (U+30FB) and its halfwidth form (U+FF65),
-///   except next to Japanese (kana or a CJK ideograph), which writes it
-///   between the parts of a name.
-#[must_use]
-pub fn reads_as_dot_between(prev: Option<char>, c: char, next: Option<char>) -> bool {
+/// - Every character [`reads_as_dot`] names, wherever it is.
+/// - In text a bidi override, embedding or isolate reorders, every
+///   character below, wherever it is: the order shown isn't the order
+///   stored, so the neighbours here aren't the ones on screen.
+/// - The Arabic-Indic zero (U+0660), the extended Arabic-Indic zero
+///   (U+06F0) and the Lisu tone mark (U+A4F8) next to a letter or digit,
+///   unless a neighbour is of their own script: in `yourbank۰example` or
+///   `ｙｏｕｒｂａｎｋ۰ｅｘａｍｐｌｅ` the zero is a dot, in `۲۰۲۴` or
+///   `shop٠١` it is a digit.
+/// - The middle dot (U+00B7) and the katakana middle dots (U+30FB, U+FF65)
+///   in a word that holds an `@` or a dot: an address is no name. Elsewhere
+///   the middle dot except between two `l`s (Catalan `l·l`), and all three
+///   except between CJK characters (`列夫·托尔斯泰`, `ジョン・スミス`),
+///   where Chinese and Japanese write them between the parts of a name.
+fn reads_as_dot_at(chars: &[char], at: usize, reordered: bool) -> bool {
+    let Some(&c) = chars.get(at) else {
+        return false;
+    };
+    if reads_as_dot(c) {
+        return true;
+    }
+    if !matches!(
+        c,
+        '\u{0660}' | '\u{06F0}' | '\u{A4F8}' | '\u{00B7}' | '\u{30FB}' | '\u{FF65}'
+    ) {
+        return false;
+    }
+    if reordered {
+        return true;
+    }
+    let passed = |c: &&char| !shows_as_nothing(**c) && !is_combining_mark(**c);
+    let prev = chars
+        .get(..at)
+        .unwrap_or_default()
+        .iter()
+        .rev()
+        .find(passed)
+        .copied();
+    let next = chars
+        .get(at.saturating_add(1)..)
+        .unwrap_or_default()
+        .iter()
+        .find(passed)
+        .copied();
     let either = |f: fn(char) -> bool| prev.is_some_and(f) || next.is_some_and(f);
+    // Every neighbour there is CJK, and there is one.
+    let between_cjk =
+        (prev.is_some() || next.is_some()) && prev.is_none_or(is_cjk) && next.is_none_or(is_cjk);
     match c {
-        '\u{0660}' | '\u{06F0}' => either(is_latin_or_digit) && !either(is_arabic),
-        '\u{A4F8}' => either(is_latin_or_digit) && !either(is_lisu),
-        '\u{00B7}' => !(prev.is_some_and(is_l) && next.is_some_and(is_l)),
-        '\u{30FB}' | '\u{FF65}' => !either(is_japanese),
-        c => reads_as_dot(c),
+        '\u{0660}' | '\u{06F0}' => either(char::is_alphanumeric) && !either(is_arabic),
+        '\u{A4F8}' => either(char::is_alphanumeric) && !either(is_lisu),
+        '\u{00B7}' => {
+            in_an_address(chars, at)
+                || !(prev.is_some_and(is_l) && next.is_some_and(is_l) || between_cjk)
+        }
+        _ => in_an_address(chars, at) || !between_cjk,
     }
 }
 
-/// `text` with every character that reads as a dot where it is
-/// ([`reads_as_dot_between`]) replaced by `.`. Its neighbours are the
-/// characters that show: one that shows as nothing (an invisible or a bidi
-/// control) is passed over, so it can't hide what is next to a dot. Those
-/// are kept as they are, and so is every other character.
+/// Whether the word around `at` (up to the white space on each side) holds
+/// an `@` or a character that reads as a dot anywhere.
+fn in_an_address(chars: &[char], at: usize) -> bool {
+    let word = |c: &&char| !c.is_whitespace();
+    let before = chars
+        .get(..at)
+        .unwrap_or_default()
+        .iter()
+        .rev()
+        .take_while(word);
+    let after = chars
+        .get(at.saturating_add(1)..)
+        .unwrap_or_default()
+        .iter()
+        .take_while(word);
+    before.chain(after).any(|&c| c == '@' || reads_as_dot(c))
+}
+
+/// `text` with every character that reads as a dot where it is replaced by
+/// `.` (see [`reads_as_dot_at`]). Every other character is kept as it is.
 #[must_use]
 pub fn map_dots(text: &str) -> String {
     let chars: Vec<char> = text.chars().collect();
@@ -79,33 +134,42 @@ pub fn holds_a_dot(text: &str) -> bool {
     chars.iter().any(|&c| digit_full_stop(c).is_some()) || dots(&chars).any(|dot| dot)
 }
 
-/// For each of `chars`, whether it reads as a dot between the characters
-/// that show on each side of it.
+/// For each of `chars`, whether it reads as a dot where it is.
 fn dots(chars: &[char]) -> impl Iterator<Item = bool> + '_ {
-    let shows = |c: &&char| !shows_as_nothing(**c);
-    chars.iter().enumerate().map(move |(i, &c)| {
-        if shows_as_nothing(c) {
-            return false;
-        }
-        let prev = chars.get(..i).unwrap_or_default().iter().rev().find(shows);
-        let next = chars
-            .get(i.saturating_add(1)..)
-            .unwrap_or_default()
-            .iter()
-            .find(shows);
-        reads_as_dot_between(prev.copied(), c, next.copied())
-    })
+    let reordered = chars.iter().any(|&c| reorders(c));
+    (0..chars.len()).map(move |at| reads_as_dot_at(chars, at, reordered))
 }
 
 fn shows_as_nothing(c: char) -> bool {
     is_invisible(c) || is_bidi_control(c)
 }
 
-/// A digit 0-9 or a Latin letter: ASCII, Latin-1, Latin Extended-A and -B,
-/// and Latin Extended Additional.
-fn is_latin_or_digit(c: char) -> bool {
-    c.is_ascii_alphanumeric()
-        || (c.is_alphabetic() && matches!(c, '\u{00C0}'..='\u{024F}' | '\u{1E00}'..='\u{1EFF}'))
+/// A bidi embedding, override or isolate, or their terminators: the
+/// controls that change the order text shows in, not the marks.
+fn reorders(c: char) -> bool {
+    matches!(c, '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}')
+}
+
+/// A combining mark that draws on the character before it: the general
+/// combining blocks and the Arabic marks.
+fn is_combining_mark(c: char) -> bool {
+    matches!(
+        c,
+        '\u{0300}'..='\u{036F}'
+            | '\u{0483}'..='\u{0489}'
+            | '\u{0610}'..='\u{061A}'
+            | '\u{064B}'..='\u{065F}'
+            | '\u{0670}'
+            | '\u{06D6}'..='\u{06DC}'
+            | '\u{06DF}'..='\u{06E4}'
+            | '\u{06E7}'..='\u{06E8}'
+            | '\u{06EA}'..='\u{06ED}'
+            | '\u{08D3}'..='\u{08FF}'
+            | '\u{1AB0}'..='\u{1AFF}'
+            | '\u{1DC0}'..='\u{1DFF}'
+            | '\u{20D0}'..='\u{20FF}'
+            | '\u{FE20}'..='\u{FE2F}'
+    )
 }
 
 /// Arabic, Arabic Supplement, Arabic Extended-A and the presentation forms.
@@ -129,16 +193,22 @@ fn is_l(c: char) -> bool {
     matches!(c, 'l' | 'L')
 }
 
-/// Hiragana, katakana (with its phonetic extensions and halfwidth forms)
-/// and the CJK ideographs.
-fn is_japanese(c: char) -> bool {
+/// Hiragana, katakana (with its phonetic extensions and halfwidth forms),
+/// Hangul, and the CJK ideographs with their extensions and compatibility
+/// forms.
+fn is_cjk(c: char) -> bool {
     matches!(
         c,
-        '\u{3040}'..='\u{30FF}'
+        '\u{1100}'..='\u{11FF}'
+            | '\u{3040}'..='\u{30FF}'
+            | '\u{3130}'..='\u{318F}'
             | '\u{31F0}'..='\u{31FF}'
-            | '\u{FF66}'..='\u{FF9F}'
             | '\u{3400}'..='\u{4DBF}'
             | '\u{4E00}'..='\u{9FFF}'
+            | '\u{AC00}'..='\u{D7AF}'
+            | '\u{F900}'..='\u{FAFF}'
+            | '\u{FF66}'..='\u{FF9F}'
+            | '\u{20000}'..='\u{2FFFF}'
     )
 }
 
@@ -222,13 +292,58 @@ mod tests {
     }
 
     #[test]
+    fn the_self_review_cases_read_as_they_show() {
+        for (text, want) in [
+            // Chinese writes the middle dot between the parts of a name.
+            (
+                "\u{5217}\u{592B}\u{00B7}\u{6258}\u{5C14}\u{65AF}\u{6CF0}",
+                "\u{5217}\u{592B}\u{00B7}\u{6258}\u{5C14}\u{65AF}\u{6CF0}",
+            ),
+            // In an address it is a dot, l·l or not.
+            ("security@paypal\u{00B7}lu", "security@paypal.lu"),
+            ("mail\u{00B7}lloydsbank.co.uk", "mail.lloydsbank.co.uk"),
+            (
+                "info@\u{4F8B}\u{3048}\u{30FB}\u{30B3}\u{30E0}",
+                "info@\u{4F8B}\u{3048}.\u{30B3}\u{30E0}",
+            ),
+            // Before Latin a katakana middle dot is a dot.
+            ("\u{4F8B}\u{3048}\u{30FB}jp", "\u{4F8B}\u{3048}.jp"),
+            // A combining mark draws on the zero: it is still a dot.
+            (
+                "yourbank\u{06F0}\u{0670}example",
+                "yourbank.\u{0670}example",
+            ),
+            // Latin look-alikes and fullwidth letters are letters too.
+            (
+                "\u{FF59}\u{FF4F}\u{FF55}\u{06F0}\u{FF45}\u{FF58}",
+                "\u{FF59}\u{FF4F}\u{FF55}.\u{FF45}\u{FF58}",
+            ),
+            (
+                "p\u{0430}ypal\u{06F0}\u{0441}om",
+                "p\u{0430}ypal.\u{0441}om",
+            ),
+            // Text a bidi override reorders: every look-alike is a dot.
+            (
+                "x\u{202E}a\u{0660}\u{060C}\u{202C}",
+                "x\u{202E}a.\u{060C}\u{202C}",
+            ),
+        ] {
+            assert_eq!(map_dots(text), want, "{text:?}");
+            assert_eq!(holds_a_dot(text), text != want, "{text:?}");
+        }
+        // A mark only drawing direction reorders nothing.
+        assert_eq!(
+            map_dots("\u{200F}\u{06F2}\u{06F0}"),
+            "\u{200F}\u{06F2}\u{06F0}"
+        );
+    }
+
+    #[test]
     fn the_dots_that_are_dots_anywhere_stay_dots() {
         for c in ['.', '\u{FF61}', '\u{3002}', '\u{2024}', '\u{2E31}'] {
-            assert!(reads_as_dot_between(None, c, None), "{c:?}");
-            assert!(
-                reads_as_dot_between(Some('\u{30A2}'), c, Some('\u{0661}')),
-                "{c:?}"
-            );
+            let text = format!("\u{30A2}{c}\u{0661}");
+            assert!(holds_a_dot(&text), "{c:?}");
+            assert!(holds_a_dot(&c.to_string()), "{c:?}");
         }
         assert!(!holds_a_dot("Alice Example"));
         assert!(!holds_a_dot(""));

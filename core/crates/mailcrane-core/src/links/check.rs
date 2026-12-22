@@ -164,9 +164,21 @@ fn text_sites(text: &str) -> Vec<TextSite> {
     }
     let mut sites = Vec::new();
     for part in text.split(LINK_TEXT_PARTS) {
-        let cleaned: String = part
+        // A digit with a full stop shows as its digit and a dot, and a dot
+        // look-alike reads as one where it is (#2689 self-review): the same
+        // reading as the sender-name check's.
+        let shown: String = part.chars().filter(|c| !invisible_in_link_text(*c)).fold(
+            String::new(),
+            |mut shown, c| {
+                match mailcrane_mime::digit_full_stop(c) {
+                    Some(form) => shown.push_str(form),
+                    None => shown.push(c),
+                }
+                shown
+            },
+        );
+        let cleaned: String = mailcrane_mime::map_dots(&shown)
             .chars()
-            .filter(|c| !invisible_in_link_text(*c))
             .map(|c| {
                 if DOT_LOOKALIKES.contains(&c) {
                     '.'

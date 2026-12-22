@@ -442,6 +442,11 @@ fn a_dotted_name_without_an_address_is_not_kept() -> R {
             "yourbank\u{00B7}example",
             "yourbank\u{30FB}example",
             "yourbank\u{2219}example",
+            // #2689 self-review: l·l in an address, a zero under a mark,
+            // a zero a bidi override moves between Latin letters.
+            "security@paypal\u{00B7}lu",
+            "yourbank\u{06F0}\u{0670}example",
+            "security@yourbank\u{202E}elpmaxe\u{0660}\u{202C}\u{060C}",
         ] {
             let store = Store::open_in_memory()?;
             let a = account(&store)?;
@@ -458,6 +463,7 @@ fn a_dotted_name_without_an_address_is_not_kept() -> R {
         "\u{0645}\u{062A}\u{062C}\u{0631} \u{0662}\u{0660}\u{0662}\u{0664}",
         "Gemma Col\u{00B7}lecci\u{00F3}",
         "\u{30B8}\u{30E7}\u{30F3}\u{30FB}\u{30B9}\u{30DF}\u{30B9}",
+        "\u{5217}\u{592B}\u{00B7}\u{6258}\u{5C14}\u{65AF}\u{6CF0}",
     ] {
         let store = Store::open_in_memory()?;
         let a = account(&store)?;

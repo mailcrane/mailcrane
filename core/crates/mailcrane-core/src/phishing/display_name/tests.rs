@@ -323,6 +323,11 @@ fn look_alike_dots_read_as_a_dot_where_they_are() {
         ("yourbank\u{30FB}example", "yourbank.example"),
         ("yourbank\u{FF65}example", "yourbank.example"),
         ("mail\u{00B7}example", "mail.example"),
+        // #2689 self-review: in an address, l·l is a dot too; a katakana
+        // middle dot before Latin is a dot; a combining mark on a zero
+        // hides nothing.
+        ("security@paypal\u{00B7}lu", "security@paypal.lu"),
+        ("\u{4F8B}\u{3048}\u{30FB}jp", "\u{4F8B}\u{3048}.jp"),
     ] {
         assert_eq!(
             claimed(name, "x@attacker.example").as_deref(),
@@ -340,6 +345,7 @@ fn look_alike_dots_read_as_a_dot_where_they_are() {
         "PARAL\u{00B7}LEL",
         "\u{30B8}\u{30E7}\u{30F3}\u{30FB}\u{30B9}\u{30DF}\u{30B9}",
         "\u{FF7C}\u{FF9E}\u{FF6E}\u{FF9D}\u{FF65}\u{FF7D}",
+        "\u{5217}\u{592B}\u{00B7}\u{6258}\u{5C14}\u{65AF}\u{6CF0}",
         "\u{0645}\u{062A}\u{062C}\u{0631} \u{06F2}\u{06F0}\u{06F2}\u{06F4}",
         "Room \u{0660}",
         "Office36\u{1F106}com",

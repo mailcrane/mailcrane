@@ -287,14 +287,14 @@ const DOT_LOOKALIKE_LETTERS: [char; 3] = ['\u{0660}', '\u{06F0}', '\u{A4F8}'];
 /// Middle dots that are no letter in any name (#2689): the Greek ano
 /// teleia, the hyphenation point, the bullet operator and the dot operator.
 /// The middle dot itself and the katakana middle dots are, in places
-/// ([`crate::reads_as_dot_between`]).
+/// ([`crate::map_dots`]).
 const MIDDLE_DOTS: [char; 4] = ['\u{0387}', '\u{2027}', '\u{2219}', '\u{22C5}'];
 
 /// Whether `c` reads as a dot in a sender name wherever it is: `.`, a dot
 /// IDNA treats as a label separator ([`IDNA_DOTS`]), punctuation drawn like
 /// a full stop (the [`DOT_LOOKALIKES`] other than the letters and digits
 /// among them), or a middle dot no name writes (#2689). The characters that
-/// read as a dot only in places are [`crate::reads_as_dot_between`]'s;
+/// read as a dot only in places are [`crate::map_dots`]'s;
 /// the sender-name check (`mailcrane-core`'s `phishing::display_name`) and
 /// the snooze store's kept sender both ask that (#2673), so they agree.
 #[must_use]
