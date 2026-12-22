@@ -1669,7 +1669,12 @@ if ($Report) {
     $at = $Now.ToUniversalTime()
     $sinceOverride = $null
     if (Test-OwnerDailyTooEarly $Edition $at -AllowEarly:$AllowEarly -HasSince ([bool]$Since)) {
-        Write-Output "owner report: run after 07:00 UTC or pass -AllowEarly (it is $($at.ToString('HH:mm')) UTC; a daily run before 07:00 would report the previous day)."
+        # Remove the last run's files, so nothing that reads the folder posts yesterday's report again (as the exit-3 path does).
+        if ($ReportDir) {
+            $earlyDir = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($ReportDir)
+            foreach ($f in 'owner-report-discord.txt', 'owner-report-data.txt', 'owner-report-merged.txt') { Remove-Item -LiteralPath (Join-Path $earlyDir $f) -Force -ErrorAction SilentlyContinue }
+        }
+        Write-Output "owner report: too early (it is $($at.ToString('HH:mm')) UTC; a daily run before 07:00 would report the previous day). Wait until 07:00 UTC and run again. -AllowEarly is only for re-sending an earlier report on purpose."
         exit 2
     }
     if ($Since) {
