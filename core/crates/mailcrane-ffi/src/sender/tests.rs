@@ -985,7 +985,11 @@ fn the_readers_recipients_drop_a_look_alike_name() {
     )
     .expect("reply-all");
     let addressed = all.to.iter().chain(&all.cc).cloned().collect::<Vec<_>>();
-    for real in ["x@attacker.example", "y@attacker.example", "z@attacker.example"] {
+    for real in [
+        "x@attacker.example",
+        "y@attacker.example",
+        "z@attacker.example",
+    ] {
         assert!(
             addressed.iter().any(|e| e.contains(&format!("<{real}>"))),
             "{real} in {addressed:?}"
