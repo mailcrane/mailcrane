@@ -1,0 +1,21 @@
+# The S/MIME certificates screen opens in the minified release with the crypto screens on (#2645):
+# Settings > Advanced > S/MIME certificates. See openpgp-keys.yaml. Run by
+# scripts/ci/maestro-release-smoke.sh.
+appId: app.mailcrane
+---
+- runFlow: common/start-with-dev-mail.yaml
+- tapOn: "Open folders"
+- tapOn: "Settings"
+- extendedWaitUntil:
+    visible: "Advanced"
+    timeout: 30000
+- tapOn: "Advanced"
+- scrollUntilVisible:
+    element: "S/MIME certificates"
+    direction: DOWN
+    timeout: 20000
+- tapOn: "S/MIME certificates"
+- extendedWaitUntil:
+    visible: "Import a certificate"
+    timeout: 30000
+- takeScreenshot: release-smime-certificates

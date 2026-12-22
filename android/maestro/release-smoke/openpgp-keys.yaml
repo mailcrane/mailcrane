@@ -1,0 +1,23 @@
+# The OpenPGP keys screen opens in the minified release with the crypto screens on (#2645): Settings >
+# Advanced > OpenPGP keys. An R8 keep rule missing for a class only this screen reaches shows here as a
+# crash or a missing row, not in the published nightly. Run by scripts/ci/maestro-release-smoke.sh.
+appId: app.mailcrane
+---
+- runFlow: common/start-with-dev-mail.yaml
+- tapOn: "Open folders"
+- tapOn: "Settings"
+- extendedWaitUntil:
+    visible: "Advanced"
+    timeout: 30000
+- tapOn: "Advanced"
+- scrollUntilVisible:
+    element: "OpenPGP keys"
+    direction: DOWN
+    timeout: 20000
+- tapOn: "OpenPGP keys"
+# Only the screen itself has these: the row's own text is the title and a summary.
+- extendedWaitUntil:
+    visible: "My keys"
+    timeout: 30000
+- assertVisible: "Create key"
+- takeScreenshot: release-openpgp-keys
