@@ -2688,6 +2688,35 @@ Subject: Hi\r\nMIME-Version: 1.0\r\nContent-Type: text/plain; charset=utf-8\r\n\
         assert_eq!(found[0].shown_email, "mallory@example.net");
     }
 
+    /// #2648: a name made only of non-spacing marks (no letter under them)
+    /// is no name in the reader's From, To and Cc and in a contact
+    /// suggestion, so the address shows; a letter keeps its marks.
+    #[test]
+    fn a_name_of_combining_marks_only_is_no_name_in_the_reader_and_suggestions() {
+        let (_dir, path, folder) = setup();
+        let mut row = header(folder, 1, 1_000);
+        row.from_name = Some("\u{336}\u{336}\u{300}".into());
+        row.from_addr = Some("mallory@example.net".into());
+        let raw = "From: \"\u{336}\u{336}\u{300}\" <mallory@example.net>\r\n\
+To: \" \u{200b}\u{301} \" <bo@example.org>\r\n\
+Cc: \"Jose\u{301}\" <jose@example.org>\r\n\
+Subject: Hi\r\nMIME-Version: 1.0\r\nContent-Type: text/plain; charset=utf-8\r\n\r\nHello\r\n";
+        let id = with_header_and_body(&path, &row, raw.as_bytes());
+        let m = get_message(path.clone(), id, false).expect("message");
+        assert_eq!(m.from.name, "");
+        assert_eq!(m.from.email, "mallory@example.net");
+        assert_eq!(m.to.len(), 1);
+        assert_eq!(m.to[0].name, "");
+        assert_eq!(m.to[0].email, "bo@example.org");
+        assert_eq!(m.cc.len(), 1);
+        assert_eq!(m.cc[0].name, "Jose\u{301}");
+        let found =
+            crate::contacts::suggest_contacts(path, None, "mal".into(), 8).expect("suggest");
+        assert_eq!(found.len(), 1);
+        assert_eq!(found[0].name, "");
+        assert_eq!(found[0].shown_email, "mallory@example.net");
+    }
+
     /// Fails before the round-1 fix: the shown address kept its zero-width
     /// characters, so `pay\u{200B}pal` looked like `paypal`.
     #[test]

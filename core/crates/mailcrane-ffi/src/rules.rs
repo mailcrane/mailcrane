@@ -376,7 +376,7 @@ pub fn suggest_rule_values(
                     crate::messages::display_bare(&s.value)
                 }
             },
-            detail: shown_line(&s.name),
+            detail: crate::sender::name_line(&shown_line(&s.name)),
             messages: s.messages,
             value: s.value,
         })
@@ -454,7 +454,7 @@ pub fn rule_prefill_for_message(
         account_id: p.account_id.0,
         folder_id: p.folder_id.0,
         from_address: clean(p.from_address),
-        from_name: shown_line(&p.from_name),
+        from_name: crate::sender::name_line(&shown_line(&p.from_name)),
         from_domain: clean(p.from_domain),
         list_id: clean(p.list_id),
         subject: p.subject.filter(|v| subject_shows_as_compared(v)),
@@ -1355,6 +1355,8 @@ mod tests {
             row("\u{2800}", "braille@example.net", 1),
             row("\u{600}\u{a0}", "mark@example.net", 2),
             row("Bob", "bob@example.com", 3),
+            // #2648: combining marks with no letter under them.
+            row("\u{336}\u{336}\u{300}", "marks@example.net", 4),
         ];
         store_rows(&path, fa, &rows, now);
         let mut rule = input("");
@@ -1362,7 +1364,68 @@ mod tests {
         rule.conditions = vec![RuleConditionInfo::HasAttachment];
         let got = preview_rule(path, rule, fa.0, 10).expect("preview");
         let from: Vec<&str> = got.sample.iter().map(|r| r.from.as_str()).collect();
-        assert_eq!(from, ["braille@example.net", "mark@example.net", "Bob"]);
+        assert_eq!(
+            from,
+            [
+                "braille@example.net",
+                "mark@example.net",
+                "Bob",
+                "marks@example.net"
+            ]
+        );
+    }
+
+    /// #2648 review: a From name of combining marks only is no name in the
+    /// editor's From suggestion or in a rule made from the message, so the
+    /// address shows; a letter keeps its marks.
+    #[test]
+    fn a_name_of_marks_only_is_no_name_in_suggestions_and_prefill() {
+        let (_dir, path, a, fa, _fb) = rule_db();
+        let now = now();
+        let rows = [
+            Row {
+                name: "\u{336}\u{336}\u{300}",
+                addr: "mallory@example.net",
+                to: "a@example.org",
+                subject: "Hi",
+                attach: false,
+                age_days: 1,
+                list_id: None,
+            },
+            Row {
+                name: "Jose\u{301}",
+                addr: "jose@example.org",
+                to: "a@example.org",
+                subject: "Hi",
+                attach: false,
+                age_days: 2,
+                list_id: None,
+            },
+        ];
+        let ids = store_rows(&path, fa, &rows, now);
+        let p = rule_prefill_for_message(path.clone(), ids[0])
+            .expect("prefill")
+            .expect("found");
+        assert_eq!(p.from_name, "");
+        let p = rule_prefill_for_message(path.clone(), ids[1])
+            .expect("prefill")
+            .expect("found");
+        assert_eq!(p.from_name, "Jose\u{301}");
+        let got = suggest_rule_values(path.clone(), Some(a.0), RuleField::From, "mal".into(), 10)
+            .expect("from");
+        let mallory = got
+            .iter()
+            .find(|s| s.value == "mallory@example.net")
+            .unwrap_or_else(|| {
+                panic!(
+                    "no suggestion: {:?}",
+                    got.iter().map(|s| &s.value).collect::<Vec<_>>()
+                )
+            });
+        assert_eq!(mallory.detail, "");
+        let got =
+            suggest_rule_values(path, Some(a.0), RuleField::From, "jos".into(), 10).expect("from");
+        assert_eq!(got[0].detail, "Jose\u{301}");
     }
 
     #[test]
