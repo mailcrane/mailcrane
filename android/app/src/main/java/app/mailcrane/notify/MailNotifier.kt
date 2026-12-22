@@ -81,15 +81,24 @@ class MailNotifier
         ): List<NewMailNotification> {
             if (mail.isEmpty() || !allowed()) return mail
             val posted = mutableListOf<NewMailNotification>()
+            // Kept across a restart (#2635): what this process remembers dies with it. Written before the
+            // posts, so none shows content unlisted (#2635 review); an entry for a post hidden is dropped after.
+            if (!hideContent) {
+                ContentPosts.add(
+                    context,
+                    ContentPosts.Kind.MAIL,
+                    mail.map { notificationId(it.messageId) },
+                )
+            }
             try {
                 postGroups(mail, hideContent, posted)
             } finally {
-                // Kept across a restart (#2635): what this process remembers dies with it.
-                val ids = posted.map { notificationId(it.messageId) }
                 if (hideContent) {
-                    ContentPosts.remove(context, ContentPosts.Kind.MAIL, ids)
-                } else {
-                    ContentPosts.add(context, ContentPosts.Kind.MAIL, ids)
+                    ContentPosts.remove(
+                        context,
+                        ContentPosts.Kind.MAIL,
+                        posted.map { notificationId(it.messageId) },
+                    )
                 }
             }
             return posted
@@ -150,6 +159,7 @@ class MailNotifier
          */
         override fun withdraw(messageIds: Collection<Long>) {
             if (messageIds.isEmpty()) return
+            val withdrawn = mutableListOf<Int>()
             try {
                 val before = activeMail()
                 for (messageId in messageIds.toSet()) {
@@ -160,10 +170,13 @@ class MailNotifier
                     if (other != null && other != messageId) continue
                     manager.cancel(id)
                     synchronized(postedHere) { postedHere.remove(id) }
+                    withdrawn += id
                 }
             } catch (_: RuntimeException) {
                 // The system refused (a SecurityException among them): nothing to undo, and nothing to log.
             }
+            // Gone, so its entry no longer takes one of the list's places (#2635 review).
+            ContentPosts.remove(context, ContentPosts.Kind.MAIL, withdrawn)
         }
 
         /**
@@ -217,11 +230,11 @@ class MailNotifier
                             false,
                         ) == true
                     }.map { it.id }
-            val kept = ContentPosts.ids(context, ContentPosts.Kind.MAIL) - listedHidden.toSet()
-            for (id in kept) {
+            val kept = ContentPosts.entries(context, ContentPosts.Kind.MAIL) - listedHidden.toSet()
+            for (id in kept.keys) {
                 if (id in cancelled || cancel(id)) cancelled += id
             }
-            ContentPosts.remove(context, ContentPosts.Kind.MAIL, kept.filter { it in cancelled })
+            ContentPosts.removeIfUnchanged(context, ContentPosts.Kind.MAIL, kept.filterKeys { it in cancelled })
             // A hidden post not listed after [LISTING_LAG_MS] was swiped away or tapped: forget it.
             val now = SystemClock.elapsedRealtime()
             val listedIds = children.map { it.id }.toSet()
@@ -536,15 +549,19 @@ class MailNotifier
                     } catch (_: RuntimeException) {
                         return
                     }
+                val withdrawn = mutableListOf<Int>()
                 for (sbn in active) {
                     val account = accountOfChannel(sbn.notification.channelId) ?: continue
                     if (account in liveAccountIds) continue
                     try {
                         system.cancel(sbn.tag, sbn.id)
+                        val summary = (sbn.notification.flags and android.app.Notification.FLAG_GROUP_SUMMARY) != 0
+                        if (!summary) withdrawn += sbn.id
                     } catch (_: RuntimeException) {
                         // The system refused: the next start tries again, and nothing to log.
                     }
                 }
+                ContentPosts.remove(context, ContentPosts.Kind.MAIL, withdrawn)
             }
 
             /**

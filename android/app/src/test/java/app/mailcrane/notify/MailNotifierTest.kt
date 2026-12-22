@@ -324,6 +324,40 @@ class MailNotifierTest {
     }
 
     @Test
+    fun aPostIsKeptOnDiskBeforeItShows() {
+        // #2635 review: the entry is written before the post, so a process killed just after it still has
+        // it. A refused post keeps its entry, which is harmless.
+        val notifier = recording(mutableListOf(), MailNotifier.notificationId(26))
+        notifier.post(listOf(mail(26)), hideContent = false)
+        assertEquals(setOf(MailNotifier.notificationId(26)), ContentPosts.ids(context, ContentPosts.Kind.MAIL))
+    }
+
+    @Test
+    fun aWithdrawnPostLeavesTheListOnDisk() {
+        // #2635 review: so the list's places hold only posts that may still be shown.
+        notifier.post(listOf(mail(27)), hideContent = false)
+        notifier.withdraw(listOf(27L))
+        assertEquals(emptySet<Int>(), ContentPosts.ids(context, ContentPosts.Kind.MAIL))
+    }
+
+    @Test
+    fun anEntryPostedAgainDuringASweepIsKept() {
+        // #2635 review: a sweep forgets only what it read; a post meanwhile, with a newer time, stays.
+        val id = MailNotifier.notificationId(28)
+        ContentPosts.add(context, ContentPosts.Kind.MAIL, listOf(id), now = 1_000)
+        val read = ContentPosts.entries(context, ContentPosts.Kind.MAIL)
+        ContentPosts.add(context, ContentPosts.Kind.MAIL, listOf(id), now = 1_000)
+        ContentPosts.removeIfUnchanged(context, ContentPosts.Kind.MAIL, read)
+        assertEquals(setOf(id), ContentPosts.ids(context, ContentPosts.Kind.MAIL))
+        ContentPosts.removeIfUnchanged(
+            context,
+            ContentPosts.Kind.MAIL,
+            ContentPosts.entries(context, ContentPosts.Kind.MAIL),
+        )
+        assertEquals(emptySet<Int>(), ContentPosts.ids(context, ContentPosts.Kind.MAIL))
+    }
+
+    @Test
     fun aPostHiddenSinceARestartIsNotTakenAway() {
         // #2635: the list is cleared of an id posted hidden again, so that notification stays.
         notifier.post(listOf(mail(25)), hideContent = false)

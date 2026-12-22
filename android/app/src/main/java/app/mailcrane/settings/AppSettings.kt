@@ -22,7 +22,10 @@ import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.flow.emitAll
+import kotlinx.coroutines.flow.flow
 import kotlinx.coroutines.flow.map
+import kotlinx.coroutines.flow.onEach
 import kotlinx.coroutines.flow.retryWhen
 import java.io.IOException
 import javax.inject.Singleton
@@ -288,12 +291,21 @@ class DataStoreAppSettings(
     // and the values come once it works: a flow that ended on the failure would leave each collector on
     // the defaults until the app restarts, the shade sweep when hiding turns on among them (#2634).
     private val prefs: Flow<Preferences> =
-        dataStore.data.retryWhen { e, attempt ->
-            if (e !is IOException) return@retryWhen false
-            // The defaults on the first failure; after that each collector keeps what it last had.
-            if (attempt == 0L) emit(emptyPreferences())
-            delay(retryDelayMs(attempt))
-            true
+        flow {
+            // The defaults only while nothing was read: a failure after a read keeps what was read, the
+            // app lock and hiding among it (#2634 review).
+            var emitted = false
+            val read =
+                dataStore.data.onEach { emitted = true }.retryWhen { e, attempt ->
+                    if (e !is IOException) return@retryWhen false
+                    if (!emitted) {
+                        emitted = true
+                        emit(emptyPreferences())
+                    }
+                    delay(retryDelayMs(attempt))
+                    true
+                }
+            emitAll(read)
         }
 
     override val cleanLinks: Flow<Boolean> = prefs.map { it[CLEAN_LINKS] ?: true }

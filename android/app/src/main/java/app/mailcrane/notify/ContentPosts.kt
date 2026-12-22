@@ -30,7 +30,10 @@ internal object ContentPosts {
     /** Guards each read and write, so two posts never drop each other's entry. */
     private val lock = Any()
 
-    /** Adds [ids], posted with content at [now] (wall clock), and drops those [ids] replaced. */
+    /**
+     * Adds [ids], about to be posted with content at [now] (wall clock): written before the post, so a process
+     * killed right after it still has the entry (#2635 review). A post refused leaves its entry: harmless.
+     */
     fun add(
         context: Context,
         kind: Kind,
@@ -39,8 +42,8 @@ internal object ContentPosts {
     ) {
         if (ids.isEmpty()) return
         update(context, kind) { entries ->
-            entries.keys.removeAll(ids.toSet())
-            ids.forEach { entries[it] = now }
+            // Never the time an entry already has, so a sweep that read it before tells the post apart.
+            ids.forEach { id -> entries[id] = if (entries[id] == now) now + 1 else now }
             entries.entries.removeAll { now - it.value >= MAX_AGE_MS }
             if (entries.size > MAX_IDS) {
                 val keep =
@@ -68,7 +71,26 @@ internal object ContentPosts {
     fun ids(
         context: Context,
         kind: Kind,
-    ): Set<Int> = synchronized(lock) { read(context, kind).keys.toSet() }
+    ): Set<Int> = entries(context, kind).keys
+
+    /** [kind]'s list: each id with when it was posted. */
+    fun entries(
+        context: Context,
+        kind: Kind,
+    ): Map<Int, Long> = synchronized(lock) { read(context, kind).toMap() }
+
+    /**
+     * Forgets each of [read] (from [entries]) still there as it was read: one posted again since, its time
+     * changed, stays (#2635 review), so a sweep never drops a post that came during it.
+     */
+    fun removeIfUnchanged(
+        context: Context,
+        kind: Kind,
+        read: Map<Int, Long>,
+    ) {
+        if (read.isEmpty()) return
+        update(context, kind) { entries -> read.forEach { (id, at) -> entries.remove(id, at) } }
+    }
 
     private fun update(
         context: Context,

@@ -667,6 +667,9 @@ object SnoozeNotifier {
                         },
                     ).build()
             val id = notificationId(message.noticeId)
+            // Kept across a restart too (#2635): what this process remembers dies with it. Before the post, so
+            // it never shows content unlisted (#2635 review).
+            if (!hideContent) ContentPosts.add(context, ContentPosts.Kind.SNOOZE, listOf(id))
             try {
                 manager.notify(TAG, id, notification)
             } catch (_: SecurityException) {
@@ -675,12 +678,7 @@ object SnoozeNotifier {
             synchronized(postedWithContent) {
                 if (hideContent) postedWithContent.remove(id) else postedWithContent.add(id)
             }
-            // Kept across a restart too (#2635): what this process remembers dies with it.
-            if (hideContent) {
-                ContentPosts.remove(context, ContentPosts.Kind.SNOOZE, listOf(id))
-            } else {
-                ContentPosts.add(context, ContentPosts.Kind.SNOOZE, listOf(id))
-            }
+            if (hideContent) ContentPosts.remove(context, ContentPosts.Kind.SNOOZE, listOf(id))
             posted += message.noticeId
         }
         return posted
@@ -701,6 +699,7 @@ object SnoozeNotifier {
             } catch (_: RuntimeException) {
                 return
             }
+        val withdrawn = mutableListOf<Int>()
         for (sbn in active) {
             if (sbn.tag != TAG) continue
             val extras = sbn.notification.extras ?: continue
@@ -708,10 +707,13 @@ object SnoozeNotifier {
             if (extras.getLong(EXTRA_ACCOUNT_ID) in liveAccountIds) continue
             try {
                 system.cancel(TAG, sbn.id)
+                withdrawn += sbn.id
             } catch (_: RuntimeException) {
                 // The system refused: the next start tries again, and nothing to log.
             }
         }
+        // Gone, so its entry no longer takes one of the list's places (#2635 review).
+        ContentPosts.remove(context, ContentPosts.Kind.SNOOZE, withdrawn)
     }
 
     /**
@@ -753,8 +755,8 @@ object SnoozeNotifier {
         }
         // Those posted with content by a process before this one, snoozed in the shade since (#2635); one the
         // system lists as posted hidden since is left.
-        val kept = ContentPosts.ids(context, ContentPosts.Kind.SNOOZE) - listedHidden
-        ids += kept
+        val kept = ContentPosts.entries(context, ContentPosts.Kind.SNOOZE) - listedHidden
+        ids += kept.keys
         val cancelled = mutableListOf<Int>()
         for (id in ids) {
             try {
@@ -765,7 +767,8 @@ object SnoozeNotifier {
                 // The system refused this one: the rest are still taken away, and nothing to log.
             }
         }
-        ContentPosts.remove(context, ContentPosts.Kind.SNOOZE, cancelled.filter { it in kept })
+        // Only as read: a notice posted again meanwhile, its entry newer, keeps it (#2635 review).
+        ContentPosts.removeIfUnchanged(context, ContentPosts.Kind.SNOOZE, kept.filterKeys { it in cancelled })
     }
 
     private fun allowed(context: Context): Boolean =
