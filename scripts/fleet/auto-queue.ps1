@@ -28,6 +28,10 @@ fleet PR (into main or website) it checks, in order:
    gone. Files are compared by path, the first 100 of each PR; a rename's old path isn't listed, so a
    rename against an edit isn't seen. A queued PR in state UNMERGEABLE, or one a re-check just took out,
    holds nobody; a waiting PR holds nobody either;
+6. no older cleared PR changes one of its Rust or Kotlin source files (#2686): of two cleared PRs on one file only the
+   older is queued (pr-overlap.ps1), even while it is still held by CI, QA or a thread; the newer prints "waits for
+   #<m>, overlapping files", gets one note per head and is queued by the run that finds the older gone. A candidate
+   cleared over 24 hours ago stops holding anyone. A PR whose full file list can't be read makes no claim either way;
 and then hands over to merge.ps1 -Pr <n> -ReviewedHead <head>, which checks everything else (open, base
 main or website, author, the clearance again, every "Depends on #N" done (#647), not a draft, CI green
 on the head, no conflict, no open threads, the android/ QA gate, website PRs only touching the site) and queues it, or squash-merges a
@@ -68,6 +72,7 @@ function Invoke-Gh([string[]] $Arguments, [switch] $Once) { Invoke-GhCall $gh $A
 . (Join-Path $PSScriptRoot 'release-window.ps1')
 . (Join-Path $PSScriptRoot 'issue-refs.ps1')
 . (Join-Path $PSScriptRoot 'queued-rules.ps1')
+. (Join-Path $PSScriptRoot 'pr-overlap.ps1')   # Get-SourceOverlaps (#2686)
 
 $query = @'
 query($o: String!, $n: String!) {
@@ -264,6 +269,46 @@ foreach ($q in $prs) {
         $queuedFiles.Add([pscustomobject]@{ Pr = [int]$q.number; Base = "$($q.baseRefName)"; Paths = @(Get-PrPaths $q) })
     }
 }
+# The queue's removal of a PR after review cleared it, or $null (the rules are in the loop below): shared by the
+# candidate pass and the loop, each PR's answer kept in $ejection so Test-OwnDequeue's comment read happens once.
+function Get-Ejection($Pr, [datetime] $ClearedAt) {
+    $notEjections = @('manual', 'merged')
+    $removed = @($Pr.timelineItems.nodes | Where-Object { $_.createdAt -and "$($_.reason)" -notin $notEjections } |
+            Sort-Object { [datetime]$_.createdAt }) | Select-Object -Last 1
+    # auto-queue's own dequeue of this head (a re-check, or the head-moved job) isn't an ejection (#1111).
+    if ($removed -and ([datetime]$removed.createdAt).ToUniversalTime() -gt $ClearedAt -and
+        -not (Test-OwnDequeue ([int]$Pr.number) "$($Pr.headRefOid)" ([datetime]$removed.createdAt).ToUniversalTime())) {
+        return $removed
+    }
+    return $null
+}
+# The cleared candidates (#2686): fleet label, no wip/hold, not a draft, not queued or armed, review's clearance on
+# the head, not ejected since. Each PR's status lookup is kept in $clearance for the loop. A candidate's files are
+# the first 100, or the full list when it has more (Resolve-PrFiles); a list that can't be read in full is $null: no
+# claim either way. $overlaps: one row per PR that waits for an older candidate, from pr-overlap.ps1.
+$clearance = @{}
+$ejection = @{}
+$candidates = New-Object System.Collections.Generic.List[object]
+foreach ($c in $prs) {
+    $cn = [int]$c.number
+    if ($clearance.ContainsKey($cn)) { continue }
+    $cl = @($c.labels.nodes | ForEach-Object { $_.name })
+    if ($cl -notcontains 'fleet' -or $c.mergeQueueEntry -or $c.autoMergeRequest -or $c.isDraft) { continue }
+    if (@($cl | Where-Object { $_ -in 'wip', 'hold' }).Count -gt 0) { continue }
+    $at = Get-ReviewClearance $Repo $c.headRefOid $account
+    $clearance[$cn] = $at
+    if (-not $at) { continue }
+    $ej = Get-Ejection $c $at
+    $ejection[$cn] = $ej
+    if ($ej) { continue }
+    $cp = @($c.files.nodes | ForEach-Object { "$($_.path)" } | Where-Object { $_ })
+    if ($c.baseRefName -ne 'website' -and [int]$c.files.totalCount -gt $cp.Count) {
+        $res = Resolve-PrFiles $Repo $cn $cp ([int]$c.files.totalCount)
+        $cp = if ($res.Full) { @($res.Files) } else { $null }
+    }
+    $candidates.Add([pscustomobject]@{ Number = $cn; Base = "$($c.baseRefName)"; Paths = $cp; ClearedAt = ([datetime]$at).ToUniversalTime() })
+}
+$overlaps = @(Get-SourceOverlaps $candidates.ToArray())
 # One row per PR not queued, for the job summary: the coach counts refusals per PR from it (#871).
 $notQueued = New-Object System.Collections.Generic.List[string]
 # Each queued PR changes main for the next, so in ascending order, like the lead.
@@ -299,7 +344,7 @@ foreach ($pr in ($prs | Sort-Object number)) {
     # A draft can't be queued; it isn't worth a status lookup.
     if ($pr.isDraft) { continue }
 
-    $clearedAt = Get-ReviewClearance $Repo $pr.headRefOid $account
+    $clearedAt = if ($clearance.ContainsKey([int]$n)) { $clearance[[int]$n] } else { Get-ReviewClearance $Repo $pr.headRefOid $account }
     if (-not $clearedAt) {
         # Only worth a line when the label says otherwise: most open PRs simply aren't cleared yet.
         if ($labels -contains 'review-cleared') {
@@ -312,12 +357,8 @@ foreach ($pr in ($prs | Sort-Object number)) {
     # (`manual`, rule 105) isn't one: a PR held back that way stays out by its `wip` or `hold` label, and is
     # queued again once the label comes off, on the same cleared head (#927). `merged` is the queue's own
     # removal of a PR it merged. The reasons are GitHub's RemovedFromMergeQueueEvent.reason values.
-    $notEjections = @('manual', 'merged')
-    $removed = @($pr.timelineItems.nodes | Where-Object { $_.createdAt -and "$($_.reason)" -notin $notEjections } |
-            Sort-Object { [datetime]$_.createdAt }) | Select-Object -Last 1
-    # auto-queue's own dequeue of this head (a re-check, or the head-moved job) isn't an ejection (#1111).
-    if ($removed -and ([datetime]$removed.createdAt).ToUniversalTime() -gt $clearedAt -and
-        -not (Test-OwnDequeue $n "$($pr.headRefOid)" ([datetime]$removed.createdAt).ToUniversalTime())) {
+    $removed = if ($ejection.ContainsKey([int]$n)) { $ejection[[int]$n] } else { Get-Ejection $pr $clearedAt }
+    if ($removed) {
         Write-Output "auto-queue: #$n skipped: the merge queue removed it ($($removed.reason)) after review cleared $short; it needs a fix and a new clearance."
         # The label still on means this is the first run to see it: take it off and post the one note.
         if (-not $DryRun -and $labels -contains 'review-cleared') {
@@ -339,6 +380,15 @@ foreach ($pr in ($prs | Sort-Object number)) {
         Write-Output "auto-queue: #$n waits for #$ahead (queued, same file $sharedFile)."
         $notQueued.Add("| #$n | $short | waits | #$ahead is queued, same file $(("$sharedFile") -replace '\|', '/') |")
         if (-not $DryRun) { Add-HeadNote $n "$($pr.headRefOid)" "it changes ``$sharedFile``, as #$ahead does, and #$ahead is in the merge queue ahead of it, so the queue could not merge both. It is queued once #$ahead has merged (#2361)." 'wait' }
+        continue
+    }
+
+    # An older cleared PR, not queued yet, that changes one of its source files: wait for it (#2686).
+    $overlap = @($overlaps | Where-Object { $_.Newer -eq [int]$n }) | Select-Object -First 1
+    if ($overlap) {
+        Write-Output "auto-queue: #$n waits for #$($overlap.Older), overlapping files ($($overlap.File))."
+        $notQueued.Add("| #$n | $short | waits | #$($overlap.Older) is cleared and changes the same file $(("$($overlap.File)") -replace '\|', '/') |")
+        if (-not $DryRun) { Add-HeadNote $n "$($pr.headRefOid)" "it changes ``$($overlap.File)``, as #$($overlap.Older) does, and #$($overlap.Older) is cleared and older, so only it is queued first. It waits for #$($overlap.Older), overlapping files, and is queued once #$($overlap.Older) has merged (#2686)." 'wait' }
         continue
     }
 
