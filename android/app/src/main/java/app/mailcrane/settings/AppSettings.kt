@@ -5,9 +5,9 @@ import androidx.datastore.core.DataStore
 import androidx.datastore.preferences.core.Preferences
 import androidx.datastore.preferences.core.booleanPreferencesKey
 import androidx.datastore.preferences.core.edit
-import androidx.datastore.preferences.core.emptyPreferences
 import androidx.datastore.preferences.core.intPreferencesKey
 import androidx.datastore.preferences.core.longPreferencesKey
+import androidx.datastore.preferences.core.preferencesOf
 import androidx.datastore.preferences.core.stringPreferencesKey
 import androidx.datastore.preferences.preferencesDataStore
 import app.mailcrane.security.APP_LOCK_TIMEOUT_CHOICES
@@ -300,7 +300,7 @@ class DataStoreAppSettings(
                     if (e !is IOException) return@retryWhen false
                     if (!emitted) {
                         emitted = true
-                        emit(emptyPreferences())
+                        emit(NOTHING_READ)
                     }
                     delay(retryDelayMs(attempt))
                     true
@@ -318,13 +318,15 @@ class DataStoreAppSettings(
         dataStore.edit { it[GROUP_THREADS] = enabled }
     }
 
-    override val hideContentOutsideApp: Flow<Boolean> = prefs.map { it[HIDE_OUTSIDE] ?: false }
+    // Hiding and the app lock fail closed (#2716): on while the file was never read, so a notification,
+    // the widget and the lock never come out open on a failed first read.
+    override val hideContentOutsideApp: Flow<Boolean> = prefs.map { it.nothingRead || (it[HIDE_OUTSIDE] ?: false) }
 
     override suspend fun setHideContentOutsideApp(hide: Boolean) {
         dataStore.edit { it[HIDE_OUTSIDE] = hide }
     }
 
-    override val appLockEnabled: Flow<Boolean> = prefs.map { it[APP_LOCK] ?: false }
+    override val appLockEnabled: Flow<Boolean> = prefs.map { it.nothingRead || (it[APP_LOCK] ?: false) }
 
     override suspend fun setAppLockEnabled(enabled: Boolean) {
         dataStore.edit { it[APP_LOCK] = enabled }
@@ -514,6 +516,14 @@ class DataStoreAppSettings(
     private fun swipe(name: String?): SwipeAction? = SwipeAction.entries.firstOrNull { it.name == name }
 
     private companion object {
+        /** Not a setting: marks the defaults emitted while the file was never read (#2716). */
+        val NOT_READ = booleanPreferencesKey("_not_read")
+
+        /** What [prefs] emits when the first read fails: the defaults, marked as such. */
+        val NOTHING_READ: Preferences = preferencesOf(NOT_READ to true)
+
+        val Preferences.nothingRead: Boolean get() = this[NOT_READ] == true
+
         val RECENT = stringPreferencesKey("recent_searches")
         val SWIPE_RIGHT = stringPreferencesKey("swipe_right")
         val SWIPE_LEFT = stringPreferencesKey("swipe_left")
