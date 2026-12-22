@@ -300,6 +300,17 @@ fn an_address_without_an_organisation_can_claim_one_itself() {
         ("yourbank.example", "yourbank.example"),
         ("security@yourbank.example@", "security@yourbank.example"),
         ("YourBank.Example.", "yourbank.example"),
+        // Anything after the last `@` is an organisation (self-review).
+        ("security@yourbank.example@x", "security@yourbank.example"),
+        ("security@yourbank.example@ ", "security@yourbank.example"),
+        (
+            "security@yourbank.example@\u{AD}",
+            "security@yourbank.example",
+        ),
+        (
+            "\"security@yourbank.example\"@attacker.example",
+            "security@yourbank.example",
+        ),
     ] {
         assert_eq!(self_claim(addr).as_deref(), Some(want), "{addr:?}");
     }
@@ -310,6 +321,9 @@ fn an_address_without_an_organisation_can_claim_one_itself() {
         "undisclosed-recipients:;",
         "x@attacker.example",
         "security@yourbank.example",
+        "john.smith@example.com",
+        "\"john.smith\"@example.com",
+        "\"a@example.com\"@example.com",
     ] {
         assert_eq!(self_claim(addr), None, "{addr:?}");
     }

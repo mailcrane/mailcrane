@@ -571,7 +571,7 @@ pub fn preview_rule(
                     d.from_addr.as_deref().unwrap_or_default(),
                 );
                 let from = if name.is_empty() {
-                    crate::messages::address_line(d.from_addr.as_deref().unwrap_or_default())
+                    crate::sender::shown_sender_addr(d.from_addr.as_deref().unwrap_or_default())
                 } else {
                     name
                 };
@@ -1647,6 +1647,37 @@ mod tests {
             assert_eq!(prefill.from_address.as_deref(), Some(addr));
         }
         assert_eq!(preview.sample[0].from, "x@attacker.example");
+    }
+
+    /// #2672: an address that claims a domain by itself is no sender in the
+    /// rule preview either; an ordinary one still shows.
+    #[test]
+    fn an_address_claiming_a_domain_by_itself_is_no_sender() {
+        let (_dir, path, _a, fa, _fb) = rule_db();
+        let addrs = [
+            "yourbank.example",
+            "security@yourbank.example@x",
+            "ana@example.org",
+        ];
+        let rows: Vec<Row<'_>> = (1..)
+            .zip(addrs)
+            .map(|(age_days, addr)| Row {
+                name: "",
+                addr,
+                to: "a@example.org",
+                subject: "Hi",
+                attach: true,
+                age_days,
+                list_id: None,
+            })
+            .collect();
+        store_rows(&path, fa, &rows, now());
+        let mut rule = input("");
+        rule.actions.clear();
+        rule.conditions = vec![RuleConditionInfo::HasAttachment];
+        let preview = preview_rule(path, rule, fa.0, 10).expect("preview");
+        let froms: Vec<&str> = preview.sample.iter().map(|r| r.from.as_str()).collect();
+        assert_eq!(froms, ["", "", "ana@example.org"]);
     }
 
     #[test]

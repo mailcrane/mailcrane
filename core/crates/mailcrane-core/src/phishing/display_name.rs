@@ -48,10 +48,20 @@ pub fn unbacked_claim(name: &str, email: &str) -> Option<String> {
 /// itself (#2672): `yourbank.example` or `security@yourbank.example@`, which
 /// a mail parser can return for `<yourbank.example>`. Shown as the sender,
 /// it would claim that organisation with nothing to check it against, so
-/// it must not show. `None` for an address with an organisation, or one
-/// that shows neither. [`unbacked_claim`] of the address against itself.
+/// it must not show. With an organisation, an address claims one only
+/// through a second `@` (#2672 self-review): `security@yourbank.example@x`
+/// shows the bank's address before its last `@`, which is checked as a
+/// name would be against the address. `None` for an address that shows no
+/// other organisation's (`john.smith@example.com`: a local part without an
+/// `@` is never read as a domain).
 pub fn self_claim(addr: &str) -> Option<String> {
-    unbacked_claim(addr, addr)
+    unbacked_claim(addr, addr).or_else(|| {
+        let (local, _) = addr.rsplit_once('@')?;
+        if !local.contains('@') {
+            return None;
+        }
+        display_name_warning(local, addr).map(|w| w.claimed)
+    })
 }
 
 /// The organisation of the domain after the last `@` of `email`, or `None`
