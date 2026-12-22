@@ -9,7 +9,6 @@ import app.mailcrane.core.NotificationsCore
 import app.mailcrane.core.ShownNotification
 import app.mailcrane.core.SyncFailure
 import app.mailcrane.settings.AppSettings
-import app.mailcrane.settings.contentHidden
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.FlowPreview

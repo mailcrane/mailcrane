@@ -37,7 +37,6 @@ import app.mailcrane.core.WidgetSnapshot
 import app.mailcrane.core.databasePath
 import app.mailcrane.core.widgetSnapshot
 import app.mailcrane.settings.AppSettings
-import app.mailcrane.settings.contentHidden
 import dagger.hilt.EntryPoint
 import dagger.hilt.InstallIn
 import dagger.hilt.android.EntryPointAccessors

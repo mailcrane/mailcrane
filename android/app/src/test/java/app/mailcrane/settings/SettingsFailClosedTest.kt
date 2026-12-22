@@ -40,7 +40,7 @@ class SettingsFailClosedTest {
             val hidden = mutableListOf<Boolean>()
             val read = mutableListOf<Boolean>()
             backgroundScope.launch { settings.contentHidden.collect { hidden += it } }
-            backgroundScope.launch { settings.settingsRead.collect { read += it } }
+            backgroundScope.launch { settings.appLockSettings.collect { read += it.read } }
             runCurrent()
             assertEquals(listOf(true), hidden)
             assertEquals(listOf(false), read)

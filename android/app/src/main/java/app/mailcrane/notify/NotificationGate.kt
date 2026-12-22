@@ -1,7 +1,6 @@
 package app.mailcrane.notify
 
 import app.mailcrane.settings.AppSettings
-import app.mailcrane.settings.contentHidden
 import kotlinx.coroutines.flow.first
 
 /**

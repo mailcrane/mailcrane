@@ -1,5 +1,6 @@
 package app.mailcrane.security
 
+import app.mailcrane.settings.AppLockSettings
 import app.mailcrane.settings.AppSettings
 import app.mailcrane.settings.FakeAppSettings
 import kotlinx.coroutines.Dispatchers
@@ -21,11 +22,18 @@ import org.junit.Test
 @OptIn(ExperimentalCoroutinesApi::class)
 class AppLockUnreadSettingsTest {
     private val fake = FakeAppSettings()
-    private val read = MutableStateFlow(false)
+
+    /** What one read of the settings file gives: the defaults, not read, to start with. */
+    private val fromFile =
+        MutableStateFlow(AppLockSettings(read = false, enabled = false, timeoutSeconds = 60, allowScreenshots = false))
     private val settings =
         object : AppSettings by fake {
-            override val settingsRead = read
+            override val appLockSettings = fromFile
         }
+
+    private fun readWithLock(on: Boolean) {
+        fromFile.value = fromFile.value.copy(read = true, enabled = on)
+    }
     private lateinit var lock: AppLock
 
     @Before
@@ -46,8 +54,7 @@ class AppLockUnreadSettingsTest {
             // No mail and no prompt nobody asked for while the read is tried again.
             assertEquals(LockUi.LOADING, lock.ui.value)
             // The read works: the lock is on in the file.
-            fake.setAppLockEnabled(true)
-            read.value = true
+            readWithLock(on = true)
             runCurrent()
             assertEquals(LockUi.LOCKED, lock.ui.value)
         }
@@ -61,8 +68,7 @@ class AppLockUnreadSettingsTest {
             // The defaults: the lock off, so the app opens rather than stay blank for good.
             assertEquals(LockUi.UNLOCKED, lock.ui.value)
             // The first real read says the lock is on: a cold start, so it locks, not a toggle.
-            fake.setAppLockEnabled(true)
-            read.value = true
+            readWithLock(on = true)
             runCurrent()
             assertEquals(LockUi.LOCKED, lock.ui.value)
         }
@@ -70,11 +76,11 @@ class AppLockUnreadSettingsTest {
     @Test
     fun turningTheLockOnInARunningAppStillDoesNotLock() =
         runTest {
-            read.value = true
+            readWithLock(on = false)
             backgroundScope.launch { lock.follow() }
             runCurrent()
             assertEquals(LockUi.UNLOCKED, lock.ui.value)
-            fake.setAppLockEnabled(true)
+            readWithLock(on = true)
             runCurrent()
             assertEquals(LockUi.UNLOCKED, lock.ui.value)
         }

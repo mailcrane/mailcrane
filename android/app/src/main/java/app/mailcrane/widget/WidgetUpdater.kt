@@ -5,7 +5,6 @@ import androidx.glance.appwidget.updateAll
 import app.mailcrane.core.CoreEvent
 import app.mailcrane.core.MailboxCore
 import app.mailcrane.settings.AppSettings
-import app.mailcrane.settings.contentHidden
 import dagger.hilt.android.qualifiers.ApplicationContext
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers

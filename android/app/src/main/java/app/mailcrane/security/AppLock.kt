@@ -13,7 +13,6 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.collectLatest
-import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.launch
 import javax.inject.Inject
 import javax.inject.Singleton
@@ -71,12 +70,7 @@ class AppLock
          * from the file is taken as a cold start: a lock that is on in the file locks then.
          */
         internal suspend fun follow() {
-            combine(
-                settings.settingsRead,
-                settings.appLockEnabled,
-                settings.appLockTimeoutSeconds,
-                settings.appLockAllowScreenshots,
-            ) { read, enabled, timeout, screenshots -> LockSettings(read, enabled, timeout, screenshots) }
+            settings.appLockSettings
                 .collectLatest { s ->
                     if (!s.read && !loaded) delay(UNREAD_GRACE_MS)
                     val coldStart = !loaded || (s.read && !readApplied)
@@ -87,13 +81,6 @@ class AppLock
                     publish()
                 }
         }
-
-        private data class LockSettings(
-            val read: Boolean,
-            val enabled: Boolean,
-            val timeoutSeconds: Int,
-            val allowScreenshots: Boolean,
-        )
 
         internal companion object {
             /** How long the screen stays blank while the settings file can't be read (#2716). */
