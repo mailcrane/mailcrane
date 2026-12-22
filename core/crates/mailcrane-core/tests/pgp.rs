@@ -563,3 +563,27 @@ fn debug_builds_refuse_real_addresses_in_generate_and_in_unsigned_user_ids() {
     ));
     assert!(pgp::list(&store).unwrap().is_empty());
 }
+
+/// #1666 self-review: the key limit counts every input of `import_all` together, so files each
+/// under it can't add up past it, and nothing is stored.
+#[test]
+fn import_all_limits_the_keys_of_all_inputs_together() {
+    let store = Store::open_in_memory().unwrap();
+    let kw = MemoryKeyWrap::new();
+    let half = fixture("alice.pub.gpg").repeat(mailcrane_pgp::MAX_KEYS / 2 + 1);
+    pgp::import(&store, &kw, &half, None, None, WrapPolicy::Plain, NOW).unwrap();
+    let store = Store::open_in_memory().unwrap();
+    assert!(matches!(
+        pgp::import_all(
+            &store,
+            &kw,
+            &[&half, &half],
+            None,
+            None,
+            WrapPolicy::Plain,
+            NOW
+        ),
+        Err(PgpError::Key(mailcrane_pgp::KeyError::TooManyKeys { .. }))
+    ));
+    assert!(pgp::list(&store).unwrap().is_empty(), "nothing stored");
+}

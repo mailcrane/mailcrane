@@ -6,6 +6,7 @@ import app.mailcrane.core.FixtureFile
 import app.mailcrane.core.databasePath
 import app.mailcrane.core.forgetDownloadedBodies
 import app.mailcrane.core.loadTestMail
+import app.mailcrane.core.loadTestPgpKeys
 import dagger.Binds
 import dagger.Module
 import dagger.hilt.InstallIn
@@ -20,6 +21,15 @@ import javax.inject.Inject
 
 /** Where the build copies `tests/fixtures` (`.eml` and `.html` only) in the debug assets. */
 private const val FIXTURES_ROOT = "fixtures"
+
+/** Where the build copies the test OpenPGP keys in the debug assets (#1666). */
+private const val TEST_KEYS_ROOT = "test-keys"
+
+/**
+ * The test keys "Load test OpenPGP keys" reads, and only these: the same list as the core's
+ * `TEST_PGP_KEYS` and the build's `copyTestKeyAssets`.
+ */
+private val TEST_PGP_KEYS = listOf("pgp/alice.sec.asc", "pgp/bob-rsa.pub.asc")
 
 /**
  * Debug builds only (#289): "Load test mail" hands every fixture in the debug assets to the core's
@@ -49,6 +59,16 @@ class FixtureDebugTools
         override suspend fun forgetBodies(): Int =
             withContext(Dispatchers.IO) {
                 forgetDownloadedBodies(databasePath(context), null).toInt()
+            }
+
+        override suspend fun loadPgpKeys(): Int =
+            withContext(Dispatchers.IO) {
+                // A missing asset throws here, so the row says it failed.
+                val files =
+                    TEST_PGP_KEYS.map { path ->
+                        FixtureFile(path, context.assets.open("$TEST_KEYS_ROOT/$path").use { it.readBytes() })
+                    }
+                loadTestPgpKeys(databasePath(context), files).size
             }
 
         private fun collect(

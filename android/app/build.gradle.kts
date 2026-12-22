@@ -565,9 +565,37 @@ val copyFixtureAssets by tasks.registering(CopyFixtures::class) {
     fixtures.set(rootProject.layout.projectDirectory.dir("../tests/fixtures"))
 }
 
+// Debug builds also carry the test OpenPGP keys, for "Load test OpenPGP keys" (#1666): only
+// the files named here, under `test-keys/` (not `fixtures/`, so "Load test mail" never sees
+// them). Alice's secret key and Bob's public key; never mallory's or the protected ones. The
+// core's `TEST_PGP_KEYS` names the same files. `cargo xtask apk` fails a release APK that has
+// anything under `assets/test-keys/`.
+abstract class CopyTestKeys : DefaultTask() {
+    @get:InputFiles
+    @get:PathSensitive(PathSensitivity.RELATIVE)
+    abstract val keys: ConfigurableFileCollection
+
+    @get:OutputDirectory
+    abstract val outputDir: DirectoryProperty
+
+    @TaskAction
+    fun copy() {
+        val target = outputDir.get().asFile.resolve("test-keys/pgp")
+        target.deleteRecursively()
+        // A missing key fails the build here, not at "Load test OpenPGP keys".
+        keys.files.forEach { it.copyTo(target.resolve(it.name), overwrite = true) }
+    }
+}
+
+val copyTestKeyAssets by tasks.registering(CopyTestKeys::class) {
+    val pgp = rootProject.layout.projectDirectory.dir("../tests/fixtures/pgp")
+    keys.from(pgp.file("alice.sec.asc"), pgp.file("bob-rsa.pub.asc"))
+}
+
 androidComponents {
     onVariants(selector().withBuildType("debug")) { variant ->
         variant.sources.assets?.addGeneratedSourceDirectory(copyFixtureAssets, CopyFixtures::outputDir)
+        variant.sources.assets?.addGeneratedSourceDirectory(copyTestKeyAssets, CopyTestKeys::outputDir)
     }
 }
 

@@ -193,11 +193,39 @@ pub fn import(
     policy: WrapPolicy,
     now: i64,
 ) -> Result<Vec<String>, PgpError> {
+    import_all(store, kw, &[input], passphrase, account, policy, now)
+}
+
+/// [`import`] for several inputs at once, each parsed on its own (an input may hold one armored
+/// block only). Every input is parsed, checked and wrapped before anything is written, and all of
+/// them are written in one transaction, so a bad input stores nothing from the others (#1666
+/// review). The key count and unlock-cost limits apply to all the inputs together, and no key is
+/// unlocked until every input has parsed. The passphrase is tried on every secret key.
+pub fn import_all(
+    store: &Store,
+    kw: &dyn KeyWrap,
+    inputs: &[&[u8]],
+    passphrase: Option<&[u8]>,
+    account: Option<AccountId>,
+    policy: WrapPolicy,
+    now: i64,
+) -> Result<Vec<String>, PgpError> {
     enum Ready {
         Public(Vec<u8>),
         Secret(SecretKeyMaterial),
     }
-    let keys = mailcrane_pgp::parse_keys(input)?;
+    // Every input parsed, and the limits checked over all of them together, before any key is
+    // unlocked: several files can't add up past what one may cost (#1666 self-review).
+    let mut keys = Vec::new();
+    for input in inputs {
+        keys.extend(mailcrane_pgp::parse_keys(input)?);
+        if keys.len() > mailcrane_pgp::MAX_KEYS {
+            return Err(KeyError::TooManyKeys {
+                max: mailcrane_pgp::MAX_KEYS,
+            }
+            .into());
+        }
+    }
     // Before any key derivation: a hostile file can't keep the phone busy for minutes.
     mailcrane_pgp::check_unlock_cost(&keys)?;
     let mut ready = Vec::new();

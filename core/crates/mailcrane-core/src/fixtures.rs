@@ -385,5 +385,53 @@ fn base64_lines(bytes: &[u8], out: &mut String) {
     }
 }
 
+/// The test OpenPGP keys "Load test OpenPGP keys" imports (#1666), as paths under
+/// `tests/fixtures`: alice's unprotected secret key and bob's public key. The decrypt and
+/// signature rows of `tests/fixtures/pgp/README.md` need just these. Left out on purpose:
+/// `mallory-claims-alice.pub.asc` (the impostor row must stay "unknown key"), and the protected
+/// or stripped secret keys.
+pub const TEST_PGP_KEYS: [&str; 2] = ["pgp/alice.sec.asc", "pgp/bob-rsa.pub.asc"];
+
+/// Why loading the test OpenPGP keys failed.
+#[derive(Debug, thiserror::Error)]
+pub enum TestKeysError {
+    /// A key file of [`TEST_PGP_KEYS`] wasn't handed over.
+    #[error("test key file missing: {0}")]
+    Missing(&'static str),
+    /// The import refused a key or failed to store it; nothing was stored.
+    #[error("could not import the test keys")]
+    Import(#[from] crate::pgp::PgpError),
+}
+
+/// Imports the test OpenPGP keys ([`TEST_PGP_KEYS`]) from `files`, debug builds only (#1666).
+/// Only those paths are read; any other file is ignored, so this can never import a user's key.
+/// They go through [`crate::pgp::import_all`] like a user's import (the example-domain check
+/// stays on, the secret key is wrapped by `kw` under `policy`), tied to no account. Every file
+/// must be there, and every file is parsed, checked and wrapped before anything is stored; then
+/// all of them are written in one transaction, so a bad file or a key wrap that refuses (a locked
+/// device) stores nothing (AGENTS.md §3). Running it again adds nothing (the import merges).
+/// Returns the fingerprints, in [`TEST_PGP_KEYS`]' order.
+pub fn import_test_pgp_keys(
+    store: &Store,
+    kw: &dyn crate::secret_at_rest::KeyWrap,
+    files: &[FixtureFile],
+    policy: crate::secret_at_rest::WrapPolicy,
+    now: i64,
+) -> Result<Vec<String>, TestKeysError> {
+    let mut found = Vec::with_capacity(TEST_PGP_KEYS.len());
+    for path in TEST_PGP_KEYS {
+        let file = files
+            .iter()
+            .find(|f| f.path == path)
+            .ok_or(TestKeysError::Missing(path))?;
+        found.push(file);
+    }
+    // One transaction for every file: a bad file leaves none of the others stored (#1666 review).
+    let inputs: Vec<&[u8]> = found.iter().map(|f| f.bytes.as_slice()).collect();
+    Ok(crate::pgp::import_all(
+        store, kw, &inputs, None, None, policy, now,
+    )?)
+}
+
 #[cfg(test)]
 mod tests;
