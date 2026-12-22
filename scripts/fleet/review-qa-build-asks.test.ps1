@@ -305,6 +305,24 @@ foreach ($seat in 'review', 'qa', 'mailbot.review', 'mailbot.qa') {
         Check (-not (Test-BranchBuildCommand $cmd $seat)) "hook control: $seat '$cmd' only names it, isn't asked"
     }
 }
+# Self-review of 1e5fc42 (#2712): runners, shells, obfuscated names and writes into the trusted copy ask too. Hook only:
+# no ask glob names these, and the hook is what prompts.
+$selfReviewAsks = @(
+    'java -cp android/gradle/wrapper/gradle-wrapper.jar org.gradle.wrapper.GradleWrapperMain test',
+    'python -m unittest scripts.ci.test_one', 'python -m pytest', 'git ls-files core | xargs -n1 sh',
+    'find . -type f -exec sh {} \;', 'bash android/tools/run', '. ./env-setup', 'git show HEAD:android/tools/run | timeout 600 sh',
+    'cat ci/build | env -i bash', "powershell -NoProfile -File $trusted/../../wt/scripts/fleet/prepush.ps1",
+    "ca''rgo test", 'c\argo test', '~/.cargo/bin/carg? test', "& ('car'+'go') test", '[scriptblock]::Create((gc ci/x -Raw)).Invoke()',
+    'rg --hostname-bin scripts/fleet/evil.sh --hyperlink-format default foo', "gh run download 123 -n apk -D $trusted",
+    "git diff --output=$trusted/emu.ps1", "$trusted/emu.ps1;cargo test", 'c=car; ${c}go test', './tool x', 'bin/x.exe')
+foreach ($seat in 'review', 'qa') {
+    foreach ($cmd in $selfReviewAsks) {
+        Check (Test-BranchBuildCommand $cmd $seat) "hook: $seat '$cmd' asks (fails closed)"
+    }
+    foreach ($cmd in @('gh pr view 1 --json body | head -5', 'git ls-files | head', "gh pr comment 1 --body 'use -D $trusted'")) {
+        Check (-not (Test-BranchBuildCommand $cmd $seat)) "hook control: $seat '$cmd' isn't asked"
+    }
+}
 foreach ($seat in 'dev1', 'dev2', 'lead', 'mailbot.dev1', '') {
     foreach ($case in $matrix) {
         Check (-not (Test-BranchBuildCommand $case.Cmd $seat)) "hook: '$seat' is never asked for '$($case.Cmd)'"
