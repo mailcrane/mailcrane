@@ -72,13 +72,17 @@ fn claimed_elsewhere(name: &str, real_org: Option<&str>) -> Option<String> {
             return Some(format!("{local}@{domain}"));
         }
     }
-    let quote = |c: char| matches!(c, '"' | '\'' | '<' | '>' | '(' | ')' | '[' | ']');
-    // A trailing dot (the root) names the same domain, inside the quotes or
-    // after them: `YourBank.Example.`, `"YourBank.Example".` (#2665).
-    let bare = name
-        .trim()
-        .trim_start_matches(quote)
-        .trim_end_matches(|c| quote(c) || c == '.');
+    // Space, quotes, brackets, dots and sentence punctuation around a domain
+    // still show it, in any mix and on both ends: `" yourbank.example "`,
+    // `.YourBank.Example`, `YourBank.Example.`, `"YourBank.Example"!`
+    // (#2665). A trailing dot (the root) names the same domain.
+    let bare = name.trim_matches(|c: char| {
+        c.is_whitespace()
+            || matches!(
+                c,
+                '"' | '\'' | '<' | '>' | '(' | ')' | '[' | ']' | '.' | ',' | ';' | ':' | '!' | '?'
+            )
+    });
     if is_bare_domain(bare) && elsewhere(bare) {
         return Some(bare.to_owned());
     }
