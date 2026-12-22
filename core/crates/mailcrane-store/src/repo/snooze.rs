@@ -499,6 +499,12 @@ fn from_row(r: &Row<'_>) -> Result<Snooze, StoreError> {
 /// prefixed with `$p` (`""` or `"m."`): the display name, unless it is blank
 /// or could claim an address or domain, then the address (`''` if none).
 ///
+/// Blank is what the SQL function [`SHOWS_NOTHING`] says (#2649): `NULL`,
+/// spaces, or a name of zero-width spaces, the Braille blank or a control,
+/// which shows nothing in the app but which SQL `TRIM` (spaces only) can't
+/// tell. The kept sender outlives the row, so the address is kept while it
+/// is known.
+///
 /// The store can't run the look-alike check (#1466,
 /// `mailcrane_core::phishing::display_name_warning`), and the kept sender
 /// outlives the row, so nothing could check it later. That check only fires
@@ -509,9 +515,9 @@ fn from_row(r: &Row<'_>) -> Result<Snooze, StoreError> {
 macro_rules! kept_sender_sql {
     ($p:literal) => {
         concat!(
-            "CASE WHEN NULLIF(TRIM(",
+            "CASE WHEN line_shows_nothing(",
             $p,
-            "from_name), '') IS NULL OR (instr(",
+            "from_name) OR (instr(",
             $p,
             "from_addr, '@') > 0 AND (instr(",
             $p,
@@ -528,6 +534,32 @@ macro_rules! kept_sender_sql {
             "from_name) END"
         )
     };
+}
+
+/// The SQL function [`kept_sender_sql`] calls (#2649).
+const SHOWS_NOTHING: &str = "line_shows_nothing";
+
+/// Registers `line_shows_nothing(text)` on `conn` (#2649): 1 when
+/// [`mailcrane_mime::line_shows_nothing`] says the text shows nothing on one
+/// line, as the app's sender rows decide it (`mailcrane-ffi`'s `sender.rs`),
+/// so the notice's kept sender and the rows agree; 0 otherwise. Anything
+/// that isn't text (`NULL`, a blob) shows nothing.
+pub(crate) fn register(conn: &rusqlite::Connection) -> rusqlite::Result<()> {
+    use rusqlite::functions::FunctionFlags;
+    use rusqlite::types::ValueRef;
+    conn.create_scalar_function(
+        SHOWS_NOTHING,
+        1,
+        FunctionFlags::SQLITE_UTF8 | FunctionFlags::SQLITE_DETERMINISTIC,
+        |ctx| {
+            Ok(match ctx.get_raw(0) {
+                ValueRef::Text(text) => {
+                    mailcrane_mime::line_shows_nothing(&String::from_utf8_lossy(text))
+                }
+                _ => true,
+            })
+        },
+    )
 }
 
 /// Subject and sender of message row ?1, for a snooze's snapshot (#1386):
