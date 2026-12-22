@@ -54,6 +54,20 @@ pub fn suggest(
     limit: usize,
     now: i64,
 ) -> Result<Vec<ContactSuggestion>, StoreError> {
+    suggest_where(store, account, prefix, limit, now, |_| true)
+}
+
+/// [`suggest`], keeping only the suggestions `keep` accepts. They are dropped
+/// before the list is cut to `limit`, so however many are dropped, the ones
+/// kept fill it (#2666 review: 50 dropped rows can't push a real contact out).
+pub fn suggest_where(
+    store: &Store,
+    account: Option<AccountId>,
+    prefix: &str,
+    limit: usize,
+    now: i64,
+    keep: impl Fn(&ContactSuggestion) -> bool,
+) -> Result<Vec<ContactSuggestion>, StoreError> {
     let query = fold(prefix.trim());
     if query.is_empty() || limit == 0 {
         return Ok(Vec::new());
@@ -89,6 +103,7 @@ pub fn suggest(
             email: c.email,
             name: c.name,
         })
+        .filter(|s| keep(s))
         .collect();
     out.sort_by(|a, b| {
         b.score
