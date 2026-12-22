@@ -10,7 +10,8 @@ use mailcrane_store::{AccountId, Store};
 pub struct ContactSuggestion {
     /// Lower-case address.
     pub email: String,
-    /// Display name; may be empty.
+    /// Display name; empty when there is none, it shows nothing, or it claims
+    /// another organisation's address than `email` (#2660).
     pub name: String,
     /// [`Self::email`] as the suggestion shows it: each control, bidi
     /// control or invisible character, such as a zero-width space, as a
@@ -49,9 +50,11 @@ pub fn suggest_contacts(
             // character is a visible U+FFFD, never dropped into a clean
             // look-alike of another address.
             shown_email: crate::messages::address_line(&s.email),
+            // "" for a name that shows nothing (#2625) or that claims another
+            // organisation's address than this one (#2660), so the address
+            // shows alone, as in the message list.
+            name: crate::sender::shown_sender_name(&s.name, &s.email),
             email: s.email,
-            // "" for a name that shows nothing, so the address shows (#2625).
-            name: crate::sender::name_line(&s.name),
         })
         .collect())
 }
@@ -70,5 +73,114 @@ mod tests {
             suggest_contacts(bad.to_string_lossy().into_owned(), None, "a".into(), 8),
             Err(ContactsFailure::Storage)
         );
+    }
+
+    /// A database whose one account has received a message from each
+    /// `(name, address)`.
+    fn received_from(senders: &[(&str, &str)]) -> (tempfile::TempDir, String) {
+        use mailcrane_store::{Flags, NewAccount, NewFolder, NewMessageHeader, Security};
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("m.db").to_string_lossy().into_owned();
+        let store = Store::open(&path).expect("store");
+        let account = store
+            .insert_account(&NewAccount {
+                display_name: "Alice".into(),
+                email: "alice@example.org".into(),
+                imap_host: "imap.example.org".into(),
+                imap_port: 993,
+                imap_security: Security::Tls,
+                smtp_host: "smtp.example.org".into(),
+                smtp_port: 587,
+                smtp_security: Security::Starttls,
+                username: "alice@example.org".into(),
+            })
+            .expect("account");
+        let folder = store
+            .upsert_folder(&NewFolder {
+                account_id: account,
+                remote_name: "INBOX".into(),
+                display_name: "Inbox".into(),
+                delimiter: Some("/".into()),
+                role: None,
+                uidvalidity: None,
+                uidnext: None,
+                highestmodseq: None,
+                is_subscribed: true,
+                selectable: true,
+                virtual_role: None,
+            })
+            .expect("folder");
+        for (uid, (name, addr)) in (1..).zip(senders) {
+            store
+                .upsert_message_header(&NewMessageHeader {
+                    folder_id: folder,
+                    uid,
+                    message_id_header: None,
+                    in_reply_to: None,
+                    references_json: "[]".into(),
+                    thread_id: None,
+                    subject: "Hello".into(),
+                    from_name: Some((*name).into()),
+                    from_addr: Some((*addr).into()),
+                    to_json: "[]".into(),
+                    cc_json: "[]".into(),
+                    date: now(),
+                    internal_date: now(),
+                    size: 10,
+                    flags: Flags::default(),
+                    keywords_json: "[]".into(),
+                    has_attachments: false,
+                    snippet: String::new(),
+                    attachment_names: None,
+                })
+                .expect("header");
+        }
+        (dir, path)
+    }
+
+    /// #2660: a sender-written name that claims another organisation's
+    /// address is no name, so the suggestion shows the real address alone,
+    /// as the message list does (#1466); ordinary names, and a name that is
+    /// the sender's own address, still show.
+    #[test]
+    fn a_name_claiming_another_address_is_no_name() {
+        for (name, addr, prefix, want) in [
+            ("security@yourbank.example", "x@attacker.example", "sec", ""),
+            ("SECURITY@YourBank.Example", "y@attacker.example", "sec", ""),
+            (
+                "security@b\u{fc}cher.example",
+                "z@attacker.example",
+                "sec",
+                "",
+            ),
+            (
+                "support at yourbank.example",
+                "w@attacker.example",
+                "sup",
+                "support at yourbank.example",
+            ),
+            ("Alice Example", "alice@example.com", "ali", "Alice Example"),
+            ("می\u{200c}خواهم", "m@example.com", "m@", "می\u{200c}خواهم"),
+            (
+                "\u{5e9}\u{5dc}\u{5d5}\u{5dd}",
+                "s@example.com",
+                "s@",
+                "\u{5e9}\u{5dc}\u{5d5}\u{5dd}",
+            ),
+            (
+                "own@example.net",
+                "own@example.net",
+                "own",
+                "own@example.net",
+            ),
+        ] {
+            let (_dir, path) = received_from(&[(name, addr)]);
+            let found = suggest_contacts(path, None, prefix.into(), 8).expect("suggest");
+            let [one] = found.as_slice() else {
+                panic!("one suggestion for {name:?}: {found:?}");
+            };
+            assert_eq!(one.email, addr, "{name:?}");
+            assert_eq!(one.name, want, "{name:?}");
+        }
     }
 }
