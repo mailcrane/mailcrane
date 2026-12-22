@@ -979,7 +979,18 @@ pub(crate) fn get_message_with(
         account_id: account.map_or(0, |a| a.0),
         receipt_request: None,
     };
+    // A look-alike name stays only beside the banner that names it. With no
+    // sender check (no body yet, or one that doesn't parse), or a check
+    // that found no look-alike in the body's own From, the name is dropped
+    // as in the rows (#2674).
+    let row_name = || {
+        crate::sender::shown_sender_name(
+            d.from_name.as_deref().unwrap_or_default(),
+            d.from_addr.as_deref().unwrap_or_default(),
+        )
+    };
     let Some(raw) = raw else {
+        detail.from.name = row_name();
         return Ok(detail);
     };
     // Opened once per view (#1514): the other reads of this message are served from memory.
@@ -1149,6 +1160,23 @@ pub(crate) fn get_message_with(
         .filter(|(_, keep)| *keep)
         .map(|(l, _)| l.info)
         .collect();
+    // The banner reads the body's own From, the name the stored header: they
+    // can differ (two From headers, or an ENVELOPE read another way), so the
+    // banner counts only when it names what the stored name claims.
+    let banner = detail
+        .sender_check
+        .as_ref()
+        .and_then(|c| c.display_name_warning.as_ref())
+        .is_some_and(|w| {
+            crate::sender::name_claims(
+                d.from_name.as_deref().unwrap_or_default(),
+                d.from_addr.as_deref().unwrap_or_default(),
+                &w.claimed,
+            )
+        });
+    if !banner {
+        detail.from.name = row_name();
+    }
     Ok(detail)
 }
 

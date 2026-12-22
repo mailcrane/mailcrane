@@ -336,8 +336,8 @@ fn the_reader_shows_a_hidden_character_in_the_address() {
 }
 
 /// #2665: with no usable address, the reader drops a name that claims one;
-/// an ordinary name stays, and a look-alike beside a real address stays for
-/// the banner, as before.
+/// an ordinary name stays. With no body there is no banner either, so a
+/// look-alike beside a real address goes too (#2674).
 #[test]
 fn the_reader_drops_a_claim_with_no_address() {
     let dir = tempfile::tempdir().expect("tempdir");
@@ -367,7 +367,79 @@ fn the_reader_drops_a_claim_with_no_address() {
                 .name
         })
         .collect();
-    assert_eq!(names, ["", "", "Alice Example", LOOK_ALIKE]);
+    assert_eq!(names, ["", "", "Alice Example", ""]);
+}
+
+/// #2674: a look-alike stays in the reader only beside its banner. With
+/// the header stored and no body there is no sender check, and a body whose
+/// own From claims nothing gives no banner: either way the name is dropped
+/// as in the rows.
+#[test]
+fn the_reader_drops_a_look_alike_without_its_banner() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let path = dir.path().join("m.db").to_string_lossy().into_owned();
+    let store = Store::open(&path).expect("store");
+    let folder = inbox(&store, account(&store));
+    let no_body = store
+        .upsert_message_header(&header(folder, 1, LOOK_ALIKE, REAL))
+        .expect("insert");
+    let honest = store
+        .upsert_message_header(&header(folder, 2, "Alice Example", REAL))
+        .expect("insert");
+    let with_body = store
+        .upsert_message_header(&header(folder, 3, LOOK_ALIKE, REAL))
+        .expect("insert");
+    let raw = format!("From: \"{LOOK_ALIKE}\" <{REAL}>\r\nSubject: Hi\r\n\r\nHi\r\n");
+    assert!(store
+        .store_body(with_body, raw.as_bytes(), 1)
+        .expect("body"));
+    // The stored header names the bank, but the body's own From doesn't: the
+    // check finds nothing, so no banner shows and the name goes.
+    let other_from = store
+        .upsert_message_header(&header(folder, 4, LOOK_ALIKE, REAL))
+        .expect("insert");
+    let plain = format!("From: Ceo <{REAL}>\r\nSubject: Hi\r\n\r\nHi\r\n");
+    assert!(store
+        .store_body(other_from, plain.as_bytes(), 1)
+        .expect("body"));
+    let two_froms = store
+        .upsert_message_header(&header(folder, 5, LOOK_ALIKE, REAL))
+        .expect("insert");
+    let raw = format!(
+        "From: \"{LOOK_ALIKE}\" <{REAL}>\r\nFrom: \"security@otherbank.example\" <{REAL}>\r\nSubject: Hi\r\n\r\nHi\r\n"
+    );
+    assert!(store
+        .store_body(two_froms, raw.as_bytes(), 1)
+        .expect("body"));
+    drop(store);
+    let read = |id: mailcrane_store::MessageId| {
+        crate::messages::get_message(path.clone(), id.0, false).expect("message")
+    };
+    let m = read(no_body);
+    assert!(m.sender_check.is_none());
+    assert_eq!((m.from.name.as_str(), m.from.email.as_str()), ("", REAL));
+    assert_eq!(read(honest).from.name, "Alice Example");
+    // With the banner, the name stays for it to name.
+    let m = read(with_body);
+    assert!(m.sender_check.is_some());
+    assert_eq!(m.from.name, LOOK_ALIKE);
+    // Two From headers: the parser reads the last, which claims another
+    // bank; the stored header names this one. The banner doesn't name the stored
+    // name's claim, so the name goes.
+    let m = read(two_froms);
+    assert_eq!(
+        m.sender_check
+            .and_then(|c| c.display_name_warning)
+            .map(|w| w.claimed)
+            .as_deref(),
+        Some("security@otherbank.example")
+    );
+    assert_eq!(m.from.name, "");
+    let m = read(other_from);
+    assert!(m
+        .sender_check
+        .is_some_and(|c| c.display_name_warning.is_none()));
+    assert_eq!(m.from.name, "");
 }
 
 #[test]
