@@ -1956,9 +1956,8 @@ async fn a_look_alike_sender_wakes_as_its_real_address() {
 
 /// #2625 review: a From name that shows nothing (a zero-width space, the
 /// Braille blank, a no-break space) comes back from snooze as its address,
-/// not as a blank sender; with no row left to read the address from, as
-/// `""`, so the notice names the subject alone (keeping the address at
-/// snooze time is #2649).
+/// not as a blank sender, also with no row left to read the address from:
+/// the snooze kept the address when it was saved (#2649).
 #[tokio::test]
 async fn a_sender_name_that_shows_nothing_wakes_as_its_address() {
     let message = |from: &str, subject: &str| {
@@ -2016,15 +2015,14 @@ async fn a_sender_name_that_shows_nothing_wakes_as_its_address() {
             .map(|w| (w.subject.as_str(), w.from.as_str()))
             .collect();
         senders.sort_unstable();
-        let addr = |a| if with_row { a } else { "" };
         assert_eq!(
             senders,
             [
-                ("Braille", addr("eve@example.net")),
-                ("Esc", addr("esc@example.net")),
+                ("Braille", "eve@example.net"),
+                ("Esc", "esc@example.net"),
                 ("Lunch", "Bob"),
-                ("Pad", addr("pad@example.net")),
-                ("Zwsp", addr("mallory@example.net")),
+                ("Pad", "pad@example.net"),
+                ("Zwsp", "mallory@example.net"),
             ],
             "row left: {with_row}"
         );
