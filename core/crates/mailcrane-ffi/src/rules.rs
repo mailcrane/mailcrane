@@ -415,6 +415,11 @@ fn sender_name(name: &str, addr: &str) -> String {
 /// and shows no other organisation's address or domain by itself
 /// ([`mailcrane_core::phishing::self_claim`], #2672 self-review), which the
 /// list would offer as `yourbank.example` beside the name `Your Bank`.
+/// "Create rule from this message" differs on purpose: it prefills a
+/// claim that has its own organisation (`security@yourbank.example@x`) as
+/// stored, beside the reader's warning, since only the exact address
+/// files only that sender; a suggestion is picked from a list of others
+/// with no warning beside it.
 fn address_offered(value: &str) -> bool {
     shows_as_compared(value) && mailcrane_core::phishing::self_claim(value).is_none()
 }
