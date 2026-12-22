@@ -4,6 +4,7 @@
 # dev-mail (as scripts/ci/maestro-mail.sh does), then run every android/maestro/release-smoke/*.yaml
 # flow on its own: each opens one screen that is on only in the nightly (today the OpenPGP and S/MIME
 # screens, mailcraneNightlyCryptoUi). A flow gets one retry, no more (the emulator is flaky by nature);
+# a crash of the app (crash buffer) fails the flow at once, with no retry, even if a retry would pass;
 # a flow that fails twice is named in an error line and fails the job, and then the nightly isn't
 # published. A second nightly-only flag adds its flows to that folder; nothing here changes.
 #
@@ -58,26 +59,53 @@ shopt -s nullglob
 flows=(android/maestro/release-smoke/*.yaml)
 [ "${#flows[@]}" -gt 0 ] || fail "no flows in android/maestro/release-smoke"
 
+# A crash of the app in the crash buffer: a Java exception or a native signal, in this app's process.
+crashed() {
+    local buf
+    buf="$(adb logcat -d -b crash 2>/dev/null || true)"
+    # Within one entry: "Process: app.mailcrane" for a Java crash, ">>> app.mailcrane <<<" for a native one.
+    grep -Eq "Process: ${app_id}[,[:space:]]|>>> ${app_id} <<<" <<< "$buf"
+}
+
 failed=()
 for flow in "${flows[@]}"; do
     name="$(basename "$flow" .yaml)"
     ok=""
+    crash=""
     for attempt in 1 2; do
         echo "---- $name, attempt $attempt"
         adb logcat -c || true
+        dir="$out/maestro-release-smoke-debug/$name-$attempt"
+        mkdir -p "$dir"
+        adb shell am force-stop "$app_id" || true
+        passed=""
         if maestro test "$flow" \
             -e "MAIL_USER=$MAIL_USER" -e "MAIL_PASSWORD=$MAIL_PASSWORD" \
-            --format junit --output "$out/maestro-release-smoke-$name.xml" \
-            --debug-output "$out/maestro-release-smoke-debug/$name-$attempt" --flatten-debug-output; then
+            --format junit --output "$out/maestro-release-smoke-$name-$attempt.xml" \
+            --debug-output "$dir" --flatten-debug-output; then
+            passed=1
+        fi
+        # The whole logcat, kept for the artifact, pass or fail.
+        adb logcat -d > "$dir/logcat.txt" 2>&1 || true
+        # A crash fails the flow at once, with no retry, even if the screen then opened or the next
+        # attempt would pass: a crash that depends on timing would ship all the same (#2645 review).
+        if crashed; then
+            echo "---- crash buffer ($name, attempt $attempt)"
+            adb logcat -d -b crash 2>&1 | tail -n 80 || true
+            crash=1
+            break
+        fi
+        if [ -n "$passed" ]; then
             ok=1
             [ "$attempt" = 1 ] || echo "::warning title=Release smoke needed a retry::$name opened only on its second attempt: look at maestro-release-smoke-debug/$name-1."
             break
         fi
-        # A crash of the app itself is worth naming: the shrunk build is what is under test.
-        adb logcat -d -b crash 2>/dev/null | grep -F "$app_id" | tail -n 20 || true
     done
-    if [ -z "$ok" ]; then
-        echo "::error title=Release smoke failed::$name: the screen did not open in the R8-shrunk nightly build (twice). A keep rule may be missing: see maestro-release-smoke-debug/$name-2 and the crash log above."
+    if [ -n "$crash" ]; then
+        echo "::error title=Release smoke crashed::$name: the app crashed in the R8-shrunk nightly build (see the crash buffer above and logcat.txt in maestro-release-smoke-debug/$name-$attempt). A keep rule may be missing."
+        failed+=("$name")
+    elif [ -z "$ok" ]; then
+        echo "::error title=Release smoke failed::$name: the screen did not open in the R8-shrunk nightly build (twice): see maestro-release-smoke-debug/$name-2."
         failed+=("$name")
     fi
 done

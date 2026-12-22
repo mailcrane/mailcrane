@@ -5,10 +5,16 @@ appId: app.mailcrane
 ---
 - runFlow: common/start-with-dev-mail.yaml
 - tapOn: "Open folders"
+# Last in the drawer, after the folders: scroll to it (not centred: a last row cannot be).
+- scrollUntilVisible:
+    element: "Settings"
+    direction: DOWN
+    timeout: 20000
 - tapOn: "Settings"
-- extendedWaitUntil:
-    visible: "Advanced"
-    timeout: 30000
+- scrollUntilVisible:
+    element: "Advanced"
+    direction: DOWN
+    timeout: 20000
 - tapOn: "Advanced"
 - scrollUntilVisible:
     element: "S/MIME certificates"
