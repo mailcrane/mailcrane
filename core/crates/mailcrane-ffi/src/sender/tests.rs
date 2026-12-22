@@ -952,7 +952,7 @@ fn the_readers_recipients_drop_a_look_alike_name() {
     );
     assert!(store.store_body(id, raw.as_bytes(), 1).expect("body"));
     drop(store);
-    let m = crate::messages::get_message(path, id.0, false).expect("message");
+    let m = crate::messages::get_message(path.clone(), id.0, false).expect("message");
     let pairs = |list: &[crate::messages::MessageAddress]| -> Vec<(String, String)> {
         list.iter()
             .map(|a| (a.name.clone(), a.email.clone()))
@@ -974,4 +974,21 @@ fn the_readers_recipients_drop_a_look_alike_name() {
             own("bob@example.org", "bob@example.org"),
         ]
     );
+    // Reply-all takes its recipients from the stored header, not from
+    // `MessageDetail`: each look-alike entry is still addressed to its real
+    // address (#2718 paths).
+    let all = crate::compose::prepare_reply(
+        path,
+        id.0,
+        crate::compose::ReplyKind::ReplyAll,
+        "Ana wrote:".into(),
+    )
+    .expect("reply-all");
+    let addressed = all.to.iter().chain(&all.cc).cloned().collect::<Vec<_>>();
+    for real in ["x@attacker.example", "y@attacker.example", "z@attacker.example"] {
+        assert!(
+            addressed.iter().any(|e| e.contains(&format!("<{real}>"))),
+            "{real} in {addressed:?}"
+        );
+    }
 }
