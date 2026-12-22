@@ -2060,6 +2060,37 @@ async fn a_huge_exists_stops_the_sequence_scan_at_the_window_cap() {
     assert_eq!(sent(&written).lines().count(), windows);
 }
 
+/// #2694 self-review: a count the session heard lowered after the caller
+/// read it (an `EXPUNGE` during the flag fetch) is the one the scan uses,
+/// so a window above the real count isn't asked and held unanswered.
+#[tokio::test]
+async fn the_scan_uses_the_count_the_session_heard_last() {
+    let (mut session, written) = scan_script(&["* SEARCH 7\r\n"]);
+    session.conn.known_exists = Some(4096);
+    let scan = session
+        .uid_search_newest_scan(8192, 1, 100, &[], usize::MAX)
+        .await
+        .expect("scanned");
+    assert!(!scan.unanswered);
+    assert_eq!(scan.uids, vec![7]);
+    assert_eq!(sent(&written).lines().count(), 1);
+}
+
+/// #2694 self-review: one stored UID at each end of the UID range doesn't
+/// buy a million windows: what the span adds is capped.
+#[tokio::test]
+async fn a_stored_span_adds_at_most_the_held_cap() {
+    let windows = usize::try_from(crate::MAX_UID_WINDOWS * 16).expect("fits");
+    let answers = vec!["* SEARCH 4294967295\r\n"; windows + 1];
+    let (mut session, written) = scan_script(&answers);
+    let scan = session
+        .uid_search_newest_scan_held(u32::MAX, 1, 100, &[], usize::MAX, usize::MAX)
+        .await
+        .expect("scanned");
+    assert!(scan.unanswered && !scan.capped);
+    assert_eq!(sent(&written).lines().count(), windows);
+}
+
 /// #2694 self-review: a keyed search passes the window cap, since its empty
 /// windows are answers and an old match is reached only by asking them all.
 #[tokio::test]

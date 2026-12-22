@@ -831,7 +831,17 @@ impl FolderSyncer<'_> {
         if info.exists_known {
             let scan = self
                 .session
-                .uid_search_newest_scan(info.exists, start, top, &[], usize::MAX)
+                // What it may pass grows with the UIDs it asks about, so a
+                // big import above the stored mail is read in full (#2694
+                // self-review).
+                .uid_search_newest_scan_held(
+                    info.exists,
+                    start,
+                    top,
+                    &[],
+                    usize::MAX,
+                    super::initial::uid_span(&[start, top]),
+                )
                 .await?;
             // A window with no answer: what it holds is unknown. The UIDs
             // found are above it, and storing them would move the next

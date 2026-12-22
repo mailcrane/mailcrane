@@ -41,6 +41,13 @@ const MAX_UID_ROUNDS: u32 = 4;
 /// (#2694 self-review).
 const MAX_SEQ_WINDOWS: u32 = MAX_UID_WINDOWS * MAX_UID_ROUNDS;
 
+/// The most windows a caller's stored span adds to [`MAX_SEQ_WINDOWS`]
+/// (#2694 self-review): the stored UIDs are the server's too, and one
+/// message stored at UID 1 and one at 4,294,967,295 would buy a million
+/// windows again. With it a scan sends at most 4,096 windows, about 16.7
+/// million messages, far past any real folder.
+const MAX_HELD_WINDOWS: u32 = MAX_SEQ_WINDOWS * 3;
+
 /// What a UID scan found, and where it stopped (#1506).
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct UidScan {
@@ -470,7 +477,7 @@ impl Session {
     /// to its end, and a hostile `EXISTS` costs no more than the stored UIDs
     /// already allow. The span, not the count: mail stored sparsely (old
     /// matches of a server search) still lies across every message between
-    /// (#2694 review).
+    /// (#2694 review). It adds at most [`MAX_HELD_WINDOWS`].
     pub async fn uid_search_newest_scan_held(
         &mut self,
         exists: u32,
@@ -482,7 +489,8 @@ impl Session {
     ) -> Result<UidScan, ImapError> {
         let held_windows =
             u32::try_from(span.div_ceil(usize::try_from(SEARCH_WINDOW).unwrap_or(usize::MAX)))
-                .unwrap_or(u32::MAX);
+                .unwrap_or(u32::MAX)
+                .min(MAX_HELD_WINDOWS);
         let max_windows = MAX_SEQ_WINDOWS.saturating_add(held_windows);
         let scan = self
             .uid_search_newest_once(exists, low, high, keys, want, max_windows)
@@ -546,7 +554,14 @@ impl Session {
             return self.uid_search_by_uid(low, high, keys, want).await;
         }
         let mut seen: HashSet<u32> = HashSet::new();
-        let mut exists = exists;
+        // A count the session heard lowered since the caller read it (an
+        // `EXPUNGE` during an earlier command, RFC 3501 §7.4.1) is the one
+        // the windows are judged by: a window above it is empty, not
+        // unanswered (#2694 self-review).
+        let mut exists = self
+            .conn
+            .known_exists
+            .map_or(exists, |known| known.min(exists));
         // The UIDs already taken off the count in this scan.
         let mut vanished = CountedRanges::default();
         let mut top = exists;
