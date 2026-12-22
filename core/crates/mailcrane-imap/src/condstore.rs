@@ -11,7 +11,7 @@ use crate::error::ImapError;
 use crate::fetch::{select_info, uid_set, SelectInfo};
 use crate::parser::Untagged;
 use crate::session::{expect_ok, has_cap, Session};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 /// The flags of one message, as reported by a `FETCH`.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -64,12 +64,17 @@ pub struct QresyncSelect {
 /// last copy's flags win, kept in the order each UID first appeared. The
 /// MODSEQ follows [`crate::fetch::next_modseq`] (RFC 7162 §3.1.4): a copy
 /// with FLAGS replaces flags and mod-sequence together, one with only MODSEQ
-/// updates just the mod-sequence.
+/// updates just the mod-sequence. A wanted UID that comes only in copies
+/// without FLAGS is skipped once (#2682): the server named it, so it is still
+/// there, but its flags are unknown and owed a re-read.
 fn collect_flags(untagged: Vec<Untagged>, wanted: impl Fn(u32) -> bool) -> FetchedFlags {
     let mut out = FetchedFlags::default();
     // Where each UID's update is in `out.updates`: a lookup, not a scan, since
     // a server may answer with 100,000 responses (#1285).
     let mut index: HashMap<u32, usize> = HashMap::new();
+    // Wanted UIDs seen without FLAGS, in first-seen order, each once.
+    let mut flagless: Vec<u32> = Vec::new();
+    let mut flagless_seen: HashSet<u32> = HashSet::new();
     for u in untagged {
         match u {
             Untagged::Fetch(data) => match (data.uid, data.flags) {
@@ -89,10 +94,13 @@ fn collect_flags(untagged: Vec<Untagged>, wanted: impl Fn(u32) -> bool) -> Fetch
                 }
                 // A copy with MODSEQ but no FLAGS only updates the mod-sequence
                 // of flags already kept (the rule of `next_modseq`, #1401). With
-                // none kept it adds nothing.
+                // none kept it adds no update, but the UID is noted: unless a
+                // copy with FLAGS follows, it is skipped below (#2682).
                 (Some(uid), None) if wanted(uid) => {
                     if let Some(kept) = index.get(&uid).and_then(|&i| out.updates.get_mut(i)) {
                         kept.modseq = crate::fetch::next_modseq(kept.modseq, false, data.modseq);
+                    } else if flagless_seen.insert(uid) {
+                        flagless.push(uid);
                     }
                 }
                 // Outside what we asked for: nothing to apply.
@@ -110,6 +118,15 @@ fn collect_flags(untagged: Vec<Untagged>, wanted: impl Fn(u32) -> bool) -> Fetch
             _ => {}
         }
     }
+    // #2682: a UID the server named but never sent FLAGS for still exists.
+    // Left out of both lists, `compare` would take it as expunged and delete
+    // it; as a skip it counts as present and its flags are owed a re-read.
+    out.skipped.extend(
+        flagless
+            .into_iter()
+            .filter(|uid| !index.contains_key(uid))
+            .map(Some),
+    );
     out
 }
 
@@ -344,10 +361,11 @@ mod tests {
         }
     }
 
-    /// #1401 item 4: a MODSEQ-only copy for a UID with no kept flags adds
-    /// nothing, and one for a UID we didn't ask for is ignored.
+    /// #1401 item 4, #2682: a MODSEQ-only copy for a UID with no kept flags
+    /// adds no update but is skipped, so the UID counts as present and is
+    /// owed a re-read; one for a UID we didn't ask for is ignored.
     #[test]
-    fn a_modseq_only_copy_with_no_kept_flags_adds_nothing() {
+    fn a_modseq_only_copy_with_no_kept_flags_is_skipped() {
         let modseq_only = |uid| {
             Untagged::Fetch(Box::new(FetchData {
                 uid: Some(uid),
@@ -357,7 +375,34 @@ mod tests {
         };
         let out = collect_flags(vec![modseq_only(5), modseq_only(6)], |uid| uid == 5);
         assert!(out.updates.is_empty());
-        assert!(out.skipped.is_empty());
+        assert_eq!(out.skipped, [Some(5)]);
+    }
+
+    /// #2682: a copy with a UID and neither FLAGS nor MODSEQ is skipped once,
+    /// however often it comes; a copy with FLAGS, before or after it, makes
+    /// the skip unneeded.
+    #[test]
+    fn a_flagless_copy_is_skipped_once_unless_flags_come() {
+        let bare = |uid| {
+            Untagged::Fetch(Box::new(FetchData {
+                uid: Some(uid),
+                ..FetchData::default()
+            }))
+        };
+        let out = collect_flags(
+            vec![
+                bare(4),
+                bare(4),
+                bare(5),
+                flags(5, "\\Seen"),
+                flags(6, "\\Seen"),
+                bare(6),
+            ],
+            |_| true,
+        );
+        assert_eq!(out.skipped, [Some(4)]);
+        let uids: Vec<u32> = out.updates.iter().map(|u| u.uid).collect();
+        assert_eq!(uids, [5, 6]);
     }
 
     /// #1285: 99,999 UIDs each sent twice give one update each, holding the
