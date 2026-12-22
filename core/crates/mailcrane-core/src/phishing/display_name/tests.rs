@@ -330,3 +330,23 @@ fn another_tenant_of_a_dynamic_dns_suffix_warns() {
         Some("ddnss.de")
     );
 }
+
+/// #2667: the invite card compares its organiser with the From by this, the
+/// same rule as the name check.
+#[test]
+fn an_address_organisation_ignores_case_subdomains_and_the_idn_form() {
+    let org = |e: &str| address_organisation(e);
+    assert_eq!(
+        org("bob@company.example").as_deref(),
+        Some("company.example")
+    );
+    assert_eq!(
+        org("calendar@Corp.Company.EXAMPLE"),
+        org("bob@company.example")
+    );
+    assert_eq!(org("a@пример.рф"), org("b@XN--E1AFMKFD.xn--p1ai"));
+    assert_ne!(org("mallory@example.com"), org("ceo@company.example"));
+    for none in ["", "no address", "a@", "a@."] {
+        assert_eq!(org(none), None, "{none:?}");
+    }
+}

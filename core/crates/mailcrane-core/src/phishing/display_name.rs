@@ -22,11 +22,7 @@ pub struct DisplayNameWarning {
 
 /// Rule C for one From address: `name` decoded, `email` the real address.
 pub fn display_name_warning(name: &str, email: &str) -> Option<DisplayNameWarning> {
-    let (_, real_domain) = email.rsplit_once('@')?;
-    let real_org = org_domain(&ascii_domain(real_domain));
-    if real_org.is_empty() {
-        return None;
-    }
+    let real_org = real_org(email)?;
     // The name as stored and, when a right-to-left override reverses part of
     // it, as it displays: `"\u{202E}moc.elpmaxe@oec"` shows as
     // `ceo@example.com` (#314). Bidi controls themselves are dropped by
@@ -38,6 +34,22 @@ pub fn display_name_warning(name: &str, email: &str) -> Option<DisplayNameWarnin
         claimed: claimed.chars().take(MAX_SHOWN_CHARS).collect(),
         actual: email.chars().take(MAX_SHOWN_CHARS).collect(),
     })
+}
+
+/// The organisation an address belongs to (#2667), by the rule
+/// [`display_name_warning`] compares with: the registrable domain of the
+/// part after the last `@`, in its ASCII (punycode) form and any case, so
+/// `bob@company.example` and `calendar@Corp.Company.Example` give the same.
+/// `None` without an `@`, or with nothing after it to compare.
+pub fn address_organisation(email: &str) -> Option<String> {
+    real_org(email)
+}
+
+/// The organisation of the domain after the last `@` of `email`, or `None`
+/// without one.
+fn real_org(email: &str) -> Option<String> {
+    let (_, real_domain) = email.rsplit_once('@')?;
+    Some(org_domain(&ascii_domain(real_domain))).filter(|o| !o.is_empty())
 }
 
 /// The address or bare domain from outside `real_org` that the normalised

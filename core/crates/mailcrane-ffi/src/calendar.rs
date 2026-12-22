@@ -155,6 +155,16 @@ pub struct InviteCard {
     pub my_answer: Option<InviteAnswer>,
     /// `my_answer` has been sent (rather than waiting in the outbox).
     pub answer_sent: bool,
+    /// The message's From isn't the organiser's organisation (#2667): the
+    /// card says "Sent by <this>, not by the organiser" under the organiser,
+    /// and keeps its buttons (the answer still goes to the organiser, RFC
+    /// 6047 §2.3). This is the From address, or "" when the message has
+    /// none to compare ("an unknown sender"). Also set when the invite has
+    /// no organiser address (none, or not a `mailto:`). `None` when both
+    /// belong to one organisation, and on an answer (REPLY or COUNTER),
+    /// which an attendee sends.
+    #[uniffi(default = None)]
+    pub organiser_mismatch: Option<String>,
 }
 
 impl From<core::InviteState> for InviteCard {
@@ -181,6 +191,7 @@ impl From<core::InviteState> for InviteCard {
             answer_sent: s
                 .my_answer
                 .is_some_and(|r| r.state == InviteReplyState::Sent),
+            organiser_mismatch: None,
         }
     }
 }
@@ -242,13 +253,45 @@ impl From<InviteError> for InviteFailure {
     }
 }
 
-/// The card for an invite parsed from a message of `account`.
+/// The card for an invite parsed from a message of `account` whose From
+/// address is `from`.
 pub(crate) fn card_for(
     store: &Store,
     account: mailcrane_store::AccountId,
     invite: mime::Invite,
+    from: Option<&str>,
 ) -> Result<Option<InviteCard>, mailcrane_store::StoreError> {
-    Ok(core::invite_state_for(store, account, invite)?.map(Into::into))
+    let mismatch = organiser_mismatch(&invite, from);
+    Ok(
+        core::invite_state_for(store, account, invite)?.map(|s| InviteCard {
+            organiser_mismatch: mismatch,
+            ..s.into()
+        }),
+    )
+}
+
+/// [`InviteCard::organiser_mismatch`]: anyone writes both the ORGANIZER and
+/// the From, but only the From is what the phishing checks show, so a card
+/// whose organiser is another organisation names the From too (#2667). The
+/// organisation rule is the From name check's
+/// ([`mailcrane_core::phishing::address_organisation`]).
+fn organiser_mismatch(invite: &mime::Invite, from: Option<&str>) -> Option<String> {
+    use mailcrane_core::phishing::address_organisation;
+    // RFC 5546 §1.4: an attendee sends a REPLY or a COUNTER, so its From is
+    // never the organiser's.
+    if matches!(invite.method, mime::Method::Reply | mime::Method::Counter) {
+        return None;
+    }
+    let Some((from, from_org)) = from.and_then(|f| address_organisation(f).map(|org| (f, org)))
+    else {
+        return Some(String::new());
+    };
+    let organiser_org = invite
+        .organizer
+        .as_ref()
+        .and_then(|o| address_organisation(&o.address));
+    (organiser_org.as_deref() != Some(from_org.as_str()))
+        .then(|| crate::messages::address_line(from))
 }
 
 /// Answers the invite in message `message_id`: queues the iMIP reply to

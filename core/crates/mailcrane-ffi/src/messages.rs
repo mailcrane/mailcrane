@@ -1078,7 +1078,9 @@ pub(crate) fn get_message_with(
             // without it.
             if let Some(invite) = parsed.invite {
                 if let Some(account) = account {
-                    detail.invite = crate::calendar::card_for(&store, account, invite)
+                    // The From the sender check reads (#2667).
+                    let from = parsed.from.first().map(|a| a.email.as_str());
+                    detail.invite = crate::calendar::card_for(&store, account, invite, from)
                         .ok()
                         .flatten();
                 }

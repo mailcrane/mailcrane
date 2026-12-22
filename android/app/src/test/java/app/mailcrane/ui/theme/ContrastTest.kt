@@ -117,6 +117,20 @@ class ContrastTest {
     }
 
     /**
+     * #2667: the invite card's warnings (the organiser line, "This event was cancelled") are `error` text on the
+     * card's own background, which must meet 4.5:1 (WCAG 2.2 SC 1.4.3).
+     */
+    @Test
+    fun theInviteCardsWarningTextMeetsTextContrast() {
+        val failures =
+            listOf("light" to MailcraneLightColors, "dark" to MailcraneDarkColors).mapNotNull { (scheme, s) ->
+                val ratio = contrast(s.error, inviteCardColor(s))
+                if (ratio < 4.5) "$scheme: error text on the invite card is %.2f:1".format(ratio) else null
+            }
+        assertTrue(failures.joinToString("\n"), failures.isEmpty())
+    }
+
+    /**
      * #395: an enabled off switch stands out more than a disabled one. Material draws a disabled off
      * thumb in onSurface at 38% alpha; with the old outline, the enabled one was the fainter of the two.
      */

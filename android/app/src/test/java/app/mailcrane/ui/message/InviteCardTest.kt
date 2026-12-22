@@ -54,6 +54,7 @@ class InviteCardTest {
         canReply: Boolean = true,
         myAnswer: InviteAnswer? = null,
         answerSent: Boolean = false,
+        organiserMismatch: String? = null,
     ) = InviteCard(
         method = method,
         title = "Team sync",
@@ -68,6 +69,7 @@ class InviteCardTest {
         canReply = canReply,
         myAnswer = myAnswer,
         answerSent = answerSent,
+        organiserMismatch = organiserMismatch,
     )
 
     private fun show(
@@ -96,6 +98,29 @@ class InviteCardTest {
         compose.onNodeWithTag(inviteButtonTag(InviteAnswer.TENTATIVE)).performClick()
         // The reply's subject goes to the organiser: no display isolates in it.
         assertEquals(listOf(InviteAnswer.TENTATIVE to "Maybe: Team sync"), sent)
+    }
+
+    @Test
+    fun anOrganiserFromAnotherOrganisationNamesTheSenderAndKeepsTheButtons() {
+        val sent = mutableListOf<Pair<InviteAnswer, String>>()
+        show(card(organiserMismatch = "mallory@example.com")) { a, text -> sent += a to text }
+        compose.onNodeWithTag(INVITE_ORGANISER_MISMATCH).assertExists()
+        compose.onNodeWithText("Sent by \u2066mallory@example.com\u2069, not by the organiser").assertExists()
+        compose.onNodeWithText("Ana Lima", substring = true).assertExists()
+        compose.onNodeWithTag(inviteButtonTag(InviteAnswer.ACCEPTED)).performClick()
+        assertEquals(listOf(InviteAnswer.ACCEPTED to "Accepted: Team sync"), sent)
+    }
+
+    @Test
+    fun aMismatchWithNoFromAddressNamesAnUnknownSender() {
+        show(card(organiserMismatch = ""))
+        compose.onNodeWithText("Sent by an unknown sender, not by the organiser").assertExists()
+    }
+
+    @Test
+    fun anOrganiserOfTheSendersOrganisationHasNoWarning() {
+        show(card())
+        assertFalse(shown(INVITE_ORGANISER_MISMATCH))
     }
 
     @Test

@@ -288,3 +288,168 @@ fn a_reply_that_cannot_be_built_is_not_blamed_on_the_organizer() {
     assert_eq!(build(SendError::NoRecipients), InviteFailure::NoOrganizer);
     assert_eq!(build(SendError::Storage), InviteFailure::Storage);
 }
+
+/// An invite to test@example.org with `from` as its From header (none when
+/// empty) and `organizer` as its ORGANIZER line.
+fn invite_from(method: &str, from: &str, organizer: &str) -> Vec<u8> {
+    let from = if from.is_empty() {
+        String::new()
+    } else {
+        format!("From: {from}\r\n")
+    };
+    format!(
+        "{from}To: test@example.org\r\nSubject: Invitation\r\nMIME-Version: 1.0\r\n\
+Content-Type: text/calendar; method={method}; charset=utf-8\r\n\r\n\
+BEGIN:VCALENDAR\r\nVERSION:2.0\r\nMETHOD:{method}\r\nBEGIN:VEVENT\r\n\
+UID:mismatch@example.com\r\nDTSTAMP:20261221T090000Z\r\n\
+DTSTART:20261230T140000Z\r\nSUMMARY:Budget review\r\n{organizer}\r\n\
+ATTENDEE;PARTSTAT=NEEDS-ACTION;RSVP=TRUE:mailto:test@example.org\r\n\
+END:VEVENT\r\nEND:VCALENDAR\r\n"
+    )
+    .into_bytes()
+}
+
+/// #2667, criterion 1: an organiser from another organisation than the From
+/// gets "Sent by <From>, not by the organiser"; the buttons stay, and the
+/// answer still goes to the organiser (criterion 4).
+#[test]
+fn an_organiser_from_another_organisation_than_the_from_is_named() {
+    let (_dir, path, folder) = setup("test@example.org");
+    let raw = invite_from(
+        "REQUEST",
+        "Mallory <mallory@example.com>",
+        "ORGANIZER;CN=\"CEO\":mailto:ceo@company.example",
+    );
+    let m = deliver(&path, folder, 1, &raw);
+    let c = card(&path, m);
+    assert_eq!(c.organiser_mismatch.as_deref(), Some("mallory@example.com"));
+    assert_eq!(
+        c.organizer,
+        Some(InvitePerson {
+            name: "CEO".into(),
+            email: "ceo@company.example".into(),
+        })
+    );
+    assert!(c.is_attendee);
+    assert!(c.can_reply);
+    reply_to_invite(
+        path.clone(),
+        m,
+        InviteAnswer::Accepted,
+        "Accepted".into(),
+        0,
+    )
+    .expect("reply");
+    let store = Store::open(&path).expect("store");
+    let account = store.list_accounts().expect("accounts")[0].id;
+    let outbox = store.list_outbox(account).expect("outbox");
+    assert_eq!(outbox.len(), 1);
+    assert_eq!(
+        outbox[0].envelope_to,
+        vec!["ceo@company.example".to_owned()]
+    );
+}
+
+/// #2667, criteria 2 and 3: one organisation, whatever the host, case or
+/// IDN form, gives no warning.
+#[test]
+fn an_organiser_of_the_froms_organisation_is_not_flagged() {
+    let (_dir, path, folder) = setup("test@example.org");
+    for (uid, from, organizer) in [
+        (1, "alice@company.example", "bob@company.example"),
+        (2, "calendar@corp.company.example", "bob@company.example"),
+        (3, "Alice <alice@Company.EXAMPLE>", "bob@company.example"),
+        (4, "a@пример.рф", "b@xn--e1afmkfd.xn--p1ai"),
+    ] {
+        let raw = invite_from("REQUEST", from, &format!("ORGANIZER:mailto:{organizer}"));
+        let m = deliver(&path, folder, uid, &raw);
+        assert_eq!(
+            card(&path, m).organiser_mismatch,
+            None,
+            "{from} / {organizer}"
+        );
+    }
+}
+
+/// #2667, tricky inputs: with no From address, or no organiser address to
+/// compare, the card warns; with no From it says "an unknown sender" (""
+/// here). An answer comes from an attendee, so it is never compared.
+#[test]
+fn an_organiser_that_cannot_be_compared_is_flagged() {
+    let (_dir, path, folder) = setup("test@example.org");
+    let mallory = "mallory@example.com";
+    for (uid, method, from, organizer, want) in [
+        (
+            1,
+            "REQUEST",
+            "",
+            "ORGANIZER:mailto:bob@company.example",
+            Some(""),
+        ),
+        (
+            2,
+            "REQUEST",
+            "undisclosed",
+            "ORGANIZER:mailto:bob@company.example",
+            Some(""),
+        ),
+        (
+            3,
+            "REQUEST",
+            mallory,
+            "ORGANIZER:http://company.example/bob",
+            Some(mallory),
+        ),
+        (4, "REQUEST", mallory, "X-NO-ORGANIZER:x", Some(mallory)),
+        (
+            5,
+            "CANCEL",
+            mallory,
+            "ORGANIZER:mailto:ceo@company.example",
+            Some(mallory),
+        ),
+        (
+            6,
+            "PUBLISH",
+            mallory,
+            "ORGANIZER:mailto:ceo@company.example",
+            Some(mallory),
+        ),
+        (
+            7,
+            "REPLY",
+            mallory,
+            "ORGANIZER:mailto:test@example.org",
+            None,
+        ),
+        (
+            8,
+            "COUNTER",
+            mallory,
+            "ORGANIZER:mailto:test@example.org",
+            None,
+        ),
+    ] {
+        let m = deliver(&path, folder, uid, &invite_from(method, from, organizer));
+        assert_eq!(
+            card(&path, m).organiser_mismatch.as_deref(),
+            want,
+            "{method} from {from:?}, {organizer}"
+        );
+    }
+}
+
+/// The QA fixture (#2667): Mallory's invite in the CEO's name.
+#[test]
+fn the_organiser_mismatch_fixture() {
+    let (_dir, path, folder) = setup("test@example.org");
+    let m = deliver(
+        &path,
+        folder,
+        1,
+        &fixture("mime", "invite-organiser-mismatch.eml"),
+    );
+    let c = card(&path, m);
+    assert_eq!(c.organiser_mismatch.as_deref(), Some("mallory@example.com"));
+    assert!(c.can_reply);
+}
