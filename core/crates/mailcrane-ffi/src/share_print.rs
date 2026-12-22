@@ -127,7 +127,8 @@ pub struct PrintLabels {
 /// Content-Security-Policy and `cid:` rewrite, and remote images only when
 /// `allow_remote` or the sender is trusted), with its folded quote unfolded
 /// and a header block at the top: Subject, From, To, Cc and Date, labelled
-/// and dated by `labels`, escaped. A plain-text message is its escaped text
+/// and dated by `labels`, escaped. From shows the address alone when the
+/// reader's banner would flag the name (#2676). A plain-text message is its escaped text
 /// in a `<pre>`. `None` when the body isn't downloaded, or the message is
 /// gone. It opens the message as the reader does, with the same store
 /// writes. Unwrapping a secret key may block, so call this off the main thread.
@@ -211,7 +212,9 @@ fn with_header(doc: &str, header: &str, quoted: Option<&str>) -> String {
 /// The addresses are the stored ones, hidden characters marked (#2672
 /// self-review): the reader may show only an address's real domain, or
 /// none, where it claims another organisation by itself, but a printout is
-/// a record of what the message says.
+/// a record of what the message says. The From name is the rows' (#2676):
+/// one that claims another organisation is left out, as the printout has
+/// no banner to warn about it.
 fn print_header(d: &MessageDetail, stored: &StoredAddresses, labels: &PrintLabels) -> String {
     let mut rows = String::new();
     let mut row = |label: &str, value: &str| {
@@ -227,7 +230,7 @@ fn print_header(d: &MessageDetail, stored: &StoredAddresses, labels: &PrintLabel
     };
     row(&labels.subject, &d.subject);
     let from = MessageAddress {
-        name: d.from.name.clone(),
+        name: stored.from_name.clone(),
         email: stored.from.clone(),
     };
     row(&labels.from, &address_text(&from));
