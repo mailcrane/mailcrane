@@ -34,6 +34,7 @@ class AppLockUnreadSettingsTest {
     private fun readWithLock(on: Boolean) {
         fromFile.value = fromFile.value.copy(read = true, enabled = on)
     }
+
     private lateinit var lock: AppLock
 
     @Before
