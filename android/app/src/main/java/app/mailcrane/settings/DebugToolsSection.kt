@@ -68,6 +68,19 @@ sealed interface TestMailState {
     data object Failed : TestMailState
 }
 
+/** Where "Load test OpenPGP keys" stands (#1666). */
+sealed interface TestKeysState {
+    data object Idle : TestKeysState
+
+    data object Loading : TestKeysState
+
+    data class Loaded(
+        val count: Int,
+    ) : TestKeysState
+
+    data object Failed : TestKeysState
+}
+
 @HiltViewModel
 class DebugToolsViewModel
     @Inject
@@ -82,6 +95,9 @@ class DebugToolsViewModel
 
         private val _forget = MutableStateFlow<ForgetBodiesState>(ForgetBodiesState.Idle)
         val forget: StateFlow<ForgetBodiesState> = _forget.asStateFlow()
+
+        private val _keys = MutableStateFlow<TestKeysState>(TestKeysState.Idle)
+        val keys: StateFlow<TestKeysState> = _keys.asStateFlow()
 
         /** Whether compose holds back draft, reply and forward loads (#453), as the tools say now (#1144 review). */
         val holdComposeLoads: StateFlow<Boolean> =
@@ -114,6 +130,22 @@ class DebugToolsViewModel
                         throw e
                     } catch (_: Exception) {
                         ForgetBodiesState.Failed
+                    }
+            }
+        }
+
+        /** "Load test OpenPGP keys" tapped (#1666). */
+        fun loadPgpKeys() {
+            if (!tools.available || _keys.value == TestKeysState.Loading) return
+            _keys.value = TestKeysState.Loading
+            viewModelScope.launch {
+                _keys.value =
+                    try {
+                        TestKeysState.Loaded(tools.loadPgpKeys())
+                    } catch (e: CancellationException) {
+                        throw e
+                    } catch (_: Exception) {
+                        TestKeysState.Failed
                     }
             }
         }
@@ -176,8 +208,8 @@ fun WelcomeTestMailButton(
 }
 
 /**
- * "Debug tools" (#289), shown only in debug builds: "Load test mail", "Forget downloaded bodies" (#1054) and "Hold
- * compose loads" (#453).
+ * "Debug tools" (#289), shown only in debug builds: "Load test mail", "Load test OpenPGP keys" (#1666), "Forget
+ * downloaded bodies" (#1054) and "Hold compose loads" (#453).
  */
 @Composable
 fun DebugToolsSection(
@@ -213,9 +245,41 @@ fun DebugToolsSection(
                     viewModel.loadFixtures(onAccountsChanged)
                 },
         )
+        TestKeysItem(viewModel)
         ForgetBodiesItem(viewModel)
         HoldComposeLoadsItem(viewModel)
     }
+}
+
+/** "Load test OpenPGP keys" (#1666): QA reaches the OpenPGP screens with the test mail. */
+@Composable
+private fun TestKeysItem(viewModel: DebugToolsViewModel) {
+    val keys by viewModel.keys.collectAsStateWithLifecycle()
+    ListItem(
+        headlineContent = { Text(stringResource(R.string.settings_load_test_pgp_keys)) },
+        supportingContent = {
+            val current = keys
+            Text(
+                when (current) {
+                    TestKeysState.Idle -> stringResource(R.string.settings_load_test_pgp_keys_summary)
+                    TestKeysState.Loading -> stringResource(R.string.settings_load_test_pgp_keys_loading)
+                    is TestKeysState.Loaded ->
+                        pluralStringResource(R.plurals.settings_load_test_pgp_keys_done, current.count, current.count)
+                    TestKeysState.Failed -> stringResource(R.string.settings_load_test_pgp_keys_failed)
+                },
+                color =
+                    if (current == TestKeysState.Failed) {
+                        MaterialTheme.colorScheme.error
+                    } else {
+                        MaterialTheme.colorScheme.onSurfaceVariant
+                    },
+            )
+        },
+        modifier =
+            Modifier
+                .clickable(enabled = keys != TestKeysState.Loading) { viewModel.loadPgpKeys() }
+                .testTag("settings-load-test-pgp-keys"),
+    )
 }
 
 /**

@@ -28,6 +28,14 @@ interface DebugTools {
     suspend fun forgetBodies(): Int = 0
 
     /**
+     * "Load test OpenPGP keys" (#1666), for QA: imports the test keys from `tests/fixtures/pgp`
+     * (Alice's secret key, Bob's public key), so the test mail's encrypted and signed messages open.
+     * The keys belong to no account; loading again adds nothing. Returns how many keys were loaded;
+     * throws on failure. Does nothing where there are no debug tools.
+     */
+    suspend fun loadPgpKeys(): Int = 0
+
+    /**
      * How long compose holds back loading a saved draft, a reply's quote or a forward (#453), so QA can see and
      * screenshot the locked form and hear its TalkBack announcement, which a local load is otherwise too fast to
      * show. 0 where there are no debug tools: release builds never wait.

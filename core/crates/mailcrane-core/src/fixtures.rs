@@ -385,5 +385,57 @@ fn base64_lines(bytes: &[u8], out: &mut String) {
     }
 }
 
+/// The test OpenPGP keys "Load test OpenPGP keys" imports (#1666), as paths under
+/// `tests/fixtures`: alice's unprotected secret key and bob's public key. The decrypt and
+/// signature rows of `tests/fixtures/pgp/README.md` need just these. Left out on purpose:
+/// `mallory-claims-alice.pub.asc` (the impostor row must stay "unknown key"), and the protected
+/// or stripped secret keys.
+pub const TEST_PGP_KEYS: [&str; 2] = ["pgp/alice.sec.asc", "pgp/bob-rsa.pub.asc"];
+
+/// Why loading the test OpenPGP keys failed.
+#[derive(Debug, thiserror::Error)]
+pub enum TestKeysError {
+    /// A key file of [`TEST_PGP_KEYS`] wasn't handed over.
+    #[error("test key file missing: {0}")]
+    Missing(&'static str),
+    /// The import refused a key or failed to store it; nothing was stored.
+    #[error("could not import the test keys")]
+    Import(#[from] crate::pgp::PgpError),
+}
+
+/// Imports the test OpenPGP keys ([`TEST_PGP_KEYS`]) from `files`, debug builds only (#1666).
+/// Only those paths are read; any other file is ignored, so this can never import a user's key.
+/// Each goes through [`crate::pgp::import`] like a user's import (the example-domain check stays
+/// on, the secret key is wrapped by `kw` under `policy`), tied to no account. Every file must be
+/// there before anything is stored. One import per file, in [`TEST_PGP_KEYS`]' order: alice's
+/// secret key first, so a key wrap that refuses (a locked device) stores nothing; bob's public
+/// key can then only fail on storage. Running it again adds nothing (the import merges).
+/// Returns the fingerprints.
+pub fn import_test_pgp_keys(
+    store: &Store,
+    kw: &dyn crate::secret_at_rest::KeyWrap,
+    files: &[FixtureFile],
+    policy: crate::secret_at_rest::WrapPolicy,
+    now: i64,
+) -> Result<Vec<String>, TestKeysError> {
+    let mut found = Vec::with_capacity(TEST_PGP_KEYS.len());
+    for path in TEST_PGP_KEYS {
+        let file = files
+            .iter()
+            .find(|f| f.path == path)
+            .ok_or(TestKeysError::Missing(path))?;
+        found.push(file);
+    }
+    let mut fingerprints = Vec::new();
+    for file in found {
+        for fingerprint in crate::pgp::import(store, kw, &file.bytes, None, None, policy, now)? {
+            if !fingerprints.contains(&fingerprint) {
+                fingerprints.push(fingerprint);
+            }
+        }
+    }
+    Ok(fingerprints)
+}
+
 #[cfg(test)]
 mod tests;

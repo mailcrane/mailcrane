@@ -1075,7 +1075,10 @@ fn check_release_guard(
         ));
     }
     for (path, text) in release_sources {
-        if text.contains("loadTestMail") || text.contains("FixtureFile") {
+        if text.contains("loadTestMail")
+            || text.contains("loadTestPgpKeys")
+            || text.contains("FixtureFile")
+        {
             return Err(format!(
                 "{path} uses the fixture loader; only the debug source set may"
             ));
@@ -1301,16 +1304,42 @@ fn check_apk_core(path: &Path, debug: bool) -> Result<(), Error> {
         .map_err(|e| format!("{}: {e}", path.display()))?;
     let has_loader = apk::contains(core, apk::DEBUG_ONLY_SYMBOL);
     match (debug, has_loader) {
-        (true, false) => Err(format!(
-            "{} packages a release core (no fixture loader): it would crash at launch",
-            path.display()
-        )),
-        (false, true) => Err(format!(
-            "{} packages a debug core with the fixture loader (#289)",
-            path.display()
-        )),
-        _ => Ok(()),
+        (true, false) => {
+            return Err(format!(
+                "{} packages a release core (no fixture loader): it would crash at launch",
+                path.display()
+            ))
+        }
+        (false, true) => {
+            return Err(format!(
+                "{} packages a debug core with the fixture loader (#289)",
+                path.display()
+            ))
+        }
+        _ => {}
     }
+    if !debug {
+        check_release_apk(&bytes, core).map_err(|e| format!("{}: {e}", path.display()))?;
+    }
+    Ok(())
+}
+
+/// A release APK's core exports none of the debug-only loaders, and the APK
+/// carries none of the test OpenPGP keys (#1666).
+fn check_release_apk(apk_bytes: &[u8], core: &[u8]) -> Result<(), String> {
+    for symbol in apk::DEBUG_ONLY_SYMBOLS {
+        if apk::contains(core, symbol) {
+            return Err(format!(
+                "the core exports the debug-only `{}`",
+                String::from_utf8_lossy(symbol)
+            ));
+        }
+    }
+    let keys = apk::names_under(apk_bytes, apk::TEST_KEYS_PREFIX)?;
+    if !keys.is_empty() {
+        return Err(format!("carries the test keys {keys:?} (#1666)"));
+    }
+    Ok(())
 }
 
 /// Cargo's output directory. Steps run Cargo from `core/`, so a relative
@@ -1839,6 +1868,30 @@ mod tests {
         // Main or release Kotlin calling the FFI function.
         let src = m("MainScreen.kt", "loadTestMail(path, listOf<FixtureFile>())");
         assert!(check_release_guard(&[ffi_manifest()], &g, &src).is_err());
+        let src = m("Settings.kt", "loadTestPgpKeys(path, keys)");
+        assert!(check_release_guard(&[ffi_manifest()], &g, &src).is_err());
+    }
+
+    #[test]
+    fn a_release_apk_has_no_test_key_loader_and_no_test_keys() {
+        let core = b"\0uniffi_mailcrane_ffi_fn_func_load_test_pgp_keys\0";
+        assert!(check_release_apk(&[], core).is_err_and(|e| e.contains("load_test_pgp_keys")));
+        // An APK of one compressed entry, the way the test keys would land.
+        let name = b"assets/test-keys/pgp/alice.sec.asc";
+        let mut zip = Vec::new();
+        let mut central = vec![0x50, 0x4b, 0x01, 0x02, 20, 0, 20, 0, 0, 0, 8, 0];
+        central.extend_from_slice(&[0; 8]);
+        central.extend_from_slice(&[0; 8]);
+        central.extend_from_slice(&(name.len() as u16).to_le_bytes());
+        central.extend_from_slice(&[0; 12]);
+        central.extend_from_slice(&[0; 4]);
+        central.extend_from_slice(name);
+        zip.extend_from_slice(&central);
+        zip.extend_from_slice(&[0x50, 0x4b, 0x05, 0x06, 0, 0, 0, 0, 1, 0, 1, 0]);
+        zip.extend_from_slice(&(central.len() as u32).to_le_bytes());
+        zip.extend_from_slice(&0u32.to_le_bytes());
+        zip.extend_from_slice(&[0, 0]);
+        assert!(check_release_apk(&zip, b"release core").is_err_and(|e| e.contains("test keys")));
     }
 
     #[test]

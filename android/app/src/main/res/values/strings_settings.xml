@@ -19,6 +19,15 @@
         <item quantity="one">Forgot %d downloaded message body.</item>
         <item quantity="other">Forgot %d downloaded message bodies.</item>
     </plurals>
+    <!-- #1666: debug builds only. Loads the test OpenPGP keys from tests/fixtures/pgp, so the test mail's encrypted and signed messages open. -->
+    <string name="settings_load_test_pgp_keys">Load test OpenPGP keys</string>
+    <string name="settings_load_test_pgp_keys_summary">Adds the test keys from tests/fixtures/pgp (Alice\'s secret key, Bob\'s public key), so the test mail\'s encrypted and signed messages open. They belong to no account. Loading again adds nothing. For testing.</string>
+    <string name="settings_load_test_pgp_keys_loading">Loading test OpenPGP keys…</string>
+    <string name="settings_load_test_pgp_keys_failed">Couldn\'t load the test OpenPGP keys.</string>
+    <plurals name="settings_load_test_pgp_keys_done">
+        <item quantity="one">Loaded %d test OpenPGP key.</item>
+        <item quantity="other">Loaded %d test OpenPGP keys.</item>
+    </plurals>
     <!-- #1369: asked before a rule runs on the inbox. The body counts messages the rule matches, not changes. -->
     <string name="rules_run_confirm_title">Run this rule now?</string>
     <plurals name="rules_run_confirm_body">
