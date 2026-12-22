@@ -1379,6 +1379,80 @@ mod tests {
         assert_eq!(from, ["braille@example.net", "mark@example.net", "Bob"]);
     }
 
+    /// #2631: a name shown in the rule editor (a From suggestion's detail,
+    /// a prefilled name, a preview row) and a suggested Subject keep the
+    /// joiners a word or emoji needs, as sender names do (#2616); a joiner
+    /// between ASCII letters, a joiner left at the end and a bidi override
+    /// still go.
+    #[test]
+    fn shown_names_keep_the_joiners_a_word_needs() {
+        let (_dir, path, a, fa, _fb) = rule_db();
+        let now = now();
+        let coder = "\u{1F469}\u{200D}\u{1F4BB} Ann";
+        let persian = "\u{645}\u{6CC}\u{200C}\u{62E}\u{648}\u{627}\u{647}\u{645}";
+        let row = |name, addr, subject, age_days| Row {
+            name,
+            addr,
+            to: "a@example.org",
+            subject,
+            attach: true,
+            age_days,
+            list_id: None,
+        };
+        let rows = [
+            row(coder, "ann@example.org", "Launch \u{1F680}\u{200D}", 1),
+            row(persian, "per@example.org", "Hi", 2),
+            row("Rec\u{200C}eipts", "rec@example.org", "Hi", 3),
+            row("\u{202E}Eve", "eve@example.org", "Hi", 4),
+            row("Ann\u{200D}", "end@example.org", "Hi", 5),
+        ];
+        let ids = store_rows(&path, fa, &rows, now);
+        let detail = |prefix: &str, addr: &str| {
+            suggest_rule_values(path.clone(), Some(a.0), RuleField::From, prefix.into(), 10)
+                .expect("from")
+                .into_iter()
+                .find(|s| s.value == addr)
+                .unwrap_or_else(|| panic!("no suggestion for {addr}"))
+                .detail
+        };
+        assert_eq!(detail("ann", "ann@example.org"), coder);
+        assert_eq!(detail("per", "per@example.org"), persian);
+        assert_eq!(detail("rec", "rec@example.org"), "Receipts");
+        assert_eq!(detail("eve", "eve@example.org"), "Eve");
+        assert_eq!(
+            detail("end", "end@example.org"),
+            "Ann",
+            "a joiner joining nothing"
+        );
+        let prefill = |i: usize| {
+            rule_prefill_for_message(path.clone(), ids[i])
+                .expect("prefill")
+                .expect("found")
+                .from_name
+        };
+        assert_eq!(prefill(0), coder);
+        assert_eq!(prefill(1), persian);
+        assert_eq!(prefill(2), "Receipts");
+        let subjects = suggest_rule_values(
+            path.clone(),
+            Some(a.0),
+            RuleField::Subject,
+            "Lau".into(),
+            10,
+        )
+        .expect("subject");
+        assert_eq!(
+            subjects[0].shown, "Launch \u{1F680}",
+            "a trailing joiner goes"
+        );
+        let mut rule = input("");
+        rule.actions.clear();
+        rule.conditions = vec![RuleConditionInfo::HasAttachment];
+        let got = preview_rule(path, rule, fa.0, 10).expect("preview");
+        let from: Vec<&str> = got.sample.iter().map(|r| r.from.as_str()).collect();
+        assert_eq!(from, [coder, persian, "Receipts", "Eve", "Ann"]);
+    }
+
     #[test]
     fn hidden_text_is_cleaned_for_showing() {
         let (_dir, path, a, fa, _fb) = rule_db();
