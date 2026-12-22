@@ -1684,7 +1684,7 @@ mod tests {
     fn a_kept_snooze_sender_that_reads_as_a_domain_is_forgotten() -> R {
         // #2690: a snooze or a notice saved before #2685 (or #1466) kept a
         // name with a look-alike dot. It is blanked, so the wake picks the
-        // sender again from the row; a kept address or a plain name stays.
+        // sender again from the row; a name without a dot stays.
         let mut conn = Connection::open_in_memory()?;
         run(&mut conn, before("-- Schema v73")?)?;
         conn.execute_batch(
@@ -1698,7 +1698,12 @@ mod tests {
             ("Your Bank (yourbank\u{3002}example)", ""),
             // Kept before #1466 checked any name.
             ("PayPal.com Support", ""),
-            ("alice@example.org", "alice@example.org"),
+            // A name saved before #1466 can be shaped as an address, so a
+            // kept address goes too; the wake reads it from the row again.
+            ("security@yourbank.example", ""),
+            ("PayPal.com\u{00A0}Billing@example.net", ""),
+            ("alice@example.org", ""),
+            ("root@localhost", "root@localhost"),
             ("Alice Smith", "Alice Smith"),
             ("", ""),
         ];

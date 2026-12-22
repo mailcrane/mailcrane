@@ -13,15 +13,10 @@
 -- row is named by its subject alone. `has_a_dot` is the store's look-alike
 -- dot list (`repo/snooze.rs`), registered before any migration runs.
 --
--- A kept address is left alone: an `@`, no space, and no dot but `.`. A
--- name shaped so is read as an address when the notice is shown anyway
--- (`notice_sender` in mailcrane-core's snooze.rs).
-UPDATE snoozes SET sender = ''
-WHERE has_a_dot(sender)
-    AND NOT (instr(sender, '@') > 0 AND instr(sender, ' ') = 0
-        AND NOT has_a_dot(replace(sender, '.', '')));
+-- A kept address holds a dot too and is blanked with them: a name saved
+-- before #1466 can be shaped exactly as an address, so the two can't be
+-- told apart here (#2690 self-review). The wake reads the address from the
+-- row again; with the row gone, the subject names the notice.
+UPDATE snoozes SET sender = '' WHERE has_a_dot(sender);
 
-UPDATE snooze_notices SET sender = ''
-WHERE has_a_dot(sender)
-    AND NOT (instr(sender, '@') > 0 AND instr(sender, ' ') = 0
-        AND NOT has_a_dot(replace(sender, '.', '')));
+UPDATE snooze_notices SET sender = '' WHERE has_a_dot(sender);
