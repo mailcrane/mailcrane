@@ -924,6 +924,10 @@ fn stored_address(a: &mailcrane_mime::Address) -> MessageAddress {
 /// where the reader shows only its real domain or nothing.
 #[derive(Debug, Default)]
 pub(crate) struct StoredAddresses {
+    /// The From name as the rows show it ([`crate::sender::shown_sender_name`]):
+    /// a printout has no banner, so a name that claims another organisation
+    /// is dropped there (#2676) though the reader keeps it beside its banner.
+    pub(crate) from_name: String,
     pub(crate) from: String,
     pub(crate) to: Vec<MessageAddress>,
     pub(crate) cc: Vec<MessageAddress>,
@@ -1033,10 +1037,6 @@ pub(crate) fn read_message(
         receipt_request: None,
         rule_sender: crate::sender::rule_addr(d.from_addr.as_deref().unwrap_or_default()),
     };
-    let mut addresses = StoredAddresses {
-        from: address_line(d.from_addr.as_deref().unwrap_or_default()),
-        ..StoredAddresses::default()
-    };
     // A look-alike name stays only beside the banner that names it. With no
     // sender check (no body yet, or one that doesn't parse), or a check
     // that found no look-alike in the body's own From, the name is dropped
@@ -1046,6 +1046,11 @@ pub(crate) fn read_message(
             d.from_name.as_deref().unwrap_or_default(),
             d.from_addr.as_deref().unwrap_or_default(),
         )
+    };
+    let mut addresses = StoredAddresses {
+        from_name: row_name(),
+        from: address_line(d.from_addr.as_deref().unwrap_or_default()),
+        ..StoredAddresses::default()
     };
     let Some(raw) = raw else {
         detail.from.name = row_name();
