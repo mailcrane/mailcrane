@@ -63,11 +63,11 @@ pub use smime::{
     SmimeCertRow, SmimeCertSource, MAX_SMIME_CAPABILITIES_BYTES, MAX_SMIME_CERT_ADDRESSES,
     MAX_SMIME_CERT_DER_BYTES, MAX_SMIME_PEER_CERTS,
 };
+pub(crate) use snooze::register as register_shows_nothing;
 pub use snooze::{
     DueSnooze, KeywordedMessage, NewSnooze, Snooze, SnoozeId, SnoozeNotice, SnoozeSeen,
     SnoozeState, Snoozing, SNOOZE_RECHECK_SECS,
 };
-pub(crate) use snooze::register as register_shows_nothing;
 pub use threads::{ThreadSummary, UnthreadedMessage};
 pub use trusted_images::{TrustKind, TrustedImageSender};
 
