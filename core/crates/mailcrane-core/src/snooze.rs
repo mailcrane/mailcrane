@@ -268,10 +268,27 @@ pub fn wake_due(
             notice_id: notice.id,
             account_id: notice.account_id,
             message_id: notice.local_message_id,
-            from: shown_sender(notice_sender(store, notice.sender, notice.local_message_id)),
+            from: shown_sender(no_self_claim(notice_sender(
+                store,
+                notice.sender,
+                notice.local_message_id,
+            ))),
             subject: notice.subject,
         })
         .collect())
+}
+
+/// `sender`, or `""` when it is an address with no organisation that shows
+/// one by itself (#2672, [`crate::phishing::self_claim`]): `yourbank.example`
+/// kept from `From: <yourbank.example>`, or read from the row, must not name
+/// the notice. The store keeps such an address as it is (it can't run the
+/// check); a kept name never has a dot, so only an address is caught.
+fn no_self_claim(sender: String) -> String {
+    if crate::phishing::self_claim(&sender).is_some() {
+        String::new()
+    } else {
+        sender
+    }
 }
 
 /// The sender as a notice shows it: one with an `@` shows each character

@@ -70,13 +70,26 @@ pub(crate) fn name_line(name: &str) -> String {
     display_line(name)
 }
 
+/// `addr` as shown on one line ([`address_line`]), or `""` when it has no
+/// organisation and shows one by itself (#2672, [`phishing::self_claim`]):
+/// a parser can return `yourbank.example` for `<yourbank.example>`, which
+/// would stand as the sender unchecked. Clients then show their no-sender
+/// text.
+pub(crate) fn shown_sender_addr(addr: &str) -> String {
+    if phishing::self_claim(addr).is_some() {
+        return String::new();
+    }
+    address_line(addr)
+}
+
 /// The one label for a sender: the name if it shows (see
-/// [`shown_sender_name`]) and shows something, else the address, else `""`.
+/// [`shown_sender_name`]) and shows something, else the address (see
+/// [`shown_sender_addr`]), else `""`.
 pub(crate) fn sender_label(name: Option<&str>, addr: Option<&str>) -> String {
     let addr = addr.unwrap_or_default();
     let name = shown_sender_name(name.unwrap_or_default(), addr);
     if name.trim().is_empty() {
-        address_line(addr)
+        shown_sender_addr(addr)
     } else {
         name
     }

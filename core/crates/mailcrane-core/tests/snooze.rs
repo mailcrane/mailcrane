@@ -2167,6 +2167,20 @@ async fn an_older_look_alike_snooze_from_no_usable_address_names_the_address() {
     }
 }
 
+/// #2672: an address with no organisation that shows one by itself names
+/// no sender, kept or read from the row: `yourbank.example` would stand as
+/// the sender unchecked.
+#[tokio::test]
+async fn a_snooze_from_an_address_claiming_a_domain_by_itself_names_no_sender() {
+    for addr in ["yourbank.example", "security@yourbank.example@"] {
+        assert_eq!(
+            an_older_snooze_of_a_look_alike_from(addr).await,
+            [""],
+            "{addr:?}"
+        );
+    }
+}
+
 /// #1417 review: the sync of the first folder a wake landed in fails with
 /// an error that may pass but isn't a dropped connection (the server
 /// refuses the header fetch): the syncs after it aren't tried either. On

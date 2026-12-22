@@ -399,6 +399,65 @@ fn notifications_show_the_real_address() {
     assert_eq!(n.sender, REAL);
 }
 
+/// #2672: an address with no organisation that shows one by itself
+/// (`<yourbank.example>`, `<security@yourbank.example@>`) is no sender in
+/// the label, the rows and the reader; an ordinary one still shows.
+#[test]
+fn an_address_claiming_a_domain_by_itself_is_no_sender() {
+    const CLAIMS: [&str; 2] = ["yourbank.example", "security@yourbank.example@"];
+    for addr in CLAIMS {
+        assert_eq!(sender_label(Some(""), Some(addr)), "", "{addr:?}");
+        assert_eq!(sender_label(None, Some(addr)), "", "{addr:?}");
+        // A name that claims nothing still shows.
+        assert_eq!(
+            sender_label(Some("Support Inc."), Some(addr)),
+            "Support Inc.",
+            "{addr:?}"
+        );
+    }
+    assert_eq!(sender_label(None, Some("no-at-sign")), "no-at-sign");
+    assert_eq!(sender_label(None, Some(REAL)), REAL);
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    let path = dir.path().join("m.db").to_string_lossy().into_owned();
+    let store = Store::open(&path).expect("store");
+    let folder = inbox(&store, account(&store));
+    let addrs = [CLAIMS[0], CLAIMS[1], REAL];
+    let ids: Vec<_> = (1..)
+        .zip(addrs)
+        .map(|(uid, addr)| {
+            store
+                .upsert_message_header(&header(folder, uid, "Support Inc.", addr))
+                .expect("insert")
+        })
+        .collect();
+    drop(store);
+    let mut rows: Vec<MessageSummary> = list_messages(path.clone(), folder.0, 0, 10).expect("list");
+    rows.sort_by_key(|r| r.id);
+    let shown: Vec<(&str, &str)> = rows
+        .iter()
+        .map(|r| (r.from_name.as_str(), r.from_addr.as_str()))
+        .collect();
+    assert_eq!(
+        shown,
+        [
+            ("Support Inc.", ""),
+            ("Support Inc.", ""),
+            ("Support Inc.", REAL)
+        ]
+    );
+    let emails: Vec<String> = ids
+        .iter()
+        .map(|id| {
+            crate::messages::get_message(path.clone(), id.0, false)
+                .expect("message")
+                .from
+                .email
+        })
+        .collect();
+    assert_eq!(emails, ["", "", REAL]);
+}
+
 /// Listing 500 rows with 4,096-character look-alike names stays quick: the
 /// check caps its input at 4,096 characters.
 #[test]

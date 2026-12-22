@@ -293,6 +293,28 @@ fn a_name_with_no_address_claims_nothing() {
     assert_eq!(unbacked_claim("ceo@example.com", "x@example.com"), None);
 }
 
+/// #2672: an address with no organisation that shows one by itself.
+#[test]
+fn an_address_without_an_organisation_can_claim_one_itself() {
+    for (addr, want) in [
+        ("yourbank.example", "yourbank.example"),
+        ("security@yourbank.example@", "security@yourbank.example"),
+        ("YourBank.Example.", "yourbank.example"),
+    ] {
+        assert_eq!(self_claim(addr).as_deref(), Some(want), "{addr:?}");
+    }
+    for addr in [
+        "",
+        "no-at-sign",
+        "x@",
+        "undisclosed-recipients:;",
+        "x@attacker.example",
+        "security@yourbank.example",
+    ] {
+        assert_eq!(self_claim(addr), None, "{addr:?}");
+    }
+}
+
 #[test]
 fn a_bare_domain_with_a_trailing_dot_warns() {
     assert_eq!(

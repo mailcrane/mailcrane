@@ -44,6 +44,16 @@ pub fn unbacked_claim(name: &str, email: &str) -> Option<String> {
     claimed_in(name, None)
 }
 
+/// The address or bare domain an address with no organisation shows by
+/// itself (#2672): `yourbank.example` or `security@yourbank.example@`, which
+/// a mail parser can return for `<yourbank.example>`. Shown as the sender,
+/// it would claim that organisation with nothing to check it against, so
+/// it must not show. `None` for an address with an organisation, or one
+/// that shows neither. [`unbacked_claim`] of the address against itself.
+pub fn self_claim(addr: &str) -> Option<String> {
+    unbacked_claim(addr, addr)
+}
+
 /// The organisation of the domain after the last `@` of `email`, or `None`
 /// without one.
 fn real_org(email: &str) -> Option<String> {
