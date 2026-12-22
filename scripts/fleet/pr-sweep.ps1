@@ -68,6 +68,15 @@ so two open PRs that add the same leading number (#950 and #978 both added 0033)
 main, or a number past the next free one with nothing open in between, means a rename, a conflict and a
 re-review. Each row names the PRs and the order they should take.
 
+OVERLAP (#2686): two cleared fleet PRs that change the same Rust or Kotlin source file (`.rs`, `.kt`; Cargo.lock, docs,
+XML and the like never count; same base only). Only the older is queued, the newer waits (auto-queue.ps1 holds it), or it
+conflicts after the older merges and needs a merge of main, a re-review and maybe a QA re-run. One row per waiting PR:
+Number (the newer), PRs (`#older, #newer`) and Detail (the file). Three PRs on one file give two rows that both name the
+oldest. Both scripts share pr-overlap.ps1. A candidate is a PR with the fleet label and no wip or hold, not a draft,
+not queued, cleared at its head and not ejected since; one cleared over 24 hours ago holds nobody. A PR in FILES CUT SHORT
+is skipped (an incomplete list is no evidence). A rename's old path isn't in the list, so a rename against an edit isn't
+seen. The row is information: it doesn't turn the exit code to 1.
+
 Exit code: 0 with no flags, 1 when any row has one, 2 when GitHub can't be read. With -Out json it's 0
 whenever GitHub could be read: the flags are in the JSON, and a build step that reads it shouldn't fail.
 
@@ -1270,8 +1279,35 @@ function Get-MigrationClashes($Data) {
     return , $rows
 }
 
+# OVERLAP (#2686): the cleared PRs that wait for an older one on the same source file, from the sweep's own rows and the
+# file lists it already has (Expand-PrFiles). The rules are pr-overlap.ps1's, as auto-queue.ps1 applies them. A candidate:
+# the fleet label, no wip or hold, not a draft, not in the merge queue, cleared at its head, not ejected since, and a file
+# list read in full (filesCut: no claim). One row per waiting PR: Number, PRs ("#older, #newer"), Detail.
+function Get-OverlapRows($Data, $Rows, [datetime] $At) {
+    $byNumber = @{}
+    foreach ($r in @($Rows)) { $byNumber[[int]$r.PR] = $r }
+    $cands = @()
+    foreach ($pr in @($Data.data.repository.pullRequests.nodes)) {
+        $n = [int]$pr.number
+        $row = $byNumber[$n]
+        if (-not $row -or -not $row.Cleared -or $row.Draft -or $pr.mergeQueueEntry -or $pr.filesCut) { continue }
+        if ("$($row.Flags)" -match 'QUEUE-EJECTED') { continue }
+        # A list still shorter than the PR's file count is incomplete, as a filesCut one: no claim.
+        if ($null -ne $pr.files.totalCount -and [int]$pr.files.totalCount -gt @($pr.files.nodes).Count) { continue }
+        $names = @($pr.labels.nodes | ForEach-Object { $_.name })
+        if ($names -notcontains 'fleet' -or @($names | Where-Object { $_ -in 'wip', 'hold' }).Count -gt 0) { continue }
+        $cands += [pscustomobject]@{ Number = $n; Base = "$($pr.baseRefName)"; Paths = @($pr.files.nodes | ForEach-Object { "$($_.path)" }); ClearedAt = $row.ClearedAt }
+    }
+    $out = @()
+    foreach ($o in @(Get-SourceOverlaps $cands $At.ToUniversalTime())) {
+        $out += [pscustomobject]@{ Number = "#$($o.Newer)"; PRs = "#$($o.Older), #$($o.Newer)"; Detail = "$($o.File): #$($o.Newer) waits for #$($o.Older), the older cleared PR on this file." }
+    }
+    return $out
+}
+
 . (Join-Path $PSScriptRoot 'review-clearance.ps1')
 . (Join-Path $PSScriptRoot 'queued-rules.ps1')   # Resolve-PrFiles (#2436)
+. (Join-Path $PSScriptRoot 'pr-overlap.ps1')     # Get-SourceOverlaps, shared with auto-queue.ps1 (#2686)
 . (Join-Path $PSScriptRoot 'board-route.ps1')
 . (Join-Path $PSScriptRoot 'sweep-flaky.ps1')
 . (Join-Path $PSScriptRoot 'bus-client.ps1')     # Invoke-Bus, for -Notify's FINDINGS-STALE messages (#2591)
@@ -1380,6 +1416,19 @@ $headRunsOf = if ($Json) { { param($sha) @() } } else { { param($sha) if (-not $
 $runPathCache = @{}
 $ciWorkflowOf = if ($Json) { $null } else { { param($runs) Select-CiWorkflowRuns $Repo $runs $runPathCache }.GetNewClosure() }
 $rows = Get-SweepRows $data $Now.ToUniversalTime() $clearedOf $qaOf $findingsOf $qaFindingsOf $headRunsOf $ciWorkflowOf
+# The newer PR of an OVERLAP row is waiting, not ready (#2686): auto-queue holds it for the older one, and queueing it by
+# hand would put it ahead. Its wait is 'overlap', with no READY-TO-QUEUE or UNQUEUED flag (so no exit code 1 and no
+# "run merge.ps1" for the lead); QUEUE BLOCKED and STAGE-WAIT only look at owner, CI and lead waits.
+$overlaps = @(Get-OverlapRows $data $rows $Now)
+foreach ($o in $overlaps) {
+    $newer = [int](("$($o.Number)") -replace '\D', '')
+    $older = "$($o.PRs)".Split(',')[0].Trim()
+    foreach ($r in @($rows | Where-Object { [int]$_.PR -eq $newer })) {
+        if ("$($r.Waiting)" -ne 'lead') { continue }
+        $r.Waiting = "overlap ($older)"
+        $r.Flags = (@("$($r.Flags)" -split '; ' | Where-Object { $_ -and $_ -ne 'READY-TO-QUEUE' -and $_ -notmatch '^UNQUEUED' }) -join '; ')
+    }
+}
 $flagged = @($rows | Where-Object { $_.Flags })
 $stateOf = if ($Json) {
     { param($n) $v = $data.issueStates."$n"; if ($v) { "$v" } else { $null } }
@@ -1861,6 +1910,7 @@ if ($Out -eq 'json') {
         seatsOffline = @($offline)
         staleSeatTasks = @($staleTasks)
         migrationClashes = @($clashes)
+        overlaps = @($overlaps)
         alerts = @($alerts)
         flaky = @($flaky | ForEach-Object { $_ | Select-Object test, job, step, pr, runId, attempt, event, headSha, issue, issueState })
         flakyRepeat = @($flakyRepeat | ForEach-Object { $_ | Select-Object test, hits, detail, issue, issueState, flagged })
@@ -1894,6 +1944,10 @@ if ($cutPrs.Count -gt 0) {
 if ($clashes.Count -gt 0) {
     Write-Output 'MIGRATION CLASH (store migrations apply in order; rule 126):'
     $clashes | Format-Table -AutoSize -Wrap Number, PRs, Detail | Out-String -Width 220 | Write-Output
+}
+if ($overlaps.Count -gt 0) {
+    Write-Output 'OVERLAP (two cleared PRs change the same source file; the newer waits, #2686):'
+    $overlaps | Format-Table -AutoSize -Wrap Number, PRs, Detail | Out-String -Width 220 | Write-Output
 }
 if ($offline.Count -gt 0) {
     # Before idle seats: a seat that isn't running can't take anything (rule 119).

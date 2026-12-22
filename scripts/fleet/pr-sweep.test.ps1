@@ -2340,6 +2340,42 @@ Check ($noRows[0].CI -ne 'green') "a failed run lookup is not green (got '$($noR
 $wfHeadCalls = 0
 $noRows2 = Get-SweepRows (Big-Data @((New-Pr 2613 -Checks (Wf-Ci '921')))) $now { param($pr) $false } { param($pr) $false } $null $null { param($sha) $script:wfHeadCalls++; Wf-Ci '921' } $wfOf
 Check ($noRows2[0].CI -ne 'green' -and $wfHeadCalls -eq 0) "a failed run lookup doesn't fall back to the head's dispatched runs (got '$($noRows2[0].CI)', $wfHeadCalls calls)"
+# #2686: OVERLAP. Two cleared fleet PRs on one source file: the newer is the row, naming "#older, #newer".
+function Ov-Rows($Prs) {
+    $d = Big-Data $Prs
+    $r = Get-SweepRows $d $now { param($pr) if ($pr.clearedAt) { [datetime]$pr.clearedAt } else { [bool]$pr.clearedAtHead } } { param($pr) $true }
+    @(Get-OverlapRows $d $r $now)
+}
+$ovAt = '2026-11-28T18:00:00Z'
+$ov = @(Ov-Rows @((New-Pr 3001 -Files @('ffi/src/sync.rs') -ClearedAt $ovAt), (New-Pr 3002 -Files @('ffi/src/sync.rs', 'docs/a.md') -ClearedAt $ovAt)))
+Check ($ov.Count -eq 1 -and $ov[0].Number -eq '#3002' -and $ov[0].PRs -eq '#3001, #3002' -and $ov[0].Detail -match 'ffi/src/sync\.rs') "two cleared PRs on one .rs give one row naming the newer (got $(@($ov | ForEach-Object { "$($_.Number) $($_.PRs)" }) -join '; '))"
+$ov3 = @(Ov-Rows @((New-Pr 3011 -Files @('a/x.rs') -ClearedAt $ovAt), (New-Pr 3012 -Files @('a/x.rs') -ClearedAt $ovAt), (New-Pr 3013 -Files @('a/x.rs') -ClearedAt $ovAt)))
+Check ((@($ov3 | ForEach-Object { $_.PRs }) -join ' | ') -eq '#3011, #3012 | #3011, #3013') "three on one file: both rows name the oldest (got $(@($ov3 | ForEach-Object { $_.PRs }) -join ' | '))"
+Check ((Ov-Rows @((New-Pr 3021 -Files @('Cargo.lock', 'x.md') -ClearedAt $ovAt), (New-Pr 3022 -Files @('Cargo.lock', 'x.md') -ClearedAt $ovAt))).Count -eq 0) 'only Cargo.lock and a .md in common: no row'
+Check ((Ov-Rows @((New-Pr 3031 -Files @('a/x.rs') -ClearedAt $ovAt), (New-Pr 3032 -Files @('a/x.rs')))).Count -eq 0) 'an uncleared PR is no candidate'
+Check ((Ov-Rows @((New-Pr 3041 -Files @('a/x.rs') -ClearedAt $ovAt -Draft $true), (New-Pr 3042 -Files @('a/x.rs') -ClearedAt $ovAt))).Count -eq 0) 'a draft holds nobody'
+Check ((Ov-Rows @((New-Pr 3051 -Files @('a/x.rs') -ClearedAt $ovAt -Labels @('fleet', 'hold')), (New-Pr 3052 -Files @('a/x.rs') -ClearedAt $ovAt))).Count -eq 0) 'a PR with hold holds nobody'
+Check ((Ov-Rows @((New-Pr 3061 -Files @('a/x.rs') -ClearedAt $ovAt -Queue @{ state = 'QUEUED' }), (New-Pr 3062 -Files @('a/x.rs') -ClearedAt $ovAt))).Count -eq 0) 'a queued PR is the #2361 rule, not an OVERLAP row'
+Check ((Ov-Rows @((New-Pr 3071 -Files @('a/x.rs') -ClearedAt '2026-11-26T18:00:00Z'), (New-Pr 3072 -Files @('a/x.rs') -ClearedAt $ovAt))).Count -eq 0) 'a PR cleared over 24 hours ago holds nobody'
+$cutOv = Big-Data @((Big-Pr 3081 110), (Big-Pr 3082 100))
+foreach ($c in $cutOv.data.repository.pullRequests.nodes) { $c.clearedAt = $ovAt }
+Expand-PrFiles $cutOv { param($pr) $null }
+$cutRowsOv = Get-SweepRows $cutOv $now { param($pr) [datetime]$pr.clearedAt } { param($pr) $true }
+Check (@(Get-OverlapRows $cutOv $cutRowsOv $now).Count -eq 0) 'a PR in FILES CUT SHORT is skipped: its two lists share core/f1.rs and no row is claimed'
+# End to end: the table is printed with the row, and is absent without one.
+$ovFile = Join-Path ([IO.Path]::GetTempPath()) "pr-sweep-overlap-$PID.json"
+try {
+    foreach ($case in @(@{ Files = 'ffi/src/sync.rs'; Want = $true }, @{ Files = 'ffi/src/other.rs'; Want = $false })) {
+        Big-Data @((New-Pr 3091 -Files @('ffi/src/sync.rs') -ClearedAt $ovAt), (New-Pr 3092 -Files @($case.Files) -ClearedAt $ovAt)) | ConvertTo-Json -Depth 20 | Set-Content -Encoding utf8 $ovFile
+        $ovOut = (& (Get-Process -Id $PID).Path -NoProfile -ExecutionPolicy Bypass -File (Join-Path $PSScriptRoot 'pr-sweep.ps1') -Json $ovFile -NoBoard -NoBus -NoDisk -Now '2026-11-28T19:30:00Z') -join "`n"
+        $has = $ovOut -match 'OVERLAP \(two cleared PRs change the same source file; the newer waits, #2686\):' -and $ovOut -match '#3092\s+#3091, #3092'
+        Check ($has -eq $case.Want -and ($case.Want -or $ovOut -notmatch 'OVERLAP')) "the OVERLAP table is printed only for a pair on one file ($($case.Files); got $has):`n$ovOut"
+        # Review of #2703: the held newer PR is waiting, not ready: no READY-TO-QUEUE or UNQUEUED for it, a wait on the older one.
+        $row92 = @($ovOut -split "`n" | Where-Object { $_ -match '^\s*3092\s' }) -join ' '
+        $held = $row92 -match 'overlap \(#3091\)' -and $row92 -notmatch 'READY-TO-QUEUE|UNQUEUED'
+        Check ($held -eq $case.Want -and ($case.Want -or $row92 -match 'READY-TO-QUEUE')) "the newer PR of an OVERLAP row is not flagged READY-TO-QUEUE/UNQUEUED ($($case.Files)): $row92"
+    }
+} finally { Remove-Item -LiteralPath $ovFile -Force -ErrorAction SilentlyContinue }
 if ($failed -gt 0) { exit 1 }
 Write-Host 'ok'
 exit 0
