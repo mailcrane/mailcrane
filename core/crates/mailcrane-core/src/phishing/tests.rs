@@ -321,6 +321,14 @@ fn display_name_fixtures() {
             Some(("ceo@example.com", "x@example.net")),
         ),
         ("display-name-same-org", None),
+        // #2672 review: the address's own claim, through a second `@`.
+        (
+            "address-claim-second-at",
+            Some((
+                "security@example.com",
+                "\"security@example.com\"@example.net",
+            )),
+        ),
         (
             "display-name-bidi",
             Some(("ceo@example.com", "x@example.net")),

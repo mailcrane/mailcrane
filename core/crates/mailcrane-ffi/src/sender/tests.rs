@@ -521,6 +521,34 @@ fn the_reader_shows_the_real_domain_of_an_address_claim() {
     }
 }
 
+/// Self-review: an address padded past the warning's 320-character cut
+/// still has its real domain named in the banner.
+#[test]
+fn the_banner_names_the_domain_of_a_long_address_claim() {
+    let padded = format!(
+        "\"security@yourbank.example{}\"@attacker.example",
+        "x".repeat(400)
+    );
+    let dir = tempfile::tempdir().expect("tempdir");
+    let path = dir.path().join("m.db").to_string_lossy().into_owned();
+    let store = Store::open(&path).expect("store");
+    let folder = inbox(&store, account(&store));
+    let id = store
+        .upsert_message_header(&header(folder, 1, "Your Bank", &padded))
+        .expect("insert");
+    let raw = format!("From: Your Bank <{padded}>\r\nSubject: Hi\r\n\r\nHi\r\n");
+    assert!(store.store_body(id, raw.as_bytes(), 1).expect("body"));
+    drop(store);
+    let m = crate::messages::get_message(path, id.0, false).expect("message");
+    let w = m
+        .sender_check
+        .and_then(|c| c.display_name_warning)
+        .expect("warns");
+    assert!(w.in_address);
+    assert_eq!(w.actual, "attacker.example");
+    assert_eq!(m.from.email, "attacker.example");
+}
+
 /// Listing 500 rows with 4,096-character look-alike names stays quick: the
 /// check caps its input at 4,096 characters.
 #[test]

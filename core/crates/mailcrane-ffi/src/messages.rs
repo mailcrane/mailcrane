@@ -1052,8 +1052,16 @@ pub(crate) fn get_message_with(
                 .provider_authserv_id_for_message(id)
                 .map_err(|_| storage())?;
             let gmail = store.is_gmail_for_message(id).map_err(|_| storage())?;
-            detail.sender_check =
-                Some(phishing::sender_check_for(&parsed, provider_id.as_deref(), gmail).into());
+            let mut check: SenderCheck =
+                phishing::sender_check_for(&parsed, provider_id.as_deref(), gmail).into();
+            // The banner's real sender from the whole From address (self-review):
+            // the warning's copy is cut, which can drop the domain after the last `@`.
+            if let (Some(w), Some(from)) =
+                (check.display_name_warning.as_mut(), parsed.from.first())
+            {
+                w.actual = crate::sender::reader_addr(&from.email);
+            }
+            detail.sender_check = Some(check);
             // Trusted image senders (#555): only for an authenticated From.
             let offer =
                 trusted_images::image_trust_offer_for(&parsed, provider_id.as_deref(), gmail);

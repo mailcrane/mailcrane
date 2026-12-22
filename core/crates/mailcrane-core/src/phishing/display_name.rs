@@ -77,7 +77,9 @@ pub fn self_claim(addr: &str) -> Option<String> {
     // Each hidden character a U+FFFD, as the name check reads the address
     // (#2672 review): IDNA would drop one after the last `@`, making
     // `security@yourbank.example@yourbank.example\u{AD}` the bank's own.
-    let addr = &mailcrane_mime::address_chars(addr);
+    // Blanks around the address name nothing (self-review): kept, they
+    // would make `ann@example.org ` another organisation than its own.
+    let addr = &mailcrane_mime::address_chars(addr.trim());
     // `yourbank.example@` (or `@@`, or with blanks after) has no
     // organisation (blanks may read as one) and no address token either, so
     // the bare domain is read with those trailing characters trimmed, and
@@ -94,7 +96,9 @@ pub fn self_claim(addr: &str) -> Option<String> {
         .or_else(trimmed_claim)
         .or_else(|| {
             let (local, _) = addr.rsplit_once('@')?;
-            if !local.contains('@') {
+            // Any `@` the name check reads as one, fullwidth and small
+            // included (self-review), as `normalise` maps them.
+            if !local.contains(['@', '\u{FF20}', '\u{FE6B}']) {
                 return None;
             }
             display_name_warning(local, addr).map(|w| w.claimed)

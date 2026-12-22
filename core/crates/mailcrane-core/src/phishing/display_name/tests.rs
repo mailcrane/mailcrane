@@ -321,6 +321,15 @@ fn an_address_without_an_organisation_can_claim_one_itself() {
             "\"security@yourbank.example\"@attacker.example",
             "security@yourbank.example",
         ),
+        // A fullwidth or small `@` reads as one, as in a name (self-review).
+        (
+            "\"security\u{FF20}yourbank.example\"@attacker.example",
+            "security@yourbank.example",
+        ),
+        (
+            "\"security\u{FE6B}yourbank.example\"@attacker.example",
+            "security@yourbank.example",
+        ),
     ] {
         assert_eq!(self_claim(addr).as_deref(), Some(want), "{addr:?}");
     }
@@ -337,6 +346,10 @@ fn an_address_without_an_organisation_can_claim_one_itself() {
         "security@yourbank.example@yourbank.example",
         "@",
         "@@",
+        // Blanks around an address are no other organisation (self-review).
+        "ann@example.org ",
+        " ann@example.org",
+        "ann@example.org\u{A0}",
     ] {
         assert_eq!(self_claim(addr), None, "{addr:?}");
     }
