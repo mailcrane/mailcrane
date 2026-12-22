@@ -30,6 +30,15 @@ pub fn display_name_warning(name: &str, email: &str) -> Option<DisplayNameWarnin
     })
 }
 
+/// The organisation an address belongs to (#2667), by the rule
+/// [`display_name_warning`] compares with: the registrable domain of the
+/// part after the last `@`, in its ASCII (punycode) form and any case, so
+/// `bob@company.example` and `calendar@Corp.Company.Example` give the same.
+/// `None` without an `@`, or with nothing after it to compare.
+pub fn address_organisation(email: &str) -> Option<String> {
+    real_org(email)
+}
+
 /// The address or bare domain a From `name` shows when `email` gives it
 /// nothing to be checked against (#2665): no `@`, as with a missing or
 /// unparseable address, or no organisation after it. Any address or domain
@@ -152,10 +161,11 @@ fn displayed_order(name: &str) -> Option<String> {
 /// NFKC-lite (rule C5): lowercase, characters that show as nothing removed
 /// (zero-width and bidi controls, #314; the soft hyphen, invisible operators,
 /// fillers and variation selectors, #1466 review), and the fullwidth and
-/// small forms of `@` and `.` mapped to ASCII.
+/// small forms of `@` mapped to ASCII, and every character
+/// [`mailcrane_mime::reads_as_dot`] names mapped to `.` (#2673).
 ///
-/// Keep the dot forms in step with `kept_sender_sql` in `mailcrane-store`'s
-/// `repo/snooze.rs`, which relies on no other character becoming a dot.
+/// `kept_sender_sql` in `mailcrane-store`'s `repo/snooze.rs` asks the same
+/// function, and relies on no other character becoming a dot.
 ///
 /// They are removed before the [`MAX_NAME_CHARS`] cap, so padding made of
 /// them can't push an address out of what is looked at.
@@ -189,7 +199,9 @@ fn normalise(name: &str) -> String {
         last_joiner = false;
         text.push(match c {
             '\u{FF20}' | '\u{FE6B}' => '@',
-            '\u{FF0E}' | '\u{FE52}' | '\u{3002}' => '.',
+            // Every dot IDNA separates labels at, and every look-alike
+            // (#2673): `yourbank\u{FF61}example` reads as the domain.
+            c if mailcrane_mime::reads_as_dot(c) => '.',
             c => c,
         });
     }

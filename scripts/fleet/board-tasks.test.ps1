@@ -66,7 +66,23 @@ $tasks = @(
     (Task 'task-12' 'More work, follow-up of #100' 'mailbot.dev2' 'in-progress'),
     (Task 'task-13' 'Spec #107, depends on #100' 'mailbot.dev3' 'in-progress'),
     (Task 'task-14' 'Stacked work, builds on #100' 'mailbot.dev1' 'in-progress'),
-    (Task 'task-15' 'More stacked work (stacked on #100)' 'mailbot.dev2' 'in-progress')
+    (Task 'task-15' 'More stacked work (stacked on #100)' 'mailbot.dev2' 'in-progress'),
+    (Task 'task-16' '#2672 fix a' 'mailbot.dev1' 'in-progress'),
+    (Task 'task-17' '#2672 same issue again' '' 'in-progress'),
+    (Task 'task-18' '#2673 and #2674 and #2673' 'mailbot.dev2' 'in-progress'),
+    (Task 'task-19' '#2674 only' 'mailbot.dev3' 'in-progress'),
+    (Task 'task-20' '#2675 third' 'mailbot.dev1' 'in-progress'),
+    (Task 'task-21' 'Fourth' 'mailbot.dev2' 'in-progress' '2675-x'),
+    (Task 'task-22' '#2675, follow-up of #2676' 'mailbot.dev3' 'in-progress'),
+    (Task 'task-23' '#2676 own, #12345678 big, #abc letters' 'mailbot.dev3' 'in-progress'),
+    (Task 'task-24' 'Dep, blocked by #2676' 'mailbot.dev1' 'in-progress'),
+    (Task 'task-25' '#2677 old copy' 'mailbot.dev1' 'done'),
+    (Task 'task-26' '#2677 live' 'mailbot.dev2' 'in-progress'),
+    (Task 'task-27' '#2700 parser half (split from #2650)' 'mailbot.dev1' 'in-progress'),
+    (Task 'task-28' '#2650 UI half' 'mailbot.dev2' 'in-progress'),
+    (Task 'task-29' '#2680 group a' 'mailbot.dev1' 'in-progress' '2680-group'),
+    (Task 'task-30' '#2681 group b' 'mailbot.dev1' 'in-progress' '2680-group'),
+    (Task 'task-31' '#2682 group c' 'mailbot.dev1' 'in-progress' '2680-group')
 )
 @{ tasks = $tasks } | ConvertTo-Json -Depth 6 | Set-Content (Join-Path $dir 'tasks.json') -Encoding utf8
 function Node([string] $Type, [string] $State, [bool] $Merged = $false) { @{ __typename = $Type; state = $State; merged = $Merged } }
@@ -74,6 +90,7 @@ function Node([string] $Type, [string] $State, [bool] $Merged = $false) { @{ __t
             n100 = (Node 'PullRequest' 'MERGED' $true); n101 = (Node 'PullRequest' 'MERGED' $true); n102 = (Node 'PullRequest' 'OPEN')
             n103 = (Node 'Issue' 'CLOSED'); n104 = (Node 'PullRequest' 'MERGED' $true); n105 = (Node 'Issue' 'CLOSED')
             n106 = (Node 'PullRequest' 'CLOSED'); n107 = (Node 'PullRequest' 'OPEN'); n108 = (Node 'Issue' 'CLOSED'); n109 = (Node 'PullRequest' 'CLOSED'); n110 = (Node 'PullRequest' 'MERGED' $true)
+            n2672 = (Node 'Issue' 'OPEN'); n2673 = (Node 'Issue' 'OPEN'); n2674 = (Node 'Issue' 'OPEN'); n2675 = (Node 'Issue' 'OPEN'); n2676 = (Node 'Issue' 'OPEN'); n2677 = (Node 'Issue' 'OPEN'); n2700 = (Node 'Issue' 'OPEN'); n2650 = (Node 'Issue' 'OPEN'); n2680 = (Node 'Issue' 'OPEN'); n2681 = (Node 'Issue' 'OPEN'); n2682 = (Node 'Issue' 'OPEN'); n12345678 = (Node 'Issue' 'OPEN')
         } } } | ConvertTo-Json -Depth 6 | Set-Content (Join-Path $dir 'graphql.json') -Encoding utf8
 
 function Invoke-Tasks([switch] $Apply) {
@@ -89,12 +106,22 @@ try {
     Check ($r.Code -eq 0) "dry run exits 0 (got $($r.Code)):`n$($r.Out)"
     Check ($r.Changes.Count -eq 0) 'without -Apply nothing is written'
     foreach ($t in 'task-1', 'task-3', 'task-4', 'task-8', 'task-9', 'task-11') { Check ($r.Out -match "(?m)^BOARD-TASK done $t\b") "dry run says $t would be done" }
-    Check ($r.Out -notmatch 'task-1[2-5]') 'a number after follow-up of / depends on is not the task''s own'
+    Check ($r.Out -notmatch '(?m)^BOARD-TASK .*task-1[2-5]') 'a number after follow-up of / depends on is not the task''s own'
     Check ($r.Out -match '(?m)^BOARD-TASK left task-5\b.*#106') 'a PR closed unmerged with the issue open is listed'
+    # #2687: DUP-TASK rows, in a dry run too.
+    $dups = @($r.Out -split "`n" | Where-Object { $_ -match '^DUP-TASK ' })
+    Check ($dups -contains 'DUP-TASK #2672: task-16 (mailbot.dev1), task-17 (unowned) name the same issue; keep one and mark the other done by hand.') "#2687: #2672 gives one row with both ids and owners (got: $($dups -join ' | '))"
+    Check (@($dups | Where-Object { $_ -match '^DUP-TASK #2672:' }).Count -eq 1) '#2687: one row per number'
+    Check (@($dups | Where-Object { $_ -match '^DUP-TASK #267[34]:' }).Count -eq 0) '#2687: a title naming a number twice, or a number shared only in a title, is no duplicate'
+    Check (@($dups | Where-Object { $_ -match '#2650|#2700|#268[012]' }).Count -eq 0) '#2687: a split-from pair and a grouped dispatch on one branch print no row'
+    Check ($dups -contains 'DUP-TASK #2675: task-20 (mailbot.dev1), task-21 (mailbot.dev2), task-22 (mailbot.dev3) name the same issue; keep one and mark the other done by hand.') "#2687: three tasks (title, branch, title) give one row naming all three"
+    Check (@($dups | Where-Object { $_ -match '^DUP-TASK #2676:' }).Count -eq 0 -and @($dups | Where-Object { $_ -match '^DUP-TASK #2677:' }).Count -eq 0 -and @($dups | Where-Object { $_ -match '#12345678' }).Count -eq 0) '#2687: follow-up/blocked-by numbers, a done twin and a lone 8-digit number give no row'
+    Check (@($dups | Where-Object { $_ -match '^DUP-TASK #100:' }).Count -eq 1 -and $dups -match 'task-1 \(mailbot.dev1\), task-8 \(mailbot.dev2\)') '#2687: the existing duplicate title (#100) gets a row, exempt tasks 7 and 12-15 left out'
 
     $r = Invoke-Tasks -Apply
     $patched = @($r.Changes | Where-Object { $_ -match '^PATCH ' })
     $dms = @($r.Changes | Where-Object { $_ -match '^POST message/direct ' })
+    Check (@($r.Out -split "`n" | Where-Object { $_ -match '^DUP-TASK #2672:' }).Count -eq 1) '#2687: -Apply prints the row too'
     Check (($patched | ForEach-Object { ($_ -split ' ')[1] } | Sort-Object) -join ',' -eq 'tasks/task-1,tasks/task-11,tasks/task-3,tasks/task-4,tasks/task-8,tasks/task-9') "-Apply marks exactly tasks 1, 3, 4, 8, 9 and 11 (got: $($patched -join '; '))"
     Check (@($patched | Where-Object { $_ -match '"status":"done"' -and $_ -match 'merged|closed' }).Count -eq 6) 'each PATCH sets done and says why'
     Check ($dms.Count -eq 5) "five owners are told, the unowned task's none (got $($dms.Count))"

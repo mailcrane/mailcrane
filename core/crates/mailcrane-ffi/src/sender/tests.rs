@@ -17,6 +17,9 @@ fn a_look_alike_name_is_dropped() {
         ("yourbank.example", REAL, ""),
         ("SECURITY@YourBank.Example", REAL, ""),
         ("security＠yourbank。example", REAL, ""),
+        // #2673: the halfwidth ideographic full stop and a look-alike.
+        ("security@yourbank\u{FF61}example", REAL, ""),
+        ("yourbank\u{2024}example", REAL, ""),
         ("security@your\u{200B}bank.example", REAL, ""),
         ("\"security@yourbank.example\"", REAL, ""),
         ("<security@yourbank.example>", REAL, ""),

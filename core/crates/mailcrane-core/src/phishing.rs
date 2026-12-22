@@ -15,7 +15,9 @@ use mailcrane_mime::ParsedMessage;
 
 mod display_name;
 
-pub use display_name::{display_name_warning, unbacked_claim, DisplayNameWarning};
+pub use display_name::{
+    address_organisation, display_name_warning, unbacked_claim, DisplayNameWarning,
+};
 pub use mailcrane_mime::auth::AuthResult;
 
 /// What the authentication chip says.

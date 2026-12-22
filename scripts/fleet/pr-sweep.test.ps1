@@ -355,6 +355,27 @@ try {
     $dailyOut = & (Get-Process -Id $PID).Path -NoProfile -ExecutionPolicy Bypass -File (Join-Path $PSScriptRoot 'pr-sweep.ps1') -Json $repFixture -Report -Edition daily -NoBoard -NoBus -NoDisk -Now '2026-11-29T07:00:00Z'
     Check ($LASTEXITCODE -eq 0 -and "$(@($dailyOut)[0])" -match '\(daily edition\)') "the daily edition is always printed, even with nothing new"
     Check (($dailyOut -join "`n") -match '28 Nov 07:00 to 29 Nov 07:00 UTC') "the daily window is the 24 hours to the latest 07:00"
+    # #2687: a daily report before 07:00 UTC refuses (exit 2, nothing written); at 07:00, hourly, -Since and -AllowEarly run.
+    $psExe = (Get-Process -Id $PID).Path
+    $earlyDir = Join-Path ([IO.Path]::GetTempPath()) "pr-sweep-early-$PID"
+    New-Item -ItemType Directory -Force -Path $earlyDir | Out-Null
+    foreach ($f in 'owner-report-discord.txt', 'owner-report-data.txt', 'owner-report-merged.txt') { Set-Content -LiteralPath (Join-Path $earlyDir $f) -Value 'yesterday' }
+    $earlyBase = @('-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', (Join-Path $PSScriptRoot 'pr-sweep.ps1'), '-Json', $repFixture, '-Report', '-NoBoard', '-NoBus', '-NoDisk')
+    $earlyOut = (& $psExe @earlyBase -Edition daily -ReportDir $earlyDir -Now '2026-12-22T06:59:59Z') -join "`n"
+    Check ($LASTEXITCODE -eq 2 -and $earlyOut -match 'owner report: too early \(it is 06:59 UTC; a daily run before 07:00 would report the previous day\)\. Wait until 07:00 UTC and run again\.' -and $earlyOut -notmatch 'or pass -AllowEarly' -and @(Get-ChildItem $earlyDir).Count -eq 0) "#2687: a daily report at 06:59:59Z refuses with exit 2, removes yesterday's files and writes nothing (exit $LASTEXITCODE): $earlyOut"
+    $offsetOut = (& $psExe @earlyBase -Edition daily -Now '2026-12-22T08:30:00+02:00') -join "`n"
+    Check ($LASTEXITCODE -eq 2 -and $offsetOut -match 'it is 06:30 UTC') "#2687: a -Now with an offset is judged in UTC (exit $LASTEXITCODE): $offsetOut"
+    $sevenOut = (& $psExe @earlyBase -Edition daily -Now '2026-12-22T07:00:00Z') -join "`n"
+    Check ($LASTEXITCODE -eq 0 -and $sevenOut -match '21 Dec 07:00 to 22 Dec 07:00 UTC') "#2687: exactly 07:00 runs (exit $LASTEXITCODE)"
+    $allowOut = (& $psExe @earlyBase -Edition daily -AllowEarly -Now '2026-12-22T06:59:59Z') -join "`n"
+    Check ($LASTEXITCODE -eq 0 -and $allowOut -match '20 Dec 07:00 to 21 Dec 07:00 UTC') "#2687: -AllowEarly runs and reports the previous day's window (exit $LASTEXITCODE)"
+    $hourlyOut = (& $psExe @earlyBase -Edition hourly -Now '2026-12-22T03:00:00Z') -join "`n"
+    Check ($LASTEXITCODE -in 0, 3 -and $hourlyOut -notmatch 'too early') "#2687: the hourly edition runs at 03:00 (exit $LASTEXITCODE)"
+    $sinceEarly = (& $psExe @earlyBase -Edition daily -Since '2026-12-20T00:00:00Z' -Now '2026-12-22T03:00:00Z') -join "`n"
+    Check ($LASTEXITCODE -eq 0 -and $sinceEarly -notmatch 'too early') "#2687: -Since with the daily edition runs at 03:00 (exit $LASTEXITCODE)"
+    $bothOut = (& $psExe @earlyBase -Edition daily -Since '2026-12-20T00:00:00Z' -AllowEarly -Now '2026-12-22T03:00:00Z') -join "`n"
+    Check ($LASTEXITCODE -eq 0 -and $bothOut -notmatch 'too early') "#2687: -Since with -AllowEarly runs (exit $LASTEXITCODE)"
+    Remove-Item -Recurse -Force -LiteralPath $earlyDir -ErrorAction SilentlyContinue
     $badSince = & (Get-Process -Id $PID).Path -NoProfile -ExecutionPolicy Bypass -File (Join-Path $PSScriptRoot 'pr-sweep.ps1') -Json $repFixture -Report -Since 'yesterday-ish' -NoBoard -NoBus -NoDisk -Now '2026-11-29T15:40:00Z'
     Check ($LASTEXITCODE -eq 2 -and ($badSince -join ' ') -match "isn't a date") "an unreadable -Since stops with exit 2 instead of being dropped"
 
