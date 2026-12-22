@@ -376,6 +376,40 @@ fn an_address_claiming_another_organisation_warns() {
     assert!(!name.in_address);
 }
 
+/// #2672 self-review: the organisation is read from the address as the
+/// claim is, trimmed and with each hidden character a U+FFFD, so the domain
+/// shown is the one checked; one of blanks or hidden characters only is no
+/// organisation.
+#[test]
+fn the_real_domain_is_read_as_the_claim_is() {
+    for addr in [
+        "security@yourbank.example@\u{AD}",
+        "security@yourbank.example@ ",
+        "security@yourbank.example@\u{200B} \u{AD}",
+        "x@",
+        "no-at-sign",
+    ] {
+        assert_eq!(real_domain(addr), None, "{addr:?}");
+        assert_eq!(address_claim_warning(addr), None, "{addr:?}");
+    }
+    assert_eq!(
+        real_domain("security@yourbank.example@yourbank.example\u{AD}").as_deref(),
+        Some("yourbank.example\u{FFFD}")
+    );
+    assert!(address_claim_warning("security@yourbank.example@yourbank.example\u{AD}").is_some());
+    assert_eq!(
+        real_domain(" ann@example.org ").as_deref(),
+        Some("example.org")
+    );
+    // A hidden character in the real domain makes it another organisation
+    // for a name too: IDNA would drop it.
+    assert!(display_name_warning("yourbank.example", "x@yourbank.example\u{AD}").is_some());
+    assert_eq!(
+        display_name_warning("yourbank.example", "x@yourbank.example "),
+        None
+    );
+}
+
 #[test]
 fn a_bare_domain_with_a_trailing_dot_warns() {
     assert_eq!(

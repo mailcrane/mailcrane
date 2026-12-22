@@ -456,7 +456,9 @@ fn an_address_claiming_a_domain_by_itself_is_no_sender() {
         })
         .collect();
     assert_eq!(emails, ["", "", REAL]);
-    // "Create rule" still gets the stored address (#2672 review).
+    // "Create rule" gets nothing for an address with no organisation
+    // (#2672 self-review): `contains yourbank.example` would catch the real
+    // bank's mail. An ordinary one is the stored address.
     let rule_senders: Vec<String> = ids
         .iter()
         .map(|id| {
@@ -465,7 +467,7 @@ fn an_address_claiming_a_domain_by_itself_is_no_sender() {
                 .rule_sender
         })
         .collect();
-    assert_eq!(rule_senders, [CLAIMS[0], CLAIMS[1], REAL]);
+    assert_eq!(rule_senders, ["", "", REAL]);
 }
 
 /// #2672 review: a hidden character after the last `@` makes the domain
@@ -478,6 +480,67 @@ fn a_hidden_character_after_the_last_at_still_claims() {
     assert_eq!(reader_addr(HIDDEN), "yourbank.example\u{FFFD}");
     assert_eq!(shown_sender_addr("yourbank.example@"), "");
     assert_eq!(reader_addr("yourbank.example@"), "");
+}
+
+/// #2672 self-review: the reader reads the address's organisation as the
+/// claim check does, trimmed and with hidden characters marked: a domain of
+/// blanks or hidden characters only is none (no sender, no warning), and
+/// blanks around a real one aren't part of it.
+#[test]
+fn the_reader_reads_the_real_domain_as_the_check_does() {
+    for addr in [
+        "security@yourbank.example@\u{AD}",
+        "security@yourbank.example@ ",
+        "security@yourbank.example@\u{200B}",
+    ] {
+        assert_eq!(reader_addr(addr), "", "{addr:?}");
+        assert_eq!(phishing::address_claim_warning(addr), None, "{addr:?}");
+        assert_eq!(rule_addr(addr), "", "{addr:?}");
+    }
+    assert_eq!(
+        reader_addr("security@yourbank.example@attacker.example "),
+        "attacker.example"
+    );
+    assert_eq!(
+        rule_addr("security@yourbank.example@attacker.example"),
+        "security@yourbank.example@attacker.example"
+    );
+    assert_eq!(rule_addr("ana@example.org"), "ana@example.org");
+}
+
+/// #2672 self-review: the reader's To and Cc show an address that claims
+/// another organisation by itself as the sender's: its real domain, or
+/// nothing without one.
+#[test]
+fn the_readers_recipients_show_no_address_claim() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let path = dir.path().join("m.db").to_string_lossy().into_owned();
+    let store = Store::open(&path).expect("store");
+    let folder = inbox(&store, account(&store));
+    let id = store
+        .upsert_message_header(&header(folder, 1, "Ana", "ana@example.org"))
+        .expect("insert");
+    let raw = "From: Ana <ana@example.org>\r\n\
+               To: Your Bank <\"security@yourbank.example\"@attacker.example>, Bob <bob@example.com>\r\n\
+               Cc: \"Support\" <yourbank.example>\r\n\
+               Subject: Hi\r\n\r\nHi\r\n";
+    assert!(store.store_body(id, raw.as_bytes(), 1).expect("body"));
+    drop(store);
+    let m = crate::messages::get_message(path, id.0, false).expect("message");
+    let to: Vec<(&str, &str)> =
+        m.to.iter()
+            .map(|a| (a.name.as_str(), a.email.as_str()))
+            .collect();
+    assert_eq!(
+        to,
+        [
+            ("Your Bank", "attacker.example"),
+            ("Bob", "bob@example.com")
+        ]
+    );
+    for a in &m.cc {
+        assert!(!a.email.contains("yourbank"), "{a:?}");
+    }
 }
 
 /// #2672 review: an address that claims the bank through a second `@`

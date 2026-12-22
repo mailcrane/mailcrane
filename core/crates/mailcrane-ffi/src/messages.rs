@@ -578,6 +578,9 @@ pub struct MessageDetail {
     /// review): the stored From address as one line ([`address_line`]),
     /// even where [`MessageDetail::from`] doesn't show it because it claims
     /// another organisation by itself, so a rule can still file such mail.
+    /// `""` for such an address with no organisation
+    /// ([`crate::sender::rule_addr`], #2672 self-review): a rule from it
+    /// would also catch the real organisation's mail.
     #[uniffi(default = "")]
     pub rule_sender: String,
 }
@@ -891,12 +894,36 @@ fn paragraph_direction_css() -> &'static str {
     })
 }
 
-fn address(a: mailcrane_mime::Address) -> MessageAddress {
+/// A recipient as the reader shows it: the address as the reader shows the
+/// sender's ([`crate::sender::reader_addr`], #2672 self-review), so one that
+/// claims another organisation by itself shows only its real domain, or
+/// nothing without one.
+fn address(a: &mailcrane_mime::Address) -> MessageAddress {
     MessageAddress {
         // "" for a name that shows nothing, so the address shows (#2625).
         name: crate::sender::name_line(a.name.as_deref().unwrap_or_default()),
+        email: crate::sender::reader_addr(&a.email),
+    }
+}
+
+/// A recipient as stored, for a printout (#2672 self-review): the whole
+/// address as one line ([`address_line`]), each hidden character a U+FFFD.
+fn stored_address(a: &mailcrane_mime::Address) -> MessageAddress {
+    MessageAddress {
+        name: crate::sender::name_line(a.name.as_deref().unwrap_or_default()),
         email: address_line(&a.email),
     }
+}
+
+/// The message's addresses as stored, each as one line with its hidden
+/// characters marked ([`address_line`]), for Print (#2672 self-review): a
+/// printout is a record of the message, so it names the whole address even
+/// where the reader shows only its real domain or nothing.
+#[derive(Debug, Default)]
+pub(crate) struct StoredAddresses {
+    pub(crate) from: String,
+    pub(crate) to: Vec<MessageAddress>,
+    pub(crate) cc: Vec<MessageAddress>,
 }
 
 /// Text for display: at most [`MAX_PLAIN_CHARS`] chars, with no control
@@ -942,6 +969,16 @@ pub(crate) fn get_message_with(
     allow_remote: bool,
     kw: Option<&Arc<dyn KeyWrap>>,
 ) -> Result<MessageDetail, SyncFailure> {
+    read_message(db_path, message_id, allow_remote, kw).map(|(detail, _)| detail)
+}
+
+/// [`get_message_with`], and the message's addresses as stored, for Print.
+pub(crate) fn read_message(
+    db_path: &str,
+    message_id: i64,
+    allow_remote: bool,
+    kw: Option<&Arc<dyn KeyWrap>>,
+) -> Result<(MessageDetail, StoredAddresses), SyncFailure> {
     let store = Store::open(db_path).map_err(|_| storage())?;
     let id = MessageId(message_id);
     let header = store
@@ -991,10 +1028,14 @@ pub(crate) fn get_message_with(
         crypto: None,
         account_id: account.map_or(0, |a| a.0),
         receipt_request: None,
-        rule_sender: address_line(d.from_addr.as_deref().unwrap_or_default()),
+        rule_sender: crate::sender::rule_addr(d.from_addr.as_deref().unwrap_or_default()),
+    };
+    let mut addresses = StoredAddresses {
+        from: address_line(d.from_addr.as_deref().unwrap_or_default()),
+        ..StoredAddresses::default()
     };
     let Some(raw) = raw else {
-        return Ok(detail);
+        return Ok((detail, addresses));
     };
     // Opened once per view (#1514): the other reads of this message are served from memory.
     let opened = crate::opened_cache::open(
@@ -1108,8 +1149,10 @@ pub(crate) fn get_message_with(
                         .flatten();
                 }
             }
-            detail.to = parsed.to.into_iter().map(address).collect();
-            detail.cc = parsed.cc.into_iter().map(address).collect();
+            detail.to = parsed.to.iter().map(address).collect();
+            detail.cc = parsed.cc.iter().map(address).collect();
+            addresses.to = parsed.to.iter().map(stored_address).collect();
+            addresses.cc = parsed.cc.iter().map(stored_address).collect();
             match protected.body {
                 ProtectedBody::Unprotected => {
                     // A trusted, authenticated sender's images load without the tap (#555),
@@ -1171,7 +1214,7 @@ pub(crate) fn get_message_with(
         .filter(|(_, keep)| *keep)
         .map(|(l, _)| l.info)
         .collect();
-    Ok(detail)
+    Ok((detail, addresses))
 }
 
 /// A file for the reader's list, with what `mailcrane_mime::listed_in_order` reads of it.

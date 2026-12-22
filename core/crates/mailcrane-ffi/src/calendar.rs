@@ -175,7 +175,10 @@ impl From<core::InviteState> for InviteCard {
                     o.name.as_deref().unwrap_or_default(),
                     &o.address,
                 ),
-                email: crate::messages::address_line(&o.address),
+                // As the reader shows the sender's (#2672 self-review): an
+                // address claiming another organisation by itself shows only
+                // its real domain, or nothing without one.
+                email: crate::sender::reader_addr(&o.address),
             }),
             recurrence: i.recurrence.as_deref().map(display_line),
             changed_occurrence: i.changed_occurrence,

@@ -16,7 +16,8 @@ use mailcrane_mime::ParsedMessage;
 mod display_name;
 
 pub use display_name::{
-    address_claim_warning, display_name_warning, self_claim, unbacked_claim, DisplayNameWarning,
+    address_claim_warning, display_name_warning, real_domain, self_claim, unbacked_claim,
+    DisplayNameWarning,
 };
 pub use mailcrane_mime::auth::AuthResult;
 

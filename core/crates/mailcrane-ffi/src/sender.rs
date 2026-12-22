@@ -95,9 +95,29 @@ pub(crate) fn reader_addr(addr: &str) -> String {
     if phishing::address_claim_warning(addr).is_none() {
         return String::new();
     }
-    addr.rsplit_once('@')
-        .map(|(_, domain)| address_line(domain))
+    // The domain as the check read it (#2672 self-review): trimmed, each
+    // hidden character a U+FFFD.
+    phishing::real_domain(addr)
+        .map(|domain| address_line(&domain))
         .unwrap_or_default()
+}
+
+/// The address a rule may be made from or prefilled with (#2672
+/// self-review): [`address_line`], but `""` for an address with no
+/// organisation that shows one by itself ([`phishing::self_claim`]): a From
+/// rule `contains yourbank.example` would catch the real bank's mail and put
+/// the claim in the rules list. One that claims another organisation through
+/// a second `@` has its own organisation, which a rule then files.
+pub(crate) fn rule_addr(addr: &str) -> String {
+    if !rule_addr_usable(addr) {
+        return String::new();
+    }
+    address_line(addr)
+}
+
+/// Whether [`rule_addr`] keeps `addr`.
+pub(crate) fn rule_addr_usable(addr: &str) -> bool {
+    phishing::self_claim(addr).is_none() || phishing::real_domain(addr).is_some()
 }
 
 /// The one label for a sender: the name if it shows (see

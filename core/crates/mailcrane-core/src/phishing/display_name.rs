@@ -105,11 +105,26 @@ pub fn self_claim(addr: &str) -> Option<String> {
         })
 }
 
+/// The domain after the last `@` of `email` as the checks read it, `None`
+/// when it names no organisation (#2672 self-review): the address with the
+/// blanks around it trimmed and each hidden character a U+FFFD, as
+/// [`self_claim`] reads it, so `x@yourbank.example\u{AD}` is never the
+/// bank's (IDNA would drop the soft hyphen) and the domain shown is the one
+/// checked. A domain of blanks and hidden characters only names nothing.
+pub fn real_domain(email: &str) -> Option<String> {
+    let email = mailcrane_mime::address_chars(email.trim());
+    let (_, domain) = email.rsplit_once('@')?;
+    if domain.chars().all(|c| c.is_whitespace() || c == '\u{FFFD}') {
+        return None;
+    }
+    let domain = domain.to_owned();
+    (!org_domain(&ascii_domain(&domain)).is_empty()).then_some(domain)
+}
+
 /// The organisation of the domain after the last `@` of `email`, or `None`
-/// without one.
+/// without one ([`real_domain`]).
 fn real_org(email: &str) -> Option<String> {
-    let (_, real_domain) = email.rsplit_once('@')?;
-    Some(org_domain(&ascii_domain(real_domain))).filter(|o| !o.is_empty())
+    real_domain(email).map(|d| org_domain(&ascii_domain(&d)))
 }
 
 /// What `name` claims from outside `real_org` (`None`: from anywhere), cut

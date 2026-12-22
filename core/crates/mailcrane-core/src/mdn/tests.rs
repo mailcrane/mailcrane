@@ -157,6 +157,28 @@ fn a_rule_that_fails_means_no_offer() {
     }
 }
 
+/// #2672 self-review: a receipt address that shows another organisation's
+/// by itself (through a second `@`, or with no organisation) is never
+/// offered, so the offer can't name the bank's address as where the receipt
+/// goes: the strict address parser refuses it in both fields.
+#[test]
+fn an_address_claiming_another_organisation_is_not_offered() {
+    for claim in [
+        "\"security@yourbank.example\"@example.org",
+        "security@yourbank.example@example.org",
+        "security@yourbank.example@",
+        "yourbank.example",
+    ] {
+        let raw = String::from_utf8(fixture("mdn-request.eml"))
+            .expect("utf-8")
+            .replacen("<Ann@Example.ORG>", &format!("<{claim}>"), 1)
+            .replacen("<Ann@example.org>", &format!("<{claim}>"), 1);
+        let s = Setup::new(None);
+        let m = s.deliver(raw.as_bytes());
+        assert_eq!(s.offer(m), None, "{claim}");
+    }
+}
+
 #[test]
 fn a_cc_and_a_domain_in_another_case_are_offered() {
     let s = Setup::new(None);
