@@ -190,17 +190,18 @@ fn claimed_elsewhere(name: &str, real: Option<&Real>) -> Option<String> {
             return Some(format!("{local}@{domain}"));
         }
     }
-    // Space, quotes, brackets, dots and sentence punctuation around a domain
-    // still show it, in any mix and on both ends: `" yourbank.example "`,
-    // `.YourBank.Example`, `YourBank.Example.`, `"YourBank.Example"!`
-    // (#2665). A trailing dot (the root) names the same domain.
-    let bare = name.trim_matches(|c: char| {
-        c.is_whitespace()
-            || matches!(
-                c,
-                '"' | '\'' | '<' | '>' | '(' | ')' | '[' | ']' | '.' | ',' | ';' | ':' | '!' | '?'
-            )
-    });
+    // Whatever a domain can't hold, around it, still shows it, in any mix
+    // and on both ends: space, ASCII and typographic quotes, guillemets,
+    // brackets of any script, symbols, emoji and punctuation (#2665, #2678):
+    // `" yourbank.example "`, `“yourbank.example”`, `«yourbank.example»`,
+    // `（yourbank.example）`, `yourbank.example™`. Trimmed by what a domain
+    // holds, not by a list, so no wrapper is missed. Dots and hyphens at the
+    // ends go too, as `address_tokens` trims its domain: a trailing dot (the
+    // root) names the same domain. An `@` stays: `@example.com` is no bare
+    // domain. This runs on the `normalise`d name, so what shows as nothing
+    // is already gone and the look-alike `@` forms are ASCII.
+    let bare =
+        name.trim_matches(|c: char| (!is_domain_char(c) && c != '@') || matches!(c, '.' | '-'));
     if is_bare_domain(bare) && elsewhere(bare) {
         return Some(bare.to_owned());
     }

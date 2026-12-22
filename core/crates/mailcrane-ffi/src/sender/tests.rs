@@ -70,6 +70,31 @@ fn a_name_with_no_address_cannot_claim_one() {
     }
 }
 
+/// #2678: a bare domain in typographic quotes, guillemets, CJK or fullwidth
+/// brackets, or beside a symbol, is a claim like one in ASCII quotes: the
+/// rows show the address, or nothing without one.
+#[test]
+fn a_domain_in_any_wrapper_is_no_sender_name() {
+    for name in [
+        "\u{201C}yourbank.example\u{201D}",
+        "\u{00AB}yourbank.example\u{00BB}",
+        "\u{300C}yourbank.example\u{300D}",
+        "\u{FF08}yourbank.example\u{FF09}",
+        "yourbank.example\u{2122}",
+        "\u{2714} yourbank.example \u{2714}",
+    ] {
+        assert_eq!(shown_sender_name(name, REAL), "", "{name:?}");
+        assert_eq!(sender_label(Some(name), Some(REAL)), REAL, "{name:?}");
+        assert_eq!(shown_sender_name(name, ""), "", "{name:?}");
+        assert_eq!(sender_label(Some(name), None), "", "{name:?}");
+        assert_eq!(sender_label(Some(name), Some("")), "", "{name:?}");
+    }
+    // An ordinary name in quotes still shows.
+    let name = "\u{201C}Alice Example\u{201D}";
+    assert_eq!(shown_sender_name(name, REAL), name);
+    assert_eq!(sender_label(Some(name), Some(REAL)), name);
+}
+
 #[test]
 fn the_label_falls_back_to_the_address() {
     assert_eq!(sender_label(Some(LOOK_ALIKE), Some(REAL)), REAL);
