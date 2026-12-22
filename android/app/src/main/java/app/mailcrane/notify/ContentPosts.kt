@@ -11,8 +11,9 @@ import android.os.SystemClock
  * shade lasts hours), and the newest [MAX_IDS] are kept. Times are since boot, as no notification outlives a
  * reboot: a wall-clock jump never ages an entry early, and one timed after now is from before a reboot and
  * dropped (#2635 review). Each add is committed before it returns, so a process killed after a post still
- * has it; a removal is written in the background, as one lost only costs a cancel that does nothing (it can
- * run on the main thread, #2635 review). Never throws: an unreadable list is an empty one.
+ * has it. A removal for a post made hidden is committed too, or a restart could cancel that hidden post; the
+ * others (withdrawn, swept) are written in the background, as one lost only costs a cancel that does nothing
+ * (withdraw runs on the main thread, #2635 review). Never throws: an unreadable list is an empty one.
  */
 internal object ContentPosts {
     /** Whose notifications a list holds: they share no id space. */
@@ -27,6 +28,9 @@ internal object ContentPosts {
 
     /** How long an entry is kept: far longer than a snooze in the shade lasts. */
     internal const val MAX_AGE_MS = 7L * 24 * 60 * 60 * 1000
+
+    /** How far after now an entry's time may be before it counts as written before a reboot. */
+    private const val REBOOT_LEEWAY_MS = 60_000L
 
     /** How many entries are kept at most, the newest. */
     internal const val MAX_IDS = 500
@@ -47,8 +51,10 @@ internal object ContentPosts {
         if (ids.isEmpty()) return
         update(context, kind, durable = true) { entries ->
             // Never the time an entry already has, so a sweep that read it before tells the post apart.
-            ids.forEach { id -> entries[id] = if (entries[id] == now) now + 1 else now }
-            entries.entries.removeAll { now - it.value >= MAX_AGE_MS || it.value > now + 1 }
+            // Always later than the entry's time, even for adds within one millisecond (#2635 review).
+            ids.forEach { id -> entries[id] = maxOf(now, (entries[id] ?: (now - 1)) + 1) }
+            // A minute's leeway for those moved past now just above.
+            entries.entries.removeAll { now - it.value >= MAX_AGE_MS || it.value > now + REBOOT_LEEWAY_MS }
             if (entries.size > MAX_IDS) {
                 val keep =
                     entries.entries
@@ -61,14 +67,15 @@ internal object ContentPosts {
         }
     }
 
-    /** Forgets [ids]: taken away, or posted again without content. */
+    /** Forgets [ids]: taken away, or posted again without content ([durable], committed before it returns). */
     fun remove(
         context: Context,
         kind: Kind,
         ids: Collection<Int>,
+        durable: Boolean = false,
     ) {
         if (ids.isEmpty()) return
-        update(context, kind, durable = false) { it.keys.removeAll(ids.toSet()) }
+        update(context, kind, durable) { it.keys.removeAll(ids.toSet()) }
     }
 
     /** The ids in [kind]'s list. */

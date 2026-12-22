@@ -682,7 +682,7 @@ object SnoozeNotifier {
             // may have read and dropped the entry while the post was not there yet. The newer time keeps it from
             // a sweep that read the first one.
             if (hideContent) {
-                ContentPosts.remove(context, ContentPosts.Kind.SNOOZE, listOf(id))
+                ContentPosts.remove(context, ContentPosts.Kind.SNOOZE, listOf(id), durable = true)
             } else {
                 ContentPosts.add(context, ContentPosts.Kind.SNOOZE, listOf(id))
             }

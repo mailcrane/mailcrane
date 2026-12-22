@@ -344,6 +344,8 @@ class MailNotifierTest {
     fun anEntryPostedAgainDuringASweepIsKept() {
         // #2635 review: a sweep forgets only what it read; a post meanwhile, with a newer time, stays.
         val id = MailNotifier.notificationId(28)
+        // Two adds in one millisecond before the read, one after: the third is still newer than what was read.
+        ContentPosts.add(context, ContentPosts.Kind.MAIL, listOf(id), now = 1_000)
         ContentPosts.add(context, ContentPosts.Kind.MAIL, listOf(id), now = 1_000)
         val read = ContentPosts.entries(context, ContentPosts.Kind.MAIL)
         ContentPosts.add(context, ContentPosts.Kind.MAIL, listOf(id), now = 1_000)

@@ -98,6 +98,7 @@ class MailNotifier
                         context,
                         ContentPosts.Kind.MAIL,
                         posted.map { notificationId(it.messageId) },
+                        durable = true,
                     )
                 }
             }
