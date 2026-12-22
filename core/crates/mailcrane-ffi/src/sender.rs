@@ -82,6 +82,24 @@ pub(crate) fn shown_sender_addr(addr: &str) -> String {
     address_line(addr)
 }
 
+/// The reader's sender address, also the real sender its banner names
+/// (#2672 review): [`address_line`], but for an address that shows another
+/// organisation's by itself ([`phishing::self_claim`]) only the domain after
+/// its last `@`, the real organisation, which the banner then sets against
+/// the claim ([`phishing::address_claim_warning`]). `""` for such an address
+/// with no organisation: nothing could challenge it, so it doesn't show.
+pub(crate) fn reader_addr(addr: &str) -> String {
+    if phishing::self_claim(addr).is_none() {
+        return address_line(addr);
+    }
+    if phishing::address_claim_warning(addr).is_none() {
+        return String::new();
+    }
+    addr.rsplit_once('@')
+        .map(|(_, domain)| address_line(domain))
+        .unwrap_or_default()
+}
+
 /// The one label for a sender: the name if it shows (see
 /// [`shown_sender_name`]) and shows something, else the address (see
 /// [`shown_sender_addr`]), else `""`.

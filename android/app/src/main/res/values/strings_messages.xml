@@ -138,4 +138,7 @@
     <string name="link_warning_text_not_checked">The text of this link could not be checked against where it goes. Make sure the site above is the one you expect.</string>
     <!-- Opening a message the server answered without its content (#2478), as one with a damaged mail file does. -->
     <string name="sync_error_no_body">The mail server didn’t send this message.</string>
+    <!-- The reader's warning when the sender's address itself shows another organisation's address before its
+         last @ (#2672). %1$s: the address it shows; %2$s: the domain it really came from. -->
+    <string name="message_address_claim_warning">The address shows %1$s, but this message was sent from %2$s.</string>
 </resources>

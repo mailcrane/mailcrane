@@ -456,6 +456,69 @@ fn an_address_claiming_a_domain_by_itself_is_no_sender() {
         })
         .collect();
     assert_eq!(emails, ["", "", REAL]);
+    // "Create rule" still gets the stored address (#2672 review).
+    let rule_senders: Vec<String> = ids
+        .iter()
+        .map(|id| {
+            crate::messages::get_message(path.clone(), id.0, false)
+                .expect("message")
+                .rule_sender
+        })
+        .collect();
+    assert_eq!(rule_senders, [CLAIMS[0], CLAIMS[1], REAL]);
+}
+
+/// #2672 review: a hidden character after the last `@` makes the domain
+/// another organisation's, so the address still claims the bank's by itself.
+#[test]
+fn a_hidden_character_after_the_last_at_still_claims() {
+    const HIDDEN: &str = "security@yourbank.example@yourbank.example\u{AD}";
+    assert_eq!(shown_sender_addr(HIDDEN), "");
+    assert_eq!(sender_label(None, Some(HIDDEN)), "");
+    assert_eq!(reader_addr(HIDDEN), "yourbank.example\u{FFFD}");
+    assert_eq!(shown_sender_addr("yourbank.example@"), "");
+    assert_eq!(reader_addr("yourbank.example@"), "");
+}
+
+/// #2672 review: an address that claims the bank through a second `@`
+/// shows in the reader as its real domain, with a banner naming the claim,
+/// and not the address again; "Create rule" still gets the address.
+#[test]
+fn the_reader_shows_the_real_domain_of_an_address_claim() {
+    const CLAIM: &str = "security@yourbank.example@attacker.example";
+    let dir = tempfile::tempdir().expect("tempdir");
+    let path = dir.path().join("m.db").to_string_lossy().into_owned();
+    let store = Store::open(&path).expect("store");
+    let folder = inbox(&store, account(&store));
+    let mut ids = Vec::new();
+    for (uid, name) in [(1, "Your Bank"), (2, "yourbank.example")] {
+        let id = store
+            .upsert_message_header(&header(folder, uid, name, CLAIM))
+            .expect("insert");
+        let raw = format!(
+            "From: \"{name}\" <\"security@yourbank.example\"@attacker.example>\r\n\
+             Subject: Hi\r\n\r\nHi\r\n"
+        );
+        assert!(store.store_body(id, raw.as_bytes(), 1).expect("body"));
+        ids.push(id);
+    }
+    drop(store);
+    for (id, (claimed, in_address)) in ids.into_iter().zip([
+        ("security@yourbank.example", true),
+        // The name's claim: the banner's real sender is the domain too.
+        ("yourbank.example", false),
+    ]) {
+        let m = crate::messages::get_message(path.clone(), id.0, false).expect("message");
+        assert_eq!(m.from.email, "attacker.example");
+        assert_eq!(m.rule_sender, CLAIM);
+        let w = m
+            .sender_check
+            .and_then(|c| c.display_name_warning)
+            .expect("warns");
+        assert_eq!(w.claimed, claimed);
+        assert_eq!(w.actual, "attacker.example");
+        assert_eq!(w.in_address, in_address);
+    }
 }
 
 /// Listing 500 rows with 4,096-character look-alike names stays quick: the

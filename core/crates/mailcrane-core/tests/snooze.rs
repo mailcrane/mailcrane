@@ -2172,7 +2172,14 @@ async fn an_older_look_alike_snooze_from_no_usable_address_names_the_address() {
 /// the sender unchecked.
 #[tokio::test]
 async fn a_snooze_from_an_address_claiming_a_domain_by_itself_names_no_sender() {
-    for addr in ["yourbank.example", "security@yourbank.example@"] {
+    // A hidden character after the last `@` makes the domain another
+    // organisation's, as for a name (#2672 review).
+    for addr in [
+        "yourbank.example",
+        "security@yourbank.example@",
+        "yourbank.example@",
+        "security@yourbank.example@yourbank.example\u{AD}",
+    ] {
         assert_eq!(
             an_older_snooze_of_a_look_alike_from(addr).await,
             [""],

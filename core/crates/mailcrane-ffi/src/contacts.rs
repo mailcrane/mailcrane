@@ -212,6 +212,12 @@ mod tests {
         let (_dir, path) = received_from(&[
             ("Yourbank", "yourbank.example"),
             ("Your Bank", "security@yourbank.example@x"),
+            ("Your Bank", "yourbank.example@"),
+            // A hidden character after the last `@` (#2672 review).
+            (
+                "Your Bank",
+                "security@yourbank.example@yourbank.example\u{AD}",
+            ),
             ("", "yourbank@example.org"),
         ]);
         let emails: Vec<String> = suggest_contacts(path, None, "y".into(), 8)

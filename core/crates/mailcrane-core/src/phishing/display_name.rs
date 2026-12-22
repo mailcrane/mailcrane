@@ -18,6 +18,9 @@ pub struct DisplayNameWarning {
     pub claimed: String,
     /// The address the message is really from.
     pub actual: String,
+    /// The claim is in the From address itself, before its last `@`, not in
+    /// the name (#2672 review): `security@yourbank.example@x`.
+    pub in_address: bool,
 }
 
 /// Rule C for one From address: `name` decoded, `email` the real address.
@@ -27,6 +30,22 @@ pub fn display_name_warning(name: &str, email: &str) -> Option<DisplayNameWarnin
     Some(DisplayNameWarning {
         claimed,
         actual: email.chars().take(MAX_SHOWN_CHARS).collect(),
+        in_address: false,
+    })
+}
+
+/// Rule C for a From address that claims another organisation by itself
+/// through a second `@` (#2672 review): `security@yourbank.example@x` shows
+/// the bank's address but comes from `x`, whatever its name says. `None`
+/// without an organisation after the last `@` (nothing to set the claim
+/// against: clients then show no sender, [`self_claim`]) or without a claim.
+pub fn address_claim_warning(email: &str) -> Option<DisplayNameWarning> {
+    real_org(email)?;
+    let claimed = self_claim(email)?;
+    Some(DisplayNameWarning {
+        claimed,
+        actual: email.chars().take(MAX_SHOWN_CHARS).collect(),
+        in_address: true,
     })
 }
 
@@ -55,13 +74,31 @@ pub fn unbacked_claim(name: &str, email: &str) -> Option<String> {
 /// other organisation's (`john.smith@example.com`: a local part without an
 /// `@` is never read as a domain).
 pub fn self_claim(addr: &str) -> Option<String> {
-    unbacked_claim(addr, addr).or_else(|| {
-        let (local, _) = addr.rsplit_once('@')?;
-        if !local.contains('@') {
+    // Each hidden character a U+FFFD, as the name check reads the address
+    // (#2672 review): IDNA would drop one after the last `@`, making
+    // `security@yourbank.example@yourbank.example\u{AD}` the bank's own.
+    let addr = &mailcrane_mime::address_chars(addr);
+    // `yourbank.example@` (or `@@`, or with blanks after) has no
+    // organisation (blanks may read as one) and no address token either, so
+    // the bare domain is read with those trailing characters trimmed, and
+    // checked as a name would be (#2672 review).
+    let trimmed = addr.trim_end_matches(|c: char| c == '@' || c.is_whitespace());
+    let trimmed_claim = || {
+        if trimmed == addr {
             return None;
         }
-        display_name_warning(local, addr).map(|w| w.claimed)
-    })
+        unbacked_claim(trimmed, addr)
+            .or_else(|| display_name_warning(trimmed, addr).map(|w| w.claimed))
+    };
+    unbacked_claim(addr, addr)
+        .or_else(trimmed_claim)
+        .or_else(|| {
+            let (local, _) = addr.rsplit_once('@')?;
+            if !local.contains('@') {
+                return None;
+            }
+            display_name_warning(local, addr).map(|w| w.claimed)
+        })
 }
 
 /// The organisation of the domain after the last `@` of `email`, or `None`

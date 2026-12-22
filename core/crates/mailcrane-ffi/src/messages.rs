@@ -574,6 +574,12 @@ pub struct MessageDetail {
     /// or the body isn't downloaded. Nothing is sent without a tap.
     #[uniffi(default = None)]
     pub receipt_request: Option<crate::receipts::ReceiptRequest>,
+    /// The sender's address for "Create rule from this message" (#2672
+    /// review): the stored From address as one line ([`address_line`]),
+    /// even where [`MessageDetail::from`] doesn't show it because it claims
+    /// another organisation by itself, so a rule can still file such mail.
+    #[uniffi(default = "")]
+    pub rule_sender: String,
 }
 
 /// The result of one authentication method (RFC 8601).
@@ -654,8 +660,13 @@ pub struct SenderCheck {
 pub struct DisplayNameWarning {
     /// The address or domain the name shows (lowercase, tricks removed).
     pub claimed: String,
-    /// The address the message is really from.
+    /// The address the message is really from; only its domain when the
+    /// address itself claims another organisation (#2672 review).
     pub actual: String,
+    /// The claim is in the From address itself, before its last `@`, not
+    /// in the name (#2672 review): `security@yourbank.example@x`.
+    #[uniffi(default = false)]
+    pub in_address: bool,
 }
 
 impl From<phishing::SenderCheck> for SenderCheck {
@@ -679,7 +690,9 @@ impl From<phishing::SenderCheck> for SenderCheck {
                 // claimed address; the real one is the sender's From address,
                 // which may carry them in a quoted local part (#1696).
                 claimed: display_line(&w.claimed),
-                actual: address_line(&w.actual),
+                // Never the address's own claim again (#2672 review).
+                actual: crate::sender::reader_addr(&w.actual),
+                in_address: w.in_address,
             }),
         }
     }
@@ -956,7 +969,7 @@ pub(crate) fn get_message_with(
                 d.from_name.as_deref().unwrap_or_default(),
                 d.from_addr.as_deref().unwrap_or_default(),
             ),
-            email: crate::sender::shown_sender_addr(d.from_addr.as_deref().unwrap_or_default()),
+            email: crate::sender::reader_addr(d.from_addr.as_deref().unwrap_or_default()),
         },
         to: Vec::new(),
         cc: Vec::new(),
@@ -978,6 +991,7 @@ pub(crate) fn get_message_with(
         crypto: None,
         account_id: account.map_or(0, |a| a.0),
         receipt_request: None,
+        rule_sender: address_line(d.from_addr.as_deref().unwrap_or_default()),
     };
     let Some(raw) = raw else {
         return Ok(detail);
@@ -2477,6 +2491,7 @@ b@example.net"
             Some(DisplayNameWarning {
                 claimed: "ceo@example.com".into(),
                 actual: "attacker@example.net".into(),
+                in_address: false,
             })
         );
     }

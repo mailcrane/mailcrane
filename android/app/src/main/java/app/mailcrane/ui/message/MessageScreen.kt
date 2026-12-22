@@ -445,7 +445,9 @@ fun MessageScreen(
                 onCreateRule =
                     onCreateRule?.let { create ->
                         {
-                            (state as? MessageState.Ready)?.message?.from?.email?.let { sender ->
+                            // The stored address, also where the header hides it for claiming another
+                            // organisation by itself (#2672 review), so such mail can still be filed.
+                            (state as? MessageState.Ready)?.message?.ruleSender?.let { sender ->
                                 // A sender shown with U+FFFD can't be matched (#2585): say so, not a dead rule.
                                 if (RuleDraft.canMatchSender(sender)) {
                                     create(sender)

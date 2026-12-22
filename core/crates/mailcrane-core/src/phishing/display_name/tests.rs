@@ -300,6 +300,16 @@ fn an_address_without_an_organisation_can_claim_one_itself() {
         ("yourbank.example", "yourbank.example"),
         ("security@yourbank.example@", "security@yourbank.example"),
         ("YourBank.Example.", "yourbank.example"),
+        // Trailing `@`s and blanks hide no bare domain (#2672 review).
+        ("yourbank.example@", "yourbank.example"),
+        ("yourbank.example@@", "yourbank.example"),
+        ("yourbank.example@ ", "yourbank.example"),
+        // A hidden character after the last `@` makes it another
+        // organisation, as for a name (#2672 review).
+        (
+            "security@yourbank.example@yourbank.example\u{AD}",
+            "security@yourbank.example",
+        ),
         // Anything after the last `@` is an organisation (self-review).
         ("security@yourbank.example@x", "security@yourbank.example"),
         ("security@yourbank.example@ ", "security@yourbank.example"),
@@ -324,9 +334,33 @@ fn an_address_without_an_organisation_can_claim_one_itself() {
         "john.smith@example.com",
         "\"john.smith\"@example.com",
         "\"a@example.com\"@example.com",
+        "security@yourbank.example@yourbank.example",
+        "@",
+        "@@",
     ] {
         assert_eq!(self_claim(addr), None, "{addr:?}");
     }
+}
+
+/// #2672 review: an address that claims another organisation through a
+/// second `@` warns by itself, with the address as the real sender; one
+/// with no organisation, or no claim, doesn't.
+#[test]
+fn an_address_claiming_another_organisation_warns() {
+    let w = address_claim_warning("security@yourbank.example@attacker.example").expect("warns");
+    assert_eq!(w.claimed, "security@yourbank.example");
+    assert_eq!(w.actual, "security@yourbank.example@attacker.example");
+    assert!(w.in_address);
+    for addr in [
+        "yourbank.example",
+        "security@yourbank.example@",
+        "x@attacker.example",
+        "security@yourbank.example@yourbank.example",
+    ] {
+        assert_eq!(address_claim_warning(addr), None, "{addr:?}");
+    }
+    let name = display_name_warning("ceo@example.com", "x@example.net").expect("warns");
+    assert!(!name.in_address);
 }
 
 #[test]
