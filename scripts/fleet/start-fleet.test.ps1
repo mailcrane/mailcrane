@@ -821,7 +821,9 @@ Remove-TrustedSourceTree $tsRoot
 $qaExcept = @('Bash(adb install*)', 'Bash(adb uninstall*)', 'Bash(adb shell pm *)')
 $qaGone = @($qaExcept) + @($qaExcept | ForEach-Object { $_ -replace '^Bash\(', 'PowerShell(' })
 Check ((@($lists.seats.qa.denyExcept) -join '|') -ceq ($qaExcept -join '|')) "seat-permissions.json excepts exactly the 3 adb patterns for qa (got $(@($lists.seats.qa.denyExcept) -join ', '))"
-Check (@($lists.seats.PSObject.Properties).Count -eq 1) 'qa is the only seat with exceptions'
+# #2621 added review's and qa's own "ask" lists (review-qa-build-asks.test.ps1 checks what they hold).
+Check ((@($lists.seats.PSObject.Properties.Name | Sort-Object) -join ',') -ceq 'qa,review') 'qa and review are the only seats with an entry'
+Check (@($lists.seats.PSObject.Properties | Where-Object { $_.Value.PSObject.Properties['denyExcept'] }).Count -eq 1) 'qa is the only seat with deny exceptions'
 foreach ($p in $qaExcept) { Check ($lists.deny -ccontains $p) "the excepted $p is in the shared deny list" }
 # Writes a copy of the list with "seats" replaced (or removed, for $null), for the cases the real file lacks.
 function New-ListFile([string] $Name, $Seats) {
@@ -853,11 +855,20 @@ foreach ($p in 'Bash(*.ssh*)', 'PowerShell(*.ssh*)') { Check ($qaDeny -ccontains
 $expectedQa = @($baseDeny | Where-Object { $qaGone -cnotcontains $_ })
 Check (($qaDeny -join '|') -ceq ($expectedQa -join '|')) "qa keeps every other deny rule, in order (got $($qaDeny.Count), expected $($expectedQa.Count))"
 Check ($qaDeny.Count -eq $baseDeny.Count - 6) "qa loses exactly 6 rules (got $($baseDeny.Count - $qaDeny.Count))"
-Check ((@($qa.permissions.allow) -join '|') -ceq (@($baseline.permissions.allow) -join '|')) "qa's allow list is unchanged"
-Check ((@($qa.permissions.ask) -join '|') -ceq (@($baseline.permissions.ask) -join '|')) "qa's ask list is unchanged"
+# qa's allow list: the shared one, then its own trusted-copy lines (#2621; review-qa-build-asks.test.ps1 checks them).
+$qaBase = @($qa.permissions.allow | Select-Object -First @($baseline.permissions.allow).Count)
+Check ((@($qaBase) -join '|') -ceq (@($baseline.permissions.allow) -join '|')) "qa's allow list starts with the shared one, unchanged"
+Check (@($qa.permissions.allow).Count -gt @($baseline.permissions.allow).Count) "qa's allow list adds its own trusted-copy lines after it"
+# Without a usable trusted folder review and QA don't start (#2621): their guard would ask for every fleet script.
+Check ($null -eq (Get-TrustedSeatRefusal @('review', 'qa') 'C:/t/scripts/fleet')) 'a usable trusted folder starts review and qa'
+Check ($null -eq (Get-TrustedSeatRefusal @('lead', 'dev1') '')) 'no usable trusted folder still starts the other seats'
+$why = Get-TrustedSeatRefusal @('dev1', 'review', 'qa') ''
+Check ($why -match 'mailbot\.review and mailbot\.qa' -and $why -match 'MAILCRANE_TRUSTED_DIR') "no usable trusted folder stops review and qa, naming MAILCRANE_TRUSTED_DIR (got $why)"
+$qaAsk = @($qa.permissions.ask); $baseAsk = @($baseline.permissions.ask)
+Check ($qaAsk.Count -gt $baseAsk.Count -and (($qaAsk[0..($baseAsk.Count - 1)]) -join '|') -ceq ($baseAsk -join '|')) "qa's ask list is the shared one, in order, then its own (#2621)"
 # Every other seat: byte for byte what the list without "seats" gives, and what no seat name gives.
 $noSeatJson = Get-MergedJson $noSeatsFile ''
-foreach ($seat in @($roles.Keys | Where-Object { $_ -ne 'qa' })) {
+foreach ($seat in @($roles.Keys | Where-Object { $_ -notin 'qa', 'review' })) {
     $j = Get-MergedJson $listFile $seat
     Check ($j -ceq $noSeatJson) "$seat's settings are byte for byte the same as without `"seats`""
 }
