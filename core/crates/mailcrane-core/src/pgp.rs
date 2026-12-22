@@ -199,7 +199,8 @@ pub fn import(
 /// [`import`] for several inputs at once, each parsed on its own (an input may hold one armored
 /// block only). Every input is parsed, checked and wrapped before anything is written, and all of
 /// them are written in one transaction, so a bad input stores nothing from the others (#1666
-/// review). The passphrase is tried on every secret key.
+/// review). The key count and unlock-cost limits apply to all the inputs together, and no key is
+/// unlocked until every input has parsed. The passphrase is tried on every secret key.
 pub fn import_all(
     store: &Store,
     kw: &dyn KeyWrap,
@@ -213,22 +214,31 @@ pub fn import_all(
         Public(Vec<u8>),
         Secret(SecretKeyMaterial),
     }
-    let mut ready = Vec::new();
+    // Every input parsed, and the limits checked over all of them together, before any key is
+    // unlocked: several files can't add up past what one may cost (#1666 self-review).
+    let mut keys = Vec::new();
     for input in inputs {
-        let keys = mailcrane_pgp::parse_keys(input)?;
-        // Before any key derivation: a hostile file can't keep the phone busy for minutes.
-        mailcrane_pgp::check_unlock_cost(&keys)?;
-        for key in keys {
-            // Every user id packet, verified or not: an unsigned one is stored too.
-            check_test_user_ids(key.all_user_ids().iter().map(Vec::as_slice))?;
-            ready.push(match key.secret_state() {
-                SecretState::None => Ready::Public(key.public_key_bytes()?),
-                SecretState::Stubbed => return Err(KeyError::StubbedSecret.into()),
-                SecretState::Unlocked | SecretState::Locked => {
-                    Ready::Secret(mailcrane_pgp::unlock(key, passphrase)?)
-                }
-            });
+        keys.extend(mailcrane_pgp::parse_keys(input)?);
+        if keys.len() > mailcrane_pgp::MAX_KEYS {
+            return Err(KeyError::TooManyKeys {
+                max: mailcrane_pgp::MAX_KEYS,
+            }
+            .into());
         }
+    }
+    // Before any key derivation: a hostile file can't keep the phone busy for minutes.
+    mailcrane_pgp::check_unlock_cost(&keys)?;
+    let mut ready = Vec::new();
+    for key in keys {
+        // Every user id packet, verified or not: an unsigned one is stored too.
+        check_test_user_ids(key.all_user_ids().iter().map(Vec::as_slice))?;
+        ready.push(match key.secret_state() {
+            SecretState::None => Ready::Public(key.public_key_bytes()?),
+            SecretState::Stubbed => return Err(KeyError::StubbedSecret.into()),
+            SecretState::Unlocked | SecretState::Locked => {
+                Ready::Secret(mailcrane_pgp::unlock(key, passphrase)?)
+            }
+        });
     }
     // Merged and wrapped in memory first, so a failure here (a wrap error, a stored copy that won't
     // merge) stores nothing; then every write in one transaction (AGENTS.md §3, #857 review).
