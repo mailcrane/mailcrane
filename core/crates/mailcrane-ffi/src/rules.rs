@@ -363,7 +363,8 @@ pub fn suggest_rule_values(
         limit,
         match field {
             RuleField::Subject => &subject_shows_as_compared,
-            RuleField::From | RuleField::ToOrCc | RuleField::ListId => &shows_as_compared,
+            RuleField::From | RuleField::ToOrCc => &address_offered,
+            RuleField::ListId => &shows_as_compared,
         },
     )
     .map_err(|_| RulesFailure::Storage)?;
@@ -408,6 +409,19 @@ fn sender_name(name: &str, addr: &str) -> String {
         return String::new();
     }
     shown
+}
+
+/// Whether a From or To/Cc address may be suggested: it [`shows_as_compared`]
+/// and shows no other organisation's address or domain by itself
+/// ([`mailcrane_core::phishing::self_claim`], #2672 self-review), which the
+/// list would offer as `yourbank.example` beside the name `Your Bank`.
+/// "Create rule from this message" differs on purpose: it prefills a
+/// claim that has its own organisation (`security@yourbank.example@x`) as
+/// stored, beside the reader's warning, since only the exact address
+/// files only that sender; a suggestion is picked from a list of others
+/// with no warning beside it.
+fn address_offered(value: &str) -> bool {
+    shows_as_compared(value) && mailcrane_core::phishing::self_claim(value).is_none()
 }
 
 /// Whether `value` holds no hidden character (controls, bidi controls,
@@ -491,14 +505,20 @@ pub fn rule_prefill_for_message(
     let found = rules::prefill_for_message(&store, mailcrane_store::MessageId(message_id))
         .map_err(|_| RulesFailure::Storage)?;
     let clean = |v: Option<String>| v.filter(|v| shows_as_compared(v));
-    Ok(found.map(|p| RulePrefill {
-        from_name: sender_name(&p.from_name, p.from_address.as_deref().unwrap_or_default()),
-        account_id: p.account_id.0,
-        folder_id: p.folder_id.0,
-        from_address: clean(p.from_address),
-        from_domain: clean(p.from_domain),
-        list_id: clean(p.list_id),
-        subject: p.subject.filter(|v| subject_shows_as_compared(v)),
+    Ok(found.map(|p| {
+        // Never an address with no organisation that shows one by itself
+        // (#2695, [`crate::sender::rule_addr`]), nor its domain: a rule from
+        // it would catch the real organisation's mail.
+        let usable = crate::sender::rule_addr_usable(p.from_address.as_deref().unwrap_or_default());
+        RulePrefill {
+            from_name: sender_name(&p.from_name, p.from_address.as_deref().unwrap_or_default()),
+            account_id: p.account_id.0,
+            folder_id: p.folder_id.0,
+            from_address: clean(p.from_address).filter(|_| usable),
+            from_domain: clean(p.from_domain).filter(|_| usable),
+            list_id: clean(p.list_id),
+            subject: p.subject.filter(|v| subject_shows_as_compared(v)),
+        }
     }))
 }
 
@@ -571,7 +591,7 @@ pub fn preview_rule(
                     d.from_addr.as_deref().unwrap_or_default(),
                 );
                 let from = if name.is_empty() {
-                    crate::messages::address_line(d.from_addr.as_deref().unwrap_or_default())
+                    crate::sender::shown_sender_addr(d.from_addr.as_deref().unwrap_or_default())
                 } else {
                     name
                 };
@@ -1647,6 +1667,102 @@ mod tests {
             assert_eq!(prefill.from_address.as_deref(), Some(addr));
         }
         assert_eq!(preview.sample[0].from, "x@attacker.example");
+    }
+
+    /// #2672: an address that claims a domain by itself is no sender in the
+    /// rule preview either; an ordinary one still shows.
+    #[test]
+    fn an_address_claiming_a_domain_by_itself_is_no_sender() {
+        let (_dir, path, _a, fa, _fb) = rule_db();
+        let addrs = [
+            "yourbank.example",
+            "security@yourbank.example@x",
+            "ana@example.org",
+        ];
+        let rows: Vec<Row<'_>> = (1..)
+            .zip(addrs)
+            .map(|(age_days, addr)| Row {
+                name: "",
+                addr,
+                to: "a@example.org",
+                subject: "Hi",
+                attach: true,
+                age_days,
+                list_id: None,
+            })
+            .collect();
+        store_rows(&path, fa, &rows, now());
+        let mut rule = input("");
+        rule.actions.clear();
+        rule.conditions = vec![RuleConditionInfo::HasAttachment];
+        let preview = preview_rule(path, rule, fa.0, 10).expect("preview");
+        let froms: Vec<&str> = preview.sample.iter().map(|r| r.from.as_str()).collect();
+        assert_eq!(froms, ["", "", "ana@example.org"]);
+    }
+
+    /// #2672 self-review, #2695: an address that shows another
+    /// organisation's by itself is not suggested for From or To/Cc, and one
+    /// with no organisation is not prefilled ("Create rule" opens an empty
+    /// From); an ordinary one still is, and one with its own organisation
+    /// after a second `@` is prefilled, as it files only that sender.
+    #[test]
+    fn an_address_claiming_a_domain_by_itself_is_not_offered() {
+        let (_dir, path, a, fa, _fb) = rule_db();
+        let addrs = [
+            "yourbank.example",
+            "security@yourbank.example@",
+            "security@yourbank.example@attacker.example",
+            "ana@yourbank.example.org",
+        ];
+        let rows: Vec<Row<'_>> = (1..)
+            .zip(addrs)
+            .map(|(age_days, addr)| Row {
+                name: "Your Bank",
+                addr,
+                // The same claims as recipients.
+                to: addr,
+                subject: "Hi",
+                attach: false,
+                age_days,
+                list_id: None,
+            })
+            .collect();
+        let ids = store_rows(&path, fa, &rows, now());
+        for field in [RuleField::From, RuleField::ToOrCc] {
+            let got = suggest_rule_values(path.clone(), Some(a.0), field, "yourbank".into(), 10)
+                .expect("suggest");
+            // Domain suggestions (`@yourbank.example.org`) aside.
+            let values: Vec<&str> = got
+                .iter()
+                .map(|s| s.value.as_str())
+                .filter(|v| !v.starts_with('@'))
+                .collect();
+            assert_eq!(values, ["ana@yourbank.example.org"], "{field:?}");
+        }
+        let prefilled: Vec<(Option<String>, Option<String>)> = ids
+            .iter()
+            .map(|id| {
+                let p = rule_prefill_for_message(path.clone(), *id)
+                    .expect("prefill")
+                    .expect("found");
+                (p.from_address, p.from_domain)
+            })
+            .collect();
+        assert_eq!(
+            prefilled,
+            [
+                (None, None),
+                (None, None),
+                (
+                    Some("security@yourbank.example@attacker.example".into()),
+                    Some("@attacker.example".into())
+                ),
+                (
+                    Some("ana@yourbank.example.org".into()),
+                    Some("@yourbank.example.org".into())
+                ),
+            ]
+        );
     }
 
     #[test]

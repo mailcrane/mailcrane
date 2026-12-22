@@ -18,6 +18,9 @@ pub struct DisplayNameWarning {
     pub claimed: String,
     /// The address the message is really from.
     pub actual: String,
+    /// The claim is in the From address itself, before its last `@`, not in
+    /// the name (#2672 review): `security@yourbank.example@x`.
+    pub in_address: bool,
 }
 
 /// Rule C for one From address: `name` decoded, `email` the real address.
@@ -27,6 +30,22 @@ pub fn display_name_warning(name: &str, email: &str) -> Option<DisplayNameWarnin
     Some(DisplayNameWarning {
         claimed,
         actual: email.chars().take(MAX_SHOWN_CHARS).collect(),
+        in_address: false,
+    })
+}
+
+/// Rule C for a From address that claims another organisation by itself
+/// through a second `@` (#2672 review): `security@yourbank.example@x` shows
+/// the bank's address but comes from `x`, whatever its name says. `None`
+/// without an organisation after the last `@` (nothing to set the claim
+/// against: clients then show no sender, [`self_claim`]) or without a claim.
+pub fn address_claim_warning(email: &str) -> Option<DisplayNameWarning> {
+    real_org(email)?;
+    let claimed = self_claim(email)?;
+    Some(DisplayNameWarning {
+        claimed,
+        actual: email.chars().take(MAX_SHOWN_CHARS).collect(),
+        in_address: true,
     })
 }
 
@@ -53,11 +72,68 @@ pub fn unbacked_claim(name: &str, email: &str) -> Option<String> {
     claimed_in(name, None)
 }
 
+/// The address or bare domain an address with no organisation shows by
+/// itself (#2672): `yourbank.example` or `security@yourbank.example@`, which
+/// a mail parser can return for `<yourbank.example>`. Shown as the sender,
+/// it would claim that organisation with nothing to check it against, so
+/// it must not show. With an organisation, an address claims one only
+/// through a second `@` (#2672 self-review): `security@yourbank.example@x`
+/// shows the bank's address before its last `@`, which is checked as a
+/// name would be against the address. `None` for an address that shows no
+/// other organisation's (`john.smith@example.com`: a local part without an
+/// `@` is never read as a domain).
+pub fn self_claim(addr: &str) -> Option<String> {
+    // Each hidden character a U+FFFD, as the name check reads the address
+    // (#2672 review): IDNA would drop one after the last `@`, making
+    // `security@yourbank.example@yourbank.example\u{AD}` the bank's own.
+    // Blanks around the address name nothing (self-review): kept, they
+    // would make `ann@example.org ` another organisation than its own.
+    let addr = &mailcrane_mime::address_chars(addr.trim());
+    // `yourbank.example@` (or `@@`, or with blanks after) has no
+    // organisation (blanks may read as one) and no address token either, so
+    // the bare domain is read with those trailing characters trimmed, and
+    // checked as a name would be (#2672 review).
+    let trimmed = addr.trim_end_matches(|c: char| c == '@' || c.is_whitespace());
+    let trimmed_claim = || {
+        if trimmed == addr {
+            return None;
+        }
+        unbacked_claim(trimmed, addr)
+            .or_else(|| display_name_warning(trimmed, addr).map(|w| w.claimed))
+    };
+    unbacked_claim(addr, addr)
+        .or_else(trimmed_claim)
+        .or_else(|| {
+            let (local, _) = addr.rsplit_once('@')?;
+            // Any `@` the name check reads as one, fullwidth and small
+            // included (self-review), as `normalise` maps them.
+            if !local.contains(['@', '\u{FF20}', '\u{FE6B}']) {
+                return None;
+            }
+            display_name_warning(local, addr).map(|w| w.claimed)
+        })
+}
+
+/// The domain after the last `@` of `email` as the checks read it, `None`
+/// when it names no organisation (#2672 self-review): the address with the
+/// blanks around it trimmed and each hidden character a U+FFFD, as
+/// [`self_claim`] reads it, so `x@yourbank.example\u{AD}` is never the
+/// bank's (IDNA would drop the soft hyphen) and the domain shown is the one
+/// checked. A domain of blanks and hidden characters only names nothing.
+pub fn real_domain(email: &str) -> Option<String> {
+    let email = mailcrane_mime::address_chars(email.trim());
+    let (_, domain) = email.rsplit_once('@')?;
+    if domain.chars().all(|c| c.is_whitespace() || c == '\u{FFFD}') {
+        return None;
+    }
+    let domain = domain.to_owned();
+    (!org_domain(&ascii_domain(&domain)).is_empty()).then_some(domain)
+}
+
 /// The organisation of the domain after the last `@` of `email`, or `None`
-/// without one.
+/// without one ([`real_domain`]).
 fn real_org(email: &str) -> Option<String> {
-    let (_, real_domain) = email.rsplit_once('@')?;
-    Some(org_domain(&ascii_domain(real_domain))).filter(|o| !o.is_empty())
+    real_domain(email).map(|d| org_domain(&ascii_domain(&d)))
 }
 
 /// What `name` claims from outside `real_org` (`None`: from anywhere), cut

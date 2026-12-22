@@ -289,3 +289,25 @@ fn a_google_accounts_trusted_sender_follows_gmails_own_header() {
     assert!(!images_allowed_for(&store, account, &m, None, false).expect("read"));
     assert!(image_trust_offer_for(&parsed("auth-gmail-forged-second.eml"), None, true).is_none());
 }
+
+/// #2672 self-review: a From address that shows another organisation's by
+/// itself, here through a fullwidth `@` in its local part, gets no offer:
+/// "Always load images from" would name the bank's address. Its plain form
+/// still does.
+#[test]
+fn an_address_claiming_another_organisation_gets_no_offer() {
+    let raw = std::fs::read(format!(
+        "{}/../../../tests/fixtures/mime/trusted-images-pass.eml",
+        env!("CARGO_MANIFEST_DIR")
+    ))
+    .expect("fixture");
+    let raw = String::from_utf8(raw).expect("utf-8");
+    for (from, offered) in [
+        ("security\u{FF20}yourbank.example@Example.NET", false),
+        ("security.yourbank@Example.NET", true),
+    ] {
+        let m = mailcrane_mime::parse_message(raw.replacen("Ana@Example.NET", from, 1).as_bytes())
+            .expect("parses");
+        assert_eq!(image_trust_offer(&m, None).is_some(), offered, "{from}");
+    }
+}

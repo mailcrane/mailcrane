@@ -177,16 +177,24 @@ impl From<core::InviteState> for InviteCard {
             location: display_line(i.location.as_deref().unwrap_or_default()),
             start: i.start.map(Into::into),
             end: i.end.map(Into::into),
-            organizer: i.organizer.map(|o| InvitePerson {
-                // "" for a name that shows nothing (#2625) or that claims
-                // another organisation's address than the organizer's
-                // (#2660), so the card shows the address alone.
-                name: crate::sender::shown_sender_name(
-                    o.name.as_deref().unwrap_or_default(),
-                    &o.address,
-                ),
-                email: crate::messages::address_line(&o.address),
-            }),
+            // None when neither the name nor the address shows anything, so
+            // the card never prints an empty "Organiser:" (#2672 review).
+            organizer: i
+                .organizer
+                .map(|o| InvitePerson {
+                    // "" for a name that shows nothing (#2625) or that claims
+                    // another organisation's address than the organizer's
+                    // (#2660), so the card shows the address alone.
+                    name: crate::sender::shown_sender_name(
+                        o.name.as_deref().unwrap_or_default(),
+                        &o.address,
+                    ),
+                    // As the reader shows the sender's (#2672 self-review): an
+                    // address claiming another organisation by itself shows only
+                    // its real domain, or nothing without one.
+                    email: crate::sender::reader_addr(&o.address),
+                })
+                .filter(|o| !(o.name.is_empty() && o.email.is_empty())),
             recurrence: i.recurrence.as_deref().map(display_line),
             changed_occurrence: i.changed_occurrence,
             cancelled: i.cancelled || i.method == mime::Method::Cancel,

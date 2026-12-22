@@ -348,6 +348,123 @@ fn a_name_with_no_address_claims_nothing() {
     assert_eq!(unbacked_claim("ceo@example.com", "x@example.com"), None);
 }
 
+/// #2672: an address with no organisation that shows one by itself.
+#[test]
+fn an_address_without_an_organisation_can_claim_one_itself() {
+    for (addr, want) in [
+        ("yourbank.example", "yourbank.example"),
+        ("security@yourbank.example@", "security@yourbank.example"),
+        ("YourBank.Example.", "yourbank.example"),
+        // Trailing `@`s and blanks hide no bare domain (#2672 review).
+        ("yourbank.example@", "yourbank.example"),
+        ("yourbank.example@@", "yourbank.example"),
+        ("yourbank.example@ ", "yourbank.example"),
+        // A hidden character after the last `@` makes it another
+        // organisation, as for a name (#2672 review).
+        (
+            "security@yourbank.example@yourbank.example\u{AD}",
+            "security@yourbank.example",
+        ),
+        // Anything after the last `@` is an organisation (self-review).
+        ("security@yourbank.example@x", "security@yourbank.example"),
+        ("security@yourbank.example@ ", "security@yourbank.example"),
+        (
+            "security@yourbank.example@\u{AD}",
+            "security@yourbank.example",
+        ),
+        (
+            "\"security@yourbank.example\"@attacker.example",
+            "security@yourbank.example",
+        ),
+        // A fullwidth or small `@` reads as one, as in a name (self-review).
+        (
+            "\"security\u{FF20}yourbank.example\"@attacker.example",
+            "security@yourbank.example",
+        ),
+        (
+            "\"security\u{FE6B}yourbank.example\"@attacker.example",
+            "security@yourbank.example",
+        ),
+    ] {
+        assert_eq!(self_claim(addr).as_deref(), Some(want), "{addr:?}");
+    }
+    for addr in [
+        "",
+        "no-at-sign",
+        "x@",
+        "undisclosed-recipients:;",
+        "x@attacker.example",
+        "security@yourbank.example",
+        "john.smith@example.com",
+        "\"john.smith\"@example.com",
+        "\"a@example.com\"@example.com",
+        "security@yourbank.example@yourbank.example",
+        "@",
+        "@@",
+        // Blanks around an address are no other organisation (self-review).
+        "ann@example.org ",
+        " ann@example.org",
+        "ann@example.org\u{A0}",
+    ] {
+        assert_eq!(self_claim(addr), None, "{addr:?}");
+    }
+}
+
+/// #2672 review: an address that claims another organisation through a
+/// second `@` warns by itself, with the address as the real sender; one
+/// with no organisation, or no claim, doesn't.
+#[test]
+fn an_address_claiming_another_organisation_warns() {
+    let w = address_claim_warning("security@yourbank.example@attacker.example").expect("warns");
+    assert_eq!(w.claimed, "security@yourbank.example");
+    assert_eq!(w.actual, "security@yourbank.example@attacker.example");
+    assert!(w.in_address);
+    for addr in [
+        "yourbank.example",
+        "security@yourbank.example@",
+        "x@attacker.example",
+        "security@yourbank.example@yourbank.example",
+    ] {
+        assert_eq!(address_claim_warning(addr), None, "{addr:?}");
+    }
+    let name = display_name_warning("ceo@example.com", "x@example.net").expect("warns");
+    assert!(!name.in_address);
+}
+
+/// #2672 self-review: the organisation is read from the address as the
+/// claim is, trimmed and with each hidden character a U+FFFD, so the domain
+/// shown is the one checked; one of blanks or hidden characters only is no
+/// organisation.
+#[test]
+fn the_real_domain_is_read_as_the_claim_is() {
+    for addr in [
+        "security@yourbank.example@\u{AD}",
+        "security@yourbank.example@ ",
+        "security@yourbank.example@\u{200B} \u{AD}",
+        "x@",
+        "no-at-sign",
+    ] {
+        assert_eq!(real_domain(addr), None, "{addr:?}");
+        assert_eq!(address_claim_warning(addr), None, "{addr:?}");
+    }
+    assert_eq!(
+        real_domain("security@yourbank.example@yourbank.example\u{AD}").as_deref(),
+        Some("yourbank.example\u{FFFD}")
+    );
+    assert!(address_claim_warning("security@yourbank.example@yourbank.example\u{AD}").is_some());
+    assert_eq!(
+        real_domain(" ann@example.org ").as_deref(),
+        Some("example.org")
+    );
+    // A hidden character in the real domain makes it another organisation
+    // for a name too: IDNA would drop it.
+    assert!(display_name_warning("yourbank.example", "x@yourbank.example\u{AD}").is_some());
+    assert_eq!(
+        display_name_warning("yourbank.example", "x@yourbank.example "),
+        None
+    );
+}
+
 #[test]
 fn a_bare_domain_with_a_trailing_dot_warns() {
     assert_eq!(

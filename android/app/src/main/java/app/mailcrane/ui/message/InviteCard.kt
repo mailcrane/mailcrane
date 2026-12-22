@@ -344,11 +344,12 @@ internal fun InviteCardView(
                 )
             }
             card.organizer?.let { o ->
+                // A blank address (one claiming another organisation by itself, #2672) shows the name alone.
                 val who =
-                    if (o.name.isBlank()) {
-                        ltrIsolate(o.email)
-                    } else {
-                        stringResource(R.string.invite_person, isolate(o.name), ltrIsolate(o.email))
+                    when {
+                        o.name.isBlank() -> ltrIsolate(o.email)
+                        o.email.isBlank() -> isolate(o.name)
+                        else -> stringResource(R.string.invite_person, isolate(o.name), ltrIsolate(o.email))
                     }
                 Text(stringResource(R.string.invite_organizer, who), style = MaterialTheme.typography.bodyMedium)
             }

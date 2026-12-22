@@ -86,7 +86,9 @@ fn normalize_domain(domain: &str) -> Option<String> {
 
 /// The message's From, when it is authenticated: exactly one From address,
 /// and the provider's trusted results say DKIM or DMARC passed for exactly its
-/// domain. `provider_authserv_id` is the account's setting (M5-08).
+/// domain. `provider_authserv_id` is the account's setting (M5-08). Never
+/// for an address that shows another organisation's by itself
+/// ([`crate::phishing::self_claim`], #2672), so neither is it trusted.
 pub fn image_trust_offer(
     parsed: &ParsedMessage,
     provider_authserv_id: Option<&str>,
@@ -105,6 +107,12 @@ pub fn image_trust_offer_for(
     let [from] = parsed.from.as_slice() else {
         return None;
     };
+    // An address that shows another organisation's by itself
+    // (`security\u{FF20}yourbank.example@x`, #2672 self-review) is never
+    // offered: "Always load images from" would name the bank's address.
+    if crate::phishing::self_claim(&from.email).is_some() {
+        return None;
+    }
     let address = normalize(TrustKind::Address, &from.email)?;
     let domain = address.rsplit_once('@')?.1.to_owned();
     let header = crate::phishing::trusted_header(&parsed.trace, provider_authserv_id, gmail)?;

@@ -50,7 +50,9 @@ pub struct UnsubscribeMailto {
 /// How a message can be unsubscribed from, best first.
 #[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
 pub struct UnsubscribeInfo {
-    /// The sender's address, for "Unsubscribe from …?".
+    /// The sender's address, for "Unsubscribe from …?"; `""` for one that
+    /// claims another organisation by itself (#2672 review): the app then
+    /// names no sender.
     pub sender: String,
     /// One-click is possible (the sender asks for it and the message is
     /// authenticated).
@@ -71,7 +73,7 @@ pub fn unsubscribe_options(
     let store = Store::open(&db_path).map_err(|_| UnsubscribeFailure::Storage)?;
     let options = unsubscribe::unsubscribe_options(&store, MessageId(message_id))?;
     Ok(options.map(|o| UnsubscribeInfo {
-        sender: crate::messages::address_line(&o.sender),
+        sender: crate::sender::shown_sender_addr(&o.sender),
         one_click: o.one_click.is_some(),
         mailto: o.mailto.map(|m| UnsubscribeMailto {
             address: m.address,
@@ -119,6 +121,30 @@ mod tests {
             UnsubscribeFailure::from(UnsubscribeError::Store(StoreError::Invalid { field: "x" })),
             UnsubscribeFailure::Storage
         );
+    }
+
+    /// #2672 review: the dialog names no sender whose address claims
+    /// another organisation by itself; an ordinary one still shows.
+    #[test]
+    fn an_address_claiming_a_domain_by_itself_names_no_sender() {
+        use crate::messages::tests::{setup, with_body};
+        let (_dir, path, folder) = setup();
+        let senders = [
+            ("<yourbank.example>", ""),
+            ("<security@yourbank.example@attacker.example>", ""),
+            ("<news@example.net>", "news@example.net"),
+        ];
+        for (uid, (from, want)) in (1..).zip(senders) {
+            let raw = format!(
+                "From: Your Bank {from}\r\nTo: a@example.org\r\nSubject: News\r\n\
+                 List-Unsubscribe: <mailto:leave@example.net>\r\n\r\nHello\r\n"
+            );
+            let id = with_body(&path, folder, uid, raw.as_bytes());
+            let info = unsubscribe_options(path.clone(), id)
+                .expect("options")
+                .expect("offered");
+            assert_eq!(info.sender, want, "{from}");
+        }
     }
 
     #[test]

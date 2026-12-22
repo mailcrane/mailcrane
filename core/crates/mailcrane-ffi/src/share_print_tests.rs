@@ -341,3 +341,36 @@ fn print_of_an_empty_body_is_the_header() {
     assert!(!doc.contains("<pre"));
     assert_eq!(share(&path, id).text, "");
 }
+
+/// #2672 self-review: the printout names the stored addresses, hidden
+/// characters marked, even where the reader shows only an address's real
+/// domain (a claim through a second `@`) or nothing (one with no
+/// organisation): a printout is a record of what the message says.
+#[test]
+fn print_names_the_stored_addresses() {
+    let (_dir, path, folder) = setup();
+    let mut row = header(folder, 1, 1_795_593_600);
+    row.from_name = Some("Your Bank".into());
+    row.from_addr = Some("security@yourbank.example@attacker.example".into());
+    let raw = "From: Your Bank <\"security@yourbank.example\"@attacker.example>\r\n\
+               To: <yourbank.example>, Bob <bob@example.com>\r\n\
+               Cc: Cy <\"cy@yourbank.example\"@attacker\u{AD}.example>\r\n\
+               Subject: Hi\r\nMIME-Version: 1.0\r\n\
+               Content-Type: text/html; charset=utf-8\r\n\r\n<p>Body</p>\r\n";
+    let id = with_header_and_body(&path, &row, raw.as_bytes());
+    let m = get_message(path.clone(), id, false).expect("message");
+    assert_eq!(m.from.email, "attacker.example");
+    let doc = print(&path, id, false);
+    assert!(
+        doc.contains("Your Bank &lt;security@yourbank.example@attacker.example&gt;"),
+        "{doc}"
+    );
+    assert!(
+        doc.contains("yourbank.example, Bob &lt;bob@example.com&gt;"),
+        "{doc}"
+    );
+    assert!(
+        doc.contains("Cy &lt;&quot;cy@yourbank.example&quot;@attacker\u{FFFD}.example&gt;"),
+        "{doc}"
+    );
+}
