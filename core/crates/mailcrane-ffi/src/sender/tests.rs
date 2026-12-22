@@ -402,6 +402,15 @@ fn the_reader_drops_a_look_alike_without_its_banner() {
     assert!(store
         .store_body(other_from, plain.as_bytes(), 1)
         .expect("body"));
+    let two_froms = store
+        .upsert_message_header(&header(folder, 5, LOOK_ALIKE, REAL))
+        .expect("insert");
+    let raw = format!(
+        "From: \"{LOOK_ALIKE}\" <{REAL}>\r\nFrom: \"security@otherbank.example\" <{REAL}>\r\nSubject: Hi\r\n\r\nHi\r\n"
+    );
+    assert!(store
+        .store_body(two_froms, raw.as_bytes(), 1)
+        .expect("body"));
     drop(store);
     let read = |id: mailcrane_store::MessageId| {
         crate::messages::get_message(path.clone(), id.0, false).expect("message")
@@ -414,6 +423,18 @@ fn the_reader_drops_a_look_alike_without_its_banner() {
     let m = read(with_body);
     assert!(m.sender_check.is_some());
     assert_eq!(m.from.name, LOOK_ALIKE);
+    // Two From headers: the parser reads the last, which claims another
+    // bank; the stored header names this one. The banner doesn't name the stored
+    // name's claim, so the name goes.
+    let m = read(two_froms);
+    assert_eq!(
+        m.sender_check
+            .and_then(|c| c.display_name_warning)
+            .map(|w| w.claimed)
+            .as_deref(),
+        Some("security@otherbank.example")
+    );
+    assert_eq!(m.from.name, "");
     let m = read(other_from);
     assert!(m
         .sender_check

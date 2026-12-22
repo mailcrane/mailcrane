@@ -1160,10 +1160,20 @@ pub(crate) fn get_message_with(
         .filter(|(_, keep)| *keep)
         .map(|(l, _)| l.info)
         .collect();
+    // The banner reads the body's own From, the name the stored header: they
+    // can differ (two From headers, or an ENVELOPE read another way), so the
+    // banner counts only when it names what the stored name claims.
     let banner = detail
         .sender_check
         .as_ref()
-        .is_some_and(|c| c.display_name_warning.is_some());
+        .and_then(|c| c.display_name_warning.as_ref())
+        .is_some_and(|w| {
+            crate::sender::name_claims(
+                d.from_name.as_deref().unwrap_or_default(),
+                d.from_addr.as_deref().unwrap_or_default(),
+                &w.claimed,
+            )
+        });
     if !banner {
         detail.from.name = row_name();
     }

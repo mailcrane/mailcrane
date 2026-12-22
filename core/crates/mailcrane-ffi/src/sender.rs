@@ -39,6 +39,16 @@ pub(crate) fn shown_sender_name(name: &str, addr: &str) -> String {
     shown
 }
 
+/// Whether `name`, from `addr`, claims `claimed` as the From check reads
+/// it (the raw name, then the shown one): the reader keeps a look-alike
+/// only beside the banner naming that claim (#2674).
+pub(crate) fn name_claims(name: &str, addr: &str, claimed: &str) -> bool {
+    let addr = mailcrane_mime::address_chars(addr);
+    [name, &name_line(name)]
+        .into_iter()
+        .any(|n| phishing::display_name_warning(n, &addr).is_some_and(|w| w.claimed == claimed))
+}
+
 /// The reader's sender name: [`name_line`], which keeps a look-alike of
 /// another organisation for the reader's banner to name, but `""` for a
 /// name that claims an address or domain with no usable address beside it
