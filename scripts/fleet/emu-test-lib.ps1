@@ -176,14 +176,26 @@ $heavyLog = Join-Path $dir 'heavy-log.txt'
 # another listener or outgoing connection as soon as this probe lets it go, so another test on the runner could
 # take it between two dev-mail starts. Ports outside that range are only taken by asking for them by number.
 $dynStart = 49152
+$dynCount = 16384
 try {
     $dyn = (& netsh int ipv4 show dynamicport tcp) -join ' '
     if ($dyn -match 'Start Port\s*:\s*(\d+)') { $dynStart = [int]$Matches[1] }
+    if ($dyn -match 'Number of Ports\s*:\s*(\d+)') { $dynCount = [int]$Matches[1] }
 } catch { }
+# The draw stays out of the range wherever it was moved (#2651 review): up to 20,000 ports below its start, none
+# under 10000; if fewer than 2,000 fit there, up to 20,000 above its end.
+$dynEnd = $dynStart + $dynCount
+$drawHi = [Math]::Min(40000, $dynStart)
+$drawLo = [Math]::Max(10000, $drawHi - 20000)
+if ($drawHi - $drawLo -lt 2000) {
+    $drawLo = $dynEnd
+    $drawHi = [Math]::Min(65536, $dynEnd + 20000)
+}
+if ($drawHi - $drawLo -lt 2000) { throw "no room for a test port outside the ephemeral range $dynStart-$($dynEnd - 1)" }
 $testPort = 0
 $rng = New-Object Random
 for ($i = 0; $i -lt 50 -and $testPort -eq 0; $i++) {
-    $try = $rng.Next(20000, $(if ($dynStart -gt 21000) { [Math]::Min(40000, $dynStart) } else { 40000 }))
+    $try = $rng.Next($drawLo, $drawHi)
     # On every IPv4 and IPv6 address, exclusively (#2650 self-review): a loopback-only probe would bind beside a
     # service that listens on 0.0.0.0 or [::] with that port.
     $free = $true
@@ -200,7 +212,7 @@ for ($i = 0; $i -lt 50 -and $testPort -eq 0; $i++) {
     }
     if ($free) { $testPort = $try }
 }
-if ($testPort -eq 0) { throw 'no free test port between 20000 and 40000 after 50 tries' }
+if ($testPort -eq 0) { throw "no free test port between $drawLo and $($drawHi - 1) after 50 tries" }
 function Test-TestPort {
     $c = New-Object Net.Sockets.TcpClient
     try { $c.Connect('127.0.0.1', $testPort); return $true } catch { return $false } finally { $c.Close() }
