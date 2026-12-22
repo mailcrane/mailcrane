@@ -245,12 +245,18 @@ pub fn import_all(
     for attempt in 0..RACE_ATTEMPTS {
         let policy = current_policy(store, account, policy, attempt)?;
         let mut batch = Batch::default();
+        // Every public part first, a secret's own too, and only then the secrets, each wrapped
+        // from its key's final merged copy: a public copy later in the import (a revocation, a new
+        // user id) reaches the wrapped secret as it reaches the stored row (#2659).
         for item in &ready {
             match item {
-                Ready::Public(bytes) => {
-                    batch.add_public(store, bytes)?;
-                }
-                Ready::Secret(secret) => batch.add_secret(store, kw, secret, account, policy)?,
+                Ready::Public(bytes) => batch.add_public(store, bytes)?,
+                Ready::Secret(secret) => batch.add_public(store, &secret.public_key_bytes()?)?,
+            };
+        }
+        for item in &ready {
+            if let Ready::Secret(secret) = item {
+                batch.wrap_secret(store, kw, secret, account, policy)?;
             }
         }
         if let Some(fingerprints) = batch.write(store, account, now)? {
@@ -290,8 +296,8 @@ impl Batch {
     }
 
     /// Merges the secret key's public part like [`Batch::add_public`], and wraps the secret
-    /// rebuilt with the merged signatures, so the unwrapped key never says less than the stored
-    /// public row (a revocation, a renewed expiry; #857 review).
+    /// ([`Batch::wrap_secret`]). For a batch of one secret; an import merges every public part
+    /// first.
     fn add_secret(
         &mut self,
         store: &Store,
@@ -300,7 +306,28 @@ impl Batch {
         account: Option<AccountId>,
         policy: WrapPolicy,
     ) -> Result<(), PgpError> {
-        let merged = self.add_public(store, &secret.public_key_bytes()?)?;
+        self.add_public(store, &secret.public_key_bytes()?)?;
+        self.wrap_secret(store, kw, secret, account, policy)
+    }
+
+    /// Wraps the secret rebuilt with the signatures of its key's merged public copy in this batch,
+    /// so the unwrapped key never says less than the stored public row (a revocation, a renewed
+    /// expiry; #857 review). Its public part must be in the batch already
+    /// ([`Batch::add_public`]); merge every public part of an import first, so the copy is the
+    /// final one (#2659).
+    fn wrap_secret(
+        &mut self,
+        store: &Store,
+        kw: &dyn KeyWrap,
+        secret: &SecretKeyMaterial,
+        account: Option<AccountId>,
+        policy: WrapPolicy,
+    ) -> Result<(), PgpError> {
+        let fingerprint = mailcrane_pgp::public_key_info(&secret.public_key_bytes()?)?.fingerprint;
+        let merged = match self.public.get(&fingerprint) {
+            Some((bytes, _)) => bytes.clone(),
+            None => self.add_public(store, &secret.public_key_bytes()?)?,
+        };
         let secret = secret.with_public_signatures(&merged)?;
         let fingerprint = secret.info().fingerprint.clone();
         // The secret is wrapped under its owner's setting ([`secret_owner`]), never a weaker one

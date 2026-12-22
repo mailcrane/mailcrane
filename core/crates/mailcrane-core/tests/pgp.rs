@@ -587,3 +587,42 @@ fn import_all_limits_the_keys_of_all_inputs_together() {
     ));
     assert!(pgp::list(&store).unwrap().is_empty(), "nothing stored");
 }
+
+/// #2659: a later public copy of the same key in one import (here a second input of
+/// `import_all`) is merged before the secret is wrapped, so the unwrapped key says what the stored
+/// row says; the order of the inputs doesn't matter, and both happen in one write.
+#[test]
+fn a_later_public_copy_in_the_same_import_reaches_the_wrapped_secret() {
+    let secret = mailcrane_pgp::generate("Hal <hal@example.org>").unwrap();
+    let fpr = secret.info().fingerprint.clone();
+    let revoked = revoked_public(&secret);
+    let secret_first: [&[u8]; 2] = [secret.expose(), &revoked];
+    let public_first: [&[u8]; 2] = [&revoked, secret.expose()];
+    for inputs in [secret_first, public_first] {
+        let store = Store::open_in_memory().unwrap();
+        let kw = MemoryKeyWrap::new();
+        let fprs =
+            pgp::import_all(&store, &kw, &inputs, None, None, WrapPolicy::Plain, NOW).unwrap();
+        assert_eq!(fprs, std::slice::from_ref(&fpr));
+        assert!(pgp::list(&store).unwrap()[0].info.revoked, "the stored row");
+        assert!(
+            pgp::secret_key(&store, &kw, &fpr).unwrap().info().revoked,
+            "the unwrapped key says what the stored row says"
+        );
+    }
+}
+
+/// #2659: two copies of the same secret in one import, the public copy with the revocation
+/// between them: the secret stored is wrapped from the final merged key either way.
+#[test]
+fn two_secret_copies_around_a_public_copy_store_one_merged_secret() {
+    let secret = mailcrane_pgp::generate("Ida <ida@example.org>").unwrap();
+    let fpr = secret.info().fingerprint.clone();
+    let revoked = revoked_public(&secret);
+    let store = Store::open_in_memory().unwrap();
+    let kw = MemoryKeyWrap::new();
+    let inputs: [&[u8]; 3] = [secret.expose(), &revoked, secret.expose()];
+    pgp::import_all(&store, &kw, &inputs, None, None, WrapPolicy::Plain, NOW).unwrap();
+    assert_eq!(pgp::list(&store).unwrap().len(), 1);
+    assert!(pgp::secret_key(&store, &kw, &fpr).unwrap().info().revoked);
+}
