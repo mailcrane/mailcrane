@@ -40,12 +40,31 @@ pub fn suggest_contacts(
     limit: u32,
 ) -> Result<Vec<ContactSuggestion>, ContactsFailure> {
     let store = Store::open(&db_path).map_err(|_| ContactsFailure::Storage)?;
-    let limit = usize::try_from(limit).unwrap_or(contacts::MAX_SUGGESTIONS);
-    let found = contacts::suggest(&store, account_id.map(AccountId), &prefix, limit, now())
-        .map_err(|_| ContactsFailure::Storage)?;
+    let limit = usize::try_from(limit)
+        .unwrap_or(contacts::MAX_SUGGESTIONS)
+        .min(contacts::MAX_SUGGESTIONS);
+    // Every match, so the ones dropped below don't leave the list short.
+    let found = contacts::suggest(
+        &store,
+        account_id.map(AccountId),
+        &prefix,
+        contacts::MAX_SUGGESTIONS,
+        now(),
+    )
+    .map_err(|_| ContactsFailure::Storage)?;
+    let query = contacts::fold(prefix.trim());
     Ok(found
         .into_iter()
-        .map(|s| ContactSuggestion {
+        .filter_map(|s| {
+            let name = crate::sender::shown_sender_name(&s.name, &s.email);
+            // A name that isn't shown (it claims another organisation's
+            // address, #2660 self-review) doesn't match either: typing
+            // "security@yourb" must not offer the attacker's address with
+            // no name beside it, as if it completed what was typed.
+            (!name.is_empty() || contacts::fold(&s.email).starts_with(&query)).then_some((s, name))
+        })
+        .take(limit)
+        .map(|(s, name)| ContactSuggestion {
             // As every address the app shows (#2561 self-review): a hidden
             // character is a visible U+FFFD, never dropped into a clean
             // look-alike of another address.
@@ -53,7 +72,7 @@ pub fn suggest_contacts(
             // "" for a name that shows nothing (#2625) or that claims another
             // organisation's address than this one (#2660), so the address
             // shows alone, as in the message list.
-            name: crate::sender::shown_sender_name(&s.name, &s.email),
+            name,
             email: s.email,
         })
         .collect())
@@ -145,12 +164,12 @@ mod tests {
     #[test]
     fn a_name_claiming_another_address_is_no_name() {
         for (name, addr, prefix, want) in [
-            ("security@yourbank.example", "x@attacker.example", "sec", ""),
-            ("SECURITY@YourBank.Example", "y@attacker.example", "sec", ""),
+            ("security@yourbank.example", "x@attacker.example", "x@", ""),
+            ("SECURITY@YourBank.Example", "y@attacker.example", "y@", ""),
             (
                 "security@b\u{fc}cher.example",
                 "z@attacker.example",
-                "sec",
+                "z@",
                 "",
             ),
             (
@@ -182,5 +201,28 @@ mod tests {
             assert_eq!(one.email, addr, "{name:?}");
             assert_eq!(one.name, want, "{name:?}");
         }
+    }
+
+    /// #2660 self-review: a name that isn't shown doesn't match either, so
+    /// typing the address it claims offers nothing, while the real address
+    /// and an ordinary name still match.
+    #[test]
+    fn a_name_that_is_not_shown_does_not_match() {
+        let (_dir, path) = received_from(&[
+            ("security@yourbank.example", "x@attacker.example"),
+            ("Your Bank", "help@yourbank.example"),
+        ]);
+        let emails = |prefix: &str| -> Vec<String> {
+            suggest_contacts(path.clone(), None, prefix.into(), 8)
+                .expect("suggest")
+                .into_iter()
+                .map(|s| s.email)
+                .collect()
+        };
+        assert!(emails("security@yourb").is_empty());
+        assert!(emails("yourbank").is_empty());
+        assert_eq!(emails("bank"), ["help@yourbank.example"]);
+        assert_eq!(emails("x@att"), ["x@attacker.example"]);
+        assert_eq!(emails("your"), ["help@yourbank.example"]);
     }
 }
