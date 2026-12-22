@@ -13,11 +13,13 @@ use mailcrane_core::compose::{ComposeDraft, ComposeSecurity, Scheme, SendError};
 use mailcrane_core::outbox::enqueue_protected_with;
 use mailcrane_core::pgp::autocrypt::Recommendation;
 use mailcrane_core::pgp::Security as Wanted;
+use mailcrane_core::smime::open::{open_protected, SmimeKeys};
 use mailcrane_core::smime::{self, ChoiceReason, SchemeChoice, SmimeKeyOps, SmimeProtectError};
 use mailcrane_mime::{Address, OutgoingMessage};
-use mailcrane_smime::test_ops::TestKeyOps;
+use mailcrane_smime::test_ops::{TestChainValidator, TestKeyOps};
 use mailcrane_smime::{
-    parse_content_info, CmsContent, CmsIdentifier, EnvelopedSummary, KeyTransport, RecipientSummary,
+    parse_content_info, ChainStatus, CmsContent, CmsIdentifier, EnvelopedSummary, KeyTransport,
+    OwnKey, RecipientSummary, SmimeKeyStore, MAX_CERTS_PER_MESSAGE,
 };
 use mailcrane_store::{AccountId, NewAccount, Security, Store};
 use mailcrane_testkit::MemoryKeyWrap;
@@ -775,4 +777,351 @@ fn choose_scheme_follows_protect_for_the_signer_and_the_senders_copy() {
     let serials: Vec<_> = e.recipients.iter().map(serial).collect();
     assert!(serials.contains(&serial_of("alice")));
     assert!(serials.contains(&serial_of("oscar-9999")));
+}
+
+// #2430: a signature carries the signer's intermediates. mia's and noel's `.p12`s (in
+// `chain/`) hold their whole chains, root first; a peer that trusts only the root can then build
+// the path. The fixtures' README draws the tree.
+
+const MIA: &str = "mia@example.org";
+const NOEL: &str = "noel@example.org";
+
+fn chain_der(name: &str) -> Vec<u8> {
+    fixture(&format!("chain/{name}.der"))
+}
+
+/// An account for `email` with its `chain/<name>.p12` imported (the key with its whole chain),
+/// and the other chain leaf as a peer certificate.
+fn chain_world(email: &str, name: &str, peer: &str) -> World {
+    let dir = tempfile::tempdir().unwrap();
+    let store = Store::open(dir.path().join("m.db")).unwrap();
+    let account = store
+        .insert_account(&NewAccount {
+            display_name: "Example".into(),
+            email: email.into(),
+            imap_host: "imap.example.org".into(),
+            imap_port: 993,
+            imap_security: Security::Tls,
+            smtp_host: "smtp.example.org".into(),
+            smtp_port: 465,
+            smtp_security: Security::Tls,
+            username: email.into(),
+        })
+        .unwrap();
+    let keys = TestKeyOps::new();
+    smime::import_pkcs12(
+        &store,
+        &keys,
+        account,
+        &fixture(&format!("chain/{name}.p12")),
+        PASSWORD,
+        NOW,
+    )
+    .unwrap();
+    smime::add_peer_certificate(&store, account, &chain_der(peer), None, NOW).unwrap();
+    World {
+        _dir: dir,
+        store,
+        keys,
+        account,
+    }
+}
+
+fn message_from(from: &str, to: &str) -> OutgoingMessage {
+    OutgoingMessage {
+        from: address(from),
+        ..message(&[to], &[])
+    }
+}
+
+/// The certificates the `smime.p7s` of a `multipart/signed` message carries, DER.
+fn carried(raw: &[u8]) -> Vec<Vec<u8>> {
+    let text = std::str::from_utf8(raw).unwrap();
+    let h = headers(raw);
+    let boundary = h
+        .split("boundary=")
+        .nth(1)
+        .unwrap()
+        .trim_start_matches('"')
+        .split(['"', ';', '\r'])
+        .next()
+        .unwrap()
+        .to_owned();
+    let part = text
+        .split(&format!("--{boundary}"))
+        // The first piece is the message's own headers, whose protocol= names the type too.
+        .skip(1)
+        .find(|p| p.contains("application/pkcs7-signature"))
+        .unwrap();
+    let (_, body) = part.split_once("\r\n\r\n").unwrap();
+    let b64: String = body.split("\r\n").collect();
+    let der = base64::engine::general_purpose::STANDARD
+        .decode(b64.trim())
+        .unwrap();
+    match parse_content_info(&der).unwrap() {
+        CmsContent::Signed(s) => s.certificates,
+        other => panic!("not signed-data: {other:?}"),
+    }
+}
+
+/// The fixtures a chain test may meet, by name: "chain/" ones under `chain/`.
+const NAMED: &[&str] = &[
+    "chain/mia",
+    "chain/noel",
+    "chain/inter-a",
+    "chain/inter-b",
+    "chain/inter-a-expired",
+    "chain/root",
+    "alice",
+    "alice-renewed",
+    "ca",
+    "carol",
+    "dave",
+    "erin-weak",
+    "grace-pss",
+    "heidi-no-usage",
+    "ivan-any-eku",
+    "judy-server-auth",
+    "oscar-9999",
+];
+
+/// `ders` by fixture name, sorted, so a failure reads as names rather than bytes.
+fn names(ders: &[Vec<u8>]) -> Vec<String> {
+    let mut out: Vec<String> = ders
+        .iter()
+        .map(|der| {
+            NAMED
+                .iter()
+                .find(|n| fixture(&format!("{n}.der")) == *der)
+                .map_or_else(
+                    || "?".to_owned(),
+                    |n| n.trim_start_matches("chain/").to_owned(),
+                )
+        })
+        .collect();
+    out.sort();
+    out
+}
+
+fn want(list: &[&str]) -> Vec<String> {
+    let mut out: Vec<String> = list.iter().map(|n| (*n).to_owned()).collect();
+    out.sort();
+    out
+}
+
+/// Opens `raw` as the account's own copy would be, trusting only the chain's root.
+fn chain_status(w: &World, raw: &[u8], from: &str) -> Option<ChainStatus> {
+    let alias = w.keys.aliases().unwrap().pop().unwrap();
+    let leaf = mailcrane_smime::parse_certificate(&chain_der("mia")).unwrap();
+    let own = [OwnKey {
+        certificate: &leaf,
+        alias: &alias,
+    }];
+    let validator = TestChainValidator::new(vec![chain_der("root")]);
+    let keys = SmimeKeys {
+        own: &own,
+        ops: &w.keys,
+        validator: &validator,
+        now: NOW,
+    };
+    open_protected(raw, from, &keys)
+        .unwrap()
+        .status
+        .smime
+        .unwrap()
+        .chain
+}
+
+#[test]
+fn a_signature_carries_the_intermediates_and_never_the_root() {
+    let w = chain_world(MIA, "mia", "noel");
+    let p = smime::protect(
+        &w.store,
+        &w.keys,
+        w.account,
+        &message_from(MIA, NOEL),
+        SIGN,
+        NOW,
+    )
+    .unwrap()
+    .unwrap();
+    assert_eq!(names(&carried(&p.main)), want(&["mia", "inter-a"]));
+    // A peer that holds only the root builds the path from what the message carries.
+    assert_eq!(chain_status(&w, &p.main, MIA), Some(ChainStatus::Trusted));
+
+    let w = chain_world(NOEL, "noel", "mia");
+    let p = smime::protect(
+        &w.store,
+        &w.keys,
+        w.account,
+        &message_from(NOEL, MIA),
+        SIGN,
+        NOW,
+    )
+    .unwrap()
+    .unwrap();
+    assert_eq!(
+        names(&carried(&p.main)),
+        want(&["noel", "inter-b", "inter-a"])
+    );
+}
+
+#[test]
+fn a_signed_and_encrypted_message_carries_them_inside_and_opens_trusted() {
+    let w = chain_world(MIA, "mia", "noel");
+    let p = smime::protect(
+        &w.store,
+        &w.keys,
+        w.account,
+        &message_from(MIA, NOEL),
+        BOTH,
+        NOW,
+    )
+    .unwrap()
+    .unwrap();
+    assert!(headers(&p.main).contains("enveloped-data"));
+    assert_eq!(chain_status(&w, &p.main, MIA), Some(ChainStatus::Trusted));
+}
+
+/// alice's `.p12` holds her leaf and the self-signed CA: the root is never sent.
+#[test]
+fn a_chain_of_the_root_alone_sends_the_leaf_alone() {
+    let w = world();
+    let p = w
+        .protect(&message(&["carol@example.org"], &[]), SIGN)
+        .unwrap()
+        .unwrap();
+    assert_eq!(names(&carried(&p.main)), want(&["alice"]));
+}
+
+/// mia's key with whatever chain a test gives: `None` is a keystore that can't read it.
+struct WithChain<'a> {
+    keys: &'a TestKeyOps,
+    chain: Option<Vec<Vec<u8>>>,
+}
+
+impl SmimeKeyOps for WithChain<'_> {
+    fn sign(
+        &self,
+        alias: &str,
+        algorithm: mailcrane_smime::SignatureAlgorithm,
+        digest: &[u8],
+    ) -> Result<Vec<u8>, smime::KeyOpsError> {
+        self.keys.sign(alias, algorithm, digest)
+    }
+
+    fn decrypt_key_transport(
+        &self,
+        alias: &str,
+        transport: KeyTransport,
+        wrapped: &[u8],
+    ) -> Result<zeroize::Zeroizing<Vec<u8>>, smime::KeyOpsError> {
+        self.keys.decrypt_key_transport(alias, transport, wrapped)
+    }
+
+    fn has_key(&self, alias: &str) -> bool {
+        self.keys.has_key(alias)
+    }
+
+    fn certificate_chain(&self, _: &str) -> Result<Vec<Vec<u8>>, smime::KeyOpsError> {
+        self.chain
+            .clone()
+            .ok_or(smime::KeyOpsError::Failed { reason: "keystore" })
+    }
+}
+
+fn signed_with_chain(w: &World, chain: Option<Vec<Vec<u8>>>) -> Vec<String> {
+    let ops = WithChain {
+        keys: &w.keys,
+        chain,
+    };
+    let p = smime::protect(
+        &w.store,
+        &ops,
+        w.account,
+        &message_from(MIA, NOEL),
+        SIGN,
+        NOW,
+    )
+    .unwrap()
+    .unwrap();
+    names(&carried(&p.main))
+}
+
+#[test]
+fn a_chain_that_cannot_be_read_or_parsed_sends_the_leaf_alone() {
+    let w = chain_world(MIA, "mia", "noel");
+    let leaf = want(&["mia"]);
+    assert_eq!(signed_with_chain(&w, None), leaf);
+    assert_eq!(signed_with_chain(&w, Some(Vec::new())), leaf);
+    assert_eq!(
+        signed_with_chain(&w, Some(vec![b"not a certificate".to_vec(), Vec::new()])),
+        leaf
+    );
+}
+
+#[test]
+fn the_stored_order_and_repeats_do_not_change_what_is_carried() {
+    let w = chain_world(MIA, "mia", "noel");
+    let expected = want(&["mia", "inter-a"]);
+    for chain in [
+        vec![chain_der("mia"), chain_der("inter-a"), chain_der("root")],
+        vec![chain_der("root"), chain_der("inter-a"), chain_der("mia")],
+        vec![
+            chain_der("inter-a"),
+            chain_der("mia"),
+            chain_der("inter-a"),
+            chain_der("mia"),
+        ],
+    ] {
+        assert_eq!(signed_with_chain(&w, Some(chain)), expected);
+    }
+}
+
+/// Lead decision on #2430: an expired intermediate is carried too; the peer's validation
+/// decides what it means.
+#[test]
+fn an_expired_intermediate_is_carried() {
+    let w = chain_world(MIA, "mia", "noel");
+    assert_eq!(
+        signed_with_chain(
+            &w,
+            Some(vec![chain_der("mia"), chain_der("inter-a-expired")])
+        ),
+        want(&["mia", "inter-a-expired"])
+    );
+}
+
+#[test]
+fn a_long_chain_is_capped_and_read_only_so_far() {
+    let w = chain_world(MIA, "mia", "noel");
+    let mut others: Vec<Vec<u8>> = [
+        "alice",
+        "alice-renewed",
+        "carol",
+        "dave",
+        "erin-weak",
+        "grace-pss",
+        "heidi-no-usage",
+        "ivan-any-eku",
+        "judy-server-auth",
+        "oscar-9999",
+    ]
+    .iter()
+    .map(|n| fixture(&format!("{n}.der")))
+    .collect();
+    others.extend(["inter-a", "inter-b", "inter-a-expired", "noel"].map(chain_der));
+    let mut chain = vec![chain_der("mia")];
+    chain.extend(others.iter().cloned());
+    chain.extend(others.iter().cloned());
+    let carried = signed_with_chain(&w, Some(chain));
+    assert!(carried.len() <= MAX_CERTS_PER_MESSAGE, "{}", carried.len());
+    assert!(carried.contains(&"mia".to_owned()), "{carried:?}");
+    assert!(carried.contains(&"inter-a".to_owned()), "{carried:?}");
+
+    // Past the entries a send reads, nothing more is looked at: inter-a, after 40 that don't
+    // parse, is left out.
+    let mut chain = vec![b"junk".to_vec(); 40];
+    chain.push(chain_der("inter-a"));
+    assert_eq!(signed_with_chain(&w, Some(chain)), want(&["mia"]));
 }

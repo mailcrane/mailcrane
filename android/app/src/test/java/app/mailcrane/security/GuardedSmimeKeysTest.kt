@@ -55,6 +55,9 @@ class GuardedSmimeKeysTest {
 
         /** The public key stored with each key, the chain's leaf's; a test may replace or remove it. */
         val publicKeys = ConcurrentHashMap<String, PublicKey>()
+
+        /** The chain each key was imported with, leaf first, as given. */
+        val chains = ConcurrentHashMap<String, List<X509Certificate>>()
         val loads = AtomicInteger()
 
         /** Thrown from [load] while set. */
@@ -97,6 +100,7 @@ class GuardedSmimeKeysTest {
             val name = if (algorithm == SmimeKeyAlgorithm.RSA) "RSA" else "EC"
             keys[alias] = KeyFactory.getInstance(name).generatePrivate(PKCS8EncodedKeySpec(pkcs8))
             publicKeys[alias] = chain.first().publicKey
+            chains[alias] = chain
         }
 
         override fun load(alias: String): PrivateKey? {
@@ -114,9 +118,15 @@ class GuardedSmimeKeysTest {
 
         override fun publicKey(alias: String): PublicKey? = publicKeys[alias]
 
+        override fun certificateChain(alias: String): List<X509Certificate>? {
+            loadThrows?.let { throw it }
+            return chains[alias]
+        }
+
         override fun delete(alias: String) {
             keys.remove(alias)
             publicKeys.remove(alias)
+            chains.remove(alias)
         }
 
         override fun aliases(): List<String> = keys.keys.toList()
@@ -339,6 +349,28 @@ class GuardedSmimeKeysTest {
             failure { keys.decryptKeyTransport(EC_ALIAS, SmimeKeyTransport.PKCS1V15, ByteArray(256)) }
                 is SmimeKeysException.Unsupported,
         )
+    }
+
+    /**
+     * #2430: the chain stored at import comes back leaf first, as imported, without loading the key; a missing alias
+     * is [SmimeKeysException.AliasMissing], and a store that can't answer is the keystore code.
+     */
+    @Test
+    fun theStoredChainComesBackAsImportedWithoutTheKey() {
+        val mia = identity(MIA)
+        assertEquals("leaf, inter-a, root", 3, mia.chain.size)
+        import(RSA_ALIAS, SmimeKeyAlgorithm.RSA, mia)
+        val before = fake.loads.get()
+        val chain = keys.certificateChain(RSA_ALIAS)
+        assertEquals(mia.chain.size, chain.size)
+        mia.chain.zip(chain).forEach { (want, got) -> assertArrayEquals(want.encoded, got) }
+        assertEquals("never the private key", before, fake.loads.get())
+        assertTrue(failure { keys.certificateChain(EC_ALIAS) } is SmimeKeysException.AliasMissing)
+        fake.loadThrows = KeyStoreException()
+        assertEquals(GuardedSmimeKeys.KEYSTORE, reason { keys.certificateChain(RSA_ALIAS) })
+        fake.loadThrows = null
+        keys.deleteKey(RSA_ALIAS)
+        assertTrue(failure { keys.certificateChain(RSA_ALIAS) } is SmimeKeysException.AliasMissing)
     }
 
     @Test
@@ -656,6 +688,7 @@ class GuardedSmimeKeysTest {
         private val PASSWORD = "fixture-password".toCharArray()
         private const val ALICE = "alice-pbes2-aes.p12"
         private const val CAROL = "carol-p256.p12"
+        private const val MIA = "chain/mia.p12"
         private const val DAVE = "dave-p384.p12"
         private const val IMPORT_PAUSE_MS = 50L
         private const val ALIAS_START = "mailcrane-smime-1-"

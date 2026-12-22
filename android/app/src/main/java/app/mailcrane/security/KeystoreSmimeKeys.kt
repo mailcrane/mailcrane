@@ -53,6 +53,13 @@ interface SmimeKeyEntries {
      */
     fun publicKey(alias: String): PublicKey?
 
+    /**
+     * The certificate chain stored with the key under [alias] (leaf first, as [import] took it), or null when
+     * there's none. Reads certificates only: never the private key, so never a prompt (#2430). A lookup that
+     * fails throws.
+     */
+    fun certificateChain(alias: String): List<X509Certificate>?
+
     /** Deletes the entry under [alias]. A missing one is not an error. */
     fun delete(alias: String)
 
@@ -155,6 +162,12 @@ class KeystoreSmimeKeys internal constructor(
     override fun contains(alias: String): Boolean = keyStore().containsAlias(alias)
 
     override fun publicKey(alias: String): PublicKey? = keyStore().getCertificate(alias)?.publicKey
+
+    override fun certificateChain(alias: String): List<X509Certificate>? =
+        keyStore().getCertificateChain(alias)?.map {
+            // Something other than an X.509 certificate under our alias is a broken store.
+            it as? X509Certificate ?: throw KeyStoreException()
+        }
 
     override fun delete(alias: String) {
         val store = keyStore()

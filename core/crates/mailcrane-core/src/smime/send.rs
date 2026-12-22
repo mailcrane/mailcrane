@@ -21,7 +21,7 @@ use mailcrane_smime::{
     advertises_aes256_gcm, advertises_oaep_sha256, build_enveloped, build_signed_detached,
     parse_certificate, parse_smime_capabilities, CertInfo, CmsBuildError, ContentCipher,
     EnvelopeRecipient, KeyOpsError, KeyTransport, PublicKeyAlgorithm, SignatureAlgorithm,
-    SmimeKeyOps, MAX_BUILD_CONTENT_BYTES,
+    SmimeKeyOps, MAX_BUILD_CONTENT_BYTES, MAX_CERTS_PER_MESSAGE,
 };
 use mailcrane_store::{AccountId, SmimeCertRow, SmimeCertSource, Store, StoreError};
 
@@ -211,6 +211,28 @@ fn valid_at(row: &SmimeCertRow, now: i64) -> bool {
     row.not_before <= now && now <= row.not_after
 }
 
+/// The most entries of a stored chain [`signer_chain`] looks at: the builder carries at most
+/// `MAX_CERTS_PER_MESSAGE` certificates, the leaf included, and this leaves room for a root and
+/// entries that don't parse.
+const MAX_CHAIN_READ: usize = 2 * MAX_CERTS_PER_MESSAGE;
+
+/// The certificates to carry with `own`'s signature besides the leaf (#2430, RFC 5652 §5.1): the
+/// chain the keystore stored with its key at import, so a peer that holds only the root can
+/// build the path. Entries that don't parse and copies of the leaf are left out; the builder
+/// drops self-signed ones (the root) and duplicates and caps the set. An expired or not yet valid
+/// intermediate is carried too: the peer's validation decides. A chain that can't be read sends
+/// the leaf alone: never a reason to fail the send.
+fn signer_chain(key_ops: &dyn SmimeKeyOps, own: &Own) -> Vec<CertInfo> {
+    let Ok(ders) = key_ops.certificate_chain(&own.alias) else {
+        return Vec::new();
+    };
+    ders.iter()
+        .take(MAX_CHAIN_READ)
+        .filter(|der| der.as_slice() != own.info.der.as_slice())
+        .filter_map(|der| parse_certificate(der).ok())
+        .collect()
+}
+
 /// What [`protect`] holds at its peak for an `entity`-byte message encrypted to `keys`
 /// certificates and copied for `bcc` Bcc recipients: the entity and its signed form, each
 /// finished copy (CMS in base64), and the CMS and its base64 of the one being built.
@@ -267,6 +289,14 @@ pub fn protect(
     } else {
         None
     };
+    let chain = signer
+        .as_ref()
+        .map(|own| signer_chain(key_ops, own))
+        .unwrap_or_default();
+    // The signature carries them: in the signed entity, and so in every encrypted copy.
+    let chain_bytes = chain
+        .iter()
+        .fold(0usize, |sum, c| sum.saturating_add(c.der.len()));
     let sign =
         |parts: &MessageParts| -> Result<Option<(Vec<u8>, &'static str)>, SmimeProtectError> {
             match &signer {
@@ -274,8 +304,7 @@ pub fn protect(
                     let signed = build_signed_detached(
                         &parts.entity,
                         &own.info,
-                        // Only own leaf certificates are stored: no intermediates to send yet.
-                        &[],
+                        &chain,
                         &own.alias,
                         key_ops,
                         now,
@@ -341,7 +370,8 @@ pub fn protect(
     let parts = build_parts(draft)?;
     check_size(parts.entity.len())?;
     let keys = visible.len().saturating_add(1);
-    if peak_bytes(parts.entity.len(), keys, hidden.len()) > MAX_PROTECTED_BYTES {
+    let entity = parts.entity.len().saturating_add(chain_bytes);
+    if peak_bytes(entity, keys, hidden.len()) > MAX_PROTECTED_BYTES {
         return Err(SmimeProtectError::TooLarge {
             max: MAX_PROTECTED_BYTES,
         });

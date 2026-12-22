@@ -902,6 +902,13 @@ impl SmimeKeyOps for SendKeys<'_> {
             }
         }
     }
+
+    /// The signer's stored chain, so the signature carries its intermediates
+    /// (#2430). A chain read that fails only leaves them out: it never marks
+    /// the keystore unreachable, since signing itself may still work.
+    fn certificate_chain(&self, alias: &str) -> Result<Vec<Vec<u8>>, KeyOpsError> {
+        self.keys.certificate_chain(alias)
+    }
 }
 
 /// Runs `send` (an enqueue or schedule) with `keys` as the S/MIME key

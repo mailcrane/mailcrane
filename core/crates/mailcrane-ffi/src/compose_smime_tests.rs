@@ -421,6 +421,25 @@ fn after_one_keystore_failure_no_other_key_is_reported_present() {
     assert!(SendKeys::new(&w.keys).has_key(&alias));
 }
 
+/// #2430: a send reads the signer's stored chain through the bridge, and a keystore that
+/// can't give it never marks the keystore unreachable (signing may still work).
+#[test]
+fn a_send_reads_the_stored_chain_and_a_failed_read_leaves_the_key_usable() {
+    let w = world();
+    let alias = alice_alias(&w);
+    let ops = SendKeys::new(&w.keys);
+    assert_eq!(
+        ops.certificate_chain(&alias),
+        w.fake.keys.certificate_chain(&alias)
+    );
+    w.fake.fail_with(Some(SmimeKeysError::Failed {
+        reason: "keystore".into(),
+    }));
+    assert!(ops.certificate_chain(&alias).is_err());
+    w.fake.fail_with(None);
+    assert!(ops.has_key(&alias));
+}
+
 /// Review of #2451: a keystore that can't answer withholds no OpenPGP suggestion for a message
 /// S/MIME couldn't encrypt anyway (a recipient without a certificate).
 #[test]
