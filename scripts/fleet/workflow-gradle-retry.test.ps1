@@ -57,6 +57,13 @@ foreach ($pair in @(@('ci.yml', $ci), @('cache-warm.yml', $warm))) {
     Check ($job -notmatch 'continue-on-error') "$name android-test has no continue-on-error"
 }
 
+# android-apk (ci.yml only; cache-warm.yml has no such job) downloads the unit-test classpath too (#2720): wrapped the same way.
+$ja = [regex]::Match($ci, '(?ms)^  android-apk:\s*$(.*?)(?=^  \S|\z)')
+Check $ja.Success 'ci.yml has an android-apk job'
+Check ([regex]::Matches($ja.Groups[1].Value, '(?m)^\s*- run: .*gradle-retry\.sh').Count -eq 1) 'ci.yml android-apk calls gradle-retry.sh once'
+Check ($ja.Groups[1].Value -match '(?m)^      - run: bash scripts/ci/gradle-retry\.sh \d+ -- cargo xtask ci --strict --only android-apk\s*\n\s+env:\s*\n\s+ANDROID_NDK_HOME:') 'ci.yml android-apk wraps cargo xtask ci --only android-apk and keeps its env'
+Check ($ja.Groups[1].Value -notmatch 'continue-on-error') 'ci.yml android-apk has no continue-on-error'
+
 # Part 2: the script, with a fake gradlew.
 $bash = @(Get-Command bash -ErrorAction SilentlyContinue | Select-Object -First 1 -ExpandProperty Source)
 if (-not $bash) {
