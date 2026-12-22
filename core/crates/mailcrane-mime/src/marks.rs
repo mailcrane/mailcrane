@@ -3,10 +3,11 @@
 //! shows nothing a reader can use, the same answer as the app's
 //! `hasVisibleCharacter` (android `Bidi.kt`).
 
-/// Whether `c` is a non-spacing mark (General_Category Mn, Unicode 15's
-/// `DerivedGeneralCategory.txt`). Spacing marks (Mc) and enclosing marks
-/// (Me) are not, as in the app's rule. Marks assigned after Unicode 15 are
-/// read as visible. One binary search, so a long name is one linear pass.
+/// Whether `c` is a non-spacing mark (General_Category Mn, Unicode 16, the
+/// version Android 16's `Character.getType` and the core's bidi tables
+/// know; #2652 review). Spacing marks (Mc) and enclosing marks (Me) are
+/// not, as in the app's rule. Marks assigned after Unicode 16 are read as
+/// visible. One binary search, so a long name is one linear pass.
 #[must_use]
 pub fn is_non_spacing_mark(c: char) -> bool {
     let c = u32::from(c);
@@ -23,8 +24,9 @@ pub fn is_non_spacing_mark(c: char) -> bool {
         .is_ok()
 }
 
-/// The Mn ranges of Unicode 15, inclusive and in order, generated from the
-/// Unicode Character Database (346 ranges, 1985 code points).
+/// The Mn ranges of Unicode 16, inclusive and in order (357 ranges, 2020
+/// code points), generated with JDK 25's `Character.getType`, which follows
+/// Unicode 16's `DerivedGeneralCategory.txt`.
 const NON_SPACING_MARKS: &[(u32, u32)] = &[
     (0x0300, 0x036F),
     (0x0483, 0x0487),
@@ -50,7 +52,7 @@ const NON_SPACING_MARKS: &[(u32, u32)] = &[
     (0x0825, 0x0827),
     (0x0829, 0x082D),
     (0x0859, 0x085B),
-    (0x0898, 0x089F),
+    (0x0897, 0x089F),
     (0x08CA, 0x08E1),
     (0x08E3, 0x0902),
     (0x093A, 0x093A),
@@ -248,8 +250,9 @@ const NON_SPACING_MARKS: &[(u32, u32)] = &[
     (0x10A3F, 0x10A3F),
     (0x10AE5, 0x10AE6),
     (0x10D24, 0x10D27),
+    (0x10D69, 0x10D6D),
     (0x10EAB, 0x10EAC),
-    (0x10EFD, 0x10EFF),
+    (0x10EFC, 0x10EFF),
     (0x10F46, 0x10F50),
     (0x10F82, 0x10F85),
     (0x11001, 0x11001),
@@ -280,6 +283,11 @@ const NON_SPACING_MARKS: &[(u32, u32)] = &[
     (0x11340, 0x11340),
     (0x11366, 0x1136C),
     (0x11370, 0x11374),
+    (0x113BB, 0x113C0),
+    (0x113CE, 0x113CE),
+    (0x113D0, 0x113D0),
+    (0x113D2, 0x113D2),
+    (0x113E1, 0x113E2),
     (0x11438, 0x1143F),
     (0x11442, 0x11444),
     (0x11446, 0x11446),
@@ -299,7 +307,8 @@ const NON_SPACING_MARKS: &[(u32, u32)] = &[
     (0x116AD, 0x116AD),
     (0x116B0, 0x116B5),
     (0x116B7, 0x116B7),
-    (0x1171D, 0x1171F),
+    (0x1171D, 0x1171D),
+    (0x1171F, 0x1171F),
     (0x11722, 0x11725),
     (0x11727, 0x1172B),
     (0x1182F, 0x11837),
@@ -338,8 +347,11 @@ const NON_SPACING_MARKS: &[(u32, u32)] = &[
     (0x11F36, 0x11F3A),
     (0x11F40, 0x11F40),
     (0x11F42, 0x11F42),
+    (0x11F5A, 0x11F5A),
     (0x13440, 0x13440),
     (0x13447, 0x13455),
+    (0x1611E, 0x16129),
+    (0x1612D, 0x1612F),
     (0x16AF0, 0x16AF4),
     (0x16B30, 0x16B36),
     (0x16F4F, 0x16F4F),
@@ -369,6 +381,7 @@ const NON_SPACING_MARKS: &[(u32, u32)] = &[
     (0x1E2AE, 0x1E2AE),
     (0x1E2EC, 0x1E2EF),
     (0x1E4EC, 0x1E4EF),
+    (0x1E5EE, 0x1E5EF),
     (0x1E8D0, 0x1E8D6),
     (0x1E944, 0x1E94A),
     (0xE0100, 0xE01EF),
@@ -380,21 +393,24 @@ mod tests {
 
     /// Code points the JVM's `Character.getType` (JDK 25) gives
     /// NON_SPACING_MARK, from many blocks, the app's test of a mark: the two
-    /// lists can't drift apart unseen (#2648). All are Mn in Unicode 15 too.
+    /// lists can't drift apart unseen (#2648). The last row is marks new in
+    /// Unicode 16 (#2652 review): U+0897, Garay, Tulu-Tigalari,
+    /// Gurung Khema and Ol Onal.
     const JVM_NON_SPACING: &[u32] = &[
         0x0300, 0x0345, 0x036F, 0x0483, 0x0591, 0x05BF, 0x064B, 0x0651, 0x0670, 0x0711, 0x093C,
         0x094D, 0x0981, 0x0A3C, 0x0B01, 0x0BCD, 0x0C00, 0x0CBC, 0x0D41, 0x0E31, 0x0E47, 0x0EB1,
         0x0F71, 0x102D, 0x1712, 0x17B4, 0x180B, 0x1A17, 0x1AB0, 0x1DC0, 0x20D0, 0x20E1, 0x302A,
         0x3099, 0xA66F, 0xA8C4, 0xFB1E, 0xFE00, 0xFE0F, 0xFE20, 0x101FD, 0x10A01, 0x11001, 0x16AF0,
-        0x1D167, 0x1E8D0, 0xE0100, 0xE01EF,
+        0x1D167, 0x1E8D0, 0xE0100, 0xE01EF, 0x0897, 0x10D69, 0x113BB, 0x113E2, 0x1611E, 0x1E5EE,
     ];
 
     /// Code points the JVM gives another type: letters, a digit, an emoji,
     /// spacing marks (Mc) and enclosing marks (Me). The app keeps these
-    /// visible, and so does the core.
+    /// visible, and so does the core. U+1171E (Ahom) was Mn until Unicode 16
+    /// made it Mc.
     const JVM_OTHER: &[u32] = &[
         0x0061, 0x0915, 0x0E01, 0x0903, 0x093E, 0x0F3E, 0x1D165, 0x0BBE, 0x0F7F, 0x0488, 0x20DD,
-        0x20E0, 0xA670, 0x0030, 0x1F469,
+        0x20E0, 0xA670, 0x0030, 0x1F469, 0x1171E,
     ];
 
     #[test]
@@ -415,7 +431,7 @@ mod tests {
             assert!(w[0].0 <= w[0].1 && w[0].1 < w[1].0, "{w:x?}");
         }
         let count: u32 = NON_SPACING_MARKS.iter().map(|&(lo, hi)| hi - lo + 1).sum();
-        assert_eq!(count, 1985);
+        assert_eq!(count, 2020);
     }
 
     #[test]
