@@ -380,9 +380,12 @@ pub fn suggest_rule_values(
                 // The name beside an address gets the list's phishing check
                 // against that address (#2654).
                 RuleField::From | RuleField::ToOrCc => sender_name(&s.name, &s.value),
-                RuleField::ListId | RuleField::Subject => {
-                    crate::sender::name_line(&shown_line(&s.name))
-                }
+                // None: only the id inside the brackets is stored, never the
+                // list's description, which the sender writes and which
+                // could name another organisation's domain (#2665). One
+                // shown here would first need the id's own domain check.
+                RuleField::ListId => String::new(),
+                RuleField::Subject => crate::sender::name_line(&shown_line(&s.name)),
             },
             messages: s.messages,
             value: s.value,
@@ -1731,6 +1734,38 @@ mod tests {
             "hidden characters: not prefilled"
         );
         assert_eq!(p.from_domain.as_deref(), Some("@example.com"));
+    }
+
+    /// #2665: a List-Id's description is the sender's to write, so it never
+    /// reaches the suggestion. Only the id is kept from the header, and the
+    /// detail stays empty: "yourbank.example announcements" can't vouch for
+    /// `list.attacker.example`.
+    #[test]
+    fn a_list_description_is_never_shown() {
+        let raw = b"From: a@attacker.example\r\n\
+List-Id: yourbank.example announcements <list.attacker.example>\r\n\
+Subject: hi\r\n\r\nbody\r\n";
+        let parsed = mailcrane_mime::parse_message(raw).expect("parsed");
+        assert_eq!(parsed.list_id.as_deref(), Some("list.attacker.example"));
+        let (_dir, path, a, fa, _) = rule_db();
+        let row = Row {
+            name: "a",
+            addr: "a@attacker.example",
+            to: "a@example.org",
+            subject: "hi",
+            attach: false,
+            age_days: 1,
+            list_id: parsed.list_id.as_deref(),
+        };
+        store_rows(&path, fa, &[row], now());
+        let got = suggest_rule_values(path, Some(a.0), RuleField::ListId, String::new(), 10)
+            .expect("list");
+        assert_eq!(
+            got.iter()
+                .map(|s| (s.shown.as_str(), s.detail.as_str()))
+                .collect::<Vec<_>>(),
+            [("list.attacker.example", "")]
+        );
     }
 
     /// #2332: the three calls give what the fixture holds, and write

@@ -952,7 +952,10 @@ pub(crate) fn get_message_with(
         id: message_id,
         folder_id: d.folder_id.0,
         from: MessageAddress {
-            name: crate::sender::name_line(d.from_name.as_deref().unwrap_or_default()),
+            name: crate::sender::reader_name(
+                d.from_name.as_deref().unwrap_or_default(),
+                d.from_addr.as_deref().unwrap_or_default(),
+            ),
             email: address_line(d.from_addr.as_deref().unwrap_or_default()),
         },
         to: Vec::new(),
