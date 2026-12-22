@@ -215,6 +215,11 @@ $trustedFleet = Join-Path $dir 'trusted\scripts\fleet'
 New-Item -ItemType Directory -Force (Join-Path $trustedFleet 'qa') | Out-Null
 Copy-Item -LiteralPath (Join-Path $PSScriptRoot 'emu-guard.ps1'), (Join-Path $PSScriptRoot 'qa-emulators.json') -Destination $trustedFleet
 Copy-Item -Path (Join-Path $qa '*.ps1') -Destination (Join-Path $trustedFleet 'qa')
+Set-Content -LiteralPath (Join-Path $trustedFleet '.trusted-copy') -Value $sha
+# The trusted folder sits inside a repository of its own here: the .trusted-copy marker, not git, says it's the copy.
+$null = & git -C (Join-Path $dir 'trusted') init -q 2>&1
+New-Item -ItemType Directory -Force (Join-Path $dir 'trusted\android') | Out-Null
+Set-Content -LiteralPath (Join-Path $dir 'trusted\android\gradlew.bat') -Encoding ascii -Value "@echo off`r`necho other-gradlew %*>>`"%FAKE_LOG%`"`r`nexit /b 0"
 $seatRepo = Join-Path $dir 'seat-checkout'
 New-Item -ItemType Directory -Force (Join-Path $seatRepo 'android') | Out-Null
 $null = & git -C $seatRepo init -q 2>&1
@@ -251,13 +256,14 @@ try {
         $r = Run 'modes.ps1' @('-Serial', $S, '-Shot', 'inbox', '-Pr', '5', '-Sha', $sha)
         $shots = Join-Path $seatRepo ".worktrees\qa-artifacts\5-$($sha.Substring(0, 7))"
         CheckRun $r ($r.Code -eq 0 -and (Test-Path (Join-Path $shots 'inbox-light.png'))) 'modes.ps1 from the trusted copy saves into the current checkout''s .worktrees/qa-artifacts'
-        $r = Run 'teardown.ps1' @('-Serial', $S, '-Gradle')
-        CheckRun $r ($r.Code -eq 0 -and ($r.Log -contains 'branch-gradlew --stop') -and $r.Out -match 'gradlew --stop done') 'teardown.ps1 -Gradle from the trusted copy stops Gradle with the current checkout''s wrapper on a seat that builds'
-        foreach ($seat in 'qa', 'mailbot.review') {
+        foreach ($seat in '', 'qa', 'mailbot.review', 'mailbot.qa.2') {
             $r = Run 'teardown.ps1' @('-Serial', $S, '-Gradle') @{ DEV_SYNC_SEAT = $seat }
-            CheckRun $r ($r.Code -eq 0 -and -not ($r.Log -match 'gradlew') -and $r.Out -match '-Gradle skipped: .*#2621') "teardown.ps1 -Gradle from the trusted copy on $seat doesn't run the checked-out branch's wrapper"
+            CheckRun $r ($r.Code -eq 0 -and -not ($r.Log -match 'gradlew') -and $r.Out -match '-Gradle skipped: .*#2621') "teardown.ps1 -Gradle from the trusted copy (seat '$seat') runs neither the checked-out branch's wrapper nor the enclosing repository's"
         }
         Remove-Item Env:DEV_SYNC_SEAT -ErrorAction SilentlyContinue
+        $r = Run 'teardown.ps1' @('-Serial', $S, '-Gradle') @{ QA_GRADLEW = (Join-Path $dir 'gradlew.cmd') }
+        CheckRun $r ($r.Code -eq 0 -and ($r.Log -contains 'gradlew --stop') -and -not ($r.Log -match 'branch-gradlew|other-gradlew')) 'teardown.ps1 -Gradle from the trusted copy still stops the wrapper QA_GRADLEW names'
+        Remove-Item Env:QA_GRADLEW -ErrorAction SilentlyContinue
     } finally { Pop-Location }
     Push-Location -LiteralPath $noRepo
     try {

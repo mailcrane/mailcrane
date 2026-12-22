@@ -47,14 +47,17 @@ function Test-Foreground([string] $Serial) {
 }
 
 # A `git rev-parse --path-format=absolute $What` answer for the QA helpers: from this script's checkout, as before;
-# or, when the script runs from the trusted copy (#2621, not a git checkout), from the current folder's checkout,
-# the seat's own. $null when neither is in a repository. FromScript says which one answered.
+# or, from the trusted copy (#2621: its .trusted-copy marker, so a trusted folder that happens to sit inside some
+# other repository still counts) or a folder outside any repository, from the current folder's checkout, the seat's
+# own. $null when there is none. FromScript says which one answered.
 function Get-QaRepoPath([string] $What) {
     $here = (Get-Location -PSProvider FileSystem).ProviderPath
-    foreach ($from in @($PSScriptRoot, $here)) {
+    $fromTrusted = Test-Path -LiteralPath (Join-Path $PSScriptRoot '..\.trusted-copy')
+    $sources = if ($fromTrusted) { @($here) } else { @($PSScriptRoot, $here) }
+    foreach ($from in $sources) {
         $g = Invoke-Native 'git' @('-C', $from, 'rev-parse', '--path-format=absolute', $What)
         $path = "$($g.Out)".Trim()
-        if ($g.Code -eq 0 -and $path) { return [pscustomobject]@{ Path = $path; FromScript = ($from -eq $PSScriptRoot) } }
+        if ($g.Code -eq 0 -and $path) { return [pscustomobject]@{ Path = $path; FromScript = (-not $fromTrusted -and $from -eq $PSScriptRoot) } }
     }
     return $null
 }

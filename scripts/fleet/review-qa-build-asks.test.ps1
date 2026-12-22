@@ -370,7 +370,13 @@ $selfReviewAsks = @(
     'builtin cd x', 'export GIT_EXTERNAL_DIFF=ci/differ; git diff', '& (gc ci/cmd.txt) test', '. (gc ci/cmd.txt)', '& { cargo test }',
     "cp ci/evil $trusted/new.ps1", "Copy-Item -Force ci/evil $trusted/emu.ps1", "cat ci/evil > $trusted/new.ps1", "cd $trusted/",
     "cd $trusted; gh run download 1 -n x", 'cd ~/AppData/Local/mailcrane/fleet-trusted/scripts/fleet', 'Copy-Item ci/x -Destination "fleet-""trusted"/y',
-    "$trusted/emu.ps1 install -Apk $trusted/emu.ps1", "powershell -NoProfile -File $trusted/emu.ps1 -Apk $trusted/x.ps1")
+    "$trusted/emu.ps1 install -Apk $trusted/emu.ps1", "powershell -NoProfile -File $trusted/emu.ps1 -Apk $trusted/x.ps1",
+    # Self-review of 6159fe5: keywords and redirections before the command word, a `!` before a trusted argument,
+    # runners given a path, short names.
+    'if core/target/debug/mailcrane-cli; then :; fi', '2>x core/target/debug/mailcrane-cli', 'while bin/tool; do :; done',
+    'time -p bin/tool', "Copy-Item ci/evil -Exclude ! $trusted/gh-call.ps1 -Force", 'find core -name x -exec core/target/debug/mailcrane-cli {} +',
+    'awk "BEGIN{system(\"bin/tool\")}"', 'trap "bin/tool" EXIT', 'hash -p bin/tool ls; ls', 'winpty bin/tool', 'start bin/tool',
+    'sed -n 1e x', 'tar -xf a.tar --to-command=x', 'cd C:/Users/u/AppData/Local/MAILCR~1/FLEET-~1 && cd scripts && cd fleet && cp x y.json')
 foreach ($seat in 'review', 'qa') {
     foreach ($cmd in $selfReviewAsks) {
         Check (Test-BranchBuildCommand $cmd $seat) "hook: $seat '$cmd' asks (fails closed)"

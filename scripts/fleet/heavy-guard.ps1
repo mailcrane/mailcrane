@@ -161,7 +161,7 @@ function Test-UntrustedHeavyScript([string]$Part, [string]$Seat, [string]$Truste
 #     (its other words are still checked).
 $script:BranchBuildSeats = @('review', 'qa', 'mailbot.review', 'mailbot.qa')
 $script:BuildLeaf = '^(cargo(-[A-Za-z0-9_-]+)?|rustup|rustc|cross|wasm-pack|maturin|gradle|[A-Za-z0-9_.-]*gradlew|make|gmake|cmake|ninja|meson|bazel|bazelisk|buck2?|just|task|mvn|mvnw|ant|sbt|npm|npx|pnpm|yarn|bun|deno|pytest|py\.test|tox|nox|uv|uvx|pip|pip3|pipx|poetry|go|dotnet|msbuild|heavy\.(ps1|sh))(\.exe|\.bat|\.cmd)?$'
-$script:RunLeaf = '^(bash|sh|zsh|dash|ksh|fish|busybox|cmd|powershell|pwsh|python[0-9.]*|py|pythonw|node|nodejs|perl|ruby|php|lua|tclsh|java|javaw|kotlin|kotlinc|groovy|jshell|Rscript|osascript|wscript|cscript|mshta|rundll32|regsvr32|wsl|xargs|parallel|env|nohup|nice|timeout|stdbuf|watch|sudo|doas|runas|strace|script|expect|source|eval|exec|iex|Invoke-Expression|Invoke-Command|icm|Start-Job|sajb|Start-ThreadJob|Start-Process|saps|Invoke-Item|ii|Set-Alias|sal|New-Alias|nal|Add-Type|Import-Module|ipmo|command|builtin|export|declare|typeset|setx|Set-Item|si|Set-Variable|sv|New-Variable|nv)(\.exe)?$'
+$script:RunLeaf = '^(bash|sh|zsh|dash|ksh|fish|busybox|cmd|powershell|pwsh|python[0-9.]*|py|pythonw|node|nodejs|perl|ruby|php|lua|tclsh|java|javaw|kotlin|kotlinc|groovy|jshell|Rscript|osascript|wscript|cscript|mshta|rundll32|regsvr32|wsl|xargs|parallel|env|nohup|nice|timeout|stdbuf|watch|sudo|doas|runas|strace|script|expect|source|eval|exec|iex|Invoke-Expression|Invoke-Command|icm|Start-Job|sajb|Start-ThreadJob|Start-Process|saps|Invoke-Item|ii|Set-Alias|sal|New-Alias|nal|Add-Type|Import-Module|ipmo|command|builtin|export|declare|typeset|setx|Set-Item|si|Set-Variable|sv|New-Variable|nv|trap|hash|winpty|setsid|flock|ionice|chrt|taskset|awk|gawk|mawk|nawk|sed|tar|zip|sort|rsync|ssh|scp|sftp|vi|vim|nvim|emacs)(\.exe)?$'
 $script:ScriptFile = '\.(ps1|psm1|psd1|sh|bash|zsh|py|pyw|pyz|bat|cmd|js|mjs|cjs|ts|pl|rb|lua|php|jar|kts|gradle|mk|vbs|wsf|hta)$'
 # git and gh subcommands that read or post text and run no command of the checkout's (hooks come only from .git/config,
 # which the branch can't set: branch-no-prompt.test.ps1). Not rebase (-x), bisect run, submodule foreach, difftool,
@@ -258,11 +258,19 @@ function Test-BranchBuildCommand([string]$Text, [string]$Seat, [string]$Trusted 
     foreach ($segment in ($masked -split '[;&|(){}\r\n`!]+')) {
         $w = @($segment.Trim() -split '\s+' | Where-Object { $_ })
         $i = 0
-        while ($i -lt $w.Count -and $w[$i] -in @('then', 'do', 'else', 'elif', 'time', '-not')) { $i++ }
+        # Keywords, `time -p` and redirections (2>x, <in) stand before the command word.
+        while ($i -lt $w.Count -and ($w[$i] -in @('then', 'do', 'else', 'elif', 'if', 'while', 'until', 'coproc', 'select', 'time', '-p', '-not') -or
+                $w[$i] -match '^(\d*|&)[<>]')) { $i++ }
         if ($i -ge $w.Count) { continue }
         if ($w[$i] -match '^[A-Za-z_][A-Za-z0-9_]*\+?=') { return $true }
         if ($w[$i] -match '[/\\]' -and -not (Test-InTrusted $w[$i] $dir)) { return $true }
-        $commandWords.Add($w[$i])
+        if ($w[$i] -match '^(start|cygstart)(\.exe)?$') { return $true }
+    }
+    # The trusted copy is excused only as the first word of a part (after a `&`): a `!`, `(` or keyword before it
+    # can leave it an argument of the command before (Copy-Item x -Exclude ! <trusted>/y).
+    foreach ($part in $parts) {
+        $pw = @($part.Trim() -split '\s+' | Where-Object { $_ })
+        if ($pw.Count -gt 0) { $commandWords.Add($pw[0]) }
     }
     $single = @($parts | Where-Object { $_.Trim() }).Count -eq 1
     foreach ($part in $parts) {
@@ -289,6 +297,8 @@ function Test-BranchBuildCommand([string]$Text, [string]$Seat, [string]$Trusted 
             continue
         }
         if ($trustedName -and $trustedName.Length -ge 4 -and ($word -replace "['`"\\]", '').IndexOf($trustedName, [StringComparison]::OrdinalIgnoreCase) -ge 0) { return $true }
+        # A Windows short name (MAILCR~1/FLEET-~1) reaches any folder, the trusted copy too, without naming it.
+        if ($word -match '~\d') { return $true }
         foreach ($t in (Get-BuildTokens $word)) {
             $leaf = ($t -split '/')[-1]
             if ($leaf -match $script:BuildLeaf) { return $true }
@@ -296,6 +306,8 @@ function Test-BranchBuildCommand([string]$Text, [string]$Seat, [string]$Trusted 
             if ($t -match $script:ScriptFile -or $t -match '(^|/)scripts/') { return $true }
             # A file of the checkout run by path (./tool, bin/x.exe): it could be anything the branch committed.
             if ($t -match '^\.\.?/' -or ($t -match '/' -and $leaf -match '\.(exe|com|msi|scr)$')) { return $true }
+            # Build output as an argument (find -exec core/target/debug/x, awk system(...)), and find's own runners.
+            if ($t -match '(^|/)(target(-[^/]*)?|build)/' -or $t -match '^-(exec|execdir|ok|okdir)$') { return $true }
         }
         $first = $false
     }
