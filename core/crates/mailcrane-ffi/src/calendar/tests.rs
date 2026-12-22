@@ -250,6 +250,38 @@ Content-Type: text/calendar; method=REQUEST; charset=utf-8\r\n\r\n"
     }
 }
 
+/// #2660: an organizer CN that claims another organisation's address is no
+/// name, so the card shows the real address alone; ordinary names, and the
+/// organizer's own address as its name, still show.
+#[test]
+fn an_organizer_name_claiming_another_address_is_no_name() {
+    let (_dir, path, folder) = setup("alice@example.org");
+    let ics = String::from_utf8(fixture("calendar", "hostile-bidi.ics")).expect("utf-8");
+    for (uid, cn, want) in [
+        (1, "ceo@company.example", ""),
+        (2, "CEO@Company.Example", ""),
+        (3, "ceo@b\u{fc}cher.example", ""),
+        (4, "Alice Example", "Alice Example"),
+        (
+            5,
+            "\u{5e9}\u{5dc}\u{5d5}\u{5dd}",
+            "\u{5e9}\u{5dc}\u{5d5}\u{5dd}",
+        ),
+        (6, "mallory@example.com", "mallory@example.com"),
+    ] {
+        let ics = ics.replace("Mallory\u{202e}", cn);
+        let mut raw = b"From: mallory@example.com\r\nTo: alice@example.org\r\n\
+Subject: Invitation\r\nMIME-Version: 1.0\r\n\
+Content-Type: text/calendar; method=REQUEST; charset=utf-8\r\n\r\n"
+            .to_vec();
+        raw.extend_from_slice(ics.as_bytes());
+        let m = deliver(&path, folder, uid, &raw);
+        let organizer = card(&path, m).organizer.expect("organizer");
+        assert_eq!(organizer.name, want, "CN {cn:?}");
+        assert_eq!(organizer.email, "mallory@example.com");
+    }
+}
+
 #[test]
 fn a_message_without_an_invite_has_no_card() {
     let (_dir, path, folder) = setup("alice@example.org");

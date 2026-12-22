@@ -234,6 +234,97 @@ fn no_real_address_means_no_warning() {
     assert_eq!(claimed("ceo@example.com", "undisclosed-recipients"), None);
 }
 
+/// #2665: with no address to hold it to, any address or domain in the name
+/// is a claim; ordinary names still aren't.
+#[test]
+fn a_name_with_no_address_claims_nothing() {
+    for (name, want) in [
+        ("security@yourbank.example", "security@yourbank.example"),
+        (
+            "Security <SECURITY@YourBank.Example.>",
+            "security@yourbank.example",
+        ),
+        ("yourbank.example", "yourbank.example"),
+        ("  \"YourBank.Example.\" ", "yourbank.example"),
+        // #2669 review: space inside the quotes, a leading dot, punctuation.
+        ("\" yourbank.example \"", "yourbank.example"),
+        ("< yourbank.example >", "yourbank.example"),
+        (".YourBank.Example", "yourbank.example"),
+        ("YourBank.Example!", "yourbank.example"),
+        ("YourBank.Example,", "yourbank.example"),
+        ("YourBank.Example:", "yourbank.example"),
+        ("YourBank.Example?", "yourbank.example"),
+        ("YourBank.Example;", "yourbank.example"),
+        ("пример.рф", "пример.рф"),
+        ("xn--e1afmkfd.xn--p1ai", "xn--e1afmkfd.xn--p1ai"),
+        // Shown as `yourbank.example`; as stored it is a dotted name too,
+        // which is found first.
+        ("\u{202E}elpmaxe.knabruoy", "elpmaxe.knabruoy"),
+        (
+            "\u{202E}elpmaxe.knabruoy@ytiruces",
+            "security@yourbank.example",
+        ),
+    ] {
+        for email in ["", "no-at-sign", "x@", "undisclosed-recipients:;"] {
+            assert_eq!(
+                unbacked_claim(name, email).as_deref(),
+                Some(want),
+                "{name:?} <{email}>"
+            );
+        }
+    }
+    for name in [
+        "",
+        "Alice Example",
+        "Mr. Smith",
+        "St. John's",
+        "Version 2.0",
+        "J.R",
+        "Dr. Ann Example, Ph.D.",
+        "Ann @ Example",
+        "ann@localhost",
+        "می\u{200c}خواهم",
+        "\u{202B}محمد\u{202C}",
+    ] {
+        assert_eq!(unbacked_claim(name, ""), None, "{name:?}");
+    }
+    // An address with an organisation is display_name_warning's to judge.
+    assert_eq!(unbacked_claim("ceo@example.com", "x@example.net"), None);
+    assert_eq!(unbacked_claim("ceo@example.com", "x@example.com"), None);
+}
+
+#[test]
+fn a_bare_domain_with_a_trailing_dot_warns() {
+    assert_eq!(
+        claimed("YourBank.Example.", "x@attacker.example").as_deref(),
+        Some("yourbank.example")
+    );
+    for name in [
+        "\"YourBank.Example\".",
+        "(yourbank.example).",
+        "yourbank.example.\"",
+        "\" yourbank.example \"",
+        "< yourbank.example >",
+        ".YourBank.Example",
+        "YourBank.Example!",
+        "\"YourBank.Example\"!",
+        "YourBank.Example,",
+        "YourBank.Example:",
+    ] {
+        assert_eq!(
+            claimed(name, "x@attacker.example").as_deref(),
+            Some("yourbank.example"),
+            "{name:?}"
+        );
+        assert_eq!(
+            unbacked_claim(name, "").as_deref(),
+            Some("yourbank.example"),
+            "{name:?}"
+        );
+    }
+    assert_eq!(claimed("Example.com.", "news@mail.example.com"), None);
+}
+
 #[test]
 fn long_names_are_bounded() {
     let name = format!("{}ceo@example.com", "a".repeat(10_000));

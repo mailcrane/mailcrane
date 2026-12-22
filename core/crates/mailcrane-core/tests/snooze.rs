@@ -2154,6 +2154,19 @@ async fn an_older_snooze_from_a_marked_copy_of_the_claimed_domain_names_the_addr
     );
 }
 
+/// #2665: a row address with no organisation backs no claim, so the kept
+/// look-alike name gives way to it, as in the rows.
+#[tokio::test]
+async fn an_older_look_alike_snooze_from_no_usable_address_names_the_address() {
+    for addr in ["no-at-sign", "x@"] {
+        assert_eq!(
+            an_older_snooze_of_a_look_alike_from(addr).await,
+            [addr],
+            "{addr:?}"
+        );
+    }
+}
+
 /// #1417 review: the sync of the first folder a wake landed in fails with
 /// an error that may pass but isn't a dropped connection (the server
 /// refuses the header fetch): the syncs after it aren't tried either. On
