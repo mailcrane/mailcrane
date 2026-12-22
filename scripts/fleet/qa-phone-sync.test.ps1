@@ -25,52 +25,48 @@ $new = 'c' * 40   # main's newest push run, whose APK job was skipped (a docs-on
 $cur = 'd' * 40   # the newest run that has the artifact
 $old = 'e' * 40
 
-# adb: FAKE_DEVICES is `serial:state` pairs separated by `;`; FAKE_PHONES lists the serials that answer like a
-# phone (no qemu property); FAKE_INSTALL_FAIL makes the install print a failure.
-Set-Content -LiteralPath (Join-Path $dir 'adb.ps1') -Encoding utf8 -Value @'
-[IO.File]::AppendAllText($env:FAKE_LOG, "adb $($args -join ' ')`r`n")
-if ($args[0] -eq 'devices') {
-    'List of devices attached'
-    foreach ($p in ($env:FAKE_DEVICES -split ';' | Where-Object { $_ })) { $a = $p -split ':', 2; "$($a[0])`t$($a[1])" }
-    exit 0
-}
-$serial = $args[1]
-$rest = @($args | Select-Object -Skip 2)
-if ($rest[0] -eq 'get-state') { 'device' }
-elseif ($rest -join ' ' -like 'shell getprop ro.kernel.qemu') { if (@($env:FAKE_PHONES -split ';') -contains $serial) { '' } else { '1' } }
-elseif ($rest -join ' ' -like 'shell getprop ro.boot.qemu') { '' }
-elseif ($rest[0] -eq 'install') {
-    if ($env:FAKE_INSTALL_FAIL) { 'Performing Streamed Install'; "Failure [$($env:FAKE_INSTALL_FAIL)]"; exit 1 }
-    'Performing Streamed Install'; 'Success'
-}
-'@
-Set-Content -LiteralPath (Join-Path $dir 'gh.ps1') -Encoding utf8 -Value @'
-$all = $args -join ' '
-if ($all -like 'run download *') {
-    [IO.File]::AppendAllText($env:FAKE_LOG, "gh $all`r`n")
-    $to = $args[[array]::IndexOf($args, '-D') + 1]
-    New-Item -ItemType Directory -Force $to | Out-Null
-    Set-Content -LiteralPath (Join-Path $to 'app-debug.apk') -Value "apk of run $($args[2])"
-}
-elseif ($all -like 'run list *') {
-    if ($env:FAKE_NO_RUNS) { '[]'; exit 0 }
-    '[{"databaseId":700,"headSha":"' + ('c' * 40) + '","headBranch":"main","event":"push","conclusion":"success"},{"databaseId":600,"headSha":"' + ('d' * 40) + '","headBranch":"main","event":"push","conclusion":"success"}]'
-}
-elseif ($all -like 'api repos/*/actions/runs/*/artifacts *') {
-    if ($all -match '/runs/600/' -and -not $env:FAKE_NO_ARTIFACT) { 'android-debug-apk' } else { 'screenshot-diffs' }
-}
-'@
-Set-Content -LiteralPath (Join-Path $dir 'aapt2.ps1') -Encoding utf8 -Value @'
-if ($env:FAKE_PKG) { $env:FAKE_PKG } else { 'app.mailcrane.debug' }
-'@
-foreach ($tool in 'adb', 'gh', 'aapt2') {
-    Set-Content -LiteralPath (Join-Path $dir "$tool.cmd") -Encoding ascii -Value @"
+# The fakes are plain .cmd files (no second PowerShell per call: the fleet shards have no room for a slow test).
+# They write to stderr like the real tools. adb: FAKE_DEVICES names a file of `serial<TAB>state` lines; a serial
+# starting with 127 answers as an emulator (ro.kernel.qemu 1), any other as a phone; FAKE_INSTALL_FAIL makes the
+# install print that failure. gh: run list prints runs.json; run 600 has the artifact (700, a docs-only push, has none).
+Set-Content -LiteralPath (Join-Path $dir 'adb.cmd') -Encoding ascii -Value @'
 @echo off
-echo * $tool note on stderr 1>&2
-powershell -NoProfile -NonInteractive -ExecutionPolicy Bypass -File "%~dp0$tool.ps1" %*
-exit /b %ERRORLEVEL%
-"@
-}
+echo * adb note on stderr 1>&2
+echo adb %*>>"%FAKE_LOG%"
+if "%1"=="devices" (echo List of devices attached& type "%FAKE_DEVICES%"& exit /b 0)
+if "%3"=="get-state" (echo device& exit /b 0)
+if "%5"=="ro.kernel.qemu" (echo %2| findstr /b 127 >nul && (echo 1) || (echo.)& exit /b 0)
+if "%5"=="ro.boot.qemu" (echo.& exit /b 0)
+if "%3"=="install" (
+  echo Performing Streamed Install
+  if defined FAKE_INSTALL_FAIL (echo Failure [%FAKE_INSTALL_FAIL%]& exit /b 1)
+  echo Success& exit /b 0
+)
+exit /b 0
+'@
+Set-Content -LiteralPath (Join-Path $dir 'gh.cmd') -Encoding ascii -Value @'
+@echo off
+echo * gh note on stderr 1>&2
+if "%1 %2"=="run download" (
+  echo gh %*>>"%FAKE_LOG%"
+  mkdir "%9" 2>nul
+  echo apk of run %3>"%9\app-debug.apk"
+  exit /b 0
+)
+if "%1 %2"=="run list" (if defined FAKE_NO_RUNS (echo []) else (type "%FAKE_RUNS%")& exit /b 0)
+if "%1"=="api" (
+  if defined FAKE_NO_ARTIFACT (echo screenshot-diffs& exit /b 0)
+  echo %2| findstr /c:"/runs/600/" >nul && (echo android-debug-apk) || (echo screenshot-diffs)
+  exit /b 0
+)
+exit /b 0
+'@
+Set-Content -LiteralPath (Join-Path $dir 'aapt2.cmd') -Encoding ascii -Value @'
+@echo off
+if defined FAKE_PKG (echo %FAKE_PKG%) else (echo app.mailcrane.debug)
+'@
+Set-Content -LiteralPath (Join-Path $dir 'runs.json') -Encoding ascii -Value ('[{"databaseId":700,"headSha":"' + $new + '","headBranch":"main","event":"push","conclusion":"success"},{"databaseId":600,"headSha":"' + $cur + '","headBranch":"main","event":"push","conclusion":"success"}]')
+$env:FAKE_RUNS = Join-Path $dir 'runs.json'
 $env:QA_ADB = Join-Path $dir 'adb.cmd'
 $env:QA_GH = Join-Path $dir 'gh.cmd'
 $env:QA_AAPT2 = Join-Path $dir 'aapt2.cmd'
@@ -81,7 +77,14 @@ function Run([hashtable] $EnvVars, [string] $State, [string[]] $ScriptArgs = @()
     $env:FAKE_LOG = Join-Path $dir "log-$($script:n).txt"
     [IO.File]::WriteAllText($env:FAKE_LOG, '')
     foreach ($k in 'FAKE_DEVICES', 'FAKE_PHONES', 'FAKE_INSTALL_FAIL', 'FAKE_NO_RUNS', 'FAKE_NO_ARTIFACT', 'FAKE_PKG') { Remove-Item "Env:$k" -ErrorAction SilentlyContinue }
+    $devFile = Join-Path $dir 'devices.txt'
+    [IO.File]::WriteAllText($devFile, '')
     foreach ($k in $EnvVars.Keys) { Set-Item "Env:$k" $EnvVars[$k] }
+    if ($env:FAKE_DEVICES) {
+        $lines = foreach ($p in ($env:FAKE_DEVICES -split ';')) { $i = $p.LastIndexOf(':'); $p.Substring(0, $i) + "`t" + $p.Substring($i + 1) }
+        [IO.File]::WriteAllText($devFile, ((@($lines) -join "`r`n") + "`r`n"))
+        $env:FAKE_DEVICES = $devFile
+    } else { $env:FAKE_DEVICES = $devFile }
     $out = & powershell -NoProfile -NonInteractive -ExecutionPolicy Bypass -File $script -ArtifactDir $dir -StateFile $State @ScriptArgs 2>&1
     $code = $LASTEXITCODE
     [pscustomobject]@{ Code = $code; Out = "$($out -join "`n")"; Log = "$(Get-Content -LiteralPath $env:FAKE_LOG -Raw)" }
@@ -117,7 +120,8 @@ foreach ($case in @(@('missing', $null), @('short', "abc123`n"))) {
 $st = State 's3' "$old`n"
 foreach ($case in @(
         @('no device', @{}),
-        @('only an emulator', @{ FAKE_DEVICES = '127.0.0.1:5557:device' }))) {
+        @('only an emulator', @{ FAKE_DEVICES = '127.0.0.1:5557:device' }),
+        @('an offline phone', @{ FAKE_DEVICES = 'R5CT123:offline' }))) {
     $r = Run $case[1] $st
     CheckRun $r ($r.Code -eq 0 -and $r.Log -notmatch ' install ' -and $r.Log -notmatch 'run download' -and (StateText $st) -eq $old) "$($case[0]): exit 0, no install, state unchanged"
 }
