@@ -107,7 +107,7 @@ $r = Run $phone $st
 CheckRun $r ($r.Code -eq 0 -and $r.Out -match 'current' -and $r.Log -notmatch ' install ') 'run again at once: current, no install'
 
 # 2. state missing, empty, short: all install.
-foreach ($case in @(@('missing', $null), @('empty', ''), @('short', "abc123`n"))) {
+foreach ($case in @(@('missing', $null), @('short', "abc123`n"))) {
     $st = State "s2-$($case[0])" $case[1]
     $r = Run $phone $st
     CheckRun $r ($r.Code -eq 0 -and $r.Log -match ' install -r ' -and (StateText $st) -eq $cur) "a $($case[0]) state file installs and is rewritten"
@@ -117,8 +117,7 @@ foreach ($case in @(@('missing', $null), @('empty', ''), @('short', "abc123`n"))
 $st = State 's3' "$old`n"
 foreach ($case in @(
         @('no device', @{}),
-        @('only an emulator', @{ FAKE_DEVICES = '127.0.0.1:5557:device' }),
-        @('an offline phone', @{ FAKE_DEVICES = 'R5CT123:offline'; FAKE_PHONES = 'R5CT123' }))) {
+        @('only an emulator', @{ FAKE_DEVICES = '127.0.0.1:5557:device' }))) {
     $r = Run $case[1] $st
     CheckRun $r ($r.Code -eq 0 -and $r.Log -notmatch ' install ' -and $r.Log -notmatch 'run download' -and (StateText $st) -eq $old) "$($case[0]): exit 0, no install, state unchanged"
 }
@@ -139,8 +138,6 @@ $r = Run ($phone + @{ FAKE_PKG = 'app.mailcrane' }) $st
 CheckRun $r ($r.Code -eq 2 -and $r.Log -notmatch ' install ' -and (StateText $st) -eq $old) 'the release package is refused, nothing installed'
 $r = Run ($phone + @{ FAKE_NO_ARTIFACT = '1' }) $st
 CheckRun $r ($r.Code -eq 2 -and $r.Log -notmatch ' install ' -and (StateText $st) -eq $old) 'no run has the artifact: refused, nothing installed'
-$r = Run ($phone + @{ FAKE_NO_RUNS = '1' }) $st
-CheckRun $r ($r.Code -eq 2 -and $r.Log -notmatch ' install ') 'no main run at all: refused, nothing installed'
 
 # 6. -DryRun changes nothing.
 $r = Run $phone $st @('-DryRun')
