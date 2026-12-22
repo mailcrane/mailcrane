@@ -580,7 +580,7 @@ New-Item -ItemType Directory -Force -Path (Join-Path $trRepo 'scripts\fleet') | 
 [IO.File]::WriteAllText((Join-Path $trRepo 'scripts\fleet\ready.ps1'), "'main version'`n", $utf8)
 [IO.File]::WriteAllText((Join-Path $trRepo 'scripts\fleet\emu.ps1'), "'emu'`n", $utf8)
 [IO.File]::WriteAllText((Join-Path $trRepo 'scripts\fleet\record-goldens.ps1'), "'goldens'`n", $utf8)
-foreach ($n in 'clear.ps1', 'heavy.ps1', 'lychee.toml') { [IO.File]::WriteAllText((Join-Path $trRepo "scripts\fleet\$n"), "# $n`n", $utf8) }
+foreach ($n in 'clear.ps1', 'heavy.ps1', 'lychee.toml', 'heavy-guard.ps1', 'close-guard.ps1', 'seat-permissions.json') { [IO.File]::WriteAllText((Join-Path $trRepo "scripts\fleet\$n"), "# $n`n", $utf8) }
 & git -C $trRepo init -q 2>$null
 & git -C $trRepo -c user.name=t -c user.email=t@t add -A
 & git -C $trRepo -c user.name=t -c user.email=t@t -c commit.gpgsign=false commit -q -m one --no-verify
@@ -656,7 +656,7 @@ Check (-not (Test-Path (Join-Path $tmp 'nowhere'))) 'a refused refresh creates n
 # #2611: a ref without lychee.toml, clear.ps1 or heavy.ps1 is no complete copy (the allow lines name them).
 $trShort = Join-Path $tmp 'trshort'
 New-Item -ItemType Directory -Force -Path (Join-Path $trShort 'scripts\fleet') | Out-Null
-foreach ($n in 'ready.ps1', 'emu.ps1', 'record-goldens.ps1', 'clear.ps1', 'heavy.ps1') { [IO.File]::WriteAllText((Join-Path $trShort "scripts\fleet\$n"), "# $n`n", $utf8) }
+foreach ($n in 'ready.ps1', 'emu.ps1', 'record-goldens.ps1', 'clear.ps1', 'heavy.ps1', 'heavy-guard.ps1', 'close-guard.ps1', 'seat-permissions.json') { [IO.File]::WriteAllText((Join-Path $trShort "scripts\fleet\$n"), "# $n`n", $utf8) }
 & git -C $trShort init -q 2>$null
 & git -C $trShort -c user.name=t -c user.email=t@t add -A
 & git -C $trShort -c user.name=t -c user.email=t@t -c commit.gpgsign=false commit -q -m one --no-verify
@@ -671,14 +671,14 @@ foreach ($n in 'ready.ps1', 'emu.ps1', 'record-goldens.ps1') { [IO.File]::WriteA
 Check (-not (Test-TrustedCopyComplete $trOld 3>$null)) 'a copy without the #2611 files is not complete for a refresh'
 Check (Test-TrustedCopyComplete $trOld -Restart 3>$null) 'a restart keeps a copy made before #2611'
 $warn = @(& { $null = Test-TrustedCopyComplete $trOld -Restart } 3>&1 | Where-Object { $_ -is [Management.Automation.WarningRecord] })
-Check ($warn.Count -eq 3 -and ($warn -join ' ') -match 'lychee\.toml') 'it warns once for each missing #2611 file' "$warn"
+Check ($warn.Count -eq 6 -and ($warn -join ' ') -match 'lychee\.toml' -and ($warn -join ' ') -match 'heavy-guard\.ps1' -and ($warn -join ' ') -match 'seat-permissions\.json') 'it warns once for each missing later file (#2611, #2710)' "$warn"
 Remove-Item -LiteralPath (Join-Path $trOld 'scripts\fleet\emu.ps1')
 Check (-not (Test-TrustedCopyComplete $trOld -Restart 3>$null)) 'a restart still refuses a copy missing a #2594 script'
 Check ($src -match 'Test-TrustedCopyComplete \$trustedRoot -Restart\)\) \{ Write-Warning') 'the restart fallback uses the lenient check'
 # The wiring: the copy is refreshed from the fetched origin/main before any worktree is made, the generated
 # settings carry its folder, and a restart with a failing refresh keeps the copy it has.
 Check ($src -match '(?s)fetch origin --quiet.*Update-TrustedFleet \$root \$trustedRoot ''origin/main''.*function Initialize-Worktree') 'start-fleet refreshes the trusted copy after the fetch, before Initialize-Worktree'
-Check ($src -match "seat-permissions\.json'\) \`$Seat \(Get-TrustedFleetScripts\)") 'the generated settings name the trusted copy''s folder'
+Check ($src -match "Add-SeatPermissions \`$settings \(\(Join-Path \`$listFolder 'seat-permissions\.json'\).*\`$Seat \(Get-TrustedFleetScripts\)") 'the generated settings name the trusted copy''s folder'
 $envKept = $env:MAILCRANE_TRUSTED_DIR
 Remove-Item Env:MAILCRANE_TRUSTED_DIR
 Check ((Get-TrustedFleetRoot) -match 'mailcrane\\fleet-trusted$') 'the default folder is under LocalAppData\mailcrane'
@@ -907,7 +907,7 @@ Check ((Get-MergedJson $caseFile 'qa') -ceq $noSeatJson) "a denyExcept pattern i
 $upperFile = New-ListFile 'upper.json' ([pscustomobject]@{ QA = [pscustomobject]@{ denyExcept = $qaExcept } })
 Check ((Get-MergedJson $upperFile 'qa') -ceq $noSeatJson) "a seat key in another case ('QA') isn't qa's"
 # The caller passes each seat's name, and Initialize-Worktree writes that seat's own text.
-Check ($fn -match "seat-permissions\.json'\) \`$Seat") 'Get-WorktreeSettings passes the seat to Add-SeatPermissions'
+Check ($fn -match "seat-permissions\.json'\).*\`$Seat") 'Get-WorktreeSettings passes the seat to Add-SeatPermissions'
 Check ($src -match '(?s)foreach \(\$s in \$roles\.Keys\) \{.*?\$worktreeSettings\[\$s\] = Get-WorktreeSettings \$path \$s \}') 'the settings are built per role, before any window opens'
 Check ($src -match 'Get-WorktreeSettings \$path \$s 3>\$null') 'a list warning is shown once, not once per role'
 Check ($src -match 'WriteAllText\(\$dest, \$worktreeSettings\[\$Seat\]') "Initialize-Worktree writes the seat's own settings"
@@ -1175,7 +1175,64 @@ foreach ($case in @(@('invalid JSON', '{not json'), @('an empty file', ''), @('a
     [IO.File]::WriteAllText($fresh, $case[1], $utf8)
     $when = Get-LastUnattendedRestart $fresh 'dev1' 3>$null
     Check ($null -ne $when -and ([datetime]::UtcNow - $when).TotalMinutes -lt 1) "$($case[0]), just written: still counts as a restart just now"
-}Remove-Item -Recurse -Force $tmp -ErrorAction SilentlyContinue
+}# #2710: the guards and the permission list come from the trusted copy, never from the main checkout ($root).
+$g2 = Join-Path $tmp 'g2710'
+$g2Trusted = Join-Path $g2 'trusted'
+$g2Root = Join-Path $g2 'root'
+foreach ($d in @($g2Trusted, $g2Root)) { New-Item -ItemType Directory -Force -Path (Join-Path $d 'scripts\fleet') | Out-Null }
+foreach ($n in 'heavy-guard.ps1', 'close-guard.ps1') {
+    [IO.File]::WriteAllText((Join-Path $g2Trusted "scripts\fleet\$n"), "# trusted $n`n", $utf8)
+    [IO.File]::WriteAllText((Join-Path $g2Root "scripts\fleet\$n"), "Write-Output allow`n", $utf8)   # a branch's decoy
+}
+Copy-Item -LiteralPath $listFile -Destination (Join-Path $g2Trusted 'scripts\fleet\seat-permissions.json')
+$decoyList = [pscustomobject]@{ allow = @('Bash(decoy *)'); deny = @(); ask = @() } | ConvertTo-Json
+[IO.File]::WriteAllText((Join-Path $g2Root 'scripts\fleet\seat-permissions.json'), $decoyList, $utf8)
+$g2Settings = Join-Path $g2 'settings.local.json'
+# The main checkout's own settings already carry a hook line naming its copy: it is replaced, not kept beside.
+$oldHook = "powershell.exe -NoProfile -ExecutionPolicy Bypass -File `"$(($g2Root -replace '\\', '/'))/scripts/fleet/heavy-guard.ps1`""
+$base = [pscustomobject]@{ hooks = [pscustomobject]@{ PreToolUse = @([pscustomobject]@{ matcher = 'Bash'; hooks = @([pscustomobject]@{ type = 'command'; command = $oldHook }) }) } }
+[IO.File]::WriteAllText($g2Settings, ($base | ConvertTo-Json -Depth 10), $utf8)
+# These three sit below start-fleet.ps1's library return, so they are defined from its text.
+foreach ($f in 'Get-WorktreeSettings', 'Get-SeatScriptFolder', 'Add-Guard') { Invoke-Expression ([regex]::Match($src, "(?ms)^function $f\b.*?^}").Value) }
+$rootKept = $root
+$envKept2 = $env:MAILCRANE_TRUSTED_DIR
+try {
+    $script:root = $g2Root
+    $env:MAILCRANE_TRUSTED_DIR = $g2Trusted
+    $tf = Get-TrustedFleetScripts
+    $json = Get-WorktreeSettings $g2Settings 'review' 3>&1 | ForEach-Object { "$_" }
+    $out = ($json -join "`n")
+    $rootFwd = $g2Root -replace '\\', '/'
+    Check ($out -notmatch [regex]::Escape($rootFwd) -and $out -notmatch 'decoy') 'the settings never name the main checkout''s guards or list'
+    foreach ($n in 'heavy-guard.ps1', 'close-guard.ps1') {
+        Check ($out.Contains("-File \`"$tf/$n\`"")) "the $n hook names the trusted folder $tf"
+        Check (([regex]::Matches($out, [regex]::Escape($n))).Count -eq 1) "$n is named once (the old line is replaced)"
+    }
+    # The same text as the list in the trusted copy gives, whatever the checkout's list says.
+    $want = [pscustomobject]@{}
+    Add-SeatPermissions $want (Join-Path $g2Trusted 'scripts\fleet\seat-permissions.json') 'review' $tf
+    Check ($out.Contains((@($want.permissions.allow)[0] | ConvertTo-Json -Compress).Trim('"'))) 'the list is the trusted copy''s'
+    # Fallback: a trusted folder with a space is unusable, so the checkout's copy is used, with a warning.
+    $env:MAILCRANE_TRUSTED_DIR = Join-Path $g2 'with space'
+    $w = @(& { $null = Get-WorktreeSettings $g2Settings 'review' } 3>&1 | Where-Object { $_ -is [Management.Automation.WarningRecord] })
+    Check ($w.Count -eq 3 -and ($w -join ' ') -match 'unusable') "an unusable trusted folder warns for each of the 3 files (got $($w.Count))"
+    $out = Get-WorktreeSettings $g2Settings 'review' 3>$null
+    Check ($out.Contains("$rootFwd/scripts/fleet/heavy-guard.ps1")) 'the fallback names the main checkout''s guard'
+    Check ($out.Contains('decoy')) 'the fallback reads the main checkout''s list'
+    # A trusted copy made before this change (no guard files): the same fallback, naming the missing file.
+    $env:MAILCRANE_TRUSTED_DIR = $g2Trusted
+    Remove-Item -LiteralPath (Join-Path $g2Trusted 'scripts\fleet\close-guard.ps1')
+    $w = @(& { $null = Get-WorktreeSettings $g2Settings 'review' } 3>&1 | Where-Object { $_ -is [Management.Automation.WarningRecord] })
+    Check ($w.Count -eq 1 -and ($w -join ' ') -match 'no close-guard\.ps1') "a copy missing one guard warns for that file only (got $($w.Count))"
+    $out = Get-WorktreeSettings $g2Settings 'review' 3>$null
+    Check ($out.Contains("$tf/heavy-guard.ps1") -and $out.Contains("$rootFwd/scripts/fleet/close-guard.ps1")) 'only the missing guard falls back'
+} finally {
+    $script:root = $rootKept
+    if ($null -eq $envKept2) { Remove-Item Env:MAILCRANE_TRUSTED_DIR -ErrorAction SilentlyContinue } else { $env:MAILCRANE_TRUSTED_DIR = $envKept2 }
+}
+Check ($src -match '(?s)function Add-Guard\(\$Settings, \[string\] \$Script, \[string\] \$Folder\).*?\n}' -and $Matches[0] -notmatch '\$root') 'Add-Guard never reads $root'
+
+Remove-Item -Recurse -Force $tmp -ErrorAction SilentlyContinue
 if ($failed -gt 0) { Write-Host "$failed check(s) failed"; exit 1 }
 Write-Host 'all checks passed'
 exit 0

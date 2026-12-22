@@ -628,7 +628,7 @@ function Update-TrustedFleet([string] $Repo, [string] $TrustedRoot, [string] $Re
         if ($LASTEXITCODE -ne 0) { throw "git archive of $Ref failed" }
         Expand-Archive -LiteralPath $zip -DestinationPath $stage -Force
         Remove-Item -LiteralPath $zip -Force
-        if (-not (Test-TrustedCopyComplete $stage)) { throw "$Ref has no scripts/fleet with ready.ps1, emu.ps1, record-goldens.ps1, clear.ps1, heavy.ps1 and lychee.toml" }
+        if (-not (Test-TrustedCopyComplete $stage)) { throw "$Ref has no scripts/fleet with ready.ps1, emu.ps1, record-goldens.ps1, clear.ps1, heavy.ps1, lychee.toml, heavy-guard.ps1, close-guard.ps1 and seat-permissions.json" }
         [IO.File]::WriteAllText((Join-Path $stage 'scripts\fleet\.trusted-copy'), "$sha`n", (New-Object Text.UTF8Encoding $false))
         # The copy in place is checked against what was just extracted from the commit, file by file (names and
         # contents, the marker included), so an edited, added or deleted file is replaced at every start and
@@ -668,7 +668,8 @@ function Get-TreeFingerprint([string] $Root) {
 # #2594 scripts, and a dead seat must still come back, so only those are needed; each later file missing is a
 # warning (its allow line then names a file that isn't there, so that command fails rather than running branch code).
 function Test-TrustedCopyComplete([string] $TrustedRoot, [switch] $Restart) {
-    $later = @('clear.ps1', 'heavy.ps1', 'lychee.toml')
+    # #2710: the guards and the permission list are read from the copy too, no longer from the main checkout.
+    $later = @('clear.ps1', 'heavy.ps1', 'lychee.toml', 'heavy-guard.ps1', 'close-guard.ps1', 'seat-permissions.json')
     foreach ($n in @('ready.ps1', 'emu.ps1', 'record-goldens.ps1') + $later) {
         if (Test-Path -LiteralPath (Join-Path $TrustedRoot "scripts\fleet\$n") -PathType Leaf) { continue }
         if (-not ($Restart -and $n -in $later)) { return $false }
@@ -964,19 +965,31 @@ function Get-WorktreeSettings([string] $Path, [string] $Seat) {
         }
         if (@($hooks.Value.PSObject.Properties).Count -eq 0) { $settings.PSObject.Properties.Remove('hooks') }
     }
-    Add-Guard $settings 'heavy-guard.ps1'
-    Add-Guard $settings 'close-guard.ps1'
-    # The main checkout's copy, like the guards: it exists whatever branch a seat has checked out.
-    Add-SeatPermissions $settings (Join-Path $root 'scripts\fleet\seat-permissions.json') $Seat (Get-TrustedFleetScripts)
+    # The guards and the list come from the trusted copy of origin/main (#2710), never from the main checkout, which
+    # can sit on any branch: a branch's guard would decide what review and QA may run.
+    Add-Guard $settings 'heavy-guard.ps1' (Get-SeatScriptFolder 'heavy-guard.ps1')
+    Add-Guard $settings 'close-guard.ps1' (Get-SeatScriptFolder 'close-guard.ps1')
+    $listFolder = Get-SeatScriptFolder 'seat-permissions.json'
+    Add-SeatPermissions $settings ((Join-Path $listFolder 'seat-permissions.json') -replace '/', '\') $Seat (Get-TrustedFleetScripts)
     return ($settings | ConvertTo-Json -Depth 32)
+}
+
+# The folder a seat's guard or permission list is read from (#2710): the trusted copy's scripts\fleet (forward
+# slashes) when it is usable and holds the file, else the main checkout's with a warning that names the reason.
+function Get-SeatScriptFolder([string] $Name) {
+    $t = Get-UsableTrustedScripts
+    if ($t -and (Test-Path -LiteralPath (Join-Path $t $Name) -PathType Leaf)) { return $t }
+    $why = if (-not $t) { "the trusted copy's folder ($(Get-TrustedFleetScripts)) is unusable" } else { "the trusted copy has no $Name" }
+    Write-Warning "start-fleet: $why, so $Name is read from the main checkout (a branch's copy, not origin/main's)"
+    return ((Join-Path $root 'scripts\fleet') -replace '\\', '/')
 }
 
 # The fleet's guards as PreToolUse hooks, in the seats' local settings only, so the fleet's rules never
 # bind other contributors: heavy-guard.ps1 (#602, heavy jobs only through heavy.ps1) and close-guard.ps1
-# (#716, issues closed only through close-issue.ps1). Each runs the main checkout's copy of the script,
-# which exists whatever branch a seat has checked out.
-function Add-Guard($Settings, [string] $Script) {
-    $guard = (Join-Path $root "scripts\fleet\$Script") -replace '\\', '/'
+# (#716, issues closed only through close-issue.ps1). Each runs the copy in $Folder: the trusted copy of
+# origin/main (#2710), or the main checkout's only as Get-SeatScriptFolder's fallback.
+function Add-Guard($Settings, [string] $Script, [string] $Folder) {
+    $guard = "$($Folder -replace '\\', '/')/$Script"
     $hook = [pscustomobject]@{
         type    = 'command'
         command = "powershell.exe -NoProfile -ExecutionPolicy Bypass -File `"$guard`""
