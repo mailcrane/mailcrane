@@ -13,8 +13,9 @@ never refused.
 
 Exit code 2 refuses the call, with the reason on stderr for the agent to read; 0 lets it run.
 
-On the review and QA seats (#2621), a command that runs cargo (any subcommand), Gradle or heavy.ps1 / heavy.sh and
-isn't refused gets the hook's "ask" decision instead (JSON on stdout, exit 0): those seats have a branch they didn't write checked out, and its build scripts and tests would run with their
+On the review and QA seats (#2621), a command that isn't refused and has any piece that is cargo, rustup, Gradle,
+another build runner, heavy.ps1 / heavy.sh, or a script outside the trusted copy (it fails closed; see
+Test-BranchBuildCommand) gets the hook's "ask" decision instead (JSON on stdout, exit 0): those seats have a branch they didn't write checked out, and its build scripts and tests would run with their
 permissions. They judge it from CI's results. Dev seats, the lead and non-seats are not asked.
 
 Only fleet seats are bound: start-fleet.ps1 installs this hook in each seat worktree's
@@ -127,75 +128,80 @@ function Test-UntrustedHeavyScript([string]$Part, [string]$Seat, [string]$Truste
 }
 
 # Review and QA judge a branch they didn't write from CI's results (#2621): its build.rs, proc macros, .cargo/config.toml,
-# Gradle scripts and tests are the branch author's code, and they would run with the seat's permissions. So on those
-# seats a part that runs cargo (any subcommand: a branch's .cargo/config.toml alias or rust-toolchain.toml `path` makes
-# even `cargo fmt` or `cargo lint` run its code), gradlew or gradle, or names a heavy.ps1 / heavy.sh (the trusted copy
-# too: it runs the checkout's build) asks every time. This is the backstop for what seat-permissions.json's ask globs
-# miss: `bash -c "cargo test"`, `env X=1 cargo test`, `timeout 600 cargo test`. Quoted text after git, gh, echo and the like is free
-# text, not a command. A shell or wrapper (bash -c, cmd /c, powershell -Command, nohup, xargs...), or a part led by
-# timeout or env, asks when any of its words is cargo, gradle or gradlew (a flag's value such as `-ExecutionPolicy
-# Bypass`, `nice -n 10` or `timeout -s KILL 600` can't hide the command), its inner command is checked too, and
-# a bare shell that reads its commands from a pipe asks when the line names cargo, Gradle or heavy anywhere. It is
-# best-effort, as the rest of this hook: a sandbox is the only real fix (#2621).
+# rust-toolchain.toml, Gradle scripts, scripts/ and tests are the branch author's code, and they would run with the
+# seat's permissions. On those seats this check fails closed (#2712 review): it doesn't parse wrappers, it splits the
+# whole command at every shell separator, quote, bracket, brace, `$`, `@`, `=`, `,` and backtick, and asks when any
+# piece
+#   - is a build tool or runner: cargo or any cargo-<x>, rustup, rustc, gradle, anything ending in gradlew, make, cmake,
+#     ninja, mvn, npm, npx, pnpm, yarn, iex / Invoke-Expression, or a heavy.ps1 / heavy.sh (the trusted copy too: it
+#     runs the checkout's build);
+#   - names a script (.ps1, .sh, .py, .bat, .cmd, .js and the like) or anything under a scripts/ folder that isn't in
+#     the trusted copy ($env:MAILCRANE_FLEET_TRUSTED): in the seat's checkout that is the branch's own copy (#2611);
+# or when a part is a shell or interpreter reading its commands from stdin (`cat x.sh | sh -s`). So `{ cargo test; }`,
+# `$(cargo check)`, `foreach ($c in 1) { cargo test }`, `rustup run stable cargo test`, `find . -exec cargo test \;`
+# and `sh scripts/fleet/prepush.sh` all ask. Over-asking is accepted; missing one isn't.
+# The one exception is a command of a single part with nothing that runs inside it (no `$(`, backtick, and no bracket,
+# brace or redirection outside quotes) that is a read-only git or gh subcommand or a plain reader on its own (as
+# Get-HeavyScripts): their arguments are text and paths, not commands, so `git diff -- scripts/fleet/heavy.ps1`,
+# `gh pr comment 1 --body "cargo test passes"` and `cat scripts/fleet/heavy.ps1` don't ask.
 $script:BranchBuildSeats = @('review', 'qa', 'mailbot.review', 'mailbot.qa')
-$script:BuildWord = '(^|[\\/])(cargo(\.exe)?|gradlew(\.bat)?|gradle(\.bat|\.exe)?)$'
-$script:Wrappers = @('bash', 'sh', 'zsh', 'dash', 'ksh', 'cmd', 'cmd.exe', 'powershell', 'powershell.exe', 'pwsh', 'pwsh.exe',
-    'iex', 'Invoke-Expression', 'Start-Process', 'start', 'nohup', 'time', 'nice', 'command', 'exec', 'xargs', 'call', 'sudo')
-function Get-FirstWordIndex([string[]]$Words) {
-    $i = 0
-    while ($i -lt $Words.Count) {
-        $w = $Words[$i]
-        if ($w -eq 'timeout' -and ($i + 1) -lt $Words.Count) { $i += 2; continue }
-        if ($w -eq 'env' -or $w -eq '&' -or $w -eq '.' -or $w -match '^[A-Za-z_][A-Za-z0-9_]*=') { $i += 1; continue }
-        break
-    }
-    return $i
+$script:BuildLeaf = '^(cargo(-[A-Za-z0-9_-]+)?|rustup|rustc|gradle|[A-Za-z0-9_.-]*gradlew|make|cmake|ninja|mvn|npm|npx|pnpm|yarn|iex|Invoke-Expression|heavy\.(ps1|sh))(\.exe|\.bat|\.cmd)?$'
+$script:ScriptFile = '\.(ps1|psm1|psd1|sh|bash|zsh|py|pyw|bat|cmd|js|mjs|cjs|ts|pl|rb|lua)$'
+$script:Shells = @('bash', 'sh', 'zsh', 'dash', 'ksh', 'cmd', 'cmd.exe', 'powershell', 'powershell.exe', 'pwsh', 'pwsh.exe',
+    'python', 'python3', 'py', 'node', 'perl', 'ruby', 'iex', 'Invoke-Expression', 'xargs', 'source')
+# git and gh subcommands that read or post text and run no command of the checkout's. Not rebase (-x), bisect run,
+# submodule foreach, difftool, mergetool or filter-branch; and an option that runs a program (-c, --exec, -O,
+# --open-files-in-pager, --upload-pack) or a config override voids the exception.
+$script:GitReads = @('status', 'diff', 'log', 'show', 'fetch', 'rev-parse', 'rev-list', 'ls-files', 'ls-tree', 'grep', 'blame',
+    'branch', 'merge-base', 'cat-file', 'describe', 'shortlog', 'name-rev', 'commit', 'switch', 'checkout', 'remote')
+$script:GhReads = @('pr', 'issue', 'run', 'api', 'search', 'label', 'release', 'repo')
+function Get-BuildTokens([string]$Text) {
+    return @($Text -split '[\s;&|(){}\[\]$`''"<>,=!@]+' | Where-Object { $_ })
 }
-function Test-BranchBuildPart([string]$Part, [bool]$Alone = $false, [int]$Depth = 0) {
-    $words = @($Part.Trim() -split '\s+' | Where-Object { $_ })
-    $i = Get-FirstWordIndex $words
-    if ($i -ge $words.Count) { return $false }
-    $first = $words[$i].Trim("'", '"', '(', ')', '{', '}')
-    if ($first -match $script:BuildWord) { return $true }
-    $named = Get-HeavyScripts $Part $Alone
-    if ($named.Count -gt 0) { return $true }
-    $leaf = ($first -split '[\\/]')[-1]
-    $led = $i -gt 0 -and @($words[0..($i - 1)] | Where-Object { $_ -in @('timeout', 'env') }).Count -gt 0
-    if ($led -or $leaf -in $script:Wrappers) {
-        foreach ($w in ((($words -join ' ') -replace '[''"(){}]', ' ') -split '[\s;&|]+')) {
-            if ($w -and $w -match $script:BuildWord) { return $true }
-        }
-    }
-    if ($Depth -lt 3 -and $leaf -in $script:Wrappers) {
-        # What the wrapper runs: the words after its own flags, quotes taken off, checked as a command of its own.
-        $j = $i + 1
-        while ($j -lt $words.Count -and ($words[$j] -match '^(-|/[A-Za-z]$)')) { $j++ }
-        if ($j -lt $words.Count) {
-            $inner = (($words[$j..($words.Count - 1)]) -join ' ') -replace '[''"]', ' '
-            foreach ($p in (Get-CommandParts $inner)) { if (Test-BranchBuildPart $p $false ($Depth + 1)) { return $true } }
-        }
-    }
-    return $false
-}
-# A bare shell or interpreter with nothing to run reads its commands from stdin (`echo "cargo test" | sh`).
 function Test-StdinShellPart([string]$Part) {
     $words = @($Part.Trim() -split '\s+' | Where-Object { $_ })
-    $i = Get-FirstWordIndex $words
+    $i = 0
+    while ($i -lt $words.Count -and ($words[$i] -in @('&', '.', 'env', 'nohup', 'time', 'exec', 'command') -or $words[$i] -match '^[A-Za-z_][A-Za-z0-9_]*=')) { $i++ }
     if ($i -ge $words.Count) { return $false }
     $leaf = ($words[$i].Trim("'", '"') -split '[\\/]')[-1]
-    if ($leaf -notin @('bash', 'sh', 'zsh', 'dash', 'ksh', 'cmd', 'cmd.exe', 'powershell', 'powershell.exe', 'pwsh', 'pwsh.exe', 'iex', 'Invoke-Expression', 'xargs')) { return $false }
+    if ($leaf -notin $script:Shells) { return $false }
     $rest = @($words | Select-Object -Skip ($i + 1) | Where-Object { $_ -notmatch '^-' })
     return ($rest.Count -eq 0 -or ($rest.Count -eq 1 -and $rest[0] -eq '-'))
 }
-function Test-BranchBuildCommand([string]$Text, [string]$Seat) {
+function Test-PlainCommand([string]$Text, [string[]]$Parts) {
+    if (@($Parts | Where-Object { $_.Trim() }).Count -ne 1) { return $false }
+    if ($Text -match '\$\(|`') { return $false }
+    $unquoted = $Text -replace "'[^']*'", ' ' -replace '"[^"]*"', ' '
+    if ($unquoted -match '[(){}<>\[\]]' -or $unquoted -match "['""]") { return $false }
+    $words = @($Text.Trim() -split '\s+' | Where-Object { $_ })
+    $first = $words[0]
+    if ($first -match '^(git|gh)(\.exe)?$') {
+        if ($words.Count -lt 2) { return $true }
+        if (@($words | Where-Object { $_ -match '^(-c|--exec|-x|-O|--open-files-in-pager|--upload-pack|--receive-pack|--config-env)(=|$)' -or $_ -match '^-c.' }).Count -gt 0) { return $false }
+        if ($first -match '^git') { return ($words[1] -in $script:GitReads) }
+        return ($words[1] -in $script:GhReads)
+    }
+    if ($first -in $script:HeavyReaders) {
+        $preprocessor = @($words | Where-Object { $_ -match '^--pre(=|$)' }).Count -gt 0
+        $plain = @($words | Where-Object { $_ -notmatch '^[A-Za-z0-9_./\\:=,+@%-]+$' }).Count -eq 0
+        return ($plain -and -not $preprocessor)
+    }
+    return $false
+}
+function Test-BranchBuildCommand([string]$Text, [string]$Seat, [string]$Trusted = $env:MAILCRANE_FLEET_TRUSTED) {
     if ($Seat -notin $script:BranchBuildSeats) { return $false }
     $parts = @(Get-CommandParts $Text)
-    # A reader on its own (cat heavy.ps1, as in Get-HeavyScripts) runs nothing.
-    $alone = @($parts | Where-Object { $_.Trim() }).Count -eq 1
-    foreach ($part in $parts) {
-        if (Test-BranchBuildPart $part $alone) { return $true }
+    if (Test-PlainCommand $Text $parts) { return $false }
+    foreach ($part in $parts) { if (Test-StdinShellPart $part) { return $true } }
+    $dir = if ($Trusted) { ($Trusted -replace '\\', '/').TrimEnd('/') + '/' } else { $null }
+    foreach ($token in (Get-BuildTokens $Text)) {
+        $t = $token -replace '\\', '/'
+        $leaf = ($t -split '/')[-1]
+        if ($leaf -match $script:BuildLeaf) { return $true }
+        $inTrusted = $dir -and $t.StartsWith($dir, [StringComparison]::OrdinalIgnoreCase)
+        if ($inTrusted) { continue }
+        if ($t -match $script:ScriptFile -or $t -match '(^|/)scripts/') { return $true }
     }
-    if (@($parts | Where-Object { Test-StdinShellPart $_ }).Count -gt 0 -and $Text -match '(?i)(cargo|gradlew?|heavy\.(ps1|sh)|xtask)') { return $true }
     return $false
 }
 

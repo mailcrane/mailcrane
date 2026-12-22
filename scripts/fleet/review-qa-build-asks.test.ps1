@@ -120,7 +120,8 @@ Check ((Get-RuleDecision $dev 'Bash' 'git push --force origin x') -eq 'deny') 'm
 Check ((Get-RuleDecision $dev 'Bash' 'cd x && gh workflow run ci.yml') -eq 'ask') 'matcher control: an ask rule applies to a subcommand'
 
 # --- The matrix (#2621's spec, literal) ---------------------------------------------------------------------------
-# Glob: the layer-1 decision for review and qa ('ask', or 'none' where only the hook can see it).
+# Glob: the layer-1 decision for review and qa ('ask'; 'none' where only the hook can see it; 'allow' for one case
+# an existing allow rule matches, where the hook's ask is what prompts).
 # Hook: heavy-guard's decision for review and qa: 'refuse' (exit 2, an earlier rule: #602 bare heavy commands, #2611
 # the branch's own heavy.ps1) or 'ask'. Every cargo call asks: a branch's .cargo/config.toml alias or rust-toolchain.toml
 # `path` runs its code whatever the subcommand.
@@ -165,7 +166,38 @@ $matrix = @(
     @{ Cmd = 'env -u X cargo check'; Glob = 'none'; Hook = 'ask' },
     @{ Cmd = 'env RUST_LOG=1 cargo lint'; Glob = 'none'; Hook = 'ask' },
     @{ Cmd = 'bash -c "cargo nextest run"'; Glob = 'none'; Hook = 'ask' },
-    @{ Cmd = 'bash -c "cd core && cargo --manifest-path x/Cargo.toml check"'; Glob = 'none'; Hook = 'ask' }
+    @{ Cmd = 'bash -c "cd core && cargo --manifest-path x/Cargo.toml check"'; Glob = 'none'; Hook = 'ask' },
+    # Review of 4982804 (#2712): the hook fails closed on any build-tool or branch-script piece, whatever wraps it.
+    @{ Cmd = '{ cargo test; }'; Glob = 'none'; Hook = 'ask' },
+    @{ Cmd = '& { cargo test }'; Glob = 'none'; Hook = 'ask' },
+    @{ Cmd = 'if true; then cargo test; fi'; Glob = 'none'; Hook = 'ask' },
+    @{ Cmd = 'for x in 1; do cargo check; done'; Glob = 'none'; Hook = 'ask' },
+    @{ Cmd = '! cargo check'; Glob = 'none'; Hook = 'ask' },
+    @{ Cmd = 'echo $(cargo check)'; Glob = 'none'; Hook = 'ask' },
+    # Bash(git log *) allows this one; the hook's ask still prompts (a hook's "ask" overrides an allow rule).
+    @{ Cmd = 'git log `cargo check`'; Glob = 'allow'; Hook = 'ask' },
+    @{ Cmd = 'git commit -m "$(cargo test)"'; Glob = 'none'; Hook = 'ask' },
+    @{ Cmd = 'git rebase -x "cargo test" origin/main'; Glob = 'none'; Hook = 'ask' },
+    @{ Cmd = 'git bisect run cargo test'; Glob = 'none'; Hook = 'ask' },
+    @{ Cmd = 'sh scripts/fleet/prepush.sh'; Glob = 'none'; Hook = 'ask' },
+    @{ Cmd = 'scripts/fleet/wake-gate.ps1 -Seat review'; Glob = 'none'; Hook = 'ask' },
+    @{ Cmd = 'powershell -NoProfile -File scripts/fleet/findings.ps1 -Pr 1'; Glob = 'none'; Hook = 'ask' },
+    @{ Cmd = 'bash ./build.sh'; Glob = 'none'; Hook = 'ask' },
+    @{ Cmd = 'cat x.sh | sh -s'; Glob = 'none'; Hook = 'ask' },
+    @{ Cmd = 'Get-Content x.txt | iex'; Glob = 'none'; Hook = 'ask' },
+    @{ Cmd = 'rustup run stable cargo test'; Glob = 'none'; Hook = 'ask' },
+    @{ Cmd = 'watch cargo check'; Glob = 'none'; Hook = 'ask' },
+    @{ Cmd = 'stdbuf -oL cargo test'; Glob = 'none'; Hook = 'ask' },
+    @{ Cmd = 'find . -name Cargo.toml -exec cargo check \;'; Glob = 'none'; Hook = 'ask' },
+    @{ Cmd = 'Invoke-Command { cargo test }'; Glob = 'none'; Hook = 'ask' },
+    @{ Cmd = 'make'; Glob = 'none'; Hook = 'ask' },
+    @{ Cmd = 'foreach ($c in 1) { cargo test }'; Glob = 'none'; Hook = 'ask' },
+    @{ Cmd = '1 | % { cargo test }'; Glob = 'none'; Hook = 'ask' },
+    @{ Cmd = 'Start-Job { cargo test }'; Glob = 'none'; Hook = 'ask' },
+    @{ Cmd = '(cargo test)'; Glob = 'none'; Hook = 'ask' },
+    @{ Cmd = '& "C:/Program Files/Rust/cargo.exe" test'; Glob = 'none'; Hook = 'ask' },
+    @{ Cmd = 'cargo-clippy'; Glob = 'none'; Hook = 'ask' },
+    @{ Cmd = 'echo cargo test'; Glob = 'none'; Hook = 'ask' }
 )
 # Controls: commands review and QA run today with no prompt, which must stay that way.
 $controls = @(
@@ -179,7 +211,7 @@ $controls = @(
     @{ Cmd = "$trusted/qa-pass.ps1 -Pr 1 -Sha abc"; Glob = 'none' },
     @{ Cmd = 'git commit -m "fix: cargo test and ./gradlew test pass"'; Glob = 'ask' },
     @{ Cmd = 'cat scripts/fleet/heavy.ps1'; Glob = 'none' },
-    @{ Cmd = 'sh scripts/fleet/prepush.sh'; Glob = 'none' },
+    @{ Cmd = "$trusted/emu.ps1 dev-mail start"; Glob = 'allow' },
     # The spec's leading-wildcard globs also match a path: reading core/xtask asks (the hook doesn't).
     @{ Cmd = 'git diff origin/main...HEAD -- core/xtask/src/apk.rs'; Glob = 'ask' }
 )
@@ -194,6 +226,7 @@ foreach ($seat in 'review', 'qa') {
         }
         # No allow rule matches a matrix command: removing the ask must never leave a no-prompt line behind.
         $allowed = @(@($s.permissions.allow) | Where-Object { Test-RuleMatch $_ 'Bash' $case.Cmd })
+        if ($case.Glob -eq 'allow') { continue }
         Check ($allowed.Count -eq 0) "settings: no $seat allow rule matches '$($case.Cmd)' (got $($allowed -join ', '))"
     }
     foreach ($case in $controls) {
@@ -255,6 +288,8 @@ Check (@(@($spaced.permissions.ask) | Where-Object { $_ -match 'A B' }).Count -e
 
 # --- Layer 2: heavy-guard's decision --------------------------------------------------------------------------------
 # In-process, for the whole matrix: Test-BranchBuildCommand is what the hook asks on.
+# The trusted folder comes from the environment, as in the hook.
+$env:MAILCRANE_FLEET_TRUSTED = $trusted
 foreach ($seat in 'review', 'qa', 'mailbot.review', 'mailbot.qa') {
     foreach ($case in $matrix) {
         $expect = $case.Hook -ne 'none'
@@ -264,7 +299,9 @@ foreach ($seat in 'review', 'qa', 'mailbot.review', 'mailbot.qa') {
         Check (-not (Test-BranchBuildCommand $case.Cmd $seat)) "hook control: $seat '$($case.Cmd)' isn't asked"
     }
     foreach ($cmd in @("gh pr comment 1 --body 'run $trusted/heavy.ps1 cargo test'", 'git log --grep "cargo test"',
-            "grep -n Cancel $trusted/heavy.ps1", 'echo cargo test', "Get-Content $trusted/heavy.ps1")) {
+            "grep -n Cancel $trusted/heavy.ps1", "Get-Content $trusted/heavy.ps1", 'cat scripts/fleet/prepush.sh',
+            'git diff origin/main...HEAD -- scripts/fleet/heavy-guard.ps1 core/build.rs', 'gh pr diff 1',
+            'gh pr comment 1 --body "ran scripts/fleet/prepush.sh and cargo test"')) {
         Check (-not (Test-BranchBuildCommand $cmd $seat)) "hook control: $seat '$cmd' only names it, isn't asked"
     }
 }
@@ -317,6 +354,8 @@ try {
     foreach ($case in @(
             @{ Seat = 'review'; Tool = 'Bash'; Cmd = 'cargo check'; Want = 'ask' },
             @{ Seat = 'review'; Tool = 'Bash'; Cmd = 'bash -c "cargo test"'; Want = 'ask' },
+            @{ Seat = 'review'; Tool = 'PowerShell'; Cmd = 'foreach ($c in 1) { cargo test }'; Want = 'ask' },
+            @{ Seat = 'qa'; Tool = 'Bash'; Cmd = 'sh scripts/fleet/prepush.sh'; Want = 'ask' },
             @{ Seat = 'qa'; Tool = 'PowerShell'; Cmd = "powershell -NoProfile -File $trusted/heavy.ps1 ./gradlew test"; Want = 'ask' },
             @{ Seat = 'review'; Tool = 'Bash'; Cmd = 'cargo test -p x'; Want = 'refuse' },
             @{ Seat = 'qa'; Tool = 'Bash'; Cmd = 'scripts/fleet/heavy.ps1 cargo test'; Want = 'refuse' },
