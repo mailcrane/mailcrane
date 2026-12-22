@@ -3327,3 +3327,36 @@ async fn a_uid_keyword_in_an_unreadable_fetch_deletes_nothing_else() {
         assert_eq!(&store.list_uids(folder).expect("uids"), want, "{line}");
     }
 }
+
+/// #2682: a flags reply that names a stored UID but carries no FLAGS (only
+/// MODSEQ, or nothing at all) says the message is still there. The compare
+/// keeps it, deletes only the real expunge (UID 3), and reads its flags
+/// again next time.
+#[tokio::test]
+async fn a_fetch_with_a_uid_but_no_flags_keeps_the_message() {
+    for line in ["* 2 FETCH (UID 2 MODSEQ (12))", "* 2 FETCH (UID 2)"] {
+        let imap = fake(5, Some(Quirk::NoCondstore), &[]).await;
+        let mailbox = imap.mailbox();
+        let (store, account, folder) = setup();
+        let events = Events::default();
+        let mut session = connect(&imap).await;
+        synced(&store, &mut session, &events, account, folder).await;
+
+        mailbox.expunge(INBOX, 3).await;
+        mailbox.add_flag(INBOX, 2, FLAGGED).await;
+        mailbox.replace_flags_line_once(2, line).await;
+        let report = sync_changes(&store, &mut session, &events, account, folder).await;
+        assert_eq!(report.strategy, Strategy::Compare, "{line}");
+        assert_eq!(
+            store.list_uids(folder).expect("uids"),
+            [1, 2, 4, 5],
+            "{line}"
+        );
+        sync_changes(&store, &mut session, &events, account, folder).await;
+        assert_eq!(
+            store_state(&store, folder),
+            server_state(&imap).await,
+            "{line}: its flags read again"
+        );
+    }
+}
