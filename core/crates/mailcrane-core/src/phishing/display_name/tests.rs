@@ -296,6 +296,14 @@ fn an_own_idn_address_with_a_middle_dot_is_no_claim() {
         let domain = own.rsplit_once('@').map(|(_, d)| d).unwrap_or_default();
         assert_eq!(claimed(domain, own), None, "{domain:?}");
     }
+    // The From in punycode, as a server may send it (review round 2).
+    let puny = format!(
+        "info@{}",
+        url::Host::parse("col\u{00B7}legi.cat").expect("host")
+    );
+    assert!(puny.contains("xn--"), "{puny}");
+    assert_eq!(claimed("info@col\u{00B7}legi.cat", &puny), None);
+    assert_eq!(claimed("col\u{00B7}legi.cat", &puny), None);
     assert!(claimed("info@col\u{00B7}legi.cat", "x@example.net").is_some());
     assert!(claimed("legi.cat", "info@col\u{00B7}legi.cat").is_some());
 }

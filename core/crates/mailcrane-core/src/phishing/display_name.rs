@@ -67,11 +67,14 @@ struct Real {
     shown: Option<String>,
 }
 
-/// The domain after the last `@` of `email` read as a name is, without a
-/// trailing dot; `None` without one.
+/// The domain after the last `@` of `email` (in Unicode, from punycode)
+/// read as a name is, without a trailing dot; `None` without one.
 fn shown_domain(email: &str) -> Option<String> {
     let (_, domain) = email.rsplit_once('@')?;
-    let shown = normalise(domain);
+    // A punycode From (`info@xn--collegi-xma.cat`) as the name writes it
+    // (#2700 review round 2); a domain that doesn't convert as it is.
+    let unicode = url::quirks::domain_to_unicode(domain);
+    let shown = normalise(if unicode.is_empty() { domain } else { &unicode });
     let shown = shown.trim_end_matches('.');
     (!shown.is_empty()).then(|| shown.to_owned())
 }
