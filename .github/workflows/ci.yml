@@ -304,6 +304,8 @@ jobs:
                 # queue gate has a fleet test too (queue-gate.test.ps1, #1115 review).
                 scripts/pr_checks.py) fleet_files=true; fleet_scripts=true ;;
                 scripts/*.py) fleet_files=true ;;
+                # The nightly's Gradle retry: its test is a fleet test (#1988), whatever the file links.
+                scripts/ci/gradle-retry.sh) other=true; fleet_reads=true ;;
                 scripts/*.md | scripts/*.ps1 | scripts/*.sh | scripts/*.yml)
                   other=true
                   if links_fleet "$f"; then fleet_reads=true; fi
