@@ -313,6 +313,15 @@ data class AppLockSettings(
  */
 internal fun retryDelayMs(attempt: Long): Long = minOf(60_000L, 1_000L shl attempt.coerceIn(0, 6).toInt())
 
+// Not a setting, so outside DataStoreAppSettings and never written: marks the defaults emitted while the file was
+// never read (#2716).
+private val NOT_READ = booleanPreferencesKey("_not_read")
+
+/** What the settings flow emits when the first read fails: the defaults, marked as such. */
+private val NOTHING_READ: Preferences = preferencesOf(NOT_READ to true)
+
+private val Preferences.nothingRead: Boolean get() = this[NOT_READ] == true
+
 private val Context.settingsDataStore: DataStore<Preferences> by preferencesDataStore(name = "settings")
 
 /** [AppSettings] kept in a Preferences DataStore. */
@@ -559,14 +568,6 @@ class DataStoreAppSettings(
     private fun swipe(name: String?): SwipeAction? = SwipeAction.entries.firstOrNull { it.name == name }
 
     private companion object {
-        /** Not a setting: marks the defaults emitted while the file was never read (#2716). */
-        val NOT_READ = booleanPreferencesKey("_not_read")
-
-        /** What [prefs] emits when the first read fails: the defaults, marked as such. */
-        val NOTHING_READ: Preferences = preferencesOf(NOT_READ to true)
-
-        val Preferences.nothingRead: Boolean get() = this[NOT_READ] == true
-
         val RECENT = stringPreferencesKey("recent_searches")
         val SWIPE_RIGHT = stringPreferencesKey("swipe_right")
         val SWIPE_LEFT = stringPreferencesKey("swipe_left")

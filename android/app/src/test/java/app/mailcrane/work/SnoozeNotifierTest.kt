@@ -148,7 +148,7 @@ class SnoozeNotifierTest {
             var reads = 0
             val settings =
                 object : AppSettings by fake {
-                    override val appLockEnabled: Flow<Boolean> = flow { emit(reads++ > 0) }
+                    override val contentHidden: Flow<Boolean> = flow { emit(reads++ > 0) }
                 }
             val notify = gatedSnoozeNotices(context, settings)
             assertEquals(listOf(1L), notify(listOf(woken(1))))

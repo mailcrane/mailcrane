@@ -493,18 +493,21 @@ class NewMailCheckerTest {
     fun hidingTurnedOnAfterAFailedSettingsReadStillTakesAwayWhatIsShown() =
         runTest {
             // #2634: the first reads of the settings file fail. The reads are tried again, so hiding turned on
-            // later in this process still sweeps the shade. #2716: until a read works, both read as on (fail
-            // closed), which sweeps the shade once.
+            // later in this process still sweeps the shade. #2716: until a read works, content counts as hidden
+            // (fail closed), which sweeps the shade once.
             val file = FailingFirstDataStore()
             val fromFile = DataStoreAppSettings(file)
             val checker =
                 NewMailChecker(emptyFlow(), core, fromFile, { mail, _ -> mail }, { false }, shade)
             backgroundScope.launch { checker.withdrawShownContentWhenHidden() }
             runCurrent()
-            assertEquals(2, file.failures)
-            // Past the pause before the reads are tried again.
+            assertEquals(1, file.failures)
             assertEquals(1, shade.contentWithdrawals)
+            // Past both pauses before the read is tried again: the second try fails too, the third reads.
             advanceTimeBy(retryDelayMs(0) + 1)
+            runCurrent()
+            assertEquals(2, file.failures)
+            advanceTimeBy(retryDelayMs(1) + 1)
             runCurrent()
             assertEquals(1, shade.contentWithdrawals)
             fromFile.setHideContentOutsideApp(true)
