@@ -1668,7 +1668,7 @@ if ($Report) {
     try { [Console]::OutputEncoding = New-Object Text.UTF8Encoding $false } catch { }
     $at = $Now.ToUniversalTime()
     $sinceOverride = $null
-    if (Test-OwnerDailyTooEarly $Edition $at -AllowEarly:$AllowEarly ([bool]$Since)) {
+    if (Test-OwnerDailyTooEarly $Edition $at -AllowEarly:$AllowEarly -HasSince ([bool]$Since)) {
         Write-Output "owner report: run after 07:00 UTC or pass -AllowEarly (it is $($at.ToString('HH:mm')) UTC; a daily run before 07:00 would report the previous day)."
         exit 2
     }

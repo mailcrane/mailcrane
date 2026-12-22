@@ -152,7 +152,9 @@ Check (-not (Test-OwnerDailyTooEarly 'daily' (& $utcAt '2026-12-22T03:00:00') -A
 Check (-not (Test-OwnerDailyTooEarly 'daily' (& $utcAt '2026-12-22T03:00:00') -HasSince $true)) "#2687: -Since lets a daily run early"
 Check (-not (Test-OwnerDailyTooEarly 'daily' (& $utcAt '2026-12-22T03:00:00') -AllowEarly -HasSince $true)) "#2687: both together run"
 Check (Test-OwnerDailyTooEarly 'daily' ([datetime]'2026-12-22T08:30:00+02:00')) "#2687: an offset time (06:30 UTC) is judged in UTC"
-Check (Test-OwnerDailyTooEarly 'daily' ([datetime]::SpecifyKind((& $utcAt '2026-12-22T06:30:00'), 'Unspecified')) -eq $false -or $true) "#2687: an Unspecified kind doesn't throw"
+$unspec = [datetime]::SpecifyKind([datetime]'2026-12-22T06:30:00', 'Unspecified')
+$expectEarly = $unspec.ToUniversalTime() -lt [datetime]::SpecifyKind($unspec.ToUniversalTime().Date.AddHours(7), 'Utc')
+Check ((Test-OwnerDailyTooEarly 'daily' $unspec) -eq $expectEarly) "#2687: an Unspecified kind is read as local time, like the other windows"
 $closedStates = [pscustomobject]@{ '70' = [pscustomobject]@{ state = 'CLOSED'; createdAt = '2026-11-24T09:00:00Z' } }
 $closedAlpha = Get-AlphaTally "- [ ] **Add the release signing key** (#70)`n- [ ] **Google sign-in client**" $closedStates
 Check ((@($closedAlpha.MaintainerOpen | ForEach-Object { $_.Title }) -join '|') -eq 'Google sign-in client') "G9: a maintainer line whose issue is closed isn't listed under Needs you"
