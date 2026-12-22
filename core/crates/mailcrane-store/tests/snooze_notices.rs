@@ -445,6 +445,9 @@ fn a_dotted_name_without_an_address_is_not_kept() -> R {
             // #2689 self-review: l·l in an address, a zero under a mark,
             // a zero a bidi override moves between Latin letters.
             "security@paypal\u{00B7}lu",
+            // #2700 review: a fullwidth or small `@` makes an address too.
+            "security\u{FF20}paypal\u{00B7}lu",
+            "info\u{FE6B}\u{4F8B}\u{3048}\u{30FB}\u{30B3}\u{30E0}",
             "yourbank\u{06F0}\u{0670}example",
             "security@yourbank\u{202E}elpmaxe\u{0660}\u{202C}\u{060C}",
         ] {

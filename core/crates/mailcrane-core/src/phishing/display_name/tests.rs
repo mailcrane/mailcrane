@@ -283,6 +283,37 @@ fn look_alike_dots_read_as_a_dot() {
     assert_eq!(claimed(own, own), None);
 }
 
+/// #2700 review: a sender showing its own Catalan or Japanese IDN address
+/// is no claim, though the dots read in it give another organisation; the
+/// organisation it reads as is still claimed by another sender.
+#[test]
+fn an_own_idn_address_with_a_middle_dot_is_no_claim() {
+    for own in [
+        "info@col\u{00B7}legi.cat",
+        "info@\u{4F8B}\u{3048}\u{30FB}\u{30B3}\u{30E0}.jp",
+    ] {
+        assert_eq!(claimed(own, own), None, "{own:?}");
+        let domain = own.rsplit_once('@').map(|(_, d)| d).unwrap_or_default();
+        assert_eq!(claimed(domain, own), None, "{domain:?}");
+    }
+    assert!(claimed("info@col\u{00B7}legi.cat", "x@example.net").is_some());
+    assert!(claimed("legi.cat", "info@col\u{00B7}legi.cat").is_some());
+}
+
+/// #2700 review: the sender-name check reads text a bidi control reorders
+/// as the store does, though it drops the controls first: every look-alike
+/// is a dot, whatever is stored next to it.
+#[test]
+fn reordered_text_reads_every_look_alike_as_a_dot() {
+    for name in [
+        "a\u{202B}\u{0627}\u{0660}\u{0627}\u{202C}b",
+        "a\u{2067}\u{0661}\u{06F0}\u{0661}\u{2069}b",
+    ] {
+        assert!(normalise(name).contains('.'), "{name:?}");
+        assert!(mailcrane_mime::holds_a_dot(name), "{name:?}");
+    }
+}
+
 /// #2689: the dot look-alikes that read as a dot only where they are, and
 /// the digits with a full stop, against a real address or none.
 #[test]

@@ -43,12 +43,13 @@ pub fn digit_full_stop(c: char) -> Option<&'static str> {
 ///   character below, wherever it is: the order shown isn't the order
 ///   stored, so the neighbours here aren't the ones on screen.
 /// - The Arabic-Indic zero (U+0660), the extended Arabic-Indic zero
-///   (U+06F0) and the Lisu tone mark (U+A4F8) next to a letter or digit,
-///   unless a neighbour is of their own script: in `yourbank۰example` or
-///   `ｙｏｕｒｂａｎｋ۰ｅｘａｍｐｌｅ` the zero is a dot, in `۲۰۲۴` or
-///   `shop٠١` it is a digit.
+///   (U+06F0) and the Lisu tone mark (U+A4F8) next to a letter or digit
+///   not of their own script: in `yourbank۰example`,
+///   `ｙｏｕｒｂａｎｋ۰ｅｘａｍｐｌｅ` or `paypa\u{0627}۰com` (an alef drawn as
+///   `l`) the zero is a dot, in `۲۰۲۴` a digit (#2700 review).
 /// - The middle dot (U+00B7) and the katakana middle dots (U+30FB, U+FF65)
-///   in a word that holds an `@` or a dot: an address is no name. Elsewhere
+///   in a word that holds an `@` (or its fullwidth or small form) or a
+///   dot: an address is no name. Elsewhere
 ///   the middle dot except between two `l`s (Catalan `l·l`), and all three
 ///   except between CJK characters (`列夫·托尔斯泰`, `ジョン・スミス`),
 ///   where Chinese and Japanese write them between the parts of a name.
@@ -87,8 +88,8 @@ fn reads_as_dot_at(chars: &[char], at: usize, reordered: bool) -> bool {
     let between_cjk =
         (prev.is_some() || next.is_some()) && prev.is_none_or(is_cjk) && next.is_none_or(is_cjk);
     match c {
-        '\u{0660}' | '\u{06F0}' => either(char::is_alphanumeric) && !either(is_arabic),
-        '\u{A4F8}' => either(char::is_alphanumeric) && !either(is_lisu),
+        '\u{0660}' | '\u{06F0}' => either(|c| c.is_alphanumeric() && !is_arabic(c)),
+        '\u{A4F8}' => either(|c| c.is_alphanumeric() && !is_lisu(c)),
         '\u{00B7}' => {
             in_an_address(chars, at)
                 || !(prev.is_some_and(is_l) && next.is_some_and(is_l) || between_cjk)
@@ -98,7 +99,8 @@ fn reads_as_dot_at(chars: &[char], at: usize, reordered: bool) -> bool {
 }
 
 /// Whether the word around `at` (up to the white space on each side) holds
-/// an `@` or a character that reads as a dot anywhere.
+/// an `@`, its fullwidth or small form (which the sender-name check reads
+/// as `@`, #2700 review), or a character that reads as a dot anywhere.
 fn in_an_address(chars: &[char], at: usize) -> bool {
     let word = |c: &&char| !c.is_whitespace();
     let before = chars
@@ -112,15 +114,27 @@ fn in_an_address(chars: &[char], at: usize) -> bool {
         .unwrap_or_default()
         .iter()
         .take_while(word);
-    before.chain(after).any(|&c| c == '@' || reads_as_dot(c))
+    before
+        .chain(after)
+        .any(|&c| matches!(c, '@' | '\u{FF20}' | '\u{FE6B}') || reads_as_dot(c))
 }
 
 /// `text` with every character that reads as a dot where it is replaced by
 /// `.` (see [`reads_as_dot_at`]). Every other character is kept as it is.
 #[must_use]
 pub fn map_dots(text: &str) -> String {
+    map_dots_as(text, reorders_text(text))
+}
+
+/// [`map_dots`] for `text` whose controls are already gone, with
+/// `reordered` saying whether the text it came from had one that reorders
+/// ([`reorders_text`]): the sender-name check and the link check drop the
+/// bidi controls first, and the rule for reordered text still holds (#2700
+/// review).
+#[must_use]
+pub fn map_dots_as(text: &str, reordered: bool) -> String {
     let chars: Vec<char> = text.chars().collect();
-    dots(&chars)
+    dots_as(&chars, reordered)
         .zip(&chars)
         .map(|(dot, &c)| if dot { '.' } else { c })
         .collect()
@@ -134,9 +148,19 @@ pub fn holds_a_dot(text: &str) -> bool {
     chars.iter().any(|&c| digit_full_stop(c).is_some()) || dots(&chars).any(|dot| dot)
 }
 
+/// Whether `text` holds a bidi embedding, override or isolate (or their
+/// terminators), so the order it shows in isn't the order it is stored in.
+#[must_use]
+pub fn reorders_text(text: &str) -> bool {
+    text.chars().any(reorders)
+}
+
 /// For each of `chars`, whether it reads as a dot where it is.
 fn dots(chars: &[char]) -> impl Iterator<Item = bool> + '_ {
-    let reordered = chars.iter().any(|&c| reorders(c));
+    dots_as(chars, chars.iter().any(|&c| reorders(c)))
+}
+
+fn dots_as(chars: &[char], reordered: bool) -> impl Iterator<Item = bool> + '_ {
     (0..chars.len()).map(move |at| reads_as_dot_at(chars, at, reordered))
 }
 
@@ -151,12 +175,19 @@ fn reorders(c: char) -> bool {
 }
 
 /// A combining mark that draws on the character before it: the general
-/// combining blocks and the Arabic marks.
+/// combining blocks, the Hebrew points and cantillation, the Arabic marks
+/// (with Arabic Extended-B and -A's), the ideographic tone marks and the
+/// kana voicing marks (#2700 review).
 fn is_combining_mark(c: char) -> bool {
     matches!(
         c,
         '\u{0300}'..='\u{036F}'
             | '\u{0483}'..='\u{0489}'
+            | '\u{0591}'..='\u{05BD}'
+            | '\u{05BF}'
+            | '\u{05C1}'..='\u{05C2}'
+            | '\u{05C4}'..='\u{05C5}'
+            | '\u{05C7}'
             | '\u{0610}'..='\u{061A}'
             | '\u{064B}'..='\u{065F}'
             | '\u{0670}'
@@ -164,10 +195,14 @@ fn is_combining_mark(c: char) -> bool {
             | '\u{06DF}'..='\u{06E4}'
             | '\u{06E7}'..='\u{06E8}'
             | '\u{06EA}'..='\u{06ED}'
-            | '\u{08D3}'..='\u{08FF}'
+            | '\u{0897}'..='\u{089F}'
+            | '\u{08CA}'..='\u{08E1}'
+            | '\u{08E3}'..='\u{08FF}'
             | '\u{1AB0}'..='\u{1AFF}'
             | '\u{1DC0}'..='\u{1DFF}'
             | '\u{20D0}'..='\u{20FF}'
+            | '\u{302A}'..='\u{302F}'
+            | '\u{3099}'..='\u{309A}'
             | '\u{FE20}'..='\u{FE2F}'
     )
 }
@@ -246,7 +281,6 @@ mod tests {
                 "\u{06F2}\u{06F0}\u{06F2}\u{06F4}",
                 "\u{06F2}\u{06F0}\u{06F2}\u{06F4}",
             ),
-            ("shop\u{0660}\u{0661}", "shop\u{0660}\u{0661}"),
             (
                 "\u{A4EB}\u{A4F3}\u{A4F8}\u{A4DF}",
                 "\u{A4EB}\u{A4F3}\u{A4F8}\u{A4DF}",
@@ -327,10 +361,43 @@ mod tests {
                 "x\u{202E}a\u{0660}\u{060C}\u{202C}",
                 "x\u{202E}a.\u{060C}\u{202C}",
             ),
+            // #2700 review: a letter of its own script drawn as Latin beside
+            // it cancels nothing while another neighbour is Latin.
+            ("PAYPA\u{A4E1}\u{A4F8}COM", "PAYPA\u{A4E1}.COM"),
+            ("paypa\u{0627}\u{06F0}com", "paypa\u{0627}.com"),
+            ("shop\u{0660}\u{0661}", "shop.\u{0661}"),
+            // A fullwidth or small `@` makes an address too.
+            (
+                "security\u{FF20}paypal\u{00B7}lu",
+                "security\u{FF20}paypal.lu",
+            ),
+            (
+                "info\u{FE6B}\u{4F8B}\u{3048}\u{30FB}\u{30B3}\u{30E0}",
+                "info\u{FE6B}\u{4F8B}\u{3048}.\u{30B3}\u{30E0}",
+            ),
+            // Marks drawn on the zero or the middle dot are passed over.
+            (
+                "yourbank\u{06F0}\u{08CA}example",
+                "yourbank.\u{08CA}example",
+            ),
+            (
+                "yourbank\u{0898}\u{06F0}\u{0898}example",
+                "yourbank\u{0898}.\u{0898}example",
+            ),
+            (
+                "yourbank\u{0591}\u{0660}\u{302A}example",
+                "yourbank\u{0591}.\u{302A}example",
+            ),
         ] {
             assert_eq!(map_dots(text), want, "{text:?}");
             assert_eq!(holds_a_dot(text), text != want, "{text:?}");
         }
+        // With the controls already gone, the caller says the text was
+        // reordered (#2700 review).
+        assert_eq!(map_dots_as("a\u{0660}\u{0627}", true), "a.\u{0627}");
+        assert_eq!(map_dots_as("\u{06F2}\u{06F0}", false), "\u{06F2}\u{06F0}");
+        assert!(reorders_text("goo\u{202B}e"));
+        assert!(!reorders_text("goo\u{200F}e"));
         // A mark only drawing direction reorders nothing.
         assert_eq!(
             map_dots("\u{200F}\u{06F2}\u{06F0}"),

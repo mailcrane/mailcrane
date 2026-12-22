@@ -234,6 +234,20 @@ fn middle_dots_and_digit_full_stops_in_text_are_dots() {
     }
 }
 
+/// #2700 review: text naming the link's own Catalan host, as written, is
+/// no mismatch; the same text on another site's link is.
+#[test]
+fn an_own_idn_host_in_the_text_is_no_mismatch() {
+    assert!(!has_mismatch(&warns(
+        "https://col\u{00B7}legi.cat/",
+        Some("col\u{00B7}legi.cat")
+    )));
+    assert!(has_mismatch(&warns(
+        "https://example.net/",
+        Some("col\u{00B7}legi.cat")
+    )));
+}
+
 #[test]
 fn user_info_tricks() {
     for (href, host) in [

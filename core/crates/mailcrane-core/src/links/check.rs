@@ -105,10 +105,15 @@ pub fn check_link(href: &str, text: Option<&str>) -> LinkCheck {
     }
     if !too_long {
         let link_site = org_domain(&out.ascii_host);
-        let other = text
-            .into_iter()
-            .flat_map(text_sites)
-            .find(|site| org_domain(&site.ascii) != link_site);
+        // The link's own host as its text would read it: text that shows
+        // exactly that host, as written, names the link's own site though
+        // the dots read in it give another organisation (`col·legi.cat`,
+        // #2700 review).
+        let own = mailcrane_mime::map_dots(&url::quirks::domain_to_unicode(&out.ascii_host));
+        let own = url::Host::parse(&own).ok().map(|h| h.to_string());
+        let other = text.into_iter().flat_map(text_sites).find(|site| {
+            org_domain(&site.ascii) != link_site && own.as_deref() != Some(&site.ascii)
+        });
         if let Some(text_host) = other {
             out.warnings.push(LinkWarning::TextHostMismatch {
                 text_host: text_host.display,
@@ -177,18 +182,21 @@ fn text_sites(text: &str) -> Vec<TextSite> {
                 shown
             },
         );
-        let cleaned: String = mailcrane_mime::map_dots(&shown)
-            .chars()
-            .map(|c| {
-                if DOT_LOOKALIKES.contains(&c) {
-                    '.'
-                } else if blank_in_link_text(c) {
-                    ' '
-                } else {
-                    c
-                }
-            })
-            .collect();
+        // Whether the text was reordered is read before its controls go
+        // (#2700 review).
+        let cleaned: String =
+            mailcrane_mime::map_dots_as(&shown, mailcrane_mime::reorders_text(part))
+                .chars()
+                .map(|c| {
+                    if DOT_LOOKALIKES.contains(&c) {
+                        '.'
+                    } else if blank_in_link_text(c) {
+                        ' '
+                    } else {
+                        c
+                    }
+                })
+                .collect();
         let words: Vec<&str> = cleaned
             .split_whitespace()
             .map(|w| w.trim_matches(WRAPPING))

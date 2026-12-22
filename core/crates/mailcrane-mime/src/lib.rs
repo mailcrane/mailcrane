@@ -50,7 +50,7 @@ pub use build::{
     smime_signed_message, AddressField, BuildError, CalendarPart, DispositionReport, MessageParts,
     OutgoingAttachment, OutgoingMessage, TransferEncoding, MAX_ATTACHMENT_BYTES,
 };
-pub use dots::{digit_full_stop, holds_a_dot, map_dots};
+pub use dots::{digit_full_stop, holds_a_dot, map_dots, map_dots_as, reorders_text};
 pub use filename::safe_filename;
 pub use invisible::{is_default_ignorable, is_invisible};
 pub use joiner::{is_kept_joiner, is_kept_variation_selector, joiner_in_word};
