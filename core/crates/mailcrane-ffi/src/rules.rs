@@ -376,11 +376,35 @@ pub fn suggest_rule_values(
                     crate::messages::display_bare(&s.value)
                 }
             },
-            detail: crate::sender::name_line(&shown_line(&s.name)),
+            detail: match field {
+                // The name beside an address gets the list's phishing check
+                // against that address (#2654).
+                RuleField::From | RuleField::ToOrCc => sender_name(&s.name, &s.value),
+                RuleField::ListId | RuleField::Subject => {
+                    crate::sender::name_line(&shown_line(&s.name))
+                }
+            },
             messages: s.messages,
             value: s.value,
         })
         .collect())
+}
+
+/// A sender's `name` as the rule editor shows it ([`shown_line`], then
+/// [`crate::sender::name_line`]), or `""` when the message list would not
+/// show it either: it claims another organisation's address than `addr`
+/// ([`crate::sender::shown_sender_name`], #2654). Checked on the raw name and
+/// on the line shown, which has lost the hidden characters that could have
+/// split the claimed address. Clients show the address for `""`.
+fn sender_name(name: &str, addr: &str) -> String {
+    let shown = crate::sender::name_line(&shown_line(name));
+    if shown.is_empty()
+        || crate::sender::shown_sender_name(name, addr).is_empty()
+        || crate::sender::shown_sender_name(&shown, addr).is_empty()
+    {
+        return String::new();
+    }
+    shown
 }
 
 /// Whether `value` holds no hidden character (controls, bidi controls,
@@ -465,10 +489,10 @@ pub fn rule_prefill_for_message(
         .map_err(|_| RulesFailure::Storage)?;
     let clean = |v: Option<String>| v.filter(|v| shows_as_compared(v));
     Ok(found.map(|p| RulePrefill {
+        from_name: sender_name(&p.from_name, p.from_address.as_deref().unwrap_or_default()),
         account_id: p.account_id.0,
         folder_id: p.folder_id.0,
         from_address: clean(p.from_address),
-        from_name: crate::sender::name_line(&shown_line(&p.from_name)),
         from_domain: clean(p.from_domain),
         list_id: clean(p.list_id),
         subject: p.subject.filter(|v| subject_shows_as_compared(v)),
@@ -538,9 +562,11 @@ pub fn preview_rule(
                 // default-ignorable (the Braille blank, a Cf mark) shows
                 // nothing either, so it gives way to the address (#2625
                 // review).
-                let name = crate::sender::name_line(&shown_line(
+                // And the list's phishing check (#2654).
+                let name = sender_name(
                     d.from_name.as_deref().unwrap_or_default(),
-                ));
+                    d.from_addr.as_deref().unwrap_or_default(),
+                );
                 let from = if name.is_empty() {
                     crate::messages::address_line(d.from_addr.as_deref().unwrap_or_default())
                 } else {
@@ -1526,6 +1552,98 @@ mod tests {
         let got = preview_rule(path, rule, fa.0, 10).expect("preview");
         let from: Vec<&str> = got.sample.iter().map(|r| r.from.as_str()).collect();
         assert_eq!(from, [coder, persian, "Receipts", "Eve", "Ann", "Receipts"]);
+    }
+
+    /// #2654: a From name that claims another organisation's address is no
+    /// name in the rule preview, the From suggestion or the prefill, as in the
+    /// message list ([`crate::sender::shown_sender_name`]); the address shows.
+    #[test]
+    fn a_name_claiming_another_address_gives_way_to_the_address() {
+        let (_dir, path, a, fa, _fb) = rule_db();
+        let now = now();
+        // (name, address, whether the name shows): the oracle is the issue's
+        // example and `sender/tests.rs`; each is also checked against
+        // `shown_sender_name` below, so the three places agree with the list.
+        let table: [(&str, &str, bool); 7] = [
+            ("security@yourbank.example", "x@attacker.example", false),
+            ("Ana", "ana@example.org", true),
+            ("ceo@example.org", "ceo@example.org", true),
+            // A look-alike (Cyrillic a) domain.
+            ("billing@p\u{430}ypal.example", "y@attacker.example", false),
+            // An RLO-reversed address.
+            (
+                "\u{202E}elpmaxe.knabruoy@ytiruces",
+                "z@attacker.example",
+                false,
+            ),
+            // The address padded with hidden characters.
+            (
+                "security@your\u{200B}bank.example",
+                "w@attacker.example",
+                false,
+            ),
+            // Shows nothing: still the address.
+            ("\u{200B}", "v@example.org", false),
+        ];
+        let rows: Vec<Row<'_>> = table
+            .iter()
+            .enumerate()
+            .map(|(i, &(name, addr, _))| Row {
+                name,
+                addr,
+                to: "a@example.org",
+                subject: "Hi",
+                attach: true,
+                age_days: i64::try_from(i).expect("age") + 1,
+                list_id: None,
+            })
+            .collect();
+        let ids = store_rows(&path, fa, &rows, now);
+        let mut rule = input("");
+        rule.actions.clear();
+        rule.conditions = vec![RuleConditionInfo::HasAttachment];
+        let preview = preview_rule(path.clone(), rule, fa.0, 10).expect("preview");
+        for (i, &(name, addr, shows)) in table.iter().enumerate() {
+            assert_eq!(
+                !crate::sender::shown_sender_name(name, addr).is_empty(),
+                shows,
+                "the list's rule for {name:?}"
+            );
+            let local = addr.split('@').next().expect("local");
+            let detail =
+                suggest_rule_values(path.clone(), Some(a.0), RuleField::From, local.into(), 10)
+                    .expect("from")
+                    .into_iter()
+                    .find(|s| s.value == addr)
+                    .unwrap_or_else(|| panic!("no suggestion for {addr}"))
+                    .detail;
+            let prefill = rule_prefill_for_message(path.clone(), ids[i])
+                .expect("prefill")
+                .expect("found");
+            let row = &preview.sample[i];
+            if shows {
+                assert!(!detail.is_empty(), "detail for {name:?}");
+                assert!(!prefill.from_name.is_empty(), "prefill for {name:?}");
+                assert_eq!(
+                    row.from,
+                    crate::sender::sender_label(Some(name), Some(addr))
+                );
+            } else {
+                assert_eq!(detail, "", "detail for {name:?}");
+                assert_eq!(prefill.from_name, "", "prefill for {name:?}");
+                assert_eq!(
+                    row.from,
+                    crate::messages::address_line(addr),
+                    "row for {name:?}"
+                );
+                assert_eq!(
+                    row.from,
+                    crate::sender::sender_label(Some(name), Some(addr))
+                );
+            }
+            assert_eq!(prefill.from_address.as_deref(), Some(addr));
+        }
+        assert_eq!(preview.sample[0].from, "x@attacker.example");
     }
 
     #[test]
