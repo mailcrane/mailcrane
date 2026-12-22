@@ -358,6 +358,15 @@ class MailNotifierTest {
     }
 
     @Test
+    fun anEntryFromBeforeARebootIsDropped() {
+        // #2635 review: times are since boot, so one later than now was written before a reboot, whose
+        // notifications are gone. A clock change never ages an entry.
+        ContentPosts.add(context, ContentPosts.Kind.MAIL, listOf(1), now = 1_000_000)
+        ContentPosts.add(context, ContentPosts.Kind.MAIL, listOf(2), now = 1_000)
+        assertEquals(setOf(2), ContentPosts.ids(context, ContentPosts.Kind.MAIL))
+    }
+
+    @Test
     fun aPostHiddenSinceARestartIsNotTakenAway() {
         // #2635: the list is cleared of an id posted hidden again, so that notification stays.
         notifier.post(listOf(mail(25)), hideContent = false)

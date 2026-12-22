@@ -1,14 +1,18 @@
 package app.mailcrane.notify
 
 import android.content.Context
+import android.os.SystemClock
 
 /**
  * The ids of the notifications posted with a sender or Subject and not taken away since, kept across a
  * restart (#2635). The system doesn't list one the user snoozed in the shade, and the ids a process
  * remembers die with it, so after a restart only this list lets hiding cancel it before its snooze ends
  * and it comes back. One list per [Kind]. An entry older than [MAX_AGE_MS] is dropped (a snooze in the
- * shade lasts hours), and the newest [MAX_IDS] are kept. Each write is committed before it returns, so
- * a process killed after a post still has it. Never throws: an unreadable list is an empty one.
+ * shade lasts hours), and the newest [MAX_IDS] are kept. Times are since boot, as no notification outlives a
+ * reboot: a wall-clock jump never ages an entry early, and one timed after now is from before a reboot and
+ * dropped (#2635 review). Each add is committed before it returns, so a process killed after a post still
+ * has it; a removal is written in the background, as one lost only costs a cancel that does nothing (it can
+ * run on the main thread, #2635 review). Never throws: an unreadable list is an empty one.
  */
 internal object ContentPosts {
     /** Whose notifications a list holds: they share no id space. */
@@ -31,20 +35,20 @@ internal object ContentPosts {
     private val lock = Any()
 
     /**
-     * Adds [ids], about to be posted with content at [now] (wall clock): written before the post, so a process
+     * Adds [ids], about to be posted with content at [now] (since boot): written before the post, so a process
      * killed right after it still has the entry (#2635 review). A post refused leaves its entry: harmless.
      */
     fun add(
         context: Context,
         kind: Kind,
         ids: Collection<Int>,
-        now: Long = System.currentTimeMillis(),
+        now: Long = SystemClock.elapsedRealtime(),
     ) {
         if (ids.isEmpty()) return
-        update(context, kind) { entries ->
+        update(context, kind, durable = true) { entries ->
             // Never the time an entry already has, so a sweep that read it before tells the post apart.
             ids.forEach { id -> entries[id] = if (entries[id] == now) now + 1 else now }
-            entries.entries.removeAll { now - it.value >= MAX_AGE_MS }
+            entries.entries.removeAll { now - it.value >= MAX_AGE_MS || it.value > now + 1 }
             if (entries.size > MAX_IDS) {
                 val keep =
                     entries.entries
@@ -64,7 +68,7 @@ internal object ContentPosts {
         ids: Collection<Int>,
     ) {
         if (ids.isEmpty()) return
-        update(context, kind) { it.keys.removeAll(ids.toSet()) }
+        update(context, kind, durable = false) { it.keys.removeAll(ids.toSet()) }
     }
 
     /** The ids in [kind]'s list. */
@@ -89,12 +93,13 @@ internal object ContentPosts {
         read: Map<Int, Long>,
     ) {
         if (read.isEmpty()) return
-        update(context, kind) { entries -> read.forEach { (id, at) -> entries.remove(id, at) } }
+        update(context, kind, durable = false) { entries -> read.forEach { (id, at) -> entries.remove(id, at) } }
     }
 
     private fun update(
         context: Context,
         kind: Kind,
+        durable: Boolean,
         change: (MutableMap<Int, Long>) -> Unit,
     ) {
         synchronized(lock) {
@@ -102,7 +107,8 @@ internal object ContentPosts {
                 val entries = read(context, kind)
                 change(entries)
                 val encoded = entries.map { (id, at) -> "$id:$at" }.toSet()
-                prefs(context).edit().putStringSet(kind.key, encoded).commit()
+                val edit = prefs(context).edit().putStringSet(kind.key, encoded)
+                if (durable) edit.commit() else edit.apply()
             } catch (_: RuntimeException) {
                 // The list can't be written: this process's own memory still covers what it posted.
             }

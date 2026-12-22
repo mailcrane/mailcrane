@@ -678,7 +678,14 @@ object SnoozeNotifier {
             synchronized(postedWithContent) {
                 if (hideContent) postedWithContent.remove(id) else postedWithContent.add(id)
             }
-            if (hideContent) ContentPosts.remove(context, ContentPosts.Kind.SNOOZE, listOf(id))
+            // Once more after the post (#2635 review): a sweep from [MailNotifier], which doesn't hold noticeLock,
+            // may have read and dropped the entry while the post was not there yet. The newer time keeps it from
+            // a sweep that read the first one.
+            if (hideContent) {
+                ContentPosts.remove(context, ContentPosts.Kind.SNOOZE, listOf(id))
+            } else {
+                ContentPosts.add(context, ContentPosts.Kind.SNOOZE, listOf(id))
+            }
             posted += message.noticeId
         }
         return posted
