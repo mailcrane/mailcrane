@@ -578,6 +578,7 @@ impl<'a> FolderSyncer<'a> {
                 info,
                 info.uidnext.saturating_sub(1),
                 self.config.initial_count,
+                0,
             )
             .await?;
         let stored: HashSet<u32> = self.store.list_uids(folder)?.into_iter().collect();
@@ -605,18 +606,23 @@ impl<'a> FolderSyncer<'a> {
             Some(oldest) => oldest.saturating_sub(1),
             None => info.uidnext.saturating_sub(1),
         };
-        let wanted = self.newest_uids(&info, below, count).await?;
+        // The scan passes over the stored mail above `below` first, so the
+        // window cap grows by what is stored (#2681).
+        let held = self.store.list_uids(folder)?.len();
+        let wanted = self.newest_uids(&info, below, count, held).await?;
         self.fetch_batches(folder, &wanted).await
     }
 
     /// The newest `want` UIDs from `high` down to 1 that exist, newest
     /// first. Searched in windows, so a big folder never sends one
-    /// over-long answer (issue #282).
+    /// over-long answer (issue #282). `held` is how many stored messages
+    /// the scan passes over above `high` (#2681).
     async fn newest_uids(
         &mut self,
         info: &SelectInfo,
         high: u32,
         want: usize,
+        held: usize,
     ) -> Result<Vec<u32>, SyncError> {
         // `* 0 EXISTS` is an empty folder: nothing to search (#1506).
         if info.is_empty() {
@@ -624,7 +630,7 @@ impl<'a> FolderSyncer<'a> {
         }
         let scan = self
             .session
-            .uid_search_newest_scan(info.exists, 1, high, &[], want)
+            .uid_search_newest_scan_held(info.exists, 1, high, &[], want, held)
             .await?;
         // A window with no answer stops the scan (#1923): what it found is
         // all above the gap, and `load_older` pages below the oldest stored
