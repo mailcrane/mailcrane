@@ -30,6 +30,7 @@ import app.mailcrane.R
 import app.mailcrane.core.MailboxCore
 import app.mailcrane.core.SnoozeFailure
 import app.mailcrane.core.WokenMessage
+import app.mailcrane.notify.ContentPosts
 import app.mailcrane.notify.MailNotifier
 import app.mailcrane.notify.notificationGate
 import app.mailcrane.settings.AppSettings
@@ -674,6 +675,12 @@ object SnoozeNotifier {
             synchronized(postedWithContent) {
                 if (hideContent) postedWithContent.remove(id) else postedWithContent.add(id)
             }
+            // Kept across a restart too (#2635): what this process remembers dies with it.
+            if (hideContent) {
+                ContentPosts.remove(context, ContentPosts.Kind.SNOOZE, listOf(id))
+            } else {
+                ContentPosts.add(context, ContentPosts.Kind.SNOOZE, listOf(id))
+            }
             posted += message.noticeId
         }
         return posted
@@ -723,7 +730,8 @@ object SnoozeNotifier {
     /**
      * Cancels each notice not posted with hideContent, one from a build before this one included (#2581):
      * it may show a sender and Subject. Those the system lists, and those this process posted with content,
-     * by id: a cancel after a notify applies in order, though the post is not listed yet. Never throws.
+     * by id: a cancel after a notify applies in order, though the post is not listed yet. Those a process
+     * before this one posted with content too, from [ContentPosts] (#2635). Never throws.
      */
     fun withdrawShownContent(context: Context) {
         val system = context.getSystemService(NotificationManager::class.java) ?: return
@@ -734,19 +742,30 @@ object SnoozeNotifier {
                 emptyArray()
             }
         val ids = synchronized(postedWithContent) { postedWithContent.toMutableSet() }
+        val listedHidden = mutableSetOf<Int>()
         for (sbn in active) {
             if (sbn.tag != TAG) continue
-            if (sbn.notification.extras?.getBoolean(MailNotifier.EXTRA_CONTENT_HIDDEN, false) == true) continue
+            if (sbn.notification.extras?.getBoolean(MailNotifier.EXTRA_CONTENT_HIDDEN, false) == true) {
+                listedHidden += sbn.id
+                continue
+            }
             ids += sbn.id
         }
+        // Those posted with content by a process before this one, snoozed in the shade since (#2635); one the
+        // system lists as posted hidden since is left.
+        val kept = ContentPosts.ids(context, ContentPosts.Kind.SNOOZE) - listedHidden
+        ids += kept
+        val cancelled = mutableListOf<Int>()
         for (id in ids) {
             try {
                 system.cancel(TAG, id)
                 synchronized(postedWithContent) { postedWithContent.remove(id) }
+                cancelled += id
             } catch (_: RuntimeException) {
                 // The system refused this one: the rest are still taken away, and nothing to log.
             }
         }
+        ContentPosts.remove(context, ContentPosts.Kind.SNOOZE, cancelled.filter { it in kept })
     }
 
     private fun allowed(context: Context): Boolean =

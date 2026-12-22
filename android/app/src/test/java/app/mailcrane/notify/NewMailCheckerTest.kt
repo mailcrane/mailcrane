@@ -1,21 +1,32 @@
 package app.mailcrane.notify
 
+import androidx.datastore.core.DataStore
+import androidx.datastore.preferences.core.Preferences
+import androidx.datastore.preferences.core.emptyPreferences
 import app.mailcrane.core.MessageAction
 import app.mailcrane.core.NewMailNotification
 import app.mailcrane.core.NotificationsCore
 import app.mailcrane.core.ShownNotification
 import app.mailcrane.core.SyncErrorKind
 import app.mailcrane.core.SyncFailure
+import app.mailcrane.settings.DataStoreAppSettings
 import app.mailcrane.settings.FakeAppSettings
+import app.mailcrane.settings.retryDelayMs
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.ExperimentalCoroutinesApi
+import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.emitAll
 import kotlinx.coroutines.flow.emptyFlow
+import kotlinx.coroutines.flow.flow
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.test.advanceTimeBy
 import kotlinx.coroutines.test.advanceUntilIdle
 import kotlinx.coroutines.test.runCurrent
 import kotlinx.coroutines.test.runTest
 import org.junit.Assert.assertEquals
 import org.junit.Test
+import java.io.IOException
 
 private fun mail(id: Long) =
     NewMailNotification(
@@ -479,6 +490,27 @@ class NewMailCheckerTest {
         }
 
     @Test
+    fun hidingTurnedOnAfterAFailedSettingsReadStillTakesAwayWhatIsShown() =
+        runTest {
+            // #2634: the first reads of the settings file fail, so both settings come as their defaults. The
+            // reads are tried again, so hiding turned on later in this process still sweeps the shade.
+            val file = FailingFirstDataStore()
+            val fromFile = DataStoreAppSettings(file)
+            val checker =
+                NewMailChecker(emptyFlow(), core, fromFile, { mail, _ -> mail }, { false }, shade)
+            backgroundScope.launch { checker.withdrawShownContentWhenHidden() }
+            runCurrent()
+            assertEquals(2, file.failures)
+            // Past the pause before the reads are tried again.
+            advanceTimeBy(retryDelayMs(0) + 1)
+            runCurrent()
+            assertEquals(0, shade.contentWithdrawals)
+            fromFile.setHideContentOutsideApp(true)
+            runCurrent()
+            assertEquals(1, shade.contentWithdrawals)
+        }
+
+    @Test
     fun startingWithContentHiddenTakesAwayWhatAnEarlierRunShowed() =
         runTest {
             settings.setAppLockEnabled(true)
@@ -505,4 +537,30 @@ class NewMailCheckerTest {
             assertEquals(listOf(false), hides)
             assertEquals(1, shade.contentWithdrawals)
         }
+}
+
+/**
+ * A settings file whose first two reads fail, as an unreadable disk can make them (#2634): one for each
+ * setting the shade sweep reads.
+ */
+private class FailingFirstDataStore : DataStore<Preferences> {
+    private val state = MutableStateFlow(emptyPreferences())
+
+    /** How many reads failed. */
+    var failures = 0
+
+    override val data: Flow<Preferences> =
+        flow {
+            if (failures < 2) {
+                failures++
+                throw IOException("The settings file can't be read")
+            }
+            emitAll(state)
+        }
+
+    override suspend fun updateData(transform: suspend (t: Preferences) -> Preferences): Preferences {
+        val next = transform(state.value)
+        state.value = next
+        return next
+    }
 }

@@ -81,6 +81,26 @@ class MailNotifier
         ): List<NewMailNotification> {
             if (mail.isEmpty() || !allowed()) return mail
             val posted = mutableListOf<NewMailNotification>()
+            try {
+                postGroups(mail, hideContent, posted)
+            } finally {
+                // Kept across a restart (#2635): what this process remembers dies with it.
+                val ids = posted.map { notificationId(it.messageId) }
+                if (hideContent) {
+                    ContentPosts.remove(context, ContentPosts.Kind.MAIL, ids)
+                } else {
+                    ContentPosts.add(context, ContentPosts.Kind.MAIL, ids)
+                }
+            }
+            return posted
+        }
+
+        /** [post]'s work: posts [mail] by account into [posted], stopping at the first refused post. */
+        private fun postGroups(
+            mail: List<NewMailNotification>,
+            hideContent: Boolean,
+            posted: MutableList<NewMailNotification>,
+        ) {
             for ((account, messages) in mail.groupBy { it.accountId }) {
                 val email = messages.first().accountEmail
                 val channel = ensureChannel(account, email)
@@ -102,9 +122,8 @@ class MailNotifier
                 if (postedCount > 0) {
                     notify(summaryId(account), summary(account, email, channel, group, hideContent))
                 }
-                if (stopped) return posted
+                if (stopped) return
             }
-            return posted
         }
 
         /**
@@ -171,7 +190,8 @@ class MailNotifier
          * Cancels each new-mail notification not posted with hideContent (#2581): one posted without it, or by a
          * build before this one, may show a sender and Subject. Those the system lists, and those this process
          * posted with content, by id (#2633 review): a post the system has not listed yet, or one the user
-         * snoozed in the shade, is not listed, and a cancel after a notify applies in order. Then the snooze
+         * snoozed in the shade, is not listed, and a cancel after a notify applies in order. Those a process
+         * before this one posted with content too, from [ContentPosts] (#2635). Then the snooze
          * notices likewise ([SnoozeNotifier.withdrawShownContent]) and each account's summary with no child
          * left, counting the ones just cancelled as gone though still listed. Never throws.
          */
@@ -187,6 +207,21 @@ class MailNotifier
             for ((id, here) in tracked) {
                 if (!here.hidden && (id in cancelled || cancel(id))) cancelled += id
             }
+            // Those posted with content by a process before this one, snoozed in the shade since (#2635).
+            // One the system lists as posted hidden since is left: its list entry is stale.
+            val listedHidden =
+                children
+                    .filter {
+                        it.notification.extras?.getBoolean(
+                            EXTRA_CONTENT_HIDDEN,
+                            false,
+                        ) == true
+                    }.map { it.id }
+            val kept = ContentPosts.ids(context, ContentPosts.Kind.MAIL) - listedHidden.toSet()
+            for (id in kept) {
+                if (id in cancelled || cancel(id)) cancelled += id
+            }
+            ContentPosts.remove(context, ContentPosts.Kind.MAIL, kept.filter { it in cancelled })
             // A hidden post not listed after [LISTING_LAG_MS] was swiped away or tapped: forget it.
             val now = SystemClock.elapsedRealtime()
             val listedIds = children.map { it.id }.toSet()

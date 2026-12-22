@@ -17,12 +17,13 @@ import dagger.Provides
 import dagger.hilt.InstallIn
 import dagger.hilt.android.qualifiers.ApplicationContext
 import dagger.hilt.components.SingletonComponent
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableStateFlow
-import kotlinx.coroutines.flow.catch
 import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.map
+import kotlinx.coroutines.flow.retryWhen
 import java.io.IOException
 import javax.inject.Singleton
 
@@ -271,15 +272,29 @@ val UNDO_SEND_CHOICES = listOf(0, 5, 10, 20, 30)
 /** The default "Undo send" delay. */
 const val DEFAULT_UNDO_SEND_SECONDS = 10
 
+/**
+ * The pause before the settings file is read again for the [attempt]th time (0 the first) since the
+ * settings were first collected (#2634): one second, doubling, at most a minute.
+ */
+internal fun retryDelayMs(attempt: Long): Long = minOf(60_000L, 1_000L shl attempt.coerceIn(0, 6).toInt())
+
 private val Context.settingsDataStore: DataStore<Preferences> by preferencesDataStore(name = "settings")
 
 /** [AppSettings] kept in a Preferences DataStore. */
 class DataStoreAppSettings(
     private val dataStore: DataStore<Preferences>,
 ) : AppSettings {
-    // An unreadable settings file means the defaults, not a crash.
+    // An unreadable settings file means the defaults, not a crash. The read is tried again after a pause,
+    // and the values come once it works: a flow that ended on the failure would leave each collector on
+    // the defaults until the app restarts, the shade sweep when hiding turns on among them (#2634).
     private val prefs: Flow<Preferences> =
-        dataStore.data.catch { e -> if (e is IOException) emit(emptyPreferences()) else throw e }
+        dataStore.data.retryWhen { e, attempt ->
+            if (e !is IOException) return@retryWhen false
+            // The defaults on the first failure; after that each collector keeps what it last had.
+            if (attempt == 0L) emit(emptyPreferences())
+            delay(retryDelayMs(attempt))
+            true
+        }
 
     override val cleanLinks: Flow<Boolean> = prefs.map { it[CLEAN_LINKS] ?: true }
 

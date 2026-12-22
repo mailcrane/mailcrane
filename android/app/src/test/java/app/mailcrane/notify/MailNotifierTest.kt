@@ -310,6 +310,31 @@ class MailNotifierTest {
     }
 
     @Test
+    fun aPostWithContentFromBeforeARestartIsStillTakenAway() {
+        // #2635: posted with content, then snoozed by the user in the shade (so not listed), then the process
+        // restarted. Its memory of the post is gone; the list kept on disk still names it.
+        recording(mutableListOf()).post(listOf(mail(24)), hideContent = false)
+        MailNotifier.forgetPostsForTest()
+        val id = MailNotifier.notificationId(24)
+        assertEquals(setOf(id), ContentPosts.ids(context, ContentPosts.Kind.MAIL))
+
+        notifier.withdrawShownContent()
+
+        assertEquals(emptySet<Int>(), ContentPosts.ids(context, ContentPosts.Kind.MAIL))
+    }
+
+    @Test
+    fun aPostHiddenSinceARestartIsNotTakenAway() {
+        // #2635: the list is cleared of an id posted hidden again, so that notification stays.
+        notifier.post(listOf(mail(25)), hideContent = false)
+        MailNotifier.forgetPostsForTest()
+        notifier.post(listOf(mail(25)), hideContent = true)
+        assertEquals(emptySet<Int>(), ContentPosts.ids(context, ContentPosts.Kind.MAIL))
+        notifier.withdrawShownContent()
+        assertEquals(setOf("1 message 25", "1 summary"), shade())
+    }
+
+    @Test
     fun aHiddenPostSwipedAwayLeavesNoSummaryBehind() {
         // #2633 self-review: a hidden post the user swiped away is no child once the system had time to list it.
         notifier.post(listOf(mail(5)), hideContent = true)
