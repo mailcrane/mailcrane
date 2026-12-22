@@ -405,12 +405,12 @@ pub enum TestKeysError {
 
 /// Imports the test OpenPGP keys ([`TEST_PGP_KEYS`]) from `files`, debug builds only (#1666).
 /// Only those paths are read; any other file is ignored, so this can never import a user's key.
-/// Each goes through [`crate::pgp::import`] like a user's import (the example-domain check stays
-/// on, the secret key is wrapped by `kw` under `policy`), tied to no account. Every file must be
-/// there before anything is stored. One import per file, in [`TEST_PGP_KEYS`]' order: alice's
-/// secret key first, so a key wrap that refuses (a locked device) stores nothing; bob's public
-/// key can then only fail on storage. Running it again adds nothing (the import merges).
-/// Returns the fingerprints.
+/// They go through [`crate::pgp::import_all`] like a user's import (the example-domain check
+/// stays on, the secret key is wrapped by `kw` under `policy`), tied to no account. Every file
+/// must be there, and every file is parsed, checked and wrapped before anything is stored; then
+/// all of them are written in one transaction, so a bad file or a key wrap that refuses (a locked
+/// device) stores nothing (AGENTS.md §3). Running it again adds nothing (the import merges).
+/// Returns the fingerprints, in [`TEST_PGP_KEYS`]' order.
 pub fn import_test_pgp_keys(
     store: &Store,
     kw: &dyn crate::secret_at_rest::KeyWrap,
@@ -426,15 +426,11 @@ pub fn import_test_pgp_keys(
             .ok_or(TestKeysError::Missing(path))?;
         found.push(file);
     }
-    let mut fingerprints = Vec::new();
-    for file in found {
-        for fingerprint in crate::pgp::import(store, kw, &file.bytes, None, None, policy, now)? {
-            if !fingerprints.contains(&fingerprint) {
-                fingerprints.push(fingerprint);
-            }
-        }
-    }
-    Ok(fingerprints)
+    // One transaction for every file: a bad file leaves none of the others stored (#1666 review).
+    let inputs: Vec<&[u8]> = found.iter().map(|f| f.bytes.as_slice()).collect();
+    Ok(crate::pgp::import_all(
+        store, kw, &inputs, None, None, policy, now,
+    )?)
 }
 
 #[cfg(test)]

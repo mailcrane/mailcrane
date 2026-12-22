@@ -220,3 +220,21 @@ fn test_keys_store_nothing_when_the_key_wrap_refuses() {
         "nothing half-stored"
     );
 }
+
+/// #1666 review: a bad file in bob's slot must not leave alice's secret key stored.
+#[test]
+fn test_keys_store_nothing_when_a_later_file_is_bad() {
+    let store = Store::open_in_memory().expect("store");
+    let kw = MemoryKeyWrap::new();
+    let mut files = test_key_files();
+    for f in &mut files {
+        if f.path == "pgp/bob-rsa.pub.asc" {
+            f.bytes = b"-----BEGIN PGP PUBLIC KEY BLOCK-----\n\nnot a key\n".to_vec();
+        }
+    }
+    assert!(matches!(
+        import_test_pgp_keys(&store, &kw, &files, WrapPolicy::Plain, NOW),
+        Err(TestKeysError::Import(_))
+    ));
+    assert!(pgp::list(&store).expect("list").is_empty());
+}
