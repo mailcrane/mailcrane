@@ -130,41 +130,70 @@ fn collect_flags(untagged: Vec<Untagged>, wanted: impl Fn(u32) -> bool) -> Fetch
     out
 }
 
-/// The most runs (`a` or `a:b` tokens) in one UID set from [`uid_run_sets`]
-/// (#2683). A run is at most 22 bytes (`4294967295:4294967295,`), so a set
-/// of this many stays under 7 KiB, inside the usual 8 KiB command-line
-/// limits, as the core's 500 single UIDs per owed re-read do.
-pub const UID_SET_RUNS: usize = 300;
+/// The longest UID set text from [`uid_run_sets`], in bytes (#2683). With
+/// the rest of a `UID FETCH <set> (UID FLAGS) (CHANGEDSINCE <n>)` line (under
+/// 100 bytes), a command stays inside the usual 8 KiB command-line limits.
+/// The cap is on bytes, not on runs, so a set of short UIDs holds as many as
+/// fit (about 1,400 four-digit ones), never fewer for fear of the longest.
+pub const UID_SET_BYTES: usize = 7000;
+
+/// How many decimal digits `n` takes.
+fn digits(n: u32) -> usize {
+    n.checked_ilog10()
+        .and_then(|d| usize::try_from(d).ok())
+        .map_or(1, |d| d.saturating_add(1))
+}
+
+/// The length of one run's token: `a`, or `a:b`.
+fn run_len(start: u32, end: u32) -> usize {
+    if start == end {
+        digits(start)
+    } else {
+        digits(start).saturating_add(1).saturating_add(digits(end))
+    }
+}
 
 /// `uids` sorted, deduplicated and split into UID sets for one command each
 /// (#2683): each holds at most `max_uids` UIDs, so an answer holds at most
-/// that many replies, and at most `max_runs` runs of consecutive UIDs, so
-/// its command line stays short. A long run of consecutive UIDs costs one
-/// token, and a gap between them costs nothing, however large. A cap of 0
-/// counts as 1.
-pub fn uid_run_sets(uids: &[u32], max_uids: usize, max_runs: usize) -> Vec<Vec<u32>> {
+/// that many replies, and its text ([`uid_runs`]) is at most `max_bytes`
+/// long, so its command line stays short. A long run of consecutive UIDs is
+/// one token, and a gap between them costs nothing, however large. A set
+/// always holds at least one UID, even one longer than `max_bytes`; a
+/// `max_uids` of 0 counts as 1.
+pub fn uid_run_sets(uids: &[u32], max_uids: usize, max_bytes: usize) -> Vec<Vec<u32>> {
     let mut sorted = uids.to_vec();
     sorted.sort_unstable();
     sorted.dedup();
     let max_uids = max_uids.max(1);
-    let max_runs = max_runs.max(1);
     let mut out = Vec::new();
     let mut current: Vec<u32> = Vec::new();
-    let mut runs = 0usize;
+    // The bytes of the set's closed runs with their commas, and its open run.
+    let mut closed = 0usize;
+    let mut run = (0u32, 0u32);
     for uid in sorted {
         let extends = current
             .last()
             .is_some_and(|&last| last.checked_add(1) == Some(uid));
-        let with = if extends {
-            runs
+        let (with_closed, with_run) = if current.is_empty() {
+            (0, (uid, uid))
+        } else if extends {
+            (closed, (run.0, uid))
         } else {
-            runs.saturating_add(1)
+            (
+                closed
+                    .saturating_add(run_len(run.0, run.1))
+                    .saturating_add(1),
+                (uid, uid),
+            )
         };
-        if !current.is_empty() && (current.len() >= max_uids || with > max_runs) {
+        let bytes = with_closed.saturating_add(run_len(with_run.0, with_run.1));
+        if !current.is_empty() && (current.len() >= max_uids || bytes > max_bytes) {
             out.push(std::mem::take(&mut current));
-            runs = 1;
+            closed = 0;
+            run = (uid, uid);
         } else {
-            runs = with;
+            closed = with_closed;
+            run = with_run;
         }
         current.push(uid);
     }
@@ -567,50 +596,56 @@ mod tests {
     }
 
     /// #2683: the sets cover every UID once, in order, each within both caps.
+    /// Expected sizes worked out by hand from the inputs.
     #[test]
     fn uid_run_sets_keep_to_both_caps() {
         // Zero UIDs: no set, so no command.
-        assert!(uid_run_sets(&[], 4096, UID_SET_RUNS).is_empty());
+        assert!(uid_run_sets(&[], 4096, UID_SET_BYTES).is_empty());
         // A huge gap costs nothing: one set of two runs.
         let sparse: Vec<u32> = std::iter::once(5).chain(3_000_000..=3_001_000).collect();
-        let sets = uid_run_sets(&sparse, 4096, UID_SET_RUNS);
+        let sets = uid_run_sets(&sparse, 4096, UID_SET_BYTES);
         assert_eq!(sets.len(), 1);
         assert_eq!(uid_runs(&sets[0]), "5,3000000:3001000");
         // A single long run splits only at the UID cap: 4200 in 4096 + 104.
         let run: Vec<u32> = (1..=4200).collect();
-        let sets = uid_run_sets(&run, 4096, UID_SET_RUNS);
+        let sets = uid_run_sets(&run, 4096, UID_SET_BYTES);
         let texts: Vec<String> = sets.iter().map(|s| uid_runs(s)).collect();
         assert_eq!(texts, ["1:4096", "4097:4200"]);
-        // Alternate UIDs, the worst case for tokens: 4096 runs of one, so
-        // 300 per set and 196 in the last.
+        // Alternate UIDs 1, 3, .., 8191, the worst case for tokens. The first
+        // set: 5 one-digit (9 bytes with commas), 45 two-digit (135), 450
+        // three-digit (1800), then 1011 four-digit at 5 bytes each: 6999.
+        // The second: 4 + 5 * 1399 = 6999 bytes for 1400. The rest: 1185.
         let alternate: Vec<u32> = (0..4096).map(|n| 2 * n + 1).collect();
-        let sets = uid_run_sets(&alternate, 4096, UID_SET_RUNS);
-        assert_eq!(sets.len(), 14);
-        assert!(sets.iter().all(|s| s.len() <= UID_SET_RUNS));
-        assert_eq!(sets.last().map(Vec::len), Some(196));
-        for set in &sets {
-            assert!(uid_runs(set).len() < 7 * 1024);
-        }
+        let sets = uid_run_sets(&alternate, 4096, UID_SET_BYTES);
+        let sizes: Vec<usize> = sets.iter().map(Vec::len).collect();
+        assert_eq!(sizes, [1511, 1400, 1185]);
+        let lengths: Vec<usize> = sets.iter().map(|s| uid_runs(s).len()).collect();
+        assert_eq!(lengths[..2], [6999, 6999]);
         assert_eq!(sets.concat(), alternate);
         // Unsorted with duplicates, and the top UID.
-        let sets = uid_run_sets(&[u32::MAX, 3, 1, 2, 3, u32::MAX], 2, 5);
+        let sets = uid_run_sets(&[u32::MAX, 3, 1, 2, 3, u32::MAX], 2, 100);
         assert_eq!(sets, [vec![1, 2], vec![3, u32::MAX]]);
-        // The run cap: [1:2,4] then [6,8:9].
-        let sets = uid_run_sets(&[1, 2, 4, 6, 8, 9], 100, 2);
+        // The byte cap: "1:2,4" is 5 bytes, "1:2,4,6" would be 7.
+        let sets = uid_run_sets(&[1, 2, 4, 6, 8, 9], 100, 5);
         assert_eq!(sets, [vec![1, 2, 4], vec![6, 8, 9]]);
-        // A cap of 0 counts as 1.
-        assert_eq!(uid_run_sets(&[1, 2], 0, 0), [vec![1], vec![2]]);
-        // The worst-length set at the cap stays under 7 KiB.
-        let top: Vec<u32> = (0..UID_SET_RUNS)
+        // Extending a run can lengthen it: "8:9" is 3 bytes, "8:10" 4.
+        let sets = uid_run_sets(&[8, 9, 10], 100, 3);
+        assert_eq!(sets, [vec![8, 9], vec![10]]);
+        // A cap below one token still gives one UID a set; max_uids 0 counts as 1.
+        assert_eq!(uid_run_sets(&[10, 20], 100, 1), [vec![10], vec![20]]);
+        assert_eq!(uid_run_sets(&[1, 2], 0, 100), [vec![1], vec![2]]);
+        // The longest tokens (`a:b` of ten digits each, 22 bytes with the
+        // comma) still keep every set within the cap.
+        let top: Vec<u32> = (0..1000u32)
             .flat_map(|n| {
-                let n = u32::try_from(n).expect("small");
                 let start = u32::MAX - 3 * (n + 1);
                 [start, start + 1]
             })
             .collect();
-        let sets = uid_run_sets(&top, 4096, UID_SET_RUNS);
-        assert_eq!(sets.len(), 1);
-        assert!(uid_runs(&sets[0]).len() < 7 * 1024);
+        let sets = uid_run_sets(&top, 4096, UID_SET_BYTES);
+        assert!(sets.len() > 1);
+        assert!(sets.iter().all(|s| uid_runs(s).len() <= UID_SET_BYTES));
+        assert_eq!(sets.concat().len(), 2000);
     }
 
     #[test]

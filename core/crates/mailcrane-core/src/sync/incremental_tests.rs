@@ -888,7 +888,7 @@ async fn a_sparse_folders_compare_names_only_stored_uids() {
 }
 
 /// #2683: alternate stored UIDs, the worst case for the command line, are
-/// read in several commands of at most `UID_SET_RUNS` runs each, and the
+/// read in several commands of at most `UID_SET_BYTES` bytes each, and the
 /// compare still covers every stored UID.
 #[tokio::test]
 async fn the_compare_of_alternate_uids_keeps_each_command_short() {
@@ -923,11 +923,12 @@ async fn the_compare_of_alternate_uids_keeps_each_command_short() {
         .into_iter()
         .skip(before)
         .collect();
-    // 4096 runs at 300 a command: 13 full ones and one of 196.
-    assert_eq!(sets.len(), 14);
+    // 19,924 bytes of set text (worked out in mailcrane-imap's
+    // `uid_run_sets_keep_to_both_caps`): 1511, 1400 and 1185 UIDs.
+    let sizes: Vec<usize> = sets.iter().map(|s| s.split(',').count()).collect();
+    assert_eq!(sizes, [1511, 1400, 1185]);
     for set in &sets {
-        assert!(set.split(',').count() <= mailcrane_imap::UID_SET_RUNS);
-        assert!(set.len() < 8 * 1024);
+        assert!(set.len() <= mailcrane_imap::UID_SET_BYTES);
         assert!(!set.contains(':'), "no two stored UIDs are consecutive");
     }
     assert!(sets.first().is_some_and(|s| s.starts_with("1,3,5,")));

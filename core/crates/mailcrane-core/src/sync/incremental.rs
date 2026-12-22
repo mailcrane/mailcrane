@@ -26,7 +26,7 @@ use super::convert::remote_flags;
 use super::initial::{FolderSyncer, SyncError};
 use crate::events::{CoreEvent, FolderId};
 use mailcrane_imap::{
-    uid_run_sets, FetchedFlags, ImapError, QresyncParams, SelectInfo, SEARCH_WINDOW, UID_SET_RUNS,
+    uid_run_sets, FetchedFlags, ImapError, QresyncParams, SelectInfo, SEARCH_WINDOW, UID_SET_BYTES,
 };
 use mailcrane_store::{RemoteApplied, RemoteFlags, Store};
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -753,8 +753,8 @@ impl FolderSyncer<'_> {
     /// The flags of every stored message, read at most [`SEARCH_WINDOW`]
     /// stored UIDs per `UID FETCH`, so a big folder never needs one over-long
     /// answer inside a single command timeout (as #282 did for `UID SEARCH`;
-    /// #612 review). Each command names only stored UIDs, as runs of at most
-    /// [`UID_SET_RUNS`] tokens (`5,3000000:3001000`), never the range from one
+    /// #612 review). Each command names only stored UIDs, as runs in sets of at
+    /// most [`UID_SET_BYTES`] bytes (`5,3000000:3001000`), never the range from one
     /// stored UID to another: the gap between two stored UIDs can hold
     /// millions of messages we don't store, and their replies would pass the
     /// per-command caps and stop the folder syncing (#2683). Every stored UID
@@ -767,7 +767,7 @@ impl FolderSyncer<'_> {
     ) -> Result<FetchedFlags, SyncError> {
         let mut fetched = FetchedFlags::default();
         let window = usize::try_from(SEARCH_WINDOW).unwrap_or(usize::MAX);
-        for set in uid_run_sets(stored, window, UID_SET_RUNS) {
+        for set in uid_run_sets(stored, window, UID_SET_BYTES) {
             let part = self.session.uid_fetch_flags_in(&set, changed_since).await?;
             fetched.updates.extend(part.updates);
             fetched.skipped.extend(part.skipped);
