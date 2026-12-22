@@ -434,6 +434,14 @@ fn a_dotted_name_without_an_address_is_not_kept() -> R {
             "yourbank.example",
             "yourbank\u{FF61}example",
             "security@yourbank\u{2024}example",
+            // #2689: a look-alike where it reads as a dot, a digit with a
+            // full stop, a middle dot.
+            "yourbank\u{06F0}example",
+            "security@yourbank\u{200B}\u{A4F8}example",
+            "office36\u{248C}com",
+            "yourbank\u{00B7}example",
+            "yourbank\u{30FB}example",
+            "yourbank\u{2219}example",
         ] {
             let store = Store::open_in_memory()?;
             let a = account(&store)?;
@@ -443,10 +451,13 @@ fn a_dotted_name_without_an_address_is_not_kept() -> R {
         }
     }
     // A dot look-alike that is a digit or a letter is no dot (#2673): an
-    // Arabic name with a zero is kept.
+    // Arabic name with a zero is kept. So is a middle dot where a name
+    // writes it (#2689): Catalan l·l, a Japanese name.
     for name in [
         "Alice Example",
         "\u{0645}\u{062A}\u{062C}\u{0631} \u{0662}\u{0660}\u{0662}\u{0664}",
+        "Gemma Col\u{00B7}lecci\u{00F3}",
+        "\u{30B8}\u{30E7}\u{30F3}\u{30FB}\u{30B9}\u{30DF}\u{30B9}",
     ] {
         let store = Store::open_in_memory()?;
         let a = account(&store)?;

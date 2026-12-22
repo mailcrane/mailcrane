@@ -161,8 +161,11 @@ fn displayed_order(name: &str) -> Option<String> {
 /// NFKC-lite (rule C5): lowercase, characters that show as nothing removed
 /// (zero-width and bidi controls, #314; the soft hyphen, invisible operators,
 /// fillers and variation selectors, #1466 review), and the fullwidth and
-/// small forms of `@` mapped to ASCII, and every character
-/// [`mailcrane_mime::reads_as_dot`] names mapped to `.` (#2673).
+/// small forms of `@` mapped to ASCII, a digit with a full stop (`⒌`)
+/// written as its digit and `.` ([`mailcrane_mime::digit_full_stop`],
+/// #2689), and every character that reads as a dot where it is mapped to
+/// `.` ([`mailcrane_mime::map_dots`], #2673, #2689): its neighbours are
+/// read after what shows as nothing is gone.
 ///
 /// `kept_sender_sql` in `mailcrane-store`'s `repo/snooze.rs` asks the same
 /// function, and relies on no other character becoming a dot.
@@ -197,14 +200,20 @@ fn normalise(name: &str) -> String {
         }
         counted = counted.saturating_add(1);
         last_joiner = false;
+        // `office36⒌com` reads as `office365.com` (#2689).
+        if let Some(form) = mailcrane_mime::digit_full_stop(c) {
+            text.push_str(form);
+            continue;
+        }
         text.push(match c {
             '\u{FF20}' | '\u{FE6B}' => '@',
-            // Every dot IDNA separates labels at, and every look-alike
-            // (#2673): `yourbank\u{FF61}example` reads as the domain.
-            c if mailcrane_mime::reads_as_dot(c) => '.',
             c => c,
         });
     }
+    // Every dot IDNA separates labels at, and every look-alike where it
+    // reads as one (#2673, #2689): `yourbank\u{FF61}example` and
+    // `yourbank\u{06F0}example` read as the domain.
+    let text = mailcrane_mime::map_dots(&text);
     let kept = kept_joiners(&text);
     text.char_indices()
         .filter(|&(i, c)| !mailcrane_mime::is_idn_joiner(c) || kept.binary_search(&i).is_ok())

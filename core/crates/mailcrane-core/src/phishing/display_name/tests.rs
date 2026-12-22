@@ -283,6 +283,72 @@ fn look_alike_dots_read_as_a_dot() {
     assert_eq!(claimed(own, own), None);
 }
 
+/// #2689: the dot look-alikes that read as a dot only where they are, and
+/// the digits with a full stop, against a real address or none.
+#[test]
+fn look_alike_dots_read_as_a_dot_where_they_are() {
+    for (name, want) in [
+        // A zero or a Lisu tone mark between Latin letters.
+        (
+            "security@yourbank\u{06F0}example",
+            "security@yourbank.example",
+        ),
+        (
+            "security@yourbank\u{0660}example",
+            "security@yourbank.example",
+        ),
+        (
+            "security@yourbank\u{A4F8}example",
+            "security@yourbank.example",
+        ),
+        ("yourbank\u{06F0}example", "yourbank.example"),
+        // Something that shows as nothing next to it hides nothing.
+        (
+            "yourbank\u{200B}\u{06F0}\u{2066}example",
+            "yourbank.example",
+        ),
+        // A digit with a full stop.
+        ("office36\u{248C}com", "office365.com"),
+        ("ceo@office36\u{248C}com", "ceo@office365.com"),
+        ("billing@example\u{1F100}com", "billing@example0.com"),
+        // Middle dots outside the words that write them.
+        (
+            "security@yourbank\u{00B7}example",
+            "security@yourbank.example",
+        ),
+        ("yourbank\u{0387}example", "yourbank.example"),
+        ("yourbank\u{2027}example", "yourbank.example"),
+        ("yourbank\u{2219}example", "yourbank.example"),
+        ("yourbank\u{22C5}example", "yourbank.example"),
+        ("yourbank\u{30FB}example", "yourbank.example"),
+        ("yourbank\u{FF65}example", "yourbank.example"),
+        ("mail\u{00B7}example", "mail.example"),
+    ] {
+        assert_eq!(
+            claimed(name, "x@attacker.example").as_deref(),
+            Some(want),
+            "{name:?}"
+        );
+        assert_eq!(unbacked_claim(name, "").as_deref(), Some(want), "{name:?}");
+        let backed = format!("x@{}", want.rsplit('@').next().unwrap_or(want));
+        assert_eq!(claimed(name, &backed), None, "{name:?}");
+    }
+    // Where a name writes them, they are no dot: a Catalan l·l, a Japanese
+    // name, a year in Persian digits, a digit-with-comma form.
+    for name in [
+        "Gemma Col\u{00B7}lecci\u{00F3}",
+        "PARAL\u{00B7}LEL",
+        "\u{30B8}\u{30E7}\u{30F3}\u{30FB}\u{30B9}\u{30DF}\u{30B9}",
+        "\u{FF7C}\u{FF9E}\u{FF6E}\u{FF9D}\u{FF65}\u{FF7D}",
+        "\u{0645}\u{062A}\u{062C}\u{0631} \u{06F2}\u{06F0}\u{06F2}\u{06F4}",
+        "Room \u{0660}",
+        "Office36\u{1F106}com",
+    ] {
+        assert_eq!(claimed(name, "info@example.com"), None, "{name:?}");
+        assert_eq!(unbacked_claim(name, ""), None, "{name:?}");
+    }
+}
+
 #[test]
 fn no_real_address_means_no_warning() {
     assert_eq!(claimed("ceo@example.com", ""), None);
