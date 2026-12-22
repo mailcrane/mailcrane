@@ -46,11 +46,23 @@ function Test-Foreground([string] $Serial) {
     return ("$focus" -match "[ /{]$([regex]::Escape($QaPackage))[/}]")
 }
 
+# A `git rev-parse --path-format=absolute $What` answer for the QA helpers: from this script's checkout, as before;
+# or, when the script runs from the trusted copy (#2621, not a git checkout), from the current folder's checkout,
+# the seat's own. $null when neither is in a repository. FromScript says which one answered.
+function Get-QaRepoPath([string] $What) {
+    $here = (Get-Location -PSProvider FileSystem).ProviderPath
+    foreach ($from in @($PSScriptRoot, $here)) {
+        $g = Invoke-Native 'git' @('-C', $from, 'rev-parse', '--path-format=absolute', $What)
+        $path = "$($g.Out)".Trim()
+        if ($g.Code -eq 0 -and $path) { return [pscustomobject]@{ Path = $path; FromScript = ($from -eq $PSScriptRoot) } }
+    }
+    return $null
+}
+
 # The repository's .worktrees/qa-artifacts folder, from any worktree: found from this script's checkout, not
-# from the shell's current folder.
+# from the shell's current folder; from the trusted copy, from the current folder's checkout (Get-QaRepoPath).
 function Get-QaArtifactRoot {
-    $g = Invoke-Native 'git' @('-C', $PSScriptRoot, 'rev-parse', '--path-format=absolute', '--git-common-dir')
-    $common = $g.Out.Trim()
-    if ($g.Code -ne 0 -or -not $common) { Exit-Refused 'not inside the repository: pass -OutDir.' }
-    return (Join-Path (Split-Path $common -Parent) '.worktrees/qa-artifacts')
+    $common = Get-QaRepoPath '--git-common-dir'
+    if (-not $common) { Exit-Refused 'not inside the repository: pass -OutDir.' }
+    return (Join-Path (Split-Path $common.Path -Parent) '.worktrees/qa-artifacts')
 }

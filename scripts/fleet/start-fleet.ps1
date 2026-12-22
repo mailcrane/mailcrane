@@ -274,6 +274,11 @@ function Get-SeatDenyExcept($Lists, [string] $Seat) { return , (Get-SeatList $Li
 # they didn't write from CI's results, so cargo, Gradle and heavy.ps1 ask there every time.
 function Get-SeatAsk($Lists, [string] $Seat) { return , (Get-SeatList $Lists $Seat 'ask') }
 
+# $Seat's own "allow" patterns (#2621): the trusted copies of the fleet scripts review's and QA's role files call
+# ({trusted}/wake-gate.ps1 and the like). On those seats the guard asks for a relative scripts/fleet path, which is
+# the PR branch's copy, so the trusted path is the one that runs with no prompt.
+function Get-SeatAllow($Lists, [string] $Seat) { return , (Get-SeatList $Lists $Seat 'allow') }
+
 # The seats' no-prompt script lines name the trusted copy of scripts/fleet (#2594), written "{trusted}/<name>.ps1" in
 # seat-permissions.json and given the copy's absolute folder here (forward slashes, so a Bash and a PowerShell command
 # type the same text). Without a folder, or when it holds a space or a quote (the rule would not match the command a
@@ -302,7 +307,7 @@ function Expand-TrustedPlaceholder([string[]] $Patterns, [string] $TrustedDir) {
 # Exact case, as Claude Code compares rules; a pattern no deny list holds, or an entry for another seat, changes
 # nothing. Any other seat's settings come out exactly as without it.
 # $Seat's "ask" list in the same object (#2621) is added after the shared ask list, for that seat only, with the same
-# {trusted} expansion and PowerShell twins. An ask rule wins over a matching allow rule and over auto mode's
+# {trusted} expansion and PowerShell twins; its "allow" list likewise after the shared allow list. An ask rule wins over a matching allow rule and over auto mode's
 # classifier (code.claude.com/docs/en/permissions, "deny, then ask, then allow"; /permission-modes: no mode
 # auto-approves "tools matched by an explicit ask rule").
 function Add-SeatPermissions($Settings, [string] $ListFile, [string] $Seat = '', [string] $TrustedDir = (Get-TrustedFleetScripts)) {
@@ -328,6 +333,7 @@ function Add-SeatPermissions($Settings, [string] $ListFile, [string] $Seat = '',
     # Exact case here too (-cmatch): "bash(...)" names no rule, so it has no PowerShell twin to drop.
     $exceptListed = Get-SeatDenyExcept $lists $Seat
     $seatAsk = Get-SeatAsk $lists $Seat
+    $seatAllow = Get-SeatAllow $lists $Seat
     $except = @(foreach ($p in $exceptListed) {
         $p
         if ($p -cmatch '^Bash\((.*)\)$') { "PowerShell($($Matches[1]))" }
@@ -335,6 +341,7 @@ function Add-SeatPermissions($Settings, [string] $ListFile, [string] $Seat = '',
     foreach ($kind in 'allow', 'ask', 'deny') {
         $listed = @(if ($lists.PSObject.Properties[$kind]) { @($lists.$kind) | Where-Object { $_ -is [string] -and $_ } })
         if ($kind -eq 'ask') { $listed = @($listed) + @($seatAsk) }
+        if ($kind -eq 'allow') { $listed = @($listed) + @($seatAllow) }
         $listed = @(Expand-TrustedPlaceholder $listed $TrustedDir)
         # Each Bash rule also as a PowerShell rule, which has the same shape (code.claude.com/docs/en/permissions,
         # "PowerShell"): a seat runs git and gh from either tool, and one list keeps them the same.
@@ -590,6 +597,18 @@ function Get-UsableTrustedScripts {
     $d = Get-TrustedFleetScripts
     if ($d -match '^[A-Za-z]:/' -and $d -notmatch '[\s"''`$;&|()*?]') { return $d }
     return ''
+}
+
+# Why review and QA can't start, or $null (#2621): with no usable trusted folder their guard asks for every fleet
+# script (the checkout's scripts/fleet is the branch under review), so an unattended review or QA seat would wait on
+# a prompt at its first wake-gate or emu.ps1 restore. A clear stop at the start beats a seat stuck on a prompt.
+function Get-TrustedSeatRefusal([string[]] $Seats, [string] $Usable) {
+    if ($Usable) { return $null }
+    $blocked = @($Seats | Where-Object { $_ -in 'review', 'qa' })
+    if ($blocked.Count -eq 0) { return $null }
+    return "the trusted copy's folder ($(Get-TrustedFleetScripts)) holds a space or a shell character, and " +
+        "mailbot.$($blocked -join ' and mailbot.') run fleet scripts only from it (#2621). Set MAILCRANE_TRUSTED_DIR " +
+        'to a folder whose path has none (C:\mailcrane-trusted, say) and start again.'
 }
 
 # Replaces the copy with $Ref's scripts/fleet. Refuses a folder inside the repository's checkout or one that is
@@ -1179,6 +1198,8 @@ try {
     if ($Restart -and (Test-Path -LiteralPath (Join-Path $trustedRoot 'scripts\fleet\.trusted-copy')) -and (Test-TrustedCopyComplete $trustedRoot -Restart)) { Write-Warning "$copyMsg; the seat restarts with the copy already there (commit $((Get-Content -Raw -LiteralPath (Join-Path $trustedRoot 'scripts\fleet\.trusted-copy')).Trim()))" }
     else { Stop-Fleet "$copyMsg." }
 }
+$trustedRefusal = Get-TrustedSeatRefusal $Seats (Get-UsableTrustedScripts)
+if ($trustedRefusal) { Stop-Fleet $trustedRefusal }
 # The source tree dev-mail builds from (#2618), beside it. Only `emu.ps1 dev-mail start` needs it, and that refuses
 # a tree that is missing or doesn't match its commit, so a failure here is a warning, never a stop.
 $trustedSrc = Get-TrustedSourceRoot $trustedRoot

@@ -855,7 +855,15 @@ foreach ($p in 'Bash(*.ssh*)', 'PowerShell(*.ssh*)') { Check ($qaDeny -ccontains
 $expectedQa = @($baseDeny | Where-Object { $qaGone -cnotcontains $_ })
 Check (($qaDeny -join '|') -ceq ($expectedQa -join '|')) "qa keeps every other deny rule, in order (got $($qaDeny.Count), expected $($expectedQa.Count))"
 Check ($qaDeny.Count -eq $baseDeny.Count - 6) "qa loses exactly 6 rules (got $($baseDeny.Count - $qaDeny.Count))"
-Check ((@($qa.permissions.allow) -join '|') -ceq (@($baseline.permissions.allow) -join '|')) "qa's allow list is unchanged"
+# qa's allow list: the shared one, then its own trusted-copy lines (#2621; review-qa-build-asks.test.ps1 checks them).
+$qaBase = @($qa.permissions.allow | Select-Object -First @($baseline.permissions.allow).Count)
+Check ((@($qaBase) -join '|') -ceq (@($baseline.permissions.allow) -join '|')) "qa's allow list starts with the shared one, unchanged"
+Check (@($qa.permissions.allow).Count -gt @($baseline.permissions.allow).Count) "qa's allow list adds its own trusted-copy lines after it"
+# Without a usable trusted folder review and QA don't start (#2621): their guard would ask for every fleet script.
+Check ($null -eq (Get-TrustedSeatRefusal @('review', 'qa') 'C:/t/scripts/fleet')) 'a usable trusted folder starts review and qa'
+Check ($null -eq (Get-TrustedSeatRefusal @('lead', 'dev1') '')) 'no usable trusted folder still starts the other seats'
+$why = Get-TrustedSeatRefusal @('dev1', 'review', 'qa') ''
+Check ($why -match 'mailbot\.review and mailbot\.qa' -and $why -match 'MAILCRANE_TRUSTED_DIR') "no usable trusted folder stops review and qa, naming MAILCRANE_TRUSTED_DIR (got $why)"
 $qaAsk = @($qa.permissions.ask); $baseAsk = @($baseline.permissions.ask)
 Check ($qaAsk.Count -gt $baseAsk.Count -and (($qaAsk[0..($baseAsk.Count - 1)]) -join '|') -ceq ($baseAsk -join '|')) "qa's ask list is the shared one, in order, then its own (#2621)"
 # Every other seat: byte for byte what the list without "seats" gives, and what no seat name gives.

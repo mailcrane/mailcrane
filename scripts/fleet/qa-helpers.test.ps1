@@ -210,6 +210,66 @@ CheckRun $r ($r.Code -eq 1 -and $r.Out -match 'emu kill failed' -and $r.Out -not
 $r = Run 'teardown.ps1' @('-Serial', $S) @{ FAKE_FAIL = 'reboot -p$|^disconnect ' }
 CheckRun $r ($r.Code -eq 1 -and $r.Out -match 'reboot -p failed' -and $r.Out -match 'disconnect .* failed' -and $r.Out -notmatch 'powered off|disconnected;') 'teardown.ps1 exits 1 when reboot -p or disconnect fails'
 
+# ---- run from the trusted copy (#2621): not a git checkout, so the repository comes from the current folder
+$trustedFleet = Join-Path $dir 'trusted\scripts\fleet'
+New-Item -ItemType Directory -Force (Join-Path $trustedFleet 'qa') | Out-Null
+Copy-Item -LiteralPath (Join-Path $PSScriptRoot 'emu-guard.ps1'), (Join-Path $PSScriptRoot 'qa-emulators.json') -Destination $trustedFleet
+Copy-Item -Path (Join-Path $qa '*.ps1') -Destination (Join-Path $trustedFleet 'qa')
+$seatRepo = Join-Path $dir 'seat-checkout'
+New-Item -ItemType Directory -Force (Join-Path $seatRepo 'android') | Out-Null
+$null = & git -C $seatRepo init -q 2>&1
+Set-Content -LiteralPath (Join-Path $seatRepo 'android\gradlew.bat') -Encoding ascii -Value @"
+@echo off
+echo branch-gradlew %*>>"%FAKE_LOG%"
+exit /b 0
+"@
+$noRepo = Join-Path $dir 'no-repo'
+New-Item -ItemType Directory -Force $noRepo | Out-Null
+$ceilingBefore = $env:GIT_CEILING_DIRECTORIES; $seatBefore = $env:DEV_SYNC_SEAT; $qaBefore = $qa
+# Nothing above the test folder may count as a repository (a temp folder inside a checkout would).
+$env:GIT_CEILING_DIRECTORIES = $dir
+Remove-Item Env:DEV_SYNC_SEAT -ErrorAction SilentlyContinue
+function Get-RepoPathFrom([string] $Folder, [string] $Cwd) {
+    Push-Location -LiteralPath $Cwd
+    try {
+        $out = & powershell -NoProfile -NonInteractive -ExecutionPolicy Bypass -Command "`$QaName = 't'; . '$Folder\common.ps1'; `$r = Get-QaRepoPath '--show-toplevel'; if (`$r) { `$r.Path + '|' + `$r.FromScript } else { 'none' }" 2>&1
+    } finally { Pop-Location }
+    return ((@($out) -join "`n").Trim() -replace '\\', '/')
+}
+try {
+    $top = ((& git -C $PSScriptRoot rev-parse --path-format=absolute --show-toplevel) -replace '\\', '/').Trim()
+    $seatTop = ((& git -C $seatRepo rev-parse --path-format=absolute --show-toplevel) -replace '\\', '/').Trim()
+    $got = Get-RepoPathFrom $qa $seatRepo
+    Check ($got -ceq "$top|True") "from a checkout the helpers still find their own repository, whatever the current folder (got $got)"
+    $got = Get-RepoPathFrom (Join-Path $trustedFleet 'qa') $seatRepo
+    Check ($got -ceq "$seatTop|False") "from the trusted copy they find the current folder's checkout (got $got)"
+    $got = Get-RepoPathFrom (Join-Path $trustedFleet 'qa') $noRepo
+    Check ($got -ceq 'none') "from the trusted copy outside any checkout they find none (got $got)"
+    $qa = Join-Path $trustedFleet 'qa'
+    Push-Location -LiteralPath $seatRepo
+    try {
+        $r = Run 'modes.ps1' @('-Serial', $S, '-Shot', 'inbox', '-Pr', '5', '-Sha', $sha)
+        $shots = Join-Path $seatRepo ".worktrees\qa-artifacts\5-$($sha.Substring(0, 7))"
+        CheckRun $r ($r.Code -eq 0 -and (Test-Path (Join-Path $shots 'inbox-light.png'))) 'modes.ps1 from the trusted copy saves into the current checkout''s .worktrees/qa-artifacts'
+        $r = Run 'teardown.ps1' @('-Serial', $S, '-Gradle')
+        CheckRun $r ($r.Code -eq 0 -and ($r.Log -contains 'branch-gradlew --stop') -and $r.Out -match 'gradlew --stop done') 'teardown.ps1 -Gradle from the trusted copy stops Gradle with the current checkout''s wrapper on a seat that builds'
+        foreach ($seat in 'qa', 'mailbot.review') {
+            $r = Run 'teardown.ps1' @('-Serial', $S, '-Gradle') @{ DEV_SYNC_SEAT = $seat }
+            CheckRun $r ($r.Code -eq 0 -and -not ($r.Log -match 'gradlew') -and $r.Out -match '-Gradle skipped: .*#2621') "teardown.ps1 -Gradle from the trusted copy on $seat doesn't run the checked-out branch's wrapper"
+        }
+        Remove-Item Env:DEV_SYNC_SEAT -ErrorAction SilentlyContinue
+    } finally { Pop-Location }
+    Push-Location -LiteralPath $noRepo
+    try {
+        $r = Run 'modes.ps1' @('-Serial', $S, '-Shot', 'inbox', '-Pr', '5', '-Sha', $sha)
+        CheckRun $r ($r.Code -eq 2 -and $r.Out -match 'not inside the repository') 'modes.ps1 from the trusted copy outside any checkout is refused and asks for -OutDir'
+    } finally { Pop-Location }
+} finally {
+    $qa = $qaBefore
+    if ($null -ne $ceilingBefore) { $env:GIT_CEILING_DIRECTORIES = $ceilingBefore } else { Remove-Item Env:GIT_CEILING_DIRECTORIES -ErrorAction SilentlyContinue }
+    if ($null -ne $seatBefore) { $env:DEV_SYNC_SEAT = $seatBefore } else { Remove-Item Env:DEV_SYNC_SEAT -ErrorAction SilentlyContinue }
+}
+
 # ---- no helper names another package
 $names = @(Get-ChildItem -LiteralPath $qa -Filter *.ps1 | ForEach-Object { Get-Content -LiteralPath $_.FullName } | Select-String -Pattern '\b(?:com|org|net)\.[a-z]+\.[a-z.]+|app\.mailcrane\.[a-z]+(?:\.[a-z]+)*' -AllMatches | ForEach-Object { $_.Matches.Value } | Sort-Object -Unique)
 Check ((@($names | Where-Object { $_ -notmatch '^app\.mailcrane\.debug$' }).Count -eq 0)) "no helper names a package but app.mailcrane.debug (found: $($names -join ', '))"

@@ -208,7 +208,7 @@ $controls = @(
     @{ Cmd = 'gh run download 1 -n android-debug-apk'; Glob = 'allow' },
     @{ Cmd = 'adb devices'; Glob = 'allow' },
     @{ Cmd = 'gh pr comment 1 --body "cargo test passes on CI"'; Glob = 'allow' },
-    @{ Cmd = "$trusted/qa-pass.ps1 -Pr 1 -Sha abc"; Glob = 'none' },
+    @{ Cmd = "$trusted/lead-report.ps1 -Pr 1"; Glob = 'none' },
     @{ Cmd = 'git commit -m "fix: cargo test and ./gradlew test pass"'; Glob = 'ask' },
     @{ Cmd = 'cat scripts/fleet/heavy.ps1'; Glob = 'none' },
     @{ Cmd = "$trusted/emu.ps1 dev-mail start"; Glob = 'allow' },
@@ -245,6 +245,7 @@ Check ((Get-RuleDecision (Get-SeatPermissionSettings 'review') 'Bash' 'adb insta
 $copy = Get-Content -Raw -Encoding UTF8 $listFile | ConvertFrom-Json
 $copy.seats.PSObject.Properties.Remove('review')
 $copy.seats.qa.PSObject.Properties.Remove('ask')
+$copy.seats.qa.PSObject.Properties.Remove('allow')
 $beforeFile = Join-Path $tmp 'before.json'
 [IO.File]::WriteAllText($beforeFile, ($copy | ConvertTo-Json -Depth 8), $utf8)
 foreach ($seat in @($roles.Keys | Where-Object { $_ -notin 'review', 'qa' } | Sort-Object)) {
@@ -258,9 +259,51 @@ foreach ($case in $matrix) {
     Check ((Get-RuleDecision $s 'Bash' $case.Cmd) -ne 'ask') "settings: dev1 is not asked for '$($case.Cmd)'"
 }
 Check ((Get-SeatPermissionSettings '' | ConvertTo-Json -Depth 8) -ceq (Get-SeatPermissionSettings '' $beforeFile | ConvertTo-Json -Depth 8)) 'settings: no seat name gives the shared list only'
-# QA's whole settings differ from before only by the ask list.
+# QA's whole settings differ from before only by the ask list and the trusted-copy allow lines added after the old ones.
 $qaThen = Get-SeatPermissionSettings 'qa' $beforeFile
-Check ((@($qa.permissions.allow) -join '|') -ceq (@($qaThen.permissions.allow) -join '|')) "settings: qa's allow list is unchanged"
+$qaOld = @($qa.permissions.allow | Select-Object -First @($qaThen.permissions.allow).Count)
+Check ((@($qaOld) -join '|') -ceq (@($qaThen.permissions.allow) -join '|')) "settings: qa's old allow lines are unchanged and come first"
+$qaNew = @($qa.permissions.allow | Select-Object -Skip @($qaThen.permissions.allow).Count)
+Check ($qaNew.Count -gt 0 -and @($qaNew | Where-Object { $_ -notmatch ([regex]::Escape($trusted) + '/(qa/)?[a-z-]+\.ps1( \*)?\)$') }).Count -eq 0) "settings: every allow line qa gained names one script under the trusted copy"
+
+# --- The fleet scripts the review and QA role files run (#2711, #2714): allowed from the trusted copy, with the
+# arguments the role files give, in both tools and both forms, and the hook lets them through. Only from the trusted
+# copy: the checkout's own scripts/fleet copy is the branch under review, and it still asks.
+$roleScripts = @{
+    review = @('wake-gate.ps1 -Seat review -Woken', 'findings.ps1 -Pr 1 -Sha abc -Count 1 -Blocking 0',
+        'review-comment-prefix.ps1 -Pr 1 -Since 2026-01-01T00:00:00Z', 'merge-check.ps1 -Pr 1 -ReviewedHead abc')
+    qa = @('wake-gate.ps1 -Seat qa', 'merge-check.ps1 -Pr 1 -ReviewedHead abc', 'qa-pass.ps1 -Pr 1 -Sha abc -Level verified',
+        'qa-shots.ps1 -Pr 1 -Sha abc', 'qa/device.ps1', 'qa/foreground.ps1 -Serial 127.0.0.1:5557', 'qa/phone-sync.ps1 -Pr 1',
+        'qa/modes.ps1 -Shot inbox -Pr 1 -Sha abc', 'qa/install-pr.ps1 -Pr 1', 'qa/teardown.ps1 -Gradle')
+}
+foreach ($seat in 'review', 'qa') {
+    $s = Get-SeatPermissionSettings $seat
+    foreach ($line in $roleScripts[$seat]) {
+        $script = ($line -split ' ')[0]
+        Check (Test-Path -LiteralPath (Join-Path $PSScriptRoot $script)) "role script: $script exists in scripts/fleet"
+        foreach ($cmd in @("$trusted/$line", "$trusted/$script", "powershell -NoProfile -File $trusted/$line",
+                "pwsh -NoProfile -File $trusted/$line", "powershell.exe -NoProfile -File $trusted/$line")) {
+            foreach ($tool in 'Bash', 'PowerShell') {
+                $got = Get-RuleDecision $s $tool $cmd
+                Check ($got -eq 'allow') "role script: $seat $tool '$cmd' is allowed (got '$got')"
+            }
+            $env:MAILCRANE_FLEET_TRUSTED = $trusted
+            Check (-not (Test-BranchBuildCommand $cmd $seat)) "role script: the hook lets $seat run '$cmd'"
+            Check (-not (Test-BranchBuildCommand $cmd "mailbot.$seat")) "role script: the hook lets mailbot.$seat run '$cmd'"
+        }
+        # The branch's own copy isn't allowed, and the hook asks for it.
+        $env:MAILCRANE_FLEET_TRUSTED = $trusted
+        Check ((Get-RuleDecision $s 'Bash' "scripts/fleet/$line") -ne 'allow') "role script: $seat's checkout copy scripts/fleet/$script isn't allowed"
+        Check (Test-BranchBuildCommand "scripts/fleet/$line" $seat) "role script: the hook asks for $seat's checkout copy scripts/fleet/$script"
+        Check (Test-BranchBuildCommand "powershell -NoProfile -File scripts/fleet/$line" $seat) "role script: the hook asks for powershell -File on $seat's checkout copy"
+        # An allow line ends at the script: a second command after it still gets its own decision.
+        Check ((Get-RuleDecision $s 'Bash' "$trusted/$line; cargo test") -eq 'ask') "role script: '$script; cargo test' still asks on $seat"
+    }
+}
+# Each seat gets only its own scripts: review isn't given QA's device helpers.
+$r = Get-SeatPermissionSettings 'review'
+Check ((Get-RuleDecision $r 'Bash' "$trusted/qa/install-pr.ps1 -Pr 1") -ne 'allow') 'role script: review is not allowed qa/install-pr.ps1'
+Check ((Get-RuleDecision (Get-SeatPermissionSettings 'dev1') 'Bash' "$trusted/qa-pass.ps1 -Pr 1 -Sha abc") -ne 'allow') 'role script: a dev seat gains no allow line'
 Check ((@($qa.permissions.deny) -join '|') -ceq (@($qaThen.permissions.deny) -join '|')) "settings: qa's deny list is unchanged"
 
 # The list's shape: a missing "seats", an "ask" that isn't a list of strings, a seat key in another case.
@@ -314,12 +357,27 @@ $selfReviewAsks = @(
     'cat ci/build | env -i bash', "powershell -NoProfile -File $trusted/../../wt/scripts/fleet/prepush.ps1",
     "ca''rgo test", 'c\argo test', '~/.cargo/bin/carg? test', "& ('car'+'go') test", '[scriptblock]::Create((gc ci/x -Raw)).Invoke()',
     'rg --hostname-bin scripts/fleet/evil.sh --hyperlink-format default foo', "gh run download 123 -n apk -D $trusted",
-    "git diff --output=$trusted/emu.ps1", "$trusted/emu.ps1;cargo test", 'c=car; ${c}go test', './tool x', 'bin/x.exe')
+    "git diff --output=$trusted/emu.ps1", "$trusted/emu.ps1;cargo test", 'c=car; ${c}go test', './tool x', 'bin/x.exe',
+    # Review on 4459542: a command word holding a path separator runs a file, whatever its extension (PATHEXT adds .exe).
+    'core\target\debug\mailcrane-cli', 'core/target/debug/mailcrane-cli --help', 'core\target\debug\mailcrane-cli.exe x',
+    'bin/tool', 'android\tools\run.cmd', 'x; tools/run', 'gh pr view 1 && target/debug/x', '& "C:/x y/tool" a',
+    "& 'core\target\debug\mailcrane-cli'", 'C:/Users/Seat/wt/target/debug/mailcrane-cli', "$trusted/../x/tool",
+    # Review round 2 on 4459542: paths, ANSI-C quoting, git not led by a bare git, & (expr), writes into the trusted copy.
+    'target-review\debug\build\x\build-script-build', '& target-review/debug/foo', 'ci/build', 'android/tools/run --all',
+    '/c/wt/review/ci/build test', "`$'\x63argo' test", '$"cargo" test', 'GIT_EXTERNAL_DIFF=ci/differ git diff',
+    'GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=core.fsmonitor GIT_CONFIG_VALUE_0=ci/x git status',
+    '/usr/bin/git -c core.fsmonitor=ci/x status', 'command git -c core.fsmonitor=ci/x status', '"git" -c core.fsmonitor=ci/x status',
+    'builtin cd x', 'export GIT_EXTERNAL_DIFF=ci/differ; git diff', '& (gc ci/cmd.txt) test', '. (gc ci/cmd.txt)', '& { cargo test }',
+    "cp ci/evil $trusted/new.ps1", "Copy-Item -Force ci/evil $trusted/emu.ps1", "cat ci/evil > $trusted/new.ps1", "cd $trusted/",
+    "cd $trusted; gh run download 1 -n x", 'cd ~/AppData/Local/mailcrane/fleet-trusted/scripts/fleet', 'Copy-Item ci/x -Destination "fleet-""trusted"/y',
+    "$trusted/emu.ps1 install -Apk $trusted/emu.ps1", "powershell -NoProfile -File $trusted/emu.ps1 -Apk $trusted/x.ps1")
 foreach ($seat in 'review', 'qa') {
     foreach ($cmd in $selfReviewAsks) {
         Check (Test-BranchBuildCommand $cmd $seat) "hook: $seat '$cmd' asks (fails closed)"
     }
-    foreach ($cmd in @('gh pr view 1 --json body | head -5', 'git ls-files | head', "gh pr comment 1 --body 'use -D $trusted'")) {
+    foreach ($cmd in @('gh pr view 1 --json body | head -5', 'git ls-files | head', "gh pr comment 1 --body 'use -D $trusted'",
+            "$trusted/qa-pass.ps1 -Pr 1 -Sha abc -Reason `"a; b/c (x)`"", "$trusted\wake-gate.ps1 -Seat qa",
+            'adb shell input text hi', 'gh pr comment 1 --body "see core/target/debug/x"')) {
         Check (-not (Test-BranchBuildCommand $cmd $seat)) "hook control: $seat '$cmd' isn't asked"
     }
 }
