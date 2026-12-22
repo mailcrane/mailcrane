@@ -78,6 +78,7 @@ pub(crate) const MIGRATIONS: &[&str] = &[
     include_str!("../migrations/0070_leftover_unread_passes.sql"),
     include_str!("../migrations/0071_jmap_paging.sql"),
     include_str!("../migrations/0072_jmap_url_userinfo.sql"),
+    include_str!("../migrations/0073_snooze_kept_dots.sql"),
 ];
 
 /// The first line of a migration that rebuilds a table others reference
@@ -119,6 +120,9 @@ pub(crate) fn check_version(conn: &Connection, migrations: &[&str]) -> Result<i6
 /// whose tables are empty (#658 review). Running out of space is
 /// [`StoreError::DiskFull`].
 pub(crate) fn run(conn: &mut Connection, migrations: &[&str]) -> Result<(), StoreError> {
+    // The SQL functions a migration may call (`has_a_dot`, #2690): on every
+    // connection that migrates, not only the ones `Store` opens.
+    crate::repo::register_shows_nothing(conn)?;
     let current = check_version(conn, migrations)?;
     let start = usize::try_from(current).unwrap_or(usize::MAX);
     if start >= migrations.len() {
@@ -1673,6 +1677,53 @@ mod tests {
                 None,
             ]
         );
+        Ok(())
+    }
+
+    #[test]
+    fn a_kept_snooze_sender_that_reads_as_a_domain_is_forgotten() -> R {
+        // #2690: a snooze or a notice saved before #2685 (or #1466) kept a
+        // name with a look-alike dot. It is blanked, so the wake picks the
+        // sender again from the row; a kept address or a plain name stays.
+        let mut conn = Connection::open_in_memory()?;
+        run(&mut conn, before("-- Schema v73")?)?;
+        conn.execute_batch(
+            "INSERT INTO accounts (display_name, email, imap_host, imap_port, imap_security, \
+             smtp_host, smtp_port, smtp_security, username) VALUES \
+             ('A','a@example.org','i',993,'tls','s',465,'tls','a');",
+        )?;
+        let cases = [
+            ("security@yourbank\u{FF61}example", ""),
+            ("PayPal\u{2024}com Support", ""),
+            ("Your Bank (yourbank\u{3002}example)", ""),
+            // Kept before #1466 checked any name.
+            ("PayPal.com Support", ""),
+            ("alice@example.org", "alice@example.org"),
+            ("Alice Smith", "Alice Smith"),
+            ("", ""),
+        ];
+        for (i, (sender, _)) in cases.iter().enumerate() {
+            conn.execute(
+                "INSERT INTO snoozes (account_id, message_id_header, wake_at, state, sender) \
+                 VALUES (1, ?1, 1795600000, 'snoozed', ?2)",
+                rusqlite::params![format!("m{i}@example.org"), sender],
+            )?;
+            conn.execute(
+                "INSERT INTO snooze_notices (account_id, message_id_header, woken_at, sender) \
+                 VALUES (1, ?1, 1795600000, ?2)",
+                rusqlite::params![format!("m{i}@example.org"), sender],
+            )?;
+        }
+        run(&mut conn, MIGRATIONS)?;
+        assert_eq!(user_version(&conn)?, i64::try_from(MIGRATIONS.len())?);
+        let want: Vec<String> = cases.iter().map(|(_, w)| (*w).to_owned()).collect();
+        for table in ["snoozes", "snooze_notices"] {
+            let kept: Vec<String> = conn
+                .prepare(&format!("SELECT sender FROM {table} ORDER BY id"))?
+                .query_map([], |r| r.get(0))?
+                .collect::<Result<_, _>>()?;
+            assert_eq!(kept, want, "{table}");
+        }
         Ok(())
     }
 }
