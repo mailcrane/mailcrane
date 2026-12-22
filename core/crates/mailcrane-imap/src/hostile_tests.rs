@@ -2060,6 +2060,24 @@ async fn a_huge_exists_stops_the_sequence_scan_at_the_window_cap() {
     assert_eq!(sent(&written).lines().count(), windows);
 }
 
+/// #2694 self-review: a keyed search passes the window cap, since its empty
+/// windows are answers and an old match is reached only by asking them all.
+#[tokio::test]
+async fn a_keyed_search_reads_past_the_window_cap() {
+    let windows = usize::try_from(crate::MAX_UID_WINDOWS * 4).expect("fits");
+    let mut answers = vec!["* SEARCH\r\n"; windows];
+    answers.push("* SEARCH 5\r\n");
+    let (mut session, written) = scan_script(&answers);
+    let exists = u32::try_from((windows + 1) * 4096).expect("fits");
+    let scan = session
+        .uid_search_newest_scan(exists, 1, u32::MAX, &[crate::SearchKey::Unseen], 10)
+        .await
+        .expect("scanned");
+    assert!(!scan.unanswered);
+    assert_eq!(scan.uids, vec![5]);
+    assert_eq!(sent(&written).lines().count(), windows + 1);
+}
+
 /// #2681 self-review: a caller whose stored mail spans more than the cap's
 /// 4.2 million UIDs raises it by that span, so its folder is read to the
 /// end.

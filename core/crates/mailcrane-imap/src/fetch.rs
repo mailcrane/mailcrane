@@ -35,7 +35,10 @@ const MAX_UID_ROUNDS: u32 = 4;
 /// it has read is still scanned in full. A scan stopped here sets
 /// [`UidScan::unanswered`] but not [`UidScan::capped`]: the windows below
 /// were never asked, so a caller deletes nothing, stores nothing past it,
-/// and with nothing found has no answer (#2694 review).
+/// and with nothing found has no answer (#2694 review). Only a scan with no
+/// keys stops here: a search's empty windows are answers, so a match older
+/// than the cap is reached only by asking every window, as before #2681
+/// (#2694 self-review).
 const MAX_SEQ_WINDOWS: u32 = MAX_UID_WINDOWS * MAX_UID_ROUNDS;
 
 /// What a UID scan found, and where it stopped (#1506).
@@ -445,8 +448,8 @@ impl Session {
     /// what is above that window, and a caller must not take a UID it
     /// didn't find as expunged, nor store anything that moves past the gap.
     /// `next` is always `None`; a UID scan stopped at its round cap sets
-    /// `unanswered` and [`UidScan::capped`], one by sequence number stopped
-    /// at [`MAX_SEQ_WINDOWS`] only `unanswered`.
+    /// `unanswered` and [`UidScan::capped`], one by sequence number with no
+    /// keys stopped at [`MAX_SEQ_WINDOWS`] only `unanswered`.
     pub async fn uid_search_newest_scan(
         &mut self,
         exists: u32,
@@ -552,8 +555,9 @@ impl Session {
         loop {
             // A hostile `EXISTS` can't buy a million round trips (#2681):
             // stop, and say the rest is unread: no window below was asked,
-            // so finding nothing here is no answer (#2694 review).
-            if windows >= max_windows {
+            // so finding nothing here is no answer (#2694 review). A keyed
+            // search reads to the end (#2694 self-review).
+            if keys.is_empty() && windows >= max_windows {
                 tracing::warn!(windows, "stopped the sequence scan at the window cap");
                 found.sort_unstable_by(|a, b| b.cmp(a));
                 return Ok(UidScan {

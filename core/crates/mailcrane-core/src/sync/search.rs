@@ -125,18 +125,18 @@ impl FolderSyncer<'_> {
         if high == 0 {
             return Ok(ServerSearch::asked_nothing_found());
         }
-        // The window cap grows with the UIDs the stored mail spans (#2694
-        // review), so a search of a folder that is stored reads to its end.
-        let span = super::initial::uid_span(&known.iter().copied().collect::<Vec<_>>());
+        // A keyed search reads every window, past the cap on a scan with no
+        // keys (#2694 self-review).
         let scan = self
             .session
-            .uid_search_newest_scan_held(info.exists, 1, high, keys, want, span)
+            .uid_search_newest_scan(info.exists, 1, high, keys, want)
             .await?;
         // A window with no answer and nothing found: the server may have
         // matches, so this is an error, never "asked, nothing found"
         // (#1923). What was found above such a window is still shown. A
         // scan stopped at its round cap was answered: nothing found. One
-        // stopped at the sequence window cap wasn't (#2694 review).
+        // with no keys stopped at the sequence window cap wasn't (#2694
+        // review).
         if scan.unanswered && !scan.capped && scan.uids.is_empty() {
             tracing::warn!("server search got no answer");
             return Err(SyncError::SearchUnanswered);
