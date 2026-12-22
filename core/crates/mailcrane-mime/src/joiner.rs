@@ -8,7 +8,8 @@
 //! - between two emoji, where it builds one picture such as 👩‍💻. This is
 //!   the shape of UAX #29 rule GB11: `Extended_Pictographic Extend* ZWJ ×
 //!   Extended_Pictographic`;
-//! - between two letters (or marks) of the same script that isn't Latin.
+//! - between two letters (or marks) of the same script that isn't Latin,
+//!   both of which show something (a Hangul filler, say, doesn't).
 //!   Malayalam, Sinhala, Devanagari and other scripts need it to spell some
 //!   words (UAX #31 §2.3 lists the contexts where it changes how a word
 //!   looks). A joiner between Latin letters, or between letters of two
@@ -218,7 +219,18 @@ fn is_kept_zwj(chars: &[char], i: usize) -> bool {
             .rev()
             .find(|&&c| !is_emoji_extend(c))
             .is_some_and(|&c| is_extended_pictographic(c));
-    emoji || matches!((letter_script(prev), letter_script(next)), (Some(a), Some(b)) if a == b)
+    // A letter that shows nothing, such as the Hangul filler U+3164 or the
+    // Khmer inherent vowels, has a script but joins nothing that can be
+    // seen: callers drop it, which would leave the joiner between whatever
+    // is around it, as in `Rec<U+3164><U+200D><U+3164>eipts` (#2631 review).
+    // A Mongolian selector kept for its letter is part of that letter, so
+    // the joiner after it still joins.
+    let prev_shown = !crate::invisible::is_invisible(prev)
+        || is_kept_variation_selector(chars, i.saturating_sub(1));
+    emoji
+        || (prev_shown
+            && !crate::invisible::is_invisible(next)
+            && matches!((letter_script(prev), letter_script(next)), (Some(a), Some(b)) if a == b))
 }
 
 /// Extended_Pictographic (UTS #51, `emoji-data.txt`).
@@ -310,6 +322,9 @@ mod tests {
             "\u{644}\u{200D}\u{627}",
             "\u{65E5}\u{200D}\u{672C}",
             "\u{430}\u{200D}\u{431}",
+            // A Mongolian letter with its free variation selector, then a
+            // letter (#2631 review: the selector is part of the letter).
+            "\u{1820}\u{180B}\u{200D}\u{1821}",
         ] {
             assert_eq!(kept(s), s, "{s:?}");
         }
@@ -341,6 +356,20 @@ mod tests {
             ("\u{65E5}\u{200D} ", "\u{65E5} "),
             // Digits and spaces aren't letters.
             ("\u{915}\u{200D}1", "\u{915}1"),
+            // #2631 review: blank letters and selectors that have a script
+            // are invisible, so they join nothing (Hangul fillers, Khmer
+            // inherent vowels, a Mongolian selector).
+            (
+                "Rec\u{3164}\u{200D}\u{3164}eipts",
+                "Rec\u{3164}\u{3164}eipts",
+            ),
+            ("\u{115F}\u{200D}\u{1160}", "\u{115F}\u{1160}"),
+            ("\u{FFA0}\u{200D}\u{FFA0}", "\u{FFA0}\u{FFA0}"),
+            ("\u{17B4}\u{200D}\u{17B5}", "\u{17B4}\u{17B5}"),
+            ("\u{1820}\u{200D}\u{180B}", "\u{1820}\u{180B}"),
+            ("\u{180B}\u{200D}\u{1820}", "\u{180B}\u{1820}"),
+            ("a\u{180B}\u{200D}\u{1820}", "a\u{180B}\u{1820}"),
+            ("\u{AC00}\u{200D}\u{3164}", "\u{AC00}\u{3164}"),
         ] {
             assert_eq!(kept(s), want, "{s:?}");
         }

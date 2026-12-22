@@ -406,15 +406,29 @@ fn subject_shows_as_compared(value: &str) -> bool {
 }
 
 /// [`crate::messages::display_line`] without the default-ignorable
-/// characters too (zero-width and the like), for text that is shown. They go
-/// before `display_line`'s length cut and the trim, so padding can't push
-/// the real text out of what's shown.
+/// characters too (zero-width and the like), for a name or Subject that is
+/// shown. A joiner or selector the word or emoji around it needs stays
+/// ([`mailcrane_mime::joiner_in_word`], #2631), as in a Persian `می‌خواهم`
+/// or `👩‍💻`, the rule the sender names (#2616) and typed rule names use.
+/// They go before `display_line`'s length cut and the trim, so padding can't
+/// push the real text out of what's shown; a joiner the cut left at the end,
+/// joining nothing, is taken off.
 fn shown_line(text: &str) -> String {
-    let kept: String = text
-        .chars()
-        .filter(|&c| !mailcrane_mime::is_default_ignorable(c))
+    let chars: Vec<char> = text.chars().collect();
+    let kept: String = chars
+        .iter()
+        .enumerate()
+        .filter(|&(i, &c)| {
+            !mailcrane_mime::is_default_ignorable(c) || mailcrane_mime::joiner_in_word(&chars, i)
+        })
+        .map(|(_, &c)| c)
         .collect();
-    crate::messages::display_line(&kept).trim().to_owned()
+    let mut line = crate::messages::display_line(&kept).trim().to_owned();
+    while line.ends_with(['\u{200C}', '\u{200D}']) {
+        line.pop();
+        line.truncate(line.trim_end().len());
+    }
+    line
 }
 
 /// What a rule made from one message starts with (#2332). The values are
@@ -1426,6 +1440,92 @@ mod tests {
         let got =
             suggest_rule_values(path, Some(a.0), RuleField::From, "jos".into(), 10).expect("from");
         assert_eq!(got[0].detail, "Jose\u{301}");
+    }
+
+    /// #2631: a name shown in the rule editor (a From suggestion's detail,
+    /// a prefilled name, a preview row) and a suggested Subject keep the
+    /// joiners a word or emoji needs, as sender names do (#2616); a joiner
+    /// between ASCII letters, a joiner left at the end and a bidi override
+    /// still go.
+    #[test]
+    fn shown_names_keep_the_joiners_a_word_needs() {
+        let (_dir, path, a, fa, _fb) = rule_db();
+        let now = now();
+        let coder = "\u{1F469}\u{200D}\u{1F4BB} Ann";
+        let persian = "\u{645}\u{6CC}\u{200C}\u{62E}\u{648}\u{627}\u{647}\u{645}";
+        let row = |name, addr, subject, age_days| Row {
+            name,
+            addr,
+            to: "a@example.org",
+            subject,
+            attach: true,
+            age_days,
+            list_id: None,
+        };
+        let rows = [
+            row(coder, "ann@example.org", "Launch \u{1F680}\u{200D}", 1),
+            row(persian, "per@example.org", "Hi", 2),
+            row("Rec\u{200C}eipts", "rec@example.org", "Hi", 3),
+            row("\u{202E}Eve", "eve@example.org", "Hi", 4),
+            row("Ann\u{200D}", "end@example.org", "Hi", 5),
+            // #2631 review: a Hangul filler has a script but shows nothing.
+            row(
+                "Rec\u{3164}\u{200D}\u{3164}eipts",
+                "fil@example.org",
+                "Hi",
+                6,
+            ),
+        ];
+        let ids = store_rows(&path, fa, &rows, now);
+        let detail = |prefix: &str, addr: &str| {
+            suggest_rule_values(path.clone(), Some(a.0), RuleField::From, prefix.into(), 10)
+                .expect("from")
+                .into_iter()
+                .find(|s| s.value == addr)
+                .unwrap_or_else(|| panic!("no suggestion for {addr}"))
+                .detail
+        };
+        assert_eq!(detail("ann", "ann@example.org"), coder);
+        assert_eq!(detail("per", "per@example.org"), persian);
+        assert_eq!(detail("rec", "rec@example.org"), "Receipts");
+        assert_eq!(detail("eve", "eve@example.org"), "Eve");
+        assert_eq!(
+            detail("fil", "fil@example.org"),
+            "Receipts",
+            "a joiner between fillers"
+        );
+        assert_eq!(
+            detail("end", "end@example.org"),
+            "Ann",
+            "a joiner joining nothing"
+        );
+        let prefill = |i: usize| {
+            rule_prefill_for_message(path.clone(), ids[i])
+                .expect("prefill")
+                .expect("found")
+                .from_name
+        };
+        assert_eq!(prefill(0), coder);
+        assert_eq!(prefill(1), persian);
+        assert_eq!(prefill(2), "Receipts");
+        let subjects = suggest_rule_values(
+            path.clone(),
+            Some(a.0),
+            RuleField::Subject,
+            "Lau".into(),
+            10,
+        )
+        .expect("subject");
+        assert_eq!(
+            subjects[0].shown, "Launch \u{1F680}",
+            "a trailing joiner goes"
+        );
+        let mut rule = input("");
+        rule.actions.clear();
+        rule.conditions = vec![RuleConditionInfo::HasAttachment];
+        let got = preview_rule(path, rule, fa.0, 10).expect("preview");
+        let from: Vec<&str> = got.sample.iter().map(|r| r.from.as_str()).collect();
+        assert_eq!(from, [coder, persian, "Receipts", "Eve", "Ann", "Receipts"]);
     }
 
     #[test]
