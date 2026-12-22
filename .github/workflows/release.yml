@@ -189,7 +189,13 @@ jobs:
         run: |
           crypto_ui=()
           if [ "$NIGHTLY" = true ]; then crypto_ui=(-PmailcraneNightlyCryptoUi=true); fi
-          ./gradlew --no-daemon "${crypto_ui[@]}" assembleRelease bundleRelease checkFreeDependencies
+          # Only the nightly retries once, and only on a resolution error (#2688); a tag release or a manual
+          # release makes a single attempt.
+          if [ "$NIGHTLY" = true ]; then
+            bash ../scripts/ci/gradle-retry.sh 30 -- ./gradlew --no-daemon "${crypto_ui[@]}" assembleRelease bundleRelease checkFreeDependencies
+          else
+            ./gradlew --no-daemon "${crypto_ui[@]}" assembleRelease bundleRelease checkFreeDependencies
+          fi
 
       - name: Collect the files
         env:

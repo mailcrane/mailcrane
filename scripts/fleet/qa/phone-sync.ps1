@@ -1,0 +1,161 @@
+<#
+.SYNOPSIS
+Keeps the maintainer's phone on main's newest debug APK (#2688).
+
+.DESCRIPTION
+    scripts/fleet/qa/phone-sync.ps1 [-DryRun] [-ArtifactDir <folder>] [-StateFile <file>]
+
+QA runs it at each wake-up. It reads `adb devices` and picks the devices that are not emulators (ro.kernel.qemu
+and ro.boot.qemu both not 1: the opposite of Resolve-QaDevice). No phone, or only emulators: prints "no phone",
+exits 0. Two phones: refused (which one is meant is not guessed). A phone that is `unauthorized` is refused
+with a reason; one that is `offline` is "not ready", exit 0.
+
+With one ready phone it finds main's newest successful push run of ci.yml that still has the android-debug-apk
+artifact (a docs-only push has none: the run before it is taken), and compares its headSha with the state file
+(<qa-artifacts>/phone-installed-sha.txt: one line, 40 hex digits). The same sha: prints "current", exit 0.
+Otherwise it downloads the artifact, checks with aapt2, on a private copy, that the package is
+app.mailcrane.debug, and runs `adb -s <serial> install -r` on that copy: never an uninstall, `pm clear` or
+another package. The state file is written only after adb prints Success, with the sha of the run that was
+downloaded. A failed install: exit 2, state unchanged, so the next wake-up tries again; say so in `qa`, don't
+work around it (docs/fleet.md, The maintainer's phone).
+
+-DryRun prints the plan and changes nothing. Exits 0 (installed, current, no phone) or 2 with a reason.
+QA_ADB, QA_GH and QA_AAPT2 swap the tools for fakes in the tests.
+#>
+param(
+    [switch] $DryRun,
+    [string] $ArtifactDir,
+    [string] $StateFile
+)
+$ErrorActionPreference = 'Stop'
+$QaName = 'qa/phone-sync'
+. (Join-Path $PSScriptRoot 'common.ps1')
+if (-not $ArtifactDir) { $ArtifactDir = Join-Path (Get-QaArtifactRoot) '' }
+$ArtifactDir = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($ArtifactDir)
+if (-not $StateFile) { $StateFile = Join-Path $ArtifactDir 'phone-installed-sha.txt' }
+$StateFile = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($StateFile)
+
+function Say([string] $Text) { [Console]::Out.WriteLine("${QaName}: $Text") }
+
+# ---- the phone
+$d = Invoke-Native $adbExe @('devices')
+if ($d.Code -ne 0) { Exit-Refused "adb devices failed (exit $($d.Code))." }
+$listed = @()
+foreach ($line in ($d.Out -split "`n")) {
+    $m = [regex]::Match($line.Trim(), '^(\S+)\s+(\S+)$')
+    if (-not $m.Success -or $m.Groups[1].Value -eq 'List') { continue }
+    $listed += [pscustomobject]@{ Serial = $m.Groups[1].Value; State = $m.Groups[2].Value }
+}
+$phones = @()
+$notReady = @()
+foreach ($dev in $listed) {
+    if ($dev.Serial -notmatch '^[A-Za-z0-9][A-Za-z0-9.:_-]*$') { continue }
+    if ($dev.State -eq 'device') {
+        if (-not (Test-IsEmulator $dev.Serial)) { $phones += $dev }
+    } elseif ($dev.State -eq 'unauthorized') {
+        Exit-Refused "$($dev.Serial) is unauthorized: unlock the phone and accept the USB debugging prompt. Nothing was installed."
+    } else {
+        $notReady += $dev
+    }
+}
+if ($phones.Count -eq 0) {
+    if ($notReady.Count -gt 0) { Say "no phone ready ($(($notReady | ForEach-Object { "$($_.Serial) is $($_.State)" }) -join ', ')); nothing done." }
+    else { Say 'no phone: nothing done.' }
+    exit 0
+}
+if ($phones.Count -gt 1) { Exit-Refused "two phones are attached ($(($phones | ForEach-Object { $_.Serial }) -join ', ')): unplug one. Nothing was installed." }
+$serial = $phones[0].Serial
+
+# ---- main's newest APK
+function Invoke-GhLines([string[]] $GhArgs) {
+    $r = Invoke-Native $ghExe $GhArgs
+    if ($r.Code -ne 0) { return $null }
+    return @($r.Out -split "`n")
+}
+$rows = Invoke-GhLines @('run', 'list', '--repo', $QaRepo, '--workflow', 'ci.yml', '--branch', 'main', '--event', 'push',
+    '--status', 'success', '--limit', '20', '--json', 'databaseId,headSha,headBranch,event,conclusion')
+if ($null -eq $rows) { Exit-Refused "can't list main's CI runs (gh failed)." }
+try { $runs = @((($rows -join "`n") | ConvertFrom-Json) | ForEach-Object { $_ }) } catch { Exit-Refused "can't read main's CI runs." }
+$runId = $null
+$sha = $null
+foreach ($run in $runs) {
+    if ("$($run.databaseId)" -notmatch '^\d+$' -or "$($run.headSha)" -notmatch '^[0-9a-f]{40}$') { continue }
+    if ("$($run.headBranch)" -ne 'main' -or "$($run.event)" -ne 'push' -or "$($run.conclusion)" -ne 'success') { continue }
+    $names = Invoke-GhLines @('api', "repos/$QaRepo/actions/runs/$($run.databaseId)/artifacts", '--jq', '.artifacts[] | select(.expired | not) | .name')
+    if ($null -eq $names) { Exit-Refused "can't list run $($run.databaseId)'s artifacts (gh failed)." }
+    if (@($names | Where-Object { "$_".Trim() -eq 'android-debug-apk' }).Count -gt 0) { $runId = "$($run.databaseId)"; $sha = "$($run.headSha)"; break }
+}
+if (-not $runId) { Exit-Refused "no successful push run of ci.yml on main has an android-debug-apk. Nothing was installed." }
+
+# The state file: one line of 40 hex digits; missing, empty or a short sha counts as "nothing installed yet".
+$last = ''
+if (Test-Path -LiteralPath $StateFile -PathType Leaf) {
+    $first = @(Get-Content -LiteralPath $StateFile -TotalCount 1)
+    if ($first.Count -gt 0 -and "$($first[0])".Trim() -match '^[0-9a-f]{40}$') { $last = "$($first[0])".Trim() }
+}
+if ($last -eq $sha) { Say "phone $serial is current at $sha."; exit 0 }
+if ($DryRun) {
+    Say "dry run: would install main $sha (run $runId) on $serial with adb install -r; the phone has $(if ($last) { $last } else { 'no recorded install' })."
+    exit 0
+}
+
+# ---- the APK
+function Find-Aapt2 {
+    if ($env:QA_AAPT2) { return $env:QA_AAPT2 }
+    $sdks = @($env:ANDROID_HOME, $env:ANDROID_SDK_ROOT)
+    if ($env:LOCALAPPDATA) { $sdks += (Join-Path $env:LOCALAPPDATA 'Android\Sdk') }
+    foreach ($sdk in $sdks) {
+        if (-not $sdk) { continue }
+        $bt = Join-Path $sdk 'build-tools'
+        if (-not (Test-Path -LiteralPath $bt -PathType Container)) { continue }
+        $dirs = @(Get-ChildItem -LiteralPath $bt -Directory -ErrorAction SilentlyContinue | Sort-Object -Descending -Property @{
+                Expression = { $v = $null; if ([version]::TryParse(($_.Name -replace '-.*$', ''), [ref]$v)) { $v } else { [version]'0.0' } }
+            }, Name)
+        foreach ($dir in $dirs) {
+            foreach ($n in 'aapt2.exe', 'aapt2') {
+                $p = Join-Path $dir.FullName $n
+                if (Test-Path -LiteralPath $p -PathType Leaf) { return $p }
+            }
+        }
+    }
+    return $null
+}
+$aapt2 = Find-Aapt2
+if (-not $aapt2) { Exit-Refused "can't read the APK's app id: no aapt2 under ANDROID_HOME, ANDROID_SDK_ROOT or %LOCALAPPDATA%\Android\Sdk build-tools. Nothing was installed." }
+
+$work = Join-Path ([IO.Path]::GetTempPath()) "phone-sync-$([guid]::NewGuid().ToString('N'))"
+New-Item -ItemType Directory -Force $work | Out-Null
+$hold = $null
+try {
+    $dl = Join-Path $work 'dl'
+    New-Item -ItemType Directory -Force $dl | Out-Null
+    Invoke-GhLines @('run', 'download', $runId, '--repo', $QaRepo, '-n', 'android-debug-apk', '-D', $dl) | Out-Null
+    $apk = Get-ChildItem -LiteralPath $dl -Filter *.apk -Recurse -ErrorAction SilentlyContinue | Select-Object -First 1
+    if (-not $apk) { Exit-Refused "run $runId's android-debug-apk couldn't be downloaded. Nothing was installed." }
+    # One private copy, held open read-only from the check to the end of the install (as emu.ps1 does).
+    $copy = Join-Path $work 'app.apk'
+    Copy-Item -LiteralPath $apk.FullName -Destination $copy
+    $hold = [IO.File]::Open($copy, 'Open', 'Read', 'Read')
+    $r = Invoke-Native $aapt2 @('dump', 'packagename', $copy)
+    if ($r.Code -ne 0 -or -not $r.Out) { Exit-Refused "can't read the APK's app id (aapt2 exit $($r.Code)). Expected $QaPackage; nothing was installed." }
+    if ($r.Out -cne $QaPackage) { Exit-Refused "the APK's app id is '$($r.Out)', not $QaPackage. Nothing was installed." }
+    $res = Invoke-Adb $serial @('install', '-r', $copy) -KeepErr
+    $lines = @($res.Out -split "`n" | ForEach-Object { $_.Trim() } | Where-Object { $_ })
+    if ($res.Code -ne 0 -or @($lines | Where-Object { $_ -ceq 'Success' }).Count -eq 0) {
+        $lastLine = if ($lines.Count -gt 0) { $lines[-1] } else { '(no output)' }
+        $why = "adb install failed on $serial (exit $($res.Code)): $lastLine"
+        if ($res.Out -match 'INSTALL_FAILED_UPDATE_INCOMPATIBLE|signatures do not match|INCONSISTENT_CERTIFICATES') {
+            $why += " The installed $QaPackage is signed with another key; seats never uninstall: the maintainer does it."
+        }
+        Exit-Refused "$why. The state file is unchanged; the next run tries again."
+    }
+    # The sha of the run that was downloaded, even if main moved meanwhile.
+    New-Item -ItemType Directory -Force (Split-Path -Parent $StateFile) | Out-Null
+    [IO.File]::WriteAllText($StateFile, "$sha`n")
+    Say "installed main $sha (run $runId) on $serial."
+}
+finally {
+    if ($hold) { $hold.Dispose() }
+    Remove-Item -Recurse -Force -LiteralPath $work -ErrorAction SilentlyContinue
+}
+exit 0

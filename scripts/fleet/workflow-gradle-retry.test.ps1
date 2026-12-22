@@ -1,0 +1,127 @@
+<#
+.SYNOPSIS
+Checks release.yml's Gradle step and scripts/ci/gradle-retry.sh (#2688).
+.DESCRIPTION
+Part 1 reads release.yml as text: the nightly path calls scripts/ci/gradle-retry.sh, any other run calls
+./gradlew directly, once; the flag and the three Gradle tasks are unchanged; the step has no continue-on-error.
+Part 2 runs the script under bash with a fake gradlew that counts its calls and prints a fixed log excerpt
+(the plugin message of run 50989670540, a Kotlin error line from a CI log): a resolution error is retried once,
+a real failure never, two resolution failures end with the second run's code. Without bash, part 2 is skipped
+with a notice.
+.EXAMPLE
+scripts/fleet/workflow-gradle-retry.test.ps1
+Prints "ok" and exits 0, or the failed checks and exits 1.
+#>
+$ErrorActionPreference = 'Stop'
+$failed = 0
+function Check([bool] $Ok, [string] $What) {
+    if ($Ok) { return }
+    Write-Host "FAIL: $What" -ForegroundColor Red
+    $script:failed++
+}
+$root = (Resolve-Path (Join-Path $PSScriptRoot '..\..')).Path
+
+# Part 1: release.yml as text.
+$text = [IO.File]::ReadAllText((Join-Path $root '.github/workflows/release.yml')) -replace "`r", ''
+$m = [regex]::Match($text, '(?ms)^      - name: Build the unsigned release APK and AAB\s*$(.*?)(?=^      - name: |\z)')
+Check $m.Success 'release.yml has the step "Build the unsigned release APK and AAB"'
+$step = $m.Groups[1].Value
+$retryCall = [regex]::Matches($step, '(?m)^(\s*)(bash )?(\.\./)?scripts/ci/gradle-retry\.sh\b.*$')
+$retryCall = @($retryCall | Where-Object { $_.Value -match 'gradle-retry\.sh' })
+Check ($retryCall.Count -eq 1) 'the step calls scripts/ci/gradle-retry.sh exactly once'
+Check ($step -match '(?m)^\s*if \[ "\$NIGHTLY" = true \]; then\s*\n\s*bash \.\./scripts/ci/gradle-retry\.sh \d+ -- \./gradlew ') 'the retry is called only inside "if NIGHTLY = true"'
+Check ($step -match '(?m)^\s*else\s*\n\s*\./gradlew --no-daemon "\$\{crypto_ui\[@\]\}" assembleRelease bundleRelease checkFreeDependencies\s*\n\s*fi') 'the non-nightly path runs ./gradlew directly, once'
+Check ($step -match 'crypto_ui=\(-PmailcraneNightlyCryptoUi=true\)') 'the crypto_ui flag is unchanged'
+Check ([regex]::Matches($step, 'assembleRelease bundleRelease checkFreeDependencies').Count -eq 2) 'the three Gradle tasks appear on both paths'
+Check ($step -notmatch 'continue-on-error') 'the step has no continue-on-error'
+
+# Part 2: the script, with a fake gradlew.
+$bash = @(Get-Command bash -ErrorAction SilentlyContinue | Select-Object -First 1 -ExpandProperty Source)
+if (-not $bash) {
+    Write-Host "note: bash missing; the script's own checks are skipped" -ForegroundColor Yellow
+} else {
+    $tmp = Join-Path ([IO.Path]::GetTempPath()) ("gradle-retry-" + [guid]::NewGuid().ToString('N'))
+    $null = New-Item -ItemType Directory -Path $tmp -Force
+    function ToBash([string] $p) {
+        $p = $p -replace '\\', '/'
+        if ($p -match '^([A-Za-z]):(.*)$') { $p = '/' + $Matches[1].ToLower() + $Matches[2] }
+        $p
+    }
+    $scriptPath = ToBash (Join-Path $root 'scripts/ci/gradle-retry.sh')
+    # The fake: counts its calls in $FIX/count, prints $FIX/out<n>.txt and exits with the number in $FIX/code<n>.
+    [IO.File]::WriteAllText("$tmp/gradlew", (@'
+#!/bin/sh
+n=$(cat "$FIX/count" 2>/dev/null || echo 0)
+n=$((n + 1))
+echo "$n" > "$FIX/count"
+echo "$*" >> "$FIX/args"
+[ -f "$FIX/out$n.txt" ] && cat "$FIX/out$n.txt"
+[ -f "$FIX/code$n" ] && exit "$(cat "$FIX/code$n")"
+exit 0
+'@ -replace "`r", ''))
+    $null = New-Item -ItemType Directory -Path "$tmp/bin" -Force
+    # A fake sleep: records the wait it was asked for, so the default of 30 s costs no time.
+    [IO.File]::WriteAllText("$tmp/bin/sleep", ('#!/bin/sh' + "`n" + 'echo "$1" >> "$FIX/slept"' + "`n"))
+    $plugin = "FAILURE: Build failed with an exception.`n* What went wrong:`nPlugin [id: 'org.jetbrains.kotlin.plugin.compose', version: '2.4.21'] was not found in any of the following sources:`n"
+    $kotlin = "e: file:///work/android/app/src/main/kotlin/app/mailcrane/Foo.kt:3:5 Unresolved reference: Bar`n"
+    function Run-Retry([string] $Name, [string[]] $Outs, [int[]] $Codes, [string] $WaitArg = '0', [switch] $NoWait) {
+        $fix = "$tmp/$Name"
+        $null = New-Item -ItemType Directory -Path $fix -Force
+        for ($i = 0; $i -lt $Outs.Count; $i++) {
+            [IO.File]::WriteAllText("$fix/out$($i + 1).txt", $Outs[$i])
+            [IO.File]::WriteAllText("$fix/code$($i + 1)", "$($Codes[$i])")
+        }
+        $waitPart = if ($NoWait) { '' } else { "$WaitArg " }
+        $sh = "export FIX='$(ToBash $fix)' PATH='$(ToBash $tmp)/bin':`$PATH`nbash '$scriptPath' ${waitPart}-- '$(ToBash $tmp)/gradlew' --no-daemon assembleRelease`n"
+        [IO.File]::WriteAllText("$fix/run.sh", ($sh -replace "`r", ''))
+        $old = $ErrorActionPreference
+        $ErrorActionPreference = 'Continue'
+        $out = & $bash "$fix/run.sh" 2>&1 | Out-String
+        $code = $LASTEXITCODE
+        $ErrorActionPreference = $old
+        $count = if (Test-Path "$fix/count") { [int](Get-Content "$fix/count" -Raw).Trim() } else { 0 }
+        [pscustomobject]@{ Code = $code; Out = $out; Count = $count }
+    }
+    $warn = '::warning title=Gradle resolution error::retrying once after 0 s'
+
+    $r = Run-Retry 'plugin-then-ok' @($plugin, "BUILD SUCCESSFUL`n") @(1, 0)
+    Check ($r.Code -eq 0 -and $r.Count -eq 2) "plugin-not-found then success: exit 0, two runs (got $($r.Code), $($r.Count))"
+    Check ($r.Out -match [regex]::Escape($warn)) 'the retry prints the warning line'
+
+    $r = Run-Retry 'kotlin' @($kotlin) @(1)
+    Check ($r.Code -eq 1 -and $r.Count -eq 1 -and $r.Out -notmatch '::warning') "a Kotlin error: one run, exit 1, no warning (got $($r.Code), $($r.Count))"
+
+    $both = "Could not resolve com.example:lib:1.0`n> Task :app:compileReleaseKotlin FAILED`n"
+    $r = Run-Retry 'both' @($both) @(1)
+    Check ($r.Code -eq 1 -and $r.Count -eq 1 -and $r.Out -notmatch '::warning') 'resolution line plus a failed compile task: runs once (failure markers win)'
+
+    $tests = "Could not GET 'https://repo.example/x'`n> Task :app:testDebugUnitTest FAILED`nThere were failing tests. See the report`n"
+    $r = Run-Retry 'tests' @($tests) @(1)
+    Check ($r.Code -eq 1 -and $r.Count -eq 1) 'a --continue log with a resolution and a test failure: runs once'
+
+    $r = Run-Retry 'twice' @($plugin, $plugin) @(1, 3)
+    Check ($r.Code -eq 3 -and $r.Count -eq 2) "two resolution failures: two runs, the second run's exit code (got $($r.Code), $($r.Count))"
+
+    $r = Run-Retry 'unknown' @("Something odd happened`n") @(1)
+    Check ($r.Code -eq 1 -and $r.Count -eq 1) 'an unknown error text: runs once'
+
+    $r = Run-Retry 'ok' @("BUILD SUCCESSFUL`n") @(0) '30'
+    Check ($r.Code -eq 0 -and $r.Count -eq 1 -and $r.Out -notmatch '::warning') 'success on call 1: one run, no wait, no warning'
+
+    $r = Run-Retry 'crlf' @($plugin.Replace("`n", "`r`n"), "ok`r`n") @(1, 0)
+    Check ($r.Code -eq 0 -and $r.Count -eq 2) 'a CRLF log is classified the same'
+
+    $r = Run-Retry 'crlf-kotlin' @("Could not resolve x`r`n" + $kotlin.Replace("`n", "`r`n")) @(1)
+    Check ($r.Code -eq 1 -and $r.Count -eq 1) 'a CRLF Kotlin error beside a resolution line: runs once'
+
+    $r = Run-Retry 'nonnumeric' @($plugin) @(1) 'abc'
+    Check ($r.Code -eq 2 -and $r.Count -eq 0) 'a non-numeric wait is refused, nothing runs'
+
+    $r = Run-Retry 'nowait' @($plugin, "ok`n") @(1, 0) -NoWait
+    Check ($r.Code -eq 0 -and $r.Count -eq 2 -and $r.Out -match 'retrying once after 30 s' -and (Get-Content "$tmp/nowait/slept" -Raw).Trim() -eq '30') 'no wait given: the default is 30 s'
+
+    Remove-Item $tmp -Recurse -Force -ErrorAction SilentlyContinue
+}
+
+if ($failed -gt 0) { exit 1 }
+Write-Host 'ok'
