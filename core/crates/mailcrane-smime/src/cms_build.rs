@@ -508,6 +508,42 @@ fn signing_time(now: i64) -> Result<Vec<u8>, CmsBuildError> {
     }
 }
 
+/// The certificates of `pool` on `leaf`'s certification path, for a signature to carry
+/// (RFC 5652 §5.1, #2430): from the leaf, each certificate whose subject is the issuer of the one
+/// before (every one with that name, so an expired and a renewed copy of an intermediate both go),
+/// up to the first self-signed one, which is left out (a root is never sent). Anything else in
+/// `pool` (an old leaf, another person's certificate a `.p12` export bundled) is never carried.
+/// Names are compared as DER, as `build_signed_detached` does; no certificate is taken twice, and
+/// at most `MAX_CERTS_PER_MESSAGE - 1` are returned, so with the leaf the set fits one message.
+pub fn certification_path(leaf: &CertInfo, pool: &[CertInfo]) -> Vec<CertInfo> {
+    let subjects: Vec<Option<Vec<u8>>> = pool.iter().map(|c| subject_der(c).ok()).collect();
+    let mut path: Vec<CertInfo> = Vec::new();
+    let mut issuer = leaf.issuer_der.clone();
+    'up: while path.len() < MAX_CERTS_PER_MESSAGE - 1 {
+        let mut next: Option<Vec<u8>> = None;
+        for (c, subject) in pool.iter().zip(&subjects) {
+            let Some(subject) = subject else { continue };
+            if *subject != issuer || c.der == leaf.der || path.iter().any(|p| p.der == c.der) {
+                continue;
+            }
+            if c.issuer_der == *subject {
+                // Self-signed: the root, where the path ends.
+                break 'up;
+            }
+            if path.len() >= MAX_CERTS_PER_MESSAGE - 1 {
+                break 'up;
+            }
+            path.push(c.clone());
+            next.get_or_insert_with(|| c.issuer_der.clone());
+        }
+        match next {
+            Some(n) => issuer = n,
+            None => break,
+        }
+    }
+    path
+}
+
 /// The subject Name of `certificate`, DER.
 fn subject_der(certificate: &CertInfo) -> Result<Vec<u8>, CmsBuildError> {
     x509_cert::Certificate::from_der(&certificate.der)

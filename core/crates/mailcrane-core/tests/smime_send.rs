@@ -19,7 +19,7 @@ use mailcrane_mime::{Address, OutgoingMessage};
 use mailcrane_smime::test_ops::{TestChainValidator, TestKeyOps};
 use mailcrane_smime::{
     parse_content_info, ChainStatus, CmsContent, CmsIdentifier, EnvelopedSummary, KeyTransport,
-    OwnKey, RecipientSummary, SmimeKeyStore, MAX_CERTS_PER_MESSAGE,
+    OwnKey, RecipientSummary, SmimeKeyStore,
 };
 use mailcrane_store::{AccountId, NewAccount, Security, Store};
 use mailcrane_testkit::MemoryKeyWrap;
@@ -1092,8 +1092,10 @@ fn an_expired_intermediate_is_carried() {
     );
 }
 
+/// Review of #2430: a `.p12` export may bundle certificates that aren't on the signer's path (an
+/// old leaf, someone else's certificate). Only the path is carried, never those.
 #[test]
-fn a_long_chain_is_capped_and_read_only_so_far() {
+fn only_the_path_is_carried_and_only_so_much_is_read() {
     let w = chain_world(MIA, "mia", "noel");
     let mut others: Vec<Vec<u8>> = [
         "alice",
@@ -1110,18 +1112,65 @@ fn a_long_chain_is_capped_and_read_only_so_far() {
     .iter()
     .map(|n| fixture(&format!("{n}.der")))
     .collect();
-    others.extend(["inter-a", "inter-b", "inter-a-expired", "noel"].map(chain_der));
+    others.extend(["noel", "inter-b", "inter-a-expired", "inter-a"].map(chain_der));
     let mut chain = vec![chain_der("mia")];
     chain.extend(others.iter().cloned());
     chain.extend(others.iter().cloned());
-    let carried = signed_with_chain(&w, Some(chain));
-    assert!(carried.len() <= MAX_CERTS_PER_MESSAGE, "{}", carried.len());
-    assert!(carried.contains(&"mia".to_owned()), "{carried:?}");
-    assert!(carried.contains(&"inter-a".to_owned()), "{carried:?}");
+    // inter-b (under inter-a, but not mia's issuer) and noel are off the path too; both copies
+    // of inter-a, the current and the expired, are on it.
+    assert_eq!(
+        signed_with_chain(&w, Some(chain)),
+        want(&["mia", "inter-a", "inter-a-expired"])
+    );
 
     // Past the entries a send reads, nothing more is looked at: inter-a, after 40 that don't
     // parse, is left out.
     let mut chain = vec![b"junk".to_vec(); 40];
     chain.push(chain_der("inter-a"));
     assert_eq!(signed_with_chain(&w, Some(chain)), want(&["mia"]));
+}
+
+/// Review of #2430: the signature and the chain it carries count toward the size limits before
+/// the key is asked to sign, so a message too large once signed never prompts for the key. (Today
+/// the peak bound refuses such a message before the content limit would; this keeps the order if
+/// either limit moves.)
+#[test]
+fn a_message_too_large_once_signed_is_refused_before_the_key_is_asked() {
+    let w = world();
+    // An attachment sized so the entity lands a few KiB under the limit: under it as it is,
+    // over it once a signature is added.
+    let target = mailcrane_smime::MAX_BUILD_CONTENT_BYTES - 6 * 1024;
+    let with = |n: usize| OutgoingMessage {
+        attachments: vec![mailcrane_mime::OutgoingAttachment {
+            filename: "big.bin".into(),
+            mime_type: "application/octet-stream".into(),
+            bytes: vec![0x5A; n],
+        }],
+        ..message(&["oscar@example.org"], &[])
+    };
+    let entity = |m: &OutgoingMessage| mailcrane_mime::build_parts(m).unwrap().entity.len();
+    let mut n = target / 4 * 3;
+    for _ in 0..4 {
+        let have = entity(&with(n));
+        n = (n as i64 + (target as i64 - have as i64) * 57 / 78) as usize;
+    }
+    let m = with(n);
+    let have = entity(&m);
+    assert!(
+        have <= mailcrane_smime::MAX_BUILD_CONTENT_BYTES
+            && have > mailcrane_smime::MAX_BUILD_CONTENT_BYTES - 12 * 1024,
+        "{have}"
+    );
+    // Under the content limit as it is: signing alone gets as far as the key.
+    let err = smime::protect(&w.store, &Locked(&w.keys), w.account, &m, SIGN, NOW).unwrap_err();
+    assert!(
+        matches!(
+            err,
+            SmimeProtectError::KeyOps(smime::KeyOpsError::AuthenticationRequired)
+        ),
+        "{err:?}"
+    );
+    // Signed, then enveloped: over it, and refused before signing.
+    let err = smime::protect(&w.store, &Locked(&w.keys), w.account, &m, BOTH, NOW).unwrap_err();
+    assert!(matches!(err, SmimeProtectError::TooLarge { .. }), "{err:?}");
 }
