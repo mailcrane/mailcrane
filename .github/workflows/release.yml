@@ -164,10 +164,18 @@ jobs:
 
       # Every check CI runs; a release never ships what CI would refuse.
       # Pull requests already ran it in ci.yml.
+      # The nightly's first Gradle run is in here (the android step), so the nightly retries this step once
+      # on a resolution error (#2688; run 50989670540 failed here); any other run makes one attempt.
       - name: cargo xtask ci
         if: github.event_name != 'pull_request'
-        run: cargo xtask ci --strict
+        run: |
+          if [ "$NIGHTLY" = true ]; then
+            bash scripts/ci/gradle-retry.sh 30 -- cargo xtask ci --strict
+          else
+            cargo xtask ci --strict
+          fi
         env:
+          NIGHTLY: ${{ inputs.nightly && 'true' || 'false' }}
           ANDROID_NDK_HOME: ${{ env.ANDROID_HOME }}/ndk/${{ env.NDK_VERSION }}
           NEXTEST_PROFILE: ci
 

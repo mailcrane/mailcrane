@@ -7,12 +7,12 @@ Keeps the maintainer's phone on main's newest debug APK (#2688).
 
 QA runs it at each wake-up. It reads `adb devices` and picks the devices that are not emulators (ro.kernel.qemu
 and ro.boot.qemu both not 1: the opposite of Resolve-QaDevice). No phone, or only emulators: prints "no phone",
-exits 0. Two phones: refused (which one is meant is not guessed). A phone that is `unauthorized` is refused
-with a reason; one that is `offline` is "not ready", exit 0.
+exits 0. Two phones: refused (which one is meant is not guessed). A device that is `unauthorized`, `offline` or
+not answering getprop is "not ready", exit 0 (never taken for the phone).
 
 With one ready phone it finds main's newest successful push run of ci.yml that still has the android-debug-apk
 artifact (a docs-only push has none: the run before it is taken), and compares its headSha with the state file
-(<qa-artifacts>/phone-installed-sha.txt: one line, 40 hex digits). The same sha: prints "current", exit 0.
+(<qa-artifacts>/phone-installed-sha.txt: one line, `<serial> <sha>`). The same sha: prints "current", exit 0.
 Otherwise it downloads the artifact, checks with aapt2, on a private copy, that the package is
 app.mailcrane.debug, and runs `adb -s <serial> install -r` on that copy: never an uninstall, `pm clear` or
 another package. The state file is written only after adb prints Success, with the sha of the run that was
@@ -52,16 +52,21 @@ $unauth = @()
 foreach ($dev in $listed) {
     if ($dev.Serial -notmatch '^[A-Za-z0-9][A-Za-z0-9.:_-]*$') { continue }
     if ($dev.State -eq 'device') {
-        if (-not (Test-IsEmulator $dev.Serial)) { $phones += $dev }
+        # A phone only when both getprop calls ran and neither says 1; a failed call (a booting or flaky
+        # emulator) is "not ready", never a phone (#2692 review).
+        $q1 = Invoke-Adb $dev.Serial @('shell', 'getprop', 'ro.kernel.qemu')
+        $q2 = Invoke-Adb $dev.Serial @('shell', 'getprop', 'ro.boot.qemu')
+        if ($q1.Code -ne 0 -or $q2.Code -ne 0) { $notReady += [pscustomobject]@{ Serial = $dev.Serial; State = 'not answering getprop' } }
+        elseif ($q1.Out -ne '1' -and $q2.Out -ne '1') { $phones += $dev }
     } elseif ($dev.State -eq 'unauthorized') {
         $unauth += $dev
     } else {
         $notReady += $dev
     }
 }
-if ($phones.Count -eq 0 -and $unauth.Count -gt 0) {
-    Exit-Refused "$($unauth[0].Serial) is unauthorized: unlock the phone and accept the USB debugging prompt. Nothing was installed."
-}
+# An unauthorized device's type can't be read (a remote emulator often shows so): with no ready phone it is
+# "not ready", exit 0, and the message doesn't assume it is a phone.
+foreach ($u in $unauth) { if ($phones.Count -eq 0) { $notReady += $u } }
 if ($phones.Count -eq 0) {
     if ($notReady.Count -gt 0) { Say "no phone ready ($(($notReady | ForEach-Object { "$($_.Serial) is $($_.State)" }) -join ', ')); nothing done." }
     else { Say 'no phone: nothing done.' }
@@ -77,7 +82,7 @@ function Invoke-GhLines([string[]] $GhArgs) {
     return @($r.Out -split "`n")
 }
 $rows = Invoke-GhLines @('run', 'list', '--repo', $QaRepo, '--workflow', 'ci.yml', '--branch', 'main', '--event', 'push',
-    '--status', 'success', '--limit', '20', '--json', 'databaseId,headSha,headBranch,event,conclusion')
+    '--status', 'success', '--limit', '100', '--json', 'databaseId,headSha,headBranch,event,conclusion')
 if ($null -eq $rows) { Exit-Refused "can't list main's CI runs (gh failed)." }
 try { $runs = @((($rows -join "`n") | ConvertFrom-Json) | ForEach-Object { $_ }) } catch { Exit-Refused "can't read main's CI runs." }
 $runId = $null
@@ -91,11 +96,15 @@ foreach ($run in $runs) {
 }
 if (-not $runId) { Exit-Refused "no successful push run of ci.yml on main has an android-debug-apk. Nothing was installed." }
 
-# The state file: one line of 40 hex digits; missing, empty or a short sha counts as "nothing installed yet".
+# The state file: one line `<serial> <sha>`; missing, empty, a bare or short sha, or another serial counts as
+# "nothing installed yet" on this phone.
 $last = ''
 if (Test-Path -LiteralPath $StateFile -PathType Leaf) {
     $first = @(Get-Content -LiteralPath $StateFile -TotalCount 1)
-    if ($first.Count -gt 0 -and "$($first[0])".Trim() -match '^[0-9a-f]{40}$') { $last = "$($first[0])".Trim() }
+    if ($first.Count -gt 0) {
+        $sm = [regex]::Match("$($first[0])".Trim(), '^(\S+) ([0-9a-f]{40})$')
+        if ($sm.Success -and $sm.Groups[1].Value -ceq $serial) { $last = $sm.Groups[2].Value }
+    }
 }
 if ($last -eq $sha) { Say "phone $serial is current at $sha."; exit 0 }
 if ($DryRun) {
@@ -156,7 +165,7 @@ try {
     }
     # The sha of the run that was downloaded, even if main moved meanwhile.
     New-Item -ItemType Directory -Force (Split-Path -Parent $StateFile) | Out-Null
-    [IO.File]::WriteAllText($StateFile, "$sha`n")
+    [IO.File]::WriteAllText($StateFile, "$serial $sha`n")
     Say "installed main $sha (run $runId) on $serial."
 }
 finally {

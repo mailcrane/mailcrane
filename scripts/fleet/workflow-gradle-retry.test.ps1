@@ -35,6 +35,15 @@ Check ($step -match 'crypto_ui=\(-PmailcraneNightlyCryptoUi=true\)') 'the crypto
 Check ([regex]::Matches($step, 'assembleRelease bundleRelease checkFreeDependencies').Count -eq 2) 'the three Gradle tasks appear on both paths'
 Check ($step -notmatch 'continue-on-error') 'the step has no continue-on-error'
 
+# The nightly's first Gradle run is the cargo xtask ci step (run 50989670540 failed there): it retries too, in
+# the nightly only; and ci.yml's pick step runs this test for a change to the script alone (#1988).
+$x = [regex]::Match($text, '(?ms)^      - name: cargo xtask ci\s*$(.*?)(?=^      - name: |^      # |\z)')
+Check ($x.Success -and $x.Groups[1].Value -match 'if \[ "\$NIGHTLY" = true \]; then\s*\n\s*bash scripts/ci/gradle-retry\.sh \d+ -- cargo xtask ci --strict\s*\n\s*else\s*\n\s*cargo xtask ci --strict\s*\n\s*fi') 'the cargo xtask ci step retries only in the nightly'
+$ci = [IO.File]::ReadAllText((Join-Path $root '.github/workflows/ci.yml')) -replace "`r", ''
+$iRetry = $ci.IndexOf('scripts/ci/gradle-retry.sh) other=true; fleet_reads=true ;;')
+$iGlob = $ci.IndexOf('scripts/*.md | scripts/*.ps1 | scripts/*.sh')
+Check ($iRetry -gt 0 -and $iRetry -lt $iGlob) "ci.yml's pick step has an explicit gradle-retry.sh case before the scripts/*.sh glob"
+
 # Part 2: the script, with a fake gradlew.
 $bash = @(Get-Command bash -ErrorAction SilentlyContinue | Select-Object -First 1 -ExpandProperty Source)
 if (-not $bash) {
@@ -93,7 +102,18 @@ exit 0
 
     $both = "Could not resolve com.example:lib:1.0`n> Task :app:compileReleaseKotlin FAILED`n"
     $r = Run-Retry 'both' @($both) @(1)
-    Check ($r.Code -eq 1 -and $r.Count -eq 1 -and $r.Out -notmatch '::warning') 'resolution line plus a failed compile task: runs once (failure markers win)'
+    Check ($r.Code -eq 1 -and $r.Count -eq 1 -and $r.Out -notmatch '::warning') 'a failed compile task with no download cause: runs once'
+
+    $timeout = "> Task :app:compileReleaseKotlin FAILED`nFAILURE: Build failed with an exception.`n* What went wrong:`nExecution failed for task ':app:compileReleaseKotlin'.`n> Could not resolve all files for configuration ':app:releaseCompileClasspath'.`n   > Could not download foo.jar (com.example:foo:1.0)`n      > Could not GET 'https://repo.example/foo.jar'.`n         > Read timed out`n"
+    $r = Run-Retry 'classpath-timeout' @($timeout, "BUILD SUCCESSFUL`n") @(1, 0)
+    Check ($r.Code -eq 0 -and $r.Count -eq 2) "a classpath download timeout under a compile FAILED line is retried (got $($r.Code), $($r.Count))"
+
+    $r = Run-Retry 'timeout-plus-error' @($timeout + $kotlin) @(1)
+    Check ($r.Code -eq 1 -and $r.Count -eq 1) 'a compiler error line beside that timeout log: runs once (hard markers win)'
+
+    $cargo = "Could not resolve host`ntest result: FAILED. 1 passed; 1 failed`n"
+    $r = Run-Retry 'cargo-test' @($cargo) @(1)
+    Check ($r.Code -eq 1 -and $r.Count -eq 1) 'a cargo test failure is never retried'
 
     $tests = "Could not GET 'https://repo.example/x'`n> Task :app:testDebugUnitTest FAILED`nThere were failing tests. See the report`n"
     $r = Run-Retry 'tests' @($tests) @(1)

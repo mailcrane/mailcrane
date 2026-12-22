@@ -6,9 +6,10 @@
 # The wait defaults to 30 s and must be a whole number. The command's output goes to the console and to a log
 # file. On exit 0 the script exits 0. On failure the log is classified with grep (never loaded into a shell
 # variable: it can be hundreds of MB, and it may have CRLF line ends): a retry happens only when the log has a
-# resolution marker and no failure marker; a failure marker always wins, so a real compile, lint or test
-# failure is never retried. The second attempt's exit code is the script's. Only the nightly build calls it
-# (release.yml); a tag release keeps one attempt.
+# resolution marker and no failure marker; a hard marker (compiler, test or lint output) always wins, so a real
+# compile, lint or test failure is never retried. A bare failed task only blocks the retry when the log names no
+# download or classpath-resolution cause. The second attempt's exit code is the script's. Only the nightly build calls it
+# (release.yml: around the `cargo xtask ci --strict` step, whose Gradle run comes first, and the release build); a tag release keeps one attempt.
 set -o pipefail
 
 wait_s=30
@@ -36,7 +37,12 @@ log_dir="$(mktemp -d)"
 trap 'rm -rf "$log_dir"' EXIT
 
 resolution='Plugin \[id: .*\] was not found in any of the following sources|Could not resolve |Could not GET '"'"'|Could not HEAD '"'"'|Could not download |Read timed out|Connection reset|Connect timed out|Received status code 5[0-9][0-9] from server'
-failure='^e: |Compilation error|error: could not compile|error\[E|^> Task :.*([Cc]ompile|[Tt]est|[Ll]int|detekt|ktlint|checkFreeDependencies|[Vv]erify).* FAILED|There were failing tests|Lint found|Execution failed for task '"'"':[^'"'"']*(compile|Test|lint|check)'
+# Hard failure markers come from the compiler, the test runners and lint themselves; they always win.
+hard='^e: |Compilation error|error: could not compile|error\[E|test result: FAILED|There were failing tests|Lint found|panicked at'
+# A task that merely failed (its own output has no hard marker above). A classpath download that timed out is
+# reported under exactly such a line (`> Task :app:compileReleaseKotlin FAILED`), so the cause below beats it.
+task='^> Task :.*([Cc]ompile|[Tt]est|[Ll]int|detekt|ktlint|checkFreeDependencies|[Vv]erify).* FAILED|Execution failed for task '"'"':[^'"'"']*(compile|Test|lint|check)'
+cause='Could not resolve all (files|dependencies) for configuration|Could not download |Could not GET '"'"'|Could not HEAD '"'"
 
 run_once() { "$@" 2>&1 | tee "$log"; }
 
@@ -48,8 +54,12 @@ if [ "$code" -eq 0 ]; then
 fi
 
 # CRLF is stripped on the way into grep; the log file itself is not changed.
-if tr -d '\r' <"$log" | grep -Eq -e "$failure"; then
+if tr -d '\r' <"$log" | grep -Eq -e "$hard"; then
   echo "gradle-retry.sh: the build failed on a real failure marker; not retrying (exit $code)" >&2
+  exit "$code"
+fi
+if tr -d '\r' <"$log" | grep -Eq -e "$task" && ! tr -d '\r' <"$log" | grep -Eq -e "$cause"; then
+  echo "gradle-retry.sh: a task failed with no download or resolution cause; not retrying (exit $code)" >&2
   exit "$code"
 fi
 if ! tr -d '\r' <"$log" | grep -Eq -e "$resolution"; then

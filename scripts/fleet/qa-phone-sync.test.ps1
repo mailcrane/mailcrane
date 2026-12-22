@@ -35,6 +35,7 @@ echo * adb note on stderr 1>&2
 echo adb %*>>"%FAKE_LOG%"
 if "%1"=="devices" (echo List of devices attached& type "%FAKE_DEVICES%"& exit /b 0)
 if "%3"=="get-state" (echo device& exit /b 0)
+if "%4"=="getprop" if defined FAKE_GETPROP_FAIL (echo error: closed 1>&2& exit /b 1)
 if "%5"=="ro.kernel.qemu" (echo %2| findstr /b 127 >nul && (echo 1) || (echo.)& exit /b 0)
 if "%5"=="ro.boot.qemu" (echo.& exit /b 0)
 if "%3"=="install" (
@@ -76,7 +77,7 @@ function Run([hashtable] $EnvVars, [string] $State, [string[]] $ScriptArgs = @()
     $script:n++
     $env:FAKE_LOG = Join-Path $dir "log-$($script:n).txt"
     [IO.File]::WriteAllText($env:FAKE_LOG, '')
-    foreach ($k in 'FAKE_DEVICES', 'FAKE_PHONES', 'FAKE_INSTALL_FAIL', 'FAKE_NO_RUNS', 'FAKE_NO_ARTIFACT', 'FAKE_PKG') { Remove-Item "Env:$k" -ErrorAction SilentlyContinue }
+    foreach ($k in 'FAKE_DEVICES', 'FAKE_PHONES', 'FAKE_INSTALL_FAIL', 'FAKE_NO_RUNS', 'FAKE_NO_ARTIFACT', 'FAKE_PKG', 'FAKE_GETPROP_FAIL') { Remove-Item "Env:$k" -ErrorAction SilentlyContinue }
     $devFile = Join-Path $dir 'devices.txt'
     [IO.File]::WriteAllText($devFile, '')
     foreach ($k in $EnvVars.Keys) { Set-Item "Env:$k" $EnvVars[$k] }
@@ -104,16 +105,17 @@ $r = Run $phone $st
 CheckRun $r ($r.Code -eq 0 -and $r.Out -match 'installed') "an older sha installs and exits 0 ($($r.Code))"
 CheckRun $r ([regex]::Matches($r.Log, 'adb -s R5CT123 install -r ').Count -eq 1) 'exactly one install -r on the phone'
 CheckRun $r ($r.Log -notmatch 'uninstall|pm clear|shell pm|app\.mailcrane\b(?!\.debug)') 'no uninstall, pm clear or other package'
-CheckRun $r ((StateText $st) -eq $cur) "the state file holds the newest sha that has the artifact, not the artifact-less run (got $(StateText $st))"
+CheckRun $r ((StateText $st) -eq "R5CT123 $cur") "the state file holds the newest sha that has the artifact, not the artifact-less run (got $(StateText $st))"
 CheckRun $r ($r.Log -match 'run download 600 ') 'the run with the artifact is downloaded (the docs-only run 700 has none)'
 $r = Run $phone $st
+CheckRun $r ((StateText $st) -eq "R5CT123 $cur") "the state file holds the serial and the sha (got $(StateText $st))"
 CheckRun $r ($r.Code -eq 0 -and $r.Out -match 'current' -and $r.Log -notmatch ' install ') 'run again at once: current, no install'
 
 # 2. state missing, empty, short: all install.
 foreach ($case in @(@('missing', $null), @('short', "abc123`n"))) {
     $st = State "s2-$($case[0])" $case[1]
     $r = Run $phone $st
-    CheckRun $r ($r.Code -eq 0 -and $r.Log -match ' install -r ' -and (StateText $st) -eq $cur) "a $($case[0]) state file installs and is rewritten"
+    CheckRun $r ($r.Code -eq 0 -and $r.Log -match ' install -r ' -and (StateText $st) -eq "R5CT123 $cur") "a $($case[0]) state file installs and is rewritten"
 }
 
 # 3. no phone: nothing installed, state unchanged.
@@ -125,8 +127,13 @@ foreach ($case in @(
     $r = Run $case[1] $st
     CheckRun $r ($r.Code -eq 0 -and $r.Log -notmatch ' install ' -and $r.Log -notmatch 'run download' -and (StateText $st) -eq $old) "$($case[0]): exit 0, no install, state unchanged"
 }
-$r = Run @{ FAKE_DEVICES = 'R5CT123:unauthorized' } $st
-CheckRun $r ($r.Code -eq 2 -and $r.Out -match 'unauthorized' -and $r.Log -notmatch ' install ' -and (StateText $st) -eq $old) 'an unauthorized phone: exit 2 with a reason, no install, state unchanged'
+$r = Run @{ FAKE_DEVICES = '127.0.0.1:5557:unauthorized' } $st
+CheckRun $r ($r.Code -eq 0 -and $r.Out -match 'unauthorized' -and $r.Out -notmatch 'unlock' -and $r.Log -notmatch ' install ' -and (StateText $st) -eq $old) 'an unauthorized device and no phone: not ready, exit 0, no install, state unchanged'
+$r = Run @{ FAKE_DEVICES = 'R5CT123:device'; FAKE_PHONES = 'R5CT123'; FAKE_GETPROP_FAIL = '1' } $st
+CheckRun $r ($r.Code -eq 0 -and $r.Out -match 'not answering' -and $r.Log -notmatch ' install ' -and $r.Log -notmatch 'run download' -and (StateText $st) -eq $old) 'a device whose getprop fails is not taken for the phone: not ready, no install, state unchanged'
+$st7 = State 's7' "R5CT999 $cur`n"
+$r = Run $phone $st7
+CheckRun $r ($r.Code -eq 0 -and $r.Log -match 'adb -s R5CT123 install -r ' -and (StateText $st7) -eq "R5CT123 $cur") 'another phone than the recorded serial gets the install'
 $r = Run @{ FAKE_DEVICES = 'R5CT123:device;R5CT456:device'; FAKE_PHONES = 'R5CT123;R5CT456' } $st
 CheckRun $r ($r.Code -eq 2 -and $r.Out -match 'two phones' -and $r.Log -notmatch ' install ') 'two phones: refused, no install'
 $r = Run @{ FAKE_DEVICES = '127.0.0.1:5557:device;R5CT123:device'; FAKE_PHONES = 'R5CT123' } $st
