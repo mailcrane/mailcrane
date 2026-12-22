@@ -979,9 +979,10 @@ pub(crate) fn get_message_with(
         account_id: account.map_or(0, |a| a.0),
         receipt_request: None,
     };
-    // Without the sender check (no body yet, or one that doesn't parse) no
-    // banner can name a look-alike, so the name is dropped as in the rows
-    // (#2674).
+    // A look-alike name stays only beside the banner that names it. With no
+    // sender check (no body yet, or one that doesn't parse), or a check
+    // that found no look-alike in the body's own From, the name is dropped
+    // as in the rows (#2674).
     let row_name = || {
         crate::sender::shown_sender_name(
             d.from_name.as_deref().unwrap_or_default(),
@@ -1159,7 +1160,11 @@ pub(crate) fn get_message_with(
         .filter(|(_, keep)| *keep)
         .map(|(l, _)| l.info)
         .collect();
-    if detail.sender_check.is_none() {
+    let banner = detail
+        .sender_check
+        .as_ref()
+        .is_some_and(|c| c.display_name_warning.is_some());
+    if !banner {
         detail.from.name = row_name();
     }
     Ok(detail)

@@ -371,8 +371,9 @@ fn the_reader_drops_a_claim_with_no_address() {
 }
 
 /// #2674: a look-alike stays in the reader only beside its banner. With
-/// the header stored and no body, or a body that doesn't parse, there is no
-/// sender check, so the name is dropped as in the rows.
+/// the header stored and no body there is no sender check, and a body whose
+/// own From claims nothing gives no banner: either way the name is dropped
+/// as in the rows.
 #[test]
 fn the_reader_drops_a_look_alike_without_its_banner() {
     let dir = tempfile::tempdir().expect("tempdir");
@@ -392,6 +393,15 @@ fn the_reader_drops_a_look_alike_without_its_banner() {
     assert!(store
         .store_body(with_body, raw.as_bytes(), 1)
         .expect("body"));
+    // The stored header names the bank, but the body's own From doesn't: the
+    // check finds nothing, so no banner shows and the name goes.
+    let other_from = store
+        .upsert_message_header(&header(folder, 4, LOOK_ALIKE, REAL))
+        .expect("insert");
+    let plain = format!("From: Ceo <{REAL}>\r\nSubject: Hi\r\n\r\nHi\r\n");
+    assert!(store
+        .store_body(other_from, plain.as_bytes(), 1)
+        .expect("body"));
     drop(store);
     let read = |id: mailcrane_store::MessageId| {
         crate::messages::get_message(path.clone(), id.0, false).expect("message")
@@ -404,6 +414,11 @@ fn the_reader_drops_a_look_alike_without_its_banner() {
     let m = read(with_body);
     assert!(m.sender_check.is_some());
     assert_eq!(m.from.name, LOOK_ALIKE);
+    let m = read(other_from);
+    assert!(m
+        .sender_check
+        .is_some_and(|c| c.display_name_warning.is_none()));
+    assert_eq!(m.from.name, "");
 }
 
 #[test]
