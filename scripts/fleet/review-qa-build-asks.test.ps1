@@ -88,7 +88,8 @@ Check ((Get-RuleDecision $dev 'Bash' 'cd x && gh workflow run ci.yml') -eq 'ask'
 # --- The matrix (#2621's spec, literal) ---------------------------------------------------------------------------
 # Glob: the layer-1 decision for review and qa ('ask', or 'none' where only the hook can see it).
 # Hook: heavy-guard's decision for review and qa: 'refuse' (exit 2, an earlier rule: #602 bare heavy commands, #2611
-# the branch's own heavy.ps1), 'ask', or 'none' (cargo fmt: the glob asks, the hook leaves it as it was).
+# the branch's own heavy.ps1) or 'ask'. Every cargo call asks: a branch's .cargo/config.toml alias or rust-toolchain.toml
+# `path` runs its code whatever the subcommand.
 $matrix = @(
     @{ Cmd = 'cargo build'; Glob = 'ask'; Hook = 'refuse' },
     @{ Cmd = 'cargo test -p x'; Glob = 'ask'; Hook = 'refuse' },
@@ -99,7 +100,7 @@ $matrix = @(
     @{ Cmd = 'cargo run'; Glob = 'ask'; Hook = 'ask' },
     @{ Cmd = 'cargo doc --no-deps'; Glob = 'ask'; Hook = 'ask' },
     @{ Cmd = 'cargo t'; Glob = 'ask'; Hook = 'ask' },
-    @{ Cmd = 'cargo fmt'; Glob = 'ask'; Hook = 'none' },
+    @{ Cmd = 'cargo fmt'; Glob = 'ask'; Hook = 'ask' },
     @{ Cmd = './gradlew assembleDebug'; Glob = 'ask'; Hook = 'refuse' },
     @{ Cmd = 'gradlew.bat test'; Glob = 'ask'; Hook = 'refuse' },
     @{ Cmd = 'C:/x/gradlew --stop'; Glob = 'ask'; Hook = 'refuse' },
@@ -121,7 +122,16 @@ $matrix = @(
     @{ Cmd = 'env CARGO_BUILD_JOBS=4 cargo check'; Glob = 'none'; Hook = 'ask' },
     @{ Cmd = 'timeout 600 cargo test'; Glob = 'none'; Hook = 'refuse' },
     @{ Cmd = 'timeout 600 cargo run'; Glob = 'none'; Hook = 'ask' },
-    @{ Cmd = 'cargo xtask dev-mail'; Glob = 'ask'; Hook = 'ask' }
+    @{ Cmd = 'cargo xtask dev-mail'; Glob = 'ask'; Hook = 'ask' },
+    # Self-review round 1: a flag's value can't hide the command, and no cargo subcommand is safe.
+    @{ Cmd = 'powershell -NoProfile -ExecutionPolicy Bypass -Command "cargo test"'; Glob = 'none'; Hook = 'ask' },
+    @{ Cmd = 'nice -n 10 cargo build'; Glob = 'none'; Hook = 'ask' },
+    @{ Cmd = 'sudo -u x cargo test'; Glob = 'none'; Hook = 'ask' },
+    @{ Cmd = 'timeout -s KILL 600 cargo run'; Glob = 'none'; Hook = 'ask' },
+    @{ Cmd = 'env -u X cargo check'; Glob = 'none'; Hook = 'ask' },
+    @{ Cmd = 'env RUST_LOG=1 cargo lint'; Glob = 'none'; Hook = 'ask' },
+    @{ Cmd = 'bash -c "cargo nextest run"'; Glob = 'none'; Hook = 'ask' },
+    @{ Cmd = 'bash -c "cd core && cargo --manifest-path x/Cargo.toml check"'; Glob = 'none'; Hook = 'ask' }
 )
 # Controls: commands review and QA run today with no prompt, which must stay that way.
 $controls = @(
@@ -136,7 +146,8 @@ $controls = @(
     @{ Cmd = 'git commit -m "fix: cargo test and ./gradlew test pass"'; Glob = 'ask' },
     @{ Cmd = 'cat scripts/fleet/heavy.ps1'; Glob = 'none' },
     @{ Cmd = 'sh scripts/fleet/prepush.sh'; Glob = 'none' },
-    @{ Cmd = 'cargo fmt --all --check'; Glob = 'ask' }
+    # The spec's leading-wildcard globs also match a path: reading core/xtask asks (the hook doesn't).
+    @{ Cmd = 'git diff origin/main...HEAD -- core/xtask/src/apk.rs'; Glob = 'ask' }
 )
 
 # --- Layer 1: the generated settings ------------------------------------------------------------------------------
@@ -276,7 +287,8 @@ try {
             @{ Seat = 'review'; Tool = 'Bash'; Cmd = "$trusted/heavy.sh cargo test"; Want = 'ask' },
             @{ Seat = 'review'; Tool = 'Bash'; Cmd = 'cargo test -p x'; Want = 'refuse' },
             @{ Seat = 'qa'; Tool = 'Bash'; Cmd = 'scripts/fleet/heavy.ps1 cargo test'; Want = 'refuse' },
-            @{ Seat = 'review'; Tool = 'Bash'; Cmd = 'cargo fmt --all --check'; Want = 'none' },
+            @{ Seat = 'review'; Tool = 'Bash'; Cmd = 'cargo fmt --all --check'; Want = 'ask' },
+            @{ Seat = 'review'; Tool = 'PowerShell'; Cmd = 'powershell -NoProfile -ExecutionPolicy Bypass -Command "cargo test"'; Want = 'ask' },
             @{ Seat = 'qa'; Tool = 'Bash'; Cmd = 'gh run download 1 -n android-debug-apk'; Want = 'none' },
             @{ Seat = 'qa'; Tool = 'Bash'; Cmd = "$trusted/emu.ps1 install -Apk x.apk"; Want = 'none' },
             @{ Seat = 'review'; Tool = 'Bash'; Cmd = 'git commit -m "cargo check passes"'; Want = 'none' },

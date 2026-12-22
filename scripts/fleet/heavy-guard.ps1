@@ -13,9 +13,8 @@ never refused.
 
 Exit code 2 refuses the call, with the reason on stderr for the agent to read; 0 lets it run.
 
-On the review and QA seats (#2621), a command that runs cargo (build, test, check, clippy, run, doc, bench, install,
-xtask), Gradle or heavy.ps1 / heavy.sh and isn't refused gets the hook's "ask" decision instead (JSON on stdout, exit
-0): those seats have a branch they didn't write checked out, and its build scripts and tests would run with their
+On the review and QA seats (#2621), a command that runs cargo (any subcommand), Gradle or heavy.ps1 / heavy.sh and
+isn't refused gets the hook's "ask" decision instead (JSON on stdout, exit 0): those seats have a branch they didn't write checked out, and its build scripts and tests would run with their
 permissions. They judge it from CI's results. Dev seats, the lead and non-seats are not asked.
 
 Only fleet seats are bound: start-fleet.ps1 installs this hook in each seat worktree's
@@ -129,15 +128,17 @@ function Test-UntrustedHeavyScript([string]$Part, [string]$Seat, [string]$Truste
 
 # Review and QA judge a branch they didn't write from CI's results (#2621): its build.rs, proc macros, .cargo/config.toml,
 # Gradle scripts and tests are the branch author's code, and they would run with the seat's permissions. So on those
-# seats a part that runs cargo (build, test, check, clippy, run, doc, bench, install, xtask, their one-letter aliases,
-# with or without +toolchain), gradlew or gradle, or names a heavy.ps1 / heavy.sh (the trusted copy too: it runs the
-# checkout's build) asks every time. This is the backstop for what seat-permissions.json's ask globs miss: `bash -c
-# "cargo test"`, `env X=1 cargo test`, `timeout 600 cargo test`. Quoted text after git, gh, echo and the like is free
-# text, not a command. A shell or wrapper (bash -c, cmd /c, powershell -Command, nohup, xargs...) is looked into, and
+# seats a part that runs cargo (any subcommand: a branch's .cargo/config.toml alias or rust-toolchain.toml `path` makes
+# even `cargo fmt` or `cargo lint` run its code), gradlew or gradle, or names a heavy.ps1 / heavy.sh (the trusted copy
+# too: it runs the checkout's build) asks every time. This is the backstop for what seat-permissions.json's ask globs
+# miss: `bash -c "cargo test"`, `env X=1 cargo test`, `timeout 600 cargo test`. Quoted text after git, gh, echo and the like is free
+# text, not a command. A shell or wrapper (bash -c, cmd /c, powershell -Command, nohup, xargs...), or a part led by
+# timeout or env, asks when any of its words is cargo, gradle or gradlew (a flag's value such as `-ExecutionPolicy
+# Bypass`, `nice -n 10` or `timeout -s KILL 600` can't hide the command), its inner command is checked too, and
 # a bare shell that reads its commands from a pipe asks when the line names cargo, Gradle or heavy anywhere. It is
 # best-effort, as the rest of this hook: a sandbox is the only real fix (#2621).
 $script:BranchBuildSeats = @('review', 'qa', 'mailbot.review', 'mailbot.qa')
-$script:CargoBuilds = @('build', 'b', 'test', 't', 'check', 'c', 'clippy', 'run', 'r', 'doc', 'd', 'bench', 'install', 'xtask', 'rustc', 'rustdoc', 'fix')
+$script:BuildWord = '(^|[\\/])(cargo(\.exe)?|gradlew(\.bat)?|gradle(\.bat|\.exe)?)$'
 $script:Wrappers = @('bash', 'sh', 'zsh', 'dash', 'ksh', 'cmd', 'cmd.exe', 'powershell', 'powershell.exe', 'pwsh', 'pwsh.exe',
     'iex', 'Invoke-Expression', 'Start-Process', 'start', 'nohup', 'time', 'nice', 'command', 'exec', 'xargs', 'call', 'sudo')
 function Get-FirstWordIndex([string[]]$Words) {
@@ -155,16 +156,16 @@ function Test-BranchBuildPart([string]$Part, [bool]$Alone = $false, [int]$Depth 
     $i = Get-FirstWordIndex $words
     if ($i -ge $words.Count) { return $false }
     $first = $words[$i].Trim("'", '"', '(', ')', '{', '}')
-    if ($first -match '(^|[\\/])(gradlew(\.bat)?|gradle(\.bat|\.exe)?)$') { return $true }
-    if ($first -match '(^|[\\/])cargo(\.exe)?$') {
-        $j = $i + 1
-        if ($j -lt $words.Count -and $words[$j] -like '+*') { $j++ }
-        while ($j -lt $words.Count -and $words[$j] -like '-*') { $j++ }
-        return ($j -lt $words.Count -and $words[$j].Trim("'", '"') -in $script:CargoBuilds)
-    }
+    if ($first -match $script:BuildWord) { return $true }
     $named = Get-HeavyScripts $Part $Alone
     if ($named.Count -gt 0) { return $true }
     $leaf = ($first -split '[\\/]')[-1]
+    $led = $i -gt 0 -and @($words[0..($i - 1)] | Where-Object { $_ -in @('timeout', 'env') }).Count -gt 0
+    if ($led -or $leaf -in $script:Wrappers) {
+        foreach ($w in ((($words -join ' ') -replace '[''"(){}]', ' ') -split '[\s;&|]+')) {
+            if ($w -and $w -match $script:BuildWord) { return $true }
+        }
+    }
     if ($Depth -lt 3 -and $leaf -in $script:Wrappers) {
         # What the wrapper runs: the words after its own flags, quotes taken off, checked as a command of its own.
         $j = $i + 1
