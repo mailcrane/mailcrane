@@ -9,6 +9,9 @@ and a head that moves during the download, and teardown.
 scripts/fleet/qa-helpers.test.ps1
 Prints one line per check and exits 0, or 1 when any check failed.
 #>
+# A seat or hook may export GIT_DIR and the like; clear them before the git init below (#2392).
+. (Join-Path $PSScriptRoot 'git-clean-env.ps1')
+$null = Clear-GitEnv
 $qa = Join-Path $PSScriptRoot 'qa'
 $dir = Join-Path ([IO.Path]::GetTempPath()) "qa-helpers-test-$PID"
 New-Item -ItemType Directory -Force $dir | Out-Null
