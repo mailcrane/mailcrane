@@ -509,7 +509,7 @@ fn from_row(r: &Row<'_>) -> Result<Snooze, StoreError> {
 /// `mailcrane_core::phishing::display_name_warning`), and the kept sender
 /// outlives the row, so nothing could check it later. That check only fires
 /// on a name holding a dot, or a character its `normalise` maps to one
-/// ([`mailcrane_mime::reads_as_dot`], #2673), against an address with an `@`, and without one any
+/// ([`mailcrane_mime::holds_a_dot`], #2673, #2689), against an address with an `@`, and without one any
 /// address or domain in the name is a claim (#2665,
 /// `mailcrane_core::phishing::unbacked_claim`): any such name keeps the
 /// address instead, or `''` with none. Honest names with a dot (`J. Smith`)
@@ -540,10 +540,10 @@ const HAS_A_DOT: &str = "has_a_dot";
 /// so the notice's kept sender and the rows agree; 0 otherwise. Anything
 /// that isn't text (`NULL`, a blob) shows nothing.
 ///
-/// Also `has_a_dot(text)` (#2673): 1 when the text holds a character that
-/// reads as a dot ([`mailcrane_mime::reads_as_dot`]), the one list the
-/// core's look-alike check maps to `.`; 0 otherwise, and for anything that
-/// isn't text.
+/// Also `has_a_dot(text)` (#2673, #2689): 1 when the text holds a
+/// character that reads as a dot where it is, or a digit with a full stop
+/// ([`mailcrane_mime::holds_a_dot`]), what the core's look-alike check maps
+/// to `.`; 0 otherwise, and for anything that isn't text.
 pub(crate) fn register(conn: &rusqlite::Connection) -> rusqlite::Result<()> {
     use rusqlite::functions::FunctionFlags;
     use rusqlite::types::ValueRef;
@@ -558,9 +558,7 @@ pub(crate) fn register(conn: &rusqlite::Connection) -> rusqlite::Result<()> {
     })?;
     conn.create_scalar_function(HAS_A_DOT, 1, flags, |ctx| {
         Ok(match ctx.get_raw(0) {
-            ValueRef::Text(text) => String::from_utf8_lossy(text)
-                .chars()
-                .any(mailcrane_mime::reads_as_dot),
+            ValueRef::Text(text) => mailcrane_mime::holds_a_dot(&String::from_utf8_lossy(text)),
             _ => false,
         })
     })

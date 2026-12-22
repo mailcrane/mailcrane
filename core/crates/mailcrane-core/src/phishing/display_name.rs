@@ -25,8 +25,11 @@ pub struct DisplayNameWarning {
 
 /// Rule C for one From address: `name` decoded, `email` the real address.
 pub fn display_name_warning(name: &str, email: &str) -> Option<DisplayNameWarning> {
-    let real_org = real_org(email)?;
-    let claimed = claimed_in(name, Some(&real_org))?;
+    let real = Real {
+        org: real_org(email)?,
+        shown: shown_domain(email),
+    };
+    let claimed = claimed_in(name, Some(&real))?;
     Some(DisplayNameWarning {
         claimed,
         actual: email.chars().take(MAX_SHOWN_CHARS).collect(),
@@ -70,6 +73,30 @@ pub fn unbacked_claim(name: &str, email: &str) -> Option<String> {
         return None;
     }
     claimed_in(name, None)
+}
+
+/// The address a message is really from, as the claims are compared with.
+struct Real {
+    /// Its organisation ([`real_org`]).
+    org: String,
+    /// Its domain read as the name is ([`normalise`]): a name that shows
+    /// exactly this domain shows the real one, as written, though the
+    /// dots `normalise` reads in it give another organisation
+    /// (`info@col·legi.cat`, #2700 review).
+    shown: Option<String>,
+}
+
+/// The domain after the last `@` of `email` (in Unicode, from punycode)
+/// read as a name is, without a trailing dot; `None` without one. The
+/// domain [`real_domain`] checks (blanks trimmed, hidden characters marked).
+fn shown_domain(email: &str) -> Option<String> {
+    let domain = &real_domain(email)?;
+    // A punycode From (`info@xn--collegi-xma.cat`) as the name writes it
+    // (#2700 review round 2); a domain that doesn't convert as it is.
+    let unicode = url::quirks::domain_to_unicode(domain);
+    let shown = normalise(if unicode.is_empty() { domain } else { &unicode });
+    let shown = shown.trim_end_matches('.');
+    (!shown.is_empty()).then(|| shown.to_owned())
 }
 
 /// The address or bare domain an address with no organisation shows by
@@ -141,17 +168,23 @@ fn real_org(email: &str) -> Option<String> {
 /// reverses part of it, as it displays: `"\u{202E}moc.elpmaxe@oec"` shows
 /// as `ceo@example.com` (#314). Bidi controls themselves are dropped by
 /// `normalise`, so a claimed address never carries one.
-fn claimed_in(name: &str, real_org: Option<&str>) -> Option<String> {
+fn claimed_in(name: &str, real: Option<&Real>) -> Option<String> {
     let shown = displayed_order(name);
-    let claimed = claimed_elsewhere(&normalise(name), real_org)
-        .or_else(|| shown.and_then(|shown| claimed_elsewhere(&normalise(&shown), real_org)))?;
+    let claimed = claimed_elsewhere(&normalise(name), real)
+        .or_else(|| shown.and_then(|shown| claimed_elsewhere(&normalise(&shown), real)))?;
     Some(claimed.chars().take(MAX_SHOWN_CHARS).collect())
 }
 
-/// The address or bare domain from outside `real_org` (`None`: any) that
-/// the normalised `name` shows, if any.
-fn claimed_elsewhere(name: &str, real_org: Option<&str>) -> Option<String> {
-    let elsewhere = |domain: &str| real_org.is_none_or(|o| org_domain(&ascii_domain(domain)) != o);
+/// The address or bare domain from outside `real` (`None`: any) that the
+/// normalised `name` shows, if any: one of another organisation, unless it
+/// is the real domain exactly as the name would show it.
+fn claimed_elsewhere(name: &str, real: Option<&Real>) -> Option<String> {
+    let elsewhere = |domain: &str| {
+        real.is_none_or(|r| {
+            org_domain(&ascii_domain(domain)) != r.org
+                && r.shown.as_deref() != Some(domain.trim_end_matches('.'))
+        })
+    };
     for (local, domain) in address_tokens(name) {
         if elsewhere(&domain) {
             return Some(format!("{local}@{domain}"));
@@ -237,8 +270,11 @@ fn displayed_order(name: &str) -> Option<String> {
 /// NFKC-lite (rule C5): lowercase, characters that show as nothing removed
 /// (zero-width and bidi controls, #314; the soft hyphen, invisible operators,
 /// fillers and variation selectors, #1466 review), and the fullwidth and
-/// small forms of `@` mapped to ASCII, and every character
-/// [`mailcrane_mime::reads_as_dot`] names mapped to `.` (#2673).
+/// small forms of `@` mapped to ASCII, a digit with a full stop (`⒌`)
+/// written as its digit and `.` ([`mailcrane_mime::digit_full_stop`],
+/// #2689), and every character that reads as a dot where it is mapped to
+/// `.` ([`mailcrane_mime::map_dots`], #2673, #2689): its neighbours are
+/// read after what shows as nothing is gone.
 ///
 /// `kept_sender_sql` in `mailcrane-store`'s `repo/snooze.rs` asks the same
 /// function, and relies on no other character becoming a dot.
@@ -253,6 +289,9 @@ fn displayed_order(name: &str) -> Option<String> {
 /// towards the cap; one right after another is dropped at once (CONTEXTJ
 /// never allows two in a row), so they can't pad the text either.
 fn normalise(name: &str) -> String {
+    // Decided before the controls go: the stored order isn't the order
+    // shown (#2700 review).
+    let reordered = mailcrane_mime::reorders_text(name);
     let mut text = String::new();
     let mut counted = 0usize;
     let mut last_joiner = false;
@@ -273,14 +312,20 @@ fn normalise(name: &str) -> String {
         }
         counted = counted.saturating_add(1);
         last_joiner = false;
+        // `office36⒌com` reads as `office365.com` (#2689).
+        if let Some(form) = mailcrane_mime::digit_full_stop(c) {
+            text.push_str(form);
+            continue;
+        }
         text.push(match c {
             '\u{FF20}' | '\u{FE6B}' => '@',
-            // Every dot IDNA separates labels at, and every look-alike
-            // (#2673): `yourbank\u{FF61}example` reads as the domain.
-            c if mailcrane_mime::reads_as_dot(c) => '.',
             c => c,
         });
     }
+    // Every dot IDNA separates labels at, and every look-alike where it
+    // reads as one (#2673, #2689): `yourbank\u{FF61}example` and
+    // `yourbank\u{06F0}example` read as the domain.
+    let text = mailcrane_mime::map_dots_as(&text, reordered);
     let kept = kept_joiners(&text);
     text.char_indices()
         .filter(|&(i, c)| !mailcrane_mime::is_idn_joiner(c) || kept.binary_search(&i).is_ok())
