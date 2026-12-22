@@ -5,12 +5,12 @@ import androidx.glance.appwidget.updateAll
 import app.mailcrane.core.CoreEvent
 import app.mailcrane.core.MailboxCore
 import app.mailcrane.settings.AppSettings
+import app.mailcrane.settings.contentHidden
 import dagger.hilt.android.qualifiers.ApplicationContext
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.FlowPreview
 import kotlinx.coroutines.SupervisorJob
-import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.debounce
 import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.drop
@@ -45,7 +45,7 @@ class WidgetUpdater
             }
             // Turning the app lock or "hide content" on or off redraws the widget at once.
             scope.launch {
-                combine(settings.appLockEnabled, settings.hideContentOutsideApp) { a, b -> a || b }
+                settings.contentHidden
                     .distinctUntilChanged()
                     .drop(1)
                     .collect { refresh() }

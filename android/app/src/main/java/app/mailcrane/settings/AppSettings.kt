@@ -24,6 +24,7 @@ import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.emitAll
 import kotlinx.coroutines.flow.flow
+import kotlinx.coroutines.flow.flowOf
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.onEach
 import kotlinx.coroutines.flow.retryWhen
@@ -95,6 +96,12 @@ interface AppSettings {
 
     /** App lock (M5-03): biometrics or the device credential to open the app. Off by default. */
     val appLockEnabled: Flow<Boolean>
+
+    /**
+     * Whether the values come from the settings file: false while it was never read, when each setting
+     * gives its default (#2716). What hides content goes by [contentHidden], which fails closed then.
+     */
+    val settingsRead: Flow<Boolean> get() = flowOf(true)
 
     suspend fun setAppLockEnabled(enabled: Boolean)
 
@@ -276,6 +283,14 @@ val UNDO_SEND_CHOICES = listOf(0, 5, 10, 20, 30)
 const val DEFAULT_UNDO_SEND_SECONDS = 10
 
 /**
+ * Whether senders and subjects stay out of what's shown outside the app (notifications, the widget):
+ * "Hide message content outside the app" or the app lock is on, or the settings were never read, so a
+ * failed read never shows them (#2716).
+ */
+val AppSettings.contentHidden: Flow<Boolean>
+    get() = combine(settingsRead, hideContentOutsideApp, appLockEnabled) { read, hide, lock -> !read || hide || lock }
+
+/**
  * The pause before the settings file is read again for the [attempt]th time (0 the first) since the
  * settings were first collected (#2634): one second, doubling, at most a minute.
  */
@@ -318,15 +333,15 @@ class DataStoreAppSettings(
         dataStore.edit { it[GROUP_THREADS] = enabled }
     }
 
-    // Hiding and the app lock fail closed (#2716): on while the file was never read, so a notification,
-    // the widget and the lock never come out open on a failed first read.
-    override val hideContentOutsideApp: Flow<Boolean> = prefs.map { it.nothingRead || (it[HIDE_OUTSIDE] ?: false) }
+    override val settingsRead: Flow<Boolean> = prefs.map { !it.nothingRead }
+
+    override val hideContentOutsideApp: Flow<Boolean> = prefs.map { it[HIDE_OUTSIDE] ?: false }
 
     override suspend fun setHideContentOutsideApp(hide: Boolean) {
         dataStore.edit { it[HIDE_OUTSIDE] = hide }
     }
 
-    override val appLockEnabled: Flow<Boolean> = prefs.map { it.nothingRead || (it[APP_LOCK] ?: false) }
+    override val appLockEnabled: Flow<Boolean> = prefs.map { it[APP_LOCK] ?: false }
 
     override suspend fun setAppLockEnabled(enabled: Boolean) {
         dataStore.edit { it[APP_LOCK] = enabled }

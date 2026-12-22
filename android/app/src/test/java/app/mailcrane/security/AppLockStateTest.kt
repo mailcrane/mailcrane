@@ -36,21 +36,6 @@ class AppLockStateTest {
     }
 
     @Test
-    fun `a failed first read locks, and the stored lock keeps it locked`() {
-        // #2716: the settings read as on while the file was never read; the real value comes after.
-        state.configure(enabled = true, timeoutMs = 60_000, coldStart = true)
-        state.configure(enabled = true, timeoutMs = 60_000, coldStart = false)
-        assertTrue(state.locked)
-    }
-
-    @Test
-    fun `a failed first read then the lock off in the file unlocks`() {
-        state.configure(enabled = true, timeoutMs = 60_000, coldStart = true)
-        state.configure(enabled = false, timeoutMs = 60_000, coldStart = false)
-        assertFalse(state.locked)
-    }
-
-    @Test
     fun `immediately locks on any return`() {
         unlockedWith(timeoutMs = 0)
         away(1)

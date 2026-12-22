@@ -9,13 +9,13 @@ import app.mailcrane.core.NotificationsCore
 import app.mailcrane.core.ShownNotification
 import app.mailcrane.core.SyncFailure
 import app.mailcrane.settings.AppSettings
+import app.mailcrane.settings.contentHidden
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.FlowPreview
 import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.flow.Flow
-import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.debounce
 import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.filter
@@ -122,7 +122,7 @@ class NewMailChecker internal constructor(
      * one after it reads the new gate. Collects until cancelled.
      */
     internal suspend fun withdrawShownContentWhenHidden() {
-        combine(settings.appLockEnabled, settings.hideContentOutsideApp) { lock, hide -> lock || hide }
+        settings.contentHidden
             .distinctUntilChanged()
             .filter { it }
             .collect { serial.withLock { shade.withdrawShownContent() } }

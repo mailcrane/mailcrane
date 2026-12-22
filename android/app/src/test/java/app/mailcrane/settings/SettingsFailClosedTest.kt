@@ -19,59 +19,67 @@ import org.junit.Test
 import java.io.IOException
 
 /**
- * #2716: while the settings file was never read, hiding and the app lock count as on (fail closed),
- * so a notification, the widget or the lock never come out open on a read that failed.
+ * #2716: while the settings file was never read, what's shown outside the app hides content (fails
+ * closed), so a notification or the widget never shows a sender on a read that failed. The settings
+ * themselves keep their defaults, so Settings never shows a choice the user didn't make.
  */
 @OptIn(ExperimentalCoroutinesApi::class)
 class SettingsFailClosedTest {
     @Test
-    fun aFirstReadThatFailsHidesContentInNotifications() =
+    fun aFailedReadHidesContentInNotifications() =
         runTest {
             val settings = DataStoreAppSettings(UnreadableDataStore(preferencesOf()))
             assertEquals(NotificationGate(enabled = true, hideContent = true), settings.notificationGate())
         }
 
     @Test
-    fun hidingAndTheLockAreOnUntilARealReadThenTheStoredValues() =
+    fun contentIsHiddenUntilARealReadThenAsTheFileSays() =
         runTest {
             val file = UnreadableDataStore(preferencesOf())
             val settings = DataStoreAppSettings(file)
-            val hide = mutableListOf<Boolean>()
-            val lock = mutableListOf<Boolean>()
-            backgroundScope.launch { settings.hideContentOutsideApp.collect { hide += it } }
-            backgroundScope.launch { settings.appLockEnabled.collect { lock += it } }
+            val hidden = mutableListOf<Boolean>()
+            val read = mutableListOf<Boolean>()
+            backgroundScope.launch { settings.contentHidden.collect { hidden += it } }
+            backgroundScope.launch { settings.settingsRead.collect { read += it } }
             runCurrent()
-            assertEquals(listOf(true), hide)
-            assertEquals(listOf(true), lock)
+            assertEquals(listOf(true), hidden)
+            assertEquals(listOf(false), read)
             file.heal()
             advanceTimeBy(retryDelayMs(0) + 1)
             runCurrent()
-            // Both off in the file: off once it was read.
-            assertEquals(listOf(true, false), hide)
-            assertEquals(listOf(true, false), lock)
+            // Hiding and the lock off in the file: shown once it was read.
+            assertEquals(false, hidden.last())
+            assertEquals(listOf(false, true), read)
         }
 
     @Test
-    fun theLockStaysOnWhenTheFileSaysOn() =
+    fun contentStaysHiddenWhenTheFileSaysHide() =
         runTest {
-            val file = UnreadableDataStore(preferencesOf(booleanPreferencesKey("app_lock_enabled") to true))
-            val lock = mutableListOf<Boolean>()
-            backgroundScope.launch { DataStoreAppSettings(file).appLockEnabled.collect { lock += it } }
+            val file =
+                UnreadableDataStore(preferencesOf(booleanPreferencesKey("hide_content_outside_app") to true))
+            val hidden = mutableListOf<Boolean>()
+            backgroundScope.launch { DataStoreAppSettings(file).contentHidden.collect { hidden += it } }
             runCurrent()
             file.heal()
             advanceTimeBy(retryDelayMs(0) + 1)
             runCurrent()
-            assertEquals(listOf(true), lock.distinct())
+            assertEquals(listOf(true), hidden.distinct())
         }
 
     @Test
-    fun otherSettingsKeepTheirDefaultsOnAFailedFirstRead() =
+    fun theSwitchesShowTheirDefaultsNotOnWhileUnread() =
         runTest {
             val settings = DataStoreAppSettings(UnreadableDataStore(preferencesOf()))
-            val seen = mutableListOf<Boolean>()
-            backgroundScope.launch { settings.notificationsEnabled.collect { seen += it } }
+            val hide = mutableListOf<Boolean>()
+            val lock = mutableListOf<Boolean>()
+            val notify = mutableListOf<Boolean>()
+            backgroundScope.launch { settings.hideContentOutsideApp.collect { hide += it } }
+            backgroundScope.launch { settings.appLockEnabled.collect { lock += it } }
+            backgroundScope.launch { settings.notificationsEnabled.collect { notify += it } }
             runCurrent()
-            assertEquals(listOf(true), seen)
+            assertEquals(listOf(false), hide)
+            assertEquals(listOf(false), lock)
+            assertEquals(listOf(true), notify)
         }
 }
 
