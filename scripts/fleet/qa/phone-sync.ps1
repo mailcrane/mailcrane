@@ -48,15 +48,19 @@ foreach ($line in ($d.Out -split "`n")) {
 }
 $phones = @()
 $notReady = @()
+$unauth = @()
 foreach ($dev in $listed) {
     if ($dev.Serial -notmatch '^[A-Za-z0-9][A-Za-z0-9.:_-]*$') { continue }
     if ($dev.State -eq 'device') {
         if (-not (Test-IsEmulator $dev.Serial)) { $phones += $dev }
     } elseif ($dev.State -eq 'unauthorized') {
-        Exit-Refused "$($dev.Serial) is unauthorized: unlock the phone and accept the USB debugging prompt. Nothing was installed."
+        $unauth += $dev
     } else {
         $notReady += $dev
     }
+}
+if ($phones.Count -eq 0 -and $unauth.Count -gt 0) {
+    Exit-Refused "$($unauth[0].Serial) is unauthorized: unlock the phone and accept the USB debugging prompt. Nothing was installed."
 }
 if ($phones.Count -eq 0) {
     if ($notReady.Count -gt 0) { Say "no phone ready ($(($notReady | ForEach-Object { "$($_.Serial) is $($_.State)" }) -join ', ')); nothing done." }
@@ -129,9 +133,10 @@ $hold = $null
 try {
     $dl = Join-Path $work 'dl'
     New-Item -ItemType Directory -Force $dl | Out-Null
-    Invoke-GhLines @('run', 'download', $runId, '--repo', $QaRepo, '-n', 'android-debug-apk', '-D', $dl) | Out-Null
-    $apk = Get-ChildItem -LiteralPath $dl -Filter *.apk -Recurse -ErrorAction SilentlyContinue | Select-Object -First 1
-    if (-not $apk) { Exit-Refused "run $runId's android-debug-apk couldn't be downloaded. Nothing was installed." }
+    if ($null -eq (Invoke-GhLines @('run', 'download', $runId, '--repo', $QaRepo, '-n', 'android-debug-apk', '-D', $dl))) { Exit-Refused "downloading run $runId's android-debug-apk failed (gh). Nothing was installed." }
+    $apks = @(Get-ChildItem -LiteralPath $dl -Filter *.apk -Recurse -ErrorAction SilentlyContinue)
+    if ($apks.Count -ne 1) { Exit-Refused "run $runId's android-debug-apk holds $($apks.Count) APK files, not one. Nothing was installed." }
+    $apk = $apks[0]
     # One private copy, held open read-only from the check to the end of the install (as emu.ps1 does).
     $copy = Join-Path $work 'app.apk'
     Copy-Item -LiteralPath $apk.FullName -Destination $copy
