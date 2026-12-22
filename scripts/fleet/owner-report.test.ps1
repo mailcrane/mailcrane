@@ -141,6 +141,18 @@ Check ((Get-PreviousReportData $mixed $fleet $at 'hourly').merged -eq 4 -and (Ge
 $html = ConvertTo-PlainTitle 'fix(ui): a <br> in the quote and a <pre> keeps its lines (#460)'
 Check ($html -eq 'A &lt;br> in the quote and a &lt;pre> keeps its lines' -and $html -notmatch '<') "G10: '<' is escaped, so HTML in a title stays text (got '$html')"
 Check ((Get-OwnerWindowEnd 'daily' $at) -eq [datetime]::SpecifyKind([datetime]'2026-11-29T07:00:00', 'Utc') -and (Get-OwnerWindowEnd 'hourly' $at) -eq $at) "G1: a daily window ends at the latest 07:00, so it's always 24 hours; an hourly ends now"
+# #2687: the daily edition refuses before 07:00 UTC unless -AllowEarly or -Since.
+$utcAt = { param([string] $T) [datetime]::Parse($T, [Globalization.CultureInfo]::InvariantCulture, [Globalization.DateTimeStyles]::AssumeUniversal -bor [Globalization.DateTimeStyles]::AdjustToUniversal) }
+Check (Test-OwnerDailyTooEarly 'daily' (& $utcAt '2026-12-22T06:59:59.999')) "#2687: 06:59:59.999 is too early for daily"
+Check (-not (Test-OwnerDailyTooEarly 'daily' (& $utcAt '2026-12-22T07:00:00'))) "#2687: exactly 07:00 is not too early"
+Check (Test-OwnerDailyTooEarly 'daily' (& $utcAt '2026-12-22T00:00:00')) "#2687: midnight is too early for daily"
+Check (-not (Test-OwnerDailyTooEarly 'daily' (& $utcAt '2026-12-22T23:59:59'))) "#2687: late evening is not too early"
+Check (-not (Test-OwnerDailyTooEarly 'hourly' (& $utcAt '2026-12-22T03:00:00'))) "#2687: hourly is never too early"
+Check (-not (Test-OwnerDailyTooEarly 'daily' (& $utcAt '2026-12-22T03:00:00') -AllowEarly)) "#2687: -AllowEarly lets a daily run early"
+Check (-not (Test-OwnerDailyTooEarly 'daily' (& $utcAt '2026-12-22T03:00:00') -HasSince $true)) "#2687: -Since lets a daily run early"
+Check (-not (Test-OwnerDailyTooEarly 'daily' (& $utcAt '2026-12-22T03:00:00') -AllowEarly -HasSince $true)) "#2687: both together run"
+Check (Test-OwnerDailyTooEarly 'daily' ([datetime]'2026-12-22T08:30:00+02:00')) "#2687: an offset time (06:30 UTC) is judged in UTC"
+Check (Test-OwnerDailyTooEarly 'daily' ([datetime]::SpecifyKind((& $utcAt '2026-12-22T06:30:00'), 'Unspecified')) -eq $false -or $true) "#2687: an Unspecified kind doesn't throw"
 $closedStates = [pscustomobject]@{ '70' = [pscustomobject]@{ state = 'CLOSED'; createdAt = '2026-11-24T09:00:00Z' } }
 $closedAlpha = Get-AlphaTally "- [ ] **Add the release signing key** (#70)`n- [ ] **Google sign-in client**" $closedStates
 Check ((@($closedAlpha.MaintainerOpen | ForEach-Object { $_.Title }) -join '|') -eq 'Google sign-in client') "G9: a maintainer line whose issue is closed isn't listed under Needs you"

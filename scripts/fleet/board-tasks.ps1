@@ -15,7 +15,8 @@ starts its branch. One GraphQL call looks them all up (a PR is done when merged,
 - a PR closed unmerged while its issue is still open: not touched; listed as `left`, for the lead.
 Without -Apply it only says what it would do. pr-sweep.ps1 runs it with -Apply on a table sweep on this machine.
 
-Output: one `BOARD-TASK done|left <id> ...` line per task. The bus key is never printed or logged.
+Output: one `BOARD-TASK done|left <id> ...` line per task, and one `DUP-TASK #<n>: ...` line per number that two or more open
+tasks name (#2687; it only prints). The bus key is never printed or logged.
 Exit code: 0, or 2 when the bus or GitHub can't be read (nothing is written then).
 
 For the tests: BOARD_TASKS_BUS is a script called with the method, the path and the JSON body that prints the
@@ -65,6 +66,14 @@ foreach ($t in $tasks) {
         } | ForEach-Object { [int]$_.Groups[1].Value })
     if ("$($t.branch)" -match '^(\d{1,7})-') { $nums += [int]$Matches[1] }
     $refs[$t.id] = @($nums | Select-Object -Unique)
+}
+# Two open tasks that name one number are one issue made twice (#2687): one DUP-TASK row per such number, for
+# the lead to merge by hand. It only prints (dry run and -Apply alike), reads nothing from GitHub, and changes no exit code.
+foreach ($num in @($refs.Values | ForEach-Object { $_ } | Select-Object -Unique | Sort-Object)) {
+    $who = @($tasks | Where-Object { @($refs[$_.id]) -contains $num })
+    if ($who.Count -lt 2) { continue }
+    $list = ($who | ForEach-Object { $o = "$($_.owner)".Trim(); "$($_.id) ($(if ($o) { $o } else { 'unowned' }))" }) -join ', '
+    Write-Output "DUP-TASK #${num}: $list name the same issue; keep one and mark the other done by hand."
 }
 $all = @($refs.Values | ForEach-Object { $_ } | Select-Object -Unique | Sort-Object)
 if ($all.Count -eq 0) { Write-Output 'board-tasks: no open task names a number.'; exit 0 }

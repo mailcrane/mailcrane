@@ -106,6 +106,10 @@ never posted.
 .PARAMETER Edition
 hourly (the default: since the last report) or daily (since 07:00 UTC the day before, at 07:00).
 
+.PARAMETER AllowEarly
+With -Report -Edition daily: run before 07:00 UTC anyway (#2687). Without it that run exits 2 with a message, because
+it would report the previous day's window. -Since and the hourly edition are never refused.
+
 .PARAMETER Since
 With -Report, the window's start (UTC), instead of the edition's: for a dry run over a chosen day, such as
 -Since 2026-11-29T00:00:00Z -Now 2026-11-30T00:00:00Z.
@@ -136,6 +140,7 @@ over -ContextTokens (300k; input plus cache-creation plus cache-read): the lead 
 Don't run bus-watchdog.ps1 (#883). Without it, a table sweep on this machine checks the Synapse bus, restarts
 it once when it's down, and prints a BUS row; it's never run with -Json, -Out json or in GitHub Actions.
 It also skips board-tasks.ps1 -Apply (#1205), which marks Synapse board tasks done when their PR merged.
+board-tasks.ps1 also prints a DUP-TASK row for an issue two open tasks name (#2687); the sweep shows it with the rest of its output.
 
 .PARAMETER Notify
 Send the FINDINGS-STALE messages (#2591) in any mode or seat. The lead's live table sweep (DEV_SYNC_SEAT lead, as start-fleet sets it) sends them anyway (not with
@@ -213,6 +218,8 @@ param(
     [ValidateSet('hourly', 'daily')] [string] $Edition = 'hourly',
     # With -Report: the window's start, instead of the edition's (a dry run over a chosen day).
     [string] $Since = '',
+    # With -Report -Edition daily: run before 07:00 UTC anyway (#2687); the window is then the previous day's.
+    [switch] $AllowEarly,
     [switch] $NoBoard,
     # Skip the Synapse bus check (bus-watchdog.ps1, #883). It's skipped anyway with -Json, -Out json and in CI.
     [switch] $NoBus,
@@ -1661,6 +1668,10 @@ if ($Report) {
     try { [Console]::OutputEncoding = New-Object Text.UTF8Encoding $false } catch { }
     $at = $Now.ToUniversalTime()
     $sinceOverride = $null
+    if (Test-OwnerDailyTooEarly $Edition $at -AllowEarly:$AllowEarly ([bool]$Since)) {
+        Write-Output "owner report: run after 07:00 UTC or pass -AllowEarly (it is $($at.ToString('HH:mm')) UTC; a daily run before 07:00 would report the previous day)."
+        exit 2
+    }
     if ($Since) {
         $parsed = [datetime]::MinValue
         $styles = [Globalization.DateTimeStyles]::AssumeUniversal -bor [Globalization.DateTimeStyles]::AdjustToUniversal
