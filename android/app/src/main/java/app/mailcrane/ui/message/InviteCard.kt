@@ -48,6 +48,7 @@ const val INVITE_CARD = "invite-card"
 const val INVITE_CANCELLED = "invite-cancelled"
 const val INVITE_ANSWER = "invite-answer"
 const val INVITE_ADD_TO_CALENDAR = "invite-add-to-calendar"
+const val INVITE_ORGANISER_MISMATCH = "invite-organiser-mismatch"
 
 /**
  * Answering from the full reader (#263): [waiting] holds the buttons while an answer is being queued and the card
@@ -350,6 +351,16 @@ internal fun InviteCardView(
                         stringResource(R.string.invite_person, isolate(o.name), ltrIsolate(o.email))
                     }
                 Text(stringResource(R.string.invite_organizer, who), style = MaterialTheme.typography.bodyMedium)
+            }
+            // Anyone can write the organiser; the From is what the sender checks show (#2667). The buttons stay.
+            card.organiserMismatch?.let { from ->
+                val sender = if (from.isBlank()) stringResource(R.string.invite_unknown_sender) else ltrIsolate(from)
+                Text(
+                    stringResource(R.string.invite_organiser_mismatch, sender),
+                    color = MaterialTheme.colorScheme.error,
+                    style = MaterialTheme.typography.bodyMedium,
+                    modifier = Modifier.testTag(INVITE_ORGANISER_MISMATCH),
+                )
             }
             InviteAnswerPart(card, waiting, title, onAnswer)
             if (!card.cancelled && card.method in CALENDAR_METHODS && addToCalendarIntent(card, here) != null) {

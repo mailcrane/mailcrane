@@ -36,8 +36,8 @@ use mail_parser::{MessageParser, PartFlags, PartKind};
 
 pub use address::{
     address_chars, address_chars_cut, check_addr_spec, hidden_in_address, idn_joiners_kept,
-    is_idn_joiner, parse_address_list, split_address_list, AddressEntry, AddressProblem,
-    InvalidAddress, SplitList,
+    is_idn_joiner, parse_address_list, reads_as_dot, split_address_list, AddressEntry,
+    AddressProblem, InvalidAddress, SplitList, DOT_LOOKALIKES, IDNA_DOTS,
 };
 pub use bidi::{
     is_bidi_control, is_bidi_override, is_right_to_left_letter, name_reorders, strip_bidi,

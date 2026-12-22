@@ -228,6 +228,61 @@ fn ordinary_names_do_not_warn() {
     }
 }
 
+/// #2673: every dot IDNA separates labels at (U+FF61 included, RFC 3490
+/// §3.1, UTS #46) and every dot look-alike reads as `.`, against a real
+/// address or none.
+#[test]
+fn look_alike_dots_read_as_a_dot() {
+    let dots = mailcrane_mime::IDNA_DOTS
+        .into_iter()
+        .chain(mailcrane_mime::DOT_LOOKALIKES)
+        .filter(|&c| mailcrane_mime::reads_as_dot(c));
+    for dot in dots {
+        let domain = format!("yourbank{dot}example");
+        let address = format!("security@yourbank{dot}example");
+        assert_eq!(
+            claimed(&address, "x@attacker.example").as_deref(),
+            Some("security@yourbank.example"),
+            "{dot:?}"
+        );
+        assert_eq!(
+            unbacked_claim(&domain, "").as_deref(),
+            Some("yourbank.example"),
+            "{dot:?}"
+        );
+        assert_eq!(
+            unbacked_claim(&address, "no-at-sign").as_deref(),
+            Some("security@yourbank.example"),
+            "{dot:?}"
+        );
+        // Backed by the address, it is no claim.
+        assert_eq!(
+            claimed(&address, "security@yourbank.example"),
+            None,
+            "{dot:?}"
+        );
+    }
+    // A name with a look-alike dot that names no domain still shows.
+    assert_eq!(unbacked_claim("Dr\u{2024} Ana", ""), None);
+    // The look-alikes that are digits or letters are no dot (self-review):
+    // a number, a Lisu name, or a name showing its own IDN address.
+    assert!(
+        ['\u{FF61}', '\u{2024}', '\u{2E31}', '\u{0701}', '\u{10A50}']
+            .into_iter()
+            .all(mailcrane_mime::reads_as_dot)
+    );
+    for name in [
+        "\u{0669}\u{0667}\u{0661}\u{0665}\u{0660}\u{0661}\u{0662}\u{0663}",
+        "\u{0641}\u{0631}\u{0648}\u{0634}\u{06AF}\u{0627}\u{0647}\u{06F2}\u{06F0}\u{06F2}\u{06F4}",
+        "\u{A4EB}\u{A4F3}\u{A4F8}\u{A4DF}\u{A4F4}",
+    ] {
+        assert_eq!(claimed(name, "info@example.com"), None, "{name:?}");
+        assert_eq!(unbacked_claim(name, ""), None, "{name:?}");
+    }
+    let own = "info@shop\u{0660}\u{0661}.example";
+    assert_eq!(claimed(own, own), None);
+}
+
 #[test]
 fn no_real_address_means_no_warning() {
     assert_eq!(claimed("ceo@example.com", ""), None);
@@ -537,4 +592,24 @@ fn another_tenant_of_a_dynamic_dns_suffix_warns() {
         claimed("ddnss.de", "noreply@mail.ddnss.de").as_deref(),
         Some("ddnss.de")
     );
+}
+
+/// #2667: the invite card compares its organiser with the From by this, the
+/// same rule as the name check.
+#[test]
+fn an_address_organisation_ignores_case_subdomains_and_the_idn_form() {
+    let org = |e: &str| address_organisation(e);
+    assert_eq!(
+        org("bob@company.example").as_deref(),
+        Some("company.example")
+    );
+    assert_eq!(
+        org("calendar@Corp.Company.EXAMPLE"),
+        org("bob@company.example")
+    );
+    assert_eq!(org("a@пример.рф"), org("b@XN--E1AFMKFD.xn--p1ai"));
+    assert_ne!(org("mallory@example.com"), org("ceo@company.example"));
+    for none in ["", "no address", "a@", "a@."] {
+        assert_eq!(org(none), None, "{none:?}");
+    }
 }

@@ -33,3 +33,8 @@ doesn't verify. The parse tests check that smime.p7s is a protocol part,
 never listed, and that the enveloped one reads as S/MIME enveloped.
 `smime_wrappers_match_golden_fixtures` rewrites them with
 `MAILCRANE_BLESS=1`.
+
+`invite-organiser-mismatch.eml` is an invitation from `mallory@example.com`
+whose ORGANIZER is `"CEO" <ceo@example.net>` (#2667), to the dev-mail user
+`test@example.org`: the invite card warns that it was sent by Mallory's
+address, not by the organiser, and still offers the buttons.
