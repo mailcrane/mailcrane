@@ -81,6 +81,36 @@ class MailNotifier
         ): List<NewMailNotification> {
             if (mail.isEmpty() || !allowed()) return mail
             val posted = mutableListOf<NewMailNotification>()
+            // Kept across a restart (#2635): what this process remembers dies with it. Written before the
+            // posts, so none shows content unlisted (#2635 review); an entry for a post hidden is dropped after.
+            if (!hideContent) {
+                ContentPosts.add(
+                    context,
+                    ContentPosts.Kind.MAIL,
+                    mail.map { notificationId(it.messageId) },
+                )
+            }
+            try {
+                postGroups(mail, hideContent, posted)
+            } finally {
+                if (hideContent) {
+                    ContentPosts.remove(
+                        context,
+                        ContentPosts.Kind.MAIL,
+                        posted.map { notificationId(it.messageId) },
+                        durable = true,
+                    )
+                }
+            }
+            return posted
+        }
+
+        /** [post]'s work: posts [mail] by account into [posted], stopping at the first refused post. */
+        private fun postGroups(
+            mail: List<NewMailNotification>,
+            hideContent: Boolean,
+            posted: MutableList<NewMailNotification>,
+        ) {
             for ((account, messages) in mail.groupBy { it.accountId }) {
                 val email = messages.first().accountEmail
                 val channel = ensureChannel(account, email)
@@ -102,9 +132,8 @@ class MailNotifier
                 if (postedCount > 0) {
                     notify(summaryId(account), summary(account, email, channel, group, hideContent))
                 }
-                if (stopped) return posted
+                if (stopped) return
             }
-            return posted
         }
 
         /**
@@ -131,6 +160,7 @@ class MailNotifier
          */
         override fun withdraw(messageIds: Collection<Long>) {
             if (messageIds.isEmpty()) return
+            val withdrawn = mutableListOf<Int>()
             try {
                 val before = activeMail()
                 for (messageId in messageIds.toSet()) {
@@ -141,10 +171,13 @@ class MailNotifier
                     if (other != null && other != messageId) continue
                     manager.cancel(id)
                     synchronized(postedHere) { postedHere.remove(id) }
+                    withdrawn += id
                 }
             } catch (_: RuntimeException) {
                 // The system refused (a SecurityException among them): nothing to undo, and nothing to log.
             }
+            // Gone, so its entry no longer takes one of the list's places (#2635 review).
+            ContentPosts.remove(context, ContentPosts.Kind.MAIL, withdrawn)
         }
 
         /**
@@ -171,7 +204,8 @@ class MailNotifier
          * Cancels each new-mail notification not posted with hideContent (#2581): one posted without it, or by a
          * build before this one, may show a sender and Subject. Those the system lists, and those this process
          * posted with content, by id (#2633 review): a post the system has not listed yet, or one the user
-         * snoozed in the shade, is not listed, and a cancel after a notify applies in order. Then the snooze
+         * snoozed in the shade, is not listed, and a cancel after a notify applies in order. Those a process
+         * before this one posted with content too, from [ContentPosts] (#2635). Then the snooze
          * notices likewise ([SnoozeNotifier.withdrawShownContent]) and each account's summary with no child
          * left, counting the ones just cancelled as gone though still listed. Never throws.
          */
@@ -187,6 +221,21 @@ class MailNotifier
             for ((id, here) in tracked) {
                 if (!here.hidden && (id in cancelled || cancel(id))) cancelled += id
             }
+            // Those posted with content by a process before this one, snoozed in the shade since (#2635).
+            // One the system lists as posted hidden since is left: its list entry is stale.
+            val listedHidden =
+                children
+                    .filter {
+                        it.notification.extras?.getBoolean(
+                            EXTRA_CONTENT_HIDDEN,
+                            false,
+                        ) == true
+                    }.map { it.id }
+            val kept = ContentPosts.entries(context, ContentPosts.Kind.MAIL) - listedHidden.toSet()
+            for (id in kept.keys) {
+                if (id in cancelled || cancel(id)) cancelled += id
+            }
+            ContentPosts.removeIfUnchanged(context, ContentPosts.Kind.MAIL, kept.filterKeys { it in cancelled })
             // A hidden post not listed after [LISTING_LAG_MS] was swiped away or tapped: forget it.
             val now = SystemClock.elapsedRealtime()
             val listedIds = children.map { it.id }.toSet()
@@ -501,15 +550,19 @@ class MailNotifier
                     } catch (_: RuntimeException) {
                         return
                     }
+                val withdrawn = mutableListOf<Int>()
                 for (sbn in active) {
                     val account = accountOfChannel(sbn.notification.channelId) ?: continue
                     if (account in liveAccountIds) continue
                     try {
                         system.cancel(sbn.tag, sbn.id)
+                        val summary = (sbn.notification.flags and android.app.Notification.FLAG_GROUP_SUMMARY) != 0
+                        if (!summary) withdrawn += sbn.id
                     } catch (_: RuntimeException) {
                         // The system refused: the next start tries again, and nothing to log.
                     }
                 }
+                ContentPosts.remove(context, ContentPosts.Kind.MAIL, withdrawn)
             }
 
             /**
