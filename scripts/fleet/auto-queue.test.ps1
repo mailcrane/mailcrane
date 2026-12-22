@@ -390,7 +390,7 @@ try {
         (New-Node 93 -Files @('h/a.rs'))                                                     # queued
     )
     @{ data = @{ repository = @{ pullRequests = @{ nodes = $ov } } } } | ConvertTo-Json -Depth 10 | Set-Content -Encoding utf8 (Join-Path $dir 'list.json')
-    foreach ($n in 80, 81, 86..93) { Write-Pr $n }
+    foreach ($n in (@(80, 81) + @(86..93))) { Write-Pr $n }
     Write-Pr 86 -Ci 'FAILURE'
     foreach ($n in 80, 81, 86, 87, 88, 91, 93) { Write-Status (Head $n) -At $recent }
     Write-Status (Head 91)                       # cleared long before its ejection
@@ -423,6 +423,26 @@ try {
     $out = (& powershell -NoProfile -ExecutionPolicy Bypass -File $script) -join "`n"
     $lines = if (Test-Path $changes) { @(Get-Content $changes) } else { @() }
     Check (@($lines -match '^pr merge 87 ').Count -eq 1 -and $out -notmatch 'waits') "with #86 gone, #87 is queued on that run:`n$out"
+
+    # Review of #2703, finding 1: an older PR armed for auto-merge but not in the queue yet (#120, checks running) holds a newer
+    # cleared one on the same file (#121). Finding 2: an older PR that depends on the newer one (#122 on #123) holds nobody.
+    $depBody = "Closes #50`n$SR`nDepends on #123"
+    $ar = @(
+        (New-Node 120 -Auto $armed -Commit $before -Files @('k/a.rs')),                      # armed, not queued
+        (New-Node 121 -Files @('k/a.rs')),                                                   # waits for #120
+        (New-Node 122 -Body $depBody -Files @('m/b.rs')),                                    # older, but depends on #123
+        (New-Node 123 -Files @('m/b.rs'))                                                    # not held by #122: queued
+    )
+    @{ data = @{ repository = @{ pullRequests = @{ nodes = $ar } } } } | ConvertTo-Json -Depth 10 | Set-Content -Encoding utf8 (Join-Path $dir 'list.json')
+    '{"state":"open","pull_request":{"merged_at":null}}' | Set-Content (Join-Path $dir 'issue-mailcrane_mailcrane-123.json')
+    foreach ($n in 120, 121, 123) { Write-Pr $n; Write-Status (Head $n) -At $recent }
+    Write-Pr 122 -Body $depBody; Write-Status (Head 122) -At $recent
+    Remove-Item -LiteralPath $changes -ErrorAction SilentlyContinue
+    $out = (& powershell -NoProfile -ExecutionPolicy Bypass -File $script) -join "`n"
+    $lines = if (Test-Path $changes) { @(Get-Content $changes) } else { @() }
+    $merged = @($lines | Where-Object { $_ -match '^pr merge (\d+)' -and $_ -notmatch '--disable-auto' } | ForEach-Object { ($_ -split ' ')[2] })
+    Check ($out -match '#121 waits for #120' -and $merged -notcontains '121') "an armed, unqueued older PR holds the newer one on its file (got '$($merged -join ',')'):`n$out"
+    Check ($merged -contains '123' -and $out -notmatch '#123 waits') "an older PR that depends on the newer one does not hold it (got '$($merged -join ',')'):`n$out"
 
     # #2435: past GraphQL's 100 files, the full list is read from the REST API and decides, so a long PR with no android/
     # file needs no QA pass (#2423 was disarmed at 116 files), and one with an android/ file anywhere in it still does.

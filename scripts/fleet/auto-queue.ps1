@@ -259,13 +259,15 @@ $windowState = Get-ReleaseWindow $Repo
 $releaseWindow = if ($null -eq $windowState -or $windowState) { '1' } else { '0' }
 
 $errors = 0
-# The files held by PRs in the merge queue, or queued by this run (#2361): {Pr; Base; Paths}. A PR already in the
+# The files held by PRs in the merge queue (or armed, #2686), or queued by this run (#2361): {Pr; Base; Paths}. A PR already in the
 # queue counts unless the queue is on its way to ejecting it (UNMERGEABLE). Slashes are normalised, nothing else:
 # git compares paths case-sensitively.
 function Get-PrPaths($Pr) { @($Pr.files.nodes | ForEach-Object { "$($_.path)" -replace '\\', '/' } | Where-Object { $_ }) }
 $queuedFiles = New-Object System.Collections.Generic.List[object]
 foreach ($q in $prs) {
-    if ($q.mergeQueueEntry -and "$($q.mergeQueueEntry.state)" -ne 'UNMERGEABLE') {
+    # A PR armed for auto-merge but not yet in the queue (its checks still run) holds its files as well (#2686): it
+    # enters the queue as soon as they pass, and a newer PR queued meanwhile would land ahead of it.
+    if (($q.mergeQueueEntry -and "$($q.mergeQueueEntry.state)" -ne 'UNMERGEABLE') -or (-not $q.mergeQueueEntry -and $q.autoMergeRequest)) {
         $queuedFiles.Add([pscustomobject]@{ Pr = [int]$q.number; Base = "$($q.baseRefName)"; Paths = @(Get-PrPaths $q) })
     }
 }
@@ -306,7 +308,12 @@ foreach ($c in $prs) {
         $res = Resolve-PrFiles $Repo $cn $cp ([int]$c.files.totalCount)
         $cp = if ($res.Full) { @($res.Files) } else { $null }
     }
-    $candidates.Add([pscustomobject]@{ Number = $cn; Base = "$($c.baseRefName)"; Paths = $cp; ClearedAt = ([datetime]$at).ToUniversalTime() })
+    # The open PRs its body says it depends on: merge.ps1 refuses it until they merge, so it holds none of them (#2686).
+    $deps = @()
+    if ("$($c.body)" -match '(?i)depends\s+on') {
+        $deps = @((Get-OpenDependencies $Repo "$($c.body)") | ForEach-Object { "$_" } | Where-Object { $_ -match '^#(\d+)$' } | ForEach-Object { [int]($_.Substring(1)) })
+    }
+    $candidates.Add([pscustomobject]@{ Number = $cn; Base = "$($c.baseRefName)"; Paths = $cp; ClearedAt = ([datetime]$at).ToUniversalTime(); DependsOn = $deps })
 }
 $overlaps = @(Get-SourceOverlaps $candidates.ToArray())
 # One row per PR not queued, for the job summary: the coach counts refusals per PR from it (#871).

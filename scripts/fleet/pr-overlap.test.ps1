@@ -36,6 +36,12 @@ Check ((Rows @((Rec 10 @('a.rs') -At $now.AddHours(-23)), (Rec 11 @('a.rs')))) -
 Check ((Rows @((Rec 10 @('a.rs') -At $null), (Rec 11 @('a.rs')))) -eq '11>10:a.rs') 'an unknown clearance time still holds'
 Check ($OverlapHoldHours -eq 24) 'the cap is the named constant, 24'
 Check ((Rows @((Rec 10 @('a.rs') -At $now.AddHours(-30)), (Rec 11 @('a.rs')), (Rec 12 @('a.rs')))) -eq '12>11:a.rs') 'a capped PR is skipped, the next older one holds'
+# An older PR that depends on the newer one holds nobody (review of #2703).
+$dep = Rec 10 @('a.rs'); $dep | Add-Member DependsOn @(11)
+Check ((Rows @($dep, (Rec 11 @('a.rs')))) -eq '') 'an older PR that depends on the newer one does not hold it'
+Check ((Rows @($dep, (Rec 11 @('a.rs')), (Rec 12 @('a.rs')))) -eq '12>10:a.rs') 'it still holds a newer PR it does not depend on'
+$dep2 = Rec 10 @('a.rs'); $dep2 | Add-Member DependsOn @(9)
+Check ((Rows @($dep2, (Rec 11 @('a.rs')))) -eq '11>10:a.rs') 'a dependency on some other PR changes nothing'
 # Odd inputs.
 Check ((Rows @((Rec 10 $null), (Rec 11 @('a.rs')))) -eq '') 'a list that could not be read makes no claim'
 Check ((Rows @((Rec 10 @()), (Rec 11 @('a.rs')))) -eq '') 'an empty file list overlaps nothing'

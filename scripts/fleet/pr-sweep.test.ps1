@@ -2370,6 +2370,10 @@ try {
         $ovOut = (& (Get-Process -Id $PID).Path -NoProfile -ExecutionPolicy Bypass -File (Join-Path $PSScriptRoot 'pr-sweep.ps1') -Json $ovFile -NoBoard -NoBus -NoDisk -Now '2026-11-28T19:30:00Z') -join "`n"
         $has = $ovOut -match 'OVERLAP \(two cleared PRs change the same source file; the newer waits, #2686\):' -and $ovOut -match '#3092\s+#3091, #3092'
         Check ($has -eq $case.Want -and ($case.Want -or $ovOut -notmatch 'OVERLAP')) "the OVERLAP table is printed only for a pair on one file ($($case.Files); got $has):`n$ovOut"
+        # Review of #2703: the held newer PR is waiting, not ready: no READY-TO-QUEUE or UNQUEUED for it, a wait on the older one.
+        $row92 = @($ovOut -split "`n" | Where-Object { $_ -match '^\s*3092\s' }) -join ' '
+        $held = $row92 -match 'overlap \(#3091\)' -and $row92 -notmatch 'READY-TO-QUEUE|UNQUEUED'
+        Check ($held -eq $case.Want -and ($case.Want -or $row92 -match 'READY-TO-QUEUE')) "the newer PR of an OVERLAP row is not flagged READY-TO-QUEUE/UNQUEUED ($($case.Files)): $row92"
     }
 } finally { Remove-Item -LiteralPath $ovFile -Force -ErrorAction SilentlyContinue }
 if ($failed -gt 0) { exit 1 }

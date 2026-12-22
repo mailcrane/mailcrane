@@ -1416,6 +1416,19 @@ $headRunsOf = if ($Json) { { param($sha) @() } } else { { param($sha) if (-not $
 $runPathCache = @{}
 $ciWorkflowOf = if ($Json) { $null } else { { param($runs) Select-CiWorkflowRuns $Repo $runs $runPathCache }.GetNewClosure() }
 $rows = Get-SweepRows $data $Now.ToUniversalTime() $clearedOf $qaOf $findingsOf $qaFindingsOf $headRunsOf $ciWorkflowOf
+# The newer PR of an OVERLAP row is waiting, not ready (#2686): auto-queue holds it for the older one, and queueing it by
+# hand would put it ahead. Its wait is 'overlap', with no READY-TO-QUEUE or UNQUEUED flag (so no exit code 1 and no
+# "run merge.ps1" for the lead); QUEUE BLOCKED and STAGE-WAIT only look at owner, CI and lead waits.
+$overlaps = @(Get-OverlapRows $data $rows $Now)
+foreach ($o in $overlaps) {
+    $newer = [int](("$($o.Number)") -replace '\D', '')
+    $older = "$($o.PRs)".Split(',')[0].Trim()
+    foreach ($r in @($rows | Where-Object { [int]$_.PR -eq $newer })) {
+        if ("$($r.Waiting)" -ne 'lead') { continue }
+        $r.Waiting = "overlap ($older)"
+        $r.Flags = (@("$($r.Flags)" -split '; ' | Where-Object { $_ -and $_ -ne 'READY-TO-QUEUE' -and $_ -notmatch '^UNQUEUED' }) -join '; ')
+    }
+}
 $flagged = @($rows | Where-Object { $_.Flags })
 $stateOf = if ($Json) {
     { param($n) $v = $data.issueStates."$n"; if ($v) { "$v" } else { $null } }
@@ -1503,7 +1516,6 @@ $atWork = $signals.Busy
 $gaps = if ($NoBoard) { @() } else { Get-BoardGaps $data }
 $decisions = Get-DecisionRows $data $Now.ToUniversalTime()
 $clashes = Get-MigrationClashes $data
-$overlaps = @(Get-OverlapRows $data $rows $Now)
 $stale = @($decisions | Where-Object { $_.Flag })
 
 # The #2012 rows. A fixture (-Json) supplies its own inputs in `alertInputs` (nightlyRuns, nightlyFailedJobs,

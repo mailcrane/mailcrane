@@ -20,6 +20,8 @@ PR on the same base that shares a source file with it, so three PRs on one file 
   newer one. The same number twice counts once (the first).
 - An older PR cleared more than $OverlapHoldHours hours before `-Now` holds nobody: a PR stuck for days must not block the
   line for ever. A record with no ClearedAt (time unknown) still holds.
+- A record may carry DependsOn (PR numbers its body says it depends on). An older PR that depends on the newer one holds
+  nobody: merge.ps1 refuses it until the newer merges, so holding the newer for it would deadlock both until the cap.
 - A renamed file's old path isn't in the list, so a rename against an edit isn't seen (the same limit as #2361).
 #>
 # How long a cleared, still unqueued PR holds the newer ones that change one of its files (#2686).
@@ -40,13 +42,14 @@ function Get-SourceOverlaps($Prs, [datetime] $Now = [datetime]::UtcNow) {
         }
         $at = $null
         if ($null -ne $p.PSObject.Properties['ClearedAt'] -and $p.ClearedAt -is [datetime]) { $at = $p.ClearedAt.ToUniversalTime() }
-        $recs.Add([pscustomobject]@{ Number = [int]$p.Number; Base = "$($p.Base)"; Set = $set; At = $at })
+        $recs.Add([pscustomobject]@{ Number = [int]$p.Number; Base = "$($p.Base)"; Set = $set; At = $at; Dep = @(if ($null -ne $p.PSObject.Properties['DependsOn']) { @($p.DependsOn) | ForEach-Object { [int]$_ } }) })
     }
     $rows = @()
     foreach ($newer in ($recs | Sort-Object Number)) {
         foreach ($older in ($recs | Sort-Object Number)) {
             if ($older.Number -ge $newer.Number) { break }
             if ($older.Base -cne $newer.Base) { continue }
+            if ($older.Dep -contains $newer.Number) { continue }
             if ($older.At -and ($Now.ToUniversalTime() - $older.At).TotalHours -gt $OverlapHoldHours) { continue }
             $hit = @($newer.Set | Where-Object { $older.Set.Contains($_) } | Sort-Object { $_ } -CaseSensitive) | Select-Object -First 1
             if ($hit) {
