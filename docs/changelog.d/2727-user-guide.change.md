@@ -1,0 +1,1 @@
+The website has a user guide for the Android app, written task by task: first day, reading and finding mail, writing, tidying, notifications, privacy and safety, encrypted mail, calendar invitations, and settings and help.

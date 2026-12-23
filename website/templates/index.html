@@ -20,6 +20,7 @@
       <div class="hero-actions">
         <a class="button button-primary" href="{{ alpha_url }}">Join the alpha</a>
         <a class="text-link" href="{{ features_url }}">See what works {{<icon name="arrow" />}}</a>
+        <a class="text-link" href="{{ get_url(path='@/docs/guide/_index.md') }}">Read the user guide {{<icon name="arrow" />}}</a>
       </div>
       {% if not dl.fdroid_url and not dl.play_url and not dl.github_url %}
       <p class="hero-note">Mailcrane isn’t in app stores yet. Testers can try the nightly test build: <a href="{{ alpha_url }}">here’s how</a>.</p>

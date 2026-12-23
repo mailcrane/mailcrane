@@ -69,12 +69,14 @@
       {% set roadmap_url = get_url(path='@/roadmap.md') %}
       {% set download_url = get_url(path='@/download.md') %}
       {% set docs_url = get_url(path='@/docs/_index.md') %}
+      {% set guide_url = get_url(path='@/docs/guide/_index.md') %}
       {% set here = current_path | default(value="") %}
       <nav class="main-nav" aria-label="Main navigation">
         <a href="{{ features_url }}"{% if here == "/features/" %} aria-current="page"{% endif %}>Features</a>
         <a href="{{ get_url(path='@/alpha.md') }}"{% if here == "/alpha/" %} aria-current="page"{% endif %}>Alpha</a>
         <a href="{{ roadmap_url }}"{% if here == "/roadmap/" %} aria-current="page"{% endif %}>What’s coming</a>
-        <a href="{{ docs_url }}"{% if here is starting_with(pat="/docs/") %} aria-current="page"{% endif %}>Docs</a>
+        <a href="{{ guide_url }}"{% if here is starting_with(pat="/docs/guide/") %} aria-current="page"{% endif %}>User guide</a>
+        <a href="{{ docs_url }}"{% if here is starting_with(pat="/docs/") and here is not starting_with(pat="/docs/guide/") %} aria-current="page"{% endif %}>Docs</a>
         <a href="{{ get_url(path='@/contribute.md') }}"{% if here == "/contribute/" %} aria-current="page"{% endif %}>Contribute</a>
       </nav>
       <details class="mobile-nav">
@@ -84,7 +86,8 @@
           <a href="{{ get_url(path='@/alpha.md') }}"{% if here == "/alpha/" %} aria-current="page"{% endif %}>Alpha</a>
           <a href="{{ roadmap_url }}"{% if here == "/roadmap/" %} aria-current="page"{% endif %}>What’s coming</a>
           <a href="{{ download_url }}"{% if here == "/download/" %} aria-current="page"{% endif %}>Download</a>
-          <a href="{{ docs_url }}"{% if here is starting_with(pat="/docs/") %} aria-current="page"{% endif %}>Docs</a>
+          <a href="{{ guide_url }}"{% if here is starting_with(pat="/docs/guide/") %} aria-current="page"{% endif %}>User guide</a>
+          <a href="{{ docs_url }}"{% if here is starting_with(pat="/docs/") and here is not starting_with(pat="/docs/guide/") %} aria-current="page"{% endif %}>Docs</a>
           <a href="{{ get_url(path='@/contribute.md') }}"{% if here == "/contribute/" %} aria-current="page"{% endif %}>Contribute</a>
         </nav>
       </details>
@@ -112,6 +115,7 @@
         <a href="{{ features_url }}">Features</a>
         <a href="{{ get_url(path='@/alpha.md') }}">Alpha</a>
         <a href="{{ roadmap_url }}">What’s coming</a>
+        <a href="{{ guide_url }}">User guide</a>
         <a href="{{ docs_url }}">Docs</a>
         <a href="{{ get_url(path='@/privacy.md') }}">Privacy</a>
         <a href="{{ get_url(path='@/contribute.md') }}">Contribute</a>
