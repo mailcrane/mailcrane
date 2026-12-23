@@ -173,6 +173,10 @@ after the report (#1525), or one line "disk watch skipped (<reason>)" says why n
 .PARAMETER DiskStateFile
 For the tests: disk-watch.ps1's -StateFile, so a test never reads or writes the real state in .worktrees.
 
+.PARAMETER GapStateFile
+For the tests: where the GAP row (#2640) keeps the time of the last live sweep, instead of
+%LOCALAPPDATA%\mailcrane\pr-sweep-last-run.json. A fixture feeds a previous time as alertInputs.lastSweep.
+
 .PARAMETER DiskFreeGB
 For the tests: the free space disk-watch.ps1 assumes, in GB. Giving it runs the disk check with -Json too.
 
@@ -237,6 +241,8 @@ param(
     [double] $DiskFreeGB = -1,
     # For the tests: disk-watch.ps1's state file (-StateFile), so a test never touches the real one in .worktrees.
     [string] $DiskStateFile = '',
+    # For the tests: the file the GAP check (#2640) keeps the last live sweep's time in, instead of the real one.
+    [string] $GapStateFile = '',
     # Skip the memory check (#1971). It's skipped anyway with -Json, -Out json and in CI.
     [switch] $NoMemory,
     [double] $MemoryFreeMB = -1,
@@ -1526,7 +1532,7 @@ $alertNow = $Now.ToUniversalTime()
 $alertIn = if ($Json) { $data.alertInputs } else { $null }
 if ($alertIn -or (-not $NoAlerts -and -not $Report -and -not $Json -and -not $env:PR_SWEEP_GH -and $Out -eq 'table' -and -not $env:GITHUB_ACTIONS)) {
     $nightlyRuns = $null; $nightlyJobs = $null; $openIssues = $null; $tunnel = $null; $flakyTruncated = $false
-    $mainRuns = $null; $mainJobs = $null; $blockedTasks = @(); $blockedLogs = @{}
+    $mainRuns = $null; $mainJobs = $null; $blockedTasks = @(); $blockedLogs = @{}; $lastSweep = $null
     if ($alertIn) {
         $mainRuns = @()   # a fixture without mainPushRuns has no failed push run to show
         if ($alertIn.PSObject.Properties['nightlyRuns']) { $nightlyRuns = @($alertIn.nightlyRuns) }
@@ -1540,8 +1546,16 @@ if ($alertIn -or (-not $NoAlerts -and -not $Report -and -not $Json -and -not $en
                 $blockedLogs["$($l.seat)"] = [pscustomobject]@{ Found = [bool]$l.found; Modified = $(if ($l.modified) { [datetime]$l.modified } else { $null }); Pending = "$($l.pendingTool)"; Unreadable = [bool]$l.unreadable }
             }
         }
+        if ($alertIn.PSObject.Properties['lastSweep'] -and $alertIn.lastSweep) { $lastSweep = ([datetime]$alertIn.lastSweep).ToUniversalTime() }
         if ($alertIn.tunnel) { $tunnel = @{ Down = [bool]$alertIn.tunnel.down; Since = $(if ($alertIn.tunnel.since) { [datetime]$alertIn.tunnel.since } else { $null }) } }
     } else {
+        # GAP (#2640): when the last live sweep ran. A hand-run -Now dry run neither reads nor writes it.
+        try {
+            if (-not $PSBoundParameters.ContainsKey('Now')) {
+                $gapFile = if ($GapStateFile) { $GapStateFile } else { Join-Path $env:LOCALAPPDATA 'mailcrane\pr-sweep-last-run.json' }
+                $lastSweep = Update-SweepGapState $gapFile $alertNow
+            }
+        } catch { Write-Warning "pr-sweep: sweep gap check failed: $($_.Exception.Message)"; $lastSweep = $null }
         # Each read has its own try: one failing never wipes another's result. gh reads go through Invoke-Gh
         # (stdout and exit code only); emu.ps1 runs under 'Continue', since a stderr line is an error in 5.1.
         try {
@@ -1606,6 +1620,7 @@ if ($alertIn -or (-not $NoAlerts -and -not $Report -and -not $Json -and -not $en
         } catch { $ErrorActionPreference = 'Stop'; Write-Warning "pr-sweep: tunnel check failed: $($_.Exception.Message)"; $tunnel = $null }
     }
     $alerts += @(Get-NightlyRows $nightlyRuns $nightlyJobs)
+    $alerts += @(Get-GapRows $lastSweep $alertNow)
     $alerts += @(Get-FlakyRows $openIssues $alertNow $NotNow $flakyTruncated)
     $alerts += @(Get-TunnelRows $rows $tunnel $alertNow)
     $alerts += @(Get-SeatBlockedRows $blockedTasks $blockedLogs $alertNow)
