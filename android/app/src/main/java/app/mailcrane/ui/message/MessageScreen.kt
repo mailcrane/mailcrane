@@ -1970,9 +1970,20 @@ private fun UnlockPrompt(viewModel: MessageViewModel) {
             viewModel.unlockDone(seq, ok)
         }
         when {
-            // Shown before a rotation: the prompt is still up, and its answer comes here (#2764 review).
-            !viewModel.firstShow(seq) -> activity?.let { DeviceAuth.listen(it, answer) }
+            // Shown before a rotation: the prompt is still up, and its answer comes here (#2764 review). One gone
+            // without an answer reaching us counts as a cancel, so no request or app-lock pause is left behind.
+            !viewModel.firstShow(seq) ->
+                if (activity != null &&
+                    DeviceAuth.showing(activity)
+                ) {
+                    DeviceAuth.listen(activity, answer)
+                } else {
+                    answer(false)
+                }
             activity == null || !DeviceAuth.available(context) -> viewModel.unlockUnavailable(seq)
+            // Another message's prompt is up (a conversation's other card, #2777 review): a second one would take
+            // its answer, so this one isn't shown and says to unlock, as a cancel does.
+            DeviceAuth.showing(activity) -> viewModel.unlockDone(seq, ok = false)
             else -> {
                 viewModel.appLock.beginAuthentication()
                 DeviceAuth.prompt(activity, title, answer)

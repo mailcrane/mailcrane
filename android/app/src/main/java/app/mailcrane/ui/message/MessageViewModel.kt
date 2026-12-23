@@ -1585,10 +1585,14 @@ class MessageViewModel
             viewModelScope.launch(NonCancellable) { target.remove() }
         }
 
-        /** Drops the prompt waiting to show or be answered (the screen left for good): a Save as's document goes. */
+        /**
+         * Drops the prompt waiting to show or be answered (the screen left for good): a Save as's document goes, and a
+         * prompt shown with no answer to come no longer keeps the app lock from locking (#2777 review).
+         */
         private fun dropUnlock() {
-            val unlock = _unlock.getAndUpdate { null }
-            (unlock?.purpose as? UnlockPurpose.Save)?.let { removeLater(it.target) }
+            val unlock = _unlock.getAndUpdate { null } ?: return
+            (unlock.purpose as? UnlockPurpose.Save)?.let { removeLater(it.target) }
+            if (unlockShown.get() == unlock.seq) appLock.endAuthentication(false)
         }
 
         /**

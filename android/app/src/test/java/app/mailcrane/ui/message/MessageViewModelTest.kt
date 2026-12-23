@@ -3616,6 +3616,21 @@ class MessageViewModelTest {
         }
 
     @Test
+    fun leavingWhileAShownPromptWaitsDropsItsRequest() =
+        withCache { cache ->
+            // #2777 review: a prompt shown and then left with no answer to come leaves no request behind.
+            val (core, saves) = lockedCore()
+            val vm = messageViewModel(core = core)
+            vm.openAttachment(attachment(partId = "pgp/2"), cache)
+            val request = requireNotNull(vm.unlock.value)
+            assertTrue(vm.firstShow(request.seq))
+            vm.onHidden(leftForGood = true)
+            assertNull(vm.unlock.value)
+            vm.unlockDone(request.seq, ok = true)
+            assertEquals(1, saves.get())
+        }
+
+    @Test
     fun aRotationKeepsThePromptAndItsRetry() =
         withCache { cache ->
             val (core, saves) = lockedCore(times = 1)

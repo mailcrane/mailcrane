@@ -28,6 +28,17 @@ object DeviceAuth {
     fun available(context: Context): Boolean =
         BiometricManager.from(context).canAuthenticate(authenticators) == BiometricManager.BIOMETRIC_SUCCESS
 
+    /** The tag androidx.biometric adds its prompt's fragment under (1.1.0's `BiometricPrompt.BIOMETRIC_FRAGMENT_TAG`). */
+    private const val PROMPT_TAG = "androidx.biometric.BiometricFragment"
+
+    /**
+     * Whether a prompt is up in [activity] (#2777 review). The library keeps one answer callback per activity, so a
+     * second prompt would take the first one's answer: a screen asks this before it shows its own. The library adds
+     * the fragment before [prompt] returns, and removes it once the prompt closes.
+     */
+    fun showing(activity: FragmentActivity): Boolean =
+        activity.supportFragmentManager.findFragmentByTag(PROMPT_TAG)?.let { it.isAdded && !it.isRemoving } == true
+
     /**
      * Shows the prompt. [onResult] gets true after a successful unlock, false if it was cancelled or
      * failed for good (a single wrong fingerprint just lets the user try again).

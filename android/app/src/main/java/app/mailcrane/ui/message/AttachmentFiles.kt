@@ -5,6 +5,7 @@ import android.content.Context
 import android.content.Intent
 import android.net.Uri
 import android.provider.DocumentsContract
+import android.provider.OpenableColumns
 import androidx.core.content.FileProvider
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
@@ -109,7 +110,8 @@ fun openAttachment(
 
 /**
  * Deletes the document [target] Save as's picker made, off the main thread (#2764): nothing was written to it, so it
- * mustn't sit there looking like the attachment. Best effort: a provider that can't delete it leaves it.
+ * mustn't sit there looking like the attachment. Best effort: a provider that can't delete it leaves it. The caller
+ * checks it's empty first ([DocumentTarget]): a file the user chose to replace isn't the picker's to delete.
  */
 suspend fun removeDocument(
     context: Context,
@@ -124,14 +126,43 @@ suspend fun removeDocument(
     }
 }
 
-/** Save as's picked document [uri] (#2764), reached through the app's [context]. */
-class DocumentTarget(
-    private val context: Context,
-    private val uri: Uri,
-) : SaveTarget {
-    override suspend fun copy(file: File): Boolean = copyToDocument(context, file, uri)
+/** The size of the document [target], off the main thread; null when its provider doesn't say. */
+suspend fun documentSize(
+    context: Context,
+    target: Uri,
+): Long? =
+    withContext(Dispatchers.IO) {
+        try {
+            context.contentResolver.query(target, arrayOf(OpenableColumns.SIZE), null, null, null)?.use { cursor ->
+                val column = cursor.getColumnIndex(OpenableColumns.SIZE)
+                if (column >= 0 && cursor.moveToFirst() && !cursor.isNull(column)) cursor.getLong(column) else null
+            }
+        } catch (_: Exception) {
+            null
+        }
+    }
 
-    override suspend fun remove() = removeDocument(context, uri)
+/**
+ * Save as's picked document (#2764). [remove] deletes it only while it's empty (#2777 review): the picker hands back
+ * an existing file the user chose to replace, and a save that wrote nothing must leave that file as it was.
+ */
+class DocumentTarget internal constructor(
+    private val copier: suspend (File) -> Boolean,
+    private val size: suspend () -> Long?,
+    private val delete: suspend () -> Unit,
+) : SaveTarget {
+    /** The document [uri], reached through the app's [context]. */
+    constructor(context: Context, uri: Uri) : this(
+        { copyToDocument(context, it, uri) },
+        { documentSize(context, uri) },
+        { removeDocument(context, uri) },
+    )
+
+    override suspend fun copy(file: File): Boolean = copier(file)
+
+    override suspend fun remove() {
+        if (size() == 0L) delete()
+    }
 }
 
 /** Copies [file] to a document the user picked. */
