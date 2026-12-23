@@ -791,3 +791,208 @@ fn a_name_that_shows_nothing_falls_back_to_the_address() {
     assert_eq!(name_line(&many_marks), "");
     assert_eq!(name_line("e\u{301}"), "e\u{301}");
 }
+
+/// The claims #2717 and #2718 name: an address, a bare domain, and an
+/// address reversed by a bidi override (shown as "ceo@example.com").
+const CLAIMS: [&str; 3] = [LOOK_ALIKE, "YourBank.Example.", "\u{202E}moc.elpmaxe@oec"];
+
+/// A message from `"name" <addr>`, header stored and, with `body`, the body
+/// too, its own From the same; returns its id.
+fn from_message(
+    store: &Store,
+    folder: FolderId,
+    uid: u32,
+    name: &str,
+    addr: &str,
+    body: bool,
+) -> i64 {
+    let id = store
+        .upsert_message_header(&header(folder, uid, name, addr))
+        .expect("insert");
+    if body {
+        let raw = format!(
+            "From: \"{name}\" <{addr}>\r\nTo: Alice <alice@example.org>\r\n\
+             Subject: Hi\r\n\r\nHi\r\n"
+        );
+        assert!(store.store_body(id, raw.as_bytes(), 1).expect("body"));
+    }
+    id.0
+}
+
+/// The quote line the app builds (`quoteHeader`, the date-less form): the
+/// quote name, else the address the reader shows, else "Unknown sender".
+fn quote_line(m: &crate::messages::MessageDetail) -> String {
+    let sender = [m.quote_name.as_str(), m.from.email.as_str()]
+        .into_iter()
+        .find(|s| !s.trim().is_empty())
+        .unwrap_or("Unknown sender");
+    format!("{sender} wrote:")
+}
+
+/// #2717: a reply's quote line takes the name the rows show, so a look-alike
+/// the reader keeps for its banner is not quoted: the line names the real
+/// address. A harmless name still leads. The reader's own From is unchanged.
+#[test]
+fn the_quote_name_is_the_rows_name() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let path = dir.path().join("m.db").to_string_lossy().into_owned();
+    let store = Store::open(&path).expect("store");
+    let folder = inbox(&store, account(&store));
+    let mut uid = 0;
+    let mut cases = Vec::new();
+    for body in [true, false] {
+        for claim in CLAIMS {
+            uid += 1;
+            cases.push((
+                from_message(&store, folder, uid, claim, REAL, body),
+                claim,
+                "",
+            ));
+        }
+        uid += 1;
+        cases.push((
+            from_message(&store, folder, uid, "Ana", "ana@example.org", body),
+            "Ana",
+            "Ana",
+        ));
+        // A claim with no address to back it (#2665).
+        uid += 1;
+        cases.push((
+            from_message(&store, folder, uid, LOOK_ALIKE, "", body),
+            LOOK_ALIKE,
+            "",
+        ));
+    }
+    drop(store);
+    let first = cases.first().map(|c| c.0).expect("a case");
+    let rows = list_messages(path.clone(), folder.0, 0, 50).expect("list");
+    for (id, claim, want) in cases {
+        let m = crate::messages::get_message(path.clone(), id, false).expect("message");
+        assert_eq!(m.quote_name, want, "{claim:?}");
+        // The oracle: the list row's name for the same message.
+        let row = rows.iter().find(|r| r.id == id).expect("row");
+        assert_eq!(m.quote_name, row.from_name, "{claim:?}");
+        let line = quote_line(&m);
+        assert!(!line.to_lowercase().contains("yourbank"), "{line}");
+        assert!(!line.contains("elpmaxe"), "{line}");
+        if want.is_empty() {
+            let addr = if m.from.email.is_empty() {
+                "Unknown sender"
+            } else {
+                REAL
+            };
+            assert_eq!(line, format!("{addr} wrote:"), "{claim:?}");
+        } else {
+            assert_eq!(line, "Ana wrote:");
+        }
+    }
+    // The reader keeps the look-alike beside its banner, as before (#2674).
+    let m = crate::messages::get_message(path, first, false).expect("message");
+    assert!(m.sender_check.is_some());
+    assert_eq!(m.from.name, LOOK_ALIKE);
+    assert_eq!(m.quote_name, "");
+}
+
+/// #2717: a reply and a reply-all to a look-alike sender carry the warning-
+/// free line into the draft, which keeps it through save and get (it is the
+/// draft's text; nothing re-derives it). The forward block is left as is
+/// (decision in #2717): it shows the real address beside the name.
+#[test]
+fn a_reply_keeps_the_warning_free_quote_line() {
+    use crate::compose::{prepare_reply, ReplyKind};
+    use crate::drafts::{get_draft, save_draft};
+    let dir = tempfile::tempdir().expect("tempdir");
+    let path = dir.path().join("m.db").to_string_lossy().into_owned();
+    let store = Store::open(&path).expect("store");
+    let folder = inbox(&store, account(&store));
+    let id = from_message(&store, folder, 1, LOOK_ALIKE, REAL, true);
+    drop(store);
+    let m = crate::messages::get_message(path.clone(), id, false).expect("message");
+    let line = quote_line(&m);
+    assert_eq!(line, format!("{REAL} wrote:"));
+    for kind in [ReplyKind::Reply, ReplyKind::ReplyAll] {
+        let draft = prepare_reply(path.clone(), id, kind, line.clone()).expect("reply");
+        assert!(draft.body_text.contains(&line), "{kind:?}");
+        assert!(!draft.body_text.contains("yourbank"), "{kind:?}");
+        let saved = save_draft(path.clone(), None, draft).expect("save");
+        let back = get_draft(path.clone(), saved).expect("get");
+        assert!(back.body_text.contains(&line), "{kind:?}");
+        assert!(!back.body_text.contains("yourbank"), "{kind:?}");
+    }
+    let forward =
+        prepare_reply(path, id, ReplyKind::Forward, "Forwarded message".into()).expect("forward");
+    assert!(
+        forward
+            .body_text
+            .contains(&format!("From: \"{LOOK_ALIKE}\" <{REAL}>")),
+        "{}",
+        forward.body_text
+    );
+}
+
+/// #2718: a To or Cc name that claims another organisation is dropped in the
+/// reader, as the rows drop a sender's: no banner checks a recipient. The
+/// address shows instead; a harmless name and a name equal to its own
+/// address stay; a claim with no address leaves no empty entry.
+#[test]
+fn the_readers_recipients_drop_a_look_alike_name() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let path = dir.path().join("m.db").to_string_lossy().into_owned();
+    let store = Store::open(&path).expect("store");
+    let folder = inbox(&store, account(&store));
+    let id = store
+        .upsert_message_header(&header(folder, 1, "Ana", "ana@example.org"))
+        .expect("insert");
+    let raw = format!(
+        "From: Ana <ana@example.org>\r\n\
+         To: \"{}\" <x@attacker.example>, Bob Jones <bob@example.org>, \"{}\" <y@attacker.example>\r\n\
+         Cc: \"{}\" <z@attacker.example>, \"bob@example.org\" <bob@example.org>, \"ceo@example.com\" <>\r\n\
+         Subject: Hi\r\n\r\nHi\r\n",
+        CLAIMS[0], CLAIMS[1], CLAIMS[2]
+    );
+    assert!(store.store_body(id, raw.as_bytes(), 1).expect("body"));
+    drop(store);
+    let m = crate::messages::get_message(path.clone(), id.0, false).expect("message");
+    let pairs = |list: &[crate::messages::MessageAddress]| -> Vec<(String, String)> {
+        list.iter()
+            .map(|a| (a.name.clone(), a.email.clone()))
+            .collect()
+    };
+    let own = |n: &str, e: &str| (n.to_owned(), e.to_owned());
+    assert_eq!(
+        pairs(&m.to),
+        [
+            own("", "x@attacker.example"),
+            own("Bob Jones", "bob@example.org"),
+            own("", "y@attacker.example"),
+        ]
+    );
+    assert_eq!(
+        pairs(&m.cc),
+        [
+            own("", "z@attacker.example"),
+            own("bob@example.org", "bob@example.org"),
+        ]
+    );
+    // Reply-all takes its recipients from the stored header, not from
+    // `MessageDetail`: each look-alike entry is still addressed to its real
+    // address (#2718 paths).
+    let all = crate::compose::prepare_reply(
+        path,
+        id.0,
+        crate::compose::ReplyKind::ReplyAll,
+        "Ana wrote:".into(),
+    )
+    .expect("reply-all");
+    let addressed = all.to.iter().chain(&all.cc).cloned().collect::<Vec<_>>();
+    for real in [
+        "x@attacker.example",
+        "y@attacker.example",
+        "z@attacker.example",
+    ] {
+        assert!(
+            addressed.iter().any(|e| e.contains(&format!("<{real}>"))),
+            "{real} in {addressed:?}"
+        );
+    }
+}
