@@ -608,6 +608,184 @@ fn a_bare_domain_with_a_trailing_dot_warns() {
     assert_eq!(claimed("Example.com.", "news@mail.example.com"), None);
 }
 
+/// #2678: a bare domain wrapped in characters a domain can't hold shows the
+/// domain, whatever they are: typographic quotes and guillemets (Unicode
+/// General Category Pi/Pf, The Unicode Standard §6.2 "Quotation Marks"),
+/// CJK and fullwidth brackets (Ps/Pe), symbols, emoji and dashes. A display
+/// name is any Unicode once decoded (RFC 2047 encoded words, RFC 6532), so
+/// only ASCII `"` is RFC 5322 §3.2.4 quoting; the rest is text that shows.
+const WRAPPED: [&str; 13] = [
+    "\u{201C}yourbank.example\u{201D}",
+    "\u{2018}yourbank.example\u{2019}",
+    "\u{00AB}yourbank.example\u{00BB}",
+    "\u{2039}yourbank.example\u{203A}",
+    "\u{201E}yourbank.example\u{201C}",
+    "\u{300C}yourbank.example\u{300D}",
+    "\u{FF08}yourbank.example\u{FF09}",
+    "\u{FF3B}yourbank.example\u{FF3D}",
+    "\u{3010}yourbank.example\u{3011}",
+    "yourbank.example\u{2122}",
+    "\u{2714} yourbank.example \u{2714}",
+    "*yourbank.example*",
+    "\u{2014}yourbank.example\u{2014}",
+];
+
+#[test]
+fn a_bare_domain_in_any_wrapper_warns() {
+    let tricky = [
+        // Unbalanced, or from two different pairs.
+        "\u{00AB}yourbank.example\u{201C}",
+        "\u{201C}yourbank.example",
+        // A trailing dot (the root) inside the quotes.
+        "\u{201C}yourbank.example.\u{201D}",
+        "\u{201C}.-yourbank.example-.\u{201D}",
+        "\u{1F512} YourBank.Example \u{1F512}",
+        // Self-review: a mark goes with the wrapper it sits on, or on
+        // nothing; a trailing `@` adds no local part.
+        "\u{201C}yourbank.example\u{201D}\u{301}",
+        "\u{301}yourbank.example",
+        "\u{00AB}\u{301}yourbank.example\u{00BB}",
+        "yourbank.example @",
+        "\u{00AB}yourbank.example\u{00BB}@",
+    ];
+    for name in WRAPPED.into_iter().chain(tricky) {
+        assert_eq!(
+            claimed(name, "x@attacker.example").as_deref(),
+            Some("yourbank.example"),
+            "{name:?}"
+        );
+        assert_eq!(
+            unbacked_claim(name, "").as_deref(),
+            Some("yourbank.example"),
+            "{name:?}"
+        );
+    }
+    // International letters are domain characters and stay.
+    assert_eq!(
+        unbacked_claim("\u{00AB}пример.рф\u{00BB}", "").as_deref(),
+        Some("пример.рф")
+    );
+    // A letter glued on is part of another domain.
+    assert_eq!(
+        claimed("\u{201C}xyourbank.example\u{201D}", "x@attacker.example").as_deref(),
+        Some("xyourbank.example")
+    );
+    // Reversed by an override, shown as `«yourbank.example»`: as stored it
+    // is a dotted name too, which is found first.
+    assert_eq!(
+        unbacked_claim("\u{202E}\u{00BB}elpmaxe.knabruoy\u{00AB}", "").as_deref(),
+        Some("elpmaxe.knabruoy")
+    );
+}
+
+/// #2678: an address in typographic quotes is found by the address path.
+#[test]
+fn an_address_in_typographic_quotes_warns() {
+    for name in [
+        "\u{201C}security@yourbank.example\u{201D}",
+        "\u{00AB}security@yourbank.example\u{00BB}",
+    ] {
+        assert_eq!(
+            claimed(name, "x@attacker.example").as_deref(),
+            Some("security@yourbank.example"),
+            "{name:?}"
+        );
+        assert_eq!(
+            unbacked_claim(name, "").as_deref(),
+            Some("security@yourbank.example"),
+            "{name:?}"
+        );
+    }
+}
+
+/// #2678: wrappers find no domain where none is, and the real one's own
+/// domain in quotes is no claim.
+#[test]
+fn wrapped_ordinary_names_do_not_warn() {
+    for name in [
+        "Version 2.0",
+        "Mr. Smith",
+        "\u{201C}Mr. Smith\u{201D}",
+        "\u{00AB}1.5\u{00BB}",
+        "St. John's",
+        "\u{201C}Alice Example\u{201D}",
+        "\u{00AB}\u{05E2}\u{05D1}\u{05E8}\u{05D9}\u{05EA}\u{00BB}",
+        "\u{00AB}\u{0645}\u{062D}\u{0645}\u{062F}\u{00BB}",
+        "\u{201C}yourbank.example is great\u{201D}",
+        "\u{201C}\u{201D}",
+        "\u{00AB}\u{00BB}",
+        "\u{2014}",
+        // A leading `@` is no bare domain, as before.
+        "\u{201C}@yourbank.example\u{201D}",
+    ] {
+        assert_eq!(claimed(name, "x@attacker.example"), None, "{name:?}");
+        assert_eq!(unbacked_claim(name, ""), None, "{name:?}");
+    }
+    for email in ["x@yourbank.example", "x@mail.yourbank.example"] {
+        for name in WRAPPED {
+            assert_eq!(claimed(name, email), None, "{name:?} <{email}>");
+        }
+    }
+}
+
+/// #2728 review: a non-spacing mark on a domain's letter is part of the
+/// domain it shows, so the trim stops there and the whole domain, mark
+/// included, is the claim: a decomposed accent, a dot below or a low line on
+/// the last letter, a Thai tone mark. Before, such a domain was no claim.
+#[test]
+fn a_domain_with_a_combining_mark_is_a_claim() {
+    for (name, want) in [
+        ("yourbank.example\u{323}", "yourbank.example\u{323}"),
+        ("yourbank.example\u{332}", "yourbank.example\u{332}"),
+        ("yourbank.example\u{301}", "yourbank.example\u{301}"),
+        ("example.cafe\u{301}", "example.cafe\u{301}"),
+        (
+            "\u{201C}yourbank.example\u{301}\u{201D}",
+            "yourbank.example\u{301}",
+        ),
+        (
+            "\u{0E01}.\u{0E44}\u{0E01}\u{0E48}",
+            "\u{0E01}.\u{0E44}\u{0E01}\u{0E48}",
+        ),
+        (
+            "\u{201C}\u{0E01}.\u{0E44}\u{0E01}\u{0E48}\u{201D}",
+            "\u{0E01}.\u{0E44}\u{0E01}\u{0E48}",
+        ),
+    ] {
+        assert_eq!(
+            claimed(name, "x@attacker.example").as_deref(),
+            Some(want),
+            "{name:?}"
+        );
+        assert_eq!(unbacked_claim(name, "").as_deref(), Some(want), "{name:?}");
+    }
+}
+
+/// #2728 review: the real domain written with a decomposed accent is the
+/// same domain, so it is no claim; a mark on no letter makes no label.
+#[test]
+fn a_combining_mark_names_no_other_domain() {
+    assert_eq!(claimed("cafe\u{301}.example", "x@caf\u{e9}.example"), None);
+    for name in ["yourbank.\u{301}example", "1.5\u{301}", "j.r\u{301}"] {
+        assert_eq!(claimed(name, "x@attacker.example"), None, "{name:?}");
+    }
+}
+
+/// #2678: wrappers count toward the cap like any shown character: a domain
+/// that ends just inside it is found, one past it is not.
+#[test]
+fn a_domain_after_many_wrappers_is_bounded() {
+    let domain = "yourbank.example";
+    let inside = format!(
+        "{}{domain}",
+        "\u{00AB}".repeat(MAX_NAME_CHARS - domain.len())
+    );
+    assert_eq!(unbacked_claim(&inside, "").as_deref(), Some(domain));
+    let past = format!("{}{domain}", "\u{00AB}".repeat(MAX_NAME_CHARS));
+    assert_eq!(unbacked_claim(&past, ""), None);
+    assert_eq!(claimed(&past, "x@attacker.example"), None);
+}
+
 #[test]
 fn long_names_are_bounded() {
     let name = format!("{}ceo@example.com", "a".repeat(10_000));

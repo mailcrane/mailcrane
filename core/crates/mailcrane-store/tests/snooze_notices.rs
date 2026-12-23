@@ -450,6 +450,9 @@ fn a_dotted_name_without_an_address_is_not_kept() -> R {
             "info\u{FE6B}\u{4F8B}\u{3048}\u{30FB}\u{30B3}\u{30E0}",
             "yourbank\u{06F0}\u{0670}example",
             "security@yourbank\u{202E}elpmaxe\u{0660}\u{202C}\u{060C}",
+            // #2678: a domain in typographic quotes or guillemets.
+            "\u{201C}yourbank.example\u{201D}",
+            "\u{00AB}yourbank.example\u{00BB}",
         ] {
             let store = Store::open_in_memory()?;
             let a = account(&store)?;
