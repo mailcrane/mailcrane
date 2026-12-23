@@ -38,6 +38,21 @@ if "%3"=="get-state" (echo device& exit /b 0)
 if "%4"=="getprop" if defined FAKE_GETPROP_FAIL (echo error: closed 1>&2& exit /b 1)
 if "%5"=="ro.kernel.qemu" (echo %2| findstr /b 127 >nul && (echo 1) || (echo.)& exit /b 0)
 if "%5"=="ro.boot.qemu" (echo.& exit /b 0)
+set "PMQ=%3 %4 %5"
+if "%PMQ%"=="shell pm path" if defined FAKE_PM_FAIL echo error: device offline 1>&2
+if "%PMQ%"=="shell pm path" if defined FAKE_PM_FAIL exit /b 255
+if "%PMQ%"=="shell pm path" if "%FAKE_PM%"=="nonzero-out" echo error: closed
+if "%PMQ%"=="shell pm path" if "%FAKE_PM%"=="nonzero-out" exit /b 1
+if "%PMQ%"=="shell pm path" if "%FAKE_PM%"=="absent0" exit /b 0
+if "%PMQ%"=="shell pm path" if "%FAKE_PM%"=="absent1" exit /b 1
+if "%PMQ%"=="shell pm path" if "%FAKE_PM%"=="split" echo package:/data/app/base.apk
+if "%PMQ%"=="shell pm path" if "%FAKE_PM%"=="split" echo package:/data/app/split_config.apk
+if "%PMQ%"=="shell pm path" if "%FAKE_PM%"=="other" echo WARNING: linker
+if "%PMQ%"=="shell pm path" if "%FAKE_PM%"=="other" echo package:/data/app/other.apk
+if "%PMQ%"=="shell pm path" if "%FAKE_PM%"=="split" exit /b 0
+if "%PMQ%"=="shell pm path" if "%FAKE_PM%"=="other" exit /b 0
+if "%PMQ%"=="shell pm path" echo package:/data/app/base.apk
+if "%PMQ%"=="shell pm path" exit /b 0
 if "%3"=="install" (
   echo Performing Streamed Install
   if defined FAKE_INSTALL_FAIL (echo Failure [%FAKE_INSTALL_FAIL%]& exit /b 1)
@@ -77,7 +92,7 @@ function Run([hashtable] $EnvVars, [string] $State, [string[]] $ScriptArgs = @()
     $script:n++
     $env:FAKE_LOG = Join-Path $dir "log-$($script:n).txt"
     [IO.File]::WriteAllText($env:FAKE_LOG, '')
-    foreach ($k in 'FAKE_DEVICES', 'FAKE_PHONES', 'FAKE_INSTALL_FAIL', 'FAKE_NO_RUNS', 'FAKE_NO_ARTIFACT', 'FAKE_PKG', 'FAKE_GETPROP_FAIL') { Remove-Item "Env:$k" -ErrorAction SilentlyContinue }
+    foreach ($k in 'FAKE_DEVICES', 'FAKE_PHONES', 'FAKE_INSTALL_FAIL', 'FAKE_NO_RUNS', 'FAKE_NO_ARTIFACT', 'FAKE_PKG', 'FAKE_GETPROP_FAIL', 'FAKE_PM', 'FAKE_PM_FAIL') { Remove-Item "Env:$k" -ErrorAction SilentlyContinue }
     $devFile = Join-Path $dir 'devices.txt'
     [IO.File]::WriteAllText($devFile, '')
     foreach ($k in $EnvVars.Keys) { Set-Item "Env:$k" $EnvVars[$k] }
@@ -104,7 +119,7 @@ $st = State 's1' "$old`n"
 $r = Run $phone $st
 CheckRun $r ($r.Code -eq 0 -and $r.Out -match 'installed') "an older sha installs and exits 0 ($($r.Code))"
 CheckRun $r ([regex]::Matches($r.Log, 'adb -s R5CT123 install -r ').Count -eq 1) 'exactly one install -r on the phone'
-CheckRun $r ($r.Log -notmatch 'uninstall|pm clear|shell pm|app\.mailcrane\b(?!\.debug)') 'no uninstall, pm clear or other package'
+CheckRun $r ($r.Log -notmatch 'uninstall|pm clear|(?m)shell pm (?!path app\.mailcrane\.debug\r?$)|pm list|app\.mailcrane\b(?!\.debug)') 'no uninstall, pm clear or other package'
 CheckRun $r ((StateText $st) -eq "R5CT123 $cur") "the state file holds the newest sha that has the artifact, not the artifact-less run (got $(StateText $st))"
 CheckRun $r ($r.Log -match 'run download 600 ') 'the run with the artifact is downloaded (the docs-only run 700 has none)'
 $r = Run $phone $st
@@ -153,6 +168,34 @@ CheckRun $r ($r.Code -eq 2 -and $r.Log -notmatch ' install ' -and (StateText $st
 # 6. -DryRun changes nothing.
 $r = Run $phone $st @('-DryRun')
 CheckRun $r ($r.Code -eq 0 -and $r.Out -match 'dry run' -and $r.Log -notmatch ' install ' -and $r.Log -notmatch 'run download' -and (StateText $st) -eq $old) '-DryRun prints the plan and changes nothing'
+
+# 7. the state file says current, but the phone must still have the debug app (#2696).
+$st = State 's7a' "R5CT123 $cur`n"
+$r = Run $phone $st
+CheckRun $r ($r.Code -eq 0 -and $r.Out -match 'current' -and $r.Log -notmatch ' install ' -and $r.Log -notmatch 'run download') 'current and installed: "current", exit 0, no download'
+CheckRun $r ($r.Log -match '(?m)^adb -s R5CT123 shell pm path app\.mailcrane\.debug\r?$') 'the query is exactly -s <serial> shell pm path app.mailcrane.debug'
+CheckRun $r ($r.Log -notmatch 'pm list|pm clear|uninstall') 'no pm list, pm clear or uninstall'
+foreach ($form in 'absent0', 'absent1') {
+    $st = State "s7-$form" "R5CT123 $cur`n"
+    $r = Run ($phone + @{ FAKE_PM = $form }) $st
+    CheckRun $r ($r.Code -eq 0 -and $r.Log -match 'adb -s R5CT123 install -r ' -and $r.Log -match 'run download 600 ' -and (StateText $st) -eq "R5CT123 $cur" -and $r.Out -notmatch 'is current') "current but pm path prints nothing ($form): installs, state written after Success"
+}
+$st = State 's7-split' "R5CT123 $cur`n"
+$r = Run ($phone + @{ FAKE_PM = 'split' }) $st
+CheckRun $r ($r.Code -eq 0 -and $r.Out -match 'current' -and $r.Log -notmatch ' install ') 'split APKs (several package: lines) count as installed'
+$r = Run ($phone + @{ FAKE_PM = 'other' }) $st
+CheckRun $r ($r.Code -eq 0 -and $r.Out -match 'current' -and $r.Log -notmatch ' install ') 'a warning line beside a package: line still counts as installed'
+$st = State 's7-nostate' $null
+$r = Run $phone $st
+CheckRun $r ($r.Code -eq 0 -and $r.Log -match 'install -r ' -and (StateText $st) -eq "R5CT123 $cur") 'no state file and the app installed: installs as before'
+foreach ($form in @(@('adb error', @{ FAKE_PM_FAIL = '1' }), @('non-zero with output', @{ FAKE_PM = 'nonzero-out' }))) {
+    $st = State 's7-fail' "R5CT123 $cur`n"
+    $r = Run ($phone + $form[1]) $st
+    CheckRun $r ($r.Code -eq 2 -and $r.Log -notmatch ' install ' -and $r.Log -notmatch 'run download' -and (StateText $st) -eq "R5CT123 $cur") "pm path fails ($($form[0])): exit 2, nothing installed, state unchanged"
+}
+$st = State 's7-dry' "R5CT123 $cur`n"
+$r = Run ($phone + @{ FAKE_PM = 'absent0' }) $st @('-DryRun')
+CheckRun $r ($r.Code -eq 0 -and $r.Out -match 'dry run' -and $r.Out -match 'debug app is not installed' -and $r.Log -match 'shell pm path app\.mailcrane\.debug' -and $r.Log -notmatch ' install ' -and (StateText $st) -eq "R5CT123 $cur") '-DryRun runs the read-only query and says the app is not installed'
 
 Remove-Item -LiteralPath $dir -Recurse -Force -ErrorAction SilentlyContinue
 if ($failed -gt 0) { Write-Output "$failed check(s) failed"; exit 1 }
