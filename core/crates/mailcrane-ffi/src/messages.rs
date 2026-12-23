@@ -21,6 +21,15 @@ pub const MAX_PAGE: u32 = 500;
 /// Longer values are cut; a list row never shows more.
 const MAX_TEXT_CHARS: usize = mailcrane_mime::limits::MAX_SHOWN_CHARS;
 
+/// The most To, and the most Cc, recipients the reader and Print show
+/// (#2725 review): each is checked as a sender's name is
+/// ([`crate::sender::shown_sender_name`], with its registrable-domain and
+/// IDNA work), and nothing else caps how many a received header holds, so
+/// a hostile one with tens of thousands of long names would stall every
+/// open. The rest are left out. The cap is the most a message we send may
+/// name ([`mailcrane_mime::build::MAX_RECIPIENTS`]), so no real one loses any.
+pub(crate) const MAX_SHOWN_RECIPIENTS: usize = mailcrane_mime::build::MAX_RECIPIENTS;
+
 /// How urgent the sender marked a message, or how urgent to mark one being
 /// sent (#264): from `X-Priority`, `Importance` or `Priority`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, uniffi::Enum)]
@@ -1179,8 +1188,15 @@ pub(crate) fn read_message(
                         .flatten();
                 }
             }
-            detail.to = parsed.to.iter().filter_map(address).collect();
-            detail.cc = parsed.cc.iter().filter_map(address).collect();
+            // At most the cap of each, before the look-alike check (#2725 review).
+            let shown = |list: &[mailcrane_mime::Address]| {
+                list.iter()
+                    .take(MAX_SHOWN_RECIPIENTS)
+                    .filter_map(address)
+                    .collect()
+            };
+            detail.to = shown(&parsed.to);
+            detail.cc = shown(&parsed.cc);
             addresses.to = detail.to.clone();
             addresses.cc = detail.cc.clone();
             match protected.body {

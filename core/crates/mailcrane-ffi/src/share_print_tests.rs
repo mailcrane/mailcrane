@@ -1,10 +1,10 @@
 //! Tests for the reader's Share and Print (#1407), over the message fixtures.
 
 use super::*;
-use crate::messages::get_message;
 use crate::messages::tests::{
     fixture, header, html_message, setup, with_body, with_header_and_body,
 };
+use crate::messages::{get_message, MAX_SHOWN_RECIPIENTS};
 use mailcrane_store::FolderId;
 
 fn share(path: &str, id: i64) -> ShareText {
@@ -596,4 +596,40 @@ fn print_of_a_look_alike_sender_without_a_body_is_none() {
         print_document(path, id, false, labels()).expect("print"),
         None
     );
+}
+
+/// #2725 review: each To and Cc entry is checked as a sender name is, so a
+/// header with more than [`MAX_SHOWN_RECIPIENTS`] of them shows the first
+/// that many, on the reader and on the printout alike; the rest are left
+/// out rather than stalling the open.
+#[test]
+fn reader_and_print_show_at_most_the_recipient_cap() {
+    let (_dir, path, folder) = setup();
+    let row = header(folder, 1, 1_795_593_600);
+    let list = |who: &str| {
+        (0..=MAX_SHOWN_RECIPIENTS)
+            .map(|i| format!("{who}{i}@example.org"))
+            .collect::<Vec<_>>()
+            .join(",\r\n ")
+    };
+    let raw = format!(
+        "From: Ana <ana@example.org>\r\nTo: {}\r\nCc: {}\r\nSubject: Hi\r\n\
+         MIME-Version: 1.0\r\nContent-Type: text/html; charset=utf-8\r\n\r\n<p>Body</p>\r\n",
+        list("to"),
+        list("cc")
+    );
+    let id = with_header_and_body(&path, &row, raw.as_bytes());
+    let m = get_message(path.clone(), id, false).expect("message");
+    assert_eq!(m.to.len(), MAX_SHOWN_RECIPIENTS);
+    assert_eq!(m.cc.len(), MAX_SHOWN_RECIPIENTS);
+    let last = MAX_SHOWN_RECIPIENTS - 1;
+    assert_eq!(m.to[last].email, format!("to{last}@example.org"));
+    assert_eq!(m.cc[last].email, format!("cc{last}@example.org"));
+    let table = header_table(&print(&path, id, false)).to_owned();
+    for (label, who) in [("To", "to"), ("Cc", "cc")] {
+        let value = row_value(&table, label).expect("a row");
+        let shown: Vec<&str> = value.split(", ").collect();
+        assert_eq!(shown.len(), MAX_SHOWN_RECIPIENTS, "{label}");
+        assert_eq!(shown[last], format!("{who}{last}@example.org"), "{label}");
+    }
 }
