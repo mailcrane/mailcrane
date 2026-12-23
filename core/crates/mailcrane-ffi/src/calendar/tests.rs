@@ -507,11 +507,7 @@ fn only_the_organisers_own_address_has_no_line() {
         let raw = invite_from("REQUEST", from, &format!("ORGANIZER:mailto:{organizer}"));
         let m = deliver(&path, folder, uid, &raw);
         let sender = card(&path, m).organiser_sender;
-        assert_eq!(
-            sender.is_some(),
-            line,
-            "{from} / {organizer}: {sender:?}"
-        );
+        assert_eq!(sender.is_some(), line, "{from} / {organizer}: {sender:?}");
         assert!(
             !matches!(sender, Some(OrganiserSender::OtherOrganisation { .. })),
             "{from} / {organizer}"
@@ -525,7 +521,10 @@ fn same_address_folds_only_the_domain() {
     assert!(same_address("bob@company.example", "bob@COMPANY.example"));
     assert!(same_address(" bob@пример.рф", "bob@xn--e1afmkfd.xn--p1ai"));
     assert!(!same_address("Bob@company.example", "bob@company.example"));
-    assert!(!same_address("bob+x@company.example", "bob@company.example"));
+    assert!(!same_address(
+        "bob+x@company.example",
+        "bob@company.example"
+    ));
     assert!(!same_address("bob", "bob"));
     assert!(!same_address("", ""));
 }
