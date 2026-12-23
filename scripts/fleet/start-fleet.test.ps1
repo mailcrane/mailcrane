@@ -1413,6 +1413,70 @@ if ($bash) {
 } else { Write-Host 'skipped: bash is not on PATH, so the hook command was not run' }
 Check ($src -match '(?s)function Add-Guard\(\$Settings, \[string\] \$Script, \[string\] \$Folder\).*?\n}' -and $Matches[0] -notmatch '\$root') 'Add-Guard never reads $root'
 
+# --- #2770: an unattended review or QA seat never waits on a prompt for a fleet script ------------------------------
+# Oracle (main, before the change): Add-SeatPermissions for review gave ask entries for cargo, gradle and heavy.ps1.
+$un770 = 'C:/Users/Seat/fleet-trusted/scripts/fleet'
+foreach ($seat in 'review', 'qa') {
+    $att = [pscustomobject]@{}; Add-SeatPermissions $att $listFile $seat $un770
+    $att2 = [pscustomobject]@{}; Add-SeatPermissions $att2 $listFile $seat $un770 $false
+    Check (($att | ConvertTo-Json -Depth 8) -ceq ($att2 | ConvertTo-Json -Depth 8)) "$seat attended: the flag off is the same output as before"
+    Check (@($att.permissions.ask | Where-Object { $_ -match 'cargo|gradle|heavy' }).Count -gt 0) "$seat attended: cargo, gradle and heavy still ask"
+    $u = [pscustomobject]@{}; Add-SeatPermissions $u $listFile $seat $un770 $true
+    Check (@($u.permissions.ask | Where-Object { $_ -notmatch "lychee" } | Where-Object { $_ -match 'cargo|gradle|heavy|xtask|scripts/fleet|(wake-gate|findings|merge-check|qa-[a-z]+|emu|ready)\.ps1' }).Count -eq 0) "$seat unattended: no ask rule a fleet script, cargo or gradle call can hit"
+    foreach ($pat in 'Bash(cargo *)', 'PowerShell(cargo *)', 'Bash(*gradlew*)', 'Bash(*heavy.ps1 *)', 'PowerShell(*heavy.ps1 *)', 'Bash(*xtask*)', "Bash($un770/heavy.ps1 *)", "Bash(powershell -NoProfile -File $un770/heavy.ps1 *)") {
+        Check (@($u.permissions.deny) -ccontains $pat) "$seat unattended: '$pat' is a deny rule"
+    }
+    Check (@($u.permissions.ask) -ccontains 'Bash(gh workflow run *)') "$seat unattended: the shared asks stay"
+    Check (@($u.permissions.allow) -ccontains "Bash($un770/wake-gate.ps1 *)") "$seat unattended: the trusted wake-gate stays allowed"
+    # Run twice over settings that already hold the ask rules (an earlier attended copy): they go.
+    $again = [pscustomobject]@{}; Add-SeatPermissions $again $listFile $seat $un770
+    Add-SeatPermissions $again $listFile $seat $un770 $true
+    Check (@($again.permissions.ask | Where-Object { $_ -match 'cargo|gradle|heavy' }).Count -eq 0) "$seat unattended: ask rules left by an earlier run are dropped"
+}
+foreach ($seat in 'dev1', 'lead') {
+    $a = [pscustomobject]@{}; Add-SeatPermissions $a $listFile $seat $un770
+    $b = [pscustomobject]@{}; Add-SeatPermissions $b $listFile $seat $un770 $true
+    Check (($a | ConvertTo-Json -Depth 8) -ceq ($b | ConvertTo-Json -Depth 8)) "${seat}: -Unattended changes nothing in its permissions"
+}
+$note = Get-UnattendedTrustedNote 'qa' 'C:/Users/Seat/fleet-trusted/scripts/fleet'
+Check ($note.Contains('C:/Users/Seat/fleet-trusted/scripts/fleet') -and $note -match 'no pipe' -and $note -match '<trusted>') 'the unattended prompt names the trusted folder and says no pipe'
+Check ((Get-UnattendedTrustedNote 'dev1' 'C:/t/scripts/fleet') -notmatch 'cargo') "a dev seat's note doesn't mention the cargo refusal"
+Check ($src -match '\$isUnattended -and \$trustedUsable\) \{ \$prompt \+= Get-UnattendedTrustedNote') 'the first prompt of an unattended seat gets the note'
+$wc = New-SeatWindowCommand 'qa' @('--x') 'p' 'C:\t' '' $true
+Check ($wc -match "MAILCRANE_UNATTENDED = '1'") 'an unattended window sets MAILCRANE_UNATTENDED'
+Check ((New-SeatWindowCommand 'qa' @('--x') 'p' 'C:\t') -match "MAILCRANE_UNATTENDED = ''") 'an attended window clears it'
+
+# The hook: the refusal reaches the model with the exact trusted command (stderr and exit 2).
+$guardPath = Join-Path $PSScriptRoot 'heavy-guard.ps1'
+function Invoke-UnattendedGuard([string] $Seat, [string] $Command, [string] $Unattended = '1') {
+    $env:DEV_SYNC_SEAT = $Seat; $env:MAILCRANE_FLEET_TRUSTED = 'C:/Users/Seat/fleet-trusted/scripts/fleet'; $env:MAILCRANE_UNATTENDED = $Unattended
+    $json = @{ tool_input = @{ command = $Command } } | ConvertTo-Json -Compress
+    $psi = New-Object Diagnostics.ProcessStartInfo 'powershell', "-NoProfile -File `"$guardPath`""
+    $psi.RedirectStandardInput = $true; $psi.RedirectStandardOutput = $true; $psi.RedirectStandardError = $true; $psi.UseShellExecute = $false
+    $p = [Diagnostics.Process]::Start($psi)
+    $p.StandardInput.Write($json); $p.StandardInput.Close()
+    $out = $p.StandardOutput.ReadToEnd(); $err = $p.StandardError.ReadToEnd(); $p.WaitForExit()
+    Remove-Item Env:DEV_SYNC_SEAT, Env:MAILCRANE_FLEET_TRUSTED, Env:MAILCRANE_UNATTENDED -ErrorAction SilentlyContinue
+    return [pscustomobject]@{ Code = $p.ExitCode; Out = $out; Err = $err }
+}
+$t = 'C:/Users/Seat/fleet-trusted/scripts/fleet'
+$r = Invoke-UnattendedGuard 'qa' 'powershell -NoProfile -File scripts/fleet/wake-gate.ps1 -Seat qa -Woken'
+Check ($r.Code -eq 2 -and $r.Err.Contains("powershell -NoProfile -File $t/wake-gate.ps1") -and $r.Err -match 'no pipe') 'unattended qa: a relative wake-gate is refused with the trusted command'
+$r = Invoke-UnattendedGuard 'review' "powershell -NoProfile -File $t/wake-gate.ps1 -Seat review | Select-Object -First 5"
+Check ($r.Code -eq 2 -and $r.Err -match 'no pipe' -and $r.Err.Contains("$t/<name>.ps1")) 'unattended review: a trusted call with a trailing pipe is refused, and the text says not to pipe'
+$r = Invoke-UnattendedGuard 'review' "$t/wake-gate.ps1 -Seat review | head -5"
+Check ($r.Code -eq 2) 'unattended review: a direct trusted call with | head is refused'
+$r = Invoke-UnattendedGuard 'qa' "powershell -NoProfile -File $t/wake-gate.ps1 -Seat qa -Woken"
+Check ($r.Code -eq 0 -and -not $r.Out) 'unattended qa: the trusted call alone passes'
+$r = Invoke-UnattendedGuard 'qa' 'bash -c "echo hi"'
+Check ($r.Code -eq 2 -and -not $r.Out) 'unattended qa: a call the hook would have asked about is refused, never asked'
+$r = Invoke-UnattendedGuard 'qa' 'bash -c "echo hi"' ''
+Check ($r.Code -eq 0 -and $r.Out -match '"ask"') 'attended qa: the same call still asks'
+$r = Invoke-UnattendedGuard 'qa' 'git diff -- scripts/fleet/heavy.ps1'
+Check ($r.Code -eq 0 -and -not $r.Out) 'unattended qa: reading a script with git diff is untouched'
+$r = Invoke-UnattendedGuard 'dev1' 'powershell -NoProfile -File scripts/fleet/prepush.ps1'
+Check ($r.Code -eq 0) 'a dev seat is never refused by the unattended rule'
+
 Remove-Item -Recurse -Force $tmp -ErrorAction SilentlyContinue
 if ($failed -gt 0) { Write-Host "$failed check(s) failed"; exit 1 }
 Write-Host 'all checks passed'
