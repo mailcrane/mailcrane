@@ -883,8 +883,9 @@ function Test-SeatTookPrompt([string] $SessionDir, [datetime] $Launch, [string] 
                     $nl = [Array]::LastIndexOf($buf, [byte]10, $got - 1)
                     if ($nl -lt 0) { continue }   # no complete line yet: the half entry is read again with the rest
                     $text = [Text.Encoding]::UTF8.GetString($buf, 0, $nl + 1)
-                    $State[$f.FullName] = [long]($rec + $nl + 1)
+                    # The offset moves only past lines without a match, so a repeat call still finds it.
                     if (Test-AssistantLineAfter ($text -split "`n") 0 $Launch) { return $true }
+                    $State[$f.FullName] = [long]($rec + $nl + 1)
                     continue
                 }
             } finally { $fs.Dispose() }

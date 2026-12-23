@@ -444,7 +444,7 @@ New-Item -ItemType Directory -Force -Path $sess4 | Out-Null
 Check (-not (Test-SeatTookPrompt $sess4 $l3 $ownId)) 'a resumed id whose file is missing and no new file: not taken'
 $forked = Join-Path $sess4 "$otherId.jsonl"
 [IO.File]::WriteAllText($forked, (& $asst 8), $utf8)   # created now, after the launch: a fresh start or a resume that forks
-Check (Test-SeatTookPrompt $sess4 $l3 $ownId -and (Test-SeatTookPrompt $sess4 $l3 '')) 'a file created after the launch with an assistant entry counts, resumed id or not'
+Check ((Test-SeatTookPrompt $sess4 $l3 $ownId) -and (Test-SeatTookPrompt $sess4 $l3 '')) 'a file created after the launch with an assistant entry counts, resumed id or not'
 # #2754: a later poll reads only the appended bytes.
 $sess5 = Join-Path $tmp 'prompt-sessions5'
 New-Item -ItemType Directory -Force -Path $sess5 | Out-Null
@@ -462,7 +462,8 @@ $asst5 = '{"type":"assistant","timestamp":"' + (& $iso $l5.AddSeconds(10)) + '"}
 Check (-not (Test-SeatTookPrompt $sess5 $l5 '' $st)) 'incremental: half an entry is not mis-parsed or counted'
 [IO.File]::AppendAllText($f5, $asst5.Substring(20) + "`n", $utf8)
 Check (Test-SeatTookPrompt $sess5 $l5 '' $st) 'incremental: the entry is found once complete'
-$expect = $line1.Length + 20 + (20 + $asst5.Length - 20 + 1)   # the half entry is read again with its rest
+Check (Test-SeatTookPrompt $sess5 $l5 '' $st) 'incremental: a repeat call with the same state still finds it'
+$expect = $line1.Length + 20 + (20 + $asst5.Length - 20 + 1) + ($asst5.Length + 1)   # the half entry is read again with its rest
 Check ($st['_bytes'] -eq $expect) "incremental: only appended bytes were read (expected $expect, got $($st['_bytes']))"
 # A multi-byte character in an entry read in one go; a file that shrinks is looked at afresh.
 $f6 = Join-Path $sess5 'd.jsonl'
