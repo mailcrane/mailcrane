@@ -468,14 +468,23 @@ function Add-SeatPermissions($Settings, [string] $ListFile, [string] $Seat = '',
         if ($p -cmatch '^Bash\((.*)\)$') { "PowerShell($($Matches[1]))" }
     })
     $askToDeny = $Unattended -and $Seat -in @('review', 'qa')
+    # The shared ask list too (#2774): lease push, gh workflow run, lychee with flags. An unattended seat of any kind
+    # can't answer them. The reason and the alternative come from heavy-guard's hook (a bare deny without it). A dev seat
+    # (and its sub-agents) rebases on a conflict and force-pushes its own branch (mailcrane-dev.md), so for it the lease
+    # push is allowed instead; every other seat never force-pushes, and the rest stay denied for dev seats too.
+    $sharedAsk = @(if ($lists.PSObject.Properties['ask']) { @($lists.ask) | Where-Object { $_ -is [string] -and $_ } })
+    $devLease = @(if ($Unattended -and $Seat -in @('dev1', 'dev2', 'dev3')) { $sharedAsk | Where-Object { $_ -like '*--force-with-lease*' } })
+    $asksAsDenies = @($sharedAsk | Where-Object { $_ -notin $devLease }) + @(if ($askToDeny) { $seatAsk | Where-Object { $_ -notmatch '^(Bash|PowerShell)\(\*' } })
+    $allAsks = @($sharedAsk) + @($seatAsk)
     foreach ($kind in 'allow', 'ask', 'deny') {
         $listed = @(if ($lists.PSObject.Properties[$kind]) { @($lists.$kind) | Where-Object { $_ -is [string] -and $_ } })
         if ($kind -eq 'ask' -and -not $askToDeny) { $listed = @($listed) + @($seatAsk) }
+        if ($kind -eq 'ask' -and $Unattended) { $listed = @() }
         # Only the command-position forms (cargo *, gradle *, <trusted>/heavy.*): a substring pattern (*xtask*, *heavy.ps1 *)
         # also matches a git or gh read that merely mentions it, and a deny rule gives the model no reason (#2772 review).
         # heavy-guard's unattended refusal covers a real run of those anywhere in a command, with the reason.
-        if ($kind -eq 'deny' -and $askToDeny) { $listed = @($listed) + @($seatAsk | Where-Object { $_ -notmatch '^(Bash|PowerShell)\(\*' }) }
-        if ($kind -eq 'allow') { $listed = @($listed) + @($seatAllow) }
+        if ($kind -eq 'deny' -and $Unattended) { $listed = @($listed) + @($asksAsDenies) }
+        if ($kind -eq 'allow') { $listed = @($listed) + @($seatAllow) + @($devLease) }
         $listed = @(Expand-TrustedPlaceholder $listed $TrustedDir)
         # Each Bash rule also as a PowerShell rule, which has the same shape (code.claude.com/docs/en/permissions,
         # "PowerShell"): a seat runs git and gh from either tool, and one list keeps them the same.
@@ -485,12 +494,13 @@ function Add-SeatPermissions($Settings, [string] $ListFile, [string] $Seat = '',
         })
         $drop = @(if ($kind -eq 'deny') { $except })
         # Attended again after an unattended start: the seat's own asks that a copy of the settings holds as deny go.
+        # Only those: a shared ask the source settings deny on purpose stays denied (#2780 review).
         if ($kind -eq 'deny' -and -not $askToDeny -and $seatAsk.Count -gt 0) {
             $drop = @($drop) + @(foreach ($p in @(Expand-TrustedPlaceholder $seatAsk $TrustedDir)) { $p; if ($p -match '^Bash\((.*)\)$') { "PowerShell($($Matches[1]))" } })
         }
         # An ask rule of the seat's own that an earlier run left in the settings goes too.
-        if ($kind -eq 'ask' -and $askToDeny) {
-            $drop = @(foreach ($p in @(Expand-TrustedPlaceholder $seatAsk $TrustedDir)) { $p; if ($p -match '^Bash\((.*)\)$') { "PowerShell($($Matches[1]))" } })
+        if ($kind -eq 'ask' -and $Unattended) {
+            $drop = @(foreach ($p in @(Expand-TrustedPlaceholder $allAsks $TrustedDir)) { $p; if ($p -match '^Bash\((.*)\)$') { "PowerShell($($Matches[1]))" } })
         }
         if ($add.Count -eq 0 -and $drop.Count -eq 0) { continue }
         $have = @(if ($permissions.PSObject.Properties[$kind]) { @($permissions.$kind) | Where-Object { $null -ne $_ } })
