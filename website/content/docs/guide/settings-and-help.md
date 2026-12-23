@@ -35,4 +35,3 @@ Issues on GitHub are public. **Never paste a password, a real email address or t
 
 For a security problem, don't open a public issue. Follow the private reporting steps in [SECURITY.md](https://github.com/mailcrane/mailcrane/blob/main/SECURITY.md).
 
-<figure class="guide-shot"><img src="../../../screens/qa/about-light.webp" alt="The About Mailcrane screen with the version, the website, a Privacy policy row, the source code on GitHub and the licence." width="540" height="1200" loading="lazy" decoding="async"></figure>

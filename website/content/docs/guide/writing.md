@@ -35,8 +35,6 @@ If you're offline, or the server can't take the message right now, Mailcrane kee
 
 After you tap **Send**, Mailcrane waits a few seconds before it sends. While the bar says **Sending…**, tap **Undo** to get the message back as a draft. Choose the wait, or turn it off, in **Settings** → **General** → **Undo send**. More in [Undo](@/docs/undo.md).
 
-<figure class="guide-shot"><img src="../../../screens/qa/undo-send-light.webp" alt="An open message with a Sending bar at the bottom and an Undo button next to it." width="540" height="1200" loading="lazy" decoding="async"></figure>
-
 ## Schedule send
 
 In the compose screen, tap the **More** menu (the three dots) and choose **Schedule send**. Pick **Tomorrow morning**, **Tomorrow afternoon**, **Monday morning**, or a date and time of your own. The message waits in the Outbox, marked "Scheduled for …".
