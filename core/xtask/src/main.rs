@@ -1261,10 +1261,13 @@ fn android_test(ctx: &Ctx) -> Result<Outcome, Error> {
 }
 
 /// Gradle tasks that fetch jars and write models but run no check: the unit-test classpath (#2720), ktlint's
-/// reporters and the two lint models' dependencies (#2784). Every job that saves a Gradle home on main
-/// (android-apk, android-test, android-lint, in ci.yml and cache-warm.yml) runs them, because a job without a home
-/// entry of its own restores the NEWEST one any job saved, and which job that is depends on which finished last
-/// (android-test, at about 10 minutes, usually after android-apk, at about 7). android-lint's own runtime
+/// reporters and the two lint models' dependencies (#2784). android-apk and android-test run all of them; android-lint
+/// runs lintDebug and ktlintCheck, which cover the lint and ktlint ones, plus resolveUnitTestClasspath. Each job that
+/// saves a Gradle home on main (in ci.yml and cache-warm.yml) therefore holds what android-test and android-lint need,
+/// because a job without a home entry of its own restores the NEWEST one any job saved, and which job that is depends
+/// on which finished last (android-test, at about 10 minutes, usually after android-apk, at about 7). android-apk's
+/// own androidTest packaging is the one thing the others' entries lack; its build compiles the same app. android-lint's
+/// own runtime
 /// (`lint-gradle` and its jars) is resolved only by `lintDebug`, which only that job runs (#2790).
 const GRADLE_WARM_TASKS: [&str; 4] = [
     "resolveUnitTestClasspath",

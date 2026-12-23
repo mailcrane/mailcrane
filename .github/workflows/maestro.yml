@@ -67,7 +67,7 @@ jobs:
       - uses: ./.github/actions/android-setup
         with:
           cache-key: maestro
-          # Builds the debug app only: its Gradle entry would be the newest on main and starve the lint and test jobs (#2784).
+          # Builds the debug app only: its Gradle entry would be the newest on main and starve the lint and test jobs (#2784). A job that stops saving needs its job id in cache-warm.yml's prune list.
           save-gradle-home: "false"
 
       - name: Build the debug APK
@@ -154,7 +154,7 @@ jobs:
       - uses: ./.github/actions/android-setup
         with:
           cache-key: maestro-mail
-          # Builds the debug app only: its Gradle entry would be the newest on main and starve the lint and test jobs (#2784).
+          # Builds the debug app only: its Gradle entry would be the newest on main and starve the lint and test jobs (#2784). A job that stops saving needs its job id in cache-warm.yml's prune list.
           save-gradle-home: "false"
 
       - name: Build the debug APK
