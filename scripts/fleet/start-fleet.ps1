@@ -208,7 +208,7 @@ function Get-OversizeSessionMB([string] $SessionDir, [string] $Id, [long] $MaxBy
     $f = Join-Path $SessionDir "$Id.jsonl"
     if (-not (Test-Path -LiteralPath $f)) { return 0 }
     $len = (Get-Item -LiteralPath $f).Length
-    if ($len -gt $MaxBytes) { return [math]::Round($len / 1MB) }
+    if ($len -gt $MaxBytes) { return [math]::Ceiling($len / 1MB) }
     return 0
 }
 
@@ -817,10 +817,6 @@ function Watch-SeatProcesses([string[]] $Seats, [int[]] $Before, [double] $Timeo
     }
 }
 
-# Has the seat in $SessionDir taken its first prompt (#2641)? True when a session file written since $Launch
-# ends in an assistant entry whose timestamp is after $Launch. Only the last $TailBytes of each such file are
-# read (the files run to tens of MB), so the first line of the tail may be cut and is skipped. Reads no
-# content beyond the two fields; nothing is printed.
 function ConvertTo-UtcTimestamp($Value) {
     # pwsh's ConvertFrom-Json turns an ISO string into a [datetime] (local before 7.5): convert it, never re-read it as text.
     if ($Value -is [datetime]) { return $Value.ToUniversalTime() }
@@ -828,6 +824,10 @@ function ConvertTo-UtcTimestamp($Value) {
     if ([datetime]::TryParse("$Value", [Globalization.CultureInfo]::InvariantCulture, [Globalization.DateTimeStyles]::AdjustToUniversal -bor [Globalization.DateTimeStyles]::AssumeUniversal, [ref] $t)) { return $t }
     return $null
 }
+# Has the seat in $SessionDir taken its first prompt (#2641)? True when a session file written since $Launch
+# holds an assistant entry (in its tail) whose timestamp is after $Launch. Only the last $TailBytes of each such file are
+# read (the files run to tens of MB), so the first line of the tail may be cut and is skipped. Reads no
+# content beyond the two fields; nothing is printed.
 function Test-SeatTookPrompt([string] $SessionDir, [datetime] $Launch, [int[]] $TailSizes = @(262144, 16777216)) {
     if (-not $SessionDir -or -not (Test-Path -LiteralPath $SessionDir)) { return $false }
     foreach ($f in @(Get-ChildItem -LiteralPath $SessionDir -Filter '*.jsonl' -File | Where-Object { $_.LastWriteTimeUtc -ge $Launch })) {

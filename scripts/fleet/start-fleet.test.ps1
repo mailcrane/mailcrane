@@ -417,9 +417,7 @@ Check ((ConvertTo-UtcTimestamp $loc) -eq [datetime]::SpecifyKind([datetime]'2026
 $sess2 = Join-Path $tmp 'prompt-sessions2'
 New-Item -ItemType Directory -Force -Path $sess2 | Out-Null
 $l2 = [datetime]::UtcNow.AddSeconds(-30)
-[IO.File]::WriteAllText((Join-Path $sess2 'b.jsonl'), ('{"type":"assistant","timestamp":"' + (& $iso $l2.AddSeconds(5)) + '"}' + "`
-" + '{"type":"user","message":"' + ('y' * 400000) + '"}' + "`
-"), $utf8)
+[IO.File]::WriteAllText((Join-Path $sess2 'b.jsonl'), ('{"type":"assistant","timestamp":"' + (& $iso $l2.AddSeconds(5)) + '"}' + "`n" + '{"type":"user","message":"' + ('y' * 400000) + '"}' + "`n"), $utf8)
 Check (Test-SeatTookPrompt $sess2 $l2) 'an assistant entry followed by a 400 KB entry is still found (bigger tail)'
 $wiring = Get-Content -Raw -LiteralPath (Join-Path $PSScriptRoot 'start-fleet.ps1')
 Check ($wiring -match '(?s)\$isUnattended -and \$resumeId -and \$still -contains \$Restart.*?try \{.*?Get-FreshStartRefusal.*?Close-SeatWindowOnly \$Restart.*?\$resumeId = .*?Start-SeatWindow \$Restart .*?RESTART: \$Restart resumed session never took its first prompt; started a fresh session.*?Wait-SeatsTookPrompt @\(\$Restart\)') 'an unattended restart whose resumed session never took its prompt closes the window, starts once with no --resume, says so and checks the fresh session (#2736)'
