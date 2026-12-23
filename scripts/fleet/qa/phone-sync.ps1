@@ -5,7 +5,7 @@ Keeps the maintainer's phone on main's newest debug APK (#2688).
 .DESCRIPTION
     scripts/fleet/qa/phone-sync.ps1 [-DryRun] [-ArtifactDir <folder>] [-StateFile <file>]
 
-QA runs it at each wake-up, and a missing phone never holds the wake up: `adb devices` gets 5 s, and a hang, a failure or no phone prints `PHONE: absent` and exits 0 (#2642; the install waits in the state file, so the first wake with the phone back installs the newest APK). It reads `adb devices` and picks the devices that are not emulators (ro.kernel.qemu
+QA runs it at each wake-up, and a missing phone never holds the wake up: `adb devices` gets 5 s, and a hang (also of a getprop) or no phone prints `PHONE: absent` / not ready and exits 0, while a failing adb still exits 2 (#2642; the install waits in the state file, so the first wake with the phone back installs the newest APK). It reads `adb devices` and picks the devices that are not emulators (ro.kernel.qemu
 and ro.boot.qemu both not 1: the opposite of Resolve-QaDevice). No phone, or only emulators: prints "no phone",
 exits 0. Two phones: refused (which one is meant is not guessed). A device that is `unauthorized`, `offline` or
 not answering getprop is "not ready", exit 0 (never taken for the phone).
@@ -40,10 +40,10 @@ function Say([string] $Text) { [Console]::Out.WriteLine("${QaName}: $Text") }
 # ---- the phone
 # `adb devices` gets 5 s (#2642): a hung adb (it starts the server when it is down) counts as no phone, so a
 # missing phone never holds up QA's wake. Output goes to a file, so a server the call leaves running holds no pipe.
-function Get-AdbDevices([int] $Seconds = 5) {
+function Get-AdbBounded([string[]] $AdbArgs, [int] $Seconds = 5) {
     $o = [IO.Path]::GetTempFileName(); $e = [IO.Path]::GetTempFileName()
     try {
-        $p = Start-Process -FilePath $adbExe -ArgumentList 'devices' -NoNewWindow -PassThru -RedirectStandardOutput $o -RedirectStandardError $e
+        $p = Start-Process -FilePath $adbExe -ArgumentList $AdbArgs -NoNewWindow -PassThru -RedirectStandardOutput $o -RedirectStandardError $e
         $null = $p.Handle   # keeps the exit code readable
         if (-not $p.WaitForExit($Seconds * 1000)) {
             try { & taskkill.exe /PID $p.Id /T /F *>$null } catch { }
@@ -55,11 +55,9 @@ function Get-AdbDevices([int] $Seconds = 5) {
     } catch { return [pscustomobject]@{ Code = -1; Out = ''; TimedOut = $false } }
     finally { Remove-Item -LiteralPath $o, $e -Force -ErrorAction SilentlyContinue }
 }
-$d = Get-AdbDevices 5
-if ($d.TimedOut -or $d.Code -ne 0) {
-    Say "PHONE: absent (adb devices $(if ($d.TimedOut) { 'did not answer in 5 s' } else { "failed, exit $($d.Code)" })); nothing done."
-    exit 0
-}
+$d = Get-AdbBounded @('devices') 5
+if ($d.TimedOut) { Say 'PHONE: absent (adb devices did not answer in 5 s); nothing done.'; exit 0 }
+if ($d.Code -ne 0) { Exit-Refused "adb devices failed (exit $($d.Code))." }
 $listed = @()
 foreach ($line in ($d.Out -split "`n")) {
     $m = [regex]::Match($line.Trim(), '^(\S+)\s+(\S+)$')
@@ -74,9 +72,9 @@ foreach ($dev in $listed) {
     if ($dev.State -eq 'device') {
         # A phone only when both getprop calls ran and neither says 1; a failed call (a booting or flaky
         # emulator) is "not ready", never a phone (#2692 review).
-        $q1 = Invoke-Adb $dev.Serial @('shell', 'getprop', 'ro.kernel.qemu')
-        $q2 = Invoke-Adb $dev.Serial @('shell', 'getprop', 'ro.boot.qemu')
-        if ($q1.Code -ne 0 -or $q2.Code -ne 0) { $notReady += [pscustomobject]@{ Serial = $dev.Serial; State = 'not answering getprop' } }
+        $q1 = Get-AdbBounded @('-s', $dev.Serial, 'shell', 'getprop', 'ro.kernel.qemu') 5
+        $q2 = Get-AdbBounded @('-s', $dev.Serial, 'shell', 'getprop', 'ro.boot.qemu') 5
+        if ($q1.Code -ne 0 -or $q2.Code -ne 0 -or $q1.TimedOut -or $q2.TimedOut) { $notReady += [pscustomobject]@{ Serial = $dev.Serial; State = 'not answering getprop' } }
         elseif ($q1.Out -ne '1' -and $q2.Out -ne '1') { $phones += $dev }
     } elseif ($dev.State -eq 'unauthorized') {
         $unauth += $dev
