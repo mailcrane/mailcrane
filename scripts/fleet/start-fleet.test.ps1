@@ -510,19 +510,19 @@ New-Item -ItemType Directory -Force -Path $sess8 | Out-Null
 $id8 = 'a1b2c3d4-0000-0000-0000-000000000001'
 Check (Test-SeatTookPrompt $sess8 $l7 $id8 $null) 'a resume with no snapshot keeps the old rule: any new file counts (#2785)'
 Check (-not (Test-SeatTookPrompt $sess8 $l7 $id8 $null -Snapshot @() -SeatName 'mailbot.lead')) 'a resume: a foreign new session with an assistant entry is not this seat (#2785; true before the fix)'
-[IO.File]::WriteAllText((Join-Path $sess8 'fork.jsonl'), ((& $title 'mailbot.lead') + "`
-" + $asst7 + "`
-"), $utf8)
+[IO.File]::WriteAllText((Join-Path $sess8 'fork.jsonl'), ((& $title 'mailbot.lead') + "`n" + $asst7 + "`n"), $utf8)
 Check (Test-SeatTookPrompt $sess8 $l7 $id8 $null -Snapshot @() -SeatName 'mailbot.lead') 'a resume that forks into a new file named for the seat counts (#2785)'
 Check (-not (Test-SeatTookPrompt $sess8 $l7 $id8 $null -Snapshot @('fork.jsonl') -SeatName 'mailbot.lead')) 'a resume: a named file already in the snapshot does not count (#2785)'
 $sess9 = Join-Path $tmp 'prompt-sessions9'
 New-Item -ItemType Directory -Force -Path $sess9 | Out-Null
-[IO.File]::WriteAllText((Join-Path $sess9 "$id8.jsonl"), ($asst7 + "`
-"), $utf8)
-[IO.File]::WriteAllText((Join-Path $sess9 'foreign.jsonl'), ((& $title 'someone else') + "`
-" + $asst7 + "`
-"), $utf8)
+[IO.File]::WriteAllText((Join-Path $sess9 "$id8.jsonl"), ($asst7 + "`n"), $utf8)
+[IO.File]::WriteAllText((Join-Path $sess9 'foreign.jsonl'), ((& $title 'someone else') + "`n" + $asst7 + "`n"), $utf8)
 Check (Test-SeatTookPrompt $sess9 $l7 $id8 $null -Snapshot @("$id8.jsonl") -SeatName 'mailbot.lead') 'a resume: its own file counts though it is in the snapshot and unnamed (#2785)'
+[IO.File]::WriteAllText((Join-Path $sess9 'fork1.jsonl'), ((& $title 'mailbot.lead') + "`n" + $asst7 + "`n"), $utf8)
+[IO.File]::WriteAllText((Join-Path $sess9 'fork2.jsonl'), ((& $title 'mailbot.lead') + "`n" + $asst7 + "`n"), $utf8)
+Check (Test-SeatTookPrompt $sess9 $l7 $id8 @{} -Snapshot @() -SeatName 'mailbot.lead' 3>$null) 'a resume: two new named files do not hide the own file''s assistant entry (#2785)'
+Remove-Item (Join-Path $sess9 "$id8.jsonl")
+Check (-not (Test-SeatTookPrompt $sess9 $l7 $id8 @{} -Snapshot @() -SeatName 'mailbot.lead' 3>$null)) 'a resume with no own file and two new named files is ambiguous: not confirmed (#2785)'
 Check ($wiring -match '(?s)Get-OversizeSessionMB \(Get-SessionDir \$seatDir\) \$resumeId.*?\$resumeId = ') 'an oversize session is dropped before the resume id is used (#2736)'
 Check (([regex]::Matches($wiring, 'Start-SeatWindow \$seat ''''')).Count -eq 1) 'the fresh session is started from one place, not in a loop (#2736)'
 Check ($wiring -match '(?s)if \(\$Restart -and \$baselineRead\).*?-in ''up'', ''up-unchecked''.*?Wait-SeatsTookPrompt \$running \$extraWait') "the prompt check runs only with -Restart, for running seats, after the watch (#2641)"
