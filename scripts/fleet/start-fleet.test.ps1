@@ -475,9 +475,39 @@ $l2 = [datetime]::UtcNow.AddSeconds(-30)
 Check (Test-SeatTookPrompt $sess2 $l2) 'an assistant entry followed by a 400 KB entry is still found (bigger tail)'
 $wiring = Get-Content -Raw -LiteralPath (Join-Path $PSScriptRoot 'start-fleet.ps1')
 Check ($wiring -match '(?s)Test-FreshStartRetryApplies \$still \$isUnattended \$resumeId \$Restart.*?try \{.*?Invoke-FreshStartRetry \$Restart \$launchedAt \$resumeId.*?catch \{ Stop-Fleet "the fresh session of mailbot') 'the main flow calls the retry function inside the try that wraps a failure in Stop-Fleet (#2736, #2756)'
-Check ($wiring -match '(?s)\$promptState = @\{\}.*?Test-SeatTookPrompt .*?\$launchedAt \$resumeId \$promptState.*?\$script:promptState = @\{\}; Start-SeatWindow \$seat') 'the scan records are per watch and reset in the fresh launch (#2754)'
+Check ($wiring -match '(?s)\$promptState = @\{\}.*?Test-SeatTookPrompt .*?\$launchedAt \$resumeId \$promptState.*?\$script:promptState = @\{\}; .*?Start-SeatWindow \$seat') 'the scan records are per watch and reset in the fresh launch (#2754)'
 Check ($wiring -match '(?s)Invoke-FreshStartRetry \$Restart.*?Test-SeatTookPrompt \$promptDir \$at \$resumeId \$script:promptState') 'the refusal check uses the same owner rule (#2753)'
-Check ($wiring -match 'Wait-SeatsTookPrompt @\(\$Restart\) \$extraWait \{ param\(\$seat\) Test-SeatTookPrompt \$promptDir \$at '''' \$script:promptState') 'the fresh session is checked with no resumed id and the reset state (#2753, #2754)'
+Check ($wiring -match 'Wait-SeatsTookPrompt @\(\$Restart\) \$extraWait \{ param\(\$seat\) Test-SeatTookPrompt \$promptDir \$at '''' \$script:promptState -Snapshot \$script:freshSnapshot -SeatName "mailbot\.\$Restart"') 'the fresh session is checked with no resumed id, the reset state, the snapshot and the seat name (#2753, #2754, #2773)'
+Check ($wiring -match '(?s)\$script:freshSnapshot = Get-SessionSnapshot \$promptDir; Start-SeatWindow \$seat') 'the retry takes its snapshot just before the fresh launch (#2773)'
+Check ($wiring -match '(?s)\$snapshots\[\$seat\] = Get-SessionSnapshot .*?Start-SeatWindow \$seat \$resumeId.*?-Snapshot \$snapshots\[\$seat\] -SeatName "mailbot\.\$seat"') 'the first launch snapshots each seat folder before its window opens, and the check gets it (#2773)'
+# #2773: with no resume id, only this seat's own new, named session counts.
+$sess7 = Join-Path $tmp 'prompt-sessions7'
+New-Item -ItemType Directory -Force -Path $sess7 | Out-Null
+$l7 = [datetime]::UtcNow.AddSeconds(-30)
+$asst7 = '{"type":"assistant","timestamp":"' + (& $iso $l7.AddSeconds(5)) + '"}'
+$title = { param($n) '{"type":"custom-title","customTitle":"' + $n + '","sessionId":"s"}' }
+[IO.File]::WriteAllText((Join-Path $sess7 'before.jsonl'), ((& $title 'mailbot.lead') + "`n" + $asst7 + "`n"), $utf8)   # in the snapshot
+$snap7 = Get-SessionSnapshot $sess7
+Check ($snap7 -contains 'before.jsonl' -and $snap7.Count -eq 1) 'the snapshot lists the folder''s session file names'
+Check ((Get-SessionSnapshot (Join-Path $tmp 'no-such-dir-7')).Count -eq 0) 'a missing folder gives an empty snapshot'
+[IO.File]::WriteAllText((Join-Path $sess7 'foreign.jsonl'), ((& $title 'someone else') + "`n" + $asst7 + "`n"), $utf8)
+[IO.File]::WriteAllText((Join-Path $sess7 'unnamed.jsonl'), ($asst7 + "`n"), $utf8)
+Check (-not (Test-SeatTookPrompt $sess7 $l7 '' $null -Snapshot $snap7 -SeatName 'mailbot.lead')) 'a foreign or unnamed new session with an assistant entry is not this seat (#2773)'
+Check (Test-SeatTookPrompt $sess7 $l7 '' $null) 'without a snapshot the old rule still counts that foreign file (the oracle: this returned true before the fix)'
+[IO.File]::WriteAllText((Join-Path $sess7 'own.jsonl'), ((& $title 'mailbot.lead') + "`n" + $asst7 + "`n"), $utf8)
+Check (Test-SeatTookPrompt $sess7 $l7 '' $null -Snapshot $snap7 -SeatName 'mailbot.lead') 'the seat''s own new named session counts beside an unrelated new one (#2773)'
+Check (-not (Test-SeatTookPrompt $sess7 $l7 '' $null -Snapshot $snap7 -SeatName 'mailbot.qa')) 'another seat''s name does not match (#2773)'
+Check (-not (Test-SeatTookPrompt $sess7 $l7 '' $null -Snapshot ($snap7 + 'own.jsonl') -SeatName 'mailbot.lead')) 'a file in the snapshot never counts, even named with an assistant entry (#2773)'
+[IO.File]::WriteAllText((Join-Path $sess7 'own2.jsonl'), ((& $title 'mailbot.lead') + "`n" + $asst7 + "`n"), $utf8)
+$st7 = @{}
+$r7 = Test-SeatTookPrompt $sess7 $l7 '' $st7 -Snapshot $snap7 -SeatName 'mailbot.lead' 3>&1
+Check (-not ($r7 | Where-Object { $_ -eq $true }) -and (@($r7 | Where-Object { $_ -is [System.Management.Automation.WarningRecord] }).Count -eq 1)) 'two new files named for the seat are ambiguous: not confirmed, with one warning (#2773)'
+$r7b = Test-SeatTookPrompt $sess7 $l7 '' $st7 -Snapshot $snap7 -SeatName 'mailbot.lead' 3>&1
+Check (@($r7b | Where-Object { $_ -is [System.Management.Automation.WarningRecord] }).Count -eq 0) 'the ambiguity is warned once per watch (#2773)'
+$sess8 = Join-Path $tmp 'prompt-sessions8'
+New-Item -ItemType Directory -Force -Path $sess8 | Out-Null
+[IO.File]::WriteAllText((Join-Path $sess8 'foreign.jsonl'), ((& $title 'someone else') + "`n" + $asst7 + "`n"), $utf8)
+Check (Test-SeatTookPrompt $sess8 $l7 'a1b2c3d4-0000-0000-0000-000000000001' $null -Snapshot @() -SeatName 'mailbot.lead') 'a resume id keeps the resume rule: the snapshot rule is not used (#2773)'
 Check ($wiring -match '(?s)Get-OversizeSessionMB \(Get-SessionDir \$seatDir\) \$resumeId.*?\$resumeId = ') 'an oversize session is dropped before the resume id is used (#2736)'
 Check (([regex]::Matches($wiring, 'Start-SeatWindow \$seat ''''')).Count -eq 1) 'the fresh session is started from one place, not in a loop (#2736)'
 Check ($wiring -match '(?s)if \(\$Restart -and \$baselineRead\).*?-in ''up'', ''up-unchecked''.*?Wait-SeatsTookPrompt \$running \$extraWait') "the prompt check runs only with -Restart, for running seats, after the watch (#2641)"
