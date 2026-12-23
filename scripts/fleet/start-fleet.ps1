@@ -1081,7 +1081,8 @@ function Get-WorktreeSettings([string] $Path, [string] $Seat) {
     # Review and QA run the PR branch, whose own .claude/settings.json Claude Code reads too (#2771): restored from main's before each call.
     if ($Seat -in 'review', 'qa') {
         $checkFolder = Get-BranchCheckFolder $Seat ([bool]$Restart)
-        if ($checkFolder) { Add-Guard $settings 'branch-settings-check.ps1' $checkFolder }
+        # No folder (a -Restart, the copy lacks the file): the hook still names the trusted path, so it blocks until it is there.
+        Add-Guard $settings 'branch-settings-check.ps1' $(if ($checkFolder) { $checkFolder } else { Get-TrustedFleetScripts })
     }
     $listFolder = Get-SeatScriptFolder 'seat-permissions.json' $Seat
     Add-SeatPermissions $settings ((Join-Path $listFolder 'seat-permissions.json') -replace '/', '\') $Seat (Get-TrustedFleetScripts)
@@ -1102,19 +1103,16 @@ function Get-SeatScriptFolder([string] $Name, [string] $Seat = '') {
     return ((Join-Path $root 'scripts\fleet') -replace '\\', '/')
 }
 
-# Where branch-settings-check.ps1 is read from (#2771): the trusted copy, like the guards. A start stops when the copy lacks it
-# (Get-SeatScriptFolder). A -Restart never stops for it, so an unattended restart still works while the copy is older than
-# the script: it warns and uses the main checkout's copy, or, when that lacks it too, returns $null (no check, no hook).
+# Where branch-settings-check.ps1 is read from (#2771): the trusted copy only, never the main checkout (a branch's copy would
+# decide what review and QA may run). A start stops when the copy lacks it (Get-SeatScriptFolder). A -Restart never stops for
+# it, so an unattended restart still works while the copy is older than the script: it warns and returns $null, and the caller
+# skips the user-settings check and the start-time check but still installs the hook on the trusted path, which blocks every
+# call (fails closed, see Add-Guard) until the copy has the file.
 function Get-BranchCheckFolder([string] $Seat, [bool] $IsRestart) {
     if (-not $IsRestart) { return (Get-SeatScriptFolder 'branch-settings-check.ps1' $Seat) }
     $t = Get-TrustedFleetScripts
     if (Test-Path -LiteralPath (Join-Path $t 'branch-settings-check.ps1') -PathType Leaf) { return $t }
-    $own = (Join-Path $root 'scripts\fleet') -replace '\\', '/'
-    if (Test-Path -LiteralPath (Join-Path $root 'scripts\fleet\branch-settings-check.ps1') -PathType Leaf) {
-        Write-Warning "start-fleet: the trusted copy has no branch-settings-check.ps1 ($t); this restart reads it from the main checkout (#2771)"
-        return $own
-    }
-    Write-Warning "start-fleet: branch-settings-check.ps1 is in neither the trusted copy ($t) nor the main checkout, so this restart skips the user-settings check and the branch-settings hook for mailbot.$Seat (#2771)"
+    Write-Warning "start-fleet: the trusted copy has no branch-settings-check.ps1 ($t), so this restart skips the user-settings check and the start-time check for mailbot.$Seat, and its hook blocks every command until the copy has the file (#2771)"
     return $null
 }
 # The fleet's guards as PreToolUse hooks, in the seats' local settings only, so the fleet's rules never
@@ -1367,6 +1365,7 @@ try {
 # The user's settings file is read by every seat and start-fleet's filter never sees it (#2771): a review or QA start
 # with a line or hook in it that runs a relative or fleet path, or a broad pattern, stops (exit 1), naming each one.
 # Nothing edits the file. The checker is the trusted copy's, not the checkout's.
+$checkFile = ''
 $checkSeat = @($Seats | Where-Object { $_ -in 'review', 'qa' }) | Select-Object -First 1
 if ($checkSeat) {
     $checkFolder = Get-BranchCheckFolder $checkSeat ([bool]$Restart)
@@ -1402,6 +1401,12 @@ function Initialize-Worktree([string] $Seat) {
         } else {
             Copy-Item (Join-Path $root $f) $dest -Force
         }
+    }
+    # The worktree sits on the last PR checked out, and Claude Code reads its .claude/settings.json at session start (#2771):
+    # main's copy goes back before the window opens, so a branch's hooks never load. Only when the checker was read.
+    if ($Seat -in 'review', 'qa' -and $script:checkFile) {
+        $r = Invoke-BranchSettingsCheck $wt 'origin/main'
+        foreach ($n in $r.Notes) { Write-Host "  mailbot.${Seat}: $n" }
     }
     return $wt
 }

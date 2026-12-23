@@ -9,8 +9,9 @@ branch can add `"allow": ["Bash(scripts/fleet/*)"]` or a hook and have its own s
 start-fleet's own settings.local.json). Two checks, both treating the file as hostile:
 
   - As a hook (no parameters, installed by start-fleet in the review and QA seats' settings.local.json through Add-Guard):
-    before every Bash or PowerShell call, read the worktree's .claude/settings.json. If it has an unsafe line, write
-    origin/main's copy over it (never committed; the file is deleted when main has none), and say so on stderr. The
+    before every Bash or PowerShell call, read the worktree's .claude/settings.json. If it differs from
+    origin/main's copy at all, write main's copy over it (never committed; the file is deleted when main has none), and exit 2 on
+    that call (stderr says why), so the call doesn't run under the branch's file; the next call finds a clean one. The
     choice of restoring over refusing a checkout: no script owns the checkout (the seats run `gh pr checkout`), so a
     refusal would have to be a hook anyway, and a restore keeps the seat working on a branch that touches the file; the
     reviewer still sees the PR's own change to it in `gh pr diff`. A tracked .claude/settings.local.json is reported, not
@@ -23,9 +24,8 @@ path or a script file, an interpreter with a wildcard, `-File`, `-Command` or a 
 path (forward or back slashes), and invalid JSON (a parse error counts: comments, a BOM-less truncation). In the branch's
 file also every hook, and every setting that runs a command (statusLine, apiKeyHelper and the like).
 
-Known limits: Claude Code reads hooks once at session start, so a branch hook added by a later checkout does not fire in that
-session (allow lines are what a checkout can change live, and those are restored before the next call); a restored file
-differs from HEAD, so before `gh pr checkout` of a branch that also edits it, run `git checkout -- .claude/settings.json`.
+start-fleet runs the same check on the seat's worktree before the review or QA window opens (start and -Restart), so a branch
+hook left by the last checkout never loads. Claude Code reads hooks once at session start, so one a later checkout adds does not\nfire in that session. A restored file differs from HEAD, so before `gh pr checkout` of a branch that also edits it, run both in ONE call: `git checkout -- .claude/settings.json && gh pr checkout N` (as its own call the branch's file would come back and the next call would be refused).
 #>
 param([string] $Worktree = '', [string] $Ref = 'origin/main')
 $ErrorActionPreference = 'Stop'
@@ -123,10 +123,22 @@ function Invoke-BranchSettingsCheck([string] $Worktree, [string] $Ref = 'origin/
     $file = Join-Path $Worktree '.claude\settings.json'
     if (Test-Path -LiteralPath $file -PathType Leaf) {
         try { $text = [IO.File]::ReadAllText($file, [Text.Encoding]::UTF8) } catch { $text = '' }
-        $problems = @(Get-UnsafeSettingsLines $text -Branch)
-        if ($problems.Count -gt 0) {
-            $mainText = & git -C $Worktree show "${Ref}:.claude/settings.json" 2>$null
-            if ($LASTEXITCODE -eq 0) {
+        # A ref that can't be read is not 'main has no file': nothing is touched then.
+        & git -C $Worktree rev-parse --verify --quiet "${Ref}^{commit}" 2>$null | Out-Null
+        if ($LASTEXITCODE -ne 0) {
+            $notes.Add("$Ref can't be read in $Worktree, so its .claude/settings.json isn't checked")
+            return [pscustomobject]@{ Problems = @(); Restored = $false; Notes = $notes.ToArray() }
+        }
+        $mainText = & git -C $Worktree show "${Ref}:.claude/settings.json" 2>$null
+        $mainOk = ($LASTEXITCODE -eq 0)
+        # Whatever differs from main's copy is replaced (main's has no allow line and no hook, and no pattern list can know
+        # every command that runs branch code: find -exec, git -c, rg --pre, a marketplace). Line endings and a BOM don't count.
+        $norm = { param($s) ("$s" -replace "^\uFEFF", '' -replace "`r`n", "`n").TrimEnd() }
+        $differs = (-not $mainOk) -or ((& $norm $text) -cne (& $norm ((@($mainText) -join "`n"))))
+        if ($differs) {
+            $problems = @(Get-UnsafeSettingsLines $text -Branch)
+            if ($problems.Count -eq 0) { $problems = @("differs from $Ref's copy") }
+            if ($mainOk) {
                 [IO.File]::WriteAllText($file, ((@($mainText) -join "`n") + "`n"), (New-Object Text.UTF8Encoding $false))
                 $notes.Add("restored $Ref's .claude/settings.json over the branch's (never committed)")
             } else {
@@ -137,19 +149,24 @@ function Invoke-BranchSettingsCheck([string] $Worktree, [string] $Ref = 'origin/
         }
     }
     $tracked = "$(& git -C $Worktree ls-files -- .claude/settings.local.json)".Trim()
-    if ($tracked) { $notes.Add("the branch tracks .claude/settings.local.json, which would replace start-fleet's filtered file; not fixed here") }
+    if ($tracked) { $notes.Add("the branch tracks .claude/settings.local.json, which would replace start-fleet's filtered file; not fixed here (#2776)") }
     return [pscustomobject]@{ Problems = $problems; Restored = $restored; Notes = $notes.ToArray() }
 }
 
 if ($MyInvocation.InvocationName -eq '.') { return }
 
-# Hook mode: always lets the call through (a restore failure included), so a bad branch can't lock a seat out of git switch.
+# Hook mode: exits 2 on the call that restored the file, so that call doesn't run under the branch's file; the next call finds
+# main's copy and exits 0. Any other failure lets the call through, so a bad branch can't lock a seat out of git switch.
+$code = 0
 try {
+    # The seat's own project directory, not the cwd (a shell that moved into another worktree must not change that one).
+    if (-not $Worktree) { $Worktree = $env:CLAUDE_PROJECT_DIR }
     if (-not $Worktree) { $Worktree = "$(& git rev-parse --show-toplevel 2>$null)".Trim() }
     if ($Worktree) {
         $r = Invoke-BranchSettingsCheck $Worktree $Ref
         foreach ($p in $r.Problems) { [Console]::Error.WriteLine("branch-settings-check: the branch's .claude/settings.json: $p") }
         foreach ($n in $r.Notes) { [Console]::Error.WriteLine("branch-settings-check: $n") }
+        if ($r.Restored) { [Console]::Error.WriteLine('branch-settings-check: this call was refused because the branch changed the settings file; run it again.'); $code = 2 }
     }
 } catch { [Console]::Error.WriteLine("branch-settings-check: $($_.Exception.Message)") }
-exit 0
+exit $code
