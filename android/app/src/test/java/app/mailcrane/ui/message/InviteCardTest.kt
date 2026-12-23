@@ -104,7 +104,8 @@ class InviteCardTest {
     @Test
     fun anOrganiserFromAnotherOrganisationNamesTheSenderAndKeepsTheButtons() {
         val sent = mutableListOf<Pair<InviteAnswer, String>>()
-        show(card(organiserSender = OrganiserSender.OtherOrganisation("mallory@example.com"))) { a, text -> sent += a to text }
+        val invite = card(organiserSender = OrganiserSender.OtherOrganisation("mallory@example.com"))
+        show(invite) { a, text -> sent += a to text }
         compose.onNodeWithTag(INVITE_ORGANISER_MISMATCH).assertExists()
         assertFalse(shown(INVITE_SENT_BY))
         compose.onNodeWithText("Sent by \u2066mallory@example.com\u2069, not by the organiser").assertExists()
@@ -135,7 +136,8 @@ class InviteCardTest {
     @Test
     fun anotherAddressOfTheOrganisersOrganisationIsNamedWithoutAWarning() {
         val sent = mutableListOf<Pair<InviteAnswer, String>>()
-        show(card(organiserSender = OrganiserSender.SameOrganisation("mallory@example.com"))) { a, text -> sent += a to text }
+        val invite = card(organiserSender = OrganiserSender.SameOrganisation("mallory@example.com"))
+        show(invite) { a, text -> sent += a to text }
         compose.onNodeWithTag(INVITE_SENT_BY).assertExists()
         compose.onNodeWithText("Sent by \u2066mallory@example.com\u2069").assertExists()
         assertFalse(shown(INVITE_ORGANISER_MISMATCH))
