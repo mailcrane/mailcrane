@@ -86,6 +86,8 @@ Gmail's servers are set by Google, and a JMAP account's server comes from its ad
 - Search, including attachment file names.
 - Notifications for new mail, with Archive and Mark read on the notification. There's also an Always-on sync setting, and push wake-ups through a UnifiedPush app.
 - Share and Print a message, a home-screen widget, and an app lock.
+- Calendar invites: a message with an invitation shows a card with the event, and you can reply Accept, Maybe or Decline, or add it to your calendar.
+- Read receipts: when a sender asks for one, a card appears, and nothing is sent unless you tap **Send receipt**. You can also ask for one when you write a message.
 
 ## Known gaps
 
@@ -97,9 +99,9 @@ These are known and tracked. You don't need to report them, but tell us on the i
 - **Notifications when the app is closed** haven't been tested for battery use and missed mail on real phones yet ([#53](https://github.com/mailcrane/mailcrane/issues/53)).
 - **Search** doesn't find mail that's still waiting in the Outbox ([#1302](https://github.com/mailcrane/mailcrane/issues/1302)).
 - **Screen readers and very large text** have gaps. The full accessibility pass comes after the alpha ([#68](https://github.com/mailcrane/mailcrane/issues/68)).
-- **OpenPGP** encryption has no settings screen or compose switches yet, so you can't use it ([#529](https://github.com/mailcrane/mailcrane/issues/529)). **S/MIME** comes after the alpha.
+- **OpenPGP and S/MIME** encryption are built but unfinished. Their screens (**Settings → Advanced → OpenPGP keys** and **S/MIME certificates**) and the **Encrypt** and **Sign** switches in compose are on in the nightly test build only ([#529](https://github.com/mailcrane/mailcrane/issues/529)). Don't depend on them for anything you can't afford to get wrong.
 - **Rare edge cases**: folders renamed or deleted on another device, look-alike folder names, colour flags across devices, and deliberately hostile servers. They're fixed in alpha updates.
-- **Coming in the first alpha updates:** calendar invites ([#263](https://github.com/mailcrane/mailcrane/issues/263)), templates and canned replies ([#253](https://github.com/mailcrane/mailcrane/issues/253)), settings backup to an encrypted file ([#254](https://github.com/mailcrane/mailcrane/issues/254)), an attachments browser ([#261](https://github.com/mailcrane/mailcrane/issues/261)) and read receipts ([#264](https://github.com/mailcrane/mailcrane/issues/264)).
+- **Coming in the first alpha updates:** templates and canned replies ([#253](https://github.com/mailcrane/mailcrane/issues/253)), settings backup to an encrypted file ([#254](https://github.com/mailcrane/mailcrane/issues/254)) and an attachments browser ([#261](https://github.com/mailcrane/mailcrane/issues/261)).
 
 ## Reporting a bug
 
