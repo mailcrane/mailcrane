@@ -341,11 +341,14 @@ function Test-UnsafeAllowLine([string] $Line) {
     if ($Line -match $script:fleetPathPattern) { return $true }
     $inner = if ($Line -match '^(?:Bash|PowerShell)\((.*)\)$') { $Matches[1] } else { $Line }
     if ($inner.Trim() -eq '' -or $inner.TrimStart().StartsWith('*')) { return $true }
-    if ($inner -match '^\s*(powershell|pwsh|bash|sh|cmd|node|python3?|npm|npx|make)(\.exe)?(\s+-{1,2}[A-Za-z]+)*(\s+\*)?\s*$') { return $true }
+    if ($Line -match '(^|/)\.\.(/|\)|$)') { return $true }   # a ".." walks out of the trusted folder it follows
+    # An interpreter whose arguments end in a wildcard runs any script (-File *, -Command *, -ExecutionPolicy Bypass -File *),
+    # unless the line names the trusted folder (<T>) before it.
+    if ($inner -match '^\s*(powershell|pwsh|bash|sh|cmd|node|python3?|npm|npx|make)(\.exe)?(\s|$)' -and $inner -notmatch '<T>' -and $inner -match '(^|\s)\S*\*\s*$|^\s*\w+(\.exe)?\s*$') { return $true }
     foreach ($tok in @($inner -split '[\s"''()]+' | Where-Object { $_ -match '[*?]' })) {
         if ($tok -match '(?i)\.(ps1|sh)') { return $true }
         if ($tok -notmatch '/') { continue }
-        foreach ($seg in @($tok -split '/' | Where-Object { $_ -match '[*?]' })) {
+        foreach ($seg in @($tok -split '/' | Where-Object { $_ -match '[*?]' -and $_ -notmatch '^\*+$' })) {
             $re = '^' + ([regex]::Escape($seg) -replace '\\\*', '.*' -replace '\\\?', '.') + '$'
             if ('scripts' -match $re -or 'fleet' -match $re) { return $true }
         }
@@ -365,7 +368,7 @@ function Remove-RelativeFleetAllow($Settings, [string] $Seat, [string] $TrustedD
     foreach ($line in @($allow.Value)) {
         if ($line -is [string] -and $line -match '^(Bash|PowerShell)(\(|$)') {
             $norm = $line -replace '\\', '/'
-            if ($own) { $norm = [regex]::Replace($norm, $own, '', 'IgnoreCase') }
+            if ($own) { $norm = [regex]::Replace($norm, $own, '<T>', 'IgnoreCase') }
             if (Test-UnsafeAllowLine $norm) { $dropped++; $script:droppedFleetLines.Add($line); continue }
         }
         $kept.Add($line)
@@ -375,24 +378,30 @@ function Remove-RelativeFleetAllow($Settings, [string] $Seat, [string] $TrustedD
 }
 
 # The copied hook and MCP server commands that name the checkout's scripts/fleet, relative or absolute or via a variable (the same root cause, #2711),
-# as "where: command" strings, for the start's warning. Not dropped: the lead decides.
+# as "where: command" strings, for the start's message. With -Remove (review and QA) they are taken out of $Settings too.
 function Test-NamesCheckoutFleet([string] $Text, [string] $TrustedDir) {
     $norm = $Text -replace '\\', '/'
     $own = Get-TrustedPrefixPattern $TrustedDir
-    if ($own) { $norm = [regex]::Replace($norm, $own, '', 'IgnoreCase') }
+    if ($own) { $norm = [regex]::Replace($norm, $own, '<T>', 'IgnoreCase') }
     return ($norm -match $script:fleetPathPattern)
 }
-function Get-RelativeFleetCommand($Settings, [string] $TrustedDir = '') {
+function Get-RelativeFleetCommand($Settings, [string] $TrustedDir = '', [switch] $Remove) {
     $found = [Collections.Generic.List[string]]::new()
     $hooks = $Settings.PSObject.Properties['hooks']
     if ($hooks -and $hooks.Value -is [pscustomobject]) {
         foreach ($event in @($hooks.Value.PSObject.Properties.Name)) {
             foreach ($group in @($hooks.Value.$event)) {
-                foreach ($h in @($group.hooks)) {
+                $keep = @(foreach ($h in @($group.hooks)) {
                     if (-not $h) { continue }
                     $text = ((@($h.command) + @($h.args)) | Where-Object { $_ -is [string] }) -join ' '
-                    if (Test-NamesCheckoutFleet $text $TrustedDir) { $found.Add("hook $event`: $text") }
-                }
+                    if (Test-NamesCheckoutFleet $text $TrustedDir) { $found.Add("hook $event`: $text"); if ($Remove) { continue } }
+                    $h
+                })
+                if ($Remove -and $keep.Count -ne @($group.hooks).Count) { $group | Add-Member -NotePropertyName hooks -NotePropertyValue $keep -Force }
+            }
+            if ($Remove) {
+                $groups = @(@($hooks.Value.$event) | Where-Object { @($_.hooks).Count -gt 0 })
+                if ($groups.Count -gt 0) { $hooks.Value.$event = $groups } else { $hooks.Value.PSObject.Properties.Remove($event) }
             }
         }
     }
@@ -402,7 +411,7 @@ function Get-RelativeFleetCommand($Settings, [string] $TrustedDir = '') {
             $srv = $mcp.Value.$name
             if ($srv -isnot [pscustomobject]) { continue }
             $text = ((@($srv.command) + @($srv.args)) | Where-Object { $_ -is [string] }) -join ' '
-            if (Test-NamesCheckoutFleet $text $TrustedDir) { $found.Add("mcp server $name`: $text") }
+            if (Test-NamesCheckoutFleet $text $TrustedDir) { $found.Add("mcp server $name`: $text"); if ($Remove) { $mcp.Value.PSObject.Properties.Remove($name) } }
         }
     }
     return @($found)
@@ -1170,17 +1179,19 @@ function Get-WorktreeSettings([string] $Path, [string] $Seat) {
         }
         if (@($hooks.Value.PSObject.Properties).Count -eq 0) { $settings.PSObject.Properties.Remove('hooks') }
     }
+    # Before the guards go in: they run the trusted copy's scripts, which this would otherwise take for the checkout's.
+    if ($Seat -in 'review', 'qa') {
+        $usable = Get-UsableTrustedScripts
+        $relDropped = Remove-RelativeFleetAllow $settings $Seat $usable
+        # Write-Host, not Write-Warning: the caller silences warnings (3>$null) for every seat after the first, and these are per seat.
+        if ($relDropped -gt 0) { Write-Host "start-fleet: dropped $relDropped copied allow line(s) that could run the checkout's scripts/fleet from mailbot.$Seat's settings; it runs the trusted copy only (#2711): $($script:droppedFleetLines -join '  ')" -ForegroundColor Yellow }
+        foreach ($c in Get-RelativeFleetCommand $settings $usable -Remove) { Write-Host "start-fleet: dropped from mailbot.$Seat's copied settings, it names the checkout's scripts/fleet (#2711): $c" -ForegroundColor Yellow }
+    }
     # The guards and the list come from the trusted copy of origin/main (#2710), never from the main checkout, which
     # can sit on any branch: a branch's guard would decide what review and QA may run.
     Add-Guard $settings 'heavy-guard.ps1' (Get-SeatScriptFolder 'heavy-guard.ps1' $Seat)
     Add-Guard $settings 'close-guard.ps1' (Get-SeatScriptFolder 'close-guard.ps1' $Seat)
     $listFolder = Get-SeatScriptFolder 'seat-permissions.json' $Seat
-    $relDropped = Remove-RelativeFleetAllow $settings $Seat (Get-UsableTrustedScripts)
-    # Write-Host, not Write-Warning: the caller silences warnings (3>$null) for every seat after the first, and these are per seat.
-    if ($relDropped -gt 0) { Write-Host "start-fleet: dropped $relDropped copied allow line(s) that could run the checkout's scripts/fleet from mailbot.$Seat's settings; it runs the trusted copy only (#2711): $($script:droppedFleetLines -join '  ')" -ForegroundColor Yellow }
-    if ($Seat -in 'review', 'qa') {
-        foreach ($c in Get-RelativeFleetCommand $settings (Get-UsableTrustedScripts)) { Write-Host "start-fleet: mailbot.$Seat's copied settings hold a command that names the checkout's scripts/fleet (#2711): $c" -ForegroundColor Yellow }
-    }
     Add-SeatPermissions $settings ((Join-Path $listFolder 'seat-permissions.json') -replace '/', '\') $Seat (Get-TrustedFleetScripts)
     return ($settings | ConvertTo-Json -Depth 32)
 }
