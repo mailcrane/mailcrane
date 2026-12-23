@@ -784,6 +784,8 @@ New-Item -ItemType Directory -Force -Path (Join-Path $trRepo 'scripts\fleet') | 
 [IO.File]::WriteAllText((Join-Path $trRepo 'scripts\fleet\emu.ps1'), "'emu'`n", $utf8)
 [IO.File]::WriteAllText((Join-Path $trRepo 'scripts\fleet\record-goldens.ps1'), "'goldens'`n", $utf8)
 foreach ($n in 'clear.ps1', 'heavy.ps1', 'lychee.toml', 'heavy-guard.ps1', 'close-guard.ps1', 'seat-permissions.json') { [IO.File]::WriteAllText((Join-Path $trRepo "scripts\fleet\$n"), "# $n`n", $utf8) }
+New-Item -ItemType Directory -Force -Path (Join-Path $trRepo 'docs') | Out-Null
+[IO.File]::WriteAllText((Join-Path $trRepo 'docs\dev-mail.md'), "| Account | ``a@b.c`` |`n", $utf8)
 & git -C $trRepo init -q 2>$null
 & git -C $trRepo -c user.name=t -c user.email=t@t add -A
 & git -C $trRepo -c user.name=t -c user.email=t@t -c commit.gpgsign=false commit -q -m one --no-verify
@@ -794,6 +796,11 @@ $got = Update-TrustedFleet $trRepo $trDest 'origin/main'
 Check ($got -eq $mainSha) "it returns the commit it copied (got $got)"
 Check ((Get-Content -Raw (Join-Path $trDest 'scripts\fleet\ready.ps1')).Trim() -eq "'main version'") 'the copy holds main''s ready.ps1'
 Check ((Get-Content -Raw (Join-Path $trDest 'scripts\fleet\.trusted-copy')).Trim() -eq $mainSha) 'the marker holds the commit'
+# #2779: qa/account.ps1 reads the table at <its folder>\..\..\..\docs\dev-mail.md; from the copy that is the copy's own docs folder.
+$acct = Get-Content -Raw (Join-Path $PSScriptRoot 'qa\account.ps1')
+Check ($acct -match [regex]::Escape("Join-Path `$PSScriptRoot '..\..\..\docs\dev-mail.md'")) 'account.ps1 reads docs\dev-mail.md three folders above its own'
+Check (Test-Path -LiteralPath (Join-Path (Join-Path $trDest 'scripts\fleet\qa') '..\..\..\docs\dev-mail.md') -PathType Leaf) 'the copy holds docs\dev-mail.md where account.ps1 looks (#2779)'
+Check ((Get-Item (Join-Path $trDest 'docs\dev-mail.md')).IsReadOnly) 'the copied dev-mail.md is read-only'
 Check ((Get-Item (Join-Path $trDest 'scripts\fleet\ready.ps1')).IsReadOnly) 'the copied files are read-only'
 Check ((Get-TrustedFleetScripts $trDest) -ceq (($trDest + '\scripts\fleet') -replace '\\', '/')) 'the allow folder is the copy''s scripts\fleet with forward slashes'
 # A branch edit in the checkout does not reach the copy; a merged change does, at the next refresh.
