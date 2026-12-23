@@ -1441,7 +1441,7 @@ foreach ($seat in 'dev1', 'lead') {
 $note = Get-UnattendedTrustedNote 'qa' 'C:/Users/Seat/fleet-trusted/scripts/fleet'
 Check ($note.Contains('C:/Users/Seat/fleet-trusted/scripts/fleet') -and $note -match 'no pipe' -and $note -match '<trusted>') 'the unattended prompt names the trusted folder and says no pipe'
 Check ((Get-UnattendedTrustedNote 'dev1' 'C:/t/scripts/fleet') -notmatch 'cargo') "a dev seat's note doesn't mention the cargo refusal"
-Check ($src -match '\$isUnattended -and \$trustedUsable\) \{ \$prompt \+= Get-UnattendedTrustedNote') 'the first prompt of an unattended seat gets the note'
+Check ($src -match 'if \(\$isUnattended -and \$trustedUsable\) \{ \$trustedLine = .*Get-UnattendedTrustedNote \$seat') 'the first prompt of an unattended seat gets the note in place of the attended trusted sentence'
 $wc = New-SeatWindowCommand 'qa' @('--x') 'p' 'C:\t' '' $true
 Check ($wc -match "MAILCRANE_UNATTENDED = '1'") 'an unattended window sets MAILCRANE_UNATTENDED'
 Check ((New-SeatWindowCommand 'qa' @('--x') 'p' 'C:\t') -match "MAILCRANE_UNATTENDED = ''") 'an attended window clears it'
@@ -1474,6 +1474,16 @@ $r = Invoke-UnattendedGuard 'qa' 'bash -c "echo hi"' ''
 Check ($r.Code -eq 0 -and $r.Out -match '"ask"') 'attended qa: the same call still asks'
 $r = Invoke-UnattendedGuard 'qa' 'git diff -- scripts/fleet/heavy.ps1'
 Check ($r.Code -eq 0 -and -not $r.Out) 'unattended qa: reading a script with git diff is untouched'
+$r = Invoke-UnattendedGuard 'qa' "Get-Content $t/wake-gate.ps1 | Select-Object -First 3"
+Check ($r.Err -notmatch 'followed by a pipe') 'unattended qa: reading a trusted script through a pipe is not called a script run with a pipe'
+$r = Invoke-UnattendedGuard 'qa' "powershell -NoProfile -File $t/wake-gate.ps1 -Seat qa -Reason `"a; b`""
+Check ($r.Code -eq 0) 'unattended qa: a quoted semicolon is not a second command'
+$r = Invoke-UnattendedGuard 'mailbot.qa' 'powershell -NoProfile -File scripts/fleet/wake-gate.ps1 -Seat qa'
+Check ($r.Code -eq 2 -and $r.Err.Contains('wake-gate.ps1 -Seat qa -Woken') -and -not $r.Err.Contains('mailbot.qa -Woken')) 'the example drops a mailbot. prefix from the seat'
+$dn = [pscustomobject]@{}
+Add-SeatPermissions $dn $listFile 'qa' $un770 $true
+Add-SeatPermissions $dn $listFile 'qa' $un770
+Check (@($dn.permissions.deny | Where-Object { $_ -match 'cargo|gradle|heavy' }).Count -eq 0 -and @($dn.permissions.ask | Where-Object { $_ -match 'cargo' }).Count -gt 0) 'attended after unattended: the deny copies go and the asks are back'
 $r = Invoke-UnattendedGuard 'dev1' 'powershell -NoProfile -File scripts/fleet/prepush.ps1'
 Check ($r.Code -eq 0) 'a dev seat is never refused by the unattended rule'
 
