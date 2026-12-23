@@ -1079,7 +1079,10 @@ function Get-WorktreeSettings([string] $Path, [string] $Seat) {
     Add-Guard $settings 'heavy-guard.ps1' (Get-SeatScriptFolder 'heavy-guard.ps1' $Seat)
     Add-Guard $settings 'close-guard.ps1' (Get-SeatScriptFolder 'close-guard.ps1' $Seat)
     # Review and QA run the PR branch, whose own .claude/settings.json Claude Code reads too (#2771): restored from main's before each call.
-    if ($Seat -in 'review', 'qa') { Add-Guard $settings 'branch-settings-check.ps1' (Get-SeatScriptFolder 'branch-settings-check.ps1' $Seat) }
+    if ($Seat -in 'review', 'qa') {
+        $checkFolder = Get-BranchCheckFolder $Seat ([bool]$Restart)
+        if ($checkFolder) { Add-Guard $settings 'branch-settings-check.ps1' $checkFolder }
+    }
     $listFolder = Get-SeatScriptFolder 'seat-permissions.json' $Seat
     Add-SeatPermissions $settings ((Join-Path $listFolder 'seat-permissions.json') -replace '/', '\') $Seat (Get-TrustedFleetScripts)
     return ($settings | ConvertTo-Json -Depth 32)
@@ -1099,6 +1102,21 @@ function Get-SeatScriptFolder([string] $Name, [string] $Seat = '') {
     return ((Join-Path $root 'scripts\fleet') -replace '\\', '/')
 }
 
+# Where branch-settings-check.ps1 is read from (#2771): the trusted copy, like the guards. A start stops when the copy lacks it
+# (Get-SeatScriptFolder). A -Restart never stops for it, so an unattended restart still works while the copy is older than
+# the script: it warns and uses the main checkout's copy, or, when that lacks it too, returns $null (no check, no hook).
+function Get-BranchCheckFolder([string] $Seat, [bool] $IsRestart) {
+    if (-not $IsRestart) { return (Get-SeatScriptFolder 'branch-settings-check.ps1' $Seat) }
+    $t = Get-TrustedFleetScripts
+    if (Test-Path -LiteralPath (Join-Path $t 'branch-settings-check.ps1') -PathType Leaf) { return $t }
+    $own = (Join-Path $root 'scripts\fleet') -replace '\\', '/'
+    if (Test-Path -LiteralPath (Join-Path $root 'scripts\fleet\branch-settings-check.ps1') -PathType Leaf) {
+        Write-Warning "start-fleet: the trusted copy has no branch-settings-check.ps1 ($t); this restart reads it from the main checkout (#2771)"
+        return $own
+    }
+    Write-Warning "start-fleet: branch-settings-check.ps1 is in neither the trusted copy ($t) nor the main checkout, so this restart skips the user-settings check and the branch-settings hook for mailbot.$Seat (#2771)"
+    return $null
+}
 # The fleet's guards as PreToolUse hooks, in the seats' local settings only, so the fleet's rules never
 # bind other contributors: heavy-guard.ps1 (#602, heavy jobs only through heavy.ps1) and close-guard.ps1
 # (#716, issues closed only through close-issue.ps1). Each runs the copy in $Folder: the trusted copy of
@@ -1351,10 +1369,10 @@ try {
 # Nothing edits the file. The checker is the trusted copy's, not the checkout's.
 $checkSeat = @($Seats | Where-Object { $_ -in 'review', 'qa' }) | Select-Object -First 1
 if ($checkSeat) {
-    $checkFile = Join-Path ((Get-SeatScriptFolder 'branch-settings-check.ps1' $checkSeat) -replace '/', '\') 'branch-settings-check.ps1'
-    if (-not (Test-Path -LiteralPath $checkFile -PathType Leaf)) { Stop-Fleet "$checkFile is missing, so the user settings can't be checked for mailbot.$checkSeat (#2771). Refresh the trusted copy (start without -Restart) first." }
-    . $checkFile
-    $userProblems = @(Get-UserSettingsProblems (Get-UserSettingsPath))
+    $checkFolder = Get-BranchCheckFolder $checkSeat ([bool]$Restart)
+    $checkFile = if ($checkFolder) { Join-Path ($checkFolder -replace '/', '\') 'branch-settings-check.ps1' } else { '' }
+    if ($checkFile) { . $checkFile }
+    $userProblems = if ($checkFile) { @(Get-UserSettingsProblems (Get-UserSettingsPath)) } else { @() }
     if ($userProblems.Count -gt 0) {
         Stop-Fleet ("the user settings let a branch's scripts run without a person, which mailbot.review and mailbot.qa would load (#2771). Remove or narrow:`n  " + ($userProblems -join "`n  "))
     }

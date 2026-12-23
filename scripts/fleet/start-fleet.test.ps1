@@ -1304,7 +1304,7 @@ $oldHook = "powershell.exe -NoProfile -ExecutionPolicy Bypass -File `"$(($g2Root
 $base = [pscustomobject]@{ hooks = [pscustomobject]@{ PreToolUse = @([pscustomobject]@{ matcher = 'Bash'; hooks = @([pscustomobject]@{ type = 'command'; command = $oldHook }) }) } }
 [IO.File]::WriteAllText($g2Settings, ($base | ConvertTo-Json -Depth 10), $utf8)
 # These three sit below start-fleet.ps1's library return, so they are defined from its text.
-foreach ($f in 'Get-WorktreeSettings', 'Get-SeatScriptFolder', 'Add-Guard') { Invoke-Expression ([regex]::Match($src, "(?ms)^function $f\b.*?^}").Value) }
+foreach ($f in 'Get-WorktreeSettings', 'Get-SeatScriptFolder', 'Add-Guard', 'Get-BranchCheckFolder') { Invoke-Expression ([regex]::Match($src, "(?ms)^function $f\b.*?^}").Value) }
 $rootKept = $root
 $envKept2 = $env:MAILCRANE_TRUSTED_DIR
 $seatsKept = $script:Seats
@@ -1522,10 +1522,49 @@ try { $hookOut = '{"tool_name":"Bash"}' | & powershell -NoProfile -ExecutionPoli
 $ErrorActionPreference = 'Stop'
 Check ($hookCode -eq 0 -and [IO.File]::ReadAllText($bf) -ceq $mainRaw -and ($hookOut -join ' ') -match 'scripts/fleet') 'the hook restores main''s copy before the call, says which line, and exits 0'
 # Wiring: review and QA get the hook, the others don't, and start-fleet refuses on the user file.
-foreach ($f in 'Get-WorktreeSettings', 'Get-SeatScriptFolder', 'Add-Guard') { Invoke-Expression ([regex]::Match($src, "(?ms)^function $f\b.*?^}").Value) }
-Check ($src -match "(?s)if \(\`$Seat -in 'review', 'qa'\) \{ Add-Guard \`$settings 'branch-settings-check.ps1'") 'only review and QA get the branch-settings hook'
+foreach ($f in 'Get-WorktreeSettings', 'Get-SeatScriptFolder', 'Add-Guard', 'Get-BranchCheckFolder') { Invoke-Expression ([regex]::Match($src, "(?ms)^function $f\b.*?^}").Value) }
+Check ($src -match "(?s)if \(\`$Seat -in 'review', 'qa'\) \{\s+\`$checkFolder = Get-BranchCheckFolder.*?Add-Guard \`$settings 'branch-settings-check.ps1'") 'only review and QA get the branch-settings hook'
 Check ($src -match '(?s)Get-UserSettingsProblems \(Get-UserSettingsPath\).{0,300}Stop-Fleet') 'a review or QA start stops on a bad user settings file'
 Check ($src.IndexOf('Get-UserSettingsProblems (Get-UserSettingsPath)') -lt $src.IndexOf('$worktreeSettings = @{}') + 400 -and $src.IndexOf('Get-UserSettingsProblems (Get-UserSettingsPath)') -lt $src.IndexOf('function Initialize-Worktree')) 'the user file is checked before any window or worktree is made'
+
+
+# #2771: -Restart never stops for the checker: it warns and falls back, so an unattended restart still works.
+$rs = Join-Path $bs 'restart'
+$rsTrusted = Join-Path $rs 'trusted'; $rsRoot = Join-Path $rs 'root'
+foreach ($d in @($rsTrusted, $rsRoot)) { New-Item -ItemType Directory -Force -Path (Join-Path $d 'scripts\fleet') | Out-Null }
+$rootKept3 = $script:root; $trKept3 = $env:MAILCRANE_TRUSTED_DIR; $stopKept3 = ${function:Stop-Fleet}
+try {
+    $script:root = $rsRoot
+    $env:MAILCRANE_TRUSTED_DIR = $rsTrusted
+    function Stop-Fleet([string] $Message) { throw "STOP: $Message" }
+    $tfs = Get-TrustedFleetScripts
+    # Neither has it.
+    $w = @(& { $script:got = Get-BranchCheckFolder 'review' $true } 3>&1 | Where-Object { $_ -is [Management.Automation.WarningRecord] })
+    Check ($null -eq $got -and $w.Count -eq 1 -and "$($w[0])" -match 'skips the user-settings check') '-Restart with the script nowhere: a warning and no check, never a stop'
+    $stopped = $false
+    try { $null = Get-BranchCheckFolder 'review' $false 3>$null } catch { $stopped = "$_" -match 'STOP' }
+    Check $stopped 'a normal start with the trusted copy lacking the script still stops'
+    # The checkout has it.
+    [IO.File]::WriteAllText((Join-Path $rsRoot 'scripts\fleet\branch-settings-check.ps1'), "# x`n", $utf8)
+    $w = @(& { $script:got = Get-BranchCheckFolder 'qa' $true } 3>&1 | Where-Object { $_ -is [Management.Automation.WarningRecord] })
+    Check ($got -eq (($rsRoot -replace '\\', '/') + '/scripts/fleet') -and $w.Count -eq 1) '-Restart with only the checkout''s copy: it warns and reads that'
+    # The trusted copy has it.
+    [IO.File]::WriteAllText((Join-Path $rsTrusted 'scripts\fleet\branch-settings-check.ps1'), "# x`n", $utf8)
+    $w = @(& { $script:got = Get-BranchCheckFolder 'qa' $true } 3>&1 | Where-Object { $_ -is [Management.Automation.WarningRecord] })
+    Check ($got -eq $tfs -and $w.Count -eq 0) '-Restart with the trusted copy having it: no warning, the trusted copy''s'
+    # The settings text of a restarted review seat, script nowhere: no stop and no branch-settings hook.
+    Remove-Item -LiteralPath (Join-Path $rsRoot 'scripts\fleet\branch-settings-check.ps1'), (Join-Path $rsTrusted 'scripts\fleet\branch-settings-check.ps1')
+    foreach ($n in 'heavy-guard.ps1', 'close-guard.ps1') { [IO.File]::WriteAllText((Join-Path $rsTrusted "scripts\fleet\$n"), "# $n`n", $utf8) }
+    Copy-Item -LiteralPath $listFile -Destination (Join-Path $rsTrusted 'scripts\fleet\seat-permissions.json')
+    [IO.File]::WriteAllText((Join-Path $rs 'settings.local.json'), '{}', $utf8)
+    $Restart = 'review'
+    $rsOut = (Get-WorktreeSettings (Join-Path $rs 'settings.local.json') 'review' 3>$null) -join "`n"
+    Check ($rsOut -match 'heavy-guard' -and $rsOut -notmatch 'branch-settings-check') '-Restart of review without the script: the guards are there, the branch-settings hook is skipped, no stop'
+    $Restart = ''
+    $rsOut = (Get-WorktreeSettings (Join-Path $rs 'settings.local.json') 'review' 3>$null 2>$null) -join "`n"
+} catch { Check ("$_" -match 'branch-settings-check') "a normal start of review without the script stops, naming it (got: $_)" } finally {
+    $script:root = $rootKept3; $env:MAILCRANE_TRUSTED_DIR = $trKept3; Set-Item function:Stop-Fleet $stopKept3
+}
 
 Remove-Item -Recurse -Force $tmp -ErrorAction SilentlyContinue
 if ($failed -gt 0) { Write-Host "$failed check(s) failed"; exit 1 }
