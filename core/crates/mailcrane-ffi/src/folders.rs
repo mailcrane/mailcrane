@@ -259,12 +259,14 @@ struct Look {
     /// The row's name as compared, but with look-alike letters left as they
     /// are ([`spelling_key`]); `inbox` for every standard Inbox.
     spelled: String,
-    /// Whether cleaning changed the name shown ([`folder_name_line`]).
+    /// Whether cleaning changed the name shown ([`folder_name_line`]), or
+    /// left nothing to show, so the row shows its encoded name (#2653).
     cleaned: bool,
     /// The row's raw name in modified UTF-7, when cleaning changed the name
     /// shown or it holds a letter that looks like a Latin one
-    /// ([`has_latin_lookalike`], #1446); `None` when neither, or when
-    /// nothing was left and the row already shows the server name.
+    /// ([`has_latin_lookalike`], #1446), or when it shows nothing and the
+    /// row shows this already ([`shown_name`], #2653 review); `None` when
+    /// none of these.
     encoded: Option<String>,
 }
 
@@ -282,8 +284,13 @@ impl Look {
             (matches!(chars[i], VS15 | VS16) && mailcrane_mime::is_kept_joiner(&chars, i))
                 || mailcrane_mime::is_kept_variation_selector(&chars, i)
         };
-        let cleaned =
-            shows && (0..chars.len()).any(|i| cleaned_away(chars[i]) && !kept_selector(i));
+        // A name that shows nothing shows its encoded form instead
+        // ([`shown_name`]), a change like any other (#2653 review): a
+        // sibling whose own name reads `&AwEDAQ-` is then told apart from
+        // the row of marks `&AwEDAQ-` stands for.
+        let falls_back = !shows && !place.name.is_empty();
+        let cleaned = falls_back
+            || (shows && (0..chars.len()).any(|i| cleaned_away(chars[i]) && !kept_selector(i)));
         // A look-alike letter counts as a change too (#1446): `QAаf9`, with
         // a Cyrillic а, would read as a plain `QAaf9`. So does a kept emoji
         // variation selector (#1498): `❤︎ Work` reads as `❤ Work`, but
@@ -301,7 +308,7 @@ impl Look {
             key,
             spelled,
             cleaned,
-            encoded: changed.then(|| one_line(&mailcrane_imap::mutf7::encode(&place.name))),
+            encoded: changed.then(|| encoded_name(&place.name)),
         }
     }
 }
@@ -571,21 +578,26 @@ fn with_dashes(name: &str, rounds: usize) -> String {
 
 /// The name `list_folders` shows for a folder at `place`: its name
 /// cleaned ([`folder_name_line`]), or, when that shows nothing
-/// ([`shows_nothing`]), [`Place::fallback`], so the row isn't blank. A
-/// JMAP fallback is the raw segment, which can show nothing too (#2653):
-/// then the name encoded in modified UTF-7, printable ASCII, as a row
-/// told apart shows it. An empty name keeps its fallback, as before.
+/// ([`shows_nothing`]), the name encoded in modified UTF-7 ([`encoded_name`]),
+/// so the row isn't blank. That is the folder's own segment, printable
+/// ASCII, on IMAP and JMAP alike: an IMAP fallback is the whole server path,
+/// and a JMAP one the raw segment, which can show nothing too (#2653 review).
+/// An empty name shows [`Place::fallback`].
 fn shown_name(place: &Place) -> String {
     let shown = folder_name_line(&place.name);
     if !shows_nothing(&shown) {
-        return shown;
-    }
-    let fallback = folder_name_line(&place.fallback);
-    if shows_nothing(&fallback) && !place.name.is_empty() {
-        folder_name_line(&mailcrane_imap::mutf7::encode(&place.name))
+        shown
+    } else if place.name.is_empty() {
+        folder_name_line(&place.fallback)
     } else {
-        fallback
+        folder_name_line(&encoded_name(&place.name))
     }
+}
+
+/// `name` in modified UTF-7 on one line: what a row shows when its name
+/// shows nothing ([`shown_name`]) or is told apart ([`Look::encoded`]).
+fn encoded_name(name: &str) -> String {
+    one_line(&mailcrane_imap::mutf7::encode(name))
 }
 
 /// Whether a cleaned name `shown` shows nothing readable: blanks only, or
@@ -1487,9 +1499,8 @@ mod tests {
         assert_eq!(shown, want);
     }
 
-    /// #2653 on JMAP: the fallback is the folder's own segment, not its
-    /// whole path, and when that is marks too the row still shows
-    /// something readable, the name encoded.
+    /// #2653 on JMAP: the row shows the folder's own name encoded, not its
+    /// whole path, nor the raw segment, which is marks too.
     #[test]
     fn a_jmap_folder_of_marks_only_shows_a_readable_name() {
         let dir = tempfile::tempdir().expect("tempdir");
@@ -1522,6 +1533,52 @@ mod tests {
             names_and_depths(&rows),
             [("Work".to_string(), 0), ("&AwEDAQ-".to_string(), 1)]
         );
+    }
+
+    /// #2653 review: a nested IMAP folder of marks shows its own name
+    /// encoded under its parent, not the whole server path, whether the
+    /// server sends the path encoded or, not following RFC 3501 5.1.3, raw.
+    #[test]
+    fn a_nested_folder_of_marks_only_shows_its_own_name_encoded() {
+        for remote in ["Work/&AwEDAQ-", "Work/\u{301}\u{301}"] {
+            let dir = tempfile::tempdir().expect("tempdir");
+            let path = dir.path().join("f.db").to_string_lossy().into_owned();
+            let store = Store::open(&path).expect("store");
+            let account = new_account(&store);
+            let mut child = folder(account, "Work/\u{301}\u{301}", None);
+            child.remote_name = remote.into();
+            store
+                .upsert_folders(&[folder(account, "Work", None), child])
+                .expect("folders");
+            drop(store);
+            let rows = list_folders(path, account.0).expect("list");
+            assert_eq!(
+                names_and_depths(&rows),
+                [("Work".to_string(), 0), ("&AwEDAQ-".to_string(), 1)],
+                "{remote:?}"
+            );
+        }
+    }
+
+    /// #2653 review: a row of marks showing `&AwEDAQ-` next to a sibling
+    /// whose own name is the text `&AwEDAQ-` is told apart, so the two
+    /// rows never read the same.
+    #[test]
+    fn a_folder_of_marks_is_told_apart_from_a_sibling_named_its_encoding() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("f.db").to_string_lossy().into_owned();
+        let store = Store::open(&path).expect("store");
+        let account = new_account(&store);
+        let mut marks = folder(account, "\u{301}\u{301}", None);
+        marks.remote_name = "&AwEDAQ-".into();
+        let mut text = folder(account, "&AwEDAQ-", None);
+        text.remote_name = "&-AwEDAQ-".into();
+        store.upsert_folders(&[marks, text]).expect("folders");
+        drop(store);
+        let names = shown_names(&path, account);
+        assert_eq!(names.len(), 2);
+        assert!(names.contains(&"&AwEDAQ-".to_owned()), "{names:?}");
+        assert_ne!(names[0], names[1], "{names:?}");
     }
 
     fn shown_names(path: &str, account: AccountId) -> Vec<String> {
