@@ -271,7 +271,7 @@ struct Look {
 impl Look {
     fn of(folder: &Folder, place: &Place) -> Self {
         let shown = folder_name_line(&place.name);
-        let shows = !shown.trim().is_empty();
+        let shows = !shows_nothing(&shown);
         // Any character cleaning removes or turns into a space, CR, LF and
         // NUL included (#1399 review). An emoji variation selector cleaning
         // keeps isn't one (#1498), nor is a Mongolian or ideographic one it
@@ -570,15 +570,30 @@ fn with_dashes(name: &str, rounds: usize) -> String {
 }
 
 /// The name `list_folders` shows for a folder at `place`: its name
-/// cleaned ([`folder_name_line`]), or, when nothing is left of it,
-/// [`Place::fallback`], so the row isn't blank.
+/// cleaned ([`folder_name_line`]), or, when that shows nothing
+/// ([`shows_nothing`]), [`Place::fallback`], so the row isn't blank. A
+/// JMAP fallback is the raw segment, which can show nothing too (#2653):
+/// then the name encoded in modified UTF-7, printable ASCII, as a row
+/// told apart shows it. An empty name keeps its fallback, as before.
 fn shown_name(place: &Place) -> String {
     let shown = folder_name_line(&place.name);
-    if shown.trim().is_empty() {
-        folder_name_line(&place.fallback)
-    } else {
-        shown
+    if !shows_nothing(&shown) {
+        return shown;
     }
+    let fallback = folder_name_line(&place.fallback);
+    if shows_nothing(&fallback) && !place.name.is_empty() {
+        folder_name_line(&mailcrane_imap::mutf7::encode(&place.name))
+    } else {
+        fallback
+    }
+}
+
+/// Whether a cleaned name `shown` shows nothing readable: blanks only, or
+/// non-spacing marks with no letter to sit on (#2653). The same test a
+/// sender name gets ([`mailcrane_mime::line_shows_nothing`], #2648), so the
+/// two agree. A spacing or enclosing mark draws something, so it stays.
+fn shows_nothing(shown: &str) -> bool {
+    mailcrane_mime::line_shows_nothing(shown)
 }
 
 /// Whether folders can be created, renamed, moved and deleted in this
@@ -1391,6 +1406,122 @@ mod tests {
         let rows = list_folders(path, account.0).expect("list");
         let names: Vec<&str> = rows.iter().map(|r| r.display_name.as_str()).collect();
         assert_eq!(names, ["&IC4-"]);
+    }
+
+    /// #2653: a name of non-spacing marks only, which have no letter to sit
+    /// on, shows nothing readable either, so the row shows the server name
+    /// ([`mailcrane_mime::line_shows_nothing`], as a sender name gives way
+    /// to the address, #2648). A spacing or enclosing mark draws something
+    /// (U+20DD is a circle), as the app's rule reads it, and a mark on a
+    /// letter shows with it, so those names stay.
+    #[test]
+    fn a_folder_name_of_marks_only_shows_the_server_name() {
+        for (name, falls_back) in [
+            ("\u{301}\u{301}\u{301}", true),
+            ("\u{20DD}", false),
+            ("\u{301} \u{200B}\u{323}", true),
+            ("\u{202E}\u{332}\u{332}", true),
+            ("\u{200B}\u{301}", true),
+            ("\u{654}\u{654}", true),
+            ("\u{0903}", false),
+            ("e\u{301}", false),
+            ("\u{301}Work", false),
+            ("Re\u{301}c\u{327}us", false),
+            ("\u{0915}\u{093F}\u{0924}\u{093E}\u{092C}", false),
+            ("\u{0E01}\u{0E34}\u{0E19}", false),
+            ("Th\u{1B0}\u{301} m\u{1EDB}i", false),
+        ] {
+            let dir = tempfile::tempdir().expect("tempdir");
+            let path = dir.path().join("f.db").to_string_lossy().into_owned();
+            let store = Store::open(&path).expect("store");
+            let account = new_account(&store);
+            let mut f = folder(account, name, None);
+            let remote = mailcrane_imap::mutf7::encode(name);
+            f.remote_name = remote.clone();
+            store.upsert_folders(&[f]).expect("folders");
+            drop(store);
+            let want = if falls_back {
+                remote
+            } else {
+                folder_name_line(name)
+            };
+            assert_eq!(shown_names(&path, account), [want], "{name:?}");
+        }
+    }
+
+    /// #2653: two marks-only folders each show their own server name, so
+    /// they still tell apart, and neither is flagged as cleaned: a flagged
+    /// row reading like another would be renamed with dashes.
+    /// A zalgo name whose only letter sits past the cut shows nothing
+    /// either (#2625).
+    #[test]
+    fn marks_only_folders_tell_apart_by_their_server_names() {
+        let zalgo = format!(
+            "{}x",
+            "\u{301}".repeat(mailcrane_mime::limits::MAX_SHOWN_CHARS + 10)
+        );
+        let names = ["\u{301}\u{301}", "\u{300}\u{300}", zalgo.as_str()];
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("f.db").to_string_lossy().into_owned();
+        let store = Store::open(&path).expect("store");
+        let account = new_account(&store);
+        let folders: Vec<NewFolder> = names
+            .iter()
+            .map(|n| {
+                let mut f = folder(account, n, None);
+                f.remote_name = mailcrane_imap::mutf7::encode(n);
+                f
+            })
+            .collect();
+        store.upsert_folders(&folders).expect("folders");
+        drop(store);
+        let rows = list_folders(path, account.0).expect("list");
+        let mut shown: Vec<&str> = rows.iter().map(|r| r.display_name.as_str()).collect();
+        shown.sort_unstable();
+        // The server name, cut to the shown length as any name is.
+        let mut want: Vec<String> = names
+            .iter()
+            .map(|n| folder_name_line(&mailcrane_imap::mutf7::encode(n)))
+            .collect();
+        want.sort_unstable();
+        assert_eq!(shown, want);
+    }
+
+    /// #2653 on JMAP: the fallback is the folder's own segment, not its
+    /// whole path, and when that is marks too the row still shows
+    /// something readable, the name encoded.
+    #[test]
+    fn a_jmap_folder_of_marks_only_shows_a_readable_name() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("f.db").to_string_lossy().into_owned();
+        let store = Store::open(&path).expect("store");
+        let account = store
+            .insert_jmap_account(
+                &NewAccount {
+                    display_name: "Alice".into(),
+                    email: "alice@example.org".into(),
+                    imap_host: String::new(),
+                    imap_port: 0,
+                    imap_security: Security::Tls,
+                    smtp_host: String::new(),
+                    smtp_port: 0,
+                    smtp_security: Security::Tls,
+                    username: "alice@example.org".into(),
+                },
+                "https://jmap.example.org/.well-known/jmap",
+            )
+            .expect("account");
+        let mut child = folder(account, "Work/\u{301}\u{301}", None);
+        child.display_name = "\u{301}\u{301}".into();
+        store
+            .upsert_folders(&[folder(account, "Work", None), child])
+            .expect("folders");
+        drop(store);
+        let rows = list_folders(path, account.0).expect("list");
+        assert_eq!(
+            names_and_depths(&rows),
+            [("Work".to_string(), 0), ("&AwEDAQ-".to_string(), 1)]
+        );
     }
 
     fn shown_names(path: &str, account: AccountId) -> Vec<String> {
