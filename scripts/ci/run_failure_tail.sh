@@ -73,7 +73,7 @@ else
 fi
 # A write that fails is tried twice more: on Windows a virus scanner or indexer can hold the file for a moment.
 # One append of a finished file, so a retry never leaves a half block before a whole one.
-printf '%s\n' "$out" > "$work/summary.md"
+printf '%s\n' "$out" > "$work/summary.md" || warn "Couldn't stage the run summary."
 written=
 for n in 1 2 3; do
   if cat "$work/summary.md" 2>/dev/null >> "$SUMMARY"; then written=1; break; fi
