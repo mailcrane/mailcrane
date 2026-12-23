@@ -38,6 +38,7 @@ import app.mailcrane.core.UNDO_WINDOW_MS
 import app.mailcrane.core.UnsubscribeFailure
 import app.mailcrane.core.UnsubscribeInfo
 import app.mailcrane.core.UnsubscribeMailto
+import app.mailcrane.security.AppLock
 import app.mailcrane.settings.AppSettings
 import app.mailcrane.settings.FakeAppSettings
 import app.mailcrane.settings.GatedAppSettings
@@ -116,6 +117,7 @@ private fun messageViewModel(
         handOff,
         refresher,
         snoozeWakes,
+        AppLock(settings),
         saved,
         ID,
         markWhenShown,
@@ -232,6 +234,9 @@ private class FakeMessageCore(
     /** A trusted sender's images load without the tap (#555): what the core reports. */
     var imagesAllowed = false
 
+    /** The body's OpenPGP state (#2764): null for a message that isn't signed or encrypted. */
+    var crypto: app.mailcrane.core.CryptoStatus? = null
+
     /** Who the core offers to trust (#555): set when the sender's mail passed authentication. */
     var offer: ImageTrustOffer? = null
 
@@ -303,6 +308,7 @@ private class FakeMessageCore(
             imagesAllowed = imagesAllowed,
             imageTrustOffer = offer,
             accountId = accountId,
+            crypto = crypto,
         )
     }
 
@@ -3172,8 +3178,8 @@ class MessageViewModelTest {
                     .toFile()
             try {
                 val vm = messageViewModel()
-                val plain = requireNotNull(vm.attachmentFile("2", cache))
-                val decrypted = requireNotNull(vm.attachmentFile("pgp/2", cache))
+                val plain = requireNotNull(vm.fileFor("2", cache))
+                val decrypted = requireNotNull(vm.fileFor("pgp/2", cache))
                 val folder = requireNotNull(decrypted.parentFile)
                 assertEquals(cache, plain.parentFile)
                 assertEquals(protectedAttachmentRoot(cache), folder.parentFile)
@@ -3184,7 +3190,7 @@ class MessageViewModelTest {
                 assertTrue("an ordinary attachment keeps its 24 h", plain.exists())
 
                 // Opened again (the view model outlives the screen): a new folder, closed in turn.
-                val again = requireNotNull(vm.attachmentFile("pgp/2", cache))
+                val again = requireNotNull(vm.fileFor("pgp/2", cache))
                 assertTrue(again.exists())
                 vm.closeDecryptedAttachments { it.deleteRecursively() }
                 assertFalse(again.exists())
@@ -3205,7 +3211,7 @@ class MessageViewModelTest {
                 val core = FakeMessageCore()
                 val vm = messageViewModel(core = core)
                 core.duringSave = { vm.closeDecryptedAttachments { it.deleteRecursively() } }
-                assertNull(vm.attachmentFile("pgp/2", cache))
+                assertNull(vm.fileFor("pgp/2", cache))
                 assertEquals(emptyList<java.io.File>(), protectedAttachmentRoot(cache).listFiles()?.toList().orEmpty())
             } finally {
                 cache.deleteRecursively()
@@ -3241,8 +3247,8 @@ class MessageViewModelTest {
             try {
                 val first = messageViewModel()
                 val second = messageViewModel()
-                val kept = requireNotNull(second.attachmentFile("pgp/2", cache))
-                requireNotNull(first.attachmentFile("pgp/2", cache))
+                val kept = requireNotNull(second.fileFor("pgp/2", cache))
+                requireNotNull(first.fileFor("pgp/2", cache))
                 first.closeDecryptedAttachments { it.deleteRecursively() }
                 assertTrue(kept.exists())
             } finally {
@@ -3463,7 +3469,285 @@ class MessageViewModelTest {
             vm.openAttachment(attachment(), cache)
             assertTrue(vm.pendingOpen.value != null || openedFiles(vm).isNotEmpty())
         }
+
+    /** A fake core whose saves throw [failure] for the first [times] of them, counting every save (#2764). */
+    private fun lockedCore(
+        times: Int = Int.MAX_VALUE,
+        failure: () -> Exception = { AttachmentFailure.AuthenticationRequired() },
+    ): Pair<FakeMessageCore, AtomicInteger> {
+        val saves = AtomicInteger()
+        val core = FakeMessageCore()
+        core.duringSave = { if (saves.incrementAndGet() <= times) throw failure() }
+        return core to saves
+    }
+
+    private fun effectsOf(vm: MessageViewModel) =
+        vm.effects.items.value
+            .map { it.value }
+
+    @Test
+    fun anAttachmentNeedingTheScreenLockAsksOnceAndRetriesAfterTheUnlock() =
+        withCache { cache ->
+            val (core, saves) = lockedCore(times = 1)
+            val vm = messageViewModel(core = core)
+            vm.openAttachment(attachment(name = "report.pdf", partId = "pgp/2"), cache)
+            val request = requireNotNull(vm.unlock.value)
+            assertTrue(request.purpose is UnlockPurpose.Open)
+            // A double tap while the prompt is up asks nothing more and saves nothing more.
+            vm.openAttachment(attachment(name = "report.pdf", partId = "pgp/2"), cache)
+            assertEquals(request, vm.unlock.value)
+            assertEquals(1, saves.get())
+            vm.unlockDone(request.seq, ok = true)
+            assertNull(vm.unlock.value)
+            assertEquals(2, saves.get())
+            assertEquals(1, openedFiles(vm).size)
+            assertFalse(MessageEffect.AttachmentCantOpen in effectsOf(vm))
+        }
+
+    @Test
+    fun aSecondNeedForTheScreenLockSaysSoWithoutAnotherPrompt() =
+        withCache { cache ->
+            val (core, saves) = lockedCore()
+            val vm = messageViewModel(core = core)
+            vm.openAttachment(attachment(partId = "pgp/2"), cache)
+            vm.unlockDone(requireNotNull(vm.unlock.value).seq, ok = true)
+            assertNull("one prompt, one retry", vm.unlock.value)
+            assertEquals(2, saves.get())
+            assertEquals(listOf<MessageEffect>(MessageEffect.StillLocked), effectsOf(vm))
+        }
+
+    @Test
+    fun anAttachmentNeedingTheLockWhileAnotherPromptIsUpSaysSoAndFreesTheNextTap() =
+        withCache { cache ->
+            val core = FakeMessageCore()
+            val vm = messageViewModel(core = core)
+            // The body's Unlock came up while the attachment saved (#2764 review).
+            core.duringSave = {
+                core.duringSave = {}
+                vm.unlockBody()
+                throw AttachmentFailure.AuthenticationRequired()
+            }
+            vm.openAttachment(attachment(partId = "pgp/2"), cache)
+            assertEquals(UnlockPurpose.Body, vm.unlock.value?.purpose)
+            assertEquals(listOf<MessageEffect>(MessageEffect.AttachmentNeedsUnlock), effectsOf(vm))
+            vm.unlockDone(requireNotNull(vm.unlock.value).seq, ok = false)
+            vm.openAttachment(attachment(partId = "pgp/2"), cache)
+            assertEquals("the guard was freed", 1, openedFiles(vm).size)
+        }
+
+    @Test
+    fun aRecreatedScreenListensForTheShownPromptInsteadOfPromptingAgain() =
+        withCache { cache ->
+            val (core, _) = lockedCore()
+            val vm = messageViewModel(core = core)
+            vm.openAttachment(attachment(partId = "pgp/2"), cache)
+            val seq = requireNotNull(vm.unlock.value).seq
+            assertTrue(vm.firstShow(seq))
+            assertFalse("a rotation", vm.firstShow(seq))
+            vm.unlockDone(seq, ok = false)
+            vm.openAttachment(attachment(partId = "pgp/2"), cache)
+            assertTrue("a new request is shown", vm.firstShow(requireNotNull(vm.unlock.value).seq))
+        }
+
+    @Test
+    fun aBodyStillLockedAfterTheUnlockSaysToUseThePin() {
+        val core = FakeMessageCore()
+        core.crypto =
+            app.mailcrane.core.CryptoStatus(
+                app.mailcrane.core.CryptoEncryption.CannotDecrypt(
+                    app.mailcrane.core.CannotDecryptReason.AUTHENTICATION_REQUIRED,
+                ),
+                app.mailcrane.core.CryptoSignature.None,
+                app.mailcrane.core.CryptoCoverage.WHOLE,
+            )
+        val vm = messageViewModel(core = core)
+        vm.unlockBody()
+        vm.unlockDone(requireNotNull(vm.unlock.value).seq, ok = true)
+        assertEquals(listOf<MessageEffect>(MessageEffect.StillLocked), effectsOf(vm))
+        // Unlocked for real: the read says nothing.
+        core.crypto = null
+        vm.unlockBody()
+        vm.unlockDone(requireNotNull(vm.unlock.value).seq, ok = true)
+        assertEquals(listOf<MessageEffect>(MessageEffect.StillLocked), effectsOf(vm))
+    }
+
+    @Test
+    fun cancellingTheUnlockSaysTheAttachmentNeedsItAndFreesTheNextTap() =
+        withCache { cache ->
+            val (core, saves) = lockedCore(times = 1)
+            val vm = messageViewModel(core = core)
+            vm.openAttachment(attachment(partId = "pgp/2"), cache)
+            vm.unlockDone(requireNotNull(vm.unlock.value).seq, ok = false)
+            assertEquals(1, saves.get())
+            assertEquals(listOf<MessageEffect>(MessageEffect.AttachmentNeedsUnlock), effectsOf(vm))
+            vm.openAttachment(attachment(partId = "pgp/2"), cache)
+            assertEquals(2, saves.get())
+        }
+
+    @Test
+    fun noScreenLockSaysToSetOneUp() =
+        withCache { cache ->
+            val (core, _) = lockedCore()
+            val vm = messageViewModel(core = core)
+            vm.openAttachment(attachment(partId = "pgp/2"), cache)
+            vm.unlockUnavailable(requireNotNull(vm.unlock.value).seq)
+            assertNull(vm.unlock.value)
+            assertEquals(listOf<MessageEffect>(MessageEffect.ScreenLockMissing), effectsOf(vm))
+        }
+
+    @Test
+    fun anUnlockAfterTheScreenWasLeftRetriesNothing() =
+        withCache { cache ->
+            val (core, saves) = lockedCore()
+            val vm = messageViewModel(core = core)
+            vm.openAttachment(attachment(partId = "pgp/2"), cache)
+            val request = requireNotNull(vm.unlock.value)
+            vm.onHidden(leftForGood = true)
+            assertNull(vm.unlock.value)
+            vm.unlockDone(request.seq, ok = true)
+            assertEquals(1, saves.get())
+            assertEquals(emptyList<java.io.File>(), openedFiles(vm))
+            // The next visit's own prompt isn't answered by the old one's late result.
+            vm.openAttachment(attachment(partId = "pgp/3"), cache)
+            val next = requireNotNull(vm.unlock.value)
+            assertTrue(next.seq != request.seq)
+            vm.unlockDone(request.seq, ok = true)
+            assertEquals(next, vm.unlock.value)
+        }
+
+    @Test
+    fun aRotationKeepsThePromptAndItsRetry() =
+        withCache { cache ->
+            val (core, saves) = lockedCore(times = 1)
+            val vm = messageViewModel(core = core)
+            vm.openAttachment(attachment(partId = "pgp/2"), cache)
+            val request = requireNotNull(vm.unlock.value)
+            vm.onHidden(leftForGood = false)
+            assertEquals(request, vm.unlock.value)
+            vm.unlockDone(request.seq, ok = true)
+            assertEquals(2, saves.get())
+            assertEquals(1, openedFiles(vm).size)
+        }
+
+    /** Save as's picked document (#2764): what was copied into it, and whether it was removed. */
+    private class FakeTarget(
+        private val copies: Boolean = true,
+    ) : SaveTarget {
+        val copied = mutableListOf<java.io.File>()
+        var removed = false
+
+        override suspend fun copy(file: java.io.File): Boolean {
+            copied += file
+            return copies && file.exists()
+        }
+
+        override suspend fun remove() {
+            removed = true
+        }
+    }
+
+    @Test
+    fun saveAsNeedingTheScreenLockAsksThenCopiesIt() =
+        withCache { cache ->
+            val (core, saves) = lockedCore(times = 1)
+            val vm = messageViewModel(core = core)
+            val target = FakeTarget()
+            vm.saveAttachment(attachment(partId = "pgp/2"), cache, target)
+            val request = requireNotNull(vm.unlock.value)
+            assertTrue(request.purpose is UnlockPurpose.Save)
+            assertEquals(emptyList<MessageEffect>(), effectsOf(vm))
+            assertFalse("the prompt keeps it", target.removed)
+            vm.unlockDone(request.seq, ok = true)
+            assertEquals(2, saves.get())
+            assertEquals(1, target.copied.size)
+            assertFalse(target.removed)
+            assertEquals(listOf<MessageEffect>(MessageEffect.AttachmentSaved), effectsOf(vm))
+        }
+
+    @Test
+    fun saveAsThatCantUnlockRemovesTheEmptyDocument() =
+        withCache { cache ->
+            val (core, _) = lockedCore()
+            val vm = messageViewModel(core = core)
+            val cancelled = FakeTarget()
+            vm.saveAttachment(attachment(partId = "pgp/2"), cache, cancelled)
+            vm.unlockDone(requireNotNull(vm.unlock.value).seq, ok = false)
+            val stillLocked = FakeTarget()
+            vm.saveAttachment(attachment(partId = "pgp/2"), cache, stillLocked)
+            vm.unlockDone(requireNotNull(vm.unlock.value).seq, ok = true)
+            val noLock = FakeTarget()
+            vm.saveAttachment(attachment(partId = "pgp/2"), cache, noLock)
+            vm.unlockUnavailable(requireNotNull(vm.unlock.value).seq)
+            assertTrue(cancelled.removed && stillLocked.removed && noLock.removed)
+            assertEquals(
+                listOf<MessageEffect>(
+                    MessageEffect.AttachmentNotSaved(SaveRefusal.NEEDS_UNLOCK),
+                    MessageEffect.StillLocked,
+                    MessageEffect.AttachmentNotSaved(SaveRefusal.NO_SCREEN_LOCK),
+                ),
+                effectsOf(vm),
+            )
+        }
+
+    @Test
+    fun leavingDuringSaveAsPromptRemovesTheDocument() =
+        withCache { cache ->
+            val (core, saves) = lockedCore(times = 1)
+            val vm = messageViewModel(core = core)
+            val target = FakeTarget()
+            vm.saveAttachment(attachment(partId = "pgp/2"), cache, target)
+            val request = requireNotNull(vm.unlock.value)
+            vm.onHidden(leftForGood = true)
+            assertTrue(target.removed)
+            vm.unlockDone(request.seq, ok = true)
+            assertEquals("a late answer saves nothing", 1, saves.get())
+            assertEquals(emptyList<java.io.File>(), target.copied)
+        }
+
+    @Test
+    fun saveAsThatFailsOtherwiseKeepsTodaysTextAndRemovesTheDocument() =
+        withCache { cache ->
+            val (core, _) = lockedCore(failure = { AttachmentFailure.NotFound() })
+            val vm = messageViewModel(core = core)
+            val target = FakeTarget()
+            vm.saveAttachment(attachment(partId = "pgp/2"), cache, target)
+            assertNull(vm.unlock.value)
+            assertTrue(target.removed)
+            assertEquals(
+                listOf<MessageEffect>(MessageEffect.AttachmentNotSaved(SaveRefusal.FAILED)),
+                effectsOf(vm),
+            )
+            // A copy that fails removes it too.
+            core.duringSave = {}
+            val refused = FakeTarget(copies = false)
+            vm.saveAttachment(attachment(name = "plain.txt", partId = "2"), cache, refused)
+            assertTrue(refused.removed)
+        }
+
+    @Test
+    fun unlockingTheBodyReadsTheMessageAgain() {
+        val core = FakeMessageCore()
+        val vm = messageViewModel(core = core)
+        val before = core.gets.size
+        vm.unlockBody()
+        val request = requireNotNull(vm.unlock.value)
+        assertEquals(UnlockPurpose.Body, request.purpose)
+        // A second tap while the prompt is up asks nothing more.
+        vm.unlockBody()
+        assertEquals(request, vm.unlock.value)
+        vm.unlockDone(request.seq, ok = false)
+        assertEquals("a cancel reads nothing", before, core.gets.size)
+        vm.unlockBody()
+        vm.unlockDone(requireNotNull(vm.unlock.value).seq, ok = true)
+        assertEquals(before + 1, core.gets.size)
+    }
 }
+
+/** The file [MessageViewModel.attachmentFile] wrote, or null when it wrote none. */
+private suspend fun MessageViewModel.fileFor(
+    partId: String,
+    dir: java.io.File,
+): java.io.File? = (attachmentFile(partId, dir) as? AttachmentResult.Written)?.file
 
 /** The screen went behind the share sheet or print dialog it opened, and came back (#1407 QA). */
 private fun MessageViewModel.backFromTheSheet() {

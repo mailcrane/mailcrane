@@ -145,4 +145,8 @@
     <!-- The reader's warning when the sender's address itself shows another organisation's address before its
          last @ (#2672). %1$s: the address it shows; %2$s: the domain it really came from. -->
     <string name="message_address_claim_warning">The address shows %1$s, but this message was sent from %2$s.</string>
+    <!-- An encrypted attachment whose key opens only after the screen lock (#2764): the prompt was cancelled, or the
+         key still asked for it after unlocking. -->
+    <string name="attachment_needs_unlock_open">Unlock your phone to open this attachment, then tap it again.</string>
+    <string name="attachment_needs_unlock_save">Unlock your phone to save this attachment, then try again.</string>
 </resources>

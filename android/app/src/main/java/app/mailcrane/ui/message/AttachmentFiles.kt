@@ -4,6 +4,7 @@ import android.content.ActivityNotFoundException
 import android.content.Context
 import android.content.Intent
 import android.net.Uri
+import android.provider.DocumentsContract
 import androidx.core.content.FileProvider
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
@@ -104,6 +105,33 @@ fun openAttachment(
     } catch (_: ActivityNotFoundException) {
         false
     }
+}
+
+/**
+ * Deletes the document [target] Save as's picker made, off the main thread (#2764): nothing was written to it, so it
+ * mustn't sit there looking like the attachment. Best effort: a provider that can't delete it leaves it.
+ */
+suspend fun removeDocument(
+    context: Context,
+    target: Uri,
+) {
+    withContext(Dispatchers.IO) {
+        try {
+            DocumentsContract.deleteDocument(context.contentResolver, target)
+        } catch (_: Exception) {
+            // Not a document provider's, or it refused: left as it is.
+        }
+    }
+}
+
+/** Save as's picked document [uri] (#2764), reached through the app's [context]. */
+class DocumentTarget(
+    private val context: Context,
+    private val uri: Uri,
+) : SaveTarget {
+    override suspend fun copy(file: File): Boolean = copyToDocument(context, file, uri)
+
+    override suspend fun remove() = removeDocument(context, uri)
 }
 
 /** Copies [file] to a document the user picked. */

@@ -28,6 +28,7 @@ import app.mailcrane.core.TrustedImagesFailure
 import app.mailcrane.core.UNDO_WINDOW_MS
 import app.mailcrane.core.UnsubscribeFailure
 import app.mailcrane.core.UnsubscribeInfo
+import app.mailcrane.security.AppLock
 import app.mailcrane.settings.AppSettings
 import app.mailcrane.settings.MARK_READ_DELAY_MS
 import app.mailcrane.settings.MarkReadMode
@@ -44,6 +45,7 @@ import dagger.assisted.Assisted
 import dagger.assisted.AssistedFactory
 import dagger.assisted.AssistedInject
 import dagger.hilt.android.lifecycle.HiltViewModel
+import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.NonCancellable
@@ -76,7 +78,16 @@ sealed interface MessageEffect {
      * on it exactly once; a snackbar is shown again rather than lost if a rotation cuts it short (#1149).
      */
     val onlyOnce: Boolean
-        get() = this !is ActionRefused && this !is Unsubscribed && this !is AttachmentCantOpen && this !is TrustFailed
+        get() =
+            this !is ActionRefused &&
+                this !is Unsubscribed &&
+                this !is AttachmentCantOpen &&
+                this !is TrustFailed &&
+                this !is AttachmentNeedsUnlock &&
+                this !is StillLocked &&
+                this !is ScreenLockMissing &&
+                this !is AttachmentSaved &&
+                this !is AttachmentNotSaved
 
     /** The message was marked unread or snoozed: close it. */
     data object Close : MessageEffect
@@ -124,6 +135,32 @@ sealed interface MessageEffect {
     /** The attachment couldn't be saved for opening. */
     data object AttachmentCantOpen : MessageEffect
 
+    /**
+     * The attachment opens only after the screen lock (#2764): the user cancelled the prompt, or another prompt was
+     * up (the body's Unlock, a Save as).
+     */
+    data object AttachmentNeedsUnlock : MessageEffect
+
+    /**
+     * The key still asked for the screen lock after a successful unlock and the one retry (#2764): before Android 11 a
+     * face or fingerprint doesn't open it, so the screen says to use the PIN, pattern or password.
+     */
+    data object StillLocked : MessageEffect
+
+    /** The screen lock was needed, but the device has none set up (#2764): the screen says to set one up. */
+    data object ScreenLockMissing : MessageEffect
+
+    /** Save as copied the attachment into the document the user picked (#2764). */
+    data object AttachmentSaved : MessageEffect
+
+    /**
+     * Save as wrote nothing, for [reason] (#2764); the view model removed the empty document the picker made, so
+     * nothing claims to be the attachment.
+     */
+    data class AttachmentNotSaved(
+        val reason: SaveRefusal,
+    ) : MessageEffect
+
     /** "Always show images" couldn't be saved (#555); the sender still asks. */
     data object TrustFailed : MessageEffect
 
@@ -149,6 +186,69 @@ sealed interface MessageEffect {
         val generation: Int = 0,
     ) : MessageEffect
 }
+
+/** Why Save as wrote nothing (#2764). */
+enum class SaveRefusal {
+    /** The core couldn't write it: today's "Couldn't save" text. */
+    FAILED,
+
+    /** The screen lock was cancelled, or another prompt was up. */
+    NEEDS_UNLOCK,
+
+    /** The screen lock was needed and the device has none. */
+    NO_SCREEN_LOCK,
+}
+
+/** What writing an attachment gave (#2764). */
+sealed interface AttachmentResult {
+    data class Written(
+        val file: java.io.File,
+    ) : AttachmentResult
+
+    /** The part is encrypted and its key opens only after the screen lock (`AttachmentFailure.AuthenticationRequired`). */
+    data object NeedsUnlock : AttachmentResult
+
+    /** Anything else: not found, a storage error, or a close deleting the copy as it was written. */
+    data object Failed : AttachmentResult
+}
+
+/**
+ * The document Save as's picker made (#2764). The view model copies into it, and removes it when nothing was written,
+ * whether the save failed, the prompt was cancelled or the screen was left meanwhile.
+ */
+interface SaveTarget {
+    /** Copies [file] into the document: false if that failed. */
+    suspend fun copy(file: java.io.File): Boolean
+
+    /** Deletes the document, best effort. */
+    suspend fun remove()
+}
+
+/** What a screen-lock prompt is for, retried once when it succeeds (#2764). */
+sealed interface UnlockPurpose {
+    data class Open(
+        val attachment: AttachmentInfo,
+        val dir: java.io.File,
+    ) : UnlockPurpose
+
+    data class Save(
+        val attachment: AttachmentInfo,
+        val dir: java.io.File,
+        val target: SaveTarget,
+    ) : UnlockPurpose
+
+    /** The message's body: [CannotDecryptReason.AUTHENTICATION_REQUIRED][app.mailcrane.core.CannotDecryptReason]'s Unlock. */
+    data object Body : UnlockPurpose
+}
+
+/**
+ * A screen-lock prompt the screen shows once (#2764). [seq] tells a late answer from a prompt shown before the screen
+ * was left from the current one's; [MessageViewModel.firstShow] tells a re-created screen it was shown already.
+ */
+data class UnlockRequest(
+    val seq: Long,
+    val purpose: UnlockPurpose,
+)
 
 /**
  * An attachment saved for the "Open this file?" check, waiting for the user's answer (#1264). [senderName] is
@@ -279,6 +379,8 @@ class MessageViewModel
         private val handOff: UndoHandOff,
         private val folderRefresher: FolderRefresher,
         private val snoozeWakes: SnoozeWakeSchedule,
+        /** Kept unlocked while the screen-lock prompt is up (#2764), as the key settings do. */
+        val appLock: AppLock,
         private val saved: SavedStateHandle,
         @Assisted private val openedId: Long,
         /**
@@ -417,6 +519,25 @@ class MessageViewModel
 
         /** Counts the times the screen was left for good, so a save under way then can tell (#1547 review). */
         private val openGeneration = AtomicInteger()
+
+        private val _unlock = MutableStateFlow<UnlockRequest?>(null)
+
+        /**
+         * The screen-lock prompt to show (#2764): an encrypted attachment or body whose key opens only after it. Kept
+         * here, so a rotation shows it once and keeps its retry; leaving the screen drops it.
+         */
+        val unlock: StateFlow<UnlockRequest?> = _unlock.asStateFlow()
+
+        private val unlockSeq = AtomicLong()
+
+        // The last prompt the screen showed: a re-created screen (a rotation) listens for its answer instead of
+        // prompting again. Here, not in the screen's saved state: after process death the request is gone too.
+        private val unlockShown = AtomicLong()
+
+        // The body's Unlock succeeded and its read is under way: a body still locked after it says so (#2764 review).
+        private val bodyUnlocked =
+            java.util.concurrent.atomic
+                .AtomicBoolean(false)
 
         private var remoteAllowed = false
         private var markedRead = false
@@ -750,6 +871,11 @@ class MessageViewModel
                             withContext(Dispatchers.IO) { core.closeMessage(id) }
                         }
                         seenOnceLoaded()
+                        if (bodyUnlocked.getAndSet(false) &&
+                            stillLocked(message)
+                        ) {
+                            effects.post(MessageEffect.StillLocked)
+                        }
                         _state.value =
                             MessageState.Ready(
                                 message,
@@ -1247,18 +1373,21 @@ class MessageViewModel
             }
 
         /**
-         * Writes an attachment into [dir] (created if needed) and returns the file, or null if it couldn't
-         * be written (M2-04). A decrypted message's attachment goes to this screen's own folder under
+         * Writes an attachment into [dir] (created if needed) and returns the file, or why it couldn't be written
+         * (M2-04, #2764). A decrypted message's attachment goes to this screen's own folder under
          * [protectedAttachmentRoot] instead, deleted by [closeDecryptedAttachments] (#526).
          */
         suspend fun attachmentFile(
             partId: String,
             dir: java.io.File,
-        ): java.io.File? =
+        ): AttachmentResult =
             try {
-                if (isProtectedPart(partId)) decryptedFile(partId, dir) else savedFile(partId, dir)
+                val file = if (isProtectedPart(partId)) decryptedFile(partId, dir) else savedFile(partId, dir)
+                file?.let { AttachmentResult.Written(it) } ?: AttachmentResult.Failed
+            } catch (_: app.mailcrane.core.AttachmentFailure.AuthenticationRequired) {
+                AttachmentResult.NeedsUnlock
             } catch (_: app.mailcrane.core.AttachmentFailure) {
-                null
+                AttachmentResult.Failed
             }
 
         private suspend fun savedFile(
@@ -1326,41 +1455,214 @@ class MessageViewModel
          * The user tapped [attachment] (#1264): saves it into [dir], then either hands it to the screen to open
          * ([MessageEffect.OpenAttachment]) or, when the core says a file like this asks first, sets
          * [pendingOpen] for the dialog. Runs in this view model's scope, so a rotation while it saves loses
-         * nothing. Ignored while another save or check runs, or a dialog is showing: a double tap writes one
-         * file and shows one dialog.
+         * nothing. Ignored while another save or check runs, or a dialog or screen-lock prompt is showing: a double
+         * tap writes one file and shows one dialog or prompt. A key that opens only after the screen lock asks for
+         * it ([unlock]) and saves again once it's unlocked (#2764), holding the tap's guard meanwhile.
          */
         fun openAttachment(
             attachment: AttachmentInfo,
             dir: java.io.File,
         ) {
-            if (_pendingOpen.value != null || !openingAttachment.compareAndSet(false, true)) return
+            if (_pendingOpen.value != null || _unlock.value != null) return
+            if (!openingAttachment.compareAndSet(false, true)) return
+            open(attachment, dir, afterUnlock = false)
+        }
+
+        private fun open(
+            attachment: AttachmentInfo,
+            dir: java.io.File,
+            afterUnlock: Boolean,
+        ) {
             val generation = openGeneration.get()
             viewModelScope.launch {
+                var prompting = false
                 try {
-                    val folder = decryptedFolderName
-                    var file = attachmentFile(attachment.partId, dir)
-                    // A rotation moved the decrypted files to a new folder while this one saved, deleting its copy:
-                    // the screen is still there, so it saves again into the new one (#2009 self-review).
-                    val moved = folder != decryptedFolderName
-                    if (file == null && moved && generation == openGeneration.get() && isActive) {
-                        file = attachmentFile(attachment.partId, dir)
-                    }
-                    // The screen was left for good while the (uncancellable) save ran: nothing opens on a later
-                    // visit without a new tap, and the copy goes (#1547 review).
-                    if (generation != openGeneration.get() || !isActive) {
-                        file?.let { f -> Thread { f.delete() }.start() }
-                        return@launch
-                    }
+                    val result = writeForScreen(attachment, dir, generation) ?: return@launch
+                    val file = (result as? AttachmentResult.Written)?.file
                     when {
+                        result == AttachmentResult.NeedsUnlock && afterUnlock -> effects.post(MessageEffect.StillLocked)
+                        // One prompt at a time: with another one up (the body's Unlock, a Save as) it says so.
+                        result == AttachmentResult.NeedsUnlock ->
+                            if (askUnlock(UnlockPurpose.Open(attachment, dir))) {
+                                prompting = true
+                            } else {
+                                effects.post(MessageEffect.AttachmentNeedsUnlock)
+                            }
                         file == null -> effects.post(MessageEffect.AttachmentCantOpen)
                         core.attachmentAsksFirst(attachment.name, file.name, attachment.mimeType) ->
                             _pendingOpen.value = PendingOpen(file, attachment.name, attachment.mimeType)
                         else -> effects.post(MessageEffect.OpenAttachment(file, attachment.mimeType))
                     }
                 } finally {
-                    // Not if the screen was left meanwhile: that reset it, and a new tap may be running.
-                    if (generation == openGeneration.get()) openingAttachment.set(false)
+                    // Not if the screen was left meanwhile: that reset it, and a new tap may be running. Nor while
+                    // the prompt is up: its answer frees it (#2764).
+                    if (!prompting && generation == openGeneration.get()) openingAttachment.set(false)
                 }
+            }
+        }
+
+        /**
+         * Writes [attachment] into [dir] for this visit of the screen ([generation]), or null once the screen was
+         * left for good while the (uncancellable) save ran: nothing happens on a later visit without a new tap, and
+         * the copy goes (#1547 review).
+         */
+        private suspend fun CoroutineScope.writeForScreen(
+            attachment: AttachmentInfo,
+            dir: java.io.File,
+            generation: Int,
+        ): AttachmentResult? {
+            val folder = decryptedFolderName
+            var result = attachmentFile(attachment.partId, dir)
+            // A rotation moved the decrypted files to a new folder while this one saved, deleting its copy:
+            // the screen is still there, so it saves again into the new one (#2009 self-review).
+            val moved = folder != decryptedFolderName
+            if (result == AttachmentResult.Failed && moved && generation == openGeneration.get() && isActive) {
+                result = attachmentFile(attachment.partId, dir)
+            }
+            if (generation != openGeneration.get() || !isActive) {
+                (result as? AttachmentResult.Written)?.file?.let { f -> Thread { f.delete() }.start() }
+                return null
+            }
+            return result
+        }
+
+        /**
+         * Save as (#2764): writes [attachment] into [dir] and copies it into the document [target] the user picked. A
+         * key that opens only after the screen lock asks for it and saves again once it's unlocked. Whenever nothing
+         * is copied (a failure, a cancelled prompt, the screen left or this view model cleared meanwhile), [target]
+         * is removed, so no empty document claims to be the attachment.
+         */
+        fun saveAttachment(
+            attachment: AttachmentInfo,
+            dir: java.io.File,
+            target: SaveTarget,
+        ) = save(attachment, dir, target, afterUnlock = false)
+
+        private fun save(
+            attachment: AttachmentInfo,
+            dir: java.io.File,
+            target: SaveTarget,
+            afterUnlock: Boolean,
+        ) {
+            val generation = openGeneration.get()
+            viewModelScope.launch {
+                // The document is the prompt's once it's asked for: its answer removes it or saves again.
+                var kept = false
+                try {
+                    val folder = decryptedFolderName
+                    // Left for good meanwhile: nothing is copied, and the document goes.
+                    var result = writeForScreen(attachment, dir, generation) ?: return@launch
+                    var copied = (result as? AttachmentResult.Written)?.let { target.copy(it.file) }
+                    // A rotation deleted the decrypted copy before it was read: written again into the new folder
+                    // and copied once more, as an open does (#2764 review).
+                    if (copied == false && folder != decryptedFolderName) {
+                        result = writeForScreen(attachment, dir, generation) ?: return@launch
+                        copied = (result as? AttachmentResult.Written)?.let { target.copy(it.file) }
+                    }
+                    when {
+                        copied == true -> {
+                            kept = true
+                            effects.post(MessageEffect.AttachmentSaved)
+                        }
+                        result == AttachmentResult.NeedsUnlock && afterUnlock -> effects.post(MessageEffect.StillLocked)
+                        // One prompt at a time: a second Save as while one is up says so rather than prompting again.
+                        result == AttachmentResult.NeedsUnlock ->
+                            if (askUnlock(UnlockPurpose.Save(attachment, dir, target))) {
+                                kept = true
+                            } else {
+                                effects.post(MessageEffect.AttachmentNotSaved(SaveRefusal.NEEDS_UNLOCK))
+                            }
+                        else -> effects.post(MessageEffect.AttachmentNotSaved(SaveRefusal.FAILED))
+                    }
+                } finally {
+                    if (!kept) withContext(NonCancellable) { target.remove() }
+                }
+            }
+        }
+
+        /** Removes Save as's [target] (#2764), even once this view model is cleared. */
+        private fun removeLater(target: SaveTarget) {
+            viewModelScope.launch(NonCancellable) { target.remove() }
+        }
+
+        /** Drops the prompt waiting to show or be answered (the screen left for good): a Save as's document goes. */
+        private fun dropUnlock() {
+            val unlock = _unlock.getAndUpdate { null }
+            (unlock?.purpose as? UnlockPurpose.Save)?.let { removeLater(it.target) }
+        }
+
+        /**
+         * Whether the screen should show the prompt [seq] (#2764): true the first time. A screen re-created while it
+         * shows (a rotation) gets false and listens for the shown prompt's answer instead.
+         */
+        fun firstShow(seq: Long): Boolean = unlockShown.getAndSet(seq) != seq
+
+        /**
+         * The crypto banner's Unlock (#2764): the body's key opens only after the screen lock. Prompts, and reads the
+         * message again once it's unlocked. Ignored while a prompt is up.
+         */
+        fun unlockBody() {
+            askUnlock(UnlockPurpose.Body)
+        }
+
+        /** Asks the screen for the screen lock for [purpose], unless a prompt is up already: then false. */
+        private fun askUnlock(purpose: UnlockPurpose): Boolean {
+            val request = UnlockRequest(unlockSeq.incrementAndGet(), purpose)
+            return _unlock.compareAndSet(null, request)
+        }
+
+        /** Takes the prompt [seq] if it's still the one waiting: a late answer for one dropped since does nothing. */
+        private fun takeUnlock(seq: Long): UnlockRequest? {
+            val request = _unlock.value ?: return null
+            if (request.seq != seq || !_unlock.compareAndSet(request, null)) return null
+            return request
+        }
+
+        /**
+         * The prompt [seq] was answered (#2764): [ok] retries what asked for it once; a cancel says the attachment
+         * needs the screen lock (the body's banner keeps its Unlock).
+         */
+        fun unlockDone(
+            seq: Long,
+            ok: Boolean,
+        ) {
+            val request = takeUnlock(seq) ?: return
+            when (val purpose = request.purpose) {
+                is UnlockPurpose.Open ->
+                    if (ok) {
+                        open(purpose.attachment, purpose.dir, afterUnlock = true)
+                    } else {
+                        openingAttachment.set(false)
+                        effects.post(MessageEffect.AttachmentNeedsUnlock)
+                    }
+                is UnlockPurpose.Save ->
+                    if (ok) {
+                        save(purpose.attachment, purpose.dir, purpose.target, afterUnlock = true)
+                    } else {
+                        removeLater(purpose.target)
+                        effects.post(MessageEffect.AttachmentNotSaved(SaveRefusal.NEEDS_UNLOCK))
+                    }
+                UnlockPurpose.Body ->
+                    if (ok) {
+                        bodyUnlocked.set(true)
+                        reload()
+                    }
+            }
+        }
+
+        /** The prompt [seq] couldn't be shown: the device has no screen lock (#2764). */
+        fun unlockUnavailable(seq: Long) {
+            val request = takeUnlock(seq) ?: return
+            when (val purpose = request.purpose) {
+                is UnlockPurpose.Open -> {
+                    openingAttachment.set(false)
+                    effects.post(MessageEffect.ScreenLockMissing)
+                }
+                is UnlockPurpose.Save -> {
+                    removeLater(purpose.target)
+                    effects.post(MessageEffect.AttachmentNotSaved(SaveRefusal.NO_SCREEN_LOCK))
+                }
+                UnlockPurpose.Body -> effects.post(MessageEffect.ScreenLockMissing)
             }
         }
 
@@ -1380,6 +1682,7 @@ class MessageViewModel
         }
 
         override fun onCleared() {
+            dropUnlock()
             closeDecryptedAttachments()
             // The screen is gone with its dialog: the copy written for the check goes too.
             cancelOpen()
@@ -1500,6 +1803,8 @@ class MessageViewModel
                 // state; a rotation keeps both (#1547 review).
                 openGeneration.incrementAndGet()
                 openingAttachment.set(false)
+                // A screen-lock prompt too: its late answer retries nothing, and a Save as's document goes (#2764).
+                dropUnlock()
                 // A Share or Print still reading drops its answer (#1407 review): the next visit's tap works.
                 sharing.free()
                 printing.free()
@@ -1663,6 +1968,11 @@ class MessageViewModel
             return done
         }
     }
+
+/** Whether [message]'s body still waits for the screen lock (#2764 review). */
+private fun stillLocked(message: app.mailcrane.core.MessageDetail): Boolean =
+    (message.crypto?.encryption as? app.mailcrane.core.CryptoEncryption.CannotDecrypt)?.reason ==
+        app.mailcrane.core.CannotDecryptReason.AUTHENTICATION_REQUIRED
 
 private fun LinkWarning.hidesHost(): Boolean =
     this == LinkWarning.IpAddress ||

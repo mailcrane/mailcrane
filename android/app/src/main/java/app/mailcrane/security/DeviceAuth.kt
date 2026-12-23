@@ -37,6 +37,23 @@ object DeviceAuth {
         title: String,
         onResult: (Boolean) -> Unit,
     ) {
+        val info =
+            BiometricPrompt.PromptInfo
+                .Builder()
+                .setTitle(title)
+                .setAllowedAuthenticators(authenticators)
+                .build()
+        listen(activity, onResult).authenticate(info)
+    }
+
+    /**
+     * Hands the answer of a prompt shown before [activity] was re-created (a rotation) to [onResult] (#2764): the
+     * prompt outlives the old activity, its callback doesn't, so the new one registers its own.
+     */
+    fun listen(
+        activity: FragmentActivity,
+        onResult: (Boolean) -> Unit,
+    ): BiometricPrompt {
         val callback =
             object : BiometricPrompt.AuthenticationCallback() {
                 override fun onAuthenticationSucceeded(result: BiometricPrompt.AuthenticationResult) = onResult(true)
@@ -46,12 +63,6 @@ object DeviceAuth {
                     errString: CharSequence,
                 ) = onResult(false)
             }
-        val info =
-            BiometricPrompt.PromptInfo
-                .Builder()
-                .setTitle(title)
-                .setAllowedAuthenticators(authenticators)
-                .build()
-        BiometricPrompt(activity, ContextCompat.getMainExecutor(activity), callback).authenticate(info)
+        return BiometricPrompt(activity, ContextCompat.getMainExecutor(activity), callback)
     }
 }
