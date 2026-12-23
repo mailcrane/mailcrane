@@ -628,6 +628,42 @@ $stampBefore = (Get-Item $tcReady).LastWriteTimeUtc
 Start-Sleep -Milliseconds 50
 $null = Update-TrustedFleet $trRepo $trDest 'origin/main'
 Check ((Get-Item $tcReady).LastWriteTimeUtc -eq $stampBefore -and @(Get-ChildItem -LiteralPath $tmp | Where-Object { $_.Name -like 'trusted-dest.*' }).Count -eq 0) 'an intact copy is left as it is, and no staging folder remains'
+# #2710 review: a running seat's guard hook holds a file in the copy open for a moment, and Windows won't rename a
+# folder then. The swap tries again for a few seconds instead of failing the start.
+[IO.File]::WriteAllText((Join-Path $trRepo 'scripts\fleet\ready.ps1'), "'three'`n", $utf8)
+& git -C $trRepo -c user.name=t -c user.email=t@t -c commit.gpgsign=false commit -q -am three --no-verify
+& git -C $trRepo update-ref refs/remotes/origin/main HEAD
+$held = Join-Path $trDest 'scripts\fleet\emu.ps1'
+$marker = Join-Path $tmp 'held.marker'
+$job = Start-Job -ArgumentList $held, $marker -ScriptBlock {
+    param($f, $m)
+    $fs = [IO.File]::Open($f, 'Open', 'Read', 'Read')   # no FILE_SHARE_DELETE, as PowerShell opens a -File script
+    [IO.File]::WriteAllText($m, 'open')
+    Start-Sleep -Milliseconds 1500
+    $fs.Dispose()
+}
+$until = (Get-Date).AddSeconds(20)
+while (-not (Test-Path -LiteralPath $marker) -and (Get-Date) -lt $until) { Start-Sleep -Milliseconds 100 }
+$err = ''
+try { $null = Update-TrustedFleet $trRepo $trDest 'origin/main' } catch { $err = $_.Exception.Message }
+Check ($err -eq '') "a refresh waits for a copy file that is open for a moment (got: $err)"
+Check ((Get-Content -Raw $tcReady).Trim() -eq "'three'") 'the refresh then brings in the new commit'
+$null = Wait-Job $job -Timeout 20
+Remove-Job $job -Force
+Check (@(Get-ChildItem -LiteralPath $tmp | Where-Object { $_.Name -like 'trusted-dest.*' }).Count -eq 0) 'no staging or old folder is left after the wait'
+# A file that stays open: the retry gives up with the error, and the copy in place is left as it was.
+[IO.File]::WriteAllText((Join-Path $trRepo 'scripts\fleet\ready.ps1'), "'four'`n", $utf8)
+& git -C $trRepo -c user.name=t -c user.email=t@t -c commit.gpgsign=false commit -q -am four --no-verify
+& git -C $trRepo update-ref refs/remotes/origin/main HEAD
+$fsHeld = [IO.File]::Open($held, 'Open', 'Read', 'Read')
+try {
+    $err = ''
+    try { Move-DirectoryRetry $trDest (Join-Path $tmp 'busy-away') 3 50 } catch { $err = $_.Exception.Message }
+    Check ($err -ne '') 'Move-DirectoryRetry gives up with the error after its tries'
+    Check ((Test-Path -LiteralPath $trDest) -and (Get-Content -Raw $tcReady).Trim() -eq "'three'") 'a folder that could not be moved is untouched'
+} finally { $fsHeld.Dispose() }
+$null = Update-TrustedFleet $trRepo $trDest 'origin/main'
+Check ((Get-Content -Raw $tcReady).Trim() -eq "'four'") 'the next refresh, with nothing open, goes through'
 foreach ($case in @(
         @{ Dest = (Join-Path $trRepo 'inside'); Why = 'inside the checkout' },
         @{ Dest = $trRepo; Why = 'the checkout itself' })) {
@@ -678,6 +714,17 @@ Check (-not (Test-TrustedCopyComplete $trOld -Restart 3>$null)) 'a restart still
 Check ($src -match 'Test-TrustedCopyComplete \$trustedRoot -Restart\)\) \{ Write-Warning') 'the restart fallback uses the lenient check'
 # The wiring: the copy is refreshed from the fetched origin/main before any worktree is made, the generated
 # settings carry its folder, and a restart with a failing refresh keeps the copy it has.
+# #2710 review: -DryRun and every refused -Restart end before the fetch and the swap of the folder the running seats'
+# guards read, and the review/QA refusal is judged on the seats actually started ($Seats narrowed by -Restart).
+$iFetch = $src.IndexOf('fetch origin --quiet')
+$iDry = $src.LastIndexOf('if ($DryRun) {', $iFetch)
+Check ($iFetch -gt 0 -and $iDry -ge 0 -and $src.IndexOf('exit 0', $iDry) -lt $iFetch -and $src.IndexOf('exit 0', $iDry) -gt 0) 'the dry run exits before the fetch and the refresh'
+foreach ($refusal in 'Get-UnattendedRefusal $Restart', 'Get-UnresponsiveRefusal $Restart', 'Get-RestartRefusal $Restart') {
+    Check ($src.IndexOf($refusal) -gt 0 -and $src.IndexOf($refusal) -lt $iFetch) "a refused restart ($refusal) stops before the fetch and the refresh"
+}
+$iNarrow = $src.LastIndexOf('$Seats = @($Restart)', $iFetch)
+$iRefuse = $src.IndexOf('Get-TrustedSeatRefusal $Seats')
+Check ($iNarrow -gt 0 -and $iRefuse -gt $iFetch -and $iRefuse -gt $iNarrow) 'the review/QA refusal runs after -Restart narrows $Seats'
 Check ($src -match '(?s)fetch origin --quiet.*Update-TrustedFleet \$root \$trustedRoot ''origin/main''.*function Initialize-Worktree') 'start-fleet refreshes the trusted copy after the fetch, before Initialize-Worktree'
 Check ($src -match "Add-SeatPermissions \`$settings \(\(Join-Path \`$listFolder 'seat-permissions\.json'\).*\`$Seat \(Get-TrustedFleetScripts\)") 'the generated settings name the trusted copy''s folder'
 $envKept = $env:MAILCRANE_TRUSTED_DIR
@@ -1198,6 +1245,10 @@ $base = [pscustomobject]@{ hooks = [pscustomobject]@{ PreToolUse = @([pscustomob
 foreach ($f in 'Get-WorktreeSettings', 'Get-SeatScriptFolder', 'Add-Guard') { Invoke-Expression ([regex]::Match($src, "(?ms)^function $f\b.*?^}").Value) }
 $rootKept = $root
 $envKept2 = $env:MAILCRANE_TRUSTED_DIR
+$seatsKept = $script:Seats
+$stopKept = ${function:Stop-Fleet}
+# The commands of a settings text's PreToolUse hooks (parsed: ConvertTo-Json writes an apostrophe as \u0027).
+function Get-HookCommands([string] $Json) { return @(($Json | ConvertFrom-Json).hooks.PreToolUse | ForEach-Object { $_.hooks } | ForEach-Object { $_.command }) }
 try {
     $script:root = $g2Root
     $env:MAILCRANE_TRUSTED_DIR = $g2Trusted
@@ -1206,32 +1257,86 @@ try {
     $out = ($json -join "`n")
     $rootFwd = $g2Root -replace '\\', '/'
     Check ($out -notmatch [regex]::Escape($rootFwd) -and $out -notmatch 'decoy') 'the settings never name the main checkout''s guards or list'
+    $cmds = Get-HookCommands $out
     foreach ($n in 'heavy-guard.ps1', 'close-guard.ps1') {
-        Check ($out.Contains("-File \`"$tf/$n\`"")) "the $n hook names the trusted folder $tf"
+        Check (@($cmds | Where-Object { $_.Contains("& '$tf/$n';") }).Count -eq 1) "the $n hook names the trusted folder $tf"
         Check (([regex]::Matches($out, [regex]::Escape($n))).Count -eq 1) "$n is named once (the old line is replaced)"
     }
     # The same text as the list in the trusted copy gives, whatever the checkout's list says.
     $want = [pscustomobject]@{}
     Add-SeatPermissions $want (Join-Path $g2Trusted 'scripts\fleet\seat-permissions.json') 'review' $tf
     Check ($out.Contains((@($want.permissions.allow)[0] | ConvertTo-Json -Compress).Trim('"'))) 'the list is the trusted copy''s'
-    # Fallback: a trusted folder with a space is unusable, so the checkout's copy is used, with a warning.
-    $env:MAILCRANE_TRUSTED_DIR = Join-Path $g2 'with space'
+    # #2710 review: a space in the trusted path is only a problem for the allow lines, so the guards and the list still
+    # come from the copy (the hook quotes the path), and the checkout's are not used.
+    $spaceRoot = Join-Path $g2 'with space'
+    New-Item -ItemType Directory -Force -Path (Join-Path $spaceRoot 'scripts') | Out-Null
+    Copy-Item -Recurse -Force -LiteralPath (Join-Path $g2Trusted 'scripts\fleet') -Destination (Join-Path $spaceRoot 'scripts')
+    $env:MAILCRANE_TRUSTED_DIR = $spaceRoot
+    $tfSpace = Get-TrustedFleetScripts
     $w = @(& { $null = Get-WorktreeSettings $g2Settings 'review' } 3>&1 | Where-Object { $_ -is [Management.Automation.WarningRecord] })
-    Check ($w.Count -eq 3 -and ($w -join ' ') -match 'unusable') "an unusable trusted folder warns for each of the 3 files (got $($w.Count))"
+    Check (@($w | Where-Object { "$_" -match 'read from the main checkout' }).Count -eq 0) "a trusted folder with a space holding the files never falls back to the checkout (got: $($w -join ' '))"
     $out = Get-WorktreeSettings $g2Settings 'review' 3>$null
-    Check ($out.Contains("$rootFwd/scripts/fleet/heavy-guard.ps1")) 'the fallback names the main checkout''s guard'
-    Check ($out.Contains('decoy')) 'the fallback reads the main checkout''s list'
-    # A trusted copy made before this change (no guard files): the same fallback, naming the missing file.
+    $cmds = Get-HookCommands $out
+    Check (@($cmds | Where-Object { $_.Contains("& '$tfSpace/heavy-guard.ps1';") }).Count -eq 1 -and -not $out.Contains('decoy')) 'a trusted folder with a space still gives the guards and the list'
+    # A copy missing one file (made before this change): a seat that isn't review or qa falls back, with a warning.
     $env:MAILCRANE_TRUSTED_DIR = $g2Trusted
     Remove-Item -LiteralPath (Join-Path $g2Trusted 'scripts\fleet\close-guard.ps1')
-    $w = @(& { $null = Get-WorktreeSettings $g2Settings 'review' } 3>&1 | Where-Object { $_ -is [Management.Automation.WarningRecord] })
+    $script:Seats = @('review', 'qa', 'dev1')
+    $w = @(& { $null = Get-WorktreeSettings $g2Settings 'dev1' } 3>&1 | Where-Object { $_ -is [Management.Automation.WarningRecord] })
     Check ($w.Count -eq 1 -and ($w -join ' ') -match 'no close-guard\.ps1') "a copy missing one guard warns for that file only (got $($w.Count))"
-    $out = Get-WorktreeSettings $g2Settings 'review' 3>$null
-    Check ($out.Contains("$tf/heavy-guard.ps1") -and $out.Contains("$rootFwd/scripts/fleet/close-guard.ps1")) 'only the missing guard falls back'
+    $out = Get-WorktreeSettings $g2Settings 'dev1' 3>$null
+    $cmds = Get-HookCommands $out
+    Check (@($cmds | Where-Object { $_.Contains("& '$tf/heavy-guard.ps1';") }).Count -eq 1 -and @($cmds | Where-Object { $_.Contains("& '$rootFwd/scripts/fleet/close-guard.ps1';") }).Count -eq 1) 'only the missing guard falls back for dev1'
+    # review and QA never fall back to the checkout's branch: the start stops (Stop-Fleet replaced by a throw here).
+    function Stop-Fleet([string] $Message) { throw "STOP: $Message" }
+    foreach ($seat in 'review', 'qa') {
+        $msg = ''
+        try { $null = Get-WorktreeSettings $g2Settings $seat 3>$null } catch { $msg = $_.Exception.Message }
+        Check ($msg -match 'STOP:.*close-guard\.ps1.*mailbot\.' + $seat) "a started $seat stops when the copy lacks a guard, rather than reading the checkout's (got '$msg')"
+    }
+    # A review or QA that isn't started (a start of other seats builds every role's text) only warns.
+    $script:Seats = @('dev1')
+    $msg = ''
+    try { $null = Get-WorktreeSettings $g2Settings 'review' 3>$null } catch { $msg = $_.Exception.Message }
+    Check ($msg -eq '') 'a review that is not being started only warns about the missing file'
 } finally {
     $script:root = $rootKept
+    $script:Seats = $seatsKept
+    ${function:Stop-Fleet} = $stopKept
     if ($null -eq $envKept2) { Remove-Item Env:MAILCRANE_TRUSTED_DIR -ErrorAction SilentlyContinue } else { $env:MAILCRANE_TRUSTED_DIR = $envKept2 }
 }
+# #2710 review: the hook fails closed. Run its command as a shell would (Git Bash, which Claude Code uses on Windows).
+$bash = Get-Command bash -ErrorAction SilentlyContinue
+if ($bash) {
+    $hk = Join-Path $g2 'hook'
+    New-Item -ItemType Directory -Force -Path $hk | Out-Null
+    $fake = [pscustomobject]@{}
+    Add-Guard $fake 'fake-guard.ps1' ($hk -replace '\\', '/')
+    $hookCmd = @(Get-HookCommands ($fake | ConvertTo-Json -Depth 10))[0]
+    function Invoke-Hook([string] $Command, [string] $Stdin) {
+        # Through a script file: PowerShell 5.1 would mangle the double quotes of a `bash -c` argument.
+        $sh = Join-Path $hk 'run-hook.sh'
+        [IO.File]::WriteAllText($sh, "$Command`n", $utf8)
+        $o = $Stdin | & $bash.Source ($sh -replace '\\', '/')
+        return @{ Code = $LASTEXITCODE; Out = ($o -join "`n") }
+    }
+    $r = Invoke-Hook $hookCmd '{}'
+    Check ($r.Code -eq 2) "a guard file that is missing (a swap in progress) blocks the command with exit 2 (got $($r.Code))"
+    foreach ($code in 0, 2, 1) {
+        [IO.File]::WriteAllText((Join-Path $hk 'fake-guard.ps1'), "`$raw = [Console]::In.ReadToEnd()`nWrite-Output `"got:`$raw`"`nexit $code`n", $utf8)
+        $r = Invoke-Hook $hookCmd '{"x":1}'
+        Check ($r.Code -eq $code -and $r.Out -match 'got:\{"x":1\}') "the hook passes on the guard's exit code $code and its stdin (got $($r.Code): $($r.Out))"
+    }
+    [IO.File]::WriteAllText((Join-Path $hk 'fake-guard.ps1'), "Write-Output 'no exit'`n", $utf8)
+    Check ((Invoke-Hook $hookCmd '{}').Code -eq 0) 'a guard that ends without an exit allows'
+    Remove-Item -LiteralPath (Join-Path $hk 'fake-guard.ps1')
+    $spaceHook = Join-Path $hk 'a b'
+    New-Item -ItemType Directory -Force -Path $spaceHook | Out-Null
+    [IO.File]::WriteAllText((Join-Path $spaceHook 'fake-guard.ps1'), "exit 2`n", $utf8)
+    $fake2 = [pscustomobject]@{}
+    Add-Guard $fake2 'fake-guard.ps1' ($spaceHook -replace '\\', '/')
+    Check ((Invoke-Hook @(Get-HookCommands ($fake2 | ConvertTo-Json -Depth 10))[0] '{}').Code -eq 2) 'a guard in a folder with a space runs (and blocks)'
+} else { Write-Host 'skipped: bash is not on PATH, so the hook command was not run' }
 Check ($src -match '(?s)function Add-Guard\(\$Settings, \[string\] \$Script, \[string\] \$Folder\).*?\n}' -and $Matches[0] -notmatch '\$root') 'Add-Guard never reads $root'
 
 Remove-Item -Recurse -Force $tmp -ErrorAction SilentlyContinue

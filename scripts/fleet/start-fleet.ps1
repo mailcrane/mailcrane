@@ -611,6 +611,15 @@ function Get-TrustedSeatRefusal([string[]] $Seats, [string] $Usable) {
         'to a folder whose path has none (C:\mailcrane-trusted, say) and start again.'
 }
 
+# A folder rename that tries again for a few seconds (#2710 review): a running seat's guard hook holds a file in the trusted
+# folder open for a moment, and Windows won't rename a folder while one is. Throws the last error if it never frees.
+function Move-DirectoryRetry([string] $From, [string] $To, [int] $Tries = 20, [int] $WaitMs = 250) {
+    for ($i = 1; ; $i++) {
+        try { [IO.Directory]::Move($From, $To); return }   # a rename: Move-Item may copy part of a folder before it fails, and a second try then meets that part
+        catch { if ($i -ge $Tries) { throw }; Start-Sleep -Milliseconds $WaitMs }
+    }
+}
+
 # Replaces the copy with $Ref's scripts/fleet. Refuses a folder inside the repository's checkout or one that is
 # (or sits in) a link, since a link into a worktree is the same hole. It writes next to the copy and swaps, and
 # marks the files read-only. Throws with a message; the caller decides whether that stops the fleet.
@@ -642,7 +651,7 @@ function Update-TrustedFleet([string] $Repo, [string] $TrustedRoot, [string] $Re
         # The old copy is renamed aside first and removed after the new one is in place, so the folder is missing
         # only for the instant of two renames.
         $old = "$full.old-$PID"
-        if (Test-Path -LiteralPath $full) { Move-Item -LiteralPath $full -Destination $old }
+        if (Test-Path -LiteralPath $full) { Move-DirectoryRetry $full $old }
         try { Move-Item -LiteralPath $stage -Destination $full }
         catch { if (Test-Path -LiteralPath $old) { Move-Item -LiteralPath $old -Destination $full }; throw }
         if (Test-Path -LiteralPath $old) { try { Remove-TrustedTree $old } catch { Write-Warning "start-fleet: couldn't remove the old trusted copy $old ($($_.Exception.Message))" } }
@@ -967,20 +976,24 @@ function Get-WorktreeSettings([string] $Path, [string] $Seat) {
     }
     # The guards and the list come from the trusted copy of origin/main (#2710), never from the main checkout, which
     # can sit on any branch: a branch's guard would decide what review and QA may run.
-    Add-Guard $settings 'heavy-guard.ps1' (Get-SeatScriptFolder 'heavy-guard.ps1')
-    Add-Guard $settings 'close-guard.ps1' (Get-SeatScriptFolder 'close-guard.ps1')
-    $listFolder = Get-SeatScriptFolder 'seat-permissions.json'
+    Add-Guard $settings 'heavy-guard.ps1' (Get-SeatScriptFolder 'heavy-guard.ps1' $Seat)
+    Add-Guard $settings 'close-guard.ps1' (Get-SeatScriptFolder 'close-guard.ps1' $Seat)
+    $listFolder = Get-SeatScriptFolder 'seat-permissions.json' $Seat
     Add-SeatPermissions $settings ((Join-Path $listFolder 'seat-permissions.json') -replace '/', '\') $Seat (Get-TrustedFleetScripts)
     return ($settings | ConvertTo-Json -Depth 32)
 }
 
 # The folder a seat's guard or permission list is read from (#2710): the trusted copy's scripts\fleet (forward
-# slashes) when it is usable and holds the file, else the main checkout's with a warning that names the reason.
-function Get-SeatScriptFolder([string] $Name) {
-    $t = Get-UsableTrustedScripts
-    if ($t -and (Test-Path -LiteralPath (Join-Path $t $Name) -PathType Leaf)) { return $t }
-    $why = if (-not $t) { "the trusted copy's folder ($(Get-TrustedFleetScripts)) is unusable" } else { "the trusted copy has no $Name" }
-    Write-Warning "start-fleet: $why, so $Name is read from the main checkout (a branch's copy, not origin/main's)"
+# slashes) when it holds the file, else the main checkout's with a warning. A space in the trusted path doesn't matter
+# here (the hook quotes it and the list is only read), unlike for the allow lines (Get-UsableTrustedScripts). Review
+# and QA never get the checkout's copy, which is the branch under review: a start that includes them stops instead.
+function Get-SeatScriptFolder([string] $Name, [string] $Seat = '') {
+    $t = Get-TrustedFleetScripts
+    if (Test-Path -LiteralPath (Join-Path $t $Name) -PathType Leaf) { return $t }
+    if ($Seat -in 'review', 'qa' -and $Seat -in @($script:Seats)) {
+        Stop-Fleet "the trusted copy has no $Name ($t), and mailbot.$Seat reads its guards and permission list only from it, never from the main checkout's branch (#2710). Start again once the copy is refreshed (a start from a fetched origin/main does it)."
+    }
+    Write-Warning "start-fleet: the trusted copy has no $Name ($t), so $Name is read from the main checkout (a branch's copy, not origin/main's)"
     return ((Join-Path $root 'scripts\fleet') -replace '\\', '/')
 }
 
@@ -990,9 +1003,15 @@ function Get-SeatScriptFolder([string] $Name) {
 # origin/main (#2710), or the main checkout's only as Get-SeatScriptFolder's fallback.
 function Add-Guard($Settings, [string] $Script, [string] $Folder) {
     $guard = "$($Folder -replace '\\', '/')/$Script"
+    # The line is read by a shell and by PowerShell: a path with one of these would be changed by either.
+    if ($guard -match '[$`"]') { Stop-Fleet "the guard's path ($guard) holds a dollar sign, a backtick or a double quote, so its hook can't be written safely. Set MAILCRANE_TRUSTED_DIR to a folder whose path has none." }
+    $guard = $guard -replace "'", "''"
+    # Fails closed (#2710 review): a guard file missing (the trusted folder is renamed away for an instant at a swap)
+    # makes the hook exit 2, which blocks the command; -File would exit 1, which Claude Code lets through. The guard's
+    # own exit code is passed on. No `$` in the line, so a shell doesn't expand it.
     $hook = [pscustomobject]@{
         type    = 'command'
-        command = "powershell.exe -NoProfile -ExecutionPolicy Bypass -File `"$guard`""
+        command = "powershell.exe -NoProfile -ExecutionPolicy Bypass -Command `"try { & '$guard'; exit [int](Get-Variable LASTEXITCODE -ValueOnly -ErrorAction SilentlyContinue) } catch { exit 2 }`""
     }
     $group = [pscustomobject]@{ matcher = 'Bash|PowerShell'; hooks = @($hook) }
     if (-not $Settings.PSObject.Properties['hooks']) {
@@ -1011,45 +1030,6 @@ function Add-Guard($Settings, [string] $Script, [string] $Folder) {
     if ($hooks.PSObject.Properties['PreToolUse']) { $hooks.PreToolUse = $value }
     else { $hooks | Add-Member -NotePropertyName PreToolUse -NotePropertyValue $value }
 }
-# --- Worktrees ---------------------------------------------------------------
-
-& git -C $root fetch origin --quiet
-if ($LASTEXITCODE -ne 0) { Stop-Fleet 'git fetch origin failed.' }
-
-# The trusted copy, refreshed from the origin/main just fetched, before any window opens and on a restart too
-# (#2594). A failure stops a start; a restart keeps the copy it has (a dead seat must come back) and says so.
-$trustedRoot = Get-TrustedFleetRoot
-try {
-    $trustedSha = Update-TrustedFleet $root $trustedRoot 'origin/main'
-    Write-Host "Trusted copy of scripts/fleet at $((Get-TrustedFleetScripts $trustedRoot)): origin/main $($trustedSha.Substring(0, 9))."
-} catch {
-    $copyMsg = "can't refresh the trusted copy of scripts/fleet ($($_.Exception.Message))"
-    if ($Restart -and (Test-Path -LiteralPath (Join-Path $trustedRoot 'scripts\fleet\.trusted-copy')) -and (Test-TrustedCopyComplete $trustedRoot -Restart)) { Write-Warning "$copyMsg; the seat restarts with the copy already there (commit $((Get-Content -Raw -LiteralPath (Join-Path $trustedRoot 'scripts\fleet\.trusted-copy')).Trim()))" }
-    else { Stop-Fleet "$copyMsg." }
-}
-$trustedRefusal = Get-TrustedSeatRefusal $Seats (Get-UsableTrustedScripts)
-if ($trustedRefusal) { Stop-Fleet $trustedRefusal }
-# The source tree dev-mail builds from (#2618), beside it. Only `emu.ps1 dev-mail start` needs it, and that refuses
-# a tree that is missing or doesn't match its commit, so a failure here is a warning, never a stop.
-$trustedSrc = Get-TrustedSourceRoot $trustedRoot
-try {
-    $srcSha = Update-TrustedSource $root $trustedSrc 'origin/main'
-    Write-Host "Trusted source tree for dev-mail at $trustedSrc\tree: origin/main $($srcSha.Substring(0, 9))."
-} catch {
-    Write-Warning "start-fleet: can't refresh the trusted source tree for dev-mail ($($_.Exception.Message)); dev-mail start uses the tree already there if it still matches its commit, and refuses otherwise"
-}
-
-# Every role's text, after the trusted copy is refreshed (#2710: the guards and the list are read from it) and before any window opens, so a bad file stops the fleet with nothing started. A warning
-# (a missing or unreadable permission list) is the same for every role, so it's shown once.
-$worktreeSettings = @{}
-$warned = $false
-foreach ($s in $roles.Keys) {
-    $path = Join-Path $root '.claude\settings.local.json'
-    if ($warned) { $worktreeSettings[$s] = Get-WorktreeSettings $path $s 3>$null }
-    else { $worktreeSettings[$s] = Get-WorktreeSettings $path $s }
-    $warned = $true
-}
-
 foreach ($tool in @('claude', 'gh', 'git')) {
     if (-not (Get-Command $tool -ErrorAction SilentlyContinue)) { Stop-Fleet "'$tool' is not on PATH." }
 }
@@ -1221,6 +1201,47 @@ switch ($hookState) {
         [IO.File]::WriteAllText($hookPath, ($hookText -replace "`r`n", "`n") + "`n", (New-Object Text.UTF8Encoding $false))
         if ($hookState -eq 'install') { Write-Host "Installed the prepush check as the git pre-push hook." }
     }
+}
+
+# --- Worktrees ---------------------------------------------------------------
+
+& git -C $root fetch origin --quiet
+if ($LASTEXITCODE -ne 0) { Stop-Fleet 'git fetch origin failed.' }
+
+# After the dry run and every -Restart refusal, so those never fetch or swap the folder the running seats' guards read
+# (#2710 review). The trusted copy, refreshed from the origin/main just fetched, before any window opens and on a restart too
+# (#2594). A failure stops a start; a restart keeps the copy it has (a dead seat must come back) and says so.
+$trustedRoot = Get-TrustedFleetRoot
+try {
+    $trustedSha = Update-TrustedFleet $root $trustedRoot 'origin/main'
+    Write-Host "Trusted copy of scripts/fleet at $((Get-TrustedFleetScripts $trustedRoot)): origin/main $($trustedSha.Substring(0, 9))."
+} catch {
+    $copyMsg = "can't refresh the trusted copy of scripts/fleet ($($_.Exception.Message))"
+    if ($Restart -and (Test-Path -LiteralPath (Join-Path $trustedRoot 'scripts\fleet\.trusted-copy')) -and (Test-TrustedCopyComplete $trustedRoot -Restart)) { Write-Warning "$copyMsg; the seat restarts with the copy already there (commit $((Get-Content -Raw -LiteralPath (Join-Path $trustedRoot 'scripts\fleet\.trusted-copy')).Trim()))" }
+    else { Stop-Fleet "$copyMsg." }
+}
+$trustedRefusal = Get-TrustedSeatRefusal $Seats (Get-UsableTrustedScripts)
+if ($trustedRefusal) { Stop-Fleet $trustedRefusal }
+# The source tree dev-mail builds from (#2618), beside it. Only `emu.ps1 dev-mail start` needs it, and that refuses
+# a tree that is missing or doesn't match its commit, so a failure here is a warning, never a stop.
+$trustedSrc = Get-TrustedSourceRoot $trustedRoot
+try {
+    $srcSha = Update-TrustedSource $root $trustedSrc 'origin/main'
+    Write-Host "Trusted source tree for dev-mail at $trustedSrc\tree: origin/main $($srcSha.Substring(0, 9))."
+} catch {
+    Write-Warning "start-fleet: can't refresh the trusted source tree for dev-mail ($($_.Exception.Message)); dev-mail start uses the tree already there if it still matches its commit, and refuses otherwise"
+}
+
+# Every role's text, after the trusted copy is refreshed (#2710: the guards and the list are read from it, and $Seats is
+# narrowed by -Restart by now) and before any window opens, so a bad file stops the fleet with nothing started. A warning
+# (a missing or unreadable permission list) is the same for every role, so it's shown once.
+$worktreeSettings = @{}
+$warned = $false
+foreach ($s in $roles.Keys) {
+    $path = Join-Path $root '.claude\settings.local.json'
+    if ($warned) { $worktreeSettings[$s] = Get-WorktreeSettings $path $s 3>$null }
+    else { $worktreeSettings[$s] = Get-WorktreeSettings $path $s }
+    $warned = $true
 }
 
 function Initialize-Worktree([string] $Seat) {
