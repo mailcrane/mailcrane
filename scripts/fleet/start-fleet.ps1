@@ -998,9 +998,12 @@ function Test-SessionNamed([string] $Path, [string] $Name) {
 # forks into a new file, writes one); another session's older file written to after the launch does not count.
 # #2773: with no resume id, a seat that was started with $Snapshot (the folder's *.jsonl names from before the launch,
 # Get-SessionSnapshot) and $SeatName ('mailbot.<seat>', the name its session carries, as Find-NamedSessions matches)
-# counts only a file that is not in the snapshot and carries that name. A second session started in the same folder
-# during the wait (`-Restart lead` shares the repo root) is not this seat's. Two new files with the name are
+# counts only a file that is not in the snapshot and carries that name, so on a fresh start a second session started in
+# the same folder during the wait (`-Restart lead` shares the repo root) is not taken for this seat's. Two new files with the name are
 # ambiguous: not confirmed, with a warning once, and none is picked.
+# Only the fresh start is covered. Known limit: the resume path (a $OwnId, or a resume that forks into a new file) and the
+# retry's refusal check that passes the resume id still count any new session file in the folder, so a second session
+# started there during the wait can confirm a resumed seat (#2785).
 # $State (#2754), a hashtable kept for one watch and emptied when the seat is launched again, makes each poll read only
 # the bytes appended since the last: it holds each file's offset after its last complete line, and '_bytes', the total
 # read. A file's first look reads its tail ($TailSizes, a bigger one when the small one holds no match: one large entry
