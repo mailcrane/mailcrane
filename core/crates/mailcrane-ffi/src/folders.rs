@@ -875,9 +875,17 @@ fn path_key(f: &Folder, jmap: bool) -> Vec<(String, String)> {
                 .as_deref()
                 .and_then(|r| r.get(i).copied())
                 .unwrap_or(s.as_ref());
-            // A kept non-joiner draws nothing, so it doesn't sort
-            // (#2551 review); a kept ZWJ still does, as it did.
-            let folded: String = folder_name_line(s).chars().filter(|&c| c != ZWNJ).collect();
+            // Sorted as shown: a name that shows nothing by its encoded
+            // form ([`shown_name`], #2653 review). A kept non-joiner draws
+            // nothing, so it doesn't sort (#2551 review); a kept ZWJ still
+            // does, as it did.
+            let line = folder_name_line(s);
+            let line = if shows_nothing(&line) {
+                readable_encoding(s).unwrap_or(line)
+            } else {
+                line
+            };
+            let folded: String = line.chars().filter(|&c| c != ZWNJ).collect();
             (folded.to_lowercase(), exact.to_owned())
         })
         .collect()
@@ -1606,6 +1614,29 @@ mod tests {
                 ("  ".to_string(), 0),
                 ("Work".to_string(), 0),
                 ("Work/  ".to_string(), 1)
+            ]
+        );
+    }
+
+    /// #2653 review: a marks-only folder sorts by the name it shows,
+    /// `&AwEDAQ-`, so it lands before `Archive` (`&` sorts before letters),
+    /// not after `Zeta` as its marks would; a child of it sorts under it.
+    #[test]
+    fn a_folder_of_marks_sorts_by_the_name_it_shows() {
+        let (_dir, path, account, _) = setup_remote(&[
+            ("Zeta", "Zeta", None),
+            ("\u{301}\u{301}", "&AwEDAQ-", None),
+            ("\u{301}\u{301}/Notes", "&AwEDAQ-/Notes", None),
+            ("Archive", "Archive", None),
+        ]);
+        let rows = list_folders(path, account.0).expect("list");
+        assert_eq!(
+            names_and_depths(&rows),
+            [
+                ("&AwEDAQ-".to_string(), 0),
+                ("Notes".to_string(), 1),
+                ("Archive".to_string(), 0),
+                ("Zeta".to_string(), 0)
             ]
         );
     }
