@@ -12,7 +12,9 @@ not answering getprop is "not ready", exit 0 (never taken for the phone).
 
 With one ready phone it finds main's newest successful push run of ci.yml that still has the android-debug-apk
 artifact (a docs-only push has none: the run before it is taken), and compares its headSha with the state file
-(<qa-artifacts>/phone-installed-sha.txt: one line, `<serial> <sha>`). The same sha: prints "current", exit 0.
+(<qa-artifacts>/phone-installed-sha.txt: one line, `<serial> <sha>`). The same sha, and `adb shell pm path
+app.mailcrane.debug` still prints a `package:` line (#2696): prints "current", exit 0. The app gone: installs anyway.
+The query failing (not a clean absent answer): refused, exit 2, nothing installed.
 Otherwise it downloads the artifact, checks with aapt2, on a private copy, that the package is
 app.mailcrane.debug, and runs `adb -s <serial> install -r` on that copy: never an uninstall, `pm clear` or
 another package. The state file is written only after adb prints Success, with the sha of the run that was
@@ -106,9 +108,27 @@ if (Test-Path -LiteralPath $StateFile -PathType Leaf) {
         if ($sm.Success -and $sm.Groups[1].Value -ceq $serial) { $last = $sm.Groups[2].Value }
     }
 }
-if ($last -eq $sha) { Say "phone $serial is current at $sha."; exit 0 }
+
+# The state file is a record, not the phone: before "current", ask the phone whether the debug app is still
+# installed (#2696). `pm path` is read-only and covers user 0 only (no --user flag: a work profile is not
+# looked at). Only `package:` lines count (split APKs print one per split). A clean answer with no such line is
+# "absent" (stderr is kept, so adb's own `error: closed` is output, not silence; exit 0, or exit 1 which most Android versions give for a missing package): the state file is
+# ignored and install -r puts the app back. Any other failure (a locked or sleeping phone, an adb error, a
+# non-zero exit with output) is "not ready", never "absent": a slow phone is not reinstalled over.
+try { $pm = Invoke-Adb $serial @('shell', 'pm', 'path', $QaPackage) -KeepErr }
+catch { Exit-Refused "can't ask $serial whether $QaPackage is installed ($($_.Exception.Message)). Nothing was installed." }
+$pmLines = @($pm.Out -split "`n" | ForEach-Object { $_.Trim() } | Where-Object { $_ -and $_ -notmatch '^\* ' })   # `* daemon started` notes are not answers
+$pmFound = @($pmLines | Where-Object { $_ -match '^package:' }).Count -gt 0
+$appAbsent = $false
+if ($pmFound -and $pm.Code -eq 0) { $appAbsent = $false }
+# Absent only on a clean answer: no output at all, exit 0 or 1. Any other text without a package: line (an
+# error that exits 0 included) is unknown, so not ready (exit 2), never a reinstall.
+elseif ($pmLines.Count -eq 0 -and ($pm.Code -eq 0 -or $pm.Code -eq 1)) { $appAbsent = $true }
+else { Exit-Refused "pm path $QaPackage on $serial failed (exit $($pm.Code)): the phone is not ready. Nothing was installed; the state file is unchanged." }
+if ($appAbsent -and $last -eq $sha -and -not $DryRun) { Say "the debug app is not installed on $serial although the state file says $sha." }
+if (-not $appAbsent -and $last -eq $sha) { Say "phone $serial is current at $sha."; exit 0 }
 if ($DryRun) {
-    Say "dry run: would install main $sha (run $runId) on $serial with adb install -r; the phone has $(if ($last) { $last } else { 'no recorded install' })."
+    Say "dry run: would install main $sha (run $runId) on $serial with adb install -r; $(if ($appAbsent) { 'the debug app is not installed' } else { "the phone has $(if ($last) { $last } else { 'no recorded install' })" })."
     exit 0
 }
 
