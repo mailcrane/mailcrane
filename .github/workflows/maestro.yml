@@ -67,6 +67,8 @@ jobs:
       - uses: ./.github/actions/android-setup
         with:
           cache-key: maestro
+          # Builds the debug app only: its Gradle entry would be the newest on main and starve the lint and test jobs (#2784).
+          save-gradle-home: "false"
 
       - name: Build the debug APK
         working-directory: android
@@ -152,6 +154,8 @@ jobs:
       - uses: ./.github/actions/android-setup
         with:
           cache-key: maestro-mail
+          # Builds the debug app only: its Gradle entry would be the newest on main and starve the lint and test jobs (#2784).
+          save-gradle-home: "false"
 
       - name: Build the debug APK
         working-directory: android
