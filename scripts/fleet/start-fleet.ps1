@@ -364,7 +364,10 @@ function Add-SeatPermissions($Settings, [string] $ListFile, [string] $Seat = '',
     foreach ($kind in 'allow', 'ask', 'deny') {
         $listed = @(if ($lists.PSObject.Properties[$kind]) { @($lists.$kind) | Where-Object { $_ -is [string] -and $_ } })
         if ($kind -eq 'ask' -and -not $askToDeny) { $listed = @($listed) + @($seatAsk) }
-        if ($kind -eq 'deny' -and $askToDeny) { $listed = @($listed) + @($seatAsk) }
+        # Only the command-position forms (cargo *, gradle *, <trusted>/heavy.*): a substring pattern (*xtask*, *heavy.ps1 *)
+        # also matches a git or gh read that merely mentions it, and a deny rule gives the model no reason (#2772 review).
+        # heavy-guard's unattended refusal covers a real run of those anywhere in a command, with the reason.
+        if ($kind -eq 'deny' -and $askToDeny) { $listed = @($listed) + @($seatAsk | Where-Object { $_ -notmatch '^(Bash|PowerShell)\(\*' }) }
         if ($kind -eq 'allow') { $listed = @($listed) + @($seatAllow) }
         $listed = @(Expand-TrustedPlaceholder $listed $TrustedDir)
         # Each Bash rule also as a PowerShell rule, which has the same shape (code.claude.com/docs/en/permissions,
@@ -633,8 +636,8 @@ function Get-UsableTrustedScripts {
 }
 
 # Appended to an unattended seat's first prompt (#2770): nobody answers a permission prompt, so a fleet script called by
-# a relative path or with a pipe after it is refused (heavy-guard.ps1) and would cost a wake-up. Review and QA get the
-# full rule; a dev seat's own checkout is its own, so it needs only the folder.
+# a relative path or with a pipe after it is refused (heavy-guard.ps1) and would cost a wake-up. Review and QA only: a
+# dev seat's own checkout is its own, and its scripts/fleet changes must run from its worktree, so it keeps the attended sentence.
 function Get-UnattendedTrustedNote([string] $Seat, [string] $Trusted) {
     $note = " Unattended (#2770): nobody can answer a permission prompt, so call every fleet script from the trusted folder $Trusted as powershell -NoProfile -File $Trusted/<name>.ps1 <arguments>, typed out in full, with no pipe or other command after it (no | head, no | Select-Object: read the whole output). <trusted> in your role file means $Trusted."
     if ($Seat -in 'review', 'qa') { $note += " A relative scripts/fleet/<name>.ps1 is the pull request's own copy and is refused, and cargo, Gradle and heavy.ps1 are refused too: judge the branch from CI's results." }
@@ -1465,7 +1468,7 @@ function Start-SeatWindow([string] $seat, [string] $ResumeId) {
     $trustedUsable = Get-UsableTrustedScripts
     $trustedLine = if ($trustedUsable) { " The trusted copy of scripts/fleet is $trustedUsable (also in the MAILCRANE_FLEET_TRUSTED environment variable): run ready.ps1, emu.ps1, record-goldens.ps1 and clear.ps1 as $trustedUsable/<name>.ps1, typed out as that literal path, never through a variable or a relative path, for no prompt. Review and QA seats run heavy.ps1 the same way ($trustedUsable/heavy.ps1): the guard refuses their relative scripts/fleet/heavy.ps1. lychee runs only as lychee --offline --config $trustedUsable/lychee.toml <path>." } else { '' }
     # An unattended seat gets one instruction, not two (#2770): the powershell -NoProfile -File form, and for review and QA no heavy.ps1.
-    if ($isUnattended -and $trustedUsable) { $trustedLine = " The trusted copy of scripts/fleet is $trustedUsable (also in the MAILCRANE_FLEET_TRUSTED environment variable)." + (Get-UnattendedTrustedNote $seat $trustedUsable) + " lychee runs only as lychee --offline --config $trustedUsable/lychee.toml <path>." }
+    if ($isUnattended -and $trustedUsable -and $seat -in 'review', 'qa') { $trustedLine = " The trusted copy of scripts/fleet is $trustedUsable (also in the MAILCRANE_FLEET_TRUSTED environment variable)." + (Get-UnattendedTrustedNote $seat $trustedUsable) + " lychee runs only as lychee --offline --config $trustedUsable/lychee.toml <path>." }
     $prompt += $trustedLine
     $cacheText = if ($useSccache) {
         "`$env:RUSTC_WRAPPER = 'sccache'; `$env:SCCACHE_DIR = $(ConvertTo-Quoted $sccacheDir); `$env:SCCACHE_CACHE_SIZE = '8G'"

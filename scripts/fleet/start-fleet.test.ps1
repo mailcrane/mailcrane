@@ -1423,9 +1423,10 @@ foreach ($seat in 'review', 'qa') {
     Check (@($att.permissions.ask | Where-Object { $_ -match 'cargo|gradle|heavy' }).Count -gt 0) "$seat attended: cargo, gradle and heavy still ask"
     $u = [pscustomobject]@{}; Add-SeatPermissions $u $listFile $seat $un770 $true
     Check (@($u.permissions.ask | Where-Object { $_ -notmatch "lychee" } | Where-Object { $_ -match 'cargo|gradle|heavy|xtask|scripts/fleet|(wake-gate|findings|merge-check|qa-[a-z]+|emu|ready)\.ps1' }).Count -eq 0) "$seat unattended: no ask rule a fleet script, cargo or gradle call can hit"
-    foreach ($pat in 'Bash(cargo *)', 'PowerShell(cargo *)', 'Bash(*gradlew*)', 'Bash(*heavy.ps1 *)', 'PowerShell(*heavy.ps1 *)', 'Bash(*xtask*)', "Bash($un770/heavy.ps1 *)", "Bash(powershell -NoProfile -File $un770/heavy.ps1 *)") {
+    foreach ($pat in 'Bash(cargo *)', 'PowerShell(cargo *)', 'Bash(gradle *)', "Bash($un770/heavy.ps1 *)", "Bash(powershell -NoProfile -File $un770/heavy.ps1 *)") {
         Check (@($u.permissions.deny) -ccontains $pat) "$seat unattended: '$pat' is a deny rule"
     }
+    Check (@($u.permissions.deny | Where-Object { $_ -match '^(Bash|PowerShell)\(\*.*(xtask|gradlew|heavy)' }).Count -eq 0) "$seat unattended: no substring deny rule (*xtask*, *heavy.ps1 *) that a git or gh read mentioning it would hit"
     Check (@($u.permissions.ask) -ccontains 'Bash(gh workflow run *)') "$seat unattended: the shared asks stay"
     Check (@($u.permissions.allow) -ccontains "Bash($un770/wake-gate.ps1 *)") "$seat unattended: the trusted wake-gate stays allowed"
     # Run twice over settings that already hold the ask rules (an earlier attended copy): they go.
@@ -1441,7 +1442,8 @@ foreach ($seat in 'dev1', 'lead') {
 $note = Get-UnattendedTrustedNote 'qa' 'C:/Users/Seat/fleet-trusted/scripts/fleet'
 Check ($note.Contains('C:/Users/Seat/fleet-trusted/scripts/fleet') -and $note -match 'no pipe' -and $note -match '<trusted>') 'the unattended prompt names the trusted folder and says no pipe'
 Check ((Get-UnattendedTrustedNote 'dev1' 'C:/t/scripts/fleet') -notmatch 'cargo') "a dev seat's note doesn't mention the cargo refusal"
-Check ($src -match 'if \(\$isUnattended -and \$trustedUsable\) \{ \$trustedLine = .*Get-UnattendedTrustedNote \$seat') 'the first prompt of an unattended seat gets the note in place of the attended trusted sentence'
+Check ($src -match "if \(\`$isUnattended -and \`$trustedUsable -and \`$seat -in 'review', 'qa'\)") "only review and QA get the trusted-folder-only prompt; a dev seat keeps the attended sentence (its own scripts/fleet changes run from its worktree)"
+Check ($src -match 'if \(\$isUnattended -and \$trustedUsable -and \$seat -in .review., .qa.\) \{ \$trustedLine = .*Get-UnattendedTrustedNote \$seat') 'the first prompt of an unattended seat gets the note in place of the attended trusted sentence'
 $wc = New-SeatWindowCommand 'qa' @('--x') 'p' 'C:\t' '' $true
 Check ($wc -match "MAILCRANE_UNATTENDED = '1'") 'an unattended window sets MAILCRANE_UNATTENDED'
 Check ((New-SeatWindowCommand 'qa' @('--x') 'p' 'C:\t') -match "MAILCRANE_UNATTENDED = ''") 'an attended window clears it'
@@ -1484,6 +1486,8 @@ $dn = [pscustomobject]@{}
 Add-SeatPermissions $dn $listFile 'qa' $un770 $true
 Add-SeatPermissions $dn $listFile 'qa' $un770
 Check (@($dn.permissions.deny | Where-Object { $_ -match 'cargo|gradle|heavy' }).Count -eq 0 -and @($dn.permissions.ask | Where-Object { $_ -match 'cargo' }).Count -gt 0) 'attended after unattended: the deny copies go and the asks are back'
+$r = Invoke-UnattendedGuard 'review' 'gh pr comment 2772 --body "cargo xtask ci passes; heavy.ps1 timed out"'
+Check ($r.Code -eq 0 -and -not $r.Out) 'unattended review: a gh comment that mentions xtask and heavy.ps1 passes the guard'
 $r = Invoke-UnattendedGuard 'dev1' 'powershell -NoProfile -File scripts/fleet/prepush.ps1'
 Check ($r.Code -eq 0) 'a dev seat is never refused by the unattended rule'
 

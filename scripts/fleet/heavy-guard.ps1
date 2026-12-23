@@ -346,6 +346,7 @@ function Get-UnattendedFleetHint([string]$Text, [string]$Trusted, [bool]$WouldAs
         $run = if ($name.EndsWith('.sh')) { "$dir$name <arguments>" } else { "powershell -NoProfile -File $dir$name <arguments>" }
         return "Refused (#2770): this seat is unattended and has a pull request branch checked out, so a relative scripts/fleet/$name would be the branch's own copy, and a prompt would hang with nobody to answer it. " +
             "Run the trusted copy, typed out in full, with the same arguments and no pipe or other command after it: $run   " +
+            "The form works for the scripts this seat is allowed (wake-gate, findings, merge-check, qa/*, ...); heavy.ps1 and heavy.sh are refused on unattended review and QA, so judge the branch from CI. " +
             "Example: powershell -NoProfile -File ${dir}wake-gate.ps1 -Seat $($env:DEV_SYNC_SEAT -replace '^mailbot\.', '') -Woken"
     }
     if ($viaTrusted -and $parts.Count -gt 1 -and (Get-UnattendedTrustedCall $parts $dir)) {
