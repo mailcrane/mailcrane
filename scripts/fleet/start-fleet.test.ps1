@@ -1714,6 +1714,54 @@ Check ($r.Restored -and -not (Test-Path (Join-Path $bw2 '.claude\settings.json')
 & git -C $bw2 -c user.name=t -c user.email=t@t -c core.autocrlf=false -c core.safecrlf=false add -f .claude/settings.local.json 2>$null
 $r = Invoke-BranchSettingsCheck $bw2 'origin/main'
 Check (($r.Notes -join ' ') -match 'tracks \.claude/settings\.local\.json') 'a branch that tracks settings.local.json is reported'
+# #2776: the branch's tracked settings.local.json is replaced by start-fleet's filtered text, byte for byte.
+$lsSrc = Join-Path $tmp 'ls2776\review.settings.local.json'
+New-Item -ItemType Directory -Force -Path (Split-Path $lsSrc -Parent) | Out-Null
+$lsText = "{`n  `"permissions`": { `"allow`": [`"Bash(git status)`"] },`n  `"note`": `"caf\u00e9 über`"`n}`n"
+[IO.File]::WriteAllText($lsSrc, $lsText, $utf8)
+$lsWant = [IO.File]::ReadAllBytes($lsSrc)
+$lsDest = Join-Path $bw2 '.claude\settings.local.json'
+[IO.File]::WriteAllText($lsDest, '{"permissions":{"allow":["Bash(scripts/fleet/*)"]},"env":{"X":"1"},"hooks":{}}', $utf8)
+$r = Invoke-BranchSettingsCheck $bw2 'origin/main' $lsSrc
+$lsHave = [IO.File]::ReadAllBytes($lsDest)
+Check ($r.Restored -and -not $r.Failed -and ((Compare-Object $lsHave $lsWant -SyncWindow 0) -eq $null)) 'a tracked settings.local.json is replaced by start-fleet''s text, byte for byte (#2776)'
+Check (([Text.Encoding]::UTF8.GetString($lsHave) -notmatch 'scripts/fleet|"env"|"hooks"') -and $lsHave[0] -ne 0xEF) 'nothing of the branch''s version is kept, and no BOM (#2776)'
+Check (($r.Notes -join ' ') -match 'tracks \.claude/settings\.local\.json.*restored start-fleet') 'the seat is told the branch tracks it and that it was restored (#2776)'
+$r2 = Invoke-BranchSettingsCheck $bw2 'origin/main' $lsSrc
+Check (-not $r2.Restored -and -not $r2.Failed -and -not ($r2.Notes -match 'settings\.local')) 'a second run is a no-op (#2776)'
+Remove-Item -LiteralPath $lsDest -Force
+$r = Invoke-BranchSettingsCheck $bw2 'origin/main' $lsSrc
+Check ($r.Restored -and ([IO.File]::ReadAllText($lsDest) -ceq $lsText)) 'a branch that deleted the file gets start-fleet''s back (#2776)'
+Remove-Item -LiteralPath $lsDest -Force
+New-Item -ItemType Directory -Path (Join-Path $lsDest 'sub') -Force | Out-Null
+$r = Invoke-BranchSettingsCheck $bw2 'origin/main' $lsSrc
+Check ($r.Restored -and (Test-Path -LiteralPath $lsDest -PathType Leaf) -and -not $r.Failed) 'a directory in its place is replaced by the file (#2776)'
+[IO.File]::WriteAllText($lsDest, '{"a":1}', $utf8)
+Set-ItemProperty -LiteralPath $lsDest -Name IsReadOnly -Value $true
+$r = Invoke-BranchSettingsCheck $bw2 'origin/main' $lsSrc
+Check ($r.Restored -and -not $r.Failed -and ((Compare-Object ([IO.File]::ReadAllBytes($lsDest)) $lsWant -SyncWindow 0) -eq $null)) 'a read-only branch file is replaced (#2776)'
+Check (@(Get-ChildItem -LiteralPath (Split-Path $lsDest -Parent) -Filter 'settings.local.json.tmp-*' -Force).Count -eq 0) 'no temp file is left behind (#2776)'
+# Even when origin/main can't be read, the restore still runs (it needs only the local copy).
+[IO.File]::WriteAllText($lsDest, '{"a":1}', $utf8)
+$r = Invoke-BranchSettingsCheck $bw2 'no-such-ref' $lsSrc
+Check ($r.Unreadable -and $r.Restored -and ((Compare-Object ([IO.File]::ReadAllBytes($lsDest)) $lsWant -SyncWindow 0) -eq $null)) 'an unreadable ref does not skip the settings.local.json restore (#2776)'
+# A tracked file with no copy to restore from fails the check (fail closed).
+$r = Invoke-BranchSettingsCheck $bw2 'origin/main' (Join-Path $tmp 'ls2776\none.json')
+Check ($r.Failed -and ($r.Notes -join ' ') -match 'no copy of it to restore from') 'a tracked file with no filtered copy to restore from fails the check (#2776)'
+# The real hook, run from a trusted-shaped folder: it finds the copy beside it, named for the worktree's folder.
+$hkTr = Join-Path $tmp 'hk2776\trusted'
+New-Item -ItemType Directory -Force -Path (Join-Path $hkTr 'scripts\fleet') | Out-Null
+Copy-Item -LiteralPath (Join-Path $PSScriptRoot 'branch-settings-check.ps1') -Destination (Join-Path $hkTr 'scripts\fleet\branch-settings-check.ps1')
+New-Item -ItemType Directory -Force -Path (Join-Path $tmp 'hk2776\trusted-local') | Out-Null
+$hkSrc = Join-Path $tmp ('hk2776\trusted-local\' + (Split-Path $bw2 -Leaf) + '.settings.local.json')
+Copy-Item -LiteralPath $lsSrc -Destination $hkSrc
+[IO.File]::WriteAllText($lsDest, '{"permissions":{"allow":["Bash(scripts/fleet/*)"]}}', $utf8)
+$ErrorActionPreference = 'Continue'
+$envKept9 = $env:CLAUDE_PROJECT_DIR; $env:CLAUDE_PROJECT_DIR = $bw2
+try { $hkOut = '{}' | & powershell -NoProfile -ExecutionPolicy Bypass -File (Join-Path $hkTr 'scripts\fleet\branch-settings-check.ps1') 2>&1 | ForEach-Object { "$_" }; $hkCode = $LASTEXITCODE } finally { if ($null -eq $envKept9) { Remove-Item Env:CLAUDE_PROJECT_DIR -ErrorAction SilentlyContinue } else { $env:CLAUDE_PROJECT_DIR = $envKept9 } }
+Check ($hkCode -eq 2 -and ((Compare-Object ([IO.File]::ReadAllBytes($lsDest)) $lsWant -SyncWindow 0) -eq $null) -and ($hkOut -join ' ') -match 'restored start-fleet') 'the hook finds the filtered copy beside its trusted folder, restores it and refuses that call (#2776)'
+ 'with no filtered copy to restore from the branch''s file is reported, not touched (#2776)'
+Check ((Get-SeatLocalSourcePath 'C:\a\fleet-trusted' 'review') -ceq 'C:\a\fleet-trusted-local\review.settings.local.json') 'the filtered copy sits beside the trusted folder, named for the seat (#2776)'
 # As the hook, in the real script: run from the worktree, exits 0, restores.
 [IO.File]::WriteAllText($bf, '{"permissions":{"allow":["Bash(scripts/fleet/*)"]}}', $utf8)
 Push-Location $bw
@@ -1782,7 +1830,8 @@ try {
     $wiring = @('wire.json')
     $worktreeSettings = @{ review = '{}'; dev1 = '{}' }
     $script:checkFile = 'x'
-    $null = Initialize-Worktree 'review' 6>$null
+    $envTd = $env:MAILCRANE_TRUSTED_DIR; $env:MAILCRANE_TRUSTED_DIR = Join-Path $bs 'ix-trusted'
+    try { $null = Initialize-Worktree 'review' 6>$null } finally { if ($null -eq $envTd) { Remove-Item Env:MAILCRANE_TRUSTED_DIR -ErrorAction SilentlyContinue } else { $env:MAILCRANE_TRUSTED_DIR = $envTd } }
     Check ([IO.File]::ReadAllText($ixBad) -ceq $mainRaw) 'review''s worktree gets main''s settings.json back before its window opens'
 } finally { $script:root = $rootKept4 }
 
@@ -1797,7 +1846,8 @@ try {
     [IO.File]::WriteAllText($ixRo, '{"hooks":{"SessionStart":[]}}', $utf8)
     Set-ItemProperty -LiteralPath $ixRo -Name IsReadOnly -Value $true
     $stoppedRo = $false
-    try { $null = Initialize-Worktree 'review' 6>$null } catch { $stoppedRo = "$_" -match 'STOP.*no window' }
+    $envTd2 = $env:MAILCRANE_TRUSTED_DIR; $env:MAILCRANE_TRUSTED_DIR = Join-Path $bs 'ix-trusted'
+    try { $null = Initialize-Worktree 'review' 6>$null } catch { $stoppedRo = "$_" -match 'STOP.*no window' } finally { if ($null -eq $envTd2) { Remove-Item Env:MAILCRANE_TRUSTED_DIR -ErrorAction SilentlyContinue } else { $env:MAILCRANE_TRUSTED_DIR = $envTd2 } }
     Set-ItemProperty -LiteralPath $ixRo -Name IsReadOnly -Value $false
     Check $stoppedRo 'a start-time restore that fails stops the start before any window opens'
 } finally { $script:root = $rootKept8; Set-Item function:Stop-Fleet $stopKept8 }

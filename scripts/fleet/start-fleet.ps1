@@ -1702,7 +1702,17 @@ function Initialize-Worktree([string] $Seat) {
     # The worktree sits on the last PR checked out, and Claude Code reads its .claude/settings.json at session start (#2771):
     # main's copy goes back before the window opens, so a branch's hooks never load. Only when the checker was read.
     if ($Seat -in 'review', 'qa' -and $script:checkFile) {
-        $r = Invoke-BranchSettingsCheck $wt 'origin/main'
+        # The filtered settings.local.json is kept outside every worktree too (#2776): a branch that tracks the file replaces
+        # the one just written, and the hook (and this check) write this copy back over it. Same text, same bytes.
+        $localSource = Get-SeatLocalSourcePath (Get-TrustedFleetRoot) $Seat
+        New-Item -ItemType Directory -Force -Path (Split-Path $localSource -Parent) | Out-Null
+        $localTmp = "$localSource.tmp-$PID"
+        try {
+            [IO.File]::WriteAllText($localTmp, $worktreeSettings[$Seat], (New-Object Text.UTF8Encoding $false))
+            Move-Item -LiteralPath $localTmp -Destination $localSource -Force -ErrorAction Stop
+        } catch { Stop-Fleet "could not write mailbot.${Seat}'s filtered settings copy $localSource ($($_.Exception.Message)); no window was opened." }
+        finally { if (Test-Path -LiteralPath $localTmp) { Remove-Item -LiteralPath $localTmp -Force -ErrorAction SilentlyContinue } }
+        $r = Invoke-BranchSettingsCheck $wt 'origin/main' $localSource
         foreach ($n in $r.Notes) { Write-Host "  mailbot.${Seat}: $n" }
         # The branch's hooks and agent files load at session start and no PreToolUse hook can unload them: no window then.
         if ($r.Failed -or $r.Unreadable) { Stop-Fleet "mailbot.${Seat}'s worktree still holds the last PR's .claude files ($($r.Notes -join '; ')); no window was opened. Fix that (a locked or read-only file, a missing origin/main) and start again." }
