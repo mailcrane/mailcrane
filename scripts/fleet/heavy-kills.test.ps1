@@ -145,9 +145,16 @@ try {
 
     # A run killed while it still waits for a slot never ran: no kill row (review, #1589). A holder takes the slot,
     # a second run waits behind it and is killed; only when the holder is killed too does a row appear (its own).
+    # The holder's child sleeps until the test deletes a gate file, not for a fixed time (#2749): on a loaded runner
+    # the waiter's start can take longer than any fixed sleep, and the holder would end first, so the waiter would
+    # take the slot itself and never show as waiting.
     Reset-Kills
     Set-FreeMB $free 65536
-    $holder = New-HeavyProcess $sleeper
+    $gate = Join-Path $dir 'holder-gate'
+    Set-Content -LiteralPath $gate -Value 'hold' -Encoding ascii
+    $gateEsc = $gate.Replace("'", "''")
+    $gated = New-Child 'gated' "while (Test-Path -LiteralPath '$gateEsc') { Start-Sleep -Milliseconds 200 }"
+    $holder = New-HeavyProcess $gated
     $null = $holder.StandardOutput.ReadToEndAsync()
     $null = $holder.StandardError.ReadToEndAsync()
     $until = (Get-Date).AddSeconds(180)
@@ -156,18 +163,25 @@ try {
         $held = @(Get-HeavyJobRecords $env:MAILCRANE_HEAVY_LOCK_FILE | Where-Object { $null -eq $_.endedTicks -and $_.heldTicks }) | Select-Object -First 1
         if (-not $held) { Start-Sleep -Milliseconds 200 }
     }
-    $waiter = New-HeavyProcess $sleeper
-    $null = $waiter.StandardOutput.ReadToEndAsync()
-    $null = $waiter.StandardError.ReadToEndAsync()
+    Check ([bool]$held) 'the holder gets a slot and a job record before the waiter starts'
+    $waiter = $null
     $wrec = $null
-    $until = (Get-Date).AddSeconds(180)
-    while (-not $wrec -and (Get-Date) -lt $until) {
-        $wrec = @(Get-HeavyJobRecords $env:MAILCRANE_HEAVY_LOCK_FILE | Where-Object { $null -eq $_.endedTicks -and -not $_.heldTicks -and $_.pid -ne $held.pid }) | Select-Object -First 1
-        if (-not $wrec) { Start-Sleep -Milliseconds 200 }
+    if ($held) {
+        $waiter = New-HeavyProcess $sleeper
+        $null = $waiter.StandardOutput.ReadToEndAsync()
+        $null = $waiter.StandardError.ReadToEndAsync()
+        $until = (Get-Date).AddSeconds(180)
+        while (-not $wrec -and (Get-Date) -lt $until) {
+            $wrec = @(Get-HeavyJobRecords $env:MAILCRANE_HEAVY_LOCK_FILE | Where-Object { $null -eq $_.endedTicks -and -not $_.heldTicks -and [int]$_.pid -ne [int]$held.pid }) | Select-Object -First 1
+            if (-not $wrec) { Start-Sleep -Milliseconds 200 }
+        }
+        if (-not $wrec) {
+            $seen = @(Get-HeavyJobRecords $env:MAILCRANE_HEAVY_LOCK_FILE | ForEach-Object { "pid=$($_.pid) heldTicks=$($_.heldTicks) endedTicks=$($_.endedTicks)" }) -join '; '
+            Check $false "the waiting run has no job record without heldTicks (holder pid $($held.pid) present; records seen: $seen)"
+        }
     }
-    Check ([bool]$held -and [bool]$wrec) 'a holder and a waiting run both have job records'
     if ($wrec) { Stop-Process -Id ([int]$wrec.pid) -Force -ErrorAction SilentlyContinue }
-    $waiter.WaitForExit(120000) | Out-Null
+    if ($waiter) { $waiter.WaitForExit(120000) | Out-Null }
     if ($wrec) {
         # The signal that its watchdog has handled it: the record is ended or gone. A deadline, not a fixed sleep.
         $until = (Get-Date).AddSeconds(120)
@@ -187,6 +201,7 @@ try {
         Check (@(Get-Lines $csv).Count -eq 2) "the holder killed after it gets exactly one row (got $(@(Get-Lines $csv).Count - 1))"
     }
     # Whatever happened above, no run outlives the test.
+    Remove-Item -Force -LiteralPath $gate -ErrorAction SilentlyContinue   # after the kill, so the child never ends by itself first
     foreach ($leftover in @($proc, $holder, $waiter)) { if ($leftover -and -not $leftover.HasExited) { try { $leftover.Kill() } catch { } } }
 
     # The end reading is taken as the gate takes it: 3 tries of the perf counter, then the OS's free memory (review, #1589).
