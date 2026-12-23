@@ -175,7 +175,7 @@ For the tests: disk-watch.ps1's -StateFile, so a test never reads or writes the 
 
 .PARAMETER GapStateFile
 For the tests: where the GAP row (#2640) keeps the time of the last live sweep, instead of
-%LOCALAPPDATA%\mailcrane\pr-sweep-last-run.json. A fixture feeds a previous time as alertInputs.lastSweep.
+%LOCALAPPDATA%\mailcrane\pr-sweep-last-run-<seat>.json (by DEV_SYNC_SEAT; the user's own file when unset). A fixture feeds a previous time as alertInputs.lastSweep.
 
 .PARAMETER DiskFreeGB
 For the tests: the free space disk-watch.ps1 assumes, in GB. Giving it runs the disk check with -Json too.
@@ -1552,7 +1552,7 @@ if ($alertIn -or (-not $NoAlerts -and -not $Report -and -not $Json -and -not $en
         # GAP (#2640): when the last live sweep ran. A hand-run -Now dry run neither reads nor writes it.
         try {
             if (-not $PSBoundParameters.ContainsKey('Now')) {
-                $gapFile = if ($GapStateFile) { $GapStateFile } else { Join-Path $env:LOCALAPPDATA 'mailcrane\pr-sweep-last-run.json' }
+                $gapFile = if ($GapStateFile) { $GapStateFile } else { Get-SweepGapStatePath (Join-Path $env:LOCALAPPDATA 'mailcrane') "$env:DEV_SYNC_SEAT" }
                 $lastSweep = Update-SweepGapState $gapFile $alertNow
             }
         } catch { Write-Warning "pr-sweep: sweep gap check failed: $($_.Exception.Message)"; $lastSweep = $null }

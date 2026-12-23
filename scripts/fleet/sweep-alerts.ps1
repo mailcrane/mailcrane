@@ -448,15 +448,16 @@ function Update-SweepGapState([string] $Path, [datetime] $At) {
     return $prev
 }
 
-# GAP when over 60 min passed since the previous live sweep; REPORT DUE as well when a 07:00 UTC fell in (Previous, At].
+# GAP (no sweep for a while; the machine may have slept) when over 60 min passed since the previous live sweep; REPORT DUE as well when a 07:00 UTC fell in (Previous, At].
 function Get-GapRows([Nullable[datetime]] $Previous, [datetime] $At) {
     if ($null -eq $Previous) { return @() }
     $prev = ([datetime]$Previous).ToUniversalTime(); $now = $At.ToUniversalTime()
     $mins = ($now - $prev).TotalMinutes
     if ($mins -le 60) { return @() }
     $hours = [math]::Round($mins / 60, 1).ToString('0.0', [Globalization.CultureInfo]::InvariantCulture)
+    $minText = [int][math]::Floor($mins)
     $since = $prev.ToString('yyyy-MM-dd HH:mm', [Globalization.CultureInfo]::InvariantCulture)
-    $rows = @(New-AlertRow 'GAP' '' "machine unavailable for $hours h since $since UTC: it slept or was off, so anything timed (the daily report, CI waits, QA waits) may be late; check what was missed.")
+    $rows = @(New-AlertRow 'GAP' '' "no sweep for $minText min ($hours h) since $since UTC: the machine may have slept or been off, so anything timed (the daily report, CI waits, QA waits) may be late; check what was missed.")
     $d = $prev.Date.AddHours(7)
     if ($d -le $prev) { $d = $d.AddDays(1) }
     if ($d -le $now) {
@@ -736,4 +737,12 @@ function Read-SeatLogState([string] $Root, [string] $Seat) {
         } catch { return [pscustomobject]@{ Found = $true; Modified = $null; Pending = ''; Unreadable = $true } }   # unreadable: never fall back to an older log
     }
     return $none
+}
+
+# The per-seat file for the last-sweep time (#2640): each seat sees its own gap, so one seat's sweep never uses up
+# another's GAP and REPORT DUE. $Seat is DEV_SYNC_SEAT; unset, the file is the per-user one.
+function Get-SweepGapStatePath([string] $Dir, [string] $Seat) {
+    $safe = ("$Seat" -replace '[^A-Za-z0-9._-]', '_')
+    if ($safe) { return (Join-Path $Dir "pr-sweep-last-run-$safe.json") }
+    return (Join-Path $Dir 'pr-sweep-last-run.json')
 }

@@ -1636,13 +1636,13 @@ try {
 $gNow = [datetime]::Parse('2026-12-21T15:19:00Z').ToUniversalTime()
 Check (@(Get-GapRows $null $gNow).Count -eq 0) 'no previous sweep: no GAP row'
 $g = @(Get-GapRows $gNow.AddHours(-3) $gNow)
-Check ($g.Count -eq 1 -and $g[0].Flag -eq 'GAP' -and $g[0].Detail -match 'machine unavailable for 3\.0 h since 2026-12-21 12:19') "3 h back gives a GAP row: $($g | Out-String)"
+Check ($g.Count -eq 1 -and $g[0].Flag -eq 'GAP' -and $g[0].Detail -match 'no sweep for 180 min \(3\.0 h\) since 2026-12-21 12:19') "3 h back gives a GAP row: $($g | Out-String)"
 Check (@(Get-GapRows $gNow.AddMinutes(-10) $gNow).Count -eq 0) '10 minutes back: no row'
 Check (@(Get-GapRows $gNow.AddMinutes(-60) $gNow).Count -eq 0) 'exactly 60 minutes: no row'
 Check (@(Get-GapRows $gNow.AddMinutes(-61) $gNow).Count -eq 1) '61 minutes: a GAP row'
 Check (@(Get-GapRows $gNow.AddHours(1) $gNow).Count -eq 0) 'a previous time in the future gives no row'
 $inc = @(Get-GapRows ([datetime]::Parse('2026-12-20T21:03:00Z').ToUniversalTime()) $gNow)
-Check ($inc.Count -eq 2 -and $inc[0].Detail -match 'for 18\.3 h since 2026-12-20 21:03' -and $inc[1].Flag -eq 'REPORT DUE' -and $inc[1].Detail -match 'pr-sweep\.ps1 -Report -Edition daily') "the incident gap gives GAP and REPORT DUE: $($inc | Out-String)"
+Check ($inc.Count -eq 2 -and $inc[0].Detail -match '\(18\.3 h\) since 2026-12-20 21:03' -and $inc[1].Flag -eq 'REPORT DUE' -and $inc[1].Detail -match 'pr-sweep\.ps1 -Report -Edition daily') "the incident gap gives GAP and REPORT DUE: $($inc | Out-String)"
 $d8 = [datetime]::Parse('2026-12-21T08:00:00Z').ToUniversalTime()
 Check (@(Get-GapRows $d8 $d8.AddHours(3)).Count -eq 1) 'a 3 h gap from 08:00 to 11:00 has no REPORT DUE'
 $d7 = [datetime]::Parse('2026-12-21T07:00:00Z').ToUniversalTime()
@@ -1663,6 +1663,17 @@ try {
     Check ($null -eq (Update-SweepGapState $gFile $gNow)) 'an empty state file gives no previous time and no error'
     Check ($null -eq (Update-SweepGapState (Join-Path ([IO.Path]::GetTempPath()) 'no:such*dir\x.json') $gNow)) 'an unwritable path gives no error'
 } finally { Remove-Item -Recurse -Force -LiteralPath (Split-Path (Split-Path $gFile)) -ErrorAction SilentlyContinue }
+# Two seats sweep after the same gap: each has its own state file, so both see the rows.
+$sd = Join-Path ([IO.Path]::GetTempPath()) "pr-sweep-seats-$PID"
+try {
+    $fa = Get-SweepGapStatePath $sd 'lead'; $fb = Get-SweepGapStatePath $sd 'dev1'
+    Check ($fa -ne $fb -and (Get-SweepGapStatePath $sd '') -notmatch 'last-run-') 'each seat has its own gap file; no seat gives the per-user one'
+    $null = Update-SweepGapState $fa $gNow.AddHours(-5); $null = Update-SweepGapState $fb $gNow.AddHours(-5)
+    $pa = Update-SweepGapState $fa $gNow
+    $pb = Update-SweepGapState $fb $gNow
+    Check (@(Get-GapRows $pa $gNow).Count -eq 1 -and @(Get-GapRows $pb $gNow).Count -eq 1) 'two seats sweeping after a gap both see the GAP row'
+    Check (@(Get-GapRows (Update-SweepGapState $fa $gNow.AddMinutes(10)) $gNow.AddMinutes(10)).Count -eq 0) 'the next sweep of a seat has no gap'
+} finally { Remove-Item -Recurse -Force -LiteralPath $sd -ErrorAction SilentlyContinue }
 $gapDir = Join-Path ([IO.Path]::GetTempPath()) "pr-sweep-gapfix-$PID"
 New-Item -ItemType Directory -Force $gapDir | Out-Null
 try {
@@ -1671,7 +1682,7 @@ try {
         alertInputs = @{ nightlyRuns = @(); openIssues = @(); tunnel = @{ down = $false }; lastSweep = '2026-12-20T21:03:00Z' } } |
         ConvertTo-Json -Depth 10 | Set-Content -LiteralPath $gapFix -Encoding utf8
     $gapOut = (& powershell.exe -NoProfile -ExecutionPolicy Bypass -File (Join-Path $PSScriptRoot 'pr-sweep.ps1') -Json $gapFix -Now '2026-12-21T15:19:00Z' -NoBoard -NoBus -NoHeavy -NoMemory 2>&1 | ForEach-Object { "$_" }) -join "`n"
-    Check ($gapOut -match 'machine unavailable for 18\.3 h' -and $gapOut -match 'REPORT DUE' -and $LASTEXITCODE -eq 1) "the sweep prints GAP and REPORT DUE and fails: $gapOut"
+    Check ($gapOut -match 'no sweep for 1096 min \(18\.3 h\)' -and $gapOut -match 'REPORT DUE' -and $LASTEXITCODE -eq 1) "the sweep prints GAP and REPORT DUE and fails: $gapOut"
 } finally { Remove-Item -Recurse -Force -LiteralPath $gapDir -ErrorAction SilentlyContinue }
 
 # #1464: MAIN PUSH FAILED and SEAT-BLOCKED.
