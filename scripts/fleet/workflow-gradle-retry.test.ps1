@@ -64,6 +64,19 @@ Check ([regex]::Matches($ja.Groups[1].Value, '(?m)^\s*- run: .*gradle-retry\.sh'
 Check ($ja.Groups[1].Value -match '(?m)^      - run: bash scripts/ci/gradle-retry\.sh \d+ -- cargo xtask ci --strict --only android-apk\s*\n\s+env:\s*\n\s+ANDROID_NDK_HOME:') 'ci.yml android-apk wraps cargo xtask ci --only android-apk and keeps its env'
 Check ($ja.Groups[1].Value -notmatch 'continue-on-error') 'ci.yml android-apk has no continue-on-error'
 
+# Every `--only android-*` step in both workflows goes through the wrapper (#2745); android-release keeps its env block.
+foreach ($pair in @(@('ci.yml', $ci), @('cache-warm.yml', $warm))) {
+    foreach ($l in ($pair[1] -split "`n")) {
+        if ($l -match 'cargo xtask ci .*--only android-' -and $l -notmatch '^\s*#') {
+            Check ($l -match 'bash scripts/ci/gradle-retry\.sh \d+ -- cargo xtask ci') "$($pair[0]): step not wrapped in gradle-retry.sh: $($l.Trim())"
+        }
+    }
+    foreach ($t in @('android-lint', 'android-test')) {
+        Check ($pair[1] -match "gradle-retry\.sh \d+ -- cargo xtask ci --strict --only $t\b") "$($pair[0]) wraps $t"
+    }
+}
+Check ($ci -match 'gradle-retry\.sh 60 -- cargo xtask ci --strict --only android-release') 'ci.yml wraps android-release'
+
 # Part 2: the script, with a fake gradlew.
 $bash = @(Get-Command bash -ErrorAction SilentlyContinue | Select-Object -First 1 -ExpandProperty Source)
 if (-not $bash) {
