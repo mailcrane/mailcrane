@@ -109,6 +109,8 @@ param(
 )
 
 $ErrorActionPreference = 'Stop'
+# The 560 s budget of a restart that retries (#2755) runs from here, so the setup (fetch, refreshes, GitHub reads, the close) counts.
+$scriptStart = [datetime]::UtcNow
 
 $roles = @{
     lead   = 'mailcrane-lead'
@@ -1474,7 +1476,6 @@ foreach ($w in $leftover) {
 $env:MAILCRANE_SEAT_MEMORY_LIB = '1'
 . (Join-Path $PSScriptRoot 'seat-memory.ps1')
 Remove-Item Env:MAILCRANE_SEAT_MEMORY_LIB
-$scriptStart = [datetime]::UtcNow
 $seatWait = Get-SeatWaitSeconds $env:MAILCRANE_CONNECT_WAIT_SECONDS
 $beforePids = @()
 $launchedAt = [datetime]::UtcNow

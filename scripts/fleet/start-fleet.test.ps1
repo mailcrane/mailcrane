@@ -490,6 +490,9 @@ foreach ($sw in 1, 30, 90, 150, 199, 200) {
     $worst = [math]::Max($worst, $total)
     Check ($total -le 560 -and $rw -le $sw) "watch $sw s: a restart that retries ends within 560 s (retry watch $rw s, total $total s)"
 }
+# A long setup (fetch, refreshes, GitHub reads, closing the old window) is spent from the same 560 s: it leaves the retry less.
+Check ((Get-RetryWatchSeconds (150 + 90 + 120) 90 120) -eq 65 -and (Get-RetryWatchSeconds (300 + 90 + 120) 90 120) -eq 0) 'a 150 s setup leaves the retry 65 s of watch, a 300 s setup leaves none'
+Check ($wiring.IndexOf('$scriptStart = [datetime]::UtcNow') -ge 0 -and $wiring.IndexOf('$scriptStart = [datetime]::UtcNow') -lt $wiring.IndexOf('$roles = @{')) 'the budget clock starts at the top of the script, before any setup (#2755)'
 Check ((Get-RetryWatchSeconds 560 90 120) -eq 0 -and (Get-RetryWatchSeconds 300 90 120) -eq 90 -and (Get-RetryWatchSeconds 335 200 120) -eq 90 -and (Get-RetryWatchSeconds 420 90 120) -eq 5) 'the retry watch is the whole watch when there is room, the time left when not, and none under 5 s'
 
 
