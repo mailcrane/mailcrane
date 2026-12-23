@@ -1327,6 +1327,8 @@ if ($bash) {
         $r = Invoke-Hook $hookCmd '{"x":1}'
         Check ($r.Code -eq $code -and $r.Out -match 'got:\{"x":1\}') "the hook passes on the guard's exit code $code and its stdin (got $($r.Code): $($r.Out))"
     }
+    [IO.File]::WriteAllText((Join-Path $hk 'fake-guard.ps1'), "if (`n", $utf8)
+    Check ((Invoke-Hook $hookCmd '{}').Code -eq 1) 'a guard with a syntax error exits 1 as before, so seats can still repair it'
     [IO.File]::WriteAllText((Join-Path $hk 'fake-guard.ps1'), "Write-Output 'no exit'`n", $utf8)
     Check ((Invoke-Hook $hookCmd '{}').Code -eq 0) 'a guard that ends without an exit allows'
     Remove-Item -LiteralPath (Join-Path $hk 'fake-guard.ps1')
