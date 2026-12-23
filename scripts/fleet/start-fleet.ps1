@@ -320,6 +320,8 @@ function Expand-TrustedPlaceholder([string[]] $Patterns, [string] $TrustedDir) {
 # ($TrustedDir empty) every such line goes. A harmless line such as `Bash(git log -- scripts/fleet/*)` is dropped too:
 # the check does not try to tell commands apart. seat-permissions.json's {trusted} lines are added afterwards, so they are
 # not touched. Other entries keep their order; a missing, null or non-string entry is left alone. Returns the count.
+# What names the checkout's fleet scripts: scripts/fleet, or a glob that reaches it (scripts/*, scripts/f*, */fleet/*).
+$script:fleetPathPattern = '(?i)scripts/(fleet|f?\*)|\*/fleet/'
 function Remove-RelativeFleetAllow($Settings, [string] $Seat, [string] $TrustedDir) {
     if ($Seat -notin 'review', 'qa') { return 0 }
     $perm = $Settings.PSObject.Properties['permissions']
@@ -330,11 +332,12 @@ function Remove-RelativeFleetAllow($Settings, [string] $Seat, [string] $TrustedD
     $own = if ($trusted -match '^[A-Za-z]:/') { '(?<![^\s("''])' + [regex]::Escape($trusted) + '(?=/|[\s"'')*]|$)' } else { '' }
     $kept = [Collections.Generic.List[object]]::new()
     $dropped = 0
+    $script:droppedFleetLines = [Collections.Generic.List[string]]::new()
     foreach ($line in @($allow.Value)) {
         if ($line -is [string] -and $line -match '^(Bash|PowerShell)\(') {
             $norm = $line -replace '\\', '/'
             if ($own) { $norm = [regex]::Replace($norm, $own, '', 'IgnoreCase') }
-            if ($norm -match '(?i)scripts/fleet') { $dropped++; continue }
+            if ($norm -match $script:fleetPathPattern) { $dropped++; $script:droppedFleetLines.Add($line); continue }
         }
         $kept.Add($line)
     }
@@ -342,11 +345,16 @@ function Remove-RelativeFleetAllow($Settings, [string] $Seat, [string] $TrustedD
     return $dropped
 }
 
-# The copied hook and MCP server commands that name a worktree-relative scripts/fleet (the same root cause, #2711),
+# The copied hook and MCP server commands that name the checkout's scripts/fleet, relative or absolute or via a variable (the same root cause, #2711),
 # as "where: command" strings, for the start's warning. Not dropped: the lead decides.
-function Get-RelativeFleetCommand($Settings) {
+function Test-NamesCheckoutFleet([string] $Text, [string] $TrustedDir) {
+    $norm = $Text -replace '\\', '/'
+    $trusted = ($TrustedDir -replace '\\', '/').TrimEnd('/')
+    if ($trusted -match '^[A-Za-z]:/') { $norm = [regex]::Replace($norm, [regex]::Escape($trusted), '', 'IgnoreCase') }
+    return ($norm -match $script:fleetPathPattern)
+}
+function Get-RelativeFleetCommand($Settings, [string] $TrustedDir = '') {
     $found = [Collections.Generic.List[string]]::new()
-    $rel = '(?i)(^|[\s"''(=])(\.?/)?scripts/fleet/'
     $hooks = $Settings.PSObject.Properties['hooks']
     if ($hooks -and $hooks.Value -is [pscustomobject]) {
         foreach ($event in @($hooks.Value.PSObject.Properties.Name)) {
@@ -354,7 +362,7 @@ function Get-RelativeFleetCommand($Settings) {
                 foreach ($h in @($group.hooks)) {
                     if (-not $h) { continue }
                     $text = ((@($h.command) + @($h.args)) | Where-Object { $_ -is [string] }) -join ' '
-                    if (($text -replace '\\', '/') -match $rel) { $found.Add("hook $event`: $text") }
+                    if (Test-NamesCheckoutFleet $text $TrustedDir) { $found.Add("hook $event`: $text") }
                 }
             }
         }
@@ -365,7 +373,7 @@ function Get-RelativeFleetCommand($Settings) {
             $srv = $mcp.Value.$name
             if ($srv -isnot [pscustomobject]) { continue }
             $text = ((@($srv.command) + @($srv.args)) | Where-Object { $_ -is [string] }) -join ' '
-            if (($text -replace '\\', '/') -match $rel) { $found.Add("mcp server $name`: $text") }
+            if (Test-NamesCheckoutFleet $text $TrustedDir) { $found.Add("mcp server $name`: $text") }
         }
     }
     return @($found)
@@ -1139,9 +1147,9 @@ function Get-WorktreeSettings([string] $Path, [string] $Seat) {
     Add-Guard $settings 'close-guard.ps1' (Get-SeatScriptFolder 'close-guard.ps1' $Seat)
     $listFolder = Get-SeatScriptFolder 'seat-permissions.json' $Seat
     $relDropped = Remove-RelativeFleetAllow $settings $Seat (Get-UsableTrustedScripts)
-    if ($relDropped -gt 0) { Write-Warning "start-fleet: dropped $relDropped copied allow line(s) naming scripts/fleet from mailbot.$Seat's settings; it runs the trusted copy only (#2711)" }
+    if ($relDropped -gt 0) { Write-Warning "start-fleet: dropped $relDropped copied allow line(s) naming scripts/fleet from mailbot.$Seat's settings; it runs the trusted copy only (#2711): $($script:droppedFleetLines -join '  ')" }
     if ($Seat -in 'review', 'qa') {
-        foreach ($c in Get-RelativeFleetCommand $settings) { Write-Warning "start-fleet: mailbot.$Seat's copied settings hold a worktree-relative scripts/fleet command (#2711): $c" }
+        foreach ($c in Get-RelativeFleetCommand $settings (Get-UsableTrustedScripts)) { Write-Warning "start-fleet: mailbot.$Seat's copied settings hold a worktree-relative scripts/fleet command (#2711): $c" }
     }
     Add-SeatPermissions $settings ((Join-Path $listFolder 'seat-permissions.json') -replace '/', '\') $Seat (Get-TrustedFleetScripts)
     return ($settings | ConvertTo-Json -Depth 32)
