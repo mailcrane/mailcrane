@@ -17,7 +17,7 @@ On an -Unattended restart that resumed a session, one that never took its prompt
 with no --resume in the same run (#2736), printing `RESTART: <seat> resumed session never took its first prompt;
 started a fresh session`, and the fresh session gets the same check; a session over 20 MB isn't resumed at all.
 Exit 1 is a refusal with nothing started; 4 is a failure after some windows opened (it names them).
-A restart takes up to about 8 minutes (200 s watch + 120 s + 15 s + 120 s, plus setup), so call it with a tool timeout of at least 600 s. A seat counts as up only when the local bus
+A restart takes up to about 12 minutes (200 s watch + 120 s + 15 s, then a fresh session's 200 s watch + 120 s, plus setup; about 7 minutes at the default 90 s watch), so call it with a tool timeout of at least 800 s. A seat counts as up only when the local bus
 lists it online within the watch (#1164): GET /api/status on the port in ~/.synapse/synapse.config.json,
 with the key found where the Synapse client finds it (#2159): the variable the registry binds (default
 SYNAPSE_KEY_MAILCRANE) from the environment, else from that line of ~/.synapse/.env (or $env:SYNAPSE_HOME's
@@ -909,6 +909,60 @@ function Get-FreshStartRefusal([string] $Seat, [string[]] $HeavyHolder, [bool] $
     return $null
 }
 
+# Whether the fresh-session retry (#2736) applies: an unattended restart that resumed a session, and this seat's
+# resumed session is among those that never took their first prompt.
+function Test-FreshStartRetryApplies([string[]] $Still, [bool] $IsUnattended, [string] $ResumeId, [string] $Seat) {
+    return ($Still.Count -gt 0 -and $IsUnattended -and [bool]$ResumeId -and $Still -contains $Seat)
+}
+
+# The fresh-session retry (#2736, #2755, #2756), with its dependencies as scriptblocks so the tests run it with
+# fakes: the refusal check, close the window, take a new process baseline, start the window with no --resume, watch
+# the fresh process and the bus as the first launch is watched (#2755), then its first prompt. Returns Status:
+#   'up'          it took its first prompt after all (nothing closed), or the fresh session came up and took its prompt
+#   'up-unchecked' as 'up', but the bus couldn't be read (BusWhy says why)
+#   'refused'     a refusal other than that (the heavy-job mutex): nothing closed
+#   'not-closed'  the window couldn't be closed or identified: no fresh start
+#   'exited' | 'offbus' | 'never' | 'unknown'  the watch's verdict on the fresh process
+#   'no-baseline' the process list couldn't be read after the close: the fresh window is started, unwatched
+#   'no-prompt'   the fresh session came up but never took its first prompt
+# plus the new LaunchedAt and ResumeId ('' once a fresh start was made). $Say takes the text and a colour or ''.
+# $HeavyHolder and $TookPrompt (the folder's tail check at the old launch time) feed Get-FreshStartRefusal; $Baseline
+# returns the seat processes' pids or throws; $Watch takes those pids and returns Watch-SeatProcesses' table;
+# $WaitPrompt takes the new launch time and returns the seats still missing.
+function Invoke-FreshStartRetry([string] $Seat, [datetime] $LaunchedAt, [string] $ResumeId, [double] $SeatWait, [double] $ExtraWait,
+    [scriptblock] $HeavyHolder, [scriptblock] $TookPrompt, [scriptblock] $Close, [scriptblock] $Baseline, [scriptblock] $Start,
+    [scriptblock] $Watch, [scriptblock] $WaitPrompt, [scriptblock] $Now, [scriptblock] $Say) {
+    $result = @{ Status = ''; LaunchedAt = $LaunchedAt; ResumeId = $ResumeId; BusWhy = '' }
+    $whyNot = Get-FreshStartRefusal $Seat @(& $HeavyHolder) ([bool](& $TookPrompt $LaunchedAt))
+    if ($whyNot) {
+        & $Say "  $whyNot." 'Red'
+        $result.Status = if ($whyNot -match 'took its first prompt') { 'up' } else { 'refused' }
+        return [pscustomobject]$result
+    }
+    if (-not (& $Close $Seat)) {
+        & $Say "  mailbot.${Seat}: its window couldn't be closed or identified, so no fresh session was started." 'Red'
+        $result.Status = 'not-closed'
+        return [pscustomobject]$result
+    }
+    $result.ResumeId = ''
+    # The baseline is read after the close, so the closed claude's pid can't pass for the new one; read twice, as the first launch does.
+    $before = $null
+    foreach ($try in 1, 2) { try { $before = @(& $Baseline); break } catch { $before = $null } }
+    $result.LaunchedAt = & $Now
+    & $Start $Seat
+    & $Say "RESTART: $Seat resumed session never took its first prompt; started a fresh session" 'Yellow'
+    if ($null -eq $before) { $result.Status = 'no-baseline'; return [pscustomobject]$result }
+    & $Say "  watching the fresh session for $SeatWait s, then its first prompt for up to $ExtraWait s..." ''
+    $w = & $Watch $before
+    $result.Status = "$($w[$Seat])"
+    $result.BusWhy = "$($w['_busWhy'])"
+    if ($result.Status -in 'up', 'up-unchecked') {
+        $again = @(& $WaitPrompt $result.LaunchedAt)
+        if ($again.Count -gt 0) { $result.Status = 'no-prompt' }
+    }
+    return [pscustomobject]$result
+}
+
 # The worktrees the sub-agents work in (#1234): dev1's in dev2 and dev3, the lead's in spec, docs and
 # coach. A normal start creates and wires the ones no seat of their own takes, with no window; -Restart
 # brings back one seat and leaves the rest alone.
@@ -1509,22 +1563,19 @@ if ($Restart -and $baselineRead) {
         foreach ($seat in $still) { $watch[$seat] = 'no-prompt' }
         # #2736: an unattended restart whose resumed session never took its prompt starts a fresh one in the same run
         # (the hour's limit is already spent by this run), and checks that one the same way.
-        if ($still.Count -gt 0 -and $isUnattended -and $resumeId -and $still -contains $Restart) {
+        if (Test-FreshStartRetryApplies $still $isUnattended $resumeId $Restart) {
             # Inside the try like the first launch: a failure after the window closed says what started and exits 4.
             try {
                 $promptDir = Get-SessionDir $(if ($Restart -eq 'lead') { $root } else { Join-Path $root ".worktrees\$Restart" })
-                $whyNot = Get-FreshStartRefusal $Restart (Get-HeavyHolder) (Test-SeatTookPrompt $promptDir $launchedAt)
-                if ($whyNot) {
-                    Write-Host "  $whyNot." -ForegroundColor Red
-                    if ($whyNot -match 'took its first prompt') { $watch[$Restart] = 'up' }
-                } elseif (Close-SeatWindowOnly $Restart) {
-                    $resumeId = ''
-                    $launchedAt = [datetime]::UtcNow
-                    Start-SeatWindow $Restart ''
-                    Write-Host "RESTART: $Restart resumed session never took its first prompt; started a fresh session" -ForegroundColor Yellow
-                    $again = @(Wait-SeatsTookPrompt @($Restart) $extraWait { param($seat) Test-SeatTookPrompt $promptDir $launchedAt })
-                    if ($again.Count -eq 0) { $watch[$Restart] = 'up' }
-                } else { Write-Host "  mailbot.${Restart}: its window couldn't be closed or identified, so no fresh session was started." -ForegroundColor Red }
+                $retry = Invoke-FreshStartRetry $Restart $launchedAt $resumeId $seatWait $extraWait `
+                    { Get-HeavyHolder } { param($at) Test-SeatTookPrompt $promptDir $at } { param($seat) Close-SeatWindowOnly $seat } `
+                    { @(Get-SeatProcesses (Get-FleetProcessList '') | ForEach-Object { $_.pid }) } { param($seat) Start-SeatWindow $seat '' } `
+                    { param($before) Watch-SeatProcesses @($Restart) $before $seatWait { Get-FleetProcessList '' } -Bus { Get-BusOnline } } `
+                    { param($at) Wait-SeatsTookPrompt @($Restart) $extraWait { param($seat) Test-SeatTookPrompt $promptDir $at } } `
+                    { [datetime]::UtcNow } { param($text, $color) if ($color) { Write-Host $text -ForegroundColor $color } else { Write-Host $text } }
+                $resumeId = $retry.ResumeId
+                $launchedAt = $retry.LaunchedAt
+                if ($retry.Status -notin 'refused', 'not-closed') { $watch[$Restart] = $retry.Status; if ($retry.BusWhy) { $watch['_busWhy'] = $retry.BusWhy } }
             } catch { Stop-Fleet "the fresh session of mailbot.${Restart}: $($_.Exception.Message)" }
         }
     }
