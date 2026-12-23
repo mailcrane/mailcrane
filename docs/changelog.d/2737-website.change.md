@@ -1,0 +1,1 @@
+The website's Settings page now lists the groups as the app has them: General, Notifications, Appearance, Privacy and security and Advanced, with Push wake-ups under Advanced. The pictures button is called Show images.

@@ -19,7 +19,7 @@
         },
         {
           "title": "Remote images off by default",
-          "text": "Pictures stored on the sender's server stay hidden until you tap “Load remote images” for that message. They then load without cookies or a referrer.",
+          "text": "Pictures stored on the sender's server stay hidden until you tap “Show images” for that message. They then load without cookies or a referrer.",
           "screens": [
             "message-light.png"
           ]
