@@ -850,7 +850,7 @@ function Test-AssistantLineAfter([string[]] $Lines, [int] $From, [datetime] $Lau
 # be a GUID before it is joined into a path), or a file created at or after $Launch (a fresh start, or a resume that
 # forks into a new file, writes one); another session's older file written to after the launch does not count. Known
 # limit: a second session started in the same folder during the wait creates such a file too, and counts (only
-# `-Restart lead`, whose folder is the repo root, shares its folder).
+# `-Restart lead`, whose folder is the repo root, shares its folder; #2773).
 # $State (#2754), a hashtable kept for one watch and emptied when the seat is launched again, makes each poll read only
 # the bytes appended since the last: it holds each file's offset after its last complete line, and '_bytes', the total
 # read. A file's first look reads its tail ($TailSizes, a bigger one when the small one holds no match: one large entry

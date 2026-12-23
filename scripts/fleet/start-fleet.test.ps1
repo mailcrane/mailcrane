@@ -466,17 +466,28 @@ Check (Test-SeatTookPrompt $sess5 $l5 '' $st) 'incremental: a repeat call with t
 $expect = $line1.Length + 20 + (20 + $asst5.Length - 20 + 1) + ($asst5.Length + 1)   # the half entry is read again with its rest
 Check ($st['_bytes'] -eq $expect) "incremental: only appended bytes were read (expected $expect, got $($st['_bytes']))"
 # A multi-byte character in an entry read in one go; a file that shrinks is looked at afresh.
-$f6 = Join-Path $sess5 'd.jsonl'
+# Its own folder, so no other file's first look can answer before this file's later poll runs (review of #2768).
+$sess6 = Join-Path $tmp 'prompt-sessions6'
+New-Item -ItemType Directory -Force -Path $sess6 | Out-Null
+$f6 = Join-Path $sess6 'd.jsonl'
 $st6 = @{}
-[IO.File]::WriteAllText($f6, ('{"type":"user","message":"' + ('é' * 50) + '"}' + "`n" + '{"type":"user","message":"x'), $utf8)
-$null = Test-SeatTookPrompt $sess5 $l5 '' $st6
-[IO.File]::AppendAllText($f6, ('é' * 3) + '"}' + "`n" + '{"type":"assistant","timestamp":"' + (& $iso $l5.AddSeconds(11)) + '"}' + "`n", $utf8)
-Check (Test-SeatTookPrompt $sess5 $l5 '' $st6) 'incremental: a character after a partial line is decoded from the line start'
+$row1 = '{"type":"user","message":"' + ('é' * 50) + '"}' + "`n"
+$row2a = '{"type":"user","message":"x'
+[IO.File]::WriteAllText($f6, ($row1 + $row2a), $utf8)
+Check (-not (Test-SeatTookPrompt $sess6 $l5 '' $st6)) 'incremental: nothing in the first look'
+$primed = $st6['_bytes']
+$tail = ('é' * 3) + '"}' + "`n" + '{"type":"assistant","timestamp":"' + (& $iso $l5.AddSeconds(11)) + '"}' + "`n"
+[IO.File]::AppendAllText($f6, $tail, $utf8)
+Check (Test-SeatTookPrompt $sess6 $l5 '' $st6) 'incremental: a character after a partial line is decoded from the line start'
+# The later poll started at the offset after row 1 (a newline boundary): the half row 2 plus the appended bytes, no more.
+$u8 = [Text.Encoding]::UTF8
+$expect6 = $u8.GetByteCount($row1 + $row2a) + $u8.GetByteCount($row2a) + $u8.GetByteCount($tail)
+Check ($st6['_bytes'] -eq $expect6) "incremental: the later poll read from the line start, not the whole file (expected $expect6, got $($st6['_bytes']))"
 [IO.File]::WriteAllText($f6, ('{"type":"assistant","timestamp":"' + (& $iso $l5.AddSeconds(12)) + '"}' + "`n"), $utf8)
-Remove-Item $f5
-Check (Test-SeatTookPrompt $sess5 $l5 '' $st6) 'incremental: a file that shrank is scanned from the start rule'
+$st6 = @{ ($f6) = [long]100000 }   # a record past the file's length: it shrank
+Check (Test-SeatTookPrompt $sess6 $l5 '' $st6) 'incremental: a file that shrank is scanned from the start rule'
 Remove-Item $f6
-Check (-not (Test-SeatTookPrompt $sess5 $l5 '' $st6)) 'incremental: a deleted file is not taken, no throw'
+Check (-not (Test-SeatTookPrompt $sess6 $l5 '' $st6)) 'incremental: a deleted file is not taken, no throw'
 Check ($wiring -match '(?s)\$promptState = @\{\}.*?Test-SeatTookPrompt .*?\$launchedAt \$resumeId \$promptState.*?\$promptState = @\{\}.*?Start-SeatWindow \$Restart') 'the scan records are per watch and reset before the fresh launch (#2754)'
 Check ($wiring -match 'Get-FreshStartRefusal \$Restart \(Get-HeavyHolder\) \(Test-SeatTookPrompt \$promptDir \$launchedAt \$resumeId') 'the refusal check uses the same owner rule (#2753)'
 Check ($wiring -match '(?s)\$isUnattended -and \$resumeId -and \$still -contains \$Restart.*?try \{.*?Get-FreshStartRefusal.*?Close-SeatWindowOnly \$Restart.*?\$resumeId = .*?Start-SeatWindow \$Restart .*?RESTART: \$Restart resumed session never took its first prompt; started a fresh session.*?Wait-SeatsTookPrompt @\(\$Restart\)') 'an unattended restart whose resumed session never took its prompt closes the window, starts once with no --resume, says so and checks the fresh session (#2736)'
