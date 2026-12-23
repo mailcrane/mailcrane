@@ -1569,17 +1569,12 @@ foreach ($seat in 'review', 'qa') {
         Check (@($u.permissions.deny) -ccontains $pat) "$seat unattended: '$pat' is a deny rule"
     }
     Check (@($u.permissions.deny | Where-Object { $_ -match '^(Bash|PowerShell)\(\*.*(xtask|gradlew|heavy)' }).Count -eq 0) "$seat unattended: no substring deny rule (*xtask*, *heavy.ps1 *) that a git or gh read mentioning it would hit"
-    Check (@($u.permissions.ask) -ccontains 'Bash(gh workflow run *)') "$seat unattended: the shared asks stay"
+    Check (@($u.permissions.ask | Where-Object { $null -ne $_ }).Count -eq 0) "$seat unattended: no ask entry is left (#2774)"
     Check (@($u.permissions.allow) -ccontains "Bash($un770/wake-gate.ps1 *)") "$seat unattended: the trusted wake-gate stays allowed"
     # Run twice over settings that already hold the ask rules (an earlier attended copy): they go.
     $again = [pscustomobject]@{}; Add-SeatPermissions $again $listFile $seat $un770
     Add-SeatPermissions $again $listFile $seat $un770 $true
     Check (@($again.permissions.ask | Where-Object { $_ -match 'cargo|gradle|heavy' }).Count -eq 0) "$seat unattended: ask rules left by an earlier run are dropped"
-}
-foreach ($seat in 'dev1', 'lead') {
-    $a = [pscustomobject]@{}; Add-SeatPermissions $a $listFile $seat $un770
-    $b = [pscustomobject]@{}; Add-SeatPermissions $b $listFile $seat $un770 $true
-    Check (($a | ConvertTo-Json -Depth 8) -ceq ($b | ConvertTo-Json -Depth 8)) "${seat}: -Unattended changes nothing in its permissions"
 }
 $note = Get-UnattendedTrustedNote 'qa' 'C:/Users/Seat/fleet-trusted/scripts/fleet'
 Check ($note.Contains('C:/Users/Seat/fleet-trusted/scripts/fleet') -and $note -match 'no pipe' -and $note -match '<trusted>') 'the unattended prompt names the trusted folder and says no pipe'
@@ -1632,6 +1627,41 @@ $r = Invoke-UnattendedGuard 'review' 'gh pr comment 2772 --body "cargo xtask ci 
 Check ($r.Code -eq 0 -and -not $r.Out) 'unattended review: a gh comment that mentions xtask and heavy.ps1 passes the guard'
 $r = Invoke-UnattendedGuard 'dev1' 'powershell -NoProfile -File scripts/fleet/prepush.ps1'
 Check ($r.Code -eq 0) 'a dev seat is never refused by the unattended rule'
+
+# --- #2774: on an unattended start no seat holds an ask entry; the shared asks are denies with a guard reason -----------
+$allSeats = @('lead', 'dev1', 'dev2', 'dev3', 'review', 'qa', 'docs', 'spec', 'coach', 'windows', 'doctor') + @($roles.Keys) + @((Get-Content -Raw $listFile | ConvertFrom-Json).seats.PSObject.Properties.Name)
+foreach ($seat in ($allSeats | Select-Object -Unique)) {
+    $a = [pscustomobject]@{}; Add-SeatPermissions $a $listFile $seat $un770
+    $u = [pscustomobject]@{}; Add-SeatPermissions $u $listFile $seat $un770 $true
+    Check (@($u.permissions.ask | Where-Object { $null -ne $_ }).Count -eq 0) "${seat} unattended: no ask entry at all"
+    foreach ($pat in 'Bash(git push --force-with-lease*)', 'PowerShell(git push --force-with-lease*)', 'Bash(git push * --force-with-lease*)', 'Bash(gh workflow run *)', 'PowerShell(gh workflow run *)', "Bash(lychee --offline --config $un770/lychee.toml -*)") {
+        Check (@($u.permissions.deny) -ccontains $pat) "${seat} unattended: '$pat' is a deny"
+    }
+    Check (@($u.permissions.deny) -ccontains 'Bash(git push --force *)') "${seat} unattended: the plain force-push deny stays"
+    Check (@($a.permissions.ask) -ccontains 'Bash(gh workflow run *)' -and @($a.permissions.deny) -cnotcontains 'Bash(gh workflow run *)') "${seat} attended: the shared asks are still asks"
+    $back = [pscustomobject]@{}; Add-SeatPermissions $back $listFile $seat $un770 $true; Add-SeatPermissions $back $listFile $seat $un770
+    $same = $true; foreach ($k in 'allow', 'ask', 'deny') { if ((((@($back.permissions.$k) | Sort-Object) -join '|')) -cne (((@($a.permissions.$k) | Sort-Object) -join '|'))) { $same = $false } }
+    Check $same "${seat}: attended after unattended is the attended output again"
+}
+$why774 = @(
+    @('git push origin HEAD --force-with-lease=branch:sha', 'never rebase'),
+    @('git push --force-with-lease', 'never rebase'),
+    @('gh workflow run ci.yml --ref x', 'record-goldens'),
+    @("lychee --offline --config $t/lychee.toml --verbose docs", 'without extra flags')
+)
+foreach ($seat in 'dev1', 'review', 'lead') {
+    foreach ($c in $why774) {
+        $r = Invoke-UnattendedGuard $seat $c[0]
+        Check ($r.Code -eq 2 -and $r.Err -match $c[1]) "unattended ${seat}: '$($c[0])' is refused with its reason"
+    }
+    $r = Invoke-UnattendedGuard $seat "lychee --offline --config $t/lychee.toml docs/some-file.md"
+    # Review and QA: the existing #2621 check refuses the trusted path as an argument (rule 72, see the PR).
+    Check ($r.Code -eq 0 -or ($seat -eq 'review' -and $r.Err -notmatch 'extra flags')) "unattended ${seat}: lychee without flags passes (a dash in a path is not a flag)"
+}
+$r = Invoke-UnattendedGuard 'dev1' 'gh workflow run ci.yml' ''
+Check ($r.Code -eq 0) 'attended dev1: gh workflow run is left to the ask rule'
+$r = Invoke-UnattendedGuard 'dev1' 'git push origin HEAD'
+Check ($r.Code -eq 0) 'unattended dev1: a plain push passes'
 
 Remove-Item -Recurse -Force $tmp -ErrorAction SilentlyContinue
 if ($failed -gt 0) { Write-Host "$failed check(s) failed"; exit 1 }

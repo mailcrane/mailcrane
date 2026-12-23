@@ -356,6 +356,21 @@ function Get-UnattendedFleetHint([string]$Text, [string]$Trusted, [bool]$WouldAs
     return $null
 }
 
+# The shared ask rules (#2774): on an unattended seat, of any kind, each becomes a deny in the settings, and this says why
+# and what to do instead. Returns the refusal text for one command part, or $null.
+function Get-UnattendedAskRefusal([string]$Part) {
+    if ($Part -match '(?i)(^|[\s&(])git(\.exe)?\s.*\bpush\b.*--force-with-lease') {
+        return 'Refused (#2774): this seat is unattended, so a lease push would wait for a prompt nobody answers. Merge origin/main and push normally (fleet rule: never rebase a pushed branch).'
+    }
+    if ($Part -match '(?i)(^|[\s&(])gh(\.exe)?\s+workflow\s+run(\s|$)') {
+        return 'Refused (#2774): this seat is unattended, so gh workflow run would wait for a prompt nobody answers. Ask the lead in your channel; for goldens use scripts/fleet/record-goldens.ps1 (the trusted copy, <trusted>/record-goldens.ps1).'
+    }
+    if ($Part -match '(?i)(^|[\s&(])lychee(\.exe)?\s' -and $Part -match '(?i)lychee\.toml\s+(\S+\s+)*-\S') {
+        return 'Refused (#2774): this seat is unattended, so lychee with extra flags would wait for a prompt nobody answers. Run the allowed form without extra flags: lychee --offline --config <trusted>/lychee.toml <path>.'
+    }
+    return $null
+}
+
 # Tests call the functions above directly (scripts/fleet/test-heavy.ps1).
 if ($env:MAILCRANE_HEAVY_GUARD_LIB -eq '1') { return }
 # Not a fleet seat: the fleet's rules don't bind anyone else.
@@ -388,6 +403,12 @@ if (Test-HeavyCommand $text) {
         'Run it as: scripts/fleet/heavy.ps1 <command...>   (Git Bash: scripts/fleet/heavy.sh <command...>); review and QA seats use the trusted copy, <trusted>/heavy.ps1 (#2611). ' +
         'cargo fmt, cargo check and scripts/fleet/prepush are not affected.')
     exit 2
+}
+if ($env:MAILCRANE_UNATTENDED -eq '1') {
+    foreach ($part in $parts) {
+        $why = Get-UnattendedAskRefusal $part
+        if ($why) { [Console]::Error.WriteLine($why); exit 2 }
+    }
 }
 $unattendedSeat = $env:MAILCRANE_UNATTENDED -eq '1' -and $env:DEV_SYNC_SEAT -in $script:BranchBuildSeats
 if ($unattendedSeat) {
