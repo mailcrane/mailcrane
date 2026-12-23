@@ -1634,39 +1634,54 @@ Check ($r.Code -eq 0) 'a dev seat is never refused by the unattended rule'
 # --- #2774: on an unattended start no seat holds an ask entry; the shared asks are denies with a guard reason -----------
 $allSeats = @('lead', 'dev1', 'dev2', 'dev3', 'review', 'qa', 'docs', 'spec', 'coach', 'windows', 'doctor') + @($roles.Keys) + @((Get-Content -Raw $listFile | ConvertFrom-Json).seats.PSObject.Properties.Name)
 foreach ($seat in ($allSeats | Select-Object -Unique)) {
+    $isDev = $seat -in 'dev1', 'dev2', 'dev3'
     $a = [pscustomobject]@{}; Add-SeatPermissions $a $listFile $seat $un770
     $u = [pscustomobject]@{}; Add-SeatPermissions $u $listFile $seat $un770 $true
     Check (@($u.permissions.ask | Where-Object { $null -ne $_ }).Count -eq 0) "${seat} unattended: no ask entry at all"
-    foreach ($pat in 'Bash(git push --force-with-lease*)', 'PowerShell(git push --force-with-lease*)', 'Bash(git push * --force-with-lease*)', 'Bash(gh workflow run *)', 'PowerShell(gh workflow run *)', "Bash(lychee --offline --config $un770/lychee.toml -*)") {
+    foreach ($pat in 'Bash(git push --force-with-lease*)', 'PowerShell(git push --force-with-lease*)', 'Bash(git push * --force-with-lease*)') {
+        if ($isDev) {
+            Check (@($u.permissions.allow) -ccontains $pat -and @($u.permissions.deny) -cnotcontains $pat) "${seat} unattended: '$pat' is allowed (a dev rebases and lease-pushes its own branch)"
+        } else {
+            Check (@($u.permissions.deny) -ccontains $pat -and @($u.permissions.allow) -cnotcontains $pat) "${seat} unattended: '$pat' is a deny"
+        }
+    }
+    foreach ($pat in 'Bash(gh workflow run *)', 'PowerShell(gh workflow run *)', "Bash(lychee --offline --config $un770/lychee.toml -*)", "PowerShell(lychee --offline --config $un770/lychee.toml * -*)") {
         Check (@($u.permissions.deny) -ccontains $pat) "${seat} unattended: '$pat' is a deny"
     }
     Check (@($u.permissions.deny) -ccontains 'Bash(git push --force *)') "${seat} unattended: the plain force-push deny stays"
     Check (@($a.permissions.ask) -ccontains 'Bash(gh workflow run *)' -and @($a.permissions.deny) -cnotcontains 'Bash(gh workflow run *)') "${seat} attended: the shared asks are still asks"
-    $back = [pscustomobject]@{}; Add-SeatPermissions $back $listFile $seat $un770 $true; Add-SeatPermissions $back $listFile $seat $un770
-    $same = $true; foreach ($k in 'allow', 'ask', 'deny') { if ((((@($back.permissions.$k) | Sort-Object) -join '|')) -cne (((@($a.permissions.$k) | Sort-Object) -join '|'))) { $same = $false } }
-    Check $same "${seat}: attended after unattended is the attended output again"
+    # A deny the source settings hold on purpose survives an attended start (#2780 review).
+    $own = [pscustomobject]@{ permissions = [pscustomobject]@{ deny = @('Bash(gh workflow run *)') } }
+    Add-SeatPermissions $own $listFile $seat $un770
+    Check (@($own.permissions.deny) -ccontains 'Bash(gh workflow run *)') "${seat} attended: an existing deny of gh workflow run survives"
 }
 $why774 = @(
-    @('git push origin HEAD --force-with-lease=branch:sha', 'never rebase'),
-    @('git push --force-with-lease', 'never rebase'),
+    @('git push origin HEAD --force-with-lease=branch:sha', 'never force-pushes'),
+    @('git push --force-with-lease', 'never force-pushes'),
+    @("git -C . push origin HEAD --force-with-lease", 'never force-pushes'),
     @('gh workflow run ci.yml --ref x', 'record-goldens'),
     @("lychee --offline --config $t/lychee.toml --verbose docs", 'without extra flags'),
-    @("lychee --verbose --offline --config $t/lychee.toml docs", 'without extra flags'),
-    @("git -C . push origin HEAD --force-with-lease", 'never rebase')
+    @("lychee --verbose --offline --config $t/lychee.toml docs", 'without extra flags')
 )
-foreach ($seat in 'dev1', 'review', 'lead') {
+foreach ($seat in 'dev1', 'review', 'lead', 'qa', 'docs') {
     foreach ($c in $why774) {
         $r = Invoke-UnattendedGuard $seat $c[0]
+        $leaseForDev = $seat -eq 'dev1' -and $c[0] -match 'push'
+        if ($leaseForDev) { Check ($r.Code -eq 0) "unattended dev1: '$($c[0])' passes the guard (a dev may lease-push)"; continue }
         Check ($r.Code -eq 2 -and $r.Err -match $c[1]) "unattended ${seat}: '$($c[0])' is refused with its reason"
+        Check ($r.Err -notmatch 'rebase') "unattended ${seat}: the refusal of '$($c[0])' cites no rebase rule"
     }
     $r = Invoke-UnattendedGuard $seat "lychee --offline --config $t/lychee.toml docs/some-file.md"
     # The guard's own lychee refusal must not fire for the allowed form (review and QA keep their #2621 rules).
     Check ($r.Err -notmatch 'extra flags') "unattended ${seat}: lychee without flags is not refused as extra flags"
+    # Quoted text that only mentions a command is not that command.
+    foreach ($m in 'git commit -m "never git push --force-with-lease"', 'gh pr comment 5 --body "do not use gh workflow run"', "git commit -m 'gh workflow run and git push --force-with-lease'") {
+        $r = Invoke-UnattendedGuard $seat $m
+        Check ($r.Err -notmatch '#2774') "unattended ${seat}: a mention in quotes is not refused: $m"
+    }
 }
 $r = Invoke-UnattendedGuard 'dev1' 'gh workflow run ci.yml' ''
 Check ($r.Code -eq 0) 'attended dev1: gh workflow run is left to the ask rule'
-$r = Invoke-UnattendedGuard 'dev1' 'git commit -m "explain push --force-with-lease"'
-Check ($r.Code -eq 0) 'unattended dev1: a commit message that mentions the flag passes'
 $r = Invoke-UnattendedGuard 'dev1' 'git push origin HEAD'
 Check ($r.Code -eq 0) 'unattended dev1: a plain push passes'
 
