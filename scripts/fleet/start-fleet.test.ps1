@@ -635,6 +635,57 @@ $s = [pscustomobject]@{}
 Add-SeatPermissions $s $listFile 'qa' 'C:\Users\Seat\fleet-trusted\scripts\fleet\'
 Check (@($s.permissions.allow) -ccontains 'Bash(C:/Users/Seat/fleet-trusted/scripts/fleet/ready.ps1 *)') 'a backslash folder is written with forward slashes'
 
+# #2711: copied worktree-relative scripts/fleet allow lines are dropped for review and QA only.
+$tr = 'C:/Users/Seat/fleet-trusted/scripts/fleet'
+$copied = @(
+    'Bash(git status)', 'Bash(scripts/fleet/ready.ps1 *)', 'Bash(scripts\fleet\ready.ps1 *)', 'Bash(./scripts/fleet/x.ps1 *)',
+    'Bash(.\scripts\fleet\x.ps1 *)', 'PowerShell(powershell -File "scripts/fleet/x.ps1" *)', 'Bash(* scripts/fleet/*)',
+    'Bash(C:/Users/Alex/Documents/mailcrane/scripts/fleet/emu.ps1 *)', 'Bash(SCRIPTS/FLEET/ready.ps1)',
+    'Bash(C:/Users/Seat/fleet-trusted/scripts/fleet/ready.ps1 *)', 'Bash(powershell -File C:/Users/Seat/fleet-trusted/scripts/fleet/emu.ps1)',
+    'Bash(C:/Users/Seat/fleet-trusted/scripts/fleet-evil/x.ps1)', 'Bash(C:/other/C:/Users/Seat/fleet-trusted/scripts/fleet/x.ps1)',
+    $null, 42, 'Read(scripts/fleet/*)', 'Bash(gh pr view *)'
+)
+function New-CopiedSettings { [pscustomobject]@{ permissions = [pscustomobject]@{ allow = @($copied); deny = @('Bash(x)') } } }
+$expectKept = @('Bash(git status)', 'Bash(C:/Users/Seat/fleet-trusted/scripts/fleet/ready.ps1 *)',
+    'Bash(powershell -File C:/Users/Seat/fleet-trusted/scripts/fleet/emu.ps1)', $null, 42, 'Read(scripts/fleet/*)', 'Bash(gh pr view *)')
+foreach ($seat in 'review', 'qa') {
+    $s = New-CopiedSettings
+    $n = Remove-RelativeFleetAllow $s $seat $tr
+    Check ($n -eq 10) "$seat`: 10 copied scripts/fleet lines dropped (got $n)"
+    Check ((@($s.permissions.allow) | ForEach-Object { "$_" }) -join '|' -ceq (($expectKept | ForEach-Object { "$_" }) -join '|')) "$seat`: the other lines stay, in order (got $(@($s.permissions.allow) -join '|'))"
+    Check ((Remove-RelativeFleetAllow $s $seat $tr) -eq 0) "$seat`: a second run changes nothing"
+    # No usable trusted folder: every scripts/fleet line goes, the trusted-looking ones too.
+    $s = New-CopiedSettings
+    $n = Remove-RelativeFleetAllow $s $seat ''
+    Check ($n -eq 12) "$seat`: with no trusted folder all 12 scripts/fleet lines go (got $n)"
+}
+foreach ($seat in 'lead', 'dev1', 'dev2', 'docs', '') {
+    $s = New-CopiedSettings
+    Check ((Remove-RelativeFleetAllow $s $seat $tr) -eq 0 -and @($s.permissions.allow).Count -eq $copied.Count) "'$seat': nothing dropped"
+}
+foreach ($odd in [pscustomobject]@{}, [pscustomobject]@{ permissions = $null }, [pscustomobject]@{ permissions = 'x' },
+    [pscustomobject]@{ permissions = [pscustomobject]@{} }, [pscustomobject]@{ permissions = [pscustomobject]@{ allow = $null } }) {
+    Check ((Remove-RelativeFleetAllow $odd 'review' $tr) -eq 0) 'settings with no allow list are left alone'
+}
+# A relative hook or MCP command is reported, not dropped.
+$h = [pscustomobject]@{
+    hooks = [pscustomobject]@{ PreToolUse = @([pscustomobject]@{ hooks = @(
+        [pscustomobject]@{ command = 'powershell -File scripts/fleet/heavy-guard.ps1' },
+        [pscustomobject]@{ command = 'powershell -File C:/Users/Seat/fleet-trusted/scripts/fleet/heavy-guard.ps1' },
+        [pscustomobject]@{ command = 'node'; args = @('.\scripts\fleet\x.mjs') }) }) }
+    mcpServers = [pscustomobject]@{ a = [pscustomobject]@{ command = 'bash'; args = @('./scripts/fleet/mcp.sh') }; b = [pscustomobject]@{ command = 'synapse' } }
+}
+$rep = @(Get-RelativeFleetCommand $h)
+Check ($rep.Count -eq 3) "a relative hook (2) and MCP server (1) are reported (got $($rep.Count): $($rep -join ' | '))"
+Check (@(Get-RelativeFleetCommand ([pscustomobject]@{})).Count -eq 0) 'no hooks, nothing reported'
+Check (@($h.hooks.PreToolUse[0].hooks).Count -eq 3) 'reporting drops no hook'
+# Wired into Get-WorktreeSettings, before the seat list is added; the shipped list holds no broad line.
+$fn = [regex]::Match($src, '(?s)function Get-WorktreeSettings.*?\n}').Value
+Check ($fn -match '(?s)Remove-RelativeFleetAllow \$settings \$Seat \(Get-UsableTrustedScripts\).*Add-SeatPermissions') 'the drop runs before the seat list is added'
+$shipped = Get-Content -Raw -Encoding UTF8 -LiteralPath $listFile | ConvertFrom-Json
+$broad = '^(Bash|PowerShell)\((\*|(powershell|pwsh|bash|sh|cmd|npm|npx|python3?|node|make)( \*| -[A-Za-z]+ \*)?)\)$'
+Check (@(@($shipped.allow) | Where-Object { $_ -match $broad }).Count -eq 0) 'the shipped allow list holds no Bash(*), shell, npm, python, node or make line'
+
 # Update-TrustedFleet: a copy of the ref's scripts/fleet, outside the checkout, read-only, never a link.
 $trRepo = Join-Path $tmp 'trrepo'
 New-Item -ItemType Directory -Force -Path (Join-Path $trRepo 'scripts\fleet') | Out-Null
