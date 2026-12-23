@@ -1322,6 +1322,14 @@ if ($bash) {
     }
     $r = Invoke-Hook $hookCmd '{}'
     Check ($r.Code -eq 2) "a guard file that is missing (a swap in progress) blocks the command with exit 2 (got $($r.Code))"
+    # The swap's gap (#2710 review round 3): the call fails because the guard isn't there, but by the time the hook looks,
+    # something is at its path again. A folder at the guard's path gives the same thing every time: the call finds no
+    # command, yet Test-Path says yes. The hook must still block.
+    $gapDir = Join-Path $hk 'fake-guard.ps1'
+    New-Item -ItemType Directory -Force -Path $gapDir | Out-Null
+    $r = Invoke-Hook $hookCmd '{}'
+    Check ($r.Code -eq 2) "a guard that can't be run though something is at its path (the gap between a swap's renames) blocks with exit 2 (got $($r.Code))"
+    Remove-Item -LiteralPath $gapDir -Recurse -Force
     foreach ($code in 0, 2, 1) {
         [IO.File]::WriteAllText((Join-Path $hk 'fake-guard.ps1'), "`$raw = [Console]::In.ReadToEnd()`nWrite-Output `"got:`$raw`"`nexit $code`n", $utf8)
         $r = Invoke-Hook $hookCmd '{"x":1}'

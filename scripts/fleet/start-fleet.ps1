@@ -1008,12 +1008,14 @@ function Add-Guard($Settings, [string] $Script, [string] $Folder) {
     $guard = $guard -replace "'", "''"
     # Fails closed (#2710 review): a guard file missing (the trusted folder is renamed away for an instant at a swap)
     # makes the hook exit 2, which blocks the command; -File would exit 1, which Claude Code lets through. The guard's
-    # own exit code is passed on. Only a missing file blocks: a guard that fails some other way (a syntax error, or a command
-    # inside it that doesn't exist, which throws the same exception, so Test-Path tells the two apart) exits 1 as before,
-    # so a bad merge can't lock every seat out of the commands it would need to repair it. No `$` in the line, so a shell doesn't expand it.
+    # own exit code is passed on. Only a missing guard blocks: a guard that fails some other way (a syntax error, or a command
+    # inside it that doesn't exist, which throws the same exception) exits 1 as before. The exception's CommandName tells
+    # the two apart, not Test-Path: in the gap between a swap's renames the call can fail and the new file be in place a moment later.
+    # Exiting 1 there means a bad merge can't lock every seat out of the commands it would need to repair it.
+    # No `$` in the line, so a shell doesn't expand it: the exception and the exit code are read through Get-Variable.
     $hook = [pscustomobject]@{
         type    = 'command'
-        command = "powershell.exe -NoProfile -ExecutionPolicy Bypass -Command `"try { & '$guard'; exit [int](Get-Variable LASTEXITCODE -ValueOnly -ErrorAction SilentlyContinue) } catch [System.Management.Automation.CommandNotFoundException] { if (Test-Path -LiteralPath '$guard') { throw } else { exit 2 } }`""
+        command = "powershell.exe -NoProfile -ExecutionPolicy Bypass -Command `"try { & '$guard'; exit [int](Get-Variable LASTEXITCODE -ValueOnly -ErrorAction SilentlyContinue) } catch [System.Management.Automation.CommandNotFoundException] { if ((Get-Variable _ -ValueOnly).Exception.CommandName -eq '$guard') { exit 2 } else { throw } }`""
     }
     $group = [pscustomobject]@{ matcher = 'Bash|PowerShell'; hooks = @($hook) }
     if (-not $Settings.PSObject.Properties['hooks']) {
