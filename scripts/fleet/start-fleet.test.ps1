@@ -521,6 +521,14 @@ Check (Test-SeatTookPrompt $sess9 $l7 $id8 $null -Snapshot @("$id8.jsonl") -Seat
 [IO.File]::WriteAllText((Join-Path $sess9 'fork1.jsonl'), ((& $title 'mailbot.lead') + "`n" + $asst7 + "`n"), $utf8)
 [IO.File]::WriteAllText((Join-Path $sess9 'fork2.jsonl'), ((& $title 'mailbot.lead') + "`n" + $asst7 + "`n"), $utf8)
 Check (Test-SeatTookPrompt $sess9 $l7 $id8 @{} -Snapshot @() -SeatName 'mailbot.lead' 3>$null) 'a resume: two new named files do not hide the own file''s assistant entry (#2785)'
+$r9 = Test-SeatTookPrompt $sess9 $l7 $id8 @{} -Snapshot @() -SeatName 'mailbot.lead' 3>&1
+Check (($r9 | Where-Object { $_ -eq $true }) -and (@($r9 | Where-Object { $_ -is [System.Management.Automation.WarningRecord] }).Count -eq 1)) 'a resume: two new named files with the own file present warn once and still count the own file (#2792 review)'
+$sess10 = Join-Path $tmp 'prompt-sessions10'
+New-Item -ItemType Directory -Force -Path $sess10 | Out-Null
+[IO.File]::WriteAllText((Join-Path $sess10 "$id8.jsonl"), "{}`n", $utf8)
+foreach ($n10 in 'fork1', 'fork2') { [IO.File]::WriteAllText((Join-Path $sess10 "$n10.jsonl"), ((& $title 'mailbot.lead') + "`n" + $asst7 + "`n"), $utf8) }
+$r10 = Test-SeatTookPrompt $sess10 $l7 $id8 @{} -Snapshot @() -SeatName 'mailbot.lead' 3>&1
+Check (-not ($r10 | Where-Object { $_ -eq $true }) -and (@($r10 | Where-Object { $_ -is [System.Management.Automation.WarningRecord] }).Count -eq 1)) 'a resume: own file present with no match and two new named files is not confirmed, with the ambiguity warned (#2792 review)'
 Remove-Item (Join-Path $sess9 "$id8.jsonl")
 Check (-not (Test-SeatTookPrompt $sess9 $l7 $id8 @{} -Snapshot @() -SeatName 'mailbot.lead' 3>$null)) 'a resume with no own file and two new named files is ambiguous: not confirmed (#2785)'
 Check ($wiring -match '(?s)Get-OversizeSessionMB \(Get-SessionDir \$seatDir\) \$resumeId.*?\$resumeId = ') 'an oversize session is dropped before the resume id is used (#2736)'

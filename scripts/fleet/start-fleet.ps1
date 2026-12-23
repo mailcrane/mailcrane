@@ -1045,9 +1045,10 @@ function Test-SeatTookPrompt([string] $SessionDir, [datetime] $Launch, [string] 
             if ($is) { $State["named:$($_.FullName)"] = $true }
             $is
         })
-        if ($named.Count -gt 1 -and $own.Count -eq 0) {
-            if (-not $State['_ambiguous']) { $State['_ambiguous'] = $true; Write-Warning "start-fleet: $($named.Count) new session files named $SeatName appeared after the launch ($(($named | ForEach-Object { $_.Name }) -join ', ')); not confirming the start from any of them" }
-            return $false
+        if ($named.Count -gt 1) {
+            # Warned once per watch, with or without the resumed session's own file (#2792 review).
+            if (-not $State['_ambiguous']) { $State['_ambiguous'] = $true; Write-Warning "start-fleet: $($named.Count) new session files named $SeatName appeared after the launch ($(($named | ForEach-Object { $_.Name }) -join ', ')); not confirming the start from any of them$(if ($own.Count) { ' but the resumed session''s own file' })" }
+            if ($own.Count -eq 0) { return $false }
         }
         # Two or more new named files are ambiguous, but the resumed session's own file still decides (#2785).
         $files = if ($named.Count -gt 1) { @($own) } else { @($own) + @($named) }
