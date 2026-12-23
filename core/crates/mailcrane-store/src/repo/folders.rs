@@ -1,6 +1,6 @@
 use super::{narrow, unread_moving_into};
 use crate::{AccountId, Folder, FolderId, FolderRole, NewFolder, Store, StoreError, VirtualRole};
-use rusqlite::{params, Row};
+use rusqlite::{params, OptionalExtension, Row};
 
 fn from_row(r: &Row<'_>) -> Result<Folder, StoreError> {
     let role: Option<String> = r.get(5)?;
@@ -142,7 +142,11 @@ impl Store {
     /// does. Returns the ids of `rows`, in order, and the moves queued into
     /// the removed folders that it undid and dropped, oldest first per
     /// folder (#1430). `unselectable` folders are kept, with every other
-    /// column, but marked not selectable (#2480). On error nothing changes.
+    /// column, but marked not selectable (#2480). The moves queued into a
+    /// folder that this call turns not selectable, by `unselectable` or by a
+    /// row saved with `selectable: false`, are undone and dropped too
+    /// (#2513): they would fail at every replay. A folder already not
+    /// selectable drops nothing more. On error nothing changes.
     pub fn apply_folder_list(
         &self,
         renames: &[(FolderId, String, String)],
@@ -151,11 +155,15 @@ impl Store {
         unselectable: &[FolderId],
     ) -> Result<(Vec<FolderId>, Vec<crate::DroppedOp>), StoreError> {
         let tx = self.write_tx()?;
+        let mut dropped = Vec::new();
         for id in unselectable {
-            self.conn.execute(
+            let n = self.conn.execute(
                 "UPDATE folders SET selectable = 0 WHERE id = ?1 AND selectable <> 0",
                 params![id.0],
             )?;
+            if n > 0 {
+                dropped.extend(super::pending_ops::take_ops_into(&tx, *id)?);
+            }
         }
         for (id, remote, display) in renames {
             self.conn.execute(
@@ -165,9 +173,27 @@ impl Store {
         }
         let mut ids = Vec::with_capacity(rows.len());
         for f in rows {
-            ids.push(self.upsert_folder(f)?);
+            // A folder the server now flags `\Noselect` can't be moved into
+            // either: its queued moves go as for an unselectable one (#2513).
+            // The lookup uses `upsert_folder`'s conflict key (account, name).
+            let was_selectable: Option<bool> = if f.selectable {
+                None
+            } else {
+                self.conn
+                    .query_row(
+                        "SELECT selectable <> 0 FROM folders \
+                         WHERE account_id = ?1 AND remote_name = ?2",
+                        params![f.account_id.0, f.remote_name],
+                        |r| r.get(0),
+                    )
+                    .optional()?
+            };
+            let id = self.upsert_folder(f)?;
+            if was_selectable == Some(true) {
+                dropped.extend(super::pending_ops::take_ops_into(&tx, id)?);
+            }
+            ids.push(id);
         }
-        let mut dropped = Vec::new();
         for id in removed {
             dropped.extend(self.remove_folder(&tx, *id)?.unwrap_or_default());
         }

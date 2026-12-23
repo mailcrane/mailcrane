@@ -1859,3 +1859,71 @@ fn the_uid_span_covers_sparse_mail() {
     assert_eq!(super::uid_span(&[5_000_000, 3, 4_999_999]), 4_999_998);
     assert_eq!(super::uid_span(&[1, u32::MAX]), 4_294_967_295);
 }
+
+#[test]
+fn a_move_queued_into_a_folder_marked_not_selectable_is_undone_and_reported_once() {
+    // #2513: the folder is kept, marked not selectable (#2480), and a move
+    // already queued into it would fail at every replay.
+    let (store, account, inbox) = setup();
+    let nul = store
+        .upsert_folder(&NewFolder {
+            account_id: account,
+            remote_name: "Arc\0hive".into(),
+            display_name: "Arc\0hive".into(),
+            delimiter: Some("/".into()),
+            role: None,
+            uidvalidity: Some(UV),
+            uidnext: Some(3),
+            highestmodseq: None,
+            is_subscribed: true,
+            selectable: true,
+            virtual_role: None,
+        })
+        .expect("folder");
+    let message = stored_header(&store, inbox, 1);
+    store
+        .queue_op(
+            account,
+            mailcrane_store::OpKind::Move,
+            inbox,
+            Some(nul),
+            &[mailcrane_store::OpMessage {
+                message_id: message,
+                uid: 1,
+            }],
+            100,
+        )
+        .expect("queue")
+        .expect("queued");
+    let listed = mailcrane_imap::FolderList {
+        folders: vec![mailcrane_imap::ImapFolder {
+            raw_name: "INBOX".into(),
+            name: "INBOX".into(),
+            delimiter: Some('/'),
+            attributes: Vec::new(),
+            role: Some(FolderRole::Inbox),
+            virtual_role: None,
+        }],
+        skipped: std::iter::once("Arc\0hive".to_owned()).collect(),
+    };
+    let failed = |events: &Events| {
+        events
+            .all()
+            .iter()
+            .filter(|e| {
+                matches!(e, CoreEvent::ActionFailed {
+                    message_ids, reason: SyncErrorKind::NotFound, ..
+                } if *message_ids == [message])
+            })
+            .count()
+    };
+    let events = Events::default();
+    crate::account::stored::save_listed_folders(&store, account, &listed, &events).expect("save");
+    assert_eq!(failed(&events), 1);
+    assert_eq!(store.count_pending_ops(account).expect("count"), 0);
+    assert_eq!(store.list_messages(inbox, 10, 0).expect("list").len(), 1);
+    // The next list reports nothing more.
+    let again = Events::default();
+    crate::account::stored::save_listed_folders(&store, account, &listed, &again).expect("save");
+    assert_eq!(failed(&again), 0);
+}

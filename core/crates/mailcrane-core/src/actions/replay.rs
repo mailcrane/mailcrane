@@ -691,7 +691,7 @@ pub fn report_moves_dropped(
             folder = op.folder_id.0,
             kind = ?op.kind,
             step = op.step,
-            "queued move dropped: its destination folder was removed"
+            "queued move dropped: its destination folder was removed or is no longer selectable"
         );
         listener.on_event(CoreEvent::MessagesChanged {
             folder_id: op.folder_id,

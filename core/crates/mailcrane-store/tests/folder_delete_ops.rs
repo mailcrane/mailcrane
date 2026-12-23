@@ -362,3 +362,116 @@ fn a_folder_that_is_not_there_changes_nothing() -> R {
     assert_eq!(f.shown()?, [7, 9]);
     Ok(())
 }
+
+/// `apply_folder_list` marking `id` not selectable, as `save_folder_list`
+/// does for a stored name holding a NUL (#2480).
+fn mark(f: &Fixture, id: FolderId) -> Result<Vec<DroppedOp>, StoreError> {
+    let rows = [folder(f.account, "INBOX"), folder(f.account, "Y")];
+    let (_, dropped) = f.store.apply_folder_list(&[], &rows, &[], &[id])?;
+    Ok(dropped)
+}
+
+#[test]
+fn a_folder_marked_not_selectable_undoes_the_moves_into_it() -> R {
+    // #2513: the moves fail at every replay otherwise, with their messages
+    // hidden in the source folder.
+    let f = fixture()?;
+    f.move_to(f.x, &[f.m[0]])?;
+    f.move_to(f.x, &[f.m[1]])?;
+    f.move_to(f.y, &[f.m[2]])?;
+    assert_eq!(f.shown()?, []);
+    let dropped = mark(&f, f.x)?;
+    // Oldest first, as for a removed folder; the move into Y stays.
+    assert_eq!(
+        dropped,
+        [
+            DroppedOp {
+                kind: OpKind::Move,
+                folder_id: f.inbox,
+                message_ids: vec![f.m[0].message_id],
+                step: 0,
+            },
+            DroppedOp {
+                kind: OpKind::Move,
+                folder_id: f.inbox,
+                message_ids: vec![f.m[1].message_id],
+                step: 0,
+            },
+        ]
+    );
+    assert_eq!(f.shown()?, [7, 8]);
+    assert_eq!(f.store.count_pending_ops(f.account)?, 1);
+    // Kept, not removed.
+    assert!(!f.store.get_folder(f.x)?.ok_or("kept")?.details.selectable);
+    // A second list with it already unselectable drops and reports nothing.
+    assert_eq!(mark(&f, f.x)?, []);
+    assert_eq!(f.store.count_pending_ops(f.account)?, 1);
+    Ok(())
+}
+
+#[test]
+fn marking_a_folder_queues_the_undelete_of_a_move_that_had_copied() -> R {
+    for step in [1, 2] {
+        let f = fixture()?;
+        let op = f.move_to(f.x, &[f.m[0]])?;
+        f.store.set_op_step(op, step)?;
+        let dropped = mark(&f, f.x)?;
+        assert_eq!(dropped.len(), 1, "step {step}");
+        assert_eq!(dropped[0].step, step, "step {step}");
+        let ops = f.store.pending_ops(f.account)?;
+        assert_eq!(ops.len(), 1, "step {step}");
+        assert_eq!(ops[0].kind, OpKind::Undelete, "step {step}");
+        assert_eq!(ops[0].folder_id, f.inbox, "step {step}");
+        assert_eq!(ops[0].messages, [f.m[0]], "step {step}");
+        assert_eq!(f.shown()?, [7, 8, 9], "step {step}");
+    }
+    Ok(())
+}
+
+#[test]
+fn a_move_out_of_a_folder_marked_not_selectable_stays() -> R {
+    let f = fixture()?;
+    // A message of X, moved into Y; X is only unselectable, not gone.
+    let in_x = f.store.upsert_message_header(&header(f.x, 3))?;
+    f.store.queue_op(
+        f.account,
+        OpKind::Move,
+        f.x,
+        Some(f.y),
+        &[OpMessage {
+            message_id: in_x,
+            uid: 3,
+        }],
+        100,
+    )?;
+    assert_eq!(mark(&f, f.x)?, []);
+    assert_eq!(f.store.count_pending_ops(f.account)?, 1);
+    Ok(())
+}
+
+#[test]
+fn a_folder_the_server_flags_noselect_undoes_the_moves_into_it() -> R {
+    // #2513, same root cause: a row saved with `selectable: false`.
+    let f = fixture()?;
+    f.move_to(f.x, &[f.m[0]])?;
+    let noselect = NewFolder {
+        selectable: false,
+        ..folder(f.account, "X")
+    };
+    let rows = [folder(f.account, "INBOX"), noselect.clone()];
+    let (_, dropped) = f.store.apply_folder_list(&[], &rows, &[], &[])?;
+    assert_eq!(dropped.len(), 1);
+    assert_eq!(f.shown()?, [7, 8, 9]);
+    assert_eq!(f.store.count_pending_ops(f.account)?, 0);
+    // Listed `\Noselect` again: nothing more to drop.
+    let (_, dropped) = f.store.apply_folder_list(&[], &rows, &[], &[])?;
+    assert_eq!(dropped, []);
+    // A folder first seen as `\Noselect` has no moves to drop.
+    let new = NewFolder {
+        selectable: false,
+        ..folder(f.account, "Fresh")
+    };
+    let (_, dropped) = f.store.apply_folder_list(&[], &[new], &[], &[])?;
+    assert_eq!(dropped, []);
+    Ok(())
+}
