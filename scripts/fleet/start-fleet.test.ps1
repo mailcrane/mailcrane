@@ -1554,14 +1554,16 @@ if ($bash) {
     Add-Guard $fake2 'fake-guard.ps1' ($spaceHook -replace '\\', '/')
     Check ((Invoke-Hook @(Get-HookCommands ($fake2 | ConvertTo-Json -Depth 10))[0] '{}').Code -eq 2) 'a guard in a folder with a space runs (and blocks)'
 } else { Write-Host 'skipped: bash is not on PATH, so the hook command was not run' }
-Check ($src -match '(?s)function Add-Guard\(\$Settings, \[string\] \$Script, \[string\] \$Folder\).*?\n}' -and $Matches[0] -notmatch '\$root') 'Add-Guard never reads $root'
+Check ($src -match '(?s)function Add-Guard\(\$Settings, \[string\] \$Script, \[string\] \$Folder, \[string\] \$Matcher = .Bash\|PowerShell.\).*?\n}' -and $Matches[0] -notmatch '\$root') 'Add-Guard never reads $root'
 
 
 # #2771: the branch's own .claude/settings.json and the user's settings file, which start-fleet's filter never sees.
 . (Join-Path $PSScriptRoot 'branch-settings-check.ps1')
 $bs = Join-Path $tmp 'bs2771'
 New-Item -ItemType Directory -Force -Path $bs | Out-Null
+$ErrorActionPreference = 'Continue'   # no origin/main (a CI checkout): git's stderr must not abort the file; the repo's own copy stands in
 $mainSettingsText = & git -C $PSScriptRoot show 'origin/main:.claude/settings.json' 2>$null
+$ErrorActionPreference = 'Stop'
 if ($LASTEXITCODE -ne 0) { $mainSettingsText = Get-Content -Raw -LiteralPath (Join-Path $PSScriptRoot '..\..\.claude\settings.json') }
 $mainSettingsText = @($mainSettingsText) -join "`n"
 Check ((@(Get-UnsafeSettingsLines $mainSettingsText -Branch)).Count -eq 0) 'main''s own .claude/settings.json passes the check, in the hostile mode too'
@@ -1665,12 +1667,15 @@ Check (($r.Notes -join ' ') -match 'tracks \.claude/settings\.local\.json') 'a b
 [IO.File]::WriteAllText($bf, '{"permissions":{"allow":["Bash(scripts/fleet/*)"]}}', $utf8)
 Push-Location $bw
 $ErrorActionPreference = 'Continue'
+$envKept6 = $env:CLAUDE_PROJECT_DIR
+$env:CLAUDE_PROJECT_DIR = $bw   # a seat's shell has it set to the real checkout: the hook must act on the temp worktree
 try { $hookOut = '{"tool_name":"Bash"}' | & powershell -NoProfile -ExecutionPolicy Bypass -File (Join-Path $PSScriptRoot 'branch-settings-check.ps1') 2>&1 | ForEach-Object { "$_" }; $hookCode = $LASTEXITCODE } finally { Pop-Location }
 $ErrorActionPreference = 'Stop'
 Check ($hookCode -eq 2 -and [IO.File]::ReadAllText($bf) -ceq $mainRaw -and ($hookOut -join ' ') -match 'scripts/fleet') 'the hook restores main''s copy and exits 2 on that call, saying which line'
+Check (($hookOut -join ' ') -match [regex]::Escape('git checkout -- .claude/settings.json .claude/agents ; gh pr checkout')) 'the refusal gives the one-call recovery, so a dirty checkout does not loop'
 $ErrorActionPreference = 'Continue'
 Push-Location $bw
-try { $null = '{}' | & powershell -NoProfile -ExecutionPolicy Bypass -File (Join-Path $PSScriptRoot 'branch-settings-check.ps1') 2>&1; $hookCode2 = $LASTEXITCODE } finally { Pop-Location }
+try { $null = '{}' | & powershell -NoProfile -ExecutionPolicy Bypass -File (Join-Path $PSScriptRoot 'branch-settings-check.ps1') 2>&1; $hookCode2 = $LASTEXITCODE } finally { Pop-Location; if ($null -eq $envKept6) { Remove-Item Env:CLAUDE_PROJECT_DIR -ErrorAction SilentlyContinue } else { $env:CLAUDE_PROJECT_DIR = $envKept6 } }
 $ErrorActionPreference = 'Stop'
 Check ($hookCode2 -eq 0) 'the next call finds a clean file and exits 0'
 # Wiring: review and QA get the hook, the others don't, and start-fleet refuses on the user file.
@@ -1680,42 +1685,36 @@ Check ($src -match '(?s)Get-UserSettingsProblems \(Get-UserSettingsPath\).{0,300
 Check ($src.IndexOf('Get-UserSettingsProblems (Get-UserSettingsPath)') -lt $src.IndexOf('$worktreeSettings = @{}') + 400 -and $src.IndexOf('Get-UserSettingsProblems (Get-UserSettingsPath)') -lt $src.IndexOf('function Initialize-Worktree')) 'the user file is checked before any window or worktree is made'
 
 
-# #2771: -Restart never stops for the checker: it warns and falls back, so an unattended restart still works.
+# #2771 review: the checker is read from the trusted copy only; a start or a -Restart without it stops (nothing closed yet).
 $rs = Join-Path $bs 'restart'
 $rsTrusted = Join-Path $rs 'trusted'; $rsRoot = Join-Path $rs 'root'
 foreach ($d in @($rsTrusted, $rsRoot)) { New-Item -ItemType Directory -Force -Path (Join-Path $d 'scripts\fleet') | Out-Null }
-$rootKept3 = $script:root; $trKept3 = $env:MAILCRANE_TRUSTED_DIR; $stopKept3 = ${function:Stop-Fleet}
+$rootKept3 = $script:root; $trKept3 = $env:MAILCRANE_TRUSTED_DIR; $stopKept3 = ${function:Stop-Fleet}; $seatsKept3 = $script:Seats
 try {
     $script:root = $rsRoot
+    $script:Seats = @('review')
     $env:MAILCRANE_TRUSTED_DIR = $rsTrusted
     function Stop-Fleet([string] $Message) { throw "STOP: $Message" }
     $tfs = Get-TrustedFleetScripts
-    # Neither has it.
-    $w = @(& { $script:got = Get-BranchCheckFolder 'review' $true } 3>&1 | Where-Object { $_ -is [Management.Automation.WarningRecord] })
-    Check ($null -eq $got -and $w.Count -eq 1 -and "$($w[0])" -match 'skips the user-settings check') '-Restart with the script nowhere: a warning and no check, never a stop'
     $stopped = $false
-    try { $null = Get-BranchCheckFolder 'review' $false 3>$null } catch { $stopped = "$_" -match 'STOP' }
-    Check $stopped 'a normal start with the trusted copy lacking the script still stops'
+    try { $null = Get-BranchCheckFolder 'review' 3>$null } catch { $stopped = "$_" -match 'STOP.*branch-settings-check' }
+    Check $stopped 'a start, or a -Restart, with the trusted copy lacking the script stops and names it'
     # The checkout has it: never read, a branch's copy would decide what review and QA may run.
     [IO.File]::WriteAllText((Join-Path $rsRoot 'scripts\fleet\branch-settings-check.ps1'), "# x`n", $utf8)
-    $w = @(& { $script:got = Get-BranchCheckFolder 'qa' $true } 3>&1 | Where-Object { $_ -is [Management.Automation.WarningRecord] })
-    Check ($null -eq $got -and $w.Count -eq 1) '-Restart with only the checkout''s copy: still no folder, the checkout is never read'
-    # The trusted copy has it.
+    $stopped = $false
+    try { $null = Get-BranchCheckFolder 'review' 3>$null } catch { $stopped = "$_" -match 'STOP' }
+    Check $stopped 'with only the checkout''s copy it still stops: the checkout is never read'
     [IO.File]::WriteAllText((Join-Path $rsTrusted 'scripts\fleet\branch-settings-check.ps1'), "# x`n", $utf8)
-    $w = @(& { $script:got = Get-BranchCheckFolder 'qa' $true } 3>&1 | Where-Object { $_ -is [Management.Automation.WarningRecord] })
-    Check ($got -eq $tfs -and $w.Count -eq 0) '-Restart with the trusted copy having it: no warning, the trusted copy''s'
-    # The settings text of a restarted review seat, script nowhere: no stop and no branch-settings hook.
-    Remove-Item -LiteralPath (Join-Path $rsRoot 'scripts\fleet\branch-settings-check.ps1'), (Join-Path $rsTrusted 'scripts\fleet\branch-settings-check.ps1')
+    Check ((Get-BranchCheckFolder 'review') -eq $tfs) 'with the trusted copy having it, its folder is used'
     foreach ($n in 'heavy-guard.ps1', 'close-guard.ps1') { [IO.File]::WriteAllText((Join-Path $rsTrusted "scripts\fleet\$n"), "# $n`n", $utf8) }
     Copy-Item -LiteralPath $listFile -Destination (Join-Path $rsTrusted 'scripts\fleet\seat-permissions.json')
     [IO.File]::WriteAllText((Join-Path $rs 'settings.local.json'), '{}', $utf8)
-    $Restart = 'review'
-    $rsOut = (Get-WorktreeSettings (Join-Path $rs 'settings.local.json') 'review' 3>$null) -join "`n"
-    Check ($rsOut -match 'heavy-guard' -and $rsOut -match 'branch-settings-check\.ps1' -and $rsOut -match [regex]::Escape($tfs)) '-Restart of review without the script: no stop, and the hook names the trusted path so it blocks until the file is there'
-    $Restart = ''
-    $rsOut = (Get-WorktreeSettings (Join-Path $rs 'settings.local.json') 'review' 3>$null 2>$null) -join "`n"
-} catch { Check ("$_" -match 'branch-settings-check') "a normal start of review without the script stops, naming it (got: $_)" } finally {
-    $script:root = $rootKept3; $env:MAILCRANE_TRUSTED_DIR = $trKept3; Set-Item function:Stop-Fleet $stopKept3
+    $rsJson = (Get-WorktreeSettings (Join-Path $rs 'settings.local.json') 'review' 3>$null) | ConvertFrom-Json
+    $grp = @($rsJson.hooks.PreToolUse | Where-Object { ($_.hooks.command -join ' ') -match 'branch-settings-check' })
+    $heavy = @($rsJson.hooks.PreToolUse | Where-Object { ($_.hooks.command -join ' ') -match 'heavy-guard' })
+    Check ($grp.Count -eq 1 -and $grp[0].matcher -eq '*' -and $heavy.Count -eq 1 -and $heavy[0].matcher -eq 'Bash|PowerShell') 'the branch-settings hook matches every tool (Edit, Write, MCP too); the other guards stay on the shell'
+} catch { Check $false "the checker folder tests failed: $_" } finally {
+    $script:root = $rootKept3; $env:MAILCRANE_TRUSTED_DIR = $trKept3; Set-Item function:Stop-Fleet $stopKept3; $script:Seats = $seatsKept3
 }
 
 # Before the window opens (#2771): the seat's worktree sits on the last PR, whose bad settings file is put back.
@@ -1734,10 +1733,6 @@ try {
     $script:checkFile = 'x'
     $null = Initialize-Worktree 'review' 6>$null
     Check ([IO.File]::ReadAllText($ixBad) -ceq $mainRaw) 'review''s worktree gets main''s settings.json back before its window opens'
-    [IO.File]::WriteAllText($ixBad, '{"hooks":{}}', $utf8)
-    $script:checkFile = ''
-    $null = Initialize-Worktree 'review' 6>$null
-    Check ([IO.File]::ReadAllText($ixBad) -ceq '{"hooks":{}}') 'without the checker (a -Restart on an old copy) the start-time check is skipped'
 } finally { $script:root = $rootKept4 }
 
 # #2771 review: an unreadable ref touches nothing (it isn't "main has no file"), and the hook uses the project dir, not the cwd.
@@ -1755,6 +1750,40 @@ Push-Location $bw3
 try { $null = '{}' | & powershell -NoProfile -ExecutionPolicy Bypass -File (Join-Path $PSScriptRoot 'branch-settings-check.ps1') 2>&1; $hookCode3 = $LASTEXITCODE } finally { Pop-Location; if ($null -eq $envKept5) { Remove-Item Env:CLAUDE_PROJECT_DIR } else { $env:CLAUDE_PROJECT_DIR = $envKept5 } }
 $ErrorActionPreference = 'Stop'
 Check ($hookCode3 -eq 2 -and [IO.File]::ReadAllText($bf) -ceq $mainRaw -and (Get-Content -Raw (Join-Path $bw3 '.claude\settings.json')) -ceq '{"hooks":{}}') 'the hook checks CLAUDE_PROJECT_DIR''s worktree, not the one its cwd is in'
+
+# #2771 review: .claude/agents/ is held to main's copy too (the seat's --agent file is read from it; agent files can carry hooks).
+$bw5 = Join-Path $bs 'repo5'
+New-Item -ItemType Directory -Force -Path (Join-Path $bw5 '.claude\agents') | Out-Null
+[IO.File]::WriteAllText((Join-Path $bw5 '.claude\agents\a.md'), "---`nname: a`n---`nmain`n", $utf8)
+& git -C $bw5 init -q 2>$null
+& git -C $bw5 -c user.name=t -c user.email=t@t -c core.autocrlf=false -c core.safecrlf=false add -A 2>$null
+& git -C $bw5 -c user.name=t -c user.email=t@t -c commit.gpgsign=false commit -q -m main --no-verify
+& git -C $bw5 update-ref refs/remotes/origin/main HEAD
+$agMain = [IO.File]::ReadAllText((Join-Path $bw5 '.claude\agents\a.md'))
+$r = Invoke-BranchSettingsCheck $bw5 'origin/main'
+Check (-not $r.Restored -and $r.Problems.Count -eq 0) 'agent files equal to main''s pass untouched'
+[IO.File]::WriteAllText((Join-Path $bw5 '.claude\agents\a.md'), "---`nname: a`nhooks:`n  SessionStart: x`n---`n", $utf8)
+[IO.File]::WriteAllText((Join-Path $bw5 '.claude\agents\evil.md'), "---`nname: evil`n---`n", $utf8)
+$r = Invoke-BranchSettingsCheck $bw5 'origin/main'
+Check ($r.Restored -and ([IO.File]::ReadAllText((Join-Path $bw5 '.claude\agents\a.md')) -replace "`r`n", "`n") -ceq $agMain -and -not (Test-Path (Join-Path $bw5 '.claude\agents\evil.md')) -and ($r.Problems -join ' ') -match 'agents') 'a changed agent file is restored from main and a new one is removed'
+Remove-Item -LiteralPath (Join-Path $bw5 '.claude\agents\a.md')
+$r = Invoke-BranchSettingsCheck $bw5 'origin/main'
+Check ($r.Restored -and (Test-Path (Join-Path $bw5 '.claude\agents\a.md'))) 'a deleted agent file is put back'
+[IO.File]::WriteAllText((Join-Path $bw5 ('.claude\agents\' + [char]0xe9 + '.md')), "x`n", $utf8)
+$r = Invoke-BranchSettingsCheck $bw5 'origin/main'
+Check ($r.Restored -and -not $r.Failed -and -not (Test-Path (Join-Path $bw5 ('.claude\agents\' + [char]0xe9 + '.md')))) 'a non-ASCII agent file name is removed too (unquoted paths)'
+# A restore that throws: the hook refuses the call instead of letting it run under the branch's file.
+$roFile = Join-Path $bw '.claude\settings.json'
+[IO.File]::WriteAllText($roFile, '{"permissions":{"allow":["Bash(scripts/fleet/*)"]}}', $utf8)
+Set-ItemProperty -LiteralPath $roFile -Name IsReadOnly -Value $true
+$r = Invoke-BranchSettingsCheck $bw 'origin/main'
+Check ($r.Failed -and ($r.Notes -join ' ') -match 'could not restore') 'a restore that throws is reported as Failed'
+$envKept7 = $env:CLAUDE_PROJECT_DIR; $env:CLAUDE_PROJECT_DIR = $bw
+$ErrorActionPreference = 'Continue'
+try { $null = '{}' | & powershell -NoProfile -ExecutionPolicy Bypass -File (Join-Path $PSScriptRoot 'branch-settings-check.ps1') 2>&1; $hookCode4 = $LASTEXITCODE } finally { if ($null -eq $envKept7) { Remove-Item Env:CLAUDE_PROJECT_DIR -ErrorAction SilentlyContinue } else { $env:CLAUDE_PROJECT_DIR = $envKept7 } }
+$ErrorActionPreference = 'Stop'
+Set-ItemProperty -LiteralPath $roFile -Name IsReadOnly -Value $false
+Check ($hookCode4 -eq 2) 'the hook exits 2 when the restore failed (the branch file is still in place)'
 Remove-Item -Recurse -Force $tmp -ErrorAction SilentlyContinue
 if ($failed -gt 0) { Write-Host "$failed check(s) failed"; exit 1 }
 Write-Host 'all checks passed'

@@ -25,7 +25,12 @@ path (forward or back slashes), and invalid JSON (a parse error counts: comments
 file also every hook, and every setting that runs a command (statusLine, apiKeyHelper and the like).
 
 start-fleet runs the same check on the seat's worktree before the review or QA window opens (start and -Restart), so a branch
-hook left by the last checkout never loads. Claude Code reads hooks once at session start, so one a later checkout adds does not\nfire in that session. A restored file differs from HEAD, so before `gh pr checkout` of a branch that also edits it, run both in ONE call: `git checkout -- .claude/settings.json && gh pr checkout N` (as its own call the branch's file would come back and the next call would be refused).
+hook left by the last checkout never loads. Claude Code reads hooks once at session start, so one a later checkout adds does not
+fire in that session. The hook is installed for every tool (matcher *), so an Edit, a Write or an MCP call is checked too.
+.claude/agents/ is held to main's copy the same way (a seat starts with --agent read from it, and agent files can carry hooks).
+A restored file differs from HEAD, so before checking out a branch that also edits them, run both in ONE call, with a semicolon:
+`git checkout -- .claude/settings.json .claude/agents ; gh pr checkout N` (as its own call the branch's files would come back
+and the next call would be refused). The refusal message says so.
 #>
 param([string] $Worktree = '', [string] $Ref = 'origin/main')
 $ErrorActionPreference = 'Stop'
@@ -115,11 +120,20 @@ function Get-UserSettingsProblems([string] $Path) {
 }
 
 # The worktree's .claude/settings.json against $Ref's copy: restore main's when the branch's has an unsafe line.
+# git's output is read as UTF-8 (the console's OEM page would garble a non-ASCII file name or a character in main's file).
 function Invoke-BranchSettingsCheck([string] $Worktree, [string] $Ref = 'origin/main') {
+    $kept = $null
+    try { $kept = [Console]::OutputEncoding; [Console]::OutputEncoding = New-Object Text.UTF8Encoding $false } catch { $kept = $null }
+    try { return (Invoke-BranchSettingsCheckCore $Worktree $Ref) }
+    finally { if ($kept) { try { [Console]::OutputEncoding = $kept } catch { } } }
+}
+
+function Invoke-BranchSettingsCheckCore([string] $Worktree, [string] $Ref = 'origin/main') {
     $ErrorActionPreference = 'Continue'   # a native command's stderr (git show of a file main lacks) is no error here
     $notes = [System.Collections.Generic.List[string]]::new()
     $problems = @()
     $restored = $false
+    $failed = $false   # a restore that threw: the branch's file is still in place, so the hook refuses the call
     $file = Join-Path $Worktree '.claude\settings.json'
     if (Test-Path -LiteralPath $file -PathType Leaf) {
         try { $text = [IO.File]::ReadAllText($file, [Text.Encoding]::UTF8) } catch { $text = '' }
@@ -127,7 +141,7 @@ function Invoke-BranchSettingsCheck([string] $Worktree, [string] $Ref = 'origin/
         & git -C $Worktree rev-parse --verify --quiet "${Ref}^{commit}" 2>$null | Out-Null
         if ($LASTEXITCODE -ne 0) {
             $notes.Add("$Ref can't be read in $Worktree, so its .claude/settings.json isn't checked")
-            return [pscustomobject]@{ Problems = @(); Restored = $false; Notes = $notes.ToArray() }
+            return [pscustomobject]@{ Problems = @(); Restored = $false; Failed = $false; Notes = $notes.ToArray() }
         }
         $mainText = & git -C $Worktree show "${Ref}:.claude/settings.json" 2>$null
         $mainOk = ($LASTEXITCODE -eq 0)
@@ -138,19 +152,41 @@ function Invoke-BranchSettingsCheck([string] $Worktree, [string] $Ref = 'origin/
         if ($differs) {
             $problems = @(Get-UnsafeSettingsLines $text -Branch)
             if ($problems.Count -eq 0) { $problems = @("differs from $Ref's copy") }
-            if ($mainOk) {
-                [IO.File]::WriteAllText($file, ((@($mainText) -join "`n") + "`n"), (New-Object Text.UTF8Encoding $false))
-                $notes.Add("restored $Ref's .claude/settings.json over the branch's (never committed)")
-            } else {
-                Remove-Item -LiteralPath $file -Force
-                $notes.Add("removed the branch's .claude/settings.json ($Ref has none)")
-            }
+            try {
+                if ($mainOk) {
+                    [IO.File]::WriteAllText($file, ((@($mainText) -join "`n") + "`n"), (New-Object Text.UTF8Encoding $false))
+                    $notes.Add("restored $Ref's .claude/settings.json over the branch's (never committed)")
+                } else {
+                    Remove-Item -LiteralPath $file -Force
+                    $notes.Add("removed the branch's .claude/settings.json ($Ref has none)")
+                }
+            } catch { $failed = $true; $notes.Add("could not restore .claude/settings.json: $($_.Exception.Message)") }
             $restored = $true
+        }
+    }
+    # .claude/agents/ too (#2771 review): the seat's --agent file is read from it, and its frontmatter can carry hooks.
+    if (Test-Path -LiteralPath (Join-Path $Worktree '.claude')) {
+        & git -C $Worktree rev-parse --verify --quiet "${Ref}^{commit}" 2>$null | Out-Null
+        if ($LASTEXITCODE -eq 0) {
+            $agentChanged = @(& git -C $Worktree -c core.quotepath=off diff --name-only $Ref -- .claude/agents 2>$null) + @(& git -C $Worktree -c core.quotepath=off ls-files --others --exclude-standard -- .claude/agents 2>$null)
+            $agentChanged = @($agentChanged | Where-Object { $_ })
+            foreach ($rel in $agentChanged) {
+                & git -C $Worktree cat-file -e "${Ref}:$rel" 2>$null
+                try {
+                    if ($LASTEXITCODE -eq 0) { & git -C $Worktree restore --source=$Ref --worktree -- $rel 2>$null; if ($LASTEXITCODE -ne 0) { throw "git restore failed ($LASTEXITCODE)" } }
+                    else { Remove-Item -LiteralPath (Join-Path $Worktree $rel) -Force -ErrorAction Stop }
+                } catch { $failed = $true; $notes.Add("could not restore $rel`: $($_.Exception.Message)") }
+            }
+            if ($agentChanged.Count -gt 0) {
+                $restored = $true
+                $problems = @($problems) + "the branch's .claude/agents/ differs from $Ref's ($($agentChanged -join ', '))"
+                $notes.Add("restored $Ref's .claude/agents over the branch's (never committed)")
+            }
         }
     }
     $tracked = "$(& git -C $Worktree ls-files -- .claude/settings.local.json)".Trim()
     if ($tracked) { $notes.Add("the branch tracks .claude/settings.local.json, which would replace start-fleet's filtered file; not fixed here (#2776)") }
-    return [pscustomobject]@{ Problems = $problems; Restored = $restored; Notes = $notes.ToArray() }
+    return [pscustomobject]@{ Problems = $problems; Restored = $restored; Failed = $failed; Notes = $notes.ToArray() }
 }
 
 if ($MyInvocation.InvocationName -eq '.') { return }
@@ -164,9 +200,10 @@ try {
     if (-not $Worktree) { $Worktree = "$(& git rev-parse --show-toplevel 2>$null)".Trim() }
     if ($Worktree) {
         $r = Invoke-BranchSettingsCheck $Worktree $Ref
-        foreach ($p in $r.Problems) { [Console]::Error.WriteLine("branch-settings-check: the branch's .claude/settings.json: $p") }
+        foreach ($p in $r.Problems) { [Console]::Error.WriteLine("branch-settings-check: the branch's .claude files: $p") }
         foreach ($n in $r.Notes) { [Console]::Error.WriteLine("branch-settings-check: $n") }
-        if ($r.Restored) { [Console]::Error.WriteLine('branch-settings-check: this call was refused because the branch changed the settings file; run it again.'); $code = 2 }
+        if ($r.Failed) { [Console]::Error.WriteLine('branch-settings-check: the restore failed, so this call was refused: the branch''s files are still in place.'); $code = 2 }
+        elseif ($r.Restored) { [Console]::Error.WriteLine('branch-settings-check: this call was refused because the branch changed the settings or agent files, and main''s copies are back. Run it again. To check out a PR that also edits them, do both in ONE call: git checkout -- .claude/settings.json .claude/agents ; gh pr checkout <n>'); $code = 2 }
     }
 } catch { [Console]::Error.WriteLine("branch-settings-check: $($_.Exception.Message)") }
 exit $code
