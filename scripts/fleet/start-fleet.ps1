@@ -49,6 +49,13 @@ scripts/fleet/start-fleet.ps1 -Seats spec -DryRun
 Checks everything and prints what it would start, without creating worktrees or opening windows.
 
 .EXAMPLE
+scripts/fleet/start-fleet.ps1 -RefreshTrusted
+Fetches origin, brings the trusted copy of scripts/fleet and the dev-mail source tree to origin/main (#2787) and
+prints the commit, with no seat started or closed: a merged fix to a trusted script reaches the running seats
+at their next call. It refuses with -Restart, -Seats, -DryRun, -Unattended or -Confirm. A file held open in the
+old copy keeps the old copy whole and exits 1 (try again); the source tree's target folder is never touched.
+
+.EXAMPLE
 scripts/fleet/start-fleet.ps1 -Restart dev1 -Confirm
 Closes mailbot.dev1's window and opens it again with the same settings (#723), for the "Restarting a
 seat" routine in docs/fleet.md. It refuses without -Confirm, for the lead, for a seat that isn't running
@@ -105,7 +112,10 @@ param(
     # With -Unresponsive: the UTC times of the unanswered wakes (at least 2, the first and last 30+ min apart).
     [string[]] $WakeTimes = @(),
     # With -Unresponsive: the seat's last Synapse board change as the lead read it, in UTC, or 'none'.
-    [string] $LastBoardChange = ''
+    [string] $LastBoardChange = '',
+    # Refresh the trusted copy of scripts/fleet and the dev-mail source tree from origin/main, then exit (#2787).
+    # Starts, closes and writes nothing else: a running seat keeps running and reads the new copy at its next call.
+    [switch] $RefreshTrusted
 )
 
 $ErrorActionPreference = 'Stop'
@@ -819,6 +829,39 @@ function Update-TrustedFleet([string] $Repo, [string] $TrustedRoot, [string] $Re
     return $sha
 }
 
+# -RefreshTrusted (#2787): the trusted copy and the dev-mail source tree brought to $Ref, with no seat started or closed. Returns
+# the exit code: 0 when both are at the commit, 1 when the ref isn't origin/main, the fetch failed or a swap failed.
+# A swap that fails leaves the old folder whole (Update-TrustedFleet and Update-TrustedSource rename it aside only
+# when the new one is complete, and put it back if the second rename fails), so a seat that is running a script from
+# it meanwhile never meets a half-made copy. If the old folder can't be moved because a file in it is open, that is
+# reported and the old copy stays. The source tree's target\ folder is never touched, so a seat holding the heavy-job
+# mutex (a dev-mail build running in it) doesn't block this and isn't disturbed.
+function Invoke-RefreshTrusted([string] $Repo, [string] $TrustedRoot, [string] $Ref = 'origin/main', [bool] $Fetch = $true) {
+    if ($Ref -cne 'origin/main') { Write-Host "start-fleet: -RefreshTrusted copies origin/main only, not '$Ref'." -ForegroundColor Red; return 1 }
+    if ($Fetch) {
+        & git -C $Repo fetch --quiet origin
+        if ($LASTEXITCODE -ne 0) { Write-Host 'start-fleet: git fetch origin failed, so the trusted copy is left as it is.' -ForegroundColor Red; return 1 }
+    }
+    $code = 0
+    try {
+        $sha = Update-TrustedFleet $Repo $TrustedRoot $Ref
+        Write-Host "start-fleet: trusted copy at $sha"
+    } catch {
+        $m = "$($_.Exception.Message)"
+        $inUse = if ($m -match 'being used|in use|denied|cannot access') { ' (a file in it is open: a seat is running a script from it); the old copy is kept whole, try again in a minute' } else { '; the old copy is kept' }
+        Write-Host "start-fleet: can't refresh the trusted copy ($m)$inUse." -ForegroundColor Red
+        $code = 1
+    }
+    try {
+        $srcSha = Update-TrustedSource $Repo (Get-TrustedSourceRoot $TrustedRoot) $Ref
+        Write-Host "start-fleet: trusted source tree at $srcSha"
+    } catch {
+        Write-Host "start-fleet: can't refresh the trusted source tree for dev-mail ($($_.Exception.Message)); the old tree is kept." -ForegroundColor Red
+        $code = 1
+    }
+    return $code
+}
+
 # Every file under a folder as "relative path<TAB>SHA-256" lines, sorted: two trees with the same text are the same.
 function Get-TreeFingerprint([string] $Root) {
     $base = (Resolve-Path -LiteralPath $Root).Path.TrimEnd('\')
@@ -1280,6 +1323,13 @@ if (-not $root) { Stop-Fleet 'run this from inside the mailcrane repository.' }
 $root = $root -replace '/', '\'
 $common = (& git -C $root rev-parse --path-format=absolute --git-common-dir) -replace '/', '\'
 if ((Split-Path $common -Parent) -ne $root) { Stop-Fleet "run this from the main checkout ($((Split-Path $common -Parent))), not a worktree." }
+
+# -RefreshTrusted (#2787) runs alone, before anything is read, written or closed.
+if ($RefreshTrusted) {
+    $with = @(if ($Restart) { '-Restart' }; if ($PSBoundParameters.ContainsKey('Seats')) { '-Seats' }; if ($DryRun) { '-DryRun' }; if ($Unattended) { '-Unattended' }; if ($Confirm) { '-Confirm' })
+    if ($with.Count -gt 0) { Stop-Fleet "-RefreshTrusted runs alone (it starts and closes no seat); drop $($with -join ', ')." }
+    exit (Invoke-RefreshTrusted $root (Get-TrustedFleetRoot))
+}
 
 # 'powershell -File' passes '-Seats a,b' as one string; split it. Seat names
 # are the Synapse identity and window name, so use them lower-cased, once each:

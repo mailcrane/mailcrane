@@ -1654,6 +1654,102 @@ Check ($r.Code -eq 0 -and -not $r.Out) 'unattended review: a gh comment that men
 $r = Invoke-UnattendedGuard 'dev1' 'powershell -NoProfile -File scripts/fleet/prepush.ps1'
 Check ($r.Code -eq 0) 'a dev seat is never refused by the unattended rule'
 
+# --- #2787: start-fleet.ps1 -RefreshTrusted refreshes the copy and the source tree, and starts or closes nothing ------
+$rtBare = Join-Path $tmp 'rt-origin.git'
+$rtSeed = Join-Path $tmp 'rt-seed'
+$rtClone = Join-Path $tmp 'rt-clone'
+$rtDest = Join-Path $tmp 'rt-trusted'
+$gitT = @('-c', 'user.name=t', '-c', 'user.email=t@t', '-c', 'commit.gpgsign=false')
+& git init -q --bare $rtBare 2>$null
+& git -C $rtBare symbolic-ref HEAD refs/heads/main
+New-Item -ItemType Directory -Force -Path (Join-Path $rtSeed 'scripts\fleet'), (Join-Path $rtSeed 'docs'), (Join-Path $rtSeed 'core') | Out-Null
+foreach ($n in 'ready.ps1', 'emu.ps1', 'record-goldens.ps1', 'clear.ps1', 'heavy.ps1', 'lychee.toml', 'heavy-guard.ps1', 'close-guard.ps1', 'seat-permissions.json') { [IO.File]::WriteAllText((Join-Path $rtSeed "scripts\fleet\$n"), "# $n v1`n", $utf8) }
+[IO.File]::WriteAllText((Join-Path $rtSeed 'docs\dev-mail.md'), "dev-mail v1`n", $utf8)
+[IO.File]::WriteAllText((Join-Path $rtSeed 'core\Cargo.toml'), "[workspace]`n", $utf8)
+& git -C $rtSeed init -q 2>$null
+& git -C $rtSeed checkout -q -b main 2>$null
+& git -C $rtSeed add -A
+& git -C $rtSeed @gitT commit -q -m one --no-verify
+& git -C $rtSeed remote add origin $rtBare
+& git -C $rtSeed push -q origin main 2>$null
+& git clone -q -b main $rtBare $rtClone 2>$null
+$rtScript = Join-Path $PSScriptRoot 'start-fleet.ps1'
+function Invoke-Refresh([string[]] $More = @()) {
+    $keep = $env:MAILCRANE_TRUSTED_DIR
+    $eapKept = $ErrorActionPreference; $ErrorActionPreference = 'Continue'
+    $env:MAILCRANE_TRUSTED_DIR = $rtDest
+    Push-Location $rtClone
+    try {
+        $out = & powershell -NoProfile -ExecutionPolicy Bypass -File $rtScript -RefreshTrusted @More 2>&1 | ForEach-Object { "$_" }
+        return [pscustomobject]@{ Code = $LASTEXITCODE; Out = ($out -join "`n") }
+    } finally { Pop-Location; $env:MAILCRANE_TRUSTED_DIR = $keep; $ErrorActionPreference = $eapKept }
+}
+$sha1 = "$(& git -C $rtClone rev-parse HEAD)".Trim()
+$r = Invoke-Refresh
+Check ($r.Code -eq 0 -and $r.Out -match "start-fleet: trusted copy at $sha1") "-RefreshTrusted builds the copy at origin/main and prints its commit (got $($r.Code): $($r.Out))"
+Check ((Get-Content -Raw (Join-Path $rtDest 'scripts\fleet\ready.ps1')).Trim() -eq '# ready.ps1 v1') 'the copy holds main''s ready.ps1'
+Check (Test-Path -LiteralPath (Join-Path $rtDest '..\rt-trusted-src\tree\core\Cargo.toml')) 'the dev-mail source tree is refreshed in the same run'
+Check ((Get-Content -Raw (Join-Path $tmp 'rt-trusted-src\tree\.trusted-src')).Trim() -eq $sha1) 'the source tree is stamped with the commit, so emu.ps1''s check passes without a restart'
+Check (-not (Test-Path (Join-Path $rtClone '.worktrees')) -and -not (Test-Path (Join-Path $rtClone '.git\hooks\pre-push'))) '-RefreshTrusted creates no worktree and installs no hook'
+# A merge to origin/main with a new file, a changed file and a deleted one.
+[IO.File]::WriteAllText((Join-Path $rtSeed 'scripts\fleet\new-script.ps1'), "# new`n", $utf8)
+[IO.File]::WriteAllText((Join-Path $rtSeed 'scripts\fleet\ready.ps1'), "# ready.ps1 v2`n", $utf8)
+& git -C $rtSeed add -A
+& git -C $rtSeed @gitT commit -q -m two --no-verify
+& git -C $rtSeed push -q origin main 2>$null
+$sha2 = "$(& git -C $rtSeed rev-parse HEAD)".Trim()
+# A mid-run target folder, as a running dev-mail build (a seat holding the heavy-job mutex) keeps it.
+$rtTarget = Join-Path $tmp 'rt-trusted-src\target'
+New-Item -ItemType Directory -Force -Path $rtTarget | Out-Null
+[IO.File]::WriteAllText((Join-Path $rtTarget 'warm.bin'), 'warm', $utf8)
+$r = Invoke-Refresh
+Check ($r.Code -eq 0 -and $r.Out -match "trusted copy at $sha2") "a second run after a merge refreshes to the new commit (got $($r.Out))"
+# The oracle: git archive of origin/main extracted by the test itself, compared byte for byte.
+$oracle = Join-Path $tmp 'rt-oracle'
+New-Item -ItemType Directory -Force -Path $oracle | Out-Null
+$oz = Join-Path $tmp 'rt-oracle.zip'
+& git -C $rtClone archive --format=zip -o $oz origin/main scripts/fleet docs/dev-mail.md
+Expand-Archive -LiteralPath $oz -DestinationPath $oracle -Force
+$same = $true
+foreach ($f in Get-ChildItem -LiteralPath $oracle -Recurse -File) {
+    $rel = $f.FullName.Substring($oracle.Length + 1)
+    $mine = Join-Path $rtDest $rel
+    if (-not (Test-Path -LiteralPath $mine) -or ((Get-FileHash $mine).Hash -ne (Get-FileHash $f.FullName).Hash)) { $same = $false; Write-Host "  differs: $rel" }
+}
+Check $same 'every file git archive of origin/main holds is in the copy with the same bytes'
+Check (Test-Path -LiteralPath (Join-Path $rtDest 'scripts\fleet\new-script.ps1')) 'a file new at origin/main appears in the copy'
+Check ((Get-Content -Raw (Join-Path $rtTarget 'warm.bin')) -eq 'warm') 'the source tree''s target folder is left alone'
+$stamp = (Get-Item (Join-Path $rtDest 'scripts\fleet\.trusted-copy')).LastWriteTimeUtc
+$fp = Get-TreeFingerprint $rtDest
+$r = Invoke-Refresh
+Check ($r.Code -eq 0 -and $r.Out -match "trusted copy at $sha2" -and (Get-TreeFingerprint $rtDest) -ceq $fp -and (Get-Item (Join-Path $rtDest 'scripts\fleet\.trusted-copy')).LastWriteTimeUtc -eq $stamp) 'a third run at the same commit is a no-op'
+Check (@(Get-ChildItem -LiteralPath $tmp | Where-Object { $_.Name -match '^rt-trusted(-src)?\.(new|old)' }).Count -eq 0) 'no staging or old folder is left behind'
+# Refusals: exit 1, with a reason, and nothing changes.
+foreach ($combo in @(@('-DryRun'), @('-Restart', 'dev1'), @('-Seats', 'lead'), @('-Restart', 'dev1', '-Confirm'))) {
+    $r = Invoke-Refresh $combo
+    Check ($r.Code -eq 1 -and $r.Out -match '-RefreshTrusted runs alone') "-RefreshTrusted $($combo -join ' ') is refused with exit 1 (got $($r.Code): $($r.Out))"
+}
+Check ((Get-TreeFingerprint $rtDest) -ceq $fp) 'the refused combinations changed nothing'
+Check ((Invoke-RefreshTrusted $rtClone $rtDest 'origin/some-branch' $false 6>$null) -eq 1) 'a ref that is not origin/main is refused'
+Check ((Get-TreeFingerprint $rtDest) -ceq $fp) 'the refused ref changed nothing'
+# origin can't be fetched: reported, old copy kept.
+& git -C $rtClone remote set-url origin (Join-Path $tmp 'rt-nowhere.git')
+$r = Invoke-Refresh
+Check ($r.Code -eq 1 -and $r.Out -match 'fetch origin failed' -and (Get-TreeFingerprint $rtDest) -ceq $fp) 'an origin that can''t be fetched is reported and the old copy stays'
+& git -C $rtClone remote set-url origin $rtBare
+# A seat mid-call: a file in the old copy is open, so the folder can't be renamed. The old copy stays whole.
+[IO.File]::WriteAllText((Join-Path $rtSeed 'scripts\fleet\ready.ps1'), "# ready.ps1 v3`n", $utf8)
+& git -C $rtSeed add -A
+& git -C $rtSeed @gitT commit -q -m three --no-verify
+& git -C $rtSeed push -q origin main 2>$null
+$held = [IO.File]::Open((Join-Path $rtDest 'scripts\fleet\heavy.ps1'), 'Open', 'Read', 'Read')
+try { $r = Invoke-Refresh } finally { $held.Dispose() }
+Check ($r.Code -eq 1 -and $r.Out -match 'old copy is kept') "an open file in the old copy: reported, exit 1 (got $($r.Code): $($r.Out))"
+Check ((Get-TreeFingerprint $rtDest) -ceq $fp -and (Test-Path -LiteralPath (Join-Path $rtDest 'scripts\fleet\heavy.ps1'))) 'with a file open the old copy is whole, no moment without it'
+Check (@(Get-ChildItem -LiteralPath $tmp | Where-Object { $_.Name -match '^rt-trusted\.(new|old)' }).Count -eq 0) 'the failed swap left no staging folder'
+$r = Invoke-Refresh
+Check ($r.Code -eq 0 -and (Get-Content -Raw (Join-Path $rtDest 'scripts\fleet\ready.ps1')).Trim() -eq '# ready.ps1 v3') 'once the file is closed the next run swaps in the new copy'
+
 Remove-Item -Recurse -Force $tmp -ErrorAction SilentlyContinue
 if ($failed -gt 0) { Write-Host "$failed check(s) failed"; exit 1 }
 Write-Host 'all checks passed'
