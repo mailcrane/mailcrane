@@ -571,7 +571,7 @@ pub async fn upload_drafts(
         .map(|f| f.details.remote_name)
         .ok_or(SyncError::UnknownFolder)?;
     if !leftovers.is_empty() {
-        match remove_leftovers(store, session, account, &leftovers, folder, &raw_name).await {
+        match remove_leftovers(store, session, account, &leftovers, folder, &raw_name, now).await {
             Ok(()) => {}
             Err(ChangeError::Imap(ImapError::Store(e))) => return Err(SyncError::Store(e)),
             // Kept for the next upload. The drafts still go: a leftover the
@@ -639,6 +639,7 @@ async fn remove_leftovers(
     leftovers: &[DraftUploadLeftover],
     folder: FolderId,
     raw_name: &str,
+    now: i64,
 ) -> Result<(), ChangeError> {
     let store_error = |e| ChangeError::Imap(ImapError::Store(e));
     let info = session.select(raw_name).await?;
@@ -719,7 +720,7 @@ async fn remove_leftovers(
                 Ok(Removal::Unread) if live.is_some() => continue,
                 Ok(Removal::Unread) => {
                     let passes = store
-                        .note_draft_upload_leftover_unread(leftover.id)
+                        .note_draft_upload_leftover_unread(leftover.id, now, UNREAD_PASS_SPACING)
                         .map_err(store_error)?;
                     if passes < UNREAD_PASSES_MAX {
                         continue;
@@ -811,6 +812,11 @@ enum Removal {
 /// Upload passes a leftover's copies may come back unread before
 /// it is forgotten and its copies left on the server (#2478).
 const UNREAD_PASSES_MAX: u32 = 5;
+
+/// Seconds that must pass before another unread pass of one leftover counts
+/// (#2517): passes run on every sync and action replay, so without it a
+/// server refusing FETCH for a few minutes would use all of them.
+const UNREAD_PASS_SPACING: i64 = 3600;
 
 /// The headers of a draft copy that [`upload_hash`] reads, in the order it
 /// reads them (#2227): those [`message_bytes`] writes whose value is what
