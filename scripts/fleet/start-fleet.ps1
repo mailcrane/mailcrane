@@ -947,11 +947,14 @@ function Invoke-FreshStartRetry([string] $Seat, [datetime] $LaunchedAt, [string]
     $result.ResumeId = ''
     # The baseline is read after the close, so the closed claude's pid can't pass for the new one; read twice, as the first launch does.
     $before = $null
-    foreach ($try in 1, 2) { try { $before = @(& $Baseline); break } catch { $before = $null } }
+    foreach ($try in 1, 2) { try { $before = @(& $Baseline); break } catch { $before = $null; Start-Sleep -Seconds 1 } }
     $result.LaunchedAt = & $Now
     & $Start $Seat
     & $Say "RESTART: $Seat resumed session never took its first prompt; started a fresh session" 'Yellow'
-    if ($null -eq $before) { $result.Status = 'no-baseline'; return [pscustomobject]$result }
+    if ($null -eq $before) {
+        & $Say "  mailbot.${Seat}: the process list couldn't be read, so the fresh session was started but is not being watched." 'Red'
+        $result.Status = 'no-baseline'; return [pscustomobject]$result
+    }
     & $Say "  watching the fresh session for $SeatWait s, then its first prompt for up to $ExtraWait s..." ''
     $w = & $Watch $before
     $result.Status = "$($w[$Seat])"
@@ -1575,7 +1578,7 @@ if ($Restart -and $baselineRead) {
                     { [datetime]::UtcNow } { param($text, $color) if ($color) { Write-Host $text -ForegroundColor $color } else { Write-Host $text } }
                 $resumeId = $retry.ResumeId
                 $launchedAt = $retry.LaunchedAt
-                if ($retry.Status -notin 'refused', 'not-closed') { $watch[$Restart] = $retry.Status; if ($retry.BusWhy) { $watch['_busWhy'] = $retry.BusWhy } }
+                if ($retry.Status -notin 'refused', 'not-closed') { $watch[$Restart] = $retry.Status; if ($retry.Status -ne 'no-baseline') { $watch['_busWhy'] = $retry.BusWhy } }
             } catch { Stop-Fleet "the fresh session of mailbot.${Restart}: $($_.Exception.Message)" }
         }
     }
