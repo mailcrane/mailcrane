@@ -17,6 +17,10 @@ Open **Settings** from the menu. At the top is a search box: type a word such as
 
 [Settings](@/docs/settings.md) explains each one, and what's on an account's own page: its signature, rules, server settings, password and colour.
 
+<figure class="guide-shot"><img src="../../../screens/qa/settings-top-light.webp" alt="The top level of Settings: two accounts and Add account, then General, Notifications, Appearance, Privacy and security, Advanced and About Mailcrane." width="540" height="1200" loading="lazy" decoding="async"></figure>
+
+<figure class="guide-shot"><img src="../../../screens/qa/general-settings-light.webp" alt="The General settings screen with groups for Conversations, Reading, Writing and Swipe actions." width="540" height="1200" loading="lazy" decoding="async"></figure>
+
 ## Add, change or remove an account
 
 Add one under **Settings** → **Add account**. To change a password, tap the account and then **Update password**. To remove an account, tap it and then **Remove account**: its mail, drafts and password are deleted from your phone, and nothing is deleted on your mail server.
@@ -30,3 +34,5 @@ Add one under **Settings** → **Add account**. To change a password, tap the ac
 Issues on GitHub are public. **Never paste a password, a real email address or the text of a real message** into a bug report or a screenshot. Write `someone@example.com` instead, or describe the message in words.
 
 For a security problem, don't open a public issue. Follow the private reporting steps in [SECURITY.md](https://github.com/mailcrane/mailcrane/blob/main/SECURITY.md).
+
+<figure class="guide-shot"><img src="../../../screens/qa/about-light.webp" alt="The About Mailcrane screen with the version, the website, a Privacy policy row, the source code on GitHub and the licence." width="540" height="1200" loading="lazy" decoding="async"></figure>

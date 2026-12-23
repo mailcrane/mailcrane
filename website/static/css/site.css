@@ -1846,3 +1846,16 @@ a.store-button:hover {
   grid-column: 1 / -1;
   max-width: 560px;
 }
+
+.prose .guide-shot {
+  margin: 1.25rem 0;
+}
+
+.prose .guide-shot img {
+  display: block;
+  width: 100%;
+  max-width: 270px;
+  height: auto;
+  border: 1px solid var(--line, rgba(128, 128, 128, 0.35));
+  border-radius: 16px;
+}

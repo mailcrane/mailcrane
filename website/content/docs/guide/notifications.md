@@ -20,6 +20,10 @@ By default, Mailcrane checks for mail about every 15 minutes. You have two ways 
 
 If mail still arrives late, Android may be saving battery for Mailcrane: see [Troubleshooting](@/docs/troubleshooting.md).
 
+<figure class="guide-shot"><img src="../../../screens/qa/notification-settings-light.webp" alt="The Notifications settings: switches for New mail notifications and Always-on sync, a battery warning, and Sound and vibration for each account." width="540" height="1200" loading="lazy" decoding="async"></figure>
+
+<figure class="guide-shot"><img src="../../../screens/qa/push-settings-light.webp" alt="The Push wake-ups screen with a Push wake-ups (UnifiedPush) switch that needs a UnifiedPush distributor app." width="540" height="1200" loading="lazy" decoding="async"></figure>
+
 ## Hide message content
 
 Turn on **Settings** → **Privacy and security** → **Hide message content outside the app** to keep senders and subjects off your lock screen and home screen. Home-screen widgets then show only how many messages are unread. Each notification then says "New message" and your account's address, without the sender or the subject. On Android 11 and older, it also has no **Archive** or **Mark read** buttons. On Android 12 and later the buttons stay, and Android asks you to unlock the phone before they work.
