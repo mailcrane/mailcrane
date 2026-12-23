@@ -184,7 +184,7 @@ jobs:
         with:
           cache-key: android-lint
 
-      - run: cargo xtask ci --strict --only android-lint
+      - run: bash scripts/ci/gradle-retry.sh 60 -- cargo xtask ci --strict --only android-lint
         env:
           ANDROID_NDK_HOME: ${{ env.ANDROID_HOME }}/ndk/${{ env.NDK_VERSION }}
 
