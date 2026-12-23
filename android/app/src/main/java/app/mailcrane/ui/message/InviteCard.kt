@@ -31,6 +31,7 @@ import app.mailcrane.core.EventTime
 import app.mailcrane.core.InviteAnswer
 import app.mailcrane.core.InviteCard
 import app.mailcrane.core.InviteMethod
+import app.mailcrane.core.OrganiserSender
 import app.mailcrane.ui.text.isolate
 import app.mailcrane.ui.text.ltrIsolate
 import app.mailcrane.ui.theme.outlinedButtonBorder
@@ -49,6 +50,7 @@ const val INVITE_CANCELLED = "invite-cancelled"
 const val INVITE_ANSWER = "invite-answer"
 const val INVITE_ADD_TO_CALENDAR = "invite-add-to-calendar"
 const val INVITE_ORGANISER_MISMATCH = "invite-organiser-mismatch"
+const val INVITE_SENT_BY = "invite-sent-by"
 
 /**
  * Answering from the full reader (#263): [waiting] holds the buttons while an answer is being queued and the card
@@ -354,14 +356,30 @@ internal fun InviteCardView(
                 Text(stringResource(R.string.invite_organizer, who), style = MaterialTheme.typography.bodyMedium)
             }
             // Anyone can write the organiser; the From is what the sender checks show (#2667). The buttons stay.
-            card.organiserMismatch?.let { from ->
-                val sender = if (from.isBlank()) stringResource(R.string.invite_unknown_sender) else ltrIsolate(from)
-                Text(
-                    stringResource(R.string.invite_organiser_mismatch, sender),
-                    color = MaterialTheme.colorScheme.error,
-                    style = MaterialTheme.typography.bodyMedium,
-                    modifier = Modifier.testTag(INVITE_ORGANISER_MISMATCH),
-                )
+            when (val sender = card.organiserSender) {
+                is OrganiserSender.OtherOrganisation -> {
+                    val from =
+                        if (sender.from.isBlank()) {
+                            stringResource(R.string.invite_unknown_sender)
+                        } else {
+                            ltrIsolate(sender.from)
+                        }
+                    Text(
+                        stringResource(R.string.invite_organiser_mismatch, from),
+                        color = MaterialTheme.colorScheme.error,
+                        style = MaterialTheme.typography.bodyMedium,
+                        modifier = Modifier.testTag(INVITE_ORGANISER_MISMATCH),
+                    )
+                }
+                // Another address of the organiser's organisation, such as one free-mail provider (#2670): named, neutrally.
+                is OrganiserSender.SameOrganisation ->
+                    Text(
+                        stringResource(R.string.invite_sent_by, ltrIsolate(sender.from)),
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        style = MaterialTheme.typography.bodyMedium,
+                        modifier = Modifier.testTag(INVITE_SENT_BY),
+                    )
+                null -> Unit
             }
             InviteAnswerPart(card, waiting, title, onAnswer)
             if (!card.cancelled && card.method in CALENDAR_METHODS && addToCalendarIntent(card, here) != null) {

@@ -156,16 +156,28 @@ pub struct InviteCard {
     pub my_answer: Option<InviteAnswer>,
     /// `my_answer` has been sent (rather than waiting in the outbox).
     pub answer_sent: bool,
-    /// The message's From isn't the organiser's organisation (#2667): the
-    /// card says "Sent by <this>, not by the organiser" under the organiser,
-    /// and keeps its buttons (the answer still goes to the organiser, RFC
-    /// 6047 §2.3). This is the From address, or "" when the message has
-    /// none to compare ("an unknown sender"). Also set when the invite has
-    /// no organiser address (none, or not a `mailto:`). `None` when both
-    /// belong to one organisation, and on an answer (REPLY or COUNTER),
-    /// which an attendee sends.
+    /// Who sent the invite, when it isn't the organiser's own address
+    /// (#2667, #2670): the card names them under the organiser and keeps
+    /// its buttons (the answer still goes to the organiser, RFC 6047 §2.3).
+    /// `None` when the From is the organiser's address, and on an answer
+    /// (REPLY or COUNTER), which an attendee sends.
     #[uniffi(default = None)]
-    pub organiser_mismatch: Option<String>,
+    pub organiser_sender: Option<OrganiserSender>,
+}
+
+/// The sender of an invite that isn't its organiser's own address
+/// ([`InviteCard::organiser_sender`]).
+#[derive(Debug, Clone, PartialEq, Eq, uniffi::Enum)]
+pub enum OrganiserSender {
+    /// Another address of the organiser's organisation (#2670), such as a
+    /// second account at one free-mail provider or a colleague sending for
+    /// the organiser: a neutral "Sent by <from>". `from` is the From address.
+    SameOrganisation { from: String },
+    /// Another organisation than the organiser's (#2667): "Sent by <from>,
+    /// not by the organiser". Also when the invite has no organiser address
+    /// (none, or not a `mailto:`). `from` is the From address, or "" when
+    /// the message has none to compare ("an unknown sender").
+    OtherOrganisation { from: String },
 }
 
 impl From<core::InviteState> for InviteCard {
@@ -204,7 +216,7 @@ impl From<core::InviteState> for InviteCard {
             answer_sent: s
                 .my_answer
                 .is_some_and(|r| r.state == InviteReplyState::Sent),
-            organiser_mismatch: None,
+            organiser_sender: None,
         }
     }
 }
@@ -274,21 +286,24 @@ pub(crate) fn card_for(
     invite: mime::Invite,
     from: Option<&str>,
 ) -> Result<Option<InviteCard>, mailcrane_store::StoreError> {
-    let mismatch = organiser_mismatch(&invite, from);
+    let sender = organiser_sender(&invite, from);
     Ok(
         core::invite_state_for(store, account, invite)?.map(|s| InviteCard {
-            organiser_mismatch: mismatch,
+            organiser_sender: sender,
             ..s.into()
         }),
     )
 }
 
-/// [`InviteCard::organiser_mismatch`]: anyone writes both the ORGANIZER and
+/// [`InviteCard::organiser_sender`]: anyone writes both the ORGANIZER and
 /// the From, but only the From is what the phishing checks show, so a card
-/// whose organiser is another organisation names the From too (#2667). The
-/// organisation rule is the From name check's
-/// ([`mailcrane_core::phishing::address_organisation`]).
-fn organiser_mismatch(invite: &mime::Invite, from: Option<&str>) -> Option<String> {
+/// whose organiser isn't the From's address names the From too: as a
+/// warning for another organisation (#2667), neutrally for the same one
+/// (#2670), where a shared provider puts every account in one organisation.
+/// The organisation rule is the From name check's
+/// ([`mailcrane_core::phishing::address_organisation`]); addresses compare
+/// by [`same_address`].
+fn organiser_sender(invite: &mime::Invite, from: Option<&str>) -> Option<OrganiserSender> {
     use mailcrane_core::phishing::address_organisation;
     // RFC 5546 §1.4: an attendee sends a REPLY or a COUNTER, so its From is
     // never the organiser's.
@@ -297,14 +312,34 @@ fn organiser_mismatch(invite: &mime::Invite, from: Option<&str>) -> Option<Strin
     }
     let Some((from, from_org)) = from.and_then(|f| address_organisation(f).map(|org| (f, org)))
     else {
-        return Some(String::new());
+        return Some(OrganiserSender::OtherOrganisation {
+            from: String::new(),
+        });
     };
-    let organiser_org = invite
-        .organizer
-        .as_ref()
-        .and_then(|o| address_organisation(&o.address));
-    (organiser_org.as_deref() != Some(from_org.as_str()))
-        .then(|| crate::messages::address_line(from))
+    let organiser = invite.organizer.as_ref().map(|o| o.address.as_str());
+    let shown = crate::messages::address_line(from);
+    if organiser.and_then(address_organisation).as_deref() != Some(from_org.as_str()) {
+        return Some(OrganiserSender::OtherOrganisation { from: shown });
+    }
+    (!organiser.is_some_and(|o| same_address(o, from)))
+        .then_some(OrganiserSender::SameOrganisation { from: shown })
+}
+
+/// One address (#2670, criterion 4): the domain in any case and in its
+/// Unicode or punycode form, the local part exactly as written (RFC 5321
+/// §2.4: only its server may fold it). Dots and `+tags` are not folded, as
+/// no provider's aliasing is guessed. False for anything without an `@`.
+fn same_address(a: &str, b: &str) -> bool {
+    fn parts(s: &str) -> Option<(&str, String)> {
+        let (local, domain) = s.trim().rsplit_once('@')?;
+        let domain = domain.trim_end_matches('.');
+        let domain = match url::Host::parse(domain) {
+            Ok(url::Host::Domain(ascii)) => ascii,
+            _ => domain.to_lowercase(),
+        };
+        Some((local, domain))
+    }
+    matches!((parts(a), parts(b)), (Some(x), Some(y)) if x == y)
 }
 
 /// Answers the invite in message `message_id`: queues the iMIP reply to
