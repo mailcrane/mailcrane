@@ -25,7 +25,7 @@ SUMMARY="${GITHUB_STEP_SUMMARY:-/dev/null}"
 # script's own fixed sentences, never data. Best effort: a summary that can't be written stays unwritten.
 warn() {
   echo "::warning::$1"
-  printf '### %s: the failure tail could not be fetched\n\n%s\n' "$(printf '%s' "$WORKFLOW" | tr '`\r\n' '   ' | cut -c1-100)" "$1" >> "$SUMMARY" 2>/dev/null
+  printf '### %s: the failure tail could not be fetched\n\n%s\n' "$(printf '%s' "$WORKFLOW" | tr '`\r\n' '   ' | cut -c1-100)" "$1" 2>/dev/null >> "$SUMMARY"
   exit 0
 }
 
@@ -72,10 +72,12 @@ else
   echo "::warning::The failed job's log tail is too long for the run summary."
 fi
 # A write that fails is tried twice more: on Windows a virus scanner or indexer can hold the file for a moment.
+# One append of a finished file, so a retry never leaves a half block before a whole one.
+printf '%s\n' "$out" > "$work/summary.md"
 written=
-for _ in 1 2 3; do
-  if printf '%s\n' "$out" >> "$SUMMARY" 2>/dev/null; then written=1; break; fi
-  sleep 1
+for n in 1 2 3; do
+  if cat "$work/summary.md" 2>/dev/null >> "$SUMMARY"; then written=1; break; fi
+  [ "$n" -lt 3 ] && sleep 1
 done
 [ -n "$written" ] || warn "Couldn't write the run summary."
 exit 0
