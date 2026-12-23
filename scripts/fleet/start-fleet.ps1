@@ -1655,6 +1655,8 @@ function Initialize-Worktree([string] $Seat) {
     if ($Seat -in 'review', 'qa' -and $script:checkFile) {
         $r = Invoke-BranchSettingsCheck $wt 'origin/main'
         foreach ($n in $r.Notes) { Write-Host "  mailbot.${Seat}: $n" }
+        # The branch's hooks and agent files load at session start and no PreToolUse hook can unload them: no window then.
+        if ($r.Failed -or $r.Unreadable) { Stop-Fleet "mailbot.${Seat}'s worktree still holds the last PR's .claude files ($($r.Notes -join '; ')); no window was opened. Fix that (a locked or read-only file, a missing origin/main) and start again." }
     }
     return $wt
 }

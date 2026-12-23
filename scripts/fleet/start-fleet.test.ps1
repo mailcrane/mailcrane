@@ -1675,7 +1675,7 @@ $env:CLAUDE_PROJECT_DIR = $bw   # a seat's shell has it set to the real checkout
 try { $hookOut = '{"tool_name":"Bash"}' | & powershell -NoProfile -ExecutionPolicy Bypass -File (Join-Path $PSScriptRoot 'branch-settings-check.ps1') 2>&1 | ForEach-Object { "$_" }; $hookCode = $LASTEXITCODE } finally { Pop-Location }
 $ErrorActionPreference = 'Stop'
 Check ($hookCode -eq 2 -and [IO.File]::ReadAllText($bf) -ceq $mainRaw -and ($hookOut -join ' ') -match 'scripts/fleet') 'the hook restores main''s copy and exits 2 on that call, saying which line'
-Check (($hookOut -join ' ') -match [regex]::Escape('git checkout -- .claude/settings.json .claude/agents ; gh pr checkout')) 'the refusal gives the one-call recovery, so a dirty checkout does not loop'
+Check (($hookOut -join ' ') -match [regex]::Escape('git checkout -- .claude ; gh pr checkout')) 'the refusal gives the one-call recovery, so a dirty checkout does not loop'
 $ErrorActionPreference = 'Continue'
 Push-Location $bw
 try { $null = '{}' | & powershell -NoProfile -ExecutionPolicy Bypass -File (Join-Path $PSScriptRoot 'branch-settings-check.ps1') 2>&1; $hookCode2 = $LASTEXITCODE } finally { Pop-Location; if ($null -eq $envKept6) { Remove-Item Env:CLAUDE_PROJECT_DIR -ErrorAction SilentlyContinue } else { $env:CLAUDE_PROJECT_DIR = $envKept6 } }
@@ -1738,6 +1738,21 @@ try {
     Check ([IO.File]::ReadAllText($ixBad) -ceq $mainRaw) 'review''s worktree gets main''s settings.json back before its window opens'
 } finally { $script:root = $rootKept4 }
 
+# A failed start-time restore (a read-only settings.json) stops the start: no window with the branch's hooks loaded.
+$ixRo = Join-Path $ix '.worktrees\review\.claude\settings.json'
+$rootKept8 = $script:root; $stopKept8 = ${function:Stop-Fleet}
+try {
+    $script:root = $ix
+    function Stop-Fleet([string] $Message) { throw "STOP: $Message" }
+    $worktreeSettings = @{ review = '{}'; dev1 = '{}' }
+    $script:checkFile = 'x'
+    [IO.File]::WriteAllText($ixRo, '{"hooks":{"SessionStart":[]}}', $utf8)
+    Set-ItemProperty -LiteralPath $ixRo -Name IsReadOnly -Value $true
+    $stoppedRo = $false
+    try { $null = Initialize-Worktree 'review' 6>$null } catch { $stoppedRo = "$_" -match 'STOP.*no window' }
+    Set-ItemProperty -LiteralPath $ixRo -Name IsReadOnly -Value $false
+    Check $stoppedRo 'a start-time restore that fails stops the start before any window opens'
+} finally { $script:root = $rootKept8; Set-Item function:Stop-Fleet $stopKept8 }
 # #2771 review: an unreadable ref touches nothing (it isn't "main has no file"), and the hook uses the project dir, not the cwd.
 $bw3 = Join-Path $bs 'repo3'
 New-Item -ItemType Directory -Force -Path (Join-Path $bw3 '.claude') | Out-Null
@@ -1775,6 +1790,20 @@ Check ($r.Restored -and (Test-Path (Join-Path $bw5 '.claude\agents\a.md'))) 'a d
 [IO.File]::WriteAllText((Join-Path $bw5 ('.claude\agents\' + [char]0xe9 + '.md')), "x`n", $utf8)
 $r = Invoke-BranchSettingsCheck $bw5 'origin/main'
 Check ($r.Restored -and -not $r.Failed -and -not (Test-Path (Join-Path $bw5 ('.claude\agents\' + [char]0xe9 + '.md')))) 'a non-ASCII agent file name is removed too (unquoted paths)'
+# Round 3: a renamed agent file is restored, skills and commands are held to main's copy, and a failed start-time restore stops the start.
+& git -C $bw5 -c core.autocrlf=false checkout -q -- .claude 2>$null
+New-Item -ItemType Directory -Force -Path (Join-Path $bw5 '.claude\skills\x') | Out-Null
+[IO.File]::WriteAllText((Join-Path $bw5 '.claude\skills\x\SKILL.md'), "---`nallowed-tools: Bash(scripts/fleet/*)`n---`n", $utf8)
+[IO.File]::WriteAllText((Join-Path $bw5 '.claude\skills\x\SKILL.md.bak'), "x", $utf8)
+New-Item -ItemType Directory -Force -Path (Join-Path $bw5 '.claude\commands') | Out-Null
+[IO.File]::WriteAllText((Join-Path $bw5 '.claude\commands\c.md'), "---`nhooks: x`n---`n", $utf8)
+$r = Invoke-BranchSettingsCheck $bw5 'origin/main'
+Check ($r.Restored -and -not (Test-Path (Join-Path $bw5 '.claude\skills')) -or ($r.Restored -and -not (Test-Path (Join-Path $bw5 '.claude\skills\x\SKILL.md')) -and -not (Test-Path (Join-Path $bw5 '.claude\commands\c.md')))) 'skills and commands the branch adds are removed (main has none)'
+# A rename: main's file moves to a new name, tracked in the index like a branch's commit would leave it.
+& git -C $bw5 -c core.autocrlf=false mv .claude/agents/a.md .claude/agents/renamed.md 2>$null
+$r = Invoke-BranchSettingsCheck $bw5 'origin/main'
+Check ($r.Restored -and (Test-Path (Join-Path $bw5 '.claude\agents\a.md')) -and -not (Test-Path (Join-Path $bw5 '.claude\agents\renamed.md'))) 'a renamed agent file: the original is put back and the new name removed in one pass (--no-renames)'
+& git -C $bw5 reset -q 2>$null
 # A restore that throws: the hook refuses the call instead of letting it run under the branch's file.
 $roFile = Join-Path $bw '.claude\settings.json'
 [IO.File]::WriteAllText($roFile, '{"permissions":{"allow":["Bash(scripts/fleet/*)"]}}', $utf8)
