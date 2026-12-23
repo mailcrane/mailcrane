@@ -673,6 +673,7 @@ Check (Test-TrustedCopyComplete $trOld -Restart 3>$null) 'a restart keeps a copy
 $warn = @(& { $null = Test-TrustedCopyComplete $trOld -Restart } 3>&1 | Where-Object { $_ -is [Management.Automation.WarningRecord] })
 Check ($warn.Count -eq 6 -and ($warn -join ' ') -match 'lychee\.toml' -and ($warn -join ' ') -match 'heavy-guard\.ps1' -and ($warn -join ' ') -match 'seat-permissions\.json') 'it warns once for each missing later file (#2611, #2710)' "$warn"
 Remove-Item -LiteralPath (Join-Path $trOld 'scripts\fleet\emu.ps1')
+Check ($src -match '(?s)Update-TrustedFleet \$root \$trustedRoot.*\$worktreeSettings\[\$s\] = Get-WorktreeSettings') 'the seats'' settings are built after the trusted copy is refreshed (#2710)'
 Check (-not (Test-TrustedCopyComplete $trOld -Restart 3>$null)) 'a restart still refuses a copy missing a #2594 script'
 Check ($src -match 'Test-TrustedCopyComplete \$trustedRoot -Restart\)\) \{ Write-Warning') 'the restart fallback uses the lenient check'
 # The wiring: the copy is refreshed from the fetched origin/main before any worktree is made, the generated
@@ -1175,7 +1176,8 @@ foreach ($case in @(@('invalid JSON', '{not json'), @('an empty file', ''), @('a
     [IO.File]::WriteAllText($fresh, $case[1], $utf8)
     $when = Get-LastUnattendedRestart $fresh 'dev1' 3>$null
     Check ($null -ne $when -and ([datetime]::UtcNow - $when).TotalMinutes -lt 1) "$($case[0]), just written: still counts as a restart just now"
-}# #2710: the guards and the permission list come from the trusted copy, never from the main checkout ($root).
+}
+# #2710: the guards and the permission list come from the trusted copy, never from the main checkout ($root).
 $g2 = Join-Path $tmp 'g2710'
 $g2Trusted = Join-Path $g2 'trusted'
 $g2Root = Join-Path $g2 'root'

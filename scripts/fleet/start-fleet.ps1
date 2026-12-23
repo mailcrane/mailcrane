@@ -673,7 +673,7 @@ function Test-TrustedCopyComplete([string] $TrustedRoot, [switch] $Restart) {
     foreach ($n in @('ready.ps1', 'emu.ps1', 'record-goldens.ps1') + $later) {
         if (Test-Path -LiteralPath (Join-Path $TrustedRoot "scripts\fleet\$n") -PathType Leaf) { continue }
         if (-not ($Restart -and $n -in $later)) { return $false }
-        Write-Warning "start-fleet: the trusted copy has no $n (made before #2611); its no-prompt line names a missing file until the copy is refreshed"
+        Write-Warning "start-fleet: the trusted copy has no $n (an older copy: #2611, #2710); a no-prompt line or guard then names a missing file, or the seat reads the main checkout's copy, until the copy is refreshed"
     }
     return $true
 }
@@ -1011,7 +1011,35 @@ function Add-Guard($Settings, [string] $Script, [string] $Folder) {
     if ($hooks.PSObject.Properties['PreToolUse']) { $hooks.PreToolUse = $value }
     else { $hooks | Add-Member -NotePropertyName PreToolUse -NotePropertyValue $value }
 }
-# Every role's text, before any window opens, so a bad file stops the fleet with nothing started. A warning
+# --- Worktrees ---------------------------------------------------------------
+
+& git -C $root fetch origin --quiet
+if ($LASTEXITCODE -ne 0) { Stop-Fleet 'git fetch origin failed.' }
+
+# The trusted copy, refreshed from the origin/main just fetched, before any window opens and on a restart too
+# (#2594). A failure stops a start; a restart keeps the copy it has (a dead seat must come back) and says so.
+$trustedRoot = Get-TrustedFleetRoot
+try {
+    $trustedSha = Update-TrustedFleet $root $trustedRoot 'origin/main'
+    Write-Host "Trusted copy of scripts/fleet at $((Get-TrustedFleetScripts $trustedRoot)): origin/main $($trustedSha.Substring(0, 9))."
+} catch {
+    $copyMsg = "can't refresh the trusted copy of scripts/fleet ($($_.Exception.Message))"
+    if ($Restart -and (Test-Path -LiteralPath (Join-Path $trustedRoot 'scripts\fleet\.trusted-copy')) -and (Test-TrustedCopyComplete $trustedRoot -Restart)) { Write-Warning "$copyMsg; the seat restarts with the copy already there (commit $((Get-Content -Raw -LiteralPath (Join-Path $trustedRoot 'scripts\fleet\.trusted-copy')).Trim()))" }
+    else { Stop-Fleet "$copyMsg." }
+}
+$trustedRefusal = Get-TrustedSeatRefusal $Seats (Get-UsableTrustedScripts)
+if ($trustedRefusal) { Stop-Fleet $trustedRefusal }
+# The source tree dev-mail builds from (#2618), beside it. Only `emu.ps1 dev-mail start` needs it, and that refuses
+# a tree that is missing or doesn't match its commit, so a failure here is a warning, never a stop.
+$trustedSrc = Get-TrustedSourceRoot $trustedRoot
+try {
+    $srcSha = Update-TrustedSource $root $trustedSrc 'origin/main'
+    Write-Host "Trusted source tree for dev-mail at $trustedSrc\tree: origin/main $($srcSha.Substring(0, 9))."
+} catch {
+    Write-Warning "start-fleet: can't refresh the trusted source tree for dev-mail ($($_.Exception.Message)); dev-mail start uses the tree already there if it still matches its commit, and refuses otherwise"
+}
+
+# Every role's text, after the trusted copy is refreshed (#2710: the guards and the list are read from it) and before any window opens, so a bad file stops the fleet with nothing started. A warning
 # (a missing or unreadable permission list) is the same for every role, so it's shown once.
 $worktreeSettings = @{}
 $warned = $false
@@ -1193,34 +1221,6 @@ switch ($hookState) {
         [IO.File]::WriteAllText($hookPath, ($hookText -replace "`r`n", "`n") + "`n", (New-Object Text.UTF8Encoding $false))
         if ($hookState -eq 'install') { Write-Host "Installed the prepush check as the git pre-push hook." }
     }
-}
-
-# --- Worktrees ---------------------------------------------------------------
-
-& git -C $root fetch origin --quiet
-if ($LASTEXITCODE -ne 0) { Stop-Fleet 'git fetch origin failed.' }
-
-# The trusted copy, refreshed from the origin/main just fetched, before any window opens and on a restart too
-# (#2594). A failure stops a start; a restart keeps the copy it has (a dead seat must come back) and says so.
-$trustedRoot = Get-TrustedFleetRoot
-try {
-    $trustedSha = Update-TrustedFleet $root $trustedRoot 'origin/main'
-    Write-Host "Trusted copy of scripts/fleet at $((Get-TrustedFleetScripts $trustedRoot)): origin/main $($trustedSha.Substring(0, 9))."
-} catch {
-    $copyMsg = "can't refresh the trusted copy of scripts/fleet ($($_.Exception.Message))"
-    if ($Restart -and (Test-Path -LiteralPath (Join-Path $trustedRoot 'scripts\fleet\.trusted-copy')) -and (Test-TrustedCopyComplete $trustedRoot -Restart)) { Write-Warning "$copyMsg; the seat restarts with the copy already there (commit $((Get-Content -Raw -LiteralPath (Join-Path $trustedRoot 'scripts\fleet\.trusted-copy')).Trim()))" }
-    else { Stop-Fleet "$copyMsg." }
-}
-$trustedRefusal = Get-TrustedSeatRefusal $Seats (Get-UsableTrustedScripts)
-if ($trustedRefusal) { Stop-Fleet $trustedRefusal }
-# The source tree dev-mail builds from (#2618), beside it. Only `emu.ps1 dev-mail start` needs it, and that refuses
-# a tree that is missing or doesn't match its commit, so a failure here is a warning, never a stop.
-$trustedSrc = Get-TrustedSourceRoot $trustedRoot
-try {
-    $srcSha = Update-TrustedSource $root $trustedSrc 'origin/main'
-    Write-Host "Trusted source tree for dev-mail at $trustedSrc\tree: origin/main $($srcSha.Substring(0, 9))."
-} catch {
-    Write-Warning "start-fleet: can't refresh the trusted source tree for dev-mail ($($_.Exception.Message)); dev-mail start uses the tree already there if it still matches its commit, and refuses otherwise"
 }
 
 function Initialize-Worktree([string] $Seat) {
