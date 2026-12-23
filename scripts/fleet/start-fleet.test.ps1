@@ -1647,7 +1647,9 @@ $why774 = @(
     @('git push origin HEAD --force-with-lease=branch:sha', 'never rebase'),
     @('git push --force-with-lease', 'never rebase'),
     @('gh workflow run ci.yml --ref x', 'record-goldens'),
-    @("lychee --offline --config $t/lychee.toml --verbose docs", 'without extra flags')
+    @("lychee --offline --config $t/lychee.toml --verbose docs", 'without extra flags'),
+    @("lychee --verbose --offline --config $t/lychee.toml docs", 'without extra flags'),
+    @("git -C . push origin HEAD --force-with-lease", 'never rebase')
 )
 foreach ($seat in 'dev1', 'review', 'lead') {
     foreach ($c in $why774) {
@@ -1655,11 +1657,13 @@ foreach ($seat in 'dev1', 'review', 'lead') {
         Check ($r.Code -eq 2 -and $r.Err -match $c[1]) "unattended ${seat}: '$($c[0])' is refused with its reason"
     }
     $r = Invoke-UnattendedGuard $seat "lychee --offline --config $t/lychee.toml docs/some-file.md"
-    # Review and QA: the existing #2621 check refuses the trusted path as an argument (rule 72, see the PR).
-    Check ($r.Code -eq 0 -or ($seat -eq 'review' -and $r.Err -notmatch 'extra flags')) "unattended ${seat}: lychee without flags passes (a dash in a path is not a flag)"
+    # The guard's own lychee refusal must not fire for the allowed form (review and QA keep their #2621 rules).
+    Check ($r.Err -notmatch 'extra flags') "unattended ${seat}: lychee without flags is not refused as extra flags"
 }
 $r = Invoke-UnattendedGuard 'dev1' 'gh workflow run ci.yml' ''
 Check ($r.Code -eq 0) 'attended dev1: gh workflow run is left to the ask rule'
+$r = Invoke-UnattendedGuard 'dev1' 'git commit -m "explain push --force-with-lease"'
+Check ($r.Code -eq 0) 'unattended dev1: a commit message that mentions the flag passes'
 $r = Invoke-UnattendedGuard 'dev1' 'git push origin HEAD'
 Check ($r.Code -eq 0) 'unattended dev1: a plain push passes'
 

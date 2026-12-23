@@ -359,14 +359,21 @@ function Get-UnattendedFleetHint([string]$Text, [string]$Trusted, [bool]$WouldAs
 # The shared ask rules (#2774): on an unattended seat, of any kind, each becomes a deny in the settings, and this says why
 # and what to do instead. Returns the refusal text for one command part, or $null.
 function Get-UnattendedAskRefusal([string]$Part) {
-    if ($Part -match '(?i)(^|[\s&(])git(\.exe)?\s.*\bpush\b.*--force-with-lease') {
+    $trusted = if ($env:MAILCRANE_FLEET_TRUSTED) { $env:MAILCRANE_FLEET_TRUSTED } else { '<trusted>' }
+    # push is the git subcommand (only -C <dir> and -c k=v may come before it), so a commit message or a grep that
+    # merely mentions the flag is not refused.
+    if ($Part -match '(?i)(^|[\s&(])git(\.exe)?(\s+-C\s+\S+|\s+-c\s+\S+)*\s+push(\s|$)' -and $Part -match '(?i)\s--force-with-lease') {
         return 'Refused (#2774): this seat is unattended, so a lease push would wait for a prompt nobody answers. Merge origin/main and push normally (fleet rule: never rebase a pushed branch).'
     }
     if ($Part -match '(?i)(^|[\s&(])gh(\.exe)?\s+workflow\s+run(\s|$)') {
-        return 'Refused (#2774): this seat is unattended, so gh workflow run would wait for a prompt nobody answers. Ask the lead in your channel; for goldens use scripts/fleet/record-goldens.ps1 (the trusted copy, <trusted>/record-goldens.ps1).'
+        return "Refused (#2774): this seat is unattended, so gh workflow run would wait for a prompt nobody answers. Ask the lead in your channel; for goldens use $trusted/record-goldens.ps1 (scripts/fleet/record-goldens.ps1)."
     }
-    if ($Part -match '(?i)(^|[\s&(])lychee(\.exe)?\s' -and $Part -match '(?i)lychee\.toml\s+(\S+\s+)*-\S') {
-        return 'Refused (#2774): this seat is unattended, so lychee with extra flags would wait for a prompt nobody answers. Run the allowed form without extra flags: lychee --offline --config <trusted>/lychee.toml <path>.'
+    if ($Part -match '(?i)^\s*lychee(\.exe)?\s') {
+        # The allowed form is lychee --offline --config <path>; any other dash token is an extra flag.
+        $flags = @(($Part -split '\s+') | Select-Object -Skip 1 | Where-Object { $_ -match '^-' -and $_ -notin @('--offline', '--config') })
+        if ($flags.Count -gt 0) {
+            return "Refused (#2774): this seat is unattended, so lychee with extra flags would wait for a prompt nobody answers. Run the allowed form without extra flags: lychee --offline --config $trusted/lychee.toml <path>."
+        }
     }
     return $null
 }

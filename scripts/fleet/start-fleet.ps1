@@ -469,7 +469,7 @@ function Add-SeatPermissions($Settings, [string] $ListFile, [string] $Seat = '',
     })
     $askToDeny = $Unattended -and $Seat -in @('review', 'qa')
     # The shared ask list too (#2774): lease push, gh workflow run, lychee with flags. An unattended seat of any kind
-    # can't answer them, merges main and never rebases, and gets the reason and the alternative from heavy-guard.
+    # can't answer them, merges main and never rebases. The reason and the alternative come from heavy-guard's hook (a bare deny without it).
     $sharedAsk = @(if ($lists.PSObject.Properties['ask']) { @($lists.ask) | Where-Object { $_ -is [string] -and $_ } })
     $asksAsDenies = @($sharedAsk) + @(if ($askToDeny) { $seatAsk | Where-Object { $_ -notmatch '^(Bash|PowerShell)\(\*' } })
     $allAsks = @($sharedAsk) + @($seatAsk)
