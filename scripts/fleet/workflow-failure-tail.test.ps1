@@ -89,7 +89,7 @@ esac
         if ($null -ne $Log) { [IO.File]::WriteAllText("$fix/log.txt", $Log) }
         $summary = "$fix/summary.md"
         $script = @"
-export PATH="$(ToBash $tmp)/bin:`$PATH" FIX="$(ToBash $fix)" GITHUB_STEP_SUMMARY="$(ToBash $summary)" REPO=o/r RUN=1 ATTEMPT=2 WORKFLOW=Maestro
+export PATH="$(ToBash $tmp)/bin:`$PATH" FIX="$(ToBash $fix)" GITHUB_STEP_SUMMARY="$(ToBash $summary)" REPO=o/r RUN=1 ATTEMPT=2 WORKFLOW=Maestro FAILURE_TAIL_TIMEOUT=600
 cd "$(ToBash $tmp)/work"
 bash base/scripts/ci/run_failure_tail.sh
 "@

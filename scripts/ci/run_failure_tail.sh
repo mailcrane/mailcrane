@@ -20,6 +20,8 @@ ATTEMPT="${ATTEMPT:-1}"
 WORKFLOW="${WORKFLOW:-workflow}"
 SELF="${SELF:-failure-tail}"
 SUMMARY="${GITHUB_STEP_SUMMARY:-/dev/null}"
+# Seconds each of the log fetch and the log reading may take (a test on a slow runner raises it, #2760).
+LIMIT="${FAILURE_TAIL_TIMEOUT:-60}"
 
 # Every give-up says so in the summary too (#2760), so a run never shows nothing: the reason is one of this
 # script's own fixed sentences, never data. Best effort: a summary that can't be written stays unwritten.
@@ -51,8 +53,8 @@ if [ ! -f base/scripts/ci/failed_step_tail.py ]; then
 fi
 work=$(mktemp -d) || warn "No temporary folder for the failure tail."
 # --allow-escape-sequences: gh refuses a response with ANSI colour (Gradle's, cargo's); the script strips it.
-if timeout 60 gh api --allow-escape-sequences "repos/$REPO/actions/jobs/$id/logs" > "$work/job.log" 2>/dev/null \
-  && timeout 60 python3 -I base/scripts/ci/failed_step_tail.py --log "$work/job.log" \
+if timeout "$LIMIT" gh api --allow-escape-sequences "repos/$REPO/actions/jobs/$id/logs" > "$work/job.log" 2>/dev/null \
+  && timeout "$LIMIT" python3 -I base/scripts/ci/failed_step_tail.py --log "$work/job.log" \
     --job "$(jq -r .job <<< "$first")" --step "$(jq -r .step <<< "$first")" --out "$work/tail.md" 2>/dev/null; then
   tail_md=$(cat "$work/tail.md")
 else
