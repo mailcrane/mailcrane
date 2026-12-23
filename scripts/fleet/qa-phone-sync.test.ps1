@@ -33,6 +33,7 @@ Set-Content -LiteralPath (Join-Path $dir 'adb.cmd') -Encoding ascii -Value @'
 @echo off
 echo * adb note on stderr 1>&2
 echo adb %*>>"%FAKE_LOG%"
+if "%1"=="devices" if defined FAKE_HANG (ping -n 30 127.0.0.1 >nul)
 if "%1"=="devices" (echo List of devices attached& type "%FAKE_DEVICES%"& exit /b 0)
 if "%3"=="get-state" (echo device& exit /b 0)
 if "%4"=="getprop" if defined FAKE_GETPROP_FAIL (echo error: closed 1>&2& exit /b 1)
@@ -77,7 +78,7 @@ function Run([hashtable] $EnvVars, [string] $State, [string[]] $ScriptArgs = @()
     $script:n++
     $env:FAKE_LOG = Join-Path $dir "log-$($script:n).txt"
     [IO.File]::WriteAllText($env:FAKE_LOG, '')
-    foreach ($k in 'FAKE_DEVICES', 'FAKE_PHONES', 'FAKE_INSTALL_FAIL', 'FAKE_NO_RUNS', 'FAKE_NO_ARTIFACT', 'FAKE_PKG', 'FAKE_GETPROP_FAIL') { Remove-Item "Env:$k" -ErrorAction SilentlyContinue }
+    foreach ($k in 'FAKE_DEVICES', 'FAKE_PHONES', 'FAKE_INSTALL_FAIL', 'FAKE_NO_RUNS', 'FAKE_NO_ARTIFACT', 'FAKE_PKG', 'FAKE_GETPROP_FAIL', 'FAKE_HANG') { Remove-Item "Env:$k" -ErrorAction SilentlyContinue }
     $devFile = Join-Path $dir 'devices.txt'
     [IO.File]::WriteAllText($devFile, '')
     foreach ($k in $EnvVars.Keys) { Set-Item "Env:$k" $EnvVars[$k] }
@@ -138,6 +139,14 @@ $r = Run @{ FAKE_DEVICES = 'R5CT123:device;R5CT456:device'; FAKE_PHONES = 'R5CT1
 CheckRun $r ($r.Code -eq 2 -and $r.Out -match 'two phones' -and $r.Log -notmatch ' install ') 'two phones: refused, no install'
 $r = Run @{ FAKE_DEVICES = '127.0.0.1:5557:device;R5CT123:device'; FAKE_PHONES = 'R5CT123' } $st
 CheckRun $r ($r.Code -eq 0 -and $r.Log -match 'adb -s R5CT123 install -r ' -and $r.Log -notmatch 'adb -s 127\.0\.0\.1:5557 install') 'a phone beside an emulator: only the phone is installed on'
+
+# 3b. #2642: no phone prints PHONE: absent; a hung adb devices is killed after 5 s and counts as absent, exit 0.
+$st = State 's3b' "$old`n"
+$r = Run @{} $st
+CheckRun $r ($r.Code -eq 0 -and $r.Out -match 'PHONE: absent') 'no device prints PHONE: absent'
+$sw = [Diagnostics.Stopwatch]::StartNew()
+$r = Run @{ FAKE_HANG = '1'; FAKE_DEVICES = 'R5CT123:device'; FAKE_PHONES = 'R5CT123' } $st
+CheckRun $r ($r.Code -eq 0 -and $r.Out -match 'PHONE: absent.*did not answer in 5 s' -and $r.Log -notmatch ' install ' -and (StateText $st) -eq $old -and $sw.Elapsed.TotalSeconds -lt 25) "a hung adb is killed after 5 s: absent, exit 0, no install ($([int]$sw.Elapsed.TotalSeconds) s)"
 
 # 4. a failed install: exit 2, state unchanged.
 $st = State 's4' "$old`n"

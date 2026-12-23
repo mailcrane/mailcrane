@@ -5,7 +5,7 @@ Keeps the maintainer's phone on main's newest debug APK (#2688).
 .DESCRIPTION
     scripts/fleet/qa/phone-sync.ps1 [-DryRun] [-ArtifactDir <folder>] [-StateFile <file>]
 
-QA runs it at each wake-up. It reads `adb devices` and picks the devices that are not emulators (ro.kernel.qemu
+QA runs it at each wake-up, and a missing phone never holds the wake up: `adb devices` gets 5 s, and a hang, a failure or no phone prints `PHONE: absent` and exits 0 (#2642; the install waits in the state file, so the first wake with the phone back installs the newest APK). It reads `adb devices` and picks the devices that are not emulators (ro.kernel.qemu
 and ro.boot.qemu both not 1: the opposite of Resolve-QaDevice). No phone, or only emulators: prints "no phone",
 exits 0. Two phones: refused (which one is meant is not guessed). A device that is `unauthorized`, `offline` or
 not answering getprop is "not ready", exit 0 (never taken for the phone).
@@ -38,8 +38,28 @@ $StateFile = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPS
 function Say([string] $Text) { [Console]::Out.WriteLine("${QaName}: $Text") }
 
 # ---- the phone
-$d = Invoke-Native $adbExe @('devices')
-if ($d.Code -ne 0) { Exit-Refused "adb devices failed (exit $($d.Code))." }
+# `adb devices` gets 5 s (#2642): a hung adb (it starts the server when it is down) counts as no phone, so a
+# missing phone never holds up QA's wake. Output goes to a file, so a server the call leaves running holds no pipe.
+function Get-AdbDevices([int] $Seconds = 5) {
+    $o = [IO.Path]::GetTempFileName(); $e = [IO.Path]::GetTempFileName()
+    try {
+        $p = Start-Process -FilePath $adbExe -ArgumentList 'devices' -NoNewWindow -PassThru -RedirectStandardOutput $o -RedirectStandardError $e
+        $null = $p.Handle   # keeps the exit code readable
+        if (-not $p.WaitForExit($Seconds * 1000)) {
+            try { & taskkill.exe /PID $p.Id /T /F *>$null } catch { }
+            try { $p.Kill() } catch { }
+            return [pscustomobject]@{ Code = -1; Out = ''; TimedOut = $true }
+        }
+        $p.WaitForExit()
+        return [pscustomobject]@{ Code = $p.ExitCode; Out = ((Get-Content -LiteralPath $o -Raw -ErrorAction SilentlyContinue) + '').Trim(); TimedOut = $false }
+    } catch { return [pscustomobject]@{ Code = -1; Out = ''; TimedOut = $false } }
+    finally { Remove-Item -LiteralPath $o, $e -Force -ErrorAction SilentlyContinue }
+}
+$d = Get-AdbDevices 5
+if ($d.TimedOut -or $d.Code -ne 0) {
+    Say "PHONE: absent (adb devices $(if ($d.TimedOut) { 'did not answer in 5 s' } else { "failed, exit $($d.Code)" })); nothing done."
+    exit 0
+}
 $listed = @()
 foreach ($line in ($d.Out -split "`n")) {
     $m = [regex]::Match($line.Trim(), '^(\S+)\s+(\S+)$')
@@ -68,8 +88,8 @@ foreach ($dev in $listed) {
 # "not ready", exit 0, and the message doesn't assume it is a phone.
 foreach ($u in $unauth) { if ($phones.Count -eq 0) { $notReady += $u } }
 if ($phones.Count -eq 0) {
-    if ($notReady.Count -gt 0) { Say "no phone ready ($(($notReady | ForEach-Object { "$($_.Serial) is $($_.State)" }) -join ', ')); nothing done." }
-    else { Say 'no phone: nothing done.' }
+    if ($notReady.Count -gt 0) { Say "PHONE: absent; no phone ready ($(($notReady | ForEach-Object { "$($_.Serial) is $($_.State)" }) -join ', ')); nothing done." }
+    else { Say 'PHONE: absent; no phone: nothing done.' }
     exit 0
 }
 if ($phones.Count -gt 1) { Exit-Refused "two phones are attached ($(($phones | ForEach-Object { $_.Serial }) -join ', ')): unplug one. Nothing was installed." }
