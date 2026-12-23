@@ -17,7 +17,7 @@ On an -Unattended restart that resumed a session, one that never took its prompt
 with no --resume in the same run (#2736), printing `RESTART: <seat> resumed session never took its first prompt;
 started a fresh session`, and the fresh session gets the same check; a session over 20 MB isn't resumed at all.
 Exit 1 is a refusal with nothing started; 4 is a failure after some windows opened (it names them).
-A restart takes up to about 4 minutes, so call it with a tool timeout of at least 420 s. A seat counts as up only when the local bus
+A restart takes up to about 7 minutes, so call it with a tool timeout of at least 480 s. A seat counts as up only when the local bus
 lists it online within the watch (#1164): GET /api/status on the port in ~/.synapse/synapse.config.json,
 with the key found where the Synapse client finds it (#2159): the variable the registry binds (default
 SYNAPSE_KEY_MAILCRANE) from the environment, else from that line of ~/.synapse/.env (or $env:SYNAPSE_HOME's
@@ -710,7 +710,7 @@ function Get-GhLogin([string] $Gh = 'gh') {
 
 # The seconds start-fleet watches a started seat (#1074): MAILCRANE_CONNECT_WAIT_SECONDS when it's a
 # number from 1 to 200, else 90 (with a warning). 'Infinity' or 9e9 would never end the watch, and over
-# 200 s the lead's 420 s tool timeout could cut the run short.
+# 200 s the lead's 480 s tool timeout could cut the run short.
 function Get-SeatWaitSeconds([string] $Value) {
     $n = 0.0
     if (-not $Value) { return 90.0 }
@@ -1378,7 +1378,7 @@ function Start-SeatWindow([string] $seat, [string] $ResumeId) {
     $command = New-SeatWindowCommand $seat $claudeArgs $prompt $target $cacheText
     $encoded = [Convert]::ToBase64String([Text.Encoding]::Unicode.GetBytes($command))
     Start-Process powershell -WorkingDirectory $dir -ArgumentList @('-NoExit', '-EncodedCommand', $encoded) | Out-Null
-    $script:startedSeats += $seat
+    if ($script:startedSeats -notcontains $seat) { $script:startedSeats += $seat }
     Write-Host "  started mailbot.$seat in $dir"
 }
 function Close-SeatWindowOnly([string] $Seat) {

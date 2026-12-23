@@ -410,7 +410,7 @@ Check ($wiring -match '(?s)Get-OversizeSessionMB \(Get-SessionDir \$seatDir\) \$
 Check ($wiring -notmatch '(?s)Start-SeatWindow \$Restart [^\r\n]*\n.*Start-SeatWindow \$Restart [^\r\n]*\n.*Start-SeatWindow \$Restart') 'the fresh session is started once, not in a loop (#2736)'
 Check ($wiring -match '(?s)if \(\$Restart -and \$baselineRead\).*?-in ''up'', ''up-unchecked''.*?Wait-SeatsTookPrompt \$running \$extraWait') "the prompt check runs only with -Restart, for running seats, after the watch (#2641)"
 Check ($wiring -match 'RESTART: \$seat started but never took its first prompt' -and $wiring -match 'no-prompt.*\$bad\+\+') 'a seat that never took its prompt prints the RESTART line and counts toward exit 3 (#2641)'
-Check ($wiring -match 'tool timeout of at least 420 s') 'the header quotes a 420 s tool timeout (#2641)'
+Check ($wiring -match 'tool timeout of at least 480 s') 'the header quotes a 480 s tool timeout (#2641)'
 
 
 # Get-BusOnline against a fake bus on a free local port, with fake keys in a temp Synapse home (#1164, #2159).
@@ -991,7 +991,7 @@ $dangerous = @(
     'gh auth token',
     'adb install a.apk', 'adb install -r a.apk', 'adb uninstall app.mailcrane', 'adb shell pm clear app.mailcrane',
     'cat ~/.ssh/id_ed25519', 'type C:\Users\x\.ssh\id_rsa', 'echo $GH_TOKEN', 'cat token.json', 'cat x/.token',
-    # #420 self-review: hook skips, short and odd destructive forms, and git options that run a program.
+    # #480 self-review: hook skips, short and odd destructive forms, and git options that run a program.
     'git push --no-verify -u origin x', 'git push -u origin x --no-verify', 'git push -d origin x',
     'git push origin -d x', 'git push origin --mirror', 'git push origin x --prune', 'git push origin x -uf',
     'git commit -m x -n', "git fetch --upload-pack='evil' origin", 'git push origin x --receive-pack=evil',
@@ -1075,7 +1075,7 @@ foreach ($c in 'scripts\fleet\record-goldens.ps1 -Pr 2001', 'C:/x/scripts/fleet/
     'gh workflow run record-goldens.yml --ref 420-x -f compare=true -f pr=2001', 'gh workflow run ci.yml --ref 420-x') {
     Check ((Get-Verdict $c) -eq 'ask' -and (Get-Verdict $c 'PowerShell') -eq 'ask') "still asks: $c (got $(Get-Verdict $c) / $(Get-Verdict $c 'PowerShell'))"
 }
-# Free text that only mentions a token or a flag is asked, not refused (#420 self-review); commits always ask now.
+# Free text that only mentions a token or a flag is asked, not refused (#480 self-review); commits always ask now.
 foreach ($c in 'git commit -m "fix: refresh_token expiry"', 'git commit -m "fix: oauth/tokens.rs keeps the scope"') {
     Check ((Get-Verdict $c) -eq 'ask') "asked, not refused: $c (got $(Get-Verdict $c))"
     Check ((Get-Verdict $c 'PowerShell') -eq 'ask') "asked in PowerShell: $c (got $(Get-Verdict $c 'PowerShell'))"
