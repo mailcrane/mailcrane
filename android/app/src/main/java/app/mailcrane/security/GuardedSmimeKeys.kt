@@ -83,6 +83,16 @@ class GuardedSmimeKeys(
     override fun hasKey(alias: String): Boolean = guard(KEYSTORE) { keys.contains(alias) }
 
     /**
+     * The chain stored with the key under [alias], leaf first, DER (#2430), so a signed message carries the signer's
+     * intermediates. Certificates only: never the private key, so never an unlock prompt. A missing entry is
+     * [SmimeKeysException.AliasMissing].
+     */
+    override fun certificateChain(alias: String): List<ByteArray> =
+        guard(KEYSTORE) {
+            keys.certificateChain(alias)?.map { it.encoded } ?: throw SmimeKeysException.AliasMissing()
+        }
+
+    /**
      * Whether the key under [alias] can be used now (#2452): stored, [SmimeKeyEntries.load] gives it, and it signs.
      * A key the platform has permanently invalidated keeps its alias, so [hasKey] is true for it; this is false.
      * AndroidKeyStore reports the invalidation when an operation starts ([Signature.initSign]), and only sometimes

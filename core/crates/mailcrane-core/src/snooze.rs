@@ -274,6 +274,21 @@ pub fn wake_due(
         .collect())
 }
 
+/// `sender`, or `""` when it is an address with no organisation that shows
+/// one by itself (#2672, [`crate::phishing::self_claim`]): `yourbank.example`
+/// kept from `From: <yourbank.example>`, or read from the row, must not name
+/// the notice. The store keeps such an address as it is (it can't run the
+/// check). Only for an address: a name the row's address backs, such as
+/// `Booking.com` for `noreply@booking.com` kept before #1466, stays
+/// ([`notice_sender`], #2672 self-review).
+fn no_self_claim(sender: String) -> String {
+    if crate::phishing::self_claim(&sender).is_some() {
+        String::new()
+    } else {
+        sender
+    }
+}
+
 /// The sender as a notice shows it: one with an `@` shows each character
 /// no address can hold as U+FFFD ([`mailcrane_mime::address_chars`], #2561
 /// self-review), so the app's line cleaning, which drops them from a name,
@@ -302,18 +317,51 @@ fn shown_sender(sender: String) -> String {
 /// message's row. With no row left, or if reading it fails, the kept sender
 /// stays: a failed read mustn't fail the wake, which has already counted a
 /// delivery for every notice (#1466 review).
+///
+/// A kept name that shows nothing ([`mailcrane_mime::line_shows_nothing`]:
+/// `"\u{200b}"`, the Braille blank, a control, or visible text past 998
+/// chars of padding) gives way to the address too,
+/// or to `""` when there is no row to read it from, so the app names the
+/// message by its subject alone rather than by a blank sender (#2625
+/// review). Since #2649 the store keeps the address for such a name when
+/// the snooze is saved, so this only matters for a snooze kept before.
+///
+/// When the row has no usable address (none, or one without an
+/// organisation), a kept name holding an address or a domain is a claim
+/// nothing backs (#2665, [`crate::phishing::unbacked_claim`]): it gives way
+/// to the address, or to `""`, as in the rows. With no row this can't be
+/// told from a kept address, so the kept sender stays, as above.
+///
+/// An address that shows another organisation by itself names nothing
+/// ([`no_self_claim`], #2672): the row's address when it is named, or the
+/// kept sender when it is that address. With no row the kept sender is
+/// checked so too: since #1466 the store keeps the address for any name
+/// with a dot, so a kept text that could claim a domain is an address.
 fn notice_sender(store: &Store, kept: String, message: Option<MessageId>) -> String {
+    let blank = mailcrane_mime::line_shows_nothing(&kept);
+    let unbacked = |addr: &str| {
+        crate::phishing::unbacked_claim(&kept, addr).is_some()
+            || crate::phishing::unbacked_claim(&mailcrane_mime::strip_bidi(&kept), addr).is_some()
+    };
+    let kept_or_nothing = |kept: String| if blank { String::new() } else { kept };
     let header = match message.map(|id| store.get_message_header(id)) {
         Some(Ok(Some(header))) => header,
         Some(Err(e)) => {
             tracing::warn!(error = %e, "snooze notice: reading the message failed");
-            return kept;
+            return no_self_claim(kept_or_nothing(kept));
         }
-        Some(Ok(None)) | None => return kept,
+        Some(Ok(None)) | None => return no_self_claim(kept_or_nothing(kept)),
     };
     let Some(addr) = header.details.from_addr.as_deref() else {
-        return kept;
+        return if unbacked("") {
+            String::new()
+        } else {
+            no_self_claim(kept_or_nothing(kept))
+        };
     };
+    if blank {
+        return no_self_claim(addr.to_owned());
+    }
     // As the apps' rows check it (`mailcrane-ffi`'s `sender.rs`, #2584):
     // the kept text as stored and with bidi controls removed, against the
     // whole address with each hidden character a U+FFFD, so a mark or a
@@ -326,8 +374,12 @@ fn notice_sender(store: &Store, kept: String, message: Option<MessageId>) -> Str
     // show a clean look-alike (#2561 self-review).
     let marked = mailcrane_mime::address_chars(addr);
     let look_alike = |text: &str| crate::phishing::display_name_warning(text, &marked).is_some();
-    if look_alike(&kept) || look_alike(&mailcrane_mime::strip_bidi(&kept)) {
-        return addr.to_owned();
+    if look_alike(&kept) || look_alike(&mailcrane_mime::strip_bidi(&kept)) || unbacked(&marked) {
+        return no_self_claim(addr.to_owned());
+    }
+    // A name the address backs stays; the address itself is checked.
+    if kept.trim() == addr.trim() {
+        return no_self_claim(kept);
     }
     kept
 }

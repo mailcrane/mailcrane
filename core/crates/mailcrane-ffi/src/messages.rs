@@ -19,7 +19,7 @@ pub const MAX_PAGE: u32 = 500;
 
 /// The longest subject, sender name or snippet passed to the apps, in chars.
 /// Longer values are cut; a list row never shows more.
-const MAX_TEXT_CHARS: usize = 998;
+const MAX_TEXT_CHARS: usize = mailcrane_mime::limits::MAX_SHOWN_CHARS;
 
 /// How urgent the sender marked a message, or how urgent to mark one being
 /// sent (#264): from `X-Priority`, `Importance` or `Priority`.
@@ -289,7 +289,7 @@ impl From<MessageHeader> for MessageSummary {
                 d.from_name.as_deref().unwrap_or_default(),
                 d.from_addr.as_deref().unwrap_or_default(),
             ),
-            from_addr: address_line(d.from_addr.as_deref().unwrap_or_default()),
+            from_addr: crate::sender::shown_sender_addr(d.from_addr.as_deref().unwrap_or_default()),
             subject: display_line(&d.subject),
             snippet: display_line(&d.snippet),
             date: d.date,
@@ -574,6 +574,15 @@ pub struct MessageDetail {
     /// or the body isn't downloaded. Nothing is sent without a tap.
     #[uniffi(default = None)]
     pub receipt_request: Option<crate::receipts::ReceiptRequest>,
+    /// The sender's address for "Create rule from this message" (#2672
+    /// review): the stored From address as one line ([`address_line`]),
+    /// even where [`MessageDetail::from`] doesn't show it because it claims
+    /// another organisation by itself, so a rule can still file such mail.
+    /// `""` for such an address with no organisation
+    /// ([`crate::sender::rule_addr`], #2672 self-review): a rule from it
+    /// would also catch the real organisation's mail.
+    #[uniffi(default = "")]
+    pub rule_sender: String,
 }
 
 /// The result of one authentication method (RFC 8601).
@@ -654,8 +663,13 @@ pub struct SenderCheck {
 pub struct DisplayNameWarning {
     /// The address or domain the name shows (lowercase, tricks removed).
     pub claimed: String,
-    /// The address the message is really from.
+    /// The address the message is really from; only its domain when the
+    /// address itself claims another organisation (#2672 review).
     pub actual: String,
+    /// The claim is in the From address itself, before its last `@`, not
+    /// in the name (#2672 review): `security@yourbank.example@x`.
+    #[uniffi(default = false)]
+    pub in_address: bool,
 }
 
 impl From<phishing::SenderCheck> for SenderCheck {
@@ -679,7 +693,9 @@ impl From<phishing::SenderCheck> for SenderCheck {
                 // claimed address; the real one is the sender's From address,
                 // which may carry them in a quoted local part (#1696).
                 claimed: display_line(&w.claimed),
-                actual: address_line(&w.actual),
+                // Never the address's own claim again (#2672 review).
+                actual: crate::sender::reader_addr(&w.actual),
+                in_address: w.in_address,
             }),
         }
     }
@@ -878,11 +894,43 @@ fn paragraph_direction_css() -> &'static str {
     })
 }
 
-fn address(a: mailcrane_mime::Address) -> MessageAddress {
+/// A recipient as the reader shows it: the address as the reader shows the
+/// sender's ([`crate::sender::reader_addr`], #2672 self-review), so one that
+/// claims another organisation by itself shows only its real domain, or
+/// nothing without one. `None` when neither the name nor the address shows
+/// anything, so the list never holds an empty entry ("To: , Bob", #2672
+/// review).
+fn address(a: &mailcrane_mime::Address) -> Option<MessageAddress> {
+    let shown = MessageAddress {
+        // "" for a name that shows nothing, so the address shows (#2625).
+        name: crate::sender::name_line(a.name.as_deref().unwrap_or_default()),
+        email: crate::sender::reader_addr(&a.email),
+    };
+    (!(shown.name.is_empty() && shown.email.is_empty())).then_some(shown)
+}
+
+/// A recipient as stored, for a printout (#2672 self-review): the whole
+/// address as one line ([`address_line`]), each hidden character a U+FFFD.
+fn stored_address(a: &mailcrane_mime::Address) -> MessageAddress {
     MessageAddress {
-        name: display_line(a.name.as_deref().unwrap_or_default()),
+        name: crate::sender::name_line(a.name.as_deref().unwrap_or_default()),
         email: address_line(&a.email),
     }
+}
+
+/// The message's addresses as stored, each as one line with its hidden
+/// characters marked ([`address_line`]), for Print (#2672 self-review): a
+/// printout is a record of the message, so it names the whole address even
+/// where the reader shows only its real domain or nothing.
+#[derive(Debug, Default)]
+pub(crate) struct StoredAddresses {
+    /// The From name as the rows show it ([`crate::sender::shown_sender_name`]):
+    /// a printout has no banner, so a name that claims another organisation
+    /// is dropped there (#2676) though the reader keeps it beside its banner.
+    pub(crate) from_name: String,
+    pub(crate) from: String,
+    pub(crate) to: Vec<MessageAddress>,
+    pub(crate) cc: Vec<MessageAddress>,
 }
 
 /// Text for display: at most [`MAX_PLAIN_CHARS`] chars, with no control
@@ -928,6 +976,16 @@ pub(crate) fn get_message_with(
     allow_remote: bool,
     kw: Option<&Arc<dyn KeyWrap>>,
 ) -> Result<MessageDetail, SyncFailure> {
+    read_message(db_path, message_id, allow_remote, kw).map(|(detail, _)| detail)
+}
+
+/// [`get_message_with`], and the message's addresses as stored, for Print.
+pub(crate) fn read_message(
+    db_path: &str,
+    message_id: i64,
+    allow_remote: bool,
+    kw: Option<&Arc<dyn KeyWrap>>,
+) -> Result<(MessageDetail, StoredAddresses), SyncFailure> {
     let store = Store::open(db_path).map_err(|_| storage())?;
     let id = MessageId(message_id);
     let header = store
@@ -951,8 +1009,11 @@ pub(crate) fn get_message_with(
         id: message_id,
         folder_id: d.folder_id.0,
         from: MessageAddress {
-            name: display_line(d.from_name.as_deref().unwrap_or_default()),
-            email: address_line(d.from_addr.as_deref().unwrap_or_default()),
+            name: crate::sender::reader_name(
+                d.from_name.as_deref().unwrap_or_default(),
+                d.from_addr.as_deref().unwrap_or_default(),
+            ),
+            email: crate::sender::reader_addr(d.from_addr.as_deref().unwrap_or_default()),
         },
         to: Vec::new(),
         cc: Vec::new(),
@@ -974,9 +1035,26 @@ pub(crate) fn get_message_with(
         crypto: None,
         account_id: account.map_or(0, |a| a.0),
         receipt_request: None,
+        rule_sender: crate::sender::rule_addr(d.from_addr.as_deref().unwrap_or_default()),
+    };
+    // A look-alike name stays only beside the banner that names it. With no
+    // sender check (no body yet, or one that doesn't parse), or a check
+    // that found no look-alike in the body's own From, the name is dropped
+    // as in the rows (#2674).
+    let row_name = || {
+        crate::sender::shown_sender_name(
+            d.from_name.as_deref().unwrap_or_default(),
+            d.from_addr.as_deref().unwrap_or_default(),
+        )
+    };
+    let mut addresses = StoredAddresses {
+        from_name: row_name(),
+        from: address_line(d.from_addr.as_deref().unwrap_or_default()),
+        ..StoredAddresses::default()
     };
     let Some(raw) = raw else {
-        return Ok(detail);
+        detail.from.name = row_name();
+        return Ok((detail, addresses));
     };
     // Opened once per view (#1514): the other reads of this message are served from memory.
     let opened = crate::opened_cache::open(
@@ -1034,8 +1112,16 @@ pub(crate) fn get_message_with(
                 .provider_authserv_id_for_message(id)
                 .map_err(|_| storage())?;
             let gmail = store.is_gmail_for_message(id).map_err(|_| storage())?;
-            detail.sender_check =
-                Some(phishing::sender_check_for(&parsed, provider_id.as_deref(), gmail).into());
+            let mut check: SenderCheck =
+                phishing::sender_check_for(&parsed, provider_id.as_deref(), gmail).into();
+            // The banner's real sender from the whole From address (self-review):
+            // the warning's copy is cut, which can drop the domain after the last `@`.
+            if let (Some(w), Some(from)) =
+                (check.display_name_warning.as_mut(), parsed.from.first())
+            {
+                w.actual = crate::sender::reader_addr(&from.email);
+            }
+            detail.sender_check = Some(check);
             // Trusted image senders (#555): only for an authenticated From.
             let offer =
                 trusted_images::image_trust_offer_for(&parsed, provider_id.as_deref(), gmail);
@@ -1077,13 +1163,17 @@ pub(crate) fn get_message_with(
             // without it.
             if let Some(invite) = parsed.invite {
                 if let Some(account) = account {
-                    detail.invite = crate::calendar::card_for(&store, account, invite)
+                    // The From the sender check reads (#2667).
+                    let from = parsed.from.first().map(|a| a.email.as_str());
+                    detail.invite = crate::calendar::card_for(&store, account, invite, from)
                         .ok()
                         .flatten();
                 }
             }
-            detail.to = parsed.to.into_iter().map(address).collect();
-            detail.cc = parsed.cc.into_iter().map(address).collect();
+            detail.to = parsed.to.iter().filter_map(address).collect();
+            detail.cc = parsed.cc.iter().filter_map(address).collect();
+            addresses.to = parsed.to.iter().map(stored_address).collect();
+            addresses.cc = parsed.cc.iter().map(stored_address).collect();
             match protected.body {
                 ProtectedBody::Unprotected => {
                     // A trusted, authenticated sender's images load without the tap (#555),
@@ -1145,7 +1235,24 @@ pub(crate) fn get_message_with(
         .filter(|(_, keep)| *keep)
         .map(|(l, _)| l.info)
         .collect();
-    Ok(detail)
+    // The banner reads the body's own From, the name the stored header: they
+    // can differ (two From headers, or an ENVELOPE read another way), so the
+    // banner counts only when it names what the stored name claims.
+    let banner = detail
+        .sender_check
+        .as_ref()
+        .and_then(|c| c.display_name_warning.as_ref())
+        .is_some_and(|w| {
+            crate::sender::name_claims(
+                d.from_name.as_deref().unwrap_or_default(),
+                d.from_addr.as_deref().unwrap_or_default(),
+                &w.claimed,
+            )
+        });
+    if !banner {
+        detail.from.name = row_name();
+    }
+    Ok((detail, addresses))
 }
 
 /// A file for the reader's list, with what `mailcrane_mime::listed_in_order` reads of it.
@@ -2473,6 +2580,7 @@ b@example.net"
             Some(DisplayNameWarning {
                 claimed: "ceo@example.com".into(),
                 actual: "attacker@example.net".into(),
+                in_address: false,
             })
         );
     }
@@ -2653,6 +2761,67 @@ b@example.net"
         // Picking it fills the address as stored.
         assert_eq!(found[0].email, stored.to_lowercase());
         assert_eq!(found[0].name, "Mallory");
+    }
+
+    /// #2625: a name that shows nothing (invisible characters only) is no
+    /// name, in the reader's From, To and Cc and in a contact suggestion, so
+    /// the address shows; a visible name keeps the joiner it needs.
+    #[test]
+    fn a_name_that_shows_nothing_is_no_name_in_the_reader_and_suggestions() {
+        let (_dir, path, folder) = setup();
+        let mut row = header(folder, 1, 1_000);
+        row.from_name = Some("\u{200b}".into());
+        row.from_addr = Some("mallory@example.net".into());
+        let raw = "From: \"\u{200b}\" <mallory@example.net>\r\n\
+To: \" \u{200c}\u{2060} \" <bo@example.org>\r\n\
+Cc: \"\u{645}\u{6cc}\u{200c}\u{62e}\u{648}\u{627}\u{647}\u{645}\" <ana@example.org>\r\n\
+Subject: Hi\r\nMIME-Version: 1.0\r\nContent-Type: text/plain; charset=utf-8\r\n\r\nHello\r\n";
+        let id = with_header_and_body(&path, &row, raw.as_bytes());
+        let m = get_message(path.clone(), id, false).expect("message");
+        assert_eq!(m.from.name, "");
+        assert_eq!(m.from.email, "mallory@example.net");
+        assert_eq!(m.to.len(), 1);
+        assert_eq!(m.to[0].name, "");
+        assert_eq!(m.to[0].email, "bo@example.org");
+        assert_eq!(m.cc.len(), 1);
+        assert_eq!(
+            m.cc[0].name,
+            "\u{645}\u{6cc}\u{200c}\u{62e}\u{648}\u{627}\u{647}\u{645}"
+        );
+        let found =
+            crate::contacts::suggest_contacts(path, None, "mal".into(), 8).expect("suggest");
+        assert_eq!(found.len(), 1);
+        assert_eq!(found[0].name, "");
+        assert_eq!(found[0].shown_email, "mallory@example.net");
+    }
+
+    /// #2648: a name made only of non-spacing marks (no letter under them)
+    /// is no name in the reader's From, To and Cc and in a contact
+    /// suggestion, so the address shows; a letter keeps its marks.
+    #[test]
+    fn a_name_of_combining_marks_only_is_no_name_in_the_reader_and_suggestions() {
+        let (_dir, path, folder) = setup();
+        let mut row = header(folder, 1, 1_000);
+        row.from_name = Some("\u{336}\u{336}\u{300}".into());
+        row.from_addr = Some("mallory@example.net".into());
+        let raw = "From: \"\u{336}\u{336}\u{300}\" <mallory@example.net>\r\n\
+To: \" \u{200b}\u{301} \" <bo@example.org>\r\n\
+Cc: \"Jose\u{301}\" <jose@example.org>\r\n\
+Subject: Hi\r\nMIME-Version: 1.0\r\nContent-Type: text/plain; charset=utf-8\r\n\r\nHello\r\n";
+        let id = with_header_and_body(&path, &row, raw.as_bytes());
+        let m = get_message(path.clone(), id, false).expect("message");
+        assert_eq!(m.from.name, "");
+        assert_eq!(m.from.email, "mallory@example.net");
+        assert_eq!(m.to.len(), 1);
+        assert_eq!(m.to[0].name, "");
+        assert_eq!(m.to[0].email, "bo@example.org");
+        assert_eq!(m.cc.len(), 1);
+        assert_eq!(m.cc[0].name, "Jose\u{301}");
+        let found =
+            crate::contacts::suggest_contacts(path, None, "mal".into(), 8).expect("suggest");
+        assert_eq!(found.len(), 1);
+        assert_eq!(found[0].name, "");
+        assert_eq!(found[0].shown_email, "mallory@example.net");
     }
 
     /// Fails before the round-1 fix: the shown address kept its zero-width

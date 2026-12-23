@@ -78,6 +78,10 @@
     <string name="invite_not_attendee">You aren’t on this invite’s guest list</string>
     <string name="invite_place">Where: %1$s</string>
     <string name="invite_organizer">Organiser: %1$s</string>
+    <!-- Under the organiser when the message's From address isn't the organiser's organisation (#2667): the From address, or invite_unknown_sender. -->
+    <string name="invite_organiser_mismatch">Sent by %1$s, not by the organiser</string>
+    <!-- In invite_organiser_mismatch, when the message has no From address. -->
+    <string name="invite_unknown_sender">an unknown sender</string>
     <!-- The event's time as the invite gave it, when the phone's time zone differs: "9:00 AM New York". -->
     <string name="invite_original_time">%1$s (%2$s)</string>
     <string name="invite_all_day">%1$s, all day</string>
@@ -138,4 +142,7 @@
     <string name="link_warning_text_not_checked">The text of this link could not be checked against where it goes. Make sure the site above is the one you expect.</string>
     <!-- Opening a message the server answered without its content (#2478), as one with a damaged mail file does. -->
     <string name="sync_error_no_body">The mail server didn’t send this message.</string>
+    <!-- The reader's warning when the sender's address itself shows another organisation's address before its
+         last @ (#2672). %1$s: the address it shows; %2$s: the domain it really came from. -->
+    <string name="message_address_claim_warning">The address shows %1$s, but this message was sent from %2$s.</string>
 </resources>

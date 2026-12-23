@@ -2024,6 +2024,123 @@ async fn the_uid_scan_stops_at_the_round_cap() {
     assert_eq!(sent(&written).lines().count(), windows * 4);
 }
 
+/// #2681: a sequence window below `EXISTS` answered with an empty
+/// `* SEARCH` is a broken answer (it can't match nothing: RFC 3501 §6.4.4,
+/// §7.3.1), so the scan says it went unanswered. Before the fix it read as
+/// "nothing there", and a CONDSTORE check deleted every stored message.
+#[tokio::test]
+async fn an_empty_search_of_a_window_below_exists_is_unanswered() {
+    let (mut session, _) = scan_script(&["* SEARCH\r\n"]);
+    let scan = session
+        .uid_search_newest_scan(10, 1, 10, &[], usize::MAX)
+        .await
+        .expect("scanned");
+    assert!(scan.unanswered);
+    assert!(!scan.capped);
+    assert!(scan.uids.is_empty());
+}
+
+/// #2681: a hostile `EXISTS` of 4,294,967,295, with every window answered
+/// by a UID above the range, costs a bounded number of round trips, not a
+/// million: the scan stops at the window cap and says the rest is unread.
+/// It isn't `capped`: the windows below were never asked, so a caller that
+/// found nothing has no answer, not "nothing there" (#2694 review).
+#[tokio::test]
+async fn a_huge_exists_stops_the_sequence_scan_at_the_window_cap() {
+    let windows = usize::try_from(crate::MAX_UID_WINDOWS * 4).expect("fits");
+    let answers = vec!["* SEARCH 4294967295\r\n"; windows + 1];
+    let (mut session, written) = scan_script(&answers);
+    let scan = session
+        .uid_search_newest_scan(u32::MAX, 1, 100, &[], usize::MAX)
+        .await
+        .expect("scanned");
+    assert!(scan.unanswered);
+    assert!(!scan.capped);
+    assert!(scan.uids.is_empty());
+    assert_eq!(sent(&written).lines().count(), windows);
+}
+
+/// #2694 self-review: a count the session heard lowered after the caller
+/// read it (an `EXPUNGE` during the flag fetch) is the one the scan uses,
+/// so a window above the real count isn't asked and held unanswered.
+#[tokio::test]
+async fn the_scan_uses_the_count_the_session_heard_last() {
+    let (mut session, written) = scan_script(&["* SEARCH 7\r\n"]);
+    session.conn.known_exists = Some(4096);
+    let scan = session
+        .uid_search_newest_scan(8192, 1, 100, &[], usize::MAX)
+        .await
+        .expect("scanned");
+    assert!(!scan.unanswered);
+    assert_eq!(scan.uids, vec![7]);
+    assert_eq!(sent(&written).lines().count(), 1);
+}
+
+/// #2694 self-review: one stored UID at each end of the UID range doesn't
+/// buy a million windows: what the span adds is capped.
+#[tokio::test]
+async fn a_stored_span_adds_at_most_the_held_cap() {
+    let windows = usize::try_from(crate::MAX_UID_WINDOWS * 16).expect("fits");
+    let answers = vec!["* SEARCH 4294967295\r\n"; windows + 1];
+    let (mut session, written) = scan_script(&answers);
+    let scan = session
+        .uid_search_newest_scan_held(u32::MAX, 1, 100, &[], usize::MAX, usize::MAX)
+        .await
+        .expect("scanned");
+    assert!(scan.unanswered && !scan.capped);
+    assert_eq!(sent(&written).lines().count(), windows);
+}
+
+/// #2694 self-review: a keyed search passes the window cap, since its empty
+/// windows are answers and an old match is reached only by asking them all.
+#[tokio::test]
+async fn a_keyed_search_reads_past_the_window_cap() {
+    let windows = usize::try_from(crate::MAX_UID_WINDOWS * 4).expect("fits");
+    let mut answers = vec!["* SEARCH\r\n"; windows];
+    answers.push("* SEARCH 5\r\n");
+    let (mut session, written) = scan_script(&answers);
+    let exists = u32::try_from((windows + 1) * 4096).expect("fits");
+    let scan = session
+        .uid_search_newest_scan(exists, 1, u32::MAX, &[crate::SearchKey::Unseen], 10)
+        .await
+        .expect("scanned");
+    assert!(!scan.unanswered);
+    assert_eq!(scan.uids, vec![5]);
+    assert_eq!(sent(&written).lines().count(), windows + 1);
+}
+
+/// #2681 self-review: a caller whose stored mail spans more than the cap's
+/// 4.2 million UIDs raises it by that span, so its folder is read to the
+/// end.
+#[tokio::test]
+async fn a_held_folder_raises_the_window_cap_by_what_it_holds() {
+    let base = usize::try_from(crate::MAX_UID_WINDOWS * 4).expect("fits");
+    let span = 8 * 4096;
+    let windows = base + 8;
+    let answers = vec!["* SEARCH 4294967295\r\n"; windows + 1];
+    let (mut session, written) = scan_script(&answers);
+    let scan = session
+        .uid_search_newest_scan_held(u32::MAX, 1, 100, &[], usize::MAX, span)
+        .await
+        .expect("scanned");
+    assert!(scan.unanswered && !scan.capped);
+    assert_eq!(sent(&written).lines().count(), windows);
+}
+
+/// #2681 self-review: a window that this reply's EXPUNGEs emptied may be
+/// answered empty: the folder holds nothing now, which is an answer.
+#[tokio::test]
+async fn an_empty_search_after_every_message_is_expunged_is_an_answer() {
+    let (mut session, _) =
+        scan_script(&["* 3 EXPUNGE\r\n* 2 EXPUNGE\r\n* 1 EXPUNGE\r\n* SEARCH\r\n"]);
+    let scan = session
+        .uid_search_newest_scan(3, 1, 10, &[], usize::MAX)
+        .await
+        .expect("scanned");
+    assert!(!scan.unanswered);
+    assert!(scan.uids.is_empty());
+}
+
 /// #1506 review: a gap wider than one round of windows doesn't hide what is
 /// below it: the scan goes on below where the first round stopped.
 #[tokio::test]
@@ -2186,6 +2303,35 @@ async fn many_malformed_copies_of_one_uid_are_reported_once_quickly() {
     let got = session.uid_fetch_headers(&[43]).await.expect("fetched");
     assert!(started.elapsed() < Duration::from_secs(30));
     assert_eq!(got.skipped, [Some(43)]);
+}
+
+/// #2709: a malformed flags reply for a UID outside what a flags fetch asked
+/// for (an unsolicited one from the server) owes the caller nothing; one for
+/// a UID it asked for, or with no UID, is still a skip. Both forms: a range
+/// and a set.
+#[tokio::test]
+async fn an_unsolicited_malformed_flags_reply_is_not_a_skip() {
+    let script = || {
+        Script::new()
+            .text("* 1 FETCH (UID 1 FLAGS (\\Seen))\r\n")
+            .text("* 9 FETCH (UID 1000 FLAGS ((\\Seen))\r\n")
+            .text("* 2 FETCH (UID 2 FLAGS ((\\Seen))\r\n")
+            .text("* 3 FETCH (FLAGS ((\\Seen))\r\n")
+            .text("A0001 OK done\r\n")
+    };
+    let (mut session, _) = script().session();
+    let got = session.uid_fetch_flags(1, 2, None).await.expect("range");
+    assert_eq!(got.skipped, [Some(2), None]);
+    assert_eq!(got.updates.len(), 1);
+    let (mut session, _) = script().session();
+    let got = session
+        .uid_fetch_flags_in(&[1, 2], None)
+        .await
+        .expect("set");
+    assert_eq!(got.skipped, [Some(2), None]);
+    let (mut session, _) = script().session();
+    let got = session.uid_fetch_flags_of(&[1, 2]).await.expect("list");
+    assert_eq!(got.skipped, [Some(2), None]);
 }
 
 // ---- #1511: over a cap while the server waits for our continuation -----
@@ -2720,7 +2866,8 @@ async fn an_esearch_answer_is_read_on_an_imap4rev2_server() {
 }
 
 /// #1753: an ESEARCH with no `ALL` is an answer: nothing matched (RFC 9051
-/// §6.4.4); so is one without the optional `(TAG ..)`. One for another
+/// §6.4.4), unless the set searched holds mail (#2681); so is one without
+/// the optional `(TAG ..)`. One for another
 /// command, in sequence numbers (no `UID`), or that counts matches or holds
 /// data it can't read without listing them, is not, and neither is no
 /// answer at all: the window's UIDs are unknown, not absent.
@@ -2739,12 +2886,27 @@ async fn only_this_commands_uid_esearch_answers_it() {
             vec![5],
         ),
     ] {
+        // No count: a scan by UID range, which can hold no message.
+        let mut session = rev2_scan_script(&[answer]);
+        let scan = session
+            .uid_search_newest_scan(0, 1, 1_000, &[], usize::MAX)
+            .await
+            .expect("scanned");
+        assert_eq!((scan.uids, scan.unanswered), (uids, false), "{answer:?}");
+    }
+    // #2681: a window of sequence numbers below `EXISTS` holds mail, so an
+    // empty answer for it is broken: unknown, not "nothing there".
+    for answer in [
+        "* ESEARCH (TAG \"A0001\") UID\r\n",
+        "* ESEARCH (TAG \"A0001\") UID COUNT 0\r\n",
+    ] {
         let mut session = rev2_scan_script(&[answer]);
         let scan = session
             .uid_search_newest_scan(100, 1, 1_000, &[], usize::MAX)
             .await
             .expect("scanned");
-        assert_eq!((scan.uids, scan.unanswered), (uids, false), "{answer:?}");
+        assert!(scan.uids.is_empty(), "{answer:?}");
+        assert!(scan.unanswered, "{answer:?}");
     }
     for answer in [
         "* ESEARCH (TAG \"A0009\") UID ALL 5\r\n",

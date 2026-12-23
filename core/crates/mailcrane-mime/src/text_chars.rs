@@ -68,6 +68,22 @@ pub fn draft_chars(text: &str) -> String {
         .collect()
 }
 
+/// Whether `text` shows nothing on one line (#2625): every character of its
+/// [`line_chars`], up to [`crate::limits::MAX_SHOWN_CHARS`], is whitespace,
+/// [`crate::is_invisible`] or a non-spacing mark ([`crate::is_non_spacing_mark`],
+/// #2648: with no letter to sit on, marks only float). A mark after a letter
+/// keeps the line, as the letter shows. Controls and bidi controls count as nothing,
+/// as `line_chars` drops them, and so does visible text pushed past the cut
+/// by invisible padding. A sender name that shows nothing gives way to the
+/// address wherever it is shown.
+#[must_use]
+pub fn line_shows_nothing(text: &str) -> bool {
+    line_chars(text)
+        .chars()
+        .take(crate::limits::MAX_SHOWN_CHARS)
+        .all(|c| c.is_whitespace() || crate::is_invisible(c) || crate::is_non_spacing_mark(c))
+}
+
 /// `text` as one line, such as a reply's or forward's Subject (#2549): as
 /// [`shown_chars`], but a character that breaks a line, and a tab, is a
 /// space, so a decoded `=0D=0A` can't start a header line of its own in a

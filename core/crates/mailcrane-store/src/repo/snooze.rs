@@ -499,35 +499,69 @@ fn from_row(r: &Row<'_>) -> Result<Snooze, StoreError> {
 /// prefixed with `$p` (`""` or `"m."`): the display name, unless it is blank
 /// or could claim an address or domain, then the address (`''` if none).
 ///
+/// Blank is what the SQL function [`SHOWS_NOTHING`] says (#2649): `NULL`,
+/// spaces, or a name of zero-width spaces, the Braille blank or a control,
+/// which shows nothing in the app but which SQL `TRIM` (spaces only) can't
+/// tell. The kept sender outlives the row, so the address is kept while it
+/// is known.
+///
 /// The store can't run the look-alike check (#1466,
 /// `mailcrane_core::phishing::display_name_warning`), and the kept sender
 /// outlives the row, so nothing could check it later. That check only fires
-/// on a name holding a dot, or a form its `normalise` maps to one (U+FF0E,
-/// U+FE52, U+3002), against an address with an `@`: any such name keeps the
-/// address instead. Honest names with a dot (`J. Smith`) are named by their
-/// address too, which is still who sent the message.
+/// on a name holding a dot, or a character its `normalise` maps to one
+/// ([`mailcrane_mime::holds_a_dot`], #2673, #2689), against an address with an `@`, and without one any
+/// address or domain in the name is a claim (#2665,
+/// `mailcrane_core::phishing::unbacked_claim`): any such name keeps the
+/// address instead, or `''` with none. Honest names with a dot (`J. Smith`)
+/// are named by their address too, which is still who sent the message.
 macro_rules! kept_sender_sql {
     ($p:literal) => {
         concat!(
-            "CASE WHEN NULLIF(TRIM(",
+            "CASE WHEN line_shows_nothing(",
             $p,
-            "from_name), '') IS NULL OR (instr(",
+            "from_name) OR has_a_dot(",
             $p,
-            "from_addr, '@') > 0 AND (instr(",
-            $p,
-            "from_name, '.') > 0 OR instr(",
-            $p,
-            "from_name, '\u{FF0E}') > 0 OR instr(",
-            $p,
-            "from_name, '\u{FE52}') > 0 OR instr(",
-            $p,
-            "from_name, '\u{3002}') > 0)) THEN COALESCE(",
+            "from_name) THEN COALESCE(",
             $p,
             "from_addr, '') ELSE TRIM(",
             $p,
             "from_name) END"
         )
     };
+}
+
+/// The SQL functions [`kept_sender_sql`] calls (#2649, #2673).
+const SHOWS_NOTHING: &str = "line_shows_nothing";
+const HAS_A_DOT: &str = "has_a_dot";
+
+/// Registers `line_shows_nothing(text)` on `conn` (#2649): 1 when
+/// [`mailcrane_mime::line_shows_nothing`] says the text shows nothing on one
+/// line, as the app's sender rows decide it (`mailcrane-ffi`'s `sender.rs`),
+/// so the notice's kept sender and the rows agree; 0 otherwise. Anything
+/// that isn't text (`NULL`, a blob) shows nothing.
+///
+/// Also `has_a_dot(text)` (#2673, #2689): 1 when the text holds a
+/// character that reads as a dot where it is, or a digit with a full stop
+/// ([`mailcrane_mime::holds_a_dot`]), what the core's look-alike check maps
+/// to `.`; 0 otherwise, and for anything that isn't text.
+pub(crate) fn register(conn: &rusqlite::Connection) -> rusqlite::Result<()> {
+    use rusqlite::functions::FunctionFlags;
+    use rusqlite::types::ValueRef;
+    let flags = FunctionFlags::SQLITE_UTF8 | FunctionFlags::SQLITE_DETERMINISTIC;
+    conn.create_scalar_function(SHOWS_NOTHING, 1, flags, |ctx| {
+        Ok(match ctx.get_raw(0) {
+            ValueRef::Text(text) => {
+                mailcrane_mime::line_shows_nothing(&String::from_utf8_lossy(text))
+            }
+            _ => true,
+        })
+    })?;
+    conn.create_scalar_function(HAS_A_DOT, 1, flags, |ctx| {
+        Ok(match ctx.get_raw(0) {
+            ValueRef::Text(text) => mailcrane_mime::holds_a_dot(&String::from_utf8_lossy(text)),
+            _ => false,
+        })
+    })
 }
 
 /// Subject and sender of message row ?1, for a snooze's snapshot (#1386):

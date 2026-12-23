@@ -315,7 +315,7 @@ fn text_state_upgrade_from_0060_backfills_downloaded_bodies() -> R {
          PRAGMA user_version = 60;",
     )?;
     let store = Store::open(&path)?;
-    assert_eq!(store.schema_version()?, 72);
+    assert_eq!(store.schema_version()?, 73);
     let conn = Connection::open(&path)?;
     let state = |id: MessageId| -> Result<i64, rusqlite::Error> {
         conn.query_row(

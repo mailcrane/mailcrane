@@ -341,6 +341,142 @@ fn a_blank_sender_name_falls_back_to_the_address() -> R {
     Ok(())
 }
 
+/// Names that show nothing on one line (`mailcrane_mime::line_shows_nothing`:
+/// a zero-width space, the Braille blank, a control, 10,000 invisible
+/// characters, or visible text pushed past the 998-char cut).
+fn names_that_show_nothing() -> Vec<String> {
+    vec![
+        "\u{200b}".into(),
+        "\u{2800}\u{a0}".into(),
+        "\u{1b}".into(),
+        "\u{200b}".repeat(10_000),
+        format!("{}Bob", "\u{2800}".repeat(1_000)),
+    ]
+}
+
+/// #2649: a name that shows nothing keeps the address when the snooze is
+/// saved, so the notice still names the sender after the row is gone; and
+/// the wake-time fallback to a Snoozed row follows the same rule.
+#[test]
+fn a_sender_name_that_shows_nothing_is_kept_as_the_address() -> R {
+    for name in names_that_show_nothing() {
+        let shown: String = name.escape_unicode().take(60).collect();
+        let store = Store::open_in_memory()?;
+        let a = account(&store)?;
+        // The row is gone once the snooze is done: only the snapshot is left.
+        snoozed_from_inbox(
+            &store,
+            a,
+            "<m1@example.org>",
+            Some(&name),
+            Some("dev@example.org"),
+        )?;
+        let kept = store.get_snooze(a, "<m1@example.org>")?.ok_or("snooze")?;
+        assert_eq!(kept.sender, "dev@example.org", "{shown}");
+        store.take_due_snoozes(WAKE)?;
+        let notices = store.pending_snooze_notices(WAKE)?;
+        assert_eq!(notices[0].sender, "dev@example.org", "{shown}");
+
+        // A snooze with no snapshot, read from its Snoozed row at the wake.
+        let store = Store::open_in_memory()?;
+        let a = account(&store)?;
+        snoozed(&store, a, "<m1@example.org>")?;
+        snoozed_row(&store, a, "<m1@example.org>", Some(&name))?;
+        store.take_due_snoozes(WAKE)?;
+        assert_eq!(
+            store.pending_snooze_notices(WAKE)?[0].sender,
+            "bob@example.net",
+            "{shown}"
+        );
+    }
+    Ok(())
+}
+
+/// #2649: a name with a visible character is kept as it is, joiners, RTL
+/// text and emoji included; a name that shows nothing with no address
+/// keeps nothing, as before.
+#[test]
+fn a_visible_sender_name_is_kept_as_it_is() -> R {
+    for name in [
+        "\u{1f469}\u{200d}\u{1f4bb} Dev",
+        "\u{0645}\u{06cc}\u{200c}\u{062e}\u{0648}\u{0627}\u{0647}\u{0645}",
+        "\u{05d3}\u{05e0}\u{05d4}",
+    ] {
+        let store = Store::open_in_memory()?;
+        let a = account(&store)?;
+        snoozed_from_inbox(
+            &store,
+            a,
+            "<m1@example.org>",
+            Some(name),
+            Some("dev@example.org"),
+        )?;
+        let kept = store.get_snooze(a, "<m1@example.org>")?.ok_or("snooze")?;
+        assert_eq!(kept.sender, name);
+    }
+    let store = Store::open_in_memory()?;
+    let a = account(&store)?;
+    snoozed_from_inbox(&store, a, "<m1@example.org>", Some("\u{200b}"), None)?;
+    let kept = store.get_snooze(a, "<m1@example.org>")?.ok_or("snooze")?;
+    assert_eq!(kept.sender, "");
+    Ok(())
+}
+
+/// #2665: with no usable address, a name holding an address or a domain is
+/// a claim nothing backs, so the snooze keeps the address (or nothing), as
+/// the list rows show it.
+#[test]
+fn a_dotted_name_without_an_address_is_not_kept() -> R {
+    for (addr, want) in [(None, ""), (Some("no-at-sign"), "no-at-sign")] {
+        // #2673: a dot IDNA separates labels at, or a look-alike, too.
+        for name in [
+            "security@yourbank.example",
+            "yourbank.example",
+            "yourbank\u{FF61}example",
+            "security@yourbank\u{2024}example",
+            // #2689: a look-alike where it reads as a dot, a digit with a
+            // full stop, a middle dot.
+            "yourbank\u{06F0}example",
+            "security@yourbank\u{200B}\u{A4F8}example",
+            "office36\u{248C}com",
+            "yourbank\u{00B7}example",
+            "yourbank\u{30FB}example",
+            "yourbank\u{2219}example",
+            // #2689 self-review: l·l in an address, a zero under a mark,
+            // a zero a bidi override moves between Latin letters.
+            "security@paypal\u{00B7}lu",
+            // #2700 review: a fullwidth or small `@` makes an address too.
+            "security\u{FF20}paypal\u{00B7}lu",
+            "info\u{FE6B}\u{4F8B}\u{3048}\u{30FB}\u{30B3}\u{30E0}",
+            "yourbank\u{06F0}\u{0670}example",
+            "security@yourbank\u{202E}elpmaxe\u{0660}\u{202C}\u{060C}",
+        ] {
+            let store = Store::open_in_memory()?;
+            let a = account(&store)?;
+            snoozed_from_inbox(&store, a, "<m1@example.org>", Some(name), addr)?;
+            let kept = store.get_snooze(a, "<m1@example.org>")?.ok_or("snooze")?;
+            assert_eq!(kept.sender, want, "{name:?} <{addr:?}>");
+        }
+    }
+    // A dot look-alike that is a digit or a letter is no dot (#2673): an
+    // Arabic name with a zero is kept. So is a middle dot where a name
+    // writes it (#2689): Catalan l·l, a Japanese name.
+    for name in [
+        "Alice Example",
+        "\u{0645}\u{062A}\u{062C}\u{0631} \u{0662}\u{0660}\u{0662}\u{0664}",
+        "Gemma Col\u{00B7}lecci\u{00F3}",
+        "\u{30B8}\u{30E7}\u{30F3}\u{30FB}\u{30B9}\u{30DF}\u{30B9}",
+        "\u{5217}\u{592B}\u{00B7}\u{6258}\u{5C14}\u{65AF}\u{6CF0}",
+    ] {
+        let store = Store::open_in_memory()?;
+        let a = account(&store)?;
+        snoozed_from_inbox(&store, a, "<m1@example.org>", Some(name), None)?;
+        let kept = store.get_snooze(a, "<m1@example.org>")?.ok_or("snooze")?;
+        assert_eq!(kept.sender, name);
+    }
+    Ok(())
+}
+
 /// #1386: snoozing again keeps the snapshot where the new one has nothing,
 /// and takes the new text where it has some.
 #[test]
@@ -1164,7 +1300,7 @@ fn migration_0056_keeps_every_notice_and_starts_new_ids_after_1000() -> R {
     let before = notice_rows(&path)?;
     assert_eq!(before.len(), 2);
     let store = Store::open(&path)?;
-    assert_eq!(store.schema_version()?, 72);
+    assert_eq!(store.schema_version()?, 73);
     assert_eq!(notice_rows(&path)?, before, "every row kept, with its id");
     let index: i64 = rusqlite::Connection::open(&path)?.query_row(
         "SELECT count(*) FROM sqlite_master \

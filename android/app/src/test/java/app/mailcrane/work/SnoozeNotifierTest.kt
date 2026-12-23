@@ -8,6 +8,7 @@ import androidx.core.app.NotificationCompat
 import androidx.test.core.app.ApplicationProvider
 import app.mailcrane.R
 import app.mailcrane.core.WokenMessage
+import app.mailcrane.notify.ContentPosts
 import app.mailcrane.settings.AppSettings
 import app.mailcrane.settings.FakeAppSettings
 import app.mailcrane.widget.EXTRA_ACCOUNT_ID
@@ -164,6 +165,21 @@ class SnoozeNotifierTest {
         manager.cancelAll()
         SnoozeNotifier.withdrawShownContent(context)
         assertFalse(SnoozeNotifier.notificationId(31) in SnoozeNotifier.idsPostedWithContent())
+    }
+
+    @Test
+    fun aNoticePostedWithContentBeforeARestartIsStillTakenAway() {
+        // #2635: snoozed by the user in the shade (so not listed) and the process restarted: only the list
+        // kept on disk still names it.
+        SnoozeNotifier.notify(context, listOf(woken(32)))
+        manager.cancelAll()
+        SnoozeNotifier.forgetPostsForTest()
+        val id = SnoozeNotifier.notificationId(32)
+        assertEquals(setOf(id), ContentPosts.ids(context, ContentPosts.Kind.SNOOZE))
+
+        SnoozeNotifier.withdrawShownContent(context)
+
+        assertEquals(emptySet<Int>(), ContentPosts.ids(context, ContentPosts.Kind.SNOOZE))
     }
 
     @Test

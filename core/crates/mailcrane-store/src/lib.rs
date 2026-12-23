@@ -122,6 +122,7 @@ impl Store {
         let mut conn = Connection::open(path.as_ref())?;
         conn.busy_timeout(BUSY_TIMEOUT)?;
         colour::register(&conn)?;
+        repo::register_shows_nothing(&conn)?;
         // Check before any pragma that could write to the file.
         let found = migrate::check_version(&conn, migrate::MIGRATIONS)?;
         conn.pragma_update(None, "journal_mode", "WAL")?;
@@ -157,6 +158,7 @@ impl Store {
         let mut conn = Connection::open_in_memory()?;
         conn.busy_timeout(BUSY_TIMEOUT)?;
         colour::register(&conn)?;
+        repo::register_shows_nothing(&conn)?;
         conn.pragma_update(None, "foreign_keys", "ON")?;
         migrate::run(&mut conn, migrate::MIGRATIONS)?;
         Ok(Store {

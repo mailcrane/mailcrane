@@ -432,11 +432,11 @@ a step 2") "a blank line in a test's output is kept:`n$($r.Out)"
     Check ($n -ge 1 -and (($matrixShards -join ',') -ceq ((1..$n) -join ',')) -and $ci -match 'name: fleet \(\$\{\{ matrix\.shard \}\}/' + $n + '\)') "ci.yml's fleet job: -Shards ($n), the matrix ($($matrixShards -join ',')) and the job name agree"
     if ($n -lt 1) { Write-Host "FAIL: could not read ci.yml's fleet job shard count (-Shards, matrix, name)"; $failed++; $n = 1 }
     $plan = 1..$n | ForEach-Object { Invoke-Runner $PSScriptRoot 20 -Shard $_ -Shards $n -Extra '-PlanOnly' }
-    $planned = @([regex]::Matches($plan[0].Out, "(?m)^shard \d of ${n}: \d+ files, about (\d+) s") | ForEach-Object { [int]$_.Groups[1].Value })
+    $planned = @([regex]::Matches($plan[0].Out, "(?m)^shard \d+ of ${n}: \d+ files, about (\d+) s") | ForEach-Object { [int]$_.Groups[1].Value })
     $onDisk = @(Get-ChildItem -LiteralPath $PSScriptRoot -File | Where-Object { $_.Name -like '*.test.ps1' -or $_.Name -like 'test-*.ps1' } | ForEach-Object { $_.Name } | Sort-Object)
     $noEntry = @($onDisk | Where-Object { -not (Test-Path -LiteralPath (Join-Path $PSScriptRoot "test-times.d\$_.json") -PathType Leaf) })
     Check ($planned.Count -eq $n -and @($planned | Where-Object { $_ -gt $ceiling }).Count -eq 0) "each of the real folder's $n shards is planned at most $ceiling s ($($planned -join ', ')); tests with no file in scripts/fleet/test-times.d weigh the median; add their measured seconds (a CI run's '-- <name> <n> s' lines): $($noEntry -join ', ')"
-    $listed = @([regex]::Matches($plan[0].Out, '(?m)^plan: shard \d (\S+) ') | ForEach-Object { $_.Groups[1].Value } | Sort-Object)
+    $listed = @([regex]::Matches($plan[0].Out, '(?m)^plan: shard \d+ (\S+) ') | ForEach-Object { $_.Groups[1].Value } | Sort-Object)
     Check (($listed -join '|') -ceq ($onDisk -join '|') -and @($listed | Select-Object -Unique).Count -eq $listed.Count) "the plan covers the folder's test files, each once ($($listed.Count) planned, $($onDisk.Count) on disk)"
     Check ($plan[0].Out -eq $plan[1].Out) "the plan is the same whichever shard asks"
 

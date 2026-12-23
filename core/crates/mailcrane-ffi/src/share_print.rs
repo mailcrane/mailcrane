@@ -9,8 +9,8 @@ use mailcrane_store::{BodyState, MessageId, Store};
 use std::sync::Arc;
 
 use crate::messages::{
-    display_line, get_message_with, html_document, MessageAddress, MessageBody, MessageDetail,
-    Protected, ProtectedBody,
+    display_line, html_document, read_message, MessageAddress, MessageBody, MessageDetail,
+    Protected, ProtectedBody, StoredAddresses,
 };
 use crate::sync::{SyncErrorKind, SyncFailure};
 
@@ -127,7 +127,8 @@ pub struct PrintLabels {
 /// Content-Security-Policy and `cid:` rewrite, and remote images only when
 /// `allow_remote` or the sender is trusted), with its folded quote unfolded
 /// and a header block at the top: Subject, From, To, Cc and Date, labelled
-/// and dated by `labels`, escaped. A plain-text message is its escaped text
+/// and dated by `labels`, escaped. From shows the address alone when the
+/// reader's banner would flag the name (#2676). A plain-text message is its escaped text
 /// in a `<pre>`. `None` when the body isn't downloaded, or the message is
 /// gone. It opens the message as the reader does, with the same store
 /// writes. Unwrapping a secret key may block, so call this off the main thread.
@@ -149,14 +150,14 @@ fn print_document_with(
     labels: &PrintLabels,
     kw: Option<&Arc<dyn KeyWrap>>,
 ) -> Result<Option<String>, SyncFailure> {
-    let detail = match get_message_with(db_path, message_id, allow_remote, kw) {
-        Ok(detail) => detail,
+    let (detail, stored) = match read_message(db_path, message_id, allow_remote, kw) {
+        Ok(read) => read,
         Err(SyncFailure::Failed {
             kind: SyncErrorKind::MessageGone,
         }) => return Ok(None),
         Err(e) => return Err(e),
     };
-    let header = print_header(&detail, labels);
+    let header = print_header(&detail, &stored, labels);
     // The reader's rule (`get_message`): a trusted sender's images load as a one-off load's do.
     let allow_remote = allow_remote || detail.images_allowed;
     Ok(match detail.body {
@@ -207,7 +208,14 @@ fn with_header(doc: &str, header: &str, quoted: Option<&str>) -> String {
 /// value escaped. The table takes its direction from its first label, in the
 /// app's language, so a right-to-left app prints the labels on the right; each
 /// value takes its own.
-fn print_header(d: &MessageDetail, labels: &PrintLabels) -> String {
+///
+/// The addresses are the stored ones, hidden characters marked (#2672
+/// self-review): the reader may show only an address's real domain, or
+/// none, where it claims another organisation by itself, but a printout is
+/// a record of what the message says. The From name is the rows' (#2676):
+/// one that claims another organisation is left out, as the printout has
+/// no banner to warn about it.
+fn print_header(d: &MessageDetail, stored: &StoredAddresses, labels: &PrintLabels) -> String {
     let mut rows = String::new();
     let mut row = |label: &str, value: &str| {
         if !value.is_empty() {
@@ -221,9 +229,13 @@ fn print_header(d: &MessageDetail, labels: &PrintLabels) -> String {
         }
     };
     row(&labels.subject, &d.subject);
-    row(&labels.from, &address_text(&d.from));
-    row(&labels.to, &address_list(&d.to));
-    row(&labels.cc, &address_list(&d.cc));
+    let from = MessageAddress {
+        name: stored.from_name.clone(),
+        email: stored.from.clone(),
+    };
+    row(&labels.from, &address_text(&from));
+    row(&labels.to, &address_list(&stored.to));
+    row(&labels.cc, &address_list(&stored.cc));
     row(&labels.date, &labels.date_text);
     format!(
         "<table dir=\"auto\" style=\"border-collapse:collapse;margin:0 0 8px 0\">{rows}</table>\

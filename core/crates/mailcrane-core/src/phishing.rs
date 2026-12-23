@@ -15,7 +15,10 @@ use mailcrane_mime::ParsedMessage;
 
 mod display_name;
 
-pub use display_name::{display_name_warning, DisplayNameWarning};
+pub use display_name::{
+    address_claim_warning, address_organisation, display_name_warning, real_domain, self_claim,
+    unbacked_claim, DisplayNameWarning,
+};
 pub use mailcrane_mime::auth::AuthResult;
 
 /// What the authentication chip says.
@@ -40,8 +43,9 @@ pub struct SenderCheck {
     pub auth: AuthSummary,
     /// What to show; `None` when `trusted` is `false` (show nothing).
     pub verdict: Option<AuthVerdict>,
-    /// The From name shows an address or domain from another organisation
-    /// than the real From address (rule C). Independent of `trusted`.
+    /// The From name, or the From address itself before its last `@`
+    /// (#2672), shows an address or domain from another organisation than
+    /// the real From address (rule C). Independent of `trusted`.
     pub display_name_warning: Option<DisplayNameWarning>,
 }
 
@@ -90,8 +94,12 @@ pub fn sender_check_for(
         trusted: trusted.is_some(),
         verdict: trusted.map(|_| verdict(&auth)),
         auth,
-        display_name_warning: from
-            .and_then(|a| display_name_warning(a.name.as_deref().unwrap_or_default(), &a.email)),
+        // A name's claim first; else the address's own, through a second
+        // `@` (#2672 review), which no name check sees.
+        display_name_warning: from.and_then(|a| {
+            display_name_warning(a.name.as_deref().unwrap_or_default(), &a.email)
+                .or_else(|| address_claim_warning(&a.email))
+        }),
     }
 }
 

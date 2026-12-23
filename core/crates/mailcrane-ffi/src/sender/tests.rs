@@ -17,6 +17,9 @@ fn a_look_alike_name_is_dropped() {
         ("yourbank.example", REAL, ""),
         ("SECURITY@YourBank.Example", REAL, ""),
         ("security＠yourbank。example", REAL, ""),
+        // #2673: the halfwidth ideographic full stop and a look-alike.
+        ("security@yourbank\u{FF61}example", REAL, ""),
+        ("yourbank\u{2024}example", REAL, ""),
         ("security@your\u{200B}bank.example", REAL, ""),
         ("\"security@yourbank.example\"", REAL, ""),
         ("<security@yourbank.example>", REAL, ""),
@@ -29,13 +32,41 @@ fn a_look_alike_name_is_dropped() {
             "noreply@mail.example.org",
             "billing@example.org",
         ),
-        // No usable address: nothing to compare with, the name stays.
-        (LOOK_ALIKE, "", LOOK_ALIKE),
-        (LOOK_ALIKE, "no-at-sign", LOOK_ALIKE),
+        // No usable address: nothing backs the claim, so it isn't shown
+        // either (#2665).
+        (LOOK_ALIKE, "", ""),
+        (LOOK_ALIKE, "no-at-sign", ""),
         ("", REAL, ""),
     ];
     for &(name, addr, want) in table {
         assert_eq!(shown_sender_name(name, addr), want, "{name:?} <{addr}>");
+    }
+}
+
+/// #2665: a name with no address beside it can't claim an address or a
+/// domain; an ordinary name stays, joiners and right-to-left text included.
+#[test]
+fn a_name_with_no_address_cannot_claim_one() {
+    for name in [
+        LOOK_ALIKE,
+        "yourbank.example",
+        "YourBank.Example.",
+        "Security <security@yourbank.example>",
+        "\u{202E}elpmaxe.knabruoy",
+    ] {
+        assert_eq!(shown_sender_name(name, ""), "", "{name:?}");
+        assert_eq!(sender_label(Some(name), None), "", "{name:?}");
+    }
+    for name in [
+        "Alice Example",
+        "Mr. Smith",
+        "می\u{200c}خواهم",
+        "क्\u{200d}ष",
+        "مُحَمَّد",
+        "עברית",
+    ] {
+        assert_eq!(shown_sender_name(name, ""), name, "{name:?}");
+        assert_eq!(sender_label(Some(name), None), name, "{name:?}");
     }
 }
 
@@ -307,6 +338,113 @@ fn the_reader_shows_a_hidden_character_in_the_address() {
     assert_eq!(m.from.name, "Ceo");
 }
 
+/// #2665: with no usable address, the reader drops a name that claims one;
+/// an ordinary name stays. With no body there is no banner either, so a
+/// look-alike beside a real address goes too (#2674).
+#[test]
+fn the_reader_drops_a_claim_with_no_address() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let path = dir.path().join("m.db").to_string_lossy().into_owned();
+    let store = Store::open(&path).expect("store");
+    let folder = inbox(&store, account(&store));
+    let mut ids = Vec::new();
+    for (uid, name, addr) in [
+        (1, LOOK_ALIKE, ""),
+        (2, "yourbank.example", "no-at-sign"),
+        (3, "Alice Example", ""),
+        (4, LOOK_ALIKE, REAL),
+    ] {
+        ids.push(
+            store
+                .upsert_message_header(&header(folder, uid, name, addr))
+                .expect("insert"),
+        );
+    }
+    drop(store);
+    let names: Vec<String> = ids
+        .iter()
+        .map(|id| {
+            crate::messages::get_message(path.clone(), id.0, false)
+                .expect("message")
+                .from
+                .name
+        })
+        .collect();
+    assert_eq!(names, ["", "", "Alice Example", ""]);
+}
+
+/// #2674: a look-alike stays in the reader only beside its banner. With
+/// the header stored and no body there is no sender check, and a body whose
+/// own From claims nothing gives no banner: either way the name is dropped
+/// as in the rows.
+#[test]
+fn the_reader_drops_a_look_alike_without_its_banner() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let path = dir.path().join("m.db").to_string_lossy().into_owned();
+    let store = Store::open(&path).expect("store");
+    let folder = inbox(&store, account(&store));
+    let no_body = store
+        .upsert_message_header(&header(folder, 1, LOOK_ALIKE, REAL))
+        .expect("insert");
+    let honest = store
+        .upsert_message_header(&header(folder, 2, "Alice Example", REAL))
+        .expect("insert");
+    let with_body = store
+        .upsert_message_header(&header(folder, 3, LOOK_ALIKE, REAL))
+        .expect("insert");
+    let raw = format!("From: \"{LOOK_ALIKE}\" <{REAL}>\r\nSubject: Hi\r\n\r\nHi\r\n");
+    assert!(store
+        .store_body(with_body, raw.as_bytes(), 1)
+        .expect("body"));
+    // The stored header names the bank, but the body's own From doesn't: the
+    // check finds nothing, so no banner shows and the name goes.
+    let other_from = store
+        .upsert_message_header(&header(folder, 4, LOOK_ALIKE, REAL))
+        .expect("insert");
+    let plain = format!("From: Ceo <{REAL}>\r\nSubject: Hi\r\n\r\nHi\r\n");
+    assert!(store
+        .store_body(other_from, plain.as_bytes(), 1)
+        .expect("body"));
+    let two_froms = store
+        .upsert_message_header(&header(folder, 5, LOOK_ALIKE, REAL))
+        .expect("insert");
+    let raw = format!(
+        "From: \"{LOOK_ALIKE}\" <{REAL}>\r\nFrom: \"security@otherbank.example\" <{REAL}>\r\nSubject: Hi\r\n\r\nHi\r\n"
+    );
+    assert!(store
+        .store_body(two_froms, raw.as_bytes(), 1)
+        .expect("body"));
+    drop(store);
+    let read = |id: mailcrane_store::MessageId| {
+        crate::messages::get_message(path.clone(), id.0, false).expect("message")
+    };
+    let m = read(no_body);
+    assert!(m.sender_check.is_none());
+    assert_eq!((m.from.name.as_str(), m.from.email.as_str()), ("", REAL));
+    assert_eq!(read(honest).from.name, "Alice Example");
+    // With the banner, the name stays for it to name.
+    let m = read(with_body);
+    assert!(m.sender_check.is_some());
+    assert_eq!(m.from.name, LOOK_ALIKE);
+    // Two From headers: the parser reads the last, which claims another
+    // bank; the stored header names this one. The banner doesn't name the stored
+    // name's claim, so the name goes.
+    let m = read(two_froms);
+    assert_eq!(
+        m.sender_check
+            .and_then(|c| c.display_name_warning)
+            .map(|w| w.claimed)
+            .as_deref(),
+        Some("security@otherbank.example")
+    );
+    assert_eq!(m.from.name, "");
+    let m = read(other_from);
+    assert!(m
+        .sender_check
+        .is_some_and(|c| c.display_name_warning.is_none()));
+    assert_eq!(m.from.name, "");
+}
+
 #[test]
 fn notifications_show_the_real_address() {
     let store = Store::open_in_memory().expect("store");
@@ -336,6 +474,220 @@ fn notifications_show_the_real_address() {
     assert_eq!(n.sender, REAL);
 }
 
+/// #2672: an address with no organisation that shows one by itself
+/// (`<yourbank.example>`, `<security@yourbank.example@>`) is no sender in
+/// the label, the rows and the reader; an ordinary one still shows.
+#[test]
+fn an_address_claiming_a_domain_by_itself_is_no_sender() {
+    const CLAIMS: [&str; 2] = ["yourbank.example", "security@yourbank.example@"];
+    for addr in CLAIMS {
+        assert_eq!(sender_label(Some(""), Some(addr)), "", "{addr:?}");
+        assert_eq!(sender_label(None, Some(addr)), "", "{addr:?}");
+        // A name that claims nothing still shows.
+        assert_eq!(
+            sender_label(Some("Support Inc."), Some(addr)),
+            "Support Inc.",
+            "{addr:?}"
+        );
+    }
+    assert_eq!(sender_label(None, Some("no-at-sign")), "no-at-sign");
+    assert_eq!(sender_label(None, Some(REAL)), REAL);
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    let path = dir.path().join("m.db").to_string_lossy().into_owned();
+    let store = Store::open(&path).expect("store");
+    let folder = inbox(&store, account(&store));
+    let addrs = [CLAIMS[0], CLAIMS[1], REAL];
+    let ids: Vec<_> = (1..)
+        .zip(addrs)
+        .map(|(uid, addr)| {
+            store
+                .upsert_message_header(&header(folder, uid, "Support Inc.", addr))
+                .expect("insert")
+        })
+        .collect();
+    drop(store);
+    let mut rows: Vec<MessageSummary> = list_messages(path.clone(), folder.0, 0, 10).expect("list");
+    rows.sort_by_key(|r| r.id);
+    let shown: Vec<(&str, &str)> = rows
+        .iter()
+        .map(|r| (r.from_name.as_str(), r.from_addr.as_str()))
+        .collect();
+    assert_eq!(
+        shown,
+        [
+            ("Support Inc.", ""),
+            ("Support Inc.", ""),
+            ("Support Inc.", REAL)
+        ]
+    );
+    let emails: Vec<String> = ids
+        .iter()
+        .map(|id| {
+            crate::messages::get_message(path.clone(), id.0, false)
+                .expect("message")
+                .from
+                .email
+        })
+        .collect();
+    assert_eq!(emails, ["", "", REAL]);
+    // "Create rule" gets nothing for an address with no organisation
+    // (#2672 self-review): `contains yourbank.example` would catch the real
+    // bank's mail. An ordinary one is the stored address.
+    let rule_senders: Vec<String> = ids
+        .iter()
+        .map(|id| {
+            crate::messages::get_message(path.clone(), id.0, false)
+                .expect("message")
+                .rule_sender
+        })
+        .collect();
+    assert_eq!(rule_senders, ["", "", REAL]);
+}
+
+/// #2672 review: a hidden character after the last `@` makes the domain
+/// another organisation's, so the address still claims the bank's by itself.
+#[test]
+fn a_hidden_character_after_the_last_at_still_claims() {
+    const HIDDEN: &str = "security@yourbank.example@yourbank.example\u{AD}";
+    assert_eq!(shown_sender_addr(HIDDEN), "");
+    assert_eq!(sender_label(None, Some(HIDDEN)), "");
+    assert_eq!(reader_addr(HIDDEN), "yourbank.example\u{FFFD}");
+    assert_eq!(shown_sender_addr("yourbank.example@"), "");
+    assert_eq!(reader_addr("yourbank.example@"), "");
+}
+
+/// #2672 self-review: the reader reads the address's organisation as the
+/// claim check does, trimmed and with hidden characters marked: a domain of
+/// blanks or hidden characters only is none (no sender, no warning), and
+/// blanks around a real one aren't part of it.
+#[test]
+fn the_reader_reads_the_real_domain_as_the_check_does() {
+    for addr in [
+        "security@yourbank.example@\u{AD}",
+        "security@yourbank.example@ ",
+        "security@yourbank.example@\u{200B}",
+    ] {
+        assert_eq!(reader_addr(addr), "", "{addr:?}");
+        assert_eq!(phishing::address_claim_warning(addr), None, "{addr:?}");
+        assert_eq!(rule_addr(addr), "", "{addr:?}");
+    }
+    assert_eq!(
+        reader_addr("security@yourbank.example@attacker.example "),
+        "attacker.example"
+    );
+    assert_eq!(
+        rule_addr("security@yourbank.example@attacker.example"),
+        "security@yourbank.example@attacker.example"
+    );
+    assert_eq!(rule_addr("ana@example.org"), "ana@example.org");
+}
+
+/// #2672 self-review: the reader's To and Cc show an address that claims
+/// another organisation by itself as the sender's: its real domain, or
+/// nothing without one. One with no name and nothing to show is left out,
+/// not shown as an empty entry (#2672 review).
+#[test]
+fn the_readers_recipients_show_no_address_claim() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let path = dir.path().join("m.db").to_string_lossy().into_owned();
+    let store = Store::open(&path).expect("store");
+    let folder = inbox(&store, account(&store));
+    let id = store
+        .upsert_message_header(&header(folder, 1, "Ana", "ana@example.org"))
+        .expect("insert");
+    let raw = "From: Ana <ana@example.org>\r\n\
+               To: <yourbank.example>, Your Bank <\"security@yourbank.example\"@attacker.example>, Bob <bob@example.com>\r\n\
+               Cc: \"Support\" <yourbank.example>\r\n\
+               Subject: Hi\r\n\r\nHi\r\n";
+    assert!(store.store_body(id, raw.as_bytes(), 1).expect("body"));
+    drop(store);
+    let m = crate::messages::get_message(path, id.0, false).expect("message");
+    let to: Vec<(&str, &str)> =
+        m.to.iter()
+            .map(|a| (a.name.as_str(), a.email.as_str()))
+            .collect();
+    assert_eq!(
+        to,
+        [
+            ("Your Bank", "attacker.example"),
+            ("Bob", "bob@example.com")
+        ]
+    );
+    for a in &m.cc {
+        assert!(!a.email.contains("yourbank"), "{a:?}");
+    }
+}
+
+/// #2672 review: an address that claims the bank through a second `@`
+/// shows in the reader as its real domain, with a banner naming the claim,
+/// and not the address again; "Create rule" still gets the address.
+#[test]
+fn the_reader_shows_the_real_domain_of_an_address_claim() {
+    const CLAIM: &str = "security@yourbank.example@attacker.example";
+    let dir = tempfile::tempdir().expect("tempdir");
+    let path = dir.path().join("m.db").to_string_lossy().into_owned();
+    let store = Store::open(&path).expect("store");
+    let folder = inbox(&store, account(&store));
+    let mut ids = Vec::new();
+    for (uid, name) in [(1, "Your Bank"), (2, "yourbank.example")] {
+        let id = store
+            .upsert_message_header(&header(folder, uid, name, CLAIM))
+            .expect("insert");
+        let raw = format!(
+            "From: \"{name}\" <\"security@yourbank.example\"@attacker.example>\r\n\
+             Subject: Hi\r\n\r\nHi\r\n"
+        );
+        assert!(store.store_body(id, raw.as_bytes(), 1).expect("body"));
+        ids.push(id);
+    }
+    drop(store);
+    for (id, (claimed, in_address)) in ids.into_iter().zip([
+        ("security@yourbank.example", true),
+        // The name's claim: the banner's real sender is the domain too.
+        ("yourbank.example", false),
+    ]) {
+        let m = crate::messages::get_message(path.clone(), id.0, false).expect("message");
+        assert_eq!(m.from.email, "attacker.example");
+        assert_eq!(m.rule_sender, CLAIM);
+        let w = m
+            .sender_check
+            .and_then(|c| c.display_name_warning)
+            .expect("warns");
+        assert_eq!(w.claimed, claimed);
+        assert_eq!(w.actual, "attacker.example");
+        assert_eq!(w.in_address, in_address);
+    }
+}
+
+/// Self-review: an address padded past the warning's 320-character cut
+/// still has its real domain named in the banner.
+#[test]
+fn the_banner_names_the_domain_of_a_long_address_claim() {
+    let padded = format!(
+        "\"security@yourbank.example{}\"@attacker.example",
+        "x".repeat(400)
+    );
+    let dir = tempfile::tempdir().expect("tempdir");
+    let path = dir.path().join("m.db").to_string_lossy().into_owned();
+    let store = Store::open(&path).expect("store");
+    let folder = inbox(&store, account(&store));
+    let id = store
+        .upsert_message_header(&header(folder, 1, "Your Bank", &padded))
+        .expect("insert");
+    let raw = format!("From: Your Bank <{padded}>\r\nSubject: Hi\r\n\r\nHi\r\n");
+    assert!(store.store_body(id, raw.as_bytes(), 1).expect("body"));
+    drop(store);
+    let m = crate::messages::get_message(path, id.0, false).expect("message");
+    let w = m
+        .sender_check
+        .and_then(|c| c.display_name_warning)
+        .expect("warns");
+    assert!(w.in_address);
+    assert_eq!(w.actual, "attacker.example");
+    assert_eq!(m.from.email, "attacker.example");
+}
+
 /// Listing 500 rows with 4,096-character look-alike names stays quick: the
 /// check caps its input at 4,096 characters.
 #[test]
@@ -357,4 +709,85 @@ fn five_hundred_long_names_list_quickly() {
     assert!(rows.iter().all(|r| r.from_name.is_empty()));
     // Generous: a debug build on a loaded runner; the point is no blow-up.
     assert!(start.elapsed() < std::time::Duration::from_secs(10));
+}
+
+/// #2625: a name that shows nothing (only invisible characters, alone or
+/// with spaces) falls back to the address, as a blank one does; a name with
+/// visible text keeps the joiners its script needs.
+#[test]
+fn a_name_that_shows_nothing_falls_back_to_the_address() {
+    let joiners = "\u{200c}".repeat(10_000);
+    let padded_ana = format!("{joiners}Ana");
+    let only_joiners = format!("{joiners}\u{200d}");
+    let many_marks = "\u{300}".repeat(10_000);
+    let marks_then_ana = format!("{}Ana", "\u{300}".repeat(998));
+    // (name, address, label)
+    let table: &[(&str, &str, &str)] = &[
+        ("\u{200b}", REAL, REAL),
+        ("\u{200c}\u{200d}", REAL, REAL),
+        (" \u{200b} \u{2060}\u{feff} ", REAL, REAL),
+        ("\u{3164}\u{2800}", REAL, REAL),
+        (&only_joiners, "ana@example.org", "ana@example.org"),
+        ("", REAL, REAL),
+        ("   ", REAL, REAL),
+        // #2648: non-spacing marks (Mn) with no letter under them only float.
+        ("\u{336}\u{336}\u{300}", REAL, REAL),
+        ("\u{300}", REAL, REAL),
+        ("\u{345}", REAL, REAL),
+        ("\u{93c}\u{94d}", REAL, REAL),
+        ("\u{64b}\u{651}", REAL, REAL),
+        (" \u{200b}\u{301} ", REAL, REAL),
+        (&many_marks, REAL, REAL),
+        // The line's 998-character cut leaves only marks, so the address shows.
+        (&marks_then_ana, "ana@example.org", "ana@example.org"),
+        // A letter keeps its marks: before it or after it, the line shows.
+        ("e\u{301}", "a@example.org", "e\u{301}"),
+        ("\u{300}A", "a@example.org", "\u{300}A"),
+        ("हिन्दी", "a@example.in", "हिन्दी"),
+        ("مُحَمَّد", "a@example.sa", "مُحَمَّد"),
+        ("ก็", "a@example.th", "ก็"),
+        ("Vie\u{323}\u{302}t", "a@example.vn", "Vie\u{323}\u{302}t"),
+        // Only Mn counts, as in the app: a spacing mark (Mc) and an enclosing
+        // mark (Me) alone stay a name, today's result, pinned.
+        ("\u{93e}", "a@example.in", "\u{93e}"),
+        ("\u{20dd}", "a@example.org", "\u{20dd}"),
+        // Visible text stays, with the joiners it needs.
+        ("Ana", "ana@example.org", "Ana"),
+        ("می\u{200c}خواهم", "a@example.ir", "می\u{200c}خواهم"),
+        ("क्\u{200d}ष", "a@example.in", "क्\u{200d}ष"),
+        ("👩\u{200d}💻", "a@example.org", "👩\u{200d}💻"),
+    ];
+    for &(name, addr, want) in table {
+        assert_eq!(
+            sender_label(Some(name), Some(addr)),
+            want,
+            "{name:?} <{addr}>"
+        );
+        let shown = shown_sender_name(name, addr);
+        if want == addr {
+            assert_eq!(shown, "", "{name:?}: the list row's name is blank too");
+        } else {
+            assert_eq!(shown, want, "{name:?}");
+        }
+    }
+    // A visible name pushed past the line's 998-character cut by invisible
+    // padding (same organisation, so the name isn't dropped as a look-alike):
+    // what would show is padding only, so the address shows.
+    assert_eq!(
+        sender_label(Some(&padded_ana), Some("ana@example.org")),
+        "ana@example.org"
+    );
+    assert_eq!(shown_sender_name(&padded_ana, "ana@example.org"), "");
+    // #2648: a name of marks only, with no address to fall back to.
+    assert_eq!(sender_label(Some("\u{336}\u{300}"), None), "");
+    // An invisible address isn't blank: each hidden character shows as
+    // U+FFFD (#2561), so the label never looks empty.
+    assert_eq!(
+        sender_label(Some("\u{336}\u{300}"), Some("\u{200b}")),
+        "\u{fffd}"
+    );
+    assert_eq!(sender_label(None, None), "");
+    assert_eq!(name_line("\u{336}\u{336}\u{300}"), "");
+    assert_eq!(name_line(&many_marks), "");
+    assert_eq!(name_line("e\u{301}"), "e\u{301}");
 }

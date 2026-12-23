@@ -13,12 +13,14 @@ pub mod autocrypt;
 pub mod bidi;
 pub mod build;
 pub mod calendar;
+mod dots;
 pub mod filename;
 mod headers;
 mod invisible;
 pub mod joiner;
 pub mod limits;
 pub mod listed;
+mod marks;
 mod model;
 pub mod org;
 pub mod protected;
@@ -35,8 +37,8 @@ use mail_parser::{MessageParser, PartFlags, PartKind};
 
 pub use address::{
     address_chars, address_chars_cut, check_addr_spec, hidden_in_address, idn_joiners_kept,
-    is_idn_joiner, parse_address_list, split_address_list, AddressEntry, AddressProblem,
-    InvalidAddress, SplitList,
+    is_idn_joiner, parse_address_list, reads_as_dot, split_address_list, AddressEntry,
+    AddressProblem, InvalidAddress, SplitList, DOT_LOOKALIKES, IDNA_DOTS,
 };
 pub use bidi::{
     is_bidi_control, is_bidi_override, is_right_to_left_letter, name_reorders, strip_bidi,
@@ -48,6 +50,7 @@ pub use build::{
     smime_signed_message, AddressField, BuildError, CalendarPart, DispositionReport, MessageParts,
     OutgoingAttachment, OutgoingMessage, TransferEncoding, MAX_ATTACHMENT_BYTES,
 };
+pub use dots::{digit_full_stop, holds_a_dot, map_dots, map_dots_as, reorders_text};
 pub use filename::safe_filename;
 pub use invisible::{is_default_ignorable, is_invisible};
 pub use joiner::{is_kept_joiner, is_kept_variation_selector, joiner_in_word};
@@ -55,10 +58,13 @@ pub use listed::{
     card_part, cid_url, forwarded_part_ids, is_listed, listed, listed_in_order, listed_part_ids,
     mentions_pgp, mentions_smime, protocol_parts, shown_html, CID_URL_PREFIX, SHOWN_IMAGE_TYPES,
 };
+pub use marks::is_non_spacing_mark;
 pub use model::{Address, AttachmentInfo, Disposition, ParsedMessage, Priority, UnsanitisedHtml};
 pub use quote::{split_html_quote, split_plain_quote};
 pub use snippet::{html_snippet, looks_like_html};
-pub use text_chars::{draft_chars, line_chars, own_chars, own_line_chars, shown_chars};
+pub use text_chars::{
+    draft_chars, line_chars, line_shows_nothing, own_chars, own_line_chars, shown_chars,
+};
 
 /// The priority given by `X-Priority`, `Importance` and `Priority` header
 /// values (#264): for clients that get the header values on their own, as

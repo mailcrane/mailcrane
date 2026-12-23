@@ -71,6 +71,13 @@ function Get-OwnerWindowEnd([string] $Edition, [datetime] $At) {
     $today7 = [datetime]::SpecifyKind($at.Date.AddHours(7), [DateTimeKind]::Utc)
     if ($at -ge $today7) { return $today7 } else { return $today7.AddDays(-1) }
 }
+# #2687: a daily report started before 07:00 UTC would report the previous day's window. True only for the daily
+# edition, a UTC time before that UTC day's 07:00, with neither -AllowEarly nor -Since (a dry run over a chosen day).
+function Test-OwnerDailyTooEarly([string] $Edition, [datetime] $At, [switch] $AllowEarly, [bool] $HasSince = $false) {
+    if ($Edition -ne 'daily' -or $AllowEarly -or $HasSince) { return $false }
+    $at = $At.ToUniversalTime()
+    return ($at -lt [datetime]::SpecifyKind($at.Date.AddHours(7), [DateTimeKind]::Utc))
+}
 function Get-OwnerWindow([string] $Edition, [datetime] $At, $Previous) {
     $at = $At.ToUniversalTime()
     if ($Edition -eq 'daily') {

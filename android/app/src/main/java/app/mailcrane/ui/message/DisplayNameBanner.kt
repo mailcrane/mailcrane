@@ -24,8 +24,8 @@ import app.mailcrane.ui.text.isolate
 import app.mailcrane.ui.text.ltrIsolate
 
 /**
- * Warns above the body when the From name shows an address or domain from another organisation
- * than the real sender (M5-07). The core decides; this only shows its two strings.
+ * Warns above the body when the From name, or the From address itself before its last @ (#2672), shows
+ * an address or domain from another organisation than the real sender (M5-07). The core decides; this only shows its two strings.
  */
 @Composable
 internal fun DisplayNameBanner(warning: DisplayNameWarning?) {
@@ -59,7 +59,12 @@ internal fun DisplayNameBanner(warning: DisplayNameWarning?) {
                 Text(
                     text =
                         stringResource(
-                            R.string.message_display_name_warning,
+                            // The claim may be in the address itself, before its last @ (#2672 review).
+                            if (warning.inAddress) {
+                                R.string.message_address_claim_warning
+                            } else {
+                                R.string.message_display_name_warning
+                            },
                             isolate(warning.claimed),
                             ltrIsolate(warning.actual),
                         ),

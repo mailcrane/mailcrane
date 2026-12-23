@@ -246,13 +246,9 @@ pub fn protect(
     // that can refuse the send has been checked.
     let signer = |row: Option<&PgpKeyRow>| -> Result<_, ProtectError> {
         match row {
-            // Judged by the stored public row's signatures, the ones `can_sign_with` read: a
-            // renewed expiry imported as a public key only must not be refused here.
-            Some(row) => Ok(Some(
-                secret_key(store, kw, &row.fingerprint)?
-                    .with_public_signatures(&row.public_key)
-                    .map_err(PgpError::from)?,
-            )),
+            // `secret_key` carries the stored public row's signatures, the ones `can_sign_with`
+            // read (#2664): a renewed expiry imported as a public key only isn't refused here.
+            Some(row) => Ok(Some(secret_key(store, kw, &row.fingerprint)?)),
             None => Ok(None),
         }
     };

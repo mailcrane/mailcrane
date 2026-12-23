@@ -216,6 +216,38 @@ fn fullwidth_and_ideographic_dots_in_text_are_dots() {
     }
 }
 
+/// #2689 self-review: the middle dots and the digits with a full stop
+/// hide a host in link text as they do in a sender name.
+#[test]
+fn middle_dots_and_digit_full_stops_in_text_are_dots() {
+    for (text, host) in [
+        ("paypal\u{2219}com", "https://paypal.com/"),
+        ("paypal\u{00B7}com", "https://paypal.com/"),
+        ("office36\u{248C}com", "https://office365.com/"),
+        ("yourbank\u{06F0}example", "https://yourbank.example/"),
+    ] {
+        assert!(
+            has_mismatch(&warns("https://example.net/", Some(text))),
+            "{text}"
+        );
+        assert!(!has_mismatch(&warns(host, Some(text))), "{text}");
+    }
+}
+
+/// #2700 review: text naming the link's own Catalan host, as written, is
+/// no mismatch; the same text on another site's link is.
+#[test]
+fn an_own_idn_host_in_the_text_is_no_mismatch() {
+    assert!(!has_mismatch(&warns(
+        "https://col\u{00B7}legi.cat/",
+        Some("col\u{00B7}legi.cat")
+    )));
+    assert!(has_mismatch(&warns(
+        "https://example.net/",
+        Some("col\u{00B7}legi.cat")
+    )));
+}
+
 #[test]
 fn user_info_tricks() {
     for (href, host) in [

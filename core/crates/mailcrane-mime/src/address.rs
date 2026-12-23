@@ -256,6 +256,55 @@ fn shows_hidden(address: &str) -> bool {
 /// most a few hundred code points of 4 bytes or fewer.
 const MAX_IDN_DOMAIN_BYTES: usize = 1024;
 
+/// The dots other than `.` that IDNA treats as label separators (UTS #46):
+/// ideographic, fullwidth and halfwidth full stops.
+pub const IDNA_DOTS: [char; 3] = ['\u{3002}', '\u{FF0E}', '\u{FF61}'];
+
+/// Characters drawn as a full stop that aren't one (#976, and #990 review):
+/// the ones Unicode's `confusables.txt` maps to `.`. One dot leader, small
+/// full stop, Syriac supralinear and sublinear full stops, Vai full stop,
+/// Kharoshthi punctuation dot, Arabic-Indic and extended Arabic-Indic zero,
+/// Lisu tone mark, and the word separator middle dot.
+pub const DOT_LOOKALIKES: [char; 10] = [
+    '\u{2024}',
+    '\u{FE52}',
+    '\u{0701}',
+    '\u{0702}',
+    '\u{A60E}',
+    '\u{10A50}',
+    '\u{0660}',
+    '\u{06F0}',
+    '\u{A4F8}',
+    '\u{2E31}',
+];
+
+/// The [`DOT_LOOKALIKES`] that are letters or digits, not punctuation: the
+/// Arabic-Indic and extended Arabic-Indic zeros and the Lisu tone mark.
+/// They are written in ordinary names and numbers, and IDNA allows them in
+/// a label, so they are no dot in a name (#2673 self-review).
+const DOT_LOOKALIKE_LETTERS: [char; 3] = ['\u{0660}', '\u{06F0}', '\u{A4F8}'];
+
+/// Middle dots that are no letter in any name (#2689): the Greek ano
+/// teleia, the hyphenation point, the bullet operator and the dot operator.
+/// The middle dot itself and the katakana middle dots are, in places
+/// ([`crate::map_dots`]).
+const MIDDLE_DOTS: [char; 4] = ['\u{0387}', '\u{2027}', '\u{2219}', '\u{22C5}'];
+
+/// Whether `c` reads as a dot in a sender name wherever it is: `.`, a dot
+/// IDNA treats as a label separator ([`IDNA_DOTS`]), punctuation drawn like
+/// a full stop (the [`DOT_LOOKALIKES`] other than the letters and digits
+/// among them), or a middle dot no name writes (#2689). The characters that
+/// read as a dot only in places are [`crate::map_dots`]'s;
+/// the sender-name check (`mailcrane-core`'s `phishing::display_name`) and
+/// the snooze store's kept sender both ask that (#2673), so they agree.
+#[must_use]
+pub fn reads_as_dot(c: char) -> bool {
+    c == '.'
+        || IDNA_DOTS.contains(&c)
+        || MIDDLE_DOTS.contains(&c)
+        || (DOT_LOOKALIKES.contains(&c) && !DOT_LOOKALIKE_LETTERS.contains(&c))
+}
+
 /// ZWNJ or ZWJ: the two hidden characters an internationalised domain may
 /// hold where IDNA2008's CONTEXTJ rules allow it (#2583).
 #[must_use]

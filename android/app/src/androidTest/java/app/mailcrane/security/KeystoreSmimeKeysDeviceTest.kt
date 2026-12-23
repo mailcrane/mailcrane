@@ -124,6 +124,27 @@ class KeystoreSmimeKeysDeviceTest {
         assertFalse(RSA_ALIAS in androidKeyStore().aliases().toList())
     }
 
+    /**
+     * #2430: the chain imported with a key comes back from AndroidKeyStore leaf first, every certificate the `.p12`
+     * held, so a signed message can carry the intermediates; reading it never unlocks the key. A missing alias is
+     * [SmimeKeysException.AliasMissing].
+     */
+    @Test
+    fun theImportedChainComesBackLeafFirst() {
+        val mia = identity(MIA)
+        assertEquals("leaf, inter-a, root", 3, mia.chain.size)
+        import(RSA_ALIAS, SmimeKeyAlgorithm.RSA, mia)
+        val chain = keys.certificateChain(RSA_ALIAS)
+        assertArrayEquals("leaf first", mia.chain.first().encoded, chain.first())
+        assertEquals(
+            mia.chain.map { it.encoded.toList() }.toSet(),
+            chain.map { it.toList() }.toSet(),
+        )
+        assertTrue(failure { keys.certificateChain(EC_ALIAS) } is SmimeKeysException.AliasMissing)
+        keys.deleteKey(RSA_ALIAS)
+        assertTrue(failure { keys.certificateChain(RSA_ALIAS) } is SmimeKeysException.AliasMissing)
+    }
+
     @Test
     fun withoutStrongBoxTheKeyGoesToTheTee() {
         val tried = mutableListOf<Boolean>()
@@ -291,6 +312,7 @@ class KeystoreSmimeKeysDeviceTest {
         private const val ALICE = "alice-3des.p12"
         private const val CAROL = "carol-p256.p12"
         private const val DAVE = "dave-p384.p12"
+        private const val MIA = "chain-mia.p12"
 
         /** Account 999001: no real account's aliases start with it. */
         private const val TEST_PREFIX = "mailcrane-smime-999001-"

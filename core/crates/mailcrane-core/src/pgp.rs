@@ -193,11 +193,39 @@ pub fn import(
     policy: WrapPolicy,
     now: i64,
 ) -> Result<Vec<String>, PgpError> {
+    import_all(store, kw, &[input], passphrase, account, policy, now)
+}
+
+/// [`import`] for several inputs at once, each parsed on its own (an input may hold one armored
+/// block only). Every input is parsed, checked and wrapped before anything is written, and all of
+/// them are written in one transaction, so a bad input stores nothing from the others (#1666
+/// review). The key count and unlock-cost limits apply to all the inputs together, and no key is
+/// unlocked until every input has parsed. The passphrase is tried on every secret key.
+pub fn import_all(
+    store: &Store,
+    kw: &dyn KeyWrap,
+    inputs: &[&[u8]],
+    passphrase: Option<&[u8]>,
+    account: Option<AccountId>,
+    policy: WrapPolicy,
+    now: i64,
+) -> Result<Vec<String>, PgpError> {
     enum Ready {
         Public(Vec<u8>),
         Secret(SecretKeyMaterial),
     }
-    let keys = mailcrane_pgp::parse_keys(input)?;
+    // Every input parsed, and the limits checked over all of them together, before any key is
+    // unlocked: several files can't add up past what one may cost (#1666 self-review).
+    let mut keys = Vec::new();
+    for input in inputs {
+        keys.extend(mailcrane_pgp::parse_keys(input)?);
+        if keys.len() > mailcrane_pgp::MAX_KEYS {
+            return Err(KeyError::TooManyKeys {
+                max: mailcrane_pgp::MAX_KEYS,
+            }
+            .into());
+        }
+    }
     // Before any key derivation: a hostile file can't keep the phone busy for minutes.
     mailcrane_pgp::check_unlock_cost(&keys)?;
     let mut ready = Vec::new();
@@ -217,12 +245,18 @@ pub fn import(
     for attempt in 0..RACE_ATTEMPTS {
         let policy = current_policy(store, account, policy, attempt)?;
         let mut batch = Batch::default();
+        // Every public part first, a secret's own too, and only then the secrets, each wrapped
+        // from its key's final merged copy: a public copy later in the import (a revocation, a new
+        // user id) reaches the wrapped secret as it reaches the stored row (#2659).
         for item in &ready {
             match item {
-                Ready::Public(bytes) => {
-                    batch.add_public(store, bytes)?;
-                }
-                Ready::Secret(secret) => batch.add_secret(store, kw, secret, account, policy)?,
+                Ready::Public(bytes) => batch.add_public(store, bytes)?,
+                Ready::Secret(secret) => batch.add_public(store, &secret.public_key_bytes()?)?,
+            };
+        }
+        for item in &ready {
+            if let Ready::Secret(secret) = item {
+                batch.wrap_secret(store, kw, secret, account, policy)?;
             }
         }
         if let Some(fingerprints) = batch.write(store, account, now)? {
@@ -262,8 +296,8 @@ impl Batch {
     }
 
     /// Merges the secret key's public part like [`Batch::add_public`], and wraps the secret
-    /// rebuilt with the merged signatures, so the unwrapped key never says less than the stored
-    /// public row (a revocation, a renewed expiry; #857 review).
+    /// ([`Batch::wrap_secret`]). For a batch of one secret; an import merges every public part
+    /// first.
     fn add_secret(
         &mut self,
         store: &Store,
@@ -272,7 +306,28 @@ impl Batch {
         account: Option<AccountId>,
         policy: WrapPolicy,
     ) -> Result<(), PgpError> {
-        let merged = self.add_public(store, &secret.public_key_bytes()?)?;
+        self.add_public(store, &secret.public_key_bytes()?)?;
+        self.wrap_secret(store, kw, secret, account, policy)
+    }
+
+    /// Wraps the secret rebuilt with the signatures of its key's merged public copy in this batch,
+    /// so the unwrapped key never says less than the stored public row (a revocation, a renewed
+    /// expiry; #857 review). Its public part must be in the batch already
+    /// ([`Batch::add_public`]); merge every public part of an import first, so the copy is the
+    /// final one (#2659).
+    fn wrap_secret(
+        &mut self,
+        store: &Store,
+        kw: &dyn KeyWrap,
+        secret: &SecretKeyMaterial,
+        account: Option<AccountId>,
+        policy: WrapPolicy,
+    ) -> Result<(), PgpError> {
+        let fingerprint = mailcrane_pgp::public_key_info(&secret.public_key_bytes()?)?.fingerprint;
+        let merged = match self.public.get(&fingerprint) {
+            Some((bytes, _)) => bytes.clone(),
+            None => self.add_public(store, &secret.public_key_bytes()?)?,
+        };
         let secret = secret.with_public_signatures(&merged)?;
         let fingerprint = secret.info().fingerprint.clone();
         // The secret is wrapped under its owner's setting ([`secret_owner`]), never a weaker one
@@ -440,6 +495,14 @@ pub fn delete(store: &Store, fingerprint: &str) -> Result<bool, PgpError> {
 }
 
 /// The user's secret key, unwrapped, to sign or decrypt with. Held in memory only, zeroed on drop.
+///
+/// It carries what the stored public row says (#2664): a later public-only import (a revocation, a
+/// user ID, a renewed expiry) updates only that row, so its signatures are merged in on read, the
+/// union of both copies with only what the primary key signed kept
+/// ([`mailcrane_pgp::merge_public`]); the wrapped secret itself is never rewritten here. A row of
+/// another key is [`PgpError::SecretDamaged`], never mixed in; a row that no longer parses, is too
+/// large to merge or can't be rebuilt into the key leaves the key as it was wrapped, with a warning
+/// logged.
 pub fn secret_key(
     store: &Store,
     kw: &dyn KeyWrap,
@@ -459,7 +522,18 @@ pub fn secret_key(
     if secret.info().fingerprint != fingerprint {
         return Err(PgpError::SecretDamaged);
     }
-    Ok(secret)
+    let merged = mailcrane_pgp::merge_public(&secret.public_key_bytes()?, &row.public_key)
+        .and_then(|merged| secret.with_public_signatures(&merged));
+    match merged {
+        Ok(merged) => Ok(merged),
+        Err(KeyError::DifferentKey) => Err(PgpError::SecretDamaged),
+        Err(e) => {
+            // The error's kind only, never key data (AGENTS.md §4): a revocation only the row
+            // holds isn't on the key returned.
+            tracing::warn!(error = %e, "pgp: the stored public key was not merged into the secret key");
+            Ok(secret)
+        }
+    }
 }
 
 /// Clears every secret key that can't be unwrapped any more because its platform key is gone, or

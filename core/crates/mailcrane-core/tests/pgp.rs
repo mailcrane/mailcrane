@@ -563,3 +563,223 @@ fn debug_builds_refuse_real_addresses_in_generate_and_in_unsigned_user_ids() {
     ));
     assert!(pgp::list(&store).unwrap().is_empty());
 }
+
+/// #1666 self-review: the key limit counts every input of `import_all` together, so files each
+/// under it can't add up past it, and nothing is stored.
+#[test]
+fn import_all_limits_the_keys_of_all_inputs_together() {
+    let store = Store::open_in_memory().unwrap();
+    let kw = MemoryKeyWrap::new();
+    let half = fixture("alice.pub.gpg").repeat(mailcrane_pgp::MAX_KEYS / 2 + 1);
+    pgp::import(&store, &kw, &half, None, None, WrapPolicy::Plain, NOW).unwrap();
+    let store = Store::open_in_memory().unwrap();
+    assert!(matches!(
+        pgp::import_all(
+            &store,
+            &kw,
+            &[&half, &half],
+            None,
+            None,
+            WrapPolicy::Plain,
+            NOW
+        ),
+        Err(PgpError::Key(mailcrane_pgp::KeyError::TooManyKeys { .. }))
+    ));
+    assert!(pgp::list(&store).unwrap().is_empty(), "nothing stored");
+}
+
+/// #2659: a later public copy of the same key in one import (here a second input of
+/// `import_all`) is merged before the secret is wrapped, so the unwrapped key says what the stored
+/// row says; the order of the inputs doesn't matter, and both happen in one write.
+#[test]
+fn a_later_public_copy_in_the_same_import_reaches_the_wrapped_secret() {
+    let secret = mailcrane_pgp::generate("Hal <hal@example.org>").unwrap();
+    let fpr = secret.info().fingerprint.clone();
+    let revoked = revoked_public(&secret);
+    let secret_first: [&[u8]; 2] = [secret.expose(), &revoked];
+    let public_first: [&[u8]; 2] = [&revoked, secret.expose()];
+    for inputs in [secret_first, public_first] {
+        let store = Store::open_in_memory().unwrap();
+        let kw = MemoryKeyWrap::new();
+        let fprs =
+            pgp::import_all(&store, &kw, &inputs, None, None, WrapPolicy::Plain, NOW).unwrap();
+        assert_eq!(fprs, std::slice::from_ref(&fpr));
+        assert!(pgp::list(&store).unwrap()[0].info.revoked, "the stored row");
+        assert!(
+            pgp::secret_key(&store, &kw, &fpr).unwrap().info().revoked,
+            "the unwrapped key says what the stored row says"
+        );
+    }
+}
+
+/// #2659: two copies of the same secret in one import, the public copy with the revocation
+/// between them: the secret stored is wrapped from the final merged key either way.
+#[test]
+fn two_secret_copies_around_a_public_copy_store_one_merged_secret() {
+    let secret = mailcrane_pgp::generate("Ida <ida@example.org>").unwrap();
+    let fpr = secret.info().fingerprint.clone();
+    let revoked = revoked_public(&secret);
+    let store = Store::open_in_memory().unwrap();
+    let kw = MemoryKeyWrap::new();
+    let inputs: [&[u8]; 3] = [secret.expose(), &revoked, secret.expose()];
+    pgp::import_all(&store, &kw, &inputs, None, None, WrapPolicy::Plain, NOW).unwrap();
+    assert_eq!(pgp::list(&store).unwrap().len(), 1);
+    assert!(pgp::secret_key(&store, &kw, &fpr).unwrap().info().revoked);
+}
+
+/// A newer public copy of `secret`'s key, signed by the key itself: a second user ID, and a newer
+/// certification of the primary user ID that sets the key to expire `expires_in` seconds after its
+/// creation (a renewal).
+fn renewed_public(
+    secret: &mailcrane_pgp::SecretKeyMaterial,
+    extra_id: &str,
+    expires_in: u32,
+) -> Vec<u8> {
+    use ::pgp::composed::{Deserializable, SignedSecretKey};
+    use ::pgp::crypto::hash::HashAlgorithm;
+    use ::pgp::packet::{SignatureConfig, SignatureType, Subpacket, SubpacketData};
+    use ::pgp::ser::Serialize;
+    use ::pgp::types::{Duration, KeyDetails, PacketHeaderVersion, Password, Tag, Timestamp};
+    let key = SignedSecretKey::from_bytes(std::io::Cursor::new(secret.expose())).unwrap();
+    let mut public = key.to_public_key();
+    let extra = ::pgp::packet::UserId::from_str(PacketHeaderVersion::New, extra_id)
+        .unwrap()
+        .sign(
+            rand::rngs::OsRng,
+            &key.primary_key,
+            key.primary_key.public_key(),
+            &Password::empty(),
+        )
+        .unwrap();
+    public.details.users.push(extra);
+    let later = key.primary_key.created_at().as_secs() + 100;
+    let mut config = SignatureConfig::v4(
+        SignatureType::CertPositive,
+        key.primary_key.algorithm(),
+        HashAlgorithm::Sha256,
+    );
+    config.hashed_subpackets = vec![
+        Subpacket::regular(SubpacketData::SignatureCreationTime(Timestamp::from_secs(
+            later,
+        )))
+        .unwrap(),
+        Subpacket::regular(SubpacketData::IssuerFingerprint(
+            key.primary_key.fingerprint(),
+        ))
+        .unwrap(),
+        Subpacket::regular(SubpacketData::IsPrimary(true)).unwrap(),
+        Subpacket::regular(SubpacketData::KeyExpirationTime(Duration::from_secs(
+            expires_in,
+        )))
+        .unwrap(),
+    ];
+    let primary_id = public.details.users[0].id.clone();
+    let renewal = config
+        .sign_certification(
+            &key.primary_key,
+            key.primary_key.public_key(),
+            &Password::empty(),
+            Tag::UserId,
+            &primary_id,
+        )
+        .unwrap();
+    public.details.users[0].signatures.push(renewal);
+    public.to_bytes().unwrap()
+}
+
+/// Imports `secret`, then `public` alone, as two separate imports.
+fn secret_then_public(store: &Store, kw: &dyn KeyWrap, secret: &[u8], public: &[u8]) {
+    for input in [secret, public] {
+        pgp::import(store, kw, input, None, None, WrapPolicy::Plain, NOW).unwrap();
+    }
+}
+
+/// #2664: a revocation a later, separate public-only import brings reaches the unwrapped secret
+/// key, as it reaches the key list.
+#[test]
+fn a_later_public_only_import_reaches_the_secret_key() {
+    let secret = mailcrane_pgp::generate("Jan <jan@example.org>").unwrap();
+    let fpr = secret.info().fingerprint.clone();
+    let store = Store::open_in_memory().unwrap();
+    let kw = MemoryKeyWrap::new();
+    secret_then_public(&store, &kw, secret.expose(), &revoked_public(&secret));
+    assert!(pgp::list(&store).unwrap()[0].info.revoked, "the stored row");
+    let unwrapped = pgp::secret_key(&store, &kw, &fpr).unwrap();
+    assert!(unwrapped.info().revoked, "the unwrapped key");
+    // It still signs and holds its secret subkey.
+    assert!(unwrapped.sign_detached(b"x").is_ok());
+    assert_eq!(unwrapped.info().can_encrypt, secret.info().can_encrypt);
+}
+
+/// #2664: a user ID and a renewed expiry from a later public-only import reach the unwrapped secret
+/// key too.
+#[test]
+fn a_later_user_id_and_renewal_reach_the_secret_key() {
+    let secret = mailcrane_pgp::generate("Kay <kay@example.org>").unwrap();
+    let fpr = secret.info().fingerprint.clone();
+    let store = Store::open_in_memory().unwrap();
+    let kw = MemoryKeyWrap::new();
+    let renewed = renewed_public(&secret, "Kay Two <kay2@example.org>", 86_400);
+    secret_then_public(&store, &kw, secret.expose(), &renewed);
+    let listed = pgp::list(&store).unwrap().remove(0).info;
+    let unwrapped = pgp::secret_key(&store, &kw, &fpr).unwrap();
+    let info = unwrapped.info();
+    assert!(info
+        .user_ids
+        .contains(&b"Kay Two <kay2@example.org>".to_vec()));
+    assert_eq!(info.expires_at, Some(info.created_at + 86_400));
+    assert_eq!(info.user_ids, listed.user_ids);
+    assert_eq!(info.expires_at, listed.expires_at);
+}
+
+/// #2664: a stored public row that is another key's is refused, never mixed into the secret.
+#[test]
+fn a_public_row_of_another_key_is_refused_on_read() {
+    let secret = mailcrane_pgp::generate("Lou <lou@example.org>").unwrap();
+    let other = mailcrane_pgp::generate("Max <max@example.org>").unwrap();
+    let fpr = secret.info().fingerprint.clone();
+    let store = Store::open_in_memory().unwrap();
+    let kw = MemoryKeyWrap::new();
+    pgp::import(
+        &store,
+        &kw,
+        secret.expose(),
+        None,
+        None,
+        WrapPolicy::Plain,
+        NOW,
+    )
+    .unwrap();
+    let mut row = store.pgp_key(&fpr).unwrap().unwrap();
+    row.public_key = other.public_key_bytes().unwrap();
+    store.upsert_pgp_public_key(&row).unwrap();
+    assert!(store.pgp_key(&fpr).unwrap().unwrap().wrapped.is_some());
+    assert!(matches!(
+        pgp::secret_key(&store, &kw, &fpr),
+        Err(PgpError::SecretDamaged)
+    ));
+}
+
+/// #2664: a stored public row that no longer parses leaves the unwrapped key as it was wrapped.
+#[test]
+fn a_public_row_that_does_not_parse_leaves_the_secret_as_wrapped() {
+    let secret = mailcrane_pgp::generate("Ned <ned@example.org>").unwrap();
+    let fpr = secret.info().fingerprint.clone();
+    let store = Store::open_in_memory().unwrap();
+    let kw = MemoryKeyWrap::new();
+    pgp::import(
+        &store,
+        &kw,
+        secret.expose(),
+        None,
+        None,
+        WrapPolicy::Plain,
+        NOW,
+    )
+    .unwrap();
+    let mut row = store.pgp_key(&fpr).unwrap().unwrap();
+    row.public_key = b"not a key".to_vec();
+    store.upsert_pgp_public_key(&row).unwrap();
+    let unwrapped = pgp::secret_key(&store, &kw, &fpr).unwrap();
+    assert_eq!(unwrapped.info(), secret.info());
+}

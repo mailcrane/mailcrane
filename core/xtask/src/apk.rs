@@ -8,6 +8,17 @@
 /// ("Load test mail", #289).
 pub const DEBUG_ONLY_SYMBOL: &[u8] = b"uniffi_mailcrane_ffi_fn_func_load_test_mail";
 
+/// Every UniFFI symbol only a debug core exports: a release core has none of
+/// them ("Load test OpenPGP keys", #1666).
+pub const DEBUG_ONLY_SYMBOLS: [&[u8]; 2] = [
+    DEBUG_ONLY_SYMBOL,
+    b"uniffi_mailcrane_ffi_fn_func_load_test_pgp_keys",
+];
+
+/// Where a debug APK carries the test OpenPGP keys (#1666); a release APK has
+/// nothing under it.
+pub const TEST_KEYS_PREFIX: &str = "assets/test-keys/";
+
 /// The core as packaged for one ABI.
 pub const CORE_ENTRY: &str = "lib/x86_64/libmailcrane_ffi.so";
 
@@ -27,8 +38,16 @@ fn u32_at(b: &[u8], at: usize) -> Option<u32> {
     Some(u32::from_le_bytes(s))
 }
 
-/// The bytes of the stored (uncompressed) entry `name` in the zip `zip`.
-pub fn stored_entry<'a>(zip: &'a [u8], name: &str) -> Result<&'a [u8], String> {
+/// One central directory entry.
+struct Entry<'a> {
+    name: &'a [u8],
+    method: u16,
+    size: u32,
+    local: u32,
+}
+
+/// Every entry of the zip's central directory.
+fn entries(zip: &[u8]) -> Result<Vec<Entry<'_>>, String> {
     let bad = || "not a zip file (or a zip64 one)".to_string();
     // The end-of-central-directory record is last, before a comment of at
     // most 64 KiB.
@@ -38,10 +57,11 @@ pub fn stored_entry<'a>(zip: &'a [u8], name: &str) -> Result<&'a [u8], String> {
         .rev()
         .find(|&at| u32_at(zip, at) == Some(EOCD_SIG))
         .ok_or_else(bad)?;
-    let entries = u16_at(zip, eocd.checked_add(10).ok_or_else(bad)?).ok_or_else(bad)?;
+    let count = u16_at(zip, eocd.checked_add(10).ok_or_else(bad)?).ok_or_else(bad)?;
     let cd = u32_at(zip, eocd.checked_add(16).ok_or_else(bad)?).ok_or_else(bad)?;
     let mut at = usize::try_from(cd).map_err(|_| bad())?;
-    for _ in 0..entries {
+    let mut out = Vec::with_capacity(usize::from(count));
+    for _ in 0..count {
         if u32_at(zip, at) != Some(CENTRAL_SIG) {
             return Err(bad());
         }
@@ -55,24 +75,46 @@ pub fn stored_entry<'a>(zip: &'a [u8], name: &str) -> Result<&'a [u8], String> {
         );
         let local = u32_at(zip, at.checked_add(42).ok_or_else(bad)?).ok_or_else(bad)?;
         let name_at = at.checked_add(46).ok_or_else(bad)?;
-        let entry_name = zip
+        let name = zip
             .get(name_at..name_at.checked_add(name_len).ok_or_else(bad)?)
             .ok_or_else(bad)?;
-        if entry_name == name.as_bytes() {
-            if method != STORED {
-                return Err(format!(
-                    "{name} is compressed in the APK; expected it stored"
-                ));
-            }
-            return local_data(zip, local, size).ok_or_else(bad);
-        }
+        out.push(Entry {
+            name,
+            method,
+            size,
+            local,
+        });
         at = name_at
             .checked_add(name_len)
             .and_then(|n| n.checked_add(extra_len))
             .and_then(|n| n.checked_add(comment_len))
             .ok_or_else(bad)?;
     }
-    Err(format!("{name} is not in the APK"))
+    Ok(out)
+}
+
+/// The bytes of the stored (uncompressed) entry `name` in the zip `zip`.
+pub fn stored_entry<'a>(zip: &'a [u8], name: &str) -> Result<&'a [u8], String> {
+    let entry = entries(zip)?
+        .into_iter()
+        .find(|e| e.name == name.as_bytes())
+        .ok_or_else(|| format!("{name} is not in the APK"))?;
+    if entry.method != STORED {
+        return Err(format!(
+            "{name} is compressed in the APK; expected it stored"
+        ));
+    }
+    local_data(zip, entry.local, entry.size)
+        .ok_or_else(|| "not a zip file (or a zip64 one)".to_string())
+}
+
+/// The names of the zip's entries that start with `prefix`.
+pub fn names_under(zip: &[u8], prefix: &str) -> Result<Vec<String>, String> {
+    Ok(entries(zip)?
+        .into_iter()
+        .filter(|e| e.name.starts_with(prefix.as_bytes()))
+        .map(|e| String::from_utf8_lossy(e.name).into_owned())
+        .collect())
 }
 
 /// The data of the entry whose local header starts at `local`.
@@ -160,6 +202,24 @@ mod tests {
         let len = z.len();
         z[len - 6] = 0xff; // central directory offset past the end
         assert!(stored_entry(&z, CORE_ENTRY).is_err());
+    }
+
+    #[test]
+    fn lists_the_names_under_a_prefix_compressed_or_not() {
+        let z = zip(&[
+            ("assets/fixtures/a.eml", b"x", 8),
+            ("assets/test-keys/pgp/alice.sec.asc", b"k", 8),
+            ("assets/test-keys/pgp/bob-rsa.pub.asc", b"k", STORED),
+        ]);
+        assert_eq!(
+            names_under(&z, TEST_KEYS_PREFIX),
+            Ok(vec![
+                "assets/test-keys/pgp/alice.sec.asc".to_string(),
+                "assets/test-keys/pgp/bob-rsa.pub.asc".to_string(),
+            ])
+        );
+        assert_eq!(names_under(&z, "lib/"), Ok(vec![]));
+        assert!(names_under(b"PK", "").is_err());
     }
 
     #[test]

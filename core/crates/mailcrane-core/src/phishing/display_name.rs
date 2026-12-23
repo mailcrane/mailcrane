@@ -18,40 +18,190 @@ pub struct DisplayNameWarning {
     pub claimed: String,
     /// The address the message is really from.
     pub actual: String,
+    /// The claim is in the From address itself, before its last `@`, not in
+    /// the name (#2672 review): `security@yourbank.example@x`.
+    pub in_address: bool,
 }
 
 /// Rule C for one From address: `name` decoded, `email` the real address.
 pub fn display_name_warning(name: &str, email: &str) -> Option<DisplayNameWarning> {
-    let (_, real_domain) = email.rsplit_once('@')?;
-    let real_org = org_domain(&ascii_domain(real_domain));
-    if real_org.is_empty() {
-        return None;
-    }
-    // The name as stored and, when a right-to-left override reverses part of
-    // it, as it displays: `"\u{202E}moc.elpmaxe@oec"` shows as
-    // `ceo@example.com` (#314). Bidi controls themselves are dropped by
-    // `normalise`, so a claimed address never carries one.
-    let shown = displayed_order(name);
-    let claimed = claimed_elsewhere(&normalise(name), &real_org)
-        .or_else(|| shown.and_then(|shown| claimed_elsewhere(&normalise(&shown), &real_org)))?;
+    let real = Real {
+        org: real_org(email)?,
+        shown: shown_domain(email),
+    };
+    let claimed = claimed_in(name, Some(&real))?;
     Some(DisplayNameWarning {
-        claimed: claimed.chars().take(MAX_SHOWN_CHARS).collect(),
+        claimed,
         actual: email.chars().take(MAX_SHOWN_CHARS).collect(),
+        in_address: false,
     })
 }
 
-/// The address or bare domain from outside `real_org` that the normalised
-/// `name` shows, if any.
-fn claimed_elsewhere(name: &str, real_org: &str) -> Option<String> {
+/// Rule C for a From address that claims another organisation by itself
+/// through a second `@` (#2672 review): `security@yourbank.example@x` shows
+/// the bank's address but comes from `x`, whatever its name says. `None`
+/// without an organisation after the last `@` (nothing to set the claim
+/// against: clients then show no sender, [`self_claim`]) or without a claim.
+pub fn address_claim_warning(email: &str) -> Option<DisplayNameWarning> {
+    real_org(email)?;
+    let claimed = self_claim(email)?;
+    Some(DisplayNameWarning {
+        claimed,
+        actual: email.chars().take(MAX_SHOWN_CHARS).collect(),
+        in_address: true,
+    })
+}
+
+/// The organisation an address belongs to (#2667), by the rule
+/// [`display_name_warning`] compares with: the registrable domain of the
+/// part after the last `@`, in its ASCII (punycode) form and any case, so
+/// `bob@company.example` and `calendar@Corp.Company.Example` give the same.
+/// `None` without an `@`, or with nothing after it to compare.
+pub fn address_organisation(email: &str) -> Option<String> {
+    real_org(email)
+}
+
+/// The address or bare domain a From `name` shows when `email` gives it
+/// nothing to be checked against (#2665): no `@`, as with a missing or
+/// unparseable address, or no organisation after it. Any address or domain
+/// is then a claim, since nothing backs it: `"security@yourbank.example"`
+/// with no address must not show as the sender. `None` when `email` has an
+/// organisation ([`display_name_warning`] decides then) or `name` shows
+/// neither. The same detection as [`display_name_warning`].
+pub fn unbacked_claim(name: &str, email: &str) -> Option<String> {
+    if real_org(email).is_some() {
+        return None;
+    }
+    claimed_in(name, None)
+}
+
+/// The address a message is really from, as the claims are compared with.
+struct Real {
+    /// Its organisation ([`real_org`]).
+    org: String,
+    /// Its domain read as the name is ([`normalise`]): a name that shows
+    /// exactly this domain shows the real one, as written, though the
+    /// dots `normalise` reads in it give another organisation
+    /// (`info@col·legi.cat`, #2700 review).
+    shown: Option<String>,
+}
+
+/// The domain after the last `@` of `email` (in Unicode, from punycode)
+/// read as a name is, without a trailing dot; `None` without one. The
+/// domain [`real_domain`] checks (blanks trimmed, hidden characters marked).
+fn shown_domain(email: &str) -> Option<String> {
+    let domain = &real_domain(email)?;
+    // A punycode From (`info@xn--collegi-xma.cat`) as the name writes it
+    // (#2700 review round 2); a domain that doesn't convert as it is.
+    let unicode = url::quirks::domain_to_unicode(domain);
+    let shown = normalise(if unicode.is_empty() { domain } else { &unicode });
+    let shown = shown.trim_end_matches('.');
+    (!shown.is_empty()).then(|| shown.to_owned())
+}
+
+/// The address or bare domain an address with no organisation shows by
+/// itself (#2672): `yourbank.example` or `security@yourbank.example@`, which
+/// a mail parser can return for `<yourbank.example>`. Shown as the sender,
+/// it would claim that organisation with nothing to check it against, so
+/// it must not show. With an organisation, an address claims one only
+/// through a second `@` (#2672 self-review): `security@yourbank.example@x`
+/// shows the bank's address before its last `@`, which is checked as a
+/// name would be against the address. `None` for an address that shows no
+/// other organisation's (`john.smith@example.com`: a local part without an
+/// `@` is never read as a domain).
+pub fn self_claim(addr: &str) -> Option<String> {
+    // Each hidden character a U+FFFD, as the name check reads the address
+    // (#2672 review): IDNA would drop one after the last `@`, making
+    // `security@yourbank.example@yourbank.example\u{AD}` the bank's own.
+    // Blanks around the address name nothing (self-review): kept, they
+    // would make `ann@example.org ` another organisation than its own.
+    let addr = &mailcrane_mime::address_chars(addr.trim());
+    // `yourbank.example@` (or `@@`, or with blanks after) has no
+    // organisation (blanks may read as one) and no address token either, so
+    // the bare domain is read with those trailing characters trimmed, and
+    // checked as a name would be (#2672 review).
+    let trimmed = addr.trim_end_matches(|c: char| c == '@' || c.is_whitespace());
+    let trimmed_claim = || {
+        if trimmed == addr {
+            return None;
+        }
+        unbacked_claim(trimmed, addr)
+            .or_else(|| display_name_warning(trimmed, addr).map(|w| w.claimed))
+    };
+    unbacked_claim(addr, addr)
+        .or_else(trimmed_claim)
+        .or_else(|| {
+            let (local, _) = addr.rsplit_once('@')?;
+            // Any `@` the name check reads as one, fullwidth and small
+            // included (self-review), as `normalise` maps them.
+            if !local.contains(['@', '\u{FF20}', '\u{FE6B}']) {
+                return None;
+            }
+            display_name_warning(local, addr).map(|w| w.claimed)
+        })
+}
+
+/// The domain after the last `@` of `email` as the checks read it, `None`
+/// when it names no organisation (#2672 self-review): the address with the
+/// blanks around it trimmed and each hidden character a U+FFFD, as
+/// [`self_claim`] reads it, so `x@yourbank.example\u{AD}` is never the
+/// bank's (IDNA would drop the soft hyphen) and the domain shown is the one
+/// checked. A domain of blanks and hidden characters only names nothing.
+pub fn real_domain(email: &str) -> Option<String> {
+    let email = mailcrane_mime::address_chars(email.trim());
+    let (_, domain) = email.rsplit_once('@')?;
+    if domain.chars().all(|c| c.is_whitespace() || c == '\u{FFFD}') {
+        return None;
+    }
+    let domain = domain.to_owned();
+    (!org_domain(&ascii_domain(&domain)).is_empty()).then_some(domain)
+}
+
+/// The organisation of the domain after the last `@` of `email`, or `None`
+/// without one ([`real_domain`]).
+fn real_org(email: &str) -> Option<String> {
+    real_domain(email).map(|d| org_domain(&ascii_domain(&d)))
+}
+
+/// What `name` claims from outside `real_org` (`None`: from anywhere), cut
+/// for showing. The name as stored and, when a right-to-left override
+/// reverses part of it, as it displays: `"\u{202E}moc.elpmaxe@oec"` shows
+/// as `ceo@example.com` (#314). Bidi controls themselves are dropped by
+/// `normalise`, so a claimed address never carries one.
+fn claimed_in(name: &str, real: Option<&Real>) -> Option<String> {
+    let shown = displayed_order(name);
+    let claimed = claimed_elsewhere(&normalise(name), real)
+        .or_else(|| shown.and_then(|shown| claimed_elsewhere(&normalise(&shown), real)))?;
+    Some(claimed.chars().take(MAX_SHOWN_CHARS).collect())
+}
+
+/// The address or bare domain from outside `real` (`None`: any) that the
+/// normalised `name` shows, if any: one of another organisation, unless it
+/// is the real domain exactly as the name would show it.
+fn claimed_elsewhere(name: &str, real: Option<&Real>) -> Option<String> {
+    let elsewhere = |domain: &str| {
+        real.is_none_or(|r| {
+            org_domain(&ascii_domain(domain)) != r.org
+                && r.shown.as_deref() != Some(domain.trim_end_matches('.'))
+        })
+    };
     for (local, domain) in address_tokens(name) {
-        if org_domain(&ascii_domain(&domain)) != real_org {
+        if elsewhere(&domain) {
             return Some(format!("{local}@{domain}"));
         }
     }
-    let bare = name
-        .trim()
-        .trim_matches(|c| matches!(c, '"' | '\'' | '<' | '>' | '(' | ')' | '[' | ']'));
-    if is_bare_domain(bare) && org_domain(&ascii_domain(bare)) != real_org {
+    // Space, quotes, brackets, dots and sentence punctuation around a domain
+    // still show it, in any mix and on both ends: `" yourbank.example "`,
+    // `.YourBank.Example`, `YourBank.Example.`, `"YourBank.Example"!`
+    // (#2665). A trailing dot (the root) names the same domain.
+    let bare = name.trim_matches(|c: char| {
+        c.is_whitespace()
+            || matches!(
+                c,
+                '"' | '\'' | '<' | '>' | '(' | ')' | '[' | ']' | '.' | ',' | ';' | ':' | '!' | '?'
+            )
+    });
+    if is_bare_domain(bare) && elsewhere(bare) {
         return Some(bare.to_owned());
     }
     None
@@ -120,10 +270,14 @@ fn displayed_order(name: &str) -> Option<String> {
 /// NFKC-lite (rule C5): lowercase, characters that show as nothing removed
 /// (zero-width and bidi controls, #314; the soft hyphen, invisible operators,
 /// fillers and variation selectors, #1466 review), and the fullwidth and
-/// small forms of `@` and `.` mapped to ASCII.
+/// small forms of `@` mapped to ASCII, a digit with a full stop (`⒌`)
+/// written as its digit and `.` ([`mailcrane_mime::digit_full_stop`],
+/// #2689), and every character that reads as a dot where it is mapped to
+/// `.` ([`mailcrane_mime::map_dots`], #2673, #2689): its neighbours are
+/// read after what shows as nothing is gone.
 ///
-/// Keep the dot forms in step with `kept_sender_sql` in `mailcrane-store`'s
-/// `repo/snooze.rs`, which relies on no other character becoming a dot.
+/// `kept_sender_sql` in `mailcrane-store`'s `repo/snooze.rs` asks the same
+/// function, and relies on no other character becoming a dot.
 ///
 /// They are removed before the [`MAX_NAME_CHARS`] cap, so padding made of
 /// them can't push an address out of what is looked at.
@@ -135,6 +289,9 @@ fn displayed_order(name: &str) -> Option<String> {
 /// towards the cap; one right after another is dropped at once (CONTEXTJ
 /// never allows two in a row), so they can't pad the text either.
 fn normalise(name: &str) -> String {
+    // Decided before the controls go: the stored order isn't the order
+    // shown (#2700 review).
+    let reordered = mailcrane_mime::reorders_text(name);
     let mut text = String::new();
     let mut counted = 0usize;
     let mut last_joiner = false;
@@ -155,12 +312,20 @@ fn normalise(name: &str) -> String {
         }
         counted = counted.saturating_add(1);
         last_joiner = false;
+        // `office36⒌com` reads as `office365.com` (#2689).
+        if let Some(form) = mailcrane_mime::digit_full_stop(c) {
+            text.push_str(form);
+            continue;
+        }
         text.push(match c {
             '\u{FF20}' | '\u{FE6B}' => '@',
-            '\u{FF0E}' | '\u{FE52}' | '\u{3002}' => '.',
             c => c,
         });
     }
+    // Every dot IDNA separates labels at, and every look-alike where it
+    // reads as one (#2673, #2689): `yourbank\u{FF61}example` and
+    // `yourbank\u{06F0}example` read as the domain.
+    let text = mailcrane_mime::map_dots_as(&text, reordered);
     let kept = kept_joiners(&text);
     text.char_indices()
         .filter(|&(i, c)| !mailcrane_mime::is_idn_joiner(c) || kept.binary_search(&i).is_ok())

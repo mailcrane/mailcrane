@@ -228,10 +228,384 @@ fn ordinary_names_do_not_warn() {
     }
 }
 
+/// #2673: every dot IDNA separates labels at (U+FF61 included, RFC 3490
+/// §3.1, UTS #46) and every dot look-alike reads as `.`, against a real
+/// address or none.
+#[test]
+fn look_alike_dots_read_as_a_dot() {
+    let dots = mailcrane_mime::IDNA_DOTS
+        .into_iter()
+        .chain(mailcrane_mime::DOT_LOOKALIKES)
+        .filter(|&c| mailcrane_mime::reads_as_dot(c));
+    for dot in dots {
+        let domain = format!("yourbank{dot}example");
+        let address = format!("security@yourbank{dot}example");
+        assert_eq!(
+            claimed(&address, "x@attacker.example").as_deref(),
+            Some("security@yourbank.example"),
+            "{dot:?}"
+        );
+        assert_eq!(
+            unbacked_claim(&domain, "").as_deref(),
+            Some("yourbank.example"),
+            "{dot:?}"
+        );
+        assert_eq!(
+            unbacked_claim(&address, "no-at-sign").as_deref(),
+            Some("security@yourbank.example"),
+            "{dot:?}"
+        );
+        // Backed by the address, it is no claim.
+        assert_eq!(
+            claimed(&address, "security@yourbank.example"),
+            None,
+            "{dot:?}"
+        );
+    }
+    // A name with a look-alike dot that names no domain still shows.
+    assert_eq!(unbacked_claim("Dr\u{2024} Ana", ""), None);
+    // The look-alikes that are digits or letters are no dot (self-review):
+    // a number, a Lisu name, or a name showing its own IDN address.
+    assert!(
+        ['\u{FF61}', '\u{2024}', '\u{2E31}', '\u{0701}', '\u{10A50}']
+            .into_iter()
+            .all(mailcrane_mime::reads_as_dot)
+    );
+    for name in [
+        "\u{0669}\u{0667}\u{0661}\u{0665}\u{0660}\u{0661}\u{0662}\u{0663}",
+        "\u{0641}\u{0631}\u{0648}\u{0634}\u{06AF}\u{0627}\u{0647}\u{06F2}\u{06F0}\u{06F2}\u{06F4}",
+        "\u{A4EB}\u{A4F3}\u{A4F8}\u{A4DF}\u{A4F4}",
+    ] {
+        assert_eq!(claimed(name, "info@example.com"), None, "{name:?}");
+        assert_eq!(unbacked_claim(name, ""), None, "{name:?}");
+    }
+    let own = "info@shop\u{0660}\u{0661}.example";
+    assert_eq!(claimed(own, own), None);
+}
+
+/// #2700 review: a sender showing its own Catalan or Japanese IDN address
+/// is no claim, though the dots read in it give another organisation; the
+/// organisation it reads as is still claimed by another sender.
+#[test]
+fn an_own_idn_address_with_a_middle_dot_is_no_claim() {
+    for own in [
+        "info@col\u{00B7}legi.cat",
+        "info@\u{4F8B}\u{3048}\u{30FB}\u{30B3}\u{30E0}.jp",
+    ] {
+        assert_eq!(claimed(own, own), None, "{own:?}");
+        let domain = own.rsplit_once('@').map(|(_, d)| d).unwrap_or_default();
+        assert_eq!(claimed(domain, own), None, "{domain:?}");
+    }
+    // The From in punycode, as a server may send it (review round 2).
+    let puny = format!(
+        "info@{}",
+        url::Host::parse("col\u{00B7}legi.cat").expect("host")
+    );
+    assert!(puny.contains("xn--"), "{puny}");
+    assert_eq!(claimed("info@col\u{00B7}legi.cat", &puny), None);
+    assert_eq!(claimed("col\u{00B7}legi.cat", &puny), None);
+    assert!(claimed("info@col\u{00B7}legi.cat", "x@example.net").is_some());
+    assert!(claimed("legi.cat", "info@col\u{00B7}legi.cat").is_some());
+}
+
+/// #2700 review: the sender-name check reads text a bidi control reorders
+/// as the store does, though it drops the controls first: every look-alike
+/// is a dot, whatever is stored next to it.
+#[test]
+fn reordered_text_reads_every_look_alike_as_a_dot() {
+    for name in [
+        "a\u{202B}\u{0627}\u{0660}\u{0627}\u{202C}b",
+        "a\u{2067}\u{0661}\u{06F0}\u{0661}\u{2069}b",
+    ] {
+        assert!(normalise(name).contains('.'), "{name:?}");
+        assert!(mailcrane_mime::holds_a_dot(name), "{name:?}");
+    }
+}
+
+/// #2689: the dot look-alikes that read as a dot only where they are, and
+/// the digits with a full stop, against a real address or none.
+#[test]
+fn look_alike_dots_read_as_a_dot_where_they_are() {
+    for (name, want) in [
+        // A zero or a Lisu tone mark between Latin letters.
+        (
+            "security@yourbank\u{06F0}example",
+            "security@yourbank.example",
+        ),
+        (
+            "security@yourbank\u{0660}example",
+            "security@yourbank.example",
+        ),
+        (
+            "security@yourbank\u{A4F8}example",
+            "security@yourbank.example",
+        ),
+        ("yourbank\u{06F0}example", "yourbank.example"),
+        // Something that shows as nothing next to it hides nothing.
+        (
+            "yourbank\u{200B}\u{06F0}\u{2066}example",
+            "yourbank.example",
+        ),
+        // A digit with a full stop.
+        ("office36\u{248C}com", "office365.com"),
+        ("ceo@office36\u{248C}com", "ceo@office365.com"),
+        ("billing@example\u{1F100}com", "billing@example0.com"),
+        // Middle dots outside the words that write them.
+        (
+            "security@yourbank\u{00B7}example",
+            "security@yourbank.example",
+        ),
+        ("yourbank\u{0387}example", "yourbank.example"),
+        ("yourbank\u{2027}example", "yourbank.example"),
+        ("yourbank\u{2219}example", "yourbank.example"),
+        ("yourbank\u{22C5}example", "yourbank.example"),
+        ("yourbank\u{30FB}example", "yourbank.example"),
+        ("yourbank\u{FF65}example", "yourbank.example"),
+        ("mail\u{00B7}example", "mail.example"),
+        // #2689 self-review: in an address, l·l is a dot too; a katakana
+        // middle dot before Latin is a dot; a combining mark on a zero
+        // hides nothing.
+        ("security@paypal\u{00B7}lu", "security@paypal.lu"),
+        ("\u{4F8B}\u{3048}\u{30FB}jp", "\u{4F8B}\u{3048}.jp"),
+    ] {
+        assert_eq!(
+            claimed(name, "x@attacker.example").as_deref(),
+            Some(want),
+            "{name:?}"
+        );
+        assert_eq!(unbacked_claim(name, "").as_deref(), Some(want), "{name:?}");
+        let backed = format!("x@{}", want.rsplit('@').next().unwrap_or(want));
+        assert_eq!(claimed(name, &backed), None, "{name:?}");
+    }
+    // Where a name writes them, they are no dot: a Catalan l·l, a Japanese
+    // name, a year in Persian digits, a digit-with-comma form.
+    for name in [
+        "Gemma Col\u{00B7}lecci\u{00F3}",
+        "PARAL\u{00B7}LEL",
+        "\u{30B8}\u{30E7}\u{30F3}\u{30FB}\u{30B9}\u{30DF}\u{30B9}",
+        "\u{FF7C}\u{FF9E}\u{FF6E}\u{FF9D}\u{FF65}\u{FF7D}",
+        "\u{5217}\u{592B}\u{00B7}\u{6258}\u{5C14}\u{65AF}\u{6CF0}",
+        "\u{0645}\u{062A}\u{062C}\u{0631} \u{06F2}\u{06F0}\u{06F2}\u{06F4}",
+        "Room \u{0660}",
+        "Office36\u{1F106}com",
+    ] {
+        assert_eq!(claimed(name, "info@example.com"), None, "{name:?}");
+        assert_eq!(unbacked_claim(name, ""), None, "{name:?}");
+    }
+}
+
 #[test]
 fn no_real_address_means_no_warning() {
     assert_eq!(claimed("ceo@example.com", ""), None);
     assert_eq!(claimed("ceo@example.com", "undisclosed-recipients"), None);
+}
+
+/// #2665: with no address to hold it to, any address or domain in the name
+/// is a claim; ordinary names still aren't.
+#[test]
+fn a_name_with_no_address_claims_nothing() {
+    for (name, want) in [
+        ("security@yourbank.example", "security@yourbank.example"),
+        (
+            "Security <SECURITY@YourBank.Example.>",
+            "security@yourbank.example",
+        ),
+        ("yourbank.example", "yourbank.example"),
+        ("  \"YourBank.Example.\" ", "yourbank.example"),
+        // #2669 review: space inside the quotes, a leading dot, punctuation.
+        ("\" yourbank.example \"", "yourbank.example"),
+        ("< yourbank.example >", "yourbank.example"),
+        (".YourBank.Example", "yourbank.example"),
+        ("YourBank.Example!", "yourbank.example"),
+        ("YourBank.Example,", "yourbank.example"),
+        ("YourBank.Example:", "yourbank.example"),
+        ("YourBank.Example?", "yourbank.example"),
+        ("YourBank.Example;", "yourbank.example"),
+        ("пример.рф", "пример.рф"),
+        ("xn--e1afmkfd.xn--p1ai", "xn--e1afmkfd.xn--p1ai"),
+        // Shown as `yourbank.example`; as stored it is a dotted name too,
+        // which is found first.
+        ("\u{202E}elpmaxe.knabruoy", "elpmaxe.knabruoy"),
+        (
+            "\u{202E}elpmaxe.knabruoy@ytiruces",
+            "security@yourbank.example",
+        ),
+    ] {
+        for email in ["", "no-at-sign", "x@", "undisclosed-recipients:;"] {
+            assert_eq!(
+                unbacked_claim(name, email).as_deref(),
+                Some(want),
+                "{name:?} <{email}>"
+            );
+        }
+    }
+    for name in [
+        "",
+        "Alice Example",
+        "Mr. Smith",
+        "St. John's",
+        "Version 2.0",
+        "J.R",
+        "Dr. Ann Example, Ph.D.",
+        "Ann @ Example",
+        "ann@localhost",
+        "می\u{200c}خواهم",
+        "\u{202B}محمد\u{202C}",
+    ] {
+        assert_eq!(unbacked_claim(name, ""), None, "{name:?}");
+    }
+    // An address with an organisation is display_name_warning's to judge.
+    assert_eq!(unbacked_claim("ceo@example.com", "x@example.net"), None);
+    assert_eq!(unbacked_claim("ceo@example.com", "x@example.com"), None);
+}
+
+/// #2672: an address with no organisation that shows one by itself.
+#[test]
+fn an_address_without_an_organisation_can_claim_one_itself() {
+    for (addr, want) in [
+        ("yourbank.example", "yourbank.example"),
+        ("security@yourbank.example@", "security@yourbank.example"),
+        ("YourBank.Example.", "yourbank.example"),
+        // Trailing `@`s and blanks hide no bare domain (#2672 review).
+        ("yourbank.example@", "yourbank.example"),
+        ("yourbank.example@@", "yourbank.example"),
+        ("yourbank.example@ ", "yourbank.example"),
+        // A hidden character after the last `@` makes it another
+        // organisation, as for a name (#2672 review).
+        (
+            "security@yourbank.example@yourbank.example\u{AD}",
+            "security@yourbank.example",
+        ),
+        // Anything after the last `@` is an organisation (self-review).
+        ("security@yourbank.example@x", "security@yourbank.example"),
+        ("security@yourbank.example@ ", "security@yourbank.example"),
+        (
+            "security@yourbank.example@\u{AD}",
+            "security@yourbank.example",
+        ),
+        (
+            "\"security@yourbank.example\"@attacker.example",
+            "security@yourbank.example",
+        ),
+        // A fullwidth or small `@` reads as one, as in a name (self-review).
+        (
+            "\"security\u{FF20}yourbank.example\"@attacker.example",
+            "security@yourbank.example",
+        ),
+        (
+            "\"security\u{FE6B}yourbank.example\"@attacker.example",
+            "security@yourbank.example",
+        ),
+    ] {
+        assert_eq!(self_claim(addr).as_deref(), Some(want), "{addr:?}");
+    }
+    for addr in [
+        "",
+        "no-at-sign",
+        "x@",
+        "undisclosed-recipients:;",
+        "x@attacker.example",
+        "security@yourbank.example",
+        "john.smith@example.com",
+        "\"john.smith\"@example.com",
+        "\"a@example.com\"@example.com",
+        "security@yourbank.example@yourbank.example",
+        "@",
+        "@@",
+        // Blanks around an address are no other organisation (self-review).
+        "ann@example.org ",
+        " ann@example.org",
+        "ann@example.org\u{A0}",
+    ] {
+        assert_eq!(self_claim(addr), None, "{addr:?}");
+    }
+}
+
+/// #2672 review: an address that claims another organisation through a
+/// second `@` warns by itself, with the address as the real sender; one
+/// with no organisation, or no claim, doesn't.
+#[test]
+fn an_address_claiming_another_organisation_warns() {
+    let w = address_claim_warning("security@yourbank.example@attacker.example").expect("warns");
+    assert_eq!(w.claimed, "security@yourbank.example");
+    assert_eq!(w.actual, "security@yourbank.example@attacker.example");
+    assert!(w.in_address);
+    for addr in [
+        "yourbank.example",
+        "security@yourbank.example@",
+        "x@attacker.example",
+        "security@yourbank.example@yourbank.example",
+    ] {
+        assert_eq!(address_claim_warning(addr), None, "{addr:?}");
+    }
+    let name = display_name_warning("ceo@example.com", "x@example.net").expect("warns");
+    assert!(!name.in_address);
+}
+
+/// #2672 self-review: the organisation is read from the address as the
+/// claim is, trimmed and with each hidden character a U+FFFD, so the domain
+/// shown is the one checked; one of blanks or hidden characters only is no
+/// organisation.
+#[test]
+fn the_real_domain_is_read_as_the_claim_is() {
+    for addr in [
+        "security@yourbank.example@\u{AD}",
+        "security@yourbank.example@ ",
+        "security@yourbank.example@\u{200B} \u{AD}",
+        "x@",
+        "no-at-sign",
+    ] {
+        assert_eq!(real_domain(addr), None, "{addr:?}");
+        assert_eq!(address_claim_warning(addr), None, "{addr:?}");
+    }
+    assert_eq!(
+        real_domain("security@yourbank.example@yourbank.example\u{AD}").as_deref(),
+        Some("yourbank.example\u{FFFD}")
+    );
+    assert!(address_claim_warning("security@yourbank.example@yourbank.example\u{AD}").is_some());
+    assert_eq!(
+        real_domain(" ann@example.org ").as_deref(),
+        Some("example.org")
+    );
+    // A hidden character in the real domain makes it another organisation
+    // for a name too: IDNA would drop it.
+    assert!(display_name_warning("yourbank.example", "x@yourbank.example\u{AD}").is_some());
+    assert_eq!(
+        display_name_warning("yourbank.example", "x@yourbank.example "),
+        None
+    );
+}
+
+#[test]
+fn a_bare_domain_with_a_trailing_dot_warns() {
+    assert_eq!(
+        claimed("YourBank.Example.", "x@attacker.example").as_deref(),
+        Some("yourbank.example")
+    );
+    for name in [
+        "\"YourBank.Example\".",
+        "(yourbank.example).",
+        "yourbank.example.\"",
+        "\" yourbank.example \"",
+        "< yourbank.example >",
+        ".YourBank.Example",
+        "YourBank.Example!",
+        "\"YourBank.Example\"!",
+        "YourBank.Example,",
+        "YourBank.Example:",
+    ] {
+        assert_eq!(
+            claimed(name, "x@attacker.example").as_deref(),
+            Some("yourbank.example"),
+            "{name:?}"
+        );
+        assert_eq!(
+            unbacked_claim(name, "").as_deref(),
+            Some("yourbank.example"),
+            "{name:?}"
+        );
+    }
+    assert_eq!(claimed("Example.com.", "news@mail.example.com"), None);
 }
 
 #[test]
@@ -329,4 +703,24 @@ fn another_tenant_of_a_dynamic_dns_suffix_warns() {
         claimed("ddnss.de", "noreply@mail.ddnss.de").as_deref(),
         Some("ddnss.de")
     );
+}
+
+/// #2667: the invite card compares its organiser with the From by this, the
+/// same rule as the name check.
+#[test]
+fn an_address_organisation_ignores_case_subdomains_and_the_idn_form() {
+    let org = |e: &str| address_organisation(e);
+    assert_eq!(
+        org("bob@company.example").as_deref(),
+        Some("company.example")
+    );
+    assert_eq!(
+        org("calendar@Corp.Company.EXAMPLE"),
+        org("bob@company.example")
+    );
+    assert_eq!(org("a@пример.рф"), org("b@XN--E1AFMKFD.xn--p1ai"));
+    assert_ne!(org("mallory@example.com"), org("ceo@company.example"));
+    for none in ["", "no address", "a@", "a@."] {
+        assert_eq!(org(none), None, "{none:?}");
+    }
 }

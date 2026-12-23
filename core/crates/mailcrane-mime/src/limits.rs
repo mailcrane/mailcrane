@@ -39,3 +39,8 @@ pub const MAX_CALENDAR_UID_BYTES: usize = 1024;
 /// lines (#2588). A zone's rules are a few hundred; one with its whole
 /// history, a few KiB. Observances past it are left out.
 pub const MAX_REPLY_TIMEZONE_BYTES: usize = 16 * 1024;
+
+/// The longest subject or sender name shown on one line, in chars (RFC 5322
+/// §2.1.1's line limit): the apps get no more, and
+/// [`crate::line_shows_nothing`] looks no further.
+pub const MAX_SHOWN_CHARS: usize = 998;

@@ -25,7 +25,9 @@
 use super::convert::remote_flags;
 use super::initial::{FolderSyncer, SyncError};
 use crate::events::{CoreEvent, FolderId};
-use mailcrane_imap::{FetchedFlags, ImapError, QresyncParams, SelectInfo, SEARCH_WINDOW};
+use mailcrane_imap::{
+    uid_run_sets, FetchedFlags, ImapError, QresyncParams, SelectInfo, SEARCH_WINDOW, UID_SET_BYTES,
+};
 use mailcrane_store::{RemoteApplied, RemoteFlags, Store};
 use std::collections::{BTreeMap, HashMap, HashSet};
 
@@ -96,6 +98,19 @@ fn in_ranges(stored: &[u32], ranges: &[(u32, u32)]) -> Vec<u32> {
                 .is_some_and(|&(_, high)| high >= uid)
         })
         .collect()
+}
+
+/// `fetched` with only the replies about `stored` UIDs (#2683): a second
+/// guard after the session's own filter, so a server that answers about a
+/// UID it wasn't asked for never creates a row, a store UPDATE or a debt. A
+/// skip without a UID is kept: it could be any message.
+fn only_stored(mut fetched: FetchedFlags, stored: &[u32]) -> FetchedFlags {
+    let stored: HashSet<u32> = stored.iter().copied().collect();
+    fetched.updates.retain(|u| stored.contains(&u.uid));
+    fetched
+        .skipped
+        .retain(|uid| uid.is_none_or(|uid| stored.contains(&uid)));
+    fetched
 }
 
 fn to_rows(fetched: &FetchedFlags, high: u32) -> Vec<RemoteFlags> {
@@ -640,13 +655,25 @@ impl FolderSyncer<'_> {
             self.fetch_flags_windowed(&stored, Some(modseq)).await?
         };
         log_skipped(&fetched);
+        // The cap on windows grows with the UIDs the stored mail spans, so a
+        // real folder of any size is checked to its end; a hostile `EXISTS`
+        // costs at most what the stored UIDs allow (#2681, #2694 review).
         let scan = self
             .session
-            .uid_search_newest_scan(info.exists, cached.low, cached.high, &[], usize::MAX)
+            .uid_search_newest_scan_held(
+                info.exists,
+                cached.low,
+                cached.high,
+                &[],
+                usize::MAX,
+                super::initial::uid_span(&[cached.low, cached.high]),
+            )
             .await?;
         // A window with no answer (neither `* SEARCH` nor this command's
-        // `* ESEARCH`) says nothing about what it holds: delete nothing
-        // rather than every stored message in it (#1753).
+        // `* ESEARCH`), an empty answer where mail must be, or a scan
+        // stopped at a cap (#2681) says nothing about what is
+        // left: delete nothing rather than every stored message in it
+        // (#1753).
         let expunged: Vec<u32> = if scan.unanswered {
             tracing::warn!("a UID SEARCH got no answer; no message is taken as expunged");
             Vec::new()
@@ -723,32 +750,29 @@ impl FolderSyncer<'_> {
         })
     }
 
-    /// The flags of every stored message, read [`SEARCH_WINDOW`] stored UIDs
-    /// per `UID FETCH`, so a big folder never needs one over-long answer
-    /// inside a single command timeout (as #282 did for `UID SEARCH`; #612
-    /// review). Each command covers the UID range from one stored UID to
-    /// another, so every stored UID is asked about exactly once.
+    /// The flags of every stored message, read at most [`SEARCH_WINDOW`]
+    /// stored UIDs per `UID FETCH`, so a big folder never needs one over-long
+    /// answer inside a single command timeout (as #282 did for `UID SEARCH`;
+    /// #612 review). Each command names only stored UIDs, as runs in sets of at
+    /// most [`UID_SET_BYTES`] bytes (`5,3000000:3001000`), never the range from one
+    /// stored UID to another: the gap between two stored UIDs can hold
+    /// millions of messages we don't store, and their replies would pass the
+    /// per-command caps and stop the folder syncing (#2683). Every stored UID
+    /// is asked about exactly once, and any command failing fails the whole
+    /// read, so nothing is applied from a partial answer.
     async fn fetch_flags_windowed(
         &mut self,
         stored: &[u32],
         changed_since: Option<u64>,
     ) -> Result<FetchedFlags, SyncError> {
-        let mut sorted = stored.to_vec();
-        sorted.sort_unstable();
         let mut fetched = FetchedFlags::default();
         let window = usize::try_from(SEARCH_WINDOW).unwrap_or(usize::MAX);
-        for chunk in sorted.chunks(window) {
-            let (Some(&low), Some(&high)) = (chunk.first(), chunk.last()) else {
-                continue;
-            };
-            let part = self
-                .session
-                .uid_fetch_flags(low, high, changed_since)
-                .await?;
+        for set in uid_run_sets(stored, window, UID_SET_BYTES) {
+            let part = self.session.uid_fetch_flags_in(&set, changed_since).await?;
             fetched.updates.extend(part.updates);
             fetched.skipped.extend(part.skipped);
         }
-        Ok(fetched)
+        Ok(only_stored(fetched, stored))
     }
 
     /// Writes deletions and flag changes in one store transaction.
@@ -819,7 +843,17 @@ impl FolderSyncer<'_> {
         if info.exists_known {
             let scan = self
                 .session
-                .uid_search_newest_scan(info.exists, start, top, &[], usize::MAX)
+                // What it may pass grows with the UIDs it asks about, so a
+                // big import above the stored mail is read in full (#2694
+                // self-review).
+                .uid_search_newest_scan_held(
+                    info.exists,
+                    start,
+                    top,
+                    &[],
+                    usize::MAX,
+                    super::initial::uid_span(&[start, top]),
+                )
                 .await?;
             // A window with no answer: what it holds is unknown. The UIDs
             // found are above it, and storing them would move the next

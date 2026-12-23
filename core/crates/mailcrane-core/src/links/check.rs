@@ -105,10 +105,15 @@ pub fn check_link(href: &str, text: Option<&str>) -> LinkCheck {
     }
     if !too_long {
         let link_site = org_domain(&out.ascii_host);
-        let other = text
-            .into_iter()
-            .flat_map(text_sites)
-            .find(|site| org_domain(&site.ascii) != link_site);
+        // The link's own host as its text would read it: text that shows
+        // exactly that host, as written, names the link's own site though
+        // the dots read in it give another organisation (`col·legi.cat`,
+        // #2700 review).
+        let own = mailcrane_mime::map_dots(&url::quirks::domain_to_unicode(&out.ascii_host));
+        let own = url::Host::parse(&own).ok().map(|h| h.to_string());
+        let other = text.into_iter().flat_map(text_sites).find(|site| {
+            org_domain(&site.ascii) != link_site && own.as_deref() != Some(&site.ascii)
+        });
         if let Some(text_host) = other {
             out.warnings.push(LinkWarning::TextHostMismatch {
                 text_host: text_host.display,
@@ -164,19 +169,34 @@ fn text_sites(text: &str) -> Vec<TextSite> {
     }
     let mut sites = Vec::new();
     for part in text.split(LINK_TEXT_PARTS) {
-        let cleaned: String = part
-            .chars()
-            .filter(|c| !invisible_in_link_text(*c))
-            .map(|c| {
-                if DOT_LOOKALIKES.contains(&c) {
-                    '.'
-                } else if blank_in_link_text(c) {
-                    ' '
-                } else {
-                    c
+        // A digit with a full stop shows as its digit and a dot, and a dot
+        // look-alike reads as one where it is (#2689 self-review): the same
+        // reading as the sender-name check's.
+        let shown: String = part.chars().filter(|c| !invisible_in_link_text(*c)).fold(
+            String::new(),
+            |mut shown, c| {
+                match mailcrane_mime::digit_full_stop(c) {
+                    Some(form) => shown.push_str(form),
+                    None => shown.push(c),
                 }
-            })
-            .collect();
+                shown
+            },
+        );
+        // Whether the text was reordered is read before its controls go
+        // (#2700 review).
+        let cleaned: String =
+            mailcrane_mime::map_dots_as(&shown, mailcrane_mime::reorders_text(part))
+                .chars()
+                .map(|c| {
+                    if DOT_LOOKALIKES.contains(&c) {
+                        '.'
+                    } else if blank_in_link_text(c) {
+                        ' '
+                    } else {
+                        c
+                    }
+                })
+                .collect();
         let words: Vec<&str> = cleaned
             .split_whitespace()
             .map(|w| w.trim_matches(WRAPPING))
@@ -371,27 +391,7 @@ fn canonical_href(href: &str) -> String {
     }
 }
 
-/// The dots other than `.` that IDNA treats as label separators (UTS #46):
-/// ideographic, fullwidth and halfwidth full stops.
-const IDNA_DOTS: [char; 3] = ['\u{3002}', '\u{FF0E}', '\u{FF61}'];
-
-/// Characters drawn as a full stop that aren't one (#976, and #990 review):
-/// the ones Unicode's `confusables.txt` maps to `.`. One dot leader, small
-/// full stop, Syriac supralinear and sublinear full stops, Vai full stop,
-/// Kharoshthi punctuation dot, Arabic-Indic and extended Arabic-Indic zero,
-/// Lisu tone mark, and the word separator middle dot.
-const DOT_LOOKALIKES: [char; 10] = [
-    '\u{2024}',
-    '\u{FE52}',
-    '\u{0701}',
-    '\u{0702}',
-    '\u{A60E}',
-    '\u{10A50}',
-    '\u{0660}',
-    '\u{06F0}',
-    '\u{A4F8}',
-    '\u{2E31}',
-];
+use mailcrane_mime::{DOT_LOOKALIKES, IDNA_DOTS};
 
 /// The site link text names, if it looks like a URL or a bare domain.
 fn text_site(text: &str) -> Option<TextSite> {

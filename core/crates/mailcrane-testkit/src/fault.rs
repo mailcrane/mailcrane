@@ -224,6 +224,10 @@ pub enum Quirk {
     /// IMAP: `UID SEARCH` gets an `* ESEARCH` for its tag that can't be read
     /// (`UID ALL 3:`), then its tagged `OK` (#1923, #1924).
     EsearchUnreadable,
+    /// IMAP: every `UID SEARCH` gets `* SEARCH` with no hits, then its
+    /// tagged `OK`, even for a window of messages that exist: a broken
+    /// answer (RFC 3501 §6.4.4, §7.3.1; #2681).
+    SearchAnswersEmpty,
     /// IMAP: `CAPABILITY` lists `IMAP4rev2` without `IMAP4rev1`, so the
     /// server has to answer every `SEARCH` (RFC 9051 §6.4.4; #1924).
     Imap4Rev2Only,

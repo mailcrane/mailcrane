@@ -13,10 +13,15 @@ never refused.
 
 Exit code 2 refuses the call, with the reason on stderr for the agent to read; 0 lets it run.
 
+On the review and QA seats (#2621), a command that isn't refused and has any piece that is cargo, rustup, Gradle,
+another build runner, heavy.ps1 / heavy.sh, or a script outside the trusted copy (it fails closed; see
+Test-BranchBuildCommand) gets the hook's "ask" decision instead (JSON on stdout, exit 0): those seats have a branch they didn't write checked out, and its build scripts and tests would run with their
+permissions. They judge it from CI's results. Dev seats, the lead and non-seats are not asked.
+
 Only fleet seats are bound: start-fleet.ps1 installs this hook in each seat worktree's
 .claude/settings.local.json (never in the committed settings), and it lets everything through unless
-DEV_SYNC_SEAT is set, which start-fleet gives every seat. It is best-effort: `bash -c "cargo test"`,
-`cargo +stable test` or an alias like `cargo t` get past it.
+DEV_SYNC_SEAT is set, which start-fleet gives every seat. The #602 refusal is best-effort: `bash -c "cargo test"`,
+`cargo +stable test` or an alias like `cargo t` get past it (on review and QA the #2621 ask still catches them).
 #>
 $ErrorActionPreference = 'Stop'
 
@@ -122,6 +127,193 @@ function Test-UntrustedHeavyScript([string]$Part, [string]$Seat, [string]$Truste
     return $false
 }
 
+# Review and QA judge a branch they didn't write from CI's results (#2621): its build.rs, proc macros, .cargo/config.toml,
+# rust-toolchain.toml, Gradle scripts, scripts/ and tests are the branch author's code, and they would run with the
+# seat's permissions. On those seats this check fails closed (#2712 review): it doesn't parse wrappers. It reads each
+# word of the command as typed, with its quotes and backslashes removed (`ca''rgo`, `c\argo`), and split at every
+# shell separator, quote, bracket, brace, `$`, `@`, `=`, `,` and backtick, and asks when any piece
+#   - is a build tool or runner: cargo or any cargo-<x>, rustup, rustc, gradle, anything ending in gradlew, make, npm,
+#     pytest, java and the like, or a heavy.ps1 / heavy.sh (the trusted copy too: it runs the checkout's build);
+#   - is a shell or interpreter (bash, sh, powershell, python, node, xargs, source, a lone `.`...) or a word that runs
+#     a command it is given (eval, iex, command, builtin, Invoke-Command, Start-Job, Start-Process, Set-Alias...) or
+#     sets a variable a child reads (export, setx, Set-Item...): it could run any file;
+#   - names a script (.ps1, .sh, .py, .jar, .kts, .gradle and the like) or anything under a scripts/ folder that isn't
+#     in the trusted copy ($env:MAILCRANE_FLEET_TRUSTED; a path with `.` or `..` in it never counts as in it): in the
+#     seat's checkout that is the branch's own copy (#2611);
+#   - is a file run by a relative path (`./tool`, `../x`) or a path to an .exe outside the trusted copy, or is a
+#     command word with a path separator outside it (`core\target\debug\mailcrane-cli`, `bin/tool`, `ci/build`: PowerShell
+#     fills in an extension from PATHEXT, Git Bash runs a `#!` file), or a command word that assigns (`GIT_X=y git ...`);
+#   - is the trusted copy anywhere but as the command word (or a trusted PowerShell run's -File), or names its folder:
+#     `cp x <trusted>/y`, `cd <trusted>` and `Copy-Item x ~/.../fleet-trusted/y` would plant a file that then runs
+#     as trusted;
+#   - is git or gh, however written (`/usr/bin/git`, `"git"`, `command git`), outside the plain exception below;
+#   - or when the command builds a name at run time: a glob character, a `$` variable or expression, `$'...'` or
+#     `$"..."` quoting, a `::` call, string concatenation, or `&` or `.` on an expression (`& (gc ci/cmd.txt)`).
+# So `{ cargo test; }`, `$(cargo check)`, `foreach ($c in 1) { cargo test }`, `rustup run stable cargo test`,
+# `find . -exec cargo test \;`, `xargs sh`, `sh scripts/fleet/prepush.sh` and `& ('car'+'go') test` all ask.
+# Over-asking is accepted; missing one isn't. Two exceptions, each a command of a single part with nothing that runs
+# inside it (no `$`, backtick, glob, and no bracket, brace or redirection outside quotes):
+#   - a read-only git or gh subcommand, or a plain reader on its own (as Get-HeavyScripts, without rg, whose
+#     --hostname-bin runs a program), and with no option that writes a file or runs a program and no path into the
+#     trusted copy: their arguments are text and paths, so `git diff -- scripts/fleet/heavy.ps1`,
+#     `gh pr comment 1 --body "cargo test passes"` and `cat scripts/fleet/heavy.ps1` don't ask;
+#   - PowerShell running a trusted script by its full path: `powershell -NoProfile -File <trusted>/emu.ps1 ...`
+#     (its other words are still checked).
+$script:BranchBuildSeats = @('review', 'qa', 'mailbot.review', 'mailbot.qa')
+$script:BuildLeaf = '^(cargo(-[A-Za-z0-9_-]+)?|rustup|rustc|cross|wasm-pack|maturin|gradle|[A-Za-z0-9_.-]*gradlew|make|gmake|cmake|ninja|meson|bazel|bazelisk|buck2?|just|task|mvn|mvnw|ant|sbt|npm|npx|pnpm|yarn|bun|deno|pytest|py\.test|tox|nox|uv|uvx|pip|pip3|pipx|poetry|go|dotnet|msbuild|heavy\.(ps1|sh))(\.exe|\.bat|\.cmd)?$'
+$script:RunLeaf = '^(bash|sh|zsh|dash|ksh|fish|busybox|cmd|powershell|pwsh|python[0-9.]*|py|pythonw|node|nodejs|perl|ruby|php|lua|tclsh|java|javaw|kotlin|kotlinc|groovy|jshell|Rscript|osascript|wscript|cscript|mshta|rundll32|regsvr32|wsl|xargs|parallel|env|nohup|nice|timeout|stdbuf|watch|sudo|doas|runas|strace|script|expect|source|eval|exec|iex|Invoke-Expression|Invoke-Command|icm|Start-Job|sajb|Start-ThreadJob|Start-Process|saps|Invoke-Item|ii|Set-Alias|sal|New-Alias|nal|Add-Type|Import-Module|ipmo|command|builtin|export|declare|typeset|setx|Set-Item|si|Set-Variable|sv|New-Variable|nv|trap|hash|winpty|setsid|flock|ionice|chrt|taskset|awk|gawk|mawk|nawk|sed|tar|zip|sort|rsync|ssh|scp|sftp|vi|vim|nvim|emacs)(\.exe)?$'
+$script:ScriptFile = '\.(ps1|psm1|psd1|sh|bash|zsh|py|pyw|pyz|bat|cmd|js|mjs|cjs|ts|pl|rb|lua|php|jar|kts|gradle|mk|vbs|wsf|hta)$'
+# git and gh subcommands that read or post text and run no command of the checkout's (hooks come only from .git/config,
+# which the branch can't set: branch-no-prompt.test.ps1). Not rebase (-x), bisect run, submodule foreach, difftool,
+# mergetool or filter-branch; and an option that runs a program or a config override (-c, --exec, -x, -O,
+# --open-files-in-pager, --upload-pack) or writes a file (--output, -o, -D, --dir) voids the exception.
+$script:GitReads = @('status', 'diff', 'log', 'show', 'fetch', 'rev-parse', 'rev-list', 'ls-files', 'ls-tree', 'grep', 'blame',
+    'branch', 'merge-base', 'cat-file', 'describe', 'shortlog', 'name-rev', 'commit', 'switch', 'checkout', 'remote')
+$script:GhReads = @('pr', 'issue', 'run', 'api', 'search', 'label', 'release', 'repo')
+$script:PlainReaders = @($script:HeavyReaders | Where-Object { $_ -ne 'rg' })
+$script:TokenSplit = '[\s;&|(){}\[\]$`''"<>,=!@]+'
+function ConvertTo-TrustedDir([string]$Trusted) {
+    if (-not $Trusted) { return $null }
+    return ($Trusted -replace '\\', '/').TrimEnd('/') + '/'
+}
+function Test-InTrusted([string]$Path, [string]$Dir) {
+    if (-not $Dir) { return $false }
+    $p = $Path.Trim("'", '"') -replace '\\', '/'
+    if ($p -notmatch '^[A-Za-z0-9_.:/ -]+$') { return $false }
+    if ($p -match '(^|/)\.\.?(/|$)') { return $false }
+    return $p.StartsWith($Dir, [StringComparison]::OrdinalIgnoreCase)
+}
+function Get-BuildTokens([string]$Text) {
+    $tokens = [System.Collections.Generic.List[string]]::new()
+    foreach ($word in @($Text -split '\s+' | Where-Object { $_ })) {
+        foreach ($form in @($word, ($word -replace "['`"]", ''), ($word -replace "['`"\\]", ''))) {
+            foreach ($t in @(($form -replace '\\', '/') -split $script:TokenSplit | Where-Object { $_ })) { $tokens.Add($t) }
+        }
+    }
+    return , $tokens.ToArray()
+}
+function Test-DynamicCommand([string]$Text) {
+    # $'\x63argo' and $"..." (ANSI-C and locale quoting) build a name; tested before quotes are blanked.
+    if ($Text -match '\$[''"]') { return $true }
+    # & (gc ci/cmd.txt), . (...), & { ... }: the call operator on an expression runs a name read at run time.
+    if ($Text -match '(^|[\s;|(){}])[&.]\s*[({]') { return $true }
+    $unquotedSingle = $Text -replace "'[^']*'", "''"
+    if ($unquotedSingle -match '\$[A-Za-z_{(?:0-9!#@*-]') { return $true }
+    if ($Text -match '`') { return $true }
+    if ($Text -match '[*?]' -or $Text -match '[A-Za-z0-9_.-]\[|\][A-Za-z0-9_.-]') { return $true }
+    if ($Text -match '::' -or $Text -match "['`"]\s*\+|\+\s*['`"]" -or $Text -match '(?i)\s-(join|f|replace|split)\s') { return $true }
+    if (@($Text -split '\s+' | Where-Object { $_ -eq '.' }).Count -gt 0) { return $true }
+    return $false
+}
+function Test-PlainCommand([string]$Text, [string[]]$Parts, [string]$Dir) {
+    if (@($Parts | Where-Object { $_.Trim() }).Count -ne 1) { return $false }
+    if ($Text -match '\$|`') { return $false }
+    $unquoted = $Text -replace "'[^']*'", ' ' -replace '"[^"]*"', ' '
+    if ($unquoted -match '[(){}<>\[\]*?]' -or $unquoted -match "['""]") { return $false }
+    $words = @($Text.Trim() -split '\s+' | Where-Object { $_ })
+    $first = $words[0]
+    if ($first -match '^(git|gh)(\.exe)?$') {
+        if ($words.Count -lt 2) { return $true }
+        # Options and paths outside quotes: a quoted --body or --grep is text.
+        $bare = @($unquoted.Trim() -split '\s+' | Where-Object { $_ })
+        if (@($bare | Where-Object { $_ -match '^(-c|--exec|-x|-O|--open-files-in-pager|--upload-pack|--receive-pack|--config-env|--output|--output-directory|-o|-D|--dir|--clobber)(=|$)' -or $_ -match '^-[cDo].' }).Count -gt 0) { return $false }
+        if ($Dir -and @($bare | Where-Object { ($_ -replace '\\', '/') -like "*$($Dir.TrimEnd('/'))*" }).Count -gt 0) { return $false }
+        if ($first -match '^git') { return ($words[1] -in $script:GitReads) }
+        return ($words[1] -in $script:GhReads)
+    }
+    if ($first -in $script:PlainReaders) {
+        $plain = @($words | Where-Object { $_ -notmatch '^[A-Za-z0-9_./\\:=,+@%-]+$' }).Count -eq 0
+        return $plain
+    }
+    return $false
+}
+# `powershell -NoProfile -File <trusted>/<name>.ps1 ...`: the interpreter runs the trusted script, not a branch file.
+function Test-TrustedPowerShellRun([string]$Text, [string]$Dir) {
+    $words = @($Text.Trim() -split '\s+' | Where-Object { $_ })
+    if ($words.Count -lt 3 -or $words[0] -notmatch '^(powershell|pwsh)(\.exe)?$') { return $false }
+    $i = 1
+    while ($i -lt $words.Count) {
+        if ($words[$i] -in @('-NoProfile', '-NonInteractive', '-NoLogo')) { $i++; continue }
+        if ($words[$i] -eq '-ExecutionPolicy' -and $i + 1 -lt $words.Count -and $words[$i + 1] -match '^[A-Za-z]+$') { $i += 2; continue }
+        break
+    }
+    if ($i + 1 -ge $words.Count -or $words[$i] -ne '-File') { return $false }
+    $script = $words[$i + 1]
+    return ((Test-InTrusted $script $Dir) -and ($script -replace '\\', '/') -match '^[^/]*(/[^/]+)*/[A-Za-z0-9_.-]+\.ps1$')
+}
+function Test-BranchBuildCommand([string]$Text, [string]$Seat, [string]$Trusted = $env:MAILCRANE_FLEET_TRUSTED) {
+    if ($Seat -notin $script:BranchBuildSeats) { return $false }
+    $dir = ConvertTo-TrustedDir $Trusted
+    $parts = @(Get-CommandParts $Text)
+    if (Test-PlainCommand $Text $parts $dir) { return $false }
+    if (Test-DynamicCommand $Text) { return $true }
+    # A command word with a path separator outside the trusted copy (core\target\debug\mailcrane-cli, bin/tool,
+    # "C:/x/y.exe"): a file the branch committed or built, whatever its extension (PowerShell fills one in from
+    # PATHEXT). A command word is the first word after a separator, bracket, brace, backtick or keyword.
+    # Separators inside quoted text don't start a command (a -Reason "a; b/c"); a $( or backtick has asked already.
+    # A leading NAME=value (GIT_EXTERNAL_DIFF=ci/differ git diff, GIT_CONFIG_*) sets what the command runs: it asks.
+    # A trusted path counts only as a command word: anywhere else (cp x <trusted>/y, cd <trusted>) it asks below.
+    $masked = [regex]::Replace($Text, '"[^"]*"|''[^'']*''', { param($m) $m.Value -replace '[;&|(){}!\r\n]', ' ' })
+    $commandWords = [System.Collections.Generic.List[string]]::new()
+    foreach ($segment in ($masked -split '[;&|(){}\r\n`!]+')) {
+        $w = @($segment.Trim() -split '\s+' | Where-Object { $_ })
+        $i = 0
+        # Keywords, `time -p` and redirections (2>x, <in) stand before the command word.
+        while ($i -lt $w.Count -and ($w[$i] -in @('then', 'do', 'else', 'elif', 'if', 'while', 'until', 'coproc', 'select', 'time', '-p', '-not') -or
+                $w[$i] -match '^(\d*|&)[<>]')) { $i++ }
+        if ($i -ge $w.Count) { continue }
+        if ($w[$i] -match '^[A-Za-z_][A-Za-z0-9_]*\+?=') { return $true }
+        if ($w[$i] -match '[/\\]' -and -not (Test-InTrusted $w[$i] $dir)) { return $true }
+        if ($w[$i] -match '^(start|cygstart)(\.exe)?$') { return $true }
+    }
+    # The trusted copy is excused only as the first word of a part (after a `&`): a `!`, `(` or keyword before it
+    # can leave it an argument of the command before (Copy-Item x -Exclude ! <trusted>/y).
+    foreach ($part in $parts) {
+        $pw = @($part.Trim() -split '\s+' | Where-Object { $_ })
+        if ($pw.Count -gt 0) { $commandWords.Add($pw[0]) }
+    }
+    $single = @($parts | Where-Object { $_.Trim() }).Count -eq 1
+    foreach ($part in $parts) {
+        # git or gh outside the exception (a part that writes a file, runs a program or reaches into the trusted copy),
+        # wherever it stands in the part and however it's written (/usr/bin/git, "git", command git).
+        $partTokens = Get-BuildTokens $part
+        $gitLeaf = @($partTokens | Where-Object { (($_ -split '/')[-1]) -match '^(git|gh)(\.exe)?$' }).Count -gt 0
+        if ($gitLeaf -and -not (Test-PlainCommand $part.Trim() @($part) $dir)) { return $true }
+    }
+    $trustedPs = $single -and (Test-TrustedPowerShellRun $Text $dir)
+    $first = $true
+    $words = @($Text -split '\s+' | Where-Object { $_ })
+    $trustedFile = if ($trustedPs) { $words[[array]::IndexOf($words, '-File') + 1] } else { $null }
+    # The trusted folder named another way (~/..., a relative path, its parent then a cd): its name asks too.
+    $trustedName = if ($dir) { (($dir.TrimEnd('/') -replace '/scripts/fleet$', '') -split '/')[-1] } else { $null }
+    foreach ($word in $words) {
+        if (Test-InTrusted $word $dir) {
+            # Only as the command (or a trusted PowerShell run's -File): an argument is a write or a cd into the copy.
+            # Each command word excuses one occurrence: the same path again as an argument still asks.
+            if ($word -ceq $trustedFile) { $trustedFile = $null }
+            elseif (-not $commandWords.Remove($word)) { return $true }
+            # A trusted path is skipped as a script, but a heavy script still asks: it builds the checkout.
+            if ((($word.Trim("'", '"') -replace '\\', '/') -split '/')[-1] -match $script:BuildLeaf) { return $true }
+            continue
+        }
+        if ($trustedName -and $trustedName.Length -ge 4 -and ($word -replace "['`"\\]", '').IndexOf($trustedName, [StringComparison]::OrdinalIgnoreCase) -ge 0) { return $true }
+        # A Windows short name (MAILCR~1/FLEET-~1) reaches any folder, the trusted copy too, without naming it.
+        if ($word -match '~\d') { return $true }
+        foreach ($t in (Get-BuildTokens $word)) {
+            $leaf = ($t -split '/')[-1]
+            if ($leaf -match $script:BuildLeaf) { return $true }
+            if ($leaf -match $script:RunLeaf -and -not ($trustedPs -and $first)) { return $true }
+            if ($t -match $script:ScriptFile -or $t -match '(^|/)scripts/') { return $true }
+            # A file of the checkout run by path (./tool, bin/x.exe): it could be anything the branch committed.
+            if ($t -match '^\.\.?/' -or ($t -match '/' -and $leaf -match '\.(exe|com|msi|scr)$')) { return $true }
+            # Build output as an argument (find -exec core/target/debug/x, awk system(...)), and find's own runners.
+            if ($t -match '(^|/)(target(-[^/]*)?|build)/' -or $t -match '^-(exec|execdir|ok|okdir)$') { return $true }
+        }
+        $first = $false
+    }
+    return $false
+}
+
 function Test-HeavyCommand([string]$Text) {
     foreach ($part in (Get-CommandParts $Text)) {
         if (Test-HeavyPart $part) { return $true }
@@ -161,5 +353,16 @@ if (Test-HeavyCommand $text) {
         'Run it as: scripts/fleet/heavy.ps1 <command...>   (Git Bash: scripts/fleet/heavy.sh <command...>); review and QA seats use the trusted copy, <trusted>/heavy.ps1 (#2611). ' +
         'cargo fmt, cargo check and scripts/fleet/prepush are not affected.')
     exit 2
+}
+if (Test-BranchBuildCommand $text $env:DEV_SYNC_SEAT) {
+    # The hook's "ask" decision (code.claude.com/docs/en/hooks, PreToolUse decision control): a prompt, in every
+    # permission mode; auto mode's classifier doesn't decide it.
+    $reason = "Asks every time on the review and QA seats (#2621): this may run a build tool, a shell or interpreter, or a " +
+        "script from a branch this seat didn't write (the check fails closed), so the branch's build.rs, Gradle " +
+        "scripts, scripts/ and tests could run with this seat's permissions. Trusted fleet scripts run from <trusted>/. " +
+        "Judge the branch from CI's results (gh pr checks, the run's logs and artifacts) and its CI-built APK instead."
+    $out = [ordered]@{ hookSpecificOutput = [ordered]@{ hookEventName = 'PreToolUse'; permissionDecision = 'ask'; permissionDecisionReason = $reason } }
+    [Console]::Out.WriteLine(($out | ConvertTo-Json -Compress -Depth 4))
+    exit 0
 }
 exit 0

@@ -113,7 +113,8 @@ Commands:
   fmt       cargo fmt --all --check
   lint      release guard (#289), translated strings keep their placeholders (#69),
             cargo clippy --workspace --all-targets -- -D warnings,
-            and clippy on mailcrane-ffi with --features debug-fixtures
+            and clippy on mailcrane-ffi with --features debug-fixtures and on
+            mailcrane-core's fixture tests (#1666)
   test      cargo nextest run --workspace --no-fail-fast and the doctests (plain cargo test
             when cargo-nextest isn't installed), then the fixture loader tests (#289), with
             PROPTEST_RNG_SEED pinned unless it is set (#1311); NEXTEST_PROFILE picks the
@@ -721,9 +722,20 @@ fn lint(ctx: &Ctx) -> Result<Outcome, Error> {
         "-D",
         "warnings",
     ];
+    if !run(&ctx.core, &cargo(), &fixtures)? {
+        return Ok(Outcome::Failed(
+            "`cargo clippy -p mailcrane-ffi --features debug-fixtures` failed".into(),
+        ));
+    }
+    // And mailcrane-core's fixture integration tests (#1666), which neither run builds.
+    let mut core = vec!["clippy", "-p", "mailcrane-core", "--features", "fixtures"];
+    for test in FIXTURE_INTEGRATION_TESTS {
+        core.extend(["--test", test]);
+    }
+    core.extend(["--", "-D", "warnings"]);
     Ok(outcome(
-        run(&ctx.core, &cargo(), &fixtures)?,
-        "cargo clippy -p mailcrane-ffi --features debug-fixtures",
+        run(&ctx.core, &cargo(), &core)?,
+        "cargo clippy -p mailcrane-core --features fixtures --test fixtures_pgp",
     ))
 }
 
@@ -959,24 +971,26 @@ fn test(ctx: &Ctx) -> Result<Outcome, Error> {
 /// runs its share of them (#2543).
 fn fixture_test_args(nextest: bool, hash: Option<&str>) -> [Vec<&str>; 2] {
     [
-        ("mailcrane-core", "fixtures"),
-        ("mailcrane-ffi", DEBUG_FIXTURES),
+        ("mailcrane-core", "fixtures", FIXTURE_INTEGRATION_TESTS),
+        ("mailcrane-ffi", DEBUG_FIXTURES, &[][..]),
     ]
-    .map(|(krate, feature)| {
-        let mut rest = vec![
-            "-p",
-            krate,
-            "--features",
-            feature,
-            "--lib",
-            "--no-fail-fast",
-        ];
+    .map(|(krate, feature, tests)| {
+        let mut rest = vec!["-p", krate, "--features", feature, "--lib"];
+        for test in tests {
+            rest.extend(["--test", test]);
+        }
+        rest.push("--no-fail-fast");
         if let Some(hash) = hash {
             rest.extend(["--partition", hash]);
         }
         test_args(nextest, &rest)
     })
 }
+
+/// mailcrane-core's integration tests that need the `fixtures` feature: they use the
+/// testkit's key wrap, which a lib test can't (#1666). The workspace run leaves the feature
+/// off, so the fixture run and the fixture clippy name them.
+const FIXTURE_INTEGRATION_TESTS: &[&str] = &["fixtures_pgp"];
 
 // ---------------------------------------------------------- release guard
 
@@ -1075,7 +1089,10 @@ fn check_release_guard(
         ));
     }
     for (path, text) in release_sources {
-        if text.contains("loadTestMail") || text.contains("FixtureFile") {
+        if text.contains("loadTestMail")
+            || text.contains("loadTestPgpKeys")
+            || text.contains("FixtureFile")
+        {
             return Err(format!(
                 "{path} uses the fixture loader; only the debug source set may"
             ));
@@ -1301,16 +1318,42 @@ fn check_apk_core(path: &Path, debug: bool) -> Result<(), Error> {
         .map_err(|e| format!("{}: {e}", path.display()))?;
     let has_loader = apk::contains(core, apk::DEBUG_ONLY_SYMBOL);
     match (debug, has_loader) {
-        (true, false) => Err(format!(
-            "{} packages a release core (no fixture loader): it would crash at launch",
-            path.display()
-        )),
-        (false, true) => Err(format!(
-            "{} packages a debug core with the fixture loader (#289)",
-            path.display()
-        )),
-        _ => Ok(()),
+        (true, false) => {
+            return Err(format!(
+                "{} packages a release core (no fixture loader): it would crash at launch",
+                path.display()
+            ))
+        }
+        (false, true) => {
+            return Err(format!(
+                "{} packages a debug core with the fixture loader (#289)",
+                path.display()
+            ))
+        }
+        _ => {}
     }
+    if !debug {
+        check_release_apk(&bytes, core).map_err(|e| format!("{}: {e}", path.display()))?;
+    }
+    Ok(())
+}
+
+/// A release APK's core exports none of the debug-only loaders, and the APK
+/// carries none of the test OpenPGP keys (#1666).
+fn check_release_apk(apk_bytes: &[u8], core: &[u8]) -> Result<(), String> {
+    for symbol in apk::DEBUG_ONLY_SYMBOLS {
+        if apk::contains(core, symbol) {
+            return Err(format!(
+                "the core exports the debug-only `{}`",
+                String::from_utf8_lossy(symbol)
+            ));
+        }
+    }
+    let keys = apk::names_under(apk_bytes, apk::TEST_KEYS_PREFIX)?;
+    if !keys.is_empty() {
+        return Err(format!("carries the test keys {keys:?} (#1666)"));
+    }
+    Ok(())
 }
 
 /// Cargo's output directory. Steps run Cargo from `core/`, so a relative
@@ -1620,19 +1663,23 @@ mod tests {
             } else {
                 &["test"]
             };
-            for (got, krate, feature) in [
-                (core, "mailcrane-core", "fixtures"),
-                (ffi, "mailcrane-ffi", "debug-fixtures"),
+            for (got, krate, feature, tests) in [
+                (
+                    core,
+                    "mailcrane-core",
+                    "fixtures",
+                    &["--test", "fixtures_pgp"][..],
+                ),
+                (ffi, "mailcrane-ffi", "debug-fixtures", &[][..]),
             ] {
-                let tail = [
-                    "-p",
-                    krate,
-                    "--features",
-                    feature,
-                    "--lib",
-                    "--no-fail-fast",
-                ];
-                let want: Vec<&str> = head.iter().copied().chain(tail).collect();
+                let tail = ["-p", krate, "--features", feature, "--lib"];
+                let want: Vec<&str> = head
+                    .iter()
+                    .copied()
+                    .chain(tail)
+                    .chain(tests.iter().copied())
+                    .chain(["--no-fail-fast"])
+                    .collect();
                 assert_eq!(got, want);
             }
         }
@@ -1839,6 +1886,30 @@ mod tests {
         // Main or release Kotlin calling the FFI function.
         let src = m("MainScreen.kt", "loadTestMail(path, listOf<FixtureFile>())");
         assert!(check_release_guard(&[ffi_manifest()], &g, &src).is_err());
+        let src = m("Settings.kt", "loadTestPgpKeys(path, keys)");
+        assert!(check_release_guard(&[ffi_manifest()], &g, &src).is_err());
+    }
+
+    #[test]
+    fn a_release_apk_has_no_test_key_loader_and_no_test_keys() {
+        let core = b"\0uniffi_mailcrane_ffi_fn_func_load_test_pgp_keys\0";
+        assert!(check_release_apk(&[], core).is_err_and(|e| e.contains("load_test_pgp_keys")));
+        // An APK of one compressed entry, the way the test keys would land.
+        let name = b"assets/test-keys/pgp/alice.sec.asc";
+        let mut zip = Vec::new();
+        let mut central = vec![0x50, 0x4b, 0x01, 0x02, 20, 0, 20, 0, 0, 0, 8, 0];
+        central.extend_from_slice(&[0; 8]);
+        central.extend_from_slice(&[0; 8]);
+        central.extend_from_slice(&(name.len() as u16).to_le_bytes());
+        central.extend_from_slice(&[0; 12]);
+        central.extend_from_slice(&[0; 4]);
+        central.extend_from_slice(name);
+        zip.extend_from_slice(&central);
+        zip.extend_from_slice(&[0x50, 0x4b, 0x05, 0x06, 0, 0, 0, 0, 1, 0, 1, 0]);
+        zip.extend_from_slice(&(central.len() as u32).to_le_bytes());
+        zip.extend_from_slice(&0u32.to_le_bytes());
+        zip.extend_from_slice(&[0, 0]);
+        assert!(check_release_apk(&zip, b"release core").is_err_and(|e| e.contains("test keys")));
     }
 
     #[test]

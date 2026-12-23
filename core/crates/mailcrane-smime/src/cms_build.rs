@@ -508,6 +508,82 @@ fn signing_time(now: i64) -> Result<Vec<u8>, CmsBuildError> {
     }
 }
 
+/// The certificates of `pool` on `leaf`'s certification paths, for a signature to carry
+/// (RFC 5652 §5.1, #2430): from the leaf, every certificate whose subject is the issuer of one
+/// already taken (so an expired and a renewed copy of an intermediate both go, and a CA that two
+/// issuers signed is followed up both branches), and so on up. A self-signed certificate (a root)
+/// is never sent and leads nowhere, but it doesn't stop the walk: a cross-signed copy of the same
+/// CA is still taken and followed, whichever comes first in `pool` (#2662 review). Anything else in
+/// `pool` (an old leaf, another person's certificate a `.p12` export bundled) is never carried.
+/// Names are compared as DER, as `build_signed_detached` does; no certificate is taken twice, each
+/// issuer name is looked up once (so a loop of cross-signatures ends), and at most
+/// `MAX_CERTS_PER_MESSAGE - 1` are returned, so with the leaf the set fits one message.
+pub fn certification_path(leaf: &CertInfo, pool: &[CertInfo]) -> Vec<CertInfo> {
+    let nodes: Vec<PathNode<'_>> = pool
+        .iter()
+        .map(|c| PathNode {
+            der: &c.der,
+            issuer: &c.issuer_der,
+            subject: subject_der(c).ok(),
+        })
+        .collect();
+    path_indices(
+        &leaf.der,
+        &leaf.issuer_der,
+        &nodes,
+        MAX_CERTS_PER_MESSAGE - 1,
+    )
+    .into_iter()
+    .map(|i| pool[i].clone())
+    .collect()
+}
+
+/// A certificate as [`path_indices`] sees it: its bytes, issuer and subject (DER).
+struct PathNode<'a> {
+    der: &'a [u8],
+    issuer: &'a [u8],
+    subject: Option<Vec<u8>>,
+}
+
+/// The indices of `nodes` on the certification paths up from a leaf (`leaf_der`, issued by
+/// `leaf_issuer`), breadth first, at most `cap` ([`certification_path`]).
+fn path_indices(
+    leaf_der: &[u8],
+    leaf_issuer: &[u8],
+    nodes: &[PathNode<'_>],
+    cap: usize,
+) -> Vec<usize> {
+    let mut taken: Vec<usize> = Vec::new();
+    let mut asked: Vec<&[u8]> = vec![leaf_issuer];
+    let mut queue = std::collections::VecDeque::from([leaf_issuer]);
+    while let Some(issuer) = queue.pop_front() {
+        for (i, node) in nodes.iter().enumerate() {
+            let Some(subject) = node.subject.as_deref() else {
+                continue;
+            };
+            if subject != issuer
+                || node.der == leaf_der
+                || taken.iter().any(|&t| nodes[t].der == node.der)
+            {
+                continue;
+            }
+            if node.issuer == subject {
+                // Self-signed: a root, never sent; a cross-signed copy may still follow.
+                continue;
+            }
+            if taken.len() >= cap {
+                return taken;
+            }
+            taken.push(i);
+            if !asked.contains(&node.issuer) {
+                asked.push(node.issuer);
+                queue.push_back(node.issuer);
+            }
+        }
+    }
+    taken
+}
+
 /// The subject Name of `certificate`, DER.
 fn subject_der(certificate: &CertInfo) -> Result<Vec<u8>, CmsBuildError> {
     x509_cert::Certificate::from_der(&certificate.der)
@@ -587,6 +663,61 @@ fn tlv(tag: u8, content: &[u8]) -> Vec<u8> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A certificate `der`, of `subject`, signed by `issuer`, for [`path_indices`].
+    fn node<'a>(der: &'a [u8], subject: &[u8], issuer: &'a [u8]) -> PathNode<'a> {
+        PathNode {
+            der,
+            issuer,
+            subject: Some(subject.to_vec()),
+        }
+    }
+
+    /// #2662 review: a CA that has a self-signed copy and a copy cross-signed by another root
+    /// gives the same path whichever comes first: the cross-signed copy is carried, the roots are
+    /// not, and a certificate off the path isn't either.
+    #[test]
+    fn a_cross_signed_ca_is_carried_whichever_copy_comes_first() {
+        let self_signed = node(b"ca-self", b"CA", b"CA");
+        let cross = node(b"ca-cross", b"CA", b"OLD");
+        let inter = node(b"inter", b"INTER", b"CA");
+        let old_root = node(b"old-root", b"OLD", b"OLD");
+        let other = node(b"other", b"BOB", b"INTER");
+        for order in [
+            vec![&self_signed, &cross, &inter, &old_root, &other],
+            vec![&cross, &self_signed, &old_root, &other, &inter],
+        ] {
+            let nodes: Vec<PathNode<'_>> = order
+                .into_iter()
+                .map(|n| node(n.der, n.subject.as_deref().unwrap(), n.issuer))
+                .collect();
+            let mut carried: Vec<&[u8]> = path_indices(b"leaf", b"INTER", &nodes, 15)
+                .into_iter()
+                .map(|i| nodes[i].der)
+                .collect();
+            carried.sort_unstable();
+            assert_eq!(carried, [&b"ca-cross"[..], b"inter"]);
+        }
+    }
+
+    /// #2662 review: a CA two issuers signed is followed up both branches; a loop of
+    /// cross-signatures ends; the cap holds.
+    #[test]
+    fn every_branch_is_followed_and_a_loop_ends() {
+        let nodes = [
+            node(b"inter-1", b"INTER", b"A"),
+            node(b"inter-2", b"INTER", b"B"),
+            node(b"a", b"A", b"B"),
+            node(b"b", b"B", b"A"),
+        ];
+        let mut carried: Vec<&[u8]> = path_indices(b"leaf", b"INTER", &nodes, 15)
+            .into_iter()
+            .map(|i| nodes[i].der)
+            .collect();
+        carried.sort_unstable();
+        assert_eq!(carried, [&b"a"[..], b"b", b"inter-1", b"inter-2"]);
+        assert_eq!(path_indices(b"leaf", b"INTER", &nodes, 2), [0, 1]);
+    }
 
     #[test]
     fn lengths_are_minimal_definite_form() {

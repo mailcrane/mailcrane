@@ -30,6 +30,8 @@ type StoredKey = (KeyAlgorithm, Zeroizing<Vec<u8>>);
 #[derive(Default)]
 pub struct TestKeyOps {
     keys: Mutex<BTreeMap<String, StoredKey>>,
+    /// The chain each key was imported with, leaf first, as given.
+    chains: Mutex<BTreeMap<String, Vec<Vec<u8>>>>,
 }
 
 impl TestKeyOps {
@@ -46,6 +48,10 @@ impl TestKeyOps {
         Ok((*algorithm, pkcs8.clone()))
     }
 }
+
+const POISONED: KeyOpsError = KeyOpsError::Failed {
+    reason: "store poisoned",
+};
 
 const BAD_KEY: KeyOpsError = KeyOpsError::Failed {
     reason: "stored key unreadable",
@@ -125,6 +131,11 @@ impl SmimeKeyOps for TestKeyOps {
     fn has_key(&self, alias: &str) -> bool {
         self.key(alias).is_ok()
     }
+
+    fn certificate_chain(&self, alias: &str) -> Result<Vec<Vec<u8>>, KeyOpsError> {
+        let chains = self.chains.lock().map_err(|_| POISONED)?;
+        chains.get(alias).cloned().ok_or(KeyOpsError::AliasMissing)
+    }
 }
 
 impl SmimeKeyStore for TestKeyOps {
@@ -133,23 +144,24 @@ impl SmimeKeyStore for TestKeyOps {
         alias: &str,
         algorithm: KeyAlgorithm,
         pkcs8: &[u8],
-        _chain: &[Vec<u8>],
+        chain: &[Vec<u8>],
     ) -> Result<(), KeyOpsError> {
-        let mut keys = self.keys.lock().map_err(|_| KeyOpsError::Failed {
-            reason: "store poisoned",
-        })?;
+        // Lock order: keys, then chains (as in `delete_key`).
+        let mut keys = self.keys.lock().map_err(|_| POISONED)?;
+        let mut chains = self.chains.lock().map_err(|_| POISONED)?;
         keys.insert(
             alias.to_owned(),
             (algorithm, Zeroizing::new(pkcs8.to_vec())),
         );
+        chains.insert(alias.to_owned(), chain.to_vec());
         Ok(())
     }
 
     fn delete_key(&self, alias: &str) -> Result<(), KeyOpsError> {
-        let mut keys = self.keys.lock().map_err(|_| KeyOpsError::Failed {
-            reason: "store poisoned",
-        })?;
+        let mut keys = self.keys.lock().map_err(|_| POISONED)?;
+        let mut chains = self.chains.lock().map_err(|_| POISONED)?;
         keys.remove(alias);
+        chains.remove(alias);
         Ok(())
     }
 

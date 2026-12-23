@@ -104,6 +104,17 @@ pub trait SmimeKeyOps: Send + Sync {
     /// caller that chooses an own key to sign or send with asks a "usable" check instead (the
     /// FFI's `SendKeys` wraps the platform keys for that).
     fn has_key(&self, alias: &str) -> bool;
+
+    /// The certificate chain stored with the key under `alias` at import (DER, leaf first, as
+    /// [`SmimeKeyStore::import_private_key`] took it), so a signed message can carry the signer's
+    /// intermediates (RFC 5652 §5.1: `certificates` is "intended to be sufficient to contain
+    /// certification paths"; #2430). Reads certificates only: never the
+    /// private key, never an unlock. `AliasMissing` when nothing is stored there. The default is
+    /// an empty chain, for key operations that keep none: the message then carries the leaf
+    /// alone, as before.
+    fn certificate_chain(&self, _alias: &str) -> Result<Vec<Vec<u8>>, KeyOpsError> {
+        Ok(Vec::new())
+    }
 }
 
 /// The keystore's management side: import from PKCS #12, delete, list.

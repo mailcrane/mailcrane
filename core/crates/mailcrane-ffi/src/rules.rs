@@ -363,7 +363,8 @@ pub fn suggest_rule_values(
         limit,
         match field {
             RuleField::Subject => &subject_shows_as_compared,
-            RuleField::From | RuleField::ToOrCc | RuleField::ListId => &shows_as_compared,
+            RuleField::From | RuleField::ToOrCc => &address_offered,
+            RuleField::ListId => &shows_as_compared,
         },
     )
     .map_err(|_| RulesFailure::Storage)?;
@@ -376,11 +377,51 @@ pub fn suggest_rule_values(
                     crate::messages::display_bare(&s.value)
                 }
             },
-            detail: shown_line(&s.name),
+            detail: match field {
+                // The name beside an address gets the list's phishing check
+                // against that address (#2654).
+                RuleField::From | RuleField::ToOrCc => sender_name(&s.name, &s.value),
+                // None: only the id inside the brackets is stored, never the
+                // list's description, which the sender writes and which
+                // could name another organisation's domain (#2665). One
+                // shown here would first need the id's own domain check.
+                RuleField::ListId => String::new(),
+                RuleField::Subject => crate::sender::name_line(&shown_line(&s.name)),
+            },
             messages: s.messages,
             value: s.value,
         })
         .collect())
+}
+
+/// A sender's `name` as the rule editor shows it ([`shown_line`], then
+/// [`crate::sender::name_line`]), or `""` when the message list would not
+/// show it either: it claims another organisation's address than `addr`
+/// ([`crate::sender::shown_sender_name`], #2654). Checked on the raw name and
+/// on the line shown, which has lost the hidden characters that could have
+/// split the claimed address. Clients show the address for `""`.
+fn sender_name(name: &str, addr: &str) -> String {
+    let shown = crate::sender::name_line(&shown_line(name));
+    if shown.is_empty()
+        || crate::sender::shown_sender_name(name, addr).is_empty()
+        || crate::sender::shown_sender_name(&shown, addr).is_empty()
+    {
+        return String::new();
+    }
+    shown
+}
+
+/// Whether a From or To/Cc address may be suggested: it [`shows_as_compared`]
+/// and shows no other organisation's address or domain by itself
+/// ([`mailcrane_core::phishing::self_claim`], #2672 self-review), which the
+/// list would offer as `yourbank.example` beside the name `Your Bank`.
+/// "Create rule from this message" differs on purpose: it prefills a
+/// claim that has its own organisation (`security@yourbank.example@x`) as
+/// stored, beside the reader's warning, since only the exact address
+/// files only that sender; a suggestion is picked from a list of others
+/// with no warning beside it.
+fn address_offered(value: &str) -> bool {
+    shows_as_compared(value) && mailcrane_core::phishing::self_claim(value).is_none()
 }
 
 /// Whether `value` holds no hidden character (controls, bidi controls,
@@ -406,15 +447,29 @@ fn subject_shows_as_compared(value: &str) -> bool {
 }
 
 /// [`crate::messages::display_line`] without the default-ignorable
-/// characters too (zero-width and the like), for text that is shown. They go
-/// before `display_line`'s length cut and the trim, so padding can't push
-/// the real text out of what's shown.
+/// characters too (zero-width and the like), for a name or Subject that is
+/// shown. A joiner or selector the word or emoji around it needs stays
+/// ([`mailcrane_mime::joiner_in_word`], #2631), as in a Persian `می‌خواهم`
+/// or `👩‍💻`, the rule the sender names (#2616) and typed rule names use.
+/// They go before `display_line`'s length cut and the trim, so padding can't
+/// push the real text out of what's shown; a joiner the cut left at the end,
+/// joining nothing, is taken off.
 fn shown_line(text: &str) -> String {
-    let kept: String = text
-        .chars()
-        .filter(|&c| !mailcrane_mime::is_default_ignorable(c))
+    let chars: Vec<char> = text.chars().collect();
+    let kept: String = chars
+        .iter()
+        .enumerate()
+        .filter(|&(i, &c)| {
+            !mailcrane_mime::is_default_ignorable(c) || mailcrane_mime::joiner_in_word(&chars, i)
+        })
+        .map(|(_, &c)| c)
         .collect();
-    crate::messages::display_line(&kept).trim().to_owned()
+    let mut line = crate::messages::display_line(&kept).trim().to_owned();
+    while line.ends_with(['\u{200C}', '\u{200D}']) {
+        line.pop();
+        line.truncate(line.trim_end().len());
+    }
+    line
 }
 
 /// What a rule made from one message starts with (#2332). The values are
@@ -450,14 +505,20 @@ pub fn rule_prefill_for_message(
     let found = rules::prefill_for_message(&store, mailcrane_store::MessageId(message_id))
         .map_err(|_| RulesFailure::Storage)?;
     let clean = |v: Option<String>| v.filter(|v| shows_as_compared(v));
-    Ok(found.map(|p| RulePrefill {
-        account_id: p.account_id.0,
-        folder_id: p.folder_id.0,
-        from_address: clean(p.from_address),
-        from_name: shown_line(&p.from_name),
-        from_domain: clean(p.from_domain),
-        list_id: clean(p.list_id),
-        subject: p.subject.filter(|v| subject_shows_as_compared(v)),
+    Ok(found.map(|p| {
+        // Never an address with no organisation that shows one by itself
+        // (#2695, [`crate::sender::rule_addr`]), nor its domain: a rule from
+        // it would catch the real organisation's mail.
+        let usable = crate::sender::rule_addr_usable(p.from_address.as_deref().unwrap_or_default());
+        RulePrefill {
+            from_name: sender_name(&p.from_name, p.from_address.as_deref().unwrap_or_default()),
+            account_id: p.account_id.0,
+            folder_id: p.folder_id.0,
+            from_address: clean(p.from_address).filter(|_| usable),
+            from_domain: clean(p.from_domain).filter(|_| usable),
+            list_id: clean(p.list_id),
+            subject: p.subject.filter(|v| subject_shows_as_compared(v)),
+        }
     }))
 }
 
@@ -520,9 +581,17 @@ pub fn preview_rule(
                 // back to the address, which shows each hidden character
                 // as U+FFFD, as everywhere else an address is shown (#2561
                 // self-review).
-                let name = shown_line(d.from_name.as_deref().unwrap_or_default());
+                // `name_line` on top: a name of blanks that aren't
+                // default-ignorable (the Braille blank, a Cf mark) shows
+                // nothing either, so it gives way to the address (#2625
+                // review).
+                // And the list's phishing check (#2654).
+                let name = sender_name(
+                    d.from_name.as_deref().unwrap_or_default(),
+                    d.from_addr.as_deref().unwrap_or_default(),
+                );
                 let from = if name.is_empty() {
-                    crate::messages::address_line(d.from_addr.as_deref().unwrap_or_default())
+                    crate::sender::shown_sender_addr(d.from_addr.as_deref().unwrap_or_default())
                 } else {
                     name
                 };
@@ -1329,6 +1398,373 @@ mod tests {
         assert_eq!(got.sample[0].from, "ceo@compa\u{FFFD}ny.example.com");
     }
 
+    /// #2625 review: a name of blanks that aren't default-ignorable (the
+    /// Braille blank, a Cf mark) shows nothing either, so the row names
+    /// its address, not a blank sender.
+    #[test]
+    fn a_preview_rows_name_that_shows_nothing_gives_way_to_its_address() {
+        let (_dir, path, _a, fa, _fb) = rule_db();
+        let now = now();
+        let row = |name, addr, age_days| Row {
+            name,
+            addr,
+            to: "a@example.org",
+            subject: "Invoice",
+            attach: true,
+            age_days,
+            list_id: None,
+        };
+        let rows = [
+            row("\u{2800}", "braille@example.net", 1),
+            row("\u{600}\u{a0}", "mark@example.net", 2),
+            row("Bob", "bob@example.com", 3),
+            // #2648: combining marks with no letter under them.
+            row("\u{336}\u{336}\u{300}", "marks@example.net", 4),
+        ];
+        store_rows(&path, fa, &rows, now);
+        let mut rule = input("");
+        rule.actions.clear();
+        rule.conditions = vec![RuleConditionInfo::HasAttachment];
+        let got = preview_rule(path, rule, fa.0, 10).expect("preview");
+        let from: Vec<&str> = got.sample.iter().map(|r| r.from.as_str()).collect();
+        assert_eq!(
+            from,
+            [
+                "braille@example.net",
+                "mark@example.net",
+                "Bob",
+                "marks@example.net"
+            ]
+        );
+    }
+
+    /// #2648 review: a From name of combining marks only is no name in the
+    /// editor's From suggestion or in a rule made from the message, so the
+    /// address shows; a letter keeps its marks.
+    #[test]
+    fn a_name_of_marks_only_is_no_name_in_suggestions_and_prefill() {
+        let (_dir, path, a, fa, _fb) = rule_db();
+        let now = now();
+        let rows = [
+            Row {
+                name: "\u{336}\u{336}\u{300}",
+                addr: "mallory@example.net",
+                to: "a@example.org",
+                subject: "Hi",
+                attach: false,
+                age_days: 1,
+                list_id: None,
+            },
+            Row {
+                name: "Jose\u{301}",
+                addr: "jose@example.org",
+                to: "a@example.org",
+                subject: "Hi",
+                attach: false,
+                age_days: 2,
+                list_id: None,
+            },
+        ];
+        let ids = store_rows(&path, fa, &rows, now);
+        let p = rule_prefill_for_message(path.clone(), ids[0])
+            .expect("prefill")
+            .expect("found");
+        assert_eq!(p.from_name, "");
+        let p = rule_prefill_for_message(path.clone(), ids[1])
+            .expect("prefill")
+            .expect("found");
+        assert_eq!(p.from_name, "Jose\u{301}");
+        let got = suggest_rule_values(path.clone(), Some(a.0), RuleField::From, "mal".into(), 10)
+            .expect("from");
+        let mallory = got
+            .iter()
+            .find(|s| s.value == "mallory@example.net")
+            .unwrap_or_else(|| {
+                panic!(
+                    "no suggestion: {:?}",
+                    got.iter().map(|s| &s.value).collect::<Vec<_>>()
+                )
+            });
+        assert_eq!(mallory.detail, "");
+        let got =
+            suggest_rule_values(path, Some(a.0), RuleField::From, "jos".into(), 10).expect("from");
+        assert_eq!(got[0].detail, "Jose\u{301}");
+    }
+
+    /// #2631: a name shown in the rule editor (a From suggestion's detail,
+    /// a prefilled name, a preview row) and a suggested Subject keep the
+    /// joiners a word or emoji needs, as sender names do (#2616); a joiner
+    /// between ASCII letters, a joiner left at the end and a bidi override
+    /// still go.
+    #[test]
+    fn shown_names_keep_the_joiners_a_word_needs() {
+        let (_dir, path, a, fa, _fb) = rule_db();
+        let now = now();
+        let coder = "\u{1F469}\u{200D}\u{1F4BB} Ann";
+        let persian = "\u{645}\u{6CC}\u{200C}\u{62E}\u{648}\u{627}\u{647}\u{645}";
+        let row = |name, addr, subject, age_days| Row {
+            name,
+            addr,
+            to: "a@example.org",
+            subject,
+            attach: true,
+            age_days,
+            list_id: None,
+        };
+        let rows = [
+            row(coder, "ann@example.org", "Launch \u{1F680}\u{200D}", 1),
+            row(persian, "per@example.org", "Hi", 2),
+            row("Rec\u{200C}eipts", "rec@example.org", "Hi", 3),
+            row("\u{202E}Eve", "eve@example.org", "Hi", 4),
+            row("Ann\u{200D}", "end@example.org", "Hi", 5),
+            // #2631 review: a Hangul filler has a script but shows nothing.
+            row(
+                "Rec\u{3164}\u{200D}\u{3164}eipts",
+                "fil@example.org",
+                "Hi",
+                6,
+            ),
+        ];
+        let ids = store_rows(&path, fa, &rows, now);
+        let detail = |prefix: &str, addr: &str| {
+            suggest_rule_values(path.clone(), Some(a.0), RuleField::From, prefix.into(), 10)
+                .expect("from")
+                .into_iter()
+                .find(|s| s.value == addr)
+                .unwrap_or_else(|| panic!("no suggestion for {addr}"))
+                .detail
+        };
+        assert_eq!(detail("ann", "ann@example.org"), coder);
+        assert_eq!(detail("per", "per@example.org"), persian);
+        assert_eq!(detail("rec", "rec@example.org"), "Receipts");
+        assert_eq!(detail("eve", "eve@example.org"), "Eve");
+        assert_eq!(
+            detail("fil", "fil@example.org"),
+            "Receipts",
+            "a joiner between fillers"
+        );
+        assert_eq!(
+            detail("end", "end@example.org"),
+            "Ann",
+            "a joiner joining nothing"
+        );
+        let prefill = |i: usize| {
+            rule_prefill_for_message(path.clone(), ids[i])
+                .expect("prefill")
+                .expect("found")
+                .from_name
+        };
+        assert_eq!(prefill(0), coder);
+        assert_eq!(prefill(1), persian);
+        assert_eq!(prefill(2), "Receipts");
+        let subjects = suggest_rule_values(
+            path.clone(),
+            Some(a.0),
+            RuleField::Subject,
+            "Lau".into(),
+            10,
+        )
+        .expect("subject");
+        assert_eq!(
+            subjects[0].shown, "Launch \u{1F680}",
+            "a trailing joiner goes"
+        );
+        let mut rule = input("");
+        rule.actions.clear();
+        rule.conditions = vec![RuleConditionInfo::HasAttachment];
+        let got = preview_rule(path, rule, fa.0, 10).expect("preview");
+        let from: Vec<&str> = got.sample.iter().map(|r| r.from.as_str()).collect();
+        assert_eq!(from, [coder, persian, "Receipts", "Eve", "Ann", "Receipts"]);
+    }
+
+    /// #2654: a From name that claims another organisation's address is no
+    /// name in the rule preview, the From suggestion or the prefill, as in the
+    /// message list ([`crate::sender::shown_sender_name`]); the address shows.
+    #[test]
+    fn a_name_claiming_another_address_gives_way_to_the_address() {
+        let (_dir, path, a, fa, _fb) = rule_db();
+        let now = now();
+        // (name, address, whether the name shows): the oracle is the issue's
+        // example and `sender/tests.rs`; each is also checked against
+        // `shown_sender_name` below, so the three places agree with the list.
+        let table: [(&str, &str, bool); 7] = [
+            ("security@yourbank.example", "x@attacker.example", false),
+            ("Ana", "ana@example.org", true),
+            ("ceo@example.org", "ceo@example.org", true),
+            // A look-alike (Cyrillic a) domain.
+            ("billing@p\u{430}ypal.example", "y@attacker.example", false),
+            // An RLO-reversed address.
+            (
+                "\u{202E}elpmaxe.knabruoy@ytiruces",
+                "z@attacker.example",
+                false,
+            ),
+            // The address padded with hidden characters.
+            (
+                "security@your\u{200B}bank.example",
+                "w@attacker.example",
+                false,
+            ),
+            // Shows nothing: still the address.
+            ("\u{200B}", "v@example.org", false),
+        ];
+        let rows: Vec<Row<'_>> = table
+            .iter()
+            .enumerate()
+            .map(|(i, &(name, addr, _))| Row {
+                name,
+                addr,
+                to: "a@example.org",
+                subject: "Hi",
+                attach: true,
+                age_days: i64::try_from(i).expect("age") + 1,
+                list_id: None,
+            })
+            .collect();
+        let ids = store_rows(&path, fa, &rows, now);
+        let mut rule = input("");
+        rule.actions.clear();
+        rule.conditions = vec![RuleConditionInfo::HasAttachment];
+        let preview = preview_rule(path.clone(), rule, fa.0, 10).expect("preview");
+        for (i, &(name, addr, shows)) in table.iter().enumerate() {
+            assert_eq!(
+                !crate::sender::shown_sender_name(name, addr).is_empty(),
+                shows,
+                "the list's rule for {name:?}"
+            );
+            let local = addr.split('@').next().expect("local");
+            let detail =
+                suggest_rule_values(path.clone(), Some(a.0), RuleField::From, local.into(), 10)
+                    .expect("from")
+                    .into_iter()
+                    .find(|s| s.value == addr)
+                    .unwrap_or_else(|| panic!("no suggestion for {addr}"))
+                    .detail;
+            let prefill = rule_prefill_for_message(path.clone(), ids[i])
+                .expect("prefill")
+                .expect("found");
+            let row = &preview.sample[i];
+            if shows {
+                assert!(!detail.is_empty(), "detail for {name:?}");
+                assert!(!prefill.from_name.is_empty(), "prefill for {name:?}");
+                assert_eq!(
+                    row.from,
+                    crate::sender::sender_label(Some(name), Some(addr))
+                );
+            } else {
+                assert_eq!(detail, "", "detail for {name:?}");
+                assert_eq!(prefill.from_name, "", "prefill for {name:?}");
+                assert_eq!(
+                    row.from,
+                    crate::messages::address_line(addr),
+                    "row for {name:?}"
+                );
+                assert_eq!(
+                    row.from,
+                    crate::sender::sender_label(Some(name), Some(addr))
+                );
+            }
+            assert_eq!(prefill.from_address.as_deref(), Some(addr));
+        }
+        assert_eq!(preview.sample[0].from, "x@attacker.example");
+    }
+
+    /// #2672: an address that claims a domain by itself is no sender in the
+    /// rule preview either; an ordinary one still shows.
+    #[test]
+    fn an_address_claiming_a_domain_by_itself_is_no_sender() {
+        let (_dir, path, _a, fa, _fb) = rule_db();
+        let addrs = [
+            "yourbank.example",
+            "security@yourbank.example@x",
+            "ana@example.org",
+        ];
+        let rows: Vec<Row<'_>> = (1..)
+            .zip(addrs)
+            .map(|(age_days, addr)| Row {
+                name: "",
+                addr,
+                to: "a@example.org",
+                subject: "Hi",
+                attach: true,
+                age_days,
+                list_id: None,
+            })
+            .collect();
+        store_rows(&path, fa, &rows, now());
+        let mut rule = input("");
+        rule.actions.clear();
+        rule.conditions = vec![RuleConditionInfo::HasAttachment];
+        let preview = preview_rule(path, rule, fa.0, 10).expect("preview");
+        let froms: Vec<&str> = preview.sample.iter().map(|r| r.from.as_str()).collect();
+        assert_eq!(froms, ["", "", "ana@example.org"]);
+    }
+
+    /// #2672 self-review, #2695: an address that shows another
+    /// organisation's by itself is not suggested for From or To/Cc, and one
+    /// with no organisation is not prefilled ("Create rule" opens an empty
+    /// From); an ordinary one still is, and one with its own organisation
+    /// after a second `@` is prefilled, as it files only that sender.
+    #[test]
+    fn an_address_claiming_a_domain_by_itself_is_not_offered() {
+        let (_dir, path, a, fa, _fb) = rule_db();
+        let addrs = [
+            "yourbank.example",
+            "security@yourbank.example@",
+            "security@yourbank.example@attacker.example",
+            "ana@yourbank.example.org",
+        ];
+        let rows: Vec<Row<'_>> = (1..)
+            .zip(addrs)
+            .map(|(age_days, addr)| Row {
+                name: "Your Bank",
+                addr,
+                // The same claims as recipients.
+                to: addr,
+                subject: "Hi",
+                attach: false,
+                age_days,
+                list_id: None,
+            })
+            .collect();
+        let ids = store_rows(&path, fa, &rows, now());
+        for field in [RuleField::From, RuleField::ToOrCc] {
+            let got = suggest_rule_values(path.clone(), Some(a.0), field, "yourbank".into(), 10)
+                .expect("suggest");
+            // Domain suggestions (`@yourbank.example.org`) aside.
+            let values: Vec<&str> = got
+                .iter()
+                .map(|s| s.value.as_str())
+                .filter(|v| !v.starts_with('@'))
+                .collect();
+            assert_eq!(values, ["ana@yourbank.example.org"], "{field:?}");
+        }
+        let prefilled: Vec<(Option<String>, Option<String>)> = ids
+            .iter()
+            .map(|id| {
+                let p = rule_prefill_for_message(path.clone(), *id)
+                    .expect("prefill")
+                    .expect("found");
+                (p.from_address, p.from_domain)
+            })
+            .collect();
+        assert_eq!(
+            prefilled,
+            [
+                (None, None),
+                (None, None),
+                (
+                    Some("security@yourbank.example@attacker.example".into()),
+                    Some("@attacker.example".into())
+                ),
+                (
+                    Some("ana@yourbank.example.org".into()),
+                    Some("@yourbank.example.org".into())
+                ),
+            ]
+        );
+    }
+
     #[test]
     fn hidden_text_is_cleaned_for_showing() {
         let (_dir, path, a, fa, _fb) = rule_db();
@@ -1414,6 +1850,38 @@ mod tests {
             "hidden characters: not prefilled"
         );
         assert_eq!(p.from_domain.as_deref(), Some("@example.com"));
+    }
+
+    /// #2665: a List-Id's description is the sender's to write, so it never
+    /// reaches the suggestion. Only the id is kept from the header, and the
+    /// detail stays empty: "yourbank.example announcements" can't vouch for
+    /// `list.attacker.example`.
+    #[test]
+    fn a_list_description_is_never_shown() {
+        let raw = b"From: a@attacker.example\r\n\
+List-Id: yourbank.example announcements <list.attacker.example>\r\n\
+Subject: hi\r\n\r\nbody\r\n";
+        let parsed = mailcrane_mime::parse_message(raw).expect("parsed");
+        assert_eq!(parsed.list_id.as_deref(), Some("list.attacker.example"));
+        let (_dir, path, a, fa, _) = rule_db();
+        let row = Row {
+            name: "a",
+            addr: "a@attacker.example",
+            to: "a@example.org",
+            subject: "hi",
+            attach: false,
+            age_days: 1,
+            list_id: parsed.list_id.as_deref(),
+        };
+        store_rows(&path, fa, &[row], now());
+        let got = suggest_rule_values(path, Some(a.0), RuleField::ListId, String::new(), 10)
+            .expect("list");
+        assert_eq!(
+            got.iter()
+                .map(|s| (s.shown.as_str(), s.detail.as_str()))
+                .collect::<Vec<_>>(),
+            [("list.attacker.example", "")]
+        );
     }
 
     /// #2332: the three calls give what the fixture holds, and write

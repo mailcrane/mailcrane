@@ -5,6 +5,7 @@ use crate::messages::get_message;
 use crate::messages::tests::{
     fixture, header, html_message, setup, with_body, with_header_and_body,
 };
+use mailcrane_store::FolderId;
 
 fn share(path: &str, id: i64) -> ShareText {
     share_text(path.to_owned(), id)
@@ -340,4 +341,137 @@ fn print_of_an_empty_body_is_the_header() {
     assert!(doc.contains("Message 1"));
     assert!(!doc.contains("<pre"));
     assert_eq!(share(&path, id).text, "");
+}
+
+/// #2672 self-review: the printout names the stored addresses, hidden
+/// characters marked, even where the reader shows only an address's real
+/// domain (a claim through a second `@`) or nothing (one with no
+/// organisation): a printout is a record of what the message says.
+#[test]
+fn print_names_the_stored_addresses() {
+    let (_dir, path, folder) = setup();
+    let mut row = header(folder, 1, 1_795_593_600);
+    row.from_name = Some("Your Bank".into());
+    row.from_addr = Some("security@yourbank.example@attacker.example".into());
+    let raw = "From: Your Bank <\"security@yourbank.example\"@attacker.example>\r\n\
+               To: <yourbank.example>, Bob <bob@example.com>\r\n\
+               Cc: Cy <\"cy@yourbank.example\"@attacker\u{AD}.example>\r\n\
+               Subject: Hi\r\nMIME-Version: 1.0\r\n\
+               Content-Type: text/html; charset=utf-8\r\n\r\n<p>Body</p>\r\n";
+    let id = with_header_and_body(&path, &row, raw.as_bytes());
+    let m = get_message(path.clone(), id, false).expect("message");
+    assert_eq!(m.from.email, "attacker.example");
+    let doc = print(&path, id, false);
+    assert!(
+        doc.contains("Your Bank &lt;security@yourbank.example@attacker.example&gt;"),
+        "{doc}"
+    );
+    assert!(
+        doc.contains("yourbank.example, Bob &lt;bob@example.com&gt;"),
+        "{doc}"
+    );
+    assert!(
+        doc.contains("Cy &lt;&quot;cy@yourbank.example&quot;@attacker\u{FFFD}.example&gt;"),
+        "{doc}"
+    );
+}
+
+/// The printed header table alone.
+fn header_table(doc: &str) -> &str {
+    let start = doc.find("<table").expect("a header");
+    let end = doc.find("</table>").expect("closed") + "</table>".len();
+    doc.get(start..end).unwrap_or_default()
+}
+
+/// A downloaded message from `addr` whose stored and body From name is `name`.
+fn from_message(path: &str, folder: FolderId, name: &str, addr: &str) -> i64 {
+    let mut row = header(folder, 1, 1_795_593_600);
+    row.from_name = Some(name.into());
+    row.from_addr = Some(addr.into());
+    let raw = format!(
+        "From: \"{name}\" <{addr}>\r\nTo: Bob <bob@example.com>\r\nSubject: Hi\r\n\
+         MIME-Version: 1.0\r\nContent-Type: text/html; charset=utf-8\r\n\r\n<p>Body</p>\r\n"
+    );
+    with_header_and_body(path, &row, raw.as_bytes())
+}
+
+/// #2676: `name`, a From name the reader keeps only beside its banner (one
+/// that claims another organisation's address or domain), prints as the
+/// address alone: the printout has no banner, so the name would stand
+/// unchallenged. The list row shows the same.
+fn assert_prints_the_address_alone(name: &str) {
+    let (_dir, path, folder) = setup();
+    let id = from_message(&path, folder, name, "x@attacker.example");
+    let table = header_table(&print(&path, id, false)).to_owned();
+    assert!(
+        table.contains(
+            "From</th><td dir=\"auto\" style=\"padding-block:0 2px\">x@attacker.example</td>"
+        ),
+        "{name:?}: {table}"
+    );
+    assert!(
+        !table.to_lowercase().contains("yourbank.example") && !table.contains("elpmaxe"),
+        "{name:?}: {table}"
+    );
+    let rows = crate::messages::list_messages(path.clone(), folder.0, 0, 10).expect("list");
+    let row = rows.first().expect("one row");
+    assert_eq!(
+        (row.from_name.as_str(), row.from_addr.as_str()),
+        ("", "x@attacker.example")
+    );
+}
+
+#[test]
+fn print_drops_a_name_claiming_another_address() {
+    assert_prints_the_address_alone("security@yourbank.example");
+}
+
+#[test]
+fn print_drops_a_name_claiming_another_domain() {
+    assert_prints_the_address_alone("YourBank.Example.");
+}
+
+/// Shown as "ceo@example.com" once the override reverses it.
+#[test]
+fn print_drops_a_bidi_reversed_claim() {
+    assert_prints_the_address_alone("\u{202E}moc.elpmaxe@oec");
+}
+
+/// #2676: a harmless name still prints with its address.
+#[test]
+fn print_keeps_a_harmless_sender_name() {
+    let (_dir, path, folder) = setup();
+    let id = from_message(&path, folder, "Alice Example", "alice@example.org");
+    let table = header_table(&print(&path, id, false)).to_owned();
+    assert!(
+        table.contains("Alice Example &lt;alice@example.org&gt;"),
+        "{table}"
+    );
+}
+
+/// #2676: a look-alike name beside no usable address prints no name.
+#[test]
+fn print_drops_a_look_alike_name_with_no_address() {
+    let (_dir, path, folder) = setup();
+    let id = from_message(&path, folder, "security@yourbank.example", "no-at-sign");
+    let table = header_table(&print(&path, id, false)).to_owned();
+    assert!(!table.contains("yourbank"), "{table}");
+}
+
+/// #2676: a look-alike sender with its body not downloaded prints nothing, as before.
+#[test]
+fn print_of_a_look_alike_sender_without_a_body_is_none() {
+    let (_dir, path, folder) = setup();
+    let mut row = header(folder, 1, 1_000);
+    row.from_name = Some("security@yourbank.example".into());
+    row.from_addr = Some("x@attacker.example".into());
+    let id = Store::open(&path)
+        .expect("store")
+        .upsert_message_header(&row)
+        .expect("insert")
+        .0;
+    assert_eq!(
+        print_document(path, id, false, labels()).expect("print"),
+        None
+    );
 }
