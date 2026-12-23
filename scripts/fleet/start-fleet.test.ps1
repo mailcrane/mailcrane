@@ -1664,6 +1664,7 @@ $gitT = @('-c', 'user.name=t', '-c', 'user.email=t@t', '-c', 'commit.gpgsign=fal
 & git -C $rtBare symbolic-ref HEAD refs/heads/main
 New-Item -ItemType Directory -Force -Path (Join-Path $rtSeed 'scripts\fleet'), (Join-Path $rtSeed 'docs'), (Join-Path $rtSeed 'core') | Out-Null
 foreach ($n in 'ready.ps1', 'emu.ps1', 'record-goldens.ps1', 'clear.ps1', 'heavy.ps1', 'lychee.toml', 'heavy-guard.ps1', 'close-guard.ps1', 'seat-permissions.json') { [IO.File]::WriteAllText((Join-Path $rtSeed "scripts\fleet\$n"), "# $n v1`n", $utf8) }
+[IO.File]::WriteAllText((Join-Path $rtSeed 'scripts\fleet\old-script.ps1'), "# old`n", $utf8)
 [IO.File]::WriteAllText((Join-Path $rtSeed 'docs\dev-mail.md'), "dev-mail v1`n", $utf8)
 [IO.File]::WriteAllText((Join-Path $rtSeed 'core\Cargo.toml'), "[workspace]`n", $utf8)
 & git -C $rtSeed init -q 2>$null
@@ -1674,9 +1675,11 @@ foreach ($n in 'ready.ps1', 'emu.ps1', 'record-goldens.ps1', 'clear.ps1', 'heavy
 & git -C $rtSeed push -q origin main 2>$null
 & git clone -q -b main $rtBare $rtClone 2>$null
 $rtScript = Join-Path $PSScriptRoot 'start-fleet.ps1'
-function Invoke-Refresh([string[]] $More = @()) {
+function Invoke-Refresh([string[]] $More = @(), [switch] $NoSync) {
+    # The checkout is brought to origin/main first, as the lead's is: -RefreshTrusted refuses a stale one.
     $keep = $env:MAILCRANE_TRUSTED_DIR
     $eapKept = $ErrorActionPreference; $ErrorActionPreference = 'Continue'
+    if (-not $NoSync) { & git -C $rtClone fetch -q origin 2>$null; & git -C $rtClone merge -q --ff-only refs/remotes/origin/main 2>$null }
     $env:MAILCRANE_TRUSTED_DIR = $rtDest
     Push-Location $rtClone
     try {
@@ -1691,8 +1694,10 @@ Check ((Get-Content -Raw (Join-Path $rtDest 'scripts\fleet\ready.ps1')).Trim() -
 Check (Test-Path -LiteralPath (Join-Path $rtDest '..\rt-trusted-src\tree\core\Cargo.toml')) 'the dev-mail source tree is refreshed in the same run'
 Check ((Get-Content -Raw (Join-Path $tmp 'rt-trusted-src\tree\.trusted-src')).Trim() -eq $sha1) 'the source tree is stamped with the commit, so emu.ps1''s check passes without a restart'
 Check (-not (Test-Path (Join-Path $rtClone '.worktrees')) -and -not (Test-Path (Join-Path $rtClone '.git\hooks\pre-push'))) '-RefreshTrusted creates no worktree and installs no hook'
-# A merge to origin/main with a new file, a changed file and a deleted one.
+# A merge to origin/main with a new file, a changed file, a changed permission list and a deleted file.
 [IO.File]::WriteAllText((Join-Path $rtSeed 'scripts\fleet\new-script.ps1'), "# new`n", $utf8)
+[IO.File]::WriteAllText((Join-Path $rtSeed 'scripts\fleet\seat-permissions.json'), "# seat-permissions.json v2`n", $utf8)
+Remove-Item -LiteralPath (Join-Path $rtSeed 'scripts\fleet\old-script.ps1')
 [IO.File]::WriteAllText((Join-Path $rtSeed 'scripts\fleet\ready.ps1'), "# ready.ps1 v2`n", $utf8)
 & git -C $rtSeed add -A
 & git -C $rtSeed @gitT commit -q -m two --no-verify
@@ -1702,8 +1707,17 @@ $sha2 = "$(& git -C $rtSeed rev-parse HEAD)".Trim()
 $rtTarget = Join-Path $tmp 'rt-trusted-src\target'
 New-Item -ItemType Directory -Force -Path $rtTarget | Out-Null
 [IO.File]::WriteAllText((Join-Path $rtTarget 'warm.bin'), 'warm', $utf8)
+# The checkout is behind origin/main: refused, nothing changed.
+$fpBefore = Get-TreeFingerprint $rtDest
+$r = Invoke-Refresh -NoSync
+& git -C $rtClone fetch -q origin 2>$null
+Check ($r.Code -eq 1 -and $r.Out -match 'differs from origin/main' -and (Get-TreeFingerprint $rtDest) -ceq $fpBefore) "a checkout whose scripts/fleet differs from origin/main is refused with nothing changed (got $($r.Code): $($r.Out))"
+# A local branch named origin/main, pointing at the first commit, must not feed the copy (git resolves heads before remotes).
+& git -C $rtClone branch origin/main $sha1 2>$null
 $r = Invoke-Refresh
-Check ($r.Code -eq 0 -and $r.Out -match "trusted copy at $sha2") "a second run after a merge refreshes to the new commit (got $($r.Out))"
+& git -C $rtClone branch -D origin/main 2>$null | Out-Null
+Check ($r.Code -eq 0 -and $r.Out -match "trusted copy at $sha2" -and $r.Out -notmatch $sha1) "a planted local branch origin/main does not feed the copy: the remote ref's commit does (got $($r.Out))"
+Check ($r.Out -match 'seat-permissions\.json changed' -and $r.Out -match 'restart') 'a changed seat-permissions.json warns that running seats need a restart'
 # The oracle: git archive of origin/main extracted by the test itself, compared byte for byte.
 $oracle = Join-Path $tmp 'rt-oracle'
 New-Item -ItemType Directory -Force -Path $oracle | Out-Null
@@ -1717,6 +1731,13 @@ foreach ($f in Get-ChildItem -LiteralPath $oracle -Recurse -File) {
     if (-not (Test-Path -LiteralPath $mine) -or ((Get-FileHash $mine).Hash -ne (Get-FileHash $f.FullName).Hash)) { $same = $false; Write-Host "  differs: $rel" }
 }
 Check $same 'every file git archive of origin/main holds is in the copy with the same bytes'
+# And the other way: the copy holds nothing the archive doesn't (the marker .trusted-copy aside).
+$extra = @(foreach ($f in Get-ChildItem -LiteralPath $rtDest -Recurse -File -Force) {
+    $rel = $f.FullName.Substring($rtDest.Length + 1)
+    if ($rel -ne 'scripts\fleet\.trusted-copy' -and -not (Test-Path -LiteralPath (Join-Path $oracle $rel))) { $rel }
+})
+Check ($extra.Count -eq 0) "the copy holds nothing git archive doesn't (extra: $($extra -join ', '))"
+Check (-not (Test-Path -LiteralPath (Join-Path $rtDest 'scripts\fleet\old-script.ps1'))) 'a file deleted at origin/main is gone from the copy'
 Check (Test-Path -LiteralPath (Join-Path $rtDest 'scripts\fleet\new-script.ps1')) 'a file new at origin/main appears in the copy'
 Check ((Get-Content -Raw (Join-Path $rtTarget 'warm.bin')) -eq 'warm') 'the source tree''s target folder is left alone'
 $stamp = (Get-Item (Join-Path $rtDest 'scripts\fleet\.trusted-copy')).LastWriteTimeUtc
@@ -1725,7 +1746,7 @@ $r = Invoke-Refresh
 Check ($r.Code -eq 0 -and $r.Out -match "trusted copy at $sha2" -and (Get-TreeFingerprint $rtDest) -ceq $fp -and (Get-Item (Join-Path $rtDest 'scripts\fleet\.trusted-copy')).LastWriteTimeUtc -eq $stamp) 'a third run at the same commit is a no-op'
 Check (@(Get-ChildItem -LiteralPath $tmp | Where-Object { $_.Name -match '^rt-trusted(-src)?\.(new|old)' }).Count -eq 0) 'no staging or old folder is left behind'
 # Refusals: exit 1, with a reason, and nothing changes.
-foreach ($combo in @(@('-DryRun'), @('-Restart', 'dev1'), @('-Seats', 'lead'), @('-Restart', 'dev1', '-Confirm'))) {
+foreach ($combo in @(@('-DryRun'), @('-Unattended'), @('-Restart', 'dev1'), @('-Seats', 'lead'), @('-Restart', 'dev1', '-Confirm'))) {
     $r = Invoke-Refresh $combo
     Check ($r.Code -eq 1 -and $r.Out -match '-RefreshTrusted runs alone') "-RefreshTrusted $($combo -join ' ') is refused with exit 1 (got $($r.Code): $($r.Out))"
 }
@@ -1749,6 +1770,16 @@ Check ((Get-TreeFingerprint $rtDest) -ceq $fp -and (Test-Path -LiteralPath (Join
 Check (@(Get-ChildItem -LiteralPath $tmp | Where-Object { $_.Name -match '^rt-trusted\.(new|old)' }).Count -eq 0) 'the failed swap left no staging folder'
 $r = Invoke-Refresh
 Check ($r.Code -eq 0 -and (Get-Content -Raw (Join-Path $rtDest 'scripts\fleet\ready.ps1')).Trim() -eq '# ready.ps1 v3') 'once the file is closed the next run swaps in the new copy'
+# A dev-mail running from the source tree: its swap fails, and the message says to stop dev-mail.
+[IO.File]::WriteAllText((Join-Path $rtSeed 'core\Cargo.toml'), "[workspace]`n# v4`n", $utf8)
+& git -C $rtSeed add -A
+& git -C $rtSeed @gitT commit -q -m four --no-verify
+& git -C $rtSeed push -q origin main 2>$null
+$heldSrc = [IO.File]::Open((Join-Path $tmp 'rt-trusted-src\tree\core\Cargo.toml'), 'Open', 'Read', 'Read')
+try { $r = Invoke-Refresh } finally { $heldSrc.Dispose() }
+Check ($r.Code -eq 1 -and $r.Out -match 'dev-mail stop') "a tree held open (dev-mail running) is reported with how to go on (got $($r.Code): $($r.Out))"
+$r = Invoke-Refresh
+Check ($r.Code -eq 0) 'with dev-mail stopped the next run refreshes the source tree'
 
 Remove-Item -Recurse -Force $tmp -ErrorAction SilentlyContinue
 if ($failed -gt 0) { Write-Host "$failed check(s) failed"; exit 1 }
