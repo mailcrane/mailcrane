@@ -11,8 +11,8 @@
 #                 doesn't cancel the other jobs; ci-ok still needs it
 #   test          the core's tests, in three parallel shards (#2045)
 #   android-lint  ktlint, then Android lint
-#   android-test  the app's unit tests
-#   android-apk   the debug build and its checks; uploads the debug APK
+#   android-test  the app's unit tests; retried once on a resolution error (#2720)
+#   android-apk   the debug build and its checks (retried once on a resolution error, #2720); uploads the debug APK
 #                 (android-debug-apk, which QA installs) and the device tests' APK
 #                 (android-debug-androidtest-apk, #1494) and a debug APK with the
 #                 crypto screens on (android-debug-apk-crypto-ui, #2530); the release build too,
@@ -861,7 +861,7 @@ jobs:
         with:
           cache-key: android-lint
 
-      - run: cargo xtask ci --strict --only android-lint
+      - run: bash scripts/ci/gradle-retry.sh 60 -- cargo xtask ci --strict --only android-lint
         env:
           ANDROID_NDK_HOME: ${{ env.ANDROID_HOME }}/ndk/${{ env.NDK_VERSION }}
 
@@ -883,7 +883,9 @@ jobs:
         with:
           cache-key: android-test
 
-      - run: cargo xtask ci --strict --only android-test
+      # Retried once after 60 s when the log shows a resolution error (a Maven Central 429, #2720), never on a
+      # compile, test or screenshot-diff failure (scripts/ci/gradle-retry.sh, #2688).
+      - run: bash scripts/ci/gradle-retry.sh 60 -- cargo xtask ci --strict --only android-test
         env:
           ANDROID_NDK_HOME: ${{ env.ANDROID_HOME }}/ndk/${{ env.NDK_VERSION }}
 
@@ -914,7 +916,8 @@ jobs:
         with:
           cache-key: android-apk
 
-      - run: cargo xtask ci --strict --only android-apk
+      # Retried once after 60 s on a resolution error, like android-test: it also downloads the unit-test classpath (#2720).
+      - run: bash scripts/ci/gradle-retry.sh 60 -- cargo xtask ci --strict --only android-apk
         env:
           ANDROID_NDK_HOME: ${{ env.ANDROID_HOME }}/ndk/${{ env.NDK_VERSION }}
 
@@ -1015,7 +1018,7 @@ jobs:
       # android-release` checks it locally, and `gh workflow run ci.yml --ref <branch>` in CI.
       # nightly.yml and release.yml build release through a plain `ci`.
       - if: github.event_name == 'merge_group' || github.event_name == 'push' || github.event_name == 'workflow_dispatch'
-        run: cargo xtask ci --strict --only android-release
+        run: bash scripts/ci/gradle-retry.sh 60 -- cargo xtask ci --strict --only android-release
         env:
           ANDROID_NDK_HOME: ${{ env.ANDROID_HOME }}/ndk/${{ env.NDK_VERSION }}
 

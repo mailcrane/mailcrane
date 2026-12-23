@@ -184,7 +184,7 @@ jobs:
         with:
           cache-key: android-lint
 
-      - run: cargo xtask ci --strict --only android-lint
+      - run: bash scripts/ci/gradle-retry.sh 60 -- cargo xtask ci --strict --only android-lint
         env:
           ANDROID_NDK_HOME: ${{ env.ANDROID_HOME }}/ndk/${{ env.NDK_VERSION }}
 
@@ -203,7 +203,8 @@ jobs:
         with:
           cache-key: android-test
 
-      - run: cargo xtask ci --strict --only android-test
+      # Same command as ci.yml's twin, retry included: a warm run that fails on a 429 saves no cache (#2720).
+      - run: bash scripts/ci/gradle-retry.sh 60 -- cargo xtask ci --strict --only android-test
         env:
           ANDROID_NDK_HOME: ${{ env.ANDROID_HOME }}/ndk/${{ env.NDK_VERSION }}
 

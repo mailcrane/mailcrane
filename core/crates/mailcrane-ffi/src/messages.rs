@@ -21,6 +21,18 @@ pub const MAX_PAGE: u32 = 500;
 /// Longer values are cut; a list row never shows more.
 const MAX_TEXT_CHARS: usize = mailcrane_mime::limits::MAX_SHOWN_CHARS;
 
+/// The most To, and the most Cc, recipients the reader and Print show
+/// (#2725 review): each is checked as a sender's name is
+/// ([`crate::sender::shown_sender_name`], with its registrable-domain and
+/// IDNA work), and nothing else caps how many a received header holds, so
+/// a hostile one with tens of thousands of long names would stall every
+/// open. The cap is taken before the check, so it bounds the work, and the
+/// rest are left out with nothing saying so. It is the most a message we
+/// send may name ([`mailcrane_mime::build::MAX_RECIPIENTS`]); mail from
+/// other clients can name more, and then the reader and the printout list
+/// only the first this many.
+pub(crate) const MAX_SHOWN_RECIPIENTS: usize = mailcrane_mime::build::MAX_RECIPIENTS;
+
 /// How urgent the sender marked a message, or how urgent to mark one being
 /// sent (#264): from `X-Priority`, `Importance` or `Priority`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, uniffi::Enum)]
@@ -583,6 +595,15 @@ pub struct MessageDetail {
     /// would also catch the real organisation's mail.
     #[uniffi(default = "")]
     pub rule_sender: String,
+    /// The sender's name for a reply's quote line ("On <date>, <name>
+    /// wrote:", #2717): the name the rows show
+    /// ([`crate::sender::shown_sender_name`] on the stored From name and
+    /// address), not [`MessageDetail::from`]'s, which keeps a look-alike for
+    /// the reader's banner. The reply's recipients read the line with no
+    /// banner, so a name that claims another organisation is `""` here, and
+    /// the app quotes the address instead.
+    #[uniffi(default = "")]
+    pub quote_name: String,
 }
 
 /// The result of one authentication method (RFC 8601).
@@ -894,40 +915,37 @@ fn paragraph_direction_css() -> &'static str {
     })
 }
 
-/// A recipient as the reader shows it: the address as the reader shows the
-/// sender's ([`crate::sender::reader_addr`], #2672 self-review), so one that
-/// claims another organisation by itself shows only its real domain, or
-/// nothing without one. `None` when neither the name nor the address shows
-/// anything, so the list never holds an empty entry ("To: , Bob", #2672
-/// review).
+/// A recipient as the reader and Print show it: the address as the reader
+/// shows the sender's ([`crate::sender::reader_addr`], #2672 self-review),
+/// so one that claims another organisation by itself shows only its real
+/// domain, or nothing without one; the name as the rows show a sender's
+/// ([`crate::sender::shown_sender_name`] on the stored name and address,
+/// #2718), so a name that claims another organisation is `""` and the
+/// address shows instead: no banner ever checks a recipient. `None` when
+/// neither the name nor the address shows anything, so the list never holds
+/// an empty entry ("To: , Bob", #2672 review).
 fn address(a: &mailcrane_mime::Address) -> Option<MessageAddress> {
     let shown = MessageAddress {
         // "" for a name that shows nothing, so the address shows (#2625).
-        name: crate::sender::name_line(a.name.as_deref().unwrap_or_default()),
+        name: crate::sender::shown_sender_name(a.name.as_deref().unwrap_or_default(), &a.email),
         email: crate::sender::reader_addr(&a.email),
     };
     (!(shown.name.is_empty() && shown.email.is_empty())).then_some(shown)
 }
 
-/// A recipient as stored, for a printout (#2672 self-review): the whole
-/// address as one line ([`address_line`]), each hidden character a U+FFFD.
-fn stored_address(a: &mailcrane_mime::Address) -> MessageAddress {
-    MessageAddress {
-        name: crate::sender::name_line(a.name.as_deref().unwrap_or_default()),
-        email: address_line(&a.email),
-    }
-}
-
-/// The message's addresses as stored, each as one line with its hidden
-/// characters marked ([`address_line`]), for Print (#2672 self-review): a
-/// printout is a record of the message, so it names the whole address even
-/// where the reader shows only its real domain or nothing.
+/// The addresses Print names, each as one line with its hidden characters
+/// marked ([`address_line`]). A printout has no banner and leaves the app,
+/// so each is what the list and reader show for it, never the stored claim:
+/// the From address and the recipients as the reader shows them (the real
+/// domain, or no address, for one that claims another organisation by
+/// itself: #2722, #2718), and every name as the rows show it.
 #[derive(Debug, Default)]
-pub(crate) struct StoredAddresses {
+pub(crate) struct PrintAddresses {
     /// The From name as the rows show it ([`crate::sender::shown_sender_name`]):
     /// a printout has no banner, so a name that claims another organisation
     /// is dropped there (#2676) though the reader keeps it beside its banner.
     pub(crate) from_name: String,
+    /// The From address as the reader shows it ([`crate::sender::reader_addr`], #2722).
     pub(crate) from: String,
     pub(crate) to: Vec<MessageAddress>,
     pub(crate) cc: Vec<MessageAddress>,
@@ -979,13 +997,13 @@ pub(crate) fn get_message_with(
     read_message(db_path, message_id, allow_remote, kw).map(|(detail, _)| detail)
 }
 
-/// [`get_message_with`], and the message's addresses as stored, for Print.
+/// [`get_message_with`], and the addresses Print names ([`PrintAddresses`]).
 pub(crate) fn read_message(
     db_path: &str,
     message_id: i64,
     allow_remote: bool,
     kw: Option<&Arc<dyn KeyWrap>>,
-) -> Result<(MessageDetail, StoredAddresses), SyncFailure> {
+) -> Result<(MessageDetail, PrintAddresses), SyncFailure> {
     let store = Store::open(db_path).map_err(|_| storage())?;
     let id = MessageId(message_id);
     let header = store
@@ -1036,6 +1054,7 @@ pub(crate) fn read_message(
         account_id: account.map_or(0, |a| a.0),
         receipt_request: None,
         rule_sender: crate::sender::rule_addr(d.from_addr.as_deref().unwrap_or_default()),
+        quote_name: String::new(),
     };
     // A look-alike name stays only beside the banner that names it. With no
     // sender check (no body yet, or one that doesn't parse), or a check
@@ -1047,10 +1066,12 @@ pub(crate) fn read_message(
             d.from_addr.as_deref().unwrap_or_default(),
         )
     };
-    let mut addresses = StoredAddresses {
+    // A reply's quote line has no banner either (#2717).
+    detail.quote_name = row_name();
+    let mut addresses = PrintAddresses {
         from_name: row_name(),
-        from: address_line(d.from_addr.as_deref().unwrap_or_default()),
-        ..StoredAddresses::default()
+        from: detail.from.email.clone(),
+        ..PrintAddresses::default()
     };
     let Some(raw) = raw else {
         detail.from.name = row_name();
@@ -1170,10 +1191,17 @@ pub(crate) fn read_message(
                         .flatten();
                 }
             }
-            detail.to = parsed.to.iter().filter_map(address).collect();
-            detail.cc = parsed.cc.iter().filter_map(address).collect();
-            addresses.to = parsed.to.iter().map(stored_address).collect();
-            addresses.cc = parsed.cc.iter().map(stored_address).collect();
+            // At most the cap of each, before the look-alike check (#2725 review).
+            let shown = |list: &[mailcrane_mime::Address]| {
+                list.iter()
+                    .take(MAX_SHOWN_RECIPIENTS)
+                    .filter_map(address)
+                    .collect()
+            };
+            detail.to = shown(&parsed.to);
+            detail.cc = shown(&parsed.cc);
+            addresses.to = detail.to.clone();
+            addresses.cc = detail.cc.clone();
             match protected.body {
                 ProtectedBody::Unprotected => {
                     // A trusted, authenticated sender's images load without the tap (#555),

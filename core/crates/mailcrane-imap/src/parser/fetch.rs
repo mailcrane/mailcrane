@@ -909,6 +909,14 @@ impl Cursor<'_> {
         atom.parse::<u64>().map_err(|_| self.err())
     }
 
+    /// A FETCH `uniqueid`, an `nz-number` (RFC 9051 §9) that fits a `u32`:
+    /// by [`nz_number`]'s rule, the one [`find_uid`] reads by, so 0 (`00`
+    /// too) is an error, not a UID (#2595).
+    fn nz_uid(&mut self) -> Result<u32, ParseError> {
+        let atom = self.atom()?;
+        nz_number(atom.as_bytes()).ok_or_else(|| self.err())
+    }
+
     /// The data item name, including a `[section]` and `<partial>` for `BODY`.
     pub(super) fn fetch_key(&mut self) -> Result<String, ParseError> {
         let bytes = self.take_while(|b| b != b' ' && b != b'[' && b != b'(' && b != b')');
@@ -968,7 +976,7 @@ impl Cursor<'_> {
             let key = self.fetch_key()?;
             self.expect(b' ')?;
             match key.as_str() {
-                "UID" => data.uid = Some(u32::try_from(self.number()?).map_err(|_| self.err())?),
+                "UID" => data.uid = Some(self.nz_uid()?),
                 "RFC822.SIZE" => data.size = Some(self.number()?),
                 "FLAGS" => {
                     let value = self.value(0, &mut nodes)?;

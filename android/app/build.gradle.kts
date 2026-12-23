@@ -432,6 +432,27 @@ val checkFreeDependencies by tasks.registering {
     }
 }
 
+// Downloads every file of the unit-test classpath (roborazzi and the rest) and nothing else (#2720). `cargo xtask`'s
+// android-apk part runs it, so the Gradle dependency cache that job saves also holds what android-test needs
+// when android-test's own cache entry is gone and it falls back to this one. A graph-only resolve
+// (`dependencies`) would leave the .aar and .jar files out.
+val resolveUnitTestClasspath by tasks.registering {
+    group = "verification"
+    description = "Downloads the unit-test classpath's files, to warm the Gradle dependency cache."
+    val classpath = configurations.named("debugUnitTestRuntimeClasspath")
+    doLast {
+        // The artifact type AGP's own compile and test tasks ask for: it picks one file per module.
+        val files =
+            classpath
+                .get()
+                .incoming
+                .artifactView {
+                    attributes.attribute(Attribute.of("artifactType", String::class.java), "android-classes-jar")
+                }.files
+        logger.lifecycle("Unit-test classpath: ${files.files.size} files resolved.")
+    }
+}
+
 tasks.named("check") { dependsOn(checkFreeDependencies) }
 
 // OAuth redirect (#405): Google sends the authorization code to

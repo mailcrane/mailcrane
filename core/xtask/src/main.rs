@@ -134,7 +134,7 @@ Commands:
   android-lint, android-test, android-apk, android-release
             the android step in four parts, for CI's parallel jobs (#604): ktlintCheck
             then lintDebug; verifyRoborazziDebug; assembleDebug, assembleDebugAndroidTest,
-            checkFreeDependencies and the debug APK's core check; and the release build with
+            checkFreeDependencies, resolveUnitTestClasspath (#2720) and the debug APK's core check; and the release build with
             both APKs' core checks (CI runs it only in the merge queue, on main and by hand, #1542). Only with
             --only (or as a command); a plain ci runs android
   bindings  generate Kotlin and Swift bindings into core/target/bindings/
@@ -1260,10 +1260,15 @@ fn android_apk(ctx: &Ctx) -> Result<Outcome, Error> {
     // assembleDebugAndroidTest compiles the device tests and packages their APK (#1494): a test
     // that does not compile fails the job, and QA runs the APK without a local Gradle. It shares
     // this call's daemon and the debug build's outputs.
+    // resolveUnitTestClasspath downloads the unit-test classpath (roborazzi and the rest) once, running no
+    // test, so the Gradle dependency cache this job saves also warms android-test: when that job's own home
+    // entry is evicted it falls back to this job's, and a roborazzi missing there made a pull request fetch
+    // it from Maven Central and fail on a 429 (#2720).
     let args = [
         "assembleDebug",
         "assembleDebugAndroidTest",
         "checkFreeDependencies",
+        "resolveUnitTestClasspath",
     ];
     if let Some(failed) = gradle_run(&dir, &wrapper, &args)? {
         return Ok(failed);

@@ -722,6 +722,69 @@ fn a_malformed_fetch_recovers_only_a_top_level_uid() {
     }
 }
 
+/// #2595: a FETCH `UID` is a `uniqueid`, an `nz-number` (RFC 9051 §9;
+/// RFC 3501 §9 the same), so `UID 0` is no UID. The full parser reads it
+/// by `nz_number`'s rule, the one `find_uid` uses: the line is a
+/// `FetchMalformed` and, as `find_uid` also gives `None` for 0, it carries
+/// no UID. Leading zeros (`00`, `000`) are 0 too, so the same verdict; a
+/// sign (`+5`) is not a digit, so neither path takes it. A UID-less
+/// malformed FETCH could be any message, so a sync that gets one deletes
+/// nothing: for a server that sends `UID 0`, that is the safe side.
+#[test]
+fn a_fetch_uid_of_zero_is_malformed_not_a_uid() {
+    for line in [
+        "* 1 FETCH (UID 0 FLAGS (\\Seen))\r\n",
+        "* 1 FETCH (UID 0 FLAGS ())\r\n",
+        "* 1 FETCH (FLAGS () UID 0)\r\n",
+        "* 1 FETCH (uid 0 FLAGS ())\r\n",
+        "* 1 FETCH (UID 00 FLAGS ())\r\n",
+        "* 1 FETCH (UID 000 FLAGS ())\r\n",
+        "* 1 FETCH (UID +5 FLAGS ())\r\n",
+        "* 1 FETCH (UID 4294967296 FLAGS ())\r\n",
+    ] {
+        assert_eq!(
+            fetch(line),
+            Untagged::FetchMalformed { uid: None },
+            "{line}"
+        );
+    }
+    for (line, want) in [
+        ("* 1 FETCH (UID 1 FLAGS ())\r\n", 1),
+        ("* 1 FETCH (UID 4294967295 FLAGS ())\r\n", u32::MAX),
+        ("* 1 FETCH (UID 007 FLAGS ())\r\n", 7),
+        // `UID 0` inside a section is no item: untouched.
+        ("* 1 FETCH (UID 3 BODY[HEADER.FIELDS (UID 0)] NIL)\r\n", 3),
+    ] {
+        let Untagged::Fetch(d) = fetch(line) else {
+            panic!("expected FETCH: {line}");
+        };
+        assert_eq!(d.uid, Some(want), "{line}");
+    }
+}
+
+/// #2595: the `UID 0` line alone is skipped; the lines around it read.
+#[test]
+fn a_fetch_uid_of_zero_spoils_only_its_own_line() {
+    let raw = b"* 1 FETCH (UID 4 FLAGS ())\r\n\
+                * 2 FETCH (UID 0 FLAGS (\\Seen))\r\n\
+                * 3 FETCH (UID 6 FLAGS ())\r\n";
+    let mut rest: &[u8] = raw;
+    let mut got = Vec::new();
+    while !rest.is_empty() {
+        let (response, used) = parse_response(rest).expect("parses");
+        let Response::Untagged(u) = response else {
+            panic!("not untagged: {response:?}");
+        };
+        got.push(match u {
+            Untagged::Fetch(d) => (d.seq, d.uid),
+            Untagged::FetchMalformed { uid } => (0, uid),
+            other => panic!("unexpected: {other:?}"),
+        });
+        rest = rest.get(used..).unwrap_or_default();
+    }
+    assert_eq!(got, [(1, Some(4)), (0, None), (3, Some(6))]);
+}
+
 #[test]
 fn deeply_nested_structure_is_rejected_not_overflowed() {
     let nested = "(".repeat(5000);

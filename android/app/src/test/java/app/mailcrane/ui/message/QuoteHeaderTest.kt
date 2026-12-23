@@ -19,24 +19,34 @@ import org.robolectric.annotation.Config
 class QuoteHeaderTest {
     private val resources = ApplicationProvider.getApplicationContext<Application>().resources
 
-    /** A message from [from] with a date past year 9999, so the line is the date-less form. */
-    private fun from(from: MessageAddress) =
-        MessageDetail(
-            priority = Priority.NORMAL,
-            id = 1,
-            folderId = 1,
-            from = from,
-            to = emptyList(),
-            cc = emptyList(),
-            date = Long.MAX_VALUE,
-            subject = "Hi",
-            isSeen = true,
-            isFlagged = false,
-            body = MessageBody.Plain("Hi"),
-            attachments = emptyList(),
-        )
+    /**
+     * A message from [from] with a date past year 9999, so the line is the date-less form. [quoteName] is the name the
+     * rows show (the core's `shown_sender_name`), `""` for one it drops.
+     */
+    private fun from(
+        from: MessageAddress,
+        quoteName: String = "",
+    ) = MessageDetail(
+        priority = Priority.NORMAL,
+        id = 1,
+        folderId = 1,
+        from = from,
+        to = emptyList(),
+        cc = emptyList(),
+        date = Long.MAX_VALUE,
+        subject = "Hi",
+        isSeen = true,
+        isFlagged = false,
+        body = MessageBody.Plain("Hi"),
+        attachments = emptyList(),
+        quoteName = quoteName,
+    )
 
-    private fun header(from: MessageAddress) = quoteHeader(resources, from(from), ReplyKind.REPLY)
+    private fun header(
+        from: MessageAddress,
+        quoteName: String = "",
+        kind: ReplyKind = ReplyKind.REPLY,
+    ) = quoteHeader(resources, from(from, quoteName), kind)
 
     /**
      * #2672 self-review: the reader shows no address for one that claims another organisation by itself, so a reply
@@ -46,7 +56,24 @@ class QuoteHeaderTest {
     fun aSenderTheReaderShowsNoAddressForIsUnknown() {
         assertEquals("Unknown sender wrote:", header(MessageAddress("", "")))
         assertEquals("attacker.example wrote:", header(MessageAddress("", "attacker.example")))
-        assertEquals("Ana wrote:", header(MessageAddress("Ana", "ana@example.org")))
+        assertEquals("Ana wrote:", header(MessageAddress("Ana", "ana@example.org"), quoteName = "Ana"))
         assertEquals("ana@example.org wrote:", header(MessageAddress("", "ana@example.org")))
+    }
+
+    /**
+     * #2717: the reader keeps a look-alike name for its banner, but the quote line takes the rows' name, `""` for it,
+     * so a reply quotes the real address instead of the claim; reply-all the same. The forward intro is unchanged.
+     */
+    @Test
+    fun aLookAlikeNameIsNotQuoted() {
+        for (claim in listOf("security@yourbank.example", "YourBank.Example.", "\u202Emoc.elpmaxe@oec")) {
+            val reader = MessageAddress(claim, "x@attacker.example")
+            assertEquals("x@attacker.example wrote:", header(reader))
+            assertEquals("x@attacker.example wrote:", header(reader, kind = ReplyKind.REPLY_ALL))
+        }
+        assertEquals(
+            resources.getString(app.mailcrane.R.string.forward_header),
+            header(MessageAddress("security@yourbank.example", "x@attacker.example"), kind = ReplyKind.FORWARD),
+        )
     }
 }

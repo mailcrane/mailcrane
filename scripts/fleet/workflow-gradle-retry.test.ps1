@@ -44,6 +44,44 @@ $iRetry = $ci.IndexOf('scripts/ci/gradle-retry.sh) other=true; fleet_reads=true 
 $iGlob = $ci.IndexOf('scripts/*.md | scripts/*.ps1 | scripts/*.sh')
 Check ($iRetry -gt 0 -and $iRetry -lt $iGlob) "ci.yml's pick step has an explicit gradle-retry.sh case before the scripts/*.sh glob"
 
+# The android-test job of ci.yml and of its twin cache-warm.yml (#2720): one call of the script, no continue-on-error,
+# the env block kept.
+$warm = [IO.File]::ReadAllText((Join-Path $root '.github/workflows/cache-warm.yml')) -replace "`r", ''
+foreach ($pair in @(@('ci.yml', $ci), @('cache-warm.yml', $warm))) {
+    $name = $pair[0]
+    $j = [regex]::Match($pair[1], '(?ms)^  android-test:\s*$(.*?)(?=^  \S|\z)')
+    Check $j.Success "$name has an android-test job"
+    $job = $j.Groups[1].Value
+    Check ([regex]::Matches($job, '(?m)^\s*- run: .*gradle-retry\.sh').Count -eq 1) "$name android-test calls gradle-retry.sh once"
+    Check ($job -match '(?m)^      - run: bash scripts/ci/gradle-retry\.sh \d+ -- cargo xtask ci --strict --only android-test\s*\n\s+env:\s*\n\s+ANDROID_NDK_HOME:') "$name android-test wraps cargo xtask ci --only android-test and keeps its env"
+    Check ($job -notmatch 'continue-on-error') "$name android-test has no continue-on-error"
+}
+
+# android-apk (ci.yml only; cache-warm.yml has no such job) downloads the unit-test classpath too (#2720): wrapped the same way.
+$ja = [regex]::Match($ci, '(?ms)^  android-apk:\s*$(.*?)(?=^  \S|\z)')
+Check $ja.Success 'ci.yml has an android-apk job'
+Check ([regex]::Matches($ja.Groups[1].Value, '(?m)^\s*- run: .*gradle-retry\.sh').Count -eq 1) 'ci.yml android-apk calls gradle-retry.sh once'
+Check ($ja.Groups[1].Value -match '(?m)^      - run: bash scripts/ci/gradle-retry\.sh \d+ -- cargo xtask ci --strict --only android-apk\s*\n\s+env:\s*\n\s+ANDROID_NDK_HOME:') 'ci.yml android-apk wraps cargo xtask ci --only android-apk and keeps its env'
+Check ($ja.Groups[1].Value -notmatch 'continue-on-error') 'ci.yml android-apk has no continue-on-error'
+
+# Every `--only android-*` step in both workflows goes through the wrapper (#2745); android-release keeps its env block.
+foreach ($pair in @(@('ci.yml', $ci), @('cache-warm.yml', $warm))) {
+    foreach ($l in ($pair[1] -split "`n")) {
+        if ($l -match 'cargo xtask ci .*--only android-' -and $l -notmatch '^\s*#') {
+            Check ($l -match 'bash scripts/ci/gradle-retry\.sh \d+ -- cargo xtask ci') "$($pair[0]): step not wrapped in gradle-retry.sh: $($l.Trim())"
+        }
+    }
+    foreach ($t in @('android-lint', 'android-test')) {
+        Check ($pair[1] -match "gradle-retry\.sh \d+ -- cargo xtask ci --strict --only $t\b") "$($pair[0]) wraps $t"
+    }
+}
+Check ($ci -match 'gradle-retry\.sh 60 -- cargo xtask ci --strict --only android-release\s*\n\s+env:\s*\n\s+ANDROID_NDK_HOME:') 'ci.yml wraps android-release and keeps its env'
+foreach ($pair in @(@('ci.yml', $ci), @('cache-warm.yml', $warm))) {
+    $all = [regex]::Matches($pair[1], '(?m)^[^#\n]*--only android-').Count
+    $wrapped = [regex]::Matches($pair[1], '(?m)^[^#\n]*gradle-retry\.sh \d+ -- cargo xtask ci [^\n]*--only android-').Count
+    Check ($all -eq $wrapped) "$($pair[0]): $all --only android-* uses, $wrapped wrapped"
+}
+
 # Part 2: the script, with a fake gradlew.
 $bash = @(Get-Command bash -ErrorAction SilentlyContinue | Select-Object -First 1 -ExpandProperty Source)
 if (-not $bash) {
@@ -121,6 +159,16 @@ exit 0
 
     $r = Run-Retry 'twice' @($plugin, $plugin) @(1, 3)
     Check ($r.Code -eq 3 -and $r.Count -eq 2) "two resolution failures: two runs, the second run's exit code (got $($r.Code), $($r.Count))"
+
+    # The failed log of run 51074535290 (job 157703624580), android-test: a 429 from Maven Central while resolving roborazzi.
+    $r429 = "> Task :app:mergeDebugUnitTestManifest FAILED`nFAILURE: Build failed with an exception.`n* What went wrong:`nExecution failed for task ':app:mergeDebugUnitTestManifest'.`n> Could not resolve all files for configuration ':app:debugUnitTestRuntimeClasspath'.`n   > Could not download roborazzi-1.79.0.aar (io.github.takahirom.roborazzi:roborazzi:1.79.0)`n      > Could not get resource 'https://repo.maven.apache.org/maven2/io/github/takahirom/roborazzi/roborazzi/1.79.0/roborazzi-1.79.0.aar'.`n         > Could not GET 'https://repo.maven.apache.org/maven2/io/github/takahirom/roborazzi/roborazzi/1.79.0/roborazzi-1.79.0.aar'. Received status code 429 from server: Too Many Requests`n"
+    $r = Run-Retry 'status429' @($r429, "BUILD SUCCESSFUL`n") @(1, 0)
+    Check ($r.Code -eq 0 -and $r.Count -eq 2) "a 429 while resolving roborazzi is retried once (got $($r.Code), $($r.Count))"
+    $r = Run-Retry 'status429-twice' @($r429, $r429) @(1, 1)
+    Check ($r.Code -eq 1 -and $r.Count -eq 2) 'a second 429 after the wait fails: two runs, no loop'
+    $shot = "Could not GET 'https://repo.example/x'`n> Task :app:verifyRoborazziDebug FAILED`nThere were failing tests. See the report`n"
+    $r = Run-Retry 'screenshot-diff' @($shot) @(1)
+    Check ($r.Code -eq 1 -and $r.Count -eq 1) 'a screenshot-diff failure is never retried'
 
     $r = Run-Retry 'unknown' @("Something odd happened`n") @(1)
     Check ($r.Code -eq 1 -and $r.Count -eq 1) 'an unknown error text: runs once'

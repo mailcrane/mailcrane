@@ -8,8 +8,10 @@
 # variable: it can be hundreds of MB, and it may have CRLF line ends): a retry happens only when the log has a
 # resolution marker and no failure marker; a hard marker (compiler, test or lint output) always wins, so a real
 # compile, lint or test failure is never retried. A bare failed task only blocks the retry when the log names no
-# download or classpath-resolution cause. The second attempt's exit code is the script's. Only the nightly build calls it
-# (release.yml: around the `cargo xtask ci --strict` step, whose Gradle run comes first, and the release build); a tag release keeps one attempt.
+# download or classpath-resolution cause. The second attempt's exit code is the script's. Callers: release.yml's nightly
+# (around the `cargo xtask ci --strict` step, whose Gradle run comes first, and the release build; a tag release keeps
+# one attempt) and the android-test and android-apk jobs of ci.yml and the android-test job of cache-warm.yml (#2720), plus the android-lint steps of both and
+# ci.yml's android-release step (#2745).
 set -o pipefail
 
 wait_s=30
