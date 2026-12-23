@@ -834,14 +834,62 @@ function ConvertTo-UtcTimestamp($Value) {
     if ([datetime]::TryParse("$Value", [Globalization.CultureInfo]::InvariantCulture, [Globalization.DateTimeStyles]::AdjustToUniversal -bor [Globalization.DateTimeStyles]::AssumeUniversal, [ref] $t)) { return $t }
     return $null
 }
-# Has the seat in $SessionDir taken its first prompt (#2641)? True when a session file written since $Launch
-# holds an assistant entry (in its tail) whose timestamp is after $Launch. Only the last $TailBytes of each such file are
-# read (the files run to tens of MB), so the first line of the tail may be cut and is skipped. Reads no
-# content beyond the two fields; nothing is printed.
-function Test-SeatTookPrompt([string] $SessionDir, [datetime] $Launch, [int[]] $TailSizes = @(262144, 16777216)) {
+# Does a line of $Lines (from index $From) hold an assistant entry stamped after $Launch? Lines that aren't JSON are skipped.
+function Test-AssistantLineAfter([string[]] $Lines, [int] $From, [datetime] $Launch) {
+    for ($i = $From; $i -lt $Lines.Count; $i++) {
+        if ($Lines[$i] -notmatch '"type":\s*"assistant"') { continue }
+        try { $o = $Lines[$i] | ConvertFrom-Json -ErrorAction Stop } catch { continue }
+        if ($o.type -ne 'assistant' -or -not $o.timestamp) { continue }
+        $t = ConvertTo-UtcTimestamp $o.timestamp
+        if ($t -and $t -gt $Launch.ToUniversalTime()) { return $true }
+    }
+    return $false
+}
+# Has the seat in $SessionDir taken its first prompt (#2641)? True when a session file the seat owns holds an assistant
+# entry whose timestamp is after $Launch. Owned (#2753): the resumed session's own <$OwnId>.jsonl ($OwnId is checked to
+# be a GUID before it is joined into a path), or a file created at or after $Launch (a fresh start, or a resume that
+# forks into a new file, writes one); another session's older file written to after the launch does not count. Known
+# limit: a second session started in the same folder during the wait creates such a file too, and counts (only
+# `-Restart lead`, whose folder is the repo root, shares its folder).
+# $State (#2754), a hashtable kept for one watch and emptied when the seat is launched again, makes each poll read only
+# the bytes appended since the last: it holds each file's offset after its last complete line, and '_bytes', the total
+# read. A file's first look reads its tail ($TailSizes, a bigger one when the small one holds no match: one large entry
+# after the assistant's must not hide it; the first line of a cut tail is skipped); a file that shrank is looked at
+# afresh. Without $State every call is a first look. Reads no content beyond two fields; nothing is printed.
+function Test-SeatTookPrompt([string] $SessionDir, [datetime] $Launch, [string] $OwnId = '', [hashtable] $State = $null,
+    [int[]] $TailSizes = @(262144, 16777216)) {
     if (-not $SessionDir -or -not (Test-Path -LiteralPath $SessionDir)) { return $false }
-    foreach ($f in @(Get-ChildItem -LiteralPath $SessionDir -Filter '*.jsonl' -File | Where-Object { $_.LastWriteTimeUtc -ge $Launch })) {
-        # A bigger tail when the small one holds no match: one large entry after the assistant's must not hide it.
+    $ownName = if ($OwnId -match '^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$') { "$OwnId.jsonl" } else { '' }
+    if ($null -eq $State) { $State = @{} }
+    $launchUtc = $Launch.ToUniversalTime()
+    $files = @(Get-ChildItem -LiteralPath $SessionDir -Filter '*.jsonl' -File | Where-Object {
+        $_.LastWriteTimeUtc -ge $Launch -and (($ownName -and $_.Name -ieq $ownName) -or $_.CreationTimeUtc -ge $Launch)
+    })
+    foreach ($f in $files) {
+        $rec = $State[$f.FullName]
+        try {
+            $fs = [IO.File]::Open($f.FullName, 'Open', 'Read', 'ReadWrite')
+            try {
+                $len = $fs.Length
+                if ($null -ne $rec -and $len -ge $rec -and ($len - $rec) -le $TailSizes[-1]) {
+                    # A later poll: only the appended bytes, from the offset after the last complete line.
+                    $n = [int]($len - $rec)
+                    if ($n -eq 0) { continue }
+                    $null = $fs.Seek($rec, 'Begin')
+                    $buf = New-Object byte[] $n
+                    $got = 0
+                    while ($got -lt $n) { $r = $fs.Read($buf, $got, $n - $got); if ($r -le 0) { break }; $got += $r }
+                    $State['_bytes'] = [long]$State['_bytes'] + $got
+                    $nl = [Array]::LastIndexOf($buf, [byte]10, $got - 1)
+                    if ($nl -lt 0) { continue }   # no complete line yet: the half entry is read again with the rest
+                    $text = [Text.Encoding]::UTF8.GetString($buf, 0, $nl + 1)
+                    $State[$f.FullName] = [long]($rec + $nl + 1)
+                    if (Test-AssistantLineAfter ($text -split "`n") 0 $Launch) { return $true }
+                    continue
+                }
+            } finally { $fs.Dispose() }
+        } catch { continue }
+        # A first look (or a file that shrank): the tail, then a bigger one when it holds no match.
         foreach ($size in $TailSizes) {
             try {
                 $fs = [IO.File]::Open($f.FullName, 'Open', 'Read', 'ReadWrite')
@@ -852,17 +900,13 @@ function Test-SeatTookPrompt([string] $SessionDir, [datetime] $Launch, [int[]] $
                     $buf = New-Object byte[] $n
                     $got = 0
                     while ($got -lt $n) { $r = $fs.Read($buf, $got, $n - $got); if ($r -le 0) { break }; $got += $r }
+                    $State['_bytes'] = [long]$State['_bytes'] + $got
                     $text = [Text.Encoding]::UTF8.GetString($buf, 0, $got)
+                    $nl = if ($got -gt 0) { [Array]::LastIndexOf($buf, [byte]10, $got - 1) } else { -1 }
+                    $State[$f.FullName] = [long]($len - $got + $nl + 1)   # after the last complete line
                 } finally { $fs.Dispose() }
             } catch { break }
-            $lines = $text -split "`n"
-            for ($i = $(if ($n -lt $len) { 1 } else { 0 }); $i -lt $lines.Count; $i++) {
-                if ($lines[$i] -notmatch '"type":\s*"assistant"') { continue }
-                try { $o = $lines[$i] | ConvertFrom-Json -ErrorAction Stop } catch { continue }
-                if ($o.type -ne 'assistant' -or -not $o.timestamp) { continue }
-                $t = ConvertTo-UtcTimestamp $o.timestamp
-                if ($t -and $t -gt $Launch.ToUniversalTime()) { return $true }
-            }
+            if (Test-AssistantLineAfter ($text -split "`n") $(if ($n -lt $len) { 1 } else { 0 }) $Launch) { return $true }
             if ($n -ge $len) { break }
         }
     }
@@ -1501,11 +1545,12 @@ else { foreach ($seat in $Seats) { $watch[$seat] = 'no-baseline' } }
 # #2641: with -Restart, a running seat the bus lists must also have taken its first prompt: a session file of its
 # folder gets an assistant entry after the launch within 120 s more. The bus lists a seat that sits at a prompt.
 $extraWait = 120
+$promptState = @{}   # per watch (#2754): what each session file's last poll scanned
 if ($Restart -and $baselineRead) {
     $running = @($Seats | Where-Object { $watch[$_] -in 'up', 'up-unchecked' })
     if ($running.Count -gt 0) {
         Write-Host "  checking that $(@($running | ForEach-Object { "mailbot.$_" }) -join ', ') took its first prompt (up to $extraWait s)..."
-        $still = @(Wait-SeatsTookPrompt $running $extraWait { param($seat) Test-SeatTookPrompt (Get-SessionDir $(if ($seat -eq 'lead') { $root } else { Join-Path $root ".worktrees\$seat" })) $launchedAt })
+        $still = @(Wait-SeatsTookPrompt $running $extraWait { param($seat) Test-SeatTookPrompt (Get-SessionDir $(if ($seat -eq 'lead') { $root } else { Join-Path $root ".worktrees\$seat" })) $launchedAt $resumeId $promptState })
         foreach ($seat in $still) { $watch[$seat] = 'no-prompt' }
         # #2736: an unattended restart whose resumed session never took its prompt starts a fresh one in the same run
         # (the hour's limit is already spent by this run), and checks that one the same way.
@@ -1513,16 +1558,17 @@ if ($Restart -and $baselineRead) {
             # Inside the try like the first launch: a failure after the window closed says what started and exits 4.
             try {
                 $promptDir = Get-SessionDir $(if ($Restart -eq 'lead') { $root } else { Join-Path $root ".worktrees\$Restart" })
-                $whyNot = Get-FreshStartRefusal $Restart (Get-HeavyHolder) (Test-SeatTookPrompt $promptDir $launchedAt)
+                $whyNot = Get-FreshStartRefusal $Restart (Get-HeavyHolder) (Test-SeatTookPrompt $promptDir $launchedAt $resumeId $promptState)
                 if ($whyNot) {
                     Write-Host "  $whyNot." -ForegroundColor Red
                     if ($whyNot -match 'took its first prompt') { $watch[$Restart] = 'up' }
                 } elseif (Close-SeatWindowOnly $Restart) {
                     $resumeId = ''
                     $launchedAt = [datetime]::UtcNow
+                    $promptState = @{}   # a new launch: nothing scanned before counts
                     Start-SeatWindow $Restart ''
                     Write-Host "RESTART: $Restart resumed session never took its first prompt; started a fresh session" -ForegroundColor Yellow
-                    $again = @(Wait-SeatsTookPrompt @($Restart) $extraWait { param($seat) Test-SeatTookPrompt $promptDir $launchedAt })
+                    $again = @(Wait-SeatsTookPrompt @($Restart) $extraWait { param($seat) Test-SeatTookPrompt $promptDir $launchedAt $resumeId $promptState })
                     if ($again.Count -eq 0) { $watch[$Restart] = 'up' }
                 } else { Write-Host "  mailbot.${Restart}: its window couldn't be closed or identified, so no fresh session was started." -ForegroundColor Red }
             } catch { Stop-Fleet "the fresh session of mailbot.${Restart}: $($_.Exception.Message)" }

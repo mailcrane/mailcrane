@@ -420,6 +420,64 @@ $l2 = [datetime]::UtcNow.AddSeconds(-30)
 [IO.File]::WriteAllText((Join-Path $sess2 'b.jsonl'), ('{"type":"assistant","timestamp":"' + (& $iso $l2.AddSeconds(5)) + '"}' + "`n" + '{"type":"user","message":"' + ('y' * 400000) + '"}' + "`n"), $utf8)
 Check (Test-SeatTookPrompt $sess2 $l2) 'an assistant entry followed by a 400 KB entry is still found (bigger tail)'
 $wiring = Get-Content -Raw -LiteralPath (Join-Path $PSScriptRoot 'start-fleet.ps1')
+# #2753: only a session file the restarted seat owns counts.
+$sess3 = Join-Path $tmp 'prompt-sessions3'
+New-Item -ItemType Directory -Force -Path $sess3 | Out-Null
+$l3 = [datetime]::UtcNow.AddSeconds(-30)
+$ownId = '11111111-2222-3333-4444-555555555555'
+$otherId = '99999999-8888-7777-6666-555555555555'
+$asst = { param($sec) '{"type":"assistant","timestamp":"' + (& $iso $l3.AddSeconds($sec)) + '"}' + "`n" }
+$ownFile = Join-Path $sess3 "$ownId.jsonl"
+$otherFile = Join-Path $sess3 "$otherId.jsonl"
+[IO.File]::WriteAllText($ownFile, ('{"type":"attachment","timestamp":"' + (& $iso $l3.AddSeconds(1)) + '"}' + "`n"), $utf8)
+[IO.File]::WriteAllText($otherFile, ('{"type":"user"}' + "`n"), $utf8)
+foreach ($f in $ownFile, $otherFile) { (Get-Item $f).CreationTimeUtc = $l3.AddMinutes(-60) }   # both existed before the launch
+[IO.File]::AppendAllText($otherFile, (& $asst 10), $utf8)
+Check (-not (Test-SeatTookPrompt $sess3 $l3 $ownId)) 'a resumed id: an assistant entry in another session file does not count'
+[IO.File]::AppendAllText($ownFile, (& $asst 12), $utf8)
+Check (Test-SeatTookPrompt $sess3 $l3 $ownId) 'a resumed id: an entry in its own file counts'
+Check (-not (Test-SeatTookPrompt $sess3 $l3 '')) 'no resumed id: files created before the launch and written after it do not count'
+Check (-not (Test-SeatTookPrompt $sess3 $l3 '..\..\x')) 'an id that is not a GUID is never joined into a path (no file counts)'
+Check (-not (Test-SeatTookPrompt $sess3 $l3 '99999999-8888-7777-6666-5555555555ZZ')) 'a malformed GUID names no file'
+$sess4 = Join-Path $tmp 'prompt-sessions4'
+New-Item -ItemType Directory -Force -Path $sess4 | Out-Null
+Check (-not (Test-SeatTookPrompt $sess4 $l3 $ownId)) 'a resumed id whose file is missing and no new file: not taken'
+$forked = Join-Path $sess4 "$otherId.jsonl"
+[IO.File]::WriteAllText($forked, (& $asst 8), $utf8)   # created now, after the launch: a fresh start or a resume that forks
+Check (Test-SeatTookPrompt $sess4 $l3 $ownId -and (Test-SeatTookPrompt $sess4 $l3 '')) 'a file created after the launch with an assistant entry counts, resumed id or not'
+# #2754: a later poll reads only the appended bytes.
+$sess5 = Join-Path $tmp 'prompt-sessions5'
+New-Item -ItemType Directory -Force -Path $sess5 | Out-Null
+$l5 = [datetime]::UtcNow.AddSeconds(-30)
+$f5 = Join-Path $sess5 'c.jsonl'
+$line1 = '{"type":"user","message":"' + ('z' * 1000) + '"}' + "`n"
+[IO.File]::WriteAllText($f5, $line1, $utf8)
+$st = @{}
+Check (-not (Test-SeatTookPrompt $sess5 $l5 '' $st)) 'incremental: nothing yet'
+Check ($st['_bytes'] -eq $line1.Length) "incremental: the first look reads the whole small file ($($line1.Length) bytes, got $($st['_bytes']))"
+$null = Test-SeatTookPrompt $sess5 $l5 '' $st
+Check ($st['_bytes'] -eq $line1.Length) 'incremental: a second call on an unchanged file reads 0 bytes'
+$asst5 = '{"type":"assistant","timestamp":"' + (& $iso $l5.AddSeconds(10)) + '"}'
+[IO.File]::AppendAllText($f5, $asst5.Substring(0, 20), $utf8)
+Check (-not (Test-SeatTookPrompt $sess5 $l5 '' $st)) 'incremental: half an entry is not mis-parsed or counted'
+[IO.File]::AppendAllText($f5, $asst5.Substring(20) + "`n", $utf8)
+Check (Test-SeatTookPrompt $sess5 $l5 '' $st) 'incremental: the entry is found once complete'
+$expect = $line1.Length + 20 + (20 + $asst5.Length - 20 + 1)   # the half entry is read again with its rest
+Check ($st['_bytes'] -eq $expect) "incremental: only appended bytes were read (expected $expect, got $($st['_bytes']))"
+# A multi-byte character in an entry read in one go; a file that shrinks is looked at afresh.
+$f6 = Join-Path $sess5 'd.jsonl'
+$st6 = @{}
+[IO.File]::WriteAllText($f6, ('{"type":"user","message":"' + ('é' * 50) + '"}' + "`n" + '{"type":"user","message":"x'), $utf8)
+$null = Test-SeatTookPrompt $sess5 $l5 '' $st6
+[IO.File]::AppendAllText($f6, ('é' * 3) + '"}' + "`n" + '{"type":"assistant","timestamp":"' + (& $iso $l5.AddSeconds(11)) + '"}' + "`n", $utf8)
+Check (Test-SeatTookPrompt $sess5 $l5 '' $st6) 'incremental: a character after a partial line is decoded from the line start'
+[IO.File]::WriteAllText($f6, ('{"type":"assistant","timestamp":"' + (& $iso $l5.AddSeconds(12)) + '"}' + "`n"), $utf8)
+Remove-Item $f5
+Check (Test-SeatTookPrompt $sess5 $l5 '' $st6) 'incremental: a file that shrank is scanned from the start rule'
+Remove-Item $f6
+Check (-not (Test-SeatTookPrompt $sess5 $l5 '' $st6)) 'incremental: a deleted file is not taken, no throw'
+Check ($wiring -match '(?s)\$promptState = @\{\}.*?Test-SeatTookPrompt .*?\$launchedAt \$resumeId \$promptState.*?\$promptState = @\{\}.*?Start-SeatWindow \$Restart') 'the scan records are per watch and reset before the fresh launch (#2754)'
+Check ($wiring -match 'Get-FreshStartRefusal \$Restart \(Get-HeavyHolder\) \(Test-SeatTookPrompt \$promptDir \$launchedAt \$resumeId') 'the refusal check uses the same owner rule (#2753)'
 Check ($wiring -match '(?s)\$isUnattended -and \$resumeId -and \$still -contains \$Restart.*?try \{.*?Get-FreshStartRefusal.*?Close-SeatWindowOnly \$Restart.*?\$resumeId = .*?Start-SeatWindow \$Restart .*?RESTART: \$Restart resumed session never took its first prompt; started a fresh session.*?Wait-SeatsTookPrompt @\(\$Restart\)') 'an unattended restart whose resumed session never took its prompt closes the window, starts once with no --resume, says so and checks the fresh session (#2736)'
 Check ($wiring -match '(?s)Get-OversizeSessionMB \(Get-SessionDir \$seatDir\) \$resumeId.*?\$resumeId = ') 'an oversize session is dropped before the resume id is used (#2736)'
 Check ($wiring -notmatch '(?s)Start-SeatWindow \$Restart [^\r\n]*\n.*Start-SeatWindow \$Restart [^\r\n]*\n.*Start-SeatWindow \$Restart') 'the fresh session is started once, not in a loop (#2736)'
