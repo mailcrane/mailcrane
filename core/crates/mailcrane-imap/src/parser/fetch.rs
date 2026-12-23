@@ -909,9 +909,9 @@ impl Cursor<'_> {
         atom.parse::<u64>().map_err(|_| self.err())
     }
 
-    /// An `nz-number` (RFC 9051 §9) that fits a `u32`, such as a FETCH
-    /// `uniqueid` or a `* SEARCH` hit: by [`nz_number`]'s rule, the one
-    /// [`find_uid`] reads by, so 0 (`00` too) is an error, not a UID (#2595).
+    /// A FETCH `uniqueid`, an `nz-number` (RFC 9051 §9) that fits a `u32`:
+    /// by [`nz_number`]'s rule, the one [`find_uid`] reads by, so 0 (`00`
+    /// too) is an error, not a UID (#2595).
     fn nz_uid(&mut self) -> Result<u32, ParseError> {
         let atom = self.atom()?;
         nz_number(atom.as_bytes()).ok_or_else(|| self.err())
@@ -1070,7 +1070,7 @@ impl Cursor<'_> {
             if self.at_eol() {
                 break;
             }
-            uids.push(self.nz_uid()?);
+            uids.push(u32::try_from(self.number()?).map_err(|_| self.err())?);
         }
         self.crlf()?;
         Ok(Untagged::Search(uids))

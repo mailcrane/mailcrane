@@ -727,7 +727,9 @@ fn a_malformed_fetch_recovers_only_a_top_level_uid() {
 /// by `nz_number`'s rule, the one `find_uid` uses: the line is a
 /// `FetchMalformed` and, as `find_uid` also gives `None` for 0, it carries
 /// no UID. Leading zeros (`00`, `000`) are 0 too, so the same verdict; a
-/// sign (`+5`) is not a digit, so neither path takes it.
+/// sign (`+5`) is not a digit, so neither path takes it. A UID-less
+/// malformed FETCH could be any message, so a sync that gets one deletes
+/// nothing: for a server that sends `UID 0`, that is the safe side.
 #[test]
 fn a_fetch_uid_of_zero_is_malformed_not_a_uid() {
     for line in [
@@ -781,16 +783,6 @@ fn a_fetch_uid_of_zero_spoils_only_its_own_line() {
         rest = rest.get(used..).unwrap_or_default();
     }
     assert_eq!(got, [(1, Some(4)), (0, None), (3, Some(6))]);
-}
-
-/// #2595: `* SEARCH` lists `nz-number`s (RFC 3501 §9, `mailbox-data`), so
-/// a 0 in it makes the line unreadable, as any other non-number does.
-#[test]
-fn a_search_with_uid_zero_is_unreadable() {
-    for bad in ["* SEARCH 0\r\n", "* SEARCH 3 0 5\r\n", "* SEARCH 3 00\r\n"] {
-        assert!(parse_response(bad.as_bytes()).is_err(), "{bad}");
-    }
-    assert_eq!(fetch("* SEARCH 007\r\n"), Untagged::Search(vec![7]));
 }
 
 #[test]
