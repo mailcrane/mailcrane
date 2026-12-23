@@ -427,6 +427,47 @@ function Update-TunnelState([string] $Path, [bool] $Down, [datetime] $At) {
     } catch { return $null }
 }
 
+# Remembers when the last live table sweep ran (#2640), so a sleeping machine shows. $Path holds {lastRun}.
+# Writes $At back and returns the previous time (UTC), or $null: no file, an unreadable or future-dated one, or a
+# failed write never throw and never give a gap.
+function Update-SweepGapState([string] $Path, [datetime] $At) {
+    $prev = $null
+    try {
+        if (Test-Path -LiteralPath $Path) {
+            $raw = (Get-Content -Raw -LiteralPath $Path | ConvertFrom-Json).lastRun
+            $t = if ($raw -is [datetime]) { $raw.ToUniversalTime() } else {
+                [datetime]::Parse("$raw", [Globalization.CultureInfo]::InvariantCulture, [Globalization.DateTimeStyles]::AdjustToUniversal -bor [Globalization.DateTimeStyles]::AssumeUniversal) }
+            if ($t -le $At.ToUniversalTime()) { $prev = $t }
+        }
+    } catch { $prev = $null }
+    try {
+        $dir = Split-Path -Parent $Path
+        if ($dir) { $null = New-Item -ItemType Directory -Force -Path $dir }
+        Set-Content -LiteralPath $Path -Encoding utf8 -Value (@{ lastRun = $At.ToUniversalTime().ToString('o') } | ConvertTo-Json -Compress)
+    } catch { }
+    return $prev
+}
+
+# GAP (no sweep for a while; the machine may have slept) when over 60 min passed since the previous live sweep; REPORT DUE as well when a 07:00 UTC fell in (Previous, At].
+function Get-GapRows([Nullable[datetime]] $Previous, [datetime] $At) {
+    if ($null -eq $Previous) { return @() }
+    $prev = ([datetime]$Previous).ToUniversalTime(); $now = $At.ToUniversalTime()
+    $mins = ($now - $prev).TotalMinutes
+    if ($mins -le 60) { return @() }
+    $hours = [math]::Round($mins / 60, 1).ToString('0.0', [Globalization.CultureInfo]::InvariantCulture)
+    $minText = [int][math]::Floor($mins)
+    $since = $prev.ToString('yyyy-MM-dd HH:mm', [Globalization.CultureInfo]::InvariantCulture)
+    $rows = @(New-AlertRow 'GAP' '' "no sweep for $minText min ($hours h) since $since UTC: the machine may have slept or been off, so anything timed (the daily report, CI waits, QA waits) may be late; check what was missed.")
+    $d = $prev.Date.AddHours(7)
+    if ($d -le $prev) { $d = $d.AddDays(1) }
+    if ($d -le $now) {
+        $missed = [int][math]::Floor(($now - $d).TotalDays) + 1
+        $count = if ($missed -gt 1) { "$missed missed; the newest one" } else { 'the one' }
+        $rows += New-AlertRow 'REPORT DUE' '' "the daily report was due during the gap ($count at 07:00 UTC); if it did not go out, run scripts/fleet/pr-sweep.ps1 -Report -Edition daily"
+    }
+    return $rows
+}
+
 # Whether emu.ps1 has a status command (#2011): its Verb's ValidateSet names 'status'. Without one, TUNNEL-DOWN is skipped.
 function Test-EmuHasStatus([string] $EmuPath) {
     try { return [bool]((Get-Content -Raw -LiteralPath $EmuPath) -match "ValidateSet\([^)]*'status'[^)]*\)\]\s*\[string\]\s*\`$Verb") } catch { return $false }
@@ -696,4 +737,12 @@ function Read-SeatLogState([string] $Root, [string] $Seat) {
         } catch { return [pscustomobject]@{ Found = $true; Modified = $null; Pending = ''; Unreadable = $true } }   # unreadable: never fall back to an older log
     }
     return $none
+}
+
+# The per-seat file for the last-sweep time (#2640): each seat sees its own gap, so one seat's sweep never uses up
+# another's GAP and REPORT DUE. $Seat is DEV_SYNC_SEAT; unset, the file is the per-user one.
+function Get-SweepGapStatePath([string] $Dir, [string] $Seat) {
+    $safe = ("$Seat" -replace '[^A-Za-z0-9._-]', '_')
+    if ($safe) { return (Join-Path $Dir "pr-sweep-last-run-$safe.json") }
+    return (Join-Path $Dir 'pr-sweep-last-run.json')
 }
