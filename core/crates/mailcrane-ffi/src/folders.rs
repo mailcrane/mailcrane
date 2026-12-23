@@ -176,6 +176,13 @@ pub struct FolderSummary {
     /// (`folder_admin::can_hold_subfolders`), so the apps don't (#502).
     #[uniffi(default = true)]
     pub can_hold_subfolders: bool,
+    /// The folder's own name, for the apps to start a Rename field with,
+    /// when [`FolderSummary::display_name`] is not a name the user typed:
+    /// a name that shows nothing shows its encoded form instead (#2653),
+    /// and renaming to that text would rename the folder on the server
+    /// (#2653 review). `None` when `display_name` is the one to start with.
+    #[uniffi(default = None)]
+    pub editable_name: Option<String>,
 }
 
 /// Lists the account's folders in display order: Inbox, Starred, Important,
@@ -243,6 +250,8 @@ fn list_folders_with(
             unread_count: u32::try_from(unread).unwrap_or(u32::MAX),
             can_change: manageable && folder_admin::can_change(&folders, folder),
             can_hold_subfolders: folder_admin::can_hold_subfolders(folder),
+            editable_name: shows_nothing(&folder_name_line(&place.name))
+                .then(|| place.name.clone()),
         });
     }
     tell_apart(&mut rows, &looks, role_names);
@@ -1618,6 +1627,32 @@ mod tests {
         );
     }
 
+    /// #2653 review: a marks-only folder shows `&AwEDAQ-`, but its Rename
+    /// field starts with its own name, so a Rename left as it was plans no
+    /// change; with the shown name it would rename it on the server.
+    #[test]
+    fn a_folder_of_marks_renamed_as_it_was_stays_as_it_is() {
+        let (_dir, path, account, ids) =
+            setup_remote(&[("\u{301}\u{301}", "&AwEDAQ-", None), ("Work", "Work", None)]);
+        let rows = list_folders(path.clone(), account.0).expect("list");
+        let marks = rows.iter().find(|r| r.id == ids[0].0).expect("marks row");
+        assert_eq!(marks.display_name, "&AwEDAQ-");
+        assert_eq!(marks.editable_name.as_deref(), Some("\u{301}\u{301}"));
+        let work = rows.iter().find(|r| r.id == ids[1].0).expect("work row");
+        assert_eq!(work.editable_name, None);
+
+        let folders = Store::open(&path)
+            .expect("store")
+            .list_folders(account)
+            .expect("folders");
+        let start = marks
+            .editable_name
+            .as_deref()
+            .unwrap_or(&marks.display_name);
+        let plan = folder_admin::plan_rename(&folders, ids[0], start).expect("plan");
+        assert!(plan.is_noop(), "{plan:?}");
+    }
+
     /// #2653 review: a marks-only folder sorts by the name it shows,
     /// `&AwEDAQ-`, so it lands before `Archive` (`&` sorts before letters),
     /// not after `Zeta` as its marks would; a child of it sorts under it.
@@ -2651,6 +2686,7 @@ mod tests {
             can_change: false,
             can_take_moves: true,
             can_hold_subfolders: true,
+            editable_name: None,
         }
     }
 
