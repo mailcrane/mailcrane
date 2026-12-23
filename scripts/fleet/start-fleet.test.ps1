@@ -368,6 +368,30 @@ $fake.T = 0; $fake.Calls = 0
 $w = Watch-SeatProcesses @('dev1', 'review') @() 90 { New-SeatProc 80 'dev1' } $tick $at -Bus { $fake.Calls++; @('mailbot.dev1', 'mailbot.review') }
 Check ($fake.Calls -gt 2 -and $w['review'] -eq 'never') "while a seat is still unlisted the bus is asked on (got $($fake.Calls) calls)"
 
+# #2641: after a -Restart watch, a running seat the bus doesn't list gets 120 s more.
+$fake.T = 0; $fake.Calls = 0
+$m = Wait-SeatsOnBus @('dev1') 120 { $fake.Calls++; if ($fake.T -ge 60) { @('mailbot.dev1') } else { @('mailbot.lead') } } $tick $at
+Check ($m.Count -eq 0 -and $fake.T -le 65) "a seat that reaches the bus within the extra 120 s is not missing, and polling stops (got $($m.Count) missing at $($fake.T) s)"
+$fake.T = 0
+$m = Wait-SeatsOnBus @('dev1', 'review') 120 { @('mailbot.lead', 'mailbot.review') } $tick $at
+Check (($m -join ',') -eq 'dev1' -and $fake.T -ge 120 -and $fake.T -le 120) "a seat absent the whole time stays missing, the other is not, the wait ends at 120 s (got '$($m -join ',')' at $($fake.T) s)"
+$fake.T = 0
+$m = Wait-SeatsOnBus @('dev1', 'review') 120 { @('mailbot.dev10', 'dev1', 'mailbot.dev1x') } $tick $at
+Check (($m -join ',') -eq 'dev1,review' -and $fake.T -eq 120) "two seats share one 120 s, exact names only (got '$($m -join ',')' at $($fake.T) s)"
+$fake.T = 0
+$m = Wait-SeatsOnBus @('dev1') 120 { throw 'SYNAPSE_KEY_MAILCRANE is not set' } $tick $at
+Check ($m.Count -eq 1 -and $fake.T -eq 120) "an unreadable bus never lists the seat and the wait is capped at 120 s (got $($fake.T) s)"
+$fake.T = 0; $fake.Calls = 0
+$m = Wait-SeatsOnBus @('dev1') 120 { $fake.Calls++; throw 'the process on port 1 failed the proof of bus' } $tick $at
+Check ($fake.Calls -eq 1) "after a failed proof of bus the bus is not asked again (got $($fake.Calls) calls)"
+$fake.T = 100
+$m = Wait-SeatsOnBus @('dev1') 120 { @() } $tick $at
+Check ($fake.T -eq 220) "the wait counts from its own start, not from the clock's zero (got $($fake.T) s)"
+$wiring = Get-Content -Raw -LiteralPath (Join-Path $PSScriptRoot 'start-fleet.ps1')
+Check ($wiring -match '(?s)if \(\$Restart -and \$baselineRead\).*?\$watch\[\$_\] -eq ''offbus''.*?Wait-SeatsOnBus \$offbus \$extraWait \{ Get-BusOnline \}') "the extra wait runs only with -Restart, only for offbus seats, through Get-BusOnline (#2641)"
+Check ($wiring -match 'RESTART: \$seat not on the bus after \$extraWait s \(probably at a prompt\)' -and $wiring -match '\$extraWait = 120' -and $wiring -match 'offbus-late.*\$bad\+\+') "a seat still missing prints the RESTART line and counts toward exit 3 (#2641)"
+Check ($wiring -match 'tool timeout of at least 420 s') "the header quotes a 420 s tool timeout (#2641)"
+
 
 # Get-BusOnline against a fake bus on a free local port, with fake keys in a temp Synapse home (#1164, #2159).
 # The fake bus proves itself with a fake bus secret. Nothing here reads the real ~/.synapse or prints a key.
