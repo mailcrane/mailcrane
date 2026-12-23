@@ -190,22 +190,51 @@ fn claimed_elsewhere(name: &str, real: Option<&Real>) -> Option<String> {
             return Some(format!("{local}@{domain}"));
         }
     }
-    // Whatever a domain can't hold, around it, still shows it, in any mix
-    // and on both ends: space, ASCII and typographic quotes, guillemets,
-    // brackets of any script, symbols, emoji and punctuation (#2665, #2678):
-    // `" yourbank.example "`, `“yourbank.example”`, `«yourbank.example»`,
-    // `（yourbank.example）`, `yourbank.example™`. Trimmed by what a domain
-    // holds, not by a list, so no wrapper is missed. Dots and hyphens at the
-    // ends go too, as `address_tokens` trims its domain: a trailing dot (the
-    // root) names the same domain. An `@` stays: `@example.com` is no bare
-    // domain. This runs on the `normalise`d name, so what shows as nothing
-    // is already gone and the look-alike `@` forms are ASCII.
-    let bare =
-        name.trim_matches(|c: char| (!is_domain_char(c) && c != '@') || matches!(c, '.' | '-'));
+    let bare = bare_domain_part(name);
     if is_bare_domain(bare) && elsewhere(bare) {
         return Some(bare.to_owned());
     }
     None
+}
+
+/// The normalised `name` without the wrapping a bare domain may show in:
+/// whatever a domain can't hold, around it, in any mix and on both ends
+/// (#2665, #2678). Space, ASCII and typographic quotes, guillemets, brackets
+/// of any script, symbols, emoji and punctuation: `" yourbank.example "`,
+/// `“yourbank.example”`, `«yourbank.example»`, `（yourbank.example）`,
+/// `yourbank.example™`. Trimmed by what a domain holds, not by a list, so
+/// no wrapper is missed. Dots and hyphens at the ends go too, as
+/// `address_tokens` trims its domain: a trailing dot (the root) names the
+/// same domain. `normalise` has run, so what shows as nothing is gone and
+/// the look-alike `@` forms are ASCII.
+///
+/// A leading `@` stays: `@example.com` is no bare domain (#312). A trailing
+/// one goes, as it adds no local part (`yourbank.example @`, #2678
+/// self-review). A non-spacing mark belongs to the character before it
+/// (#2678 self-review): it goes with a wrapper, but one on the domain's
+/// last letter stops the trim, so `ก.ไก่` (a Thai tone mark) or a
+/// decomposed `cafe\u{301}` is never cut down to a domain it doesn't show.
+fn bare_domain_part(name: &str) -> &str {
+    let wrapper = |c: char| {
+        (!is_domain_char(c) && !mailcrane_mime::is_non_spacing_mark(c)) || matches!(c, '.' | '-')
+    };
+    // A mark at the start sits on a wrapper already trimmed, or on nothing.
+    let name = name.trim_start_matches(|c: char| {
+        (wrapper(c) && c != '@') || mailcrane_mime::is_non_spacing_mark(c)
+    });
+    // From the end, one character with the marks after it at a time: a
+    // wrapper goes with its marks, anything else ends the trim.
+    let mut end = name.len();
+    for (i, c) in name.char_indices().rev() {
+        if mailcrane_mime::is_non_spacing_mark(c) {
+            continue;
+        }
+        if !wrapper(c) {
+            break;
+        }
+        end = i;
+    }
+    name.get(..end).unwrap_or_default()
 }
 
 /// `name` in the order it displays when it has a right-to-left override

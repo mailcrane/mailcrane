@@ -640,6 +640,13 @@ fn a_bare_domain_in_any_wrapper_warns() {
         "\u{201C}yourbank.example.\u{201D}",
         "\u{201C}.-yourbank.example-.\u{201D}",
         "\u{1F512} YourBank.Example \u{1F512}",
+        // Self-review: a mark goes with the wrapper it sits on, or on
+        // nothing; a trailing `@` adds no local part.
+        "\u{201C}yourbank.example\u{201D}\u{301}",
+        "\u{301}yourbank.example",
+        "\u{00AB}\u{301}yourbank.example\u{00BB}",
+        "yourbank.example @",
+        "\u{00AB}yourbank.example\u{00BB}@",
     ];
     for name in WRAPPED.into_iter().chain(tricky) {
         assert_eq!(
@@ -710,6 +717,12 @@ fn wrapped_ordinary_names_do_not_warn() {
         "\u{2014}",
         // A leading `@` is no bare domain, as before.
         "\u{201C}@yourbank.example\u{201D}",
+        // Self-review: a mark on the last letter is part of what shows, so
+        // the trim stops there: a Thai tone mark, a decomposed accent.
+        "\u{0E01}.\u{0E44}\u{0E01}\u{0E48}",
+        "\u{201C}\u{0E01}.\u{0E44}\u{0E01}\u{0E48}\u{201D}",
+        "example.cafe\u{301}",
+        "\u{201C}yourbank.example\u{301}\u{201D}",
     ] {
         assert_eq!(claimed(name, "x@attacker.example"), None, "{name:?}");
         assert_eq!(unbacked_claim(name, ""), None, "{name:?}");
