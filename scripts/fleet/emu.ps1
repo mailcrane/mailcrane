@@ -459,7 +459,8 @@ function Test-PortOpen([int] $Port = $script:port) {
 # a refused loopback connect only after about 2 s of retries. Where the option is refused, the retries stay.
 # Windows also refuses a connect to a live server whose accept backlog is full (#2650 self-review), so a refused
 # connect is 'closed' only when no socket a 127.0.0.1 connect reaches listens on the port (Test-PortListener); one
-# that does is 'open', and one WMI can't tell about is 'unknown'.
+# that does is 'open', and one WMI can't tell about is 'refused' (#2651 self-review), which Wait-PortClosed weighs
+# on its own.
 function Get-PortState([int] $Port = $script:port, [int] $TimeoutMs = 5000) {
     $c = New-Object Net.Sockets.TcpClient
     try {
@@ -476,18 +477,19 @@ function Get-PortState([int] $Port = $script:port, [int] $TimeoutMs = 5000) {
     switch (Test-PortListener $Port ([Math]::Max(1, [int][Math]::Ceiling($TimeoutMs / 1000)))) {
         'no' { return 'closed' }
         'yes' { return 'open' }
-        default { return 'unknown' }
+        default { return 'refused' }
     }
 }
 
-# Whether a socket a 127.0.0.1 connect reaches (one on 127.0.0.1 or 0.0.0.0) listens on $Port: 'yes', 'no', or
-# 'unknown' when WMI fails or hasn't answered in $TimeoutSec (#2650 self-review; Test-Keeper meets the same). A
-# listener on [::1], [::] or another address is someone else's and never makes stop wait. The query is
+# Whether a socket a 127.0.0.1 connect reaches listens on $Port: 'yes', 'no', or 'unknown' when WMI fails or hasn't
+# answered in $TimeoutSec (#2650 self-review; Test-Keeper meets the same). That is one on 127.0.0.1 or 0.0.0.0, or a
+# dual-mode one on [::] (WMI shows it as '::') or ::ffff:127.0.0.1 (#2651 self-review): WMI can't tell a dual-mode
+# [::] from an IPv6-only one, so both make stop wait. A listener on [::1] or another address never does. The query is
 # Get-NetTCPConnection's own class, with a timeout: that cmdlet has none, and no listener is no rows, not an error.
 function Test-PortListener([int] $Port, [int] $TimeoutSec = 5) {
     try {
         $ls = @(Get-CimInstance -Namespace root/StandardCimv2 -ClassName MSFT_NetTCPConnection -Filter "LocalPort = $Port AND State = 2" -OperationTimeoutSec $TimeoutSec -ErrorAction Stop |
-            Where-Object { $_.LocalAddress -in '127.0.0.1', '0.0.0.0' })
+            Where-Object { $_.LocalAddress -in '127.0.0.1', '0.0.0.0', '::', '::ffff:127.0.0.1' })
     } catch { $script:portWmiUnknown = $true; return 'unknown' }
     if ($ls.Count -gt 0) { return 'yes' }
     return 'no'
@@ -748,22 +750,29 @@ function Invoke-HeavyStatus {
     finally { Pop-Location }
 }
 
-# True once two reads in a row find the port closed (#2650): a refused connect, never a timeout (Get-PortState).
-# An 'unknown' read starts the count again. One closed read at the deadline gets one more read. Each connect waits
-# at most the time left (at least 250 ms), and so does the WMI query after a refused one (at least 1 s), so the wait
-# ends near $Seconds (#2650 self-review).
+# True once two reads find the port closed with no 'open' or 'unknown' read between them (#2650): a refused
+# connect, never a timeout (Get-PortState). A refused connect WMI couldn't confirm ('refused') keeps that count as
+# it is (#2651 self-review), and three refusals in a row count as closed even with WMI never answering, so a slow
+# WMI can't fail a stop whose server is gone ($script:portClosedByRefusals says so). An 'open' or 'unknown' read
+# starts both counts again. A count one read short at the deadline gets one more read. Each connect waits at most
+# the time left (at least 250 ms), and so does the WMI query after a refused one (at least 1 s), so the wait ends
+# near $Seconds (#2650 self-review).
 function Wait-PortClosed([int] $Seconds) {
     if ($null -ne $stopWait) { $Seconds = [Math]::Min($Seconds, $stopWait) }
     $deadline = [DateTime]::UtcNow.AddSeconds($Seconds)
     $closedReads = 0
+    $refusedReads = 0
     do {
         $left = [int]($deadline - [DateTime]::UtcNow).TotalMilliseconds
-        if ((Get-PortState -TimeoutMs ([Math]::Min(5000, [Math]::Max(250, $left)))) -eq 'closed') {
-            $closedReads++
+        $state = Get-PortState -TimeoutMs ([Math]::Min(5000, [Math]::Max(250, $left)))
+        if ($state -eq 'closed' -or $state -eq 'refused') {
+            if ($state -eq 'closed') { $closedReads++ }
+            $refusedReads++
             if ($closedReads -ge 2) { return $true }
-        } else { $closedReads = 0 }
+            if ($refusedReads -ge 3) { $script:portClosedByRefusals = $true; return $true }
+        } else { $closedReads = 0; $refusedReads = 0 }
         Start-Sleep -Milliseconds $portPollMs
-    } while ([DateTime]::UtcNow -lt $deadline -or $closedReads -eq 1)
+    } while ([DateTime]::UtcNow -lt $deadline -or $closedReads -eq 1 -or $refusedReads -eq 2)
     return $false
 }
 
@@ -819,6 +828,7 @@ function Stop-DevMail {
     }
     Disconnect-Recorded $st
     Clear-State
+    if ($script:portClosedByRefusals) { Write-Output "emu: WARNING: port $port refused three connects in a row, but WMI never confirmed nothing listens there; taken as closed." }
     Write-Output 'emu: dev-mail stopped.'
     exit 0
 }

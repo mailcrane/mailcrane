@@ -175,13 +175,28 @@ $heavyLog = Join-Path $dir 'heavy-log.txt'
 # A port free now, below the ephemeral range (#2650): a port the OS hands out for port 0 is one it can hand to
 # another listener or outgoing connection as soon as this probe lets it go, so another test on the runner could
 # take it between two dev-mail starts. Ports outside that range are only taken by asking for them by number.
-$dynStart = 49152
-$dynCount = 16384
+# The range is read without English labels (#2651 self-review): from Get-NetTCPSetting, else from the first two
+# numbers netsh prints (start, then count, in every language); only when neither answers is the default assumed.
+$dynStart = 0
+$dynCount = 0
 try {
-    $dyn = (& netsh int ipv4 show dynamicport tcp) -join ' '
-    if ($dyn -match 'Start Port\s*:\s*(\d+)') { $dynStart = [int]$Matches[1] }
-    if ($dyn -match 'Number of Ports\s*:\s*(\d+)') { $dynCount = [int]$Matches[1] }
+    $tcp = Get-NetTCPSetting -SettingName Internet -ErrorAction Stop
+    if ($tcp.DynamicPortRangeStartPort -gt 0 -and $tcp.DynamicPortRangeNumberOfPorts -gt 0) {
+        $dynStart = [int]$tcp.DynamicPortRangeStartPort
+        $dynCount = [int]$tcp.DynamicPortRangeNumberOfPorts
+    }
 } catch { }
+if ($dynStart -eq 0) {
+    try {
+        $nums = @([regex]::Matches(((& netsh int ipv4 show dynamicport tcp) -join ' '), '\d+') | ForEach-Object { [int]$_.Value })
+        if ($nums.Count -ge 2 -and $nums[0] -gt 0 -and $nums[1] -gt 0) { $dynStart = $nums[0]; $dynCount = $nums[1] }
+    } catch { }
+}
+if ($dynStart -eq 0) {
+    Write-Warning 'emu tests: could not read the TCP ephemeral port range; assuming the default 49152-65535.'
+    $dynStart = 49152
+    $dynCount = 16384
+}
 # The draw stays out of the range wherever it was moved (#2651 review): up to 20,000 ports below its start, none
 # under 10000; if fewer than 2,000 fit there, up to 20,000 above its end.
 $dynEnd = $dynStart + $dynCount
@@ -193,7 +208,9 @@ if ($drawHi - $drawLo -lt 2000) {
 }
 if ($drawHi - $drawLo -lt 2000) { throw "no room for a test port outside the ephemeral range $dynStart-$($dynEnd - 1)" }
 $testPort = 0
-$rng = New-Object Random
+# Seeded per process (#2651 self-review): Windows PowerShell 5.1 seeds from the clock, which ticks every ~15 ms, so
+# test files started together would draw the same ports.
+$rng = New-Object Random ([guid]::NewGuid().GetHashCode())
 for ($i = 0; $i -lt 50 -and $testPort -eq 0; $i++) {
     $try = $rng.Next($drawLo, $drawHi)
     # On every IPv4 and IPv6 address, exclusively (#2650 self-review): a loopback-only probe would bind beside a
