@@ -314,6 +314,111 @@ function Expand-TrustedPlaceholder([string[]] $Patterns, [string] $TrustedDir) {
     if ($dropped -gt 0) { Write-Warning "start-fleet: no usable trusted copy folder ('$TrustedDir'); $dropped no-prompt script lines are left out and the seats ask for those scripts" }
 }
 
+# The review and QA seats run with the branch under review checked out (#2711), so a copied allow line that names the
+# checkout's scripts/fleet (relative, ./, .\, quoted, a wildcard like `Bash(* scripts/fleet/*)`, or an absolute path into
+# the main checkout) would run the branch's script with no prompt. Drops, from the copied allow list of a review or QA
+# seat only, every Bash or PowerShell line that names scripts/fleet (backslashes read as slashes, any case) outside the
+# trusted folder; lines under it stay (compared as a folder prefix, not a substring), and with no usable trusted folder
+# ($TrustedDir empty) every such line goes. A harmless line such as `Bash(git log -- scripts/fleet/*)` is dropped too:
+# the check does not try to tell commands apart. seat-permissions.json's {trusted} lines are added afterwards, so they are
+# not touched. Also dropped, as they would run it with no prompt: a whole-tool `Bash`/`PowerShell`, a wildcard command or
+# script name, and an interpreter with only flags and a wildcard (Test-UnsafeAllowLine). Other entries keep their order;
+# a missing, null or non-string entry is left alone. Returns the count. Covers the copied settings.local.json only: the
+# branch's own .claude/settings.json and the user settings are not read here (#2771).
+# What names the checkout's fleet scripts: scripts/fleet, or a glob that reaches it (scripts/*, scripts/f*, */fleet/*).
+$script:fleetPathPattern = '(?i)scripts/(fleet|f?\*)|\*/fleet/'
+# The trusted folder as a bounded pattern ('' when it isn't a drive path): it starts at a token boundary and ends at "/",
+# white space, a quote or ")" , never at "*" (`<trusted>*` also matches sibling folders) or a longer name.
+function Get-TrustedPrefixPattern([string] $TrustedDir) {
+    $trusted = ($TrustedDir -replace '\\', '/').TrimEnd('/')
+    if ($trusted -notmatch '^[A-Za-z]:/') { return '' }
+    return '(?<![^\s("''])' + [regex]::Escape($trusted) + '(?=/|[\s"'')]|$)'
+}
+# Can $Line (a Bash or PowerShell allow line, already without the trusted folder, slashes forward) run a script of the
+# checkout? Yes when it names scripts/fleet or a glob that reaches it; a path with a wildcard segment that can match
+# "scripts" or "fleet" (scripts/fl*, sc*/fleet, */fleet*, scripts/?leet); a wildcard script name (*.ps1, *ready.ps1*);
+# a wildcard command (`Bash(*)`); or an interpreter with nothing but flags and a wildcard (`Bash(powershell -File *)`).
+function Test-UnsafeAllowLine([string] $Line) {
+    if ($Line -match '^(Bash|PowerShell)$') { return $true }   # a whole-tool allow
+    if ($Line -match $script:fleetPathPattern) { return $true }
+    $inner = if ($Line -match '^(?:Bash|PowerShell)\((.*)\)$') { $Matches[1] } else { $Line }
+    if ($inner.Trim() -eq '' -or $inner.TrimStart().StartsWith('*')) { return $true }
+    if ($Line -match '(^|/)\.\.(/|\)|$)') { return $true }   # a ".." walks out of the trusted folder it follows
+    # An interpreter whose arguments end in a wildcard runs any script (-File *, -Command *, -ExecutionPolicy Bypass -File *),
+    # unless the line names the trusted folder (<T>) before it.
+    if ($inner -match '^\s*(powershell|pwsh|bash|sh|cmd|node|python3?|npm|npx|make)(\.exe)?(\s|$)' -and $inner -notmatch '<T>' -and $inner -match '(^|\s)\S*\*\s*$|^\s*\w+(\.exe)?\s*$') { return $true }
+    foreach ($tok in @($inner -split '[\s"''()]+' | Where-Object { $_ -match '[*?]' })) {
+        if ($tok -match '(?i)\.(ps1|sh)') { return $true }
+        if ($tok -notmatch '/') { continue }
+        foreach ($seg in @($tok -split '/' | Where-Object { $_ -match '[*?]' -and $_ -notmatch '^\*+$' })) {
+            $re = '^' + ([regex]::Escape($seg) -replace '\\\*', '.*' -replace '\\\?', '.') + '$'
+            if ('scripts' -match $re -or 'fleet' -match $re) { return $true }
+        }
+    }
+    return $false
+}
+function Remove-RelativeFleetAllow($Settings, [string] $Seat, [string] $TrustedDir) {
+    if ($Seat -notin 'review', 'qa') { return 0 }
+    $perm = $Settings.PSObject.Properties['permissions']
+    if (-not $perm -or $perm.Value -isnot [pscustomobject]) { return 0 }
+    $allow = $perm.Value.PSObject.Properties['allow']
+    if (-not $allow -or $null -eq $allow.Value) { return 0 }
+    $own = Get-TrustedPrefixPattern $TrustedDir
+    $kept = [Collections.Generic.List[object]]::new()
+    $dropped = 0
+    $script:droppedFleetLines = [Collections.Generic.List[string]]::new()
+    foreach ($line in @($allow.Value)) {
+        if ($line -is [string] -and $line -match '^(Bash|PowerShell)(\(|$)') {
+            $norm = $line -replace '\\', '/'
+            if ($own) { $norm = [regex]::Replace($norm, $own, '<T>', 'IgnoreCase') }
+            if (Test-UnsafeAllowLine $norm) { $dropped++; $script:droppedFleetLines.Add($line); continue }
+        }
+        $kept.Add($line)
+    }
+    if ($dropped -gt 0) { $perm.Value.allow = @($kept) }
+    return $dropped
+}
+
+# The copied hook and MCP server commands that name the checkout's scripts/fleet, relative or absolute or via a variable (the same root cause, #2711),
+# as "where: command" strings, for the start's message. With -Remove (review and QA) they are taken out of $Settings too.
+function Test-NamesCheckoutFleet([string] $Text, [string] $TrustedDir) {
+    $norm = $Text -replace '\\', '/'
+    $own = Get-TrustedPrefixPattern $TrustedDir
+    if ($own) { $norm = [regex]::Replace($norm, $own, '<T>', 'IgnoreCase') }
+    return ($norm -match $script:fleetPathPattern)
+}
+function Get-RelativeFleetCommand($Settings, [string] $TrustedDir = '', [switch] $Remove) {
+    $found = [Collections.Generic.List[string]]::new()
+    $hooks = $Settings.PSObject.Properties['hooks']
+    if ($hooks -and $hooks.Value -is [pscustomobject]) {
+        foreach ($event in @($hooks.Value.PSObject.Properties.Name)) {
+            foreach ($group in @($hooks.Value.$event)) {
+                $keep = @(foreach ($h in @($group.hooks)) {
+                    if (-not $h) { continue }
+                    $text = ((@($h.command) + @($h.args)) | Where-Object { $_ -is [string] }) -join ' '
+                    if (Test-NamesCheckoutFleet $text $TrustedDir) { $found.Add("hook $event`: $text"); if ($Remove) { continue } }
+                    $h
+                })
+                if ($Remove -and $keep.Count -ne @($group.hooks).Count) { $group | Add-Member -NotePropertyName hooks -NotePropertyValue $keep -Force }
+            }
+            if ($Remove) {
+                $groups = @(@($hooks.Value.$event) | Where-Object { @($_.hooks).Count -gt 0 })
+                if ($groups.Count -gt 0) { $hooks.Value.$event = $groups } else { $hooks.Value.PSObject.Properties.Remove($event) }
+            }
+        }
+    }
+    $mcp = $Settings.PSObject.Properties['mcpServers']
+    if ($mcp -and $mcp.Value -is [pscustomobject]) {
+        foreach ($name in @($mcp.Value.PSObject.Properties.Name)) {
+            $srv = $mcp.Value.$name
+            if ($srv -isnot [pscustomobject]) { continue }
+            $text = ((@($srv.command) + @($srv.args)) | Where-Object { $_ -is [string] }) -join ' '
+            if (Test-NamesCheckoutFleet $text $TrustedDir) { $found.Add("mcp server $name`: $text"); if ($Remove) { $mcp.Value.PSObject.Properties.Remove($name) } }
+        }
+    }
+    return @($found)
+}
+
 # The seats' pre-approved commands (#420): $ListFile's allow, ask and deny lists added to $Settings'
 # permissions.allow / ask / deny. Only for a seat worktree's settings.local.json, never the main
 # checkout's or the lead's, so contributors who are people get no pre-approval. What's there stays, in its
@@ -1141,6 +1246,14 @@ function Get-WorktreeSettings([string] $Path, [string] $Seat) {
             if ($groups.Count -gt 0) { $hooks.Value.$event = $groups } else { $hooks.Value.PSObject.Properties.Remove($event) }
         }
         if (@($hooks.Value.PSObject.Properties).Count -eq 0) { $settings.PSObject.Properties.Remove('hooks') }
+    }
+    # Before the guards go in: they run the trusted copy's scripts, which this would otherwise take for the checkout's.
+    if ($Seat -in 'review', 'qa') {
+        $usable = Get-UsableTrustedScripts
+        $relDropped = Remove-RelativeFleetAllow $settings $Seat $usable
+        # Write-Host, not Write-Warning: the caller silences warnings (3>$null) for every seat after the first, and these are per seat.
+        if ($relDropped -gt 0) { Write-Host "start-fleet: dropped $relDropped copied allow line(s) that could run the checkout's scripts/fleet from mailbot.$Seat's settings; it runs the trusted copy only (#2711): $($script:droppedFleetLines -join '  ')" -ForegroundColor Yellow }
+        foreach ($c in Get-RelativeFleetCommand $settings $usable -Remove) { Write-Host "start-fleet: dropped from mailbot.$Seat's copied settings, it names the checkout's scripts/fleet (#2711): $c" -ForegroundColor Yellow }
     }
     # The guards and the list come from the trusted copy of origin/main (#2710), never from the main checkout, which
     # can sit on any branch: a branch's guard would decide what review and QA may run.
