@@ -475,9 +475,39 @@ $l2 = [datetime]::UtcNow.AddSeconds(-30)
 Check (Test-SeatTookPrompt $sess2 $l2) 'an assistant entry followed by a 400 KB entry is still found (bigger tail)'
 $wiring = Get-Content -Raw -LiteralPath (Join-Path $PSScriptRoot 'start-fleet.ps1')
 Check ($wiring -match '(?s)Test-FreshStartRetryApplies \$still \$isUnattended \$resumeId \$Restart.*?try \{.*?Invoke-FreshStartRetry \$Restart \$launchedAt \$resumeId.*?catch \{ Stop-Fleet "the fresh session of mailbot') 'the main flow calls the retry function inside the try that wraps a failure in Stop-Fleet (#2736, #2756)'
-Check ($wiring -match '(?s)\$promptState = @\{\}.*?Test-SeatTookPrompt .*?\$launchedAt \$resumeId \$promptState.*?\$script:promptState = @\{\}; Start-SeatWindow \$seat') 'the scan records are per watch and reset in the fresh launch (#2754)'
+Check ($wiring -match '(?s)\$promptState = @\{\}.*?Test-SeatTookPrompt .*?\$launchedAt \$resumeId \$promptState.*?\$script:promptState = @\{\}; .*?Start-SeatWindow \$seat') 'the scan records are per watch and reset in the fresh launch (#2754)'
 Check ($wiring -match '(?s)Invoke-FreshStartRetry \$Restart.*?Test-SeatTookPrompt \$promptDir \$at \$resumeId \$script:promptState') 'the refusal check uses the same owner rule (#2753)'
-Check ($wiring -match 'Wait-SeatsTookPrompt @\(\$Restart\) \$extraWait \{ param\(\$seat\) Test-SeatTookPrompt \$promptDir \$at '''' \$script:promptState') 'the fresh session is checked with no resumed id and the reset state (#2753, #2754)'
+Check ($wiring -match 'Wait-SeatsTookPrompt @\(\$Restart\) \$extraWait \{ param\(\$seat\) Test-SeatTookPrompt \$promptDir \$at '''' \$script:promptState -Snapshot \$script:freshSnapshot -SeatName "mailbot\.\$Restart"') 'the fresh session is checked with no resumed id, the reset state, the snapshot and the seat name (#2753, #2754, #2773)'
+Check ($wiring -match '(?s)\$script:freshSnapshot = Get-SessionSnapshot \$promptDir; Start-SeatWindow \$seat') 'the retry takes its snapshot just before the fresh launch (#2773)'
+Check ($wiring -match '(?s)\$snapshots\[\$seat\] = Get-SessionSnapshot .*?Start-SeatWindow \$seat \$resumeId.*?-Snapshot \$snapshots\[\$seat\] -SeatName "mailbot\.\$seat"') 'the first launch snapshots each seat folder before its window opens, and the check gets it (#2773)'
+# #2773: with no resume id, only this seat's own new, named session counts.
+$sess7 = Join-Path $tmp 'prompt-sessions7'
+New-Item -ItemType Directory -Force -Path $sess7 | Out-Null
+$l7 = [datetime]::UtcNow.AddSeconds(-30)
+$asst7 = '{"type":"assistant","timestamp":"' + (& $iso $l7.AddSeconds(5)) + '"}'
+$title = { param($n) '{"type":"custom-title","customTitle":"' + $n + '","sessionId":"s"}' }
+[IO.File]::WriteAllText((Join-Path $sess7 'before.jsonl'), ((& $title 'mailbot.lead') + "`n" + $asst7 + "`n"), $utf8)   # in the snapshot
+$snap7 = Get-SessionSnapshot $sess7
+Check ($snap7 -contains 'before.jsonl' -and $snap7.Count -eq 1) 'the snapshot lists the folder''s session file names'
+Check ((Get-SessionSnapshot (Join-Path $tmp 'no-such-dir-7')).Count -eq 0) 'a missing folder gives an empty snapshot'
+[IO.File]::WriteAllText((Join-Path $sess7 'foreign.jsonl'), ((& $title 'someone else') + "`n" + $asst7 + "`n"), $utf8)
+[IO.File]::WriteAllText((Join-Path $sess7 'unnamed.jsonl'), ($asst7 + "`n"), $utf8)
+Check (-not (Test-SeatTookPrompt $sess7 $l7 '' $null -Snapshot $snap7 -SeatName 'mailbot.lead')) 'a foreign or unnamed new session with an assistant entry is not this seat (#2773)'
+Check (Test-SeatTookPrompt $sess7 $l7 '' $null) 'without a snapshot the old rule still counts that foreign file (the oracle: this returned true before the fix)'
+[IO.File]::WriteAllText((Join-Path $sess7 'own.jsonl'), ((& $title 'mailbot.lead') + "`n" + $asst7 + "`n"), $utf8)
+Check (Test-SeatTookPrompt $sess7 $l7 '' $null -Snapshot $snap7 -SeatName 'mailbot.lead') 'the seat''s own new named session counts beside an unrelated new one (#2773)'
+Check (-not (Test-SeatTookPrompt $sess7 $l7 '' $null -Snapshot $snap7 -SeatName 'mailbot.qa')) 'another seat''s name does not match (#2773)'
+Check (-not (Test-SeatTookPrompt $sess7 $l7 '' $null -Snapshot ($snap7 + 'own.jsonl') -SeatName 'mailbot.lead')) 'a file in the snapshot never counts, even named with an assistant entry (#2773)'
+[IO.File]::WriteAllText((Join-Path $sess7 'own2.jsonl'), ((& $title 'mailbot.lead') + "`n" + $asst7 + "`n"), $utf8)
+$st7 = @{}
+$r7 = Test-SeatTookPrompt $sess7 $l7 '' $st7 -Snapshot $snap7 -SeatName 'mailbot.lead' 3>&1
+Check (-not ($r7 | Where-Object { $_ -eq $true }) -and (@($r7 | Where-Object { $_ -is [System.Management.Automation.WarningRecord] }).Count -eq 1)) 'two new files named for the seat are ambiguous: not confirmed, with one warning (#2773)'
+$r7b = Test-SeatTookPrompt $sess7 $l7 '' $st7 -Snapshot $snap7 -SeatName 'mailbot.lead' 3>&1
+Check (@($r7b | Where-Object { $_ -is [System.Management.Automation.WarningRecord] }).Count -eq 0) 'the ambiguity is warned once per watch (#2773)'
+$sess8 = Join-Path $tmp 'prompt-sessions8'
+New-Item -ItemType Directory -Force -Path $sess8 | Out-Null
+[IO.File]::WriteAllText((Join-Path $sess8 'foreign.jsonl'), ((& $title 'someone else') + "`n" + $asst7 + "`n"), $utf8)
+Check (Test-SeatTookPrompt $sess8 $l7 'a1b2c3d4-0000-0000-0000-000000000001' $null -Snapshot @() -SeatName 'mailbot.lead') 'a resume id keeps the resume rule: the snapshot rule is not used (#2773)'
 Check ($wiring -match '(?s)Get-OversizeSessionMB \(Get-SessionDir \$seatDir\) \$resumeId.*?\$resumeId = ') 'an oversize session is dropped before the resume id is used (#2736)'
 Check (([regex]::Matches($wiring, 'Start-SeatWindow \$seat ''''')).Count -eq 1) 'the fresh session is started from one place, not in a loop (#2736)'
 Check ($wiring -match '(?s)if \(\$Restart -and \$baselineRead\).*?-in ''up'', ''up-unchecked''.*?Wait-SeatsTookPrompt \$running \$extraWait') "the prompt check runs only with -Restart, for running seats, after the watch (#2641)"
@@ -1590,17 +1620,12 @@ foreach ($seat in 'review', 'qa') {
         Check (@($u.permissions.deny) -ccontains $pat) "$seat unattended: '$pat' is a deny rule"
     }
     Check (@($u.permissions.deny | Where-Object { $_ -match '^(Bash|PowerShell)\(\*.*(xtask|gradlew|heavy)' }).Count -eq 0) "$seat unattended: no substring deny rule (*xtask*, *heavy.ps1 *) that a git or gh read mentioning it would hit"
-    Check (@($u.permissions.ask) -ccontains 'Bash(gh workflow run *)') "$seat unattended: the shared asks stay"
+    Check (@($u.permissions.ask | Where-Object { $null -ne $_ }).Count -eq 0) "$seat unattended: no ask entry is left (#2774)"
     Check (@($u.permissions.allow) -ccontains "Bash($un770/wake-gate.ps1 *)") "$seat unattended: the trusted wake-gate stays allowed"
     # Run twice over settings that already hold the ask rules (an earlier attended copy): they go.
     $again = [pscustomobject]@{}; Add-SeatPermissions $again $listFile $seat $un770
     Add-SeatPermissions $again $listFile $seat $un770 $true
     Check (@($again.permissions.ask | Where-Object { $_ -match 'cargo|gradle|heavy' }).Count -eq 0) "$seat unattended: ask rules left by an earlier run are dropped"
-}
-foreach ($seat in 'dev1', 'lead') {
-    $a = [pscustomobject]@{}; Add-SeatPermissions $a $listFile $seat $un770
-    $b = [pscustomobject]@{}; Add-SeatPermissions $b $listFile $seat $un770 $true
-    Check (($a | ConvertTo-Json -Depth 8) -ceq ($b | ConvertTo-Json -Depth 8)) "${seat}: -Unattended changes nothing in its permissions"
 }
 $note = Get-UnattendedTrustedNote 'qa' 'C:/Users/Seat/fleet-trusted/scripts/fleet'
 Check ($note.Contains('C:/Users/Seat/fleet-trusted/scripts/fleet') -and $note -match 'no pipe' -and $note -match '<trusted>') 'the unattended prompt names the trusted folder and says no pipe'
@@ -1653,6 +1678,60 @@ $r = Invoke-UnattendedGuard 'review' 'gh pr comment 2772 --body "cargo xtask ci 
 Check ($r.Code -eq 0 -and -not $r.Out) 'unattended review: a gh comment that mentions xtask and heavy.ps1 passes the guard'
 $r = Invoke-UnattendedGuard 'dev1' 'powershell -NoProfile -File scripts/fleet/prepush.ps1'
 Check ($r.Code -eq 0) 'a dev seat is never refused by the unattended rule'
+
+# --- #2774: on an unattended start no seat holds an ask entry; the shared asks are denies with a guard reason -----------
+$allSeats = @('lead', 'dev1', 'dev2', 'dev3', 'review', 'qa', 'docs', 'spec', 'coach', 'windows', 'doctor') + @($roles.Keys) + @((Get-Content -Raw $listFile | ConvertFrom-Json).seats.PSObject.Properties.Name)
+foreach ($seat in ($allSeats | Select-Object -Unique)) {
+    $isDev = $seat -in 'dev1', 'dev2', 'dev3'
+    $a = [pscustomobject]@{}; Add-SeatPermissions $a $listFile $seat $un770
+    $u = [pscustomobject]@{}; Add-SeatPermissions $u $listFile $seat $un770 $true
+    Check (@($u.permissions.ask | Where-Object { $null -ne $_ }).Count -eq 0) "${seat} unattended: no ask entry at all"
+    foreach ($pat in 'Bash(git push --force-with-lease*)', 'PowerShell(git push --force-with-lease*)', 'Bash(git push * --force-with-lease*)') {
+        if ($isDev) {
+            Check (@($u.permissions.allow) -ccontains $pat -and @($u.permissions.deny) -cnotcontains $pat) "${seat} unattended: '$pat' is allowed (a dev rebases and lease-pushes its own branch)"
+        } else {
+            Check (@($u.permissions.deny) -ccontains $pat -and @($u.permissions.allow) -cnotcontains $pat) "${seat} unattended: '$pat' is a deny"
+        }
+    }
+    foreach ($pat in 'Bash(gh workflow run *)', 'PowerShell(gh workflow run *)', "Bash(lychee --offline --config $un770/lychee.toml -*)", "PowerShell(lychee --offline --config $un770/lychee.toml * -*)") {
+        Check (@($u.permissions.deny) -ccontains $pat) "${seat} unattended: '$pat' is a deny"
+    }
+    Check (@($u.permissions.deny) -ccontains 'Bash(git push --force *)') "${seat} unattended: the plain force-push deny stays"
+    Check (@($a.permissions.ask) -ccontains 'Bash(gh workflow run *)' -and @($a.permissions.deny) -cnotcontains 'Bash(gh workflow run *)') "${seat} attended: the shared asks are still asks"
+    # A deny the source settings hold on purpose survives an attended start (#2780 review).
+    $own = [pscustomobject]@{ permissions = [pscustomobject]@{ deny = @('Bash(gh workflow run *)') } }
+    Add-SeatPermissions $own $listFile $seat $un770
+    Check (@($own.permissions.deny) -ccontains 'Bash(gh workflow run *)') "${seat} attended: an existing deny of gh workflow run survives"
+}
+$why774 = @(
+    @('git push origin HEAD --force-with-lease=branch:sha', 'never force-pushes'),
+    @('git push --force-with-lease', 'never force-pushes'),
+    @("git -C . push origin HEAD --force-with-lease", 'never force-pushes'),
+    @('gh workflow run ci.yml --ref x', 'record-goldens'),
+    @("lychee --offline --config $t/lychee.toml --verbose docs", 'without extra flags'),
+    @("lychee --verbose --offline --config $t/lychee.toml docs", 'without extra flags')
+)
+foreach ($seat in 'dev1', 'review', 'lead', 'qa', 'docs') {
+    foreach ($c in $why774) {
+        $r = Invoke-UnattendedGuard $seat $c[0]
+        $leaseForDev = $seat -eq 'dev1' -and $c[0] -match 'push'
+        if ($leaseForDev) { Check ($r.Code -eq 0) "unattended dev1: '$($c[0])' passes the guard (a dev may lease-push)"; continue }
+        Check ($r.Code -eq 2 -and $r.Err -match $c[1]) "unattended ${seat}: '$($c[0])' is refused with its reason"
+        Check ($r.Err -notmatch 'rebase') "unattended ${seat}: the refusal of '$($c[0])' cites no rebase rule"
+    }
+    $r = Invoke-UnattendedGuard $seat "lychee --offline --config $t/lychee.toml docs/some-file.md"
+    # The guard's own lychee refusal must not fire for the allowed form (review and QA keep their #2621 rules).
+    Check ($r.Err -notmatch 'extra flags') "unattended ${seat}: lychee without flags is not refused as extra flags"
+    # Quoted text that only mentions a command is not that command.
+    foreach ($m in 'git commit -m "never git push --force-with-lease"', 'gh pr comment 5 --body "do not use gh workflow run"', "git commit -m 'gh workflow run and git push --force-with-lease'") {
+        $r = Invoke-UnattendedGuard $seat $m
+        Check ($r.Err -notmatch '#2774') "unattended ${seat}: a mention in quotes is not refused: $m"
+    }
+}
+$r = Invoke-UnattendedGuard 'dev1' 'gh workflow run ci.yml' ''
+Check ($r.Code -eq 0) 'attended dev1: gh workflow run is left to the ask rule'
+$r = Invoke-UnattendedGuard 'dev1' 'git push origin HEAD'
+Check ($r.Code -eq 0) 'unattended dev1: a plain push passes'
 
 Remove-Item -Recurse -Force $tmp -ErrorAction SilentlyContinue
 if ($failed -gt 0) { Write-Host "$failed check(s) failed"; exit 1 }
