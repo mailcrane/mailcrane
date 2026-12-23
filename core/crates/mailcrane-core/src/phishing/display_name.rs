@@ -190,21 +190,51 @@ fn claimed_elsewhere(name: &str, real: Option<&Real>) -> Option<String> {
             return Some(format!("{local}@{domain}"));
         }
     }
-    // Space, quotes, brackets, dots and sentence punctuation around a domain
-    // still show it, in any mix and on both ends: `" yourbank.example "`,
-    // `.YourBank.Example`, `YourBank.Example.`, `"YourBank.Example"!`
-    // (#2665). A trailing dot (the root) names the same domain.
-    let bare = name.trim_matches(|c: char| {
-        c.is_whitespace()
-            || matches!(
-                c,
-                '"' | '\'' | '<' | '>' | '(' | ')' | '[' | ']' | '.' | ',' | ';' | ':' | '!' | '?'
-            )
-    });
+    let bare = bare_domain_part(name);
     if is_bare_domain(bare) && elsewhere(bare) {
         return Some(bare.to_owned());
     }
     None
+}
+
+/// The normalised `name` without the wrapping a bare domain may show in:
+/// whatever a domain can't hold, around it, in any mix and on both ends
+/// (#2665, #2678). Space, ASCII and typographic quotes, guillemets, brackets
+/// of any script, symbols, emoji and punctuation: `" yourbank.example "`,
+/// `“yourbank.example”`, `«yourbank.example»`, `（yourbank.example）`,
+/// `yourbank.example™`. Trimmed by what a domain holds, not by a list, so
+/// no wrapper is missed. Dots and hyphens at the ends go too, as
+/// `address_tokens` trims its domain: a trailing dot (the root) names the
+/// same domain. `normalise` has run, so what shows as nothing is gone and
+/// the look-alike `@` forms are ASCII.
+///
+/// A leading `@` stays: `@example.com` is no bare domain (#312). A trailing
+/// one goes, as it adds no local part (`yourbank.example @`, #2678
+/// self-review). A non-spacing mark belongs to the character before it
+/// (#2678 self-review): it goes with a wrapper, but one on the domain's
+/// last letter stops the trim, so `ก.ไก่` (a Thai tone mark) or a
+/// decomposed `cafe\u{301}` is never cut down to a domain it doesn't show.
+fn bare_domain_part(name: &str) -> &str {
+    let wrapper = |c: char| {
+        (!is_domain_char(c) && !mailcrane_mime::is_non_spacing_mark(c)) || matches!(c, '.' | '-')
+    };
+    // A mark at the start sits on a wrapper already trimmed, or on nothing.
+    let name = name.trim_start_matches(|c: char| {
+        (wrapper(c) && c != '@') || mailcrane_mime::is_non_spacing_mark(c)
+    });
+    // From the end, one character with the marks after it at a time: a
+    // wrapper goes with its marks, anything else ends the trim.
+    let mut end = name.len();
+    for (i, c) in name.char_indices().rev() {
+        if mailcrane_mime::is_non_spacing_mark(c) {
+            continue;
+        }
+        if !wrapper(c) {
+            break;
+        }
+        end = i;
+    }
+    name.get(..end).unwrap_or_default()
 }
 
 /// `name` in the order it displays when it has a right-to-left override
@@ -430,16 +460,41 @@ fn address_tokens(text: &str) -> Vec<(String, String)> {
 
 /// `label.label…`: domain characters only, at least two labels, none empty,
 /// and a last label of two or more characters that isn't all digits (so
-/// `1.5` and `j.r` aren't domains).
+/// `1.5` and `j.r` aren't domains). A non-spacing mark on a label's letter
+/// is part of the label (#2728 review): `yourbank.example` with a dot below
+/// its last letter, or a Thai tone mark, shows as that domain, so it is one,
+/// and `ascii_domain` composes it. A mark counts as no letter of its own.
 fn is_bare_domain(text: &str) -> bool {
     let labels: Vec<&str> = text.split('.').collect();
+    let letters = |l: &str| {
+        l.chars()
+            .filter(|c| !mailcrane_mime::is_non_spacing_mark(*c))
+            .count()
+    };
     labels.len() >= 2
-        && labels
-            .iter()
-            .all(|l| !l.is_empty() && l.chars().all(is_domain_char))
-        && labels
-            .last()
-            .is_some_and(|tld| tld.chars().count() >= 2 && !tld.chars().all(|c| c.is_ascii_digit()))
+        && labels.iter().all(|l| is_domain_label(l))
+        && labels.last().is_some_and(|tld| {
+            letters(tld) >= 2
+                && !tld
+                    .chars()
+                    .filter(|c| !mailcrane_mime::is_non_spacing_mark(*c))
+                    .all(|c| c.is_ascii_digit())
+        })
+}
+
+/// One label of [`is_bare_domain`]: domain characters, each maybe followed
+/// by non-spacing marks; a label can't start with a mark.
+fn is_domain_label(label: &str) -> bool {
+    let mut after_letter = false;
+    !label.is_empty()
+        && label.chars().all(|c| {
+            after_letter = if mailcrane_mime::is_non_spacing_mark(c) {
+                after_letter
+            } else {
+                is_domain_char(c)
+            };
+            after_letter
+        })
 }
 
 /// The ASCII (punycode) form of a domain, lowercase, so `пример.рф` and
