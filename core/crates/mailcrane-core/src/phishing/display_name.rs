@@ -460,16 +460,41 @@ fn address_tokens(text: &str) -> Vec<(String, String)> {
 
 /// `label.label…`: domain characters only, at least two labels, none empty,
 /// and a last label of two or more characters that isn't all digits (so
-/// `1.5` and `j.r` aren't domains).
+/// `1.5` and `j.r` aren't domains). A non-spacing mark on a label's letter
+/// is part of the label (#2728 review): `yourbank.example` with a dot below
+/// its last letter, or a Thai tone mark, shows as that domain, so it is one,
+/// and `ascii_domain` composes it. A mark counts as no letter of its own.
 fn is_bare_domain(text: &str) -> bool {
     let labels: Vec<&str> = text.split('.').collect();
+    let letters = |l: &str| {
+        l.chars()
+            .filter(|c| !mailcrane_mime::is_non_spacing_mark(*c))
+            .count()
+    };
     labels.len() >= 2
-        && labels
-            .iter()
-            .all(|l| !l.is_empty() && l.chars().all(is_domain_char))
-        && labels
-            .last()
-            .is_some_and(|tld| tld.chars().count() >= 2 && !tld.chars().all(|c| c.is_ascii_digit()))
+        && labels.iter().all(|l| is_domain_label(l))
+        && labels.last().is_some_and(|tld| {
+            letters(tld) >= 2
+                && !tld
+                    .chars()
+                    .filter(|c| !mailcrane_mime::is_non_spacing_mark(*c))
+                    .all(|c| c.is_ascii_digit())
+        })
+}
+
+/// One label of [`is_bare_domain`]: domain characters, each maybe followed
+/// by non-spacing marks; a label can't start with a mark.
+fn is_domain_label(label: &str) -> bool {
+    let mut after_letter = false;
+    !label.is_empty()
+        && label.chars().all(|c| {
+            after_letter = if mailcrane_mime::is_non_spacing_mark(c) {
+                after_letter
+            } else {
+                is_domain_char(c)
+            };
+            after_letter
+        })
 }
 
 /// The ASCII (punycode) form of a domain, lowercase, so `пример.рф` and

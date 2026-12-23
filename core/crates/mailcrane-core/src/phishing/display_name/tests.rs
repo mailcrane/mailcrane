@@ -717,12 +717,6 @@ fn wrapped_ordinary_names_do_not_warn() {
         "\u{2014}",
         // A leading `@` is no bare domain, as before.
         "\u{201C}@yourbank.example\u{201D}",
-        // Self-review: a mark on the last letter is part of what shows, so
-        // the trim stops there: a Thai tone mark, a decomposed accent.
-        "\u{0E01}.\u{0E44}\u{0E01}\u{0E48}",
-        "\u{201C}\u{0E01}.\u{0E44}\u{0E01}\u{0E48}\u{201D}",
-        "example.cafe\u{301}",
-        "\u{201C}yourbank.example\u{301}\u{201D}",
     ] {
         assert_eq!(claimed(name, "x@attacker.example"), None, "{name:?}");
         assert_eq!(unbacked_claim(name, ""), None, "{name:?}");
@@ -731,6 +725,49 @@ fn wrapped_ordinary_names_do_not_warn() {
         for name in WRAPPED {
             assert_eq!(claimed(name, email), None, "{name:?} <{email}>");
         }
+    }
+}
+
+/// #2728 review: a non-spacing mark on a domain's letter is part of the
+/// domain it shows, so the trim stops there and the whole domain, mark
+/// included, is the claim: a decomposed accent, a dot below or a low line on
+/// the last letter, a Thai tone mark. Before, such a domain was no claim.
+#[test]
+fn a_domain_with_a_combining_mark_is_a_claim() {
+    for (name, want) in [
+        ("yourbank.example\u{323}", "yourbank.example\u{323}"),
+        ("yourbank.example\u{332}", "yourbank.example\u{332}"),
+        ("yourbank.example\u{301}", "yourbank.example\u{301}"),
+        ("example.cafe\u{301}", "example.cafe\u{301}"),
+        (
+            "\u{201C}yourbank.example\u{301}\u{201D}",
+            "yourbank.example\u{301}",
+        ),
+        (
+            "\u{0E01}.\u{0E44}\u{0E01}\u{0E48}",
+            "\u{0E01}.\u{0E44}\u{0E01}\u{0E48}",
+        ),
+        (
+            "\u{201C}\u{0E01}.\u{0E44}\u{0E01}\u{0E48}\u{201D}",
+            "\u{0E01}.\u{0E44}\u{0E01}\u{0E48}",
+        ),
+    ] {
+        assert_eq!(
+            claimed(name, "x@attacker.example").as_deref(),
+            Some(want),
+            "{name:?}"
+        );
+        assert_eq!(unbacked_claim(name, "").as_deref(), Some(want), "{name:?}");
+    }
+}
+
+/// #2728 review: the real domain written with a decomposed accent is the
+/// same domain, so it is no claim; a mark on no letter makes no label.
+#[test]
+fn a_combining_mark_names_no_other_domain() {
+    assert_eq!(claimed("cafe\u{301}.example", "x@caf\u{e9}.example"), None);
+    for name in ["yourbank.\u{301}example", "1.5\u{301}", "j.r\u{301}"] {
+        assert_eq!(claimed(name, "x@attacker.example"), None, "{name:?}");
     }
 }
 
