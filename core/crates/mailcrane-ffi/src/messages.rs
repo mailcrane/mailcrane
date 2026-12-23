@@ -1654,19 +1654,37 @@ pub(crate) fn inline_source<'a>(
 }
 
 /// The decrypted entity of the stored message `id`, for a part inside it
-/// ([`PROTECTED_PART_PREFIX`]); `None` if it isn't stored or isn't decrypted
-/// now (the key is gone, say).
+/// ([`PROTECTED_PART_PREFIX`]).
 pub(crate) fn decrypted_entity(
     store: &Store,
     id: MessageId,
     kw: Option<&Arc<dyn KeyWrap>>,
-) -> Result<Option<DecryptedEntity>, SyncFailure> {
+) -> Result<EntityRead, SyncFailure> {
     let Some(Stored { opened, .. }) = stored_or_opened(store, id, kw)? else {
-        return Ok(None);
+        return Ok(EntityRead::Absent);
     };
-    Ok(opened
-        .filter(|o| served_entity(o).is_some())
-        .map(DecryptedEntity))
+    Ok(match opened {
+        Some(o) if served_entity(&o).is_some() => EntityRead::Decrypted(DecryptedEntity(o)),
+        Some(o)
+            if o.status.encryption
+                == pgp::Encryption::CannotDecrypt(pgp::CannotDecrypt::AuthenticationRequired) =>
+        {
+            EntityRead::NeedsAuthentication
+        }
+        _ => EntityRead::Absent,
+    })
+}
+
+/// What [`decrypted_entity`] found.
+pub(crate) enum EntityRead {
+    /// Decrypted now.
+    Decrypted(DecryptedEntity),
+    /// Not decrypted now because the keys need the user's screen lock first
+    /// (#2222): unlocking and reading again decrypts it.
+    NeedsAuthentication,
+    /// Not stored, not decrypted (the keys are gone, or it's encrypted to
+    /// others, say), or not encrypted at all.
+    Absent,
 }
 
 /// The opened entity whose parts are listed and saved, if any. Text only content's (#667) are
@@ -4384,6 +4402,81 @@ Subject: Hi\r\nMIME-Version: 1.0\r\nContent-Type: text/plain; charset=utf-8\r\n\
         // Not decrypted now: not found, never the ciphertext.
         assert_eq!(
             save_attachment_with(&path, id, &part_id, &dest, None),
+            Err(AttachmentFailure::NotFound)
+        );
+    }
+
+    /// #2222: a protected part saved while the key needs the screen lock asks for it, every
+    /// time (nothing is kept as "not found"), and a part the entity can't hold stays not found.
+    #[test]
+    fn a_protected_part_saved_while_the_screen_lock_is_needed_asks_for_it() {
+        use crate::attachments::{save_attachment_with, AttachmentFailure};
+        let (_dir, path, folder) = setup();
+        let (counting, kw) = with_counted_alice_key(&path, 0);
+        let id = with_header_and_body(
+            &path,
+            &from_alice(folder, 1),
+            &fixture("pgp", "encrypted-html-cid.eml"),
+        );
+        let inner = parse_message(&fixture("pgp", "encrypted-html-cid.inner.eml")).expect("parse");
+        let image = inner
+            .attachments
+            .iter()
+            .find(|a| a.content_id.is_some())
+            .expect("image");
+        let part_id = format!("{PROTECTED_PART_PREFIX}{}", image.part_id);
+        let dest = tempfile::tempdir().expect("dest");
+        let dest = dest.path().to_string_lossy().into_owned();
+        for n in 1..=2 {
+            assert_eq!(
+                save_attachment_with(&path, id, &part_id, &dest, Some(&kw)),
+                Err(AttachmentFailure::AuthenticationRequired)
+            );
+            assert_eq!(
+                counting.unwraps(),
+                n,
+                "asked again: the user may unlock now"
+            );
+        }
+        assert_eq!(std::fs::read_dir(&dest).expect("dest").count(), 0);
+        // A message nobody here can decrypt: unlocking won't help.
+        let other = with_header_and_body(
+            &path,
+            &from_alice(folder, 2),
+            &fixture("pgp", "encrypted-other-key.eml"),
+        );
+        assert_eq!(
+            save_attachment_with(&path, other, &part_id, &dest, Some(&kw)),
+            Err(AttachmentFailure::NotFound)
+        );
+        // A message that isn't stored.
+        assert_eq!(
+            save_attachment_with(&path, id + 100, &part_id, &dest, Some(&kw)),
+            Err(AttachmentFailure::NotFound)
+        );
+    }
+
+    /// #2222: once unlocked, a part the decrypted entity doesn't hold is still not found.
+    #[test]
+    fn a_protected_part_the_entity_does_not_hold_is_not_found() {
+        use crate::attachments::{save_attachment_with, AttachmentFailure};
+        let (_dir, path, folder) = setup();
+        let kw = with_alice_key(&path, true);
+        let id = with_header_and_body(
+            &path,
+            &from_alice(folder, 1),
+            &fixture("pgp", "encrypted-html-cid.eml"),
+        );
+        let dest = tempfile::tempdir().expect("dest");
+        let dest = dest.path().to_string_lossy().into_owned();
+        assert_eq!(
+            save_attachment_with(
+                &path,
+                id,
+                &format!("{PROTECTED_PART_PREFIX}9.9"),
+                &dest,
+                Some(&kw)
+            ),
             Err(AttachmentFailure::NotFound)
         );
     }
