@@ -452,6 +452,49 @@ function Test-PortOpen([int] $Port = $script:port) {
     finally { $c.Close() }
 }
 
+# Whether dev-mail's port (or -Port) is 'open', 'closed' or 'unknown' (#2650). 'closed' only on a refused connect:
+# Test-PortOpen's timeout reads a live listener as closed when the machine is busy, so stop could return while the
+# server still held the port. A connect that hasn't finished in $TimeoutMs, or fails another way, is 'unknown'.
+# The SYN isn't retried (SIO_TCP_INITIAL_RTO, TCP_INITIAL_RTO_NO_SYN_RETRANSMISSIONS): Windows otherwise answers
+# a refused loopback connect only after about 2 s of retries. Where the option is refused, the retries stay.
+# Windows also refuses a connect to a live server whose accept backlog is full (#2650 self-review), so a refused
+# connect is 'closed' only when no socket a 127.0.0.1 connect reaches listens on the port (Test-PortListener); one
+# that does is 'open', and one WMI can't tell about is 'refused' (#2651 self-review), which Wait-PortClosed weighs
+# on its own.
+function Get-PortState([int] $Port = $script:port, [int] $TimeoutMs = 5000) {
+    $c = New-Object Net.Sockets.TcpClient
+    try {
+        try { $null = $c.Client.IOControl([int]-1744830447, [byte[]](0xFF, 0xFF, 0xFE, 0), $null) } catch { }
+        $ar = $c.BeginConnect('127.0.0.1', $Port, $null, $null)
+        if (-not $ar.AsyncWaitHandle.WaitOne($TimeoutMs)) { return 'unknown' }
+        $c.EndConnect($ar)
+        return 'open'
+    } catch {
+        $e = $_.Exception
+        while ($e -and -not ($e -is [Net.Sockets.SocketException])) { $e = $e.InnerException }
+        if (-not ($e -and $e.SocketErrorCode -eq [Net.Sockets.SocketError]::ConnectionRefused)) { return 'unknown' }
+    } finally { $c.Close() }
+    switch (Test-PortListener $Port ([Math]::Max(1, [int][Math]::Ceiling($TimeoutMs / 1000)))) {
+        'no' { return 'closed' }
+        'yes' { return 'open' }
+        default { return 'refused' }
+    }
+}
+
+# Whether a socket a 127.0.0.1 connect reaches listens on $Port: 'yes', 'no', or 'unknown' when WMI fails or hasn't
+# answered in $TimeoutSec (#2650 self-review; Test-Keeper meets the same). That is one on 127.0.0.1 or 0.0.0.0, or a
+# dual-mode one on [::] (WMI shows it as '::') or ::ffff:127.0.0.1 (#2651 self-review): WMI can't tell a dual-mode
+# [::] from an IPv6-only one, so both make stop wait. A listener on [::1] or another address never does. The query is
+# Get-NetTCPConnection's own class, with a timeout: that cmdlet has none, and no listener is no rows, not an error.
+function Test-PortListener([int] $Port, [int] $TimeoutSec = 5) {
+    try {
+        $ls = @(Get-CimInstance -Namespace root/StandardCimv2 -ClassName MSFT_NetTCPConnection -Filter "LocalPort = $Port AND State = 2" -OperationTimeoutSec $TimeoutSec -ErrorAction Stop |
+            Where-Object { $_.LocalAddress -in '127.0.0.1', '0.0.0.0', '::', '::ffff:127.0.0.1' })
+    } catch { $script:portWmiUnknown = $true; return 'unknown' }
+    if ($ls.Count -gt 0) { return 'yes' }
+    return 'no'
+}
+
 # Read and replaced with retries: the keeper, start, stop and status (which takes no lock) all touch it.
 # Read with every share mode, so a reader never blocks the replace; replaced with File.Replace, so a reader
 # never finds it missing in between.
@@ -707,14 +750,30 @@ function Invoke-HeavyStatus {
     finally { Pop-Location }
 }
 
+# True once two reads find the port closed with no 'open' or 'unknown' read between them (#2650): a refused
+# connect, never a timeout (Get-PortState). A refused connect WMI couldn't confirm ('refused') keeps that count as
+# it is (#2651 self-review), and three refusals in a row count as closed even with WMI never answering, so a slow
+# WMI can't fail a stop whose server is gone ($script:portClosedByRefusals says so). An 'open' or 'unknown' read
+# starts both counts again. A count one read short at the deadline gets one more read. Each connect waits at most
+# the time left (at least 250 ms), and so does the WMI query after a refused one (at least 1 s), so the wait ends
+# near $Seconds (#2650 self-review).
 function Wait-PortClosed([int] $Seconds) {
     if ($null -ne $stopWait) { $Seconds = [Math]::Min($Seconds, $stopWait) }
     $deadline = [DateTime]::UtcNow.AddSeconds($Seconds)
-    while ([DateTime]::UtcNow -lt $deadline) {
-        if (-not (Test-PortOpen)) { return $true }
+    $closedReads = 0
+    $refusedReads = 0
+    do {
+        $left = [int]($deadline - [DateTime]::UtcNow).TotalMilliseconds
+        $state = Get-PortState -TimeoutMs ([Math]::Min(5000, [Math]::Max(250, $left)))
+        if ($state -eq 'closed' -or $state -eq 'refused') {
+            if ($state -eq 'closed') { $closedReads++ }
+            $refusedReads++
+            if ($closedReads -ge 2) { return $true }
+            if ($refusedReads -ge 3) { $script:portClosedByRefusals = $true; return $true }
+        } else { $closedReads = 0; $refusedReads = 0 }
         Start-Sleep -Milliseconds $portPollMs
-    }
-    return (-not (Test-PortOpen))
+    } while ([DateTime]::UtcNow -lt $deadline -or $closedReads -eq 1 -or $refusedReads -eq 2)
+    return $false
 }
 
 # The link start made, from the record (also when its keeper was killed without stop): adb disconnect <serial>.
@@ -764,10 +823,12 @@ function Stop-DevMail {
     }
     if (-not $closed) {
         # Kept, so a retry can still reach the run while it lives.
-        Exit-Refused "the keeper is stopped, but port $port still listens; the record is kept. heavy.ps1 -Status says whose server it is; run stop again once it is down."
+        $why = if ($script:portWmiUnknown) { "it never refused two connects in a row with WMI saying nothing listens; WMI didn't always answer" } else { 'it never refused two connects in a row' }
+        Exit-Refused "the keeper is stopped, but port $port may still be held ($why); the record is kept. heavy.ps1 -Status says whose server it is; run stop again once it is down."
     }
     Disconnect-Recorded $st
     Clear-State
+    if ($script:portClosedByRefusals) { Write-Output "emu: WARNING: port $port refused three connects in a row, but WMI never confirmed nothing listens there; taken as closed." }
     Write-Output 'emu: dev-mail stopped.'
     exit 0
 }

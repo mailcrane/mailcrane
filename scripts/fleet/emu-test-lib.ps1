@@ -142,9 +142,13 @@ if ($env:FAKE_HEAVY_ORPHAN -eq '1') {
     exit 0
 }
 $l = New-Object Net.Sockets.TcpListener([Net.IPAddress]::Loopback, [int]$env:EMU_PORT)
-$l.Start()
+# A short accept queue (#2650): the server never accepts, so once start's connect fills it, Windows refuses every
+# further connect while the server still listens, as it does for a busy server.
+if ($env:FAKE_HEAVY_BACKLOG) { $l.Start([int]$env:FAKE_HEAVY_BACKLOG) } else { $l.Start() }
 'heavy: built; running the server'
 while ((Get-Process -Id $parent -ErrorAction SilentlyContinue) -and (Get-Process -Id $caller -ErrorAction SilentlyContinue)) { Start-Sleep -Milliseconds 200 }
+# A server slow to let its port go (#2650).
+if ($env:FAKE_HEAVY_LATE_CLOSE_MS) { Start-Sleep -Milliseconds ([int]$env:FAKE_HEAVY_LATE_CLOSE_MS) }
 $l.Stop()
 '@
 
@@ -168,11 +172,64 @@ $apk = Join-Path $dir 'my app.apk'
 Set-Content -LiteralPath $apk -Value 'apk'
 $heavyLog = Join-Path $dir 'heavy-log.txt'
 [IO.File]::WriteAllText($heavyLog, '')
-# A port the OS says is free now, not one picked from the pid that something may already hold.
-$probe = New-Object Net.Sockets.TcpListener([Net.IPAddress]::Loopback, 0)
-$probe.Start()
-$testPort = $probe.LocalEndpoint.Port
-$probe.Stop()
+# A port free now, below the ephemeral range (#2650): a port the OS hands out for port 0 is one it can hand to
+# another listener or outgoing connection as soon as this probe lets it go, so another test on the runner could
+# take it between two dev-mail starts. Ports outside that range are only taken by asking for them by number.
+# The range is read without English labels (#2651 self-review): from Get-NetTCPSetting, else from the first two
+# numbers netsh prints (start, then count, in every language); only when neither answers is the default assumed.
+$dynStart = 0
+$dynCount = 0
+try {
+    $tcp = Get-NetTCPSetting -SettingName Internet -ErrorAction Stop
+    if ($tcp.DynamicPortRangeStartPort -gt 0 -and $tcp.DynamicPortRangeNumberOfPorts -gt 0) {
+        $dynStart = [int]$tcp.DynamicPortRangeStartPort
+        $dynCount = [int]$tcp.DynamicPortRangeNumberOfPorts
+    }
+} catch { }
+if ($dynStart -eq 0) {
+    try {
+        $nums = @([regex]::Matches(((& netsh int ipv4 show dynamicport tcp) -join ' '), '\d+') | ForEach-Object { [int]$_.Value })
+        if ($nums.Count -ge 2 -and $nums[0] -gt 0 -and $nums[1] -gt 0) { $dynStart = $nums[0]; $dynCount = $nums[1] }
+    } catch { }
+}
+if ($dynStart -eq 0) {
+    Write-Warning 'emu tests: could not read the TCP ephemeral port range; assuming the default 49152-65535.'
+    $dynStart = 49152
+    $dynCount = 16384
+}
+# The draw stays out of the range wherever it was moved (#2651 review): up to 20,000 ports below its start, none
+# under 10000; if fewer than 2,000 fit there, up to 20,000 above its end.
+$dynEnd = $dynStart + $dynCount
+$drawHi = [Math]::Min(40000, $dynStart)
+$drawLo = [Math]::Max(10000, $drawHi - 20000)
+if ($drawHi - $drawLo -lt 2000) {
+    $drawLo = $dynEnd
+    $drawHi = [Math]::Min(65536, $dynEnd + 20000)
+}
+if ($drawHi - $drawLo -lt 2000) { throw "no room for a test port outside the ephemeral range $dynStart-$($dynEnd - 1)" }
+$testPort = 0
+# Seeded per process (#2651 self-review): Windows PowerShell 5.1 seeds from the clock, which ticks every ~15 ms, so
+# test files started together would draw the same ports.
+$rng = New-Object Random ([guid]::NewGuid().GetHashCode())
+for ($i = 0; $i -lt 50 -and $testPort -eq 0; $i++) {
+    $try = $rng.Next($drawLo, $drawHi)
+    # On every IPv4 and IPv6 address, exclusively (#2650 self-review): a loopback-only probe would bind beside a
+    # service that listens on 0.0.0.0 or [::] with that port.
+    $free = $true
+    # IPv6 only where the machine has it: on a runner without it, the IPv4 probe is the whole check.
+    $addrs = @([Net.IPAddress]::Any)
+    if ([Net.Sockets.Socket]::OSSupportsIPv6) { $addrs += [Net.IPAddress]::IPv6Any }
+    foreach ($a in $addrs) {
+        $probe = $null
+        try {
+            $probe = New-Object Net.Sockets.TcpListener($a, $try)
+            $probe.ExclusiveAddressUse = $true
+            $probe.Start()
+        } catch { $free = $false } finally { if ($probe) { $probe.Stop() } }
+    }
+    if ($free) { $testPort = $try }
+}
+if ($testPort -eq 0) { throw "no free test port between $drawLo and $($drawHi - 1) after 50 tries" }
 function Test-TestPort {
     $c = New-Object Net.Sockets.TcpClient
     try { $c.Connect('127.0.0.1', $testPort); return $true } catch { return $false } finally { $c.Close() }
@@ -195,7 +252,7 @@ function Set-TestEnv {
     $env:FAKE_DIR = $dir
     $env:FAKE_HEAVY_LOG = $heavyLog
     $env:FAKE_PKG = 'app.mailcrane.debug'
-    foreach ($n in 'FAKE_KERNEL', 'FAKE_BOOT', 'FAKE_STATE', 'FAKE_INSTALL', 'FAKE_INSTALL_EXIT', 'FAKE_AAPT2_EXIT', 'FAKE_HEAVY_FAIL', 'FAKE_HEAVY_ORPHAN', 'FAKE_HEAVY_ENV', 'FAKE_SWAP', 'FAKE_CONNECT', 'EMU_KEEPER_DELAY_MS', 'EMU_DEV_MAIL_TOKEN', 'EMU_XTASK_RUN', 'EMU_STOP_WAIT_SECONDS') {
+    foreach ($n in 'FAKE_KERNEL', 'FAKE_BOOT', 'FAKE_STATE', 'FAKE_INSTALL', 'FAKE_INSTALL_EXIT', 'FAKE_AAPT2_EXIT', 'FAKE_HEAVY_FAIL', 'FAKE_HEAVY_ORPHAN', 'FAKE_HEAVY_ENV', 'FAKE_HEAVY_LATE_CLOSE_MS', 'FAKE_HEAVY_BACKLOG', 'FAKE_SWAP', 'FAKE_CONNECT', 'EMU_KEEPER_DELAY_MS', 'EMU_DEV_MAIL_TOKEN', 'EMU_XTASK_RUN', 'EMU_STOP_WAIT_SECONDS') {
         Remove-Item "Env:\$n" -ErrorAction SilentlyContinue
     }
 }

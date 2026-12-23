@@ -229,7 +229,7 @@ $env:EMU_STOP_WAIT_SECONDS = '3'
 $r = Run @('dev-mail', 'start')
 $orphanFile = Join-Path $dir 'orphan.pid'
 $r = Run @('dev-mail', 'stop')
-CheckRun $r ($r.Code -eq 1 -and $r.Out -match 'still listens' -and (Read-StateFile).heavyPid) 'a stop that leaves the port open exits 1 and keeps the record'
+CheckRun $r ($r.Code -eq 1 -and $r.Out -match 'may still be held' -and (Read-StateFile).heavyPid) 'a stop that leaves the port open exits 1 and keeps the record'
 Remove-Item Env:\FAKE_HEAVY_ORPHAN, Env:\EMU_STOP_WAIT_SECONDS
 $r = Run @('dev-mail', 'stop')
 CheckRun $r ($r.Code -eq 1 -and $r.Out -match 'still listens' -and $r.Out -match 'not a process this script started' -and -not (Read-StateFile)) 'a retry with nothing of ours left: exit 1 (port still open), record cleared'
@@ -363,6 +363,27 @@ $st = Read-StateFile
 CheckRun $r ($r.Code -eq 0 -and $st.connectedByUs -ne $true) 'an already-connected start records no connectedByUs'
 $r = Run @('dev-mail', 'stop')
 CheckRun $r ($r.Code -eq 0 -and $r.Log -notmatch 'adb disconnect') 'and stop then leaves the link alone'
+Set-TestEnv
+# #2650: a server that lets its port go 1 s after its keeper: stop returns only once the port refuses connects,
+# and the next start finds it free.
+$env:FAKE_HEAVY_LATE_CLOSE_MS = '1000'
+$r = Run @('dev-mail', 'start')
+$r = Run @('dev-mail', 'stop')
+$freeAfterStop = -not (Test-TestPort)
+CheckRun $r ($r.Code -eq 0 -and $freeAfterStop -and -not (Read-StateFile)) "a stop waits for a server slow to close its port (port free after stop: $freeAfterStop)"
+Set-TestEnv
+$r = Run @('dev-mail', 'start')
+CheckRun $r ($r.Code -eq 0 -and (Test-TestPort)) 'and the start after it starts'
+$r = Run @('dev-mail', 'stop')
+Set-TestEnv
+# #2650: a server still listening whose full queue refuses connects isn't closed: stop waits until it lets the port
+# go. Main's stop read the refusal's timeout as closed and returned while the server still listened.
+$env:FAKE_HEAVY_LATE_CLOSE_MS = '3000'
+$env:FAKE_HEAVY_BACKLOG = '1'
+$r = Run @('dev-mail', 'start')
+$r = Run @('dev-mail', 'stop')
+$listening = @(Get-NetTCPConnection -State Listen -LocalPort $testPort -ErrorAction SilentlyContinue).Count
+CheckRun $r ($r.Code -eq 0 -and $listening -eq 0) "a stop waits for a server whose full queue refuses connects (listeners on the port after stop: $listening)"
 Set-TestEnv
 # #2083: stop only tidies the link up: without adb it warns, carries on and still clears the record.
 $r = Run @('dev-mail', 'start')
