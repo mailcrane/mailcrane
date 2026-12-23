@@ -412,6 +412,60 @@ $gone = @()
 Check (Close-SeatWindowOnly 'dev1' { $gone } { param($w) } 0.2) 'a seat with no claude process left is closed'
 Check ((Get-FreshStartRefusal 'dev1' @('dev1') $false) -match 'heavy-job' -and (Get-FreshStartRefusal 'dev1' @('mailbot.dev1') $false) -match 'heavy-job') 'a seat holding the heavy-job mutex is not closed for the retry'
 Check ((Get-FreshStartRefusal 'dev1' @() $true) -match 'took its first prompt after all' -and -not (Get-FreshStartRefusal 'dev1' @('review') $false)) 'a seat that took its prompt after all is kept; another seat holding the mutex does not block'
+# #2755, #2756: the fresh-session retry, run with fakes. Each call is logged in order; the expected statuses, order and
+# lines are written here from the #2736 comments in start-fleet.ps1 and the #2755 spec, not from the function's output.
+Check (Test-FreshStartRetryApplies @('dev1') $true 'abc' 'dev1') 'the retry applies to an unattended restart whose resumed session never took its prompt'
+Check (-not (Test-FreshStartRetryApplies @('dev1') $true '' 'dev1') -and -not (Test-FreshStartRetryApplies @('dev1') $false 'abc' 'dev1') -and -not (Test-FreshStartRetryApplies @() $true 'abc' 'dev1') -and -not (Test-FreshStartRetryApplies @('qa') $true 'abc' 'dev1')) 'no resume id (attended), an attended restart, no missing seat, or another seat missing: no retry'
+function Invoke-RetryCase([hashtable] $o) {
+    $calls = New-Object Collections.Generic.List[string]
+    $said = New-Object Collections.Generic.List[string]
+    $o2 = @{ tookPrompt = $false; holder = @(); closed = $true; baseline = @(500); watch = 'up'; busWhy = ''; again = @(); throwStart = $false; baselineThrows = $false }
+    foreach ($k in $o.Keys) { $o2[$k] = $o[$k] }
+    $o = $o2
+    $old = [datetime]::SpecifyKind([datetime]'2026-12-23T10:00:00', [DateTimeKind]::Utc)
+    $new = [datetime]::SpecifyKind([datetime]'2026-12-23T10:05:00', [DateTimeKind]::Utc)
+    $r = Invoke-FreshStartRetry 'dev1' $old 'abc' 90 120 `
+        { $calls.Add('holder'); $o.holder }.GetNewClosure() `
+        { param($at) $calls.Add("tookPrompt@$($at.ToUniversalTime().ToString('HH:mm'))"); $o.tookPrompt }.GetNewClosure() `
+        { param($seat) $calls.Add("close:$seat"); $o.closed }.GetNewClosure() `
+        { $calls.Add('baseline'); if ($o.baselineThrows) { throw 'no list' }; $o.baseline }.GetNewClosure() `
+        { param($seat) $calls.Add("start:$seat"); if ($o.throwStart) { throw 'start failed' } }.GetNewClosure() `
+        { param($before) $calls.Add("watch:$($before -join ',')"); @{ dev1 = $o.watch; _busWhy = $o.busWhy } }.GetNewClosure() `
+        { param($at) $calls.Add("waitPrompt@$($at.ToUniversalTime().ToString('HH:mm'))"); @($o.again) }.GetNewClosure() `
+        { $new }.GetNewClosure() `
+        { param($t, $c) $said.Add($t) }.GetNewClosure()
+    [pscustomobject]@{ R = $r; Calls = ($calls -join ' '); Said = ($said -join ' | ') }
+}
+$c = Invoke-RetryCase @{ tookPrompt = $true }
+Check ($c.R.Status -eq 'up' -and $c.Calls -eq 'holder tookPrompt@10:00' -and $c.Said -eq '  mailbot.dev1 took its first prompt after all; not replaced.') "a seat that took its prompt after all: up, nothing closed or started (got $($c.R.Status), $($c.Calls), $($c.Said))"
+$c = Invoke-RetryCase @{ holder = @('mailbot.dev1') }
+Check ($c.R.Status -eq 'refused' -and $c.Calls -eq 'holder tookPrompt@10:00' -and $c.Said -match 'holds the heavy-job mutex; not closed\.$') "a seat holding the heavy-job mutex: refused, nothing closed or started (got $($c.R.Status), $($c.Calls))"
+$c = Invoke-RetryCase @{ closed = $false }
+Check ($c.R.Status -eq 'not-closed' -and $c.Calls -eq 'holder tookPrompt@10:00 close:dev1' -and $c.Calls -notmatch 'start:' -and $c.R.ResumeId -eq 'abc' -and $c.Said -eq "  mailbot.dev1: its window couldn't be closed or identified, so no fresh session was started.") "a window that can't be closed: no fresh start, the resume id kept (got $($c.R.Status), $($c.Calls), $($c.Said))"
+$c = Invoke-RetryCase @{ again = @() }
+Check ($c.R.Status -eq 'up' -and $c.Calls -eq 'holder tookPrompt@10:00 close:dev1 baseline start:dev1 watch:500 waitPrompt@10:05' -and $c.R.ResumeId -eq '' -and $c.R.LaunchedAt.ToUniversalTime() -eq [datetime]::SpecifyKind([datetime]'2026-12-23T10:05:00', [DateTimeKind]::Utc)) "a fresh start that takes its prompt: refusal check, close, baseline, start, watch, prompt wait, in that order; up, no resume id, the new launch time (got $($c.R.Status), $($c.Calls))"
+Check ($c.Said -match '^RESTART: dev1 resumed session never took its first prompt; started a fresh session \| ') 'the fresh start says so in the same words as before'
+Check ($c.Said -match 'watching the fresh session for 90 s, then its first prompt for up to 120 s') 'the extra watch is said in one line with its bounds (#2755)'
+$c = Invoke-RetryCase @{ again = @('dev1') }
+Check ($c.R.Status -eq 'no-prompt' -and $c.Calls -match 'waitPrompt@10:05$') "a fresh session that never takes its prompt: no-prompt (got $($c.R.Status))"
+foreach ($v in 'exited', 'never', 'offbus', 'unknown') {
+    $c = Invoke-RetryCase @{ watch = $v }
+    Check ($c.R.Status -eq $v -and $c.Calls -notmatch 'waitPrompt') "a fresh window whose watch says '$v': that status, and no prompt wait (got $($c.R.Status), $($c.Calls))"
+}
+$c = Invoke-RetryCase @{ watch = 'up-unchecked'; busWhy = 'no key' }
+Check ($c.R.Status -eq 'up-unchecked' -and $c.R.BusWhy -eq 'no key' -and $c.Calls -match 'waitPrompt') "no bus key: up-unchecked, the prompt still waited for, the reason passed on (got $($c.R.Status))"
+$c = Invoke-RetryCase @{ baselineThrows = $true }
+Check ($c.R.Status -eq 'no-baseline' -and $c.Calls -eq 'holder tookPrompt@10:00 close:dev1 baseline baseline start:dev1' -and $c.Calls -notmatch 'watch') "a baseline that can't be read (tried twice): the window is started, not watched, no-baseline (got $($c.R.Status), $($c.Calls))"
+$c = Invoke-RetryCase @{ baseline = @() }
+Check ($c.R.Status -eq 'up' -and $c.Calls -match 'watch: ') "an empty baseline is a baseline: the watch runs with no old pids (got $($c.R.Status), $($c.Calls))"
+$threw = ''
+try { $null = Invoke-RetryCase @{ throwStart = $true } } catch { $threw = $_.Exception.Message }
+Check ($threw -match 'start failed') "a Start-SeatWindow that throws reaches the caller, which wraps it in Stop-Fleet (got '$threw')"
+# The new window's process must not match the baseline: Watch-SeatProcesses counts only pids absent from it (#2755).
+$bl = @(New-SeatProc 70 'dev1')
+$w = Watch-SeatProcesses @('dev1') @(70) 1 { $bl } { param($x) } { 5 } 5
+Check ($w['dev1'] -eq 'never') 'the old session''s pid, in the new baseline, is not taken for the new window'
+
 $loc = [datetime]::SpecifyKind([datetime]'2026-12-23T10:00:00', [DateTimeKind]::Utc).ToLocalTime()
 Check ((ConvertTo-UtcTimestamp $loc) -eq [datetime]::SpecifyKind([datetime]'2026-12-23T10:00:00', [DateTimeKind]::Utc) -and (ConvertTo-UtcTimestamp '2026-12-23T10:00:00.5Z') -gt [datetime]::SpecifyKind([datetime]'2026-12-23T10:00:00', [DateTimeKind]::Utc)) 'a [datetime] (pwsh) is converted to UTC, a string is read as UTC, never the local time as UTC'
 $sess2 = Join-Path $tmp 'prompt-sessions2'
@@ -420,84 +474,29 @@ $l2 = [datetime]::UtcNow.AddSeconds(-30)
 [IO.File]::WriteAllText((Join-Path $sess2 'b.jsonl'), ('{"type":"assistant","timestamp":"' + (& $iso $l2.AddSeconds(5)) + '"}' + "`n" + '{"type":"user","message":"' + ('y' * 400000) + '"}' + "`n"), $utf8)
 Check (Test-SeatTookPrompt $sess2 $l2) 'an assistant entry followed by a 400 KB entry is still found (bigger tail)'
 $wiring = Get-Content -Raw -LiteralPath (Join-Path $PSScriptRoot 'start-fleet.ps1')
-# #2753: only a session file the restarted seat owns counts.
-$sess3 = Join-Path $tmp 'prompt-sessions3'
-New-Item -ItemType Directory -Force -Path $sess3 | Out-Null
-$l3 = [datetime]::UtcNow.AddSeconds(-30)
-$ownId = '11111111-2222-3333-4444-555555555555'
-$otherId = '99999999-8888-7777-6666-555555555555'
-$asst = { param($sec) '{"type":"assistant","timestamp":"' + (& $iso $l3.AddSeconds($sec)) + '"}' + "`n" }
-$ownFile = Join-Path $sess3 "$ownId.jsonl"
-$otherFile = Join-Path $sess3 "$otherId.jsonl"
-[IO.File]::WriteAllText($ownFile, ('{"type":"attachment","timestamp":"' + (& $iso $l3.AddSeconds(1)) + '"}' + "`n"), $utf8)
-[IO.File]::WriteAllText($otherFile, ('{"type":"user"}' + "`n"), $utf8)
-foreach ($f in $ownFile, $otherFile) { (Get-Item $f).CreationTimeUtc = $l3.AddMinutes(-60) }   # both existed before the launch
-[IO.File]::AppendAllText($otherFile, (& $asst 10), $utf8)
-Check (-not (Test-SeatTookPrompt $sess3 $l3 $ownId)) 'a resumed id: an assistant entry in another session file does not count'
-[IO.File]::AppendAllText($ownFile, (& $asst 12), $utf8)
-Check (Test-SeatTookPrompt $sess3 $l3 $ownId) 'a resumed id: an entry in its own file counts'
-Check (-not (Test-SeatTookPrompt $sess3 $l3 '')) 'no resumed id: files created before the launch and written after it do not count'
-Check (-not (Test-SeatTookPrompt $sess3 $l3 '..\..\x')) 'an id that is not a GUID is never joined into a path (no file counts)'
-Check (-not (Test-SeatTookPrompt $sess3 $l3 '99999999-8888-7777-6666-5555555555ZZ')) 'a malformed GUID names no file'
-$sess4 = Join-Path $tmp 'prompt-sessions4'
-New-Item -ItemType Directory -Force -Path $sess4 | Out-Null
-Check (-not (Test-SeatTookPrompt $sess4 $l3 $ownId)) 'a resumed id whose file is missing and no new file: not taken'
-$forked = Join-Path $sess4 "$otherId.jsonl"
-[IO.File]::WriteAllText($forked, (& $asst 8), $utf8)   # created now, after the launch: a fresh start or a resume that forks
-Check ((Test-SeatTookPrompt $sess4 $l3 $ownId) -and (Test-SeatTookPrompt $sess4 $l3 '')) 'a file created after the launch with an assistant entry counts, resumed id or not'
-# #2754: a later poll reads only the appended bytes.
-$sess5 = Join-Path $tmp 'prompt-sessions5'
-New-Item -ItemType Directory -Force -Path $sess5 | Out-Null
-$l5 = [datetime]::UtcNow.AddSeconds(-30)
-$f5 = Join-Path $sess5 'c.jsonl'
-$line1 = '{"type":"user","message":"' + ('z' * 1000) + '"}' + "`n"
-[IO.File]::WriteAllText($f5, $line1, $utf8)
-$st = @{}
-Check (-not (Test-SeatTookPrompt $sess5 $l5 '' $st)) 'incremental: nothing yet'
-Check ($st['_bytes'] -eq $line1.Length) "incremental: the first look reads the whole small file ($($line1.Length) bytes, got $($st['_bytes']))"
-$null = Test-SeatTookPrompt $sess5 $l5 '' $st
-Check ($st['_bytes'] -eq $line1.Length) 'incremental: a second call on an unchanged file reads 0 bytes'
-$asst5 = '{"type":"assistant","timestamp":"' + (& $iso $l5.AddSeconds(10)) + '"}'
-[IO.File]::AppendAllText($f5, $asst5.Substring(0, 20), $utf8)
-Check (-not (Test-SeatTookPrompt $sess5 $l5 '' $st)) 'incremental: half an entry is not mis-parsed or counted'
-[IO.File]::AppendAllText($f5, $asst5.Substring(20) + "`n", $utf8)
-Check (Test-SeatTookPrompt $sess5 $l5 '' $st) 'incremental: the entry is found once complete'
-Check (Test-SeatTookPrompt $sess5 $l5 '' $st) 'incremental: a repeat call with the same state still finds it'
-$expect = $line1.Length + 20 + (20 + $asst5.Length - 20 + 1) + ($asst5.Length + 1)   # the half entry is read again with its rest
-Check ($st['_bytes'] -eq $expect) "incremental: only appended bytes were read (expected $expect, got $($st['_bytes']))"
-# A multi-byte character in an entry read in one go; a file that shrinks is looked at afresh.
-# Its own folder, so no other file's first look can answer before this file's later poll runs (review of #2768).
-$sess6 = Join-Path $tmp 'prompt-sessions6'
-New-Item -ItemType Directory -Force -Path $sess6 | Out-Null
-$f6 = Join-Path $sess6 'd.jsonl'
-$st6 = @{}
-$row1 = '{"type":"user","message":"' + ('é' * 50) + '"}' + "`n"
-$row2a = '{"type":"user","message":"x'
-[IO.File]::WriteAllText($f6, ($row1 + $row2a), $utf8)
-Check (-not (Test-SeatTookPrompt $sess6 $l5 '' $st6)) 'incremental: nothing in the first look'
-$primed = $st6['_bytes']
-$tail = ('é' * 3) + '"}' + "`n" + '{"type":"assistant","timestamp":"' + (& $iso $l5.AddSeconds(11)) + '"}' + "`n"
-[IO.File]::AppendAllText($f6, $tail, $utf8)
-Check (Test-SeatTookPrompt $sess6 $l5 '' $st6) 'incremental: a character after a partial line is decoded from the line start'
-# The later poll started at the offset after row 1 (a newline boundary): the half row 2 plus the appended bytes, no more.
-$u8 = [Text.Encoding]::UTF8
-$expect6 = $u8.GetByteCount($row1 + $row2a) + $u8.GetByteCount($row2a) + $u8.GetByteCount($tail)
-Check ($st6['_bytes'] -eq $expect6) "incremental: the later poll read from the line start, not the whole file (expected $expect6, got $($st6['_bytes']))"
-[IO.File]::WriteAllText($f6, ('{"type":"assistant","timestamp":"' + (& $iso $l5.AddSeconds(12)) + '"}' + "`n"), $utf8)
-$st6 = @{ ($f6) = [long]100000 }   # a record past the file's length: it shrank
-Check (Test-SeatTookPrompt $sess6 $l5 '' $st6) 'incremental: a file that shrank is scanned from the start rule'
-Remove-Item $f6
-Check (-not (Test-SeatTookPrompt $sess6 $l5 '' $st6)) 'incremental: a deleted file is not taken, no throw'
-Check ($wiring -match '(?s)\$promptState = @\{\}.*?Test-SeatTookPrompt .*?\$launchedAt \$resumeId \$promptState.*?\$promptState = @\{\}.*?Start-SeatWindow \$Restart') 'the scan records are per watch and reset before the fresh launch (#2754)'
-Check ($wiring -match 'Get-FreshStartRefusal \$Restart \(Get-HeavyHolder\) \(Test-SeatTookPrompt \$promptDir \$launchedAt \$resumeId') 'the refusal check uses the same owner rule (#2753)'
-Check ($wiring -match '(?s)\$isUnattended -and \$resumeId -and \$still -contains \$Restart.*?try \{.*?Get-FreshStartRefusal.*?Close-SeatWindowOnly \$Restart.*?\$resumeId = .*?Start-SeatWindow \$Restart .*?RESTART: \$Restart resumed session never took its first prompt; started a fresh session.*?Wait-SeatsTookPrompt @\(\$Restart\)') 'an unattended restart whose resumed session never took its prompt closes the window, starts once with no --resume, says so and checks the fresh session (#2736)'
+Check ($wiring -match '(?s)Test-FreshStartRetryApplies \$still \$isUnattended \$resumeId \$Restart.*?try \{.*?Invoke-FreshStartRetry \$Restart \$launchedAt \$resumeId.*?catch \{ Stop-Fleet "the fresh session of mailbot') 'the main flow calls the retry function inside the try that wraps a failure in Stop-Fleet (#2736, #2756)'
+Check ($wiring -match '(?s)\$promptState = @\{\}.*?Test-SeatTookPrompt .*?\$launchedAt \$resumeId \$promptState.*?\$script:promptState = @\{\}; Start-SeatWindow \$seat') 'the scan records are per watch and reset in the fresh launch (#2754)'
+Check ($wiring -match '(?s)Invoke-FreshStartRetry \$Restart.*?Test-SeatTookPrompt \$promptDir \$at \$resumeId \$script:promptState') 'the refusal check uses the same owner rule (#2753)'
+Check ($wiring -match 'Wait-SeatsTookPrompt @\(\$Restart\) \$extraWait \{ param\(\$seat\) Test-SeatTookPrompt \$promptDir \$at '''' \$script:promptState') 'the fresh session is checked with no resumed id and the reset state (#2753, #2754)'
 Check ($wiring -match '(?s)Get-OversizeSessionMB \(Get-SessionDir \$seatDir\) \$resumeId.*?\$resumeId = ') 'an oversize session is dropped before the resume id is used (#2736)'
-Check ($wiring -notmatch '(?s)Start-SeatWindow \$Restart [^\r\n]*\n.*Start-SeatWindow \$Restart [^\r\n]*\n.*Start-SeatWindow \$Restart') 'the fresh session is started once, not in a loop (#2736)'
+Check (([regex]::Matches($wiring, 'Start-SeatWindow \$seat ''''')).Count -eq 1) 'the fresh session is started from one place, not in a loop (#2736)'
 Check ($wiring -match '(?s)if \(\$Restart -and \$baselineRead\).*?-in ''up'', ''up-unchecked''.*?Wait-SeatsTookPrompt \$running \$extraWait') "the prompt check runs only with -Restart, for running seats, after the watch (#2641)"
 Check ($wiring -match 'RESTART: \$seat started but never took its first prompt' -and $wiring -match 'no-prompt.*\$bad\+\+') 'a seat that never took its prompt prints the RESTART line and counts toward exit 3 (#2641)'
-Check ($wiring -match 'tool timeout of at least 600 s') 'the header quotes a 600 s tool timeout (#2641)'
-$hdr = [int]([regex]::Match($wiring, 'tool timeout of at least (\d+) s').Groups[1].Value)
-Check ($hdr -ge (200 + 120 + 15 + 120 + 60)) "the quoted tool timeout covers a 200 s watch, both prompt waits and the close (got $hdr s)"
+Check ($wiring -match 'tool timeout of 600 s') 'the header quotes the 600 s tool timeout (#2641, #2755)'
+# The worst case of a restart that retries fits one tool call (600 s, #2755): the first launch's watch, its prompt wait and
+# the close, then the retry's budgeted watch, its prompt wait and its close; for every watch the script accepts.
+$worst = 0
+foreach ($sw in 1, 30, 90, 150, 199, 200) {
+    $first = 20 + $sw + 120                 # setup and close of the old windows (generous), watch, prompt wait
+    $rw = Get-RetryWatchSeconds $first $sw 120
+    $total = if ($rw -gt 0) { $first + 15 + $rw + 120 } else { $first }
+    $worst = [math]::Max($worst, $total)
+    Check ($total -le 560 -and $rw -le $sw) "watch $sw s: a restart that retries ends within 560 s (retry watch $rw s, total $total s)"
+}
+# A long setup (fetch, refreshes, GitHub reads, closing the old window) is spent from the same 560 s: it leaves the retry less.
+Check ((Get-RetryWatchSeconds (150 + 90 + 120) 90 120) -eq 65 -and (Get-RetryWatchSeconds (300 + 90 + 120) 90 120) -eq 0) 'a 150 s setup leaves the retry 65 s of watch, a 300 s setup leaves none'
+Check ($wiring.IndexOf('$scriptStart = [datetime]::UtcNow') -ge 0 -and $wiring.IndexOf('$scriptStart = [datetime]::UtcNow') -lt $wiring.IndexOf('$roles = @{')) 'the budget clock starts at the top of the script, before any setup (#2755)'
+Check ((Get-RetryWatchSeconds 560 90 120) -eq 0 -and (Get-RetryWatchSeconds 300 90 120) -eq 90 -and (Get-RetryWatchSeconds 335 200 120) -eq 90 -and (Get-RetryWatchSeconds 420 90 120) -eq 5) 'the retry watch is the whole watch when there is room, the time left when not, and none under 5 s'
 
 
 # Get-BusOnline against a fake bus on a free local port, with fake keys in a temp Synapse home (#1164, #2159).

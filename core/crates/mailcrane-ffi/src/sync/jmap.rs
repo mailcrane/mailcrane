@@ -251,13 +251,8 @@ fn jmap_auth_with(
     // The secret and how it signs in, from the same side of an Update
     // password (#1194 self-review).
     let (password, token) = mailcrane_core::account::jmap::read_secret_and_kind(|| {
-        // Secure storage locked for now (#1601): temporary, as for no
-        // network, never a refused login.
         let password = secret(&SecretKey::account_password(account.0))
-            .map_err(|e| match e {
-                mailcrane_core::secrets::SecretError::Unavailable => events::SyncErrorKind::Network,
-                _ => events::SyncErrorKind::Auth,
-            })?
+            .map_err(secret_error_kind)?
             .ok_or(events::SyncErrorKind::Auth)?;
         let token = store
             .jmap_signs_in_with_token(account)
@@ -271,6 +266,22 @@ fn jmap_auth_with(
         password,
         token,
     ))
+}
+
+/// What a failed read of the account's password reports. Secure storage
+/// locked for now is temporary, as for no network, never a refused login
+/// (#1601). A value that can no longer be decrypted (after a restore) asks
+/// for the password again, which fixes it. Any other keystore failure is a
+/// storage problem, as for IMAP (`CredentialError::Storage`) and OAuth
+/// (#2223); its `reason` is dropped. No wildcard, so a new variant needs a
+/// decision here.
+fn secret_error_kind(error: mailcrane_core::secrets::SecretError) -> events::SyncErrorKind {
+    use mailcrane_core::secrets::SecretError;
+    match error {
+        SecretError::Unavailable => events::SyncErrorKind::Network,
+        SecretError::Invalidated => events::SyncErrorKind::Auth,
+        SecretError::Other { .. } => events::SyncErrorKind::Storage,
+    }
 }
 
 /// The sign-in scopes a JMAP account's one password serves: syncing and
@@ -387,5 +398,65 @@ mod auth_tests {
         for scope in JMAP_PASSWORD_SCOPES {
             assert!(!store.needs_sign_in_for(account, scope).expect("read"));
         }
+    }
+
+    /// #2223: any other keystore failure (an exception the platform side
+    /// doesn't map) is a storage problem, as for IMAP and OAuth, never a
+    /// refused login. Nothing of its reason shows, nothing is recorded as a
+    /// sign-out, and the next read that works signs in.
+    #[test]
+    fn an_unexpected_keystore_failure_is_a_storage_problem_not_a_refused_login() {
+        use mailcrane_core::secrets::SecretError;
+        let store = Store::open_in_memory().expect("store");
+        let account = store
+            .insert_jmap_account(
+                &NewAccount {
+                    display_name: "Ana".into(),
+                    email: "ana@example.org".into(),
+                    imap_host: String::new(),
+                    imap_port: 0,
+                    imap_security: Security::Tls,
+                    smtp_host: String::new(),
+                    smtp_port: 0,
+                    smtp_security: Security::Tls,
+                    username: "ana@example.org".into(),
+                },
+                "https://jmap.example.org/session",
+            )
+            .expect("account");
+        for reason in ["boom", "", "password=fake-secret"] {
+            let kind = jmap_auth_with(&store, account, |_| {
+                Err(SecretError::Other {
+                    reason: reason.into(),
+                })
+            })
+            .err();
+            assert_eq!(kind, Some(events::SyncErrorKind::Storage), "{reason:?}");
+            assert!(!format!("{kind:?}").contains("fake-secret"));
+        }
+        for scope in JMAP_PASSWORD_SCOPES {
+            assert!(!store.needs_sign_in_for(account, scope).expect("read"));
+        }
+        // The keystore works again: the next sync signs in.
+        let auth = jmap_auth_with(&store, account, |_| {
+            Ok(Some(Secret::from_string("fake-secret".into())))
+        });
+        assert!(matches!(auth, Ok(Auth::Basic { .. })), "{auth:?}");
+        // A stored sign-out still comes first, before the secret is read.
+        store
+            .set_sign_in_needed(
+                account,
+                mailcrane_store::SignInScope::Receiving,
+                mailcrane_store::SignInMethod::Password,
+                1,
+            )
+            .expect("signed out");
+        assert_eq!(
+            jmap_auth_with(&store, account, |_| -> Result<_, SecretError> {
+                panic!("the secret is not read while a sign-in is needed")
+            })
+            .err(),
+            Some(events::SyncErrorKind::SignInAgain)
+        );
     }
 }

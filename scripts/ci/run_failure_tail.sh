@@ -20,8 +20,16 @@ ATTEMPT="${ATTEMPT:-1}"
 WORKFLOW="${WORKFLOW:-workflow}"
 SELF="${SELF:-failure-tail}"
 SUMMARY="${GITHUB_STEP_SUMMARY:-/dev/null}"
+# Seconds each of the log fetch and the log reading may take (a test on a slow runner raises it, #2760).
+LIMIT="${FAILURE_TAIL_TIMEOUT:-60}"
 
-warn() { echo "::warning::$1"; exit 0; }
+# Every give-up says so in the summary too (#2760), so a run never shows nothing: the reason is one of this
+# script's own fixed sentences, never data. Best effort: a summary that can't be written stays unwritten.
+warn() {
+  echo "::warning::$1"
+  printf '### %s: the failure tail could not be fetched\n\n%s\n' "$(printf '%s' "$WORKFLOW" | tr '`\r\n' '   ' | cut -c1-100)" "$1" 2>/dev/null >> "$SUMMARY"
+  exit 0
+}
 
 jobs=$(set -o pipefail; gh api "repos/$REPO/actions/runs/$RUN/attempts/$ATTEMPT/jobs" --paginate --jq '.jobs[]' 2>/dev/null | jq -s . 2>/dev/null) \
   || warn "Couldn't list the run's jobs for the failure tail."
@@ -45,8 +53,8 @@ if [ ! -f base/scripts/ci/failed_step_tail.py ]; then
 fi
 work=$(mktemp -d) || warn "No temporary folder for the failure tail."
 # --allow-escape-sequences: gh refuses a response with ANSI colour (Gradle's, cargo's); the script strips it.
-if timeout 60 gh api --allow-escape-sequences "repos/$REPO/actions/jobs/$id/logs" > "$work/job.log" 2>/dev/null \
-  && timeout 60 python3 -I base/scripts/ci/failed_step_tail.py --log "$work/job.log" \
+if timeout "$LIMIT" gh api --allow-escape-sequences "repos/$REPO/actions/jobs/$id/logs" > "$work/job.log" 2>/dev/null \
+  && timeout "$LIMIT" python3 -I base/scripts/ci/failed_step_tail.py --log "$work/job.log" \
     --job "$(jq -r .job <<< "$first")" --step "$(jq -r .step <<< "$first")" --out "$work/tail.md" 2>/dev/null; then
   tail_md=$(cat "$work/tail.md")
 else
@@ -65,5 +73,13 @@ if [ "$(( ${#out} + ${#tail_md} + 2 ))" -le 60000 ]; then
 else
   echo "::warning::The failed job's log tail is too long for the run summary."
 fi
-printf '%s\n' "$out" >> "$SUMMARY" || warn "Couldn't write the run summary."
+# A write that fails is tried twice more: on Windows a virus scanner or indexer can hold the file for a moment.
+# One append of a finished file, so a retry never leaves a half block before a whole one.
+printf '%s\n' "$out" > "$work/summary.md" || warn "Couldn't stage the run summary."
+written=
+for n in 1 2 3; do
+  if cat "$work/summary.md" 2>/dev/null >> "$SUMMARY"; then written=1; break; fi
+  [ "$n" -lt 3 ] && sleep 1
+done
+[ -n "$written" ] || warn "Couldn't write the run summary."
 exit 0

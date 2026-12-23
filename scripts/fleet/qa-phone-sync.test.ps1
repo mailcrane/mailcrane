@@ -33,12 +33,15 @@ Set-Content -LiteralPath (Join-Path $dir 'adb.cmd') -Encoding ascii -Value @'
 @echo off
 echo * adb note on stderr 1>&2
 echo adb %*>>"%FAKE_LOG%"
+if "%1"=="devices" if defined FAKE_HANG (ping -n 30 127.0.0.1 >nul)
 if "%1"=="devices" (echo List of devices attached& type "%FAKE_DEVICES%"& exit /b 0)
 if "%3"=="get-state" (echo device& exit /b 0)
+if "%4"=="getprop" if defined FAKE_GETPROP_HANG (ping -n 30 127.0.0.1 >nul)
 if "%4"=="getprop" if defined FAKE_GETPROP_FAIL (echo error: closed 1>&2& exit /b 1)
 if "%5"=="ro.kernel.qemu" (echo %2| findstr /b 127 >nul && (echo 1) || (echo.)& exit /b 0)
 if "%5"=="ro.boot.qemu" (echo.& exit /b 0)
 set "PMQ=%3 %4 %5"
+if "%PMQ%"=="shell pm path" if defined FAKE_PM_HANG (ping -n 30 127.0.0.1 >nul)
 if "%PMQ%"=="shell pm path" if "%FAKE_PM%"=="err0" echo error: closed 1>&2
 if "%PMQ%"=="shell pm path" if "%FAKE_PM%"=="err0" exit /b 0
 if "%PMQ%"=="shell pm path" if "%FAKE_PM%"=="stderr1" echo error: closed 1>&2
@@ -96,7 +99,7 @@ function Run([hashtable] $EnvVars, [string] $State, [string[]] $ScriptArgs = @()
     $script:n++
     $env:FAKE_LOG = Join-Path $dir "log-$($script:n).txt"
     [IO.File]::WriteAllText($env:FAKE_LOG, '')
-    foreach ($k in 'FAKE_DEVICES', 'FAKE_PHONES', 'FAKE_INSTALL_FAIL', 'FAKE_NO_RUNS', 'FAKE_NO_ARTIFACT', 'FAKE_PKG', 'FAKE_GETPROP_FAIL', 'FAKE_PM', 'FAKE_PM_FAIL') { Remove-Item "Env:$k" -ErrorAction SilentlyContinue }
+    foreach ($k in 'FAKE_DEVICES', 'FAKE_PHONES', 'FAKE_INSTALL_FAIL', 'FAKE_NO_RUNS', 'FAKE_NO_ARTIFACT', 'FAKE_PKG', 'FAKE_GETPROP_FAIL', 'FAKE_PM', 'FAKE_PM_FAIL', 'FAKE_HANG', 'FAKE_GETPROP_HANG', 'FAKE_PM_HANG') { Remove-Item "Env:$k" -ErrorAction SilentlyContinue }
     $devFile = Join-Path $dir 'devices.txt'
     [IO.File]::WriteAllText($devFile, '')
     foreach ($k in $EnvVars.Keys) { Set-Item "Env:$k" $EnvVars[$k] }
@@ -157,6 +160,18 @@ $r = Run @{ FAKE_DEVICES = 'R5CT123:device;R5CT456:device'; FAKE_PHONES = 'R5CT1
 CheckRun $r ($r.Code -eq 2 -and $r.Out -match 'two phones' -and $r.Log -notmatch ' install ') 'two phones: refused, no install'
 $r = Run @{ FAKE_DEVICES = '127.0.0.1:5557:device;R5CT123:device'; FAKE_PHONES = 'R5CT123' } $st
 CheckRun $r ($r.Code -eq 0 -and $r.Log -match 'adb -s R5CT123 install -r ' -and $r.Log -notmatch 'adb -s 127\.0\.0\.1:5557 install') 'a phone beside an emulator: only the phone is installed on'
+
+# 3b. #2642: no phone prints PHONE: absent; a hung adb devices is killed after 5 s and counts as absent, exit 0.
+$st = State 's3b' "$old`n"
+$r = Run @{} $st
+CheckRun $r ($r.Code -eq 0 -and $r.Out -match 'PHONE: absent') 'no device prints PHONE: absent'
+$sw = [Diagnostics.Stopwatch]::StartNew()
+$r = Run @{ FAKE_HANG = '1'; FAKE_DEVICES = 'R5CT123:device'; FAKE_PHONES = 'R5CT123' } $st
+CheckRun $r ($r.Code -eq 0 -and $r.Out -match 'PHONE: absent.*did not answer in 5 s' -and $r.Log -notmatch ' install ' -and (StateText $st) -eq $old) "a hung adb is killed after 5 s: absent, exit 0, no install"
+$r = Run @{ FAKE_GETPROP_HANG = '1'; FAKE_DEVICES = 'R5CT123:device'; FAKE_PHONES = 'R5CT123' } $st
+CheckRun $r ($r.Code -eq 0 -and $r.Out -match 'not answering' -and $r.Log -notmatch ' install ' -and (StateText $st) -eq $old) 'a hung getprop is killed after 5 s: not ready, exit 0, no install'
+$r = Run @{ FAKE_PM_HANG = '1'; FAKE_DEVICES = 'R5CT123:device'; FAKE_PHONES = 'R5CT123' } $st
+CheckRun $r ($r.Code -eq 0 -and $r.Out -match 'not ready.*pm path in 5 s' -and $r.Log -notmatch ' install ' -and (StateText $st) -eq $old) 'a hung pm path is killed after 5 s: not ready, exit 0, no install, state unchanged'
 
 # 4. a failed install: exit 2, state unchanged.
 $st = State 's4' "$old`n"

@@ -6,7 +6,7 @@ use std::sync::Arc;
 use mailcrane_core::secret_at_rest::KeyWrap;
 use mailcrane_store::{MessageId, Store};
 
-use crate::messages::{decrypted_entity, PROTECTED_PART_PREFIX};
+use crate::messages::{decrypted_entity, EntityRead, PROTECTED_PART_PREFIX};
 
 /// Why an attachment couldn't be saved.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error, uniffi::Error)]
@@ -17,6 +17,10 @@ pub enum AttachmentFailure {
     /// The file couldn't be written, or the database failed.
     #[error("storage failure")]
     Storage,
+    /// The part is inside an encrypted message whose keys need the user's
+    /// screen lock first (#2222): the apps ask for it, then save again.
+    #[error("authentication required")]
+    AuthenticationRequired,
 }
 
 impl From<AttachmentError> for AttachmentFailure {
@@ -61,10 +65,15 @@ pub(crate) fn save_attachment_with(
     let dest = std::path::Path::new(dest_dir);
     let path = match part_id.strip_prefix(PROTECTED_PART_PREFIX) {
         Some(inner) => {
-            let entity = decrypted_entity(&store, id, kw)
-                .map_err(|_| AttachmentFailure::Storage)?
-                .ok_or(AttachmentFailure::NotFound)?;
-            attachments::save_attachment_from(entity.bytes(), inner, dest)?
+            match decrypted_entity(&store, id, kw).map_err(|_| AttachmentFailure::Storage)? {
+                EntityRead::Decrypted(entity) => {
+                    attachments::save_attachment_from(entity.bytes(), inner, dest)?
+                }
+                EntityRead::NeedsAuthentication => {
+                    return Err(AttachmentFailure::AuthenticationRequired)
+                }
+                EntityRead::Absent => return Err(AttachmentFailure::NotFound),
+            }
         }
         None => attachments::save_attachment(&store, id, part_id, dest)?,
     };
