@@ -181,7 +181,7 @@ try {
         }
     }
     if ($wrec) { Stop-Process -Id ([int]$wrec.pid) -Force -ErrorAction SilentlyContinue }
-    $waiter.WaitForExit(120000) | Out-Null
+    if ($waiter) { $waiter.WaitForExit(120000) | Out-Null }
     if ($wrec) {
         # The signal that its watchdog has handled it: the record is ended or gone. A deadline, not a fixed sleep.
         $until = (Get-Date).AddSeconds(120)
