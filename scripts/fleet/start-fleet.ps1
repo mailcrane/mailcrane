@@ -9,9 +9,11 @@ See docs/fleet.md. For each seat this:
   - opens a PowerShell window running Claude Code as that seat's role, in /loop dynamic mode.
 Then it watches every seat it started for 90 s (MAILCRANE_CONNECT_WAIT_SECONDS, 1 to 200) (#1074): its
 new claude process must come up and still be running at the end, or it says so and exits 3. With -Restart
-(only), a seat that is running but not on the bus then gets 120 s more (#2641; a normal start keeps its 90 s):
-if it still isn't listed it prints `RESTART: <seat> not on the bus after 120 s (probably at a prompt)` and
-exits 3. Exit 1 is a refusal with nothing started; 4 is a failure after some windows opened (it names them).
+(only), a seat that is running and on the bus must also take its first prompt (#2641): within 120 s more,
+a session file of its folder must get an assistant entry written after the launch (the bus lists a seat
+before its first-launch prompt is answered, so the listing alone proves nothing). If not it prints
+`RESTART: <seat> started but never took its first prompt` and exits 3. A normal start keeps its 90 s.
+Exit 1 is a refusal with nothing started; 4 is a failure after some windows opened (it names them).
 A restart takes up to about 4 minutes, so call it with a tool timeout of at least 420 s. A seat counts as up only when the local bus
 lists it online within the watch (#1164): GET /api/status on the port in ~/.synapse/synapse.config.json,
 with the key found where the Synapse client finds it (#2159): the variable the registry binds (default
@@ -801,11 +803,41 @@ function Watch-SeatProcesses([string[]] $Seats, [int[]] $Before, [double] $Timeo
     }
 }
 
-# After a -Restart watch (#2641): polls $Bus every $PollSeconds s for up to $Seconds more, until every one of
-# $Seats is listed as mailbot.<seat> (exact match). Returns the seats still missing, in order. One deadline for
-# all seats, so two seats never double the wait. A poll that throws is skipped; one that says the process on the
-# port failed the proof of bus ends the polling (no key is sent again). $Wait and $Elapsed are swapped by tests.
-function Wait-SeatsOnBus([string[]] $Seats, [double] $Seconds, [scriptblock] $Bus,
+# Has the seat in $SessionDir taken its first prompt (#2641)? True when a session file written since $Launch
+# ends in an assistant entry whose timestamp is after $Launch. Only the last $TailBytes of each such file are
+# read (the files run to tens of MB), so the first line of the tail may be cut and is skipped. Reads no
+# content beyond the two fields; nothing is printed.
+function Test-SeatTookPrompt([string] $SessionDir, [datetime] $Launch, [int] $TailBytes = 262144) {
+    if (-not $SessionDir -or -not (Test-Path -LiteralPath $SessionDir)) { return $false }
+    foreach ($f in @(Get-ChildItem -LiteralPath $SessionDir -Filter '*.jsonl' -File | Where-Object { $_.LastWriteTimeUtc -ge $Launch })) {
+        try {
+            $fs = [IO.File]::Open($f.FullName, 'Open', 'Read', 'ReadWrite')
+            try {
+                $n = [int][math]::Min($TailBytes, $fs.Length)
+                $null = $fs.Seek(-$n, 'End')
+                $buf = New-Object byte[] $n
+                $got = 0
+                while ($got -lt $n) { $r = $fs.Read($buf, $got, $n - $got); if ($r -le 0) { break }; $got += $r }
+                $text = [Text.Encoding]::UTF8.GetString($buf, 0, $got)
+            } finally { $fs.Dispose() }
+        } catch { continue }
+        $lines = $text -split "`n"
+        for ($i = $(if ($n -lt $f.Length) { 1 } else { 0 }); $i -lt $lines.Count; $i++) {
+            if ($lines[$i] -notmatch '"type":\s*"assistant"') { continue }
+            try { $o = $lines[$i] | ConvertFrom-Json -ErrorAction Stop } catch { continue }
+            if ($o.type -ne 'assistant' -or -not $o.timestamp) { continue }
+            $t = [datetime]::MinValue
+            if ([datetime]::TryParse("$($o.timestamp)", [Globalization.CultureInfo]::InvariantCulture, [Globalization.DateTimeStyles]::AdjustToUniversal -bor [Globalization.DateTimeStyles]::AssumeUniversal, [ref] $t) -and $t -gt $Launch) { return $true }
+        }
+    }
+    return $false
+}
+
+# After a -Restart watch (#2641): polls $Check (takes a seat, true once it took its first prompt) every
+# $PollSeconds s for up to $Seconds, until every one of $Seats has. Returns the seats still missing, in order.
+# One deadline for all seats, so two seats never double the wait. A check that throws counts as not yet.
+# $Wait and $Elapsed are swapped by tests.
+function Wait-SeatsTookPrompt([string[]] $Seats, [double] $Seconds, [scriptblock] $Check,
     [scriptblock] $Wait = { param($s) Start-Sleep -Milliseconds ([int]($s * 1000)) }, [scriptblock] $Elapsed = $null,
     [double] $PollSeconds = 5) {
     if (-not $Elapsed) {
@@ -815,12 +847,7 @@ function Wait-SeatsOnBus([string[]] $Seats, [double] $Seconds, [scriptblock] $Bu
     $start = & $Elapsed
     $missing = @($Seats)
     while ($missing.Count -gt 0) {
-        try {
-            $names = @(& $Bus)
-            $missing = @($missing | Where-Object { $names -notcontains "mailbot.$_" })
-        } catch {
-            if ("$($_.Exception.Message)" -match 'failed the proof') { break }
-        }
+        $missing = @($missing | Where-Object { $ok = $false; try { $ok = [bool](& $Check $_) } catch { }; -not $ok })
         $left = $Seconds - ((& $Elapsed) - $start)
         if ($missing.Count -eq 0 -or $left -le 0) { break }
         & $Wait ([math]::Min($PollSeconds, $left))
@@ -1296,6 +1323,7 @@ $env:MAILCRANE_SEAT_MEMORY_LIB = '1'
 Remove-Item Env:MAILCRANE_SEAT_MEMORY_LIB
 $seatWait = Get-SeatWaitSeconds $env:MAILCRANE_CONNECT_WAIT_SECONDS
 $beforePids = @()
+$launchedAt = [datetime]::UtcNow
 $baselineRead = $false
 foreach ($try in 1, 2) {
     try { $beforePids = @(Get-SeatProcesses (Get-FleetProcessList '') | ForEach-Object { $_.pid }); $baselineRead = $true; break } catch { if ($try -eq 1) { Start-Sleep -Seconds 1 } }
@@ -1381,14 +1409,15 @@ Write-Host "Watching $(@($Seats | ForEach-Object { "mailbot.$_" }) -join ', ') f
 $watch = @{}
 if ($baselineRead) { $watch = Watch-SeatProcesses $Seats $beforePids $seatWait { Get-FleetProcessList '' } -Bus { Get-BusOnline } }
 else { foreach ($seat in $Seats) { $watch[$seat] = 'no-baseline' } }
-# #2641: with -Restart, a seat that runs but isn't on the bus gets 120 s more before it counts as failed.
+# #2641: with -Restart, a running seat the bus lists must also have taken its first prompt: a session file of its
+# folder gets an assistant entry after the launch within 120 s more. The bus lists a seat that sits at a prompt.
 $extraWait = 120
 if ($Restart -and $baselineRead) {
-    $offbus = @($Seats | Where-Object { $watch[$_] -eq 'offbus' })
-    if ($offbus.Count -gt 0) {
-        Write-Host "  waiting up to $extraWait s more for $(@($offbus | ForEach-Object { "mailbot.$_" }) -join ', ') to reach the bus..."
-        $still = @(Wait-SeatsOnBus $offbus $extraWait { Get-BusOnline })
-        foreach ($seat in $offbus) { $watch[$seat] = if ($still -contains $seat) { 'offbus-late' } else { 'up-late' } }
+    $running = @($Seats | Where-Object { $watch[$_] -in 'up', 'up-unchecked' })
+    if ($running.Count -gt 0) {
+        Write-Host "  checking that $(@($running | ForEach-Object { "mailbot.$_" }) -join ', ') took its first prompt (up to $extraWait s)..."
+        $still = @(Wait-SeatsTookPrompt $running $extraWait { param($seat) Test-SeatTookPrompt (Get-SessionDir $(if ($seat -eq 'lead') { $root } else { Join-Path $root ".worktrees\$seat" })) $launchedAt })
+        foreach ($seat in $still) { $watch[$seat] = 'no-prompt' }
     }
 }
 $next = if ($unattendedSettings) { 'Put it in the report and alert the maintainer.' } else { 'Check its window.' }
@@ -1400,8 +1429,7 @@ foreach ($seat in $Seats) {
             # A failed proof means something other than this install's bus holds the port: say so in red.
             if ("$($watch['_busWhy'])" -match 'failed the proof of bus') { Write-Host "  WARNING: $($watch['_busWhy']): something other than the Synapse bus may hold its port. No key was sent to it. Check the port before trusting the bus." -ForegroundColor Red }
             Write-Host "  mailbot.$seat is running after $seatWait s; couldn't check the bus ($($watch['_busWhy'])), so the process alone decides. Within 3 minutes, check that it checked in (dev_sync_status)." -ForegroundColor Yellow }
-        'up-late' { Write-Host "  mailbot.$seat is running and the bus lists it online after $seatWait s plus up to $extraWait s more." }
-        'offbus-late' { Write-Host "RESTART: $seat not on the bus after $extraWait s (probably at a prompt)" -ForegroundColor Red; $bad++ }
+        'no-prompt' { Write-Host "RESTART: $seat started but never took its first prompt" -ForegroundColor Red; $bad++ }
         'offbus' { Write-Host "  mailbot.${seat}: started and running, but not on the Synapse bus within $seatWait s. Check its window for a prompt left open, and its seat name (DEV_SYNC_SEAT). $next" -ForegroundColor Red; $bad++ }
         'never' { Write-Host "  mailbot.${seat}: no running claude process with '-n mailbot.$seat' was seen in $seatWait s (it didn't start, or started and stopped between checks). $next" -ForegroundColor Red; $bad++ }
         'exited' { Write-Host "  mailbot.$seat started and then stopped within $seatWait s. $next" -ForegroundColor Red; $bad++ }

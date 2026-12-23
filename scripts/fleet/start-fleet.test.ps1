@@ -368,29 +368,39 @@ $fake.T = 0; $fake.Calls = 0
 $w = Watch-SeatProcesses @('dev1', 'review') @() 90 { New-SeatProc 80 'dev1' } $tick $at -Bus { $fake.Calls++; @('mailbot.dev1', 'mailbot.review') }
 Check ($fake.Calls -gt 2 -and $w['review'] -eq 'never') "while a seat is still unlisted the bus is asked on (got $($fake.Calls) calls)"
 
-# #2641: after a -Restart watch, a running seat the bus doesn't list gets 120 s more.
-$fake.T = 0; $fake.Calls = 0
-$m = Wait-SeatsOnBus @('dev1') 120 { $fake.Calls++; if ($fake.T -ge 60) { @('mailbot.dev1') } else { @('mailbot.lead') } } $tick $at
-Check ($m.Count -eq 0 -and $fake.T -le 65) "a seat that reaches the bus within the extra 120 s is not missing, and polling stops (got $($m.Count) missing at $($fake.T) s)"
+# #2641: after a -Restart watch, a running seat must take its first prompt: an assistant entry after the launch.
 $fake.T = 0
-$m = Wait-SeatsOnBus @('dev1', 'review') 120 { @('mailbot.lead', 'mailbot.review') } $tick $at
-Check (($m -join ',') -eq 'dev1' -and $fake.T -ge 120 -and $fake.T -le 120) "a seat absent the whole time stays missing, the other is not, the wait ends at 120 s (got '$($m -join ',')' at $($fake.T) s)"
+$m = Wait-SeatsTookPrompt @('dev1') 120 { param($s) $fake.T -ge 60 } $tick $at
+Check ($m.Count -eq 0 -and $fake.T -le 65) "a seat that takes its prompt within 120 s is not missing, and polling stops (got $($m.Count) missing at $($fake.T) s)"
 $fake.T = 0
-$m = Wait-SeatsOnBus @('dev1', 'review') 120 { @('mailbot.dev10', 'dev1', 'mailbot.dev1x') } $tick $at
-Check (($m -join ',') -eq 'dev1,review' -and $fake.T -eq 120) "two seats share one 120 s, exact names only (got '$($m -join ',')' at $($fake.T) s)"
+$m = Wait-SeatsTookPrompt @('dev1', 'review') 120 { param($s) $s -eq 'review' } $tick $at
+Check (($m -join ',') -eq 'dev1' -and $fake.T -eq 120) "a seat that never takes it stays missing, the other doesn't, one 120 s deadline (got '$($m -join ',')' at $($fake.T) s)"
 $fake.T = 0
-$m = Wait-SeatsOnBus @('dev1') 120 { throw 'SYNAPSE_KEY_MAILCRANE is not set' } $tick $at
-Check ($m.Count -eq 1 -and $fake.T -eq 120) "an unreadable bus never lists the seat and the wait is capped at 120 s (got $($fake.T) s)"
-$fake.T = 0; $fake.Calls = 0
-$m = Wait-SeatsOnBus @('dev1') 120 { $fake.Calls++; throw 'the process on port 1 failed the proof of bus' } $tick $at
-Check ($fake.Calls -eq 1) "after a failed proof of bus the bus is not asked again (got $($fake.Calls) calls)"
+$m = Wait-SeatsTookPrompt @('dev1') 120 { throw 'locked' } $tick $at
+Check ($m.Count -eq 1 -and $fake.T -eq 120) "a check that throws counts as not yet, capped at 120 s (got $($fake.T) s)"
 $fake.T = 100
-$m = Wait-SeatsOnBus @('dev1') 120 { @() } $tick $at
-Check ($fake.T -eq 220) "the wait counts from its own start, not from the clock's zero (got $($fake.T) s)"
+$m = Wait-SeatsTookPrompt @('dev1') 120 { $false } $tick $at
+Check ($fake.T -eq 220) "the wait counts from its own start (got $($fake.T) s)"
+# Test-SeatTookPrompt on real files: the 20 Dec shape (start-up entries only) fails, an assistant entry after the launch passes.
+$sess = Join-Path $tmp 'prompt-sessions'
+New-Item -ItemType Directory -Force -Path $sess | Out-Null
+$launch = [datetime]::UtcNow.AddSeconds(-30)
+$iso = { param($d) $d.ToString('yyyy-MM-ddTHH:mm:ss.fffZ') }
+$startup = @('{"type":"attachment","timestamp":"' + (& $iso $launch.AddSeconds(2)) + '"}', '{"type":"mode","timestamp":"' + (& $iso $launch.AddSeconds(3)) + '"}')
+$old = '{"type":"assistant","timestamp":"' + (& $iso $launch.AddMinutes(-90)) + '"}'
+$big = 'x' * 400000
+[IO.File]::WriteAllText((Join-Path $sess 'a.jsonl'), ((@('{"type":"user","message":"' + $big + '"}', $old) + $startup) -join "`n") + "`n", $utf8)
+Check (-not (Test-SeatTookPrompt $sess $launch)) 'start-up entries and an old assistant entry only: the seat never took its prompt'
+Check (-not (Test-SeatTookPrompt (Join-Path $tmp 'no-such-dir') $launch)) 'no session folder: not taken'
+[IO.File]::AppendAllText((Join-Path $sess 'a.jsonl'), '{"type":"assistant","timestamp":"' + (& $iso $launch.AddSeconds(20)) + '"}' + "`n", $utf8)
+Check (Test-SeatTookPrompt $sess $launch) 'an assistant entry after the launch, at the end of a file larger than the tail read: taken'
+[IO.File]::WriteAllText((Join-Path $sess 'a.jsonl'), $old + "`n", $utf8)
+(Get-Item (Join-Path $sess 'a.jsonl')).LastWriteTimeUtc = $launch.AddMinutes(-60)
+Check (-not (Test-SeatTookPrompt $sess $launch)) 'a file not written since the launch is not read'
 $wiring = Get-Content -Raw -LiteralPath (Join-Path $PSScriptRoot 'start-fleet.ps1')
-Check ($wiring -match '(?s)if \(\$Restart -and \$baselineRead\).*?\$watch\[\$_\] -eq ''offbus''.*?Wait-SeatsOnBus \$offbus \$extraWait \{ Get-BusOnline \}') "the extra wait runs only with -Restart, only for offbus seats, through Get-BusOnline (#2641)"
-Check ($wiring -match 'RESTART: \$seat not on the bus after \$extraWait s \(probably at a prompt\)' -and $wiring -match '\$extraWait = 120' -and $wiring -match 'offbus-late.*\$bad\+\+') "a seat still missing prints the RESTART line and counts toward exit 3 (#2641)"
-Check ($wiring -match 'tool timeout of at least 420 s') "the header quotes a 420 s tool timeout (#2641)"
+Check ($wiring -match '(?s)if \(\$Restart -and \$baselineRead\).*?-in ''up'', ''up-unchecked''.*?Wait-SeatsTookPrompt \$running \$extraWait') "the prompt check runs only with -Restart, for running seats, after the watch (#2641)"
+Check ($wiring -match 'RESTART: \$seat started but never took its first prompt' -and $wiring -match 'no-prompt.*\$bad\+\+') 'a seat that never took its prompt prints the RESTART line and counts toward exit 3 (#2641)'
+Check ($wiring -match 'tool timeout of at least 420 s') 'the header quotes a 420 s tool timeout (#2641)'
 
 
 # Get-BusOnline against a fake bus on a free local port, with fake keys in a temp Synapse home (#1164, #2159).
