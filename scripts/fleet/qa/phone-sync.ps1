@@ -120,8 +120,10 @@ catch { Exit-Refused "can't ask $serial whether $QaPackage is installed ($($_.Ex
 $pmLines = @($pm.Out -split "`n" | ForEach-Object { $_.Trim() } | Where-Object { $_ -and $_ -notmatch '^\* ' })   # `* daemon started` notes are not answers
 $pmFound = @($pmLines | Where-Object { $_ -match '^package:' }).Count -gt 0
 $appAbsent = $false
-if ($pm.Code -eq 0) { $appAbsent = -not $pmFound }
-elseif ($pm.Code -eq 1 -and $pmLines.Count -eq 0) { $appAbsent = $true }
+if ($pmFound -and $pm.Code -eq 0) { $appAbsent = $false }
+# Absent only on a clean answer: no output at all, exit 0 or 1. Any other text without a package: line (an
+# error that exits 0 included) is unknown, so not ready (exit 2), never a reinstall.
+elseif ($pmLines.Count -eq 0 -and ($pm.Code -eq 0 -or $pm.Code -eq 1)) { $appAbsent = $true }
 else { Exit-Refused "pm path $QaPackage on $serial failed (exit $($pm.Code)): the phone is not ready. Nothing was installed; the state file is unchanged." }
 if ($appAbsent -and $last -eq $sha -and -not $DryRun) { Say "the debug app is not installed on $serial although the state file says $sha." }
 if (-not $appAbsent -and $last -eq $sha) { Say "phone $serial is current at $sha."; exit 0 }

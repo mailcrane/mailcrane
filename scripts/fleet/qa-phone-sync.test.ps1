@@ -39,6 +39,8 @@ if "%4"=="getprop" if defined FAKE_GETPROP_FAIL (echo error: closed 1>&2& exit /
 if "%5"=="ro.kernel.qemu" (echo %2| findstr /b 127 >nul && (echo 1) || (echo.)& exit /b 0)
 if "%5"=="ro.boot.qemu" (echo.& exit /b 0)
 set "PMQ=%3 %4 %5"
+if "%PMQ%"=="shell pm path" if "%FAKE_PM%"=="err0" echo error: closed 1>&2
+if "%PMQ%"=="shell pm path" if "%FAKE_PM%"=="err0" exit /b 0
 if "%PMQ%"=="shell pm path" if "%FAKE_PM%"=="stderr1" echo error: closed 1>&2
 if "%PMQ%"=="shell pm path" if "%FAKE_PM%"=="stderr1" exit /b 1
 if "%PMQ%"=="shell pm path" if defined FAKE_PM_FAIL echo error: device offline 1>&2
@@ -190,7 +192,7 @@ CheckRun $r ($r.Code -eq 0 -and $r.Out -match 'current' -and $r.Log -notmatch ' 
 $st = State 's7-nostate' $null
 $r = Run $phone $st
 CheckRun $r ($r.Code -eq 0 -and $r.Log -match 'install -r ' -and (StateText $st) -eq "R5CT123 $cur") 'no state file and the app installed: installs as before'
-foreach ($form in @(@('adb error', @{ FAKE_PM_FAIL = '1' }), @('non-zero with output', @{ FAKE_PM = 'nonzero-out' }), @('adb error on stderr, exit 1', @{ FAKE_PM = 'stderr1' }))) {
+foreach ($form in @(@('adb error', @{ FAKE_PM_FAIL = '1' }), @('non-zero with output', @{ FAKE_PM = 'nonzero-out' }), @('adb error on stderr, exit 1', @{ FAKE_PM = 'stderr1' }), @('error text with exit 0', @{ FAKE_PM = 'err0' }))) {
     $st = State 's7-fail' "R5CT123 $cur`n"
     $r = Run ($phone + $form[1]) $st
     CheckRun $r ($r.Code -eq 2 -and $r.Log -notmatch ' install ' -and $r.Log -notmatch 'run download' -and (StateText $st) -eq "R5CT123 $cur") "pm path fails ($($form[0])): exit 2, nothing installed, state unchanged"
