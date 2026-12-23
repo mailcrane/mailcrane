@@ -327,34 +327,44 @@ fn organiser_sender(invite: &mime::Invite, from: Option<&str>) -> Option<Organis
         .then_some(OrganiserSender::SameOrganisation { from: shown })
 }
 
-/// One address (#2670, criterion 4): the domain in any case and in its
-/// Unicode or punycode form, the local part exactly as written (RFC 5321
-/// §2.4: only its server may fold it). Dots and `+tags` are not folded, as
-/// no provider's aliasing is guessed. False for anything without an `@`,
-/// and for a domain with a hidden character or a `%`: IDNA mapping would
-/// erase them (`m%61il`, a soft hyphen, full-width letters), though the
-/// header shows another address (self-review). Only punycode is decoded.
+/// One address (#2670, criterion 4): the local part exactly as written (RFC
+/// 5321 §2.4: only its server may fold it), so dots and `+tags` are not
+/// folded, as no provider's aliasing is guessed; the domain label by label,
+/// in any ASCII case, a punycode label matching the Unicode label it
+/// decodes to. Nothing else is mapped (self-review): IDNA mapping would
+/// erase a hidden character, a `%` escape, a full-width or compatibility
+/// letter (`m%61il`, a soft hyphen, U+212A KELVIN SIGN), though the header
+/// shows another address. One string always matches itself. False for
+/// anything without an `@`.
 fn same_address(a: &str, b: &str) -> bool {
-    fn parts(s: &str) -> Option<(&str, String)> {
+    fn parts(s: &str) -> Option<(&str, &str)> {
         let (local, domain) = s.trim().rsplit_once('@')?;
         let domain = domain.strip_suffix('.').unwrap_or(domain);
-        if domain.is_empty()
-            || domain.contains('%')
-            || mailcrane_mime::address_chars(domain) != domain
-        {
+        (!domain.is_empty()).then_some((local, domain))
+    }
+    /// The Unicode label a punycode (`xn--`) label decodes to.
+    fn decoded(label: &str) -> Option<String> {
+        let ascii = label.to_ascii_lowercase();
+        if !label.is_ascii() || !ascii.starts_with("xn--") {
             return None;
         }
-        if !domain.is_ascii() {
-            return Some((local, domain.to_lowercase()));
-        }
-        let ascii = domain.to_ascii_lowercase();
-        if !ascii.split('.').any(|label| label.starts_with("xn--")) {
-            return Some((local, ascii));
-        }
         let unicode = url::quirks::domain_to_unicode(&ascii);
-        (!unicode.is_empty()).then_some((local, unicode))
+        (!unicode.is_empty() && unicode != ascii).then_some(unicode)
     }
-    matches!((parts(a), parts(b)), (Some(x), Some(y)) if x == y)
+    fn same_label(x: &str, y: &str) -> bool {
+        x.eq_ignore_ascii_case(y)
+            || decoded(x).is_some_and(|u| u == y)
+            || decoded(y).is_some_and(|u| u == x)
+    }
+    let (Some((local_a, domain_a)), Some((local_b, domain_b))) = (parts(a), parts(b)) else {
+        return false;
+    };
+    local_a == local_b
+        && domain_a.split('.').count() == domain_b.split('.').count()
+        && domain_a
+            .split('.')
+            .zip(domain_b.split('.'))
+            .all(|(x, y)| same_label(x, y))
 }
 
 /// Answers the invite in message `message_id`: queues the iMIP reply to

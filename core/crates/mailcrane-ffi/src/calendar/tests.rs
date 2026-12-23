@@ -537,6 +537,20 @@ fn same_address_folds_only_the_domain() {
     ] {
         assert!(!same_address(from, organiser), "{from:?}");
     }
+    // Third self-review: a compatibility letter isn't its ASCII look-alike,
+    // and an address always matches itself, whatever its domain holds.
+    assert!(!same_address(
+        "bob@\u{212A}ompany.example",
+        "bob@kompany.example"
+    ));
+    for own in [
+        "ali@\u{645}\u{6cc}\u{200C}\u{644}.example",
+        "bob@xn--zz.example",
+        "bob@mail.1",
+    ] {
+        assert!(same_address(own, own), "{own:?}");
+    }
+    assert!(same_address("bob@пример.xn--p1ai", "bob@xn--e1afmkfd.рф"));
 }
 
 /// Self-review: the neutral line shows the From as the reader does, so an
