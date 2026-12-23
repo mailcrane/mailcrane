@@ -45,6 +45,7 @@ class GatedAppSettings(
     override val appLockTimeoutSeconds: Flow<Int> = gated(stored.appLockTimeoutSeconds)
     override val appLockAllowScreenshots: Flow<Boolean> = gated(stored.appLockAllowScreenshots)
     override val contentHidden: Flow<Boolean> = gated(stored.contentHidden)
+    override val readContentHidden: Flow<Boolean?> = gated(stored.readContentHidden)
     override val appLockSettings: Flow<AppLockSettings> = gated(stored.appLockSettings)
     override val notificationsEnabled: Flow<Boolean> = gated(stored.notificationsEnabled)
     override val alwaysOnSync: Flow<Boolean> = gated(stored.alwaysOnSync)

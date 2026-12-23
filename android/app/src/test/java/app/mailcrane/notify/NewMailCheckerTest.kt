@@ -493,8 +493,8 @@ class NewMailCheckerTest {
     fun hidingTurnedOnAfterAFailedSettingsReadStillTakesAwayWhatIsShown() =
         runTest {
             // #2634: the first reads of the settings file fail. The reads are tried again, so hiding turned on
-            // later in this process still sweeps the shade. #2716: until a read works, content counts as hidden
-            // (fail closed), which sweeps the shade once.
+            // later in this process still sweeps the shade. #2724 review: what was never read sweeps nothing,
+            // as a withdrawn notification is never posted again; only a real read that says "hide" does.
             val file = FailingFirstDataStore()
             val fromFile = DataStoreAppSettings(file)
             val checker =
@@ -502,17 +502,36 @@ class NewMailCheckerTest {
             backgroundScope.launch { checker.withdrawShownContentWhenHidden() }
             runCurrent()
             assertEquals(1, file.failures)
-            assertEquals(1, shade.contentWithdrawals)
+            assertEquals(0, shade.contentWithdrawals)
             // Past both pauses before the read is tried again: the second try fails too, the third reads.
             advanceTimeBy(retryDelayMs(0) + 1)
             runCurrent()
             assertEquals(2, file.failures)
             advanceTimeBy(retryDelayMs(1) + 1)
             runCurrent()
-            assertEquals(1, shade.contentWithdrawals)
+            assertEquals(0, shade.contentWithdrawals)
             fromFile.setHideContentOutsideApp(true)
             runCurrent()
-            assertEquals(2, shade.contentWithdrawals)
+            assertEquals(1, shade.contentWithdrawals)
+        }
+
+    @Test
+    fun aFailedSettingsReadWithHidingOffKeepsTheShownNotifications() =
+        runTest {
+            // #2724 review: one failed read at start must not cancel the notifications shown with content:
+            // the mail was acked, so nothing would post it again once the retry reads "hiding off".
+            val file = FailingFirstDataStore()
+            val fromFile = DataStoreAppSettings(file)
+            val checker =
+                NewMailChecker(emptyFlow(), core, fromFile, { mail, _ -> mail }, { false }, shade)
+            backgroundScope.launch { checker.withdrawShownContentWhenHidden() }
+            runCurrent()
+            advanceTimeBy(retryDelayMs(0) + 1)
+            runCurrent()
+            advanceTimeBy(retryDelayMs(1) + 1)
+            runCurrent()
+            assertEquals(2, file.failures)
+            assertEquals(0, shade.contentWithdrawals)
         }
 
     @Test

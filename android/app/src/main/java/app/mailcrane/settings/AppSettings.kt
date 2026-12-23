@@ -110,6 +110,14 @@ interface AppSettings {
         get() = combine(hideContentOutsideApp, appLockEnabled) { hide, lock -> hide || lock }
 
     /**
+     * [contentHidden] as the settings file says it, null while the file was never read (#2724 review).
+     * For what can't be undone, such as taking away notifications already shown: a failed read must
+     * not cost the user mail that nothing will post again. Same override rule as [contentHidden].
+     */
+    val readContentHidden: Flow<Boolean?>
+        get() = contentHidden
+
+    /**
      * The app lock's settings together, from one read of the settings file, with whether the file was
      * read at all ([AppLockSettings.read], false while each setting gives its default: #2716). The
      * default reports every value as read: see [contentHidden] for who must override it.
@@ -387,6 +395,9 @@ class DataStoreAppSettings(
 
     override val contentHidden: Flow<Boolean> =
         prefs.map { it.nothingRead || it[HIDE_OUTSIDE] == true || it[APP_LOCK] == true }
+
+    override val readContentHidden: Flow<Boolean?> =
+        prefs.map { if (it.nothingRead) null else it[HIDE_OUTSIDE] == true || it[APP_LOCK] == true }
 
     override val appLockSettings: Flow<AppLockSettings> =
         prefs.map { p ->
