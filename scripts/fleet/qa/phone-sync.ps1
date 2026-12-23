@@ -5,7 +5,7 @@ Keeps the maintainer's phone on main's newest debug APK (#2688).
 .DESCRIPTION
     scripts/fleet/qa/phone-sync.ps1 [-DryRun] [-ArtifactDir <folder>] [-StateFile <file>]
 
-QA runs it at each wake-up. It reads `adb devices` and picks the devices that are not emulators (ro.kernel.qemu
+QA runs it at each wake-up, and a missing phone never holds the wake up: `adb devices` gets 5 s, and a hang (also of a getprop) or no phone prints `PHONE: absent` / not ready and exits 0, while a failing adb still exits 2 (#2642; the install waits in the state file, so the first wake with the phone back installs the newest APK). It reads `adb devices` and picks the devices that are not emulators (ro.kernel.qemu
 and ro.boot.qemu both not 1: the opposite of Resolve-QaDevice). No phone, or only emulators: prints "no phone",
 exits 0. Two phones: refused (which one is meant is not guessed). A device that is `unauthorized`, `offline` or
 not answering getprop is "not ready", exit 0 (never taken for the phone).
@@ -40,7 +40,37 @@ $StateFile = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPS
 function Say([string] $Text) { [Console]::Out.WriteLine("${QaName}: $Text") }
 
 # ---- the phone
-$d = Invoke-Native $adbExe @('devices')
+# `adb devices` gets 5 s (#2642): a hung adb counts as no phone, so a missing phone never holds up QA's wake.
+# A System.Diagnostics.Process keeps its handle from creation (Start-Process -PassThru does not, and a fast adb has
+# already exited by then). Output is read asynchronously. A timeout kills only the client, never its tree: a server
+# the call just started lives on (it is started first, with its own longer budget, below).
+function Get-AdbBounded([string[]] $AdbArgs, [int] $Seconds = 5, [switch] $KeepErr) {
+    $p = $null
+    try {
+        $psi = New-Object Diagnostics.ProcessStartInfo
+        $psi.FileName = $adbExe
+        $psi.Arguments = (($AdbArgs | ForEach-Object { if ($_ -match '[\s"]') { '"' + ($_ -replace '"', '\"') + '"' } else { $_ } }) -join ' ')
+        $psi.UseShellExecute = $false; $psi.CreateNoWindow = $true
+        $psi.RedirectStandardOutput = $true; $psi.RedirectStandardError = $true
+        $p = [Diagnostics.Process]::Start($psi)
+        $outTask = $p.StandardOutput.ReadToEndAsync(); $errTask = $p.StandardError.ReadToEndAsync()
+        if (-not $p.WaitForExit($Seconds * 1000)) {
+            try { $p.Kill() } catch { }
+            return [pscustomobject]@{ Code = -1; Out = ''; TimedOut = $true }
+        }
+        $p.WaitForExit()   # the streams' end: the client has exited, so this is quick
+        $text = if ($outTask.Wait(2000)) { "$($outTask.Result)".Trim() } else { '' }
+        if ($KeepErr -and $errTask.Wait(2000)) { $text = ($text + "`n" + "$($errTask.Result)").Trim() }
+        return [pscustomobject]@{ Code = $p.ExitCode; Out = $text; TimedOut = $false }
+    } catch { return [pscustomobject]@{ Code = -1; Out = ''; TimedOut = $false } }
+    finally { if ($p) { $p.Dispose() } }
+}
+# A cold adb starts its server (often over 5 s on Windows): give that 20 s of its own first. The server is a
+# daemon, so it outlives the client; if even that times out, the phone is absent.
+$ss = Get-AdbBounded @('start-server') 20
+if ($ss.TimedOut) { Say 'PHONE: absent (adb start-server did not answer in 20 s); nothing done.'; exit 0 }
+$d = Get-AdbBounded @('devices') 5
+if ($d.TimedOut) { Say 'PHONE: absent (adb devices did not answer in 5 s); nothing done.'; exit 0 }
 if ($d.Code -ne 0) { Exit-Refused "adb devices failed (exit $($d.Code))." }
 $listed = @()
 foreach ($line in ($d.Out -split "`n")) {
@@ -56,9 +86,9 @@ foreach ($dev in $listed) {
     if ($dev.State -eq 'device') {
         # A phone only when both getprop calls ran and neither says 1; a failed call (a booting or flaky
         # emulator) is "not ready", never a phone (#2692 review).
-        $q1 = Invoke-Adb $dev.Serial @('shell', 'getprop', 'ro.kernel.qemu')
-        $q2 = Invoke-Adb $dev.Serial @('shell', 'getprop', 'ro.boot.qemu')
-        if ($q1.Code -ne 0 -or $q2.Code -ne 0) { $notReady += [pscustomobject]@{ Serial = $dev.Serial; State = 'not answering getprop' } }
+        $q1 = Get-AdbBounded @('-s', $dev.Serial, 'shell', 'getprop', 'ro.kernel.qemu') 5
+        $q2 = Get-AdbBounded @('-s', $dev.Serial, 'shell', 'getprop', 'ro.boot.qemu') 5
+        if ($q1.Code -ne 0 -or $q2.Code -ne 0 -or $q1.TimedOut -or $q2.TimedOut) { $notReady += [pscustomobject]@{ Serial = $dev.Serial; State = 'not answering getprop' } }
         elseif ($q1.Out -ne '1' -and $q2.Out -ne '1') { $phones += $dev }
     } elseif ($dev.State -eq 'unauthorized') {
         $unauth += $dev
@@ -70,8 +100,8 @@ foreach ($dev in $listed) {
 # "not ready", exit 0, and the message doesn't assume it is a phone.
 foreach ($u in $unauth) { if ($phones.Count -eq 0) { $notReady += $u } }
 if ($phones.Count -eq 0) {
-    if ($notReady.Count -gt 0) { Say "no phone ready ($(($notReady | ForEach-Object { "$($_.Serial) is $($_.State)" }) -join ', ')); nothing done." }
-    else { Say 'no phone: nothing done.' }
+    if ($notReady.Count -gt 0) { Say "PHONE: absent; no phone ready ($(($notReady | ForEach-Object { "$($_.Serial) is $($_.State)" }) -join ', ')); nothing done." }
+    else { Say 'PHONE: absent; no phone: nothing done.' }
     exit 0
 }
 if ($phones.Count -gt 1) { Exit-Refused "two phones are attached ($(($phones | ForEach-Object { $_.Serial }) -join ', ')): unplug one. Nothing was installed." }
@@ -115,8 +145,9 @@ if (Test-Path -LiteralPath $StateFile -PathType Leaf) {
 # "absent" (stderr is kept, so adb's own `error: closed` is output, not silence; exit 0, or exit 1 which most Android versions give for a missing package): the state file is
 # ignored and install -r puts the app back. Any other failure (a locked or sleeping phone, an adb error, a
 # non-zero exit with output) is "not ready", never "absent": a slow phone is not reinstalled over.
-try { $pm = Invoke-Adb $serial @('shell', 'pm', 'path', $QaPackage) -KeepErr }
-catch { Exit-Refused "can't ask $serial whether $QaPackage is installed ($($_.Exception.Message)). Nothing was installed." }
+# Bounded like the other probes (#2642): no answer in 5 s is "not ready", exit 0, never a reinstall.
+$pm = Get-AdbBounded @('-s', $serial, 'shell', 'pm', 'path', $QaPackage) 5 -KeepErr
+if ($pm.TimedOut) { Say "PHONE: not ready ($serial did not answer pm path in 5 s); nothing done."; exit 0 }
 $pmLines = @($pm.Out -split "`n" | ForEach-Object { $_.Trim() } | Where-Object { $_ -and $_ -notmatch '^\* ' })   # `* daemon started` notes are not answers
 $pmFound = @($pmLines | Where-Object { $_ -match '^package:' }).Count -gt 0
 $appAbsent = $false
