@@ -1265,7 +1265,7 @@ fn android_test(ctx: &Ctx) -> Result<Outcome, Error> {
 /// (android-apk, android-test, android-lint, in ci.yml and cache-warm.yml) runs them, because a job without a home
 /// entry of its own restores the NEWEST one any job saved, and which job that is depends on which finished last
 /// (android-test, at about 10 minutes, usually after android-apk, at about 7). android-lint's own runtime
-/// (`lint-gradle` and its jars) is resolved only by `lintDebug`, which only that job runs (#2787).
+/// (`lint-gradle` and its jars) is resolved only by `lintDebug`, which only that job runs (#2790).
 const GRADLE_WARM_TASKS: [&str; 4] = [
     "resolveUnitTestClasspath",
     "loadKtlintReporters",
