@@ -288,7 +288,7 @@ impl Look {
         // ([`shown_name`]), a change like any other (#2653 review): a
         // sibling whose own name reads `&AwEDAQ-` is then told apart from
         // the row of marks `&AwEDAQ-` stands for.
-        let falls_back = !shows && !place.name.is_empty();
+        let falls_back = !shows && readable_encoding(&place.name).is_some();
         let cleaned = falls_back
             || (shows && (0..chars.len()).any(|i| cleaned_away(chars[i]) && !kept_selector(i)));
         // A look-alike letter counts as a change too (#1446): `QAаf9`, with
@@ -582,16 +582,24 @@ fn with_dashes(name: &str, rounds: usize) -> String {
 /// so the row isn't blank. That is the folder's own segment, printable
 /// ASCII, on IMAP and JMAP alike: an IMAP fallback is the whole server path,
 /// and a JMAP one the raw segment, which can show nothing too (#2653 review).
-/// An empty name shows [`Place::fallback`].
+/// A name whose encoding shows nothing either, empty or ASCII blanks only,
+/// shows [`Place::fallback`], as before.
 fn shown_name(place: &Place) -> String {
     let shown = folder_name_line(&place.name);
     if !shows_nothing(&shown) {
         shown
-    } else if place.name.is_empty() {
-        folder_name_line(&place.fallback)
+    } else if let Some(encoded) = readable_encoding(&place.name) {
+        encoded
     } else {
-        folder_name_line(&encoded_name(&place.name))
+        folder_name_line(&place.fallback)
     }
+}
+
+/// `name` encoded ([`encoded_name`]) and cleaned, when that shows
+/// something: not for an empty name or one of ASCII blanks, which modified
+/// UTF-7 leaves as they are (#2653 review).
+fn readable_encoding(name: &str) -> Option<String> {
+    Some(folder_name_line(&encoded_name(name))).filter(|e| !shows_nothing(e))
 }
 
 /// `name` in modified UTF-7 on one line: what a row shows when its name
@@ -1579,6 +1587,27 @@ mod tests {
         assert_eq!(names.len(), 2);
         assert!(names.contains(&"&AwEDAQ-".to_owned()), "{names:?}");
         assert_ne!(names[0], names[1], "{names:?}");
+    }
+
+    /// #2653 review: a name of ASCII blanks encodes to the same blanks, so
+    /// it shows its fallback as before: nested, the server path.
+    #[test]
+    fn a_folder_name_of_spaces_still_shows_the_server_name() {
+        // A blank server name stays blank, as on main: filed separately.
+        let (_dir, path, account, _) = setup_remote(&[
+            ("  ", "  ", None),
+            ("Work", "Work", None),
+            ("Work/  ", "Work/  ", None),
+        ]);
+        let rows = list_folders(path, account.0).expect("list");
+        assert_eq!(
+            names_and_depths(&rows),
+            [
+                ("  ".to_string(), 0),
+                ("Work".to_string(), 0),
+                ("Work/  ".to_string(), 1)
+            ]
+        );
     }
 
     fn shown_names(path: &str, account: AccountId) -> Vec<String> {
