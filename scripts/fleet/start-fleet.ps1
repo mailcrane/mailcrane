@@ -247,7 +247,7 @@ function Get-UserSettingsPath {
 # installed plugin is off too. A missing or unreadable user settings file gives an empty map and a
 # warning (a missing project file is normal), never a failed start. Nothing is written to the user's
 # or the project's settings, and no plugin is uninstalled.
-function Get-SeatSettings([string] $Seat, [string] $UserSettings, [string[]] $ProjectSettings = @()) {
+function Get-SeatSettings([string] $Seat, [string] $UserSettings, [string[]] $ProjectSettings = @(), [bool] $Unattended = $false) {
     $plugins = [ordered]@{}
     $enabled = [ordered]@{}
     if (-not ($UserSettings -and (Test-Path -LiteralPath $UserSettings))) {
@@ -435,7 +435,11 @@ function Get-RelativeFleetCommand($Settings, [string] $TrustedDir = '', [switch]
 # {trusted} expansion and PowerShell twins; its "allow" list likewise after the shared allow list. An ask rule wins over a matching allow rule and over auto mode's
 # classifier (code.claude.com/docs/en/permissions, "deny, then ask, then allow"; /permission-modes: no mode
 # auto-approves "tools matched by an explicit ask rule").
-function Add-SeatPermissions($Settings, [string] $ListFile, [string] $Seat = '', [string] $TrustedDir = (Get-TrustedFleetScripts)) {
+# With $Unattended (#2770) review's and QA's own "ask" patterns are denied instead: nobody is there to answer a prompt,
+# and a hang at the first wake-up is worse than a refusal. heavy-guard.ps1 (MAILCRANE_UNATTENDED=1) gives the model the
+# reason and the trusted command to run; a deny rule alone says only that it was denied. The shared ask list (a lease
+# push, gh workflow run, lychee) holds no fleet-script call and stays, and attended output is unchanged.
+function Add-SeatPermissions($Settings, [string] $ListFile, [string] $Seat = '', [string] $TrustedDir = (Get-TrustedFleetScripts), [bool] $Unattended = $false) {
     if (-not ($ListFile -and (Test-Path -LiteralPath $ListFile))) {
         Write-Warning "start-fleet: no seat permission list at $ListFile; the seats ask for every command"
         return
@@ -463,9 +467,14 @@ function Add-SeatPermissions($Settings, [string] $ListFile, [string] $Seat = '',
         $p
         if ($p -cmatch '^Bash\((.*)\)$') { "PowerShell($($Matches[1]))" }
     })
+    $askToDeny = $Unattended -and $Seat -in @('review', 'qa')
     foreach ($kind in 'allow', 'ask', 'deny') {
         $listed = @(if ($lists.PSObject.Properties[$kind]) { @($lists.$kind) | Where-Object { $_ -is [string] -and $_ } })
-        if ($kind -eq 'ask') { $listed = @($listed) + @($seatAsk) }
+        if ($kind -eq 'ask' -and -not $askToDeny) { $listed = @($listed) + @($seatAsk) }
+        # Only the command-position forms (cargo *, gradle *, <trusted>/heavy.*): a substring pattern (*xtask*, *heavy.ps1 *)
+        # also matches a git or gh read that merely mentions it, and a deny rule gives the model no reason (#2772 review).
+        # heavy-guard's unattended refusal covers a real run of those anywhere in a command, with the reason.
+        if ($kind -eq 'deny' -and $askToDeny) { $listed = @($listed) + @($seatAsk | Where-Object { $_ -notmatch '^(Bash|PowerShell)\(\*' }) }
         if ($kind -eq 'allow') { $listed = @($listed) + @($seatAllow) }
         $listed = @(Expand-TrustedPlaceholder $listed $TrustedDir)
         # Each Bash rule also as a PowerShell rule, which has the same shape (code.claude.com/docs/en/permissions,
@@ -475,6 +484,14 @@ function Add-SeatPermissions($Settings, [string] $ListFile, [string] $Seat = '',
             if ($p -match '^Bash\((.*)\)$') { "PowerShell($($Matches[1]))" }
         })
         $drop = @(if ($kind -eq 'deny') { $except })
+        # Attended again after an unattended start: the seat's own asks that a copy of the settings holds as deny go.
+        if ($kind -eq 'deny' -and -not $askToDeny -and $seatAsk.Count -gt 0) {
+            $drop = @($drop) + @(foreach ($p in @(Expand-TrustedPlaceholder $seatAsk $TrustedDir)) { $p; if ($p -match '^Bash\((.*)\)$') { "PowerShell($($Matches[1]))" } })
+        }
+        # An ask rule of the seat's own that an earlier run left in the settings goes too.
+        if ($kind -eq 'ask' -and $askToDeny) {
+            $drop = @(foreach ($p in @(Expand-TrustedPlaceholder $seatAsk $TrustedDir)) { $p; if ($p -match '^Bash\((.*)\)$') { "PowerShell($($Matches[1]))" } })
+        }
         if ($add.Count -eq 0 -and $drop.Count -eq 0) { continue }
         $have = @(if ($permissions.PSObject.Properties[$kind]) { @($permissions.$kind) | Where-Object { $null -ne $_ } })
         # An exact, case-sensitive comparison (List.Contains on strings), as Claude Code compares rules.
@@ -499,7 +516,7 @@ function Add-SeatPermissions($Settings, [string] $ListFile, [string] $Seat = '',
 $InheritedClaudeVars = '^(CLAUDECODE|CLAUDE_PID|CLAUDE_EFFORT|CLAUDE_CODE_(AGENT|ENTRYPOINT|EXECPATH|CHILD_\w+|MESSAGING_\w+|SESSION_\w+))$'
 # ENABLE_CLAUDEAI_MCP_SERVERS=false (#1098 B): no claude.ai connectors in the seat's session (Claude
 # Code's documented switch; the fleet uses none of them). Only this window's process gets it.
-function New-SeatWindowCommand([string] $Seat, [string[]] $ClaudeArgs, [string] $Prompt, [string] $Target, [string] $CacheText = '') {
+function New-SeatWindowCommand([string] $Seat, [string[]] $ClaudeArgs, [string] $Prompt, [string] $Target, [string] $CacheText = '', [bool] $Unattended = $false) {
     $argText = ($ClaudeArgs | ForEach-Object { ConvertTo-Quoted $_ }) -join ' '
     return @"
 Get-ChildItem Env: | Where-Object { `$_.Name -match $(ConvertTo-Quoted $InheritedClaudeVars) } | ForEach-Object { Remove-Item -LiteralPath "Env:`$(`$_.Name)" }
@@ -508,6 +525,7 @@ Get-ChildItem Env: | Where-Object { `$_.Name -match $(ConvertTo-Quoted $Inherite
 `$env:CARGO_TARGET_DIR = $(ConvertTo-Quoted $Target)
 `$env:ENABLE_CLAUDEAI_MCP_SERVERS = 'false'
 `$env:MAILCRANE_FLEET_TRUSTED = $(ConvertTo-Quoted (Get-UsableTrustedScripts))
+`$env:MAILCRANE_UNATTENDED = $(ConvertTo-Quoted $(if ($Unattended) { '1' } else { '' }))
 Remove-Item -ErrorAction SilentlyContinue -LiteralPath (Join-Path `$env:LOCALAPPDATA "mailcrane\wake-gate-$Seat.json"), (Join-Path `$env:LOCALAPPDATA "mailcrane\wake-gate-$Seat.pending.json")
 $CacheText
 claude $argText $(ConvertTo-Quoted $Prompt)
@@ -722,6 +740,15 @@ function Get-UsableTrustedScripts {
     $d = Get-TrustedFleetScripts
     if ($d -match '^[A-Za-z]:/' -and $d -notmatch '[\s"''`$;&|()*?]') { return $d }
     return ''
+}
+
+# Appended to an unattended seat's first prompt (#2770): nobody answers a permission prompt, so a fleet script called by
+# a relative path or with a pipe after it is refused (heavy-guard.ps1) and would cost a wake-up. Review and QA only: a
+# dev seat's own checkout is its own, and its scripts/fleet changes must run from its worktree, so it keeps the attended sentence.
+function Get-UnattendedTrustedNote([string] $Seat, [string] $Trusted) {
+    $note = " Unattended (#2770): nobody can answer a permission prompt, so call every fleet script from the trusted folder $Trusted as powershell -NoProfile -File $Trusted/<name>.ps1 <arguments>, typed out in full, with no pipe or other command after it (no | head, no | Select-Object: read the whole output). <trusted> in your role file means $Trusted."
+    if ($Seat -in 'review', 'qa') { $note += " A relative scripts/fleet/<name>.ps1 is the pull request's own copy and is refused, and cargo, Gradle and heavy.ps1 are refused too: judge the branch from CI's results." }
+    return $note
 }
 
 # Why review and QA can't start, or $null (#2621): with no usable trusted folder their guard asks for every fleet
@@ -941,14 +968,63 @@ function ConvertTo-UtcTimestamp($Value) {
     if ([datetime]::TryParse("$Value", [Globalization.CultureInfo]::InvariantCulture, [Globalization.DateTimeStyles]::AdjustToUniversal -bor [Globalization.DateTimeStyles]::AssumeUniversal, [ref] $t)) { return $t }
     return $null
 }
-# Has the seat in $SessionDir taken its first prompt (#2641)? True when a session file written since $Launch
-# holds an assistant entry (in its tail) whose timestamp is after $Launch. Only the last $TailBytes of each such file are
-# read (the files run to tens of MB), so the first line of the tail may be cut and is skipped. Reads no
-# content beyond the two fields; nothing is printed.
-function Test-SeatTookPrompt([string] $SessionDir, [datetime] $Launch, [int[]] $TailSizes = @(262144, 16777216)) {
+# Does a line of $Lines (from index $From) hold an assistant entry stamped after $Launch? Lines that aren't JSON are skipped.
+function Test-AssistantLineAfter([string[]] $Lines, [int] $From, [datetime] $Launch) {
+    for ($i = $From; $i -lt $Lines.Count; $i++) {
+        if ($Lines[$i] -notmatch '"type":\s*"assistant"') { continue }
+        try { $o = $Lines[$i] | ConvertFrom-Json -ErrorAction Stop } catch { continue }
+        if ($o.type -ne 'assistant' -or -not $o.timestamp) { continue }
+        $t = ConvertTo-UtcTimestamp $o.timestamp
+        if ($t -and $t -gt $Launch.ToUniversalTime()) { return $true }
+    }
+    return $false
+}
+# Has the seat in $SessionDir taken its first prompt (#2641)? True when a session file the seat owns holds an assistant
+# entry whose timestamp is after $Launch. Owned (#2753): the resumed session's own <$OwnId>.jsonl ($OwnId is checked to
+# be a GUID before it is joined into a path), or a file created at or after $Launch (a fresh start, or a resume that
+# forks into a new file, writes one); another session's older file written to after the launch does not count. Known
+# limit: a second session started in the same folder during the wait creates such a file too, and counts (only
+# `-Restart lead`, whose folder is the repo root, shares its folder; #2773).
+# $State (#2754), a hashtable kept for one watch and emptied when the seat is launched again, makes each poll read only
+# the bytes appended since the last: it holds each file's offset after its last complete line, and '_bytes', the total
+# read. A file's first look reads its tail ($TailSizes, a bigger one when the small one holds no match: one large entry
+# after the assistant's must not hide it; the first line of a cut tail is skipped); a file that shrank is looked at
+# afresh. Without $State every call is a first look. Reads no content beyond two fields; nothing is printed.
+function Test-SeatTookPrompt([string] $SessionDir, [datetime] $Launch, [string] $OwnId = '', [hashtable] $State = $null,
+    [int[]] $TailSizes = @(262144, 16777216)) {
     if (-not $SessionDir -or -not (Test-Path -LiteralPath $SessionDir)) { return $false }
-    foreach ($f in @(Get-ChildItem -LiteralPath $SessionDir -Filter '*.jsonl' -File | Where-Object { $_.LastWriteTimeUtc -ge $Launch })) {
-        # A bigger tail when the small one holds no match: one large entry after the assistant's must not hide it.
+    $ownName = if ($OwnId -match '^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$') { "$OwnId.jsonl" } else { '' }
+    if ($null -eq $State) { $State = @{} }
+    $launchUtc = $Launch.ToUniversalTime()
+    $files = @(Get-ChildItem -LiteralPath $SessionDir -Filter '*.jsonl' -File | Where-Object {
+        $_.LastWriteTimeUtc -ge $Launch -and (($ownName -and $_.Name -ieq $ownName) -or $_.CreationTimeUtc -ge $Launch)
+    })
+    foreach ($f in $files) {
+        $rec = $State[$f.FullName]
+        try {
+            $fs = [IO.File]::Open($f.FullName, 'Open', 'Read', 'ReadWrite')
+            try {
+                $len = $fs.Length
+                if ($null -ne $rec -and $len -ge $rec -and ($len - $rec) -le $TailSizes[-1]) {
+                    # A later poll: only the appended bytes, from the offset after the last complete line.
+                    $n = [int]($len - $rec)
+                    if ($n -eq 0) { continue }
+                    $null = $fs.Seek($rec, 'Begin')
+                    $buf = New-Object byte[] $n
+                    $got = 0
+                    while ($got -lt $n) { $r = $fs.Read($buf, $got, $n - $got); if ($r -le 0) { break }; $got += $r }
+                    $State['_bytes'] = [long]$State['_bytes'] + $got
+                    $nl = [Array]::LastIndexOf($buf, [byte]10, $got - 1)
+                    if ($nl -lt 0) { continue }   # no complete line yet: the half entry is read again with the rest
+                    $text = [Text.Encoding]::UTF8.GetString($buf, 0, $nl + 1)
+                    # The offset moves only past lines without a match, so a repeat call still finds it.
+                    if (Test-AssistantLineAfter ($text -split "`n") 0 $Launch) { return $true }
+                    $State[$f.FullName] = [long]($rec + $nl + 1)
+                    continue
+                }
+            } finally { $fs.Dispose() }
+        } catch { continue }
+        # A first look (or a file that shrank): the tail, then a bigger one when it holds no match.
         foreach ($size in $TailSizes) {
             try {
                 $fs = [IO.File]::Open($f.FullName, 'Open', 'Read', 'ReadWrite')
@@ -959,17 +1035,13 @@ function Test-SeatTookPrompt([string] $SessionDir, [datetime] $Launch, [int[]] $
                     $buf = New-Object byte[] $n
                     $got = 0
                     while ($got -lt $n) { $r = $fs.Read($buf, $got, $n - $got); if ($r -le 0) { break }; $got += $r }
+                    $State['_bytes'] = [long]$State['_bytes'] + $got
                     $text = [Text.Encoding]::UTF8.GetString($buf, 0, $got)
+                    $nl = if ($got -gt 0) { [Array]::LastIndexOf($buf, [byte]10, $got - 1) } else { -1 }
+                    $State[$f.FullName] = [long]($len - $got + $nl + 1)   # after the last complete line
                 } finally { $fs.Dispose() }
             } catch { break }
-            $lines = $text -split "`n"
-            for ($i = $(if ($n -lt $len) { 1 } else { 0 }); $i -lt $lines.Count; $i++) {
-                if ($lines[$i] -notmatch '"type":\s*"assistant"') { continue }
-                try { $o = $lines[$i] | ConvertFrom-Json -ErrorAction Stop } catch { continue }
-                if ($o.type -ne 'assistant' -or -not $o.timestamp) { continue }
-                $t = ConvertTo-UtcTimestamp $o.timestamp
-                if ($t -and $t -gt $Launch.ToUniversalTime()) { return $true }
-            }
+            if (Test-AssistantLineAfter ($text -split "`n") $(if ($n -lt $len) { 1 } else { 0 }) $Launch) { return $true }
             if ($n -ge $len) { break }
         }
     }
@@ -1266,7 +1338,7 @@ function Get-WorktreeSettings([string] $Path, [string] $Seat) {
         Add-Guard $settings 'branch-settings-check.ps1' $checkFolder '*'
     }
     $listFolder = Get-SeatScriptFolder 'seat-permissions.json' $Seat
-    Add-SeatPermissions $settings ((Join-Path $listFolder 'seat-permissions.json') -replace '/', '\') $Seat (Get-TrustedFleetScripts)
+    Add-SeatPermissions $settings ((Join-Path $listFolder 'seat-permissions.json') -replace '/', '\') $Seat (Get-TrustedFleetScripts) $Unattended
     return ($settings | ConvertTo-Json -Depth 32)
 }
 
@@ -1454,7 +1526,7 @@ if ($Restart -and $Unattended) {
         $seatMcp = Get-SeatMcpPath $Restart
         $preview = Get-SeatClaudeArgs $Restart $roles[$Restart] $PermissionMode (Get-SeatModel $Restart) $file $resumeId $true $seatMcp
         foreach ($w in $leftover) { Write-Host "  would close the crashed seat's leftover window (PowerShell pid $w)" }
-        Write-Host "  would write $file with $(Get-SeatSettings $Restart (Get-UserSettingsPath) $projectSettings)"
+        Write-Host "  would write $file with $(Get-SeatSettings $Restart (Get-UserSettingsPath) $projectSettings $true)"
         Write-Host "  would write $seatMcp with the synapse server and --channels $(Get-SeatChannels $Restart)"
         Write-Host "  would start mailbot.$Restart unattended in $seatDir, $resumeText, running:"
         Write-Host "    claude $(($preview | ForEach-Object { ConvertTo-Quoted $_ }) -join ' ') $(ConvertTo-Quoted ($loop + $unattendedNote))"
@@ -1487,7 +1559,7 @@ if ($DryRun) {
         $seatModel = Get-SeatModel $seat
         $modelText = if ($seatModel) { $seatModel } else { 'account default' }
         Write-Host "  would start mailbot.$seat ($($roles[$seat]), model: $modelText) in $dir ($state)"
-        Write-Host "    with --strict-mcp-config --mcp-config $(Get-SeatMcpPath $seat) (synapse, --channels $(Get-SeatChannels $seat)) --settings $(Get-SeatSettingsFile $seat): $(Get-SeatSettings $seat (Get-UserSettingsPath) $projectSettings)"
+        Write-Host "    with --strict-mcp-config --mcp-config $(Get-SeatMcpPath $seat) (synapse, --channels $(Get-SeatChannels $seat)) --settings $(Get-SeatSettingsFile $seat): $(Get-SeatSettings $seat (Get-UserSettingsPath) $projectSettings $isUnattended)"
     }
     exit 0
 }
@@ -1653,11 +1725,14 @@ function Start-SeatWindow([string] $seat, [string] $ResumeId) {
     $claudeArgs = Get-SeatClaudeArgs $seat $roles[$seat] $PermissionMode (Get-SeatModel $seat) $settingsFile $ResumeId $isUnattended $seatMcp
     $prompt = if ($isUnattended) { $loop + $unattendedNote } else { $loop }
     $trustedUsable = Get-UsableTrustedScripts
-    if ($trustedUsable) { $prompt += " The trusted copy of scripts/fleet is $trustedUsable (also in the MAILCRANE_FLEET_TRUSTED environment variable): run ready.ps1, emu.ps1, record-goldens.ps1 and clear.ps1 as $trustedUsable/<name>.ps1, typed out as that literal path, never through a variable or a relative path, for no prompt. Review and QA seats run heavy.ps1 the same way ($trustedUsable/heavy.ps1): the guard refuses their relative scripts/fleet/heavy.ps1. lychee runs only as lychee --offline --config $trustedUsable/lychee.toml <path>." }
+    $trustedLine = if ($trustedUsable) { " The trusted copy of scripts/fleet is $trustedUsable (also in the MAILCRANE_FLEET_TRUSTED environment variable): run ready.ps1, emu.ps1, record-goldens.ps1 and clear.ps1 as $trustedUsable/<name>.ps1, typed out as that literal path, never through a variable or a relative path, for no prompt. Review and QA seats run heavy.ps1 the same way ($trustedUsable/heavy.ps1): the guard refuses their relative scripts/fleet/heavy.ps1. lychee runs only as lychee --offline --config $trustedUsable/lychee.toml <path>." } else { '' }
+    # An unattended seat gets one instruction, not two (#2770): the powershell -NoProfile -File form, and for review and QA no heavy.ps1.
+    if ($isUnattended -and $trustedUsable -and $seat -in 'review', 'qa') { $trustedLine = " The trusted copy of scripts/fleet is $trustedUsable (also in the MAILCRANE_FLEET_TRUSTED environment variable)." + (Get-UnattendedTrustedNote $seat $trustedUsable) + " lychee runs only as lychee --offline --config $trustedUsable/lychee.toml <path>." }
+    $prompt += $trustedLine
     $cacheText = if ($useSccache) {
         "`$env:RUSTC_WRAPPER = 'sccache'; `$env:SCCACHE_DIR = $(ConvertTo-Quoted $sccacheDir); `$env:SCCACHE_CACHE_SIZE = '8G'"
     } else { '' }
-    $command = New-SeatWindowCommand $seat $claudeArgs $prompt $target $cacheText
+    $command = New-SeatWindowCommand $seat $claudeArgs $prompt $target $cacheText $isUnattended
     $encoded = [Convert]::ToBase64String([Text.Encoding]::Unicode.GetBytes($command))
     Start-Process powershell -WorkingDirectory $dir -ArgumentList @('-NoExit', '-EncodedCommand', $encoded) | Out-Null
     if ($script:startedSeats -notcontains $seat) { $script:startedSeats += $seat }
@@ -1715,11 +1790,12 @@ else { foreach ($seat in $Seats) { $watch[$seat] = 'no-baseline' } }
 # #2641: with -Restart, a running seat the bus lists must also have taken its first prompt: a session file of its
 # folder gets an assistant entry after the launch within 120 s more. The bus lists a seat that sits at a prompt.
 $extraWait = 120
+$promptState = @{}   # per watch (#2754): what each session file's last poll scanned
 if ($Restart -and $baselineRead) {
     $running = @($Seats | Where-Object { $watch[$_] -in 'up', 'up-unchecked' })
     if ($running.Count -gt 0) {
         Write-Host "  checking that $(@($running | ForEach-Object { "mailbot.$_" }) -join ', ') took its first prompt (up to $extraWait s)..."
-        $still = @(Wait-SeatsTookPrompt $running $extraWait { param($seat) Test-SeatTookPrompt (Get-SessionDir $(if ($seat -eq 'lead') { $root } else { Join-Path $root ".worktrees\$seat" })) $launchedAt })
+        $still = @(Wait-SeatsTookPrompt $running $extraWait { param($seat) Test-SeatTookPrompt (Get-SessionDir $(if ($seat -eq 'lead') { $root } else { Join-Path $root ".worktrees\$seat" })) $launchedAt $resumeId $promptState })
         foreach ($seat in $still) { $watch[$seat] = 'no-prompt' }
         # #2736: an unattended restart whose resumed session never took its prompt starts a fresh one in the same run
         # (the hour's limit is already spent by this run), and checks that one the same way.
@@ -1731,10 +1807,10 @@ if ($Restart -and $baselineRead) {
             try {
                 $promptDir = Get-SessionDir $(if ($Restart -eq 'lead') { $root } else { Join-Path $root ".worktrees\$Restart" })
                 $retry = Invoke-FreshStartRetry $Restart $launchedAt $resumeId $retryWatch $extraWait `
-                    { Get-HeavyHolder } { param($at) Test-SeatTookPrompt $promptDir $at } { param($seat) Close-SeatWindowOnly $seat } `
-                    { @(Get-SeatProcesses (Get-FleetProcessList '') | ForEach-Object { $_.pid }) } { param($seat) Start-SeatWindow $seat '' } `
+                    { Get-HeavyHolder } { param($at) Test-SeatTookPrompt $promptDir $at $resumeId $script:promptState } { param($seat) Close-SeatWindowOnly $seat } `
+                    { @(Get-SeatProcesses (Get-FleetProcessList '') | ForEach-Object { $_.pid }) } { param($seat) $script:promptState = @{}; Start-SeatWindow $seat '' } `
                     { param($before) Watch-SeatProcesses @($Restart) $before $retryWatch { Get-FleetProcessList '' } -Bus { Get-BusOnline } } `
-                    { param($at) Wait-SeatsTookPrompt @($Restart) $extraWait { param($seat) Test-SeatTookPrompt $promptDir $at } } `
+                    { param($at) Wait-SeatsTookPrompt @($Restart) $extraWait { param($seat) Test-SeatTookPrompt $promptDir $at '' $script:promptState } } `
                     { [datetime]::UtcNow } { param($text, $color) if ($color) { Write-Host $text -ForegroundColor $color } else { Write-Host $text } }
                 $resumeId = $retry.ResumeId
                 $launchedAt = $retry.LaunchedAt

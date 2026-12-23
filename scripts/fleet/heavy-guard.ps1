@@ -321,6 +321,41 @@ function Test-HeavyCommand([string]$Text) {
     return $false
 }
 
+# An unattended review or QA seat (start-fleet -Unattended sets MAILCRANE_UNATTENDED=1, #2770) has nobody to answer a
+# prompt, so a call that would ask is refused with the command to run instead: a relative scripts/fleet/<name> (the PR
+# branch's copy) and a trusted script with a pipe or other operator after it (the allow rule matches only the whole
+# command) both end in a prompt otherwise. Returns the refusal text, or $null when the call is neither.
+# True when a part of the command runs a trusted .ps1 or .sh (directly or as powershell -File): a read of one is not a call.
+function Get-UnattendedTrustedCall([string[]]$Parts, [string]$Dir) {
+    foreach ($part in $Parts) {
+        $w = @($part.Trim() -split '\s+' | Where-Object { $_ })
+        if ($w.Count -eq 0) { continue }
+        if ((Test-InTrusted $w[0] $Dir) -and $w[0] -match '\.(ps1|sh)$') { return $true }
+        if (Test-TrustedPowerShellRun $part $Dir) { return $true }
+    }
+    return $false
+}
+function Get-UnattendedFleetHint([string]$Text, [string]$Trusted, [bool]$WouldAsk = $true) {
+    $dir = ConvertTo-TrustedDir $Trusted
+    if (-not $dir) { return $null }
+    $parts = @(Get-CommandParts $Text | Where-Object { $_.Trim() })
+    $rel = [regex]::Match($Text, '(?i)(?:^|[\s"''=/\\])(?:\./|\.\\)?scripts[/\\]fleet[/\\]([A-Za-z0-9_./-]+\.(?:ps1|sh))')
+    $viaTrusted = $Text.Replace('\', '/').IndexOf($dir, [StringComparison]::OrdinalIgnoreCase) -ge 0
+    if ($WouldAsk -and $rel.Success -and -not $viaTrusted) {
+        $name = $rel.Groups[1].Value
+        $run = if ($name.EndsWith('.sh')) { "$dir$name <arguments>" } else { "powershell -NoProfile -File $dir$name <arguments>" }
+        return "Refused (#2770): this seat is unattended and has a pull request branch checked out, so a relative scripts/fleet/$name would be the branch's own copy, and a prompt would hang with nobody to answer it. " +
+            "Run the trusted copy, typed out in full, with the same arguments and no pipe or other command after it: $run   " +
+            "The form works for the scripts this seat is allowed (wake-gate, findings, merge-check, qa/*, ...); heavy.ps1 and heavy.sh are refused on unattended review and QA, so judge the branch from CI. " +
+            "Example: powershell -NoProfile -File ${dir}wake-gate.ps1 -Seat $($env:DEV_SYNC_SEAT -replace '^mailbot\.', '') -Woken"
+    }
+    if ($viaTrusted -and $parts.Count -gt 1 -and (Get-UnattendedTrustedCall $parts $dir)) {
+        return "Refused (#2770): this seat is unattended, and a trusted fleet script followed by a pipe or another command (| head, | Select-Object, && ..., ;) matches no pre-approved rule, so it would wait for a prompt nobody answers. " +
+            "Run the script alone, typed out in full, with no pipe: powershell -NoProfile -File ${dir}<name>.ps1 <arguments>   Read the whole output, or run the filter as a separate command afterwards."
+    }
+    return $null
+}
+
 # Tests call the functions above directly (scripts/fleet/test-heavy.ps1).
 if ($env:MAILCRANE_HEAVY_GUARD_LIB -eq '1') { return }
 # Not a fleet seat: the fleet's rules don't bind anyone else.
@@ -354,7 +389,17 @@ if (Test-HeavyCommand $text) {
         'cargo fmt, cargo check and scripts/fleet/prepush are not affected.')
     exit 2
 }
+$unattendedSeat = $env:MAILCRANE_UNATTENDED -eq '1' -and $env:DEV_SYNC_SEAT -in $script:BranchBuildSeats
+if ($unattendedSeat) {
+    $hint = Get-UnattendedFleetHint $text $env:MAILCRANE_FLEET_TRUSTED (Test-BranchBuildCommand $text $env:DEV_SYNC_SEAT)
+    if ($hint) { [Console]::Error.WriteLine($hint); exit 2 }
+}
 if (Test-BranchBuildCommand $text $env:DEV_SYNC_SEAT) {
+    if ($unattendedSeat) {
+        [Console]::Error.WriteLine('Refused (#2770, #2621): this seat is unattended and judges a branch it did not write from CI results, so a command that could run the branch''s build tools, scripts or tests (it may be a build tool, a shell or interpreter, or a script outside the trusted copy; the check fails closed) is refused instead of asking. ' +
+            'Use gh pr checks and the run''s logs, and ' + $(if ($env:MAILCRANE_FLEET_TRUSTED) { 'run fleet scripts as powershell -NoProfile -File <trusted>/<name>.ps1 <arguments> from the trusted folder (' + $env:MAILCRANE_FLEET_TRUSTED + '), with no pipe.' } else { 'note that no trusted folder is set (MAILCRANE_FLEET_TRUSTED is empty), so no fleet script can run here: post in alerts and stop.' }))
+        exit 2
+    }
     # The hook's "ask" decision (code.claude.com/docs/en/hooks, PreToolUse decision control): a prompt, in every
     # permission mode; auto mode's classifier doesn't decide it.
     $reason = "Asks every time on the review and QA seats (#2621): this may run a build tool, a shell or interpreter, or a " +
