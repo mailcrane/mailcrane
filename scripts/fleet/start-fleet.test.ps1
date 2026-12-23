@@ -644,22 +644,26 @@ $copied = @(
     'Bash(C:/Users/Seat/fleet-trusted/scripts/fleet/ready.ps1 *)', 'Bash(powershell -File C:/Users/Seat/fleet-trusted/scripts/fleet/emu.ps1)',
     'Bash(C:/Users/Seat/fleet-trusted/scripts/fleet-evil/x.ps1)', 'Bash(C:/other/C:/Users/Seat/fleet-trusted/scripts/fleet/x.ps1)',
     $null, 42, 'Read(scripts/fleet/*)', 'Bash(gh pr view *)',
-    'Bash(powershell -File scripts/*)', 'Bash(bash ./scripts/f*/x.sh)', 'Bash(*/fleet/*)'
+    'Bash(powershell -File scripts/*)', 'Bash(bash ./scripts/f*/x.sh)', 'Bash(*/fleet/*)',
+    'Bash', 'PowerShell', 'Bash(*)', 'Bash(powershell -File *)', 'Bash(pwsh *)', 'Bash(*.ps1 *)', 'Bash(*ready.ps1*)',
+    'Bash(scripts/fl*/x)', 'Bash(sc*/fl*)', 'Bash(*/fleet*)', 'Bash(scripts/?leet/x)', 'Bash(C:/Users/Seat/fleet-trusted/scripts/fleet*)',
+    'Bash(git diff --stat *)', 'Bash(gh run list --limit *)'
 )
 function New-CopiedSettings { [pscustomobject]@{ permissions = [pscustomobject]@{ allow = @($copied); deny = @('Bash(x)') } } }
 $expectKept = @('Bash(git status)', 'Bash(C:/Users/Seat/fleet-trusted/scripts/fleet/ready.ps1 *)',
-    'Bash(powershell -File C:/Users/Seat/fleet-trusted/scripts/fleet/emu.ps1)', $null, 42, 'Read(scripts/fleet/*)', 'Bash(gh pr view *)')
+    'Bash(powershell -File C:/Users/Seat/fleet-trusted/scripts/fleet/emu.ps1)', $null, 42, 'Read(scripts/fleet/*)', 'Bash(gh pr view *)',
+    'Bash(git diff --stat *)', 'Bash(gh run list --limit *)')
 foreach ($seat in 'review', 'qa') {
     $s = New-CopiedSettings
     $n = Remove-RelativeFleetAllow $s $seat $tr
-    Check ($n -eq 13) "$seat`: 13 copied scripts/fleet lines dropped (got $n)"
+    Check ($n -eq 25) "$seat`: 25 copied scripts/fleet lines dropped (got $n)"
     Check ((@($s.permissions.allow) | ForEach-Object { "$_" }) -join '|' -ceq (($expectKept | ForEach-Object { "$_" }) -join '|')) "$seat`: the other lines stay, in order (got $(@($s.permissions.allow) -join '|'))"
-    Check ($script:droppedFleetLines.Count -eq 13) "$seat`: the dropped lines are kept for the warning"
+    Check ($script:droppedFleetLines.Count -eq 25) "$seat`: the dropped lines are kept for the warning"
     Check ((Remove-RelativeFleetAllow $s $seat $tr) -eq 0) "$seat`: a second run changes nothing"
     # No usable trusted folder: every scripts/fleet line goes, the trusted-looking ones too.
     $s = New-CopiedSettings
     $n = Remove-RelativeFleetAllow $s $seat ''
-    Check ($n -eq 15) "$seat`: with no trusted folder all 15 scripts/fleet lines go (got $n)"
+    Check ($n -eq 27) "$seat`: with no trusted folder all 27 unsafe lines go (got $n)"
 }
 foreach ($seat in 'lead', 'dev1', 'dev2', 'docs', '') {
     $s = New-CopiedSettings
@@ -676,13 +680,17 @@ $h = [pscustomobject]@{
         [pscustomobject]@{ command = 'powershell -File C:/Users/Seat/fleet-trusted/scripts/fleet/heavy-guard.ps1' },
         [pscustomobject]@{ command = 'bash "$CLAUDE_PROJECT_DIR/scripts/fleet/g.sh"' },
         [pscustomobject]@{ command = 'C:/Users/Alex/Documents/mailcrane/scripts/fleet/g.ps1' },
+        [pscustomobject]@{ command = 'powershell -File C:/Users/Seat/fleet-trusted/scripts/fleet-evil/x.ps1' },
+        [pscustomobject]@{ command = 'powershell -File C:/other/C:/Users/Seat/fleet-trusted/scripts/fleet/x.ps1' },
         [pscustomobject]@{ command = 'node'; args = @('.\scripts\fleet\x.mjs') }) }) }
     mcpServers = [pscustomobject]@{ a = [pscustomobject]@{ command = 'bash'; args = @('./scripts/fleet/mcp.sh') }; b = [pscustomobject]@{ command = 'synapse' } }
 }
 $rep = @(Get-RelativeFleetCommand $h $tr)
-Check ($rep.Count -eq 5) "a relative or absolute hook (4) and MCP server (1) are reported (got $($rep.Count): $($rep -join ' | '))"
+Check ($rep.Count -eq 7) "a relative, absolute or look-alike hook (6) and MCP server (1) are reported (got $($rep.Count): $($rep -join ' | '))"
 Check (@(Get-RelativeFleetCommand ([pscustomobject]@{})).Count -eq 0) 'no hooks, nothing reported'
-Check (@($h.hooks.PreToolUse[0].hooks).Count -eq 5) 'reporting drops no hook'
+Check (@($h.hooks.PreToolUse[0].hooks).Count -eq 7) 'reporting drops no hook'
+# The per-seat messages must reach the console: the caller silences warnings for every seat after the first (review).
+Check ($fn -notmatch 'Write-Warning "start-fleet: (dropped|mailbot)' -and $fn -match '(?s)Write-Host "start-fleet: dropped.*Write-Host "start-fleet: mailbot') 'the #2711 messages are Write-Host, not warnings the caller silences'
 # Wired into Get-WorktreeSettings, before the seat list is added; the shipped list holds no broad line.
 $fn = [regex]::Match($src, '(?s)function Get-WorktreeSettings.*?\n}').Value
 Check ($fn -match '(?s)Remove-RelativeFleetAllow \$settings \$Seat \(Get-UsableTrustedScripts\).*Add-SeatPermissions') 'the drop runs before the seat list is added'

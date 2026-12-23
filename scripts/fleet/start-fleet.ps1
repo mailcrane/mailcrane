@@ -319,25 +319,54 @@ function Expand-TrustedPlaceholder([string[]] $Patterns, [string] $TrustedDir) {
 # trusted folder; lines under it stay (compared as a folder prefix, not a substring), and with no usable trusted folder
 # ($TrustedDir empty) every such line goes. A harmless line such as `Bash(git log -- scripts/fleet/*)` is dropped too:
 # the check does not try to tell commands apart. seat-permissions.json's {trusted} lines are added afterwards, so they are
-# not touched. Other entries keep their order; a missing, null or non-string entry is left alone. Returns the count.
+# not touched. Also dropped, as they would run it with no prompt: a whole-tool `Bash`/`PowerShell`, a wildcard command or
+# script name, and an interpreter with only flags and a wildcard (Test-UnsafeAllowLine). Other entries keep their order;
+# a missing, null or non-string entry is left alone. Returns the count. Covers the copied settings.local.json only: the
+# branch's own .claude/settings.json and the user settings are not read here (#2771).
 # What names the checkout's fleet scripts: scripts/fleet, or a glob that reaches it (scripts/*, scripts/f*, */fleet/*).
 $script:fleetPathPattern = '(?i)scripts/(fleet|f?\*)|\*/fleet/'
+# The trusted folder as a bounded pattern ('' when it isn't a drive path): it starts at a token boundary and ends at "/",
+# white space, a quote or ")" , never at "*" (`<trusted>*` also matches sibling folders) or a longer name.
+function Get-TrustedPrefixPattern([string] $TrustedDir) {
+    $trusted = ($TrustedDir -replace '\\', '/').TrimEnd('/')
+    if ($trusted -notmatch '^[A-Za-z]:/') { return '' }
+    return '(?<![^\s("''])' + [regex]::Escape($trusted) + '(?=/|[\s"'')]|$)'
+}
+# Can $Line (a Bash or PowerShell allow line, already without the trusted folder, slashes forward) run a script of the
+# checkout? Yes when it names scripts/fleet or a glob that reaches it; a path with a wildcard segment that can match
+# "scripts" or "fleet" (scripts/fl*, sc*/fleet, */fleet*, scripts/?leet); a wildcard script name (*.ps1, *ready.ps1*);
+# a wildcard command (`Bash(*)`); or an interpreter with nothing but flags and a wildcard (`Bash(powershell -File *)`).
+function Test-UnsafeAllowLine([string] $Line) {
+    if ($Line -match '^(Bash|PowerShell)$') { return $true }   # a whole-tool allow
+    if ($Line -match $script:fleetPathPattern) { return $true }
+    $inner = if ($Line -match '^(?:Bash|PowerShell)\((.*)\)$') { $Matches[1] } else { $Line }
+    if ($inner.Trim() -eq '' -or $inner.TrimStart().StartsWith('*')) { return $true }
+    if ($inner -match '^\s*(powershell|pwsh|bash|sh|cmd|node|python3?|npm|npx|make)(\.exe)?(\s+-{1,2}[A-Za-z]+)*(\s+\*)?\s*$') { return $true }
+    foreach ($tok in @($inner -split '[\s"''()]+' | Where-Object { $_ -match '[*?]' })) {
+        if ($tok -match '(?i)\.(ps1|sh)') { return $true }
+        if ($tok -notmatch '/') { continue }
+        foreach ($seg in @($tok -split '/' | Where-Object { $_ -match '[*?]' })) {
+            $re = '^' + ([regex]::Escape($seg) -replace '\\\*', '.*' -replace '\\\?', '.') + '$'
+            if ('scripts' -match $re -or 'fleet' -match $re) { return $true }
+        }
+    }
+    return $false
+}
 function Remove-RelativeFleetAllow($Settings, [string] $Seat, [string] $TrustedDir) {
     if ($Seat -notin 'review', 'qa') { return 0 }
     $perm = $Settings.PSObject.Properties['permissions']
     if (-not $perm -or $perm.Value -isnot [pscustomobject]) { return 0 }
     $allow = $perm.Value.PSObject.Properties['allow']
     if (-not $allow -or $null -eq $allow.Value) { return 0 }
-    $trusted = ($TrustedDir -replace '\\', '/').TrimEnd('/')
-    $own = if ($trusted -match '^[A-Za-z]:/') { '(?<![^\s("''])' + [regex]::Escape($trusted) + '(?=/|[\s"'')*]|$)' } else { '' }
+    $own = Get-TrustedPrefixPattern $TrustedDir
     $kept = [Collections.Generic.List[object]]::new()
     $dropped = 0
     $script:droppedFleetLines = [Collections.Generic.List[string]]::new()
     foreach ($line in @($allow.Value)) {
-        if ($line -is [string] -and $line -match '^(Bash|PowerShell)\(') {
+        if ($line -is [string] -and $line -match '^(Bash|PowerShell)(\(|$)') {
             $norm = $line -replace '\\', '/'
             if ($own) { $norm = [regex]::Replace($norm, $own, '', 'IgnoreCase') }
-            if ($norm -match $script:fleetPathPattern) { $dropped++; $script:droppedFleetLines.Add($line); continue }
+            if (Test-UnsafeAllowLine $norm) { $dropped++; $script:droppedFleetLines.Add($line); continue }
         }
         $kept.Add($line)
     }
@@ -349,8 +378,8 @@ function Remove-RelativeFleetAllow($Settings, [string] $Seat, [string] $TrustedD
 # as "where: command" strings, for the start's warning. Not dropped: the lead decides.
 function Test-NamesCheckoutFleet([string] $Text, [string] $TrustedDir) {
     $norm = $Text -replace '\\', '/'
-    $trusted = ($TrustedDir -replace '\\', '/').TrimEnd('/')
-    if ($trusted -match '^[A-Za-z]:/') { $norm = [regex]::Replace($norm, [regex]::Escape($trusted), '', 'IgnoreCase') }
+    $own = Get-TrustedPrefixPattern $TrustedDir
+    if ($own) { $norm = [regex]::Replace($norm, $own, '', 'IgnoreCase') }
     return ($norm -match $script:fleetPathPattern)
 }
 function Get-RelativeFleetCommand($Settings, [string] $TrustedDir = '') {
@@ -1147,9 +1176,10 @@ function Get-WorktreeSettings([string] $Path, [string] $Seat) {
     Add-Guard $settings 'close-guard.ps1' (Get-SeatScriptFolder 'close-guard.ps1' $Seat)
     $listFolder = Get-SeatScriptFolder 'seat-permissions.json' $Seat
     $relDropped = Remove-RelativeFleetAllow $settings $Seat (Get-UsableTrustedScripts)
-    if ($relDropped -gt 0) { Write-Warning "start-fleet: dropped $relDropped copied allow line(s) naming scripts/fleet from mailbot.$Seat's settings; it runs the trusted copy only (#2711): $($script:droppedFleetLines -join '  ')" }
+    # Write-Host, not Write-Warning: the caller silences warnings (3>$null) for every seat after the first, and these are per seat.
+    if ($relDropped -gt 0) { Write-Host "start-fleet: dropped $relDropped copied allow line(s) that could run the checkout's scripts/fleet from mailbot.$Seat's settings; it runs the trusted copy only (#2711): $($script:droppedFleetLines -join '  ')" -ForegroundColor Yellow }
     if ($Seat -in 'review', 'qa') {
-        foreach ($c in Get-RelativeFleetCommand $settings (Get-UsableTrustedScripts)) { Write-Warning "start-fleet: mailbot.$Seat's copied settings hold a worktree-relative scripts/fleet command (#2711): $c" }
+        foreach ($c in Get-RelativeFleetCommand $settings (Get-UsableTrustedScripts)) { Write-Host "start-fleet: mailbot.$Seat's copied settings hold a command that names the checkout's scripts/fleet (#2711): $c" -ForegroundColor Yellow }
     }
     Add-SeatPermissions $settings ((Join-Path $listFolder 'seat-permissions.json') -replace '/', '\') $Seat (Get-TrustedFleetScripts)
     return ($settings | ConvertTo-Json -Depth 32)
