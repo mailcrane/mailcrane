@@ -33,7 +33,7 @@ activity, while waiting on someone), READY-TO-QUEUE, and UNQUEUED (ready to queu
 not in the merge queue: a stuck auto-queue or a lapsed app token; #951, rule 120)
 (cleared at the head, green, QA done or not needed, not queued).
 
-In the ALERTS table (sweep-alerts.ps1), each failing the sweep and in `-Out json`'s `alerts`: SEAT-BLOCKED (#1464: a
+In the ALERTS table (sweep-alerts.ps1), each failing the sweep and in `-Out json`'s `alerts`: GAP and REPORT DUE (#2640: over 60 min since the previous live sweep, and a 07:00 UTC inside that gap), SEAT-BLOCKED (#1464: a
 running seat with a board item In progress whose newest session log ends with a tool call with no result for over
 20 min; a seat waiting on a foreground sub-agent is judged by that sub-agent's newest transcript, #2521), MAIN PUSH FAILED (#1464: the newest completed ci.yml push run on main didn't succeed; its sha and failing
 job), QUEUE BLOCKED

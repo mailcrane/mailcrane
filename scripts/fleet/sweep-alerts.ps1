@@ -462,7 +462,7 @@ function Get-GapRows([Nullable[datetime]] $Previous, [datetime] $At) {
     if ($d -le $now) {
         $missed = [int][math]::Floor(($now - $d).TotalDays) + 1
         $count = if ($missed -gt 1) { "$missed missed; the newest one" } else { 'the one' }
-        $rows += New-AlertRow 'REPORT DUE' '' "the daily report was due during the gap ($count at 07:00 UTC): run scripts/fleet/pr-sweep.ps1 -Report -Edition daily"
+        $rows += New-AlertRow 'REPORT DUE' '' "the daily report was due during the gap ($count at 07:00 UTC); if it did not go out, run scripts/fleet/pr-sweep.ps1 -Report -Edition daily"
     }
     return $rows
 }
