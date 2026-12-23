@@ -75,7 +75,12 @@ foreach ($pair in @(@('ci.yml', $ci), @('cache-warm.yml', $warm))) {
         Check ($pair[1] -match "gradle-retry\.sh \d+ -- cargo xtask ci --strict --only $t\b") "$($pair[0]) wraps $t"
     }
 }
-Check ($ci -match 'gradle-retry\.sh 60 -- cargo xtask ci --strict --only android-release') 'ci.yml wraps android-release'
+Check ($ci -match 'gradle-retry\.sh 60 -- cargo xtask ci --strict --only android-release\s*\n\s+env:\s*\n\s+ANDROID_NDK_HOME:') 'ci.yml wraps android-release and keeps its env'
+foreach ($pair in @(@('ci.yml', $ci), @('cache-warm.yml', $warm))) {
+    $all = [regex]::Matches($pair[1], '(?m)^[^#\n]*--only android-').Count
+    $wrapped = [regex]::Matches($pair[1], '(?m)^[^#\n]*gradle-retry\.sh \d+ -- cargo xtask ci [^\n]*--only android-').Count
+    Check ($all -eq $wrapped) "$($pair[0]): $all --only android-* uses, $wrapped wrapped"
+}
 
 # Part 2: the script, with a fake gradlew.
 $bash = @(Get-Command bash -ErrorAction SilentlyContinue | Select-Object -First 1 -ExpandProperty Source)
