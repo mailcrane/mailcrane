@@ -804,7 +804,7 @@ function Update-TrustedFleet([string] $Repo, [string] $TrustedRoot, [string] $Re
         if ($LASTEXITCODE -ne 0) { throw "git archive of $Ref failed" }
         Expand-Archive -LiteralPath $zip -DestinationPath $stage -Force
         Remove-Item -LiteralPath $zip -Force
-        if (-not (Test-TrustedCopyComplete $stage)) { throw "$Ref has no scripts/fleet with ready.ps1, emu.ps1, record-goldens.ps1, clear.ps1, heavy.ps1, lychee.toml, heavy-guard.ps1, close-guard.ps1 and seat-permissions.json" }
+        if (-not (Test-TrustedCopyComplete $stage)) { throw "$Ref has no scripts/fleet with ready.ps1, emu.ps1, record-goldens.ps1, clear.ps1, heavy.ps1, lychee.toml, heavy-guard.ps1, close-guard.ps1, seat-permissions.json and branch-settings-check.ps1" }
         [IO.File]::WriteAllText((Join-Path $stage 'scripts\fleet\.trusted-copy'), "$sha`n", (New-Object Text.UTF8Encoding $false))
         # The copy in place is checked against what was just extracted from the commit, file by file (names and
         # contents, the marker included), so an edited, added or deleted file is replaced at every start and
@@ -845,7 +845,7 @@ function Get-TreeFingerprint([string] $Root) {
 # warning (its allow line then names a file that isn't there, so that command fails rather than running branch code).
 function Test-TrustedCopyComplete([string] $TrustedRoot, [switch] $Restart) {
     # #2710: the guards and the permission list are read from the copy too, no longer from the main checkout.
-    $later = @('clear.ps1', 'heavy.ps1', 'lychee.toml', 'heavy-guard.ps1', 'close-guard.ps1', 'seat-permissions.json')
+    $later = @('clear.ps1', 'heavy.ps1', 'lychee.toml', 'heavy-guard.ps1', 'close-guard.ps1', 'seat-permissions.json', 'branch-settings-check.ps1')
     foreach ($n in @('ready.ps1', 'emu.ps1', 'record-goldens.ps1') + $later) {
         if (Test-Path -LiteralPath (Join-Path $TrustedRoot "scripts\fleet\$n") -PathType Leaf) { continue }
         if (-not ($Restart -and $n -in $later)) { return $false }
@@ -1380,6 +1380,12 @@ function Get-WorktreeSettings([string] $Path, [string] $Seat) {
     # can sit on any branch: a branch's guard would decide what review and QA may run.
     Add-Guard $settings 'heavy-guard.ps1' (Get-SeatScriptFolder 'heavy-guard.ps1' $Seat)
     Add-Guard $settings 'close-guard.ps1' (Get-SeatScriptFolder 'close-guard.ps1' $Seat)
+    # Review and QA run the PR branch, whose own .claude/settings.json Claude Code reads too (#2771): restored from main's before each call.
+    if ($Seat -in 'review', 'qa') {
+        $checkFolder = Get-BranchCheckFolder $Seat
+        # Every tool, not only the shell: the branch's allow lines and defaultMode apply to Edit, Write and MCP calls too.
+        Add-Guard $settings 'branch-settings-check.ps1' $checkFolder '*'
+    }
     $listFolder = Get-SeatScriptFolder 'seat-permissions.json' $Seat
     Add-SeatPermissions $settings ((Join-Path $listFolder 'seat-permissions.json') -replace '/', '\') $Seat (Get-TrustedFleetScripts) $Unattended
     return ($settings | ConvertTo-Json -Depth 32)
@@ -1399,11 +1405,18 @@ function Get-SeatScriptFolder([string] $Name, [string] $Seat = '') {
     return ((Join-Path $root 'scripts\fleet') -replace '\\', '/')
 }
 
+# Where branch-settings-check.ps1 is read from (#2771): the trusted copy only, never the main checkout (a branch's copy would
+# decide what review and QA may run). A start and a -Restart both stop when the copy lacks it (Get-SeatScriptFolder), before
+# anything is closed: a seat restarted without it would come back with its hook blocking every call while the restart
+# reported success, and its worktree would still hold the last PR's hooks.
+function Get-BranchCheckFolder([string] $Seat) {
+    return (Get-SeatScriptFolder 'branch-settings-check.ps1' $Seat)
+}
 # The fleet's guards as PreToolUse hooks, in the seats' local settings only, so the fleet's rules never
 # bind other contributors: heavy-guard.ps1 (#602, heavy jobs only through heavy.ps1) and close-guard.ps1
 # (#716, issues closed only through close-issue.ps1). Each runs the copy in $Folder: the trusted copy of
 # origin/main (#2710), or the main checkout's only as Get-SeatScriptFolder's fallback.
-function Add-Guard($Settings, [string] $Script, [string] $Folder) {
+function Add-Guard($Settings, [string] $Script, [string] $Folder, [string] $Matcher = 'Bash|PowerShell') {
     $guard = "$($Folder -replace '\\', '/')/$Script"
     # The line is read by a shell and by PowerShell: a path with one of these would be changed by either.
     if ($guard -match '[$`"]') { Stop-Fleet "the guard's path ($guard) holds a dollar sign, a backtick or a double quote, so its hook can't be written safely. Set MAILCRANE_TRUSTED_DIR to a folder whose path has none." }
@@ -1419,7 +1432,7 @@ function Add-Guard($Settings, [string] $Script, [string] $Folder) {
         type    = 'command'
         command = "powershell.exe -NoProfile -ExecutionPolicy Bypass -Command `"try { & '$guard'; exit [int](Get-Variable LASTEXITCODE -ValueOnly -ErrorAction SilentlyContinue) } catch [System.Management.Automation.CommandNotFoundException] { if ((Get-Variable _ -ValueOnly).Exception.CommandName -eq '$guard') { exit 2 } else { throw } }`""
     }
-    $group = [pscustomobject]@{ matcher = 'Bash|PowerShell'; hooks = @($hook) }
+    $group = [pscustomobject]@{ matcher = $Matcher; hooks = @($hook) }
     if (-not $Settings.PSObject.Properties['hooks']) {
         $Settings | Add-Member -NotePropertyName hooks -NotePropertyValue ([pscustomobject]@{})
     } elseif ($null -eq $Settings.hooks) {
@@ -1646,6 +1659,20 @@ try {
 # Every role's text, after the trusted copy is refreshed (#2710: the guards and the list are read from it, and $Seats is
 # narrowed by -Restart by now) and before any window opens, so a bad file stops the fleet with nothing started. A warning
 # (a missing or unreadable permission list) is the same for every role, so it's shown once.
+# The user's settings file is read by every seat and start-fleet's filter never sees it (#2771): a review or QA start
+# with a line or hook in it that runs a relative or fleet path, or a broad pattern, stops (exit 1), naming each one.
+# Nothing edits the file. The checker is the trusted copy's, not the checkout's.
+$checkFile = ''
+$checkSeat = @($Seats | Where-Object { $_ -in 'review', 'qa' }) | Select-Object -First 1
+if ($checkSeat) {
+    $checkFolder = Get-BranchCheckFolder $checkSeat
+    $checkFile = if ($checkFolder) { Join-Path ($checkFolder -replace '/', '\') 'branch-settings-check.ps1' } else { '' }
+    if ($checkFile) { . $checkFile }
+    $userProblems = if ($checkFile) { @(Get-UserSettingsProblems (Get-UserSettingsPath)) } else { @() }
+    if ($userProblems.Count -gt 0) {
+        Stop-Fleet ("the user settings let a branch's scripts run without a person, which mailbot.review and mailbot.qa would load (#2771). Remove or narrow:`n  " + ($userProblems -join "`n  "))
+    }
+}
 $worktreeSettings = @{}
 $warned = $false
 foreach ($s in $roles.Keys) {
@@ -1671,6 +1698,14 @@ function Initialize-Worktree([string] $Seat) {
         } else {
             Copy-Item (Join-Path $root $f) $dest -Force
         }
+    }
+    # The worktree sits on the last PR checked out, and Claude Code reads its .claude/settings.json at session start (#2771):
+    # main's copy goes back before the window opens, so a branch's hooks never load. Only when the checker was read.
+    if ($Seat -in 'review', 'qa' -and $script:checkFile) {
+        $r = Invoke-BranchSettingsCheck $wt 'origin/main'
+        foreach ($n in $r.Notes) { Write-Host "  mailbot.${Seat}: $n" }
+        # The branch's hooks and agent files load at session start and no PreToolUse hook can unload them: no window then.
+        if ($r.Failed -or $r.Unreadable) { Stop-Fleet "mailbot.${Seat}'s worktree still holds the last PR's .claude files ($($r.Notes -join '; ')); no window was opened. Fix that (a locked or read-only file, a missing origin/main) and start again." }
     }
     return $wt
 }
