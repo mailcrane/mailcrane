@@ -101,13 +101,18 @@ interface AppSettings {
      * "Hide message content outside the app" or the app lock is on. While the settings file was never
      * read it is true, so a failed read never shows them (#2716). One read of the file gives the whole
      * value, so the settings and whether they were read never come from two different reads.
+     *
+     * This default only combines the two switches and can't see a failed read: an implementation that
+     * reads a file, or wraps one that does, must override it (and [appLockSettings]) or it shows content
+     * while nothing was read.
      */
     val contentHidden: Flow<Boolean>
         get() = combine(hideContentOutsideApp, appLockEnabled) { hide, lock -> hide || lock }
 
     /**
      * The app lock's settings together, from one read of the settings file, with whether the file was
-     * read at all ([AppLockSettings.read], false while each setting gives its default: #2716).
+     * read at all ([AppLockSettings.read], false while each setting gives its default: #2716). The
+     * default reports every value as read: see [contentHidden] for who must override it.
      */
     val appLockSettings: Flow<AppLockSettings>
         get() =
