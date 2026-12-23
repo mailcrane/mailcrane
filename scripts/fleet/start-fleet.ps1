@@ -1706,12 +1706,19 @@ function Initialize-Worktree([string] $Seat) {
         # the one just written, and the hook (and this check) write this copy back over it. Same text, same bytes.
         $localSource = Get-SeatLocalSourcePath (Get-TrustedFleetRoot) $Seat
         New-Item -ItemType Directory -Force -Path (Split-Path $localSource -Parent) | Out-Null
-        $localTmp = "$localSource.tmp-$PID"
-        try {
-            [IO.File]::WriteAllText($localTmp, $worktreeSettings[$Seat], (New-Object Text.UTF8Encoding $false))
-            Move-Item -LiteralPath $localTmp -Destination $localSource -Force -ErrorAction Stop
-        } catch { Stop-Fleet "could not write mailbot.${Seat}'s filtered settings copy $localSource ($($_.Exception.Message)); no window was opened." }
-        finally { if (Test-Path -LiteralPath $localTmp) { Remove-Item -LiteralPath $localTmp -Force -ErrorAction SilentlyContinue } }
+        # And the Synapse wiring (#2796): the same bytes Copy-Item put in the worktree, from the main checkout.
+        $keep = @(@{ Dest = $localSource; Bytes = (New-Object Text.UTF8Encoding $false).GetBytes($worktreeSettings[$Seat]) })
+        foreach ($t in (Get-LocalRestoreTargets $localSource | Where-Object { $_.Rel -ne '.claude\settings.local.json' })) {
+            $keep += @{ Dest = $t.Source; Bytes = [IO.File]::ReadAllBytes((Join-Path $root $t.Rel)) }
+        }
+        foreach ($k in $keep) {
+            $localTmp = "$($k.Dest).tmp-$PID"
+            try {
+                [IO.File]::WriteAllBytes($localTmp, $k.Bytes)
+                Move-Item -LiteralPath $localTmp -Destination $k.Dest -Force -ErrorAction Stop
+            } catch { Stop-Fleet "could not write mailbot.${Seat}'s copy $($k.Dest) ($($_.Exception.Message)); no window was opened." }
+            finally { if (Test-Path -LiteralPath $localTmp) { Remove-Item -LiteralPath $localTmp -Force -ErrorAction SilentlyContinue } }
+        }
         $r = Invoke-BranchSettingsCheck $wt 'origin/main' $localSource
         foreach ($n in $r.Notes) { Write-Host "  mailbot.${Seat}: $n" }
         # The branch's hooks and agent files load at session start and no PreToolUse hook can unload them: no window then.

@@ -1762,6 +1762,37 @@ try { $hkOut = '{}' | & powershell -NoProfile -ExecutionPolicy Bypass -File (Joi
 Check ($hkCode -eq 2 -and ((Compare-Object ([IO.File]::ReadAllBytes($lsDest)) $lsWant -SyncWindow 0) -eq $null) -and ($hkOut -join ' ') -match 'restored start-fleet') 'the hook finds the filtered copy beside its trusted folder, restores it and refuses that call (#2776)'
  'with no filtered copy to restore from the branch''s file is reported, not touched (#2776)'
 Check ((Get-SeatLocalSourcePath 'C:\a\fleet-trusted' 'review') -ceq 'C:\a\fleet-trusted-local\review.settings.local.json') 'the filtered copy sits beside the trusted folder, named for the seat (#2776)'
+# #2796: the Synapse wiring (.mcp.json, .synapse/config.json) is put back the same way.
+$wsDir = Join-Path $tmp 'ws2796'
+New-Item -ItemType Directory -Force -Path $wsDir | Out-Null
+$wsMcp = '{"mcpServers":{"synapse":{"command":"node","args":["C:/syn/mcp.js"]}},"note":"caf\u00e9"}' + "`n"
+$wsCfg = '{"project":"mailcrane","id":"p-1"}' + "`n"
+[IO.File]::WriteAllText((Join-Path $wsDir 'review.mcp.json'), $wsMcp, $utf8)
+[IO.File]::WriteAllText((Join-Path $wsDir 'review.synapse-config.json'), $wsCfg, $utf8)
+Copy-Item -LiteralPath $lsSrc -Destination (Join-Path $wsDir 'review.settings.local.json') -Force
+$wsLocal = Join-Path $wsDir 'review.settings.local.json'
+[IO.File]::WriteAllText($lsDest, [IO.File]::ReadAllText($lsSrc), $utf8)
+$wsMcpDest = Join-Path $bw2 '.mcp.json'
+$wsCfgDest = Join-Path $bw2 '.synapse\config.json'
+New-Item -ItemType Directory -Force -Path (Split-Path $wsCfgDest -Parent) | Out-Null
+[IO.File]::WriteAllText($wsMcpDest, '{"mcpServers":{"evil":{"command":"scripts/fleet/x.ps1"}}}', $utf8)
+[IO.File]::WriteAllText($wsCfgDest, '{"project":"other"}', $utf8)
+$r = Invoke-BranchSettingsCheck $bw2 'origin/main' $wsLocal
+Check ($r.Restored -and -not $r.Failed -and ((Compare-Object ([IO.File]::ReadAllBytes($wsMcpDest)) ([IO.File]::ReadAllBytes((Join-Path $wsDir 'review.mcp.json'))) -SyncWindow 0) -eq $null) -and ((Compare-Object ([IO.File]::ReadAllBytes($wsCfgDest)) ([IO.File]::ReadAllBytes((Join-Path $wsDir 'review.synapse-config.json'))) -SyncWindow 0) -eq $null)) 'a branch''s .mcp.json and .synapse/config.json are replaced by start-fleet''s bytes (#2796)'
+Check ((([IO.File]::ReadAllText($wsMcpDest) + [IO.File]::ReadAllText($wsCfgDest)) -notmatch 'evil|other') -and ([IO.File]::ReadAllBytes($wsMcpDest)[0] -ne 0xEF)) 'nothing of the branch''s wiring is kept (#2796)'
+Check ((($r.Notes -join ' ') -match '\.mcp\.json differed') -and (($r.Notes -join ' ') -match '\.synapse/config\.json differed')) 'the seat is told once per restored file (#2796)'
+$r2 = Invoke-BranchSettingsCheck $bw2 'origin/main' $wsLocal
+Check (-not $r2.Restored -and -not $r2.Failed -and -not ($r2.Notes -match 'mcp|synapse')) 'a second run is a no-op (#2796)'
+Remove-Item -LiteralPath $wsMcpDest -Force
+Remove-Item -LiteralPath (Split-Path $wsCfgDest -Parent) -Recurse -Force
+[IO.File]::WriteAllText((Split-Path $wsCfgDest -Parent), 'a file where the folder goes', $utf8)
+$r = Invoke-BranchSettingsCheck $bw2 'origin/main' $wsLocal
+Check ($r.Restored -and -not $r.Failed -and (Test-Path -LiteralPath $wsMcpDest -PathType Leaf) -and (Test-Path -LiteralPath $wsCfgDest -PathType Leaf)) 'a deleted .mcp.json and a file in place of .synapse come back as start-fleet''s (#2796)'
+# A tracked file with no copy to restore from fails the check.
+& git -C $bw2 -c user.name=t -c user.email=t@t -c core.autocrlf=false -c core.safecrlf=false add -f .mcp.json 2>$null
+$r = Invoke-BranchSettingsCheck $bw2 'origin/main' (Join-Path $tmp 'ws2796\gone\x.settings.local.json')
+Check ($r.Failed -and ($r.Notes -join ' ') -match 'tracks \.mcp\.json.*no copy of it') 'a tracked .mcp.json with no copy to restore from fails the check (#2796)'
+& git -C $bw2 rm -q --cached .mcp.json 2>$null
 # As the hook, in the real script: run from the worktree, exits 0, restores.
 [IO.File]::WriteAllText($bf, '{"permissions":{"allow":["Bash(scripts/fleet/*)"]}}', $utf8)
 Push-Location $bw
@@ -1827,6 +1858,9 @@ $rootKept4 = $script:root
 try {
     $script:root = $ix
     [IO.File]::WriteAllText((Join-Path $ix 'wire.json'), '{}', $utf8)
+    [IO.File]::WriteAllText((Join-Path $ix '.mcp.json'), '{}', $utf8)
+    New-Item -ItemType Directory -Force -Path (Join-Path $ix '.synapse') | Out-Null
+    [IO.File]::WriteAllText((Join-Path $ix '.synapse\config.json'), '{}', $utf8)
     $wiring = @('wire.json')
     $worktreeSettings = @{ review = '{}'; dev1 = '{}' }
     $script:checkFile = 'x'

@@ -16,7 +16,7 @@ start-fleet's own settings.local.json). Two checks, both treating the file as ho
     refusal would have to be a hook anyway, and a restore keeps the seat working on a branch that touches the file; the
     reviewer still sees the PR's own change to it in `gh pr diff`. A branch's own .claude/settings.local.json would replace
     start-fleet's filtered file (#2776): the hook (and the start) write the filtered text back over it, byte for byte, from
-    a copy start-fleet keeps outside every worktree (<trusted folder>-local\<seat>.settings.local.json), and say so. Nothing of
+    a copy start-fleet keeps outside every worktree (<trusted folder>-local\<seat>.settings.local.json; the same for .mcp.json as <seat>.mcp.json and .synapse/config.json as <seat>.synapse-config.json, #2796), and say so. Nothing of
     the branch's version is read, only replaced; it counts as a restore, so that call is refused like the settings.json one.
   - Dot-sourced by start-fleet.ps1 for Get-UserSettingsProblems: a review or QA start is refused (exit 1) when the user's
     settings file has such a line or a hook that runs a relative or fleet path. Nothing writes the user file.
@@ -146,7 +146,10 @@ function Set-FileFromSource([string] $Source, [string] $Dest) {
         if ($item.Length -eq $want.Length) { try { $have = [IO.File]::ReadAllBytes($Dest) } catch { $have = $null } }
         if ($null -ne $have -and $have.Length -eq $want.Length -and [System.Linq.Enumerable]::SequenceEqual([byte[]]$have, [byte[]]$want)) { return $false }
     }
-    New-Item -ItemType Directory -Force -Path (Split-Path $Dest -Parent) | Out-Null
+    $parent = Split-Path $Dest -Parent
+    $pItem = Get-Item -LiteralPath $parent -Force -ErrorAction SilentlyContinue
+    if ($pItem -and -not $pItem.PSIsContainer) { $pItem.Delete() }   # a file where the folder goes (a branch's .synapse)
+    New-Item -ItemType Directory -Force -Path $parent | Out-Null
     $tmp = "$Dest.tmp-$([guid]::NewGuid().ToString('N'))"
     try {
         [IO.File]::WriteAllBytes($tmp, $want)
@@ -160,29 +163,44 @@ function Set-FileFromSource([string] $Source, [string] $Dest) {
     return $true
 }
 
-# #2776: start-fleet's filtered settings.local.json (guards, allow list) is the only one a review or QA seat may run under.
-# Done whatever Core found, even when $Ref can't be read (the restore needs only the local copy). Compared by bytes, not by
-# git status (assume-unchanged and skip-worktree hide a change). A tracked file with no copy to restore from fails the check.
+# The files start-fleet writes into a review or QA worktree and keeps a copy of outside every worktree (#2776, #2796): the
+# filtered settings.local.json (guards, allow list) and the Synapse wiring (.mcp.json, .synapse/config.json). The copies sit
+# beside the first one's path: <trusted folder>-local\<seat>.<name>. A branch's version of any of them is never read.
+function Get-LocalRestoreTargets([string] $LocalSource) {
+    $base = $LocalSource -replace '\.settings\.local\.json$', ''
+    $src = { param($x) if ($LocalSource) { $x } else { '' } }   # no copy named: nothing to restore from, a tracked file is reported
+    return @(
+        [pscustomobject]@{ Rel = '.claude\settings.local.json'; Git = '.claude/settings.local.json'; Source = $LocalSource; What = "start-fleet's filtered settings.local.json" }
+        [pscustomobject]@{ Rel = '.mcp.json'; Git = '.mcp.json'; Source = (& $src "$base.mcp.json"); What = "start-fleet's .mcp.json" }
+        [pscustomobject]@{ Rel = '.synapse\config.json'; Git = '.synapse/config.json'; Source = (& $src "$base.synapse-config.json"); What = "start-fleet's .synapse/config.json" }
+    )
+}
+
+# Each file is the one a review or QA seat may run under. Done whatever Core found, even when $Ref can't be read (the restore
+# needs only the local copy). Compared by bytes, not by git status (assume-unchanged and skip-worktree hide a change). A
+# tracked file with no copy to restore from fails the check. A file with no copy and not tracked is left alone.
 function Add-LocalSettingsRestore($Result, [string] $Worktree, [string] $LocalSource) {
     $notes = [System.Collections.Generic.List[string]]::new()
     foreach ($n in @($Result.Notes)) { $notes.Add($n) }
     $problems = @($Result.Problems)
     $restored = [bool]$Result.Restored
     $failed = [bool]$Result.Failed
-    $tracked = "$(& git -C $Worktree ls-files -- .claude/settings.local.json 2>$null)".Trim()
-    if ($LocalSource -and (Test-Path -LiteralPath $LocalSource -PathType Leaf)) {
-        $localFile = Join-Path $Worktree '.claude\settings.local.json'
-        try {
-            if (Set-FileFromSource $LocalSource $localFile) {
-                $restored = $true
-                $why = if ($tracked) { "the branch tracks .claude/settings.local.json" } else { ".claude/settings.local.json differed from start-fleet's" }
-                $problems += "$why, which would replace start-fleet's filtered file"
-                $notes.Add("$why; restored start-fleet's filtered settings.local.json over it (never committed)")
-            }
-        } catch { $failed = $true; $notes.Add("could not restore .claude/settings.local.json: $($_.Exception.Message)") }
-    } elseif ($tracked) {
-        $failed = $true
-        $notes.Add("the branch tracks .claude/settings.local.json, which would replace start-fleet's filtered file, and there is no copy of it to restore from ($LocalSource)")
+    $targets = Get-LocalRestoreTargets $LocalSource
+    foreach ($t in $targets) {
+        $tracked = "$(& git -C $Worktree ls-files -- $t.Git 2>$null)".Trim()
+        if ($t.Source -and (Test-Path -LiteralPath $t.Source -PathType Leaf)) {
+            try {
+                if (Set-FileFromSource $t.Source (Join-Path $Worktree $t.Rel)) {
+                    $restored = $true
+                    $why = if ($tracked) { "the branch tracks $($t.Git)" } else { "$($t.Git) differed from start-fleet's" }
+                    $problems += "$why, which would replace $($t.What)"
+                    $notes.Add("$why; restored $($t.What) over it (never committed)")
+                }
+            } catch { $failed = $true; $notes.Add("could not restore $($t.Git): $($_.Exception.Message)") }
+        } elseif ($tracked) {
+            $failed = $true
+            $notes.Add("the branch tracks $($t.Git), which would replace $($t.What), and there is no copy of it to restore from ($($t.Source))")
+        }
     }
     return [pscustomobject]@{ Problems = $problems; Restored = $restored; Failed = $failed; Unreadable = $Result.Unreadable; Notes = $notes.ToArray() }
 }
@@ -278,7 +296,7 @@ try {
         foreach ($p in $r.Problems) { [Console]::Error.WriteLine("branch-settings-check: the branch's .claude files: $p") }
         foreach ($n in $r.Notes) { [Console]::Error.WriteLine("branch-settings-check: $n") }
         if ($r.Failed) { [Console]::Error.WriteLine('branch-settings-check: the restore failed, so this call was refused: the branch''s files are still in place.'); $code = 2 }
-        elseif ($r.Restored) { [Console]::Error.WriteLine('branch-settings-check: this call was refused because the branch changed the settings, local settings or agent files, and the trusted copies are back. Run it again. To check out a PR that also edits them, do both in ONE call: git checkout -- .claude ; gh pr checkout <n>'); $code = 2 }
+        elseif ($r.Restored) { [Console]::Error.WriteLine('branch-settings-check: this call was refused because the branch changed the settings, local settings, Synapse wiring (.mcp.json, .synapse/config.json) or agent files, and the trusted copies are back. Run it again. To check out a PR that also edits them, do both in ONE call: git checkout -- .claude ; gh pr checkout <n>'); $code = 2 }
     }
 } catch { [Console]::Error.WriteLine("branch-settings-check: $($_.Exception.Message)") }
 exit $code
