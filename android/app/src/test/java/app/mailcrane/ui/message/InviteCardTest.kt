@@ -120,6 +120,12 @@ class InviteCardTest {
     }
 
     @Test
+    fun aNeutralLineWithNoAddressNamesAnUnknownSender() {
+        show(card(organiserSender = OrganiserSender.SameOrganisation("")))
+        compose.onNodeWithText("Sent by an unknown sender").assertExists()
+    }
+
+    @Test
     fun theOrganisersOwnAddressHasNoLine() {
         show(card())
         assertFalse(shown(INVITE_ORGANISER_MISMATCH))

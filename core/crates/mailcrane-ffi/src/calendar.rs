@@ -317,7 +317,9 @@ fn organiser_sender(invite: &mime::Invite, from: Option<&str>) -> Option<Organis
         });
     };
     let organiser = invite.organizer.as_ref().map(|o| o.address.as_str());
-    let shown = crate::messages::address_line(from);
+    // As the reader shows the sender (#2672): an address claiming another
+    // organisation by itself shows only its real domain (self-review).
+    let shown = crate::sender::reader_addr(from);
     if organiser.and_then(address_organisation).as_deref() != Some(from_org.as_str()) {
         return Some(OrganiserSender::OtherOrganisation { from: shown });
     }
@@ -328,16 +330,29 @@ fn organiser_sender(invite: &mime::Invite, from: Option<&str>) -> Option<Organis
 /// One address (#2670, criterion 4): the domain in any case and in its
 /// Unicode or punycode form, the local part exactly as written (RFC 5321
 /// §2.4: only its server may fold it). Dots and `+tags` are not folded, as
-/// no provider's aliasing is guessed. False for anything without an `@`.
+/// no provider's aliasing is guessed. False for anything without an `@`,
+/// and for a domain with a hidden character or a `%`: IDNA mapping would
+/// erase them (`m%61il`, a soft hyphen, full-width letters), though the
+/// header shows another address (self-review). Only punycode is decoded.
 fn same_address(a: &str, b: &str) -> bool {
     fn parts(s: &str) -> Option<(&str, String)> {
         let (local, domain) = s.trim().rsplit_once('@')?;
-        let domain = domain.trim_end_matches('.');
-        let domain = match url::Host::parse(domain) {
-            Ok(url::Host::Domain(ascii)) => ascii,
-            _ => domain.to_lowercase(),
-        };
-        Some((local, domain))
+        let domain = domain.strip_suffix('.').unwrap_or(domain);
+        if domain.is_empty()
+            || domain.contains('%')
+            || mailcrane_mime::address_chars(domain) != domain
+        {
+            return None;
+        }
+        if !domain.is_ascii() {
+            return Some((local, domain.to_lowercase()));
+        }
+        let ascii = domain.to_ascii_lowercase();
+        if !ascii.split('.').any(|label| label.starts_with("xn--")) {
+            return Some((local, ascii));
+        }
+        let unicode = url::quirks::domain_to_unicode(&ascii);
+        (!unicode.is_empty()).then_some((local, unicode))
     }
     matches!((parts(a), parts(b)), (Some(x), Some(y)) if x == y)
 }

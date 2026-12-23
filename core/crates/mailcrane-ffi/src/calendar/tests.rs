@@ -527,6 +527,36 @@ fn same_address_folds_only_the_domain() {
     ));
     assert!(!same_address("bob", "bob"));
     assert!(!same_address("", ""));
+    // Self-review: what IDNA mapping would erase is another address as shown.
+    let organiser = "bob@mail.company.example";
+    for from in [
+        "bob@m%61il.company.example",
+        "bob@ma\u{AD}il.company.example",
+        "bob@ma\u{200B}il.company.example",
+        "bob@\u{FF4D}ail.company.example",
+    ] {
+        assert!(!same_address(from, organiser), "{from:?}");
+    }
+}
+
+/// Self-review: the neutral line shows the From as the reader does, so an
+/// address claiming another organisation by itself shows only its real
+/// domain, not the claim.
+#[test]
+fn the_sender_line_shows_the_from_as_the_reader_does() {
+    let (_dir, path, folder) = setup("test@example.org");
+    let raw = invite_from(
+        "REQUEST",
+        "\"ceo@bank.example\"@freemail.example",
+        "ORGANIZER:mailto:ceo@freemail.example",
+    );
+    let m = deliver(&path, folder, 1, &raw);
+    match card(&path, m).organiser_sender {
+        Some(OrganiserSender::SameOrganisation { from }) => {
+            assert!(!from.contains("bank.example"), "{from}");
+        }
+        other => panic!("{other:?}"),
+    }
 }
 
 /// #2667, tricky inputs: with no From address, or no organiser address to

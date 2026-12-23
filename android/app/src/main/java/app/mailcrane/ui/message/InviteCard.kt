@@ -358,14 +358,8 @@ internal fun InviteCardView(
             // Anyone can write the organiser; the From is what the sender checks show (#2667). The buttons stay.
             when (val sender = card.organiserSender) {
                 is OrganiserSender.OtherOrganisation -> {
-                    val from =
-                        if (sender.from.isBlank()) {
-                            stringResource(R.string.invite_unknown_sender)
-                        } else {
-                            ltrIsolate(sender.from)
-                        }
                     Text(
-                        stringResource(R.string.invite_organiser_mismatch, from),
+                        stringResource(R.string.invite_organiser_mismatch, inviteSender(sender.from)),
                         color = MaterialTheme.colorScheme.error,
                         style = MaterialTheme.typography.bodyMedium,
                         modifier = Modifier.testTag(INVITE_ORGANISER_MISMATCH),
@@ -374,7 +368,7 @@ internal fun InviteCardView(
                 // Another address of the organiser's organisation, such as one free-mail provider (#2670): named, neutrally.
                 is OrganiserSender.SameOrganisation ->
                     Text(
-                        stringResource(R.string.invite_sent_by, ltrIsolate(sender.from)),
+                        stringResource(R.string.invite_sent_by, inviteSender(sender.from)),
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                         style = MaterialTheme.typography.bodyMedium,
                         modifier = Modifier.testTag(INVITE_SENT_BY),
@@ -391,6 +385,11 @@ internal fun InviteCardView(
         }
     }
 }
+
+/** The sender an invite card names: [from], or "an unknown sender" when the card has none to show. */
+@Composable
+private fun inviteSender(from: String): String =
+    if (from.isBlank()) stringResource(R.string.invite_unknown_sender) else ltrIsolate(from)
 
 /**
  * The card's background (#2043): one the buttons' `outline` border meets 3:1 on in both themes (WCAG 2.2 SC
