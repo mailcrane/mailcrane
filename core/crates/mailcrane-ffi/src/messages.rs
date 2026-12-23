@@ -26,8 +26,11 @@ const MAX_TEXT_CHARS: usize = mailcrane_mime::limits::MAX_SHOWN_CHARS;
 /// ([`crate::sender::shown_sender_name`], with its registrable-domain and
 /// IDNA work), and nothing else caps how many a received header holds, so
 /// a hostile one with tens of thousands of long names would stall every
-/// open. The rest are left out. The cap is the most a message we send may
-/// name ([`mailcrane_mime::build::MAX_RECIPIENTS`]), so no real one loses any.
+/// open. The cap is taken before the check, so it bounds the work, and the
+/// rest are left out with nothing saying so. It is the most a message we
+/// send may name ([`mailcrane_mime::build::MAX_RECIPIENTS`]); mail from
+/// other clients can name more, and then the reader and the printout list
+/// only the first this many.
 pub(crate) const MAX_SHOWN_RECIPIENTS: usize = mailcrane_mime::build::MAX_RECIPIENTS;
 
 /// How urgent the sender marked a message, or how urgent to mark one being
