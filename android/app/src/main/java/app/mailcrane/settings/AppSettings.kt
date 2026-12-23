@@ -5,9 +5,9 @@ import androidx.datastore.core.DataStore
 import androidx.datastore.preferences.core.Preferences
 import androidx.datastore.preferences.core.booleanPreferencesKey
 import androidx.datastore.preferences.core.edit
-import androidx.datastore.preferences.core.emptyPreferences
 import androidx.datastore.preferences.core.intPreferencesKey
 import androidx.datastore.preferences.core.longPreferencesKey
+import androidx.datastore.preferences.core.preferencesOf
 import androidx.datastore.preferences.core.stringPreferencesKey
 import androidx.datastore.preferences.preferencesDataStore
 import app.mailcrane.security.APP_LOCK_TIMEOUT_CHOICES
@@ -95,6 +95,43 @@ interface AppSettings {
 
     /** App lock (M5-03): biometrics or the device credential to open the app. Off by default. */
     val appLockEnabled: Flow<Boolean>
+
+    /**
+     * Whether senders and subjects stay out of what's shown outside the app (notifications, the widget):
+     * "Hide message content outside the app" or the app lock is on. While the settings file was never
+     * read it is true, so a failed read never shows them (#2716). One read of the file gives the whole
+     * value, so the settings and whether they were read never come from two different reads.
+     *
+     * This default only combines the two switches and can't see a failed read: an implementation that
+     * reads a file, or wraps one that does, must override it (and [appLockSettings]) or it shows content
+     * while nothing was read.
+     */
+    val contentHidden: Flow<Boolean>
+        get() = combine(hideContentOutsideApp, appLockEnabled) { hide, lock -> hide || lock }
+
+    /**
+     * [contentHidden] as the settings file says it, null while the file was never read (#2724 review).
+     * For what can't be undone, such as taking away notifications already shown: a failed read must
+     * not cost the user mail that nothing will post again. Same override rule as [contentHidden].
+     */
+    val readContentHidden: Flow<Boolean?>
+        get() = contentHidden
+
+    /**
+     * The app lock's settings together, from one read of the settings file, with whether the file was
+     * read at all ([AppLockSettings.read], false while each setting gives its default: #2716). The
+     * default reports every value as read: see [contentHidden] for who must override it.
+     */
+    val appLockSettings: Flow<AppLockSettings>
+        get() =
+            combine(appLockEnabled, appLockTimeoutSeconds, appLockAllowScreenshots) { enabled, timeout, screenshots ->
+                AppLockSettings(
+                    read = true,
+                    enabled = enabled,
+                    timeoutSeconds = timeout,
+                    allowScreenshots = screenshots,
+                )
+            }
 
     suspend fun setAppLockEnabled(enabled: Boolean)
 
@@ -275,11 +312,28 @@ val UNDO_SEND_CHOICES = listOf(0, 5, 10, 20, 30)
 /** The default "Undo send" delay. */
 const val DEFAULT_UNDO_SEND_SECONDS = 10
 
+/** The app lock's settings, and whether they were read from the file (#2716). */
+data class AppLockSettings(
+    val read: Boolean,
+    val enabled: Boolean,
+    val timeoutSeconds: Int,
+    val allowScreenshots: Boolean,
+)
+
 /**
  * The pause before the settings file is read again for the [attempt]th time (0 the first) since the
  * settings were first collected (#2634): one second, doubling, at most a minute.
  */
 internal fun retryDelayMs(attempt: Long): Long = minOf(60_000L, 1_000L shl attempt.coerceIn(0, 6).toInt())
+
+// Not a setting, so outside DataStoreAppSettings and never written: marks the defaults emitted while the file was
+// never read (#2716).
+private val NOT_READ = booleanPreferencesKey("_not_read")
+
+/** What the settings flow emits when the first read fails: the defaults, marked as such. */
+private val NOTHING_READ: Preferences = preferencesOf(NOT_READ to true)
+
+private val Preferences.nothingRead: Boolean get() = this[NOT_READ] == true
 
 private val Context.settingsDataStore: DataStore<Preferences> by preferencesDataStore(name = "settings")
 
@@ -300,7 +354,7 @@ class DataStoreAppSettings(
                     if (e !is IOException) return@retryWhen false
                     if (!emitted) {
                         emitted = true
-                        emit(emptyPreferences())
+                        emit(NOTHING_READ)
                     }
                     delay(retryDelayMs(attempt))
                     true
@@ -330,10 +384,7 @@ class DataStoreAppSettings(
         dataStore.edit { it[APP_LOCK] = enabled }
     }
 
-    override val appLockTimeoutSeconds: Flow<Int> =
-        prefs.map { p ->
-            p[APP_LOCK_TIMEOUT]?.takeIf { it in APP_LOCK_TIMEOUT_CHOICES } ?: DEFAULT_APP_LOCK_TIMEOUT_SECONDS
-        }
+    override val appLockTimeoutSeconds: Flow<Int> = prefs.map { it.lockTimeout }
 
     override suspend fun setAppLockTimeoutSeconds(seconds: Int) {
         if (seconds !in APP_LOCK_TIMEOUT_CHOICES) return
@@ -341,6 +392,25 @@ class DataStoreAppSettings(
     }
 
     override val appLockAllowScreenshots: Flow<Boolean> = prefs.map { it[APP_LOCK_SCREENSHOTS] ?: false }
+
+    override val contentHidden: Flow<Boolean> =
+        prefs.map { it.nothingRead || it[HIDE_OUTSIDE] == true || it[APP_LOCK] == true }
+
+    override val readContentHidden: Flow<Boolean?> =
+        prefs.map { if (it.nothingRead) null else it[HIDE_OUTSIDE] == true || it[APP_LOCK] == true }
+
+    override val appLockSettings: Flow<AppLockSettings> =
+        prefs.map { p ->
+            AppLockSettings(
+                read = !p.nothingRead,
+                enabled = p[APP_LOCK] ?: false,
+                timeoutSeconds = p.lockTimeout,
+                allowScreenshots = p[APP_LOCK_SCREENSHOTS] ?: false,
+            )
+        }
+
+    private val Preferences.lockTimeout: Int
+        get() = this[APP_LOCK_TIMEOUT]?.takeIf { it in APP_LOCK_TIMEOUT_CHOICES } ?: DEFAULT_APP_LOCK_TIMEOUT_SECONDS
 
     override suspend fun setAppLockAllowScreenshots(allow: Boolean) {
         dataStore.edit { it[APP_LOCK_SCREENSHOTS] = allow }

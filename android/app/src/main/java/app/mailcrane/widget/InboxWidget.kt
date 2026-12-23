@@ -89,8 +89,8 @@ class InboxWidget : GlanceAppWidget() {
         id: GlanceId,
     ) {
         val settings = EntryPointAccessors.fromApplication(context, WidgetEntryPoint::class.java).settings()
-        // With the app lock on, the widget never shows senders or subjects (M5-03).
-        val hide = settings.hideContentOutsideApp.first() || settings.appLockEnabled.first()
+        // With the app lock on, or the settings never read (#2716), the widget never shows senders or subjects (M5-03).
+        val hide = settings.contentHidden.first()
         // A failed read keeps the snapshot read before (#792): no room for an error in a widget, and an empty
         // one would look like no unread mail. Empty only if nothing was read yet in this process.
         val snapshot =

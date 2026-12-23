@@ -15,10 +15,10 @@ import kotlinx.coroutines.FlowPreview
 import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.flow.Flow
-import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.debounce
 import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.filter
+import kotlinx.coroutines.flow.filterNotNull
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
@@ -119,10 +119,13 @@ class NewMailChecker internal constructor(
      * takes away the notifications already shown with a sender or Subject (#2581): they were posted while
      * both were off, and a setting read only when posting never reaches them. Under [serial], so a check
      * that read the gate before the change and is posting with content now is swept once it is done, and
-     * one after it reads the new gate. Collects until cancelled.
+     * one after it reads the new gate. Collects until cancelled. Only what the settings file says counts:
+     * while it can't be read nothing is swept (#2724 review), as a withdrawn notification's mail was acked
+     * and is never posted again, and what is shown was posted while a real read said hiding was off.
      */
     internal suspend fun withdrawShownContentWhenHidden() {
-        combine(settings.appLockEnabled, settings.hideContentOutsideApp) { lock, hide -> lock || hide }
+        settings.readContentHidden
+            .filterNotNull()
             .distinctUntilChanged()
             .filter { it }
             .collect { serial.withLock { shade.withdrawShownContent() } }
