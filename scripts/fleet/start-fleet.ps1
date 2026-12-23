@@ -785,7 +785,12 @@ function Update-TrustedFleet([string] $Repo, [string] $TrustedRoot, [string] $Re
     New-Item -ItemType Directory -Force -Path $stage | Out-Null
     try {
         $zip = Join-Path $stage 'fleet.zip'
-        & git -C $Repo archive --format=zip -o $zip $sha scripts/fleet
+        # #2779: qa/account.ps1 reads docs/dev-mail.md through "..\..\..", so the copy carries that one file too, from the
+        # same commit (the test account of the local dev-mail server, not a secret). An older ref without it is still copied.
+        $paths = @('scripts/fleet')
+        $hasDoc = "$(& git -C $Repo rev-parse --verify --quiet "${sha}:docs/dev-mail.md" 2>$null)".Trim()
+        if ($hasDoc) { $paths += 'docs/dev-mail.md' } else { Write-Warning "start-fleet: $Ref has no docs/dev-mail.md, so qa/account.ps1 won't find the dev-mail table in the trusted copy" }
+        & git -C $Repo archive --format=zip -o $zip $sha @paths
         if ($LASTEXITCODE -ne 0) { throw "git archive of $Ref failed" }
         Expand-Archive -LiteralPath $zip -DestinationPath $stage -Force
         Remove-Item -LiteralPath $zip -Force
