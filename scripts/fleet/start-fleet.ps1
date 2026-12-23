@@ -8,9 +8,16 @@ See docs/fleet.md. For each seat this:
   - copies this machine's Synapse wiring (.mcp.json, .synapse/config.json, .claude/settings.local.json) into it,
   - opens a PowerShell window running Claude Code as that seat's role, in /loop dynamic mode.
 Then it watches every seat it started for 90 s (MAILCRANE_CONNECT_WAIT_SECONDS, 1 to 200) (#1074): its
-new claude process must come up and still be running at the end, or it says so and exits 3. Exit 1 is a
-refusal with nothing started; 4 is a failure after some windows opened (it names them). It takes about
-2 minutes, so call it with a tool timeout of at least 300 s. A seat counts as up only when the local bus
+new claude process must come up and still be running at the end, or it says so and exits 3. With -Restart
+(only), a seat that is running and on the bus must also take its first prompt (#2641): within 120 s more,
+a session file of its folder must get an assistant entry written after the launch (the bus lists a seat
+before its first-launch prompt is answered, so the listing alone proves nothing). If not it prints
+`RESTART: <seat> started but never took its first prompt` and exits 3. A normal start keeps its 90 s.
+On an -Unattended restart that resumed a session, one that never took its prompt is closed and the seat is started again
+with no --resume in the same run (#2736), printing `RESTART: <seat> resumed session never took its first prompt;
+started a fresh session`, and the fresh session gets the same check; a session over 20 MB isn't resumed at all.
+Exit 1 is a refusal with nothing started; 4 is a failure after some windows opened (it names them).
+A restart takes up to about 8 minutes (200 s watch + 120 s + 15 s + 120 s, plus setup), so call it with a tool timeout of at least 600 s. A seat counts as up only when the local bus
 lists it online within the watch (#1164): GET /api/status on the port in ~/.synapse/synapse.config.json,
 with the key found where the Synapse client finds it (#2159): the variable the registry binds (default
 SYNAPSE_KEY_MAILCRANE) from the environment, else from that line of ~/.synapse/.env (or $env:SYNAPSE_HOME's
@@ -192,6 +199,17 @@ function Find-NamedSessions([string] $SessionDir, [string] $Name) {
         if ($last -and $last.Line.Contains($needle)) { $f.BaseName }
     }
     return , @($ids)
+}
+
+# #2736: a session whose transcript is over $MaxBytes isn't resumed (the 20 Dec review and QA sessions of 25 and 77 MB
+# never took their first prompt). Returns the size in MB when it is too big, else 0.
+function Get-OversizeSessionMB([string] $SessionDir, [string] $Id, [long] $MaxBytes = 20MB) {
+    if (-not $Id) { return 0 }
+    $f = Join-Path $SessionDir "$Id.jsonl"
+    if (-not (Test-Path -LiteralPath $f)) { return 0 }
+    $len = (Get-Item -LiteralPath $f).Length
+    if ($len -gt $MaxBytes) { return [math]::Ceiling($len / 1MB) }
+    return 0
 }
 
 # A seat's claude arguments. Attended: the development-channels flag first, because it takes a list of
@@ -702,7 +720,7 @@ function Get-GhLogin([string] $Gh = 'gh') {
 
 # The seconds start-fleet watches a started seat (#1074): MAILCRANE_CONNECT_WAIT_SECONDS when it's a
 # number from 1 to 200, else 90 (with a warning). 'Infinity' or 9e9 would never end the watch, and over
-# 200 s the lead's 300 s tool timeout could cut the run short.
+# 200 s the lead's 600 s tool timeout could cut the run short.
 function Get-SeatWaitSeconds([string] $Value) {
     $n = 0.0
     if (-not $Value) { return 90.0 }
@@ -807,6 +825,88 @@ function Watch-SeatProcesses([string[]] $Seats, [int[]] $Before, [double] $Timeo
         if ($last) { $result['_busWhy'] = $busWhy; return $result }
         & $Wait ([math]::Min($PollSeconds, [math]::Max(0.1, $TimeoutSeconds - (& $Elapsed))))
     }
+}
+
+function ConvertTo-UtcTimestamp($Value) {
+    # pwsh's ConvertFrom-Json turns an ISO string into a [datetime] (local before 7.5): convert it, never re-read it as text.
+    if ($Value -is [datetime]) { return $Value.ToUniversalTime() }
+    $t = [datetime]::MinValue
+    if ([datetime]::TryParse("$Value", [Globalization.CultureInfo]::InvariantCulture, [Globalization.DateTimeStyles]::AdjustToUniversal -bor [Globalization.DateTimeStyles]::AssumeUniversal, [ref] $t)) { return $t }
+    return $null
+}
+# Has the seat in $SessionDir taken its first prompt (#2641)? True when a session file written since $Launch
+# holds an assistant entry (in its tail) whose timestamp is after $Launch. Only the last $TailBytes of each such file are
+# read (the files run to tens of MB), so the first line of the tail may be cut and is skipped. Reads no
+# content beyond the two fields; nothing is printed.
+function Test-SeatTookPrompt([string] $SessionDir, [datetime] $Launch, [int[]] $TailSizes = @(262144, 16777216)) {
+    if (-not $SessionDir -or -not (Test-Path -LiteralPath $SessionDir)) { return $false }
+    foreach ($f in @(Get-ChildItem -LiteralPath $SessionDir -Filter '*.jsonl' -File | Where-Object { $_.LastWriteTimeUtc -ge $Launch })) {
+        # A bigger tail when the small one holds no match: one large entry after the assistant's must not hide it.
+        foreach ($size in $TailSizes) {
+            try {
+                $fs = [IO.File]::Open($f.FullName, 'Open', 'Read', 'ReadWrite')
+                try {
+                    $len = $fs.Length
+                    $n = [int][math]::Min($size, $len)
+                    $null = $fs.Seek(-$n, 'End')
+                    $buf = New-Object byte[] $n
+                    $got = 0
+                    while ($got -lt $n) { $r = $fs.Read($buf, $got, $n - $got); if ($r -le 0) { break }; $got += $r }
+                    $text = [Text.Encoding]::UTF8.GetString($buf, 0, $got)
+                } finally { $fs.Dispose() }
+            } catch { break }
+            $lines = $text -split "`n"
+            for ($i = $(if ($n -lt $len) { 1 } else { 0 }); $i -lt $lines.Count; $i++) {
+                if ($lines[$i] -notmatch '"type":\s*"assistant"') { continue }
+                try { $o = $lines[$i] | ConvertFrom-Json -ErrorAction Stop } catch { continue }
+                if ($o.type -ne 'assistant' -or -not $o.timestamp) { continue }
+                $t = ConvertTo-UtcTimestamp $o.timestamp
+                if ($t -and $t -gt $Launch.ToUniversalTime()) { return $true }
+            }
+            if ($n -ge $len) { break }
+        }
+    }
+    return $false
+}
+
+# After a -Restart watch (#2641): polls $Check (takes a seat, true once it took its first prompt) every
+# $PollSeconds s for up to $Seconds, until every one of $Seats has. Returns the seats still missing, in order.
+# One deadline for all seats, so two seats never double the wait. A check that throws counts as not yet.
+# $Wait and $Elapsed are swapped by tests.
+function Wait-SeatsTookPrompt([string[]] $Seats, [double] $Seconds, [scriptblock] $Check,
+    [scriptblock] $Wait = { param($s) Start-Sleep -Milliseconds ([int]($s * 1000)) }, [scriptblock] $Elapsed = $null,
+    [double] $PollSeconds = 5) {
+    if (-not $Elapsed) {
+        $clock = [Diagnostics.Stopwatch]::StartNew()
+        $Elapsed = { $clock.Elapsed.TotalSeconds }.GetNewClosure()
+    }
+    $start = & $Elapsed
+    $missing = @($Seats)
+    while ($missing.Count -gt 0) {
+        $missing = @($missing | Where-Object { $ok = $false; try { $ok = [bool](& $Check $_) } catch { }; -not $ok })
+        $left = $Seconds - ((& $Elapsed) - $start)
+        if ($missing.Count -eq 0 -or $left -le 0) { break }
+        & $Wait ([math]::Min($PollSeconds, $left))
+    }
+    return , @($missing)
+}
+
+function Close-SeatWindowOnly([string] $Seat, [scriptblock] $List = { Get-FleetProcessList '' }, [scriptblock] $Stop = { param($w) Stop-WindowTree $w },
+    [double] $WaitSeconds = 15) {
+    # Closed only when no claude process of the seat is left: a window Find-SeatWindow can't identify (more or fewer
+    # than one process, or an unknown parent) is "can't tell", not "already closed" (#2736 review).
+    $win = Find-SeatWindow @(& $List) $Seat
+    if ($win) { & $Stop $win.window }
+    $deadline = (Get-Date).AddSeconds($WaitSeconds)
+    while (@(Get-SeatProcesses @(& $List) | Where-Object { $_.seat -eq $Seat }).Count -gt 0 -and (Get-Date) -lt $deadline -and $win) { Start-Sleep -Milliseconds 500 }
+    return @(Get-SeatProcesses @(& $List) | Where-Object { $_.seat -eq $Seat }).Count -eq 0
+}
+# Why the fresh-session retry must not close the seat now, or $null (#2736 review): it took its prompt after all, or it
+# holds the heavy-job mutex (the same check the restart's own close makes).
+function Get-FreshStartRefusal([string] $Seat, [string[]] $HeavyHolder, [bool] $TookPrompt) {
+    if ($TookPrompt) { return "mailbot.$Seat took its first prompt after all; not replaced" }
+    if (@($HeavyHolder | Where-Object { $_ -in @($Seat, "mailbot.$Seat") }).Count -gt 0) { return "mailbot.$Seat holds the heavy-job mutex; not closed" }
+    return $null
 }
 
 # The worktrees the sub-agents work in (#1234): dev1's in dev2 and dev3, the lead's in spec, docs and
@@ -1149,6 +1249,11 @@ if ($Restart -and $Unattended) {
     $isUnattended = $true
     $named = Find-NamedSessions (Get-SessionDir $seatDir) "mailbot.$Restart"
     if ($named.Count -gt 0) { $resumeId = $named[0] }
+    $bigMB = Get-OversizeSessionMB (Get-SessionDir $seatDir) $resumeId
+    if ($bigMB -gt 0) {
+        Write-Host "  not resuming session ${resumeId}: its transcript is $bigMB MB, over 20 MB (#2736); starting a fresh session"
+        $resumeId = ''
+    }
     $resumeText = if ($resumeId) { "resumes its newest session $resumeId (of $($named.Count) named mailbot.$Restart)" } else { 'a fresh session (none is named mailbot.' + $Restart + ')' }
     if ($DryRun) {
         $file = Get-SeatSettingsFile $Restart
@@ -1305,6 +1410,7 @@ $env:MAILCRANE_SEAT_MEMORY_LIB = '1'
 Remove-Item Env:MAILCRANE_SEAT_MEMORY_LIB
 $seatWait = Get-SeatWaitSeconds $env:MAILCRANE_CONNECT_WAIT_SECONDS
 $beforePids = @()
+$launchedAt = [datetime]::UtcNow
 $baselineRead = $false
 foreach ($try in 1, 2) {
     try { $beforePids = @(Get-SeatProcesses (Get-FleetProcessList '') | ForEach-Object { $_.pid }); $baselineRead = $true; break } catch { if ($try -eq 1) { Start-Sleep -Seconds 1 } }
@@ -1312,8 +1418,8 @@ foreach ($try in 1, 2) {
 
 # #2300: -Force that let this start through leaves its line now, once every check and the dry run are behind us.
 if ($Force -and -not $Restart) { [void](Add-StartForceLog $Seats $startFreeMB) }
-try {
-foreach ($seat in $Seats) {
+# Opens one seat's window (#2736: a second time, with $ResumeId empty, when a resumed session never took its prompt).
+function Start-SeatWindow([string] $seat, [string] $ResumeId) {
     # Memory again before each seat, not once for the whole start: each seat costs about 0.6 GB (#2013).
     $seatRefusal = if ($Restart) { $null } else { Get-MemoryRefusal -1 $Force.IsPresent }
     if ($seatRefusal) { Stop-Fleet "before mailbot.${seat}: $seatRefusal" }
@@ -1330,7 +1436,7 @@ foreach ($seat in $Seats) {
     $seatMcp = Get-SeatMcpPath $seat
     New-Item -ItemType Directory -Force (Split-Path $seatMcp -Parent) | Out-Null
     [IO.File]::WriteAllText($seatMcp, (Get-SeatMcpConfig $seat $projectMcp), (New-Object Text.UTF8Encoding $false))
-    $claudeArgs = Get-SeatClaudeArgs $seat $roles[$seat] $PermissionMode (Get-SeatModel $seat) $settingsFile $resumeId $isUnattended $seatMcp
+    $claudeArgs = Get-SeatClaudeArgs $seat $roles[$seat] $PermissionMode (Get-SeatModel $seat) $settingsFile $ResumeId $isUnattended $seatMcp
     $prompt = if ($isUnattended) { $loop + $unattendedNote } else { $loop }
     $trustedUsable = Get-UsableTrustedScripts
     if ($trustedUsable) { $prompt += " The trusted copy of scripts/fleet is $trustedUsable (also in the MAILCRANE_FLEET_TRUSTED environment variable): run ready.ps1, emu.ps1, record-goldens.ps1 and clear.ps1 as $trustedUsable/<name>.ps1, typed out as that literal path, never through a variable or a relative path, for no prompt. Review and QA seats run heavy.ps1 the same way ($trustedUsable/heavy.ps1): the guard refuses their relative scripts/fleet/heavy.ps1. lychee runs only as lychee --offline --config $trustedUsable/lychee.toml <path>." }
@@ -1340,9 +1446,11 @@ foreach ($seat in $Seats) {
     $command = New-SeatWindowCommand $seat $claudeArgs $prompt $target $cacheText
     $encoded = [Convert]::ToBase64String([Text.Encoding]::Unicode.GetBytes($command))
     Start-Process powershell -WorkingDirectory $dir -ArgumentList @('-NoExit', '-EncodedCommand', $encoded) | Out-Null
-    $script:startedSeats += $seat
+    if ($script:startedSeats -notcontains $seat) { $script:startedSeats += $seat }
     Write-Host "  started mailbot.$seat in $dir"
 }
+try {
+foreach ($seat in $Seats) { Start-SeatWindow $seat $resumeId }
 foreach ($sub in (Get-SubAgentWorktrees $Seats $Restart)) {
     $null = Initialize-Worktree $sub
 }
@@ -1390,6 +1498,37 @@ Write-Host "Watching $(@($Seats | ForEach-Object { "mailbot.$_" }) -join ', ') f
 $watch = @{}
 if ($baselineRead) { $watch = Watch-SeatProcesses $Seats $beforePids $seatWait { Get-FleetProcessList '' } -Bus { Get-BusOnline } }
 else { foreach ($seat in $Seats) { $watch[$seat] = 'no-baseline' } }
+# #2641: with -Restart, a running seat the bus lists must also have taken its first prompt: a session file of its
+# folder gets an assistant entry after the launch within 120 s more. The bus lists a seat that sits at a prompt.
+$extraWait = 120
+if ($Restart -and $baselineRead) {
+    $running = @($Seats | Where-Object { $watch[$_] -in 'up', 'up-unchecked' })
+    if ($running.Count -gt 0) {
+        Write-Host "  checking that $(@($running | ForEach-Object { "mailbot.$_" }) -join ', ') took its first prompt (up to $extraWait s)..."
+        $still = @(Wait-SeatsTookPrompt $running $extraWait { param($seat) Test-SeatTookPrompt (Get-SessionDir $(if ($seat -eq 'lead') { $root } else { Join-Path $root ".worktrees\$seat" })) $launchedAt })
+        foreach ($seat in $still) { $watch[$seat] = 'no-prompt' }
+        # #2736: an unattended restart whose resumed session never took its prompt starts a fresh one in the same run
+        # (the hour's limit is already spent by this run), and checks that one the same way.
+        if ($still.Count -gt 0 -and $isUnattended -and $resumeId -and $still -contains $Restart) {
+            # Inside the try like the first launch: a failure after the window closed says what started and exits 4.
+            try {
+                $promptDir = Get-SessionDir $(if ($Restart -eq 'lead') { $root } else { Join-Path $root ".worktrees\$Restart" })
+                $whyNot = Get-FreshStartRefusal $Restart (Get-HeavyHolder) (Test-SeatTookPrompt $promptDir $launchedAt)
+                if ($whyNot) {
+                    Write-Host "  $whyNot." -ForegroundColor Red
+                    if ($whyNot -match 'took its first prompt') { $watch[$Restart] = 'up' }
+                } elseif (Close-SeatWindowOnly $Restart) {
+                    $resumeId = ''
+                    $launchedAt = [datetime]::UtcNow
+                    Start-SeatWindow $Restart ''
+                    Write-Host "RESTART: $Restart resumed session never took its first prompt; started a fresh session" -ForegroundColor Yellow
+                    $again = @(Wait-SeatsTookPrompt @($Restart) $extraWait { param($seat) Test-SeatTookPrompt $promptDir $launchedAt })
+                    if ($again.Count -eq 0) { $watch[$Restart] = 'up' }
+                } else { Write-Host "  mailbot.${Restart}: its window couldn't be closed or identified, so no fresh session was started." -ForegroundColor Red }
+            } catch { Stop-Fleet "the fresh session of mailbot.${Restart}: $($_.Exception.Message)" }
+        }
+    }
+}
 $next = if ($unattendedSettings) { 'Put it in the report and alert the maintainer.' } else { 'Check its window.' }
 $bad = 0
 foreach ($seat in $Seats) {
@@ -1399,6 +1538,7 @@ foreach ($seat in $Seats) {
             # A failed proof means something other than this install's bus holds the port: say so in red.
             if ("$($watch['_busWhy'])" -match 'failed the proof of bus') { Write-Host "  WARNING: $($watch['_busWhy']): something other than the Synapse bus may hold its port. No key was sent to it. Check the port before trusting the bus." -ForegroundColor Red }
             Write-Host "  mailbot.$seat is running after $seatWait s; couldn't check the bus ($($watch['_busWhy'])), so the process alone decides. Within 3 minutes, check that it checked in (dev_sync_status)." -ForegroundColor Yellow }
+        'no-prompt' { Write-Host "RESTART: $seat started but never took its first prompt" -ForegroundColor Red; $bad++ }
         'offbus' { Write-Host "  mailbot.${seat}: started and running, but not on the Synapse bus within $seatWait s. Check its window for a prompt left open, and its seat name (DEV_SYNC_SEAT). $next" -ForegroundColor Red; $bad++ }
         'never' { Write-Host "  mailbot.${seat}: no running claude process with '-n mailbot.$seat' was seen in $seatWait s (it didn't start, or started and stopped between checks). $next" -ForegroundColor Red; $bad++ }
         'exited' { Write-Host "  mailbot.$seat started and then stopped within $seatWait s. $next" -ForegroundColor Red; $bad++ }

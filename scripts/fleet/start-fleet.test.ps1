@@ -368,6 +368,67 @@ $fake.T = 0; $fake.Calls = 0
 $w = Watch-SeatProcesses @('dev1', 'review') @() 90 { New-SeatProc 80 'dev1' } $tick $at -Bus { $fake.Calls++; @('mailbot.dev1', 'mailbot.review') }
 Check ($fake.Calls -gt 2 -and $w['review'] -eq 'never') "while a seat is still unlisted the bus is asked on (got $($fake.Calls) calls)"
 
+# #2641: after a -Restart watch, a running seat must take its first prompt: an assistant entry after the launch.
+$fake.T = 0
+$m = Wait-SeatsTookPrompt @('dev1') 120 { param($s) $fake.T -ge 60 } $tick $at
+Check ($m.Count -eq 0 -and $fake.T -le 65) "a seat that takes its prompt within 120 s is not missing, and polling stops (got $($m.Count) missing at $($fake.T) s)"
+$fake.T = 0
+$m = Wait-SeatsTookPrompt @('dev1', 'review') 120 { param($s) $s -eq 'review' } $tick $at
+Check (($m -join ',') -eq 'dev1' -and $fake.T -eq 120) "a seat that never takes it stays missing, the other doesn't, one 120 s deadline (got '$($m -join ',')' at $($fake.T) s)"
+$fake.T = 0
+$m = Wait-SeatsTookPrompt @('dev1') 120 { throw 'locked' } $tick $at
+Check ($m.Count -eq 1 -and $fake.T -eq 120) "a check that throws counts as not yet, capped at 120 s (got $($fake.T) s)"
+$fake.T = 100
+$m = Wait-SeatsTookPrompt @('dev1') 120 { $false } $tick $at
+Check ($fake.T -eq 220) "the wait counts from its own start (got $($fake.T) s)"
+# Test-SeatTookPrompt on real files: the 20 Dec shape (start-up entries only) fails, an assistant entry after the launch passes.
+$sess = Join-Path $tmp 'prompt-sessions'
+New-Item -ItemType Directory -Force -Path $sess | Out-Null
+$launch = [datetime]::UtcNow.AddSeconds(-30)
+$iso = { param($d) $d.ToString('yyyy-MM-ddTHH:mm:ss.fffZ') }
+$startup = @('{"type":"attachment","timestamp":"' + (& $iso $launch.AddSeconds(2)) + '"}', '{"type":"mode","timestamp":"' + (& $iso $launch.AddSeconds(3)) + '"}')
+$old = '{"type":"assistant","timestamp":"' + (& $iso $launch.AddMinutes(-90)) + '"}'
+$big = 'x' * 400000
+[IO.File]::WriteAllText((Join-Path $sess 'a.jsonl'), ((@('{"type":"user","message":"' + $big + '"}', $old) + $startup) -join "`n") + "`n", $utf8)
+Check (-not (Test-SeatTookPrompt $sess $launch)) 'start-up entries and an old assistant entry only: the seat never took its prompt'
+Check (-not (Test-SeatTookPrompt (Join-Path $tmp 'no-such-dir') $launch)) 'no session folder: not taken'
+[IO.File]::AppendAllText((Join-Path $sess 'a.jsonl'), '{"type":"assistant","timestamp":"' + (& $iso $launch.AddSeconds(20)) + '"}' + "`n", $utf8)
+Check (Test-SeatTookPrompt $sess $launch) 'an assistant entry after the launch, at the end of a file larger than the tail read: taken'
+[IO.File]::WriteAllText((Join-Path $sess 'a.jsonl'), $old + "`n", $utf8)
+(Get-Item (Join-Path $sess 'a.jsonl')).LastWriteTimeUtc = $launch.AddMinutes(-60)
+Check (-not (Test-SeatTookPrompt $sess $launch)) 'a file not written since the launch is not read'
+# #2736: a session over 20 MB isn't resumed.
+$bigDir = Join-Path $tmp 'big-sessions'
+New-Item -ItemType Directory -Force -Path $bigDir | Out-Null
+$fs = [IO.File]::Create((Join-Path $bigDir 'big.jsonl')); $fs.SetLength(21MB); $fs.Dispose()
+$fs = [IO.File]::Create((Join-Path $bigDir 'small.jsonl')); $fs.SetLength(5MB); $fs.Dispose()
+Check ((Get-OversizeSessionMB $bigDir 'big') -eq 21) 'a 21 MB transcript is over the cap (reports its size)'
+Check ((Get-OversizeSessionMB $bigDir 'small') -eq 0 -and (Get-OversizeSessionMB $bigDir 'missing') -eq 0 -and (Get-OversizeSessionMB $bigDir '') -eq 0) 'a 5 MB, a missing and no session are not over the cap'
+# #2732 review: closing a seat the script can't identify is not "closed"; the retry asks the heavy-job and prompt checks first.
+$alive = @(New-SeatProc 90 'dev1')
+$m = Close-SeatWindowOnly 'dev1' { $alive } { param($w) } 0.2
+Check (-not $m) 'a seat whose window Find-SeatWindow cannot identify is not reported closed (no second copy)'
+$gone = @()
+Check (Close-SeatWindowOnly 'dev1' { $gone } { param($w) } 0.2) 'a seat with no claude process left is closed'
+Check ((Get-FreshStartRefusal 'dev1' @('dev1') $false) -match 'heavy-job' -and (Get-FreshStartRefusal 'dev1' @('mailbot.dev1') $false) -match 'heavy-job') 'a seat holding the heavy-job mutex is not closed for the retry'
+Check ((Get-FreshStartRefusal 'dev1' @() $true) -match 'took its first prompt after all' -and -not (Get-FreshStartRefusal 'dev1' @('review') $false)) 'a seat that took its prompt after all is kept; another seat holding the mutex does not block'
+$loc = [datetime]::SpecifyKind([datetime]'2026-12-23T10:00:00', [DateTimeKind]::Utc).ToLocalTime()
+Check ((ConvertTo-UtcTimestamp $loc) -eq [datetime]::SpecifyKind([datetime]'2026-12-23T10:00:00', [DateTimeKind]::Utc) -and (ConvertTo-UtcTimestamp '2026-12-23T10:00:00.5Z') -gt [datetime]::SpecifyKind([datetime]'2026-12-23T10:00:00', [DateTimeKind]::Utc)) 'a [datetime] (pwsh) is converted to UTC, a string is read as UTC, never the local time as UTC'
+$sess2 = Join-Path $tmp 'prompt-sessions2'
+New-Item -ItemType Directory -Force -Path $sess2 | Out-Null
+$l2 = [datetime]::UtcNow.AddSeconds(-30)
+[IO.File]::WriteAllText((Join-Path $sess2 'b.jsonl'), ('{"type":"assistant","timestamp":"' + (& $iso $l2.AddSeconds(5)) + '"}' + "`n" + '{"type":"user","message":"' + ('y' * 400000) + '"}' + "`n"), $utf8)
+Check (Test-SeatTookPrompt $sess2 $l2) 'an assistant entry followed by a 400 KB entry is still found (bigger tail)'
+$wiring = Get-Content -Raw -LiteralPath (Join-Path $PSScriptRoot 'start-fleet.ps1')
+Check ($wiring -match '(?s)\$isUnattended -and \$resumeId -and \$still -contains \$Restart.*?try \{.*?Get-FreshStartRefusal.*?Close-SeatWindowOnly \$Restart.*?\$resumeId = .*?Start-SeatWindow \$Restart .*?RESTART: \$Restart resumed session never took its first prompt; started a fresh session.*?Wait-SeatsTookPrompt @\(\$Restart\)') 'an unattended restart whose resumed session never took its prompt closes the window, starts once with no --resume, says so and checks the fresh session (#2736)'
+Check ($wiring -match '(?s)Get-OversizeSessionMB \(Get-SessionDir \$seatDir\) \$resumeId.*?\$resumeId = ') 'an oversize session is dropped before the resume id is used (#2736)'
+Check ($wiring -notmatch '(?s)Start-SeatWindow \$Restart [^\r\n]*\n.*Start-SeatWindow \$Restart [^\r\n]*\n.*Start-SeatWindow \$Restart') 'the fresh session is started once, not in a loop (#2736)'
+Check ($wiring -match '(?s)if \(\$Restart -and \$baselineRead\).*?-in ''up'', ''up-unchecked''.*?Wait-SeatsTookPrompt \$running \$extraWait') "the prompt check runs only with -Restart, for running seats, after the watch (#2641)"
+Check ($wiring -match 'RESTART: \$seat started but never took its first prompt' -and $wiring -match 'no-prompt.*\$bad\+\+') 'a seat that never took its prompt prints the RESTART line and counts toward exit 3 (#2641)'
+Check ($wiring -match 'tool timeout of at least 600 s') 'the header quotes a 600 s tool timeout (#2641)'
+$hdr = [int]([regex]::Match($wiring, 'tool timeout of at least (\d+) s').Groups[1].Value)
+Check ($hdr -ge (200 + 120 + 15 + 120 + 60)) "the quoted tool timeout covers a 200 s watch, both prompt waits and the close (got $hdr s)"
+
 
 # Get-BusOnline against a fake bus on a free local port, with fake keys in a temp Synapse home (#1164, #2159).
 # The fake bus proves itself with a fake bus secret. Nothing here reads the real ~/.synapse or prints a key.
@@ -1153,7 +1214,7 @@ Check ($sfSrc -match 'if \(\$Force -and -not \$Restart\) \{ \[void\]\(Add-StartF
 Check ($sfSrc.IndexOf('Add-StartForceLog $Seats $startFreeMB') -gt $sfSrc.IndexOf('if ($DryRun) {' + [Environment]::NewLine + '    switch ($hookState)')) 'the line is written after the dry run has exited, so -DryRun -Force logs nothing'
 # The memory is read again before each seat, not once for the whole start: the gate sits in the seat loop.
 $src = Get-Content -Raw (Join-Path $PSScriptRoot 'start-fleet.ps1')
-Check ($src -match '(?s)foreach \(\$seat in \$Seats\) \{\s*\r?\n\s*# Memory again before each seat.*?Get-MemoryRefusal.*?Start-Process powershell') 'the memory gate runs before each seat starts'
+Check ($src -match '(?s)function Start-SeatWindow.*?# Memory again before each seat.*?Get-MemoryRefusal.*?Start-Process powershell') 'the memory gate runs before each seat starts'
 
 # #1289 item 1: taskkill complaining on stderr (the window already closed) never ends -Restart half-way.
 # Under Windows PowerShell 5.1 a native command's stderr read with 2>&1 is an error under Stop.
