@@ -17,7 +17,7 @@ On an -Unattended restart that resumed a session, one that never took its prompt
 with no --resume in the same run (#2736), printing `RESTART: <seat> resumed session never took its first prompt;
 started a fresh session`, and the fresh session gets the same check; a session over 20 MB isn't resumed at all.
 Exit 1 is a refusal with nothing started; 4 is a failure after some windows opened (it names them).
-A restart takes up to about 8 minutes (200 s watch + 120 s + 15 s + 120 s, plus setup), so call it with a tool timeout of at least 600 s. A seat counts as up only when the local bus
+A restart, with the fresh-session retry, finishes within 560 s however long the watch, so call it with a tool timeout of 600 s (the most a seat's tool takes; the retry's own watch is cut to the time left, #2755). A seat counts as up only when the local bus
 lists it online within the watch (#1164): GET /api/status on the port in ~/.synapse/synapse.config.json,
 with the key found where the Synapse client finds it (#2159): the variable the registry binds (default
 SYNAPSE_KEY_MAILCRANE) from the environment, else from that line of ~/.synapse/.env (or $env:SYNAPSE_HOME's
@@ -109,6 +109,8 @@ param(
 )
 
 $ErrorActionPreference = 'Stop'
+# The 560 s budget of a restart that retries (#2755) runs from here, so the setup (fetch, refreshes, GitHub reads, the close) counts.
+$scriptStart = [datetime]::UtcNow
 
 $roles = @{
     lead   = 'mailcrane-lead'
@@ -310,6 +312,111 @@ function Expand-TrustedPlaceholder([string[]] $Patterns, [string] $TrustedDir) {
         if ($usable) { $p.Replace('{trusted}', $dir) } else { $dropped++ }
     }
     if ($dropped -gt 0) { Write-Warning "start-fleet: no usable trusted copy folder ('$TrustedDir'); $dropped no-prompt script lines are left out and the seats ask for those scripts" }
+}
+
+# The review and QA seats run with the branch under review checked out (#2711), so a copied allow line that names the
+# checkout's scripts/fleet (relative, ./, .\, quoted, a wildcard like `Bash(* scripts/fleet/*)`, or an absolute path into
+# the main checkout) would run the branch's script with no prompt. Drops, from the copied allow list of a review or QA
+# seat only, every Bash or PowerShell line that names scripts/fleet (backslashes read as slashes, any case) outside the
+# trusted folder; lines under it stay (compared as a folder prefix, not a substring), and with no usable trusted folder
+# ($TrustedDir empty) every such line goes. A harmless line such as `Bash(git log -- scripts/fleet/*)` is dropped too:
+# the check does not try to tell commands apart. seat-permissions.json's {trusted} lines are added afterwards, so they are
+# not touched. Also dropped, as they would run it with no prompt: a whole-tool `Bash`/`PowerShell`, a wildcard command or
+# script name, and an interpreter with only flags and a wildcard (Test-UnsafeAllowLine). Other entries keep their order;
+# a missing, null or non-string entry is left alone. Returns the count. Covers the copied settings.local.json only: the
+# branch's own .claude/settings.json and the user settings are not read here (#2771).
+# What names the checkout's fleet scripts: scripts/fleet, or a glob that reaches it (scripts/*, scripts/f*, */fleet/*).
+$script:fleetPathPattern = '(?i)scripts/(fleet|f?\*)|\*/fleet/'
+# The trusted folder as a bounded pattern ('' when it isn't a drive path): it starts at a token boundary and ends at "/",
+# white space, a quote or ")" , never at "*" (`<trusted>*` also matches sibling folders) or a longer name.
+function Get-TrustedPrefixPattern([string] $TrustedDir) {
+    $trusted = ($TrustedDir -replace '\\', '/').TrimEnd('/')
+    if ($trusted -notmatch '^[A-Za-z]:/') { return '' }
+    return '(?<![^\s("''])' + [regex]::Escape($trusted) + '(?=/|[\s"'')]|$)'
+}
+# Can $Line (a Bash or PowerShell allow line, already without the trusted folder, slashes forward) run a script of the
+# checkout? Yes when it names scripts/fleet or a glob that reaches it; a path with a wildcard segment that can match
+# "scripts" or "fleet" (scripts/fl*, sc*/fleet, */fleet*, scripts/?leet); a wildcard script name (*.ps1, *ready.ps1*);
+# a wildcard command (`Bash(*)`); or an interpreter with nothing but flags and a wildcard (`Bash(powershell -File *)`).
+function Test-UnsafeAllowLine([string] $Line) {
+    if ($Line -match '^(Bash|PowerShell)$') { return $true }   # a whole-tool allow
+    if ($Line -match $script:fleetPathPattern) { return $true }
+    $inner = if ($Line -match '^(?:Bash|PowerShell)\((.*)\)$') { $Matches[1] } else { $Line }
+    if ($inner.Trim() -eq '' -or $inner.TrimStart().StartsWith('*')) { return $true }
+    if ($Line -match '(^|/)\.\.(/|\)|$)') { return $true }   # a ".." walks out of the trusted folder it follows
+    # An interpreter whose arguments end in a wildcard runs any script (-File *, -Command *, -ExecutionPolicy Bypass -File *),
+    # unless the line names the trusted folder (<T>) before it.
+    if ($inner -match '^\s*(powershell|pwsh|bash|sh|cmd|node|python3?|npm|npx|make)(\.exe)?(\s|$)' -and $inner -notmatch '<T>' -and $inner -match '(^|\s)\S*\*\s*$|^\s*\w+(\.exe)?\s*$') { return $true }
+    foreach ($tok in @($inner -split '[\s"''()]+' | Where-Object { $_ -match '[*?]' })) {
+        if ($tok -match '(?i)\.(ps1|sh)') { return $true }
+        if ($tok -notmatch '/') { continue }
+        foreach ($seg in @($tok -split '/' | Where-Object { $_ -match '[*?]' -and $_ -notmatch '^\*+$' })) {
+            $re = '^' + ([regex]::Escape($seg) -replace '\\\*', '.*' -replace '\\\?', '.') + '$'
+            if ('scripts' -match $re -or 'fleet' -match $re) { return $true }
+        }
+    }
+    return $false
+}
+function Remove-RelativeFleetAllow($Settings, [string] $Seat, [string] $TrustedDir) {
+    if ($Seat -notin 'review', 'qa') { return 0 }
+    $perm = $Settings.PSObject.Properties['permissions']
+    if (-not $perm -or $perm.Value -isnot [pscustomobject]) { return 0 }
+    $allow = $perm.Value.PSObject.Properties['allow']
+    if (-not $allow -or $null -eq $allow.Value) { return 0 }
+    $own = Get-TrustedPrefixPattern $TrustedDir
+    $kept = [Collections.Generic.List[object]]::new()
+    $dropped = 0
+    $script:droppedFleetLines = [Collections.Generic.List[string]]::new()
+    foreach ($line in @($allow.Value)) {
+        if ($line -is [string] -and $line -match '^(Bash|PowerShell)(\(|$)') {
+            $norm = $line -replace '\\', '/'
+            if ($own) { $norm = [regex]::Replace($norm, $own, '<T>', 'IgnoreCase') }
+            if (Test-UnsafeAllowLine $norm) { $dropped++; $script:droppedFleetLines.Add($line); continue }
+        }
+        $kept.Add($line)
+    }
+    if ($dropped -gt 0) { $perm.Value.allow = @($kept) }
+    return $dropped
+}
+
+# The copied hook and MCP server commands that name the checkout's scripts/fleet, relative or absolute or via a variable (the same root cause, #2711),
+# as "where: command" strings, for the start's message. With -Remove (review and QA) they are taken out of $Settings too.
+function Test-NamesCheckoutFleet([string] $Text, [string] $TrustedDir) {
+    $norm = $Text -replace '\\', '/'
+    $own = Get-TrustedPrefixPattern $TrustedDir
+    if ($own) { $norm = [regex]::Replace($norm, $own, '<T>', 'IgnoreCase') }
+    return ($norm -match $script:fleetPathPattern)
+}
+function Get-RelativeFleetCommand($Settings, [string] $TrustedDir = '', [switch] $Remove) {
+    $found = [Collections.Generic.List[string]]::new()
+    $hooks = $Settings.PSObject.Properties['hooks']
+    if ($hooks -and $hooks.Value -is [pscustomobject]) {
+        foreach ($event in @($hooks.Value.PSObject.Properties.Name)) {
+            foreach ($group in @($hooks.Value.$event)) {
+                $keep = @(foreach ($h in @($group.hooks)) {
+                    if (-not $h) { continue }
+                    $text = ((@($h.command) + @($h.args)) | Where-Object { $_ -is [string] }) -join ' '
+                    if (Test-NamesCheckoutFleet $text $TrustedDir) { $found.Add("hook $event`: $text"); if ($Remove) { continue } }
+                    $h
+                })
+                if ($Remove -and $keep.Count -ne @($group.hooks).Count) { $group | Add-Member -NotePropertyName hooks -NotePropertyValue $keep -Force }
+            }
+            if ($Remove) {
+                $groups = @(@($hooks.Value.$event) | Where-Object { @($_.hooks).Count -gt 0 })
+                if ($groups.Count -gt 0) { $hooks.Value.$event = $groups } else { $hooks.Value.PSObject.Properties.Remove($event) }
+            }
+        }
+    }
+    $mcp = $Settings.PSObject.Properties['mcpServers']
+    if ($mcp -and $mcp.Value -is [pscustomobject]) {
+        foreach ($name in @($mcp.Value.PSObject.Properties.Name)) {
+            $srv = $mcp.Value.$name
+            if ($srv -isnot [pscustomobject]) { continue }
+            $text = ((@($srv.command) + @($srv.args)) | Where-Object { $_ -is [string] }) -join ' '
+            if (Test-NamesCheckoutFleet $text $TrustedDir) { $found.Add("mcp server $name`: $text"); if ($Remove) { $mcp.Value.PSObject.Properties.Remove($name) } }
+        }
+    }
+    return @($found)
 }
 
 # The seats' pre-approved commands (#420): $ListFile's allow, ask and deny lists added to $Settings'
@@ -909,6 +1016,72 @@ function Get-FreshStartRefusal([string] $Seat, [string[]] $HeavyHolder, [bool] $
     return $null
 }
 
+# The watch the fresh-session retry (#2755) may use, in seconds, so that a whole restart ends within $Total s (a tool call
+# is cut at 600 s). $Elapsed is the time since the script started; the retry still needs the close ($Close s at most) and
+# the prompt wait ($Extra s). Returns at most $SeatWait, and 0 when under 5 s is left: then no fresh session is started.
+function Get-RetryWatchSeconds([double] $Elapsed, [double] $SeatWait, [double] $Extra, [double] $Total = 560, [double] $Close = 15) {
+    $room = $Total - $Elapsed - $Close - $Extra
+    if ($room -lt 5) { return 0.0 }
+    return [math]::Min($SeatWait, [math]::Floor($room))
+}
+
+# Whether the fresh-session retry (#2736) applies: an unattended restart that resumed a session, and this seat's
+# resumed session is among those that never took their first prompt.
+function Test-FreshStartRetryApplies([string[]] $Still, [bool] $IsUnattended, [string] $ResumeId, [string] $Seat) {
+    return ($Still.Count -gt 0 -and $IsUnattended -and [bool]$ResumeId -and $Still -contains $Seat)
+}
+
+# The fresh-session retry (#2736, #2755, #2756), with its dependencies as scriptblocks so the tests run it with
+# fakes: the refusal check, close the window, take a new process baseline, start the window with no --resume, watch
+# the fresh process and the bus as the first launch is watched (#2755), then its first prompt. Returns Status:
+#   'up'          it took its first prompt after all (nothing closed), or the fresh session came up and took its prompt
+#   'up-unchecked' as 'up', but the bus couldn't be read (BusWhy says why)
+#   'refused'     a refusal other than that (the heavy-job mutex): nothing closed
+#   'not-closed'  the window couldn't be closed or identified: no fresh start
+#   'exited' | 'offbus' | 'never' | 'unknown'  the watch's verdict on the fresh process
+#   'no-baseline' the process list couldn't be read after the close: the fresh window is started, unwatched
+#   'no-prompt'   the fresh session came up but never took its first prompt
+# plus the new LaunchedAt and ResumeId ('' once a fresh start was made). $Say takes the text and a colour or ''.
+# $HeavyHolder and $TookPrompt (the folder's tail check at the old launch time) feed Get-FreshStartRefusal; $Baseline
+# returns the seat processes' pids or throws; $Watch takes those pids and returns Watch-SeatProcesses' table;
+# $WaitPrompt takes the new launch time and returns the seats still missing.
+function Invoke-FreshStartRetry([string] $Seat, [datetime] $LaunchedAt, [string] $ResumeId, [double] $SeatWait, [double] $ExtraWait,
+    [scriptblock] $HeavyHolder, [scriptblock] $TookPrompt, [scriptblock] $Close, [scriptblock] $Baseline, [scriptblock] $Start,
+    [scriptblock] $Watch, [scriptblock] $WaitPrompt, [scriptblock] $Now, [scriptblock] $Say) {
+    $result = @{ Status = ''; LaunchedAt = $LaunchedAt; ResumeId = $ResumeId; BusWhy = '' }
+    $whyNot = Get-FreshStartRefusal $Seat @(& $HeavyHolder) ([bool](& $TookPrompt $LaunchedAt))
+    if ($whyNot) {
+        & $Say "  $whyNot." 'Red'
+        $result.Status = if ($whyNot -match 'took its first prompt') { 'up' } else { 'refused' }
+        return [pscustomobject]$result
+    }
+    if (-not (& $Close $Seat)) {
+        & $Say "  mailbot.${Seat}: its window couldn't be closed or identified, so no fresh session was started." 'Red'
+        $result.Status = 'not-closed'
+        return [pscustomobject]$result
+    }
+    $result.ResumeId = ''
+    # The baseline is read after the close, so the closed claude's pid can't pass for the new one; read twice, as the first launch does.
+    $before = $null
+    foreach ($try in 1, 2) { try { $before = @(& $Baseline); break } catch { $before = $null; Start-Sleep -Seconds 1 } }
+    $result.LaunchedAt = & $Now
+    & $Start $Seat
+    & $Say "RESTART: $Seat resumed session never took its first prompt; started a fresh session" 'Yellow'
+    if ($null -eq $before) {
+        & $Say "  mailbot.${Seat}: the process list couldn't be read, so the fresh session was started but is not being watched." 'Red'
+        $result.Status = 'no-baseline'; return [pscustomobject]$result
+    }
+    & $Say "  watching the fresh session for $SeatWait s, then its first prompt for up to $ExtraWait s..." ''
+    $w = & $Watch $before
+    $result.Status = "$($w[$Seat])"
+    $result.BusWhy = "$($w['_busWhy'])"
+    if ($result.Status -in 'up', 'up-unchecked') {
+        $again = @(& $WaitPrompt $result.LaunchedAt)
+        if ($again.Count -gt 0) { $result.Status = 'no-prompt' }
+    }
+    return [pscustomobject]$result
+}
+
 # The worktrees the sub-agents work in (#1234): dev1's in dev2 and dev3, the lead's in spec, docs and
 # coach. A normal start creates and wires the ones no seat of their own takes, with no window; -Restart
 # brings back one seat and leaves the rest alone.
@@ -1073,6 +1246,14 @@ function Get-WorktreeSettings([string] $Path, [string] $Seat) {
             if ($groups.Count -gt 0) { $hooks.Value.$event = $groups } else { $hooks.Value.PSObject.Properties.Remove($event) }
         }
         if (@($hooks.Value.PSObject.Properties).Count -eq 0) { $settings.PSObject.Properties.Remove('hooks') }
+    }
+    # Before the guards go in: they run the trusted copy's scripts, which this would otherwise take for the checkout's.
+    if ($Seat -in 'review', 'qa') {
+        $usable = Get-UsableTrustedScripts
+        $relDropped = Remove-RelativeFleetAllow $settings $Seat $usable
+        # Write-Host, not Write-Warning: the caller silences warnings (3>$null) for every seat after the first, and these are per seat.
+        if ($relDropped -gt 0) { Write-Host "start-fleet: dropped $relDropped copied allow line(s) that could run the checkout's scripts/fleet from mailbot.$Seat's settings; it runs the trusted copy only (#2711): $($script:droppedFleetLines -join '  ')" -ForegroundColor Yellow }
+        foreach ($c in Get-RelativeFleetCommand $settings $usable -Remove) { Write-Host "start-fleet: dropped from mailbot.$Seat's copied settings, it names the checkout's scripts/fleet (#2711): $c" -ForegroundColor Yellow }
     }
     # The guards and the list come from the trusted copy of origin/main (#2710), never from the main checkout, which
     # can sit on any branch: a branch's guard would decide what review and QA may run.
@@ -1547,22 +1728,22 @@ if ($Restart -and $baselineRead) {
         foreach ($seat in $still) { $watch[$seat] = 'no-prompt' }
         # #2736: an unattended restart whose resumed session never took its prompt starts a fresh one in the same run
         # (the hour's limit is already spent by this run), and checks that one the same way.
-        if ($still.Count -gt 0 -and $isUnattended -and $resumeId -and $still -contains $Restart) {
+        $retryWatch = Get-RetryWatchSeconds ([datetime]::UtcNow - $scriptStart).TotalSeconds $seatWait $extraWait
+        if ((Test-FreshStartRetryApplies $still $isUnattended $resumeId $Restart) -and $retryWatch -le 0) {
+            Write-Host "  mailbot.${Restart}: not enough of the 560 s budget is left for a fresh session; none was started." -ForegroundColor Red
+        } elseif (Test-FreshStartRetryApplies $still $isUnattended $resumeId $Restart) {
             # Inside the try like the first launch: a failure after the window closed says what started and exits 4.
             try {
                 $promptDir = Get-SessionDir $(if ($Restart -eq 'lead') { $root } else { Join-Path $root ".worktrees\$Restart" })
-                $whyNot = Get-FreshStartRefusal $Restart (Get-HeavyHolder) (Test-SeatTookPrompt $promptDir $launchedAt)
-                if ($whyNot) {
-                    Write-Host "  $whyNot." -ForegroundColor Red
-                    if ($whyNot -match 'took its first prompt') { $watch[$Restart] = 'up' }
-                } elseif (Close-SeatWindowOnly $Restart) {
-                    $resumeId = ''
-                    $launchedAt = [datetime]::UtcNow
-                    Start-SeatWindow $Restart ''
-                    Write-Host "RESTART: $Restart resumed session never took its first prompt; started a fresh session" -ForegroundColor Yellow
-                    $again = @(Wait-SeatsTookPrompt @($Restart) $extraWait { param($seat) Test-SeatTookPrompt $promptDir $launchedAt })
-                    if ($again.Count -eq 0) { $watch[$Restart] = 'up' }
-                } else { Write-Host "  mailbot.${Restart}: its window couldn't be closed or identified, so no fresh session was started." -ForegroundColor Red }
+                $retry = Invoke-FreshStartRetry $Restart $launchedAt $resumeId $retryWatch $extraWait `
+                    { Get-HeavyHolder } { param($at) Test-SeatTookPrompt $promptDir $at } { param($seat) Close-SeatWindowOnly $seat } `
+                    { @(Get-SeatProcesses (Get-FleetProcessList '') | ForEach-Object { $_.pid }) } { param($seat) Start-SeatWindow $seat '' } `
+                    { param($before) Watch-SeatProcesses @($Restart) $before $retryWatch { Get-FleetProcessList '' } -Bus { Get-BusOnline } } `
+                    { param($at) Wait-SeatsTookPrompt @($Restart) $extraWait { param($seat) Test-SeatTookPrompt $promptDir $at } } `
+                    { [datetime]::UtcNow } { param($text, $color) if ($color) { Write-Host $text -ForegroundColor $color } else { Write-Host $text } }
+                $resumeId = $retry.ResumeId
+                $launchedAt = $retry.LaunchedAt
+                if ($retry.Status -notin 'refused', 'not-closed') { $watch[$Restart] = $retry.Status; if ($retry.Status -ne 'no-baseline') { $watch['_busWhy'] = $retry.BusWhy } }
             } catch { Stop-Fleet "the fresh session of mailbot.${Restart}: $($_.Exception.Message)" }
         }
     }
