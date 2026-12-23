@@ -1260,7 +1260,7 @@ try {
     $cmds = Get-HookCommands $out
     foreach ($n in 'heavy-guard.ps1', 'close-guard.ps1') {
         Check (@($cmds | Where-Object { $_.Contains("& '$tf/$n';") }).Count -eq 1) "the $n hook names the trusted folder $tf"
-        Check (([regex]::Matches($out, [regex]::Escape($n))).Count -eq 1) "$n is named once (the old line is replaced)"
+        Check (@($cmds | Where-Object { $_.Contains($n) }).Count -eq 1) "one hook runs $n (the old line is replaced)"
     }
     # The same text as the list in the trusted copy gives, whatever the checkout's list says.
     $want = [pscustomobject]@{}
@@ -1329,6 +1329,9 @@ if ($bash) {
     }
     [IO.File]::WriteAllText((Join-Path $hk 'fake-guard.ps1'), "if (`n", $utf8)
     Check ((Invoke-Hook $hookCmd '{}').Code -eq 1) 'a guard with a syntax error exits 1 as before, so seats can still repair it'
+    [IO.File]::WriteAllText((Join-Path $hk 'fake-guard.ps1'), "No-SuchCommand-2710`nexit 0`n", $utf8)
+    $r = Invoke-Hook $hookCmd '{}'
+    Check ($r.Code -ne 2) "a guard that calls a command that doesn't exist doesn't block every command (got $($r.Code))"
     [IO.File]::WriteAllText((Join-Path $hk 'fake-guard.ps1'), "Write-Output 'no exit'`n", $utf8)
     Check ((Invoke-Hook $hookCmd '{}').Code -eq 0) 'a guard that ends without an exit allows'
     Remove-Item -LiteralPath (Join-Path $hk 'fake-guard.ps1')
