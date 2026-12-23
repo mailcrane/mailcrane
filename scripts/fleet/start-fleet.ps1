@@ -17,7 +17,7 @@ On an -Unattended restart that resumed a session, one that never took its prompt
 with no --resume in the same run (#2736), printing `RESTART: <seat> resumed session never took its first prompt;
 started a fresh session`, and the fresh session gets the same check; a session over 20 MB isn't resumed at all.
 Exit 1 is a refusal with nothing started; 4 is a failure after some windows opened (it names them).
-A restart takes up to about 7 minutes, so call it with a tool timeout of at least 480 s. A seat counts as up only when the local bus
+A restart takes up to about 8 minutes (200 s watch + 120 s + 15 s + 120 s, plus setup), so call it with a tool timeout of at least 600 s. A seat counts as up only when the local bus
 lists it online within the watch (#1164): GET /api/status on the port in ~/.synapse/synapse.config.json,
 with the key found where the Synapse client finds it (#2159): the variable the registry binds (default
 SYNAPSE_KEY_MAILCRANE) from the environment, else from that line of ~/.synapse/.env (or $env:SYNAPSE_HOME's
@@ -710,7 +710,7 @@ function Get-GhLogin([string] $Gh = 'gh') {
 
 # The seconds start-fleet watches a started seat (#1074): MAILCRANE_CONNECT_WAIT_SECONDS when it's a
 # number from 1 to 200, else 90 (with a warning). 'Infinity' or 9e9 would never end the watch, and over
-# 200 s the lead's 480 s tool timeout could cut the run short.
+# 200 s the lead's 600 s tool timeout could cut the run short.
 function Get-SeatWaitSeconds([string] $Value) {
     $n = 0.0
     if (-not $Value) { return 90.0 }
@@ -821,27 +821,39 @@ function Watch-SeatProcesses([string[]] $Seats, [int[]] $Before, [double] $Timeo
 # ends in an assistant entry whose timestamp is after $Launch. Only the last $TailBytes of each such file are
 # read (the files run to tens of MB), so the first line of the tail may be cut and is skipped. Reads no
 # content beyond the two fields; nothing is printed.
-function Test-SeatTookPrompt([string] $SessionDir, [datetime] $Launch, [int] $TailBytes = 262144) {
+function ConvertTo-UtcTimestamp($Value) {
+    # pwsh's ConvertFrom-Json turns an ISO string into a [datetime] (local before 7.5): convert it, never re-read it as text.
+    if ($Value -is [datetime]) { return $Value.ToUniversalTime() }
+    $t = [datetime]::MinValue
+    if ([datetime]::TryParse("$Value", [Globalization.CultureInfo]::InvariantCulture, [Globalization.DateTimeStyles]::AdjustToUniversal -bor [Globalization.DateTimeStyles]::AssumeUniversal, [ref] $t)) { return $t }
+    return $null
+}
+function Test-SeatTookPrompt([string] $SessionDir, [datetime] $Launch, [int[]] $TailSizes = @(262144, 16777216)) {
     if (-not $SessionDir -or -not (Test-Path -LiteralPath $SessionDir)) { return $false }
     foreach ($f in @(Get-ChildItem -LiteralPath $SessionDir -Filter '*.jsonl' -File | Where-Object { $_.LastWriteTimeUtc -ge $Launch })) {
-        try {
-            $fs = [IO.File]::Open($f.FullName, 'Open', 'Read', 'ReadWrite')
+        # A bigger tail when the small one holds no match: one large entry after the assistant's must not hide it.
+        foreach ($size in $TailSizes) {
             try {
-                $n = [int][math]::Min($TailBytes, $fs.Length)
-                $null = $fs.Seek(-$n, 'End')
-                $buf = New-Object byte[] $n
-                $got = 0
-                while ($got -lt $n) { $r = $fs.Read($buf, $got, $n - $got); if ($r -le 0) { break }; $got += $r }
-                $text = [Text.Encoding]::UTF8.GetString($buf, 0, $got)
-            } finally { $fs.Dispose() }
-        } catch { continue }
-        $lines = $text -split "`n"
-        for ($i = $(if ($n -lt $f.Length) { 1 } else { 0 }); $i -lt $lines.Count; $i++) {
-            if ($lines[$i] -notmatch '"type":\s*"assistant"') { continue }
-            try { $o = $lines[$i] | ConvertFrom-Json -ErrorAction Stop } catch { continue }
-            if ($o.type -ne 'assistant' -or -not $o.timestamp) { continue }
-            $t = [datetime]::MinValue
-            if ([datetime]::TryParse("$($o.timestamp)", [Globalization.CultureInfo]::InvariantCulture, [Globalization.DateTimeStyles]::AdjustToUniversal -bor [Globalization.DateTimeStyles]::AssumeUniversal, [ref] $t) -and $t -gt $Launch) { return $true }
+                $fs = [IO.File]::Open($f.FullName, 'Open', 'Read', 'ReadWrite')
+                try {
+                    $len = $fs.Length
+                    $n = [int][math]::Min($size, $len)
+                    $null = $fs.Seek(-$n, 'End')
+                    $buf = New-Object byte[] $n
+                    $got = 0
+                    while ($got -lt $n) { $r = $fs.Read($buf, $got, $n - $got); if ($r -le 0) { break }; $got += $r }
+                    $text = [Text.Encoding]::UTF8.GetString($buf, 0, $got)
+                } finally { $fs.Dispose() }
+            } catch { break }
+            $lines = $text -split "`n"
+            for ($i = $(if ($n -lt $len) { 1 } else { 0 }); $i -lt $lines.Count; $i++) {
+                if ($lines[$i] -notmatch '"type":\s*"assistant"') { continue }
+                try { $o = $lines[$i] | ConvertFrom-Json -ErrorAction Stop } catch { continue }
+                if ($o.type -ne 'assistant' -or -not $o.timestamp) { continue }
+                $t = ConvertTo-UtcTimestamp $o.timestamp
+                if ($t -and $t -gt $Launch.ToUniversalTime()) { return $true }
+            }
+            if ($n -ge $len) { break }
         }
     }
     return $false
@@ -867,6 +879,24 @@ function Wait-SeatsTookPrompt([string[]] $Seats, [double] $Seconds, [scriptblock
         & $Wait ([math]::Min($PollSeconds, $left))
     }
     return , @($missing)
+}
+
+function Close-SeatWindowOnly([string] $Seat, [scriptblock] $List = { Get-FleetProcessList '' }, [scriptblock] $Stop = { param($w) Stop-WindowTree $w },
+    [double] $WaitSeconds = 15) {
+    # Closed only when no claude process of the seat is left: a window Find-SeatWindow can't identify (more or fewer
+    # than one process, or an unknown parent) is "can't tell", not "already closed" (#2736 review).
+    $win = Find-SeatWindow @(& $List) $Seat
+    if ($win) { & $Stop $win.window }
+    $deadline = (Get-Date).AddSeconds($WaitSeconds)
+    while (@(Get-SeatProcesses @(& $List) | Where-Object { $_.seat -eq $Seat }).Count -gt 0 -and (Get-Date) -lt $deadline -and $win) { Start-Sleep -Milliseconds 500 }
+    return @(Get-SeatProcesses @(& $List) | Where-Object { $_.seat -eq $Seat }).Count -eq 0
+}
+# Why the fresh-session retry must not close the seat now, or $null (#2736 review): it took its prompt after all, or it
+# holds the heavy-job mutex (the same check the restart's own close makes).
+function Get-FreshStartRefusal([string] $Seat, [string[]] $HeavyHolder, [bool] $TookPrompt) {
+    if ($TookPrompt) { return "mailbot.$Seat took its first prompt after all; not replaced" }
+    if (@($HeavyHolder | Where-Object { $_ -in @($Seat, "mailbot.$Seat") }).Count -gt 0) { return "mailbot.$Seat holds the heavy-job mutex; not closed" }
+    return $null
 }
 
 # The worktrees the sub-agents work in (#1234): dev1's in dev2 and dev3, the lead's in spec, docs and
@@ -1381,14 +1411,6 @@ function Start-SeatWindow([string] $seat, [string] $ResumeId) {
     if ($script:startedSeats -notcontains $seat) { $script:startedSeats += $seat }
     Write-Host "  started mailbot.$seat in $dir"
 }
-function Close-SeatWindowOnly([string] $Seat) {
-    $win = Find-SeatWindow (Get-FleetProcessList '') $Seat
-    if (-not $win) { return $true }
-    Stop-WindowTree $win.window
-    $deadline = (Get-Date).AddSeconds(15)
-    while ((Get-Process -Id $win.claude -ErrorAction SilentlyContinue) -and (Get-Date) -lt $deadline) { Start-Sleep -Milliseconds 500 }
-    return -not (Get-Process -Id $win.claude -ErrorAction SilentlyContinue)
-}
 try {
 foreach ($seat in $Seats) { Start-SeatWindow $seat $resumeId }
 foreach ($sub in (Get-SubAgentWorktrees $Seats $Restart)) {
@@ -1450,14 +1472,22 @@ if ($Restart -and $baselineRead) {
         # #2736: an unattended restart whose resumed session never took its prompt starts a fresh one in the same run
         # (the hour's limit is already spent by this run), and checks that one the same way.
         if ($still.Count -gt 0 -and $isUnattended -and $resumeId -and $still -contains $Restart) {
-            if (Close-SeatWindowOnly $Restart) {
-                $resumeId = ''
-                $launchedAt = [datetime]::UtcNow
-                Start-SeatWindow $Restart ''
-                Write-Host "RESTART: $Restart resumed session never took its first prompt; started a fresh session" -ForegroundColor Yellow
-                $again = @(Wait-SeatsTookPrompt @($Restart) $extraWait { param($seat) Test-SeatTookPrompt (Get-SessionDir $(if ($seat -eq 'lead') { $root } else { Join-Path $root ".worktrees\$seat" })) $launchedAt })
-                if ($again.Count -eq 0) { $watch[$Restart] = 'up' }
-            } else { Write-Host "  mailbot.${Restart}: its window didn't close, so no fresh session was started." -ForegroundColor Red }
+            # Inside the try like the first launch: a failure after the window closed says what started and exits 4.
+            try {
+                $promptDir = Get-SessionDir $(if ($Restart -eq 'lead') { $root } else { Join-Path $root ".worktrees\$Restart" })
+                $whyNot = Get-FreshStartRefusal $Restart (Get-HeavyHolder) (Test-SeatTookPrompt $promptDir $launchedAt)
+                if ($whyNot) {
+                    Write-Host "  $whyNot." -ForegroundColor Red
+                    if ($whyNot -match 'took its first prompt') { $watch[$Restart] = 'up' }
+                } elseif (Close-SeatWindowOnly $Restart) {
+                    $resumeId = ''
+                    $launchedAt = [datetime]::UtcNow
+                    Start-SeatWindow $Restart ''
+                    Write-Host "RESTART: $Restart resumed session never took its first prompt; started a fresh session" -ForegroundColor Yellow
+                    $again = @(Wait-SeatsTookPrompt @($Restart) $extraWait { param($seat) Test-SeatTookPrompt $promptDir $launchedAt })
+                    if ($again.Count -eq 0) { $watch[$Restart] = 'up' }
+                } else { Write-Host "  mailbot.${Restart}: its window couldn't be closed or identified, so no fresh session was started." -ForegroundColor Red }
+            } catch { Stop-Fleet "the fresh session of mailbot.${Restart}: $($_.Exception.Message)" }
         }
     }
 }

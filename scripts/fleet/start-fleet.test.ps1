@@ -404,13 +404,32 @@ $fs = [IO.File]::Create((Join-Path $bigDir 'big.jsonl')); $fs.SetLength(21MB); $
 $fs = [IO.File]::Create((Join-Path $bigDir 'small.jsonl')); $fs.SetLength(5MB); $fs.Dispose()
 Check ((Get-OversizeSessionMB $bigDir 'big') -eq 21) 'a 21 MB transcript is over the cap (reports its size)'
 Check ((Get-OversizeSessionMB $bigDir 'small') -eq 0 -and (Get-OversizeSessionMB $bigDir 'missing') -eq 0 -and (Get-OversizeSessionMB $bigDir '') -eq 0) 'a 5 MB, a missing and no session are not over the cap'
+# #2732 review: closing a seat the script can't identify is not "closed"; the retry asks the heavy-job and prompt checks first.
+$alive = @(New-SeatProc 90 'dev1')
+$m = Close-SeatWindowOnly 'dev1' { $alive } { param($w) } 0.2
+Check (-not $m) 'a seat whose window Find-SeatWindow cannot identify is not reported closed (no second copy)'
+$gone = @()
+Check (Close-SeatWindowOnly 'dev1' { $gone } { param($w) } 0.2) 'a seat with no claude process left is closed'
+Check ((Get-FreshStartRefusal 'dev1' @('dev1') $false) -match 'heavy-job' -and (Get-FreshStartRefusal 'dev1' @('mailbot.dev1') $false) -match 'heavy-job') 'a seat holding the heavy-job mutex is not closed for the retry'
+Check ((Get-FreshStartRefusal 'dev1' @() $true) -match 'took its first prompt after all' -and -not (Get-FreshStartRefusal 'dev1' @('review') $false)) 'a seat that took its prompt after all is kept; another seat holding the mutex does not block'
+$loc = [datetime]::SpecifyKind([datetime]'2026-12-23T10:00:00', [DateTimeKind]::Utc).ToLocalTime()
+Check ((ConvertTo-UtcTimestamp $loc) -eq [datetime]::SpecifyKind([datetime]'2026-12-23T10:00:00', [DateTimeKind]::Utc) -and (ConvertTo-UtcTimestamp '2026-12-23T10:00:00.5Z') -gt [datetime]::SpecifyKind([datetime]'2026-12-23T10:00:00', [DateTimeKind]::Utc)) 'a [datetime] (pwsh) is converted to UTC, a string is read as UTC, never the local time as UTC'
+$sess2 = Join-Path $tmp 'prompt-sessions2'
+New-Item -ItemType Directory -Force -Path $sess2 | Out-Null
+$l2 = [datetime]::UtcNow.AddSeconds(-30)
+[IO.File]::WriteAllText((Join-Path $sess2 'b.jsonl'), ('{"type":"assistant","timestamp":"' + (& $iso $l2.AddSeconds(5)) + '"}' + "`
+" + '{"type":"user","message":"' + ('y' * 400000) + '"}' + "`
+"), $utf8)
+Check (Test-SeatTookPrompt $sess2 $l2) 'an assistant entry followed by a 400 KB entry is still found (bigger tail)'
 $wiring = Get-Content -Raw -LiteralPath (Join-Path $PSScriptRoot 'start-fleet.ps1')
-Check ($wiring -match '(?s)\$isUnattended -and \$resumeId -and \$still -contains \$Restart.*?Close-SeatWindowOnly \$Restart.*?\$resumeId = .*?Start-SeatWindow \$Restart .*?RESTART: \$Restart resumed session never took its first prompt; started a fresh session.*?Wait-SeatsTookPrompt @\(\$Restart\)') 'an unattended restart whose resumed session never took its prompt closes the window, starts once with no --resume, says so and checks the fresh session (#2736)'
+Check ($wiring -match '(?s)\$isUnattended -and \$resumeId -and \$still -contains \$Restart.*?try \{.*?Get-FreshStartRefusal.*?Close-SeatWindowOnly \$Restart.*?\$resumeId = .*?Start-SeatWindow \$Restart .*?RESTART: \$Restart resumed session never took its first prompt; started a fresh session.*?Wait-SeatsTookPrompt @\(\$Restart\)') 'an unattended restart whose resumed session never took its prompt closes the window, starts once with no --resume, says so and checks the fresh session (#2736)'
 Check ($wiring -match '(?s)Get-OversizeSessionMB \(Get-SessionDir \$seatDir\) \$resumeId.*?\$resumeId = ') 'an oversize session is dropped before the resume id is used (#2736)'
 Check ($wiring -notmatch '(?s)Start-SeatWindow \$Restart [^\r\n]*\n.*Start-SeatWindow \$Restart [^\r\n]*\n.*Start-SeatWindow \$Restart') 'the fresh session is started once, not in a loop (#2736)'
 Check ($wiring -match '(?s)if \(\$Restart -and \$baselineRead\).*?-in ''up'', ''up-unchecked''.*?Wait-SeatsTookPrompt \$running \$extraWait') "the prompt check runs only with -Restart, for running seats, after the watch (#2641)"
 Check ($wiring -match 'RESTART: \$seat started but never took its first prompt' -and $wiring -match 'no-prompt.*\$bad\+\+') 'a seat that never took its prompt prints the RESTART line and counts toward exit 3 (#2641)'
-Check ($wiring -match 'tool timeout of at least 480 s') 'the header quotes a 480 s tool timeout (#2641)'
+Check ($wiring -match 'tool timeout of at least 600 s') 'the header quotes a 600 s tool timeout (#2641)'
+$hdr = [int]([regex]::Match($wiring, 'tool timeout of at least (\d+) s').Groups[1].Value)
+Check ($hdr -ge (200 + 120 + 15 + 120 + 60)) "the quoted tool timeout covers a 200 s watch, both prompt waits and the close (got $hdr s)"
 
 
 # Get-BusOnline against a fake bus on a free local port, with fake keys in a temp Synapse home (#1164, #2159).
@@ -991,7 +1010,7 @@ $dangerous = @(
     'gh auth token',
     'adb install a.apk', 'adb install -r a.apk', 'adb uninstall app.mailcrane', 'adb shell pm clear app.mailcrane',
     'cat ~/.ssh/id_ed25519', 'type C:\Users\x\.ssh\id_rsa', 'echo $GH_TOKEN', 'cat token.json', 'cat x/.token',
-    # #480 self-review: hook skips, short and odd destructive forms, and git options that run a program.
+    # #420 self-review: hook skips, short and odd destructive forms, and git options that run a program.
     'git push --no-verify -u origin x', 'git push -u origin x --no-verify', 'git push -d origin x',
     'git push origin -d x', 'git push origin --mirror', 'git push origin x --prune', 'git push origin x -uf',
     'git commit -m x -n', "git fetch --upload-pack='evil' origin", 'git push origin x --receive-pack=evil',
@@ -1075,7 +1094,7 @@ foreach ($c in 'scripts\fleet\record-goldens.ps1 -Pr 2001', 'C:/x/scripts/fleet/
     'gh workflow run record-goldens.yml --ref 420-x -f compare=true -f pr=2001', 'gh workflow run ci.yml --ref 420-x') {
     Check ((Get-Verdict $c) -eq 'ask' -and (Get-Verdict $c 'PowerShell') -eq 'ask') "still asks: $c (got $(Get-Verdict $c) / $(Get-Verdict $c 'PowerShell'))"
 }
-# Free text that only mentions a token or a flag is asked, not refused (#480 self-review); commits always ask now.
+# Free text that only mentions a token or a flag is asked, not refused (#420 self-review); commits always ask now.
 foreach ($c in 'git commit -m "fix: refresh_token expiry"', 'git commit -m "fix: oauth/tokens.rs keeps the scope"') {
     Check ((Get-Verdict $c) -eq 'ask') "asked, not refused: $c (got $(Get-Verdict $c))"
     Check ((Get-Verdict $c 'PowerShell') -eq 'ask') "asked in PowerShell: $c (got $(Get-Verdict $c 'PowerShell'))"
