@@ -979,19 +979,35 @@ function Test-AssistantLineAfter([string[]] $Lines, [int] $From, [datetime] $Lau
     }
     return $false
 }
+# The *.jsonl file names in a seat's session folder, taken just before the seat is launched (#2773).
+function Get-SessionSnapshot([string] $SessionDir) {
+    if (-not $SessionDir -or -not (Test-Path -LiteralPath $SessionDir)) { return , @() }
+    return , @(Get-ChildItem -LiteralPath $SessionDir -Filter '*.jsonl' -File | ForEach-Object { $_.Name })
+}
+# Does the session file carry the name $Name (its last custom-title entry, as Find-NamedSessions reads it)? A locked or
+# missing file is not named.
+function Test-SessionNamed([string] $Path, [string] $Name) {
+    try {
+        $last = Select-String -LiteralPath $Path -Pattern '"type":"custom-title"' -SimpleMatch | Select-Object -Last 1
+        return [bool]($last -and $last.Line.Contains('"customTitle":' + (ConvertTo-Json $Name -Compress)))
+    } catch { return $false }
+}
 # Has the seat in $SessionDir taken its first prompt (#2641)? True when a session file the seat owns holds an assistant
 # entry whose timestamp is after $Launch. Owned (#2753): the resumed session's own <$OwnId>.jsonl ($OwnId is checked to
 # be a GUID before it is joined into a path), or a file created at or after $Launch (a fresh start, or a resume that
-# forks into a new file, writes one); another session's older file written to after the launch does not count. Known
-# limit: a second session started in the same folder during the wait creates such a file too, and counts (only
-# `-Restart lead`, whose folder is the repo root, shares its folder; #2773).
+# forks into a new file, writes one); another session's older file written to after the launch does not count.
+# #2773: with no resume id, a seat that was started with $Snapshot (the folder's *.jsonl names from before the launch,
+# Get-SessionSnapshot) and $SeatName ('mailbot.<seat>', the name its session carries, as Find-NamedSessions matches)
+# counts only a file that is not in the snapshot and carries that name. A second session started in the same folder
+# during the wait (`-Restart lead` shares the repo root) is not this seat's. Two new files with the name are
+# ambiguous: not confirmed, with a warning once, and none is picked.
 # $State (#2754), a hashtable kept for one watch and emptied when the seat is launched again, makes each poll read only
 # the bytes appended since the last: it holds each file's offset after its last complete line, and '_bytes', the total
 # read. A file's first look reads its tail ($TailSizes, a bigger one when the small one holds no match: one large entry
 # after the assistant's must not hide it; the first line of a cut tail is skipped); a file that shrank is looked at
 # afresh. Without $State every call is a first look. Reads no content beyond two fields; nothing is printed.
 function Test-SeatTookPrompt([string] $SessionDir, [datetime] $Launch, [string] $OwnId = '', [hashtable] $State = $null,
-    [int[]] $TailSizes = @(262144, 16777216)) {
+    [int[]] $TailSizes = @(262144, 16777216), [string[]] $Snapshot = $null, [string] $SeatName = '') {
     if (-not $SessionDir -or -not (Test-Path -LiteralPath $SessionDir)) { return $false }
     $ownName = if ($OwnId -match '^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$') { "$OwnId.jsonl" } else { '' }
     if ($null -eq $State) { $State = @{} }
@@ -999,6 +1015,14 @@ function Test-SeatTookPrompt([string] $SessionDir, [datetime] $Launch, [string] 
     $files = @(Get-ChildItem -LiteralPath $SessionDir -Filter '*.jsonl' -File | Where-Object {
         $_.LastWriteTimeUtc -ge $Launch -and (($ownName -and $_.Name -ieq $ownName) -or $_.CreationTimeUtc -ge $Launch)
     })
+    if (-not $ownName -and $null -ne $Snapshot -and $SeatName) {
+        $named = @($files | Where-Object { $Snapshot -notcontains $_.Name -and (Test-SessionNamed $_.FullName $SeatName) })
+        if ($named.Count -gt 1) {
+            if (-not $State['_ambiguous']) { $State['_ambiguous'] = $true; Write-Warning "start-fleet: $($named.Count) new session files named $SeatName appeared after the launch ($(($named | ForEach-Object { $_.Name }) -join ', ')); not confirming the start from any of them" }
+            return $false
+        }
+        $files = $named
+    }
     foreach ($f in $files) {
         $rec = $State[$f.FullName]
         try {
@@ -1706,7 +1730,11 @@ function Start-SeatWindow([string] $seat, [string] $ResumeId) {
     Write-Host "  started mailbot.$seat in $dir"
 }
 try {
-foreach ($seat in $Seats) { Start-SeatWindow $seat $resumeId }
+$snapshots = @{}   # #2773: each seat's session file names from before its launch
+foreach ($seat in $Seats) {
+    $snapshots[$seat] = Get-SessionSnapshot (Get-SessionDir $(if ($seat -eq 'lead') { $root } else { Join-Path $root ".worktrees\$seat" }))
+    Start-SeatWindow $seat $resumeId
+}
 foreach ($sub in (Get-SubAgentWorktrees $Seats $Restart)) {
     $null = Initialize-Worktree $sub
 }
@@ -1762,7 +1790,7 @@ if ($Restart -and $baselineRead) {
     $running = @($Seats | Where-Object { $watch[$_] -in 'up', 'up-unchecked' })
     if ($running.Count -gt 0) {
         Write-Host "  checking that $(@($running | ForEach-Object { "mailbot.$_" }) -join ', ') took its first prompt (up to $extraWait s)..."
-        $still = @(Wait-SeatsTookPrompt $running $extraWait { param($seat) Test-SeatTookPrompt (Get-SessionDir $(if ($seat -eq 'lead') { $root } else { Join-Path $root ".worktrees\$seat" })) $launchedAt $resumeId $promptState })
+        $still = @(Wait-SeatsTookPrompt $running $extraWait { param($seat) Test-SeatTookPrompt (Get-SessionDir $(if ($seat -eq 'lead') { $root } else { Join-Path $root ".worktrees\$seat" })) $launchedAt $resumeId $promptState -Snapshot $snapshots[$seat] -SeatName "mailbot.$seat" })
         foreach ($seat in $still) { $watch[$seat] = 'no-prompt' }
         # #2736: an unattended restart whose resumed session never took its prompt starts a fresh one in the same run
         # (the hour's limit is already spent by this run), and checks that one the same way.
@@ -1775,9 +1803,9 @@ if ($Restart -and $baselineRead) {
                 $promptDir = Get-SessionDir $(if ($Restart -eq 'lead') { $root } else { Join-Path $root ".worktrees\$Restart" })
                 $retry = Invoke-FreshStartRetry $Restart $launchedAt $resumeId $retryWatch $extraWait `
                     { Get-HeavyHolder } { param($at) Test-SeatTookPrompt $promptDir $at $resumeId $script:promptState } { param($seat) Close-SeatWindowOnly $seat } `
-                    { @(Get-SeatProcesses (Get-FleetProcessList '') | ForEach-Object { $_.pid }) } { param($seat) $script:promptState = @{}; Start-SeatWindow $seat '' } `
+                    { @(Get-SeatProcesses (Get-FleetProcessList '') | ForEach-Object { $_.pid }) } { param($seat) $script:promptState = @{}; $script:freshSnapshot = Get-SessionSnapshot $promptDir; Start-SeatWindow $seat '' } `
                     { param($before) Watch-SeatProcesses @($Restart) $before $retryWatch { Get-FleetProcessList '' } -Bus { Get-BusOnline } } `
-                    { param($at) Wait-SeatsTookPrompt @($Restart) $extraWait { param($seat) Test-SeatTookPrompt $promptDir $at '' $script:promptState } } `
+                    { param($at) Wait-SeatsTookPrompt @($Restart) $extraWait { param($seat) Test-SeatTookPrompt $promptDir $at '' $script:promptState -Snapshot $script:freshSnapshot -SeatName "mailbot.$Restart" } } `
                     { [datetime]::UtcNow } { param($text, $color) if ($color) { Write-Host $text -ForegroundColor $color } else { Write-Host $text } }
                 $resumeId = $retry.ResumeId
                 $launchedAt = $retry.LaunchedAt
