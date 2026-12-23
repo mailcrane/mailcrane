@@ -38,23 +38,34 @@ $StateFile = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPS
 function Say([string] $Text) { [Console]::Out.WriteLine("${QaName}: $Text") }
 
 # ---- the phone
-# `adb devices` gets 5 s (#2642): a hung adb (it starts the server when it is down) counts as no phone, so a
-# missing phone never holds up QA's wake. Output goes to a file, so a server the call leaves running holds no pipe.
+# `adb devices` gets 5 s (#2642): a hung adb counts as no phone, so a missing phone never holds up QA's wake.
+# A System.Diagnostics.Process keeps its handle from creation (Start-Process -PassThru does not, and a fast adb has
+# already exited by then). Output is read asynchronously. A timeout kills only the client, never its tree: a server
+# the call just started lives on (it is started first, with its own longer budget, below).
 function Get-AdbBounded([string[]] $AdbArgs, [int] $Seconds = 5) {
-    $o = [IO.Path]::GetTempFileName(); $e = [IO.Path]::GetTempFileName()
+    $p = $null
     try {
-        $p = Start-Process -FilePath $adbExe -ArgumentList $AdbArgs -NoNewWindow -PassThru -RedirectStandardOutput $o -RedirectStandardError $e
-        $null = $p.Handle   # keeps the exit code readable
+        $psi = New-Object Diagnostics.ProcessStartInfo
+        $psi.FileName = $adbExe
+        $psi.Arguments = (($AdbArgs | ForEach-Object { if ($_ -match '[\s"]') { '"' + ($_ -replace '"', '\"') + '"' } else { $_ } }) -join ' ')
+        $psi.UseShellExecute = $false; $psi.CreateNoWindow = $true
+        $psi.RedirectStandardOutput = $true; $psi.RedirectStandardError = $true
+        $p = [Diagnostics.Process]::Start($psi)
+        $outTask = $p.StandardOutput.ReadToEndAsync(); $null = $p.StandardError.ReadToEndAsync()
         if (-not $p.WaitForExit($Seconds * 1000)) {
-            try { & taskkill.exe /PID $p.Id /T /F *>$null } catch { }
             try { $p.Kill() } catch { }
             return [pscustomobject]@{ Code = -1; Out = ''; TimedOut = $true }
         }
-        $p.WaitForExit()
-        return [pscustomobject]@{ Code = $p.ExitCode; Out = ((Get-Content -LiteralPath $o -Raw -ErrorAction SilentlyContinue) + '').Trim(); TimedOut = $false }
+        $p.WaitForExit()   # the streams' end: the client has exited, so this is quick
+        $text = if ($outTask.Wait(2000)) { "$($outTask.Result)".Trim() } else { '' }
+        return [pscustomobject]@{ Code = $p.ExitCode; Out = $text; TimedOut = $false }
     } catch { return [pscustomobject]@{ Code = -1; Out = ''; TimedOut = $false } }
-    finally { Remove-Item -LiteralPath $o, $e -Force -ErrorAction SilentlyContinue }
+    finally { if ($p) { $p.Dispose() } }
 }
+# A cold adb starts its server (often over 5 s on Windows): give that 20 s of its own first. The server is a
+# daemon, so it outlives the client; if even that times out, the phone is absent.
+$ss = Get-AdbBounded @('start-server') 20
+if ($ss.TimedOut) { Say 'PHONE: absent (adb start-server did not answer in 20 s); nothing done.'; exit 0 }
 $d = Get-AdbBounded @('devices') 5
 if ($d.TimedOut) { Say 'PHONE: absent (adb devices did not answer in 5 s); nothing done.'; exit 0 }
 if ($d.Code -ne 0) { Exit-Refused "adb devices failed (exit $($d.Code))." }
