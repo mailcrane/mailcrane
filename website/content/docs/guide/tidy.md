@@ -21,11 +21,15 @@ To deal with a message later, open it and tap **Snooze**. Pick **Later today**, 
 
 If your mail server can't store the wake-up time, Mailcrane says so: only this phone will bring the message back.
 
+<figure class="guide-shot"><img src="../../../screens/qa/snoozed-light.webp" alt="An open message with a banner that says Snoozed until Fri 27 Nov, 1:00 PM, and an Unsnooze button." width="540" height="1200" loading="lazy" decoding="async"></figure>
+
 ## Rules
 
 Rules sort mail for you. Open **Settings**, then your account, then **Rules**, and tap **Add**. A rule checks the sender, the recipient, the subject, whether there's an attachment, a mailing list, or how old the message is. It can move the message to a folder, archive it, mark it read, flag it or delete it. Rules for every account and rules for one account are both listed. If your provider supports ManageSieve, rules can run on the server, so mail is sorted while your phone is off. A rule the server can't run stays on your phone.
 
 If you delete a folder that a rule moves mail into, Mailcrane turns that rule off and tells you.
+
+<figure class="guide-shot"><img src="../../../screens/qa/rule-editor-light.webp" alt="The New rule screen: a name, a From contains condition, a Move to action and switches for how the rule runs." width="540" height="1200" loading="lazy" decoding="async"></figure>
 
 ## Unsubscribe
 
@@ -34,3 +38,4 @@ Newsletters that offer it show an **Unsubscribe** button. Before it does anythin
 ## Colour flags
 
 Mark messages with one of five colours and find them again in search. See [Organising mail](@/docs/organise.md).
+

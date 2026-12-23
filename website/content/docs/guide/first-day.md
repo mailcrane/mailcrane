@@ -40,3 +40,6 @@ If a problem stops the sync, a message above the list says why, for example that
 On a tablet or foldable, the list and the open message sit side by side.
 
 Next: [Reading and finding mail](@/docs/guide/reading-and-finding.md).
+
+<figure class="guide-shot"><img src="../../../screens/qa/folders-drawer-light.webp" alt="The side menu in light theme: Inbox with its unread count, Drafts, Sent, Archive, Spam, Trash and Manage folders." width="540" height="1200" loading="lazy" decoding="async"></figure>
+

@@ -11,6 +11,8 @@ Tap **Compose**. Choose who it's from if you have more than one account or addre
 
 You can format the text with bold, italic, lists and links. Each account has its own signature: set it in **Settings**, then your account, then **Signature**.
 
+<figure class="guide-shot"><img src="../../../screens/qa/compose-light.webp" alt="The New message screen with To, Subject, a formatting toolbar for bold, italic, lists and links, and a Plain text button." width="540" height="1200" loading="lazy" decoding="async"></figure>
+
 ## Reply and forward
 
 Open a message and tap **Reply**, **Reply all** or **Forward**. Mailcrane adds the original text as a quote ("On … wrote:"). When you forward, the original attachments are included.
@@ -26,6 +28,8 @@ Drafts save as you type and are kept in your Drafts folder on the server, so you
 ## The Outbox
 
 If you're offline, or the server can't take the message right now, Mailcrane keeps it in the **Outbox** and sends it when it can. Nothing is lost. Each waiting message shows why it hasn't gone, with **Retry**, **Edit**, **Send now** and **Delete**. A message the server refused, or one that needs you to sign in again, says so.
+
+<figure class="guide-shot"><img src="../../../screens/qa/outbox-light.webp" alt="The Outbox with one message marked Sending and a progress bar." width="540" height="1200" loading="lazy" decoding="async"></figure>
 
 ## Undo send
 
