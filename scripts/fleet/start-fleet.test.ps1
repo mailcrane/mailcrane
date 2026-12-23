@@ -500,16 +500,13 @@ Check (-not (Test-SeatTookPrompt $sess7 $l7 '' $null -Snapshot $snap7 -SeatName 
 Check (-not (Test-SeatTookPrompt $sess7 $l7 '' $null -Snapshot ($snap7 + 'own.jsonl') -SeatName 'mailbot.lead')) 'a file in the snapshot never counts, even named with an assistant entry (#2773)'
 [IO.File]::WriteAllText((Join-Path $sess7 'own2.jsonl'), ((& $title 'mailbot.lead') + "`n" + $asst7 + "`n"), $utf8)
 $st7 = @{}
-$w7 = $null
 $r7 = Test-SeatTookPrompt $sess7 $l7 '' $st7 -Snapshot $snap7 -SeatName 'mailbot.lead' 3>&1
 Check (-not ($r7 | Where-Object { $_ -eq $true }) -and (@($r7 | Where-Object { $_ -is [System.Management.Automation.WarningRecord] }).Count -eq 1)) 'two new files named for the seat are ambiguous: not confirmed, with one warning (#2773)'
 $r7b = Test-SeatTookPrompt $sess7 $l7 '' $st7 -Snapshot $snap7 -SeatName 'mailbot.lead' 3>&1
 Check (@($r7b | Where-Object { $_ -is [System.Management.Automation.WarningRecord] }).Count -eq 0) 'the ambiguity is warned once per watch (#2773)'
 $sess8 = Join-Path $tmp 'prompt-sessions8'
 New-Item -ItemType Directory -Force -Path $sess8 | Out-Null
-[IO.File]::WriteAllText((Join-Path $sess8 'foreign.jsonl'), ((& $title 'someone else') + "`
-" + $asst7 + "`
-"), $utf8)
+[IO.File]::WriteAllText((Join-Path $sess8 'foreign.jsonl'), ((& $title 'someone else') + "`n" + $asst7 + "`n"), $utf8)
 Check (Test-SeatTookPrompt $sess8 $l7 'a1b2c3d4-0000-0000-0000-000000000001' $null -Snapshot @() -SeatName 'mailbot.lead') 'a resume id keeps the resume rule: the snapshot rule is not used (#2773)'
 Check ($wiring -match '(?s)Get-OversizeSessionMB \(Get-SessionDir \$seatDir\) \$resumeId.*?\$resumeId = ') 'an oversize session is dropped before the resume id is used (#2736)'
 Check (([regex]::Matches($wiring, 'Start-SeatWindow \$seat ''''')).Count -eq 1) 'the fresh session is started from one place, not in a loop (#2736)'

@@ -1016,7 +1016,14 @@ function Test-SeatTookPrompt([string] $SessionDir, [datetime] $Launch, [string] 
         $_.LastWriteTimeUtc -ge $Launch -and (($ownName -and $_.Name -ieq $ownName) -or $_.CreationTimeUtc -ge $Launch)
     })
     if (-not $ownName -and $null -ne $Snapshot -and $SeatName) {
-        $named = @($files | Where-Object { $Snapshot -notcontains $_.Name -and (Test-SessionNamed $_.FullName $SeatName) })
+        # A file seen with the name keeps it for the watch ($State), so a poll never rereads a growing file to find it.
+        $named = @($files | Where-Object {
+            if ($Snapshot -contains $_.Name) { return $false }
+            if ($State["named:$($_.FullName)"]) { return $true }
+            $is = Test-SessionNamed $_.FullName $SeatName
+            if ($is) { $State["named:$($_.FullName)"] = $true }
+            $is
+        })
         if ($named.Count -gt 1) {
             if (-not $State['_ambiguous']) { $State['_ambiguous'] = $true; Write-Warning "start-fleet: $($named.Count) new session files named $SeatName appeared after the launch ($(($named | ForEach-Object { $_.Name }) -join ', ')); not confirming the start from any of them" }
             return $false
@@ -1786,6 +1793,7 @@ else { foreach ($seat in $Seats) { $watch[$seat] = 'no-baseline' } }
 # folder gets an assistant entry after the launch within 120 s more. The bus lists a seat that sits at a prompt.
 $extraWait = 120
 $promptState = @{}   # per watch (#2754): what each session file's last poll scanned
+$script:freshSnapshot = $null   # set just before the retry's fresh launch (#2773)
 if ($Restart -and $baselineRead) {
     $running = @($Seats | Where-Object { $watch[$_] -in 'up', 'up-unchecked' })
     if ($running.Count -gt 0) {
