@@ -910,6 +910,17 @@ foreach ($n in 'ready.ps1', 'emu.ps1', 'record-goldens.ps1', 'clear.ps1', 'heavy
 $threw = $false
 try { $null = Update-TrustedFleet $trShort (Join-Path $tmp 'short-dest') 'origin/main' } catch { $threw = $_.Exception.Message -match 'lychee\.toml' }
 Check $threw 'a ref without lychee.toml is refused as an incomplete copy'
+# #2779 review: a ref without docs/dev-mail.md still gives a copy of scripts/fleet, with no docs folder.
+$trNoDoc = Join-Path $tmp 'trnodoc'
+New-Item -ItemType Directory -Force -Path (Join-Path $trNoDoc 'scripts\fleet') | Out-Null
+foreach ($n in 'ready.ps1', 'emu.ps1', 'record-goldens.ps1', 'clear.ps1', 'heavy.ps1', 'lychee.toml', 'heavy-guard.ps1', 'close-guard.ps1', 'seat-permissions.json') { [IO.File]::WriteAllText((Join-Path $trNoDoc "scripts\fleet\$n"), "# $n`n", $utf8) }
+& git -C $trNoDoc init -q 2>$null
+& git -C $trNoDoc -c user.name=t -c user.email=t@t add -A
+& git -C $trNoDoc -c user.name=t -c user.email=t@t -c commit.gpgsign=false commit -q -m one --no-verify
+& git -C $trNoDoc update-ref refs/remotes/origin/main HEAD
+$noDocDest = Join-Path $tmp 'nodoc-dest'
+$gotNoDoc = Update-TrustedFleet $trNoDoc $noDocDest 'origin/main' 3>$null
+Check ($gotNoDoc -eq ("$(& git -C $trNoDoc rev-parse HEAD)").Trim() -and (Test-Path (Join-Path $noDocDest 'scripts\fleet\ready.ps1')) -and -not (Test-Path (Join-Path $noDocDest 'docs'))) 'a ref without docs/dev-mail.md is still copied, with no docs folder (#2779)'
 # #2628 review: a restart whose refresh failed keeps a copy made before #2611 (only the #2594 scripts), with a warning.
 $trOld = Join-Path $tmp 'trold'
 New-Item -ItemType Directory -Force -Path (Join-Path $trOld 'scripts\fleet') | Out-Null

@@ -789,7 +789,7 @@ function Update-TrustedFleet([string] $Repo, [string] $TrustedRoot, [string] $Re
         # same commit (the test account of the local dev-mail server, not a secret). An older ref without it is still copied.
         $paths = @('scripts/fleet')
         $hasDoc = "$(& git -C $Repo rev-parse --verify --quiet "${sha}:docs/dev-mail.md" 2>$null)".Trim()
-        if ($hasDoc) { $paths += 'docs/dev-mail.md' }
+        if ($hasDoc) { $paths += 'docs/dev-mail.md' } else { Write-Warning "start-fleet: $Ref has no docs/dev-mail.md, so qa/account.ps1 won't find the dev-mail table in the trusted copy" }
         & git -C $Repo archive --format=zip -o $zip $sha @paths
         if ($LASTEXITCODE -ne 0) { throw "git archive of $Ref failed" }
         Expand-Archive -LiteralPath $zip -DestinationPath $stage -Force
