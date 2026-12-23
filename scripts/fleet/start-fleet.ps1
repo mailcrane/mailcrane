@@ -843,14 +843,16 @@ function Invoke-RefreshTrusted([string] $Repo, [string] $TrustedRoot, [string] $
         if ($LASTEXITCODE -ne 0) { Write-Host 'start-fleet: git fetch origin failed, so the trusted copy is left as it is.' -ForegroundColor Red; return 1 }
     }
     $code = 0
+    $copyStale = $false; $srcStale = $false
     try {
         $sha = Update-TrustedFleet $Repo $TrustedRoot $Ref
         Write-Host "start-fleet: trusted copy at $sha"
     } catch {
         $m = "$($_.Exception.Message)"
-        $inUse = if ($m -match 'being used|in use|denied|cannot access') { ' (a file in it is open: a seat is running a script from it); the old copy is kept whole, try again in a minute' } else { '; the old copy is kept' }
+        $inUse = if ($m -match 'being used by another process') { ' (a file in it is open: a seat is running a script from it); the old copy is kept whole, try again in a minute' } else { '; the old copy is kept' }
         Write-Host "start-fleet: can't refresh the trusted copy ($m)$inUse." -ForegroundColor Red
         $code = 1
+        $copyStale = $true
     }
     try {
         $srcSha = Update-TrustedSource $Repo (Get-TrustedSourceRoot $TrustedRoot) $Ref
@@ -858,7 +860,10 @@ function Invoke-RefreshTrusted([string] $Repo, [string] $TrustedRoot, [string] $
     } catch {
         Write-Host "start-fleet: can't refresh the trusted source tree for dev-mail ($($_.Exception.Message)); the old tree is kept." -ForegroundColor Red
         $code = 1
+        $srcStale = $true
     }
+    if ($copyStale -and -not $srcStale) { Write-Host 'start-fleet: the copy of scripts/fleet is still at its old commit while the dev-mail source tree is at the new one; run -RefreshTrusted again to line them up.' -ForegroundColor Yellow }
+    if ($srcStale -and -not $copyStale) { Write-Host 'start-fleet: the dev-mail source tree is still at its old commit while the copy of scripts/fleet is at the new one; run -RefreshTrusted again to line them up.' -ForegroundColor Yellow }
     return $code
 }
 
