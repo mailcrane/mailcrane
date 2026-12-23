@@ -29,7 +29,7 @@ If you're offline, or the server can't take the message right now, Mailcrane kee
 
 ## Undo send
 
-After you tap **Send**, Mailcrane waits a few seconds before it sends. While the bar says **Sending…**, tap **Undo** to get the message back as a draft. Choose the wait, or turn it off, in **Settings** → **Writing** → **Undo send**. More in [Undo](@/docs/undo.md).
+After you tap **Send**, Mailcrane waits a few seconds before it sends. While the bar says **Sending…**, tap **Undo** to get the message back as a draft. Choose the wait, or turn it off, in **Settings** → **General** → **Undo send**. More in [Undo](@/docs/undo.md).
 
 ## Schedule send
 

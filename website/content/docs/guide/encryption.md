@@ -19,7 +19,7 @@ The subject, the addresses (From, To and Cc) and the date stay readable by your 
 
 ## OpenPGP
 
-In **Settings** → **Advanced** → **OpenPGP keys**, pick an account and tap **Create key**, or **Import from file** to use a key you already have. You can share or save your public key from the same screen. Secret keys are stored wrapped by a key in Android's secure hardware storage,.
+In **Settings** → **Advanced** → **OpenPGP keys**, pick an account and tap **Create key**, or **Import from file** to use a key you already have. You can share or save your public key from the same screen. Secret keys are stored wrapped by a key in Android's secure hardware storage.
 
 Mailcrane learns other people's public keys from their mail (Autocrypt), or from keys you import. They are listed under **Contacts' keys**.
 

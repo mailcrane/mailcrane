@@ -13,7 +13,7 @@ After each change a bar says what happened, with **Undo**. See [Undo](@/docs/und
 
 ## Swipe actions
 
-Swipe a message in the list to the left or the right. By default, swiping right marks it read or unread and swiping left archives it. You choose what each direction does in **Settings** → **Swipe actions**. The choices are **Archive**, **Delete**, **Mark read or unread**, **Flag or unflag**, **Move to…** or **Nothing**. The settings screen has a sample message to try them on.
+Swipe a message in the list to the left or the right. By default, swiping right marks it read or unread and swiping left archives it. You choose what each direction does in **Settings** → **General**, under **Swipe right** and **Swipe left**. The choices are **Archive**, **Delete**, **Mark read or unread**, **Flag or unflag**, **Move to…** or **Nothing**. The settings screen has a sample message to try them on.
 
 ## Snooze
 

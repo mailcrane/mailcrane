@@ -9,13 +9,11 @@ weight = 9
 
 Open **Settings** from the menu. At the top is a search box: type a word such as "dark", "battery" or "signature" and tap the result. Below it are your accounts and the groups of settings:
 
-- **Inbox and reading:** conversations, when a message counts as read, what opens after you delete or move one, and which inbox the app opens on.
-- **Writing:** how long Undo send waits.
-- **Swipe actions:** what each swipe does.
-- **Notifications:** new-mail alerts, always-on sync and push wake-ups.
+- **General:** conversations, when a message counts as read, what opens after you delete or move one, which inbox the app opens on, how long Undo send waits, and what each swipe does.
+- **Notifications:** new-mail alerts and always-on sync.
 - **Appearance:** light, dark or follow the system, colours from your wallpaper on Android 12 and later, and how dense the list is.
 - **Privacy and security:** link cleaning and confirmation, hiding message content, and the app lock.
-- **Advanced:** downloading recent mail in the background, so it opens at once, even offline. In the nightly test build, this is also where the OpenPGP and S/MIME screens are.
+- **Advanced:** push wake-ups, and downloading recent mail in the background, so it opens at once, even offline. In the nightly test build, this is also where the OpenPGP and S/MIME screens are.
 
 [Settings](@/docs/settings.md) explains each one, and what's on an account's own page: its signature, rules, server settings, password and colour.
 

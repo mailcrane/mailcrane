@@ -13,16 +13,16 @@ Each account has its own sound and vibration. Open **Settings**, then your accou
 
 ## Getting mail sooner
 
-By default, Mailcrane checks for mail about every 15 minutes. You have two ways to get it faster, both under **Settings** → **Notifications**:
+By default, Mailcrane checks for mail about every 15 minutes. You have two ways to get it faster:
 
-- **Always-on sync** keeps a connection open, so new mail arrives within a minute. It uses more battery and shows a permanent notification.
-- **Push wake-ups (UnifiedPush)** lets a UnifiedPush app on your phone wake Mailcrane when mail arrives, with no permanent connection and no Google services. It needs a UnifiedPush distributor app on the phone, and your mail server must support it: see [push notifications](https://github.com/mailcrane/mailcrane/blob/main/docs/unifiedpush.md). The alpha hasn't tested push for battery use and missed mail on real phones yet, so treat it as experimental.
+- **Always-on sync**, under **Settings** → **Notifications**, keeps a connection open, so new mail arrives within a minute. It uses more battery and shows a permanent notification.
+- **Push wake-ups (UnifiedPush)**, under **Settings** → **Advanced**, lets a UnifiedPush app on your phone wake Mailcrane when mail arrives, with no permanent connection and no Google services. It needs a UnifiedPush distributor app on the phone, and your mail server must support it: see [push notifications](https://github.com/mailcrane/mailcrane/blob/main/docs/unifiedpush.md). The alpha hasn't tested push for battery use and missed mail on real phones yet, so treat it as experimental.
 
 If mail still arrives late, Android may be saving battery for Mailcrane: see [Troubleshooting](@/docs/troubleshooting.md).
 
 ## Hide message content
 
-Turn on **Settings** → **Privacy and security** → **Hide message content outside the app** to keep senders and subjects off your lock screen and home screen. Home-screen widgets then show only how many messages are unread. Notifications show only "New message", without the sender, the subject or the buttons.
+Turn on **Settings** → **Privacy and security** → **Hide message content outside the app** to keep senders and subjects off your lock screen and home screen. Home-screen widgets then show only how many messages are unread. Each notification then says "New message" and your account's address, without the sender or the subject. On Android 11 and older, it also has no **Archive** or **Mark read** buttons. On Android 12 and later the buttons stay, and Android asks you to unlock the phone before they work.
 
 Turning on the [app lock](@/docs/guide/privacy-and-safety.md#app-lock) hides notification content in the same way.
 

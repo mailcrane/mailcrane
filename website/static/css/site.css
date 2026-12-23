@@ -228,6 +228,13 @@ h1 span,
   gap: 28px;
 }
 
+@media (min-width: 900px) and (max-width: 1099px) {
+  /* Six links: a tighter gap keeps them on one line in the header (#2729). */
+  .main-nav {
+    gap: 18px;
+  }
+}
+
 .main-nav a {
   color: var(--muted);
   font-size: 0.9rem;

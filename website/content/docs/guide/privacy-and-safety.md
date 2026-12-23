@@ -25,7 +25,7 @@ For a sender you trust, open **More image options** to always show images from o
 
 ## Links
 
-Tapping a link first shows where it really goes, with **Open**, **Copy link** and **Cancel**. Mailcrane warns you when:
+In a formatted (HTML) message, tapping a link first shows where it really goes, with **Open**, **Copy link** and **Cancel**. Mailcrane warns you when:
 
 - the link's text names a different site;
 - the address is a number instead of a name;
@@ -33,7 +33,9 @@ Tapping a link first shows where it really goes, with **Open**, **Copy link** an
 - the link isn't encrypted (not `https`);
 - there's a name and an `@` before the real site.
 
-Mailcrane also removes tracking parts of links, such as `utm_source`, before it opens them. Both are on by default; change them in **Settings** → **Privacy and security**: **Remove tracking from links** and **Confirm links before opening**. A link with a warning is always confirmed.
+A plain-text message has no link text to compare, so there only a link that hides its real site is stopped and shown first: an address that is a number, has a name and an `@` before the site, mixes alphabets or uses look-alike letters. Other links open straight away, even without `https`. Check the address before you tap a link in a plain-text message from someone you don't know.
+
+Mailcrane also removes tracking parts of links, such as `utm_source`, before it opens them. Two settings control this, both on by default, in **Settings** → **Privacy and security**: **Remove tracking from links** and **Confirm links before opening**. **Confirm links before opening** applies to formatted messages. In them, a link with a warning is always confirmed.
 
 ## Attachments
 

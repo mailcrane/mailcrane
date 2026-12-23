@@ -9,7 +9,7 @@ weight = 2
 
 Each row shows the sender, the subject and a line of preview. Unread messages are in bold. A star, a paperclip or coloured dots on a row mean the message is flagged, has an attachment or has [colour flags](@/docs/organise.md). With more than one account, a small coloured dot shows which account a message belongs to.
 
-Mail is grouped under Today, Yesterday, This week and then by month. If you want more rows on screen, choose **Compact** under **Settings** → **Inbox and reading** → **Mailbox density**.
+Mail is grouped under Today, Yesterday, This week and then by month. If you want more rows on screen, choose **Compact** under **Settings** → **Appearance** → **Mailbox density**.
 
 To act on several messages at once, touch and hold one, then tap the others. A bar at the top shows what you can do with them all: mark read, flag, archive, delete or move.
 
@@ -17,7 +17,7 @@ To act on several messages at once, touch and hold one, then tap the others. A b
 
 Tap a message to open it. Its header shows who sent it and when. Tap **Show details** for the full addresses.
 
-- **Conversations.** Replies are shown together, one under the other. The newest message and any unread ones are open. Older ones are one-line rows: tap a row to open it. You can turn conversations off in **Settings** → **Inbox and reading** → **Group by conversation**.
+- **Conversations.** Replies are shown together, one under the other. The newest message and any unread ones are open. Older ones are one-line rows: tap a row to open it. You can turn conversations off in **Settings** → **General** → **Group by conversation**.
 - **Quoted text.** The long quote at the end of a reply is folded away. Tap **Show quoted text** to see it.
 - **Pictures.** Pictures stored on the sender's server are hidden at first, because loading them tells the sender you opened the message. Tap **Show images** to see them. See [Privacy and safety](@/docs/guide/privacy-and-safety.md).
 - **Attachments.** They're listed under the message. Tap one to open it, or **Save** to keep a copy. Mailcrane asks first before opening a file that can run code on your phone, such as a script or an installer.
