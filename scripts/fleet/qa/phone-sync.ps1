@@ -112,18 +112,18 @@ if (Test-Path -LiteralPath $StateFile -PathType Leaf) {
 # The state file is a record, not the phone: before "current", ask the phone whether the debug app is still
 # installed (#2696). `pm path` is read-only and covers user 0 only (no --user flag: a work profile is not
 # looked at). Only `package:` lines count (split APKs print one per split). A clean answer with no such line is
-# "absent" (exit 0, or exit 1 which most Android versions give for a missing package): the state file is
+# "absent" (stderr is kept, so adb's own `error: closed` is output, not silence; exit 0, or exit 1 which most Android versions give for a missing package): the state file is
 # ignored and install -r puts the app back. Any other failure (a locked or sleeping phone, an adb error, a
 # non-zero exit with output) is "not ready", never "absent": a slow phone is not reinstalled over.
-try { $pm = Invoke-Adb $serial @('shell', 'pm', 'path', $QaPackage) }
+try { $pm = Invoke-Adb $serial @('shell', 'pm', 'path', $QaPackage) -KeepErr }
 catch { Exit-Refused "can't ask $serial whether $QaPackage is installed ($($_.Exception.Message)). Nothing was installed." }
-$pmLines = @($pm.Out -split "`n" | ForEach-Object { $_.Trim() } | Where-Object { $_ })
+$pmLines = @($pm.Out -split "`n" | ForEach-Object { $_.Trim() } | Where-Object { $_ -and $_ -notmatch '^\* ' })   # `* daemon started` notes are not answers
 $pmFound = @($pmLines | Where-Object { $_ -match '^package:' }).Count -gt 0
 $appAbsent = $false
 if ($pm.Code -eq 0) { $appAbsent = -not $pmFound }
 elseif ($pm.Code -eq 1 -and $pmLines.Count -eq 0) { $appAbsent = $true }
 else { Exit-Refused "pm path $QaPackage on $serial failed (exit $($pm.Code)): the phone is not ready. Nothing was installed; the state file is unchanged." }
-if ($appAbsent -and $last -eq $sha) { Say "the debug app is not installed on $serial although the state file says $sha." }
+if ($appAbsent -and $last -eq $sha -and -not $DryRun) { Say "the debug app is not installed on $serial although the state file says $sha." }
 if (-not $appAbsent -and $last -eq $sha) { Say "phone $serial is current at $sha."; exit 0 }
 if ($DryRun) {
     Say "dry run: would install main $sha (run $runId) on $serial with adb install -r; $(if ($appAbsent) { 'the debug app is not installed' } else { "the phone has $(if ($last) { $last } else { 'no recorded install' })" })."
