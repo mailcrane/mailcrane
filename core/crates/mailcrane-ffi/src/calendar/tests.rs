@@ -611,3 +611,24 @@ fn the_organiser_mismatch_fixture() {
     assert_eq!(warned(&c), Some("mallory@example.com"));
     assert!(c.can_reply);
 }
+
+/// The QA fixture (#2670): Mallory's invite in the name of another account
+/// at her provider.
+#[test]
+fn the_organiser_same_provider_fixture() {
+    let (_dir, path, folder) = setup("test@example.org");
+    let m = deliver(
+        &path,
+        folder,
+        1,
+        &fixture("mime", "invite-organiser-same-provider.eml"),
+    );
+    let c = card(&path, m);
+    assert_eq!(
+        c.organiser_sender,
+        Some(OrganiserSender::SameOrganisation {
+            from: "mallory@example.com".into()
+        })
+    );
+    assert!(c.can_reply);
+}
