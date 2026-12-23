@@ -193,7 +193,6 @@ try {
         Start-Sleep -Seconds 1
         Check (@(Get-Lines $csv).Count -eq 0) "a run killed while it waits for a slot writes no kill row (got $(@(Get-Lines $csv).Count) lines)"
     }
-    Remove-Item -Force -LiteralPath $gate -ErrorAction SilentlyContinue
     if ($held) {
         Stop-Process -Id ([int]$held.pid) -Force -ErrorAction SilentlyContinue
         $holder.WaitForExit(120000) | Out-Null
@@ -202,6 +201,7 @@ try {
         Check (@(Get-Lines $csv).Count -eq 2) "the holder killed after it gets exactly one row (got $(@(Get-Lines $csv).Count - 1))"
     }
     # Whatever happened above, no run outlives the test.
+    Remove-Item -Force -LiteralPath $gate -ErrorAction SilentlyContinue   # after the kill, so the child never ends by itself first
     foreach ($leftover in @($proc, $holder, $waiter)) { if ($leftover -and -not $leftover.HasExited) { try { $leftover.Kill() } catch { } } }
 
     # The end reading is taken as the gate takes it: 3 tries of the perf counter, then the OS's free memory (review, #1589).
