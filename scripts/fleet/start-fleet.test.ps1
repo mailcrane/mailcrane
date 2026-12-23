@@ -422,16 +422,16 @@ function Invoke-RetryCase([hashtable] $o) {
     $o2 = @{ tookPrompt = $false; holder = @(); closed = $true; baseline = @(500); watch = 'up'; busWhy = ''; again = @(); throwStart = $false; baselineThrows = $false }
     foreach ($k in $o.Keys) { $o2[$k] = $o[$k] }
     $o = $o2
-    $old = [datetime]'2026-12-23T10:00:00Z'
-    $new = [datetime]'2026-12-23T10:05:00Z'
+    $old = [datetime]::SpecifyKind([datetime]'2026-12-23T10:00:00', [DateTimeKind]::Utc)
+    $new = [datetime]::SpecifyKind([datetime]'2026-12-23T10:05:00', [DateTimeKind]::Utc)
     $r = Invoke-FreshStartRetry 'dev1' $old 'abc' 90 120 `
         { $calls.Add('holder'); $o.holder }.GetNewClosure() `
-        { param($at) $calls.Add("tookPrompt@$($at.ToString('HH:mm'))"); $o.tookPrompt }.GetNewClosure() `
+        { param($at) $calls.Add("tookPrompt@$($at.ToUniversalTime().ToString('HH:mm'))"); $o.tookPrompt }.GetNewClosure() `
         { param($seat) $calls.Add("close:$seat"); $o.closed }.GetNewClosure() `
         { $calls.Add('baseline'); if ($o.baselineThrows) { throw 'no list' }; $o.baseline }.GetNewClosure() `
         { param($seat) $calls.Add("start:$seat"); if ($o.throwStart) { throw 'start failed' } }.GetNewClosure() `
         { param($before) $calls.Add("watch:$($before -join ',')"); @{ dev1 = $o.watch; _busWhy = $o.busWhy } }.GetNewClosure() `
-        { param($at) $calls.Add("waitPrompt@$($at.ToString('HH:mm'))"); @($o.again) }.GetNewClosure() `
+        { param($at) $calls.Add("waitPrompt@$($at.ToUniversalTime().ToString('HH:mm'))"); @($o.again) }.GetNewClosure() `
         { $new }.GetNewClosure() `
         { param($t, $c) $said.Add($t) }.GetNewClosure()
     [pscustomobject]@{ R = $r; Calls = ($calls -join ' '); Said = ($said -join ' | ') }
@@ -443,7 +443,7 @@ Check ($c.R.Status -eq 'refused' -and $c.Calls -eq 'holder tookPrompt@10:00' -an
 $c = Invoke-RetryCase @{ closed = $false }
 Check ($c.R.Status -eq 'not-closed' -and $c.Calls -eq 'holder tookPrompt@10:00 close:dev1' -and $c.Calls -notmatch 'start:' -and $c.R.ResumeId -eq 'abc' -and $c.Said -eq "  mailbot.dev1: its window couldn't be closed or identified, so no fresh session was started.") "a window that can't be closed: no fresh start, the resume id kept (got $($c.R.Status), $($c.Calls), $($c.Said))"
 $c = Invoke-RetryCase @{ again = @() }
-Check ($c.R.Status -eq 'up' -and $c.Calls -eq 'holder tookPrompt@10:00 close:dev1 baseline start:dev1 watch:500 waitPrompt@10:05' -and $c.R.ResumeId -eq '' -and $c.R.LaunchedAt -eq [datetime]'2026-12-23T10:05:00Z') "a fresh start that takes its prompt: refusal check, close, baseline, start, watch, prompt wait, in that order; up, no resume id, the new launch time (got $($c.R.Status), $($c.Calls))"
+Check ($c.R.Status -eq 'up' -and $c.Calls -eq 'holder tookPrompt@10:00 close:dev1 baseline start:dev1 watch:500 waitPrompt@10:05' -and $c.R.ResumeId -eq '' -and $c.R.LaunchedAt.ToUniversalTime() -eq [datetime]::SpecifyKind([datetime]'2026-12-23T10:05:00', [DateTimeKind]::Utc)) "a fresh start that takes its prompt: refusal check, close, baseline, start, watch, prompt wait, in that order; up, no resume id, the new launch time (got $($c.R.Status), $($c.Calls))"
 Check ($c.Said -match '^RESTART: dev1 resumed session never took its first prompt; started a fresh session \| ') 'the fresh start says so in the same words as before'
 Check ($c.Said -match 'watching the fresh session for 90 s, then its first prompt for up to 120 s') 'the extra watch is said in one line with its bounds (#2755)'
 $c = Invoke-RetryCase @{ again = @('dev1') }
@@ -479,9 +479,18 @@ Check ($wiring -match '(?s)Get-OversizeSessionMB \(Get-SessionDir \$seatDir\) \$
 Check (([regex]::Matches($wiring, 'Start-SeatWindow \$seat ''''')).Count -eq 1) 'the fresh session is started from one place, not in a loop (#2736)'
 Check ($wiring -match '(?s)if \(\$Restart -and \$baselineRead\).*?-in ''up'', ''up-unchecked''.*?Wait-SeatsTookPrompt \$running \$extraWait') "the prompt check runs only with -Restart, for running seats, after the watch (#2641)"
 Check ($wiring -match 'RESTART: \$seat started but never took its first prompt' -and $wiring -match 'no-prompt.*\$bad\+\+') 'a seat that never took its prompt prints the RESTART line and counts toward exit 3 (#2641)'
-Check ($wiring -match 'tool timeout of at least 800 s') 'the header quotes an 800 s tool timeout (#2641, #2755)'
-$hdr = [int]([regex]::Match($wiring, 'tool timeout of at least (\d+) s').Groups[1].Value)
-Check ($hdr -ge (200 + 120 + 15 + 200 + 120 + 60)) "the quoted tool timeout covers a 200 s watch, its prompt wait, the close, and the fresh session's watch and prompt wait (#2755) (got $hdr s)"
+Check ($wiring -match 'tool timeout of 600 s') 'the header quotes the 600 s tool timeout (#2641, #2755)'
+# The worst case of a restart that retries fits one tool call (600 s, #2755): the first launch's watch, its prompt wait and
+# the close, then the retry's budgeted watch, its prompt wait and its close; for every watch the script accepts.
+$worst = 0
+foreach ($sw in 1, 30, 90, 150, 199, 200) {
+    $first = 20 + $sw + 120                 # setup and close of the old windows (generous), watch, prompt wait
+    $rw = Get-RetryWatchSeconds $first $sw 120
+    $total = if ($rw -gt 0) { $first + 15 + $rw + 120 } else { $first }
+    $worst = [math]::Max($worst, $total)
+    Check ($total -le 560 -and $rw -le $sw) "watch $sw s: a restart that retries ends within 560 s (retry watch $rw s, total $total s)"
+}
+Check ((Get-RetryWatchSeconds 560 90 120) -eq 0 -and (Get-RetryWatchSeconds 300 90 120) -eq 90 -and (Get-RetryWatchSeconds 335 200 120) -eq 90 -and (Get-RetryWatchSeconds 420 90 120) -eq 5) 'the retry watch is the whole watch when there is room, the time left when not, and none under 5 s'
 
 
 # Get-BusOnline against a fake bus on a free local port, with fake keys in a temp Synapse home (#1164, #2159).

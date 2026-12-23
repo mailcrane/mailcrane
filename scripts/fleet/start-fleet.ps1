@@ -17,7 +17,7 @@ On an -Unattended restart that resumed a session, one that never took its prompt
 with no --resume in the same run (#2736), printing `RESTART: <seat> resumed session never took its first prompt;
 started a fresh session`, and the fresh session gets the same check; a session over 20 MB isn't resumed at all.
 Exit 1 is a refusal with nothing started; 4 is a failure after some windows opened (it names them).
-A restart takes up to about 12 minutes (200 s watch + 120 s + 15 s, then a fresh session's 200 s watch + 120 s, plus setup; about 7 minutes at the default 90 s watch), so call it with a tool timeout of at least 800 s. A seat counts as up only when the local bus
+A restart, with the fresh-session retry, finishes within 560 s however long the watch, so call it with a tool timeout of 600 s (the most a seat's tool takes; the retry's own watch is cut to the time left, #2755). A seat counts as up only when the local bus
 lists it online within the watch (#1164): GET /api/status on the port in ~/.synapse/synapse.config.json,
 with the key found where the Synapse client finds it (#2159): the variable the registry binds (default
 SYNAPSE_KEY_MAILCRANE) from the environment, else from that line of ~/.synapse/.env (or $env:SYNAPSE_HOME's
@@ -909,6 +909,15 @@ function Get-FreshStartRefusal([string] $Seat, [string[]] $HeavyHolder, [bool] $
     return $null
 }
 
+# The watch the fresh-session retry (#2755) may use, in seconds, so that a whole restart ends within $Total s (a tool call
+# is cut at 600 s). $Elapsed is the time since the script started; the retry still needs the close ($Close s at most) and
+# the prompt wait ($Extra s). Returns at most $SeatWait, and 0 when under 5 s is left: then no fresh session is started.
+function Get-RetryWatchSeconds([double] $Elapsed, [double] $SeatWait, [double] $Extra, [double] $Total = 560, [double] $Close = 15) {
+    $room = $Total - $Elapsed - $Close - $Extra
+    if ($room -lt 5) { return 0.0 }
+    return [math]::Min($SeatWait, [math]::Floor($room))
+}
+
 # Whether the fresh-session retry (#2736) applies: an unattended restart that resumed a session, and this seat's
 # resumed session is among those that never took their first prompt.
 function Test-FreshStartRetryApplies([string[]] $Still, [bool] $IsUnattended, [string] $ResumeId, [string] $Seat) {
@@ -1465,6 +1474,7 @@ foreach ($w in $leftover) {
 $env:MAILCRANE_SEAT_MEMORY_LIB = '1'
 . (Join-Path $PSScriptRoot 'seat-memory.ps1')
 Remove-Item Env:MAILCRANE_SEAT_MEMORY_LIB
+$scriptStart = [datetime]::UtcNow
 $seatWait = Get-SeatWaitSeconds $env:MAILCRANE_CONNECT_WAIT_SECONDS
 $beforePids = @()
 $launchedAt = [datetime]::UtcNow
@@ -1566,14 +1576,17 @@ if ($Restart -and $baselineRead) {
         foreach ($seat in $still) { $watch[$seat] = 'no-prompt' }
         # #2736: an unattended restart whose resumed session never took its prompt starts a fresh one in the same run
         # (the hour's limit is already spent by this run), and checks that one the same way.
-        if (Test-FreshStartRetryApplies $still $isUnattended $resumeId $Restart) {
+        $retryWatch = Get-RetryWatchSeconds ([datetime]::UtcNow - $scriptStart).TotalSeconds $seatWait $extraWait
+        if ((Test-FreshStartRetryApplies $still $isUnattended $resumeId $Restart) -and $retryWatch -le 0) {
+            Write-Host "  mailbot.${Restart}: not enough of the 560 s budget is left for a fresh session; none was started." -ForegroundColor Red
+        } elseif (Test-FreshStartRetryApplies $still $isUnattended $resumeId $Restart) {
             # Inside the try like the first launch: a failure after the window closed says what started and exits 4.
             try {
                 $promptDir = Get-SessionDir $(if ($Restart -eq 'lead') { $root } else { Join-Path $root ".worktrees\$Restart" })
-                $retry = Invoke-FreshStartRetry $Restart $launchedAt $resumeId $seatWait $extraWait `
+                $retry = Invoke-FreshStartRetry $Restart $launchedAt $resumeId $retryWatch $extraWait `
                     { Get-HeavyHolder } { param($at) Test-SeatTookPrompt $promptDir $at } { param($seat) Close-SeatWindowOnly $seat } `
                     { @(Get-SeatProcesses (Get-FleetProcessList '') | ForEach-Object { $_.pid }) } { param($seat) Start-SeatWindow $seat '' } `
-                    { param($before) Watch-SeatProcesses @($Restart) $before $seatWait { Get-FleetProcessList '' } -Bus { Get-BusOnline } } `
+                    { param($before) Watch-SeatProcesses @($Restart) $before $retryWatch { Get-FleetProcessList '' } -Bus { Get-BusOnline } } `
                     { param($at) Wait-SeatsTookPrompt @($Restart) $extraWait { param($seat) Test-SeatTookPrompt $promptDir $at } } `
                     { [datetime]::UtcNow } { param($text, $color) if ($color) { Write-Host $text -ForegroundColor $color } else { Write-Host $text } }
                 $resumeId = $retry.ResumeId
