@@ -655,7 +655,7 @@ function Update-TrustedFleet([string] $Repo, [string] $TrustedRoot, [string] $Re
         if ($LASTEXITCODE -ne 0) { throw "git archive of $Ref failed" }
         Expand-Archive -LiteralPath $zip -DestinationPath $stage -Force
         Remove-Item -LiteralPath $zip -Force
-        if (-not (Test-TrustedCopyComplete $stage)) { throw "$Ref has no scripts/fleet with ready.ps1, emu.ps1, record-goldens.ps1, clear.ps1, heavy.ps1, lychee.toml, heavy-guard.ps1, close-guard.ps1 and seat-permissions.json" }
+        if (-not (Test-TrustedCopyComplete $stage)) { throw "$Ref has no scripts/fleet with ready.ps1, emu.ps1, record-goldens.ps1, clear.ps1, heavy.ps1, lychee.toml, heavy-guard.ps1, close-guard.ps1, seat-permissions.json and branch-settings-check.ps1" }
         [IO.File]::WriteAllText((Join-Path $stage 'scripts\fleet\.trusted-copy'), "$sha`n", (New-Object Text.UTF8Encoding $false))
         # The copy in place is checked against what was just extracted from the commit, file by file (names and
         # contents, the marker included), so an edited, added or deleted file is replaced at every start and
@@ -696,7 +696,7 @@ function Get-TreeFingerprint([string] $Root) {
 # warning (its allow line then names a file that isn't there, so that command fails rather than running branch code).
 function Test-TrustedCopyComplete([string] $TrustedRoot, [switch] $Restart) {
     # #2710: the guards and the permission list are read from the copy too, no longer from the main checkout.
-    $later = @('clear.ps1', 'heavy.ps1', 'lychee.toml', 'heavy-guard.ps1', 'close-guard.ps1', 'seat-permissions.json')
+    $later = @('clear.ps1', 'heavy.ps1', 'lychee.toml', 'heavy-guard.ps1', 'close-guard.ps1', 'seat-permissions.json', 'branch-settings-check.ps1')
     foreach ($n in @('ready.ps1', 'emu.ps1', 'record-goldens.ps1') + $later) {
         if (Test-Path -LiteralPath (Join-Path $TrustedRoot "scripts\fleet\$n") -PathType Leaf) { continue }
         if (-not ($Restart -and $n -in $later)) { return $false }
@@ -1078,6 +1078,8 @@ function Get-WorktreeSettings([string] $Path, [string] $Seat) {
     # can sit on any branch: a branch's guard would decide what review and QA may run.
     Add-Guard $settings 'heavy-guard.ps1' (Get-SeatScriptFolder 'heavy-guard.ps1' $Seat)
     Add-Guard $settings 'close-guard.ps1' (Get-SeatScriptFolder 'close-guard.ps1' $Seat)
+    # Review and QA run the PR branch, whose own .claude/settings.json Claude Code reads too (#2771): restored from main's before each call.
+    if ($Seat -in 'review', 'qa') { Add-Guard $settings 'branch-settings-check.ps1' (Get-SeatScriptFolder 'branch-settings-check.ps1' $Seat) }
     $listFolder = Get-SeatScriptFolder 'seat-permissions.json' $Seat
     Add-SeatPermissions $settings ((Join-Path $listFolder 'seat-permissions.json') -replace '/', '\') $Seat (Get-TrustedFleetScripts)
     return ($settings | ConvertTo-Json -Depth 32)
@@ -1344,6 +1346,19 @@ try {
 # Every role's text, after the trusted copy is refreshed (#2710: the guards and the list are read from it, and $Seats is
 # narrowed by -Restart by now) and before any window opens, so a bad file stops the fleet with nothing started. A warning
 # (a missing or unreadable permission list) is the same for every role, so it's shown once.
+# The user's settings file is read by every seat and start-fleet's filter never sees it (#2771): a review or QA start
+# with a line or hook in it that runs a relative or fleet path, or a broad pattern, stops (exit 1), naming each one.
+# Nothing edits the file. The checker is the trusted copy's, not the checkout's.
+$checkSeat = @($Seats | Where-Object { $_ -in 'review', 'qa' }) | Select-Object -First 1
+if ($checkSeat) {
+    $checkFile = Join-Path ((Get-SeatScriptFolder 'branch-settings-check.ps1' $checkSeat) -replace '/', '\') 'branch-settings-check.ps1'
+    if (-not (Test-Path -LiteralPath $checkFile -PathType Leaf)) { Stop-Fleet "$checkFile is missing, so the user settings can't be checked for mailbot.$checkSeat (#2771). Refresh the trusted copy (start without -Restart) first." }
+    . $checkFile
+    $userProblems = @(Get-UserSettingsProblems (Get-UserSettingsPath))
+    if ($userProblems.Count -gt 0) {
+        Stop-Fleet ("the user settings let a branch's scripts run without a person, which mailbot.review and mailbot.qa would load (#2771). Remove or narrow:`n  " + ($userProblems -join "`n  "))
+    }
+}
 $worktreeSettings = @{}
 $warned = $false
 foreach ($s in $roles.Keys) {
