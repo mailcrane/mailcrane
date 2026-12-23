@@ -397,7 +397,17 @@ Check (Test-SeatTookPrompt $sess $launch) 'an assistant entry after the launch, 
 [IO.File]::WriteAllText((Join-Path $sess 'a.jsonl'), $old + "`n", $utf8)
 (Get-Item (Join-Path $sess 'a.jsonl')).LastWriteTimeUtc = $launch.AddMinutes(-60)
 Check (-not (Test-SeatTookPrompt $sess $launch)) 'a file not written since the launch is not read'
+# #2736: a session over 20 MB isn't resumed.
+$bigDir = Join-Path $tmp 'big-sessions'
+New-Item -ItemType Directory -Force -Path $bigDir | Out-Null
+$fs = [IO.File]::Create((Join-Path $bigDir 'big.jsonl')); $fs.SetLength(21MB); $fs.Dispose()
+$fs = [IO.File]::Create((Join-Path $bigDir 'small.jsonl')); $fs.SetLength(5MB); $fs.Dispose()
+Check ((Get-OversizeSessionMB $bigDir 'big') -eq 21) 'a 21 MB transcript is over the cap (reports its size)'
+Check ((Get-OversizeSessionMB $bigDir 'small') -eq 0 -and (Get-OversizeSessionMB $bigDir 'missing') -eq 0 -and (Get-OversizeSessionMB $bigDir '') -eq 0) 'a 5 MB, a missing and no session are not over the cap'
 $wiring = Get-Content -Raw -LiteralPath (Join-Path $PSScriptRoot 'start-fleet.ps1')
+Check ($wiring -match '(?s)\$isUnattended -and \$resumeId -and \$still -contains \$Restart.*?Close-SeatWindowOnly \$Restart.*?\$resumeId = .*?Start-SeatWindow \$Restart .*?RESTART: \$Restart resumed session never took its first prompt; started a fresh session.*?Wait-SeatsTookPrompt @\(\$Restart\)') 'an unattended restart whose resumed session never took its prompt closes the window, starts once with no --resume, says so and checks the fresh session (#2736)'
+Check ($wiring -match '(?s)Get-OversizeSessionMB \(Get-SessionDir \$seatDir\) \$resumeId.*?\$resumeId = ') 'an oversize session is dropped before the resume id is used (#2736)'
+Check ($wiring -notmatch '(?s)Start-SeatWindow \$Restart [^\r\n]*\n.*Start-SeatWindow \$Restart [^\r\n]*\n.*Start-SeatWindow \$Restart') 'the fresh session is started once, not in a loop (#2736)'
 Check ($wiring -match '(?s)if \(\$Restart -and \$baselineRead\).*?-in ''up'', ''up-unchecked''.*?Wait-SeatsTookPrompt \$running \$extraWait') "the prompt check runs only with -Restart, for running seats, after the watch (#2641)"
 Check ($wiring -match 'RESTART: \$seat started but never took its first prompt' -and $wiring -match 'no-prompt.*\$bad\+\+') 'a seat that never took its prompt prints the RESTART line and counts toward exit 3 (#2641)'
 Check ($wiring -match 'tool timeout of at least 420 s') 'the header quotes a 420 s tool timeout (#2641)'
@@ -1139,7 +1149,7 @@ Check ($sfSrc -match 'if \(\$Force -and -not \$Restart\) \{ \[void\]\(Add-StartF
 Check ($sfSrc.IndexOf('Add-StartForceLog $Seats $startFreeMB') -gt $sfSrc.IndexOf('if ($DryRun) {' + [Environment]::NewLine + '    switch ($hookState)')) 'the line is written after the dry run has exited, so -DryRun -Force logs nothing'
 # The memory is read again before each seat, not once for the whole start: the gate sits in the seat loop.
 $src = Get-Content -Raw (Join-Path $PSScriptRoot 'start-fleet.ps1')
-Check ($src -match '(?s)foreach \(\$seat in \$Seats\) \{\s*\r?\n\s*# Memory again before each seat.*?Get-MemoryRefusal.*?Start-Process powershell') 'the memory gate runs before each seat starts'
+Check ($src -match '(?s)function Start-SeatWindow.*?# Memory again before each seat.*?Get-MemoryRefusal.*?Start-Process powershell') 'the memory gate runs before each seat starts'
 
 # #1289 item 1: taskkill complaining on stderr (the window already closed) never ends -Restart half-way.
 # Under Windows PowerShell 5.1 a native command's stderr read with 2>&1 is an error under Stop.

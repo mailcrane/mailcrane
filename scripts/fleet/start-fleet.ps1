@@ -13,6 +13,9 @@ new claude process must come up and still be running at the end, or it says so a
 a session file of its folder must get an assistant entry written after the launch (the bus lists a seat
 before its first-launch prompt is answered, so the listing alone proves nothing). If not it prints
 `RESTART: <seat> started but never took its first prompt` and exits 3. A normal start keeps its 90 s.
+On an -Unattended restart that resumed a session, one that never took its prompt is closed and the seat is started again
+with no --resume in the same run (#2736), printing `RESTART: <seat> resumed session never took its first prompt;
+started a fresh session`, and the fresh session gets the same check; a session over 20 MB isn't resumed at all.
 Exit 1 is a refusal with nothing started; 4 is a failure after some windows opened (it names them).
 A restart takes up to about 4 minutes, so call it with a tool timeout of at least 420 s. A seat counts as up only when the local bus
 lists it online within the watch (#1164): GET /api/status on the port in ~/.synapse/synapse.config.json,
@@ -196,6 +199,17 @@ function Find-NamedSessions([string] $SessionDir, [string] $Name) {
         if ($last -and $last.Line.Contains($needle)) { $f.BaseName }
     }
     return , @($ids)
+}
+
+# #2736: a session whose transcript is over $MaxBytes isn't resumed (the 20 Dec review and QA sessions of 25 and 77 MB
+# never took their first prompt). Returns the size in MB when it is too big, else 0.
+function Get-OversizeSessionMB([string] $SessionDir, [string] $Id, [long] $MaxBytes = 20MB) {
+    if (-not $Id) { return 0 }
+    $f = Join-Path $SessionDir "$Id.jsonl"
+    if (-not (Test-Path -LiteralPath $f)) { return 0 }
+    $len = (Get-Item -LiteralPath $f).Length
+    if ($len -gt $MaxBytes) { return [math]::Round($len / 1MB) }
+    return 0
 }
 
 # A seat's claude arguments. Attended: the development-channels flag first, because it takes a list of
@@ -1180,6 +1194,11 @@ if ($Restart -and $Unattended) {
     $isUnattended = $true
     $named = Find-NamedSessions (Get-SessionDir $seatDir) "mailbot.$Restart"
     if ($named.Count -gt 0) { $resumeId = $named[0] }
+    $bigMB = Get-OversizeSessionMB (Get-SessionDir $seatDir) $resumeId
+    if ($bigMB -gt 0) {
+        Write-Host "  not resuming session ${resumeId}: its transcript is $bigMB MB, over 20 MB (#2736); starting a fresh session"
+        $resumeId = ''
+    }
     $resumeText = if ($resumeId) { "resumes its newest session $resumeId (of $($named.Count) named mailbot.$Restart)" } else { 'a fresh session (none is named mailbot.' + $Restart + ')' }
     if ($DryRun) {
         $file = Get-SeatSettingsFile $Restart
@@ -1331,8 +1350,8 @@ foreach ($try in 1, 2) {
 
 # #2300: -Force that let this start through leaves its line now, once every check and the dry run are behind us.
 if ($Force -and -not $Restart) { [void](Add-StartForceLog $Seats $startFreeMB) }
-try {
-foreach ($seat in $Seats) {
+# Opens one seat's window (#2736: a second time, with $ResumeId empty, when a resumed session never took its prompt).
+function Start-SeatWindow([string] $seat, [string] $ResumeId) {
     # Memory again before each seat, not once for the whole start: each seat costs about 0.6 GB (#2013).
     $seatRefusal = if ($Restart) { $null } else { Get-MemoryRefusal -1 $Force.IsPresent }
     if ($seatRefusal) { Stop-Fleet "before mailbot.${seat}: $seatRefusal" }
@@ -1349,7 +1368,7 @@ foreach ($seat in $Seats) {
     $seatMcp = Get-SeatMcpPath $seat
     New-Item -ItemType Directory -Force (Split-Path $seatMcp -Parent) | Out-Null
     [IO.File]::WriteAllText($seatMcp, (Get-SeatMcpConfig $seat $projectMcp), (New-Object Text.UTF8Encoding $false))
-    $claudeArgs = Get-SeatClaudeArgs $seat $roles[$seat] $PermissionMode (Get-SeatModel $seat) $settingsFile $resumeId $isUnattended $seatMcp
+    $claudeArgs = Get-SeatClaudeArgs $seat $roles[$seat] $PermissionMode (Get-SeatModel $seat) $settingsFile $ResumeId $isUnattended $seatMcp
     $prompt = if ($isUnattended) { $loop + $unattendedNote } else { $loop }
     $trustedUsable = Get-UsableTrustedScripts
     if ($trustedUsable) { $prompt += " The trusted copy of scripts/fleet is $trustedUsable (also in the MAILCRANE_FLEET_TRUSTED environment variable): run ready.ps1, emu.ps1, record-goldens.ps1 and clear.ps1 as $trustedUsable/<name>.ps1, typed out as that literal path, never through a variable or a relative path, for no prompt. Review and QA seats run heavy.ps1 the same way ($trustedUsable/heavy.ps1): the guard refuses their relative scripts/fleet/heavy.ps1. lychee runs only as lychee --offline --config $trustedUsable/lychee.toml <path>." }
@@ -1362,6 +1381,16 @@ foreach ($seat in $Seats) {
     $script:startedSeats += $seat
     Write-Host "  started mailbot.$seat in $dir"
 }
+function Close-SeatWindowOnly([string] $Seat) {
+    $win = Find-SeatWindow (Get-FleetProcessList '') $Seat
+    if (-not $win) { return $true }
+    Stop-WindowTree $win.window
+    $deadline = (Get-Date).AddSeconds(15)
+    while ((Get-Process -Id $win.claude -ErrorAction SilentlyContinue) -and (Get-Date) -lt $deadline) { Start-Sleep -Milliseconds 500 }
+    return -not (Get-Process -Id $win.claude -ErrorAction SilentlyContinue)
+}
+try {
+foreach ($seat in $Seats) { Start-SeatWindow $seat $resumeId }
 foreach ($sub in (Get-SubAgentWorktrees $Seats $Restart)) {
     $null = Initialize-Worktree $sub
 }
@@ -1418,6 +1447,18 @@ if ($Restart -and $baselineRead) {
         Write-Host "  checking that $(@($running | ForEach-Object { "mailbot.$_" }) -join ', ') took its first prompt (up to $extraWait s)..."
         $still = @(Wait-SeatsTookPrompt $running $extraWait { param($seat) Test-SeatTookPrompt (Get-SessionDir $(if ($seat -eq 'lead') { $root } else { Join-Path $root ".worktrees\$seat" })) $launchedAt })
         foreach ($seat in $still) { $watch[$seat] = 'no-prompt' }
+        # #2736: an unattended restart whose resumed session never took its prompt starts a fresh one in the same run
+        # (the hour's limit is already spent by this run), and checks that one the same way.
+        if ($still.Count -gt 0 -and $isUnattended -and $resumeId -and $still -contains $Restart) {
+            if (Close-SeatWindowOnly $Restart) {
+                $resumeId = ''
+                $launchedAt = [datetime]::UtcNow
+                Start-SeatWindow $Restart ''
+                Write-Host "RESTART: $Restart resumed session never took its first prompt; started a fresh session" -ForegroundColor Yellow
+                $again = @(Wait-SeatsTookPrompt @($Restart) $extraWait { param($seat) Test-SeatTookPrompt (Get-SessionDir $(if ($seat -eq 'lead') { $root } else { Join-Path $root ".worktrees\$seat" })) $launchedAt })
+                if ($again.Count -eq 0) { $watch[$Restart] = 'up' }
+            } else { Write-Host "  mailbot.${Restart}: its window didn't close, so no fresh session was started." -ForegroundColor Red }
+        }
     }
 }
 $next = if ($unattendedSettings) { 'Put it in the report and alert the maintainer.' } else { 'Check its window.' }
