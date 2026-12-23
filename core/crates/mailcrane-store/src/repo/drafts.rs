@@ -1154,26 +1154,16 @@ impl Store {
         now: i64,
         spacing: i64,
     ) -> Result<u32, StoreError> {
-        let last: Option<i64> = self
-            .conn
-            .query_row(
-                "SELECT unread_last_at FROM draft_upload_leftovers WHERE id = ?1",
-                params![id],
-                |r| r.get(0),
-            )
-            .optional()?;
-        // 0: never counted (or a row from before the column). Checked here,
-        // in whole numbers, so a huge `now` can't overflow in SQL.
-        let counts = last.is_some_and(|l| l == 0 || now.saturating_sub(l) >= spacing);
         let count: Option<i64> = self
             .conn
             .query_row(
                 "UPDATE draft_upload_leftovers \
-                 SET unread_passes = CASE WHEN ?4 \
+                 SET unread_passes = CASE WHEN unread_last_at = 0 OR (?2 >= unread_last_at AND ?2 - unread_last_at >= ?3) \
                          THEN min(unread_passes + 1, 4294967295) ELSE unread_passes END, \
-                     unread_last_at = CASE WHEN ?4 THEN ?2 ELSE unread_last_at END \
+                     unread_last_at = CASE WHEN unread_last_at = 0 OR (?2 >= unread_last_at AND ?2 - unread_last_at >= ?3) \
+                         THEN ?2 ELSE unread_last_at END \
                  WHERE id = ?1 RETURNING unread_passes",
-                params![id, now, spacing, counts],
+                params![id, now, spacing],
                 |r| r.get(0),
             )
             .optional()?;
