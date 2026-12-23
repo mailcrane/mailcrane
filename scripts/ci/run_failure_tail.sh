@@ -21,7 +21,13 @@ WORKFLOW="${WORKFLOW:-workflow}"
 SELF="${SELF:-failure-tail}"
 SUMMARY="${GITHUB_STEP_SUMMARY:-/dev/null}"
 
-warn() { echo "::warning::$1"; exit 0; }
+# Every give-up says so in the summary too (#2760), so a run never shows nothing: the reason is one of this
+# script's own fixed sentences, never data. Best effort: a summary that can't be written stays unwritten.
+warn() {
+  echo "::warning::$1"
+  printf '### %s: the failure tail could not be fetched\n\n%s\n' "$(printf '%s' "$WORKFLOW" | tr '`\r\n' '   ' | cut -c1-100)" "$1" >> "$SUMMARY" 2>/dev/null
+  exit 0
+}
 
 jobs=$(set -o pipefail; gh api "repos/$REPO/actions/runs/$RUN/attempts/$ATTEMPT/jobs" --paginate --jq '.jobs[]' 2>/dev/null | jq -s . 2>/dev/null) \
   || warn "Couldn't list the run's jobs for the failure tail."
@@ -65,5 +71,11 @@ if [ "$(( ${#out} + ${#tail_md} + 2 ))" -le 60000 ]; then
 else
   echo "::warning::The failed job's log tail is too long for the run summary."
 fi
-printf '%s\n' "$out" >> "$SUMMARY" || warn "Couldn't write the run summary."
+# A write that fails is tried twice more: on Windows a virus scanner or indexer can hold the file for a moment.
+written=
+for _ in 1 2 3; do
+  if printf '%s\n' "$out" >> "$SUMMARY" 2>/dev/null; then written=1; break; fi
+  sleep 1
+done
+[ -n "$written" ] || warn "Couldn't write the run summary."
 exit 0
