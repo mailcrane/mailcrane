@@ -29,7 +29,7 @@ Without always-on sync, Mailcrane checks about every 15 minutes. Turn on **Setti
 
 ## Pictures are missing from a message
 
-Remote images are hidden until you tap **Load remote images**, because loading them tells the sender you opened the message. Images from known tracking services stay blocked even then.
+Remote images are hidden until you tap **Show images**, because loading them tells the sender you opened the message. Images from known tracking services stay blocked even then.
 
 ## Reporting a problem
 
