@@ -892,6 +892,48 @@ fn modseq_is_read_from_fetch() {
 }
 
 #[test]
+fn modseq_outside_one_to_i64_max_is_absent() {
+    // RFC 7162 §7: mod-sequence-value is 1..=2^63-1 (#2596); the rest of the line still parses.
+    for (value, want) in [
+        ("0", None),
+        ("1", Some(1)),
+        ("9223372036854775807", Some(i64::MAX as u64)),
+        ("9223372036854775808", None),
+        ("18446744073709551615", None),
+    ] {
+        for line in [
+            format!("* 2 FETCH (UID 7 MODSEQ ({value}) FLAGS (\\Seen))\r\n"),
+            format!("* 2 FETCH (UID 7 FLAGS (\\Seen) modseq ({value}))\r\n"),
+        ] {
+            let Untagged::Fetch(d) = fetch(&line) else {
+                panic!("expected FETCH: {line}");
+            };
+            assert_eq!(d.modseq, want, "{line}");
+            assert_eq!(d.uid, Some(7), "{line}");
+            assert_eq!(d.flags, Some(vec!["\\Seen".to_string()]), "{line}");
+        }
+    }
+    // Above u64 is still the existing parse error.
+    assert_eq!(
+        fetch("* 2 FETCH (UID 7 MODSEQ (18446744073709551616))\r\n"),
+        Untagged::FetchMalformed { uid: Some(7) }
+    );
+    // No MODSEQ: unchanged. Two: an invalid one never erases a valid one.
+    let Untagged::Fetch(d) = fetch("* 2 FETCH (UID 7)\r\n") else {
+        panic!("expected FETCH");
+    };
+    assert_eq!(d.modseq, None);
+    let Untagged::Fetch(d) = fetch("* 2 FETCH (UID 7 MODSEQ (5) MODSEQ (0))\r\n") else {
+        panic!("expected FETCH");
+    };
+    assert_eq!(d.modseq, Some(5));
+    let Untagged::Fetch(d) = fetch("* 2 FETCH (UID 7 MODSEQ (5) MODSEQ (6))\r\n") else {
+        panic!("expected FETCH");
+    };
+    assert_eq!(d.modseq, Some(6), "the last valid one wins, as before");
+}
+
+#[test]
 fn vanished_is_read_as_ranges() {
     // RFC 7162 §3.2.10
     assert_eq!(
