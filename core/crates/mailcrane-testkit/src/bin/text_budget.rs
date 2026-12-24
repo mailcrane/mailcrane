@@ -7,7 +7,7 @@
 
 use mailcrane_testkit::text_budget::Synthetic;
 
-fn main() {
+fn main() -> Result<(), Box<dyn std::error::Error>> {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let budget = args
         .iter()
@@ -22,9 +22,9 @@ fn main() {
     };
     println!("messages  text_bytes  db_bytes_added  db_per_1000  factor");
     for n in counts {
-        let mut mailbox = Synthetic::new(4, 2124).expect("store");
-        mailbox.fill(n, 1_700_000_000, budget, false).expect("fill");
-        let s = mailbox.sizes(n).expect("sizes");
+        let mut mailbox = Synthetic::new(4, 2124)?;
+        mailbox.fill(n, 1_700_000_000, budget, false)?;
+        let s = mailbox.sizes(n)?;
         println!(
             "{n}  {}  {}  {:.0}  {:.2}",
             s.text_bytes,
@@ -33,4 +33,5 @@ fn main() {
             s.factor()
         );
     }
+    Ok(())
 }
