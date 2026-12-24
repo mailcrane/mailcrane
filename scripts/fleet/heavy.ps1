@@ -1607,26 +1607,47 @@ try {
     # Clippy (#1799): a server that answers `sccache rustc -vV` can still turn away the form clippy
     # calls, `sccache clippy-driver rustc ...` ("Compiler not supported"). Probe that form once the slot
     # is held; no answer, this job runs without the cache. The shared server is left alone: it is not
-    # broken for the other jobs. Without a sysroot or a clippy-driver there is nothing to probe.
+    # broken for the other jobs. Without a sysroot or a clippy-driver the form is unverified, so it counts as not answering.
     if ($usesSccache -and $sccacheExe -and $isCargo) {
-        $sub = @($arguments | Where-Object { $_ -notmatch '^[-+]' } | Select-Object -First 1)
-        if ($sub -and $sub[0] -eq 'clippy') {
+        # `clippy` anywhere before a `--` (a global option with a value, `--manifest-path x clippy`, may precede it).
+        $stop = [Array]::IndexOf(@($arguments), '--')
+        $head = if ($stop -ge 0) { @($arguments | Select-Object -First $stop) } else { @($arguments) }
+        if ($head -contains 'clippy') {
             $rustcCmd = Get-Command rustc -ErrorAction SilentlyContinue | Select-Object -First 1
             $sysroot = $null
-            if ($rustcCmd) { try { $sysroot = (@(& $rustcCmd.Source --print sysroot 2>$null) | Select-Object -First 1) } catch {} }
+            if ($rustcCmd) {
+                # Bounded like every other call here: a rustup proxy that hangs must not hold the slot.
+                try {
+                    $psi = New-Object System.Diagnostics.ProcessStartInfo
+                    $psi.FileName = $rustcCmd.Source
+                    $psi.Arguments = '--print sysroot'
+                    $psi.UseShellExecute = $false
+                    $psi.CreateNoWindow = $true
+                    $psi.RedirectStandardOutput = $true
+                    $psi.RedirectStandardError = $true
+                    $sp = [System.Diagnostics.Process]::Start($psi)
+                    $so = $sp.StandardOutput.ReadToEndAsync()
+                    $null = $sp.StandardError.ReadToEndAsync()
+                    if ($sp.WaitForExit($probeSeconds * 1000) -and $sp.ExitCode -eq 0) { $sysroot = @("$($so.Result)" -split "\r?\n" | Where-Object { $_.Trim() })[0] }
+                    else { try { $sp.Kill() } catch {} }
+                } catch {}
+            }
             $binDir = if ($sysroot) { Join-Path "$sysroot".Trim() 'bin' } else { $null }
             $driver = if ($binDir) { Join-Path $binDir 'clippy-driver.exe' } else { $null }
             $realRustc = if ($binDir) { Join-Path $binDir 'rustc.exe' } else { $null }
             if ($driver -and (Test-Path -LiteralPath $driver) -and (Test-Path -LiteralPath $realRustc)) {
                 $clippyProbe = Invoke-Sccache $sccacheExe @("`"$driver`"", "`"$realRustc`"", '-vV')
-                if (-not $clippyProbe.Ok) {
-                    Write-Host "heavy: sccache didn't answer for clippy ($($clippyProbe.Line)); running this job without it."
-                    Remove-SccacheWrapper
-                    $usesSccache = $false
-                    Write-Records
-                }
+                $clippyOk = $clippyProbe.Ok
+                $clippyLine = $clippyProbe.Line
             } else {
-                Write-Host "heavy: couldn't find clippy-driver in the rustc sysroot, so sccache wasn't probed for clippy."
+                $clippyOk = $false
+                $clippyLine = "couldn't find clippy-driver in the rustc sysroot"
+            }
+            if (-not $clippyOk) {
+                Write-Host "heavy: sccache didn't answer for clippy ($clippyLine); running this job without it."
+                Remove-SccacheWrapper
+                $usesSccache = $false
+                Write-Records
             }
         }
     }

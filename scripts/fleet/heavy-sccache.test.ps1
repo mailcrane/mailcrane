@@ -458,6 +458,9 @@ try {
         # 9d. A hanging answer is abandoned within the probe's seconds.
         $r = Invoke-Case @{ RUSTC_WRAPPER = 'sccache'; MAILCRANE_FAKE_SCCACHE_HANG_CLIPPY = '1'; MAILCRANE_HEAVY_SCCACHE_PROBE_SECONDS = '2' } @($fakeCargo, 'clippy')
         Check ($r.Code -eq 0 -and $r.Cargo[0] -eq $noWrapper -and $r.Out -match "didn't answer for clippy" -and $r.Seconds -lt 40) 'clippy, a hanging clippy form is abandoned and the job runs without the wrapper' (Format-Case $r)
+        # 9d2. A global option with a value before the subcommand: still clippy.
+        $r = Invoke-Case @{ RUSTC_WRAPPER = 'sccache'; MAILCRANE_FAKE_SCCACHE_FAIL_CLIPPY = '1' } @($fakeCargo, '--manifest-path', 'x\Cargo.toml', 'clippy')
+        Check ($r.Code -eq 0 -and $r.Cargo[0] -eq $noWrapper) 'clippy after a global option with a value: probed, runs without the wrapper' (Format-Case $r)
         # 9e. Without the wrapper (sccache not used), nothing is probed.
         $r = Invoke-Case @{ MAILCRANE_HEAVY_NO_SCCACHE = '1'; RUSTC_WRAPPER = 'sccache' } @($fakeCargo, 'clippy')
         Check ($r.Code -eq 0 -and $r.Sccache.Count -eq 0) 'clippy with the switch: sccache is never called' (Format-Case $r)
