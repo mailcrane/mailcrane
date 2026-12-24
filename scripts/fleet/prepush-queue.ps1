@@ -134,7 +134,7 @@ if ($run -and "$($run.status)" -in $queued) {
         }
         if (-not $forced -and ([datetime]::UtcNow - $start).TotalSeconds -ge ($wait / 3)) {
             $forced = $true
-            Write-Host "prepush: run $id is still $status: force-cancelling it."
+            Write-Host "prepush: run $id is still ${status}: force-cancelling it."
             & $gh api -X POST "repos/$Repo/actions/runs/$id/force-cancel" 2>&1 | Out-Null
         }
     }

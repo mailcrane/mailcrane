@@ -14,9 +14,11 @@
 # that the three pins match. It is downloaded once from Maven Central into a
 # per-user cache and checked against its SHA-256 before every run.
 #
-# First it refuses the push while the branch's newest CI run is still queued
-# (#1051, rule 130): a re-push cancels that run and queues a new one.
-# MAILCRANE_PREPUSH_FORCE=1 overrides, for a fix review asked for; each use is logged (#2291).
+# First, when the branch's newest CI run is still queued (#1051, rule 130: a re-push
+# cancels that run and queues a new one), it cancels that run itself, waits up to 180 s for
+# it to leave the queue and lets the push through; it refuses only a run still queued after
+# that wait (#2826). Each auto-cancel is logged to .worktrees/prepush-cancel.log.
+# MAILCRANE_PREPUSH_FORCE=1 skips the check, for a fix review asked for; each use is logged (#2291).
 #
 # Usage: scripts/fleet/prepush.sh [base]   (base defaults to origin/main)
 # The git pre-push hook gives it the pushed refs on stdin and sets MAILCRANE_PREPUSH_HOOK=1; then stdin is
@@ -67,12 +69,71 @@ EOF
     if [ -n "$branches" ] && command -v "$gh_cmd" >/dev/null 2>&1; then
         for branch in $branches; do
             last=$("$gh_cmd" run list --repo mailcrane/mailcrane --workflow ci.yml --branch "$branch" --limit 1 \
-                --json status,url --jq '.[0] | "\(.status) \(.url)"' 2>/dev/null || true)
+                --json status,url,databaseId --jq '.[0] | "\(.status) \(.url) \(.databaseId)"' 2>/dev/null || true)
             case "${last%% *}" in
                 queued | pending | waiting | requested)
-                    echo "prepush: refused (rule 130): $branch's last CI run is still ${last%% *}: ${last#* }"
-                    echo "  Pushing now would cancel it and queue a new one. Push once it has started, or, for a fix review asked for, push with MAILCRANE_PREPUSH_FORCE=1 git push."
-                    exit 1
+                    # #2826: the push would cancel this run anyway, so cancel it here, wait (at most
+                    # MAILCRANE_PREPUSH_CANCEL_WAIT, 180 s) for it to leave the queue, and let the push through.
+                    # Only a run still queued after that wait refuses it. An unreadable run never blocks.
+                    qstatus=${last%% *}
+                    qid=${last##* }
+                    qurl=${last#* }
+                    qurl=${qurl% *}
+                    case "$qid" in
+                        '' | *[!0-9]*)
+                            echo "prepush: $branch's last CI run is $qstatus but its id can't be read: it can't be cancelled, so the push goes through."
+                            continue
+                            ;;
+                    esac
+                    echo "prepush: $branch's last CI run is still $qstatus ($qurl): cancelling it, the push would anyway (rule 130)."
+                    "$gh_cmd" run cancel "$qid" --repo mailcrane/mailcrane >/dev/null 2>&1 || true
+                    {
+                        gcd=$(git rev-parse --path-format=absolute --git-common-dir 2>/dev/null) || gcd=""
+                        case "$gcd" in */.git) clog="${gcd%/.git}/.worktrees/prepush-cancel.log" ;; *) clog="" ;; esac
+                        [ -z "${MAILCRANE_PREPUSH_CANCEL_LOG:-}" ] || clog=$MAILCRANE_PREPUSH_CANCEL_LOG
+                        cseat=${DEV_SYNC_SEAT:-$(basename "$(git rev-parse --show-toplevel 2>/dev/null)" 2>/dev/null)}
+                        cseat=$(printf %s "${cseat:-unknown}" | tr -c 'A-Za-z0-9._-' '_')
+                        if [ -n "$clog" ]; then
+                            mkdir -p "${clog%/*}" && printf '%s %s %s %s\n' "$(date -u +%Y-%m-%dT%H:%M:%SZ)" "$cseat" \
+                                "$(printf %s "$branch" | tr -c 'A-Za-z0-9._/-' '_')" "$qid" >> "$clog" \
+                                && tail -n 1000 "$clog" > "$clog.tmp" && mv -f "$clog.tmp" "$clog"
+                        fi
+                    } 2>/dev/null || true
+                    cwait=${MAILCRANE_PREPUSH_CANCEL_WAIT:-180}
+                    cpoll=${MAILCRANE_PREPUSH_CANCEL_POLL:-5}
+                    case "$cwait" in '' | *[!0-9]*) cwait=180 ;; esac
+                    case "$cpoll" in '' | *[!0-9]* | 0) cpoll=5 ;; esac
+                    waited=0
+                    forced=0
+                    gone=0
+                    while [ "$waited" -lt "$cwait" ]; do
+                        sleep "$cpoll"
+                        waited=$((waited + cpoll))
+                        if ! now=$("$gh_cmd" run view "$qid" --repo mailcrane/mailcrane --json status --jq .status 2>/dev/null) || [ -z "$now" ]; then
+                            echo "prepush: couldn't read run $qid while waiting: the push goes through."
+                            gone=1
+                            break
+                        fi
+                        qstatus=$now
+                        case "$now" in
+                            queued | pending | waiting | requested) ;;
+                            *)
+                                echo "prepush: run $qid is $now now: the push goes through."
+                                gone=1
+                                break
+                                ;;
+                        esac
+                        if [ "$forced" = 0 ] && [ $((waited * 3)) -ge "$cwait" ]; then
+                            forced=1
+                            echo "prepush: run $qid is still $now: force-cancelling it."
+                            "$gh_cmd" api -X POST "repos/mailcrane/mailcrane/actions/runs/$qid/force-cancel" >/dev/null 2>&1 || true
+                        fi
+                    done
+                    if [ "$gone" = 0 ]; then
+                        echo "prepush: refused (rule 130): $branch's last CI run is still $qstatus after $cwait s, though cancelled: $qurl"
+                        echo "  GitHub hasn't let it go. Try again in a minute, or, for a fix review asked for, push with MAILCRANE_PREPUSH_FORCE=1 git push."
+                        exit 1
+                    fi
                     ;;
             esac
         done

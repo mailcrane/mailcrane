@@ -131,6 +131,10 @@ Check ((Measure-Days (Get-PrepushForceDays '' $ehFrom $ehTo)) -eq 0) 'no log pat
 $env:MAILCRANE_PREPUSH_FORCE_LOG = 'X:/some/log'
 Check ((Get-PrepushForceLogPath) -eq 'X:/some/log') 'MAILCRANE_PREPUSH_FORCE_LOG swaps the log'
 Remove-Item Env:MAILCRANE_PREPUSH_FORCE_LOG
+$env:MAILCRANE_PREPUSH_CANCEL_LOG = 'X:/some/cancel'
+Check ((Get-PrepushCancelLogPath) -eq 'X:/some/cancel') 'MAILCRANE_PREPUSH_CANCEL_LOG swaps the auto-cancel log'
+Remove-Item Env:MAILCRANE_PREPUSH_CANCEL_LOG
+Check ((Get-PrepushCancelLogPath) -match '/\.worktrees/prepush-cancel\.log$') "the auto-cancel log is the main checkout's .worktrees/prepush-cancel.log (got $(Get-PrepushCancelLogPath))"
 Check ((Get-PrepushForceLogPath) -match '/\.worktrees/prepush-force\.log$') "the log is the main checkout's .worktrees/prepush-force.log (got $(Get-PrepushForceLogPath))"
 
 # #2300: merge -AllowWorkflow's record, counted per UTC day. The expected days are the ones written here.
