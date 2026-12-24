@@ -3087,11 +3087,9 @@ async fn a_removal_beside_a_stored_account_keeps_no_token_for_a_sweep() {
     let other = store
         .insert_account(&new_account("bob@example.org", 993, 465))
         .expect("account");
-    assert!(
-        store
-            .set_oauth_provider(other, Some("google"))
-            .expect("oauth")
-    );
+    assert!(store
+        .set_oauth_provider(other, Some("google"))
+        .expect("oauth"));
     let (waiting, _) = finished_sign_in(&server).await;
     let how = revocation(&server, true);
     let removed = remove_account_revoking(&path, &secrets, id, &how);
