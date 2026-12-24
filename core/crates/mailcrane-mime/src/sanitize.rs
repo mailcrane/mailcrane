@@ -1853,7 +1853,7 @@ fn process_images(
         pos = tag.end;
         if !tag.name.eq_ignore_ascii_case("img") {
             out.push_str(whole);
-            let context = ancestors::context_of(&tag.name, &tag.attrs, open.top());
+            let context = ancestors::context_of(tag.name, &tag.attrs, open.top());
             open.open(tag.name, context);
             continue;
         }
