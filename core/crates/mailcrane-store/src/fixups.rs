@@ -83,10 +83,12 @@ fn vacuum_once(
     if rewritten.is_err() {
         return Ok(());
     }
-    conn.execute(
+    // A name that can't be written (a full or read-only disk) only means the
+    // rewrite runs once more at the next open.
+    let _ = conn.execute(
         "INSERT OR IGNORE INTO one_time_fixups (name) VALUES (?1)",
         [name],
-    )?;
+    );
     Ok(())
 }
 
