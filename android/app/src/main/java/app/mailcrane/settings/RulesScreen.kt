@@ -74,6 +74,7 @@ import app.mailcrane.core.RuleActionInfo
 import app.mailcrane.core.RuleConditionInfo
 import app.mailcrane.core.RuleInfo
 import app.mailcrane.core.RuleInput
+import app.mailcrane.core.RulePrefill
 import app.mailcrane.core.RuleRunsOn
 import app.mailcrane.core.RulesCore
 import app.mailcrane.core.RulesFailure
@@ -628,6 +629,79 @@ class RulesViewModel
             return true
         }
 
+        private val _quick = MutableStateFlow<QuickSave>(QuickSave.Idle)
+
+        /** The quick sheet's save (#2334): state, so a rotation keeps it and a second tap makes no second rule. */
+        val quick: StateFlow<QuickSave> = _quick.asStateFlow()
+
+        /**
+         * The quick sheet's Save (#2334): stores [draft] as a new rule, and with [applyNow] runs the saved rule on
+         * the inbox [inboxId] (the count, then the run, as Run now does; the run is skipped when the rule saved is
+         * not the one the sheet built, #1391). Ends in [QuickSave.Done] with what to say, or back in
+         * [QuickSave.Idle] after a refusal, said through [results]. A second tap while it runs, or after it, does
+         * nothing.
+         */
+        fun saveQuick(
+            draft: RuleDraft,
+            applyNow: Boolean,
+            inboxId: Long?,
+            madeUpName: String = "",
+        ) {
+            if (_quick.value != QuickSave.Idle) return
+            val input = draft.toInput(accountId, madeUpName) ?: return
+            _quick.value = QuickSave.Saving
+            viewModelScope.launch {
+                val id =
+                    try {
+                        core.saveRule(null, input)
+                    } catch (_: RulesFailure.TargetCantTakeMessages) {
+                        results.post(R.string.rules_target_refused to -1)
+                        _quick.value = QuickSave.Idle
+                        return@launch
+                    } catch (_: RulesFailure.RuleGone) {
+                        results.post(R.string.rules_gone to -1)
+                        _quick.value = QuickSave.Idle
+                        return@launch
+                    } catch (_: RulesFailure.Invalid) {
+                        results.post(R.string.rules_incomplete to -1)
+                        _quick.value = QuickSave.Idle
+                        return@launch
+                    } catch (_: RulesFailure) {
+                        results.post(R.string.rules_failed to -1)
+                        _quick.value = QuickSave.Idle
+                        return@launch
+                    }
+                val note =
+                    if (applyNow && inboxId != null) applyQuick(id, input, inboxId) else R.string.rules_quick_saved to -1
+                _quick.value = QuickSave.Done(note)
+                reload()
+            }
+        }
+
+        /** Runs the just-saved rule [id] on the inbox, and says what happened (#2334). */
+        private suspend fun applyQuick(
+            id: Long,
+            input: RuleInput,
+            inboxId: Long,
+        ): Pair<Int, Int> =
+            try {
+                val saved = core.listRules().firstOrNull { it.id == id }
+                if (saved == null || RuleDraft.of(saved).toInput(accountId) != input) {
+                    R.string.rules_quick_saved_changed to -1
+                } else if (mailbox.countRuleMatches(id, inboxId) == 0) {
+                    R.string.rules_quick_saved_none to -1
+                } else {
+                    R.plurals.rules_ran to mailbox.runRuleOnExisting(id, inboxId, accountId)
+                }
+            } catch (_: RulesFailure) {
+                R.string.rules_quick_saved_not_run to -1
+            }
+
+        /** The quick sheet closed, or finished: a later one starts fresh (#2334). */
+        fun quickClosed() {
+            _quick.value = QuickSave.Idle
+        }
+
         fun delete(id: Long) = act { core.deleteRule(id) }
 
         fun setEnabled(
@@ -766,6 +840,18 @@ class RulesViewModel
             _runConfirm.value = null
         }
     }
+
+/** The quick sheet's save (#2334). */
+sealed interface QuickSave {
+    data object Idle : QuickSave
+
+    data object Saving : QuickSave
+
+    /** Saved, and run if asked: [note] is a string resource and a count (or -1) for the screen to say. */
+    data class Done(
+        val note: Pair<Int, Int>,
+    ) : QuickSave
+}
 
 /** The preview waits this long after the last edit (#2333). */
 internal const val PREVIEW_DEBOUNCE_MS = 400L

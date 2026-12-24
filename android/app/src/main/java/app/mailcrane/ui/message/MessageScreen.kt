@@ -205,8 +205,11 @@ fun MessageScreen(
      * again as they change (#1856).
      */
     foldersOf: (Long) -> Flow<List<FolderSummary>> = { emptyFlow() },
-    /** Create rule, from the message's sender, for the account [Long] (the message's own, #1856). */
-    onCreateRule: ((Long, String) -> Unit)? = null,
+    /**
+     * Create rule, from the open message [Long]: the caller reads what the rule starts with and files it under the
+     * message's own account (#1856, #2334).
+     */
+    onCreateRule: ((Long) -> Unit)? = null,
     viewModel: MessageViewModel =
         hiltViewModel<MessageViewModel, MessageViewModel.Factory>(
             key = "message-$messageId",
@@ -471,10 +474,10 @@ fun MessageScreen(
                         {
                             // The stored address, also where the header hides it for claiming another
                             // organisation by itself (#2672 review), so such mail can still be filed.
-                            (state as? MessageState.Ready)?.message?.ruleSender?.let { sender ->
+                            (state as? MessageState.Ready)?.message?.let { ready ->
                                 // A sender shown with U+FFFD can't be matched (#2585): say so, not a dead rule.
-                                if (RuleDraft.canMatchSender(sender)) {
-                                    ruleAccount?.let { create(it, sender) }
+                                if (RuleDraft.canMatchSender(ready.ruleSender)) {
+                                    create(ready.id)
                                 } else {
                                     snackbarScope.launch {
                                         snackbar.showSnackbar(resources.getString(R.string.rules_sender_hidden_chars))
