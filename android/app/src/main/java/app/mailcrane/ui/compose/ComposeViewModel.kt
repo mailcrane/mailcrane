@@ -1823,7 +1823,10 @@ class ComposeViewModel
             value: String,
             baseRevision: Long = _state.value.subjectRevision,
         ) {
-            if (value != _state.value.subject) cancelCloseWait()
+            // Only an edit that is applied takes back a waiting close (#2041 review): not one the field echoes or a
+            // load refuses.
+            val s = _state.value
+            if (!s.loadingContent && baseRevision == s.subjectRevision && value != s.subject) cancelCloseWait()
             _state.update {
                 if (!it.loadingContent && baseRevision == it.subjectRevision) {
                     it.copy(subject = value)
@@ -2304,15 +2307,17 @@ class ComposeViewModel
             if (s.sending || s.result != null) return
             // Shared or picked files still being read (#1341 review, #1960): saved now, the draft would have none of
             // them. Each read ends within its timeout, and the last one closes.
-            // A second Back while the first still waits (#2041) leaves without them: Back must always work, and the host's
-            // notice says the files were not added. The late read's result is ignored, its files no longer waiting.
+            // A second Back while the first still waits (#2041) leaves without them: Back must always work, and the
+            // host's notice says the files were not added. The reads are dropped once the close is certain (below), so
+            // a save that fails and asks first leaves them to be added; then a late result is ignored, nothing waiting.
             val withoutFiles = s.readsPending && s.closeWhenRead
             if (withoutFiles) {
-                _state.update { it.copy(sharedFiles = null, pickedFiles = null, closeWhenRead = false) }
-                readsOverlapped = false
+                _state.update { it.copy(closeWhenRead = false) }
                 dropCloseNotices()
             } else if (s.readsPending) {
                 _state.update { it.copy(closeWhenRead = true) }
+                // Each press is answered (#1959): the row may be scrolled out of sight, and a second press changes
+                // no state for it to announce.
                 notices.post(ComposeNotice.CLOSE_AFTER_FILES)
                 return
             }
@@ -2346,8 +2351,8 @@ class ComposeViewModel
                     when {
                         // Sent or discarded while a save still running held this one up (#1352).
                         it.sending || it.result != null -> it
-                        saved == null -> it.copy(result = closedResult)
-                        saved -> it.copy(result = savedResult)
+                        saved == null -> it.closedWithout(withoutFiles, closedResult)
+                        saved -> it.closedWithout(withoutFiles, savedResult)
                         else -> it.copy(confirmingDiscard = true)
                     }
                 }
@@ -2356,6 +2361,16 @@ class ComposeViewModel
                 val closed = _state.value
                 if (closed.result == savedResult) pushMovedOff(closed.fromAccountId)
             }
+        }
+
+        /** Closes with [result]; a close that left the reads out ([dropReads]) forgets them, and so ignores their end. */
+        private fun ComposeUiState.closedWithout(
+            dropReads: Boolean,
+            result: ComposeResult,
+        ): ComposeUiState {
+            if (!dropReads) return copy(result = result)
+            readsOverlapped = false
+            return copy(result = result, sharedFiles = null, pickedFiles = null)
         }
 
         /** The Discard button: asks first when there is anything to lose. */
