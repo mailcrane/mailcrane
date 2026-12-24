@@ -109,11 +109,23 @@ impl SyncEngine {
         self.stop_live_updates(account.0);
         let saved = {
             let gate = self.account_lock(account);
-            let _held = gate.lock();
-            let saved = Store::open(&self.db_path)
-                .map_err(|_| mailcrane_core::account::setup::AddAccountError::SaveFailed)
-                .and_then(|store| stored::save_server_move(&store, secrets, planned));
-            if saved.is_ok() {
+            // Bounded (#2386): the user waits on the sign-in screen. Given
+            // up on behind a silent holder, nothing is saved, and the live
+            // updates stopped above start again below.
+            let held = super::runtime()
+                .ok()
+                .and_then(|waiter| self.lock_for_user(account, &gate, &waiter, true));
+            let saved = if held.is_none() {
+                tracing::debug!("a server move gave up on a silent write lock");
+                None
+            } else {
+                Some(
+                    Store::open(&self.db_path)
+                        .map_err(|_| mailcrane_core::account::setup::AddAccountError::SaveFailed)
+                        .and_then(|store| stored::save_server_move(&store, secrets, planned)),
+                )
+            };
+            if saved.as_ref().is_some_and(Result::is_ok) {
                 // Under the lock, so no sync is using it, and the next call
                 // connects to the new servers. A body fetch doesn't take this
                 // lock (`fetch_body`): one already running can still finish
@@ -130,6 +142,9 @@ impl SyncEngine {
                 tracing::warn!(account = account.0, ?e, "live updates didn't start again");
             }
         }
+        let Some(saved) = saved else {
+            return Err(AddAccountError::NotReady);
+        };
         let resets = saved?;
         stored::report_server_move(&ListenerAdapter(self.listener.clone()), account, resets);
         Ok(())

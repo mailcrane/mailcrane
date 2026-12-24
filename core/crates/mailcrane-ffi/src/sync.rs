@@ -541,7 +541,7 @@ impl SyncEngine {
     /// tags is repaired (#1246); its failure never stops the sync.
     pub fn sync_folder(&self, folder_id: i64) -> Result<u32, SyncFailure> {
         self.repair_snippets();
-        let result = self.sync_folder_now(folder_id);
+        let result = self.sync_folder_as(folder_id, true);
         if result.is_ok() {
             self.prefetch_after_sync(FolderId(folder_id));
         }
@@ -557,12 +557,13 @@ impl SyncEngine {
             return Ok(0);
         }
         let wanted = usize::try_from(count).unwrap_or(usize::MAX);
-        if let Some(r) = self.run_jmap(account, |s| {
+        // A list's footer waits for it and shows a failure (#2386).
+        if let Some(r) = self.run_jmap_user(account, |s| {
             Box::pin(async move { s.load_older(FolderId(folder_id), wanted).await })
         }) {
             return r.map(|n| u32::try_from(n).unwrap_or(u32::MAX));
         }
-        let stored = self.run(FolderId(folder_id), |syncer| {
+        let stored = self.run_user(FolderId(folder_id), |syncer| {
             Box::pin(async move {
                 syncer
                     .load_older(
@@ -762,16 +763,19 @@ impl SyncEngine {
     /// already answered a local-only account (#289), so this never sees one.
     fn refresh_folders_here(&self, account_id: i64) -> Result<Option<i64>, SyncFailure> {
         let account = AccountId(account_id);
-        if let Some(r) = self.run_jmap(account, |s| {
+        if let Some(r) = self.run_jmap_user(account, |s| {
             Box::pin(async move { s.refresh_mailboxes().await })
         }) {
             return r.map(|inbox| inbox.map(|f| f.0));
         }
         let lock = self.account_lock(account);
-        let _guard = lock.lock();
-        let store = self.open_store()?;
         let report = |kind| self.report(account, kind);
         let runtime = runtime().map_err(report)?;
+        // The drawer's refresh and a sign-in wait on it (#2386).
+        let Some(_guard) = self.lock_for_user(account, &lock, &runtime, true) else {
+            return Err(report(events::SyncErrorKind::Timeout));
+        };
+        let store = self.open_store()?;
         let listener = ListenerAdapter(self.listener.clone());
         runtime.block_on(async {
             let mut session = self.connect(&store, account).await.map_err(report)?;
@@ -1153,22 +1157,39 @@ impl SyncEngine {
 
     /// [`SyncEngine::sync_folder`] without the background downloads.
     fn sync_folder_now(&self, folder_id: i64) -> Result<u32, SyncFailure> {
+        self.sync_folder_as(folder_id, false)
+    }
+
+    /// [`Self::sync_folder_now`]; with `user`, its wait for the write lock
+    /// gives up on a silent holder (#2386), as the user's pull-to-refresh
+    /// has no other way out of it.
+    fn sync_folder_as(&self, folder_id: i64, user: bool) -> Result<u32, SyncFailure> {
         let account = self.folder_account(FolderId(folder_id))?;
         // A local-only account (#289) has no server: nothing to fetch.
         if self.is_local(account)? {
             return Ok(0);
         }
         let clock = self.clock();
-        if let Some(r) = self.run_jmap(account, |s| {
-            Box::pin(async move {
-                // Queued actions first, so the server's flags already include them.
-                let _ = s.replay_actions(clock.now()).await;
-                s.sync_folder(FolderId(folder_id)).await
+        // Queued actions first, so the server's flags already include them.
+        let jmap = if user {
+            self.run_jmap_user(account, |s| {
+                Box::pin(async move {
+                    let _ = s.replay_actions(clock.now()).await;
+                    s.sync_folder(FolderId(folder_id)).await
+                })
             })
-        }) {
+        } else {
+            self.run_jmap(account, |s| {
+                Box::pin(async move {
+                    let _ = s.replay_actions(clock.now()).await;
+                    s.sync_folder(FolderId(folder_id)).await
+                })
+            })
+        };
+        if let Some(r) = jmap {
             return r.map(|n| u32::try_from(n).unwrap_or(u32::MAX));
         }
-        let stored = self.run_replaying(account, true, |syncer| {
+        let stored = self.run_replaying(account, true, user, |syncer| {
             Box::pin(async move { syncer.sync_folder(FolderId(folder_id)).await })
         })?;
         Ok(u32::try_from(stored).unwrap_or(u32::MAX))
@@ -1280,6 +1301,28 @@ impl SyncEngine {
             .map(|t| t.thread.is_finished())
     }
 
+    /// `lock`, for a call on `account`. With `bounded`, the call is one the
+    /// user waits for (#2386): `None`, with the lock never taken, once its
+    /// holder has been silent for the pool's open limit, as for a search
+    /// (#2363). `runtime` isn't the caller's own: the wait blocks on it.
+    pub(crate) fn lock_for_user<'a>(
+        &self,
+        account: AccountId,
+        lock: &'a AccountGate,
+        runtime: &tokio::runtime::Runtime,
+        bounded: bool,
+    ) -> Option<tokio::sync::MutexGuard<'a, ()>> {
+        if !bounded {
+            return Some(lock.lock());
+        }
+        let mut deadline = Deadline::start(self.pool.open_limit());
+        let guard = lock.lock_within(runtime, &mut deadline, || self.pool.holder_heard(account));
+        if guard.is_none() {
+            tracing::debug!("a call the user waits for heard nothing from the write lock's holder");
+        }
+        guard
+    }
+
     /// The lock serialising `account`'s calls.
     pub(crate) fn account_lock(&self, account: AccountId) -> Arc<AccountGate> {
         gate_for(&self.busy, account)
@@ -1298,7 +1341,18 @@ impl SyncEngine {
         // The folder's account, a short database read here, so a job thread
         // that can't run is reported for it (#470 review).
         let account = self.folder_account(folder)?;
-        self.run_replaying(account, false, job)
+        self.run_replaying(account, false, false, job)
+    }
+
+    /// [`Self::run`] for a call the user waits for (#2386): its wait for the
+    /// write lock gives up on a silent holder.
+    fn run_user<T: Send>(
+        &self,
+        folder: FolderId,
+        job: impl for<'a> FnOnce(&'a mut FolderSyncer<'_>) -> SyncFuture<'a, T> + Send,
+    ) -> Result<T, SyncFailure> {
+        let account = self.folder_account(folder)?;
+        self.run_replaying(account, false, true, job)
     }
 
     /// [`Self::run`] for a folder of `account`, which the caller has read
@@ -1313,9 +1367,12 @@ impl SyncEngine {
         &self,
         account: AccountId,
         replay: bool,
+        bounded: bool,
         job: impl for<'a> FnOnce(&'a mut FolderSyncer<'_>) -> SyncFuture<'a, T> + Send,
     ) -> Result<T, SyncFailure> {
-        self.account_job(account, || self.run_replaying_here(account, replay, job))
+        self.account_job(account, || {
+            self.run_replaying_here(account, replay, bounded, job)
+        })
     }
 
     /// [`Self::run_replaying`], on the current thread.
@@ -1323,16 +1380,21 @@ impl SyncEngine {
         &self,
         account: AccountId,
         replay: bool,
+        bounded: bool,
         job: impl for<'a> FnOnce(&'a mut FolderSyncer<'_>) -> SyncFuture<'a, T>,
     ) -> Result<T, SyncFailure> {
         let store = self.open_store()?;
         // A poisoned lock only means an earlier call panicked; nothing in it
         // is left half-done.
         let lock = self.account_lock(account);
-        let _guard = lock.lock();
         let listener = ListenerAdapter(self.listener.clone());
         let report = |kind| self.report(account, kind);
         let runtime = runtime().map_err(report)?;
+        // `bounded`: a call the user waits for gives up behind a silent
+        // holder (#2386); the others wait as before.
+        let Some(_guard) = self.lock_for_user(account, &lock, &runtime, bounded) else {
+            return Err(report(events::SyncErrorKind::Timeout));
+        };
         runtime.block_on(async {
             let mut session = self.connect(&store, account).await.map_err(report)?;
             // A search queued behind this waits while the server answers

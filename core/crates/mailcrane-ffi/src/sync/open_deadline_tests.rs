@@ -1262,26 +1262,335 @@ fn search_gives_up_for_each_of_two_queued_searches_from_its_own_start() {
 }
 
 #[test]
-fn sync_still_waits_for_the_lock_past_the_limit() {
-    // Only the searches are bounded: a sync behind a holder that hears
-    // nothing waits as before.
+fn with_session_still_waits_for_the_lock_past_the_limit() {
+    // A call nobody waits for on screen (a replay, a recovery) isn't
+    // bounded: behind a holder that hears nothing it waits as before (#2386).
     let runtime = runtime_for_fakes();
     let s = synced(&runtime, 2);
     let gate = s.engine.account_lock(s.account);
     let (release, holder) = hold_without_a_count(&gate);
-    // Started before the releaser's sleep can be, so the sync's wait can't
-    // come out shorter than that sleep (#2467).
+    // Started before the releaser's sleep can be, so the wait can't come
+    // out shorter than that sleep (#2467).
     let started = Instant::now();
     let releaser = std::thread::spawn(move || {
         std::thread::sleep(LIMIT * 2);
         drop(release);
     });
 
-    assert_eq!(s.engine.sync_folder(s.folder.0), Ok(0));
+    let done = s
+        .engine
+        .with_session(s.account, |_store, _session, _listener| {
+            Box::pin(async { Ok(()) })
+        });
+    assert_eq!(done, Ok(()));
     assert!(started.elapsed() >= LIMIT * 2, "{:?}", started.elapsed());
     releaser.join().expect("releaser");
     holder.join().expect("holder");
     assert!(errors(&s.listener).is_empty());
+}
+
+/// Runs `call` on a thread of its own: its result and how long it took.
+/// Fails the test if it takes longer than [`HUNG`].
+fn guarded<T: Send + 'static>(call: impl FnOnce() -> T + Send + 'static) -> (T, Duration) {
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let started = Instant::now();
+        let result = call();
+        let _ = tx.send((result, started.elapsed()));
+    });
+    rx.recv_timeout(HUNG)
+        .expect("the call waited without limit behind the write lock")
+}
+
+/// What a call the user waits for must show behind a holder that hears
+/// nothing: `Timeout` within the limit, one event, the lock never taken
+/// and nobody counted as waiting (#2386).
+fn assert_gave_up(
+    s: &Synced,
+    gate: &Arc<super::prefetch::AccountGate>,
+    took: Duration,
+    events: usize,
+) {
+    within_bound(took);
+    assert_eq!(
+        errors(&s.listener),
+        vec![SyncErrorKind::Timeout; events],
+        "events"
+    );
+    assert!(!gate.foreground_waiting(), "no longer counted as waiting");
+    assert!(!gate.is_free(), "the holder still has it");
+}
+
+#[test]
+fn sync_folder_gives_up_behind_a_holder_that_hears_nothing() {
+    let runtime = runtime_for_fakes();
+    let s = synced(&runtime, 2);
+    let gate = s.engine.account_lock(s.account);
+    let (release, holder) = hold_without_a_count(&gate);
+    let (engine, folder) = (s.engine.clone(), s.folder.0);
+    let (synced_now, took) = guarded(move || engine.sync_folder(folder));
+    assert_eq!(
+        synced_now,
+        Err(SyncFailure::Failed {
+            kind: SyncErrorKind::Timeout
+        })
+    );
+    assert_gave_up(&s, &gate, took, 1);
+    drop(release);
+    holder.join().expect("holder");
+    // It never took the lock after giving up.
+    assert!(gate.is_free());
+}
+
+#[test]
+fn refresh_folders_gives_up_behind_a_holder_that_hears_nothing() {
+    let runtime = runtime_for_fakes();
+    let s = synced(&runtime, 2);
+    let gate = s.engine.account_lock(s.account);
+    let (release, holder) = hold_without_a_count(&gate);
+    let (engine, account) = (s.engine.clone(), s.account.0);
+    let (refreshed, took) = guarded(move || engine.refresh_folders(account));
+    assert_eq!(
+        refreshed,
+        Err(SyncFailure::Failed {
+            kind: SyncErrorKind::Timeout
+        })
+    );
+    assert_gave_up(&s, &gate, took, 1);
+    drop(release);
+    holder.join().expect("holder");
+    assert!(gate.is_free());
+}
+
+#[test]
+fn load_older_gives_up_behind_a_holder_that_hears_nothing() {
+    let runtime = runtime_for_fakes();
+    let s = synced(&runtime, 2);
+    let gate = s.engine.account_lock(s.account);
+    let (release, holder) = hold_without_a_count(&gate);
+    let (engine, folder) = (s.engine.clone(), s.folder.0);
+    let (older, took) = guarded(move || engine.load_older(folder, 10));
+    assert_eq!(
+        older,
+        Err(SyncFailure::Failed {
+            kind: SyncErrorKind::Timeout
+        })
+    );
+    assert_gave_up(&s, &gate, took, 1);
+    drop(release);
+    holder.join().expect("holder");
+    assert!(gate.is_free());
+}
+
+#[test]
+fn a_folder_change_gives_up_behind_a_holder_that_hears_nothing() {
+    let runtime = runtime_for_fakes();
+    let s = synced(&runtime, 2);
+    let gate = s.engine.account_lock(s.account);
+    let (release, holder) = hold_without_a_count(&gate);
+    let (engine, account) = (s.engine.clone(), s.account.0);
+    let (created, took) = guarded(move || engine.create_folder(account, None, "Later".into()));
+    assert!(
+        matches!(
+            created,
+            Err(crate::sync::folder_admin::FolderFailure::Sync {
+                kind: SyncErrorKind::Timeout
+            })
+        ),
+        "{created:?}"
+    );
+    // The screen shows it itself: no event beside it (#490).
+    assert_gave_up(&s, &gate, took, 0);
+    drop(release);
+    holder.join().expect("holder");
+    assert!(gate.is_free());
+    // Nothing was created on the server or here.
+    let store = Store::open(&s.path).expect("store");
+    assert!(!store
+        .list_folders(s.account)
+        .expect("folders")
+        .iter()
+        .any(|f| f.details.display_name.ends_with("Later")));
+}
+
+#[test]
+fn sync_folder_waits_behind_a_holder_that_keeps_hearing() {
+    // The count grows every fortieth of the limit for one and a half limits;
+    // as for a search (#2467), the limit is [`SLOW_LIMIT`].
+    let runtime = runtime_for_fakes();
+    let s = synced(&runtime, 2);
+    lengthen(&s.engine);
+    let gate = s.engine.account_lock(s.account);
+    let started = Instant::now();
+    let (taken_tx, taken_rx) = std::sync::mpsc::channel();
+    let holder = {
+        let gate = gate.clone();
+        std::thread::spawn(move || {
+            let _held = gate.lock();
+            let heard = Arc::new(std::sync::atomic::AtomicU64::new(0));
+            gate.show_heard(heard.clone());
+            let _ = taken_tx.send(());
+            for _ in 0..60 {
+                std::thread::sleep(TRICKLE_EVERY);
+                heard.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            }
+        })
+    };
+    taken_rx
+        .recv_timeout(Duration::from_secs(30))
+        .expect("the holder took the lock");
+    let (engine, folder) = (s.engine.clone(), s.folder.0);
+    let (synced_now, took) = guarded(move || engine.sync_folder(folder));
+    assert!(synced_now.is_ok(), "{synced_now:?} after {took:?}");
+    waited_past_the_limit(started);
+    holder.join().expect("holder");
+    assert!(errors(&s.listener).is_empty());
+}
+
+#[test]
+fn a_server_move_gives_up_behind_a_holder_that_hears_nothing() {
+    let runtime = runtime_for_fakes();
+    let s = synced(&runtime, 2);
+    let secrets = crate::secrets::secret_store().expect("secrets");
+    let store = Store::open(&s.path).expect("store");
+    let server = |port: u16, security| mailcrane_core::account::setup::ServerConfig {
+        host: "localhost".into(),
+        port: u32::from(port),
+        security,
+    };
+    let planned = mailcrane_core::account::stored::plan_server_move(
+        &store,
+        secrets.as_ref(),
+        s.account,
+        server(
+            s.imap.addr().port().wrapping_add(1),
+            mailcrane_core::account::setup::Security::Tls,
+        ),
+        server(587, mailcrane_core::account::setup::Security::StartTls),
+        None,
+    )
+    .expect("planned")
+    .expect("a change");
+    let before = store
+        .get_account(s.account)
+        .expect("read")
+        .expect("row")
+        .details
+        .imap_port;
+    let gate = s.engine.account_lock(s.account);
+    let (release, holder) = hold_without_a_count(&gate);
+    let (engine, account) = (s.engine.clone(), s.account);
+    let (moved, took) = guarded(move || {
+        engine.apply_server_move(
+            crate::secrets::secret_store().expect("secrets").as_ref(),
+            account,
+            &planned,
+        )
+    });
+    assert_eq!(moved, Err(crate::account::AddAccountError::NotReady));
+    assert_gave_up(&s, &gate, took, 0);
+    // Nothing was saved, and the pooled connection wasn't closed.
+    assert_eq!(
+        store
+            .get_account(s.account)
+            .expect("read")
+            .expect("row")
+            .details
+            .imap_port,
+        before
+    );
+    drop(release);
+    holder.join().expect("holder");
+    assert!(gate.is_free());
+}
+
+/// A synced JMAP account with one message; `hold` stalls the second sync's
+/// `Email/changes` when given.
+fn jmap_synced(
+    runtime: &tokio::runtime::Runtime,
+    hold: Option<Hold>,
+) -> (
+    SecretStoreLease,
+    Arc<SyncEngine>,
+    Arc<Collect>,
+    AccountId,
+    i64,
+    tempfile::TempDir,
+) {
+    let server = runtime.block_on(async {
+        let mut builder = FakeJmap::builder()
+            .user("ana@example.org", "pw")
+            .email(FakeEmail {
+                id: "m1".into(),
+                mailbox_id: "mb-inbox".into(),
+                received_at: "2026-11-21T08:00:00Z".into(),
+                subject: "Hello".into(),
+                from: "bob@example.net".into(),
+                seen: false,
+                raw: "From: bob@example.net\r\nSubject: Hello\r\n\r\nBody\r\n".into(),
+            });
+        if let Some(hold) = hold {
+            builder = builder.fault(Fault::HoldOnce {
+                text: "Email/changes".into(),
+                hold,
+            });
+        }
+        builder.start().await.expect("fake jmap")
+    });
+    let dir = tempfile::tempdir().expect("tempdir");
+    let listener = Arc::new(Collect::default());
+    let (lease, engine, _path, account) = jmap_engine_with(&dir, &server, listener.clone());
+    let inbox = engine
+        .refresh_folders(account.0)
+        .expect("folders")
+        .expect("an inbox");
+    assert_eq!(engine.sync_folder(inbox), Ok(1));
+    shorten(&engine);
+    listener.0.lock().expect("events").clear();
+    // The server lives as long as the engine's test: leak it with the dir.
+    std::mem::forget(server);
+    (lease, engine, listener, account, inbox, dir)
+}
+
+#[test]
+fn a_jmap_sync_gives_up_behind_a_holder_that_hears_nothing() {
+    let runtime = runtime_for_fakes();
+    let (_lease, engine, listener, account, inbox, _dir) = jmap_synced(&runtime, None);
+    let gate = engine.account_lock(account);
+    let (release, holder) = hold_without_a_count(&gate);
+    let sync_engine = engine.clone();
+    let (synced_now, took) = guarded(move || sync_engine.sync_folder(inbox));
+    assert_eq!(synced_now, timeout().map(|()| 0));
+    within_bound(took);
+    assert_eq!(errors(&listener), vec![SyncErrorKind::Timeout]);
+    assert!(!gate.foreground_waiting());
+    assert!(!gate.is_free());
+    drop(release);
+    holder.join().expect("holder");
+    assert!(gate.is_free());
+}
+
+#[test]
+fn a_jmap_sync_gets_no_silence_limit_once_it_has_the_lock() {
+    // The server stalls past the limit after the lock was taken: a sync
+    // never had a silence limit, and the bound on the lock's wait adds none
+    // (#2386).
+    let runtime = runtime_for_fakes();
+    let hold = Hold::new();
+    let (_lease, engine, listener, account, inbox, _dir) =
+        jmap_synced(&runtime, Some(hold.clone()));
+    let gate = engine.account_lock(account);
+    let sync = {
+        let engine = engine.clone();
+        std::thread::spawn(move || engine.sync_folder(inbox))
+    };
+    until_reached(&runtime, &hold);
+    until_held_by_a_connection(&gate);
+    std::thread::sleep(LIMIT * 3);
+    hold.release();
+    assert!(sync.join().expect("sync").is_ok());
+    assert!(errors(&listener).is_empty());
+    assert!(gate.is_free());
 }
 
 #[test]

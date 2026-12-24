@@ -283,7 +283,7 @@ impl SyncEngine {
             ) -> SyncFuture<'a, Result<T, FolderAdminError>>
             + Send,
     ) -> Result<T, FolderFailure> {
-        match self.run_jmap(account, job) {
+        match self.run_jmap_user(account, job) {
             Some(Ok(result)) => Ok(result?),
             Some(Err(SyncFailure::Failed { kind })) => Err(FolderFailure::Sync { kind }),
             None => Err(FolderFailure::Unsupported),
@@ -352,9 +352,13 @@ impl SyncEngine {
         let sync = |kind: events::SyncErrorKind| FolderFailure::Sync { kind: kind.into() };
         crate::worker::on_job_thread(|| {
             let lock = self.account_lock(account);
-            let _guard = lock.lock();
-            let store = self.open_store().map_err(|_| FolderFailure::Storage)?;
             let runtime = runtime().map_err(sync)?;
+            // The user waits on the Manage folders screen: given up on behind
+            // a silent holder, nothing changed (#2386).
+            let Some(_guard) = self.lock_for_user(account, &lock, &runtime, true) else {
+                return Err(sync(events::SyncErrorKind::Timeout));
+            };
+            let store = self.open_store().map_err(|_| FolderFailure::Storage)?;
             runtime.block_on(async {
                 let mut session = self.connect(&store, account).await.map_err(sync)?;
                 // A search queued behind this waits while the server
