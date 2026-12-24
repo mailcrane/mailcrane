@@ -251,7 +251,14 @@ pub fn list_rules(db_path: String) -> Result<Vec<RuleInfo>, RulesFailure> {
 fn missing_folder_line(name: &str) -> String {
     let shown = crate::folders::folder_name_line(name);
     if mailcrane_mime::line_shows_nothing(&shown) {
-        crate::folders::folder_name_line(&mailcrane_imap::mutf7::encode(name))
+        let encoded = crate::folders::folder_name_line(&mailcrane_imap::mutf7::encode(name));
+        if mailcrane_mime::line_shows_nothing(&encoded) {
+            // Spaces and the like stay as they are in modified UTF-7:
+            // spell the characters out.
+            crate::folders::folder_name_line(&name.escape_unicode().to_string())
+        } else {
+            encoded
+        }
     } else {
         shown
     }
@@ -1103,6 +1110,7 @@ mod tests {
             ("\u{301}\u{301}", "&AwEDAQ-"),
             ("\u{202E}", "&IC4-"),
             ("\u{200B}\u{301}", "&IAsDAQ-"),
+            ("  ", "\\u{20}\\u{20}"),
         ] {
             let dir = tempfile::tempdir().expect("tempdir");
             let path = dir.path().join("m.db").to_string_lossy().into_owned();
