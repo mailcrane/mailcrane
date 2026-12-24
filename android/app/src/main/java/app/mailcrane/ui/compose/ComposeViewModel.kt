@@ -160,6 +160,14 @@ sealed interface ComposeResult {
     /** Closed with the message kept as a draft. */
     data object SavedDraft : ComposeResult
 
+    /**
+     * Closed by a second Back while shared or picked files were still read (#2041): they were not added. [draftSaved]
+     * says whether the rest of the message was kept as a draft.
+     */
+    data class LeftWithoutFiles(
+        val draftSaved: Boolean,
+    ) : ComposeResult
+
     /** Not sent yet: in the outbox, sent when the network or server is back. */
     data object Queued : ComposeResult
 
@@ -1541,6 +1549,7 @@ class ComposeViewModel
             identity: ComposeIdentity?,
             pickDefault: Boolean,
         ) {
+            cancelCloseWait()
             val before = _state.value.fromAccountId
             _state.update { it.withIdentity(accountId, identity).copy(fromAccountId = accountId, error = null) }
             // Saved like any edit (#1254): the draft moves to the new account, and keeps the new identity (#1661).
@@ -1711,6 +1720,17 @@ class ComposeViewModel
          */
         private fun dropCloseNotices() = notices.drop { it == ComposeNotice.CLOSE_AFTER_FILES }
 
+        /**
+         * The person changed their mind about closing (#2041): an edit, or Discard then Keep editing. A close that was
+         * waiting for the files no longer is, so the end of the read leaves Compose open, mid-sentence or not. The
+         * files are still added. Does nothing when no close waits.
+         */
+        private fun cancelCloseWait() {
+            if (!_state.value.closeWhenRead) return
+            _state.update { it.copy(closeWhenRead = false) }
+            dropCloseNotices()
+        }
+
         private fun filesRead(picked: PickedFiles) {
             val leftOut = addAttachments(picked, keepNotice = readsOverlapped)
             readsOverlapped = _state.value.readsPending
@@ -1735,6 +1755,7 @@ class ComposeViewModel
         }
 
         fun removeAttachment(index: Int) {
+            cancelCloseWait()
             _state.update { s -> s.copy(attachments = s.attachments.filterIndexed { i, _ -> i != index }) }
             scheduleSave()
             refreshForwarded()
@@ -1742,6 +1763,7 @@ class ComposeViewModel
 
         /** Leaves the forward original's file at [position] out of the message (#1349). */
         fun removeForwarded(position: UInt) {
+            cancelCloseWait()
             _state.update { s ->
                 // Kept in order, so the same removals always save as the same draft.
                 if (position in s.forwardExcluded) {
@@ -1801,6 +1823,7 @@ class ComposeViewModel
             value: String,
             baseRevision: Long = _state.value.subjectRevision,
         ) {
+            if (value != _state.value.subject) cancelCloseWait()
             _state.update {
                 if (!it.loadingContent && baseRevision == it.subjectRevision) {
                     it.copy(subject = value)
@@ -1828,6 +1851,7 @@ class ComposeViewModel
                 _state.update { it.copy(bodyRevision = it.bodyRevision + 1) }
                 return
             }
+            if (value != _state.value.body) cancelCloseWait()
             _state.update {
                 if (baseRevision == it.bodyRevision) {
                     return@update it.copy(body = value, bodyStyles = restyle(it.body, value, it.bodyStyles))
@@ -1871,6 +1895,7 @@ class ComposeViewModel
         ): Pair<Int, Int> {
             val s = _state.value
             val edit = toggleList(s.body, s.bodyStyles, start, end, kind)
+            cancelCloseWait()
             // A new revision even when the text is unchanged, so the field applies the selection (#419).
             _state.update { it.withOutsideBody(edit.text).copy(bodyStyles = edit.styles) }
             scheduleSave()
@@ -1884,6 +1909,7 @@ class ComposeViewModel
             val s = _state.value
             // Nothing is edited while sending, or while a draft or reply loads: the load overwrites the form (#435).
             if (s.priority == priority || s.loadingContent || s.sending) return
+            cancelCloseWait()
             _state.update { it.copy(priority = priority) }
             scheduleSave()
         }
@@ -1893,6 +1919,7 @@ class ComposeViewModel
             val s = _state.value
             // As the priority: nothing is edited while sending, or while a draft or reply loads (#435).
             if (s.requestReadReceipt == request || s.loadingContent || s.sending) return
+            cancelCloseWait()
             _state.update { it.copy(requestReadReceipt = request) }
             scheduleSave()
         }
@@ -2277,10 +2304,15 @@ class ComposeViewModel
             if (s.sending || s.result != null) return
             // Shared or picked files still being read (#1341 review, #1960): saved now, the draft would have none of
             // them. Each read ends within its timeout, and the last one closes.
-            if (s.readsPending) {
+            // A second Back while the first still waits (#2041) leaves without them: Back must always work, and the host's
+            // notice says the files were not added. The late read's result is ignored, its files no longer waiting.
+            val withoutFiles = s.readsPending && s.closeWhenRead
+            if (withoutFiles) {
+                _state.update { it.copy(sharedFiles = null, pickedFiles = null, closeWhenRead = false) }
+                readsOverlapped = false
+                dropCloseNotices()
+            } else if (s.readsPending) {
                 _state.update { it.copy(closeWhenRead = true) }
-                // Each press is answered (#1959): the row may be scrolled out of sight, and a second press changes
-                // no state for it to announce.
                 notices.post(ComposeNotice.CLOSE_AFTER_FILES)
                 return
             }
@@ -2312,21 +2344,28 @@ class ComposeViewModel
                     when {
                         // Sent or discarded while a save still running held this one up (#1352).
                         it.sending || it.result != null -> it
-                        saved == null -> it.copy(result = ComposeResult.Closed)
-                        saved -> it.copy(result = ComposeResult.SavedDraft)
+                        saved == null -> it.copy(result = if (withoutFiles) leftWithout(false) else ComposeResult.Closed)
+                        saved -> it.copy(result = if (withoutFiles) leftWithout(true) else ComposeResult.SavedDraft)
                         else -> it.copy(confirmingDiscard = true)
                     }
                 }
                 // On the server soon, not at some later sync (#1471); autosaves wait for this, so each pause in
                 // typing doesn't upload a version. The accounts it moved off too, so their copies go as soon (#1254).
                 val closed = _state.value
-                if (closed.result == ComposeResult.SavedDraft) pushMovedOff(closed.fromAccountId)
+                if (closed.result == ComposeResult.SavedDraft || closed.result == ComposeResult.LeftWithoutFiles(true)) {
+                    pushMovedOff(closed.fromAccountId)
+                }
             }
         }
+
+        private fun leftWithout(draftSaved: Boolean) = ComposeResult.LeftWithoutFiles(draftSaved)
 
         /** The Discard button: asks first when there is anything to lose. */
         fun requestDiscard() {
             stopAdviceWait()
+            // Asking to discard replaces a close that waits (#2041): never both, or the end of a read would save and
+            // close under the question.
+            cancelCloseWait()
             _state.update { s ->
                 when {
                     s.sending -> s
@@ -2368,7 +2407,11 @@ class ComposeViewModel
             }
         }
 
-        fun keepEditing() = _state.update { it.copy(confirmingDiscard = false) }
+        fun keepEditing() {
+            // Keep editing is the person taking the close back (#2041): the end of a read must not close it for them.
+            cancelCloseWait()
+            _state.update { it.copy(confirmingDiscard = false) }
+        }
 
         /** Clears the message once the screen has handled [ComposeUiState.result], ready for the next one. */
         fun reset() {
@@ -2476,6 +2519,7 @@ class ComposeViewModel
             which: RecipientField,
             change: (RecipientFieldState) -> RecipientFieldState,
         ) {
+            cancelCloseWait()
             val before = _state.value
             if (before.error == ComposeError.INVALID_RECIPIENTS && before.hasMarkedChip()) bannerHadMarks = true
             _state.update { s ->

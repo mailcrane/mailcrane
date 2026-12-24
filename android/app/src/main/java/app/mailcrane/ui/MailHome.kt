@@ -189,6 +189,16 @@ fun MailHome(
         if (result is ComposeResult.SavedDraft) {
             notice = resources.getString(R.string.compose_draft_saved)
         }
+        if (result is ComposeResult.LeftWithoutFiles) {
+            // A second Back while files were still read (#2041): said here, as the screen that could is gone.
+            val text =
+                if (result.draftSaved) {
+                    R.string.compose_left_without_files_saved
+                } else {
+                    R.string.compose_left_without_files
+                }
+            notice = resources.getString(text)
+        }
     }
     // An unsubscribe email sent from a message's dialog (#1057): its outcome is said here, which outlives the
     // message screen and a rotation (#1089 review).
