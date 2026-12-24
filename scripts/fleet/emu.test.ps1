@@ -169,7 +169,7 @@ Set-TestEnv
 $env:FAKE_STATE = 'offline'
 $r = Run @('capture', 'on')
 CheckRun $r ($r.Code -eq 1 -and -not ($r.Log -match 'run-as')) 'capture on an offline device is refused, nothing written'
-CheckRun $r ($r.Log -notmatch 'adb connect' -or $r.Log -match 'adb disconnect 127.0.0.1:5557') 'capture refused offline leaves no connection open'
+CheckRun $r (@(Get-LogLines $r | Where-Object { $_ -like 'adb *' }).Count -eq 0 -or @(Get-LogLines $r | Where-Object { $_ -like 'adb *' })[-1] -ceq 'adb disconnect 127.0.0.1:5557') 'capture refused offline leaves no connection open'
 Set-TestEnv
 $r = Run @('capture', 'on', '-Emulator', 'nope')
 CheckRun $r ($r.Code -eq 1 -and $r.Out -match "no enabled emulator named 'nope'" -and -not $r.Log) 'capture -Emulator nope exits 1 and calls nothing'

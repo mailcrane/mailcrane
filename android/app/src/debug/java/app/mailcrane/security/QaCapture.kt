@@ -11,8 +11,8 @@ import java.io.File
  * source set), and `cargo xtask ci --only android-release` fails if its dex names the flag file.
  *
  * It lifts only [SecureWindowRequests]'s window flag. The password dialogs (SignInAgain, PgpKeys, SmimeImport) set
- * their own `SecureFlagPolicy.SecureOn` window and stay secure with the switch on, by design: passwords and
- * passphrases are never captured, even on the emulator.
+ * their own `SecureFlagPolicy.SecureOn` window and stay secure with the switch on, by design. The password
+ * fields of the setup and server-settings screens are in the activity window, so the switch does lift them.
  */
 object QaCapture {
     /** The flag file's name; also what the release dex scan looks for. */
